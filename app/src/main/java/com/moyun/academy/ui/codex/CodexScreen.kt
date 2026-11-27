@@ -2,6 +2,7 @@ package com.moyun.academy.ui.codex
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -47,6 +48,8 @@ enum class CodexView { LIST, GRAPH }
 data class CodexUiState(
     val loading: Boolean = true,
     val view: CodexView = CodexView.LIST,
+    /** 图谱领域筛选（空=全部）。 */
+    val graphDomainFilter: String = "",
     /** 图谱按章切片（原 ChapterGraphSection 的输入）。 */
     val chapters: List<com.moyun.academy.ui.graph.ChapterGraph> = emptyList(),
     val totalKp: Int = 0,
@@ -78,6 +81,10 @@ class CodexViewModel @Inject constructor(
     init {
         load()
         viewModelScope.launch { refresh.events.collect { load() } }
+    }
+
+    fun setGraphDomainFilter(code: String) {
+        _ui.value = _ui.value.copy(graphDomainFilter = code)
     }
 
     fun setView(v: CodexView) {
@@ -234,9 +241,31 @@ fun CodexScreen(
         }
 
         if (ui.view == CodexView.GRAPH) {
+            // 领域快速导航栏（固定在图谱顶部）
+            item {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item {
+                        FilterChip(
+                            selected = ui.graphDomainFilter.isEmpty(),
+                            onClick = { vm.setGraphDomainFilter("") },
+                            label = { Text("全部") }
+                        )
+                    }
+                    items(ui.domainStats) { d ->
+                        FilterChip(
+                            selected = ui.graphDomainFilter == d.domain.code,
+                            onClick = { vm.setGraphDomainFilter(d.domain.code) },
+                            label = { Text(d.domain.code + " " + d.domain.label) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
             item { com.moyun.academy.ui.graph.KnowledgeGraphLegend() }
             item { Spacer(Modifier.height(8.dp)) }
-            items(ui.chapters, key = { it.chapter }) { ch ->
+            val filteredChapters = if (ui.graphDomainFilter.isEmpty()) ui.chapters
+                else ui.chapters.filter { it.chapter.startsWith(ui.graphDomainFilter + ".") }
+            items(filteredChapters, key = { it.chapter }) { ch ->
                 com.moyun.academy.ui.graph.ChapterGraphSection(
                     ch = ch,
                     onNodeClick = { kpId ->
