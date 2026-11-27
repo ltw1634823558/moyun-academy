@@ -29,7 +29,7 @@ import com.moyun.academy.ui.components.MetricTile
 @Composable
 fun CatalogScreen(
     onPracticeKpIds: (List<String>, String) -> Unit,
-    onQuizKp: (String, String) -> Unit,
+    onLearnKp: (String, String) -> Unit,
     vm: CatalogViewModel = hiltViewModel()
 ) {
     val ui by vm.ui.collectAsState()
@@ -90,7 +90,7 @@ fun CatalogScreen(
                     Spacer(Modifier.height(8.dp))
                 }
                 items(hits, key = { it.second.kpId }) { (domain, kp) ->
-                    KpRow(domain, kp) { onQuizKp(kp.kpId, kp.title) }
+                    KpRow(domain, kp) { onLearnKp(kp.kpId, kp.title) }
                     Spacer(Modifier.height(6.dp))
                 }
             }
@@ -98,7 +98,7 @@ fun CatalogScreen(
             when (val level = ui.level) {
                 CatalogLevel.Domains -> domainLevel(ui, vm, onPracticeKpIds)
                 is CatalogLevel.Chapters -> chapterLevel(ui, level.domain, vm, onPracticeKpIds)
-                is CatalogLevel.KpList -> kpLevel(ui, vm, onQuizKp, onPracticeKpIds)
+                is CatalogLevel.KpList -> kpLevel(ui, vm, onLearnKp, onPracticeKpIds)
             }
         }
     }
@@ -209,7 +209,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.chapterLevel(
 private fun androidx.compose.foundation.lazy.LazyListScope.kpLevel(
     ui: CatalogUiState,
     vm: CatalogViewModel,
-    onQuizKp: (String, String) -> Unit,
+    onLearnKp: (String, String) -> Unit,
     onPracticeKpIds: (List<String>, String) -> Unit
 ) {
     val ch = ui.currentChapter
@@ -231,7 +231,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.kpLevel(
         Spacer(Modifier.height(16.dp))
     }
     items(ch.kps, key = { it.kpId }) { kp ->
-        KpRow(ch.domain, kp) { onQuizKp(kp.kpId, kp.title) }
+        KpRow(ch.domain, kp) { onLearnKp(kp.kpId, kp.title) }
         Spacer(Modifier.height(6.dp))
     }
 }

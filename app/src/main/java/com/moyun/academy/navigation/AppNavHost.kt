@@ -29,6 +29,7 @@ import com.moyun.academy.core.usecase.StartSessionUseCase
 import com.moyun.academy.ui.study.SettleUi
 import com.moyun.academy.ui.study.StudyScreen
 import com.moyun.academy.ui.wrongbook.WrongBookScreen
+import com.moyun.academy.ui.learn.KnowledgeDetailScreen
 
 /** 路由常量。 */
 private object Routes {
@@ -40,6 +41,7 @@ private object Routes {
     const val RESULT = "result"
     const val PRACTICE = "practice"
     const val WRONG_BOOK = "wrong_book"
+    const val LEARN = "learn/{kpId}?title={title}"
     const val CODEX = "codex"
     const val DECKS = "decks"
     const val DECK_EDITOR = "deck_editor?deckId={deckId}"
@@ -180,15 +182,10 @@ fun AppNavHost() {
                         )
                         navController.navigate(Routes.STUDY)
                     },
-                    onQuizKp = { kpId, title ->
-                        studyIntent = StudyIntent(
-                            practice = true,
-                            strategy = StartSessionUseCase.PickStrategy.DECK,
-                            deckKpIds = listOf(kpId),
-                            limit = 10,
-                            sourceLabel = title
+                    onLearnKp = { kpId, title ->
+                        navController.navigate(
+                            "learn/$kpId?title=" + java.net.URLEncoder.encode(title, "UTF-8")
                         )
-                        navController.navigate(Routes.STUDY)
                     }
                 )
             }
@@ -260,18 +257,41 @@ fun AppNavHost() {
                     onBack = { navController.popBackStack() }
                 )
             }
-            composable(Routes.CODEX) {
-                CodexScreen(
-                    onBack = { navController.popBackStack() },
-                    onQuizKp = { kpId, title ->
+            composable(
+                Routes.LEARN,
+                arguments = listOf(
+                    androidx.navigation.navArgument("kpId") { type = androidx.navigation.NavType.StringType },
+                    androidx.navigation.navArgument("title") {
+                        type = androidx.navigation.NavType.StringType
+                        defaultValue = ""
+                    }
+                )
+            ) { backStackEntry ->
+                val kpId = backStackEntry.arguments?.getString("kpId") ?: ""
+                val title = backStackEntry.arguments?.getString("title") ?: ""
+                KnowledgeDetailScreen(
+                    kpId = kpId,
+                    kpTitle = title,
+                    onQuiz = { id, t ->
                         studyIntent = StudyIntent(
                             practice = true,
                             strategy = StartSessionUseCase.PickStrategy.DECK,
-                            deckKpIds = listOf(kpId),
+                            deckKpIds = listOf(id),
                             limit = 10,
-                            sourceLabel = title
+                            sourceLabel = t
                         )
                         navController.navigate(Routes.STUDY)
+                    },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Routes.CODEX) {
+                CodexScreen(
+                    onBack = { navController.popBackStack() },
+                    onLearnKp = { kpId, title ->
+                        navController.navigate(
+                            "learn/$kpId?title=" + java.net.URLEncoder.encode(title, "UTF-8")
+                        )
                     }
                 )
             }
