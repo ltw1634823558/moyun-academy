@@ -105,13 +105,15 @@ class StudyViewModel @Inject constructor(
         practice: Boolean,
         strategy: StartSessionUseCase.PickStrategy,
         deckKpIds: List<String> = emptyList(),
-        limit: Int = 5
+        limit: Int = 5,
+        domainFilter: com.moyun.academy.core.model.Domain? = null
     ) {
         val params = StartSessionUseCase.Params(
             limit = limit,
             strategy = strategy,
             deckKpIds = deckKpIds,
-            practice = practice
+            practice = practice,
+            domainFilter = domainFilter
         )
         start(params)
     }

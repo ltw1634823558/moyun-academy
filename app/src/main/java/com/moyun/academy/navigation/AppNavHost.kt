@@ -12,6 +12,7 @@ import androidx.navigation.compose.rememberNavController
 import com.moyun.academy.ui.codex.CodexScreen
 import com.moyun.academy.ui.deck.DeckEditorScreen
 import com.moyun.academy.ui.deck.DeckListScreen
+import com.moyun.academy.ui.graph.GraphScreen
 import com.moyun.academy.ui.home.HomeScreen
 import com.moyun.academy.ui.practice.PracticeScreen
 import com.moyun.academy.ui.result.ResultScreen
@@ -32,6 +33,7 @@ private object Routes {
     const val PRACTICE = "practice"
     const val WRONG_BOOK = "wrong_book"
     const val CODEX = "codex"
+    const val GRAPH = "graph"
     const val DECKS = "decks"
     const val DECK_EDITOR = "deck_editor?deckId={deckId}"
     fun deckEditor(deckId: String): String = "deck_editor?deckId=$deckId"
@@ -44,7 +46,9 @@ private data class StudyIntent(
     val practice: Boolean = false,
     val strategy: StartSessionUseCase.PickStrategy = StartSessionUseCase.PickStrategy.SRS_DUE,
     val deckKpIds: List<String> = emptyList(),
-    val limit: Int = 5
+    val limit: Int = 5,
+    /** 按领域出题：null = 全部领域。 */
+    val domainFilter: com.moyun.academy.core.model.Domain? = null
 )
 
 /**
@@ -105,7 +109,13 @@ fun AppNavHost() {
                     onOpenPractice = { navController.navigate(Routes.PRACTICE) },
                     onOpenWrongBook = { navController.navigate(Routes.WRONG_BOOK) },
                     onOpenDecks = { navController.navigate(Routes.DECKS) },
-                    onOpenCodex = { navController.navigate(Routes.CODEX) }
+                    onOpenCodex = { navController.navigate(Routes.CODEX) },
+                    onOpenGraph = { navController.navigate(Routes.GRAPH) },
+                    onOpenDomain = { domain ->
+                        // 主页点领域卡片 = 直接按该领域开一局复习（计分，不是练习）
+                        studyIntent = StudyIntent(domainFilter = domain, limit = 10)
+                        navController.navigate(Routes.STUDY)
+                    }
                 )
             }
             composable(Routes.STATS) { StatsScreen() }
@@ -117,6 +127,7 @@ fun AppNavHost() {
                     strategy = studyIntent.strategy,
                     deckKpIds = studyIntent.deckKpIds,
                     limit = studyIntent.limit,
+                    domainFilter = studyIntent.domainFilter,
                     onExit = { navController.popBackStack() },
                     onFinished = { settle ->
                         lastSettle = settle
@@ -149,8 +160,13 @@ fun AppNavHost() {
 
             composable(Routes.PRACTICE) {
                 PracticeScreen(
-                    onStart = { strategy, limit ->
-                        studyIntent = StudyIntent(practice = true, strategy = strategy, limit = limit)
+                    onStart = { strategy, limit, domain ->
+                        studyIntent = StudyIntent(
+                            practice = true,
+                            strategy = strategy,
+                            limit = limit,
+                            domainFilter = domain
+                        )
                         navController.navigate(Routes.STUDY)
                     },
                     onBack = { navController.popBackStack() }
@@ -171,6 +187,21 @@ fun AppNavHost() {
             }
             composable(Routes.CODEX) {
                 CodexScreen(onBack = { navController.popBackStack() })
+            }
+            // 图谱主页面：从主页直接进入，按章分片 + 领域筛选 + 节点详情
+            composable(Routes.GRAPH) {
+                GraphScreen(
+                    onBack = { navController.popBackStack() },
+                    onOpenKp = { kpId ->
+                        // 只练这一个知识点：复用 DECK 策略（按知识点集合抽题），与卡组同一取卡口径
+                        studyIntent = StudyIntent(
+                            practice = true,
+                            strategy = StartSessionUseCase.PickStrategy.DECK,
+                            deckKpIds = listOf(kpId)
+                        )
+                        navController.navigate(Routes.STUDY)
+                    }
+                )
             }
             composable(Routes.DECKS) {
                 DeckListScreen(

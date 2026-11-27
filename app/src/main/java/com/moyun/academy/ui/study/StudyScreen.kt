@@ -34,16 +34,17 @@ fun StudyScreen(
     strategy: StartSessionUseCase.PickStrategy = StartSessionUseCase.PickStrategy.SRS_DUE,
     deckKpIds: List<String> = emptyList(),
     limit: Int = 5,
+    domainFilter: com.moyun.academy.core.model.Domain? = null,
     vm: StudyViewModel = hiltViewModel()
 ) {
     val ui by vm.ui.collectAsState()
 
     // 进入页面即开局：优先恢复未完成的会话（退出重进接着答），否则按策略新开一局。
     // 参数变化（如从练习页带不同策略进来）时也要重新开局，故把它们放进 key。
-    LaunchedEffect(practice, strategy, deckKpIds, limit) {
+    LaunchedEffect(practice, strategy, deckKpIds, limit, domainFilter) {
         if (vm.ui.value.session != null || vm.ui.value.error != null) return@LaunchedEffect
         val restored = vm.restore()
-        if (!restored) vm.startFor(practice, strategy, deckKpIds, limit)
+        if (!restored) vm.startFor(practice, strategy, deckKpIds, limit, domainFilter)
     }
 
     // 结算完成 → 跳结算页

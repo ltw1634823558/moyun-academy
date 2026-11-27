@@ -14,6 +14,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.moyun.academy.core.model.CardType
 import com.moyun.academy.core.model.Domain
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import com.moyun.academy.core.usecase.StartSessionUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.launch
@@ -27,8 +29,25 @@ import javax.inject.Inject
  */
 @HiltViewModel
 class PracticeViewModel @Inject constructor(
-    private val startSession: StartSessionUseCase
+    private val startSession: StartSessionUseCase,
+    private val learningDao: com.moyun.academy.core.data.room.dao.LearningDao
 ) : ViewModel() {
+
+    /** 实际有内容的领域（从知识点反推，不写死名单）。 */
+    private val _domains = kotlinx.coroutines.flow.MutableStateFlow<List<Pair<Domain, Int>>>(emptyList())
+    val domains: kotlinx.coroutines.flow.StateFlow<List<Pair<Domain, Int>>> = _domains
+
+    init {
+        viewModelScope.launch {
+            runCatching {
+                learningDao.allKps()
+                    .groupBy { Domain.from(it.domainPath.take(2)) }
+                    .toList()
+                    .sortedBy { it.first.ordinal }
+                    .map { (d, list) -> d to list.size }
+            }.onSuccess { _domains.value = it }
+        }
+    }
 
     /** 练习配置暂存，由答题页读取后开局。 */
     data class Config(
@@ -48,7 +67,7 @@ class PracticeViewModel @Inject constructor(
 
 @Composable
 fun PracticeScreen(
-    onStart: (StartSessionUseCase.PickStrategy, Int) -> Unit,
+    onStart: (StartSessionUseCase.PickStrategy, Int, Domain?) -> Unit,
     onBack: () -> Unit,
     vm: PracticeViewModel = hiltViewModel()
 ) {
@@ -90,6 +109,38 @@ fun PracticeScreen(
             steps = 16
         )
 
+        Spacer(Modifier.height(16.dp))
+        Text("按领域出题", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "不选则覆盖全部领域；选定后只从该领域出题",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(8.dp))
+        val domainList by vm.domains.collectAsState()
+        Column {
+            // 「全部领域 + 八领域」按三列排布
+            (listOf<Pair<Domain?, String>>(null to "全部领域") +
+                domainList.map { (d, n) -> d as Domain? to "${d.code} ${d.label} ($n)" })
+                .chunked(2)
+                .forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        row.forEach { (d, label) ->
+                            val selected = domain == d
+                            FilterChip(
+                                selected = selected,
+                                onClick = { domain = if (selected) null else d },
+                                label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (row.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+        }
+
         if (strategy == StartSessionUseCase.PickStrategy.BY_TYPE) {
             Spacer(Modifier.height(12.dp))
             Text("题型", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
@@ -103,7 +154,7 @@ fun PracticeScreen(
         Button(
             onClick = {
                 vm.prepare(strategy, limit, domain, type)
-                onStart(strategy, limit)
+                onStart(strategy, limit, domain)
             },
             modifier = Modifier.fillMaxWidth(),
             enabled = strategy != StartSessionUseCase.PickStrategy.BY_TYPE || type != null
