@@ -246,7 +246,7 @@ fun CodexScreen(
                             row.forEach { d ->
                                 CircularPercentRing(
                                     percent = if (d.total == 0) 0f else d.lit.toFloat() / d.total,
-                                    label = d.domain.code,
+                                    label = d.domain.label,
                                     size = 52.dp
                                 )
                             }
@@ -290,7 +290,7 @@ fun CodexScreen(
                         FilterChip(
                             selected = ui.graphDomainFilter == d.domain.code,
                             onClick = { vm.setGraphDomainFilter(d.domain.code) },
-                            label = { Text(d.domain.code + " " + d.domain.label) }
+                            label = { Text(d.domain.label) }
                         )
                     }
                 }
@@ -371,7 +371,7 @@ fun CodexScreen(
                 Column(Modifier.heightIn(max = 400.dp)) {
                     Text("编号：${item.kpId}", style = MaterialTheme.typography.labelSmall)
                     Spacer(Modifier.height(6.dp))
-                    Text("领域：${item.domain.code} ${item.domain.label}", style = MaterialTheme.typography.labelSmall)
+                    Text("领域：${item.domain.label}", style = MaterialTheme.typography.labelSmall)
                     Spacer(Modifier.height(6.dp))
                     Text(
                         "掌握度 ${(item.mastery * 100).toInt()}% · 当前等级 L${item.level} · 已挂题目 ${item.cardCount} 张",

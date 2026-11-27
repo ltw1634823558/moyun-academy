@@ -287,7 +287,7 @@ fun DeckEditorScreen(
                     Column(Modifier.weight(1f)) {
                         Text(kp.title, style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            "${kp.domain.code} · 掌握 ${(kp.mastery * 100).toInt()}%",
+                            "${kp.domain.label} · 掌握 ${(kp.mastery * 100).toInt()}%",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

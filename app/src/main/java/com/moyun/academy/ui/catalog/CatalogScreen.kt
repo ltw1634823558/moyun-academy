@@ -48,8 +48,8 @@ fun CatalogScreen(
                 Text(
                     when (val lv = ui.level) {
                         CatalogLevel.Domains -> "知识目录"
-                        is CatalogLevel.Chapters -> "${lv.domain.code} ${lv.domain.label}"
-                        is CatalogLevel.KpList -> ui.currentChapter?.let { "${it.chapter} · ${it.label}" } ?: lv.chapter
+                        is CatalogLevel.Chapters -> "${lv.domain.label}"
+                        is CatalogLevel.KpList -> ui.currentChapter?.let { it.label } ?: lv.chapter
                     },
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold
@@ -287,7 +287,7 @@ private fun DomainCard(d: CatalogDomain, onClick: () -> Unit) {
         Column(Modifier.padding(14.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "${d.domain.code} ${d.domain.label}",
+                    "${d.domain.label}",
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.Bold
                 )
@@ -326,7 +326,7 @@ private fun ChapterCard(ch: CatalogChapter, onClick: () -> Unit) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    "${ch.chapter} · ${ch.label}",
+                    ch.label,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium
                 )
@@ -375,7 +375,7 @@ private fun KpRow(domain: Domain, kp: CatalogKp, onQuiz: () -> Unit) {
                 }
                 Text(kp.title, style = MaterialTheme.typography.bodyMedium)
                 Text(
-                    "${domain.code} · 掌握 ${(kp.mastery * 100).toInt()}% · L${kp.level} · ${kp.cardCount} 道题",
+                    "${domain.label} · 掌握 ${(kp.mastery * 100).toInt()}% · L${kp.level} · ${kp.cardCount} 道题",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

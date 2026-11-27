@@ -86,7 +86,7 @@ fun StatsScreen(
         Text("领域平均掌握度", style = MaterialTheme.typography.titleMedium)
         ui.domainMastery.forEach { d ->
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("${d.domain.code} ${d.domain.label}", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                Text("${d.domain.label}", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
                 Text("${(d.avgMastery * 100).toInt()}%（${d.count} KP）", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
             }
             LinearProgressIndicator(progress = { d.avgMastery }, Modifier.fillMaxWidth())

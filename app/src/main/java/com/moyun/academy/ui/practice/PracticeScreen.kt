@@ -122,7 +122,7 @@ fun PracticeScreen(
         Column {
             // 「全部领域 + 八领域」按三列排布
             (listOf<Pair<Domain?, String>>(null to "全部领域") +
-                domainList.map { (d, n) -> d as Domain? to "${d.code} ${d.label} ($n)" })
+                domainList.map { (d, n) -> d as Domain? to "${d.label} ($n)" })
                 .chunked(2)
                 .forEach { row ->
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {

@@ -142,7 +142,7 @@ private fun DomainCard(p: DomainProgress, onClick: () -> Unit) {
         Column(Modifier.padding(12.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "${p.domain.code} ${p.domain.label}",
+                    "${p.domain.label}",
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium
                 )
