@@ -67,6 +67,9 @@ class StatsViewModel @Inject constructor(
         viewModelScope.launch { refresh.events.collect { load() } }
     }
 
+    /** 手动刷新（统计页右上角的刷新按钮）。 */
+    fun refresh() = load()
+
     fun load() {
         viewModelScope.launch {
             val kps = learningDao.allKps()
