@@ -90,6 +90,14 @@ class DeckListViewModel @Inject constructor(
         }
     }
 
+    /** 开战：取组内知识点交给答题页（默认自测，不写排期）。 */
+    fun startDeck(deck: DeckRow, onStart: (List<String>) -> Unit) {
+        viewModelScope.launch {
+            runCatching { deckUseCase.kpIdsOf(deck.id) }
+                .onSuccess { kpIds -> if (kpIds.isNotEmpty()) onStart(kpIds) }
+        }
+    }
+
     fun delete(deckId: String) {
         viewModelScope.launch {
             runCatching { deckUseCase.delete(deckId) }
@@ -101,7 +109,7 @@ class DeckListViewModel @Inject constructor(
 @Composable
 fun DeckListScreen(
     onOpenEditor: (String) -> Unit,
-    onStartBattle: () -> Unit,
+    onStartBattle: (List<String>) -> Unit,
     onBack: () -> Unit,
     vm: DeckListViewModel = hiltViewModel()
 ) {
@@ -144,6 +152,7 @@ fun DeckListScreen(
                         )
                         Spacer(Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { vm.startDeck(deck, onStartBattle) }) { Text("开始") }
                             OutlinedButton(onClick = { onOpenEditor(deck.id) }) { Text("编辑") }
                             OutlinedButton(onClick = { vm.delete(deck.id) }) { Text("删除") }
                         }

@@ -95,6 +95,27 @@ class StudyViewModel @Inject constructor(
             )
         )
 
+    /**
+     * 按策略开局（答题页唯一入口）。
+     *
+     * 练习类策略（WEAK_KP / BY_TYPE / NEMESIS）固定 practice=true：自测不写 SRS；
+     * DECK 由调用方显式决定是否计入复习；SRS_DUE 恒为真实复习。
+     */
+    fun startFor(
+        practice: Boolean,
+        strategy: StartSessionUseCase.PickStrategy,
+        deckKpIds: List<String> = emptyList(),
+        limit: Int = 5
+    ) {
+        val params = StartSessionUseCase.Params(
+            limit = limit,
+            strategy = strategy,
+            deckKpIds = deckKpIds,
+            practice = practice
+        )
+        start(params)
+    }
+
     /** 错误页返回后重新开一局。 */
     private fun start(params: StartSessionUseCase.Params) {
         viewModelScope.launch {

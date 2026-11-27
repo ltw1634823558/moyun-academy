@@ -48,7 +48,7 @@ class PracticeViewModel @Inject constructor(
 
 @Composable
 fun PracticeScreen(
-    onStart: () -> Unit,
+    onStart: (StartSessionUseCase.PickStrategy, Int) -> Unit,
     onBack: () -> Unit,
     vm: PracticeViewModel = hiltViewModel()
 ) {
@@ -103,7 +103,7 @@ fun PracticeScreen(
         Button(
             onClick = {
                 vm.prepare(strategy, limit, domain, type)
-                onStart()
+                onStart(strategy, limit)
             },
             modifier = Modifier.fillMaxWidth(),
             enabled = strategy != StartSessionUseCase.PickStrategy.BY_TYPE || type != null

@@ -17,6 +17,7 @@ import com.moyun.academy.ui.practice.PracticeScreen
 import com.moyun.academy.ui.result.ResultScreen
 import com.moyun.academy.ui.settings.SettingsScreen
 import com.moyun.academy.ui.stats.StatsScreen
+import com.moyun.academy.core.usecase.StartSessionUseCase
 import com.moyun.academy.ui.study.SettleUi
 import com.moyun.academy.ui.study.StudyScreen
 import com.moyun.academy.ui.wrongbook.WrongBookScreen
@@ -38,6 +39,14 @@ private object Routes {
 
 private data class TabItem(val route: String, val label: String)
 
+/** 答题页启动意图（哪套策略、是否练习局、卡组范围、题量）。 */
+private data class StudyIntent(
+    val practice: Boolean = false,
+    val strategy: StartSessionUseCase.PickStrategy = StartSessionUseCase.PickStrategy.SRS_DUE,
+    val deckKpIds: List<String> = emptyList(),
+    val limit: Int = 5
+)
+
 /**
  * 导航图（裁剪重构后：5 Tab → 3 Tab）。
  *
@@ -48,6 +57,8 @@ private data class TabItem(val route: String, val label: String)
 fun AppNavHost() {
     val navController = rememberNavController()
     var lastSettle by remember { mutableStateOf<SettleUi?>(null) }
+    // 答题页的启动意图：由「开始复习 / 专项练习 / 卡组」等入口写入，StudyScreen 读取后开局。
+    var studyIntent by remember { mutableStateOf(StudyIntent()) }
 
     val tabs = listOf(
         TabItem(Routes.HOME, "学习"),
@@ -87,7 +98,10 @@ fun AppNavHost() {
         ) {
             composable(Routes.HOME) {
                 HomeScreen(
-                    onStartStudy = { navController.navigate(Routes.STUDY) },
+                    onStartStudy = {
+                        studyIntent = StudyIntent()
+                        navController.navigate(Routes.STUDY)
+                    },
                     onOpenPractice = { navController.navigate(Routes.PRACTICE) },
                     onOpenWrongBook = { navController.navigate(Routes.WRONG_BOOK) },
                     onOpenDecks = { navController.navigate(Routes.DECKS) },
@@ -99,6 +113,10 @@ fun AppNavHost() {
 
             composable(Routes.STUDY) {
                 StudyScreen(
+                    practice = studyIntent.practice,
+                    strategy = studyIntent.strategy,
+                    deckKpIds = studyIntent.deckKpIds,
+                    limit = studyIntent.limit,
                     onExit = { navController.popBackStack() },
                     onFinished = { settle ->
                         lastSettle = settle
@@ -131,13 +149,23 @@ fun AppNavHost() {
 
             composable(Routes.PRACTICE) {
                 PracticeScreen(
-                    onStart = { navController.navigate(Routes.STUDY) },
+                    onStart = { strategy, limit ->
+                        studyIntent = StudyIntent(practice = true, strategy = strategy, limit = limit)
+                        navController.navigate(Routes.STUDY)
+                    },
                     onBack = { navController.popBackStack() }
                 )
             }
             composable(Routes.WRONG_BOOK) {
                 WrongBookScreen(
-                    onStartPractice = { navController.navigate(Routes.STUDY) },
+                    onStartPractice = {
+                        // 错题本重练要计入复习：答对才能修复排期（练习局不写 SRS 会失去意义）
+                        studyIntent = StudyIntent(
+                            practice = false,
+                            strategy = StartSessionUseCase.PickStrategy.NEMESIS
+                        )
+                        navController.navigate(Routes.STUDY)
+                    },
                     onBack = { navController.popBackStack() }
                 )
             }
@@ -147,7 +175,14 @@ fun AppNavHost() {
             composable(Routes.DECKS) {
                 DeckListScreen(
                     onOpenEditor = { deckId -> navController.navigate(Routes.deckEditor(deckId)) },
-                    onStartBattle = { navController.navigate(Routes.STUDY) },
+                    onStartBattle = { kpIds ->
+                        studyIntent = StudyIntent(
+                            practice = true,
+                            strategy = StartSessionUseCase.PickStrategy.DECK,
+                            deckKpIds = kpIds
+                        )
+                        navController.navigate(Routes.STUDY)
+                    },
                     onBack = { navController.popBackStack() }
                 )
             }
