@@ -111,16 +111,12 @@ class CatalogViewModel @Inject constructor(
     }
 
     fun openPath(pathId: String) {
-        android.util.Log.d("CAREER", "openPath called: $pathId")
         val path = careerPaths.byId(pathId)
         if (path == null) {
-            android.util.Log.d("CAREER", "path NOT found for id=$pathId")
             return
         }
-        android.util.Log.d("CAREER", "path found: ${path.label}, chapters=${path.chapters.size}")
         val chapterMap = buildMap { _ui.value.tree.forEach { d -> d.chapters.forEach { c -> put(c.chapter, c) } } }
         val chapters = careerPaths.chaptersIn(path, chapterMap.keys).mapNotNull { chapterMap[it] }
-        android.util.Log.d("CAREER", "pathChapters: ${chapters.size}")
         _ui.value = _ui.value.copy(
             level = CatalogLevel.Domains,
             pathChapters = chapters,

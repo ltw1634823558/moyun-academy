@@ -58,17 +58,18 @@ object StudyHeatmap {
             DayCell(daysAgo = ago, count = count, level = heatLevel(count))
         }
 
-        // 从今天往回数连续打卡
+        // 从今天往回扫描全部天数
         var streak = 0
         var best = 0
         var current = 0
+        var streakDone = false
         for (ago in 0 until days) {
             if ((byDay[ago] ?: 0) > 0) {
                 current++
                 if (current > best) best = current
-                if (ago == streak) streak = current // streak 只算连续到今天的
+                if (!streakDone && ago == streak) streak = current
             } else {
-                if (ago == streak) break // 今天没学，streak 断了
+                if (!streakDone && ago == streak) streakDone = true
                 current = 0
             }
         }
