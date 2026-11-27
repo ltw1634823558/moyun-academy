@@ -41,8 +41,14 @@ data class CodexDomainStat(
     val lit: Int
 )
 
+/** 视图模式：列表 / 图谱（图谱即原 P17/P46 的章内技能树）。 */
+enum class CodexView { LIST, GRAPH }
+
 data class CodexUiState(
     val loading: Boolean = true,
+    val view: CodexView = CodexView.LIST,
+    /** 图谱按章切片（原 ChapterGraphSection 的输入）。 */
+    val chapters: List<com.moyun.academy.ui.graph.ChapterGraph> = emptyList(),
     val totalKp: Int = 0,
     val litKp: Int = 0,
     val totalCards: Int = 0,
@@ -72,6 +78,10 @@ class CodexViewModel @Inject constructor(
     init {
         load()
         viewModelScope.launch { refresh.events.collect { load() } }
+    }
+
+    fun setView(v: CodexView) {
+        _ui.value = _ui.value.copy(view = v)
     }
 
     fun setQuery(q: String) {
@@ -112,13 +122,43 @@ class CodexViewModel @Inject constructor(
                 )
             }.sortedWith(compareBy({ it.domain.ordinal }, { it.kpId }))
 
+            // 图谱：沿用原 P17/P46 的章内技能树实现（KnowledgeGraphEngine 分层 + ChapterGraphSection 绘制），
+            // 不做任何重新设计——这里只负责把 KP 组装成引擎输入、按章切片。
+            val prereqs = kps.associate { kp -> kp.kpId to learningDao.prereqsOf(kp.kpId) }
+            val graph = com.moyun.academy.core.domain.KnowledgeGraphEngine.compute(
+                kps.map {
+                    com.moyun.academy.core.domain.GraphNode(
+                        kpId = it.kpId,
+                        title = it.title,
+                        mastery = it.mastery,
+                        prereqIds = prereqs[it.kpId].orEmpty()
+                    )
+                }
+            )
+            val domainLabelOf = kps.associate { it.kpId to Domain.from(it.domainPath.take(2)).label }
+            val chapters = graph.nodes
+                .groupBy { it.kpId.split('.').take(2).joinToString(".") }
+                .toList()
+                .sortedWith(compareBy({ it.first.substringBefore('.').drop(1).toIntOrNull() ?: 0 },
+                                      { it.first.substringAfter('.').toIntOrNull() ?: 0 }))
+                .map { (chapter, list) ->
+                    val ids = list.map { it.kpId }.toSet()
+                    com.moyun.academy.ui.graph.ChapterGraph(
+                        chapter = chapter,
+                        domainLabel = domainLabelOf[list.first().kpId].orEmpty(),
+                        nodes = list.sortedBy { it.layer },
+                        edges = graph.edges.filter { it.from in ids && it.to in ids }
+                    )
+                }
+
             _ui.value = _ui.value.copy(
                 loading = false,
                 totalKp = kps.size,
                 litKp = lit,
                 totalCards = cards.values.sumOf { it.size },
                 domainStats = domainStats,
-                items = items
+                items = items,
+                chapters = chapters
             )
         }
     }
@@ -173,7 +213,39 @@ fun CodexScreen(
             }
         }
 
-        item { Spacer(Modifier.height(12.dp)) }
+        // 视图切换：列表 / 图谱。图谱就是原来的章内技能树（P17/P46 实现），
+        // 这里只提供一个入口，不改变图谱本身的设计。
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = ui.view == CodexView.LIST,
+                    onClick = { vm.setView(CodexView.LIST) },
+                    label = { Text("列表") }
+                )
+                FilterChip(
+                    selected = ui.view == CodexView.GRAPH,
+                    onClick = { vm.setView(CodexView.GRAPH) },
+                    label = { Text("图谱") }
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+
+        if (ui.view == CodexView.GRAPH) {
+            item { com.moyun.academy.ui.graph.KnowledgeGraphLegend() }
+            item { Spacer(Modifier.height(8.dp)) }
+            items(ui.chapters, key = { it.chapter }) { ch ->
+                com.moyun.academy.ui.graph.ChapterGraphSection(
+                    ch = ch,
+                    onNodeClick = { kpId ->
+                        ui.items.firstOrNull { it.kpId == kpId }?.let { vm.select(it) }
+                    }
+                )
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+
+        if (ui.view == CodexView.LIST) {
         item {
             OutlinedTextField(
                 value = ui.query,
@@ -221,6 +293,7 @@ fun CodexScreen(
             }
         }
         item { Spacer(Modifier.height(24.dp)) }
+        }
     }
 
     // 详情面板（H3 卡牌详情）
