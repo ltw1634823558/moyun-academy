@@ -41,8 +41,10 @@ class StartSessionUseCase(
         val typeFilter: CardType? = null,
         /** 练习模式：true 时不写 SRS / 战绩 / 掌握度。 */
         val practice: Boolean = false,
-        /** 自选卡组：组成员知识点；DECK 策略必填。 */
-        val deckKpIds: List<String> = emptyList()
+        /** 自选卡组：组成员知识点；DECK 策略必填（可只给 deckCardIds）。 */
+        val deckKpIds: List<String> = emptyList(),
+        /** 卡组的题目级成员（v10）：钉死具体卡，与 deckKpIds 取并集。 */
+        val deckCardIds: List<String> = emptyList()
     )
 
     suspend operator fun invoke(params: Params = Params()): Result<StudySession> = runCatching {
@@ -98,8 +100,15 @@ class StartSessionUseCase(
             // （否则「刚组的卡组开不了战」，而这正是他组它的原因）。
             PickStrategy.DECK -> {
                 val deckKps = params.deckKpIds.filter { it.isNotBlank() }.distinct()
-                require(deckKps.isNotEmpty()) { "卡组里还没有知识点" }
-                val candidates = learningDao.cardsInKps(deckKps).map { it.toCard(allKps) }
+                val pinned = params.deckCardIds.filter { it.isNotBlank() }.distinct()
+                require(deckKps.isNotEmpty() || pinned.isNotEmpty()) { "卡组里还没有知识点或题目" }
+                // 两类成员取并集：按 KP 展开的卡 ∪ 钉死的题。
+                // 钉死的题即使其 KP 不在组里也要出现——用户点名的是这道题本身。
+                val fromKps = if (deckKps.isEmpty()) emptyList() else learningDao.cardsInKps(deckKps)
+                val fromCards = if (pinned.isEmpty()) emptyList() else learningDao.cardsByIds(pinned)
+                val candidates = (fromKps + fromCards)
+                    .distinctBy { it.cardId }
+                    .map { it.toCard(allKps) }
                 val srsMap = candidates.associate { it.cardId to srsOf(it.cardId) }
                 DeckRules.pickCards(candidates, srsMap, params.now, params.limit)
             }

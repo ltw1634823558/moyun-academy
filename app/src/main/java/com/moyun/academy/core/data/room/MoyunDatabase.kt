@@ -12,10 +12,12 @@ import com.moyun.academy.core.data.room.dao.LearningDao
 import com.moyun.academy.core.data.room.entity.BattleAnswerEntity
 import com.moyun.academy.core.data.room.entity.CardEntity
 import com.moyun.academy.core.data.room.entity.ContentPackageEntity
+import com.moyun.academy.core.data.room.entity.DeckCardEntity
 import com.moyun.academy.core.data.room.entity.DeckEntity
 import com.moyun.academy.core.data.room.entity.DeckKpEntity
 import com.moyun.academy.core.data.room.entity.KnowledgePointEntity
 import com.moyun.academy.core.data.room.entity.KpPrereqEntity
+import com.moyun.academy.core.data.room.entity.ManualWrongEntity
 import com.moyun.academy.core.data.room.entity.SrsStateEntity
 import com.moyun.academy.core.data.room.entity.UserProfileEntity
 
@@ -31,12 +33,13 @@ import com.moyun.academy.core.data.room.entity.UserProfileEntity
 @Database(
     entities = [
         KnowledgePointEntity::class, KpPrereqEntity::class, CardEntity::class,
-        SrsStateEntity::class, DeckEntity::class, DeckKpEntity::class,
+        SrsStateEntity::class, DeckEntity::class, DeckKpEntity::class, DeckCardEntity::class,
+        ManualWrongEntity::class,
         BattleAnswerEntity::class,
         ContentPackageEntity::class,
         UserProfileEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = true
 )
 abstract class MoyunDatabase : RoomDatabase() {
@@ -218,6 +221,31 @@ abstract class MoyunDatabase : RoomDatabase() {
         }
 
         /**
+         * v10：错题本手动化 + 卡组题目级成员。
+         *
+         * 两张纯新增表，不改既有表结构：
+         *  - `manual_wrong`：用户手动钉进错题本的卡。自动收集仍走 `srs_states.lapses>0`，
+         *    两者取并集显示；手动项可删，自动项不能删（保护 SRS 口径）。
+         *  - `deck_card`：卡组的题目级成员，与 `deck_kp` 并存。旧卡组没有这张表的行，
+         *    开战时按知识点展开的行为完全不变——升级后老用户的卡组不会少题。
+         */
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `manual_wrong` (" +
+                        "`cardId` TEXT NOT NULL, `addedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`cardId`))"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `deck_card` (" +
+                        "`deckId` TEXT NOT NULL, `cardId` TEXT NOT NULL, " +
+                        "PRIMARY KEY(`deckId`, `cardId`))"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_deck_card_cardId` ON `deck_card` (`cardId`)")
+            }
+        }
+
+        /**
          * 迁移框架：每个 schema 变更必须追加一条显式 Migration + 迁移测试。
          * 禁止破坏性重建（除非提供数据导出）。
          * 注意：声明顺序必须在各 Migration 之后，否则对象初始化时会拿到 null。
@@ -225,7 +253,7 @@ abstract class MoyunDatabase : RoomDatabase() {
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4,
             MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
-            MIGRATION_7_8, MIGRATION_8_9
+            MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10
         )
     }
 }

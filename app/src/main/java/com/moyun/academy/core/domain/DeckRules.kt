@@ -16,6 +16,9 @@ object DeckRules {
     const val MAX_DECKS = 20
     const val MAX_KPS = 60
 
+    /** 题目级成员上限（v10）：一次专项练最多盯这么多道题，再多就不叫专项了。 */
+    const val MAX_CARDS = 60
+
     /** 名称长度上限：门头/列表单行显示，超了必然截断，不如在入口就拒绝。 */
     const val NAME_MAX = 16
 
@@ -101,10 +104,14 @@ object DeckRules {
         cards: List<Card>,
         srs: Map<String, SrsState>,
         masteryByKp: Map<String, Float>,
-        now: Long
+        now: Long,
+        /** 题目级成员（v10）：这些卡无论其 KP 是否在组里都算组成员。 */
+        cardIds: Collection<String> = emptyList()
     ): Summary {
         val set = kpIds.toSet()
-        val inDeck = cards.filter { it.kpId in set }
+        val pinned = cardIds.toSet()
+        // 成员卡 = 知识点展开的卡 ∪ 钉死的题（去重：钉死的题若正好落在某个成员 KP 下，只算一次）
+        val inDeck = cards.filter { it.kpId in set || it.cardId in pinned }
         val present = set.filter { masteryByKp.containsKey(it) }
         val missing = (set - present.toSet()).sorted()
         val avg = if (present.isEmpty()) 0f

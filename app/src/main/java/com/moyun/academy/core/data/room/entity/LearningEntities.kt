@@ -89,6 +89,10 @@ data class SrsStateEntity(
  * 同一批改动里把 `deck_card`（卡级关联）换成 [DeckKpEntity]（知识点级关联）：
  * 内容包会持续补卡，卡级集合会把同一知识点后续新增的卡漏在组外；
  * 而用户心智里的「进程调度」本来就是一个知识点，不是某一张卡。
+ *
+ * v10 修正：上面那条取舍对「整章/整领域塞进卡组」成立，但对
+ * 「我就想反复练这三道题的错法」不成立——用户明确点名了题目本身。
+ * 因此两种成员并存：知识点成员（动态展开为卡）+ 题目成员（钉死具体卡）。
  */
 @Entity(tableName = "decks")
 data class DeckEntity(
@@ -107,4 +111,35 @@ data class DeckEntity(
 data class DeckKpEntity(
     val deckId: String,
     val kpId: String
+)
+
+/**
+ * 卡组 ↔ 单道题（v10 新增）。
+ *
+ * 与 [DeckKpEntity] 并存而非替代：知识点成员解决「这一章都要练」，
+ * 题目成员解决「就这几道」。开战时取并集再去重。
+ */
+@Entity(
+    tableName = "deck_card",
+    primaryKeys = ["deckId", "cardId"],
+    indices = [Index("cardId")]
+)
+data class DeckCardEntity(
+    val deckId: String,
+    val cardId: String
+)
+
+/**
+ * 手动加入错题本的卡（v10 新增）。
+ *
+ * 错题本原来是纯派生的：`srs_states.lapses > 0` 即错题，答对重练后自动移出。
+ * 这保住了 SRS 数据诚实性，但漏了用户的真实需求——「这题我现在做对了，
+ * 但它很容易忘，我要盯着它」。手动加入是显式意图，因此单独存一张表：
+ *  - 自动项（lapses>0）仍只能靠答对移出（不提供手动删除，保护 SRS 口径）；
+ *  - 手动项（本表）可随时移出，删这张表的行不影响任何 SRS 数据。
+ */
+@Entity(tableName = "manual_wrong")
+data class ManualWrongEntity(
+    @PrimaryKey val cardId: String,
+    val addedAt: Long
 )

@@ -3,6 +3,7 @@ package com.moyun.academy.core.usecase
 import com.moyun.academy.core.data.PracticeConfigStore
 import com.moyun.academy.core.data.room.dao.DeckDao
 import com.moyun.academy.core.data.room.dao.LearningDao
+import com.moyun.academy.core.data.room.entity.DeckCardEntity
 import com.moyun.academy.core.data.room.entity.DeckEntity
 import com.moyun.academy.core.data.room.entity.DeckKpEntity
 import com.moyun.academy.core.data.toCard
@@ -43,6 +44,8 @@ class DeckUseCase @Inject constructor(
         val dueCount: Int,
         val avgMastery: Float,
         val missingKps: List<String>,
+        /** 题目级成员张数（v10）：界面上与「按知识点展开的卡数」分开显示。 */
+        val cardIdCount: Int = 0,
         val updatedAt: Long
     ) {
         val startable: Boolean get() = cardCount > 0
@@ -51,6 +54,9 @@ class DeckUseCase @Inject constructor(
     /** 组内知识点（编辑器回填用，按 kpId 升序）。 */
     suspend fun kpIdsOf(deckId: String): List<String> = deckDao.kpIdsOf(deckId)
 
+    /** 组内题目级成员（v10）。 */
+    suspend fun cardIdsOf(deckId: String): List<String> = deckDao.cardIdsOf(deckId)
+
     suspend fun deck(deckId: String): DeckEntity? = deckDao.deck(deckId)
 
     /** 列表页数据：一次算完全部卡组，避免每个卡组单独查库（N+1）。 */
@@ -58,6 +64,7 @@ class DeckUseCase @Inject constructor(
         val decks = deckDao.decksOnce()
         if (decks.isEmpty()) return emptyList()
         val members = deckDao.allMembers().groupBy { it.deckId }
+        val cardMembers = deckDao.allCardMembers().groupBy { it.deckId }
         val allKps = learningDao.allKps()
         val mastery = allKps.associate { it.kpId to it.mastery }
         val cards = learningDao.allCards().map { it.toCard(allKps) }
@@ -66,7 +73,8 @@ class DeckUseCase @Inject constructor(
         }
         return decks.map { d ->
             val kpIds = members[d.id].orEmpty().map { it.kpId }
-            val s = DeckRules.summarize(kpIds, cards, srs, mastery, now)
+            val cardIds = cardMembers[d.id].orEmpty().map { it.cardId }
+            val s = DeckRules.summarize(kpIds, cards, srs, mastery, now, cardIds)
             DeckItem(
                 id = d.id,
                 name = d.name,
@@ -76,6 +84,7 @@ class DeckUseCase @Inject constructor(
                 dueCount = s.dueCount,
                 avgMastery = s.avgMastery,
                 missingKps = s.missingKps,
+                cardIdCount = cardIds.size,
                 updatedAt = d.updatedAt
             )
         }
@@ -85,6 +94,7 @@ class DeckUseCase @Inject constructor(
     suspend fun create(
         rawName: String,
         kpIds: Collection<String>,
+        cardIds: Collection<String> = emptyList(),
         now: Long = System.currentTimeMillis()
     ): Result<String> = runCatching {
         writeLock.withLock {
@@ -97,9 +107,11 @@ class DeckUseCase @Inject constructor(
                 is DeckRules.NameCheck.Ok -> check.name
             }
             val clean = cleanKpIds(kpIds)
-            if (clean.isEmpty()) error("至少选 1 个知识点")
+            val cleanCards = cleanCardIds(cardIds)
+            // 成员为空判定要看两类之和：只勾了题目、没勾知识点的卡组是合法的
+            if (clean.isEmpty() && cleanCards.isEmpty()) error("至少选 1 个知识点或 1 道题")
             val id = "deck-${now}-${UUID.randomUUID().toString().take(6)}"
-            deckDao.save(DeckEntity(id, name, createdAt = now, updatedAt = now), clean)
+            deckDao.save(DeckEntity(id, name, createdAt = now, updatedAt = now), clean, cleanCards)
             id
         }
     }
@@ -109,6 +121,7 @@ class DeckUseCase @Inject constructor(
         deckId: String,
         rawName: String,
         kpIds: Collection<String>,
+        cardIds: Collection<String> = emptyList(),
         now: Long = System.currentTimeMillis()
     ): Result<Unit> = runCatching {
         writeLock.withLock {
@@ -119,10 +132,12 @@ class DeckUseCase @Inject constructor(
                 is DeckRules.NameCheck.Ok -> check.name
             }
             val clean = cleanKpIds(kpIds)
-            if (clean.isEmpty()) error("至少选 1 个知识点")
+            val cleanCards = cleanCardIds(cardIds)
+            if (clean.isEmpty() && cleanCards.isEmpty()) error("至少选 1 个知识点或 1 道题")
             deckDao.save(
                 existing.copy(name = name, updatedAt = now),
-                clean
+                clean,
+                cleanCards
             )
         }
     }
@@ -146,12 +161,14 @@ class DeckUseCase @Inject constructor(
         val item = list(now).firstOrNull { it.id == deckId } ?: error("卡组不存在（可能已被删除）")
         if (!item.startable) error("这个卡组还没有可出的题，先在编辑器里补几个知识点")
         val kpIds = deckDao.kpIdsOf(deckId)
+        val cardIds = deckDao.cardIdsOf(deckId)
         practiceStore.set(
             PracticeConfigStore.Config(
                 strategy = "DECK",
                 practice = practice,
                 limit = limit.coerceIn(1, 20),
-                deckKpIds = kpIds
+                deckKpIds = kpIds,
+                deckCardIds = cardIds
             )
         )
     }
@@ -165,13 +182,20 @@ class DeckUseCase @Inject constructor(
         val name: String,
         val createdAt: Long,
         val updatedAt: Long,
-        val kpIds: List<String>
+        val kpIds: List<String>,
+        /** v10：题目级成员。旧备份无此字段 → 空列表，恢复后行为与旧版一致。 */
+        val cardIds: List<String> = emptyList()
     )
 
     suspend fun snapshot(): List<DeckSnapshot> {
         val members = deckDao.allMembers().groupBy { it.deckId }
+        val cardMembers = deckDao.allCardMembers().groupBy { it.deckId }
         return deckDao.decksOnce().map { d ->
-            DeckSnapshot(d.id, d.name, d.createdAt, d.updatedAt, members[d.id].orEmpty().map { it.kpId })
+            DeckSnapshot(
+                d.id, d.name, d.createdAt, d.updatedAt,
+                members[d.id].orEmpty().map { it.kpId },
+                cardMembers[d.id].orEmpty().map { it.cardId }
+            )
         }
     }
 
@@ -185,25 +209,33 @@ class DeckUseCase @Inject constructor(
     suspend fun restore(snapshots: List<DeckSnapshot>): Int = writeLock.withLock {
         if (snapshots.isEmpty()) return@withLock 0
         val existingKps = learningDao.allKps().map { it.kpId }.toSet()
+        val existingCards = learningDao.allCards().map { it.cardId }.toSet()
         val kept = snapshots
             .sortedByDescending { it.updatedAt }
             .take(DeckRules.MAX_DECKS)
             .map { s ->
+                val cards = s.cardIds.filter { it in existingCards }.distinct().take(DeckRules.MAX_CARDS)
                 DeckEntity(
                     id = s.id.ifBlank { "deck-${s.updatedAt}-${UUID.randomUUID().toString().take(6)}" },
                     name = s.name.trim().ifEmpty { "未命名卡组" },
                     createdAt = s.createdAt,
                     updatedAt = s.updatedAt
-                ) to s.kpIds.filter { it in existingKps }.distinct().take(DeckRules.MAX_KPS)
+                ) to (s.kpIds.filter { it in existingKps }.distinct().take(DeckRules.MAX_KPS) to cards)
             }
-            .filter { (_, kps) -> kps.isNotEmpty() }
-        deckDao.replaceAll(kept.map { it.first }, kept.flatMap { (d, kps) -> kps.map { DeckKpEntity(d.id, it) } })
+            // 两类成员都空的组开不了战，恢复时丢掉
+            .filter { (_, members) -> members.first.isNotEmpty() || members.second.isNotEmpty() }
+        deckDao.replaceAll(
+            kept.map { it.first },
+            kept.flatMap { (d, m) -> m.first.map { DeckKpEntity(d.id, it) } },
+            kept.flatMap { (d, m) -> m.second.map { DeckCardEntity(d.id, it) } }
+        )
         kept.size
     }
 
     /** 重置进度：卡组是用户策展的「学习计划」，跟着进度一起清掉。 */
     suspend fun clearAll() = writeLock.withLock {
         deckDao.clearAllMembers()
+        deckDao.clearAllCardMembers()
         deckDao.clearAllDecks()
     }
 
@@ -211,4 +243,9 @@ class DeckUseCase @Inject constructor(
     private fun cleanKpIds(kpIds: Collection<String>): List<String> =
         kpIds.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
             .take(DeckRules.MAX_KPS).toList()
+
+    /** 题目级成员清洗：只接受非空 cardId，超上限截断。 */
+    private fun cleanCardIds(cardIds: Collection<String>): List<String> =
+        cardIds.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            .take(DeckRules.MAX_CARDS).toList()
 }

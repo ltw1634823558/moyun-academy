@@ -1,5 +1,6 @@
 package com.moyun.academy.ui.learn
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -8,6 +9,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -44,7 +46,11 @@ class LearnViewModel @Inject constructor(
 /**
  * 知识讲解页：先看讲解，再进测验。
  *
- * 结构：标题 → 概念 → 知识要点 → 测验按钮
+ * 结构：标题 → 概念 → 知识要点 → 教程正文（有则显示）→ 测验按钮
+ *
+ * 正文用「分节卡」呈现而不是整段长文：安卓竖屏一屏只放得下 300 字左右，
+ * 一次性铺开几千字的教程等于把滚动条变成唯一导航。每节有标题，读完一节
+ * 视线有落点，也方便以后加「本节已读」标记。
  */
 @Composable
 fun KnowledgeDetailScreen(
@@ -118,6 +124,45 @@ fun KnowledgeDetailScreen(
                     }
                 }
                 Spacer(Modifier.height(12.dp))
+            }
+
+            // 教程正文（分节）：只有抓取/编写到正文的知识点才有，缺的保持摘要版
+            if (content.sections.isNotEmpty()) {
+                content.sections.forEachIndexed { i, section ->
+                    Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                        Column(Modifier.padding(16.dp)) {
+                            Text(
+                                "${i + 1}. ${section.title.ifBlank { "讲义" }}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            section.body.split("\n\n").filter { it.isNotBlank() }.forEach { para ->
+                                Text(
+                                    para.trim(),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.padding(bottom = 8.dp)
+                                )
+                            }
+                            section.code?.let { code ->
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    code,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(
+                                            MaterialTheme.colorScheme.surfaceVariant,
+                                            RoundedCornerShape(8.dp)
+                                        )
+                                        .padding(10.dp)
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
             }
         }
 

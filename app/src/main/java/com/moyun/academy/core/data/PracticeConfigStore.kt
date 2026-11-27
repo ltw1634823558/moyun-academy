@@ -17,6 +17,8 @@ class PracticeConfigStore @Inject constructor() {
         val strategy: String,
         val limit: Int = 5,
         val deckKpIds: List<String> = emptyList(),
+        /** 卡组的题目级成员（v10），与 deckKpIds 并存。 */
+        val deckCardIds: List<String> = emptyList(),
         val practice: Boolean = true
     )
 

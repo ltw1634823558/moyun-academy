@@ -52,6 +52,10 @@ interface LearningDao {
     @Query("SELECT * FROM cards WHERE cardId = :id")
     suspend fun card(id: String): CardEntity?
 
+    /** 题目级卡组成员取卡（v10）：只要已发布的，草稿/待修卡不该出现在练习里。 */
+    @Query("SELECT * FROM cards WHERE status = 1 AND cardId IN (:cardIds) ORDER BY cardId")
+    suspend fun cardsByIds(cardIds: List<String>): List<CardEntity>
+
     /** 已发布题库的题干（AI 出题去重用的对照集，TC-P2-02）。 */
     @Query("SELECT question FROM cards WHERE status = 1")
     suspend fun publishedQuestions(): List<String>
@@ -113,6 +117,33 @@ interface LearningDao {
         """
     )
     suspend fun nemesisCards(): List<CardEntity>
+
+    // ---------------- 手动错题本（v10） ----------------
+
+    /** 用户手动加进错题本的卡（不依赖 SRS 状态，答对重练也不会被移除）。 */
+    @Query(
+        """
+        SELECT c.* FROM cards c INNER JOIN manual_wrong m ON c.cardId = m.cardId
+        WHERE c.status = 1
+        ORDER BY m.addedAt DESC, c.cardId ASC
+        """
+    )
+    suspend fun manualWrongCards(): List<CardEntity>
+
+    @Query("SELECT cardId FROM manual_wrong")
+    suspend fun manualWrongIds(): List<String>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun addManualWrong(row: ManualWrongEntity)
+
+    @Query("DELETE FROM manual_wrong WHERE cardId = :cardId")
+    suspend fun removeManualWrong(cardId: String): Int
+
+    @Query("SELECT COUNT(*) FROM manual_wrong WHERE cardId = :cardId")
+    suspend fun isManualWrong(cardId: String): Int
+
+    @Query("DELETE FROM manual_wrong")
+    suspend fun clearAllManualWrong(): Int
 
     /** 按题型取卡（P6 题型专练）。 */
     @Query("SELECT * FROM cards WHERE status = 1 AND type = :type")
