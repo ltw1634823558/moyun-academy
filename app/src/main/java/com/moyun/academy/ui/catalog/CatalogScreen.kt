@@ -125,9 +125,52 @@ private fun androidx.compose.foundation.lazy.LazyListScope.domainLevel(
         }
         Spacer(Modifier.height(16.dp))
     }
+    // 职业路径（按职业方向学习）
+    if (ui.paths.isNotEmpty()) {
+        item {
+            Text("职业路径", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Text(
+                "按职业方向组织的学习路线",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+        items(ui.paths, key = { it.first.id }) { (path, chapterCount) ->
+            CareerPathCard(path, chapterCount) { vm.openPath(path.id) }
+            Spacer(Modifier.height(8.dp))
+        }
+        item { Spacer(Modifier.height(8.dp)) }
+    }
+    // 职业路径选中后：显示该路径的章节列表，隐藏领域列表
+    if (ui.pathChapters.isNotEmpty()) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "职业路径：" + ui.currentPathLabel,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = { vm.closePath() }) { Text("关闭") }
+            }
+            Spacer(Modifier.height(8.dp))
+            val pid = ui.paths.firstOrNull { it.first.label == ui.currentPathLabel }?.first?.id
+            Button(
+                onClick = { if (pid != null) onPracticeKpIds(vm.kpIdsOfPath(pid), ui.currentPathLabel) },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("练整条路径") }
+            Spacer(Modifier.height(12.dp))
+        }
+        items(ui.pathChapters, key = { "path-" + it.chapter }) { ch ->
+            ChapterCard(ch) { vm.openChapter(ch.chapter) }
+            Spacer(Modifier.height(8.dp))
+        }
+    } else {
     items(ui.tree, key = { it.domain.code }) { d ->
         DomainCard(d) { vm.openDomain(d.domain) }
         Spacer(Modifier.height(8.dp))
+    }
     }
 }
 
@@ -190,6 +233,44 @@ private fun androidx.compose.foundation.lazy.LazyListScope.kpLevel(
     items(ch.kps, key = { it.kpId }) { kp ->
         KpRow(ch.domain, kp) { onQuizKp(kp.kpId, kp.title) }
         Spacer(Modifier.height(6.dp))
+    }
+}
+
+@Composable
+private fun CareerPathCard(
+    path: com.moyun.academy.core.data.CareerPath,
+    chapterCount: Int,
+    onClick: () -> Unit
+) {
+    Card(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+        )
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Text(
+                path.label,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                path.description,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "涵盖 $chapterCount 个小目录",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 
