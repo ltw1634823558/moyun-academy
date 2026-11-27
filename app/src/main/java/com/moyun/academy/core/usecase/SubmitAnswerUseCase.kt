@@ -1,45 +1,41 @@
 package com.moyun.academy.core.usecase
 
-import com.moyun.academy.core.domain.BattleEngine
-import com.moyun.academy.core.domain.SrsScheduler
-import com.moyun.academy.core.model.BattleEvent
-import com.moyun.academy.core.model.BattleState
+import com.moyun.academy.core.domain.SessionEngine
+import com.moyun.academy.core.model.SessionEvent
+import com.moyun.academy.core.model.StudySession
 
 /**
- * SubmitAnswer（P1-8）：把一次作答交给战斗引擎推进状态，并按 17.1 映射 grade 供 SRS 使用。
- * 纯逻辑（不写库），便于单测；落库由 SettleBattle 统一处理。
+ * SubmitAnswer（重构：原 SubmitAnswerUseCase）：
+ * 把一次作答交给会话引擎推进状态。
+ *
+ * 与原版差异：原版要把答案交给 BattleEngine 算伤害、怒气、连击加成，
+ * 再由 grade 供 SRS 使用；现在直接推进会话状态，grade 由 SessionEngine 统一派生。
+ * 纯逻辑不写库，落库由 SettleSessionUseCase 统一处理。
  */
-class SubmitAnswerUseCase(private val engine: BattleEngine) {
+class SubmitAnswerUseCase(private val engine: SessionEngine) {
 
     data class Answer(
         val cardId: String,
-        val scholarId: String,
         val correct: Boolean,
-        val costMs: Long,
-        val selfReportedKnows: Boolean = false
+        val costMs: Long
     )
 
-    data class Result(val state: BattleState, val grade: Int)
-
-    operator fun invoke(state: BattleState, answer: Answer): Result {
-        val event = BattleEvent.Answer(
-            cardId = answer.cardId,
-            scholarId = answer.scholarId,
-            correct = answer.correct,
-            costMs = answer.costMs
+    /** 返回推进后的会话状态。 */
+    operator fun invoke(state: StudySession, answer: Answer): StudySession =
+        engine.reduce(
+            state,
+            SessionEvent.Answer(
+                cardId = answer.cardId,
+                correct = answer.correct,
+                costMs = answer.costMs
+            )
         )
-        val next = engine.reduce(state, event)
-        return Result(next, gradeOf(answer))
-    }
 
-    companion object {
-        /** grade 映射（设计方案 17.1）：答对<3s=5 / 3-8s=4 / >8s=3 / 答错自评会=2 / 完全不会或超时=0-1。 */
-        fun gradeOf(a: Answer): Int = when {
-            a.correct && a.costMs < 3_000L -> 5
-            a.correct && a.costMs in 3_000L..8_000L -> 4
-            a.correct -> 3
-            a.selfReportedKnows -> 2
-            else -> 1
-        }
-    }
+    /** 进入下一题（RESOLVE → 下一题 / FINISHED）。UI 在反馈展示完后调用。 */
+    operator fun invoke(state: StudySession): StudySession =
+        engine.reduce(state, SessionEvent.Advance)
+
+    /** 超时未答，按答错记。 */
+    fun timeout(state: StudySession): StudySession =
+        engine.reduce(state, SessionEvent.Timeout)
 }

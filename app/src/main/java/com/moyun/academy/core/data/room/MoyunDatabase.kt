@@ -9,34 +9,39 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import com.moyun.academy.core.data.room.dao.DeckDao
 import com.moyun.academy.core.data.room.dao.GameDao
 import com.moyun.academy.core.data.room.dao.LearningDao
-import com.moyun.academy.core.data.room.dao.ScholarDao
-import com.moyun.academy.core.data.room.entity.*
+import com.moyun.academy.core.data.room.entity.BattleAnswerEntity
+import com.moyun.academy.core.data.room.entity.CardEntity
+import com.moyun.academy.core.data.room.entity.ContentPackageEntity
+import com.moyun.academy.core.data.room.entity.DeckEntity
+import com.moyun.academy.core.data.room.entity.DeckKpEntity
+import com.moyun.academy.core.data.room.entity.KnowledgePointEntity
+import com.moyun.academy.core.data.room.entity.KpPrereqEntity
+import com.moyun.academy.core.data.room.entity.SrsStateEntity
+import com.moyun.academy.core.data.room.entity.UserProfileEntity
 
 /**
- * 墨韵书院本地数据库（第 16 节）。全部表一次建齐，v1 起定义显式 Migration 框架。
- * 不做云同步（Q7）；升级前提示导出备份（第 29 节）。
+ * 墨韵学习本地数据库（裁剪重构后）。
+ *
+ * 26 张表 → 9 张：只保留学习闭环、题库、复习排期、卡组与内容包。
+ * 游戏层（名士/抽卡/养成/成就/挑战/道具/货币/书院/编队）与 AI 配置的表全部移除。
+ *
+ * 版本 v8 → v9：纯删除表，不新增列。升级时把这 16 张游戏表 DROP 掉，
+ * 学习数据（知识点掌握度、卡、SRS 排期、卡组、作答记录）完整保留。
  */
 @Database(
     entities = [
         KnowledgePointEntity::class, KpPrereqEntity::class, CardEntity::class,
         SrsStateEntity::class, DeckEntity::class, DeckKpEntity::class,
-        BattleLogEntity::class, BattleAnswerEntity::class,
-        UserProfileEntity::class, PlayerStateEntity::class,
-        AchievementEntity::class, DailyQuestEntity::class, ChallengeEntity::class,
-        PlayerItemEntity::class,
+        BattleAnswerEntity::class,
         ContentPackageEntity::class,
-        ScholarEntity::class, ScholarKpEntity::class, ScholarProgressEntity::class,
-        GachaPoolEntity::class, PoolScholarEntity::class, DrawRecordEntity::class,
-        CurrencyEntity::class, PityCounterEntity::class, TeamMemberEntity::class,
-        AiModelConfigEntity::class
+        UserProfileEntity::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = true
 )
 abstract class MoyunDatabase : RoomDatabase() {
     abstract fun learningDao(): LearningDao
     abstract fun gameDao(): GameDao
-    abstract fun scholarDao(): ScholarDao
     abstract fun deckDao(): DeckDao
 
     companion object {
@@ -180,13 +185,47 @@ abstract class MoyunDatabase : RoomDatabase() {
         }
 
         /**
-         * 迁移框架（16.4）：每个 schema 变更必须追加一条显式 Migration + 迁移测试。
+         * v9（裁剪重构）：删除 16 张游戏层 / AI 层表，只留学习闭环所需。
+         *
+         * 纯 DROP，不改任何保留表的结构——掌握度、SRS 排期、卡组、作答记录原样保留。
+         * `knowledge_points.leafMilestoneAwarded` 列保留（重建表代价高、且它是无害的空列）。
+         *
+         * `battle_answers.battleId` 列语义升级为 sessionId（本场会话标识）：
+         * 统计页按它 GROUP BY 聚合出「场次」，取代原 battle_logs 提供的场次信息。
+         */
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 名士 / 抽卡 / 养成
+                db.execSQL("DROP TABLE IF EXISTS `scholars`")
+                db.execSQL("DROP TABLE IF EXISTS `scholar_kp`")
+                db.execSQL("DROP TABLE IF EXISTS `scholar_progress`")
+                db.execSQL("DROP TABLE IF EXISTS `gacha_pools`")
+                db.execSQL("DROP TABLE IF EXISTS `pool_scholar`")
+                db.execSQL("DROP TABLE IF EXISTS `draw_records`")
+                db.execSQL("DROP TABLE IF EXISTS `currency`")
+                db.execSQL("DROP TABLE IF EXISTS `pity_counter`")
+                db.execSQL("DROP TABLE IF EXISTS `team_members`")
+                // 任务 / 成就 / 挑战 / 道具 / 书院 / 场次汇总
+                db.execSQL("DROP TABLE IF EXISTS `battle_logs`")
+                db.execSQL("DROP TABLE IF EXISTS `player_state`")
+                db.execSQL("DROP TABLE IF EXISTS `achievements`")
+                db.execSQL("DROP TABLE IF EXISTS `daily_quests`")
+                db.execSQL("DROP TABLE IF EXISTS `challenges`")
+                db.execSQL("DROP TABLE IF EXISTS `player_items`")
+                // AI 配置
+                db.execSQL("DROP TABLE IF EXISTS `ai_model_config`")
+            }
+        }
+
+        /**
+         * 迁移框架：每个 schema 变更必须追加一条显式 Migration + 迁移测试。
          * 禁止破坏性重建（除非提供数据导出）。
          * 注意：声明顺序必须在各 Migration 之后，否则对象初始化时会拿到 null。
          */
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4,
-            MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8
+            MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
+            MIGRATION_7_8, MIGRATION_8_9
         )
     }
 }
