@@ -4,6 +4,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size as GeomSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -196,27 +201,57 @@ fun CodexScreen(
         }
         item { Spacer(Modifier.height(8.dp)) }
 
-        // 收集完成度
+        // 收集完成度（圆形进度条）
         item {
             Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
                 Column(Modifier.padding(16.dp)) {
                     Text("收集完成度", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         "知识点 ${ui.litKp}/${ui.totalKp} · 卡牌 ${ui.totalCards} 张",
-                        style = MaterialTheme.typography.bodyMedium
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Spacer(Modifier.height(10.dp))
-                    ui.domainStats.forEach { d ->
-                        Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-                            Text("${d.domain.code}", style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(32.dp))
-                            LinearProgressIndicator(
-                                progress = { if (d.total == 0) 0f else d.lit.toFloat() / d.total },
-                                modifier = Modifier.weight(1f).align(Alignment.CenterVertically)
+                    Spacer(Modifier.height(12.dp))
+                    // 总进度大圆环
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularPercentRing(
+                            percent = if (ui.totalKp == 0) 0f else ui.litKp.toFloat() / ui.totalKp,
+                            label = "总进度",
+                            size = 72.dp
+                        )
+                        Spacer(Modifier.width(16.dp))
+                        Column {
+                            Text(
+                                "${(if (ui.totalKp == 0) 0f else ui.litKp.toFloat() / ui.totalKp * 100).toInt()}%",
+                                style = MaterialTheme.typography.headlineMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
                             )
-                            Spacer(Modifier.width(8.dp))
-                            Text("${d.lit}/${d.total}", style = MaterialTheme.typography.labelSmall)
+                            Text(
+                                "已点亮 ${ui.litKp} / ${ui.totalKp} 知识点",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    // 八领域小圆环网格（每行 4 个）
+                    val rows = ui.domainStats.chunked(4)
+                    rows.forEach { row ->
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            row.forEach { d ->
+                                CircularPercentRing(
+                                    percent = if (d.total == 0) 0f else d.lit.toFloat() / d.total,
+                                    label = d.domain.code,
+                                    size = 52.dp
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
                     }
                 }
             }
@@ -367,4 +402,54 @@ private fun stateLabel(mastery: Float): String = when {
     mastery >= 0.8f -> "已点亮"
     mastery > 0f -> "学习中"
     else -> "未开始"
+}
+
+/**
+ * 圆形百分比进度环。
+ */
+@Composable
+private fun CircularPercentRing(
+    percent: Float,
+    label: String,
+    size: androidx.compose.ui.unit.Dp,
+    modifier: Modifier = Modifier
+) {
+    val p = percent.coerceIn(0f, 1f)
+    val strokePx = with(androidx.compose.ui.platform.LocalDensity.current) { (size * 0.1f).toPx() }
+    val trackColor = MaterialTheme.colorScheme.surfaceVariant
+    val progressColor = MaterialTheme.colorScheme.primary
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = modifier) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(size)) {
+            Canvas(Modifier.size(size)) {
+                val inset = strokePx / 2
+                drawArc(
+                    color = trackColor,
+                    startAngle = -90f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    style = Stroke(strokePx),
+                    topLeft = Offset(inset, inset),
+                    size = GeomSize(this.size.width - strokePx, this.size.height - strokePx)
+                )
+                drawArc(
+                    color = progressColor,
+                    startAngle = -90f,
+                    sweepAngle = 360f * p,
+                    useCenter = false,
+                    style = Stroke(strokePx, cap = StrokeCap.Round),
+                    topLeft = Offset(inset, inset),
+                    size = GeomSize(this.size.width - strokePx, this.size.height - strokePx)
+                )
+            }
+            val pctText = (p * 100).toInt().toString() + "%"
+            Text(
+                pctText,
+                style = if (size > 60.dp) MaterialTheme.typography.titleSmall
+                        else MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
 }
