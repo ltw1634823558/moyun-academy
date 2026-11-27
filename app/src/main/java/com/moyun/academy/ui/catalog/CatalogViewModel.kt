@@ -31,6 +31,11 @@ sealed interface CatalogLevel {
 data class CatalogUiState(
     val loading: Boolean = true,
     val tree: List<CatalogDomain> = emptyList(),
+    /** 职业路径（按职业方向学习）。 */
+    val paths: List<Pair<com.moyun.academy.core.data.CareerPath, Int>> = emptyList(),
+    /** 当前浏览的职业路径章节。 */
+    val pathChapters: List<CatalogChapter> = emptyList(),
+    val currentPathLabel: String = "",
     val level: CatalogLevel = CatalogLevel.Domains,
     /** 搜索词：非空时跨层级直接过滤知识点。 */
     val query: String = ""
@@ -60,6 +65,7 @@ data class CatalogUiState(
 class CatalogViewModel @Inject constructor(
     private val learningDao: LearningDao,
     private val chapterLabels: com.moyun.academy.core.data.ChapterLabelRepository,
+    private val careerPaths: com.moyun.academy.core.data.CareerPathRepository,
     private val refresh: DataRefreshSignal
 ) : ViewModel() {
 
@@ -85,15 +91,54 @@ class CatalogViewModel @Inject constructor(
                     lit = it.mastery >= CatalogTree.LIT_THRESHOLD
                 )
             }
+            val tree = CatalogTree.build(items) { chapter -> chapterLabels.labelOf(chapter) }
+            // 职业路径：统计每条路径包含的章节中实际存在的章数
+            val chapterMap = buildMap { tree.forEach { d -> d.chapters.forEach { c -> put(c.chapter, c) } } }
+            val validChapters = chapterMap.keys
+            val paths = careerPaths.all().map { path ->
+                path to careerPaths.chaptersIn(path, validChapters).size
+            }
             _ui.value = _ui.value.copy(
                 loading = false,
-                tree = CatalogTree.build(items) { chapter -> chapterLabels.labelOf(chapter) }
+                tree = tree,
+                paths = paths
             )
         }
     }
 
     fun openDomain(domain: Domain) {
         _ui.value = _ui.value.copy(level = CatalogLevel.Chapters(domain), query = "")
+    }
+
+    fun openPath(pathId: String) {
+        android.util.Log.d("CAREER", "openPath called: $pathId")
+        val path = careerPaths.byId(pathId)
+        if (path == null) {
+            android.util.Log.d("CAREER", "path NOT found for id=$pathId")
+            return
+        }
+        android.util.Log.d("CAREER", "path found: ${path.label}, chapters=${path.chapters.size}")
+        val chapterMap = buildMap { _ui.value.tree.forEach { d -> d.chapters.forEach { c -> put(c.chapter, c) } } }
+        val chapters = careerPaths.chaptersIn(path, chapterMap.keys).mapNotNull { chapterMap[it] }
+        android.util.Log.d("CAREER", "pathChapters: ${chapters.size}")
+        _ui.value = _ui.value.copy(
+            level = CatalogLevel.Domains,
+            pathChapters = chapters,
+            currentPathLabel = path.label,
+            query = ""
+        )
+    }
+
+    fun closePath() {
+        _ui.value = _ui.value.copy(pathChapters = emptyList(), currentPathLabel = "")
+    }
+
+    /** 取路径下全部知识点 id（供「练这个职业」）。 */
+    fun kpIdsOfPath(pathId: String): List<String> {
+        val path = careerPaths.byId(pathId) ?: return emptyList()
+        val chapterMap = buildMap { _ui.value.tree.forEach { d -> d.chapters.forEach { c -> put(c.chapter, c) } } }
+        return careerPaths.chaptersIn(path, chapterMap.keys)
+            .flatMap { chapterMap[it]?.kps?.map { kp -> kp.kpId } ?: emptyList() }
     }
 
     fun openChapter(chapter: String) {

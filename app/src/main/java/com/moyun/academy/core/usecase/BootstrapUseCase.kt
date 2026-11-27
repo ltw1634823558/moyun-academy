@@ -137,6 +137,18 @@ class BootstrapUseCase(
             //  生成器流、装饰器顺序、自定义上下文、类型注解运行期、编码边界、复杂度直觉）
             "content/d1-stdlib-v1.json",
             "content/d1-stdlib-supp-v1.json",
+            // D4.4 前端工程化与质量（MDN 锚点）
+            "content/d4-engineering-v1.json",
+            "content/d4-engineering-supp-v1.json",
+            // D5.4 可观测性与运维治理
+            "content/d5-observability-v1.json",
+            "content/d5-observability-supp-v1.json",
+            // D7.4 软件交付与发布工程
+            "content/d7-delivery-v1.json",
+            "content/d7-delivery-supp-v1.json",
+            // D8.4 安全工程实践（OWASP / NIST 锚点）
+            "content/d8-seceng-v1.json",
+            "content/d8-seceng-supp-v1.json",
             // 补卡包：给上面 242 个新 KP 各补第 3 张卡，凑满检定 3 题局。
             // 必须晚于其定义包——补卡包只挂既有 KP，定义包不在前面就导入失败。
         )
