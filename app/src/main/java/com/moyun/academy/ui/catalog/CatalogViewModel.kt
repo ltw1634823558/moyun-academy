@@ -59,6 +59,7 @@ data class CatalogUiState(
 @HiltViewModel
 class CatalogViewModel @Inject constructor(
     private val learningDao: LearningDao,
+    private val chapterLabels: com.moyun.academy.core.data.ChapterLabelRepository,
     private val refresh: DataRefreshSignal
 ) : ViewModel() {
 
@@ -84,7 +85,10 @@ class CatalogViewModel @Inject constructor(
                     lit = it.mastery >= CatalogTree.LIT_THRESHOLD
                 )
             }
-            _ui.value = _ui.value.copy(loading = false, tree = CatalogTree.build(items))
+            _ui.value = _ui.value.copy(
+                loading = false,
+                tree = CatalogTree.build(items) { chapter -> chapterLabels.labelOf(chapter) }
+            )
         }
     }
 

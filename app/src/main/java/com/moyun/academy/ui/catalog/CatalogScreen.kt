@@ -49,7 +49,7 @@ fun CatalogScreen(
                     when (val lv = ui.level) {
                         CatalogLevel.Domains -> "知识目录"
                         is CatalogLevel.Chapters -> "${lv.domain.code} ${lv.domain.label}"
-                        is CatalogLevel.KpList -> lv.chapter
+                        is CatalogLevel.KpList -> ui.currentChapter?.let { "${it.chapter} · ${it.label}" } ?: lv.chapter
                     },
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold
@@ -184,7 +184,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.kpLevel(
         Button(
             onClick = { onPracticeKpIds(ch.kps.map { it.kpId }, ch.chapter) },
             modifier = Modifier.fillMaxWidth()
-        ) { Text("练这一章（${ch.total} 个知识点）") }
+        ) { Text("练这一章：${ch.label}（${ch.total} 个知识点）") }
         Spacer(Modifier.height(16.dp))
     }
     items(ch.kps, key = { it.kpId }) { kp ->
@@ -244,7 +244,11 @@ private fun ChapterCard(ch: CatalogChapter, onClick: () -> Unit) {
     ) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(ch.chapter, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                Text(
+                    "${ch.chapter} · ${ch.label}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
                 Spacer(Modifier.height(2.dp))
                 Text(
                     "${ch.total} 个知识点 · ${ch.cardCount} 道题 · 已点亮 ${ch.lit}",

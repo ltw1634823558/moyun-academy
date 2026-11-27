@@ -104,6 +104,18 @@ class CatalogTreeTest {
     }
 
     @Test
+    fun `章名映射生效且缺失时回退为章号`() {
+        val labels = mapOf("D1.1" to "Python 语言核心")
+        val tree = CatalogTree.build(
+            listOf(kp("D1.1.1.001"), kp("D1.2.1.001"))
+        ) { c -> labels[c] ?: c }
+        val chapters = tree.single().chapters
+        assertThat(chapters[0].label).isEqualTo("Python 语言核心")
+        // 未配置的章回退为章号，不抛异常
+        assertThat(chapters[1].label).isEqualTo("D1.2")
+    }
+
+    @Test
     fun `章号与领域码提取`() {
         assertThat(CatalogTree.chapterOf("D1.4.002.001")).isEqualTo("D1.4")
         assertThat(CatalogTree.domainCodeOf("D1.4.002.001")).isEqualTo("D1")

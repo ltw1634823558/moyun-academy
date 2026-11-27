@@ -33,6 +33,8 @@ data class CatalogKp(
 data class CatalogChapter(
     val chapter: String,
     val domain: Domain,
+    /** 人类可读的章名（如「Python 语言核心」）；缺失时等于章号。 */
+    val label: String,
     val kps: List<CatalogKp>
 ) {
     val total: Int get() = kps.size
@@ -88,7 +90,11 @@ object CatalogTree {
      * 排序口径：领域按 [Domain.ordinal]，章号按**数值**（D2.10 排在 D2.2 之后），
      * KP 按 kp_id 升序。复用 [ChapterOrdering] 避免与图谱的章序口径漂移。
      */
-    fun build(kps: List<CatalogKp>): List<CatalogDomain> =
+    fun build(
+        kps: List<CatalogKp>,
+        /** 章号 → 章名；缺省时章名等于章号，不抛异常。 */
+        labelOf: (String) -> String = { it }
+    ): List<CatalogDomain> =
         kps.groupBy { domainCodeOf(it.kpId) }
             .toList()
             .sortedBy { (code, _) -> Domain.from(code).ordinal }
@@ -101,6 +107,7 @@ object CatalogTree {
                         CatalogChapter(
                             chapter = chapter,
                             domain = domain,
+                            label = labelOf(chapter),
                             kps = chapterKps.sortedBy { it.kpId }
                         )
                     }
