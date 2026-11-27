@@ -38,13 +38,17 @@ class CareerPathRepository @Inject constructor(
 
     fun byId(id: String): CareerPath? = paths.firstOrNull { it.id == id }
 
-    /**
-     * 取路径下实际存在的章号。
-     *
-     * @param validChapters 内容里确实存在的章号（由 CatalogTree 提供）
-     */
-    fun chaptersIn(path: CareerPath, validChapters: Set<String>): List<String> =
-        path.chapters.filter { it in validChapters }
+    companion object {
+        private const val ASSET = "config/career_paths.json"
+
+        /**
+         * 取路径下实际存在的章号。
+         *
+         * @param validChapters 内容里确实存在的章号（由 CatalogTree 提供）
+         */
+        fun chaptersIn(path: CareerPath, validChapters: Set<String>): List<String> =
+            path.chapters.filter { it in validChapters }
+    }
 
     private fun load(): List<CareerPath> {
         val root = runCatching {
@@ -61,9 +65,5 @@ class CareerPathRepository @Inject constructor(
                 chapters = obj["chapters"]?.jsonArray?.map { it.jsonPrimitive.content } ?: emptyList()
             )
         }
-    }
-
-    private companion object {
-        const val ASSET = "config/career_paths.json"
     }
 }

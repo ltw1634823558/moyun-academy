@@ -96,7 +96,7 @@ class CatalogViewModel @Inject constructor(
             val chapterMap = buildMap { tree.forEach { d -> d.chapters.forEach { c -> put(c.chapter, c) } } }
             val validChapters = chapterMap.keys
             val paths = careerPaths.all().map { path ->
-                path to careerPaths.chaptersIn(path, validChapters).size
+                path to com.moyun.academy.core.data.CareerPathRepository.chaptersIn(path, validChapters).size
             }
             _ui.value = _ui.value.copy(
                 loading = false,
@@ -116,7 +116,7 @@ class CatalogViewModel @Inject constructor(
             return
         }
         val chapterMap = buildMap { _ui.value.tree.forEach { d -> d.chapters.forEach { c -> put(c.chapter, c) } } }
-        val chapters = careerPaths.chaptersIn(path, chapterMap.keys).mapNotNull { chapterMap[it] }
+        val chapters = com.moyun.academy.core.data.CareerPathRepository.chaptersIn(path, chapterMap.keys).mapNotNull { chapterMap[it] }
         _ui.value = _ui.value.copy(
             level = CatalogLevel.Domains,
             pathChapters = chapters,
@@ -133,7 +133,7 @@ class CatalogViewModel @Inject constructor(
     fun kpIdsOfPath(pathId: String): List<String> {
         val path = careerPaths.byId(pathId) ?: return emptyList()
         val chapterMap = buildMap { _ui.value.tree.forEach { d -> d.chapters.forEach { c -> put(c.chapter, c) } } }
-        return careerPaths.chaptersIn(path, chapterMap.keys)
+        return com.moyun.academy.core.data.CareerPathRepository.chaptersIn(path, chapterMap.keys)
             .flatMap { chapterMap[it]?.kps?.map { kp -> kp.kpId } ?: emptyList() }
     }
 
