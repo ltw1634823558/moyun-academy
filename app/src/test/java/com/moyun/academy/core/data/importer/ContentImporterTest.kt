@@ -117,17 +117,4 @@ class ContentImporterTest {
         assertThat(dao.captured.all { it.generatedBy == "manual" && it.status == 1 }).isTrue()
     }
 
-    @Test
-    fun `全卡池首启全部开放且覆盖领域`() {
-        val pools = com.moyun.academy.core.data.StaticContent.allPools
-        val base = pools.filter { it.specialty == null }
-        val specialty = pools.filter { it.specialty != null }
-        assertThat(base).hasSize(10) // 常驻 + D1..D8 + 新手，保持既有数量
-        assertThat(specialty.size).isAtLeast(20) // P36：按二级领域细分的专精池
-        assertThat(pools.all { it.isOpen }).isTrue() // 11A.3：新增时即开放，无前置解锁
-        assertThat(pools.any { it.isNewbie }).isTrue()
-        assertThat(base.count { it.domain != null }).isEqualTo(8)
-        assertThat(pools.all { it.members.isNotEmpty() }).isTrue()
-        assertThat(specialty.map { it.id }.toSet().size).isEqualTo(specialty.size)
-    }
 }

@@ -154,9 +154,6 @@ tasks.withType<Test>().configureEach {
     inputs.dir(layout.projectDirectory.dir("src/main/assets"))
         .withPropertyName("contentAssets")
         .withPathSensitivity(PathSensitivity.RELATIVE)
-    // 美术资源：ArtManifestTest 用 sha256 校验 art_manifest.json 与真实图片是否一致。
-    // 不声明的话「换了图但没刷新清单」不会被测试发现（实测踩到过）。
-    inputs.dir(layout.projectDirectory.dir("src/main/res/drawable-nodpi"))
-        .withPropertyName("artDrawables")
-        .withPathSensitivity(PathSensitivity.RELATIVE)
+    // 美术资源声明已移除：drawable-nodpi 目录随 D 模块（BOSS 立绘 / 卡池 Banner / 名士立绘）
+    // 一起删除，ArtManifestTest 亦已移除。Gradle 对不存在的输入目录会直接判定任务配置失败。
 }

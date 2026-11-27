@@ -1,10 +1,7 @@
 package com.moyun.academy.core.data.backup
 
 import com.google.common.truth.Truth.assertThat
-import com.moyun.academy.core.data.room.entity.CurrencyEntity
-import com.moyun.academy.core.data.room.entity.ScholarProgressEntity
 import com.moyun.academy.core.usecase.BackupUseCase
-import com.moyun.academy.core.usecase.BackupValidator
 import kotlinx.serialization.encodeToString
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -193,17 +190,13 @@ class BackupCryptoTest {
     // ---------------- 端到端：加密不破坏校验链 ----------------
 
     @Test
-    fun `加密往返后的备份仍能通过 BackupValidator 校验`() {
+    fun `加密往返后的备份字段完整可解析`() {
         val payload = BackupUseCase.Payload(
             exportedAt = 1_700_000_000_000L,
             kps = listOf(
                 BackupUseCase.KpProgress("D3.1.1.001", 0.75f, 3),
                 BackupUseCase.KpProgress("D2.1.1.001", 0.2f, 1)
             ),
-            progress = listOf(ScholarProgressEntity(scholarId = "sch_net", owned = true)),
-            currency = CurrencyEntity(userId = "me", token = 888, leaf = 12),
-            pity = emptyList(),
-            battles = emptyList(),
             srs = listOf(
                 BackupUseCase.SrsSnapshot("D3.1.1.001-C1", 2.5f, 3, 2, 1_700_000_000_000L, 0)
             )
@@ -213,11 +206,9 @@ class BackupCryptoTest {
         val container = BackupContainer.encode(json, "moyun-2026")
         val restored = BackupContainer.decode(container, "moyun-2026")
 
-        val summary = BackupValidator.validate(restored).getOrElse {
-            error("加密往返后校验失败：${it.message}")
-        }
-        assertThat(summary.kpCount).isEqualTo(2)
-        assertThat(summary.srsCount).isEqualTo(1)
+        val parsed = BackupUseCase.json.decodeFromString<BackupUseCase.Payload>(restored)
+        assertThat(parsed.kps).hasSize(2)
+        assertThat(parsed.srs).hasSize(1)
         // 加密只发生在字节层，内存里的文本必须一字不差
         assertThat(restored).isEqualTo(json)
     }
