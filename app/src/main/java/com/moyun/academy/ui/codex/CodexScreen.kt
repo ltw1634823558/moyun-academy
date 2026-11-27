@@ -167,6 +167,8 @@ class CodexViewModel @Inject constructor(
 @Composable
 fun CodexScreen(
     onBack: () -> Unit,
+    /** 从这个知识点直接开一局测验（图谱节点与图鉴列表共用同一入口）。 */
+    onQuizKp: (String, String) -> Unit = { _, _ -> },
     vm: CodexViewModel = hiltViewModel()
 ) {
     val ui by vm.ui.collectAsState()
@@ -317,7 +319,16 @@ fun CodexScreen(
                     Text(item.statement, style = MaterialTheme.typography.bodySmall)
                 }
             },
-            confirmButton = { TextButton(onClick = { vm.select(null) }) { Text("关闭") } }
+            confirmButton = {
+                Row {
+                    Button(onClick = {
+                        vm.select(null)
+                        onQuizKp(item.kpId, item.title)
+                    }) { Text("测验这个知识点") }
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(onClick = { vm.select(null) }) { Text("关闭") }
+                }
+            }
         )
     }
 }

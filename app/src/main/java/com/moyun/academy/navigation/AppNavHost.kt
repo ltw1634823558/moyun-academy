@@ -214,7 +214,19 @@ fun AppNavHost() {
                 )
             }
             composable(Routes.CODEX) {
-                CodexScreen(onBack = { navController.popBackStack() })
+                CodexScreen(
+                    onBack = { navController.popBackStack() },
+                    onQuizKp = { kpId, title ->
+                        studyIntent = StudyIntent(
+                            practice = true,
+                            strategy = StartSessionUseCase.PickStrategy.DECK,
+                            deckKpIds = listOf(kpId),
+                            limit = 10,
+                            sourceLabel = title
+                        )
+                        navController.navigate(Routes.STUDY)
+                    }
+                )
             }
             composable(Routes.DECKS) {
                 DeckListScreen(
