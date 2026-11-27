@@ -43,7 +43,8 @@ data class HomeUiState(
 class HomeViewModel @Inject constructor(
     private val learningDao: LearningDao,
     private val gameDao: GameDao,
-    private val refresh: DataRefreshSignal
+    private val refresh: DataRefreshSignal,
+    private val bootstrapState: com.moyun.academy.core.data.BootstrapState
 ) : ViewModel() {
 
     private val _ui = MutableStateFlow(HomeUiState())
@@ -51,8 +52,11 @@ class HomeViewModel @Inject constructor(
 
     init {
         load()
+        viewModelScope.launch { refresh.events.collect { load() } }
+        // 首启内容导入是异步的：ViewModel 可能在导入完成前就把 0/0 缓存下来了。
+        // 订阅「内容已就绪」信号后再重载一次，否则首页会长期显示导入前的旧数字。
         viewModelScope.launch {
-            refresh.events.collect { load() }
+            bootstrapState.ready.collect { ready -> if (ready) load() }
         }
     }
 

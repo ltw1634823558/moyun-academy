@@ -331,7 +331,8 @@ private fun ChapterGraphCard(chapter: ChapterGraph, onNodeClick: (PlacedNode) ->
                 nodes = chapter.nodes,
                 edges = chapter.edges,
                 onNodeClick = onNodeClick,
-                nodeHeight = maxOf(200, (chapter.nodes.maxOfOrNull { it.layer } ?: 0) * 68 + 120)
+                // 高度由画布按内容行数自适应（层内会折行），这里只给最小可视高度
+                nodeHeight = 200
             )
         }
     }

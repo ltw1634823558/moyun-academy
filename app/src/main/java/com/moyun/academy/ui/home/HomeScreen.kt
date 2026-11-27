@@ -99,12 +99,13 @@ fun HomeScreen(
         item {
             Text("快捷入口", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(8.dp))
+            // 图谱放在最前：它是最需要「一眼能看到入口」的功能；其余按使用频率排序。
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item { AssistChip(onClick = onOpenGraph, label = { Text("知识图谱") }) }
                 item { AssistChip(onClick = onOpenPractice, label = { Text("专项练习") }) }
                 item { AssistChip(onClick = onOpenWrongBook, label = { Text("错题本") }) }
                 item { AssistChip(onClick = onOpenDecks, label = { Text("我的卡组") }) }
                 item { AssistChip(onClick = onOpenCodex, label = { Text("图鉴") }) }
-                item { AssistChip(onClick = onOpenGraph, label = { Text("知识图谱") }) }
             }
         }
 

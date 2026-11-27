@@ -50,7 +50,9 @@ fun KnowledgeGraphCanvas(
     edges: List<com.moyun.academy.core.domain.GraphEdge>,
     onNodeClick: (PlacedNode) -> Unit,
     modifier: Modifier = Modifier,
-    nodeHeight: Int = 260
+    nodeHeight: Int = 260,
+    /** 内容行数超过该值时不再继续增高，改由双指缩放查看。 */
+    maxHeightDp: Int = 420
 ) {
     if (nodes.isEmpty()) {
         Surface(
@@ -74,21 +76,30 @@ fun KnowledgeGraphCanvas(
     val labelColor = MaterialTheme.colorScheme.onSurface
     val dimColor = MaterialTheme.colorScheme.onSurfaceVariant
 
-    // 布局参数（像素）
-    val nodeW = 76f
-    val nodeH = 44f
-    val gapX = 26f
-    val gapY = 62f
+    // 布局参数（像素）。节点宽度需容纳「6 个汉字 + 边距」，否则文字会溢出框外造成
+    // 相邻节点视觉重叠（真机走查发现的缺陷）。
+    val nodeW = 108f
+    val nodeH = 46f
+    val gapX = 18f
+    val gapY = 58f
 
-    // 按层分组，层内按 kpId 排序保证可复现
+    // 按层分组，层内按 kpId 排序保证可复现。
+    // 同层节点过多时横向必然溢出（一章 25 个点常常只有 3 层），因此按 maxPerRow 折行：
+    // 每一层内部可以占多行，横向宽度恒定，纵向按需增长。
     val byLayer = remember(nodes) {
         nodes.groupBy { it.layer }.toSortedMap().mapValues { (_, v) -> v.sortedBy { it.kpId } }
     }
+    // 画布可用宽度（px）决定每行最多放几个节点
+    val availableW = with(androidx.compose.ui.platform.LocalDensity.current) { 320.dp.toPx() }
+    val maxPerRow = ((availableW / (nodeW + gapX)).toInt()).coerceAtLeast(2)
     val layerCount = (byLayer.keys.maxOrNull() ?: 0) + 1
-    val maxRowCount = byLayer.values.maxOfOrNull { it.size } ?: 1
 
-    val contentW = maxRowCount * (nodeW + gapX)
-    val contentH = layerCount * (nodeH + gapY)
+    // 每层的实际占用行数（一行 maxPerRow 个）
+    val layerRows = byLayer.mapValues { (_, v) -> (v.size + maxPerRow - 1) / maxPerRow }
+    val totalRows = layerRows.values.sum().coerceAtLeast(1)
+
+    val contentW = maxPerRow * (nodeW + gapX)
+    val contentH = totalRows * (nodeH + gapY)
 
     // 视口变换：缩放 + 平移
     var scale by remember { mutableStateOf(1f) }
@@ -98,23 +109,37 @@ fun KnowledgeGraphCanvas(
         offset += panChange
     }
 
-    // 节点中心坐标（内容坐标系）
-    val centers = remember(byLayer) {
+    // 节点中心坐标（内容坐标系）：按层→行→列三层遍历，层内超宽自动折行
+    val centers = remember(byLayer, maxPerRow) {
         buildMap {
-            byLayer.forEach { (layer, row) ->
-                val rowWidth = row.size * (nodeW + gapX) - gapX
-                val startX = (contentW - rowWidth) / 2f
-                row.forEachIndexed { i, n ->
-                    put(n.kpId, Offset(startX + i * (nodeW + gapX) + nodeW / 2f, layer * (nodeH + gapY) + nodeH / 2f))
+            var rowCursor = 0 // 全局行游标（跨层累计）
+            byLayer.forEach { (_, layerNodes) ->
+                layerNodes.chunked(maxPerRow).forEachIndexed { _, chunk ->
+                    val rowWidth = chunk.size * (nodeW + gapX) - gapX
+                    val startX = (contentW - rowWidth) / 2f
+                    chunk.forEachIndexed { i, n ->
+                        put(
+                            n.kpId,
+                            Offset(
+                                startX + i * (nodeW + gapX) + nodeW / 2f,
+                                rowCursor * (nodeH + gapY) + nodeH / 2f
+                            )
+                        )
+                    }
+                    rowCursor++
                 }
             }
         }
     }
 
+    // 高度随内容行数增长，但不超过 maxHeightDp，避免单章过高把列表撑爆
+    val canvasHeightDp = ((totalRows * (nodeH + gapY)) / with(androidx.compose.ui.platform.LocalDensity.current) { density }
+        ).toInt().coerceIn(nodeHeight, maxHeightDp)
+
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(nodeHeight.dp)
+            .height(canvasHeightDp.dp)
             .transformable(transformState)
             .pointerInput(nodes, scale, offset) {
                 detectTapGestures { tap ->
@@ -131,7 +156,7 @@ fun KnowledgeGraphCanvas(
                 }
             }
     ) {
-        Canvas(modifier = Modifier.fillMaxWidth().height(nodeHeight.dp)) {
+        Canvas(modifier = Modifier.fillMaxWidth().height(canvasHeightDp.dp)) {
             withTransform({ translate(offset.x, offset.y); scale(scale, scale, Offset.Zero) }) {
                 // 1) 连线
                 edges.forEach { e ->
@@ -184,7 +209,9 @@ private fun DrawScope.drawNodeText(
     labelColor: Color,
     dimColor: Color
 ) {
-    val title = node.title.take(6)
+    // 9sp 汉字约 9px 宽，留 8px 边距 → 可容纳约 (nodeW-8)/9 个字
+    val maxChars = (((w - 8f) / 9.4f).toInt()).coerceAtLeast(3)
+    val title = if (node.title.length > maxChars) node.title.take(maxChars - 1) + '…' else node.title
     val titleLayout = measurer.measure(
         text = title,
         style = TextStyle(fontSize = 9.sp, color = labelColor)
