@@ -1,0 +1,199 @@
+package com.moyun.academy.ui.study
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.moyun.academy.core.data.DataRefreshSignal
+import com.moyun.academy.core.data.SessionStore
+import com.moyun.academy.core.model.Card
+import com.moyun.academy.core.model.CardType
+import com.moyun.academy.core.model.StudySession
+import com.moyun.academy.core.model.StudyResult
+import com.moyun.academy.core.usecase.SettleSessionUseCase
+import com.moyun.academy.core.usecase.StartSessionUseCase
+import com.moyun.academy.core.usecase.SubmitAnswerUseCase
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+/** 答题反馈（用于选项高亮与正误提示）。 */
+data class AnswerFeedback(
+    val cardId: String,
+    val correct: Boolean,
+    val correctIndexes: List<Int>,
+    val explanation: String,
+    val selected: List<Int>
+)
+
+/** 结算数据（携带回炉结果，供结算页展示）。 */
+data class SettleUi(
+    val result: StudyResult,
+    val practice: Boolean,
+    val remediatedTitles: List<String> = emptyList()
+)
+
+data class StudyUiState(
+    val loading: Boolean = true,
+    val error: String? = null,
+    val session: StudySession? = null,
+    val feedback: AnswerFeedback? = null,
+    val settle: SettleUi? = null,
+    /** 代码题试运行输出（C10）。 */
+    val codeOutput: List<String> = emptyList(),
+    val codeRunning: Boolean = false
+)
+
+/**
+ * 答题页 ViewModel（替代原 BattleViewModel）。
+ *
+ * 与原版差异：不再有名士编队、怒气、绝杀、BOSS 演出；只负责
+ * 取题 → 判分 → 显示反馈 → 下一题 → 结算落库。
+ */
+@HiltViewModel
+class StudyViewModel @Inject constructor(
+    private val startSession: StartSessionUseCase,
+    private val submitAnswer: SubmitAnswerUseCase,
+    private val settleSession: SettleSessionUseCase,
+    private val sessionStore: SessionStore,
+    private val refresh: DataRefreshSignal
+) : ViewModel() {
+
+    private val _ui = MutableStateFlow(StudyUiState())
+    val ui: StateFlow<StudyUiState> = _ui.asStateFlow()
+
+    private var cardStartAt: Long = System.currentTimeMillis()
+
+    /** 启动一次日常复习（SRS 到期优先 + 补练）。 */
+    fun startDaily(limit: Int = 5) = start(StartSessionUseCase.Params(limit = limit))
+
+    /** 启动专项练习（练习局不落库）。 */
+    fun startPractice(
+        strategy: StartSessionUseCase.PickStrategy,
+        limit: Int = 5,
+        domain: com.moyun.academy.core.model.Domain? = null,
+        type: CardType? = null
+    ) = start(
+        StartSessionUseCase.Params(
+            limit = limit,
+            strategy = strategy,
+            domainFilter = domain,
+            typeFilter = type,
+            practice = true
+        )
+    )
+
+    /** 启动自选卡组（默认自测，不落库）。 */
+    fun startDeck(deckKpIds: List<String>, practice: Boolean = true, limit: Int = 5) =
+        start(
+            StartSessionUseCase.Params(
+                limit = limit,
+                strategy = StartSessionUseCase.PickStrategy.DECK,
+                deckKpIds = deckKpIds,
+                practice = practice
+            )
+        )
+
+    /** 错误页返回后重新开一局。 */
+    private fun start(params: StartSessionUseCase.Params) {
+        viewModelScope.launch {
+            _ui.value = StudyUiState(loading = true)
+            startSession(params)
+                .onSuccess { session ->
+                    cardStartAt = System.currentTimeMillis()
+                    sessionStore.save(session)
+                    _ui.value = StudyUiState(loading = false, session = session)
+                }
+                .onFailure { e ->
+                    _ui.value = StudyUiState(loading = false, error = e.message ?: "开局失败")
+                }
+        }
+    }
+
+    /** 退出重进：尝试恢复上次未完成的会话。 */
+    fun restore(): Boolean {
+        val restored = sessionStore.load() ?: return false
+        cardStartAt = System.currentTimeMillis()
+        _ui.value = StudyUiState(loading = false, session = restored.state)
+        return true
+    }
+
+    /**
+     * 提交本题作答。
+     *
+     * 判分在此处完成（各题型规则不同），引擎只接收 correct 布尔值。
+     */
+    fun answer(card: Card, selected: List<Int>, text: String = "") {
+        val state = _ui.value.session ?: return
+        if (state.phase != StudySession.Phase.QUESTION_SHOW) return
+
+        val correct = when (card.type) {
+            CardType.SINGLE_CHOICE, CardType.TRUE_FALSE ->
+                selected.sorted() == card.correctOptionIndexes.sorted()
+            CardType.MULTIPLE_CHOICE ->
+                selected.sorted() == card.correctOptionIndexes.sorted()
+            CardType.FILL_BLANK, CardType.CODE_FILL, CardType.CODE_OUTPUT ->
+                text.trim().equals(card.options.getOrNull(card.correctOptionIndexes.firstOrNull() ?: 0)?.trim(), ignoreCase = true)
+            CardType.SCENARIO ->
+                selected.sorted() == card.correctOptionIndexes.sorted()
+            // 匹配/排序/代码实现：由 UI 侧组装 selected 后比较（简化实现见各自编辑器）。
+            CardType.MATCHING, CardType.ORDERING ->
+                selected == card.correctOptionIndexes
+            CardType.CODE_IMPL ->
+                selected.sorted() == card.correctOptionIndexes.sorted()
+        }
+
+        val costMs = System.currentTimeMillis() - cardStartAt
+        val next = submitAnswer(state, SubmitAnswerUseCase.Answer(card.cardId, correct, costMs))
+        sessionStore.save(next)
+        _ui.value = _ui.value.copy(
+            session = next,
+            feedback = AnswerFeedback(
+                cardId = card.cardId,
+                correct = correct,
+                correctIndexes = card.correctOptionIndexes,
+                explanation = card.explanation,
+                selected = selected
+            )
+        )
+    }
+
+    /** 进入下一题；最后一题则结算。 */
+    fun advance() {
+        val state = _ui.value.session ?: return
+        val next = submitAnswer(state)
+        sessionStore.save(next)
+        _ui.value = _ui.value.copy(session = next, feedback = null, codeOutput = emptyList())
+        if (next.isFinished) settle()
+    }
+
+    /** 结算：写 SRS / 战绩 / 掌握度 / 回炉。练习局自动跳过落库。 */
+    private fun settle() {
+        val state = _ui.value.session ?: return
+        viewModelScope.launch {
+            val outcome = runCatching { settleSession(SettleSessionUseCase.Params(state)) }.getOrNull()
+            sessionStore.clear()
+            refresh.notifyChanged()
+            _ui.value = _ui.value.copy(
+                settle = SettleUi(
+                    result = state.toResult(),
+                    practice = state.practice,
+                    remediatedTitles = outcome?.remediated?.groups?.map { it.kpTitle }.orEmpty()
+                )
+            )
+        }
+    }
+
+    /** 放弃本场（不结算）。 */
+    fun abandon() {
+        sessionStore.clear()
+        _ui.value = StudyUiState(loading = false, error = "已退出本场")
+    }
+
+    /** 代码题试运行结果回填。 */
+    fun setCodeOutput(lines: List<String>, running: Boolean = false) {
+        _ui.value = _ui.value.copy(codeOutput = lines, codeRunning = running)
+    }
+}
+

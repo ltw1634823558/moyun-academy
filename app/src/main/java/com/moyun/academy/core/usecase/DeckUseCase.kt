@@ -148,12 +148,10 @@ class DeckUseCase @Inject constructor(
         val kpIds = deckDao.kpIdsOf(deckId)
         practiceStore.set(
             PracticeConfigStore.Config(
-                strategy = StartBattleUseCase.PickStrategy.DECK,
+                strategy = "DECK",
                 practice = practice,
                 limit = limit.coerceIn(1, 20),
-                source = PracticeConfigStore.Source.DECK,
-                deckKpIds = kpIds,
-                deckName = item.name
+                deckKpIds = kpIds
             )
         )
     }

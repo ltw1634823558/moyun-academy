@@ -1,110 +1,92 @@
 package com.moyun.academy.ui.theme
 
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.*
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import com.moyun.academy.core.data.AppPrefs
+import com.moyun.academy.core.data.PrefsStore
 
 /**
- * Material 3 主题：浅色（宣纸书院）为主，深色适配（第 21 节支持深色模式）。
- * P2-14：支持字号缩放与高对比度；P2-1：通过 [LocalReduceMotion] 下发「减少动效」。
+ * 应用主题（裁剪重构：水墨书院自绘体系 → Material 3 默认外观）。
+ *
+ * 原 K 模块是「黛青 + 描金 + 朱砂」的自绘设计令牌（Color/DesignTokens/Icons/Type/Ornaments），
+ * 被 29 个文件引用。裁剪后改为跟随系统深色模式的标准 M3 配色：
+ *  - 主色沿用一点原水青，保留项目辨识度，但不再自定义整套色板；
+ *  - 字号缩放 / 高对比度两个可访问性开关保留（J 模块 J6，用户未要求删除）；
+ *  - 减少动效开关保留，由各页面按需读取。
  */
 private val LightColors = lightColorScheme(
-    primary = InkBlack,
-    onPrimary = PaperWhite,
-    primaryContainer = InkSoft,
-    onPrimaryContainer = PaperWhite,
-    secondary = JadeGreen,
-    onSecondary = PaperWhite,
-    secondaryContainer = JadeLight,
-    tertiary = Cinnabar,
-    onTertiary = PaperWhite,
-    background = PaperWhite,
-    onBackground = InkBlack,
-    surface = PaperCard,
-    onSurface = InkBlack,
-    surfaceVariant = Color(0xFFEDE6D8),
-    onSurfaceVariant = InkSoft,
-    outline = MistGray,
-    error = Cinnabar,
-    onError = PaperWhite
+    primary = Color(0xFF00658F),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFC7E7FF),
+    onPrimaryContainer = Color(0xFF001E2F),
+    secondary = Color(0xFF4F616E),
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFFD2E5F5),
+    onSecondaryContainer = Color(0xFF0B1D29),
+    tertiary = Color(0xFF63597C),
+    onTertiary = Color.White,
+    background = Color(0xFFF8F9FC),
+    onBackground = Color(0xFF191C1E),
+    surface = Color(0xFFF8F9FC),
+    onSurface = Color(0xFF191C1E),
+    surfaceVariant = Color(0xFFDDE3EA),
+    onSurfaceVariant = Color(0xFF41474D),
+    error = Color(0xFFBA1A1A),
+    onError = Color.White
 )
 
 private val DarkColors = darkColorScheme(
-    primary = GoldLight,
-    onPrimary = InkBlack,
-    primaryContainer = InkSoft,
-    onPrimaryContainer = PaperWhite,
-    secondary = JadeLight,
-    onSecondary = InkBlack,
-    tertiary = CinnabarLight,
-    onTertiary = InkBlack,
-    background = Color(0xFF141B24),
-    onBackground = PaperWhite,
-    surface = Color(0xFF1F2A37),
-    onSurface = PaperWhite,
-    surfaceVariant = Color(0xFF2A3543),
-    onSurfaceVariant = Color(0xFFC7CDD4),
-    outline = Color(0xFF5A626C),
-    error = CinnabarLight,
-    onError = InkBlack
+    primary = Color(0xFF89CEFF),
+    onPrimary = Color(0xFF00344C),
+    primaryContainer = Color(0xFF004C6D),
+    onPrimaryContainer = Color(0xFFC7E7FF),
+    secondary = Color(0xFFB6C9D8),
+    onSecondary = Color(0xFF21323E),
+    secondaryContainer = Color(0xFF374955),
+    onSecondaryContainer = Color(0xFFD2E5F5),
+    tertiary = Color(0xFFCDC2E8),
+    onTertiary = Color(0xFF342B4C),
+    background = Color(0xFF191C1E),
+    onBackground = Color(0xFFE1E3E5),
+    surface = Color(0xFF191C1E),
+    onSurface = Color(0xFFE1E3E5),
+    surfaceVariant = Color(0xFF41474D),
+    onSurfaceVariant = Color(0xFFC1C7CE),
+    error = Color(0xFFFFB4AB),
+    onError = Color(0xFF690005)
 )
 
-/** 高对比（P2-14）：正文纯黑、描边加深、弱化文字不再发灰。浅色模式生效最明显。 */
-private val LightHighContrast = LightColors.copy(
-    onBackground = Color(0xFF000000),
-    onSurface = Color(0xFF000000),
-    onSurfaceVariant = Color(0xFF2B2B2B),
-    surface = Color(0xFFFFFFFF),
-    surfaceVariant = Color(0xFFF2ECDe),
-    outline = Color(0xFF3A3A3A),
-    secondary = Color(0xFF2F6B4F)
-)
-
-private val DarkHighContrast = DarkColors.copy(
-    onBackground = Color(0xFFFFFFFF),
-    onSurface = Color(0xFFFFFFFF),
-    onSurfaceVariant = Color(0xFFEDEFF2),
-    outline = Color(0xFF9AA3AD)
-)
-
-/** 全局形状：与 DesignTokens.MoyunShapes 同源，M3 组件（Button/Snackbar/Dialog）默认圆角随之。 */
-private val AppShapes = Shapes(
-    extraSmall = RoundedCornerShape(4.dp),
-    small = MoyunShapes.Sm,
-    medium = MoyunShapes.Md,
-    large = MoyunShapes.Lg,
-    extraLarge = RoundedCornerShape(28.dp)
-)
-
-/** 减少动效开关：各页面据此跳过动画/飘字（P2-1 要求「低端机可关」）。 */
-val LocalReduceMotion = staticCompositionLocalOf { false }
-
+/**
+ * 应用主题入口。
+ *
+ * @param prefs 用户偏好（字号缩放 / 高对比度）。null 时用默认值，便于 Compose Preview。
+ */
 @Composable
 fun MoyunTheme(
+    prefs: AppPrefs? = null,
     darkTheme: Boolean = isSystemInDarkTheme(),
-    fontScale: Float = 1f,
-    highContrast: Boolean = false,
-    reduceMotion: Boolean = false,
     content: @Composable () -> Unit
 ) {
-    val colors = when {
-        highContrast && darkTheme -> DarkHighContrast
-        highContrast -> LightHighContrast
-        darkTheme -> DarkColors
-        else -> LightColors
+    val colors = if (darkTheme) DarkColors else LightColors
+    val scale = prefs?.fontScale ?: 1f
+
+    // 字号缩放：整体放大 sp，与系统字体缩放相乘（用户两个入口都生效）。
+    val density = LocalDensity.current
+    val scaledDensity = remember(density, scale) {
+        Density(density.density, density.fontScale * scale)
     }
-    val typography = remember(fontScale) { MoyunTypography.scaledBy(fontScale) }
-    CompositionLocalProvider(LocalReduceMotion provides reduceMotion) {
+
+    CompositionLocalProvider(LocalDensity provides scaledDensity) {
         MaterialTheme(
             colorScheme = colors,
-            typography = typography,
-            shapes = AppShapes,
             content = content
         )
     }

@@ -2,43 +2,24 @@ package com.moyun.academy.core.usecase
 
 import android.content.Context
 import com.moyun.academy.core.data.BootstrapState
-import com.moyun.academy.core.data.StaticContent
 import com.moyun.academy.core.data.importer.ContentImporter
-import com.moyun.academy.core.data.room.dao.GameDao
-import com.moyun.academy.core.data.room.dao.ScholarDao
-import com.moyun.academy.core.data.room.entity.*
-import com.moyun.academy.core.data.toEntity
 
 /**
- * 首次启动引导（P1 数据接入）：把 assets 中的 D3/D6 骨架内容包导入 Room，并初始化
- * 玩家/货币/名士主表与进度/全卡池/每日任务。所有步骤幂等，可安全重复调用。
+ * 首次启动引导：把 assets 中的内容包导入 Room。所有步骤幂等，可安全重复调用。
  *
- * 修复（P1 UI 批次）：P0 阶段只写 scholar_progress 未写 scholars 主表，导致 StartBattle
- * 用 allScholarsOnce() 取名的 map 为空、编队崩溃；此处统一补齐主表与卡池。
+ * 裁剪后：只做内容导入这一件事。
+ * 已移除：玩家状态/货币初始化、名士主表与卡池落库、每日任务生成、周月挑战补齐、
+ * 书院经验回填（这些随游戏层一起删除）。
  */
 class BootstrapUseCase(
     private val context: Context,
     private val importer: ContentImporter,
-    private val gameDao: GameDao,
-    private val scholarDao: ScholarDao,
-    private val dailyQuests: DailyQuestService,
-    private val challenges: ChallengeService,
-    private val bootstrapState: BootstrapState,
-    private val academy: AcademyProgressUseCase
+    private val bootstrapState: BootstrapState
 ) {
     suspend operator fun invoke() {
         // 内容包按「基础 → 进阶」顺序导入；导入天然幂等（package_id 唯一），新增包会在下次启动自动补入。
         SHIPPED_PACKAGES.forEach { importContent(it) }
-        initPlayer()
-        // P21：老用户回填——P0~P20 的结算经验/金币从未入账，这里按真实战斗记录补一次（幂等）
-        runCatching { academy.reconcileFromBattleLogs() }
-        initScholars()
-        initPools()
-        // 每日任务由 DailyQuestService 统一生成（跨天自动补新，修复「任务生成中」）
-        dailyQuests.ensureToday()
-        // P30：周/月挑战同理补齐（周主题在建行时冻结于最弱领域）
-        runCatching { challenges.ensurePeriod() }
-        // 通知页面：内容与初始数据已就绪，可安全刷新（避免主页显示导入前的旧统计）
+        // 通知页面：内容已就绪，可安全刷新（避免主页显示导入前的旧统计）
         bootstrapState.markReady()
     }
 
@@ -153,39 +134,5 @@ class BootstrapUseCase(
     private suspend fun importContent(assetPath: String) {
         val json = context.assets.open(assetPath).bufferedReader().use { it.readText() }
         importer.import(json) // 已导入则自动跳过
-    }
-
-    private suspend fun initPlayer() {
-        if (gameDao.playerState() == null) gameDao.upsertPlayerState(PlayerStateEntity())
-        if (gameDao.currency() == null) gameDao.upsertCurrency(CurrencyEntity())
-    }
-
-    /** 名士主表 + 默认已拥有进度（前 4 名赠送，保证编队/战斗可用）+ 擅长 KP 交叉表。 */
-    private suspend fun initScholars() {
-        scholarDao.upsertScholars(StaticContent.scholars.map { it.toEntity() })
-        listOf("sch_net", "sch_os", "sch_arch", "sch_ml").forEach { id ->
-            if (scholarDao.progress(id) == null) {
-                scholarDao.upsertProgressOne(ScholarProgressEntity(scholarId = id, owned = true))
-            }
-        }
-        // P19 修复：原先 scholar_kp 交叉表在生产代码零写入，导致 GrowScholarUseCase.evolveStar
-        // 取不到擅长 KP、恒返回「该名士尚未绑定知识点」——设计里唯一涨战力的路径实际不可用。
-        // 这里按 StaticContent 的 kpIds 幂等落库（REPLACE，重复调用无副作用）。
-        scholarDao.upsertScholarKps(
-            StaticContent.scholars.flatMap { s ->
-                s.kpIds.map { kpId -> ScholarKpEntity(scholarId = s.id, kpId = kpId) }
-            }
-        )
-    }
-
-    /** 全部卡池首启落库且恒开放（P1-11：无任何锁）。 */
-    private suspend fun initPools() {
-        scholarDao.upsertPools(StaticContent.allPools.map { it.toEntity() })
-        // P29：整体替换池成员（旧实现逐池 upsert 只增不删，领域池配置变化后旧成员永久残留）
-        scholarDao.replaceAllPoolScholars(
-            StaticContent.allPools.flatMap { pool ->
-                pool.members.map { it.toEntity(pool.id) }
-            }
-        )
     }
 }

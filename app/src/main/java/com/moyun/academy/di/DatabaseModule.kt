@@ -6,7 +6,6 @@ import com.moyun.academy.core.data.room.MoyunDatabase
 import com.moyun.academy.core.data.room.dao.DeckDao
 import com.moyun.academy.core.data.room.dao.GameDao
 import com.moyun.academy.core.data.room.dao.LearningDao
-import com.moyun.academy.core.data.room.dao.ScholarDao
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -25,6 +24,6 @@ object DatabaseModule {
 
     @Provides fun provideLearningDao(db: MoyunDatabase): LearningDao = db.learningDao()
     @Provides fun provideGameDao(db: MoyunDatabase): GameDao = db.gameDao()
-    @Provides fun provideScholarDao(db: MoyunDatabase): ScholarDao = db.scholarDao()
+
     @Provides fun provideDeckDao(db: MoyunDatabase): DeckDao = db.deckDao()
 }
