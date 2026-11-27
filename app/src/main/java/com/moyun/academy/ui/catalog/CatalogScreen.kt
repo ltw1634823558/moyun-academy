@@ -90,7 +90,14 @@ fun CatalogScreen(
                     Spacer(Modifier.height(8.dp))
                 }
                 items(hits, key = { it.second.kpId }) { (domain, kp) ->
-                    KpRow(domain, kp) { onLearnKp(kp.kpId, kp.title) }
+                    KpRow(
+                        domain = domain,
+                        kp = kp,
+                        // 点整行 = 学这一节（先看讲解，再进测验）
+                        onLearn = { onLearnKp(kp.kpId, kp.title) },
+                        // 右侧「测验」= 直接开考，跳过讲解
+                        onQuiz = { onPracticeKpIds(listOf(kp.kpId), kp.title) }
+                    )
                     Spacer(Modifier.height(6.dp))
                 }
             }
@@ -125,8 +132,10 @@ private fun androidx.compose.foundation.lazy.LazyListScope.domainLevel(
         }
         Spacer(Modifier.height(16.dp))
     }
-    // 职业路径（按职业方向学习）
-    if (ui.paths.isNotEmpty()) {
+    // 职业路径（按职业方向学习）。
+    // 选中某条路径后这里必须收起来：章节列表接在下面渲染，若卡片仍占着
+    // 屏幕上半屏，用户点完看到的是同一批卡片——"点了没反应"，其实结果在屏幕外。
+    if (ui.paths.isNotEmpty() && ui.pathChapters.isEmpty()) {
         item {
             Text("职业路径", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
             Text(
@@ -231,7 +240,12 @@ private fun androidx.compose.foundation.lazy.LazyListScope.kpLevel(
         Spacer(Modifier.height(16.dp))
     }
     items(ch.kps, key = { it.kpId }) { kp ->
-        KpRow(ch.domain, kp) { onLearnKp(kp.kpId, kp.title) }
+        KpRow(
+            domain = ch.domain,
+            kp = kp,
+            onLearn = { onLearnKp(kp.kpId, kp.title) },
+            onQuiz = { onPracticeKpIds(listOf(kp.kpId), kp.title) }
+        )
         Spacer(Modifier.height(6.dp))
     }
 }
@@ -349,9 +363,14 @@ private fun ChapterCard(ch: CatalogChapter, onClick: () -> Unit) {
 }
 
 @Composable
-private fun KpRow(domain: Domain, kp: CatalogKp, onQuiz: () -> Unit) {
+private fun KpRow(
+    domain: Domain,
+    kp: CatalogKp,
+    onLearn: () -> Unit,
+    onQuiz: () -> Unit
+) {
     Card(
-        onClick = onQuiz,
+        onClick = onLearn,
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(10.dp)
     ) {
@@ -380,7 +399,15 @@ private fun KpRow(domain: Domain, kp: CatalogKp, onQuiz: () -> Unit) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Text("测验", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            // 「测验」是可点按钮而不是装饰文字：点行去学习，点这里直接考试。
+            // 之前两者共用一个 onQuiz，导致"点知识点"永远跳过讲解页——先学习的入口形同虚设。
+            TextButton(onClick = onQuiz) {
+                Text(
+                    "测验",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
         }
     }
 }
