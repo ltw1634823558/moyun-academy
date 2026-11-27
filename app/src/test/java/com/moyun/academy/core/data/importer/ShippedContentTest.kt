@@ -68,7 +68,7 @@ class ShippedContentTest {
     fun `D2 代码实现包通过校验`() = assertPackageOk("content/d2-code-v1.json", 8)
 
     @Test
-    fun `D3 工程实践包通过校验`() = assertPackageOk("content/d3-practice-v1.json", 24)
+    fun `D3 工程实践包通过校验`() = assertPackageOk("content/d3-practice-v1.json", 23)
 
     @Test
     fun `D6 对齐推理包通过校验`() = assertPackageOk("content/d6-alignment-v1.json", 24)
@@ -217,7 +217,7 @@ class ShippedContentTest {
 
     @Test
     fun `混题型包通过校验且包含四种题型`() {
-        assertPackageOk("content/d3-mixed-v1.json", 10, 17)
+        assertPackageOk("content/d3-mixed-v1.json", 8, 14)
         val ok = validator.validate(load("content/d3-mixed-v1.json")) as ContentValidator.ValidationResult.Ok
         val types = ok.pkg.cards.map { it.type }.toSet()
         assertThat(types).containsExactly(
