@@ -164,6 +164,11 @@ class BootstrapUseCase(
             "content/d5-node-spring-v2-supp.json",
             "content/d7-docker-linux-v2-supp.json",
             "content/d8-secadv-v2-supp.json",
+            "content/d1-types-supp-v1.json",
+            "content/d4-types-supp-v1.json",
+            "content/d5-types-supp-v1.json",
+            "content/d7-types-supp-v1.json",
+            "content/d8-types-supp-v1.json",
             // 补卡包：给上面 242 个新 KP 各补第 3 张卡，凑满检定 3 题局。
             // 必须晚于其定义包——补卡包只挂既有 KP，定义包不在前面就导入失败。
         )
