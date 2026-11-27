@@ -149,6 +149,21 @@ class BootstrapUseCase(
             // D8.4 安全工程实践（OWASP / NIST 锚点）
             "content/d8-seceng-v1.json",
             "content/d8-seceng-supp-v1.json",
+            // D1.7-9: Java / Go / Rust（runoob 编程语言）
+            "content/d1-langs-v2.json",
+            // D4.5-6: HTML5 / CSS3（runoob 前端）
+            "content/d4-html-css-v2.json",
+            // D5.5-6: Node.js / Spring（runoob 后端）
+            "content/d5-node-spring-v2.json",
+            // D7.5-6: Docker / Linux 进阶（runoob DevOps）
+            "content/d7-docker-linux-v2.json",
+            // D8.5: Web 安全进阶（OWASP + runoob 安全）
+            "content/d8-secadv-v2.json",
+            "content/d1-langs-v2-supp.json",
+            "content/d4-html-css-v2-supp.json",
+            "content/d5-node-spring-v2-supp.json",
+            "content/d7-docker-linux-v2-supp.json",
+            "content/d8-secadv-v2-supp.json",
             // 补卡包：给上面 242 个新 KP 各补第 3 张卡，凑满检定 3 题局。
             // 必须晚于其定义包——补卡包只挂既有 KP，定义包不在前面就导入失败。
         )
