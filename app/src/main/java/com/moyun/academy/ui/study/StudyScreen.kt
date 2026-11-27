@@ -35,6 +35,8 @@ fun StudyScreen(
     deckKpIds: List<String> = emptyList(),
     limit: Int = 5,
     domainFilter: com.moyun.academy.core.model.Domain? = null,
+    /** 本场范围标签（如「D1.4」「栈与队列」）；空串表示日常复习。 */
+    sourceLabel: String = "",
     vm: StudyViewModel = hiltViewModel()
 ) {
     val ui by vm.ui.collectAsState()
@@ -63,6 +65,7 @@ fun StudyScreen(
             } else {
                 QuestionContent(
                     session = session,
+                    sourceLabel = sourceLabel,
                     card = card,
                     feedback = ui.feedback,
                     codeOutput = ui.codeOutput,
@@ -80,6 +83,7 @@ fun StudyScreen(
 @Composable
 private fun QuestionContent(
     session: StudySession,
+    sourceLabel: String,
     card: Card,
     feedback: AnswerFeedback?,
     codeOutput: List<String>,
@@ -110,6 +114,14 @@ private fun QuestionContent(
             progress = { (session.currentIndex + 1f) / session.total },
             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
         )
+        if (sourceLabel.isNotBlank()) {
+            Text(
+                "正在练：$sourceLabel",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(6.dp))
+        }
 
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState())

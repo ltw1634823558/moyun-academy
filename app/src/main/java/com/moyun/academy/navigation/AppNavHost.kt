@@ -11,6 +11,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.moyun.academy.ui.codex.CodexScreen
 import com.moyun.academy.ui.deck.DeckEditorScreen
+import com.moyun.academy.ui.catalog.CatalogScreen
 import com.moyun.academy.ui.deck.DeckListScreen
 import com.moyun.academy.ui.home.HomeScreen
 import com.moyun.academy.ui.practice.PracticeScreen
@@ -25,6 +26,7 @@ import com.moyun.academy.ui.wrongbook.WrongBookScreen
 /** 路由常量。 */
 private object Routes {
     const val HOME = "home"
+    const val CATALOG = "catalog"
     const val STATS = "stats"
     const val SETTINGS = "settings"
     const val STUDY = "study"
@@ -46,7 +48,9 @@ private data class StudyIntent(
     val deckKpIds: List<String> = emptyList(),
     val limit: Int = 5,
     /** 按领域出题：null = 全部领域。 */
-    val domainFilter: com.moyun.academy.core.model.Domain? = null
+    val domainFilter: com.moyun.academy.core.model.Domain? = null,
+    /** 来源标签（如「D1.4」「栈与队列」），用于答题页标题，让用户知道此刻练的是哪一块。 */
+    val sourceLabel: String = ""
 )
 
 /**
@@ -64,6 +68,7 @@ fun AppNavHost() {
 
     val tabs = listOf(
         TabItem(Routes.HOME, "学习"),
+        TabItem(Routes.CATALOG, "目录"),
         TabItem(Routes.STATS, "统计"),
         TabItem(Routes.SETTINGS, "设置")
     )
@@ -115,6 +120,31 @@ fun AppNavHost() {
                     }
                 )
             }
+            // 目录（第 4 个 Tab）：大目录 → 小目录 → 知识点，任意一级可直接开练
+            composable(Routes.CATALOG) {
+                CatalogScreen(
+                    onPracticeKpIds = { kpIds, label ->
+                        studyIntent = StudyIntent(
+                            practice = true,
+                            strategy = StartSessionUseCase.PickStrategy.DECK,
+                            deckKpIds = kpIds,
+                            limit = minOf(kpIds.size * 2, 30),
+                            sourceLabel = label
+                        )
+                        navController.navigate(Routes.STUDY)
+                    },
+                    onQuizKp = { kpId, title ->
+                        studyIntent = StudyIntent(
+                            practice = true,
+                            strategy = StartSessionUseCase.PickStrategy.DECK,
+                            deckKpIds = listOf(kpId),
+                            limit = 10,
+                            sourceLabel = title
+                        )
+                        navController.navigate(Routes.STUDY)
+                    }
+                )
+            }
             composable(Routes.STATS) { StatsScreen() }
             composable(Routes.SETTINGS) { SettingsScreen() }
 
@@ -125,6 +155,7 @@ fun AppNavHost() {
                     deckKpIds = studyIntent.deckKpIds,
                     limit = studyIntent.limit,
                     domainFilter = studyIntent.domainFilter,
+                    sourceLabel = studyIntent.sourceLabel,
                     onExit = { navController.popBackStack() },
                     onFinished = { settle ->
                         lastSettle = settle

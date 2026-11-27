@@ -1,6 +1,7 @@
 package com.moyun.academy.navigation
 
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Assessment
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Settings
@@ -14,10 +15,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
  */
 object MoyunIcons {
     val Learn: ImageVector = Icons.Filled.MenuBook
+    /** 目录：树形结构图标，与「大目录 → 小目录 → 知识点」的层级语义一致。 */
+    val Catalog: ImageVector = Icons.Filled.AccountTree
     val Stats: ImageVector = Icons.Filled.Assessment
     val Settings: ImageVector = Icons.Filled.Settings
 
     fun forRoute(route: String): ImageVector = when (route) {
+        "catalog" -> Catalog
         "stats" -> Stats
         "settings" -> Settings
         else -> Learn
