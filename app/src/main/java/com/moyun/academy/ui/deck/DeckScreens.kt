@@ -15,6 +15,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.moyun.academy.core.data.DataRefreshSignal
 import com.moyun.academy.core.data.room.dao.LearningDao
+import com.moyun.academy.core.domain.DeckRules
 import com.moyun.academy.core.model.Domain
 import com.moyun.academy.core.usecase.DeckUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -31,7 +32,9 @@ data class DeckRow(
     val kpCount: Int,
     val cardCount: Int,
     val dueCount: Int,
-    val avgMastery: Float
+    val avgMastery: Float,
+    /** 题目级成员张数（v10）。 */
+    val cardIdCount: Int = 0
 )
 
 /** 编辑器可选的知识点。 */
@@ -39,7 +42,15 @@ data class SelectableKp(
     val kpId: String,
     val title: String,
     val domain: Domain,
-    val mastery: Float
+    val mastery: Float,
+    /** 该知识点下的已发布题目（v10：支持点到题目级）。 */
+    val cards: List<SelectableCard> = emptyList()
+)
+
+/** 编辑器可选的题目（挂在知识点下）。 */
+data class SelectableCard(
+    val cardId: String,
+    val question: String
 )
 
 data class DeckListUiState(
@@ -53,6 +64,10 @@ data class DeckEditorUiState(
     val deckId: String = "",
     val name: String = "",
     val selected: Set<String> = emptySet(),
+    /** 题目级成员（v10）：勾了具体题目就钉这几道，不看知识点展开。 */
+    val selectedCards: Set<String> = emptySet(),
+    /** 展开查看题目清单的知识点。 */
+    val expanded: Set<String> = emptySet(),
     val candidates: List<SelectableKp> = emptyList(),
     val query: String = "",
     val message: String? = null
@@ -82,7 +97,10 @@ class DeckListViewModel @Inject constructor(
                     _ui.value = DeckListUiState(
                         loading = false,
                         decks = list.map {
-                            DeckRow(it.id, it.name, it.kpCount, it.cardCount, it.dueCount, it.avgMastery)
+                            DeckRow(
+                                it.id, it.name, it.kpCount, it.cardCount,
+                                it.dueCount, it.avgMastery, it.cardIdCount
+                            )
                         }
                     )
                 }
@@ -90,11 +108,13 @@ class DeckListViewModel @Inject constructor(
         }
     }
 
-    /** 开战：取组内知识点交给答题页（默认自测，不写排期）。 */
-    fun startDeck(deck: DeckRow, onStart: (List<String>) -> Unit) {
+    /** 开战：取组内成员交给答题页（默认自测，不写排期）。 */
+    fun startDeck(deck: DeckRow, onStart: (List<String>, List<String>) -> Unit) {
         viewModelScope.launch {
-            runCatching { deckUseCase.kpIdsOf(deck.id) }
-                .onSuccess { kpIds -> if (kpIds.isNotEmpty()) onStart(kpIds) }
+            runCatching { deckUseCase.kpIdsOf(deck.id) to deckUseCase.cardIdsOf(deck.id) }
+                .onSuccess { (kpIds, cardIds) ->
+                    if (kpIds.isNotEmpty() || cardIds.isNotEmpty()) onStart(kpIds, cardIds)
+                }
         }
     }
 
@@ -109,7 +129,8 @@ class DeckListViewModel @Inject constructor(
 @Composable
 fun DeckListScreen(
     onOpenEditor: (String) -> Unit,
-    onStartBattle: (List<String>) -> Unit,
+    /** 参数为（知识点成员, 题目成员）。 */
+    onStartBattle: (List<String>, List<String>) -> Unit,
     onBack: () -> Unit,
     vm: DeckListViewModel = hiltViewModel()
 ) {
@@ -146,7 +167,12 @@ fun DeckListScreen(
                         Text(deck.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "${deck.kpCount} 个知识点 · ${deck.cardCount} 张卡 · 到期 ${deck.dueCount} · 平均掌握 ${(deck.avgMastery * 100).toInt()}%",
+                            buildString {
+                                append("${deck.kpCount} 个知识点")
+                                if (deck.cardIdCount > 0) append(" · ${deck.cardIdCount} 道具体题")
+                                append(" · ${deck.cardCount} 张卡 · 到期 ${deck.dueCount}")
+                                append(" · 平均掌握 ${(deck.avgMastery * 100).toInt()}%")
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -178,23 +204,32 @@ class DeckEditorViewModel @Inject constructor(
 
     fun load(deckId: String) {
         viewModelScope.launch {
+            // 一次取全库已发布卡再按 kpId 分组：每个 KP 单独查会变成 1246 次 IO。
+            val cardsByKp = learningDao.allCards()
+                .filter { it.status == 1 }
+                .groupBy { it.kpId }
             val kps = learningDao.allKps()
                 .map {
                     SelectableKp(
                         kpId = it.kpId,
                         title = it.title,
                         domain = Domain.from(it.domainPath.take(2)),
-                        mastery = it.mastery
+                        mastery = it.mastery,
+                        cards = cardsByKp[it.kpId].orEmpty().map { c ->
+                            SelectableCard(c.cardId, c.question)
+                        }
                     )
                 }
                 .sortedWith(compareBy({ it.domain.ordinal }, { it.kpId }))
             val existing = if (deckId.isBlank()) emptyList() else deckUseCase.kpIdsOf(deckId)
+            val existingCards = if (deckId.isBlank()) emptyList() else deckUseCase.cardIdsOf(deckId)
             val name = if (deckId.isBlank()) "" else deckUseCase.deck(deckId)?.name.orEmpty()
             _ui.value = DeckEditorUiState(
                 loading = false,
                 deckId = deckId,
                 name = name,
                 selected = existing.toSet(),
+                selectedCards = existingCards.toSet(),
                 candidates = kps
             )
         }
@@ -205,9 +240,32 @@ class DeckEditorViewModel @Inject constructor(
 
     fun toggle(kpId: String) {
         val cur = _ui.value.selected
+        // 超上限不静默忽略：走 DeckRules 统一判定，并把拒绝原因显示给用户
+        val result = DeckRules.toggle(cur, kpId)
         _ui.value = _ui.value.copy(
-            selected = if (kpId in cur) cur - kpId else cur + kpId
+            selected = result.selected,
+            message = if (result.rejected) "知识点最多选 ${DeckRules.MAX_KPS} 个" else null
         )
+    }
+
+    /** 题目级勾选（v10）。上限与知识点同源，用 DeckRules 的规则表而不是另写一份。 */
+    fun toggleCard(cardId: String) {
+        val cur = _ui.value.selectedCards
+        val next = when {
+            cardId in cur -> cur - cardId
+            cur.size >= DeckRules.MAX_CARDS -> {
+                _ui.value = _ui.value.copy(message = "题目最多选 ${DeckRules.MAX_CARDS} 道")
+                return
+            }
+            else -> cur + cardId
+        }
+        _ui.value = _ui.value.copy(selectedCards = next, message = null)
+    }
+
+    /** 展开/收起某知识点的题目清单。 */
+    fun toggleExpanded(kpId: String) {
+        val cur = _ui.value.expanded
+        _ui.value = _ui.value.copy(expanded = if (kpId in cur) cur - kpId else cur + kpId)
     }
 
     fun save(onDone: () -> Unit) {
@@ -215,9 +273,9 @@ class DeckEditorViewModel @Inject constructor(
         viewModelScope.launch {
             runCatching {
                 if (s.deckId.isBlank()) {
-                    deckUseCase.create(s.name, s.selected.toList())
+                    deckUseCase.create(s.name, s.selected.toList(), s.selectedCards.toList())
                 } else {
-                    deckUseCase.save(s.deckId, s.name, s.selected.toList())
+                    deckUseCase.save(s.deckId, s.name, s.selected.toList(), s.selectedCards.toList())
                 }
             }.onSuccess { onDone() }
                 .onFailure { e -> _ui.value = s.copy(message = e.message ?: "保存失败") }
@@ -268,7 +326,8 @@ fun DeckEditorScreen(
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            "已选 ${ui.selected.size} / 60",
+            "已选 ${ui.selected.size} / ${DeckRules.MAX_KPS} 个知识点" +
+                if (ui.selectedCards.isNotEmpty()) " · ${ui.selectedCards.size} 道具体题" else "",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -276,21 +335,50 @@ fun DeckEditorScreen(
 
         LazyColumn(Modifier.weight(1f)) {
             items(filtered, key = { it.kpId }) { kp ->
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Checkbox(
-                        checked = kp.kpId in ui.selected,
-                        onCheckedChange = { vm.toggle(kp.kpId) }
-                    )
-                    Column(Modifier.weight(1f)) {
-                        Text(kp.title, style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            "${kp.domain.label} · 掌握 ${(kp.mastery * 100).toInt()}%",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                val expanded = kp.kpId in ui.expanded
+                Column {
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = kp.kpId in ui.selected,
+                            onCheckedChange = { vm.toggle(kp.kpId) }
                         )
+                        Column(Modifier.weight(1f)) {
+                            Text(kp.title, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "${kp.domain.label} · 掌握 ${(kp.mastery * 100).toInt()}% · ${kp.cards.size} 题",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        // 只有真有题目的 KP 才给展开入口，避免空列表点开一片空白
+                        if (kp.cards.isNotEmpty()) {
+                            TextButton(onClick = { vm.toggleExpanded(kp.kpId) }) {
+                                Text(if (expanded) "收起" else "选题", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                    // 题目级勾选（v10）：勾中的题会钉进卡组，与知识点成员并存
+                    if (expanded) {
+                        kp.cards.forEach { c ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(start = 40.dp, top = 2.dp, bottom = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = c.cardId in ui.selectedCards,
+                                    onCheckedChange = { vm.toggleCard(c.cardId) }
+                                )
+                                Text(
+                                    c.question,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 2
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -303,7 +391,8 @@ fun DeckEditorScreen(
         Button(
             onClick = { vm.save(onBack) },
             modifier = Modifier.fillMaxWidth(),
-            enabled = ui.name.isNotBlank() && ui.selected.isNotEmpty()
+            // 只勾题、不勾知识点也是合法卡组（「就练这三道」）
+            enabled = ui.name.isNotBlank() && (ui.selected.isNotEmpty() || ui.selectedCards.isNotEmpty())
         ) { Text("保存") }
     }
 }

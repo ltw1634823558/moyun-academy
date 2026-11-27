@@ -33,20 +33,29 @@ fun StudyScreen(
     practice: Boolean = false,
     strategy: StartSessionUseCase.PickStrategy = StartSessionUseCase.PickStrategy.SRS_DUE,
     deckKpIds: List<String> = emptyList(),
+    deckCardIds: List<String> = emptyList(),
     limit: Int = 5,
     domainFilter: com.moyun.academy.core.model.Domain? = null,
     /** 本场范围标签（如「D1.4」「栈与队列」）；空串表示日常复习。 */
     sourceLabel: String = "",
+    /**
+     * 手动加入错题本（v10）：作答后由反馈卡触发。
+     *
+     * 默认实现必须留空而不是 `{ vm.addToWrongBook(it) }`——Kotlin 默认参数
+     * 不允许引用后面声明的参数（`vm` 在下一行才出现），那是编译期报错。
+     * 真正的落库在下方 [onAddToWrongBook] 的解析处回落到 ViewModel。
+     */
+    onAddToWrongBook: ((String) -> Unit)? = null,
     vm: StudyViewModel = hiltViewModel()
 ) {
     val ui by vm.ui.collectAsState()
 
     // 进入页面即开局：优先恢复未完成的会话（退出重进接着答），否则按策略新开一局。
     // 参数变化（如从练习页带不同策略进来）时也要重新开局，故把它们放进 key。
-    LaunchedEffect(practice, strategy, deckKpIds, limit, domainFilter) {
+    LaunchedEffect(practice, strategy, deckKpIds, deckCardIds, limit, domainFilter) {
         if (vm.ui.value.session != null || vm.ui.value.error != null) return@LaunchedEffect
         val restored = vm.restore()
-        if (!restored) vm.startFor(practice, strategy, deckKpIds, limit, domainFilter)
+        if (!restored) vm.startFor(practice, strategy, deckKpIds, deckCardIds, limit, domainFilter)
     }
 
     // 结算完成 → 跳结算页
@@ -72,7 +81,8 @@ fun StudyScreen(
                     codeRunning = ui.codeRunning,
                     onAnswer = { selected, text -> vm.answer(card, selected, text) },
                     onAdvance = { vm.advance() },
-                    onExit = onExit
+                    onExit = onExit,
+                    onAddToWrongBook = onAddToWrongBook ?: { vm.addToWrongBook(it) }
                 )
             }
         }
@@ -90,7 +100,8 @@ private fun QuestionContent(
     codeRunning: Boolean,
     onAnswer: (List<Int>, String) -> Unit,
     onAdvance: () -> Unit,
-    onExit: () -> Unit
+    onExit: () -> Unit,
+    onAddToWrongBook: (String) -> Unit
 ) {
     var selected by remember(card.cardId) { mutableStateOf(listOf<Int>()) }
     var textInput by remember(card.cardId) { mutableStateOf("") }
@@ -188,7 +199,7 @@ private fun QuestionContent(
             // 反馈区
             feedback?.let {
                 Spacer(Modifier.height(16.dp))
-                FeedbackCard(it)
+                FeedbackCard(it, onAddToWrongBook = { onAddToWrongBook(card.cardId) })
             }
         }
 
@@ -288,8 +299,12 @@ private fun SimpleOrdering(card: Card, selected: List<Int>, feedback: AnswerFeed
 }
 
 @Composable
-private fun FeedbackCard(feedback: AnswerFeedback) {
+private fun FeedbackCard(feedback: AnswerFeedback, onAddToWrongBook: () -> Unit) {
     val correctText = if (feedback.correct) "回答正确" else "回答错误"
+    // 本地状态：点过就置灰。不做「撤销」——撤销需要读回 manual_wrong 的存在性，
+    // 为一次点击多跑一轮数据库不值得；错题本页有「移出」入口。
+    var added by remember(feedback.cardId) { mutableStateOf(false) }
+
     Surface(
         color = if (feedback.correct) MaterialTheme.colorScheme.primaryContainer
         else MaterialTheme.colorScheme.errorContainer,
@@ -301,6 +316,14 @@ private fun FeedbackCard(feedback: AnswerFeedback) {
             if (feedback.explanation.isNotBlank()) {
                 Spacer(Modifier.height(6.dp))
                 Text(feedback.explanation, style = MaterialTheme.typography.bodyMedium)
+            }
+            Spacer(Modifier.height(10.dp))
+            // 手动加入错题本：答对答错都能加——「做对了但容易忘」正是要盯的情况
+            OutlinedButton(
+                onClick = { if (!added) { added = true; onAddToWrongBook() } },
+                enabled = !added
+            ) {
+                Text(if (added) "已加入错题本" else "加入错题本")
             }
         }
     }

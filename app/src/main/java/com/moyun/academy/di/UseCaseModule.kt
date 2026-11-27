@@ -2,6 +2,7 @@ package com.moyun.academy.di
 
 import android.content.Context
 import com.moyun.academy.core.data.BootstrapState
+import com.moyun.academy.core.data.DataRefreshSignal
 import com.moyun.academy.core.data.PracticeConfigStore
 import com.moyun.academy.core.data.SessionStore
 import com.moyun.academy.core.data.importer.ContentImporter
@@ -21,6 +22,7 @@ import com.moyun.academy.core.usecase.GetLearningCurveUseCase
 import com.moyun.academy.core.usecase.RescheduleUseCase
 import com.moyun.academy.core.usecase.ResetProgressUseCase
 import com.moyun.academy.core.usecase.SettleSessionUseCase
+import com.moyun.academy.core.usecase.WrongBookUseCase
 import com.moyun.academy.core.usecase.StartSessionUseCase
 import com.moyun.academy.core.usecase.SubmitAnswerUseCase
 import dagger.Module
@@ -83,4 +85,8 @@ object UseCaseModule {
     @Provides @Singleton fun provideDeckUseCase(
         d: DeckDao, l: LearningDao, p: PracticeConfigStore
     ) = DeckUseCase(d, l, p)
+
+    /** 错题本手动加入/移出（v10）。 */
+    @Provides @Singleton fun provideWrongBook(l: LearningDao, r: DataRefreshSignal) =
+        WrongBookUseCase(l, r)
 }

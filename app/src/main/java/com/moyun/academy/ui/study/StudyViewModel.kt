@@ -11,6 +11,7 @@ import com.moyun.academy.core.model.StudyResult
 import com.moyun.academy.core.usecase.SettleSessionUseCase
 import com.moyun.academy.core.usecase.StartSessionUseCase
 import com.moyun.academy.core.usecase.SubmitAnswerUseCase
+import com.moyun.academy.core.usecase.WrongBookUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -57,7 +58,8 @@ class StudyViewModel @Inject constructor(
     private val submitAnswer: SubmitAnswerUseCase,
     private val settleSession: SettleSessionUseCase,
     private val sessionStore: SessionStore,
-    private val refresh: DataRefreshSignal
+    private val refresh: DataRefreshSignal,
+    private val wrongBook: WrongBookUseCase
 ) : ViewModel() {
 
     private val _ui = MutableStateFlow(StudyUiState())
@@ -85,15 +87,20 @@ class StudyViewModel @Inject constructor(
     )
 
     /** 启动自选卡组（默认自测，不落库）。 */
-    fun startDeck(deckKpIds: List<String>, practice: Boolean = true, limit: Int = 5) =
-        start(
-            StartSessionUseCase.Params(
-                limit = limit,
-                strategy = StartSessionUseCase.PickStrategy.DECK,
-                deckKpIds = deckKpIds,
-                practice = practice
-            )
+    fun startDeck(
+        deckKpIds: List<String>,
+        deckCardIds: List<String> = emptyList(),
+        practice: Boolean = true,
+        limit: Int = 5
+    ) = start(
+        StartSessionUseCase.Params(
+            limit = limit,
+            strategy = StartSessionUseCase.PickStrategy.DECK,
+            deckKpIds = deckKpIds,
+            deckCardIds = deckCardIds,
+            practice = practice
         )
+    )
 
     /**
      * 按策略开局（答题页唯一入口）。
@@ -105,6 +112,7 @@ class StudyViewModel @Inject constructor(
         practice: Boolean,
         strategy: StartSessionUseCase.PickStrategy,
         deckKpIds: List<String> = emptyList(),
+        deckCardIds: List<String> = emptyList(),
         limit: Int = 5,
         domainFilter: com.moyun.academy.core.model.Domain? = null
     ) {
@@ -112,6 +120,7 @@ class StudyViewModel @Inject constructor(
             limit = limit,
             strategy = strategy,
             deckKpIds = deckKpIds,
+            deckCardIds = deckCardIds,
             practice = practice,
             domainFilter = domainFilter
         )
@@ -206,6 +215,16 @@ class StudyViewModel @Inject constructor(
                 )
             )
         }
+    }
+
+    /**
+     * 手动加入错题本（v10）。
+     *
+     * 落地在 ViewModel 而不是导航层：写入要 notifyChanged，错题本页才会跟着刷新；
+     * 这个信号已经在 ViewModel 里用过（结算后刷新），在这里用同一套。
+     */
+    fun addToWrongBook(cardId: String) {
+        viewModelScope.launch { runCatching { wrongBook.add(cardId) } }
     }
 
     /** 放弃本场（不结算）。 */

@@ -55,6 +55,8 @@ private data class StudyIntent(
     val practice: Boolean = false,
     val strategy: StartSessionUseCase.PickStrategy = StartSessionUseCase.PickStrategy.SRS_DUE,
     val deckKpIds: List<String> = emptyList(),
+    /** 卡组的题目级成员（v10）。 */
+    val deckCardIds: List<String> = emptyList(),
     val limit: Int = 5,
     /** 按领域出题：null = 全部领域。 */
     val domainFilter: com.moyun.academy.core.model.Domain? = null,
@@ -197,6 +199,7 @@ fun AppNavHost() {
                     practice = studyIntent.practice,
                     strategy = studyIntent.strategy,
                     deckKpIds = studyIntent.deckKpIds,
+                    deckCardIds = studyIntent.deckCardIds,
                     limit = studyIntent.limit,
                     domainFilter = studyIntent.domainFilter,
                     sourceLabel = studyIntent.sourceLabel,
@@ -246,11 +249,15 @@ fun AppNavHost() {
             }
             composable(Routes.WRONG_BOOK) {
                 WrongBookScreen(
-                    onStartPractice = {
-                        // 错题本重练要计入复习：答对才能修复排期（练习局不写 SRS 会失去意义）
+                    onStartPractice = { cardIds ->
+                        // 错题本重练要计入复习：答对才能修复排期（练习局不写 SRS 会失去意义）。
+                        // 按题目级成员开局（DECK + deckCardIds），不再用 NEMESIS 策略：
+                        // 手动钉进来的题 lapses 可能为 0，NEMESIS 取不到它们。
                         studyIntent = StudyIntent(
                             practice = false,
-                            strategy = StartSessionUseCase.PickStrategy.NEMESIS
+                            strategy = StartSessionUseCase.PickStrategy.DECK,
+                            deckCardIds = cardIds,
+                            limit = cardIds.size.coerceAtMost(20)
                         )
                         navController.navigate(Routes.STUDY)
                     },
@@ -298,11 +305,12 @@ fun AppNavHost() {
             composable(Routes.DECKS) {
                 DeckListScreen(
                     onOpenEditor = { deckId -> navController.navigate(Routes.deckEditor(deckId)) },
-                    onStartBattle = { kpIds ->
+                    onStartBattle = { kpIds, cardIds ->
                         studyIntent = StudyIntent(
                             practice = true,
                             strategy = StartSessionUseCase.PickStrategy.DECK,
-                            deckKpIds = kpIds
+                            deckKpIds = kpIds,
+                            deckCardIds = cardIds
                         )
                         navController.navigate(Routes.STUDY)
                     },

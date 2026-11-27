@@ -37,6 +37,13 @@ class ContentImporterTest {
         override suspend fun prereqsOf(kpId: String): List<String> = emptyList()
         override suspend fun cardsByKp(kpId: String): List<CardEntity> = emptyList()
         override suspend fun cardsInKps(kpIds: List<String>): List<CardEntity> = emptyList()
+        override suspend fun cardsByIds(cardIds: List<String>): List<CardEntity> = emptyList()
+        override suspend fun manualWrongCards(): List<CardEntity> = emptyList()
+        override suspend fun manualWrongIds(): List<String> = emptyList()
+        override suspend fun addManualWrong(row: ManualWrongEntity) = Unit
+        override suspend fun removeManualWrong(cardId: String): Int = 0
+        override suspend fun isManualWrong(cardId: String): Int = 0
+        override suspend fun clearAllManualWrong(): Int = 0
         override suspend fun allCards(): List<CardEntity> = emptyList()
         override suspend fun card(id: String): CardEntity? = null
         override suspend fun srs(cardId: String): SrsStateEntity? = null

@@ -210,6 +210,51 @@ class DeckRulesTest {
         assertThat(s.avgMastery).isEqualTo(0f)
     }
 
+    // ---------------- 题目级成员（v10） ----------------
+
+    @Test
+    fun `只钉题目不选知识点也算组成立`() {
+        val s = DeckRules.summarize(
+            kpIds = emptyList(),
+            cards = listOf(card("c1", "kp1")),
+            srs = emptyMap(),
+            masteryByKp = emptyMap(),
+            now = now,
+            cardIds = listOf("c1")
+        )
+        assertThat(s.kpCount).isEqualTo(0)
+        assertThat(s.cardCount).isEqualTo(1)
+        assertThat(s.startable).isTrue()
+    }
+
+    @Test
+    fun `钉住的题恰好落在成员知识点下时只算一次`() {
+        val s = DeckRules.summarize(
+            kpIds = listOf("kp1"),
+            cards = listOf(card("c1", "kp1"), card("c2", "kp1")),
+            srs = emptyMap(),
+            masteryByKp = mapOf("kp1" to 0.4f),
+            now = now,
+            cardIds = listOf("c1")
+        )
+        // 知识点展开出 c1+c2，再钉 c1 —— 去重后仍是 2 张，不是 3 张
+        assertThat(s.cardCount).isEqualTo(2)
+    }
+
+    @Test
+    fun `钉住的题不属于任何成员知识点时仍计入`() {
+        val s = DeckRules.summarize(
+            kpIds = listOf("kp1"),
+            cards = listOf(card("c1", "kp1"), card("c9", "kp9")),
+            srs = emptyMap(),
+            masteryByKp = mapOf("kp1" to 0.4f),
+            now = now,
+            cardIds = listOf("c9")
+        )
+        assertThat(s.cardCount).isEqualTo(2)
+    }
+
+
     @Test
     fun `空卡组统计为零而不是崩`() {
         val s = DeckRules.summarize(emptyList(), emptyList(), emptyMap(), emptyMap(), now)
