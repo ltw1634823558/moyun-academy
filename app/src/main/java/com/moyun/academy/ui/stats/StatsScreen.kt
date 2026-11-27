@@ -41,6 +41,14 @@ fun StatsScreen(
 
         // P13：复习负荷预测——只读投影当前 SRS 排期，与设置页「一键分摊」形成决策闭环
         if (ui.forecast != null) {
+            ui.heatmap?.let { hm ->
+                com.moyun.academy.ui.components.HeatmapCard(
+                    heatmap = hm,
+                    dailyGoal = ui.dailyGoal,
+                    todayAnswered = ui.todayAnswered
+                )
+                Spacer(Modifier.height(12.dp))
+            }
             com.moyun.academy.ui.components.ForecastCard(result = ui.forecast!!)
         }
 

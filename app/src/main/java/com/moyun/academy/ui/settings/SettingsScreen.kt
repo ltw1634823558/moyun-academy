@@ -61,6 +61,7 @@ class SettingsViewModel @Inject constructor(
     fun setHighContrast(v: Boolean) = prefsStore.setHighContrast(v)
     fun setReminderEnabled(v: Boolean) = prefsStore.setReminderEnabled(v)
     fun setReminderHour(v: Int) = prefsStore.setReminderHour(v)
+    fun setDailyGoal(v: Int) = prefsStore.setDailyGoal(v)
 
     /** 一键分摊：把逾期卡的到期时间摊到未来 N 天（缓解复习负荷峰值）。 */
     fun rescheduleAll() {
@@ -143,6 +144,28 @@ fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        // 每日学习目标
+        Section("学习目标") {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("每日答题目标", modifier = Modifier.weight(1f))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { vm.setDailyGoal(ui.prefs.dailyGoal - 5) }) { Text("−") }
+                    Text(
+                        if (ui.prefs.dailyGoal == 0) "不限" else "${ui.prefs.dailyGoal} 题",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    IconButton(onClick = { vm.setDailyGoal(ui.prefs.dailyGoal + 5) }) { Text("+") }
+                }
+            }
+            Text(
+                "完成目标后统计页会显示连续打卡天数",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
 
         Spacer(Modifier.height(16.dp))

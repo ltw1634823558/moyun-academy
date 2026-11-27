@@ -37,7 +37,11 @@ data class StatsUiState(
     val forecast: ForecastResult? = null,
     val diagnosis: DiagnosisEngine.DiagnosisResult? = null,
     val habit: HabitResult? = null,
-    val curve: LearningCurveEngine.Result? = null
+    val curve: LearningCurveEngine.Result? = null,
+    // 学习热力图与连续打卡
+    val heatmap: com.moyun.academy.core.domain.StudyHeatmap.HeatmapResult? = null,
+    val dailyGoal: Int = 20,
+    val todayAnswered: Int = 0
 ) {
     val accuracy: Float get() = if (totalAnswered == 0) 0f else totalCorrect.toFloat() / totalAnswered
 }
@@ -109,7 +113,13 @@ class StatsViewModel @Inject constructor(
                 forecast = runCatching { getForecast() }.getOrNull(),
                 diagnosis = runCatching { getDiagnosis() }.getOrNull(),
                 habit = runCatching { getHabit() }.getOrNull(),
-                curve = runCatching { getCurve() }.getOrNull()
+                curve = runCatching { getCurve() }.getOrNull(),
+                heatmap = runCatching {
+                    com.moyun.academy.core.domain.StudyHeatmap.compute(answers.map { it.answeredAt })
+                }.getOrNull(),
+                todayAnswered = answers.count {
+                    it.answeredAt >= java.time.LocalDate.now().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+                }
             )
         }
     }

@@ -14,7 +14,8 @@ data class AppPrefs(
     val reduceMotion: Boolean = false, // 关动效：飘字、过渡直接切换
     val highContrast: Boolean = false, // 高对比：正文更黑、描边更重
     val reminderEnabled: Boolean = true, // 每日复习提醒（默认开，可关）
-    val reminderHour: Int = 20          // 提醒时间（24 小时制）
+    val reminderHour: Int = 20,         // 提醒时间（24 小时制）
+    val dailyGoal: Int = 20             // 每日答题目标（0=不限）
 ) {
     companion object {
         val FONT_SCALES = listOf(0.9f, 1.0f, 1.15f, 1.3f)
@@ -36,7 +37,8 @@ class PrefsStore @Inject constructor(@ApplicationContext context: Context) {
             reduceMotion = sp.getBoolean(KEY_REDUCE_MOTION, false),
             highContrast = sp.getBoolean(KEY_HIGH_CONTRAST, false),
             reminderEnabled = sp.getBoolean(KEY_REMINDER, true),
-            reminderHour = sp.getInt(KEY_REMINDER_HOUR, 20)
+            reminderHour = sp.getInt(KEY_REMINDER_HOUR, 20),
+            dailyGoal = sp.getInt(KEY_DAILY_GOAL, 20)
         )
     )
     val prefs: StateFlow<AppPrefs> = _prefs.asStateFlow()
@@ -68,11 +70,18 @@ class PrefsStore @Inject constructor(@ApplicationContext context: Context) {
         _prefs.value = _prefs.value.copy(reminderHour = h)
     }
 
+    fun setDailyGoal(goal: Int) {
+        val g = goal.coerceIn(0, 500)
+        sp.edit().putInt(KEY_DAILY_GOAL, g).apply()
+        _prefs.value = _prefs.value.copy(dailyGoal = g)
+    }
+
     private companion object {
         const val KEY_FONT_SCALE = "font_scale"
         const val KEY_REDUCE_MOTION = "reduce_motion"
         const val KEY_HIGH_CONTRAST = "high_contrast"
         const val KEY_REMINDER = "reminder_enabled"
         const val KEY_REMINDER_HOUR = "reminder_hour"
+        const val KEY_DAILY_GOAL = "daily_goal"
     }
 }
