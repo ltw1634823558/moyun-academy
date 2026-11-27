@@ -131,11 +131,6 @@ class BootstrapUseCase(
             // 内容扩量：五个薄弱领域各补 2 章（D1.4~D1.5 / D4.4~D4.5 / D5.4~D5.5 /
             // D7.4~D7.5 / D8.4~D8.5），每章 24 KP、每 KP 2 卡，题型以 C1/C2/C3 为主。
             // 必须排在全部补卡包之后：这些包定义新 KP，不依赖既有 KP 挂钩。
-            "content/d1-expand-v1.json",
-            "content/d4-expand-v1.json",
-            "content/d5-expand-v1.json",
-            "content/d7-expand-v1.json",
-            "content/d8-expand-v1.json",
             // D1.6 标准库与数据操作：按 runoob Python3 教程补齐现有 D1.1 未覆盖的部分
             // （字符串格式化/常用方法、元组解包、集合运算、文件 with、JSON、日期、正则、
             //  解包星号、迭代协议、内置函数、虚拟环境、模块路径、可变默认参数、LEGB、
@@ -144,11 +139,6 @@ class BootstrapUseCase(
             "content/d1-stdlib-supp-v1.json",
             // 补卡包：给上面 242 个新 KP 各补第 3 张卡，凑满检定 3 题局。
             // 必须晚于其定义包——补卡包只挂既有 KP，定义包不在前面就导入失败。
-            "content/d1-expand-supp-v1.json",
-            "content/d4-expand-supp-v1.json",
-            "content/d5-expand-supp-v1.json",
-            "content/d7-expand-supp-v1.json",
-            "content/d8-expand-supp-v1.json"
         )
     }
 
