@@ -1,0 +1,86 @@
+{
+  "kp_id": "D1.3.5.002",
+  "sections": [
+    {
+      "title": "分界线不在语法，在错误被放在类型系统的哪个位置",
+      "body": "四条路线最容易比错的地方是比语法。`if err != nil`、`?`、`throws`、`raise` 只是表现，真正的分界是**错误在类型系统里占哪个位置**——占的位置不同，编译器能替你查的东西就不同。\n\n- **Java 受检异常**：错误写在 `throws` 子句里，是签名的一部分，编译器看得见，所以能强制。`int parse(String s) throws ParseException` 的调用者既不 catch 也不声明，编译不过。\n- **Go 的 `error`**：错误是函数的**第二个返回值**，类型是接口 `error`。类型系统知道有两个返回值，但不知道「第二个不是 nil 就意味着失败」——那只是约定。编译器零强制。\n- **Rust 的 `Result<T, E>`**：错误是**类型参数**。返回值只能是 `Ok(v)` 或 `Err(e)` 之一，`match` 不写全分支编译不过，除了显式 `unwrap` 没有第三条路。\n- **Python 的异常**：错误完全在类型系统之外。`def parse(s) -> int` 的签名里没有任何位置写「我可能失败」，要等运行时才炸。\n\n实跑用 Python 的函数注解把四种「位置」摆在一起：`-> int`（无位置）、`-> Tuple[int, Optional[Exception]]`（第二返回值）、`-> Union[int, Fail]`（类型参数）、`-> int` 加 `raise`（Python 没有 `throws` 语法可写，所以签名与第一行长得一模一样）。\n\n看清这张图，后面每一条代价都可以自己推出来：位置越靠前，编译器管得越多；位置越靠后，责任越往人和评审身上压。所谓「函数式错误处理」和「异常流」之争，落到工程上其实是「把检查义务交给编译器」还是「交给下一个读代码的人」。",
+      "code": "import inspect\nfrom typing import Tuple, Union, Optional\nfrom dataclasses import dataclass\n\n@dataclass(frozen=True)\nclass Fail:\n    code: str\n    detail: str\n\ndef py_style(s) -> int:                              # 失败位置：无\n    return int(s)\n\ndef go_style(s) -> Tuple[int, Optional[Exception]]:   # 失败位置：第二个返回值\n    try:\n        return int(s), None\n    except ValueError as e:\n        return 0, e\n\ndef rust_style(s) -> Union[int, Fail]:               # 失败位置：类型参数\n    try:\n        return int(s)\n    except ValueError as e:\n        return Fail('PARSE', str(e))\n\ndef java_style(s) -> int:                            # 失败位置：throws 子句，Python 无处写\n    raise ValueError(s)\n\nfor f in (py_style, go_style, rust_style, java_style):\n    print(f.__name__.ljust(10), inspect.signature(f))\n# py_style   (s) -> int\n# go_style   (s) -> Tuple[int, Optional[Exception]]\n# rust_style (s) -> Union[int, __main__.Fail]\n# java_style (s) -> int          <- throws 在 Python 的签名里没有位置",
+      "codeLang": "python",
+      "tips": [
+        "比四条路线之前先问一句：这个函数失败时，签名里有没有地方能写下「我可能失败」？Java 有（throws）、Rust 有（Result 的 E）、Go 半有（第二返回值靠约定）、Python 没有。",
+        "位置靠前的方案让你不写就编译不过；位置靠后的方案让你「忘写」也能跑起来，一直到线上才发现。",
+        "同一种失败在四条路线上的「可见范围」不同：Java 是签名，Go 是返回值，Rust 是类型参数，Python 是栈。看代码的人只会先看前三者。"
+      ],
+      "pitfalls": [
+        "把对比做成语法样式对比（`?` 比 `if err != nil` 短），于是得出「Rust 更优雅」的结论——真正该比的是编译器替你拦住了什么。",
+        "以为 Python 加了 `-> Union[int, Fail]` 注解就有了 Rust 的强制力：注解只是文档，运行时不拦任何东西，忘判分支照样能跑。",
+        "拿「Go 有 error 类型」当成「Go 强制处理错误」的证据：类型存在与编译器检查是两件事。"
+      ]
+    },
+    {
+      "title": "Go 的 `if err != nil` 没有编译器撑腰",
+      "body": "「Go 不让你忽略错误」是流传最广的误读。Go 编译器根本不关心 `if err != nil`：`error` 是普通返回值，检查与否编译器不看。唯一真被管住的是「局部变量声明了却没用」，而 `err` 只要被赋过值、或在任何地方被引用过一次（哪怕 `_ = err`），就通过检查。\n\n**形态一：`err` 被后续赋值覆盖。** 实跑 `load_overwritten`：第一行 `data, err = read_conf(p)` 拿到「文件不存在」，第二行 `cfg, err = parse_conf(data)` 把它直接覆盖成「缺 port 字段」，末尾那个 `if err is not None` 只能看到最后一个原因。输出是 `包里只剩: ValueError('缺 port 字段')`，而「文件不存在这个原因还在吗」为 `False`——**根因在第一行就丢了，丢得毫无痕迹**，日志里甚至看不出曾经打不开文件。真实项目更隐蔽：`err` 在 `var err error` 里声明一次，中间被无数个 `:=` 短声明复用，哪一行覆盖了哪一行要手指数。\n\n**形态二：`err.Error()` 把错误降级成字符串。** 实跑 `load_stringified` 返回 `加载失败: [Errno 2] No such file or directory: 'app/missing.conf'`，类型变成 `str`，`errors.Is` / `errors.As` 从此全部失效，上层想区分「超时」还是「404」只能匹配文案；再想按类型取原因，访问 `err2.args` 直接 `AttributeError`。\n\nGo 世界里这两条都有外部工具补：`errcheck` 查「返回值被丢弃」，`staticcheck` 查若干检查遗漏。但它们是**外部静态分析，不是编译器**，CI 里没配就等于没有；而且 `errcheck` 查的是「压根没检查」，查不出「检查过但被覆盖」——那个只能靠人眼。这就是为什么 Go 代码评审里最常见的意见是「这里的 err 呢」，而这句意见本该由编译器说出口。",
+      "code": "def read_conf(p):\n    if p.endswith('missing.conf'):\n        return '', FileNotFoundError(2, 'No such file or directory', p)\n    return 'port=8080\\nretry=3', None\n\ndef parse_conf(text):\n    if 'port=' not in text:\n        return {}, ValueError('缺 port 字段')\n    return {'port': 8080}, None\n\n# 形态一：err 被后一次赋值覆盖，真实原因在第一行就丢了\ndef load_overwritten(p):\n    data, err = read_conf(p)       # 漏写 if err is not None\n    cfg, err = parse_conf(data)    # err 被覆盖：文件不存在这件事从此消失\n    if err is not None:\n        return None, err\n    return cfg, None\n\ncfg, err = load_overwritten('app/missing.conf')\nprint('包里只剩:', repr(err))                                  # ValueError('缺 port 字段')\nprint('文件不存在这个原因还在吗:', 'No such file' in str(err))   # False\n\n# 形态二：err.Error() 字符串化，类型与 errors.Is/As 一起失效\ndef load_stringified(p):\n    data, err = read_conf(p)\n    if err is not None:\n        return None, f'加载失败: {err}'     # 类型换成字符串\n    return data, None\n\nval, err2 = load_stringified('app/missing.conf')\nprint('字符串化:', repr(err2))\n# '加载失败: [Errno 2] No such file or directory: app/missing.conf'\nprint('返回的 err 类型:', type(err2).__name__)          # str\ntry:\n    print(err2.args)\nexcept AttributeError as e:\n    print('想按类型/属性取原因 ->', type(e).__name__)   # AttributeError",
+      "codeLang": "python",
+      "tips": [
+        "Go 里每写一个 `x, err :=`，就立刻在下一行把 err 处理掉，别留到后面——留一步就可能被下一次赋值覆盖。",
+        "向上返回时保留 error 值本身，不要 `.Error()` 成字符串：调用方的 `errors.Is` / `errors.As` 是你对外契约的一部分。",
+        "对外暴露错误用哨兵值（`var ErrNotFound = errors.New(...)`）或导出 error 类型并提供 `Unwrap`，别只给文案。",
+        "把 `errcheck` / `staticcheck` 当成编译器的替代品时，先确认 CI 里真的跑了它们——本地装而 CI 没跑，等于没有。"
+      ],
+      "pitfalls": [
+        "`err = doSomething()` 之前用到了上一个 err 却没检查，后者被覆盖——排查时只剩最后一个原因，前面的根因连日志都没有。",
+        "`return fmt.Errorf(\"%v\", err)` 或 `return err.Error()` 把错误转成字符串，丢掉类型与 `errors.Is` / `errors.As` 能力，上层再也无法按类型分支。",
+        "以为 `errcheck` / `staticcheck` 配上了就等于有编译器兜底：它们查不出 err 被覆盖这一类。"
+      ]
+    },
+    {
+      "title": "Rust 的 `?` 是 match 加 From::from 的语法糖",
+      "body": "`?` 常被当成「Go 那堆样板的替代品」，这个说法漏掉了它真正在做的两件事。\n\n**第一件：它不是忽略错误，是向上传播。** `let v = f()?;` 的展开是 `match f() { Ok(v) => v, Err(e) => return Err(From::from(e)) }`。注意那个 `return`：错误没有被吞掉，而是**以当前函数的返回类型**交还给调用者，控制流真的从这一行退出去，后面的语句一句都不执行。这也解释了它为什么只能在返回 `Result` / `Option` 的函数里用——`?` 在用函数自己的返回类型做交付，签名里没有 `Result` 就没有交付通道。`fn main() -> Result<(), E>` 能写 `?`，正是因为那个签名本身在承诺「我会把错误交出去」。\n\n**第二件：错误类型靠 `From` 自动转换，这是隐式行为。** `From::from(e)` 把底层错误转成当前函数声明的错误类型，靠 `impl From<IoError> for AppError` 这类实现。好处是不必每层手写映射；代价是**这次转换由返回值类型推断决定，源码里一个字都没写**。当 `AppError` 有好几个 `From` 来源、某层报错时，编译器只会指在 `?` 那一行说「找不到 From 实现」或类型不匹配，你从报错位置看不出它想转成哪个类型——排查得回头去数返回类型。\n\n实跑用 Python 的 `q()` 模拟展开。`conv_lossy` 对应 `map_err(|e| MyError::Other)`：外层只剩 `kind: OTHER`，原始 kind 是 `None`，原始原因也是 `None`，**错误链在这里物理断掉**；`conv_keep` 对应 `#[from]` / `#[source]`：只加一层外壳，原始 kind 仍是 `IO`、原始原因仍是「打不开 nope.conf」，事后能一路追到底。差别不在写法长短，在于 `MyError::Other` 是**无字段变体**，原始 `e` 被直接 drop 了。\n\n所以判断一个 `?` 写得对不对，只看两点：错误类型有没有保留来源（thiserror 的 `#[from]` 会把 source 一起连上），以及有没有为了消掉类型不匹配而随手 `map_err` 成无字段变体——后者是这类代码里最常见的根因流失。",
+      "code": "from dataclasses import dataclass\n\n@dataclass(frozen=True)\nclass Err:\n    kind: str\n    msg: str\n    source: object = None          # 相当于 Rust 的 #[source]\n\nclass Bubble(Exception):\n    def __init__(self, e):\n        super().__init__(e)\n        self.err = e\n\ndef q(res, conv):\n    # ? 的展开：Ok 就取值，Err 就 return Err(From::from(e))\n    if isinstance(res, Err):\n        raise Bubble(conv(res))\n    return res\n\ndef read(p):\n    return Err('IO', f'打不开 {p}') if p.startswith('nope') else 'port=8080'\n\ndef parse(t):\n    return Err('PARSE', '缺 port') if 'port=' not in t else {'port': 8080}\n\ndef conv_lossy(e):                 # map_err(|e| MyError::Other) 的形态\n    return Err('OTHER', '应用层失败')\n\ndef conv_keep(e):                  # #[from] / 保留 source 的形态\n    return Err('APP', '应用层失败', source=e)\n\ndef load(p, conv):\n    try:\n        txt = q(read(p), conv)\n        cfg = q(parse(txt), conv)\n        return cfg, None\n    except Bubble as b:\n        return None, b.err\n\nfor name, conv in (('丢 source', conv_lossy), ('留 source', conv_keep)):\n    cfg, e = load('nope.conf', conv)\n    print(name, '-> 外层 kind:', e.kind, '| 原始 kind:',\n          getattr(e.source, 'kind', None), '| 原始原因:',\n          getattr(e.source, 'msg', None))\n# 丢 source -> 外层 kind: OTHER | 原始 kind: None | 原始原因: None\n# 留 source -> 外层 kind: APP | 原始 kind: IO | 原始原因: 打不开 nope.conf",
+      "codeLang": "python",
+      "tips": [
+        "`?` 的语义是「向上传播」，不是「忽略」。看到 `?` 就问一句：这一行把 Err 交给了谁？答不出来说明签名设计有问题。",
+        "错误类型优先用 thiserror 的 `#[from]`（同时 impl From 并存 source），比手写 `map_err` 更难丢根因。",
+        "`?` 的报错位置含糊时，去看函数返回类型里 `E` 有几个 `From` 来源，比逐行加日志快。",
+        "`?` 只换类型、不改 message：日志里出现「应用层失败」却说不出底层是什么，八成是转换点把 source 丢了。"
+      ],
+      "pitfalls": [
+        "`?` 配上 `map_err(|e| MyError::Other)`（无字段变体），原始错误被 drop，错误链断裂、无法追溯根因——应改成 `MyError::Other(#[from] e)` 或保留 `#[source]`。",
+        "在 `fn main()` 里用 `?` 却没把 `main` 改成返回 `Result`，或者反过来在明明该就地处理（重试/降级）的地方一路 `?` 传到顶层，让唯一能决策的位置什么都不知道。",
+        "公开 API 用 `Box<dyn Error>` 当返回错误类型：调用方再也无法 `match` 穷尽，只能打印。"
+      ]
+    },
+    {
+      "title": "Java 受检异常：唯一把失败写进签名的地方，以及它的两张账单",
+      "body": "本节无 JVM 可跑，Java 部分为**已知语义陈述**，不作为实测结论。\n\nJava 受检异常是四条路线里唯一把失败**写进签名**的：签名上就列着「我可能失败，失败类型是这些」，编译器替你对账。这确实值钱——审查一个陌生方法时，`throws` 子句就是一份现成的错误清单，不用读实现。\n\n第一张账单是**签名污染**。底层 `readBytes()` 声明 `throws IOException`，上面的 `parseConfig`、`loadSettings`、`startApp` 每一层都得跟着 `throws IOException`，或者在中途 catch 掉。穿透十层就是十层声明；重构时底层换一种异常，十个签名加跨模块的 `catch` 分支一起改。Java 生态为规避这个，走上了一条自我否定的路：底层库普遍抛**非受检**异常（`IllegalArgumentException`、`NullPointerException` 家族），受检异常从最重要的地方退场，编译器也就不再替你查。\n\n第二张账单是**lambda 与 stream 里几乎没法用**。`Stream.map` 接受的是 `Function<T,R>`，它的 `apply` 没有 `throws` 声明，受检异常不能从 lambda 里穿出去。实际只剩两条路：在 lambda 内部 try-catch 包成 `RuntimeException` 再抛，或者整队引入 vavr 之类的 `Try` 类型。前者等于在 lambda 边界把「可恢复的外部失败」强行降级成「编程错误」，受检异常的价值在这一行蒸发；后者标准库不给，团队得整体迁移。这就是为什么 Java 8 之后写 stream 的人几乎不再用受检异常，而更早的代码里它到处都是——不是品味变了，是 API 的形状变了。\n\n这条路线真正的教训不是「受检异常不好」，而是**强制只有在生态配合时才能成立**：库若抛非受检、语言结构若不配合（函数式接口没有 throws），强制就退化成装饰。这也是后来 Kotlin 干脆取消受检异常、Java 靠 sealed interface 加 Result 风格库（而非语言本身）补位的原因。",
+      "tips": [
+        "受检异常的价值全在签名上：一个 `throws` 子句比一段 Javadoc 可靠——它是编译器在帮你核对。",
+        "如果库 API 写 `throws Exception`，等于把受检降级成非受检：调用方 catch 住 Exception 就什么都能兜，编译器也就不再有信息量。",
+        "在 lambda / stream 里被迫包 try-catch 转 `RuntimeException` 时，至少要保留 cause（`new RuntimeException(e)`），别只传 message。",
+        "判断某语言「强制」力度的一个实测办法：故意漏处理，看编译器报不报。报不了就是约定，不是检查。"
+      ],
+      "pitfalls": [
+        "底层方法声明 `throws IOException`，十层中间层把它一路复制上去，最后谁都不处理——签名污染换来的「强制」被最外层的 `catch (Exception e) { log; }` 一次性抹平。",
+        "在 stream 里写 `catch (IOException e) { throw new UncheckedIOException(e); }`，等于把外部失败降级成崩溃路径，重试与降级逻辑再也没法插进来。",
+        "把非受检异常当受检用（文档里写「可能抛 IllegalArgumentException」），编译器不管、调用方不看，等于没有契约。"
+      ]
+    },
+    {
+      "title": "判据落到团队与场景：三问定路线",
+      "body": "判据不是「哪个语言更安全」，是三个问题，每个问题在四条路线上的答案不同。\n\n**问题一：库对外要暴露哪些错误？** 这问决定错误**集合是否可枚举**。Rust 用 thiserror 定义公开 error 枚举，每个变体都是契约的一部分，调用方 `match` 能穷尽；公开 API 上不要写 `Box<dyn Error>`，那会把「可 match」退回「只能打印」。Go 用哨兵值或导出 error 类型加 `Unwrap`，让 `errors.Is` / `errors.As` 有东西可查。Java 库接口声明具体异常类型，`throws Exception` 等于放弃强制。Python 定义自己的异常基类层次——实跑里 `Transient` 是 `AppError` 的子类但不是 `NotFound` 的子类，`isinstance` 分别输出 `False` / `True`，`except NotFound` 与 `except Transient` 才能分头处理。\n\n**问题二：调用方需要区分错误种类吗？** 需要就必须保留类型或 `kind`，绝不能只保留字符串。实跑对比：`caller` 靠异常类型分出「不重试，报配置错误」和「退避 3s 后重试」两种动作，`Transient` 上多带的 `retry_after=5` 还能读出来；换成 `fetch_flat` 把异常压成一个 `RuntimeError` 之后，两种原因变成两行只差文案的字符串，上层**没有任何可分支的抓手**，`retry_after` 也没了。这条判据跨语言同形：Go 的 `err.Error()`、Rust 的 `map_err` 成无字段变体、Python 的 `raise RuntimeError(str(e))`，是同一个错误的三个方言版本。\n\n**问题三：允许 panic 吗？边界在哪？** 四门语言对「不该恢复的失败」都有出口，纪律几乎一致：**可恢复的失败走错误通道，不可恢复的（invariant 被破坏、初始化失败、代码 bug）才 panic，且只在进程边界兜一次**。Rust 的库 API 不对可恢复错误 `unwrap`；Go 的 `panic` 只在 `init` 和「不可能发生」处出现，`recover` 只在 handler / goroutine 顶层；Java 的 `RuntimeException` 交给框架统一异常处理；Python 的裸 `except` 兜底只在最外层。\n\n三问收成一句：**这个失败，调用方拿到之后能做一件和成功路径不同的事吗？** 能，就必须让它可被类型或 kind 区分；不能，就别给它分类，直接往外抛，让边界那一层去记日志、定退出码。",
+      "code": "class AppError(Exception):\n    code = 'APP'\n\nclass NotFound(AppError):\n    code = 'NOT_FOUND'\n\nclass Transient(AppError):\n    code = 'TRANSIENT'\n    def __init__(self, msg, retry_after=1):\n        super().__init__(msg)\n        self.retry_after = retry_after        # 机器可读的附加信息\n\ndef fetch(url):\n    if url.startswith('404'):\n        raise NotFound(f'没有这个资源: {url}')      # 重试一万次也没用\n    if url.startswith('timeout'):\n        raise Transient('上游超时', retry_after=3)   # 值得重试\n    return '{\"ok\":1}'\n\ndef caller(url):\n    try:\n        return fetch(url)\n    except NotFound:\n        return '不重试，报配置错误'\n    except Transient as e:\n        return f'退避 {e.retry_after}s 后重试'\n\nfor u in ('timeout://api', '404://api'):\n    print(u, '->', caller(u))\n# timeout://api -> 退避 3s 后重试\n# 404://api -> 不重试，报配置错误\n\n# 反面：仅保留字符串，上层失去分支能力\ndef fetch_flat(url):\n    try:\n        return fetch(url)\n    except AppError as e:\n        raise RuntimeError(f'请求失败: {e}')        # 类型信息在这一行断掉\n\nfor u in ('timeout://api', '404://api'):\n    try:\n        fetch_flat(u)\n    except RuntimeError as e:\n        print(u, '-> 只剩字符串:', e, '| 还能按类型分支: False')\n# timeout://api -> 只剩字符串: 请求失败: 上游超时 | 还能按类型分支: False\n# 404://api -> 只剩字符串: 请求失败: 没有这个资源: 404://api | 还能按类型分支: False\n\nprint('Transient 是 NotFound 吗:', isinstance(Transient('x'), NotFound))   # False\nprint('Transient 是 AppError 吗:', isinstance(Transient('x'), AppError))   # True\nprint('多带的数据还能读:', Transient('x', 5).retry_after)                  # 5",
+      "codeLang": "python",
+      "tips": [
+        "三个问题按顺序问：错误集合能不能枚举 → 调用方要不要区分 → 不许恢复的失败从哪个边界漏出去。前两个决定类型设计，第三个决定 panic / 异常兜底放在哪。",
+        "「可区分」的最小实现是一个 `kind` 字段加原始 cause；不必一上来造 Result 类。",
+        "对外 API 的错误类型是契约：加一个枚举变体算新功能，改文案不算——把这两件事混在一起，下游就开始匹配字符串。"
+      ],
+      "pitfalls": [
+        "库把错误统一包成一种 `AppError(message)`，调用方只能匹配文案；改一个字就崩，这是错误契约设计里最贵的一种省事。",
+        "在库代码里对可恢复错误 `panic` / `unwrap` / 裸 `raise`：调用方无法选择重试或降级，整个进程（或整个 goroutine）替一个可以处理的问题殉葬。",
+        "反过来在「不可能发生」的地方返回错误值让调用方处理，于是每个调用点都要写一段永远不会走到的分支，真正的错误被淹没在同一堆判空里。"
+      ]
+    }
+  ]
+}

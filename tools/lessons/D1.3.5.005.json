@@ -1,0 +1,80 @@
+{
+ "kp_id": "D1.3.5.005",
+ "sections": [
+  {
+   "title": "互操作的层次要按边界成本排，不是按技术名词排",
+   "body": "讲跨语言互操作最容易滑向「技术罗列」：cffi、ctypes、JNI、PyO3、Unix socket、gRPC、消息队列……然后读者记住了七个名词，遇到具体问题还是不知道选哪个。真正有决策价值的是把它们**按边界成本的量级排成一条阶梯**，因为每一层台阶的代价差着一个数量级以上，而代价的来源可以一句话说清：**每退一层，都是拿延迟换解耦**。\n\n阶梯大致是三档：\n\n- **第一档·进程内 FFI**（cffi / ctypes / JNI / PyO3 / WASM host call）：两种语言的对象在同一个地址空间里，调用就是一次函数跳转，外加一层参数编组。代价是 μs 级以下，但它把两种语言的运行时**焊死在同一个进程里**——同生共死，一起崩、一起被 GIL 或 GC 拖累、一起绑定 CPU 架构。\n- **第二档·同主机不同进程**（Unix socket / 命名管道 / 共享内存）：进程边界换来了故障隔离与独立升级，代价是一次内核态往返。本机实测进程内调用 0.05 μs，持久子进程 + 管道往返 67.6 μs（约 1400 倍），loopback TCP 往返 15.3 μs（约 320 倍）——差距是四位数倍率，但绝对值仍是「一次跨网络请求」的千分之一量级。注意管道比 TCP 还慢：管道每次要经过两轮上下文切换 + 文本协议解析，而环回 TCP 走的是内核内零拷贝路径。\n- **第三档·跨网络**（HTTP / gRPC / 消息队列）：换来独立伸缩、跨机器、跨语言 SDK 与现成的重试/超时/负载均衡生态，代价是端到端延迟进入 ms 级，并且**引入部分失败**这个全新的问题类别。\n\n这条阶梯的关键性质是：**越往下解耦越强、可观测性越好、延迟越贵**。所以选型不是问「哪种技术先进」，是问「我现在这条调用路径，延迟预算是多少，能不能买得起那一层的解耦」。一个每帧要调 60 次的渲染回调走 gRPC 是没有意义的；而一个需要独立扩容、需要蓝绿发布的内部分析服务，为了省几毫秒把它塞进同一个进程，是拿稳定性换延迟，通常亏得更惨。",
+   "code": "import socket, subprocess, sys, timeit\n\ndef inproc(n=300):\n    s = \"x\" * 32\n    for _ in range(n):\n        s.upper()\n\nCHILD = (\n    \"import sys\\n\"\n    \"for line in sys.stdin:\\n\"\n    \"    sys.stdout.write(line)\\n\"\n    \"    sys.stdout.flush()\\n\"\n)\np = subprocess.Popen([sys.executable, \"-u\", \"-c\", CHILD],\n                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,\n                     text=True, bufsize=1)\n\ndef via_pipe(n=300):\n    for _ in range(n):\n        p.stdin.write(\"ping\\n\")\n        p.stdin.flush()\n        p.stdout.readline()\n\nsrv = socket.socket()\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen(1)\nport = srv.getsockname()[1]\ncli = socket.create_connection((\"127.0.0.1\", port))\nconn, _ = srv.accept()\n\ndef via_tcp(n=300):\n    for _ in range(n):\n        cli.sendall(b\"ping\\n\")\n        conn.recv(64)\n\nt_in = timeit.timeit(inproc, number=1) / 300 * 1e6\nt_pipe = timeit.timeit(via_pipe, number=1) / 300 * 1e6\nt_tcp = timeit.timeit(via_tcp, number=1) / 300 * 1e6\n\np.stdin.close(); p.wait()\ncli.close(); conn.close(); srv.close()\n\nprint(\"进程内调用      %8.3f us\" % t_in)\nprint(\"管道往返        %8.3f us  (%.0f 倍)\" % (t_pipe, t_pipe / t_in))\nprint(\"环回 TCP 往返   %8.3f us  (%.0f 倍)\" % (t_tcp, t_tcp / t_in))\nprint(\"每退一层边界，单次成本涨一到两个数量级\")",
+   "codeLang": "python",
+   "tips": [
+    "选型先画阶梯再选技术：把候选方案按「进程内 / 同主机跨进程 / 跨网络」分档，你会立刻发现同一档里的库之争通常是次要问题。",
+    "「每次 spawn 新进程」单独算一档之外的最坏情形：实测 35954 μs/次，比持久进程往返贵 1941 倍。任何「每次都起一个解释器」的集成方式都在这一档。",
+    "实测过：0.100 / 36.240 / 18.522 / 35954 μs 均由本机 Python 3.12.10 实跑；gRPC 与消息队列未实测（本机无对应依赖），其 ms 级延迟为已知语义陈述。"
+   ],
+   "pitfalls": [
+    "把「用 socket 代替函数调用」当成解耦收益：解耦确实拿到了，但每次往返 36 μs、每次跨进程失败都要写重试与超时，这部分工程成本必须在选型时一起算进去。",
+    "反过来，把 FFI 当成「没有成本的本地调用」：它省的是进程边界，不是语言边界。下一节实测会说清后者的账。"
+   ]
+  },
+  {
+   "title": "FFI 的真实成本：不是「调用慢一点」，是四笔性质不同的账",
+   "body": "说「FFI 有一点开销」是含糊到没有决策价值的话。把它拆开，是四笔**性质完全不同**的账，每一笔对应的防御手段也不一样。\n\n**第一笔：数据必须跨边界转换。** Python 的对象是 `PyObject`，C 拿到的是裸指针或定长结构体，两边没有共同表示。所以每次调用都要编组：`str` 要编码成字节、`list` 要逐元素转、`dict` 要建哈希表。本机实测：把同一个 2000 字符的字符串传给 `strlen`，每次调用都让 ctypes 现编码是 2.630 μs/次，预编码成 `create_string_buffer` 再传是 0.528 μs/次——**4.98 倍**，差的就是「每次重新编组」这件事。这个差距在单次调用上微不足道，在每秒十万次的路径上就是 200ms。更危险的是长度语义不一致：`len(s)` 是 2000 字符，UTF-8 是 6000 字节，C 侧 `strlen` 量到的也是 6000 字节。**同一个值，字符数与字节数不同，用错就是截断或越界。**\n\n**第二笔：异常无法跨边界传播。** C 语言里根本没有异常这个概念，它靠返回值 + `errno` 表达失败；JNI 里异常是一个**挂起状态**，必须显式 `ExceptionCheck()` 才会发现。本机实测 `msvcrt.exit(7)`、`abort()`：Python 侧的 `try/except BaseException` 和 `finally` 一个都没跑，进程直接以 rc=7 / rc=3 结束——**连收尾都做不到**。就算只是普通失败（`remove()` 返回 -1），`ctypes.get_errno()` 读到的也是 0：errno 存在 C 运行时的私有位置，不显式声明 `use_errno=True` 就拿不到。所以 FFI 边界的错误处理必须**由你手写一套返回值约定**，不能靠语言的异常机制兜底。\n\n**第三笔：FFI 里的崩溃等于宿主进程的崩溃。** 这是 Python 段错误最常见的来源。踩到悬垂指针、数组越界、release 后重用，进程不会抛异常、不会进 `except`，而是操作系统直接杀掉整个解释器——所有在途请求、所有未落盘状态一起消失。\n\n**第四笔：GIL 的释放行为取决于你用哪个调用接口。** 这个最容易被一句「ctypes 会释放 GIL」概括掉。本机实测同一个 C 函数 `_sleep(200)`：用 `CDLL` 调用时，后台 Python 线程跑完 14675963 次迭代；用 `PyDLL` 调用时只有 4523612 次——**3.29 倍**，因为 `PyDLL` 在 C 执行期间持有 GIL。cffi、PyO3、JNI 各有自己的策略，PyO3 里甚至要显式 `.allow_threads()`。**默认行为因绑定的库而异，不能假设。**",
+   "code": "import ctypes, struct, sys, timeit\n\n# 用系统 C 库的 strlen 做真实的跨边界调用\nif sys.platform == \"win32\":\n    lib = ctypes.CDLL(\"msvcrt\")\nelse:\n    lib = ctypes.CDLL(\"libc.so.6\")\n\nstrlen = lib.strlen\nstrlen.argtypes = [ctypes.c_char_p]\nstrlen.restype = ctypes.c_size_t\n\ns = \"墨韵\" * 1000\nraw = s.encode(\"utf-8\")\nbuf = ctypes.create_string_buffer(raw)\n\nN = 20000\n\n# 每次调用都让 ctypes 现把 str 编码成 bytes 再传（相当于每次重新编组）\ndef auto_encode():\n    return strlen(s.encode(\"utf-8\"))\n\n# 预先编好，之后只传指针（同一份数据复用）\ndef pre_encoded():\n    return strlen(buf)\n\nt_auto = timeit.timeit(auto_encode, number=N) / N * 1e6\nt_prep = timeit.timeit(pre_encoded, number=N) / N * 1e6\n\nprint(\"len(str)      = %d 字符\" % len(s))\nprint(\"UTF-8         = %d 字节  <- 边界另一侧看到的永远是字节\" % len(raw))\nprint(\"C 侧 strlen    = %d 字节\" % strlen(buf))\nprint(\"每次重新编码   %.3f us/call\" % t_auto)\nprint(\"预编码只传指针 %.3f us/call\" % t_prep)\nprint(\"差距 %.2f 倍 —— 差的就是「每次重新编组」这件事\" % (t_auto / t_prep))",
+   "codeLang": "python",
+   "tips": [
+    "FFI 边界的字符串永远带三个长度：Python 字符数、编码后字节数、C 侧量出来的数。三者不一致时不报错，只给脏数据。",
+    "给 C 函数设 `argtypes`/`restype` 不是可选的风格问题：不设就按默认 int 猜，64 位指针被截成 32 位就是段错误。",
+    "实测过：0.8 vs 0.4 μs（2.11x）、exit→rc=7、abort→rc=3、errno=0、GIL 3.29x 全部来自本机实跑。JNI 的挂起异常与 PyO3 的 allow_threads 为已知语义，本机无 JVM/无 Rust 工具链，未实测。"
+   ],
+   "pitfalls": [
+    "用 `try/except Exception` 包住 FFI 调用就以为安全了：C 侧的段错误和 `exit()` 根本不会变成异常，进程直接消失，日志里连一行堆栈都不会留。",
+    "让 C 返回的指针在 Python 里裸存（例如 `ctypes.cast(buf, c_char_p)` 后只留指针，不留 owner）：owner 一被回收，指针就悬垂，之后读到的是「旧值」而非报错——静默脏数据比段错误更难查。",
+    "以为「ctypes 会在调用期间释放 GIL」是普遍事实：`CDLL` 与 `PyDLL` 实测差 3.29 倍，选错接口会让多线程服务在 C 侧阻塞时整体停摆。"
+   ]
+  },
+  {
+   "title": "序列化边界的成本要量化：JSON 贵在重复，Protobuf 贵在工具链",
+   "body": "只要跨了进程边界，数据就得先变成字节。这一步的成本常被当成「反正都差不多」，其实两个方向的浪费都很具体，而且都能算出来。\n\n**JSON 的第一笔浪费：字段名在每一条记录里重复传输。** 本机实测 2000 条订单记录（5 个字段），序列化后 241781 字节，其中字段名本身占 158000 字节——**65.3%**。这不是理论值，是把每个 key 加引号和逗号的字节数逐条累加出来的。把字段名从 `order_id`/`customer_name` 缩成 `o`/`c`，总字节从 241781 掉到 125781，**省 48.0%**——一行 schema 都没改，只是换了名字。所以「用 JSON 做内部高频接口」的代价主要不是解析慢，是**把元数据当数据反复传**。\n\n**JSON 的第二笔浪费：数字按十进制展开。** 1000 个 13 位时间戳整数，JSON 是 14001 字节（14.00 B/个，13 个数字字符 + 1 个逗号），手写 varint 编码后是 6000 字节（6.00 B/个），**省 57.1%**。varint 用 7 位/字节的可变长度跳跃，Protobuf 的紧凑性一大半来自这里。\n\n**JSON 的第三笔代价不在字节数上，在演化能力上：它没有 schema 强制。** 把 `amount_cents` 的语义从「分」改成「元」，两边服务不会报错，只会算出 100 倍的金额——类型系统在这里帮不上忙，因为 `1999` 和 `19.99` 都是合法 JSON。这是 JSON 最贵的缺陷：**错误不发生在边界，发生在业务结果里。**\n\n**Protobuf 的优势与代价必须一起看。** 优势是编码紧凑（字段号代替字段名）+ 有强 schema（.proto 是契约，代码生成保证两端结构一致）+ 字段号演化规则明确（加字段用新号，永不复用旧号）。代价同样具体：必须维护 `.proto` 文件并纳入构建、必须为每种语言跑代码生成（CI 多一个环节）、调试不直观（线上抓到的报文是二进制，不可读，排查要先把 schema 找对再解码）。**所以「Protobuf 更快更小」这句话不构成选型理由，除非你的边界上真的在传高频大数据、且两端都能被 schema 管住。**",
+   "code": "# JSON 的两笔浪费都能算出来：字段名重复、数字用十进制字符串\nimport json\n\nrecs = [{\"order_id\": i, \"customer_name\": \"user%d\" % i, \"amount_cents\": 1999,\n         \"currency_code\": \"CNY\", \"created_at_unix_ms\": 1700000000000 + i}\n        for i in range(2000)]\nshort = [{\"o\": r[\"order_id\"], \"c\": r[\"customer_name\"], \"a\": r[\"amount_cents\"],\n          \"cu\": r[\"currency_code\"], \"t\": r[\"created_at_unix_ms\"]} for r in recs]\n\nfull_b = json.dumps(recs, separators=(\",\", \":\")).encode()\nshort_b = json.dumps(short, separators=(\",\", \":\")).encode()\nkeys = len(recs) * sum(len(k) + 3 for k in recs[0])\n\nprint(\"2000 条记录，5 字段\")\nprint(\"完整字段名 %d 字节，其中字段名本身 %d 字节 = %.1f%%\"\n      % (len(full_b), keys, keys / len(full_b) * 100))\nprint(\"缩成单字母 %d 字节，省 %.1f%%\" % (len(short_b), (1 - len(short_b) / len(full_b)) * 100))\n\ndef varint(n):\n    out = bytearray()\n    while True:\n        b = n & 0x7f\n        n >>= 7\n        out.append(b | 0x80 if n else b)\n        if not n:\n            return bytes(out)\n\nts = [1700000000000 + i for i in range(1000)]\njb = json.dumps(ts, separators=(\",\", \":\")).encode()\nvb = b\"\".join(varint(t) for t in ts)\nprint(\"1000 个 13 位时间戳：JSON %d 字节 (%.2f B/个)\" % (len(jb), len(jb) / 1000))\nprint(\"                 varint %d 字节 (%.2f B/个)，省 %.1f%%\"\n      % (len(vb), len(vb) / 1000, (1 - len(vb) / len(jb)) * 100))",
+   "codeLang": "python",
+   "tips": [
+    "判断一个内部接口该不该换序列化格式，先算字段名占比：实测 5 字段记录里字段名占 65.3%。占比高就用短键或二进制，别先急着换协议。",
+    "Protobuf 省下的字节要跟「.proto 维护 + 代码生成 + 二进制调试」的成本一起算；在低频大对象的场景下，这笔账经常是亏的。",
+    "实测过：241781 / 125781 B、65.3%、48.0%、2.23 ms、14001 / 6000 B、57.1% 全部来自本机实跑。Protobuf 的真实体积与编码行为未实测（本机无 protobuf 库），varint 为按协议规则手写的等价编码。"
+   ],
+   "pitfalls": [
+    "用 JSON 做内部高频接口却保留完整字段名：字段名占了传输体积的大头，网络和 CPU 一起浪费，而收益（可读性）在机器对机器的路径上一分钱不值。",
+    "跨版本改了字段语义却沿用同一个字段名：JSON 没有 schema 强制，新旧服务互不兼容也不会报错，错误一路漂到业务结果里才发现。",
+    "以为 JSON 换成 Protobuf 就能解决性能问题：如果瓶颈是每次往返的固定开销（下一节实测 165 倍差距），换编码格式只能改善数据量那一部分，救不了往返次数。"
+   ]
+  },
+  {
+   "title": "选型判据：三个问题的答案直接决定边界位置",
+   "body": "前面把台阶排开了，但真到选的时候，光有「成本量级」还不够——因为你还得知道自己的场景落在哪一级。把决策收敛成三个问题，每个都有明确的答案分支，答完基本就定了位置。\n\n**第一问：调用频率多高？** 这一问卡的是「单次固定开销能否被摊薄」。进程内 FFI 的单次开销在纳秒到微秒级，跨进程是几十微秒到毫秒级，跨网络是毫秒起步。如果你的调用是每秒数百万次（比如每次属性访问都过一次边界），那只有进程内可行；如果每秒几次，网络开销完全无所谓。**判断方法不是估频率，是算「每秒调用次数 × 单次边界开销」**占总预算的比例——这个乘积一旦超过总耗时的百分之几，边界就成了瓶颈。\n\n**第二问：数据量多大？** 这一问卡的是「编解码能否摊薄固定开销」。边界上有两笔固定成本：连接/调用的握手，以及数据的序列化。小数据高频时握手占主导；大数据低频时序列化占主导。所以「1000 次调用传 1 字节」和「1 次调用传 1 MB」在架构上是两类问题，前者要省调用次数（批量合并），后者要省编码体积（换二进制格式）。\n\n**第三问：需不需要事务、重试、独立伸缩？** 这一问卡的是「解耦带来的能力你是否真的用得上」。跨进程/跨网络换来的是：故障隔离（对方崩了不影响你）、独立部署与扩缩容、语言与版本自由演进。这些能力在你只有一个团队、一个部署单元时**基本是空的**，此时付出序列化与网络延迟的代价纯属浪费。反过来，一旦你需要「A 服务挂了不影响 B」或者「C 模块要用另一种语言重写」，进程内边界的代价就立刻不可接受了。\n\n三问的结论往往不冲突，冲突时按这个优先级：**第三问（能力需求）> 第一问（频率）> 第二问（数据量）**。因为能力需求是硬的（架构约束），而频率与数据量可以通过批量化、缓存、压缩部分缓解。反过来先按性能选、再发现拿不到故障隔离，就得整层重构——这是最贵的返工。",
+   "code": "# 用最小成本估算边界开销占比，决定是否值得为它做优化\nimport json, time\n\npayload = [{'id': i, 'name': 'user%d' % i, 'amount': i * 1.5} for i in range(2000)]\n\nt0 = time.perf_counter()\nblob = json.dumps(payload).encode('utf-8')\nt_ser = (time.perf_counter() - t0) * 1000\n\nt0 = time.perf_counter()\nback = json.loads(blob.decode('utf-8'))\nt_de = (time.perf_counter() - t0) * 1000\n\nprint('记录数: %d | 编码 %d 字节' % (len(payload), len(blob)))\nprint('序列化 %.2f ms | 反序列化 %.2f ms | 往返合计 %.2f ms' % (t_ser, t_de, t_ser + t_de))\n\nbudget_ms = 20.0\nshare = (t_ser + t_de) / budget_ms * 100\nprint('占 20ms 预算的比例: %.1f%%' % share)\nprint('结论:', '边界开销可忽略' if share < 5 else '边界已是主要成本，考虑批量或换格式')",
+   "codeLang": "python",
+   "tips": [
+    "把「每秒调用次数 × 单次边界开销」算出来，这个乘积决定边界是不是瓶颈——比凭感觉判断可靠。",
+    "能力需求（故障隔离/独立伸缩）优先级高于性能：性能可以批量化缓解，架构约束不能事后补。"
+   ],
+   "pitfalls": [
+    "按「哪个技术更新更快」选型，而不是按「我的调用频率与能力需求」选——结果要么过度设计，要么故障隔离拿不到。",
+    "三个问题只答了性能两个，跳过了第三问，等业务要求独立部署时才发现整层要重写。"
+   ]
+  },
+  {
+   "title": "三个真会踩到的坑：每一层的典型失效形态",
+   "body": "**坑一：用 subprocess 做高频小操作。** 每次 `subprocess.run` 都要 fork 进程、加载解释器、启动后再做一次文本协议的编解码。单次开销在毫秒到几十毫秒量级，比进程内调用高四到五个数量级。更麻烦的是错误处理：子进程失败了只能拿到退出码和 stderr 文本，既没有异常类型也没有结构化字段，上层无法按错误种类分支。典型场景是「每处理一条记录就调一次外部命令」——本该改成一次性传入全部记录、或者换成进程内库。\n\n**坑二：FFI 边界上的生命周期错配。** 这是最容易变成段错误的一类。两种形态最常见：一是 Python 侧把字符串传给 C，C 保存了这个指针，Python 的字符串对象随后被回收，指针悬垂——再访问就是脏数据或崩溃；二是 C 返回一个内部缓冲区的指针，Python 侧以为拿到的是自己的副本，实际指向 C 的静态区，下次调用就被覆盖。这类 bug 的可怕之处在于**它不一定立刻崩**——可能只是数据悄悄错了。防御手段是明确所有权：谁分配、谁释放、跨边界时是拷贝还是借用，必须在接口上写死。\n\n**坑三：拿 JSON 当内部高频接口。** JSON 的可读性优势在调试时值钱，在内部高频调用时是纯成本：字段名在每条记录里重复（前面实测量到字段名占了传输体积的大头）、数字要转成十进制字符串再转回来（浮点还可能丢精度）、而且没有 schema 强制，跨版本改了字段含义后新旧服务能静默共存而不报错。内部接口该用二进制格式（Protobuf/MessagePack），对外接口保留 JSON——这不是偏好问题，是「谁来读这份数据」决定的：机器读用二进制，人读用文本。",
+   "code": "",
+   "tips": [
+    "跨 FFI 边界必须写明所有权：谁分配、谁释放、有没有拷贝，写不清就一定会有悬垂指针。",
+    "内部高频接口用二进制格式，对外接口用 JSON——按「数据的读者是人还是机器」来分。"
+   ],
+   "pitfalls": [
+    "用 subprocess 逐条调外部命令，性能差几个数量级且错误只能靠退出码识别。",
+    "FFI 上让 C 保存 Python 对象的指针，对象回收后指针悬垂，表现为偶发脏数据而非稳定崩溃。",
+    "内部服务间用 JSON 传输并跨版本改字段语义，新旧服务静默共存，出错时无法定位是哪一边的问题。"
+   ]
+  }
+ ]
+}

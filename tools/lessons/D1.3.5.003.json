@@ -1,0 +1,86 @@
+{
+  "kp_id": "D1.3.5.003",
+  "sections": [
+    {
+      "title": "包管理器干的是两件事，而大多数团队只做了第二件",
+      "body": "「包管理器」常被当成一个功能，其实是两个可以各自独立成立、也各自独立失败的能力。\n\n**第一件：依赖解析**——拿到一堆 `requests>=2.25`、`urllib3<3`、`certifi>=2020` 这样的约束，算出一组同时满足所有约束的具体版本。这是标准的约束满足问题（SAT 的一种变形）：每个包有多个候选版本，包与包之间还有互斥要求，规模一上来就接近 NP 完全——这就是为什么装依赖会卡在「Resolving dependencies」几十秒，那不是网络慢，是求解器在搜索。\n\n**第二件：可复现安装**——把某一次解析的结果原样保存下来，下次照单装，不再求解。锁文件就是这件东西。\n\n关键认知是：**锁文件冻结的是「上一次的解析结果」，不是「解析规则」。** 所以「锁文件是好的，但同一个 lock 在不同环境装出不同树」这种事真的会发生——安装器版本不同、`npm ci` 与 `npm install` 不同、lock 文件里记的平台相关 optionalDependencies 不同（`fsevents` 在 macOS 上有、Linux 上没有）、甚至 `node_modules` 里已有残留时安装器会做增量调整。\n\n于是评测一个包管理器「靠不靠谱」，要分开看两件事：解析器是否**完备且确定**（同样输入必得同样输出），锁文件是否**记录了足够多的东西**让安装退化成无脑复现。只用 `pip freeze` 当锁、却从不检查解析器行为的团队，遇到「本机能装 CI 不能装」时第一反应是查网络和缓存，其实问题在解析那一半。",
+      "tips": [
+        "报错出现「Resolving dependencies」卡住、或者冲突消息反复变，说明卡在解析这一半；装到一半失败，才是安装这一半的问题。",
+        "问「这个仓库可复现吗」，看的是：删掉所有 node_modules / .venv 之后，能不能得到字节级相同的树。只看 lock 文件存在不等于可复现。",
+        "解析规则本身有版本：同一份 `package-lock.json` 由 npm 6 写、npm 11 读，`lockfileVersion` 不同会触发重算或升级。"
+      ],
+      "pitfalls": [
+        "以为提交了 `package-lock.json` 就等于可复现，CI 里却跑 `npm install`（会改写 lock 并重新解析）而不是 `npm ci`（严格照 lock 装）。",
+        "用 `pip freeze` 冒充锁文件：它记录的是「这台机器上装了什么」，包括解析时的临时状态，换一台机器结果不保证相同。",
+        "把「解析慢」「安装慢」混为一谈，于是去换镜像源——镜像只影响下载，不影响求解。"
+      ]
+    },
+    {
+      "title": "锁文件的真实语义差异：锁什么、锁到什么粒度",
+      "body": "四个常见文件常被并列成「都是锁文件」，实际锁住的东西并不一样。\n\n**`package-lock.json`**：记录**整棵树**，包括间接依赖，每个节点带 `version`、`resolved`（下载地址）、`integrity`（sha512）。npm 8+ 还有 `packages` 字段记录物理布局。粒度最细：它连「哪个包被提升到顶层、哪个被嵌进 `node_modules/a/node_modules`」都记下来了。\n\n**`poetry.lock` / `Cargo.lock` / `uv.lock`**：同样是「版本 + 哈希 + 完整间接依赖集合」，思路与 npm 一致，只是没有 npm 那种物理布局概念（它们不提升、不嵌套）。\n\n**`go.sum`**：这一项最容易误解。`go.sum` 里只有 `module version hash`，**它锁哈希，不锁版本组合**。该用哪些版本是由 `go.mod` 里的 `require` 加上 **MVS（最小版本选择）算法算出来的**——只要 `go.mod` 里的约束集合没变、依赖仓库里没有删版本，MVS 的结果就是确定的，所以 Go 不需要一个「组合锁」；`go.sum` 的作用是防篡改和防供应链攻击，防止同一个版本号的模块内容被掉包。它是**哈希清单，不是解析结果清单**。\n\n**`requirements.txt` 不带哈希时不算锁文件**。写 `requests==2.31.0` 只固定了直接依赖，`requests` 自己依赖的 `urllib3`、`certifi`、`charset-normalizer` 仍然是浮动的——今天装到 `urllib3` 2.x，半年后重建可能装到 3.x。要变成真锁文件，得用 `pip freeze`、`pip-compile` 或 `pip install --require-hashes` 配 `--hash=sha256:...`。**判断标准一句话：删掉 lock 之后，重建能不能装出完全一样的间接依赖？锁不住间接依赖的，就不是锁文件。**",
+      "code": "# 只锁直接依赖：间接依赖仍然浮动，不是锁文件\n# requirements.txt\n#   requests==2.31.0\n\n# 真锁文件（pip-tools 生成）：完整树 + 哈希\n# pip-compile requirements.in\n#   requests==2.31.0\n#       # via -r requirements.in\n#   certifi==2024.2.2\n#       # via requests\n#   urllib3==2.2.1\n#       # via requests\n\n# 强制哈希校验安装：任何包字节变化都会失败\n# pip install --require-hashes -r requirements.txt\n\n# go.sum 只有哈希，没有版本组合\n#   golang.org/x/text v0.14.0 h1:ScX5w1eTa3QqT8oi6+ziP7dTV1S2+oLWF2vIBQXmMDu=\n#   golang.org/x/text v0.14.0/go.mod h1:18ZOQIKpY8NJVqYksKHtTdi31H5itFRjB5/qKTNYzSU=\n# 版本由 go.mod 的 require + MVS 决定，go.sum 只证明内容没被改过",
+      "codeLang": "bash",
+      "tips": [
+        "判断一个文件是不是锁文件，只问：它能不能唯一确定间接依赖的版本？`go.sum` 不能（要靠 go.mod + MVS），`requirements.txt` 不带哈希也不能。",
+        "`go.sum` 里出现同一模块的两个 hash（`h1:` 和 `/go.mod h1:`）是正常的：前者是源码包哈希，后者是 go.mod 文件哈希。",
+        "Cargo.lock 对可执行项目（binary）应当提交，对被依赖的库项目历史上建议不提交——因为你锁的版本对下游无效，下游会自己解析。"
+      ],
+      "pitfalls": [
+        "把 `go.sum` 当成版本锁，以为「提交了就版本固定了」：真正决定版本的是 `go.mod` 里的 `require` 和 MVS，改 go.mod 就会换版本，go.sum 只会跟着变。",
+        "`requirements.txt` 里写 `requests==2.31.0` 就宣称「依赖已锁死」，实际上间接依赖每次重建都可能不同。",
+        "手工编辑 `package-lock.json` 或者删掉 `integrity` 字段来解决冲突——下次 `npm ci` 直接报错，而且保不住内容校验。"
+      ]
+    },
+    {
+      "title": "语义化版本的陷阱：`^` 与 `~` 在 0.x 上根本不是一回事",
+      "body": "`^1.2.3` 和 `~1.2.3` 的区别被讲烂了：`^` 允许次版本和补丁升级（`>=1.2.3 <2.0.0`），`~` 只允许补丁升级（`>=1.2.3 <1.3.0`）。这段话没错，但它漏掉了最要命的一半：**当主版本号是 0 时，`^` 的规则完全不同。**\n\nsemver 规范第 4 条：`0.y.z` 表示初始开发阶段，公共 API 不稳定。npm 把这条规则落实到了取值范围上——`^0.2.3` 只允许 `>=0.2.3 <0.3.0`，与 `~0.2.3` **完全等价**。同样，`^0.0.3` 只允许 `0.0.3` 本身（等价于钉死），因为 0.0.x 阶段连补丁位都算破坏性变更。\n\n这个规则的后果是反直觉的：一个 `0.x` 库里作者发 `0.2.4` 修了个 bug，你的 `^0.2.3` 能拿到；作者按惯例把修复发在 `0.3.0`（因为 0.x 的任何功能改动都可能破坏兼容），你的 `^0.2.3` **永远拿不到**——你以为写了 `^` 就跟着走，实际上和写 `~` 一模一样。\n\n反过来，`^1.2.3` 的假设是「主版本号相同就兼容」，这个假设只由库作者手工维护。作者忘了把破坏性变更升到 `2.0.0`，`^1.2.3` 就会在下次安装悄悄拿到一个会崩的版本。npm 生态为此发明了 `overrides`、`resolutions`（yarn）这些「强行改子树版本」的补丁机制——它们的存在本身就是「semver 靠不住」的物证。\n\n结论不是「别用 `^`」，而是：**依赖 0.x 库时把范围写成 `~` 或精确版本，同时盯住 changelog；依赖 1.x 以上库时可以用 `^`，但要用锁文件兜住实际装到的版本。** 范围表达式描述的是「意图」，锁文件描述的是「事实」，两者必须同时存在。",
+      "code": "// 用 npm 自带的 semver@7.7.3 实测（node -e，不装任何包）\nconst candidates = ['2.0.0','1.2.9','1.3.0','0.2.3','0.2.9','0.3.0','0.0.3','0.0.4'];\nconst path = require('path'), { execSync } = require('child_process');\nconst npmRoot = execSync('npm root -g', { encoding: 'utf8' }).trim();\nconst s = require(path.join(npmRoot, 'npm', 'node_modules', 'semver'));\nfor (const r of ['^1.2.3', '~1.2.3', '^0.2.3', '~0.2.3', '^0.0.3', '^0.2', '^0.0', '1.x']) {\n  console.log(r.padEnd(8), '->', candidates.filter(v => s.satisfies(v, r)).join(', '));\n}\n// 实跑输出：\n// ^1.2.3   -> 1.2.9, 1.3.0\n// ~1.2.3   -> 1.2.9\n// ^0.2.3   -> 0.2.3, 0.2.9     <- 与 ~0.2.3 完全一致\n// ~0.2.3   -> 0.2.3, 0.2.9\n// ^0.0.3   -> 0.0.3            <- 0.0.x 的 ^ 等于钉死\n// ^0.2     -> 0.2.3, 0.2.9\n// ^0.0     -> 0.0.3, 0.0.4     <- 注意：^0.0 反而放开了补丁位\n// 1.x      -> 1.2.9, 1.3.0",
+      "codeLang": "javascript",
+      "tips": [
+        "`^0.y.z` 与 `~0.y.z` 等价，`^0.0.z` 等价于精确锁定——这两条记牢，就能解释大部分「0.x 库升级出事」。",
+        "查真实范围别靠记忆：`npx semver 1.2.3 -r '^0.2.3'`，或者把 semver 包当库调 `satisfies`。",
+        "依赖 0.x 库时优先写精确版本，把「什么时候升级」变成一个显式的、有 changelog 依据的动作。",
+        "`^0.0` 这种写法特别坑：它允许 0.0.x 内任何补丁，而 0.0.x 恰恰是最不稳定的区间。"
+      ],
+      "pitfalls": [
+        "依赖写 `^0.2.3`，以为「`^` 会给我带来 0.x 的更新」，实际上 0.3.0 拿不到，线上一直缺那个 bug 修复。",
+        "依赖写 `*` 或 `latest`：实测候选集里 `*` 会匹配到 2.0.0，直接跨大版本。",
+        "以为锁文件能纠正范围错误：锁文件只固定「这次装到了什么」，删掉 lock 重建时范围表达式重新生效，问题立刻复现。"
+      ]
+    },
+    {
+      "title": "版本冲突的三种解法，后果完全不同",
+      "body": "两个包分别要求 `C@1.2` 和 `C@1.9`，怎么办？npm、pip、Go 各给一种答案，而这三条路的失败形态完全不一样。\n\n**npm：装多份。** 一棵依赖树可以同时包含 `C@1.2` 和 `C@1.9`，分别放在 `node_modules/a/node_modules/c` 和 `node_modules/b/node_modules/c`。装得上，但代价是**同一个库在进程里存在两份模块实例**。模块级变量、缓存、注册表（比如 ORM 的 model 注册、日志库的全局配置、`EventEmitter` 的单例）全部裂成两套，互相看不见。\n\n最典型的症状是 `instanceof` 失效：`a` 抛出的错误是「A 那份库」的 `HttpError` 构造函数造出来的，而 `b` 用「B 那份库」的 `HttpError` 做 `instanceof` 判断——即使两份代码完全相同，构造函数对象也不是同一个，判断返回 `false`，于是精心写的错误分类逻辑静默失效。**这不是库的 bug，是「两份」这个事实的必然结果。** 修法只有三种：用 `overrides` / `resolutions` 强制全树用同一版本；把共享库改成 peerDependency 由应用提供；或者让共享状态走 `globalThis` / `Symbol.for`（治标）。\n\n**pip：只装一份，冲突即失败。** 一个 `site-packages` 里同一个包只能有一个版本目录，所以 pip 的解析器要么找到一组满足全部约束的版本，要么直接报错退出。**这是好事**——错误在安装时暴露，而不是在运行时分裂。代价是共存不可能：两个直接依赖要求互斥范围时，唯一出路是升级其中一个，没有旁路。\n\n**Go：MVS 取最大版本。** Go 不搜「满足约束的一个版本」，而是取「所有依赖方声明的最小版本中的最大值」。设 A 要 `C>=1.2.0`、B 要 `C>=1.5.0`，MVS 选 `1.5.0`；如果仓库里有 `2.0.0`，MVS **不会**选它（贪心追最新才会）。后果是：MVS 保证「不降级」，但**可能升到你没测过的版本**——只要某个深层依赖把 `C` 的最小要求抬到 1.9，你的代码就会拿到 1.9，即便你从没主动升过。这类故障的排查难度极高，因为 `go.mod` 里你只写了 `C v1.2.0`。",
+      "code": "// 演示 npm 的「装多份」：两份独立加载的同源代码 = 两个不同的构造函数对象\nconst vm = require('vm');\nconst src = 'class Ctx { constructor(){ this.id = 1; } } module.exports = Ctx;';\n\nfunction loadCopy() {          // 等价于 npm 在各自的 node_modules 里放一份\n  const m = { exports: {} };\n  vm.runInNewContext(src, { module: m, exports: m.exports });\n  return m.exports;\n}\n\nconst A = loadCopy(), B = loadCopy();\nconst a = new A(), b = new B();\nconsole.log('两份构造函数是同一个对象吗:', A === B);      // false\nconsole.log('b instanceof A :', b instanceof A);          // false\nconsole.log('b instanceof B :', b instanceof B);          // true\ntry { if (!(a instanceof B)) throw new TypeError('不是本模块的 Ctx'); }\ncatch (e) { console.log('跨副本传实例 ->', e.name + ': ' + e.message); }\n// TypeError: 不是本模块的 Ctx",
+      "codeLang": "javascript",
+      "tips": [
+        "遇到「明明同一个库、`instanceof` 却 false」，第一件事不是读库源码，是 `npm ls <pkg>` 看装了几份。",
+        "需要全进程共享状态（连接池、日志配置、事件总线）的库，发布时应声明为 `peerDependencies`，让应用层保证只有一份。",
+        "`npm dedupe` / `overrides` 能把多份收敛成一份，但属于收尾手段——设计阶段用 peerDependency 才是治本。",
+        "pip 装不上是解析器在替你兜底，别急着 `--no-deps` 绕过去：那只会把冲突推到运行时。"
+      ],
+      "pitfalls": [
+        "把所有依赖都钉死成精确版本，以为能避免多份——间接依赖之间仍可能互相要求不同范围，npm 照样装两份。",
+        "在 Go 里看到 `go.mod` 只写了 `C v1.2.0`，就以为运行时用的就是 1.2.0，实际 MVS 可能给到 1.9.x；排查要用 `go mod graph` 看谁抬高了版本。",
+        "用 `pip install --no-deps` 强行装进去绕过冲突，结果是运行期 `ImportError` 或行为不符，比安装期失败难查十倍。"
+      ]
+    },
+    {
+      "title": "落到工程纪律：从三个真实踩坑反推该怎么做",
+      "body": "**坑一：`requirements.txt` 里只写 `requests`。** 没写版本，就等于把版本选择权交给「执行安装的那一刻」。三个月后重建环境，可能装到 `2.32`，它的传递依赖换了默认行为（例如连接池参数、重试策略、默认超时），线上请求特征就变了。这类故障最难的地方是**没有任何一次代码变更**——回滚代码没用，因为代码没动，变的是依赖。所以第一条纪律是：**部署路径上的依赖文件必须完整锁定（含间接依赖），范围表达式只出现在「开发期声明」那一层。**\n\n**坑二：依赖写 `^0.2.3`，等 0.x 的 bug 修复。** 上一节实测已经给出答案：`^0.2.3` 与 `~0.2.3` 等价，作者把修复发在 `0.3.0` 你就永远拿不到。更糟的是你**不知道自己没拿到**——装的是 `0.2.9`，`0.3.0` 从未出现在视野里。纪律：**0.x 依赖写精确版本，配一条「定期跑 `npm outdated` / `pip list --outdated` 并读 changelog」的例行动作**；把升级当成显式决策，而不是指望范围表达式自动生效。\n\n**坑三：嵌套装了两份同一个库，`instanceof` 静默失效。** 上一节的 node 实测说明了机制：两份代码相同，构造函数对象不同。纪律：**凡是携带进程级状态的库（客户端、连接池、注册表、UI 框架核心），必须以 `peerDependencies` 形式暴露，并在 CI 里加一条 `npm ls <pkg>` 断言只有一份。**\n\n三条纪律收成一句：**范围表达式描述意图，锁文件描述事实，`peerDependencies` / `overrides` 描述共享不变量。** 三者缺一个，都会以「代码没改、行为变了」的形式在半年后找上门。而这三种故障的共同特征，正是「没人写过 bug」——所以只能靠机制提前拦，靠事后调试永远找不到一行可疑代码。",
+      "code": "def resolve(conflict_extra=()):\n    \"\"\"把三种策略的失败形态摆在一起（实跑输出见注释）\"\"\"\n    installed = {'C': (1, 5, 0)}            # pip：site-packages 里只能一个版本\n    need = {'A': (1, 2, 0), 'B': (1, 9, 0)}\n    pip_ok = all(installed['C'] >= v for v in need.values())\n\n    reqs = [(1, 2, 0), (1, 5, 0)]           # A 要 >=1.2.0，B 要 >=1.5.0\n    mvs = max(reqs)                         # Go MVS：取最大最小可行版本\n    greedy = max([(1, 2, 0), (1, 5, 0), (1, 9, 0), (2, 0, 0)])  # 贪心追最新\n\n    print('pip 已装 C=1.5.0，B 要 >=1.9.0，能同时满足吗:', pip_ok)\n    print('MVS 选出:', mvs, '| 贪心最新选出:', greedy, '| 一致吗:', mvs == greedy)\n    return pip_ok, mvs\n\nresolve()\n# 实跑输出：\n# pip 已装 C=1.5.0，B 要 >=1.9.0，能同时满足吗: False\n# MVS 选出: (1, 5, 0) | 贪心最新选出: (2, 0, 0) | 一致吗: False",
+      "codeLang": "python",
+      "tips": [
+        "CI 里装依赖走严格模式：npm 用 `npm ci`，pip 用 `pip-sync` 或 `pip install --require-hashes`，Cargo 用 `--locked`，Go 用 `-mod=readonly`。严格模式才会在你忘了更新 lock 时报错。",
+        "排查「代码没改但行为变了」时，第一个动作是 `git log -- package-lock.json requirements.txt`——依赖变更常常是 PR 里最容易被跳过审查的那几行。",
+        "锁文件要定期刷新（Dependabot / Renovate），否则会锁在一个有已知漏洞的老版本上；刷新要当成有测试覆盖的变更，不是例行公事。",
+        "多语言项目里锁文件常常漏提交：检查 `.gitignore` 有没有误伤 `*.lock`——这是个真实发生过的低级事故。"
+      ],
+      "pitfalls": [
+        "把 `^` 当「自动跟随补丁」的承诺：0.x 下它退化成 `~`，1.x 以上又依赖作者守规矩，两种情况下都可能悄悄拿不到修复或拿到破坏性更新。",
+        "生成 lock 之后又手工改包版本，lock 与声明不一致，下次安装器要么报错要么静默重算，可复现性当场破功。",
+        "只给直接依赖加哈希校验，间接依赖仍然浮动——`--require-hashes` 要求整棵树都带哈希，半吊子做法会导致 pip 直接拒绝安装。"
+      ]
+    }
+  ]
+}
