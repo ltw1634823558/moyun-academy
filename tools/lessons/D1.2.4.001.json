@@ -1,0 +1,89 @@
+{
+  "kp_id": "D1.2.4.001",
+  "sections": [
+    {
+      "title": "类型注解不生成任何代码：擦除是设计前提，不是缺陷",
+      "body": "先把结论摆在最前面：`tsc` 把 `erase.ts` 编成 `erase.js` 之后，产物里找不到任何一个 `: string`。`const u: User = {...}` 变成 `const u = {...}`，`const n: string = u.name` 变成 `const n = u.name`，函数签名 `function upper(x: string): string` 变成 `function upper(x)`。类型注解、泛型参数、`interface`、`type`、`implements`——在产物里连一行注释都不留。\n\n同一份逻辑里的 `as` 断言也一样。源码写 `const casted = u as User & { age: number }`，产物写 `const casted = u;`，一次纯粹的赋值，没有任何逐字段检查、没有任何 `in` 判断、没有任何抛错分支。实测 `casted.age` 得到 `undefined` 而不是报错——断言只是告诉编译器「按这个形状理解它」，它对内存里的对象没做任何事。\n\n这不是 TypeScript 的缺陷，是它被设计出来的前提。擦除带来的收益是实打实的：产物与手写 JS 逐行对应，体积零增长；运行期不需要扫描一堆类型元数据做校验，冷启动不吃这笔开销；与 JS 生态互操作没有边界成本——任何 npm 包都能直接 `import`，不必要求上游提供运行时类型信息。\n\n代价被完整地转移给了使用者：所有来自程序外部的数据，形态必须自己校验。类型系统能保证的只有「在这段代码里，你按这个形状使用这个值」，它保证不了「这个值真的是这个形状」。这两句话听起来相似，实际隔着整个生产环境的事故史——本讲后面的每一节都在展开这条分界。",
+      "code": "// 源码 erase.ts\ntype User = { name: string; tags: string[] }\nconst u: User = { name: 'ada', tags: ['a'] }\nconst n: string = u.name\nconst casted = u as User & { age: number }\nfunction upper(x: string): string { return x.toUpperCase() }\n\n// npx tsc erase.ts --outDir out 之后的 out/erase.js（原样粘贴）：\n// const u = { name: 'ada', tags: ['a'] };\n// const n = u.name;\n// const casted = u;\n// function upper(x) {\n//     return x.toUpperCase();\n// }\n\nconsole.log(typeof n, '| age in u =', 'age' in u, '| casted.age =', casted.age)\n// string | age in u = false | casted.age = undefined  ← 断言没有造出 age\ntry {\n  console.log(upper(undefined as unknown as string))\n} catch (e) {\n  console.log((e as Error).constructor.name, '|', (e as Error).message)\n  // TypeError | Cannot read properties of undefined (reading 'toUpperCase')\n}\n",
+      "codeLang": "typescript",
+      "tips": [
+        "看到 `as` 就默念「这是我在断言，不是编译器在检查」。它不会读内存，也不会替你在边界上加校验。",
+        "类型注解的收益（编辑器补全、重构、编译期拦错）全在编译期；运行期收益为零。别把前者误当成后者。"
+      ],
+      "pitfalls": [
+        "以为 `interface User { name: string }` 会在运行期保证 `name` 存在，于是 `res.name.toUpperCase()` 在接口返回 `{}` 时直接崩。",
+        "以为 `as` 会顺手做一次形状检查——它连 `name` 是不是 string 都不看，`JSON.parse` 出来的任何东西都能被你 assert 成任何类型。"
+      ]
+    },
+    {
+      "title": "`unknown` vs `any`：区别不在能不能装，在出去时会不会被拦",
+      "body": "`any` 和 `unknown` 在「能装下任何值」这一点上完全一样，区别全在**往外拿的时候**。`any` 是双向放行：任何值可以进来，出去还能当任何类型用——`const s: string = anyVal` 编译通过，`const arr: string[] = anyVal` 也通过，`anyVal.a.b.c.d.e()` 还是通过，作为实参传给任何函数都不报。`unknown` 只放行进来的方向，出去必须先收窄：`const s: string = unkVal` 报 `TS2322: Type 'unknown' is not assignable to type 'string'`，`unkVal.foo`、`unkVal()`、`new unkVal()` 一律报 `TS18046: 'unkVal' is of type 'unknown'`。\n\n真正的伤害不在单点，在**传播**。一个 `any` 值的属性访问结果是 `any`，函数调用结果还是 `any`，被传进函数后形参检查直接失效——`any` 会沿着你碰过它的每一条路径扩散，把下游几十行的检查一起弄成静默。`unknown` 扩散不出去：它只能赋给 `any` 和 `unknown`，只要你想拿它做任何事，编译器都会拦住，直到你写出 `typeof`、`Array.isArray`、`instanceof` 这类收窄。\n\n所以三个位置该用 `unknown`，而且是唯一合理的选择：`catch` 绑定的变量——`strict` 打开 `useUnknownInCatchVariables` 后默认就是 `unknown`，因为抛出物可以是任何东西，`throw 'hello'` 完全合法，此时 `e.message` 是 `undefined`；`JSON.parse` 的返回值——lib 里声明返回 `any`，这是脏数据最常进来的门；第三方库回调的入参——形状由库决定，你只有一份没被校验的文档。这三处的共同点：数据的形状不由你决定，也不由编译器决定。",
+      "code": "const anyVal: any = { user: { name: 'ada' } }\nconst unkVal: unknown = { user: { name: 'ada' } }\n\n// any：双向放行，且沿着传播路径扩散\nconst s1: string = anyVal          // 无报错\nconst arr1: string[] = anyVal      // 无报错\nconst got = anyVal.user.name       // got 也是 any，下游全部静默\nconsole.log('any 直接当 string 用：', typeof s1, '| got =', got)\n// anyVal.user.usr.name            → 编译无报错，运行时崩（见坑二）\n\n// unknown：只能出去成 unknown / any，用之前必须收窄\n// const s2: string = unkVal       → TS2322: Type 'unknown' is not assignable to type 'string'.\n// const arr2: string[] = unkVal   → TS2322\n// unkVal.user                     → TS18046: 'unkVal' is of type 'unknown'.\n// unkVal()                        → TS18046\n// new unkVal()                    → TS18046\n\nfunction len(v: unknown): number {\n  if (typeof v === 'string') return v.length      // 收窄成 string\n  if (Array.isArray(v)) return v.length           // 收窄成 any[]\n  if (v && typeof v === 'object' && 'length' in v) {\n    return Number((v as { length: unknown }).length)\n  }\n  return 0\n}\nconsole.log(len('abc'), len([1, 2]), len({ length: 5 }), len(42))   // 3 2 5 0\n\n// catch 变量在 strict 下是 unknown：属性访问直接编译报错\ntry {\n  JSON.parse('{bad}')\n} catch (e) {\n  // console.log(e.message)         → TS18046: 'e' is of type 'unknown'.\n  const msg = e instanceof Error ? e.message : String(e)   // 收窄后再用\n  console.log('收窄后可用：', typeof msg, msg.slice(0, 18))\n}\n\n// JSON.parse 在 lib 里声明返回 any —— 脏数据的正门\nconst parsed = JSON.parse('{\"n\": 1}')\ntry {\n  console.log(parsed.anything.goes.here)     // 编译无报错，运行时才暴毙\n} catch (e) {\n  console.log('JSON.parse 后乱取属性：', (e as Error).message)\n  // Cannot read properties of undefined (reading 'goes')\n}\n",
+      "codeLang": "typescript",
+      "tips": [
+        "把 `unknown` 理解成「一个还不认识的值」，`any` 理解成「一个关掉检查的值」。前者要求你说明它是什么，后者要求你相信自己运气好。",
+        "写函数参数时优先 `unknown`：它逼着调用方在边界处做判断，而不是把检查沉到你函数体里再崩。"
+      ],
+      "pitfalls": [
+        "用 `catch (e: any)` 显式注回 `any` 来「方便一下」，于是 `e.message` 在 `throw 'x'` 时是 `undefined`，日志打出一片空白。",
+        "以为 `unknown` 是「比 any 弱」所以不好用——它的不便正是它的价值：每次使用都必须先证明形状。"
+      ]
+    },
+    {
+      "title": "数组、元组与 `as const`：从「同型变长」到「定长定型且只读」",
+      "body": "`string[]` 和 `[string, number]` 的差别不是「一个宽松一个严格」，而是**长度和每一个位置的类型是否参与检查**。`string[]` 长度不定、元素同型、下标不设上界：`names[99]` 编译通过，类型仍是 `string`，运行时是 `undefined`——类型描述的是你在合规使用时的预期，不描述数组的真实边界。元组把位置信息写进类型：`pair[0]` 是 `string`，`pair[1]` 是 `number`；`pair[2]` 直接报 `TS2493: Tuple type '[string, number]' of length '2' has no element at index '2'`；`pair[0] = 1` 报 `TS2322`；`const bad: [string, number] = ['ada', 'x']` 也报。\n\n但元组的「定长」只在字面量和下标访问上成立，运行时它仍然是数组：`pair.push('x')`、`pair.push(99)` 编译照过（`push` 的形参是两个成员类型的联合），跑完长度变成 4。元组约束的是你怎么读写，不约束数组真实的边界——这条限制决定了它适合「已知结构的短记录」（坐标、`[key, value]` 条目、`useState` 返回值），不适合当运行期长度保障。\n\n`as const` 是另一层，也是它最常被低估的地方：`const tupleLit = ['ada', 30] as const` 推断出的是 `readonly ['ada', 30]`——不是 `readonly string[]`，而是元素各自成为字面量类型、整个结构变成只读。于是 `tupleLit[0]` 的类型是 `'ada'` 而不是 `string`，能赋给 `const onlyAda: 'ada'`；`tupleLit[0] = 'bob'` 报 `TS2540`；`tupleLit.push(...)` 直接报 `TS2339: Property 'push' does not exist on type 'readonly [\"ada\", 30]'`。用它把枚举转发表、配置常量固化下来，既拿到字面量类型（配 `keyof`、`typeof` 极好用），又拿掉意外写入的可能。\n\n但只读同样只活在编译期：`(tupleLit as any)[0] = 'bob'` 运行时照样改成功。要运行期真正不可变，得 `Object.freeze`，它会在写不进去时抛 `TypeError`。",
+      "code": "// 数组：同型、变长、下标无上界\nconst names: string[] = ['a', 'b']\nnames[7] = 'zzz'                        // 合法\nconsole.log(names.length, names[7], names[2])   // 8 zzz undefined\nconst n2: string = names[99]            // 编译通过，运行时 undefined\n\n// 元组：定长定型\nconst pair: [string, number] = ['ada', 30]\nconst s: string = pair[0]\nconst age: number = pair[1]\n// pair[0] = 1                 → TS2322: Type 'number' is not assignable to type 'string'.\n// console.log(pair[2])        → TS2493: Tuple type '[string, number]' of length '2' has no element at index '2'.\n// const bad: [string, number] = ['ada', 'x']  → TS2322\n\n// 但运行期还是数组：push 编译照过\npair.push('x')\npair.push(99)\nconsole.log(pair, pair.length)          // [ 'ada', 30, 'x', 99 ] 4  ← 「定长」只是编译期说法\n\n// as const：元素成字面量 + 整体只读\nconst tupleLit = ['ada', 30] as const   // readonly [\"ada\", 30]\nconst onlyAda: 'ada' = tupleLit[0]      // 字面量类型，不是 string\n// tupleLit[0] = 'bob'        → TS2540: Cannot assign to '0' because it is a read-only property.\n// tupleLit.push('x')         → TS2339: Property 'push' does not exist on type 'readonly [\"ada\", 30]'.\n\n// 只读只在编译期：any 绕过后运行期照样改\nconst ro = ['a', 1] as const\n;(ro as any)[0] = 'bob'\nconsole.log('as const 运行期被改掉：', (ro as any)[0])   // bob\n\n// 真正的运行期只读靠 Object.freeze\nconst frozen = Object.freeze([1, 2] as const)\ntry {\n  ;(frozen as any).push(3)\n} catch (e) {\n  console.log('冻住了：', (e as Error).constructor.name, '|', (e as Error).message)\n  // TypeError | Cannot add property 2, object is not extensible\n}\n",
+      "codeLang": "typescript",
+      "tips": [
+        "元组用于「位置有意义」的短结构，数组用于「同质集合」。选错方向的表现是：用元组存列表，一 `push` 长度就不再匹配类型描述。",
+        "`as const` 常配 `typeof` 用：`const M = {...} as const; type M = typeof M['loading'][number]`，字面量类型就是从值反推类型的入口。"
+      ],
+      "pitfalls": [
+        "以为 `[string, number]` 能防住运行时长度变化——`push` 编译不拦，长度越界也不会报错。",
+        "以为 `as const` 提供了运行期不可变保证，于是把共享配置对象交给别人改；真正需要不可变时用 `Object.freeze`。"
+      ]
+    },
+    {
+      "title": "结构化类型与多余属性检查：多传一个字段为什么有时报有时不报",
+      "body": "TS 是结构化类型：判断兼容性不看类型名字，看形状。`Point3 = { x, y, z }` 可以赋给 `Point2 = { x, y }`——字段够就行；反过来缺 `z` 一定报 `TS2741: Property 'z' is missing in type '{ x: number; y: number; }'`。赋值是引用传递，运行时对象一个字段都没被裁掉：`JSON.stringify(p2)` 仍然输出 `{\"x\":1,\"y\":2,\"z\":3}`，`p3 === p2` 为 `true`。所谓「类型收窄」只发生在编译器脑子里，内存里的对象一直是完整的。\n\n那为什么有时候多传一个字段真的会报？那是**多余属性检查**（excess property check），触发条件非常窄：只有「新鲜的对象字面量」直接赋给某个类型时才检查。`const a: { name: string } = { name: 'ada', age: 30 }` 报 `TS2353: Object literal may only specify known properties, and 'age' does not exist in type '{ name: string; }'`；但把它挪进变量——`const wide = { name: 'ada', age: 30 }; const b: { name: string } = wide`——不报了，`fnOk(wide)` 也不报，只有 `fnOk({ url: 'x', timeout: 1 })` 这种直接把字面量写进实参位置的才报。\n\n这条规则针对的是一类具体错误：你直接写字面量时，最容易把字段名拼错、或塞进一个配置里并不存在的选项，编译器在这个位置做白名单拦截，成本最低、误报最少。而经变量或函数返回值中转的情形，多半是「你确实知道自己在传什么」，硬报会毁掉对象组合与复用。\n\n理解这一点才能接受后面的现象：类型保证的是「**至少有**这些字段」，不是「**只有**这些字段」。多传的字段既不报错也不裁掉，会原样跟着对象流下去。",
+      "code": "type Point2 = { x: number; y: number }\ntype Point3 = { x: number; y: number; z: number }\nconst p3: Point3 = { x: 1, y: 2, z: 3 }\nconst p2: Point2 = p3                      // 字段够就行\nconsole.log(JSON.stringify(p2), p3 === p2)\n// {\"x\":1,\"y\":2,\"z\":3} true  ← 运行期没裁剪，还是同一个对象\n// const bad: Point3 = p2                  → TS2741: Property 'z' is missing\n\n// 新鲜字面量直接赋值：多余属性检查触发\ntype Cfg = { url: string }\n// const a: Cfg = { url: 'x', timeout: 3000 }\n//   → TS2353: Object literal may only specify known properties,\n//             and 'timeout' does not exist in type 'Cfg'.\n\n// 经变量中转：不触发\nconst wide = { url: 'x', timeout: 3000 }\nconst ok: Cfg = wide                       // 无报错\nconst fnOk = (c: Cfg) => c.url\nconsole.log(fnOk(wide))                    // 无报错，x\n// fnOk({ url: 'x', timeout: 1 })          → TS2353（直接写字面量才报）\n\n// 经函数返回值中转：同样不触发\nconst make = () => ({ url: 'y', retries: 2 })\nconst c2: Cfg = make()                     // 无报错\nconsole.log(c2.url, c2.url === 'y')        // y true\n\n// 缺字段则永远报，与中转方式无关\n// const miss: Cfg = {}                    → TS2741: Property 'url' is missing\n",
+      "codeLang": "typescript",
+      "tips": [
+        "记成一句话：**多给可能被放过，少给一定报错**。查类型错误时先分清是「缺字段」还是「多余字段」，两者的原因和修法完全不同。",
+        "多余的字段不会在运行时被丢弃——它照样会传到下游、被 `Object.keys` 枚举、被序列化进日志，别指望类型系统帮你清理。"
+      ],
+      "pitfalls": [
+        "以为给函数传配置时多写的字段能被拦下来——只有实参位置直接写字面量时才拦，先赋给变量再传就静默通过了。",
+        "反过来以为「没报错就是字段传对了」：把 `{ url: 'x', timeout: 3000 }` 先存变量再传，`timeout` 拼错成 `timout` 也不会报错，运行时那个配置项永远不生效。"
+      ]
+    },
+    {
+      "title": "三个真实踩坑现场：接口返回 `{}`、用 `any` 压报错、`JSON.parse as User`",
+      "body": "**坑一：把类型声明当成运行期保证。** `type User = { name: string }` 之后，接口实际返回 `{}`，`res.name` 是 `undefined`，`res.name.toUpperCase()` 立刻 `TypeError: Cannot read properties of undefined (reading 'toUpperCase')`。用 `const fetchUser = () => ({}) as User` 就能稳定复现这个状态——注意它连编译警告都没有。注解的含义是「我声明这个数据的形状是这样」，不是「我检查过它确实如此」。接口文档改了字段名、后端删了字段、网关返回了错误体，编译器全不知道。\n\n**坑二：用 `any` 修类型报错。** `(payload as any).usre.nickName` 编译通过，运行时崩在 `reading 'nickName'`——拼写错误被 `any` 完整地藏了起来。更隐蔽的是 `(payload as any).user.nickname`（大小写拼错）：不崩，只是拿到 `undefined` 一路流下去，界面可能显示空白、条件判断可能走错分支，永远不会有报错提示你。`any` 的本质是把编译期错误改造成生产环境的沉默错误。遇到 `any` 能压住的报错，该问的是「形状为什么不匹配」，而不是「怎么让它闭嘴」。\n\n**坑三：`JSON.parse(x) as User`。** `as` 是单向强制：只要两个类型有重叠就放行，不做任何校验。`JSON.parse('{\"name\": 123}') as User` 编译通过，`typeof raw.name` 是 `'number'`，`raw.name.toUpperCase` 直接 `is not a function`。脏数据从接口边界一路传到渲染层才炸，堆栈指向渲染代码，与真正的缺陷点隔了十几个文件——这是最贵的一类 bug，定位成本远高于修复成本。\n\n三个坑的共同形态：**把「编译期声明」当作「运行时事实」**。解法不复杂——数据入口用 `unknown` 接住、紧邻一行收窄（下一节展开），其余地方正常用具体类型。",
+      "code": "// 坑一：接口返回 {}，注解不产生运行期保证\ntype User = { name: string; tags: string[] }\nconst fetchUser = () => ({}) as User     // 后端其实没给 name\nconst res = fetchUser()\ntry {\n  console.log(res.name.toUpperCase())\n} catch (e) {\n  console.log('坑一：', (e as Error).constructor.name, '|', (e as Error).message)\n  // TypeError | Cannot read properties of undefined (reading 'toUpperCase')\n}\n\n// 坑二：用 any 压掉报错，拼错字段名永远查不出来\nconst payload = { user: { nickName: 'ada' } }\ntry {\n  console.log((payload as any).usre.nickName)     // 编译通过，运行崩\n} catch (e) {\n  console.log('坑二a：', (e as Error).message)\n  // Cannot read properties of undefined (reading 'nickName')\n}\nconsole.log('坑二b：编译通过，运行得', (payload as any).user.nickname)\n// 编译通过，运行得 undefined  ← 大小写拼错，静默失败\n\n// 坑三：as 断言跳过校验，脏数据传到渲染层\nconst raw = JSON.parse('{\"name\": 123}') as User\nconsole.log('坑三：类型说是 string，运行时是', typeof raw.name, raw.name)\n// 坑三：类型说是 string，运行时是 number 123\ntry {\n  raw.name.toUpperCase()\n} catch (e) {\n  console.log('坑三崩：', (e as Error).message)\n  // raw.name.toUpperCase is not a function\n}\n",
+      "codeLang": "typescript",
+      "tips": [
+        "看到 `as` 出现在从外部数据到内部类型的路上（接口响应、`JSON.parse`、`localStorage`、`postMessage`），就当它是本文件里最该被审查的一行。",
+        "修 `any` 引起的报错时，把 `as any` 换成先判形状；直接删掉 `as any` 看真实报错，往往正是那个拼错的字段名。"
+      ],
+      "pitfalls": [
+        "把 `type`/`interface` 当接口契约的兜底，接口少了字段就整页白屏——类型不能替代运行时校验，只能替代你手写注释。",
+        "用 `as unknown as X` 强转绕检查。它比 `as any` 更难查，因为看起来「有类型」，实际上把所有检查都关了一遍。"
+      ]
+    },
+    {
+      "title": "把校验放在数据入口：`is` 守卫、`satisfies`、`Object.freeze` 各管一段",
+      "body": "既然擦除是前提，运行时校验就必须显式地站在数据入口。入口其实只有三个：网络响应与本地文件读来的字节、用户输入、第三方库的回调参数。统一做法是——这些位置全部用 `unknown` 接住，在紧邻的下一行收窄，收窄通过后才允许它进入业务代码。业务层于是可以正常写 `user.name.toUpperCase()`，因为走到这里的数据已经被证明过形状了。\n\n手写类型守卫是最轻的方案：`function isUser(v: unknown): v is User`，内部逐字段 `typeof`、`Array.isArray` 判，返回 `true` 时编译器才把入参当 `User`。实测里 `{\"name\": 123, \"tags\": \"x\"}` 被挡在边界外，下游一行防御代码都不需要。守卫的局限也很实在：它本身是运行时代码，漏判一个字段就等于没有守卫，字段一多就该换 schema 库（zod 之类），让 schema 与类型同源——类型从 schema 推导，不再手写第二份。\n\n另外三个常被混淆的工具该分清：`as const` 改的是**推断结果**（元素变字面量类型 + 整体只读）；`satisfies` 只做**校验不改推断**——`{ port: 8080, host: 'localhost' } satisfies Record<string, string | number>` 保证每个值符合约束，同时 `cfg.port` 仍是 `number`，不会被拓宽成 `string | number`；写错键名如 `TRANSITIONS.states` 报 `TS2339`，报错信息里会打印推断出来的完整只读结构，可读性远好于 `as` 断言。\n\n最后，运行期不可变只有 `Object.freeze` 能提供：`(frozen as any).push(3)` 会在运行时抛 `Cannot add property 2, object is not extensible`。`as const` 只是编译期的只读视图，两者解决的不是同一个问题。",
+      "code": "type User = { name: string; tags: string[] }\n\n// 类型守卫：入参 unknown，返回类型谓词 v is User\nfunction isUser(v: unknown): v is User {\n  return (\n    typeof v === 'object' && v !== null &&\n    typeof (v as { name?: unknown }).name === 'string' &&\n    Array.isArray((v as { tags?: unknown }).tags)\n  )\n}\n\nconst dirty: unknown = JSON.parse('{\"name\": 123, \"tags\": \"x\"}')\nif (isUser(dirty)) {\n  console.log(dirty.name.toUpperCase())      // 收窄后才允许这样用\n} else {\n  console.log('脏数据被挡在边界外')          // ← 实测走这一支\n}\n\n// satisfies：校验值，但不改推断\nconst cfg = { port: 8080, host: 'localhost' } satisfies Record<string, string | number>\nconsole.log(cfg.port.toFixed(0))             // 8080 —— port 仍是 number\n\n// as const + typeof：从值反推字面量类型\ntype ROT = typeof TRANSITIONS\nconst TRANSITIONS = { idle: ['loading'], loading: ['ok', 'err'] } as const\nconst states: ROT['loading'] = ['ok', 'err']\nconsole.log(states.join(','))                // ok,err\n// console.log(TRANSITIONS.states.length)\n//   → TS2339: Property 'states' does not exist on type\n//     '{ readonly idle: readonly [\"loading\"]; readonly loading: readonly [\"ok\", \"err\"]; }'.\n\n// 运行期不可变只有 Object.freeze 能保证\nconst frozen = Object.freeze([1, 2] as const)\ntry {\n  ;(frozen as any).push(3)\n} catch (e) {\n  console.log('冻住了：', (e as Error).constructor.name, '|', (e as Error).message)\n  // TypeError | Cannot add property 2, object is not extensible\n}\n",
+      "codeLang": "typescript",
+      "tips": [
+        "边界清单：`fetch`/`axios` 响应、`localStorage`/文件、`postMessage`、URL 参数、`JSON.parse`、第三方回调。这几处之外出现 `as` 值得追问一句「这数据从哪来」。",
+        "四个工具的归位：`as` 是强制声明、`as const` 是固化推断、`satisfies` 是校验不改型、`Object.freeze` 是运行期冻结。混用它们等于把不同层的问题塞进一个词里。"
+      ],
+      "pitfalls": [
+        "类型守卫写一半：只判 `typeof v === 'object'` 就当作 `User`，`null` 也能通过 `typeof` 检查，`v.name` 立刻崩。",
+        "把 `satisfies` 当 `as const` 用：`satisfies` 不会把元素变成字面量类型，`cfg.port` 的类型仍是 `number`——要字面量就仍然需要 `as const`。"
+      ]
+    }
+  ]
+}

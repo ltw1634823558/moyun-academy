@@ -1,0 +1,75 @@
+{
+  "kp_id": "D1.2.3.003",
+  "sections": [
+    {
+      "title": "短路不只是跳过取值：整个表达式剩下的部分都不执行",
+      "body": "`?.` 的判据只有一条：左侧的值是不是 `null` 或 `undefined`。是，整条链立刻停在这里，表达式的值是 `undefined`；不是，就照常往下走——包括 `0`、`''`、`false`、`NaN` 这些假值。所以 `cfg.num?.toFixed(1)` 拿到的是 `'0.0'`，`cfg.str?.length` 拿到 `0`，`cfg.flag?.valueOf()` 拿到 `false`。它们都不空，只是不好看，可选链不管审美。\n\n「短路」在这里是字面意义上的：不只是被保护的那次属性访问被跳过，**同一表达式里剩下的部分全部跳过**。`res.list?.[touch()]` 里 `touch()` 一次都不会被调用；`empty?.save(touch())` 连实参求值都没有发生，计数器停在 `0`。这是它比 `res.list && res.list[0]` 更值得用的地方——后者每多一层就要多写一遍检查，漏一层就崩。\n\n但同一件事也能酿成隐蔽事故：某个本该写日志、扣库存、发请求的调用，因为上游一次短路从头到尾没跑过，而代码里「明明写了」。排查时看日志是干净的空，因为没有异常，只有一次沉默的跳过。凡是短路后不能接受的副作用调用，写完要反问一句：这次调用允许被跳过吗？\n\n短路的作用范围是**整条连续的链**。`res.data?.items.length` 里 `?.` 一旦短路，后面的 `.length` 一起跳过；想让链断开、只保护一层，得加括号写成 `(res.data?.items).length`——那时短路结果 `undefined` 会立刻撞上 `.length` 并抛 TypeError。还有一点决定了下文的走向：短路产出的值是 `undefined`，不是 `null`、不是 `0`、不是任何默认值。",
+      "code": "const res = { user: null, list: undefined }\n\n// 0 / '' / false 不空，不短路\nconst cfg = { num: 0, str: '', flag: false }\nconsole.log(cfg.num?.toFixed(1))    // 0.0\nconsole.log(cfg.str?.length)        // 0\nconsole.log(cfg.flag?.valueOf())    // false\n\n// 短路：整条链一起跳过\nconsole.log(res.user?.profile.name) // undefined\nconsole.log(res.list?.[0])          // undefined\ntry {\n  console.log(res.user.profile.name) // 没写 ?. 的下场\n} catch (e) {\n  console.log(e.constructor.name, '/', e.message)\n  // TypeError / Cannot read properties of null (reading 'profile')\n}\n\n// 短路后右侧不求值：副作用一次都没发生\nlet calls = 0\nconst touch = () => { calls++; return 'v' }\nres.list?.[touch()]\nconsole.log(calls)                  // 0\nconst empty = null\nempty?.save(touch())\nconsole.log(calls)                  // 0\n\n// 但左侧存在时，调用照常执行\nconst has = { save: (v) => 'saved:' + v }\nconsole.log(has.save?.(touch()))    // saved:v\nconsole.log(calls)                  // 1\n\n// 括号截断链：只保护括号内那一层\nconst d = { data: null }\nconsole.log(d.data?.items.length)   // undefined —— 整条链短路\ntry {\n  console.log((d.data?.items).length)\n} catch (e) {\n  console.log(e.constructor.name, '|', e.message)\n  // TypeError | Cannot read properties of undefined (reading 'length')\n}\n",
+      "codeLang": "javascript",
+      "tips": [
+        "把 `?.` 读成「左边空就不算，整句跳过」。空 = 只有 `null` 和 `undefined` 两个值，别把 `0` 和 `''` 算进去。",
+        "短路会让副作用一起消失。`obj?.log()` 这种写法如果日志是必须的，它保证不了；要保证就别用 `?.`，改用显式 `if`。"
+      ],
+      "pitfalls": [
+        "以为 `?.` 能让 `0` 也走短路——`0` 会正常调用方法。反过来，用 `||` 兜底时 `0` 真被当空了，两个方向都容易搞混。",
+        "没意识到短路覆盖整条链，误以为只跳过第一步，于是在后面写了必须执行的赋值或上报逻辑。"
+      ]
+    },
+    {
+      "title": "`??` 和 `||` 的分界：谁有资格算「缺值」",
+      "body": "两个运算符长得像，判据完全不同：`||` 看**真假值**（ToBoolean），`??` 看**是否为 `null`/`undefined`**。JS 里 `0`、`-0`、`0n`、`''`、`false`、`NaN` 全是假值，于是 `v || 默认` 在六种「有值但假」的输入上都会把真实数据换成默认值；`v ?? 默认` 只在 `null` 和 `undefined` 上动手。\n\n实跑的分界非常清楚：`0`、`''`、`false`、`NaN`、`0n` 在 `||` 下全变「默认」，在 `??` 下原样保留；只有 `null` 和 `undefined` 两者一致。所以 `||` 兜底的语义其实是「假就用默认」，它能用对的场景比想象中窄：只有这个值**本来就不该是假值**时才成立，比如一个必填的展示字符串。\n\n表单、计数器、分页几乎必然踩中。`data.total ?? 10` 在 `total: 0` 时给你 `0`（正确答案：一共 0 条），`data.total || 10` 给你 `10`——凭空多出十条，而且分页器还会渲染出 1 页假数据。`data.page ?? 1` 在 `page: 0`（后端从 0 开始分页）时保留 `0`，`||` 把你送回第 1 页，用户点「上一页」永远停在原地。搜索框 `keyword ?? '-'` 保住空串（用户确实清空了输入），`keyword || '-'` 把清空的输入渲染成一个横杠。勾选框、折扣率、评分同理：`dark: false` 被 `|| true` 翻回 `true`，用户怎么关都关不掉。\n\n还有一层更细的：`NaN` 在 `??` 眼里算「有值」。`Number('abc') ?? 0` 得到 `NaN`，一路流到算术里变成 `NaN` 且不报错。想兜它得单独判 `Number.isNaN`，或者接受 `|| 0`（这时你不介意 `0` 也被当缺值）。这也是判断该用哪个的实用口径：**`0`/`''`/`false` 对你是不是合法取值？是就用 `??`，不是才用 `||`。**",
+      "code": "// 七种输入在两种兜底下的真实结果\nconst show = (v) => (v === '' ? \"''\" : typeof v === 'bigint' ? v + 'n' : String(v))\nfor (const v of [0, '', false, NaN, null, undefined, 0n]) {\n  console.log(show(v).padEnd(10), '||→', show(v || '默认').padEnd(8), '??→', show(v ?? '默认'))\n}\n// 0          ||→ 默认       ??→ 0\n// ''         ||→ 默认       ??→ ''\n// false      ||→ 默认       ??→ false\n// NaN        ||→ 默认       ??→ NaN\n// null       ||→ 默认       ??→ 默认\n// undefined  ||→ 默认       ??→ 默认\n// 0n         ||→ 默认       ??→ 0n\n\n// 分页 / 计数 / 搜索：|| 把真实数据吃掉\nconst data = { total: 0, page: 0, keyword: '' }\nconsole.log(data.total ?? 10, data.total || 10)   // 0 10  ← 0 条被当成没给\nconsole.log(data.page ?? 1, data.page || 1)       // 0 1   ← 第 0 页被弹回第 1 页\nconsole.log(JSON.stringify(data.keyword ?? '-'), JSON.stringify(data.keyword || '-'))\n// \"\" \"-\"  ← 清空的搜索框变成横杠\n\n// 布尔开关：用户关不掉\nconst setting = { dark: false }\nconsole.log(setting.dark ?? true, setting.dark || true)  // false true\n\n// NaN 算「有值」，?? 兜不住它\nconsole.log(Number('abc') ?? 0, Number('abc') || 0)      // NaN 0\n",
+      "codeLang": "javascript",
+      "tips": [
+        "决定性一问：`0`、空串、`false` 在这个字段里是合法取值吗？是 → `??`，不是 → `||` 也不亏。",
+        "把 `||` 当默认值用之前，先给这个值填一个 `0` 试一遍；很多 bug 用这一条就能提前暴露。"
+      ],
+      "pitfalls": [
+        "`count: data.total || 0` 在服务端返回 `total: 0` 时结果碰巧一样，于是没人发现；等逻辑变成「区分没给和是 0」（比如显示「数据加载中」还是「0 条」）时立刻错。",
+        "库存、余额、评分用 `||` 兜底，`0` 被替换成默认值，界面显示有货而实际无货。"
+      ]
+    },
+    {
+      "title": "三种形式与三条语法红线",
+      "body": "`?.` 有三种挂法，对应三种取值动作：`obj?.prop` 读静态属性名、`obj?.[expr]` 读动态键、`fn?.(args)` 发起调用。三者短路规则相同，区别只在被保护的动作是什么。注意方括号那种必须带点：`obj?[k]` 是语法错误，`obj?.[k]` 才对。\n\n三种形式里 `?.(args)` 最容易误用，因为 `this` 的归属不是它决定的。`counter.read?.()` 的基对象仍然是 `counter`，`this` 是 `counter`，返回 `7`；但把方法先摘下来再调，`const f = counter.read; f?.()` 里基对象没了，`this` 是 `undefined`，`this.n` 直接抛 `TypeError: Cannot read properties of undefined (reading 'n')`。可选链只判断「左边这个值在不在」，剩下完全按普通调用处理。要传出去就 `counter.read.bind(counter)`，或者外面包一层箭头函数 `() => counter.read()`。传入回调、`setTimeout`、数组 `map` 都是这个坑的高发区。\n\n语法硬限制第一条：**不能出现在赋值左侧**。`obj?.a.b = 2`、`o?.a += 1` 都是编译期 `SyntaxError: Invalid left-hand side in assignment`——不是运行时崩，是整个文件加载失败。原因不难想：短路时赋值目标不存在，这个赋值该写到哪里没有定义，标准干脆禁止。\n\n第二条：**不能紧贴 `new`**。`new C?.()` 报 `SyntaxError: Invalid optional chain from new expression`。想让构造器可选，把 `?.` 挪到括号里：`new (ctor ?? Fallback)()`；想在实例上可选链，`new C()?.id` 是合法的（`new` 先算完再对结果挂 `?.`）。\n\n第三条属于 `??`，但总一起记：**`??` 不能和 `||`/`&&` 直接混写**。`v || 'a' ?? 'b'` 报 `SyntaxError: missing ) after argument list`，必须加括号 `(v || 'a') ?? 'b'`。标准故意不给优先级，逼你写清楚。而 `?.` 和 `??` 互相搭配是自由的，`r.a?.b ?? 'f'` 不需要任何括号。",
+      "code": "const c = { list: [{ id: 1 }, { id: 2 }], fn: null, num: 0 }\nconsole.log(c.list?.[0]?.id)     // 1\nconsole.log(c.list?.[5]?.id)     // undefined —— 越界取到 undefined 也安全\nconsole.log(c.fn?.('a'))         // undefined —— 不是函数就短路\nconsole.log(c.num?.toFixed(1))   // 0.0\nconsole.log(c.none?.toFixed(1))  // undefined\n\n// this：?.() 保住，摘下来就丢\nconst counter = { n: 7, read() { return this.n } }\nconsole.log(counter.read?.())    // 7\nconst detached = counter.read\ntry {\n  console.log(detached?.())\n} catch (e) {\n  console.log(e.constructor.name, '|', e.message)\n  // TypeError | Cannot read properties of undefined (reading 'n')\n}\nconsole.log(counter.read.bind(counter)?.())  // 7 —— bind 显式保住\n\n// 语法红线（Node 24 实测报错，写成注释避免整个文件加载失败）\n// obj?.a.b = 2                     → SyntaxError: Invalid left-hand side in assignment\n// o?.a += 1                        → SyntaxError: Invalid left-hand side in assignment\n// new C?.()                        → SyntaxError: Invalid optional chain from new expression\n// v || 'a' ?? 'b'                  → SyntaxError: missing ) after argument list\n// v ?? 'a' || 'b'                  → SyntaxError: missing ) after argument list\n\n// 合法替代写法\nconst v = null\nconsole.log((v || 'a') ?? 'b')   // a\nclass Box { constructor() { this.id = 'b1' } }\nconst box = null\nconsole.log(new Box()?.id)                      // b1 —— new 先算，再对结果可选链\nconsole.log(new (box?.constructor ?? Box)().id) // b1 —— 构造器可选要放括号里\n",
+      "codeLang": "javascript",
+      "tips": [
+        "把方法当值传出去（回调、`setTimeout`、`arr.map(obj.fn)`）时，`?.` 救不了 `this`；先 `bind` 再传。",
+        "报 `Invalid left-hand side in assignment` 别去运行时找，那是解析阶段就挂了，整个模块都不执行。"
+      ],
+      "pitfalls": [
+        "写 `obj?[k]` 少了点——应该是 `obj?.[k]`，报的是语法错误，提示还可能指向别处。",
+        "想用 `new C?.()` 做「构造器可能不存在」的判断，直接语法错误；正确写法是把备选构造器放在括号里用 `??`。"
+      ]
+    },
+    {
+      "title": "短路给的是 undefined，默认值只能靠 `??` 接",
+      "body": "`?.` 短路产出的值类型被锁死为 `undefined`。这个细节把默认值写法的可选范围收得很窄：能接住 `undefined` 的方式有 `??`、解构默认值、函数默认参数；`||` 技术上也能接住，但它顺手把 `0`、`''`、`false` 一起吃掉，不是「接住 `undefined`」而是「接住所有假值」。\n\n先看解构这一路为什么搭得上。解构默认值的判据恰好也是「取到的值 `=== undefined`」，跟 `?.` 的产物完全同频：`const { name = '匿名' } = res.user ?? {}` 里，`res.user` 为空时先被 `??` 换成 `{}`（不能省，`const { x } = null` 直接 TypeError），再从未存在的 `name` 属性解出 `undefined`，默认值生效。但反过来，如果数据里是 `{ name: null }`，解构默认值不拦 `null`，你拿到的是 `null`——`?.` 给的 `undefined` 和接口给的 `null` 是两种状态，解构只认前者。这就是「解构默认值能接 `?.`，但不等于能接所有空值」的意思。\n\n实战里最常见的组合是「`?.` 探路 + `??` 兜底」，一句话同时处理「中间某一层没给」和「最终值是 `null`」：`res.data?.user?.name ?? '匿名'`。拆开写也有好处，能单独区分两种空：`const raw = res.data?.user?.name` 后判 `raw === undefined`（链路断了）还是 `raw === null`（后端明确给了空），再决定是兜默认值还是报错。\n\n最后是 `??=`，把「空才赋值」压成一个操作符：`cfg.size ??= 20` 在 `size: 0` 时保持 `0`，只有 `null`/`undefined`（包括属性不存在）才写 `20`；换成 `||=` 就是 `0` 被改成 `20` 的经典事故。配置合并、缓存默认、可选参数补全，`??=` 都是最短的写法。",
+      "code": "const res = { user: null }\n\n// 短路产物是 undefined，而且只是 undefined\nconst raw = res.user?.name\nconsole.log(raw === undefined)        // true\nconsole.log(raw ?? '匿名')            // 匿名\nconsole.log(raw || '匿名')            // 匿名 —— 这次结果一样，但见下面的反例\n\n// 解构默认值认 undefined，与 ?. 同频；但不认 null\nconst { name: a = '匿名' } = res.user ?? {}   // ?? {} 不能省\nconsole.log(a)                                 // 匿名\nconst { name: b = '匿名' } = { name: null }\nconsole.log(b)                                 // null —— 有值，不触发默认值\n\n// 探路 + 兜底，一次覆盖两种空\nconst r = { a: { b: null } }\nconsole.log(r.a?.b ?? 'f')   // f\nconsole.log(r.x?.y ?? 0)     // 0 —— 整条链断掉也统一成 0\n\n// 算术里必须显式兜，否则 undefined + 1 = NaN\nconst total = null\nconsole.log(total?.count + 1)          // NaN\nconsole.log((total?.count ?? 0) + 1)   // 1\n\n// ??= ：只在空时赋值，0 保留\nconst conf = { size: 0 }\nconf.size ??= 20\nconf.name ??= '匿名'\nconsole.log(JSON.stringify(conf))       // {\"size\":0,\"name\":\"匿名\"}\n",
+      "codeLang": "javascript",
+      "tips": [
+        "标准写法记成三件套：`obj?.a?.b ?? 默认值`。`?.` 负责不崩，`??` 负责给值，中间不需要任何 `if`。",
+        "解构默认值前必须先用 `?? {}` 兜住被解构的对象本身，否则 `const { a } = null` 一样崩。"
+      ],
+      "pitfalls": [
+        "用 `?.` 之后接 `||` 兜底，`0` 和空串又被打回默认值——短路产物虽然是 `undefined`，但字段本身还可能是 `0`。",
+        "写 `const { name = '匿名' } = res.user?.profile` 以为兜住了链路——`res.user` 为空时 `res.user?.profile` 是 `undefined`，解构 `undefined` 直接 TypeError，`?? {}` 不能忘。"
+      ]
+    },
+    {
+      "title": "踩坑：可选链只保护自己那一层，下游照样崩",
+      "body": "**坑一：可选链只保护它挂着的那一次访问。** `res.data?.items.length` 里 `?.` 挂在 `data` 上，`data` 是 `null` 时整条链短路、安全；可只要 `data` 是 `{}`（对象在、字段没给），`?.` 就放行了，`items` 是 `undefined`，`.length` 立刻 `TypeError: Cannot read properties of undefined (reading 'length')`。修法是每个可能缺的层级各挂一个：`res.data?.items?.length ?? 0`。\n\n更隐蔽的是「短路结果被当对象用」。`Object.keys(res.data?.items)` 抛 `TypeError: Cannot convert undefined or null to object`——`?.` 短路出的 `undefined` 已经作为**实参**传进去了，可选链管不到被调函数内部。同理 `[...res.data?.items]` 抛 not iterable，`res.data?.items.map(...)` 抛 reading 'map'。可选链只对它自己那一层的属性访问负责，一旦值从表达式里出来，保护就结束了。加括号反而更糟：`(res.data?.items).length` 把链条切断，`?.` 只护括号内，出来立刻撞 `.length`。\n\n**坑二：算术把 `undefined` 变成 `NaN`。** `total?.count + 1` 在 `total` 为空时是 `undefined + 1`，结果 `NaN`，一路传到界面显示「NaN 条」，不抛错、不进 catch、不进 `onError`。这种 bug 在日志里完全静默，只能靠肉眼看到奇怪数字。显式兜 `(total?.count ?? 0) + 1` 才能得到 `1`，`Math.max(...(list ?? []))` 才能拿到 `-Infinity` 而不是崩在展开上。\n\n**坑三：`?.` 不修数据源，它只让这一行不崩。** 下游拿到的仍然是空值，于是 `?.` 会在代码里一层层蔓延：调用的每一处都得补，漏一处崩一处。真正的省事做法是在**接口边界**统一归一化（`null` 转 `undefined` 或空串，集合转 `[]`），业务层只需要 `?.` + `??` 两件套。可选链是容错语法，不是数据校验——用 `?.` 掩盖「这个字段到底该不该有」的设计问题，等于把一次明确的接口缺陷换成几十处静默跳过。",
+      "code": "const res = { data: null }\nconsole.log(res.data?.items.length)   // undefined —— data 为空，整链短路\n\n// 但 data 存在、字段没给时，?. 放行，.length 崩\nconst r2 = { data: {} }\ntry {\n  console.log(r2.data?.items.length)\n} catch (e) {\n  console.log(e.constructor.name, '|', e.message)\n  // TypeError | Cannot read properties of undefined (reading 'length')\n}\nconsole.log(r2.data?.items?.length ?? 0)   // 0 —— 每层都挂 ?.\n\n// 短路结果当实参用，可选链管不到被调函数内部\ntry {\n  console.log(Object.keys(res.data?.items))\n} catch (e) {\n  console.log(e.constructor.name, '|', e.message)\n  // TypeError | Cannot convert undefined or null to object\n}\n\n// 括号切断链，保护范围缩小\ntry {\n  console.log((res.data?.items).length)\n} catch (e) {\n  console.log(e.constructor.name, '|', e.message)\n  // TypeError | Cannot read properties of undefined (reading 'length')\n}\n\n// 算术把 undefined 变成无声的 NaN\nconst total = null\nconsole.log(total?.count + 1)          // NaN\nconsole.log((total?.count ?? 0) + 1)   // 1\nconst nums = { list: null }\nconsole.log(Math.max(...(nums.list ?? [])))   // -Infinity，不崩\n",
+      "codeLang": "javascript",
+      "tips": [
+        "写 `?.` 时数一下这条链上有几个可能缺的层，每层都要一个 `?.`；漏的层就是将来的 TypeError 现场。",
+        "可选链结果参与算术或传给期望对象的函数前，先 `??` 出确定的类型（`0`、`[]`、`{}`），别让 `undefined` 裸奔。"
+      ],
+      "pitfalls": [
+        "`Object.keys(data?.list)`、`data?.list.map(...)`、`[...data?.list]` 三种写法都会崩——可选链保护的是取属性，不是后续使用。",
+        "用可选链替代接口归一化，结果 `?.` 在几十个文件里复制粘贴，每新增一个调用点就多一次漏写的风险。"
+      ]
+    }
+  ]
+}
