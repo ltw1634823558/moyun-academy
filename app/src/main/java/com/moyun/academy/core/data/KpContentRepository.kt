@@ -14,11 +14,21 @@ import javax.inject.Singleton
  *
  * [body] 用 `\n\n` 分段（正文本身不含 Markdown 语法——渲染层不引 Markdown 库，
  * 免得为一段加粗再拉一个依赖进来）；[code] 是可选示例代码，等宽显示。
+ *
+ * 讲义化的四个扩展字段（都带默认值，旧数据零迁移）：
+ * - [codeLang]  代码块的语言标签，用于语法提示与复制时加注释头
+ * - [tips]      「记住这一点」——本节最该带走的一两句
+ * - [pitfalls]  「常见错误」——学习者真会踩的坑，比正确答案更有教学价值
+ * - [visual]    本节配的分步可视化 id（指向 kp_visual.json）
  */
 data class KpSection(
     val title: String,
     val body: String,
-    val code: String? = null
+    val code: String? = null,
+    val codeLang: String = "",
+    val tips: List<String> = emptyList(),
+    val pitfalls: List<String> = emptyList(),
+    val visual: String = ""
 )
 
 /**
@@ -70,12 +80,22 @@ class KpContentRepository @Inject constructor(
                     val s = section.jsonObject
                     val title = s["title"]?.jsonPrimitive?.content.orEmpty()
                     val body = s["body"]?.jsonPrimitive?.content.orEmpty()
+                    val tips = s["tips"]?.let { el ->
+                        runCatching { el.jsonArray.map { it.jsonPrimitive.content } }.getOrNull()
+                    }.orEmpty()
+                    val pitfalls = s["pitfalls"]?.let { el ->
+                        runCatching { el.jsonArray.map { it.jsonPrimitive.content } }.getOrNull()
+                    }.orEmpty()
                     // 标题与正文都空的分节没有展示价值，直接丢掉（脏数据不进界面）
                     if (title.isBlank() && body.isBlank()) null
                     else KpSection(
                         title = title,
                         body = body,
-                        code = s["code"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                        code = s["code"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
+                        codeLang = s["codeLang"]?.jsonPrimitive?.content.orEmpty(),
+                        tips = tips,
+                        pitfalls = pitfalls,
+                        visual = s["visual"]?.jsonPrimitive?.content.orEmpty()
                     )
                 } ?: emptyList()
             )
