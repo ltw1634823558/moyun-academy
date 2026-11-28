@@ -1,0 +1,89 @@
+{
+  "kp_id": "D1.2.1.003",
+  "sections": [
+    {
+      "title": "读属性是一条单链、命中即停的短路搜索",
+      "body": "访问 `obj.name` 时引擎只做一件事：先在自己身上找（规范里叫 own property，对象自带的那份属性表）；找不到就去 `[[Prototype]]` 指向的对象上找；还找不到就继续往上，直到某个对象的 `[[Prototype]]` 是 `null`，然后返回 `undefined`。**找到就立刻停**，不再往上——这就是遮蔽（shadowing）：子对象上同名的属性把原型上那份彻底挡住，哪怕原型上的值更「正确」。\n\n写成一句话：**一条单链、自上而下、命中即停**。没有多继承，没有 C3 线性化，JS 的原型链就是一条链。\n\n这个设计的收益是内存：一百个实例共用一份方法，方法体只在原型上存一次。若每个实例都拷一份（早期 Java 的对象那样），内存和构造时间都按实例数线性增长。代价是**读不存在的属性要整条链走完**——所以把热字段挂在深层原型上是有成本的。V8 用内联缓存（IC）把常见形状的查找编译成固定偏移，但一旦形状变了（往原型加属性、用 `delete`），缓存失效退回慢路径。\n\n更关键的是：**写的规则和读的规则不一样**，这是大部分坑的来源。`obj.x = 1` 永远不去原型上改，它只想在自己身上建一份。能不能建成取决于原型上同名属性的种类：可写数据属性 → 建成，形成遮蔽；只读属性（`writable: false`）→ 非严格模式静默失败、严格模式抛 `TypeError`；访问器且有 setter → 调 setter，**不建自己的属性**。所以「给实例赋值」和「改共享状态」是两件完全不同的事。",
+      "code": "const proto = { kind: 'proto', hello() { return 'hi' } }\nconst obj = Object.create(proto)\nobj.own = 1\n\nconsole.log(obj.own)            // 1        —— 自有命中即停\nconsole.log(obj.hello())        // 'hi'     —— 走到原型\nconsole.log(obj.missing)        // undefined—— 走到 null\nconsole.log('kind' in obj)      // true     —— in 沿链查\nconsole.log(Object.keys(obj))   // [ 'own' ]—— 只看自有\n\n// 赋值在自有层造遮蔽，不动原型\nobj.kind = 'own'\nconsole.log(obj.kind, proto.kind)   // 'own' 'proto'\n\n// 只读的原型属性：赋值静默失败\nconst frozen = Object.create({}\n  , { locked: { value: 1, writable: false } })\nfrozen.locked = 99\nconsole.log(frozen.locked)      // 1（严格模式下这里抛 TypeError）\n\n// 访问器有 setter 时，赋值走 setter，不产生自有属性\nlet captured = 0\nconst setterProto = { set v(x) { captured = x } }\nconst s = Object.create(setterProto)\ns.v = 5\nconsole.log(captured, Object.keys(s))  // 5 []\n",
+      "codeLang": "javascript",
+      "tips": [
+        "判断「谁在生效」只看一条：同名的自有属性永远赢，原型上的那份被遮蔽后仍存在，`delete obj.own` 就又能看见它。",
+        "想把方法挂上对象却怕污染原型，用 `Object.assign(this, { ... })` 或类字段，别去写 `Ctor.prototype`。"
+      ],
+      "pitfalls": [
+        "以为「读不到才去找原型」也适用于写——写入永远不会落到原型上，除非原型上是 setter。",
+        "在原型上放引用类型（数组、对象）当默认值，所有实例共用同一个，一个改了全变（详见后面章节）。"
+      ]
+    },
+    {
+      "title": "`__proto__` 是访问器，`prototype` 是函数身上的普通属性",
+      "body": "这两个名字长得像，机制完全无关。\n\n`Animal.prototype` 是**函数对象自己的一个普通属性**——`new Animal()` 时它被当作新对象的 `[[Prototype]]`。仅此而已，它就是一个可以被随便赋值的值。\n\n`__proto__` 是**定义在 `Object.prototype` 上的一个访问器**（getter + setter），读 `obj.__proto__` 实际是调用 getter，返回 `Object.getPrototypeOf(obj)`；写则是调用 setter，即 `Object.setPrototypeOf`。它不是一个语言级语法，只是一条挂在原型链上的属性——所以对象上没有它的时候，行为立刻变样。\n\n别把函数自己的原型链也搞混：函数是对象，它的 `[[Prototype]]` 是 `Function.prototype`，**不是**自己的 `.prototype`。三个东西：函数对象的原型链（`Function.prototype`）、函数身上那个叫 `prototype` 的属性、用 `new` 造出来的实例的原型链（指向 `.prototype`）。\n\n直接赋值与 `Object.getPrototypeOf` 的差异，是本题最值得记住的一段：`obj.__proto__ = x` 依赖那条访问器还在。`Object.create(null)` 造的对象没有 `Object.prototype`，于是 `d.__proto__ = { x: 1 }` **只是新增了一个名叫 `__proto__` 的普通自有属性**，原型依旧是 `null`，`Object.keys(d)` 会把它列出来。读也一样：`Object.getPrototypeOf` 永远说真话，`__proto__` 依赖访问器存在。事实核对一律用 `Object.getPrototypeOf` / `Object.setPrototypeOf`。\n\n还有一个真实事故入口：`JSON.parse('{\"__proto__\":{\"isAdmin\":true}}')` 得到的是一个真正的自有属性 `__proto__`（规范要求解析时走 CreateDataProperty，不触发 setter），此时原型没变；但用 `Object.assign({}, raw)` 合并时走的是 Set → 触发 setter → **目标对象的原型被替换掉**，`assigned.isAdmin` 就变成了 `true`。展开 `{ ...raw }` 用的是 CreateDataProperty，不触发 setter。这就是「原型污染」在 merge / deepClone 工具里最常见的注入点。",
+      "code": "function Animal() {}\nconst a = new Animal()\n\n// 三者位置不同\nconsole.log(Object.getPrototypeOf(a) === Animal.prototype)      // true\nconsole.log(Object.getPrototypeOf(Animal) === Function.prototype) // true\nconsole.log(Animal.prototype === Function.prototype)            // false\n\n// 无原型对象上的 __proto__ 只是普通属性\nconst d = Object.create(null)\nd.__proto__ = { x: 1 }\nconsole.log(Object.getPrototypeOf(d))   // null\nconsole.log(Object.keys(d))             // [ '__proto__' ]\n\n// JSON 里的 __proto__ 键：默认只是数据属性\nconst raw = JSON.parse('{\"__proto__\":{\"isAdmin\":true}}')\nconsole.log(Object.keys(raw))                       // [ '__proto__' ]\nconsole.log(Object.getPrototypeOf(raw) === Object.prototype)  // true\nconsole.log(raw.isAdmin)                            // undefined\n\n// Object.assign 触发 setter → 原型的隐藏属性泄漏到目标上\nconst assigned = Object.assign({}, raw)\nconsole.log(assigned.isAdmin)                       // true  ← 事故\nconsole.log(Object.getPrototypeOf(assigned) === Object.prototype)  // false\n\n// 展开运算符安全：不走 setter\nconst spread = { ...raw }\nconsole.log(spread.isAdmin)                         // undefined\nconsole.log(Object.getPrototypeOf(spread) === Object.prototype)    // true\n",
+      "codeLang": "javascript",
+      "tips": [
+        "永远用 `Object.getPrototypeOf(obj)` / `Object.setPrototypeOf(obj, p)`，不要写 `__proto__`——它不是语法，是一个可能不存在、也可能被篡改的属性。",
+        "写对象合并 / 深拷贝工具时，显式过滤 `__proto__`、`constructor`、`prototype` 三个键，或用 `Object.create(null)` 承载结果。"
+      ],
+      "pitfalls": [
+        "以为 `{ ...raw }` 和 `Object.assign({}, raw)` 等价——遇到 `__proto__` 键时它们的行为相反：前者建属性，后者改原型。",
+        "以为给 `Animal.prototype` 赋值会影响 `Animal` 自己的原型链——它只是换掉「以后 `new` 出来的实例」的原型链。"
+      ]
+    },
+    {
+      "title": "`instanceof` 不是类型判断，是链上的一次身份比对",
+      "body": "`a instanceof F` 的完整算法只有三步：取 `F.prototype`（**当前**值，每次判断都重新取）；沿 `a` 的 `[[Prototype]]` 链往上走；找到**同一个对象**（`===`，比身份不比结构）就 true，走到 `null` 就 false。\n\n它没有任何关于「类型」「构造器」的信息，唯一证明的是「这条链上挂着那个对象」。三个直接推论：\n\n一，把 `F.prototype` 换成另一个对象，之前 `new` 出来的实例立刻 `instanceof F === false`，新实例才是 true。这是很多「继承突然失效」bug 的真身——原型链被换掉了，而代码只表现为某个判断出错。\n\n二，`Object.create(F.prototype)` 造的对象从没跑过构造函数，照样 `instanceof F === true`。它只知道链，不知道有没有初始化过。\n\n三，原始值一律 false：`'abc' instanceof String` 是 `false`，因为原始值上没有 `[[Prototype]]` 链可走；`new String('abc') instanceof String` 才是 true。判内建类型用 `typeof`、`Array.isArray`、`Object.prototype.toString.call`。\n\n它为什么会「骗人」：跨 realm。iframe、Node 的 `vm` 上下文各有独立的 `Array.prototype`，从 iframe 里拿出来的数组在主 realm 里 `instanceof Array` 是 false，`Array.isArray` 却是 true——后者看的是内部槽（brand check），不受实例来自哪个 realm 影响。同理 `Symbol.hasInstance` 能让 `instanceof` 完全脱离原型链，成为一个自定义函数（校验、框架里的鸭子类型判断就靠这个）。\n\n还有一个老问题：`x instanceof Ctor` 在 `Ctor` 是 undefined 时抛 `TypeError`（不是返回 false），所以那些「可选注入依赖」的代码里它不能当空值判断用。",
+      "code": "function Animal() {}\nconst a = new Animal()\nconsole.log(a instanceof Animal)        // true\n\n// 换掉 prototype：老实例立刻失去身份\nAnimal.prototype = {}\nconst b = new Animal()\nconsole.log(a instanceof Animal)        // false ← 老实例\nconsole.log(b instanceof Animal)        // true\n\n// 没跑过构造函数也通过\nconst fake = Object.create(Animal.prototype)\nconsole.log(fake instanceof Animal)     // true\n\n// 原始值不算\nconsole.log('abc' instanceof String)    // false\nconsole.log([1] instanceof Array)       // true\n\n// Symbol.hasInstance 可自定义，彻底脱离原型链\nclass Even {\n  static [Symbol.hasInstance](n) { return n % 2 === 0 }\n}\nconsole.log(4 instanceof Even)          // true\n\n// 换 realm / 判内建类型时改用 brand check\nconst check = (x) => [Array.isArray(x), Object.prototype.toString.call(x)]\nconsole.log(check([1]))     // [ true, '[object Array]' ]\nconsole.log(check(a))       // [ false, '[object Object]' ]\n",
+      "codeLang": "javascript",
+      "tips": [
+        "想在运行时判断「是不是某个类的实例」，`instanceof` 配合 `Symbol.hasInstance` 已经够用；要判内建类型（数组、日期、正则）别用它，用 `Array.isArray` 或 `toString.call`。",
+        "`Object.getPrototypeOf(a) === Ctor.prototype` 和 `a instanceof Ctor` 等价，只是前者说清了「我在比身份」。"
+      ],
+      "pitfalls": [
+        "以为 `a instanceof Ctor` 说明 `a` 是 `Ctor` 造出来的——`Object.create` 造的对象也通过，构造函数从没执行过。",
+        "在 iframe 或 vm 上下文之间传对象时用 `instanceof` 判类型，跨 realm 直接失效；此时应改用 brand check。"
+      ]
+    },
+    {
+      "title": "踩坑一：原型上的引用类型是全实例共享状态",
+      "body": "原型上的数组、对象是**所有实例共用的那一份**。`Student.prototype.hobbies = []` 之后，`s1.hobbies.push('x')` 会让 `s2.hobbies` 里也出现 `'x'`。这不是 bug，是规则：`s1` 自己没有 `hobbies`，读到的是原型上那个数组，`push` 是原地修改，改的就是共享的那份。\n\n为什么这个坑特别难查：症状是「A 用户的操作出现在 B 用户的列表里」，看起来像数据串了、像缓存没清，而代码里根本没有共享变量的痕迹——共享关系藏在原型上，不在任何一行赋值里。它只在「原型上是可变对象」时出现；如果默认值是数字/字符串，赋值会在自有层产生遮蔽，看起来一切正常，于是同一个类的某些字段有问题、某些字段没问题，更难定位。\n\n修法只有一条：**可变状态放进构造函数（或类字段），原型只放方法和不可变常量**。`this.hobbies = []` 让每个实例在构造时各拿到一个新数组。如果想省内存而共享一个默认值，就必须保证它是冻结的（`Object.freeze`），且读取方永远不原地改它，只做 `[...proto.list]` 这类拷贝。\n\n同样的形态还有两个变种。一是挂函数时夹带了外部状态：`Ctor.prototype.buf = new Map()`，全实例一个 map。二是继承链上每一层都能读到同一份：子类实例 `instanceof` 通过、属性也通过原型链读到同一数组，改一处影响父类与所有兄弟子类。\n\n顺带一个反直觉点：**只有写自有属性才算隔离，改对象内部不算**。`s1.hobbies = []` 隔离了；`s1.hobbies.push()` 没隔离；`s1.config = { ...s1.config, theme: 'dark' }` 隔离了，`s1.config.theme = 'dark'` 没隔离。这个区别比「用不用原型」重要得多。",
+      "code": "function Student(name) { this.name = name }\nStudent.prototype.hobbies = []      // 共享的可变状态\n\nconst s1 = new Student('甲')\nconst s2 = new Student('乙')\ns1.hobbies.push('读书')\nconsole.log(s2.hobbies)             // [ '读书' ] ← 乙也有了\n\n// 正确：可变状态在构造时各自新建\nfunction StudentFixed(name) {\n  this.name = name\n  this.hobbies = []\n}\nconst f1 = new StudentFixed('甲')\nconst f2 = new StudentFixed('乙')\nf1.hobbies.push('读书')\nconsole.log(f2.hobbies)             // []\n\n// 想共享默认值就必须冻结，并禁止原地改\nconst defaultCfg = Object.freeze({ theme: 'dark', tags: Object.freeze([]) })\nfunction View() { this.cfg = defaultCfg }\nconst v = new View()\n// v.cfg.theme = 'light'  // 严格模式抛 TypeError，非严格静默失败\nconsole.log(new View().cfg.theme)   // 'dark'，没人能改坏\n\n// 隔离判断：赋值隔离，改内部不隔离\nconst base = { list: [] }\nconst a = Object.create(base)\na.list = []          // 自有层遮蔽，隔离了\nconst b = Object.create(base)\nb.list.push(1)       // 改的是 base.list，不隔离\nconsole.log(base.list)              // [ 1 ]\n",
+      "codeLang": "javascript",
+      "tips": [
+        "原型上只放两类东西：方法（函数不会在运行时被改）和 `Object.freeze` 过的常量。其余一切都放构造函数里。",
+        "排查共享状态时先看 `Object.keys(instance)`——为空或缺少某个字段，说明它在原型上。"
+      ],
+      "pitfalls": [
+        "以为「原型上放默认值」跟「构造函数里赋值」等价——默认值是引用类型时，前者共享、后者独立。",
+        "用 `Object.freeze` 冻结对象只冻结第一层，里面的数组照样能 `push`；需要深冻结或干脆不共享。"
+      ]
+    },
+    {
+      "title": "踩坑二：`for...in` 遍历的是可枚举属性，而且沿原型链走",
+      "body": "`for...in` 的规则是：遍历对象自身**和整条原型链上**所有可枚举（`enumerable: true`）、非 Symbol 的字符串键。它不是「遍历这个对象的属性」，是「遍历这个对象能看到的全部可枚举键」。\n\n后果非常具体：只要任何人往 `Array.prototype` 上加了方法（某个 polyfill、某个老库、某个同事的「便利函数」），`for (const i in arr)` 立刻从 `'0','1','2'` 变成 `'0','1','2','last'`；往 `Object.prototype` 上加一个属性，**全项目每一个 `for...in` 循环**都会多出一个键，而且报错在很远的地方（下游某个 `for...in` 里对一个字符串调了数组方法）。这类污染是全局、跨模块的，出事时往回查可能要翻十几个依赖。\n\n遍历数组该用 `for...of`（走迭代器协议，只吐元素）或 `forEach`；遍历对象该用 `Object.keys` / `Object.entries`（只返回自有属性）或 `Object.getOwnPropertyNames`（含不可枚举的自有键）。确实要 `for...in` 时（比如刻意收集继承来的键）必须配守卫：`if (Object.hasOwn(obj, k))`，ES2022 之前的写法是 `Object.prototype.hasOwnProperty.call(obj, k)`——用 `.hasOwnProperty` 直接调是危险的，对象可能自带一个同名属性把它挡掉（`Object.create(null)` 造的对象则根本没有这个方法，会抛 TypeError）。\n\n另一半坑在键序上：`for...in` 与 `Object.keys` 的顺序都是「整数索引键升序在前，字符串键按插入顺序在后」。依赖这个顺序拼数据、序列化成签名字符串，在键名是数字字符串时就会出现「本地跑对、线上签名不匹配」的问题。\n\n字典场景还有个更彻底的做法：`Object.create(null)`。没有原型链，`for...in` 就不可能收到继承来的键，任何字符串键（包括 `__proto__`、`constructor`、`toString`）都安全。代价是打日志时会看到 `[Object: null prototype]`。",
+      "code": "const arr = [10, 20]\nArray.prototype.last = function () { return this[this.length - 1] }\n\nconst seen = []\nfor (const k in arr) seen.push(k)\nconsole.log(seen)                  // [ '0', '1', 'last' ] ← 多出方法名\nconsole.log(arr.last())            // 20\n\ndelete Array.prototype.last\n\n// 正确做法\nfor (const v of arr) { /* 只拿元素 */ }\nconsole.log(Object.keys(arr))      // [ '0', '1' ]\nconsole.log(Object.entries({ a: 1 }))\n\n// 非要用 for...in，就配守卫\nconst cfg = Object.create({ inherited: true })\ncfg.own = 1\nfor (const k in cfg) {\n  if (Object.hasOwn(cfg, k)) console.log('own:', k)   // 只打 own: own\n}\n\n// Object.create(null) 当字典：没有原型链可被污染\nconst dict = Object.create(null)\ndict.__proto__ = 'value'\nconsole.log(Object.getPrototypeOf(dict))   // null\nconsole.log(Object.keys(dict))             // [ '__proto__' ]\nfor (const k in dict) console.log(k)       // 只吐 __proto__，无继承键\n",
+      "codeLang": "javascript",
+      "tips": [
+        "记住分工：数组走 `for...of`，对象走 `Object.keys`，只有在「就是要连继承键一起看」时才写 `for...in`，且必须配 `Object.hasOwn`。",
+        "`JSON.stringify` 只看自有可枚举属性，所以原型污染不会出现在序列化结果里——别用「导出的 JSON 是干净的」证明对象也没被污染。"
+      ],
+      "pitfalls": [
+        "在 `for...in` 里对键做字符串运算（`arr[k].toFixed()`），原型上加的方法会让它变成对函数调用而崩掉，错误信息离污染点很远。",
+        "以为 `Object.keys` 会连继承属性一起返回——它只看自有；反过来 `for...in` 也不看不可枚举属性，两者都不等于「全部属性」。"
+      ]
+    },
+    {
+      "title": "`Object.create` 是唯一能精确指定原型的创建方式",
+      "body": "`{ ... }` 和 `new F()` 出来的对象，原型由语法或构造函数决定，你插不上手。`Object.create(proto, descriptors?)` 直接给出「造一个对象，把它的 `[[Prototype]]` 设成 `proto`」，一步到位，**不调用任何构造函数**。三种用途：\n\n一，纯净字典。`Object.create(null)` 造出来的对象没有原型：没有 `hasOwnProperty`、`toString`、`constructor`，也没有 `__proto__` 访问器。适合当 map 用——任何字符串键都安全，`dict['__proto__'] = x` 只会写一个普通属性，`for...in` 也收不到继承键。代价是打日志会显示 `[Object: null prototype]`，且 `hasOwnProperty` 不可用，得改 `Object.hasOwn(dict, k)`。\n\n二，无构造函数的继承。`Object.create(F.prototype)` 造一个「长得像 F 实例」的对象，常用于「先建对象再填字段」（对象池、延迟初始化）。风险是绕过了构造函数：必填字段一个都没初始化，而 `instanceof` 会给你一种「它已经是 F 了」的错觉。\n\n三，属性描述符。第二个参数是 `Object.defineProperties` 的格式，但有个极隐蔽的默认值差异：`Object.create(proto, { n: { value: 1 } })` 里的属性**默认不可写、不可枚举、不可配置**。于是 `obj.n = 2` 在非严格模式静默无效、`Object.keys` 返回空数组，值仍然是 1。要可写必须显式写 `writable: true, enumerable: true, configurable: true`。\n\n最后是和「事后改原型」的取舍：`Object.create` 在创建时就定好原型，引擎可以按最终形状一次性建好对象；`Object.setPrototypeOf` 是事后改，V8 明确把它列入「尽量别用」的操作——对象形状失效、相关内联缓存全部作废，热路径性能会掉一截。需要动态改原型的少数场景（框架注入、按需升级实例），宁可换设计（工厂函数造新对象）而不是原地改链。",
+      "code": "// 一、无原型字典\nconst dict = Object.create(null)\ndict.a = 1\ndict.hasOwnProperty = 'shadow'\nconsole.log(Object.getPrototypeOf(dict))    // null\nconsole.log(Object.hasOwn(dict, 'a'))       // true\n\n// 二、不经构造函数就拿到「实例身份」\nfunction Point(x, y) { this.x = x; this.y = y }\nPoint.prototype.norm = function () {\n  return Math.hypot(this.x, this.y)\n}\nconst p = Object.create(Point.prototype)\np.x = 3; p.y = 4\nconsole.log(p instanceof Point, p.norm())   // true 5\n\n// 三、描述符默认全部为 false，这是坑\nconst d = Object.create({}, { n: { value: 1 } })\nd.n = 2                          // 静默失败（非严格模式）\nconsole.log(d.n)                 // 1  ← 还是 1\nconsole.log(Object.keys(d))      // [] ← 不可枚举\nconsole.log(Object.getOwnPropertyDescriptor(d, 'n'))\n// { value: 1, writable: false, enumerable: false, configurable: false }\n\n// 要可写就得显式写全\nconst ok = Object.create({}, { n: { value: 1, writable: true, enumerable: true, configurable: true } })\nok.n = 2\nconsole.log(ok.n)                // 2\n",
+      "codeLang": "javascript",
+      "tips": [
+        "`Object.create(null)` 是「我要一个 map，不要一个对象」的标准写法；只要 `Object.keys` / `for...in` / `in` 会被用到，就值得用。",
+        "用第二个参数时，把三个标志位写全（`writable` / `enumerable` / `configurable`），否则会得到一个「看得见但改不动」的属性。"
+      ],
+      "pitfalls": [
+        "以为 `Object.create(null)` 出来的对象能直接调 `obj.hasOwnProperty()`——它没有原型，这个方法不存在，会抛 TypeError。",
+        "在热路径里用 `Object.setPrototypeOf` 模拟「运行时升级对象」，性能代价远大于 `Object.create` 新建一个对象。"
+      ]
+    }
+  ]
+}

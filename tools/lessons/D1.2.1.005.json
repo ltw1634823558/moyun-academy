@@ -1,0 +1,89 @@
+{
+  "kp_id": "D1.2.1.005",
+  "sections": [
+    {
+      "title": "箭头函数不是缩短的 function：五个缺失",
+      "body": "把箭头函数理解成「去掉 function 关键字的简写」是最大的误区。它不是语法糖，而是**另一种函数对象**——创建时缺了几个内部槽，所有行为差异都从这里长出来：\n\n- **没有自己的 `this`**：不建立 this 绑定，用的是定义处外层的。原理见下一节。\n- **没有 `arguments`**：引用它会沿作用域链往外找；外层也没有就是 `ReferenceError`。要变参用 `(...args) =>`。\n- **没有 `prototype` 属性**：`(() => {}).prototype` 是 `undefined`，而普通函数的 `prototype` 是一个带 `constructor` 的普通对象。\n- **没有 `[[Construct]]`**：不能 `new`。原因见第三节。\n- **不能是生成器**：`yield` 在箭头函数体里是语法错误。`async` 形态是有的（`async () => {}`），但 `function*` 没有对应写法。\n\n还有两项差异偏冷，只在框架源码里遇到：**没有自己的 `super` 和 `new.target`**，这两个标识符也跟定义处的外层走——类方法里写的箭头函数能调 `super.m()`，靠的是外层方法身上的 `[[HomeObject]]`，箭头函数自己没有方法位。\n\n最后一项常被漏掉：**箭头函数没有自己的严格模式**。在函数体里写 `'use strict'` 只是一条字符串表达式语句，不生效；严格性完全继承自外层代码。\n\n数一遍：`this`、`arguments`、`new`、`prototype`、`yield` 这五项是 code review 里真正会造成 bug 的；`super`、`new.target`、严格模式继承属于理解了就不会踩的类型。",
+      "code": "console.log(typeof function () {}.prototype)  // 'object'\nconsole.log((() => {}).prototype)             // undefined\n\n// 没有 arguments\nfunction outer() {\n  const arrow = () => arguments[0]\n  return arrow()\n}\nconsole.log(outer('来自外层'))                // '来自外层'\nconsole.log((() => arguments[0])(1))          // ReferenceError（模块顶层没有 arguments）\n\n// 严格性继承\nconsole.log((() => { 'use strict'; return this })())  // 非严格脚本里是 globalThis，不是 undefined",
+      "codeLang": "javascript",
+      "tips": [
+        "判断一个函数能不能当模板用，只看一个信号：它有没有 `prototype`。有才能在原型上挂东西。",
+        "需要 `arguments` 就写普通函数，或者显式用剩余参数 `(...args)`——后者是数组，比 `arguments` 好用。"
+      ],
+      "pitfalls": [
+        "在箭头函数里用 `arguments` 以为拿到自己的参数——拿到的是外层函数的，且在外层是顶层代码时直接 `ReferenceError`。",
+        "在箭头函数体里写 `'use strict'` 想切换严格模式——无效，只是普通字符串表达式。"
+      ]
+    },
+    {
+      "title": "词法 this 的实现：没有绑定，就没有覆盖",
+      "body": "规范层面，每个函数对象有一个内部槽 `[[ThisMode]]`，取值三选一：`lexical`、`strict`、`global`。普通函数按它所在代码是否严格来选择后两者，**箭头函数恒为 `lexical`**。\n\n函数被调用时都会创建自己的 Function Environment Record——箭头函数也不例外，差别在 `[[ThisBindingStatus]]` 一开始就是 `lexical`。规范里 `[[Call]]` 的步骤写得很直白：**只有当 `[[ThisMode]]` 不是 `lexical` 时才执行 `OrdinaryCallBindThis`**。所以箭头函数跳过的不是「环境记录」，而是「把调用方给的 thisArgument（`obj.m()` 传 obj、`fn.call(x)` 传 x、裸调用传 undefined）写进这条记录」这一步。函数体里要用 this 时，引擎沿环境记录链往外找，找到的第一个真正持有 this 的记录属于外层函数。\n\n这就是「词法 this」的字面意思：this 的解析位置由**源码书写位置**决定，像变量一样按作用域链查，而不是由调用点决定。从这个机制能直接推出两件事：\n\n**一、`call`/`apply` 的 thisArgument 被丢弃。** 不是「绑不上并报错」，是静默忽略——所以它比 `bind` 失效更危险，代码看着完全正常，行为却不是你想要的。\n\n**二、它捕获的是「外层那一次调用的环境记录」，不是某个固定对象。** 同一个箭头函数源码位置，外层函数被调用两次而 this 不同，两次创建出的箭头函数拿到的 this 也不同。所以更准确的说法是「箭头函数不参与 this 绑定」，而不是「箭头函数的 this 永久锁死某个对象」——后者是流传最广的错误简化。\n\n调试时最快的验证：在箭头函数体里 `console.log(this)`，或者拿它跟候选对象做 `===` 比较。比在脑子里推环境链快得多，也可靠得多。",
+      "code": "function wrap() {\n  return () => this\n}\n\nconst a = { name: 'a' }\nconst b = { name: 'b' }\n\nconst fa = wrap.call(a)\nconst fb = wrap.call(b)\n\nconsole.log(fa() === a)         // true\nconsole.log(fb() === b)         // true\nconsole.log(fa.call(b) === a)   // true —— call 完全改不动\n\n// 同一份源码，两次调用，两个不同的 this\nconsole.log(fa === fb)          // false —— 每次调用都新建箭头函数",
+      "codeLang": "javascript",
+      "tips": [
+        "箭头函数的 this 由「代码在哪儿」决定，不由「怎么调用」决定——判断时看定义处，别看调用处。",
+        "读源码遇到 `call`/`apply` 作用在箭头函数上，可以直接判定那一行是无效代码（或原作者搞错了）。"
+      ],
+      "pitfalls": [
+        "以为箭头函数的 this 在定义那一刻就固定为某个对象——外层函数每次调用 this 都可能不同，箭头函数跟着变。",
+        "用 `bind` 给箭头函数「保险」——完全无效，还让代码看起来像做了什么特殊处理。"
+      ]
+    },
+    {
+      "title": "为什么 new 不了：缺的是 [[Construct]]",
+      "body": "`new F()` 的语义分四步：一、用 `F.prototype` 创建一个新对象；二、把这个新对象当作 this 去调用 F；三、执行函数体；四、函数体没返回对象时，返回第一步那个对象。\n\n第一步要求 `F` 有 `prototype`；第二步走的不是普通调用通道 `[[Call]]`，而是内部方法 `[[Construct]]`。箭头函数在创建时，规范里的 `OrdinaryFunctionCreate` 对 arrow kind **既不给 `[[Construct]]`，也不建 `prototype`**。两样都缺，`new` 在参数校验阶段就抛 `TypeError: xxx is not a constructor`，函数体一行都不会执行。\n\n这个结论的范围比想象中宽：**不能 new 的不止箭头函数**。方法简写（`{ m() {} }` 里的 `m`）、生成器、`async` 函数、class 里的原型方法，全都没有 `[[Construct]]`。共同特征是「只为被调用而设计，不为当模板而设计」。\n\n两条常见的错误「补救」值得点破：\n\n- 「手动挂个 `prototype` 就能 new」——不能。属性不会凭空长出 `[[Construct]]`，照样抛 TypeError。\n- 「先 bind 再 new」——不能。Bound Function 只有在目标函数本身具备 `[[Construct]]` 时才具备；目标没有，bind 出来的也没有。`Reflect.construct` 走同一条路，一样抛错。\n\n反过来，`class` 本身能 new，但 class 内部的方法不能 new；而 class 字段里写的箭头函数是**实例自有属性**，调用时 this 已经被字段初始化固定为实例——它能当事件处理器用，但依然是不可 new 的普通可调用对象。",
+      "code": "new (() => {})              // TypeError: ... is not a constructor\nnew ({ m() {} }.m)         // TypeError —— 方法简写也没有 [[Construct]]\nnew (async function () {}) // TypeError\nnew (function* () {})      // TypeError\n\n// bind 不恢复 [[Construct]]\nconst bad = (() => {}).bind(null)\nnew bad()                  // TypeError\n\n// 目标有 [[Construct]]，bound function 才继承\nconst ok = (function () {}).bind(null)\nconsole.log(new ok() instanceof ok)  // true",
+      "codeLang": "javascript",
+      "tips": [
+        "要当构造器就老老实实写 `function` 或 `class`；箭头函数是「值」，不是「模板」。",
+        "工厂函数想返回对象，直接 `const make = (x) => ({ x })`，不要试图用 `new make()`。"
+      ],
+      "pitfalls": [
+        "给箭头函数设 `prototype` 后尝试 new——TypeError 照旧，白折腾。",
+        "以为「bind 之后就是普通函数了」——bind 只固定 this 和部分参数，函数形态一个字节都没变。"
+      ]
+    },
+    {
+      "title": "踩坑一：对象字面量里用箭头函数当方法",
+      "body": "从网上示例复制粘贴时最容易犯的一种：对象字面量里用箭头函数写方法。\n\n为什么错？**对象字面量不是作用域，花括号不会建立 this 绑定**。箭头函数的 this 沿环境链往外找，落到模块或脚本顶层——ES module 里是 `undefined`，非严格脚本里是 `globalThis`。所以方法体里的 `this.count++` 要么抛 `Cannot read properties of undefined (reading 'count')`，要么悄悄把 `count` 加到了全局对象上，而对象自己的 `count` 永远是 0。\n\n后者更阴：不报错、单测可能还过（如果你只断言了返回值），只有数据对不上时才发现。所以「对象方法通通不用箭头函数」这条规则没有例外——除非你**确实**想用外层 this。\n\n正确写法是方法简写，它天生有 this 绑定，还有 `[[HomeObject]]`（因此能 `super`）。如果一定要用箭头函数（比如需要捕获某个闭包变量），那就干脆放弃 this，改成显式引用对象或状态变量——靠闭包而不是靠 this，意图也更清楚。\n\n顺带一个纯语法坑：箭头函数直接返回对象字面量必须加圆括号。`() => { id: 1 }` 会被解析成函数体，`id:` 被当成标签语句，返回值是 `undefined`；正确写法 `() => ({ id: 1 })`。这个坑在返回配置对象时年年有人踩。",
+      "code": "// 错误：this 不是 counter\nconst counter = {\n  count: 0,\n  inc: () => { this.count++ }\n}\ncounter.inc()\nconsole.log(counter.count)   // 0，而且非严格脚本里 globalThis.count 变成了 NaN\n\n// 正确：方法简写\nconst fixed = {\n  count: 0,\n  inc() { this.count++ }\n}\nfixed.inc()\nconsole.log(fixed.count)     // 1\n\n// 确实要箭头函数时：用闭包，不碰 this\nconst makeCounter = () => {\n  const state = { count: 0 }\n  return { state, inc: () => { state.count++ } }\n}\nconst c = makeCounter()\nc.inc()\nconsole.log(c.state.count)   // 1\n\n// 语法坑：返回对象字面量要加括号\nconst bad = () => { id: 1 }   // undefined\nconst good = () => ({ id: 1 })",
+      "codeLang": "javascript",
+      "tips": [
+        "`{ ... }` 花括号不产生作用域——任何「对象里的方法」都不要用箭头函数来实现 this 相关的逻辑。",
+        "`() => ({ ... })` 的圆括号是必写的，不是风格问题。"
+      ],
+      "pitfalls": [
+        "对象字面量里写 `arrow: () => this.xxx`，以为能取到对象自身的属性——取到的是外层，通常是 undefined。",
+        "把箭头方法复制到另一个对象上期望复用它——this 不会跟着变，行为还是原定义处的。"
+      ]
+    },
+    {
+      "title": "踩坑二：事件监听器里拿不到 currentTarget",
+      "body": "事件系统调用监听器的方式是 `listener.call(currentTarget, event)`——它把自己的 this 交给监听器。普通函数能接住，所以 `this === btn` 成立。箭头函数接不住，`this` 还是外层那个（通常是 `undefined` 或 `window`），于是很多人自然改写成读 `event.currentTarget`。\n\n**同步执行期间这个写法是对的**：事件分发过程中，`currentTarget` 就是绑定了监听器的那个元素。真正的坑在异步——规范规定事件分发结束后 `currentTarget` 会被置回 `null`。只要中间跨了 `await`、`setTimeout`、`.then`，再访问就是 `null`，报错长这样：`Cannot read properties of null (reading 'classList')`。这类报错位置离真正的原因（那行 `await`）很远，是项目里排查成本很高的一类 bug。\n\n修法是**在同步阶段把需要的东西存成局部变量**：先 `const el = event.currentTarget`，之后所有异步代码都用 `el`。同理，`event.target`（真正被点到的元素）不受这个生命周期影响，但它可能不是绑定监听器的那个元素——要区分「谁被点」和「监听器挂在谁身上」。\n\n同一机制还有第二个后果：箭头函数内联写在 `addEventListener` 里，每次都是新函数对象，`removeEventListener` 永远删不掉（它按引用匹配）。要么写成具名函数并保存引用，要么用 `{ once: true }` 让浏览器自己清理。",
+      "code": "btn.addEventListener('click', function () {\n  console.log(this === btn)   // true —— 普通函数接住了事件系统给的 this\n})\n\nbtn.addEventListener('click', (event) => {\n  console.log(event.currentTarget === btn)  // true —— 同步期间有效\n\n  setTimeout(() => {\n    console.log(event.currentTarget)        // null —— 分发已结束\n  }, 0)\n})\n\n// 正确：同步阶段先把引用存下来\nbtn.addEventListener('click', async (event) => {\n  const el = event.currentTarget   // 此刻还有效\n  await save()\n  el.classList.add('done')         // 用存下来的引用，不会 null\n})\n\n// 删除不了：内联箭头函数是每次新建的\nfunction handler() {}\ntarget.addEventListener('click', handler)\ntarget.removeEventListener('click', handler)   // ✅ 删得掉\ntarget.addEventListener('click', () => {});\ntarget.removeEventListener('click', () => {}); // ❌ 两个不同的函数",
+      "codeLang": "javascript",
+      "tips": [
+        "事件回调里需要异步操作，进回调第一件事就是 `const el = event.currentTarget`。",
+        "要能卸载的监听器一律用具名函数，别内联写箭头函数。"
+      ],
+      "pitfalls": [
+        "在 `await` 之后读 `event.currentTarget`——拿到 null，且报错点离原因很远。",
+        "以为箭头函数里 `this` 还是绑定元素——不是，`this` 是外层作用域的值。"
+      ]
+    },
+    {
+      "title": "踩坑三：类字段箭头函数与原型方法的内存账",
+      "body": "类里写处理器，两种写法功能上几乎等价，内存模型完全不同：\n\n- **原型方法**（`handleClick() {}`）：函数对象只有一份，挂在原型上，所有实例共享。`Object.hasOwn(instance, 'handleClick')` 是 `false`。\n- **类字段箭头函数**（`handleClick = () => {}`）：在实例初始化时执行，**每个实例在自己的对象上创建一个新函数**，`Object.hasOwn` 是 `true`。\n\n量级感受：1000 个实例、3 个箭头处理器，就是 3000 个函数对象；原型方法只要 3 个。单个函数对象不算大，但在长列表、频繁创建的组件实例上，这份开销是实打实的，而且它还会让 V8 的对象形状（hidden class）更杂。\n\n箭头字段换来的是「方法当值传出去后 this 不丢」，这正是它流行起来的原因。所以判据很干脆：**要传给外部（事件回调、数组方法、定时器）→ 箭头字段省掉 bind；只在内部调用或实例量极大 → 原型方法更省。**\n\n还有两个只在实际项目里咬人的后果。\n\n**一、字段初始化顺序。** class 字段按声明顺序、在构造函数体之前初始化，而这个「之前」是在父类构造函数**执行完之后**——因为字段初始化是插在子类构造函数里 `super()` 返回后紧接着做的。所以父类构造函数里调用一个「子类打算用箭头字段实现」的方法时，实际行为分两种，都难受：\n\n- 父类**没有**同名方法 → 那时子类字段还不存在，方法是 `undefined`，直接 `TypeError: this.setup is not a function`。\n- 父类**有**同名原型方法 → 静默执行父类版本，不报任何错。等到构造函数结束后，实例上的箭头字段才覆盖上去，后面的调用走子类版本。同一个方法在对象生命周期里先后是两种实现，这种「半初始化」状态极难排查，比报错糟糕得多。\n\n原型方法没有这个时序问题——它在原型上早就存在，父类构造函数里调到的就是子类覆盖后的版本。\n\n**二、没法在原型层面 mock。** `jest.spyOn(Button.prototype, 'handleClick')` 对箭头字段无效：实例上的自有属性遮蔽了原型。要 spy 只能逐个实例做，测试写起来明显更别扭。",
+      "code": "class Button {\n  label = 'ok'\n  onProto() { return `proto:${this.label}` }        // 原型上一份\n  onField = () => `field:${this.label}`             // 每实例一份\n}\n\nconst b1 = new Button()\nconst b2 = new Button()\n\nconsole.log(b1.onProto === b2.onProto)   // true  —— 共享\nconsole.log(b1.onField === b2.onField)   // false —— 各自一份\nconsole.log(Object.hasOwn(b1, 'onProto')) // false\nconsole.log(Object.hasOwn(b1, 'onField')) // true\n\n// 字段初始化顺序坑（情形 A：父类没有同名方法 → 直接 TypeError）\nclass A {\n  constructor() { this.setup() }   // 此刻子类字段还不存在\n}\nclass B extends A {\n  setup = () => console.log('child')\n}\nnew B()   // TypeError: this.setup is not a function\n\n// 情形 B：父类有同名原型方法 → 静默跑父类版本，构造函数结束后才换成子类版本\nclass C {\n  constructor() { this.ready = this.setup() }\n  setup() { return 'parent' }\n}\nclass D extends C {\n  setup = () => 'child'\n}\nconst d = new D()\nconsole.log(d.ready)     // 'parent' —— 半初始化状态下调到了父类版本\nconsole.log(d.setup())   // 'child'  —— 之后才是子类版本",
+      "codeLang": "javascript",
+      "tips": [
+        "箭头字段是「用内存换 this 安全」，只在真要传出去时用；否则原型方法更省更易测。",
+        "父类构造函数里调用任何可能被子类覆盖的方法都是危险动作，字段覆盖让它从「行为不对」升级成「直接崩」。"
+      ],
+      "pitfalls": [
+        "给每个方法都加箭头字段「保险」——实例内存翻倍，测试还不好 mock。",
+        "在父类构造函数里调用本该由子类实现的方法，而子类用箭头字段实现——运行期直接 TypeError。"
+      ]
+    }
+  ]
+}
