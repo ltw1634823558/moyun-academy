@@ -10,12 +10,19 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.moyun.academy.core.domain.MarkdownInline
 import com.moyun.academy.core.data.KpContent
 import com.moyun.academy.core.data.KpContentRepository
 import com.moyun.academy.core.data.KpSection
@@ -244,17 +251,9 @@ private fun SectionBlock(index: Int, section: KpSection) {
             )
             Spacer(Modifier.height(10.dp))
 
-            // 正文：按空行分段，段间留白
-            section.body.split("\n\n")
-                .map { it.trim() }
-                .filter { it.isNotBlank() }
-                .forEach { para ->
-                    Text(
-                        para,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(bottom = 10.dp)
-                    )
-                }
+            // 正文：走 Markdown 解析，粗体/代码/列表/标题都渲染出来。
+            // 之前直接把原文塞给 Text，真机上显示成 `**题目**` 一堆星号（用户实测反馈）。
+            MarkdownBody(section.body)
 
             // 代码块：IDE 风格（行号 + 语法着色 + 复制 + 折叠）
             section.code?.takeIf { it.isNotBlank() }?.let { code ->
@@ -316,5 +315,86 @@ private fun BulletLine(text: String) {
     Row(Modifier.padding(vertical = 3.dp)) {
         Text("• ", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
         Text(text, style = MaterialTheme.typography.bodySmall)
+    }
+}
+/**
+ * 讲义正文渲染：把 Markdown 行内标记变成真实样式。
+ *
+ * 之前直接把原始字符串塞进 Text，`**题目**` 会原样显示成一堆星号——
+ * 用户在真机上看到的就是这个，反馈「显示挺乱的」。
+ */
+@Composable
+private fun MarkdownBody(body: String) {
+    val lines = remember(body) { MarkdownInline.parse(body) }
+    val codeBg = MaterialTheme.colorScheme.surfaceVariant
+    val mono = FontFamily.Monospace
+
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        lines.forEach { line ->
+            when (line.kind) {
+                MarkdownInline.LineKind.BLANK ->
+                    Spacer(Modifier.height(8.dp))
+
+                MarkdownInline.LineKind.HEADING -> {
+                    Text(
+                        spansToAnnotated(line.spans, mono, codeBg),
+                        style = when (line.level) {
+                            1 -> MaterialTheme.typography.titleLarge
+                            2 -> MaterialTheme.typography.titleMedium
+                            else -> MaterialTheme.typography.titleSmall
+                        },
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)
+                    )
+                }
+
+                MarkdownInline.LineKind.BULLET ->
+                    Row(Modifier.padding(vertical = 2.dp)) {
+                        Text(
+                            "• ",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            spansToAnnotated(line.spans, mono, codeBg),
+                            style = MaterialTheme.typography.bodyMedium,
+                            lineHeight = 22.sp
+                        )
+                    }
+
+                MarkdownInline.LineKind.PARAGRAPH ->
+                    Text(
+                        spansToAnnotated(line.spans, mono, codeBg),
+                        style = MaterialTheme.typography.bodyMedium,
+                        lineHeight = 22.sp,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+            }
+        }
+    }
+}
+
+/** 把解析出的 span 拼成带样式的 AnnotatedString。 */
+@Composable
+private fun spansToAnnotated(
+    spans: List<MarkdownInline.Span>,
+    mono: FontFamily,
+    codeBg: androidx.compose.ui.graphics.Color
+): AnnotatedString = buildAnnotatedString {
+    spans.forEach { span ->
+        when (span.kind) {
+            MarkdownInline.Kind.BOLD ->
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(span.text) }
+
+            MarkdownInline.Kind.ITALIC ->
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(span.text) }
+
+            MarkdownInline.Kind.CODE ->
+                withStyle(SpanStyle(fontFamily = mono, background = codeBg, fontSize = 13.sp)) {
+                    append(" ${span.text} ")
+                }
+
+            else -> append(span.text)
+        }
     }
 }

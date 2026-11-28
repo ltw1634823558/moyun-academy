@@ -227,6 +227,10 @@ def main() -> int:
     content = json.loads(KP_CONTENT.read_text(encoding="utf-8")) if KP_CONTENT.exists() else {}
     visual = json.loads(KP_VISUAL.read_text(encoding="utf-8")) if KP_VISUAL.exists() else {}
 
+    # 区分「人工精写」与「自动生成」：用户要的是前者，混在一起会虚报进度
+    manual_count = sum(1 for v in content.values() if v.get('manual'))
+    generated_count = sum(1 for v in content.values() if v.get('generated'))
+
     with_lesson = []
     thin_lesson = []
     body_chars_total = 0
@@ -265,6 +269,8 @@ def main() -> int:
         "lesson_thin": len(thin_lesson),
         "lesson_missing": len(missing_lesson),
         "body_chars_total": body_chars_total,
+        "manual_lessons": manual_count,
+        "generated_lessons": generated_count,
         "avg_body_chars": round(body_chars_total / max(len(with_lesson), 1), 1),
         "visual_total": len(visual_for_real_kp),
         "visual_orphan": len(visual_ids - kp_ids),
@@ -280,6 +286,8 @@ def main() -> int:
         print(f"讲义过薄        {len(thin_lesson)}  (<{MIN_SECTION_COUNT} 节或 <{MIN_BODY_CHARS} 字)")
         print(f"讲义缺失        {len(missing_lesson)}")
         print(f"正文总字数      {body_chars_total}  (平均 {report['avg_body_chars']} 字/知识点)")
+        print(f"  ├ 人工精写    {manual_count}  (真讲义)")
+        print(f"  └ 自动生成    {generated_count}  (摘要，待重写)")
         print()
         print("=== 分步可视化 ===")
         print(f"已配可视化      {len(visual_for_real_kp)}")
