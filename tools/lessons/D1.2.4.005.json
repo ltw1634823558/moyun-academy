@@ -1,0 +1,89 @@
+{
+  "kp_id": "D1.2.4.005",
+  "sections": [
+    {
+      "title": "数字 enum 的双向映射：一行嵌套赋值，两个方向的键",
+      "body": "`Status[Status[\"Active\"] = 0] = \"Active\"` 这一行是整个双向映射的全部来源。它不是两条语句，是一条嵌套赋值表达式：内层 `Status[\"Active\"] = 0` 先执行并返回 0，外层随即变成 `Status[0] = \"Active\"`。于是 `Status.Active` 和 `Status[0]` 在同一个对象上同时存在，`Status[0] === 'Active'` 成立，`Status['Active'] === 0` 也成立，实测三个成员的对象键是 `['0','1','2','Active','Inactive','Pending']`。\n\n为什么编译器非要生成反向那一半？因为数字 enum 的值本身没有信息量。控制台里打印 `0` 对你毫无帮助，打印 `Active` 才能定位；日志上报、错误码转文案、「当前状态：待处理」这类 UI 文案都要把数字翻译回名字。反向映射把这层翻译变成一次属性访问，不用手写映射表——这是它唯一的收益，也是它被保留到今天的理由。\n\n代价同样真实：键数量直接翻倍，`Object.keys`、`for...in`、`Object.values`、`JSON.stringify` 的行为都被这层多余结构改写。设计时编译器假定你把它当「枚举值」用；一旦你把它当「集合」遍历，反向键就是杂质。读 `enum` 的产物时请记住这一点：反向映射不是特性开关，是数字 enum 的固有产物，删不掉也关不掉。",
+      "code": "// 探针文件在系统临时目录，不在仓库内\n// 源码 s1.ts\nenum Status { Active, Inactive, Pending }\nconsole.log(Status[0], Status.Active, Object.keys(Status))\n\n// npx -p typescript@5 tsc s1.ts --target es2017 --outDir o\n// cat o/s1.js —— 原样粘贴，这是双向映射的实物：\n// var Status;\n// (function (Status) {\n//     Status[Status[\"Active\"] = 0] = \"Active\";\n//     Status[Status[\"Inactive\"] = 1] = \"Inactive\";\n//     Status[Status[\"Pending\"] = 2] = \"Pending\";\n// })(Status || (Status = {}));\n\n// node o/s1.js 的输出：\n// Active 0 [ '0', '1', '2', 'Active', 'Inactive', 'Pending' ]\n",
+      "codeLang": "typescript",
+      "tips": [
+        "把 `Status[Status[\"Active\"] = 0] = \"Active\"` 读成「先正向写、再用返回值反向写」，双向映射就不再神秘。",
+        "反向映射是数字 enum 独有的。字符串 enum 的产物里每个成员只有一次赋值，`Str[0]` 直接是 `undefined`。"
+      ],
+      "pitfalls": [
+        "以为 `Object.keys(Status)` 只给出成员名——数字 enum 会多给你一倍的索引键，下拉框、表格、批量渲染会出重复项。",
+        "以为反向映射能当解析函数用：它只按**值**查名字，`(Status as any)['Active']` 走的是「按名取值」，`(Status as any)['active']` 两个方向都查不到。"
+      ]
+    },
+    {
+      "title": "反向映射的真实危害：TS 5.0 之前任意数字都通过检查",
+      "body": "危害分两层。第一层在类型检查：TS 5.0 之前，数字 enum 在类型系统里几乎等于 `number`——`const s: Status = 99` 在 4.9 下编译零报错，产物就是 `const s = 99`，运行时 `Status[99]` 是 `undefined`，`switch (s)` 的每个分支全部落空，界面显示空字符串而控制台一个字都不说。TS 5.0 把数字 enum 收成了联合枚举，同一行报 `TS2322: Type '99' is not assignable to type 'Status'`。也就是说这条危害是版本相关的，看旧代码或旧编译配置时不能想当然。\n\n第二层在断言与外部数据，5.0 也没能修掉：`99 as Status` 照样通过（`as` 本来就是绕过检查），`JSON.parse` 出来的数字赋给 enum 形参不报错（数字 enum 与 `number` 兼容），`Number(req.query.status)` 这类从字符串转过来的数字更是直接绕过全部检查。程序这一侧的类型签名看起来严密，实际拦住的只有「你亲手写下的字面量数字」。\n\n根因还是反向映射的语义：它是一次普通属性查找，查不到返回 `undefined`，不抛错。类型系统若能保证值合法，这个 `undefined` 永远不会出现；正因为保证不了，`undefined` 就成了生产环境里最安静的那种错误。工程上的结论很直接：`enum` 形参旁边必须跟一层入口校验，或者干脆换成字符串联合。",
+      "code": "// 同一份源码，两个编译器版本的差异（实测）\nenum Status { Active, Inactive }\nconst s: Status = 99\n\n// npx -p typescript@4.9 tsc --noEmit num2.ts  → 无任何输出（编译通过）\n// npx -p typescript@5   tsc --noEmit num2.ts  →\n//   num2.ts(2,7): error TS2322: Type '99' is not assignable to type 'Status'.\n\n// 5.0 也拦不住的两条路：断言与外部数字\nconst viaAssert = 99 as Status\nconsole.log(viaAssert, Status[viaAssert])\n// 99 undefined   ← 不抛错，静默\n\nconst fromJson: unknown = JSON.parse('{\"status\":7}')\nconst n = (fromJson as { status: number }).status\nconst viaJson: Status = n\nconsole.log(viaJson, Status[viaJson])\n// 7 undefined\n",
+      "codeLang": "typescript",
+      "tips": [
+        "看到数字 enum 作为函数形参，先问一句「调用方从哪拿到这个数字」。从网络、query、storage 来的数字一律需要在入口校验。",
+        "TS 5.0 才把数字 enum 变成联合枚举。评审老项目时遇到的「为什么 99 也能过」多半不是配置问题，是编译器版本问题。"
+      ],
+      "pitfalls": [
+        "用 `99 as Status` 或 `Number(x) as Status` 把外部数据塞进 enum 形参，于是下游所有 `switch` 都走 default 分支，且没有任何报错。",
+        "以为升级到 TS 5 就安全了——`as` 断言与 `number` 兼容这两条通路在 5.0 里依然畅通。"
+      ]
+    },
+    {
+      "title": "字符串 enum 与数字 enum 的产物差异：少一半赋值，多一条限制",
+      "body": "字符串 enum 的产物里没有反向那一半。三个同名长度的成员实测字节数：数字 enum 210 字节、字符串 enum 174 字节、`as const` 对象 86 字节（`wc -c` 的真实值，target es2017 / module esnext）。数字 enum 更胖，是因为每个成员被写了两次——一次正向 `Status[\"Active\"] = 0`，一次反向 `Status[0] = \"Active\"`；字符串 enum 每个成员只写一次。但值文本本身也计入体积，所以值很长时（URL 模板、SQL 片段、错误描述）字符串 enum 会反超数字 enum，成员数量多时反向映射那一半才是主要开销。\n\n「没有反向映射」不只是省字节，它改变了运行期行为：`(Str as any)[0]` 得到 `undefined`，不抛错。凡是把字符串 enum 当数字 enum 用的代码——拿索引取成员、按数字查名字——都不会报错，只会静默拿到 `undefined`。这是从数字 enum 迁移到字符串 enum 时最常见的回归。\n\n字符串 enum 还多一条限制：`const e2: Str = 'Active'` 报 `TS2322: Type '\"Active\"' is not assignable to type 'Str'`，必须走 `Str.Active`；同一行换 `as const` 对象则合法。这条限制常被当成缺点，但它同时意味着枚举值是唯一真值——接口回来的同名字符串不会被悄悄认成枚举成员，你必须显式做一次边界转换。",
+      "code": "// 体积对照（三个文件分别编译，wc -c 统计的是编译产物）\n// e_num.ts:   export enum Status { Active, Inactive, Pending }\n//             → 210 字节\n// e_str.ts:   export enum Status { Active = 'Active', Inactive = 'Inactive', Pending = 'Pending' }\n//             → 174 字节\n// e_const.ts: export const Status = { Active: 'Active', ... } as const\n//             → 86 字节\n\n// 字符串 enum 的产物（cat 出来只有正向赋值，没有 Status[0]）：\n// var Str;\n// (function (Str) {\n//     Str[\"Active\"] = \"Active\";\n//     Str[\"Inactive\"] = \"Inactive\";\n// })(Str || (Str = {}));\n\nenum Str { Active = 'Active', Inactive = 'Inactive' }\nconsole.log(Str.Active, (Str as any)[0], JSON.stringify({ s: Str.Active }))\n// Active undefined {\"s\":\"Active\"}   ← 反向查找静默返回 undefined\n\nconst e: Str = Str.Active          // 合法\n// const e2: Str = 'Active'        → TS2322: Type '\"Active\"' is not assignable to type 'Str'.\n\nconst Obj = { Active: 'Active', Inactive: 'Inactive' } as const\ntype ObjV = typeof Obj[keyof typeof Obj]\nconst a: ObjV = 'Active'           // 合法：联合类型接受字面量\nconsole.log(a, Object.keys(Obj))\n",
+      "codeLang": "typescript",
+      "tips": [
+        "选型口诀：需要数字→名字的翻译就用数字 enum；只要一组稳定标识符，就用字符串 enum 或 `as const` 对象。",
+        "字符串 enum 的赋值限制是隔离带而不是缺陷——它逼你在接口边界显式转换，而不是让同名字符串直接冒充枚举值。"
+      ],
+      "pitfalls": [
+        "从数字 enum 改用字符串 enum 后没删掉 `Enum[n]` 的查表代码，运行期静默得到 `undefined`，日志里打出一片空。",
+        "以为字符串 enum 一定更省体积——值文本很长时会反超数字 enum，选型要用真实成员算一遍字节，不要凭直觉。"
+      ]
+    },
+    {
+      "title": "const enum 的真实行为：内联有效，但只在「值可见」时有效",
+      "body": "`const enum` 的效果是彻底的：源码 `console.log(C.A, C.B)`，产物是 `console.log(1 /* C.A */, 2 /* C.B */)`——对象、IIFE、导出全都没有，值被直接塞进使用点，注释里留了原名方便调试。听起来是最优解，但它成立的前提只有一个：编译器在此刻能看见这个 enum 的定义。\n\n前提破裂有两种后果。轻的一种是 `isolatedModules` 下 tsc 跨模块使用 const enum：不内联，退回生成一个普通 enum（产物里 `exports.Dir` 带着完整双向映射，使用点变成 `dirs_1.Dir.Up`）——内联的好处全丢，但程序还是对的。重的一种是两个组合：`declare const enum` 在 `isolatedModules` 下直接 `TS2748: Cannot access ambient const enums when 'isolatedModules' is enabled`；消费别人发布的 `.d.ts` 更危险，库里 `const enum Color` 编译之后 `lib.js` 里根本没有 `Color` 这个导出，而 esbuild 打出的 bundle 里仍然写着 `import_lib.Color.Red`，运行时报 `TypeError: Cannot read properties of undefined (reading 'Red')`。编译过、打包过、上线才炸。\n\n这就是共享库不谈 `const enum` 的全部理由：作者用 tsc，消费者用 babel / esbuild / swc，值在哪一侧可见不由作者决定。仓库内自用、单一 tsc 构建链时可以享受内联，作为 npm 包出出去就不行。",
+      "code": "// ① 内联成立（同一次编译可见值时）\nconst enum C { A = 1, B = 2 }\nconsole.log(C.A, C.B)\n// cat cons.js:  console.log(1 /* C.A */, 2 /* C.B */);   ← 没有对象\n\n// ② isolatedModules + 跨模块：退化成普通 enum（内联没了，但仍能跑）\n// dirs.ts: export const enum Dir { Up = 1, Down = 2 }\n// cat o2/dirs.js（加了 --isolatedModules）:\n//   exports.Dir = void 0;\n//   var Dir;\n//   (function (Dir) {\n//       Dir[Dir[\"Up\"] = 1] = \"Up\";\n//       Dir[Dir[\"Down\"] = 2] = \"Down\";\n//   })(Dir || (exports.Dir = Dir = {}));\n// cat o2/use.js:  console.log(dirs_1.Dir.Up, dirs_1.Dir2.Up);\n\n// ③ declare const enum + isolatedModules → 直接拒绝\n// use.ts(2,13): error TS2748: Cannot access ambient const enums when 'isolatedModules' is enabled.\n\n// ④ 发布 .d.ts 后被 esbuild 消费：编译通过、运行崩\n// 库产物 dist/lib.js 里只有 paint，没有 Color：\n//   exports.paint = paint;\n//   function paint(c) { return c; }\n// 而 bundle 里：\n//   console.log(import_lib.Color.Red, (0, import_lib.paint)(import_lib.Color.Green));\n// node bundle.js → TypeError: Cannot read properties of undefined (reading 'Red')\n",
+      "codeLang": "typescript",
+      "tips": [
+        "`const enum` 能不能用只取决于一个问题：消费者编译时能不能读到原定义。同仓源码 + tsc 可以；发布包 + babel/esbuild 不行。",
+        "库的 `tsconfig` 里开 `isolatedModules`、关 `preserveConstEnums`，能在自己的构建里提前暴露这类问题，而不是等用户报 bug。"
+      ],
+      "pitfalls": [
+        "把 `const enum` 放进对外 `.d.ts`：类型看得见、值不在产物里，消费者编译零报错，运行 `Cannot read properties of undefined`。",
+        "以为 `--isolatedModules` 会「禁用」const enum——它只是让内联失效并退化成普通 enum，除非是 `declare const enum`（这才报 TS2748），所以问题常常不在这里暴露。"
+      ]
+    },
+    {
+      "title": "`as const` + `typeof`：为什么它成了社区主流",
+      "body": "`const Status = { Active: 'Active', Inactive: 'Inactive' } as const` 编译后一字不差：只有那个对象，没有 IIFE、没有反向键、没有额外导入。同为三个成员且只含这一行导出时，产物是 86 字节，而数字 enum 与字符串 enum 分别是 210 / 174 字节。类型层用 `typeof Status[keyof typeof Status]` 派生 `'Active' | 'Inactive' | 'Pending'`，用 `keyof typeof Status` 派生键名联合，两套联合都是从值反推的，不存在「值改了类型没改」的可能。\n\n它赢在四个具体处。一是产物是普通对象：`Object.keys` 只给真实键（实测 `['Active','Inactive','Pending']`），`JSON.stringify` 直接得到字符串值（`{\"s\":\"Active\"}`），与 `localStorage`、上报字段、配置文件天然兼容。二是零额外代码，体积最小。三是联合类型可以用字面量直接赋——`const a: Status = 'Active'` 合法，而字符串 enum 同一行报 TS2322，所以接口回来的字符串不必先 `as any` 再转。四是它是普通值导入导出，不会被 `isolatedModules`、babel、esbuild 中任何一环擦除或内联成不可见的形态。\n\n短板也要说清：没有反向映射（要数字→名字就自己建 `Map` 或第二张常量表）；`type Status = typeof Status[keyof typeof Status]` 要求值先声明，顺序写反会报错；校验约束要另配 `satisfies`，别用 `as` 糊过去。还有一点容易被忽略：它不带名义类型，`type Status` 与另一个值恰好相同的联合类型完全兼容，跨模块传参时编译器分不出「用户状态」和「订单状态」。真要名义隔离，得靠带品牌字段的对象或类，这已经超出常量的范畴。",
+      "code": "const Status = { Active: 'Active', Inactive: 'Inactive', Pending: 'Pending' } as const\ntype Status = typeof Status[keyof typeof Status]   // 'Active' | 'Inactive' | 'Pending'\ntype StatusKey = keyof typeof Status               // 'Active' | 'Inactive' | 'Pending'\n\nconst a: Status = 'Active'          // 联合类型接受字面量\nconst k: StatusKey = 'Pending'\nconsole.log(a, k, Status.Active, Object.keys(Status), JSON.stringify({ s: a }))\n// Active Pending Active [ 'Active', 'Inactive', 'Pending' ] {\"s\":\"Active\"}\n\n// const bad: Status = 'Archived'   → TS2322: Type '\"Archived\"' is not assignable to type 'Status'.\n// const bad2: Status = 'active'    → TS2820: Type '\"active\"' is not assignable to type 'Status'.\n//   Did you mean '\"Active\"'?\n// const badK: StatusKey = 'Nope'   → TS2322: Type '\"Nope\"' is not assignable to type '\"Active\" | \"Inactive\" | \"Pending\"'.\n\n// 编译产物原样（无 IIFE、无反向键，277 字节含下方全部逻辑）：\n// const Status = { Active: 'Active', Inactive: 'Inactive', Pending: 'Pending' };\n// const a = 'Active';\n// const k = 'Pending';\n// console.log(a, k, Status.Active, Object.keys(Status), JSON.stringify({ s: a }));\n// function setStatus(s) { return s; }\n// console.log(setStatus(Status.Pending));\n\nfunction setStatus(s: Status) { return s }   // 形参自动获得三层校验\nconsole.log(setStatus(Status.Pending))\n",
+      "codeLang": "typescript",
+      "tips": [
+        "日常首选写法：`const X = {...} as const` + `type X = typeof X[keyof typeof X]`，需要键名再补 `keyof typeof X`。",
+        "它和字面量联合形状完全等价，但多了「值只有一份、类型从值推导」这条保证——改名、加成员都只改一处。"
+      ],
+      "pitfalls": [
+        "写完 `as const` 却用 `as` 断言校验：`satisfies` 才做检查而不改推断，`as` 只是把错误关掉。",
+        "忘了 `as const`：`const X = { Active: 'Active' }` 不加它，`typeof X[keyof typeof X]` 只会派生出 `string`，联合消失、检查全废。"
+      ]
+    },
+    {
+      "title": "三个真实踩坑现场：字符串对数字、enum 进 .d.ts、遍历双向键",
+      "body": "**坑一：接口给字符串，前端用数字 enum 硬对。** 后端返回 `{\"status\":\"active\"}`，前端 `enum Status { Active = 0 }` 直接比较或拿 `Status[raw]` 查表——实测 `Status['active']` 是 `undefined`，因为反向映射是拿**值**当键，成员名的大小写与后端的小写字符串也不相等。症状是页面「渲染成功但内容全空」：按状态码走的分支全部落进 default，没有任何报错。修法：与接口对齐用字符串联合或字符串 enum，并在入口做一次收窄校验。\n\n**坑二：把 enum 写进 `.d.ts` 给外部用。** 只声明不实现，编译后值就没了。实测同一份 `app.js`，配合带实现的 `api.js` 输出 `0 Active 1`；把 `api.js` 换成只留 `__esModule` 的空壳（等价于编译后值丢失），立刻变成 `TypeError: Cannot read properties of undefined (reading 'Active')`。这正是 `declare enum` 发布出去时的状态：类型看得见，值只活在 `.d.ts` 里，编译期一切正常。\n\n**坑三：`Object.keys(Enum)` 得到双向键。** 三个成员的数字 enum 实测 `Object.keys` 是 `['0','1','2','Active','Inactive','Pending']`，`for...in` 完全一样，`Object.values` 是 `['Active','Inactive','Pending',0,1,2]`——遍历多出一倍，下拉框渲染出六个选项、批量处理跑两遍。修法：按值筛数字（`Object.values(E).filter(v => typeof v === 'number')`），或者直接换字符串 enum / `as const` 对象。",
+      "code": "// 坑一：接口字符串 vs 数字 enum（实测输出全为 undefined）\nenum Status { Active = 0, Inactive = 1 }\nconst fromApi: unknown = JSON.parse('{\"status\":\"active\"}')\nconst raw = (fromApi as { status: string }).status\nconsole.log('原始:', JSON.stringify(raw))          // 原始: \"active\"\nconsole.log('反查:', (Status as any)[raw])          // 反查: undefined\nconsole.log('小写名也查不到:', (Status as any)['active'])   // undefined\n// 症状：render 里 s === Status.Active 恒为 false，走 default 分支\n\n// 坑二：d.ts 有类型、产物无值\n// api.js 为空壳（只有 __esModule）时，app.js 运行：\n//   TypeError: Cannot read properties of undefined (reading 'Active')\n//     at Object.<anonymous> (.../o/app.js:4:26)\n// api.js 补上 enum 实现后，同一份 app.js 输出：\n//   0 Active 1\n\n// 坑三：遍历双向键\nconst keys = Object.keys(Status)\nconst vals = Object.values(Status)\nlet seen: string[] = []\nfor (const k in Status) seen.push(k)\nconsole.log(keys)   // [ '0', '1', 'Active', 'Inactive' ]  ← 多一倍\nconsole.log(vals)   // [ 'Active', 'Inactive', 0, 1 ]      ← 名字与数字混排\nconsole.log(seen)   // [ '0', '1', 'Active', 'Inactive' ]\n\n// 只取数值成员（需要列表时）\nconsole.log(Object.values(Status).filter((v) => typeof v === 'number'))   // [ 0, 1 ]\n",
+      "codeLang": "typescript",
+      "tips": [
+        "排查「页面渲染成功但内容空」时，先打印枚举形参的实际值：是 `undefined` 还是没匹配上的数字，两者的修法完全不同。",
+        "需要枚举成员列表时一律走 `Object.values(E).filter(v => typeof v === 'number')`，或者用字符串 enum / `as const`，别指望 `Object.keys` 干净。"
+      ],
+      "pitfalls": [
+        "把 `Status[raw]` 当成「把字符串转成枚举」的解析函数——它只按值查名字，字符串对字符串只会得到 `undefined`。",
+        "在 `.d.ts` 里 `declare enum` 当成轻量共享常量发布给别的项目：编译期全绿，运行期取成员就崩在 `undefined` 上。"
+      ]
+    }
+  ]
+}
