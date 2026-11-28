@@ -559,30 +559,77 @@
     ],
     "sections": [
       {
-        "title": "核心概念",
-        "body": "**错误处理** 属于「编程语言」。\n\n学完这一节，你的能力目标是：能区分同步抛错与异步拒绝\n\n这个知识点在题库里有 3 道题，覆盖 判断、单选。"
-      },
-      {
-        "title": "精讲 1：Promise 内部同步代码抛出的错误会…",
-        "body": "**题目**（判断）：Promise 内部同步代码抛出的错误会变成该 Promise 的拒绝（rejection）。\n\n**正确答案**：正确\n\n**为什么**：执行器内抛错自动走 reject；未捕获的 rejection 会报 unhandledrejection。"
-      },
-      {
-        "title": "精讲 2：对 fetch 结果连续 .then 后…",
-        "body": "**题目**（单选）：对 fetch 结果连续 .then 后，错误捕获应放在哪里？\n\n**正确答案**：链尾 .catch 或统一 try/catch（await 写法）\n\n**为什么**：链式调用错误沿链向后传播；async/await 用 try/catch 包住 await 即可。"
-      },
-      {
-        "title": "精讲 3：「错误处理」的能力目标是「能说明宏任务与…",
-        "body": "**题目**（判断）：「错误处理」的能力目标是「能说明宏任务与微任务的调度顺序」。\n\n**正确答案**：错误\n\n**为什么**：该描述是「事件循环」的目标。「错误处理」要求的是：能区分同步抛错与异步拒绝。"
-      },
-      {
-        "title": "自测提示",
-        "body": "测验会从这 3 道题里抽题，题型包括：判断、单选。\n\n答对会提升掌握度，答错会把这道题安排到更近的复习时间——所以「做错」不是扣分，是让系统知道你该在什么时候再见到它。",
+        "title": "两条通道：throw 与 rejection 不是同一个入口",
+        "body": "同步代码里失败只有一个出口：`throw`，它沿着调用栈往上冒，`try/catch` 在栈帧里逐层匹配。异步代码里失败有第二个出口：rejection，它**不走调用栈**，而是作为数据存在 Promise 对象自身，只有 `.then` 的第二个参数、`.catch` 或 `await` 会去取它。两者的物理位置完全不同——这是所有异步错误处理 bug 的总根源。\n\n`async function g() { throw new Error('boom') }` 调用 `g()` 时，函数体确实同步跑到了那个 `throw`，但语言把它转换成**返回的那个 Promise 的 rejection**。所以 `try { g() } catch {}` 抓到的是空：调用表达式本身正常返回了一个对象，什么都没抛。要让它抛，必须让 `await` 参与——`try { await g() } catch {}`，因为 `await` 会把 rejection 重新翻译成这一行上的 `throw`，错误才回到调用栈上，catch 才有东西可接。\n\n更隐蔽的变体是 `try { return g() } catch {}`。`return` 不带 `await`，rejection 被 return 出去的那个 Promise 带走，同样绕过 catch，等到外层 `await` 时才冒出来——那时已经离现场好几层，catch 里的日志看不出到底哪一步失败。纪律：只要这个错误需要在这一层被处理，就必须写成 `return await g()`。\n\n最后要清楚 `try` 块真实的覆盖范围：它覆盖块内的同步执行，以及块内**被 await 的** Promise 的 settle 结果；它不覆盖「已经发起、但没有任何人 await」的 Promise——那不是它的作用域。",
+        "code": "async function g() { throw new Error('boom') }\n\nasync function main() {\n  try {\n    g()                  // 返回 rejected Promise，什么都没抛\n  } catch (e) {\n    console.log('抓不到')  // 永远不会执行\n  }\n\n  try {\n    await g()             // 在这一行被翻译成 throw\n  } catch (e) {\n    console.log('抓到:', e.message)   // boom\n  }\n}\n\n// 隐蔽变体：return 不带 await，catch 同样空手\nasync function bad() {\n  try {\n    return g()\n  } catch (e) {\n    console.log('也抓不到')\n  }\n}\nbad().catch(e => console.log('冒到调用方了:', e.message))",
+        "codeLang": "javascript",
         "tips": [
-          "核心目标：能区分同步抛错与异步拒绝"
+          "判定口径：`try` 包的是**表达式**还是 `await` 表达式，决定它接不接得住 async 函数的错。",
+          "内部需要处理错误时写 `return await g()`；只是转发给调用方时写 `return g()` 更省一层。"
+        ],
+        "pitfalls": [
+          "`try { fetchData() } catch {}` —— 少一个 `await`，catch 形同虚设。",
+          "`try { return g() } catch {}` —— 以为 return 了就算在这一层，其实跳过 catch 直接外抛。"
+        ]
+      },
+      {
+        "title": "executor 里同步抛错为什么变成 reject，以及什么时候白抛",
+        "body": "`new Promise((resolve, reject) => { throw new Error('boom') })` 得到的是一个 rejected 的 Promise，而不是同步异常。原因在构造函数自身：它把 executor 放进自己的 try/catch 里执行，捕获到的错误直接交给内部的 reject。这带来一个反直觉的后果——executor 里的同步抛错对调用方完全「隐形」，`try { new Promise(...) } catch {}` 永远空手而归。\n\n关键分界线是**状态是否已经落地**。Promise 的状态只能转一次，构造器的 catch 只负责把错误送进 reject；如果 executor 在此之前已经调用过 `resolve`，这次 reject 被静默丢弃，错误连同栈一起蒸发，控制台一声不响。`resolve(cache); doSomethingMaybeThrowing();` 就是这类 bug 的模板：缓存命中的那次调用里出的问题，永远不会有人知道，而冷启动路径是好的，于是测试永远查不出来。\n\n第二个边界是抛错位置必须落在 executor **执行期间**。executor 同步返回之后，里面的 `setTimeout`、事件回调、`.then` 回调里再 `throw`，构造器的 catch 早就退栈，接不住，结果是 Promise 永远 pending 外加一个全局未捕获异常。这类失败的正确写法是显式 `reject(e)` 送出去。\n\n推论：`new Promise` 只该在桥接回调式 API（如老式 XHR、Node 风格 `callback(err, data)`）时使用。任何能用 `await` 写成的东西都别手工包 executor——你会失去自动错误转换，还得自己保证每条失败分支都调用了 reject，漏一条就是永久 pending。",
+        "code": "new Promise((resolve, reject) => {\n  throw new Error('executor 抛的')\n}).catch(e => console.log('1:', e.message))    // 1: executor 抛的\n\ntry {\n  new Promise((resolve, reject) => { throw new Error('x') })\n} catch (e) {\n  console.log('2: 不会执行 —— 根本没有同步异常')\n}\n\nnew Promise((resolve, reject) => {\n  resolve('已成功')\n  throw new Error('这里抛也白抛')   // 状态已落地，构造器的 reject 被忽略\n}).then(v => console.log('3:', v))  // 3: 已成功\n\n// 桥接回调式 API：每条失败分支都要落到 reject\nfunction readFileAsync(path) {\n  return new Promise((resolve, reject) => {\n    fs.readFile(path, (err, data) => {\n      if (err) return reject(err)   // 少了这行 → Promise 永远 pending\n      resolve(data)\n    })\n  })\n}",
+        "codeLang": "javascript",
+        "tips": [
+          "`new Promise` 的两个死法：漏调 `reject` → 永久 pending；`resolve` 之后抛错 → 错误静默丢失。",
+          "用 async 函数能覆盖的场景，就别手写 executor——自动错误转换是白送的。"
+        ],
+        "pitfalls": [
+          "在 `resolve()` 之后继续写可能抛错的逻辑，以为出错会说一声——不会。",
+          "executor 里 `setTimeout(() => { throw e })`，以为这个 throw 会被转成 reject —— 它只会变成全局未捕获异常。"
+        ]
+      },
+      {
+        "title": "链上每一环都是新 Promise：传播、吃掉、透传",
+        "body": "`.then(onFulfilled, onRejected)` 的返回值不是原 Promise，而是一个全新的 Promise，它的结果完全由回调返回值决定。四条规则覆盖全部情形：回调返回普通值 → 下一环 fulfilled 收到它；返回 Promise 或 thenable → 链停在这一环等它 settle，再摊平放行；回调里 `throw` → 下一环收到 rejection，中间所有 `onFulfilled` 被跳过；隐式返回 `undefined` → 链照常 fulfilled，只是数据静默丢失。\n\n`.catch(fn)` 只是 `.then(undefined, fn)` 的语法糖，所以它的返回值同样决定后续走向，这里必须明确二选一：`return 兜底值` 是**吃掉错误**，后续 `.then` 恢复执行，整条链最终状态是 fulfilled；`throw e` 或 `return Promise.reject(e)` 是**记录后继续上抛**，后续 `.then` 全部跳过，直到遇到下一个 `.catch`。前者的终点是「局部兜住」，后者的终点是「全局兜底」，写的时候心里要清楚走的是哪条，混着写就是半个错误被吞、半个错误漏到全局。\n\n`.finally(fn)` 是唯一不改变结果的成员：回调不接收参数（既拿不到值也拿不到 reason），返回值被忽略，链把原来的值和 reason 原样透传——所以它适合关 loading、释放锁这类与成败无关的清理。但它有两个覆盖点：回调里 `throw`，或返回一个 rejected 的 Promise，会**顶替**原结果。也就是说 `finally` 里的清理动作自己失败，会把一个成功的流程变成失败，这通常不是你要的，清理代码最好自己兜住异常。",
+        "code": "Promise.resolve(1)\n  .then(() => { throw new Error('A') })              // 变 rejection，下游跳过\n  .then(() => console.log('被跳过'))\n  .catch(e => { console.log('吃掉:', e.message); return 'recovered' })\n  .then(v => console.log('恢复正常:', v))             // recovered\n  .finally(() => console.log('清理，但不改变结果'))\n  .then(v => console.log('finally 之后仍是:', v))     // recovered\n\n// finally 的覆盖点：清理自己失败，成功被顶替\nPromise.resolve('ok')\n  .finally(() => { throw new Error('清理失败') })\n  .catch(e => console.log('成功流程变成失败:', e.message))\n\n// catch 里 rethrow —— 交给下游，但下游必须真的存在\nPromise.reject(new Error('B'))\n  .catch(e => { console.log('上报'); return Promise.reject(e) })\n  .catch(e => console.log('下游接住:', e.message))   // 少了这一环就是未捕获\n\n// 四个分支的对照\nPromise.resolve(1).then(() => 42).then(v => console.log('普通值 →', v))\nPromise.resolve(1).then(() => Promise.resolve(42)).then(v => console.log('Promise 摊平 →', v))",
+        "codeLang": "javascript",
+        "tips": [
+          "记法：`catch` 的返回值就是链的新起点——返回什么，链就从什么继续，包括「继续失败」。",
+          "`finally` 只看清理是否成功，不看业务结果；要改结果必须用 `then`/`catch`。"
+        ],
+        "pitfalls": [
+          "`catch` 里 return 了一个值又期望上层还能感知失败——错误已经被吃掉，上层只看到成功。",
+          "在 `finally` 里做可能失败的清理（上报、关连接）却不自理异常，把成功流程拖成失败。"
+        ]
+      },
+      {
+        "title": "unhandledrejection 的触发时机，和它背后的白屏",
+        "body": "rejection 本身是静默数据，没人取就一直躺在 Promise 里。浏览器的判定时机是：**微任务队列清空、当前宏任务结束之后**，某个 rejected 的 Promise 仍然没有挂上 handler，才判定为未处理并触发 `unhandledrejection`（Node 里是 `unhandledRejection`，新版默认直接终止进程）。这个「清空之后」的措辞很重要：`.catch` 只要在同一回合内挂上就不算未处理；而 `setTimeout(() => p.catch(fn), 0)` 已经晚了一轮——先报未处理，之后挂 handler 才补一个 `rejectionhandled`，监控系统里会出现一条「幽灵错误」。\n\n最常触发这条事件的是孤儿 Promise：`button.onclick = () => { fetch('/api/save') }`。这个 Promise 没有被 `await`，也没有 `.catch`，请求失败时没有任何代码路径会知道。控制台一片红，而用户端是——loading 永远在转，因为负责关掉它的那行代码写在 `.then` 里，永远不会执行。这就是「卡死在加载中 / 白屏」最典型的成因：错误没有让流程中断，只是让流程停在了既不会失败也不会成功的半路。\n\n生产环境的做法是再加一道网：监听 `unhandledrejection`，`e.preventDefault()` 抑制默认告警，取 `e.reason` 上报，并把 UI 切到降级态。它替代不了局部处理，但能保证「没人接的错误」至少被记录一次。注意 `e.reason` 不保证是 `Error`，可能是字符串、数字甚至 `undefined`，上报层要自己判类型。\n\n补充一个常见误解：组件级错误边界（React 的 `componentDidCatch` 之类）收不到异步 rejection，因为它发生在微任务里，早就不在渲染栈上。",
+        "code": "window.addEventListener('unhandledrejection', e => {\n  e.preventDefault()                 // 抑制控制台默认告警\n  report({ reason: e.reason, msg: String(e.reason?.message ?? e.reason) })\n  showFallbackUI()\n})\n\n// 孤儿 Promise：失败无人接管，loading 永远不关\nbutton.onclick = () => {\n  showLoading()\n  fetch('/api/save').then(() => hideLoading())   // 没有 catch，rejection 直接跑掉\n}\n\n// 同一回合内挂 handler —— 不算未处理\nfetch('/api/save').then(r => r.json()).catch(handle)\n\n// 晚一个宏任务 —— 先报未处理，再来 rejectionhandled\nconst p = fetch('/api/save')\nsetTimeout(() => p.catch(handle), 0)",
+        "codeLang": "javascript",
+        "tips": [
+          "同一回合内挂上 `.catch` 就不算未处理；靠 `setTimeout` 补 handler 已经晚了。",
+          "`hideLoading()` 放进 `.then` 等于把 UI 的关闭权交给成功路径——失败时页面就停在那儿。"
+        ],
+        "pitfalls": [
+          "把 `unhandledrejection` 当兜底的全部——它只负责上报，不负责让你的业务流程恢复。",
+          "以为 try/catch 或组件的错误边界能接住异步失败——它们的作用域都到不了微任务。"
+        ]
+      },
+      {
+        "title": "三个真实踩过的坑",
+        "body": "**一、`.catch` 里 rethrow 却没人再接**。为了「既上报又不掩盖」，很多人写成 `.catch(e => { report(e); return Promise.reject(e) })`，链尾却没有第二个 `.catch`。上报发出去了，但 `Promise.reject(e)` 产生的是**一个新的 Promise**，原来那条链上的 handler 覆盖不到它，于是错误升级为一次全新的未捕获 rejection。现象是控制台同时出现「已上报」日志和一条 Unhandled Rejection，而上报平台查不到——两次失败，一份数据。要么链尾补一个终止性 `catch`，要么别让「上报」和「继续上抛」落在一条无人监护的链上。\n\n**二、回调里发请求不 await，错误永远没人接管**。`navigator.sendBeacon(url, data)` 返回的是**布尔值不是 Promise**，失败了只返回 `false`，连 rejection 通道都没有，写的人以为发出去了、以为失败会有人告诉它。换成 `fetch(url, { keepalive: true, method: 'POST', body: blob })` 才拿到 Promise，但如果写在 `pagehide` / `visibilitychange` 回调里又不挂 `.catch`，那就是个彻底的孤儿：页面已经在卸载，没人 `await` 它，失败时既不上报也看不到，埋点静默丢失，最后只能靠后端对账发现缺口。\n\n**三、吞错导致重试逻辑失效**。写 `withRetry(fn, 3)` 时真正的坑往往不在重试本身，而是被重试的函数内部自己 `catch` 掉错误、返回 `null` 兜底。重试的判据是「抛错才重试」，错误被吃掉后重试一次都不会触发；代码看起来一切正常，用户看到的是空白页，日志里连一条失败都没有。纪律：**函数内部的 catch 只处理「在这一层确实能恢复」的错误**；不能就地恢复、需要调用方决策的，必须 `throw` 或 `return Promise.reject` 继续往上交。",
+        "code": "// 坑 1：rethrow 后链尾空着 → 二次未捕获\nfetch('/api/a')\n  .then(r => r.json())\n  .catch(e => { report(e); return Promise.reject(e) })\n// ✓ 修法：终止点必须有 handler\nfetch('/api/a').then(r => r.json())\n  .catch(e => { report(e); return Promise.reject(e) })\n  .catch(e => showError(e))\n\n// 坑 2：卸载期发请求，无人 await\naddEventListener('pagehide', () => {\n  navigator.sendBeacon('/api/log', blob)   // 返回 boolean，没有错误通道\n  fetch('/api/log', { method: 'POST', body: blob, keepalive: true })\n    .catch(report)                          // ✓ 至少挂上 handler\n})\n\n// 坑 3：内部吞错 → 重试永不触发\nasync function loadUser(id) {\n  try {\n    const r = await fetch(`/api/u/${id}`)\n    return await r.json()\n  } catch {\n    return null                 // ✗ 错误被吃掉，调用方看到的是「成功但为空」\n  }\n}\nasync function withRetry(fn, n = 3) {\n  for (let i = 0; i < n; i++) {\n    try {\n      return await fn()\n    } catch (e) {\n      if (i === n - 1) throw e   // 判据是「抛错」——上层吞了它，这里永远进不来\n    }\n  }\n}",
+        "codeLang": "javascript",
+        "tips": [
+          "`sendBeacon` 只有成功/失败的布尔回执，需要错误信息就换成 `keepalive: true` 的 `fetch` 并挂 `catch`。",
+          "重试/降级这类控制流靠「异常存在」判断，吞错等于把控制流信号一起删掉了。"
+        ],
+        "pitfalls": [
+          "在 `.catch` 里 `return Promise.reject(e)` 却没有下游 handler，把一次错误变成两次报警+零条记录。",
+          "用 `catch { return null }` 统一兜底所有错误，结果重试、熔断、降级全部失效。"
         ]
       }
     ],
-    "generated": true
+    "manual": true
   },
   "D1.2.2.004": {
     "title": "并发控制",
@@ -593,30 +640,77 @@
     ],
     "sections": [
       {
-        "title": "核心概念",
-        "body": "**并发控制** 属于「编程语言」。\n\n学完这一节，你的能力目标是：能用 Promise.all/race 组合异步\n\n这个知识点在题库里有 3 道题，覆盖 判断、单选、多选。"
-      },
-      {
-        "title": "精讲 1：关于 Promise 组合器，下列说法正…",
-        "body": "**题目**（多选）：关于 Promise 组合器，下列说法正确的是？\n\n**正确答案**：Promise.all 有一个拒绝就整体拒绝、Promise.race 取最先落定的结果\n\n**为什么**：all 短路拒绝、race 取最先、allSettled 永不拒绝且返回各状态。"
-      },
-      {
-        "title": "精讲 2：Promise.all 中某个 Prom…",
-        "body": "**题目**（判断）：Promise.all 中某个 Promise 永远挂起，整个 all 也会永远挂起。\n\n**正确答案**：正确\n\n**为什么**：all 等齐全部（或首个拒绝）；挂起会卡住，必要时加超时包装。"
-      },
-      {
-        "title": "精讲 3：以下哪项是「并发控制」的能力目标？",
-        "body": "**题目**（单选）：以下哪项是「并发控制」的能力目标？\n\n**正确答案**：B\n\n**为什么**：「并发控制」的能力目标：「能用 Promise.all/race 组合异步」。其余选项分别对应「定时器与节流」「事件循环」「Promise 与 async/await」的目标。"
-      },
-      {
-        "title": "自测提示",
-        "body": "测验会从这 3 道题里抽题，题型包括：判断、单选、多选。\n\n答对会提升掌握度，答错会把这道题安排到更近的复习时间——所以「做错」不是扣分，是让系统知道你该在什么时候再见到它。",
+        "title": "Promise.all 的三条边界，破一条就会出事",
+        "body": "`Promise.all` 接受的不是「Promise 数组」，而是任意可迭代集合——每个元素在内部先被 `Promise.resolve` 包一层。这带来两个后果：`Promise.all([1, 2, 3])` 合法且立即成功；你往数组里混进一个裸值，它永远不会失败，也不会拖慢任何人。反过来，某个元素的 `then` 实现有毛病（例如从不上报结果），`all` 就跟着永久 pending——`all` 对输入只做「订阅」这一个动作，不做任何校验、不设任何超时。\n\n第二条边界是结果顺序：返回数组的第 `i` 项永远对应输入的 `i`，与谁先完成无关。这个映射稳定是优点，但也让人误判——从结果里完全看不出执行节奏，想知道谁先回来，只能自己在任务内部打点。\n\n第三条边界最常被当成事务：**任何一个元素 reject，`all` 返回的 Promise 立刻 reject，携带第一个失败原因；其余任务照常跑完，结果被丢弃**。没有取消、没有回滚、没有「已发请求撤回」。实测 `Promise.all([Promise.reject(...), delay(80)])` 立刻抛错，而那个 80ms 的任务之后仍会 resolve，只是没人要它的值。所以拿 `all` 做「一批数据库写入」并指望失败即一致是错的——要么手动补偿，要么改用 `allSettled` 逐个检查后决定提交还是回滚。",
+        "code": "const delay = (ms, v) => new Promise(r => setTimeout(() => r(v), ms))\n\nasync function main() {\n  // 1) 裸值被包成已成功的 Promise；结果按输入下标排，不按完成顺序\n  const t0 = Date.now()\n  const out = await Promise.all([delay(60, '慢'), delay(10, '快'), 42])\n  console.log(out)                     // [ '慢', '快', 42 ]\n  console.log('等的是最慢的:', Date.now() - t0 >= 60)\n\n  // 2) 首个 reject 立即短路，但被丢下的任务还在跑\n  const ghost = delay(80, '没人要的结果')\n  try {\n    await Promise.all([Promise.reject(new Error('第 2 个元素立刻失败')), ghost])\n  } catch (e) {\n    console.log('提前失败:', e.message)      // 不等那 80ms\n  }\n  await delay(100)\n  console.log('ghost 已自行 settle，只是结果被丢弃 —— all 不会撤销它')\n}\nmain()",
+        "codeLang": "javascript",
         "tips": [
-          "核心目标：能用 Promise.all/race 组合异步"
+          "记法：`all` 只是一个订阅者——它决定自己何时下结论，决定不了输入何时停。",
+          "要「全部结果」而不是「第一个失败」时换 `allSettled`，它不会替你丢弃任何一项。"
+        ],
+        "pitfalls": [
+          "把 `all` 当分布式事务用，失败时不补偿——其余请求已经生效且不可撤回。",
+          "以为结果数组顺序反映完成先后，用它做进度动画——顺序恒等于输入顺序。"
+        ]
+      },
+      {
+        "title": "allSettled / any / race：各自在什么输入下落地",
+        "body": "这四个组合器的差别可以压缩成「谁有资格给它下结论」：\n\n- `all`：全部 fulfilled → resolve 结果数组；任一 rejected → 立刻 reject 首个原因；空数组立即 resolve `[]`。\n- `allSettled`：对正常可迭代入参**永不 reject**，每项给出 `{ status, value | reason }`；空数组立即 resolve `[]`。它是唯一保证「一定拿到全部结果」的组合器。唯一的例外是入参本身不是可迭代对象：`Promise.allSettled(123)` 返回一个 rejected 的 Promise（`TypeError: not iterable`），**不是同步抛**——拒绝的是入参，不是你传进去的那些任务，所以 `try/catch` 包住调用点抓不到它。\n- `any`：首个 fulfilled → resolve 该值；**全部 rejected → 抛 `AggregateError`**，`errors` 按输入顺序而非失败顺序排列；`any([])` 立刻抛 `AggregateError`，`errors` 长度为 0。注意裸值在 `any` 里等于「必然成功」，因为非 Promise 元素被包成已 fulfilled。\n- `race`：**首个 settle 就算胜负，不管成功还是失败**——所以它可能带着失败 reject 出来。`race([])` 永不 settle，`await` 会永久挂起（实测 Node 直接报 unsettled top-level await 然后挂住）。裸值或已决 Promise 几乎必然赢，因为它们在下一个微任务就落地，快过任何真实异步。\n\n选型只有一条判断链：要全部结果 → `allSettled`；只要全成功 → `all`；要最快的**成功**（多镜像、多数据源） → `any`；要最快的**响应**（超时、首包） → `race`。用 `any` 做超时会出问题——超时那条 `delay` 是 reject，最先落地却不足以让 `any` 结束。",
+        "code": "const ok = v => Promise.resolve(v)\nconst bad = m => Promise.reject(new Error(m))\nconst delay = (ms, v) => new Promise(r => setTimeout(() => r(v), ms))\n\nasync function main() {\n  console.log(await Promise.allSettled([ok(1), bad('x'), 3]))\n  // [{status:'fulfilled',value:1},{status:'rejected',reason:Error: x},{status:'fulfilled',value:3}]\n\n  try { await Promise.any([bad('p'), bad('q')]) }\n  catch (e) { console.log(e.constructor.name, e.errors.map(x => x.message)) }\n  // AggregateError [ 'p', 'q' ] —— 顺序跟输入走，不是失败先后\n\n  try { await Promise.any([]) }\n  catch (e) { console.log('any([]) →', e.constructor.name, e.errors.length, '个错误') }\n\n  // 入参不可迭代时：拿到的是 rejected Promise，不是调用点同步抛\n  await Promise.allSettled(123).catch(e => console.log('入参不是可迭代对象 →', e.constructor.name))\n\n  console.log(await Promise.any([bad('z'), 7]))                // 7：裸值必然成功\n  console.log(await Promise.race([delay(30, '慢'), '裸值']))     // 裸值先赢\n\n  try { await Promise.race([bad('先拒'), delay(30, '慢成功')]) }\n  catch (e) { console.log('race 的失败也是结果:', e.message) }\n\n  // Promise.race([]) 永不 settle，别在等结果的路径上出现\n}\nmain()",
+        "codeLang": "javascript",
+        "tips": [
+          "`allSettled` 的返回值仍要逐个看 `status`——不 reject 不等于成功。",
+          "超时用 `race` 而不是 `any`：超时是失败，`any` 会等下一个成功。"
+        ],
+        "pitfalls": [
+          "`race([])` 或过滤后变空的数组直接进 `race`——整条链路永久挂起，没有任何报错。",
+          "用 `any` 实现「多数成功」，其实它只要一个成功就结束，失败的那些会被直接忽略。"
+        ]
+      },
+      {
+        "title": "同一个 Promise 塞进两个组合器：各自结算，互不影响",
+        "body": "Promise 是「值的时间容器」，组合器只是它的订阅者。同一个实例同时被 `Promise.all` 和 `Promise.race` 订阅时，两份订阅各自独立结算：`race` 里输掉只影响 `race` 返回的那个新 Promise，不会改变输入的状态，也不会撤销它；`all` 那边照样等齐全部、照样会因为这份共享的 rejection 而失败。\n\n这条性质有两面。好处是同一个请求可以既进业务组合、又进耗时统计或埋点，不用重复发起。坏处是它直接否掉一个常见直觉：**「用 race 加超时就能救 all」是错的**——超时只是让 `race` 那份提前下结论，`all` 那份订阅还挂在那里，共享 promise 最终失败时它照样 reject；如果你只 `await` 了 `race` 的结果，`all` 分支就成了一条没人接管的链。\n\n第二个后果更隐蔽：任何一个你额外挂上去的派生链（`.then` 打点、`.finally` 清计时器）都是新的 Promise，需要自己的失败处理。实测中 `Promise.race([慢请求, 超时])` 本身会吸收输掉那一侧的 rejection（`race` 内部给每个输入都挂了 handler），所以真正冒 `unhandledRejection` 的往往是这些旁挂分支，而不是 `race` 本身。要区分「我给这份 promise 挂了几个消费者」，而不是「它在几个组合器里出现过」。",
+        "code": "const delay = (ms, v) => new Promise(r => setTimeout(() => r(v), ms))\n\nasync function main() {\n  const shared = delay(50, 'shared 的结果')\n\n  // 同一份 promise 两个消费者\n  const raceSide = Promise.race([shared, delay(10, 'race 抢先')])\n  const allSide = Promise.all([shared])\n\n  console.log(await raceSide)   // race 抢先\n  console.log(await allSide)    // [ 'shared 的结果' ] —— 照样等齐 50ms\n\n  // race 赢不了失败那一侧：共享那份失败时，all 还是会被打穿\n  const boom = delay(50).then(() => { throw new Error('共享那份失败了') })\n  console.log(await Promise.race([boom, delay(10, '还是我先')]))\n  await Promise.all([boom]).catch(e => console.log('all 侧依然 reject:', e.message))\n}\nmain()",
+        "codeLang": "javascript",
+        "tips": [
+          "想让超时真正「救下」一条链路，超时判断必须包在消费结果的唯一入口上，而不是给共享 promise 再加一个 race。",
+          "同一个 Promise 被 N 个消费者使用时，要数的是派生链数量，不是它出现过几次。"
+        ],
+        "pitfalls": [
+          "以为 race 抢先就能「取消」另一个消费者的等待——状态与订阅是两件事。",
+          "只 await 了 race 那一侧，all 那一侧的派生链没挂 catch，控制台冒出 `UnhandledPromiseRejection`。"
+        ]
+      },
+      {
+        "title": "为什么 for + await 天然串行，限流器怎么写才保序",
+        "body": "`for (const id of ids) { await fetch(id) }` 的问题不在 `await` 慢，而在于**下一个任务根本没有被创建**：`fetch(id)` 这段表达式要等本轮 `await` 落地后才求值，所以任一时刻只有一个请求在空中。实测 4 个耗时 120/80/60/40ms 的任务：串行 336ms（≈求和），`Promise.all(map)` 123ms（≈最大值）。判断是串行还是并发，看耗时贴着 sum 还是 max，不用读代码。\n\n`Promise.all(ids.map(...))` 换来了并发，但**没有上限**：1000 个 id 就是 1000 个请求同时发出，服务端限流、连接池耗尽、手机端直接 OOM。真实场景需要的是「最多 N 个在飞」的窗口。\n\nWorker pool 的写法是：预分配一个长度等于任务数的结果数组，开 `min(limit, n)` 个 runner，所有 runner 共享一个游标 `next`，各自 `next++` 取任务直到越界，`await Promise.all(runners)` 等的是 runner 退出而不是任务个数。两个关键点：用**下标写入**结果数组（`results[i] = ...`）而不是 `push`，顺序天然等于输入顺序；`next++` 是同步读改写，JS 单线程保证不会重号，不需要锁。实测 10 个任务、`limit=3` 得 158ms，串行 355ms；若改用 `push` 收集，4 个任务会得到 `[1, 3, 2, 0]` 这种完成顺序。",
+        "code": "const delay = (ms, v) => new Promise(r => setTimeout(() => r(v), ms))\nconst task = (cost, id) => delay(cost, `job${id}`)\n\nasync function pool(items, limit, worker) {\n  const results = new Array(items.length)   // 预分配：按下标写，天然保序\n  let next = 0\n  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {\n    while (next < items.length) {\n      const i = next++                      // 同步取号，单线程不会重号\n      results[i] = await worker(items[i], i)\n    }\n  })\n  await Promise.all(runners)                // 等的是 runner 退出，不是任务数\n  return results\n}\n\nasync function main() {\n  const costs = [90, 10, 70, 20, 50, 5, 40, 15, 30, 25]\n  let t = Date.now()\n  for (let i = 0; i < costs.length; i++) await task(costs[i], i)\n  console.log('for + await 串行:', Date.now() - t, 'ms   （≈求和）')\n\n  t = Date.now()\n  const out = await pool(costs, 3, task)\n  console.log('limit=3 限流:', Date.now() - t, 'ms   （≈分组后的最长组）')\n  console.log('顺序与输入一致:', out.every((v, i) => v === `job${i}`))\n\n  // 反例：push 收集 = 完成顺序\n  const chaos = []\n  await pool(costs.slice(0, 4), 4, async (cost, i) => { await delay(cost); chaos.push(i) })\n  console.log('push 收集顺序:', chaos)     // 例如 [ 1, 3, 2, 0 ]\n}\nmain()",
+        "codeLang": "javascript",
+        "tips": [
+          "测并发是否生效：记录总耗时，和 sum / max 各比一次就知道，别靠读代码。",
+          "限流器里 worker 抛错会让 `Promise.all(runners)` 整体 reject——其余 runner 还在跑，和 `all` 的语义一致。"
+        ],
+        "pitfalls": [
+          "`for...of` + `await` 写批量请求，循环里明明有多个任务，实际全程单飞。",
+          "用 `push` 收集限流结果再按下标取——顺序是完成顺序，业务数据全错位。"
+        ]
+      },
+      {
+        "title": "三个踩过的坑：卡死、伪并发、迟到的 rejection",
+        "body": "**一、`all` 里混进一个永不 settle 的请求，整批永久卡死。** 连接被中间设备吞掉、服务端收了请求不回包、自己写的 `new Promise` 某条分支忘了 `resolve`——任何一种都让 `all` 永远 pending。它不是「慢」，是没有终点，`await` 之后再也不会往下走，日志也停在上一行。必须自己包超时：`race` 一个会 reject 的计时器。计时器的 `reject` 用 `new Promise((_, reject) => setTimeout(...))` 写，并保留 `timer` 引用，在 `finally` 里 `clearTimeout`——Node 里悬着的计时器会拖住进程退出，浏览器里则是白白多压一个回调。\n\n**二、`for (const id of ids) { await fetch(id) }` 以为在并发其实在串行。** 症状是「单条 200ms，10 条变 2 秒」，而接口监控上全程只有一个请求在飞。同类反例是 `ids.forEach(async id => { await handle(id) })`——`forEach` 同步遍历完就返回 `undefined`，一条都不等，`await` 它等于什么也没等。\n\n**三、`race` 当超时用，迟到的 rejection 没人要。** 实测 `race` 自己会吸收输掉那一侧的 rejection，真正的 `unhandledRejection` 来自你**另外挂的派生链**：为了打点写 `p.then(v => log(v))`、为了清计时器写 `p.finally(...)`，这些新 Promise 各自需要失败处理。在 Node 里可能是进程级警告甚至退出，在浏览器里只在控制台留一行红字，业务侧毫无感知。修法有两条：给每条旁挂链补 `.catch(() => {})`；或者改用 `AbortController` 真取消，让请求以 `AbortError` 正常失败，而不是留一个还在飞的孤儿。",
+        "code": "const delay = (ms, v) => new Promise(r => setTimeout(() => r(v), ms))\nconst never = () => new Promise(() => {})        // 永不 settle，模拟被吞的请求\nprocess.on('unhandledRejection', e => console.log('>>> unhandledRejection:', e.message))\n\n// 坑 1 的修法：整批套超时，并顺手给输入挂一次空 catch 吸收迟到失败\nfunction withTimeout(p, ms, tag) {\n  p.catch(() => {})\n  let timer\n  const overtime = new Promise((_, reject) => {\n    timer = setTimeout(() => reject(new Error(`超时:${tag}`)), ms)\n  })\n  return Promise.race([p, overtime]).finally(() => clearTimeout(timer))\n}\n\nasync function main() {\n  // 坑 1：不包超时就是永久挂起\n  try {\n    await withTimeout(Promise.all([delay(50, 'ok'), never()]), 150, 'batch')\n  } catch (e) {\n    console.log(e.message, '—— 整批被兜住，而不是挂死')\n  }\n\n  // 坑 3：race 吸收输掉那侧，炸的是旁挂的派生链\n  const slow = delay(80).then(() => { throw new Error('慢请求自己失败了') })\n  slow.then(v => console.log('耗时上报', v))       // ← 没有 catch 的派生链\n  await withTimeout(slow, 30, 'slow').catch(e => console.log('外层只看到:', e.message))\n  await delay(150)\n  console.log('主流程早就结束了，红字才刚冒出来')\n}\nmain()",
+        "codeLang": "javascript",
+        "tips": [
+          "凡是「等一下就有结果」的外部资源，都要有超时；`all` 不会替你加。",
+          "旁挂派生链是独立 Promise——`p.then(f)` 的失败归 `p.then(f)` 管，不归 `p` 的 catch 管。"
+        ],
+        "pitfalls": [
+          "给 `race` 那层写了 `.catch` 就以为万事大吉，旁挂的打点链照样漂成 `unhandledRejection`。",
+          "超时包装只 `clearTimeout` 不管孤儿请求——没有 `AbortController`，连接还在占用，限流器里这等于泄漏一个名额。"
         ]
       }
     ],
-    "generated": true
+    "manual": true
   },
   "D1.2.2.005": {
     "title": "定时器与节流",
@@ -627,30 +721,77 @@
     ],
     "sections": [
       {
-        "title": "核心概念",
-        "body": "**定时器与节流** 属于「编程语言」。\n\n学完这一节，你的能力目标是：能说明 setTimeout/Interval 与帧对齐\n\n这个知识点在题库里有 3 道题，覆盖 判断、单选。"
-      },
-      {
-        "title": "精讲 1：需要在动画帧上执行绘制回调，应优先用？",
-        "body": "**题目**（单选）：需要在动画帧上执行绘制回调，应优先用？\n\n**正确答案**：requestAnimationFrame\n\n**为什么**：rAF 与刷新率对齐且后台自动暂停；定时器有最小间隔与漂移。"
-      },
-      {
-        "title": "精讲 2：setInterval 若回调耗时超过间…",
-        "body": "**题目**（判断）：setInterval 若回调耗时超过间隔，会出现回调堆积。\n\n**正确答案**：正确\n\n**为什么**：定时器不等上一次完成就再次排队；长任务宜自调度 setTimeout。"
-      },
-      {
-        "title": "精讲 3：「定时器与节流」的能力目标是「能用 Pr…",
-        "body": "**题目**（判断）：「定时器与节流」的能力目标是「能用 Promise.all/race 组合异步」。\n\n**正确答案**：错误\n\n**为什么**：该描述是「并发控制」的目标。「定时器与节流」要求的是：能说明 setTimeout/Interval 与帧对齐。"
-      },
-      {
-        "title": "自测提示",
-        "body": "测验会从这 3 道题里抽题，题型包括：判断、单选。\n\n答对会提升掌握度，答错会把这道题安排到更近的复习时间——所以「做错」不是扣分，是让系统知道你该在什么时候再见到它。",
+        "title": "0 毫秒不是立即，而是最早",
+        "body": "`setTimeout(fn, 0)` 里的 0 不是「立刻执行」，而是「最早可以」。延迟参数的含义是**下限**：至少要经过这么久，回调**才有资格**被放进宏任务队列；至于什么时候真的跑到它，取决于事件循环什么时候回到这条队列。一轮完整的回合是：清空调用栈 → 清空微任务队列（`Promise.then`、`queueMicrotask`、`MutationObserver`）→ 取出并执行一个宏任务 → 再清空微任务。定时器是宏任务之一，所以它一定排在**当前这段同步代码产生的所有微任务之后**。\n\n这条顺序不是理论。你在同一段代码里先 `setTimeout(log, 0)`、再连推 100 个 `Promise.resolve().then(log)`，输出里 100 个 then 全部在 timer 之前，一个不落。反过来讲，想用 `setTimeout(fn, 0)` 做到「等微任务跑完、但赶在渲染之前」是可以的；想让它「立刻执行」，或者「让出主线程让界面先响应」，做不到——渲染是这一轮事件循环末尾的事，而 timer 回调在这个队列里的位置完全看时机。\n\n为什么必须这样设计？因为同步栈不能被中途打断：如果定时器能插进正在执行的函数中间，局部变量、遍历下标、锁的持有状态全都会处于中间态。延迟参数无法提供比下界更强的承诺。代价是**没有上限**：主线程被一段 500ms 的重计算占住，`setTimeout(fn, 0)` 就得等 500ms 以上。实测里它的真实间隔常在 1~5ms 之间抖动，取决于浏览器是否把这次调用算作嵌套定时器，以及当时主线程有多忙。",
+        "code": "console.log('A 同步')\n\nsetTimeout(() => console.log('C 定时器 0ms'), 0)\n\nPromise.resolve()\n  .then(() => console.log('B1 微任务'))\n  .then(() => console.log('B2 微任务'))\n\nconsole.log('A2 同步')\n// 输出：A 同步 → A2 同步 → B1 → B2 → C\n// 无论 setTimeout 写得多靠前，微任务总是先跑完",
+        "codeLang": "javascript",
         "tips": [
-          "核心目标：能说明 setTimeout/Interval 与帧对齐"
+          "记法：延迟是「最早」，不是「准时」；队列里排在它前面的事你控制不了。",
+          "想让代码「在所有微任务之后、本次渲染之前」执行，`setTimeout(fn, 0)` 是可用手段，而这恰好也是它唯一稳的用途。"
+        ],
+        "pitfalls": [
+          "用 `setTimeout(fn, 0)` 试图「立即处理」或「抢在同步代码之后马上做」——真实延迟不可控。",
+          "以为 `setTimeout(fn, 0)` 会让 UI 先刷新：渲染同样排在事件循环末尾，未必轮在 timer 前。"
+        ]
+      },
+      {
+        "title": "嵌套五层之后被钳到 4ms，而 setInterval 会漂移和积压",
+        "body": "浏览器给定时器维护了一个**嵌套层级**计数器：从一个定时器回调内部再设置的定时器，层级等于父级加一。层级到达第 5 层及以上（规范原文是超过 5 层之后），所有小于 4ms 的延迟一律按 4ms 执行，Chrome 里从第 5 层开始就能观察到这个下限。这是**反滥用**限制：早年 `setInterval(fn, 0)` 式的自旋能让页面把主线程吃到 100% CPU，风扇狂转、界面完全卡死；钳到 4ms 之后，这类写法最多只能占掉一部分时间片。\n\n推论很具体：用递归 `setTimeout(fn, 0)` 实现「异步循环」，每次迭代至少 4ms，一千次就是 4 秒起步。想把长循环切片让出主线程，`setTimeout` 是错的工具——代价更小的让出手段是 `MessageChannel` 的 `port.postMessage`，或 `scheduler.postTask({ priority: 'background' })`，它们的让出开销在亚毫秒级。\n\n`setInterval` 的问题来自另一个方向：它按固定节拍把任务塞进队列，和上一次回调**跑没跑完、跑了多久**毫无关系。两个后果。**漂移**：每次执行占用的时间吃掉间隔预算，相邻两次回调的真实间隔是「名义间隔 + 执行耗时」。名义 16ms、回调干 10ms，实际帧率只有 40fps 左右，而且误差持续累积，用 `Date.now()` 测出来的帧间隔一次比一次长。**积压**：回调里发起异步请求却不等它回来，下一次回调照常触发，在途请求一层叠一层；网络一慢，界面会在同一瞬间收到几十个过期响应。主线程长时间卡住时还看不到「补跑」——规范保证同一个间隔定时器在任务队列里最多只留一个待执行任务，卡顿期间丢掉的次数是**永久丢失**的，回来只执行一次。",
+        "code": "// 递归 setTimeout 的实际周期 = 延迟 + 执行耗时\nlet n = 0\nconst start = Date.now()\nfunction spin() {\n  if (++n > 5) return console.log('总耗时', Date.now() - start, 'ms')  // ≥ 5 × 4ms\n  const busy = Date.now() + 3\n  while (Date.now() < busy) {}   // 模拟 3ms 的工作\n  setTimeout(spin, 0)            // 嵌套定时器：0 被钳成 4ms\n}\nspin()\n\n// setInterval：回调耗时挤占间隔预算，名义 16ms 拿不到 60fps\nsetInterval(() => {\n  const busy = Date.now() + 10\n  while (Date.now() < busy) {}   // 每次占 10ms\n}, 16)  // 真实周期 ≈ 10ms + 排队开销，误差持续累积",
+        "codeLang": "javascript",
+        "tips": [
+          "记住数字：嵌套层级第 5 层起，小于 4ms 的延迟按 4ms 算。用它做轮询循环，速度上限是每秒 250 次。",
+          "`setInterval` 的间隔是「开始到开始」，不是「结束到开始」——回调越重，实际频率越低。"
+        ],
+        "pitfalls": [
+          "用递归 `setTimeout(fn, 0)` 做忙等或切片循环，结果是每次至少 4ms，循环一长就肉眼可见地慢。",
+          "在 `setInterval` 回调里发不等待的异步请求，网络一慢就在途请求堆积，界面被过期结果刷屏。"
+        ]
+      },
+      {
+        "title": "自调度 setTimeout 与 requestAnimationFrame：把节拍交出去",
+        "body": "`setInterval` 的两个缺陷可以用同一个办法绕开：**让下一次调度发生在这一次结束之后**。也就是在回调最后一行写 `setTimeout(tick, interval)`，而不是指望外部按拍子叫你。这样每次的真实周期是 `interval + 执行耗时`，误差不累积，也绝不会出现「上一次没跑完、下一次已经开始」的重入。代价是周期比名义值略长——但这几乎总是你想要的行为，因为你不可能在 100ms 内完成 200ms 的工作。这个写法顺手解决了清理问题：`clearTimeout` 只要清一次，没有「已经排进队列的那一拍」漏网。\n\n`requestAnimationFrame(cb)` 是另一条通道，它不是定时器，而是**在下一帧渲染流程开始之前**被调用（样式计算、布局、绘制之前），回调参数是一个高精度时间戳。它的三个特性正好补上动画场景需要的东西：与刷新率对齐，60Hz 设备 16.67ms 一次、120Hz 设备 8.33ms 一次，节拍由设备给，你不用写死 16；同一帧内多次请求会合并，一帧只执行一次；**后台标签页直接暂停调度**，切回前台再继续。定时器不会暂停，只是被降频到大约每秒一次——所以后台一会儿再切回来，你会看到它「补上一点」但节拍全乱。\n\n由此「`setInterval(fn, 16)` 想跑 60fps」是双重错误：16 与 16.67 的差每帧累积，而且它与合成器的提交时机没有任何同步关系，回调可能在帧中间任意时刻执行，写下的样式要等到下一帧甚至更晚才被画出来，肉眼看到的就是规律性抖动。动画、进度条、平滑滚动、需要逐帧读布局的动效，一律用 rAF；只有与帧无关的周期任务（轮询、超时检查、心跳）才用定时器。",
+        "code": "// 自调度：上一次结束之后才安排下一次，不重入、不累积误差\nlet timerId = null\nlet stopped = false\nfunction tick() {\n  if (stopped) return\n  doWork()                        // 耗时多久都不会和下一次重叠\n  timerId = setTimeout(tick, 100)\n}\nfunction stop() { stopped = true; clearTimeout(timerId) }\n\n// 动画：节拍与刷新率对齐，且用真实帧间隔做补偿\nlet last = null\nlet rafId = 0\nfunction frame(t) {\n  const dt = last === null ? 16.7 : t - last   // 真实帧间隔，不是假设的 16\n  last = t\n  el.style.transform = `translateX(${(dt * 0.2) % 300}px)`\n  rafId = requestAnimationFrame(frame)\n}\nrafId = requestAnimationFrame(frame)\n// 页面隐藏时 rAF 自动停止调度；setInterval 不会停，只会被降频到约 1s",
+        "codeLang": "javascript",
+        "tips": [
+          "周期性任务写成「回调末尾再排下一次」，永远比 `setInterval` 安全——它天然不重入。",
+          "rAF 的回调参数是时间戳，用它算 `dt` 就能在主线程偶尔卡顿时自动补偿，不需要写死 16。"
+        ],
+        "pitfalls": [
+          "用 `setInterval(fn, 16)` 当游戏主循环或动画驱动——抖动、掉帧、后台还在跑。",
+          "在 rAF 回调里做重计算（大数组遍历、强制同步布局），fps 照样掉，只是掉法更隐蔽。"
+        ]
+      },
+      {
+        "title": "节流与防抖不是同一个东西",
+        "body": "两者都被笼统叫作「限制调用频率」，但解决的是不同问题，用反了就是故障。\n\n**防抖 debounce** 的语义是「等安静下来再执行一次」：每来一次调用就重置计时器，只有经过 `wait` 毫秒内**没有新调用**时才真正执行。它解决的问题是「中间态全都浪费」——搜索框输入 `react`，只有最后那个完整词值得发一次请求，前面的 `r`、`re`、`rea` 全是无效负载。它保证「用最新的值执行」，代价是「用户不停手就永远不执行」，所以输入框的 `wait` 取 300~500ms，不要拉到 1s。\n\n**节流 throttle** 的语义是「固定时间窗内最多执行一次」：第一次立即执行，之后窗口内的调用被合并，窗口结束时再执行一次。它解决的问题是「事件频率高于处理能力或显示需要」——`scroll`、`mousemove`、`resize` 一秒能触发几百次，每次都重算布局会直接掉帧。它保证「节奏稳定、界面持续更新」，代价是「窗口内的事件被丢掉」。\n\n关键差别在于**丢事件会不会造成错误**。滚动进度这类计数必须累加每个位移：只看窗口边界上的那一个 `scrollTop`，中间滚过去的距离根本没被记录，进度就会少算、跳变。同理，搜索框用节流也不行——节流会以 300ms 的节奏发出一串半截词请求，最后那个词反而可能因为窗口刚过去而被延后，用户看到的是先出旧结果再闪一下。判断方法就一句：**你要的是「最新一次」还是「每个都算数」**。要最新一次 → debounce；每个都算数但可以降频 → throttle 并用差值累加。",
+        "code": "function debounce(fn, wait) {\n  let t = null\n  return (...args) => {\n    clearTimeout(t)\n    t = setTimeout(() => fn(...args), wait)   // 只保留最后一次\n  }\n}\n\nfunction throttle(fn, wait) {\n  let last = 0\n  return (...args) => {\n    const now = Date.now()\n    if (now - last >= wait) { last = now; fn(...args) }\n  }\n}\n\nconst onSearch = debounce(q => fetch(`/api/search?q=${q}`))  // 输入：只要最后一次\n\n// 滚动进度：降频但用差值累加，不丢位移\nlet passed = 0\nlet prev = 0\nwindow.addEventListener('scroll', throttle(() => {\n  passed += Math.abs(window.scrollY - prev)  // 增量累加，而非取绝对值\n  prev = window.scrollY\n  updateProgress(passed)\n}, 100), { passive: true })",
+        "codeLang": "javascript",
+        "tips": [
+          "选择口诀：只要最后一个结果 → debounce；过程必须连续、每次都要算进去 → throttle（配差值累加）。",
+          "scroll / resize 的事件监听记得加 `{ passive: true }`，否则滚动会被监听器拖慢。"
+        ],
+        "pitfalls": [
+          "滚动进度用 throttle 却不累加差值，只读窗口边界的 `scrollY`——进度少算、数字跳变。",
+          "搜索框用 throttle，用户打字过程中发出一串半截词请求，结果乱序闪回。"
+        ]
+      },
+      {
+        "title": "三个真实踩过的坑",
+        "body": "**坑一：`setInterval(fn, 16)` 想跑 60fps。** 现象是动画肉眼可见地抖、120Hz 屏上更明显、主线程一忙就卡成幻灯片。根因有三层：16 与 16.67 的差每帧累积；定时器回调与合成器提交不同步，写下的样式什么时候被画出来不确定；主线程被占用时规范只保留一个待执行任务，卡顿期间的帧**直接丢掉、不补跑**。正解是 `requestAnimationFrame`，并且用回调给的时间戳算真实帧间隔做补偿，而不是假设恒定 16ms。\n\n**坑二：组件卸载了，定时器还在跑。** `setTimeout(() => setVisible(true), 1000)` 写在组件里、id 没存，销毁时无从清理。三种表现：React 里退化成对已卸载组件的状态更新（新版本不警告，静默丢弃）；直接操作 DOM 时是 `Cannot read properties of null`——节点已被移除，或者往一个已分离的节点写入（不报错，但屏幕上永远看不到）；Vue 里更典型，`ref.value` 在卸载后变成 `null`，回调里 `someRef.value.xxx` 直接抛错。同时这个闭包一直持有组件状态，是真实的内存泄漏。纪律：**定时器 id 必须存下来**，在 `useEffect` 的 cleanup、`onUnmounted`、类的 `dispose` 里 `clearTimeout`；再在回调开头加一个 `disposed` 标志兜底。\n\n**坑三：用节流包 `onClick`，用户双击第二次没反应。** 「数量 +1」按钮套 500ms 节流，用户连点两下只加了一次，他的结论是「按钮坏了」。根因是把 `click` 当成了高频事件——一次点击对应一次用户指令，任何丢弃都是在丢指令本身。要防的是「重复提交」的话，正确做法是提交期间禁用按钮、用 `isSubmitting` 状态门控、后端做幂等，而不是按时间窗静默丢事件。确实需要合并时（收藏、点赞这类切换），要的是「最后一次点击的结果生效」，用 debounce 的尾部执行或直接记录目标状态再统一提交。判据只有一条：**这个事件丢一次会不会改变用户意图的结果**。会，就不能节流。",
+        "code": "// 坑一 ✗\nsetInterval(render, 16)                                  // 抖动 + 卡顿时漏帧\nconst loop = () => { render(); requestAnimationFrame(loop) }   // ✓\nrequestAnimationFrame(loop)\n\n// 坑二 ✗ id 没存，卸载时无从清理\nuseEffect(() => {\n  setTimeout(() => setVisible(true), 1000)\n}, [])\n// ✓ 清理 + 兜底标志\nuseEffect(() => {\n  let disposed = false\n  const id = setTimeout(() => { if (!disposed) setVisible(true) }, 1000)\n  return () => { disposed = true; clearTimeout(id) }\n}, [])\n\n// 坑三 ✗ 时间窗吞掉用户的第二次点击\nbtn.addEventListener('click', throttle(() => count++, 500))\n// ✓ 状态门控代替时间门控\nlet submitting = false\nbtn.addEventListener('click', async () => {\n  if (submitting) return\n  submitting = true\n  btn.disabled = true\n  try { await submit() } finally { submitting = false; btn.disabled = false }\n})",
+        "codeLang": "javascript",
+        "tips": [
+          "凡是「挂在组件上、会晚于组件生命周期执行」的回调，都必须有一个明确的取消路径。",
+          "判断能不能节流一个交互事件，只问：丢掉一次会不会让用户觉得「我点了但没反应」。"
+        ],
+        "pitfalls": [
+          "只清理 `setTimeout` 却忘了 `setInterval`（或反之），以及忘了清理 rAF 的 id。",
+          "用节流/防抖给用户显式操作（点击、提交、加减）兜底，把「丢事件」包装成「防抖优化」。"
         ]
       }
     ],
-    "generated": true
+    "manual": true
   },
   "D1.2.3.001": {
     "title": "ES 模块",
@@ -661,30 +802,91 @@
     ],
     "sections": [
       {
-        "title": "核心概念",
-        "body": "**ES 模块** 属于「编程语言」。\n\n学完这一节，你的能力目标是：能区分 ESM 与 CommonJS 模块\n\n这个知识点在题库里有 3 道题，覆盖 判断、单选。"
-      },
-      {
-        "title": "精讲 1：ESM 的 import 导入的是值的活…",
-        "body": "**题目**（判断）：ESM 的 import 导入的是值的活绑定，CJS require 导入的是值的拷贝。\n\n**正确答案**：正确\n\n**为什么**：活绑定：导出方更新会反映到导入方；CJS 拿到的是当时 export 对象的引用快照。"
-      },
-      {
-        "title": "精讲 2：CJS 中导出一个函数的常见写法是？",
-        "body": "**题目**（单选）：CJS 中导出一个函数的常见写法是？\n\n**正确答案**：module.exports = fn\n\n**为什么**：module.exports 整体导出；exports.xxx 挂多个；ESM 才是 export/import。"
-      },
-      {
-        "title": "精讲 3：「ES 模块」的能力目标是「能用 ?./…",
-        "body": "**题目**（判断）：「ES 模块」的能力目标是「能用 ?./?? 安全访问」。\n\n**正确答案**：错误\n\n**为什么**：该描述是「可选链与空值合并」的目标。「ES 模块」要求的是：能区分 ESM 与 CommonJS 模块。"
-      },
-      {
-        "title": "自测提示",
-        "body": "测验会从这 3 道题里抽题，题型包括：判断、单选。\n\n答对会提升掌握度，答错会把这道题安排到更近的复习时间——所以「做错」不是扣分，是让系统知道你该在什么时候再见到它。",
+        "title": "活绑定：import 拿的不是值，是指向导出方变量的引用",
+        "body": "`import { count } from './counter.mjs'` 之后，`count` 绑定的不是「导入那一刻的值」，而是一个**指向导出方变量的引用**。导出方执行 `count++`，导入方再读 `count` 就是新值。规范把这种东西叫 live binding（活绑定），本质是**同名变量共享**，而不是传值。\n\nCommonJS 没有这层绑定。`module.exports = { count, inc }` 这一行执行的时候，`count` 的当前值就被**拷贝**进导出对象了。之后模块内部 `count++` 改的是自己的局部变量，导出对象上那个属性停在那儿不动——不是延迟求值，是彻底截断。\n\n所以在 CJS 里想拿到变化，得换导出写法：把值直接挂在导出对象上（`exports.count = 0; exports.inc = () => { exports.count++ }`），这样「每次用的时候重新读属性」`m.count` 才是新的。但哪怕这样，`const { count } = require(...)` 解构出来的仍然是快照——解构赋值只做一次取值。这三种写法在实测里分别是 `1`、`0`、`0`，差别就是「活」与「死」的差别。\n\n还有一层下游差异：ESM 的导入绑定是**只读**的。`import { count }` 之后写 `count = 5` 直接 TypeError；CJS 里改解构出来的局部变量只是改自己那份副本，静默成功。前者在第一次运行就把「我不该改这个」暴露出来，后者把 bug 藏起来，等你下次排查「为什么计数不动了」才想起来。",
+        "code": "// counter.mjs（ESM）\nexport let count = 0\nexport function inc() { count++ }\n\n// live.mjs\nimport { count, inc } from './counter.mjs'\nconsole.log(count)   // 0\ninc()\nconsole.log(count)   // 1 —— 活绑定，读到导出方的当前值\ncount = 5            // TypeError: Assignment to constant variable.\n\n// counter.cjs（导出时值已被拷贝）\nlet n = 0\nfunction bump() { n++ }\nmodule.exports = { n, bump }\n\n// use.cjs\nconst m = require('./counter.cjs')\nconst { n, bump } = m\nbump()\nconsole.log(n)        // 0 —— 解构那刻定格\nconsole.log(m.n)      // 0 —— 导出对象上的值也不会变\n\n// counter2.cjs（把值挂在导出对象上，属性读才是新的）\nexports.count = 0\nexports.inc = function () { exports.count++ }\n\n// use2.cjs\nconst m2 = require('./counter2.cjs')\nconst { count } = m2\nm2.inc()\nconsole.log(m2.count) // 1 —— 读属性是新的\nconsole.log(count)    // 0 —— 但解构出来的还是快照",
+        "codeLang": "javascript",
         "tips": [
-          "核心目标：能区分 ESM 与 CommonJS 模块"
+          "判断「活还是死」只看一件事：导入方读到的是变量的当前值，还是某次取值的副本。ESM 具名导入是前者，CJS 解构赋值是后者。",
+          "想在同一处代码里随时看到最新值，就别解构——ESM 直接具名导入，CJS 保留模块对象用 `m.xxx` 访问。"
+        ],
+        "pitfalls": [
+          "以为 CJS 只要重新读属性就是活的——如果导出时是 `module.exports = { count }`，读属性同样是死的，必须写 `exports.count++` 这种挂载式。",
+          "在 ESM 里给导入的绑定赋值想「同步回去」，只会得到 TypeError；要改导出方状态必须调用导出方自己提供的函数。"
+        ]
+      },
+      {
+        "title": "为什么 import 只能写在顶层：静态依赖图换来了什么",
+        "body": "ESM 的 `import` / `export` 只能出现在模块顶层，`if` 里、函数里都不行（`import()` 动态形式除外，但它是异步的、返回 Promise）。这不是故意别扭，而是因为它换来了一个能力：**在运行任何一行代码之前，就能把完整的依赖图静态画出来**。\n\n依赖图提前可得，换来三件事。\n\n**一、tree-shaking。** 打包器静态看到 `import { a } from './x'` 只用了 `a`，就能把 `x` 里其余导出摇掉。CJS 做不到：`require` 是普通函数调用，参数可以是拼出来的字符串，`module.exports` 可以被 `Object.assign` 动态填充，打包器只能保守地整个留下——这是老 CJS 项目 bundle 体积难降的根本原因，不是工具不努力。\n\n**二、循环依赖不会卡死。** 依赖图先行意味着「建立绑定」发生在「求值」之前：循环里的两个模块先各自拿到对方的绑定，再按序求值。代价是求值前读到未初始化的绑定会 TDZ（下一节细讲），但至少加载流程不会互相等待。\n\n**三、顶层 await。** 模块本身可以是异步的，导入方自动等它完成再继续。CJS 的 `require` 是同步函数，塞不进等待——只能回调，或者导出 Promise 让每个调用方自己处理。\n\n顺带一个日常收益：导出名拼错，**加载期**就报 `does not provide an export named 'xxx'`，而不是跑到那一行才炸。错误越早，定位成本越低。",
+        "code": "// dep.mjs\nconsole.log('dep.mjs 求值了')\nexport const v = 'V'\n\n// hoist.mjs —— import 会被提升到模块顶部，先于自己的第一行执行\nconsole.log('entry 第一行')\nimport { v } from './dep.mjs'\nconsole.log('拿到 v =', v)\n// 输出顺序：dep.mjs 求值了 → entry 第一行 → 拿到 v = V\n\n// 静态结构检查发生在加载期，不是运行到那行\n// miss.mjs\nimport { notExist } from './dep.mjs'\nconsole.log('这行永远不会执行')\n// SyntaxError: The requested module './dep.mjs' does not provide an export named 'notExist'\n\n// 条件导入只能用动态形式（异步）\nconst mod = await import('./dep.mjs')   // 需要顶层 await 或 async 函数\n\n// dep-tla.mjs —— 顶层 await\nconst cfg = await Promise.resolve({ port: 3000 })\nexport const port = cfg.port\nconsole.log('TLA 完成，port =', port)",
+        "codeLang": "javascript",
+        "tips": [
+          "树上摇不掉的代码，先查它是不是被 CJS 的 `require` 拉进来的——这是 tree-shaking 失效最常见的单一原因。",
+          "`import` 语句写在文件末尾也会被提升到顶部执行，别指望靠位置控制求值顺序。"
+        ],
+        "pitfalls": [
+          "把 `import` 写进 `if (debug)` 块里，得到的是 `SyntaxError: Unexpected token '{'`，不是运行时判断——条件加载必须用 `await import()`。",
+          "以为顶层 await 只是语法糖：它会让整个模块的求值变成异步的，导入方全部延迟，且这类模块无法被 `require()`。"
+        ]
+      },
+      {
+        "title": "模块单例与路径归一化：为什么状态会凭空裂成两份",
+        "body": "同一份模块说明符只求值一次：`import './a.mjs'` 在十个文件里各写一遍，`a.mjs` 的顶层代码仍然只跑一次。这就是**模块单例**，也是所有模块级状态（缓存、连接池、全局配置、计数器）能成立的前提。\n\n但「同一个模块」的判定依据是**归一化后的 URL 字符串**，不是文件系统里的 inode。于是坑分两个方向。\n\n**错判成两份。** `./store.mjs` 和 `./sub/../store.mjs` 归一化后一致，算同一模块；但 `./store.mjs?v=1`、大小写写成 `./Store.mjs`、指向同一文件的不同符号链接路径，都会被当成**另一个模块**——顶层代码重跑，模块级状态另起一份。大小写这一条尤其反直觉：Windows/macOS 文件系统不区分大小写，`./Store.mjs` 照样能读到 `store.mjs`，于是本地**不报错却分裂**（实测 `a.hits` 为 `1`、`b.hits` 为 `0`、两者不是同一对象）；而在区分大小写的文件系统（Linux）上，同一行 import 会因为找不到 `Store.mjs` 直接 `ERR_MODULE_NOT_FOUND`——同一行代码两边表现完全不同，排查时极易误判成「环境问题」。\n\n**混用加载器。** 同一份逻辑既有 ESM 入口又有 CJS 入口（dual package，或项目里一边 `import` 一边 `createRequire`），Node 的 ESM loader 和 CJS loader 各有一张模块表。这里要分清两件事：一个 `.cjs` 文件**被 `import`** 时，ESM 侧会把它交给 CJS loader 处理，两边拿到的是同一个对象（实测 `sharedEsm === sharedCjs` 为 `true`）；但如果包的 `exports` 字段给 `import` 和 `require` 指了**不同的文件**（`index.mjs` / `index.cjs`），那就是两个真实的模块实例，单例状态裂成两份，登录态、i18n 语言、内存缓存全部分叉——实测两个入口的计数各自独立递增。",
+        "code": "// sub/store.mjs\nexport let state = { hits: 0 }\nexport function bump() { state.hits++ }\n\n// main.mjs\nimport { state as s1, bump } from './sub/store.mjs'\nimport { state as s2 } from './sub/../sub/store.mjs'\nimport { state as s3 } from './sub/store.mjs?v=1'\nconsole.log(s1 === s2)              // true —— 归一化后是同一个模块\nbump()\nconsole.log(s1.hits, s2.hits, s3.hits)   // 1 1 0 —— 带 query 的被当成另一个模块\n\n// 双入口（dual package）导致状态分叉\n// state.mjs\nexport const id = Math.random()\nexport function bump() { globalThis.__esmCount = (globalThis.__esmCount || 0) + 1 }\n\n// state.cjs\nlet n = 0\nmodule.exports = { id: Math.random(), bump() { n++ }, get n() { return n } }\n\n// consumer.mjs\nimport { bump } from './state.mjs'\nimport { createRequire } from 'node:module'\nconst require = createRequire(import.meta.url)\nconst cjs = require('./state.cjs')\nbump(); bump(); cjs.bump(); cjs.bump(); cjs.bump()\nconsole.log(globalThis.__esmCount, cjs.n)   // 2 3 —— 两套独立状态\n\n// 但同一个 .cjs 文件，ESM import 与 createRequire 拿到的是同一个对象\n// console.log(sharedEsm === sharedCjs)   // true",
+        "codeLang": "javascript",
+        "tips": [
+          "模块级单例（单例类、内存缓存、事件总线）必须假设「同一逻辑模块可能被加载多次」，关键状态尽量落到外部（globalThis、数据库、显式注入）。",
+          "同一个仓库里统一用一种模块系统，是避免单例裂成两份最省事的办法。"
+        ],
+        "pitfalls": [
+          "给静态资源加 `?v=时间戳` 破缓存，同时用它 import 一个模块——每次都是新实例，状态永不共享。",
+          "包同时发了 ESM/CJS 双入口又依赖模块级单例，测试跑 ESM 一切正常，线上 CJS 宿主里到处是「两份状态不互通」。"
+        ]
+      },
+      {
+        "title": "CJS 与 ESM 互操作的真实规则",
+        "body": "**ESM 导入 CJS：`default` 是确定的，具名导出是启发式猜的。** `import pkg from './x.cjs'` 拿到的就是整个 `module.exports`。具名导入则靠 Node 内置的 `cjs-module-lexer` 对 CJS 源码做**静态词法分析**，只认 `exports.foo = ...`、`module.exports = { foo }` 这类能被静态看出来的形状。看出来了，`import { foo }` 可用；看不出来，加载期直接抛 `SyntaxError: Named export 'foo' not found`。\n\n**CJS require ESM：规则变过，必须按运行时版本区分。** Node 20 及更早一律 `ERR_REQUIRE_ESM`，没有例外。Node 22.12 起默认放开：`require()` 一个 ESM 模块可以成功，返回的是命名空间对象，带 `default` 和具名导出——实测 Node v24.14.0 拿到 `{ __esModule: true, a: 1, default: 2 }`。两个例外要记住：模块含**顶层 await** 时抛 `ERR_REQUIRE_ASYNC_MODULE`（因为 `require` 同步返回不了异步结果）；旧运行时仍然 `ERR_REQUIRE_ESM`。\n\n这条规则对写库的人是硬约束：你的包要同时被 `require` 和 `import` 用，就得提供双入口（此时又踩上一节的单例分裂），或者用打包器出一份 CJS 产物。只发 ESM 是可行但不兼容老宿主的路线——很多 CLI 工具、jest 老配置、Electron 主进程就卡在这里。",
+        "code": "// x.cjs\nfunction helper() { return 'helper' }\nmodule.exports = { helper, version: '1.0' }\n\n// use-esm.mjs —— 具名导入能成立，因为 exports.helper 形状可被静态识别\nimport pkg, { helper } from './x.cjs'\nconsole.log(typeof helper)   // 'function'\nconsole.log(pkg.version)     // '1.0'\n\n// e1.mjs\nexport const a = 1\nexport default 2\n\n// req.cjs（Node 22.12+ / 24）\nconst m = require('./e1.mjs')\nconsole.log(m)   // [Module: null prototype] { __esModule: true, a: 1, default: 2 }\n\n// 老运行时（Node 20 及更早），或显式关闭新行为：\n// node --no-experimental-require-module req.cjs\n// Error [ERR_REQUIRE_ESM]: require() of ES Module not supported\n\n// e2.mjs（含顶层 await）\nawait new Promise((r) => setTimeout(r, 1))\nexport const a = 1\n\nrequire('./e2.mjs')   // Error [ERR_REQUIRE_ASYNC_MODULE]",
+        "codeLang": "javascript",
+        "tips": [
+          "写库时先决定发行形态：只发 ESM（要求宿主 Node 12+ 且不混用 require），还是双入口（要处理单例问题）。这是架构决策，不是打包细节。",
+          "拿到一个 CJS 包不确定能否具名导入，先用 `import pkg from 'pkg'` 再 `pkg.xxx`——这条路径永远可用。"
+        ],
+        "pitfalls": [
+          "在 Node 20 上写 `require('某个纯 ESM 的包')`，报 `ERR_REQUIRE_ESM`，升级 Node 后又「自己好了」——代码没变，运行时变了。",
+          "以为 `require(ESM)` 返回的对象能改：`m.a = 9` 在严格模式下抛 TypeError，在非严格模式下静默无效、`m.a` 仍是原值——命名空间对象是只读的。"
+        ]
+      },
+      {
+        "title": "踩坑一：从 CJS 包 import 具名导出，有时拿得到有时 undefined",
+        "body": "这个坑的典型症状是：**同一行 `import { xxx } from 'pkg'`，换个环境或升个小版本就从可用变成 `undefined` / 变成立即报错**。根因就是上一节说的静态词法分析——它匹配的是**源码里的形状**，不是运行时的实际属性表。两边不重合时，有两种相反的失败。\n\n**静态看得到、运行时没有 → 静默 `undefined`。** 最阴的一种。比如依赖包里写着 `if (cond) exports.lazyThing = fn`，词法分析扫到了 `exports.lazyThing` 这个形状，于是 ESM 侧认为具名导出存在；但运行时 `cond` 为假，那个属性从来没被挂上——导入方拿到 `undefined`，**不报错**，直到调用时才发现「lazyThing is not a function」。实测确认：`lazyThing` 是 `undefined`，同文件里无条件挂载的 `realThing` 是 `function`。\n\n**静态看不到、运行时其实有 → 加载期报错。** `Object.assign(module.exports, api)`、`module.exports = new Proxy({...})`、循环里 `exports[k] = v`、`module.exports = helper` 后 `helper.version = ...`——这些形状词法分析识别不出具名导出，`import { helper }` 直接 `SyntaxError: Named export 'helper' not found`，但 `import helper from` 却是能用的。\n\n这就是「有时能有时不能」的全貌：**同一行代码的正确性取决于别人的源码怎么写**。稳态写法只有一个——拿不准就 `import pkg from 'pkg'`，然后用 `pkg.helper`，语义与 `require` 完全一致，不受启发式影响。",
+        "code": "// cond.cjs —— 条件挂载：静态看得到形状，运行时没执行到\nif (process.env.NEVER_SET) {\n  exports.lazyThing = () => 'lazy'\n}\nexports.realThing = () => 'real'\n\n// use-cond.mjs\nimport { lazyThing, realThing } from './cond.cjs'\nconsole.log(typeof lazyThing)   // undefined —— 加载没报错，用的时候才炸\nconsole.log(typeof realThing)   // function\n\n// legB.cjs —— 整体替换，没有可识别的具名形状\nfunction helper() { return 'helper' }\nmodule.exports = helper\n\n// use-legs.mjs\nimport helper from './legB.cjs'        // 可以，default 永远存在\nimport { helper } from './legB.cjs'    // SyntaxError: Named export 'helper' not found\n\n// 稳态写法：走 default，自己解构\nimport pkg from './legB.cjs'\nconst { something } = pkg\n\n// 排查手段：直接看模块命名空间有哪些键\nconst ns = await import('./cond.cjs')\nconsole.log(Object.keys(ns))   // [ 'default', 'lazyThing', 'module.exports', 'realThing' ]",
+        "codeLang": "javascript",
+        "tips": [
+          "看到具名导出是 undefined，先 `await import()` 打印 `Object.keys(ns)`——形状有没有被识别、运行时有没有值，一眼看清。",
+          "自己的包想被稳定具名导入，就老老实实写 `exports.foo = ...` 或 `module.exports = { foo }`，别用动态挂载。"
+        ],
+        "pitfalls": [
+          "依赖包内部条件性挂载属性，ESM 侧导入得到 undefined 却不报错，直到某条业务路径走到才崩——把 `undefined` 校验前推到模块加载处能早发现。",
+          "把 `module.exports = class Foo {}` 当成能具名导入 `Foo`——不能，词法分析只认显式属性挂载。"
+        ]
+      },
+      {
+        "title": "踩坑二：循环依赖下 ESM 报 TDZ，CJS 给半成品",
+        "body": "同一段循环依赖，两种模块系统的失败方式**正好相反**，这个反差是理解它们差异的最好入口。\n\n**ESM：绑定有，值没有，一读就抛。** 流程是「先实例化建立所有绑定，再按拓扑求值」。`a.mjs` 导入 `b.mjs`，`b.mjs` 又导入 `a.mjs`——两边都先拿到对方的绑定。然后开始求值，`b.mjs` 执行到读 `a` 里的 `const a = 'A'`，那个 `const` 还没跑，于是 `ReferenceError: Cannot access 'a' before initialization`。快照是「引用存在、值在 TDZ 里」。\n\n一个例外必须记住：**`function` 声明会被提升**，循环里访问函数是安全的（实测 `typeof fromB === 'function'` 能拿到）。所以「循环依赖里只交换函数」的老写法在 ESM 下仍然成立，一旦换成 `const` 或 `class` 就炸。\n\n**CJS：值可能有，但是半成品，读不抛、稍后 undefined。** `require` 是同步执行、边执行边往 `module.exports` 上挂。`ca.cjs` 执行到一半 `require('./cb.cjs')`，`cb.cjs` 回头 `require('./ca.cjs')` 拿到的是 **ca 此刻已经挂上的那部分**——如果 `exports.a = 'A'` 还没执行，拿到的就是 `undefined`。实测输出：`cb.cjs` 里 `a` 是 `undefined`，`ca.cjs` 里 `b` 是 `'B'`（b 挂得早）。Node 还会打一条 `Warning: Accessing non-existent property 'a' of module exports inside circular dependency`，但**不中断执行**。\n\n所以：ESM 吵闹（加载就崩，立刻知道），CJS 沉默（拿到 undefined 继续跑，bug 下游才爆）。这也是 CJS 项目里循环依赖能潜伏很久的原因。",
+        "code": "// a.mjs\nimport { b } from './b.mjs'\nexport const a = 'A'\nconsole.log('a.mjs 中 b =', b)\n\n// b.mjs\nimport { a } from './a.mjs'\nexport const b = 'B'\nconsole.log('b.mjs 中 a =', a)\n// 运行 a.mjs → ReferenceError: Cannot access 'a' before initialization\n\n// 换函数声明就安全（会被提升）\n// fa.mjs\nimport { fromB } from './fb.mjs'\nexport function fromA() { return 'A' }\nconsole.log(typeof fromB)   // 'function'\n\n// fb.mjs\nimport { fromA } from './fa.mjs'\nexport function fromB() { return fromA() + 'B' }\n\n// ca.cjs\nconst { b } = require('./cb.cjs')\nexports.a = 'A'\nconsole.log('ca.cjs 中 b =', b)   // 'B'\n\n// cb.cjs\nconst { a } = require('./ca.cjs')\nconsole.log('cb.cjs 中 a =', a)   // undefined —— 半成品 exports\n// (node:xxxx) Warning: Accessing non-existent property 'a' ... inside circular dependency\nexports.b = 'B'",
+        "codeLang": "javascript",
+        "tips": [
+          "循环依赖里跨模块共享的东西优先用函数声明，别用 `const` 存值——这是让 ESM 循环能跑起来的最小改动。",
+          "看到 CJS 下某模块字段神秘为 undefined，先 `node --trace-warnings` 看有没有循环依赖告警。"
+        ],
+        "pitfalls": [
+          "把循环里的 `export const cfg = load()` 改成 `export function getCfg()`，问题看似消失——只是把易爆点从加载期推迟到了第一次调用。",
+          "在 `exports.xxx = ...` 之前就 `require` 依赖方，导出半成品对象；对方解构后再也不会更新（叠加第一节的值拷贝问题）。"
         ]
       }
     ],
-    "generated": true
+    "manual": true
   },
   "D1.2.3.002": {
     "title": "解构与展开",
@@ -695,32 +897,119 @@
     ],
     "sections": [
       {
-        "title": "核心概念",
-        "body": "**解构与展开** 属于「编程语言」。\n\n学完这一节，你的能力目标是：能读懂对象/数组解构与默认值\n\n这个知识点在题库里有 3 道题，覆盖 代码输出、判断、单选。"
-      },
-      {
-        "title": "精讲 1：const {a = 1} = {}; …",
-        "body": "**题目**（代码输出）：const {a = 1} = {}; console.log(a) 的输出是？\n\n**正确答案**：1\n\n**为什么**：解构默认值只在属性为 undefined 时生效。",
-        "code": "1",
-        "codeLang": ""
-      },
-      {
-        "title": "精讲 2：展开运算符 [...arr] 会把 ar…",
-        "body": "**题目**（判断）：展开运算符 [...arr] 会把 arr 深拷贝一份。\n\n**正确答案**：错误\n\n**为什么**：展开是浅拷贝：嵌套对象仍是引用。深拷贝用 structuredClone 或库。"
-      },
-      {
-        "title": "精讲 3：以下哪项是「解构与展开」的能力目标？",
-        "body": "**题目**（单选）：以下哪项是「解构与展开」的能力目标？\n\n**正确答案**：B\n\n**为什么**：「解构与展开」的能力目标：「能读懂对象/数组解构与默认值」。其余选项分别对应「ES 模块」「可选链与空值合并」「迭代与生成器」的目标。"
-      },
-      {
-        "title": "自测提示",
-        "body": "测验会从这 3 道题里抽题，题型包括：代码输出、判断、单选。\n\n答对会提升掌握度，答错会把这道题安排到更近的复习时间——所以「做错」不是扣分，是让系统知道你该在什么时候再见到它。",
+        "title": "默认值的判据是「值是 undefined」，不是「值假」",
+        "body": "解构默认值、函数默认参数、嵌套解构里那个 `= {}`，三者用的是同一条判据：**取到的值严格等于 `undefined` 才用默认值**。规范里的算法是 `GetV` 之后比较 `=== undefined`，跟真假毫无关系。\n\n所以 `{ a = 'A' } = { a: null }` 拿到的是 `null`，`{ c = 'C' } = { c: '' }` 拿到的是 `''`，`{ b = 'B' } = { b: 0 }` 拿到的是 `0`。这三种情况都「有值」，只是值不好用。\n\n这条规则和 `||` 的语义正好错开，这是所有混淆的源头：`x || '默认'` 在 `0`、`''`、`false`、`null`、`undefined` 上都触发，而解构默认值只在最后一种上触发。日常写业务代码时想要的大多是「`null` 和 `undefined` 都兜住、但 `0` 和 `''` 要保留」，那用 `??`，它只拦 `null` 和 `undefined`。\n\n两个容易被忽略的细节。第一，默认值表达式是**惰性求值**的：只有真正需要时才算，所以 `= heavyCall()` 不会白跑。第二，请求 JSON 的地方 `null` 和属性缺失是两种不同状态——后端明确想表达「这个字段没有值」时给 `null`，字段压根不存在时才是 `undefined`（在 JS 里看，解构出来是 `undefined`）。这两者对你的默认值写法意味着完全相反的结果，而接口文档常常只写「可空」，不区分。",
+        "code": "// 默认值的判据是 `=== undefined`，不是「假」\nconst { a = 'A' } = { a: undefined }   // 'A'  —— 属性在，值是 undefined\nconst { b = 'B' } = { b: null }        // null —— 有值，不触发默认值\nconst { c = 'C' } = { c: '' }          // ''   —— 假值也不算缺\nconst { d = 'D' } = {}                 // 'D'  —— 属性不存在\nconsole.log(a, b, c, d)                // A null  D\n\n// 默认值表达式惰性求值：不需要就不算\nlet n = 0\nconst fallback = () => { n++; return 'fallback' }\nconst { x = fallback() } = { x: 0 }\nconsole.log(n, x)                      // 0 0\nconst { y = fallback() } = {}\nconsole.log(n, y)                      // 1 fallback\n\n// 嵌套解构：中间那一层自己也得有默认值，否则照样崩\nconst { deep: { v = 'v' } = {} } = {}\nconsole.log(v)                         // v\ntry {\n  const { deep2: { w } } = {}          // 少了 = {}\n} catch (e) {\n  console.log(e.message)               // Cannot read properties of undefined (reading 'w')\n}\n\n// 函数默认参数同一套规则\nconst f = (s = '默认') => s\nconsole.log(f(null), '|', f(undefined), '|', f())   // null | 默认 | 默认\n\n// || 和 ?? 的分界，决定你该用哪个兜底\nconst or = (v) => v || '兜底'\nconst nc = (v) => v ?? '兜底'\nconsole.log(or(0), or(''), or(null))   // 兜底 兜底 兜底\nconsole.log(nc(0), nc(''), nc(null))   // 0  ''  兜底\n",
+        "codeLang": "javascript",
         "tips": [
-          "核心目标：能读懂对象/数组解构与默认值"
+          "记成一句话：**`undefined` 才算缺**。`null` 是「明确告诉我这里是空的」，所以默认值故意不拦它。",
+          "兜 `null`/`undefined` 用 `??`，别用 `||`——后者会把 `0` 和 `''` 一起吃掉，这是列表长度、折扣率、空输入框被填成默认值的经典原因。"
+        ],
+        "pitfalls": [
+          "写 `const { name = '匿名' } = res.data` 就以为兜住了空名字——接口返回 `name: null` 时你拿到的是 `null`，后面 `name.length` 立刻 `TypeError`。",
+          "嵌套解构只给最内层写默认值：`const { user: { name = '匿名' } } = {}` 直接崩在中间层，正确写法是 `const { user: { name = '匿名' } = {} } = {}`。"
+        ]
+      },
+      {
+        "title": "解构是按模式取值，一个字节都没复制",
+        "body": "解构做的事只有两件：按模式去源对象上取属性，把取到的**引用**绑到新名字上。全程没有创建新对象、没有复制属性、没有递归。所以 `const { profile } = source` 之后，`profile` 和 `source.profile` 是**同一个对象**——改任何一个，另一个都看得见。\n\n这一点值得单独强调，因为语法长得像「从里面拿出来一份」，中文「解构」这个词也容易让人以为是拆开复制。它不是。它是给一个已存在的值起个别名，同时明确写出「我只关心这几个属性」。\n\n正因为它只是取值，解构才被用作**接口声明**：`function render({ title, items = [] })` 一眼说明这个函数需要什么、哪些有默认值，比读函数体找 `opts.title` 快得多。同样的原因，它也常被当作「安全访问」来用，但注意——它只在**值本身不是 null/undefined** 时安全。`const { a } = null` 会抛 `TypeError`，解构不会替你挡空。\n\n数组解构容易踩的另一个点：它走的是**迭代器协议**，不是下标。`const [first] = someIterable` 实际是调 `Symbol.iterator` 然后连续 `next()`，所以它能吃 `Set`、生成器、`arguments`，但吃不了 `{ 0: 'a', length: 1 }` 这种只有下标没有迭代器的类数组；反过来，`const [x] = { 0: 'a', length: 1 }` 直接报 not iterable。还有一个副作用：解构会消耗迭代器，对一个已被部分消费的生成器再解构，拿到的是剩下的部分。",
+        "code": "const source = { profile: { city: '厦门' }, tags: ['js'] }\nconst { profile, tags } = source\n\nprofile.city = '上海'        // 改的不是副本\nconsole.log(source.profile.city)          // 上海\ntags.push('ts')\nconsole.log(source.tags)                  // [ 'js', 'ts' ]\nconsole.log(profile === source.profile)   // true —— 同一个对象\n\n// 解构 = 给已有值起名字，同时声明我需要哪些字段\nconst render = ({ title, items = [] }) => `${title}(${items.length})`\nconsole.log(render({ title: '列表' }))     // 列表(0)\n\n// 解构挡不住 null\nconst res = { data: null }\nconst { data } = res\nconsole.log(data)                          // null\n// const { a } = null                      // TypeError: Cannot destructure property 'a' of 'null'\n\n// 数组解构走迭代器，不走下标\nconst [first] = new Set(['x', 'y'])\nconsole.log(first)                         // x\nfunction* gen() { yield 1; yield 2 }\nconst [head, ...tail] = gen()\nconsole.log(head, tail)                    // 1 [ 2 ]\nconst arrayLikeObj = { 0: 'a', length: 1 }\ntry {\n  const [o] = arrayLikeObj\n} catch (e) {\n  console.log(e.message)                   // arrayLikeObj is not iterable\n}\n\n// 剩余解构同样是浅的：剩下的属性搬引用\nconst { profile: p2, ...rest } = source\nconsole.log(rest)                          // { tags: [ 'js', 'ts' ] }\nconsole.log(rest.tags === source.tags)     // true\n",
+        "codeLang": "javascript",
+        "tips": [
+          "把解构看成 `const x = obj.x` 的语法糖，一行能写多个。改成这种读法，所有「为什么改了它还变」的困惑都消失。",
+          "按位置取东西优先用数组解构/迭代，按名字取东西用对象解构——对象解构的顺序无所谓，数组解构的顺序就是语义。"
+        ],
+        "pitfalls": [
+          "以为 `const { list } = data` 之后操作 `list` 不会影响 `data`——它就是 `data.list` 的别名，`list.push()` 改的是同一个数组。",
+          "把类数组对象（`querySelectorAll` 的老式伪数组、`{0:..,length:..}`）直接数组解构，报 not iterable；先 `Array.from` 或 `[...x]` 转换。"
+        ]
+      },
+      {
+        "title": "展开搬的是「自有 + 可枚举」，其余一律不搬",
+        "body": "`{ ...src }` 的规范行为叫 CopyDataProperties，它做的事是：枚举 `src` 的**自有**属性键（字符串键 + Symbol 键），凡是 `enumerable: true` 的，读其值，写到新对象上。就这一条，决定了四类东西会丢。\n\n**原型链上的属性不搬。**新对象的原型是 `Object.prototype`，不是 `src` 的原型。这点和 `Object.assign({}, src)` 一致，也是 class 实例被拍平的原因。\n\n**`enumerable: false` 的属性不搬。**用 `Object.defineProperty` 定义的默认不可枚举，`toString`、`valueOf` 这类内置方法都在原型上、不可枚举，所以也指望不上。\n\n**访问器描述符变成数据属性。**getter 会被**求值一次**，结果存成普通可写属性。原来那个惰性计算、每次访问都重新算的行为没有了；如果 getter 有副作用，展开的那一刻就执行了一次，很多人在这里莫名其妙多发了一次请求。\n\n**Symbol 键会搬，但 JSON 看不见它。**`{...obj}` 保留了 Symbol 键，可一过 `JSON.stringify` / `JSON.parse` 就丢干净。如果 Symbol 是给某个库用的私有通道，经过网络或 `localStorage` 一圈回来就断了。\n\n另外两条细节：`{ ...null }` 和 `{ ...undefined }` 是合法的，结果就是 `{}`，这让「配置可能没传」的写法不用额外判空；而属性顺序按规范是整数键升序在前、其余按插入顺序，所以展开后的键序看着和源对象不一样，不要依赖它做展示排序。",
+        "code": "const sym = Symbol('id')\nconst base = { inherited: '原型链上的' }\nconst src = Object.create(base)\nsrc.own = '自有'\nsrc[sym] = 'symbol 键'\nObject.defineProperty(src, 'hidden', { value: '不可枚举', enumerable: false })\nObject.defineProperty(src, 'lazy', {\n  get() { console.log('  getter 被执行了'); return 'getter 算出来的' },\n  enumerable: true,\n})\n\nconst copy = { ...src }\nconsole.log(Object.keys(copy))                       // [ 'own', 'lazy' ]\nconsole.log(copy.inherited, copy.hidden)             // undefined undefined\nconsole.log(copy[sym])                               // symbol 键\nconsole.log(Object.getOwnPropertyDescriptor(copy, 'lazy'))\n// { value: 'getter 算出来的', writable: true, enumerable: true, configurable: true }\n\n// Symbol 键过了 JSON 就没了\nconsole.log(JSON.parse(JSON.stringify(src))[sym])    // undefined\n\n// null / undefined 展开是空操作，不报错\nconsole.log({ ...null, ...undefined })               // {}\n\n// 键序：整数键升序在前\nconsole.log(Object.keys({ ...{ 2: 'two', b: 'b', 1: 'one' } }))   // [ '1', '2', 'b' ]\n",
+        "codeLang": "javascript",
+        "tips": [
+          "判断一个复制写法会不会丢东西，只问一句：**这个属性是不是自有的、可枚举的、值还是原样存的**。三个都满足才安全。",
+          "展开会触发 getter。展开的对象里有惰性或带副作用的 getter 时，你在那一刻付出了计算代价。"
+        ],
+        "pitfalls": [
+          "以为 `{...obj}` 会连原型一起带走——`Object.create(proto)` 造的对象展开后变成裸对象，原型上的方法全部消失。",
+          "把 Symbol 键当「隐藏字段」用 `{...obj}` 做备份，做完塞进 `localStorage`，读回来时字段已经不存在了，而且没有任何报错。"
+        ]
+      },
+      {
+        "title": "数组三条拷贝路径：展开、Array.from、slice 用的是三套协议",
+        "body": "这三个写法在「普通满数组」上结果一样，所以大家以为可以互换。它们在边界情况下的行为完全不同，因为底层协议不同。\n\n`[...arr]` 走**迭代器**。它要求参数可迭代，会把每个 `next()` 的 `value` 依次塞进新数组。对稀疏数组而言，迭代器的 `next()` 对空洞也会返回 `{ value: undefined }`，于是**空洞被实体化成 undefined**。`length` 保持不变。\n\n`Array.from(arr)` 走的是**双通道**：先看有没有 `Symbol.iterator`，有就走迭代器；没有就看有没有 `length`，有就按下标读 `0..length-1`。所以它既能吃 Set、生成器、字符串，也能吃 `arguments`、NodeList、`{0:'a',length:1}` 这类只有长度的类数组——后者 `[...x]` 直接抛 not iterable。它还有第二个参数当 map 函数，能省一层 `.map()`。\n\n`arr.slice()` 走**下标**，且规范要求它**保留空洞**：`1 in arr.slice()` 仍然是 `false`。这是三者唯一能保住「洞」的写法。而 `Array.prototype.slice.call(arrayLike)` 之所以是老代码转换类数组的标准写法，也正因为它按下标 + length 干活。\n\n选哪条很简单：**要保留稀疏语义用 `slice()`，要转换任何「数组状的或者能遍历的」用 `Array.from`，只是想让东西变成数组且确定可迭代用 `[...]`。**还有一条实战差异：给函数传参的 `fn(...arr)` 是位置展开，参数个数多到十几万时直接 `Maximum call stack size exceeded`；同样的大数组用 `reduce` 或循环求最大最小值才不会炸。",
+        "code": "const sparse = [1, , 3]\nconsole.log(sparse.length, 1 in sparse)   // 3 false\n\nconst a = [...sparse]\nconst b = Array.from(sparse)\nconst c = sparse.slice()\nconsole.log(a.length, 1 in a)             // 3 true  —— 洞被填成 undefined\nconsole.log(b.length, 1 in b)             // 3 true\nconsole.log(c.length, 1 in c)             // 3 false —— 只有 slice 保留洞\n\n// 类数组：Array.from 能，展开不能\nconst arrayLike = { 0: 'a', 1: 'b', length: 2 }\nconsole.log(Array.from(arrayLike))        // [ 'a', 'b' ]\ntry { console.log([...arrayLike]) } catch (e) {\n  console.log(e.message)                  // arrayLike is not iterable\n}\n\n// 可迭代但不是数组，展开照样行\nconsole.log([...new Set([1, 1, 2])])      // [ 1, 2 ]\nfunction* gen() { yield 1; yield 2 }\nconsole.log([...gen()])                   // [ 1, 2 ]\nconsole.log([...'abc'])                   // [ 'a', 'b', 'c' ]\nconsole.log(Array.from([1, 2], (x) => x * 2))  // [ 2, 4 ]\n\n// 浅拷贝：元素还是同一个对象\nconst list = [{ n: 1 }]\nconst shallow = [...list]\nshallow[0].n = 2\nconsole.log(list[0].n)                    // 2\n\n// 实参展开有参数上限\nconst big = new Array(200000).fill(0)\ntry { Math.max(...big) } catch (e) {\n  console.log(e.constructor.name)         // RangeError\n}\nconsole.log(Math.max(...[]))              // -Infinity —— 空数组也合法\n\n// 大数组求极值改用 reduce，不会爆栈\nconsole.log(big.reduce((m, v) => Math.max(m, v), -Infinity))   // 0\n",
+        "codeLang": "javascript",
+        "tips": [
+          "老代码里 `Array.prototype.slice.call(x)`、`[].slice.call(x)` 都是「按 length 扫下标」，等价于今天的 `Array.from`（但不支持可迭代对象）。",
+          "`[...x]` 和 `Array.from(x)` 在「x 是普通满数组」时性能与结果都没差别，纠结性能没意义；差别全在稀疏、类数组、可迭代这三类边界上。"
+        ],
+        "pitfalls": [
+          "用 `[...arr]` 处理可能稀疏的数组（比如 `new Array(n)` 或 `delete arr[i]` 之后），空洞全变 `undefined`，`map`/`forEach` 的行为随之改变。",
+          "`Math.max(...hugeArray)` 在数组大时抛 `RangeError: Maximum call stack size exceeded`，不是「算得慢」，是直接崩；大数组用 `reduce`。"
+        ]
+      },
+      {
+        "title": "实参、合并、透传：谁在后面谁赢",
+        "body": "展开在三个不同位置出现，语义各不一样，但覆盖规则是同一条：**从左到右依次应用，后出现的覆盖先出现的**。\n\n**对象合并**里这条规则就是全部语义。`{ ...base, ...user }` 让用户设置赢，`{ ...user, ...base }` 让默认值赢——后者是真实事故：用户改了主题，刷新后又变回去，排查半天发现展开顺序写反了，代码看起来完全正常。\n\n关键细节：覆盖看的是**属性是否存在**，不看值真假。`{ theme: 'dark', ...{ theme: undefined } }` 的结果里 `'theme' in obj` 为 `true`，`theme` 是 `undefined`。所以「传 `undefined` 表示用默认值」在展开合并里**不成立**，属性被删掉了才算缺。要兜就得在合并之后用 `??`，或者传之前剔除值为 `undefined` 的键。\n\n**实参展开**是位置展开，不是属性展开：`f(...args)` 把 `args` 的元素按顺序铺成实参。`f(...[])` 不传任何参数，`f(...[undefined])` 传了一个 `undefined` 实参——`arguments.length` 分别是 0 和 1，回调里靠参数个数做分支的代码会因此走不同路径。`f(...undefined)` 直接抛 not iterable，不是「当作没传」。\n\n**属性透传**是 React 时代最常见的用法，也是最容易在顺序上栽跟头的：`{ className: 'mine', ...props }` 里 `props.className` 会盖掉你写的，必须写 `{ ...props, className: 'mine' }` 自己的才赢。想「拣选式透传」，用解构 + 剩余把不要的挑出去，`rest` 同样只含自有可枚举属性。",
+        "code": "const base = { theme: 'light', size: 'md' }\nconst user = { theme: 'dark' }\nconsole.log({ ...base, ...user })      // { theme: 'dark', size: 'md' }\nconsole.log({ ...user, ...base })      // { theme: 'light', size: 'md' }\n\n// 属性存在就覆盖：显式 undefined 也盖，而且属性还在\nconst m = { theme: 'dark', ...{ theme: undefined } }\nconsole.log('theme' in m, m.theme)     // true undefined\nconsole.log(m.theme ?? 'light')        // light\n\n// 实参展开是位置展开\nfunction argc() { return arguments.length }\nconsole.log(argc(...[]), argc(...[undefined]))   // 0 1\ntry { argc(...undefined) } catch (e) {\n  console.log(e.message)               // undefined is not iterable (cannot read property undefined)\n}\n\n// 透传：谁写在展开后面谁生效\nconst props = { className: 'from-props' }\nconsole.log({ className: 'mine', ...props })   // { className: 'from-props' }\nconsole.log({ ...props, className: 'mine' })   // { className: 'mine' }\n\n// 拣选式透传：解构剔掉不要的，剩下的照传\nconst { theme, ...rest } = { ...base, ...user, extra: 1 }\nconsole.log(theme, rest)               // dark { size: 'md', extra: 1 }\n",
+        "codeLang": "javascript",
+        "tips": [
+          "写合并时按「越不重要越靠前」的顺序排：库默认值 → 主题默认值 → 配置文件 → 环境变量 → 命令行参数，最后那个赢。",
+          "透传前先问一句：这个属性是我要强制的，还是允许调用方覆盖？强制就写在自己属性里、放在展开之后。"
+        ],
+        "pitfalls": [
+          "`{ ...user, ...defaults }` 顺序写反导致用户配置永远不生效，且不报错、不警告，只能靠肉眼比对展开顺序。",
+          "以为传 `undefined` 会「回退到默认值」——展开合并里属性会被覆盖成 `undefined`，默认值早就被绕过去了。"
+        ]
+      },
+      {
+        "title": "踩坑一：null 从默认值底下溜过去，崩在下游",
+        "body": "这是把默认值当校验用的典型翻车。代码看起来是防守姿态：名字缺失就显示「匿名」。可接口明确返回 `{ name: null }` 时，默认值连眼皮都没抬，`name` 原封不动是 `null`，然后错误发生在**完全另一处**的 `.length`、`.trim()`、`.toUpperCase()` 上。\n\n为什么难查：报错栈指向最后那个 `.length`，不指向定义默认值的解构语句。中间可能跨了好几个文件，甚至跨了一个渲染周期——服务端渲染出来是 `null`，你在组件里看到的是「渲染时抛异常」，于是往渲染逻辑里找，方向从一开始就错了。\n\n`typeof` 在这里也帮不上忙：`typeof null === 'object'`，任何 `typeof x === 'object'` 的判空都会放过它。\n\n正确的做法是把「默认值」和「归一化」当成两件事。默认值只处理「没传」，归一化处理「传了个不能用的」。两条都写上：`const { name } = res.data; const safe = name ?? '匿名'`。更省事的是在**数据进入系统的边界**统一归一化一次——接口层把 `null` 转成 `undefined` 或空串，之后全链路都不必再写 `??`。\n\n如果确实想保留解构默认值，可以把它当语法糖用，但必须紧跟一个 `??` 兜底；不要指望解构本身完成「空值防御」，它只做赋值。",
+        "code": "// 后端就是这么返回的：字段在，值是 null\nconst fetchUser = () => ({ name: null, nickname: 'ada' })\n\nconst { name = '匿名' } = fetchUser()\nconsole.log(name, typeof name)          // null object —— 默认值没救到\ntry {\n  console.log(name.length)\n} catch (e) {\n  console.log(e.constructor.name, '/', e.message)\n  // TypeError / Cannot read properties of null (reading 'length')\n}\n\n// 修法 1：解构之后立刻归一化\nconst { name: raw } = fetchUser()\nconst safeName = raw ?? '匿名'\nconsole.log(safeName, safeName.length)             // 匿名 2\n\n// 修法 2：在数据边界统一把 null 转成 undefined\nconst normalize = (obj) =>\n  Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, v === null ? undefined : v]))\nconst { name: n2 = '匿名' } = normalize(fetchUser())\nconsole.log(n2)                                     // 匿名\n\n// ?? 只拦 null/undefined，0 和 '' 保留\nconst pick = (v) => v ?? '兜底'\nconsole.log(pick(0), pick(''), pick(null))          // 0  ''  兜底\n",
+        "codeLang": "javascript",
+        "tips": [
+          "看到「Cannot read properties of null」先问：这条数据从哪个接口来的、那个字段在后端允许 null 吗。多半不是解构写错了，是忘了 null。",
+          "把归一化集中到接口层做完，业务代码里 `??` 的数量会掉一个量级，也不会漏。"
+        ],
+        "pitfalls": [
+          "写 `{ name = '匿名' } = obj` 就以为防住了空名字——`null` 会原样穿过去，崩在几十行之后的 `.length`。",
+          "用 `typeof x === 'object'` 判断「有没有值」——`typeof null` 也是 `'object'`，这个判空对 null 完全失效。"
+        ]
+      },
+      {
+        "title": "踩坑二：只展开一层，嵌套引用照样共享",
+        "body": "写不可变更新时最常见的错觉：`{ ...state, user: { ...state.user, name } }`，看起来把 `user` 换成了新对象，很「不可变」。但 `state.user.addr` 这个对象**一次都没被碰过**，新对象里装的还是同一个引用。后面只要 `next.user.addr.city = '上海'`，原 `state` 就一起变了。\n\n为什么这种 bug 特别隐蔽：`next.user === state.user` 是 `false`，你可能正是靠这个断言「验证过了」。断言只覆盖了你展开过的那一层，而问题在被漏掉的那一层。\n\n这就是「浅拷贝必须沿着修改路径逐层展开」的由来。要改 `state.user.addr.city`，路径上三层都得新建：最外层、`user`、`addr`。少一层就是共享。所以深嵌套状态用展开会写成一坨俄罗斯套娃，难读也容易漏——这是 immer 这类方案存在的理由，它让你直接写 `draft.user.addr.city = x`，通过 Proxy 记录修改再自动沿路径复制。\n\n替代手段要分清适用面。`structuredClone` 真深拷贝，但它只搬数据：函数、class 原型、Symbol 键、getter 全都会丢或错（见下一节），而且大对象整体克隆代价高，高频更新时反而成为瓶颈。`JSON.parse(JSON.stringify(x))` 更糟——`undefined`、`Date`、`Map`、`Set`、`NaN` 全部失真，还会在循环引用上直接抛错。\n\n务实的判断线：**更新的层级不超过两层，就手写逐层展开；三层以上或更新路径不固定，用 immer 或改状态结构把嵌套压平。**不是所有场景都需要深拷贝，很多时候只需要「不被别人改」的那一层是真的新的。",
+        "code": "const makeState = () => ({ user: { name: 'Ada', addr: { city: '厦门' } }, count: 0 })\nlet state = makeState()\n\n// 看着像不可变更新，其实只换了 user 这一层\nconst next = { ...state, user: { ...state.user, name: 'Bob' } }\nconsole.log(next.user === state.user)            // false —— 这一层确实是新的\nconsole.log(next.user.addr === state.user.addr)  // true  —— 这一层还是同一个\nnext.user.addr.city = '上海'\nconsole.log(state.user.addr.city)                // 上海 —— 原对象被改了\n\n// 修法 1：沿修改路径逐层展开\nstate = makeState()\nconst fixed = { ...state, user: { ...state.user, addr: { ...state.user.addr, city: '广州' } } }\nfixed.user.addr.city = '成都'\nconsole.log(state.user.addr.city, fixed.user.addr.city)   // 厦门 成都\n\n// 修法 2：整体深拷贝（代价是整棵树都要复制）\nstate = makeState()\nconst clone = structuredClone(state)\nclone.user.addr.city = '成都'\nconsole.log(state.user.addr.city)                // 厦门\n\n// 数组同理：展开只切一层\nconst list = [{ id: 1 }, { id: 2 }]\nconst listCopy = [...list]\nlistCopy[0].id = 999\nconsole.log(list[0].id)                          // 999\n// 真正不可变的更新：新数组 + 新元素\nconst list2 = [{ id: 1 }, { id: 2 }]\nconst updated = list2.map((it) => (it.id === 1 ? { ...it, id: 10 } : it))\nconsole.log(list2[0].id, updated[0].id)          // 1 10\n",
+        "codeLang": "javascript",
+        "tips": [
+          "自查方法：在更新语句后面断言 `next.a.b.c === state.a.b.c`，路径上每一层都比一遍。只比最外层会漏。",
+          "`structuredClone` 适合「一次性深拷贝配置/快照」，不适合高频的状态更新——它每次都复制整棵树，还保不住方法。"
+        ],
+        "pitfalls": [
+          "只展开修改的那一层就以为做了不可变更新，深层嵌套对象仍共享引用，改新状态会把旧状态一起带脏。",
+          "用 `JSON.parse(JSON.stringify(x))` 做深拷贝：`undefined` 键消失、`Date` 变字符串、`Map`/`Set` 变 `{}`、`NaN` 变 `null`，循环引用直接抛错。"
+        ]
+      },
+      {
+        "title": "踩坑三：`{ ...obj }` 会把 Date / Map / class 实例拍成空壳",
+        "body": "展开是「搬自有可枚举属性」，而 `Date`、`Map`、`Set`、`RegExp`、`Error` 这些内置对象的数据**根本不在自有属性上**——它们在内部槽（`[[DateValue]]`、`[[MapData]]`）里，属性枚举看不到。于是 `{ ...new Date() }` 得到一个 `{}`，`Object.keys` 是空数组，`getTime` 不存在；`{ ...new Map([['a',1]]) }` 也一样，`{}`。\n\n这比报错危险得多，因为它**静默成功**。典型链路：拿一条记录做「无害的复制」，塞进 `state` 或缓存；`Date` 字段变成了普通空对象，序列化后是 `{}`，展示层显示 `[object Object]` 或者 `Invalid Date`，而报错点离原因已经很远。`Map` 更彻底——遍历、`get`、`size` 全都失效，`map.size` 是 `undefined`，`for...of` 抛 not iterable。\n\nclass 实例则是另一半代价：实例字段（`this.x = x`）是自有可枚举的，方法定义在原型上。所以 `{ ...point }` 得到 `{ x: 3, y: 4 }`，`instanceof Point` 是 `false`，`dist()` 是 `undefined`。这段代码在「只读数据字段」的场景完全正常，一旦调方法就炸，而且往往在别的模块里才炸。\n\n`structuredClone` 修一半：`Date`、`Map`、`Set`、`RegExp`、循环引用都能正确还原，但**class 原型和方法仍然保不住**——规范对非普通对象只按数据复制，`instanceof` 照样是 `false`。要保住方法得自己处理原型：`Object.assign(Object.create(Object.getPrototypeOf(obj)), obj)`，或者让类提供 `clone()` / 静态 `from()`。\n\n判断线：**只拷纯数据（对象字面量 + 数组 + 原始值）时展开是安全的；对象里有 Date / Map / 类实例时，先想清楚这段数据要「当数据用」还是「当对象用」。**",
+        "code": "const when = new Date('2024-03-01T00:00:00Z')\nconst whenCopy = { ...when }\nconsole.log(Object.prototype.toString.call(when))       // [object Date]\nconsole.log(Object.prototype.toString.call(whenCopy))   // [object Object]\nconsole.log(Object.keys(whenCopy), whenCopy.getTime)    // [] undefined\nconsole.log(whenCopy instanceof Date)                   // false\nconsole.log(JSON.stringify(whenCopy))                   // {}\n\nconst m = new Map([['a', 1]])\nconsole.log(Object.keys({ ...m }))                      // []\nconsole.log({ ...m } instanceof Map)                    // false\nconsole.log({ ...m }.size)                              // undefined\n\nclass Point {\n  constructor(x, y) { this.x = x; this.y = y }\n  dist() { return Math.hypot(this.x, this.y) }\n}\nconst p = new Point(3, 4)\nconst pCopy = { ...p }\nconsole.log(pCopy, pCopy instanceof Point, pCopy.dist)  // { x: 3, y: 4 } false undefined\n\n// structuredClone 保得住内置对象，保不住 class 的方法\nconst clonedMap = structuredClone(m)\nconsole.log(Object.prototype.toString.call(clonedMap), [...clonedMap])  // [object Map] [ [ 'a', 1 ] ]\nconst clonedPoint = structuredClone(p)\nconsole.log(clonedPoint instanceof Point, clonedPoint.dist)            // false undefined\n\n// 要保住方法：显式恢复原型\nconst kept = Object.assign(Object.create(Object.getPrototypeOf(p)), p)\nconsole.log(kept instanceof Point, kept.dist())                        // true 5\n",
+        "codeLang": "javascript",
+        "tips": [
+          "碰到 `Date`/`Map`/`Set` 字段，别用 `{...x}` 或 `Object.assign({}, x)`，直接用 `structuredClone`；碰到 class 实例，还要额外恢复原型或写 `clone()`。",
+          "序列化前先确认字段类型：`Date` 走 `toISOString()`，`Map`/`Set` 显式转成数组，别指望展开或 JSON 帮你保留结构。"
+        ],
+        "pitfalls": [
+          "用 `{ ...obj }` 拷贝含 `Date` 的对象，得到 `{}`，`getTime()` 报不是函数，`JSON.stringify` 出来是 `{}` 而不是时间字符串。",
+          "用 `{ ...map }` 想「复制一个 Map」——得到普通空对象，`size` 是 `undefined`，遍历报 not iterable。"
         ]
       }
     ],
-    "generated": true
+    "manual": true
   },
   "D1.2.3.003": {
     "title": "可选链与空值合并",
