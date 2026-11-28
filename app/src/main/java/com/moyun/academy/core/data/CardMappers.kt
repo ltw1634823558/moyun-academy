@@ -23,15 +23,39 @@ fun CardEntity.toCard(allKps: List<KnowledgePointEntity>): Card {
     val kp = allKps.firstOrNull { it.kpId == kpId }
     val type = CardType.entries.getOrNull(type) ?: CardType.SINGLE_CHOICE
     val options = parseOptions(extraJson)
-    val correct = answer.split(",").mapNotNull { it.trim().toIntOrNull() }
+
+    // 选择题的 answer 存的是正确项下标（"0" / "0,2"）；
+    // 文本类（填空/代码填空/代码输出/情景）与 C10 存的是**参考答案文本**
+    // （ContentImporter 用 AnswerEvaluator.storesAnswerAsText 分流）。
+    //
+    // 以前这里对所有题型一律 `answer.split(",").mapNotNull { toIntOrNull() }`：
+    // 文本类全部解析失败 → 退化成 listOf(0) → 判题把「第 0 个选项」当成正确答案。
+    // 这正是「情景题只有一个选项，点一下就得分」的根因。现在按题型分流。
+    val answerIsTextual = com.moyun.academy.core.domain.AnswerEvaluator.storesAnswerAsText(type)
+    val parsedIndexes = if (answerIsTextual) {
+        emptyList()
+    } else {
+        answer.split(",").mapNotNull { it.trim().toIntOrNull() }.filter { it in options.indices }
+    }
+    // 文本类没有「正确选项」这个概念，但 Card.init 要求下标列表非空，
+    // 故给一个不会误导判题/反馈的占位（判题分支压根不读它）。
+    val correctIndexes = parsedIndexes.ifEmpty { listOf(0) }
+    // 文本类的参考答案：优先取落库 answer（它才是真参考答案），
+    // 而不是把 options[0] 当答案——两者在文本类里其实相同，但以 answer 为准更诚实。
+    val effectiveOptions = if (answerIsTextual && answer.isNotBlank()) {
+        if (options.isEmpty()) listOf(answer) else options
+    } else {
+        options.ifEmpty { listOf(answer) }
+    }
+
     return Card(
         cardId = cardId,
         kpId = kpId,
         domain = Domain.from(kp?.domainPath?.take(2) ?: "D3"),
         type = type,
         question = question,
-        options = options.ifEmpty { listOf(answer) },
-        correctOptionIndexes = correct.filter { it in options.indices }.ifEmpty { listOf(0) },
+        options = effectiveOptions,
+        correctOptionIndexes = correctIndexes,
         explanation = explanation,
         difficulty = difficulty,
         mastery = kp?.mastery ?: 0f,

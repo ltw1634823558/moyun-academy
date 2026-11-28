@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.moyun.academy.core.data.DataRefreshSignal
 import com.moyun.academy.core.data.SessionStore
 import com.moyun.academy.core.model.Card
+import com.moyun.academy.core.domain.AnswerEvaluator
 import com.moyun.academy.core.model.CardType
 import com.moyun.academy.core.model.StudySession
 import com.moyun.academy.core.model.StudyResult
@@ -242,27 +243,32 @@ class StudyViewModel @Inject constructor(
     /**
      * 提交本题作答。
      *
-     * 判分在此处完成（各题型规则不同），引擎只接收 correct 布尔值。
+     * 判分统一走 [AnswerEvaluator]：此前这里有一份独立实现的 `when (card.type)` 简化分支，
+     * 与引擎规则并存且结论不同（匹配/排序永远判错、情景题点一下就得分、
+     * 填空题不识别斜杠分隔的多写法）。规则只有一份，才不会出现「引擎说对、界面说错」。
+     *
+     * @param selected 选择/判断题的选项下标；匹配/排序题为 UI 组装的点击序列
+     * @param pairs    匹配题：左下标 → 右下标
+     * @param order    排序题：点击出来的顺序
      */
-    fun answer(card: Card, selected: List<Int>, text: String = "") {
+    fun answer(
+        card: Card,
+        selected: List<Int>,
+        text: String = "",
+        pairs: Map<Int, Int> = emptyMap(),
+        order: List<Int> = emptyList()
+    ) {
         val state = _ui.value.session ?: return
         if (state.phase != StudySession.Phase.QUESTION_SHOW) return
 
-        val correct = when (card.type) {
-            CardType.SINGLE_CHOICE, CardType.TRUE_FALSE ->
-                selected.sorted() == card.correctOptionIndexes.sorted()
-            CardType.MULTIPLE_CHOICE ->
-                selected.sorted() == card.correctOptionIndexes.sorted()
-            CardType.FILL_BLANK, CardType.CODE_FILL, CardType.CODE_OUTPUT ->
-                text.trim().equals(card.options.getOrNull(card.correctOptionIndexes.firstOrNull() ?: 0)?.trim(), ignoreCase = true)
-            CardType.SCENARIO ->
-                selected.sorted() == card.correctOptionIndexes.sorted()
-            // 匹配/排序/代码实现：由 UI 侧组装 selected 后比较（简化实现见各自编辑器）。
-            CardType.MATCHING, CardType.ORDERING ->
-                selected == card.correctOptionIndexes
-            CardType.CODE_IMPL ->
-                selected.sorted() == card.correctOptionIndexes.sorted()
-        }
+        val response = AnswerEvaluator.Response(
+            selected = selected.toSet(),
+            text = text,
+            pairs = pairs,
+            order = order
+        )
+        val verdict = AnswerEvaluator.evaluate(card, response)
+        val correct = verdict.correct
 
         val costMs = System.currentTimeMillis() - cardStartAt
         val next = submitAnswer(state, SubmitAnswerUseCase.Answer(card.cardId, correct, costMs))
@@ -272,7 +278,13 @@ class StudyViewModel @Inject constructor(
             feedback = AnswerFeedback(
                 cardId = card.cardId,
                 correct = correct,
-                correctIndexes = card.correctOptionIndexes,
+                // 文本类题型没有「正确选项下标」这回事（答案就是一段参考文本），
+                // 硬塞 correctOptionIndexes 会让反馈卡把整段答案标成选中项。
+                correctIndexes = if (AnswerEvaluator.needsTextInput(card.type)) {
+                    emptyList()
+                } else {
+                    card.correctOptionIndexes
+                },
                 explanation = card.explanation,
                 selected = selected
             )

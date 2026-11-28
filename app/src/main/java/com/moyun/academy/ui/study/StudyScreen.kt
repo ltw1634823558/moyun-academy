@@ -1,6 +1,7 @@
 package com.moyun.academy.ui.study
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -82,7 +83,9 @@ fun StudyScreen(
                     feedback = ui.feedback,
                     codeOutput = ui.codeOutput,
                     codeRunning = ui.codeRunning,
-                    onAnswer = { selected, text -> vm.answer(card, selected, text) },
+                    onAnswer = { selected, text, pairs, order ->
+                        vm.answer(card, selected, text, pairs, order)
+                    },
                     onAdvance = { vm.advance() },
                     onExit = onExit,
                     onAddToWrongBook = onAddToWrongBook ?: { vm.addToWrongBook(it) }
@@ -101,13 +104,15 @@ private fun QuestionContent(
     feedback: AnswerFeedback?,
     codeOutput: List<String>,
     codeRunning: Boolean,
-    onAnswer: (List<Int>, String) -> Unit,
+    onAnswer: (selected: List<Int>, text: String, pairs: Map<Int, Int>, order: List<Int>) -> Unit,
     onAdvance: () -> Unit,
     onExit: () -> Unit,
     onAddToWrongBook: (String) -> Unit
 ) {
     var selected by remember(card.cardId) { mutableStateOf(listOf<Int>()) }
     var textInput by remember(card.cardId) { mutableStateOf("") }
+    // 匹配题：左下标 → 右下标。与 selected（点击序列）分开存，判题各按各的语义读。
+    var pairs by remember(card.cardId) { mutableStateOf(mapOf<Int, Int>()) }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         // 进度
@@ -148,7 +153,7 @@ private fun QuestionContent(
             // 题干区：选择题 / 填空题分开处理
             when (card.type) {
                 CardType.SINGLE_CHOICE, CardType.MULTIPLE_CHOICE,
-                CardType.TRUE_FALSE, CardType.SCENARIO ->
+                CardType.TRUE_FALSE ->
                     ChoiceOptions(card, selected, feedback) { idx ->
                         if (feedback != null) return@ChoiceOptions
                         selected = if (card.type == CardType.MULTIPLE_CHOICE) {
@@ -158,15 +163,22 @@ private fun QuestionContent(
                         }
                     }
 
-                CardType.FILL_BLANK, CardType.CODE_FILL, CardType.CODE_OUTPUT ->
+                CardType.FILL_BLANK, CardType.CODE_FILL, CardType.CODE_OUTPUT, CardType.SCENARIO ->
                     OutlinedTextField(
                         value = textInput,
                         onValueChange = { textInput = it },
-                        label = { Text("请输入答案") },
+                        label = {
+                            Text(if (card.type == CardType.SCENARIO) "写出你的思路/答案" else "请输入答案")
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         enabled = feedback == null,
                         singleLine = false,
-                        minLines = if (card.type == CardType.CODE_OUTPUT) 3 else 1
+                        // 情景题要展开论述，给足行数；代码输出次之
+                        minLines = when (card.type) {
+                            CardType.SCENARIO -> 4
+                            CardType.CODE_OUTPUT -> 3
+                            else -> 1
+                        }
                     )
 
                 CardType.CODE_IMPL ->
@@ -179,7 +191,10 @@ private fun QuestionContent(
                         textStyle = MaterialTheme.typography.bodySmall
                     )
 
-                CardType.MATCHING, CardType.ORDERING ->
+                CardType.MATCHING ->
+                    MatchingCard(card, pairs, feedback) { pairs = it }
+
+                CardType.ORDERING ->
                     SimpleOrdering(card, selected, feedback) { selected = it }
             }
 
@@ -210,11 +225,14 @@ private fun QuestionContent(
         Spacer(Modifier.height(12.dp))
         if (feedback == null) {
             Button(
-                onClick = { onAnswer(selected, textInput) },
+                onClick = { onAnswer(selected, textInput, pairs, selected) },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = when (card.type) {
+                    // 文本类（含情景）：要有输入才允许提交
                     CardType.FILL_BLANK, CardType.CODE_FILL,
-                    CardType.CODE_OUTPUT, CardType.CODE_IMPL -> textInput.isNotBlank()
+                    CardType.CODE_OUTPUT, CardType.CODE_IMPL, CardType.SCENARIO -> textInput.isNotBlank()
+                    // 匹配题：全部配满才能交（漏配必然判错，不如先拦住）
+                    CardType.MATCHING -> pairs.size == card.options.size / 2
                     else -> selected.isNotEmpty()
                 }
             ) { Text("提交") }
@@ -296,6 +314,138 @@ private fun SimpleOrdering(card: Card, selected: List<Int>, feedback: AnswerFeed
                     }
                     Text(option, style = MaterialTheme.typography.bodyMedium)
                 }
+            }
+        }
+    }
+}
+
+/**
+ * 匹配题：左列点一个、右列点一个，成一对。
+ *
+ * 为什么不能沿用 [SimpleOrdering]：那个组件产出的是「点击顺序」的下标序列，
+ * 而匹配题的正确答案是 `matchPairs` 的**左→右对应关系**，两者语义不同。
+ * 之前共用一套交互，导致匹配题拿不到 pairs，判题永远判错（真机已复现）。
+ *
+ * 约定（与内容包一致）：`options` 前一半是左项、后一半是右项。
+ */
+@Composable
+private fun MatchingCard(
+    card: Card,
+    pairs: Map<Int, Int>,
+    feedback: AnswerFeedback?,
+    onChange: (Map<Int, Int>) -> Unit
+) {
+    val half = card.options.size / 2
+    val lefts = card.options.take(half)
+    val rights = card.options.drop(half)
+
+    // 当前选中的左项（等待配右项）；右项也可先选，故两个方向都记一笔
+    var pendingLeft by remember(card.cardId) { mutableStateOf<Int?>(null) }
+    var pendingRight by remember(card.cardId) { mutableStateOf<Int?>(null) }
+
+    val usedRights = pairs.values.toSet()
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            "点左边一项、再点右边对应项，配成一对。已配 ${pairs.size} / $half",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // 左列
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                lefts.forEachIndexed { i, label ->
+                    val paired = pairs.containsKey(i)
+                    val active = pendingLeft == i
+                    MatchChip(
+                        text = label,
+                        index = i,
+                        paired = paired,
+                        active = active,
+                        pairedWith = pairs[i]?.let { r -> (r - half).let { rights.getOrNull(it) } },
+                        enabled = feedback == null,
+                        onClick = {
+                            if (paired) {
+                                // 取消已有配对
+                                onChange(pairs - i)
+                                pendingLeft = null
+                            } else if (pendingRight != null) {
+                                // 先点了右项：现在配左项
+                                onChange(pairs + (i to pendingRight!!))
+                                pendingRight = null
+                            } else {
+                                pendingLeft = if (pendingLeft == i) null else i
+                            }
+                        }
+                    )
+                }
+            }
+            // 右列
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                rights.forEachIndexed { j, label ->
+                    val idx = half + j
+                    val paired = usedRights.contains(idx)
+                    val active = pendingRight == idx
+                    MatchChip(
+                        text = label,
+                        index = idx,
+                        paired = paired,
+                        active = active,
+                        pairedWith = null,
+                        enabled = feedback == null,
+                        onClick = {
+                            if (paired) {
+                                // 解除占用这一右项的配对
+                                val owner = pairs.entries.firstOrNull { it.value == idx }?.key
+                                if (owner != null) onChange(pairs - owner)
+                                pendingRight = null
+                            } else if (pendingLeft != null) {
+                                onChange(pairs + (pendingLeft!! to idx))
+                                pendingLeft = null
+                            } else {
+                                pendingRight = if (pendingRight == idx) null else idx
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MatchChip(
+    text: String,
+    index: Int,
+    paired: Boolean,
+    active: Boolean,
+    pairedWith: String?,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val bg = when {
+        active -> MaterialTheme.colorScheme.primary
+        paired -> MaterialTheme.colorScheme.primaryContainer
+        else -> MaterialTheme.colorScheme.surfaceVariant
+    }
+    val fg = when {
+        active -> MaterialTheme.colorScheme.onPrimary
+        paired -> MaterialTheme.colorScheme.onPrimaryContainer
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Surface(
+        color = bg,
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = onClick)
+    ) {
+        Column(Modifier.padding(10.dp)) {
+            Text(text, style = MaterialTheme.typography.bodyMedium, color = fg)
+            if (pairedWith != null) {
+                Text(
+                    "→ $pairedWith",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = fg
+                )
             }
         }
     }
