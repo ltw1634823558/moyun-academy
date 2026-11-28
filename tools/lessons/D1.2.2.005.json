@@ -1,0 +1,75 @@
+{
+  "kp_id": "D1.2.2.005",
+  "sections": [
+    {
+      "title": "0 毫秒不是立即，而是最早",
+      "body": "`setTimeout(fn, 0)` 里的 0 不是「立刻执行」，而是「最早可以」。延迟参数的含义是**下限**：至少要经过这么久，回调**才有资格**被放进宏任务队列；至于什么时候真的跑到它，取决于事件循环什么时候回到这条队列。一轮完整的回合是：清空调用栈 → 清空微任务队列（`Promise.then`、`queueMicrotask`、`MutationObserver`）→ 取出并执行一个宏任务 → 再清空微任务。定时器是宏任务之一，所以它一定排在**当前这段同步代码产生的所有微任务之后**。\n\n这条顺序不是理论。你在同一段代码里先 `setTimeout(log, 0)`、再连推 100 个 `Promise.resolve().then(log)`，输出里 100 个 then 全部在 timer 之前，一个不落。反过来讲，想用 `setTimeout(fn, 0)` 做到「等微任务跑完、但赶在渲染之前」是可以的；想让它「立刻执行」，或者「让出主线程让界面先响应」，做不到——渲染是这一轮事件循环末尾的事，而 timer 回调在这个队列里的位置完全看时机。\n\n为什么必须这样设计？因为同步栈不能被中途打断：如果定时器能插进正在执行的函数中间，局部变量、遍历下标、锁的持有状态全都会处于中间态。延迟参数无法提供比下界更强的承诺。代价是**没有上限**：主线程被一段 500ms 的重计算占住，`setTimeout(fn, 0)` 就得等 500ms 以上。实测里它的真实间隔常在 1~5ms 之间抖动，取决于浏览器是否把这次调用算作嵌套定时器，以及当时主线程有多忙。",
+      "code": "console.log('A 同步')\n\nsetTimeout(() => console.log('C 定时器 0ms'), 0)\n\nPromise.resolve()\n  .then(() => console.log('B1 微任务'))\n  .then(() => console.log('B2 微任务'))\n\nconsole.log('A2 同步')\n// 输出：A 同步 → A2 同步 → B1 → B2 → C\n// 无论 setTimeout 写得多靠前，微任务总是先跑完",
+      "codeLang": "javascript",
+      "tips": [
+        "记法：延迟是「最早」，不是「准时」；队列里排在它前面的事你控制不了。",
+        "想让代码「在所有微任务之后、本次渲染之前」执行，`setTimeout(fn, 0)` 是可用手段，而这恰好也是它唯一稳的用途。"
+      ],
+      "pitfalls": [
+        "用 `setTimeout(fn, 0)` 试图「立即处理」或「抢在同步代码之后马上做」——真实延迟不可控。",
+        "以为 `setTimeout(fn, 0)` 会让 UI 先刷新：渲染同样排在事件循环末尾，未必轮在 timer 前。"
+      ]
+    },
+    {
+      "title": "嵌套五层之后被钳到 4ms，而 setInterval 会漂移和积压",
+      "body": "浏览器给定时器维护了一个**嵌套层级**计数器：从一个定时器回调内部再设置的定时器，层级等于父级加一。层级到达第 5 层及以上（规范原文是超过 5 层之后），所有小于 4ms 的延迟一律按 4ms 执行，Chrome 里从第 5 层开始就能观察到这个下限。这是**反滥用**限制：早年 `setInterval(fn, 0)` 式的自旋能让页面把主线程吃到 100% CPU，风扇狂转、界面完全卡死；钳到 4ms 之后，这类写法最多只能占掉一部分时间片。\n\n推论很具体：用递归 `setTimeout(fn, 0)` 实现「异步循环」，每次迭代至少 4ms，一千次就是 4 秒起步。想把长循环切片让出主线程，`setTimeout` 是错的工具——代价更小的让出手段是 `MessageChannel` 的 `port.postMessage`，或 `scheduler.postTask({ priority: 'background' })`，它们的让出开销在亚毫秒级。\n\n`setInterval` 的问题来自另一个方向：它按固定节拍把任务塞进队列，和上一次回调**跑没跑完、跑了多久**毫无关系。两个后果。**漂移**：每次执行占用的时间吃掉间隔预算，相邻两次回调的真实间隔是「名义间隔 + 执行耗时」。名义 16ms、回调干 10ms，实际帧率只有 40fps 左右，而且误差持续累积，用 `Date.now()` 测出来的帧间隔一次比一次长。**积压**：回调里发起异步请求却不等它回来，下一次回调照常触发，在途请求一层叠一层；网络一慢，界面会在同一瞬间收到几十个过期响应。主线程长时间卡住时还看不到「补跑」——规范保证同一个间隔定时器在任务队列里最多只留一个待执行任务，卡顿期间丢掉的次数是**永久丢失**的，回来只执行一次。",
+      "code": "// 递归 setTimeout 的实际周期 = 延迟 + 执行耗时\nlet n = 0\nconst start = Date.now()\nfunction spin() {\n  if (++n > 5) return console.log('总耗时', Date.now() - start, 'ms')  // ≥ 5 × 4ms\n  const busy = Date.now() + 3\n  while (Date.now() < busy) {}   // 模拟 3ms 的工作\n  setTimeout(spin, 0)            // 嵌套定时器：0 被钳成 4ms\n}\nspin()\n\n// setInterval：回调耗时挤占间隔预算，名义 16ms 拿不到 60fps\nsetInterval(() => {\n  const busy = Date.now() + 10\n  while (Date.now() < busy) {}   // 每次占 10ms\n}, 16)  // 真实周期 ≈ 10ms + 排队开销，误差持续累积",
+      "codeLang": "javascript",
+      "tips": [
+        "记住数字：嵌套层级第 5 层起，小于 4ms 的延迟按 4ms 算。用它做轮询循环，速度上限是每秒 250 次。",
+        "`setInterval` 的间隔是「开始到开始」，不是「结束到开始」——回调越重，实际频率越低。"
+      ],
+      "pitfalls": [
+        "用递归 `setTimeout(fn, 0)` 做忙等或切片循环，结果是每次至少 4ms，循环一长就肉眼可见地慢。",
+        "在 `setInterval` 回调里发不等待的异步请求，网络一慢就在途请求堆积，界面被过期结果刷屏。"
+      ]
+    },
+    {
+      "title": "自调度 setTimeout 与 requestAnimationFrame：把节拍交出去",
+      "body": "`setInterval` 的两个缺陷可以用同一个办法绕开：**让下一次调度发生在这一次结束之后**。也就是在回调最后一行写 `setTimeout(tick, interval)`，而不是指望外部按拍子叫你。这样每次的真实周期是 `interval + 执行耗时`，误差不累积，也绝不会出现「上一次没跑完、下一次已经开始」的重入。代价是周期比名义值略长——但这几乎总是你想要的行为，因为你不可能在 100ms 内完成 200ms 的工作。这个写法顺手解决了清理问题：`clearTimeout` 只要清一次，没有「已经排进队列的那一拍」漏网。\n\n`requestAnimationFrame(cb)` 是另一条通道，它不是定时器，而是**在下一帧渲染流程开始之前**被调用（样式计算、布局、绘制之前），回调参数是一个高精度时间戳。它的三个特性正好补上动画场景需要的东西：与刷新率对齐，60Hz 设备 16.67ms 一次、120Hz 设备 8.33ms 一次，节拍由设备给，你不用写死 16；同一帧内多次请求会合并，一帧只执行一次；**后台标签页直接暂停调度**，切回前台再继续。定时器不会暂停，只是被降频到大约每秒一次——所以后台一会儿再切回来，你会看到它「补上一点」但节拍全乱。\n\n由此「`setInterval(fn, 16)` 想跑 60fps」是双重错误：16 与 16.67 的差每帧累积，而且它与合成器的提交时机没有任何同步关系，回调可能在帧中间任意时刻执行，写下的样式要等到下一帧甚至更晚才被画出来，肉眼看到的就是规律性抖动。动画、进度条、平滑滚动、需要逐帧读布局的动效，一律用 rAF；只有与帧无关的周期任务（轮询、超时检查、心跳）才用定时器。",
+      "code": "// 自调度：上一次结束之后才安排下一次，不重入、不累积误差\nlet timerId = null\nlet stopped = false\nfunction tick() {\n  if (stopped) return\n  doWork()                        // 耗时多久都不会和下一次重叠\n  timerId = setTimeout(tick, 100)\n}\nfunction stop() { stopped = true; clearTimeout(timerId) }\n\n// 动画：节拍与刷新率对齐，且用真实帧间隔做补偿\nlet last = null\nlet rafId = 0\nfunction frame(t) {\n  const dt = last === null ? 16.7 : t - last   // 真实帧间隔，不是假设的 16\n  last = t\n  el.style.transform = `translateX(${(dt * 0.2) % 300}px)`\n  rafId = requestAnimationFrame(frame)\n}\nrafId = requestAnimationFrame(frame)\n// 页面隐藏时 rAF 自动停止调度；setInterval 不会停，只会被降频到约 1s",
+      "codeLang": "javascript",
+      "tips": [
+        "周期性任务写成「回调末尾再排下一次」，永远比 `setInterval` 安全——它天然不重入。",
+        "rAF 的回调参数是时间戳，用它算 `dt` 就能在主线程偶尔卡顿时自动补偿，不需要写死 16。"
+      ],
+      "pitfalls": [
+        "用 `setInterval(fn, 16)` 当游戏主循环或动画驱动——抖动、掉帧、后台还在跑。",
+        "在 rAF 回调里做重计算（大数组遍历、强制同步布局），fps 照样掉，只是掉法更隐蔽。"
+      ]
+    },
+    {
+      "title": "节流与防抖不是同一个东西",
+      "body": "两者都被笼统叫作「限制调用频率」，但解决的是不同问题，用反了就是故障。\n\n**防抖 debounce** 的语义是「等安静下来再执行一次」：每来一次调用就重置计时器，只有经过 `wait` 毫秒内**没有新调用**时才真正执行。它解决的问题是「中间态全都浪费」——搜索框输入 `react`，只有最后那个完整词值得发一次请求，前面的 `r`、`re`、`rea` 全是无效负载。它保证「用最新的值执行」，代价是「用户不停手就永远不执行」，所以输入框的 `wait` 取 300~500ms，不要拉到 1s。\n\n**节流 throttle** 的语义是「固定时间窗内最多执行一次」：第一次立即执行，之后窗口内的调用被合并，窗口结束时再执行一次。它解决的问题是「事件频率高于处理能力或显示需要」——`scroll`、`mousemove`、`resize` 一秒能触发几百次，每次都重算布局会直接掉帧。它保证「节奏稳定、界面持续更新」，代价是「窗口内的事件被丢掉」。\n\n关键差别在于**丢事件会不会造成错误**。滚动进度这类计数必须累加每个位移：只看窗口边界上的那一个 `scrollTop`，中间滚过去的距离根本没被记录，进度就会少算、跳变。同理，搜索框用节流也不行——节流会以 300ms 的节奏发出一串半截词请求，最后那个词反而可能因为窗口刚过去而被延后，用户看到的是先出旧结果再闪一下。判断方法就一句：**你要的是「最新一次」还是「每个都算数」**。要最新一次 → debounce；每个都算数但可以降频 → throttle 并用差值累加。",
+      "code": "function debounce(fn, wait) {\n  let t = null\n  return (...args) => {\n    clearTimeout(t)\n    t = setTimeout(() => fn(...args), wait)   // 只保留最后一次\n  }\n}\n\nfunction throttle(fn, wait) {\n  let last = 0\n  return (...args) => {\n    const now = Date.now()\n    if (now - last >= wait) { last = now; fn(...args) }\n  }\n}\n\nconst onSearch = debounce(q => fetch(`/api/search?q=${q}`))  // 输入：只要最后一次\n\n// 滚动进度：降频但用差值累加，不丢位移\nlet passed = 0\nlet prev = 0\nwindow.addEventListener('scroll', throttle(() => {\n  passed += Math.abs(window.scrollY - prev)  // 增量累加，而非取绝对值\n  prev = window.scrollY\n  updateProgress(passed)\n}, 100), { passive: true })",
+      "codeLang": "javascript",
+      "tips": [
+        "选择口诀：只要最后一个结果 → debounce；过程必须连续、每次都要算进去 → throttle（配差值累加）。",
+        "scroll / resize 的事件监听记得加 `{ passive: true }`，否则滚动会被监听器拖慢。"
+      ],
+      "pitfalls": [
+        "滚动进度用 throttle 却不累加差值，只读窗口边界的 `scrollY`——进度少算、数字跳变。",
+        "搜索框用 throttle，用户打字过程中发出一串半截词请求，结果乱序闪回。"
+      ]
+    },
+    {
+      "title": "三个真实踩过的坑",
+      "body": "**坑一：`setInterval(fn, 16)` 想跑 60fps。** 现象是动画肉眼可见地抖、120Hz 屏上更明显、主线程一忙就卡成幻灯片。根因有三层：16 与 16.67 的差每帧累积；定时器回调与合成器提交不同步，写下的样式什么时候被画出来不确定；主线程被占用时规范只保留一个待执行任务，卡顿期间的帧**直接丢掉、不补跑**。正解是 `requestAnimationFrame`，并且用回调给的时间戳算真实帧间隔做补偿，而不是假设恒定 16ms。\n\n**坑二：组件卸载了，定时器还在跑。** `setTimeout(() => setVisible(true), 1000)` 写在组件里、id 没存，销毁时无从清理。三种表现：React 里退化成对已卸载组件的状态更新（新版本不警告，静默丢弃）；直接操作 DOM 时是 `Cannot read properties of null`——节点已被移除，或者往一个已分离的节点写入（不报错，但屏幕上永远看不到）；Vue 里更典型，`ref.value` 在卸载后变成 `null`，回调里 `someRef.value.xxx` 直接抛错。同时这个闭包一直持有组件状态，是真实的内存泄漏。纪律：**定时器 id 必须存下来**，在 `useEffect` 的 cleanup、`onUnmounted`、类的 `dispose` 里 `clearTimeout`；再在回调开头加一个 `disposed` 标志兜底。\n\n**坑三：用节流包 `onClick`，用户双击第二次没反应。** 「数量 +1」按钮套 500ms 节流，用户连点两下只加了一次，他的结论是「按钮坏了」。根因是把 `click` 当成了高频事件——一次点击对应一次用户指令，任何丢弃都是在丢指令本身。要防的是「重复提交」的话，正确做法是提交期间禁用按钮、用 `isSubmitting` 状态门控、后端做幂等，而不是按时间窗静默丢事件。确实需要合并时（收藏、点赞这类切换），要的是「最后一次点击的结果生效」，用 debounce 的尾部执行或直接记录目标状态再统一提交。判据只有一条：**这个事件丢一次会不会改变用户意图的结果**。会，就不能节流。",
+      "code": "// 坑一 ✗\nsetInterval(render, 16)                                  // 抖动 + 卡顿时漏帧\nconst loop = () => { render(); requestAnimationFrame(loop) }   // ✓\nrequestAnimationFrame(loop)\n\n// 坑二 ✗ id 没存，卸载时无从清理\nuseEffect(() => {\n  setTimeout(() => setVisible(true), 1000)\n}, [])\n// ✓ 清理 + 兜底标志\nuseEffect(() => {\n  let disposed = false\n  const id = setTimeout(() => { if (!disposed) setVisible(true) }, 1000)\n  return () => { disposed = true; clearTimeout(id) }\n}, [])\n\n// 坑三 ✗ 时间窗吞掉用户的第二次点击\nbtn.addEventListener('click', throttle(() => count++, 500))\n// ✓ 状态门控代替时间门控\nlet submitting = false\nbtn.addEventListener('click', async () => {\n  if (submitting) return\n  submitting = true\n  btn.disabled = true\n  try { await submit() } finally { submitting = false; btn.disabled = false }\n})",
+      "codeLang": "javascript",
+      "tips": [
+        "凡是「挂在组件上、会晚于组件生命周期执行」的回调，都必须有一个明确的取消路径。",
+        "判断能不能节流一个交互事件，只问：丢掉一次会不会让用户觉得「我点了但没反应」。"
+      ],
+      "pitfalls": [
+        "只清理 `setTimeout` 却忘了 `setInterval`（或反之），以及忘了清理 rAF 的 id。",
+        "用节流/防抖给用户显式操作（点击、提交、加减）兜底，把「丢事件」包装成「防抖优化」。"
+      ]
+    }
+  ]
+}

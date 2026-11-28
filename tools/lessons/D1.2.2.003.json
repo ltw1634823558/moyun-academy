@@ -1,0 +1,75 @@
+{
+  "kp_id": "D1.2.2.003",
+  "sections": [
+    {
+      "title": "两条通道：throw 与 rejection 不是同一个入口",
+      "body": "同步代码里失败只有一个出口：`throw`，它沿着调用栈往上冒，`try/catch` 在栈帧里逐层匹配。异步代码里失败有第二个出口：rejection，它**不走调用栈**，而是作为数据存在 Promise 对象自身，只有 `.then` 的第二个参数、`.catch` 或 `await` 会去取它。两者的物理位置完全不同——这是所有异步错误处理 bug 的总根源。\n\n`async function g() { throw new Error('boom') }` 调用 `g()` 时，函数体确实同步跑到了那个 `throw`，但语言把它转换成**返回的那个 Promise 的 rejection**。所以 `try { g() } catch {}` 抓到的是空：调用表达式本身正常返回了一个对象，什么都没抛。要让它抛，必须让 `await` 参与——`try { await g() } catch {}`，因为 `await` 会把 rejection 重新翻译成这一行上的 `throw`，错误才回到调用栈上，catch 才有东西可接。\n\n更隐蔽的变体是 `try { return g() } catch {}`。`return` 不带 `await`，rejection 被 return 出去的那个 Promise 带走，同样绕过 catch，等到外层 `await` 时才冒出来——那时已经离现场好几层，catch 里的日志看不出到底哪一步失败。纪律：只要这个错误需要在这一层被处理，就必须写成 `return await g()`。\n\n最后要清楚 `try` 块真实的覆盖范围：它覆盖块内的同步执行，以及块内**被 await 的** Promise 的 settle 结果；它不覆盖「已经发起、但没有任何人 await」的 Promise——那不是它的作用域。",
+      "code": "async function g() { throw new Error('boom') }\n\nasync function main() {\n  try {\n    g()                  // 返回 rejected Promise，什么都没抛\n  } catch (e) {\n    console.log('抓不到')  // 永远不会执行\n  }\n\n  try {\n    await g()             // 在这一行被翻译成 throw\n  } catch (e) {\n    console.log('抓到:', e.message)   // boom\n  }\n}\n\n// 隐蔽变体：return 不带 await，catch 同样空手\nasync function bad() {\n  try {\n    return g()\n  } catch (e) {\n    console.log('也抓不到')\n  }\n}\nbad().catch(e => console.log('冒到调用方了:', e.message))",
+      "codeLang": "javascript",
+      "tips": [
+        "判定口径：`try` 包的是**表达式**还是 `await` 表达式，决定它接不接得住 async 函数的错。",
+        "内部需要处理错误时写 `return await g()`；只是转发给调用方时写 `return g()` 更省一层。"
+      ],
+      "pitfalls": [
+        "`try { fetchData() } catch {}` —— 少一个 `await`，catch 形同虚设。",
+        "`try { return g() } catch {}` —— 以为 return 了就算在这一层，其实跳过 catch 直接外抛。"
+      ]
+    },
+    {
+      "title": "executor 里同步抛错为什么变成 reject，以及什么时候白抛",
+      "body": "`new Promise((resolve, reject) => { throw new Error('boom') })` 得到的是一个 rejected 的 Promise，而不是同步异常。原因在构造函数自身：它把 executor 放进自己的 try/catch 里执行，捕获到的错误直接交给内部的 reject。这带来一个反直觉的后果——executor 里的同步抛错对调用方完全「隐形」，`try { new Promise(...) } catch {}` 永远空手而归。\n\n关键分界线是**状态是否已经落地**。Promise 的状态只能转一次，构造器的 catch 只负责把错误送进 reject；如果 executor 在此之前已经调用过 `resolve`，这次 reject 被静默丢弃，错误连同栈一起蒸发，控制台一声不响。`resolve(cache); doSomethingMaybeThrowing();` 就是这类 bug 的模板：缓存命中的那次调用里出的问题，永远不会有人知道，而冷启动路径是好的，于是测试永远查不出来。\n\n第二个边界是抛错位置必须落在 executor **执行期间**。executor 同步返回之后，里面的 `setTimeout`、事件回调、`.then` 回调里再 `throw`，构造器的 catch 早就退栈，接不住，结果是 Promise 永远 pending 外加一个全局未捕获异常。这类失败的正确写法是显式 `reject(e)` 送出去。\n\n推论：`new Promise` 只该在桥接回调式 API（如老式 XHR、Node 风格 `callback(err, data)`）时使用。任何能用 `await` 写成的东西都别手工包 executor——你会失去自动错误转换，还得自己保证每条失败分支都调用了 reject，漏一条就是永久 pending。",
+      "code": "new Promise((resolve, reject) => {\n  throw new Error('executor 抛的')\n}).catch(e => console.log('1:', e.message))    // 1: executor 抛的\n\ntry {\n  new Promise((resolve, reject) => { throw new Error('x') })\n} catch (e) {\n  console.log('2: 不会执行 —— 根本没有同步异常')\n}\n\nnew Promise((resolve, reject) => {\n  resolve('已成功')\n  throw new Error('这里抛也白抛')   // 状态已落地，构造器的 reject 被忽略\n}).then(v => console.log('3:', v))  // 3: 已成功\n\n// 桥接回调式 API：每条失败分支都要落到 reject\nfunction readFileAsync(path) {\n  return new Promise((resolve, reject) => {\n    fs.readFile(path, (err, data) => {\n      if (err) return reject(err)   // 少了这行 → Promise 永远 pending\n      resolve(data)\n    })\n  })\n}",
+      "codeLang": "javascript",
+      "tips": [
+        "`new Promise` 的两个死法：漏调 `reject` → 永久 pending；`resolve` 之后抛错 → 错误静默丢失。",
+        "用 async 函数能覆盖的场景，就别手写 executor——自动错误转换是白送的。"
+      ],
+      "pitfalls": [
+        "在 `resolve()` 之后继续写可能抛错的逻辑，以为出错会说一声——不会。",
+        "executor 里 `setTimeout(() => { throw e })`，以为这个 throw 会被转成 reject —— 它只会变成全局未捕获异常。"
+      ]
+    },
+    {
+      "title": "链上每一环都是新 Promise：传播、吃掉、透传",
+      "body": "`.then(onFulfilled, onRejected)` 的返回值不是原 Promise，而是一个全新的 Promise，它的结果完全由回调返回值决定。四条规则覆盖全部情形：回调返回普通值 → 下一环 fulfilled 收到它；返回 Promise 或 thenable → 链停在这一环等它 settle，再摊平放行；回调里 `throw` → 下一环收到 rejection，中间所有 `onFulfilled` 被跳过；隐式返回 `undefined` → 链照常 fulfilled，只是数据静默丢失。\n\n`.catch(fn)` 只是 `.then(undefined, fn)` 的语法糖，所以它的返回值同样决定后续走向，这里必须明确二选一：`return 兜底值` 是**吃掉错误**，后续 `.then` 恢复执行，整条链最终状态是 fulfilled；`throw e` 或 `return Promise.reject(e)` 是**记录后继续上抛**，后续 `.then` 全部跳过，直到遇到下一个 `.catch`。前者的终点是「局部兜住」，后者的终点是「全局兜底」，写的时候心里要清楚走的是哪条，混着写就是半个错误被吞、半个错误漏到全局。\n\n`.finally(fn)` 是唯一不改变结果的成员：回调不接收参数（既拿不到值也拿不到 reason），返回值被忽略，链把原来的值和 reason 原样透传——所以它适合关 loading、释放锁这类与成败无关的清理。但它有两个覆盖点：回调里 `throw`，或返回一个 rejected 的 Promise，会**顶替**原结果。也就是说 `finally` 里的清理动作自己失败，会把一个成功的流程变成失败，这通常不是你要的，清理代码最好自己兜住异常。",
+      "code": "Promise.resolve(1)\n  .then(() => { throw new Error('A') })              // 变 rejection，下游跳过\n  .then(() => console.log('被跳过'))\n  .catch(e => { console.log('吃掉:', e.message); return 'recovered' })\n  .then(v => console.log('恢复正常:', v))             // recovered\n  .finally(() => console.log('清理，但不改变结果'))\n  .then(v => console.log('finally 之后仍是:', v))     // recovered\n\n// finally 的覆盖点：清理自己失败，成功被顶替\nPromise.resolve('ok')\n  .finally(() => { throw new Error('清理失败') })\n  .catch(e => console.log('成功流程变成失败:', e.message))\n\n// catch 里 rethrow —— 交给下游，但下游必须真的存在\nPromise.reject(new Error('B'))\n  .catch(e => { console.log('上报'); return Promise.reject(e) })\n  .catch(e => console.log('下游接住:', e.message))   // 少了这一环就是未捕获\n\n// 四个分支的对照\nPromise.resolve(1).then(() => 42).then(v => console.log('普通值 →', v))\nPromise.resolve(1).then(() => Promise.resolve(42)).then(v => console.log('Promise 摊平 →', v))",
+      "codeLang": "javascript",
+      "tips": [
+        "记法：`catch` 的返回值就是链的新起点——返回什么，链就从什么继续，包括「继续失败」。",
+        "`finally` 只看清理是否成功，不看业务结果；要改结果必须用 `then`/`catch`。"
+      ],
+      "pitfalls": [
+        "`catch` 里 return 了一个值又期望上层还能感知失败——错误已经被吃掉，上层只看到成功。",
+        "在 `finally` 里做可能失败的清理（上报、关连接）却不自理异常，把成功流程拖成失败。"
+      ]
+    },
+    {
+      "title": "unhandledrejection 的触发时机，和它背后的白屏",
+      "body": "rejection 本身是静默数据，没人取就一直躺在 Promise 里。浏览器的判定时机是：**微任务队列清空、当前宏任务结束之后**，某个 rejected 的 Promise 仍然没有挂上 handler，才判定为未处理并触发 `unhandledrejection`（Node 里是 `unhandledRejection`，新版默认直接终止进程）。这个「清空之后」的措辞很重要：`.catch` 只要在同一回合内挂上就不算未处理；而 `setTimeout(() => p.catch(fn), 0)` 已经晚了一轮——先报未处理，之后挂 handler 才补一个 `rejectionhandled`，监控系统里会出现一条「幽灵错误」。\n\n最常触发这条事件的是孤儿 Promise：`button.onclick = () => { fetch('/api/save') }`。这个 Promise 没有被 `await`，也没有 `.catch`，请求失败时没有任何代码路径会知道。控制台一片红，而用户端是——loading 永远在转，因为负责关掉它的那行代码写在 `.then` 里，永远不会执行。这就是「卡死在加载中 / 白屏」最典型的成因：错误没有让流程中断，只是让流程停在了既不会失败也不会成功的半路。\n\n生产环境的做法是再加一道网：监听 `unhandledrejection`，`e.preventDefault()` 抑制默认告警，取 `e.reason` 上报，并把 UI 切到降级态。它替代不了局部处理，但能保证「没人接的错误」至少被记录一次。注意 `e.reason` 不保证是 `Error`，可能是字符串、数字甚至 `undefined`，上报层要自己判类型。\n\n补充一个常见误解：组件级错误边界（React 的 `componentDidCatch` 之类）收不到异步 rejection，因为它发生在微任务里，早就不在渲染栈上。",
+      "code": "window.addEventListener('unhandledrejection', e => {\n  e.preventDefault()                 // 抑制控制台默认告警\n  report({ reason: e.reason, msg: String(e.reason?.message ?? e.reason) })\n  showFallbackUI()\n})\n\n// 孤儿 Promise：失败无人接管，loading 永远不关\nbutton.onclick = () => {\n  showLoading()\n  fetch('/api/save').then(() => hideLoading())   // 没有 catch，rejection 直接跑掉\n}\n\n// 同一回合内挂 handler —— 不算未处理\nfetch('/api/save').then(r => r.json()).catch(handle)\n\n// 晚一个宏任务 —— 先报未处理，再来 rejectionhandled\nconst p = fetch('/api/save')\nsetTimeout(() => p.catch(handle), 0)",
+      "codeLang": "javascript",
+      "tips": [
+        "同一回合内挂上 `.catch` 就不算未处理；靠 `setTimeout` 补 handler 已经晚了。",
+        "`hideLoading()` 放进 `.then` 等于把 UI 的关闭权交给成功路径——失败时页面就停在那儿。"
+      ],
+      "pitfalls": [
+        "把 `unhandledrejection` 当兜底的全部——它只负责上报，不负责让你的业务流程恢复。",
+        "以为 try/catch 或组件的错误边界能接住异步失败——它们的作用域都到不了微任务。"
+      ]
+    },
+    {
+      "title": "三个真实踩过的坑",
+      "body": "**一、`.catch` 里 rethrow 却没人再接**。为了「既上报又不掩盖」，很多人写成 `.catch(e => { report(e); return Promise.reject(e) })`，链尾却没有第二个 `.catch`。上报发出去了，但 `Promise.reject(e)` 产生的是**一个新的 Promise**，原来那条链上的 handler 覆盖不到它，于是错误升级为一次全新的未捕获 rejection。现象是控制台同时出现「已上报」日志和一条 Unhandled Rejection，而上报平台查不到——两次失败，一份数据。要么链尾补一个终止性 `catch`，要么别让「上报」和「继续上抛」落在一条无人监护的链上。\n\n**二、回调里发请求不 await，错误永远没人接管**。`navigator.sendBeacon(url, data)` 返回的是**布尔值不是 Promise**，失败了只返回 `false`，连 rejection 通道都没有，写的人以为发出去了、以为失败会有人告诉它。换成 `fetch(url, { keepalive: true, method: 'POST', body: blob })` 才拿到 Promise，但如果写在 `pagehide` / `visibilitychange` 回调里又不挂 `.catch`，那就是个彻底的孤儿：页面已经在卸载，没人 `await` 它，失败时既不上报也看不到，埋点静默丢失，最后只能靠后端对账发现缺口。\n\n**三、吞错导致重试逻辑失效**。写 `withRetry(fn, 3)` 时真正的坑往往不在重试本身，而是被重试的函数内部自己 `catch` 掉错误、返回 `null` 兜底。重试的判据是「抛错才重试」，错误被吃掉后重试一次都不会触发；代码看起来一切正常，用户看到的是空白页，日志里连一条失败都没有。纪律：**函数内部的 catch 只处理「在这一层确实能恢复」的错误**；不能就地恢复、需要调用方决策的，必须 `throw` 或 `return Promise.reject` 继续往上交。",
+      "code": "// 坑 1：rethrow 后链尾空着 → 二次未捕获\nfetch('/api/a')\n  .then(r => r.json())\n  .catch(e => { report(e); return Promise.reject(e) })\n// ✓ 修法：终止点必须有 handler\nfetch('/api/a').then(r => r.json())\n  .catch(e => { report(e); return Promise.reject(e) })\n  .catch(e => showError(e))\n\n// 坑 2：卸载期发请求，无人 await\naddEventListener('pagehide', () => {\n  navigator.sendBeacon('/api/log', blob)   // 返回 boolean，没有错误通道\n  fetch('/api/log', { method: 'POST', body: blob, keepalive: true })\n    .catch(report)                          // ✓ 至少挂上 handler\n})\n\n// 坑 3：内部吞错 → 重试永不触发\nasync function loadUser(id) {\n  try {\n    const r = await fetch(`/api/u/${id}`)\n    return await r.json()\n  } catch {\n    return null                 // ✗ 错误被吃掉，调用方看到的是「成功但为空」\n  }\n}\nasync function withRetry(fn, n = 3) {\n  for (let i = 0; i < n; i++) {\n    try {\n      return await fn()\n    } catch (e) {\n      if (i === n - 1) throw e   // 判据是「抛错」——上层吞了它，这里永远进不来\n    }\n  }\n}",
+      "codeLang": "javascript",
+      "tips": [
+        "`sendBeacon` 只有成功/失败的布尔回执，需要错误信息就换成 `keepalive: true` 的 `fetch` 并挂 `catch`。",
+        "重试/降级这类控制流靠「异常存在」判断，吞错等于把控制流信号一起删掉了。"
+      ],
+      "pitfalls": [
+        "在 `.catch` 里 `return Promise.reject(e)` 却没有下游 handler，把一次错误变成两次报警+零条记录。",
+        "用 `catch { return null }` 统一兜底所有错误，结果重试、熔断、降级全部失效。"
+      ]
+    }
+  ]
+}

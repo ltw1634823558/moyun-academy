@@ -1,0 +1,75 @@
+{
+  "kp_id": "D1.2.2.004",
+  "sections": [
+    {
+      "title": "Promise.all 的三条边界，破一条就会出事",
+      "body": "`Promise.all` 接受的不是「Promise 数组」，而是任意可迭代集合——每个元素在内部先被 `Promise.resolve` 包一层。这带来两个后果：`Promise.all([1, 2, 3])` 合法且立即成功；你往数组里混进一个裸值，它永远不会失败，也不会拖慢任何人。反过来，某个元素的 `then` 实现有毛病（例如从不上报结果），`all` 就跟着永久 pending——`all` 对输入只做「订阅」这一个动作，不做任何校验、不设任何超时。\n\n第二条边界是结果顺序：返回数组的第 `i` 项永远对应输入的 `i`，与谁先完成无关。这个映射稳定是优点，但也让人误判——从结果里完全看不出执行节奏，想知道谁先回来，只能自己在任务内部打点。\n\n第三条边界最常被当成事务：**任何一个元素 reject，`all` 返回的 Promise 立刻 reject，携带第一个失败原因；其余任务照常跑完，结果被丢弃**。没有取消、没有回滚、没有「已发请求撤回」。实测 `Promise.all([Promise.reject(...), delay(80)])` 立刻抛错，而那个 80ms 的任务之后仍会 resolve，只是没人要它的值。所以拿 `all` 做「一批数据库写入」并指望失败即一致是错的——要么手动补偿，要么改用 `allSettled` 逐个检查后决定提交还是回滚。",
+      "code": "const delay = (ms, v) => new Promise(r => setTimeout(() => r(v), ms))\n\nasync function main() {\n  // 1) 裸值被包成已成功的 Promise；结果按输入下标排，不按完成顺序\n  const t0 = Date.now()\n  const out = await Promise.all([delay(60, '慢'), delay(10, '快'), 42])\n  console.log(out)                     // [ '慢', '快', 42 ]\n  console.log('等的是最慢的:', Date.now() - t0 >= 60)\n\n  // 2) 首个 reject 立即短路，但被丢下的任务还在跑\n  const ghost = delay(80, '没人要的结果')\n  try {\n    await Promise.all([Promise.reject(new Error('第 2 个元素立刻失败')), ghost])\n  } catch (e) {\n    console.log('提前失败:', e.message)      // 不等那 80ms\n  }\n  await delay(100)\n  console.log('ghost 已自行 settle，只是结果被丢弃 —— all 不会撤销它')\n}\nmain()",
+      "codeLang": "javascript",
+      "tips": [
+        "记法：`all` 只是一个订阅者——它决定自己何时下结论，决定不了输入何时停。",
+        "要「全部结果」而不是「第一个失败」时换 `allSettled`，它不会替你丢弃任何一项。"
+      ],
+      "pitfalls": [
+        "把 `all` 当分布式事务用，失败时不补偿——其余请求已经生效且不可撤回。",
+        "以为结果数组顺序反映完成先后，用它做进度动画——顺序恒等于输入顺序。"
+      ]
+    },
+    {
+      "title": "allSettled / any / race：各自在什么输入下落地",
+      "body": "这四个组合器的差别可以压缩成「谁有资格给它下结论」：\n\n- `all`：全部 fulfilled → resolve 结果数组；任一 rejected → 立刻 reject 首个原因；空数组立即 resolve `[]`。\n- `allSettled`：对正常可迭代入参**永不 reject**，每项给出 `{ status, value | reason }`；空数组立即 resolve `[]`。它是唯一保证「一定拿到全部结果」的组合器。唯一的例外是入参本身不是可迭代对象：`Promise.allSettled(123)` 返回一个 rejected 的 Promise（`TypeError: not iterable`），**不是同步抛**——拒绝的是入参，不是你传进去的那些任务，所以 `try/catch` 包住调用点抓不到它。\n- `any`：首个 fulfilled → resolve 该值；**全部 rejected → 抛 `AggregateError`**，`errors` 按输入顺序而非失败顺序排列；`any([])` 立刻抛 `AggregateError`，`errors` 长度为 0。注意裸值在 `any` 里等于「必然成功」，因为非 Promise 元素被包成已 fulfilled。\n- `race`：**首个 settle 就算胜负，不管成功还是失败**——所以它可能带着失败 reject 出来。`race([])` 永不 settle，`await` 会永久挂起（实测 Node 直接报 unsettled top-level await 然后挂住）。裸值或已决 Promise 几乎必然赢，因为它们在下一个微任务就落地，快过任何真实异步。\n\n选型只有一条判断链：要全部结果 → `allSettled`；只要全成功 → `all`；要最快的**成功**（多镜像、多数据源） → `any`；要最快的**响应**（超时、首包） → `race`。用 `any` 做超时会出问题——超时那条 `delay` 是 reject，最先落地却不足以让 `any` 结束。",
+      "code": "const ok = v => Promise.resolve(v)\nconst bad = m => Promise.reject(new Error(m))\nconst delay = (ms, v) => new Promise(r => setTimeout(() => r(v), ms))\n\nasync function main() {\n  console.log(await Promise.allSettled([ok(1), bad('x'), 3]))\n  // [{status:'fulfilled',value:1},{status:'rejected',reason:Error: x},{status:'fulfilled',value:3}]\n\n  try { await Promise.any([bad('p'), bad('q')]) }\n  catch (e) { console.log(e.constructor.name, e.errors.map(x => x.message)) }\n  // AggregateError [ 'p', 'q' ] —— 顺序跟输入走，不是失败先后\n\n  try { await Promise.any([]) }\n  catch (e) { console.log('any([]) →', e.constructor.name, e.errors.length, '个错误') }\n\n  // 入参不可迭代时：拿到的是 rejected Promise，不是调用点同步抛\n  await Promise.allSettled(123).catch(e => console.log('入参不是可迭代对象 →', e.constructor.name))\n\n  console.log(await Promise.any([bad('z'), 7]))                // 7：裸值必然成功\n  console.log(await Promise.race([delay(30, '慢'), '裸值']))     // 裸值先赢\n\n  try { await Promise.race([bad('先拒'), delay(30, '慢成功')]) }\n  catch (e) { console.log('race 的失败也是结果:', e.message) }\n\n  // Promise.race([]) 永不 settle，别在等结果的路径上出现\n}\nmain()",
+      "codeLang": "javascript",
+      "tips": [
+        "`allSettled` 的返回值仍要逐个看 `status`——不 reject 不等于成功。",
+        "超时用 `race` 而不是 `any`：超时是失败，`any` 会等下一个成功。"
+      ],
+      "pitfalls": [
+        "`race([])` 或过滤后变空的数组直接进 `race`——整条链路永久挂起，没有任何报错。",
+        "用 `any` 实现「多数成功」，其实它只要一个成功就结束，失败的那些会被直接忽略。"
+      ]
+    },
+    {
+      "title": "同一个 Promise 塞进两个组合器：各自结算，互不影响",
+      "body": "Promise 是「值的时间容器」，组合器只是它的订阅者。同一个实例同时被 `Promise.all` 和 `Promise.race` 订阅时，两份订阅各自独立结算：`race` 里输掉只影响 `race` 返回的那个新 Promise，不会改变输入的状态，也不会撤销它；`all` 那边照样等齐全部、照样会因为这份共享的 rejection 而失败。\n\n这条性质有两面。好处是同一个请求可以既进业务组合、又进耗时统计或埋点，不用重复发起。坏处是它直接否掉一个常见直觉：**「用 race 加超时就能救 all」是错的**——超时只是让 `race` 那份提前下结论，`all` 那份订阅还挂在那里，共享 promise 最终失败时它照样 reject；如果你只 `await` 了 `race` 的结果，`all` 分支就成了一条没人接管的链。\n\n第二个后果更隐蔽：任何一个你额外挂上去的派生链（`.then` 打点、`.finally` 清计时器）都是新的 Promise，需要自己的失败处理。实测中 `Promise.race([慢请求, 超时])` 本身会吸收输掉那一侧的 rejection（`race` 内部给每个输入都挂了 handler），所以真正冒 `unhandledRejection` 的往往是这些旁挂分支，而不是 `race` 本身。要区分「我给这份 promise 挂了几个消费者」，而不是「它在几个组合器里出现过」。",
+      "code": "const delay = (ms, v) => new Promise(r => setTimeout(() => r(v), ms))\n\nasync function main() {\n  const shared = delay(50, 'shared 的结果')\n\n  // 同一份 promise 两个消费者\n  const raceSide = Promise.race([shared, delay(10, 'race 抢先')])\n  const allSide = Promise.all([shared])\n\n  console.log(await raceSide)   // race 抢先\n  console.log(await allSide)    // [ 'shared 的结果' ] —— 照样等齐 50ms\n\n  // race 赢不了失败那一侧：共享那份失败时，all 还是会被打穿\n  const boom = delay(50).then(() => { throw new Error('共享那份失败了') })\n  console.log(await Promise.race([boom, delay(10, '还是我先')]))\n  await Promise.all([boom]).catch(e => console.log('all 侧依然 reject:', e.message))\n}\nmain()",
+      "codeLang": "javascript",
+      "tips": [
+        "想让超时真正「救下」一条链路，超时判断必须包在消费结果的唯一入口上，而不是给共享 promise 再加一个 race。",
+        "同一个 Promise 被 N 个消费者使用时，要数的是派生链数量，不是它出现过几次。"
+      ],
+      "pitfalls": [
+        "以为 race 抢先就能「取消」另一个消费者的等待——状态与订阅是两件事。",
+        "只 await 了 race 那一侧，all 那一侧的派生链没挂 catch，控制台冒出 `UnhandledPromiseRejection`。"
+      ]
+    },
+    {
+      "title": "为什么 for + await 天然串行，限流器怎么写才保序",
+      "body": "`for (const id of ids) { await fetch(id) }` 的问题不在 `await` 慢，而在于**下一个任务根本没有被创建**：`fetch(id)` 这段表达式要等本轮 `await` 落地后才求值，所以任一时刻只有一个请求在空中。实测 4 个耗时 120/80/60/40ms 的任务：串行 336ms（≈求和），`Promise.all(map)` 123ms（≈最大值）。判断是串行还是并发，看耗时贴着 sum 还是 max，不用读代码。\n\n`Promise.all(ids.map(...))` 换来了并发，但**没有上限**：1000 个 id 就是 1000 个请求同时发出，服务端限流、连接池耗尽、手机端直接 OOM。真实场景需要的是「最多 N 个在飞」的窗口。\n\nWorker pool 的写法是：预分配一个长度等于任务数的结果数组，开 `min(limit, n)` 个 runner，所有 runner 共享一个游标 `next`，各自 `next++` 取任务直到越界，`await Promise.all(runners)` 等的是 runner 退出而不是任务个数。两个关键点：用**下标写入**结果数组（`results[i] = ...`）而不是 `push`，顺序天然等于输入顺序；`next++` 是同步读改写，JS 单线程保证不会重号，不需要锁。实测 10 个任务、`limit=3` 得 158ms，串行 355ms；若改用 `push` 收集，4 个任务会得到 `[1, 3, 2, 0]` 这种完成顺序。",
+      "code": "const delay = (ms, v) => new Promise(r => setTimeout(() => r(v), ms))\nconst task = (cost, id) => delay(cost, `job${id}`)\n\nasync function pool(items, limit, worker) {\n  const results = new Array(items.length)   // 预分配：按下标写，天然保序\n  let next = 0\n  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {\n    while (next < items.length) {\n      const i = next++                      // 同步取号，单线程不会重号\n      results[i] = await worker(items[i], i)\n    }\n  })\n  await Promise.all(runners)                // 等的是 runner 退出，不是任务数\n  return results\n}\n\nasync function main() {\n  const costs = [90, 10, 70, 20, 50, 5, 40, 15, 30, 25]\n  let t = Date.now()\n  for (let i = 0; i < costs.length; i++) await task(costs[i], i)\n  console.log('for + await 串行:', Date.now() - t, 'ms   （≈求和）')\n\n  t = Date.now()\n  const out = await pool(costs, 3, task)\n  console.log('limit=3 限流:', Date.now() - t, 'ms   （≈分组后的最长组）')\n  console.log('顺序与输入一致:', out.every((v, i) => v === `job${i}`))\n\n  // 反例：push 收集 = 完成顺序\n  const chaos = []\n  await pool(costs.slice(0, 4), 4, async (cost, i) => { await delay(cost); chaos.push(i) })\n  console.log('push 收集顺序:', chaos)     // 例如 [ 1, 3, 2, 0 ]\n}\nmain()",
+      "codeLang": "javascript",
+      "tips": [
+        "测并发是否生效：记录总耗时，和 sum / max 各比一次就知道，别靠读代码。",
+        "限流器里 worker 抛错会让 `Promise.all(runners)` 整体 reject——其余 runner 还在跑，和 `all` 的语义一致。"
+      ],
+      "pitfalls": [
+        "`for...of` + `await` 写批量请求，循环里明明有多个任务，实际全程单飞。",
+        "用 `push` 收集限流结果再按下标取——顺序是完成顺序，业务数据全错位。"
+      ]
+    },
+    {
+      "title": "三个踩过的坑：卡死、伪并发、迟到的 rejection",
+      "body": "**一、`all` 里混进一个永不 settle 的请求，整批永久卡死。** 连接被中间设备吞掉、服务端收了请求不回包、自己写的 `new Promise` 某条分支忘了 `resolve`——任何一种都让 `all` 永远 pending。它不是「慢」，是没有终点，`await` 之后再也不会往下走，日志也停在上一行。必须自己包超时：`race` 一个会 reject 的计时器。计时器的 `reject` 用 `new Promise((_, reject) => setTimeout(...))` 写，并保留 `timer` 引用，在 `finally` 里 `clearTimeout`——Node 里悬着的计时器会拖住进程退出，浏览器里则是白白多压一个回调。\n\n**二、`for (const id of ids) { await fetch(id) }` 以为在并发其实在串行。** 症状是「单条 200ms，10 条变 2 秒」，而接口监控上全程只有一个请求在飞。同类反例是 `ids.forEach(async id => { await handle(id) })`——`forEach` 同步遍历完就返回 `undefined`，一条都不等，`await` 它等于什么也没等。\n\n**三、`race` 当超时用，迟到的 rejection 没人要。** 实测 `race` 自己会吸收输掉那一侧的 rejection，真正的 `unhandledRejection` 来自你**另外挂的派生链**：为了打点写 `p.then(v => log(v))`、为了清计时器写 `p.finally(...)`，这些新 Promise 各自需要失败处理。在 Node 里可能是进程级警告甚至退出，在浏览器里只在控制台留一行红字，业务侧毫无感知。修法有两条：给每条旁挂链补 `.catch(() => {})`；或者改用 `AbortController` 真取消，让请求以 `AbortError` 正常失败，而不是留一个还在飞的孤儿。",
+      "code": "const delay = (ms, v) => new Promise(r => setTimeout(() => r(v), ms))\nconst never = () => new Promise(() => {})        // 永不 settle，模拟被吞的请求\nprocess.on('unhandledRejection', e => console.log('>>> unhandledRejection:', e.message))\n\n// 坑 1 的修法：整批套超时，并顺手给输入挂一次空 catch 吸收迟到失败\nfunction withTimeout(p, ms, tag) {\n  p.catch(() => {})\n  let timer\n  const overtime = new Promise((_, reject) => {\n    timer = setTimeout(() => reject(new Error(`超时:${tag}`)), ms)\n  })\n  return Promise.race([p, overtime]).finally(() => clearTimeout(timer))\n}\n\nasync function main() {\n  // 坑 1：不包超时就是永久挂起\n  try {\n    await withTimeout(Promise.all([delay(50, 'ok'), never()]), 150, 'batch')\n  } catch (e) {\n    console.log(e.message, '—— 整批被兜住，而不是挂死')\n  }\n\n  // 坑 3：race 吸收输掉那侧，炸的是旁挂的派生链\n  const slow = delay(80).then(() => { throw new Error('慢请求自己失败了') })\n  slow.then(v => console.log('耗时上报', v))       // ← 没有 catch 的派生链\n  await withTimeout(slow, 30, 'slow').catch(e => console.log('外层只看到:', e.message))\n  await delay(150)\n  console.log('主流程早就结束了，红字才刚冒出来')\n}\nmain()",
+      "codeLang": "javascript",
+      "tips": [
+        "凡是「等一下就有结果」的外部资源，都要有超时；`all` 不会替你加。",
+        "旁挂派生链是独立 Promise——`p.then(f)` 的失败归 `p.then(f)` 管，不归 `p` 的 catch 管。"
+      ],
+      "pitfalls": [
+        "给 `race` 那层写了 `.catch` 就以为万事大吉，旁挂的打点链照样漂成 `unhandledRejection`。",
+        "超时包装只 `clearTimeout` 不管孤儿请求——没有 `AbortController`，连接还在占用，限流器里这等于泄漏一个名额。"
+      ]
+    }
+  ]
+}
