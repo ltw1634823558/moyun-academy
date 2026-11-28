@@ -1,0 +1,47 @@
+{
+  "kp_id": "D1.1.5.005",
+  "sections": [
+    {
+      "title": "引用计数是主力，不是全部",
+      "body": "CPython 的垃圾回收是**两层机制**，理解这两层才知道什么时候内存会被释放。\n\n**第一层：引用计数。** 每个对象有个计数器，记录有多少个引用指向它。\n\n- 赋值 `a = obj` → 计数 +1\n- 引用消失（重新赋值、`del`、函数返回）→ 计数 -1\n- 计数降到 **0** → 立刻释放，立即执行 `__del__`\n\n这一层是实时的，大部分对象都靠它回收。所以 CPython 里「对象啥时候被释放」通常很确定——不像 Java 要等 GC。\n\n**第二层：循环垃圾回收器。** 引用计数有个死穴——**循环引用**。\n\n如果 A 引用 B、B 引用 A，那么即使外部没人引用它们，两者计数都是 1，永远不会归零，内存就泄漏了。这时需要第二层：分代回收器周期性扫描，找出「只被彼此引用」的对象组并回收。",
+      "code": "import sys\n\na = []\nprint(sys.getrefcount(a))   # 2（a 本身 + getrefcount 的参数）\n\nb = a\nprint(sys.getrefcount(a))   # 3\n\ndel b\nprint(sys.getrefcount(a))   # 2 —— 计数减一\n\n# 循环引用\nclass Node:\n    def __init__(self):\n        self.peer = None\n\nx = Node(); y = Node()\nx.peer = y; y.peer = x        # 互相引用\ndel x, y                      # 引用计数都不为 0，靠分代 GC 回收",
+      "codeLang": "python",
+      "tips": [
+        "`sys.getrefcount()` 返回值总比预期多 1，因为它自己的参数也算一个引用。",
+        "想确认对象是否被回收，用 `weakref.ref` 观察，不要靠 print。"
+      ],
+      "pitfalls": [
+        "循环引用不一定是明显的一对一：长链表、树结构回指父节点、闭包捕获自身，都会造成循环。",
+        "带 `__del__` 的对象在循环里早期 Python 版本无法回收（现在可以，但仍不推荐依赖）。"
+      ]
+    },
+    {
+      "title": "分代回收为什么这样设计",
+      "body": "扫描全堆找循环引用很贵。CPython 用了一个经验性假设：**大多数对象活得很短，少数活得很长**。\n\n于是把对象分成三代：\n\n- **第 0 代**：新创建的对象。回收最频繁（默认每 700 次分配触发一次）\n- **第 1 代**：第 0 代扫描后仍活着的对象搬上来。扫描频率低一些\n- **第 2 代**：更长寿的。很少扫描\n\n这样大部分无用对象在第 0 代就被清掉，长寿对象很少被反复检查，整体开销大幅降低。\n\n可调参数在 `gc` 模块：`gc.get_threshold()` 看阈值，`gc.set_threshold()` 改。`gc.collect()` 手动触发一次完整回收。\n\n要不要手动调？**绝大多数情况不需要**。极少数场景：批处理程序跑一段后集中释放大量对象、或者内存敏感的服务需要精确控制峰值。\n\n还有个重要开关：`gc.disable()`。如果程序里有大量长寿对象和复杂结构，关掉自动 GC 靠引用计数（再周期性手动 collect）可能更快——但这属于高级优化，先测量再改。",
+      "code": "import gc\n\nprint(gc.get_threshold())      # (700, 10, 10)\nprint(gc.get_count())          # 当前各代计数\n\ngc.collect()                   # 手动全量回收\nprint(gc.garbage)              # 无法回收的对象（通常为空）\n\n# 临时关闭自动 GC（谨慎）\n# gc.disable()\n# ... 批量操作 ...\n# gc.collect()\n# gc.enable()",
+      "codeLang": "python",
+      "tips": [
+        "怀疑内存泄漏时，先 `gc.collect()` 再量内存——如果降下来了说明是回收不及时，不是泄漏。",
+        "用 `objgraph` 库能画出对象引用图，定位循环引用最直观。"
+      ],
+      "pitfalls": [
+        "调大阈值可能让内存峰值变高；调小会让 GC 频繁跑，CPU 占用上升。",
+        "`gc.disable()` 后忘了手动 collect，长时间运行的程序会持续涨内存。"
+      ]
+    },
+    {
+      "title": "真实的内存泄漏长什么样",
+      "body": "Python 有 GC，为什么还会泄漏？因为泄漏的本质是「**有引用指向，但业务上不再需要**」——GC 只看引用，不懂业务。\n\n常见的四类：\n\n**一、全局容器持续增长。** 缓存字典只增不删、事件监听器注册后不注销、`functools.lru_cache` 加了 `maxsize=None` 又用无限多的参数调用。\n\n**二、闭包或 lambda 捕获了大对象。** 一个小的回调函数捕获了整个 DataFrame，回调活着，DataFrame 就活着。\n\n**三、循环引用 + 自定义 `__del__`。** 老版本 Python 里带 `__del__` 的循环对象无法被分代 GC 回收。\n\n**四、C 扩展没释放。** 某些库的内部缓存、或用了 `ctypes` 分配内存却没 free。\n\n排查顺序：先用 `tracemalloc` 看是哪类对象在涨，再用 `objgraph` 看谁引用着它们。别凭感觉猜。",
+      "code": "import tracemalloc\n\ntracemalloc.start()\n# ... 跑一段业务逻辑 ...\nsnapshot = tracemalloc.take_snapshot()\nfor stat in snapshot.statistics('lineno')[:5]:\n    print(stat)          # 按分配位置排序的 TOP 5\n\n# 典型泄漏：缓存无限增长\n_cache = {}\ndef get(key):\n    if key not in _cache:\n        _cache[key] = compute(key)    # 只增不删\n    return _cache[key]\n\n# 修法：用 functools.lru_cache(maxsize=1000) 或 weakref.WeakValueDictionary",
+      "codeLang": "python",
+      "tips": [
+        "缓存用 `functools.lru_cache(maxsize=N)` 或 `weakref.WeakValueDictionary`——后者允许对象被回收。",
+        "注册回调时记着对应的注销逻辑，或改用 `weakref.WeakMethod`。"
+      ],
+      "pitfalls": [
+        "`lru_cache(maxsize=None)` 配无限多的参数值，等于构造一个无限字典。",
+        "用 id() 做缓存键很危险——对象回收后 id 会被复用，命中错误数据。"
+      ]
+    }
+  ]
+}
