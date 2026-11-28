@@ -113,16 +113,21 @@ class SettingsViewModel @Inject constructor(
     // 这两个入口此前完全缺失：BackupUseCase 只在 DI 里注册，UI 层零调用（真机走查坐实）。
     // 后果是数据只有「清空」一个出口，换机或重装即丢全部进度。
 
-    /** 导出到用户在系统文件选择器里指定的位置（明文 JSON，可换机带走）。 */
-    fun exportTo(uri: Uri) {
-        val name = _ui.value.exportFileName
+    /**
+     * 导出到用户在系统文件选择器里指定的位置（明文 JSON，可换机带走）。
+     *
+     * [displayName] 由界面传入用户实际选定的文件名——早期版本回显的是内部默认名
+     * `moyun-backup.moyun`，与真实落盘的 `.json` 不符，用户会以为导出失败。
+     */
+    fun exportTo(uri: Uri, displayName: String? = null) {
+        val name = displayName ?: _ui.value.exportFileName
         viewModelScope.launch {
             _ui.value = _ui.value.copy(busy = true)
             backup.exportTo(uri, name)
                 .onSuccess { r ->
                     _ui.value = _ui.value.copy(
                         busy = false,
-                        message = "已导出 ${r.fileName}（${r.bytes / 1024} KB）"
+                        message = "已导出 ${r.fileName}（${"%.0f".format(r.bytes / 1024.0)} KB）"
                     )
                 }
                 .onFailure { e ->
@@ -252,9 +257,11 @@ fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
         // J2 数据重置
         // 备份导出 / 恢复：数据唯一的迁移出口。没有它，换机或重装即丢全部进度。
         Section("备份与恢复") {
+            // 记住用户在选择器里最终用的文件名，用于成功提示回显（不能回显内部默认名）。
+            var pendingExportName by remember { mutableStateOf<String?>(null) }
             val exportLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.CreateDocument("application/json")
-            ) { uri -> if (uri != null) vm.exportTo(uri) }
+            ) { uri -> if (uri != null) vm.exportTo(uri, pendingExportName) }
             val importLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.OpenDocument()
             ) { uri ->
@@ -266,11 +273,11 @@ fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
 
             Button(
                 onClick = {
-                    exportLauncher.launch(
-                        "moyun-backup-" +
-                            java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US)
-                                .format(java.util.Date()) + ".json"
-                    )
+                    val name = "moyun-backup-" +
+                        java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US)
+                            .format(java.util.Date()) + ".json"
+                    pendingExportName = name
+                    exportLauncher.launch(name)
                 },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = !ui.busy
