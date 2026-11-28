@@ -20,26 +20,40 @@ import com.moyun.academy.core.data.KpContent
 import com.moyun.academy.core.data.KpContentRepository
 import com.moyun.academy.core.data.KpSection
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 data class LearnUiState(
     val loading: Boolean = true,
-    val content: KpContent? = null
+    val content: KpContent? = null,
+    /** 该知识点配的分步可视化（没有就是 null，讲义页不画那块）。 */
+    val visual: com.moyun.academy.core.domain.VisualSpec? = null
 )
 
 @HiltViewModel
 class LearnViewModel @Inject constructor(
-    private val kpContentRepo: KpContentRepository
+    private val kpContentRepo: KpContentRepository,
+    private val visualRepo: com.moyun.academy.core.data.VisualSpecRepository,
+    private val prefsStore: com.moyun.academy.core.data.PrefsStore
 ) : ViewModel() {
     private val _ui = kotlinx.coroutines.flow.MutableStateFlow(LearnUiState())
     val ui: kotlinx.coroutines.flow.StateFlow<LearnUiState> = _ui
+
+    /** 减少动效：开着时可视化降级为手动翻页。 */
+    val reduceMotion: StateFlow<Boolean> = prefsStore.prefs
+        .map { it.reduceMotion }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     fun load(kpId: String) {
         viewModelScope.launch {
             _ui.value = LearnUiState(
                 loading = false,
-                content = kpContentRepo.get(kpId)
+                content = kpContentRepo.get(kpId),
+                visual = visualRepo.get(kpId)
             )
         }
     }
@@ -62,6 +76,7 @@ fun KnowledgeDetailScreen(
     vm: LearnViewModel = hiltViewModel()
 ) {
     val ui by vm.ui.collectAsState()
+    val reduceMotion by vm.reduceMotion.collectAsState()
     LaunchedEffect(kpId) { vm.load(kpId) }
 
     val content = ui.content
@@ -109,6 +124,12 @@ fun KnowledgeDetailScreen(
                 }
             }
             Spacer(Modifier.height(14.dp))
+
+            // 分步动画：有配就画，没有就整块不出现（不留空框）
+            ui.visual?.let { spec ->
+                StepVisualizer(spec = spec, reduceMotion = reduceMotion)
+                Spacer(Modifier.height(14.dp))
+            }
 
             if (!hasLesson) {
                 // ---- 诚实降级：没有正文就明说 ----
