@@ -1,0 +1,80 @@
+{
+  "kp_id": "D1.2.5.005",
+  "sections": [
+    {
+      "title": "先分类，再处理：两类错误走两条完全不同的路",
+      "body": "「错误处理」不是一条统一的管线，处理动作由**错误类别**决定，而不是由「出错了」这个事实决定。分类只有两桶：\n\n**可恢复错误**——网络抖动、超时、限流、锁冲突、校验不通过。它们的共同特征是「同样的调用，换个时机/换个参数就可能成功」，所以处理动作是重试、退避、降级到缓存、提示用户改输入。\n\n**不可恢复错误**——`TypeError`、断言失败、字段拼错、必填参数缺失。它们共同特征是「代码写错了，重试一万次结果一样」，处理动作只有一个：**让它带着现场尽快暴露**。\n\n这两桶混用会产生两种反向事故。把编程错误 catch 掉重试：三次无效请求掩盖了真 bug，日志里连一条错误都没有，最后表现为「偶发白屏」，没人能查。把网络抖动当致命错误：一次超时就把整个页面切到「加载失败」终态，用户手动刷新才好——而这本来值得重试两次。\n\n判定不能靠 `message` 文本匹配（文案随时会改、还会被本地化），只能靠结构化字段：`instanceof 自定义错误类`、`code`、HTTP `status`。下一节给的就是这套字段的载体。",
+      "code": "// 实测（Node v24.14.0）：盲重试 vs 按类型重试\nconst RETRYABLE = new Set(['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN'])\n\nasync function retryClassified(fn, n = 3) {\n  for (let i = 0; i < n; i++) {\n    try {\n      return await fn()\n    } catch (e) {\n      // 不可重试的一律立刻上抛：分类在这里发生，重试只是分类的后果\n      if (!RETRYABLE.has(e.code)) throw e\n      if (i === n - 1) throw e\n    }\n  }\n}\n\n// 实测输出（三个用例各自独立计数，避免异步交错污染）\n// 盲重试 400 → 请求次数: 3 | invalid param      ← 三次无效请求，参数错误不会因为重试变对\n// 分类后 400 → 请求次数: 1 | invalid param      ← 立刻上抛，一次都没多打\n// 抖动重试   → 请求次数: 2 | {\"ok\":true}        ← 抖动重试一次就成功\n\n// 编程错误也走同一条判据：isRetryable 用 instanceof + code 判断\nfunction isRetryable(e) {\n  return e instanceof AppError && e.code === 'NET_TIMEOUT'\n}\n// 实测：resp.data 为 undefined 引发 TypeError 时 attempts = 1\n// （TypeError 不是 AppError，第一次就被上抛，不会被重试糊住）",
+      "codeLang": "javascript",
+      "tips": [
+        "分类判据写在错误对象上（`instanceof` + `code`），不写在 `message` 文本里——文案会改，字段不会。",
+        "重试函数的第一行应该是「这个错误可重试吗」，而不是「还剩几次」。",
+        "实测过的判定：4xx（参数错误）一次都不该重试；`ECONNRESET`/`ETIMEDOUT` 这类才进重试表。"
+      ],
+      "pitfalls": [
+        "写 `for (let i = 0; i < 3; i++) { try { return await fn() } catch {} }` —— 参数错误、鉴权失败、编程错误全被重试三遍，放大无效请求。",
+        "把 `TypeError` 也放进重试表，以为「多试几次可能就好了」——编程错误的重试结果恒定，只是把崩溃推迟到第三次。"
+      ]
+    },
+    {
+      "title": "错误对象必须留下现场：code / context / cause，以及 `catch` 里的 `unknown`",
+      "body": "`throw '出错了'` 为什么必须禁止？实测一个 `throw '出错了'` 被 catch 后：`typeof e === 'string'`、`e instanceof Error === false`、`e.message === undefined`、`e.stack === undefined`。也就是说——**栈丢了、无法分类、无法 instanceof、连打印都只能打印一句不知道来自哪行的话**。上游任何「按类型决定动作」的代码到了这里全部失效，只剩字符串比对这种最脆的判据。\n\n`new Error(msg, { cause })` 是 ES2022 标准，`cause` 是真正的属性而不只是约定：它把「底层为什么失败」挂在新错误上，于是每层都能加一句人话而不丢根因。实测一条三层链的深度是 3，可以一路走到底打印完整原因。\n\n`code` 承载机器可读的分类（`NET_TIMEOUT` / `VALIDATION_FAILED`），`context` 承载这次失败的现场（`userId`、`url`、重试次数）。三者分工明确：`message` 给人看，`code` 给代码看，`context` 给排查看。\n\n还有一个必须说清的细节：TS 4.4+ 起 `catch (e)` 的 `e` 是 `unknown` 而不是 `any`，这是对的——它逼你先收窄再访问属性。正确写法是 `e instanceof Error ? e : new Error(String(e))`，把任何形态的抛出物归一化成一个真正的 `Error`，而不是 `(e as any).message` 把检查关掉。",
+      "code": "class AppError extends Error {\n  constructor(message, { code, cause, context } = {}) {\n    super(message, { cause })\n    this.name = 'AppError'\n    this.code = code\n    this.context = context\n  }\n}\n\nconst net = new AppError('请求用户资料失败', {\n  code: 'NET_TIMEOUT',\n  context: { userId: 42, url: '/api/u/42' },\n  cause: new Error('connect ETIMEDOUT'),\n})\n// 实测输出\n// A1 name: AppError\n// A2 instanceof Error: true | instanceof AppError: true\n// A3 code: NET_TIMEOUT | context: {\"userId\":42,\"url\":\"/api/u/42\"}\n// A4 cause.message: connect ETIMEDOUT\n// A5 has stack: true\n// A6 cause instanceof AppError: false   ← 底层原生错误不是你的类，别按类判断底层\n// A7 cause chain depth: 3               ← 可一路追溯\n\n// 禁止的写法，实测后果\nfunction throwString() { throw '出错了' }\ntry { throwString() } catch (e) {\n  // B1 typeof: string\n  // B2 instanceof Error: false\n  // B3 e.message: undefined\n  // B4 e.code: undefined\n  // B5 has stack: undefined\n}\n\n// catch 变量的 unknown 收窄：唯一正确的归一化入口\nfunction toAppError(e, code = 'UNKNOWN', context) {\n  const cause = e instanceof Error ? e : new Error(String(e))\n  return new AppError(cause.message, { code, context, cause })\n}",
+      "codeLang": "javascript",
+      "tips": [
+        "三字段分工：`message` 人看、`code` 代码判断、`context` 排查还原现场；缺 `code` 就只能字符串匹配。",
+        "`cause` 是可枚举吗？不是——实测 `Object.prototype.propertyIsEnumerable.call(err, 'cause')` 为 `false`，序列化时要显式取。",
+        "`catch (e)` 的 `e` 是 `unknown`（TS 4.4+）：这不是麻烦，是迫使你在入口处做唯一一次归一化。"
+      ],
+      "pitfalls": [
+        "`throw { code: 'E1' }` 或 `throw '出错了'` —— 看起来信息更「干净」，实际丢掉栈，且 `instanceof Error` 为 false，上层任何分类逻辑全部落空。",
+        "`catch (e: any) { return e.message }` —— 用 `any` 抹掉 `unknown`，字符串抛出物照样返回 `undefined`，崩溃点被推到几百行之外。"
+      ]
+    },
+    {
+      "title": "边界兜底一次，内部只上浮：分层不是层层 try",
+      "body": "「每层都写 try/catch」是错误链被切碎的直接原因。实测三层各 catch 一次再各自重新 `new Error('...')`：顶层拿到的 `message` 是「操作失败」，`cause` 是 `undefined`，原始的 `TypeError: Cannot read properties of undefined` 已经**完全不可见**，事后连「这是编程错误还是网络错误」都判断不了——分类能力在第二层就死了。\n\n正确结构是**一条边界、多层上浮**：\n\n- **边界层**（HTTP 响应解析、表单输入、文件/DB 读写、第三方 SDK 回调）做唯一一次彻底的兜底与归一化：判断状态码、断言响应形状、把各种原生错误统一转成 `AppError` 并挂上 `cause` 与 `context`。这里是「世界上所有脏东西进入系统」的位置，只有这里需要防御性代码。\n- **内部层**（业务逻辑、状态计算、渲染前的数据整形）不写 `catch`。数据已经是归一化后的形状，出错就是真出错，`throw` 原样冒泡。\n\n判断某层该不该写 `catch` 的判据只有一条：**这一层能不能对错误做出决定**。不能决定（既不重试、也不降级、也不转换）就说明它只是在转述，转述必然丢信息。\n\n需要转换语义时可以 wrap，但必须带 `cause`——`throw new AppError('保存失败', { cause: e, context: { noteId } })`。加了 `cause` 的 wrap 是补充信息，不加 `cause` 的 wrap 是销毁证据。",
+      "code": "// 实测：三层各自 catch 并重新 new Error → 现场切断\nasync function fetchLayer() {\n  try { throw new TypeError('Cannot read properties of undefined (reading \"rows\")') }\n  catch (e) { throw new Error('查询失败') }        // ✗ 没带 cause\n}\nasync function repoLayer() {\n  try { return await fetchLayer() }\n  catch (e) { throw new Error('操作失败') }        // ✗ 又切一刀\n}\ntry { await repoLayer() } catch (e) {\n  // 实测输出\n  // G1 顶层看到: 操作失败\n  // G2 顶层看到 cause: undefined\n  // G3 原始类型是否还可见: false\n  // G4 能否分类: false\n}\n\n// ✓ 边界归一化一次，内部只上浮\nasync function fetchUser(id) {                    // 边界层：唯一兜底点\n  let res\n  try {\n    res = await fetch(`/api/u/${id}`)\n  } catch (e) {\n    throw toAppError(e, 'NET_UNAVAILABLE', { userId: id })   // 网络 → 可恢复\n  }\n  if (!res.ok) {\n    throw new AppError('读取用户失败', { code: `HTTP_${res.status}`, context: { userId: id } })\n  }\n  const body = await res.json()\n  if (!body || typeof body !== 'object') {\n    throw new AppError('响应形状非法', { code: 'BAD_SHAPE', context: { userId: id } })\n  }\n  return body\n}\n\nfunction renderName(user) {                       // 内部层：不 catch，不吞\n  return user.name.toUpperCase()\n}",
+      "codeLang": "javascript",
+      "tips": [
+        "自检问句：这个 catch 里有没有「重试 / 降级 / 转换」三件事之一？一件都没有 → 删掉，让它冒泡。",
+        "wrap 时带上 `cause` 才算补充信息；不带 `cause` 的 wrap 是把原始堆栈和类型一起丢掉。",
+        "边界位置是固定的四个：API 响应、用户输入、IO、第三方回调。其余地方的 try/catch 都该被质疑。"
+      ],
+      "pitfalls": [
+        "三层各写一遍 `catch { throw new Error('操作失败') }`，最后整个团队只知道「操作失败」，不知道失败在查询、序列化还是渲染。",
+        "在内部层写 `catch { return [] }` 当默认值——空数组流到渲染层变成「暂无数据」，用户以为真的没数据，实际是请求挂了。"
+      ]
+    },
+    {
+      "title": "用户看的文案与开发者看的日志，是两套独立产物",
+      "body": "同一条错误要产出两份内容，且**必须是不同字符串**：\n\n给用户的一份要求是「可执行动作」。`TypeError: Cannot read properties of undefined (reading 'rows')` 对用户毫无意义——他不知道 `rows` 是什么，也无法采取任何行动。`数据加载失败，请稍后重试` / `网络不可用，请检查连接` 才是有用的。用户文案必须包含两件事：**发生了什么**（加载失败）+ **你能做什么**（重试 / 检查网络）。\n\n给开发者的一份要求是「可定位」。它需要 `code`（分类）、`stack`（位置）、`cause` 链（根因）、`context`（哪个 userId、哪个接口）。少任何一样，排查就得靠猜。\n\n这里有个必须知道的坑：**`JSON.stringify(err)` 不是错误日志的正确序列化方式**。实测一个带 `cause` 的 `AppError`，`JSON.stringify` 的输出是 `{\"name\":\"AppError\",\"code\":\"NET_TIMEOUT\"}`——`message`、`stack`、`cause` 全部丢失，因为 Error 的这三个属性都是不可枚举的（实测 `propertyIsEnumerable` 均为 `false`，`Object.keys(err)` 只有 `name,code`）。直接 `console.log(err)` 看着有栈，一旦走了 JSON 序列化进日志系统就只剩两个字段。\n\n所以日志层要**显式构造**记录对象：把 `name/message/code/context/stack` 和 `cause` 链逐层展开成纯对象再序列化。顺带一提，`cause` 如果被反向引用成环，`JSON.stringify` 会直接抛 `TypeError: Converting circular structure to JSON`——日志代码自己崩掉，是另一种「处理错误时又出错误」。",
+      "code": "// 实测：JSON.stringify 把现场吃掉\nclass AppError extends Error {\n  constructor(m, o = {}) { super(m, { cause: o.cause }); this.name = 'AppError'; this.code = o.code }\n}\nconst e = new AppError('请求失败', { code: 'NET_TIMEOUT', cause: new TypeError('x is undefined') })\n// F1 JSON.stringify(err): {\"name\":\"AppError\",\"code\":\"NET_TIMEOUT\"}\n// F2 Object.keys(err): name,code\n// F3 message 可枚举: false\n// F4 朴素日志丢掉的字段: message,stack,cause\n// F5 String(err): AppError: 请求失败\n\n// ✓ 两套产物，分别设计\nconst USER_TEXT = {\n  NET_UNAVAILABLE: '网络不可用，请检查连接后重试',\n  NET_TIMEOUT: '请求超时，请稍后重试',\n  BAD_SHAPE: '数据格式异常，请更新到最新版本',\n  UNKNOWN: '出了点问题，请稍后重试',\n}\n\nfunction userMessage(err) {\n  return USER_TEXT[err.code] ?? USER_TEXT.UNKNOWN   // 绝不用 err.message\n}\n\nfunction toLogRecord(err, maxDepth = 5) {          // 开发者可读：显式展开 cause 链\n  const chain = []\n  let cur = err\n  let depth = 0\n  while (cur instanceof Error && depth++ < maxDepth) {\n    chain.push({ name: cur.name, message: cur.message, code: cur.code, context: cur.context, stack: cur.stack })\n    cur = cur.cause\n  }\n  return { chain, causeDepth: chain.length }\n}\n\nconsole.log(JSON.stringify(toLogRecord(e)).length > 0)   // true，且含 message/stack",
+      "codeLang": "javascript",
+      "tips": [
+        "UI 里出现 `err.message` 就是这两个产物被合并的信号——用户文案必须来自 `code → 文案` 的映射表。",
+        "日志落盘/上报前必须转成纯对象：`JSON.stringify(Error)` 实测只剩 `name` 与自定义字段。",
+        "`toLogRecord` 的 `maxDepth` 不是洁癖：`cause` 反向引用成环时 `JSON.stringify` 会抛错，日志代码自己先崩。"
+      ],
+      "pitfalls": [
+        "`toast.error(err.message)` —— 把内部实现细节直接展示给用户，同时暴露字段名、库名和代码结构。",
+        "`logger.error(JSON.stringify(err))` —— 看着像记了日志，实际 `message`/`stack`/`cause` 全被不可枚举性吞掉，线上只有两个字段可查。"
+      ]
+    },
+    {
+      "title": "三个现场：只 log 不处理、return null、把 unknown 当 any",
+      "body": "**一、`catch (e) { console.log(e) }`**。它既没恢复也没上报，等于静默吞掉。实测这个 catch 块走完后，函数隐含返回 `undefined`（实测返回值为 `undefined`），调用方拿到的是「成功但没数据」——于是没人知道这里失败过，线上永远不缺这条日志，缺的是「有人看见」这个动作。至少要有 `report(e)` 再 `throw e`，或者明确写下「这里静默降级为 X」并注释为什么可以。\n\n**二、`catch (e) { return null }`**。`null` 会一路流到渲染层，把崩溃点推到离根因几十行远的地方。实测：`loadNull()` 返回 `null`，下一个 `u.name` 立刻抛 `TypeError: Cannot read properties of null (reading 'name')`——而根因是「DB down」。堆栈指向渲染层的那一行，你从那里回溯要跨越数据层、服务层两层，中间每一层的 `catch` 都已经把信息销毁了。返回 `null` 的代价是**一个错误变成两个**：原始错误（不可见）+ 下游 TypeError（误导）。\n\n**三、`catch (e) { (e as any).message }`**。TS 4.4+ 把 `e` 定为 `unknown` 后，很多人第一反应是用 `as any` 关掉检查。这样做的直接后果是：如果抛出物是字符串（老代码、第三方库常有），`e.message` 是 `undefined`，`new Error(undefined)` 得到的错误 `message` 是 `\"\"`，`cause` 链断裂，日志里一句空话。正确做法只有一条：`e instanceof Error ? e : new Error(String(e))`，在入口把任何抛出物归一化成真 `Error`。",
+      "code": "// 现场一：只 log，函数隐含返回 undefined（实测返回值: undefined）\nfunction mayFail() {\n  try { throw new Error('x') } catch (e) { console.log('[日志]', e.message) }\n}\nconsole.log('返回:', mayFail())          // 返回: undefined\n\n// 现场二：return null 让崩溃点漂移（实测输出）\nasync function loadNull() {\n  try { throw new Error('DB down') } catch { return null }\n}\nconst u = await loadNull()\nconsole.log('u === null:', u === null)  // u === null: true\ntry { u.name } catch (e) {\n  // TypeError: Cannot read properties of null (reading 'name')\n  // ↑ 根因是 DB down，堆栈却指向这一行\n}\n\n// 现场三：as any 抹掉 unknown，把字符串抛出物变成空消息\nfunction badNormalize(e) {\n  return new Error(e.message)          // e 是 unknown：字符串抛出物 → message 为 undefined\n}\nconsole.log(badNormalize('出错了').message)   // ''  （实测为空串）\n\n// ✓ 唯一正确形态\nfunction normalize(e, code = 'UNKNOWN') {\n  const cause = e instanceof Error ? e : new Error(String(e))\n  return new AppError(cause.message || USER_TEXT.UNKNOWN, { code, cause })\n}",
+      "codeLang": "javascript",
+      "tips": [
+        "三个坑的共同点：**错误被处理成了「没有错误」**——上层看到的永远是成功，只是数据不对劲。",
+        "判据：catch 块里如果没有任何一行会改变控制流（`throw` / 返回值语义变化 / 状态切换），那它只是个带副作用的空块。",
+        "统一入口 `normalize(e)` 只在边界写一次，内部层根本不需要碰 `e` 的类型——这是 `unknown` 落地的正确方式。"
+      ],
+      "pitfalls": [
+        "`catch (e) { console.log(e) }` 之后继续往下走，函数返回 `undefined`，调用方把它当正常结果处理。",
+        "`catch { return null }` 把 null 交给渲染层：堆栈从此指向下游的 `TypeError`，真正的根因被埋在没有 `cause` 的那次转换里。"
+      ]
+    }
+  ]
+}

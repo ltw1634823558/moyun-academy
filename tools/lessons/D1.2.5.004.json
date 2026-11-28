@@ -1,0 +1,93 @@
+{
+  "kp_id": "D1.2.5.004",
+  "sections": [
+    {
+      "title": "tsc 和打包器是两条链：一条检查，一条转译",
+      "body": "`tsc` 手里握着两件事：**类型检查**（要读整个项目的文件图，跨文件推断、展开泛型、比较签名）和**输出**（逐文件把 TS 语法改写成 JS，按 `target` 降级语法）。现代构建把这两件事拆给两个程序：esbuild / vite / webpack+babel 只做后一半——它们拿到一个 `.ts` 文件，做词法层面的改写，然后立刻吐出去，**从不读你的 `tsconfig` 里的类型信息，也从不打开别的文件**。这就是它快出数量级的原因：并行、无全局状态、无需构建语义图。\n\n代价很直接：`const n: number = req.body.age` 这种赋值在 esbuild 眼里只是一次普通的赋值加一次注解擦除，`req.body.age` 是 string 还是 undefined 它不关心。所以「`vite build` 绿了」只证明语法合法、模块能解析，**不证明任何一行类型是对的**。类型错误被完整地漏到运行期，变成 `NaN`、`undefined.toUpperCase` 和空白的页面。\n\n正确的组合是让两条链各自可独立失败：转译交给 esbuild（快、够用），检查交给 `tsc --noEmit`（慢、但真的检查）。`--noEmit` 是这套组合的关键——tsc 在检查模式下不需要写任何文件，不产生产物冲突，也就不会和打包器的输出目录打架。两条链在 CI 里必须都跑，缺一条就是缺一半。",
+      "code": "// package.json 里两条链各自独立\n// \"check\":  \"tsc --noEmit\"          ← 只检查，不产出\n// \"build\":  \"vite build\"            ← 只转译，不检查\n// \"verify\": \"npm run check && npm run build\"\n\n// 一个 esbuild/vite 完全放行、tsc 会拦下的例子\ntype Order = { id: number; total: number }\n\nexport function sum(orders: Order[]): number {\n  // 拼错字段名：esbuild 不报，tsc 报 TS2339\n  return orders.reduce((acc, o) => acc + o.totl, 0)\n}\n\n// 类型不匹配：esbuild 不报，tsc 报 TS2322\nconst id: number = 'order-1'\n\n// 所以 build 通过 ≠ 代码正确；check 才是那道门",
+      "codeLang": "typescript",
+      "tips": [
+        "判断一个构建配置是否可信，只看一件事：CI 里有没有一条独立的 `tsc --noEmit`。没有就说明类型检查根本没跑。",
+        "`tsc --noEmit` 与 `strict` 无关：关掉 `strict` 的 tsc 也能过，但过的是宽松版的检查——两道闸要一起关上门才有意义。",
+        "未实测：本节引用的 `TS2322`/`TS2339` 报错码与「esbuild 放行、tsc 拦下」的对比，为文档与经验结论；本机环境无 `tsc`，未安装依赖，未实跑。"
+      ],
+      "pitfalls": [
+        "把 `vite build` 当类型检查：它连「这个 import 的文件里有没有这个导出」都只按运行时推测，字段拼错、参数少传一概放过。",
+        "以为 `tsc` 输出就够了——用 tsc 当打包器会得到一个没压缩、没 tree-shaking、模块格式可能和运行环境不匹配的产物目录。"
+      ]
+    },
+    {
+      "title": "`isolatedModules: true` 保护的是「单文件转译」这个前提",
+      "body": "打包器一次只看一个文件，于是它必须回答一个它无法回答的问题：`export { User } from './types'` 里的 `User` 是**类型**还是**值**？如果只是 `type User = {...}`，这句在运行期该被整体删掉；如果是个 `class`，它必须保留一个真实的 `import`。esbuild 没有办法去 `types.ts` 里确认，它只能按约定猜测——默认行为是把这行当值处理，于是在产物里留下一句指向类型模块的 `require`。结果是 `undefined`、是 `does not provide an export named 'User'`，或者干脆在浏览器里一个运行时错误把整个模块图搞崩。\n\n`isolatedModules: true` 的作用是**在编译器这一侧提前把这类写法禁掉**，让每个文件都能被独立、无需上下文地转译。打开它之后：跨文件 re-export 类型必须写 `export type { User }`；只导入类型的地方必须写 `import type`（`verbatimModuleSyntax` 打开后这条变成硬性）；`declare` 出来的全局声明不能有非声明语句混着。\n\n它同时禁掉了 `const enum`，原因同源：`const enum` 的成员值要在编译期跨文件折叠成字面量，而单文件转译时你看不到另一个文件里的枚举定义，只能把它降级成普通对象或直接报错。需要常量集合时改用 `as const` 对象配 `typeof` 取联合类型，行为可预测且不依赖跨文件折叠。\n\n一句话概括：这个开关不是「更严格」，它是**把编译器对齐到打包器的认知能力**——凡是需要跨文件类型信息才能正确转译的语法，一律在编译期拒绝。",
+      "code": "// types.ts\nexport type User = { id: number; name: string }\nexport const DEFAULT_NAME = 'anon'\n\n// ❌ 打包器单文件转译时无法判断 User 是类型 → 产物留下运行时 import\n// export { User } from './types'\n\n// ✅ isolatedModules 要求的写法：意图显式化，运行时一定被擦掉\nexport type { User } from './types'\nexport { DEFAULT_NAME } from './types'\n\n// ❌ const enum 需要跨文件折叠，被 isolatedModules 禁止\n// const enum Dir { Up = 1, Down = 2 }\n\n// ✅ 替代：as const 对象 + typeof 取联合\nconst Dir = { Up: 1, Down: 2 } as const\ntype Dir = (typeof Dir)[keyof typeof Dir]   // 1 | 2\nexport const go = (d: Dir): string => (d === Dir.Up ? 'up' : 'down')\n\n// 只引入类型的文件也应该显式声明\nexport type ReExported = import('./types').User",
+      "codeLang": "typescript",
+      "tips": [
+        "配 `verbatimModuleSyntax: true` 会更彻底：它不再替你猜，而是要求 `import type` 与 `import` 分得清清楚楚，代价是老代码要批量改。",
+        "判断标准很简单——如果你的代码要过 esbuild / swc / babel 这类单文件转译器，`isolatedModules` 就该开。",
+        "未实测：本节关于 `export { User }` 在打包产物里留下运行时 `require` 的描述、以及 `TS1205`/`TS2748` 报错码，均依赖 tsc/esbuild 实跑，本机无 `tsc` 且未安装依赖，未实测。"
+      ],
+      "pitfalls": [
+        "把 `export { SomeType }` 和值导出混在一行，本地跑 `tsc` 一切正常（它读得到别的文件），打包后类型模块被 require 进来，运行期才炸。",
+        "以为报错是 esbuild 的 bug——这条 `TS1205`/`TS2748` 是编译器在提醒你：这段代码的单文件转译结果不可靠。"
+      ]
+    },
+    {
+      "title": "`target` / `lib` / `module`：三个旋钮，三种完全不同的报错",
+      "body": "这三个字段常被当成一个「兼容性开关」，实际控制三个正交的维度，配错了症状也完全不同。\n\n**`target` 管语法降级到哪一版 JS。**它决定 `async/await`、`?.`、`class` 字段这些语法要不要被改写成低版本等价物。设成 `ES5` 时，一个 `async` 函数会被展开成 `__awaiter` + `switch (state)` 的状态机，`for...of` 变成带 `Symbol.iterator` 判断的循环，生成器甚至会要求你引入 `regeneratorRuntime`——没装这个运行时依赖就是启动即 `ReferenceError`。产物体积翻倍、调试时栈帧里全是 `__awaiter`、断点跳得莫名其妙，都是它。设得太高（比如 `ES2022`）跑在老 WebView 上则是 `SyntaxError` 直接白屏，连兜底代码都没机会执行——移动端尤其要拿真机最低版本核对。\n\n**`lib` 管「有哪些全局类型声明可用」。**它只提供类型，不注入任何实现。漏配 `DOM` 时 `document`、`window`、`fetch` 全部报 `TS2584`/`TS2304`，代码本身是对的、只是编译器不认识；反过来把 `DOM` 加进一个跑在 Node 里的包，编译全绿、运行时 `document is not defined`。`lib` 还管 `Array.prototype.includes`、`Promise.allSettled` 这类内建方法的签名——`lib` 版本低了会报「这种类型上不存在 includes」。\n\n**`module` 管模块语法怎么输出。**`commonjs` 会把 `import` 改写成 `require`，`esnext`/`es2022` 则原样保留。它必须和运行环境、以及 `moduleResolution` 配套：给浏览器用的包输出 `commonjs`，浏览器第一行就 `require is not defined`；给 Node 的 CJS 包输出 `esnext`，那边则报 `Cannot use import statement outside a module`。",
+      "code": "// 目标：Android WebView 里跑的 TS（低版本内核兼容），三件套的常见正确组合\n// {\n//   \"compilerOptions\": {\n//     \"target\": \"ES2019\",              // 语法降级到的版本，决定产物长相\n//     \"lib\": [\"ES2019\", \"DOM\"],        // 可用的全局类型声明，只影响检查\n//     \"module\": \"ESNext\",              // 交给打包器继续处理，不要在这里改写成 CJS\n//     \"moduleResolution\": \"bundler\",\n//     \"noEmit\": true,\n//     \"isolatedModules\": true\n//   }\n// }\n\n// target 太低的典型产物形状（ES5 下 async 被展开）\n// var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, generator) { ... };\n// function load() { return __awaiter(this, void 0, void 0, function () {\n//     var state_1, res; return generator(this, function (_a) {\n//         switch (_a.label) { case 0: return [4, fetch('/a')]; ... }\n//     }); }); }\n\n// lib 缺 DOM：document 直接报 TS2584\n//   \"lib\": [\"ES2019\"]  →  Cannot find name 'document'.\n\n// module 与运行环境不匹配：产物里出现 require\ndeclare const cfg: { flag: boolean }\nexport const enabled = (): boolean => cfg.flag\n// module: \"commonjs\" 的产物 → exports.enabled = ... ; require('x')\n// module: \"esnext\"   的产物 → export const enabled = ...;",
+      "codeLang": "typescript",
+      "tips": [
+        "记忆锚点：`target` 改产物长什么样，`lib` 改编辑器认不认某个 API，`module` 改那句 import 最后变成什么。三者互不替换。",
+        "`lib` 严格说只该列你**运行环境真实提供**的东西。要做跨环境代码，用 `typeof window !== 'undefined'` 分支，而不是给 Node 包硬塞 DOM。",
+        "未实测：ES5 下 `async` 展开成 `__awaiter` 状态机的具体产物形状、`TS2584` 报错码，以及 `target`/`lib`/`module` 的组合效果，需 tsc 实跑对照；本机无 `tsc`，未安装依赖，未实测。实测过的只有 `as const` 对象的运行期形态（普通可枚举对象）与 `Object.freeze` 的抛错。"
+      ],
+      "pitfalls": [
+        "为了消掉 `includes` 的报错把 `lib` 从 `ES2018` 提到 `ES2022`，却没升 `target`——编译过了，产物在低版本内核上照样跑不了，因为 `lib` 从不为任何东西加 polyfill。",
+        "改 `target` 后只删了 `outDir` 里的 JS，留着 `tsconfig.tsbuildinfo`，增量构建判定「没变化」直接复用旧产物，配置和产物就此不一致。"
+      ]
+    },
+    {
+      "title": "增量构建与项目引用：缓存什么、什么时候必须失效",
+      "body": "`incremental: true` 让 tsc 在编译后写一份 `.tsbuildinfo`（默认 `tsconfig.tsbuildinfo`），里面按文件记录版本戳与签名。下次启动时它只重新检查「改动文件的传递依赖闭包」，其余直接从缓存里取。它换来的收益很大——中型项目从十几秒降到一两秒——但它的正确性完全依赖那份文件的准确性。\n\n`tsBuildInfoFile` 控制缓存写到哪里。默认写在 `tsconfig` 旁边，容易被误提交进 git：一旦提交，同事拉下来就是别人机器上的编译状态，文件内容没变但风格/依赖变了，缓存照样命中。正确做法是把它放进 `outDir` 或 `.gitignore`，并且**不同 tsconfig 一定要用不同的路径**——两个配置共用一个 `tsbuildinfo`，会互相覆盖彼此的编译状态，报出「明明存在却找不到模块」这类鬼错误。\n\n`references` + `composite` 是另一层：把每个包当独立编译单元，包与包之间通过生成的 `.d.ts` 通信。依赖包没有变化时，tsc 根本不进去检查它的源码，只读它的声明文件。`tsc -b` 负责按依赖图依序构建，能跨包中断和续跑。\n\n为什么 monorepo 不能用单个 tsconfig 管全部？因为那样就没有「包边界」这个概念：改任何一行都会让整个图重查；`a` 包可以随便 `import b/internal` 而不报错（没有可见性约束）；所有产物挤进同一个 `outDir`，路径结构跟着坏掉；包间的循环依赖也变得合法，直到某天打包器打不出来才暴露。项目引用把这些问题一次性按包切开。",
+      "code": "// 根目录 tsconfig.json：只做编排，不检查任何源码\n// {\n//   \"files\": [],\n//   \"references\": [{ \"path\": \"packages/core\" }, { \"path\": \"packages/web\" }]\n// }\n\n// packages/core/tsconfig.json —— 被依赖方必须 composite\n// {\n//   \"compilerOptions\": {\n//     \"composite\": true,                                  // 必须：产出 .d.ts + 自己的 tsbuildinfo\n//     \"declaration\": true,                                // composite 隐含要求\n//     \"incremental\": true,\n//     \"tsBuildInfoFile\": \"./dist/.tsbuildinfo-core\",      // 每个包各自一份，绝不共用\n//     \"rootDir\": \"src\",\n//     \"outDir\": \"dist\",\n//     \"include\": [\"src/**/*.ts\"],                         // 不要写 src/**/*\n//     \"exclude\": [\"**/*.test.ts\", \"src/generated/**\"]      // 测试与生成代码挡在外面\n//   }\n// }\n\n// packages/web/tsconfig.json —— 依赖方用 references 声明顺序\n// {\n//   \"compilerOptions\": { \"composite\": true, \"noEmit\": true, \"tsBuildInfoFile\": \"./dist/.tsbuildinfo-web\" },\n//   \"references\": [{ \"path\": \"../core\" }]\n// }\n\n// CI 里用 -b（build 模式）：按依赖图构建，自动复用缓存\nexport const buildCmd = 'tsc -b tsconfig.json'\nexport const cleanCmd = 'tsc -b tsconfig.json --clean'",
+      "codeLang": "typescript",
+      "tips": [
+        "`composite` 打开后 `include` 的每个文件都会被当成项目的一部分并输出 `.d.ts`，所以测试文件必须先 `exclude` 掉，再谈别的。",
+        "怀疑缓存坏了先做一次「干净对照」：删掉所有 `*.tsbuildinfo` 再跑一遍检查，耗时差异就是缓存实际起作用的量。",
+        "未实测：`incremental` / `composite` / `references` 的缓存命中与失效行为依赖实际多包工程，本机无 `tsc` 且未安装依赖，未实测。"
+      ],
+      "pitfalls": [
+        "把 `tsconfig.tsbuildinfo` 提交进仓库，或者让两个 tsconfig 共用同一个 `tsBuildInfoFile`——症状是改了代码却像没改，报错指向已经不存在的代码行。",
+        "在 monorepo 里图省事用一个 tsconfig 覆盖全部包，短期能跑，长期表现为「检查要几分钟」+「包之间随便互相 import」+「产物目录结构错乱」。"
+      ]
+    },
+    {
+      "title": "CI 里类型检查放哪一步，以及「分钟级」是怎么来的",
+      "body": "位置就一条原则：**检查要放在任何产物构建之前**，作为 PR 的第一道 fail-fast 门，和 lint 并行。放到「打包完成、部署前」去跑是常见误配——那时几分钟的打包时间已经花掉了，而类型错误的定位信息往往被更靠后的 e2e 日志埋掉，排查者会先去怀疑运行环境而不是那行类型。放到 `postinstall` 之后的独立 job 里更稳：只要有 `node_modules` 和 tsconfig 就能跑，不依赖构建产物。\n\n为什么大项目全量检查会拖到分钟级？因为类型检查的成本不随代码行数线性增长，它随「导出面 × 调用点数」增长。每多一个泛型约束、条件类型、重载，每个使用点都要实例化一遍推断；`node_modules/@types` 里的 `.d.ts` 也要被完整解析一遍，几个大型类型包（云 SDK、ORM、UI 库）加起来就是几万个声明节点——这部分每个文件都要读一遍，跟你的代码量无关。所以「项目只有两千行但检查要 40 秒」是正常现象。\n\n`.tsbuildinfo` 失效则是另一个量级的问题，它会把上面那笔成本从秒级重新拉回全量。常见三种原因：\n\n1. **配置变化**——任何影响输出的字段都算（`target`、`lib`、`module`、`strict` 系列、`paths`）。改完不清缓存，读到的就是旧配置下的状态。\n2. **include 范围抖动**——生成文件被写进 `src/`、`build/` 被 glob 匹配到、甚至只是文件增删改变了 glob 展开顺序，文件列表一变，缓存的可复用部分就塌掉。\n3. **生成文件混入**——`.gen.ts`、`graphql.ts` 这类动辄上万行每次重新生成的产物混进 `include`，每次生成的时间戳一变，闭包全脏。",
+      "code": "// .github/workflows/check.yml（示意）\njobs:\n  check:\n    steps:\n      - run: npm ci\n      - run: npx tsc --noEmit -p tsconfig.json     # 第一道门：先检查，再构建\n        # 缓存 key 必须包含「tsc 版本 + tsconfig 内容 + lockfile」，任一变了就换缓存\n      - run: npm run build                          # 第二道：只有类型通过才打包\n\n// 缓存的正确 key 形状（三要素缺一不可）\nconst cacheKey = [\n  'tsbuildinfo',\n  process.env.TSC_VERSION,     // tsc 升级会改变检查语义\n  hashFile('tsconfig.json'),   // 任何配置字段变化\n  hashFile('package-lock.json'),\n].join('-')\n\n// 排查「为什么检查这么慢」的第一步：把 include 打出来\nexport const diagnose = 'npx tsc -p tsconfig.json --listFiles | wc -l'\nexport const diagWindows = 'npx tsc -p tsconfig.json --listFiles | find /c /v \"\"'",
+      "codeLang": "typescript",
+      "tips": [
+        "要量出缓存到底有没有生效，对比两次 `tsc --noEmit` 的耗时：第二次仍接近第一次，说明缓存没命中或被 include 抖动打掉了。",
+        "`--listFiles` 是最便宜的诊断：先看文件数，再看有没有 `dist/`、`build/`、`generated/` 混进去。"
+      ],
+      "pitfalls": [
+        "CI 里缓存了整个 `node_modules` 却用固定 key，`tsc` 版本跟着 lockfile 变了但缓存没变——检查用旧编译器跑新代码，本地绿 CI 红且无法复现。",
+        "把类型检查放进 `npm run build` 脚本内部再用 `|| true` 兜住，红了一次之后再没人看那条日志。"
+      ]
+    },
+    {
+      "title": "三个真实踩坑现场：免检上线、include 过宽、缓存过期",
+      "body": "**坑一：只跑打包器不跑 tsc。**打包脚本是 `vite build`，CI 里没有独立的 `tsc --noEmit`，于是 `o.totl`（拼错）、`res.body.items.map`（`items` 可能为 undefined）、少传一个必填参数，全部通过构建。上线后表现为某页白屏、某数据为 `NaN`。这类错误的修复成本极高——堆栈指向渲染层，与真正的缺陷点隔了十几个文件。**打包器默认只转译不检查，这不是配置缺陷，是它的设计定位**，类型检查只能是另一条链。\n\n**坑二：`include` 写成 `\"src/**/*\"`。**这个 glob 会把测试文件、`.d.ts` 生成物、`__generated__/` 下的代码一次全纳入。后果是检查时间从 20 秒涨到 3 分钟，且报错数量翻倍（测试里故意写的非法代码也会报）。更隐蔽的是它把生成文件拖进了增量缓存——每次代码生成时间戳变化，`.tsbuildinfo` 的闭包全脏，缓存等于没有。正确做法是明确 `include: [\"src/**/*.ts\", \"src/**/*.tsx\"]`，再配 `exclude: [\"**/*.test.ts\", \"**/*.spec.ts\", \"src/generated/**\"]`。\n\n**坑三：改了 `target` 没清 `.tsbuildinfo`。**配置从 `ES5` 改成 `ES2019`，跑一遍构建，产物里仍是 `__awaiter`——因为增量构建读到的缓存说「这些文件没变」，它没有把配置变更纳入判据（不同 tsc 版本行为有差异，但依赖这一点本身就不可靠）。症状最刁的地方在于：本地删掉 `dist` 重编就「好了」，CI 上按缓存跑就坏，两边对不上。**规则很直白：改任何能影响输出的编译选项后，先 `tsc -b --clean` 或删掉所有 `*.tsbuildinfo` 再构建。**",
+      "code": "// 坑二的可测部分：文件列表一旦变宽，检查成本跟着涨\nexport const badInclude = 'src/**/*'        // 测试、生成物、d.ts 全进来了\nexport const goodInclude = ['src/**/*.ts', 'src/**/*.tsx']\nexport const goodExclude = ['**/*.test.ts', '**/*.spec.ts', 'src/generated/**']\n\n// 坑一的复现形状：打包器对类型错误完全无感\ntype Body = { items?: string[] }\nexport function render(body: Body): number {\n  // 编译无警告（Body.items 是可选的），运行时 TypeError\n  return body.items.map((x) => x.length).reduce((a, b) => a + b, 0)\n}\n\n// 坑三：配置变更后的正确动作（顺序不能换）\nexport const afterConfigChange = [\n  'npx tsc -b --clean',        // 或删除所有 tsconfig.tsbuildinfo / *.tsbuildinfo\n  'npx tsc --noEmit',          // 用新配置做一次全量检查\n  'npm run build',             // 再产出\n]\n\n// 验证缓存是否真的过期过：对比删除前后产物里的 async 形态\nexport const grepAwait = \"grep -c __awaiter dist/*.js\"",
+      "codeLang": "typescript",
+      "tips": [
+        "三条坑的共同点：**你以为在检查的东西，实际没有在检查**（打包器不查、glob 范围不对、缓存绕过配置）。发现类型相关问题先确认「检查真的跑过、跑的是当前配置」。",
+        "改 tsconfig 之后的标准动作是 `--clean` 再全量一次；一秒钟的清理省下的是几十分钟的鬼排查。"
+      ],
+      "pitfalls": [
+        "看到构建绿了就合并——绿只证明语法与解析通过，不证明类型通过。",
+        "为加快检查把 `skipLibCheck: true` 当万能钥匙：它只跳过 `.d.ts` 内部检查，对你 `include` 进来的生成 `.ts` 文件一点用都没有。"
+      ]
+    }
+  ]
+}
