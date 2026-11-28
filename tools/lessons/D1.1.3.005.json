@@ -1,0 +1,47 @@
+{
+  "kp_id": "D1.1.3.005",
+  "sections": [
+    {
+      "title": "MRO 是什么，为什么需要它",
+      "body": "多继承时，一个方法在多个父类里都有定义，到底用哪个？**方法解析顺序（MRO）** 就是这个问题的答案。\n\nPython 用 **C3 线性化算法**算出顺序，可以用 `ClassName.__mro__` 或 `mro()` 直接查看。规则的核心是两条：\n\n1. **局部优先于祖先**：子类的方法覆盖父类\n2. **单调性**：如果 A 在 B 前面，那么在任何一个子类的 MRO 里 A 都得在 B 前面\n\n第二条是为了避免「顺序矛盾」。老式的深度优先算法在菱形继承（A 派生出 B 和 C，D 同时继承 B 和 C）时会让 A 的方法出现两次或被跳过，C3 解决了这个问题。\n\n`super()` 就是按 MRO 顺序找下一个类。**它不只是「调父类」，是「调 MRO 里的下一个」**——这一点是理解多继承协作的关键。",
+      "code": "class A:\n    def hello(self): print('A')\nclass B(A):\n    def hello(self): print('B')\nclass C(A):\n    def hello(self): print('C')\nclass D(B, C):\n    pass\n\nprint(D.__mro__)\n# (<class 'D'>, <class 'B'>, <class 'C'>, <class 'A'>, <class 'object'>)\n\nD().hello()      # B —— 按 MRO 找到第一个\n\n# 菱形继承\nclass Diamond(B, C):\n    def hello(self):\n        super().hello()   # 调 MRO 下一个：B\n\nDiamond().hello()     # B",
+      "codeLang": "python",
+      "tips": [
+        "排查「为什么调到这个方法」时，第一件事是打印 `Cls.__mro__`，一目了然。",
+        "多继承写 `super().__init__()` 能保证每个父类只初始化一次（按 MRO 链走）。"
+      ],
+      "pitfalls": [
+        "MRO 冲突会抛 `TypeError: Cannot create a consistent MRO`——通常是继承顺序写反了。",
+        "`super()` 无参数版本依赖 `__class__` cell，在类外部（如动态生成的函数）用会失败。"
+      ]
+    },
+    {
+      "title": "super() 在协作式继承里的真正作用",
+      "body": "很多人以为 `super()` 是「调用父类」。在多继承里这个理解会出错。\n\n准确说法：`super()` 返回一个代理对象，它的 `__getattr__` 会**从 MRO 里当前类的下一项开始查找**。所以 A 调用 `super().m()` 时，找的是 A 之后的那个类，不一定是 A 的直接父类。\n\n这个设计让「协作式多继承」成为可能：每个类只负责自己那部分，调 `super()` 把剩下的交给链上的下一个。经典例子是 `__init__` 链——每个 Mixin 都写 `super().__init__(**kwargs)`，把不认识的参数继续往上传。\n\n这样组合任意多个 Mixin 都能正常初始化。如果写成 `parent.__init__(self)`，就只有直接父类被调用，链断了。",
+      "code": "class Base:\n    def __init__(self, **kwargs):\n        print(f'Base 收到 {kwargs}')\n        super().__init__()      # 终止链\n\nclass LogMixin(Base):\n    def __init__(self, **kwargs):\n        print('LogMixin 初始化')\n        super().__init__(**kwargs)   # 把剩余参数往上传\n\nclass CacheMixin(Base):\n    def __init__(self, **kwargs):\n        print('CacheMixin 初始化')\n        super().__init__(**kwargs)\n\nclass Service(LogMixin, CacheMixin):\n    def __init__(self, **kwargs):\n        super().__init__(**kwargs)\n\nService(host='x')\n# Service → LogMixin → CacheMixin → Base\n# 链上每一环都被调用一次",
+      "codeLang": "python",
+      "tips": [
+        "写 Mixin 时统一用 `**kwargs` 透传，不要固定参数签名——否则组合时容易崩。",
+        "Mixin 的定位是「加能力」，不应该是继承树的主干。"
+      ],
+      "pitfalls": [
+        "Mixin 里写了固定参数（如 `def __init__(self, name)`），与其它 Mixin 组合时会因参数不匹配报错。",
+        "`super()` 只在类方法里无参可用，在 lambda 或嵌套函数里要写完整形式 `super(Cls, self)`。"
+      ]
+    },
+    {
+      "title": "什么时候该用多继承",
+      "body": "多继承是个争议特性，用不好会让代码难以追踪。几条实用原则：\n\n**该用的场景：** 用 Mixin 组合正交能力。比如一个类既要能序列化、又要能比较、又要能日志——每种能力一个 Mixin，各自独立，互不知道对方存在。标准库和 Django 大量这么用。\n\n**不该用的场景：** 表达「is-a」关系。`class Duck(Animal, Swimmer)` 这种会让 MRO 复杂化，而且语义模糊——Duck 到底是 Animal 还是 Swimmer？这时候该用组合（把 Swimmer 作为属性）。\n\n**判断标准：** 如果两个父类之间有概念上的层级关系，别用多继承；如果它们只是各自提供一组方法，用 Mixin。\n\n还有个替代方案：**`typing.Protocol`**。只是想「声明需要哪些方法」时，Protocol 比真继承更轻，而且不引入 MRO 复杂度。",
+      "code": "# 好的用法：正交能力\nclass JsonSerializable:\n    def to_json(self):\n        import json\n        return json.dumps(self.__dict__)\n\nclass ComparableMixin:\n    def __eq__(self, other):\n        return self.__dict__ == other.__dict__\n\nclass Order(JsonSerializable, ComparableMixin):\n    def __init__(self, id, amount):\n        self.id, self.amount = id, amount\n\no = Order(1, 100)\nprint(o.to_json())              # {\"id\": 1, \"amount\": 100}\nprint(o == Order(1, 100))       # True\n\n# 不好的用法：语义混乱\n# class Duck(Animal, Swimmer):  ← 该改成组合\n# class Duck:\n#     def __init__(self):\n#         self.swimmer = Swimmer()",
+      "codeLang": "python",
+      "tips": [
+        "Mixin 类名以 `Mixin` 结尾是社区约定，一眼看出它不该被单独实例化。",
+        "组合（has-a）几乎总是比多继承（is-a 混 is-a）更容易理解和测试。"
+      ],
+      "pitfalls": [
+        "Mixin 之间如果互相假设对方存在（A 调 B 的方法），就失去了正交性，组合起来会很难排查。",
+        "继承层级超过三层后，改任何一个父类都可能影响一大片——优先考虑组合。"
+      ]
+    }
+  ]
+}

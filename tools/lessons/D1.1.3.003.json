@@ -1,0 +1,45 @@
+{
+  "kp_id": "D1.1.3.003",
+  "sections": [
+    {
+      "title": "with 语句到底做了什么",
+      "body": "`with open(f) as fh:` 能保证文件一定被关闭——即使中间抛异常。这个保证靠的是**上下文管理器协议**：两个魔法方法。\n\n`__enter__(self)` 在进入 with 块时调用，返回值绑定到 `as` 后面的名字（**注意：绑的是 `__enter__` 的返回值，不是对象本身**）。\n\n`__exit__(self, exc_type, exc_val, exc_tb)` 在退出时调用，不管正常结束还是异常。三个参数是异常信息，正常退出时全是 None。\n\n关键在 `__exit__` 的返回值：\n\n- 返回 `None` 或 `False` → 异常继续往外抛（默认行为）\n- 返回 `True` → **异常被吞掉**，with 块后面的代码继续执行\n\n这个「吞异常」的能力很少用，但理解它才能看懂别人的代码。绝大多数情况应该让异常正常传播。",
+      "code": "class Managed:\n    def __enter__(self):\n        print('进入')\n        return 'resource'      # 这个值绑定给 as 后面的变量\n    def __exit__(self, exc_type, exc_val, exc_tb):\n        print(f'退出，异常={exc_type}')\n        return False           # 不吞异常\n\nwith Managed() as r:\n    print(f'拿到 {r}')\n# 进入 / 拿到 resource / 退出，异常=None\n\n# 异常会被传播\nwith Managed() as r:\n    raise ValueError('boom')\n# 退出，异常=<class 'ValueError'>\n# 然后 ValueError 继续往外抛",
+      "codeLang": "python",
+      "tips": [
+        "`as` 拿到的是 `__enter__` 的返回值。返回 self 才能访问对象自己的方法。",
+        "资源清理逻辑写 `__exit__`，不要写在 `__enter__` 的 finally 里——那不叫上下文管理器。"
+      ],
+      "pitfalls": [
+        "`__exit__` 返回 True 会静默吞掉所有异常（包括 KeyboardInterrupt），调试时极难发现。",
+        "`__enter__` 里抛异常的话 `__exit__` 不会被调用，资源要自己收尾。"
+      ]
+    },
+    {
+      "title": "contextlib 让写法短很多",
+      "body": "手写一个类来实现两个魔法方法太啰嗦。标准库 `contextlib` 提供了几种更简单的方式。\n\n**`@contextlib.contextmanager`** 最常用：写一个带 `yield` 的生成器函数，`yield` 之前是 `__enter__`，之后是 `__exit__`。`yield` 的值就是 `as` 拿到的。异常会被抛回生成器内部，用 `try/finally` 处理。\n\n**`contextlib.suppress`** 忽略指定异常，比 `try/except: pass` 语义更明确。\n\n**`contextlib.ExitStack`** 动态管理多个上下文——需要在运行时决定打开几个资源时用。\n\n**`contextlib.closing`** 包装只有 `close()` 没有上下文协议的对象。\n\n生成器版有个隐含约定：**`yield` 只能出现一次**，否则报错。因为它不是迭代器，是用来划分「进入/退出」两段的。",
+      "code": "from contextlib import contextmanager, suppress, closing\n\n@contextmanager\ndef tag(name):\n    print(f'<{name}>')       # __enter__ 部分\n    try:\n        yield name            # 值给 as\n    finally:\n        print(f'</{name}>')   # __exit__ 部分，异常也保证执行\n\nwith tag('div') as t:\n    print(t)\n# <div> / div / </div>\n\n# 忽略特定异常\nwith suppress(FileNotFoundError):\n    open('不存在.txt')\n\n# 包装老式资源\nwith closing(some_legacy_obj) as obj:\n    pass    # 退出时自动调 obj.close()",
+      "codeLang": "python",
+      "tips": [
+        "90% 的场景用 `@contextmanager` 就够了，比写类简洁得多。",
+        "`yield` 外面一定要包 `try/finally`，否则中途异常时清理逻辑不执行。"
+      ],
+      "pitfalls": [
+        "`@contextmanager` 的函数里忘写 `try/finally`，异常发生时 yield 之后的清理代码不会跑。",
+        "在 `@contextmanager` 里 yield 两次会报 `generator didn't stop` 错误。"
+      ]
+    },
+    {
+      "title": "为什么 with 比 try/finally 更好",
+      "body": "`with` 能做到的，`try/finally` 都能做到。那为什么还要 with？\n\n**第一，封装。** 「怎么获取、怎么释放」被封装在管理器里，调用方只要 `with` 一行。同一个资源在十个地方用，写十次 try/finally 就要重复十次清理逻辑，还可能漏。\n\n**第二，不易漏。** try/finally 里如果 finally 自己抛异常，会覆盖原异常。`with` 的实现更严谨（内部处理了链式异常）。\n\n**第三，可组合。** 一行 `with a() as x, b() as y:` 管理多个资源，任一失败都会正确清理已进入的。\n\n那什么时候还该用 try/finally？**当清理逻辑不是「资源的生命周期」时**。比如「临时改一个全局配置，结束后改回来」——这也能写成上下文管理器，但如果只用一次，try/finally 更直接。\n\n选择标准：**这段获取/释放逻辑会不会在多处复用？会就用 with。**",
+      "tips": [
+        "写库时，资源类一律实现上下文管理器协议——使用者会感激省下的样板代码。",
+        "需要临时切换状态（改配置、切目录、改日志级别）考虑 `@contextmanager`，比手工还原可靠。"
+      ],
+      "pitfalls": [
+        "在 with 块里 `return`，`__exit__` 照样会执行——这点比 try/finally 更容易让人误判。",
+        "嵌套多层 with 时代码缩进会越来越深，用一行多资源或 ExitStack 缓解。"
+      ]
+    }
+  ]
+}
