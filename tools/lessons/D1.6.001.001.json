@@ -1,0 +1,79 @@
+{
+  "kp_id": "D1.6.001.001",
+  "sections": [
+    {
+      "title": "分界不是「新旧」，是求值时机",
+      "body": "教程讲字符串格式化，最常见的框架是「`%` 是旧写法，`.format()` 是新写法，f-string 是更新写法」。这个框架会让你用错东西，因为它把三者的差别归到了语法糖的演进上。真正的分界只有一条：**谁在被定义的时候就已经求值完了**。\n\n`%` 和 `.format()` 是「先有模板字符串，再拿值往里填」。模板在运行时是一个普通的 `str` 对象，可以是字面量，也可以来自配置文件、数据库字段、接口返回。f-string 相反：它在**源码里**就写死了表达式，解释器把它编译成一串「求值 → 格式化 → 拼接」的字节码，运行时已经没有「模板」这个东西了。\n\n这个差别带来两个硬后果。第一，**动态模板只能用前两者**。配置里写着 `\"{player} 得分 {score:.1f}\"`，读进变量 `cfg` 之后，`f\"{cfg}\"` 不会去填它，只会把花括号原样打出来；要让模板生效必须 `cfg.format(...)`。f-string 无法用变量拼出模板本身——因为编译器要看的正是源码里的那几个花括号。第二，**求值时机决定了副作用发生的时间**。`val = 1; s = f\"{val}\"; val = 2` 之后 `s` 还是 `\"1\"`，不是 `\"2\"`：f-string 在那一行执行时就固化了，之后变量怎么变都无关。\n\n求值时机最容易被忽略的代价出现在日志里。`log.debug(\"慢查询：%s\", q)` 把 `q` 作为参数传下去，日志级别不够时整条记录被丢弃，`q.__str__()` 根本没跑；写成 `log.debug(f\"慢查询：{q}\")`，字符串在调用前就已经拼好了，`__str__()` 一定执行。实测让 `__str__` 睡眠 50ms：惰性 `%` 版本耗时 0.0 ms，f-string 版本 50.4 ms——同样的日志级别，一个是零成本，一个白付了 50 毫秒。这不是微优化，日志级别在生产环境通常是 INFO 而 debug 语句满地都是，累积起来就是接口延迟。\n\n所以选型顺序不是「哪个新用哪个」，而是先问：模板是编译期确定的还是运行时来的？值是不是便宜（有没有副作用、会不会触发查询）？",
+      "code": "import logging, time\nlogging.basicConfig(level=logging.WARNING)\nlog = logging.getLogger(\"app\")\n\nclass Query:\n    def __str__(self):\n        time.sleep(0.05)          # 假装一次昂贵的 DB 查询\n        return \"42 rows\"\n\nq = Query()\n\nt0 = time.perf_counter(); log.debug(\"慢查询：%s\", q); t1 = time.perf_counter()\nprint(f\"惰性 %：{1000*(t1-t0):.1f} ms\")     # 惰性 %：0.0 ms  ← 级别不够，__str__ 没跑\n\nt0 = time.perf_counter(); log.debug(f\"慢查询：{q}\"); t1 = time.perf_counter()\nprint(f\"f-string：{1000*(t1-t0):.1f} ms\")   # f-string：50.4 ms  ← 已求值，日志才被丢弃\n\ncfg = \"{player} 得分 {score:.1f}\"      # 模板来自配置/数据库\nprint(cfg.format(player=\"墨韵\", score=87.5))   # 墨韵 得分 87.5\n\nprint(f\"{cfg}\")            # {player} 得分 {score:.1f}  ← 原样输出，模板没被填\n\nval = 1\ns = f\"{val}\"\nval = 2\nprint(s, val)               # 1 2   ← s 在定义那一刻就固化了\n\n# 日志：惰性求值 vs 提前求值\nlog.debug(\"慢查询：%s\", q)   # 级别不够 → 0.0 ms，q.__str__ 没跑\nlog.debug(f\"慢查询：{q}\")    # 级别不够 → 50.4 ms，字符串已拼好再丢弃",
+      "codeLang": "python",
+      "tips": [
+        "判断模板能不能用 f-string：问「这个花括号是在源码里打的，还是从文件/数据库读来的」。读来的只能 `.format()` 或 `%`。",
+        "日志、断言、调试输出这类「大概率被丢弃」的调用，一律用 `log.debug(\"%s\", x)` 的惰性形式，别用 f-string。"
+      ],
+      "pitfalls": [
+        "把 `f\"{cfg}\"` 当成「渲染配置模板」，结果界面上直接显示 `{player} 得分 {score:.1f}`——这是最常见的一种「格式化没生效」bug。",
+        "在 f-string 里调用有副作用的函数（`f\"{db.query()}\"`），以为「不用就不执行」，其实每次走到那行都执行。"
+      ]
+    },
+    {
+      "title": "`=` 调试语法与格式说明符：把日常高频的那几个用全",
+      "body": "f-string 的 `=` 后缀（3.8+）是调试时性价比最高的语法，但很多人只会 `f\"{x}\"`。`f\"{x=}\"` 会自动输出「表达式原文 = 值」，而且**值用 `repr` 而不是 `str`**：字符串会带引号，`None` 和 `\"None\"` 一眼可分，空格和换行也看得见。实测 `f\"{x=}\"` 得到 `x=3.14159`，`f\"{s=}\"` 得到 `s='墨韵'`（引号是自动加的）。它还能和格式说明符组合：`f\"{x=:.2f}\"` 输出 `x=3.14`。更强的一点是它保留的是**表达式原文**，`f\"{1+2=}\"` 输出 `1+2=3`，所以你不用为了打印临时建变量，`f\"{len(items)=}\"`、`f\"{row['name']=}\"` 直接就能看。\n\n格式说明符的位置在冒号之后，语法大致是 `[填充][对齐][符号][#][0][宽度][分组][.精度][类型]`。真正高频却常被写错的是这几个：\n\n- `,` 千分位：`f\"{n:,}\"` → `1,234,567`。它和零填充能叠加，`f\"{n:013,}\"` → `0,001,234,567`（总宽 13，先补零再加分组符）。财务、战绩、经验值展示必备，直接 `str(n)` 出来是 `1234567`，数字一长就没法读。\n- `%` 百分比：`f\"{v:.2%}\"` → `7.34%`。注意 `.2%` 的语义是「**先乘 100，再保留 2 位小数**」，不是「保留 2 位小数再加百分号」。所以 `0.0734` 配 `.2%` 得到 `7.34%`，而 `.1%` 得到 `7.3%`。前面乘不乘 100 靠自己，很容易写出 `f\"{v*100:.2f}%\"` 这种重复乘的 bug。\n- 日期：`f\"{d:%Y-%m-%d}\"` → `2026-03-14`。日期对象在格式说明符里直接用 `strftime` 的语法，不需要再调 `d.strftime(...)`，少一层括号。同理 `f\"{d:%A}\"` → `Saturday`。\n- 嵌套说明符：宽度和精度可以是变量。`w, p = 10, 3; f\"{v:{w}.{p}f}|\"` → `     0.073|`（宽度由变量控制），这解决了「表格列宽要按数据算」的场景。\n- 进制与符号：`f\"{255:#x}\"` → `0xff`，`f\"{255:08b}\"` → `11111111`，`f\"{-42:+d}\"` → `-42`（`+` 让正数也带符号，对齐正负号时有用）。",
+      "code": "import datetime\n\nx, n, v, d = 3.14159, 1234567, 0.0734, datetime.date(2026, 3, 14)\n\nprint(f\"{x=}\")            # x=3.14159\nprint(f\"{x=:.2f}\")        # x=3.14\nprint(f\"{n:,}\")           # 1,234,567\nprint(f\"{v:.2%}\")         # 7.34%   ← 先乘 100 再保留 2 位\nprint(f\"{d:%Y-%m-%d}\")    # 2026-03-14\nprint(f\"{n:013,}\")        # 0,001,234,567\nprint(f\"{v:>10.2%}|\")     #     7.34%|\n\nw, p = 10, 3\nprint(f\"{v:{w}.{p}f}|\")   #     0.073|   ← 宽度和精度是变量\n\nprint(f\"{255:#x} {255:08b} {-42:+d}\")   # 0xff 11111111 -42\n\ns = \"墨韵\"\nprint(f\"{s=}\")             # s='墨韵'    ← 字符串自动带引号\nprint(f\"{1+2=}\")           # 1+2=3      ← 保留表达式原文",
+      "codeLang": "python",
+      "tips": [
+        "调试点别写 `print(\"x =\", x)`，写 `print(f\"{x=}\")`——省一次重复，而且 repr 能看出 `None` / `\"\"` / `\" \"` 的差别。",
+        "`:,` 和 `.2%` 是最容易被漏掉的两个：金额、计数、进度条、胜率，全都该用它们而不是手拼字符串。"
+      ],
+      "pitfalls": [
+        "`f\"{v:.2%}\"` 前面再乘 100（写成 `{v*100:.2%}`），结果变成 `734.00%`——`%` 本身就包含乘 100。",
+        "类型不匹配时 f-string 抛的是 `ValueError: Unknown format code 'f' for object of type 'str'`，而 `%` 抛 `TypeError: must be real number, not str`——两者异常类型不同，捕获时要按实际写法区分。",
+        "`f\"{n:013,}\"` 里的 `0` 是填充符不是普通数字——写 `f\"{n:13,0}\"` 直接抛 `ValueError: Cannot specify ',' with '0'.`，`0` 只能出现在宽度最前面。"
+      ]
+    },
+    {
+      "title": "格式化字符串注入：模板可信和数据可信是两道闸",
+      "body": "如果模板字符串来自用户输入，格式化就是一条可执行路径。这不是风格问题，是安全问题。\n\n`.format()` 的字段名支持**属性访问和索引**，而且是沿着对象图一路走。实测定义一个带 `secret` 属性的对象 `obj`，`\"{0.__class__}\".format(obj)` 输出 `<class '__main__.S'>`，`\"{0.__class__.__mro__}\".format(obj)` 输出完整的继承链，`\"{0.secret}\".format(obj)` 直接输出 `INTERNAL-KEY`——私有属性在读方面只是命名约定，格式化不会拦它。更严重的是 `\"{0.__init__.__globals__[__name__]}\".format(obj)` 能拿到 `__main__`，即从任意对象穿到定义它的模块全局命名空间。这条链子在 CTF 和真实漏洞里都出现过，光靠 `.format()` 就足够做信息泄露，乃至在更复杂的 gadget 下构造出可调用对象。\n\nf-string 本身编译期固定，语法上不接受变量作为模板，所以它不会被「用户的模板」直接击穿。但一旦有人为了「动态」把用户输入拼进 `eval`，防线立刻消失：`user = \"secret!r\"` 时 `eval(f\"f'{{obj.{user}}}'\")` 输出 `'INTERNAL-KEY'`。这行代码的问题不在 f-string，在于把不可信字符串当成了**代码**而不是**数据**。\n\n相比之下 `%` 的注入面窄得多：`%(x.secret)s` 只会在传入的映射里找字面键 `'x.secret'`，找不到就抛 `KeyError`，不会去访问 `x` 的属性。这是老写法在安全维度上唯一的优势，值得知道——但它替代不了「模板要可信」这条规则。\n\n所以分界要说清：**数据永远可以不可信，模板永远必须可信**。用户昵称、文件名、搜索词，一律当数据塞进去（`f\"玩家：{user}\"` / `\"玩家：{}\".format(user)`，两种都安全，因为花括号在外层不在数据里）。用户提供的**模板**（自定义通知格式、报表模板、邮件主题模板）才是问题，此时改用 `string.Template`：`Template(\"$x.__class__\").substitute(x=\"obj\")` 输出 `obj.__class__`——只做变量名替换，不解析属性不解析索引，攻击面被砍到只剩变量查找。再严一点：模板只允许 `{player}` 这种裸变量名，用正则白名单校验后再交给 `.format()`，并显式拒绝含 `.` `[` `]` 的模板。",
+      "code": "class S:\n    secret = \"INTERNAL-KEY\"\n    def __init__(self, name): self.name = name\n\nobj = S(\"墨韵\")\n\nprint(\"{0.__class__}\".format(obj))                       # <class '__main__.S'>\nprint(\"{0.__class__.__mro__}\".format(obj))               # (<class '__main__.S'>, <class 'object'>)\nprint(\"{0.secret}\".format(obj))                          # INTERNAL-KEY\nprint(\"{0.__init__.__globals__[__name__]}\".format(obj))  # __main__\n\n# 把用户输入当模板拼进 eval —— 防线完全消失\nuser = \"secret!r\"\nprint(eval(f\"f'{{obj.{user}}}'\"))     # 'INTERNAL-KEY'\n\n# string.Template：只做变量替换，不查属性\nfrom string import Template\nprint(Template(\"$x.__class__\").substitute(x=\"obj\"))   # obj.__class__\n\n# % 只查字面键，不解析属性：键名带点也当成普通键\ntry:\n    print(\"%(obj.secret)s\" % {})\nexcept KeyError as e:\n    print(f\"KeyError: {e}\")          # KeyError: 'obj.secret'\nprint(\"%(obj.secret)s\" % {\"obj.secret\": \"按字面键命中\"})   # 按字面键命中\n\n# 正确方向：用户输入是数据，不是模板\nprint(f\"玩家：{user}\")                # 玩家：secret!r\nprint(\"玩家：{}\".format(user))        # 玩家：secret!r",
+      "codeLang": "python",
+      "tips": [
+        "记一句：只有**开发者写死在源码或可信配置里**的字符串才能当模板；凡是经过用户或外部接口的，只能当数据。",
+        "需要用户自定义格式时用 `string.Template`（`$name` 语法），它的实现只做字典查键，没有属性/索引遍历。"
+      ],
+      "pitfalls": [
+        "`\"{0.__class__}\".format(user_input)` 这类写法出现在「报错信息拼接」「模板渲染」里，平时不炸但构成信息泄露面。",
+        "`eval(f\"...{user}\")` 或 `exec` 拼模板：即使外层是 f-string，被注入的是代码，等同 RCE 入口。",
+        "以为 `%` 和 `.format()` 风险一样：`%` 不解析属性（`%(x.secret)s` 抛 `KeyError`），但 `.format()` 解析——迁移时安全性会反向变化。"
+      ]
+    },
+    {
+      "title": "性能：同量级，别在错误的层面优化",
+      "body": "关于「f-string 最快」这句话，需要落到具体量级上才好用。Python 3.12.10 上对 `f\"{name}: {score:.1f}\"`、`'%s: %.1f' % (name, score)`、`'{}: {:.1f}'.format(name, score)` 各跑 30 万次、7 轮取最优、连跑 3 组：f-string 与 `%` 交替领先（203.1 vs 208.4、208.5 vs 201.8、206.4 vs 207.6 ns/次，比值 0.975 / 1.033 / 0.994），`.format()` 稳定在 239~253 ns/次。也就是说 **f-string 和 `%` 在噪声范围内打平，`.format()` 稳定慢 15%~25%**。那些「f-string 快 3 倍」的结论测的是别的场景（比如 f-string 内联字面量 vs 先建模板字符串再 format），普通业务代码里复现不出来。\n\n这个差距的真实含义是：**三者是同一量级，差的是常数，不是复杂度**。一次 f-string 200 纳秒，一百万次也才 0.2 秒。普通业务代码里一次拼接、一次日志、一次接口响应，这点差异连噪声都算不上，用「哪个慢」来选型是错的——可读性和求值时机（上一节）才该决定选哪个。\n\n真正值得关心性能的地方有两处。第一处是**该不该求值**：日志的惰性 `%` 版本实测 0.0 ms vs f-string 版本 50.4 ms，因为前者根本没执行 `__str__`。这是数量级的差别，比三种格式化之间那点常数差大好几个数量级，却少有人在这里动手。第二处是**循环里拼字符串**，而这里的坑比版本比较深得多：CPython 对 `s += t` 有原地扩容优化，所以「`+=` 是 O(n²)」这句话在纯累加时并不成立——实测 n=10000 时 `+=` 1.92 ms、`join` 1.04 ms，只差 1.8 倍；n=200000 时 26.63 ms vs 21.69 ms，几乎打平。**但优化的前提是字符串只有一个引用**。只要每轮留下一个旧串的引用（塞进 list、赋给别的变量、拼进日志字段），扩容退化成每次重新分配+复制，立刻变成真 O(n²)：实测每轮把旧串 append 进列表后，n=10000 / 20000 / 40000 耗时 109.67 / 447.89 / 2144.94 ms，**每翻一倍涨约 4 倍**，而 `join` 是 0.88 / 2.04 / 4.06 ms（近似线性），慢 124 倍 / 220 倍 / 529 倍。\n\n结论落到可执行的判断：单次拼接随便选，读得懂最重要；循环里累计几千段以上，直接 `''.join(parts)`，不要赌引用计数；日志用惰性 `%` 形式。这三条里，第一条几乎不影响任何东西，后两条才是真能救回几秒的地方。",
+      "code": "import timeit\n\nname, score = \"墨韵\", 87.5\nns = {\"name\": name, \"score\": score}          # 显式传 globals，不依赖 __main__\nfor label, stmt in [\n    (\"f-string \", \"f'{name}: {score:.1f}'\"),\n    (\"%-format \", \"'%s: %.1f' % (name, score)\"),\n    (\".format()\", \"'{}: {:.1f}'.format(name, score)\"),\n]:\n    n = 200_000\n    t = min(timeit.repeat(stmt, globals=ns, number=n, repeat=5))\n    print(f\"{label} {t / n * 1e9:7.1f} ns/次\")\n# f-string   205.3 ns/次  |  %-format   202.0 ns/次  |  .format()  238.9 ns/次（连跑三组，前两者交替领先）\n\n# 循环拼接：单引用时 CPython 有原地扩容优化\n#   n=10000   += 1.92 ms   join 1.04 ms  → 1.8x\n#   n=200000  += 26.63 ms  join 21.69 ms → 1.2x（几乎打平）\n\n# 一旦每轮保留旧串引用，优化失效，变真 O(n²)\ndef quad(n):\n    s, keep = \"\", []\n    for i in range(n):\n        keep.append(s)      # 这一行让 s 无法原地扩容\n        s += str(i)\n    return len(s)\n\n# n=10000 → 109.67 ms | n=20000 → 447.89 ms | n=40000 → 2144.94 ms（每翻倍约 4x）\n# join 同规模：0.88 / 2.04 / 4.06 ms → 慢 124x / 220x / 529x",
+      "codeLang": "python",
+      "tips": [
+        "「f-string 最快」只值 1.2 倍以内，别拿它当重构理由；先看有没有在循环里拼字符串、有没有在 hot path 上写 `log.debug(f\"...\")`。",
+        "`s += t` 在 CPython 里是 O(n) 摊还而非 O(n²)——**前提是不留旧引用**。需要保留中间结果时直接换 `join`。"
+      ],
+      "pitfalls": [
+        "背下「`+=` 是 O(n²)」然后在纯累加代码里做「优化」，实际收益 1~2 倍，却引入新 bug；反之在保留历史引用的场景里留着 `+=`，实测慢 500 倍。",
+        "用 `.format()` 拼接固定文本（`\"a{}\".format(x)`），多付出一次方法查找和解析，且比 f-string 长——没有理由。",
+        "在循环内为日志拼 f-string，生产环境日志级别调高后这段开销依然全付。"
+      ]
+    },
+    {
+      "title": "踩坑实录：`%` 转义、元组歧义与花括号",
+      "body": "`%` 风格的第一个坑是字面百分号。要输出 `50%` 必须写 `\"%d%%\" % 50`，写成 `\"%d%\" % 50` 会抛 `ValueError: incomplete format`——`%` 在等一个类型字符，结果等到了字符串结尾。更阴的是 `%` 后面跟中文标点时的报错。`\"胜率 %d%，共 %d 局\" % (50, 10)` 抛 `ValueError: unsupported format character '?' (0xff0c) at index 6`——`0xff0c` 是全角逗号「，」的码位，它被当成了格式符。报错只给了一个 `'?'`，看不出原始字符是什么，从这条信息倒推回「文案里漏了 `%%`」得花点时间。而同一个 bug 换个文案，异常类型还会变：`\"完成度 100%\" % ()` 抛 `ValueError: incomplete format`（`%` 撞到字符串结尾），`\"完成度 100% 整\" % ()` 抛 `TypeError: not enough arguments for format string`（`%` 后的空格被当作填充标志，格式符一路读到结尾，变成缺参数）。**缺一个 `%%`、只改文案里的一个字，异常就能从 `ValueError` 变成 `TypeError`**，按异常类型写的兜底逻辑会漏。项目里 `f\"进度 {p}%\"` 看着天经地义（f-string 不解析 `%`），同一句改成 `%` 风格就炸，这种「换写法就报错」的迁移事故很常见。\n\n第二个坑是 `%` 的单参数元组歧义。`\"%s\" % (1, 2)` 抛 `TypeError: not all arguments converted during string formatting`，因为右侧元组被当成「两个待填参数」；`\"%s\" % ((1, 2),)` 才输出 `'(1, 2)'`。所以当你真的要格式化一个元组，必须多包一层。这是从「传单个变量」到「传元组」时静默改变的语义。\n\n第三个坑是两种语法的转义符不同：`%` 风格用 `%%`，`.format()` 和 f-string 用 `{{` `}}`。`\"{{}}\".format()` 输出 `{}`，`f\"{{literal}}\"` 输出 `{literal}`。这两个在互相迁移时极容易只改一半——比如把 `%` 风格的报错文案改成 `.format()` 时忘了把 `%%` 改成 `%`，输出就多了个百分号。反过来，用 `.format()` 生成含花括号的文本（JSON、代码模板、LaTeX）必须写成 `\"{{\\\"k\\\": {}}}\"`，写错就抛 `ValueError: Single '{' encountered in format string`。\n\n第四个坑是类型不对时的异常不一致：`\"%.2f\" % \"abc\"` 抛 `TypeError: must be real number, not str`，而 `f\"{'abc':.2f}\"` 抛 `ValueError: Unknown format code 'f' for object of type 'str'`。如果你的错误处理只捕获其中一种，换成另一种写法就会漏出 500。",
+      "code": "cases = [\n    '\"%d%%\" % 50',\n    '\"完成度 100%\" % ()',\n    '\"胜率 %d%，共 %d 局\" % (50, 10)',\n    '\"%s\" % (1, 2)',\n    '\"%s\" % ((1, 2),)',\n    '\"{{}}\".format()',\n]\nfor expr in cases:\n    try:\n        print(f\"{expr:24} → {eval(expr)!r}\")\n    except Exception as e:\n        print(f\"{expr:24} → {type(e).__name__}: {e}\")\n\n# \"%d%%\" % 50              → '50%'\n# \"胜率 %d%，共 %d 局\" % (50, 10) → ValueError: unsupported format character '?' (0xff0c) at index 6\n# \"完成度 100%\" % ()        → ValueError: incomplete format\n# \"完成度 100% 整\" % ()      → TypeError: not enough arguments for format string\n# \"%s\" % (1, 2)            → TypeError: not all arguments converted during string formatting\n# \"%s\" % ((1, 2),)         → '(1, 2)'\n# \"{{}}\".format()          → '{}'\n\n# 类型不匹配：两种写法的异常类型不同，捕获时别只捕一种\nfor expr in ['\"%.2f\" % \"abc\"', \"f\\\"{'abc':.2f}\\\"\"]:\n    try:\n        eval(expr)\n    except Exception as e:\n        print(f\"{expr:18} → {type(e).__name__}: {e}\")\n# \"%.2f\" % \"abc\"     → TypeError: must be real number, not str\n# f\"{'abc':.2f}\"     → ValueError: Unknown format code 'f' for object of type 'str'",
+      "codeLang": "python",
+      "tips": [
+        "写进度、折扣、命中率这类必然含 `%` 的文案，优先用 f-string（`f\"进度 {p}%\"` 无需转义）；一旦用 `%` 风格，整句里所有 `%` 都要写成 `%%`。",
+        "看到 `unsupported format character '?' (0xXXXX)` 且 0xXXXX 落在中文/全角标点范围（如 0xff0c 全角逗号），先怀疑「这句话里有个裸 `%`」，直接去文案里找 `%`，不用去查那个汉字。"
+      ],
+      "pitfalls": [
+        "把含 `%%` 的 `%` 风格文案改成 `.format()` 时忘了改回单个 `%`，输出多出一个百分号且不报错——静默错误比异常更难发现。",
+        "`\"%s\" % (1, 2)` 想输出元组却抛 `TypeError`，正确写法是 `\"%s\" % ((1, 2),)`。",
+        "用 `.format()` 生成 JSON/代码模板时漏了花括号转义：单个 `{` 抛 `ValueError: Single '{' encountered in format string`，`{\"k\": {}}` 则把 `\"k\"` 当字段名抛 `KeyError: '\"k\"'`——两种情况都得写成 `{{\"k\": {}}}`。这类模板改用 f-string 就不用转义花括号。"
+      ]
+    }
+  ]
+}

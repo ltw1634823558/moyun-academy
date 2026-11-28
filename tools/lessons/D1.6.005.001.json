@@ -1,0 +1,77 @@
+{
+  "kp_id": "D1.6.005.001",
+  "sections": [
+    {
+      "title": "遍历时改结构：为什么炸，以及为什么「有时不炸」",
+      "body": "在 `for k in d` 里给字典加键或删键，Python 抛 `RuntimeError: dictionary changed size during iteration`。原因是字典迭代器每一步都要用「当前 size」去校验自己还站得住——它对着一张不断被重排的哈希表走，如果允许中途变大小，某些键可能被跳过、某些被访问两次。这个异常是保护，不是刁难。\n\n但真正拖时间的不是这个异常，是**它不总是出现**。改值不算结构变更，`d[k] = d[k] * 10` 一路畅通，实测 `{'a': 1, 'b': 2}` 变成 `{'a': 10, 'b': 20}`。更阴的是「删一个再加一个」：size 净变化为零，校验通过，代码静默跑完——实测 `{'a':1,'b':2,'c':3}` 中途删 `c` 加 `z`，结果是 `seen = ['a', 'b', 'z']`，新加的键**居然被遍历到了**。你以为没事，其实迭代器已经踩到了刚插进来的元素，在更大的数据量下这会导致重复处理或无限增长。\n\n还有一种「以为安全」的写法：在最后一个键上插入，反正后面没元素了。实测照样抛 `RuntimeError`——迭代器要走到 `StopIteration` 才会收尾，那最后一次 `next()` 仍会撞上 size 校验。\n\n所以判断标准不能是「会不会抛异常」，只能是「这次改动算不算结构变更」。加键、删键、`pop`、`clear`、`popitem` 都算；改已存在键的值不算。要改结构，就把遍历对象换成快照：`for k, v in list(d.items())`（实测可以边遍历边插新键，结果 `{'a': 1, 'b': 2, 'a_new': 1}`），或者干脆用推导式造一个新字典 `{k: v for k, v in d.items() if v != 2}`（实测 `{'a': 1, 'c': 3}`），让旧字典在遍历期间一动不动。",
+      "code": "d = {'a': 1, 'b': 2, 'c': 3}\ntry:\n    for k in d:\n        if k == 'a':\n            d['z'] = 9\nexcept RuntimeError as e:\n    print(type(e).__name__, e)\n# RuntimeError dictionary changed size during iteration\n\nd = {'a': 1, 'b': 2}\nfor k in d:\n    d[k] = d[k] * 10        # 改值不算结构变更\nprint(d)                    # {'a': 10, 'b': 20}\n\nd = {'a': 1, 'b': 2, 'c': 3}\nseen = []\nfor k in d:\n    seen.append(k)\n    if k == 'a':\n        del d['c']          # size -1\n        d['z'] = 9          # size +1，净变化 0\nprint(seen)                 # ['a', 'b', 'z'] —— 没报错，新键还被遍历到了\n\nd = {'a': 1, 'b': 2, 'c': 3}\nout = {k: v for k, v in d.items() if v != 2}\nprint(out)                  # {'a': 1, 'c': 3}\n\nd = {'a': 1, 'b': 2}\nfor k, v in list(d.items()):\n    if k == 'a':\n        d[k + '_new'] = v\nprint(d)                    # {'a': 1, 'b': 2, 'a_new': 1}",
+      "codeLang": "python",
+      "tips": [
+        "判断标准是「算不算结构变更」，不是「会不会抛异常」——净变化为零的那种静默通过最危险。",
+        "只需要过滤时优先用推导式建新字典，比「先收集再删」少一轮遍历，也不用担心并发改同一张表。"
+      ],
+      "pitfalls": [
+        "一边遍历一边 `del d[k]` 想过滤某些键：必抛 `RuntimeError`，实测 `pop` 同样炸。",
+        "「在最后一个键上插入反正没下一个了」——实测照样抛 `RuntimeError`，收尾那次 `next()` 也会校验。"
+      ]
+    },
+    {
+      "title": "keys/values/items 是视图，list(d) 才是快照",
+      "body": "`d.keys()`、`d.values()`、`d.items()` 返回的不是列表，是 `dict_keys`、`dict_values`、`dict_items` 三个**视图对象**。视图不拷贝任何键值，它只是握着原字典的引用，每次你要内容时才去原字典里现取。实测：拿到视图后给 `d` 加一个键，`list(ks)`、`list(vs)`、`list(its)` 全都看到了新元素；而事先 `snap = list(d)` 拿到的快照仍是旧的 `['a']`。\n\n这个差别直接决定了遍历安全性：视图遍历 = 遍历原字典，中途改结构就触发上一节的 `RuntimeError`；快照遍历 = 遍历一个独立的 list，原字典随便改。所以「要不要快照」不是风格问题，是「遍历期间会不会动结构」的判断题。\n\n代价也很明确。实测 1000 个键：创建 `d.items()` 视图只要 0.0209 微秒，而 `list(d)` 建快照要 3.83 微秒——慢约 180 倍，因为它真的要把 1000 个元素的指针抄一遍，内存也翻倍。整轮遍历上：`for k, v in d.items()` 25.04 微秒，`for k, v in list(d.items())` 39.15 微秒（多出 14 微秒就是拷贝账），`for k in d: s += d[k]` 27.63 微秒。可以看到「用 items 而不是 keys 再回查」本身也省一点，因为少一次哈希查找。\n\n视图的能力也和列表不同：不能索引也不能切片（`ks[0]`、`ks[0:1]` 都抛 `TypeError: 'dict_keys' object is not subscriptable`），但 `dict_keys` 和 `dict_items` 支持集合运算——`{'a': 1, 'b': 2}.keys() - {'a'}` 得到 `{'b'}`，`items() & {('a', 1)}` 得到 `{('a', 1)}`；而 `dict_values` 不支持（`TypeError: unsupported operand type(s) for &: 'dict_values' and 'set'`），因为值可以重复、没有集合语义。需要按位置访问或做集合差时，先 `list()` 或 `set()` 转换。",
+      "code": "d = {'a': 1}\nks, vs, its = d.keys(), d.values(), d.items()\nprint(type(ks).__name__, type(vs).__name__, type(its).__name__)\n# dict_keys dict_values dict_items\n\nsnap = list(d)\nd['b'] = 2\nprint(list(ks), list(vs), list(its))\n# ['a', 'b'] [1, 2] [('a', 1), ('b', 2)]  —— 视图看到变化\nprint(snap)                     # ['a']  —— 快照没有\n\ntry:\n    ks[0]\nexcept TypeError as e:\n    print(e)                    # 'dict_keys' object is not subscriptable\n\nprint({'a': 1, 'b': 2}.keys() - {'a'})    # {'b'}\nprint({'a': 1, 'b': 2}.items() & {('a', 1)})   # {('a', 1)}\n\ntry:\n    {'a': 1}.values() & {1}\nexcept TypeError as e:\n    print(e)   # unsupported operand type(s) for &: 'dict_values' and 'set'",
+      "codeLang": "python",
+      "tips": [
+        "实测开销（1000 键）：`d.items()` 视图 0.02 微秒，`list(d)` 快照 3.83 微秒；不确定要不要快照时先别快照，等真踩 `RuntimeError` 再加。",
+        "视图是「活」的：把它存到属性里，等于存了一个会随原字典变化的窗口，序列化前一定先 `list()` 或 `dict()` 打包。"
+      ],
+      "pitfalls": [
+        "把 `d.items()` 存成返回值交给调用方，调用方遍历时你这边改了字典——报错出现在调用方，根因在你这里。",
+        "以为 `list(d)` 是「遍历键的快速写法」而随手用在热循环里：3.83 微秒 × 循环次数，比视图贵两个数量级。"
+      ]
+    },
+    {
+      "title": "合并字典的四种写法：谁覆盖谁、原对象动没动",
+      "body": "四种写法语义上都是「后者覆盖前者」，差别全在**是否新建对象**和**嵌套层共享与否**。\n\n`d1.update(d2)`：原地改 `d1`，冲突时 `d2` 的值胜出，返回 `None`（实测 `repr` 就是 `None`）。返回 `None` 这个设计让 `d3 = d1.update(d2)` 变成最常见的误用——`d3` 是 `None`，后面 `d3['k']` 直接 `TypeError`。\n`{**d1, **d2}`：新建字典，实测 `d1` 保持原样，结果里 `b` 是 `d2` 的 20。\n`d1 | d2`：Python 3.9+，同样新建，实测 `id(new) != id(d1)`。\n`d1 |= d2`：原地改，实测 `id` 不变。\n\n要落地选型只有一条判据：这个字典还有别人持有引用吗？有就必须用新建的，否则你悄悄改掉了别人的视图（典型的：函数默认参数、模块级配置、缓存）。没有就用原地的，省一次分配。\n\n真正会咬人的是**嵌套**。`{**d1, **d2}` 是浅拷贝：实测 `x = {'user': {'name':'alice','age':30}}` 与 `y = {'user': {'name':'bob'}}` 合并后，`m['user'] is y['user']` 为 `True`——结果里的 `user` 就是 `y` 里那个字典对象本体。接着 `m['user']['age'] = 99`，`y['user']` 跟着变成 `{'name': 'bob', 'age': 99}`：你改「合并结果」，污染的是「输入」。配置覆盖场景下这就是事故：`cfg` 的 `db.host` 直接消失（实测 `{'db': {'port': 9999}}`，`host` 没了），因为第二层被整体替换而不是逐项合并。\n\n要逐层合并只能自己写 `deep_merge`，递归到「双方都是 dict」时继续下钻、否则直接覆盖（实测 `{'user': {'name': 'bob', 'age': 30}, 'v': 1}`，且 `x` 原封不动——因为每层都 `dict()` 了新对象）。",
+      "code": "d1, d2 = {'a': 1, 'b': 2}, {'b': 20, 'c': 3}\n\nr = d1.update(d2)\nprint(repr(r), d1)          # None {'a': 1, 'b': 20, 'c': 3}  —— 原地 + 返回 None\n\nd1 = {'a': 1, 'b': 2}\nmerged = {**d1, **d2}\nprint(merged, d1)           # {'a': 1, 'b': 20, 'c': 3} {'a': 1, 'b': 2}\n\nd1 = {'a': 1, 'b': 2}\nprint(d1 | d2, id(d1 | d2) != id(d1))   # {'a': 1, 'b': 20, 'c': 3} True\n\nbefore = id(d1)\nd1 |= d2\nprint(d1, id(d1) == before)             # {'a': 1, 'b': 20, 'c': 3} True\n\n# 嵌套：浅合并会共享第二层\nx = {'user': {'name': 'alice', 'age': 30}, 'v': 1}\ny = {'user': {'name': 'bob'}}\nm = {**x, **y}\nprint(m)                    # {'user': {'name': 'bob'}, 'v': 1}\nprint(m['user'] is y['user'])           # True —— 就是 y 里那个对象\nm['user']['age'] = 99\nprint(y)                    # {'user': {'name': 'bob', 'age': 99}} —— 输入被污染\n\ndef deep_merge(a, b):\n    out = dict(a)\n    for k, v in b.items():\n        if isinstance(v, dict) and isinstance(out.get(k), dict):\n            out[k] = deep_merge(out[k], v)\n        else:\n            out[k] = v\n    return out\n\nx = {'user': {'name': 'alice', 'age': 30}, 'v': 1}\nprint(deep_merge(x, {'user': {'name': 'bob'}}))\n# {'user': {'name': 'bob', 'age': 30}, 'v': 1}\nprint(x)                    # {'user': {'name': 'alice', 'age': 30}, 'v': 1} —— 未被污染",
+      "codeLang": "python",
+      "tips": [
+        "判据：这个字典还有别的持有者吗？有 → `{**a, **b}` 或 `a | b`；没有 → `update` / `|=` 省一次分配。",
+        "`{**a, **b}` 与 `a | b` 都是浅拷贝，第二层往下全是共享引用；配置文件/JSON 场景一律上 `deep_merge`。"
+      ],
+      "pitfalls": [
+        "`d3 = d1.update(d2)`：`update` 返回 `None`，`d3` 是 `None`，后面索引直接崩。",
+        "用 `{**cfg, **override}` 合并嵌套配置，以为只改 `db.port`，实测整个 `db` 被换掉，`db.host` 消失。",
+        "改合并结果的内层字段，污染了输入字典——因为那一层根本是同一个对象。"
+      ]
+    },
+    {
+      "title": "setdefault 和 defaultdict：默认值到底构造了几次",
+      "body": "两者都能「缺键时给个初值」，取舍点是一个很具体的计数问题：**默认值被构造了几次**。\n\n`setdefault(k, default)` 的 `default` 是普通函数参数，在调用 `setdefault` 之前就已经求值完毕——不管键在不在。用一个带副作用的 factory 实测：字典里已有 `'x'`，`d.setdefault('x', factory())` 返回 `[1]`（旧值没被覆盖，语义正确），但 `factory` 的调用次数是 **1**——白造一个列表然后扔掉。连调三次同一个已存在的键，`calls = 3`。如果 factory 干的是「打开文件」「建数据库连接」「读一次大 JSON」，这就是纯浪费，而且可能在 finally 之外泄漏句柄。\n\n`defaultdict(factory)` 是惰性的：把 factory 本身存起来，只在 `__getitem__` 真的没命中时才调用。实测连访问同一键两次 `calls = 1`，第二次直接命中不调用。\n\n但 `defaultdict` 有自己的代价，而且更隐蔽：**读操作会写**。`dd['never_seen']` 看起来只是取一个值，实测 `len(dd)` 从 2 变成 3，字典里多出一个 `{'never_seen': 0}`。在做「检查某键是否存在」或一次性遍历统计结果时，这会凭空插入脏数据。要纯读，用 `dd.get(k)` —— 实测 `dd.get('ghost')` 返回 `None`，`'ghost' in dd` 仍为 `False`，不触发 factory。\n\n选型：循环里反复读写同一批键做累积（分组、计数）用 `defaultdict`，代码短且只构造一次；只在一处补一次默认值、或者必须交出**精确**的 `dict`（框架里 `type(x) is dict` 的分支、`repr` 要进日志）时用 `setdefault`，并注意把「构造默认值」写成 `setdefault(k, None)` 之后再判断，避免昂贵构造。",
+      "code": "from collections import defaultdict\n\ncalls = {'n': 0}\ndef factory():\n    calls['n'] += 1\n    return []\n\nd = {'x': [1]}\nprint(d.setdefault('x', factory()))   # [1] —— 旧值没被覆盖\nprint(calls['n'])                     # 1   —— 但 factory 白跑了一次\n\ncalls['n'] = 0\nd3 = {}\nfor _ in range(3):\n    d3.setdefault('k', factory())\nprint(calls['n'])                     # 3\n\ncalls['n'] = 0\ndd = defaultdict(factory)\ndd['x']; dd['x']\nprint(calls['n'])                     # 1   —— 只在缺失时构造\n\ndd = defaultdict(int)\nfor w in ['a', 'b', 'a']:\n    dd[w] += 1\nprint(dict(dd), len(dd))              # {'a': 2, 'b': 1} 2\n_ = dd['never_seen']                  # 只是读\nprint(dict(dd), len(dd))              # {'a': 2, 'b': 1, 'never_seen': 0} 3\n\nprint(dd.get('ghost'), 'ghost' in dd) # None False —— get 不触发 factory",
+      "codeLang": "python",
+      "tips": [
+        "`setdefault` 的默认值永远会构造，昂贵对象就改成 `v = d.setdefault(k, None)` 再判空。",
+        "`defaultdict` 的 `[]` 读取即写入；只想探一下有没有，用 `k in dd` 或 `dd.get(k)`。"
+      ],
+      "pitfalls": [
+        "用 `setdefault(k, open(path))` 做缓存：每次调用都开一次文件，只有第一次的句柄被留下，其余全部泄漏。",
+        "对 `defaultdict` 做 `dd[k]` 探测后再 `len(dd)` 判断规模，数字偏大——脏键是自己造出来的。"
+      ]
+    },
+    {
+      "title": "累积器三连坑：get 的临时对象、读即写、浅合并覆盖",
+      "body": "字典最常见的用法是累积：分组、计数、收集。三个坑都在这一层。\n\n**坑一：`d.get(k, []).append(v)` 什么都没写进去。** `get` 在缺键时返回的是你传进去的那个字面量列表，`.append` 改的是这个**临时对象**，改完就没人引用，被回收。实测 `d = {}` 之后 `d.get('log', []).append('x')`，`d` 依然是 `{}`，`'log' in d` 为 `False`。同类错误还有 `d.get(k, 0) + 1` —— 加法结果也没存回去。正确写法是 `setdefault`：`d.setdefault('log', []).append('x')` 实测得到 `{'log': ['x']}`，因为 `setdefault` 在缺键时会把默认值真的插进字典再返回它。\n\n**坑二：`defaultdict` 的读即写**已经在上一节量化过——`len` 从 2 涨到 3。更麻烦的是它会「传染」：`dd.copy()` 出来的还是 `defaultdict`，factory 一起带走，实测 `c['zzz']` 又把键写了进去，只有 `dict(dd)` 是彻底固化。类型上别指望报错帮你发现它——它是 `dict` 的子类，`isinstance(dd, dict)` 为 `True`，`json.dumps(dd)` 也照常输出 `{\"a\": 1}`（实测，不抛异常）；但 `type(dd) is dict` 为 `False`，`repr` 是 `defaultdict(<class 'int'>, {'a': 1})`，按精确类型分支的框架和对着日志排查的人都会被它误导。把它传给别人后，对方一次无心的 `dd['k']` 探测就在你的数据里插了键。对外暴露前先 `dict(dd)`。\n\n**坑三：用浅合并做配置覆盖。** 实测 `{**cfg, **override}` 里 `cfg` 的 `db.host` 直接蒸发，只留下 `override` 的 `port`；而且结果的 `db` 就是 `override['db']` 本体，后续任何修改都会倒灌回输入。配置合并必须是深度合并，或者换成「扁平化的点号键」`{'db.host': ..., 'db.port': ...}`，让覆盖语义显式可控。\n\n这三坑的共同形态是：**你以为写进了容器，实际只碰到了一个副本或临时值**。排查时别读表达式，读完那一行立刻 `print` 容器本体——实测比读代码快得多。",
+      "code": "d = {}\nd.get('log', []).append('x')\nprint(d, 'log' in d)          # {} False —— append 的是临时列表\n\nd2 = {}\nd2.setdefault('log', []).append('x')\nprint(d2)                     # {'log': ['x']} —— setdefault 会插进去\n\nimport json\nfrom collections import defaultdict\ndd = defaultdict(int)\ndd['a'] += 1\nprint(json.dumps(dd))         # {\"a\": 1}  —— 是 dict 子类，序列化不报错\nprint(isinstance(dd, dict), type(dd) is dict)\n# True False  —— isinstance 过，精确类型判断不过\nc = dd.copy()                 # 拷出来还是 defaultdict，factory 一起带走\nc['zzz']                      # 静默写入\nprint(dict(c))                # {'a': 1, 'zzz': 0}\nprint(dict(dd))               # {'a': 1}  —— 只有 dict() 彻底固化\n\ncfg = {'db': {'host': 'localhost', 'port': 5432}}\noverride = {'db': {'port': 9999}}\nmerged = {**cfg, **override}\nprint(merged)                 # {'db': {'port': 9999}} —— host 没了\nprint(merged['db'] is override['db'])   # True —— 还共享了对象",
+      "codeLang": "python",
+      "tips": [
+        "累积器统一用 `setdefault` 或 `defaultdict`，永远不要 `get(k, 默认值).append(...)`。",
+        "`defaultdict` 交出去之前先 `dict()` 固化一层，防止别人探测时写脏数据；`.copy()` 不管用——拷出来还是 `defaultdict`，factory 一起带过去。"
+      ],
+      "pitfalls": [
+        "`d.get(k, [])` / `d.get(k, set())` 之后原地改：改的是临时对象，字典里空空如也。",
+        "`d.get(k, 0) + 1` 忘了赋值回去——哪怕写成 `d[k] = d.get(k, 0) + 1` 也才算对。",
+        "用 `{**a, **b}` 做嵌套配置合并，第二层整体被替换，同时结果与 `b` 共享内层对象。"
+      ]
+    }
+  ]
+}

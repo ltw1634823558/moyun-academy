@@ -1,0 +1,75 @@
+{
+  "kp_id": "D1.6.007.001",
+  "sections": [
+    {
+      "title": "with 保证的是异常路径上的 close",
+      "body": "很多人把 `with open(...)` 当成「少写一行 close」的语法糖。这个理解会在排查句柄泄漏时让你找错方向。`with` 真正提供的是一条**保证**：`close` 一定会被调用——被 `return` 打断、被异常打断、被 `break` 打断的路径一样走得到。\n\n不用 with 时，close 漏掉有三种真实形态，第三种最阴：\n\n- **提前 return**。函数中间条件不满足就 return 了，后面那行 `f.close()` 永远走不到。\n- **抛异常**。`open` 之后、`close` 之前任何一行抛异常，直接跳过 close 往上冒。\n- **句柄被存进了长期存活的结构**。哪怕你「用完就返回」，只要文件对象还被 list、cache、闭包或 traceback 抓着，close 就没人调用。\n\n第三种的迷惑性在于 CPython 的引用计数会替一半场景兜底。实测：循环 300 次 `open()` 不留引用，进程打开的句柄数不涨；但只要把句柄塞进列表，实测 200 次调用就让进程打开的临时文件从 **0 涨到 200**，之后再用 with 跑 400 次，这个数字停在 200 不动——泄漏不会被后续良好习惯冲掉。\n\n为什么致命？Linux 每进程默认 1024 个 fd 配额（`ulimit -n`），Windows 上限高但同样有限。服务长跑几天，每次请求漏一个，迟早 `Too many open files`，而报错点跟真正的泄漏点隔着几万行代码。`with` 的意义不是简洁，是让「不可能漏」这件事不再依赖你记得。",
+      "code": "import os, tempfile, psutil\n\nproc = psutil.Process()\nd = tempfile.mkdtemp()\npaths = [os.path.join(d, f'{i}.txt') for i in range(500)]\nfor p in paths:\n    open(p, 'w', encoding='utf-8').write('x')\n\ndef opened():\n    return sum(1 for f in proc.open_files() if f.path.startswith(d))\n\ndef leaky(path):\n    fh = open(path, encoding='utf-8')\n    leaky.cache.append(fh)      # 句柄被长期结构抓住，没人 close\n    return fh.read()\nleaky.cache = []\n\nprint('初始:', opened())                      # 0\nfor p in paths[:200]:\n    leaky(p)\nprint('200 次泄漏调用后:', opened())           # 200\n\ndef fine(path):\n    with open(path, encoding='utf-8') as fh:\n        return fh.read()\n\nfor p in paths[:400]:\n    fine(p)\nprint('再 with 400 次后:', opened())           # 200（之前漏的还在）\n\nfor fh in leaky.cache:\n    fh.close()\nprint('全部 close 后:', opened())              # 0",
+      "codeLang": "python",
+      "tips": [
+        "`with` 覆盖的是所有退出路径（return / 异常 / break），try/finally 也是，但 with 不会漏写。",
+        "已经打开的文件对象要传给别人时，传 `f.read()` 的结果或路径，不要传对象本身——传对象就是把「谁负责关」这个问题丢给了下一个人。"
+      ],
+      "pitfalls": [
+        "「我只读一小段，不关也没事」——Windows 上文件被占着，别的进程连重命名都做不了，实测 `os.remove` 直接抛 `PermissionError: [WinError 32]`。",
+        "把 open 写在 with 外面（`f = open(p)` 然后 `with something(f):`），泄漏只是换了个地方发生。"
+      ]
+    },
+    {
+      "title": "encoding 不写，代码就绑死在当前机器上",
+      "body": "`open(path)` 不传 `encoding` 时，Python 用的是**系统默认编码**，不是 UTF-8。实测这台 Windows 上 `locale.getpreferredencoding(False)` 返回 `cp936`（GBK）；Linux 容器里通常是 UTF-8。同一份代码，两边行为不同。\n\n后果分两种，第二种更坏：\n\n- **读到就炸**。默认编码写出的中文，换 UTF-8 打开变 `UnicodeDecodeError: 'utf-8' codec can't decode byte 0xd4 in position 2`。报错还算友好。\n- **静默乱码**。`Path.read_text()` 同样不传 encoding 走系统默认，实测读一个 UTF-8 的「墨韵」文件，不报错，吐出 `澧ㄩ煹`。数据已经错了，程序继续跑，等你几天后在前端页面上看见乱码才知道。\n\n同一个「墨韵算力录」，cp936 写出 10 字节（`b'\\xc4\\xab\\xd4\\xcf\\xcb\\xe3\\xc1\\xa6\\xc2\\xbc'`），UTF-8 写出 15 字节。字节数不一样，文件头又没有任何标记告诉后来者「这是哪种编码」——纯文本格式不带元数据。所以**编码是契约的一部分**：写和读必须约定同一个值，唯一能保证这点的办法是两边都显式写 `encoding='utf-8'`。\n\n升级到 Python 3.10+ 可以加 `python -X warn_default_encoding` 启动，实测会打出 `EncodingWarning: 'encoding' argument not specified`，把没写 encoding 的调用点全扫出来。项目里建议把 `PYTHONWARNDEFAULTENCODING=1` 写进 CI，让漏写变成可见问题。",
+      "code": "import io, locale, os, sys, tempfile\nfrom pathlib import Path\n\nprint(sys.version.split()[0])                      # 3.12.10\nprint(locale.getpreferredencoding(False))          # cp936  ← Windows 中文版\nprint(io.text_encoding(None))                      # locale ← 未传时就是「问系统」\n\nd = tempfile.mkdtemp()\np = os.path.join(d, 'cn.txt')\n\nopen(p, 'w').write('墨韵算力录')                     # 没写 encoding，用 cp936\nprint(open(p, 'rb').read())          # b'\\xc4\\xab\\xd4\\xcf\\xcb\\xe3\\xc1\\xa6\\xc2\\xbc'  10 字节\ntry:\n    open(p, encoding='utf-8').read()\nexcept UnicodeDecodeError as e:\n    print(type(e).__name__, e)   # UnicodeDecodeError: ... byte 0xd4 in position 2\n\nopen(p, 'w', encoding='utf-8').write('墨韵算力录')\nprint(len(open(p, 'rb').read()))                   # 15 字节，和 10 字节不是同一份内容\n\nq = Path(d) / 'path.txt'\nq.write_text('墨韵', encoding='utf-8')\nprint(q.read_text())                               # 澧ㄩ煹  ← 不传 encoding，静默乱码\nprint(q.read_text(encoding='utf-8'))               # 墨韵\n\nfor x in (p, q):\n    os.remove(x)\nos.rmdir(d)",
+      "codeLang": "python",
+      "tips": [
+        "源码文件头部的 coding 声明管的是源码本身的解码，跟 `open()` 的 `encoding` 参数毫无关系——两件事别混。",
+        "读别人给的文件（CSV、日志、导出的配置）无法确定编码时，别硬试：`encoding='utf-8-sig'` 能吃掉 BOM，剩下真的一团糟就用 `errors='replace'` 先看清结构再决定。"
+      ],
+      "pitfalls": [
+        "开发机是 Windows、服务器是 Linux，本地跑得好好的，上线第一次读中文配置就 `UnicodeDecodeError`。",
+        "`Path.read_text()` / `Path.write_text()` 不传 encoding 同样走系统默认，而且失败方式是静默乱码不是抛错。"
+      ]
+    },
+    {
+      "title": "五种模式的真实语义：w 会静默清空文件",
+      "body": "模式里的字母不描述「我想做什么」，它描述「打开时内核对我做什么」。这是 `w` 毁数据事故的根源。\n\n- **`r`** 只读，文件不存在直接抛 `FileNotFoundError: [Errno 2]`。这是唯一一个「不改变磁盘」的默认模式。\n- **`w`** 只写，**打开的那一刻就把文件长度截成 0**。不是「写的时候覆盖」，是 `open` 返回时内容已经没了。实测写有三行的文件，`open(p, 'w')` 之后什么都不写直接 `close()`，文件变成空字符串。想「修改第二行」用 `w`，三行全没。\n- **`a`** 追加，写入永远发生在文件末尾，不受 `seek` 影响（文本模式下尤其不可靠）。\n- **`r+`** 读写，**不截断**，但**指针在开头**。很多人以为 `r+` 是「在末尾接着写」，实际实测：文件内容 `AAAA\\nBBBB\\n`，`r+` 打开直接 `write('XX')`，结果是 `XXAA\\nBBBB\\n`——覆盖的是头两个字符，不是追加。要追加得先 `f.seek(0, 2)`。\n- **`x`** 独占创建，文件已存在就抛 `FileExistsError: [Errno 17]`。想「没有才创建」时用它，比 `if not exists: open(..., 'w')` 可靠——后者在并发下两个进程都能通过检查。\n\n选择原则很简单：**能不能接受数据丢失？** 不能，就永远不要用 `w`，改用 `x`（新建）、`a`（追加）或「读进内存 → 改 → 写临时文件 → `os.replace` 替换」。同时开 `rb`/`wb` 可以完全绕开编码和换行翻译，处理二进制格式时必须用它们。",
+      "code": "import os, tempfile\n\nd = tempfile.mkdtemp()\np = os.path.join(d, 'f.txt')\n\nopen(p, 'w', encoding='utf-8').write('第一行\\n第二行\\n第三行\\n')\nprint(open(p, encoding='utf-8').read().splitlines())\n# ['第一行', '第二行', '第三行']\n\nf = open(p, 'w', encoding='utf-8')   # 只是想「改第二行」\nf.close()\nprint(repr(open(p, encoding='utf-8').read()))\n# ''            ← 什么都没写，内容也没了\n\nopen(p, 'w', encoding='utf-8').write('AAAA\\nBBBB\\n')\nwith open(p, 'r+', encoding='utf-8') as f:\n    f.write('XX')                    # 指针在 0\nprint(repr(open(p, encoding='utf-8').read()))\n# 'XXAA\\nBBBB\\n'  ← 覆盖开头，不是追加\n\ntry:\n    open(p, 'x', encoding='utf-8')\nexcept FileExistsError as e:\n    print(type(e).__name__, e)   # FileExistsError [Errno 17] File exists: ...\n\ntry:\n    open(os.path.join(d, 'nope.txt'), encoding='utf-8')\nexcept FileNotFoundError as e:\n    print(type(e).__name__, e)   # FileNotFoundError [Errno 2] No such file or ...\n\nos.remove(p)\nos.rmdir(d)",
+      "codeLang": "python",
+      "tips": [
+        "改文件内容的标准姿势：读原文件 → 写 `path + '.tmp'` → `os.replace(tmp, path)`。`os.replace` 在同一文件系统上是原子的，中途崩溃也不会留下半截文件。",
+        "`w` 打开后立刻崩溃，原数据也回不来了——这不在 try/finally 的能力范围内，只有「不打开 w」能救。"
+      ],
+      "pitfalls": [
+        "用 `open(path, 'w')` 做「读进来改一改再写回」，中间任何一步抛异常，文件已经是空的。",
+        "以为 `r+` 是追加模式，写进去把开头几个字符覆盖掉了，而且不报错。"
+      ]
+    },
+    {
+      "title": "大文件必须逐行迭代，别用 read / readlines",
+      "body": "`f.read()` 把整个文件读成一个字符串，`f.readlines()` 读成一个字符串列表——两者都要求**全部内容同时驻留内存**。逐行迭代 `for line in f` 每次只持有一行。\n\n实测一份 21.9 MB、100 万行的文本，用 tracemalloc 量峰值分配：\n\n- `f.read()` → **65.81 MB**\n- `f.readlines()` → **68.16 MB**\n- `for line in f` → **0.03 MB**\n\n差三个数量级。放大到生产环境：2 GB 的日志文件用 `readlines()`，进程直接 OOM；就算机器内存够，那也是一次几乎必然被内核回收的长 GC 停顿。\n\n更隐蔽的是 `readlines()` 常被当成「反正要遍历一遍」的无害写法。它和逐行迭代在心里是一回事，在内存曲线上是两回事。判断标准只有一个：**这段代码需不需要知道「所有行」？** 需要（排序、按 key 聚合）就只能整体读；不需要（逐行过滤、求和、抽字段）就必须迭代。\n\n逐行迭代还有一个必要前提：文本模式下读出来的每行**保留行尾的换行符**。所以 `for line in f: print(line)` 会打出双倍行距——这不是 bug，是行尾没处理。最后一行可能没有换行符，`line.strip()` 会顺带吃掉你不想丢的前后空格，需要精确时用 `line.rstrip('\\n')` 或 `line.rstrip('\\r\\n')`。",
+      "code": "import os, tempfile, tracemalloc\n\nd = tempfile.mkdtemp()\np = os.path.join(d, 'big.txt')\n\nwith open(p, 'w', encoding='utf-8') as f:\n    for i in range(1_000_000):\n        f.write(f'line-{i:07d}-xxxxxxxx\\n')\nprint(round(os.path.getsize(p) / 2**20, 1), 'MB')      # 21.9 MB\n\ndef peak(fn):\n    tracemalloc.start()\n    fn()\n    cur, top = tracemalloc.get_traced_memory()\n    tracemalloc.stop()\n    return round(top / 2**20, 2)\n\ndef read_all():\n    with open(p, encoding='utf-8') as f:\n        return f.read()\n\ndef read_lines():\n    with open(p, encoding='utf-8') as f:\n        return f.readlines()\n\ndef iterate():\n    n = 0\n    with open(p, encoding='utf-8') as f:\n        for _line in f:\n            n += 1\n    return n\n\nprint('f.read()     峰值 MB:', peak(read_all))     # 65.81\nprint('f.readlines  峰值 MB:', peak(read_lines))   # 68.16\nprint('逐行迭代      峰值 MB:', peak(iterate))      # 0.03\n\nos.remove(p)\nos.rmdir(d)",
+      "codeLang": "python",
+      "tips": [
+        "`for line in f` 走的是文件对象的 C 层迭代器，不是 `readline()` 的 Python 循环，比手工 while 快。",
+        "需要分批处理时用 `itertools.islice(f, 1000)` 取一块，块处理完再取下一块，内存同样是有界的。"
+      ],
+      "pitfalls": [
+        "`len(f.readlines())` 只想数行数，却先把整个文件读进了内存——用 `sum(1 for _ in f)` 只占常数内存。",
+        "`for line in f: print(line)` 每行都多一个空行，因为每行自带行尾换行符。"
+      ]
+    },
+    {
+      "title": "write 不返回你以为的数字，也不替你加换行",
+      "body": "`f.write(s)` 只返回**写入了多少个字符**，不是字节数，不是写入是否成功。实测 `f.write('墨韵')` 返回 **2**，而磁盘上实际多了 6 个字节（UTF-8 一个汉字 3 字节）。拿返回值当字节数去做进度条或 `seek` 定位，中文文本上会算错。\n\n它也不会替你补换行。实测：`a` 模式先写 `CCC` 再写 `DDD`，结果是 `CCCDDD`——两段粘在一起，读的时候被当成一行。循环写文件忘了换行符是最常见的产物损坏事故：日志解析器拿到的是一整行几百 MB 的字符串，反查不出任何一条记录。\n\n换行还有一层 Windows 特有的翻译。文本模式写含 `\\n` 的字符串，磁盘上落的是 `\\r\\n`——Python 按系统行分隔符自动翻译。传 `newline=''` 才原样落 `\\n`。读的时候反过来：文件里是 `\\r\\n`，默认模式（universal newlines）译成 `\\n`，`newline=''` 则原样保留 `\\r\\n`。要做**字节级可复现**的输出（比如给别家系统喂固定格式的 CSV），必须写 `newline=''`，否则 Windows 跑出来的文件跟 Linux 不一致。\n\n最后一条：不要用 `r+` 边读边写同一个文件。实测在 `for line in f` 循环里 `f.write(...)`，写入落在文件末尾，但迭代器会继续读到刚写进去的内容——5 次迭代后文件从 `0,1,2,3,4` 变成 `0,1,2,3,4,101,102,103,104,105`。正确做法是「读原文件 → 写临时文件 → `os.replace`」。",
+      "code": "import os, tempfile\n\nd = tempfile.mkdtemp()\np = os.path.join(d, 'n.txt')\n\nwith open(p, 'w', encoding='utf-8') as f:\n    print(f.write('墨韵'))          # 2      ← 字符数\nprint(os.path.getsize(p))         # 6      ← 磁盘字节数\n\nwith open(p, 'w', encoding='utf-8') as f:\n    f.write('a\\nb\\n')\nprint(open(p, 'rb').read())       # b'a\\r\\nb\\r\\n'   ← 文本模式自动翻译\n\nwith open(p, 'w', encoding='utf-8', newline='') as f:\n    f.write('a\\nb\\n')\nprint(open(p, 'rb').read())       # b'a\\nb\\n'        ← 原样落盘\n\nwith open(p, 'wb') as f:\n    f.write(b'a\\r\\nb\\r\\n')\nprint([l for l in open(p, encoding='utf-8')])            # ['a\\n', 'b\\n']\nprint([l for l in open(p, encoding='utf-8', newline='')])  # ['a\\r\\n', 'b\\r\\n']\n\nwith open(p, 'w', encoding='utf-8') as f:\n    f.write('CCC')\nwith open(p, 'a', encoding='utf-8') as f:\n    f.write('DDD')\nprint(repr(open(p, encoding='utf-8').read()))   # 'CCCDDD'  粘在一起\n\nos.remove(p)\nos.rmdir(d)",
+      "codeLang": "python",
+      "tips": [
+        "写多行要么每条自带换行符，要么用 `f.writelines(f'{x}\\n' for x in items)`——`writelines` 同样不补换行，只是省了循环。",
+        "需要「写完立刻能被别的进程读到」时再 `f.flush()`；with 退出时的 close 会自动 flush，手工 open 忘了 close 才是数据丢失的源头。"
+      ],
+      "pitfalls": [
+        "把 `f.write()` 的返回值当「写了多少字节」，在中文内容上做 `seek` 计算出错。",
+        "循环 `f.write(name)` 忘了换行符，几十万条记录粘成一行，日志工具全线失效。"
+      ]
+    }
+  ]
+}

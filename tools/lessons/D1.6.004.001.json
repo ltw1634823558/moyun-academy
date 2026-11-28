@@ -1,0 +1,76 @@
+{
+  "kp_id": "D1.6.004.001",
+  "sections": [
+    {
+      "title": "「不可变」锁的是槽位，不是槽位指向的东西",
+      "body": "说元组不可变，准确的意思是：**元组的长度、顺序、每个槽位指向哪个对象，创建后不能再改**。`t[1] = 5` 会抛 `TypeError: 'tuple' object does not support item assignment`，用 `t + (4,)` 拼接得到的是一个新元组（`t2 is t` 为 False）。\n\n但它拦不住槽位指向的对象自己变形。`t = ([1, 2], 3)` 之后，`t[0].append(9)` 完全合法，`t` 变成 `([1, 2, 9], 3)`——元组的身份、长度、槽位指向全都没变，变的是那个列表的内部。这不是 Python 的漏洞，而是「引用不可变」和「内容不可变」的分界。\n\n之所以这么设计，是因为要做到「内容也不可变」就得在构造时深拷贝整棵对象树。那意味着每次把元组当参数传、当键插，都要付一次递归复制的代价，元组轻量的优势就没了。CPython 选择只保证结构稳定，把内容稳定交给使用者自己保证。\n\n代价落在这里：以为「元组 = 不可变 = 能当缓存键」，于是把 `(user_id, [tag1, tag2])` 当 key 塞进字典。运行到写入那一行才炸 `unhashable type: 'list'`——错误位置在字典写入处，原因却在元组构造处，中间隔了几十行。",
+      "code": "t = ([1, 2], 3)\nprint(type(t).__name__, len(t))   # tuple 2\nt[0].append(9)                   # 合法：改的是列表，不是元组槽位\nprint(t)                         # ([1, 2, 9], 3)\n\ntry:\n    t[1] = 5\nexcept TypeError as e:\n    print(e)                     # 'tuple' object does not support item assignment\n\nt2 = t + (4,)\nprint(t2, t2 is t)               # ([1, 2, 9], 3, 4) False —— 拼接产生新对象\n\nprint(tuple.__hash__)            # 元组本身有 __hash__，但调用时会逐个元素求哈希\n\ntry:\n    hash(t)\nexcept TypeError as e:\n    print(e)                     # unhashable type: 'list'",
+      "codeLang": "python",
+      "tips": [
+        "判断元组能不能当键，别问「它是不是元组」，要问「里面每一层有没有可变对象」。",
+        "函数收参时把外部列表转成元组 `tuple(lst)`，只冻结了外层引用，列表里的元素照样能改——要真冻结得转成 `tuple(map(tuple, lst))` 或直接存不可变副本。"
+      ],
+      "pitfalls": [
+        "`t[0].append(x)` 合法但危险：共享这个列表的其他代码会看到你的修改，而元组这个「看起来不可变」的外壳给了虚假的安全感。",
+        "元组含 list 却当 dict key：`{([1],): 'x'}` 直接抛 `TypeError: unhashable type: 'list'`。"
+      ]
+    },
+    {
+      "title": "元组能被哈希的条件：所有元素都可哈希",
+      "body": "`hash((1, 2))` 有值，`hash((1, [2]))` 抛 `TypeError: unhashable type: 'list'`。元组的 `__hash__` 实现方式是逐个对元素求哈希再合并，任何一个元素抛异常，整个元组就不可哈希。它是**递归检查**的：`hash(((1, 2), {3}))` 也会炸，报 `unhashable type: 'set'`。\n\n为什么要求这么严？字典和集合靠哈希值定位桶。一个对象的哈希必须在整个生命周期内保持不变，否则容器按旧哈希放进去的东西，用新哈希再也找不回来。元组只要所有元素可哈希，元素内容就不会变（不可变对象的哈希稳定），元组自身的哈希也就稳定，可以安全地当桶的坐标。\n\n反过来，哈希稳定带来两个白送的能力：按值相等和可做键。`{(1, 2), (1, 2)}` 里两个写法不同的字面量塌缩成一个元素，因为 `(1, 2) == (1, 2)` 且哈希相同；`d = {(1, 2): 'ok'}` 之后用全新的 `(1, 2)` 也能查到，靠的是值而不是身份。这也是元组最常见的实际用途——把**多个字段拼成一个复合键**，比字符串拼接更安全（不会因为字段里含分隔符而撞键）。\n\n要换掉这个能力，最常见的手法是「为了图方便把 list 放进去」。正确做法是逐层转换：`(user_id, tuple(tags))`；或者干脆别用元组当键，改用 `frozenset` 之类的不可变容器。",
+      "code": "print(hash((1, 2)))              # 有值（进程内随机化，值不稳定）\n\ntry:\n    hash((1, [2]))\nexcept TypeError as e:\n    print(e)                     # unhashable type: 'list'\n\ntry:\n    hash(((1, 2), {3}))\nexcept TypeError as e:\n    print(e)                     # unhashable type: 'set'\n\nd = {(1, 2): 'ok'}\nprint(d[(1, 2)])                 # ok —— 用全新的等值元组也能查到\nprint(len({(1, 2), (1, 2)}))     # 1 —— 按值去重\nprint((1, [2]) == (1, [2]))      # True —— 不可哈希不妨碍比较\n\nkey = (7, tuple([\"math\", \"cs\"]))\nprint(key, hash(key) is not None)  # (7, ('math', 'cs')) True",
+      "codeLang": "python",
+      "tips": [
+        "复合键一律先做 `tuple(...)` 归一化，再插字典，能挡住「参数有时传 list 有时传 tuple」造成的时好时坏。",
+        "元组的哈希值在不同进程间会变（str 哈希随机化），所以别把它持久化到磁盘当稳定 ID。"
+      ],
+      "pitfalls": [
+        "以为元组含可变对象只是「不规范」，实际是运行时抛错，且抛在消费端不在构造端。",
+        "自定义类默认哈希基于 `id()`，把一个这样的实例塞进元组当键，两个内容相同的实例会被当成不同键——这不是元组的问题，但会被元组掩盖。"
+      ]
+    },
+    {
+      "title": "单元素元组的逗号：错误的报错位置比错误本身更贵",
+      "body": "`(1)` 是 `int`，`(1,)` 才是 `tuple`——括号在这里只做分组，真正定义元组的是逗号，`1,` 同样合法。这个陷阱之所以烦人，是因为它常常**不立刻报错**：`(\"key\")` 是字符串，`(\"key\")[0]` 得到 `\"k\"` 而不是抛异常，`len((\"ab\"))` 是 3 而不是 1。字符串、列表本身就支持下标和长度，所以「本该是元组的单元素值」会被顺势当成序列用下去，错误被推迟到语义完全不同的地方才暴露。\n\n真正会立刻炸的是「少了一个元素」的场合。最典型是数据库参数绑定：`cur.execute(\"select * from u where id=? and name=?\", (\"1moyun\"))`——字符串被当成序列逐字符展开，SQLite 报 `Incorrect number of bindings supplied. The current statement uses 2, and there are 6 supplied.`。6 这个数字是 `\"1moyun\"` 的字符数，看到它就能反应过来少了个逗号。正确写法是 `(1, \"moyun\")`。\n\n另一种形态是取值：`x = (value)` 之后 `x[0]` 打在 int 上，报 `'int' object is not subscriptable`；如果 `value` 恰好是字符串，`x[0]` 不报错而是取出首字符，bug 变成「数据默默错了一位」，比崩溃难查十倍。\n\n记住三条：单元素元组必须写 `(x,)`；函数返回单值元组写 `return (x,)`；`*args` 的实参要单元素写 `func((x,))`。",
+      "code": "a, b = (1), (1,)\nprint(type(a).__name__, type(b).__name__)   # int tuple\nprint((\"ab\"), len((\"ab\")))                   # ab 2 —— 是字符串不是单元素元组\nprint((\"key\")[0])                           # k —— 静默错，不报错\n\ntry:\n    (1)[0]\nexcept TypeError as e:\n    print(e)                                # 'int' object is not subscriptable\n\nimport sqlite3\nconn = sqlite3.connect(\":memory:\")\nconn.execute(\"create table u(id integer primary key, name text)\")\nconn.execute(\"insert into u values (1, 'moyun')\")\ntry:\n    conn.execute(\"select * from u where id=? and name=?\", (\"1moyun\"))\nexcept Exception as e:\n    print(type(e).__name__, e)\n    # ProgrammingError Incorrect number of bindings supplied. The current statement uses 2, and there are 6 supplied.\nprint(conn.execute(\"select * from u where id=? and name=?\", (1, \"moyun\")).fetchall())  # [(1, 'moyun')]",
+      "codeLang": "python",
+      "tips": [
+        "报 `Incorrect number of bindings supplied` 时先数实参里有没有漏逗号，别急着重写 SQL。",
+        "参数只有一个时写成 `(value,)`；参数本身是 list 时也要确认里面元素个数，`(lst)` 会把整个 list 当参数序列展开。"
+      ],
+      "pitfalls": [
+        "`args = (x)` 传给需要 tuple 的地方：x 是字符串时静默切片，x 是数字时 `TypeError` 报在很远的下标访问处。",
+        "`return x,` 和 `return (x)` 差一个逗号，后者让调用方的 `for k, v in f()` 直接崩在解包处。"
+      ]
+    },
+    {
+      "title": "namedtuple 的 _replace 不是原地修改，返回值丢了就等于没改",
+      "body": "`namedtuple` 造出来的是一个**元组的子类**，所以它同时继承了两套访问方式和两套能力。`p[0]` 和 `p.x` 都能拿到第一个字段；`isinstance(p, tuple)` 为 True，`p == (1, 2)` 也为 True；`a, b = p` 能解包；元素都可哈希时它也可哈希。这点很关键——它意味着命名元组可以无缝插进那些按元组写的旧代码里，而不是换一个不兼容的类型。\n\n代价是它也一样不可变。`p.x = 5` 抛 `AttributeError: can't set attribute`。想「改一个字段」，只能用 `_replace`：`q = p._replace(x=10)`，`p` 保持 `Point(x=1, y=2)`，`q` 是 `Point(x=10, y=2)`，`p is q` 为 False，`type(q)` 仍是 `Point`。\n\n坑就在名字上。`_replace` 听起来像「就地替换」，实际语义跟 `str.replace` 一样——**返回新对象，不碰原有对象**。所以 `for p in points: p._replace(x=0)` 这一行什么都没做，循环跑完 `points` 原封不动；如果代码后面还有「按 x==0 过滤」的逻辑，得到的永远是空结果。这个 bug 不会报错，只是行为对不上预期。\n\n另一个容易想当然的点：namedtuple 的字段值照样可以是 list，此时它不可哈希，`hash(Point(1, [2]))` 抛 `unhashable type: 'list'`——「namedtuple 能当字典键」这个结论同样带着「元素都可哈希」的前提。",
+      "code": "from collections import namedtuple\n\nPoint = namedtuple(\"Point\", \"x y\")\np = Point(1, 2)\nprint(p, p[0], p.x)                    # Point(x=1, y=2) 1 1\nprint(p == (1, 2), isinstance(p, tuple)) # True True\na, b = p\nprint(a, b)                            # 1 2\n\ntry:\n    p.x = 5\nexcept AttributeError as e:\n    print(e)                           # can't set attribute\n\nq = p._replace(x=10)\nprint(q, p, p is q)                    # Point(x=10, y=2) Point(x=1, y=2) False\n\nfor p in [Point(1, 2), Point(3, 4)]:\n    p._replace(x=0)                    # 什么都没做，返回值被丢弃\nprint(Point(1, 2)._replace(x=0))       # Point(x=0, y=2)\n\nLazy = namedtuple(\"Lazy\", \"x y\")\ntry:\n    hash(Lazy(1, [2]))\nexcept TypeError as e:\n    print(e)                           # unhashable type: 'list'",
+      "codeLang": "python",
+      "tips": [
+        "用列推导收集结果：`points = [p._replace(x=0) for p in points]`，让「产生新对象」这件事在语法上显式。",
+        "字段多到需要「改一个」时，往往说明该用可变对象了——namedtuple 适合的是全生命周期不变的记录。"
+      ],
+      "pitfalls": [
+        "以为 `_replace()` 会原地改，循环里调用后不解包返回值，程序静默地什么都没改。",
+        "用 namedtuple 存可变字段（list/dict）再拿它当 dict 键，哈希在写入时抛 TypeError。"
+      ]
+    },
+    {
+      "title": "namedtuple / NamedTuple / dataclass：按四个问题选",
+      "body": "三者最容易被混为一谈，但它们的边界一测就清楚。dataclass 默认**不可哈希**：`hash(DPoint(1, 2))` 抛 `TypeError: unhashable type: 'DPoint'`；也**不能解包**：`a, b = dp` 抛 `cannot unpack non-iterable DPoint object`。要哈希得加 `frozen=True`，但 frozen 只挡住属性赋值，元素含 list 时 `hash(FD([]))` 依旧炸 `unhashable type: 'list'`；而且 frozen 不是安全边界——`__post_init__` 里 `object.__setattr__(self, \"x\", ...)` 照样能改（实测 `F(1).x` 得到 2）。\n\ndataclass 的强项在别处：类型注解、字段默认值、`__post_init__` 校验、方法、可变性。默认值还有个必须知道的规则——`tags: list = []` 在类定义阶段就被拒：`mutable default <class 'list'> for field tags is not allowed: use default_factory`，得写 `field(default_factory=list)`；而 `default_factory` 每次实例化都调用一次，`WithDefault(1).tags is WithDefault(1).tags` 为 False，这正是它要解决的问题。\n\n选择判据就四问，按顺序问下去就能定：\n\n1. **需要解包或当元组用吗？** 需要 → namedtuple 或 `class X(NamedTuple)`。它天然是 tuple 子类，能解包、能按位置索引、能和旧元组代码互换。\n2. **需要当 dict key / set 元素吗？** 需要 → 先确认字段全是不可变标量，再选 namedtuple / NamedTuple / `@dataclass(frozen=True)`；任何一个字段是 list，三者都不可哈希。\n3. **需要字段默认值、构造校验、行为方法，或确实要改字段？** 需要 → dataclass（要改就普通 dataclass，不改又要哈希就 frozen）。\n4. **只是函数内部临时中转、字段含义就写在旁边？** → 裸元组最省，不需要造类型。\n\n一句话记忆：**namedtuple 是「带名字的元组」，dataclass 是「带默认值和方法的值对象」**。想要前者的接口（解包、哈希）就用前者，想要后者的可扩展性就用后者；两边都想要，说明字段里混了可变对象，得先拆开。",
+      "code": "from collections import namedtuple\nfrom typing import NamedTuple\nfrom dataclasses import dataclass, field\n\nPoint = namedtuple(\"Point\", \"x y\")\nprint(Point(1, 2) == (1, 2), tuple(Point(1, 2)))   # True (1, 2)\n\nclass TNamed(NamedTuple):\n    x: int\n    y: int = 0\nprint(TNamed(5), TNamed._fields)                   # TNamed(x=5, y=0) ('x', 'y')\n\n@dataclass\nclass DPoint:\n    x: int\n    y: int\n\ntry:\n    hash(DPoint(1, 2))\nexcept TypeError as e:\n    print(e)                                       # unhashable type: 'DPoint'\ntry:\n    a, b = DPoint(1, 2)\nexcept TypeError as e:\n    print(e)                                       # cannot unpack non-iterable DPoint object\nprint(DPoint(1, 2) == DPoint(1, 2))                # True —— 按值相等\n\n@dataclass(frozen=True)\nclass FPoint:\n    x: int\n    y: int\nprint(hash(FPoint(1, 2)) == hash(FPoint(1, 2)))    # True\n\n@dataclass\nclass WithDefault:\n    x: int\n    tags: list = field(default_factory=list)\nprint(WithDefault(1).tags is WithDefault(1).tags)  # False —— 每个实例独立列表\n\n@dataclass(frozen=True)\nclass FD:\n    tags: list\ntry:\n    hash(FD([]))\nexcept TypeError as e:\n    print(e)                                       # unhashable type: 'list' —— frozen 不等于可哈希",
+      "codeLang": "python",
+      "tips": [
+        "`class X(NamedTuple)` 比 `namedtuple(...)` 更该首选：有类型注解，能被 IDE 和类型检查器识别，字段默认值直接写在类体里。",
+        "要让 dataclass 可哈希，`frozen=True` 是必要条件不是充分条件——字段类型也得是不可变标量。"
+      ],
+      "pitfalls": [
+        "给 dataclass 写 `tags: list = []` 会在类定义时直接 `ValueError`，正确写法是 `field(default_factory=list)`。",
+        "把 frozen dataclass 当成「绝对不可变」拿去当键，字段是 list 时哈希抛 `unhashable type: 'list'`；frozen 只拦赋值，`object.__setattr__` 仍可绕过。",
+        "用 namedtuple 当可变记录（需要频繁改字段），每次 `_replace` 造新对象，循环里性能开销随字段数线性上升，还容易丢掉返回值。"
+      ]
+    }
+  ]
+}
