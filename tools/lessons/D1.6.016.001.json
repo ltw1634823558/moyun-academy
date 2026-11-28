@@ -1,0 +1,89 @@
+{
+  "kp_id": "D1.6.016.001",
+  "sections": [
+    {
+      "title": "「我机器上能跑」的根因：只锁了直接依赖",
+      "body": "`requirements.txt` 里只写一行 `httpx`，看起来声明了依赖，实际只钉住了整个依赖图顶端的**一个节点**。\n\n实测本机一条：`python -m pip show httpx` 输出 `Requires: anyio, certifi, httpcore, idna`。一个直接依赖在手，pip 要连带解析 4 个间接依赖；httpcore 自己还要 h11 和 certifi，anyio 还要 idna 和 sniffio。每一层都用「当前最新可满足版本」做选择。\n\n这就是「在我机器上能跑」的机制：A 机器三个月前解析出的间接依赖是某个版本，B 机器今天解析出的是另一个。参数签名变了、SSL 上下文构造变了，业务代码在 A 上跑得通、在 B 上抛 `TypeError`，而 `httpx` 自己的版本完全一致——盯着 requirements.txt 那一行，看不出任何差异。\n\n关键认知：无锁定的项目里，「能跑」不是可复现的事实，而是**一次时序巧合**。CI 上挂掉不是 CI 环境差，是它第一次在另一个时间点重新解了一遍依赖图。",
+      "code": "# 看清一条依赖到底牵出多少东西（只读）\npython -m pip show httpx\n#   Requires: anyio, certifi, httpcore, idna\n#   Required-by: bosshunter, job-copilot\n\n# 本机当前环境装了多少个包（实测：91）\npython -c \"import importlib.metadata as md; print(len(list(md.distributions())))\"\n\n# 判断有没有锁定：安装命令的输入是否唯一确定输出\n#   httpx>=0.27   → 不确定\ngrep -n \">=\" requirements.txt 2>/dev/null && echo \"有区间，未锁定\"",
+      "codeLang": "bash",
+      "tips": [
+        "`Required-by` 是反查入口：它告诉你这个包被谁需要，比看 `Requires` 更能定位「删了会炸哪」。",
+        "判断锁没锁只有一条标准：安装命令的输入是否唯一确定输出。带 `>=` 就不确定。"
+      ],
+      "pitfalls": [
+        "只写直接依赖就以为锁定了——间接依赖版本仍然每次安装都可能变。",
+        "生产环境出问题先 `pip install -U` 救急：等于把旧的时序巧合换成新的时序巧合，问题被推迟而不是修好。"
+      ]
+    },
+    {
+      "title": "声明依赖与锁定依赖是两件事",
+      "body": "这是两个不同的问题，混在一起就会得到最难维护的那种仓库。\n\n**声明依赖**回答「我直接用了什么」：`requirements.in`、`pyproject.toml` 里的 `[project.dependencies]`。它的读者是人，要能一眼看出意图，所以应该写区间（`httpx>=0.27,<0.29`）而不是死值。\n\n**锁定依赖**回答「这次安装实际解析出了什么」：带 `==` 和哈希的 `requirements.txt`、`poetry.lock`、`uv.lock`。它的读者是机器，必须完整、确定、不可人工猜。\n\n用 `pip freeze` 当锁文件是最常见的将就做法，代价可以实测看到：本机 `python -m pip list --format=freeze` 输出 91 个包，用 `importlib.metadata` 独立复核同样是 91 个 distribution，里面混着 `bosshunter`、`job-copilot` 这类跟当前项目毫无关系的包。换台机器 `pip install -r` 会把它们全装上。\n\n更隐蔽的损失是信息：freeze 出来的文件分不清哪些是直接依赖。半年后想升级 httpx，你不知道该改哪一行，也不知道哪一行是它带进来的。",
+      "code": "# requirements.in —— 声明，写区间，给人读\nhttpx>=0.27,<0.29\npillow>=10,<12\n\n# 生成锁定文件 —— 机器读，钉死间接依赖\npip-compile --generate-hashes requirements.in -o requirements.txt\n\n# requirements.txt 生成结果的样子（间接依赖也在里面）\n# anyio==4.15.1 \\\n#     --hash=sha256:...\n# httpx==0.28.1 \\\n#     --hash=sha256:...\n# idna==3.20 \\\n#     --hash=sha256:...\n\n# CI / 生产必须用这条：按锁定文件精确安装\npip-sync requirements.txt",
+      "codeLang": "bash",
+      "tips": [
+        "锁定文件必须进版本库，`.venv/` 必须进 `.gitignore`——这是配对的两条纪律。",
+        "`--generate-hashes` 校验的是包内容，防「同一版本号被重新上传了不同内容」。"
+      ],
+      "pitfalls": [
+        "把 `pip freeze` 的输出当 `requirements.in` 继续手工加区间，得到既不确定又看不懂的文件。",
+        "锁了文件却不用：CI 里还跑 `pip install -r requirements.in`，锁文件形同摆设。"
+      ]
+    },
+    {
+      "title": "sys.path 才是真相：`python -m pip` 与裸 `pip` 走两条路",
+      "body": "虚拟环境不改进程、不改内核，它只做两件事：**换掉 sys.path 里的 site-packages 目录** + **提供一份解释器副本**。判断自己在不在环境里，比 `sys.prefix` 与 `sys.base_prefix` 即可。\n\n实测本机（未激活任何环境）：`python -c \"import sys; print(sys.prefix, sys.base_prefix)\"` 两个值都是 `C:\\Users\\ltw68\\AppData\\Local\\Programs\\Python\\Python312`，据此打印的判定结果是 `global`。同一命令在 venv 里的结果会是 `.venv` 路径与全局路径两个不同值。\n\n真正决定「装了能不能 import」的是 sys.path，而 `python -m pip` 与裸 `pip` 在这件事上走的是两条完全不同的路：\n\n- `python -m pip`：先由**当前这个 python 解释器**算出 sys.path，再从 sys.path 里找 `pip` 模块执行。它装到的目录，必然就是 import 能找到的目录。\n- 裸 `pip`：执行 `Scripts\\pip.exe`。Windows 上这是个启动器，里面**硬编码了安装它那一刻所用 python.exe 的绝对路径**。它不看你的 PATH 顺序，也不看 venv 激活状态。\n\n实测本机两条命令的解释器指纹相同——`pip --version` 与 `python -m pip --version` 都报 `from C:\\Users\\ltw68\\AppData\\Local\\Programs\\Python\\Python312\\Lib\\site-packages\\pip (python 3.12)`。原因是当前没在 venv 里，两条路恰好重合。一旦激活 venv，只有 `python -m pip` 会跟着 sys.path 变，裸 `pip` 仍然指向全局——这就是「明明装了却 import 不到、或者 import 到旧版本」最典型的成因。",
+      "code": "# 判断当前解释器是不是 venv 里的（实测输出：global）\npython -c \"import sys; print('venv' if sys.prefix != sys.base_prefix else 'global', sys.prefix)\"\n\n# 看 sys.path 真实内容\npython -c \"import sys; [print(p) for p in sys.path]\"\n\n# 两条 pip 是不是同一个解释器：看版本号后面的 from <路径> (python 3.X)\npip --version\npython -m pip --version\n\n# 结论：装包永远用这条，它跟着当前解释器走\npython -m pip install -r requirements.txt",
+      "codeLang": "bash",
+      "tips": [
+        "`sys.path` 的顺序有意义：越靠前优先级越高。`.pth` 文件注入的路径会排在 site-packages 之前。",
+        "怀疑解释器不对时，先跑 `python -c \"import sys;print(sys.executable)\"`，确认你操作的和你想的是同一个。"
+      ],
+      "pitfalls": [
+        "激活 venv 后用裸 `pip install`，装进全局环境——换个终端就 `ModuleNotFoundError`。",
+        "命令行用 `python -m pip` 修好了，但 IDE 里配的解释器还是全局那个：编辑器报红、命令行正常。"
+      ]
+    },
+    {
+      "title": "两份副本：editable 安装与直接安装混用的实测后果",
+      "body": "这是「改了代码不生效」的高频现场，本机就有一份现成样本。\n\n`site-packages` 里同时存在两样东西：一是 `_editable_impl_bosshunter.pth`，内容只有一行 `D:\\pycharm_project\\BossHunter\\src`；二是一个 `bosshunter\\` 目录，但打开看**只有一个 `web` 子目录，没有 `__init__.py`**。而源码树 `D:\\pycharm_project\\BossHunter\\src\\bosshunter\\` 是有 `__init__.py` 的。\n\n实测 `import bosshunter` 的结果是 `__file__ = D:\\pycharm_project\\BossHunter\\src\\bosshunter\\__init__.py`，命中的是源码那份。原因在 sys.path 顺序：`.pth` 注入的路径排在 site-packages 之前，有 `__init__.py` 的普通包优先胜出。\n\n但没有 `__init__.py` 的那个残骸**不会报错**——它被当成**命名空间包**参与合并，只是悄悄把自己目录加进包的搜索候选列表。于是问题不以 `ImportError` 出现，而是以「某些子模块改了没反应」「模块里明明是空的」出现，排查成本比干脆的导入失败高一个量级。\n\n更麻烦的是角色互换：一旦有人 `pip uninstall` 后再 `pip install`（非 `-e`），`.pth` 消失，两份副本的主次对调，IDE 里改的源码从此完全不生效。",
+      "code": "# 找出所有 .pth 注入的路径（venv 场景把 SP 换成 .venv/Lib/site-packages）\nSP=$(python -c \"import sysconfig;print(sysconfig.get_paths()['purelib'])\")\ngrep -H . \"$SP\"/*.pth\n\n# 看实际 import 落到哪一份（实测命中源码树）\npython -c \"import bosshunter; print(bosshunter.__file__)\"\n\n# 判断是不是命名空间包残骸：目录里没有 __init__.py\nls -a \"$SP/bosshunter\" | head",
+      "codeLang": "bash",
+      "tips": [
+        "`-e`（editable）装的是路径指针，`pip install .` 装的是文件拷贝。同一个包不要两种都装过。",
+        "换安装方式前先 `pip uninstall` 干净再装——残留的 `dist-info` 和目录会互相掩盖。"
+      ],
+      "pitfalls": [
+        "`pip install .` 之后继续在源码里改代码，然后怀疑是缓存问题——其实是装的拷贝没更新。",
+        "项目目录里有个和包同名的文件夹，被 `sys.path[0]`（当前目录）抢了导入，与 editable 混装撞在一起时极难分辨。"
+      ]
+    },
+    {
+      "title": "依赖冲突的三种解法与各自代价",
+      "body": "依赖冲突没有「正确解」，只有「你愿意付哪种代价」。\n\n**一、固定全部版本**。所有包写 `==`。可复现性最高，代价是升级路径断裂：安全补丁进不来，锁半年后一次性升级要跨十几个大版本，等于重做一次集成。适合已进入冻结维护期的项目，或交付后不再改的系统。\n\n**二、版本区间 + 锁文件**。声明处写区间，锁文件钉死。既可复现又保留升级通道——升级变成一次**显式动作**（重新 compile / lock），产出一份 diff 供 review，而不是某次安装时悄悄发生。代价是多一个工具加一条纪律：锁文件必须进仓库，CI 必须用锁不用声明。这是当前主流。\n\n**三、vendor 进仓库**。把依赖源码直接提交进 `vendor/`。绝对可控，不受上游删包、改版本内容影响（上游删包导致构建失败是真实发生过的事故类型）。代价是体积和手工升级——本机 site-packages 顶层就有 198 个条目，全量 vendor 不现实，所以只对**少数关键且上游不稳定的依赖**做。pip 自己就这么干（`pip/_vendor`）。\n\n判据：内部服务、多人协作 → 锁文件；要发布给大量未知环境、或关键依赖被上游动过 → 局部 vendor；一次性脚本、学习项目 → 固定版本甚至不锁，别过度工程。",
+      "code": "# 方案二的最小实现：两个文件 + 两条命令\n#   requirements.in   声明，写区间\n#   requirements.txt  锁定，自动生成，永不手改\npip-compile --upgrade-package httpx requirements.in -o requirements.txt\npip-sync requirements.txt\n\n# 升级是显式动作，且能看清只升一个包时影响了谁\npip-compile --upgrade-package httpx requirements.in -o requirements.txt\n\ngit diff requirements.txt    # 升级的影响面就是这份 diff",
+      "codeLang": "bash",
+      "tips": [
+        "「升级是显式动作」才是这个方案真正的价值：它把不可见的漂移变成可 review 的 diff。",
+        "vendor 只对关键依赖做，全量 vendor 会让仓库失去可用性。"
+      ],
+      "pitfalls": [
+        "区间写得太宽（`httpx>=0.1`）：锁文件锁住了当下，但下次重新 lock 会一次跳好几个大版本。",
+        "锁文件冲突时手工编辑解决——之后它就不再是「自动生成」的文件了，下一次 compile 会覆盖你的手工修补。"
+      ]
+    },
+    {
+      "title": "现代工具的位置：判据不是「谁新」",
+      "body": "选型判据是三件事：**团队是否已经在用**（迁移成本永远是最大成本）、**CI 是否支持**（缓存键怎么算、私有源怎么配）、**是否需要发布包**（要不要构建 sdist/wheel 给别人装）。\n\n**pip + venv**：标准库自带，零依赖。实测本机 pip 版本 25.0.1，它已经能读 `pyproject.toml`，不装第三方工具就能走声明式。缺的是自身的「声明/锁定」分层，要靠 pip-tools 补。\n\n**poetry**：锁文件 + 完整依赖解析 + 打包发布一体，一套到底。缺点是解析慢，且 `pyproject.toml` 的用法历史上偏离过 PEP 规范。\n\n**pdm**：贴 PEP 标准最紧，锁文件对跨平台场景更友好（能区分平台相关的依赖标记）。\n\n**uv**：Rust 实现，安装速度快一个数量级，兼容 pip 接口和 `requirements.txt`。CI 时间敏感的项目收益明显，但作为团队规范出现得晚，老项目迁移前要先算清收益。\n\n最后看本仓库现状：根目录和 `tools/` 下都没有 `requirements.txt`、`pyproject.toml`、`poetry.lock`（glob 与 `ls` 双查确认），而 `tools/*.py` 里确实用到了第三方包 PIL——实测 `import PIL` 落到全局 `...\\Lib\\site-packages\\PIL\\__init__.py`。也就是说依赖目前只存在于这台机器的 site-packages 里，换台机器跑 `tools/gen_*.py` 会直接 `ModuleNotFoundError`。这类项目第一步不是选工具，是先把依赖声明写出来。",
+      "code": "# 从现有环境反推声明文件的最小步骤\n# 1. 分清哪些是真正 import 的（本仓库实测：除标准库外只有 PIL）\ngrep -rhoE \"^(import|from) [a-zA-Z_][a-zA-Z0-9_]*\" tools/*.py | awk '{print $2}' | sort -u\n\n# 2. 查它装在哪、什么版本——Location 直接告诉你落在哪个环境\npython -m pip show Pillow | grep -E \"^(Name|Version|Location)\"\n\n# 3. 写进 pyproject.toml 的 [project.dependencies]，再让工具生成锁文件",
+      "codeLang": "bash",
+      "tips": [
+        "顺序是先有声明、再谈锁定、最后才谈换工具——反了就会把时间全花在工具迁移上。",
+        "`python -m pip show <pkg>` 的 `Location` 字段能立刻告诉你这个包装进了哪个环境。"
+      ],
+      "pitfalls": [
+        "为了「现代化」把能跑的项目迁到新工具，结果 CI 缓存失效、构建时间反而变长。",
+        "把 `pip freeze` 的输出直接当 `pyproject.toml` 的依赖列表——里面几乎全是间接依赖。"
+      ]
+    }
+  ]
+}

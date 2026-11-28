@@ -1,0 +1,89 @@
+{
+  "kp_id": "D1.6.017.001",
+  "sections": [
+    {
+      "title": "sys.path 到底怎么排：实测出来的八行",
+      "body": "`import x` 的第一件事是把名字 `x` 变成一个文件路径，全靠 `sys.path` 这个列表，**顺序就是优先级，靠前的赢**。它不是抽象约定，任何机器上印得出来。\n\n本机（Python 3.12.10，注入一个 `PYTHONPATH` 后）实测 `python -c \"import sys;[print(i,repr(p)) for i,p in enumerate(sys.path)]\"`：\n\n- `0 ''` —— 空字符串，代表**当前工作目录**\n- `1 ...\\Temp\\d16b_xxx\\one` —— `PYTHONPATH` 注入的那段\n- `2 ...\\Python312\\python312.zip`\n- `3 ...\\Python312\\DLLs`\n- `4 ...\\Python312\\Lib` —— 标准库\n- `5 ...\\Python312`\n- `6 ...\\Python312\\Lib\\site-packages` —— 第三方包\n- `7 D:\\pycharm_project\\BossHunter\\src` —— `.pth` 文件注入的路径\n\n两条与直觉相反的结论。第一，**`PYTHONPATH` 排在标准库之前**（索引 1 对索引 4），所以它不是「加个搜索路径」那么温和，它能遮蔽 `json`。第二，**`.pth` 注入的路径落在 `site-packages` 之后**（索引 7 在 6 后面）——`pip install -e` 装的可编辑包，优先级低于 site-packages 里的同名包。\n\n这也是「为什么 import 到的版本不对」只能靠 `print(mod.__file__)` 回答的原因：路径列表是唯一事实，记忆和猜测都不算。",
+      "code": "# 打印带索引的搜索路径，最靠前的决定命中谁\npython -c \"import sys;[print(i,repr(p)) for i,p in enumerate(sys.path)]\"\n\n# PYTHONPATH 注入后它坐在标准库前面（实测索引 1 vs 4）\nPYTHONPATH=/some/dir python -c \"import sys,json;print(json.__file__)\"\n\n# 只有这一行能回答「到底导入了哪一份」\npython -c \"import yourmod; print(yourmod.__file__)\"",
+      "codeLang": "bash",
+      "tips": [
+        "`sys.path[0]` 的内容随运行方式变化：`python -c` 是 `''`，`python path/a.py` 是 `a.py` 所在目录，`python -m pkg.a` 是 cwd。",
+        "怀疑路径问题时打印带索引的 `sys.path`，只看有没有某条路径会漏掉「谁在前面」。"
+      ],
+      "pitfalls": [
+        "把 `PYTHONPATH` 当无副作用的便利设置加在 `.bashrc` 里，它会在标准库之前生效，可能悄悄换掉`json`、`typing` 这类基础模块。",
+        "以为 `pip install -e` 装的源码一定优先——实测它排在 site-packages 之后，同名包先命中 site-packages 的那份。"
+      ]
+    },
+    {
+      "title": "第一项最危险：一个 json.py 就能让标准库失踪",
+      "body": "构造一个最小现场：`shadow/json.py` 里只写一行 `WHO = 'my json.py'`，同目录的 `run.py` 写 `import json`。执行 `python shadow/run.py`，实测输出：\n\n```\npath0= '...\\d16probe_xxx\\shadow'\njson.__file__ = ...\\d16probe_xxx\\shadow\\json.py\nWHO = my json.py\nAttributeError: module 'json' has no attribute 'dumps'\n```\n\n注意报错类型：是 **`AttributeError` 而不是 `ImportError`**。导入确实成功了，只是导入的不是标准库。错误信息把所有线索都指向「json 模块没有 dumps」，可标准库的 json 当然有 dumps——于是你会去查文档、查版本、查虚拟环境，唯独不会怀疑「json 是我的文件」。这就是遮蔽（Shadowing）的可怕之处：**它不失败，它悄悄替换**。\n\n不止脚本目录。实测 `PYTHONPATH=shadow python -c \"import json\"`，`json.__file__` 同样指向 `shadow\\json.py`——因为索引 1 压过索引 4。\n\n`python -c` 场景更阴险：第一项是 `''`，按**运行时 cwd** 解析，不是启动时快照。实测在同一进程里 `os.chdir()` 到另一个目录后再 `import whoami`，命中的是**新目录**里的 `whoami.py`。这解释了「命令行跑得好、Jupyter 或 pytest 里报错」：它们的 cwd 跟你想的不是同一个。",
+      "code": "# 复现：临时目录里放一个假 json.py，用子进程跑（子进程必须重新 import）\nimport os, sys, subprocess, tempfile, shutil\ntmp = tempfile.mkdtemp()\nos.makedirs(f\"{tmp}/shadow\")\nopen(f\"{tmp}/shadow/json.py\", \"w\").write(\"WHO = 'my json.py'\\n\")\nopen(f\"{tmp}/shadow/run.py\", \"w\").write(\n    \"import json\\nprint(json.__file__)\\nprint(json.dumps({'a': 1}))\\n\")\np = subprocess.run([sys.executable, f\"{tmp}/shadow/run.py\"],\n                   capture_output=True, text=True)\nprint(p.stdout)                      # 指向 shadow\\json.py\nprint(p.stderr.strip().splitlines()[-1])\n# AttributeError: module 'json' has no attribute 'dumps'\nshutil.rmtree(tmp)\n\n# PYTHONPATH 同样能遮蔽标准库\n# PYTHONPATH=shadow python -c \"import json;print(json.__file__)\"\n\n# 空字符串 '' 是运行时 cwd，chdir 之后 import 会落到新目录\n# import os; os.chdir(other); import whoami   -> 命中 other/whoami.py",
+      "codeLang": "python",
+      "tips": [
+        "看到基础模块缺方法，第一步就打 `print(mod.__file__)`——比查文档快一百倍。",
+        "自建模块命名避开标准库：`json.py`、`random.py`、`types.py`、`queue.py`、`select.py`、`socket.py`、`logging.py` 全是雷。"
+      ],
+      "pitfalls": [
+        "把工具脚本命名为 `random.py` 放在项目根，之后所有 `import random` 可能都拿到它，且只在特定 cwd 下发作。",
+        "在进程里 `os.chdir()` 之后依赖 `''` 解析的导入全部改变含义——长驻服务里 chdir 是危险动作。"
+      ]
+    },
+    {
+      "title": "sys.modules 说了算：同名模块不能共存",
+      "body": "`sys.modules` 是个字典，键是模块名。**导入的第一步不是查磁盘，是查这张表**；命中就直接返回，磁盘上文件改没改根本不看。这带来三个后果。\n\n**一、改代码不重启不生效。** 长驻进程（服务、Jupyter、调试器）改完模块文件继续跑，用的还是内存里那份旧代码。\n\n**二、同名不同路径互相干扰。** 实测两个目录各放一份 `same.py`，`d1` 里 `NAME='d1'`、`d2` 里 `NAME='d2'`。设 `sys.path=[d1, d2]` 后 `import same` 得到 `d1`；手工 `del sys.modules['same']` 并换成 `[d2, d1]`，再导入才得到 `d2`。也就是说：**只要两个同名模块想出现在同一个进程里，先到的那个赢，另一个永远拿不到**，除非有人去动缓存。工程上的对应物就是「测试包里两个 `conftest` 级别的同名 helper 互相污染」「插件系统里 `utils` 模块谁都抢」。\n\n**三、缓存的键是名字不是文件。** 所以 `sys.path` 换顺序对已导入的模块毫无影响——你以为改了路径就能换实现，其实要连缓存一起清。",
+      "code": "import sys\n\n# 键是模块名，不是路径\nprint('json' in sys.modules)         # 实测 True（import 之后）\nprint(sys.modules['json'].__name__)  # 'json'\n\n# 同名不同路径：先导入者赢\nd1, d2 = 'path/to/d1', 'path/to/d2'   # 各含一份 same.py\nsys.path[:0] = [d1, d2]\nimport same\nprint(same.NAME)                     # 实测 'd1'\n\ndel sys.modules['same']              # 必须清缓存才可能拿到另一份\nsys.path[:2] = [d2, d1]\nimport same\nprint(same.NAME)                     # 实测 'd2'\nprint('same' in sys.modules)         # True",
+      "codeLang": "python",
+      "tips": [
+        "排查「改了没生效」先看进程存活多久——活着就说明内存里是旧代码。",
+        "写测试辅助模块时给唯一名字，别用 `utils`、`helper` 这种跨包通用的名字。"
+      ],
+      "pitfalls": [
+        "在 `sys.path` 里交换两份同名包的位置就以为切换生效——已缓存的模块名不会重新解析。",
+        "热重载脚本只 `del sys.modules[name]`，忘了依赖它的模块手里还握着旧对象引用。"
+      ]
+    },
+    {
+      "title": "importlib.reload 的边界：它只管自己那一层，还怕 .pyc",
+      "body": "实测构造：`base.py` 内容 `V = 1`，`dep.py` 内容 `import base` + `SNAPSHOT = base.V`（导入那一刻把值拷进自己的命名空间）。先 `import base, dep`，然后把 `base.py` 改成 `V = 2`。\n\n实测结果链：\n\n- 改文件但不 reload → `base.V = 1`（内存里是旧值）\n- `importlib.reload(base)` 后 → `base.V = 2`，但 `dep.SNAPSHOT` **仍是 1**\n- 再 `importlib.reload(dep)` → `dep.SNAPSHOT` 才变 2\n\n`reload` **只重跑该模块自己的顶层代码**，不重载依赖它的模块，因为依赖者的顶层代码根本没有权限被重跑——它在 `import` 时已经把旧值拷贝进自己命名空间了。所以「reload 一下就好了」的直觉在多层依赖下必然失效；`reload` 之后 `id(base)` 与 `sys.modules['base']` 仍是同一个对象，对象身份保留意味对外部持有的引用也是原地打的补丁，不是干净替换。\n\n**第二个坑是实验里真撞上的**：第一次改文件时把 `V = 1\\n` 改成 `V = 2\\n`——大小相同、且与上一秒落在同一整秒内——`reload` 之后 `base.V` 竟然**还是 1**。加 `time.sleep(1.2)` 让源文件 mtime 跨秒，同样的 `reload` 才拿到 2。原因是 `__pycache__` 里的 `.pyc` 失效判定只看**源文件 mtime（秒级）+ 文件大小**，两者都没变就认定字节码仍然有效。所以热重载框架偶发「改了没反应」，未必是框架 bug，可能只是你改得太快、太整齐。",
+      "code": "import importlib, sys, time\n\nimport base, dep          # base.py: V=1 ; dep.py: SNAPSHOT = base.V\nprint(base.V, dep.SNAPSHOT)      # 实测 1 1\n\ntime.sleep(1.2)                  # 让 mtime 跨秒，避开 .pyc 失效判定\nopen('base.py', 'w').write('V = 2\\n')\nprint(base.V)                    # 实测 1 —— 不 reload 就是旧值\n\nimportlib.reload(base)\nprint(base.V, dep.SNAPSHOT)      # 实测 2 1 —— dep 没跟着重载\nprint(id(base) == id(sys.modules['base']))   # True，对象身份不变\n\nimportlib.reload(dep)\nprint(dep.SNAPSHOT)              # 实测 2 —— 手工 reload 依赖者才更新\n\n# 不等那一秒（同秒 + 同大小）时：reload 后仍是 1，跑的是旧 .pyc",
+      "codeLang": "python",
+      "tips": [
+        "改代码最可靠的验证方式是重启进程；`reload` 只适合「单文件、无依赖者」的场景。",
+        "写热重载实验时显式 `time.sleep(1.1)` 或 `touch -d` 改 mtime，否则测出来的是字节码缓存，不是导入系统。"
+      ],
+      "pitfalls": [
+        "reload 一个定义常量的模块，以为所有 `from m import CONST` 的地方都更新了——它们手里是快照。",
+        "把 `__pycache__` 的 mtime 判定当成不可靠机制去 hack，真正该做的是重启进程。"
+      ]
+    },
+    {
+      "title": "相对导入的成败只看 __package__",
+      "body": "同一个文件 `pkg/sub.py`（内含 `from . import helper`），两种运行方式实测对比：\n\n`python pkg/sub.py`（直接跑进程内）：\n\n- 退出码 1\n- `__name__ = __main__`\n- `__package__ = None`\n- `sys.path[0] = ...\\tmp\\pkg`（脚本所在目录）\n- `ImportError: attempted relative import with no known parent package`\n\n`python -m pkg.sub`（cwd 为 `...\\tmp`）：\n\n- 退出码 0\n- `__name__ = __main__`\n- `__package__ = 'pkg'`\n- `sys.path[0] = ...\\tmp`（cwd）\n- 相对导入成功\n\n关键观察：**两种方式的 `__name__` 都是 `__main__`**，所以「`__name__ == \"__main__\"` 让相对导入失效」这个流行说法是错的。真正的差别是 `__package__`：相对导入要靠它定位「点号从哪儿算」。直接跑时解释器不知道这个文件属于哪个包，于是 `__package__` 是 `None`，一个点都无法解析；`-m` 方式下解释器从模块名 `pkg.sub` 反推出包 `pkg` 并填好。\n\n这也是「库代码能 import 进来、但不能当脚本直接跑」的完整机制——不是文件内容有问题，是缺了包上下文。绝对导入不吃这一套：`from pkg import helper` 只要 `pkg` 在 `sys.path` 上就能成立，与怎么运行无关。",
+      "code": "# pkg/sub.py\nimport sys\nprint('__name__   =', __name__)\nprint('__package__ =', repr(__package__))\nprint('sys.path[0] =', repr(sys.path[0]))\nfrom . import helper\nprint('relative import OK ->', helper.GREET)\n\n# 实测 A: python pkg/sub.py\n#   __name__ = __main__ ; __package__ = None ; sys.path[0] = '...\\tmp\\pkg'\n#   ImportError: attempted relative import with no known parent package\n\n# 实测 B: python -m pkg.sub   (cwd=...\\tmp)\n#   __name__ = __main__ ; __package__ = 'pkg' ; sys.path[0] = '...\\tmp'\n#   relative import OK\n\n# 结论：包内的库代码用相对导入，入口用绝对导入",
+      "codeLang": "python",
+      "tips": [
+        "报 `no known parent package` 时看 `__package__`，不要去看 `__name__`——两个方式下它一模一样。",
+        "库代码（会被别人 import 的）用相对导入，移动目录时不用改 import；入口脚本一律绝对。"
+      ],
+      "pitfalls": [
+        "在包内文件里写 `if __name__ == \"__main__\"` 当作调试入口，又用了相对导入——直接跑必挂。",
+        "重构目录后点号数错（`.sub` 该写成 `..sub`），报错信息只说找不到父包，不说你少了一个点。"
+      ]
+    },
+    {
+      "title": "-m 的判据，以及 sys.path.append 为什么必须死",
+      "body": "`-m` 和直接跑最实质的差别就一条：**`sys.path[0]` 放什么**。实测前者是 `...\\tmp\\pkg`（脚本所在目录），后者是 `...\\tmp`（cwd）。这一条差别解释了双向的症状：\n\n- 直接跑时，**脚本所在目录**成了第一个搜索位置——所以 `pkg` 目录里若有个 `json.py`，整个包一导入就中招（前面遮蔽事故的根因就在这）。\n- `-m` 时，**cwd** 成了第一个搜索位置——所以必须在项目根目录执行，跑到别处就变 `No module named pkg`。\n\n于是判据很清楚：文件是**包的一部分**（有 `__package__`、用了相对导入、或者要能被别的模块 import）→ `python -m pkg.mod`；文件是**独立工具脚本**（只 import 第三方库和标准库）→ 直接 `python tools/gen_x.py` 更省事。混着用就会得到「代码没错、运行方式错」的报错。\n\n再说 `sys.path.append`。它在开发机上能跑，代价是**把运行位置编进了导入关系**：`sys.path.append('..')` 依赖 cwd，换个目录就失效；`sys.path.append(os.path.dirname(__file__) + '/..')` 依赖文件位置，而 `pip install .` 会把文件拷进 site-packages，`__file__` 随之指向那份副本，append 出的目录已经是另一个地方。开发机能跑、装完就崩的经典形态。正常解法只有两个：`pip install -e .` 进环境，或者在 `pyproject.toml` 里声明包让安装过程处理。",
+      "code": "# 判据：包内文件用 -m，独立脚本直接跑\npython -m pkg.sub                 # sys.path[0] = cwd，支持相对导入\npython pkg/sub.py                 # sys.path[0] = pkg/，相对导入失败\n\n# 看一眼 -m 时的第一搜索位置（实测是 cwd）\npython -m pkg.sub                 # 输出 sys.path[0] = '...\\tmp'\n\n# 反例：把运行位置写死进导入关系\n# sys.path.append('..')                          # 依赖 cwd\n# sys.path.append(os.path.dirname(__file__))     # 依赖文件被装到哪\n\n# 正解：让安装过程去解决\n# pip install -e .\n# 或 pyproject.toml 里声明 [project] name + packages",
+      "codeLang": "bash",
+      "tips": [
+        "记一条就够：`-m` 把 cwd 放第一、把包上下文补齐；直接跑把脚本目录放第一、包上下文没有。",
+        "写 `Makefile` 或文档时把入口写成 `python -m pkg.mod`，比 `python pkg/mod.py` 抗重构。"
+      ],
+      "pitfalls": [
+        "在包内文件里 `sys.path.append(os.path.dirname(__file__))` 修 ImportError，开发机好了、打包后 `__file__` 变成 site-packages 里的副本，路径全错。",
+        "用 `python path/to/pkg/main.py` 当生产启动命令，实际在跑一个「不属于任何包」的脚本，`__package__` 为 None。"
+      ]
+    }
+  ]
+}

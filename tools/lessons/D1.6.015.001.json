@@ -1,0 +1,75 @@
+{
+  "kp_id": "D1.6.015.001",
+  "sections": [
+    {
+      "title": "zip 的默认契约是「按最短截断」，不做任何提醒",
+      "body": "`zip` 不带任何守卫。两个列表不等长时它只走到短的那个用完，多出来的部分被丢掉，**不抛异常、不打日志、不返回值提示**。实测 `names` 三个元素、`scores` 两个，`list(zip(names, scores))` 得到 `[('a', 90), ('b', 85)]`——第三个名字 `'c'` 就这么消失了。\n\n这个默认并非缺陷：`zip` 最经典的用法是 `zip(range(n), some_iter)` 这种「只走公共部分」的场景，那里截断正是想要的语义。问题出在另一类调用：**两侧本应等长**。表头对字段值、两个并行数组、`dict(zip(keys, values))` 全属于此。实测 `dict(zip(['id', 'name', 'age'], ['u1', 'ann']))` 得到 `{'id': 'u1', 'name': 'ann'}`，`age` 字段整个不存在。下游读 `row['age']` 才炸 `KeyError`，而那里离真正丢数据的地方隔了好几层，栈里看不出是 zip 干的。\n\n3.10 才补上 `strict=True`：一旦两侧长度不等就抛 `ValueError`，并且两个方向的话术不同——`argument 2 is shorter than argument 1` 和 `argument 2 is longer than argument 1`。**注意它是 `ValueError` 而不是 `IndexError` 或 `StopIteration`**，`except` 里写错类型等于没开。判断要不要开就看一句话：这两个序列的长度差异是不是程序 bug 的信号？是就必须开。\n\n`zip(*matrix)` 转置是同一个函数的另一张面孔。`*` 把行解包成多个参数，`zip` 取每行的第 0、1、2 个元素，凑出的就是列：`list(zip(*[[1,2,3],[4,5,6],[7,8,9]]))` 得到 `[(1,4,7),(2,5,8),(3,6,9)]`，再转置一次实测等于原矩阵。但转置这里同样是「按最短」——不规则矩阵 `[[1,2,3],[4,5]]` 转出来是 `[(1,4),(2,5)]`，第三列直接没了。对一张要入库的表格做转置，正确写法是 `zip(*rows, strict=True)`，让行长不一致当场暴露。",
+      "code": "names = ['a', 'b', 'c']\nscores = [90, 85]\n\nprint(list(zip(names, scores)))                          # [('a', 90), ('b', 85)] —— 'c' 静默消失\nprint(dict(zip(['id', 'name', 'age'], ['u1', 'ann'])))   # {'id': 'u1', 'name': 'ann'} —— age 字段没了\n\ntry:\n    list(zip(names, scores, strict=True))\nexcept ValueError as e:\n    print(e)                                             # zip() argument 2 is shorter than argument 1\n\ntry:\n    list(zip(scores, names, strict=True))\nexcept ValueError as e:\n    print(e)                                             # zip() argument 2 is longer than argument 1\n\n# 转置惯用法\nm = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]\nt = list(zip(*m))\nprint(t)                                                 # [(1, 4, 7), (2, 5, 8), (3, 6, 9)]\nprint([list(r) for r in zip(*t)] == m)                   # True —— 二次转置回到原样\n\n# 不规则矩阵：转置同样按最短截断\nprint(list(zip(*[[1, 2, 3], [4, 5]])))                   # [(1, 4), (2, 5)] —— 第三列丢了\ntry:\n    list(zip(*[[1, 2, 3], [4, 5]], strict=True))\nexcept ValueError as e:\n    print(e)                                             # zip() argument 2 is shorter than argument 1",
+      "codeLang": "python",
+      "tips": [
+        "判据只有一句：两侧长度不等是不是 bug 的信号？是就 `strict=True`。`zip(range(n), it)` 这类「走公共部分」的场景才不开。",
+        "`zip` 长度不等抛的是 `ValueError`，不要在 `except (IndexError, StopIteration)` 里等它。"
+      ],
+      "pitfalls": [
+        "`dict(zip(keys, values))` 用作配置装配：key 加了新字段但 values 没跟上，字典静默缺键，直到业务代码读它才 `KeyError`。",
+        "对 CSV 行做 `zip(*rows)` 转置，某行多一个逗号就整列错位或丢失，而结果是整齐的，看不出异常。"
+      ]
+    },
+    {
+      "title": "sorted 与 list.sort：差别不在返回值，在「谁能被排」",
+      "body": "「`sorted` 返回新列表、`list.sort` 原地改」是所有人都知道的一半，真正决定你选哪个的是另一半：**参数类型**。`sorted` 接受任何可迭代对象——生成器、`dict`、`set`、`range` 都行，实测 `sorted((x*x for x in range(4)), reverse=True)` 得到 `[9, 4, 1, 0]`，`sorted({'b':2,'a':1,'c':3})` 得到 `['a','b','c']`（排的是键）。而 `list.sort` 只存在于 `list` 上，`{'b':2}.sort()` 直接 `AttributeError: 'dict' object has no attribute 'sort'`。所以当你的数据来自一个生成器、一个文件流、一次查询游标时，没有选择余地——只能 `sorted`。\n\n另一半是 `list.sort` 返回 `None`。实测 `nums = [3,1,2]` 后 `print(nums.sort(), nums)` 输出 `None [1, 2, 3]`。写成 `nums = nums.sort()` 就把列表换成了 `None`，下一次 `nums[0]` 抛 `TypeError: 'NoneType' object is not subscriptable`，报错点和失误点隔着几行。**原地方法统一返回 `None`**（`append`、`sort`、`extend` 皆然），这是 Python 用返回值告诉你「别把它当函数式用」。\n\n`key` 与 `cmp_to_key` 的差别是调用次数，不是语法新旧。实测 10000 条打乱数据：`key` 函数被调用 **10000** 次（每元素一次），`cmp` 函数被调用 **119757** 次。换成已升序的 10000 条：`key` 仍是 10000 次，`cmp` 只有 **9999** 次——比元素数还少，因为近乎有序时 Timsort 只需线性次数的比较。这个对比说明了一个更深的东西：**`key` 的调用次数只取决于 n，可预测；`cmp` 的调用次数是 O(n log n)，随输入分布浮动。** 拿 `cmp` 做性能预算是在赌数据分布，而生产数据分布会变。\n\n那 `cmp_to_key` 什么时候才对？当排序规则本质上不是「提取一个可比较的键」，而是「两个元素的相对关系」——大小写不敏感与数字自然序混合、版本号 `1.10 > 1.9` 之类。这类规则硬塞进 `key` 往往要拆成多段元组再做二次清洗，可读性比 `cmp_to_key` 更差。能用 `key` 表达的绝不用 `cmp`。",
+      "code": "import functools, random\n\n# 1) sorted 接受任何可迭代，list.sort 只属于 list\nprint(sorted((x * x for x in range(4)), reverse=True))   # [9, 4, 1, 0] —— 生成器也能排\nprint(sorted({'b': 2, 'a': 1, 'c': 3}))                  # ['a', 'b', 'c'] —— dict 排的是键\ntry:\n    {'b': 2}.sort()\nexcept AttributeError as e:\n    print(e)                                             # 'dict' object has no attribute 'sort'\n\nnums = [3, 1, 2]\nprint(nums.sort(), nums)                                 # None [1, 2, 3] —— 返回 None\n\n# 2) key 只调一次/元素；cmp 每次比较都调\ncalls = {'key': 0, 'cmp': 0}\nrandom.seed(7)\nrows = list(range(10000))\nrandom.shuffle(rows)\n\ndef key_fn(x):\n    calls['key'] += 1\n    return x\n\ndef cmp_fn(a, b):\n    calls['cmp'] += 1\n    return (a > b) - (a < b)\n\nsorted(rows, key=key_fn)\nsorted(rows, key=functools.cmp_to_key(cmp_fn))\nprint(calls)          # {'key': 10000, 'cmp': 119757}\n\ncalls.update(key=0, cmp=0)\nsorted(list(range(10000)), key=key_fn)                       # 已升序\nsorted(list(range(10000)), key=functools.cmp_to_key(cmp_fn))\nprint(calls)          # {'key': 10000, 'cmp': 9999} —— cmp 次数随分布浮动\n\n# 3) sorted 稳定：同键保持原顺序\nrows = [('x', 2), ('a', 2), ('m', 1)]\nprint(sorted(rows, key=lambda r: r[1]))           # [('m', 1), ('x', 2), ('a', 2)]\nprint(sorted(rows, key=lambda r: (r[1], r[0])))   # [('m', 1), ('a', 2), ('x', 2)]",
+      "codeLang": "python",
+      "tips": [
+        "数据是生成器/游标/dict 时只能 `sorted`；数据本来就是 list 且不需要副本时才用 `list.sort`（省一份内存）。",
+        "`key` 调用次数恒为 n，`cmp` 是 O(n log n) 且随数据分布变——要可预测的性能预算就写 `key`。"
+      ],
+      "pitfalls": [
+        "`items = items.sort()`：把列表换成了 `None`，几行之后才在下标访问处报错。",
+        "以为「先按 A 排再按 B 排」不可行而硬写 `cmp_to_key`——`sorted` 是稳定的，两次 `key` 排序与多键 tuple 结果一致（实测相同）。"
+      ]
+    },
+    {
+      "title": "enumerate 的 start、reversed 与 [::-1]、any 与 all 的空序列",
+      "body": "**`enumerate(xs, start=1)` 只改计数起点，不切片。** 实测 `list(enumerate(['a','b'], start=1))` 得到 `[(1, 'a'), (2, 'b')]`，元素还是两个。`start` 必须是整数，`1.5` 抛 `TypeError: 'float' object cannot be interpreted as an integer`。负数也合法：`start=-2` 得到 `[(-2, 'a'), (-1, 'b')]`，适合「还剩几步」这种倒数行号。它的价值不是省一行 `i += 1`，而是**让行号和元素在同一次迭代里出现**，从而不需要 `len()`——迭代器也能用，`range(len(xs))` 配下标就不行。\n\n**`reversed` 和 `[::-1]` 走的是两条不同的协议。** `reversed(obj)` 先用 `__reversed__`；没有就退化到旧序列协议，要求同时有 `__len__` 和 `__getitem__`。实测一个只实现这两个方法的类可以 `list(reversed(o))` 得到 `[2, 1, 0]`，但 `o[::-1]` 报 `'OnlyLen' object is not subscriptable`——因为切片需要 `__getitem__` 接受 `slice` 对象，不是整数。`set` 两条都不满足，报 `'set' object is not reversible`。\n\n更关键的是内存模型：`reversed` 返回惰性迭代器，`reversed(range(10**18))` 取第一个元素立刻给出 `999999999999999999`，一个元素都没实体化；而 `xs[::-1]` 必须先造一份倒序副本，同样规模直接 `MemoryError`。所以判据是「只是倒着遍历」用 `reversed`，「真的要一份倒序副本」才用 `[::-1]`。\n\n**`any`/`all` 短路**这点让人能放心把它们写在生成器上：实测 `all(truth(x) for x in [1, 0, 2])` 记录到的求值序列是 `[1, 0]`——遇到假值就停，第三个元素根本没算；`any(truth(x) for x in [0, 2, 0])` 记录到 `[0, 2]`。副作用（日志、网络调用、改状态）放在里面就得知道它不保证全跑。\n\n**空序列是这块最贵的坑：`any([])` 是 `False`，`all([])` 是 `True`。** 数学上这叫真空真——没有任何元素不满足条件，所以「全都满足」成立。工程上它是一枚炸弹：`if all(check(r) for r in rows): commit()`，当 `rows` 因为上游过滤或分页 bug 变成空的时候，这段代码**兴高采烈地通过了校验**，把一份空数据提交上去。实测 `any([]), all([])` 输出 `False True`。任何以 `all` 为闸门的地方，都得先单独判空：`if not rows: raise EmptyError(...)`。",
+      "code": "print(list(enumerate(['a', 'b'], start=1)))     # [(1, 'a'), (2, 'b')]\nprint(list(enumerate('ab', start=-2)))          # [(-2, 'a'), (-1, 'b')]\ntry:\n    list(enumerate(['a'], start=1.5))\nexcept TypeError as e:\n    print(e)                                    # 'float' object cannot be interpreted as an integer\n\n# reversed：__reversed__，或 __len__ + __getitem__\nclass OnlyLen:\n    def __len__(self): return 3\n    def __getitem__(self, i):\n        if i >= 3: raise IndexError\n        return i\n\nprint(list(reversed(OnlyLen())))                # [2, 1, 0]\ntry:\n    OnlyLen()[::-1]\nexcept TypeError as e:\n    print(e)                                    # 'OnlyLen' object is not subscriptable\n\ntry:\n    list(reversed({1, 2, 3}))\nexcept TypeError as e:\n    print(e)                                    # 'set' object is not reversible\n\n# reversed 惰性；[::-1] 必须实体化\nr = reversed(range(10 ** 18))\nprint(next(r))                                  # 999999999999999999\n\n# any / all 短路 + 空序列\nseen = []\ndef truth(x):\n    seen.append(x)\n    return x\n\nprint(all(truth(x) for x in [1, 0, 2]), seen)   # False [1, 0] —— 遇到 0 就停\nseen.clear()\nprint(any(truth(x) for x in [0, 2, 0]), seen)   # True [0, 2]\nprint(any([]), all([]))                         # False True —— 真空真",
+      "codeLang": "python",
+      "tips": [
+        "只用倒着遍历就用 `reversed`（惰性、O(1) 内存）；要一份倒序副本才 `[::-1]`（O(n) 内存）。",
+        "任何用 `all` 当校验闸门的地方，前一行必须先判空——`all([])` 是 `True`，空数据会被放行。"
+      ],
+      "pitfalls": [
+        "`if all(validate(r) for r in records)` 里 `records` 是空列表，校验「全部通过」，空数据入库。",
+        "在 `any(...)`/`all(...)` 的生成器里做计数或写日志，以为每个元素都过了，实际短路后只跑了前几个。"
+      ]
+    },
+    {
+      "title": "sum 的 start 与它对字符串的拒绝、min/max 的 default",
+      "body": "**`sum` 的第二个参数是累加初值，不是「偏移」。** 实测 `sum([1,2,3], start=10)` 是 `16`。这个参数让它能处理任意可加类型：`sum([[1],[2]], start=[])` 得到 `[1, 2]`，`sum([(1,),(2,)], start=())` 得到 `(1, 2)`。空序列配 `start` 也合理：`sum([], start=[])` 返回 `[]`，这比 `min`/`max` 的行为友善得多。\n\n**字符串是官方明文禁止的特例。** `sum(['a','b'], '')` 抛 `TypeError: sum() can't sum strings [use ''.join(seq) instead]`——注意错误消息里直接给了替代方案，这在标准库里很罕见，说明它是一道**刻意加装的拦截**，不是没考虑到。动机是复杂度：`+` 拼字符串每次都要复制左边全部内容，n 段累加是 O(n²)，而 `''.join` 一次算总长度、分配一次，是 O(n)。CPython 干脆把这个入口堵死，让误用第一秒就炸。\n\n一个容易误判的细节：**不开 `start` 时的报错消息完全不同**。`sum(['a','b'])` 抛的是 `unsupported operand type(s) for +: 'int' and 'str'`——因为默认 `start` 是 `0`，`0 + 'a'` 直接失败，根本没走到字符串那条专门分支。看到这条泛型消息的人往往以为是「数据类型脏了」，去清洗数据，而真正的修法是 `''.join`。\n\n**`min`/`max` 有 `default`，但只在单可迭代参数形态下可用。** 实测 `max([])` 抛 `ValueError: max() iterable argument is empty`——注意不是返回 `None`，也不是 `0`，空序列在这里是**异常**。给 `default` 就没有异常：`max([], default=0)` 是 `0`，`max([], key=len, default='n/a')` 是 `'n/a'`。而多参数形态下 `default` 被禁止：`max(3, 1, default=0)` 抛 `TypeError: Cannot specify a default for max() with multiple positional arguments`，因为 `max(3, 1)` 里「空」这件事在语法上就不可能发生，给了 `default` 只说明写代码的人搞混了两种调用形态。\n\n还有一个隐蔽点：`default` 是**原样返回**，不经过 `key`。所以 `max([], key=len, default=None)` 得到 `None` 而不是 `len(None)`——`key` 只在有元素时才被调用。",
+      "code": "print(sum([1, 2, 3]))                  # 6\nprint(sum([1, 2, 3], start=10))        # 16 —— start 是初值，不是偏移\nprint(sum([[1], [2]], start=[]))       # [1, 2]\nprint(sum([(1,), (2,)], start=()))     # (1, 2)\n\ntry:\n    sum(['a', 'b'], '')\nexcept TypeError as e:\n    print(e)                           # sum() can't sum strings [use ''.join(seq) instead]\n\ntry:\n    sum(['a', 'b'])\nexcept TypeError as e:\n    print(e)                           # unsupported operand type(s) for +: 'int' and 'str'\n\nprint(''.join(['a', 'b']))             # ab\n\ntry:\n    max([])\nexcept ValueError as e:\n    print(e)                           # max() iterable argument is empty\n\nprint(max([], default=0))              # 0\nprint(max([], key=len, default='n/a')) # n/a —— default 原样返回，不过 key\nprint(max([('a', 1), ('b', 3)], key=lambda p: p[1]))   # ('b', 3)\n\ntry:\n    max(3, 1, default=0)\nexcept TypeError as e:\n    print(e)   # Cannot specify a default for max() with multiple positional arguments",
+      "codeLang": "python",
+      "tips": [
+        "拼字符串用 `''.join`：`sum` 遇到 `start` 是字符串时直接拒绝，理由是 O(n²) 复杂度。",
+        "`min`/`max` 对空序列抛 `ValueError`（不是返回 `None`）；要么给 `default`，要么显式判空。`default` 只配单可迭代参数形态。"
+      ],
+      "pitfalls": [
+        "`sum(rows, '')` 拼字段，报错消息虽给了指引但被 `except Exception` 一并吞掉，最后表现为「导入结果全空」。",
+        "用 `max(items)` 求「最大订单」，当天没有订单时抛 `ValueError` 把整个报表任务打挂——这种上线首日必现。"
+      ]
+    },
+    {
+      "title": "浮点累加：3.12 的 sum 已带补偿，但误差只是换了地方",
+      "body": "老教程里那句「`sum` 累加浮点有累积误差，金额要用 `math.fsum`」在 3.12 上已经**部分失效**，照抄会得出错误结论。实测：手写 `for x in xs: t += x` 累加十个 `0.1` 得到 `0.9999999999999999`，而 `sum([0.1]*10)` 得到 `1.0`；一百个 `0.1` 手写是 `9.99999999999998`，`sum` 是 `10.0`。3.12 起 `sum` 对浮点做了补偿求和，把单次调用内的舍入误差补回去了。\n\n**但误差没有消失，它挪到了调用边界上。** 真实业务里的累加极少是「一次拿到一个完整列表」，更多是「一行一行往上加」——发票逐行、购物车逐件、分页游标逐批。这种写法是 `t = sum([t, x])`，每调一次 `sum` 就新开一个补偿累加器，上一轮的补偿在返回时被丢掉。实测对 `[0.1, 0.2, 0.3]` 逐行算得 `0.6000000000000001`，而一次性 `sum([0.1,0.2,0.3])` 是 `0.6`。**同一个函数、同一批数据，只因为在循环里调用就退化回了朴素累加。** 这个差异在开发机上不一定复现（数据量小），在几千行发票上稳定出现。\n\n金额场景三条出路，都能实测到 `0.6`：\n\n- **整数分**：`sum(round(p*100) for p in money) / 100`。中间永远是整数，只在最后一步除一次。代价是要在边界处统一单位，且中间结果不能混进浮点。\n- **`Decimal`**：`sum(Decimal(str(x)) for x in money) == Decimal('0.6')` 为 `True`。注意必须 `str(x)` 而不是 `Decimal(x)`——`Decimal(0.1)` 会把 `0.1` 的二进制全精度尾巴原封不动搬进去。\n- **`math.fsum`**：一次拿到全部元素时误差最小，实测 `math.fsum([0.1,0.2,0.3])` 是 `0.6`。但它**只解决累加**，解决不了 `0.1` 本身在二进制里就不精确这件事，也不保留十进制语义（`Decimal('0.6') == 0.6` 为假）。真正要记账、要相等比较、要四舍五入合规，只能整数分或 `Decimal`。",
+      "code": "import math\nfrom decimal import Decimal\n\ndef naive(xs):\n    t = 0.0\n    for x in xs:\n        t += x\n    return t\n\nprint(repr(naive([0.1] * 10)))    # 0.9999999999999999\nprint(repr(sum([0.1] * 10)))      # 1.0 —— 3.12 的 sum 带补偿求和\nprint(repr(naive([0.1] * 100)))   # 9.99999999999998\nprint(repr(sum([0.1] * 100)))     # 10.0\n\n# 误差没消失，只是挪到了调用边界：分批累加每次重开累加器\nt = 0.0\nfor x in [0.1, 0.2, 0.3]:\n    t = sum([t, x])\nprint(repr(t))                    # 0.6000000000000001\nprint(repr(sum([0.1, 0.2, 0.3]))) # 0.6 —— 同数据，只因为不在循环里调\n\nmoney = [0.1, 0.2, 0.3]\nprint(repr(math.fsum(money)))                                 # 0.6\nprint(sum(round(p * 100) for p in money) / 100)               # 0.6\nprint(sum(Decimal(str(x)) for x in money) == Decimal('0.6'))  # True\n\nprices = [19.99, 5.99, 3.99, 12.50]\nprint(repr(sum(prices)))                                      # 42.47\nprint(sum(round(p * 100) for p in prices) / 100)              # 42.47",
+      "codeLang": "python",
+      "tips": [
+        "3.12 的 `sum` 自带补偿求和，单次调用比手写 `t += x` 更准；但循环里 `t = sum([t, x])` 会退回朴素累加。",
+        "金额要么存整数分、要么用 `Decimal(str(x))`；`math.fsum` 只修累加误差，不修十进制语义。"
+      ],
+      "pitfalls": [
+        "「我已经换成内置 `sum` 了，不会有浮点误差」——逐行累加的分期账单照样出 `0.6000000000000001`，对账差一分。",
+        "用 `Decimal(x)` 而不是 `Decimal(str(x))` 构造金额，把 `0.1` 的二进制全精度尾巴一起带进后续四次舍入。"
+      ]
+    }
+  ]
+}

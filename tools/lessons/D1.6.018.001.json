@@ -1,0 +1,86 @@
+{
+  "kp_id": "D1.6.018.001",
+  "sections": [
+    {
+      "title": "根因不是 bug，是求值时刻：默认值住进了 __defaults__",
+      "body": "`def add(item, bucket=[])` 之所以会累积，不是因为 CPython 忘了在每次调用时新建列表，而是因为那个 `[]` **根本不在函数体里**。它写在 `def` 这一行，属于「定义函数」这件事的一部分：`def` 是一条语句，执行它的时候 Python 先把默认值表达式算出来，装进一个元组，挂在函数对象上，然后再创建函数对象本身。实跑 `add.__defaults__` 第一次打印是 `([],)`，三次调用之后它变成了 `(['a', 'b', 'c'],)`——**外部看到的函数属性被函数自己的调用改掉了**，而这个属性就是每次调用取默认值的地方。\n\n拿字节码看更直接。把 `def g(item, bucket=[]): ...` 编译出来反汇编，`BUILD_LIST 0` 出现在模块层（第 2 行，`MAKE_FUNCTION 1 (defaults)` 之前），而函数体 `g` 的指令流里只有 `LOAD_FAST bucket`（2）、`LOAD_ATTR append`、`LOAD_FAST item`、`CALL`、`POP_TOP`、`RETURN_VALUE`——**一条 `BUILD_LIST` 都没有**。把 `[]` 挪进函数体写 `bucket = [] if bucket is None else bucket`，同一个检查立刻变成 `True`。这解释了两件事：一是为什么「每次调用都新建」不可能发生（没有创建指令）；二是为什么单元测试只调一次时永远是绿的（第一次调用期间它确实表现得像新列表）。\n\n`id()` 不变是另一个可复现的抓手：进函数前存下 `id(add.__defaults__[0])`，第二次调用后再比，`True`。更进一步，`add.__defaults__[0].clear()` 能把这个默认值**就地清空**回 `([],)`——只有当它真的是同一个对象时才可能。所以「默认值是共享的」不是一个需要相信的说法，是可以直接读写函数属性的实测事实。顺带记一笔布局：`__defaults__` 只装**尾部**那些位置参数的默认值，`def tail(a, b=1, c=2)` 里是 `(1, 2)`；而 `*` 后面的关键字专用默认值另存一处，`def kwonly(a, *, b=[])` 的 `__defaults__` 是 `None`，`__kwdefaults__` 才是 `{'b': []}`——坑一样，只是藏得更深。",
+      "code": "def add(item, bucket=[]):\n    bucket.append(item)\n    return bucket\n\nprint('__defaults__ 初始 :', add.__defaults__)          # ([],)\nd0 = add.__defaults__[0]\nprint('id(d0)            :', id(d0))\nprint('调用1             :', add('a'))                 # ['a']\nprint('调用2             :', add('b'), 'id 不变:', id(add.__defaults__[0]) == id(d0))\nprint('调用3             :', add('c'))                 # ['a', 'b', 'c']\nprint('__defaults__ 现在 :', add.__defaults__)          # (['a', 'b', 'c'],)\nprint('is 自己           :', add.__defaults__[0] is add.__defaults__[0])   # True\n\n# 能就地清空 → 它就是同一个对象，不是每次新建\nadd.__defaults__[0].clear()\nprint('clear 后          :', add.__defaults__)\n\n# 字节码证据：BUILD_LIST 在模块层，函数体里一条都没有\nimport dis\ndis.dis(compile('def g(item, bucket=[]):\\n    bucket.append(item)\\n    return bucket\\n', '<t>', 'exec'))\n#   2   2 BUILD_LIST 0  →  4 BUILD_TUPLE 1  →  8 MAKE_FUNCTION 1 (defaults)\n#   函数体 g 只有 LOAD_FAST / LOAD_ATTR / CALL / RETURN_VALUE\nprint('函数体里有 BUILD_LIST：', any(i.opname == 'BUILD_LIST' for i in dis.get_instructions(add)))   # False\n\ndef inside(item, bucket=None):\n    bucket = [] if bucket is None else bucket\n    bucket.append(item)\n    return bucket\nprint('inside 体内有 BUILD_LIST：', any(i.opname == 'BUILD_LIST' for i in dis.get_instructions(inside)))  # True\n\n# 关键字专用默认值藏在另一处\ndef kwonly(a, *, b=[]): pass\nprint(kwonly.__defaults__, kwonly.__kwdefaults__)      # None {'b': []}",
+      "codeLang": "python",
+      "tips": [
+        "怀疑某个函数有共享默认值，不用猜：`print(fn.__defaults__)` 看那个容器里有没有东西，两次调用之间再打印一次。",
+        "`*` 之后的关键字专用参数默认值不在 `__defaults__` 里，查 `__kwdefaults__`，坑是同一个。",
+        "默认值那行不属于函数体——理解这一点，后面所有修法都只是「把创建动作挪回函数体」。"
+      ],
+      "pitfalls": [
+        "以「单测通过」证明没问题：只调一次时它确实表现为新列表，坑要在第二次调用才现形。",
+        "以为加 `copy` 或改函数体第一行就能修：默认值在 `def` 时已经造好了，函数体里怎么改都来不及。",
+        "用 `id()` 相等就断言「必然共享」——小整数或空元组这类被缓存/复用的不可变对象 id 也可能相等；可变对象才有危害，判据是它能不能被就地改。"
+      ]
+    },
+    {
+      "title": "为什么这样设计：让默认值成为常量，代价是可变对象被共享",
+      "body": "如果 Python 改成「每次调用都重新求值默认值表达式」，`bucket=[]` 就彻底安全了，看上去白送一个修复。但默认值表达式可以是**任意表达式**，包括函数调用：`def connect(timeout=read_config()['timeout'])`。改成每次调用求值，意味着每次调用都要读一次配置、算一次正则、建一次连接池——而这些在绝大多数场景里是不变的常量，重算纯属浪费。实跑量过差距：用一个带 `sleep(0.02)` 的 `expensive()` 造字典当默认值，50 次调用后 `expensive()` 只执行了 **1 次**，总耗时 8 微秒；把同样的构造搬进函数体（`cfg = expensive() if cfg is None else cfg`），50 次调用耗时 **1.02 秒**，多花四个数量级。这不是理论差异，是把「默认值」当成「每次都要算的初始化」之后必然付的账。\n\n所以这是一个明确的取舍：**默认值在 `def` 时求值一次，换来「默认值是常量」这个性质**；代价是当那个常量是可变对象时，它被所有调用共享。Hoare 那句「空指针是十亿美元错误」的同类判断在这里同样成立——这个取舍在 1991 年是对的（函数调用频繁、表达式廉价），代价在今天的 Web 后端里被放大到了数据泄漏级别，但语言没法回收它：任何「改为每次求值」的补丁都会让 `=read_config()` 这类写法从「一次」变成「N 次」。\n\n这个「冻结」有两面，都得知道。一面是**改不动**：模块级写 `DEFAULT_SINK = io.StringIO()`，函数 `def log(msg, sink=DEFAULT_SINK)`；之后把模块名 `DEFAULT_SINK` 重新绑定到新的 `StringIO`，再调 `log('hi')`——输出仍然落进旧对象，`log.__defaults__[0] is old` 是 `True`，新的那个拿到的字符串是空的。**重新绑定名字不会更新函数对象里已存的默认值**，这解释了为什么用 monkeypatch 改配置常常「改了没用」。另一面是**改得动**：默认值不是只读的，`log2.__defaults__[0].write('(被外部写入)')` 之后，那个 sink 里确实多了一句——同一个对象，谁都能改，测试之间、请求之间就这么互相污染。所以正确的心理模型不是「默认值是配置」，而是「默认值是一个被提前创建好的、全员共享的普通对象」。",
+      "code": "import io, time, timeit\n\n# 收益：昂贵默认值只算一次\ncalls = {'n': 0}\ndef expensive():\n    calls['n'] += 1\n    time.sleep(0.02)\n    return {'cfg': 'default'}\n\ndef with_default(cfg=expensive()):\n    return cfg\nfor _ in range(50):\n    with_default()\nprint('50 次调用后 expensive() 执行次数:', calls['n'])      # 1\n\ncalls['n'] = 0\nt0 = timeit.default_timer()\nfor _ in range(50):\n    with_default()\nprint('默认值版 50 次耗时 : %.6f 秒' % (timeit.default_timer() - t0))   # 0.000008\n\n# 代价：把构造搬进函数体，每次都要重算\ndef recompute(cfg=None):\n    return expensive() if cfg is None else cfg\ncalls['n'] = 0\nt0 = timeit.default_timer()\nfor _ in range(50):\n    recompute()\nprint('函数体内重算 50 次 : %.2f 秒' % (timeit.default_timer() - t0))   # 1.02，差四个数量级\nprint('recompute 的 expensive 执行次数:', calls['n'])        # 50\n\n# 冻结的一面①：重新绑定模块名，改不动函数里的默认值\nold = io.StringIO()\nDEFAULT_SINK = old\ndef log(msg, sink=DEFAULT_SINK):\n    print(msg, file=sink)\nnew = io.StringIO()\nDEFAULT_SINK = new              # 只改了模块级名字\nlog('hi')\nprint('旧 sink 拿到:', repr(old.getvalue()), '| 新绑定的 new 拿到:', repr(new.getvalue()))\n# 'hi\\n' 和 ''\nprint('默认值还是旧对象?', log.__defaults__[0] is old)      # True\n\n# 冻结的一面②：默认值能被就地改，谁都能动\ntgt = io.StringIO()\ndef log2(msg, sink=tgt):\n    print(msg, file=sink)\nlog2('a')\nlog2.__defaults__[0].write('(被外部写入)')\nprint('就地改后:', repr(tgt.getvalue()))                    # 'a\\n(被外部写入)'",
+      "codeLang": "python",
+      "tips": [
+        "「定义时求值」不是缺陷而是常量语义：想让它每次都新建，责任在调用方——写成 `None` 哨兵或显式工厂参数。",
+        "重新绑定模块级变量不会更新任何函数的默认值；要让配置生效，要么传参，要么把读取推迟到函数体内。",
+        "默认值可以被就地修改——所以它天然是一个跨调用、跨测试、跨请求的共享可变点，和全局变量同级看待。"
+      ],
+      "pitfalls": [
+        "用 `monkeypatch.setattr(module, 'TIMEOUT', 5)` 指望改掉 `def f(timeout=TIMEOUT)` 的行为，结果函数还跑旧值。",
+        "反过来把默认值当「每次新建的配置」，在默认值里写 `=db.connect()`——连接在导入模块那一刻就建立了，测试收集阶段就泄漏连接。",
+        "为省事把默认值改成 `=time.time()` 想拿「当前时间」，实际拿到的是模块导入时刻，跨天不刷新。"
+      ]
+    },
+    {
+      "title": "三种正确解法：None 哨兵、不可变默认值、default_factory",
+      "body": "**第一种，None 哨兵**，覆盖 90% 的场景：默认值写 `None`，函数体第一行判 `is None` 再新建。实跑 `add_none(1)` 得到 `[1]`、`add_none(2)` 得到 `[2]`，互不影响。它的标准写法和一个小缺点一起说：既然默认值是 `None`，类型注解就不能再写 `bucket: list = None`，正确写法是 `bucket: Optional[list] = None`（或新语法的 `list | None = None`）。这不只是风格——`bucket: list = None` 在 `inspect.signature` 里原样显示成 `(items: list = None)`，mypy/pyright 会直接报 incompatible default，而运行时什么都不报，于是注解成了摆设。代价还有一条：函数里多三行，且「合法传入 None」和「没传」变得不可区分——如果 `None` 本身是一个有意义的参数值，就得再造一个专属哨兵 `_MISSING = object()`，那时签名会难看一点。\n\n**第二种，不可变默认值**，适合表达式本身能算完的场景：把 `bucket=[]` 换成 `bucket=()`，函数返回 `bucket + (item,)`——`add_tuple(1)` 是 `(1,)`、`add_tuple(2)` 是 `(2,)`，因为元组加法造新对象，永远不会改默认值。它的适用边界很清晰：**你不需要原地追加**。一旦调用方要求 `append` 的原地语义、或者数据量大到不想每次复制，元组就得在入口处转成 list，那一层转换的成本和复杂度不如直接用哨兵。同理，`dict` 默认值可以换成 `MappingProxyType({})` 或 `frozenset`，`set` 默认值可以换成 `frozenset`——判据是「调用方只读」。\n\n**第三种，`dataclasses.field(default_factory=...)`**，只在**类字段**上才存在：`@dataclass` 里写 `items: list = []` 会直接抛 `ValueError: mutable default <class 'list'> for field items is not allowed: use default_factory`——这是 Python 在导入期主动拦截，比运行时静默共享好一百倍。改成 `items: list = field(default_factory=list)` 后，两个实例 `g1.items.append(1)`、`g2.items` 分别是 `[1]` 和 `[]`，`g1.items is g2.items` 是 `False`：工厂（这里就是 `list` 这个可调用对象）在**实例构造时**被调用一次，每个实例各自一份。注意 `default_factory` 收的是**可调用对象**而不是调用结果：写成 `field(default_factory=list())`，字段定义本身不报错（`fields(BadAgain)[0].default_factory` 是 `[]`），但构造实例时抛 `TypeError: 'list' object is not callable`——它至少在第一次实例化就崩，不会静默共享，可崩的地方离写错的地方隔着几十行，排查时容易误判成初始化逻辑的问题。真正的静默退化是**自定义可变类型**：把一个 `Bag()` 实例直接写在 `bag: Bag = Bag()`，dataclass 一声不响，两个实例共享同一个 `Bag`。",
+      "code": "from typing import Optional\nfrom dataclasses import dataclass, field, fields\n\n# ① None 哨兵：最通用\n# 注解要写 Optional[list]，写成 list = None 类型检查器会报\ndef add_none(item, bucket: Optional[list] = None):\n    if bucket is None:\n        bucket = []\n    bucket.append(item)\n    return bucket\nprint('None 哨兵 :', add_none(1), add_none(2))        # [1] [2]\n\n# ② 不可变默认值：只读场景，元组加法造新对象\ndef add_tuple(item, bucket=()):\n    return bucket + (item,)\nprint('tuple 默认:', add_tuple(1), add_tuple(2))      # (1,) (2,)\nt = ()\nt = add_tuple('a', t)\nprint('显式累积 :', t, add_tuple('b', t))            # ('a',) ('a', 'b')\n\n# ③ dataclass：直接写可变默认值会被导入期拦截\ntry:\n    @dataclass\n    class Bad:\n        items: list = []\nexcept ValueError as e:\n    print('拦截:', e)\n# mutable default <class 'list'> for field items is not allowed: use default_factory\n\n@dataclass\nclass Good:\n    items: list = field(default_factory=list)\n    tags: tuple = ()\n\ng1, g2 = Good(), Good()\ng1.items.append(1)\nprint('工厂:', g1.items, g2.items, '共享?', g1.items is g2.items)   # [1] [] False\n\n# 退化写法一：把调用结果交给 default_factory —— 定义不报错，实例化才崩\n@dataclass\nclass BadAgain:\n    items: list = field(default_factory=list())     # 语法合法，语义错\nprint('定义成功，工厂是:', [f.default_factory for f in fields(BadAgain)])   # [[]]\ntry:\n    BadAgain()\nexcept TypeError as e:\n    print('实例化:', e)        # 'list' object is not callable\n\n# 退化写法二（更危险）：自定义可变类型，dataclass 一声不响\nclass Bag:\n    def __init__(self):\n        self.v = []\n    def add(self, x):\n        self.v.append(x)\n\n@dataclass\nclass Custom:\n    bag: Bag = Bag()\n\nc1, c2 = Custom(), Custom()\nc1.bag.add(1)\nprint('自定义可变默认值:', c1.bag.v, c2.bag.v, '共享?', c1.bag is c2.bag)   # [1] [1] True\n\n# dataclass 只认这几种内置可变容器\nfor t in (list, dict, set, bytearray):\n    try:\n        @dataclass\n        class T:\n            x: object = t()\n        print(f'{t.__name__}: 漏过')\n    except ValueError:\n        print(f'{t.__name__}: 拦截')      # 四个全部拦截",
+      "codeLang": "python",
+      "tips": [
+        "选法顺序：函数参数用 `None` 哨兵；只读容器用不可变默认值；类字段一律 `field(default_factory=...)`。",
+        "`Optional[list]` 这层注解不是装饰——它把「你可以传 None」写进契约，也让静态检查器能替你抓 `bucket.append` 前的空判漏写。",
+        "需要区分「没传」和「传了 None」时，造模块级哨兵 `_MISSING = object()`，别复用 `None`。"
+      ],
+      "pitfalls": [
+        "`field(default_factory=list())`（带括号）：定义时静默通过，第一次实例化才抛 `TypeError: 'list' object is not callable`，报错点离写错的地方很远。",
+        "`bucket: list = None` 配哨兵写法：运行时没事，CI 的 mypy 直接红；两者一起改。",
+        "把元组当默认值却在函数体里 `bucket.append(...)`——`AttributeError` 立刻暴露，这其实是好事，比静默共享安全。",
+        "以为 `@dataclass` 会拦住所有共享默认值：它只认 `list`/`dict`/`set`/`bytearray`，自定义可变类型照样共享。"
+      ]
+    },
+    {
+      "title": "同一个坑长在类属性上：实例没遮蔽它，就全都在改同一个对象",
+      "body": "`class Service: cache = {}` 和默认参数是**同一个机制的两副面孔**：类体里的语句在类创建时执行一次，`{}` 被创建出来挂在类对象上，之后每个实例查找 `self.cache` 时都沿 MRO 找到类属性那一个对象。实跑证明得很干净：`a.put('token', 'alice-123')` 之后 `b.cache` 也是 `{'token': 'alice-123'}`，`a.cache is b.cache` 是 `True`，而且 `'cache' in a.__dict__` 是 `False`——**实例字典里根本没有这个名字**，`self.cache[k] = v` 走的是「取到类属性、就地改它」，不是「给实例赋值」。这就是最反直觉的一点：`self.cache = {...}` 那样**赋值**会创建实例属性，而 `self.cache[k] = v` 是**下标赋值**，只碰对象内部，不触发属性赋值，于是完美绕过遮蔽机制。改成 `def __init__(self): self.cache = {}` 之后，`a2.cache is b2.cache` 变 `False`，`b2.cache` 是 `{}`——因为实例字典里现在真的有一份。\n\n判断规则因此可以写成一句：**只要你的写法里没有对 `self.xxx` 做赋值，你就在改类属性**。这也解释了为什么「计数器」类的坑更普遍——`count = 0` 加 `self.count += 1` 是**读类属性、算新值、赋给实例**，于是第一个实例自己加了 1 就遮蔽了类属性，第二个实例又从 0 开始；表面看计数老是 1，实际是「谁赋值谁遮蔽」和「谁就地改谁共享」两套语义混在一起。想做全体共享就用类属性 + 类方法并把它写成显式的 `Type.cache`，想做实例独有就在 `__init__` 里建。\n\n`@dataclass` 在这里帮了大忙但帮得不全：写 `items: list = []` 会在**导入期**抛 `ValueError: mutable default <class 'list'> for field items is not allowed: use default_factory`，这等于类属性坑被语言主动拦下来，作者早就知道这类默认值只会共享。但 `dataclass` 拦的只是**被识别为可变**的内置容器（`list` / `dict` / `set`）；换成自定义可变类型、或者不写 `@dataclass` 的普通类，拦截就没有了，同一个坑原地复活。",
+      "code": "class Service:\n    cache = {}                     # 类体执行时创建一次，所有实例共用\n    def put(self, k, v):\n        self.cache[k] = v           # 下标赋值 → 就地改类属性，不产生实例属性\n\na, b = Service(), Service()\na.put('token', 'alice-123')\nprint('b 看到:', b.cache, '| 是同一个 dict?', a.cache is b.cache)\n# b 看到: {'token': 'alice-123'} | 是同一个 dict? True\nprint(\"'cache' 在 a 的实例字典里吗:\", 'cache' in a.__dict__)      # False\n\nclass Service2:\n    def __init__(self):\n        self.cache = {}             # 每个实例各建一份\n\na2, b2 = Service2(), Service2()\na2.cache['token'] = 'alice-123'\nprint('修好后 b 看到:', b2.cache, '| 是同一个 dict?', a2.cache is b2.cache)\n# 修好后 b 看到: {} | 是同一个 dict? False\n\n# 计数器：self.count += 1 是「读类属性→算→赋给实例」，谁赋值谁遮蔽\nclass Counter:\n    count = 0\n    def bump(self):\n        self.count += 1            # 第一个实例遮蔽了类属性，第二个仍从 0 起\nc1, c2 = Counter(), Counter()\nc1.bump(); c1.bump(); c2.bump()\nprint('c1 / c2 / 类 :', c1.count, c2.count, Counter.count)     # 2 1 0",
+      "codeLang": "python",
+      "tips": [
+        "判据一句话：没有对 `self.xxx` 做赋值，你改的就是类属性。`self.cache[k] = v` 属于这一类。",
+        "`self.count += 1` 是「读类属性 → 算 → 赋给实例」，会意外遮蔽；要共享计数就写 `Service.count += 1` 并配 `classmethod`。",
+        "类属性适合放真正不可变的东西：常量表、`tuple`、`frozenset`、函数引用。放 dict/list 前先问一句「它会被就地改吗」。"
+      ],
+      "pitfalls": [
+        "把 `cache = {}` 当「默认值」放在类体里，第二个实例读到第一个实例的数据——在多用户服务里等于越权访问。",
+        "用 `self.count += 1` 做全局计数：每个实例各自从 0 开始，统计值永远是 1，还查不出错在哪。",
+        "以为加了 `@dataclass` 就万无一失：它只拦内置可变容器，自定义可变类型照样共享。"
+      ]
+    },
+    {
+      "title": "三个真实事故现场：跨请求污染、共享缓存、or 修法的静默丢弃",
+      "body": "**现场一：Web 里的默认值等于数据泄漏。** `def handle_request(user, bucket=[])` 收一个用户就往里追加并返回。实跑连续两次调用打印出 `['alice']` 和 `['alice', 'bob']`——**bob 的响应里带着 alice 的标识**。单机自用的小服务你以为只会有一个用户，可浏览器预检、健康检查、后台任务都会调同一个视图，第一次「只有我一个人」的错觉能撑很久，直到某次日志排查突然看见别人的数据。它比崩溃难查的地方在于：每个调用点都合法，函数的签名写着「bucket 可选」，没有一行代码看起来可疑。\n\n**现场二：`class Service: cache = {}`。** 上面已经量过 `a.cache is b.cache` 是 `True`。事故形态不是报错，而是**数据从别处冒出来**：单测里 A 实例给自己塞了一条缓存，B 实例的断言拿到的却是一条「莫名正确」的数据，测试因此意外变绿；等到有测试给 A 塞了脏数据，B 的测试才红，而 B 的代码一行没改。排查方向天然错：你会去查 B 的构造过程，问题其实在 A 的写入路径。\n\n**现场三：想用 `or` 修哨兵，把合法入参吞掉。** `bucket = bucket or []` 看着和 `is None` 版一模一样。实跑对比：传一个空列表 `mine = []` 进 `or` 版，返回的 `out is mine` 是 **`False`**，调用方的 `mine` 仍然是 `[]`（这次写入落进了一个被丢弃的新列表）；换成 `is None` 版，`out is mine` 是 `True`，`mine` 变成 `['x']`。差别只在判真假与判身份：`or` 会把 `''`、`0`、`()`、`False` 全部当「没传」。这个坑最恶劣的地方是**它只在「传了空值」时触发**——而空列表恰恰是最常见的初始值，传 `''` 或 `0` 的调用点更是彻底静默：`add_or('x', '')` 返回 `['x']`，你传的 `''` 连个异常都没有就没了。判 `is None` 只有一个字面量要写对。",
+      "code": "def handle_request(user, bucket=[]):\n    bucket.append(user)\n    return f'本次请求看到的历史用户: {bucket}'\nprint(handle_request('alice'))\n# 本次请求看到的历史用户: ['alice']\nprint(handle_request('bob'))\n# 本次请求看到的历史用户: ['alice', 'bob']   ← bob 看到了 alice\n\nclass Service:\n    cache = {}\n    def put(self, k, v):\n        self.cache[k] = v\n\na, b = Service(), Service()\na.put('token', 'alice-123')\nprint('b 看到了:', b.cache, '| 同一个 dict?', a.cache is b.cache)   # {...} True\nprint(\"'cache' 在实例字典里吗:\", 'cache' in a.__dict__)              # False\n\nclass Service2:\n    def __init__(self):\n        self.cache = {}\n\na2, b2 = Service2(), Service2()\na2.cache['token'] = 'alice-123'\nprint('修好后 b 看到:', b2.cache, '| 同一个 dict?', a2.cache is b2.cache)   # {} False\n\n# or 版 vs is None 版：传入空列表，谁被丢弃\ndef orver(item, bucket=None):\n    bucket = bucket or []\n    bucket.append(item)\n    return bucket\nmine = []\nout = orver('x', mine)\nprint('or 版 : out 是 mine?', out is mine, '| mine =', mine, '| out =', out)\n# False | mine = [] | out = ['x']   ← 写入落进了被丢弃的新列表\ndef isver(item, bucket=None):\n    if bucket is None:\n        bucket = []\n    bucket.append(item)\n    return bucket\nmine2 = []\nprint('is None 版 : out 是 mine?', isver('x', mine2) is mine2, '| mine =', mine2)   # True ['x']\n\nprint('or 版吞掉空串:', orver('x', ''))       # ['x'] —— 你传的 '' 无声消失\nprint('or 版吞掉 0  :', orver('x', 0))        # ['x']",
+      "codeLang": "python",
+      "tips": [
+        "写完全局可变的默认值/类属性后，做一次「连续两次调用、两个实例」的双跑测试——两行就够，能抓住这三类事故的全部。",
+        "修哨兵只写一个字面量：`if x is None`。看到 `or []`、`if not x:`、`x = x or {}` 就是同一个 bug 的变体。",
+        "类属性做缓存时，让缓存以实例为单位或者干脆换成 `functools.lru_cache` 装饰的方法——后者以 `self` 为 key 的一部分，天然不共享。"
+      ],
+      "pitfalls": [
+        "用 `bucket = bucket or []` 修可变默认值：传入 `[]`、`''`、`0` 时被静默替换成新容器，调用方的对象被丢弃，写入消失得无声无息。",
+        "在 `__init__` 里漏掉 `self.cache = {}` 却写了 `self.cache.update(...)`，运行时 `AttributeError` 反而算好消息；真正危险的是类体里那句 `cache = {}` 把错掩盖成「能跑」。",
+        "把 `lru_cache` 加在返回共享可变对象的普通函数上，等于用另一种形式重建了本文的坑：所有调用方拿到同一个对象。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,75 @@
+{
+  "kp_id": "D1.6.014.001",
+  "sections": [
+    {
+      "title": "for 展开成四行：取一次迭代器、反复要下一个、接住 StopIteration、退出",
+      "body": "`for` 不是语法糖，它是解释器里硬编码的四步流程，不查任何「像不像容器」的判断。展开形式是：先 `it = iter(obj)` 调一次 `__iter__`，然后反复 `next(it)`，每次 `next` 抛出 `StopIteration` 就跳出循环，其余异常原样上抛。关键在「**`iter(obj)` 只调一次**」——循环体从头到尾用同一个迭代器对象，这是「同一个对象第二轮变空」的根因。\n\n等价手写版实测：`it = iter(Counter(3))` 之后 `while True: try: acc.append(next(it)) except StopIteration: break`，得到 `[0, 1, 2]`；而 `[x * 10 for x in Counter(3)]` 得到 `[0, 10, 20]`，元素序列一一对应。这就把 for 从「语言特性」降成「一个 while 循环 + 一个异常类型」，之后所有诡异行为都能用这四行解释。\n\n第二个必须钉死的点：**for 不直接调 `__getitem__`**。只有对象既没有 `__iter__` 也没有 `__next__` 时，`iter()` 才退化成「从 0 开始连续取下标」的兜底迭代器。实测一个只实现 `__getitem__` 的 `Legacy` 类，遍历过程打印出 `取下标 0 / 1 / 2 / 3`——**取了四次下标才拿到三个元素**，第 4 次靠 `IndexError` 结束。`iter(Legacy([1]))` 的类型名是 `iterator`，而这个对象 `hasattr('__iter__')` 是 `False`：兜底是 `iter()` 帮你包了一层，不是 for 自己去摸下标。\n\n兜底只在「没有 `__iter__`」时生效，且终止条件**必须正好是 `IndexError`**。实测把 `__getitem__` 改成抛 `KeyError(0)`，异常直接冒到调用方（`KeyError(0)`），不会被当成「迭代结束」。优先级也很干脆：一个类同时实现 `__iter__` 和 `__getitem__` 时，实测遍历结果 `['来自 __iter__']`——`__getitem__` 一次都没被调。所以「for 靠下标遍历」这个印象只在最老的协议下成立，有 `__iter__` 就轮不到它。",
+      "code": "class CounterIter:\n    def __init__(self, n): self.n, self.i = n, 0\n    def __iter__(self): return self          # 迭代器的 __iter__ 返回自身\n    def __next__(self):\n        if self.i >= self.n:\n            raise StopIteration              # 唯一的正常结束方式\n        self.i += 1\n        return self.i - 1\n\nclass Counter:\n    def __init__(self, n): self.n = n\n    def __iter__(self): return CounterIter(self.n)   # 每次给一个新迭代器\n\nprint([x * 10 for x in Counter(3)])          # [0, 10, 20]\n\n# for 的等价手写版：iter 一次，next 到底，接住 StopIteration\nit = iter(Counter(3))\nacc = []\nwhile True:\n    try:\n        acc.append(next(it))\n    except StopIteration:\n        break\nprint(acc)                                   # [0, 1, 2]\n\n# 旧式协议：没有 __iter__ 时 iter() 退化成「从 0 取下标」\nclass Legacy:\n    def __init__(self, data): self.data = list(data)\n    def __getitem__(self, i):\n        print('  取下标', i)                    # 多取一次才知道结束\n        return self.data[i]\n\nprint(list(Legacy([10, 20, 30])))\n#   取下标 0\n#   取下标 1\n#   取下标 2\n#   取下标 3\n# [10, 20, 30]\nprint(type(iter(Legacy([1]))).__name__, hasattr(Legacy([1]), '__iter__'))   # iterator False\n\n# 终止条件必须是 IndexError，别的一律上抛\nclass Keyed:\n    def __getitem__(self, i): raise KeyError(i)\ntry:\n    list(Keyed())\nexcept KeyError as e:\n    print('KeyError 直接冒出 =', repr(e))        # KeyError 直接冒出 = KeyError(0)\n\n# 两个都有时 __iter__ 胜出\nclass Both:\n    def __iter__(self): return iter(['来自 __iter__'])\n    def __getitem__(self, i): return '来自 __getitem__'\nprint(list(Both()))                            # ['来自 __iter__']",
+      "codeLang": "python",
+      "tips": [
+        "看任何 for 都能在脑里拍平成四行：`it = iter(obj)` 一次、`next(it)` 反复、`except StopIteration: break`。排查时把 for 换成手写 while，差异立刻现形。",
+        "`__getitem__` 只是旧式兜底。想确认某个对象走哪条路，打印 `hasattr(obj, '__iter__')` 就知道，不用猜。"
+      ],
+      "pitfalls": [
+        "以为 for 靠下标遍历（Py2 时代残留印象），给新类只实现 `__getitem__`——能用，但每次多取一次下标，如果下标逻辑带副作用（计数、懒加载、写日志），副作用会多跑一遍。",
+        "旧式兜底里 `__getitem__` 抛的不是 `IndexError`（例如 `KeyError` 或自定义异常），被误判成「数据坏了」而不是「迭代结束」，整个 for 直接崩。"
+      ]
+    },
+    {
+      "title": "可迭代对象和迭代器是两个协议，判据只有一条：`iter(x) is x`",
+      "body": "把两件事压成一个词是这个知识点最贵的混淆。**可迭代对象**承诺「给我一个迭代器」（`__iter__`）；**迭代器**承诺「能往下走，走完抛 `StopIteration`」（`__next__`）。前者可以发出无数个迭代器，后者身上只有一个游标。\n\n实测三种形态。只实现 `__iter__` 的 `Bag([1, 2, 3])`：`iter(b) is b` 是 **False**，两次 `list(b)` 都是 `[1, 2, 3]`，但 `next(b)` 抛 `TypeError: 'Bag' object is not an iterator`——**可迭代，却不是迭代器，所以不能 `next()`**。生成器 `g = (x for x in range(3))` 和打开的文件 `f`：`iter(g) is g` 与 `iter(f) is f` 都是 **True**，`hasattr(g, '__next__')` 也是 True——**它们就是自己的迭代器**，游标在自己身上，所以天生只能走一遍。\n\n这条判据比背类型名可靠：`iter(x) is x` 为 True 是迭代器（一次性、会耗尽、能 `next()`）；False 是可迭代对象（可重复遍历、`next()` 报错）。内置容器同样不满足它：`iter(d) is d` 是 False，连 `dict.items()` 这种视图，`iter(d.items()) is d.items()` 也是 False。**「能放进 for」这句话对两者都成立，所以它完全区分不出你想知道的差别。**\n\n还有一条运行时强制的契约：`iter()` 会校验返回值类型。`__iter__` 返回 `[1, 2, 3]`（可迭代但非迭代器）时抛 `TypeError: iter() returned non-iterator of type 'list'`；返回 `None` 则抛同一句式、类型是 `NoneType`，且 `__iter__` 只被调了 **1 次**——不重试、不自动再包一层 `iter()`。所以「`__iter__` 必须返回迭代器」不是风格建议；新手写 `return self.items` 得到的报错，根因就在这条校验上。",
+      "code": "class Bag:\n    def __init__(self, items): self.items = list(items)\n    def __iter__(self): return iter(self.items)      # 每次都新建迭代器\n\nb = Bag([1, 2, 3])\nprint('iter(b) is b =', iter(b) is b)               # iter(b) is b = False\nprint('两次遍历 =', list(b), list(b))                # 两次遍历 = [1, 2, 3] [1, 2, 3]\ntry:\n    next(b)\nexcept TypeError as e:\n    print('next(Bag) ->', e)                       # 'Bag' object is not an iterator\n\ng = (x for x in range(3))\nprint('gen:', iter(g) is g, hasattr(g, '__next__'))   # gen: True True\n\nf = open('tools/merge_lessons.py', encoding='utf-8')\nprint('file:', iter(f) is f)                         # file: True\nf.close()\n\n# 内置容器的 iter 不是自身\nprint('list:', iter([1]) is [1], '| dict:', iter({'a': 1}) is {'a': 1})   # list: False | dict: False\n\n# __iter__ 返回的不是迭代器 -> 运行时被拒\nclass Broken:\n    def __iter__(self): return [1, 2, 3]           # 错：可迭代对象，不是迭代器\ntry:\n    iter(Broken())\nexcept TypeError as e:\n    print(e)                                       # iter() returned non-iterator of type 'list'\n\n# 返回 None 也一样，且不会重试\nclass Worse:\n    def __init__(self): self.calls = 0\n    def __iter__(self):\n        self.calls += 1\n        return None\nw = Worse()\ntry:\n    list(w)\nexcept TypeError as e:\n    print(e, '| __iter__ 被调', w.calls, '次')\n# iter() returned non-iterator of type 'NoneType' | __iter__ 被调 1 次",
+      "codeLang": "python",
+      "tips": [
+        "现场判据一行就够：`iter(x) is x`。True 是迭代器（一次性），False 是可迭代对象（可重复）。比记 `Iterator` 抽象基类省事。",
+        "自定义容器里写 `return iter(self.items)` 或 `return self._make_iter()`，**不要 `return self`**，除非你确实要它一次性。"
+      ],
+      "pitfalls": [
+        "`__iter__` 写成 `return self.items`——报 `iter() returned non-iterator of type 'list'`，人容易去怀疑 for 写法，实际是契约违约。",
+        "以为「能进 for 就能 next」：`Bag` 能遍历但不能 `next()`；反过来把迭代器当容器去取长度、二次遍历，两个方向都是同一个混淆。"
+      ]
+    },
+    {
+      "title": "StopIteration 的两条边界：生成器外是普通异常，生成器内被 PEP 479 换成 RuntimeError",
+      "body": "`StopIteration` 是**只在协议边界上才有特殊含义**的普通异常。边界之外它就是个异常：实测 `plain()` 里 `raise StopIteration('合法的普通函数')` 被正常抛出、正常捕获。但一旦它从**生成器帧里冒出来**，解释器分不清这是「生成器自然结束」还是「体内别处意外冒上来的同款异常」，于是 PEP 479 规定：一律换成 `RuntimeError: generator raised StopIteration`。\n\n实测两条触发路径，报错文本完全相同。一是显式 `raise StopIteration('提前结束')`。二是**在生成器里手动 `next()` 一个已耗尽的迭代器**——`yield next(inner)` 第二次执行时 `next` 抛出的 `StopIteration` 穿透生成器帧，同样变成 `RuntimeError`。**第二种才是在真实代码里会踩到的形状**，因为写的人根本没提 `StopIteration` 三个字，只是在一个生成器里顺手推进了另一个迭代器。这也是「生成器里一律用 `for` 消费子迭代器」不是风格偏好的原因：`for` 语句自己捕获并 break（实测 `list(x for x in Noisy())` 返回 `[]`、零异常），而手写 `next` 把收尾责任甩给了生成器帧。\n\n想提前结束生成器，正解是 `return`。实测 `yield 1` 之后直接 `return`，`list(...)` 得 `[1]`，干净结束、零异常。另有一个少人用的入口：`return 42` 的值会挂在 `StopIteration.value` 上，实测第一次耗尽时 `ex.value == 42`；但同一个生成器**再 `next` 一次**，抛出的 `StopIteration.value` 就是 `None` 了（实测第二、三次都是 `None`）。这个值只在「第一次宣告结束」时带着，重复取值就丢——这正是为什么 `value` 只该给协程/`yield from` 用，当普通返回值用是脆的。\n\n设计动机值得说清：PEP 479 之前，意外的 `StopIteration` 冒泡会被外层 `for` 当成「结束」，于是生成器内部一次意外耗尽会让外层循环**提前正常退出、不报任何错**——症状是「少处理了几条」，最难的排查类型。改成 `RuntimeError` 是主动把静默错误变成响亮失败。",
+      "code": "import sys\nsys.stdout.reconfigure(encoding='utf-8')\n\ndef bad():\n    yield 1\n    raise StopIteration('提前结束')      # 想「提前正常结束」，PEP 479 下变成错误\ntry:\n    list(bad())\nexcept RuntimeError as e:\n    print(e)                             # generator raised StopIteration\n\ndef outer():\n    inner = iter([1])\n    yield next(inner)\n    yield next(inner)                    # 第二次 next 抛 StopIteration，穿透生成器帧\ntry:\n    list(outer())\nexcept RuntimeError as e:\n    print(e)                             # generator raised StopIteration\n\ndef outer_ok():\n    for v in iter([1]):                  # for 自己吃掉 StopIteration\n        yield v\nprint(list(outer_ok()))                  # [1]\n\ndef good():\n    yield 1\n    return                               # 提前结束的正确写法\nprint(list(good()))                      # [1]\n\ndef plain():\n    raise StopIteration('合法的普通函数')  # 生成器外：普通异常，行为不变\ntry:\n    plain()\nexcept StopIteration as e:\n    print('普通函数:', e)                 # 普通函数: 合法的普通函数\n\ndef finale():\n    yield 1\n    return 42\ng = finale(); next(g)\nfor _ in range(3):\n    try:\n        next(g)\n    except StopIteration as e:\n        print('value =', e.value)\n# value = 42 / value = None / value = None",
+      "codeLang": "python",
+      "tips": [
+        "生成器体里绝不要写 `raise StopIteration`。提前结束用 `return`，跳出多层用 `return` + 上游判断，语义清楚且不触发 PEP 479。",
+        "生成器里消费另一个迭代器，一律用 `for`，不要手写 `next`——`for` 是唯一能就地吞掉 `StopIteration` 的语法结构。"
+      ],
+      "pitfalls": [
+        "把「提前结束」翻成 `raise StopIteration`，Py3.7 起稳定得到 `RuntimeError: generator raised StopIteration`，改法只有一个：换成 `return`。",
+        "把 `StopIteration.value` 当函数返回值用：它只在第一次宣告结束时带着值，再 `next` 一次就变 `None`，在循环里靠 `except` 取值会偶发拿到空。"
+      ]
+    },
+    {
+      "title": "容器协议是另一套账：`__contains__` 走的是快捷路径，`__len__` 直接决定真假",
+      "body": "迭代协议只管「能不能一轮一轮往下走」；容器协议管的是「长度、成员、真假、下标」。两者有交叉但不互相替代，混着用会产生「能遍历却 `bool` 恒真」这类静默错误。\n\n**`in` 的优先级明确是三级**：先找 `__contains__`，没有才退到 `__iter__` 逐个比，再没有才走旧式 `__getitem__`。实测一个同时定义三者的 `Cont`：`2 in c` 的副作用日志只有 `[('contains', 2)]`，`__iter__` 一次都没进；`9 in c` 虽然元素不在里面，日志仍是 `[('contains', 9)]`——**`__contains__` 返回 False 就结束，不会再去遍历兜底**。所以给容器加 `__contains__` 不只是优化：它是唯一能让「成员判断语义」和「遍历语义」不一致的入口（比如按 id 判等而不按 `==`）。\n\n**没有 `__contains__` 时，`in` 会真的消耗迭代器**。实测 `g = iter([1, 2, 3, 4])`，`2 in g` 返回 `True`，紧接着 `list(g)` 只剩 **`[3, 4]`**——前三个元素被判成员时吃掉了，且不报错。这是「一个判断顺手把流吃掉一半」的经典现场。\n\n**`__len__` 决定 `bool()`**。没有 `__len__` 也没有 `__bool__` 的对象恒为真——`Cont` 的 `__len__` 返回 0，`bool(Cont())` 就是 False。两条硬约束：`__len__` 返回负数会抛 `ValueError: __len__() should return >= 0`（实测），返回非整数抛 `TypeError`。所以自定义容器要做到「像个容器」，最小集合是 `__len__` + `__iter__`（`bool` 和多次遍历都有），要支持 `c[k]` 加 `__getitem__`，要避免误消耗加 `__contains__`；反过来，只实现 `__iter__` 的对象 `bool()` 恒真，`if not my_iterable:` 这类写法在空数据上会走错分支。",
+      "code": "log = []\nclass Cont:\n    def __contains__(self, x):\n        log.append(('contains', x)); return x == 2\n    def __iter__(self):\n        log.append(('iter', None)); return iter([1, 2, 3])\n    def __len__(self):\n        log.append(('len', None)); return 0\n\nc = Cont()\nprint(2 in c, log)            # True [('contains', 2)]                      —— 没走 __iter__\nlog.clear()\nprint(9 in c, log)            # False [('contains', 9)]                     —— 返回 False 就结束\n\n# 没有 __contains__ 时，in 会真的消耗迭代器\ng = iter([1, 2, 3, 4])\nprint(2 in g, list(g))        # True [3, 4]                                 —— 前三个被吃掉了\n\n# __len__ 决定 bool\nprint(bool(Cont()))           # False\nclass Empty:\n    def __len__(self): return 0\nprint(bool(Empty()))          # False\nclass Neg:\n    def __len__(self): return -1\ntry:\n    bool(Neg())\nexcept ValueError as e:\n    print(e)                  # __len__() should return >= 0\n\n# 只有 __len__ + __getitem__ 的「数据类」容器：in 走下标兜底，bool 正常\nclass Seq:\n    def __init__(self, d): self.d = list(d)\n    def __len__(self): return len(self.d)\n    def __getitem__(self, i): return self.d[i]\nprint(2 in Seq([1, 2, 3]), bool(Seq([1, 2, 3])), bool(Seq([])))   # True True False",
+      "codeLang": "python",
+      "tips": [
+        "`in` 的查找顺序是 `__contains__` → `__iter__` → `__getitem__`。要成员语义可定制或要省一次遍历，就实现 `__contains__`。",
+        "判断「自定义容器够不够像容器」看四件：`__len__`（bool + len）、`__iter__`（可遍历）、`__getitem__`（下标）、`__contains__`（成员不消耗遍历）。"
+      ],
+      "pitfalls": [
+        "对迭代器写 `x in it` 做预检：判断完迭代器已被推到命中位置之后，后续 `for` 静默少数据，日志里表现为「处理条数不对」。",
+        "自定义容器只实现 `__iter__`，于是空容器 `bool()` 仍为 True，`if not container:` 这条分支永远进不去，空数据一路走到下标访问才炸。"
+      ]
+    },
+    {
+      "title": "三个真实踩坑的现场复现：没有终点、PEP 479、`__iter__` 返回 self 不重置",
+      "body": "**坑一：手写 `__next__` 忘了 `raise StopIteration`，for 永不结束。** 一个 `__next__` 只做 `self.i += 1; return self.i` 的类，本身完全合法——它只是**无穷迭代器**，不是错误。危险的是消费端默认它有限：`list(...)` 会一直扩容到内存爆掉，界面上表现为「点了没反应但内存涨」。可复现但有界的验证方式是套 `itertools.islice(Endless(), 5)`，实测 `[1, 2, 3, 4, 5]`、内部计数推进到 5；`sum(islice(Endless(), 100))` 实测 `5050`。**判据：只要 `__next__` 里没有可达到的 `raise StopIteration` 分支，这个迭代器就必须当无穷流对待**，消费端一律加限长或用 `for` 里的 `break`。\n\n**坑二：在生成器里 `raise StopIteration` 想提前结束**——PEP 479 下变成 `RuntimeError`，上一节已经实测，这里只留下「症状 vs 修法」的对照：报错文本里的关键词是 `generator raised StopIteration`，一看到它就去搜生成器体里的 `raise StopIteration` 和裸 `next(`，两处改完即好。\n\n**坑三：`__iter__` 返回 `self` 却忘了重置状态，第二次 for 拿到空。** 实测 `Once([1, 2])`：第一次 `list(o)` 得到 `[1, 2]`，第二次得到 **`[]`**，全程零异常。这个 bug 在单次流程里完全看不出来，一进嵌套就更隐蔽——`[(a, b) for a in m for b in m]` 实测只得到 `[(1, 2)]`：外层拿 `1` 之后内层把同一个迭代器走完了，外层第二轮也就没了。修法是把「可迭代的容器」和「迭代器」拆成两个类：`__iter__` 里 `return iter(self.data)`，实测两次 `list` 都是 `[1, 2]`，嵌套变成 `[(1, 1), (1, 2), (2, 1), (2, 2)]`。**只在真正需要游标的那一层把 `__iter__` 写成 `return self`**（生成器、文件对象就是这么做的），其余一律返回新迭代器。",
+      "code": "import itertools\n\n# 坑一：__next__ 没有终止分支 = 无穷迭代器\nclass Endless:\n    def __init__(self): self.i = 0\n    def __iter__(self): return self\n    def __next__(self):\n        self.i += 1\n        return self.i            # 永远不抛 StopIteration\n\ne = Endless()\nprint(list(itertools.islice(e, 5)), '| i =', e.i)   # [1, 2, 3, 4, 5] | i = 5\nprint(sum(itertools.islice(Endless(), 100)))        # 5050   —— 别直接 list(Endless())\n\n# 坑三：__iter__ 返回 self 但不重置状态\nclass Once:\n    def __init__(self, items): self.data, self.i = list(items), 0\n    def __iter__(self): return self\n    def __next__(self):\n        if self.i >= len(self.data): raise StopIteration\n        self.i += 1\n        return self.data[self.i - 1]\n\no = Once([1, 2])\nprint(list(o), list(o))                        # [1, 2] []     —— 第二次空了\n\nm = Once([1, 2])\nprint([(a, b) for a in m for b in m])          # [(1, 2)]      —— 内层把流吃干\n\n# 修法：__iter__ 返回新迭代器，容器与迭代器分离\nclass Twice:\n    def __init__(self, items): self.data = list(items)\n    def __iter__(self): return iter(self.data)   # 每次一个全新迭代器\n\nt = Twice([1, 2])\nprint(list(t), list(t))                        # [1, 2] [1, 2]\nt2 = Twice([1, 2])\nprint([(a, b) for a in t2 for b in t2])        # [(1, 1), (1, 2), (2, 1), (2, 2)]",
+      "codeLang": "python",
+      "tips": [
+        "写完 `__next__` 先自问：哪一行 `raise StopIteration` 会被走到？写不出答案就按无穷流处理，消费端加 `islice` 或 `break`。",
+        "`__iter__` 里只有两种正确写法：`return self`（你确实是迭代器、只有一层游标）或 `return iter(某个容器)`（每次新建）。第三种写法必然出坑。"
+      ],
+      "pitfalls": [
+        "把无穷迭代器直接交给 `list()` / `dict()` / `sum()`，进程不报错、不抛异常，只是永远不返回，日志停在上一行，看起来像死锁。",
+        "类既当容器又当迭代器：单次遍历测试全过，一进嵌套循环或二次报表就少数据，且第二次拿到的是空列表而不是异常，排查方向会被引向数据源。"
+      ]
+    }
+  ]
+}
