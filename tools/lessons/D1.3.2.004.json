@@ -1,0 +1,89 @@
+{
+  "kp_id": "D1.3.2.004",
+  "sections": [
+    {
+      "title": "它买的不是「晚一点算」，是两件互不相干的事",
+      "body": "「惰性求值」常被一句话带过——延迟到用的时候才算。这句话没错但没用，因为它把一笔买一送一的交易压成了一个词。实际买到的是两件价值场景完全不同的东西。\n\n**第一件：不必把全体算完，就能开始消费。** 这条只对「整体不存在或不可能存在」的东西才有意义。`def naturals(): n = 0; while True: yield n; n += 1` 这个序列没有长度，你没法 `list()` 它，程序会一直跑到内存爆掉。但只要消费端愿意「取够就停」，它就完全可用：`itertools.islice(naturals(), 5)` 给出 `[0, 1, 2, 3, 4]`，`takewhile(lambda x: x < 5, count(0))` 给出同样结果。这不是优化，是让一类问题从「无解」变成「有解」——逐行读一个 8G 日志、轮询一个永不结束的事件流、处理一个边下边解的数据流，全是这个形状。\n\n**第二件：不必计算用不到的部分。** 这条跟无穷无关，它处理的是「有限但昂贵」。数据只有 `range(10)`、每项都要算 `heavy(x)`，而你只需要第一个：`g = (heavy(x) for x in range(10))` 之后 `next(g)` 返回 `1`，代价是 `heavy` 被调用 **1 次**（实测 `calls == [0]`）；换成列表推导，`heavy` 被调用 **10 次**（实测 `len(calls) == 10`）。差别就是「只为用过的那部分付费」。\n\n所以判断该看哪一条：**数据大到装不下 / 根本算不完** → 看第一件，此时惰性不可替代；**全量算完的代价远超你实际要用的那一小段** → 看第二件，此时惰性是可选的优化。**两条都不成立**（数据已经在内存里、每个元素都要用）→ 惰性只会增加一层间接，没有任何收益，这也是「顺手把什么都写成生成器」最常犯的错。",
+      "code": "import itertools\n\ndef naturals():\n    n = 0\n    while True:\n        yield n\n        n += 1\n\n# 好处一：不必算完就能消费——序列可以无穷\nprint(list(itertools.islice(naturals(), 5)))                          # [0, 1, 2, 3, 4]\nprint(list(itertools.takewhile(lambda x: x < 5, itertools.count(0))))  # [0, 1, 2, 3, 4]\nprint(list(itertools.islice((x * x for x in itertools.count() if x % 2), 5)))  # [1, 9, 25, 49, 81]\n\n# 好处二：不必算用不到的部分——只要能取第一个\ncalls = []\ndef heavy(x):\n    calls.append(x)\n    return x + 1\n\ng = (heavy(x) for x in range(10))\nprint('next =', next(g), '| heavy 调用记录 =', calls)   # next = 1 | heavy 调用记录 = [0]\n\ncalls.clear()\nlst = [heavy(x) for x in range(10)]\nprint('列表推导 len =', len(lst), '| heavy 调用次数 =', len(calls))  # 列表推导 len = 10 | heavy 调用次数 = 10",
+      "codeLang": "python",
+      "tips": [
+        "两条价值分别对应两个问题：「序列能不能装进内存」和「算一个元素值不值钱」。哪个成立就用哪条理由，都不成立就别用惰性。",
+        "无穷序列不是噱头：`itertools.count()` / `cycle()` / `repeat()` 都是无穷的，配 `islice` / `takewhile` 才能用，直接 `list()` 会挂死。"
+      ],
+      "pitfalls": [
+        "对生成器直接 `list()` 一个无穷序列——不报错，不抛异常，只是永远不返回，看起来像死锁。",
+        "数据本来就在内存里、每个元素都要用，却写成生成器省「那点内存」，结果是每个下游都得记得它只能用一次，复杂度纯亏。"
+      ]
+    },
+    {
+      "title": "Python 的实现：生成器函数、生成器表达式、itertools，以及被误认成列表的 map/filter/zip",
+      "body": "机制上有三件东西，必须分清谁是什么。\n\n**生成器函数**（函数体里出现 `yield`）是唯一能「写起来像普通函数、跑起来像迭代器」的东西。关键行为是**调用时一行函数体都不执行**：`g = work()` 之后实测 `ran == []`，第一次 `next(g)` 才推进到第一个 `yield`，`ran` 变成 `[0]`。而且每调用一次 `work()` 都返回一个**全新的**迭代器对象——这一点后面会救命。\n\n**生成器表达式** `(x * x for x in range(4))` 是匿名的生成器，`type(gen).__name__` 是 `'generator'`，与上面同源，只是没有名字、不能传参、要复用就得重写一遍。注意它和列表推导只差一对括号，行为却差一个契约——这是最常见的顺手写错。\n\n**`itertools`** 不是第四种东西，它是「给迭代器补上操作」的标准库：`islice`（切片）、`takewhile`/`dropwhile`（按条件停）、`chain`（串联）、`count`/`cycle`/`repeat`（造流）、`groupby`（分组）、`tee`（分流）。输入输出都是迭代器，所以能串成管道而不在中间物化。\n\n还要钉死一个 Py3 的既成事实：**`map`、`filter`、`zip` 返回的都是迭代器**，不是列表。实测三者 `iter(obj) is obj` 都是 `True`（说明对象本身就是迭代器，不是「可迭代的容器」），`hasattr(obj, '__len__')` 都是 `False`。「它返回列表」的印象完整来自 Python 2，而 Py3 改掉这一点已经十年以上——遗留的排查方向错误大多出在这里：以为拿到的是数据，其实拿到的是「计算说明书」。",
+      "code": "ran = []\ndef work():\n    for i in range(3):\n        ran.append(i)\n        yield i\n\ng = work()\nprint('创建后 ran =', ran)          # 创建后 ran = []      —— 一行函数体都没跑\nprint('next 得到', next(g))\nprint('推进后 ran =', ran)          # 推进后 ran = [0]     —— 停在第一个 yield\n\n# 生成器表达式：匿名、无参、一次性\ngen = (x * x for x in range(4))\nprint(type(gen).__name__, list(gen), list(gen))   # generator [0, 1, 4, 9] []\n\n# 对照：列表推导是容器\nlst = [x * x for x in range(4)]\nprint(type(lst).__name__, lst, lst)               # list [0, 1, 4, 9] [0, 1, 4, 9]\n\n# Py3 的 map / filter / zip 都是迭代器，已无 __len__\nfor name, obj in [('map', map(str, [1, 2])), ('filter', filter(bool, [1, 2])), ('zip', zip([1], [2]))]:\n    print(name, '| iter(o) is o =', iter(obj) is obj, '| has len =', hasattr(obj, '__len__'))\n    # map True False / filter True False / zip True False",
+      "codeLang": "python",
+      "tips": [
+        "看到 `(x for x in ...)` 就先问「谁消费它、几次」，看到 `[x for x in ...]` 才当作数据。两者只差一对括号，契约完全不同。",
+        "`iter(obj) is obj` 是判断「这东西是不是迭代器」最快的现场手法，比记类型名可靠。"
+      ],
+      "pitfalls": [
+        "把生成器表达式结果存进常量或配置里反复使用——它只能被消费一次，第二次用它的人拿到空。",
+        "把 Py2 时代「`map` 返回列表」的直觉带进 Py3，写 `len(map(...))` 或 `map(...)[0]`，两个都是 TypeError。"
+      ]
+    },
+    {
+      "title": "一次性语义：容器和迭代器是两种契约，混用不报错只丢数据",
+      "body": "容器和迭代器是两种**契约**，不是两种实现。容器承诺「可重复遍历 + 有长度 + 可下标」；迭代器只承诺「能往下走一次」。把两者混用不会报错，只会悄悄少数据。\n\n实测对照：`c = [1, 2, 3]` 连续两次 `sum(c)` 都得到 `6`；而 `g = nums()` 第一次 `list(g)` 得到 `[0, 1, 2, 3, 4]`，第二次得到 `[]`。**同一个对象，第二次什么都不给，也不抛异常**——这是整个知识点里代价最高的一条，因为它的症状是「数据量不对」，不是「出错了」；而「数据量不对」的排查方向天然指向数据源，不指向遍历方式。\n\n现场最常见的形状是「一个生成器两个消费者」，而且两个消费者藏在不同的函数里、看起来毫无关系：`users = load_users()` 之后，`report = {u['id']: u['name'] for u in users}` 拿到 **4 条**，紧接着 `rows = list(users)` 拿到 **0 条**（实测 `len(report) == 4`、`len(rows) == 0`）。两份输出都正常返回、都不报错，于是人去查「谁把 rows 清空了」——没人清空，是 A 把迭代器耗尽了。上游 `load_users()` 本身也有责任：它把「拿到数据」和「拿到一次遍历」混为一谈了。\n\n正解不是加锁也不是 `copy`，而是**改契约**：让 `load_users()` 保持生成器函数，让每个消费者**各自调用一次** `load_users()`。实测两次 `len(list(load_users()))` 都是 `4`——每次调用产生新的迭代器，互不影响。代价是重新算一遍；当计算昂贵到不能重来时，唯一的正解就是物化成列表，见最后一节。",
+      "code": "def nums():\n    for i in range(5):\n        yield i\n\ng = nums()\nprint('第一次:', list(g))     # 第一次: [0, 1, 2, 3, 4]\nprint('第二次:', list(g))     # 第二次: []\n\nc = [1, 2, 3]                 # 对照：容器的契约是可重复遍历\nprint('容器两次:', sum(c), sum(c))   # 容器两次: 6 6\n\n# 踩坑一：同一个生成器被两个消费者遍历\ndef load_users():\n    for uid in range(1, 5):\n        yield {'id': uid, 'name': f'u{uid}'}\n\nusers = load_users()\nreport = {u['id']: u['name'] for u in users}   # 消费者 A 拿走全部\nrows = list(users)                              # 消费者 B\nprint('A 拿到', len(report), '条 | B 拿到', len(rows), '条')   # A 拿到 4 条 | B 拿到 0 条\n\n# 正解：生成器函数每次调用给一个新迭代器\nprint('各调一次:', len(list(load_users())), len(list(load_users())))  # 各调一次: 4 4",
+      "codeLang": "python",
+      "tips": [
+        "要多次遍历就把「生产」写成生成器函数（`yield`），让每个消费者各自调用；不要在调用点之间传递同一个生成器对象。",
+        "排查「数据凭空少了」时，先确认它是不是某个生成器/`map`/`filter` 的返回值，再找谁先前消费过——`sum`、`any`、`list`、`for`、`dict` 推导全都算消费。"
+      ],
+      "pitfalls": [
+        "把生成器传进两个函数各遍历一遍，第二份拿到空，全程零异常——日志里表现为「处理了 0 条」，看起来像筛选条件把数据过滤没了。",
+        "给生成器套 `len()` 或 `[0]` 期望当列表用，报的却是 TypeError，于是误判为「Python 不支持这种写法」而不是「它是迭代器」。"
+      ]
+    },
+    {
+      "title": "代价一：错误被推迟到消费点，而解释原因的栈帧已经不在了",
+      "body": "惰性的第一笔账记在排查成本上，而且这笔账在开发期几乎不可见。\n\n抛异常的时刻被推迟到消费点，可**产生这个异常的那份上下文已经不在栈上了**。实测三段结构：`make(rows)` 负责装配生成器，`main()` 负责消费。异常发生时 traceback 里 `'in gen_bad'` 是 `True`、`'in main'` 是 `True`，而 **`'in make'` 是 `False`**——装配点那一帧早在 `make` 返回时就消失了。也就是：你能看到「在 `gen_bad` 里炸了」，也能看到「在 `main` 里遍历时炸的」，但看不到「这一路参数是从哪儿配出来的」。换成立即求值的 `[100 // r for r in [5, 2, 0]]`，装配和执行在同一帧里，栈是完整的、没有缺口。\n\n这就是惰性真正的代价：**它不是让错误更晚发生，而是让「原因」和「被观察到的位置」之间的链路断了一节。** 断掉的那一节恰恰是最有信息量的一节——用哪个参数调的、当时走进了哪个分支、上游是谁拼出这条流的。\n\n第二个后果是调试器。生成器体的代码在调用时不运行，断点打在生成器体里只能在被推进时命中，而「为什么会走到这一支」的调用栈已经随着挂起/恢复而变形。用 `print` 追也好、单步也好，看到的都是**消费现场**，不是**生产现场**。\n\n判据很实际：**涉及 I/O、解析、外部输入这类会失败的逻辑，如果失败原因是「输入配错了」，就该在装配处用断言或参数校验把链路接回去**；把全部校验留给消费点，等于主动放弃了这段链路上最有用的一半信息。",
+      "code": "import traceback\n\ndef gen_bad(rows):\n    for r in rows:\n        yield 100 // r          # r=0 时崩\n\ndef make(rows):\n    return gen_bad(rows)        # 装配点：异常发生时这一帧早已不在栈上\n\ndef main():\n    g = make([5, 2, 0])\n    return list(g)              # 消费点\n\ntry:\n    main()\nexcept ZeroDivisionError:\n    tb = traceback.format_exc()\n    print('make  帧在栈上:', 'in make' in tb)      # make  帧在栈上: False\n    print('gen_bad 帧在栈上:', 'in gen_bad' in tb)  # gen_bad 帧在栈上: True\n    print('main  帧在栈上:', 'in main' in tb)      # main  帧在栈上: True\n    print(tb.strip().splitlines()[-3:])\n    # ['  File \"<stdin>\", line N, in main',\n    #  '  File \"<stdin>\", line N, in gen_bad',\n    #  'ZeroDivisionError: integer division or modulo by zero']\n\n# 立即求值版：装配与执行同一帧，栈没有缺口\ndef main2():\n    return [100 // r for r in [5, 2, 0]]\n\ntry:\n    main2()\nexcept ZeroDivisionError:\n    print('立即版帧数:', sum(1 for l in traceback.format_exc().splitlines() if l.strip().startswith('File')))  # 立即版帧数: 2",
+      "codeLang": "python",
+      "tips": [
+        "生成器体里会失败的逻辑，把「输入合法性」校验挪到创建处（`make` 里断言），traceback 才有机会提到是谁配错了参数。",
+        "排查「莫名在 for 循环处报错」时，不要顺着消费点往下猜——回看这个迭代器是哪一行造出来的，那一行通常才是问题所在。"
+      ],
+      "pitfalls": [
+        "看到 traceback 里有 `in <genexpr>` / `in gen_bad` 就以为是生成器写错了，改了半天，真正的错误是上游传进来的数据里混了一个 0。",
+        "在生成器体里捕获异常再重新抛，以为能加信息，实际把唯一的原始栈也弄丢了。"
+      ]
+    },
+    {
+      "title": "代价二：挂起的帧持有引用，而跨函数传递时谁都可能先消费",
+      "body": "生成器挂起时，它的整个栈帧（含所有局部变量）都活着，因为恢复执行时需要它们。这不只是「占一点内存」，而是**引用的生命周期被拉长到了消费结束**。\n\n实测：生成器体里有个 5 MB 的 `bytearray`，`next(gh)` 推进到第一个 `yield` 后停下，`tracemalloc` 报当前追踪内存 **5000249 B**——那 5 MB 完整挂在挂起的帧上。`gh.close()` 之后降到不足 1 KB（5 MB 已释放），`gh.gi_frame` 变成 `None`；自然耗尽后 `gi_frame` 同样是 `None`。也就是：**只要迭代器没走完也没被 `close()`，它占的就不是「一个对象」的内存，而是「整条调用链上所有局部变量」的内存。**\n\n后果在两种场景很具体：一是把生成器存进长生命周期的对象（缓存、类属性、模块级变量）却只消费一部分，那块内存一直不放；二是 `return` 一个生成器给上层、上层只取了前几个就丢弃引用——能否及时释放全靠 GC，而有循环引用或长生命周期引用时它不及时。\n\n另一半风险是「跨函数传递时谁都可能先消费」。一个生成器当参数往下传三层，每层都觉得自己只是「顺手看一眼」：\n\n- `print(f'共 {sum(items)} 条')` —— 日志里加一行统计，`sum` 把整条流吃干\n- `if any(x.invalid for x in items)` —— 校验顺手遍历一遍\n- `for item in items:` —— 真正的业务逻辑，拿到空循环，一声不响\n\n实测：`qq2 = q()` 之后 `sum(qq2)` 得到 `60`，紧接着 `list(qq2)` 得到 `[]`。顺带纠正一个常见误解——`len(generator)` 抛 `TypeError: object of type 'generator' has no len()`，但这是**干净的失败、不消耗迭代器**，之后 `list(qq)` 仍然给出完整数据。真正危险的是 `sum` / `any` / `list` / `for`，它们都算消费。所以「日志里顺手看一眼长度」这条老规矩在生成器上失效了：`len` 是被拦下的，`sum` 不会被拦。",
+      "code": "import tracemalloc\n\ndef holder():\n    blob = bytearray(5_000_000)     # 5 MB\n    yield 1\n    yield 2\n\ntracemalloc.start()\ngh = holder()\nnext(gh)                            # 推进到第一个 yield，函数体挂起\nalive, _ = tracemalloc.get_traced_memory()\nprint('挂起时', alive, 'B')          # 挂起时 5000249 B\ngh.close()\nfreed, _ = tracemalloc.get_traced_memory()\nprint('close 后', freed, 'B | gi_frame =', gh.gi_frame)   # close 后不足 1 KB（5 MB 已释放）| gi_frame = None\ntracemalloc.stop()\n\ndef q():\n    for i in range(4):\n        yield i * 10\n\n# len 是干净的失败，不消耗\nqq = q()\ntry:\n    len(qq)\nexcept TypeError as e:\n    print('len(generator):', e)      # object of type 'generator' has no len()\nprint('len 失败后仍完整:', list(qq))  # [0, 10, 20, 30]\n\n# sum 才是真消费\nqq2 = q()\nprint('日志里的 sum:', sum(qq2))      # 日志里的 sum: 60\nprint('之后的业务循环:', list(qq2))    # 之后的业务循环: []",
+      "codeLang": "python",
+      "tips": [
+        "长生命周期的容器里不要存未消费完的生成器；确实要存就先 `list()` 物化，或用完显式 `close()`。",
+        "「顺手看一眼」的三种写法里 `len` 会报错（安全），`sum` / `any` / `list` 会消耗（危险）。给生成器加日志要打印元素本身，不要打印聚合值。"
+      ],
+      "pitfalls": [
+        "在中间层加一行 `print(f'共 {sum(items)} 条')` 做观测，业务循环从此每次都是空——改动只有一行，症状却在别处。",
+        "生成器里遍历一个大文件对象，把生成器挂进缓存，文件句柄和缓存的整个 chunk 都不会释放，表现为「跑久了内存一直涨」。"
+      ]
+    },
+    {
+      "title": "什么时候必须放弃惰性：四条判据，物化要写在明处",
+      "body": "不是「性能不够才放弃惰性」，而是**有四种需求在迭代器契约下根本无解**，遇到就得明确物化。\n\n实测三条必然失败：`len(rows())` 抛 `TypeError: object of type 'generator' has no len()`；`rows()[3]` 抛 `TypeError: 'generator' object is not subscriptable`；多次遍历第二次得到 `[]`。排序稍特殊——`sorted(g, key=...)` **能跑**，因为它内部必须把全部元素读进列表才能排；跑完之后 `list(g)` 是 `[]`，说明这次调用已经把流吃干了。所以「排完继续惰性」是幻觉，`sorted` 是消费点，不是管道节点。\n\n四条判据，任一成立就 `list(...)`：\n\n1. **要 `len()`、要下标、要切片**——迭代器没有这些协议。\n2. **要遍历两次以上**——第二次必然是空。\n3. **要排序或反序**——`sorted` 已经物化了，别装作没发生。\n4. **要把同一个东西交给两个不知道彼此存在的消费者**。\n\n**关键是把物化写在明处**：`rows = list(load_rows())` 一行，读代码的人立刻知道这里买下了全部内存，也知道从这里开始随便遍历。相比之下「惰性地往下传、让下游自己 `list`」是把决策成本转嫁给每个调用点，而它们谁也不知道自己会是第几个消费者。\n\n`itertools.tee` 看起来能救第 2、4 条，代价却是真金白银：1000 条记录，两支均衡消费完实测约 **23 KB**（比直接物化的 216632 B 省近 10 倍），单边消费完 **202656 B**，直接物化 **216632 B**——**单边消费时 tee 和物化几乎一样贵**，因为它必须缓存已读元素供落后那一支使用。所以 tee 只适合「两支消费进度接近」的场景；进度差距大时它不比 `list` 便宜，却多了两倍复杂度。",
+      "code": "import itertools, tracemalloc\n\ndef rows():\n    for i in range(1000):\n        yield {'id': i, 'score': i % 97}\n\ntry:\n    len(rows())\nexcept TypeError as e:\n    print('len ->', e)              # len -> object of type 'generator' has no len()\n\ntry:\n    rows()[3]\nexcept TypeError as e:\n    print('下标 ->', e)             # 下标 -> 'generator' object is not subscriptable\n\ng = rows()\nordered = sorted(g, key=lambda r: r['score'])   # 排序 = 内部必须物化\nprint('排完', len(ordered), '条，再看原迭代器:', list(g))   # 排完 1000 条，再看原迭代器: []\n\n# tee 想救多次遍历，代价按两支消费进度的差距走\ntracemalloc.start(); a, b = itertools.tee(rows(), 2); list(a); list(b)\nboth, _ = tracemalloc.get_traced_memory(); tracemalloc.stop()\n\ntracemalloc.start(); a, b = itertools.tee(rows(), 2); list(a)\none, _ = tracemalloc.get_traced_memory(); tracemalloc.stop()\n\ntracemalloc.start(); mat = list(rows())\nmatmem, _ = tracemalloc.get_traced_memory(); tracemalloc.stop()\n\nprint('tee 均衡', both, 'B | tee 单边', one, 'B | 直接物化', matmem, 'B')\n# tee 均衡 ≈23 KB | tee 单边 202656 B | 直接物化 216632 B\n\n# 要多次遍历且算得贵：一行写在明处，最诚实\nrows_list = list(rows())\nprint(len(rows_list), len(rows_list))   # 1000 1000",
+      "codeLang": "python",
+      "tips": [
+        "四条判据（要 len/下标、要遍历两次、要排序、要交给多个消费者）任一成立就 `list()`，别为了「保持惰性」硬撑。",
+        "`sorted()` 是消费点不是管道节点：它内部物化，跑完原迭代器就空了。想要「排完还能再遍历」就必须先自己物化。"
+      ],
+      "pitfalls": [
+        "用 `itertools.tee` 拆两支却只消费一支，以为省了内存，实测 202656 B 和直接物化 216632 B 几乎持平，白换了复杂度。",
+        "函数文档写「返回可迭代对象」，下游当容器用（两次遍历 + 取长度），报错或拿到空都发生在下游，责任归属也因此扯不清——能多次用的就 `list`，只给一次的就在名字和文档里写清「流，一次」。"
+      ]
+    }
+  ]
+}
