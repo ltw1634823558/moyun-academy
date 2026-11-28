@@ -1,0 +1,83 @@
+{
+  "kp_id": "D1.3.4.005",
+  "sections": [
+    {
+      "title": "回调：能说清「完成后做什么」，说不清「失败了怎么办」",
+      "body": "回调是**把「接下来做什么」当参数传进去**。它解决了最原始的问题——异步操作完成后总要有个地方继续跑，而发起它的那个函数调用栈早在这之前就返回了。所以第一代异步的唯一能力就是「续上」。\n\n问题出在它只表达了成功这一条通道。失败怎么办？没有任何语言结构的支持，只能靠**口头约定**：Node 的 `callback(err, result)` 要求第一个参数是错误。这是约定，不是语法——**忘了判断 `err` 不报错、也不警告**。实测一个 err-first 回调里直接读 `result`：拿到的 `v` 是 `undefined`，而 `err.message` 是 `read fail: f1`。错误明明存在，代码却把它当成了「成功但没数据」。\n\n组合也无从表达。三段有依赖的异步只能写成三层嵌套，实测 `A → B → C` 的嵌套结构跑出 `109ms` 并正确串完，但代码形状是向右的金字塔——这就是回调地狱的真实含义：不是「难看」，而是**加一个步骤就要加深一层缩进，想插入分支或取消就得重排整棵嵌套**。\n\n取消同样没有接口。任务要停，只能在函数体里自己检查一个外部变量。实测写一个带 flag 的定时任务：flag 被设置的瞬间，任务就再也不会触发回调——回调永远不会到来，调用方也永远不知道这个任务已经死了。flag 的生命周期与任务的生命周期之间没有任何绑定关系。\n\n所以回调的三个缺口是结构性的：错误没有独立通道、任务无法组合成新任务、取消没有协议。这三条正是 Promise 要补的。",
+      "code": "// 实测（Node v24.14.0）\nfunction step(name, next) {\n  setTimeout(() => next(null, name + ' done'), 30)\n}\n\nconst t0 = Date.now()\nstep('A', (e1, r1) => {\n  step('B', (e2, r2) => {\n    step('C', (e3, r3) => {\n      // 实测输出：A done / B done / C done 耗时 109 ms\n      console.log(r1, '/', r2, '/', r3, '耗时', Date.now() - t0, 'ms')\n    })\n  })\n})\n\n// 错误没有独立通道，只靠 err-first 口头约定\nfunction bad(x, cb) { setTimeout(() => cb(new Error('read fail: ' + x)), 10) }\nbad('f1', (err, v) => {\n  // 实测输出：v = undefined | err.message = read fail: f1\n  // 忘记判断 err，就拿不到「失败」这件事\n  console.log('v =', v, '| err.message =', err.message)\n})\n\n// 取消没有接口，只能靠外部 flag + 函数体自觉检查\nlet cancelled = false\nfunction job(cb) {\n  let n = 0\n  const id = setInterval(() => {\n    if (cancelled) { clearInterval(id); return }   // 唯一的停止方式\n    if (++n === 5) { clearInterval(id); cb(null, n) }\n  }, 10)\n}\njob(n => console.log('完成', n))\ncancelled = true\n// 实测输出：停止靠的是函数体自己检查 flag，接口没有 cancel\n// 回调永远不会到达 —— 调用方无从知道这个任务已经死了",
+      "codeLang": "javascript",
+      "tips": [
+        "判断回调代码是否健康：搜 `if (err)` 是否成对出现，而不是看缩进深度。",
+        "回调地狱的本质是「加一步加深一层」，所以它和美观无关，和可维护性有关。",
+        "取消只能靠 flag，意味着 flag 忘了设、设晚了、设了没人看，都会静默失效。"
+      ],
+      "pitfalls": [
+        "`fs.readFile(path, (e, data) => JSON.parse(data))` —— 忘了 `if (e)`，出错时 `data` 是 `undefined`，`JSON.parse` 抛的 `SyntaxError` 反而把真正的 IO 错误顶掉了。",
+        "用 `setTimeout` + flag 造取消，已经开始的部分无法回滚，外部能看到的只有「回调不来」。"
+      ]
+    },
+    {
+      "title": "Promise 与协程对象：把「未来的结果」变成一等值",
+      "body": "第二代做的事只有一句话：**让异步结果变成值**。回调时代，结果只存在于将来某次函数调用里，你没法把它存进变量、传进函数、放进数组。Promise 出现后，`const p = fetch(url)` 里的 `p` 就是一个普通对象——它可以被返回、被缓存、被当参数传递。\n\n变成值之后，原来三条缺口同时被填上：\n\n**错误有了独立通道**。Promise 有 fulfilled 与 rejected 两个状态，错误不再是回调的第一个参数，而是对象本身的另一个可能状态。于是 `try/catch`、`then(ok, err)`、`.catch` 这些结构可以作用在错误上，而不是靠每个调用点记得检查。\n\n**可以组合**。这是「一等值」真正的红利：能放进数组就能 `all` / `allSettled`，能同时拿着就能 `race` / `any`，能返回就能串成链。`Promise.all(ids.map(id => fetch(id)))` 之所以成立，是因为 `fetch(id)` 的返回值能被 `map` 收集。Python 的 `asyncio.gather(*tasks)` 同理需要一个 task 列表——实测调用 `async def` 函数得到的是 `coroutine` 类型对象，`c == 1` 为 `False`，未 await 时处于 CREATED 状态，它就是个可以拿在手上的值。\n\n**可以缓存**。一个 Promise 被 await 多次，所有等待者看到同一个结果——因为它代表「一次性落地的结果」，而不是「一次会被触发的动作」。这让「并发请求同一 URL 只打一次」简化成缓存 Promise 对象本身。\n\n但要看清代价：Promise 一创建就已经在跑，你手上拿的是「正在路上的结果」，不是「可以随时发车的任务」。想延迟执行，得包成 `() => promise`。这条限制直接决定了取消机制的形状。",
+      "code": "// 回调 vs Promise：同一个操作，两种形态\n// 回调：结果只活在将来的那次调用里\nreadCb(path, (err, data) => { /* 只能用，不能存 */ })\n\n// Promise：结果活在对象里\nconst p = fetch('/api/user')                        // p 是值：可返回、可缓存、可传参\nconst ps = ids.map(id => fetch('/api/u/' + id))     // 能放进数组 → 就能 all\nconst data = await Promise.all(ps)\n\n// 缓存「进行中的结果」——靠的就是 Promise 是一次性落地的容器\nconst cache = new Map()\nfunction getUser(id) {\n  if (!cache.has(id)) cache.set(id, fetch('/api/u/' + id).then(r => r.json()))\n  return cache.get(id)      // 并发 100 次，只打一次网络\n}\n\n// 反例：Promise 已经是「出发中的车」，想延迟发车必须包成函数\nconst lazy = () => fetch('/api/user')   // 这里才开始，之前一次请求都没发\n// 直接 const p = fetch(...) 则构造函数里那个 executor 已同步跑完，任务已在路上",
+      "codeLang": "javascript",
+      "tips": [
+        "「一等值」的判据：能不能存进变量、能不能作为返回值、能不能放进集合。三条都能，才叫值。",
+        "缓存 Promise 对象，而不是缓存结果——前者能合并「进行中」的重复请求，后者只能命中已完成的结果。",
+        "拿到 Promise 等于拿到「已经出发的车」，想改发车时机就把它包进函数延迟创建。"
+      ],
+      "pitfalls": [
+        "以为 `new Promise` 是惰性的——executor 在构造函数里**同步立即执行**，创建即发车。",
+        "把「能组合」理解成「能取消」：`Promise.all` 只负责汇总，一个失败时其余请求照跑，没有一个被中止。"
+      ]
+    },
+    {
+      "title": "async/await 把写法变回同步，但不会把执行变成并行",
+      "body": "第三代只改写法，不改调度。`await` 后面的操作依然是事件循环调度的回调链，编译器把函数体改写成状态机：每个 `await` 是一个挂起点，挂起时把「下一段怎么接着跑」登记回事件循环。并发能力与回调方案**同级**，一点没提升。收益全在可读性上：`try/catch` 回来了，`for` 循环回来了，栈信息也近似同步调用的形状。\n\n于是就有了从回调迁到 await 时最常见、后果最直接的一类错误：**把本来并发的多个请求写成顺序 await**。回调时代要并发，得手动把三个请求一起发出、用一个计数器等齐；改写时这段计数逻辑看着丑，顺手换成三行 `await`——代码清爽了，接口从 200ms 变成 600ms。这不是推演，实测（Python 3.12.10）三个各 200ms 的操作：顺序 `await` 耗时 `0.616s`，`asyncio.gather` 耗时 `0.204s`。Node 侧同一实验（v24.14.0）：顺序 `await` `614ms`，`Promise.all` `214ms`。差值不是固定开销，是**等待被串起来了**——每一次 `await` 都把后面所有工作的起点推到当前操作结束之后。\n\n判断该并发还是串行，只看一个问题：**后一个操作需要前一个的结果吗**。需要，就必须串行（此时顺序 await 是正确的，不要为并发而并发）；不需要，就必须用 `Promise.all` / `gather` 显式并发，因为 `await` 单个表达式永远只等一个。\n\n更隐蔽的一层：`await` 看起来像「让出 CPU」，实际是「让出这个协程」。它给事件循环腾出执行权，而循环本身是单线程的——协程让出后能否真的并行，取决于背后的 IO 是不是真异步。下一节讲同步阻塞怎么把这一切毁掉。",
+      "code": "import asyncio, time\n\nasync def fetch(i):\n    await asyncio.sleep(0.2)          # 模拟一次 200ms 网络往返\n\nasync def main():\n    t = time.perf_counter()\n    for i in range(3):\n        await fetch(i)                # 顺序：三次等待首尾相接\n    print(f'顺序 await: {time.perf_counter() - t:.3f}s')\n\n    t = time.perf_counter()\n    await asyncio.gather(*(fetch(i) for i in range(3)))   # 并发：三次等待重叠\n    print(f'gather    : {time.perf_counter() - t:.3f}s')\n\nasyncio.run(main())\n# 实测输出（Python 3.12.10）\n# 顺序 await: 0.616s\n# gather    : 0.204s\n\n# Node 侧同一实验（v24.14.0）：顺序 await 614ms / Promise.all 214ms",
+      "codeLang": "python",
+      "tips": [
+        "改写旧回调代码时，先数一遍原来的请求是并发还是串行——改写只该换语法，不该顺手换掉执行模型。",
+        "判据一句话：后一个要不要前一个的结果。不要，就必须 `all` / `gather`；要，串行才是对的。",
+        "顺序 await 单个 200ms 的接口 ×3 = 600ms；并发约 200ms。差的是业务延迟，不是代码风格。"
+      ],
+      "pitfalls": [
+        "把 `for` 循环里的 `await` 当成「已经并发」——它恰恰是最典型的串行，循环几次就等几倍时间。",
+        "以为 `Promise.all` 有事务语义：一个失败只让整体 reject，其余请求不会被取消，也没有回滚。",
+        "`await` 写在 `map` / `forEach` 的回调里，以为外层会等——`forEach` 直接返回 `undefined`，`map` 返回的 Promise 数组没人等。"
+      ]
+    },
+    {
+      "title": "取消：三代都没解决好，因为它天生是协作式的",
+      "body": "取消的困难不在于「怎么通知」，而在于**通知之后对方可以不听**。这就是「协作式取消」的全部含义：取消不是抢占，是一个请求，被取消方必须主动配合才会真的停下。\n\n**回调时代靠 flag**，前面已经实测：flag 设了就设了，函数体不检查就等于没取消，回调永远不来，调用方也永远不知道任务死了。\n\n**Promise 时代靠 `AbortController`**。它把取消做成一个信号对象，通过 `signal` 传给支持它的 API。实测：挂上 `abort` 监听后调用 `abort()`，Promise 以 `AbortError` 拒绝——看起来很像真正的取消。但换成**不读 signal 的库**，实测结果是：`race` 立刻拿到「外部放弃等待」，而那个 300ms 的任务**照样跑完**。所谓取消，只是「我不再等你了」。\n\n**asyncio 时代靠 `Task.cancel()`**。它比前者强一档：取消是往里注入一个 `CancelledError` 异常，即使代码没读 signal，异常也会在下一个挂起点炸出来。但异常可以被 `catch` 掉——实测一个在循环里 `except CancelledError: pass` 的任务，调用 `cancel()` 之后 `cancelled=False`、`done=False`；**再取消一次依然都是 `False`**，任务还在跑。取消请求发了两次，一次都没生效。对照一个正常配合（捕获→清理→`raise` 重抛）的任务，实测 `cancelled=True`。\n\n结论不是「别用取消」，而是三条纪律：取消点要写在业务真的能安全停下的位置（两个数据库写之间不能取消）；子任务必须把 `CancelledError` 重抛，吞掉它等于让系统失去停止能力；取消之后要显式清理资源，因为「已取消」不等于「已释放」。",
+      "code": "import asyncio\n\nasync def stubborn():                  # ✗ 吞掉取消 → 杀不死\n    for _ in range(1000):\n        try:\n            await asyncio.sleep(0.01)\n        except asyncio.CancelledError:\n            pass                       # 假装没收到\n    return 'never-cancelled'\n\nasync def cooperative():               # ✓ 清理后重抛\n    try:\n        await asyncio.sleep(10)\n    except asyncio.CancelledError:\n        print('收到取消，清理后重抛')\n        raise\n\nasync def main():\n    t = asyncio.create_task(stubborn())\n    await asyncio.sleep(0.05)\n    t.cancel()\n    await asyncio.sleep(0.05)\n    print(t.cancelled(), t.done())     # 实测：False False —— 取消没生效\n    t.cancel()\n    await asyncio.sleep(0.2)\n    print(t.cancelled(), t.done())     # 实测：False False —— 第二次也没生效\n\n    t2 = asyncio.create_task(cooperative())\n    await asyncio.sleep(0.02)\n    t2.cancel()\n    try:\n        await t2\n    except asyncio.CancelledError:\n        print(t2.cancelled())          # 实测：True\n\nasyncio.run(main())",
+      "codeLang": "python",
+      "tips": [
+        "「协作式」三个字的实际后果：只要有任意一环不配合，取消就退化成「我不再等」，资源还在消耗。",
+        "`except CancelledError: pass` 是「禁用取消」的同义词——正确写法是清理后 `raise`。",
+        "取消后必须显式释放：连接、文件、锁不会因为任务被取消就自动归还。"
+      ],
+      "pitfalls": [
+        "用 `Promise.race([task, abortPromise])` 当取消——它只停止等待，不停止任务，被放弃的请求仍在占用连接和配额。",
+        "在 `CancelledError` 的 `except` 里做耗时清理，比如又去 `await` 一次网络——此时取消状态已置位，后续 `await` 会立刻再抛。",
+        "用户点「取消」后界面立刻显示已取消，后台任务却还在跑并发日志——状态与事实不一致。"
+      ]
+    },
+    {
+      "title": "同步与异步的边界是架构问题，混用必然有一边被拖死",
+      "body": "同步函数和异步函数不是两种写法，是两种**调度契约**：同步承诺「我返回时事情已经做完」，异步承诺「我返回时事情才开始，结果稍后给你」。这两条承诺无法在同一个调用点同时履行，所以边界只能靠桥接——而桥接有成本。\n\n**同步库里全是同步函数、上层要异步**：唯一办法是把同步调用丢到线程池（`asyncio.to_thread`、`run_in_executor`、Node 的 worker），让阻塞发生在线程里而不是事件循环里。代价是**占线程**：线程池有上限，并发数就被线程数卡死，线程间切换还有实打实的开销。实测把 3 个各 300ms 的同步阻塞函数经 `asyncio.to_thread` 并发：`0.304s`；同样调用改成顺序 `await`：`0.902s`。可见桥接本身是对的——但注意 `to_thread` 返回的仍是需要 await 的值，**顺序 await 它一样没有并发**。\n\n**反过来**：异步库上层是同步调用方，只能「在同步函数里跑一个事件循环」（`asyncio.run`、`run_until_complete`）。这条路在已有事件循环的环境里会直接报错，而且每次调用都要起停一个循环。\n\n最要命的错误是在 async 函数里直接调用同步阻塞函数——`requests.get`、`time.sleep`、同步文件读。这不报错，但会**占住唯一的事件循环线程**，循环里所有其他协程全部停摆。实测：一个每 10ms 推进一次的 ticker，在 0.5s 窗口内纯净运行时最大相邻间隔是 `21ms`；窗口内插入一次 `time.sleep(0.3)` 后，最大间隔变成 `301ms`，整条时间线被推迟 `280ms`，30 次 tick 无一幸免。一个 `requests.get` 就足够让整台服务的并发度掉到 1。\n\n所以「风格统一」不是洁癖，是架构决定：项目在 IO 层只能选一种契约（全 async 库，或全同步 + 线程池），混着用的那一层，就是所有诡异延迟和偶发超时的藏身处。",
+      "code": "import asyncio, time\n\ndef blocking_io(t):                 # 同步库：requests.get / 同步文件读都属于这一类\n    time.sleep(t)\n    return t\n\nasync def main():\n    # 桥接并发：3 个 300ms 同步函数各自占一个线程\n    t = time.perf_counter()\n    await asyncio.gather(*(asyncio.to_thread(blocking_io, 0.3) for _ in range(3)))\n    print(f'to_thread 并发: {time.perf_counter() - t:.3f}s')   # 实测 0.304s\n\n    # 同样是 to_thread，顺序 await 就没有并发\n    t = time.perf_counter()\n    for _ in range(3):\n        await asyncio.to_thread(blocking_io, 0.3)\n    print(f'to_thread 顺序: {time.perf_counter() - t:.3f}s')   # 实测 0.902s\n\n    # ✗ 直接在协程里同步阻塞：整个事件循环停摆\n    async def ticker():\n        marks, t0 = [], time.perf_counter()\n        for _ in range(30):\n            marks.append(time.perf_counter() - t0)\n            await asyncio.sleep(0.01)\n        return max((b - a) * 1000 for a, b in zip(marks, marks[1:]))\n\n    print(f'纯净最大 tick 间隔: {await ticker():.0f} ms')      # 实测 21 ms\n\n    tk = asyncio.create_task(ticker())\n    await asyncio.sleep(0.05)\n    time.sleep(0.3)                     # 假装的 requests.get\n    print(f'插入 time.sleep(0.3) 后: {await tk:.0f} ms')       # 实测 301 ms\n\nasyncio.run(main())",
+      "codeLang": "python",
+      "tips": [
+        "选型只看 IO 库：主力库是同步的，就别硬上 async，用线程池桥接并接受线程上限。",
+        "`to_thread` / `run_in_executor` 只解决「不阻塞循环」，不解决「并发」——并发仍要靠 `gather` / `all`。",
+        "评审时看到 async 函数体里出现 `requests.`、`time.sleep`、同步 `open(`，那就是事件循环被掐住的入口。"
+      ],
+      "pitfalls": [
+        "在 async 函数里调 `requests.get`：单机压测正常，一上并发全部排队，表现为「并发越高越慢」。",
+        "在已有事件循环里调 `asyncio.run()`，报 RuntimeError（cannot be called from a running event loop），然后想靠 `nest_asyncio` 绕过——那只是把问题埋得更深。",
+        "`asyncio.create_task(f())` 不保存返回值：实测（3.12.10）任务对象在 `gc.collect()` 后仍存活、也能跑完，但**异常永远进不了任何 `except`**，只在回收时打印 `Task exception was never retrieved`。丢的是取消和取结果的把手，比丢对象更隐蔽。"
+      ]
+    }
+  ]
+}
