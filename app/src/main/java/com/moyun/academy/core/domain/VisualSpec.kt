@@ -24,7 +24,7 @@ import kotlinx.serialization.json.jsonPrimitive
 data class VisualSpec(
     val id: String,
     val title: String,
-    /** 图元类型：array / tree / graph / pointer。未知类型按 unsupported 处理，不崩。 */
+    /** 图元类型：array / tree / graph / pointer / flow。未知类型按 unsupported 处理，不崩。 */
     val kind: String,
     val frames: List<VisualFrame> = emptyList(),
     val caption: String = ""
@@ -33,7 +33,7 @@ data class VisualSpec(
     val usable: Boolean get() = supported && frames.isNotEmpty()
 
     companion object {
-        val SUPPORTED_KINDS = setOf("array", "tree", "graph", "pointer")
+        val SUPPORTED_KINDS = setOf("array", "tree", "graph", "pointer", "flow")
     }
 }
 
