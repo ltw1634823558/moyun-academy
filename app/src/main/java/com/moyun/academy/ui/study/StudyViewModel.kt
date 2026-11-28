@@ -84,7 +84,9 @@ class StudyViewModel @Inject constructor(
     private val settleSession: SettleSessionUseCase,
     private val sessionStore: SessionStore,
     private val refresh: DataRefreshSignal,
-    private val wrongBook: WrongBookUseCase
+    private val wrongBook: WrongBookUseCase,
+    /** C10 代码实现题：结论只能由真实运行给出（此前沙箱零调用，代码题恒判错）。 */
+    private val codeJudge: com.moyun.academy.core.domain.CodeJudge
 ) : ViewModel() {
 
     private val _ui = MutableStateFlow(StudyUiState())
@@ -261,6 +263,16 @@ class StudyViewModel @Inject constructor(
         val state = _ui.value.session ?: return
         if (state.phase != StudySession.Phase.QUESTION_SHOW) return
 
+        // C10 代码实现：答案靠真实运行判定，不能走文本比对（抄参考答案不能算过）。
+        // 交给沙箱后经 judgeCodeImpl 回调再落库，故这里提前返回。
+        if (card.type == CardType.CODE_IMPL) {
+            val code = text.ifBlank { card.codeTemplate }
+            judgeCodeImpl(card, code) { passed, summary ->
+                commitAnswer(card, passed, text, selected, summary)
+            }
+            return
+        }
+
         val response = AnswerEvaluator.Response(
             selected = selected.toSet(),
             text = text,
@@ -268,11 +280,33 @@ class StudyViewModel @Inject constructor(
             order = order
         )
         val verdict = AnswerEvaluator.evaluate(card, response)
-        val correct = verdict.correct
+        commitAnswer(card, verdict.correct, text, selected, verdict.correctText)
+    }
 
+    /**
+     * 判分结论落库 + 生成反馈（选择题与 C10 共用）。
+     *
+     * 抽出来的原因：C10 的结论是异步拿到的（要等沙箱跑完），
+     * 落库逻辑必须只有一份，否则两条路径迟早会出现「结算数和反馈不一致」。
+     */
+    private fun commitAnswer(
+        card: Card,
+        correct: Boolean,
+        text: String,
+        selected: List<Int>,
+        extraNote: String = ""
+    ) {
+        val state = _ui.value.session ?: return
         val costMs = System.currentTimeMillis() - cardStartAt
         val next = submitAnswer(state, SubmitAnswerUseCase.Answer(card.cardId, correct, costMs))
         sessionStore.save(next, modeKey)
+        // C10 的说明文案由判题结果给出（通过 x/y 用例 / 超时 / 沙箱不可用），
+        // 卡片自带的 explanation 通常只是题目背景，补在后面。
+        val explanation = if (extraNote.isNotBlank() && card.type == CardType.CODE_IMPL) {
+            extraNote
+        } else {
+            card.explanation
+        }
         _ui.value = _ui.value.copy(
             session = next,
             feedback = AnswerFeedback(
@@ -285,7 +319,7 @@ class StudyViewModel @Inject constructor(
                 } else {
                     card.correctOptionIndexes
                 },
-                explanation = card.explanation,
+                explanation = explanation,
                 selected = selected
             )
         )
@@ -336,6 +370,70 @@ class StudyViewModel @Inject constructor(
     /** 代码题试运行结果回填。 */
     fun setCodeOutput(lines: List<String>, running: Boolean = false) {
         _ui.value = _ui.value.copy(codeOutput = lines, codeRunning = running)
+    }
+
+    /**
+     * C10：跑用户写的代码，把逐条用例结果回填到 [StudyUiState.codeOutput]。
+     *
+     * 只负责「试运行给人看」，不在这里判分——判分由 [judgeCodeImpl] 在提交时做，
+     * 两者共用同一套用例，但试运行不该因为失败就扣分（学习允许试错）。
+     */
+    fun runCode(card: Card, code: String) {
+        if (card.codeTests.isEmpty()) {
+            setCodeOutput(listOf("这道题没有判题用例，无法运行"))
+            return
+        }
+        viewModelScope.launch {
+            setCodeOutput(listOf("运行中…"), running = true)
+            val result = runCatching {
+                codeJudge.judge(code, card.codeEntry, card.codeTests)
+            }.getOrElse {
+                com.moyun.academy.core.domain.CodeJudgeResult.unavailable(
+                    "判题沙箱启动失败：${it.message ?: it.javaClass.simpleName}"
+                )
+            }
+            val lines = buildList {
+                add(result.summary)
+                result.cases.forEach { c ->
+                    add((if (c.passed) "✓ " else "✗ ") + c.name + "  实际：" + c.actual)
+                }
+            }
+            setCodeOutput(lines, running = false)
+        }
+    }
+
+    /**
+     * C10 提交：真实运行判分，并把结论交给会话状态机。
+     *
+     * 降级原则（见 CodeJudgeResult.Status 注释）：
+     * - OK        → 全通过才算对
+     * - TIMEOUT   → 你的代码有问题，判错，不允许自评绕过
+     * - UNAVAILABLE → 沙箱起不来，明确告知「本题不计分」，**不静默判错**
+     */
+    fun judgeCodeImpl(card: Card, code: String, onVerdict: (Boolean, String) -> Unit) {
+        if (card.codeTests.isEmpty()) {
+            onVerdict(false, "这道题没有判题用例，无法判定")
+            return
+        }
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(codeRunning = true)
+            val result = runCatching {
+                codeJudge.judge(code, card.codeEntry, card.codeTests)
+            }.getOrElse {
+                com.moyun.academy.core.domain.CodeJudgeResult.unavailable(
+                    "判题沙箱启动失败：${it.message ?: it.javaClass.simpleName}"
+                )
+            }
+            _ui.value = _ui.value.copy(codeRunning = false)
+            when (result.status) {
+                com.moyun.academy.core.domain.CodeJudgeResult.Status.OK ->
+                    onVerdict(result.allPassed, result.summary)
+                com.moyun.academy.core.domain.CodeJudgeResult.Status.TIMEOUT ->
+                    onVerdict(false, result.summary)
+                com.moyun.academy.core.domain.CodeJudgeResult.Status.UNAVAILABLE ->
+                    onVerdict(false, "无法运行判题（${result.message}），本题不计分，换下一题继续")
+            }
+        }
     }
 }
 

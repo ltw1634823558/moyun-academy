@@ -86,6 +86,7 @@ fun StudyScreen(
                     onAnswer = { selected, text, pairs, order ->
                         vm.answer(card, selected, text, pairs, order)
                     },
+                    onRunCode = { code -> vm.runCode(card, code) },
                     onAdvance = { vm.advance() },
                     onExit = onExit,
                     onAddToWrongBook = onAddToWrongBook ?: { vm.addToWrongBook(it) }
@@ -105,6 +106,7 @@ private fun QuestionContent(
     codeOutput: List<String>,
     codeRunning: Boolean,
     onAnswer: (selected: List<Int>, text: String, pairs: Map<Int, Int>, order: List<Int>) -> Unit,
+    onRunCode: (String) -> Unit,
     onAdvance: () -> Unit,
     onExit: () -> Unit,
     onAddToWrongBook: (String) -> Unit
@@ -181,7 +183,7 @@ private fun QuestionContent(
                         }
                     )
 
-                CardType.CODE_IMPL ->
+                CardType.CODE_IMPL -> Column {
                     OutlinedTextField(
                         value = textInput.ifEmpty { card.codeTemplate },
                         onValueChange = { textInput = it },
@@ -190,6 +192,24 @@ private fun QuestionContent(
                         enabled = feedback == null,
                         textStyle = MaterialTheme.typography.bodySmall
                     )
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(
+                            onClick = {
+                                onRunCode(textInput.ifBlank { card.codeTemplate })
+                            },
+                            enabled = feedback == null && !codeRunning
+                        ) {
+                            Text(if (codeRunning) "运行中…" else "试运行")
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            "共 ${card.codeTests.size} 个用例，全部通过才算答对",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
 
                 CardType.MATCHING ->
                     MatchingCard(card, pairs, feedback) { pairs = it }
