@@ -1,0 +1,84 @@
+{
+  "kp_id": "D1.6.023.001",
+  "sections": [
+    {
+      "title": "注解运行期不强制：它只是存进 `__annotations__` 的一个表达式",
+      "body": "`def f(x: int) -> str: return 123` 这行代码能跑，`f(0)` 返回的就是 `123`——类型是 `int`，不是注解写的 `str`。注解**不是**运行期类型约束，它是一个表达式，在函数定义时算出一个对象，塞进 `f.__annotations__` 字典就完事。实跑 `f.__annotations__` 得到 `{'x': <class 'int'>, 'return': <class 'str'>}`，仅此而已。参数传什么都行：`f(\"连字符串都行\")`、`f(x=None)` 全都照常返回 123，没有一行警告。类属性注解同理：`balance: int = \"一百块\"` 跑完 `Account.balance` 是字符串 `'一百块'`，`type()` 打出来是 `str`；`self.owner: str = 42` 也照样存成 int。\n\n这是最容易产生「我以为它帮我转、帮我查」的地方。真实事故形态是这样的：`def read_name() -> str: return 0`，函数体里数字和字符串写混了，注解写着 `-> str` 也拦不住，等到下游 `\"Hi, \" + name` 才抛 `TypeError: can only concatenate str (not \"int\") to str`——**报错点离出错点隔了三层调用**，而 `-> str` 这个注解在栈里根本不出现，反倒让人怀疑是拼接那一行有问题。\n\n要让注解生效，必须额外引入静态检查器（mypy/pyright）或者一个读注解做校验的框架。解释器自己不读。",
+      "code": "def f(x: int) -> str:\n    return 123\n\nprint(f(0))                 # 123\nprint(type(f(0)).__name__)  # int\nprint(f(\"连字符串都行\"))       # 123\nprint(f(x=None))            # 123\nprint(f.__annotations__)    # {'x': <class 'int'>, 'return': <class 'str'>}\n\nclass Account:\n    balance: int = \"一百块\"\n    def __init__(self):\n        self.owner: str = 42\n\na = Account()\nprint(Account.balance, type(Account.balance).__name__)  # 一百块 str\nprint(a.owner, type(a.owner).__name__)                  # 42 int\n\n# 事故现场：注解不拦，错误延迟到下游才炸\ndef read_name() -> str:\n    return 0            # 本意返回 \"0\"，写成了 0\n\nname = read_name()\ntry:\n    print(\"Hi, \" + name)\nexcept TypeError as e:\n    print(\"TypeError:\", e)\n# 实跑：123 / int / 123 / 123\n#       {'x': <class 'int'>, 'return': <class 'str'>}\n#       一百块 str / 42 int\n#       TypeError: can only concatenate str (not \"int\") to str",
+      "codeLang": "python",
+      "tips": [
+        "断言「注解起了作用」之前，先问一句：谁在读它？没有工具读，它就是个昂贵注释。",
+        "想运行期真的守住类型，写 `if not isinstance(x, int): raise TypeError(...)`，别指望注解。"
+      ],
+      "pitfalls": [
+        "为了「有这个字段」加注解，却在函数体里用数字和字符串糊在一起；注解全绿，运行到下游才炸。",
+        "以为 `-> str` 会把返回值转成 str，结果拿到了 int，序列化到 JSON 时出现 `123` 而不是 `\"123\"`，前后端对不上。",
+        "把默认值写成 `port: int = \"8080\"`，静态检查器报错但没人跑，运行期无声，直到 `port + 1` 才炸。"
+      ]
+    },
+    {
+      "title": "注解在**定义时**求值：前向引用写裸类名直接 NameError",
+      "body": "注解是定义时求值的表达式，不是延迟到调用时才看。这意味着 `def handle(user: User) -> None` 在 `def` 执行那一刻就要去名字表里找 `User`，找不到立刻 `NameError: name 'User' is not defined`——函数还没被调用，模块导入就炸了。\n\n前向引用（先用后定义）有两种写法：把注解写成字符串 `user: \"User\"`，或者在文件顶部加 `from __future__ import annotations` 让全部注解自动字符串化。字符串形式下 `__annotations__` 存的是 `{'user': 'User', 'return': None}`，`'User'` 是 str 不是类。注意 `-> None` 存的是真正的 `None`，不是字符串 `'None'`——`None` 只有在 PEP 563 的 future 环境下才会变成 `'None'`，这个差异会让「统一 `isinstance(x, ann)` 扫一遍注解」的代码在个别字段上跳到另一个分支。\n\n「定义时求值」可以直接观测到：写 `def g(x: make_type())`，`make_type` 在 `def` 执行时就被调用了一次，记日志、建连接这类副作用会提前发生。\n\n反过来，函数体里的名字是**调用时**才查找的：`def ok(): return Undefined_thing` 定义完全合法，`ok.__code__.co_names` 里是 `('Undefined_thing',)`，只有真调用才 NameError。同一个名字，写成注解立刻炸、写在函数体里没事——这就是「加个类型注解反而跑不起来」的全部机制。另外局部变量注解 `y: make_type() = 0` 在 CPython 里**不求值**，实跑 `make_type` 的调用计数没有增加，也不进任何 `__annotations__`，别指望靠它做任何事。",
+      "code": "import sys\nprint(sys.version.split()[0])          # 3.12.10\n\n# 1) 前向引用写裸类名：定义那一刻就炸\ntry:\n    exec(\"\"\"\ndef handle(user: User) -> None:\n    pass\nclass User:\n    pass\n\"\"\")\nexcept NameError as e:\n    print(\"NameError:\", e)\n# 实跑：NameError: name 'User' is not defined\n\n# 2) 写成字符串：定义通过，注解里是字符串\nns = {}\nexec(\"\"\"\ndef handle(user: \"User\") -> None:\n    pass\nclass User:\n    pass\n\"\"\", ns)\nprint(ns[\"handle\"].__annotations__)\n# 实跑：{'user': 'User', 'return': None}   <- 'User' 是 str，None 是真 None\n\n# 3) 注解是表达式，定义时就被求值（副作用可见）\ncalls = []\ndef make_type():\n    calls.append(1)\n    return int\ndef g(x: make_type()) -> None: ...\nprint(\"def 执行时被调用:\", len(calls))      # 实跑：1\n\n# 4) 局部变量注解不求值\ndef h():\n    y: make_type() = 0        # 这一行在 CPython 里不求值\n    return y\nh()\nprint(\"局部注解之后仍是:\", len(calls))      # 实跑：1\n\n# 5) 函数体里的名字延迟到调用才查\ndef ok():\n    return Undefined_thing\nprint(ok.__code__.co_names)             # 实跑：('Undefined_thing',)  定义通过",
+      "codeLang": "python",
+      "tips": [
+        "排序原则：能按依赖顺序排就排；排不了（循环引用、自引用、装饰器里引用）就写字符串或加 `from __future__ import annotations`。",
+        "「导入这个模块就 NameError」的第一嫌疑人是注解里的名字，不是函数体——报错行号指向 `def`，不是指向调用处。",
+        "别在注解里放有副作用的调用（`x: connect()`），定义即执行，模块导入时就会触发。"
+      ],
+      "pitfalls": [
+        "在 `def` 里直接注解一个后面才定义的类，`import` 该模块就 NameError；很多人以为是循环导入，其实是求值时机。",
+        "用 `from __future__ import annotations` 后忘了 `get_type_hints`，`inspect.signature(...).annotation == int` 变成 `False`，中间件的参数过滤静默失效。",
+        "把 `-> None` 当成字符串处理，写 `ann == 'None'` 判断，在没开 future import 的模块里永远为假。"
+      ]
+    },
+    {
+      "title": "注解的真实用途：给工具读的元数据，不是给解释器读的开关",
+      "body": "注解的真正消费者是工具，不是解释器。分三类：静态检查器（mypy/pyright）在源码层面查一致性，跟跑不跑程序无关；框架反射在运行期读注解做实际工作；代码生成器把注解当地段说明来造方法。\n\ndataclass 是最典型的例子。`@dataclass class Order: oid: int; amount: float` 之后，`inspect.signature(Order.__init__)` 打出来是 `(self, oid: 'int', amount: 'float', tags: 'list[str]' = <factory>) -> None`——参数名、顺序、默认值全部来自类体注解，没有注解就没有这个构造函数。但 **dataclass 只读注解的名字，不读类型**：`Order(\"不是 int\", \"不是 float\")` 照过，构造出来的对象里躺着两个字符串。\n\npydantic、FastAPI 更进一步：`get_type_hints` 拿到真实类型对象，才能做转换和生成 OpenAPI。自己写一个十行的 `coerce` 就够体会——遍历 `hints`，`isinstance` 不匹配就 `tp(v)`，字符串 `'42'` 就被转成了 `42`。这是「注解当元数据源」的最低配版本。\n\n正向用法：想让注解起作用，必须找一个**读它**的工具；反向用法：没有任何工具读它，注解就是给人看的注释，运行期价值为零。\n\n还有一个常见误解——`int | None` 的注解**不会**让参数变成可选。`def f(x: int | None)` 调用时仍然 `TypeError: f() missing 1 required positional argument: 'x'`，可选只由默认值 `= None` 决定，注解一个字符都不改变签名。",
+      "code": "from __future__ import annotations\nimport dataclasses, typing, inspect\n\n@dataclasses.dataclass\nclass Order:\n    oid: int\n    amount: float\n    tags: list[str] = dataclasses.field(default_factory=list)\n\nprint([f.name for f in dataclasses.fields(Order)])\n# 实跑：['oid', 'amount', 'tags']      <- __init__ 的参数来自注解\nprint(inspect.signature(Order.__init__))\n# 实跑：(self, oid: 'int', amount: 'float', tags: 'list[str]' = <factory>) -> None\nprint(Order.__annotations__)\n# 实跑：{'oid': 'int', 'amount': 'float', 'tags': 'list[str]'}\nprint(typing.get_type_hints(Order))\n# 实跑：{'oid': <class 'int'>, 'amount': <class 'float'>, 'tags': list[str]}\nprint(Order(\"不是 int\", \"不是 float\"))\n# 实跑：Order(oid='不是 int', amount='不是 float', tags=[])   <- 不校验\n\n# 十行版「pydantic」：注解是元数据源，转换逻辑自己写\ndef coerce(cls, data):\n    out = {}\n    for k, tp in typing.get_type_hints(cls).items():\n        if k not in data:\n            raise ValueError(f'缺字段 {k}')\n        v = data[k]\n        if not isinstance(v, tp):\n            v = tp(v)          # 靠注解找到「该转成什么」\n        out[k] = v\n    return cls(**out)\n\n@dataclasses.dataclass\nclass Req:\n    name: str\n    age: int\n\nprint(coerce(Req, {'name': 'x', 'age': '42'}))\n# 实跑：Req(name='x', age=42)        <- '42' 被转成 int\n\n# 注解不改变「是否可选」\ndef f(x: 'int | None') -> None:\n    return x\ntry:\n    f()\nexcept TypeError as e:\n    print(\"TypeError:\", e)\n# 实跑：TypeError: f() missing 1 required positional argument: 'x'",
+      "codeLang": "python",
+      "tips": [
+        "要构造签名、生成文档、做校验，先确认你用的是 `get_type_hints` 拿到的**类型对象**，不是裸字典里的字符串。",
+        "dataclass/pydantic 的区别就在「读名字」还是「读类型」：前者给你 `__init__`，后者才给你校验。",
+        "`ClassVar[str]`、`InitVar` 这类标记是靠注解内容识别的，注解丢了它们就退化成普通字段。"
+      ],
+      "pitfalls": [
+        "以为 dataclass 会校验类型，把外部 JSON 直接 `Order(**payload)` 构造，脏数据一路带进业务逻辑。",
+        "注解写成 `x: int | None` 就以为可以不传，`TypeError: missing 1 required positional argument` 在线上才出现。",
+        "自己实现「读注解做校验」却忘了 `isinstance(v, tp)` 对 `list[str]` 这种泛型会抛 `TypeError`，得先 `typing.get_origin` 拆。"
+      ]
+    },
+    {
+      "title": "`get_type_hints()` 与裸 `__annotations__`：一个解析，一个原样返回",
+      "body": "裸 `__annotations__` 原样存储：你写字符串，它就返回字符串。实测 `handle.__annotations__` 是 `{'user': 'User', 'tags': 'list[str]', 'return': 'Optional[User]'}`，三个值的 `type()` 全是 `str`。`typing.get_type_hints(handle)` 才会把每个字符串 `eval` 一遍，返回 `{'user': <class 'User'>, 'tags': list[str], 'return': typing.Optional[User]}`。\n\n差别在实际使用中是致命的：`issubclass(User, handle.__annotations__['user'])` 抛 `TypeError: issubclass() arg 2 must be a class, a tuple of classes, or a union`；换成 `get_type_hints` 的结果就是 `True`。同理 `typing.get_origin('list[str]')` 返回 `None`，只有喂解析后的 `list[str]` 才返回 `<class 'list'>`。\n\n`get_type_hints` 自己也有两个坑。**一，它需要能解析到名字**：注解写了 `\"Decimal\"` 但模块里没有这个 import（比如藏在 `if TYPE_CHECKING:` 里的仅静态导入），裸 `__annotations__` 一切正常，`get_type_hints` 直接 `NameError: name 'Decimal' is not defined`。解决办法是显式传 `localns={\"Decimal\": Decimal}` 注入。**二，它会合并继承链**：`Child.__annotations__` 只有 `{'c': float}`，但 `get_type_hints(Child)` 给出 `{'a': int, 'b': str, 'c': float}`，把父类的也算了进来。对「遍历全部字段」的框架这是对的，对「我只想改子类自己声明的那些」就多余了。\n\n判据很清楚：要拿到类型对象做逻辑，一律 `get_type_hints`；只做「有没有这个键 / 原样转发」，用裸字典更快也更安全（它不会因为解析失败而抛异常）。",
+      "code": "import typing\nfrom typing import Optional\n\nclass User:\n    pass\n\ndef handle(user: \"User\", tags: \"list[str]\") -> \"Optional[User]\":\n    pass\n\nprint(\"裸 __annotations__:\")\nfor k, v in handle.__annotations__.items():\n    print(f\"  {k}: {v!r}  类型={type(v).__name__}\")\n# 实跑：user: 'User' / tags: 'list[str]' / return: 'Optional[User]'  全为 str\n\nprint(\"get_type_hints:\")\nfor k, v in typing.get_type_hints(handle).items():\n    print(f\"  {k}: {v!r}\")\n# 实跑：user: <class '__main__.User'> / tags: list[str] / return: typing.Optional[__main__.User]\n\n# 拿裸字符串当类型用\ntry:\n    issubclass(User, handle.__annotations__[\"user\"])\nexcept TypeError as e:\n    print(\"TypeError:\", e)\n# 实跑：TypeError: issubclass() arg 2 must be a class, a tuple of classes, or a union\nprint(\"解析后可用:\", issubclass(User, typing.get_type_hints(handle)[\"user\"]))   # True\n\n# get_type_hints 的解析失败：名字只在 TYPE_CHECKING 里导入\nns = {}\nexec(\"\"\"\nfrom typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from decimal import Decimal      # 运行期不存在，仅静态阶段可见\n\ndef pay(amount: \"Decimal\") -> None: ...\n\"\"\", ns)\npay = ns[\"pay\"]\nprint(\"裸注解照常可读:\", pay.__annotations__)     # {'amount': 'Decimal', 'return': None}\ntry:\n    typing.get_type_hints(pay)\nexcept NameError as e:\n    print(\"NameError:\", e)                       # NameError: name 'Decimal' is not defined\nfrom decimal import Decimal\nprint(\"注入 localns 后:\", typing.get_type_hints(pay, localns={\"Decimal\": Decimal}))\n# 实跑：{'amount': <class 'decimal.Decimal'>, 'return': <class 'NoneType'>}\n\n# 会合并继承链\nclass Base:\n    a: int\nclass Child(Base):\n    c: float\nprint(\"Child 裸:\", Child.__annotations__)          # {'c': <class 'float'>}\nprint(\"Child 合并:\", typing.get_type_hints(Child))  # {'a': <class 'int'>, 'c': <class 'float'>}",
+      "codeLang": "python",
+      "tips": [
+        "框架写「读注解」的代码，入口统一走 `get_type_hints`，并且给 `localns` 一个口子，否则 `TYPE_CHECKING` 里的 import 一律解析失败。",
+        "判断「这个注解是不是某类型」用解析后的对象，不要拿字符串 `== 'int'` 硬比——一旦项目里 future import 开关不一致，两种形态都会出现。",
+        "只要「有哪些字段」不要类型时，用裸 `__annotations__` 更稳：不会因为一个未导入的名字整体抛 NameError。"
+      ],
+      "pitfalls": [
+        "`issubclass(x, ann)` 直接喂裸注解，`TypeError: arg 2 must be a class`，第一反应是注解写错了，其实是没解析。",
+        "线上 `get_type_hints` 抛 NameError，本地复现不了——本地环境某个模块恰好把名字导进了全局。",
+        "拿 `typing.get_origin` 处理字符串注解，永远返回 `None`，泛型分支静默走不到。"
+      ]
+    },
+    {
+      "title": "`from __future__ import annotations` 的两面：治前向引用，也顺手改掉了别人的读法",
+      "body": "`from __future__ import annotations` 把所有注解变成字符串，好处是彻底免疫前向引用和 NameError。3.14 的 PEP 649 用 `__annotate__` 延迟求值达到类似效果，但方式不同——它不是把源码字符串化，而是把求值推迟到有人真读注解时。在 3.12 上用 `getattr(f, '__annotate__', '无')` 拿到的是 `'无'`。\n\n类体内自引用 `child: Node | None` 是最需要它的场景：不加这个 import，`class Node` 定义到那一行时 `Node` 还不存在，直接 NameError；加了就能定义，`get_type_hints(Node)` 再解析成 `__main__.Node | None`。\n\n但它有两个连带后果，很多人只记住好处。**第一，凡是直接读 `__annotations__` 的东西都拿到字符串**：`inspect.signature(f).parameters['x'].annotation == int` 变成 `False`（实际是 `'int'`），做参数过滤的中间件会静默不生效——这是「类型注解明明写了就是不工作」的典型原因，改法是走 `get_type_hints`。**第二，`Annotated` 的元数据默认被剥掉**：`get_type_hints(g)` 返回 `{'x': <class 'int'>}`，要看 `Annotated[int, '秒']` 必须 `include_extras=True`。\n\n还要清楚它的生效边界：它是**编译器标志**，`exec` 的代码会继承调用方模块的这个标志。同一段自引用源码，不带 future 的模块里 `exec` 抛 NameError，带 future 的模块里 `exec` 就跑通；等价地 `compile(src, '<s>', 'exec', __future__.annotations.compiler_flag)` 编出来的代码也不求值注解（实测 `compiler_flag` 是 `16777216`）。所以「我在某个文件里加了 future import」不会影响别的文件；反过来排查时也要先确认那段代码到底在哪个模块的 future 环境下被编译。",
+      "code": "from __future__ import annotations\nimport typing, dataclasses\n\n# 1) future 下注解全部字符串化，但运行期依然不强制\ndef f(x: int) -> str:\n    return 123\nprint(f.__annotations__)            # 实跑：{'x': 'int', 'return': 'str'}\nprint(typing.get_type_hints(f))     # 实跑：{'x': <class 'int'>, 'return': <class 'str'>}\nprint(f(\"随便\"))                     # 实跑：123\n\n# 2) Annotated 元数据默认被剥掉\nfrom typing import Annotated\ndef g(x: Annotated[int, \"秒\"]) -> None: ...\nprint(typing.get_type_hints(g))                        # 实跑：{'x': <class 'int'>, ...}\nprint(typing.get_type_hints(g, include_extras=True))   # 实跑：{'x': typing.Annotated[int, '秒'], ...}\n\n# 3) 类体内自引用：future 让它成立\n@dataclasses.dataclass\nclass Node:\n    val: int\n    child: Node | None = None      # 裸写自己，只有 future import 能救\nprint(Node(1, Node(2)))                        # Node(val=1, child=Node(val=2, child=None))\nprint(typing.get_type_hints(Node)[\"child\"])     # 实跑：__main__.Node | None\n\n# 4) 它是编译器标志。注意 dont_inherit=True：同一段代码在「带 future 的模块」里\n#    不加它会被继承标志，两次都成功——这正是排查时最容易被骗的地方\nimport __future__\nfor flags in (0, __future__.annotations.compiler_flag):\n    try:\n        exec(compile('def k(a: Undef) -> None: pass', '<s>', 'exec', flags, dont_inherit=True), {})\n        print(flags, '-> 定义成功（注解未求值）')\n    except NameError as e:\n        print(flags, '-> NameError:', e)\n# 实跑：0 -> NameError: name 'Undef' is not defined\n#       16777216 -> 定义成功（注解未求值）",
+      "codeLang": "python",
+      "tips": [
+        "项目里要么全开要么全不开。混着用最危险：同一个框架代码面对两种 `__annotations__` 形态。",
+        "开了 future import 就把所有反射入口换成 `get_type_hints`，并检查每个地方有没有偷偷用 `include_extras=True`。",
+        "排查「导入即 NameError」时先看 `compile` 用的 flag，不要假设当前文件就是那段代码的编译环境。"
+      ],
+      "pitfalls": [
+        "加了 `from __future__ import annotations` 后，某中间件靠 `signature` 的 annotation 对象做匹配，全部静默失效，日志一行错误都没有。",
+        "用 `Annotated[..., Field(...)]` 做元数据，忘了 `include_extras=True`，元数据全部丢失，校验器看不到约束。",
+        "在 `exec`/`eval` 里跑类定义片段做插件加载，插件源码的自引用注解表现随宿主模块而变，一半插件能加载一半不能。"
+      ]
+    }
+  ]
+}

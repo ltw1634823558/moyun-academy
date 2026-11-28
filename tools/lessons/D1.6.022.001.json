@@ -1,0 +1,85 @@
+{
+  "kp_id": "D1.6.022.001",
+  "sections": [
+    {
+      "title": "`__exit__` 的返回值是「要不要把异常咽下去」，不是「清理成不成功」",
+      "body": "`with` 块里抛异常时，解释器会把异常对象交给 `__exit__`，然后看它返回什么来决定下一步：**返回真值 → 认为「这事我处理完了」，异常被丢弃，`with` 后面的代码继续跑；返回任何假值（`False`、`0`、`''`、`None`、`[]`）→ 异常原样继续往外抛。**\n\n注意这里说的是**真值**，不是「`is True`」。实测 `return 1`、`return 'yes'`、`return [0]` 全都会吞掉异常——`bool()` 骗不了人，这几个值进 `if not swallowed` 都是假。反过来 `return ''` 和 `return None` 一样不吞。所以「我返回的不是布尔」不构成任何保证，只有你亲手写下的假值才算数。\n\n这条设计后果很重：**一个写在 `__exit__` 末尾的 `print` 是最安全的行为**（隐式返回 `None`，异常照抛）；而一个为了「别让程序崩」随手加的 `return True`，会连 `SystemExit(3)` 一起吞——实测脚本本该终止却继续往下跑，进程退出码最终变成 0，CI 上这个失败就被标成通过了。**`__exit__` 的返回值是异常处理策略，不是清理函数的状态码**；清理失败该做的是 raise 一个新异常，而不是返回 `True` 把原来的盖掉。",
+      "code": "class Ret:\n    def __init__(self, v): self.v = v\n    def __enter__(self): return self\n    def __exit__(self, *exc): return self.v\n\nfor v in (True, 1, 'yes', [0], False, 0, '', None, []):\n    propagated = False\n    try:\n        with Ret(v):\n            raise ValueError('boom')\n    except ValueError:\n        propagated = True\n    print(f'{str(v):>6} | {\"异常传播\" if propagated else \"异常被吞\"}')\n# 实跑输出：\n#   True | 异常被吞\n#      1 | 异常被吞\n#    yes | 异常被吞\n#    [0] | 异常被吞\n#  False | 异常传播\n#      0 | 异常传播\n#       | 异常传播      <- 空字符串\n#   None | 异常传播\n#     [] | 异常传播\n\n# 事故现场：return True 把 SystemExit 一起吞了\nclass SwallowAll:\n    def __enter__(self): return self\n    def __exit__(self, *exc): return True\n\nwith SwallowAll():\n    raise SystemExit(3)\nprint('这一行还会执行')\n# 实跑：这一行还会执行   <- 脚本本该在这里终止，退出码 0，CI 判定成功",
+      "codeLang": "python",
+      "tips": [
+        "默认什么都不写（隐式 `return None`）就是「不吞异常」，正确性最高。要吞必须显式写 `return True` 并在旁边注明为什么。",
+        "判据用 `bool(v) is True/False` 自己验一遍，别靠「我记得」——`return [0]` 这种真值陷阱最容易漏。",
+        "清理失败想报告，就在 `__exit__` 里 `raise CleanupError(...) from exc`，别用返回值表达。"
+      ],
+      "pitfalls": [
+        "为了「让程序别崩」在 `__exit__` 里写 `return True`，结果把 `KeyboardInterrupt`、`SystemExit` 一起吞掉，测试套件显示全绿但实际什么都没跑。",
+        "以为 `return 1` 不等于 `return True` 所以安全——真值判断下二者行为完全一致。",
+        "`__exit__` 里写了 `try/except: pass` 包住清理代码，把清理阶段的真实错误也吞了，之后在外层看到的是完全无关的报错。"
+      ]
+    },
+    {
+      "title": "三个参数在无异常时全是 `None`；`__exit__` 里再抛异常会替换掉原异常",
+      "body": "签名 `__exit__(self, exc_type, exc_val, exc_tb)` 的意义是「告诉我发生了什么」。正常退出时实测三个全是 `None`；抛 `ValueError('boom')` 时是 `<class 'ValueError'>`、`boom`、一个 traceback 对象。所以「有异常吗」的判据最清楚的写法是 `if exc_type is None:`——不要用 `if not exc_type:`，虽然本例两者结果一样，但后者把「没有异常类」和「异常类为假值」混成一回事，读代码的人要多想一步。\n\n真正要小心的是**`__exit__` 自己抛异常**。实测：`with` 块里抛 `ValueError('原始错误')`，`__exit__` 的 `finally` 里抛 `RuntimeError('清理阶段炸了')`——最终传出去的是 `RuntimeError`，原来的 `ValueError` 被降级成 `__context__` 挂在它身上（`e.__context__` 打印出来是 `ValueError: 原始错误`）。\n\n这就是「清理代码不要随便 raise」的原因：**你看到的报错点永远指向最外层，真正的元凶藏在 `__context__` 链里**。Python 3 的「During handling of the above exception, another exception occurred」那段就是它。真要在清理阶段报错，用 `raise CleanupError(...) from exc` 建立 `__cause__`，链会明确显示「我因为处理它失败了」，而不是默认的 `__context__`。\n\n另一个常被忽略的点：**`__enter__` 里抛异常时 `__exit__` 根本不会被调用**。所以「在 `__enter__` 里已经打开了一半资源，再抛异常」这种情况下，那几个没打开完的资源要自己在 `__enter__` 的 `try/except` 里回收。",
+      "code": "class Probe:\n    def __enter__(self): return self\n    def __exit__(self, et, ev, tb):\n        print(f'  et={et} ev={ev} tb={tb}')\n        return False\n\nwith Probe():\n    pass\n# 实跑：  et=None ev=None tb=None\n\ntry:\n    with Probe():\n        raise ValueError('boom')\nexcept ValueError:\n    pass\n# 实跑：  et=<class 'ValueError'> ev=boom tb=<traceback object at 0x...>\n\n# __exit__ 里再抛异常 -> 替换原异常\nclass BadCleanup:\n    def __enter__(self): return self\n    def __exit__(self, et, ev, tb):\n        raise RuntimeError('清理失败')\n\ntry:\n    with BadCleanup():\n        raise ValueError('原始错误')\nexcept Exception as e:\n    print('最终类型:', type(e).__name__)                 # 最终类型: RuntimeError\n    print('__context__:', repr(e.__context__))           # __context__: ValueError('原始错误')\n\n# __enter__ 里抛异常 -> __exit__ 不被调用\nclass EnterBoom:\n    def __enter__(self):\n        print('  [enter] 准备资源失败')\n        raise RuntimeError('enter 失败')\n    def __exit__(self, *a):\n        print('  [exit] 这一行永远不会打印')\n\ntry:\n    with EnterBoom():\n        pass\nexcept RuntimeError as e:\n    print('  传播:', e)\n# 实跑：  [enter] 准备资源失败\n#         传播: enter 失败        <- 没有 [exit] 那一行",
+      "codeLang": "python",
+      "tips": [
+        "判据写 `if exc_type is None:`；三参数里 `exc_val` 只在 `exc_type` 非 None 时才有意义。",
+        "`__exit__` 里的清理失败用 `raise X from exc`——保留 `__cause__`，否则你只能靠 `__context__` 猜。",
+        "`__enter__` 里已经开了资源再抛异常，`__exit__` 不会兜底，必须自己 `try/except` 回收。"
+      ],
+      "pitfalls": [
+        "清理代码里 `assert` 或类型转换失败，把业务异常替换成一个毫不相关的 `TypeError`，排查时一直盯着错误的位置。",
+        "在 `__exit__` 里 `raise` 之后还指望原异常能被外层 `except ValueError` 抓到——抓不到，类型已经换了。",
+        "把 `__enter__` 想成「一定会成功」，打开一半失败时连接泄漏，只有压测时才暴露。"
+      ]
+    },
+    {
+      "title": "`@contextmanager` 的四种写法语义完全不同：`try/finally`、`try/except`、裸 `except`、`try/except/else`",
+      "body": "`@contextmanager` 把生成器切成两段：`yield` 之前是 `__enter__`，`yield` 之后是 `__exit__`。但「之后」用什么语法包裹 `yield`，决定了异常怎么走——这四种写法**不能互换**。\n\n**写法一 `try: yield / finally: cleanup()`**：清理一定执行，异常照常往外抛。等价于 `__exit__` 返回 `None`。实测 `ValueError: boom` 正常传播，`[cleanup]` 那行也打了出来。这是最常用的默认形态。\n\n**写法二 `try: yield / except ValueError as e: ...`**：异常在生成器内部被捕获，不再继续抛——等价于 `__exit__` 返回 `True`。实测 `with` 之后的代码继续执行。**这是最容易误伤的一种**：你以为在「记录并清理」，实际在「静默吞掉」。\n\n**写法三 `except:`（裸抓）**：连 `SystemExit` 一起吞。实测 `raise SystemExit(3)` 消失，进程退出码变 0。在生成器里裸 `except` 还会抓到 `GeneratorExit`，导致 `close()` 时抛 `RuntimeError: generator ignored GeneratorExit`。要捕获业务异常就写 `except Exception:`，不抓 `BaseException`。\n\n**写法四 `try/except/else/finally` 全上**：`else` 只在**没有异常**时跑，实测正常路径打印 `else 分支`，异常路径打印 `except 分支`，`finally` 两条都跑。想区分「成功收尾」和「失败收尾」时用这个。\n\n还有一个硬约束：`yield` 只能出现一次。写两次实测抛 `RuntimeError: generator didn't stop`。另外 `yield` 之前抛异常时 `__exit__` 不被调用（同上一节）。",
+      "code": "from contextlib import contextmanager\n\n# 写法一：try/finally —— 清理跑，异常照抛（= return None）\n@contextmanager\ndef only_finally():\n    print('  [enter]')\n    try:\n        yield 'r'\n    finally:\n        print('  [cleanup] finally 执行')\n\ntry:\n    with only_finally():\n        raise ValueError('boom')\nexcept ValueError as e:\n    print('  异常传播:', e)\n# 实跑：  [enter] / [cleanup] finally 执行 / 异常传播: boom\n\n# 写法二：try/except —— 捕获即吞（= return True）\n@contextmanager\ndef swallow():\n    try:\n        yield\n    except ValueError as e:\n        print('  捕获并消费:', e)\n\nwith swallow():\n    raise ValueError('x')\nprint('  with 之后继续执行')\n# 实跑：  捕获并消费: x / with 之后继续执行   <- 异常消失了\n\n# 写法三：裸 except —— 连 SystemExit 一起吞\n@contextmanager\ndef bare():\n    try:\n        yield\n    except:\n        print('  裸 except 抓到（BaseException 级别）')\n\nwith bare():\n    raise SystemExit(3)\nprint('  SystemExit(3) 消失，进程退出码变 0')\n# 实跑：  裸 except 抓到（BaseException 级别） / SystemExit(3) 消失，进程退出码变 0\n\n# 写法四：try/except/else/finally 全上\n@contextmanager\ndef ig():\n    try:\n        yield\n    except ValueError:\n        print('  except 分支')\n    else:\n        print('  else 分支（无异常）')\n    finally:\n        print('  finally 分支')\n\nwith ig():\n    print('  body 正常结束')\nwith ig():\n    raise ValueError('x')\n# 实跑：  body 正常结束 / else 分支（无异常） / finally 分支\n#         except 分支 / finally 分支\n\n# yield 两次\n@contextmanager\ndef twice():\n    yield 1\n    yield 2\ntry:\n    with twice() as v:\n        print('  拿到', v)\nexcept RuntimeError as e:\n    print('  RuntimeError:', e)\n# 实跑：  拿到 1 / RuntimeError: generator didn't stop",
+      "codeLang": "python",
+      "tips": [
+        "默认就写 `try: yield / finally: ...`。想让异常被吞是**特例**，必须显式写 `except` 并配一行注释说明为什么。",
+        "要捕获业务异常写 `except Exception:`，永远不写裸 `except:`——后者连 `SystemExit`/`KeyboardInterrupt` 都吃。",
+        "需要区分成功/失败收尾时用 `try/except/else/finally`，`else` 里的代码只在无异常时执行。"
+      ],
+      "pitfalls": [
+        "把「记录异常」写成 `except ValueError as e: logger.error(e)` 却忘了 `raise`——异常被静默吞掉，调用方以为成功。",
+        "`@contextmanager` 里 `yield` 之后直接写清理代码而不用 `try/finally`：正常路径能跑，一旦块里抛异常清理代码整段跳过。",
+        "嵌套两层 `@contextmanager` 时内层 `except` 吞掉异常，外层 `finally` 只看到「正常结束」，资源状态和事实不符。"
+      ]
+    },
+    {
+      "title": "同一个 manager 实例被复用：内层退出就清理了外层还在用的资源",
+      "body": "上下文管理器**不是**「线程/作用域安全的」。写成一个类、拿到一个实例、在嵌套的 `with` 里用两次，`__exit__` 会被调用两次——第二次调用发生在内层退出时，而外层还在用那个资源。\n\n实测：`Naive` 的 `__exit__` 无条件 `closed += 1` 并把资源置空。`with n: with n:` 跑完，内层退出时已经 `closed = 1`，外层再写就抛 `ValueError: I/O operation on closed file`。这就是踩坑三的完整形态——**代码不报错，只是数据写丢了**。\n\n正确做法是**引用计数**：`__enter__` 里 `depth += 1`，`__exit__` 里 `depth -= 1`，只有 `depth == 0` 才真正清理。实测这样内层退出 `depth = 1` 不动资源，外层退出 `depth = 0` 才清理，全程 `closed = 1`。\n\n用 `@contextmanager` 写就没这个烦恼——**每次调用工厂函数都得到一个新的生成器对象**，天然可重入。但反过来说：**同一个生成器对象 `g = cm()` 被 `with` 两次会直接炸**，实测第二次 `with g` 抛 `AttributeError: '_GeneratorContextManager' object has no attribute 'args'`（`__enter__` 里 `del self.args` 之后对象就废了）。\n\n并发同理：一个实例给两个线程共用，`__exit__` 会关掉另一个线程正在用的资源。实测两个线程各自 `new` 一个实例才是正确形态——`__exit__` 里的 `threading.get_ident() == self.owner` 为 `True`。要共享就加锁，`threading.Lock` 不可重入（同线程二次 `acquire` 返回 `False`），要可重入请用 `RLock`（实测嵌套 `with` 直接通过）。",
+      "code": "import io, threading\nfrom contextlib import contextmanager\n\n# 反例：无条件清理\nclass Naive:\n    def __init__(self): self.fh = None; self.closed = 0\n    def __enter__(self):\n        if self.fh is None:\n            self.fh = io.StringIO()\n        return self.fh\n    def __exit__(self, *a):\n        self.fh.close(); self.closed += 1\n        print(f'  关闭（closed={self.closed}）')\n        return False\n\nn = Naive()\nwith n as outer:\n    with n as inner:\n        inner.write('a')\n    try:\n        outer.write('b')\n    except ValueError as e:\n        print('  ValueError:', e)      # ValueError: I/O operation on closed file\n\n# 正例：引用计数，depth 归零才清理\nclass RefCounted:\n    def __init__(self): self.depth = 0; self.closed = 0\n    def __enter__(self):\n        self.depth += 1\n        return self\n    def __exit__(self, *a):\n        self.depth -= 1\n        if self.depth == 0:\n            self.closed += 1\n        print(f'  depth={self.depth} closed={self.closed}')\n        return False\n\nr = RefCounted()\nwith r:\n    with r:\n        pass\n# 实跑：  depth=1 closed=0\n#         depth=0 closed=1        <- 只有全部退出才清理一次\n\n# @contextmanager 工厂：每次调用都是新生成器（可重入）\n@contextmanager\ndef fresh():\n    print('  enter')\n    try: yield 'v'\n    finally: print('  exit')\n\ng = fresh()\nwith g: pass\nwith fresh(): pass          # 正确：现调工厂，每次新对象\nprint('  fresh 两次都正常')\ntry:\n    with g: pass            # 错误：同一对象复用\nexcept Exception as e:\n    print('  复用同一对象 ->', type(e).__name__, ':', e)\n# 实跑：  复用同一对象 -> AttributeError : '_GeneratorContextManager' object has no attribute 'args'\n\n# 并发：Lock 不可重入，RLock 可重入\nlk = threading.Lock()\nprint('  Lock 二次 acquire:', lk.acquire(blocking=False), lk.acquire(blocking=False))  # True False\nlk.release()\nrl = threading.RLock()\nwith rl:\n    with rl:\n        print('  RLock 嵌套 with 正常通过')",
+      "codeLang": "python",
+      "tips": [
+        "类实现的 manager 只要可能被复用，`__exit__` 里就必须判断「还有人持有吗」——用引用计数，不要无条件清理。",
+        "`@contextmanager` 装饰的函数是**工厂**：`with cm():` 每次新对象；`g = cm()` 然后 `with g` 两次一定会炸。",
+        "跨线程共享的 manager 用 `threading.Lock` 会死锁；确认需要重入就换 `RLock`。"
+      ],
+      "pitfalls": [
+        "把连接/文件的清理写在 `__exit__` 里却不管嵌套：内层一退就 close，外层继续写时抛 `I/O operation on closed file`，栈指向的却是外层那行。",
+        "`g = open_cm()` 提前创建一次、在循环里反复 `with g:`——第二次迭代就挂，而且报错信息完全看不出「不能复用」。",
+        "单例式 manager（全局变量）在多线程下被同时 `with`，`__exit__` 关掉别人正在用的资源，日志里只看到一次莫名其妙的关闭。"
+      ]
+    },
+    {
+      "title": "`ExitStack`：数量在运行时才知道的资源，用它一次收干净",
+      "body": "`with a as x, b as y, c as z:` 只能处理**写死数量**的资源。要做到「列表里有几个就开几个」，必须用 `contextlib.ExitStack`。\n\n它的用法是：`with ExitStack() as stack:` 之后循环 `stack.enter_context(cm)`，把每个 manager 都挂上去；离开 `with` 时按**相反顺序**统一退出。实测打开 `db → redis → mq → s3`，关闭顺序是 `s3 → mq → redis → db`——和嵌套 `with` 的退出顺序完全一致，语义也对：先开的依赖先关的还在。\n\n两个关键性质让它比手写 `try/finally` 列表可靠得多：\n\n**第一，中途失败也不会漏。** 实测 `enter_context(Flaky('redis', fail=True))` 抛 `OSError` 时，已经进入的 `db` 被关掉了，还没进入的 `mq` 根本没有 `enter` 过所以不需要关——这个「只关已进入的」正是手写循环最容易写错的地方（要么全关，要么一个都不关）。\n\n**第二，不止能管上下文管理器。** `stack.callback(fn, *args)` 可以注册任意清理函数，实测 `callback` 注册 `A/B/C` 三个，退出时执行顺序是 `['C', 'B', 'A']`——LIFO，后注册的先执行，和 `atexit`、`defer` 是同一套直觉。`stack.push(cm)` 则接受一个 `(exit, enter, *args)` 三元组，适合包装第三方老 API。\n\n`pop_all()` 把当前栈上的清理函数搬到新栈并清空自己，用于「所有权转移」——把一个 `with` 块里打开的资源交给外层管理，实测 `pop_all` 之后原栈退出时 `log` 为空，新栈退出才执行 `['B', 'A']`。**这是唯一能让「函数内打开、函数外清理」写得不泄漏的办法**，`with` 语法本身做不到。",
+      "code": "from contextlib import ExitStack\n\nclass Res:\n    def __init__(self, n): self.n = n\n    def __enter__(self):\n        print(f'  打开 {self.n}'); return self\n    def __exit__(self, *a):\n        print(f'  关闭 {self.n}'); return False\n\n# 数量运行时才知道\nneed = ['db', 'redis', 'mq', 's3']\nwith ExitStack() as stack:\n    rs = [stack.enter_context(Res(n)) for n in need]\n    print('  在用:', [r.n for r in rs])\n# 实跑：  打开 db / 打开 redis / 打开 mq / 打开 s3\n#         在用: ['db', 'redis', 'mq', 's3']\n#         关闭 s3 / 关闭 mq / 关闭 redis / 关闭 db   <- 相反顺序\n\n# 中途失败：只关已进入的\nclass Flaky:\n    def __init__(self, n, fail=False): self.n = n; self.fail = fail\n    def __enter__(self):\n        print(f'  打开 {self.n}')\n        if self.fail: raise OSError(f'{self.n} 连不上')\n        return self\n    def __exit__(self, *a):\n        print(f'  关闭 {self.n}'); return False\n\ntry:\n    with ExitStack() as st:\n        st.enter_context(Flaky('db'))\n        st.enter_context(Flaky('redis', fail=True))\n        st.enter_context(Flaky('mq'))\nexcept OSError as e:\n    print('  异常:', e)\n# 实跑：  打开 db / 打开 redis / 关闭 db / 异常: redis 连不上\n#         <- mq 从未打开，所以没有多余的「关闭 mq」\n\n# callback：注册任意清理函数，LIFO\nlog = []\nwith ExitStack() as st:\n    st.callback(log.append, 'A')\n    st.callback(log.append, 'B')\n    st.callback(log.append, 'C')\nprint('  log =', log)\n# 实跑：  log = ['C', 'B', 'A']\n\n# pop_all：把清理权交给外层\nlog2 = []\nwith ExitStack() as outer:\n    with ExitStack() as inner:\n        inner.callback(log2.append, 'X')\n        inner.callback(log2.append, 'Y')\n        moved = inner.pop_all()      # 搬走，inner 退出时不再执行\n    print('  inner 退出后 log2 =', log2)     # []\n    outer.push(moved)\nprint('  outer 退出后 log2 =', log2)         # ['Y', 'X']",
+      "codeLang": "python",
+      "tips": [
+        "循环里 `for cm in managers: stack.enter_context(cm)`——数量不定一律上 `ExitStack`，不要手写 `exit_funcs` 列表 + `finally` 循环。",
+        "`ExitStack` 的关闭是 LIFO，注册顺序就是依赖顺序：被依赖的先注册。",
+        "要把资源的所有权转出函数，用 `pop_all()` 返回新栈交给调用方 `with`，别直接 `return` 一个裸资源。"
+      ],
+      "pitfalls": [
+        "用 `ExitStack` 却在外层又套一层 `try/finally` 手动关闭同一批资源——关两次，第二次抛 `ValueError` 盖掉真正的错误。",
+        "`stack.callback` 里抛异常：后续回调仍会执行，但最终抛出去的是最后一个异常，前面的被压进 `__context__` 链，排查时容易漏。",
+        "以为 `pop_all()` 会执行清理——它只转移所有权，一次回调都不跑；忘了给新栈配 `with` 就是纯泄漏。"
+      ]
+    }
+  ]
+}

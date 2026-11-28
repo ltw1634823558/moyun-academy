@@ -1,0 +1,77 @@
+{
+  "kp_id": "D1.6.020.001",
+  "sections": [
+    {
+      "title": "调用不执行：生成器函数被调用时，函数体一行都没跑",
+      "body": "普通函数调用是「建帧、跑完、返回一个值」三步连在一起；生成器函数调用只做第一步的一半——**建一个对象，然后立刻返回**。实测最能钉住这一点：`g = worker()` 之后，函数体里第一条语句打的标记还是空的（`log == []`），但 `type(worker).__name__` 仍然是 `'function'`，`g.gi_frame` 已经不是 `None`，说明有一个栈帧被造出来了，只是还没启动。\n\n推进的语义是**跑到下一个 `yield` 然后就地冻结**。`next(g)` 第一次返回 `10`，此时 `log == ['进入函数体']`、帧里 `a` 是 `10`；第二次返回 `15`，`log` 多了一项 `'恢复执行'`、帧里 `a` 变成 `15`。注意第二次的 `a` 是从 `10` 加出来的，不是从头算的——**局部变量连同上一次执行到的位置一起被保留**（`gi_frame.f_locals` 和 `f_lineno` 都能看到）。函数体跑完之后抛 `StopIteration`，同时 `gi_frame` 变成 `None`，帧被销毁，之后再 `next` 一直抛 `StopIteration`。\n\n为什么必须设计成这样：调用栈上的帧在函数返回时必然销毁，你要「暂停在函数中间」就不可能把状态留在栈上，只能整个搬进一个堆对象。**这才是 `yield` 的机制根源——它把调用栈搬进了堆。** 反过来说，如果不用 `yield` 做同一件事，你得写一个类，把每个局部变量搬成实例属性，再用一个 `state` 字段记录「下次从哪个分支接着跑」，每次 `next` 进来先 `if state == 3: ...`。手写状态机能做到，但那是把控制流摊平成数据，改一次逻辑要改三处。生成器让你用「直着写」的代码拿到「能暂停」的对象。",
+      "code": "log = []\ndef worker():\n    log.append('进入函数体')\n    a = 10\n    yield a\n    log.append('恢复执行')\n    a += 5\n    yield a\n    log.append('函数体结束')\n\nprint('worker 是函数:', type(worker).__name__)          # worker 是函数: function\ng = worker()\nprint('调用后 log =', log, '| 有栈帧 =', g.gi_frame is not None)\n# 调用后 log = [] | 有栈帧 = True      —— 函数体一行都没跑\nprint('next #1 ->', next(g), '| log =', log, '| 局部 a =', g.gi_frame.f_locals['a'])\n# next #1 -> 10 | log = ['进入函数体'] | 局部 a = 10\nprint('next #2 ->', next(g), '| log =', log, '| 局部 a =', g.gi_frame.f_locals['a'])\n# next #2 -> 15 | log = ['进入函数体', '恢复执行'] | 局部 a = 15\ntry:\n    next(g)\nexcept StopIteration as e:\n    print('next #3 -> StopIteration(value=%r)' % e.value, '| log =', log, '| 帧已销毁 =', g.gi_frame is None)\n# next #3 -> StopIteration(value=None) | log = ['进入函数体', '恢复执行', '函数体结束'] | 帧已销毁 = True",
+      "codeLang": "python",
+      "tips": [
+        "「创建生成器」和「执行生成器」是两个时刻。任何写在函数体里的副作用（打日志、开文件、校验参数）都只在第一次 `next` 时发生，把它当构造函数用会拿到空结果。",
+        "判断「它跑到哪儿了」最快的两个现场手法：`g.gi_frame.f_lineno` 看行号，`g.gi_frame.f_locals` 看局部变量——这两样就是被冻结的状态本体。"
+      ],
+      "pitfalls": [
+        "把「打开资源 + 校验输入」写在生成器函数体开头，然后在调用那一行就去读打开的文件对象——那时文件还没打开，`NameError` 或 `None`。要立即生效就必须把前半段拆成普通函数，在函数外先做完再传进去。",
+        "以为 `next(g)` 是「执行到 return」，于是在第一个 `yield` 后面写收尾逻辑；正常消费完后代码从没跑到过那里，直到有人发现收尾没做。"
+      ]
+    },
+    {
+      "title": "send() 的双向通道：值进的是「当前暂停的那个 yield 表达式」",
+      "body": "`yield` 是双向的：往外交一个值，同时也是一次「等值进来」的表达式。`next(g)` 严格等价于 `g.send(None)`——两者都是「把 `None` 送进那个 yield 表达式，同时取走它吐出的值」。\n\n看 `x = yield avg` 这一行要拆成两个时刻读：**执行到这一行时**，先把 `avg` 的当前值交出去然后冻结在这里；**下次 `send(v)` 被调用时**，整个 `yield avg` 表达式的结果就是 `v`，才赋给 `x` 并往下跑。实测一个有状态求平均的生成器：`next` 启动拿到 `None`（还没有样本），`send(10)` 返回 `10.0`，`send(20)` 返回 `15.0`，`send(30)` 返回 `20.0`。每次 `send` 的返回值都是下一次 `yield` 吐出的值，而传进去的值成为上一次 `yield` 的结果——**送礼和收礼不是同一次**，这是初学 `send` 最容易错位的地方。\n\n**第一次必须送 `None`。** 刚创建的生成器执行流还停在函数头，根本没有任何「暂停中的 `yield` 表达式」可以接收值，所以 `c.send(10)` 直接抛 `TypeError: can't send non-None value to a just-started generator`。这条错误文案说的是「刚启动的生成器不能接收非 `None` 值」，**没有提示「你应该先 `next` 一次」**，所以现场很容易被误读成「send 的参数类型不对」而跑去改数据类型。工程上的解法是「预激」（priming）：用一个装饰器统一 `next(g)` 一次，让调用方拿到的生成器永远处于能 `send` 的状态——实测预激后的计数器 `k.send(5) return 5`、再 `k.send(5)` 返回 `10`，调用方不用知道启动这回事。\n\n为什么不用回调或队列做这件事：`send` 是同步的——调用方和被调方在同一条线程里交替推进，一次 `send` 就是一次直接跳转，没有锁、没有队列、没有调度延迟。代价也在这里：它本质是「对同一个栈帧的两次调用」，所以既不能跨线程用，也不能在 `send` 之后重入。",
+      "code": "def averager():\n    total, count, avg = 0.0, 0, None\n    while True:\n        x = yield avg        # 先把 avg 送出去，再冻结在这一行等下一次 send\n        total += x\n        count += 1\n        avg = round(total / count, 2)\n\nc = averager()\ntry:\n    c.send(10)\nexcept TypeError as e:\n    print('首次 send(10) ->', e)\n# 首次 send(10) -> can't send non-None value to a just-started generator\nprint('用 next 启动 ->', next(c))          # 用 next 启动 -> None\nprint('send(10) ->', c.send(10))           # send(10) -> 10.0\nprint('send(20) ->', c.send(20))           # send(20) -> 15.0\nprint('send(30) ->', c.send(30))           # send(30) -> 20.0\n\nd = averager()\nprint('首次 send(None) ->', d.send(None))  # 首次 send(None) -> None   —— 等价于 next\n\ndef primed(fn):\n    def wrapper(*a, **kw):\n        g = fn(*a, **kw)\n        next(g)               # 统一预激，调用方拿到即可 send\n        return g\n    return wrapper\n\n@primed\ndef counter():\n    n = 0\n    while True:\n        step = yield n\n        n += step\n\nk = counter()\nprint('预激后直接 send ->', k.send(5), k.send(5))   # 预激后直接 send -> 5 10",
+      "codeLang": "python",
+      "tips": [
+        "读到 `x = yield v` 就问两句：这次 `send` 的返回值是 `v`，下次 `send` 传进来的值才成为 `x`。返回值永远比入参「早一轮」。",
+        "任何要暴露给调用方 `send` 的生成器，都在创建处即时 `next(g)` 一次（或用预激装饰器）。把「先 next 再 send」的规约留在文档里，早晚有人漏。"
+      ],
+      "pitfalls": [
+        "把 `send` 当成「给生成器发命令」，于是第一次就 `g.send(cmd)`——抛 `TypeError`，文案里没有 `next` 字样，排查方向被带到参数类型上。",
+        "以为 `send(v)` 的返回值就是刚传进去的 `v`，写 `new_state = g.send(new_state)` 自我赋值，状态看着「没变」，其实是取到了上一个 `yield` 吐出的旧值。",
+        "在 `send` 之后对同一个生成器再用 `for` 循环消费——`send` 已经把执行流推过了一个 `yield`，循环从下一个开始，前面的元素凭空消失。"
+      ]
+    },
+    {
+      "title": "yield from 不是循环的语法糖：它转发的是控制信号，不转发就丢",
+      "body": "手写 `for v in sub(): yield v` 看起来和 `yield from sub()` 一模一样：产出的值序列完全相同，前几个 `next` 的结果也完全相同。差别在**「往里送的东西」和「最后的返回值」**——这两样在 `for` 循环里没有落脚点。\n\n实测对照。子生成器是一个累加器，接收 `send`、`None` 时 `return total`。用 `for` 循环包一层：`next` 拿到 `0` 之后 `m.send(5)` **直接抛 `StopIteration`**，子生成器实际收到的记录是**空列表**——那个 `5` 被送进了外层那个裸 `yield v`，没人接收就被丢掉，紧接着 `for` 往子生成器要下一个值，子生成器收到的是等价的 `None`，于是立刻 `return`，整条流当场结束。换成 `yield from`：`d.send(5)` 返回 `5`、`d.send(7)` 返回 `12`，子生成器记录是 `[5, 7]`，最后 `d.send(None)` 抛的 `StopIteration.value` 是 `12`——**`yield from` 表达式的值就是被委托生成器的 `return` 值**，这是 `for` 循环根本拿不到的东西（`for` 会把 `StopIteration` 吃掉）。\n\n`throw` 的差异更刺眼。同样的子生成器，内部有 `except ValueError` 和 `finally`：手写循环 `mm.throw(ValueError('boom'))` 后，子生成器的记录只有 `['finally']`——异常被扔在外层那个裸 `yield` 位置上，子生成器的 `except` 分支压根没被唤醒，它只是被当垃圾关掉时跑了 `finally`；而 `yield from` 版记录是 `[('caught', 'boom'), 'finally']`，异常被原样送进子生成器的暂停点，走完它的完整异常处理再向外传播。`close()` 两者都会触发 `finally`（实测都是 `['finally']`），所以这一项容易让人误判「差不多」。\n\n结论很硬：**`yield from` 是委托协议，`for` 循环只是搬运产出值。** 只要被委托的生成器需要接收 `send` / `throw`（协程式用法），或者它的 `return` 值有语义（子任务返回结果），就必须用 `yield from`；写 `for` 循环会让「往里送」和「带出来」两条通道同时静默失效。",
+      "code": "got = []\n\ndef acc():\n    total = 0\n    while True:\n        x = yield total\n        if x is None:\n            return total          # return 值会进入 StopIteration.value\n        got.append(x)\n        total += x\n\ndef manual():\n    for v in acc():               # 只转发「产出的值」\n        yield v\n\ndef delegate():\n    return (yield from acc())\n\nm = manual()\nprint('manual next ->', next(m))          # manual next -> 0\ntry:\n    m.send(5)\nexcept StopIteration:\n    print('manual send(5) -> StopIteration，值被丢弃')\n# manual send(5) -> StopIteration，值被丢弃\nprint('手写循环里子生成器收到 =', got)      # 手写循环里子生成器收到 = []\n\ngot.clear()\nd = delegate()\nprint('delegate next ->', next(d))        # delegate next -> 0\nprint('delegate send(5) ->', d.send(5))   # delegate send(5) -> 5\nprint('delegate send(7) ->', d.send(7))   # delegate send(7) -> 12\nprint('yield from 时子生成器收到 =', got)  # yield from 时子生成器收到 = [5, 7]\ntry:\n    d.send(None)\nexcept StopIteration as e:\n    print('StopIteration.value =', e.value)   # StopIteration.value = 12\n\ncmds = []\ndef sub():\n    try:\n        while True:\n            yield 'x'\n    except ValueError as e:\n        cmds.append(('caught', str(e)))\n        raise\n    finally:\n        cmds.append('finally')\n\ndef manual2():\n    for v in sub():\n        yield v\n\ndef delegate2():\n    yield from sub()\n\nmm = manual2(); next(mm)\ntry:\n    mm.throw(ValueError('boom'))\nexcept ValueError as e:\n    print('手写循环 throw ->', e, '| 子生成器记录 =', cmds)\n# 手写循环 throw -> boom | 子生成器记录 = ['finally']     —— except 分支没被唤醒\n\ncmds.clear()\ndd = delegate2(); next(dd)\ntry:\n    dd.throw(ValueError('boom'))\nexcept ValueError as e:\n    print('yield from throw ->', e, '| 子生成器记录 =', cmds)\n# yield from throw -> boom | 子生成器记录 = [('caught', 'boom'), 'finally']",
+      "codeLang": "python",
+      "tips": [
+        "判断该写哪种：只是「把子生成器的值搬出来」用 `for` 循环足够；但子生成器有 `return` 值、或被 `send` / `throw`，就必须 `yield from`，否则那两条通道会静默失效。",
+        "`yield from` 表达式的值就是子生成器的 `return` 值，写 `result = yield from subtask()` 就能像调用函数一样拿到「子任务的返回值」，这是生成器写出「协程分层」的基础。"
+      ],
+      "pitfalls": [
+        "把 `yield from` 改写成 `for` 循环做「等价重构」，产出的值一模一样，测试也过，但所有 `send` 从此都变成「第一发就把流打完」，表现为「只处理了一条数据」。",
+        "以为 `close()` 在两种写法下都转发，于是只看 `close` 的行为就判断手写循环等价——真正的差别在 `throw` 和 `return` 值上，`close` 恰好是少数看起来没差异的项。"
+      ]
+    },
+    {
+      "title": "return 与清理：值走 StopIteration，资源走 GeneratorExit",
+      "body": "生成器里的 `return value` 不是「返回值」，是「结束信号 + 附带一个值」。这个值被塞进 `StopIteration.value`：实测 `fin(21)` 先 `yield 1`，再 `next` 时抛 `StopIteration`，`e.value` 是 `42`。手动 `try/except StopIteration` 能拿到；`yield from` 会自动把它变成表达式的结果（上一节）；而 **`for` 循环永远拿不到**——`[v for v in fin(1)]` 得到 `[1]`，`42` 被 `for` 吞掉了。这就是为什么「生成器函数里 `return 值`」在 Py3 常被打上「没用」的标签，实际上它只在 `yield from` / 手动捕获的场景有意义。\n\n清理的机制是另一条路：`close()` 在**当前暂停的那个 `yield` 位置抛 `GeneratorExit`**，这是一个 `BaseException` 的子类，正常会被 `finally` 接住。实测：生成器里 `try: yield 1; yield 2 finally: trace.append('释放')`，`next` 一次后 `close()`，`trace` 变成 `['打开', '释放']`，`gi_frame` 变成 `None`；再 `close()` 一次什么也不再发生（**幂等**）；对一个从未启动的生成器 `close()` 返回 `None` 且 `trace` 一项都不增加（实测仍是上一步那两条）——**函数体没跑过，就没有资源要释放，也就没有 `finally` 可跑**。\n\n两条硬规约由此推出。第一，**`finally` 里不能 `yield`**：实测 `b.close()` 抛 `RuntimeError: generator ignored GeneratorExit`——关闭过程本身要求生成器尽快退出，你在这里又产出值，解释器只能报错。清理代码只做清理，不要往里塞产出。第二，**`close()` 是资源释放的唯一保证，GC 不是**：实测把生成器放进 `cache = {'g': holder()}` 并 `next` 一次，`trace` 永远是 `['打开']`——只要有引用挂着，`finally` 就永不执行；而同样取出名字（`g = holder(); next(g)`）后 `del g` 再 `gc.collect()`，`trace` 立刻变成 `['打开', '释放']`。也就是说，泄漏的条件不是「忘记 `close`」，而是「忘记 `close` **且** 引用一直被长生命周期的东西（缓存、类属性、模块级变量）拿着」。正解是 `with contextlib.closing(gen)` 或 `try: ... finally: gen.close()`——实测 `closing` 退出时 `trace` 是 `['打开', '释放']`，和手写 `finally` 等价。",
+      "code": "def fin(n):\n    yield 1\n    return n * 2\n\nf = fin(21)\nprint('next ->', next(f))                          # next -> 1\ntry:\n    next(f)\nexcept StopIteration as e:\n    print('StopIteration.value =', e.value)        # StopIteration.value = 42\nprint('for 循环拿不到 return 值:', [v for v in fin(1)])   # for 循环拿不到 return 值: [1]\n\ntrace = []\ndef res():\n    trace.append('打开')\n    try:\n        yield 1\n        yield 2\n    finally:\n        trace.append('释放')\n\ng = res(); next(g); g.close()\nprint('close 后 =', trace, '| gi_frame =', g.gi_frame)\n# close 后 = ['打开', '释放'] | gi_frame = None\ng.close()\nprint('二次 close 幂等 =', trace)                 # 二次 close 幂等 = ['打开', '释放']\n\nz = res()\nprint('未启动就 close ->', z.close(), '| trace =', trace)\n# 未启动就 close -> None | trace = ['打开', '释放']    —— 一项都没加，函数体没跑过\n\ndef bad():\n    try:\n        yield 1\n    finally:\n        yield 99\n\nb = bad(); next(b)\ntry:\n    b.close()\nexcept RuntimeError as e:\n    print('finally 里 yield ->', e)               # finally 里 yield -> generator ignored GeneratorExit\n\nimport contextlib\ntrace.clear()\nwith contextlib.closing(res()) as c:\n    next(c)\nprint('closing 退出后 =', trace)                  # closing 退出后 = ['打开', '释放']",
+      "codeLang": "python",
+      "tips": [
+        "生成器要`return 值`，消费端就必须是 `yield from` 或手动 `except StopIteration as e: e.value`；用 `for` 消费那个值会消失，且不报错。",
+        "把 `close()` 放在 `try/finally` 或 `contextlib.closing` 里，不要依赖 GC。判断标准：这个生成器是否可能被存进缓存、类属性、模块级变量——只要「可能」，就必须显式关。"
+      ],
+      "pitfalls": [
+        "写 `try: ... yield ... finally: yield 收尾日志`，正常遍历时没问题，一被 `close()` 就抛 `RuntimeError: generator ignored GeneratorExit`——而这个路径恰好是最需要在生产里稳定的一路径。",
+        "认为「`finally` 写了就一定会执行」。生成器被缓存持有、只消费了一部分时，`finally` 一次都不会跑，日志里看资源从头到尾「没释放也没报错」。",
+        "对已经 `return` 过的生成器再 `close()` 或再 `send`——`close` 无害（幂等），`send` 抛 `StopIteration`，而被这段代码包在 `except Exception` 里的失败会被无声吞掉。"
+      ]
+    },
+    {
+      "title": "三个高频事故的现场形状：怎么在十分钟内认出来",
+      "body": "这三条的共同点值得先说：**它们都不在「你改的那一行」报错**，症状出现在下游、表现为「数据少了」「资源没放」「莫名 TypeError」，所以排查方向天然被带偏。\n\n**一、只能遍历一次。** `n = nums()` 之后连做两次 `list(n)`，实测是 `[0, 1, 2]` 和 `[]`——**第二次拿到空且不抛任何异常**。这不是「缓存没命中」，是迭代器已经被耗尽。现场形状：日志里某段处理「0 条」，而筛选条件看起来毫无问题；或者两个下游各自遍历一遍，第二个永远空。识别手法很轻：在那个可疑对象上打一句 `iter(x) is x`，`True` 说明它本身就是迭代器，只能用一次；`False` 才是容器。\n\n**二、`try/finally` 写了但从不 `close`。** 实测把生成器塞进 `cache` 只 `next` 一次，`finally` 里的释放**一次都没跑**（`trace` 只有 `['打开']`），需要 `cache['g'].close()` 才补上。现场形状：跑久了内存/句柄一直涨，但没有任何异常，日志里连「打开」都只有一次——因为那条流压根没走到头。注意一个反直觉的对照：**不取名字的临时对象反而安全**——`for v in holder(): break` 实测 `trace` 是 `['打开', '释放']`，CPython 的引用计数当场就把它回收了；出事的是被「取名字 + 长期持有」的那一种。\n\n**三、`send` 首传非 `None`。** 抛的是 `TypeError: can't send non-None value to a just-started generator`，文案里没有 `next` 这个词。现场形状：一处 `TypeError`，追进去发现生成器确实是对的，于是去查参数类型；而真正的修法是调用方先 `next()` 一次（或用预激装饰器统一处理）。这三条一起记：**报错的地方不是犯错的地方，迭代器的错误几乎总在下游显形。**",
+      "code": "import gc\n\n# 事故一：第二次遍历拿到空，不报错\ndef nums():\n    yield from range(3)\nn = nums()\nprint(list(n), list(n))                 # [0, 1, 2] []\nprint('它自己是迭代器吗:', iter(n) is n)  # 它自己是迭代器吗: True\n\n# 事故二：被缓存持有 + 从不 close -> finally 永不执行\ntrace = []\ndef holder():\n    trace.append('打开')\n    try:\n        yield 1\n        yield 2\n    finally:\n        trace.append('释放')\n\ncache = {'g': holder()}\nnext(cache['g'])\nprint('缓存持有中 =', trace)              # 缓存持有中 = ['打开']\ncache['g'].close()\nprint('显式 close 后 =', trace)           # 显式 close 后 = ['打开', '释放']\n\ntrace.clear()\ng = holder(); next(g)\nfor v in g:\n    break\nprint('break 后 =', trace, '| 帧还在 =', g.gi_frame is not None)\n# break 后 = ['打开'] | 帧还在 = True   —— 取名字的必须显式关\ndel g\ngc.collect()\nprint('del 后 =', trace)                  # del 后 = ['打开', '释放']\n\ntrace.clear()\nfor v in holder():                        # 不取名字的临时对象由引用计数当即回收\n    break\nprint('不取名字的临时对象 =', trace)       # 不取名字的临时对象 = ['打开', '释放']\n\n# 事故三：首传非 None\ndef echo():\n    while True:\n        v = yield\n        if v is None:\n            return\n        print('收到', v)\n\ntry:\n    echo().send('cmd')\nexcept TypeError as e:\n    print('首传 ->', e)\n# 首传 -> can't send non-None value to a just-started generator",
+      "codeLang": "python",
+      "tips": [
+        "「数据凭空变少」先做两件事：确认这个对象 `iter(x) is x`，再 grep 谁在它前面消费过（`list`、`sum`、`any`、`for`、推导式都算）。",
+        "「资源不释放但也没报错」先找引用：生成器是否被存进了缓存、类属性或模块级变量。只要「是」，就补 `try/finally: g.close()`，别指望 GC。"
+      ],
+      "pitfalls": [
+        "在 `except Exception` 里把 `send` 的 `TypeError` 吞掉重试，重试仍然首传非 `None`，于是变成死循环或「一直没反应」，日志里只有一堆重复的重试记录。",
+        "把生成器当「可以随便再跑一遍的查询」写进工具函数并缓存返回值，第二次调用方拿到空列表后去查数据库，查了半小时——数据库完全正常。"
+      ]
+    }
+  ]
+}
