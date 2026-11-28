@@ -166,6 +166,57 @@ def audit_code_material(content: dict) -> dict:
     }
 
 
+def audit_card_quality() -> dict:
+    """题目质量检查：目标题、代码片段标题、判断题答案分布。
+
+    这三项都是真实发生过的问题：
+    1. **目标题**：1003 道「以下哪项是「X」的能力目标？」——测的是背目录，不是技术
+    2. **代码片段标题**：40 个知识点名被写成 `console.log([1,2,3].reduce((` 这类代码
+    3. **判断题一边倒**：877/977 答案是「正确」，全选「正确」能拿 90% 分
+    """
+    import collections
+    goal_cards = 0
+    empty_expl = 0
+    code_titles = []
+    judge_answers = collections.Counter()
+
+    for path in sorted(CONTENT_DIR.glob('*.json')):
+        pkg = json.loads(path.read_text(encoding='utf-8'))
+        for kp in pkg.get('knowledge_points') or []:
+            t = kp.get('title', '')
+            # 排除合法的复杂度写法（O(n log n)、O(1)）与常见术语括号
+            probe = re.sub(r'O\([^)]*\)', '', t)
+            probe = re.sub(r'（[^）]*）', '', probe)
+            probe = re.sub(r'\([^)]*\)', '', probe)
+            if re.search(r'[(){}\[\]=<>]', probe) or probe.rstrip().endswith(('(', '（', '=', '=>')):
+                code_titles.append((kp['kp_id'], t))
+        pools = []
+        for kp in pkg.get('knowledge_points') or []:
+            pools += kp.get('cards') or []
+        for sup in pkg.get('card_supplements') or []:
+            pools += sup.get('cards') or []
+        for c in pools:
+            q = c.get('question') or ''
+            if '能力目标' in q or '的能力目标是' in q:
+                goal_cards += 1
+            if not (c.get('explanation') or '').strip():
+                empty_expl += 1
+            if c.get('type') == 'C3':
+                judge_answers[c.get('answer')] += 1
+
+    ok = judge_answers.get('正确', 0)
+    ng = judge_answers.get('错误', 0)
+    true_ratio = ok / max(ok + ng, 1)
+
+    return {
+        'goal_cards': goal_cards,
+        'empty_explanation': empty_expl,
+        'code_style_titles': code_titles,
+        'judge_true_ratio': round(true_ratio, 4),
+        'judge_counts': dict(judge_answers),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--gate", action="store_true", help="覆盖率不达标则非零退出")
@@ -238,6 +289,11 @@ def main() -> int:
         print(f"标题被题干截断  {len(truncated)}")
         print(f"代码语言错配    {len(code_audit['lang_mismatch'])}")
         print(f"章节主题误挂    {len(code_audit['topic_mismatch'])}")
+        card_q = audit_card_quality()
+        print(f"能力目标型垃圾题 {card_q['goal_cards']}")
+        print(f"代码片段标题    {len(card_q['code_style_titles'])}")
+        print(f"空解析          {card_q['empty_explanation']}")
+        print(f"判断题「正确」占比 {card_q['judge_true_ratio'] * 100:.1f}%  {card_q['judge_counts']}")
         for kp_id, title, tl, cl in code_audit['lang_mismatch'][:5]:
             print(f"  {kp_id}  {title[:26]}  标题={tl} 代码={cl}")
         for kp_id, title in code_audit['topic_mismatch'][:5]:
@@ -255,6 +311,18 @@ def main() -> int:
         if lesson_cov < MIN_LESSON_COVERAGE:
             failures.append(
                 f"讲义覆盖率 {lesson_cov * 100:.1f}% < 要求 {MIN_LESSON_COVERAGE * 100:.0f}%"
+            )
+        cq = audit_card_quality()
+        if cq['goal_cards'] > 0:
+            failures.append(f"仍有 {cq['goal_cards']} 道「能力目标型」垃圾题")
+        if cq['code_style_titles']:
+            failures.append(f"仍有 {len(cq['code_style_titles'])} 个知识点标题是代码片段")
+        if cq['empty_explanation'] > 0:
+            failures.append(f"有 {cq['empty_explanation']} 张卡解析为空")
+        if cq['judge_true_ratio'] > 0.70 or cq['judge_true_ratio'] < 0.30:
+            failures.append(
+                f"判断题答案分布失衡：正确占 {cq['judge_true_ratio'] * 100:.1f}%"
+                f"（应在 30%~70%）——用户可能靠全选一边刷分"
             )
         if code_audit['lang_mismatch']:
             failures.append(f"存在 {len(code_audit['lang_mismatch'])} 处代码语言错配")
