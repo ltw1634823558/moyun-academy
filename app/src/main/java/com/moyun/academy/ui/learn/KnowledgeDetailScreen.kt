@@ -256,29 +256,13 @@ private fun SectionBlock(index: Int, section: KpSection) {
                     )
                 }
 
-            // 代码块
+            // 代码块：IDE 风格（行号 + 语法着色 + 复制 + 折叠）
             section.code?.takeIf { it.isNotBlank() }?.let { code ->
-                Spacer(Modifier.height(2.dp))
-                if (section.codeLang.isNotBlank()) {
-                    Text(
-                        section.codeLang,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(bottom = 4.dp)
-                    )
-                }
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        code,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(12.dp)
-                    )
-                }
+                Spacer(Modifier.height(4.dp))
+                com.moyun.academy.ui.components.CodeBlock(
+                    code = code,
+                    language = section.codeLang
+                )
                 Spacer(Modifier.height(10.dp))
             }
 
