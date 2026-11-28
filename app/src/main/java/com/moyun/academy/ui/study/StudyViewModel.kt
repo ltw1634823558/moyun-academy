@@ -28,6 +28,30 @@ data class AnswerFeedback(
     val selected: List<Int>
 )
 
+/**
+ * 从恢复的会话推导出「本题已答、等待进入下一题」时应有的反馈态。
+ *
+ * 抽成纯函数是为了能 JVM 单测：这条规则曾经错得很隐蔽——界面靠
+ * `feedback == null` 决定底部按钮显示「提交」还是「下一题」，而恢复
+ * RESOLVE 态时忘了还原 feedback，于是按钮显示"提交"却永远点不动
+ * （answer() 首行因 phase 不符直接 return）。真机上表现为"提交按钮失效"。
+ *
+ * @return phase=RESOLVE 且能对上当前卡的历史作答时返回反馈；否则 null。
+ */
+internal fun feedbackForRestored(state: StudySession): AnswerFeedback? {
+    if (state.phase != StudySession.Phase.RESOLVE) return null
+    val card = state.currentCard ?: return null
+    val log = state.logs.lastOrNull() ?: return null
+    if (log.cardId != card.cardId) return null
+    return AnswerFeedback(
+        cardId = card.cardId,
+        correct = log.correct,
+        correctIndexes = card.correctOptionIndexes,
+        explanation = card.explanation,
+        selected = emptyList()
+    )
+}
+
 /** 结算数据（携带回炉结果，供结算页展示）。 */
 data class SettleUi(
     val result: StudyResult,
@@ -143,11 +167,24 @@ class StudyViewModel @Inject constructor(
         }
     }
 
-    /** 退出重进：尝试恢复上次未完成的会话。 */
+    /**
+     * 退出重进：尝试恢复上次未完成的会话。
+     *
+     * 恢复 RESOLVE 态必须把 feedback 一起还原：界面靠 `feedback == null` 决定
+     * 底部按钮是「提交」还是「下一题」。本题已答过（phase=RESOLVE）却给 null
+     * feedback，界面会显示「提交」，而 [answer] 首行就因 phase 不符直接 return——
+     * 用户点多少次都没反应（真机上就是这个表现）。
+     * 历史答案在 session.logs 里，缺的解析文本用当前卡的 explanation 补。
+     */
     fun restore(): Boolean {
         val restored = sessionStore.load() ?: return false
         cardStartAt = System.currentTimeMillis()
-        _ui.value = StudyUiState(loading = false, session = restored.state)
+        val state = restored.state
+        _ui.value = StudyUiState(
+            loading = false,
+            session = state,
+            feedback = feedbackForRestored(state)
+        )
         return true
     }
 
