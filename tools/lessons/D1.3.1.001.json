@@ -1,0 +1,85 @@
+{
+  "kp_id": "D1.3.1.001",
+  "sections": [
+    {
+      "title": "封装封的是「谁能改状态」，不是「加个 getter」",
+      "body": "`_items` 前面加条下划线、再补一个 `items()` 把它返回出去——这不是封装，只是给变量换了个名字。封装唯一有意义的产出是：**类的内部状态在任何时刻都满足它的不变量，而这条保证不受调用方影响**。\n\n用购物车验一遍：`total` 是独立算出来的字段，`items()` 裸返回内部列表。调用方一句 `.clear()` 之后，物品空了、`total` 还是 8——两个字段互相矛盾，而类自己毫无察觉。报错不会发生在 clear 那一行，会出现在三天后「总价非零但商品为空」的结算逻辑里，离 bug 现场几百行。\n\nPython 没有访问控制：下划线是约定，解释器不拦（外部 `c._items.clear()` 照样生效）；`__key` 的 name mangling 也只是把名字改成 `_Secret__key`，`dir()` 里一眼可见，外部赋值照样成功。所以「私有」在 Python 里靠的是**边界设计**，不是关键字：想让它不被改，就别把可变对象交出去。\n\n正解有两种，代价不一样。拿 1000 元素的列表、2000 次调用实测：裸引用 0.2ms，`list(self._items)` 拷贝 4.6ms，`tuple(...)` 也是 4.6ms。拷贝是 O(n)，每次调用都付；`MappingProxyType` 这类视图是 O(1)，但它**不是快照**——底层 dict 改了，视图跟着变。所以选择取决于你要「防改」还是要「某个时刻的一致视图」，而不管选哪个，都别在大对象的高频 getter 里偷偷拷一份：把 O(n) 藏在看起来像属性的方法背后，是最典型的性能刺客。",
+      "code": "class Cart:\n    def __init__(self):\n        self._items = [(\"apple\", 3), (\"milk\", 5)]\n        self._total = 8\n\n    def total(self):\n        return self._total\n\n    def items(self):\n        return self._items          # 裸返回：边界没了\n\nc = Cart()\nc.items().clear()                   # 调用方直接改内部状态\nprint(c.items(), c.total())         # [] 8  —— 空购物车总价 8 元\n\n# 只读视图：改不动，但也不是快照\nfrom types import MappingProxyType\nraw = {\"a\": 1}\nview = MappingProxyType(raw)\ntry:\n    view[\"b\"] = 2                  # TypeError: 'mappingproxy' object ...\nexcept TypeError as e:\n    print(e)\nraw[\"c\"] = 3\nprint(dict(view))                   # {'a': 1, 'c': 3} —— 底层改了视图跟着变",
+      "codeLang": "python",
+      "tips": [
+        "判断封装做没做到，只问一句：调用方能不能在不经过你任何方法的情况下让对象状态自相矛盾？能，就是没封住。",
+        "`@property` 只挡住「赋值」这一个动作，挡不住返回内部可变对象；两者要一起用才算边界。",
+        "要对外暴露集合时，选拷贝（保一致、付 O(n)）或只读视图（O(1)、随底层变），别默认裸返回。"
+      ],
+      "pitfalls": [
+        "`def items(self): return self._items` —— 最常见的「伪封装」，`.clear()` / `.append()` / 切片赋值全部穿透。",
+        "把 `__x` 当私有：name mangling 只改名字不改权限，`obj._Class__x = ...` 一定成功；而且它会让子类无法访问，反而制造麻烦。",
+        "在高频调用的 getter 里 `return list(self._big_list)`，热路径上悄悄 O(n)，profile 之前根本想不到是这里。"
+      ]
+    },
+    {
+      "title": "继承的代价是双重耦合，不只是「多写几个 class」",
+      "body": "子类和父类之间同时挂了三条链：**名字解析（父类加一个属性可能改变语义）、方法签名的契约（Override 必须对得上）、`super()` 与 MRO（运行期按方法解析顺序派发）**。父类改一处签名，所有覆盖它的子类都得跟着改，而「所有子类」这个集合散落在十几个包里，没人给你列清单。\n\n这就是脆弱基类问题的最小形态：父类 `save(self, data, dry_run=False)` 加了参数，子类照旧写同名方法但 `super().save(data)`——参数静默丢了，实跑输出 `dry=False`，一声不响。加上转发才打印 `dry=True`。Python 不做签名检查，「父类契约变了」这件事只能靠人对齐，漏一个就是静默错误而不是编译失败。父类不能一改就崩所有子类，是继承最贵的部分。\n\n更隐蔽的一类：父类 `__init__` 里调用了一个子类会覆盖的方法。父类造对象时 `self.setup()` 已经执行，而子类 `__init__` 里给它准备的字段还没赋值，运行期 `AttributeError: 'Child' object has no attribute 'tag'`。修法不是加 try，而是让父类**只初始化自己的状态**，把可覆盖的钩子交给子类在准备好之后显式调用——两段式初始化。\n\n再往上一层是语义问题：继承声明的是 is-a。真实的 `Car` 和 `Engine` 是 has-a，用组合写（`self._engine = Engine()`），实跑 `isinstance(Car(), Engine)` 是 False，这才对。真实的「在 `save` 前后加日志」是横切行为（shares-behavior），用无状态 mixin 拼，mixin 不该有自己的 `__init__`。菱形继承、脆弱基类，都是把 is-a 硬套到 has-a / shares-behavior 上生出来的。",
+      "code": "class Base:\n    def __init__(self):\n        self.setup()                # 陷阱：构造期调用会被覆盖的方法\n        self.ready = True\n\n    def setup(self):\n        self._name = \"base-default\"\n\nclass Child(Base):\n    def __init__(self):\n        super().__init__()\n        self.tag = \"child\"          # 这里才赋值，但 setup 已经跑过了\n\n    def setup(self):\n        self._name = self.tag + \"-name\"    # 此时 tag 还不存在\n\ntry:\n    Child()\nexcept AttributeError as e:\n    print(e)                        # 'Child' object has no attribute 'tag'\n\n# 修法：父类不调虚方法，子类准备完毕后再显式调用\nclass Base2:\n    def __init__(self):\n        self.ready = True\n    def setup(self):\n        self._name = \"base-default\"\n\nclass Child2(Base2):\n    def __init__(self):\n        self.tag = \"child\"          # 先初始化自己\n        super().__init__()          # 再初始化父类\n        self.setup()                # 最后显式触发钩子\n    def setup(self):\n        self._name = self.tag + \"-name\"\n\nprint(Child2()._name)               # child-name",
+      "codeLang": "python",
+      "tips": [
+        "父类构造函数里不要调任何可能被覆盖的方法（Python 文档里的经典告诫）；要留扩展点，改成显式的 `setup()` 由子类自己调。",
+        "改父类方法签名前先 grep 一次 `super().<name>(`，这条搜索就是你的「受影响的子类清单」。",
+        "想加的是「复用」而不是「类型关系」，就直接组合；组合的耦合面只有你显式调用的那几个方法。"
+      ],
+      "pitfalls": [
+        "给具体类加上一层父类「为了以后扩展」，结果每个子类都必须 override 同一个方法——那需要的是参数或函数，不是继承层级。",
+        "mixin 里写 `__init__` 并调用 `super().__init__()`，MRO 一改就把别的类初始化顺序打乱；mixin 保持无状态是它安全的前提。",
+        "多继承只为省几十行代码，最后排查问题时得先打印 `Class.__mro__` 才知道到底跑了谁的实现。"
+      ]
+    },
+    {
+      "title": "多态的全部内容是：调用点只看接口，不看实现",
+      "body": "`sum(s.area() for s in shapes)` 这一行里没有任何类型名。这就是多态的机制本身——调用点只需要知道「有 `area` 这个方法」，不需要知道对象是什么类。**分派发生在对象内部（按实际类型查方法表），不在调用点（按参数做分支）**。\n\n拿 isinstance 链对照，差别不是代码风格：加了第三个类型 `Rect` 之后，isinstance 版本实跑 21.56，多态版本 31.56——差的就是那个忘了补分支的类型，它没报错，静默少算 10。新增类型时，多态版本改的是「新类型自己」，isinstance 版本改的是「别人写好的那个函数」，而且漏改不报警。你把多态换成 isinstance 链，等于亲手焊死「以后每加一个类型都得回来改这里」这条耦合，多态本来要消灭的就是它。\n\n真要按类型分派，Python 的正确表达是 `functools.singledispatch`：默认实现直接 `raise TypeError`，未注册的类型立刻报「未注册的类型 X」，而不是静默算 0；补一个注册函数，调度函数体一行不动就支持新类型。**可扩展 + 漏了就炸**，这两个性质 isinstance 链一个都没有。\n\n所以多态不是「有了继承才有的特性」，它是「调用点与实现解耦」这件事本身。判断代码有没有用上多态，别问有没有父类，问调用点是否依赖具体类型。还要注意分派时机的差别：`singledispatch` 只按第一个参数的实际类型单分派，第二个参数的类型完全不参与；Clojure 的 multimethod 那类多方法才会看全部参数。Java 的重载看似多参数分派，实际是编译期按静态类型选的，运行期根本没有这一步——把它当多态会得出完全错误的扩展结论。",
+      "code": "class Circle:\n    def area(self): return 3.14 * 2 * 2\nclass Square:\n    def area(self): return 3 * 3\nclass Rect:                        # 新加的类型\n    def __init__(self, w, h): self.w, self.h = w, h\n    def area(self): return self.w * self.h\n\ndef total_bad(shapes):\n    t = 0.0\n    for s in shapes:\n        if isinstance(s, Circle):\n            t += 3.14 * 2 * 2\n        elif isinstance(s, Square):\n            t += 3 * 3          # 忘了加 Rect 分支，静默算 0\n    return t\n\ndef total_good(shapes):\n    return sum(s.area() for s in shapes)\n\nshapes = [Circle(), Square(), Rect(2, 5)]\nprint(total_bad(shapes))           # 21.56\nprint(total_good(shapes))          # 31.56\n\nfrom functools import singledispatch\n@singledispatch\ndef area(s): raise TypeError(f\"未注册的类型 {type(s).__name__}\")\n\n@area.register\ndef _(s: Rect): return s.w * s.h\n\ntry:\n    area(object())                 # 漏了就炸，不静默\nexcept TypeError as e:\n    print(e)                       # 未注册的类型 object",
+      "codeLang": "python",
+      "tips": [
+        "写 `isinstance` 分支前先问：这个类型集合未来会变吗？会变就必须用多态或 singledispatch。",
+        "用 `singledispatch` 代替 isinstance 链时，默认实现一定要 `raise TypeError`，否则又会退化成静默算错。",
+        "只做两三个固定类型的分派、且明确不会扩展，isinstance 反而更直白——这是唯一合理的例外。"
+      ],
+      "pitfalls": [
+        "`if isinstance(x, A) ... elif isinstance(x, B) ...` 写在一个共享函数里，每加一个类型都得回来改，还容易漏改。",
+        "用 `type(x) == A` 而不是 `isinstance`：彻底掐死子类，任何代理对象或 mock 都进不来，测试里最先炸。",
+        "以为「多态就是重写（override）」：重写只是提供实现，解耦来自调用点不写类型；光重写不改调用点，耦合一点没少。"
+      ]
+    },
+    {
+      "title": "三种多态必须分开讲：子类型、参数多态、鸭子类型",
+      "body": "混在一起讲会得出错误结论「多态必须有继承」。三种机制解决的是不同问题：\n\n**子类型多态**：靠父类或接口统一类型，运行期按实际类型分派。Java 里 `List<String> l = new ArrayList<>()` 就是——变量类型是 `List`，实际跑的是 `ArrayList` 的实现，`new` 的那一侧决定行为。\n\n**参数多态（泛型）**：靠类型参数，一份代码对很多类型生效，分派在**编译期定型**。C++ 模板编译期展开，Java 泛型编译期擦除、运行期还是同一个 `ArrayList` 类。Python 没有这一层——`list[int]` 只是注解，运行期 `type([])` 仍然是 `list`，`TypeVar` 只对类型检查器有意义。\n\n**鸭子类型**：不看类型只看行为。实跑：`Duck` 和 `Robot` 没有任何共同父类，`call_quack` 对两者都返回字符串。也没有类型可以 `isinstance`——你只能 `hasattr(x, 'quack')`。这正是它的边界：错误发现得晚，方法名拼错要到运行时才炸。\n\n三者的取舍是一把标尺：鸭子类型最灵活、样板最少、报错最晚；泛型最安全但表达力受限（继承层次里塞不进没改过的第三方类）；子类型多态居中。Python 的 `Protocol` 就是给鸭子类型补回静态检查——结构化子类型，写起来像接口、验起来像泛型、运行期零成本、不需要被实现方继承，实跑 `isinstance(Robot(), Quacker)` 是 True。\n\n所以「Java 有前两者、Python 只有后者」不是能力高低，是类型系统的选择：Java 靠名义类型在声明处收紧，Python 靠结构在调用处取舍。讲多态时不分清这三层，学员就会把「`Protocol` 要不要继承」和「接口要不要继承」混成同一个问题。",
+      "code": "# 鸭子类型：没有共同基类也能多态\nclass Duck:\n    def quack(self): return \"duck\"\nclass Robot:\n    def quack(self): return \"robot\"\n\ndef call_quack(x): return x.quack()\nprint(call_quack(Duck()), call_quack(Robot()))   # duck robot\nprint(hasattr(Robot(), 'quack'))                 # True —— 只能这样验\n\n# 结构化子类型：静态检查器认可，运行期零开销\nfrom typing import Protocol, runtime_checkable\n@runtime_checkable\nclass Quacker(Protocol):\n    def quack(self) -> str: ...\n\nprint(isinstance(Robot(), Quacker))              # True —— 没有继承也通过\n\n# 参数多态的假象：注解不影响运行期\nfrom typing import TypeVar\nT = TypeVar('T')\ndef first(xs: list[T]) -> T: return xs[0]\nprint(type([]).__name__)                         # list —— 没有 list[int] 这个类型",
+      "codeLang": "python",
+      "tips": [
+        "Java 教程里「多态靠继承或接口」这句话，是名义类型系统的产物，不能直接搬到 Python。",
+        "跨团队/第三方类型用 `Protocol`（结构），自有类型层级用抽象基类（名义）；前者零侵入，后者能给默认实现。",
+        "`runtime_checkable` 的 `isinstance` 只检查方法名存在，不检查签名——别拿它当接口校验用。"
+      ],
+      "pitfalls": [
+        "说「Python 的泛型」时把 typing 注解当成运行期约束：`list[int]` 里塞字符串，解释器不会拦。",
+        "为了让鸭子类型的对象也能 `isinstance` 判断，硬造一个共同父类——把结构关系改成了继承耦合。",
+        "把 `Protocol` 当真接口去 `class Impl(Quacker)`：能跑，但白白引入了继承依赖，`Protocol` 的价值就在不继承。"
+      ]
+    },
+    {
+      "title": "三者不是平级的：封装管状态，继承管类型关系，多态管调用点",
+      "body": "把它们并排成「三大特性」是误解的源头。三者回答三个正交的问题：封装回答「谁能改状态」，继承回答「代码复用与类型关系」，多态回答「调用点如何解耦」。一旦混成一类，最常见的崩法就是拿继承去做复用。\n\n`class Stack(list): pass` 是最小复现：`sort()` 能把栈内容排序，`pop(0)` 取出来的是队首，`s + [1]` 返回 `list` 而不是 `Stack`，`insert` / `reverse` 一个不少。栈的 LIFO 不变量从对象诞生的第一秒就不存在——因为它继承了 `list` 的**全部公开接口**，而不变量恰恰是靠限制接口维持的。这不是「继承写错了」，是「用继承做复用」这个动作本身错。\n\n正确写法是组合：内部持有 `list`，只暴露 `push` / `pop` / `peek` / `__len__`。实跑 `hasattr(g, 'sort')` 是 False，`peek()` 是 3。**接口面就是不变量的守卫**，这也是封装和继承在同一处交汇的原因：继承会把父类的接口面整体搬过来，你的不变量就再也守不住。\n\n判据可以写得很硬：**如果你说不出「子类在父类之上加了什么约束或什么新语义」，那你要的是复用，不是继承**——用组合或纯函数。反过来，如果只是想让调用点不看具体类型、而类型之间并不共享实现，你连继承都不需要，鸭子类型或 `Protocol` 就够。串起来用才是对的：封装保住每个类型自己的不变量，多态让调用点解耦，继承只在真的表达 is-a 且真的要复用实现时才出场。顺序不能倒——先有边界，再谈替换，最后才是共享。",
+      "code": "class Stack(list):        # 用继承复用 list\n    pass\n\ns = Stack([3, 1, 2])\ns.sort()\nprint(s)                        # [1, 2, 3]   —— 栈被排序\nprint(s.pop(0))                 # 1           —— 取的是队首\nprint(s + [1])                  # [2, 3, 1]   —— 返回 list，不是 Stack\nprint(type(s + [1]).__name__)   # list\nprint(hasattr(s, 'insert'), hasattr(s, 'reverse'))   # True True\n\nclass GoodStack:         # 组合：接口面就是不变量的守卫\n    def __init__(self, items=()):\n        self._items = list(items)\n    def push(self, x): self._items.append(x)\n    def pop(self): return self._items.pop()\n    def peek(self): return self._items[-1]\n    def __len__(self): return len(self._items)\n\ng = GoodStack([1, 2, 3])\nprint(hasattr(g, 'sort'))       # False\nprint(g.peek())                 # 3\n\nclass Engine:\n    def start(self): return \"engine on\"\nclass Car:\n    def __init__(self): self._engine = Engine()   # has-a\n    def start(self): return \"car: \" + self._engine.start()\nprint(Car().start(), isinstance(Car(), Engine))   # car: engine on False",
+      "codeLang": "python",
+      "tips": [
+        "自检句式：「我的子类新增了____约束」——填不上就改成组合。",
+        "继承之后检查一遍父类接口面：有没有不该暴露的写操作漏到子类外面去，栈/队列/有序集合特别容易中招。",
+        "三者的使用顺序：先私有字段 + 受控方法（封装），再统一接口（多态），最后才考虑抽象基类（继承）。"
+      ],
+      "pitfalls": [
+        "`class Stack(list)` / `class Config(dict)` —— 继承内置容器，所有原地修改方法全部穿透，不变量形同虚设。",
+        "为了「共用一段代码」抽父类，把两个本无 is-a 关系的类绑成父子，之后每次改动都要同时顾及两边。",
+        "在 `list` / `dict` 的继承类里只重写 `append` / `__setitem__` 做校验——调用方一句 `list.extend` 或 `dict.update` 就绕过去了。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,95 @@
+{
+  "kp_id": "D1.3.1.002",
+  "sections": [
+    {
+      "title": "判据不是「能不能有实现」，而是契约、状态与继承位",
+      "body": "「接口不能有实现，抽象类可以」这句话在今天的两个主流语言里都不成立：Java 8 之后接口有 `default` 方法，Python 的 `ABC` 也完全可以写成零实现的纯声明。把「有没有方法体」当判据，你在两边都会得出错误的选型结论。\n\n真正的差别有两处，而且都是可观察的：**状态**和**继承位**。接口不能带实例字段、不能在 `__init__` 里写初始化逻辑；抽象类可以，而且这些状态天然被子类共享。接口可以被一个类同时实现多个；抽象类带状态时实践上只能占一个位——Python 语法允许多继承 ABC，但两个各带参数的 `__init__` 一叠加，协作构造的 `super()` 链当场就断（第 3 节有实跑），Java / C# 更是直接用语法封死了多继承类。\n\n所以判据应该换成：**多个不相关的类型，要不要共享同一份代码或同一份状态？** 要，就用抽象类；不要、只是要求它们「长得一样」，就用接口（Python 里是 `Protocol`）。\n\n看下面的实跑：`Repository` 这个抽象类在 `__init__` 里建了 `self._cache`，`MemRepo` 只实现 `get`，就直接拿到了 `get_or_none` 和那份缓存。如果三个存储后端各自抄一遍缓存逻辑，就是三份会分叉的代码——这正是抽象类该承担的事。反过来，假如契约只有一句「必须有 `send(msg)`」，用 `ABC` 就白白占掉一个继承位，还会逼第三方类型为了通过 `isinstance` 去继承你的类。判据落在「共享」上，不是落在语法上。",
+      "code": "from abc import ABC, abstractmethod\n\nclass Repository(ABC):\n    def __init__(self, name):\n        self.name = name\n        self._cache = {}                 # 状态放在抽象类里，子类共享\n\n    @abstractmethod\n    def get(self, key): ...              # 契约：必须实现\n\n    def get_or_none(self, key):          # 共享实现：子类白拿\n        return self._cache.get(key)\n\nclass MemRepo(Repository):\n    def get(self, key):\n        self._cache[key] = f'{self.name}:{key}'\n        return self._cache[key]\n\nr = MemRepo('mem')\nprint(r.get('a'))               # mem:a\nprint(r.get_or_none('a'))       # mem:a\nprint(r.get_or_none('b'))       # None\n\ntry:\n    Repository('x')             # 抽象类把检查放在实例化这一步\nexcept TypeError as e:\n    print(e)\n# Can't instantiate abstract class Repository without an implementation for abstract method 'get'",
+      "codeLang": "python",
+      "tips": [
+        "选型前先问一句：「这些类型之间有共享的状态或代码吗？」答「没有」就不要再想抽象类。",
+        "抽象类占继承位这件事有真实代价：带状态的基类多继承会让 `super().__init__` 的链条断掉，所以实践上只能有一个，而一个类可以满足任意多个 `Protocol`。",
+        "契约设计的第一优先级是「不限制实现方还能成为别的东西」，不是「我能白给多少默认实现」。"
+      ],
+      "pitfalls": [
+        "用「接口里能不能写方法体」来区分，这在 Java 8+ 和 Python 里都是过时判据。",
+        "为了共享 5 行工具方法就建抽象基类，结果是所有子类被锁进一个继承树，以后想换实现得重写整层。"
+      ]
+    },
+    {
+      "title": "Python 没有 interface 关键字：ABC 是名义子类型，Protocol 是结构化子类型",
+      "body": "Python 的对应能力被拆成了两套机制，取舍点完全不同。\n\n`abc.ABC` + `@abstractmethod` 是**名义子类型**：必须写 `class MemRepo(Repository)` 显式继承，否则两者毫无关系。检查发生在**实例化那一刻**——不实现抽象方法就 `TypeError`，不是定义类时检查，也不是调用方法时才检查。\n\n`typing.Protocol` 是**结构化子类型**，也就是鸭子类型的静态版本。为什么它不需要显式继承？因为检查方式根本不是身份比对：类型检查器和 `isinstance` 都拿「成员集合」去和协议声明比，完全不看 MRO。实跑里 `Robot` 一行都没提 `Quacker`，`isinstance(Robot(), Quacker)` 仍然是 `True`，而 `Robot.__mro__` 只有 `['Robot', 'object']`——它压根没进你的类型层级。\n\n这个设计换来的收益是**零侵入**：第三方库的类、测试里的 mock、已经上线不想改的老类，只要形状对就自动算数。代价是判定强度变弱：`runtime_checkable` 的 `isinstance` 只查方法名在不在，参数个数、返回类型一概不管。\n\n选择标准因此很直接：要共享实现和状态，用 `ABC`；只是给一堆异构类型约定形状（跨团队边界、适配外部库、写库的公共 API），用 `Protocol`。这也解释了为什么 Python 社区对「新代码该用哪个」的答案是分场景的，而不是二选一。",
+      "code": "from typing import Protocol, runtime_checkable\n\n@runtime_checkable\nclass Quacker(Protocol):\n    def quack(self) -> str: ...\n\nclass Robot:                       # 没有任何继承\n    def quack(self) -> str:\n        return 'robot'\n\nclass Dog:\n    def bark(self): return 'woof'\n\nprint(isinstance(Robot(), Quacker))          # True —— 形状对就通过\nprint(isinstance(Dog(), Quacker))            # False\nprint([c.__name__ for c in Robot.__mro__])   # ['Robot', 'object'] —— 没进类型层级\n\ntry:\n    Quacker()                      # 接口本身不可实例化\nexcept TypeError as e:\n    print(e)\n# Protocols cannot be instantiated",
+      "codeLang": "python",
+      "tips": [
+        "需要「强制子类补实现」时用 `ABC`；需要「容忍别人已有的类」时用 `Protocol`。",
+        "`Protocol` 的成员声明可以直接用 `...` 作函数体，它不提供任何运行期实现，只描述形状。",
+        "想同时要「结构化 + 默认实现」，写法是 `class X(Protocol)` 再继承一个普通 mixin——协议本身不承担代码共享。"
+      ],
+      "pitfalls": [
+        "把 `Protocol` 当抽象类用，试图在里面放字段或 `__init__`：实现方根本不继承它，那些代码永远不会被执行。",
+        "以为 `Protocol` 需要实现方 `(Quacker)` 继承才生效——加了继承反而退化成名义类型，还多占一个基类位置。"
+      ]
+    },
+    {
+      "title": "抽象类被误用：上帝基类与被「吃掉的」构造链",
+      "body": "抽象类最典型的误用是把它当成「字段收集站」。为了省几行 `self.x = x`，基类里塞进 `id`、`created_at`、`updated_at`、`deleted_at`、`version`、`lock`，再配一个 `touch()`。子类其实只想要一个 id，结果继承了整套——实跑 `vars()` 出来 7 个键，`hasattr(obj, 'touch')` 是 `True`。\n\n后果远不止「多占一点内存」：序列化会莫名多出字段、写库会多 4 列、基类的 `touch` 语义一改就要回归所有子类，而那些子类根本没有「时间戳」这个概念。共享实现应当**按「谁会真正用」分组**，用 mixin 或组合注入，而不是往继承树的根上加。判断标准很实操：某个字段在子类里被读到的概率低于一半，它就不该出现在共同的基类里。\n\n第二个误用是拿抽象类做「能力标记」。注意一处细节：Python 允许多继承 ABC，所以「一个类只能有一个标记」在 Python 里并不成立；真问题是**带 `__init__` 的标记基类会打断协作构造**。实跑 `WithId` 和 `Stamped` 各带一个 `__init__`，`Doc` 里写 `super().__init__(id_, ts)`，直接 `TypeError: WithId.__init__() takes 2 positional arguments but 3 were given`——第一个基类把参数全吃掉了，`super()` 的链条传不下去。\n\n能力标记应该用 `Protocol`：零继承、零 MRO、可以同时满足任意多个。实跑 `Doc2` 什么都不继承，两个协议都判定通过，`__mro__` 里只有 `['Doc2', 'object']`。",
+      "code": "from abc import ABC\nfrom typing import Protocol, runtime_checkable\n\n# 上帝基类：为了让子类「有个 id」，把整张表的时间戳和乐观锁都塞进去\nclass EntityBase(ABC):\n    def __init__(self):\n        self.id_ = None\n        self.created_at = None\n        self.updated_at = None\n        self.deleted_at = None\n        self.version = 0\n        self.lock = None\n    def touch(self): self.updated_at = 'now'\n\nclass SmsCode(EntityBase):\n    def __init__(self, code):\n        super().__init__()\n        self.code = code\n\nprint(sorted(vars(SmsCode('123456')).keys()))\n# ['code', 'created_at', 'deleted_at', 'id_', 'lock', 'updated_at', 'version']\nprint(hasattr(SmsCode('1'), 'touch'))        # True\n\n# 用带 __init__ 的 ABC 做能力标记：多继承时协作构造直接断\nclass WithId(ABC):\n    def __init__(self, id_):\n        self.id_ = id_\n        super().__init__()\nclass Stamped(ABC):\n    def __init__(self, ts):\n        self.ts = ts\n        super().__init__()\nclass Doc(WithId, Stamped):\n    def __init__(self, id_, ts):\n        super().__init__(id_, ts)\n\ntry:\n    Doc(1, 2)\nexcept TypeError as e:\n    print(e)\n# WithId.__init__() takes 2 positional arguments but 3 were given\n\n# 能力标记用 Protocol：零继承，可多重\n@runtime_checkable\nclass CanSerialize(Protocol):\n    def to_json(self) -> str: ...\n@runtime_checkable\nclass CanSort(Protocol):\n    def sort_key(self) -> str: ...\n\nclass Doc2:\n    def to_json(self): return '{}'\n    def sort_key(self): return 'a'\n\nprint(isinstance(Doc2(), CanSerialize), isinstance(Doc2(), CanSort))   # True True\nprint([c.__name__ for c in Doc2.__mro__])                              # ['Doc2', 'object']",
+      "codeLang": "python",
+      "tips": [
+        "基类里每加一个字段，都先确认「所有子类都会读它」，否则它应该属于某个 mixin 或子类自己。",
+        "能力标记（可序列化、可排序）用 `Protocol`；只有需要共享实现的地方才动继承。",
+        "多继承 ABC 时，任何带参数的 `__init__` 都必须把多余参数往下传（`super().__init__(**kwargs)`），否则链条必断。"
+      ],
+      "pitfalls": [
+        "「反正都在同一个表里，就都放基类吧」——这是上帝基类最常见的诞生方式，改一次要回归全表模型。",
+        "用 `class Serializable(ABC): pass` 做标记，再让子类为了通过 `isinstance` 去继承它；正确做法是就那个方法本身定义 `Protocol`。"
+      ]
+    },
+    {
+      "title": "粒度失控：接口给太细会组合爆炸，给太粗会谎报能力",
+      "body": "接口给得太细，是另一种失控。把能力拆成 `Reader` / `Writer` / `Closer` 看着像「组合优于继承」，实跑一目了然：`ReadOnlyFile` 满足 `Reader`、不满足 `Writer`、也不满足 `Closer`——判定确实精确。但每个实现类都要被追问「你到底满足哪几个组合」，调用方签名里要背一串协议名，n 个能力会组合出 2 的 n 次方种可能的能力集合，很快没人说得清该依赖哪一个。\n\n接口给得太粗则相反。把三个方法塞进一个抽象基类，只读实现被迫写一堆空壳 `def write(self, d): raise NotImplementedError('只读')`——实跑 `hasattr(ReadOnlyIO(), 'write')` 是 `True`：`write` 存在、可调用、调了才炸。**能力谎报比能力缺失更糟**：`hasattr` 探测、`isinstance` 判断、框架的 duck-typing 探测全被骗过，错误被推到运行时最深处，而调用方看到的是一个「什么都支持」的对象。\n\n正确的粒度判据在看调用方，不在看方法：**调用点是不是总把几个方法一起用？** 总一起用，就该合成一个接口；分得清谁用谁不用，才拆。标准库 `io` 就是这么切的：`raw` / `buffered` / `text` 分层，但「能不能读、能不能写」用 `readable()` / `writable()` 做运行时探测，而不是拆成几十个微小接口让每个类去背。\n\n一句话收束：接口按**调用方的整体需要**分组，不按「一个方法一个接口」。",
+      "code": "from abc import ABC, abstractmethod\nfrom typing import Protocol, runtime_checkable\n\n@runtime_checkable\nclass Reader(Protocol):\n    def read(self) -> str: ...\n@runtime_checkable\nclass Writer(Protocol):\n    def write(self, d: str) -> None: ...\n@runtime_checkable\nclass Closer(Protocol):\n    def close(self) -> None: ...\n\nclass ReadOnlyFile:\n    def read(self): return 'data'\n\no = ReadOnlyFile()\nprint(isinstance(o, Reader), isinstance(o, Writer), isinstance(o, Closer))\n# True False False —— 拆得精确，但调用方要背三个名字\n\n# 反过来，接口太粗：只读实现被迫写空壳，能力被谎报\nclass IOBase(ABC):\n    @abstractmethod\n    def read(self) -> str: ...\n    @abstractmethod\n    def write(self, d: str) -> None: ...\n    @abstractmethod\n    def close(self) -> None: ...\n\nclass ReadOnlyIO(IOBase):\n    def read(self): return 'data'\n    def write(self, d): raise NotImplementedError('只读')\n    def close(self): pass\n\nr = ReadOnlyIO()\nprint(hasattr(r, 'write'))     # True —— 探测被骗过\ntry:\n    r.write('x')\nexcept NotImplementedError as e:\n    print(e)                   # 只读 —— 错误被推到运行时",
+      "codeLang": "python",
+      "tips": [
+        "拆接口前先统计调用点：总是成对出现的两个方法，拆开只会增加组合负担。",
+        "需要「可选能力」时，宁可给一个 `supports_x()` 探测方法，也不要塞进主契约再抛 `NotImplementedError`。",
+        "接口数量超过实现类数量，通常说明拆过头了。"
+      ],
+      "pitfalls": [
+        "`def write(self): raise NotImplementedError` 只是把抽象方法换了个写法，`hasattr` 和各类探测全都当它存在。",
+        "每个方法一个协议，结果实现类要显式满足七八个协议，类型注解比实现代码还长。"
+      ]
+    },
+    {
+      "title": "演进方向决定发布策略：加方法是破坏还是兼容",
+      "body": "这是最容易被忽略、代价却最高的一层：**加方法的方式，决定这个抽象能不能对外发布**。\n\n给抽象类加抽象方法 = **破坏性变更**。实跑：`Notifier1` 新增 `@abstractmethod close`，实现方 `MailNotifier1` 一行不改，构造时立刻 `TypeError: Can't instantiate abstract class MailNotifier1 without an implementation for abstract method 'close'`。所有下游子类同时失效，而且是在他们的代码里失效——你这边测试全绿。\n\n给抽象类加**带默认实现**的方法 = **兼容**。同一个位置换成 `def close(self): return 'closed'`，`MailNotifier2` 一行不改，`m.close()` 返回 `closed`。「已有实现能平滑升级」的全部秘密就是这一句默认实现。\n\n`Protocol` 加方法则是**隐式破坏**，比抽象类更阴。它没有继承关系可以补，也没有实例化检查会报错——实跑 `Bare` 类满足 v1 协议（`True`），v2 加了 `close` 之后 `isinstance` 变成 `False`，只在运行到那个判断才暴露；在类型检查器里则是下游一片红，但代码能跑。\n\n结论直接落到发布策略：**对外发布的库不要往已发布的协议里加方法**。正确做法是拆出新协议（实跑拆分后 `Bare` 对 `Sender` 是 `True`、对 `Closer` 是 `False`，调用方按需组合），或者定一个 v2 协议并保留 v1。内部自有层级则相反：用 `ABC` 加默认实现最平滑，因为你能控制所有子类，也能一次跑完全量测试。反过来说，如果你维护的抽象类里**从来没有**默认实现，那它其实就是个接口，该改成 `Protocol`，把继承位还回去。",
+      "code": "from abc import ABC, abstractmethod\nfrom typing import Protocol, runtime_checkable\n\nclass Notifier2(ABC):\n    @abstractmethod\n    def send(self, msg): ...\n    def close(self): return 'closed'      # 新增：带默认实现 -> 兼容\n\nclass MailNotifier2(Notifier2):\n    def send(self, msg): return f'mail:{msg}'\n\nm = MailNotifier2()                       # 一行不改就能构造\nprint(m.send('ok'), m.close())            # mail:ok closed\n\nclass Notifier1(ABC):\n    @abstractmethod\n    def send(self, msg): ...\n    @abstractmethod\n    def close(self): ...                  # 新增：抽象方法 -> 破坏\n\nclass MailNotifier1(Notifier1):           # 实现方没补 close\n    def send(self, msg): return f'mail:{msg}'\n\ntry:\n    MailNotifier1()\nexcept TypeError as e:\n    print(e)\n# Can't instantiate abstract class MailNotifier1 without an implementation for abstract method 'close'\n\n# Protocol 加方法是隐式破坏：不报错，只是判断突然不成立\n@runtime_checkable\nclass Sender(Protocol):\n    def send(self, msg) -> str: ...\n@runtime_checkable\nclass SenderV2(Protocol):\n    def send(self, msg) -> str: ...\n    def close(self) -> None: ...\n\nclass Bare:\n    def send(self, msg): return msg\n\nprint(isinstance(Bare(), Sender))         # True\nprint(isinstance(Bare(), SenderV2))       # False —— 静默失配\n\n@runtime_checkable\nclass Closable(Protocol):\n    def close(self) -> None: ...\n\nprint(isinstance(Bare(), Closable))       # False —— 拆成两个协议，调用方按需组合",
+      "codeLang": "python",
+      "tips": [
+        "想给已发布的抽象类加方法，永远加带默认实现的版本；要强制实现，就开一个新接口。",
+        "对外协议只增不改不塞：新能力做成新协议，旧协议保持原样，调用方需要时再叠加。",
+        "维护抽象类时自己心中有数：里面没有默认实现，说明它是接口，该换成 `Protocol`。"
+      ],
+      "pitfalls": [
+        "版本升级时给抽象类补一个抽象方法，本地测试全绿（因为测试里的子类都实现了），下游用户集体 `TypeError`。",
+        "以为 `Protocol` 加方法是安全的——它不报错，只是把下游从「通过」悄悄翻成「不通过」。"
+      ]
+    },
+    {
+      "title": "两个必须亲手跑一遍的坑：忘写装饰器、漏加 runtime_checkable",
+      "body": "**坑一：抽象类里忘了 `@abstractmethod`。** 只要方法体写了 `raise NotImplementedError`，看起来就「有约束」了，实际什么都没拦。实跑 `BadBase()` 构造成功，`type(o).__name__` 就是 `BadBase`；错误要等到真的调用了那个方法才出现。也就是说约束点从「实例化时」被推迟到了「某条冷路径第一次被走到时」——上线半年才炸的那种。`@abstractmethod` 的检查只发生在实例化那一刻，所以它必须真的加上；`raise NotImplementedError` 只是运行时兜底，不是契约。\n\n**坑二：`Protocol` 忘了 `@runtime_checkable` 就做 `isinstance`。** 实跑 `TypeError: Instance and class checks can only be used with @runtime_checkable protocols`——这个还算好运，立刻炸、立刻发现。加上了之后更危险：很多人以为它会校验方法签名。实跑 `Broken.quack(self, num, loud)` 的参数个数 `co_argcount` 是 3，协议声明的是 1，`isinstance(Broken(), Quacker)` 照样返回 `True`。`runtime_checkable` 只比对**成员名是否存在**，不比对类型、不比对参数。\n\n所以 `isinstance(x, SomeProtocol)` 只能当「粗筛」：筛掉明显不满足的对象。真正的契约由类型检查器（mypy / pyright）在静态阶段执行；运行期若真要验签名，得自己用 `inspect.signature` 逐项比对，别指望 `runtime_checkable` 替你做。",
+      "code": "from abc import ABC\nfrom typing import Protocol, runtime_checkable\n\n# 坑一：没有 @abstractmethod，抽象约束形同虚设\nclass BadBase(ABC):\n    def must_implement(self):\n        raise NotImplementedError\n\no = BadBase()                       # 不报错，实例化成功\nprint(type(o).__name__)             # BadBase\nprint(hasattr(o, 'must_implement')) # True —— 假装自己实现了\ntry:\n    o.must_implement()              # 直到被调用才炸\n    print('调用成功')                # 这行不会执行\nexcept NotImplementedError:\n    print('调用时才报错')\n\n# 坑二：忘加 @runtime_checkable\nclass Plain(Protocol):\n    def quack(self) -> str: ...\n\nclass Robot:\n    def quack(self) -> str: return 'robot'\n\ntry:\n    isinstance(Robot(), Plain)\nexcept TypeError as e:\n    print(e)\n# Instance and class checks can only be used with @runtime_checkable protocols\n\n# 加了 runtime_checkable 也只查方法名，不查签名\n@runtime_checkable\nclass Quacker(Protocol):\n    def quack(self) -> str: ...\n\nclass Broken:\n    def quack(self, num, loud):     # 签名完全不对\n        return 1\n\nprint(isinstance(Broken(), Quacker))          # True\nprint(Broken.quack.__code__.co_argcount)      # 3\nprint(Quacker.quack.__code__.co_argcount)     # 1",
+      "codeLang": "python",
+      "tips": [
+        "写完抽象类立刻在交互式环境里试一次 `Base()`——能构造就说明漏了 `@abstractmethod`。",
+        "`NotImplementedError` 和 `@abstractmethod` 不是二选一：契约靠装饰器，兜底靠异常，两个都写。",
+        "需要运行期真正校验签名时，用 `inspect.signature(impl.meth) == inspect.signature(proto.meth)` 显式比对。"
+      ],
+      "pitfalls": [
+        "抽象方法里写 `pass` 而不是 `raise NotImplementedError`：既没装饰器也没异常，子类漏实现时静默返回 `None`，最难查。",
+        "把 `hasattr` / `isinstance` 的探测结果当作「这个对象真的能干这事」的证明；它只证明方法名在。"
+      ]
+    }
+  ]
+}
