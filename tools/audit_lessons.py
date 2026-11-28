@@ -56,6 +56,116 @@ def is_truncated_title(title: str) -> bool:
     return t.endswith("____") or t.endswith("___") or t.endswith("__") or "____" in t
 
 
+import re
+
+GENERIC_TITLES = {
+    '实例', '基本概念与特点', '声明数组', '初始化数组', '核心概念', '全局组件实例',
+    '语法', '演示数据库', '应用实例', '什么是指针？', '如何处理', '变量范围',
+    '前提条件', '浏览器支持',
+}
+
+
+def _entities(text: str) -> list:
+    parts = re.split(r'[|\s()：:，,、]+', text or '')
+    return [p.strip() for p in parts if len(p.strip()) >= 2 and p.strip() not in GENERIC_TITLES]
+
+
+def _related(sec_titles: list, kp_title: str) -> bool:
+    """章节主题词与知识点标题是否有语义交集（双向子串）。"""
+    kl = (kp_title or '').lower()
+    ke = _entities(kp_title)
+    for st in sec_titles:
+        for e in _entities(st):
+            el = e.lower()
+            if el in kl:
+                return True
+            for k in ke:
+                if k.lower() in el or el in k.lower():
+                    return True
+    return False
+
+
+def _title_lang(t: str):
+    tl = (t or '').lower()
+    if 'javascript' in tl or 'console.log' in tl:
+        return 'js'
+    if 'vue' in tl or 'typescript' in tl or ' ts' in tl:
+        return 'js'
+    if 'python' in tl or 'numpy' in tl or 'pytorch' in tl:
+        return 'python'
+    if 'java' in tl and 'javascript' not in tl:
+        return 'java'
+    if 'go ' in tl or tl.startswith('go'):
+        return 'go'
+    if 'rust' in tl:
+        return 'rust'
+    if 'sql' in tl or 'mysql' in tl:
+        return 'sql'
+    return None
+
+
+def _code_lang(code: str):
+    s = (code or '').strip()
+    if re.search(r'public static void main|System\.out\.println|public class', s):
+        return 'java'
+    if re.search(r'^\s*(def|class)\s+\w+.*:', s, re.M):
+        return 'python'
+    if re.search(r'func\s+\w+\(|:=', s):
+        return 'go'
+    if re.search(r'(SELECT|INSERT INTO)', s, re.I):
+        return 'sql'
+    if re.search(r'(let\s+mut|impl\s+\w+)', s):
+        return 'rust'
+    if re.search(r'console\.log|const\s+\w+\s*=|=>', s):
+        return 'js'
+    return None
+
+
+def audit_code_material(content: dict) -> dict:
+    """核对代码素材与知识点是否匹配。
+
+    两类真实发生过的错配（2026-11 逐条核对发现）：
+    1. **语言错配**：JavaScript 知识点挂着 Java 的 TestArray.java
+    2. **主题误挂**：多个知识点共用同一份抓取章节，其中只有 1 个对得上
+       （如「Windows WSL 版本区别」被 5 个 Linux 知识点共用）
+    """
+    lang_mismatch = []
+    topic_mismatch = []
+    groups: dict = {}
+
+    for kp_id, item in content.items():
+        sections = item.get('sections') or []
+        if not sections:
+            continue
+        title = item.get('title', '')
+        # 语言错配
+        tlang = _title_lang(title)
+        if tlang:
+            for sec in sections:
+                code = sec.get('code')
+                if code and len(code.strip()) > 10:
+                    clang = _code_lang(code)
+                    if clang and clang != tlang:
+                        lang_mismatch.append((kp_id, title, tlang, clang))
+                        break
+        # 主题误挂：只对未生成的（抓取来的）内容判，生成内容按题库构造不会错
+        if not item.get('generated'):
+            sig = '|'.join((s.get('title') or '')[:16] for s in sections[:3])
+            groups.setdefault(sig, []).append((kp_id, title, [s.get('title') for s in sections[:5]]))
+
+    for sig, items in groups.items():
+        if len(items) < 2:
+            continue
+        for kp_id, title, sts in items:
+            if not _related(sts, title):
+                topic_mismatch.append((kp_id, title))
+
+    return {
+        'lang_mismatch': lang_mismatch,
+        'topic_mismatch': topic_mismatch,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--gate", action="store_true", help="覆盖率不达标则非零退出")
@@ -87,6 +197,7 @@ def main() -> int:
     }
     visual_for_real_kp = visual_ids & kp_ids
 
+    code_audit = audit_code_material(content)
     truncated = [
         (kp_id, (content.get(kp_id) or {}).get("title", ""))
         for kp_id in kp_ids
@@ -125,6 +236,12 @@ def main() -> int:
         print()
         print("=== 质量问题 ===")
         print(f"标题被题干截断  {len(truncated)}")
+        print(f"代码语言错配    {len(code_audit['lang_mismatch'])}")
+        print(f"章节主题误挂    {len(code_audit['topic_mismatch'])}")
+        for kp_id, title, tl, cl in code_audit['lang_mismatch'][:5]:
+            print(f"  {kp_id}  {title[:26]}  标题={tl} 代码={cl}")
+        for kp_id, title in code_audit['topic_mismatch'][:5]:
+            print(f"  {kp_id}  {title[:30]}  章节与主题无关")
         if truncated[:5]:
             for kp_id, t in truncated[:5]:
                 print(f"  {kp_id}  {t[:40]}")
@@ -139,6 +256,10 @@ def main() -> int:
             failures.append(
                 f"讲义覆盖率 {lesson_cov * 100:.1f}% < 要求 {MIN_LESSON_COVERAGE * 100:.0f}%"
             )
+        if code_audit['lang_mismatch']:
+            failures.append(f"存在 {len(code_audit['lang_mismatch'])} 处代码语言错配")
+        if code_audit['topic_mismatch']:
+            failures.append(f"存在 {len(code_audit['topic_mismatch'])} 处章节主题误挂")
         if len(visual_for_real_kp) < MIN_VISUAL_COUNT:
             failures.append(
                 f"可视化 {len(visual_for_real_kp)} 个 < 要求 {MIN_VISUAL_COUNT} 个"
