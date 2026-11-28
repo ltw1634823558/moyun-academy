@@ -1,0 +1,95 @@
+{
+  "kp_id": "D1.6.008.001",
+  "sections": [
+    {
+      "title": "裸 except 吞掉的是 Ctrl-C，不是某个异常",
+      "body": "`issubclass(KeyboardInterrupt, Exception)` 实跑结果是 `False`，`SystemExit` 同样是 `False`——它们挂在 `BaseException` 下，和 `Exception` 是兄弟而不是子孙。`except Exception` 只拦兄弟这一支，裸 `except:`（等价于 `except BaseException:`）两支都拦。这个差别不落在风格判断上，它落在「这行代码决定进程能不能被停掉」上。\n\n实跑第一段：`swallow_all` 里裸 `except:` 接住 `KeyboardInterrupt`，函数照常 `return` 一个字符串。真实场景比这长——你的采集任务跑了四十分钟，用户按 Ctrl-C，屏幕上多打几行日志，进程继续跑。现场能用的手段只剩 `kill -9`，而 `-9` 不执行任何清理：临时文件留着、数据库连接半开、正在写一半的文件被撕成两半。这是数据事故的形状，不是命名争议。\n\n第二段更隐蔽：`run_job(False)` 里任务失败本该 `sys.exit(1)`，裸 `except:` 把它接住再 `return 0`，实跑打印的返回码就是 `0`。CI 读到 0 判成功，坏构建被放行上线；systemd 看到 0 不重启，服务就那么死着。`SystemExit` 被吞掉时的特征是**没有任何报错**，只有退出码悄悄变了，排查的时候连线索都没有。\n\n把 `except:` 改成 `except Exception:` 同时消灭这两类事故，因为 `BaseException` 里除 `Exception` 之外那几个——`KeyboardInterrupt`、`SystemExit`、`GeneratorExit`——本来就都该一路往上冒。真要兜住全部，写 `except BaseException:` 并在块里 `raise` 回去，让「我知道自己在拦什么」显式写在代码里。",
+      "code": "print('KeyboardInterrupt 是 Exception 子类:', issubclass(KeyboardInterrupt, Exception))\nprint('SystemExit 是 Exception 子类:', issubclass(SystemExit, Exception))\n\ndef swallow_all():\n    try:\n        raise KeyboardInterrupt\n    except:                        # 裸 except = except BaseException\n        return 'Ctrl-C 被吞，函数正常返回'\n\nprint('裸 except:', swallow_all())\n\ndef narrow():\n    try:\n        raise KeyboardInterrupt\n    except Exception:              # 拦不住 KeyboardInterrupt\n        return '永远到不了这里'\n\ntry:\n    narrow()\nexcept KeyboardInterrupt:\n    print('except Exception 不拦 KeyboardInterrupt，一路冒到最外层')\n\ndef run_job(ok):\n    try:\n        if not ok:\n            raise SystemExit(1)    # 本该让退出码变成 1\n        return 0\n    except:\n        return 0                   # 退出码被改写成 0\n\nprint('job 失败时的返回码:', run_job(False))",
+      "codeLang": "python",
+      "tips": [
+        "写 `except` 就写 `except Exception`，别偷懒写裸 `except:`——少的这八个字符换来的是进程能被 Ctrl-C 停掉。",
+        "`BaseException` 的完整成员只有四个：`Exception`、`KeyboardInterrupt`、`SystemExit`、`GeneratorExit`。后三个你几乎永远不该捕获。",
+        "长跑脚本、worker loop、后台任务里出现裸 `except:`，一律按运维事故处理，不是按代码风格处理。"
+      ],
+      "pitfalls": [
+        "在 `while True` 主循环外面套裸 `except:` 做「容错」，结果用户 Ctrl-C 只能靠 `kill -9`，被强杀时正在写的 JSON 文件留下半个对象，下次启动解析失败。",
+        "`except:` 吞掉 `sys.exit(1)`，脚本失败退出码仍是 0，CI 绿灯放行——这个 bug 能潜伏很久，因为「正常跑完」和「失败但返回 0」从外部完全看不出区别。"
+      ]
+    },
+    {
+      "title": "捕获粒度的唯一判据：catch 块里我能做什么",
+      "body": "判据能压缩成一句话：**catch 块里我能做一个和成功路径不同的动作吗**。能重试就捕获可重试的，能降级就捕获可降级的，什么都做不了就别捕获——让它上浮到有上下文的那一层。\n\n实跑 `fetch` 捕获 `TimeoutError`，块里做的事是「换下一次尝试」，动作和成功路径确实不同，捕获成立，第 1 次超时后第 2 次拿到结果。反过来 `caller` 只捕获 `TimeoutError`，遇到 `PermissionError` 就让它冒到最外层——`.xlsx` 被 Excel 独占锁住这种失败，重试一万次也没用，这个函数没有对应动作，捕获它只会把失败变形。\n\n最坏的一种是 `except Exception: pass`。实跑 `destroy('lock')` 返回 `None`：`PermissionError` 被吃得干干净净，不抛、不返回、不记日志。调用方拿到 `None` 时完全无法区分「文件不存在」「没权限」「磁盘满」，信息在这一层被销毁，而且销毁点没有留下任何痕迹。注意 `pass` 比崩溃更糟——崩溃至少有栈可以看，`pass` 连栈都没有，事故现象变成「某处偶尔返回 None」。\n\n这条判据还有另一半经常被漏掉：`except Exception` 会连你自己写错的 bug 一起捕获。`data['prot']` 拼错字段名抛的 `KeyError`，在宽捕获下变成一句普通的「加载失败」，和外部文件缺失长得一模一样，于是那行拼写错误永远不会被修。规则是只捕获你写得出来处理动作的那几种类型，其余放行：上浮的 bug 第一次跑就炸在你面前，被吞掉的 bug 能在生产上活三个月。",
+      "code": "def call_api(attempt):\n    if attempt == 1:\n        raise TimeoutError('第 1 次超时')\n    return 'ok-json'\n\ndef fetch(limit=3):\n    for i in range(1, limit + 1):\n        try:\n            return call_api(i)\n        except TimeoutError as e:      # 动作明确：换下一次尝试\n            print(f'  第 {i} 次失败，重试:', e)\n    return '放弃'\n\nprint('fetch ->', fetch())\n\ndef open_file(kind):\n    if kind == 'lock':\n        raise PermissionError('文件被 Excel 占用')\n    return 'file-handle'\n\ndef caller(kind):\n    try:\n        return open_file(kind)\n    except TimeoutError:               # 只处理「能重试」的那一种\n        return '重试'\n\ntry:\n    caller('lock')\nexcept PermissionError as e:\n    print('处理不了，往上抛:', e)\n\ndef destroy(kind):\n    try:\n        return open_file(kind)\n    except Exception:                  # 最坏的一种：什么都抓，什么都不做\n        pass\n\nprint('except Exception: pass ->', destroy('lock'))",
+      "codeLang": "python",
+      "tips": [
+        "动手写 `except` 之前先在心里填一句话：「捕获它之后我要______」。填不出来就别捕获，让它往上飞。",
+        "同一种异常在两个地方需要不同处理时，说明处理点选错了层——往上挪一层，让各层只捕获自己有权决定的那部分。",
+        "`except Exception as e: logging.exception(...)` 比 `pass` 好，但仍然吞了异常：除非这一层是**最外层**的兜底，否则记完日志要 `raise`。"
+      ],
+      "pitfalls": [
+        "`except Exception: pass` 出现在重试循环里，循环看着「很稳」，实际上每次都失败，跑满 N 次后返回 `None`，上层拿到的失败原因已经不存在了。",
+        "上层的 `except Exception` 把下层的编程错误（`AttributeError`、`KeyError`、`TypeError`）翻译成业务失败，于是拼写错误、字段改名这类立即可见的 bug 全部被降级成「偶发失败」。"
+      ]
+    },
+    {
+      "title": "else：把不该被捕获的代码挪出 try",
+      "body": "`except` 拦的是类型，不是行号——`try` 里任何一行抛出的同类型异常都会被同一个 `except` 接住。`else` 存在的意义就是把「不该被这个 `except` 覆盖的代码」推出 `try`。\n\n实跑 `get_name_bad('b')` 返回 `'miss'`，但 `DB['b']` 是 `{}`：记录**存在**，只是缺 `name` 字段。这是数据结构坏了，该让人去修。写成 `rec = DB[key]` 加 `return rec['name']` 两行同在 `try` 里，第二行的 `KeyError` 和前一行同类型，被一起接住。实跑三个输入 `('a')`、`('b')`、`('c')` 全都返回得漂漂亮亮，其中一个是真 bug——`'miss'` 这个词在这里同时表示「没有这条记录」和「记录坏了」，语义已经被压扁。\n\n`get_name_good` 用 `else` 把 `return rec['name']` 挪出去，`try` 里只剩取记录一件事，`KeyError` 只可能来自 `DB[key]`。实跑 `get_name_good('b')` 立刻炸出 `KeyError: 'name'`——这正是想要的，坏数据当场暴露而不是被伪装成查询未命中。\n\n`else` 的语义是「`try` 块**没有**抛出任何异常才执行」，和 `finally` 的「无论如何都执行」是两件事：实跑 `demo(False)` 打印 `else` 加 `finally`，`demo(True)` 只打印 `except` 加 `finally`。必须用 `else` 的场景非常具体——`try` 里同时有「可能失败且我知道怎么处理」和「失败就是我写错了」的操作，而两者抛同一种异常类型。这时除 `else` 外没有写法能区分两个 `KeyError` 的来源。",
+      "code": "DB = {'a': {'name': 'Alice'}, 'b': {}}     # b 存在，但缺 name 字段\n\ndef get_name_bad(key):\n    try:\n        rec = DB[key]\n        return rec['name']        # 这一行的 KeyError 也被下面接住\n    except KeyError:\n        return 'miss'\n\nprint('bad:', get_name_bad('a'), get_name_bad('b'), get_name_bad('c'))\n\ndef get_name_good(key):\n    try:\n        rec = DB[key]             # try 里只剩「取记录」这一件事\n    except KeyError:\n        return 'miss'\n    else:\n        return rec['name']        # 只有 try 无异常才走到这里\n\nprint('good:', get_name_good('a'), get_name_good('c'))\ntry:\n    get_name_good('b')\nexcept KeyError as e:\n    print('结构坏了照旧炸:', e)\n\ndef demo(boom):\n    try:\n        if boom:\n            raise ValueError('x')\n    except ValueError:\n        print('except')\n    else:\n        print('else')             # 仅当 try 没抛异常\n    finally:\n        print('finally')          # 无论如何\n\ndemo(False)      # else + finally\ndemo(True)       # except + finally",
+      "codeLang": "python",
+      "tips": [
+        "`try` 块里只放「可能抛出你想捕获的那个异常」的那几行，其余全挪进 `else` 或挪到 `try` 前面。",
+        "`else` 里的异常不会被同一个 `except` 捕获，这正是它有用的原因——别把 `else` 当成「和 try 一样只是好看点」。",
+        "报错文案要能区分「未命中」和「数据坏了」，返回同一个 `'miss'` 就是在主动丢掉这个区分。"
+      ],
+      "pitfalls": [
+        "整个函数体塞进 `try`，包括格式化字符串、写日志、返回值的组装——这些代码里的任何 bug 都会被当成「预期内的失败」处理掉。",
+        "以为 `else` 是「异常时才执行」（和 `except` 语序相近造成的误读），写出一段永远不按预期执行的代码，而且因为没有异常，测试里也看不出来。"
+      ]
+    },
+    {
+      "title": "finally：清理的正确位置，以及它的两个陷阱",
+      "body": "`finally` 无论是否异常都执行，这是清理逻辑的正确位置：关文件、释放锁、还原全局状态。但它有两个反直觉行为,不实跑一次不会相信。\n\n第一，`finally` 里的 `return` 会**静默吞掉**正在传播的异常。实跑 `mask()` 里 `raise ValueError('真正的错误')`，`finally` 写 `return 'finally 里的 return 吞掉了异常'`，`print(mask())` 打印那个字符串，`ValueError` 从此消失——没有警告，没有日志，进程正常往下走。原理是 `return` 会丢弃当前正在传播的异常对象。`break`、`continue` 写在 `finally` 里同理。结论简单粗暴：`finally` 里永远不写 `return`，清理代码只做清理。\n\n第二，`finally` 里的代码自己也可能失败，失败时它顶替掉正在传播的原始异常。实跑 `read_bad` 里 `open` 放在 `try` 内，文件不存在时 `open` 抛 `FileNotFoundError`，`finally` 紧接着执行 `f.close()`——此时 `f` 还没绑定，抛 `UnboundLocalError`，原始那个 `FileNotFoundError` 被挤成 `__context__`，用户看到的报错变成「cannot access local variable 'f'」，和真正的原因毫无关系。\n\n所以 `finally` 只放不会失败的操作。文件、锁、数据库事务一律用 `with`：`with` 就是 `try/finally` 的封装，`__exit__` 保证被调用，实跑 `read_good` 干净返回内容。手写 `try/finally` 的每一次，都在给自己一次把清理写错的机会。",
+      "code": "def mask():\n    try:\n        raise ValueError('真正的错误')\n    finally:\n        return 'finally 里的 return 吞掉了异常'\n\nprint('mask ->', mask())     # ValueError 彻底消失，没有任何提示\n\ndef read_bad(path):\n    try:\n        f = open(path, encoding='utf-8')   # 文件不存在时这行就抛\n        return f.read()\n    finally:\n        f.close()                          # f 未绑定 -> 挤掉原始异常\n\ndef read_good(path):\n    with open(path, encoding='utf-8') as f:\n        return f.read()\n\nimport os, tempfile\np = os.path.join(tempfile.gettempdir(), 'demo-finally.txt')\nwith open(p, 'w', encoding='utf-8') as fh:\n    fh.write('hello')\n\nprint('read_good ->', read_good(p))\ntry:\n    read_bad(p + '.nope')\nexcept Exception as e:\n    print('read_bad 抛的是:', type(e).__name__)\n    print('真正的原因被压在 __context__:', type(e.__context__).__name__)\nos.remove(p)",
+      "codeLang": "python",
+      "tips": [
+        "`finally` 里只放不会抛异常的语句。`close()` 基本安全，`commit()`、`os.remove()`、`requests.post()` 都不安全，别放。",
+        "任何「必须成对出现」的资源都用 `with`：文件、锁、事务、临时目录。手写 `try/finally` 只在 `with` 表达不了时才有必要。",
+        "在 `finally` 里 `return` / `break` / `continue` 会让异常凭空消失，代码审查看到就直接拦。"
+      ],
+      "pitfalls": [
+        "`finally: return result` 被当成「保证有返回值」的写法，结果所有异常都被它吞掉，函数永远成功返回，测试全绿而线上数据全错。",
+        "`finally` 里写 `f.close()` 而 `f` 在 `try` 里才赋值——`open` 失败时抛的是 `UnboundLocalError`，排查的人照着「局部变量未定义」往赋值逻辑上找，离真正的文件缺失差了十万八千里。"
+      ]
+    },
+    {
+      "title": "异常链：from 决定排查时能不能看到根因",
+      "body": "在 `except` 里 `raise` 新异常，两种写法给排查的人留下的信息完全不同。\n\n`raise B from A` 设 `__cause__`，traceback 打印 `The above exception was the direct cause of the following exception`——一句话说清「A 导致了 B」。实跑 `load_explicit` 的 `__cause__` 是那个 `ValueError` 对象，`__context__` 也是它。\n\n在 `except` 里直接 `raise B`（不写 `from`）则设 `__context__`，`__cause__` 是 `None`，traceback 打印 `During handling of the above exception, another exception occurred`。这两句话的语气差别带着真实语义：`context` 表示「处理 A 的时候又撞上了 B」，`cause` 表示「B 就是 A 的后果」。前者是巧合同框，后者是因果关系。排查的人正是靠这一句决定先看哪一个。\n\n`raise B from None` 切断链条：实跑 `__suppress_context__` 变成 `True`，traceback 里只剩一层 `ConfigError`，原始 `ValueError` 完全不打印。适用场景很窄——库的公开 API 需要藏起内部实现细节（`int('abc')` 那种报错文案属于内部细节），或者底层异常对使用者毫无意义。业务代码里不要用它，你切掉的是唯一能定位根因的那条线。\n\n为什么必须保留链条：`int('abc')` 的栈只说明「某个字符串转不动」，加上 `load_explicit` 这一层才说明「哪份配置的哪个字段」。链条断在哪一层，排查就从哪一层往下重新猜。`raise ... from e` 只多打几个字符，换的是根因和表象之间那条线。",
+      "code": "import traceback\n\nclass ConfigError(Exception):\n    pass\n\ndef load_explicit():\n    try:\n        int('abc')\n    except ValueError as e:\n        raise ConfigError('配置解析失败') from e      # 设 __cause__\n\ntry:\n    load_explicit()\nexcept ConfigError as e:\n    print('显式 __cause__:', type(e.__cause__).__name__, e.__cause__)\n    print(traceback.format_exc())\n    # The above exception was the direct cause of the following exception\n\ndef load_implicit():\n    try:\n        int('abc')\n    except ValueError:\n        raise ConfigError('配置解析失败')             # 只设 __context__\n\ntry:\n    load_implicit()\nexcept ConfigError as e:\n    print('隐式 __cause__:', e.__cause__)\n    print('隐式 __context__:', type(e.__context__).__name__)\n    print(traceback.format_exc())\n    # During handling of the above exception, another exception occurred\n\ndef load_none():\n    try:\n        int('abc')\n    except ValueError:\n        raise ConfigError('配置解析失败') from None    # 切断链条\n\ntry:\n    load_none()\nexcept ConfigError as e:\n    print('from None 的 __cause__:', e.__cause__)\n    print('__suppress_context__:', e.__suppress_context__)\n    print(traceback.format_exc())                     # 只剩一层",
+      "codeLang": "python",
+      "tips": [
+        "跨层翻译异常（底层 `ValueError` 变成业务 `ConfigError`）一律写 `from e`，这是唯一能让日志同时显示根因和业务语义的写法。",
+        "`__cause__` 是显式因果，`__context__` 是隐式巧合。日志里出现 `During handling of` 通常意味着漏写了 `from`。",
+        "`from None` 只给库作者隐藏实现细节用；应用代码里用了它，等于把下次故障的排查时间乘以三。"
+      ],
+      "pitfalls": [
+        "在 `except` 里 `raise CustomError(f'加载失败: {e}')`——信息看着保留了，实际 `__cause__` 为 `None`，原始栈被压成 `During handling`，行号得自己去翻上一段 traceback。",
+        "为了「干净的错误输出」到处 `from None`，线上日志里只剩一句「配置解析失败」，不知道哪个字段、哪一行、哪个值——只能靠猜或者重跑。"
+      ]
+    },
+    {
+      "title": "三层善后：打印、重抛、兜底各归各位",
+      "body": "`except Exception as e: print(e)` 是线上事故里最常见的一行，也是损失最大的一行。实跑 `worker` 捕获 `KeyError` 后只 `print(e)` 再 `return 0`：屏幕上只有一个字符串 `'timeout_ms'`，没有函数名、没有行号、没有调用路径。更关键的是 `except` 块结束时 Python 会把 `e` 置为 `None` 并解除对 traceback 的引用，所以连事后翻查的机会也没有——栈的生命周期跟着那个块一起结束。\n\n正确的善后只有三种，选哪种取决于这一层有没有决策权。**翻译**：边界层把库异常换成带原因的自己的异常，写 `raise ConfigError(...) from e`，链条保住。**重抛**：只想记一笔日志就继续传播，写不带参数的 `raise`——实跑 `worker_good` 打印 `栈里有 inner 吗: True`，然后原异常原样继续上浮，栈不被改写。**兜底**：只做一次，位置在最外层（`main`、请求 handler、worker 循环体），实跑 `main` 捕获后打日志并 `return 1`，非 0 退出码让 CI 和 systemd 都能感知失败。\n\n中间层不要做「记日志 + 继续跑」。三层各记一次，同一件事在日志里刷三遍，真正的第一现场被埋在最底下，而最上面的那条日志看起来最像原因。判据就是中间层只有两种合法动作——翻译或放行；带日志的兜底属于最外层，不属于中间层。",
+      "code": "import traceback\n\ndef inner():\n    return {}['timeout_ms']      # 字段缺失 = 编程错误，不是外部失败\n\ndef worker():\n    try:\n        return inner()\n    except Exception as e:\n        print('只打印 message:', e)    # 只剩一行 message\n        return 0                        # 失败被伪装成成功\n\nprint('worker 返回:', worker())\n\ndef worker_good():\n    try:\n        return inner()\n    except Exception:\n        print('栈里有 inner 吗:', 'inner' in traceback.format_exc())\n        raise                           # 不带参数重抛，栈原样保留\n\ndef main():\n    try:\n        return worker_good()\n    except Exception:\n        print('顶层兜底一次：记日志 + 非 0 退出码')\n        return 1\n\nprint('main 返回码:', main())",
+      "codeLang": "python",
+      "tips": [
+        "`print(e)` / `str(e)` 拿到的只是 message，`traceback.format_exc()` 才拿到栈；要重抛就写不带参数的 `raise`，别 `raise e`（后者会改写栈）。",
+        "兜底 handler 只允许出现在程序的入口层，一个进程里通常只有一两个；出现在业务中间层，说明那一层在掩盖自己不知道怎么办的事实。",
+        "`except` 块结束时 `e` 会被清成 `None`，需要事后用异常对象就得在块内把 `format_exc()` 或 `extract_tb()` 摘出来。"
+      ],
+      "pitfalls": [
+        "`except Exception as e: print(e); return None`——上层拿到 `None` 只好写 `if r is None: 用默认值`，于是一个字段名拼错的问题变成了「偶尔用了默认配置」的业务异常。",
+        "每层都 `try/except` 加 `logging.error` 再 `pass`，日志里同一件事出现三次、四次，每条的栈都被截在当前层，谁都不完整，事故复盘时没有人能拼出完整调用路径。"
+      ]
+    }
+  ]
+}

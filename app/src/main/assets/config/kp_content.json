@@ -7714,30 +7714,97 @@
     ],
     "sections": [
       {
-        "title": "核心概念",
-        "body": "**异常处理的粒度** 属于「编程语言」。\n\n学完这一节，你的能力目标是：能判断该捕获具体异常而不是裸 except\n\n这个知识点在题库里有 3 道题，覆盖 判断、单选。"
-      },
-      {
-        "title": "精讲 1：try 块抛出异常却被 finally …",
-        "body": "**题目**（单选）：try 块抛出异常却被 finally 里的 return 覆盖，会怎样？\n\n**正确答案**：finally 的 return 生效，异常被丢弃\n\n**为什么**：finally 里的 return 会覆盖正常控制流并吞掉未处理异常，是隐蔽 bug 来源。"
-      },
-      {
-        "title": "精讲 2：下列写法中最应该避免的是？",
-        "body": "**题目**（单选）：下列写法中最应该避免的是？\n\n**正确答案**：except:  （裸 except）\n\n**为什么**：裸 except 会吞掉包括 KeyboardInterrupt、SystemExit 在内的所有异常，掩盖真实缺陷；至少写 Exception。"
-      },
-      {
-        "title": "精讲 3：finally 块无论是否发生异常都会执…",
-        "body": "**题目**（判断）：finally 块无论是否发生异常都会执行。\n\n**正确答案**：正确\n\n**为什么**：这是释放资源、记录日志的可靠位置；即使 try 中 return，finally 也会执行。"
-      },
-      {
-        "title": "自测提示",
-        "body": "测验会从这 3 道题里抽题，题型包括：判断、单选。\n\n答对会提升掌握度，答错会把这道题安排到更近的复习时间——所以「做错」不是扣分，是让系统知道你该在什么时候再见到它。",
+        "title": "裸 except 吞掉的是 Ctrl-C，不是某个异常",
+        "body": "`issubclass(KeyboardInterrupt, Exception)` 实跑结果是 `False`，`SystemExit` 同样是 `False`——它们挂在 `BaseException` 下，和 `Exception` 是兄弟而不是子孙。`except Exception` 只拦兄弟这一支，裸 `except:`（等价于 `except BaseException:`）两支都拦。这个差别不落在风格判断上，它落在「这行代码决定进程能不能被停掉」上。\n\n实跑第一段：`swallow_all` 里裸 `except:` 接住 `KeyboardInterrupt`，函数照常 `return` 一个字符串。真实场景比这长——你的采集任务跑了四十分钟，用户按 Ctrl-C，屏幕上多打几行日志，进程继续跑。现场能用的手段只剩 `kill -9`，而 `-9` 不执行任何清理：临时文件留着、数据库连接半开、正在写一半的文件被撕成两半。这是数据事故的形状，不是命名争议。\n\n第二段更隐蔽：`run_job(False)` 里任务失败本该 `sys.exit(1)`，裸 `except:` 把它接住再 `return 0`，实跑打印的返回码就是 `0`。CI 读到 0 判成功，坏构建被放行上线；systemd 看到 0 不重启，服务就那么死着。`SystemExit` 被吞掉时的特征是**没有任何报错**，只有退出码悄悄变了，排查的时候连线索都没有。\n\n把 `except:` 改成 `except Exception:` 同时消灭这两类事故，因为 `BaseException` 里除 `Exception` 之外那几个——`KeyboardInterrupt`、`SystemExit`、`GeneratorExit`——本来就都该一路往上冒。真要兜住全部，写 `except BaseException:` 并在块里 `raise` 回去，让「我知道自己在拦什么」显式写在代码里。",
+        "code": "print('KeyboardInterrupt 是 Exception 子类:', issubclass(KeyboardInterrupt, Exception))\nprint('SystemExit 是 Exception 子类:', issubclass(SystemExit, Exception))\n\ndef swallow_all():\n    try:\n        raise KeyboardInterrupt\n    except:                        # 裸 except = except BaseException\n        return 'Ctrl-C 被吞，函数正常返回'\n\nprint('裸 except:', swallow_all())\n\ndef narrow():\n    try:\n        raise KeyboardInterrupt\n    except Exception:              # 拦不住 KeyboardInterrupt\n        return '永远到不了这里'\n\ntry:\n    narrow()\nexcept KeyboardInterrupt:\n    print('except Exception 不拦 KeyboardInterrupt，一路冒到最外层')\n\ndef run_job(ok):\n    try:\n        if not ok:\n            raise SystemExit(1)    # 本该让退出码变成 1\n        return 0\n    except:\n        return 0                   # 退出码被改写成 0\n\nprint('job 失败时的返回码:', run_job(False))",
+        "codeLang": "python",
         "tips": [
-          "核心目标：能判断该捕获具体异常而不是裸 except"
+          "写 `except` 就写 `except Exception`，别偷懒写裸 `except:`——少的这八个字符换来的是进程能被 Ctrl-C 停掉。",
+          "`BaseException` 的完整成员只有四个：`Exception`、`KeyboardInterrupt`、`SystemExit`、`GeneratorExit`。后三个你几乎永远不该捕获。",
+          "长跑脚本、worker loop、后台任务里出现裸 `except:`，一律按运维事故处理，不是按代码风格处理。"
+        ],
+        "pitfalls": [
+          "在 `while True` 主循环外面套裸 `except:` 做「容错」，结果用户 Ctrl-C 只能靠 `kill -9`，被强杀时正在写的 JSON 文件留下半个对象，下次启动解析失败。",
+          "`except:` 吞掉 `sys.exit(1)`，脚本失败退出码仍是 0，CI 绿灯放行——这个 bug 能潜伏很久，因为「正常跑完」和「失败但返回 0」从外部完全看不出区别。"
+        ]
+      },
+      {
+        "title": "捕获粒度的唯一判据：catch 块里我能做什么",
+        "body": "判据能压缩成一句话：**catch 块里我能做一个和成功路径不同的动作吗**。能重试就捕获可重试的，能降级就捕获可降级的，什么都做不了就别捕获——让它上浮到有上下文的那一层。\n\n实跑 `fetch` 捕获 `TimeoutError`，块里做的事是「换下一次尝试」，动作和成功路径确实不同，捕获成立，第 1 次超时后第 2 次拿到结果。反过来 `caller` 只捕获 `TimeoutError`，遇到 `PermissionError` 就让它冒到最外层——`.xlsx` 被 Excel 独占锁住这种失败，重试一万次也没用，这个函数没有对应动作，捕获它只会把失败变形。\n\n最坏的一种是 `except Exception: pass`。实跑 `destroy('lock')` 返回 `None`：`PermissionError` 被吃得干干净净，不抛、不返回、不记日志。调用方拿到 `None` 时完全无法区分「文件不存在」「没权限」「磁盘满」，信息在这一层被销毁，而且销毁点没有留下任何痕迹。注意 `pass` 比崩溃更糟——崩溃至少有栈可以看，`pass` 连栈都没有，事故现象变成「某处偶尔返回 None」。\n\n这条判据还有另一半经常被漏掉：`except Exception` 会连你自己写错的 bug 一起捕获。`data['prot']` 拼错字段名抛的 `KeyError`，在宽捕获下变成一句普通的「加载失败」，和外部文件缺失长得一模一样，于是那行拼写错误永远不会被修。规则是只捕获你写得出来处理动作的那几种类型，其余放行：上浮的 bug 第一次跑就炸在你面前，被吞掉的 bug 能在生产上活三个月。",
+        "code": "def call_api(attempt):\n    if attempt == 1:\n        raise TimeoutError('第 1 次超时')\n    return 'ok-json'\n\ndef fetch(limit=3):\n    for i in range(1, limit + 1):\n        try:\n            return call_api(i)\n        except TimeoutError as e:      # 动作明确：换下一次尝试\n            print(f'  第 {i} 次失败，重试:', e)\n    return '放弃'\n\nprint('fetch ->', fetch())\n\ndef open_file(kind):\n    if kind == 'lock':\n        raise PermissionError('文件被 Excel 占用')\n    return 'file-handle'\n\ndef caller(kind):\n    try:\n        return open_file(kind)\n    except TimeoutError:               # 只处理「能重试」的那一种\n        return '重试'\n\ntry:\n    caller('lock')\nexcept PermissionError as e:\n    print('处理不了，往上抛:', e)\n\ndef destroy(kind):\n    try:\n        return open_file(kind)\n    except Exception:                  # 最坏的一种：什么都抓，什么都不做\n        pass\n\nprint('except Exception: pass ->', destroy('lock'))",
+        "codeLang": "python",
+        "tips": [
+          "动手写 `except` 之前先在心里填一句话：「捕获它之后我要______」。填不出来就别捕获，让它往上飞。",
+          "同一种异常在两个地方需要不同处理时，说明处理点选错了层——往上挪一层，让各层只捕获自己有权决定的那部分。",
+          "`except Exception as e: logging.exception(...)` 比 `pass` 好，但仍然吞了异常：除非这一层是**最外层**的兜底，否则记完日志要 `raise`。"
+        ],
+        "pitfalls": [
+          "`except Exception: pass` 出现在重试循环里，循环看着「很稳」，实际上每次都失败，跑满 N 次后返回 `None`，上层拿到的失败原因已经不存在了。",
+          "上层的 `except Exception` 把下层的编程错误（`AttributeError`、`KeyError`、`TypeError`）翻译成业务失败，于是拼写错误、字段改名这类立即可见的 bug 全部被降级成「偶发失败」。"
+        ]
+      },
+      {
+        "title": "else：把不该被捕获的代码挪出 try",
+        "body": "`except` 拦的是类型，不是行号——`try` 里任何一行抛出的同类型异常都会被同一个 `except` 接住。`else` 存在的意义就是把「不该被这个 `except` 覆盖的代码」推出 `try`。\n\n实跑 `get_name_bad('b')` 返回 `'miss'`，但 `DB['b']` 是 `{}`：记录**存在**，只是缺 `name` 字段。这是数据结构坏了，该让人去修。写成 `rec = DB[key]` 加 `return rec['name']` 两行同在 `try` 里，第二行的 `KeyError` 和前一行同类型，被一起接住。实跑三个输入 `('a')`、`('b')`、`('c')` 全都返回得漂漂亮亮，其中一个是真 bug——`'miss'` 这个词在这里同时表示「没有这条记录」和「记录坏了」，语义已经被压扁。\n\n`get_name_good` 用 `else` 把 `return rec['name']` 挪出去，`try` 里只剩取记录一件事，`KeyError` 只可能来自 `DB[key]`。实跑 `get_name_good('b')` 立刻炸出 `KeyError: 'name'`——这正是想要的，坏数据当场暴露而不是被伪装成查询未命中。\n\n`else` 的语义是「`try` 块**没有**抛出任何异常才执行」，和 `finally` 的「无论如何都执行」是两件事：实跑 `demo(False)` 打印 `else` 加 `finally`，`demo(True)` 只打印 `except` 加 `finally`。必须用 `else` 的场景非常具体——`try` 里同时有「可能失败且我知道怎么处理」和「失败就是我写错了」的操作，而两者抛同一种异常类型。这时除 `else` 外没有写法能区分两个 `KeyError` 的来源。",
+        "code": "DB = {'a': {'name': 'Alice'}, 'b': {}}     # b 存在，但缺 name 字段\n\ndef get_name_bad(key):\n    try:\n        rec = DB[key]\n        return rec['name']        # 这一行的 KeyError 也被下面接住\n    except KeyError:\n        return 'miss'\n\nprint('bad:', get_name_bad('a'), get_name_bad('b'), get_name_bad('c'))\n\ndef get_name_good(key):\n    try:\n        rec = DB[key]             # try 里只剩「取记录」这一件事\n    except KeyError:\n        return 'miss'\n    else:\n        return rec['name']        # 只有 try 无异常才走到这里\n\nprint('good:', get_name_good('a'), get_name_good('c'))\ntry:\n    get_name_good('b')\nexcept KeyError as e:\n    print('结构坏了照旧炸:', e)\n\ndef demo(boom):\n    try:\n        if boom:\n            raise ValueError('x')\n    except ValueError:\n        print('except')\n    else:\n        print('else')             # 仅当 try 没抛异常\n    finally:\n        print('finally')          # 无论如何\n\ndemo(False)      # else + finally\ndemo(True)       # except + finally",
+        "codeLang": "python",
+        "tips": [
+          "`try` 块里只放「可能抛出你想捕获的那个异常」的那几行，其余全挪进 `else` 或挪到 `try` 前面。",
+          "`else` 里的异常不会被同一个 `except` 捕获，这正是它有用的原因——别把 `else` 当成「和 try 一样只是好看点」。",
+          "报错文案要能区分「未命中」和「数据坏了」，返回同一个 `'miss'` 就是在主动丢掉这个区分。"
+        ],
+        "pitfalls": [
+          "整个函数体塞进 `try`，包括格式化字符串、写日志、返回值的组装——这些代码里的任何 bug 都会被当成「预期内的失败」处理掉。",
+          "以为 `else` 是「异常时才执行」（和 `except` 语序相近造成的误读），写出一段永远不按预期执行的代码，而且因为没有异常，测试里也看不出来。"
+        ]
+      },
+      {
+        "title": "finally：清理的正确位置，以及它的两个陷阱",
+        "body": "`finally` 无论是否异常都执行，这是清理逻辑的正确位置：关文件、释放锁、还原全局状态。但它有两个反直觉行为,不实跑一次不会相信。\n\n第一，`finally` 里的 `return` 会**静默吞掉**正在传播的异常。实跑 `mask()` 里 `raise ValueError('真正的错误')`，`finally` 写 `return 'finally 里的 return 吞掉了异常'`，`print(mask())` 打印那个字符串，`ValueError` 从此消失——没有警告，没有日志，进程正常往下走。原理是 `return` 会丢弃当前正在传播的异常对象。`break`、`continue` 写在 `finally` 里同理。结论简单粗暴：`finally` 里永远不写 `return`，清理代码只做清理。\n\n第二，`finally` 里的代码自己也可能失败，失败时它顶替掉正在传播的原始异常。实跑 `read_bad` 里 `open` 放在 `try` 内，文件不存在时 `open` 抛 `FileNotFoundError`，`finally` 紧接着执行 `f.close()`——此时 `f` 还没绑定，抛 `UnboundLocalError`，原始那个 `FileNotFoundError` 被挤成 `__context__`，用户看到的报错变成「cannot access local variable 'f'」，和真正的原因毫无关系。\n\n所以 `finally` 只放不会失败的操作。文件、锁、数据库事务一律用 `with`：`with` 就是 `try/finally` 的封装，`__exit__` 保证被调用，实跑 `read_good` 干净返回内容。手写 `try/finally` 的每一次，都在给自己一次把清理写错的机会。",
+        "code": "def mask():\n    try:\n        raise ValueError('真正的错误')\n    finally:\n        return 'finally 里的 return 吞掉了异常'\n\nprint('mask ->', mask())     # ValueError 彻底消失，没有任何提示\n\ndef read_bad(path):\n    try:\n        f = open(path, encoding='utf-8')   # 文件不存在时这行就抛\n        return f.read()\n    finally:\n        f.close()                          # f 未绑定 -> 挤掉原始异常\n\ndef read_good(path):\n    with open(path, encoding='utf-8') as f:\n        return f.read()\n\nimport os, tempfile\np = os.path.join(tempfile.gettempdir(), 'demo-finally.txt')\nwith open(p, 'w', encoding='utf-8') as fh:\n    fh.write('hello')\n\nprint('read_good ->', read_good(p))\ntry:\n    read_bad(p + '.nope')\nexcept Exception as e:\n    print('read_bad 抛的是:', type(e).__name__)\n    print('真正的原因被压在 __context__:', type(e.__context__).__name__)\nos.remove(p)",
+        "codeLang": "python",
+        "tips": [
+          "`finally` 里只放不会抛异常的语句。`close()` 基本安全，`commit()`、`os.remove()`、`requests.post()` 都不安全，别放。",
+          "任何「必须成对出现」的资源都用 `with`：文件、锁、事务、临时目录。手写 `try/finally` 只在 `with` 表达不了时才有必要。",
+          "在 `finally` 里 `return` / `break` / `continue` 会让异常凭空消失，代码审查看到就直接拦。"
+        ],
+        "pitfalls": [
+          "`finally: return result` 被当成「保证有返回值」的写法，结果所有异常都被它吞掉，函数永远成功返回，测试全绿而线上数据全错。",
+          "`finally` 里写 `f.close()` 而 `f` 在 `try` 里才赋值——`open` 失败时抛的是 `UnboundLocalError`，排查的人照着「局部变量未定义」往赋值逻辑上找，离真正的文件缺失差了十万八千里。"
+        ]
+      },
+      {
+        "title": "异常链：from 决定排查时能不能看到根因",
+        "body": "在 `except` 里 `raise` 新异常，两种写法给排查的人留下的信息完全不同。\n\n`raise B from A` 设 `__cause__`，traceback 打印 `The above exception was the direct cause of the following exception`——一句话说清「A 导致了 B」。实跑 `load_explicit` 的 `__cause__` 是那个 `ValueError` 对象，`__context__` 也是它。\n\n在 `except` 里直接 `raise B`（不写 `from`）则设 `__context__`，`__cause__` 是 `None`，traceback 打印 `During handling of the above exception, another exception occurred`。这两句话的语气差别带着真实语义：`context` 表示「处理 A 的时候又撞上了 B」，`cause` 表示「B 就是 A 的后果」。前者是巧合同框，后者是因果关系。排查的人正是靠这一句决定先看哪一个。\n\n`raise B from None` 切断链条：实跑 `__suppress_context__` 变成 `True`，traceback 里只剩一层 `ConfigError`，原始 `ValueError` 完全不打印。适用场景很窄——库的公开 API 需要藏起内部实现细节（`int('abc')` 那种报错文案属于内部细节），或者底层异常对使用者毫无意义。业务代码里不要用它，你切掉的是唯一能定位根因的那条线。\n\n为什么必须保留链条：`int('abc')` 的栈只说明「某个字符串转不动」，加上 `load_explicit` 这一层才说明「哪份配置的哪个字段」。链条断在哪一层，排查就从哪一层往下重新猜。`raise ... from e` 只多打几个字符，换的是根因和表象之间那条线。",
+        "code": "import traceback\n\nclass ConfigError(Exception):\n    pass\n\ndef load_explicit():\n    try:\n        int('abc')\n    except ValueError as e:\n        raise ConfigError('配置解析失败') from e      # 设 __cause__\n\ntry:\n    load_explicit()\nexcept ConfigError as e:\n    print('显式 __cause__:', type(e.__cause__).__name__, e.__cause__)\n    print(traceback.format_exc())\n    # The above exception was the direct cause of the following exception\n\ndef load_implicit():\n    try:\n        int('abc')\n    except ValueError:\n        raise ConfigError('配置解析失败')             # 只设 __context__\n\ntry:\n    load_implicit()\nexcept ConfigError as e:\n    print('隐式 __cause__:', e.__cause__)\n    print('隐式 __context__:', type(e.__context__).__name__)\n    print(traceback.format_exc())\n    # During handling of the above exception, another exception occurred\n\ndef load_none():\n    try:\n        int('abc')\n    except ValueError:\n        raise ConfigError('配置解析失败') from None    # 切断链条\n\ntry:\n    load_none()\nexcept ConfigError as e:\n    print('from None 的 __cause__:', e.__cause__)\n    print('__suppress_context__:', e.__suppress_context__)\n    print(traceback.format_exc())                     # 只剩一层",
+        "codeLang": "python",
+        "tips": [
+          "跨层翻译异常（底层 `ValueError` 变成业务 `ConfigError`）一律写 `from e`，这是唯一能让日志同时显示根因和业务语义的写法。",
+          "`__cause__` 是显式因果，`__context__` 是隐式巧合。日志里出现 `During handling of` 通常意味着漏写了 `from`。",
+          "`from None` 只给库作者隐藏实现细节用；应用代码里用了它，等于把下次故障的排查时间乘以三。"
+        ],
+        "pitfalls": [
+          "在 `except` 里 `raise CustomError(f'加载失败: {e}')`——信息看着保留了，实际 `__cause__` 为 `None`，原始栈被压成 `During handling`，行号得自己去翻上一段 traceback。",
+          "为了「干净的错误输出」到处 `from None`，线上日志里只剩一句「配置解析失败」，不知道哪个字段、哪一行、哪个值——只能靠猜或者重跑。"
+        ]
+      },
+      {
+        "title": "三层善后：打印、重抛、兜底各归各位",
+        "body": "`except Exception as e: print(e)` 是线上事故里最常见的一行，也是损失最大的一行。实跑 `worker` 捕获 `KeyError` 后只 `print(e)` 再 `return 0`：屏幕上只有一个字符串 `'timeout_ms'`，没有函数名、没有行号、没有调用路径。更关键的是 `except` 块结束时 Python 会把 `e` 置为 `None` 并解除对 traceback 的引用，所以连事后翻查的机会也没有——栈的生命周期跟着那个块一起结束。\n\n正确的善后只有三种，选哪种取决于这一层有没有决策权。**翻译**：边界层把库异常换成带原因的自己的异常，写 `raise ConfigError(...) from e`，链条保住。**重抛**：只想记一笔日志就继续传播，写不带参数的 `raise`——实跑 `worker_good` 打印 `栈里有 inner 吗: True`，然后原异常原样继续上浮，栈不被改写。**兜底**：只做一次，位置在最外层（`main`、请求 handler、worker 循环体），实跑 `main` 捕获后打日志并 `return 1`，非 0 退出码让 CI 和 systemd 都能感知失败。\n\n中间层不要做「记日志 + 继续跑」。三层各记一次，同一件事在日志里刷三遍，真正的第一现场被埋在最底下，而最上面的那条日志看起来最像原因。判据就是中间层只有两种合法动作——翻译或放行；带日志的兜底属于最外层，不属于中间层。",
+        "code": "import traceback\n\ndef inner():\n    return {}['timeout_ms']      # 字段缺失 = 编程错误，不是外部失败\n\ndef worker():\n    try:\n        return inner()\n    except Exception as e:\n        print('只打印 message:', e)    # 只剩一行 message\n        return 0                        # 失败被伪装成成功\n\nprint('worker 返回:', worker())\n\ndef worker_good():\n    try:\n        return inner()\n    except Exception:\n        print('栈里有 inner 吗:', 'inner' in traceback.format_exc())\n        raise                           # 不带参数重抛，栈原样保留\n\ndef main():\n    try:\n        return worker_good()\n    except Exception:\n        print('顶层兜底一次：记日志 + 非 0 退出码')\n        return 1\n\nprint('main 返回码:', main())",
+        "codeLang": "python",
+        "tips": [
+          "`print(e)` / `str(e)` 拿到的只是 message，`traceback.format_exc()` 才拿到栈；要重抛就写不带参数的 `raise`，别 `raise e`（后者会改写栈）。",
+          "兜底 handler 只允许出现在程序的入口层，一个进程里通常只有一两个；出现在业务中间层，说明那一层在掩盖自己不知道怎么办的事实。",
+          "`except` 块结束时 `e` 会被清成 `None`，需要事后用异常对象就得在块内把 `format_exc()` 或 `extract_tb()` 摘出来。"
+        ],
+        "pitfalls": [
+          "`except Exception as e: print(e); return None`——上层拿到 `None` 只好写 `if r is None: 用默认值`，于是一个字段名拼错的问题变成了「偶尔用了默认配置」的业务异常。",
+          "每层都 `try/except` 加 `logging.error` 再 `pass`，日志里同一件事出现三次、四次，每条的栈都被截在当前层，谁都不完整，事故复盘时没有人能拼出完整调用路径。"
         ]
       }
     ],
-    "generated": true
+    "manual": true
   },
   "D1.6.009.001": {
     "title": "JSON 序列化",
@@ -7748,30 +7815,91 @@
     ],
     "sections": [
       {
-        "title": "核心概念",
-        "body": "**JSON 序列化** 属于「编程语言」。\n\n学完这一节，你的能力目标是：能区分 dumps/loads 与 dump/load\n\n这个知识点在题库里有 3 道题，覆盖 判断、单选。"
-      },
-      {
-        "title": "精讲 1：json.load 与 json.loa…",
-        "body": "**题目**（单选）：json.load 与 json.loads 的区别是？\n\n**正确答案**：load 读文件对象，loads 读字符串\n\n**为什么**：带 s 的面向字符串，不带的面向文件对象；dumps/dump 同理。"
-      },
-      {
-        "title": "精讲 2：把 Python 对象转成 JSON 字…",
-        "body": "**题目**（单选）：把 Python 对象转成 JSON 字符串用哪个函数？\n\n**正确答案**：json.dumps\n\n**为什么**：带 s 的 dumps/loads 操作字符串；不带的 dump/load 操作文件对象。"
-      },
-      {
-        "title": "精讲 3：json.dumps 默认无法序列化 d…",
-        "body": "**题目**（判断）：json.dumps 默认无法序列化 datetime 对象。\n\n**正确答案**：正确\n\n**为什么**：需要传 default=str 或自定义 encoder，否则抛 TypeError。"
-      },
-      {
-        "title": "自测提示",
-        "body": "测验会从这 3 道题里抽题，题型包括：判断、单选。\n\n答对会提升掌握度，答错会把这道题安排到更近的复习时间——所以「做错」不是扣分，是让系统知道你该在什么时候再见到它。",
+        "title": "一个 s 的差别：dumps/loads 与 dump/load 是两组不能混的配对",
+        "body": "两组函数的差别不只是「返回字符串还是写文件」，而是**谁负责管理目标**：`dumps` 把结果装进一个 `str` 还给你，文件由你自己开、自己关；`dump` 接收一个可写对象，把内容推进去，从始至终不返回数据。所以它们天然成对——`dumps` ↔ `loads`（内存里），`dump` ↔ `load`（文件对象上），**不要跨组混用**。\n\n混用的代价不是「性能差一点」，是当场抛错，而且报错信息经常把人指向错误方向。实测四种误用的原文：\n\n- `json.dump(data, \"out.json\")` → `AttributeError: 'str' object has no attribute 'write'`。`dump` 把第二个参数当文件对象，字符串没有 `write` 方法。这条还算友好，至少说了缺 `write`。\n- `json.load('{\"a\": 1}')` → `AttributeError: 'str' object has no attribute 'read'`。同一类错误，方向反过来。\n- `json.loads(文件对象)` → `TypeError: the JSON object must be str, bytes or bytearray, not StringIO`。这条直接点明 `loads` 只吃字节或字符串。\n- `json.loads(str(data))` → `JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)`。**这条最阴**——它不报 `AttributeError` 而是报「数据格式错」，新手第一反应是数据坏了，实际是 `str(dict)` 产出的是 Python repr（单引号），根本不是 JSON。\n\n最后一条的后果会一直漂到磁盘上：用 `str(obj)` 强转后写进文件，文件里躺着的是一份 `{'name': '墨韵', 'lv': 3}` 这样的 Python repr。下次读出来再 `loads`，第 1 行第 2 列就崩；而它看上去「基本是对的」，很容易被误判成编码问题去改 `ensure_ascii`，改了也没用。\n\n正确配对就是四条：`dumps` ↔ `loads`、`dump` ↔ `load`。写文件 `json.dump(obj, f, ensure_ascii=False)`，读文件 `json.load(f)`。只有在需要先拿到完整字符串做额外处理（压缩、加密、算签名、塞进消息体）时才用 `dumps` 加自己 `write`——因为那种场景你确实需要一个值，不是一个流。",
+        "code": "import io, json\n\ndata = {\"name\": \"墨韵\", \"lv\": 3, \"tags\": [\"算力\", \"拟人\"]}\n\n# 配对一：内存。dumps 返回 str，loads 吃 str\ns = json.dumps(data, ensure_ascii=False)\nprint(\"dumps 返回:\", type(s).__name__, \"| loads 返回:\", type(json.loads(s)).__name__)\n\n# 配对二：文件对象。dump 写进去，load 读回来（这里用 StringIO 冒充文件）\nbuf = io.StringIO()\njson.dump(data, buf, ensure_ascii=False)\nprint(\"dump 写入缓冲区 %d 字符\" % len(buf.getvalue()))\nbuf.seek(0)\nprint(\"load 读回:\", json.load(buf))\n\n# 四种跨组混用的真实异常\ndef probe(tag, fn):\n    try:\n        r = fn()\n        print(tag, \"-> 没报错，返回\", type(r).__name__)\n    except Exception as e:\n        print(tag, \"->\", type(e).__name__ + \":\", e)\n\nprobe(\"dump(data, 'out.json')\", lambda: json.dump(data, \"out.json\"))\nprobe(\"load('{\\\"a\\\": 1}')   \", lambda: json.load('{\"a\": 1}'))\nprobe(\"loads(文件对象)      \", lambda: json.loads(io.StringIO('{\"a\":1}')))\nprobe(\"loads(str(dict))     \", lambda: json.loads(str(data)))\nprint(\"str(data) 长这样:\", str(data))",
+        "codeLang": "python",
         "tips": [
-          "核心目标：能区分 dumps/loads 与 dump/load"
+          "记法：带 s 的两个成员都是「值 ↔ 字符串」，不带的两个都是「值 ↔ 文件对象」。s 是 string，不是 serialize。",
+          "`loads(str(obj))` 和 `dumps` 长得像，但 `str(obj)` 是 Python repr（单引号、True/None、集合用花括号），不保证是 JSON——报 JSONDecodeError 时先检查是不是漏了 `json.` 前缀。",
+          "需要写多份时用 `dump` 省掉一次完整字符串的构造；要把 JSON 塞进 HTTP body 或算哈希时用 `dumps`，因为你需要那个值。",
+          "实测过：四条误用的异常类型与原文均来自本机 Python 3.12 实跑。"
+        ],
+        "pitfalls": [
+          "写文件时先把 dict 用 `str()` 转成字符串再 write：文件里是 Python repr 不是 JSON，本程序读不回来，别的语言更读不了，而这种错误在写入那一刻完全不报错。",
+          "给 `dump` 传一个字符串路径当作「文件名」：异常是 `'str' object has no attribute 'write'`，容易被误读成字符串拼接问题，实际是这里必须传 file object。",
+          "用 `loads` 去解一个已经 `json.load` 过的结果：`load` 的返回值已经是 dict，再 `loads` 就是 TypeError。在函数边界上多套一层是这类代码最常见的冗余。"
+        ]
+      },
+      {
+        "title": "ensure_ascii 默认 True 是上世纪的兼容策略，今天几乎总该关掉",
+        "body": "`ensure_ascii` 默认 `True`，意思是把所有非 ASCII 字符转成 `\\uXXXX` 逃逸序列。这个默认值有历史缘由：JSON 规范里字符串是 Unicode，但二十多年前的传输通道（老式 socket、邮件、HTTP 头、只吃 7-bit 的系统）普遍假定内容全是 ASCII，让输出永远是纯 ASCII 是最省事的安全策略。**今天这个默认在绝大多数场景下是错的**：文件系统按 UTF-8 存、HTTP 有明确的 charset、数据库是 utf8mb4，规规矩矩发 UTF-8 反而更小更通用。\n\n代价能直接量出来。实测一段 400 字的中文日志加 20 条小记录：默认 `ensure_ascii=True` 时输出 2742 字节，设 `ensure_ascii=False` 后只有 1626 字节，**膨胀 1.69 倍**，其中包含 372 个 `\\u` 转义单元。一个每天落 200MB 日志的模块，光这个默认值就多烧 70MB 磁盘。比体积更疼的是**可检索性**：日志里全是 `\\u95ea\\u907f\\u5224\\u5b9a`，你没法直接 grep「闪避」，只能先把整个文件解码再搜，排查成本翻几倍。\n\n但关掉它有两条必须一起处理的边界。\n\n**一、落盘要显式指定编码。** `ensure_ascii=False` 让 `dumps` 返回的 `str` 里带真中文，`open(..., \"w\")` 不写 `encoding` 时用的是平台默认编码——Windows 中文环境是 GBK，Linux 容器是 UTF-8。同一段代码在两台机器上产出不同字节，或者直接抛编码异常。实测在 GBK 控制台打印一个非 BMP 字符（U+1D11E 那个音符）就崩在 `UnicodeEncodeError: 'gbk' codec can't encode character`。规则很简单：**只要关了 `ensure_ascii`，编码就必须写明 `encoding=\"utf-8\"`**，这两个开关是一套的。\n\n**二、接收方声明的字符集决定这个值。** 如果下游确实只吃 ASCII（某些老式日志采集器、把 JSON 塞进 HTTP header 的场景），默认值反而是对的。判断依据是对方声明的字符集，不是「中文看着舒服」。\n\n还有一个容易多虑的点：**解码侧完全不用管这个开关**。转义形式和原字符都是合法 JSON，实测 `json.loads()` 对两种输入的解析结果相等（`True`）。所以它只影响体积和可读性，不影响正确性——不需要为了「兼容」在读取端做任何特殊处理。",
+        "code": "import json\n\ntext = \"闪避判定：按当前掌握度 0.62 计算，本次出招造成的伤害为 128 点，敌方剩余生命 340 点。\" * 8\npayload = {\"log\": text, \"items\": [{\"名\": \"算力录\", \"值\": 12}] * 20}\n\non = json.dumps(payload)                          # 默认 ensure_ascii=True\noff = json.dumps(payload, ensure_ascii=False)\n\nb_on, b_off = on.encode(\"utf-8\"), off.encode(\"utf-8\")\nprint(\"原文中文 %d 字符\" % len(text))\nprint(\"ensure_ascii=True  %5d 字节\" % len(b_on))\nprint(\"ensure_ascii=False %5d 字节\" % len(b_off))\nprint(\"膨胀 %.2f 倍\" % (len(b_on) / len(b_off)))\nprint(\"True  开头:\", on[:52])\nprint(\"False 开头:\", off[:52])\nprint(\"转义单元数:\", on.count(chr(92) + \"u\"))     # chr(92) 就是反斜杠\n\n# 解码侧无差别：两种输入 loads 结果相同\nprint(\"两者 loads 结果相同:\", json.loads(on) == json.loads(off))",
+        "codeLang": "python",
+        "tips": [
+          "记住这一对：`ensure_ascii=False` 配 `open(..., encoding=\"utf-8\")`。只改一个，在任何非 UTF-8 默认编码的机器上都会出乱码或异常。",
+          "实测过：2742 / 1626 字节、1.69 倍、372 个转义单元、`loads` 结果相等，均来自本机 Python 3.12 实跑。",
+          "想再压体积还能配 `separators=(\",\", \":\")` 去掉分隔空格——但那只是 5% 级的收益，和关掉 ascii 的 70% 不是一个量级，别本末倒置。"
+        ],
+        "pitfalls": [
+          "看到文件里是一堆 `\\u5b57\\u7b26` 就去怀疑编码坏了：那是合法的 JSON 转义，`json.loads` 读得完全正常，问题在于人读不了、grep 搜不到。",
+          "关掉 `ensure_ascii` 却用 `open(path, \"w\")` 落盘，在 Windows 上写出 GBK 字节，换台机器读成乱码——这种 bug 只在特定平台出现，极难复现。",
+          "把 `ensure_ascii=False` 当成「不设置中文就会错」的铁律：如果目标系统只接受 ASCII，关掉反而是 bug。"
+        ]
+      },
+      {
+        "title": "默认白名单只有七种类型：default 回调要带类型标记，而不是 str() 降级",
+        "body": "`json.dumps` 认识的类型是一份白名单：`dict`、`list`、`str`、`int`、`float`、`bool`、`None`。**其他一律拒绝**，`datetime`、`Decimal`、`set`、自定义对象、`bytes` 都会抛 `TypeError: Object of type datetime is not JSON serializable`（实测原文，异常来自遍历中遇到的第一个不认识的类型）。\n\n本能反应是 `str(obj)` 强转，代价是**反序列化时拿不回类型**。实测 `str(datetime(2025, 3, 1, 8, 30))` 得到 `'2025-03-01 08:30:00'`，`str(set)` 得到 `\"{'算力', '拟人'}\"`——后者是 Python repr，连合法的 JSON 字符串都算不上好数据。用 `default=str` 绕更糟：它不抛错，看起来「成功」了，`loads` 回来三个字段全是 `str`，类型信息彻底丢失，而丢失发生在编码那一刻、暴露在三个月后某次比较上。\n\n两种正当解法，本质区别在**控制点在哪**：\n\n- **`default=` 回调（推荐）**：只在你漏了某类型时被调用，是「这里漏了一个类型」的明确信号。它能精确控制编码形态，而且跟 `dumps` 调用点绑在一起，跨函数传递时很显眼。\n- **继承 `JSONEncoder`**：能力等价，但需要 `cls=` 一路往下传，任何一层忘了传就在深层嵌套里炸。适合全局统一的编码策略，不适合一次性调用。\n\n关键设计是**编码形态带类型标记**，配一个 `object_hook` 解回来。实测 `{\"__type__\": \"datetime\", \"v\": \"2025-03-01T08:30:00\"}` 经 `object_hook` 还原成 `datetime` 对象，整包**往返相等为 `True`**。`Decimal(\"19.90\")` 必须用 `str` 存而不是转 `float`，否则精度当场丢；`set` 用 `sorted(o, key=str)` 让同一集合两次编码产出完全相同的字节——否则同一份数据每次序列化都不同，diff 和缓存键全部失效。\n\n最后一条纪律：`default` 的兜底分支写 `raise TypeError(...)`，**不要 fallback 到 `str`**。静默降级把一个「当场发现」的编码错误换成了「数据对不上」的兼容性事故。`bytes` 尤其如此：没有任何通用约定能还原它，要么 base64 并显式标记，要么直接拒绝。",
+        "code": "import json\nfrom datetime import datetime\nfrom decimal import Decimal\n\ndef default(o):\n    if isinstance(o, datetime):\n        return {\"__type__\": \"datetime\", \"v\": o.isoformat()}\n    if isinstance(o, Decimal):\n        return {\"__type__\": \"decimal\", \"v\": str(o)}      # str，不是 float\n    if isinstance(o, (set, frozenset)):\n        return {\"__type__\": \"set\", \"v\": sorted(o, key=str)}\n    raise TypeError(\"不支持的类型: \" + type(o).__name__)   # 不要 return str(o)\n\ndef object_hook(d):\n    t = d.get(\"__type__\")\n    if t == \"datetime\": return datetime.fromisoformat(d[\"v\"])\n    if t == \"decimal\":  return Decimal(d[\"v\"])\n    if t == \"set\":      return set(d[\"v\"])\n    return d\n\nsrc = {\"at\": datetime(2025, 3, 1, 8, 30), \"amount\": Decimal(\"19.90\"),\n       \"tags\": {\"算力\", \"拟人\"}}\ns = json.dumps(src, ensure_ascii=False, default=default)\nprint(\"编码:\", s)\n\nback = json.loads(s, object_hook=object_hook)\nprint(\"类型:\", {k: type(v).__name__ for k, v in back.items()})\nprint(\"往返无损:\", back == src)\n\n# 陷阱：default=str 不抛错，但类型信息全丢\nlazy = json.dumps(src, ensure_ascii=False, default=str)\nprint(\"default=str :\", lazy)\nprint(\"还原后类型  :\", {k: type(v).__name__ for k, v in json.loads(lazy).items()})",
+        "codeLang": "python",
+        "tips": [
+          "`default` 收到的参数就是那个不认识的对象，返回什么就写进 JSON——所以返回值本身必须是可序列化的（str/int/dict/list），不能返回 `Decimal` 自己。",
+          "`object_hook` 对**每一个** JSON 对象调用（包括你不想劫持的普通 dict），所以标记键要用不可能与业务字段冲突的名字，如 `__type__`；返回 `d` 表示不处理。",
+          "实测过：`TypeError: Object of type datetime is not JSON serializable`、`default=str` 后字段全变 `str`、带标记方案往返相等 `True`，均来自本机 Python 3.12 实跑。"
+        ],
+        "pitfalls": [
+          "用 `default=str` 当万能兜底：编码永不报错，但 `set` 变成无法还原的 repr 字符串，`datetime` 丢了时区与类型，问题全部推迟到消费方。",
+          "`Decimal` 用 `float` 中转：`float(Decimal(\"19.90\"))` 再序列化，精度在编码那一刻就没了，`object_hook` 再还原也只能得到 `19.900000000000002` 级别的值。",
+          "`set` 直接 `list(o)` 存：集合无序，同一逻辑数据每次编码出的字节不同，任何基于哈希的缓存或 diff 全部失效；必须 `sorted()`。",
+          "在 `default` 里返回 `str(o)` 却指望 `object_hook` 还原：`object_hook` 只收到 dict，字符串它根本看不到，还原逻辑永远不会被触发。"
+        ]
+      },
+      {
+        "title": "loads 不执行代码，但会吃光内存；金额必须 parse_float=Decimal",
+        "body": "`json.loads` **不会执行代码**——这是它相对 `pickle` 的根本优势。`pickle` 的 `__reduce__` 能让反序列化等价于任意代码执行，而 JSON 只有那七种值类型，恶意输入最坏的结果是解析失败、或喂给你一个结构奇怪但无害的对象。所以「用 JSON 代替 pickle 传数据」在安全上是明确升级。\n\n但「不执行代码」不等于「安全」，有两个边界必须自己扛。\n\n**一、内存放大。** 实测 5.16MB 的 JSON 解析后常驻 29.08MB，峰值同为 29.08MB，**放大 5.6 倍**。单个三字段小 dict 更夸张：Python `dict` 本体 184 字节加内部值 95 字节，而它的 JSON 文本只有 38 字节，**7.3 倍**。原因是每个 JSON 对象都变成带独立哈希表的 `dict`，每个数字都是独立的 `PyObject`。这意味着一个 100MB 的上传文件，`loads` 一次要吃掉 560MB 内存——而且是在字节已经全进内存之后才炸，进程直接被 OOM Killer 干掉。防御必须在字节层：服务端先按 `Content-Length` 拒绝超大请求，或改用流式解析分批处理，**不要 `read()` 全量再 `loads`**。\n\n**二、精度。** `float` 是二进制浮点，JSON 文本是十进制，两者不可能无损互换。`json.dumps(19.99)` 输出的文本确实是 `19.99`（Python 用最短往返表示法把文本层救回来了），但 `float` 内部值是 `19.98999999999999843681`。**真正炸的地方在运算而不是编码**：实测把这个 19.99 乘 100 得 `1998.9999999999998`，`int()` 截断成 **1998**——少一分钱。同一份输入用 `parse_float=Decimal` 拿到 `Decimal('19.99')`，乘 100 得 `1999.00`，`int()` 得 **1999**。误差在三位加法上就会直接暴露：`json.dumps(0.1 * 3)` 输出的是 `0.30000000000000004`，不是 `0.3`。\n\n所以金额、税率、积分这类「必须精确」的字段，`json.loads(s, parse_float=Decimal)` **不是性能优化，是正确性前提**。代价要一起认：`Decimal` 运算比 `float` 慢一个量级，且不能直接喂给 numpy 这类数值库。整数也有同类坑：`json.dumps(float(1234567890123456789))` 输出 `1.2345678901234568e+18`，**文本本身已经变形**，解回来不等于原值（实测 `False`）——19 位 ID 一旦在某处经过 `float`，就永久丢了。\n\n实务结论：**十进制小数一律 `parse_float=Decimal`；超过 2^53 的整数按字符串传**，两端都别碰 `float`。",
+        "code": "import json, tracemalloc\nfrom decimal import Decimal\n\n# --- 精度：少一分钱是怎么发生的 ---\nf = json.loads('{\"a\": 19.99}')[\"a\"]                    # 默认 -> float\nd = json.loads('{\"a\": 19.99}', parse_float=Decimal)[\"a\"]\nprint(\"float  19.99*100 ->\", repr(f * 100), \"int():\", int(f * 100))\nprint(\"Decimal 19.99*100 ->\", d * 100, \"int():\", int(d * 100))\nprint(\"float 内部值: %.20f\" % f)\n\n# 误差在文本层直接露出尾巴\nprint(\"json.dumps(0.1*3) ->\", json.dumps(0.1 * 3))\nprint(\"json.dumps(19.99)  ->\", json.dumps(19.99), \" <- 文本看着对，内部不对\")\n\n# 大整数经 float，文本已变形\nbig = 1234567890123456789\nprint(\"int   dumps:\", json.dumps(big))\nprint(\"float dumps:\", json.dumps(float(big)),\n      \"<- 解回来 == 原值?\", json.loads(json.dumps(float(big))) == big)\n\n# --- 内存放大 ---\nrecs = [{\"id\": i, \"name\": \"u%d\" % i, \"amount\": i * 0.5} for i in range(100000)]\nblob = json.dumps(recs)\ntracemalloc.start()\nback = json.loads(blob)\ncur, peak = tracemalloc.get_traced_memory()\ntracemalloc.stop()\nprint(\"JSON %.2f MB -> 解析常驻 %.2f MB，放大 %.1f 倍\"\n      % (len(blob) / 1e6, cur / 1e6, peak / len(blob)))",
+        "codeLang": "python",
+        "tips": [
+          "判定规则：只要这个数字在业务上有「最小单位」（分、厘、基点），就必须走 `Decimal`；只有测量值、比例估计这类本身带误差的量才用 `float`。",
+          "`parse_float=Decimal` 只影响小数；大整数要不要 `parse_int=Decimal` 看范围——超过 2^53（约 9.007e15）的整数在 `float` 里已不精确，最稳的做法是按字符串传。",
+          "实测过：1998 vs 1999、`1998.9999999999998`、`0.30000000000000004`、5.16→29.08MB（5.6 倍）、大整数往返 `False`，均来自本机 Python 3.12 实跑。"
+        ],
+        "pitfalls": [
+          "金额用 `float` 传：`19.99 * 100` 得 `1998.9999999999998`，`int()` 截断成 1998，账上少一分；用 `round()` 补救只是把误差挪到别的数上。",
+          "对外来 JSON 先全量 `read()` 进内存再 `loads`：5.6 倍放大意味着 100MB 请求要吃 560MB，攻击者不需要复杂利用，发大包就行。",
+          "以为 JSON 不执行代码就等于安全：`loads` 的安全边界只是「不会 RCE」，内存耗尽、深度嵌套爆栈、精度污染业务数据这三件事它一样都不管。",
+          "把 `Decimal` 直接丢给 `json.dumps`：它的返回值是 `Decimal` 类型不是数字，`dumps` 依然抛 `TypeError`——必须走上一节的 `default` 回调，且用 `str` 保留精度。"
+        ]
+      },
+      {
+        "title": "输出侧的三个隐性坑：NaN 让 Python 永远成功、循环引用报 ValueError",
+        "body": "前四节讲怎么用对，这一节讲**怎么发现用错了**。JSON 模块有三个错误形态，共同点是：**在你自己的进程里完全看不出来**。\n\n**坑一：`NaN` / `Infinity` 是 Python 的私有扩展，不是 JSON。** 实测 `json.dumps(float(\"nan\"))` 输出字符串 `'NaN'`，`json.dumps(float(\"inf\"))` 输出 `'Infinity'`，而 `json.loads('NaN')` 也能读回一个 `nan`——**Python 自己闭环成功**。但标准 JSON 里根本没有这些字面量，浏览器 `JSON.parse('NaN')` 直接抛 `SyntaxError`，Go、Rust 的解析器同样拒收。后果是最糟的一种：**发送端日志全绿，接收端全部解析失败**；而且因为 Python 侧测试永远通过，这个 bug 会一路过 CI 上生产。防御只有一行：`json.dumps(obj, allow_nan=False)`，让它在你自己的进程里当场抛 `ValueError`。至于 `float(\"nan\")` 本身怎么来的——多半是除零、`inf - inf`、或对空集合算均值，那才是真正该修的地方。\n\n**坑二：循环引用报的是 `ValueError` 不是 `RecursionError`。** 实测 `a = {}; a[\"self\"] = a; json.dumps(a)` 抛 `ValueError: Circular reference detected`。很多人按「递归爆栈」去找，然后去查递归深度限制，方向完全错了。真实触发场景极少是手写的自引用，更多是 ORM 的双向关系（post 的 author 又指回带 posts 的 user）、或者日志里塞了一个带 `parent` 指针的树节点。处理方式有两种：`default` 回调里检测并降级（记 id 不记对象），或者序列化前先把环断掉。**不要用 `sys.setrecursionlimit()` 去「绕过」**，那是把明确的循环引用换成了真正的爆栈。\n\n**坑三：性能问题被误当成「JSON 天生慢」。** 实测 200000 条记录（5.87MB）`loads` 耗时 87ms——这个量级完全够用。所以如果你的接口卡在 JSON 上，瓶颈几乎总是**调用次数**或**重复序列化同一个对象**，不是编解码本身。常见的真实浪费是：在 debug 日志里无条件 `json.dumps(payload)`，即使当前日志级别根本不输出。先修这两处，再考虑换格式。\n\n这三个坑的共性判据：**凡是「我这侧跑通了」就以为没问题的序列化代码，都要在对端再验一次**。",
+        "code": "import json, time\n\n# 坑一：NaN / Infinity 是 Python 私有扩展\nprint(\"dumps(nan) =\", json.dumps(float(\"nan\")), \"| loads 能读回:\", json.loads(\"NaN\"))\nprint(\"dumps(inf) =\", json.dumps(float(\"inf\")))\nprint(\"标准 JSON 没有这两个字面量；浏览器 JSON.parse('NaN') 抛 SyntaxError\")\ntry:\n    json.dumps({\"v\": float(\"nan\")}, allow_nan=False)\nexcept ValueError as e:\n    print(\"allow_nan=False ->\", type(e).__name__ + \":\", e)\n\n# 坑二：循环引用\na = {}\na[\"self\"] = a\ntry:\n    json.dumps(a)\nexcept ValueError as e:\n    print(\"循环引用 ->\", type(e).__name__ + \":\", e)\n\n# 坑三：性能基线——先确认瓶颈不在编码本身\nrecs = [{\"id\": i, \"v\": i * 0.5} for i in range(200000)]\nblob = json.dumps(recs)\nt0 = time.perf_counter()\njson.loads(blob)\nt1 = time.perf_counter()\nprint(\"%d 条 / %.2f MB / loads %.0f ms\" % (len(recs), len(blob) / 1e6, (t1 - t0) * 1000))",
+        "codeLang": "python",
+        "tips": [
+          "生产环境的 `dumps` 一律加 `allow_nan=False`：它把跨语言不兼容的 bug 从对端挪回你自己的进程，这是最划算的一行防御。",
+          "循环引用的异常名是 `ValueError: Circular reference detected`，不是 `RecursionError`——按后者去查递归深度会浪费半天。",
+          "实测过：`'NaN'`、`'Infinity'`、`Circular reference detected`、5.87MB / 87ms 均来自本机 Python 3.12 实跑；浏览器侧 `JSON.parse` 行为为规范陈述，未在本机浏览器实测。"
+        ],
+        "pitfalls": [
+          "把 `float(\"nan\")` 直接写进响应：Python 侧收发都正常，浏览器端整个响应解析失败，前端只报「数据格式错误」，怀疑不到服务端。",
+          "用 `sys.setrecursionlimit()` 去「解决」循环引用报错：真正的循环引用不会因此消失，只会把可诊断的 `ValueError` 变成不可诊断的崩溃。",
+          "在热路径里对同一份不变的 dict 反复 `json.dumps`：真正该做的是算一次并缓存，而不是怪 JSON 慢。",
+          "只在自己进程里做序列化往返测试就宣布接口没问题：`dumps` 与 `loads` 是同一个库，闭环成功不代表别的语言能读——这是本节三个坑的共同来源。"
         ]
       }
     ],
-    "generated": true
+    "manual": true
   },
   "D1.6.010.001": {
     "title": "日期与时间基础",
@@ -7782,30 +7910,96 @@
     ],
     "sections": [
       {
-        "title": "核心概念",
-        "body": "**日期与时间基础** 属于「编程语言」。\n\n学完这一节，你的能力目标是：能说明 datetime 与 timestamp 的转换要点\n\n这个知识点在题库里有 3 道题，覆盖 判断、单选。"
-      },
-      {
-        "title": "精讲 1：一个带时区、一个不带时区的两个 date…",
-        "body": "**题目**（判断）：一个带时区、一个不带时区的两个 datetime 直接比较会抛异常。\n\n**正确答案**：正确\n\n**为什么**：naive 与 aware 不能直接比较，会抛 TypeError，需先统一时区。"
-      },
-      {
-        "title": "精讲 2：把带时区的 datetime 转成 UT…",
-        "body": "**题目**（单选）：把带时区的 datetime 转成 UTC 时间戳，应使用？\n\n**正确答案**：dt.astimezone(timezone.utc).timestamp()\n\n**为什么**：先显式转 UTC 再取时间戳，避免受本机时区影响；naive datetime 的 timestamp 依赖系统时区。"
-      },
-      {
-        "title": "精讲 3：datetime.now() 返回的是本…",
-        "body": "**题目**（判断）：datetime.now() 返回的是本地时间，且不带时区信息。\n\n**正确答案**：正确\n\n**为什么**：要带时区用 datetime.now(timezone.utc)；naive 与 aware 混用比较会抛 TypeError。"
-      },
-      {
-        "title": "自测提示",
-        "body": "测验会从这 3 道题里抽题，题型包括：判断、单选。\n\n答对会提升掌握度，答错会把这道题安排到更近的复习时间——所以「做错」不是扣分，是让系统知道你该在什么时候再见到它。",
+        "title": "naive 与 aware：真正危险的是不抛错的那一半",
+        "body": "`datetime` 有两种形态，差别只在 `tzinfo` 是不是 `None`，但这个差别决定了代码能不能算对。\n\n- **naive**（`tzinfo is None`）：`datetime(2025, 3, 1, 8, 30)`。它只声明「3 月 1 日 8 点 30 分」这个墙上读数，不知道也不关心自己在哪个时区。实测 `n.tzinfo` 打印 `None`。\n- **aware**（`tzinfo` 非空）：`datetime(2025, 3, 1, 8, 30, tzinfo=timezone.utc)`。它钉在 UTC 时间轴上的某一瞬间，实测 `tzinfo` 打印 `UTC`，还带 `utcoffset()`。\n\n混用不是「结果差一点」，而是当场抛错。实测两条异常原文：\n\n- `n - a` → `TypeError: can't subtract offset-naive and offset-aware datetimes`\n- `n < a` → `TypeError: can't compare offset-naive and offset-aware datetimes`\n\n但**相等比较不抛错**——实测 `n == a` 返回 `False`，`n != a` 返回 `True`，两个对象的 `hash` 也不相等。这条比 TypeError 危险得多：`if record_time == start_time` 之类的判断在混用时永远不成立，不报错、不告警，业务逻辑安静地走错分支。真正会炸的只有排序和算术，而相等判断恰恰是写得最放松的地方。\n\n同一瞬间、不同时区是相反的情形：`datetime(2025,3,1,8,30,tzinfo=timezone(timedelta(hours=8)))` 与 `datetime(2025,3,1,0,30,tzinfo=timezone.utc)` 实测 `==` 为 `True`、相减给 `0:00:00`、`timestamp()` 都是 `1740789000.0`。**aware 之间比较的是瞬间不是读数**，所以两个看上去完全不同的时间可以相等——这也意味着你不能靠打印出来的读数判断两条 aware 记录谁先谁后。\n\n最后一条最常被写错的方式：`n.replace(tzinfo=timezone.utc)` 与 `n.astimezone(timezone.utc)` 不是一回事。实测前者得 `2025-03-01 08:30:00+00:00`、`timestamp = 1740817800.0`；后者得 `2025-03-01 00:30:00+00:00`、`timestamp = 1740789000.0`，**两者相差 28800 秒（8 小时）**。`replace` 只换标签、读数不动，于是瞬间被挪走了；`astimezone` 保住瞬间、把读数换算过去。把 naive 数据当 UTC 用 `replace(tzinfo=...)` 贴标签，是数据库里时间整体偏 8 小时最常见的成因。",
+        "code": "from datetime import datetime, timezone, timedelta\n\nn = datetime(2025, 3, 1, 8, 30)                         # naive\n\na = datetime(2025, 3, 1, 8, 30, tzinfo=timezone.utc)    # aware\nprint(\"n.tzinfo =\", n.tzinfo, \"| a.tzinfo =\", a.tzinfo)\n\n# 算术与排序：当场 TypeError\nfor tag, fn in ((\"n - a\", lambda: n - a), (\"n < a\", lambda: n < a)):\n    try:\n        print(tag, \"->\", fn())\n    except TypeError as e:\n        print(tag, \"-> TypeError:\", e)\n\n# 相等比较：不抛错，安静地给出 False\nprint(\"n == a :\", n == a, \"| n != a :\", n != a, \"| hash 相等:\", hash(n) == hash(a))\n\n# aware 之间比的是瞬间，不是读数\ncst = timezone(timedelta(hours=8))\nt1 = datetime(2025, 3, 1, 8, 30, tzinfo=cst)\nt2 = datetime(2025, 3, 1, 0, 30, tzinfo=timezone.utc)\nprint(\"t1 == t2 :\", t1 == t2, \"| t1 - t2 :\", t1 - t2, \"| ts:\", t1.timestamp(), t2.timestamp())\n\n# replace 只换标签，astimezone 保住瞬间（本机时区 UTC+8）\nr = n.replace(tzinfo=timezone.utc)\nz = n.astimezone(timezone.utc)\nprint(\"n.replace(utc)   :\", r, \"ts =\", r.timestamp())\nprint(\"n.astimezone(utc):\", z, \"ts =\", z.timestamp())\nprint(\"瞬时相差秒:\", r.timestamp() - z.timestamp())",
+        "codeLang": "python",
         "tips": [
-          "核心目标：能说明 datetime 与 timestamp 的转换要点"
+          "判定规则只问一句：这个值落在哪条时间轴上。答不上来就是 naive，任何跨时区、跨机器的地方都不能用。",
+          "`replace(tzinfo=tz)` 是贴标签（读数不动、瞬间变），`astimezone(tz)` 是换算（瞬间不动、读数变）。naive→aware 一律用后者，除非你确知原值就是那个时区的读数。",
+          "实测过：两条 TypeError 原文、`n == a` 为 `False`、`hash` 不等、同瞬间 `==` 为 `True`、`replace` 与 `astimezone` 相差 28800 秒，均来自本机 Python 3.12.10（系统时区 UTC+8）实跑。"
+        ],
+        "pitfalls": [
+          "用 `==` 比较 naive 与 aware：不抛异常，永远 `False`。测试里「时间应该相等」的断言红了会去查数据，根因却是时区语义，排查方向一开始就错。",
+          "`datetime.strptime(...)` 解析出的对象是 naive（除非格式串带 `%z`），直接和数据库里的 aware 值比较——排序报 TypeError，`==` 静默 False。解析后必须显式补时区。",
+          "把 `dt.replace(tzinfo=timezone.utc)` 当成「转成 UTC」：它只是宣布「这个读数是 UTC」，原读数是北京时间时瞬间就被挪了 8 小时，而且再也不报错。",
+          "以为同一瞬间的两个 aware 一定不相等：`08:30+08:00` 与 `00:30+00:00` 相等且相减为零，用读数顺序判断时间先后会出错。"
+        ]
+      },
+      {
+        "title": "timestamp 是 UTC 秒数，datetime 是墙上的表：转换链每一步都在替你猜时区",
+        "body": "`timestamp` 是一条与 Python 对象无关的绝对标尺：从 1970-01-01 00:00:00 UTC 起算的秒数（`float`，带微秒）。它**没有时区**——同一个瞬间，全世界任何机器算出来的 timestamp 都相等。而 `datetime` 是「读数 + 时区解释」的组合，naive 的 `datetime` 根本不知道自己属于哪条标尺。\n\n两者的桥就是那句「按本地时区解释」，两个方向都不安全，且错法不同。\n\n`n.timestamp()` 的语义是：**把这个 naive 读数按本机时区解释**，再折算成 UTC 秒数。本机 UTC+8，实测 `datetime(2025,3,1,8,30).timestamp()` 得 `1740789000.0`；同样读数改成 `tzinfo=timezone.utc` 得 `1740817800.0`，**差 28800 秒**。差出来的不是精度，而是「8:30 究竟是北京时间还是 UTC」这个语义被代码悄悄替你选了。\n\n反方向 `datetime.fromtimestamp(ts)` 更容易出事。同一个 `1740789000.0`，实测四种还原：\n\n- 不带 `tz` → `2025-03-01 08:30:00`（按本机 UTC+8）\n- `timezone(timedelta(hours=8))` → `2025-03-01 08:30:00+08:00`\n- `timezone.utc` → `2025-03-01 00:30:00+00:00`\n- `timezone(timedelta(hours=-5))` → `2025-02-28 19:30:00-05:00`（**跨天**）\n\n同一份数据在三个时区的机器上 `fromtimestamp` 出三个不同日期。这不是假设：实测在本机用 `TZ=UTC` 启动子进程跑同一段代码，`datetime(2025,3,1,8,30).timestamp()` 从 `1740789000.0` 变成 `1740817800.0`，`fromtimestamp(1740817800)` 也从 `16:30` 变成 `08:30`——**代码一个字没改，结果整体偏 8 小时**。\n\n顺带一个排查陷阱：`TZ=UTC` 下 `time.tzname` 仍打印 `中国标准时间`，别拿它当判据，要看 `datetime.now().astimezone().utcoffset()`。\n\n结论：timestamp 本身可信，它就是 UTC 秒数；危险全在两端那句「按本地解释」。存储、传输、比较走 timestamp 或带 `+00:00` 的 ISO 串，只在展示的最后一步转本地。",
+        "code": "import os, subprocess, sys\nfrom datetime import datetime, timezone, timedelta\n\nn = datetime(2025, 3, 1, 8, 30)                        # naive，本机时区 UTC+8\nprint(\"n.timestamp()        =\", n.timestamp())\nprint(\"标成 UTC 的 timestamp =\", datetime(2025, 3, 1, 8, 30, tzinfo=timezone.utc).timestamp())\nprint(\"相差秒 =\", datetime(2025, 3, 1, 8, 30, tzinfo=timezone.utc).timestamp() - n.timestamp())\n\nts = 1740789000.0\nprint(\"fromtimestamp 无 tz :\", datetime.fromtimestamp(ts))\nprint(\"fromtimestamp +08   :\", datetime.fromtimestamp(ts, timezone(timedelta(hours=8))))\nprint(\"fromtimestamp UTC   :\", datetime.fromtimestamp(ts, timezone.utc))\nprint(\"fromtimestamp -05   :\", datetime.fromtimestamp(ts, timezone(timedelta(hours=-5))))\n\n# 同一段代码换一台时区不同的机器：TZ 环境变量改的是「本地时区」\nprobe = \"import datetime\\nprint('timestamp     ', datetime.datetime(2025, 3, 1, 8, 30).timestamp())\\nprint('fromtimestamp ', datetime.datetime.fromtimestamp(1740817800))\\n\"\nfor tz in (None, \"UTC\"):\n    env = dict(os.environ)\n    if tz:\n        env[\"TZ\"] = tz\n    else:\n        env.pop(\"TZ\", None)\n    print(\"--- TZ =\", tz)\n    print(subprocess.run([sys.executable, \"-c\", probe], env=env,\n                         capture_output=True, text=True).stdout.strip())",
+        "codeLang": "python",
+        "tips": [
+          "记法：timestamp 是绝对标尺上的刻度，datetime 是墙上的表。要跨机器比时间，只信刻度。",
+          "落盘优先存 `int(dt.timestamp())`（绝对、无歧义、排序天然正确）或 `dt.isoformat()`（带 `+00:00`，人可读）。两者都比裸的 `datetime` 抗迁移。",
+          "`fromtimestamp(ts)` 不带 `tz` 在本机看起来永远正确——因为开发、生产、CI 恰好在同一时区；换机器才暴露。要复现就设 `TZ` 跑子进程。",
+          "实测过：`1740789000.0` / `1740817800.0` / 28800 秒差 / 四种 `fromtimestamp` 输出 / `TZ=UTC` 前后整体偏 8 小时，均来自本机 Python 3.12.10 实跑。"
+        ],
+        "pitfalls": [
+          "把 `datetime.now()` 直接存进数据库当「创建时间」：存的是本地读数、时区没存，服务器搬家或用户换时区后全表偏移，原始语义已无法还原。",
+          "`datetime.fromtimestamp(ts)` 不带 `tz` 参与计算：本机看着对，跨时区部署就整体偏移。自动化场景一律写 `datetime.fromtimestamp(ts, timezone.utc)`。",
+          "以为设了 `TZ` 之后 `time.tzname` 会跟着变、拿它验证时区设置——实测它不变，验证要看 `astimezone().utcoffset()`。",
+          "拿 timestamp 去和「本地时间字符串」比较：一个是绝对刻度，一个是无时区读数，比较结论取决于跑代码的机器。"
+        ]
+      },
+      {
+        "title": "存 UTC、展示才转本地：zoneinfo 与 pytz.localize 的分水岭",
+        "body": "推荐姿势只有一条：**内部一律 UTC aware，展示前一步才转本地**。\n\n写入：`datetime.now(timezone.utc)`（3.11+ 可写 `datetime.now(datetime.UTC)`）拿到 aware 对象，落盘用 `int(dt.timestamp())` 或 `dt.isoformat()`（自带 `+00:00`）。展示层一行 `stored.astimezone()`——不带参数时按操作系统本地时区换算。本机实测 `datetime.now().astimezone().tzinfo` 打印 `中国标准时间`、`utcoffset()` 为 `8:00:00`。这样同一份数据在任何时区的机器上都还原成「对方当地的正确时刻」，而且没人需要猜存储的是哪个时区。\n\n时区对象怎么拿？`zoneinfo`（3.9+，标准库）替代 `pytz` 是明确方向，但 Windows 上没有系统 IANA 时区库，**必须 `pip install tzdata`**。本机实测：`ZoneInfo(\"UTC\")`、`ZoneInfo(\"Asia/Shanghai\")`、`ZoneInfo(\"America/New_York\")`、`ZoneInfo(\"Etc/UTC\")` 全部抛 `ZoneInfoNotFoundError: 'No time zone found with key ...'`。这个错误在 Linux 容器里不会出现，所以「本机能跑、CI 或同事机器上炸」的时区故障有相当一部分出在这里。拿不到 `ZoneInfo` 时用 `timezone(timedelta(hours=8))` 这类固定偏移能跑通，但它**不含夏令时规则**，只能当兜底，别当方案。\n\n`pytz` 为什么被取代，根子在 `localize()`。`pytz.timezone(\"Asia/Shanghai\")` 返回的对象如果直接赋给 `tzinfo=`，拿到的是历史本地平时（LMT）偏移，不是今天的 +08:00，时间会凭空偏掉几分钟；正确写法是 `tz.localize(datetime(...))` 或 `dt.astimezone(tz)`。这一段本次没有实跑——`pytz` 与 `dateutil` 在本机都没安装，任务也不允许装依赖——但它是 pytz 文档明确要求的用法，也是迁移到 `zoneinfo` 时最常见的返工点。相比之下 `ZoneInfo` 实例可以直接当 `tzinfo=` 传，`fold=0/1` 用来区分夏令时回拨时重复出现的那个钟点，一套接口覆盖全部场景。\n\n一条纪律收口：**数据库里不要存 `datetime.now()`**。naive 本地时间一旦落盘，留下的只是读数、没有时区，服务器迁到别的时区或用户换时区后全表偏移且无法追溯——补救要么全表按旧时区猜着改，要么放弃历史数据。",
+        "code": "from datetime import datetime, timezone, timedelta\nfrom zoneinfo import ZoneInfo\n\n# 内部一律 UTC aware\nnow_utc = datetime.now(timezone.utc)\nprint(\"存 ISO :\", now_utc.isoformat())\nprint(\"存整数 :\", int(now_utc.timestamp()))\nlocal = now_utc.astimezone()            # 不带参数 = 系统本地时区\nprint(\"展示   :\", local.isoformat(), \"| tzinfo:\", local.tzinfo, \"| utcoffset:\", local.utcoffset())\n\n# ISO 串自带偏移，读回来直接是 aware\nback = datetime.fromisoformat(now_utc.isoformat())\nprint(\"往返一致:\", back == now_utc, \"| 读回 tzinfo:\", back.tzinfo)\n\n# Windows 没有系统 IANA 时区库，zoneinfo 依赖 pip install tzdata\nfor key in (\"UTC\", \"Asia/Shanghai\", \"America/New_York\"):\n    try:\n        print(key, \"->\", ZoneInfo(key))\n    except Exception as e:\n        print(key, \"->\", type(e).__name__ + \":\", e)\n\n# 兜底：固定偏移能跑，但没有夏令时规则\nprint(\"固定偏移:\", datetime(2025, 3, 1, 8, 30, tzinfo=timezone(timedelta(hours=8))))",
+        "codeLang": "python",
+        "tips": [
+          "存储选型：整数 timestamp 最稳（排序、范围查询、迁移都不出问题）；要人可读就 ISO 串，但必须带偏移——`isoformat()` 对 aware 对象天然带。",
+          "`astimezone()` 不传参数就是「转成系统本地时区」，这是展示层的正确工具；`datetime.now()` 才是「取系统本地读数」，两者别混。",
+          "Windows 上 `ZoneInfo` 必须先 `pip install tzdata` 并把这条写进部署清单，否则测试机上会集体抛 `ZoneInfoNotFoundError`。",
+          "实测过：`utcoffset()` 为 `8:00:00`、ISO 往返相等 `True`、三个 `ZoneInfo(...)` 键全部 `ZoneInfoNotFoundError`，均来自本机 Python 3.12.10 实跑；pytz 段落未实跑，已在正文标注。"
+        ],
+        "pitfalls": [
+          "在 Windows 开发、Linux 部署时混用 `zoneinfo`：本地永远抛 `ZoneInfoNotFoundError`，于是有人改成固定偏移 `timezone(timedelta(hours=8))` 绕过，夏令时地区的用户时间从此错一小时。",
+          "用 `pytz.timezone(...)` 直接赋给 `tzinfo=`：拿到的是 LMT 偏移而不是当期偏移，时间偏几分钟且不报错。pytz 时代必须走 `localize()`。",
+          "把「存 UTC」理解成「存 `datetime.utcnow()` 的结果」：那是 naive 对象，等于丢掉了「这是 UTC」这个信息，读出来一 `astimezone` 就偏。",
+          "在同一个字段里混存带时区和不带时区的字符串，靠 `ORDER BY` 排序：有偏移的按字典序排在无偏移的旁边，时间顺序直接乱。"
+        ]
+      },
+      {
+        "title": "timedelta 是天数，不是月数：1 月 31 日加一个月是几号",
+        "body": "`timedelta` 是**时长**，`relativedelta` 是**日历增量**。日常场景两者看起来通用，一到月末就分家。\n\n先看天数版本，「加一个月」没有任何一个常数是对的。实测：\n\n- `date(2025,1,31) + timedelta(days=28)` → `2025-02-28`（看着对，纯粹因为 2025 年 2 月只有 28 天）\n- `+ timedelta(days=30)` → `2025-03-02`（溢出到下个月）\n- `+ timedelta(days=31)` → `2025-03-03`（更远）\n- `date(2025,3,31) + timedelta(days=30)` → `2025-04-30`（这次刚好落对，换个 31 天的月份又错）\n\n原因很直白：天数固定、月份长度不固定（28/29/30/31），一个常数不可能适配所有起点。所以「加一个月」必须由日历规则定义，而日历语义只有一条补充规则：**日号超出目标月的天数时钳到月末**。实测按这条实现：\n\n- `2025-01-31` + 1 月 → `2025-02-28`\n- `2025-01-30` + 1 月 → `2025-02-28`（钳位，不是滚到 3 月 2 日）\n- `2024-01-31` + 1 月 → `2024-02-29`（闰年跟着变）\n- `2025-03-31` + 1 月 → `2025-04-30`\n- `2025-08-31` + 1 月 → `2025-09-30`\n\n手写它就是 `calendar.monthrange` 的一行 clamp（见代码）。`dateutil.relativedelta(months=1)` 实现的正是这套语义，还额外支持 `years=`、`weekday=MO(2)`（「第二个周一」）这类日历步进。本次环境未安装 `dateutil`，库版本没有实跑；上面手写的结果与它的文档语义逐个一致（钳到月末、不溢出），这是判定依据而不是实测依据。\n\n`timedelta` 还有一处反直觉：aware 时间加 `timedelta(days=1)` 保住的是绝对时长（86400 秒），在有夏令时的时区里墙上读数会变成 23 点或 1 点，不等于「明天同一钟点」；要同一钟点必须用日历增量。本机时区无夏令时，这一段未实跑。\n\n判定规则：**算「多久以后」用 `timedelta`；算「下个月几号」「下个周一」用日历增量**。会员到期、账单周期、订阅续费一旦混用，错法会一路错到对账表上——而且每次都只差一天，最容易被当成人工操作失误。",
+        "code": "import calendar\nfrom datetime import date, datetime, timedelta, timezone\n\n# 1) timedelta 只有天数：没有哪个常数等于「一个月」\nfor days in (28, 30, 31):\n    print(\"2025-01-31 + %2d 天 -> %s\" % (days, date(2025, 1, 31) + timedelta(days=days)))\nprint(\"2025-03-31 + 30 天 ->\", date(2025, 3, 31) + timedelta(days=30))\n\n# 2) 日历语义：日号超出目标月天数就钳到月末\ndef add_months(d, n):\n    m = d.month - 1 + n\n    y = d.year + m // 12\n    m = m % 12 + 1\n    return date(y, m, min(d.day, calendar.monthrange(y, m)[1]))\n\nfor d in (date(2025, 1, 31), date(2025, 1, 30), date(2024, 1, 31),\n          date(2025, 3, 31), date(2025, 8, 31)):\n    print(\"%s + 1 月 -> %s\" % (d, add_months(d, 1)))\n\nprint(\"闰年 2 月天数:\", calendar.monthrange(2024, 2)[1],\n      \"| 平年:\", calendar.monthrange(2025, 2)[1])\ntry:\n    date(2025, 2, 29)\nexcept ValueError as e:\n    print(\"date(2025,2,29) -> ValueError:\", e)\n\n# 3) aware 时间加 timedelta 是绝对时长，不是同一钟点\nt = datetime(2025, 3, 1, 8, 30, tzinfo=timezone.utc)\nprint(\"+1 天:\", t + timedelta(days=1), \"| +24 小时:\", t + timedelta(hours=24))",
+        "codeLang": "python",
+        "tips": [
+          "判断依据：这个间隔在业务上有没有「月/季/年」的语义。有就不能折成天数，因为它的长度随起点变化。",
+          "月末钳位是可解释的默认（1 月 31 日 + 1 月 = 2 月 28 日），但业务上也可能要求滚到 3 月 3 日——先在需求里钉死这条，再写代码，别让实现替你决定。",
+          "`timedelta` 的 `days/seconds/microseconds` 是规范化存储：`timedelta(hours=25)` 打印成 `1 day, 1:00:00`，拿 `.seconds` 当「总共几秒」会算错，要 `.total_seconds()`。",
+          "实测过：三组天数结果、五个加月结果、闰年 29/平年 28、`ValueError: day is out of range for month`，均来自本机 Python 3.12.10 实跑；dateutil 段落未实跑并已标注。"
+        ],
+        "pitfalls": [
+          "用 `timedelta(days=30)` 表示「一个月」做订阅周期：31 天的月份少算一天、2 月多算两天，一年后账单整体错位。",
+          "手写按月递推却不 clamp：`date(2025, 2, 31)` 直接抛 `ValueError: day is out of range for month`，而这个异常往往出现在某个用户「注册于 1 月 31 日」的续费任务里，测试覆盖不到。",
+          "拿 `timedelta.seconds` 当总秒数：负时长会被规范化成 `-1 day, 23:59:59`，`.seconds` 给 86399 而不是 -1，必须用 `.total_seconds()`。",
+          "以为 `aware + timedelta(days=1)` 一定是「明天同一时刻」：它加的是 86400 秒，夏令时切换那天墙上读数会变。"
+        ]
+      },
+      {
+        "title": "utcnow() 的三重罪：naive、已弃用、偏移随机器变号",
+        "body": "`datetime.utcnow()` 是踩坑率最高的一行「看起来正确的代码」。它返回的确实是 UTC 墙上时间，但 `tzinfo` 是 `None`——**一个 naive 对象**。实测 `datetime.utcnow()` 的 `tzinfo` 打印 `None`，并且在 Python 3.12.10 上直接发出弃用警告：`datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).`\n\n后果在下一步才现形。`astimezone()` 收到 naive 对象时会**按本机时区解释它**——等于把 UTC 读数当成北京时间。实测同一时刻两条路径：\n\n- `datetime.utcnow().astimezone()` → `2026-11-28 14:41:54+08:00`\n- `datetime.now(timezone.utc).astimezone()` → `2026-11-28 22:41:54+08:00`\n- 两者相差 **-8.0 小时**\n\n更坏的是这个偏移随机器变号：UTC+8 上表现成「早 8 小时」，UTC-5 的机器上会表现成「晚 5 小时」。所以它不是「差一点」的问题，而是**把两套互相冲突的时区假设叠在了一起**——代码里同时存在「这是 UTC 读数」和「naive 就是本地时间」两个前提，而它们不可能同时成立。\n\n替代只有一处改动：`datetime.now(timezone.utc)`。落地形态二选一——存整数 `int(dt.timestamp())`（绝对标尺，无歧义，排序天然正确），或存 `dt.isoformat()`（带 `+00:00`，人可读且自带时区）。读回用 `datetime.fromisoformat()` 得到 aware 对象，展示时再 `astimezone()`。\n\n同族里还要分清安全与不安全：`time.time()` 返回绝对秒数，安全；`datetime.fromtimestamp(ts)` **不带 `tz`** 按本机解释，不安全。判据比背 API 清单省事——**看它有没有明确告诉你「按哪个时区」**，没说的就是在用本机时区替你赌。",
+        "code": "import time, warnings\nfrom datetime import datetime, timezone\n\nwith warnings.catch_warnings(record=True) as caught:\n    warnings.simplefilter(\"always\")\n    naive_utc = datetime.utcnow()          # 3.12 起已弃用\nprint(\"utcnow() =\", naive_utc, \"| tzinfo:\", naive_utc.tzinfo)\nprint(\"警告:\", caught[0].message if caught else \"无\")\n\nwrong = naive_utc.astimezone()             # 把 UTC 读数当本地时间解释\nright = datetime.now(timezone.utc).astimezone()\nprint(\"utcnow().astimezone() :\", wrong)\nprint(\"now(utc).astimezone() :\", right)\nprint(\"偏差小时:\", round((wrong - right).total_seconds() / 3600, 1))\n\n# 安全的落地形态\nnow = datetime.now(timezone.utc)\nprint(\"整数 timestamp:\", int(now.timestamp()), \"| ISO:\", now.isoformat())\nprint(\"读回 tzinfo:\", datetime.fromisoformat(now.isoformat()).tzinfo)\nprint(\"time.time() 与 now(utc) 差值秒:\", round(abs(time.time() - now.timestamp()), 3))",
+        "codeLang": "python",
+        "tips": [
+          "替换清单只有一条：`datetime.utcnow()` → `datetime.now(timezone.utc)`。前者的用法后者都能覆盖，没有需要额外留意的差异。",
+          "警告在 3.12 已经出现，未来版本会移除。CI 里开 `-W error::DeprecationWarning` 能提前发现这类残留。",
+          "判定一个时间 API 安不安全：看它有没有明确告诉你在用哪个时区。`time.time()` 明确是绝对秒数，安全；`fromtimestamp(ts)` 不传 `tz` 就是本机时区，不安全。",
+          "实测过：`tzinfo` 为 `None`、3.12.10 弃用警告原文、两条 `astimezone()` 结果差 -8.0 小时、ISO 往返与 `time.time()` 一致性，均来自本机实跑。"
+        ],
+        "pitfalls": [
+          "`datetime.utcnow()` 存库、展示时 `astimezone()`：所有时间统一偏 8 小时，且在没有跨时区用户的机器上看不出来，直到有人拿手机对时间。",
+          "给 `utcnow()` 结果补时区用 `replace(tzinfo=timezone.utc)`：这次恰好是对的（它本来就是 UTC 读数），但同一份代码复制到 `datetime.now()` 上就错 8 小时——靠人记住哪个该 replace 的写法迟早要还。",
+          "用「`tzinfo` 为空就当 UTC」兜底：naive 的语义是「不知道时区」，不是「UTC」。猜成 UTC 会把本地时间偏 8 小时写进库。",
+          "忽略 DeprecationWarning：CI 不做 `-W error` 检查，等到 3.13+ 移除 `utcnow()` 时情况从「多一行警告」直接变成「项目跑不起来」。"
         ]
       }
     ],
-    "generated": true
+    "manual": true
   },
   "D1.6.011.001": {
     "title": "正则表达式基础",
@@ -7850,30 +8044,77 @@
     ],
     "sections": [
       {
-        "title": "核心概念",
-        "body": "**解包与星号** 属于「编程语言」。\n\n学完这一节，你的能力目标是：能用 * 做参数收集与序列拆解\n\n这个知识点在题库里有 3 道题，覆盖 判断、单选。"
-      },
-      {
-        "title": "精讲 1：def f(a, *args, **kw…",
-        "body": "**题目**（单选）：def f(a, *args, **kw) 中 **kw 接收的是？\n\n**正确答案**：关键字参数字典\n\n**为什么**：** 收集未匹配的关键字参数为字典；* 收集多余位置参数为元组。"
-      },
-      {
-        "title": "精讲 2：def f(*args) 中 args …",
-        "body": "**题目**（单选）：def f(*args) 中 args 的类型是？\n\n**正确答案**：tuple\n\n**为什么**：*args 收集成元组；**kwargs 收集成字典。"
-      },
-      {
-        "title": "精讲 3：a, *rest = [1,2,3,4]…",
-        "body": "**题目**（判断）：a, *rest = [1,2,3,4] 执行后 rest 是 [2,3,4]。\n\n**正确答案**：正确\n\n**为什么**：星号解包把剩余元素收进列表，这在解构变长序列时很有用。"
-      },
-      {
-        "title": "自测提示",
-        "body": "测验会从这 3 道题里抽题，题型包括：判断、单选。\n\n答对会提升掌握度，答错会把这道题安排到更近的复习时间——所以「做错」不是扣分，是让系统知道你该在什么时候再见到它。",
+        "title": "同一个星号，四个位置四种活法",
+        "body": "`*` 的作用方向取决于它站在哪一边：在**定义/赋值左侧**是收集（多个 → 一个），在**调用/字面量里**是展开（一个 → 多个）。同一个符号方向相反，这是所有混淆的源头。\n\n函数定义 `def f(a, *args, **kwargs)` 里，`args` 把多余的位置参数收成 **tuple**，`kwargs` 收成 **dict**；函数调用 `f(*nums, **opts)` 里，同样的星号把列表拆成位置参数、把字典拆成关键字参数。定义一次、调用一次，符号完全一样，语义却相反。\n\n赋值左边 `first, *rest = [1, 2, 3, 4]` 里，星号收的是剩下的元素，收成 **list**（注意和函数定义的 tuple 不同，这里是可变列表）。容器字面量里 `[*left, *right]` 则把可迭代对象摊平后拼在一起，结果类型由外层容器决定——`[...]` 得 list，`(...)` 得 tuple，`{...}` 得 set（键值对形式得 dict）。\n\n判别法只有一条：**看星号在赋值号的哪一侧**。在左侧（含 `def` 的形参表）是收，在右侧（含调用的实参表）是摊。四个位置各自都有一个真实会写错的场景：定义里以为 `args` 是 list 结果 `append` 报错、调用里忘了展开结果把一个列表当成单个参数传进去、赋值里以为 `rest` 是 tuple、字面量里以为 `{**d}` 是深拷贝。把这四个位置当成四件不同的事记住，比背一句「星号是解包」有用得多。",
+        "code": "# ① 函数定义：收集（多个实参收成一个对象）\ndef collect(a, *args, **kwargs):\n    print(a, args, kwargs)\n\ncollect(1, 2, 3, x=9)\n# 1 (2, 3) {'x': 9}\n\n\n# ② 函数调用：展开（一个对象拆成多个实参）\ndef add3(x, y, z):\n    return x + y + z\n\nnums, opts = [1, 2], {'z': 3}\nprint(add3(*nums, **opts))          # 6\n\n\n# ③ 赋值：收集剩余（星号在左边，收成 list）\nfirst, *rest = [1, 2, 3, 4]\nprint(first, rest)                  # 1 [2, 3, 4]\n\n\n# ④ 容器字面量：展开（星号在容器里，摊平进去）\nleft, right = [1, 2], [3, 4]\nprint([*left, *right])              # [1, 2, 3, 4]\nprint((*left, *right))              # (1, 2, 3, 4)\nprint({**{'a': 1}, **{'b': 2}})     # {'a': 1, 'b': 2}\nprint({*'ab', *'bc'})               # 集合去重，顺序无序（实测这轮是 {'c', 'b', 'a'}）",
+        "codeLang": "python",
         "tips": [
-          "核心目标：能用 * 做参数收集与序列拆解"
+          "看到 `*` 先定位赋值号：左侧收、右侧摊。`def` 的形参表按左侧算。",
+          "定义里收集的是 tuple，赋值里收集的是 list——两个位置的可变性不同，别混用。"
+        ],
+        "pitfalls": [
+          "以为 `*args` 是列表于是写 `args.append(...)`，实际是 tuple，AttributeError。",
+          "以为 `[*a]` 是引用，改它会影响 `a`——实际是新列表。"
+        ]
+      },
+      {
+        "title": "带星号的赋值：把变长结构切成三段",
+        "body": "带星号的赋值解决的是「变长序列怎么切」这个问题。经典场景是解析 CSV 或日志行：字段数不固定，但你只关心头几个和最后几个。\n\n`date, level, *detail = line.split(',')` 把中间剩下的全收进 `detail`，不管有几个。`*init, last = ...` 反过来，前面全收、最后单独拿走。`a, *mid, z = ...` 两头固定、中间收。三种形态覆盖了绝大多数解构需求，而且**命名即文档**——比 `parts[0], parts[1], parts[2:]` 这种索引写法更难写错。\n\n硬规则两条：一，赋值语句里**最多一个星号**，写 `a, *b, *c = ...` 会在编译期抛 `SyntaxError: multiple starred expressions in assignment`，压根不会运行；二，星号变量拿到的**一定是 list**，不是 tuple，哪怕右侧是字符串或生成器。\n\n星号变量可以为空：`x, *empty, y = [1, 2]` 得 `empty == []`，不报错。但「固定位置的个数」不能超过右侧长度：`r, *s = []` 抛 `ValueError: not enough values to unpack (expected at least 1, got 0)`——注意报错说的是「至少 1 个」，因为星号那个位置一个都不收也是合法的。\n\n用不用它？我的判断是：字段位置有业务含义（日志、CSV、命令行参数）时用，把可变部分收成 `detail` / `rest`；仅仅是「列表取头和尾」时 `lines[0]` 和 `lines[-1]` 更直白。带星号赋值真正的价值是**一次拿到三段且每段有名字**，不是省一次切片。",
+        "code": "line = '2026-04-17 10:22:31,ERROR,db,timeout after 3.2s,retry=3'\ndate, level, *detail = line.split(',')\nprint(date, level, detail)\n# 2026-04-17 10:22:31 ERROR ['db', 'timeout after 3.2s', 'retry=3']\n\n*init, last = [1, 2, 3, 4]\nprint(init, last)                   # [1, 2, 3] 4\n\na, *mid, z = 'abcde'\nprint(repr(a), mid, repr(z))        # 'a' ['b', 'c', 'd'] 'e'\n\nx, *empty, y = [1, 2]\nprint(x, empty, y)                  # 1 [] 2\n\ntry:\n    exec(\"a, *b, *c = [1, 2, 3]\")   # 编译期就挂\nexcept SyntaxError as e:\n    print(e.msg)                    # multiple starred expressions in assignment\n\ntry:\n    r, *s = []\nexcept ValueError as e:\n    print(e)                        # not enough values to unpack (expected at least 1, got 0)\n\n# 嵌套解构也合法\n(pa, *pb), pc = (1, 2, 3), 9\nprint(pa, pb, pc)                   # 1 [2, 3] 9",
+        "codeLang": "python",
+        "tips": [
+          "解析不定长日志/CSV 时优先 `head, *body, tail = row.split(',')`，比手工算索引抗字段增减。",
+          "星号位置一个元素都不收时得空列表，不需要额外判空保护。"
+        ],
+        "pitfalls": [
+          "`first, *rest = \"abc\"` 得 `rest == ['b', 'c']`（字符列表），不是 `'bc'`。",
+          "把星号写在两侧都想要的位置写成两个星号，SyntaxError，且错误只在编译时暴露。"
+        ]
+      },
+      {
+        "title": "展开的代价：实测时间、内存与静默覆盖",
+        "body": "`[*a, *b]` 每次执行都**新建**一个列表并把元素复制进去，`a`、`b` 本身不变。CPython 3.12.10 实测（每个列表 100 万元素，`timeit` 取 5 组 × 10 次的最小值，本机连测多轮）：`[*a, *b]` 落在 18~23 ms、`a + b` 20~22 ms、`list(a)` 加 `extend(b)` 24 ms 附近。三者同一量级——说明 `[*a, *b]` 没有隐藏的二次开销，但也不比 `+` 更快。选它的理由是可读性、以及能同时混入非列表可迭代对象（生成器、`range`、`dict_keys`），不是速度。想省内存就用 `extend` 原地追加，别反复造中间列表。\n\n真正值得警惕的是**函数调用里的展开**。`f(*big)` 必须先把 `big` 变成一个 tuple 才能塞进参数元组，所以峰值内存是单纯复制列表的两倍：同样 200 万元素的列表，`sink(*big)` 的 tracemalloc 峰值稳定在 **32.0 MB**、耗时约 29 ms，而 `[*big]` 只有 **16.0 MB**、约 15 ms。这个 2 倍是结构性的（多一个 tuple），不随机器性能变化。\n\n字典展开 `{**d1, **d2}` 是**浅拷贝**：新建外层 dict，值仍是同一批对象（`cp['a'] is inner` 为 `True`）。30 万 + 30 万键实测 113~118 ms，`d1 | d2` 111~118 ms，`copy()+update()` 108 ms 上下，三者接近，按可读性选即可。**键重复时后者静默覆盖**：`{**{'a': 1}, **{'a': 2}}` 得 `{'a': 2}`，`{'a': 1, **{'a': 2}}` 同样得 `{'a': 2}`，没有警告；配置合并靠的就是书写顺序，写反了就是默认值压掉用户值，悄无声息。\n\n最后纠一个常被误传的说法：参数太多**不会栈溢出**。`sink(*range(10_000_000))` 正常返回 10000000（`*args` 走 tuple，不消耗 C 栈）；付不起的是内存和形参数量不匹配。",
+        "code": "import timeit, tracemalloc, sys\nprint(sys.version.split()[0])       # 3.12.10\n\ndef peak(fn):\n    tracemalloc.start(); fn()\n    p = tracemalloc.get_traced_memory()[1]; tracemalloc.stop()\n    return p / 1e6\n\nbig = list(range(2_000_000))\ndef sink(*xs): return len(xs)\n\nprint('sink(*big) 峰值 %.1f MB' % peak(lambda: sink(*big)))   # 32.0 MB\nprint('[*big]     峰值 %.1f MB' % peak(lambda: [*big]))       # 16.0 MB\n\ndef bench(stmt, g, n=10):\n    return min(timeit.repeat(stmt, globals=g, number=n, repeat=5)) / n * 1000\n\ng = {'big': big, 'sink': sink, 'list': list}\nprint('sink(*big) %.2f ms' % bench('sink(*big)', g))          # ~29 ms\nprint('[*big]     %.2f ms' % bench('[*big]', g))              # ~15 ms\n\ng2 = {'a': list(range(1_000_000)), 'b': list(range(1_000_000))}\nprint('[*a, *b]   %.2f ms' % bench('[*a, *b]', g2))           # 18~23 ms\nprint('a + b      %.2f ms' % bench('a + b', g2))              # 20~22 ms\n\nd1 = {'k%d' % i: i for i in range(300_000)}\nd2 = {'j%d' % i: i for i in range(300_000)}\ng3 = {'d1': d1, 'd2': d2}\nprint('{**d1,**d2} %.2f ms' % bench('{**d1, **d2}', g3))      # ~115 ms\nprint('d1 | d2      %.2f ms' % bench('d1 | d2', g3))          # ~115 ms\n\n# 重复键：后者静默赢\nprint({**{'a': 1}, **{'a': 2}})      # {'a': 2}\nprint({'a': 1, **{'a': 2}})          # {'a': 2}\n\n# 浅拷贝：值共享\ninner = [1]; src = {'a': inner}; cp = {**src}\ncp['a'].append(2)\nprint(src['a'] is inner, src)        # True {'a': [1, 2]}\n\nprint('10M 参数:', sink(*range(10_000_000)))   # 10000000，不栈溢出",
+        "codeLang": "python",
+        "tips": [
+          "已经持有列表时别再 `f(*items)`——除非函数本身就是 `*args` 可变参数签名。",
+          "配置合并把默认值放左边、覆盖值放右边，并写注释说明「右侧赢」。"
+        ],
+        "pitfalls": [
+          "用 `{**defaults, **user_cfg}` 合并配置，但嵌套 dict 仍是共享引用，改一处全局可见。",
+          "把 10 万元素列表展开进 `*args` 函数，直到看 tracemalloc 才发现峰值翻倍。"
+        ]
+      },
+      {
+        "title": "类型注解里的星号，与 PEP 448 的多重解包",
+        "body": "`def f(*args: int)` 的注解 `int` 指的是**每个元素**的类型，不是 `args` 整体的类型——`args` 本身永远是 `tuple`。实测 `f.__annotations__` 是 `{'args': <class 'int'>, 'return': None}`，`typing.get_type_hints(f)` 结果相同。同理 `**kwargs: str` 注解的是每个**值**的类型，键永远是 str。这和 `def f(x: int)` 的直觉不一样，也正是误以为「`args: int` 表示就一个 int」的根源。想要精确表述整体，写成 `*args: tuple[int, ...]` 反而是错的——那表示每个元素都是元组。\n\nPEP 448（3.5 起）放开了「一次只能一个星号」的限制：`print(*a, *b, sep='-')` 里两个 `*` 同时出现，按书写顺序拼接；`[*[1, 2], *range(5, 7)]` 得 `[1, 2, 5, 6]`，可以混入任意可迭代对象；`(*[1, 2], *[3, 4])` 得 `(1, 2, 3, 4)`。调用侧和字面量侧都支持多个星号。\n\n不对称的是**定义侧**：形参表里最多一个 `*args` 和一个 `**kwargs`，写两个直接语法错。原因不难想——收集需要一个确定的落点，两个 tuple 收同一批多余参数没法定义谁收哪些，所以语法层就禁掉了。\n\nPEP 448 最实用的副产品是 `zip(*matrix)` 转置：`[[1, 2, 3], [4, 5, 6]]` 摊成三个位置参数传给 `zip`，得 `[(1, 4), (2, 5), (3, 6)]`。这比自己写双层循环清晰得多，也是星号最值得记住的高级惯用法。\n\n顺带一个不对称：字面量侧宽容、调用侧严格。`{**{1: 'a'}}` 合法（得 `{1: 'a'}`），但 `f(**{1: 'a'})` 抛 `TypeError: keywords must be strings`——关键字参数名在 CPython 里必须是字符串对象。原因是调用要落到具体形参表上做名字绑定，字面量只是构造容器。",
+        "code": "def f(*args: int, **kwargs: str) -> None: ...\nprint(f.__annotations__)\n# {'args': <class 'int'>, 'kwargs': <class 'str'>, 'return': None}\n\nfrom typing import get_type_hints\nprint(get_type_hints(f))\n# {'args': <class 'int'>, 'kwargs': <class 'str'>, 'return': <class 'NoneType'>}\n\n# PEP 448：调用里可多个 *\nprint(*[1, 2], *[3, 4], sep='-')       # 1-2-3-4\nprint([*[1, 2], *range(5, 7)])         # [1, 2, 5, 6]\nprint((*[1, 2], *[3, 4]))              # (1, 2, 3, 4)\n\n# 定义侧只允许一个 *args / 一个 **kwargs\ndef ok(*args, **kwargs): ...\n\n# zip(*matrix) 转置\nm = [[1, 2, 3], [4, 5, 6]]\nprint(list(zip(*m)))                   # [(1, 4), (2, 5), (3, 6)]\n\n# 字面量宽容 / 调用严格\nprint({**{1: 'a'}})                    # {1: 'a'}\ndef k(**kw): return kw\ntry:\n    k(**{1: 'a'})\nexcept TypeError as e:\n    print(e)                           # keywords must be strings",
+        "codeLang": "python",
+        "tips": [
+          "想表达「任意个 int」就写 `*args: int`；写成 `*args: tuple[int, ...]` 会变成「每个元素都是元组」。",
+          "矩阵转置、批量传参这类场景，`zip(*rows)` 是最短的写法。"
+        ],
+        "pitfalls": [
+          "以为 `*args: int` 表示 args 是 int，静态检查里当 int 用，类型工具其实按「每个元素」解释。",
+          "以为调用侧也只能一个星号——那是 3.5 之前的限制，PEP 448 已放开。"
+        ]
+      },
+      {
+        "title": "三个静默失败：字符串解包、键覆盖、参数过多的报错",
+        "body": "**字符串也能解包，`rest` 是字符列表**。`first, *rest = \"abc\"` 得 `first == 'a'`、`rest == ['b', 'c']`。想要 `\"bc\"` 得自己 `''.join(rest)`。看代码时以为 `*rest` 拿到「剩余那个子串」是很自然的误判，尤其变量名叫 `ext`、`suffix`、`name` 时。这坑危险在于不报错、结果还「看起来对」——`['b', 'c']` 和 `'bc'` 打印出来差别不明显，等拼路径或拼 URL 时才炸。\n\n**字典展开时重复键后者静默覆盖**。`{**{'a': 1}, **{'a': 2}}` 得 `{'a': 2}`，无警告。`{'a': 1, **{'a': 2}}` 同样得 `{'a': 2}`——字面量里的显式键也服从「按书写顺序后者覆盖」。做配置合并时这意味着「用户覆盖默认」靠的是**顺序**，写反了就是默认值压掉用户值，而且悄无声息。3.9+ 的 `d1 | d2` 语义一致（右侧赢），同样不警告。\n\n**`f(*args)` 参数过多，报错里看不出是谁**。`take2(*[0] * 10000)` 抛 `TypeError: take2() takes 2 positional arguments but 10000 were given`——消息里只有函数名和数字，没有 `args` 这个变量名。调用链里有多处展开时，只能逐个打印长度定位。它的另一变体是 `got multiple values for argument 'a'`：`h(1, 2, a=3)` 和 `h(*[1, 2], **{'a': 3})` 报同一句话，后者是 `**` 展开与前面的位置传参撞车，得自己想明白。\n\n三条的共同点：**星号把「数据」和「参数绑定」之间的边界抹掉了**，于是错误信息也不再指向数据的来源。对策是给展开点加一句断言（`assert len(parts) == n`）或日志长度，把不可见的边界显式化。",
+        "code": "first, *rest = \"abc\"\nprint(repr(first), rest)          # 'a' ['b', 'c']   ← 不是 'a' 和 'bc'\n\nprint({**{'a': 1}, **{'a': 2}})   # {'a': 2}  不报错、不警告\nprint({'a': 1, **{'a': 2}})       # {'a': 2}  字面量显式键同样被覆盖\nprint({'a': 1, 'b': 1, **{'a': 2}})   # {'a': 2, 'b': 1}\n\ndef take2(x, y):\n    return x + y\n\ntry:\n    take2(*[0] * 10000)\nexcept TypeError as e:\n    print(e)\n# take2() takes 2 positional arguments but 10000 were given\n\ndef h(a, b, c): return (a, b, c)\nprint(h(*[1, 2], **{'c': 3}))     # (1, 2, 3)\ntry:\n    h(*[1, 2], **{'a': 3})\nexcept TypeError as e:\n    print(e)                      # h() got multiple values for argument 'a'",
+        "codeLang": "python",
+        "tips": [
+          "解包字符串后要子串，一律 `''.join(rest)`，别指望它自动是 str。",
+          "展开点前加 `assert len(x) == 期望值`，把不可见的数据边界显式化。"
+        ],
+        "pitfalls": [
+          "`first, *rest = \"abc\"` 之后 `rest.upper()` 报 AttributeError（list 没有 upper），才发现类型不对。",
+          "配置默认值和用户值写反，测试环境恰好没覆盖任何键，所以一直没发现。"
         ]
       }
     ],
-    "generated": true
+    "manual": true
   },
   "D1.6.013.001": {
     "title": "深浅拷贝的实用判断",
@@ -7884,30 +8125,77 @@
     ],
     "sections": [
       {
-        "title": "核心概念",
-        "body": "**深浅拷贝的实用判断** 属于「编程语言」。\n\n学完这一节，你的能力目标是：能判断何时必须 deepcopy\n\n这个知识点在题库里有 3 道题，覆盖 判断、单选。"
-      },
-      {
-        "title": "精讲 1：copy.deepcopy 相比 cop…",
-        "body": "**题目**（单选）：copy.deepcopy 相比 copy.copy 多做了什么？\n\n**正确答案**：递归复制所有嵌套对象，得到完全独立的副本\n\n**为什么**：deepcopy 递归复制，避免内层共享引用；代价是性能开销更大。"
-      },
-      {
-        "title": "精讲 2：对嵌套列表 a = [[1,2],[3]…",
-        "body": "**题目**（单选）：对嵌套列表 a = [[1,2],[3]] 执行 b = a.copy() 后修改 b[0][0]，a 会怎样？\n\n**正确答案**：跟着改变，因为内层列表仍是同一个对象\n\n**为什么**：浅拷贝只复制外层容器，内层元素仍是引用；需要完全独立必须 deepcopy。"
-      },
-      {
-        "title": "精讲 3：不可变对象（如整数、字符串、元组）的深拷…",
-        "body": "**题目**（判断）：不可变对象（如整数、字符串、元组）的深拷贝没有额外收益。\n\n**正确答案**：正确\n\n**为什么**：不可变对象无法被原地修改，共享引用是安全的。"
-      },
-      {
-        "title": "自测提示",
-        "body": "测验会从这 3 道题里抽题，题型包括：判断、单选。\n\n答对会提升掌握度，答错会把这道题安排到更近的复习时间——所以「做错」不是扣分，是让系统知道你该在什么时候再见到它。",
+        "title": "判据一：拿到副本之后，你还会不会往里写",
+        "body": "上一篇讲清了「浅拷贝只复制第一层」的机制，这一篇只回答一个问题：**我怎么当场决定用哪个**。\n\n把判断压缩成一个能立刻回答的问句：**副本拿到手之后，我有没有任何一次写入会穿透第一层？** 具体地，把代码里所有对副本的写操作过一遍，看它们长什么样：\n\n- `b[0] = x`、`b.append(x)`、`b['k'] = v`、`b.remove(x)` —— 这些写的是**外层容器的槽位**。浅拷贝已经给了你一套独立的槽位，改它永远不会回到原件。\n- `b[0].append(x)`、`b['k']['sub'] = v`、`b[0].name = 'x'` —— 这些写的是**别人也指着的内层对象**。浅拷贝压根没复制它，改了原件一起变。\n\n只要第二种写法出现哪怕一次，就必须深拷贝，或者沿那条修改路径手工复制下去。第二种写法一次都不出现，浅拷贝就够。\n\n这个问句之所以比「结构深不深」好答，是因为它不需要你在脑子里画引用图，只需要搜一遍副本变量名出现在赋值号左边和点号/方括号后面的地方。判据要能靠 grep 落地，才有实用价值。\n\n还有一层最容易漏掉：**副本根本不该存在**。如果副本只读不写，那么「用不用拷贝」的真答案是「既不浅也不深」——不拷贝，改用不可变结构或者把数据藏在类里、只暴露查询方法。默认「先生成副本比较安全」是把性能和正确性一起赌掉的做法。",
+        "code": "import copy\n\na = [[1], [2]]\n\n# 槽位级写入：浅拷贝就够\nb = copy.copy(a)\nb[0] = [99]          # 换掉外层槽位\nprint(a, b)\n# [[1], [2]] [[99], [2]]        ← 原件没受影响\n\n# 穿透第一层的写入：浅拷贝挡不住\nc = copy.copy(a)\nc[1].append(88)      # 动的是原件也指着的那个 list\nprint(a, b, c)\n# [[1], [2, 88]] [[99], [2, 88]] [[1], [2, 88]]\n# a 的内层变了；b 的内层也变了（内层共享），但 b[0] 仍是自己换过的 [99]；\n# c[0] 和 a[0] 是同一个 [1]——c 是在 b 换过槽位之后才从 a 拷的，只看 a\n\n# 沿修改路径逐层展开，只复制真正要改的那一层\ndefaults = {'db': {'host': 'localhost', 'port': 5432}, 'debug': False}\ncfg = dict(defaults)\ncfg['db'] = {**defaults['db'], 'port': 5900}\nprint(cfg['db'])         # {'host': 'localhost', 'port': 5900}\nprint(defaults['db'])    # {'host': 'localhost', 'port': 5432}   ← 原件不动",
+        "codeLang": "python",
         "tips": [
-          "核心目标：能判断何时必须 deepcopy"
+          "判据一句话：副本上出现过 `x[i].…` / `x['k']['k2']=…` 这种穿透写吗？有就深，没有就浅。",
+          "第 3 层关心不到就别复制第 3 层——沿修改路径展开比整树 deepcopy 便宜得多，也更容易读。"
+        ],
+        "pitfalls": [
+          "只看到 `b[0] = ...` 就断定「浅拷贝安全」，漏了同一个函数后半段的 `b[1].append(...)`。",
+          "为了改一个 `port` 字段，对整份配置 deepcopy，连日志句柄一起拖进复制范围（见第四节）。"
+        ]
+      },
+      {
+        "title": "判据二：数据结构有多深——浅拷贝已经足够的具体清单",
+        "body": "第二个判据看**元素本身能不能被原地修改**。不能，浅拷贝就等价于深拷贝的全部效果，因为唯一的破坏途径（改内层）物理上不存在。\n\n下面这些结构，浅拷贝足够，一个 deepcopy 都是浪费：\n\n- `list[int]` / `list[float]` / `list[bool]` / `list[str]` / `list[bytes]`\n- `list[tuple]`，且 tuple 内部全是不可变对象\n- `dict[str, int]`、`dict[str, str]`、`dict[int, float]` 这类「标量映射」\n- `set[int]`、`frozenset[...]`\n- `list[frozen_dataclass]`、`list[NamedTuple]`（字段全不可变的冻结记录）\n- 任何只做整体替换的 `dict[str, 任意]`——值被整个换掉是槽位级写，安全\n\n分界线在「一层还是两层」。`list of list` / `list of dict` / `dict of list` / `dict of dict` 是**两层**，浅拷贝只能保护外层槽位；只有当你确定「只换槽位、不动内层」时它才够。三层及以上（`dict[str, dict[str, list]]`）基本可以直接判 deepcopy，没必要再抠。\n\n一个反直觉但实测成立的事实：不可变对象做拷贝，`copy.copy` 和 `copy.deepcopy` **都直接返回原对象本身**，`is` 为 `True`。所以对 tuple 调 deepcopy 不是「复制了一份不可变的」，而是「什么都没做」。这也意味着：**把结构改成不可变，等于从根上绕开了整个决策**。`tuple` 代替 `list`、`frozenset` 代替 `set`、`frozen=True` 的 dataclass，此后在任何地方共享都不需要拷贝，也不怕哪一层忘掉。",
+        "code": "import copy\n\n# 浅拷贝已经足够的结构：元素无法原地修改\nfor x, label in [\n    ([1, 2, 3],                 'list[int]'),\n    (['a', 'b'],                'list[str]'),\n    ([(1, 2), (3, 4)],          'list[tuple]'),\n    ({'port': 5432, 'n': 3},    'dict[str,int]'),\n    ({1, 2, 3},                 'set[int]'),\n]:\n    s = copy.copy(x)\n    d = copy.deepcopy(x)\n    print(label, '浅拷贝是新容器:', s is not x, ' 深拷贝是新容器:', d is not x)\n# list[int] 浅拷贝是新容器: True  深拷贝是新容器: True\n# list[str] 浅拷贝是新容器: True  深拷贝是新容器: True\n# list[tuple] 浅拷贝是新容器: True  深拷贝是新容器: True\n# dict[str,int] 浅拷贝是新容器: True  深拷贝是新容器: True\n# set[int] 浅拷贝是新容器: True  深拷贝是新容器: True\n\n# 但元素不可变时，改「元素」这件事本身就不可能发生\ns = copy.copy([1, 2, 3])\ns[0] = 99\nprint(s)                       # [99, 2, 3]  只换了槽位\n\n# 不可变对象：浅深都返回同一个对象，压根没复制\nt = (1, 2, 3)\nprint(copy.copy(t) is t, copy.deepcopy(t) is t)   # True True",
+        "codeLang": "python",
+        "tips": [
+          "元素是不可变标量或 tuple 时，浅拷贝与深拷贝行为完全等价（都只保护外层槽位）。",
+          "把热点数据结构改成 frozen dataclass / tuple，比在每处记得调 deepcopy 可靠一个量级。"
+        ],
+        "pitfalls": [
+          "看到 `list[tuple]` 就以为安全——若 tuple 里装着 list（`([1], [2])`），它仍是可变内层，深拷贝才够。",
+          "以为 `copy.deepcopy(tuple)` 造了个新 tuple，实际返回原对象，`is` 为 True。"
+        ]
+      },
+      {
+        "title": "deepcopy 的真实代价：实测快 90~1000 倍，热循环里差一个数量级",
+        "body": "深拷贝不是「慢一点」，是慢一到两个数量级，而且这个倍率随嵌套深度放大。原因在机制层面：`copy.copy` 对 list/dict/set 走的是 C 层的一次 memcpy（只搬指针），而 `copy.deepcopy` 要**递归进入每一个子对象**、每层都做一次类型分派和函数调用，还要维护一个 `memo` 字典记录 `id(原对象) → 副本`（这是它能处理循环引用的唯一办法）。\n\nCPython 3.12.10 本机实测（`timeit`，多轮重复取各自最小值以压掉机器抖动；浅拷贝只有 8~10 微秒，倍率的绝对波动主要来自它这一侧）：\n\n- 5000 个 int 的列表：浅 0.008 ms / 深 0.74~0.94 ms，**约 90~130 倍**\n- 5000 个 `{'id':…, 'tags':[…]}` 的列表：浅 0.010 ms / 深 9.4~10.5 ms，**约 900~1000 倍**\n\n两个数字的差异说明了关键点：**倍率取决于节点数，不取决于元素数**。同样 5000 个元素，结构中多出两层嵌套，深拷贝就慢了 12 倍——因为它把每个 dict、每个 list 都当成独立对象递归了一遍。所以「我的数据不大」不是放行理由，要看层级。\n\n热循环里的后果更直接：一个三层小配置 `{'a': {'b': [1,2,3]}}`，1 万次 `dict(cfg)` 花 0.7 ms，1 万次 `copy.deepcopy(cfg)` 花 25~27 ms——**30 倍上下**。这只是一万次。放到每帧 60 次的渲染循环（16.7 万次/分钟）或者每秒上百请求的服务里，深拷贝会直接变成火焰图上的第一根柱子。而它换来的「安全」往往是假的：如果那份数据谁都没在写，拷它一点意义都没有。",
+        "code": "import copy, timeit, time, sys\nprint(sys.version.split()[0])          # 3.12.10\n\ndef bench(stmt, g, n=20):\n    return min(timeit.repeat(stmt, globals=g, number=n, repeat=5)) / n * 1000\n\nflat = list(range(5000))\ng1 = {'x': flat, 'copy': copy}\ns1 = bench('list(x)', g1)\nd1 = bench('copy.deepcopy(x)', g1)\nprint('list[int] 5000: 浅 %.4f ms 深 %.4f ms  %.0fx' % (s1, d1, d1 / s1))\n# list[int] 5000: 浅 0.0081 ms 深 0.7430 ms  92x   （多次运行落在 83~127 倍）\n\nrows = [{'id': i, 'tags': [i, i + 1]} for i in range(5000)]\ng2 = {'x': rows, 'copy': copy}\ns2 = bench('list(x)', g2)\nd2 = bench('copy.deepcopy(x)', g2)\nprint('list[dict] 5000: 浅 %.4f ms 深 %.4f ms  %.0fx' % (s2, d2, d2 / s2))\n# list[dict] 5000: 浅 0.0108 ms 深 10.5222 ms  976x  （多次运行落在 919~1030 倍）\n\n# 热循环：每次迭代都深拷贝一份三层小配置\ncfg = {'a': {'b': [1, 2, 3]}}\nt0 = time.perf_counter()\nfor _ in range(10000):\n    copy.deepcopy(cfg)\nt_deep = time.perf_counter() - t0\n\nt0 = time.perf_counter()\nfor _ in range(10000):\n    dict(cfg)\nt_shallow = time.perf_counter() - t0\n\nprint('1万次小结构: 深 %.1f ms 浅 %.1f ms  %.0fx'\n      % (t_deep * 1000, t_shallow * 1000, t_deep / t_shallow))\n# 1万次小结构: 深 26.5 ms 浅 0.7 ms  38x",
+        "codeLang": "python",
+        "tips": [
+          "判断成本看**节点数**不是元素数：嵌套每深一层，深拷贝都要多付出一次递归与 memo 写入。",
+          "写热路径前先量一遍：把 `list(x)` 和 `copy.deepcopy(x)` 各跑 1 万次，倍率会自己说话。"
+        ],
+        "pitfalls": [
+          "「为了安全在每次请求开头 deepcopy 一份配置」，配置一小时才变一次，代价却按请求数线性增长。",
+          "以为 deepcopy 只是「稍微慢点」，实测 897 倍——因为它递归了列表中每个 dict 的每个 list。"
+        ]
+      },
+      {
+        "title": "遇到不可拷贝对象：直接抛 TypeError，且报错不告诉你哪个字段",
+        "body": "深拷贝的最后一道坎是**不是所有对象都能被复制**。文件句柄、socket、线程锁、数据库连接、生成器都没有「复制一份」的合理语义——系统 fd 全局只有一份，锁复制两份就失去互斥意义。`deepcopy` 遇到它们会走 `__reduce_ex__` 那条序列化路径，然后直接抛 `TypeError`。\n\n实测三种真实对象：`copy.deepcopy(threading.Lock())` → `TypeError: cannot pickle '_thread.lock' object`；打开的文件 → `cannot pickle 'BufferedReader' instances`；socket → `cannot pickle 'socket' object`。三层嵌套里塞一个锁（`{'a': [1], 'guard': lock}`）同样抛锁那条消息。\n\n**最难受的地方是报错位置**：异常在 `copy.deepcopy(...)` 那一行抛出，消息里只有类型名，没有字段名、没有路径、没有第几层。如果被拷的是个二十字段的服务对象，你只知道它里面某处藏着一个锁。排查顺序建议：先看这个类自己有没有 `lock`/`_lock`/`fp`/`sock` 这类字段；没有就往上翻它的属性链——`__dict__` 里任何一个值都可能是凶手。\n\n三条出路，按推荐度排：**一，改成浅拷贝加手工重建可变部分**，通常就够了；**二，给类实现 `__deepcopy__(self, memo)`**，在方法里对不可复制字段直接返回自身（`new.lock = self.lock`），并把 `memo[id(self)] = new` 注册进去，否则循环引用会无限递归；**三，把资源从数据里拆出去**，让被拷贝的对象只含纯数据。",
+        "code": "import copy, threading, io, socket\n\nfor obj, label in [(threading.Lock(), 'Lock'),\n                   (io.BufferedReader(io.BytesIO(b'x')), 'BufferedReader'),\n                   (socket.socket(), 'socket')]:\n    try:\n        copy.deepcopy(obj)\n        print(label, 'OK')\n    except TypeError as e:\n        print(label, '->', e)\n# Lock -> cannot pickle '_thread.lock' object\n# BufferedReader -> cannot pickle 'BufferedReader' instances\n# socket -> cannot pickle 'socket' object\n\n# 嵌套结构里藏一个锁，报错同样只知道「有个锁」\ntry:\n    copy.deepcopy({'a': [1], 'guard': threading.Lock()})\nexcept TypeError as e:\n    print('dict 含锁 ->', e)      # dict 含锁 -> cannot pickle '_thread.lock' object\n\n# 出路二：自定义 __deepcopy__，让资源字段被共享而不是被复制\nclass Svc:\n    def __init__(self):\n        self.lock = threading.Lock()\n        self.data = [1, 2]\n\n    def __deepcopy__(self, memo):\n        new = Svc.__new__(Svc)\n        memo[id(self)] = new                  # 先注册再递归，防循环引用无限递归\n        new.lock = self.lock                  # 资源字段：共享\n        new.data = copy.deepcopy(self.data, memo)\n        return new\n\ncp = copy.deepcopy(Svc())\nprint('锁被共享:', cp.lock is not None, ' 数据被复制:', cp.data)",
+        "codeLang": "python",
+        "tips": [
+          "写 `__deepcopy__` 时第一件事是 `memo[id(self)] = new`，顺序反了会在循环引用上崩。",
+          "资源字段（锁、句柄、连接）在复制语义里应该是「共享」，不是「复制」，显式写出来。"
+        ],
+        "pitfalls": [
+          "看到 `cannot pickle '_thread.lock' object` 去搜 `pickle` 关键词，实际根本没用到 pickle——deepcopy 内部走了 `__reduce_ex__`。",
+          "在 `__deepcopy__` 里忘了传 `memo` 给子对象的 deepcopy，循环引用时 RecursionError。"
+        ]
+      },
+      {
+        "title": "五种方案摆一起选，以及 memo 的真实用途",
+        "body": "把可选手段按「复制到哪一层」排成一列，选的时候从上往下试：\n\n1. **不可变结构** —— 根本不是问题，不需要复制。`tuple`/`frozenset`/`frozen=True` dataclass。\n2. **`list(x)` / `dict(x)` / `x[:]` / `x.copy()`** —— 浅，只换外层容器。四种写法等价，选顺手的；`x[:]` 只适用于序列。\n3. **`copy.copy(x)`** —— 浅，但能用于任意类型（包括自定义类，会走 `__copy__` 或按 `__reduce_ex__` 重建）。不知道类型时用这个。\n4. **`dataclasses.replace(obj, port=6432)`** —— **重建**，不是拷贝。它生成新实例，但**未指定的字段原样共享**，实测 `new.tags is old.tags` 为 True。适合「改一两个字段」，不适合「要独立子树」。\n5. **`copy.deepcopy(x, memo)`** —— 深，递归全图。\n\n关于 `memo`：它不是内部实现细节，是**公开参数**，而浅拷贝根本没有这个参数（`copy.copy(graph, {})` 直接抛 `copy() takes 1 positional argument but 2 were given`）。`memo` 的价值在于让多次 deepcopy 调用**共享同一批子对象副本**：同一次调用内，`graph = [sub, sub, [sub]]` 深拷贝后 `d[0] is d[1]` 为 True、`d[0] is d[2][0]` 也为 True——共享关系被保留；但两次独立调用 `deepcopy(graph[0])` 得到的是两个互不相干的对象。把同一个 memo 字典传给两次调用，`a[0] is b[0]` 就变 True 了。拷一个图结构（父子互指、多个节点共享同一个配置子树）时，这正是你需要的行为——分开拷会把共享结构打散成 N 份，语义就变了。",
+        "code": "import copy, dataclasses\n\n# memo：同一次调用内的共享被保留\nsub = [1, 2]\ngraph = [sub, sub, [sub]]\nd = copy.deepcopy(graph)\nprint(d[0] is d[1], d[0] is d[2][0])      # True True  共享关系保留\n\n# 两次独立调用：不共享\nx = copy.deepcopy(graph[0])\ny = copy.deepcopy(graph[0])\nprint(x is y)                             # False\n\n# 共用 memo：跨调用共享同一个子对象副本\nmemo = {}\na = copy.deepcopy(graph, memo)\nb = copy.deepcopy(graph, memo)\nprint(a[0] is b[0], a is b)               # True True\n\n# 浅拷贝没有 memo 参数\ntry:\n    copy.copy(graph, {})\nexcept TypeError as e:\n    print(e)      # copy() takes 1 positional argument but 2 were given\n\n# dataclasses.replace 是重建，未指定字段原样共享\n@dataclasses.dataclass\nclass Cfg:\n    host: str = 'localhost'\n    port: int = 5432\n    tags: list = dataclasses.field(default_factory=list)\n\nc = Cfg()\nnew = dataclasses.replace(c, port=6432)\nprint(new)                       # Cfg(host='localhost', port=6432, tags=[])\nprint('原对象端口:', c.port)      # 原对象端口: 5432\nprint('tags 共享:', new.tags is c.tags)   # tags 共享: True   ← 不是深拷贝",
+        "codeLang": "python",
+        "tips": [
+          "改一两个字段用 `dataclasses.replace`；要独立子树用 `deepcopy`；两者别混为一谈。",
+          "拷图结构时显式传一个共享的 `memo`，否则「多个节点指向同一子树」的语义会被拆散。"
+        ],
+        "pitfalls": [
+          "以为 `dataclasses.replace` 会深拷贝——它只重建顶层实例，list/dict 字段照样共享。",
+          "对两次独立的 deepcopy 结果做 `is` 比较，发现子对象不相等就以为深拷贝错了——独立调用本来就不共享。"
         ]
       }
     ],
-    "generated": true
+    "manual": true
   },
   "D1.6.014.001": {
     "title": "迭代协议与 for 的本质",

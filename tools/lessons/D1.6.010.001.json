@@ -1,0 +1,94 @@
+{
+ "kp_id": "D1.6.010.001",
+ "sections": [
+  {
+   "title": "naive 与 aware：真正危险的是不抛错的那一半",
+   "body": "`datetime` 有两种形态，差别只在 `tzinfo` 是不是 `None`，但这个差别决定了代码能不能算对。\n\n- **naive**（`tzinfo is None`）：`datetime(2025, 3, 1, 8, 30)`。它只声明「3 月 1 日 8 点 30 分」这个墙上读数，不知道也不关心自己在哪个时区。实测 `n.tzinfo` 打印 `None`。\n- **aware**（`tzinfo` 非空）：`datetime(2025, 3, 1, 8, 30, tzinfo=timezone.utc)`。它钉在 UTC 时间轴上的某一瞬间，实测 `tzinfo` 打印 `UTC`，还带 `utcoffset()`。\n\n混用不是「结果差一点」，而是当场抛错。实测两条异常原文：\n\n- `n - a` → `TypeError: can't subtract offset-naive and offset-aware datetimes`\n- `n < a` → `TypeError: can't compare offset-naive and offset-aware datetimes`\n\n但**相等比较不抛错**——实测 `n == a` 返回 `False`，`n != a` 返回 `True`，两个对象的 `hash` 也不相等。这条比 TypeError 危险得多：`if record_time == start_time` 之类的判断在混用时永远不成立，不报错、不告警，业务逻辑安静地走错分支。真正会炸的只有排序和算术，而相等判断恰恰是写得最放松的地方。\n\n同一瞬间、不同时区是相反的情形：`datetime(2025,3,1,8,30,tzinfo=timezone(timedelta(hours=8)))` 与 `datetime(2025,3,1,0,30,tzinfo=timezone.utc)` 实测 `==` 为 `True`、相减给 `0:00:00`、`timestamp()` 都是 `1740789000.0`。**aware 之间比较的是瞬间不是读数**，所以两个看上去完全不同的时间可以相等——这也意味着你不能靠打印出来的读数判断两条 aware 记录谁先谁后。\n\n最后一条最常被写错的方式：`n.replace(tzinfo=timezone.utc)` 与 `n.astimezone(timezone.utc)` 不是一回事。实测前者得 `2025-03-01 08:30:00+00:00`、`timestamp = 1740817800.0`；后者得 `2025-03-01 00:30:00+00:00`、`timestamp = 1740789000.0`，**两者相差 28800 秒（8 小时）**。`replace` 只换标签、读数不动，于是瞬间被挪走了；`astimezone` 保住瞬间、把读数换算过去。把 naive 数据当 UTC 用 `replace(tzinfo=...)` 贴标签，是数据库里时间整体偏 8 小时最常见的成因。",
+   "code": "from datetime import datetime, timezone, timedelta\n\nn = datetime(2025, 3, 1, 8, 30)                         # naive\n\na = datetime(2025, 3, 1, 8, 30, tzinfo=timezone.utc)    # aware\nprint(\"n.tzinfo =\", n.tzinfo, \"| a.tzinfo =\", a.tzinfo)\n\n# 算术与排序：当场 TypeError\nfor tag, fn in ((\"n - a\", lambda: n - a), (\"n < a\", lambda: n < a)):\n    try:\n        print(tag, \"->\", fn())\n    except TypeError as e:\n        print(tag, \"-> TypeError:\", e)\n\n# 相等比较：不抛错，安静地给出 False\nprint(\"n == a :\", n == a, \"| n != a :\", n != a, \"| hash 相等:\", hash(n) == hash(a))\n\n# aware 之间比的是瞬间，不是读数\ncst = timezone(timedelta(hours=8))\nt1 = datetime(2025, 3, 1, 8, 30, tzinfo=cst)\nt2 = datetime(2025, 3, 1, 0, 30, tzinfo=timezone.utc)\nprint(\"t1 == t2 :\", t1 == t2, \"| t1 - t2 :\", t1 - t2, \"| ts:\", t1.timestamp(), t2.timestamp())\n\n# replace 只换标签，astimezone 保住瞬间（本机时区 UTC+8）\nr = n.replace(tzinfo=timezone.utc)\nz = n.astimezone(timezone.utc)\nprint(\"n.replace(utc)   :\", r, \"ts =\", r.timestamp())\nprint(\"n.astimezone(utc):\", z, \"ts =\", z.timestamp())\nprint(\"瞬时相差秒:\", r.timestamp() - z.timestamp())",
+   "codeLang": "python",
+   "tips": [
+    "判定规则只问一句：这个值落在哪条时间轴上。答不上来就是 naive，任何跨时区、跨机器的地方都不能用。",
+    "`replace(tzinfo=tz)` 是贴标签（读数不动、瞬间变），`astimezone(tz)` 是换算（瞬间不动、读数变）。naive→aware 一律用后者，除非你确知原值就是那个时区的读数。",
+    "实测过：两条 TypeError 原文、`n == a` 为 `False`、`hash` 不等、同瞬间 `==` 为 `True`、`replace` 与 `astimezone` 相差 28800 秒，均来自本机 Python 3.12.10（系统时区 UTC+8）实跑。"
+   ],
+   "pitfalls": [
+    "用 `==` 比较 naive 与 aware：不抛异常，永远 `False`。测试里「时间应该相等」的断言红了会去查数据，根因却是时区语义，排查方向一开始就错。",
+    "`datetime.strptime(...)` 解析出的对象是 naive（除非格式串带 `%z`），直接和数据库里的 aware 值比较——排序报 TypeError，`==` 静默 False。解析后必须显式补时区。",
+    "把 `dt.replace(tzinfo=timezone.utc)` 当成「转成 UTC」：它只是宣布「这个读数是 UTC」，原读数是北京时间时瞬间就被挪了 8 小时，而且再也不报错。",
+    "以为同一瞬间的两个 aware 一定不相等：`08:30+08:00` 与 `00:30+00:00` 相等且相减为零，用读数顺序判断时间先后会出错。"
+   ]
+  },
+  {
+   "title": "timestamp 是 UTC 秒数，datetime 是墙上的表：转换链每一步都在替你猜时区",
+   "body": "`timestamp` 是一条与 Python 对象无关的绝对标尺：从 1970-01-01 00:00:00 UTC 起算的秒数（`float`，带微秒）。它**没有时区**——同一个瞬间，全世界任何机器算出来的 timestamp 都相等。而 `datetime` 是「读数 + 时区解释」的组合，naive 的 `datetime` 根本不知道自己属于哪条标尺。\n\n两者的桥就是那句「按本地时区解释」，两个方向都不安全，且错法不同。\n\n`n.timestamp()` 的语义是：**把这个 naive 读数按本机时区解释**，再折算成 UTC 秒数。本机 UTC+8，实测 `datetime(2025,3,1,8,30).timestamp()` 得 `1740789000.0`；同样读数改成 `tzinfo=timezone.utc` 得 `1740817800.0`，**差 28800 秒**。差出来的不是精度，而是「8:30 究竟是北京时间还是 UTC」这个语义被代码悄悄替你选了。\n\n反方向 `datetime.fromtimestamp(ts)` 更容易出事。同一个 `1740789000.0`，实测四种还原：\n\n- 不带 `tz` → `2025-03-01 08:30:00`（按本机 UTC+8）\n- `timezone(timedelta(hours=8))` → `2025-03-01 08:30:00+08:00`\n- `timezone.utc` → `2025-03-01 00:30:00+00:00`\n- `timezone(timedelta(hours=-5))` → `2025-02-28 19:30:00-05:00`（**跨天**）\n\n同一份数据在三个时区的机器上 `fromtimestamp` 出三个不同日期。这不是假设：实测在本机用 `TZ=UTC` 启动子进程跑同一段代码，`datetime(2025,3,1,8,30).timestamp()` 从 `1740789000.0` 变成 `1740817800.0`，`fromtimestamp(1740817800)` 也从 `16:30` 变成 `08:30`——**代码一个字没改，结果整体偏 8 小时**。\n\n顺带一个排查陷阱：`TZ=UTC` 下 `time.tzname` 仍打印 `中国标准时间`，别拿它当判据，要看 `datetime.now().astimezone().utcoffset()`。\n\n结论：timestamp 本身可信，它就是 UTC 秒数；危险全在两端那句「按本地解释」。存储、传输、比较走 timestamp 或带 `+00:00` 的 ISO 串，只在展示的最后一步转本地。",
+   "code": "import os, subprocess, sys\nfrom datetime import datetime, timezone, timedelta\n\nn = datetime(2025, 3, 1, 8, 30)                        # naive，本机时区 UTC+8\nprint(\"n.timestamp()        =\", n.timestamp())\nprint(\"标成 UTC 的 timestamp =\", datetime(2025, 3, 1, 8, 30, tzinfo=timezone.utc).timestamp())\nprint(\"相差秒 =\", datetime(2025, 3, 1, 8, 30, tzinfo=timezone.utc).timestamp() - n.timestamp())\n\nts = 1740789000.0\nprint(\"fromtimestamp 无 tz :\", datetime.fromtimestamp(ts))\nprint(\"fromtimestamp +08   :\", datetime.fromtimestamp(ts, timezone(timedelta(hours=8))))\nprint(\"fromtimestamp UTC   :\", datetime.fromtimestamp(ts, timezone.utc))\nprint(\"fromtimestamp -05   :\", datetime.fromtimestamp(ts, timezone(timedelta(hours=-5))))\n\n# 同一段代码换一台时区不同的机器：TZ 环境变量改的是「本地时区」\nprobe = \"import datetime\\nprint('timestamp     ', datetime.datetime(2025, 3, 1, 8, 30).timestamp())\\nprint('fromtimestamp ', datetime.datetime.fromtimestamp(1740817800))\\n\"\nfor tz in (None, \"UTC\"):\n    env = dict(os.environ)\n    if tz:\n        env[\"TZ\"] = tz\n    else:\n        env.pop(\"TZ\", None)\n    print(\"--- TZ =\", tz)\n    print(subprocess.run([sys.executable, \"-c\", probe], env=env,\n                         capture_output=True, text=True).stdout.strip())",
+   "codeLang": "python",
+   "tips": [
+    "记法：timestamp 是绝对标尺上的刻度，datetime 是墙上的表。要跨机器比时间，只信刻度。",
+    "落盘优先存 `int(dt.timestamp())`（绝对、无歧义、排序天然正确）或 `dt.isoformat()`（带 `+00:00`，人可读）。两者都比裸的 `datetime` 抗迁移。",
+    "`fromtimestamp(ts)` 不带 `tz` 在本机看起来永远正确——因为开发、生产、CI 恰好在同一时区；换机器才暴露。要复现就设 `TZ` 跑子进程。",
+    "实测过：`1740789000.0` / `1740817800.0` / 28800 秒差 / 四种 `fromtimestamp` 输出 / `TZ=UTC` 前后整体偏 8 小时，均来自本机 Python 3.12.10 实跑。"
+   ],
+   "pitfalls": [
+    "把 `datetime.now()` 直接存进数据库当「创建时间」：存的是本地读数、时区没存，服务器搬家或用户换时区后全表偏移，原始语义已无法还原。",
+    "`datetime.fromtimestamp(ts)` 不带 `tz` 参与计算：本机看着对，跨时区部署就整体偏移。自动化场景一律写 `datetime.fromtimestamp(ts, timezone.utc)`。",
+    "以为设了 `TZ` 之后 `time.tzname` 会跟着变、拿它验证时区设置——实测它不变，验证要看 `astimezone().utcoffset()`。",
+    "拿 timestamp 去和「本地时间字符串」比较：一个是绝对刻度，一个是无时区读数，比较结论取决于跑代码的机器。"
+   ]
+  },
+  {
+   "title": "存 UTC、展示才转本地：zoneinfo 与 pytz.localize 的分水岭",
+   "body": "推荐姿势只有一条：**内部一律 UTC aware，展示前一步才转本地**。\n\n写入：`datetime.now(timezone.utc)`（3.11+ 可写 `datetime.now(datetime.UTC)`）拿到 aware 对象，落盘用 `int(dt.timestamp())` 或 `dt.isoformat()`（自带 `+00:00`）。展示层一行 `stored.astimezone()`——不带参数时按操作系统本地时区换算。本机实测 `datetime.now().astimezone().tzinfo` 打印 `中国标准时间`、`utcoffset()` 为 `8:00:00`。这样同一份数据在任何时区的机器上都还原成「对方当地的正确时刻」，而且没人需要猜存储的是哪个时区。\n\n时区对象怎么拿？`zoneinfo`（3.9+，标准库）替代 `pytz` 是明确方向，但 Windows 上没有系统 IANA 时区库，**必须 `pip install tzdata`**。本机实测：`ZoneInfo(\"UTC\")`、`ZoneInfo(\"Asia/Shanghai\")`、`ZoneInfo(\"America/New_York\")`、`ZoneInfo(\"Etc/UTC\")` 全部抛 `ZoneInfoNotFoundError: 'No time zone found with key ...'`。这个错误在 Linux 容器里不会出现，所以「本机能跑、CI 或同事机器上炸」的时区故障有相当一部分出在这里。拿不到 `ZoneInfo` 时用 `timezone(timedelta(hours=8))` 这类固定偏移能跑通，但它**不含夏令时规则**，只能当兜底，别当方案。\n\n`pytz` 为什么被取代，根子在 `localize()`。`pytz.timezone(\"Asia/Shanghai\")` 返回的对象如果直接赋给 `tzinfo=`，拿到的是历史本地平时（LMT）偏移，不是今天的 +08:00，时间会凭空偏掉几分钟；正确写法是 `tz.localize(datetime(...))` 或 `dt.astimezone(tz)`。这一段本次没有实跑——`pytz` 与 `dateutil` 在本机都没安装，任务也不允许装依赖——但它是 pytz 文档明确要求的用法，也是迁移到 `zoneinfo` 时最常见的返工点。相比之下 `ZoneInfo` 实例可以直接当 `tzinfo=` 传，`fold=0/1` 用来区分夏令时回拨时重复出现的那个钟点，一套接口覆盖全部场景。\n\n一条纪律收口：**数据库里不要存 `datetime.now()`**。naive 本地时间一旦落盘，留下的只是读数、没有时区，服务器迁到别的时区或用户换时区后全表偏移且无法追溯——补救要么全表按旧时区猜着改，要么放弃历史数据。",
+   "code": "from datetime import datetime, timezone, timedelta\nfrom zoneinfo import ZoneInfo\n\n# 内部一律 UTC aware\nnow_utc = datetime.now(timezone.utc)\nprint(\"存 ISO :\", now_utc.isoformat())\nprint(\"存整数 :\", int(now_utc.timestamp()))\nlocal = now_utc.astimezone()            # 不带参数 = 系统本地时区\nprint(\"展示   :\", local.isoformat(), \"| tzinfo:\", local.tzinfo, \"| utcoffset:\", local.utcoffset())\n\n# ISO 串自带偏移，读回来直接是 aware\nback = datetime.fromisoformat(now_utc.isoformat())\nprint(\"往返一致:\", back == now_utc, \"| 读回 tzinfo:\", back.tzinfo)\n\n# Windows 没有系统 IANA 时区库，zoneinfo 依赖 pip install tzdata\nfor key in (\"UTC\", \"Asia/Shanghai\", \"America/New_York\"):\n    try:\n        print(key, \"->\", ZoneInfo(key))\n    except Exception as e:\n        print(key, \"->\", type(e).__name__ + \":\", e)\n\n# 兜底：固定偏移能跑，但没有夏令时规则\nprint(\"固定偏移:\", datetime(2025, 3, 1, 8, 30, tzinfo=timezone(timedelta(hours=8))))",
+   "codeLang": "python",
+   "tips": [
+    "存储选型：整数 timestamp 最稳（排序、范围查询、迁移都不出问题）；要人可读就 ISO 串，但必须带偏移——`isoformat()` 对 aware 对象天然带。",
+    "`astimezone()` 不传参数就是「转成系统本地时区」，这是展示层的正确工具；`datetime.now()` 才是「取系统本地读数」，两者别混。",
+    "Windows 上 `ZoneInfo` 必须先 `pip install tzdata` 并把这条写进部署清单，否则测试机上会集体抛 `ZoneInfoNotFoundError`。",
+    "实测过：`utcoffset()` 为 `8:00:00`、ISO 往返相等 `True`、三个 `ZoneInfo(...)` 键全部 `ZoneInfoNotFoundError`，均来自本机 Python 3.12.10 实跑；pytz 段落未实跑，已在正文标注。"
+   ],
+   "pitfalls": [
+    "在 Windows 开发、Linux 部署时混用 `zoneinfo`：本地永远抛 `ZoneInfoNotFoundError`，于是有人改成固定偏移 `timezone(timedelta(hours=8))` 绕过，夏令时地区的用户时间从此错一小时。",
+    "用 `pytz.timezone(...)` 直接赋给 `tzinfo=`：拿到的是 LMT 偏移而不是当期偏移，时间偏几分钟且不报错。pytz 时代必须走 `localize()`。",
+    "把「存 UTC」理解成「存 `datetime.utcnow()` 的结果」：那是 naive 对象，等于丢掉了「这是 UTC」这个信息，读出来一 `astimezone` 就偏。",
+    "在同一个字段里混存带时区和不带时区的字符串，靠 `ORDER BY` 排序：有偏移的按字典序排在无偏移的旁边，时间顺序直接乱。"
+   ]
+  },
+  {
+   "title": "timedelta 是天数，不是月数：1 月 31 日加一个月是几号",
+   "body": "`timedelta` 是**时长**，`relativedelta` 是**日历增量**。日常场景两者看起来通用，一到月末就分家。\n\n先看天数版本，「加一个月」没有任何一个常数是对的。实测：\n\n- `date(2025,1,31) + timedelta(days=28)` → `2025-02-28`（看着对，纯粹因为 2025 年 2 月只有 28 天）\n- `+ timedelta(days=30)` → `2025-03-02`（溢出到下个月）\n- `+ timedelta(days=31)` → `2025-03-03`（更远）\n- `date(2025,3,31) + timedelta(days=30)` → `2025-04-30`（这次刚好落对，换个 31 天的月份又错）\n\n原因很直白：天数固定、月份长度不固定（28/29/30/31），一个常数不可能适配所有起点。所以「加一个月」必须由日历规则定义，而日历语义只有一条补充规则：**日号超出目标月的天数时钳到月末**。实测按这条实现：\n\n- `2025-01-31` + 1 月 → `2025-02-28`\n- `2025-01-30` + 1 月 → `2025-02-28`（钳位，不是滚到 3 月 2 日）\n- `2024-01-31` + 1 月 → `2024-02-29`（闰年跟着变）\n- `2025-03-31` + 1 月 → `2025-04-30`\n- `2025-08-31` + 1 月 → `2025-09-30`\n\n手写它就是 `calendar.monthrange` 的一行 clamp（见代码）。`dateutil.relativedelta(months=1)` 实现的正是这套语义，还额外支持 `years=`、`weekday=MO(2)`（「第二个周一」）这类日历步进。本次环境未安装 `dateutil`，库版本没有实跑；上面手写的结果与它的文档语义逐个一致（钳到月末、不溢出），这是判定依据而不是实测依据。\n\n`timedelta` 还有一处反直觉：aware 时间加 `timedelta(days=1)` 保住的是绝对时长（86400 秒），在有夏令时的时区里墙上读数会变成 23 点或 1 点，不等于「明天同一钟点」；要同一钟点必须用日历增量。本机时区无夏令时，这一段未实跑。\n\n判定规则：**算「多久以后」用 `timedelta`；算「下个月几号」「下个周一」用日历增量**。会员到期、账单周期、订阅续费一旦混用，错法会一路错到对账表上——而且每次都只差一天，最容易被当成人工操作失误。",
+   "code": "import calendar\nfrom datetime import date, datetime, timedelta, timezone\n\n# 1) timedelta 只有天数：没有哪个常数等于「一个月」\nfor days in (28, 30, 31):\n    print(\"2025-01-31 + %2d 天 -> %s\" % (days, date(2025, 1, 31) + timedelta(days=days)))\nprint(\"2025-03-31 + 30 天 ->\", date(2025, 3, 31) + timedelta(days=30))\n\n# 2) 日历语义：日号超出目标月天数就钳到月末\ndef add_months(d, n):\n    m = d.month - 1 + n\n    y = d.year + m // 12\n    m = m % 12 + 1\n    return date(y, m, min(d.day, calendar.monthrange(y, m)[1]))\n\nfor d in (date(2025, 1, 31), date(2025, 1, 30), date(2024, 1, 31),\n          date(2025, 3, 31), date(2025, 8, 31)):\n    print(\"%s + 1 月 -> %s\" % (d, add_months(d, 1)))\n\nprint(\"闰年 2 月天数:\", calendar.monthrange(2024, 2)[1],\n      \"| 平年:\", calendar.monthrange(2025, 2)[1])\ntry:\n    date(2025, 2, 29)\nexcept ValueError as e:\n    print(\"date(2025,2,29) -> ValueError:\", e)\n\n# 3) aware 时间加 timedelta 是绝对时长，不是同一钟点\nt = datetime(2025, 3, 1, 8, 30, tzinfo=timezone.utc)\nprint(\"+1 天:\", t + timedelta(days=1), \"| +24 小时:\", t + timedelta(hours=24))",
+   "codeLang": "python",
+   "tips": [
+    "判断依据：这个间隔在业务上有没有「月/季/年」的语义。有就不能折成天数，因为它的长度随起点变化。",
+    "月末钳位是可解释的默认（1 月 31 日 + 1 月 = 2 月 28 日），但业务上也可能要求滚到 3 月 3 日——先在需求里钉死这条，再写代码，别让实现替你决定。",
+    "`timedelta` 的 `days/seconds/microseconds` 是规范化存储：`timedelta(hours=25)` 打印成 `1 day, 1:00:00`，拿 `.seconds` 当「总共几秒」会算错，要 `.total_seconds()`。",
+    "实测过：三组天数结果、五个加月结果、闰年 29/平年 28、`ValueError: day is out of range for month`，均来自本机 Python 3.12.10 实跑；dateutil 段落未实跑并已标注。"
+   ],
+   "pitfalls": [
+    "用 `timedelta(days=30)` 表示「一个月」做订阅周期：31 天的月份少算一天、2 月多算两天，一年后账单整体错位。",
+    "手写按月递推却不 clamp：`date(2025, 2, 31)` 直接抛 `ValueError: day is out of range for month`，而这个异常往往出现在某个用户「注册于 1 月 31 日」的续费任务里，测试覆盖不到。",
+    "拿 `timedelta.seconds` 当总秒数：负时长会被规范化成 `-1 day, 23:59:59`，`.seconds` 给 86399 而不是 -1，必须用 `.total_seconds()`。",
+    "以为 `aware + timedelta(days=1)` 一定是「明天同一时刻」：它加的是 86400 秒，夏令时切换那天墙上读数会变。"
+   ]
+  },
+  {
+   "title": "utcnow() 的三重罪：naive、已弃用、偏移随机器变号",
+   "body": "`datetime.utcnow()` 是踩坑率最高的一行「看起来正确的代码」。它返回的确实是 UTC 墙上时间，但 `tzinfo` 是 `None`——**一个 naive 对象**。实测 `datetime.utcnow()` 的 `tzinfo` 打印 `None`，并且在 Python 3.12.10 上直接发出弃用警告：`datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).`\n\n后果在下一步才现形。`astimezone()` 收到 naive 对象时会**按本机时区解释它**——等于把 UTC 读数当成北京时间。实测同一时刻两条路径：\n\n- `datetime.utcnow().astimezone()` → `2026-11-28 14:41:54+08:00`\n- `datetime.now(timezone.utc).astimezone()` → `2026-11-28 22:41:54+08:00`\n- 两者相差 **-8.0 小时**\n\n更坏的是这个偏移随机器变号：UTC+8 上表现成「早 8 小时」，UTC-5 的机器上会表现成「晚 5 小时」。所以它不是「差一点」的问题，而是**把两套互相冲突的时区假设叠在了一起**——代码里同时存在「这是 UTC 读数」和「naive 就是本地时间」两个前提，而它们不可能同时成立。\n\n替代只有一处改动：`datetime.now(timezone.utc)`。落地形态二选一——存整数 `int(dt.timestamp())`（绝对标尺，无歧义，排序天然正确），或存 `dt.isoformat()`（带 `+00:00`，人可读且自带时区）。读回用 `datetime.fromisoformat()` 得到 aware 对象，展示时再 `astimezone()`。\n\n同族里还要分清安全与不安全：`time.time()` 返回绝对秒数，安全；`datetime.fromtimestamp(ts)` **不带 `tz`** 按本机解释，不安全。判据比背 API 清单省事——**看它有没有明确告诉你「按哪个时区」**，没说的就是在用本机时区替你赌。",
+   "code": "import time, warnings\nfrom datetime import datetime, timezone\n\nwith warnings.catch_warnings(record=True) as caught:\n    warnings.simplefilter(\"always\")\n    naive_utc = datetime.utcnow()          # 3.12 起已弃用\nprint(\"utcnow() =\", naive_utc, \"| tzinfo:\", naive_utc.tzinfo)\nprint(\"警告:\", caught[0].message if caught else \"无\")\n\nwrong = naive_utc.astimezone()             # 把 UTC 读数当本地时间解释\nright = datetime.now(timezone.utc).astimezone()\nprint(\"utcnow().astimezone() :\", wrong)\nprint(\"now(utc).astimezone() :\", right)\nprint(\"偏差小时:\", round((wrong - right).total_seconds() / 3600, 1))\n\n# 安全的落地形态\nnow = datetime.now(timezone.utc)\nprint(\"整数 timestamp:\", int(now.timestamp()), \"| ISO:\", now.isoformat())\nprint(\"读回 tzinfo:\", datetime.fromisoformat(now.isoformat()).tzinfo)\nprint(\"time.time() 与 now(utc) 差值秒:\", round(abs(time.time() - now.timestamp()), 3))",
+   "codeLang": "python",
+   "tips": [
+    "替换清单只有一条：`datetime.utcnow()` → `datetime.now(timezone.utc)`。前者的用法后者都能覆盖，没有需要额外留意的差异。",
+    "警告在 3.12 已经出现，未来版本会移除。CI 里开 `-W error::DeprecationWarning` 能提前发现这类残留。",
+    "判定一个时间 API 安不安全：看它有没有明确告诉你在用哪个时区。`time.time()` 明确是绝对秒数，安全；`fromtimestamp(ts)` 不传 `tz` 就是本机时区，不安全。",
+    "实测过：`tzinfo` 为 `None`、3.12.10 弃用警告原文、两条 `astimezone()` 结果差 -8.0 小时、ISO 往返与 `time.time()` 一致性，均来自本机实跑。"
+   ],
+   "pitfalls": [
+    "`datetime.utcnow()` 存库、展示时 `astimezone()`：所有时间统一偏 8 小时，且在没有跨时区用户的机器上看不出来，直到有人拿手机对时间。",
+    "给 `utcnow()` 结果补时区用 `replace(tzinfo=timezone.utc)`：这次恰好是对的（它本来就是 UTC 读数），但同一份代码复制到 `datetime.now()` 上就错 8 小时——靠人记住哪个该 replace 的写法迟早要还。",
+    "用「`tzinfo` 为空就当 UTC」兜底：naive 的语义是「不知道时区」，不是「UTC」。猜成 UTC 会把本地时间偏 8 小时写进库。",
+    "忽略 DeprecationWarning：CI 不做 `-W error` 检查，等到 3.13+ 移除 `utcnow()` 时情况从「多一行警告」直接变成「项目跑不起来」。"
+   ]
+  }
+ ]
+}

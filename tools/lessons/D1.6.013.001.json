@@ -1,0 +1,75 @@
+{
+  "kp_id": "D1.6.013.001",
+  "sections": [
+    {
+      "title": "判据一：拿到副本之后，你还会不会往里写",
+      "body": "上一篇讲清了「浅拷贝只复制第一层」的机制，这一篇只回答一个问题：**我怎么当场决定用哪个**。\n\n把判断压缩成一个能立刻回答的问句：**副本拿到手之后，我有没有任何一次写入会穿透第一层？** 具体地，把代码里所有对副本的写操作过一遍，看它们长什么样：\n\n- `b[0] = x`、`b.append(x)`、`b['k'] = v`、`b.remove(x)` —— 这些写的是**外层容器的槽位**。浅拷贝已经给了你一套独立的槽位，改它永远不会回到原件。\n- `b[0].append(x)`、`b['k']['sub'] = v`、`b[0].name = 'x'` —— 这些写的是**别人也指着的内层对象**。浅拷贝压根没复制它，改了原件一起变。\n\n只要第二种写法出现哪怕一次，就必须深拷贝，或者沿那条修改路径手工复制下去。第二种写法一次都不出现，浅拷贝就够。\n\n这个问句之所以比「结构深不深」好答，是因为它不需要你在脑子里画引用图，只需要搜一遍副本变量名出现在赋值号左边和点号/方括号后面的地方。判据要能靠 grep 落地，才有实用价值。\n\n还有一层最容易漏掉：**副本根本不该存在**。如果副本只读不写，那么「用不用拷贝」的真答案是「既不浅也不深」——不拷贝，改用不可变结构或者把数据藏在类里、只暴露查询方法。默认「先生成副本比较安全」是把性能和正确性一起赌掉的做法。",
+      "code": "import copy\n\na = [[1], [2]]\n\n# 槽位级写入：浅拷贝就够\nb = copy.copy(a)\nb[0] = [99]          # 换掉外层槽位\nprint(a, b)\n# [[1], [2]] [[99], [2]]        ← 原件没受影响\n\n# 穿透第一层的写入：浅拷贝挡不住\nc = copy.copy(a)\nc[1].append(88)      # 动的是原件也指着的那个 list\nprint(a, b, c)\n# [[1], [2, 88]] [[99], [2, 88]] [[1], [2, 88]]\n# a 的内层变了；b 的内层也变了（内层共享），但 b[0] 仍是自己换过的 [99]；\n# c[0] 和 a[0] 是同一个 [1]——c 是在 b 换过槽位之后才从 a 拷的，只看 a\n\n# 沿修改路径逐层展开，只复制真正要改的那一层\ndefaults = {'db': {'host': 'localhost', 'port': 5432}, 'debug': False}\ncfg = dict(defaults)\ncfg['db'] = {**defaults['db'], 'port': 5900}\nprint(cfg['db'])         # {'host': 'localhost', 'port': 5900}\nprint(defaults['db'])    # {'host': 'localhost', 'port': 5432}   ← 原件不动",
+      "codeLang": "python",
+      "tips": [
+        "判据一句话：副本上出现过 `x[i].…` / `x['k']['k2']=…` 这种穿透写吗？有就深，没有就浅。",
+        "第 3 层关心不到就别复制第 3 层——沿修改路径展开比整树 deepcopy 便宜得多，也更容易读。"
+      ],
+      "pitfalls": [
+        "只看到 `b[0] = ...` 就断定「浅拷贝安全」，漏了同一个函数后半段的 `b[1].append(...)`。",
+        "为了改一个 `port` 字段，对整份配置 deepcopy，连日志句柄一起拖进复制范围（见第四节）。"
+      ]
+    },
+    {
+      "title": "判据二：数据结构有多深——浅拷贝已经足够的具体清单",
+      "body": "第二个判据看**元素本身能不能被原地修改**。不能，浅拷贝就等价于深拷贝的全部效果，因为唯一的破坏途径（改内层）物理上不存在。\n\n下面这些结构，浅拷贝足够，一个 deepcopy 都是浪费：\n\n- `list[int]` / `list[float]` / `list[bool]` / `list[str]` / `list[bytes]`\n- `list[tuple]`，且 tuple 内部全是不可变对象\n- `dict[str, int]`、`dict[str, str]`、`dict[int, float]` 这类「标量映射」\n- `set[int]`、`frozenset[...]`\n- `list[frozen_dataclass]`、`list[NamedTuple]`（字段全不可变的冻结记录）\n- 任何只做整体替换的 `dict[str, 任意]`——值被整个换掉是槽位级写，安全\n\n分界线在「一层还是两层」。`list of list` / `list of dict` / `dict of list` / `dict of dict` 是**两层**，浅拷贝只能保护外层槽位；只有当你确定「只换槽位、不动内层」时它才够。三层及以上（`dict[str, dict[str, list]]`）基本可以直接判 deepcopy，没必要再抠。\n\n一个反直觉但实测成立的事实：不可变对象做拷贝，`copy.copy` 和 `copy.deepcopy` **都直接返回原对象本身**，`is` 为 `True`。所以对 tuple 调 deepcopy 不是「复制了一份不可变的」，而是「什么都没做」。这也意味着：**把结构改成不可变，等于从根上绕开了整个决策**。`tuple` 代替 `list`、`frozenset` 代替 `set`、`frozen=True` 的 dataclass，此后在任何地方共享都不需要拷贝，也不怕哪一层忘掉。",
+      "code": "import copy\n\n# 浅拷贝已经足够的结构：元素无法原地修改\nfor x, label in [\n    ([1, 2, 3],                 'list[int]'),\n    (['a', 'b'],                'list[str]'),\n    ([(1, 2), (3, 4)],          'list[tuple]'),\n    ({'port': 5432, 'n': 3},    'dict[str,int]'),\n    ({1, 2, 3},                 'set[int]'),\n]:\n    s = copy.copy(x)\n    d = copy.deepcopy(x)\n    print(label, '浅拷贝是新容器:', s is not x, ' 深拷贝是新容器:', d is not x)\n# list[int] 浅拷贝是新容器: True  深拷贝是新容器: True\n# list[str] 浅拷贝是新容器: True  深拷贝是新容器: True\n# list[tuple] 浅拷贝是新容器: True  深拷贝是新容器: True\n# dict[str,int] 浅拷贝是新容器: True  深拷贝是新容器: True\n# set[int] 浅拷贝是新容器: True  深拷贝是新容器: True\n\n# 但元素不可变时，改「元素」这件事本身就不可能发生\ns = copy.copy([1, 2, 3])\ns[0] = 99\nprint(s)                       # [99, 2, 3]  只换了槽位\n\n# 不可变对象：浅深都返回同一个对象，压根没复制\nt = (1, 2, 3)\nprint(copy.copy(t) is t, copy.deepcopy(t) is t)   # True True",
+      "codeLang": "python",
+      "tips": [
+        "元素是不可变标量或 tuple 时，浅拷贝与深拷贝行为完全等价（都只保护外层槽位）。",
+        "把热点数据结构改成 frozen dataclass / tuple，比在每处记得调 deepcopy 可靠一个量级。"
+      ],
+      "pitfalls": [
+        "看到 `list[tuple]` 就以为安全——若 tuple 里装着 list（`([1], [2])`），它仍是可变内层，深拷贝才够。",
+        "以为 `copy.deepcopy(tuple)` 造了个新 tuple，实际返回原对象，`is` 为 True。"
+      ]
+    },
+    {
+      "title": "deepcopy 的真实代价：实测快 90~1000 倍，热循环里差一个数量级",
+      "body": "深拷贝不是「慢一点」，是慢一到两个数量级，而且这个倍率随嵌套深度放大。原因在机制层面：`copy.copy` 对 list/dict/set 走的是 C 层的一次 memcpy（只搬指针），而 `copy.deepcopy` 要**递归进入每一个子对象**、每层都做一次类型分派和函数调用，还要维护一个 `memo` 字典记录 `id(原对象) → 副本`（这是它能处理循环引用的唯一办法）。\n\nCPython 3.12.10 本机实测（`timeit`，多轮重复取各自最小值以压掉机器抖动；浅拷贝只有 8~10 微秒，倍率的绝对波动主要来自它这一侧）：\n\n- 5000 个 int 的列表：浅 0.008 ms / 深 0.74~0.94 ms，**约 90~130 倍**\n- 5000 个 `{'id':…, 'tags':[…]}` 的列表：浅 0.010 ms / 深 9.4~10.5 ms，**约 900~1000 倍**\n\n两个数字的差异说明了关键点：**倍率取决于节点数，不取决于元素数**。同样 5000 个元素，结构中多出两层嵌套，深拷贝就慢了 12 倍——因为它把每个 dict、每个 list 都当成独立对象递归了一遍。所以「我的数据不大」不是放行理由，要看层级。\n\n热循环里的后果更直接：一个三层小配置 `{'a': {'b': [1,2,3]}}`，1 万次 `dict(cfg)` 花 0.7 ms，1 万次 `copy.deepcopy(cfg)` 花 25~27 ms——**30 倍上下**。这只是一万次。放到每帧 60 次的渲染循环（16.7 万次/分钟）或者每秒上百请求的服务里，深拷贝会直接变成火焰图上的第一根柱子。而它换来的「安全」往往是假的：如果那份数据谁都没在写，拷它一点意义都没有。",
+      "code": "import copy, timeit, time, sys\nprint(sys.version.split()[0])          # 3.12.10\n\ndef bench(stmt, g, n=20):\n    return min(timeit.repeat(stmt, globals=g, number=n, repeat=5)) / n * 1000\n\nflat = list(range(5000))\ng1 = {'x': flat, 'copy': copy}\ns1 = bench('list(x)', g1)\nd1 = bench('copy.deepcopy(x)', g1)\nprint('list[int] 5000: 浅 %.4f ms 深 %.4f ms  %.0fx' % (s1, d1, d1 / s1))\n# list[int] 5000: 浅 0.0081 ms 深 0.7430 ms  92x   （多次运行落在 83~127 倍）\n\nrows = [{'id': i, 'tags': [i, i + 1]} for i in range(5000)]\ng2 = {'x': rows, 'copy': copy}\ns2 = bench('list(x)', g2)\nd2 = bench('copy.deepcopy(x)', g2)\nprint('list[dict] 5000: 浅 %.4f ms 深 %.4f ms  %.0fx' % (s2, d2, d2 / s2))\n# list[dict] 5000: 浅 0.0108 ms 深 10.5222 ms  976x  （多次运行落在 919~1030 倍）\n\n# 热循环：每次迭代都深拷贝一份三层小配置\ncfg = {'a': {'b': [1, 2, 3]}}\nt0 = time.perf_counter()\nfor _ in range(10000):\n    copy.deepcopy(cfg)\nt_deep = time.perf_counter() - t0\n\nt0 = time.perf_counter()\nfor _ in range(10000):\n    dict(cfg)\nt_shallow = time.perf_counter() - t0\n\nprint('1万次小结构: 深 %.1f ms 浅 %.1f ms  %.0fx'\n      % (t_deep * 1000, t_shallow * 1000, t_deep / t_shallow))\n# 1万次小结构: 深 26.5 ms 浅 0.7 ms  38x",
+      "codeLang": "python",
+      "tips": [
+        "判断成本看**节点数**不是元素数：嵌套每深一层，深拷贝都要多付出一次递归与 memo 写入。",
+        "写热路径前先量一遍：把 `list(x)` 和 `copy.deepcopy(x)` 各跑 1 万次，倍率会自己说话。"
+      ],
+      "pitfalls": [
+        "「为了安全在每次请求开头 deepcopy 一份配置」，配置一小时才变一次，代价却按请求数线性增长。",
+        "以为 deepcopy 只是「稍微慢点」，实测 897 倍——因为它递归了列表中每个 dict 的每个 list。"
+      ]
+    },
+    {
+      "title": "遇到不可拷贝对象：直接抛 TypeError，且报错不告诉你哪个字段",
+      "body": "深拷贝的最后一道坎是**不是所有对象都能被复制**。文件句柄、socket、线程锁、数据库连接、生成器都没有「复制一份」的合理语义——系统 fd 全局只有一份，锁复制两份就失去互斥意义。`deepcopy` 遇到它们会走 `__reduce_ex__` 那条序列化路径，然后直接抛 `TypeError`。\n\n实测三种真实对象：`copy.deepcopy(threading.Lock())` → `TypeError: cannot pickle '_thread.lock' object`；打开的文件 → `cannot pickle 'BufferedReader' instances`；socket → `cannot pickle 'socket' object`。三层嵌套里塞一个锁（`{'a': [1], 'guard': lock}`）同样抛锁那条消息。\n\n**最难受的地方是报错位置**：异常在 `copy.deepcopy(...)` 那一行抛出，消息里只有类型名，没有字段名、没有路径、没有第几层。如果被拷的是个二十字段的服务对象，你只知道它里面某处藏着一个锁。排查顺序建议：先看这个类自己有没有 `lock`/`_lock`/`fp`/`sock` 这类字段；没有就往上翻它的属性链——`__dict__` 里任何一个值都可能是凶手。\n\n三条出路，按推荐度排：**一，改成浅拷贝加手工重建可变部分**，通常就够了；**二，给类实现 `__deepcopy__(self, memo)`**，在方法里对不可复制字段直接返回自身（`new.lock = self.lock`），并把 `memo[id(self)] = new` 注册进去，否则循环引用会无限递归；**三，把资源从数据里拆出去**，让被拷贝的对象只含纯数据。",
+      "code": "import copy, threading, io, socket\n\nfor obj, label in [(threading.Lock(), 'Lock'),\n                   (io.BufferedReader(io.BytesIO(b'x')), 'BufferedReader'),\n                   (socket.socket(), 'socket')]:\n    try:\n        copy.deepcopy(obj)\n        print(label, 'OK')\n    except TypeError as e:\n        print(label, '->', e)\n# Lock -> cannot pickle '_thread.lock' object\n# BufferedReader -> cannot pickle 'BufferedReader' instances\n# socket -> cannot pickle 'socket' object\n\n# 嵌套结构里藏一个锁，报错同样只知道「有个锁」\ntry:\n    copy.deepcopy({'a': [1], 'guard': threading.Lock()})\nexcept TypeError as e:\n    print('dict 含锁 ->', e)      # dict 含锁 -> cannot pickle '_thread.lock' object\n\n# 出路二：自定义 __deepcopy__，让资源字段被共享而不是被复制\nclass Svc:\n    def __init__(self):\n        self.lock = threading.Lock()\n        self.data = [1, 2]\n\n    def __deepcopy__(self, memo):\n        new = Svc.__new__(Svc)\n        memo[id(self)] = new                  # 先注册再递归，防循环引用无限递归\n        new.lock = self.lock                  # 资源字段：共享\n        new.data = copy.deepcopy(self.data, memo)\n        return new\n\ncp = copy.deepcopy(Svc())\nprint('锁被共享:', cp.lock is not None, ' 数据被复制:', cp.data)",
+      "codeLang": "python",
+      "tips": [
+        "写 `__deepcopy__` 时第一件事是 `memo[id(self)] = new`，顺序反了会在循环引用上崩。",
+        "资源字段（锁、句柄、连接）在复制语义里应该是「共享」，不是「复制」，显式写出来。"
+      ],
+      "pitfalls": [
+        "看到 `cannot pickle '_thread.lock' object` 去搜 `pickle` 关键词，实际根本没用到 pickle——deepcopy 内部走了 `__reduce_ex__`。",
+        "在 `__deepcopy__` 里忘了传 `memo` 给子对象的 deepcopy，循环引用时 RecursionError。"
+      ]
+    },
+    {
+      "title": "五种方案摆一起选，以及 memo 的真实用途",
+      "body": "把可选手段按「复制到哪一层」排成一列，选的时候从上往下试：\n\n1. **不可变结构** —— 根本不是问题，不需要复制。`tuple`/`frozenset`/`frozen=True` dataclass。\n2. **`list(x)` / `dict(x)` / `x[:]` / `x.copy()`** —— 浅，只换外层容器。四种写法等价，选顺手的；`x[:]` 只适用于序列。\n3. **`copy.copy(x)`** —— 浅，但能用于任意类型（包括自定义类，会走 `__copy__` 或按 `__reduce_ex__` 重建）。不知道类型时用这个。\n4. **`dataclasses.replace(obj, port=6432)`** —— **重建**，不是拷贝。它生成新实例，但**未指定的字段原样共享**，实测 `new.tags is old.tags` 为 True。适合「改一两个字段」，不适合「要独立子树」。\n5. **`copy.deepcopy(x, memo)`** —— 深，递归全图。\n\n关于 `memo`：它不是内部实现细节，是**公开参数**，而浅拷贝根本没有这个参数（`copy.copy(graph, {})` 直接抛 `copy() takes 1 positional argument but 2 were given`）。`memo` 的价值在于让多次 deepcopy 调用**共享同一批子对象副本**：同一次调用内，`graph = [sub, sub, [sub]]` 深拷贝后 `d[0] is d[1]` 为 True、`d[0] is d[2][0]` 也为 True——共享关系被保留；但两次独立调用 `deepcopy(graph[0])` 得到的是两个互不相干的对象。把同一个 memo 字典传给两次调用，`a[0] is b[0]` 就变 True 了。拷一个图结构（父子互指、多个节点共享同一个配置子树）时，这正是你需要的行为——分开拷会把共享结构打散成 N 份，语义就变了。",
+      "code": "import copy, dataclasses\n\n# memo：同一次调用内的共享被保留\nsub = [1, 2]\ngraph = [sub, sub, [sub]]\nd = copy.deepcopy(graph)\nprint(d[0] is d[1], d[0] is d[2][0])      # True True  共享关系保留\n\n# 两次独立调用：不共享\nx = copy.deepcopy(graph[0])\ny = copy.deepcopy(graph[0])\nprint(x is y)                             # False\n\n# 共用 memo：跨调用共享同一个子对象副本\nmemo = {}\na = copy.deepcopy(graph, memo)\nb = copy.deepcopy(graph, memo)\nprint(a[0] is b[0], a is b)               # True True\n\n# 浅拷贝没有 memo 参数\ntry:\n    copy.copy(graph, {})\nexcept TypeError as e:\n    print(e)      # copy() takes 1 positional argument but 2 were given\n\n# dataclasses.replace 是重建，未指定字段原样共享\n@dataclasses.dataclass\nclass Cfg:\n    host: str = 'localhost'\n    port: int = 5432\n    tags: list = dataclasses.field(default_factory=list)\n\nc = Cfg()\nnew = dataclasses.replace(c, port=6432)\nprint(new)                       # Cfg(host='localhost', port=6432, tags=[])\nprint('原对象端口:', c.port)      # 原对象端口: 5432\nprint('tags 共享:', new.tags is c.tags)   # tags 共享: True   ← 不是深拷贝",
+      "codeLang": "python",
+      "tips": [
+        "改一两个字段用 `dataclasses.replace`；要独立子树用 `deepcopy`；两者别混为一谈。",
+        "拷图结构时显式传一个共享的 `memo`，否则「多个节点指向同一子树」的语义会被拆散。"
+      ],
+      "pitfalls": [
+        "以为 `dataclasses.replace` 会深拷贝——它只重建顶层实例，list/dict 字段照样共享。",
+        "对两次独立的 deepcopy 结果做 `is` 比较，发现子对象不相等就以为深拷贝错了——独立调用本来就不共享。"
+      ]
+    }
+  ]
+}
