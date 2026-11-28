@@ -93,8 +93,13 @@ class KpContentTutorialTest {
     fun `抓取器只写 sections 不碰 concept 与 keyPoints`() {
         // 这条靠结构保证：抓取脚本的写入路径只赋值 store[kp_id]["sections"]。
         // 用一条最小断言把「字段清单」钉住，将来有人给抓取器加字段时会被提醒。
+        //
+        // `generated` 是 2026-11 新增的合法字段：标记该条讲义由
+        // tools/gen_lessons.py 从题库数据生成（而非抓取或人工撰写）。
+        // 抓取器依然只动 sections，这条不变量没变；它只是让「生成 vs 人工」
+        // 可区分，从而生成器能安全跳过人工正文、重跑保持幂等。
         val content = load()
-        val allowed = setOf("title", "concept", "keyPoints", "sections")
+        val allowed = setOf("title", "concept", "keyPoints", "sections", "generated")
         content.forEach { (kpId, node) ->
             val keys = node.keys
             check(allowed.containsAll(keys)) {
