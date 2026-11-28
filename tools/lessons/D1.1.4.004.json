@@ -1,0 +1,45 @@
+{
+  "kp_id": "D1.1.4.004",
+  "sections": [
+    {
+      "title": "三种并发模型的分工",
+      "body": "Python 有三套并发方案，选错会白费力气。判断依据只有一个：**任务是「等」还是「算」**。\n\n**多线程（`threading`）**：适合 I/O 密集。优点是共享内存、写起来简单；受 GIL 限制，CPU 密集无用。\n\n**多进程（`multiprocessing`）**：适合 CPU 密集。每个进程有独立解释器和 GIL，能真正并行到多核。代价是进程间不能直接共享内存（要序列化），启动开销大（几百毫秒）。\n\n**协程（`asyncio`）**：适合**高并发 I/O**。单线程内切换，开销比线程小得多，几万个并发连接可以跑。代价是整个调用链都要 async，同步库不能用。\n\n一张实用对照表：\n\n| 场景 | 选择 |\n|---|---|\n| 爬 100 个网页 | asyncio 或线程池 |\n| 图像批量处理 | 进程池 |\n| Web 服务处理请求 | asyncio（或线程池） |\n| 大量数值计算 | 进程池（或让 NumPy 自己并行） |",
+      "tips": [
+        "不确定时的默认选择：I/O 用 `concurrent.futures.ThreadPoolExecutor`，CPU 用 `ProcessPoolExecutor`——接口一致，切换成本低。",
+        "协程的性能优势在「连接数很多、每个都很慢」的场景，连接数少时收益不明显。"
+      ],
+      "pitfalls": [
+        "用多进程处理小任务时，进程启动开销可能比任务本身还大——批量任务要按批分配。",
+        "协程里调用同步阻塞函数（如 `requests.get`、`time.sleep`）会堵住整个事件循环。"
+      ]
+    },
+    {
+      "title": "concurrent.futures 是最好用的入口",
+      "body": "直接用 `threading` / `multiprocessing` 的底层 API 比较繁琐。`concurrent.futures` 提供了统一的高层接口，两个 Executor 用法完全一样，只是把 `Thread` 换成 `Process`。\n\n两种提交方式：\n\n**`submit(fn, *args)`** 返回 `Future`，可以之后 `result()` 拿结果。适合需要精细控制的场景。\n\n**`map(fn, iterable)`** 批量提交，返回结果迭代器。写法简洁，适合「一批任务并发跑完」的常见需求。\n\n关键细节：`Executor` 必须用 `with` 或显式 `shutdown()`，否则进程池不会退出。`map` 返回的顺序**和输入一致**（不管实际完成顺序）。\n\n异常处理：`future.result()` 会把任务里的异常重新抛出，`as_completed` 遍历时也是。",
+      "code": "from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed\n\n# I/O 密集\ndef fetch(url):\n    return f'{url} 的结果'\n\nwith ThreadPoolExecutor(max_workers=10) as ex:\n    results = list(ex.map(fetch, [f'url{i}' for i in range(5)]))\n    # 顺序与输入一致\n\n# CPU 密集：只换类名\nwith ProcessPoolExecutor(max_workers=4) as ex:\n    results = list(ex.map(pow, [2]*10, range(10)))\n\n# 按完成顺序处理（谁先好先处理）\nwith ThreadPoolExecutor() as ex:\n    futures = [ex.submit(fetch, f'u{i}') for i in range(5)]\n    for f in as_completed(futures):\n        print(f.result())",
+      "codeLang": "python",
+      "tips": [
+        "`max_workers` 默认是 CPU 数加 4（3.8+），I/O 密集可以调大，CPU 密集设为核数。",
+        "需要按完成顺序处理就用 `as_completed`，需要保持顺序就用 `map`。"
+      ],
+      "pitfalls": [
+        "忘了 `with` 会让进程池残留，程序卡在退出阶段。",
+        "往进程池提交 lambda 或局部函数会失败——进程间要 pickle，而 lambda 不可 pickle。"
+      ]
+    },
+    {
+      "title": "进程间通信与共享状态",
+      "body": "进程之间内存隔离，这既是并行的前提，也是麻烦所在。传数据靠**序列化**（pickle），所以：\n\n**能传的：** 基本类型、列表字典、模块级定义的类和函数。\n\n**不能传的：** lambda、闭包、打开的文件句柄、数据库连接、锁对象（要用专门的 `multiprocessing.Lock`）。\n\n共享状态有几种方式：\n\n**`Value` / `Array`** 存单个值或数组，带锁。\n\n**`Queue` / `Pipe`** 传消息，最推荐——避免共享可变状态。\n\n**`Manager`** 提供 dict/list 的代理，用起来像本地对象，但每次访问都是一次 IPC，慢。\n\n实践建议：**能用 Queue 传消息就不要共享内存**。共享状态在多进程下调试极其困难，因为你没法简单地在调试器里看另一个进程的变量。",
+      "code": "from multiprocessing import Process, Queue, Value\n\n# 推荐：用 Queue 传消息\ndef worker(q, n):\n    q.put(n * n)\n\nif __name__ == '__main__':      # Windows/macOS 必须有这行\n    q = Queue()\n    ps = [Process(target=worker, args=(q, i)) for i in range(4)]\n    for p in ps: p.start()\n    for p in ps: p.join()\n    print([q.get() for _ in range(4)])\n\n# 共享单值（带锁）\ncounter = Value('i', 0)         # i = 有符号整数\n# with counter.get_lock(): counter.value += 1",
+      "codeLang": "python",
+      "tips": [
+        "Windows/macOS 用 spawn 启动方式，进程入口必须放在 `if __name__ == '__main__':` 下。",
+        "需要传大数据时考虑把数据落盘，传路径而不是内容——序列化开销会小很多。"
+      ],
+      "pitfalls": [
+        "Linux 默认 fork，Windows 默认 spawn——同一个脚本在两边行为可能不同。",
+        "`Manager().dict()` 每次读写都是一次 IPC，循环里用会慢到无法接受。"
+      ]
+    }
+  ]
+}

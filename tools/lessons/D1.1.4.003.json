@@ -1,0 +1,45 @@
+{
+  "kp_id": "D1.1.4.003",
+  "sections": [
+    {
+      "title": "GIL 到底是什么",
+      "body": "GIL（Global Interpreter Lock）是 CPython 解释器里的一把**全局锁**：任何时刻只允许一个线程执行 Python 字节码。\n\n注意它锁的是「Python 字节码的执行」，不是「你的整个程序」。线程在两种情况下会释放 GIL：\n\n**一、执行阻塞式 I/O**（读文件、网络请求、`time.sleep`）——底层系统调用会让出，其它线程能跑。\n\n**二、执行耗时的 C 扩展代码**时（如 NumPy 的矩阵运算），扩展内部主动释放 GIL。\n\n所以结论很明确：**纯 Python 的计算密集任务，多线程不会变快**，甚至因为线程切换开销变慢。而 **I/O 密集任务，多线程有明显收益**——因为它们在等 I/O 时释放了 GIL。\n\n为什么要有 GIL？简单。CPython 的内存管理（引用计数）不是线程安全的，加 GIL 就不用给每个对象加锁，实现简单、单线程性能好。这是 1990 年代的工程取舍，代价是多核并行受限。",
+      "code": "import threading, time\n\n# CPU 密集：多线程没用（甚至更慢）\ndef cpu_task():\n    total = 0\n    for i in range(10_000_000):\n        total += i\n    return total\n\n# 单线程 vs 双线程耗时几乎相同，因为 GIL 让它们串行\n\n# I/O 密集：多线程有效\ndef io_task():\n    time.sleep(1)         # 等待时释放 GIL\n\nstart = time.time()\nts = [threading.Thread(target=io_task) for _ in range(5)]\nfor t in ts: t.start()\nfor t in ts: t.join()\nprint(f'5 个 sleep(1) 共耗时 {time.time()-start:.1f}s')   # 约 1s，不是 5s",
+      "codeLang": "python",
+      "tips": [
+        "判断该用什么：任务是「等」还是「算」？等 → 线程/协程；算 → 多进程。",
+        "`time.sleep`、网络请求、文件读写都释放 GIL，所以 Web 服务用线程模型仍然能扛并发。"
+      ],
+      "pitfalls": [
+        "以为「多线程 = 并行」在 CPython 里是错的，CPU 密集场景会大失所望。",
+        "GIL 不是 Python 语言规范，是 CPython 实现细节——PyPy、Jython 的行为不同。"
+      ]
+    },
+    {
+      "title": "为什么去掉 GIL 这么难",
+      "body": "GIL 一直被诟病，但移除它极其困难。原因有三层：\n\n**第一，引用计数的线程安全。** CPython 每个对象有个引用计数，`x = y` 要给它加一。多线程同时改就要加锁——给每个对象加锁的开销远大于 GIL，而且死锁风险剧增。\n\n**第二，C 扩展的兼容性。** 大量第三方库（NumPy、lxml）的 C 代码默认「有 GIL 保护」，去掉 GIL 它们全都不安全，等于要重写生态。\n\n**第三，单线程性能回退。** GIL 让解释器省掉大量加锁检查，去掉后单线程会变慢（早期实验测出约 30%~40%）。\n\n现状：Python 3.13 引入了**实验性的 free-threaded 构建**（PEP 703），可以编译出无 GIL 版本，但需要专门的 `python3.13t` 二进制，且生态兼容性还在推进。日常项目里还是默认有 GIL。\n\n实用结论：**现在写代码仍然要假设 GIL 存在**。指望「以后没 GIL 了所以现在随便写多线程」是错的。",
+      "tips": [
+        "关注 `sys._is_gil_enabled()`（3.13+）可以判断当前构建有没有 GIL。",
+        "如果需要真正的多核并行，用 `multiprocessing` 或 `concurrent.futures.ProcessPoolExecutor`。"
+      ],
+      "pitfalls": [
+        "无 GIL 构建下，原来靠 GIL「顺带保护」的非原子操作会暴露竞态——不要依赖 GIL 做同步。",
+        "即使没有 GIL，`x += 1` 也不是原子操作，仍然需要显式锁。"
+      ]
+    },
+    {
+      "title": "线程安全与锁的基本用法",
+      "body": "GIL 不等于线程安全。它保证「同一时刻只有一个线程执行字节码」，但**不保证多条字节码的原子性**。\n\n经典例子：`counter += 1` 其实分三步——读取、加一、写回。线程 A 读到 5，还没写回时线程 B 也读到 5，两者都写 6，最终少加了一次。\n\n要保证正确性必须显式加锁。`threading.Lock` 是最基础的：\n\n**`lock.acquire()` / `lock.release()`** 手动配对，容易忘记释放。\n\n**`with lock:`** 推荐，异常时也能释放。\n\n还有 `RLock`（可重入锁，同一线程能重复获取）、`Semaphore`（限流）、`Event`（线程间信号）。\n\n实践建议：**锁的粒度要小**——只包住真正需要保护的那几行。锁的范围越大，并发度越低，死锁风险越高。加锁顺序要全局一致，否则容易死锁。",
+      "code": "import threading\n\ncounter = 0\nlock = threading.Lock()\n\ndef unsafe():\n    global counter\n    for _ in range(100_000):\n        counter += 1          # 非原子，会丢更新\n\ndef safe():\n    global counter\n    for _ in range(100_000):\n        with lock:            # 推荐：异常也释放\n            counter += 1\n\n# 多线程跑 unsafe 结果通常小于 200000\n# 多线程跑 safe 结果精确等于 200000",
+      "codeLang": "python",
+      "tips": [
+        "用 `with lock:` 而不是手动 acquire/release——少一个漏释放的机会。",
+        "需要「同一线程可重入」时用 `threading.RLock()`，普通 Lock 重入会死锁。"
+      ],
+      "pitfalls": [
+        "在持锁期间做 I/O 或调用外部代码，会长时间阻塞其它线程。",
+        "多个锁的获取顺序不一致会导致死锁，约定一个全局顺序。"
+      ]
+    }
+  ]
+}

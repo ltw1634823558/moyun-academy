@@ -1,0 +1,45 @@
+{
+  "kp_id": "D1.1.4.005",
+  "sections": [
+    {
+      "title": "async/await 的实质：可暂停的函数",
+      "body": "协程函数用 `async def` 定义，调用它**不会执行函数体**，而是返回一个协程对象——这点跟生成器一样。\n\n真正执行要在事件循环里 `await` 它。`await` 的语义是：「如果这个操作需要等，就把控制权交回事件循环，让它去跑别的任务」。\n\n这就是协程高效的原因：**等待期间不占线程**。一个线程能同时「挂着」几万个等待中的协程，而线程模型下每个连接要占一个线程（几万个线程光栈内存就几 GB）。\n\n关键限制：**`await` 只能用在 `async def` 里**，而且 `async` 函数里的代码**不能有阻塞调用**。一旦调用 `time.sleep` 或 `requests.get` 这种同步阻塞函数，整个事件循环就卡住，所有协程都停了。",
+      "code": "import asyncio\n\nasync def fetch(name, delay):\n    print(f'{name} 开始')\n    await asyncio.sleep(delay)      # 非阻塞等待，让出控制权\n    print(f'{name} 完成')\n    return name\n\nasync def main():\n    # 并发执行三个任务\n    results = await asyncio.gather(\n        fetch('A', 2),\n        fetch('B', 1),\n        fetch('C', 3),\n    )\n    print(results)\n\nasyncio.run(main())\n# A开始 B开始 C开始 → B完成(1s) → A完成(2s) → C完成(3s)\n# 总耗时约 3s，不是 6s",
+      "codeLang": "python",
+      "tips": [
+        "`asyncio.gather` 并发跑多个协程；`asyncio.sleep` 是非阻塞的，用它是为了让出控制权。",
+        "同步库里没有 `async` 版本时用 `await asyncio.to_thread(fn)` 包装，避免堵住循环。"
+      ],
+      "pitfalls": [
+        "在协程里直接调 `time.sleep(1)` 会阻塞整个事件循环 1 秒，所有并发任务都被卡住。",
+        "忘了 `await` 而直接调用协程函数，会得到一个协程对象但什么都不执行（且会有警告）。"
+      ]
+    },
+    {
+      "title": "事件循环是怎么调度的",
+      "body": "事件循环（event loop）是一个**单线程的死循环**，维护一个「就绪任务队列」：\n\n1. 从队列取出一个就绪的任务，恢复执行\n2. 该任务跑到 `await` 一个尚未完成的操作时，把它注册到 I/O 多路复用器（epoll/kqueue），交出控制权\n3. 循环继续处理下一个就绪任务\n4. 当某个 I/O 就绪，多路复用器通知循环，那个任务被标为就绪，回到队列\n\n所以协程的「并发」本质是**单线程内协作式切换**：任务必须主动 `await` 才让出。如果一个协程死循环不 await，整个程序就卡住。\n\n这也解释了为什么协程不需要锁：**同一时刻只有一个协程在跑**，不存在线程那种「执行到一半被切走」的情况。但如果有 `await` 跨越了「读-改-写」的中间状态，仍然会有竞态——这种竞态叫「协程间竞态」，比线程竞态更隐蔽。",
+      "tips": [
+        "`asyncio.create_task()` 立即调度一个任务（不等待），`await` 是等待完成。",
+        "排查「程序卡住不动」时先找有没有同步阻塞调用混进了 async 函数。"
+      ],
+      "pitfalls": [
+        "在协程里做 CPU 密集计算会独占事件循环，其它任务全饿死——用 `run_in_executor` 或进程池。",
+        "`await` 之间共享状态被其它协程改了，就是协程竞态，需要 `asyncio.Lock`。"
+      ]
+    },
+    {
+      "title": "什么场景该用 asyncio",
+      "body": "协程不是万能药，选错了反而更复杂。\n\n**该用：** 大量并发连接，每个都在等 I/O。典型是 Web 服务、爬虫、WebSocket 长连接、数据库连接池。这类场景线程模型会耗尽内存，协程能轻松支撑上万并发。\n\n**不该用：**\n\n- **纯 CPU 计算**——协程不提供并行，GIL 还在那里，用进程池。\n- **只有少量并发**（几个任务）——线程池更简单，直白的同步代码更好维护。\n- **依赖大量同步库**——如果核心逻辑离不开 `requests`、`psycopg2` 同步版，强行改 async 会到处 `to_thread`，代码更乱。\n\n判断标准：**并发数是几十还是几万？** 几十用线程，几万用协程。\n\n还有个实际因素：**团队熟悉度**。异步代码的调试和错误处理比同步复杂（栈不连续、异常传播路径长），如果团队不熟，收益可能不抵成本。",
+      "code": "# 该用：高并发 I/O\nasync def handle(reader, writer):\n    data = await reader.read(1000)      # 等待时不占线程\n    writer.write(data)\n    await writer.drain()\n\n# 不该用：CPU 密集 —— 应该用进程池\n# async def bad():\n#     return sum(i*i for i in range(10**8))   # 阻塞整个循环\n\n# 确实需要混合时\nasync def mixed():\n    loop = asyncio.get_running_loop()\n    result = await loop.run_in_executor(None, cpu_heavy)   # 丢到线程池",
+      "codeLang": "python",
+      "tips": [
+        "已有同步代码库想引入 async，从「最外层入口」改成 async，内部仍用同步 + `to_thread`，逐步迁移。",
+        "`asyncio.run(main())` 是入口，不要在已有事件循环里再调它。"
+      ],
+      "pitfalls": [
+        "在 Jupyter 里直接 `asyncio.run()` 会报错，因为已经有运行中的循环（要用 `await main()`）。",
+        "异步代码的异常栈跨越 await 边界时会被截断，加 `logging.exception` 记录完整信息。"
+      ]
+    }
+  ]
+}

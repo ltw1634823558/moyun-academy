@@ -1,0 +1,47 @@
+{
+  "kp_id": "D1.1.4.001",
+  "sections": [
+    {
+      "title": "异常沿调用栈往上找处理者",
+      "body": "抛出一个异常后，Python 会沿着调用栈**一层层往上找** `try/except`。谁先接住就由谁处理，没人接就一直传到最外层，最后打印 traceback 并终止程序。\n\n这个「冒泡」机制决定了几个重要行为：\n\n**函数不需要声明自己会抛什么。** 这一点跟 Java 的 checked exception 完全不同。好处是不用写一堆 `throws`，坏处是「这个函数可能抛什么」只能看文档或源码。\n\n**中间层可以选择不处理，让它继续往上。** 这很常见——低层不知道该给用户看什么提示，让上层决定。\n\n**但中间层如果要做资源清理，必须用 `finally` 或 `with`。** 清理逻辑不能写在 except 里，因为异常可能根本不会在那一层被捕获。\n\ntraceback 里的顺序是**从外到内**：最上面是抛出点，往下是调用链。看 traceback 要先看最底部那几行「谁调用了谁」，再看最上面的「在哪里炸的」。",
+      "code": "def low():\n    raise ValueError('数据有问题')\n\ndef mid():\n    print('mid 进入')\n    low()                       # 不处理，继续往上\n    print('这行不会执行')\n\ndef top():\n    try:\n        mid()\n    except ValueError as e:\n        print(f'top 捕获：{e}')\n\ntop()\n# mid 进入\n# top 捕获：数据有问题\n\n# 没人接的情况\ndef alone():\n    raise RuntimeError('没人处理')\n# alone()  → 打印 traceback 后程序终止",
+      "codeLang": "python",
+      "tips": [
+        "看 traceback 从下往上读：最后一行是异常类型和消息，上面是调用链。",
+        "`raise` 不带参数（在 except 块里）会重新抛出当前异常，保留原始 traceback。"
+      ],
+      "pitfalls": [
+        "在 except 块里直接 `raise NewError()` 会丢失原始异常链，要用 `raise NewError() from e`。",
+        "捕获后不做任何处理（`except: pass`）会让 bug 彻底消失，这是最危险的反模式。"
+      ]
+    },
+    {
+      "title": "异常类型的选择与自定义",
+      "body": "Python 内置的异常够用，但有自己的层级，理解它才知道该捕什么。\n\n顶层是 `BaseException`，下面有四个主要分支：`SystemExit`（`sys.exit`）、`KeyboardInterrupt`（Ctrl+C）、`GeneratorExit`、`Exception`。**业务代码只该继承 `Exception`**——捕 `BaseException` 会把 Ctrl+C 也吃掉。\n\n`Exception` 下面常见的有：`ArithmeticError`（含 `ZeroDivisionError`）、`LookupError`（含 `KeyError`、`IndexError`）、`OSError`（含 `FileNotFoundError`）、`ValueError`、`TypeError`。\n\n捕异常要**从具体到宽泛**排：先捕 `FileNotFoundError`，再兜 `OSError`。顺序写反的话，宽的那个会先抓住，细的永远执行不到。\n\n自定义异常的标准做法：继承 `Exception`，起个能说明问题的名字（`OrderNotFoundError` 比 `MyError` 好得多），可以带额外属性。",
+      "code": "class AppError(Exception):\n    \"\"\"业务异常基类\"\"\"\n\nclass OrderNotFound(AppError):\n    def __init__(self, order_id):\n        super().__init__(f'订单 {order_id} 不存在')\n        self.order_id = order_id      # 带上结构化信息，方便上层处理\n\n# 捕获顺序：从具体到宽泛\ntry:\n    pass\nexcept OrderNotFound as e:\n    print(f'业务异常: {e.order_id}')\nexcept AppError:\n    print('其它业务异常')\nexcept Exception:\n    print('兜底')",
+      "codeLang": "python",
+      "tips": [
+        "自定义异常继承 `Exception`，别继承 `BaseException`。",
+        "异常里存结构化字段（id、code），上层能按类型分别处理，比解析消息字符串可靠。"
+      ],
+      "pitfalls": [
+        "`except (ValueError, TypeError)` 是捕获多种，`except ValueError, TypeError`（Python 2 语法）在 Python 3 是语法错误。",
+        "捕获顺序写反（宽在前）会让具体分支变成死代码，而且不报错——很难发现。"
+      ]
+    },
+    {
+      "title": "异常链与上下文",
+      "body": "Python 会**自动记录异常发生的上下文**。两种关系：\n\n**隐式链（`__context__`）**：在 except 块里抛新异常，会自动把原异常记为上下文。traceback 里显示「During handling of the above exception, another exception occurred」。\n\n**显式链（`__cause__`）**：用 `raise NewError() from e`，traceback 显示「The above exception was the direct cause」。语义更强，表明「这个异常是那个异常导致的」。\n\n还有一种：`raise NewError() from None`，明确切断链，不显示原异常。这适用于「原异常是实现细节，不该暴露给调用者」的场景——比如把底层 `KeyError` 包装成业务异常，不想让调用者看到实现细节。\n\n**实践建议：** 包装异常时用 `raise X from e`，保留原始信息。排查线上问题时，这条链往往是唯一的线索。",
+      "code": "def load_config():\n    try:\n        return {'a': 1}['missing']\n    except KeyError as e:\n        # 不带 from：隐式链，会显示原始 KeyError\n        # raise ValueError('配置缺失')\n\n        # 带 from：显式链，语义明确\n        raise ValueError('配置缺少必需字段') from e\n\ntry:\n    load_config()\nexcept ValueError as e:\n    print(e)\n    print(f'原始异常: {e.__cause__}')    # \"missing\"\n\n# 切断链\n# raise ValueError('友好提示') from None",
+      "codeLang": "python",
+      "tips": [
+        "包装异常一律写 `from e`——否则原始调用栈信息可能丢失，线上无法定位。",
+        "对外 API 需要隐藏内部实现时用 `from None`，但要确认真的不需要原始信息。"
+      ],
+      "pitfalls": [
+        "`raise X from e` 里 e 只在该 except 块内有效，块外引用会 NameError。",
+        "日志里 `logging.exception()` 会自动带 traceback，比手动拼消息可靠。"
+      ]
+    }
+  ]
+}
