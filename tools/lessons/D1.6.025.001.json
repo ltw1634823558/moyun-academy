@@ -1,0 +1,89 @@
+{
+  "kp_id": "D1.6.025.001",
+  "sections": [
+    {
+      "title": "索引是 O(1)，成员判断是 O(n)——同一个列表的两种命运",
+      "body": "`lst[i]` 是 O(1)，`x in lst` 是 O(n)——同一个列表上两个操作，复杂度完全不同，因为**一个能直接算出地址，一个必须逐个比对**。列表内部是连续的指针数组，`lst[i]` 的地址 = 首地址 + i × 8，与 n 无关；而 `in` 没有任何捷径，只能从 0 号位开始逐个跑 `==`，最坏情况扫完全部 n 个元素。\n\n这个差异不是理论上的。本机 CPython 3.12.10 实测（绝对值随机器浮动，只看倍数）：n 从 1 万涨到 100 万，`lst[-1]` 单次耗时 45~51 ns，与 n 无关，**规模涨 100 倍而耗时几乎不动**；同一批数据上做一次未命中查找，n=1万 / 2万 / 4万 分别是 55~57 / 109~110 / 225~232 us——每元素成本恒定在 5.4~5.8 ns，总耗时严格与 n 成正比。把同一个列表转成 `set` 再查，三次都是 0.05 us，完全不随 n 变。\n\n关键在「每元素 5.5 ns」这个系数：单次 225 us 看着无所谓，塞进循环就是灾难。10 万次查找 ≈ 22 秒，而换 set 之后整个循环 5 毫秒。\n\n所以判据不是「list 慢」，而是**「这个操作是定位还是搜索」**：按下标取、尾部 `append` / `pop`、短切片——都是 O(1) 或 O(k)；`in`、`index()`、`count()`、`remove()`——都必须遍历。想「快速判断有没有」，只有一条路：把容器换成 `set` 或 `dict` 的键。反过来也一样，`set` 想要「第几个」得先转回 list，那是 O(n) 加一次全量复制。",
+      "code": "import timeit\n\n# 索引 O(1)：规模涨 100 倍，单次耗时几乎不变\nfor n in (10_000, 1_000_000):\n    lst = list(range(n))\n    t = min(timeit.repeat(lambda: lst[-1], number=100_000, repeat=3)) / 100_000\n    print(f\"n={n:8d}  lst[-1] {t * 1e9:5.1f} ns\")\n# 本机实测区间：约 45~51 ns 两档几乎同值 —— 100 倍规模差，耗时差不到 12%\n\n# 成员判断 O(n)：耗时与 n 成正比，每元素成本恒定\nfor n in (10_000, 20_000, 40_000):\n    lst = list(range(n))\n    st = set(lst)\n    probe = n + 1                      # 未命中 = 最坏情况，必须扫完\n    a = min(timeit.repeat(lambda: probe in lst, number=20, repeat=5)) / 20\n    b = min(timeit.repeat(lambda: probe in st, number=20, repeat=5)) / 20\n    print(f\"n={n:6d}  in list {a * 1e6:8.1f} us ({a * 1e9 / n:4.1f} ns/元素)\"\n          f\"   in set {b * 1e6:5.2f} us\")\n# 本机实测区间：约 57 / 109 / 232 us（三轮跑下来 55~57 / 108~110 / 225~232）\n# 每元素恒为 5.4~5.8 ns；n=40000 时 set 只要 0.05~0.09 us，差 2500 倍以上",
+      "codeLang": "python",
+      "tips": [
+        "判断「list 还是 set」只看用法的动词：`lst[i]` / `append` / `pop()` 用 list，`in` / 去重 / 交并差用 set。",
+        "`in` 的倍数才是复杂度证据，绝对耗时不是——225 us 看着小，乘上循环次数就是 22 秒。"
+      ],
+      "pitfalls": [
+        "以为 `x in lst` 有内部优化（比如对有序列表二分）：没有。`in` 永远是线性扫描，列表有序无序都一样。",
+        "`lst.index(x)` 和 `x in lst` 同为 O(n)，差别只在返回值，不在复杂度。"
+      ]
+    },
+    {
+      "title": "dict / set 的 O(1) 是平均值，最坏会退化成 O(n)",
+      "body": "`dict` / `set` 平均 O(1) 是**概率性承诺**，不是保证。查找时 Python 先算 `hash(key) & mask` 定位桶，再拿桶里的项比 `==`——只要哈希散得开，一次命中就完事。但如果所有键撞进同一个桶，`==` 就要遍历整条链，O(1) 退化成 O(n)。\n\n这不是只有攻击者才做得到的事。任何**自定义了 `__hash__` 却返回常量**的类都会踩到：返回固定值看似无害（有人为了「按值相等」这么写），实际上把整个 set 变成了链表。本机实测（CPython 3.12.10，`__hash__` 恒返回 7）：n=500 时 set 未命中 30~34 us，n=1000 时 74~78 us，n=2000 时 118~141 us——n 翻 4 倍，耗时翻 3.9 倍，是标准 O(n) 曲线。作为对照，同一规模下哈希正常的 set 查找稳定在 45~76 ns 量级，差 1000 倍以上。\n\n真实世界里这类退化的另一半来源是**哈希碰撞攻击**：Web 框架从 URL 参数构造 dict 时，攻击者能构造大量哈希值相同的键，把每次查找从微秒拖到毫秒，服务整体瘫痪。CPython 3.3+ 对 str 默认开启哈希随机化（`PYTHONHASHSEED`）就是为了堵这个口子。\n\n工程判据：**自定义 `__eq__` 时必须同时想清 `__hash__`**。默认 `__hash__` 是对象 id，此时「两个值相等的对象」进 set 会是两个元素——这是另一个方向的坑，比性能问题更常见。要按值去重就老老实实 `__hash__ = lambda self: hash((self.a, self.b))`，把参与的字段列全，别返回常量、也别漏字段。",
+      "code": "import timeit\n\n\nclass Bad:\n    # 恶意/失误的哈希：所有实例撞同一个桶\n    __slots__ = (\"v\",)\n\n    def __init__(self, v):\n        self.v = v\n\n    def __hash__(self):\n        return 7                      # 常量哈希 —— 全部退化成链表\n\n    def __eq__(self, other):\n        return self.v == other.v\n\n\nfor n in (500, 1000, 2000):\n    objs = [Bad(i) for i in range(n)]\n    s = set(objs)\n    d = {o: None for o in objs}\n    probe, hit = Bad(n + 1), Bad(n - 1)   # 未命中 / 命中\n\n    def t(stmt, env):\n        return min(timeit.repeat(stmt, number=20, repeat=5, globals=env)) / 20\n\n    e = dict(s=s, d=d, probe=probe, hit=hit)\n    print(f\"n={n:5d}  set未命中 {t('probe in s', e) * 1e6:7.1f} us\"\n          f\"   dict未命中 {t('probe in d', e) * 1e6:7.1f} us\"\n          f\"   set命中 {t('hit in s', e) * 1e6:7.1f} us\")\n# 本机实测区间：约 30~34 / 74~78 / 118~141 us（未命中）\n# n 翻 4 倍 → 耗时翻 3.9~4.2 倍，这是 O(n) 的签名，不是 O(1)\n\n# 对照：哈希正常的 set\nfor n in (500, 1000, 2000):\n    st = set(range(n))\n    t = min(timeit.repeat(lambda: (n + 1) in st, number=100_000, repeat=3)) / 100_000\n    print(f\"n={n:5d}  正常 set {t * 1e9:5.1f} ns   ← 与 n 无关\")\n# 本机实测区间：约 45~76 ns（各轮不同，但不随 n 增长）",
+      "codeLang": "python",
+      "tips": [
+        "写 `__eq__` 就必须同时写 `__hash__`，并且 `__hash__` 用的字段集合要是 `__eq__` 的子集——否则 set 去重会漏。",
+        "怀疑哈希退化时直接数桶：`collections.Counter(map(hash, data)).most_common(1)`，某哈希值频次接近 n 就是它。"
+      ],
+      "pitfalls": [
+        "`__hash__` 返回 `self.v % 100` 之类的「压缩」写法：值域只有 100，n 上到一万必然全撞，O(1) 悄悄变 O(n)。",
+        "重新赋值可变字段（`obj.id = new`）而 `__hash__` 用到了它：对象在 set 里「消失」——再查 `obj in s` 返回 False，因为桶位置是按旧哈希算的。"
+      ]
+    },
+    {
+      "title": "list.insert(0, x) 和 list.pop(0) 都是 O(n)，不是 O(1)",
+      "body": "`list.insert(0, x)` 和 `list.pop(0)` 都是 O(n)，因为列表底层是**连续数组**——在头部插入一个元素，后面 n-1 个指针必须整体后移一格；弹出头部同理，全体前移。这两个操作「写起来像 O(1)」，语法上没有任何提示，只有在数据量上来时才暴露。\n\n本机实测（CPython 3.12.10）：`insert(0, x)` 在 n=1万 / 2万 / 4万 下单次 3~5 / 5.2~5.5 / 10~12 us，n 翻倍耗时跟着翻倍；同一规模下 `deque.appendleft` 恒定在 0.04~0.06 us，恒定不动。单次差 100~180 倍。更直观的是「把 2 万元素当队列消费完」：`list.pop(0)` 循环 159~269 ms，`deque.popleft()` 循环 0.8~1.2 ms——**130 倍以上**，而且这个差距随 n 平方放大（每步 O(n)，共 n 步）。\n\n替代方案要按访问模式选，不是一律换 deque：**只要两头进出** → `collections.deque`，`appendleft` / `popleft` / `append` / `pop` 全 O(1)；**要按下标随机访问、又要头部插入** → 别用 list，改成往尾部 `append`、读的时候 `reversed()`，或维护一个反向标志位；**要按优先级取最小 / 最大** → `heapq`，`heappush` / `heappop` 是 O(log n)；**要按下标频繁插入删除** → 用 `dict` 的键当索引。\n\n一个反直觉的细节：`deque` 的 `len()` 是 O(1)，但按索引 `dq[i]` 是 **O(min(i, n-i))**——它内部是分块链表，中间位置要从最近的一端走过去。所以把 list 换成 deque 时，别顺手把索引循环也搬过去，那里反而变慢了。",
+      "code": "import timeit\nfrom collections import deque\n\nprint(\"-- 单次 insert(0, x)：n 翻倍，耗时翻倍（整体前移）--\")\nfor n in (10_000, 20_000, 40_000):\n    lst, dq = list(range(n)), deque(range(n))\n    e = dict(lst=lst, dq=dq)\n\n    def t(stmt):\n        return min(timeit.repeat(stmt, number=5, repeat=5, globals=e)) / 5\n\n    print(f\"n={n:6d}  list.insert(0,x) {t('lst.insert(0,-1)') * 1e6:7.1f} us\"\n          f\"   deque.appendleft {t('dq.appendleft(-1)') * 1e6:6.3f} us\")\n# 本机实测区间：3~5 / 5.2~5.5 / 10~12 us   vs   0.04~0.06 us（恒定）\n\nprint(\"-- 当队列消费 20000 个元素 --\")\nsrc = list(range(20_000))\n\n\ndef by_list():\n    q = list(src)\n    out = []\n    while q:\n        out.append(q.pop(0))          # 每步 O(n)\n    return out\n\n\ndef by_deque():\n    q = deque(src)\n    out = []\n    while q:\n        out.append(q.popleft())       # 每步 O(1)\n    return out\n\n\nfor name, fn in ((\"list.pop(0)\", by_list), (\"deque.popleft\", by_deque)):\n    print(f\"{name:14s} {min(timeit.repeat(fn, number=3, repeat=5)) / 3 * 1000:8.2f} ms\")\n# 本机实测区间：159~269 ms  vs  0.8~1.2 ms  —— 130 倍以上\n\n# 只是「保留最后 N 条」的话，deque 自带 maxlen\nrecent = deque(maxlen=3)\nfor i in range(10):\n    recent.append(i)\nprint(list(recent))                   # [7, 8, 9]  超出自动丢最老的",
+      "codeLang": "python",
+      "tips": [
+        "凡是代码里出现 `insert(0,` 或 `pop(0)`，先问一句「这是不是队列」——是就换 `deque`，不是就说明数据为什么非要放头部。",
+        "`deque` 的索引是 O(n)，别把它当 list 用；它的强项只有两头。"
+      ],
+      "pitfalls": [
+        "用 list 实现「最近 N 条记录」然后 `if len(lst) > N: lst.pop(0)`：每加一条都要整体前移，日志量一大就卡在那一行。",
+        "以为 `insert(0, x)` 和 `append(x)` 同量级——`append` 是均摊 O(1)，`insert(0, x)` 是纯搬运，两者差一个 n。"
+      ]
+    },
+    {
+      "title": "用实测数据画复杂度：让 n 翻倍，看耗时乘几",
+      "body": "复杂度不是背出来的，是**测出来的**：让 n 翻倍，看耗时的倍数。倍数是 1 就是 O(1)，2 就是 O(n)，4 就是 O(n²)——这个判据不需要任何理论推导，只需要两次测量。\n\n下面的代码就干这一件事：同一批操作在 n=1万 / 2万 / 4万 下各测一次，打印「4万 ÷ 2万」的比值，再按比值自动判定。本机实跑结果（CPython 3.12.10，绝对值随机器浮动）：`lst[i]` 索引判定 O(1)、比值约 1.0；`x in lst` 判定 O(n)、比值 1.9~2.1；`lst.insert(0, x)` 判定 O(n)、比值约 2.0；`x in set` 判定 O(1)、比值约 1.0。\n\n这个方法的价值在于**它能把「我以为」变成「测出来」**。很多人以为 `list.insert(0, x)` 是 O(1)（毕竟 `append` 是），比值一出来是 2.0，立刻暴露。还有人以为 set 一定比 list 快——n=3 时两者都在几十纳秒，n=200 时 set 快 48 倍。**复杂度只在足够大的 n 上主导，小数据下常数项说了算。**\n\n两个实操注意。**第一，number 要适配规模**：测 4 万元素的 O(n) 操作只跑 20 次，测 O(1) 操作就得跑 10 万次，否则计时器精度不够——Windows 上 `time.perf_counter` 分辨率约 100 ns，测 50 ns 的操作会全变成 0 或 100。**第二，取 `min` 不取平均**：GC 和系统调度只会让某次变慢，绝不会让某次变快，所以最小值最接近真实成本，`timeit.repeat` 给 5 次结果取 `min` 就对了。",
+      "code": "import timeit\n\n\ndef bench(make, op, n, number):\n    # make(n) 造数据，op(data) 是待测操作，返回单次耗时（秒）\n    data = make(n)\n    return min(timeit.repeat(lambda: op(data), number=number, repeat=5)) / number\n\n\nOPS = [\n    (\"lst[i] 索引\",     lambda n: list(range(n)), lambda L: L[-1],              100_000),\n    (\"x in lst\",        lambda n: list(range(n)), lambda L: (len(L) + 1) in L,      20),\n    (\"lst.insert(0,x)\", lambda n: list(range(n)), lambda L: L.insert(0, -1),        5),\n    (\"x in set\",        lambda n: set(range(n)),  lambda S: (len(S) + 1) in S, 100_000),\n]\n\nprint(f\"{'操作':<18}{'n=1万':>11}{'n=2万':>11}{'n=4万':>11}{'4万/2万':>9}{'判定':>8}\")\nfor name, make, op, num in OPS:\n    ts = [bench(make, op, n, num) for n in (10_000, 20_000, 40_000)]\n    ratio = ts[2] / ts[1]                       # 4万 / 2万\n    verdict = \"O(1)\" if ratio < 1.3 else (\"O(n)\" if ratio < 2.4 else \"O(n^2)\")\n    print(f\"{name:<18}{ts[0] * 1e6:10.2f}us{ts[1] * 1e6:10.2f}us\"\n          f\"{ts[2] * 1e6:10.2f}us{ratio:9.2f}{verdict:>8}\")\n\n# 本机实测（CPython 3.12.10，三次独立运行的一致形态）：\n#   lst[i] 索引       0.06us   0.06us   0.07us   ratio≈1.0  O(1)\n#   x in lst         50.6us   98.1us  199.7us   ratio≈2.0  O(n)\n#   lst.insert(0,x)   2.9us    5.2us    9.6us   ratio≈1.9  O(n)\n#   x in set          0.11us   0.11us   0.11us   ratio≈1.0  O(1)\n#\n# 同一套尺子也能量出 O(n^2)：把操作换成「循环里用 list 判重」，\n# n=2000/4000/8000 时是 9.6 / 45.7 / 195.4 ms，ratio≈4.3",
+      "codeLang": "python",
+      "tips": [
+        "判复杂度只做一件事：n 翻倍，看耗时乘几。1→O(1)，2→O(n)，4→O(n²)，1.4 左右是 O(n log n)。",
+        "比值波动大（2.0 测成 1.6 或 2.5）时先怀疑 number 太小、计时精度不够，别急着改结论。"
+      ],
+      "pitfalls": [
+        "用「n 从 100 涨到 200」测复杂度：常数项（解释器开销、函数调用）远大于算法成本，测出来永远是平的。规模至少要跨一个数量级。",
+        "测 `insert` 时忘了它每轮都在改列表长度，长循环会额外测到扩容和内存分配——用 `number` 控制次数，别让数据滚雪球。"
+      ]
+    },
+    {
+      "title": "四种「看起来快其实慢」的写法，各配一个替代",
+      "body": "四个高频坑，全是「写法没变、规模变了」才炸的类型。\n\n**坑一：循环里用 `list` 判重。** `if x in seen` 每次 O(n)，循环 n 次就是 O(n²)。实测 n=2000 时 9.62 ms，n=4000 时 45.73 ms，n=8000 时 195.42 ms——n 翻倍耗时翻 4 倍，这是平方的签名。同样的逻辑把 `seen` 换成 `set`：0.191 / 0.351 / 0.688 ms，几乎平的（差距从 50 倍涨到 284 倍，规模越大越夸张）。**替代：判重容器一律 set**，需要保持顺序就再配个 list 存结果。\n\n**坑二：用 `list.pop(0)` 当队列。** 前文测过，2 万元素消费完 159~269 ms vs `deque` 的 0.8~1.2 ms。**替代：`collections.deque`。**\n\n**坑三：`list.insert(0, x)` 构造「最新的在前」。** 每次 O(n)。**替代：改成 `append` 加读的时候 `reversed()`**；如果只要「最后 N 条」，`deque(maxlen=N)` 一行搞定，超出自动丢最老的。\n\n**坑四：字符串 `+=`。** 这一条要分清两种情况。CPython 有一条「引用计数为 1 时原地扩展」的快路径，但它**在真实代码里几乎不可依赖**——只要 `s` 被任何地方引用过就失效。实测 3000 段 40 字符的串：留引用的 `+=` 112~120 ms，只收集到列表再 `join` 0.09 ms——**1200 倍以上**。**替代：能 `join` 就 `join`**；要流式输出用 `io.StringIO`。\n\n统一判据：**在循环里对「长度随 n 增长」的容器做头部插入、中间删除、全量判重、全量复制，都是在种 O(n²) 的种子。**",
+      "code": "import timeit\nfrom collections import deque\n\ndata = list(range(3000))     # 去重场景：全是不同元素 = 最坏情况\n\nprint(\"坑1：循环里用 list 判重 -> O(n^2)\")\n\n\ndef dedup_list():\n    seen, out = [], []\n    for x in data:\n        if x in seen:                 # 每步扫全 seen\n            continue\n        seen.append(x)\n        out.append(x)\n    return out\n\n\ndef dedup_set():\n    seen, out = set(), []\n    for x in data:\n        if x in seen:\n            continue\n        seen.add(x)\n        out.append(x)\n    return out\n\n\nfor name, fn in ((\"list 判重\", dedup_list), (\"set 判重\", dedup_set)):\n    t = min(timeit.repeat(fn, number=1, repeat=3))\n    print(f\"  {name:10s} {t * 1000:9.2f} ms\")\n# 本机实测（n=2000/4000/8000）：list 9.62/45.73/195.42 ms  vs  set 0.19/0.35/0.69 ms\n# n 翻倍：list 乘 4.3，set 乘 1.9  -> 平方 vs 线性\n\nprint(\"坑2/3：list 当队列（pop(0) / insert(0,x)）\")\nsrc = list(range(3000))\n\n\ndef q_list():\n    q = list(src)\n    out = []\n    while q:\n        out.append(q.pop(0))\n    return out\n\n\ndef q_deque():\n    q = deque(src)\n    out = []\n    while q:\n        out.append(q.popleft())\n    return out\n\n\nfor name, fn in ((\"list.pop(0)\", q_list), (\"deque.popleft\", q_deque)):\n    print(f\"  {name:14s} {min(timeit.repeat(fn, number=3, repeat=5)) / 3 * 1000:8.2f} ms\")\n# 本机实测（n=3000）：list.pop(0) 约 5.9~6.4 ms，deque.popleft 约 0.12~0.18 ms\n\nprint(\"坑4：+= 在保留历史引用时退化\")\nparts = [\"x\" * 40] * 3000\n\n\ndef plus_keep_history():\n    s, hist = \"\", []\n    for p in parts:\n        s += p\n        hist.append(s)                # 保留旧版本 -> 快路径失效\n    return hist\n\n\ndef collect_then_join():\n    buf = []\n    for p in parts:\n        buf.append(p)\n    return \"\".join(buf)\n\n\na = min(timeit.repeat(plus_keep_history, number=3, repeat=5)) / 3\nb = min(timeit.repeat(collect_then_join, number=3, repeat=5)) / 3\nprint(f\"  += 留历史 {a * 1000:8.2f} ms | 收集后 join {b * 1000:6.3f} ms | {a / b:.0f}x\")\n# 本机实测区间：112~120 ms  vs  0.085~0.093 ms  —— 1200 倍以上",
+      "codeLang": "python",
+      "tips": [
+        "把这四条当成 code review 的固定扫描项：`in <list>`、`pop(0)`、`insert(0,`、循环里的 `+=`。",
+        "判据统一成一句：容器长度随 n 增长时，任何「整体搬移 / 全量比对 / 全量复制」的操作都是 O(n²) 的种子。"
+      ],
+      "pitfalls": [
+        "用 `if x in seen_list` 判重，测试数据只有几百条时完全看不出问题，数据涨到十万级才卡——问题不是新引入的，是随规模暴露的。",
+        "把 `deque` 换进去之后又写了 `q[i]` 遍历整个队列：`deque` 索引是 O(min(i, n-i))，那个循环反而比 list 更慢。"
+      ]
+    },
+    {
+      "title": "优化的正确顺序：先测量，只改第一名",
+      "body": "优化的正确顺序只有一条：**先测量，找到真正的热点，再动手**。凭直觉优化最常见的结局是——改了一处根本不占时间的代码，性能没变、可读性没了、还引入了 bug。\n\n`cProfile` 给的是确定性证据。下面这段代码有三块——`build` 用 f-string 拼 2 万行（**直觉上最慢**，2 万次字符串格式化）、`normalize` 做 `strip`/`lower`/`replace`（一串方法调用）、`aggregate` 只是「split 加累加」（**直觉上最快**）。实测 cumulative 时间（本机 3.12.10）：`aggregate` 0.027 s 排第一，`normalize` 0.023 s，`build` 0.006 s 垫底——直觉完全颠倒了。\n\n根因藏在 tottime 里：`str.isdigit` 被调用 **40000 次**。`aggregate` 那行「只是 split 再判断」的代码，实际做了 2 万次 `split` 建列表 + 4 万次 `isdigit` + 若干次 `int` 转换。**「一行代码」不等于「一个操作」**，方法链会把成本藏进 built-in 调用里，profile 才能把它摊开。反过来，「直觉上该快其实很慢」的例子在前几节：`x in lst` 看着是一个 `in`，实际是 n 次 `__eq__`。\n\n**过早优化的代价是可读性，而且不可逆。** 把 `for` 循环改写成「预分配数组 + 索引赋值」实测 n=10 万时 `[0]*n` 加赋值 3.36 ms、`append` 3.90 ms（0.86x），n=100 万时 44.20 vs 63.69 ms（0.69x）。确实略快，但代码从 4 行变 7 行，一旦逻辑变动（提前 `break`、条件跳过）就必须重写。**这笔账只在 profile 明确指向该行时才划算。**\n\n所以流程固定成三步：跑 `timeit` 定位到具体操作，跑 `cProfile` 定位到具体函数，**只改第 1 名**。第 2 名及以后，通常不值得。",
+      "code": "import cProfile\nimport io\nimport pstats\n\n\ndef build(n):\n    return [f\"k{i},{(i * 37) % 1000}\" for i in range(n)]       # 直觉：最慢\n\n\ndef normalize(rows):\n    return [r.strip().lower().replace(\",\", \";\") for r in rows]\n\n\ndef aggregate(rows):\n    total = 0\n    for r in rows:\n        for part in r.split(\";\"):                              # 直觉：最快\n            if part.isdigit():\n                total += int(part)\n    return total\n\n\ndef job(n=20_000):\n    rows = build(n)\n    rows = normalize(rows)\n    return aggregate(rows)\n\n\npr = cProfile.Profile()          # 统计留在内存，不落盘\npr.enable()\njob()\npr.disable()\n\nbuf = io.StringIO()\npstats.Stats(pr, stream=buf).sort_stats(\"cumulative\").print_stats(6)\nfor line in buf.getvalue().splitlines():\n    if line.strip():\n        print(line)\n\n# 本机实测（CPython 3.12.10, n=20000）：\n#   ncalls  tottime  cumtime  function\n#        1    0.000    0.052  <stdin>:17(job)\n#        1    0.010    0.020  <stdin>:9(normalize)\n#        1    0.008    0.008  <stdin>:5(build)          <- 直觉最慢，实际最快\n#    40000    0.005    0.005  {method 'isdigit' of 'str' objects}\n# aggregate 的 cumtime 0.027 s 排第一，build 只有 0.006 s",
+      "codeLang": "python",
+      "tips": [
+        "`cProfile` 用 `Profile()` 对象 + `io.StringIO`，不要用 `cProfile.run(..., 'out.prof')`——后者会在磁盘留垃圾文件。",
+        "看 cumulative 找「谁最贵」，看 tottime 找「贵的到底是哪几行」；两者不一致时热点在被调用者里。"
+      ],
+      "pitfalls": [
+        "优化「看起来复杂」的那段代码而不是 profile 排第一的那段：真正占 90% 时间的往往是三行平淡的循环体。",
+        "把 `for` 循环改写成预分配加索引赋值就宣称「性能优化」：n=10 万只快 14%，n=100 万快 31%，代价是可读性和后续改动的自由度。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,75 @@
+{
+  "kp_id": "D1.6.006.001",
+  "sections": [
+    {
+      "title": "元素必须可哈希：`{[1, 2]}` 为什么当场就炸",
+      "body": "集合靠哈希值定位桶：插入时算一次哈希并记下来，之后用同一个哈希去找。这就逼出一个前提——元素在整个生命周期里的哈希不能变。`list`、`dict`、`set` 都是可变容器，CPython 干脆把它们的 `__hash__` 置成 None，于是 `{[1, 2]}` 抛 `TypeError: unhashable type: 'list'`，`{{\"a\": 1}}` 抛 `unhashable type: 'dict'`。好消息是报错位置就在**构造那一行**（集合字面量求值时），比元组含 list 要等到 `hash()` 才炸好查得多。\n\n真要把一组复合数据塞进集合，得先降维成不可变形状：`{tuple(row) for row in rows}`——list 转元组后外层不可变，只要内层也全是标量就能哈希。\n\n「用集合去重」其实挂着**两个**前提，第二个最容易被忘掉：元素可哈希；且去重后允许丢失顺序。`len(set(names))` 从 4 变 3 没问题，但迭代出来的顺序由哈希决定，与输入顺序无关，也不是某种固定顺序——str 哈希带进程级随机化，换个进程就换一个顺序。要保序就得付一次额外代价：`list(dict.fromkeys(names))` 借字典「插入顺序即迭代顺序」的性质，去重且保序；只想要字典序就用 `sorted(set(names))`。选哪个取决于下游是不是按下标取、按原顺序渲染——这一步判断漏掉，代码在两个环境表现不同。",
+      "code": "try:\n    {[1, 2]}\nexcept TypeError as e:\n    print(e)                            # unhashable type: 'list'\n\ntry:\n    {{\"a\": 1}}\nexcept TypeError as e:\n    print(e)                            # unhashable type: 'dict'\n\nnames = [\"bob\", \"alice\", \"bob\", \"carol\"]\nprint(len(names), len(set(names)))      # 4 3 —— 数量对了\nprint(set(names))                       # 顺序由哈希决定，与输入顺序无关\nprint(list(dict.fromkeys(names)))       # ['bob', 'alice', 'carol'] —— 保序去重\nprint(sorted(set(names)))               # ['alice', 'bob', 'carol']\n\nrows = [[1, \"a\"], [1, \"a\"], [2, \"b\"]]\nprint(len({tuple(r) for r in rows}))    # 2 —— 逐层转成不可变再入集合",
+      "codeLang": "python",
+      "tips": [
+        "集合里放复合值，先问「每一层都能哈希吗」，再问「顺序还要不要」——两个问题都答完再动手。",
+        "去重且要保序时用 `dict.fromkeys`，它比 `sorted(set(...))` 少一次排序，也保住了原顺序。"
+      ],
+      "pitfalls": [
+        "`list(set(lst))` 之后按下标取「第一条」或按顺序输出，结果每跑一次都可能不同。",
+        "把从数据库取的 list 行直接塞进集合去重，抛 `unhashable type: 'list'`——得先 `tuple(row)`。"
+      ]
+    },
+    {
+      "title": "运算符只认 set，方法认任意可迭代：差别传 list 时才暴露",
+      "body": "`&` `|` `-` `^` 四个运算符走的是 `set.__and__` 这类协议方法，它们只处理集合类型，遇到 list 直接返回 NotImplemented，Python 于是抛 `TypeError: unsupported operand type(s) for &: 'set' and 'list'`。所以 `{1, 2, 3} & [2, 3, 4]` 必炸，必须先 `set([2, 3, 4])` 才能用。\n\n四个方法宽松得多：`intersection()` / `union()` / `difference()` / `symmetric_difference()` 的每个参数只要可迭代就接受，内部遍历一遍、按元素哈希比对，于是 `s.intersection([2, 3, 4])` 正常返回 `{2, 3}`。方法还支持多参数，`s.intersection(a, b)` 等价于 `s & a & b`，而运算符得串成一长串括号。\n\n宽松也带来一种更危险的静默错：`s.intersection(\"12\")` 不报错，它把字符串拆成 `'1'`、`'2'` 去和整数比，类型不同全都不相等，结果是空集合 `set()`。相比 TypeError，空结果会被下游当成「确实没有交集」继续跑下去，bug 藏得更深。同理 `s.intersection([3, 3, 3])` 返回 `{3}`——方法内部会去重，这不是「返回 3 个」，重复元素对集合运算没有意义。\n\n判据很干脆：两侧本来就是集合语义、元素都可哈希时用运算符，短且一眼看出方向；只要有一边来自外部（list、tuple、生成器、数据库查询结果、函数参数），一律用方法，省掉一次 `set(...)` 转换和一份临时内存——大数据量时这份临时集合的分配就是实打实的开销。",
+      "code": "s = {1, 2, 3}\n\nprint(s & {2, 3, 4})                        # {2, 3}\nprint(s.intersection([2, 3, 4]))            # {2, 3} —— 方法吃 list\ntry:\n    s & [2, 3, 4]\nexcept TypeError as e:\n    print(e)                                # unsupported operand type(s) for &: 'set' and 'list'\n\nprint(s.union([4]))                         # {1, 2, 3, 4}\nprint(s.difference([1]))                    # {2, 3}\nprint(s.symmetric_difference([3, 4]))       # {1, 2, 4}\nprint(s.intersection({2, 3}, {3}))          # {3} —— 方法可传多个参数\nprint(s.intersection([3, 3, 3]))            # {3} —— 重复元素被吃掉\nprint(s.intersection(\"12\"))                 # set() —— 不报错，但类型不同全不等",
+      "codeLang": "python",
+      "tips": [
+        "写 `s & other` 前先扫一眼 `other` 的构造来源：来自函数参数或外部输入就改成 `s.intersection(other)`。",
+        "交集结果意外为空时先查两边的元素类型是否一致——`1` 和 `'1'` 在集合里是两个元素。"
+      ],
+      "pitfalls": [
+        "`s | [4]`、`s - [1]` 一律 TypeError，报错信息里写着 operand type(s)，看到它就换方法。",
+        "以为 `intersection` 会按 list 里重复的次数返回多个，实际集合元素本来就唯一。"
+      ]
+    },
+    {
+      "title": "`|=` 就地改，`|` 建新集合：差别在还有别的名字指向它时才发作",
+      "body": "`a |= {3}` 和 `a = a | {3}` 打印出来一模一样，对象身份却完全不同。前者调用 `set.__ior__`，**把元素插进 a 这个对象本身**，返回的仍是同一个 `id`，代价是 O(新增元素数)；后者造一份新集合再重新绑定名字，代价是 O(两边元素之和)。\n\n这个差别只在「还有别的名字或容器指向同一个对象」时才暴露：`a = {1, 2}; b = a; a |= {3}` 之后 `b` 也变成 `{1, 2, 3}`（`a is b` 仍为 True）；换成 `a = a | {3}`，`b` 保持 `{1, 2}`。所以批量合并的场景该用原地版——循环里合并 N 次，原地版是 O(N·新增)，非原地版每次都复制整份，累计白烧一堆内存和 GC 压力。反之，函数收到集合参数时该用非原地版，否则调用方的集合被悄悄改掉，这是共享可变状态最典型的漏。\n\n两组方法的对应关系要背下来：`|=` 对应 `update`、`&=` 对应 `intersection_update`、`-=` 对应 `difference_update`、`^=` 对应 `symmetric_difference_update`。注意它们在「接受什么」和「返回什么」上是两套：运算符要求右边也是集合（`s |= [3, 4]` 抛 TypeError），方法吃任意可迭代（`s.update([3, 4])` 正常）；**方法全部返回 None**，所以 `s = s.update({3})` 会把 s 变成 None，下一行调 `s.add` 就报 `'NoneType' object has no attribute 'add'`。",
+      "code": "a = {1, 2}\nb = a\na |= {3}\nprint(a, b, a is b)                  # {1, 2, 3} {1, 2, 3} True —— 所有引用一起变\n\na = {1, 2}\nb = a\na = a | {3}\nprint(a, b, a is b)                  # {1, 2, 3} {1, 2} False —— 只有当前名字换指向\n\ns = {1, 2}\ntry:\n    s |= [3, 4]\nexcept TypeError as e:\n    print(e)                         # unsupported operand type(s) for |=: 'set' and 'list'\nprint(s.update([3, 4]), s)           # None {1, 2, 3, 4} —— 方法吃 list，但返回 None\n\ns = {1, 2, 3}\nprint(s.intersection_update([2, 3]), s)          # None {2, 3}\nprint(s.difference_update([2]), s)               # None {3}\nprint(s.symmetric_difference_update([3, 4]), s)  # None {4}\nprint(s.add(9), s)                               # None {9, 4}",
+      "codeLang": "python",
+      "tips": [
+        "函数内要改集合，先 `tags = set(tags)` 或直接 `tags = tags | extra`，别对入参 `|=`。",
+        "想既原地又接受 list：写 `s.update(iterable)`，别写 `s |= iterable`。"
+      ],
+      "pitfalls": [
+        "把集合当模块级常量或类属性，某处 `|=` 之后全局都被改，第二次调用起越积越多——这是「可变默认参数」的集合版。",
+        "`s = s.update(x)` 拿到 None，后续报 `'NoneType' object has no attribute ...`，错误位置离真凶很远。"
+      ]
+    },
+    {
+      "title": "frozenset 的两个用处，与集合 O(1) 的实际收益",
+      "body": "`frozenset` 和 `set` 的区别只有一条：不可变，因此可哈希。可哈希换来 set 做不到的两件事——当 dict 的键，当另一个 set/dict 的元素。典型场景是把一组标签当缓存键：`cache[frozenset({\"math\", \"cs\"})] = handler`，之后用任意等值 frozenset 都能查到，不用管标签顺序；`{frozenset({1, 2}), frozenset({2, 1})}` 只留一个元素，因为两者相等且哈希相同。代价是不可变：`fs.add(3)` 抛 `AttributeError: 'frozenset' object has no attribute 'add'`，要加元素只能 `fs | {3}` 造新的——这也正是它安全的原因，写进 dict 之后没人能改掉它的哈希。\n\n另一件事同源、但收益更大：集合的 `in` 是 O(1)，list 的 `in` 是 O(n)。set 用哈希定位桶，元素总数几乎不影响单次查找；list 从头往后扫，命中位置越靠后越慢。实测 10 万元素的容器里查 1 万次：list 约 0.47 秒，set 约 0.0005 秒，差约三个数量级。这就是「用集合去重/查重」的性能根据，也是它比去重更常见的主战场：`seen = set()` 配合 `if x in seen: continue`，把双循环的 O(n²) 直接掉成 O(n)。反过来说，只存两三个元素、只查一次时，建 set 的那次哈希开销反而比 list 线性扫更贵——判断依据是「查找次数乘容器规模」，不是「set 一定更快」。",
+      "code": "import time\n\nfs = frozenset({1, 2})\nprint(fs | {3})                                          # frozenset({1, 2, 3})\nprint({frozenset({1, 2}), frozenset({2, 1})})            # {frozenset({1, 2})} —— 按值去重\nprint({frozenset({1, 2}): \"ok\"}[frozenset({2, 1})])      # ok —— 等值即可查到\nprint(hash(fs) is not None)                              # True\ntry:\n    fs.add(3)\nexcept AttributeError as e:\n    print(e)                                             # 'frozenset' object has no attribute 'add'\n\ndata = list(range(100_000))\nbig_set = set(data)\nprobes = range(0, 20_000, 2)        # 查 1 万次\n\nt0 = time.perf_counter()\nhit_list = sum(1 for x in probes if x in data)\nt1 = time.perf_counter()\nhit_set = sum(1 for x in probes if x in big_set)\nt2 = time.perf_counter()\n\nprint(hit_list, hit_set)            # 10000 10000 —— 结果一致\nprint(t1 - t0 > t2 - t1)            # True —— list 慢得多\nprint(f\"list {t1 - t0:.3f}s / set {t2 - t1:.6f}s\")   # list 约 0.47s / set 约 0.0005s",
+      "codeLang": "python",
+      "tips": [
+        "凡是「一组无序标签」要当键或放进集合，一律用 `frozenset(...)`，别手写成拼接字符串——字段含分隔符时会撞键。",
+        "判断该不该换 set，先估查找次数：单次查找用 list 更划算，循环内部的重复查找才值得建 set。"
+      ],
+      "pitfalls": [
+        "把 frozenset 当可变集合用，`fs.add` / `fs.remove` 全部 AttributeError，正确做法是 `fs = fs | {x}` 重新绑定。",
+        "在循环里对同一个 list 反复 `in`，容器大了直接变性能瓶颈，误以为是 IO 慢。"
+      ]
+    },
+    {
+      "title": "三个真实事故：去重顺序、运算符类型、共享可变集合",
+      "body": "三个坑的共同形态都是「集合语义与代码直觉不一致」，每个都有固定解法，认得形状就能当场改。\n\n**去重后顺序全乱**。`names = list(set(names))` 在场次统计里看数量没问题，一旦下游按下标取最新一条或按顺序渲染，结果每次都不同——`set` 的迭代顺序由哈希决定，str 哈希又带进程级随机化。保序改 `list(dict.fromkeys(names))`；只想要字典序就 `sorted(set(names))`，把这层意图写进代码。\n\n**`s & [1, 2, 3]` 抛 TypeError**。运算符只接受集合，报错信息是 `unsupported operand type(s) for &: 'set' and 'list'`。换成同名方法即可：`&` 换 `intersection`、`|` 换 `union`、`-` 换 `difference`、`^` 换 `symmetric_difference`。这也是「一边数据来自外部就用方法」这条判据的由来。\n\n**`|=` 把别人的集合改了**。模块级 `DEFAULT_TAGS = {\"py\"}` 被函数里 `tags |= extra` 之后，所有共享这个对象的调用方都看到变化，而且第二次调用起越积越多——它和「默认参数用可变对象」是同一个病。要局部改就先复制：`tags = tags | extra`，或 `tags = set(tags)` 之后再 `|=`。三条改法的共同点都是**让「产生新对象」这件事在代码里显式可见**，别让原地修改藏在运算符里。",
+      "code": "names = [\"bob\", \"alice\", \"bob\", \"carol\"]\nprint(list(dict.fromkeys(names)))    # ['bob', 'alice', 'carol'] —— 保序去重\n\ns = {1, 2, 3}\nprint(s.intersection([1, 2]))        # {1, 2} —— 方法吃 list，运算符不吃\n\n\ndef add_tags_shared(tags, extra):\n    tags |= extra                    # 原地改：调用方的集合也被改了\n    return tags\n\n\nbase = {\"py\"}\nprint(add_tags_shared(base, {\"math\"}), base)      # {'py', 'math'} {'py', 'math'}\n\n\ndef add_tags_copy(tags, extra):\n    return tags | extra              # 造新集合，入参不动\n\n\nbase = {\"py\"}\nprint(add_tags_copy(base, {\"math\"}), base)        # {'py', 'math'} {'py'}\n\nDEFAULT_TAGS = {\"py\"}\nDEFAULT_TAGS |= {\"math\"}\nprint(DEFAULT_TAGS)                  # {'py', 'math'} —— 所有引用共享这个变化",
+      "codeLang": "python",
+      "tips": [
+        "凡是看到 `list(set(x))`，先确认下游是否依赖顺序；依赖就换 `dict.fromkeys`。",
+        "把「该不该原地改」当接口契约写进函数名：`merge_into` 用 `|=`，`merged` 用 `|`。"
+      ],
+      "pitfalls": [
+        "用 `len(set(x))` 判断有没有重复之后，再把 `set(x)` 当结果输出，顺序与业务预期不符。",
+        "跨模块共享一个 set 做缓存或索引，某处 `|=` / `update` 之后别处的判断逻辑全部失准。"
+      ]
+    }
+  ]
+}
