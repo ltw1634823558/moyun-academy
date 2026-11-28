@@ -91,6 +91,49 @@ class StudyViewModel @Inject constructor(
 
     private var cardStartAt: Long = System.currentTimeMillis()
 
+    /**
+     * 当前会话的意图指纹（策略 + 范围 + 题量 + 练习标记）。
+     *
+     * 用于回答「这条持久化会话还是用户此刻要的那一场吗」。没有它时，
+     * 退出日常复习后再点「卡组/专项练习」，[restore] 会把旧快照顶上来——
+     * 用户点的是新入口，拿到的却是上一场没打完的题（真机走查坐实：
+     * 讲解页开了鸭子类型 6 题局未做完，进卡组点「开始」出的仍是鸭子类型）。
+     */
+    private var modeKey: String = ""
+
+    private fun fingerprintOf(params: StartSessionUseCase.Params): String = buildString {
+        append(params.strategy.name)
+        append('|').append(if (params.practice) 1 else 0)
+        append('|').append(params.limit)
+        append('|').append(params.domainFilter?.name ?: "-")
+        append('|').append(params.deckKpIds.sorted().joinToString(","))
+        append('|').append(params.deckCardIds.sorted().joinToString(","))
+    }
+
+    /**
+     * 供界面侧计算「当前页面的意图指纹」，与 [start] 里保存的算法必须逐字节一致。
+     *
+     * 两侧各算一遍而不是把串从 UI 传进来：UI 只知道自己的 params，
+     * ViewModel 只在开局时才算得出完整 [StartSessionUseCase.Params]。
+     */
+    fun modeKeyOf(
+        practice: Boolean,
+        strategy: StartSessionUseCase.PickStrategy,
+        deckKpIds: List<String> = emptyList(),
+        deckCardIds: List<String> = emptyList(),
+        limit: Int = 5,
+        domainFilter: com.moyun.academy.core.model.Domain? = null
+    ): String = fingerprintOf(
+        StartSessionUseCase.Params(
+            limit = limit,
+            strategy = strategy,
+            deckKpIds = deckKpIds,
+            deckCardIds = deckCardIds,
+            practice = practice,
+            domainFilter = domainFilter
+        )
+    )
+
     /** 启动一次日常复习（SRS 到期优先 + 补练）。 */
     fun startDaily(limit: Int = 5) = start(StartSessionUseCase.Params(limit = limit))
 
@@ -155,10 +198,11 @@ class StudyViewModel @Inject constructor(
     private fun start(params: StartSessionUseCase.Params) {
         viewModelScope.launch {
             _ui.value = StudyUiState(loading = true)
+            modeKey = fingerprintOf(params)
             startSession(params)
                 .onSuccess { session ->
                     cardStartAt = System.currentTimeMillis()
-                    sessionStore.save(session)
+                    sessionStore.save(session, modeKey)
                     _ui.value = StudyUiState(loading = false, session = session)
                 }
                 .onFailure { e ->
@@ -176,9 +220,16 @@ class StudyViewModel @Inject constructor(
      * 用户点多少次都没反应（真机上就是这个表现）。
      * 历史答案在 session.logs 里，缺的解析文本用当前卡的 explanation 补。
      */
-    fun restore(): Boolean {
+    fun restore(expectedModeKey: String = ""): Boolean {
         val restored = sessionStore.load() ?: return false
+        // 意图不符 → 丢弃旧快照，让调用方按用户此刻的意图重新开局。
+        // 旧快照（空 modeKey）只在调用方也没指定意图时才会被接受，保持向后兼容。
+        if (restored.modeKey != expectedModeKey) {
+            sessionStore.clear()
+            return false
+        }
         cardStartAt = System.currentTimeMillis()
+        modeKey = restored.modeKey
         val state = restored.state
         _ui.value = StudyUiState(
             loading = false,
@@ -215,7 +266,7 @@ class StudyViewModel @Inject constructor(
 
         val costMs = System.currentTimeMillis() - cardStartAt
         val next = submitAnswer(state, SubmitAnswerUseCase.Answer(card.cardId, correct, costMs))
-        sessionStore.save(next)
+        sessionStore.save(next, modeKey)
         _ui.value = _ui.value.copy(
             session = next,
             feedback = AnswerFeedback(
@@ -232,7 +283,7 @@ class StudyViewModel @Inject constructor(
     fun advance() {
         val state = _ui.value.session ?: return
         val next = submitAnswer(state)
-        sessionStore.save(next)
+        sessionStore.save(next, modeKey)
         _ui.value = _ui.value.copy(session = next, feedback = null, codeOutput = emptyList())
         if (next.isFinished) settle()
     }

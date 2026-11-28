@@ -151,9 +151,22 @@ class ContentSupplementTest {
         assertThat(card.kpId).isEqualTo("D2.1.1.001")
         // sourceRef 从目标 KP 行回填（补卡包不重复声明 KP 元数据）
         assertThat(card.sourceRef).isEqualTo("https://example.org/kp")
-        // 新卡 SRS 起始即到期
+        // 新卡 SRS 起始可学，但到期时间摊在未来 7 天内（不再恒为 0）
+        //
+        // 旧断言是 `dueDate == 0L`（「起始即到期」）。那会让首装时全库 5000+ 张卡
+        // 同一瞬间到期，首页显示「有 5517 张卡到期」，真机上「开始复习」失去意义。
+        // 现在按 cardId 稳定哈希摊到 [今天, 今天+7)，语义仍是「未学过、可学」：
+        // repetitions/interval/ease/lapses 一律保持初始值。
         assertThat(dao.capturedSupplementStates).hasSize(1)
-        assertThat(dao.capturedSupplementStates.first().dueDate).isEqualTo(0L)
+        val state = dao.capturedSupplementStates.first()
+        val now = System.currentTimeMillis()
+        val dayMs = 24L * 60 * 60 * 1000
+        val todayStart = now - (now % dayMs)
+        assertThat(state.repetitions).isEqualTo(0)
+        assertThat(state.intervalDays).isEqualTo(0)
+        assertThat(state.lapses).isEqualTo(0)
+        assertThat(state.dueDate).isAtLeast(todayStart)
+        assertThat(state.dueDate).isLessThan(todayStart + 7 * dayMs)
         // 包记录 cardCount 含补卡
         assertThat(dao.capturedRecord!!.cardCount).isEqualTo(1)
     }

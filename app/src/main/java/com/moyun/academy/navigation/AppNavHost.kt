@@ -191,7 +191,13 @@ fun AppNavHost() {
                     }
                 )
             }
-            composable(Routes.STATS) { StatsScreen() }
+            composable(Routes.STATS) {
+                StatsScreen(
+                    // 诊断卡「按此建议专练」直达练习页。此前这里用空参调用，
+                    // onOpenPractice 取默认空 lambda，按钮点了没有任何反应（真机走查坐实）。
+                    onOpenPractice = { navController.navigate(Routes.PRACTICE) }
+                )
+            }
             composable(Routes.SETTINGS) { SettingsScreen() }
 
             composable(Routes.STUDY) {

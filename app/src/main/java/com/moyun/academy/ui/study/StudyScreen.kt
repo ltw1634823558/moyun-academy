@@ -54,7 +54,10 @@ fun StudyScreen(
     // 参数变化（如从练习页带不同策略进来）时也要重新开局，故把它们放进 key。
     LaunchedEffect(practice, strategy, deckKpIds, deckCardIds, limit, domainFilter) {
         if (vm.ui.value.session != null || vm.ui.value.error != null) return@LaunchedEffect
-        val restored = vm.restore()
+        // 恢复只在「同一意图」下进行：与本页 params 算出的指纹比对，
+        // 不符就丢弃旧快照、按新意图开局（否则卡组/练习会被上一场残留顶掉）。
+        val expected = vm.modeKeyOf(practice, strategy, deckKpIds, deckCardIds, limit, domainFilter)
+        val restored = vm.restore(expected)
         if (!restored) vm.startFor(practice, strategy, deckKpIds, deckCardIds, limit, domainFilter)
     }
 

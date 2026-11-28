@@ -196,7 +196,9 @@ fun DeckListScreen(
 @HiltViewModel
 class DeckEditorViewModel @Inject constructor(
     private val deckUseCase: DeckUseCase,
-    private val learningDao: LearningDao
+    private val learningDao: LearningDao,
+    /** 保存/删除后广播刷新：列表页靠它 reload，否则返回后仍显示「还没有卡组」。 */
+    private val refresh: DataRefreshSignal
 ) : ViewModel() {
 
     private val _ui = MutableStateFlow(DeckEditorUiState())
@@ -277,7 +279,12 @@ class DeckEditorViewModel @Inject constructor(
                 } else {
                     deckUseCase.save(s.deckId, s.name, s.selected.toList(), s.selectedCards.toList())
                 }
-            }.onSuccess { onDone() }
+            }.onSuccess {
+                // 先广播再看返回：列表页的 load() 是异步的，信号发晚就可能被 onDone 的
+                // 页面切换压在后面，用户回到列表时看到的还是旧快照（真机表现）。
+                refresh.notifyChanged()
+                onDone()
+            }
                 .onFailure { e -> _ui.value = s.copy(message = e.message ?: "保存失败") }
         }
     }

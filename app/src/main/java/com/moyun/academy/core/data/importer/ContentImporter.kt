@@ -67,14 +67,14 @@ class ContentImporter(private val dao: LearningDao) {
         }
         val cardEntities = pkg.cards.map { c -> toCardEntity(c, c.sourceRef, now) }
         // 新卡 SRS 起始即到期（dueDate=0），首日即可复习。
-        val srsEntities = pkg.cards.map { c -> newSrs(c.cardId) }
+        val srsEntities = pkg.cards.map { c -> newSrs(c.cardId, spreadIndexOf(c.cardId), now) }
         // 补卡：不碰 KP 行（掌握度/等级/里程碑标记都在那上面），只插卡 + SRS；
         // sourceRef 从目标 KP 行回填（补卡包不重复声明 KP 元数据）。
         val supplementEntities = pkg.supplementCards.map { c ->
             val src = if (c.sourceRef.isNotBlank()) c.sourceRef else dao.kp(c.kpId)?.sourceRef.orEmpty()
             toCardEntity(c, src, now)
         }
-        val supplementStates = pkg.supplementCards.map { c -> newSrs(c.cardId) }
+        val supplementStates = pkg.supplementCards.map { c -> newSrs(c.cardId, spreadIndexOf(c.cardId), now) }
         val record = ContentPackageEntity(
             packageId = pkg.packageId, schemaVersion = pkg.schemaVersion,
             importedAt = now,
@@ -88,10 +88,49 @@ class ContentImporter(private val dao: LearningDao) {
         return ImportResult.Success(pkg.kps.size, pkg.cards.size + pkg.supplementCards.size)
     }
 
-    private fun newSrs(cardId: String) = SrsStateEntity(
-        cardId = cardId, ease = 2.5f, intervalDays = 0,
-        repetitions = 0, dueDate = 0L, lapses = 0
-    )
+    /**
+     * 新卡的初始 SRS 状态。
+     *
+     * `dueDate` 不能恒为 0：那会让首装时全库（5517 张）**同一瞬间到期**，
+     * 首页直接显示「有 5517 张卡到期」，用户的「开始复习」失去意义（真机坐实）。
+     *
+     * 改为按导入顺序把首次到期摊到未来 [FIRST_SEEN_SPREAD_DAYS] 天：每天都能学到新卡，
+     * 又不会一次性压上全部题库。`dueDate` 只影响「什么时候该出现」，
+     * 不伪造 repetitions/interval/ease/lapses——掌握度仍是 0，语义诚实。
+     */
+    private fun newSrs(cardId: String, spreadIndex: Int = 0, now: Long = System.currentTimeMillis()) =
+        SrsStateEntity(
+            cardId = cardId, ease = 2.5f, intervalDays = 0,
+            repetitions = 0,
+            dueDate = firstSeenDueDate(now, spreadIndex),
+            lapses = 0
+        )
+
+    /**
+     * 按序号把首次复习摊到未来若干天。
+     *
+     * 用 cardId 的稳定哈希做偏移，而不是依赖导入调用顺序——同一个包重装、
+     * 或者补卡包增量导入时，分布才是稳定可复现的。
+     */
+    private fun firstSeenDueDate(now: Long, spreadIndex: Int): Long {
+        val dayMs = 24L * 60 * 60 * 1000
+        val todayStart = now - (now % dayMs)
+        val offsetDays = (kotlin.math.abs(spreadIndex) % FIRST_SEEN_SPREAD_DAYS).toLong()
+        return todayStart + offsetDays * dayMs
+    }
+
+    private fun spreadIndexOf(cardId: String): Int =
+        cardId.hashCode()
+
+    private companion object {
+        /**
+         * 首次到期的摊开天数。
+         *
+         * 7 天与「一键分摊」的窗口一致：用户首装后每天有一批新卡可学，
+         * 7 天后全部进入正常 SRS 节奏。取更大值会让新卡长期不出现。
+         */
+        const val FIRST_SEEN_SPREAD_DAYS = 7
+    }
 
     private fun toCardEntity(c: Card, sourceRef: String, now: Long) = CardEntity(
         cardId = c.cardId, kpId = c.kpId, type = c.type.ordinal,

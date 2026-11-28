@@ -164,11 +164,6 @@ class BootstrapUseCase(
             "content/d5-node-spring-v2-supp.json",
             "content/d7-docker-linux-v2-supp.json",
             "content/d8-secadv-v2-supp.json",
-            "content/d1-types-supp-v1.json",
-            "content/d4-types-supp-v1.json",
-            "content/d5-types-supp-v1.json",
-            "content/d7-types-supp-v1.json",
-            "content/d8-types-supp-v1.json",
             // runoob 缺口：C/C++、MySQL/SQL、Vue.js、PHP
             "content/runoob-gaps-v1.json",
             "content/runoob-gaps-supp-v1.json",

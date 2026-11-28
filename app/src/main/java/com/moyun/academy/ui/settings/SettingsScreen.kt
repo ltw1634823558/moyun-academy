@@ -1,5 +1,7 @@
 package com.moyun.academy.ui.settings
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -15,6 +17,8 @@ import androidx.lifecycle.viewModelScope
 import com.moyun.academy.core.data.DataRefreshSignal
 import com.moyun.academy.core.data.PrefsStore
 import com.moyun.academy.core.data.AppPrefs
+import android.net.Uri
+import com.moyun.academy.core.usecase.BackupUseCase
 import com.moyun.academy.core.usecase.DeckUseCase
 import com.moyun.academy.core.usecase.RescheduleUseCase
 import com.moyun.academy.core.usecase.ResetProgressUseCase
@@ -28,7 +32,11 @@ import javax.inject.Inject
 data class SettingsUiState(
     val prefs: AppPrefs = AppPrefs(),
     val message: String? = null,
-    val busy: Boolean = false
+    val busy: Boolean = false,
+    /** 待确认的恢复预览：非 null 时界面弹确认框，确认后才真正写库。 */
+    val importPreview: BackupUseCase.ImportPreview? = null,
+    /** 导出到 SAF 时的建议文件名。 */
+    val exportFileName: String = "moyun-backup.moyun"
 )
 
 /**
@@ -44,7 +52,8 @@ class SettingsViewModel @Inject constructor(
     private val resetProgress: ResetProgressUseCase,
     private val reschedule: RescheduleUseCase,
     private val deckUseCase: DeckUseCase,
-    private val refresh: DataRefreshSignal
+    private val refresh: DataRefreshSignal,
+    private val backup: BackupUseCase
 ) : ViewModel() {
 
     private val _ui = MutableStateFlow(SettingsUiState())
@@ -99,12 +108,71 @@ class SettingsViewModel @Inject constructor(
     fun dismissMessage() {
         _ui.value = _ui.value.copy(message = null)
     }
+
+    // ---------------- 备份导出 / 恢复 ----------------
+    // 这两个入口此前完全缺失：BackupUseCase 只在 DI 里注册，UI 层零调用（真机走查坐实）。
+    // 后果是数据只有「清空」一个出口，换机或重装即丢全部进度。
+
+    /** 导出到用户在系统文件选择器里指定的位置（明文 JSON，可换机带走）。 */
+    fun exportTo(uri: Uri) {
+        val name = _ui.value.exportFileName
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(busy = true)
+            backup.exportTo(uri, name)
+                .onSuccess { r ->
+                    _ui.value = _ui.value.copy(
+                        busy = false,
+                        message = "已导出 ${r.fileName}（${r.bytes / 1024} KB）"
+                    )
+                }
+                .onFailure { e ->
+                    _ui.value = _ui.value.copy(busy = false, message = "导出失败：${e.message ?: "未知错误"}")
+                }
+        }
+    }
+
+    /** 选中备份文件后先给摘要，用户确认前不写库。 */
+    fun previewImport(uri: Uri) {
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(busy = true)
+            backup.previewImport(uri)
+                .onSuccess { p -> _ui.value = _ui.value.copy(busy = false, importPreview = p) }
+                .onFailure { e ->
+                    _ui.value = _ui.value.copy(busy = false, message = "读取备份失败：${e.message ?: "文件无法识别"}")
+                }
+        }
+    }
+
+    fun dismissImportPreview() {
+        _ui.value = _ui.value.copy(importPreview = null)
+    }
+
+    /** 预览确认后真正恢复，并广播全局刷新。 */
+    fun confirmImport(uri: Uri) {
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(busy = true, importPreview = null)
+            backup.importFrom(uri)
+                .onSuccess { o ->
+                    refresh.notifyChanged()
+                    _ui.value = _ui.value.copy(
+                        busy = false,
+                        message = "已恢复 ${o.restoredKps} 个知识点 · ${o.restoredSrs} 条排期 · " +
+                            "${o.restoredAnswers} 条作答 · ${o.restoredDecks} 个卡组"
+                    )
+                }
+                .onFailure { e ->
+                    _ui.value = _ui.value.copy(busy = false, message = "恢复失败：${e.message ?: "文件已损坏"}")
+                }
+        }
+    }
 }
 
 @Composable
 fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
     val ui by vm.ui.collectAsState()
     var showResetConfirm by remember { mutableStateOf(false) }
+    // 已选中的备份文件：预览确认框确认后用它真正恢复。
+    var pendingImportUri by remember { mutableStateOf<android.net.Uri?>(null) }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
         Spacer(Modifier.height(8.dp))
@@ -182,6 +250,47 @@ fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
         Spacer(Modifier.height(16.dp))
 
         // J2 数据重置
+        // 备份导出 / 恢复：数据唯一的迁移出口。没有它，换机或重装即丢全部进度。
+        Section("备份与恢复") {
+            val exportLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.CreateDocument("application/json")
+            ) { uri -> if (uri != null) vm.exportTo(uri) }
+            val importLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                if (uri != null) {
+                    pendingImportUri = uri
+                    vm.previewImport(uri)
+                }
+            }
+
+            Button(
+                onClick = {
+                    exportLauncher.launch(
+                        "moyun-backup-" +
+                            java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US)
+                                .format(java.util.Date()) + ".json"
+                    )
+                },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !ui.busy
+            ) { Text("导出备份到文件") }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = { importLauncher.launch(arrayOf("application/json", "application/octet-stream", "*/*")) },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !ui.busy
+            ) { Text("从文件恢复") }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "备份包含掌握度、复习排期、作答记录与卡组，可换机带走。恢复前会先给你摘要，确认后才覆盖。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
+
         Section("数据") {
             OutlinedButton(
                 onClick = { showResetConfirm = true },
@@ -223,6 +332,46 @@ fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
             },
             dismissButton = {
                 TextButton(onClick = { showResetConfirm = false }) { Text("取消") }
+            }
+        )
+    }
+
+    // 恢复前的摘要确认：写库前让用户看清要覆盖什么。
+    ui.importPreview?.let { p ->
+        AlertDialog(
+            onDismissRequest = { vm.dismissImportPreview() },
+            title = { Text("确认恢复这份备份？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("导出时间：${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US).format(java.util.Date(p.exportedAt))}")
+                    Text("知识点 ${p.kpCount} · 复习排期 ${p.srsCount}")
+                    Text("作答记录 ${p.answerCount} · 卡组 ${p.deckCount}")
+                    if (p.encrypted) Text("该文件已加密", style = MaterialTheme.typography.labelSmall)
+                    if (p.warnings.isNotEmpty()) {
+                        Text(
+                            "注意：${p.warnings.take(3).joinToString("；")}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    Text(
+                        "恢复是合并覆盖：不会删除备份之后新增的本地记录，但同名进度会被备份覆盖。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingImportUri?.let { vm.confirmImport(it) }
+                    pendingImportUri = null
+                }) { Text("确认恢复") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    pendingImportUri = null
+                    vm.dismissImportPreview()
+                }) { Text("取消") }
             }
         )
     }
