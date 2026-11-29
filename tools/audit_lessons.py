@@ -95,10 +95,12 @@ def _title_lang(t: str):
         return 'python'
     if 'java' in tl and 'javascript' not in tl:
         return 'java'
-    if 'go ' in tl or tl.startswith('go'):
-        return 'go'
-    if 'rust' in tl:
+    # 顺序与边界都重要：「Cargo 构建」里含 "go " 会被旧判断当成 Go 篇目，
+    # 进而把 Rust 代码判成语言错配。rust/cargo 先判，go 用词边界。
+    if 'rust' in tl or 'cargo' in tl:
         return 'rust'
+    if re.search(r'\bgo\b', tl) or tl.startswith('go'):
+        return 'go'
     if 'sql' in tl or 'mysql' in tl:
         return 'sql'
     return None
@@ -110,15 +112,43 @@ def _code_lang(code: str):
         return 'java'
     if re.search(r'^\s*(def|class)\s+\w+.*:', s, re.M):
         return 'python'
-    if re.search(r'func\s+\w+\(|:=', s):
+    if re.search(r'\bfunc\s+\w+\(|:=', s):
         return 'go'
-    if re.search(r'(SELECT|INSERT INTO)', s, re.I):
+    if re.search(r'\b(SELECT|INSERT INTO)\b', s, re.I):
         return 'sql'
-    if re.search(r'(let\s+mut|impl\s+\w+)', s):
+    if re.search(r'\b(let\s+mut|impl\s+\w+|fn\s+\w+\s*\(|println!)', s):
         return 'rust'
     if re.search(r'console\.log|const\s+\w+\s*=|=>', s):
         return 'js'
     return None
+
+
+# 「中性语言」不参与错配判定：shell 命令、配置片段、纯文本说明在任何主题的
+# 讲义里都可能合法出现。2026-11 实测：讲 go.mod 的篇目里写了 go 命令，
+# 被旧逻辑当作 js 错配，闸门误拦。
+NEUTRAL_LANGS = {'bash', 'shell', 'sh', 'text', 'toml', 'yaml', 'yml', 'json',
+                 'ini', 'diff', 'powershell', 'ps1'}
+FAMILY = {
+    'js': 'js', 'javascript': 'js', 'typescript': 'js', 'ts': 'js', 'vue': 'js',
+    'py': 'python', 'python': 'python',
+    'java': 'java', 'kotlin': 'java', 'kt': 'java', 'scala': 'java',
+    'go': 'go', 'golang': 'go',
+    'rust': 'rust',
+    'sql': 'sql', 'mysql': 'sql', 'postgresql': 'sql', 'sqlite': 'sql',
+    'c': 'c', 'c++': 'c', 'cpp': 'c',
+    'php': 'php',
+    'neutral': 'neutral',
+}
+
+
+def _lang_family(lang):
+    """把 codeLang 归一到「语言家族」；中性语言返回 'neutral'，未知返回 None。"""
+    l = (lang or '').strip().lower()
+    if not l:
+        return None
+    if l in NEUTRAL_LANGS:
+        return 'neutral'
+    return FAMILY.get(l)
 
 
 def audit_code_material(content: dict) -> dict:
@@ -144,8 +174,11 @@ def audit_code_material(content: dict) -> dict:
             for sec in sections:
                 code = sec.get('code')
                 if code and len(code.strip()) > 10:
-                    clang = _code_lang(code)
-                    if clang and clang != tlang:
+                    # 优先用作者声明的 codeLang（渲染器也用它）；只有缺声明时才靠内容嗅探。
+                    # 中性语言（shell/配置/纯文本）不参与判定，否则会把
+                    # 「讲 go.mod 却只写 go 命令」这类正常讲义误判成语言错配。
+                    clang = _lang_family(sec.get('codeLang')) or _code_lang(code)
+                    if clang and clang != 'neutral' and clang != tlang:
                         lang_mismatch.append((kp_id, title, tlang, clang))
                         break
         # 主题误挂：只对未生成的（抓取来的）内容判，生成内容按题库构造不会错

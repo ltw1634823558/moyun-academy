@@ -1,0 +1,101 @@
+{
+  "kp_id": "D1.9.007.001",
+  "sections": [
+    {
+      "title": "Send / Sync 落在类型上：编译期结算，运行时零开销",
+      "body": "Go 把数据竞争留给 `-race` **事后抓**：跑干净只说明没抓到。Rust 把「能不能跨线程」记在**类型**上：`Send` 是值可以整体 move 到别的线程，`Sync` 是 `&T` 可被多线程持有。\n\n两者都是 **auto trait**：没有方法、不占空间，字段全是 `Send` 就自动 `Send`。失败因此来源明确：\n- `Rc<T>` 非 `Send`：计数是普通整数，两线程各 clone 一次就丢计数，最后一个所有者释放后有人拿着悬空指针；\n- `RefCell<T>` 非 `Send`：借用标记是普通 `Cell<isize>`，两线程同时 `borrow_mut()` 各自拿到 `&mut`；\n- `Cell<T>` 非 `Sync`：`set()` 是无同步读改写，共享着改就互相覆盖。\n\n这些限制**一分钱运行时不花**：检查全在类型检查阶段，机器码与手写复制粘贴没区别。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：std::marker 文档（Send/Sync 的 auto trait 与实现条件）；The Rust Programming Language 第 16 章\nuse std::cell::{Cell, RefCell};\nuse std::rc::Rc;\n\nfn require_send<T: Send>(_: &T) {}\nfn require_sync<T: Sync>(_: &T) {}\n\nfn main() {\n    let mut n = 1u32;\n    require_send(&n);        // u32: Send\n    require_sync(&n);        // u32: Sync\n\n    let rc = Rc::new(5u32);\n    // require_send(&rc);    // error[E0277]: Rc<u32> cannot be sent between threads safely\n    //                       // help 行说明 Send 没有为 Rc<u32> 实现\n\n    let cell = Cell::new(0u32);\n    require_send(&cell);     // 整体搬走是安全的，所以 Cell 是 Send\n    // require_sync(&cell);  // error[E0277]: Cell<u32> cannot be shared between threads safely\n\n    let shared = RefCell::new(vec![1, 2]);\n    // require_send(&shared);  // error[E0277]: RefCell<Vec<i32>> cannot be sent between threads safely\n\n    n += 1;\n    println!(\"n = {n}, rc 计数 = {}\", Rc::strong_count(&rc));\n}\n\n// 预期输出：n = 2, rc 计数 = 1\n",
+      "codeLang": "rust",
+      "tips": [
+        "把 trait 当谓语读：`T: Send` 是「T 能搬走」，`T: Sync` 是「&T 能共享」，报错里出现哪个词就知道缺哪一半。",
+        "`Cell<T>` 是 `Send` 却不是 `Sync`：整体搬走安全、共享着改不安全，两个属性不能互相推导。",
+        "把 `Rc` 换成 `Arc` 之前先看 `T`：`Arc` 要求 `T: Send + Sync`，所以 `Arc<RefCell<T>>` 照样过不了编译。"
+      ],
+      "pitfalls": [
+        "把单线程里「用 `Rc` 很省」的习惯带进 `thread::spawn`：只有真正跨线程那一步报错，位置离引入 `Rc` 的地方很远。",
+        "以为 `Cell`/`RefCell` 有运行时借用检查就等于线程安全：它们连 `Send` 都没有，根本到不了运行时。",
+        "看到 auto trait 就想自己写 `impl Send for X`：那是 unsafe 操作，检查权从此移交给你。"
+      ]
+    },
+    {
+      "title": "组合规则：Arc 要 T: Send + Sync，Mutex 只要 T: Send",
+      "body": "两条**不对称**的规则能回答「`Arc<Mutex<T>>` 能过、`Arc<Cell<T>>` 为什么不能」：`Arc<T>` 要求 `T: Send + Sync`，`Mutex<T>` 只要 `T: Send`。\n\n原因在「谁能同时摸到 `T`」。`Arc<T>` 允许多个线程各持一份、都能拿到 `&T`，所以 `T` 得扛住共享访问（`Sync`），`Arc` 本身还会被 move（`Send`）。`Mutex<T>` 相反：`&Mutex<T>` 拿不到 `&T`，只能 `lock()`，锁把访问排成一条队，`T` 任意时刻只有一个线程碰，`Send` 就够。\n\n`AtomicUsize` 是 `Sync` 而 `Cell<usize>` 不是，差别不在「可变」而在**原子性**：`Cell::set` 是普通 store，同写即竞争；`fetch_add` 带 lock 前缀，硬件保证不可分割。所以先问「要哪种可变」：单线程用 `Cell`，计数用原子类型，改复合数据用 `Mutex`。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：std::sync::Arc / Mutex / atomic 文档中的 impl 条件；The Rust Programming Language 16.3\nuse std::cell::Cell;\nuse std::sync::atomic::{AtomicUsize, Ordering};\nuse std::sync::{Arc, Mutex};\nuse std::thread;\n\nfn main() {\n    // Mutex 只需要 T: Send —— 锁把访问串行化，T 不必自己 Sync\n    let total = Arc::new(Mutex::new(0u64));\n    let mut handles = Vec::new();\n    for _ in 0..4 {\n        let total = Arc::clone(&total);\n        handles.push(thread::spawn(move || {\n            let mut guard = total.lock().unwrap();\n            *guard += 1;\n        }));\n    }\n    for h in handles { h.join().unwrap(); }\n    println!(\"Mutex 计数 = {}\", *total.lock().unwrap());\n\n    // 同一个位置换成原子类型：不需要锁，也不需要所有权转移\n    let hits = Arc::new(AtomicUsize::new(0));\n    let h2 = Arc::clone(&hits);\n    thread::spawn(move || { h2.fetch_add(1, Ordering::SeqCst); }).join().unwrap();\n    println!(\"atomic = {}\", hits.load(Ordering::SeqCst));\n\n    // Arc<Cell<u32>>：Cell 不是 Sync，而 Arc 要求 T: Send + Sync\n    let bad = Arc::new(Cell::new(0u32));\n    println!(\"bad 计数 = {}\", bad.get());\n    // thread::spawn(move || bad.set(1));\n    // error[E0277]: Cell<u32> cannot be shared between threads safely\n}\n\n// 预期输出：Mutex 计数 = 4 / atomic = 1 / bad 计数 = 0\n",
+      "codeLang": "rust",
+      "tips": [
+        "`Arc<Mutex<T>>` 是跨线程共享可变状态的标准形态：`Arc` 管生命周期，`Mutex` 管互斥，`T` 只需 `Send`。",
+        "读多写少时用 `RwLock<T>` 换掉 `Mutex<T>`；它对 `T` 的约束一样，只是允许多个 `&T` 并存。",
+        "原子类型只适合单字段：几个字段要一起改时，两条原子指令之间仍能被插入，合成不了事务，得回到 `Mutex`。"
+      ],
+      "pitfalls": [
+        "以为 `Arc` 是万能的：`Arc<RefCell<T>>`、`Arc<Cell<T>>` 都过不了 `Send`，因为 `Arc` 额外要求 `T: Sync`。",
+        "把 `Rc<RefCell<T>>` 直接换成 `Arc<RefCell<T>>`：编译错误照旧，只是错误信息换了一层壳。",
+        "用 `AtomicUsize` 拼「先读、再按条件写」的逻辑：`load` 与 `store` 之间没有任何保护，条件判断在多线程下立即失效。"
+      ]
+    },
+    {
+      "title": "PhantomData：字段里没有 T，也要让 T 的线程属性生效",
+      "body": "泛型类型有时只在类型层「提到」`T`，字段里一个都没有——句柄表、类型化指针都是这形状。写 `struct Handle<T> { raw: usize }` 先撞上 `error[E0392]: parameter T is never used`；补 `_owner: PhantomData<T>` 解决，而它顺带定下 `Handle<T>` 的 `Send`/`Sync`。\n\n`PhantomData<T>` 是**零大小**类型，编译后消失，但参与 auto trait 推导，效果等同真存了一个 `T`：`Handle<Rc<i32>>` 于是自动非 `Send`。反向用 `PhantomData<*const u8>` 让类型既非 `Send` 也非 `Sync`，把「只能留在原线程」写进签名。\n\n它不改内存布局，只改类型层语义：给未使用的类型参数一个户口，或把裸指针的所有权归属写进类型，让误传线程在编译期断掉。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：std::marker::PhantomData 文档；rustc 错误索引 E0392（parameter T is never used）\nuse std::marker::PhantomData;\nuse std::rc::Rc;\n\n// 句柄只是一个整数；PhantomData 让它在类型层「假装」持有一个 T\nstruct Handle<T> {\n    raw: usize,\n    _owner: PhantomData<T>,\n}\n\n// 反向用法：把「只能留在原线程」写进类型\nstruct LocalOnly {\n    _mark: PhantomData<*const u8>,\n}\n\nfn require_send<T: Send>(_: T) {}\n\nfn main() {\n    let mut h: Handle<u32> = Handle { raw: 7, _owner: PhantomData };\n    h.raw = 8;\n    require_send(h);              // Handle<u32> 是 Send，跟着 T 的推导走\n\n    let h2: Handle<Rc<u32>> = Handle { raw: 8, _owner: PhantomData };\n    // require_send(h2);          // error[E0277]: Rc<u32> cannot be sent between threads safely\n\n    let local = LocalOnly { _mark: PhantomData };\n    // std::thread::spawn(move || drop(local));\n    // error[E0277]: *const u8 cannot be sent between threads safely\n}\n\n// 预期输出：无运行时输出，全部结论在编译期给出\n",
+      "codeLang": "rust",
+      "tips": [
+        "`PhantomData<T>` 会继承 `T` 的线程属性，`PhantomData<fn() -> T>` 不会——只借类型参数、不要属性的场合用后者。",
+        "`PhantomData<*const T>` 是「禁止跨线程」的惯用写法，比写一段文档注释更能拦住人。",
+        "选 `PhantomData<T>` 还是 `PhantomData<&'a T>` 看语义：前者声明拥有 `T`，后者声明借用 `T`，dropck 会读这个区别。"
+      ],
+      "pitfalls": [
+        "以为 `PhantomData` 只是让编译器闭嘴：它同时决定 `Send`/`Sync` 与 dropck，参数选错会让本该拦住的代码通过。",
+        "给 `PhantomData<*const u8>` 的类型再手写 `unsafe impl Send`：两个声明互相抵消，读代码得同时看两处才知道真实语义。",
+        "用 `usize` 顶替指针并省掉 `PhantomData`：未使用类型参数修好了，线程约束也一起丢了。"
+      ]
+    },
+    {
+      "title": "unsafe impl Send / Sync：向编译器作的不安全承诺",
+      "body": "auto trait 对裸指针格外保守：`*mut T` 既非 `Send` 也非 `Sync`，字段里只要有一个，整个类型就被判为不可跨线程。可 FFI 句柄、自管指针往往语义安全——唯一出口是 `unsafe impl Send for X {}` 这种空实现。\n\n空实现等于「检查权移交」：从这行起编译器不再分析字段，出错形式从编译错误变成**数据竞争**。动手前必须答上三条：所有权是否唯一、共享访问是否被串行化、析构是否只发生一次（`Box::from_raw` 只在持有者线程调用）。答不上来，这行 `unsafe` 就是给未来埋的 UB。\n\n还要分清 `Send` 与 `Sync` 独立：`unsafe impl Send` 只允许搬走，不表示能共享；想共享 `UnsafeCell<T>` 得自己补锁。Rustonomicon 要的就是这两句：所有权可转移、`&T` 可共存。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：Rustonomicon「Send and Sync」一节；std::marker 文档\nuse std::cell::UnsafeCell;\nuse std::sync::Arc;\nuse std::thread;\n\n// 裸指针既不 Send 也不 Sync，整个类型默认不能跨线程\nstruct RawBox {\n    ptr: *mut i32,\n}\n\n// 空实现：承诺「所有权随类型一起搬走，原线程不再持有」\nunsafe impl Send for RawBox {}\n\nstruct CellBox {\n    inner: UnsafeCell<i32>,\n}\n// unsafe impl Sync for CellBox {}   // 一旦写这行，共享期的互斥就得自己保证\n\nfn main() {\n    let boxed = Box::new(41i32);\n    let raw = RawBox { ptr: Box::into_raw(boxed) };  // 所有权交给 RawBox\n    let handle = thread::spawn(move || unsafe {\n        let owned = Box::from_raw(raw.ptr);          // 释放责任也一起搬过来\n        *owned + 1\n    });\n    println!(\"out = {}\", handle.join().unwrap());\n\n    let shared = Arc::new(CellBox { inner: UnsafeCell::new(0) });\n    println!(\"共享计数 = {}\", Arc::strong_count(&shared));\n    // thread::spawn(move || unsafe { *shared.inner.get() = 1; });\n    // error[E0277]: UnsafeCell<i32> cannot be shared between threads safely\n}\n\n// 预期输出：out = 42 / 共享计数 = 1\n",
+      "codeLang": "rust",
+      "tips": [
+        "`unsafe impl Send` 的理由写成注释贴在 impl 旁边，写明「谁负责串行化、谁负责释放」，评审时这是唯一能核对的证据。",
+        "先用 `Arc<Mutex<_>>` 试一遍：能不用 `unsafe impl` 就不用，标准库的组合已经覆盖绝大多数共享场景。",
+        "把裸指针字段换成 `NonNull<T>` 不会自动获得 `Send`，但它表达了非空语义，读代码的人更容易判断承诺是否成立。"
+      ],
+      "pitfalls": [
+        "包了裸指针就 `unsafe impl Send + Sync`，然后两个线程各持 `&wrapper` 同时写：编译器一句不吭，拿到的就是数据竞争（UB），计数可能丢失、结构体可能被读到半更新。",
+        "只 `unsafe impl Send` 却把 `&self` 方法做成写操作：`Send` 不限制共享，`&T` 仍能在多个线程里同时调用写方法。",
+        "在 `unsafe impl` 的类型上实现 `Drop` 释放指针，又让它可 `clone`：两份所有者各自释放同一块内存，double free。"
+      ]
+    },
+    {
+      "title": "async 的隐性约束：整个 future 必须是 Send",
+      "body": "`tokio::spawn` 的签名带着 `F: Future + Send + 'static`，约束会**穿透整个状态机**：`async fn` 里每个跨过 `.await` 还活着的局部变量都被编进 future 的匿名字段，它的 `Send` 直接变成 future 的 `Send`，报错却落在 `spawn` 那一行。\n\n三种值最容易踩：`Rc<T>`、`RefCell` 的 `Ref`/`RefMut` 守卫、以及 `std::sync::MutexGuard`——它被显式标成 `!Send`，因为解锁必须发生在加锁的线程（pthread mutex 语义），换线程 `unlock` 就是 UB。\n\n修法一句话：把非 `Send` 值的生命周期压到 `.await` 之前。\n- 大括号把 `lock()` 到释放收进块内；\n- 先 `clone` 出 `Send` 的数据再 `await`；\n- 非要跨 `await` 持锁就换 `tokio::sync::Mutex`。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：tokio::spawn 的 F: Future + Send + 'static 约束；std::sync::MutexGuard 的 !Send 实现\nuse std::rc::Rc;\nuse std::sync::{Arc, Mutex};\nuse std::time::Duration;\n\nasync fn bad(shared: Arc<Mutex<u32>>) -> u32 {\n    let cache = Rc::new(1u32);                  // 非 Send，且活到 await 之后\n    let mut guard = shared.lock().unwrap();     // MutexGuard 同样是 !Send\n    tokio::time::sleep(Duration::from_millis(1)).await;\n    *guard += *cache;\n    *guard\n}\n\nasync fn good(shared: Arc<Mutex<u32>>) -> u32 {\n    let next = {\n        let mut guard = shared.lock().unwrap(); // 守卫的作用域收进块内\n        *guard += 1;\n        *guard\n    };                                          // 到这里 guard 已释放\n    tokio::time::sleep(Duration::from_millis(1)).await;\n    next\n}\n\nfn main() {\n    let shared = Arc::new(Mutex::new(0u32));\n    // tokio::spawn(bad(Arc::clone(&shared)));\n    // error[E0277]: future cannot be sent between threads safely\n    // note: future is not Send as this value is used across an await\n    // = note: required by a bound in tokio::spawn\n    let mut rt = tokio::runtime::Runtime::new().unwrap();\n    println!(\"good = {}\", rt.block_on(good(Arc::clone(&shared))));\n}\n\n// 预期输出：good = 1（需 tokio 依赖，features = [\"full\"]）\n",
+      "codeLang": "rust",
+      "tips": [
+        "排查顺序：先看 `note: future is not Send as this value is used across an await` 指的是哪个值，再把它的作用域收窄到 `await` 之前。",
+        "`std::sync::Mutex` 在 `async` 里不是不能用，而是临界区里不能出现 `.await`。",
+        "返回 future 的辅助函数也继承这条约束，签名写 `-> impl Future<Output = T> + Send` 能在定义处就把问题暴露出来。"
+      ],
+      "pitfalls": [
+        "持 `MutexGuard` 跨 `.await`：`spawn` 处报 future cannot be sent between threads safely，而真正要改的位置在守卫定义那几行，两者常常隔着几十行。",
+        "在 `async` 块里顺手捕获 `Rc<RefCell<T>>`，单线程 `block_on` 一切正常，一进 `tokio::spawn` 整段失败。",
+        "为了让它编过而 `unsafe impl Send` 那个 future：一旦被调度到另一个线程执行，`Rc` 的计数与 `RefCell` 的借用标记就真的被两个线程同时碰到。"
+      ]
+    },
+    {
+      "title": "两种措辞与一种沉默：怎么读这些报错",
+      "body": "rustc 只有两种措辞：`X cannot be sent between threads safely` 是缺 `Send`；`X cannot be shared between threads safely` 是缺 `Sync`。后者几乎总出现在 `Arc<X>` 里，顺着 help 的 `within Arc<...>` 往下钻一层看内层类型。\n\n第一类最常见的是 `Rc` 从单线程代码原地搬进 `thread::spawn`。引入 `Rc` 那行完全无辜——单线程里它就是「便宜的共享」；错误被推到真正跨线程的一步，修法是 `Arc`，并看 `T` 是否 `Send + Sync`。\n\n第二类是 `Arc<Cell<u32>>` 与 `Arc<RefCell<T>>`：`Arc` 解决共享、`Cell` 解决可变，两个「方便」叠起来正好落在禁区。第三类最危险——`unsafe impl Send` 之后**什么都不报**，症状是计数偏少、读到半更新结构体或重复释放。前两类改类型就能收工，第三类只能靠论证与评审。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：rustc 错误索引 E0277；std::marker::Send/Sync 文档；The Rust Programming Language 第 16 章\nuse std::cell::Cell;\nuse std::rc::Rc;\nuse std::sync::atomic::{AtomicU32, Ordering};\nuse std::sync::Arc;\nuse std::thread;\n\nfn main() {\n    // 形态一：Rc 跨线程\n    // error[E0277]: Rc<Vec<u8>> cannot be sent between threads safely\n    let buf = Rc::new(vec![0u8; 8]);\n    // thread::spawn(move || println!(\"{:?}\", buf.len()));\n    let buf = Arc::new(vec![0u8; 8]);          // 修法：Arc，且 Vec<u8> 本身是 Send + Sync\n    let b2 = Arc::clone(&buf);\n    thread::spawn(move || println!(\"len = {}\", b2.len())).join().unwrap();\n\n    // 形态二：Arc<Cell<u32>>，Cell 缺 Sync\n    // error[E0277]: Cell<u32> cannot be shared between threads safely\n    let counter = Arc::new(Cell::new(0u32));\n    // thread::spawn(move || counter.set(1));\n    let counter = Arc::new(AtomicU32::new(0));\n    let c2 = Arc::clone(&counter);\n    thread::spawn(move || { c2.fetch_add(1, Ordering::SeqCst); }).join().unwrap();\n    println!(\"counter = {}\", counter.load(Ordering::SeqCst));\n\n    // 形态三：unsafe impl Send 之后编译器不再核字段，竞争只剩运行时后果\n    let mut note = String::from(\"没有任何编译期提示\");\n    note.push_str(\"，也没有任何运行时提示\");\n    println!(\"{note}\");\n}\n\n// 预期输出：len = 8 / counter = 1 / 没有任何编译期提示，也没有任何运行时提示\n// 前两行的先后顺序取决于线程调度，与本篇结论无关\n",
+      "codeLang": "rust",
+      "tips": [
+        "报错里出现 `cannot be shared` 先找 `Arc`，出现 `cannot be sent` 先找 `Rc`、裸指针或守卫。",
+        "把最小可复现的三行代码单独编译：`require_send`/`require_sync` 这类空函数比 `spawn` 更快指认出到底是哪一层类型不合规。",
+        "`cargo check` 与 `cargo build` 报错位置一致，说明是类型层问题，不必去翻版本与优化选项。"
+      ],
+      "pitfalls": [
+        "看到 `cannot be sent` 就把所有 `Rc` 换成 `Arc`，没注意 `T` 里还嵌着 `RefCell`：错误从缺 `Send` 变成缺 `Sync`，白改一轮。",
+        "把 `unsafe impl Send` 当成关掉检查的开关，改完编译通过就提交，竞争留到压测或线上才现形。",
+        "对着 `Arc<Mutex<Vec<T>>>` 的报错去给 `Vec` 加 `clone`：缺的是线程属性不是拷贝能力，加 `Clone` 一点用没有。"
+      ]
+    }
+  ]
+}

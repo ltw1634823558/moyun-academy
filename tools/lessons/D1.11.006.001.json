@@ -1,0 +1,85 @@
+{
+  "kp_id": "D1.11.006.001",
+  "sections": [
+    {
+      "title": "先问有没有事务，再问快不快",
+      "body": "拿「哪个快」开场最容易选错：两者的分界是**写下去之后还能不能反悔**。MyISAM 的写直接落进数据文件与索引文件，改完就算数；InnoDB 的写先记 redo、旧值留一份 undo，`COMMIT` 才作数（手册 15.4 InnoDB 架构）。\n\n差别在这三处：\n\n- **回滚是空操作**：MyISAM 不支持事务，`ROLLBACK` 撤不掉任何东西——语句执行那一刻就已生效。\n- **崩溃要人工修表**：写到一半断电，数据文件与索引文件对不齐，只能跑 `REPAIR TABLE`，能修回多少算多少，因为没有 undo 可反向重放（手册 16.2 MyISAM）；InnoDB 则由 redo 与 undo 自动恢复到一致点。\n- **并发形态不同**：MyISAM 只有表锁，一个 100 ms 的写会让同期所有读排队；InnoDB 的行锁下它们互不相干。\n\n代价也要算清：InnoDB 每次提交至少一次 redo 刷盘，还有 doublewrite 与 change buffer 的额外写，单行小事务吞吐可能不如 MyISAM；这笔钱买的是恢复语义与并发度。**写完就不改、坏了能整表重建**的表——静态报表快照、归档日志——才是 MyISAM 还站得住的地方。",
+      "code": "# 本机无 MySQL，以下为规范推导（依据 MySQL 8.0 官方手册），未经实跑\n-- 同一份建表语句，只换引擎，语义就换了一套（手册 15.4 InnoDB / 16.2 MyISAM）\nCREATE TABLE evt_innodb (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  payload VARCHAR(200) NOT NULL,\n  created_at DATETIME NOT NULL\n) ENGINE=InnoDB;\n\nCREATE TABLE evt_myisam (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  payload VARCHAR(200) NOT NULL,\n  created_at DATETIME NOT NULL\n) ENGINE=MyISAM;\n\n-- 规范推导：在 evt_myisam 上执行下面三句\nBEGIN;\nUPDATE evt_myisam SET payload = 'x' WHERE id = 1;   -- 已生效，没有 undo 可退\nROLLBACK;                                           -- 引擎不支持事务，什么都没撤销\n-- 崩溃后的典型收场（手册 16.2 MyISAM）：\n--   Table 'evt_myisam' is marked as crashed and should be repaired\n--   REPAIR TABLE evt_myisam;   -- 能修回多少算多少，缺的行不会回来\n\n-- 确认一张表实际用的引擎，别靠记忆（规范推导，未实跑）\nSHOW CREATE TABLE evt_myisam;\nSELECT TABLE_NAME, ENGINE FROM information_schema.TABLES\n WHERE TABLE_SCHEMA = DATABASE() AND ENGINE = 'MyISAM';",
+      "codeLang": "text",
+      "tips": [
+        "选引擎的第一个问题不是「哪个快」，是「这张表的写错一半能不能容忍」；答案是不能就只剩 InnoDB。",
+        "`ROLLBACK` 在 MyISAM 上不报错也不撤销，这种「静默无效」比报错更危险，代码走查看不出来。",
+        "表引擎写在建表语句里，迁移脚本会把它一起带走：换库之后先 `SHOW CREATE TABLE` 核对一遍。"
+      ],
+      "pitfalls": [
+        "以为 `BEGIN ... ROLLBACK` 能兜底，实际库里的表是 MyISAM，失败时数据已经落地。",
+        "把 MyISAM 崩溃后的 `REPAIR TABLE` 当常规运维手段，缺的行修不回来，对账时才发现少数据。",
+        "拿「MyISAM 比 InnoDB 快」当选型理由，却没算过表锁在读写混合场景下把并发压成了串行。"
+      ]
+    },
+    {
+      "title": "聚簇表：主键叶子就是整行，二级索引只存主键",
+      "body": "InnoDB 里一张表就是一棵 B+ 树（聚簇索引），**叶子节点直接放整行数据**；其余索引是二级索引，叶子只放「索引列 + 主键值」（手册 15.6.2.1）。所以按二级索引查一个不在索引里的列，必须走两趟：先在二级索引里取到主键值，再拿它回聚簇索引取整行——这就是**回表**。\n\n回表贵在哪：第一趟顺着二级索引扫，页基本连续；第二趟按主键值跳，而这批值是按索引顺序拿到的、通常不连续，于是成了随机页访问。\n\n两条结论的源头都在这里：\n\n- **覆盖索引快，不是省了几个字段的传输**，而是省掉整趟回表。`EXPLAIN` 的 `Extra` 出现 `Using index` 才是「这次没回表」的标记；没有它，`key` 有值也只说明第一趟走了索引。\n- `SELECT *` 是覆盖索引的天敌：列越多，二级索引越不可能包含你要的全部列，回表越躲不掉。\n\n和前缀规则的分工要分清：前缀决定「索引能不能被用上」，覆盖决定「用上之后还要不要再查一次」。",
+      "code": "# 本机无 MySQL，以下为规范推导（依据 MySQL 8.0 官方手册），未经实跑\n-- 结构示意（手册 15.6.2.1）：一张表两棵 B+ 树，二级索引叶子只带主键值\n-- 聚簇索引 PRIMARY(id)                 二级索引 idx_dept(dept)\n--   叶子: (id=1, ann, rd, 9000)          叶子: ('rd', 1)\n--         (id=2, bob, rd, 8000)                ('rd', 5)\n--         (id=3, cid, hr, 7000)                ('hr', 3)\n--         (id=4, dan, hr, 6000)                ('hr', 4)\n--         (id=5, eve, rd, 7000)                ('rd', 2)\n\n-- 覆盖：两列都在二级索引里，一趟结束\nEXPLAIN SELECT id, dept FROM emp WHERE dept = 'rd';\n--   规范推导：type=ref, key=idx_dept, rows≈3, Extra=Using index\n\n-- 非覆盖：先取主键值，再按主键回聚簇索引取整行，两趟\nEXPLAIN SELECT id, name, salary FROM emp WHERE dept = 'rd';\n--   规范推导：type=ref, key=idx_dept, rows≈3, Extra=NULL\n--   3 次随机页定位；匹配行数越大，第二趟越不成比例地贵",
+      "codeLang": "text",
+      "tips": [
+        "看 `EXPLAIN` 先看 `Extra` 再看 `key`：`Using index` 才是「没回表」，`key` 有值只代表第一趟走了索引。",
+        "把常用查询的 `SELECT` 列压到索引覆盖范围内，比再加一个索引更省：少一次树下降，也少一批随机页。",
+        "`SELECT *` 加在走二级索引的查询上，等于主动放弃覆盖的可能——列越宽越明显。"
+      ],
+      "pitfalls": [
+        "看到 `key` 列有值就判定优化完成，`Extra` 为空（每行都回表）与 `Using index` 在延迟上差一个量级。",
+        "以为覆盖索引省的是「网络上那几个字段」，于是只为减字段改 SQL，没动真正的两趟访问。",
+        "给宽表建一个只含单列的索引就指望它兜住列表页，20 个字段的 `SELECT *` 每行都回表一次。"
+      ]
+    },
+    {
+      "title": "主键值被复制进每个二级索引，所以主键决定索引体积",
+      "body": "因为二级索引叶子要存主键值，**主键就在每个二级索引里各存了一份**。1 亿行、5 个二级索引的表，主键从 `BIGINT` 换成 `CHAR(36)` 的 UUID，光这份冗余就多出十几 GB，还要挤进缓冲池。\n\n第二个后果在写入路径上：自增主键的新行总落在 B+ 树最右侧的页，写满就顺序分裂，填充率高、写基本是顺序 IO；随机主键把插入点摊到整棵树，每次插入都可能拆开某个中间页，页填充率掉到一半，索引变大、随机 IO 变多，分裂还要额外写 redo。\n\n没有主键时 InnoDB 造一个隐藏的 6 字节 rowid 当聚簇键（`GEN_CLUST_INDEX`，手册 15.6.2.1），二级索引里存的就是它。空间上不亏，亏的是控制权：没法按它做范围分页，也没法决定行的物理顺序。\n\nUUID 的分布式唯一性是真需求，解法不是退回自增：\n\n- 存短：用 `BINARY(16)` 而不是 `CHAR(36)`，再借 `UUID_TO_BIN(uuid, 1)` 把时间低位调到前面，插入点就回到树的右侧。\n- 业务单号同理：自增 `id` 当聚簇键，业务号建成 `UNIQUE` 二级索引。",
+      "code": "# 本机无 MySQL，以下为规范推导（依据 MySQL 8.0 官方手册），未经实跑\n-- 主键在每棵二级索引里各存一份（手册 15.6.2.1）\nCREATE TABLE orders_uuid (\n  id CHAR(36) NOT NULL PRIMARY KEY,               -- 36 字节，插入点随机\n  user_id BIGINT UNSIGNED NOT NULL,\n  status TINYINT NOT NULL,\n  KEY idx_user (user_id),                         -- 叶子里再存一份 36 字节\n  KEY idx_status (status)                         -- 又一份\n) ENGINE=InnoDB;\n\nCREATE TABLE orders_auto (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,  -- 8 字节，追加在最右页\n  user_id BIGINT UNSIGNED NOT NULL,\n  status TINYINT NOT NULL,\n  KEY idx_user (user_id),\n  KEY idx_status (status)\n) ENGINE=InnoDB;\n\n-- 1 亿行、5 个二级索引时的量级差（规范推导，按叶子项大小估算）\n--   主键冗余: (36 - 8) 字节 x 1 亿 x 5 ≈ 14 GB\n--   再叠加随机插入把页填充率压到一半，实际占用更大\n\nSELECT UUID_TO_BIN('3f2504e0-4f89-11d3-9a0c-0305e82c3301', 1);\n--   规范推导：有序 UUID，时间低位前置，插入点回到树右侧",
+      "codeLang": "text",
+      "tips": [
+        "主键要短、要单调：短决定每个二级索引多胖，单调决定插入是顺序还是随机。",
+        "分布式唯一性用 `BINARY(16)` 存 UUID 并做有序化，比退回 36 字节字符串强得多。",
+        "没有主键不是「少写一行」：InnoDB 替你造 6 字节 rowid，物理顺序和分页能力都不再由你决定。"
+      ],
+      "pitfalls": [
+        "给大表选 UUID 主键，千万行后索引膨胀、插入抖动，还以为是磁盘或连接池的问题。",
+        "拿 `VARCHAR(64)` 业务单号直接当主键，每个二级索引都跟着变胖，join 比较也变贵。",
+        "建表漏写主键，靠隐藏 rowid 聚簇，做范围分页时才发现没有任何稳定顺序可用。"
+      ]
+    },
+    {
+      "title": "锁粒度：行锁、间隙锁、表锁，决定并发形态",
+      "body": "InnoDB 的行锁加在**索引记录**上，这一条划定了它的边界：`WHERE` 列有索引时只锁匹配的记录；没有索引时只能全表扫，扫到一行锁一行，效果接近锁全表（手册 15.7.1 InnoDB 锁）。「用了 InnoDB 就有细粒度锁」的前提，是更新条件走了索引。\n\n`REPEATABLE READ` 下范围条件还会加间隙锁，把记录之间的空隙一并锁住（隔离级别本身另篇讲过，这里只看账单）：插入目标落在被锁的间隙里就得等，批量补数在 RR 下圈住整段主键区间，业务插入全排在后面。`READ COMMITTED` 下间隙锁基本关掉，插入能过，代价是范围查询可能读到新出现的行。\n\n死锁是行锁的必然产物：两个事务按不同顺序更新同一批行，互相等对方持有的锁。InnoDB 检测到后回滚其中一个（通常是改动行数最少的，手册 15.7.5），业务侧收到 `ERROR 1213`。可控做法是批量更新按主键排序、单事务行数封顶，而不是把 1213 当随机故障原地重试。\n\nMyISAM 只有表锁，读锁共享、写锁独占：\n\n- 一个写持锁期间所有读都在等，一个读持锁期间写也在等，读写混合的接口等于把请求串成一条队列。\n- 所以「读写混合不能选 MyISAM」的原因不是慢，是形态不对。",
+      "code": "# 本机无 MySQL，以下为规范推导（依据 MySQL 8.0 官方手册），未经实跑\n-- 时序示意：两个事务以相反顺序更新同一批行（手册 15.7.1 / 15.7.5）\n--   T1: BEGIN; UPDATE t SET v = v + 1 WHERE id = 1;   -- 持 id=1 的排他锁\n--   T2: BEGIN; UPDATE t SET v = v + 1 WHERE id = 2;   -- 持 id=2 的排他锁\n--   T1: UPDATE t SET v = v + 1 WHERE id = 2;         -- 等 T2\n--   T2: UPDATE t SET v = v + 1 WHERE id = 1;         -- 等 T1 -> 死锁\n--   规范推导：InnoDB 回滚改动行数最少的那个，另一侧收到\n--   ERROR 1213 (40001): Deadlock found when trying to get lock; try restarting transaction\n\n-- 间隙锁：RR 下范围更新把记录之间的空隙一起锁住\nUPDATE orders SET status = 1 WHERE id BETWEEN 100 AND 200;\n--   规范推导：100 到 200 之间的间隙被锁，插入 id=150 的事务阻塞等待\n\n-- 让批量更新按主键顺序执行，把死锁概率压到最低（规范推导，未实跑）\nUPDATE orders SET status = 1 WHERE id IN (3, 1, 2) ORDER BY id;",
+      "codeLang": "text",
+      "tips": [
+        "「InnoDB 有行锁」要加前提：条件是索引列，否则扫到哪锁到哪，接近表锁。",
+        "批量更新按主键排序、分批提交，是把死锁从「随机故障」变成「几乎不发生」最省力的做法。",
+        "RR 下范围写会锁间隙，补数任务尽量收敛区间，别把整段主键区间一次圈进去。"
+      ],
+      "pitfalls": [
+        "在无索引列上批量 `UPDATE`，行锁退化成近似全表加锁，锁等待一路堆到超时。",
+        "两个事务更新同一批行的顺序相反，死锁 1213 被当成随机故障原地重试，越重试越堵。",
+        "把跑事务的库继续留在 MyISAM 上，一个写就把所有读挡住，只表现为「接口变慢」。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错，全都不报错",
+      "body": "- **错一：大表用 `CHAR(36)` 的 UUID 当主键。** 开发库几万行看不出异常；线上过千万行后二级索引膨胀、插入延迟尖刺、`SHOW ENGINE INNODB STATUS` 里页分裂堆起来。为什么容易发生：UUID 在应用层 `uuid4()` 一调就有，而页分裂只在量级上去后显形，本地压不出来。\n- **错二：报表库留在 MyISAM 上，却又在里面跑事务。** `BEGIN`、`ROLLBACK` 静默失效，批处理跑一半失败，前一半数据已经永久落地；`SELECT ... FOR UPDATE` 也不加行锁。为什么容易发生：建表漏写 `ENGINE=InnoDB`，或 `mysqldump` 导出的语句里带着 `ENGINE=MyISAM`——5.5 之后默认虽是 InnoDB，显式声明会盖掉默认值。\n- **错三：以为加了索引就不会回表。** `SELECT *` 让覆盖索引失效；更隐蔽的是 `UPDATE ... WHERE status = 0` 而 `status` 没索引，行锁变成「扫到哪锁到哪」，批量更新时锁等待堆积，看到的只是「数据库卡住」。为什么容易发生：`EXPLAIN` 里 `key` 有值就放心了，既不看 `Extra` 有没有 `Using index`，也不看 `rows` 的量级。",
+      "code": "# 本机无 MySQL，以下为规范推导（依据 MySQL 8.0 官方手册），未经实跑\n-- 错二的取证：先确认引擎，再谈事务（规范推导，未实跑）\nSELECT TABLE_NAME, ENGINE, TABLE_ROWS\n  FROM information_schema.TABLES\n WHERE TABLE_SCHEMA = 'report' AND ENGINE = 'MyISAM';\n--   规范推导：跑事务的库里，这张结果集应该是空的\n\n-- 错三的取证：Extra 里没有 Using index 就是回表\nEXPLAIN SELECT * FROM orders WHERE status = 0;\n--   规范推导：key=idx_status, Extra=NULL —— 走了索引，仍逐行回表\nEXPLAIN SELECT id, status FROM orders WHERE status = 0;\n--   规范推导：key=idx_status, Extra=Using index —— 两列都在索引里，不回表",
+      "codeLang": "text",
+      "tips": [
+        "UUID 主键要在大表上验证过再上线：本地几万行压不出页分裂，等于没验。",
+        "数据迁移后固定动作是逐表核对 `ENGINE`，导出的建表语句会带着旧引擎覆盖默认值。",
+        "读慢 SQL 时把 `rows` 与 `Extra` 一起看：`rows` 大且 `Extra` 空，问题多半在回表或锁。"
+      ],
+      "pitfalls": [
+        "迁移脚本带着 `ENGINE=MyISAM` 落地，事务与行锁静默失效，半年后才发现报表对不上。",
+        "把 `ERROR 1213` 当偶发错误直接重试，掩盖了批量更新顺序不一致这个真因。",
+        "只凭「已经加了索引」判断性能没问题，既不看覆盖，也不看更新条件有没有索引。"
+      ]
+    }
+  ]
+}

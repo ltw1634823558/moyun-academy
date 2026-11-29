@@ -1,0 +1,85 @@
+{
+  "kp_id": "D1.8.005.001",
+  "sections": [
+    {
+      "title": "约束就是接口，接口描述的是「类型集」",
+      "body": "约束就是接口，接口描述的是**类型集**（type set）。`[T any]` 里的 `T` 是编译器要拿实参类型逐个核对的变量，规则只有一条：实参类型必须落在约束的类型集里。\n\n- 写具体类型 `float64`：集合里只有 `float64` 一个元素。\n- 写 `~float64`：所有**底层类型**是 `float64` 的类型，含 `type Celsius float64` 这类命名类型。\n- 写联合 `~int | ~string`：取并集；再嵌方法则取交集。\n\n`~` 不是可省的语法糖：少了它，`Sum([]Celsius{36.5})` 编译失败，报错大意 `Celsius does not satisfy float64`——底层相同，但它是**另一个类型**，不在这个单元素集合里。测试只传 `[]float64` 时一路绿灯，业务里冒出第一个命名类型才炸。\n\n更要记的是：**函数体里能用的操作，是类型集里所有类型支持的操作的交集。** 约束 `~int | ~string` 下 `+` 合法、`-` 不合法（字符串没有减法）。「`x < y` 为什么编译不过」不用背，回去算集合就行。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport \"fmt\"\n\n// 约束就是一个接口：它的类型集是「底层类型为 int / int64 / float64 的所有类型」\ntype Number interface {\n\t~int | ~int64 | ~float64\n}\n\ntype Celsius float64 // 命名类型，底层类型是 float64\n\nfunc Sum[T Number](xs []T) T {\n\tvar total T // 零值由类型集保证存在，编译期就知道\n\tfor _, x := range xs {\n\t\ttotal += x // 集合里每个类型都支持 +，所以合法\n\t}\n\treturn total\n}\n\nfunc main() {\n\tfmt.Println(Sum([]int{1, 2, 3}))        // 预期 6\n\tfmt.Println(Sum([]float64{1.5, 2.5}))   // 预期 4\n\tfmt.Println(Sum([]Celsius{36.5, 37.5})) // 预期 74，靠 ~float64 才通过\n\n\t// 去掉约束里的 ~，上一行立刻编译失败，报错大意：\n\t// Celsius does not satisfy float64\n\t// Sum([]string{\"a\", \"b\"}) 同样失败：string does not satisfy Number\n}",
+      "codeLang": "go",
+      "tips": [
+        "约束里能加 `~` 就加，除非你确实只想匹配那一个预声明类型。",
+        "读到 `X does not satisfy Y` 时，先把 Y 的类型集算出来，再看 X 在不在里面。",
+        "泛型里的零值写 `var zero T`，不要写 `T{}`——类型集里可能有 `int` 这种非结构体类型。"
+      ],
+      "pitfalls": [
+        "约束写 `float64` 而不是 `~float64`，传 `[]Celsius` 直接编译失败，而单元测试全用 `[]float64` 时一路绿灯。",
+        "`~int | int` 报 overlapping terms（`~int` 已覆盖 `int`），把多余那项删掉即可。",
+        "在联合里放带方法的接口（`interface{ String() string | ~int }`）不合法，方法必须单独嵌入。"
+      ]
+    },
+    {
+      "title": "comparable 只保证相等，any 等于放弃约束",
+      "body": "`comparable` 是**预声明约束**，类型集是「所有能用 `==` / `!=` 比较的类型」。只保证**相等**，不保证**有序**。\n\n- `[T comparable]` 里写 `x < y` → 编译错误 `invalid operation: x < y (type T is not ordered)`。排序请用 `cmp.Ordered`。\n- `map[T]V` 的键必须 comparable：`func F[T any](m map[T]int)` 报 `invalid map key type T (missing comparable constraint)`，错误落在**签名**上。\n\nGo 1.20 起 `comparable` 放宽成「可用 `==` 比较」，**接口类型也满足它**。代价是编译器不再兜底：比到 `[]int` 这种不可比较的动态值才 panic，`runtime error: comparing uncomparable type []int`。\n\n`any` 当约束等于**没有约束**：类型集是「所有类型」，里面有没方法、不可比较的，所以函数体只准做三件事——赋值传参、交给 `fmt` 打印、转成 `any` 后断言或反射。写 `[T any]` 还想让 `v.String()` 编译通过，方向就错了。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport \"fmt\"\n\n// comparable 的类型集：所有能用 == / != 比较的类型（不含 < >）\nfunc Contains[T comparable](xs []T, want T) bool {\n\tfor _, x := range xs {\n\t\tif x == want { // 只有 == / != 可用\n\t\t\treturn true\n\t\t}\n\t}\n\treturn false\n}\n\n// any 当约束 = 没有约束\nfunc Describe[T any](v T) string {\n\t// return v.String()  // 编译错误：T 没有 String 方法\n\t// if v > 0 {}       // 编译错误：invalid operation: v > 0 (type T is not ordered)\n\t// _ = v.(int)       // 编译错误：v 是类型参数，不是接口值\n\treturn fmt.Sprintf(\"%v\", any(v)) // 唯一出路：退回接口 + 反射\n}\n\ntype Point struct{ X, Y int }\n\nfunc main() {\n\tfmt.Println(Contains([]string{\"a\", \"b\"}, \"b\"))              // 预期 true\n\tfmt.Println(Contains([]Point{{1, 2}, {3, 4}}, Point{3, 4})) // 预期 true，全字段可比较\n\tfmt.Println(Describe(42))                                   // 预期 42\n\n\t// 反例（都编译不过）：\n\t// func Max[T comparable](a, b T) T { if a > b { return a }; return b }\n\t//   → invalid operation: a > b (type T is not ordered)\n\t// func Bad[T any](a, b T) bool { return a == b }\n\t//   → invalid operation: a == b (incomparable types in type set)\n}",
+      "codeLang": "go",
+      "tips": [
+        "要相等用 `comparable`，要排序用 `cmp.Ordered`，这两个约束不能互相顶替。",
+        "`any` 就是 `interface{}` 的别名，作为约束时类型集是全集，等于放弃所有编译期保证。",
+        "写成 `[T any]` 之后马上想比较大小，说明这个抽象抽早了，先回去写具体类型。"
+      ],
+      "pitfalls": [
+        "`map[T]V` 忘了给 T 加 `comparable`，报错落在函数签名上，容易跑到函数体里瞎找。",
+        "用接口类型实例化 `comparable` 后比较不可比较的动态值会 panic（Go 1.20 起的语义），编译器不报。",
+        "`x < y` 在 `[T comparable]` 下报 `type T is not ordered`，别误以为自己把类型集算错了。"
+      ]
+    },
+    {
+      "title": "泛型的硬边界：没有泛型方法，也不能断言",
+      "body": "Go 泛型是**编译期展开**的，语言刻意留了几道墙，越界报错都很硬。\n\n**Go 没有泛型方法：方法不能有自己的类型参数。** `func (s *Stack[T]) Map[U any](f func(T) U) []U` 编译失败，大意 `method must have no type parameters`。因为方法集要能和接口对应，而接口方法不能泛型。绕法是提成包级函数 `Map[T, U any](xs []T, f func(T) U) []U`。\n\n**不能对类型参数断言，也不能 `x.(type)`。** `v.(int)`（`v` 是 `T`）报 `invalid operation: v.(int) (variable of type T is not an interface)`——断言要求左边是**接口值**，类型参数不是接口类型，哪怕约束写的就是接口。只能先 `any(v).(int)`，代价是回到运行时检查。\n\n**没有隐式转换。** `[]T` 不能当 `[]any` 传；`Stack[int]`、`Stack[string]`、`Stack[any]` 互不赋值。合起来：**类型参数只活在编译期，不提供任何运行时派发能力。**",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport \"fmt\"\n\n// 泛型类型可以带类型参数，但它的方法不能再有自己的类型参数\ntype Stack[T any] struct {\n\titems []T\n}\n\nfunc (s *Stack[T]) Push(v T) { s.items = append(s.items, v) }\n\nfunc (s *Stack[T]) Pop() (T, bool) {\n\tvar zero T // 用 var 拿零值，不能写 T{}\n\tif len(s.items) == 0 {\n\t\treturn zero, false\n\t}\n\tv := s.items[len(s.items)-1]\n\ts.items = s.items[:len(s.items)-1]\n\treturn v, true\n}\n\n// 想在 Stack 上做 Map，只能退化成包级函数：\nfunc Map[T, U any](xs []T, f func(T) U) []U {\n\tout := make([]U, 0, len(xs))\n\tfor _, x := range xs {\n\t\tout = append(out, f(x))\n\t}\n\treturn out\n}\n\nfunc main() {\n\ts := new(Stack[int])\n\ts.Push(1)\n\ts.Push(2)\n\tv, ok := s.Pop()\n\tfmt.Println(v, ok) // 预期 2 true\n\n\tfmt.Println(Map([]int{1, 2, 3}, func(i int) string { return fmt.Sprint(i * 10) }))\n\t// 预期 [10 20 30]\n\n\tvar x any = v\n\tif n, yes := x.(int); yes { // 断言必须先经过接口值\n\t\tfmt.Println(\"断言成功\", n) // 预期 断言成功 2\n\t}\n\n\t// 编译不通过的写法：\n\t// func (s *Stack[T]) MapAll[U any](f func(T) U) []U {} // method must have no type parameters\n\t// n, yes := v.(int)                                   // v 是类型参数，不是接口\n\t// var s2 *Stack[string] = s                           // *Stack[int] 不能赋给 *Stack[string]\n}",
+      "codeLang": "go",
+      "tips": [
+        "需要新类型参数的操作用包级函数 `Map[T, U any]`，不要试图挂在方法上。",
+        "需要对 `T` 做断言或 `switch` 时，先问自己是不是该直接用接口。",
+        "`Stack[int]`、`Stack[string]`、`Stack[any]` 互不赋值，写容器包装时要逐个核对类型。"
+      ],
+      "pitfalls": [
+        "在方法上写 `[U any]`，报 `method must have no type parameters`，看着像语法错，其实是语言规则。",
+        "`v.(int)`（v 的类型是 T）报 `variable of type T is not an interface`，必须先转成 `any(v)`。",
+        "把 `[]T` 直接传给要 `[]any` 的函数不合法，必须显式循环复制，这是从泛型退回接口时最常见的编译错误。"
+      ]
+    },
+    {
+      "title": "接口还是泛型：装箱与代码体积的取舍",
+      "body": "接口抽象的是**行为**：实现了 `Area()` 就能进来，一个切片能混装 `Rect` 和 `Circle`。代价在运行时——值要装进接口（超过一个指针宽度的结构体通常要在堆上分配），调用走接口表间接跳转，一般内联不了。\n\n泛型抽象的是**结构**：`[T Shape]` 要求实参是同一个具体类型，`[]Rect` 直接传，元素不装箱，调用点按实参展开，通常能内联。代价在体积——每个实参类型生成一份实例化代码，编译时间和二进制都涨。\n\n只问一句：**运行时要不要混装不同类型？**\n\n- 一个 `[]Shape` 同时装 `Rect` 和 `Circle` 一起算面积 → 接口，泛型做不到。\n- 对 `[]float64` 和 `[]int64` 写同一份求和 → 泛型，接口版每个元素都要装箱。\n\n还有一处反转：约束写成接口时，`s.Area()` 对**具体类型实参**是去虚化的直接调用；但实参本身是接口值（`SumAreaGeneric(mixed)`，此时 `T` 就是 `Shape`）时，动态派发立刻回来。所以「泛型 + 接口约束」不等于更快。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n\t\"fmt\"\n\t\"math\"\n)\n\ntype Shape interface{ Area() float64 }\n\ntype Rect struct{ W, H float64 }\n\nfunc (r Rect) Area() float64 { return r.W * r.H }\n\ntype Circle struct{ R float64 }\n\nfunc (c Circle) Area() float64 { return math.Pi * c.R * c.R }\n\n// 接口版：允许异构，代价是装箱 + 动态派发\nfunc SumAreaInterface(xs []Shape) float64 {\n\tvar t float64\n\tfor _, s := range xs {\n\t\tt += s.Area()\n\t}\n\treturn t\n}\n\n// 泛型版：只收同一种具体类型，元素不进接口\nfunc SumAreaGeneric[T Shape](xs []T) float64 {\n\tvar t float64\n\tfor _, s := range xs {\n\t\tt += s.Area() // 实参是 Rect 时这里是直接调用\n\t}\n\treturn t\n}\n\nfunc main() {\n\tmixed := []Shape{Rect{2, 3}, Circle{2}}\n\tfmt.Println(SumAreaInterface(mixed)) // 预期 6 + 4π\n\n\tfmt.Println(SumAreaGeneric([]Rect{{2, 3}, {4, 5}})) // 预期 26，Rect 零装箱\n\n\t// SumAreaGeneric(mixed) 是合法的，但此时 T = Shape，\n\t// 每次 s.Area() 又回到接口表，泛型没换来任何东西。\n}",
+      "codeLang": "go",
+      "tips": [
+        "先问「运行时要不要混装」，再问「要不要更快」；顺序反了会先写泛型、再发现装不进去。",
+        "接口版收 `[]Shape`，泛型版收 `[]Rect`，切片类型不同，两者不能互相传。",
+        "约束写成接口时，只有实参是具体类型才去虚化；实参是接口值就回到动态派发。"
+      ],
+      "pitfalls": [
+        "为了性能把 `[]Shape` 改写成 `[T Shape]`，发现装不了异构数据，最后又套一层 `[]Shape`，净亏一层抽象。",
+        "约束只写 `~int` 却在函数体里调 `String()`，报 `T has no field or method String`——`~` 只对齐底层类型，不带方法。",
+        "泛型版和接口版同时暴露给调用方，API 出现两套等价入口，维护成本翻倍。"
+      ]
+    },
+    {
+      "title": "什么时候不要写泛型：重复三遍再抽象",
+      "body": "Go 官方给的路子是：**先写具体类型，同样的东西重复到第三遍再抽泛型**。理由不是保守，而是抽错了改回来的成本比复制代码更高——`Stack[T]` 一旦被十几个包引用，去掉 `T` 就是一次全仓库改造。\n\n顺序应该是：\n\n1. 先写 `SumInts([]int) int`、`SumFloat64s([]float64) float64`，各自带测试。\n2. 第三份确认只有类型不同、循环体逐字相同，才抽 `Sum[T Number]([]T) T`。\n3. 约束定到**最小类型集**：能写 `~int | ~float64` 就别加 `~string`，集合越大，函数体里能用的操作越少。\n\n出现这些信号说明**不该抽泛型**：函数体要 `any(x).(type)` 或 `reflect`、要靠 `T` 的运行时类型分叉、约束只能定成 `any`。这是拿泛型的壳做接口的活。\n\n还有个成本：泛型**把报错位置推远了**——`Sum([]string{...})` 的错出现在调用点，真正写错的地方在约束定义里，新人第一反应往往去改调用点。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n)\n\n// 第 1 步：先写具体类型，各自带测试（真实项目里常常就停在这里）\nfunc SumInts(xs []int) int {\n\tt := 0\n\tfor _, x := range xs {\n\t\tt += x\n\t}\n\treturn t\n}\n\n// 第 3 步：确认循环体逐字相同才抽泛型，约束压到最小类型集\ntype Addable interface {\n\t~int | ~int64 | ~float64\n}\n\nfunc Sum[T Addable](xs []T) T {\n\tvar total T\n\tfor _, x := range xs {\n\t\ttotal += x\n\t}\n\treturn total\n}\n\n// 反例：Join 只对 string 有意义，泛型化只是给调用点多一次类型推导\nfunc JoinConcrete(xs []string, sep string) string { return strings.Join(xs, sep) }\n\nfunc main() {\n\tfmt.Println(SumInts([]int{1, 2, 3}))               // 预期 6\n\tfmt.Println(Sum([]int{1, 2, 3}))                   // 预期 6\n\tfmt.Println(Sum([]float64{0.5, 1.5}))              // 预期 2\n\tfmt.Println(JoinConcrete([]string{\"a\", \"b\"}, \"-\")) // 预期 a-b\n\n\t// 命名类型能过，是因为约束里有 ~int；约束若写 int 这里就编译失败：\n\t// Sum([]MyInt{1, 2, 3}) → MyInt does not satisfy int\n\ttype MyInt int\n\tfmt.Println(Sum([]MyInt{1, 2, 3})) // 预期 6\n}",
+      "codeLang": "go",
+      "tips": [
+        "抽象前先数出现次数：同样的循环体第三遍才抽泛型，第二遍通常还会变。",
+        "约束先写最窄，真有新类型需求再放宽；放宽比收紧安全。",
+        "泛型函数保持一屏以内，超了就说明它混进了多种职责。"
+      ],
+      "pitfalls": [
+        "为了「以后可能支持更多类型」把约束写成 `any`，结果函数体里一行有效逻辑都写不出来。",
+        "泛型化之后没补命名类型的用例，`Sum([]MyInt{})` 这条路径最容易漏测。",
+        "把已有接口改成泛型会让所有调用方签名变化——这类改造单独一次提交，别混进业务改动。"
+      ]
+    }
+  ]
+}

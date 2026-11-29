@@ -1,0 +1,85 @@
+{
+  "kp_id": "D1.11.007.001",
+  "sections": [
+    {
+      "title": "三种返回形状：一个值、一袋值、一行都没有",
+      "body": "括号里的 `SELECT` 先算出结果再交给外层，**能站在哪里由形状决定**；形状错了 sqlite 常常不报错，只是悄悄取走错的值。\n\n- **标量**（一行一列）：配 `=`、`>`、`SELECT` 列表。`(SELECT d.name FROM dept d WHERE d.id = e.dept_id)` 对 `dan`、`eve` 实跑给 NULL——空结果是 NULL，不报错。\n- **集合**（一列多行）：只能配 `IN`/`NOT IN`，`dept_id IN (SELECT id FROM dept)` 实跑 3 行。\n- **有无**：`EXISTS` 只看有没有行，不看列表值，`EXISTS (SELECT 1/0 FROM dept d WHERE d.id = e.dept_id)` 实跑仍 3 行。\n\n两个方言坑：sqlite 没有 `ANY`/`ALL`（`= ANY (...)` 实跑 `near \"SELECT\": syntax error`，MySQL 支持但未实跑）；标量位置塞多行时 sqlite 3.49 **静默取第一行**，`SELECT (SELECT name FROM emp WHERE dept_id = 1)` 实跑 `ann`，MySQL 则报 ERROR 1242（未实跑）。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO dept (id, name) VALUES (1,'rd'), (2,'sales'), (3,'hr');\nCREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, mgr_id INTEGER, salary INTEGER);\nINSERT INTO emp (id, name, dept_id, mgr_id, salary) VALUES\n  (1,'ann',1,NULL,12000), (2,'bob',1,1,9000), (3,'cid',2,1,7000),\n  (4,'dan',NULL,1,7000), (5,'eve',9,2,NULL);\n\n-- 1) 标量：一行一列，空结果变 NULL\nSELECT e.name, (SELECT d.name FROM dept d WHERE d.id = e.dept_id) AS dept\nFROM emp e ORDER BY e.id;\n-- 实跑：ann|rd, bob|rd, cid|sales, dan|(空), eve|(空)\nSELECT 1/0;\n-- 实跑：NULL\n\n-- 2) 集合：IN 只判断成员\nSELECT count(*) FROM emp WHERE dept_id IN (SELECT id FROM dept);\n-- 实跑：3\nSELECT count(*) FROM emp WHERE dept_id NOT IN (SELECT id FROM dept);\n-- 实跑：1（只剩 eve 的 9；dan 的 NULL 比较得 unknown，不算 TRUE）\n\n-- 3) 有无：EXISTS 不看 SELECT 列表里的值\nSELECT count(*) FROM emp e WHERE EXISTS (SELECT 1/0 FROM dept d WHERE d.id = e.dept_id);\n-- 实跑：3（1/0 求值是 NULL，EXISTS 只问有没有行）\n",
+      "codeLang": "sql",
+      "tips": [
+        "写子查询前先问「它返回一行还是一列多行」，形状决定它能配 `=` 还是只能配 `IN`。",
+        "标量位置后面接聚合（`max`、`count`）最安全：聚合天然只返回一行。",
+        "`EXISTS` 的列表统一写 `1`，等于对自己声明：里面的值不会被用到。"
+      ],
+      "pitfalls": [
+        "在 `=` 右边放可能多行的子查询，sqlite 静默取第一行，报表少一半还没人发现。",
+        "把 `= ANY (...)` 当作 `IN` 的同义词写进 sqlite，直接语法报错。",
+        "以为标量子查询找不到行会报错，其实返回 NULL，后面的比较把整行判掉。"
+      ]
+    },
+    {
+      "title": "相关还是非相关：内层跑一次，还是每行跑一次",
+      "body": "判据只有一条：子查询里有没有**引用外层的列**。`(SELECT avg(salary) FROM emp)` 不引用外层，是非相关，整段算一次；`FROM emp x WHERE x.dept_id = e.dept_id` 引用了 `e.dept_id`，是相关，外层每行都要重算。\n\n计划写得很直白：非相关是 `SCALAR SUBQUERY 1`，与外层 `SCAN` 平级；相关是 `CORRELATED SCALAR SUBQUERY 1`，里面套着 `SCAN x`——内层被**嵌进了循环**。\n\n代价能测：两表各 200 行，用注册的计数函数统计内层调用次数，相关写法实跑 40000 次（正好 200 × 200），非相关只有 200 次。外层一百万行时就是一亿次内层扫描，而最终只输出几行，没人会怀疑它慢。\n\n常见优化是改写成派生表 + `JOIN`：相关版实跑 1 行，改写后仍 1 行。但**别假设改写一定更快**——关联列有索引时内层是 `SEARCH d USING INTEGER PRIMARY KEY`，单次接近常数，改写只是让 SQL 变长。要不要改看计划，不看心情。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO dept (id, name) VALUES (1,'rd'), (2,'sales'), (3,'hr');\nCREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, mgr_id INTEGER, salary INTEGER);\nINSERT INTO emp (id, name, dept_id, mgr_id, salary) VALUES\n  (1,'ann',1,NULL,12000), (2,'bob',1,1,9000), (3,'cid',2,1,7000),\n  (4,'dan',NULL,1,7000), (5,'eve',9,2,NULL);\n\n-- 1) 非相关：整段只算一次\nSELECT avg(salary) FROM emp;\n-- 实跑：8750.0\nSELECT count(*) FROM emp WHERE salary > (SELECT avg(salary) FROM emp);\n-- 实跑：2（ann 12000、bob 9000 高于全公司均值）\n\n-- 2) 相关：每行按自己的部门重算\nSELECT count(*) FROM emp e\nWHERE e.salary > (SELECT avg(salary) FROM emp x WHERE x.dept_id = e.dept_id);\n-- 实跑：1（rd 均值 10500，只有 ann 过线；dan、eve 的部门均值为 NULL，比较得 unknown 被丢掉）\n\n-- 3) 计划里能看见「内层挂在循环里」\nEXPLAIN QUERY PLAN\nSELECT name FROM emp e WHERE salary > (SELECT avg(salary) FROM emp x WHERE x.dept_id = e.dept_id);\n-- 实跑：SCAN e / CORRELATED SCALAR SUBQUERY 1 / SCAN x\nEXPLAIN QUERY PLAN\nSELECT name FROM emp WHERE salary > (SELECT avg(salary) FROM emp);\n-- 实跑：SCAN emp / SCALAR SUBQUERY 1 / SCAN emp（第二处 SCAN 与外层平级，只跑一次）\n\n-- 4) 改写成派生表 + JOIN，结果不变\nSELECT count(*) FROM emp e\nJOIN (SELECT dept_id, avg(salary) AS a FROM emp GROUP BY dept_id) t ON t.dept_id = e.dept_id\nWHERE e.salary > t.a;\n-- 实跑：1\n",
+      "codeLang": "sql",
+      "tips": [
+        "子查询里出现外层的表别名，就按「外层行数 × 内层代价」估一遍，再决定要不要改写。",
+        "`EXPLAIN QUERY PLAN` 里出现 `CORRELATED` 就说明内层在循环里；没有这个词才是整段算一次。",
+        "改写后先对行数：相关版与 `JOIN` 版必须一模一样，不一样说明语义被改掉了。"
+      ],
+      "pitfalls": [
+        "把小表上的相关子查询当无害：测试库 5 行、线上 200 万行，同一句 SQL 从毫秒变分钟。",
+        "以为「改写成 `JOIN` 一定更快」，内层关联列本来就有索引时，改写只增加了维护负担。",
+        "相关子查询里忘写关联条件，内层退化成整表扫描，代价再乘上外层行数。"
+      ]
+    },
+    {
+      "title": "CTE：给步骤起名，以及一个不该有的性能期待",
+      "body": "`WITH` 的第一个价值是**命名**：同一中间结果用两次，定义只写一遍。`WITH t AS (SELECT dept_id, avg(salary) AS a FROM emp GROUP BY dept_id) SELECT count(*) FROM t a JOIN t b ON a.dept_id = b.dept_id` 实跑 3 行；抄两遍定义的嵌套写法结果一样，但改口径要改两处。\n\n第二个价值是**递归**：`WITH RECURSIVE chain(id, name, lvl)` 从 `mgr_id IS NULL` 的 `ann` 起，每轮用 `e.mgr_id = c.id` 接下一层，实跑 5 行、层级 0/1/2 是 1/3/1。\n\n**「用 CTE 优化性能」是没根据的期待**：物化由实现决定。sqlite 里被引用两次的 CTE 计划出现 `MATERIALIZE t`，单次引用写 `AS NOT MATERIALIZED` 则是 `CO-ROUTINE t`（下方实跑）；MySQL 8 也有 merge 与 materialize 两套规则（未实跑）。CTE 是写法，不是优化器提示；递归忘写终止条件更不会报错，实跑要在 1000 步处强行打断才拿到 `interrupted`。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO dept (id, name) VALUES (1,'rd'), (2,'sales'), (3,'hr');\nCREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, mgr_id INTEGER, salary INTEGER);\nINSERT INTO emp (id, name, dept_id, mgr_id, salary) VALUES\n  (1,'ann',1,NULL,12000), (2,'bob',1,1,9000), (3,'cid',2,1,7000),\n  (4,'dan',NULL,1,7000), (5,'eve',9,2,NULL);\n\n-- 1) 命名步骤：定义一次，引用两次\nWITH t AS (SELECT dept_id, avg(salary) AS a FROM emp GROUP BY dept_id)\nSELECT count(*) FROM t a JOIN t b ON a.dept_id = b.dept_id;\n-- 实跑：3（分组 1、2、9 各自配上自己；NULL 组配不上）\nWITH t AS (SELECT dept_id, avg(salary) AS a FROM emp GROUP BY dept_id)\nSELECT count(*) FROM t;\n-- 实跑：4（NULL、1、2、9 四个分组）\n\n-- 2) 递归：从没有上级的 ann 起，逐层往下接\nWITH RECURSIVE chain(id, name, lvl) AS (\n  SELECT id, name, 0 FROM emp WHERE mgr_id IS NULL\n  UNION ALL\n  SELECT e.id, e.name, c.lvl + 1 FROM emp e JOIN chain c ON e.mgr_id = c.id\n)\nSELECT id, name, lvl FROM chain ORDER BY lvl, id;\n-- 实跑：(1,ann,0) (2,bob,1) (3,cid,1) (4,dan,1) (5,eve,2)\n\n-- 3) 物化与否由实现决定：同一段定义，计划就换了\nEXPLAIN QUERY PLAN\nWITH t AS (SELECT dept_id, avg(salary) AS a FROM emp GROUP BY dept_id)\nSELECT count(*) FROM t a JOIN t b ON a.dept_id = b.dept_id;\n-- 实跑：MATERIALIZE t / SCAN emp / USE TEMP B-TREE FOR GROUP BY / SCAN a /\n--       BLOOM FILTER ON b (dept_id=?) / SEARCH b USING AUTOMATIC COVERING INDEX (dept_id=?)\nEXPLAIN QUERY PLAN\nWITH t AS NOT MATERIALIZED (SELECT dept_id, avg(salary) AS a FROM emp GROUP BY dept_id)\nSELECT count(*) FROM t;\n-- 实跑：CO-ROUTINE t / SCAN emp / USE TEMP B-TREE FOR GROUP BY / SCAN t\n",
+      "codeLang": "sql",
+      "tips": [
+        "三层嵌套的子查询先抽成两个 CTE 再读：每层一个名字，出问题能定位到是哪一步。",
+        "递归 CTE 必须三样齐：起点、`UNION ALL` 的推进、`WHERE` 里的终止条件（`n < 100`、`lvl < 5`）。",
+        "怀疑 CTE 的代价就看计划里的 `MATERIALIZE` / `CO-ROUTINE`，别凭「看起来更简洁」下结论。"
+      ],
+      "pitfalls": [
+        "把「改成 CTE 会更快」写进优化方案，实际只是把嵌套括号换成 `WITH`，计划一行没变。",
+        "递归只写了起点和推进，漏掉终止条件，查询挂死而不是报错。",
+        "以为 CTE 一定只算一次，连续引用三次后才发现内层被内联执行了三遍。"
+      ]
+    },
+    {
+      "title": "改写要点：NOT IN 换 NOT EXISTS，别名与同表更新",
+      "body": "**一、`NOT IN` 撞 NULL 会变空集。** 「找出没有部门的员工」：`dept_id NOT IN (SELECT id FROM dept)` 实跑 1 行，只有 `eve`；`dan` 因 `dept_id IS NULL` 得 unknown 被丢掉，`NOT EXISTS` 实跑 2 行才对——`NOT IN` 展开是 `NOT(x=1 OR x=2 OR x=3)`，一项 unknown 就传染全式。内层带 NULL 更狠：`dept_id NOT IN (SELECT mgr_id FROM emp)` 实跑 **0 行**，加 `WHERE mgr_id IS NOT NULL` 才回到 1 行。**子查询列可能为 NULL 时写 `NOT EXISTS` 或先滤 NULL**。\n\n**二、`FROM` 子查询要别名。** sqlite 允许不带别名（实跑 2 行），MySQL 报 ERROR 1248（未实跑）——本地能跑、上线语法错。\n\n**三、`UPDATE`/`DELETE` 的 `WHERE` 引同表**：sqlite 放行（实跑 12000→12100、9000→9100），MySQL 报 ERROR 1093（未实跑），得包成派生表再 `JOIN`。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO dept (id, name) VALUES (1,'rd'), (2,'sales'), (3,'hr');\nCREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, mgr_id INTEGER, salary INTEGER);\nINSERT INTO emp (id, name, dept_id, mgr_id, salary) VALUES\n  (1,'ann',1,NULL,12000), (2,'bob',1,1,9000), (3,'cid',2,1,7000),\n  (4,'dan',NULL,1,7000), (5,'eve',9,2,NULL);\n\n-- 1) 找没有部门的员工：NOT IN 漏掉 NULL 键那一行\nSELECT count(*) FROM emp WHERE dept_id NOT IN (SELECT id FROM dept);\n-- 实跑：1（只有 eve 的 9；dan 的 NULL 得 unknown，不算 TRUE）\nSELECT count(*) FROM emp e WHERE NOT EXISTS (SELECT 1 FROM dept d WHERE d.id = e.dept_id);\n-- 实跑：2（dan 的 NULL 键与 eve 的悬空键都算「没有部门」）\n\n-- 2) 内层带 NULL：NOT IN 直接变空集\nSELECT count(*) FROM emp WHERE dept_id NOT IN (SELECT mgr_id FROM emp);\n-- 实跑：0（内层列表里有 ann 的 NULL，整个 NOT IN 恒 unknown）\nSELECT count(*) FROM emp WHERE dept_id NOT IN (SELECT mgr_id FROM emp WHERE mgr_id IS NOT NULL);\n-- 实跑：1（先滤掉 NULL，才回到「eve 的 9 不在上级列表里」）\n\n-- 3) FROM 里的子查询：sqlite 不强制别名（MySQL 报 1248，未实跑）\nSELECT count(*) FROM (SELECT id FROM emp WHERE salary > 8000);\n-- 实跑：2\n\n-- 4) UPDATE 的 WHERE 引同表：sqlite 直接放行（MySQL 报 1093，未实跑）\nUPDATE emp SET salary = salary + 100 WHERE dept_id IN (SELECT id FROM dept WHERE name = 'rd');\nSELECT id, salary FROM emp WHERE id IN (1, 2);\n-- 实跑：(1,12100) (2,9100)\n",
+      "codeLang": "sql",
+      "tips": [
+        "`NOT IN` 只用在内层能保证 `NOT NULL` 的列上（主键，或 `WHERE col IS NOT NULL` 之后）。",
+        "「不存在」类需求统一写 `NOT EXISTS (SELECT 1 FROM ... WHERE 关联条件)`，语义不受 NULL 影响。",
+        "`FROM` 子查询一律起别名；`UPDATE`/`DELETE` 需要同表判断时先包派生表——两个库都能跑的写法才叫写法。"
+      ],
+      "pitfalls": [
+        "生产上补了一条 `mgr_id` 为 NULL 的数据，「没有上级的人」报表从 1 行默默变成 0 行。",
+        "本地 sqlite 里 `FROM (SELECT ...)` 不带别名跑得通，上线 MySQL 报 1248。",
+        "在 MySQL 上写 `UPDATE t SET ... WHERE id IN (SELECT id FROM t ...)`，报 1093 才发现要包一层。"
+      ]
+    },
+    {
+      "title": "三个真错，只有行数不对",
+      "body": "三个错都过语法检查、都不抛异常——只有数字错。\n\n**错一：`NOT IN` 撞 NULL，1 行变 0 行。** `dept_id NOT IN (SELECT mgr_id FROM emp)` 实跑 0 行，本该找到 1 个（`eve` 的 9）。内层有 `ann` 的 `mgr_id IS NULL`，`x = NULL` 得 unknown，`NOT IN` 展开成一串 `OR`，unknown 传染全式；它只在子查询列真出现 NULL 时才炸。\n\n**错二：标量位置给多行，sqlite 静默取第一行。** `SELECT (SELECT name FROM emp WHERE dept_id = 1)` 实跑 `ann`，不报错；`WHERE salary = (SELECT salary FROM emp WHERE dept_id = 1)` 实跑 1 行，换 `IN` 实跑 2 行，差的 `bob` 被第一行吃掉。\n\n**错三：`EXISTS` 忘写关联条件，子查询退化成常量。** `WHERE NOT EXISTS (SELECT 1 FROM dept d)` 与 `emp` 无关，实跑 0 行；补上 `d.id = e.dept_id` 才是 2 行。\n\n防法：每个子查询问一句**它引用外层列了吗**，引用了就手算外层行数 × 内层代价。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO dept (id, name) VALUES (1,'rd'), (2,'sales'), (3,'hr');\nCREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, mgr_id INTEGER, salary INTEGER);\nINSERT INTO emp (id, name, dept_id, mgr_id, salary) VALUES\n  (1,'ann',1,NULL,12000), (2,'bob',1,1,9000), (3,'cid',2,1,7000),\n  (4,'dan',NULL,1,7000), (5,'eve',9,2,NULL);\n\n-- 错一：NOT IN 撞上 NULL，1 行变 0 行\nSELECT count(*) FROM emp WHERE dept_id NOT IN (SELECT mgr_id FROM emp);\n-- 实跑：0\nSELECT count(*) FROM emp WHERE dept_id = 9;\n-- 实跑：1（本该找到的这个答案被 NULL 吃掉了）\n\n-- 错二：标量位置给多行，sqlite 静默取第一行\nSELECT (SELECT name FROM emp WHERE dept_id = 1);\n-- 实跑：ann（dept 1 有两行，只取第一行，不报错）\nSELECT count(*) FROM emp WHERE salary = (SELECT salary FROM emp WHERE dept_id = 1);\n-- 实跑：1\nSELECT count(*) FROM emp WHERE salary IN (SELECT salary FROM emp WHERE dept_id = 1);\n-- 实跑：2（bob 的 9000 本该算进来）\n\n-- 错三：EXISTS 漏写关联条件，子查询与主查询无关\nSELECT count(*) FROM emp e WHERE NOT EXISTS (SELECT 1 FROM dept d);\n-- 实跑：0（dept 非空，NOT EXISTS 恒假）\nSELECT count(*) FROM emp e WHERE NOT EXISTS (SELECT 1 FROM dept d WHERE d.id = e.dept_id);\n-- 实跑：2\n",
+      "codeLang": "sql",
+      "tips": [
+        "子查询上线前跑两个数：相关版的行数、等价 `JOIN` 版的行数，必须一致。",
+        "看到 `= (SELECT ...)` 先怀疑，改成 `IN` 对一次行数，差出来的就是被静默丢掉的行。",
+        "`EXISTS` 里的 `FROM` 紧跟着就把关联条件写上，中间别留空行，否则条件最容易被删掉。"
+      ],
+      "pitfalls": [
+        "测试环境 `mgr_id` 全有值，`NOT IN` 一直正常；线上出现第一条 NULL 后报表清零。",
+        "把 `= (SELECT ...)` 当成「等于那组值里的任意一个」，实际只等于第一行。",
+        "`NOT EXISTS` 漏关联条件后恒为空集，被当成「业务上确实没有这种数据」。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "kp_id": "D1.10.008.001",
+  "sections": [
+    {
+      "title": "值类别：有名字的变量是左值，临时量才是右值",
+      "body": "判断一个表达式是左值还是右值，最省事的判据是**能不能取地址**：`x`、`*p`、`v[0]`、`++i` 都能 `&`，是左值（glvalue）；`1`、`x + 1`、`make()` 返回的临时对象取不到地址，是右值。所以 `T&&` 不是一种「新类型」，而是一道**筛选器**：它只肯绑右值，绑不上左值，重载决议因此可以按「传进来的是不是临时量」分出两条路。\n\n但 `T&&` 后面一旦写上变量名，性质就反转了：`int&& r = 1;` 里 `r` 确实绑着临时量，可 `r` 有名字、有地址，`&r` 合法，在表达式中它就是一个**左值**。标准这样定不是为了绕人：临时量已经交给 `r` 保管，如果 `r` 还能被当右值随手搬走，一次普通的 `f(r)` 之后 `r` 就成了空壳。\n\n于是「参数明明写了 `T&&`，为什么函数体里还要 `std::move`」有了答案：`T&&` 只决定**谁能进来**；进来之后形参名一律按左值处理，要把它重新表达成右值得再转换一次，而 `std::move` 做的恰好就是这次转换。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[basic.lval]（左值可取地址、纯右值是临时量）、§[dcl.init.ref]（非 const 右值引用只能绑右值）\n#include <iostream>\n#include <utility>\n\nvoid take(int&& r) {\n    std::cout << \"take(int&&) 收到 \" << r << std::endl;\n    r = 99;                                    // r 有名字 -> 是左值，可以读也可以写\n    std::cout << \"&r 合法，值为 \" << static_cast<const void*>(&r) << std::endl;\n}\n\nint main() {\n    int x = 7;\n    // take(x);              // 编译错误：右值引用绑不上左值\n    take(std::move(x));      // 正确：把左值表达式重新表示成右值\n\n    int&& r = 1;             // 右值引用绑定一个临时量\n    r += 1;                  // 用法和普通 int 没有区别\n    std::cout << \"r = \" << r << std::endl;\n    int* p = &r;             // 若 r 是右值，这一行不可能编译通过\n    std::cout << \"sizeof(p) = \" << sizeof(p) << std::endl;\n    return 0;\n}\n\n// 预期输出：take(int&&) 收到 7 / &r 合法，值为 <某个合法地址> / r = 2 / sizeof(p) = 8\n//   依据：§[basic.lval] 规定具名右值引用变量是左值，因此 &r 合法；\n//   §[dcl.init.ref] 规定非 const 右值引用不能绑定左值，所以 take(x) 必须编译失败。\n//   地址的具体数值依赖栈布局，标准不作规定。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "写重载时把 `f(const T&)` 与 `f(T&&)` 成对提供，调用点就按值类别自动分流；只给 `T&&` 版本会让所有左值实参编译失败。",
+        "判断一个值能不能被 move，不看它是不是 `T&&` 类型，看它**有没有名字**：有名字的变量一律当左值，包括 `const` 的和引用本身。",
+        "右值引用变量可以取地址、可以赋值、可以反复使用；它只表示「绑定的是临时量」，没有「用一次就报废」的语义。"
+      ],
+      "pitfalls": [
+        "「参数写成 `T&&`，函数体里直接传给下一个函数」：形态是 `void log(T&& s) { sink(s); }`；表现是要么编译失败（`s` 是左值，`sink(T&&)` 拒收），要么悄悄走进拷贝版重载。容易发生是因为 `T&&` 在模板里是转发引用、在非模板里是纯右值引用，两处规则完全不同，而写法一字不差。",
+        "把 `T&&` 当「T 的引用」用，写 `T&& f() { T t; return std::move(t); }`：返回的是指向已销毁局部量的引用，调用方一读就是 UB，编译期顶多一条警告。",
+        "以为 `std::move(x)` 之后 `x` 立刻不可用：对 `int`、指针这类没有移动构造的类型，它只是把表达式变成 xvalue，`x` 的值一个字节都没变。"
+      ]
+    },
+    {
+      "title": "移动构造接管的是指针，不是数据：O(1) 与「有效但未指定」",
+      "body": "拷贝一个有 n 字节缓冲的对象要「申请新内存 + 逐字节复制」，O(n)。移动只做三件事：把源里的指针和长度接过来、把源改成可安全析构的空态、返回。**O(1)**，与数据量无关。`std::vector` 扩容因此从「拷贝 n 个元素」变成「搬 n 个指针」，`push_back` 的均摊 O(1) 就建立在这上面。\n\n第二步不能省。源对象在移动之后照样会走析构，如果它的指针还指着已经交给新主人的那块内存，析构就是 **double free**。所以移动构造必须把源置成**有效但未指定**（valid but unspecified）状态：能析构、能重新赋值，但**不该读它的值**。标准库实现通常直接清空（移走后的 `std::string` 是空串、`std::vector` 的 `size()` 是 0），这是实现选择而不是语言保证——把「被移动对象一定是空的」写进业务判断，换个标准库或换个类型就会翻车。\n\n`noexcept` 也不是装饰：`vector` 扩容要保证强异常安全，只有当元素的移动构造被声明为 `noexcept` 时它才敢移动，否则宁可退回复制，性能掉一个数量级而编译零警告。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[class.copy.ctor]、§[class.copy.assign]（移动操作接管资源并把源置于可析构状态）、\n//       §[container.requirements.general]（扩容优先移动 noexcept 的元素，否则退回拷贝）\n#include <cstddef>\n#include <iostream>\n#include <utility>\n#include <vector>\n\nclass Buffer {\npublic:\n    explicit Buffer(std::size_t n) : data_(new char[n]), n_(n) {\n        std::cout << \"分配 \" << n_ << \" 字节\" << std::endl;\n    }\n    ~Buffer() { delete[] data_; }\n\n    Buffer(const Buffer& o) : data_(new char[o.n_]), n_(o.n_) {      // O(n)\n        for (std::size_t i = 0; i < n_; ++i) data_[i] = o.data_[i];\n        std::cout << \"拷贝 \" << n_ << \" 字节\" << std::endl;\n    }\n    Buffer(Buffer&& o) noexcept : data_(o.data_), n_(o.n_) {         // O(1)：只搬指针\n        o.data_ = nullptr;                                          // 源置空，否则析构 double free\n        o.n_ = 0;\n        std::cout << \"移动（搬指针）\" << std::endl;\n    }\n    Buffer& operator=(Buffer&& o) noexcept {\n        if (this != &o) {\n            delete[] data_;                  // 先还掉自己的旧资源\n            data_ = o.data_;\n            n_ = o.n_;\n            o.data_ = nullptr;\n            o.n_ = 0;\n        }\n        return *this;\n    }\n    std::size_t size() const { return n_; }\n\nprivate:\n    char* data_;\n    std::size_t n_;\n};\n\nint main() {\n    Buffer big(4096);\n    Buffer moved(std::move(big));            // 一次指针赋值，4096 字节没有被复制\n    std::cout << \"moved.size=\" << moved.size()\n              << \" big.size=\" << big.size() << std::endl;   // 源只剩空态\n\n    std::vector<Buffer> v;\n    v.push_back(Buffer(64));                 // 临时量被移进容器\n    v.emplace_back(128);                     // 触发扩容：旧元素被移动而不是拷贝\n    std::cout << \"v.size()=\" << v.size() << std::endl;\n    return 0;\n}\n\n// 预期输出：\n//   分配 4096 / 移动（搬指针） / moved.size=4096 big.size=0\n//   分配 64 / 移动（搬指针）        <- push_back 把临时 Buffer 移进容器\n//   分配 128 / 移动（搬指针）       <- emplace_back 扩容时搬迁旧元素\n//   v.size()=2\n//   依据：§[class.copy.ctor] 的移动构造只初始化成员，不触碰数据本身；\n//   delete[] nullptr 是合法空操作，所以置空后的源仍能安全析构。\n//   最后两行的先后取决于实现（先构造新元素还是先搬旧元素由库决定）。\n//   把移动构造上的 noexcept 去掉，扩容那一步会变成打印「拷贝 64 字节」——这就是 noexcept 的实际作用。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "移动构造与移动赋值都标 `noexcept`：`vector` 只在移动构造 noexcept 时于扩容中移动元素，漏标就静默退回拷贝。",
+        "「源一定是空的」是标准库的常见实现，不是语言保证；要在自己代码里依赖这一点，就得在移动操作里显式置空。",
+        "移动赋值先 `if (this != &o)` 再 `delete[] data_`：`std::swap`、`std::sort` 的内部实现会制造出自移动赋值的场景。"
+      ],
+      "pitfalls": [
+        "移动构造只搬指针不置空源：形态是 `Buffer(Buffer&& o) : data_(o.data_), n_(o.n_) {}`；表现是程序退出时 double free 或随机堆崩溃，而移动语义「看起来能用」而且跑得很快，单测很难触发。容易发生是因为拷贝构造写习惯了，忘了源对象随后也会析构。",
+        "移动后继续读源：`v2 = std::move(v1); if (v1.size() > 0)`；表现是分支恒假（libstdc++ 把源清空），换成不清空的实现就变成读到垃圾，「有效但未指定」听起来像「还能用」，其实只保证「能析构」。",
+        "移动构造漏写 `noexcept`：形态是 `Buffer(Buffer&& o)`（默认 noexcept(false)）；表现是 `push_back` 扩容时静默改调拷贝构造、O(1) 变 O(n)，没有任何工具在你漏写时报错，只有压测内存曲线能看出来。"
+      ]
+    },
+    {
+      "title": "`std::move` 只是一次 `static_cast<T&&>`，搬字节的是被选中的构造函数",
+      "body": "`std::move` 的实现基本就是 `static_cast<std::remove_reference_t<T>&&>(t)`：它**一个字节都不搬**，只在类型层面把表达式从 lvalue 改写成 xvalue，让重载决议去挑 `T&&` 那个重载。真正干活的是随后被选中的移动构造/移动赋值；目标类型若没有移动版本，`std::move` 之后什么也没发生。\n\n**对 `const` 对象 move 会静默退化成拷贝。** `const std::string s = ...; auto d = std::move(s);` 里 `std::move(s)` 的类型是 `const std::string&&`，而移动构造的形参是 `std::string&&`——`const` 右值引用绑不上非 const 右值引用，重载决议只能落到 `const std::string&` 的拷贝构造。代码编得过、跑得对，代价藏在 memcpy 里。`const` 成员、返回 `const T` 的函数、`const T&` 形参，都是同一个陷阱。\n\n**trivially copyable 的类型没有「移动」可言。** `int`、`double`、裸指针的移动构造就是拷贝构造（逐成员搬，本来就没有间接资源），`std::move` 生成的机器码和拷贝完全一致。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[class.copy.ctor]（按引用绑定的优劣选择拷贝/移动构造）、§[expr.static.cast]；\n//       cppreference: std::move 等价于 static_cast<std::remove_reference_t<T>&&>(t)\n#include <iostream>\n#include <string>\n#include <type_traits>\n#include <utility>\n\nstruct Traced {\n    std::string tag;\n    explicit Traced(std::string t) : tag(std::move(t)) {}\n    Traced(const Traced& o) : tag(o.tag) { std::cout << \"拷贝构造\" << std::endl; }\n    Traced(Traced&& o) noexcept : tag(std::move(o.tag)) { std::cout << \"移动构造\" << std::endl; }\n};\n\nint main() {\n    Traced a(\"payload\");\n    Traced b = std::move(a);            // 走移动构造\n\n    const Traced ca(\"const-payload\");\n    Traced c = std::move(ca);           // 编译通过，实际走的是拷贝构造\n\n    std::string s = \"hello\";\n    const std::string cs = s;\n    std::string d1 = std::move(s);      // 移动：s 被搬空\n    std::string d2 = std::move(cs);     // 拷贝：cs 原封不动\n\n    std::cout << \"s=[\" << s << \"] cs=[\" << cs << \"] d1=[\" << d1\n              << \"] d2=[\" << d2 << \"]\" << std::endl;\n    std::cout << \"int 可平凡复制: \" << std::is_trivially_copyable_v<int>\n              << \" Traced 可平凡复制: \" << std::is_trivially_copyable_v<Traced> << std::endl;\n    return 0;\n}\n\n// 预期输出：\n//   移动构造 / 拷贝构造\n//   s=[] cs=[hello] d1=[hello] d2=[hello]\n//   int 可平凡复制: 1 Traced 可平凡复制: 0\n//   依据：std::move(ca) 的类型是 const Traced&&，绑不到形参 Traced&&，\n//   只能落到 const Traced& 的拷贝构造——这一步编译期没有任何诊断。\n//   s 变空是 libstdc++ 的实现状态，标准只保证「有效但未指定」。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "判断某个实参到底会走移动还是拷贝，看 `std::move(x)` 的完整类型就够：带 `const` 的一定退化成拷贝。",
+        "在接口文档里把 `std::move` 当「所有权转移」的语义标记可以，但别指望它自己做事：对象是否真被搬空取决于目标类型有没有移动构造。",
+        "给容器或包装器传「明确要被搬走」的对象时写 `std::move(x)`，传「只是借用」的对象就保持左值——这一步选择比后续所有微优化都重要。"
+      ],
+      "pitfalls": [
+        "对 `const` 成员或常量对象 move：形态是 `return std::move(member_);`（`member_` 是 `const std::string`）或 `auto d = std::move(constObj);`；表现是编译通过、性能退回深拷贝，profile 里只看到成片的 memcpy。容易发生是因为 `const` 成员看起来「更安全」，而退化发生在重载决议里，代码上毫无痕迹。",
+        "以为 `std::move` 会立刻清空源：形态是写完 `auto b = std::move(a);` 就断言 `a.empty()`；表现是对 `std::string` 恰好成立于是测试通过，对 `int` 或自定义类型完全不成立，换类型就崩。",
+        "对同一个对象连续 move 两次并期望两次都拿到数据：第二次拿到的是空态或未指定值，而两次 `std::move` 都「编译通过、看起来对称」。"
+      ]
+    },
+    {
+      "title": "复制消除优先于移动：`return std::move(w)` 是反优化",
+      "body": "`Widget w; ...; return w;` 里，编译器可以把 `w` 直接构造在调用方接收返回值的位置上，一个构造、零次移动、零次拷贝，这就是 NRVO（具名返回值优化）。它**优先于移动**：能消除就根本不会去调移动构造。C++17 更进一步，对 `return Widget(...)` 这种纯右值返回，消除是标准**要求**的，`-fno-elide-constructors` 也改不了这一步。\n\n`return std::move(w);` 把这扇门关上：返回的表达式成了「对 `w` 的右值引用调用」，不在允许消除的形状里（纯右值、或直接写局部变量名），于是必定真的调一次移动构造。所以 `return w;` 的最好情况是 0 次移动，`return std::move(w);` 的最好情况就是 1 次——它把上限变成了下限。对移动构造里有几个判断加一次 `delete` 的类型，这是白送的函数调用；若移动构造没标 `noexcept`，元素放进 `vector` 还会被 `std::move_if_noexcept` 判成「移动不安全」而退回复制。\n\nGCC 的 `-Wpessimizing-move` 与 Clang 的同名警告专门抓这个形状，`-Wall` 里就有。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[class.copy.elision]（复制消除的允许/强制场景、返回局部变量时的隐式移动）、\n//       §[class.copy.ctor]；GCC 文档 -Wpessimizing-move\n#include <iostream>\n#include <utility>\n#include <vector>\n\nstruct Widget {\n    std::vector<int> data{1, 2, 3};\n    Widget() { std::cout << \"构造\" << std::endl; }\n    Widget(const Widget& o) : data(o.data) { std::cout << \"拷贝\" << std::endl; }\n    Widget(Widget&& o) noexcept : data(std::move(o.data)) { std::cout << \"移动\" << std::endl; }\n};\n\nWidget good() {\n    Widget w;\n    return w;                  // 具名返回值：编译器做 NRVO，零次移动\n}\n\nWidget bad() {\n    Widget w;\n    return std::move(w);       // 返回的是 xvalue 表达式，NRVO 不适用：必定一次移动\n}\n\nint main() {\n    std::cout << \"--- good() ---\" << std::endl;\n    Widget a = good();\n    std::cout << \"--- bad() ---\" << std::endl;\n    Widget b = bad();\n    std::cout << \"--- 按值返回纯右值 ---\" << std::endl;\n    Widget c = Widget();       // C++17 强制消除，构造一次\n    std::cout << a.data.size() << \" \" << b.data.size() << \" \" << c.data.size() << std::endl;\n    return 0;\n}\n\n// 预期输出（GCC 13 / Clang 17，-O0 下典型行为）：\n//   --- good() --- / 构造\n//   --- bad() --- / 构造 / 移动\n//   --- 按值返回纯右值 --- / 构造\n//   3 3 3\n//   依据：§[class.copy.elision] 允许编译器把具名局部对象的构造直接放在返回值位置，\n//   这一步在 -O0 下主流编译器也会做；std::move(w) 是调用表达式，不在允许消除的形状里，\n//   所以 bad() 的那次移动必然发生。C++17 对 Widget() 这种纯右值要求消除，\n//   -fno-elide-constructors 只影响可选的消除，改不了它。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "只有「直接返回局部变量名」和「返回纯右值」两种形状能吃到消除；包一层 `std::move`、`static_cast`、条件表达式，或写成加括号的 `return (w);`（GCC/Clang 会放弃 NRVO），都会让消除失效。",
+        "把 `-Wall -Wextra` 打上并不够，`-Wpessimizing-move` 与 `-Wredundant-move` 要显式确认在编译选项里，几乎不会误报，可以直接当错误处理。",
+        "例外是返回**成员**：成员不是自动对象，享受不到隐式移动，`return std::move(member_);` 在这里才是对的——同一条规则对局部变量和成员结论相反。"
+      ],
+      "pitfalls": [
+        "`return std::move(local);`：形态是「怕编译器不移动，手动补一个」；表现是 NRVO 被取消、每次返回多一次移动构造，若移动构造没标 noexcept，放进容器还可能退化成拷贝；`-Wpessimizing-move` 会直接点名。容易发生是因为这条建议在 C++11/14 时代对某些编译器确实有效，之后被大量博客固化成「最佳实践」。",
+        "把「移动一定比拷贝快」当默认假设：对只有几个 `int` 成员的小结构体，移动与拷贝生成的代码完全一样，多写的移动构造反而抑制了隐式拷贝、让类型不再可平凡复制、连 `memcpy` 式序列化都用不了（对应 `std::is_trivially_copyable_v` 变 false）。",
+        "在构造函数里「顺手」把返回值包一层 `std::move` 来「保证不拷贝」，结果这个函数被内联进热循环后，每次返回都多一次函数调用与一次指针交换，profile 上只表现为「莫名其妙慢 5%」。"
+      ]
+    },
+    {
+      "title": "完美转发：转发引用 `T&&` 配 `std::forward<T>` 才保留值类别",
+      "body": "`std::move` 是**无条件**转右值，`std::forward<T>` 是**有条件**的：只有实参本来是左值时它才保持左值。前提是形参必须是转发引用——`T&&` 出现在模板参数且需要推导的位置（`template <class T> void f(T&&)`、`auto&&`）。这时 `T` 按引用折叠推导：传左值 `x` 得 `T = X&`，`T&&` 折叠成 `X&`；传右值得 `T = X`，形参就是 `X&&`。于是同一个函数同时收两种值类别，而**形参名依旧是左值**，想原样传出去只能 `std::forward<T>(x)`。\n\n在通用引用函数里直接写 `std::move(x)` 是明确的 bug：左值调用方传进来的对象会在函数内部被搬空，调用方毫不知情，编译器也不会警告——因为「无条件移动」在语法上完全合法。`std::move` 在包装函数里唯一正当的场合是参数**按值**收下的情况（`void f(std::string s)`）：那份副本只属于函数自己，转成右值交出去不伤任何人。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[temp.deduct.call]（转发引用的推导与引用折叠）、§[forward]（有条件转换）\n#include <iostream>\n#include <string>\n#include <type_traits>\n#include <utility>\n\nvoid sink(const std::string& s) { std::cout << \"sink(const&) [\" << s << \"]\" << std::endl; }\nvoid sink(std::string&& s)      { std::cout << \"sink(&&)     [\" << s << \"]\" << std::endl; }\n\ntemplate <class T>\nvoid good(T&& v) {                 // 转发引用：T 推导成 string& 或 string\n    sink(std::forward<T>(v));\n}\n\ntemplate <class T>\nvoid bad(T&& v) {\n    sink(std::move(v));            // 无条件转右值：连左值调用方的对象一起搬走\n}\n\ntemplate <class T>\nvoid show() { std::cout << \"(T 是引用类型: \" << std::is_reference_v<T> << \")\" << std::endl; }\n\nint main() {\n    std::string a = \"左值\";\n    good(a);                       // T = string&  -> 走 const& 版本\n    good(std::string(\"右值\"));     // T = string   -> 走 && 版本\n\n    std::string b = \"会被偷走\";\n    std::cout << \"bad(b) 之前 b=[\" << b << \"]\" << std::endl;\n    bad(b);                        // 编译通过，b 被 move 进 sink 的右值版本\n    std::cout << \"bad(b) 之后 b=[\" << b << \"]\" << std::endl;\n\n    show<std::string&>();\n    show<std::string>();\n    return 0;\n}\n\n// 预期输出：\n//   sink(const&) [左值]\n//   sink(&&)     [右值]\n//   bad(b) 之前 b=[会被偷走]\n//   sink(&&)     [会被偷走]\n//   bad(b) 之后 b=[]                <- 调用方的对象被搬空，这才是 bug\n//   (T 是引用类型: 1) / (T 是引用类型: 0)\n//   依据：§[temp.deduct.call] 对转发引用做引用折叠，左值实参推出 T = string&，\n//   std::forward<string&> 返回左值；b 变空是 libstdc++ 的实现状态，标准只保证「有效但未指定」。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "只有「模板参数且不做其他推导」的 `T&&` 才是转发引用；`const T&&`、`std::vector<T>&&`、以及类模板成员里 `T` 已由类固定的 `T&&`，都是普通右值引用，会拒绝左值。",
+        "`std::forward<T>` 的模板参数必须是本函数推导出来的那个 `T`；写成 `std::forward<std::string>(v)` 就等价于无条件转右值，和 `std::move` 没有区别。",
+        "转发只在最后一层落地才有收益：一路 `std::forward` 到 `emplace_back` 的构造函数调用点，才能省掉中间那次临时对象。"
+      ],
+      "pitfalls": [
+        "通用引用函数里对参数直接 `std::move`：形态是 `template <class T> void push(T&& v) { store(std::move(v)); }`；表现是左值调用方传进来的 `std::string` 被静默清空，调用方后续读到空串，编译器没有任何警告。容易发生是因为「`T&&` 就等于右值」这个直觉，而且函数签名看起来完全正常。",
+        "范围 for 里对元素无条件 move：`for (auto&& x : v) { sink(std::move(x)); }` 遍历一遍之后容器里全是空元素，逻辑错得很晚才被发现，而且没有编译期提示。",
+        "在返回 `T&&` 的 getter 上用 `std::move` 表达「我要转移」：`T&& get() { return std::move(member_); }` 返回的是对成员的右值引用，调用方 `auto x = get();` 会真的把成员搬走，之后成员处于未指定状态。"
+      ]
+    }
+  ]
+}

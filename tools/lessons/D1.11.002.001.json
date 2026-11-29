@@ -1,0 +1,83 @@
+{
+  "kp_id": "D1.11.002.001",
+  "sections": [
+    {
+      "title": "分组是把行装进桶，每个桶只允许说一句确定的话",
+      "body": "`GROUP BY` 把行按分组键装桶，**每桶压成一行**；桶内行被压掉后互相不可见，非聚合列只能**由分组键唯一决定**。`user_id` 合格；`status` 不合格：同一个 `user_id` 桶里既有 `paid` 又有 `refund`，写 `status` 等于让引擎替你挑一行。\n\n实测 `SELECT user_id, status, count(*) … GROUP BY user_id` 输出 `(1,'paid',3)`：桶里第三行是 `refund`，挑中的却是第一行。MySQL 报 `Error 1055: … contains nonaggregated column … not functionally dependent on columns in GROUP BY clause`（MySQL 行为如此，本机无 MySQL，未经实跑）。\n\n危险的是为跑通关掉 `ONLY_FULL_GROUP_BY`：挑中哪行取决于索引与执行计划。「桶里有没有退款」得自己压成一个数：`sum(CASE WHEN status='refund' THEN 1 ELSE 0 END)`。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders(\n  id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT,\n  amount REAL, coupon TEXT, created_at TEXT\n);\nINSERT INTO orders VALUES\n  (1, 1, 'paid',   100.0, 'A',    '2026-01-05 10:00:00'),\n  (2, 1, 'paid',   200.0, 'A',    '2026-02-11 09:30:00'),\n  (3, 1, 'refund', NULL,  NULL,   '2026-02-20 18:00:00'),\n  (4, 2, 'paid',   50.0,  'B',    '2026-01-09 12:00:00'),\n  (5, 2, 'paid',   NULL,  NULL,   '2026-03-02 08:00:00'),\n  (6, 3, 'refund', 30.0,  NULL,   '2026-03-15 21:10:00'),\n  (7, 3, 'paid',   70.0,  'A',    '2026-01-28 07:45:00'),\n  (8, 4, 'paid',   NULL,  NULL,   '2026-02-02 16:20:00');\n\n-- 1) 裸列代答：status 既不在 GROUP BY 里，也不是聚合\nSELECT user_id, status, count(*) AS n FROM orders GROUP BY user_id;\n-- 实跑输出：(1,'paid',3) (2,'paid',2) (3,'refund',2) (4,'paid',1)\n--    user 1 的桶里有两行 paid、一行 refund，输出只剩任意挑中的一个 'paid'\n\n-- 2) 桶级属性要显式压成一个值，而不是指望引擎挑\nSELECT user_id, count(*) AS n,\n       sum(CASE WHEN status = 'refund' THEN 1 ELSE 0 END) AS refunds\nFROM orders GROUP BY user_id;\n-- 实跑输出：(1,3,1) (2,2,0) (3,2,1) (4,1,0)",
+      "codeLang": "sql",
+      "tips": [
+        "分组键是「桶的身份证」：它能唯一决定的值才配出现在 SELECT 里",
+        "看到 SELECT 里有裸列，先问「同一个桶里它有几种取值」，超过一种就是 bug",
+        "sqlite 和关掉 ONLY_FULL_GROUP_BY 的 MySQL 都不拦你，最终拦你的是数据本身"
+      ],
+      "pitfalls": [
+        "把「取最后一条」「取那一行的状态」写成裸列，本地 sqlite 跑通，换库或换执行计划后数值就变了",
+        "为消除 ONLY_FULL_GROUP_BY 报错而关开关，把编译期错误换成了运行期随机结果"
+      ]
+    },
+    {
+      "title": "WHERE 管行、HAVING 管桶：位置由执行顺序决定",
+      "body": "执行顺序 `FROM→WHERE→GROUP BY→HAVING→SELECT→ORDER BY` 决定 `WHERE` 跑在分组之前：桶还不存在，聚合无对象可施加，实测 `WHERE count(*) > 1` 报 `misuse of aggregate: count()`；挪进 `HAVING` 立刻输出 `(1,3) (2,2) (3,2)`。这不是优化器挑剔，是「值还没算出来」。\n\n三个边界：\n\n- `HAVING` 不带 `GROUP BY` 时整表是一个桶：`HAVING sum(amount) > 400` 实测 `(450.0,)`。\n- `HAVING` 认得聚合别名，`HAVING total > 100` 实测 `(1,300.0)`。\n- `HAVING` 里写非分组非聚合列 sqlite 也放行：`HAVING status='refund'` 实测只留 `(3,2)`，它拿桶里任意一行的 `status` 判整桶；MySQL 报 1055（未经实跑），宽松模式是静默错数据。\n\n判据：单行的值进 `WHERE`，整桶的汇总进 `HAVING`。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders(\n  id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT,\n  amount REAL, coupon TEXT, created_at TEXT\n);\nINSERT INTO orders VALUES\n  (1, 1, 'paid',   100.0, 'A',    '2026-01-05 10:00:00'),\n  (2, 1, 'paid',   200.0, 'A',    '2026-02-11 09:30:00'),\n  (3, 1, 'refund', NULL,  NULL,   '2026-02-20 18:00:00'),\n  (4, 2, 'paid',   50.0,  'B',    '2026-01-09 12:00:00'),\n  (5, 2, 'paid',   NULL,  NULL,   '2026-03-02 08:00:00'),\n  (6, 3, 'refund', 30.0,  NULL,   '2026-03-15 21:10:00'),\n  (7, 3, 'paid',   70.0,  'A',    '2026-01-28 07:45:00'),\n  (8, 4, 'paid',   NULL,  NULL,   '2026-02-02 16:20:00');\n\n-- 1) WHERE 里用聚合：sqlite 直接拒绝\n--    实跑报错 OperationalError: misuse of aggregate: count()\n--    SELECT user_id, count(*) FROM orders WHERE count(*) > 1 GROUP BY user_id;\n\n-- 2) 正确分工：逐行条件给 WHERE，桶级条件给 HAVING\nSELECT user_id, count(*) AS n\nFROM orders\nWHERE status <> 'refund'\nGROUP BY user_id\nHAVING count(*) > 0;\n-- 实跑输出：(1,2) (2,2) (3,1) (4,1)\n\n-- 3) HAVING 省略 GROUP BY：整张表就是一个桶\nSELECT sum(amount) AS total FROM orders HAVING sum(amount) > 400;\n-- 实跑输出：(450.0,)\n\n-- 4) HAVING 可以用 SELECT 里的聚合别名\nSELECT user_id, sum(amount) AS total FROM orders GROUP BY user_id HAVING total > 100;\n-- 实跑输出：(1, 300.0)\n\n-- 5) 陷阱：HAVING 引用裸列，sqlite 放行并按桶里任意一行判整桶\nSELECT user_id, count(*) AS n FROM orders GROUP BY user_id HAVING status = 'refund';\n-- 实跑输出：(3, 2)   ← user 1 和 user 3 都有 refund 行，只有 user 3 被留下",
+      "codeLang": "sql",
+      "tips": [
+        "读一条查询时先把 WHERE 想象成分组前的一次行剪裁，再读 GROUP BY",
+        "整表汇总的过滤也写 HAVING，不要为了「必须有 GROUP BY」硬加一个常量分组",
+        "HAVING 里出现列名而该列不是分组键，第一反应应该是「这里漏了聚合」"
+      ],
+      "pitfalls": [
+        "把 count(*) > 1 写进 WHERE，报 misuse of aggregate 后误以为是写法问题，改 HAVING 时顺手把裸列条件也搬了进去",
+        "在 WHERE 里过滤聚合失败后改用子查询套一层，却没发现只要换成 HAVING 就够"
+      ]
+    },
+    {
+      "title": "count 的三种数法，和 avg 那个不听话的分母",
+      "body": "`count(*)` 数行，与值无关；`count(col)` 只数**非 NULL 值**；`count(DISTINCT col)` 去重后再数非 NULL。实测：`count(*)`=8、`count(amount)`=5、`count(DISTINCT coupon)`=2——三个 `NULL` 被跳过，`coupon` 的 4 个非空值去重只剩 2。\n\n`sum/avg/max/min` 也忽略 `NULL`，而 `avg(x)` 的分母是**非 NULL 行数**：全表 `avg(amount)`=450/5=**90.0**，`sum(amount)/count(*)`=450/8=**56.25**；分组后 user 1 是 150.0 对 100.0；user 4 全 `NULL`，报表里不是 0 分而是空格。全 `NULL` 桶 `sum` 返回 `NULL`（实测 `(None,None,3)`），要 0 得 `coalesce(…, 0)`。\n\n方言：sqlite 的 `group_concat` 只收一个参数；MySQL 的 `group_concat(… ORDER BY … SEPARATOR '|')` sqlite **不支持，未经实跑**。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders(\n  id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT,\n  amount REAL, coupon TEXT, created_at TEXT\n);\nINSERT INTO orders VALUES\n  (1, 1, 'paid',   100.0, 'A',    '2026-01-05 10:00:00'),\n  (2, 1, 'paid',   200.0, 'A',    '2026-02-11 09:30:00'),\n  (3, 1, 'refund', NULL,  NULL,   '2026-02-20 18:00:00'),\n  (4, 2, 'paid',   50.0,  'B',    '2026-01-09 12:00:00'),\n  (5, 2, 'paid',   NULL,  NULL,   '2026-03-02 08:00:00'),\n  (6, 3, 'refund', 30.0,  NULL,   '2026-03-15 21:10:00'),\n  (7, 3, 'paid',   70.0,  'A',    '2026-01-28 07:45:00'),\n  (8, 4, 'paid',   NULL,  NULL,   '2026-02-02 16:20:00');\n\n-- 1) 四种数法在同一张表上的差距\nSELECT count(*)                       AS rows_all,\n       count(amount)                  AS amt_notnull,\n       count(coupon)                  AS coupon_notnull,\n       count(DISTINCT coupon)         AS coupon_kinds,\n       sum(amount)                    AS s,\n       avg(amount)                    AS a,\n       round(sum(amount)/count(*), 2) AS sum_over_rows\nFROM orders;\n-- 实跑输出：(8, 5, 4, 2, 450.0, 90.0, 56.25)\n\n-- 2) 分组后 avg 与 sum/count(*) 是两个数\nSELECT user_id, count(*) AS n, count(amount) AS n_amt,\n       avg(amount) AS avg_amt,\n       round(1.0*sum(amount)/count(*), 2) AS naive\nFROM orders GROUP BY user_id;\n-- 实跑输出：(1,3,2,150.0,100.0) (2,2,1,50.0,25.0) (3,2,2,50.0,50.0) (4,1,0,None,None)\n\n-- 3) 全 NULL 桶：sum/avg 是 NULL，不是 0\nSELECT sum(amount) AS s, avg(amount) AS a, count(*) AS c\nFROM orders WHERE amount IS NULL;\n-- 实跑输出：(None,None,3)\n\n-- 4) 要把 NULL 显示成 0 得自己来\nSELECT user_id, coalesce(sum(amount), 0) AS total\nFROM orders WHERE user_id = 4 GROUP BY user_id;\n-- 实跑输出：(4, 0)\n\n-- 5) GROUP BY 把 NULL 收成同一个桶；group_concat 也跳过 NULL\nSELECT coupon, count(*) AS n FROM orders GROUP BY coupon ORDER BY coupon;\n-- 实跑输出：(None,4) ('A',3) ('B',1)\nSELECT user_id, group_concat(coupon) AS coupons FROM orders GROUP BY user_id;\n-- 实跑输出：(1,'A,A') (2,'B') (3,'A') (4,None)",
+      "codeLang": "sql",
+      "tips": [
+        "「有多少条」用 count(*)，「有多少条填了这个字段」用 count(col)，两者别混用",
+        "avg 永远等于 sum/count(col)；想用总行数当分母就得手写除法，并在注释里说明理由",
+        "报表里 NULL 和 0 是两个业务含义，展示前统一用 coalesce 决定要不要合并"
+      ],
+      "pitfalls": [
+        "LEFT JOIN 之后用 count(*) 当订单数，没下单的用户也被算成 1 单（实测 user 5：count(*)=1、count(o.id)=0）",
+        "用 sum/count(*) 算平均分，NULL 被当成 0 参与分母，平均分被系统性拉低（90.0 对 56.25）",
+        "count(DISTINCT a, b) 这种多列写法在 sqlite 报 wrong number of arguments to function count()，MySQL 却支持"
+      ]
+    },
+    {
+      "title": "分组之后：表达式、别名排序、每组最新一条",
+      "body": "表达式分组的代价是**索引不再提供桶边界**。实测：`WHERE created_at >= '2026-02-01'` 走 `SEARCH … USING COVERING INDEX (created_at>?)`；`GROUP BY substr(created_at,1,7)` 多出 `USE TEMP B-TREE FOR GROUP BY`——B-Tree 按原值有序，`substr()` 是另一套顺序，引擎只能读出来自己排。\n\n排序用聚合别名：`ORDER BY total DESC` 实测按 `220.0 / 200.0 / 30.0` 排。\n\n「每组最新一条」几乎人人写错：`GROUP BY user_id` 配 `ORDER BY created_at DESC` 实测 user 1 拿到 `id=1 / 2026-01-05`，真实最新是 `id=3 / 2026-02-20`——裸列取桶里**第一行**，`ORDER BY` 只拿错值排桶。`row_number() OVER (PARTITION BY user_id ORDER BY created_at DESC)` 筛 `rn=1` 实测 `(1,3) … (4,8)`。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders(\n  id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT,\n  amount REAL, coupon TEXT, created_at TEXT\n);\nINSERT INTO orders VALUES\n  (1, 1, 'paid',   100.0, 'A',    '2026-01-05 10:00:00'),\n  (2, 1, 'paid',   200.0, 'A',    '2026-02-11 09:30:00'),\n  (3, 1, 'refund', NULL,  NULL,   '2026-02-20 18:00:00'),\n  (4, 2, 'paid',   50.0,  'B',    '2026-01-09 12:00:00'),\n  (5, 2, 'paid',   NULL,  NULL,   '2026-03-02 08:00:00'),\n  (6, 3, 'refund', 30.0,  NULL,   '2026-03-15 21:10:00'),\n  (7, 3, 'paid',   70.0,  'A',    '2026-01-28 07:45:00'),\n  (8, 4, 'paid',   NULL,  NULL,   '2026-02-02 16:20:00');\nCREATE INDEX idx_orders_created ON orders(created_at);\n\n-- 1) 表达式分组：索引仍在，但桶边界得靠临时 B-Tree 现排\nEXPLAIN QUERY PLAN\nSELECT substr(created_at,1,7) AS ym, count(*) FROM orders GROUP BY ym;\n-- 实跑输出：SCAN orders USING COVERING INDEX idx_orders_created\n--           USE TEMP B-TREE FOR GROUP BY\n\n-- 2) 对照：范围条件能直接吃索引顺序\nEXPLAIN QUERY PLAN\nSELECT count(*) FROM orders WHERE created_at >= '2026-02-01';\n-- 实跑输出：SEARCH orders USING COVERING INDEX idx_orders_created (created_at>?)\n\n-- 3) 按月分组 + 用聚合别名排序\nSELECT substr(created_at,1,7) AS ym, count(*) AS n, round(sum(amount),2) AS total\nFROM orders GROUP BY substr(created_at,1,7) ORDER BY total DESC;\n-- 实跑输出：('2026-01',3,220.0) ('2026-02',3,200.0) ('2026-03',2,30.0)\n\n-- 4) 错：每组最新一条，裸列 + ORDER BY 拿到的是桶里第一行\nSELECT user_id, id, created_at FROM orders GROUP BY user_id ORDER BY created_at DESC;\n-- 实跑输出：(3,6,'2026-03-15 21:10:00') (4,8,'2026-02-02 16:20:00')\n--           (2,4,'2026-01-09 12:00:00') (1,1,'2026-01-05 10:00:00')\n--    user 1 真实最新是 id=3 / 2026-02-20，这里给的是 id=1 / 2026-01-05\n\n-- 5) 对：窗口函数标号，再筛 rn = 1\nSELECT user_id, id, status, created_at FROM (\n  SELECT *, row_number() OVER (PARTITION BY user_id ORDER BY created_at DESC) AS rn\n  FROM orders\n) WHERE rn = 1 ORDER BY user_id;\n-- 实跑输出：(1,3,'refund','2026-02-20 18:00:00') (2,5,'paid','2026-03-02 08:00:00')\n--           (3,6,'refund','2026-03-15 21:10:00') (4,8,'paid','2026-02-02 16:20:00')\n\n-- 6) 对（另一个方向）：相关子查询取每组 max，再回表\nSELECT o.user_id, o.id, o.created_at FROM orders o\nWHERE o.created_at = (SELECT max(x.created_at) FROM orders x WHERE x.user_id = o.user_id)\nORDER BY o.user_id;\n-- 实跑输出：(1,3,'2026-02-20 18:00:00') (2,5,'2026-03-02 08:00:00')\n--           (3,6,'2026-03-15 21:10:00') (4,8,'2026-02-02 16:20:00')",
+      "codeLang": "sql",
+      "tips": [
+        "表达式分组前先看 EXPLAIN QUERY PLAN 里有没有 USE TEMP B-TREE FOR GROUP BY",
+        "ORDER BY 直接用聚合别名，既短又能让「按什么排」一眼可见",
+        "每组取一条的现代写法是窗口函数 + 外层筛 rn，老版本再用相关子查询"
+      ],
+      "pitfalls": [
+        "GROUP BY + ORDER BY 列名冒充「每组最新一条」，实际拿到桶里第一行，且不报错",
+        "GROUP BY + ORDER BY + LIMIT 1 想每组取一条，结果只返回 1 行（实测 (3,6,…)）",
+        "在 GROUP BY 里对日期列调函数，索引退化成全扫加临时 B-Tree，慢到被当成数据库故障"
+      ]
+    },
+    {
+      "title": "三个真会发生的错，附实跑证据",
+      "body": "**错误一：拿 `count(*)` 当订单数。** `users LEFT JOIN orders` 分组后实测 user 5 一单没有，却得到 `count(*)=1`、`count(o.id)=0`、`avg(o.amount)=None`：LEFT JOIN 补的全 `NULL` 行被数了。为什么容易犯：开发期用 INNER JOIN，两种写法结果一样，切 LEFT JOIN 才一起变脸。\n\n**错误二：桶级条件写进 WHERE，被报错逼到 HAVING 却留着裸列。** `WHERE count(*) > 1` 实测报 `misuse of aggregate: count()`；搬去 HAVING 时顺手带上 `status`，sqlite 静默放行（只留 `(3,2)`），MySQL 报 1055（未经实跑）。bug 从「一跑就报错」退化成「偶发错数据」。\n\n**错误三：`GROUP BY … ORDER BY created_at DESC LIMIT 1` 当每组取最新。** 实测只返回 `(3, 6, …)` 一行：`LIMIT` 在分组之后裁的是桶，不是桶内的行，但它看上去「有结果」，常被当成验过。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders(\n  id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT,\n  amount REAL, coupon TEXT, created_at TEXT\n);\nINSERT INTO orders VALUES\n  (1, 1, 'paid',   100.0, 'A',    '2026-01-05 10:00:00'),\n  (2, 1, 'paid',   200.0, 'A',    '2026-02-11 09:30:00'),\n  (3, 1, 'refund', NULL,  NULL,   '2026-02-20 18:00:00'),\n  (4, 2, 'paid',   50.0,  'B',    '2026-01-09 12:00:00'),\n  (5, 2, 'paid',   NULL,  NULL,   '2026-03-02 08:00:00'),\n  (6, 3, 'refund', 30.0,  NULL,   '2026-03-15 21:10:00'),\n  (7, 3, 'paid',   70.0,  'A',    '2026-01-28 07:45:00'),\n  (8, 4, 'paid',   NULL,  NULL,   '2026-02-02 16:20:00');\nCREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO users VALUES (1,'an'),(2,'bo'),(3,'cy'),(4,'di'),(5,'ed');\n\n-- 错误一：LEFT JOIN 后用 count(*) 当订单数\nSELECT u.id, count(*) AS rows_padded, count(o.id) AS order_rows, avg(o.amount) AS avg_amt\nFROM users u LEFT JOIN orders o ON o.user_id = u.id\nGROUP BY u.id ORDER BY u.id;\n-- 实跑输出：(1,3,3,150.0) (2,2,2,50.0) (3,2,2,50.0) (4,1,1,None) (5,1,0,None)\n--    user 5 没有任何订单，count(*) 仍然算出 1 行\n\n-- 错误三：想「每组取最新一条」，实际只留下一行\nSELECT user_id, id, created_at FROM orders\nGROUP BY user_id ORDER BY created_at DESC LIMIT 1;\n-- 实跑输出：(3, 6, '2026-03-15 21:10:00')   ← 全部结果只有这一行\n\n-- 错误二的报错现场（去掉注释即复现）\n-- OperationalError: misuse of aggregate: count()\n-- SELECT user_id, count(*) FROM orders WHERE count(*) > 1 GROUP BY user_id;",
+      "codeLang": "sql",
+      "tips": [
+        "LEFT JOIN 之后数右表的行，一律写 count(右表主键) 而不是 count(*)",
+        "报错消失不等于语义正确：把条件从 WHERE 移到 HAVING 时，逐列确认它是不是桶级属性",
+        "LIMIT 永远晚于 GROUP BY，看到「每组取一条」就该想到窗口函数或相关子查询"
+      ],
+      "pitfalls": [
+        "报表计数在 INNER JOIN 阶段验证通过，切 LEFT JOIN 后整列偏大，没人怀疑聚合函数",
+        "用 HAVING 消掉报错后不做回归测试，错数据以「个别用户状态不对」的形式散落在报表里",
+        "GROUP BY + LIMIT 1 返回单行被当成「每组都取到了」，因为它看上去有结果"
+      ]
+    }
+  ]
+}

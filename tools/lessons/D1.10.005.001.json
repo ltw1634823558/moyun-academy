@@ -1,0 +1,101 @@
+{
+  "kp_id": "D1.10.005.001",
+  "sections": [
+    {
+      "title": "模板是编译期的代码配方，不是运行期的多态",
+      "body": "`template <typename T>` 本身不产生指令，它是一份**配方**：编译器在使用点按实参为每一组不同实参各生成一份独立的函数/类，这一步叫**实例化**。\n\n后果一：`std::vector<int>` 与 `std::vector<double>` 是两个毫不相干的类型，布局与成员函数都不同，运行期没有任何关系，也没有共同基类。\n\n后果二：**一份实例化一份机器码**。`maxv<int>` 与 `maxv<double>` 是两个不同签名的函数，连函数指针类型都不同。三十种类型调用同一模板就是三十份代码，编译时间与二进制体积按份数上涨；换来的是函数体就地内联、调用点没有间接跳转。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[temp]/2、§[temp.inst]（实例化时机）；§[temp.deduct]（推导失败即无候选）\n#include <iostream>\n#include <type_traits>\n\ntemplate <typename T>\nT maxv(T a, T b) { return a < b ? b : a; }\n\n// 每个不同的 T 各实例化一份，下面的断言都在编译期成立\nstatic_assert(std::is_same_v<decltype(maxv<int>), int(int, int)>);\nstatic_assert(!std::is_same_v<decltype(maxv<int>), decltype(maxv<double>)>);\n\nint main() {\n    std::cout << maxv(1, 2) << ' ' << maxv(1.5, 2.5) << std::endl;\n\n    // 同一模板的两次实例化没有共同的函数指针类型\n    // int (*pi)(int, int) = &maxv<int>;\n    // pi = &maxv<double>;\n    // error: cannot convert 'double (*)(double, double)' to 'int (*)(int, int)'\n    //        in assignment\n\n    // 实参类型不一致时推导直接失败，不会悄悄转换\n    // std::cout << maxv(1, 2.5);\n    // error: no matching function for call to 'maxv(int, double)'\n    // note: deduced conflicting types for parameter 'T' ('int' and 'double')\n    return 0;\n}\n\n// 预期输出：2 2.5",
+      "codeLang": "cpp",
+      "tips": [
+        "判断两个模板实例是不是同一个类型用 `std::is_same_v`，不要看 `sizeof`：`std::vector<int>` 与 `std::vector<double>` 的大小通常都等于三个指针，相等不代表同类型。",
+        "实例化份数是可以数的：目标文件符号表里同一模板名的 `<...>` 变体个数就是份数，二进制莫名变大时先数这个。",
+        "把模板参数收窄能直接砍掉膨胀：`log(T)` 被 30 个类型调用就是 30 份，改成 `log(const std::string&)` 加一层 `to_string` 只剩一份。"
+      ],
+      "pitfalls": [
+        "`maxv(1, 2.5)` 指望自动转换：推导阶段就失败，因为 `T` 只能是一种类型；要混用必须显式写 `maxv<double>(1, 2.5)`。",
+        "以为同一个 `int` 调两次会生成两份代码：同一翻译单元里同一实参组合只实例化一次（[temp.inst]），膨胀来自**不同**实参组合。",
+        "在头文件里放超大模板函数，几十个类型一实例化，目标文件从几十 KB 涨到几 MB，链接时间也跟着涨——这本可以是普通函数。"
+      ]
+    },
+    {
+      "title": "定义必须在使用点可见，否则错误出现在链接期",
+      "body": "编译是**逐翻译单元**的：`main.cpp` 单独编成目标文件时，编译器只处理它能看见的东西。实例化默认**隐式**——`main` 里写 `add(1, 2)`，`add<int>` 就生成在这个翻译单元里。\n\n若头文件只有 `template <typename T> T add(T, T);` 这一行声明，编译器知道签名却**看不到函数体**，没有东西可实例化，也不会在这里报错。于是 `main.o` 只留下一个外部符号引用：`undefined reference to 'int add<int>(int, int)'`。\n\n链接器要的是**特化** `add<int>`，而 `add.cpp` 只是配方、没人调用它，一份特化都没生成。修法：定义放回头文件，或在 `add.cpp` 里显式实例化把类型封闭成清单。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[temp.inst]/2（隐式实例化发生在使用点所在翻译单元）、§[temp.explicit]/2\n#include <iostream>\n\n// 正确做法：定义与使用点可见范围一致（头文件里就是这份内容）\ntemplate <typename T>\nT add(T a, T b) { return a + b; }\n\n// 错误做法需要两个翻译单元才能复现，这里以注释列出文件形状：\n//   add.h   : template <typename T> T add(T a, T b);          // 只有声明\n//   add.cpp : template <typename T> T add(T a, T b) { return a + b; }\n//             // 这个文件里没人调用 add，于是没有任何特化被生成\n//   main.cpp 里 add(1, 2) 只留下一个外部符号引用，链接时：\n//   /usr/bin/ld: main.o: in function `main':\n//   main.cpp:(.text+0x1a): undefined reference to `int add<int>(int, int)'\n//   collect2: error: ld returned 1 exit status\n//\n// 封闭类型清单时的权宜修法（在 add.cpp 末尾显式实例化）：\n//   template int add<int>(int, int);\n//   template double add<double>(double, double);\n// 代价是清单外的类型仍然在链接期报 undefined reference\n\nint main() {\n    std::cout << add(1, 2) << ' ' << add(1.5, 2.5) << std::endl;\n    return 0;\n}\n\n// 预期输出：3 4",
+      "codeLang": "cpp",
+      "tips": [
+        "模板的声明与定义放在同一个头文件里，是唯一不需要额外约定的方案；库里真要隐藏实现，再用显式实例化把类型清单钉死。",
+        "显式实例化写在 `.cpp` 里只对那一个翻译单元负责：别的翻译单元看不到它，照样链接失败。",
+        "链接错误里出现 `int add<int>(int, int)` 这种带尖括号的符号，基本可以直接定位到「模板定义没被这个翻译单元看见」。"
+      ],
+      "pitfalls": [
+        "为「减少头文件体积」把模板体挪进 `.cpp`：本机编得过，换台机器或换构建顺序就报 undefined reference，因为报错与改动隔了一次链接。",
+        "只给其中一个类型写显式实例化（`template int add<int>(int,int);`），另一个类型在某处被调用，链接器只报缺的那一个，容易误判成「实例化没生效」。",
+        "用 `#include \"add.cpp\"` 让定义可见：能过编译，但同一个 `add.cpp` 若也被加入构建，同一份特化出现在两个翻译单元里，撞重复定义。"
+      ]
+    },
+    {
+      "title": "推导会退化：引用、const 与数组长度都按值丢掉",
+      "body": "模板实参推导与 `auto` 共用一套规则：按值传参时 `T` 是**去掉顶层 const 与引用**之后的类型，数组和函数会**退化**成指针。\n\n所以 `void byval(T)` 收到 `const int` 时 `T` 是 `int`——const 被剥掉，因为形参是副本。数组更隐蔽：`byval(arr)` 里 `T` 是 `const int*`，长度在推导时丢了，函数体内 `sizeof` 变成指针大小；写 `T&` 才保住 `const int[3]`，`sizeof(T)` 回到 12。\n\n`auto a = ci;` 得到 `int`，`auto& b = ci;` 才是 `const int&`——按值就是新建同类型对象，要留住 const 又不拷贝写 `const auto&`。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[temp.deduct.call]/2（按值传递丢弃 cv 与引用）、/2.1（数组与函数退化）；§[dcl.type.auto.deduct]\n#include <iostream>\n#include <type_traits>\n\ntemplate <typename T>\nvoid byval(T) { static_assert(std::is_same_v<T, int>); }        // 传 const int 也推导成 int\n\ntemplate <typename T>\nvoid byref(T&) { static_assert(std::is_same_v<T, const int[3]>); }  // 传数组时不退化\n\nint main() {\n    const int ci = 7;\n    auto a = ci;              // int：const 被丢掉（是拷贝，安全）\n    auto& b = ci;             // const int&：写引用才留住 const\n    const int arr[3] = {1, 2, 3};\n    auto p = arr;             // const int*：数组退化成指针，长度没了\n    auto& r = arr;            // const int(&)[3]：长度还在\n\n    static_assert(std::is_same_v<decltype(a), int>);\n    static_assert(std::is_same_v<decltype(b), const int&>);\n    static_assert(std::is_same_v<decltype(p), const int*>);\n    static_assert(std::is_same_v<decltype(r), const int(&)[3]>);\n\n    byval(ci);\n    byref(arr);               // 传数组给 T&，T 推出 const int[3]\n    std::cout << a << ' ' << p[0] << ' ' << sizeof r << std::endl;\n    return 0;\n}\n\n// 预期输出：7 1 12",
+      "codeLang": "cpp",
+      "tips": [
+        "参数只想读大对象就写 `const T&`：`std::string` / `std::vector` 按值传等于每次调用一次分配加一次拷贝。",
+        "`T&&` 在模板参数位置是转发引用，要配 `std::forward<T>(x)` 才能保留原值类别；只写 `T&&` 不当转发用，右值实参在函数内会被当成左值。",
+        "`decltype(auto)` 保留表达式的完整类型（含引用），适合写透传返回值的包装函数；`auto` 永远按值推导，返回容器元素引用时用它就悄悄返回了副本。"
+      ],
+      "pitfalls": [
+        "`for (auto x : vec)` 想改元素：改的是副本，原容器纹丝不动；要改写 `auto&`，只读写 `const auto&`。",
+        "把数组传给按值形参后还在函数里 `sizeof(a) / sizeof(a[0])` 算长度：`a` 已经是指针，结果恒为 2 或 1，循环直接越界。",
+        "`const auto& s = make_vec()[0];` 绑到临时对象内部的元素：临时在语句结束处销毁，引用立刻悬垂。"
+      ]
+    },
+    {
+      "title": "约束写在签名上：从 enable_if 到 if constexpr 再到 concepts",
+      "body": "模板默认是**鸭子类型**：实例化时函数体编得过就能用，编不过才报错，且报错指向函数体而不是调用者的类型。约束就是把「能不能用」提前到签名上。\n\nC++17 之前靠 SFINAE：把 `std::enable_if_t<条件, 类型>` 塞进返回类型或默认模板参数，让不合格候选「静默消失」，代价是报错里堆满 `std::enable_if`。\n\n`if constexpr` 换了角度：在**函数体内**按编译期条件丢弃一支，前提是条件依赖模板参数，否则两支都会被完整检查。\n\nC++20 的 concepts 才把约束变成可读谓词：`template <std::integral T>`，不满足时直接说「`double` 不满足 `integral`」。对照 Rust 的 `T: Display`：两者都做单态化，但 Rust 把边界写在签名上、定义处就校验，模板的边界长期只能写在函数体里。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[stmt.if]/2（if constexpr 丢弃分支）；C++20 §[temp.constr]（concepts 与约束归一化）\n// 需要 -std=c++20：<concepts> 与 concept 语法自 C++20 起可用\n#include <iostream>\n#include <string>\n#include <type_traits>\n#include <concepts>\n\n// C++17：编译期分支，未选中的那支只要条件依赖模板参数就不实例化\ntemplate <typename T>\nstd::string kind(T v) {\n    if constexpr (std::is_integral_v<T>) {\n        return \"整数 \" + std::to_string(v);\n    } else {\n        return \"非整数\";\n    }\n}\n\n// C++20：约束是签名的一部分，不满足的候选在重载决议阶段就被排除\ntemplate <std::integral T>\nT twice(T v) { return v + v; }\n\ntemplate <typename T>\n    requires requires(T t) { t.size(); }\nstd::size_t len(const T& t) { return t.size(); }\n\nint main() {\n    std::cout << kind(3) << ' ' << kind(3.5) << std::endl;\n    std::cout << twice(21) << std::endl;\n    std::cout << len(std::string(\"moyun\")) << std::endl;\n\n    // 约束不满足时，错误停在调用点，而不是模板体内部\n    // twice(3.5);\n    // error: no matching function for call to 'twice(double)'\n    // note: constraints not satisfied\n    // note:   'std::integral<T>' is not satisfied\n    // note: because 'double' does not satisfy 'integral'\n    return 0;\n}\n\n// 预期输出：整数 3 非整数 / 42 / 5",
+      "codeLang": "cpp",
+      "tips": [
+        "约束优先写 `requires` 子句或 concept，不要用函数体开头的 `static_assert`：后者要等实例化进函数体才报，位置离开调用点，也不参与重载决议。",
+        "需要「有这个成员函数才允许」时，用 `requires requires(T t) { t.size(); }` 做表达式探测：只写能编译的表达式，别在里面写带副作用的语句。",
+        "concept 参与偏序：两个只差约束的重载按「更严格者优先」选择，不再依赖声明顺序，这正是它比 `enable_if` 好维护的地方。"
+      ],
+      "pitfalls": [
+        "在非模板函数里写 `if constexpr` 想省掉类型检查：条件不依赖模板参数时两支都会被完整编译，写错的那支照样报错。",
+        "用 `enable_if` 塞进返回类型做重载，两个只差条件的模板在调用处报 ambiguous，报错里全是 `std::enable_if<...>::type`，看不出真实原因。",
+        "concept 名字承诺的范围比实现宽（叫 `Numeric` 却只接受整数）：调用方按名字推断能力，撞错时提示只有「不满足 Numeric」，没人知道是被整数限住了。"
+      ]
+    },
+    {
+      "title": "特化换实现：vector<bool> 的位压缩与代理引用",
+      "body": "**全特化** `template <> struct hash<MyKey>` 与**偏特化** `template <typename T> struct Box<T*>` 是给某组实参换一份实现，不是给模板加重载：名字仍是同一个模板，只是匹配更具体。硬规则：特化必须在「第一次可能实例化它」之前声明，否则是无需诊断的形式错误（IFNDR），表现为换个编译单元顺序就换行为。\n\n`std::vector<bool>` 是标准库最出名的偏特化：为按位压缩，8 个 `bool` 塞进一个字节，`operator[]` 返回**代理对象** `std::vector<bool>::reference` 而非 `bool&`。于是 `&v[0]` 拿不到 `bool*`，`bool& r = v[0];` 直接编译失败。代价是元素不再是独立对象：`T* p = &c[0];` 在 `vector<int>` 上永远成立，在 `vector<bool>` 上永远不成立。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[temp.expl.spec]（全特化）、§[temp.class.spec]（偏特化）、§[vector.bool]（位压缩特化）\n#include <iostream>\n#include <vector>\n#include <type_traits>\n\ntemplate <typename T>\nstruct Box { static const char* name() { return \"泛型\"; } };\n\ntemplate <typename T>\nstruct Box<T*> { static const char* name() { return \"指针偏特化\"; } };\n\ntemplate <>\nstruct Box<int> { static const char* name() { return \"int 全特化\"; } };\n\nint main() {\n    std::cout << Box<double>::name() << ' '\n              << Box<int*>::name() << ' '\n              << Box<int>::name() << std::endl;\n\n    std::vector<bool> bits(3, true);\n    bits[1] = false;\n\n    // bits[0] 的类型是代理，不是 bool&\n    static_assert(std::is_same_v<decltype(bits[0]), std::vector<bool>::reference>);\n    static_assert(!std::is_same_v<decltype(bits[0]), bool&>);\n\n    // bool* p = &bits[0];\n    // error: taking address of rvalue            （GCC：bits[0] 是代理类型的纯右值）\n    // bool& r = bits[0];\n    // error: cannot bind non-const lvalue reference of type 'bool&' to an rvalue of type 'bool'\n\n    std::cout << bits[0] << bits[1] << bits[2] << ' ' << bits.size() << std::endl;\n    return 0;\n}\n\n// 预期输出：泛型 指针偏特化 int 全特化\n//           101 3",
+      "codeLang": "cpp",
+      "tips": [
+        "给自定义类型做 `std::hash` 就是全特化：`template <> struct hash<MyKey>` 必须与首次使用它在同一个翻译单元可见，越早声明越安全。",
+        "能在类型层面用偏特化分开的实现，就不要塞进 `if constexpr`：偏特化在匹配阶段选择，调用点看到的仍是同一个模板名。",
+        "确实需要对 `bool` 元素取地址或交给 C 接口，换 `std::vector<char>`（每元素一个真字节）或 `std::deque<bool>`（不做位压缩）。"
+      ],
+      "pitfalls": [
+        "把特化写到某个 `.cpp` 里：其他翻译单元看不到，静默回退到泛型版本，链接期不报错、运行期行为不同，是典型的 IFNDR。",
+        "模板里写 `T* p = &c[0];` 企图支持任意容器：`vector<int>` 通过，`vector<bool>` 编译失败，而这行往往藏在被几十处共用的头文件里。",
+        "以为 `vector<bool>` 的不同下标可以并发写：同一字节里 8 个位，两个线程改不同下标也是数据竞争。"
+      ]
+    },
+    {
+      "title": "两阶段查找：非依赖名在定义点，依赖名在实例化点",
+      "body": "模板要接受两次语义检查：**定义点**一次、**实例化点**再一次。不依赖模板参数的**非依赖名**在定义点查找；**依赖名**推迟到实例化点，但普通查找仍固定在定义点，只有 ADL 会补查。\n\n一是「名字在定义点不可见」：模板里调用文件后面才声明的普通函数，实参是 `int` 时 ADL 也救不了，报错是 `'g' was not declared in this scope, and no declarations were found by argument-dependent lookup at the point of instantiation`。\n\n二是 `typename`：定义点看到 `T::value_type` 时 `T` 未定，编译器默认按**非类型**解析，猜错就报 `need 'typename' before 'T::value_type' because 'T' is a dependent scope`。\n\n所以模板里报「找不到某个符号」，先怀疑这个名字在写模板的地方根本不可见，而不是怀疑类型没写对。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[temp.res]/6、/9、/10（两阶段查找与依赖名）、§[temp.dep]、§[temp.dep.candidate]\n#include <iostream>\n#include <string>\n#include <vector>\n\n// typename 必须有：T::value_type 在定义点是依赖名，编译器默认按值解析\ntemplate <typename T>\ntypename T::value_type first_of(const T& c) { return *c.begin(); }\n\n// 反例：g 在模板之后才声明；普通查找固定在定义点，ADL 对 int 实参无效\n// template <typename T>\n// void call(T t) { g(t); }\n// error: 'g' was not declared in this scope, and no declarations were found by\n//        argument-dependent lookup at the point of instantiation\n// note: 'void g(int)' declared here, later in the translation unit\n// void g(int x) { std::cout << x << std::endl; }\n\nint main() {\n    std::vector<std::string> v{\"moyun\"};\n    std::cout << first_of(v) << std::endl;\n\n    // 漏写 typename 的原样报错：\n    // template <typename T> T::value_type bad(const T& c);\n    // error: need 'typename' before 'T::value_type' because 'T' is a dependent scope\n    return 0;\n}\n\n// 预期输出：moyun",
+      "codeLang": "cpp",
+      "tips": [
+        "模板里凡是 `T::xxx` 用作**类型**都要加 `typename`：`T::value_type`、`T::iterator`、`T::size_type`，漏一个就是一条报错。",
+        "模板依赖的辅助函数要么声明在模板之前，要么和实参类型同处一个命名空间（让 ADL 在实例化点找得到），别指望「反正链接时会找到」。",
+        "从依赖基类继承成员，写 `this->member` 或 `using Base<T>::member;`；不加限定，普通查找在定义点看不到 `Base<T>` 里有什么。"
+      ],
+      "pitfalls": [
+        "写成 `std::vector<T>::const_iterator it`，漏掉 `typename`：GCC 报 need 'typename' before ...，clang 报 missing 'typename' prior to dependent type name，两条都在提示同一个原因。",
+        "在模板定义之后追加一个重载，指望模板调用它：两阶段查找只组合「定义点可见的普通查找」与「实例化点的 ADL」，靠后的普通声明永远不会被看到。",
+        "依赖基类的成员漏写 `this->`，报错是 there are no arguments to 'size' that depend on a template parameter，看着像「函数不存在」，实际是名字在定义点没查到。"
+      ]
+    }
+  ]
+}

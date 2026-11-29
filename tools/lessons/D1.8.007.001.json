@@ -1,0 +1,85 @@
+{
+  "kp_id": "D1.8.007.001",
+  "sections": [
+    {
+      "title": "模块的边界，与 go.mod 里三行各管什么",
+      "body": "一个 module 的边界就是**含 `go.mod` 的那个目录树**：该目录以下的 .go 文件同属一个模块，跨出去的导入必须写完整模块路径。\n\ngo.mod 里真正干活的只有三行：\n\n- `module example.com/shop`：**既是导入前缀，也是版本身份**——模块内互相导入写全路径，对外是路径 + 版本才唯一确定一份快照。\n- `go 1.22`：声明**语言版本**，不是工具链版本。循环变量是否每次迭代新建、`min`/`max` 能否用、`vet` 报哪些检查都由它定。\n- `require`：只是**下界**「至少要这个版本」，用哪个由 MVS 算。\n\n所以 go.sum 不是 lock 文件，它存**内容哈希**（每个模块两行：`版本 h1:...` 与 `版本/go.mod h1:...`），防的是「同一个版本号被换成不同内容」——代理投毒、作者重打 tag、中间人换 zip；版本选择它一个字都不管。\n\n差别很实用：删掉 go.sum 只会让构建**失败**；删掉 package-lock.json 却会解析出新版本。",
+      "code": "# 本机无 Go 工具链，以下为规范推导，未经实跑\n# go.mod：一个 module 的边界 + 三行核心声明\ncat go.mod\n# module example.com/shop            ← 导入前缀，也是版本身份\n# go 1.22                            ← 语言版本，影响编译与 vet 语义\n# require github.com/lib/pq v1.10.9  ← 只是下界，不是锁定值\n\n# go.sum：每个模块两行内容哈希，不是版本锁\ncat go.sum\n# github.com/lib/pq v1.10.9 h1:...         ← zip 内容的哈希\n# github.com/lib/pq v1.10.9/go.mod h1:...  ← 它自己 go.mod 的哈希\n\n# 校验本地缓存里的内容是否仍与 go.sum 一致\ngo mod verify\n# 预期输出：all modules verified（依据 go 命令文档 go mod verify）",
+      "codeLang": "bash",
+      "tips": [
+        "拿不准某个包属于哪个模块：`go list -m` 看当前模块，`go list -f '{{.Module.Path}}' 包路径` 看归属。",
+        "`go` 指令改高要确认 CI 的工具链够新，否则编译时 `note: module requires Go 1.22`。",
+        "怀疑依赖被代理换过内容，先跑 `go mod verify`——它对照的正是 go.sum 里那两行哈希。"
+      ],
+      "pitfalls": [
+        "把 go.sum 当 lock 文件：以为删掉它会「锁到最新」，结果构建缺校验记录直接失败。",
+        "require 里写上「当前最新版」当成声明，同事只写下界，MVS 取最大下界后两边实际行为不同。",
+        "go 指令照本地新版本写，CI 的旧工具链报 `note: module requires Go 1.22`。"
+      ]
+    },
+    {
+      "title": "语义化导入版本：/v2 是路径的一部分",
+      "body": "路径里带不带 `/v2`，是 Go 与 npm 最根本的分歧。\n\nGo 的 **import 路径就是包的身份**，一个路径在一个构建里只对应一个版本。若 v2.0.0 仍叫 `example.com/lib`，「A 依赖 v1.9.0、B 依赖 v2.0.0」就无法表达：全体升 v2 则 A 编译不过，全体留 v1 则 B 用不上新 API。\n\nSIV（语义化导入版本）把大版本写进路径：v2 起写 `module example.com/lib/v2`，import 也写 `example.com/lib/v2`。于是 v1 与 v2 是两个**不同的模块**，可并存、各自由 MVS 选版本；代价是作者发 v2 要改 module 行、改全部 import、重打 tag。\n\nnpm 反过来：包名恒定，版本写进 package.json，node_modules 可同时装多份——**Go 里「升大版本」就等于「换一个依赖」**。",
+      "code": "# 本机无 Go 工具链，以下为规范推导，未经实跑\n# v1：路径不带后缀\n# module example.com/lib\n# import \"example.com/lib\"            ← v1.x.y\n\n# v2：module 行与 import 路径都必须带 /v2\n# module example.com/lib/v2\n# import \"example.com/lib/v2\"         ← v2.x.y\n\n# 两个大版本能在同一个 go.mod 里并存，因为它们是两个模块\ngo get example.com/lib@v1.9.0\ngo get example.com/lib/v2@v2.1.3\n# require (\n#     example.com/lib    v1.9.0\n#     example.com/lib/v2 v2.1.3\n# )\n\n# 忘了改 module 行时，作者本地 go build ./... 全绿，\n# 下游第一次按 tag 拉取才报（预期报错，依据 Go Modules Reference）：\n# module declares its path as: example.com/lib\n#         but was required as: example.com/lib/v2",
+      "codeLang": "bash",
+      "tips": [
+        "发 v2 的检查单：改 module 行 → 改所有 import → 用 v2.x.y 打 tag，三件缺一不可。",
+        "依赖路径以 `/v2` 结尾，说明它与不带后缀的 v1 是两个独立模块，版本号互不影响。",
+        "同一构建里要同时用 v1 与 v2，两个 import 路径并存即可，不需要 vendor 技巧。"
+      ],
+      "pitfalls": [
+        "忘给 v2 加 `/v2`：作者本地构建全绿，下游 `go get` 报 `module declares its path as ...`。",
+        "只在 tag 上写 v2 却没改 module 行，go 命令按 `+incompatible` 处理，v2 的兼容承诺完全落空。",
+        "go.mod 里补了 `/v2` 却漏改 import，模块自己先报找不到包。"
+      ]
+    },
+    {
+      "title": "MVS：选的是满足约束的最小版本",
+      "body": "MVS（Minimal Version Selection）选的是**满足所有 require 约束的最小版本**，不是最新版。\n\n算法一句话：收集整张依赖图里所有 require 声明的版本，对每个模块取**最大的下界**。A 要 `lib >= v1.2.0`、B 要 `lib >= v1.4.0`，就用 v1.4.0——刚好够用，绝不主动上 v1.9.0。\n\n若默认取最新，构建会随时间漂移：今天能编过的 commit，下周别人 clone 就编不过。取最小下界后，同一份 go.mod 在任何机器算出的列表一致。\n\n`// indirect` 标记「不是本模块直接 import，是依赖树里别人要的」，由 `go mod tidy` 算出，不该手写；手删它就少了约束输入，go 命令要么拒绝构建（`updates to go.mod needed`），要么找不到包。\n\n两个作用域陷阱：`replace` **只在本模块生效**，下游看不到；`exclude` 只排**一个具体版本**，之后 MVS 挑下一个满足约束的版本。",
+      "code": "# 本机无 Go 工具链，以下为规范推导，未经实跑\n# 依赖图里 A 要 lib >= v1.2.0、B 要 lib >= v1.4.0 → 选 v1.4.0（最大下界，不是最新 v1.9.0）\ngo list -m all               # 当前构建列表里每个模块的实际版本\ngo list -m -versions lib     # 有哪些版本可选（只供判断，不改变选择）\n\n# indirect 行由 tidy 算，别手删\ngo mod tidy                  # 补齐缺失 require、清掉无用项、重算 // indirect\n\n# replace 只影响本模块；exclude 只排一个版本\n# replace example.com/lib => ../lib-local\n# exclude example.com/lib v1.4.0      ← 只排 v1.4.0，MVS 会改用 v1.4.1",
+      "codeLang": "bash",
+      "tips": [
+        "看到实际版本比 go.mod 里写的旧，那是 MVS 取了最大下界，不是命令出错。",
+        "升级依赖只有一种正当写法：`go get 模块@版本`；手改 require 的数字容易和依赖图打架。",
+        "`go mod graph | grep 模块` 能看出是谁把版本下界抬上去的。"
+      ],
+      "pitfalls": [
+        "手删带 `// indirect` 的 require，本地恰好还能编，干净环境直接 `updates to go.mod needed`。",
+        "把 `replace` 当团队级开关，同事那边照旧拉远端版本，问题只在别人机器上复现。",
+        "以为 `exclude` 能整块屏蔽某模块，结果 MVS 换下一个小版本继续用，行为没变。"
+      ]
+    },
+    {
+      "title": "可复现构建的四个条件",
+      "body": "「可复现」的判据：同一份 commit 在两个干净环境里 `go build` 得到同一个模块版本集合，要四个条件同时成立。\n\n**一、go.mod 与 go.sum 一起提交。** 前者是约束，后者是内容哈希，缺一个都构不出确定结果；只提交 go.mod 就等着 CI 报 `missing go.sum entry`。\n\n**二、`-mod=readonly` 是默认（Go 1.16 起）。** 构建时若发现 go.mod 需要变动，go 命令**直接失败**而非悄悄改，要改必须显式 `go get`。\n\n**三、vendor 必须与 go.mod 同步。** 有 vendor/ 时构建走 `-mod=vendor`，**不读 module cache，也不校验 go.sum**，只核对 vendor/modules.txt；忘了 `go mod vendor` 会以 `inconsistent vendoring` 失败。\n\n**四、私有仓库要设 `GOPRIVATE`。** 默认一切经 proxy.golang.org 下载、到 sum.golang.org 校验。`GOPRIVATE=*.corp.example.com` 同时设好 GONOPROXY 与 GONOSUMDB，直连 git 跳过公共校验；少设它就会 404 或 `410 Gone`，更糟是内部路径被送去公共 proxy。",
+      "code": "# 本机无 Go 工具链，以下为规范推导，未经实跑\ngo env -w GOPRIVATE='*.corp.example.com,github.com/my-org/*'\ngo env GONOPROXY GONOSUMDB      # 缺省继承 GOPRIVATE 的值\n\n# CI：只读构建，一旦需要改 go.mod 就失败（预期报错，依据 go 命令文档）\ngo build -mod=readonly ./...\n# go: updates to go.mod needed; to update it:\n#         go mod tidy\n\n# 改了依赖后 vendor 必须重新生成，否则构建用的还是旧代码\ngo mod tidy && go mod vendor\ngo build -mod=vendor ./...\n# vendor 与 go.mod 不一致时的预期报错：\n# go: inconsistent vendoring in /work: ...",
+      "codeLang": "bash",
+      "tips": [
+        "提交前跑 `go mod tidy && git diff --stat go.mod go.sum`，输出为空才说明两者都是最新的。",
+        "用 vendor 的仓库把 `go mod vendor` 的结果纳入 CI 校验，比靠 review 眼力可靠。",
+        "`GOPRIVATE` 配完用 `go env GONOPROXY` 确认它真的继承了值，别只配一半。"
+      ],
+      "pitfalls": [
+        "CI 里用 `-mod=mod`「让它自己修」，构建通过但产物依赖与提交的 go.mod 不一致。",
+        "vendor 与 go.mod 分两次提交，中间那个 commit 构建必然 `inconsistent vendoring`。",
+        "只设 `GOPROXY` 没设 `GOPRIVATE`，私有模块被送到公共 proxy 换回 404，还暴露了内部路径。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误形态",
+      "body": "**错误一：只在 CI 上出现的 `missing go.sum entry`。** 报错原文：\n\n`missing go.sum entry for module providing package github.com/lib/pq (imported by example.com/shop); to add: go mod download github.com/lib/pq`\n\n本地全绿、CI 必红：本地 cache 里早有该模块，缺行被缓存掩盖；更常见是 go.sum 冲突被整段覆盖，丢掉对方新增的两行哈希。\n\n**错误二：忘了 `/v2`，错报在下游。** 报错原文：\n\n`module declares its path as: example.com/lib/v2 but was required as: example.com/lib`\n\n反直觉处是作者本地全绿：他构建的是工作副本，go 不拿 module 行与 tag 比对，只有别人按 tag 拉取才炸。\n\n**错误三：把 require 写成「当前最新版」。** `require example.com/lib v1.9.0` 被当成「声明用 1.9」，同事写 v1.4.0；MVS 取最大下界仍是 v1.9.0，但有人 tidy 收回下界后版本就跌回 v1.4.0。升级该是显式动作 `go get 模块@版本`。\n\n根源：**Go 把版本拆成路径、下界、内容哈希三件互不替代的东西**，任一件被当成「锁版本的另一种写法」，都会以失败还回来。",
+      "code": "# 本机无 Go 工具链，以下为规范推导，未经实跑\n# 错误一：干净环境才暴露\ngo build -mod=readonly ./...            # 干净 CI 上预期失败\ngo mod download github.com/lib/pq       # 补回 go.sum 缺的两行\n\n# 错误二：作者本地不报，下游按 tag 拉取才报\ngo get example.com/lib@v2.1.3\n# 预期报错（module 行未改 /v2 时）：\n# module declares its path as: example.com/lib\n#         but was required as: example.com/lib/v2\n\n# 错误三：先把下界写清楚，再显式升级\ngo get example.com/lib@v1.4.0\ngo get example.com/lib@v1.9.0           # 升级是一个动作，不是改个数字",
+      "codeLang": "bash",
+      "tips": [
+        "解决 go.sum 冲突后必须跑一次 `go mod tidy && go build ./...`，别只靠肉眼合并。",
+        "发布大版本前在空目录里 `go get 自己的模块@新tag`，能提前撞出路径不一致。",
+        "review 依赖变更只看 `go mod tidy` 的净 diff，手写的 require 数字最可疑。"
+      ],
+      "pitfalls": [
+        "go.sum 冲突「用我们的版本」整段解决，丢掉的哈希在 CI 上才暴露。",
+        "以为 `go build ./...` 通过就等于模块可发布——它不校验 module 行与 tag 的一致性。",
+        "为了让 CI 变绿而 `go mod tidy` 一把梭，顺手改了下界，实际版本反而降了。"
+      ]
+    }
+  ]
+}

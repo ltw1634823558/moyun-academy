@@ -1,0 +1,85 @@
+{
+  "kp_id": "D1.9.010.001",
+  "sections": [
+    {
+      "title": "文件不是模块：mod 是声明，路径跟着声明处走",
+      "body": "crate 根只有一个：`src/lib.rs` 或 `src/main.rs`（两者并存就是两个 crate）。**其它文件默认不参与编译**——`src/net.rs` 存不存在，rustc 不关心，直到某处写了 `mod net;`。\n\n`mod foo;` 的查找基准是**写这条声明的模块所在目录**，不是 crate 根：在 `src/net.rs` 里写 `mod tcp;`，找的是 `src/net/tcp.rs`，文件放 `src/tcp.rs` 就找不到。规则的收益是模块树与目录树一一对应，代价是目录不会自动成为模块——`src/util/` 下摆三个文件并不构成 `util`，必须逐层声明，漏一层就整片代码没进编译单元，症状却是调用处 E0425/E0433 找不到名字。\n\n模块一旦有子模块，`foo` 就得是目录形态：`src/foo/mod.rs`（老风格），或 `src/foo.rs` 配 `src/foo/bar.rs`（2018 起）。两种落法**互斥**，并存直接 E0761。",
+      "code": "# 本机无 Rust 工具链，以下为规范推导，未经实跑\n# 依据：The Rust Programming Language 第 7.2/7.3 节；Rust Reference「Modules」的 module source file 规则\nsrc/\n├── main.rs            # bin crate 根；这里写 mod net; mod util; 才有下文\n├── lib.rs             # 同目录可再有 lib crate 根 —— 那是另一个 crate\n├── net.rs             # ← main.rs 的 mod net; 命中这个文件\n├── net/\n│   ├── tcp.rs         # ← net.rs 里再写 mod tcp; 才命中\n│   └── mod.rs         # 老风格等价物；与 ../net.rs 并存 → 预期 E0761\n└── util/\n    └── text.rs        # 没有任何 mod util; 声明 → 此文件不参与编译\n\n# 内联写法等价于新建文件：\n#   mod util { pub mod text { pub fn trim(s: &str) -> &str { s } } }",
+      "codeLang": "text",
+      "tips": [
+        "把 `mod foo;` 读成「把 foo 挂到当前模块下面」：基准永远是声明处的目录，`src/a.rs` 里的 `mod b;` 找的是 `src/a/b.rs`。",
+        "怀疑「代码没生效」时先数 `mod` 声明，而不是重排 `use`：没声明的文件连编译单元都进不去。",
+        "从单文件模块升级到带子模块时，先删旧文件再建同名目录，E0761 就不会一路跟到 CI。"
+      ],
+      "pitfalls": [
+        "`src/net.rs` 与 `src/net/mod.rs` 同时存在：预期 error[E0761]: file for module net found at both src/net.rs and src/net/mod.rs。",
+        "在 `src/net.rs` 里写 `mod tcp;`，文件却建在 `src/tcp.rs`：预期 file not found for module tcp，help 会指出 rustc 实际去哪找。",
+        "以为 `src/util/` 目录建好就能 `use crate::util::text::trim;`：目录不是模块，缺声明时这个名字压根不存在。"
+      ]
+    },
+    {
+      "title": "可见性是一扇向下的单向门",
+      "body": "默认私有，而「私有」的准确含义是**当前模块及其全部后代可见**。于是有了这条不对称：子模块随手能用祖先的私有项（`super::helper()` 就行），祖先却看不见子模块里没标 `pub` 的东西。`main` 里调不到 `store::Cart::recalc`，九成不是路径写错，是那一层没开门。\n\n`pub` 也不等于谁都能用：可见性是路径上每一段的**与**，`pub fn` 挂到私有模块里，外部 crate 照样到不了；中间断一段就报 module is private，位置在调用处、原因在定义处。\n\n三档粒度按「谁能看见」挑，别按习惯挑：`pub(crate)` 全 crate 可达、对外不可见，内部函数改签名不算破坏 API；`pub(super)` 只对父模块及后代开放，给兄弟模块共享用；`pub(in crate::net)` 精确指定路径，2018 起前缀必须是 `crate`/`self`/`super`。结构体字段各自独立（`pub struct` 的字段默认仍私有，要逐个标），enum 变体则跟随 enum。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：Rust Reference「Visibility and privacy」；The Rust Programming Language 7.3\nmod store {\n    pub struct Cart {\n        pub items: Vec<u32>,\n        total: u64,                        // 默认私有：模块外读它预期 E0616\n    }\n\n    impl Cart {\n        pub fn new() -> Self { Cart { items: Vec::new(), total: 0 } }\n\n        pub(crate) fn recalc(&mut self) {  // 本 crate 任意位置可达，对外不可见\n            self.total = self.items.iter().map(|n| *n as u64).sum();\n        }\n\n        fn audit(&self) -> u64 { self.total }   // 只对 store 及其后代可见\n    }\n\n    pub mod ledger {\n        pub fn entries() -> u64 {\n            super::helper()                // 子模块读祖先私有 fn：允许\n        }\n    }\n\n    fn helper() -> u64 { 3 }               // 私有，但 ledger 是后代，够得着\n}\n\nfn main() {\n    let mut cart = store::Cart::new();\n    cart.items.push(2);\n    cart.recalc();                         // pub(crate)：从 crate 根调得到\n    println!(\"{}\", store::ledger::entries());\n\n    // cart.audit();                       // 预期 error[E0624]: method audit is private\n    // println!(\"{}\", cart.total);         // 预期 error[E0616]: field total of struct Cart is private\n    // 反向那条更值得记：store 里读不到 main 的局部项，因为可见性只向下开放\n}",
+      "codeLang": "rust",
+      "tips": [
+        "判断能不能调，从调用点往上逐段数 `pub`：任一段私有就断，和路径写得对不对无关。",
+        "内部工具一律 `pub(crate)`：外部 crate 拿不到它，你就永远可以改签名而不算 breaking change。",
+        "`pub(super)` 专治兄弟模块共享；写成 `pub` 会让它顺着公开 API 一起漏出去，再想收回就是破坏性变更。"
+      ],
+      "pitfalls": [
+        "给子模块函数补了 `pub` 却仍调不到：父模块那层 `mod` 没 `pub`，链断在中间。",
+        "以为 `pub struct` 的字段跟着公开：字段要单独 `pub`，否则预期 E0616。",
+        "把 2015 的 `pub(in foo::bar)` 直接搬过来：2018 起要写 `pub(in crate::foo::bar)`，否则预期 error[E0742]: visibilities can only be restricted to ancestor modules。"
+      ]
+    },
+    {
+      "title": "package / crate / module：三层边界决定 use 得到谁",
+      "body": "**package** 由一份 `Cargo.toml` 界定，**crate** 是一次编译单元，**module** 是 crate 内的命名空间。一个 package 最多一个 lib crate（`src/lib.rs`），可多个 bin：`src/main.rs` 是默认那个（名字取 package 名），`src/bin/*.rs` 每个文件再产一个 bin（名字取文件名）。它们共享 `version`、`edition`、`[dependencies]`，但**名字各自独立**，bin 名里的连字符写成下划线。\n\n边界后果最常被误判成「模块坏了」：`main.rs` 用 `lib.rs` 的代码必须 `use 包名::...`，两者是两个 crate；`crate::` 在 bin 里指向 bin 自己的根，所以 `src/bin/report.rs` 写 `crate::models::User` 必然失败。\n\nworkspace 把多个 package 提到同一层：根 `Cargo.toml` 用 `[workspace] members` 列出成员，共用一份 `Cargo.lock` 与一个 `target/` 目录。成员间用 path 依赖串联，方向必须构成 DAG——互相依赖会被直接拒绝：error: cyclic package dependency: package a v0.1.0 depends on itself. Cycle: a -> b -> a。解法是把共享类型抽成第三个 crate，而不是放宽检查。",
+      "code": "# 本机无 Rust 工具链，以下为规范推导，未经实跑\n# 依据：The Cargo Book「Package Layout」「Workspaces」；The Rust Programming Language 7.1\nshop/                          # workspace 根：只放 [workspace]，一般不产出产物\n├── Cargo.toml                 # [workspace] members = [\"crates/core\", \"apps/cli\"]\n├── Cargo.lock                 # 全 workspace 一份，成员不再各带一份\n├── target/                    # 全 workspace 一份构建缓存\n├── crates/core/\n│   ├── Cargo.toml             # name = \"shop-core\" → lib crate 名 shop_core\n│   └── src/lib.rs\n└── apps/cli/\n    ├── Cargo.toml             # name = \"shop-cli\"；[dependencies] shop-core = { path = \"../../crates/core\" }\n    └── src/\n        ├── main.rs            # bin crate 名 shop_cli；use shop_core::… 才用得到 lib\n        └── bin/\n            ├── import.rs      # 额外 bin crate，名 import（cargo run -p shop-cli --bin import）\n            └── audit.rs       # 额外 bin crate，名 audit",
+      "codeLang": "text",
+      "tips": [
+        "不确定一个 package 到底产出几个 crate：cargo metadata --no-deps 的 targets 段列全，比翻目录可靠。",
+        "bin 里的 `crate::` 指 bin 自己；要用同 package 的 lib 得走 `use 包名::`，包名的 - 换成 _。",
+        "成员间的共享版本约束放 `[workspace.dependencies]`；版本与 lock 的解析规则见 Cargo 那一篇，这里不重复。"
+      ],
+      "pitfalls": [
+        "在 `src/bin/report.rs` 里写 `use crate::models::User;`：`crate` 是 report 这个 bin，预期 E0432；应写 use shop_core::models::User。",
+        "两个成员互相 path 依赖来「共享类型」：Cargo 报 cyclic package dependency，这是硬拒绝不是警告。",
+        "成员的 manifest 没被 members 收录：预期 error: current package believes it's in a workspace when it's not，help 让你把路径加进 workspace.members。"
+      ]
+    },
+    {
+      "title": "use 与 2018 路径规则：重导出才是门面，glob 只是省事",
+      "body": "2018 edition 把 `use` 里的路径和表达式里的路径合成一套：`crate::` 是本 crate 的绝对路径，`self::`/`super::` 相对，外部 crate 直接写名字（`extern crate` 不必写）。所以 `use store::Cart;` 在 2015 指「crate 根的 store」，2018 之后被当成外部 crate，预期 error[E0432]: unresolved import store，紧跟一行 help: a similar path exists: crate::store。\n\n`pub use` 是重导出，作用不止改名：它把内部路径折叠成一个稳定门面。内部从 `crate::store::ledger::Entry` 挪走，只要 lib.rs 的 `pub use` 不动，下游 crate 无感。prelude 是同一机制最常见的形态——使用者 `use shop::prelude::*;` 一次拿全，这也是 glob 唯一被广泛接受的场合。\n\n业务模块里 `use foo::*` 的代价是**来源不可追**：某类型来自 foo 还是 bar 说不清；两个 glob 撞名要等到使用处才报 error[E0659]: Entry is ambiguous，报错位置离引入点很远。真要省事，就给冲突项加 `as` 别名。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：The Rust Programming Language 7.4/7.5；The Edition Guide「Path changes」；rustc 错误索引 E0432/E0659\nmod store {\n    pub mod ledger {\n        pub struct Entry { pub id: u32 }\n        pub fn count() -> usize { 1 }\n    }\n}\n\n// 门面：内部路径将来怎么改，这两个名字对外不变\n// （实际项目里这两行写在 lib.rs 根；bin 里写 pub use 只会多一条 unused 警告）\npub use crate::store::ledger::Entry;\npub use crate::store::ledger::count as entry_count;\n\npub mod prelude {\n    pub use crate::store::ledger::*;    // glob 在这里可接受：它就是「一次拿全」\n}\n\nuse crate::store::ledger::Entry as LedgerEntry;\n\nfn main() {\n    let e = LedgerEntry { id: 1 };\n    println!(\"{} {}\", e.id, entry_count());\n}\n\n// 2015 风格搬到 2018/2021 的预期报错：\n// error[E0432]: unresolved import store\n// help: a similar path exists: crate::store",
+      "codeLang": "rust",
+      "tips": [
+        "升级 edition 时先跑 cargo fix --edition：E0432 这类缺 crate:: 的路径它会批量补，手工改容易漏。",
+        "改内部模块结构前先看 lib.rs 有几条 `pub use`：那是对外契约，内部怎么搬都行，这几行不能动。",
+        "两处 glob 撞名时别靠删 glob 解决，用 `as` 别名把来源写明，报错点会从使用处回到引入处。"
+      ],
+      "pitfalls": [
+        "把 `use store::Cart;` 原样搬进 2021 工程：E0432 unresolved import，help 直接给出 crate::store。",
+        "以为 `pub use` 只是别名：它还决定下游能否走这条路，删掉它下游就得顺着内部路径拿，等于把私有结构暴露成契约。",
+        "在业务模块里同时 `use foo::*` 与 `use bar::*`：同名项冲突到使用处才报 E0659，排查时容易怪到调用方头上。"
+      ]
+    },
+    {
+      "title": "三个真实错误，以及它们为什么反复发生",
+      "body": "**一、两种文件形态并存（E0761）。** 报错原文：error[E0761]: file for module net found at both src/net.rs and src/net/mod.rs，后跟 help: delete or rename one of them to remove the ambiguity。场景高度固定：模块要从单文件长成带子模块的模块，新建 `src/net/` 目录却忘了删 `src/net.rs`，或者脚手架与手写文件各用一套风格。它只在两种形态**并存**时出现，删任一个即消失。\n\n**二、漏标 pub（E0603/E0624）。** 报错原文：error[E0603]: function count is private，模块级是 module store is private。这不是路径拼错，是可见性那层没开：默认私有 + 祖先看不见后代，于是位置在调用点、原因在定义点。最容易误学的是 `#[cfg(test)] mod tests` 里能直接调私有函数——测试模块是后代；把同样代码搬进 `src/bin/` 就断，bin 不是那个 crate 的后代。\n\n**三、2015 风格 use（E0432）。** 报错原文：error[E0432]: unresolved import store，加 help: a similar path exists: crate::store。成因是路径基准随 edition 变了，而流传最广的示例仍是 2015 年写的，`extern crate` 同属这批过时写法。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：rustc 错误索引 E0761 / E0603 / E0432；The Rust Programming Language 7.1-7.4\n// ---- 错误一：模块文件二选一，不要并存 ----\n// src/net.rs 与 src/net/mod.rs 同时存在时，main.rs 的 mod net; 预期报：\n// error[E0761]: file for module net found at both src/net.rs and src/net/mod.rs\n// help: delete or rename one of them to remove the ambiguity\n\n// ---- 错误二：模块私有，模块里的 fn 也私有 ----\nmod store {\n    pub mod ledger {\n        fn count() -> usize { 1 }      // 缺 pub\n    }\n}\n\nfn main() {\n    // println!(\"{}\", store::ledger::count());\n    // 预期 error[E0603]: function count is private\n    // 修法：pub fn count()；要让 crate 外也用到，还得 store、ledger 每层都 pub\n}\n\n// ---- 错误三：2015 风格 use ----\n// use store::ledger;                  // 预期 error[E0432]: unresolved import store\n//                                     // help: a similar path exists: crate::store\n// 正确写法：use crate::store::ledger;",
+      "codeLang": "rust",
+      "tips": [
+        "E0761 先 ls src/net* 看文件是否存在，这一步就能定案，不用去怀疑路径解析规则。",
+        "遇到 is private 从定义处往上数层补齐 `pub`：只补最外层不够，链上任一段断都到不了。",
+        "升级 edition 把 cargo fix --edition 放第一步，E0432 这类会批量消失，剩下的才是真问题。"
+      ],
+      "pitfalls": [
+        "E0761 出现后删错文件：删 src/net.rs 是保留 mod.rs 老风格，删 src/net/mod.rs 是保留新风格，删完还要核对 src/net/ 下子模块的声明方式是否跟着变。",
+        "在单元测试里能调私有函数，就推断「不用加 pub」：那是后代特权，bin 与外部 crate 都不享有。",
+        "为兼容旧代码手写 `extern crate foo;`：2018 起它不报错但多半 unused，真正要改的是 `crate::` 前缀。"
+      ]
+    }
+  ]
+}

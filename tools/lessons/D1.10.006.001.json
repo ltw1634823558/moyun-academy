@@ -1,0 +1,86 @@
+{
+  "kp_id": "D1.10.006.001",
+  "sections": [
+    {
+      "title": "复杂度承诺决定选型，而不是「哪个容器更强」",
+      "body": "选容器的第一问不是谁更强，而是**每个操作在你的负载里出现多少次**，以及标准给它的复杂度承诺。\n\n- `std::vector`：随机访问 O(1)（连续存储，`begin() + i` 就是指针加法）；尾部 `push_back` **摊还** O(1)；中间插入删除 O(n)。\n- `std::map` / `std::set`：红黑树，查找插入删除 O(log n)；买到的是**遍历有序**，以及「插入不让任何迭代器失效」。\n- `std::unordered_map`：平均 O(1)，但**最坏 O(n)**——所有键落进同一个桶时退化成一条链；而且 rehash 会把**全部迭代器**一次作废。\n- `std::list`：只在**已知位置**插入删除 O(1)，随机访问 O(n)。\n\n「摊还 O(1)」不等于「每次 O(1)」：vector 装满时重新分配、把全部元素搬过去，那一次是 O(n)，所以它对**尾延迟**不友好：一帧里追加一万个元素，总有一帧会变慢。\n\nlist 的 O(1) 也容易读错：节点散落在堆上，遍历时每个节点都可能是一次 cache miss。顺序永远是**先看复杂度承诺，再看常量因子**。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 [container.requirements.general] 复杂度要求表；\n//       cppreference vector / unordered_map 的复杂度与 rehash 小节\n#include <iostream>\n#include <map>\n#include <string>\n#include <unordered_map>\n#include <vector>\n\nint main() {\n    // 需要按 key 有序遍历：map 的 O(log n) 换来「不用再排一次」\n    std::map<std::string, int> ordered{{\"banana\", 2}, {\"apple\", 5}, {\"cherry\", 1}};\n    for (const auto& kv : ordered) {\n        std::cout << kv.first << '=' << kv.second << ' ';\n    }\n    std::cout << '\\n';\n\n    // 只需要按 key 快速查找：unordered_map 平均 O(1)，但遍历顺序无任何保证\n    std::unordered_map<std::string, int> hashed{{\"banana\", 2}, {\"apple\", 5}};\n    std::cout << \"bucket_count = \" << hashed.bucket_count()\n              << \", find(apple) = \" << hashed.find(\"apple\")->second << '\\n';\n\n    // 中间插入：vector 必须把后面的元素整段搬一格，O(n)\n    std::vector<int> v{1, 2, 3, 4};\n    v.insert(v.begin() + 1, 99);\n    std::cout << \"vector:\";\n    for (int x : v) {\n        std::cout << ' ' << x;\n    }\n    std::cout << '\\n';\n    return 0;\n}\n// 预期输出（未经实跑）：\n//   apple=5 banana=2 cherry=1 \n//   bucket_count = <由实现决定，常见为 13 或 2 的幂>, find(apple) = 5\n//   vector: 1 99 2 3 4\n// 说明：map 的遍历顺序由比较器决定，一定升序；bucket_count 是实现相关的桶策略，标准不规定具体值。",
+      "codeLang": "cpp",
+      "tips": [
+        "先问「读多还是写多、要不要有序」，再谈性能：要按 key 有序遍历就 `map`，只要查得快就 `unordered_map`。",
+        "`vector` 的摊还 O(1) 里藏着一颗 O(n) 的定时炸弹，实时性敏感的循环先 `reserve` 再追加。",
+        "比较 `list` 与 `vector` 时把遍历成本也算进去：插入省下的搬移，常被遍历时多出的 cache miss 吃掉。"
+      ],
+      "pitfalls": [
+        "把「摊还 O(1)」当成「绝不变慢」，一帧内追加大量元素导致掉帧，还查不出是哪一行。",
+        "以为 `unordered_map` 的 O(1) 是上界：哈希函数弱或键被构造成同桶时退化成 O(n)，这也是 hash flooding 的原理。",
+        "因为「要频繁插入」就选 `list`，结果 90% 的时间花在遍历上，比原来还慢。"
+      ]
+    },
+    {
+      "title": "迭代器失效规则决定循环怎么写",
+      "body": "失效规则不是理论细节，它直接决定循环的形状。判据只有一条：**这次操作有没有让元素搬家、或让底层数组换一块内存**。\n\n**vector**：`push_back`、`insert`、`reserve` 只要触发重新分配，**所有**迭代器、指针、引用同时失效；`erase(pos)` 让 `pos` 及其后全部失效，但从 C++11 起它**返回被删元素的下一个有效迭代器**。所以 `for (auto it = v.begin(); it != v.end(); ++it) if (bad(*it)) v.erase(it);` 是 UB：`erase` 之后 `it` 已失效，`++it` 作用在悬垂迭代器上。\n\n**map / set**：节点不搬移，只有被删元素的迭代器失效。**unordered_map**：`erase` 只失效被删元素，但任何触发 rehash 的 `insert` 会让**全部**迭代器失效。\n\n**deque**：头尾插入让所有**迭代器**失效，而**引用**仍有效；中间插入则两者都失效。这个不对称是 deque 手感和 vector 不同的地方。批量删除因此优先写 erase-remove：一次搬移，没有失效点。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 [vector.modifiers]（erase 返回被删元素之后的迭代器）、\n//       [associative.reqmts]/[unord.req]（节点容器仅在删除该元素时使其迭代器失效）\n#include <algorithm>\n#include <iostream>\n#include <map>\n#include <vector>\n\nint main() {\n    std::vector<int> v{1, 2, 3, 4, 5, 6};\n\n    // 错误写法（不要照抄）：erase 之后 it 已失效，再 ++it 是 UB\n    // for (auto it = v.begin(); it != v.end(); ++it)\n    //     if (*it % 2 == 0) v.erase(it);\n\n    // 正确写法一：用 erase 的返回值推进，循环体里不要再 ++\n    for (auto it = v.begin(); it != v.end(); ) {\n        if (*it % 2 == 0) it = v.erase(it);\n        else              ++it;\n    }\n    for (int x : v) std::cout << x << ' ';\n    std::cout << '\\n';\n\n    // 正确写法二：erase-remove，一次搬移，循环里不存在失效点\n    std::vector<int> w{10, 21, 30, 41, 50};\n    w.erase(std::remove_if(w.begin(), w.end(),\n                           [](int x) { return x % 10 == 0; }),\n            w.end());\n    for (int x : w) std::cout << x << ' ';\n    std::cout << '\\n';\n\n    // map：删掉一个键，别的迭代器照样有效（树节点不搬移）\n    std::map<int, int> m{{1, 10}, {2, 20}, {3, 30}};\n    auto victim = m.find(2);\n    auto other  = m.find(3);\n    m.erase(victim);                     // 只有 victim 失效\n    std::cout << \"other->first = \" << other->first << '\\n';\n\n    // 引用在扩容时悬垂：先 reserve 定好容量，再取引用才稳\n    std::vector<int> r;\n    r.reserve(8);\n    r.push_back(1);\n    int& ref = r[0];\n    for (int i = 0; i < 4; ++i) r.push_back(i);   // 未超 capacity，没有重新分配\n    ref = 42;\n    std::cout << \"r[0] = \" << r[0] << '\\n';\n    return 0;\n}\n// 预期输出（未经实跑）：\n//   1 3 5 \n//   21 41 \n//   other->first = 3\n//   r[0] = 42\n// 说明：最后那个引用之所以安全，是因为 reserve(8) 之后 capacity 不再变；\n//   去掉那行 reserve，同一段代码就变成写已释放内存。",
+      "codeLang": "cpp",
+      "tips": [
+        "`it = v.erase(it)` 之后**不要再 `++it`**：erase 已经把下一个位置交给你了。",
+        "批量删除用 `v.erase(std::remove_if(...), v.end())`，一次搬移、不留失效点。",
+        "需要在循环里长期保存元素地址或引用，就先 `reserve` 到最终规模，或者干脆改用下标访问。",
+        "`unordered_map` 高频插入前先 `reserve`，省掉 rehash 与随之而来的迭代器全废。"
+      ],
+      "pitfalls": [
+        "把另一个 vector 元素的指针存进结构体，之后对被存容器 `push_back`，那批指针全部悬垂。",
+        "`deque` 上 `push_back` 之后继续用之前取的迭代器：迭代器失效了、引用却还有效，这个不对称最容易记反。",
+        "丢掉 `erase` 的返回值（`v.erase(it);` 紧接着 `++it`），在只剩一个元素时恰好不崩，于是被当成能用的写法。"
+      ]
+    },
+    {
+      "title": "size、capacity 与原地构造：reserve 和 resize 不是同义词",
+      "body": "`size()` 是元素个数，`capacity()` 是已分配空间能放多少个——两者之间那段是给 `push_back` 预留的空地，里面**没有元素**。\n\n- `reserve(n)`：把 capacity 提到至少 n，**只增不减**，且**不改 size**、不构造元素。对空 vector 调用 `reserve(100)` 之后 `size()` 仍是 0，此时 `v[0]` 是 UB。\n- `resize(n)`：真的改变 size，新增元素被**值初始化**（`int` 得 0）。要「有 n 个元素」用 `resize`，要「留好坑位」用 `reserve`。\n- `emplace_back(args...)`：在容器内存里**原地构造**，省掉临时对象与一次移动；它接受隐式转换参数、会绕过 `explicit`。\n- `std::vector<bool>` 是位压缩特化：`operator[]` 返回**代理对象**，`&v[0]` 不是 `bool*`，也没有 `data()`，传给要 `bool*` 的接口会在实例化处编译失败。\n\ncapacity 的增长因子标准没规定（常见 1.5 或 2 倍），依赖「正好翻倍」的代码不可移植。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 [vector.capacity]（reserve 只增不减、不改变 size）、\n//       [vector.overview]（vector<bool> 为位压缩特化，不提供 data()）\n#include <iostream>\n#include <string>\n#include <utility>\n#include <vector>\n\nstruct Item {\n    std::string name;\n    explicit Item(const char* n) : name(n) { std::cout << \"构造 \" << name << '\\n'; }\n    Item(const Item& o) : name(o.name) { std::cout << \"拷贝 \" << name << '\\n'; }\n    Item(Item&& o) noexcept : name(std::move(o.name)) { std::cout << \"移动 \" << name << '\\n'; }\n};\n\nint main() {\n    std::vector<int> v;\n    std::cout << \"初始 size=\" << v.size() << \" capacity=\" << v.capacity() << '\\n';\n\n    v.reserve(100);                      // 只分配，不构造元素\n    std::cout << \"reserve(100) 后 size=\" << v.size()\n              << \" capacity=\" << v.capacity() << '\\n';\n    // 此刻 v[0] 是 UB：size 还是 0，前面 100 个格子没有元素\n\n    v.resize(3);                         // 真的改 size，新元素值初始化为 0\n    std::cout << \"resize(3) 后 size=\" << v.size()\n              << \" v[2]=\" << v[2] << '\\n';\n\n    v.reserve(10);                       // 只增不减：capacity 不会缩到 10\n    std::cout << \"reserve(10) 后 capacity=\" << v.capacity() << '\\n';\n\n    std::vector<Item> items;\n    items.reserve(4);\n    items.emplace_back(\"alpha\");         // 直接在容器内存里构造，无临时对象\n    std::cout << \"items.size=\" << items.size() << '\\n';\n\n    // vector<bool> 是位压缩：没有 data()，operator[] 返回代理对象\n    std::vector<bool> flags{true, false, true};\n    std::cout << \"vector<bool> size=\" << flags.size()\n              << \" flags[0]=\" << flags[0] << '\\n';\n    // bool* p = flags.data();          // 编译错误：vector<bool> 没有 data()\n    // bool* q = &flags[0];             // 编译错误：& 作用于代理对象\n    return 0;\n}\n// 预期输出（未经实跑；capacity 的初值与增长因子由实现决定）：\n//   初始 size=0 capacity=0\n//   reserve(100) 后 size=0 capacity>=100（常见恰为 100）\n//   resize(3) 后 size=3 v[2]=0\n//   reserve(10) 后 capacity>=100（不会回落）\n//   构造 alpha\n//   items.size=1\n//   vector<bool> size=3 flags[0]=1",
+      "codeLang": "cpp",
+      "tips": [
+        "`reserve` 只改容量、`resize` 才真的构造元素；两者混用最典型的后果是「下标 0 就 UB」。",
+        "循环追加前先按最终规模 `reserve`，比事后 `shrink_to_fit` 有用（后者只是非强制请求）。",
+        "需要取地址或喂给 C 接口时，把 `vector<bool>` 换成 `std::vector<char>` 或 `std::deque<bool>`。"
+      ],
+      "pitfalls": [
+        "`reserve` 之后直接写 `v[0]`：脑子里想着「坑位留好了」，实际 size 仍是 0。",
+        "循环里用 `resize` 预定的大小做边界判断，中间又 `push_back` 把 size 改了，下标悄悄越界。",
+        "把 `vector<bool>` 当普通 `bool` 数组传给模板或 C 接口，报错信息指向库内部，看不出根因是特化。"
+      ]
+    },
+    {
+      "title": "接口细节里的正确性：operator[]、map::operator[] 与 range-for",
+      "body": "同一个容器里，两个长得差不多的接口常常一个安全一个不安全。\n\n- `v[i]` **不做边界检查**，越界是 UB，常见表现是读到相邻内存或段错误；`v.at(i)` 会检查并抛 `std::out_of_range`。热路径用 `[]`，下标来自外部输入时用 `at`。\n- `m[key]` 在键不存在时**插入**一个值初始化的元素并返回引用。拿它做只读查找，查询本身就在改容器：条目越查越多，遍历冒出默认值；`const map` 上压根没有这个重载，编译直接失败。查找用 `find`、`count`、C++20 的 `contains`。\n- `unordered_map::operator[]` 同样会插入，插入可能触发 rehash，把此前保存的迭代器一起作废。\n- **range-for 里不要改容器大小**：结束迭代器在循环开始时求值一次，`push_back`/`erase` 之后它悬垂，属于 UB。要增删就写显式下标循环，或先记下待删元素再统一删。\n\n共同点是：这些都不是「用错类型」，编译器帮不上忙。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 [sequence.reqmts]（operator[] 不做边界检查、at 抛 out_of_range）、\n//       [map.access]（operator[] 在键不存在时插入 value-initialized 元素）、[stmt.ranged]\n#include <iostream>\n#include <map>\n#include <stdexcept>\n#include <string>\n#include <vector>\n\nint main() {\n    std::vector<int> v{10, 20, 30};\n\n    try {\n        std::cout << v.at(5) << '\\n';            // 抛 std::out_of_range\n    } catch (const std::out_of_range& e) {\n        std::cout << \"at 抓到异常: \" << e.what() << '\\n';\n    }\n    // std::cout << v[5] << '\\n';               // 不检查：越界读是 UB\n\n    std::map<std::string, int> stock{{\"apple\", 3}};\n    // 只读查找却用了 operator[]：键不存在时插入 {\"banana\", 0}\n    if (stock[\"banana\"] == 0) {\n        std::cout << \"看起来 banana 缺货\\n\";\n    }\n    std::cout << \"stock.size() = \" << stock.size() << '\\n';   // 2，已经被写脏\n\n    // 正确做法：find 不插入；count/contains 只回答「在不在」\n    if (stock.find(\"cherry\") == stock.end()) {\n        std::cout << \"cherry 不在表里，size 仍是 \" << stock.size() << '\\n';\n    }\n\n    // range-for 里改大小是 UB：结束迭代器在循环开始时就算好了\n    // for (int x : v) { if (x == 20) v.push_back(40); }\n    // 要增删就写下标循环，每次重新读 v.size()\n    for (std::size_t i = 0; i < v.size(); ++i) {\n        if (v[i] == 20) v.push_back(40);\n    }\n    for (int x : v) std::cout << x << ' ';\n    std::cout << '\\n';\n    return 0;\n}\n// 预期输出（未经实跑）：\n//   at 抓到异常: <实现相关的文本；libstdc++ 形如\n//     vector::_M_range_check: __n (which is 5) >= this->size() (which is 3)>\n//   看起来 banana 缺货\n//   stock.size() = 2\n//   cherry 不在表里，size 仍是 2\n//   10 20 30 40 ",
+      "codeLang": "cpp",
+      "tips": [
+        "下标来自文件或网络时一律用 `at`：抛异常的位置比越界读的现场好查得多。",
+        "`const map` 上用 `operator[]` 编译不过，这是标准在提醒你查找不该带写副作用。",
+        "「在不在」用 `count`/`contains`，「值是多少」用 `find` 再解引用，两件事分开写。"
+      ],
+      "pitfalls": [
+        "用 `if (m[key])` 判断「有没有这个配置项」，结果把空配置项写进了表，后续遍历多出一堆空值。",
+        "range-for 里给自己 `push_back`：读起来像「顺便补几个元素」，实际是未定义行为。",
+        "用 `v[i]` 访问 `size()` 之外的下标，Debug 构建偶尔被断言拦住，Release 构建静默越界。"
+      ]
+    },
+    {
+      "title": "三个真会犯的错：形态、表现、以及为什么拦不住",
+      "body": "- **在 range-for 里 erase。** 形态：`for (auto x : v) if (x < 0) v.erase(std::find(v.begin(), v.end(), x));`。表现：删到最后一个元素时崩，或相邻两个负数只删掉一个。原因：范围 for 展开后 `end` 是循环开始时算好的固定迭代器，erase 之后它已无效，而删除又让遍历位置错位。\n- **先取引用，再 push_back。** 形态：`int& r = v.back(); v.push_back(x); r = 42;`。表现：值写进已释放的旧缓冲区，程序不崩、结果就是不对；只在这次 `push_back` 恰好触发扩容时出现。原因：引用是没有生命周期标记的别名，扩容搬家在调用点上完全看不见。\n- **用 map::operator[] 做只读查找。** 形态：`if (m[key] == 0) { /* 认为缺失 */ }`。表现：功能看起来对，但条目只增不减，遍历成本一起涨。原因：`m[key]` 和 `m.find(key)` 读起来都像「查一下」，返回值类型没有任何提示说它带了写副作用。\n\n三者的共性：**语法合法、语义错位、编译器沉默**，只能靠写法纪律挡住。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 [stmt.ranged]（结束迭代器只在循环开始时求值一次）、\n//       [vector.modifiers]（push_back 触发重新分配时全部引用失效）\n#include <algorithm>\n#include <iostream>\n#include <map>\n#include <vector>\n\nint main() {\n    // 错误一：range-for 里 erase —— 结束迭代器在循环开始时已固定\n    std::vector<int> a{1, 2, 3, 4};\n    // for (auto x : a) {\n    //     if (x % 2 == 0) a.erase(std::find(a.begin(), a.end(), x));   // UB\n    // }\n    for (auto it = a.begin(); it != a.end(); ) {   // 正确：用 erase 的返回值推进\n        if (*it % 2 == 0) it = a.erase(it);\n        else              ++it;\n    }\n    for (int x : a) std::cout << x << ' ';\n    std::cout << '\\n';\n\n    // 错误二：先取引用，再让 vector 扩容\n    std::vector<int> b{1, 2};                  // 常见实现下 capacity 正好是 2\n    int& ref = b[0];\n    std::cout << \"ref=\" << ref << '\\n';        // 扩容之前，引用有效\n    for (int i = 0; i < 4; ++i) b.push_back(i); // 这一步让 ref 悬垂\n    // ref = 99;                               // UB：写进已释放的旧缓冲区\n    b[0] = 99;                                 // 用下标重新取，才安全\n    std::cout << \"b.size=\" << b.size() << \", b[0]=\" << b[0] << '\\n';\n\n    // 错误三：map::operator[] 做只读查找，把空值写进了表\n    std::map<int, int> m;\n    for (int i = 0; i < 3; ++i) {\n        if (m[i] == 0) {                       // 每次都在插入 {i, 0}\n            std::cout << \"key \" << i << \" 看起来缺失\\n\";\n        }\n    }\n    std::cout << \"m.size() = \" << m.size() << '\\n';   // 3，而不是 0\n    return 0;\n}\n// 预期输出（未经实跑；capacity 的增长因子由实现决定）：\n//   1 3 \n//   ref=1\n//   b.size=6, b[0]=99\n//   key 0 看起来缺失\n//   key 1 看起来缺失\n//   key 2 看起来缺失\n//   m.size() = 3\n// 注：注释掉的 range-for 那段是故意不执行的 UB，常见表现是崩溃或漏删，不能当作断言。",
+      "codeLang": "cpp",
+      "tips": [
+        "怀疑失效问题时，用 libstdc++ 的 -D_GLIBCXX_DEBUG 或 MSVC 的 _ITERATOR_DEBUG_LEVEL=2 跑一遍，失效访问会变成断言。",
+        "把「取引用」和「改容器大小」分开写：先扩容、后取引用，零成本的防御。",
+        "把代码里每个 m[k] 过一遍，原本只想查的全换成 find / count。"
+      ],
+      "pitfalls": [
+        "范围 for 里删元素只在删到末尾时崩，于是被当成偶发内存故障，去查了别的模块。",
+        "扩容引起的悬垂引用在测试数据量下从不触发，上线后随数据量增长突然出现，回滚了才「好」。",
+        "用 auto& elem = flags[i]（vector<bool> 里拿到的是代理对象）改值，改的是临时副本，容器没变。"
+      ]
+    }
+  ]
+}

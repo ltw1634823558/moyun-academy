@@ -1,0 +1,86 @@
+{
+  "kp_id": "D1.12.003.001",
+  "sections": [
+    {
+      "title": "单组件内的顺序：mounted 之前没有 DOM，之后才有",
+      "body": "钩子不是一串要背的名字，而是一张**「这一刻手上有什么」的清单**。`setup` 执行时实例刚建好、模板还没变成真实节点，只该准备数据；`beforeMount` 紧跟着跑，模板编译完但还没插进文档，模板引用 `box.value` 仍是 `null`；到 `mounted` 节点已在文档里，`getBoundingClientRect()`、图表库初始化才有意义。数据变化后是 `beforeUpdate`（DOM 还是旧值，想读旧 DOM 抓这一帧）→ `updated`（DOM 已同步）；卸载时 `beforeUnmount` 先跑（组件还完整，适合清理）→ `unmounted`。\n\n选项式 API 的 `beforeCreate`／`created` 在组合式 API 里没有对应的 `onXxx`：**`setup` 的函数体本身就是那个阶段**，三件事合成了一件——初始化状态、发首屏请求。所以「`created` 里不能操作 DOM」翻译到今天就是「别在 `setup` 里摸节点」。\n\n还有个常被搞反的点：`onUpdated` 是**每次重渲染都跑**，不是「更新完成一次」的回调。",
+      "code": "<!-- 本机无 Vue 运行时，模板为规范推导，未经实跑 -->\n<!-- 两个文件放在一起看：子组件的钩子先跑，父组件的 mounted 最后跑 -->\n\n<!-- Child.vue -->\n<script setup>\nimport { ref, onBeforeMount, onMounted, onBeforeUpdate, onUpdated,\n         onBeforeUnmount, onUnmounted } from 'vue'\n\nconst box = ref(null)      // 模板引用：挂载完成前一直是 null\nconst width = ref(0)\n\nconsole.log('Child setup')          // 等价于选项式 API 的 beforeCreate + created\n\nonBeforeMount(() => console.log('Child beforeMount, box =', box.value))   // null\nonMounted(() => {\n  console.log('Child mounted')\n  width.value = box.value.getBoundingClientRect().width   // 到这里才有真实 DOM，才能测量\n})\nonBeforeUpdate(() => console.log('Child beforeUpdate'))   // 读到的仍是旧 DOM\nonUpdated(() => console.log('Child updated'))             // DOM 已同步，别在这里改状态\nonBeforeUnmount(() => console.log('Child beforeUnmount'))\nonUnmounted(() => console.log('Child unmounted'))\n</script>\n\n<template>\n  <div ref=\"box\">{{ width }}</div>\n</template>\n\n\n<!-- Parent.vue -->\n<script setup>\nimport { ref, onMounted, onBeforeUnmount, onUnmounted } from 'vue'\nimport Child from './Child.vue'\n\nconst child = ref(null)     // 子组件实例引用，子 mounted 之后才可用\n\nonMounted(() => {\n  // 打印顺序是 Child mounted -> Parent mounted，所以这里取子组件 DOM 是安全的\n  console.log('Parent mounted, 子组件已挂载 =', !!child.value)\n})\nonBeforeUnmount(() => console.log('Parent beforeUnmount'))   // 比子组件的 beforeUnmount 早\nonUnmounted(() => console.log('Parent unmounted'))           // 比子组件的 unmounted 晚\n</script>\n\n<template>\n  <Child ref=\"child\" />\n</template>\n\n<!-- 首次挂载的打印顺序：\n     Child setup -> Child beforeMount -> Child mounted -> Parent mounted\n   数据变化一次（父组件重渲染带动子组件）：\n     Child beforeUpdate -> Child updated\n   父组件被移除：\n     Parent beforeUnmount -> Child beforeUnmount -> Child unmounted -> Parent unmounted -->\n",
+      "codeLang": "html",
+      "tips": [
+        "需要真实尺寸、焦点、第三方库 DOM 绑定的，一律放 `onMounted`：`mounted` 之前拿到的模板引用是 `null`。",
+        "要读「更新前的 DOM」（记录滚动位置、保存旧尺寸），在 `beforeUpdate` 里读；`updated` 里读到的永远是新的。",
+        "清理写在 `onBeforeUnmount` 里通常更省事：那时 DOM、`ref`、定时器都还拿得到；`onUnmounted` 只适合清理不依赖组件状态的东西。"
+      ],
+      "pitfalls": [
+        "在 `setup` 里写 `box.value.offsetWidth`：`box.value` 还是 `null`，抛 `Cannot read properties of null`。",
+        "把首屏请求直接写在 `setup` 顶层 `await`：整个组件变成异步 `setup`，不包 `<Suspense>` 就挂不上去，页面一片空白。",
+        "在 `onUpdated` 里改状态（每轮都 `list.push` 补一条）：状态变→重渲染→又进 `updated`，标签页直接卡死。"
+      ]
+    },
+    {
+      "title": "父子不对称：挂载自下而上，卸载自上而下",
+      "body": "同一次挂载里，**子组件的 `mounted` 比父组件的 `mounted` 先跑**：父的模板在渲染过程中才创建子组件，子的 DOM 先插好，父的 `mounted` 最后执行。卸载正好反过来：**父的 `beforeUnmount` 先跑，子的 `unmounted` 比父的 `unmounted` 先跑**——父先把自己拆下来，拆的过程中才轮到子。\n\n这条不对称直接划出能做与不能做的边界：\n\n- 在**父**的 `mounted` 里取子组件 DOM 是安全的，那时子组件已完整挂载。\n- 在**子**的 `mounted` 里假定父已准备好数据是危险的：父的 `mounted` 还没跑，那份数据还是初始值；通过 `provide/inject`、共享 store 传下来的「父级初始化结果」会遇到同一时序。\n\n一次父组件重渲染是 `Parent beforeUpdate` → `Child beforeUpdate` → `Child updated` → `Parent updated`：更新任务按层级排队。所以「父的 `updated` 里子组件一定最新」成立，「子的 `mounted` 里父一定就绪」不成立。",
+      "code": "# 依据 Vue 3 官方文档（生命周期图示），未经实跑\n\n首次挂载（Parent 内嵌 Child）\n  Parent setup\n    Child setup\n    Child beforeMount\n    Child mounted            <- 子先\n  Parent beforeMount\n  Parent mounted             <- 父后\n\n父组件重渲染（子组件的 props 没变也照样更新）\n  Parent beforeUpdate\n    Child beforeUpdate\n    Child updated\n  Parent updated             <- 父最后\n\n父组件卸载（连带卸载子组件）\n  Parent beforeUnmount       <- 父先\n    Child beforeUnmount\n    Child unmounted          <- 子先\n  Parent unmounted\n\n选项式 API 与组合式 API 的对应关系\n  beforeCreate  ->  setup 的函数体（setup 比 beforeCreate 更早）\n  created       ->  setup 的函数体\n  beforeMount   ->  onBeforeMount\n  mounted       ->  onMounted\n  beforeUpdate  ->  onBeforeUpdate\n  updated       ->  onUpdated\n  beforeUnmount ->  onBeforeUnmount\n  unmounted     ->  onUnmounted\n  （服务端渲染只发生上面标 setup / beforeMount / 渲染这三步）\n\n容易记反的两处\n  mounted 的次序：从最里层子组件往外冒泡，父组件最后跑\n  beforeUnmount 的次序：从父组件往最里层子组件下沉，子组件最后跑\n",
+      "codeLang": "text",
+      "tips": [
+        "需要「子组件都挂载完了再统一做」的事（父容器测量、整体布局计算）放父的 `onMounted`，不要在 N 个子组件里各做一遍。",
+        "子组件要告诉父级「我已就绪」，用 `emit`；父级收到后再操作，比让子组件猜父级状态可靠。",
+        "清理与注册要一一对应：谁 `addEventListener` 谁 `removeEventListener`，别指望在父组件的 `onUnmounted` 里替子组件清干净。"
+      ],
+      "pitfalls": [
+        "在子组件 `onMounted` 里读 `props.rows.length` 并假定父已填充：父的 `mounted` 还没跑，第一次拿到 `0`，列表页看起来是空的。",
+        "在父 `onBeforeUnmount` 里取子组件抛出的数据做收尾：子组件的 `beforeUnmount` 还没跑，状态还在变，收尾拿到半截数据。",
+        "把全屏遮罩的关闭写在父 `mounted` 的 `await` 之后：父 `mounted` 早就跑完了，遮罩消失得比子组件渲染还晚，界面闪一下空白。"
+      ]
+    },
+    {
+      "title": "钩子必须同步注册：await 之后就没有「当前实例」了",
+      "body": "`onMounted` 不是往组件对象上写属性，它读的是一个模块级的「当前实例」指针：Vue 执行 `setup` 时把指针指向新实例，`setup` 的同步部分一返回就清空。注册必须落在这段同步执行的时间窗里，这是机制决定的：\n\n- 放在 `await` 之后：`setup` 早已返回，指针是 `null`，钩子登记不上去。开发构建打一条 `onMounted is called when there is no active component instance`，生产构建连警告都没有，代码静默不执行。\n- 放在 `setTimeout`、`Promise.then` 里：错过得更彻底。\n- 放在条件分支里：条件为假时**连警告都没有**，最难查。\n\n典型形态是**容器空着、控制台干净**，SSR 下更看不出来。安稳的写法是把 `await` 放进钩子内部：`onMounted(async () => { list.value = await fetchList() })` 没问题，`async setup` 里 `await` 完再 `onMounted(...)` 就有问题。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n'use strict';\n\n// onMounted 读的是一个模块级「当前实例」指针：Vue 执行 setup 时把它指向新实例，\n// setup 的同步部分一返回就清空。钩子只能挂在这个窗口里。\nlet currentInstance = null;\nconst warnings = [];\n\nfunction onMounted(fn) {\n  if (currentInstance === null) {\n    warnings.push('onMounted is called when there is no active component instance');\n    return;\n  }\n  currentInstance.mounted.push(fn);\n}\n\nfunction runSetup(name, setupFn) {\n  const inst = { name, mounted: [] };\n  currentInstance = inst;   // 进入 setup，实例成为「当前实例」\n  setupFn();                // 同步执行期间才是注册窗口\n  currentInstance = null;   // setup 同步段结束，窗口关闭\n  return inst;\n}\n\n// 1) 同步注册：钩子登记成功\nconst a = runSetup('sync', () => {\n  onMounted(() => console.log('  a.mounted 执行'));\n});\n\n// 2) await 之后注册：setup 早已返回，指针是 null\nconst b = { name: 'await-then-register', mounted: [] };\ncurrentInstance = b;\nconst pending = (async () => {\n  await new Promise((r) => setTimeout(r, 0));          // 等一次接口\n  onMounted(() => console.log('  b.mounted 执行'));    // 迟到：登记不上\n})();\ncurrentInstance = null;\nawait pending;\n\n// 3) setTimeout 里注册：宏任务比微任务更晚，同样错过\nconst c = { name: 'in-setTimeout', mounted: [] };\ncurrentInstance = c;\nsetTimeout(() => onMounted(() => console.log('  c.mounted 执行')), 0);\ncurrentInstance = null;\nawait new Promise((r) => setTimeout(r, 10));\n\n// 4) 条件分支里注册：条件为假时连警告都没有\nconst d = runSetup('conditional', () => {\n  const loggedIn = false;\n  if (loggedIn) onMounted(() => console.log('  d.mounted 执行'));\n});\n\nconsole.log('a 注册到的钩子数 =', a.mounted.length);\nconsole.log('b 注册到的钩子数 =', b.mounted.length);\nconsole.log('c 注册到的钩子数 =', c.mounted.length);\nconsole.log('d 注册到的钩子数 =', d.mounted.length);\nconsole.log('警告条数 =', warnings.length);\nwarnings.forEach((w, i) => console.log('warn' + (i + 1) + ':', w));\n//\n// 运行结果（node 实跑）：\n//   a 注册到的钩子数 = 1\n//   b 注册到的钩子数 = 0\n//   c 注册到的钩子数 = 0\n//   d 注册到的钩子数 = 0\n//   警告条数 = 2\n//   warn1: onMounted is called when there is no active component instance\n//   warn2: onMounted is called when there is no active component instance\n",
+      "codeLang": "javascript",
+      "tips": [
+        "初始化依赖异步数据时，把 `await` 写进钩子回调里，不要写在 `setup` 顶层再回头注册钩子。",
+        "条件性副作用用一个钩子加内部 `if`：`onMounted(() => { if (!props.enabled) return; ... })`，不要用 `if` 包住注册。",
+        "需要「数据到了再做一次」的逻辑，用 `watch(source, handler, { immediate: true })`，它天生支持异步，不占钩子注册时机。"
+      ],
+      "pitfalls": [
+        "`async setup` 里先 `await axios.get(...)` 再 `onMounted(initChart)`：图表容器永远空着，dev 一条 warn，prod 无声无息。",
+        "在 `onMounted(() => { if (cond) onMounted(fn) })` 里再嵌一层注册：第二层根本不在 `setup` 期间，钩子不生效。",
+        "把 `onMounted` 放进 `watch` 回调里，指望「每次数据变化重新绑定一次」：注册时机已过；该直接执行就写进回调本身。"
+      ]
+    },
+    {
+      "title": "SSR 只走到创建阶段，副作用要在卸载时收回",
+      "body": "服务端渲染只做「创建 + 渲染成字符串」：`setup`、`onBeforeMount`、模板渲染都会跑，**`mounted` 一次都不执行**（服务器上没有 DOM 可挂），`updated`、`unmounted` 同理。\n\n一是碰浏览器的初始化必须放 `onMounted`。`window.matchMedia`、`localStorage` 写在 `setup` 或模块顶层，Node 进程里直接 `ReferenceError: window is not defined`，整个路由 500。常听到的「在 `mounted` 里访问 window 所以 SSR 崩」说反了：`mounted` 在服务端压根不跑，所以它不崩，而是**永远不执行**——服务端吐出的 HTML 少了只有客户端才有的那段状态，水合时对不上（hydration mismatch），表现是首屏闪一下再跳变。\n\n二是副作用要成对收回。`setInterval`、`addEventListener`、订阅与观察器都必须在 `onBeforeUnmount`／`onUnmounted` 里撤销。忘掉的代价不是一次泄漏，是按挂载次数累积：路由来回切 20 次就有 20 个定时器在跑。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n'use strict';\n\n// -- A) 同一份组件代码：服务端只走「创建」，客户端才走「挂载」\nfunction renderOnce(env) {\n  const log = ['setup'];                                     // setup 两端都跑\n  const mountedHooks = [() => log.push('mounted')];          // 登记的 onMounted\n  if (env === 'client') mountedHooks.forEach((fn) => fn());  // 只有客户端执行它们\n  if (env === 'server') return { html: '<div></div>', log }; // 服务端拿到字符串就返回\n  return { html: null, log };\n}\nconsole.log('server:', renderOnce('server').log.join(' -> '));\nconsole.log('client:', renderOnce('client').log.join(' -> '));\n\n// -- B) 卸载时不清理：副作用按挂载次数累积\nlet requests = 0;\nconst liveTimers = new Set();          // 相当于浏览器的定时器表\n\nfunction mount(cleanupOnUnmount) {\n  const id = setInterval(() => { requests += 1; }, 5);   // 模拟轮询接口\n  liveTimers.add(id);\n  return () => {                        // 组件卸载时走的那段\n    if (cleanupOnUnmount) { clearInterval(id); liveTimers.delete(id); }\n  };\n}\n\nconst unmountNoCleanup = [];\nfor (let i = 0; i < 5; i++) unmountNoCleanup.push(mount(false));  // 忘了写 onUnmounted\nconst leaked = liveTimers.size;\nconst before = requests;\nfor (const off of unmountNoCleanup) off();                        // 5 次卸载，一个都没停\nawait new Promise((r) => setTimeout(r, 40));\nconsole.log('不清理: 残留定时器 =', leaked, '| 卸载后仍在发包 =', requests > before);\n\nfor (const id of [...liveTimers]) { clearInterval(id); liveTimers.delete(id); }\n\n// -- C) 同样挂载 5 次，卸载时清干净\nconst unmountCleanup = [];\nfor (let i = 0; i < 5; i++) unmountCleanup.push(mount(true));\nconst peak = liveTimers.size;\nconst quietBefore = requests;\nfor (const off of unmountCleanup) off();\nawait new Promise((r) => setTimeout(r, 40));\nconsole.log('已清理: 挂载中定时器 =', peak, '-> 卸载后 =', liveTimers.size,\n            '| 卸载后仍在发包 =', requests > quietBefore);\n//\n// 运行结果（node 实跑）：\n//   server: setup\n//   client: setup -> mounted\n//   不清理: 残留定时器 = 5 | 卸载后仍在发包 = true\n//   已清理: 挂载中定时器 = 5 -> 卸载后 = 0 | 卸载后仍在发包 = false\n",
+      "codeLang": "javascript",
+      "tips": [
+        "判断一行代码能不能放 `setup`：它碰不碰 `window`／`document`／`localStorage`。碰就搬到 `onMounted`。",
+        "订阅类副作用包一层：`const stop = subscribe(); onUnmounted(stop)`，注册与反注册写在同一个函数里，漏掉的概率最低。",
+        "第三方库在 `onMounted` 里 new 出来的实例，`onUnmounted` 里要调它的 `destroy()`／`dispose()`：只删 DOM 不会解绑它内部的监听。",
+        "SSR 下需要「服务端就知道」的状态，在 `setup` 里就能拿到（接口直连或 `useAsyncData` 这类方案），别指望 `mounted` 补。"
+      ],
+      "pitfalls": [
+        "在 `setup` 顶层读 `localStorage.getItem('token')` 做首屏判断：SSR 下 `localStorage is not defined`，接口直接 500。",
+        "`setInterval` 只在挂载时创建、任何地方都没有 `clearInterval`：每次进页面多一个轮询，长时间挂着标签页请求成倍增长。",
+        "用 `document.querySelector('.chart')` 拿容器再初始化图表：SSR 阶段没有 `document`，客户端多实例时又会拿错元素——该用模板引用。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错",
+      "body": "**一、在挂载前读模板引用。** 把 `box.value.focus()` 写在 `setup`／`beforeMount` 里，`box.value` 还是 `null`，抛 `Cannot read properties of null`。为什么容易犯：声明成 `ref(null)` 看上去「已经是个对象」，同一段代码放在 `mounted` 里能跑，挪一行就崩。\n\n**二、把 `updated` 当成「更新完成一次」的通知。** 它的语义是「每次重渲染都跑」。在里面改状态（补一条数据、纠正一个值）会让状态变→重渲染→又进 `updated`，标签页卡死；温和版是每轮重复 `push`。误判来源是拿它代替 `watch`——「父组件传值变了通知我」归 `watch`。\n\n**三、匿名 handler 注册、卸载时照原样再写一遍去移除。** `addEventListener('resize', () => {...})` 与 `removeEventListener('resize', () => {...})` 是两个不同的函数对象，移除静默失败；监听器随路由切换累积，闭包里的组件状态全留在内存。为什么容易犯：两行长得一模一样。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n'use strict';\n\n// -- 错 1：挂载前读模板引用。setup / beforeMount 阶段 box.value 还是 null\nconst box = { value: null };\ntry {\n  box.value.focus();\n} catch (e) {\n  console.log('setup 里 focus():', e.constructor.name + ': ' + e.message);\n}\nbox.value = { focused: false, focus() { this.focused = true; } };  // mounted 之后才赋值\nbox.value.focus();\nconsole.log('mounted 里 focus() ->', box.value.focused);\n\n// -- 错 2：在 updated 里改状态。状态变 -> 重渲染 -> 又进 updated\nlet dirty = true;\nlet renders = 0;\nfunction flushOnce() {          // 一次渲染 + updated 回调\n  if (!dirty) return false;\n  dirty = false;\n  renders += 1;\n  dirty = true;                 // 就是那行写在 updated 里的赋值\n  return true;\n}\nlet budget = 0;\nwhile (flushOnce() && budget < 100) budget += 1;\nconsole.log('updated 里改状态: 100 轮后仍是脏的 =', dirty, '| 渲染次数 =', renders);\n\n// -- 错 3：匿名 handler 注册，卸载时「照原样再写一遍」去移除——引用不同，删不掉\nconst handlers = new Set();\nfor (let i = 0; i < 5; i++) {\n  handlers.add(() => {});       // mounted: window.addEventListener('resize', () => {...})\n  handlers.delete(() => {});    // unmounted: window.removeEventListener('resize', () => {...})\n}\nconsole.log('路由切换 5 次后残留的 resize 监听 =', handlers.size);\n//\n// 运行结果（node 实跑）：\n//   setup 里 focus(): TypeError: Cannot read properties of null (reading 'focus')\n//   mounted 里 focus() -> true\n//   updated 里改状态: 100 轮后仍是脏的 = true | 渲染次数 = 101\n//   路由切换 5 次后残留的 resize 监听 = 5\n",
+      "codeLang": "javascript",
+      "tips": [
+        "模板引用只在 `mounted` 之后有值：要在别处用，先 `await nextTick()`，或者用 `watch(box, ...)` 等它落地。",
+        "把 handler 提成具名常量或抽成组合式函数，注册与移除共用同一个引用。",
+        "怀疑 `updated` 自激时，在回调里打一行计数日志：数字随帧数涨就是自激，改成 `watch` 精确监听某个源。"
+      ],
+      "pitfalls": [
+        "在 `updated` 里 emit 给父组件、父组件又往下传：父子互相触发，形成跨组件循环，比单组件自激更难定位。",
+        "用 `onUnmounted` 做依赖 DOM 的清理（例如 `chart.resize()` 读容器尺寸）：DOM 已移除，读到 0 或直接报错。",
+        "以为 `onBeforeUnmount` 里 `clearInterval` 之后回调就一定不跑了：已经进队列的那一次仍会执行，回调里要判标志位。"
+      ]
+    }
+  ]
+}

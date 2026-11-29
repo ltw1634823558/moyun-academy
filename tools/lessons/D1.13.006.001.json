@@ -1,0 +1,86 @@
+{
+  "kp_id": "D1.13.006.001",
+  "sections": [
+    {
+      "title": "会话不是客户端的状态：数据在服务端，浏览器只拿一个 id",
+      "body": "HTTP 本身没有「谁」的概念：两次请求之间，Web 服务器不记得你。`session_start()` 做的就是重新画一条线——看请求里有没有 `PHPSESSID` 这个 cookie，有就拿这串 id 去 `session.save_path` 指向的目录（换成 Redis 就是另一套 handler）读出数据、装进 `$_SESSION`；没有就生成一个新 id，用 `Set-Cookie` 发回浏览器。\n\n要注意的是**数据不跟着浏览器走**：`$_SESSION` 只是本次请求装载进来的一份副本，请求结束（或显式 `session_write_close()`）时才序列化写回服务端。所以两个请求之间**没有共享内存**，把它们联系起来的只有那串 id；脚本中途 `exit` 或者踩到 fatal error，本次的改动就白改了。\n\n这也解释了 `$_SESSION` 能放数组和对象，却不能放 PDO 连接、文件句柄：它最终要序列化落盘，资源类型序列化不了。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\nsession_name('PHPSESSID');                 // 默认值，写出来便于对照\nsession_set_cookie_params([\n    'lifetime' => 0,                       // 0 = 浏览器关闭即丢，与「服务端何时过期」是两回事\n    'path'     => '/',\n    'httponly' => true,\n    'secure'   => true,\n    'samesite' => 'Lax',\n]);\nsession_start();                           // 有 id 就装载数据；没有就生成新 id 并 Set-Cookie\n\n$sid = session_id();                       // 客户端手里只有这一串\n$_SESSION['cart']['sku-1'] = 2;            // 改的是本次请求的内存副本\n// 直到请求结束或 session_write_close()，才序列化写回服务端",
+      "codeLang": "php",
+      "tips": [
+        "「会话」= 服务端存储 + 一串 id；换存储后端改的是 `session.save_handler`，业务代码不用动。",
+        "`session_id()` 能读也能写，但**别手动赋值**：那等于允许外部指定身份，和会话固定是一回事。",
+        "`$_SESSION` 里放标量、数组、普通对象都行；放资源（连接、句柄）会在写回时丢掉，表现为「下一个请求变成 null」。",
+        "本节结论按 PHP 8.3 官方手册 session 章节与 php.ini 的 `session.*` 指令推导；本机无 PHP 环境，未执行验证。"
+      ],
+      "pitfalls": [
+        "以为 `$_SESSION` 是全局共享内存，在两个并发请求里靠它「通信」——实际各自装载副本，后写回的覆盖前一个。",
+        "把 `session.cookie_lifetime` 当成服务端过期时间：它只决定浏览器留不留 cookie，服务端过期看 `session.gc_maxlifetime`。",
+        "在长驻进程（CLI 队列、Swoole worker）里直接读 `$_SESSION`：那里没有 HTTP 请求，数组是空的。"
+      ]
+    },
+    {
+      "title": "登录成功那一行：换掉 id 才算真的换了身份",
+      "body": "会话固定（session fixation）的链条很短：攻击者先弄到一个 id（自己开一个会话，或者诱导受害者点 `?PHPSESSID=...`），再让受害者在**这个 id 上**完成登录。如果登录后 id 不变，攻击者手里那串 id 就从「匿名」变成了「已认证」——他不需要知道密码。\n\n所以**权限变化的时刻必须换 id**：登录成功、退出、提权、切换账号，都调 `session_regenerate_id(true)`。参数 `true` 是删掉旧会话的存储，不只是换个名字；无参调用只发新 cookie，旧 id 在服务端仍然有效，等于没换。\n\n客户端一侧再补三层：`session.use_strict_mode=1` 让服务端拒绝自己没发过的 id（否则攻击者能硬塞任意 id 让 PHP 直接采用），`session.use_only_cookies=1` 不接受 URL 里传的 id（URL 会进 Referer、浏览历史、访问日志），Cookie 带 `HttpOnly` 防脚本读取、`Secure` 防明文链路、`SameSite=Lax` 挡跨站携带。CSRF token 那一层见表单处理那篇，和这里不重叠。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\nini_set('session.use_strict_mode', '1');   // 服务端不认识的 id 一律不采用\nini_set('session.use_only_cookies', '1');  // 不接受 URL 里的 ?PHPSESSID=\nsession_set_cookie_params([\n    'lifetime' => 0,\n    'path'     => '/',\n    'httponly' => true,\n    'secure'   => true,\n    'samesite' => 'Lax',\n]);\nsession_start();\n\n// 账号密码校验略（见表单处理那篇）\n$ok = true;\nif ($ok) {\n    session_regenerate_id(true);   // true = 删旧会话存储，旧 id 立刻失效\n    $_SESSION['uid']      = 42;\n    $_SESSION['login_at'] = time();\n}",
+      "codeLang": "php",
+      "tips": [
+        "把 `session_regenerate_id(true)` 和「写入 uid」放进同一段，别拆到两个分支——漏一次就是长期后门。",
+        "退出登录也换一次 id：让退出前那份会话在服务端彻底消失，而不只是清字段。",
+        "打开 `use_strict_mode` 后，用户拿着过期 id 回来会得到全新空会话，不会静默复用旧数据。"
+      ],
+      "pitfalls": [
+        "写成 `session_regenerate_id()`：只换 cookie 里的值，服务端旧 id 仍然可读，攻击者照样能用。",
+        "在 `session_start()` 之前调 `session_regenerate_id()`：没有活动会话，函数返回 false，而返回值常被忽略。",
+        "只靠 `HttpOnly` 就以为安全：它挡不住会话固定，攻击者根本不需要读 cookie。"
+      ]
+    },
+    {
+      "title": "会话锁：同一用户的并发请求默认被排成一条队",
+      "body": "用文件存会话时，`session_start()` 会对该 id 对应的文件加**独占锁**（flock），一直持有到请求结束或 `session_write_close()`。目的很正当：防止同一会话的「读—改—写」被交错覆盖。\n\n代价是同一用户的第二个请求会在 `session_start()` 处**排队**，直到第一个请求放锁。典型表现是某个页面里有一个慢调用（第三方接口、大查询、导出），同一个会话下所有请求——轮询、另一个标签页、AJAX——一起卡住，用户感受是「整站偶发卡顿」，服务端日志却干净得没有任何错误。排查时容易怀疑数据库或网络，其实瓶颈是会话锁。\n\n只读页面应当在取完需要的值后立刻 `session_write_close()` 把锁还掉，后面做的慢活与 `$_SESSION` 无关。需要写入的场景就压缩临界区：先算好结果再开会话，写完立刻关。`session.lazy_write=1` 只是在数据没变时跳过写盘，**不释放锁**，别把它当解药。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\nsession_start();\n\n// 只读场景：先把要用的值取到局部变量\n$uid  = $_SESSION['uid']  ?? null;\n$role = $_SESSION['role'] ?? 'guest';\nsession_write_close();          // 立刻写回并释放锁，后面的慢活不再阻塞同会话请求\n\n$rows = $pdo->query('SELECT id, title FROM article LIMIT 20')->fetchAll();\necho json_encode(['uid' => $uid, 'rows' => $rows], JSON_UNESCAPED_UNICODE);\n\n// 注意：这之后再改 $_SESSION 不会落盘——需要写就重新 session_start()",
+      "codeLang": "php",
+      "tips": [
+        "先 `session_write_close()` 再做外部调用，是长接口最省事的一行优化，同会话的并发度立刻回来。",
+        "要在请求后半段写会话，就写完后立刻关；或者「先算完，最后开一次会话写一个标记」。",
+        "Redis handler 也能加锁（看扩展配置）；换成 Redis 不等于自动解决串行，只是换了个持锁的地方。"
+      ],
+      "pitfalls": [
+        "只读 API 全程持有会话：前端同时发三四个请求就串成一条线，接口耗时凭空变三倍。",
+        "`session_write_close()` 之后继续 `$_SESSION['x'] = ...`，以为会保存——写回早已发生，数据静默丢失。",
+        "本地单标签调试永远复现不了，上线被并发打出来，然后去查数据库慢查询——方向从一开始就错了。"
+      ]
+    },
+    {
+      "title": "两个时钟与一次登出：过期、回收、跨机",
+      "body": "`session.gc_maxlifetime`（默认 1440 秒）是**服务端**判定数据过期的时间，回收是**概率触发**的：默认 `gc_probability=1`、`gc_divisor=100`，大约百分之一的 `session_start()` 才扫一次。所以过期数据可能比 1440 秒活得久；反过来，多个应用共用同一个 `session.save_path` 时，任何一家的 GC 都可能删掉别家的会话——共享主机上「用户莫名被登出」的经典成因。\n\n`session.cookie_lifetime`（默认 0）管的是**浏览器**留多久，0 表示关浏览器即丢。它比 `gc_maxlifetime` 长时，用户带着「看起来还在」的 cookie 回来，服务端数据却已没了，于是被当成新会话——排查得先分清是哪一侧过期。\n\n登出要三件事一起做：清 `$_SESSION`、`session_destroy()` 删服务端存储、`setcookie()` 让 cookie 过期。只 `unset($_SESSION['uid'])` 会留下半登录态——`role`、`csrf` 还在，权限判断一旦看错字段就形同放行。多机部署还得把会话挪到共享存储（Redis、数据库），否则文件落在 A 机、请求被负载均衡打到 B 机，表现就是「刚登录又掉线」。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\nsession_start();\n\n$_SESSION = [];                       // 先清本请求里的数据\nif (ini_get('session.use_cookies')) {\n    $p = session_get_cookie_params();\n    setcookie(session_name(), '', [\n        'expires'  => time() - 42000,\n        'path'     => $p['path'],\n        'domain'   => $p['domain'],\n        'secure'   => $p['secure'],\n        'httponly' => $p['httponly'],\n        'samesite' => $p['samesite'] ?? 'Lax',\n    ]);\n}\nsession_destroy();                    // 不会自动清 $_SESSION，也不会清 cookie",
+      "codeLang": "php",
+      "tips": [
+        "`session_destroy()` 之后当前请求里 `$_SESSION` 仍有内容，所以顺序是先清数组、再 destroy。",
+        "`gc_maxlifetime` 要和 `cookie_lifetime` 对齐：cookie 活得比数据久，用户就会拿到「空会话」。",
+        "共享 `save_path` 的多个站点，各自设独立 `save_path` 或独立 Redis 前缀，避免互相的 GC 误删。"
+      ],
+      "pitfalls": [
+        "只 `unset($_SESSION['uid'])` 就算退出：服务端文件还在，被复制过的 cookie 仍然可用。",
+        "`session_destroy()` 前没 `session_start()`：销毁一个不存在的会话，函数返回 false，退出逻辑静默失效。",
+        "多台应用服务器用本地文件存会话，却以为负载均衡是「无状态」的——用户每次刷新都可能换一台。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错：报头、半登出、锁",
+      "body": "**一、`session_start()` 之前有输出。** 表现是每个请求都拿到新 id：登录成功后刷新又变未登录，购物车每次加都是空的。问题不在会话逻辑，而在 `Set-Cookie` 发不出去——文件开头的 UTF-8 BOM、`?>` 之后多一个空行、被 include 的文件末尾有换行，都会触发 `headers already sent`。隐蔽点在于警告可能被 `display_errors=Off` 吞掉，只剩「会话像没生效」。规矩是纯 PHP 文件不写结束标签，任何 `echo`、空行都放到 `session_start()` 之后。\n\n**二、退出只清了数组。** `$_SESSION = []` 之后不 `session_destroy()`、不让 cookie 过期，服务端会话文件还在：旧 id 被复制过的地方（另一个标签页、被导出的 cookie）再发一次仍然进得去。更常见的是只删 `uid`、留下 `role`，而中间件按 `role` 判权限，于是「退出后还能点进后台」。\n\n**三、忘记 `session_write_close()`。** 本地单人单标签永远复现不出；一上线遇到慢接口就变成「高峰期整站卡」。慢请求持锁期间，同会话的请求全排在 `session_start()`，前端超时报 504，服务端日志却看不出原因。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\n// 反例一：文件第一行之前有空行或 BOM，Set-Cookie 就发不出去\n// 反例二：登录后没换 id，等于把会话借给攻击者\n// 反例三：慢接口里不主动放锁\n\n// 正确形状（顺序本身就是防线）：\nsession_start();                  // 必须在任何输出之前\n\nif (($_POST['action'] ?? '') === 'login' && $ok) {\n    session_regenerate_id(true);  // 权限变化 → 换 id\n    $_SESSION['uid']  = $uid;\n    $_SESSION['role'] = $role;\n}\nsession_write_close();            // 尽早放锁\n\nif (($_POST['action'] ?? '') === 'logout') {\n    session_start();\n    $_SESSION = [];\n    $p = session_get_cookie_params();\n    setcookie(session_name(), '', time() - 42000, $p['path']);\n    session_destroy();\n}",
+      "codeLang": "php",
+      "tips": [
+        "排查「会话像没生效」先看响应头有没有 `Set-Cookie: PHPSESSID`，比读代码快得多。",
+        "把 `session_start()` 收进唯一入口（bootstrap），不要每个页面各写一次，顺序问题才有唯一答案。",
+        "`php -l` 只查语法；BOM 和空行靠编辑器的「显示不可见字符」或看文件头几个字节确认。"
+      ],
+      "pitfalls": [
+        "用 `ob_start()` 掩盖 `headers already sent`：cookie 是发出去了，但文件里那行空行还在，换个环境又炸。",
+        "退出登录只做前端跳转（`location.href='/login'`），后端什么都没清，按返回键就回到登录态页面。",
+        "把会话当缓存用（塞整页 HTML、上千条记录）：持锁的临界区随体积变长，卡顿更明显。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+{
+  "kp_id": "D1.12.006.001",
+  "sections": [
+    {
+      "title": "defineStore 只造工厂，useStore() 才造实例",
+      "body": "`defineStore('cart', setup)` 返回的是**工厂**，不是 store。真正创建发生在第一次 `useCartStore()`：它在当时的 pinia 容器里按 id 查，没有就执行 setup 并存下来，有就直接返回。所以创建时机由「谁先用到」决定，而不是由「谁 import 了」决定——这两者差别很大：模块被 import 十次也只建一个 store，SSR 里也不会因为模块级单例把上一个请求的数据带进下一个请求。\n\n这条规则有个直接后果：**不同组件、不同页面调用 `useXxxStore()` 拿到的是同一个对象**，于是 Header 里改的购物车 Sidebar 立刻能读到，不需要 props 一层层往下传。代价同样来自这里——人人拿到的是同一份，谁都能改，写坏一处就是全站坏；所以约定比工具管用：状态尽量只由 action 改，组件只读。\n\n想确认到底共享没有，别猜，比较两次调用的返回值是否 `===`。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// 极简 pinia：defineStore 只登记定义并返回工厂，useXxxStore() 才真正创建实例\n\nconst definitions = new Map();      // id -> setup 函数：只有定义，没有状态\nconst registry = new Map();         // 一个 app 容器内：id -> 唯一实例\nlet createdCount = 0;\n\nfunction defineStore(id, setup) {\n  definitions.set(id, setup);\n  return function useStore() {      // 返回的是工厂，不是 store 本身\n    if (!registry.has(id)) {        // 第一次调用才创建，并挂进容器\n      registry.set(id, { $id: id, ...setup() });\n      createdCount++;\n    }\n    return registry.get(id);        // 之后每次都拿同一个对象\n  };\n}\n\nconst useCartStore = defineStore('cart', () => ({\n  items: [],\n  add(item) { this.items.push(item); },   // action 就是普通方法\n}));\n\n// 两个组件，互相没有父子关系，都没接 props\nconst headerRender = () => 'Header 看到 ' + useCartStore().items.length + ' 件';\nconst sidebarRender = () => 'Sidebar 看到 ' + useCartStore().items.length + ' 件';\n\nconsole.log('1) 定义完但没人调用：创建次数 =', createdCount, '，容器大小 =', registry.size);\nconsole.log('2)', headerRender());\nconsole.log('3)', sidebarRender());\nconsole.log('4) 创建次数 =', createdCount, '，两次 useStore 是同一对象 =', useCartStore() === useCartStore());\n\nuseCartStore().add('键盘');          // 只在一个地方改\nconsole.log('5)', headerRender(), '|', sidebarRender());\n\n// 实跑输出：\n// 1) 定义完但没人调用：创建次数 = 0 ，容器大小 = 0\n// 2) Header 看到 0 件\n// 3) Sidebar 看到 0 件\n// 4) 创建次数 = 1 ，两次 useStore 是同一对象 = true\n// 5) Header 看到 1 件 | Sidebar 看到 1 件",
+      "codeLang": "javascript",
+      "tips": [
+        "在组件 `setup` 顶层同步调用 `useCartStore()` 就行，不用 `await`，它不做异步初始化。",
+        "拿不准两个组件是不是同一个 store，就在两处各打一行 `console.log(cart.$id)`，id 相同就是同一个实例。",
+        "`useCartStore()` 在 `app.use(createPinia())` 之前调用会直接抛「no active Pinia」——这正是创建依赖容器、不依赖模块的证据。"
+      ],
+      "pitfalls": [
+        "把 `defineStore` 的返回值当 store 用，写 `useCartStore.items`，拿到 `undefined`——那是工厂，得加括号。",
+        "把筛选条件、弹窗开关这类页面私有状态塞进全局 store 图省事，结果两个页面互相污染。",
+        "以为每个页面调用一次就得到独立副本，把它当页面级缓存用；实际是同一份，A 页清空会顺手清掉 B 页的数据。"
+      ]
+    },
+    {
+      "title": "state / getters / actions 就是 ref / computed / function",
+      "body": "setup store 等于把组件 `setup` 挪了个位置：`state` 对应 `ref`/`reactive`，getter 对应 `computed`，action 就是普通函数（能 async，`this` 指向 store）。判断一行代码该不该进 store，用组件的直觉就够——只是作用域从「一个组件」变成「整个 app」。\n\n真正的差别在缓存语义：**getter 有缓存，而且只在被读的时候才重算**。演示里连读两次只算一次；改了 `qty` 但不读，重算次数仍是 1；再读才变 300、次数推到 2。所以 getter 是给值的地方，不是干活的地方——在里面发请求，依赖一变就是一次新请求，还拿不到取消时机。\n\nPinia 没有 mutations。Vuex 那套 `commit → mutation → 改 state` 被删掉了，改状态就是 action 里一句 `this.qty = 3`，或者在组件里直接赋值。少一层样板，代价是没有「所有修改都被登记」的强制保证：devtools 时间线里只认 action 名，直接赋值的那次修改是匿名的。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// setup 里三样东西各管一件事：state=ref、getter=computed（有缓存）、action=普通方法\n\nfunction defineStore(id, setup) {\n  const store = { $id: id };\n  const state = {};             // 真实 Pinia 里是 ref / reactive\n  let version = 0;              // 任何一次 state 写入都让版本号 +1\n\n  setup({\n    state(init) {\n      for (const key of Object.keys(init)) {\n        state[key] = init[key];\n        Object.defineProperty(store, key, {\n          get() { return state[key]; },\n          set(value) { state[key] = value; version++; },   // 直接改，没有 mutation 这一层\n          enumerable: true,\n        });\n      }\n    },\n    getter(name, fn) {          // 真实 Pinia 里是 computed：脏了才重算，且读时才重算\n      const cache = { value: undefined, version: -1, computes: 0 };\n      Object.defineProperty(store, name, {\n        get() {\n          if (cache.version !== version) {\n            cache.value = fn.call(store);\n            cache.version = version;\n            cache.computes++;\n          }\n          return cache.value;\n        },\n      });\n      return () => cache.computes;\n    },\n    action(name, fn) { store[name] = fn.bind(store); },\n  });\n  return store;\n}\n\nlet computes = null;\nconst store = defineStore('cart', (define) => {\n  define.state({ price: 100, qty: 2, coupon: 0 });\n  computes = define.getter('total', function () { return this.price * this.qty - this.coupon; });\n  define.action('applyCoupon', async function (code, delayMs) {\n    await new Promise((r) => setTimeout(r, delayMs));   // action 可以异步\n    this.coupon = code === 'SAVE10' ? 10 : 0;\n    return this.total;\n  });\n});\n\nconsole.log('1) 定义完还没人读过：getter 重算次数 =', computes());\nconsole.log('2) 连读两次 total =', store.total, store.total, '，重算次数 =', computes());\nstore.qty = 3;                                        // 组件里直接改 state\nconsole.log('3) 改了 qty 但先不读：重算次数 =', computes());\nconsole.log('4) 读一次 total =', store.total, '，重算次数 =', computes());\nconsole.log('5) await 异步 action 之后 total =', await store.applyCoupon('SAVE10', 5), '，重算次数 =', computes());\nconsole.log('6) store 上的键：', Object.keys(store).join(','));\n\n// 实跑输出：\n// 1) 定义完还没人读过：getter 重算次数 = 0\n// 2) 连读两次 total = 200 200 ，重算次数 = 1\n// 3) 改了 qty 但先不读：重算次数 = 1\n// 4) 读一次 total = 300 ，重算次数 = 2\n// 5) await 异步 action 之后 total = 290 ，重算次数 = 3\n// 6) store 上的键： $id,price,qty,coupon,applyCoupon",
+      "codeLang": "javascript",
+      "tips": [
+        "getter 之间可以互相引用（`this.total`），但别绕成环，否则第一次读就是栈溢出。",
+        "派生数据统一放 getter：三处组件各算一遍，改公式就要改三处，漏一处就是线上口径不一致。",
+        "async action 的返回值就是 Promise，调用方要 `await`，否则拿到的是一层壳。"
+      ],
+      "pitfalls": [
+        "在 getter 里写 `await api.list()`：getter 必须同步返回值，模板渲染成 `[object Promise]`，缓存里存下的也是 Promise。",
+        "把 Vuex 习惯带过来写 `store.commit('add')`，报 `commit is not a function`。",
+        "在 getter 里 `push` 数组或改 state：读一次改一次，缓存永远脏，严重时递归到栈溢出。"
+      ]
+    },
+    {
+      "title": "解构拿到的是值，storeToRefs 拿到的是引用",
+      "body": "响应式连接建立在「读的是代理」上，而解构只是一次普通读取：`const { count } = store` 把此刻的值复制进新变量，之后 store 怎么变，这个变量都不会动。演示里解构出来的 `count` 停在 2，同一时刻组件里读 store 已经是 3。**最难查的是它不报错**，`console.log(count)` 打出来仍然是个正常的数字。\n\n`storeToRefs(store)` 换个给法：每个键包成一个 ref，读 `.value` 时才回 store 取值，连接就保住了。它只对 state 和 getter 有意义，action 是函数，直接解构即可。\n\n整体替换是同一类问题的另一面：`state = reactive({...})` 让变量指向新代理，旧代理上的订阅再也不会被触发，表现就是「重置完页面还显示旧数据」。要重置就 `Object.assign(state, initial)`，代理对象始终是同一个。给对象里的某个键赋新对象（`store.user = newUser`）反而是安全的——换的是代理内部的值，不是代理本身。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// 极简响应式：state 用 Proxy 记依赖，effect 模拟一次组件渲染\n\nlet activeEffect = null;\nconst buckets = new WeakMap();\nfunction track(t, k) {\n  if (!activeEffect) return;\n  let m = buckets.get(t);\n  if (!m) buckets.set(t, (m = new Map()));\n  let dep = m.get(k);\n  if (!dep) m.set(k, (dep = new Set()));\n  dep.add(activeEffect);\n}\nfunction trigger(t, k) {\n  const dep = buckets.get(t)?.get(k);\n  if (!dep) return;\n  for (const fn of [...dep]) fn();\n}\nfunction reactive(obj) {\n  return new Proxy(obj, {\n    get(t, k, r) { track(r, k); return Reflect.get(t, k, r); },\n    set(t, k, v, r) { const ok = Reflect.set(t, k, v, r); trigger(r, k); return ok; },\n  });\n}\nfunction render(fn) {\n  const runner = () => { activeEffect = runner; try { fn(); } finally { activeEffect = null; } };\n  runner();\n}\n// storeToRefs 的等价物：每个键包成一个 ref，读 .value 时才回 store 上取值\nfunction storeToRefs(store, keys) {\n  const out = {};\n  for (const k of keys) {\n    out[k] = {};\n    Object.defineProperty(out[k], 'value', { get: () => store[k] });\n  }\n  return out;\n}\n\nconst store = reactive({ count: 1 });\nlet view = null;\nrender(() => { view = '组件渲染出 count=' + store.count; });\nstore.count = 2;\nconsole.log('1) 直接读 store：', view);\n\nconst { count } = store;          // 解构只复制了此刻的值\nstore.count = 3;\nconsole.log('2) 解构出来的 count =', count, '| 组件里仍是', view);\n\nconst refs = storeToRefs(store, ['count']);\nlet refView = null;\nrender(() => { refView = 'refs.count.value=' + refs.count.value; });\nstore.count = 4;\nconsole.log('3) storeToRefs 之后：', refView);\n\nlet container = reactive({ count: 10 });\nlet swapped = null;\nrender(() => { swapped = '容器里的 count=' + container.count; });\ncontainer = reactive({ count: 99 });   // 变量换了新代理，旧代理的订阅还挂在旧对象上\ncontainer.count = 100;\nconsole.log('4) 整体换引用后视图 =', swapped, '| 新对象实际值 =', container.count);\n\nlet fresh = reactive({ count: 10 });\nlet resetView = null;\nrender(() => { resetView = '容器里的 count=' + fresh.count; });\nObject.assign(fresh, { count: 0 });\nconsole.log('5) Object.assign 重置后视图 =', resetView);\n\n// 实跑输出：\n// 1) 直接读 store： 组件渲染出 count=2\n// 2) 解构出来的 count = 2 | 组件里仍是 组件渲染出 count=3\n// 3) storeToRefs 之后： refs.count.value=4\n// 4) 整体换引用后视图 = 容器里的 count=10 | 新对象实际值 = 100\n// 5) Object.assign 重置后视图 = 容器里的 count=0",
+      "codeLang": "javascript",
+      "tips": [
+        "解构 action 无害，函数不需要响应式；只有解构 state / getter 才必须走 `storeToRefs`。",
+        "`storeToRefs` 出来的 ref 在模板里自动解包，写 `{{ total }}`；在脚本里仍要 `total.value`。",
+        "重置状态写成一个 `$reset()` 或 `logout()` action，比在组件里逐个字段手动清空可靠。"
+      ],
+      "pitfalls": [
+        "`const { items } = store` 之后又写 `store.items = [...]`：这个变量还指着旧数组，一半操作有效一半失效，最难定位。",
+        "用 `storeToRefs` 把 action 也包进去，模板里 `@click=\"add\"` 点了没反应——拿到的是 ref。",
+        "以为 `store.$state = {...}` 是重置：Pinia 内部把它转成 `$patch` 合并，没写进新对象的旧字段会原样留着。"
+      ]
+    },
+    {
+      "title": "生命周期挂在容器上，错误也就没人替你接",
+      "body": "store 的生命周期跟着 **pinia 容器**走：容器随 `app.use(createPinia())` 建立，随 app 卸载销毁。组件挂载、卸载、切路由都不影响它——这既解释了「切回列表页数据还在」，也解释了「退出登录后首页仍显示上一个用户的订单」。\n\n更要紧的是错误边界：`onErrorCaptured` 和 `app.config.errorHandler` 靠组件树冒泡工作，而 action 是跑在组件树之外的异步函数，没人接得住它的 rejection。演示里 `void cart.refresh(true)` 丢掉返回值之后，错误直接冒到进程的 `unhandledRejection`，页面毫无提示。所以 async action 要么内部 `try/catch` 把错误写进 `error` 状态，要么把 promise 返回给调用方 `await` + `catch`，二选一，不能两个都不做。\n\n测试侧反而省事：`setActivePinia(createPinia())` 让每个用例都有一份干净容器，用例之间不会串味；action 只是函数，不必挂载组件就能测。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// store 挂在 pinia 容器上，不挂组件：容器在，数据就在；换一张表就是干净实例\n\nfunction createPinia() {\n  return {\n    stores: new Map(),\n    dispose() { this.stores.clear(); },   // app 卸载：容器连同里面的 store 一起销毁\n  };\n}\nlet activePinia = null;\nconst setActivePinia = (pinia) => { activePinia = pinia; };\n\nfunction defineStore(id, setup) {\n  return function useStore() {\n    if (!activePinia) throw new Error('没有 active pinia：测试里必须先 setActivePinia(createPinia())');\n    if (!activePinia.stores.has(id)) activePinia.stores.set(id, { $id: id, ...setup() });\n    return activePinia.stores.get(id);\n  };\n}\n\nconst useCartStore = defineStore('cart', () => ({\n  items: [],\n  async refresh(shouldFail) {\n    await new Promise((r) => setTimeout(r, 1));\n    if (shouldFail) throw new Error('接口 500');   // store 不会替调用方吞掉这个错误\n    this.items.push('远程商品');\n    return this.items.length;\n  },\n}));\n\nprocess.on('unhandledRejection', (e) => {\n  console.log('4) 没人 catch 的 rejection 冒到进程上，没有组件 errorHandler 接住它：', e.message);\n});\n\n// ① 组件卸载不影响 store\n{\n  const pinia = createPinia();\n  setActivePinia(pinia);\n  const cart = useCartStore();\n  cart.items.push('键盘');\n  console.log('1) 组件卸载后 store 里还有：', cart.items.join(','), '| 再次 use 是同一对象 =', cart === useCartStore());\n  pinia.dispose();\n  console.log('2) 容器销毁后再 use：items 长度 =', useCartStore().items.length);\n}\n\n// ② 两个测试各自 createPinia + setActivePinia，互不污染\n{\n  setActivePinia(createPinia());\n  useCartStore().items.push('测试 A 加的');\n  const inA = useCartStore().items.length;\n  setActivePinia(createPinia());\n  const inB = useCartStore().items.length;\n  console.log('3) 测试 A 里 items 长度 =', inA, '| 测试 B 里 items 长度 =', inB);\n}\n\n// ③ 异步 action 的错误只能由调用方接\n{\n  const cart = useCartStore();\n  void cart.refresh(true);                       // 返回的 promise 被丢掉\n  await new Promise((r) => setTimeout(r, 10));\n  const caught = await cart.refresh(true).catch((e) => '调用方 catch 到：' + e.message);\n  console.log('5)', caught);\n  console.log('6) 正常那次返回 items 长度 =', await cart.refresh(false));\n}\n\n// 实跑输出：\n// 1) 组件卸载后 store 里还有： 键盘 | 再次 use 是同一对象 = true\n// 2) 容器销毁后再 use：items 长度 = 0\n// 3) 测试 A 里 items 长度 = 1 | 测试 B 里 items 长度 = 0\n// 4) 没人 catch 的 rejection 冒到进程上，没有组件 errorHandler 接住它： 接口 500\n// 5) 调用方 catch 到：接口 500\n// 6) 正常那次返回 items 长度 = 1",
+      "codeLang": "javascript",
+      "tips": [
+        "需要「退出登录就清空」，写一个 `logout()` action 主动清，别指望组件卸载帮你收拾。",
+        "测试文件里 `beforeEach(() => setActivePinia(createPinia()))`，比在每个用例末尾手动清字段可靠。",
+        "action 里出错优先落进 `error` 状态再 `throw`，UI 既能在原地提示，调用方也能决定要不要回滚。"
+      ],
+      "pitfalls": [
+        "在 `onUnmounted` 里清 store，切回页面数据没了，还以为是缓存问题，其实是自己删的。",
+        "`await store.load()` 外面没有 try/catch：控制台一条 unhandled rejection，界面没有任何反馈，用户以为点了没反应。",
+        "测试里手动把 state 逐个字段清空，用例一换顺序就挂——该换的是容器，不是字段。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错：解构、getter 里发请求、把页面状态塞进全局",
+      "body": "这三个错误高频，共同点是**都不报错**，控制台看到的往往还是「对的」。\n\n**① 解构 state。** 形态：`const { items } = cart`，模板写 `{{ items.length }}`。表现：加购后角标不动，刷新一下才变。为什么容易发生：解构在普通 JS 里是无害习惯，而且 `console.log(items)` 打出来确实有值——错的地方是「不会更新」，不是「没有值」。\n\n**② 在 getter 里发请求或 `await`。** 形态：getter 体里 `const list = await api.list()`。表现：模板显示 `[object Promise]`，网络面板一串重复请求。为什么容易发生：getter 看起来像「会自动更新的变量」，顺手把取数写进去；缓存只在依赖没变时挡住，依赖一变就是一次新请求，而且 getter 没有取消的时机。\n\n**③ 多页面各自 `useStore`，却以为是不同实例。** 形态：列表页和详情页各 `const cart = useCartStore()`，再把筛选关键词、临时勾选也塞进 store。表现：A 页改的筛选条件出现在 B 页，两页联动。为什么容易发生：`useCartStore()` 长得像 `new`，实际是「取或建」；而把页面局部状态扔进全局，是最省事的写法。",
+      "code": "<!-- 本机无 Vue 运行时，模板为规范推导，未经实跑 -->\n<script setup>\nimport { ref } from 'vue'\nimport { storeToRefs } from 'pinia'\nimport { useCartStore } from '@/stores/cart'\n\nconst cart = useCartStore()                            // 工厂调用：同一 app 内永远是同一个对象\n\nconst { items: staleItems } = cart                     // ✗ 解构到的是此刻的值，之后与 store 脱钩\nconst { items: liveItems, total } = storeToRefs(cart)  // ✓ 拿到 ref，连接还在\n\nconst keyword = ref('')                                // ✓ 页面私有的筛选条件，不该塞进 store\n\nasync function onSubmit(code) {\n  try {\n    await cart.applyCoupon(code)                       // ✓ action 可异步，错误得有人接\n  } catch (e) {\n    cart.error = e.message                             // ✓ 或者落进 store 自己的 error 状态\n  }\n}\n</script>\n\n<template>\n  <p>{{ staleItems.length }}</p>   <!-- ✗ 永远停在首渲染那一刻的件数 -->\n  <p>{{ liveItems.length }}</p>    <!-- ✓ 跟着 store 变 -->\n  <p>{{ total }}</p>               <!-- ✓ storeToRefs 出来的 ref 在模板里自动解包 -->\n  <p>{{ keyword }}</p>             <!-- ✓ 只属于这个页面 -->\n  <button @click=\"onSubmit('SAVE10')\">用券</button>\n</template>\n",
+      "codeLang": "html",
+      "tips": [
+        "视图不动先分两类：组件完全没重渲染（依赖没收集到），还是渲染了但显示旧值（读的不是活数据），排查方向完全不同。",
+        "「这段状态谁会读」是决定放 store 还是放组件的唯一标准：只有一个页面读，就留在页面的 `ref` 里。",
+        "在 devtools 里盯 store 面板比盯组件面板快：改一次值，看是 store 没变，还是变了但组件没重渲染。"
+      ],
+      "pitfalls": [
+        "用 `const { items } = cart` 图写法短，顺手把 `total` 也解构出来，结果两个数字一起不更新。",
+        "把 `useCartStore()` 写在组件 `setup` 之外的模块顶层，Node 端渲染或测试时没有 active pinia，直接抛错。"
+      ]
+    }
+  ]
+}

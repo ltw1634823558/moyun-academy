@@ -1,0 +1,83 @@
+{
+  "kp_id": "D1.8.001.001",
+  "sections": [
+    {
+      "title": "goroutine 不是线程：G-M-P 的 M:N 映射",
+      "body": "执行 `go f()` 时，Go 运行时**没有向操作系统要新线程**。它只构造一个 `g` 结构（函数入口、栈指针），塞进当前 P 的本地运行队列；真正执行代码的是 M——内核线程（按需创建，阻塞时换下一个继续跑）；`GOMAXPROCS` 控制的是 P 的数量，默认等于 CPU 核数。10 万个 goroutine 背后只有 8 个左右的线程，这就是 M:N 映射，P 是中间那层带本地队列的调度上下文，调度器在用户态决定下一个跑谁。\n\n**后果一：切换发生在用户态。** goroutine 因为 channel 收发、`time.Sleep`、`sync.Mutex` 阻塞时，调度器把它的 `g` 摘下，M 立刻从队列里取下一个继续跑——没有系统调用，开销只是保存恢复几十个寄存器。\n\n**后果二：可以不心疼地创建。** 一个新 goroutine 只占 2KB 栈和几百字节的 `g` 结构，而 pthread 默认预留 8MB 栈、还要走一次 `clone`。所以「每个请求开一个 goroutine」在 Go 里是正常写法，在 C 里是灾难。\n\n**代价：** 调度在运行时内部，除了 `GOMAXPROCS` 几乎无法干预；共享内存照样要自己加锁，运行时不阻止数据竞争，只有 `-race` 会检查。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\n// 依据：runtime 包文档（GOMAXPROCS / NumGoroutine）、A Tour of Go 的 Goroutines 一节\npackage main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"sync\"\n)\n\nfunc main() {\n\tfmt.Println(\"GOMAXPROCS =\", runtime.GOMAXPROCS(0))\n\tfmt.Println(\"启动前 goroutine 数 =\", runtime.NumGoroutine())\n\n\tconst n = 100000\n\tvar wg sync.WaitGroup\n\twg.Add(n)\n\trelease := make(chan struct{})\n\n\tfor i := 0; i < n; i++ {\n\t\tgo func() { // 只是把 g 塞进 P 的本地队列，不会新建线程\n\t\t\tdefer wg.Done()\n\t\t\t<-release\n\t\t}()\n\t}\n\n\t// 等到所有 goroutine 都建出来，避免依赖固定的 sleep 时长\n\tfor runtime.NumGoroutine() < n {\n\t\truntime.Gosched()\n\t}\n\n\tfmt.Println(\"峰值 goroutine 数 =\", runtime.NumGoroutine())\n\tclose(release)\n\twg.Wait()\n\tfmt.Println(\"全部退出后 goroutine 数 =\", runtime.NumGoroutine())\n}\n\n// 预期输出：峰值约 100001，线程数始终是 GOMAXPROCS 量级",
+      "codeLang": "go",
+      "tips": [
+        "用 `runtime.GOMAXPROCS(0)` 确认当前并行度，容器里常被 CPU 配额限制，不等于物理核数。",
+        "goroutine 只解决「同时等待很多 IO」，纯 CPU 计算还是要靠多个核真正并行。",
+        "怀疑泄漏或调度异常时先打印 `runtime.NumGoroutine()`，再抓 pprof 的 goroutine profile。"
+      ],
+      "pitfalls": [
+        "把 goroutine 当成「几乎免费的线程」开出几十万个去抢同一把锁，线程没爆、内存和文件句柄先爆。",
+        "以为调大 `GOMAXPROCS` 一定更快：IO 密集场景它几乎没有影响，超过核数只增加切换。"
+      ]
+    },
+    {
+      "title": "连续栈：2KB 起步，扩容靠整块拷贝",
+      "body": "goroutine 的栈初始只有 2KB（运行时里的 `_StackMin`），比一个稍深的递归还容易用完。用完时 Go 不抛栈溢出，而是走**连续栈（copy stack）**：分配一块两倍大的新栈，把旧栈整体拷过去，**顺着栈帧里的指针把每个指向旧栈的地址改写成新地址**，再释放旧栈；函数返回后用得少还可能缩回去。\n\n**关键在「改写指针」。** 编译器为每个栈帧生成了精确的布局信息（stack map）：哪个偏移是指针、哪个是整数，编译期就定死。运行时按这张表扫一遍，只修正真正的指针。这就是 goroutine 的栈能从 2KB 长到 GB 级、而 C 的线程栈必须创建时定死的原因——它搬不了。\n\n这推出两条 Go 的硬限制：\n\n- **Go 指针不能长期存放在 C 侧。** cgo 允许把 Go 指针传给 C，但调用期间 C 不得把它记下来：栈一搬家，C 手里那根地址就指向已释放的旧栈。\n- **`unsafe.Pointer` 转成 `uintptr` 后不能跨函数保存。** stack map 只认指针类型，`uintptr` 在运行时看来只是一串数字，搬家时不会跟着修正。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\n// 依据：Go 语言规范、runtime 文档（连续栈 / StackInuse）、Go 1.4 的连续栈改造说明\npackage main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n)\n\n// 每层在栈上留 4KB 局部数组，递归 2000 层会迫使栈反复扩容、反复拷贝\nfunc deep(n int, box *int) int {\n\tvar buf [4096]byte\n\tbuf[0] = byte(n)\n\tbuf[len(buf)-1] = byte(n)\n\n\tif n == 0 {\n\t\t*box = 42 // 通过指针写回 main 的局部变量，栈搬过很多次后这个地址依然有效\n\t\treturn int(buf[0])\n\t}\n\treturn deep(n-1, box) + int(buf[0])\n}\n\nfunc main() {\n\tvar got int\n\tsum := deep(2000, &got)\n\n\tvar st runtime.MemStats\n\truntime.ReadMemStats(&st)\n\n\tfmt.Println(\"递归返回值 =\", sum)\n\tfmt.Println(\"指针写回的值 =\", got) // 预期 42：拷贝栈时指针被改写过\n\tfmt.Println(\"StackInuse 字节 =\", st.StackInuse)\n}\n\n// 预期输出：指针写回 42；StackInuse 明显大于 2KB，说明栈已从 2KB 长上去",
+      "codeLang": "go",
+      "tips": [
+        "想知道某个变量会不会逃逸到堆，用 `go build -gcflags='-m'` 看编译器的判断。",
+        "深层递归叠加大的局部数组会让栈反复扩容，每次扩容都是一次 O(栈大小) 的拷贝。",
+        "局部值不逃逸时通常留在栈上；一旦取地址交给外部（存进全局、传给接口），就会被搬到堆。"
+      ],
+      "pitfalls": [
+        "把 Go 指针存进 C 的全局结构长期持有，栈搬家后就是野指针，崩溃点常常离调用点很远。",
+        "把 `uintptr` 当指针存进 map 或切片跨语句使用，GC 不认它，对象被回收后照旧能读出垃圾。"
+      ]
+    },
+    {
+      "title": "main 返回就是进程结束，没人替你等",
+      "body": "`main` 返回，进程就结束——**不会等任何其他 goroutine**。运行时不给它们收尾机会，连挂着的 `defer` 都不执行，地址空间直接被拆掉。\n\n这和别的运行时相反：Java 的非 daemon 线程会拖住 JVM，Python 的 `threading` 也一样。Go 把所有 goroutine 一律当 daemon，理由很实际：服务被 `kill` 时应该立刻死掉，不该因为某个后台任务卡住而拒绝退出。代价是**同步责任全在发起方**。\n\n所以 `go func(){...}()` 之后如果没有 `sync.WaitGroup`、`chan struct{}`、`errgroup` 这类显式等待，那个任务「有没有跑完」就是未定义行为：可能打印几行，也可能一行都没轮到。\n\n最典型的错法是补一个 `time.Sleep(100 * time.Millisecond)` 假装等待。本机通过、CI 偶发失败、换台核数少的机器就稳定丢日志，这类「幽灵 bug」大量出自这里：**Sleep 的时长和任务真正需要的时间没有任何关系**。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\n// 依据：A Tour of Go（Goroutines）、Go 语言规范中程序执行与退出的语义\npackage main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n\t\"time\"\n)\n\nfunc broken() {\n\tgo func() {\n\t\ttime.Sleep(50 * time.Millisecond)\n\t\tfmt.Println(\"[broken] 这行几乎永远不会被打印\")\n\t}()\n\t// 少了 wg.Wait()：broken 返回，main 紧接着也返回，进程直接结束\n}\n\nfunc fixed() {\n\tvar wg sync.WaitGroup\n\twg.Add(1)\n\tgo func() {\n\t\tdefer wg.Done()\n\t\ttime.Sleep(50 * time.Millisecond)\n\t\tfmt.Println(\"[fixed] 这行一定会被打印\")\n\t}()\n\twg.Wait() // 唯一区别：显式等它结束\n}\n\nfunc main() {\n\tbroken()\n\tfixed()\n\tfmt.Println(\"main 返回，进程在这一行之后立刻结束\")\n}\n\n// 预期输出：只有 [fixed] 那行和最后一行；[broken] 是否出现取决于调度时机",
+      "codeLang": "go",
+      "tips": [
+        "每一个 `go` 出去的 goroutine 都要能回答两个问题：它在哪结束？谁在等它结束。",
+        "`wg.Add(1)` 必须写在 `go` 之前，写进 goroutine 内部会出现 `Wait` 先于 `Add` 返回的竞态。",
+        "需要「有一个任务出错就整体返回」时用 `golang.org/x/sync/errgroup`，比自己拼 channel 省事。"
+      ],
+      "pitfalls": [
+        "用 `time.Sleep` 代替 `WaitGroup.Wait()`，本机稳定通过、CI 偶发失败，排查成本极高。",
+        "`wg.Add(1)` 写在 goroutine 里，`wg.Wait()` 可能在计数还没加上时就返回，等于没等。",
+        "在 `main` 里用 `select {}` 死等，进程收到信号时退出路径上的清理逻辑全被跳过。"
+      ]
+    },
+    {
+      "title": "泄漏的两种形状，以及为什么它们不会自己消失",
+      "body": "泄漏的两种形状，本质相同：**goroutine 永久阻塞，没有任何人能叫醒它**。\n\n**形状一：无缓冲 channel 上的收发对不上。** `ch := make(chan int)`，goroutine 里执行 `ch <- 1`，而接收方提前 `return`、走了 `select` 的另一个分支、或者请求已被取消。无缓冲 channel 的发送要求接收方就绪，于是它永远停在那一行；反向同理，`<-ch` 等一个永远不会到来的值。\n\n**形状二：循环没有退出条件。** 最典型的是 `for v := range ch`——只要没人 `close(ch)`，循环就永远等下一个元素。在 HTTP handler 里最要命：请求取消后，后台那个读 channel 的 goroutine 还在，一个请求泄漏一个。\n\n**为什么不会被回收？** 阻塞的 goroutine 的 `g` 结构还挂在全局链表和 channel 的等待队列里，对运行时来说是**可达的**；栈也一直占着。GC 只回收不可达对象，所以泄漏在内存曲线上表现为**单调上升、从不回落**。`runtime.NumGoroutine()` 和 goroutine profile 是第一把工具：数量随请求数线性增长就基本锁定。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\n// 依据：Go 语言规范中 channel 的阻塞语义、runtime.NumGoroutine 文档\npackage main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"time\"\n)\n\n// 形状一：无缓冲 channel 上发送，永远等不到接收者\nfunc leakSend() {\n\tch := make(chan int)\n\tgo func() {\n\t\tch <- 1 // 阻塞在这行，直到进程结束都不会返回\n\t}()\n}\n\n// 形状二：for range 等 close，但没人 close\nfunc leakRange(ch chan int) {\n\tgo func() {\n\t\tfor v := range ch { // 永远在等下一个元素\n\t\t\tfmt.Println(\"收到\", v)\n\t\t}\n\t}()\n}\n\nfunc main() {\n\tbase := runtime.NumGoroutine()\n\n\tfor i := 0; i < 50; i++ {\n\t\tleakSend()\n\t}\n\tneverClosed := make(chan int)\n\tfor i := 0; i < 50; i++ {\n\t\tleakRange(neverClosed)\n\t}\n\n\ttime.Sleep(200 * time.Millisecond) // 只是给泄漏的 goroutine 时间进入阻塞态\n\tfmt.Println(\"基线 =\", base, \"泄漏后 =\", runtime.NumGoroutine())\n}\n\n// 预期输出：泄漏后约等于基线 + 100，且这个数字不会自己回落",
+      "codeLang": "go",
+      "tips": [
+        "每个 `go` 出去的函数都问一句「它靠什么结束」，答不出来就是泄漏候选。",
+        "发送端写 `select { case ch <- v: case <-ctx.Done(): return }`，接收端也要留 `<-done` 分支。",
+        "channel 由创建者负责 `close`，并且只在发送端关；用 `context` 取消比手搓 done channel 更好维护。"
+      ],
+      "pitfalls": [
+        "只给接收方加超时、不给发送方留退出分支，泄漏照样发生。",
+        "`for v := range ch` 忘了 `close(ch)`，或者把 `close` 写在接收方，两种情况都会卡死。",
+        "泄漏不报错也不 panic，只能靠 `NumGoroutine` 或 goroutine profile 发现，所以压测时一定要看这两个值。"
+      ]
+    },
+    {
+      "title": "真实会犯的三种形态",
+      "body": "**一、循环变量捕获（Go 1.22 之前）。** `for _, v := range items { go func(){ use(v) }() }`：旧语义下所有 goroutine 共享同一个 `v`，常见结果是全部用到最后一个元素。编译器不报错，`go vet` 只给一条 `loopclosure` 提示，容易被当噪音刷过去。Go 1.22 起每次迭代都是新变量，但老代码里 `v := v` 的影子变量还满地都是。\n\n**二、在 for 里写 `defer mu.Unlock()`。** `defer` 在函数返回时执行，不是循环体结束时。结果整段循环持锁，并发度被压成 1，表现是「上了并发反而更慢」，而 `-race` 干干净净什么都不报——它不是数据竞争，是串行。\n\n**三、多个 goroutine 直接写外层变量。** `errgroup` 里写同一个 `err`，或者 `go func(){ total++ }()`。单跑经常看不出问题，`go run -race` 一跑就打出 `WARNING: DATA RACE` 并指出两处读写的栈。关键在于它**只在 `-race` 下暴露**，而很多项目的 CI 根本没开这个开关。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\n// 依据：Go 1.22 循环变量语义变更（go.dev/blog/loopvar-preview）、go vet 的 loopclosure 检查\npackage main\n\nimport (\n\t\"fmt\"\n\t\"sync\"\n)\n\nfunc main() {\n\twords := []string{\"a\", \"b\", \"c\"}\n\n\t// 错误形态：Go 1.21 及以前，所有 goroutine 共享同一个 v\n\tvar wg sync.WaitGroup\n\twg.Add(len(words))\n\tfor _, v := range words {\n\t\tgo func() {\n\t\t\tdefer wg.Done()\n\t\t\tfmt.Println(\"闭包直接捕获 v（Go 1.21 及以前会全打印 c）：\", v)\n\t\t}()\n\t}\n\twg.Wait()\n\n\t// 安全写法一：把循环变量作为参数传进去，任何版本都对\n\twg.Add(len(words))\n\tfor _, v := range words {\n\t\tgo func(w string) {\n\t\t\tdefer wg.Done()\n\t\t\tfmt.Println(\"参数传值：\", w)\n\t\t}(v)\n\t}\n\twg.Wait()\n\n\t// 安全写法二：goroutine 只写自己的局部变量，结果通过 channel 汇总\n\tresults := make(chan int, len(words))\n\tvar wg2 sync.WaitGroup\n\tfor i := range words {\n\t\twg2.Add(1)\n\t\tgo func(i int) {\n\t\t\tdefer wg2.Done()\n\t\t\tresults <- i * i // 不碰共享变量，就没有 data race\n\t\t}(i)\n\t}\n\twg2.Wait()\n\tclose(results)\n\n\tsum := 0\n\tfor r := range results {\n\t\tsum += r\n\t}\n\tfmt.Println(\"求和 =\", sum)\n}\n\n// 预期输出：第二段一定是 a b c 各一次；求和 = 5（0+1+4）",
+      "codeLang": "go",
+      "tips": [
+        "CI 里加 `go test -race ./...`，数据竞争只有开了这个开关才看得见。",
+        "循环里启动 goroutine，优先把循环变量当参数传入，跨 Go 版本都安全。",
+        "并发任务的结果通过 channel 汇总，比让多个 goroutine 争写共享变量更好读也更好测。"
+      ],
+      "pitfalls": [
+        "`go vet` 的 `loopclosure` 提示被当成噪音忽略，线上表现是「数据偶尔对不上」，几乎无法复现。",
+        "把 `defer file.Close()` 写进循环，以为循环结束就关文件，实际攒到函数返回才关，句柄先耗尽。",
+        "`-race` 通过不等于并发安全：它只覆盖实际执行到的路径，没跑到的分支照样可能有竞争。"
+      ]
+    }
+  ]
+}

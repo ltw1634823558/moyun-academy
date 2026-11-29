@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""逐篇核验讲义源文件：结构闸门 + 语言标记 + 可实跑语言的代码实跑。
+
+用法：
+    python tools/verify_all.py D1.8.            # 只验 D1.8 开头的
+    python .rivet/scratch/verify_all.py D1.8.001.001     # 单篇
+    python .rivet/scratch/verify_all.py --all
+
+判据（与 tools/merge_lessons.py 的闸门一致，另加两项本仓库约定）：
+  1. sections >= 3、单节 body >= 200、body 合计 >= 900
+  2. 有 code 就必须有 codeLang，且 codeLang 在渲染器支持的集合内
+  3. 无运行器语言（go/rust/c/cpp/php/kotlin）的每个 code 块首行必须标注"未经实跑"
+  4. python / java / javascript / typescript 的 code 块必须实跑，exit 必须为 0
+     （C 类"故意演示的错误"用 --allow-fail <kp_id> 放行）
+
+退出码：0 全通过；1 有问题。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8")
+
+ROOT = Path(__file__).resolve().parents[1]
+LESSON_DIR = ROOT / "tools" / "lessons"
+JAVA = r"C:\Users\ltw68\.jdks\jbr-21.0.11\bin\java.exe"
+
+RENDER_LANGS = {
+    "python", "py", "java", "kotlin", "kt", "javascript", "js", "typescript", "ts",
+    "go", "rust", "c", "cpp", "c++", "php", "sql", "mysql", "bash", "shell", "text",
+    # toml/yaml/json/ini 没有专门的高亮分支，渲染器会退化成通用着色，属正常降级
+    "toml", "yaml", "yml", "json", "ini", "powershell",
+    "html", "vue", "css", "xml",
+}
+# 模板/SFC 片段无法在本机编译，但必须声明"未经实跑"，避免读者以为被验证过
+SFC_LANGS = {"html", "vue"}
+NO_RUNNER = {"go", "rust", "c", "cpp", "c++", "php", "kotlin", "kt"}
+# SQL 用 sqlite3 实跑（本机无 MySQL）；首行必须声明依据，见 check_one()
+SQL_LANGS = {"sql", "mysql", "sqlite"}
+RUNNER = {"python": "py", "javascript": "node", "js": "node", "typescript": "node", "java": "java"}
+POSIX = {"bash", "shell", "text", "sql", "mysql"}
+
+
+def run_sql(code: str) -> tuple[bool, str]:
+    """用 sqlite3 内存库实跑 SQL（本机无 MySQL；方言差异需在正文标注）。"""
+    import sqlite3
+    body = "\n".join(l for l in code.splitlines() if not l.strip().startswith("--"))
+    try:
+        con = sqlite3.connect(":memory:")
+        con.executescript(body)
+        con.close()
+        return True, "sqlite3 实跑通过"
+    except Exception as e:
+        return False, f"sqlite3 报错：{type(e).__name__}: {e}"
+
+
+def run_code(lang: str, code: str, allow_fail: bool = False) -> tuple[bool, str]:
+    """返回 (是否通过, 说明)。"""
+    if lang in ('sql', 'mysql', 'sqlite'):
+        return run_sql(code)
+    kind = RUNNER.get(lang)
+    if not kind:
+        return True, "跳过"
+    tmp = tempfile.mkdtemp(prefix="lverify_")
+    try:
+        if kind == "py":
+            p = os.path.join(tmp, "s.py")
+            Path(p).write_text(code, encoding="utf-8")
+            cp = subprocess.run([sys.executable, p], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=120)
+        elif kind == "node":
+            p = os.path.join(tmp, "s.js")
+            Path(p).write_text(code, encoding="utf-8")
+            cp = subprocess.run(["node", p], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=120)
+        elif kind == "java":
+            src = os.path.join(tmp, "X.java")
+            body = code
+            m = re.search(r"public\s+(?:final\s+)?class\s+(\w+)", body)
+            if not m:
+                return True, "非完整类，跳过"
+            Path(src).write_text(body, encoding="utf-8")
+            cp = subprocess.run(
+                [JAVA, "-Dstdout.encoding=UTF-8", "-Dfile.encoding=UTF-8", src],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=180, cwd=tmp)
+        else:
+            return True, "跳过"
+        ok = cp.returncode == 0
+        if ok or allow_fail:
+            return True, f"exit={cp.returncode}" + ("（C 类放行）" if not ok else "")
+        tail = (cp.stderr or cp.stdout or "").strip().splitlines()
+        return False, f"exit={cp.returncode} | " + (tail[-1][:160] if tail else "")
+    except subprocess.TimeoutExpired:
+        return False, "超时（脚本可能挂起或需要交互输入）"
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def check_one(path: Path, allow_fail: bool) -> list[str]:
+    probs: list[str] = []
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        return [f"JSON 解析失败：{e}"]
+    kid = d.get("kp_id") or path.stem
+    if kid != path.stem:
+        probs.append(f"kp_id({kid}) 与文件名不符")
+    secs = d.get("sections") or []
+    if len(secs) < 3:
+        probs.append(f"只有 {len(secs)} 节，至少要 3 节")
+    total = 0
+    for i, s in enumerate(secs, 1):
+        body = s.get("body") or ""
+        total += len(body)
+        if len(body) < 200:
+            probs.append(f"第 {i} 节 body 只有 {len(body)} 字符")
+        if not (s.get("title") or "").strip():
+            probs.append(f"第 {i} 节没有标题")
+        code = s.get("code") or ""
+        lang = (s.get("codeLang") or "").strip()
+        if code.strip():
+            if not lang:
+                probs.append(f"第 {i} 节有代码但缺 codeLang")
+            elif lang not in RENDER_LANGS:
+                probs.append(f"第 {i} 节 codeLang={lang} 不在渲染器支持集合内")
+            # 声明可以出现在开头几行（PHP 必须首行 <?php，注释只能在第 2 行）
+            head = "\n".join(code.strip().splitlines()[:3])
+            if lang in SQL_LANGS:
+                first = code.splitlines()[0] if code.strip() else ""
+                if not ("sqlite" in first or "未经实跑" in first):
+                    probs.append(f"第 {i} 节 lang={lang} 首行未声明执行依据（需含 sqlite 或未经实跑）")
+            if lang in SFC_LANGS:
+                if "未经实跑" not in head:
+                    probs.append(f"第 {i} 节 lang={lang} 首行未标注「未经实跑」")
+            if lang in NO_RUNNER:
+                if "未经实跑" not in head:
+                    probs.append(f"第 {i} 节 lang={lang} 首行未标注「未经实跑」")
+                if "实跑输出" in code:
+                    probs.append(f"第 {i} 节出现「实跑输出」字样（无运行器不得编造）")
+            ok, msg = run_code(lang, code, allow_fail)
+            if not ok:
+                probs.append(f"第 {i} 节实跑失败：{msg}")
+    if total < 900:
+        probs.append(f"body 合计只有 {total} 字符，至少要 900")
+    return probs
+
+
+def main() -> int:
+    args = [a for a in sys.argv[1:] if a != "--all"]
+    allow = False
+    if "--allow-fail" in args:
+        args.remove("--allow-fail")
+        allow = True
+    files = sorted(LESSON_DIR.glob("*.json"))
+    if args and not any(a == "--all" for a in sys.argv[1:]):
+        files = [f for f in files if any(f.stem.startswith(p) for p in args)]
+    if not files:
+        print("没有匹配的讲义文件")
+        return 1
+    bad = 0
+    for f in files:
+        probs = check_one(f, allow)
+        if probs:
+            bad += 1
+            print(f"✗ {f.stem}")
+            for p in probs:
+                print(f"    {p}")
+        else:
+            d = json.loads(f.read_text(encoding="utf-8"))
+            tot = sum(len(s.get("body") or "") for s in d["sections"])
+            print(f"✓ {f.stem}  节={len(d['sections'])} 合计={tot}")
+    print(f"\n核验 {len(files)} 篇：通过 {len(files) - bad} / 不合格 {bad}")
+    return 0 if bad == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

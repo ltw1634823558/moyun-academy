@@ -1,0 +1,98 @@
+{
+  "kp_id": "D1.12.002.001",
+  "sections": [
+    {
+      "title": "响应式的三步：track、trigger，和那个必须存在的 activeEffect",
+      "body": "**响应式不是「数据变了自动通知」，而是「读的时候把读的人记下来，写的时候按名册通知」。** 三步：`effect(fn)` 执行期间全局 `activeEffect` 指向自己；代理的 `get` 把它塞进「这个对象的这个键」的 `Set`（track）；代理的 `set` 把这个 `Set` 全跑一遍（trigger）。\n\n后两步都靠第一步：**读属性时没有 `activeEffect`，这次读取什么都不记**。`cart.price` 在 effect 里读会被收集，在 effect 外读（如 `setup` 顶部算的初值）就没人理，之后改它不通知任何人。非要全局变量，是因为 JS 对象无法知道自己正被谁读，只能在读取那一刻把「正在跑的是谁」记到属性头上。\n\n下面：`total` 首算 200，改 `price` 变 240，改 `qty` 变 360；最后在 effect 外裸读一次，依赖集合不增、快照也不跟着变。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// 极简内核：track 记依赖 / trigger 跑依赖 / effect 提供 activeEffect\n\nlet activeEffect = null;\nconst buckets = new WeakMap();          // 代理对象 -> Map<键, Set<effect>>\n\nfunction track(target, key) {\n  if (!activeEffect) return;            // 没有正在执行的 effect：这次读取不记任何东西\n  let deps = buckets.get(target);\n  if (!deps) buckets.set(target, (deps = new Map()));\n  let dep = deps.get(key);\n  if (!dep) deps.set(key, (dep = new Set()));\n  dep.add(activeEffect);\n}\n\nfunction trigger(target, key) {\n  const dep = buckets.get(target)?.get(key);\n  if (!dep) return;\n  for (const fn of [...dep]) fn();      // 复制一份再跑，避免 effect 里改动集合\n}\n\nfunction effect(fn) {\n  const runner = () => {\n    activeEffect = runner;              // 收集的前提：执行期间 activeEffect 指向自己\n    try { fn(); } finally { activeEffect = null; }\n  };\n  runner();\n  return runner;\n}\n\nfunction reactive(obj) {\n  return new Proxy(obj, {\n    get(t, k, r) { track(r, k); return Reflect.get(t, k, r); },\n    set(t, k, v, r) { const ok = Reflect.set(t, k, v, r); trigger(r, k); return ok; },\n  });\n}\n\nconst depSize = (target, key) => buckets.get(target)?.get(key)?.size ?? 0;\n\nconst cart = reactive({ price: 100, qty: 2 });\nlet total = 0;\n\neffect(() => { total = cart.price * cart.qty; });\n\nconsole.log('1) 首次运行 total =', total);\nconsole.log('2) price 的依赖集合大小 =', depSize(cart, 'price'));\n\ncart.price = 120;\nconsole.log('3) 改 price 之后 total =', total);\n\ncart.qty = 3;\nconsole.log('4) 改 qty 之后 total =', total);\n\n// 对照：同样一次读取，但此时没有 activeEffect\nlet snapshot = cart.price;             // 裸读：track 第一行就 return 了\ncart.price = 999;\nconsole.log('5) 裸读留下的快照 =', snapshot, '，依赖集合大小仍是', depSize(cart, 'price'));\n\n// 实跑输出：\n// 1) 首次运行 total = 200\n// 2) price 的依赖集合大小 = 1\n// 3) 改 price 之后 total = 240\n// 4) 改 qty 之后 total = 360\n// 5) 裸读留下的快照 = 120 ，依赖集合大小仍是 1\n",
+      "codeLang": "javascript",
+      "tips": [
+        "依赖集合大小为 0，先怀疑读取发生在 effect 之外——最常见的是在 `setup` 顶层先算好初值。",
+        "`trigger` 遍历时先复制集合（`[...dep]`），否则 effect 执行中有人增删依赖就会漏跑或死循环。",
+        "依赖表用 `WeakMap`，target 不再被引用时可回收，不会把组件对象钉死在内存里。"
+      ],
+      "pitfalls": [
+        "以为「对象是 reactive 的，读它就一定响应」——响应的是 effect，不是读取这个动作本身。",
+        "在条件判断里读一次状态（`if (state.ready) start()`），却没放进任何 effect，后面 ready 变也不会有第二次判断。"
+      ]
+    },
+    {
+      "title": "拦截面决定一切：Proxy 拦对象，defineProperty 只能拦已装钩子的键",
+      "body": "Vue 2 用 `Object.defineProperty` 把每个**已存在的键**改写成 getter/setter，盲区是**「键的集合本身改变」**：新增属性没有 setter（静默发生）、`delete` 没有钩子、`arr[3] = x` 相当于新增键拦不到、`arr.length` 变了也不知道。于是被迫补三块补丁：`Vue.set`、`Vue.delete`、重写数组原型的 `push/pop/splice`。\n\nVue 3 换成 `Proxy`，在**对象**层面拦 `get`/`set`/`has`/`deleteProperty`/`ownKeys`：新增、删除、`in`、`Object.keys` 全过 trap，`$set` 因此消失。代价是 `Proxy` 无法 polyfill、IE 全系不支持（Vue 3 只能支持现代浏览器），且深层对象「读到哪层才建哪层」代理，每次读多一次 handler。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n\n// A. Proxy：在对象层面拦，新增/删除/遍历都要经过 trap\nconst hits = [];\nconst p = new Proxy({ a: 1 }, {\n  get(t, k, r) { hits.push('get ' + String(k)); return Reflect.get(t, k, r); },\n  set(t, k, v, r) { hits.push('set ' + String(k)); return Reflect.set(t, k, v, r); },\n  has(t, k) { hits.push('has ' + String(k)); return Reflect.has(t, k); },\n  deleteProperty(t, k) { hits.push('delete ' + String(k)); return Reflect.deleteProperty(t, k); },\n  ownKeys(t) { hits.push('ownKeys'); return Reflect.ownKeys(t); },\n});\n\nvoid p.a;           // get a\n'a' in p;           // has a\np.b = 2;            // set b —— 新增属性照样拦到\nObject.keys(p);     // ownKeys\ndelete p.b;         // delete b —— 删除也拦到\nconsole.log('A) Proxy 收到的钩子：', hits.join(' | '));\n\n// B. Object.defineProperty：只认「装钩子那一刻已经存在的键」\nlet setCount = 0;\nfunction defineReactive(obj, key) {\n  let val = obj[key];\n  Object.defineProperty(obj, key, {\n    get() { return val; },\n    set(v) { setCount++; val = v; },\n    enumerable: true,\n    configurable: true,\n  });\n}\n\nconst legacy = { count: 0 };\ndefineReactive(legacy, 'count');\nlegacy.count = 1;      // 拦到\nlegacy.extra = 'x';    // 新增键没有 setter，静默发生\ndelete legacy.count;   // 删除键没有任何钩子\nconsole.log('B) setter 收到次数 =', setCount, '| 新增的 extra =', legacy.extra,\n            '| count 还在吗 =', 'count' in legacy);\n\n// C. 数组下标同理：装过钩子的 0 号位能拦，扩展出来的 2 号位拦不到\nconst list = ['a', 'b'];\nconst arrHits = [];\n(function () {\n  let val = list[0];\n  Object.defineProperty(list, '0', {\n    get() { return val; },\n    set(v) { arrHits.push('0'); val = v; },\n    enumerable: true,\n    configurable: true,\n  });\n})();\nlist[0] = 'A';   // 拦到\nlist[2] = 'c';   // 下标 2 当时不存在，没有 setter\nconsole.log('C) 拦到的下标：', arrHits.join(',') || '(无)',\n            '| list =', list.join(','), '| length =', list.length);\n\n// 实跑输出：\n// A) Proxy 收到的钩子： get a | has a | set b | ownKeys | delete b\n// B) setter 收到次数 = 1 | 新增的 extra = x | count 还在吗 = false\n// C) 拦到的下标： 0 | list = A,b,c | length = 3\n",
+      "codeLang": "javascript",
+      "tips": [
+        "`ownKeys` 会被 `Object.keys`、`for...in`、`JSON.stringify` 触发，遍历也算一次依赖。",
+        "深层对象是惰性代理，挂载时不会递归包完；改嵌套属性能否响应，取决于它被读到时有没有建过代理。",
+        "Vue 3 里 `arr[3] = x` 能拦到了，但 Vue 2 的习惯（`splice` 替换下标）在维护老项目时仍是必需。"
+      ],
+      "pitfalls": [
+        "Vue 2 里给对象加新键后忘了 `this.$set`，控制台看数据是新的、页面不动——当年最高频的 bug。",
+        "Vue 2 里 `arr[3] = x` 不触发更新，必须 `Vue.set(arr, 3, x)` 或 `arr.splice(3, 1, x)`。",
+        "把 `Proxy` 当成能给 IE 兜底的方案，结果 babel 转译后 `Proxy` 仍然不存在。"
+      ]
+    },
+    {
+      "title": "ref 与 reactive：一个解决「原始值没属性可挂」，一个解决「深层」",
+      "body": "`Proxy` 只能代理**对象**。`count = 1` 的 `1` 上挂不了 `get`，所以得造个盒子：`ref(1)` 返回的其实是 `{ value: 1 }` 的代理——`.value` 是**包装**的产物，不是「ref 管原始值」这种分类。`reactive` 则返回**深层代理**：读到 `user.profile` 拿到的是 `profile` 的代理，所以 `user.profile.age = 30` 也响应。\n\n响应性断掉只有两种方式，都源于第一节那个前提：**解构**（`const { name } = user` 只是一次普通读取，值被复制进新变量）与**整体换引用**（`user = reactive({ ... })` 让变量指向新代理，已有 effect 还记在旧代理的依赖表里）。共同点：控制台打印 `user` 是对的，只有视图不动。要解构配 `toRefs`，要替换用 `Object.assign(state, next)`。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n\nlet activeEffect = null;\nconst buckets = new WeakMap();\nfunction track(t, k) {\n  if (!activeEffect) return;\n  let m = buckets.get(t);\n  if (!m) buckets.set(t, (m = new Map()));\n  let dep = m.get(k);\n  if (!dep) m.set(k, (dep = new Set()));\n  dep.add(activeEffect);\n}\nfunction trigger(t, k) {\n  const dep = buckets.get(t)?.get(k);\n  if (!dep) return;\n  for (const fn of [...dep]) fn();\n}\nfunction effect(fn) {\n  const runner = () => { activeEffect = runner; try { fn(); } finally { activeEffect = null; } };\n  runner();\n}\nfunction reactive(obj) {\n  return new Proxy(obj, {\n    get(t, k, r) { track(r, k); return Reflect.get(t, k, r); },\n    set(t, k, v, r) { const ok = Reflect.set(t, k, v, r); trigger(r, k); return ok; },\n  });\n}\nfunction ref(v) {\n  return new Proxy({ value: v }, {          // 原始值必须装进一个盒子才有 get/set 可挂\n    get(t, k, r) { track(r, k); return Reflect.get(t, k, r); },\n    set(t, k, val, r) { const ok = Reflect.set(t, k, val, r); trigger(r, k); return ok; },\n  });\n}\n\n// ① ref：写对 .value 与忘了 .value\nconst title = ref('Vue');\nlet label = null;\neffect(() => { label = '标题：' + title.value; });\ntitle.value = 'Vue 3';\nconsole.log('① 写对 .value：', label);\n\nlet wrongLabel = null;\neffect(() => { wrongLabel = '标题：' + title; });   // 少写 .value，读到的是代理壳子\ntitle.value = '响应式';\nconsole.log('① 少写 .value：', wrongLabel);\n\n// ② 解构 reactive：只复制了读取那一刻的值\nconst user = reactive({ name: 'A' });\nlet shownName = null;\neffect(() => { shownName = user.name; });\nuser.name = 'B';\nconsole.log('② 直接访问 user.name：', shownName);\n\nconst { name } = user;                  // 这一行只是普通读取，不建立任何连接\nuser.name = 'C';\nconsole.log('② 解构出来的 name =', name, '| 实际 user.name =', user.name);\n\n// ③ 整体换引用：effect 还挂在旧代理上，新代理没人订阅\nlet state = reactive({ count: 1 });\nlet rendered = null;\neffect(() => { rendered = state.count; });\nstate.count = 2;\nconsole.log('③ 改原对象的属性：rendered =', rendered);\nstate = reactive({ count: 3 });         // 变量指向新代理\nstate.count = 4;\nconsole.log('③ 换引用后再改：rendered =', rendered, '（停在 2）');\n\n// 实跑输出：\n// ① 写对 .value： 标题：Vue 3\n// ① 少写 .value： 标题：[object Object]\n// ② 直接访问 user.name： B\n// ② 解构出来的 name = B | 实际 user.name = C\n// ③ 改原对象的属性：rendered = 2\n// ③ 换引用后再改：rendered = 2 （停在 2）\n",
+      "codeLang": "javascript",
+      "tips": [
+        "`ref` 在模板里自动解包（写 `{{ count }}`），在脚本里必须 `count.value`；两套规则记混就会写出 `[object Object]`。",
+        "需要解构就 `const { name } = toRefs(user)`，拿到的是 ref，连接保住了。",
+        "`reactive` 的状态更新用 `Object.assign(state, next)`，变量引用始终不换，订阅不会丢。"
+      ],
+      "pitfalls": [
+        "`const list = ref([])` 却写 `list.push(1)`，报 `list.push is not a function`，因为 `push` 在 `.value` 上。",
+        "`if (count)` 永远为真：ref 是对象，对象永远 truthy，必须 `if (count.value)`。",
+        "把 `reactive` 对象当普通变量整体重新赋值，还以为是「重置状态」，其实订阅全丢。"
+      ]
+    },
+    {
+      "title": "重跑前先清旧依赖；嵌套 effect 用栈保存父级",
+      "body": "一个 effect 经常「这次读的键和上次不一样」。依赖只加不删的话，第一次读到 `a`、切分支后只读 `b`，`a` 的集合里仍留着它，之后改 `a` 会**白跑一次**——表现是「改了个没在用的变量，列表又重渲染一遍」或一次重复请求。\n\n修法很轻：重跑前先把它挂过的所有 dep 从各自 `Set` 里删掉（所以 track 时要反向记「我挂过哪些 dep」），再重新收集，依赖集合于是永远等于「上一次真实读过的东西」。\n\n嵌套 effect 更要紧：父的渲染 effect 执行中会创建子的。若内层结束就把 `activeEffect = null`，父级剩下的读取没人收集——症状是「父组件里排在子组件之后读的数据不更新」，只在有子组件时复现。正确做法是**栈**：进入压栈、退出弹栈，把 `activeEffect` 还原成父级。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n\nlet activeEffect = null;\nconst effectStack = [];                  // 嵌套 effect：父级压栈保存\nconst buckets = new WeakMap();\n\nfunction track(t, k) {\n  if (!activeEffect) return;\n  let m = buckets.get(t);\n  if (!m) buckets.set(t, (m = new Map()));\n  let dep = m.get(k);\n  if (!dep) m.set(k, (dep = new Set()));\n  dep.add(activeEffect);\n  activeEffect.deps.add(dep);           // 反向记一份「我挂过哪些 dep」\n}\nfunction trigger(t, k) {\n  const dep = buckets.get(t)?.get(k);\n  if (!dep) return;\n  for (const fn of [...dep]) fn();\n}\nfunction cleanup(runner) {\n  for (const dep of runner.deps) dep.delete(runner);\n  runner.deps.clear();\n}\nfunction effect(fn, opts = {}) {\n  const { clean = true } = opts;\n  const runner = () => {\n    if (clean) cleanup(runner);         // 重跑前先清掉旧依赖\n    effectStack.push(runner);\n    activeEffect = runner;\n    try { fn(); } finally {\n      effectStack.pop();                // 退出时把 activeEffect 还原成父级\n      activeEffect = effectStack[effectStack.length - 1] ?? null;\n    }\n  };\n  runner.deps = new Set();\n  runner();\n}\nfunction reactive(obj) {\n  return new Proxy(obj, {\n    get(t, k, r) { track(r, k); return Reflect.get(t, k, r); },\n    set(t, k, v, r) { const ok = Reflect.set(t, k, v, r); trigger(r, k); return ok; },\n  });\n}\n\n// A. 分支切换：不清理就会多跑\nconst s1 = reactive({ ok: true, a: 'A', b: 'B' });\nlet noCleanRuns = 0;\neffect(() => { noCleanRuns++; s1.ok ? s1.a : s1.b; }, { clean: false });\ns1.ok = false;    // 切到 b 分支，但 a 的依赖集合里还留着这个 effect\ns1.a = 'A2';      // 于是白跑一次\nconsole.log('A) 不清理：跑了', noCleanRuns, '次');\n\nconst s2 = reactive({ ok: true, a: 'A', b: 'B' });\nlet cleanRuns = 0;\neffect(() => { cleanRuns++; s2.ok ? s2.a : s2.b; });\ns2.ok = false;\ns2.a = 'A2';      // 旧依赖已被清掉，这里不该再触发\nconsole.log('A) 清理后：跑了', cleanRuns, '次');\n\n// B. 嵌套 effect：内层结束后 activeEffect 必须回到父级\nconst o = reactive({ outer: 1, inner: 1 });\nlet outerRuns = 0;\neffect(() => {\n  outerRuns++;\n  o.outer;                              // 外层的依赖\n  effect(() => { o.inner; });           // 内层 effect\n});\no.inner = 2;\nconsole.log('B) 改 inner：外层跑了', outerRuns, '次');\no.outer = 2;\nconsole.log('B) 改 outer：外层跑了', outerRuns, '次');\n\n// 实跑输出：\n// A) 不清理：跑了 3 次\n// A) 清理后：跑了 2 次\n// B) 改 inner：外层跑了 1 次\n// B) 改 outer：外层跑了 2 次\n",
+      "codeLang": "javascript",
+      "tips": [
+        "track 时顺手 `activeEffect.deps.add(dep)`，清理时才能反向删干净。",
+        "清理紧跟重跑，所以依赖集合是「上一次读过的键」，不是历史并集。",
+        "怀疑多余更新时，直接打印某个键的 dep 大小，比读源码快得多。"
+      ],
+      "pitfalls": [
+        "自作聪明省掉清理，只在依赖频繁切换的分支上出现多余渲染，难复现、难归因。",
+        "嵌套 effect 用 `activeEffect = null` 收尾而不弹栈，父级后续读取丢失依赖，只在带子组件时坏。"
+      ]
+    },
+    {
+      "title": "computed 是懒的 effect，watch 是急的",
+      "body": "`computed` 把 getter 当 effect 收集依赖，但**依赖变化时只把 `dirty` 置 true，不重算**，真正的重算推迟到下一次有人读 `.value`：改三次读一次只算一次，没人读就一次都不算。`watch` 反过来，依赖一变就执行回调、与有没有人读无关，适合**副作用**：发请求、写存储、改别的状态；`computed` 只负责**给值**。\n\n错用有两个方向：用 `watch` 算派生数据，改三个依赖回调三轮、还得自己维护 `oldValue`；在 `computed` 里写状态，读一次改一次，缓存不停失效，递归下去。\n\n`watch` 默认**浅**，`watch(() => user.tags, ...)` 只看引用，`push` 不改引用所以不触发；要监听内容就把读取写具体（`user.tags.length`）或开 `deep`。\n\n下面：没读 → 0 次；连读两次 → 1 次；改 `a` 不读 → 1 次；再读 → 2 次；而 `watch` 一改就回调，`computed` 重算次数没动。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n\nlet activeEffect = null;\nconst buckets = new WeakMap();\nfunction track(t, k) {\n  if (!activeEffect) return;\n  let m = buckets.get(t);\n  if (!m) buckets.set(t, (m = new Map()));\n  let dep = m.get(k);\n  if (!dep) m.set(k, (dep = new Set()));\n  dep.add(activeEffect);\n  activeEffect.deps.add(dep);\n}\nfunction trigger(t, k) {\n  const dep = buckets.get(t)?.get(k);\n  if (!dep) return;\n  for (const fn of [...dep]) fn();\n}\nfunction cleanup(fn) { for (const d of fn.deps) d.delete(fn); fn.deps.clear(); }\nfunction effect(fn) {\n  const runner = () => {\n    cleanup(runner);\n    activeEffect = runner;\n    try { fn(); } finally { activeEffect = null; }\n  };\n  runner.deps = new Set();\n  runner();\n  return runner;\n}\nfunction reactive(obj) {\n  return new Proxy(obj, {\n    get(t, k, r) { track(r, k); return Reflect.get(t, k, r); },\n    set(t, k, v, r) { const ok = Reflect.set(t, k, v, r); trigger(r, k); return ok; },\n  });\n}\n\n// computed = 懒执行的 effect + 缓存 + 脏标记\nlet recomputes = 0;\nfunction computed(getter) {\n  let value;\n  let dirty = true;\n  const invalidate = () => { dirty = true; };   // 依赖变了只立标记，不重算\n  invalidate.deps = new Set();\n  return {\n    get value() {\n      if (dirty) {\n        cleanup(invalidate);\n        const prev = activeEffect;\n        activeEffect = invalidate;\n        try { value = getter(); } finally { activeEffect = prev; }\n        dirty = false;\n        recomputes++;\n      }\n      return value;\n    },\n  };\n}\n\nconst s = reactive({ a: 2, b: 3, unused: 0 });\nconst sum = computed(() => s.a + s.b);\n\nconsole.log('1) 还没读过 sum：重算次数 =', recomputes);\nconsole.log('2) 第一次读 sum.value =', sum.value, '，重算次数 =', recomputes);\nconsole.log('3) 再读一次 sum.value =', sum.value, '，重算次数 =', recomputes);\ns.unused = 1;\nconsole.log('4) 改无关属性后读 =', sum.value, '，重算次数 =', recomputes);\ns.a = 10;\nconsole.log('5) 改了 a 但先不读：重算次数 =', recomputes);\nconsole.log('6) 再读 sum.value =', sum.value, '，重算次数 =', recomputes);\n\n// watch：急切执行，依赖一变就回调，不等人来读\nlet watchCalls = 0;\nfunction watch(source, cb) {\n  let old = source();                     // 首次取值不算回调\n  effect(() => {\n    const next = source();\n    if (next !== old) { const prev = old; old = next; cb(next, prev); }\n  });\n}\nwatch(() => s.a, (val, prev) => { watchCalls++; console.log('    [watch] a:', prev, '->', val); });\ns.a = 11;\nconsole.log('7) 改 a 后：watch 回调', watchCalls, '次，computed 重算次数仍为', recomputes, '（脏标记立着，等下一次读）');\n\n// 实跑输出：\n// 1) 还没读过 sum：重算次数 = 0\n// 2) 第一次读 sum.value = 5 ，重算次数 = 1\n// 3) 再读一次 sum.value = 5 ，重算次数 = 1\n// 4) 改无关属性后读 = 5 ，重算次数 = 1\n// 5) 改了 a 但先不读：重算次数 = 1\n// 6) 再读 sum.value = 13 ，重算次数 = 2\n//     [watch] a: 10 -> 11\n// 7) 改 a 后：watch 回调 1 次，computed 重算次数仍为 2 （脏标记立着，等下一次读）\n",
+      "codeLang": "javascript",
+      "tips": [
+        "`computed` 的 getter 应该是纯函数：只读依赖、只返回结果，不碰任何状态。",
+        "要「依赖变了立刻做点什么」用 `watch`；要「一个值由别的值算出来」用 `computed`。",
+        "`watch` 监听对象内容要 `deep: true`，或把读取写到具体字段上，否则只比引用。"
+      ],
+      "pitfalls": [
+        "在 `computed` 里改状态，读一次改一次，缓存永远脏，容易递归到栈溢出。",
+        "用 `watch` 拼出本该 `computed` 的派生值，改三个依赖回调三次，还要手动同步 `oldValue`。",
+        "`watch` 监听数组没开 `deep`，`push` 之后没反应——因为引用确实没变。"
+      ]
+    },
+    {
+      "title": "三种「数据变了，视图不动」的错误形态",
+      "body": "这三个错误出现频率最高，而且都不报错。\n\n**① 解构 `reactive`。** 形态：`const { name } = user`，模板写 `{{ name }}`。表现：`user.name` 改了，页面永远显示旧值，改回直接访问就正常。为什么容易发生：解构在普通 JS 里是无害习惯，而且「确实拿到了值」。\n\n**② 整体重新赋值。** 形态：`user = reactive({...})` 或 `user = await api.getUser()` 覆盖一个 `reactive` 变量。表现：赋值之后所有更新失效。为什么容易发生：把 `reactive` 对象当普通变量用，习惯性「换个新对象」。\n\n**③ 在 `computed` 里做副作用。** 形态：getter 里自增、`push`、发请求。表现：读一次改一次，请求成倍，严重时递归到栈溢出。为什么容易发生：`computed` 像「会自动更新的变量」，顺手就在里面维护别的状态。\n\n共同点：都破坏了第一节那个前提——**这次读取在不在 effect 里**。",
+      "code": "<!-- 本机无 Vue 运行时，模板为规范推导，未经实跑 -->\n<script setup>\nimport { computed, reactive, ref, watch } from 'vue'\n\nlet user = reactive({ name: 'A', tags: ['x'] })\nconst { name } = user      // ✗ 一次普通读取，之后与 user 无关；要解构请用 toRefs\n\nconst count = ref(0)       // 脚本里必须 count.value，模板里自动解包\nconst doubled = computed(() => {\n  count.value++            // ✗ 在 computed 里改自己的依赖：读一次改一次\n  return count.value * 2\n})\n\nwatch(() => user.tags, () => console.log('tags 变了'))             // ✗ 浅比较：push 不改引用\nwatch(() => user.tags.length, () => console.log('tags 长度变了'))   // ✓ 把读取写具体\n\nfunction reset() {\n  user = reactive({ name: 'Z', tags: [] })     // ✗ 整体换引用：旧代理上的订阅全部作废\n}\n</script>\n\n<template>\n  <p>{{ name }}</p>        <!-- 永远显示 A：解构出来的是字符串，不是派生 -->\n  <p>{{ user.tags }}</p>   <!-- reset() 之后不再更新：渲染订阅的是旧代理 -->\n  <p>{{ count }}</p>       <!-- 模板自动解包，这里不写 .value -->\n  <p>{{ doubled }}</p>\n</template>\n",
+      "codeLang": "html",
+      "tips": [
+        "视图不动时先分两类：组件根本没重渲染（依赖没收集到），还是重渲染了但显示旧值（读的不是活数据）。",
+        "`toRefs`／`toRef` 是解构的出口，`Object.assign` 是整体替换的出口，这两个就能消掉大部分此类 bug。",
+        "在 `onUpdated` 里打一行日志，比对着 devtools 猜数据到底变没变有效得多。"
+      ],
+      "pitfalls": [
+        "把「重新赋值」当成「重置状态」，实际是把订阅全丢了；重置应该 `Object.assign(state, initial)`。",
+        "在 `computed` 里发请求：依赖一变就是一串请求，而且没有取消机制。"
+      ]
+    }
+  ]
+}

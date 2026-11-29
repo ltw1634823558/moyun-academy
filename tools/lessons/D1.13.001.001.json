@@ -1,0 +1,87 @@
+{
+  "kp_id": "D1.13.001.001",
+  "sections": [
+    {
+      "title": "== 先转类型再比，=== 不转",
+      "body": "预测 `==` 看两边类型：都是数字或数字字符串按数值比；任一边是 `bool` 或 `null` 就两边转 bool；一边数字一边字符串时，7.x 把字符串转数字，8.x 把数字转字符串比字典序。\n\n第三条是 8.0.0 的破坏性改动（手册《比较运算符》示例上方挂了 `Warning`）：`0 == \"a\"` 在 7.x 是 `true`、8.x 是 `false`，`0 == \"\"` 同样翻转；而 `\"1\" == \"01\"`、`100 == \"1e2\"` 两版都是 `true`。7.x 里「任何字符串都等于 0」，升级后代码不报错、不改类型，只改布尔值。\n\n`===` 不进入这套流程，类型不同直接 `false`（`0 === \"0\"` 为 `false`）。`switch` 走宽松规则（手册：These rules also apply to the switch statement），`switch (\"a\") { case 0: }` 在 7.x 命中 `case 0`，8.x 命中 `case \"a\"`。\n\n因此令牌、哈希、角色名、白名单这类判断一律 `===`；确实想让 `\"5\"` 与 `5` 相等时才用 `==`。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\n// 依据：PHP 8.3 手册《比较运算符》示例 + Comparison with Various Types 表\nvar_dump(0 == \"a\");     // 预期 PHP 7.x: true / PHP 8.x: false\nvar_dump(0 == \"\");      // 预期 PHP 7.x: true / PHP 8.x: false（\"\" 不是数字字符串）\nvar_dump(\"1\" == \"01\");  // true：两边都是数字字符串，按数值比\nvar_dump(\"10\" == \"1e1\");// true\nvar_dump(100 == \"1e2\"); // true\nvar_dump(0 === \"0\");    // false：类型不同，=== 不做任何转换\n\n// bool / null 参与时两边先转 bool，于是这些都相等\nvar_dump(null == false);   // true\nvar_dump(null == 0);       // true\nvar_dump(\"0\" == false);    // true（字符串 \"0\" 转 bool 为 false）\n\n// 两个\"科学计数法形状\"的字符串都是数字字符串 → 按数值比 → 0 == 0\nvar_dump(\"0e46209743190650\" == \"0e83040045199349\");   // true（7.x 与 8.x 相同）\n\n// switch 用的是同一套宽松比较，分支结果随大版本变化\nswitch (\"a\") {\n    case 0:\n        echo \"命中 0\\n\";   // 预期 PHP 7.x 输出这一行\n        break;\n    case \"a\":\n        echo \"命中 a\\n\";   // 预期 PHP 8.x 输出这一行\n        break;\n}",
+      "codeLang": "php",
+      "tips": [
+        "`in_array` / `array_search` 的第三个参数传 `true` 才是严格比较，默认是 `==`——这个默认值值得在每个项目里显式写出来。",
+        "从 7.x 升 8.x 前，先检索所有 `== 0`、`== \"\"`、`== false` 与字符串比较的位置，这些是行为翻转的高发点：升级不报错，只悄悄改判。",
+        "令牌与哈希用 `hash_equals($expected, $actual)`，密码用 `password_verify()`；它们内部做定长比较，既躲开类型转换也躲开时序侧信道。"
+      ],
+      "pitfalls": [
+        "拿 `==` 比 `password_hash()` 的结果或 API token：`\"0e...\"` 两边都按数值算成 0，任意构造值都能通过，且 7.x / 8.x 都成立。",
+        "`switch` 里混用 `case 0` 和 `case \"active\"`：7.x 会把 `\"active\"` 落到 `case 0` 分支，因为 switch 走的是 `==` 规则。",
+        "`\"admin\" == 0` 在 7.x 为 `true`，把它当白名单判断等于给任意非数字字符串发了通行证；换成 8.x 又变成「管理员也登录不了」。"
+      ]
+    },
+    {
+      "title": "类型声明是软栅栏，strict_types 只管一层",
+      "body": "参数和返回值的类型声明默认是**承诺尝试转换**：`sum(int $a, int $b): int` 收到 `\"5\"` 转成 5，收到 `1.9` 截断成 1（手册《类型声明》Example #11 输出 `int(3)`）。转换不了才拒绝：`\"abc\"` 进 int 参数抛 `TypeError`，`null` 进非空参数也抛——弱模式不给 null 开后门。\n\n`declare(strict_types=1);` 后类型不符直接 `TypeError`，唯一例外是 `int` 能进 `float`。范围才是重点（手册两处 Note）：只作用于**该文件里发起的调用**，参数严格与否看**调用方**文件；它不影响 `==`、不影响 `$x = \"5\"` 赋值、也不影响内部函数发起的调用（手册 Warning）。\n\n所以它是「边界上的类型栅栏」而非「项目级强类型」：治得了传参静默截断，治不了比较静默相等，后者只能靠 `===`。\n\n版本细节：8.1 起 float→int 丢精度（`5.9` → 5）会附带 `Deprecated: Implicit conversion from float 5.9 to int loses precision`。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\n// 依据：PHP 8.3 手册《类型声明 · 严格类型》Example #11 的规则（本文件不 declare，走弱模式）\nfunction sum(int $a, int $b): int\n{\n    return $a + $b;\n}\n\nvar_dump(sum(\"5\", \"7\"));   // 预期 int(12)：数字字符串被强制转成 int\nvar_dump(sum(1.9, 2.1));   // 预期 int(3)：1.9 → 1、2.1 → 2（8.1 起附带 Deprecated）\n\n// 转换不了的值不会被\"凑合\"，直接抛错：\n// sum(\"abc\", 1);\n//   TypeError: sum(): Argument #1 ($a) must be of type int, string given\n\n// 若把 declare(strict_types=1); 放到文件第一行，上面第一次调用变成：\n//   TypeError: sum(): Argument #1 ($a) must be of type int, string given\n// 但下面两行不受影响——strict_types 不管比较，也不管赋值：\n$n = \"5\";\nvar_dump($n == 5);    // 预期 true\nvar_dump($n === 5);   // 预期 false",
+      "codeLang": "php",
+      "tips": [
+        "`declare(strict_types=1);` 必须是文件第一条语句，前面只能有 `<?php` 和注释，否则直接 Fatal error。",
+        "要接收 null 就把参数写成 `?int` 或 `int|null`（8.0 联合类型），弱模式不会替你放行 null。",
+        "外部输入取整数用 `filter_var($v, FILTER_VALIDATE_INT)`，失败返回 `false` 可以判错；`(int)` 会把 `\"abc\"` 静默变成 0。",
+        "排查 TypeError 时先看**调用方**文件顶部的 declare，而不是函数定义处——跨文件时这两者的结论经常不一致。"
+      ],
+      "pitfalls": [
+        "以为 declare(strict_types=1) 会让 `==` 也变严格：它只作用于函数调用的实参与返回值，比较逻辑一个字都没变。",
+        "以为在一个文件 declare 了「项目就严格了」：被 include 的文件各自生效，旧文件里的 `$id = $_GET[\"id\"];` 仍然是字符串。",
+        "依赖弱模式的隐式截断做 ID 或金额转换：`\"9.99\"` 进 int 参数变成 9，日志里看不出被截过，8.1 之前连 Deprecated 都没有。"
+      ]
+    },
+    {
+      "title": "函数看不到外部变量，超全局是例外",
+      "body": "函数体是独立作用域：函数里的 `$x` 与外层 `$x` 是两个变量，读不到就是 `Warning: Undefined variable`（8.x 是 Warning，7.x 是 Notice），没有闭包式自动捕获。拿外部值只有三条路：参数传进来、`global $x;`、匿名函数 `use ($x)`（要改外部变量写 `use (&$x)`）。\n\n超全局是例外：`$GLOBALS`、`$_GET`、`$_POST`、`$_SERVER`、`$_COOKIE`、`$_SESSION`、`$_ENV` 在**任何作用域**直接可见，不用 `global`。这不是「省事」，而是把进程外输入铺到每层栈帧：深层函数能偷读 `$_GET`，依赖从签名里消失，测试也没法注入假数据。\n\n变成漏洞的路径很具体：某层一旦写 `extract($_GET)` 或 `foreach ($_GET as $k => $v) { $$k = $v; }`，等于把 PHP 5.4 移除的 `register_globals` 装回来——请求带 `?isAdmin=1` 就覆盖同名局部变量。\n\n边界：超全局只在入口层读一次，校验后放进参数往下传。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\n$counter = 0;\n\nfunction bump(): void\n{\n    // 这里本来没有 $counter，直接读会是 Warning: Undefined variable $counter\n    global $counter;   // 显式连到全局符号表的那一份\n    $counter++;\n}\n\nbump();\necho $counter, \"\\n\";    // 预期 1\n\nfunction total(): int\n{\n    // 超全局不需要 global，任何作用域都能读——这正是它危险的地方\n    $limit = (int) ($_GET[\"limit\"] ?? 10);\n    return $limit * 2;\n}\n\n// extract() 把数组键变成同名局部变量，默认 EXTR_OVERWRITE\n$isAdmin = false;\nextract($_GET);\nvar_dump($isAdmin);     // 请求带 ?isAdmin=1 时预期 string(1) \"1\"（真值，判等即通过）\n\necho total(), \"\\n\";     // 预期 20（$_GET 为空时限 10 乘 2）",
+      "codeLang": "php",
+      "tips": [
+        "要改函数外的变量，靠参数传值不行，得用引用参数 `function f(array &$a)` 或让函数返回新值；`global` 只适合遗留代码里最小改动。",
+        "闭包 `use ($x)` 是值捕获，拿到的是定义时的副本；循环里创建闭包要显式逐次绑定，否则容易一起拿到最后一轮的值。",
+        "把 `$_GET` / `$_POST` 的读取收敛到一个入口文件，业务函数只收参数，审计时只需看那一个文件。"
+      ],
+      "pitfalls": [
+        "函数里直接读 `$_POST[\"id\"]`：绕过校验层、无法单测、评审时看不出这个函数的输入是什么。",
+        "`extract($_POST)` 或 `foreach ($_GET as $k => $v) { $$k = $v; }` 把攻击者可控的键变成局部变量，覆盖 `$role`、`$isAdmin`、`$price` 这类判断依据。",
+        "以为 `global $x;` 是「把变量传进去」：它只是建立到全局那一份的引用，函数里给 `$x` 赋值会真的改掉全局值，长函数里极易造成隐式耦合。"
+      ]
+    },
+    {
+      "title": "数组键、浮点、判空的确定性规则",
+      "body": "数组键只允许 int 和 string，其余按固定规则转（手册《数组 · 语法》）：`\"8\"` → 8，`\"01\"` / `\"08\"` **保持字符串**（不是合法十进制整数），`8.7` → 8，`true` → 1，`false` → 0，`null` → `\"\"`。于是 `$a[\"1\"]` 与 `$a[1]` 是同一个元素、`$a[\"01\"]` 是另一个——表单和 JSON 的键天生是字符串，\"01\" 与 \"1\" 会分裂成两个桶。\n\n浮点不能 `==`：`0.1 + 0.2 == 0.3` 为 `false`（手册《比较运算符》专门警告过）；金额存整数分，或 `bcadd` 后比字符串。\n\n`isset($x)` 是「存在且不为 null」；`empty($x)` 手册写作 `!isset($x) || $x == false` 的简写，所以 `empty(\"0\")`、`empty(0)`、`empty([])`、`empty(\"\")` 全为 true，`empty(\"0.0\")` 为 false；`$x == null` 把 `0`、`\"\"`、`false`、`[]` 一起判成 null。\n\n问「有没有值」用 `isset` / `=== null`，问「算不算空」才用 `empty` 并把 `\"0\"` 排除，问「键存在吗」用 `array_key_exists`——它对 `[\"x\" => null]` 返回 true 而 `isset` 返回 false。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\n// 依据：PHP 8.3 手册《数组 · 语法》键的强制转换 + 《empty()》《isset()》\n$row = [\n    \"8\"  => \"a\",\n    \"08\" => \"b\",   // 不是合法十进制整数，保持字符串键\n    8.7  => \"c\",   // 截断为 8，覆盖上面的 \"a\"\n    true => \"d\",   // 1\n    null => \"e\",   // \"\"\n];\nvar_dump(array_keys($row));   // 预期 [8, \"08\", 1, \"\"]，没有 8.7，也没有 \"8\"\n\n$price = 0.1 + 0.2;\nvar_dump($price == 0.3);            // 预期 false\nvar_dump(abs($price - 0.3) < 1e-9); // 预期 true\n\n$samples = [\"null\" => null, \"0\" => 0, '\"0\"' => \"0\", '\"\"' => \"\", '\"0.0\"' => \"0.0\", \"[]\" => []];\nforeach ($samples as $label => $v) {\n    printf(\"%-7s empty=%d  ==null=%d\\n\", $label, (int) empty($v), (int) ($v == null));\n}\n// 预期（按手册定义推导）：\n//   null    empty=1  ==null=1\n//   0       empty=1  ==null=1\n//   \"0\"     empty=1  ==null=0\n//   \"\"      empty=1  ==null=1\n//   \"0.0\"   empty=0  ==null=0\n//   []      empty=1  ==null=1",
+      "codeLang": "php",
+      "tips": [
+        "按数字查表前先规范化键（`(int) $id` 或统一 `strval`），别让 `1` 和 `\"1\"` 混在同一个数组里。",
+        "`empty(\"0\") === true` 是历史包袱：凡是「0 是合法值」的字段（数量、折扣、单选答案）都不要用 `empty` 判空。",
+        "浮点判等写成 `abs($a - $b) < $epsilon`，epsilon 按业务精度取（金额到分就是 0.005）；更稳的是根本不用 float 存金额。",
+        "需要「键存在但值可能是 null」用 `array_key_exists($k, $a)`；只需要「有非 null 值」用 `isset($a[$k])`。"
+      ],
+      "pitfalls": [
+        "`empty($qty)` 把合法输入 `\"0\"` 当成没填，默认值直接覆盖掉用户填的 0（数量 0、折扣 0、答案 \"0\"）。",
+        "用 `isset($row[\"x\"])` 判断接口字段是否存在，把显式返回的 `null` 误判成字段缺失，于是走了「补默认值」分支。",
+        "用 `==` 比较浮点累加结果（对账、分摊、税费），差 1e-15 就整条校验失败，而日志里两个数打印出来一模一样。"
+      ]
+    },
+    {
+      "title": "三个真会炸的写法",
+      "body": "**白名单用 `in_array` 忘了 strict**。形态：`if (!in_array($role, [\"admin\", \"editor\"]))`。表现：`$role` 为 `0` 或 `\"\"` 时，7.x 的 `0 == \"admin\"` 为 true 直接放行，同一行到 8.x 变 false、升级后变成「功能忽然坏了」。容易发生：第三个参数默认 `false`，代码读起来完全正确。\n\n**用 `==` 比令牌或哈希**。形态：`if ($token == $row[\"token\"])`。表现：两边都是 `0e` 开头、其余全数字时都是数字字符串，`==` 按数值比得 `0 == 0` → true，构造值即可通过（魔法哈希）；8.x 的 saner comparison 没碰它。测试环境几乎复现不出，而 `password_verify()` 内部用 `hash_equals()` 正是为同时避开它和时序侧信道。\n\n**浮点金额判等**。形态：`if ($total == 99.99)`。表现：校验偶尔失败，换个加法顺序就好，线上是「对账差一分」。容易发生：`var_dump` 打出来两个值看着一样，默认精度藏掉了尾差。\n\n三个 bug 的共同点：都发生在看起来在做判断的那一行，不抛异常也不打日志；排查手段不是读栈，而是把 `==`、`in_array`、`empty` 当敏感词全库检索。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\n// ① in_array 默认宽松比较\nvar_dump(in_array(0, [\"admin\", \"editor\"]));       // 预期 PHP 7.x: true / 8.x: false\nvar_dump(in_array(0, [\"admin\", \"editor\"], true)); // false：strict 永远安全\n\n// ② 用 == 比令牌：两个\"科学计数法\"字符串按数值比，都等于 0\n$incoming = \"0e9999999\";\n$stored   = \"0e1234567\";\nvar_dump($incoming == $stored);              // true（7.x 与 8.x 相同）\nvar_dump(hash_equals($stored, $incoming));   // false：该用这个\n\n// ③ 浮点金额判等\nvar_dump(0.1 + 0.2 == 0.3);      // false\n$cents = 1999 + 10 + 20 + 7970;  // 金额换成\"分\"用整数累加\nvar_dump($cents === 9999);       // true",
+      "codeLang": "php",
+      "tips": [
+        "把 `in_array` / `array_search` 的第三个参数统一写成 `true`，确实需要宽松比较时再显式去掉——这个默认值应该反过来。",
+        "金额、库存、积分一律用整数最小单位（分、个）参与计算与比较，浮点只出现在展示层。",
+        "只把 `==` 改成 `===` 不一定够：两边类型本来就不同时（`\"5\"` 与 `5`），`===` 会把「偶尔相等」变成「永远不等」，正确做法是先在边界统一类型。"
+      ],
+      "pitfalls": [
+        "用 `strpos()` 的返回值做布尔判断：命中位置 0 是假值，`if (strpos($s, \"a\"))` 会漏掉开头命中的情况，必须写 `!== false`。",
+        "把 `(int) $id` 当成校验：`\"12abc\"` 会被转成 12，看上去像合法 ID，实际是脏数据被静默接受。",
+        "用 `==` 比两个数据库读出的 DECIMAL 字符串：两边都是数字字符串，`\"1.10\" == \"1.1\"` 为 true，精度与前缀零被抹平，于是「金额不同」被判成相同。"
+      ]
+    }
+  ]
+}

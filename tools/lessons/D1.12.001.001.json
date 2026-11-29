@@ -1,0 +1,87 @@
+{
+  "kp_id": "D1.12.001.001",
+  "sections": [
+    {
+      "title": "组件是带自己状态的渲染单元，单向数据流是它的边界",
+      "body": "把界面切成组件，拿到的不是文件拆分，而是**状态归属的边界**：每个组件持有自己的状态，父组件只能把数据用 `props` 递下去，子组件只能把发生了什么用事件抛上来，外部想换它的内容则通过 `slot` 塞进去。\n\n没有这条约束会怎样：父组件的数据被子组件就地改写，同一个值在三处被写，出问题只能通读全仓找写入点。上面的代码把机制摊开看：props 是 mount 时用 `Object.freeze` 冻住的副本，`c1.props.start = 99` 在严格模式下直接抛 `TypeError`，`label` 仍是 `count-1`；两个实例的 `state` 不是同一个对象；父组件的 `parentTotal` 是 4，因为它自己收到三次 `change` 通知后加的，不是子组件替它改的。\n\n所以单向数据流不是礼节，它把谁能改这个值从注释里的约定变成会抛错的事实：写入点少一半，其余都在事件回调里，排查只看父组件。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// 一个组件 = 自己的状态 + 父级给的只读 props + 向上抛的事件，这三件事都能手写出来。\n'use strict';\n\nfunction defineComponent(setup) {\n  function mount(rawProps) {\n    const self = {\n      props: Object.freeze({ ...rawProps }),   // 单向数据流：父给的那份只读\n      state: { clicks: 0 },                    // 状态归自己，父组件看不见\n      listeners: new Map(),                    // 事件订阅表，相当于 emits 的登记处\n    };\n    const emit = (name, payload) => {\n      (self.listeners.get(name) || []).forEach((fn) => fn(payload));\n    };\n    Object.assign(self, setup({ props: self.props, emit }));\n    return self;\n  }\n  return { mount };\n}\n\nconst Counter = defineComponent(({ props, emit }) => ({\n  label() { return props.prefix + props.start; },\n  click() {\n    this.state.clicks += 1;\n    emit('change', this.state.clicks);         // 只通知父级，绝不回头改 props\n  },\n}));\n\nconst c1 = Counter.mount({ prefix: 'count-', start: 1 });\nconst c2 = Counter.mount({ prefix: 'count-', start: 2 });\n\nlet parentTotal = 0;                           // 父组件自己的数据\nfor (const c of [c1, c2]) {\n  c.listeners.set('change', [(n) => { parentTotal += n; }]);\n}\n\nc1.click();\nc2.click();\nc2.click();\n\ntry {\n  c1.props.start = 99;                         // 子组件想改 props\n} catch (e) {\n  console.log('mutate prop rejected:', e.constructor.name);\n}\n\nconsole.log('label after mutate =', c1.label());\nconsole.log('clicks c1 =', c1.state.clicks, '| c2 =', c2.state.clicks);\nconsole.log('parentTotal =', parentTotal);\nconsole.log('state shared between instances?', c1.state === c2.state);\n//\n// 运行结果（node 实跑）：\n//   mutate prop rejected: TypeError\n//   label after mutate = count-1\n//   clicks c1 = 1 | c2 = 2\n//   parentTotal = 4\n//   state shared between instances? false\n",
+      "codeLang": "javascript",
+      "tips": [
+        "先问这个状态归谁再决定放哪：只影响自己的放组件的 `ref`；两个兄弟都要读的提到最近公共父级；被三个不相关页面读的才进 store。",
+        "子组件想顺手改一下 props 时，把它当接口变更处理：先加一个 `emit`，赋值那一行写进父组件——写入点集中后，排查只需看父组件。",
+        "`slot` 是位置归子、内容归父：子组件决定放哪，父组件决定放什么，两边都不必知道对方的实现细节。"
+      ],
+      "pitfalls": [
+        "把父组件的响应式对象整个 `v-bind` 下去，子组件写 `props.state.xxx = ...`：这是深层修改，全都不告警，父数据真的被改了。",
+        "以为 `props` 是深拷贝：它是只读的**浅层**代理，冻结的只是顶层 key，嵌套对象原样可写。",
+        "用 `v-model` 绑 props 却不在父组件接 `update:modelValue`：子组件的修改发出去没人收，表现就是 v-model 不生效。"
+      ]
+    },
+    {
+      "title": "props 声明是一张 dev 期契约：type 不转换，default 必须工厂",
+      "body": "声明 `type`、`required`、`default` 写下的是一张**开发期契约**，不是运行期类型系统：`type: Number` 不会把字符串 `3` 转成数字，只让 Vue 在开发构建里打一条告警；生产构建里这些校验分支连同告警文案一起被摇掉（靠 `process.env.NODE_ENV` 判断）。后果是线上永不报错，它安静地拿错值渲染，等某个页面少了一段数据才被发现。\n\n`default` 有个不能省的细节：**对象和数组必须写成工厂函数**。`default: []` 里那个数组在模块加载时就造好了，所有没传这个 prop 的实例共用它——上面代码里 `b.rows.push` 之后 `a.rows.length` 是 1，而写成 `default: () => []` 的 `tags` 始终是 0。这个 bug 很阴：两个页面的表格莫名多一行，没人往默认值上想。\n\n还有两处怪癖：`type: Boolean` 的 prop 只要出现（`<Comp disabled />`）就按 `true` 处理，缺省才是 `false`；模板里把 `kebab-case` 写成全大写，prop 就静默退回缺省值。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// props 校验的三件事：类型、必填、默认值；外加一条“只在开发构建里告警”。\n'use strict';\n\nfunction matches(v, T) {\n  if (T === String) return typeof v === 'string';\n  if (T === Number) return typeof v === 'number';\n  if (T === Boolean) return typeof v === 'boolean';\n  return v instanceof T;\n}\n\nfunction checkProps(raw, spec, dev) {\n  const props = {};\n  const warnings = [];\n  for (const key of Object.keys(spec)) {\n    const rule = spec[key];\n    const has = Object.prototype.hasOwnProperty.call(raw, key);\n    if (!has && rule.required) {\n      if (dev) warnings.push('missing required prop: ' + key);\n      continue;\n    }\n    if (!has) {\n      props[key] = typeof rule.default === 'function' ? rule.default() : rule.default;\n      continue;\n    }\n    const types = Array.isArray(rule.type) ? rule.type : [rule.type];\n    if (dev && types.length && !types.some((T) => matches(raw[key], T))) {\n      warnings.push('type mismatch on ' + key + ': expected ' + types.map((T) => T.name).join(' | '));\n      continue;\n    }\n    props[key] = raw[key];\n  }\n  return { props, warnings };\n}\n\nconst spec = {\n  title: { type: String, required: true },\n  rows:  { type: Array, default: [] },          // 错：字面量，被所有实例共用\n  tags:  { type: Array, default: () => [] },    // 对：工厂函数，每次现造一个\n};\n\nconst bad = { title: 1, rows: 'nope' };\nconsole.log('dev  :', checkProps(bad, spec, true).warnings.join(' / '));\nconsole.log('prod :', checkProps(bad, spec, false).warnings.length, 'warnings');\n\nconst a = checkProps({ title: 'A' }, spec, true).props;\nconst b = checkProps({ title: 'B' }, spec, true).props;\nb.rows.push('x');\nb.tags.push('y');\nconsole.log('after b.rows.push / b.tags.push -> a.rows.length =', a.rows.length);\nconsole.log('after b.rows.push / b.tags.push -> a.tags.length =', a.tags.length);\n//\n// 运行结果（node 实跑）：\n//   dev  : type mismatch on title: expected String / type mismatch on rows: expected Array\n//   prod : 0 warnings\n//   after b.rows.push / b.tags.push -> a.rows.length = 1\n//   after b.rows.push / b.tags.push -> a.tags.length = 0\n",
+      "codeLang": "javascript",
+      "tips": [
+        "`default` 只在 prop **缺省**时生效：父组件显式传 `undefined` 算缺省，传 `null` 算有值，`null` 会撞上 `type: Array` 的校验。",
+        "类型只写真会告警的那个：`type: [String, Number]` 支持多候选；拿不准就写 `null` 关掉校验，别写 `Object` 骗自己。",
+        "把校验当文档用：`required: true` 比在子组件里写 `if (!props.x) return null` 更早暴露问题（dev 期就报，而不是界面上缺一块）。",
+        "开发时盯 `[Vue warn]` 前缀：生产构建里它整个不存在，所以线上没有警告不等于 props 传对了。"
+      ],
+      "pitfalls": [
+        "`default: () => {}` 少写一对括号：函数体成了空块，返回 `undefined`，比共享对象更难查——不报错，只是值不对。",
+        "给 `type: Number` 的 prop 传字符串 `12`（来自 URL 查询参数）：dev 只告警不转换，后面 `props.count + 1` 得到 `121`。",
+        "在同一个 prop 上写 `required: true` 又写 `default`：两者互斥，缺省时先判必填直接告警，`default` 根本轮不到。"
+      ]
+    },
+    {
+      "title": "SFC 与运行时模板：编译期做掉的事，运行时就得补回来",
+      "body": "`.vue` 文件浏览器并不认识：`@vitejs/plugin-vue` 或 `vue-loader` 在构建期把 `<template>` 编译成 `render` 函数，把 `<script setup>` 的顶层代码编成 `setup()` 的函数体与返回值。运行时装的是编译结果，**包里没有模板编译器**。\n\n另一条路是把模板写成 `createApp` 选项里的 `template` 字符串：它要求完整版（带编译器）的构建（`vue/dist/vue.esm-bundler.js`），因为那行字符串要等浏览器拿到才编译；用默认的 runtime-only 入口只会得到一条 runtime compilation is not supported 的告警加一片空白。代价是几十 KB 编译器和模板错误只能到控制台里发现——SFC 里写错指令名，构建阶段就停下。\n\n`script setup` 是**编译期语法糖**：`defineProps`、`defineEmits` 是宏，不需要 import，也不能挪进普通函数或 `if` 里——它们靠出现在 `<script setup>` 顶层这个位置被编译器识别。选型上：项目一律 SFC；只有不接构建工具、给静态页面做渐进增强时才用运行时模板。",
+      "code": "<!-- 本机无 Vue 运行时，模板为规范推导，未经实跑 -->\n<!-- 一个 .vue 文件里三段各管一件事：template 编成 render、script setup 编成 setup() 的返回、style 补作用域属性 -->\n<script setup>\nimport { ref, computed } from 'vue'\n\nconst props = defineProps({\n  step: { type: Number, default: 1 },\n})\nconst emit = defineEmits(['change'])          // 声明过的 change 只走 emit，不再透传\n\nconst count = ref(0)\nconst doubled = computed(() => count.value * props.step)\n\nfunction bump() {\n  count.value += 1\n  emit('change', count.value)\n}\n</script>\n\n<template>\n  <button class=\"counter\" @click=\"bump\">{{ count }} / {{ doubled }}</button>\n</template>\n\n<style scoped>\n.counter { padding: 4px 8px; }\n</style>\n\n<!-- 编译产物的大致形状（示意，非精确产物）：\n     export default {\n       props: { step: { type: Number, default: 1 } },\n       emits: ['change'],\n       setup(__props, { emit }) {\n         const count = ref(0)\n         ...                                  // script setup 的顶层代码原样搬进来\n         return { count, doubled, bump }      // 顶层绑定 = 这份返回，模板只看得见它们\n       },\n     }\n     模板被编成 render 函数：h('button', { class: 'counter', onClick: bump }, ...) -->\n\n<!-- 另一条路：运行时模板字符串。字符串要等浏览器拿到才编译，\n     所以必须用带编译器的构建（vue/dist/vue.esm-bundler.js）：\n       createApp({ data: () => ({ count: 0 }),\n                   template: '<button @click=\"count++\">{{ count }}</button>' }).mount('#app')\n     用默认的 runtime-only 入口只会得到一条 runtime compilation is not supported 的告警，页面一片空白。 -->\n",
+      "codeLang": "html",
+      "tips": [
+        "构建入口要分清：`vue` 默认是 runtime-only；确实要 `template` 字符串就改成 `vue/dist/vue.esm-bundler.js`，并且只给那一个文件做别名，别全局替换。",
+        "`<script setup>` 只把**顶层**绑定暴露给模板：写进 `if` 块里的变量，模板里拿不到。",
+        "模板里能用双花括号写简单表达式，但别三目套三目：编译器不拦，出错时只在渲染阶段抛栈。"
+      ],
+      "pitfalls": [
+        "在 runtime-only 构建里写 `template`：控制台一条告警、页面空白；生产构建压缩后连文案都可能看不到，只剩白屏。",
+        "把 `defineProps` 从 `vue` import 进来：它是编译器宏，import 拿到的是 `undefined`，运行时一调用就崩。",
+        "以为 `<style scoped>` 是 CSS 隔离：它靠属性选择器实现，子组件根节点仍会被父组件样式命中（`:deep()` 才是有意穿透）。"
+      ]
+    },
+    {
+      "title": "三条通信主线，以及 emits 声明真正拦住了什么",
+      "body": "三条主线按数据归谁、跨几层来分：**父子一层**用 props 下行 + emit 上行；**跨层级**用 `provide/inject`，中间层不必为透传写一串 props；**三个互不相干的分支都要读写同一份数据**时才上全局状态（Pinia，见 D1.12.006.001）。判据不是哪种更高级：provide/inject 只解决取值，不解决谁改的可追踪性，替代不了带 action 的 store。\n\n`emits` 声明不只是文档，它决定事件**归谁**。Vue 把没被 props 接收的属性塞进 `$attrs` 再透传到根元素，事件监听器也算属性。子组件 `$emit('click')` 而 `emits` 里没写 `click` 时，父组件的 `@click` 会**同时**作为 onClick 监听挂到根 `<button>` 上：内部 emit 一次，原生冒泡再一次，处理函数跑两遍——请求发两次、弹窗关两遍，看着像事件系统有 bug。写上 `emits: ['click']`，这条事件被认作组件自己的，不再进 `$attrs`。\n\n边界：`inheritAttrs: false` 只关属性的自动透传，不改变事件的身份——想彻底分开还是得声明 `emits`。",
+      "code": "<!-- 本机无 Vue 运行时，模板为规范推导，未经实跑 -->\n<!-- 1) 反例：组件 emit 了 click，却没有在 emits 里声明 -->\n<script>\nexport default {\n  // 少了 emits: ['click']\n  methods: {\n    onClick() { this.$emit('click') },\n  },\n}\n</script>\n<template>\n  <button @click=\"onClick\"><slot /></button>\n</template>\n\n<!-- 父组件写 <FancyButton @click=\"save\" /> 时，click 同时是两样东西：\n     ① 组件自己的事件（内部 $emit 抛出来的）\n     ② 落进 $attrs 的一条监听，被透传到根 <button> 上（原生点击也走它）\n     于是 save() 跑两次：内部 emit 一次，原生冒泡再一次。请求发两遍、弹窗关两遍，\n     看着像事件系统有 bug，其实是没声明 emits。 -->\n\n<!-- 2) 正例：声明 emits，组件事件与原生事件彻底分开 -->\n<script>\nexport default {\n  emits: ['save', 'cancel'],\n  methods: {\n    submit() { this.$emit('save', { at: Date.now() }) },\n  },\n}\n</script>\n\n<!-- 3) 跨层级：provide / inject，中间层不必写一串透传 props -->\n<script>\n// FormRoot.vue —— 任何后代都能取到\nexport default {\n  provide() {\n    return { formApi: { validate: () => true } }   // 想跟着数据变：用 computed/ref 包一层\n  },\n}\n// FormField.vue —— 消费方；没人 provide 时拿到默认值\nexport default {\n  inject: { formApi: { default: null } },\n}\n</script>\n",
+      "codeLang": "html",
+      "tips": [
+        "事件名用过去式或 `update:xxx`：`save`、`update:page` 一眼看出是通知；与原生同名的 `click`、`change`、`input` 要格外小心。",
+        "`provide` 想跟着数据变，就 provide 一个 `ref`/`computed`（或 `readonly(...)`），别 provide 普通对象——它不参与响应式。",
+        "跨层级传的是动作而非数据时，provide 一个对象包住方法，消费方 inject 到的引用是稳定的，不会每次渲染换人。",
+        "祖孙通信超过三层还压不下去，通常说明这份状态该进 store（D1.12.006.001），而不是继续往下钻 props。"
+      ],
+      "pitfalls": [
+        "组件内部 `$emit('click')` 却没声明 `emits: ['click']`：父组件的 `@click` 被当原生监听透传到根元素，一次点击跑两遍回调。",
+        "`provide` 一个普通对象再在消费方改它：改了不触发重渲染，因为 provide 出去的值本身没被响应式包裹。",
+        "把 `inject` 当成一定拿得到：没有 provider 就是 `undefined`，模板里一取属性就报错；给个默认值或显式判空。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错：新引用、就地改 props、字面量默认值",
+      "body": "**一、内联对象字面量当 props。** 模板里写 `:option=\"{ type: 'bar' }\"`，父组件**每次渲染**都重新造这个对象：值没变，引用变了。子组件里 `watch(() => props.option)` 以及任何引用相等就跳过的优化全部失效，回调按渲染次数涨。代码里 `literal === : false` 而 `shallowEqual: true` 就是这个差；把字面量提到 `setup` 里的常量或 `computed`，引用才稳定。\n\n**二、子组件就地改 props。** 顶层赋值在 dev 下告警并被丢弃，父组件那份不变——表现是改了没反应；而对象 prop 的深层字段（`props.form.dirty = true`）根本不告警，因为引用没变，改的就是父组件那份数据本身，于是谁动了我的表单又变回黑洞。要改就 emit 出去让父组件改，或者先浅拷贝成本地状态。\n\n**三、`default: []` 或 `default: {}` 写字面量。** 上面验过：一个实例 push，另一个也看得见——共享的就是模块加载时造出来的那个对象。修法只有一个：包成 `() => []`。\n\n三个错都不崩，都要等到多实例、多页面、长时间跑才露头——本地单实例手测全绿。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// 三种真实错误的最小复现：引用每次都新、props 被就地改、default 写成字面量。\n'use strict';\n\n// 1) 上游把内联对象字面量当 props 传下来：内容一样，引用每次都不同\nfunction sameRef(x, y) { return x === y; }\nfunction shallowEqual(x, y) {\n  const kx = Object.keys(x), ky = Object.keys(y);\n  return kx.length === ky.length && kx.every((k) => x[k] === y[k]);\n}\nconst buildStyle = () => ({ size: 'large', color: 'red' });\nconst s1 = buildStyle(), s2 = buildStyle();\nconsole.log('literal === :', sameRef(s1, s2), '| shallowEqual:', shallowEqual(s1, s2));\n\n// 2) 子组件就地改 props：父组件那份没跟着变，界面看着像点了没反应\nconst parentState = { page: 1 };\nconst propsView = { ...parentState };          // 只读 props 代理的替身\npropsView.page = 2;\nconsole.log('parent.page =', parentState.page, '| propsView.page =', propsView.page);\n\n// 2b) 反过来：改对象 prop 的深层字段，引用没变，谁都不知道父数据被人动过\nconst form = { dirty: false };\nconst formProp = form;                         // 对象 prop 传的是同一个引用\nformProp.dirty = true;\nconsole.log('parent.form.dirty =', form.dirty, '| same ref:', formProp === form);\n\n// 3) default 写成对象字面量：所有实例拿到同一个对象\nconst literalDefault = { default: { page: 1 } };\nconst factoryDefault = { default: () => ({ page: 1 }) };\nconst materialize = (spec) => (typeof spec.default === 'function' ? spec.default() : spec.default);\nmaterialize(literalDefault).page = 99;\nconsole.log('literal default polluted:', materialize(literalDefault).page === 99,\n            '| factory default polluted:', materialize(factoryDefault).page === 99);\n//\n// 运行结果（node 实跑）：\n//   literal === : false | shallowEqual: true\n//   parent.page = 1 | propsView.page = 2\n//   parent.form.dirty = true | same ref: true\n//   literal default polluted: true | factory default polluted: false\n",
+      "codeLang": "javascript",
+      "tips": [
+        "父组件传对象给子组件时优先传 id 或 `ref` 本身，让子组件自己取；确实要传对象，就把它做成 `computed` 或模块级常量。",
+        "子组件需要本地可改的副本时明确写 `const local = ref({ ...props.form })`，并注释本地草稿、提交时 emit 出去，别就地改 props。",
+        "`default` 只要不是原始值就写工厂，这条能交给 lint：`vue/require-valid-default-prop` 会直接报出来。"
+      ],
+      "pitfalls": [
+        "用 `JSON.parse(JSON.stringify(props.obj))` 深拷贝来绕开 props 只读：函数、`Date`、`undefined` 全丢，还每次渲染都拷一遍。",
+        "以为 `watch` 加 `deep: true` 能救内联字面量：引用变化本身就触发回调，deep 只让你更频繁地收到通知，救不了无意义的重算。",
+        "把 `default` 写成 `() => ({ list: [] })` 之后又在子组件里 push，数组确实独立了，但改的仍是 props，父数据照样被改。"
+      ]
+    }
+  ]
+}

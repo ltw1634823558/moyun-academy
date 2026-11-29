@@ -1,0 +1,85 @@
+{
+  "kp_id": "D1.8.002.001",
+  "sections": [
+    {
+      "title": "无缓冲是同步握手，有缓冲是队列",
+      "body": "**无缓冲 channel（`make(chan int)`）没有存储空间**，只负责一次「交接」：发送方递出值的那一刻，必须已经有接收方等在 `<-ch` 上，两边才同时解除阻塞。它本质上是一次同步会合，只不过发生在两个 goroutine 之间。\n\n**有缓冲 channel（`make(chan int, 3)`）多了一个环形队列**：发送方只在**队列满**时阻塞，接收方只在**队列空**时阻塞。\n\n差别不在「容量」这个数字，而在**两个 goroutine 允许各自跑多快**：无缓冲时两边锁步，整体速度由慢的一方决定；有缓冲 N 时，快的一方可以先跑出 N 步，把抖动吸收掉；N 用尽后照样阻塞，所以缓冲**不提高并发上限，只吸收突发**。\n\n这也解释了常见误判：把 buffer 设成队列长度不会让程序变快。消费端平均速度低于生产端时，任何有限缓冲最终都会填满，等待只是从第一次发送推迟到第 N+1 次发送。缓冲换来的是解耦与抖动容忍，不是吞吐。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport \"fmt\"\n\nfunc main() {\n    // 1) 无缓冲：每次发送都必须等到有人接手\n    unbuf := make(chan int)\n    go func() {\n        for i := 1; i <= 3; i++ {\n            unbuf <- i // 阻塞，直到 main 执行 <-unbuf\n        }\n        close(unbuf)\n    }()\n    for v := range unbuf {\n        fmt.Println(\"无缓冲收到\", v)\n    }\n\n    // 2) 有缓冲：容量 3，前 3 次发送立即返回\n    buf := make(chan int, 3)\n    buf <- 1\n    buf <- 2\n    buf <- 3\n    fmt.Println(\"len =\", len(buf), \"cap =\", cap(buf)) // len 是已排队数量\n\n    // 3) 缓冲已满时普通发送 buf <- 4 会永久阻塞，用 select+default 探测\n    select {\n    case buf <- 4:\n        fmt.Println(\"发送成功，缓冲还有空位\")\n    default:\n        fmt.Println(\"缓冲已满，普通发送会在这里阻塞\")\n    }\n\n    // 4) 取走一个值腾出空位，同一份判断就走发送分支了\n    fmt.Println(\"取走\", <-buf)\n    select {\n    case buf <- 4:\n        fmt.Println(\"腾出空位后发送成功\")\n    default:\n        fmt.Println(\"仍然满\")\n    }\n}\n\n// 预期输出（依据 Go 语言规范：无缓冲发送需接收方就绪、len/cap 语义）\n//   无缓冲收到 1\n//   无缓冲收到 2\n//   无缓冲收到 3\n//   len = 3 cap = 3\n//   缓冲已满，普通发送会在这里阻塞\n//   取走 1\n//   腾出空位后发送成功",
+      "codeLang": "go",
+      "tips": [
+        "看到 `make(chan int)` 先问一句：这个发送方能接受被接收方拖慢吗？不能就加缓冲。",
+        "`cap(ch)` 是缓冲容量，`len(ch)` 是当前排队数量；无缓冲 channel 的 `cap` 恒为 0。",
+        "探测缓冲是否已满用 `select` 加 `default`，比 `len(ch) == cap(ch)` 可靠（后者有并发竞态窗口）。"
+      ],
+      "pitfalls": [
+        "把有缓冲当成异步：缓冲满时 `ch <- v` 照样阻塞，消费端变慢会把生产端一起拖住。",
+        "只在同一个 goroutine 里对无缓冲 channel 先发后收（中间没有别的 goroutine 接手），第一次发送就永久阻塞，运行时报 `fatal error: all goroutines are asleep - deadlock!`。",
+        "以为加大缓冲能提升吞吐：消费端更慢时，任何有限缓冲最终都会被填满。"
+      ]
+    },
+    {
+      "title": "close 是一个广播信号，不是释放资源",
+      "body": "`close` 不是「释放资源」，而是**一次广播**：告诉所有接收方「不会再有值了」。四条硬规则由运行时保证，没有例外：\n\n- **只能由发送方关闭**——编译器不检查，但这正是后面三条存在的理由；\n- **向已关闭的 channel 发送 → 立即 panic**（`send on closed channel`）；\n- **从已关闭的 channel 接收 → 立刻返回零值，`ok` 为 `false`**，永不阻塞；\n- **重复 close → panic**（`close of closed channel`），`close(nil)` 同样 panic（`close of nil channel`）。\n\n因果链由此闭合：接收方若在「我用完了」时 close，而发送方还有一次发送在路上，这次 `ch <- v` 立刻 panic，且 panic 打在**发送方那个 goroutine** 上——它根本不知道谁关了 channel。所以关闭的责任只能落在唯一知道「数据发没发完」的一方。多个 goroutine 同时发送时，close 交给等它们全部结束的协调者，典型位置是 `sync.WaitGroup.Wait()` 之后那一行。\n\n接收方判断结束只有两种写法：`v, ok := <-ch`（`ok == false` 时 `v` 是零值，不是上一次的值），或 `for v := range ch`。**close 不清空缓冲**：已关闭的有缓冲 channel 会先发完剩余值，再返回零值。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport \"fmt\"\n\nfunc try(name string, f func()) {\n    defer func() {\n        if r := recover(); r != nil {\n            fmt.Printf(\"%s -> panic: %v\\n\", name, r)\n        }\n    }()\n    f()\n}\n\nfunc main() {\n    ch := make(chan int, 2)\n    ch <- 10\n    ch <- 20\n    close(ch) // 发送方负责关闭\n\n    // 已关闭但有缓冲：先把剩下两个值发完，再退出循环\n    for v := range ch {\n        fmt.Println(\"range 取到\", v)\n    }\n\n    v, ok := <-ch // 已关闭且已空：立刻返回零值，不阻塞\n    fmt.Printf(\"close 后再收：v=%d ok=%v\\n\", v, ok)\n\n    try(\"向已关闭 channel 发送\", func() { ch <- 30 })\n    try(\"重复 close\", func() { close(ch) })\n\n    var nilCh chan int\n    try(\"close(nil)\", func() { close(nilCh) })\n}\n\n// 预期输出（依据 Go 语言规范与 runtime 的 panic 触发点）\n//   range 取到 10\n//   range 取到 20\n//   close 后再收：v=0 ok=false\n//   向已关闭 channel 发送 -> panic: send on closed channel\n//   重复 close -> panic: close of closed channel\n//   close(nil) -> panic: close of nil channel\n// 注：panic 文案由 runtime 给出，具体措辞随 Go 版本略有差异",
+      "codeLang": "go",
+      "tips": [
+        "close 前先确认「还有别人可能往这个 channel 发吗」，有就等 `WaitGroup` 之后统一关。",
+        "接收方判断结束用 `for v := range ch` 或 `v, ok := <-ch`，`ok == false` 时别把 `v` 当真实数据用。",
+        "只做信号不传数据时用 `chan struct{}`，一次 close 就能广播给所有接收方。"
+      ],
+      "pitfalls": [
+        "在接收方 close：发送方下一次 `ch <- v` 立刻 panic，而 panic 落在完全无辜的发送 goroutine 上，堆栈指向的位置看起来毫不相关。",
+        "多个 goroutine 各自 `defer close(ch)` 收尾：第二个 close 触发 `close of closed channel` panic。",
+        "以为 close 会丢弃缓冲：已关闭的有缓冲 channel 会先发完剩余值，再返回零值。"
+      ]
+    },
+    {
+      "title": "nil channel：不是「空」，是「永远不就绪」",
+      "body": "`var ch chan int` 声明的是 **nil** channel，和 `make(chan int)` 出来的完全不同：后者已初始化、缓冲为 0；前者什么都不指向。\n\n**nil channel 上的发送和接收永远阻塞**——不报错、不返回零值、不 panic（唯一例外是 `close(nil)` 会 panic）。规范写得很直白：向 nil channel 发送、从 nil channel 接收都会永久阻塞。\n\n反直觉之处：直觉上「没有数据可读」应立刻返回零值，Go 却选择**阻塞**。理由是为了让 `select` 能做开关——给某个 case 一个 nil channel，这个分支永远不就绪，等于把它从 select 里摘掉。要临时关掉分支就置回 nil，要重新启用就赋一个真实 channel。\n\n代价是这类 bug 极难发现：不 panic、不报错、日志也没有，只是**卡住**。所有 goroutine 都阻塞时，运行时会打印 `fatal error: all goroutines are asleep - deadlock!` 退出；但只要还有一个 goroutine 在跑（比如 HTTP server 在监听），死锁检测就永远不触发，表现为「某个请求永不返回」。这就是它比 panic 更难查的原因——错误现场不在崩溃点，而在毫无输出的 goroutine 里。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n    \"fmt\"\n    \"time\"\n)\n\nfunc main() {\n    var notify chan string // nil：select 里这个 case 永远不就绪\n\n    select {\n    case msg := <-notify: // 永远走不到这里\n        fmt.Println(\"不会打印：\", msg)\n    case <-time.After(100 * time.Millisecond):\n        fmt.Println(\"100ms 内 nil 分支从未就绪，超时分支胜出\")\n    }\n\n    // 赋一个真实 channel，同一份 select 结构立刻能用\n    notify = make(chan string, 1)\n    notify <- \"数据到了\"\n    select {\n    case msg := <-notify:\n        fmt.Println(\"现在收到\", msg)\n    case <-time.After(100 * time.Millisecond):\n        fmt.Println(\"不会走到这里\")\n    }\n\n    // 单独写 <-notify 而不在 select 里，nil 时就是永久阻塞；\n    // 若此时没有别的 goroutine 可运行，运行时会报死锁并退出。\n}\n\n// 预期输出（依据 Go 语言规范：nil channel 的收发永久阻塞）\n//   100ms 内 nil 分支从未就绪，超时分支胜出\n//   现在收到 数据到了",
+      "codeLang": "go",
+      "tips": [
+        "把 nil channel 当「这个分支暂时关闭」的开关，比写一堆 if 判断分支更省事。",
+        "跨 goroutine 切换这个开关时，用 channel 传 channel 或加锁；直接赋值会产生数据竞争。",
+        "排查「卡住不返回」时，先检查某个 channel 变量是不是从头到尾没被 make 或赋值。"
+      ],
+      "pitfalls": [
+        "把 `var ch chan int` 当「空 channel」用：`<-ch` 永久阻塞，程序表现为挂住而不是报错。",
+        "只想探测有没有数据却写了 `<-ch`：nil 时永远等不到，探测要用 `select` 加 `default`。",
+        "以为 `close(nil)` 是安全的空操作，实际直接 panic（`close of nil channel`）。"
+      ]
+    },
+    {
+      "title": "select：随机就绪、default 非阻塞、time.After 超时",
+      "body": "`select` 在多个 channel 上等，**只执行一个**就绪分支。三条规则直接决定线上行为：\n\n**多个就绪时随机挑一个。** 若按书写顺序取第一个就绪分支，两个 channel 长期都有数据时，后面的分支永远轮不到，形成饿死；随机化保证长期近似均匀。代价是**它不能表达优先级**——想先处理 A，要写两层 select：先 `select { case v := <-high: ... default: }` 非阻塞试一次，没取到再阻塞等低优先级。\n\n**带 `default` 的 select 是非阻塞的**：没有就绪分支立刻走 default。「尝试发送」只有这一个写法：`select { case ch <- v: default: }`，它也是丢弃策略的基础。反过来说，`for { select { case ...: default: } }` 从不阻塞，会跑满一个 CPU 核。\n\n**`time.After(d)` 在 d 之后向一个 channel 送一个时间值**，放进 select 就是超时。它在**每次执行到这一行时都新建定时器**：写进热循环，每轮申请一个。Go 1.23 起不再被引用的 timer 可被 GC 回收（更早版本要等它触发），但分配与调度开销仍在——循环里应改用 `time.NewTimer` 配合 `Reset`。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n    \"fmt\"\n    \"time\"\n)\n\nfunc main() {\n    a := make(chan string, 1)\n    b := make(chan string, 1)\n    a <- \"a\"\n    b <- \"b\"\n\n    // 两个分支同时就绪：本次选中谁是随机的\n    select {\n    case v := <-a:\n        fmt.Println(\"选中 a:\", v)\n    case v := <-b:\n        fmt.Println(\"选中 b:\", v)\n    }\n\n    // default：没有任何分支就绪时立刻返回，不阻塞\n    empty := make(chan int)\n    select {\n    case v := <-empty:\n        fmt.Println(\"不会执行\", v)\n    default:\n        fmt.Println(\"没有就绪分支，走 default\")\n    }\n\n    // 超时：time.After 在 30ms 后让超时分支就绪\n    slow := make(chan int)\n    select {\n    case v := <-slow:\n        fmt.Println(\"收到\", v)\n    case <-time.After(30 * time.Millisecond):\n        fmt.Println(\"超时，放弃等待\")\n    }\n}\n\n// 预期输出（依据 Go 语言规范：就绪分支随机选择、default、time.After 语义）\n// 第一行是「选中 a: a」或「选中 b: b」，两者都可能，跑多次才看得出分布\n//   没有就绪分支，走 default\n//   超时，放弃等待",
+      "codeLang": "go",
+      "tips": [
+        "要优先级就写两层 select：先非阻塞试高优先级分支，没取到再阻塞等低优先级。",
+        "`select{}`（没有任何 case）会永久阻塞，常用来让 `main` 不退出。",
+        "一次性超时用 `time.After` 够了；放进循环就换成 `time.NewTimer` 加 `Reset`。"
+      ],
+      "pitfalls": [
+        "以为 select 按书写顺序优先：多个分支同时就绪时是随机挑，写在前面的不保证先执行。",
+        "在 case 的表达式里调用有副作用的函数：所有 case 的表达式在进入 select 时就全部求值一次，没被选中的分支函数也照跑。",
+        "在热循环里反复 `time.After`：每轮新建定时器，Go 1.23 之前更是要占到触发为止。"
+      ]
+    },
+    {
+      "title": "单向 channel：把方向写进类型，让误用变成编译错误",
+      "body": "方向可以写进类型，让用错方向在**编译期**暴露，而不是运行时挂起：\n\n- `chan<- int` 只能发（箭头指向 channel，往里写）；\n- `<-chan int` 只能收（箭头从 channel 指出，往外读）；\n- `chan int` 双向，可隐式赋给上面两种，反过来不行。\n\n价值在于**把契约交给编译器**：`func gen() <-chan int` 说明「你只能收」，调用方写 `ch <- 1` 直接编译失败，报 `invalid operation: cannot send to receive-only channel`——文案看着像语法问题，实际是方向不匹配。这是 Go 里少见的、编译期就能抓住的并发错误。\n\n管道收尾是同一件事的另一面。**必须有且只有一处 close**，否则下游 `for v := range in` 永远等不到结束信号：goroutine 泄漏，`main` 若在等结果就直接死锁。这个错误高频发生是因为「忘了」而不是「写错」——编译通过、启动正常，只在输入耗尽时卡住。标准写法是每个生产者 `defer close(out)`，中间阶段转发后同样收尾，方向类型把职责钉在签名上。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport \"fmt\"\n\n// 生产者：返回值收窄成只读，调用方改不了方向\nfunc gen(nums ...int) <-chan int {\n    out := make(chan int)\n    go func() {\n        defer close(out) // 整个程序里唯一 close out 的地方\n        for _, n := range nums {\n            out <- n\n        }\n    }()\n    return out\n}\n\n// 中间阶段：上游只读、下游只写，同样用 defer close 收尾\nfunc square(in <-chan int) <-chan int {\n    out := make(chan int)\n    go func() {\n        defer close(out)\n        for v := range in { // in 被关闭时循环自动结束\n            out <- v * v\n        }\n    }()\n    return out\n}\n\nfunc main() {\n    for v := range square(gen(1, 2, 3, 4)) {\n        fmt.Println(v)\n    }\n    fmt.Println(\"管道结束\")\n\n    // 下面这几行编译不过，可以自行验证：\n    //   ch := gen(1)\n    //   ch <- 2 // invalid operation: cannot send to receive-only channel\n}\n\n// 预期输出（依据 Go 语言规范：channel 的 FIFO 顺序与 close 传播）\n//   1\n//   4\n//   9\n//   16\n//   管道结束",
+      "codeLang": "go",
+      "tips": [
+        "函数签名一律收窄方向：产出的用 `<-chan T` 返回，只写的参数用 `chan<- T`。",
+        "每个生产者 goroutine 里都写 `defer close(out)`，让 close 只有一处。",
+        "下游用 `for v := range in` 消费时，上游不 close 等于让这个循环永久挂着。"
+      ],
+      "pitfalls": [
+        "把 `<-chan int` 和 `chan<- int` 写反：编译期报 `invalid operation: cannot send to receive-only channel`，容易被误当成语法错。",
+        "中间阶段 `return out` 前忘了 `close(out)`：整条管道在 `main` 的 range 上死锁。",
+        "到处传双向 `chan int`：任何阶段都能误发、误关，方向约束完全失效。"
+      ]
+    }
+  ]
+}

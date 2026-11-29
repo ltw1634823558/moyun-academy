@@ -1,0 +1,101 @@
+{
+  "kp_id": "D1.13.005.001",
+  "sections": [
+    {
+      "title": "`$b = $a` 之后：数组拿到副本，对象拿到第二个把手",
+      "body": "PHP 变量里装的不是对象本体，而是一个指向对象的**标识**。`$b = $a` 复制标识，两个变量指向同一个对象，改 `$b` 的属性 `$a` 立刻看得见。数组走另一条路：值语义加写时复制，`$b[] = 1` 只改写入时才复制出来的那份。\n\n这条差别直接落在函数参数上：对象传进去，函数里改属性等于改调用方的对象，不用写 `&`；数组传进去改的是副本。\n\n要独立副本只能 `clone`，但它只复制**属性表这一层**：数组属性天然分开，**对象属性仍共享同一实例**，两个副本会一起被改。\n\n连带后果：`$grid = [$a]; $copy = $grid;` 里 `$copy[0]` 与 `$grid[0]` 仍是同一个对象——数组的值语义不穿透到元素里的对象。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\nclass Config {\n    public array $items = [];\n}\n\n$defaults = ['debug' => true];\n$conf = $defaults;                                     // 数组：值语义\n$conf['debug'] = false;\necho $defaults['debug'] ? 'true' : 'false', PHP_EOL;   // 预期 true\n\n$a = new Config();\n$b = $a;                                               // 对象：只复制标识\n$b->items[] = 'x';\necho count($a->items), PHP_EOL;                        // 预期 1\n\n$c = clone $a;                                         // 独立副本\n$c->items[] = 'y';\necho count($a->items), PHP_EOL;                        // 预期 1\necho count($c->items), PHP_EOL;                        // 预期 2\n\n$grid = [$a];\n$gridCopy = $grid;                                     // 数组复制，对象没复制\n$gridCopy[0]->items[] = 'z';\necho count($a->items), PHP_EOL;                        // 预期 2\n\n// 预期结果（依据：PHP 官方手册「类与对象 / 对象复制」PHP 8.3）：\n//   true / 1 / 1 / 2 / 2\n",
+      "codeLang": "php",
+      "tips": [
+        "判「是不是同一个对象」用 `===`；`==` 是逐属性比较，两个分别 new 出来的空对象也相等。",
+        "对象参数默认就是共享，不该写 `&`：写了 `&` 的含义变成「函数可以替换你的变量本身」。",
+        "数组里存对象时，`array_map`、`array_filter`、`array_slice` 返回的新数组仍指向同一批对象。"
+      ],
+      "pitfalls": [
+        "把 `$b = $a;` 当拷贝，在 `$b` 上做「临时加工」后继续用 `$a`，结果 `$a` 也被改掉。",
+        "以为数组赋值连里面的对象一起复制：`$copy = $list; $copy[0]->name = 'x';` 改的还是原对象。",
+        "为了「防止被改」在参数上加 `&`：对象本来就共享，`&` 只是多一层别名，问题没解决。"
+      ]
+    },
+    {
+      "title": "`clone` 是浅拷贝，深拷贝只能写在 `__clone` 里",
+      "body": "`clone` 做三件事：按属性表逐项复制、**不调用构造函数**、在副本上调用 `__clone()`（此时 `$this` 是副本）。\n\n标量、字符串、数组属性复制后互不影响；对象属性复制的是标识，两个副本指向同一个实例。所以「clone 一下就有独立副本」只在属性全是标量时成立，带嵌套对象的值对象得在 `__clone` 里逐层 `clone` 下去。\n\n为什么不自动深拷？**循环引用**会让天真的递归爆栈，A 引用 B、B 又引用 A 在领域模型里很常见；**资源**（`fopen` 句柄、数据库连接）没有「复制」语义，拷出来的句柄是否有效由扩展决定。\n\n8.3 起 `__clone()` 内可以重新给 `readonly` 属性赋值（8.2 及以前抛 `Error`），深拷 `readonly` 持有的对象正是这次改动的动机。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\nclass Engine {\n    public function __construct(public int $power) {}\n}\n\nclass Car {                                       // 没写 __clone：浅拷贝\n    public function __construct(public Engine $engine) {}\n}\n\nclass SafeCar {\n    public function __construct(public Engine $engine) {}\n    public function __clone() {\n        $this->engine = clone $this->engine;      // 嵌套对象自己拷\n    }\n}\n\n$a = new Car(new Engine(120));\n$b = clone $a;\n$b->engine->power = 999;\necho $a->engine->power, PHP_EOL;                  // 预期 999\necho $a->engine === $b->engine ? 'same' : 'distinct', PHP_EOL;      // 预期 same\n\n$c = new SafeCar(new Engine(120));\n$d = clone $c;\n$d->engine->power = 999;\necho $c->engine->power, PHP_EOL;                  // 预期 120\necho $c->engine === $d->engine ? 'same' : 'distinct', PHP_EOL;      // 预期 distinct\n\n// 预期结果（依据：PHP 官方手册「类与对象 / 对象复制」PHP 8.3：\n//   clone 逐属性复制、不触发 __construct、对象属性只复制标识）：\n//   999 / same / 120 / distinct\n",
+      "codeLang": "php",
+      "tips": [
+        "值对象要么不可变（`readonly`，8.1+；整个类 `readonly`，8.2+），那就无需深拷，共享也无害。",
+        "`clone` 不跑构造函数，构造里的校验与默认值补齐在副本上都不会重跑，`__clone` 要自己恢复不变量。",
+        "深拷只拷「真正需要独立」的那几个属性，全量递归在双向关联上会拷出结构不一致的图。"
+      ],
+      "pitfalls": [
+        "以为 `clone` 是深拷贝，两个对象共享 `DateTime` 或实体对象，改一个另一个跟着变。",
+        "在 `__clone` 里想「换掉整个对象」（给 `$this` 赋值）：`$this` 不可重新绑定，只能改属性。",
+        "深拷时无脑递归所有属性，遇到员工 ↔ 部门这类双向关联直接爆栈。"
+      ]
+    },
+    {
+      "title": "继承与可见性：`private` 不进子类作用域，构造函数也不会自动接上",
+      "body": "PHP 的 `private` 是**类级**而非「对象级」：只对声明它的那个类的方法可见，子类方法里的 `$this->secret` 看不到父类那份。子类再声明同名 `private $secret`，那是**另一个属性**，父类方法读的仍是父类那份——「父类方法打印出来的值和子类里不一样」多半就是这个原因，且毫无警告。\n\n`protected` 才是「子类可见、外部不可见」；外部访问 `private` / `protected` 抛 `Error` 而不是 `Notice`。\n\n`static` 成员属于类而非实例，`self::$count` 在实例间共享。最常栽的是构造函数：**子类一旦定义 `__construct`，父类的构造函数不再被调用**（与 Java、C++ 的隐式 `super()` 相反），注入的依赖全丢，有类型声明的属性报 `Typed property ... must not be accessed before initialization`，没类型声明的静默为 `null`。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\nclass Base {\n    private string $secret = 'base';\n    protected string $shared = 'base';\n\n    public function reveal(): string {\n        return $this->secret . '/' . $this->shared;\n    }\n}\n\nclass Child extends Base {\n    private string $secret = 'child';       // 与 Base::$secret 是两个属性\n\n    public function __construct() {\n        $this->shared = 'child';            // protected：子类可写\n        // 这里的 $this->secret 指向 Child::$secret，不是父类那份\n    }\n\n    public function own(): string { return $this->secret; }\n}\n\n$c = new Child();\necho $c->reveal(), PHP_EOL;   // 预期 base/child：父类方法读父类私有属性\necho $c->own(), PHP_EOL;      // 预期 child\necho $c->shared, PHP_EOL;     // 预期 Error: Cannot access protected property\n\n// 预期结果（依据：PHP 官方手册「类与对象 / 可见性」与「继承」PHP 8.3：\n//   private 成员不参与继承可见性；protected 对外部不可见）\n",
+      "codeLang": "php",
+      "tips": [
+        "父类构造函数里做的事，子类要么 `parent::__construct(...)` 补上，要么挪进一个 `final` 的初始化方法。",
+        "「子类不该直接改」的状态用 `private` 加受控方法，比 `protected` 属性更稳：后者等于把内部结构开放给整棵继承树。",
+        "跨实例计数用 `static::$count` 而不是 `self::$count`；子类重新声明静态属性后，`self::` 会继续写父类那份。"
+      ],
+      "pitfalls": [
+        "子类写了 `__construct` 却漏掉 `parent::__construct()`，注入的 `logger` 未初始化，报错落在几十行后的 `log()` 里。",
+        "把父类属性从 `protected` 改成 `private` 省事，子类同名的「扩展」属性悄悄接管，行为变化零报错。",
+        "以为 `private` 方法会被继承：父类 `private function boot()` 与子类同名方法毫无关系，内部调用永远进父类那个。"
+      ]
+    },
+    {
+      "title": "abstract、interface、trait：三种「共享」解决的不是同一件事",
+      "body": "- `abstract class`：**有状态、有实现**的模板。可以有属性、构造函数和已实现方法，只把少数方法留成 `abstract`；只能 `extends` 一个。\n- `interface`：**只有契约**。方法签名加常量，一律 `public`，可以 `implements` 多个、接口之间还能 `extends` 多个。它只说「你能做什么」，与继承树无关。\n- `trait`：**水平复用代码片段**，编译期把方法粘进使用它的类。它不是类型：不能 `new`，不能出现在参数或返回值类型位置。判据是——代码要访问 `$this` 的内部状态、又不想强制对方接受某个父类。\n\ntrait 的两个硬边界：**同名方法冲突是致命错误**，必须 `insteadof` 裁决、`as` 起别名保留另一份；**优先级是「本类方法 > trait 方法 > 父类方法」**，trait 里的同名方法会被使用它的类自己的方法静默顶掉，方向与直觉相反。\n\n8.3 的 `#[\\Override]` 把「本想覆盖却拼错名字」从静默失效变成致命错误。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\ninterface Jsonable {\n    public function toJson(): string;\n}\n\nabstract class Model implements Jsonable {\n    protected array $attrs = [];\n\n    public function __construct(array $attrs) { $this->attrs = $attrs; }\n\n    public function toJson(): string {\n        return json_encode($this->attrs, JSON_UNESCAPED_UNICODE);\n    }\n\n    abstract public function table(): string;      // 契约留给子类\n}\n\ntrait Timestamps {\n    public function touch(): string { return static::class . ' touched'; }\n}\n\ntrait Loud {\n    public function touch(): string { return 'LOUD'; }\n}\n\nclass User extends Model {\n    use Timestamps, Loud {\n        Timestamps::touch insteadof Loud;          // 冲突必须裁决\n        Loud::touch as loudTouch;                  // 另一份靠别名保留\n    }\n    public function table(): string { return 'users'; }\n}\n\n$u = new User(['name' => '阿云']);\necho $u->toJson(), PHP_EOL;      // 预期 {\"name\":\"阿云\"}\necho $u->touch(), PHP_EOL;       // 预期 User touched\necho $u->loudTouch(), PHP_EOL;   // 预期 LOUD\n\n// 预期结果（依据：PHP 官方手册「类与对象 / Trait」PHP 8.3：\n//   冲突需 insteadof，as 可起别名；static:: 取运行时实际类）\n",
+      "codeLang": "php",
+      "tips": [
+        "接口只声明「调用方需要什么」；某接口有八个方法、实现类被迫写八个空实现时，它其实应该是抽象类。",
+        "trait 里别放构造函数：多个 trait 带 `__construct` 同样冲突，`parent::__construct()` 的调用顺序也无法推理。",
+        "8.3 起给每个想覆盖的方法标 `#[\\Override]`；拼错名字的「伪覆盖」当场报错，而不是留到线上。"
+      ],
+      "pitfalls": [
+        "以为 trait 方法会覆盖类里同名方法：实际是类自己的胜出，trait 那份被忽略，改 trait 毫无反应。",
+        "想把 trait 当类型用（参数写 `Loggable $x`、或 `$x instanceof Loggable`）：trait 不是类型，不能出现在这些位置。",
+        "抽象类里写了 `abstract` 方法却忘了 `abstract class` 声明；反过来给接口写属性，同样是声明处致命错误。"
+      ]
+    },
+    {
+      "title": "魔术方法与延迟静态绑定：`__get` 替代不了属性，`static::` 才是运行时那个类",
+      "body": "`__get` / `__set` 只在**访问不可见或不存在的属性**时触发。后果一：类内部访问自己声明过的 `private` 属性**不走** `__get`，「用魔术方法包一层做校验」在类内部完全失效。后果二：`$obj->arr[] = 1` 这种间接修改要求 `__get` **按引用返回**（`&__get`），否则只得到一条「Indirect modification ... has no effect」，改动丢失。\n\n`__toString` 在字符串上下文隐式调用：`echo`、拼接、`strlen`、`(string)` 强转。`__invoke` 让对象成为可调用值，`$obj()` 与 `is_callable($obj)` 都成立。\n\n`self::` 在**定义时**绑定到写下这行代码的类，`static::` 推迟到**运行时**取实际调用者的类。父类里写 `return new static();`，子类调用得到子类实例；写 `new self()` 永远返回父类实例。单例、工厂、`Model::find()` 返回具体子类模型全靠这条。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\nclass Bag {\n    private array $data = [];\n\n    public function __get(string $k) { return $this->data[$k] ?? null; }\n    public function __set(string $k, $v): void { $this->data[$k] = $v; }\n    public function __toString(): string { return 'Bag(' . count($this->data) . ')'; }\n    public function __invoke(string $k) { return $this->data[$k] ?? null; }\n}\n\n$b = new Bag();\n$b->x = 1;                                     // 属性不存在 -> __set\necho $b, PHP_EOL;                              // 预期 Bag(1)\necho $b('x'), PHP_EOL;                         // 预期 1\necho count(get_object_vars($b)), PHP_EOL;      // 预期 0：真实属性表没长东西\n\nclass Factory {\n    public static function make(): static { return new static(); }\n    public function who(): string { return static::class . ' / ' . self::class; }\n}\n\nclass Circle extends Factory {}\n\necho get_class(Circle::make()), PHP_EOL;       // 预期 Circle\necho (new Circle())->who(), PHP_EOL;           // 预期 Circle / Factory\n\n// 预期结果（依据：PHP 官方手册「类与对象 / 魔术方法」与「后期静态绑定」PHP 8.3：\n//   __get 只对不可见属性触发；static:: 取运行时类，self:: 取定义处类）\n",
+      "codeLang": "php",
+      "tips": [
+        "需要 `$obj->list[] = 1` 生效时把 `__get` 写成 `public function &__get($k)` 并在内部返回数组引用。",
+        "能用真实属性就别用 `__get`：IDE 跳转、静态分析、`readonly`、序列化都依赖真实属性；`__get` 只适合动态键名与惰性加载。",
+        "要子类返回自身类型时返回类型写 `static` 而不是 `self`，`self` 会把子类收窄回父类。"
+      ],
+      "pitfalls": [
+        "用 `__get` / `__set` 做属性校验：类内部赋值绕过它们，校验只在外部访问时生效，等于没做。",
+        "父类工厂写 `new self()`，子类调用拿到父类实例，`instanceof 子类` 全部为 false。",
+        "8.2 起给未声明属性赋值已被废弃（`Deprecated: Creation of dynamic property`），靠 `__set` 兜住才是长期写法。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错：构造没接上、对象赋值当拷贝、`==` 当身份比较",
+      "body": "**一、子类构造函数没调 `parent::__construct()`。** 症状不在构造函数，而在几十行后的第一次使用：`Typed property Base::$logger must not be accessed before initialization`。容易犯是因为父类构造在 Java 里隐式调用、PHP 里必须手写；父类构造恰好「什么都不做」时更能潜伏很久，等某天加了初始化才集体爆。\n\n**二、把对象赋值当拷贝。** `$b = $a;` 之后在 `$b` 上「临时加工」，`$a` 看到的是加工后的结果，典型表现是同一请求里列表页与详情页不一致，或「配置被某模块改掉后全局生效」。\n\n**三、用 `==` 比较对象却以为在比身份。** `==` 对同类实例做**逐属性递归比较**，两个分别 `new`、属性值相同的对象 `==` 为 `true`；用它判断「是否同一对象」会在属性恰好相同时给出错误结论，缓存命中与去重都会踩。`===` 才是同一实例。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\nclass Logger {\n    public array $lines = [];\n    public function write(string $m): void { $this->lines[] = $m; }\n}\n\nclass Base {\n    protected Logger $logger;\n\n    public function __construct() { $this->logger = new Logger(); }\n    public function log(string $m): void { $this->logger->write($m); }\n}\n\nclass Child extends Base {\n    public function __construct() {\n        // 少了 parent::__construct(); 父类初始化丢失\n    }\n}\n\ntry {\n    (new Child())->log('hi');\n} catch (Error $e) {\n    echo 'Error: ', $e->getMessage(), PHP_EOL;\n}\n// 预期 Error: Typed property Base::$logger must not be accessed before initialization\n\n$a = new Logger();\n$b = $a;                          // 不是拷贝\n$b->lines[] = 'from b';\necho count($a->lines), PHP_EOL;   // 预期 1\n\n$x = new Logger();\n$y = new Logger();\nvar_dump($x == $y);               // 预期 bool(true)：逐属性比较\nvar_dump($x === $y);              // 预期 bool(false)：不是同一实例\n\n// 预期结果（依据：PHP 官方手册「类与对象 / 比较对象」PHP 8.3）：\n//   == 比较同类实例的属性，=== 要求是同一个实例\n",
+      "codeLang": "php",
+      "tips": [
+        "关键依赖写成构造函数必填参数：子类漏调 `parent::__construct()` 时会在签名层面暴露，而不是留到运行期。",
+        "判身份用 `===` 或 `spl_object_id()`；判内容相同才用 `==`，并且清楚它会递归比较嵌套对象。",
+        "复制「配置 / 快照」这类对象时先问一句：里面的嵌套对象需不需要独立？需要就写 `__clone`。"
+      ],
+      "pitfalls": [
+        "在 `__construct` 里调了 `parent::__construct()` 但参数顺序写反：父类校验通过、值全错位，比漏调更难查。",
+        "把「复制一份再改」写成 `$copy = $obj;`，两份共享，之后所有 A/B 对比结论都不成立。",
+        "用 `==` 判断对象是否已在缓存里，两个不同实例被判成同一个，后写入的覆盖了先前那次副作用。"
+      ]
+    }
+  ]
+}

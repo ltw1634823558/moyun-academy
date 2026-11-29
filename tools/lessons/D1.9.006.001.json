@@ -1,0 +1,101 @@
+{
+  "kp_id": "D1.9.006.001",
+  "sections": [
+    {
+      "title": "每个分区只喂一个消费者，edition 不是编译器版本",
+      "body": "`Cargo.toml` 的分区不是分类收纳，而是**一个分区对应一个消费者**：`[package]` 给身份（含 `name`、`version`），`[dependencies]` 给解析器，`[features]` 给条件编译，`[profile.*]` 给 rustc 参数，`[[bin]]` 给产物清单。写错分区的后果通常不是报错而是**静默无效**：`opt-level` 写进 `[package]` 没人读，Cargo 顶多提示 `unused manifest key`。\n\n最容易误会的是 `edition`：它**不是编译器版本**，而是语言语义开关——2021 让闭包按字段捕获，2024 收紧 match ergonomics（`ref`/`mut` 只在默认绑定模式为 move 时允许）。**省略它按 2015 解释**，于是 2021 才合法的代码会在全新工具链上报错。",
+      "code": "# 本机无 Rust 工具链，以下为规范推导，未经实跑\n# 依据：The Cargo Book「The Manifest Format」各小节；The Edition Guide\n[package]\nname = \"shop-cli\"\nversion = \"0.3.1\"\nedition = \"2021\"       # 不写就按 2015 解释，不跟随本机 rustc\nrust-version = \"1.74\"  # 只声明 MSRV，cargo 用它挑依赖版本\n\n[features]\ndefault = [\"json\"]\njson = [\"dep:serde_json\"]\n\n[profile.release]\nopt-level = 3\nlto = \"thin\"\n\n[[bin]]\nname = \"shop\"\npath = \"src/bin/shop.rs\"   # 一个包可以产出多个可执行文件\n\n# 把 opt-level 写进 [package] 不会报错，只是没人读它",
+      "codeLang": "toml",
+      "tips": [
+        "`cargo metadata --format-version 1` 打印的是 Cargo 真正读到的 manifest，怀疑分区写错时比肉眼快。",
+        "改 `edition` 是独立动作：改完要跑 `cargo fix --edition`，否则 2024 的 `unsafe extern` 等新要求会直接编译失败。",
+        "`rust-version` 只是承诺，写了也不会让 cargo 拒绝用更新的编译器；要卡上限靠 CI 换工具链。"
+      ],
+      "pitfalls": [
+        "把 `opt-level`、`lto` 写进 `[package]`：Cargo 只提示 `unused manifest key`，构建完全按默认 profile 走，性能预期全落空。",
+        "以为省略 `edition` 就等于用最新版本；实际按 2015 解释，`async fn` 直接报 E0670。",
+        "一个包有两个 `main.rs` 却忘了 `[[bin]]`，`cargo build` 只产出默认那个，另一个从来没被编过。"
+      ]
+    },
+    {
+      "title": "版本号是约束，Cargo.lock 才是解",
+      "body": "`[dependencies]` 里写的不是版本，是**约束**；真正编进去的那一份由 `Cargo.lock` 固定。裸写 \"1.2.3\" 等价 `^1.2.3`：可以升到 `1.x` 里任何版本，但不跨大版本。`0.x` 是特例，caret 的边界落在最左侧非零位——`^0.2.3` 到 `<0.3.0`，`^0.0.3` 只认 `0.0.3`。要更紧就换算子：`=1.2.3` 精确，`~1.2.3` 只放 patch，`*` 等于把选择权交给解析器，也是供应链上最危险的一种。\n\nlock 是**解析结果的固化**：同一份 lock 在任何机器上装出同一组版本与 checksum；删掉它就会重新解析，随发布时间漂移。可执行程序必须提交 lock；库过去官方说不必提交，2023 年 8 月起 Cargo 团队改为建议一律提交。手改 lock 不生效：下次解析会被覆盖，或先被 checksum 校验拦下。",
+      "code": "# 本机无 Rust 工具链，以下为规范推导，未经实跑\n# 依据：The Cargo Book「Specifying Dependencies」「Cargo.lock」「--locked」\n# 裸写 \"1.2.3\" 就是 ^1.2.3：>=1.2.3, <2.0.0；^0.2.3 只到 <0.3.0\ncargo add serde --features derive   # 约束写进 Cargo.toml，解写进 Cargo.lock\ncargo update -p serde               # 只重解析 serde 那一行\ncargo tree -i serde                 # 谁把它拖进依赖图的\ncargo build --locked                # CI：lock 需要变就直接失败\n# 预期报错（lock 过期时）：\n# error: the lock file /work/Cargo.lock needs to be updated but --locked was passed to prevent this\n\n# 手改 lock 的 checksum 会在下次解析时暴露：\n# error: checksum for `serde v1.0.197` changed between lock files",
+      "codeLang": "bash",
+      "tips": [
+        "`cargo update -p crate` 只动一个包；光跑 `cargo update` 会整份 lock 重解析，diff 最容易在 review 里被跳过。",
+        "CI 用 `--locked` 而不是 `--frozen`：前者照常读网络但拒绝改 lock，后者连 registry 索引都不碰。",
+        "库若提交了 lock，MSRV 任务要用对应的旧工具链跑一遍，别让 lock 混进要求更高版本才能编的包。"
+      ],
+      "pitfalls": [
+        "为了「锁死」把依赖写成 `=1.2.3`：一旦与别的约束冲突就是无解，lock 也帮不上。",
+        "手改 lock 里某个版本号想强行升级，下次 `cargo build` 直接覆盖，或先报 checksum 变更。",
+        "库把 Cargo.lock 写进 .gitignore，CI 又加 `--locked`，构建必挂。"
+      ]
+    },
+    {
+      "title": "feature 是编译期裁剪开关，不是配置项",
+      "body": "feature 是**一组 `cfg` 开关**，不是运行时候选项：`--features json` 只把 `cfg(feature = \"json\")` 置真，被裁掉的是 `#[cfg]` 包住的代码与可选依赖，crate 本身照旧整体编译。`optional = true` 的依赖只在你打开对应 feature 时才进依赖图；Cargo 会为它隐式生成同名 feature，想自己控制就用 `dep:` 前缀切断这条隐式关联（`json = [\"dep:serde_json\"]` 不再生成同名 feature）。\n\n`default-features = false` 省下编译时间和传递依赖，代价是默认行为没了——协议、TLS 后端、序列化格式都得重新显式打开，而且它**只管你自己这一条边**。所以 feature 只适合回答「要不要」，不适合承载「二选一」。",
+      "code": "# 本机无 Rust 工具链，以下为规范推导，未经实跑\n# 依据：The Cargo Book「Features」；dep: 前缀见 Cargo 1.60 发布说明\n[features]\ndefault = [\"json\", \"rustls\"]\njson = [\"dep:serde_json\"]            # optional 依赖 + dep: → 不生成同名 feature\nrustls = [\"dep:rustls\", \"dep:tokio-rustls\"]\n\n[dependencies]\nserde = { version = \"1\", default-features = false, features = [\"derive\"] }\nserde_json = { version = \"1\", optional = true }\nrustls = { version = \"0.23\", optional = true }\ntokio-rustls = { version = \"0.26\", optional = true }\n\n# default-features = false 只关掉你自己这条边，\n# 别的上层要了 serde 的 \"std\"，并集之后它照样是开的",
+      "codeLang": "toml",
+      "tips": [
+        "`cargo tree -e features -i crate名` 直接列出谁启用了哪个 feature，比逐个读 manifest 快得多。",
+        "关掉 `default-features` 前先看默认 feature 里有没有「不给就编不过」的东西，比如 `std`。",
+        "`no_std` 兼容的常规写法是 `default = []` 加一个显式 `std` feature，而不是让默认值猜。"
+      ],
+      "pitfalls": [
+        "把 `json`/`yaml` 当运行时开关：`cfg(feature)` 在编译期就定死，改不了分支。",
+        "`optional = true` 却不写 `dep:`，于是多出一个同名 feature，别人 `--features serde_json` 也把它打开了。",
+        "为了让二进制变小关掉 `default-features` 里的 `std`，代码里的 `Vec` 立刻找不到。"
+      ]
+    },
+    {
+      "title": "并集语义怎样把「互斥 feature」变成同时开启",
+      "body": "feature 的合并规则是**并集（unification）**：同一个 crate 在一次构建里只编一份，所有上层要的 feature 全部取并。于是把 `rustls` / `native-tls` 设计成二选一的库，在 A 启 rustls、B 启 native-tls 的 workspace 里被 `cargo build --workspace` 构建时，**两套 TLS 栈一起进依赖图**。更阴的是 `cargo build -p a` 单独构建能过，CI 跑整仓才炸。\n\nresolver v2（edition 2021 起默认）只把 build-dependencies、proc-macro 与普通依赖的 feature 分开，**不会**按 workspace 成员隔离对同一依赖的请求。想让误用立刻失败，就把互斥组合写成编译错误。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：The Cargo Book「Features」中的 feature unification；Cargo 1.51 起 resolver = \"2\"\n// src/lib.rs\n#[cfg(all(feature = \"rustls\", feature = \"native-tls\"))]\ncompile_error!(\"features `rustls` and `native-tls` are mutually exclusive\");\n\n#[cfg(feature = \"rustls\")]\npub fn backend() -> &'static str {\n    \"rustls\"\n}\n\n#[cfg(feature = \"native-tls\")]\npub fn backend() -> &'static str {\n    \"native-tls\"\n}\n\n#[cfg(not(any(feature = \"rustls\", feature = \"native-tls\")))]\npub fn backend() -> &'static str {\n    \"plain\"\n}\n\n// 预期报错（两个 feature 被并集同时打开时，依据 compile_error! 文档）：\n// error: features `rustls` and `native-tls` are mutually exclusive\n// 预期输出（只开其中一个时）：backend 返回 rustls 或 native-tls 之一",
+      "codeLang": "rust",
+      "tips": [
+        "workspace 里要跑 `cargo build --workspace` 才对得上 CI；只用 `-p` 验证单包会掩盖并集问题。",
+        "互斥组合用 `compile_error!` 守住，报错点直接落在 feature 组合上，比追查运行时的怪行为省时间。",
+        "确实要两种后端并存，就把后端拆成两个独立 crate，别用 feature 表达二选一。"
+      ],
+      "pitfalls": [
+        "设计 `tls = [\"rustls\"]` / `tls = [\"native-tls\"]` 这类「互斥 feature」：单包测试全绿，整仓构建两份栈都在。",
+        "以为 resolver v2 会按成员隔离 feature：它只隔离 build-deps 与 proc-macro。",
+        "给不同成员传不同 feature 并期望行为不同——同一个 crate 只编一份，最终只有一种行为。"
+      ]
+    },
+    {
+      "title": "target/ 里放了什么，dev 与 release 差在哪",
+      "body": "产物全在 `target/`：`target/debug/` 是链接好的可执行文件，`deps/` 存各 crate 的 `.rlib` 与测试二进制，`build/` 放 `build.rs` 输出，`incremental/` 是 rustc 增量缓存，`.fingerprint/` 记录哪些输入变了——删它就要整体重编。\n\ndev 与 release 的差别不止 `-O`：dev 是 `opt-level = 0`、`debug = true`、`incremental = true`、`overflow-checks = true`；release 是 `opt-level = 3`、`debug = false`、`incremental = false`、`overflow-checks = false`、`codegen-units = 16`。所以整数溢出在 debug 会 panic、在 release 静默回绕，这比性能差异更常咬人。workspace 成员共享根目录下的 `target/`。",
+      "code": "# 本机无 Rust 工具链，以下为规范推导，未经实跑\n# 依据：The Cargo Book「Build Cache」「Profiles」「cargo vendor」\ncargo build             # target/debug/：opt-level 0、debug、增量开启\ncargo build --release   # target/release/：opt-level 3、无 debug、codegen-units 16\nls target/debug         # deps/ build/ incremental/ .fingerprint/ 与最终可执行文件\n\ncargo build --offline   # 只用本地缓存；缺包时预期报错：\n# error: no matching package named `serde` found\n# location searched: registry `crates-io`\n\nmkdir -p .cargo && cargo vendor > .cargo/config.toml   # 依赖源码进 vendor/，配合 replace-with 离线构建\ncargo package --list    # 发布清单；path 依赖会在这里被拒绝",
+      "codeLang": "bash",
+      "tips": [
+        "`CARGO_TARGET_DIR` 指到仓库外能避开 `target/` 被误提交，只影响产物位置，不影响 lock。",
+        "release 里要 panic 栈有行号就设 `debug = 1` 或 `strip = \"none\"`，默认不带任何调试信息。",
+        "离线构建先在线 `cargo fetch` 一次再 `--offline`；vendor 目录要和 `.cargo/config.toml` 的 `replace-with` 一起提交。"
+      ],
+      "pitfalls": [
+        "把 `target/` 提交进 git：一次构建就是几百 MB，换机器后缓存还全部失效。",
+        "在 release 里依赖整数溢出 panic 做校验：`overflow-checks` 默认关，逻辑会静默算错。",
+        "把 `target/` 放网络盘给多台机器共用：`.fingerprint` 的路径与时间戳对不上，增量基本失效。"
+      ]
+    },
+    {
+      "title": "三个真实错误，和它们为什么反复发生",
+      "body": "**一、漏写 edition。** 报错原文：`error[E0670]: async fn is not permitted in Rust 2015`。手写 manifest 或从旧模板复制时最常丢这一行；本地若本来只有 2015 能编的代码，容易误判成工具链坏了。\n\n**二、path 依赖发布失败。** 报错原文：`error: all dependencies must have a version specified when publishing.`，后一行是 `dependency util-core does not specify a version`。写 `util-core = { path = \"../util-core\" }` 本地全绿，crates.io 只认版本号，发布前得补 `version`。\n\n**三、`default-features = false` 没挡住编译。** 没有报错，只是构建里多出 `openssl-sys`：另一个上层把默认 feature 打开了，并集胜出，`cargo tree -e features -i openssl-sys` 能看到那一行。\n\n共同点：**manifest 里写的只是输入的一半**。",
+      "code": "# 本机无 Rust 工具链，以下为规范推导，未经实跑\n# 依据：rustc 错误索引 E0670；The Cargo Book「Publishing on crates.io」\ncargo new --bin shop              # 生成的 manifest 自带 edition，手写最易漏\n\n# 错误二：同时写 version 与 path，发布时才不会缺版本号\n# [dependencies]\n# util-core = { version = \"0.4\", path = \"../util-core\" }\ncargo publish --dry-run           # 预期报错（只写 path 时）：\n# error: all dependencies must have a version specified when publishing.\n# dependency `util-core` does not specify a version\n\n# 错误三：并集把默认 feature 又打开了，靠依赖树定位\ncargo tree -e features -i openssl-sys\n# openssl-sys v0.9.101\n# └── openssl feature \"default\"    ← 这一行的上层才是元凶\n\n# 错误一的自检：manifest 里没有 edition 就是 2015\n# 预期报错：error[E0670]: `async fn` is not permitted in Rust 2015",
+      "codeLang": "bash",
+      "tips": [
+        "新建工程一律 `cargo new`，别手抄 manifest——edition 与 `[[bin]]` 是手抄最容易漏的两处。",
+        "发布前跑 `cargo publish --dry-run`，path 依赖、缺 `description`/`license` 这类硬性要求都能提前撞出来。",
+        "怀疑 feature 被并集打开，先用 `cargo tree -e features` 定位再改 manifest，别急着删依赖。"
+      ],
+      "pitfalls": [
+        "把 `path` 依赖当私有依赖的长期方案：本地与 CI 都正常，`cargo publish` 这一步才失败。",
+        "为解决「CI 编不过」把 `--locked` 去掉：构建通过，但产物版本已经不是提交的那份 lock。",
+        "改完 `edition` 不做迁移直接编译，把 `cargo fix --edition` 该做的事当成编译器 bug。"
+      ]
+    }
+  ]
+}

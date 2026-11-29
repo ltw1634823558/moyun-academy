@@ -1,0 +1,107 @@
+{
+  "kp_id": "D1.8.008.001",
+  "sections": [
+    {
+      "title": "取消树：cancel 关掉自己这一支，再往后代递归",
+      "body": "**`context` 的取消关系是一棵树，不是一个开关。** `WithCancel(parent)` 新建一个只属于这次派生的节点，登记进 `parent` 的子集合，返回 `(ctx, cancel)`。`cancel()` 关闭**这个节点自己的** `Done()` channel，再对每个子节点递归做同样的事。\n\n规则因此是单向的：**父取消 → 全部后代取消；子取消 → 父和兄弟毫无察觉**——被取消的节点 `Err()` 返回 `context.Canceled`，它的父仍是 `nil`。\n\n`Done()` 返回的 channel **只被 close、从不被写入**，所以 `<-ctx.Done()` 等到的是「关闭事件」而不是值，这正好给出广播语义；代价是 `Err()` **只说「为什么结束」，不说「谁结束的」**。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n)\n\nfunc waitDone(label string, ctx context.Context) {\n\t<-ctx.Done() // 阻塞到本节点或任一祖先被取消\n\tfmt.Printf(\"%s 的 Done 已关闭，err=%v\n\", label, ctx.Err())\n}\n\nfunc main() {\n\troot, cancelRoot := context.WithCancel(context.Background())\n\ta, cancelA := context.WithCancel(root)\n\tb, cancelB := context.WithCancel(root)\n\tdefer cancelB()\n\n\tgo waitDone(\"a\", a)\n\tgo waitDone(\"b\", b)\n\ttime.Sleep(20 * time.Millisecond)\n\n\tcancelA() // 只取消 a 这一支\n\ttime.Sleep(20 * time.Millisecond)\n\tfmt.Println(\"a.Err() =\", a.Err())\n\tfmt.Println(\"b.Err() =\", b.Err())       // 兄弟节点不受影响\n\tfmt.Println(\"root.Err() =\", root.Err()) // 父节点不受影响\n\n\tcancelRoot() // 取消根节点，后代全部结束\n\ttime.Sleep(20 * time.Millisecond)\n\tfmt.Println(\"b.Err() =\", b.Err())\n}\n\n// 预期输出（依据 context 包文档：取消自父向子单向传播，Err 返回 Canceled）\n//   a 的 Done 已关闭，err=context canceled\n//   a.Err() = context canceled\n//   b.Err() = <nil>\n//   root.Err() = <nil>\n//   b 的 Done 已关闭，err=context canceled\n//   b.Err() = context canceled",
+      "codeLang": "go",
+      "tips": [
+        "`WithCancel` / `WithTimeout` 的返回值成对使用：`ctx` 往下传，`cancel` 留在创建它的那一层。",
+        "`cancel` 是幂等的，第一次之后都是空操作，所以 defer 它不会 double close。",
+        "想确认取消传没传下去，看下游的 `ctx.Err()`；父的 `Err()` 还是 `nil`，说明取消只停在这棵子树里。",
+        "`Done()` 只表达「结束」，不要用它传业务数据。"
+      ],
+      "pitfalls": [
+        "把 `cancel()` 当成在取消父节点：它只影响本节点及后代，调用方传进来的那个 ctx 毫发无伤。",
+        "以为 `<-ctx.Done()` 会收到一个值：收到的是关闭事件，取消原因要从 `Err()` 取。",
+        "在子节点内部再 `context.Background()` 收尾：等于把这一支从取消树上摘掉。"
+      ]
+    },
+    {
+      "title": "cancel 不调用就是泄漏，vet 的 lostcancel 在抓这个",
+      "body": "**`cancel` 不调用，节点就不会消失。** 子节点被父节点的子集合引用着：父还活着，这个子节点连同它的 `Done()` channel、`WithValue` 里的值、`WithTimeout` 的定时器就一起被引用住。父是长命的根（`main` 里的 `Background()`）时，**每处理一次请求就泄一个节点**，等它的 goroutine 也跟着永不返回。\n\n`go vet` 的 `lostcancel` 抓的就是这件事：派生函数返回的 cancel **必须在所有路径上被调用**。写成 `ctx, _ := context.WithCancel(parent)` 直接丢弃，或只在成功分支 `defer cancel()`，vet 都报 `the cancel function is not used on all paths (possible context leak)`。\n\n正确形状只有一种：**拿到 cancel 的下一行就 `defer cancel()`**；cancel 幂等，错误分支再补一次也没问题。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"fmt\"\n\t\"time\"\n)\n\n// 拿到 cancel 不调用：go vet 的 lostcancel 会报在这里\nfunc leaky(parent context.Context) {\n\tctx, _ := context.WithCancel(parent) // the cancel function is not used on all paths (possible context leak)\n\t_ = ctx\n}\n\n// 正确形状：cancel 紧跟派生，立刻 defer 出去\nfunc bounded(parent context.Context) {\n\tctx, cancel := context.WithTimeout(parent, 50*time.Millisecond)\n\tdefer cancel()\n\n\t<-ctx.Done()\n\tfmt.Println(\"结束原因是超时:\", errors.Is(ctx.Err(), context.DeadlineExceeded))\n\tfmt.Println(\"结束原因是主动取消:\", errors.Is(ctx.Err(), context.Canceled))\n}\n\nfunc main() {\n\troot, cancelRoot := context.WithCancel(context.Background())\n\tdefer cancelRoot()\n\n\tchild, cancelChild := context.WithCancel(root)\n\tdefer cancelChild()\n\n\tfor i := 0; i < 3; i++ {\n\t\tleaky(root) // 每调用一次，root 的子集合里就多一个永不释放的节点\n\t}\n\tbounded(root)\n\n\tcancelRoot()\n\tfmt.Println(\"root.Err() =\", root.Err())\n\tfmt.Println(\"child 跟着结束:\", child.Err())\n}\n\n// 预期输出（依据 context 包文档与 go vet 的 lostcancel 检查项）\n//   （leaky 不打印任何东西；vet 在运行前就给出了 lostcancel 报告）\n//   结束原因是超时: true\n//   结束原因是主动取消: false\n//   root.Err() = context canceled\n//   child 跟着结束: context canceled",
+      "codeLang": "go",
+      "tips": [
+        "`ctx, cancel := context.WithTimeout(...)` 的下一行立刻 `defer cancel()`，不要等出错分支再补。",
+        "cancel 只属于创建它的那一层，别当成参数往调用链下面传。",
+        "结束原因用 `errors.Is` 分流：超时要告警，客户端断开通常只记日志。",
+        "在长命的 `Background()` 上高频派生而不 cancel，是内存和 goroutine 的双泄漏。"
+      ],
+      "pitfalls": [
+        "`ctx, _ := context.WithCancel(parent)`：vet 报 lostcancel，父不取消就永久引用住这个节点。",
+        "只在 happy path 里 `defer cancel()`，提前 return 的分支从来没执行到它。",
+        "把 `context.Canceled` 一律映射成 500：客户端主动断开也会返回它。"
+      ]
+    },
+    {
+      "title": "ctx 走参数不进 struct，nil 不是「不需要取消」",
+      "body": "**`ctx` 的生命周期是「一次调用」，struct 的生命周期通常更长，所以不能进字段。** client、连接池在启动时构造一次，却要服务成千上万个请求；把某个请求的 ctx 存进字段只有两种结局：后来的请求复用早已取消的 ctx（一进方法就拿到 `context.Canceled`），或者被迫覆盖字段产生数据竞争——**两种情况都没法给「这一次调用」单独设期限**。\n\n约定落在签名上：`func (c *Client) Do(ctx context.Context, req *Request) error`，**ctx 永远第一个参数**、就叫 `ctx`，由**调用方**决定这次调用活多久。\n\n`nil` 更不是「不需要取消」：派生函数对 nil 父 ctx 直接 panic（`cannot create context from nil parent`），调 `ctx.Done()` 则是 nil 接口调用。**不知道用哪个就写 `context.TODO()`**，**确实没有父上下文才写 `context.Background()`**——它只该出现在 `main`、初始化、测试顶层，且用了就得自己 `defer cancel()` 把边界重建起来。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n)\n\n// 反例：ctx 作为字段，生命周期被拉长到和实例一样\ntype LeakyClient struct {\n\tctx context.Context\n}\n\nfunc (c *LeakyClient) Do() error {\n\tselect {\n\tcase <-c.ctx.Done(): // 存进来的 ctx 一旦被取消，之后所有调用都立刻失败\n\t\treturn c.ctx.Err()\n\tcase <-time.After(30 * time.Millisecond):\n\t\treturn nil\n\t}\n}\n\n// 正例：ctx 是首参数，由调用方决定这一次调用活多久\ntype Client struct {\n\taddr string\n}\n\nfunc (c *Client) Do(ctx context.Context) error {\n\tselect {\n\tcase <-ctx.Done():\n\t\treturn ctx.Err()\n\tcase <-time.After(30 * time.Millisecond):\n\t\treturn nil\n\t}\n}\n\nfunc main() {\n\tc := &Client{addr: \"127.0.0.1:8080\"}\n\n\t// 每次请求派生一个新 ctx，请求结束就取消\n\treqCtx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)\n\tdefer cancel()\n\tfmt.Println(\"请求 1:\", c.Do(reqCtx))\n\n\t// 不确定该用哪个 ctx 时用 TODO() 占位，而不是 nil\n\tfmt.Println(\"请求 2:\", c.Do(context.TODO()))\n\n\t// 传 nil 不是「不需要取消」：\n\t//   context.WithTimeout(nil, time.Second) -> panic: cannot create context from nil parent\n\t//   c.Do(nil) -> panic: runtime error: invalid memory address or nil pointer dereference\n}\n\n// 预期输出（依据 context 包文档：Deadline 到点后 Done 关闭，Err 返回 DeadlineExceeded）\n//   请求 1: context deadline exceeded\n//   请求 2: <nil>",
+      "codeLang": "go",
+      "tips": [
+        "签名固定 `func f(ctx context.Context, ...)`：ctx 第一位，名字就叫 `ctx`。",
+        "`context.Background()` 只出现在 `main` / `init` / 测试顶层，出现在业务函数里就是取消链断点。",
+        "结构体里存配置（地址、默认超时值），期限在方法里用 `WithTimeout` 现算。",
+        "`context.TODO()` 是「还没接完」的标记，grep 它就能列出待办清单。"
+      ],
+      "pitfalls": [
+        "`type S struct{ ctx context.Context }`：请求 A 的取消会静默波及复用同一实例的请求 B。",
+        "传 `nil` 表示「不需要取消」：`WithTimeout(nil, ...)` 直接 panic，方法里 `ctx.Done()` 是 nil 接口解引用。",
+        "struct 字段里的 `c.ctx` 和参数 `ctx` 同时存在：超时到底听谁的没有答案。"
+      ]
+    },
+    {
+      "title": "Deadline 只发信号，不打断代码：不 select Done 就等于没设",
+      "body": "**`Deadline` 只是一条被记下来的时间，没有任何东西会去打断你的代码。** `WithTimeout` 做的是：登记定时器、到点调 cancel、关闭 `Done()`、把 `Err()` 置成 `context.DeadlineExceeded`。**它只发信号，不动手**——所以日志里明明有 `context deadline exceeded`，goroutine 却还在跑：那段代码没 `select` 过 `ctx.Done()`。\n\n取消感知得写进每一个可能长时间阻塞的地方：`select { case <-ctx.Done(): ... case <-time.After(d): ... }`。`time.Sleep`、无缓冲 channel 上的收发、`sync.Mutex.Lock()` 都不会到期返回，标准库那些 `...Context` 变体就是为此存在。\n\n第二个代价是定时器：`WithTimeout(parent, time.Hour)` 派生时就登记了一个一小时后触发的定时器，**请求 5ms 做完却不 `defer cancel()`，它仍要挂到点才释放**。所以 `Deadline` 只是建议不是保证，能保证到点一定停的是进程级超时。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n)\n\n// 手里有 ctx 却不看 Done：到期也拦不住它\nfunc blindSleep(ctx context.Context, d time.Duration) {\n\ttime.Sleep(d) // time.Sleep 没有 ctx 参数，无法被打断\n\tfmt.Println(\"blindSleep 干完了整段:\", d)\n}\n\n// 自己 select Done：到期立刻返回，剩下的活不做了\nfunc awareSleep(ctx context.Context, d time.Duration) bool {\n\tselect {\n\tcase <-time.After(d):\n\t\tfmt.Println(\"awareSleep 按时干完\")\n\t\treturn true\n\tcase <-ctx.Done():\n\t\tfmt.Println(\"awareSleep 被打断:\", ctx.Err())\n\t\treturn false\n\t}\n}\n\nfunc main() {\n\tctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)\n\tdefer cancel() // 提前 cancel 会停掉定时器，并把节点从父上摘掉\n\n\tblindSleep(ctx, 120*time.Millisecond) // 超时 70ms 之后才返回\n\tawareSleep(ctx, 120*time.Millisecond) // ctx 已取消，立刻返回\n\n\t// 不等定时器到点，主动提前取消\n\tctx2, cancel2 := context.WithTimeout(context.Background(), time.Hour)\n\tcancel2()\n\tfmt.Println(\"提前取消:\", ctx2.Err())\n\n\t// 已经取消的 ctx 派生子节点，子节点一出生就是取消态\n\tchild, cancelChild := context.WithCancel(ctx2)\n\tdefer cancelChild()\n\tfmt.Println(\"子节点继承取消:\", child.Err())\n}\n\n// 预期输出（依据 context 包文档：Done 关闭后 Err 返回 Canceled / DeadlineExceeded）\n//   blindSleep 干完了整段: 120ms\n//   awareSleep 被打断: context deadline exceeded\n//   提前取消: context canceled\n//   子节点继承取消: context canceled",
+      "codeLang": "go",
+      "tips": [
+        "`WithTimeout` 的 cancel 必须 defer：它同时停定时器、把节点从父上摘掉。",
+        "任何可能阻塞几十毫秒以上的调用，先问一句「它能被 ctx 打断吗」。",
+        "优先用带 ctx 的库版本：`http.NewRequestWithContext`、`db.QueryContext`、`exec.CommandContext`。",
+        "超时值在最外层定一次往下传，别每层各设一个，导致实际生效的是最宽松的那个。"
+      ],
+      "pitfalls": [
+        "只 `WithTimeout` 不改阻塞调用：超时后工作照跑，连接关了还在算，CPU 白烧。",
+        "循环外 `select` 一次就算「支持取消」：每轮长任务内部还要再判 `ctx.Err()`。",
+        "返回前不检查 `ctx.Err()`：把超时的半成品当成功写进缓存或数据库。"
+      ]
+    },
+    {
+      "title": "WithValue 只装请求域元数据，key 用未导出类型",
+      "body": "`WithValue` 只有一个合理用途：**把「这一次请求的身份」带下去**——trace id、认证后的用户/租户、请求语言；共同特征是只读、体积小、生命周期等于这次请求、由入口一次写入。\n\nkey 必须用**自定义的未导出类型**，比如 `type traceKey struct{}`。`Value` 的键比较就是 `==`：**拿 `string` 当 key，两个互不认识的包用了同一个字符串就会撞车**，读到别人的值或自己被覆盖，编译期毫无提示；换成未导出类型后，别的包连这个类型都造不出来（`staticcheck` 的 `SA1029`）。\n\n`Value` 返回 `any`，每次都要断言，所以包内封一对 `WithTraceID` / `TraceID`。不该放的三类东西：**可选参数**（依赖从签名消失）、**依赖注入**（db、logger 走构造函数）、**可变大对象**（谁都能改，还跟着 ctx 活着）。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n)\n\n// 未导出类型做 key：别的包造不出同类型的值，撞不上\ntype ctxKey struct{ name string }\n\nvar (\n\ttraceKey  = ctxKey{\"trace_id\"}\n\ttenantKey = ctxKey{\"tenant\"}\n)\n\nfunc withTrace(ctx context.Context, id string) context.Context {\n\treturn context.WithValue(ctx, traceKey, id)\n}\n\nfunc traceFrom(ctx context.Context) (string, bool) {\n\tid, ok := ctx.Value(traceKey).(string) // Value 返回 any，每次都要断言\n\treturn id, ok\n}\n\nfunc main() {\n\tctx := withTrace(context.Background(), \"trace-7f3a\")\n\tctx = context.WithValue(ctx, tenantKey, \"acme\")\n\n\tif id, ok := traceFrom(ctx); ok {\n\t\tfmt.Println(\"trace =\", id)\n\t}\n\tfmt.Println(\"tenant =\", ctx.Value(tenantKey))\n\n\t// 另一个包用裸字符串 \"trace_id\" 存了别的东西\n\tother := context.WithValue(context.Background(), \"trace_id\", 12345)\n\tmerged := withTrace(other, \"trace-real\")\n\tfmt.Println(\"字符串 key 那条还活着:\", merged.Value(\"trace_id\"))\n\tfmt.Println(\"我们的 key 单独存在:\", merged.Value(traceKey))\n}\n\n// 预期输出（依据 context 包文档：Value 沿父链查找，键按 == 比较）\n//   trace = trace-7f3a\n//   tenant = acme\n//   字符串 key 那条还活着: 12345\n//   我们的 key 单独存在: trace-real",
+      "codeLang": "go",
+      "tips": [
+        "key 用 `type ctxKey struct{}` 这类未导出类型，别用裸 string（staticcheck SA1029）。",
+        "包内封一对 `WithXxx` 与 `Xxx(ctx)`，把 key 和类型断言藏起来，调用方看不到 `any`。",
+        "只在入口 `WithValue`，中间层只读不写，值从哪来才查得清。",
+        "加一个普通参数就能解决的事，不要绕 ctx。"
+      ],
+      "pitfalls": [
+        "用裸字符串当 key（比如 user_id）：另一个包恰好用同一个字符串，读到别人的值，编译期没有任何提示。",
+        "用 ctx 传可选参数：签名看不出依赖，调用方忘了设置只会拿到零值而不是报错。",
+        "把 `*sql.DB`、大 `[]byte` 塞进 ctx：依赖隐形，内存还跟着 ctx 的生命周期走。"
+      ]
+    },
+    {
+      "title": "三种真实形态：取消链断在哪一层",
+      "body": "**形态一：ctx 进了 struct 字段。** 构造函数手里只有 `context.Background()`，为了「让方法也能取消」就存进字段。表现有两种：请求 A 取消后，同一实例上后来的请求一起收到 `context.Canceled`；或者反过来**永远取消不掉**。容易发生是因为构造时拿不到请求 ctx，方法签名又不好改。\n\n**形态二：链路中间 `context.Background()` 把传播截断。** 典型位置是老代码、第三方 SDK 的 wrapper、`go func()` 里面。表现：上游已超时、客户端已断开，下游还在打 DB，压测时 goroutine 数只涨不落。它隐蔽在**编译通过、单测通过、日志里还有超时记录**——超时之后照样把整件事做完。\n\n**形态三：设了 Deadline 却从不检查 `Done()`。** 日志里有 `context deadline exceeded`，同一请求的后续步骤照样执行、照样写库。\n\n共同点：**取消链断掉的地方不会报错**。排查从入口往下 grep 四类位置——业务层的 `context.Background()`、作为 struct 字段的 `context.Context`、后面没有 `defer cancel` 的 `WithTimeout`、没把 ctx 传进去的 `go func()`。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n)\n\ntype repo struct{}\n\n// 错误形态：中间层就地造根，取消链在这里断掉\nfunc (repo) queryAll() {\n\tctx := context.Background() // 与调用方的取消彻底失联\n\tselect {\n\tcase <-time.After(80 * time.Millisecond):\n\t\tfmt.Println(\"repo.queryAll 仍跑完了（调用方早已超时）\")\n\tcase <-ctx.Done(): // 永不就绪：Background() 的 Done() 返回 nil\n\t\tfmt.Println(\"不会打印\")\n\t}\n}\n\n// 正确形态：ctx 一路透传，上游取消后立刻返回\nfunc queryAll(ctx context.Context) error {\n\tselect {\n\tcase <-time.After(80 * time.Millisecond):\n\t\treturn nil\n\tcase <-ctx.Done():\n\t\treturn ctx.Err()\n\t}\n}\n\nfunc main() {\n\treqCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)\n\tdefer cancel()\n\n\tfmt.Println(\"透传 ctx 的版本:\", queryAll(reqCtx))\n\n\tr := repo{}\n\tdone := make(chan struct{})\n\tgo func() { // 这里也没把 reqCtx 传下去\n\t\tr.queryAll()\n\t\tclose(done)\n\t}()\n\t<-done // 即便此刻 reqCtx 早已到期，queryAll 也拦不住\n\tfmt.Println(\"reqCtx.Err() =\", reqCtx.Err())\n}\n\n// 预期输出（依据 context 包文档：Background 的 Done 返回 nil，该 select 分支永不就绪）\n//   透传 ctx 的版本: context deadline exceeded\n//   repo.queryAll 仍跑完了（调用方早已超时）\n//   reqCtx.Err() = context deadline exceeded",
+      "codeLang": "go",
+      "tips": [
+        "排查「超时后还在跑」：从 handler 往下 grep `context.Background()`，找到的就是断点。",
+        "每个请求在最外层派生一次 ctx，全链路只传这一个，中途不新建根。",
+        "`defer cancel()` 和检查 `ctx.Err()` 是两件事，两件都要做。",
+        "跨 goroutine 起后台任务时把 ctx 一起传进去，否则它变成孤儿。"
+      ],
+      "pitfalls": [
+        "`go func(){ ... }()` 里不接 ctx：父请求取消后这个 goroutine 泄漏，直到自己跑完。",
+        "wrapper 里用 `Background()` 重起一个 1 小时超时：外层 30s 到期后内层照跑，实际生效的是宽松的那个。",
+        "只在最外层检查 `ctx.Err()`：中间层已经把半成品落库了。"
+      ]
+    }
+  ]
+}

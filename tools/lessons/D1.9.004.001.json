@@ -1,0 +1,81 @@
+{
+  "kp_id": "D1.9.004.001",
+  "sections": [
+    {
+      "title": "match 是表达式，穷尽性把「漏一个变体」变成编译错误",
+      "body": "`match` 的每个分支都是表达式，整个 `match` 也有值，可以直接 `let total = match kind { ... };`。两条硬约束随之而来：**各分支类型必须一致**（一边 `f64`、一边 `String`，报类型不匹配）；**必须覆盖被测值的所有可能**——编译器按类型枚举全部变体逐项核对，漏一个就是 `error[E0004]: non-exhaustive patterns`。\n\n代价在改动时显形：给 `enum Payment` 加一个 `Refund`，写了 `_ => ...` 的 match 一声不吭，新变体静静落进兜底分支；没写 `_` 的当场编译失败，把该改的地方逐个列给你。所以 `_` 是**用一次编译错误换一次运行时静默错**——自己 crate 的 enum 上兜底基本是技术债，只有外部 crate 标了 `#[non_exhaustive]` 的枚举（或 `u8` 这类开放值域）才必须写 `_`：对方加变体不破坏你的编译，代价是你永远收不到提醒。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\nenum Payment {\n    Card(String),\n    Cash,\n    Refund(String),   // 后来新增的变体\n}\n\nfn fee(p: &Payment) -> f64 {\n    match p {\n        Payment::Card(_) => 0.02,\n        Payment::Cash => 0.0,\n        // 这里若漏掉 Refund，就是 error[E0004]: non-exhaustive patterns\n        // 补一行 _ => 0.0 能过编译，但 Refund 从此静默走进兜底分支\n    }\n}\n\nfn main() {\n    let mut total = 0.0;\n    for p in [Payment::Cash, Payment::Card(String::from(\"visa\"))] {\n        total += fee(&p);\n    }\n    println!(\"{total}\");\n}",
+      "codeLang": "rust",
+      "tips": [
+        "先问「这个 enum 以后会不会加变体」：会加就别写 `_`，让编译器替你列出所有改动点。",
+        "各分支类型不一致时，让每个分支返回同一个结构体或 `Result`；不要各分支 `println!` 完返回 `()`，那等于把值丢在分支里。",
+        "`#[non_exhaustive]` 的枚举必须写 `_`，但要把它当「未来变体的兜底」，别塞只对一个变体有意义的逻辑。"
+      ],
+      "pitfalls": [
+        "给自己的 enum 加兜底 `_ => {}`：新增变体时编译通过，新值悄悄落进兜底分支（退款按普通支付算手续费就是这么来的），且没有任何告警。",
+        "以为 `match` 是语句，于是在每个分支里赋值给同一个外部变量——`match` 有值，`let x = match ...;` 更短，也能让类型不一致立刻暴露。"
+      ]
+    },
+    {
+      "title": "可反驳与不可反驳：let 只收保证成立的模式",
+      "body": "**不可反驳**的模式保证一定匹配：`let Point { x, y } = p;`、函数参数。`let` 只收这类——名字得在**每条路径**上存在。`let Some(y) = opt;` 报 `error[E0005]: refutable pattern in local binding`，实质是「`None` 那条路上 `y` 不存在」。\n\n**可反驳**的模式允许失败，只能待在「失败有去处」的位置：`match` 分支、`if let`、`while let`。\n\n`if let` 的缺口在**早退**：失败要 `return` 时只能写 `let v = match r { Ok(v) => v, Err(_) => return };`。`let-else`（Rust 1.65）补的就是这个：`let Ok(v) = r else { return; };`。\n\n约束：**`else` 块必须发散**（类型 `!`）：`return`、`panic!`、`continue`、`break`。写成 `else { () }` 编译不过——后面的代码默认「绑定已成立」，`else` 若能走完，那段代码就拿着不存在的 `v` 往下跑。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\nenum Cfg { Port(u16), Host(String) }\n\nfn port_of(cfg: Option<Cfg>) -> u16 {\n    let Some(Cfg::Port(p)) = cfg else {\n        return 8080;                      // else 必须发散：失败就提前返回\n    };\n    p\n}\n\nfn main() {\n    let mut sum = 0u16;\n    for raw in [\"80\", \"x\", \"443\"] {\n        let Ok(v) = raw.parse::<u16>() else { continue };   // continue 也是发散\n        sum += v;\n    }\n    println!(\"{sum} {}\", port_of(Some(Cfg::Port(80))));\n}",
+      "codeLang": "rust",
+      "tips": [
+        "记一句判据：`let` 要求保证成功，`if let` / `while let` / `match` 允许失败。",
+        "`let-else` 的 `else` 里只能写发散的东西；想把失败记进日志后继续，就先 `if let` 再处理。",
+        "`?` 要求函数返回 `Result` 或 `Option`，`let-else` 没这个限制，`fn main` 里也能用，这是它在解析、取首元素时更顺手的原因。"
+      ],
+      "pitfalls": [
+        "`let Some(x) = map.get(k);` 报 E0005，改法不是补 `unwrap()`，而是 `let Some(x) = map.get(k) else { return ... };`。",
+        "在 `else` 块里 `log::warn!(...)` 之后指望继续执行——`else` 块类型必须是 `!`，编译直接失败。"
+      ]
+    },
+    {
+      "title": "解构的组合：嵌套、`..`、`@` 与 `|`",
+      "body": "模式描述的是**数据的形状**，能一路拆：`Message::Move { to: Point { x: 0, y }, .. }` 同时拆枚举、拆 struct 并绑出 `y`；字段名与变量名相同就写 `Point { x, y }`（shorthand）。\n\n- `..` **忽略剩余**：`Point { x, .. }`。被 `..` 吸收的字段**不会移动**，`let Point { x, .. } = p;` 之后 `p.y` 照样能用——最小的部分移动。\n- `@` **绑定同时测试**：`n @ 1..=5` 既要求落范围，又把整个值绑成 `n`。\n- `|` **或模式**：`Some(1) | Some(2)` 共享分支体，硬约束是**每个备选绑定同名同类型**；`Some(y) | None` 报 `error[E0408]`，`(0, y) | (y, 0)` 合法（两边 `y` 同位置同类型）。\n\n范围 `..=` 只收**字符与整数字面量**：`'a'..='z'`、`1..=5` 可以；`0.0..=1.0` 只能改写为 guard，`1..=n` 也不行。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\nstruct Point { x: i32, y: i32 }\n\nenum Message {\n    Quit,\n    Move { to: Point },\n    Write(String),\n}\n\nfn main() {\n    let mut hits = 0;\n    let msgs = [\n        Message::Quit,\n        Message::Move { to: Point { x: 0, y: 7 } },\n        Message::Write(String::from(\"hello!\")),\n    ];\n\n    for m in &msgs {\n        match m {\n            // 嵌套解构 + field shorthand；y 绑定成 &i32\n            Message::Move { to: Point { x: 0, y } } => hits += *y,\n            // .. 吸收剩余字段，to 仍可整体使用\n            Message::Move { to, .. } => hits += to.x,\n            // @ 同时绑定与匹配\n            q @ Message::Quit => { let _ = q; hits -= 1; }\n            // guard：只借用判断，不消费 s\n            Message::Write(s) if s.len() > 5 => hits += 100,\n            Message::Write(_) => {}\n        }\n    }\n    println!(\"{hits}\");\n}",
+      "codeLang": "rust",
+      "tips": [
+        "字段名和变量名一致就写 shorthand（`Point { x, y }`），别写 `x: x`。",
+        "只要一部分字段就用 `..`：比逐个绑出来更短，也不会顺手 move 掉根本不用的字段。",
+        "`|` 的每个备选都要交出同样的绑定；交不出来就拆成两个分支，硬凑的 `|` 只会换来 E0408。"
+      ],
+      "pitfalls": [
+        "`Some(y) | None` 想省一个分支，报 E0408——`None` 里根本没有 `y`，这不是编译器挑剔，是分支体真的没法用 `y`。",
+        "用 `0.0..=1.0` 匹配评分区间：范围模式不收浮点，只能改成 guard，或把评分换成整数（千分位）再匹配。"
+      ]
+    },
+    {
+      "title": "guard 与引用：match 到底绑出值还是引用",
+      "body": "把 `&Payment` 交给 `match`、分支写 `Payment::Card { amount, .. }`，绑出来的 `amount` 是 `&u64`——**默认绑定模式**从 `move` 变成 `ref`，这就是 match ergonomics。\n\n- scrutinee 是**引用**（`&p`、`self`）→ 绑出来是引用，原值照常用。\n- scrutinee 是**拥有所有权的值**且字段**非 `Copy`** → 字段被 move 进分支，`Card { holder, .. } => holder` 拿走 `String` 后 `p` 部分不可用；要留住就 `match &p` 或加 `ref`。\n\n2024 edition（RFC 3627）收紧：默认模式非 `move` 时写 `mut`、`ref` 都是错误。2021 里 `let [x, mut y] = &[(), ()];` 的 `y` 是 `()` 而非 `&()`——`mut` 把绑定模式重置回 `move`。\n\n**guard** 是分支后的 `if`，只在借用上工作：guard 可能对同一值反复求值、移动只能一次，`if takes(amount)` 就编不过。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\nenum Payment {\n    Card { holder: String, amount: u64 },\n    Cash(u64),\n}\n\nimpl Payment {\n    fn amount(&self) -> u64 {\n        // self 是 &Payment：amount / v 都绑成引用，不移动\n        match self {\n            Payment::Card { amount, .. } => *amount,\n            Payment::Cash(v) => *v,\n        }\n    }\n\n    fn take_holder(self) -> Option<String> {\n        // self 按值传入：holder 被 move 出来，之后整个 self 不可用\n        match self {\n            Payment::Card { holder, .. } => Some(holder),\n            Payment::Cash(_) => None,\n        }\n    }\n}\n\nfn main() {\n    let mut p = Payment::Cash(10);\n    let a = p.amount();                     // 只借用，p 还能用\n    p = Payment::Card { holder: String::from(\"li\"), amount: 2000 };\n    let h = p.take_holder();                // p 在这里被 move\n    println!(\"{a} {h:?}\");                  // 之后不能再写 p.amount()\n}",
+      "codeLang": "rust",
+      "tips": [
+        "判断会不会 move，只看两点：scrutinee 是 `&T` 还是 `T`，字段是不是 `Copy`。",
+        "在 `impl` 里 `match self` 得到的是引用绑定；真想拿走字段就在签名上收 `self`，`match *self` 会被拒绝（不能移出借用）。",
+        "guard 里只做借用判断：`if amount.is_empty()` 可以，`if takes(amount)` 编译不过。",
+        "guard 为假不等于「这个变体处理完了」：后面同变体的分支照样会被试，顺序写反就是逻辑错。"
+      ],
+      "pitfalls": [
+        "以为 `match p` 一定 move：`p` 是引用时绑出来就是引用，原值仍可用；反过来 `match self.kind`（非 `Copy` 字段）把字段移出自 `self`，报 cannot move out 一类错误。",
+        "在 2024 edition 里给引用绑定写 `mut` 想把它变成值：直接编译错误，RFC 3627 取消了这个重置。"
+      ]
+    },
+    {
+      "title": "三个真会犯的错：错误码、成因、修法",
+      "body": "**错误一：`let` 用可反驳模式 → `error[E0005]`。** `let Ok(v) = raw.parse::<u16>();` 报 refutable pattern in local binding，点名 `Err(_)` not covered。为什么常见：取 `first()`、解析后顺手 `let Some(x) = ...`——动态语言里失败抛异常，Rust 里得先承认。修法：`let ... else { return ... };`。\n\n**错误二：改 enum 忘了改 match → `error[E0004]`。** 加 `Refund` 后报 non-exhaustive patterns。麻烦在于**它不会出现在所有地方**：写过 `_ => ...` 的 match 一条不报，新变体落进兜底分支。\n\n**错误三：`|` 合并分支 → `error[E0408]` 或类型不一致。** `Some(y) | None => use(y)` 报 variable y from pattern #1 is not bound in pattern #2；两边都绑 `y` 但一边 `i32` 一边 `&str`，报同名变量类型不同。成因：以为 `|` 是逻辑或，其实它要求每个备选交出同样的东西。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\nenum Payment { Card(u64), Cash(u64), Refund(u64) }\n\nfn fee(p: &Payment) -> u64 {\n    match p {\n        Payment::Card(a) => *a / 50,\n        Payment::Cash(_) => 0,\n        // 漏掉 Refund：error[E0004] non-exhaustive patterns: Refund not covered\n    }\n}\n\nfn main() {\n    let raw = \"80\";\n    // 写成 let Ok(port) = raw.parse::<u16>(); 就是 error[E0005]\n    let Ok(port) = raw.parse::<u16>() else { return };\n\n    let mut total = 0u64;\n    match Some(total) {\n        // error[E0408]：y 没有在 None 里绑定\n        Some(y) | None => total += y,\n    }\n    println!(\"{port} {total}\");\n}",
+      "codeLang": "rust",
+      "tips": [
+        "E0005、E0004、E0408 的共同点：模式与数据的形状对不上，先读文案点名的那个变体或变量。",
+        "写完 match 先把 `_` 删掉编译一次：能过说明真穷尽了，过不了的地方就是该补的分支。",
+        "把「模式匹配的错误」与「`Result` 的错误处理策略」分开看：前者是编译期结构问题，后者是运行时数据问题。"
+      ],
+      "pitfalls": [
+        "为消 E0004 顺手加 `_ => {}`，等于把编译期检查换成空实现，新增变体从此静默。",
+        "把 E0408 当成「两个分支要写一样」：它说的是绑定不一致，修法是把分支拆开，不是硬补一个 `y`。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,86 @@
+{
+  "kp_id": "D1.12.007.001",
+  "sections": [
+    {
+      "title": "父子一层只有两条通道：props 下行、emit 上行，v-model 是把两条写在一行的语法糖",
+      "body": "父子一层最常用，因为它是唯一**默认存在**的通道：父组件渲染时顺手把数据递下去，子组件连父组件是谁都不必知道。反向只有一条路——`emit` 抛出一个事件名加一份载荷，父组件接不接、接了改不改，子组件既不知道也管不着。这条不对称就是单向数据流的实现方式：**值只能从上面来，改动只能由上面做**。\n\n`v-model` 没有变出第三条通道，它只是让编译器替父组件把两行写出来：`<Child v-model=\"text\" />` 展开成 `:model-value=\"text\"` 加 `@update:model-value=\"text = $event\"`。所以用在自定义组件上等于签了一份两端自负的合同：子组件要声明 `modelValue` 用于显示，还要在值变化时 `emit('update:modelValue', v)`。只做前半段，输入框里打得进字，但父组件那份数据没动，下次重渲染就弹回原值；只做后半段，通知发出去了却没有 prop 可显示，界面一直是空的。\n\n两端容易只实现一半，因为它们分落在两个文件里，而 `v-model` 在模板上只是一个等号。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// v-model 编译后只剩两端：modelValue 属性下行、update:modelValue 事件上行。\n'use strict';\n\n// 1) <Child v-model=\"text\" /> 在模板里是一个等号，编译后是两条\nconsole.log('v-model 展开 -> props.modelValue + onUpdate:modelValue');\n\n// 2) 子组件：要显示的值只能从 props 读，改动一律 emit\nfunction Child(props, emit) {\n  return {\n    view() { return '<input value=\"' + props.modelValue + '\">'; },\n    type(v) { emit('update:modelValue', v); },\n  };\n}\n\n// 3) 父组件：state 下行、监听上行；两处缺一处，回路就断\nfunction Parent(handlers) {\n  const state = { text: 'vue' };\n  const emit = (name, payload) => {\n    const fn = handlers[name];\n    if (fn) fn(state, payload);\n  };\n  const render = () => {\n    const child = Child({ modelValue: state.text }, emit);\n    return { child, html: 'parent(' + state.text + ') > ' + child.view() };\n  };\n  return {\n    state,\n    render,\n    type(v) { render().child.type(v); },\n  };\n}\n\nconst full = Parent({ 'update:modelValue': (s, v) => { s.text = v; } });\nfull.type('vue3');\nconsole.log('两端都实现 ->', full.render().html);\n\nconst half = Parent({});                       // 忘了接 update:modelValue\nhalf.type('vue3');\nconsole.log('少了上行   ->', half.render().html);\nconsole.log('父组件数据 ->', half.state.text);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "自定义组件先写 `emit('update:modelValue', v)` 这一端，再写 `modelValue` 的显示：上行接好后，值到底有没有传出去一眼能看出来。",
+        "`v-model:page=\"p\"` 展开成 `:page` 加 `update:page`，多个字段的表单用它比塞一个对象 prop 清楚得多。",
+        "排查「v-model 不生效」先分辨断在哪端：在父组件模板里临时手写 `@update:model-value=\"console.log\"`，打不出来就是子组件没 emit。"
+      ],
+      "pitfalls": [
+        "自定义组件上只写了 `:model-value`（或只声明了 prop 没 emit）：能显示不能改，父组件的值停在初始值，用户输入的东西下一次渲染就消失。",
+        "把 `v-model` 绑到一个只有 getter 的 computed 上：输入时 dev 控制台警告 Write operation failed，界面值纹丝不动。",
+        "子组件想省掉 emit，直接给 `props.modelValue = v`：dev 期告警并被丢弃，表现和「没实现上行」完全一样，很难往这行赋值上想。"
+      ]
+    },
+    {
+      "title": "跨层级用 provide/inject：往上找最近的提供者，响应性得自己带上",
+      "body": "三层以上还靠 props 一层层往下传，中间那几层会被迫声明自己根本不用的 prop，签名一改，整条链跟着改。`provide/inject` 换掉的就是这串透传。\n\n它**不是全局注册表**：`inject` 从当前组件沿父链往上找，遇到第一个提供者就停下，找不到才用默认值。所以同一个 key 在两支子树上能有不同答案，兄弟子树之间互相看不见：提供者在谁门下，就只有它的后代拿得到。key 用 `Symbol` 并放在单独模块里 import 同一个：字符串 key 一旦重名不会报错，只会安静地拿到别人那份。\n\n响应性要自己带上：`provide` 在执行 setup 时只跑一次，交出去的就是那一刻的东西。传 `count.value` 是一个数字，之后 count 怎么变它都不动，下游永远显示 0；传 `count` 这个 ref 本身，下游拿到同一个盒子，`.value` 始终最新，Vue 也能在渲染时把依赖记上——这也是 provide 一个普通对象、之后改它的字段界面不更新的原因：读的那次没有 getter 可记。`inject` 一律给默认值，组件才能脱离提供方单独渲染。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// provide/inject 是沿父链「往上找最近的提供者」，找不到才用默认值。\n'use strict';\n\nconst ThemeKey = Symbol('theme');\nconst CountKey = Symbol('count');\nconst ref = (v) => ({ _v: v, get value() { return this._v; }, set value(n) { this._v = n; } });\n\nfunction component(name, parent, provides = []) {\n  return { name, parent, provides: new Map(provides) };\n}\n\n// inject：从自己这一层往上走，遇到第一个提供者就停\nfunction inject(c, key, fallback) {\n  for (let p = c; p; p = p.parent) if (p.provides.has(key)) return p.provides.get(key);\n  return fallback;\n}\n\nconst count = ref(0);\nconst app = component('App', null, [\n  [ThemeKey, { color: 'red' }],\n  [CountKey, count],                            // 交出去的是 ref 本身\n  ['theme', '别人用字符串 key 提供的那份'],\n]);\nconst layout = component('Layout', app, [[ThemeKey, { color: 'blue' }]]);\nconst leaf = component('Leaf', layout);\n\nconsole.log('leaf 的 theme ->', inject(leaf, ThemeKey, null).color);\nconsole.log('leaf 的字符串 theme ->', inject(leaf, 'theme', '(没有)'));\nconsole.log('leaf 的 count ->', inject(leaf, CountKey, ref(-1)).value);\n\n// 另一支子树把 count.value 交出去：那一刻是数字 0\nconst snapshot = component('Snapshot', null, [['count', count.value]]);\nconst snapshotLeaf = component('SnapshotLeaf', snapshot);\n\ncount.value = 7;\nconsole.log('count.value = 7 之后 ->', inject(leaf, CountKey, ref(-1)).value);\nconsole.log('交出去的是 .value ->', inject(snapshotLeaf, 'count', '(没有)'));\nconsole.log('theme 快照 ->', inject(leaf, ThemeKey, null).color);\n\n// 没人提供时，默认值让组件能独立渲染\nconsole.log('孤立组件的默认值 ->', inject(component('Orphan', null), CountKey, '(默认 0)'));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "key 写成 `Symbol('form')` 放在 `filter-context.js` 里导出，提供方和消费方 import 同一个；写字符串 `'form'` 迟早和第三方组件的 key 撞。",
+        "provide 传「能力」不传「数据」：`{ validate, reset }` 这类方法集合适配它，一份被多处读写的业务数据该进 store。",
+        "想给下游只读值就 provide `readonly(count)`：下游写 `.value` 会告警，比靠注释约束可靠。",
+        "默认值需要新建实例时传工厂：`inject(K, () => new Foo(), true)`；直接给对象字面量，又变成所有实例共享一份。"
+      ],
+      "pitfalls": [
+        "provide 一个普通对象、下游改它的字段：界面不重渲染，因为那份值没被响应式包着，改了也没人知道。",
+        "`provide('count', count.value)`：交出去的是数字快照，下游永远读到提供时那一刻的值，父组件加到 99 也一样。",
+        "指望 provide/inject 让两个兄弟互相通信：兄弟之间没有祖先关系，A 提供的值 B 永远 inject 不到，只能提到公共父级再各拿一份。"
+      ]
+    },
+    {
+      "title": "插槽：位置归子组件、内容归父组件，作用域插槽是唯一把数据反着递回去的通道",
+      "body": "插槽把「结构」和「内容」拆给两个作者：子组件决定内容放在哪、什么时候渲染，父组件决定放什么。默认插槽是一处 `<slot />` 占位；具名插槽让一个组件开放多个位置（`#header`、`#footer`），而且子组件可以写兜底内容——父组件不传时用自己那份，组件因此能独立成形。\n\n作用域插槽是三者里唯一把数据方向反过来的一条：子组件写 `<slot :row=\"row\" />`，父组件写 `#row=\"{ row }\"`。机制上就是**父组件把函数交给子组件，子组件在自己的循环里拿内部数据当参数调用它**，所以父组件拿到的是子组件那一刻的真实数据，却不知道它存在哪个变量里。它不改父组件的数据，也不是事件，但「子组件手里有数据、父组件决定怎么显示」这个需求只有它一个干净解法。\n\n反例是让父组件用模板 ref 去读子组件的 `rows`：要等挂载完才有值，读到的是内部实现，子组件改个字段名父组件就崩——这些在作用域插槽里都收进「参数」这一条契约。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// 插槽 = 父组件交函数、子组件决定何时调用；作用域插槽 = 调用时把内部数据当参数递回去。\n'use strict';\n\n// 父组件写的模板：三段内容，作用域插槽那段只描述「一行长什么样」\nconst parentSlots = {\n  header: () => '<h3>我的卡片</h3>',\n  default: () => '<p>父组件塞进来的正文</p>',\n  row: (item) => item.id + '. ' + item.name,\n};\n\n// 子组件：位置由它定，兜底由它写，内部数据也由它给\nfunction Card(props, slots) {\n  const head = slots.header ? slots.header() : '<h3>' + props.title + '</h3>';\n  const body = slots.default ? slots.default() : '<p>空</p>';\n  return '<section>' + head + body + '</section>';\n}\n\nfunction List(props, slots) {\n  const rows = props.items.map((it) => slots.row(it));   // 数据出自子组件，参数递给父模板\n  return '<ul>' + rows.map((r) => '<li>' + r + '</li>').join('') + '</ul>';\n}\n\nconsole.log('默认 + 具名 ->', Card({ title: '兜底标题' }, parentSlots));\nconsole.log('不传 header  ->', Card({ title: '兜底标题' }, { default: parentSlots.default }));\nconsole.log('作用域插槽   ->', List({ items: [{ id: 1, name: '键盘' }, { id: 2, name: '鼠标' }] }, parentSlots));\n\n// 父组件作用域里根本没有这份列表，它只写了「每行怎么拼」\nconsole.log('父模板单独调用 ->', parentSlots.row({ id: 9, name: '子组件传进来的' }));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "作用域插槽用 `v-bind=\"row\"` 传一整个对象，而不是把字段平铺成五个 prop：加字段时不破坏父组件的解构。",
+        "具名插槽一定写兜底内容：父组件漏传时界面至少有东西，组件也能在 Storybook 里单独渲染。",
+        "同一段内容要出现在两个插槽，用 `<template #row=\"{ row }\">` 包起来复用，别把模板复制两遍。"
+      ],
+      "pitfalls": [
+        "在作用域插槽里 `v-model=\"row.name\"`：拿到的是子组件内部对象本身，改它等于绕过 emit 直接改子状态，父组件并不知道数据变了。",
+        "子组件给插槽传了参数，父组件忘了写 `#row=\"{ row }\"` 就在模板里用 `row`：渲染时报 row is not defined。",
+        "把插槽当普通函数在 setup 里调用并缓存结果：`$slots` 不是响应式的，父组件换内容时缓存的那份不会更新。"
+      ]
+    },
+    {
+      "title": "四条通道怎么选：看数据归谁、跨几层、谁需要写它",
+      "body": "选通道看三件事：数据归谁、跨几层、谁要写它。\n\n- **只隔一层，读写明确**：props 下行 + emit 上行，要双向就加 `v-model`。\n- **只在这一支子树里被读到、中间层不关心**：provide/inject。它省掉透传，代价是没有「谁改的」记录，多个写者就不合适。\n- **兄弟组件**：先把状态提到最近公共父级，两边各收 props、各 emit；公共父级远到跨路由，或一份数据被三个不相干页面读写，才上升成 Pinia（见 D1.12.006.001）。\n\n另两类不该塞进组件通信。父组件要调子组件的方法：模板 `ref` 加 `defineExpose({ focus, reset })`，**暴露什么就只有什么**——`<script setup>` 默认封闭，不写它父组件拿到的是空壳。广播没有通道：Vue 3 删掉了实例上的 `$on`、`$off`、`$once`（`$emit` 还在），照 Vue 2 写的 `bus.$on` 直接抛 `TypeError`，要么换 `mitt`（卸载时记得 off），要么用 store。\n\n判据：**一份数据要被多处读写、且这些地方没有共同父级**时才值得进 store；只在自己子树里用的状态塞进去，就成了谁都能改的全局变量，跟「缩小写入面」正好相反。",
+      "code": "<!-- 本机无 Vue 运行时，模板为规范推导，未经实跑 -->\n<!-- 四件事摆在一组 SFC 里：v-model 两端、provide/inject、两种插槽、defineExpose -->\n\n<!-- filter-context.js：key 放单独模块，提供方和消费方 import 同一个 Symbol -->\n<script>\nexport const FilterKey = Symbol('filter')\n</script>\n\n<!-- FilterPanel.vue：提供方，同时是自定义 v-model 的接收端 -->\n<script setup>\nimport { computed, provide, ref } from 'vue'\nimport { FilterKey } from './filter-context'\n\nconst props = defineProps({ modelValue: { type: String, default: '' } })\nconst emit = defineEmits(['update:modelValue'])\n\n// 两端都在这里：get 读 props（下行），set 把新值 emit 回去（上行）\nconst keyword = computed({\n  get: () => props.modelValue,\n  set: (v) => emit('update:modelValue', v),\n})\n\n// provide 出去的是 ref/computed，下游才跟得上\nprovide(FilterKey, { keyword, clear: () => emit('update:modelValue', '') })\n\nconst inputEl = ref(null)\nfunction focus() { inputEl.value && inputEl.value.focus() }\ndefineExpose({ focus })        // 只开放 focus，其余成员父组件一概看不见\n</script>\n\n<template>\n  <div class=\"panel\">\n    <slot name=\"header\" :current=\"keyword\">默认标题</slot>   <!-- 具名插槽 + 兜底内容 -->\n    <input ref=\"inputEl\" v-model=\"keyword\" />\n    <slot />                                                <!-- 默认插槽 -->\n  </div>\n</template>\n\n<!-- SearchField.vue：inject 消费方。给了默认值，所以能脱离面板单独渲染 -->\n<script setup>\nimport { inject, ref } from 'vue'\nimport { FilterKey } from './filter-context'\n\nconst filter = inject(FilterKey, null)             // 没有 provider 时是 null，不是报错\nconst local = ref('')\nconst keyword = filter ? filter.keyword : local    // 孤立使用时退回自己的状态\n</script>\n\n<template>\n  <input v-model=\"keyword\" @keyup.enter=\"filter && filter.clear()\" />\n</template>\n\n<!-- App.vue：父组件一侧，v-model 与作用域插槽都在这里收口 -->\n<script setup>\nimport { ref } from 'vue'\nconst keyword = ref('')\nconst panel = ref(null)                  // 模板 ref：拿到子组件实例\nfunction focusPanel() { panel.value && panel.value.focus() }   // 只调得到 defineExpose 露出的\n</script>\n\n<template>\n  <FilterPanel ref=\"panel\" v-model=\"keyword\">\n    <template #header=\"{ current }\">当前：{{ current }}</template>   <!-- 作用域插槽：current 由子组件给 -->\n    <p>父组件塞进来的正文（绑定的值是 {{ keyword }}）</p>            <!-- 默认插槽：内容归父 -->\n  </FilterPanel>\n</template>\n",
+      "codeLang": "html",
+      "tips": [
+        "先数写者：只有一个写者时，把状态提到公共父级比进 store 便宜；写者超过一两个、又分布在不相干的路由里，再上升。",
+        "模板 ref 只暴露命令式动作（focus / play / reset），别把子组件的整个 state 露出去，那等于把封装拆了。",
+        "provide 的对象里放方法时用箭头函数或 setup 里定义好的函数引用；依赖 `this` 的方法传下去会丢上下文。"
+      ],
+      "pitfalls": [
+        "父组件想改子组件的数据，直接 `panel.value.keyword = ''`：改不动（ref 代理只含 defineExpose 列出的成员），还让「数据归谁」变模糊。",
+        "用 `mitt` 做总线却只在 `onMounted` 里 `on`、没在 `onUnmounted` 里 `off`：组件销毁后回调继续执行，还拽着已销毁组件的闭包。",
+        "把只在一个页面里用的表单草稿放进 Pinia：等于给全应用开了写入口，页面一多就没人说得清是谁改的。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错：事件总线、事件名大小写、模板 ref 调不到方法",
+      "body": "**一、兄弟共享写成事件总线。** 照 Vue 2 的写法 `bus.$on('refresh', fn)`：Vue 3 里 `new Vue` 不存在，即便换成 `createApp({})` 的实例，`$on` 也是 `undefined`，跑到那行就是 `TypeError`。换成 mitt 忘了 `off` 则不崩，只是回调还在跑、还拽着已销毁组件的闭包。\n\n**二、事件名被 DOM 模板小写化。** `@my-event` 在 SFC 里被编译器 camelize 成 `onMyEvent`，`emit('myEvent')` 能命中；抄进 `index.html` 或 `template` 字符串，HTML 解析器先把属性名压成小写，监听器成了 `onmyevent`，`emit` 找不到就**什么都不发生**：不抛异常，dev 期最多一条「emitted event 未声明」告警。容易犯是因为它在 SFC 里能跑，换个环境就坏，坏法是静默。\n\n**三、ref 拿到子组件却调不到方法。** `panel.value.reset()` 报 `reset is not a function`：`<script setup>` 默认封闭，没 `defineExpose` 时父组件拿到的是裁剪过的代理。选项式 API 时代 `this.$refs.child.anything` 都能调，迁移时以为规则没变。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// 三个真实错误：Vue 3 上没有 $on、事件名被小写化、ref 拿到的是被裁剪过的对象。\n'use strict';\n\n// 1) 事件总线：实例只剩 $emit，$on/$off/$once 已从 Vue 3 移除\nconst vue3Instance = { $emit(name) { return name; } };\nconsole.log('实例上有 $on 吗 ->', typeof vue3Instance.$on);\ntry {\n  vue3Instance.$on('tick', () => {});\n} catch (e) {\n  console.log('老写法直接崩 ->', e.constructor.name + ': ' + e.message);\n}\n\n// 2) 事件名：emit 找 onMyEvent；DOM 模板把 @myEvent 小写化成 onmyevent\nconst toHandlerKey = (s) => 'on' + s[0].toUpperCase() + s.slice(1);\nconst camelize = (s) => s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());\nconst resolve = (props, event) =>\n  props[toHandlerKey(event)] || props[toHandlerKey(camelize(event))] || '没有这个监听';\n\nconst sfcProps = { [toHandlerKey(camelize('my-event'))]: 'save' };\nconst domProps = { [toHandlerKey('myevent')]: 'save' };\nconsole.log('SFC 里 @my-event ->', resolve(sfcProps, 'myEvent'));\nconsole.log('DOM 模板 @myEvent ->', resolve(domProps, 'myEvent'));\n\n// 3) 模板 ref：<script setup> 默认封闭，defineExpose 写什么才有什么\nfunction defineExpose(bindings, keys) {\n  const exposed = {};\n  for (const k of keys) exposed[k] = bindings[k];\n  return exposed;\n}\nconst bindings = { count: 0, reset() { return 'reset done'; }, _cache: {} };\nconst closed = defineExpose(bindings, ['count']);\nconst opened = defineExpose(bindings, ['count', 'reset']);\nconsole.log('没暴露 reset ->', typeof closed.reset);\nconsole.log('暴露了 reset ->', opened.reset());\n",
+      "codeLang": "javascript",
+      "tips": [
+        "迁移 Vue 2 代码先全局搜 `$on`、`$off`、`$once`、`$children`、`$listeners`：这五个在 Vue 3 里都没有了。",
+        "组件名 PascalCase、事件名 camelCase、模板里写 kebab-case，并让 lint 兜住：人手抄事件名出错时几乎没有提示。",
+        "`defineExpose` 的内容当公开 API 写注释：多暴露一个方法等于多承诺一份长期维护。"
+      ],
+      "pitfalls": [
+        "`bus.$on` 写在 setup 顶层：组件每重建一次就多注册一份回调，切换几次页面后一次点击触发好几遍。",
+        "事件名一半 camelCase 一半 kebab-case：在 SFC 里能跑，搬到 DOM 模板整条链静默失效，别靠一次次试出来。",
+        "以为 `defineExpose` 是给父组件「解锁全部」：它只开放列出的成员，其余的访问结果还是 `undefined`，报错依旧是 is not a function。"
+      ]
+    }
+  ]
+}

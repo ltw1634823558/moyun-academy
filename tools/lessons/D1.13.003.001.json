@@ -1,0 +1,100 @@
+{
+  "kp_id": "D1.13.003.001",
+  "sections": [
+    {
+      "title": "$_POST 里没有数字，只有字符串",
+      "body": "用户在 `<input type=\"number\" name=\"qty\">` 里填 3，提交后 `$_POST['qty']` 拿到的是**字符串** `\"3\"`。前端 min、required 只管体验，攻击者一条 curl 就能发任意内容，包括 `qty[]=1` 把值变成**数组**——期待字符串的地方收到 array，PHP 8 的 strlen() 抛 TypeError。\n\n所以第一步不是「过滤有害字符」，而是**按格式接受**：`is_string()` 拦住数组，`filter_var()` 配 `FILTER_VALIDATE_INT` 加 min_range，判断只写 `=== false`——`0` 和 `\"0\"` 都合法，写成 `if (!$qty)` 会把 0 当错误吞掉。\n\n黑名单永远漏：strip_tags、addslashes 挡不住编码变形和新标签，还会弄脏合法数据。枚举用 `in_array(..., true)`，标识符用全锚定正则——能穷举的穷举，不能穷举的定格式。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\ndeclare(strict_types=1);\n\n$raw = $_POST['qty'] ?? null;\nif (!is_string($raw)) {                  // qty[]=1 会变成数组，先拦结构\n    exit('参数结构非法');\n}\n\n$qty = filter_var($raw, FILTER_VALIDATE_INT, [\n    'options' => ['min_range' => 1, 'max_range' => 99],\n]);\nif ($qty === false) {                    // 0 合法，绝不能写 if (!$qty)\n    exit('数量必须是 1~99 的整数');\n}\n\n$sort = $_POST['sort'] ?? '';\n$allowed = ['price_asc', 'price_desc', 'newest'];\nif (!in_array($sort, $allowed, true)) {  // 严格比较，白名单枚举\n    $sort = 'newest';\n}\n\n$sku = $_POST['sku'] ?? '';\nif (!preg_match('/^[A-Za-z0-9_-]{1,32}$/D', $sku)) {   // 全锚定，D 拒尾随换行\n    exit('SKU 格式非法');\n}\n\nvar_dump($qty);                          // int(3)，已经是整数",
+      "codeLang": "php",
+      "tips": [
+        "`filter_var()` 失败返回 `false`，而 `0`、`\"0\"`、`0.0` 都可能合法，所以只能写 `=== false`；`empty()` 会把 0 判成空。",
+        "校验不通过就整体拒绝（400），不要「哪条通过用哪条」——半通过的表单最容易写出脏数据。",
+        "`filter_input(INPUT_POST, 'qty', FILTER_VALIDATE_INT)` 读原始输入，不受中途改写 `$_POST` 影响；但要做单元测试就得退回 `filter_var()`。"
+      ],
+      "pitfalls": [
+        "用 `is_numeric()` 当整数校验：它接受 `\"1e3\"`、`\" 12\"`、`\"+7\"`，而 `(int)\"1e3\"` 得到 1000。",
+        "直接 `(int)$_POST['id']` 强转：`\"12abc\"` 变 12、`\"abc\"` 变 0，非法输入被静默「修正」成一个合法 id。",
+        "用 `$_REQUEST`：它把 Cookie 也合并进来，`$_REQUEST['role']` 可能取自攻击者设置的 cookie，而不是表单。"
+      ]
+    },
+    {
+      "title": "CSRF 借的是浏览器自动带上的凭证",
+      "body": "CSRF 不用偷密码，也不用读 Cookie：浏览器会**自动**给目标站带上 Cookie。用户登录后台后打开攻击者页面，一个自动提交的表单就够了——服务端看到的请求与用户亲手点的没有区别。\n\n**状态变更只走 POST/PUT/DELETE**，服务端用 `$_SERVER['REQUEST_METHOD']` 校验；否则 `<img src=\"/delete?id=3\">` 一行 HTML 就能让已登录用户删数据。\n\n**一次性 token**：`random_bytes(32)` 生成、存进 `$_SESSION`、渲染成 hidden 字段、服务端用 `hash_equals()` 比对。token 必须**绑在会话上**——写进 Cookie、或对所有人下发同一个常量，攻击者自己领一个就能带上。`hash_equals()` 不能换 `==`：`'0e123' == '0e456'` 是 true。\n\nCookie 再加 `SameSite=Lax` 与 HttpOnly 做纵深防御，但替代不了 token。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\nsession_set_cookie_params([\n    'httponly' => true,\n    'secure'   => true,\n    'samesite' => 'Lax',              // 纵深防御，不能替代 token\n]);\nsession_start();\n\nif ($_SERVER['REQUEST_METHOD'] !== 'POST') {\n    http_response_code(405);\n    exit('状态变更必须用 POST');\n}\n\nif (empty($_SESSION['csrf'])) {\n    $_SESSION['csrf'] = bin2hex(random_bytes(32));   // 绑在会话上才有意义\n}\n$sent = $_POST['csrf'] ?? '';\nif (!is_string($sent) || !hash_equals($_SESSION['csrf'], $sent)) {\n    http_response_code(403);\n    exit('CSRF 校验失败');            // 失败即中止，不要只记日志继续跑\n}\n\n// 渲染表单的同一会话里输出 hidden 字段，value 用 htmlspecialchars 转义",
+      "codeLang": "php",
+      "tips": [
+        "token 用 `random_bytes()`，别用 `rand()`、`uniqid()`、`md5(time())`——都可预测或碰撞。",
+        "一次性 token（校验后 `unset`）适合转账这类操作；一会话一个 token 适合多标签页，代价是重放窗口变长。",
+        "token 放 hidden 字段，不要放 URL：query 会进 Referer、浏览器历史和访问日志。"
+      ],
+      "pitfalls": [
+        "用 `==` 比 token：`'0e123' == '0e456'` 是 true，校验形同虚设。",
+        "只在前端 JS 里加请求头、服务端不校验：攻击者直接发请求，前端那行等于注释。",
+        "登录表单本身不做 CSRF：攻击者能把受害者登录进自己的账号，之后受害者的操作全记在攻击者名下。"
+      ]
+    },
+    {
+      "title": "XSS 是输出时的上下文问题",
+      "body": "XSS 不是「输入里有没有标签」，而是**值被放进了哪种上下文**。同一个 `$name`：HTML 文本要转义；属性值要转义且外层带引号；href 要 `urlencode()` 并校验协议；script 块里要 JSON 编码。四处用同一套处理，必然有一处是洞。\n\n在**入库时** `htmlspecialchars()` 是错的：数据被永久污染。`O'Brien` 存成 `O&#039;Brien`，导出 CSV、调 API 都拖着实体，页面再转一次就是 `&amp;#039;`——用户看到字面量，这就是二次转义。存原始值，**输出时按上下文转义**。\n\nHTML 文本用 `htmlspecialchars($s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')`：`ENT_QUOTES` 连单引号一起转（默认只转双引号，用单引号包属性时就是洞），`ENT_SUBSTITUTE` 让非法 UTF-8 变替换字符而不是返回空串。属性外面的引号不能省。进 script 用 `json_encode()` 带 `JSON_HEX_TAG`，否则结束标签提前闭合脚本块。CSP 是第二道防线，替代不了输出转义。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\n$name = $_POST['name'] ?? '';\n$q    = $_GET['q'] ?? '';\n\n// 1) HTML 文本：单双引号都转，坏字节替换而不是整串变空\n$html = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');\n\n// 2) 属性值：外层那对引号不能省，里面按 HTML 规则转义\necho '<input type=\"text\" name=\"name\" value=\"' . $html . '\">';\n\n// 3) URL 参数：先 urlencode，再校验 scheme（挡 javascript: 伪协议）\necho '<a href=\"/search?q=' . urlencode($q) . '\">再搜一次</a>';\n\n// 4) 进脚本块：JSON 编码 + HEX 标志，结束标签不会提前闭合\n$js = json_encode($name, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);\necho '<script>const name = ' . $js . ';</script>';",
+      "codeLang": "php",
+      "tips": [
+        "给转义起个短名字 `e()`，让顺手输出比顺手转义更省事；否则总有同事直接写 `<?= $x ?>`。",
+        "页面出现空白块，多半是非法 UTF-8 让 `htmlspecialchars()` 返回了空串：加 `ENT_SUBSTITUTE`，再回头查数据来源。",
+        "富文本要的是白名单净化（如 HTMLPurifier），不是转义；两者混用会把用户想要的格式标签也变成字面量。"
+      ],
+      "pitfalls": [
+        "入库转义加出库再转，得到 `&amp;lt;`：编辑保存一次多一层，用户看到的是源码而不是文本。",
+        "只转义「看起来危险」的字段：搜索词、用户名、文件名、订单备注都会被回显，漏一个就是存储型 XSS。",
+        "拿 `strip_tags()` 当防护：`<a href=\"javascript:alert(1)\">x</a>` 标签留着、协议没动，照样能点。"
+      ]
+    },
+    {
+      "title": "上传：三个互不信任的判据",
+      "body": "`$_FILES` 给五元组：name、type、size、tmp_name、error。`type` 是浏览器**声称**的 MIME，curl 随便写；`name` 是原始文件名，含 `../` 就能路径穿越。可信的只有经过 `is_uploaded_file()` 验证的 `tmp_name`。\n\n`error` 要**逐项判断**：`0` 成功；`4` 是没文件（**表单漏写 enctype 也是 4**，很多人对着代码找半天，问题在 HTML）；`1`/`2` 超过 `upload_max_filesize` 或表单上限；`6`/`7` 是临时目录或写盘失败。全合并成一句「上传失败」，用户永远不知道是太大还是没选。\n\n`move_uploaded_file()` 不能换 `rename()`：前者确认源路径确实是本次请求的临时文件，后者会搬走被改成 /etc/passwd 的任意路径。\n\n类型看**内容**：`finfo` 读文件头，图片再用 `getimagesize()` 确认；落盘用 `random_bytes(16)` 命名，扩展名由 MIME 白名单映射，目录放 web 根之外且不可执行。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\n$f = $_FILES['avatar'] ?? null;\nif (!is_array($f) || !isset($f['error'])) {\n    exit('没有上传字段');\n}\n\nswitch ($f['error']) {\n    case UPLOAD_ERR_OK:        break;\n    case UPLOAD_ERR_NO_FILE:   exit('请选择文件');          // 4，也常因表单漏 enctype\n    case UPLOAD_ERR_INI_SIZE:                               // 1\n    case UPLOAD_ERR_FORM_SIZE: exit('文件超过大小限制');      // 2\n    default:                   exit('上传失败，错误码 ' . $f['error']);\n}\n\nif (!is_uploaded_file($f['tmp_name'])) {\n    exit('来源非法');                    // 别跳过这步直接 move\n}\n\n$mime = (new finfo(FILEINFO_MIME_TYPE))->file($f['tmp_name']);\n$ext  = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp'][$mime] ?? null;\nif ($ext === null || getimagesize($f['tmp_name']) === false) {\n    exit('只接受 jpeg/png/webp 图片');\n}\n\n$name = bin2hex(random_bytes(16)) . '.' . $ext;   // 弃用原始文件名\n$dir  = '/var/app/storage/uploads';               // web 根之外，不可执行\nif (!move_uploaded_file($f['tmp_name'], $dir . '/' . $name)) {\n    exit('保存失败');\n}",
+      "codeLang": "php",
+      "tips": [
+        "`upload_max_filesize`、`post_max_size`、`max_file_uploads` 要一起看：超出 `post_max_size` 时 `$_POST` 和 `$_FILES` 整个为空，连 error 码都拿不到，只能查 `$_SERVER['CONTENT_LENGTH']`。",
+        "文件存 web 根之外，下载走一个 `readfile()` 脚本，带 `Content-Disposition` 和 `X-Content-Type-Options: nosniff`。",
+        "给上传目录设配额与定期清理，磁盘被占满往往比被入侵更早发生。"
+      ],
+      "pitfalls": [
+        "用 `$f['name']` 拼路径：`../../config.php` 直接穿越，同名文件还会互相覆盖。",
+        "只查扩展名：`shell.php.jpg` 在某些 AddHandler 配置下照样被当 PHP 执行。",
+        "用 `copy()`/`rename()` 搬 `tmp_name`：绕过 `is_uploaded_file()`，攻击者能让你搬走服务器上任意文件。"
+      ]
+    },
+    {
+      "title": "PRG：让刷新不再重下单",
+      "body": "处理完直接 echo 结果页，用户按 F5 会看到「要不要重新提交」，点确定就再下一次单——重复下单、重复扣款都是这个写法。**PRG** 把它拆开：POST 只做业务，成功后发 `Location` 头再 `exit`，浏览器改用 GET 取结果页，刷新只是重新 GET。\n\n状态码用 303：`303 See Other` 明确要求客户端换 GET，302 在历史上允许保留原方法，个别客户端会把 POST 重发。\n\n`header()` 之前不能有任何输出——BOM、`?>` 后的空行、忘删的 `var_dump`，都会变成 `headers already sent`。\n\n校验失败别跳空白表单，字段会全丢：提示和旧值放 `$_SESSION` 再 303 回去，读一次就 `unset`。重定向目标别用 `$_POST['next']` 的整串 URL，`//evil.com` 就是开放重定向。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\nsession_start();\n\nfunction redirect(string $to): never {\n    header('Location: ' . $to, true, 303);   // 303：让客户端改用 GET\n    exit;                                    // 少了它，后面还会继续跑\n}\n\nif ($_SERVER['REQUEST_METHOD'] === 'POST') {\n    $title = trim((string)($_POST['title'] ?? ''));\n    if ($title === '' || mb_strlen($title) > 80) {\n        $_SESSION['flash'] = '标题必填且不超过 80 字';\n        $_SESSION['old']   = ['title' => $title];\n        redirect('/notes/new');              // 失败也回 GET，刷新不重发\n    }\n\n    $id = save_note($title);                 // 只有这里写库，且只写一次\n    redirect('/notes/' . $id);               // PRG：结果页由 GET 渲染\n}\n\n// 只有 GET 能走到这里\n$flash = $_SESSION['flash'] ?? null;\n$old   = $_SESSION['old'] ?? [];\nunset($_SESSION['flash'], $_SESSION['old']);   // flash 只显示一次",
+      "codeLang": "php",
+      "tips": [
+        "用 303 而不是 302：语义就是「去看另一个地址」，避免个别客户端把 POST 重发过去。",
+        "flash（提示加旧输入）放 `$_SESSION`，读取后立刻 `unset`，重定向后的 GET 才能只显示一次。",
+        "把 `header('Location: ...')` 和 `exit` 收进一个 `redirect()` 函数，比每次手写两行更不容易漏。"
+      ],
+      "pitfalls": [
+        "`header()` 之后忘了 `exit`：后面的渲染继续执行，响应体被写脏，重定向失效还白查一次库。",
+        "把 `$_POST['next']` 整串塞进 Location：`//evil.com` 就是开放重定向，常被拿来做钓鱼跳板。",
+        "文件开头有 BOM、`?>` 后有空行、调试 `var_dump` 没删，都会变成 `headers already sent`。"
+      ]
+    },
+    {
+      "title": "三个真实故障的现场",
+      "body": "**一、入库时做了转义。** 形态：存前 `htmlspecialchars()`，输出再转一次。表现：详情页显示 `Tom &amp; Jerry`，编辑框 `Tom &amp;amp; Jerry`，每保存一次多一层 amp;。为什么容易：教程第一课就写「防 XSS 用 htmlspecialchars」，没说清是在**输出**那层；有人写了 `clean()` 在入库前统一调，全组跟着调。\n\n**二、用 `==` 比 CSRF token。** 形态：`if ($_POST['csrf'] == $_SESSION['csrf'])`。表现：校验永远通过，扫描能直接跨站提交，review 时看着「明明有校验」。为什么容易：`==` 最顺手，`hash_equals()` 看着只是「更严格」，没人说明它防的是逐字节比较的时序侧信道。\n\n**三、按原始名把上传存进 web 目录。** 形态：`move_uploaded_file($t, '/uploads/' . $_FILES['f']['name'])`。表现：传 `shell.php` 后访问 /uploads/shell.php 就是 webshell；名字写 `../../index.php` 则覆盖首页。为什么容易：功能测试全绿，攻击面不在「能不能上传」而在「能不能被当代码执行」。",
+      "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\n// ① 入库转义，输出再转一次\n$stored = htmlspecialchars($name, ENT_QUOTES, 'UTF-8');   // 写进数据库\necho htmlspecialchars($stored, ENT_QUOTES, 'UTF-8');      // 输出又转一遍\n// Tom & Jerry 最终渲染成 Tom &amp; Jerry，编辑框里逐次多一层 amp;\n\n// ② 用 == 比 token\nvar_dump('0e12345' == '0e67890');              // bool(true)  纯数字串按数值比\nvar_dump(hash_equals('0e12345', '0e67890'));   // bool(false) 逐字节比，且常数时间\n\n// ③ 原始文件名 + web 目录\n$dest = __DIR__ . '/uploads/' . $_FILES['f']['name'];  // ../../index.php 也拼得进来\nmove_uploaded_file($_FILES['f']['tmp_name'], $dest);   // 存成 .php 就能被直接执行",
+      "codeLang": "php",
+      "tips": [
+        "review 时搜 `htmlspecialchars` 出现的位置：只要出现在写库之前，就是二次转义的前兆。",
+        "搜 `token`、`csrf` 附近有没有 `==`，全部换成 `hash_equals()`。",
+        "上传代码先搜 `['name']` 和 `rename(`，这两处几乎总有问题。"
+      ],
+      "pitfalls": [
+        "把「有校验」当成安全：用 `==` 比的 token、只看扩展名的上传，都能通过 review 却挡不住攻击。",
+        "修二次转义时直接在库里做 UPDATE 反转义：老的实体种类不止一种，`&amp;` 与 `&#039;` 混在一起，机器反转义会把正常内容也改坏。"
+      ]
+    }
+  ]
+}

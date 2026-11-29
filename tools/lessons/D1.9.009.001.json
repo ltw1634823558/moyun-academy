@@ -1,0 +1,101 @@
+{
+  "kp_id": "D1.9.009.001",
+  "sections": [
+    {
+      "title": "组合子按两件事分工：改值，还是改失败",
+      "body": "同章的「Rust 错误处理」已经把 `?` 与 `From` 的分工讲透，这里补它留下的空位：**不用 `?` 的那条路——组合子链**。\n\n判据只有两条：**这一步会不会失败**、**失败状态会不会换类型**。\n\n- `map` 只改成功值：`Ok(v)` 变 `Ok(f(v))`，`Err(e)` 原样传下去。它**签不出新的失败**，所以不该在里面写可能失败的解析。\n- `and_then` 接一个「返回 `Result` 的函数」：成功之后**还要再试一次**，失败立刻停。它是 `?` 的函数式写法。\n- `or_else` 只处理失败的那一半：`Err(e)` 进来，换一条路继续，返回的还是 `Result`。\n- `map_err` 只换错误：成功值一动不动，变的是失败的类型或文案，通常出现在层与层的边界上。\n\n**链式优于嵌套 `match`**：每个组合子只回答一件事，从上往下读就是数据流的顺序；写成嵌套 `match`，分支数按层相乘，`Err` 那条路要在每一层重写一遍，漏改一处就是静默的行为不一致。反过来，只有两个分支、只想写清「成功做什么、失败做什么」时，`match` 比一串组合子更直白——组合子是给**三步以上**的流水线用的。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：std::option::Option 的 map / and_then / or_else 文档；std::result::Result 的 map_err 文档\n\nfn parse_port(s: &str) -> Result<u16, String> {\n    s.trim().parse::<u16>().map_err(|e| format!(\"端口非法: {e}\"))\n}\n\nfn half_if_even(n: u16) -> Result<u16, String> {\n    if n % 2 == 0 { Ok(n / 2) } else { Err(format!(\"{n} 不是偶数\")) }\n}\n\nfn from_cache() -> Result<u16, String> {\n    Err(String::from(\"缓存未命中\"))\n}\n\nfn main() {\n    let mut raw = String::from(\" 8080 \");\n\n    let chained = parse_port(&raw)           // Result<u16, String>\n        .and_then(half_if_even)              // 成功之后还要再试一次\n        .map_err(|e| format!(\"配置层: {e}\"))   // 只换错误，值不动\n        .or_else(|_| from_cache())           // 失败换一条路\n        .map(|p| p + 1);                     // 只改成功值\n    println!(\"链式 = {chained:?}\");\n\n    // 同一逻辑写成嵌套 match：Err 分支要在每一层重写\n    let nested = match parse_port(&raw) {\n        Ok(n) => match half_if_even(n) {\n            Ok(h) => Ok(h + 1),\n            Err(e) => match from_cache() {\n                Ok(c) => Ok(c + 1),\n                Err(_) => Err(format!(\"配置层: {e}\")),\n            },\n        },\n        Err(e) => match from_cache() {\n            Ok(c) => Ok(c + 1),\n            Err(_) => Err(format!(\"配置层: {e}\")),\n        },\n    };\n    println!(\"嵌套 = {nested:?}\");\n\n    raw.push_str(\"9\");\n    println!(\"改后 raw = {raw:?}\");\n}\n\n// 预期输出：链式 = Ok(4041) / 嵌套 = Ok(4041) / 改后 raw = \" 8080 9\"\n// 依据：parse_port(\" 8080 \") -> Ok(8080)，half_if_even(8080) -> Ok(4040)，\n//   map_err 与 map 都不触发 or_else，最后一次 map 让 4040 变 4041",
+      "codeLang": "rust",
+      "tips": [
+        "「成功之后还要再发生一次可能失败的事」用 `and_then`；只是想改值就用 `map`，在 `map` 里返回 `Result` 会得到 `Result<Result<T, E>, E>`。",
+        "`map_err` 只该出现在边界：层与层之间反复翻译错误，排障时没人说得清错误是哪一层造的。",
+        "`or_else` 的闭包必须返回与左边同一种 `Result`（成功类型一致），要换成功类型得先 `map` 再兜底。"
+      ],
+      "pitfalls": [
+        "在 `map` 里调 `parse()`，拿到双层 `Result` 后忘了 `flatten` 或改成 `and_then`，接下来的 `?` 直接报 E0277。",
+        "用 `or_else` 兜底却把原错误整个丢掉，日志里只剩「兜底也失败了」，根因没了。",
+        "整条链写成嵌套 `match`，`Err` 分支复制三份，改错误类型时漏掉一处，编译通过但两条路行为不一致。"
+      ]
+    },
+    {
+      "title": "所有权形态：借出、换出、拷贝",
+      "body": "组合子的名字不带所有权信息，**同一个 `Option<T>` 换一个方法，拿到的可能是值、是引用，也可能被搬空**。四种形态要分清：\n\n- `as_ref` / `as_mut`：`Option<T>` 借成 `Option<&T>` / `Option<&mut T>`，**原值还在**。手里只有 `&Option<T>`（`&self` 方法的字段、`for x in &v` 迭代出的 `x`）时，直接 `map` 会尝试把值搬出共享引用，编译报 E0507；`as_ref()` 一行修好。\n- `take`：在 `Option<T>` 上把 `Some(v)` 换成 `None` 并返回 `v`。`&mut self` 方法里要把字段交给调用方、又不想留下非法状态（部分移动）时用它——讲所有权时提到的「留下空壳」，标准库给的正是这个工具。\n- `replace(v)`：换进一个新值、返回旧值；`take` 的兄弟，因为新值已经给定，比 `take` 之后重新赋值少一步。\n- `copied` / `cloned`：显式声明这次是**按位复制**还是**深拷贝**。`Option<&u32>` 用 `copied`，`Option<&String>` 用 `cloned`——后者有分配，写在代码里就该看得见。\n\n一句话记法：**`&Option<T>` 只能借，`Option<T>` 才能取。**",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：std::option::Option 的 as_ref / as_mut / take / replace / copied / cloned 文档；rustc 错误索引 E0507\n\n#[derive(Debug, Clone)]\nstruct Cfg {\n    name: Option<String>,\n    retries: Option<u32>,\n}\n\nimpl Cfg {\n    // &self：只能借。as_ref 把 Option<String> 借成 Option<&String>\n    fn name_len(&self) -> Option<usize> {\n        self.name.as_ref().map(|n| n.len())\n    }\n\n    // &mut self：take 把值换出来，字段留下 None，结构体整体仍然合法\n    fn take_name(&mut self) -> Option<String> {\n        self.name.take()\n    }\n\n    // replace：换进新值，返回旧值\n    fn bump_retries(&mut self) -> Option<u32> {\n        self.retries.replace(self.retries.unwrap_or(0) + 1)\n    }\n}\n\nfn main() {\n    let mut cfg = Cfg {\n        name: Some(String::from(\"db\")),\n        retries: Some(1),\n    };\n\n    println!(\"len = {:?}\", cfg.name_len());\n\n    if let Some(n) = cfg.name.as_mut() {\n        n.push_str(\"-replica\");          // as_mut 借出可写引用\n    }\n    println!(\"改名后 = {:?}\", cfg.name);\n\n    let owned = cfg.take_name();\n    println!(\"取出 = {:?}，字段现在 = {:?}\", owned, cfg.name);\n\n    cfg.name = Some(String::from(\"cache\"));\n\n    let old = cfg.bump_retries();\n    println!(\"replace 旧值 = {old:?}，新值 = {:?}\", cfg.retries);\n\n    // copied 与 cloned 显式区分「按位复制」和「有分配的深拷贝」\n    let id = cfg.retries.as_ref();\n    let id_copied: Option<u32> = id.copied();\n    let name_ref = cfg.name.as_ref();\n    let name_cloned: Option<String> = name_ref.cloned();\n    println!(\"copied = {id_copied:?} / cloned = {name_cloned:?}\");\n\n    // 反例：cfg.name 是 Option<String>，直接拿走会动到 cfg 本身，后面再用就是 E0382\n    // let moved = cfg.name;\n}\n\n// 预期输出：len = Some(2) / 改名后 = Some(\"db-replica\") / 取出 = Some(\"db-replica\")，字段现在 = None\n//   / replace 旧值 = Some(1)，新值 = Some(2) / copied = Some(2) / cloned = Some(\"cache\")",
+      "codeLang": "rust",
+      "tips": [
+        "`take()` 之后字段是 `None` 而不是未初始化，整个结构体仍然可用——这正是它比部分移动安全的地方。",
+        "签名写 `fn f(cell: &Option<String>)` 往往不如 `fn f(cell: Option<&str>)`：调用方传 `cell.as_deref()`，函数体少一层借用。",
+        "`cloned` 是分配点，`copied` 不是；热循环里把 `cloned` 当免费操作，是常见的性能问题来源。"
+      ],
+      "pitfalls": [
+        "在 `for x in &v` 的 `x: &Option<T>` 上写 `x.map(...)`：`error[E0507]: cannot move out of a shared reference`，修法是 `x.as_ref().map(...)`。",
+        "把 `Option<&T>` 和 `&Option<T>` 当成一回事：前者是借出来的可选值，后者是可选值的引用，赋值时 `error[E0308]: mismatched types`。",
+        "用 `mem::replace` 手写 `take` 却把参数顺序写反（先新后旧），拿到的其实是新值，旧值被直接丢掉。"
+      ]
+    },
+    {
+      "title": "急切与惰性：默认值到底什么时候被造出来",
+      "body": "`unwrap_or` 家族的返回值都是 `T`，差别只在**默认值的求值时机**：\n\n- `unwrap_or(default)`：`default` 是**普通实参，函数调用前就求值**。哪怕拿到 `Some`，也照算一遍再扔掉。\n- `unwrap_or_else(|| ...)`：闭包，只在 `None` / `Err` 分支执行。\n- `unwrap_or_default()`：默认值来自 `Default`，成本看得见（`String::new()` 不分配，`Vec::new()` 同理）。\n- `map_or(default, f)`：和 `unwrap_or` 一样**急切**；惰性版本是 `map_or_else(|| ..., f)`。\n\n所以判据是**默认值贵不贵**：字面量、`0`、`false` 用 `unwrap_or` 无所谓；要 `format!`、`String::from`、查库、读环境变量，就必须换成 `_else` 形态。这个差别会在「绝大多数调用都是 `Some`」的路径上被放大：成功路径上人人白造一次没人用的默认值，性能曲线看不出来，profiler 里才现形。\n\n`Result` 侧还多一层理由：`unwrap_or_else(|e| ...)` 的闭包**拿得到错误**，可以按错误类型决定兜底值、顺手写一条日志；`unwrap_or` 就把这条信息彻底丢了。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：std::option::Option 的 unwrap_or / unwrap_or_else / unwrap_or_default / map_or / map_or_else 文档；\n//   std::result::Result 的同名方法\n\nfn expensive_default() -> String {\n    println!(\"  这里真的构造了一次默认值\");\n    String::from(\"fallback\")\n}\n\nfn main() {\n    let mut hit: Option<String> = Some(String::from(\"db-1\"));\n\n    // unwrap_or 的实参是普通表达式：命中 Some 也先求值再扔掉\n    let a = hit.clone().unwrap_or(expensive_default());\n    // unwrap_or_else 的闭包只在 None 时执行\n    let b = hit.clone().unwrap_or_else(expensive_default);\n    println!(\"a = {a:?} / b = {b:?}\");\n\n    // map_or 同样急切；要惰性必须 map_or_else\n    let n: Option<usize> = Some(3);\n    let c = n.map_or(expensive_default().len(), |v| v * 2);\n    let d = n.map_or_else(|| expensive_default().len(), |v| v * 2);\n    println!(\"c = {c} / d = {d}\");\n\n    // Result 侧：闭包还能拿到错误本身\n    let mut bad: Result<u16, String> = Err(String::from(\"连接被拒绝\"));\n    let e = bad.clone().unwrap_or_else(|err| {\n        println!(\"  按错误定制兜底：{err}\");\n        80\n    });\n    println!(\"e = {e} / 仍可回头再失败一次 = {:?}\", bad.as_ref().err());\n\n    bad = Ok(443);\n    println!(\"改成 Ok 之后 = {:?}\", bad);\n}\n\n// 预期输出：「这里真的构造了一次默认值」出现 2 次（unwrap_or 与 map_or 各一次）\n//   / a = Some(\"db-1\") / b = Some(\"db-1\") / c = 6 / d = 6\n//   / 按错误定制兜底：连接被拒绝 / e = 80 / 仍可回头再失败一次 = Some(\"连接被拒绝\") / 改成 Ok 之后 = Ok(443)\n// 依据：普通实参在调用前求值，闭包只在 None / Err 分支执行",
+      "codeLang": "rust",
+      "tips": [
+        "看见 `unwrap_or(format!(...))` 就直接改成 `unwrap_or_else(|| format!(...))`，这是纯收益的替换。",
+        "`Result::unwrap_or_else` 的闭包参数是 `E`，能把错误写进兜底值或日志；`unwrap_or` 拿不到它。",
+        "`map_or` 常被误当惰性版本，其实它和 `unwrap_or` 一样急切，要惰性只能写 `map_or_else`。"
+      ],
+      "pitfalls": [
+        "`opt.unwrap_or(load_from_disk())`：每次调用都读一次盘，命中缓存时也读，压测时 IOPS 莫名偏高。",
+        "写 `unwrap_or_else(String::new())` 多了一对括号，传进去的是 `String` 而不是闭包，报 `error[E0308]: mismatched types`，而本意是惰性。",
+        "用 `unwrap_or` 吞掉错误却不记日志：失败被静默替换成默认值，线上只剩「数据看着对但其实不对」。"
+      ]
+    },
+    {
+      "title": "短路与批量：第一个 Err 之后还走不走",
+      "body": "`?` 和 `and_then` 的语义完全一致：**第一个 `Err` 立刻返回，后面的步骤不再执行**。区别只在外形——`?` 写在函数体里，读起来是顺序代码；`and_then` 写在表达式里，能塞进链式调用中间。同一段逻辑两者可以互相改写，选当场更可读的那个。\n\n批量的两种形态选的是**完全不同的语义**，先想清楚要哪个：\n\n- `collect::<Result<Vec<T>, E>>()`：**短路**，遇到第一个 `Err` 就停，后面的元素根本不处理，只带回那一个错误。\n- `collect::<Vec<Result<T, E>>>()`：**全部保留**，每个元素各留各的结果，适合把全部校验错误一次性报给用户。\n\n代价也清楚：短路省时间，但用户改完一个错提交上去又冒出下一个；全保留能报全，但「部分成功」这件事留在了类型里，调用方必须自己筛一遍才能往下算。\n\n`Option` 侧的 `and_then` 链只关心「有没有」；一旦需要知道**为什么没有**，就该在边界上用 `ok_or_else(|| ...)?` 升级成带上下文的 `Result`——错误体是后来补的信息，`Option` 里本来就不存在。反过来，只是「查不到就用默认值」的地方硬造 `Result` 再 `unwrap_or`，等于给调用方加一层无用分支。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：std::iter::FromIterator 对 Result 的实现（首个 Err 短路）；std::option::Option::and_then 文档\n\nfn port_of(s: &str) -> Result<u16, String> {\n    println!(\"  处理 {s:?}\");\n    let n: u16 = s.trim().parse().map_err(|e| format!(\"{s} 非法: {e}\"))?;\n    if n == 0 {\n        return Err(format!(\"{s} 不能是 0\"));\n    }\n    Ok(n)\n}\n\nfn main() {\n    let mut rows = vec![\"80\", \"443\", \"oops\", \"8080\"];\n\n    // Result<Vec<_>, _>：短路，撞上 oops 就停，\"8080\" 不会被处理\n    let batched: Result<Vec<u16>, String> = rows.iter().map(|s| port_of(s)).collect();\n    println!(\"批量短路 = {batched:?}\");\n\n    // Vec<Result<..>>：每个元素各留各的结果\n    let kept: Vec<Result<u16, String>> = rows.iter().map(|s| port_of(s)).collect();\n    println!(\"全部保留 = {kept:?}\");\n\n    // and_then 与 ? 等价：都在第一个 Err 处短路\n    let chained: Result<u16, String> = port_of(\"80\").and_then(|p| port_of(&p.to_string()));\n    println!(\"and_then = {chained:?}\");\n\n    rows.retain(|s| *s != \"oops\");\n    let all_ok: Result<Vec<u16>, String> = rows.iter().map(|s| port_of(s)).collect();\n    println!(\"全成功 = {all_ok:?}\");\n}\n\n// 预期输出：第一次只打印「处理 \"80\" / \"443\" / \"oops\"」三行，随后\n//   / 批量短路 = Err(\"oops 非法: invalid digit found in string\")\n//   / 全部保留 = [Ok(80), Ok(443), Err(\"oops 非法: invalid digit found in string\"), Ok(8080)]\n//   / and_then = Ok(80) / 全成功 = Ok([80, 443, 8080])",
+      "codeLang": "rust",
+      "tips": [
+        "选 `collect` 形态前先问一句：用户需要看到「第一个错」还是「所有错」？返回类型跟着答案走。",
+        "`for` 里手写 `if let Err(e) = r { errors.push(e) }` 就是全保留形态，把它写成 `Vec<Result<..>>` 更不容易漏元素。",
+        "能用 `?` 表达的地方就别用 `and_then`：`?` 旁边加 `map_err` 补上下文，比在闭包里补自然得多。"
+      ],
+      "pitfalls": [
+        "在 `Result<Vec<_>, _>` 的 `collect` 上以为拿到了全部错误，实际只有第一个，用户改一个提交一次，来回好几轮。",
+        "在 `map` 的闭包里写 `?`：闭包返回的是 `T` 不是 `Result`，报 `error[E0277]: the ? operator can only be used in a closure that returns Result or Option`，本意其实是要写 `and_then`。",
+        "收成 `Vec<Result<..>>` 之后忘了把 `Err` 筛掉就往下算，等于把无效数据一路带进业务逻辑。"
+      ]
+    },
+    {
+      "title": "Option 不是错误类型",
+      "body": "`Option` 和 `Result` 都能被 `?` 处理，语义却差着一层：**`Option` 说的是「可能没有」，不是「出错了」**。\n\n- 该用 `Option`：查表没命中、`find` 没找到、`get` 越界外、栈空了。**没有就是正常结果**，调用方往往直接兜底继续。\n- 该用 `Result`：解析失败、IO 失败、校验不过。调用方**必须**处理，不处理就是 bug。\n\n判断方法很土但有效：把调用处写出来——「没有」的时候调用方什么都不用做、继续跑就行，那是 `Option`；「没有」会让调用方做不成事、要报错或重试，那是 `Result`。\n\n**把 `Option` 一路 `unwrap` 到业务层是设计债**：类型写着「可能没有」，代码里却假定一定有；缺失时 panic，调用方连兜底的机会都没有，而 panic 点早已不是原始缺失的位置。正确做法是**在边界上做决定**：内部用 `Option` 表达「查不到」，对外接口用 `.ok_or_else(|| ...)?` 升级成带上下文的 `Result`，错误体里带上 key 或路径。\n\n还有一条硬约束：**`?` 不跨类型**。返回 `Option` 的函数里，`?` 只能处理 `Option`；碰到 `Result` 想接住，只能 `.ok()?`（顺手丢掉错误体）或者把这一层的返回类型改成 `Result`。选哪个，就是上面那条判断方法在起作用。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：std::option::Option 的 find / ok_or_else 文档；rustc 错误索引 E0277（? 不跨类型）\n\nfn lookup(table: &[(&str, u32)], key: &str) -> Option<u32> {\n    table.iter().find(|(name, _)| *name == key).map(|(_, v)| *v)\n}\n\nfn port_from(table: &[(&str, u32)], key: &str) -> Result<u32, String> {\n    // 边界上把「没有」升级成「失败」，错误体里带上 key\n    let v = lookup(table, key).ok_or_else(|| format!(\"配置缺少 {key}\"))?;\n    Ok(v)\n}\n\nfn main() {\n    let mut table: Vec<(&str, u32)> = vec![(\"http\", 80), (\"https\", 443)];\n\n    println!(\"查到 = {:?}\", lookup(&table, \"https\"));\n    println!(\"查不到 = {:?}\", lookup(&table, \"grpc\"));      // Option：查不到是正常结果\n    println!(\"升级成失败 = {:?}\", port_from(&table, \"grpc\"));\n\n    table.push((\"grpc\", 50051));\n    println!(\"补齐后 = {:?}\", port_from(&table, \"grpc\"));\n\n    // 一路 unwrap 到业务层：缺失变成 panic，调用方失去兜底的机会\n    // println!(\"{}\", lookup(&table, \"ftp\").unwrap());\n    //   panic: called Option::unwrap() on a None value\n}\n\n// 预期输出：查到 = Some(443) / 查不到 = None\n//   / 升级成失败 = Err(\"配置缺少 grpc\") / 补齐后 = Ok(50051)",
+      "codeLang": "rust",
+      "tips": [
+        "公开 API 返回 `Option` 只适合「缺失是正常语义」的场景；一旦调用方要区分「没有」和「读失败」，就该返回 `Result`。",
+        "`ok_or_else` 是 `Option` 到 `Result` 的升级点，错误体里带上 key / path，比让上层去猜「为什么是 None」便宜得多。",
+        "在 `Option` 函数里碰到 `Result` 就先把这一层的类型定下来，别用 `.ok()` 糊过去——那是在丢信息。"
+      ],
+      "pitfalls": [
+        "用 `Option` 表示「解析失败」，错误原因彻底消失，日志里只剩一句 `None`，排障时只能二分注释代码。",
+        "在返回 `Option` 的函数里对 `fs::read_to_string(...)` 用 `?`：`error[E0277]`，`Option` 接不住 `Result` 的残余类型。",
+        "公共接口对一个 `Option` 直接 `unwrap`，缺失即 panic，用户只看到 called Option::unwrap() on a None value，连缺的是哪个字段都不知道。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错，以及它们为什么反复发生",
+      "body": "**一、在 `&Option<T>` 上直接 `map`。** `for x in &v` 拿到的 `x: &Option<String>`，写 `x.map(|s| s.len())` 得到 `error[E0507]: cannot move out of a shared reference`。容易犯是因为 `map` 看起来只是「读一下里面」，可它的签名是 `self`——按值拿走整个 `Option`，共享引用里搬不出值。修法是 `x.as_ref().map(...)`。\n\n**二、`Option<&T>` 与 `&Option<T>` 混用。** 两者都能表达「没有」，但一个是借来的可选值，一个是可选值的引用：把 `&cell` 赋给 `Option<&String>` 是 `error[E0308]: mismatched types`，expected `Option<&String>`, found `&Option<String>`。它们之间只差一个 `.as_ref()`，而这几个字在链式调用里最容易被省掉。\n\n**三、`unwrap_or` 里放昂贵构造。** `unwrap_or(format!(...))` 没有编译错误、也不 panic，只是**每次调用都白跑一遍**。成功路径占九成以上的代码里，等于把开销钉在最热的那条路上，而这段代码在评审时看起来完全正常。\n\n共同点：**这三种错都不违反语法直觉，违反的是「值在谁手里」和「表达式什么时候求值」**——恰好就是本篇讲的两件事。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 形态一：&Option<T> 上直接 map  -> error[E0507]: cannot move out of a shared reference\n// 形态二：Option<&T> 与 &Option<T> 混用 -> error[E0308]: mismatched types\n// 形态三：unwrap_or 的实参急切求值 -> 没有编译错误，只是每次调用都白构造一次\n\nfn expensive_default() -> String {\n    println!(\"  白构造了一次默认值\");\n    String::from(\"fallback\")\n}\n\nfn normalize(cell: &Option<String>) -> Option<String> {\n    // cell.map(|s| s.trim().to_string())   // 编译不过：map 按值拿走，共享引用里搬不出来\n    cell.as_ref().map(|s| s.trim().to_string())\n}\n\nfn main() {\n    let mut cell: Option<String> = Some(String::from(\"  db-1  \"));\n\n    println!(\"借出后 = {:?}\", normalize(&cell));\n    println!(\"cell 还在 = {:?}\", cell);     // as_ref 借出，cell 没被消费\n\n    // 形态二：&cell 是 &Option<String>，不是 Option<&String>\n    // let wrong: Option<&String> = &cell;\n    //   error[E0308]: mismatched types / expected Option<&String>, found &Option<String>\n    let right: Option<&String> = cell.as_ref();\n    println!(\"right = {right:?}\");\n\n    // 形态三：cell 一直是 Some，默认值却白构造了三次\n    for _ in 0..3 {\n        let seen = cell.clone().unwrap_or(expensive_default());\n        println!(\"seen = {seen}\");\n    }\n    // 修法：let seen = cell.clone().unwrap_or_else(expensive_default);\n}\n\n// 预期输出：借出后 = Some(\"db-1\") / cell 还在 = Some(\"  db-1  \") / right = Some(\"  db-1  \")\n//   / 随后三次「白构造了一次默认值」+ seen = \"  db-1  \"",
+      "codeLang": "rust",
+      "tips": [
+        "凡是对 `&Option<T>` / `&Result<T, E>` 做「取值」动作，先在心里把它换成 `as_ref()`，能省掉绝大多数 E0507。",
+        "`Option<&T>` 是借出来的视图，`&Option<T>` 是指向容器的引用；签名里写清楚，调用方就不用来回试。",
+        "`unwrap_or` 只看默认值贵不贵：便宜随意，一旦有分配、IO、加锁，一律换 `_else`。"
+      ],
+      "pitfalls": [
+        "把 `.err().unwrap()` 当成「取出错误」的快捷方式：错误拿到了，原始 `Result` 被消费，之后无法再用 `?` 传播。",
+        "在 `impl` 方法里对 `self.field` 直接 `map`（`&self` 方法），同样的 E0507，报错行指向方法的返回值那一行。",
+        "为绕开 E0507 改成 `cell.clone().map(...)`：编译是过了，每次调用多一次全量拷贝。"
+      ]
+    }
+  ]
+}

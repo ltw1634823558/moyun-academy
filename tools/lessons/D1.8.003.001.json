@@ -1,0 +1,85 @@
+{
+  "kp_id": "D1.8.003.001",
+  "sections": [
+    {
+      "title": "error 是接口值，失败是返回值而不是控制流",
+      "body": "`error` 是内建接口，只声明一个方法 `Error() string`，实现了它的类型就满足 `error`。所以 error 变量是**接口值**：一对（动态类型, 数据指针），两者都为 nil 时 `err != nil` 才为 false。\n\n因为错误走返回值通道，函数**不会**因为出错而改变控制流：`v, err := f()` 之后 `v` 可能是零值或半成品，下一行照样执行。没有栈展开，也没有“最近的 handler”接管，每一层都得自己写 `if err != nil` 并当场决定：上抛、加语境后上抛、还是就地处理。**漏写这一行的后果不是报错，而是把无效结果当有效结果接着用**——最典型的事故是 `resp` 已是 nil 却继续读 `resp.Body`。\n\n代价是样板多，换回来的是签名自带文档：`func Open(name string) (*File, error)` 明说这一步会失败，调用方不用猜。\n\n由“接口值”还能直接推出一个坑：把 `(*MyError)(nil)` 赋给 `error` 后类型字非空，`err != nil` 返回 **true**。\n\n跟异常机制对比一下就看出取舍：异常可以穿过一整条调用链，中间层毫不知情也能编译通过；Go 的 error 必须由每一层显式接住再交出去。多写几行，换来的是“谁忽略了失败”能在代码里一眼看出来。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\n// 依据：Go 语言规范「Errors」一节与 errors 包文档；输出为依据规范推导的预期值\npackage main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n)\n\n// 任何实现了 Error() string 的类型都能当 error\ntype ValidationError struct{ Field string }\n\nfunc (e *ValidationError) Error() string { return \"字段非法: \" + e.Field }\n\nfunc parseAge(s string) (int, error) {\n\tif s == \"\" {\n\t\treturn 0, errors.New(\"age 不能为空\")\n\t}\n\tif s == \"0\" {\n\t\treturn 0, &ValidationError{Field: \"age\"}\n\t}\n\treturn 18, nil\n}\n\nfunc main() {\n\t// 1. 错误是普通返回值：下一行照常执行，返回值是零值\n\tage, err := parseAge(\"\")\n\tfmt.Println(\"age =\", age) // 预期输出: age = 0\n\tfmt.Println(\"err =\", err) // 预期输出: err = age 不能为空\n\n\t// 2. 显式判断：访问结果前先看 err\n\tif _, err := parseAge(\"0\"); err != nil {\n\t\tfmt.Println(\"拒绝:\", err) // 预期输出: 拒绝: 字段非法: age\n\t}\n\n\t// 3. typed nil：接口里装着 nil 指针，err != nil 为 true\n\tvar ve *ValidationError\n\tvar e error = ve\n\tfmt.Println(\"e == nil ?\", e == nil) // 预期输出: e == nil ? false\n}\n",
+      "codeLang": "go",
+      "tips": [
+        "拿到 err 之后先 `fmt.Printf(\"%T\", err)` 看动态类型，一眼分辨“哨兵”还是“包裹结构”。",
+        "err 非 nil 时第一个返回值不可信，别拿它的字段继续算，先 return 或换分支。",
+        "公开函数把失败写进签名：`(T, error)` 比“出错时返回零值”能让调用方少踩一半坑。"
+      ],
+      "pitfalls": [
+        "把 `(*MyError)(nil)` 当 error 返回：接口非 nil，`err != nil` 为 true，上层会误判失败。",
+        "只写 `if err != nil { log.Println(err) }` 却不 return，流程继续，后面就是空指针 panic。",
+        "出错时第一个返回值给了非零的默认值（比如 `&Config{}`），调用方漏看 err 就会把这个“看起来正常”的默认值当真。"
+      ]
+    },
+    {
+      "title": "显式传播：加语境、上抛，以及被遮蔽的 err",
+      "body": "三层调用里每层职责不同：底层只报告“此处发生了什么”（`errors.New(\"内容为空\")`），中间层负责加**语境**，最上层决定给用户看什么、要不要重试。\n\n加语境的标准写法是 `fmt.Errorf(\"加载配置失败: %w\", err)`：消息从外到内拼起来，一行日志就能还原调用路径。若每层都只 `return err`，最上层只看到“内容为空”，分不清是配置文件、HTTP body 还是模板为空——这种日志缺失是排障时最贵的成本。\n\n另一个反复出现的形态是 **err 被 `:=` 遮蔽**：\n\n- `if`、`for`、`switch` 块里写 `v, err := f()`，这个 `err` 是**块内新变量**，外层 `err` 仍是 nil。\n- 函数末尾 `return err` 交出的正是这个从没被赋过值的外层变量，错误凭空消失，`v` 也一起丢了。\n\n这类 bug 编译器不报，`go vet` 默认也不报（要开 `shadow` 分析器），只能靠习惯：块里改外层 err 用 `=`，或者在块尾主动 `return err`。\n\n还有一种“处理过就算完”的写法值得警惕：某层打了日志、把 err 吞掉、返回 (零值, nil)，上层就再也分不清“成功但结果为空”和“其实失败了”。要么把错误交上去，要么明确降级（返回默认值并在日志里标注），别让两种语义挤进同一个 nil。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\n// 依据：Go 语言规范「短变量声明」作用域规则与 fmt 包文档；输出为推导的预期值\npackage main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n)\n\ntype Config struct{ Port int }\n\nfunc parseConfig(raw string) (*Config, error) {\n\tif raw == \"\" {\n\t\treturn nil, errors.New(\"内容为空\")\n\t}\n\treturn &Config{Port: 8080}, nil\n}\n\n// 中间层：加语境后上抛；失败时第一个返回值给 nil 是 Go 的约定\nfunc readConfig(raw string) (*Config, error) {\n\tcfg, err := parseConfig(raw)\n\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"解析配置失败: %w\", err)\n\t}\n\treturn cfg, nil\n}\n\nfunc openConfig(raw string) (*Config, error) {\n\tcfg, err := readConfig(raw)\n\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"加载配置失败: %w\", err)\n\t}\n\treturn cfg, nil\n}\n\n// 遮蔽：if 块里的 := 造出一个新的 err，外层 err 始终是 nil\nfunc shadowDemo(ok bool) error {\n\tvar err error\n\tif !ok {\n\t\t_, err := parseConfig(\"\") // 新变量，只活在 if 块里\n\t\t_ = err\n\t}\n\treturn err // 永远返回 nil\n}\n\nfunc main() {\n\tcfg, err := openConfig(\"\")\n\tfmt.Println(\"cfg =\", cfg) // 预期输出: cfg = <nil>\n\tfmt.Println(\"err =\", err) // 预期输出: err = 加载配置失败: 解析配置失败: 内容为空\n\n\tfmt.Println(\"shadowDemo(false) =\", shadowDemo(false)) // 预期输出: shadowDemo(false) = <nil>\n}\n",
+      "codeLang": "go",
+      "tips": [
+        "一层只加一层语境，前缀写“在做什么时失败”，不要复述底层消息。",
+        "块里要改外层 err 用 `=`，用 `:=` 就会多出一个同名变量。",
+        "上抛前想清楚：这一层的信息能不能帮上层定位，不能就补一句再抛。"
+      ],
+      "pitfalls": [
+        "`if` 块里 `v, err := f()` 遮蔽外层 err，函数末尾 `return err` 交出的永远是 nil。",
+        "连续调用两次却只检查最后一次 err，前一个错误被覆盖，日志里只剩尾巴。",
+        "把底层原文（SQL 语句、绝对路径）直接返给用户，既泄露实现又帮不上忙。"
+      ]
+    },
+    {
+      "title": "包裹与解包：%w 建链，errors.Is/As 沿链找",
+      "body": "`fmt.Errorf(\"...: %w\", err)` 返回的不是字符串，而是带 `Unwrap() error` 方法的结构（`*fmt.wrapError`）：`Error()` 把消息拼好，`Unwrap()` 把原始错误交回去。所谓“错误链”就是这么一节节接起来的普通值，没有隐藏的全局状态。\n\n`errors.Is(err, ErrNotFound)` 分三步找：先比 `err == ErrNotFound`；再看 `err` 有没有 `Is(error) bool` 方法；最后调 `Unwrap()` 拿下一环继续。`errors.As(err, &target)` 走同一条链，但找的是“能赋给 target 所指类型的那个错误”，用来取出结构体字段（表名、状态码）。\n\n由此得出一条必须记住的结论：**包裹之后 `err == ErrNotFound` 一定为 false**——此时 `err` 的动态类型已是 `*fmt.wrapError`，跟哨兵是两种类型，接口比较永远不相等。真实表现是日志里明明打着“not found”，`if err == ErrNotFound` 的分支就是不进，404 映射和重试全部静默失效。\n\n同一个坑还有 `%v` 版本：`fmt.Errorf(\"...: %v\", err)` 只留下文本，链被掐断，下游 `errors.Is` 直接返回 false。`%w` 与 `%v` 一字之差，区别就是“下游还能不能问回去”。\n\n错误链也有成本：日志越包越长，底层消息还常带路径、SQL 这类内部细节。常见做法是内部一路用 %w 保留链，到了对外边界（HTTP handler、CLI 出口）再用 errors.Is 映射成稳定的状态码和一句面向用户的话。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\n// 依据：errors 包官方文档（Is/As/Unwrap 的查找规则）与 fmt.Errorf 的 %w 说明\npackage main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n)\n\nvar ErrNotFound = errors.New(\"记录不存在\")\n\ntype QueryError struct {\n\tTable string\n\tErr   error\n}\n\nfunc (e *QueryError) Error() string { return \"查询 \" + e.Table + \" 失败: \" + e.Err.Error() }\nfunc (e *QueryError) Unwrap() error { return e.Err }\n\nfunc findUser(id int) error {\n\tif id == 0 {\n\t\treturn fmt.Errorf(\"findUser(id=%d): %w\", id, ErrNotFound)\n\t}\n\treturn &QueryError{Table: \"users\", Err: errors.New(\"连接超时\")}\n}\n\nfunc main() {\n\terr := findUser(0)\n\tfmt.Println(err)                         // 预期输出: findUser(id=0): 记录不存在\n\tfmt.Println(err == ErrNotFound)          // 预期输出: false（动态类型是 *fmt.wrapError）\n\tfmt.Println(errors.Is(err, ErrNotFound)) // 预期输出: true\n\n\tvar qe *QueryError\n\terr2 := findUser(1)\n\tfmt.Println(errors.As(err2, &qe), qe.Table) // 预期输出: true users\n\n\tbroken := fmt.Errorf(\"包装一下: %v\", ErrNotFound)\n\tfmt.Println(errors.Is(broken, ErrNotFound)) // 预期输出: false（%v 掐断了链）\n}\n",
+      "codeLang": "go",
+      "tips": [
+        "调用方需要判断“是哪类错误”就用 `%w`；只在本地记日志时 `%v` 更省事。",
+        "`errors.Is` 回答“是不是它”，`errors.As` 负责取出结构化字段，两者按需组合。",
+        "包了多层时用 `errors.Is(err, ErrX)` 一次问到底，别自己写 Unwrap 循环。"
+      ],
+      "pitfalls": [
+        "用 `%v` 包裹后 `errors.Is` 全线失效——链在包裹处断了，而且编译期毫无提示。",
+        "拿消息字符串比较（`err.Error() == \"not found\"`）代替 `errors.Is`，改一个字就崩。",
+        "同一层反复包裹同一条错误，日志出现三层一模一样的前缀，真正的层级被掩盖。"
+      ]
+    },
+    {
+      "title": "panic/recover 的边界：同 goroutine、同在 defer 里",
+      "body": "panic 的机制：当前函数的正常返回被中止，本 goroutine 按 LIFO 跑已有的 `defer`，一层层向上，直到某个 defer 里 `recover()` 把 panic 值取走。`recover()` 返回非 nil 表示“这次 panic 被吞了”，随后**那个函数立即返回**，而不是回到 panic 点继续执行。\n\n所以 recover 是兜底而不是恢复：被打断时的中间态——写了一半的文件、没解锁的 `sync.Mutex`、部分更新的切片——不会自动复原，只能在 defer 里收拾。它该放在 goroutine 或请求的**边界**上：记日志、返回 500、让这个请求失败。\n\n两个硬条件，违反任意一个就等于没写：\n\n- **必须由 defer 直接调用**。写在 deferred 函数里有效；若 deferred 函数又调了一层、recover 写在里层，它返回 nil，panic 照常上抛。\n- **只能接同 goroutine 的 panic**。`go func(){ panic(\"x\") }()` 里的 panic，父 goroutine 的 defer 完全看不到，运行时会打印 `panic: x` 加堆栈并**终止整个进程**。每个 HTTP handler 自带 recover 就是这个原因。\n\n分界线：程序员的错误与不变量破坏（越界、nil map 写入、switch 里不可能到达的分支）用 panic；业务错误（参数非法、记录不存在、下游超时）用 error 返回。判据是“调用方能不能合理地继续”——能，就该拿到 error 自己决定。\n\n兜底 recover 里别忘了留证据：panic 值通常只有一句文本，真正能定位的是 `debug.Stack()` 打出来的调用栈。恢复之后把这个请求标记为失败，别返回一个看起来成功的空响应；后台任务则更适合让进程退出、由外部重启，而不是带着未知状态继续跑。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\n// 依据：Go 语言规范「Handling panics」与 Go 官方博客 Defer, Panic, and Recover\npackage main\n\nimport \"fmt\"\n\n// recover 直接写在 deferred 函数里：有效，函数带命名返回值返回\nfunc safeDiv(a, b int) (res int, err error) {\n\tdefer func() {\n\t\tif r := recover(); r != nil {\n\t\t\terr = fmt.Errorf(\"内部错误: %v\", r)\n\t\t}\n\t}()\n\treturn a / b, nil\n}\n\n// recover 被套了一层普通函数：取不到 panic 值，返回 nil\nfunc noRecover() (caught interface{}) {\n\tinner := func() interface{} { return recover() }\n\tdefer func() { caught = inner() }()\n\tpanic(\"boom\")\n}\n\nfunc main() {\n\tr, err := safeDiv(1, 0)\n\tfmt.Println(r, err) // 预期输出: 0 内部错误: runtime error: integer divide by zero\n\n\tfmt.Println(noRecover()) // 预期输出: <nil>\n\n\t// defer 是 LIFO：下一行的“先注册，后执行”最后才打印\n\tdefer fmt.Println(\"先注册，后执行\")\n\tdefer fmt.Println(\"后注册，先执行\")\n}\n",
+      "codeLang": "go",
+      "tips": [
+        "每个 `go func(){...}()` 顶部先写 `defer func(){ if r := recover(); r != nil { log } }()`。",
+        "recover 之后一定要判断 `r != nil`，不在 panic 中时它返回 nil，当成功处理会误判。",
+        "defer 的参数在注册时求值：要记最终状态就用闭包捕获，别写 `defer log(err)`。"
+      ],
+      "pitfalls": [
+        "recover 写在普通函数里而不是 defer 里，永远返回 nil，等于没有兜底。",
+        "在子 goroutine 里 panic、指望父 goroutine 的 recover 接住，实际是整个进程退出。",
+        "用 panic 传业务错误（参数校验失败之类），调用方被迫写 recover 才能用，库就没法用了。"
+      ]
+    },
+    {
+      "title": "自定义错误类型与哨兵错误怎么设计",
+      "body": "哨兵错误是包级唯一实例：`var ErrNotFound = errors.New(\"not found\")`，导出、名字以 `Err` 开头、别让任何代码重新赋值。`errors.Is` 认出它靠的是**身份**（同一个 interface 值）而不是消息文本——所以别用 `err.Error() == \"not found\"` 代替它，消息一改就全线失效。\n\n自定义错误类型要真正融入这套体系，得两件事一起做：\n\n- 实现 `Error() string`，让人能读；\n- 实现 `Unwrap() error`（或 `[]error`），把底层错误交回去，链才不会在这里断。\n\n只做第一件的后果很隐蔽：`OpError` 包着 `ErrNotFound`，下游 `errors.Is(err, ErrNotFound)` 返回 false，“记录不存在”的分支再也不进。把存储层从内存换成数据库时最容易踩到——新类型漏了 `Unwrap`，业务层映射静默失灵。\n\n方法接收者决定 `errors.As` 的写法：`Error()` 定义在 `*OpError` 上时只有 `*OpError` 满足 `error`，必须写 `var target *OpError; errors.As(err, &target)`；写成 `errors.As(err, &OpError{})` 直接编译失败，第二个参数必须是指向实现 `error` 的类型的非 nil 指针。\n\n消息文案：小写、结尾不加标点（它会被套进更长的句子）；排查用的 id、表名既进消息也进结构体字段，让上层用 `errors.As` 取值，而不是逼调用方解析字符串。\n\n另外，同一个包别既有哨兵错误又有同义的自定义类型，否则调用方得同时写两条判断，迟早漏掉一条。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\n// 依据：errors 包文档对 Unwrap/Is/As 的约定，以及 Go 1.13 错误链提案的说明\npackage main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n)\n\nvar (\n\tErrNotFound = errors.New(\"not found\")\n\tErrTimeout  = errors.New(\"timeout\")\n)\n\n// 自定义错误：Error() 给人读，Unwrap() 给 errors.Is/As 沿链走\ntype OpError struct {\n\tOp   string\n\tCode int\n\tErr  error\n}\n\nfunc (e *OpError) Error() string { return fmt.Sprintf(\"%s: code=%d: %v\", e.Op, e.Code, e.Err) }\n\nfunc (e *OpError) Unwrap() error { return e.Err }\n\nfunc load(id int) error {\n\treturn &OpError{Op: \"load\", Code: 404, Err: fmt.Errorf(\"id=%d: %w\", id, ErrNotFound)}\n}\n\nfunc main() {\n\terr := load(7)\n\tfmt.Println(err)                         // 预期输出: load: code=404: id=7: not found\n\tfmt.Println(errors.Is(err, ErrNotFound)) // 预期输出: true（靠 Unwrap 一层层走到哨兵）\n\n\tvar oe *OpError\n\tif errors.As(err, &oe) {\n\t\tfmt.Println(oe.Op, oe.Code) // 预期输出: load 404\n\t}\n\n\t// 删掉 OpError.Unwrap() 后：errors.Is 变 false（链在 OpError 处断掉），\n\t// 而 errors.As 仍为 true，因为 *OpError 本身就在链头\n\tfmt.Println(errors.Is(err, ErrTimeout)) // 预期输出: false\n}\n",
+      "codeLang": "go",
+      "tips": [
+        "哨兵只 `errors.New` 一次并导出，名字以 `Err` 开头，任何地方都不重新赋值。",
+        "自定义类型只要包了底层错误，就补 `Unwrap() error`，否则 `errors.Is/As` 在这层断链。",
+        "`Error()` 用指针接收者时，`errors.As` 的目标也得是 `*T`。"
+      ],
+      "pitfalls": [
+        "两处各写一个 `errors.New(\"not found\")`，是两个不同对象，`==` 永远 false。",
+        "自定义错误只实现 `Error()` 不实现 `Unwrap()`，下游 `errors.Is` 静默返回 false。",
+        "`errors.As(err, &OpError{})` 编译失败：第二个参数必须是指向实现 error 的类型的非 nil 指针。"
+      ]
+    }
+  ]
+}

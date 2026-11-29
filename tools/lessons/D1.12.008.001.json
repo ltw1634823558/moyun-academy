@@ -1,0 +1,82 @@
+{
+  "kp_id": "D1.12.008.001",
+  "sections": [
+    {
+      "title": "script setup 是编译期语法糖：模板能看见什么，由编译器决定",
+      "body": "在 `<script setup>` 里写 `const count = ref(0)`，模板里就能用 `count`——整个块会被编译成 `setup()` 的函数体，**顶层声明的变量和函数在末尾被收集成一个对象 `return` 出去**，模板的渲染函数拿到的正是这个对象：「模板里能不能用」等价于「有没有进那个 return」。\n\n三条直接后果：\n\n- `let` 声明的普通变量第一次能渲染，改了却不重渲染：编译器只负责暴露绑定，不负责把它变成响应式。\n- 顶层 `import` 的组件与函数自动可用，不需要 `components` 注册——它们同样被塞进了那个返回对象。\n- **顶层 `await` 会让产物变成 `async setup()`**，组件成为异步组件：渲染器拿到的是 Promise，落地之前无事可做。没有 `<Suspense>` 包裹时 Vue 只留一条警告、页面**整个空白**——而请求本身是成功的，于是很容易一路怀疑到网络或路由上。\n\n对照手写 `setup()`：漏 `return` 一个变量，模板就报 not defined。",
+      "code": "<!-- 本机无 Vue 运行时，模板为规范推导，未经实跑 -->\n<!-- useMouse.js 是一个返回 refs 的 composable：export function useMouse() { ... return { x, y } } -->\n<script setup>\nimport { ref } from 'vue'\nimport { useMouse } from '@/composables/useMouse'\n\nconst count = ref(0)                  // 顶层绑定 → 会被收集进 setup() 的返回值\nconst { x, y } = useMouse()           // 解构出来仍是 ref，模板里自动解包\nconst props = defineProps({ title: String })\n\nfunction inc() { count.value++ }      // 顶层函数同样被收集\n</script>\n\n<template>\n  <h2>{{ props.title }}</h2>\n  <p>{{ count }} 次 / 鼠标 {{ x }}, {{ y }}</p>\n  <button @click=\"inc\">+1</button>\n</template>\n\n<!-- 上面这个 SFC 编译后大致等价于：\nexport default {\n  setup(__props) {\n    const count = ref(0)\n    const { x, y } = useMouse()\n    function inc() { count.value++ }\n    return { props: __props, count, x, y, inc }   // 模板只能看见这里返回的东西\n  }\n}\n-->\n",
+      "codeLang": "html",
+      "tips": [
+        "模板报 not defined 时，先确认那个名字是不是在 `if` 块或函数体里声明的——只收集顶层绑定。",
+        "确实需要顶层 `await`，就用 `<Suspense>` 包住组件，或把请求挪进 `onMounted` / `watch`。",
+        "`defineProps`、`defineEmits`、`defineExpose` 是编译器宏，不需要 import，import 了反而报错。"
+      ],
+      "pitfalls": [
+        "在 `<script setup>` 顶层 `await` 接口数据：本地接口快看不出来，线上慢接口直接白屏——异步组件没有 `Suspense` 兜底。",
+        "把变量声明在 `if` 分支里，以为模板能用，运行时报未定义；挪到顶层即可。"
+      ]
+    },
+    {
+      "title": "组合式函数的形状：一个 use 开头的函数，借来的是当前实例",
+      "body": "形状很朴素：`useXxx(...)` 是一个普通函数，内部用 `ref`、`computed`、`watch`、生命周期钩子，最后返回一组响应式引用。没有类、没有 this、没有注册表。\n\n真正要记住的是**它借了「当前实例」**：`onMounted`、`onUnmounted`、`watch` 得知道「注册给谁」，靠的是一个模块级变量（`getCurrentInstance()` 读到的那个）。它只在组件 `setup()` **同步执行期间**有值。一旦 `await` 让出调用栈，它已被还原成 `null`，此后再调 `useXxx` 里的钩子**注册不上，也不抛错**（开发环境只留一条警告）——清理函数永远不执行，定时器、监听、连接全留在原地。\n\n另一半是「多次调用互相独立」：每次调用都在自己的闭包里重新 `ref()` 一遍，所以 `useCounter()` 调两次得到两套 count。要共享就显式提到模块级、或走 `provide`/`inject`，那是「故意共享」，与 mixin 的 data 合并那种「意外共享」相反。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// 手写最小 composable 形态：ref + 依赖收集 + 「当前组件实例」\n\nlet activeEffect = null;\nconst buckets = new WeakMap();\n\nfunction track(t, k) {\n  if (!activeEffect) return;\n  let m = buckets.get(t);\n  if (!m) buckets.set(t, (m = new Map()));\n  let dep = m.get(k);\n  if (!dep) m.set(k, (dep = new Set()));\n  dep.add(activeEffect);\n}\nfunction trigger(t, k) {\n  const dep = buckets.get(t)?.get(k);\n  if (!dep) return;\n  for (const fn of [...dep]) fn();\n}\nfunction ref(v) {\n  return new Proxy({ value: v }, {\n    get(t, k, r) { track(r, k); return Reflect.get(t, k, r); },\n    set(t, k, val, r) { const ok = Reflect.set(t, k, val, r); trigger(r, k); return ok; },\n  });\n}\n\nfunction effect(fn) {\n  const runner = () => { activeEffect = runner; try { fn(); } finally { activeEffect = null; } };\n  runner();\n  return runner;\n}\n\n// 组件实例的最小替身：只在 setup 同步执行期间存在，钩子注册靠它\nlet currentInstance = null;\nconst running = new Set();          // 还在跑的「定时器」，用来看有没有泄漏\nlet seq = 0;\n\nfunction onUnmounted(fn) {\n  if (!currentInstance) {\n    console.log('  [warn] onUnmounted：没有活动实例，清理函数被丢弃');\n    return;\n  }\n  currentInstance.hooks.push(fn);\n}\nfunction setup(body) {\n  const inst = { hooks: [] };\n  currentInstance = inst;\n  try { return { inst, out: body() }; }\n  finally { currentInstance = null; }\n}\nfunction unmount(inst) {\n  for (const fn of inst.hooks) fn();\n  inst.hooks.length = 0;\n}\n\n// 形态本身：use 开头的普通函数，内部拿 ref、注册钩子，返回一组响应式引用\nfunction useCounter() {\n  const count = ref(0);\n  const id = 'ticker#' + (++seq);\n  running.add(id);\n  onUnmounted(() => { running.delete(id); });\n  return { count, inc: () => { count.value++; } };\n}\n\n(async () => {\n  // A. 调两次：各自一套状态\n  const A = setup(useCounter);\n  const B = setup(useCounter);\n  let viewA = '';\n  effect(() => { viewA = 'A 渲染 count=' + A.out.count.value; });\n  A.out.inc(); A.out.inc(); A.out.inc();\n  console.log('A) A.count =', A.out.count.value, '| B.count =', B.out.count.value);\n  console.log('B) 改 A 之后：', viewA);\n\n  // C. 在 await 之后才调 useXxx：实例已经没了\n  const C = setup(async () => {\n    await Promise.resolve();\n    return useCounter();\n  });\n  const c = await C;\n\n  unmount(A.inst); unmount(B.inst); unmount(c.inst);\n  console.log('C) 卸载后仍在跑的定时器：', [...running].join(',') || '(无)');\n})();\n\n// 实跑输出：\n// A) A.count = 3 | B.count = 0\n// B) 改 A 之后： A 渲染 count=3\n//   [warn] onUnmounted：没有活动实例，清理函数被丢弃\n// C) 卸载后仍在跑的定时器： ticker#3\n",
+      "codeLang": "javascript",
+      "tips": [
+        "composable 里凡是 `onXxx` 都放在同步段；`await` 之后只处理数据，不再注册钩子。",
+        "要跨组件共享，就在模块顶层 `const state = ref(...)` 或 `provide` / `inject`，别指望 composable 自己记住状态。",
+        "返回值统一用对象、键名与内部变量同名，调用方一眼能看出哪些是响应式的。"
+      ],
+      "pitfalls": [
+        "在 `onMounted(async () => { await load(); const { page } = usePagination() })` 里调 composable：钩子注册丢失，卸载时没清，下次进入页面还看到上一页的页码。",
+        "以为 `useCart()` 是全局单例，两个组件各调一次，数量对不上——它每次调用都是一份新状态。"
+      ]
+    },
+    {
+      "title": "解构那一刻，连接就断了",
+      "body": "解构是一次普通读取，把值复制进新变量。响应式靠「读的时候记账」，账挂在**原对象**上；新变量和原对象之间没有任何关系。所以 `const { keyword } = filters`（`filters` 是 `reactive`）拿到的是当时那个字符串，之后改 `filters.keyword` 不会通知任何人——控制台里的 `filters` 是新的，页面是旧的。\n\n两种返回形态要分开说，混在一起会得出相反的结论：\n\n- 返回 `reactive` 对象（很多团队为模板里少写 `.value` 这么写）：**解构必丢**，要用 `toRefs(state)` 摊成一组 ref，或者干脆返回 refs。\n- 返回一组 ref：**解构不丢**，拿到的还是 ref 本体；但脚本里必须 `.value`，把解构出的 ref 直接参与算术或比较，得到的是对象参与运算的结果——`NaN`、`[object Object]`、永远为真。\n\nprops 有版本差异：3.5 之前 `const { title } = props` 就是快照；3.5 起编译器把 `<script setup>` 里的 props 解构改写成每个引用点都读 `props.title`，解构因此也能保持响应——但只在 SFC 编译语境成立，把 props 传进普通 `.js` 工具函数再解构仍是快照，显式保活要用 `toRef(props, 'title')`。反过来，传 ref 比传值安全：接收方在 `.value` 那一刻才读取，依赖也才建立。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// 最小 ref / reactive / toRefs / effect：看「解构」那一刻复制走了什么\n\nlet activeEffect = null;\nconst buckets = new WeakMap();\nfunction track(t, k) {\n  if (!activeEffect) return;\n  let m = buckets.get(t);\n  if (!m) buckets.set(t, (m = new Map()));\n  let dep = m.get(k);\n  if (!dep) m.set(k, (dep = new Set()));\n  dep.add(activeEffect);\n}\nfunction trigger(t, k) {\n  const dep = buckets.get(t)?.get(k);\n  if (!dep) return;\n  for (const fn of [...dep]) fn();\n}\nfunction reactive(obj) {\n  return new Proxy(obj, {\n    get(t, k, r) { track(r, k); return Reflect.get(t, k, r); },\n    set(t, k, v, r) { const ok = Reflect.set(t, k, v, r); trigger(r, k); return ok; },\n  });\n}\nfunction effect(fn) {\n  const runner = () => { activeEffect = runner; try { fn(); } finally { activeEffect = null; } };\n  runner();\n  return runner;\n}\n// toRef：不复制值，只造一个「每次读都回去读原对象」的取值器\nfunction toRef(obj, k) {\n  return { get value() { return obj[k]; }, set value(v) { obj[k] = v; } };\n}\nfunction toRefs(obj) {\n  const out = {};\n  for (const k of Object.keys(obj)) out[k] = toRef(obj, k);\n  return out;\n}\n\n// 一种很常见的 composable 形态：内部聚合后返回 reactive 对象\nfunction useFilters() {\n  return reactive({ keyword: 'all', page: 1 });\n}\n\n// B1. 直接用返回对象\nconst f1 = useFilters();\nlet view1 = '';\neffect(() => { view1 = 'keyword=' + f1.keyword; });\nf1.keyword = 'vue';\nconsole.log('B1) 直接用返回对象：', view1);\n\n// B2. 解构：拿到的只是当时那个字符串\nconst f2 = useFilters();\nconst { keyword } = f2;\nlet view2 = '';\neffect(() => { view2 = 'keyword=' + keyword; });\nf2.keyword = 'vue';\nconsole.log('B2) 解构后再改：view2 =', view2, '| f2.keyword =', f2.keyword);\n\n// B3. toRefs：解构出来的是 ref，读取的那一刻才记账\nconst f3 = useFilters();\nconst { keyword: keywordRef } = toRefs(f3);\nlet view3 = '';\neffect(() => { view3 = 'keyword=' + keywordRef.value; });\nf3.keyword = 'vue';\nconsole.log('B3) toRefs 之后：', view3);\n\n// C. props 解构（Vue 3.5 之前是快照，3.5+ 由编译器改写）\nconst props = reactive({ title: 'v1' });\nconst { title } = props;\nlet viewTitle = '';\neffect(() => { viewTitle = title; });\nprops.title = 'v2';\nconsole.log('C) 解构 props：viewTitle =', viewTitle, '| props.title =', props.title);\n\n// 实跑输出：\n// B1) 直接用返回对象： keyword=vue\n// B2) 解构后再改：view2 = keyword=all | f2.keyword = vue\n// B3) toRefs 之后： keyword=vue\n// C) 解构 props：viewTitle = v1 | props.title = v2\n",
+      "codeLang": "javascript",
+      "tips": [
+        "解构前先分类：对象是 `reactive` 还是 ref？前者解构必丢，后者解构不丢但要 `.value`。",
+        "整片摊平用 `toRefs`，只取单个字段用 `toRef(state, \"key\")`，少造一堆临时对象。",
+        "函数参数收 ref 就把 `.value` 写在函数体里，收值就当纯函数用——别在一个函数里两种都收。"
+      ],
+      "pitfalls": [
+        "`const { list, total } = useTable()` 之后列表照常刷新、`total` 永远停在 0——只有被解构的那个字段不动，这类 bug 最难查。",
+        "把 props 解构后展开进 `formatRows({ ...props })`，父组件改数据，子组件渲染的还是旧值。",
+        "为省事写 `const { count } = props` 再 `count++`，改的是本地副本，父组件毫不知情。"
+      ]
+    },
+    {
+      "title": "谁申请谁释放：清理函数，和「ref 不是值」",
+      "body": "composable 是**借组件生命周期**的东西：定时器、`addEventListener`、`watch`、WebSocket 都由它创建，却由组件卸载来释放。所以注销必须由它自己注册到 `onUnmounted` 或 `onScopeDispose` 上，而不是把「记得清理」留给调用方——调用方通常连存在这个定时器都不知道。\n\n忘记清理的表现不是报错，而是看不见的累积：路由来回切五次，五个 interval 同时在跑、发五份请求；`watch` 没停，旧回调还在写已经卸载的状态。这类问题只在页面停留久了才显形，最容易被归类成「玄学」。\n\n另一半是「ref 不是值」：脚本里的 `ref` 是 `{ value }` 包装对象。把它当普通值传给工具函数，`Number(ref)` 得 `NaN`，`JSON.stringify({ price: ref })` 得 `{\"price\":{\"value\":9.9}}` 原样进请求体——后端校验报错，前端看着数据「明明有值」。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// 清理函数归谁管：申请与释放在同一个 composable 里\n\nlet activeEffect = null;\nconst buckets = new WeakMap();\n\nfunction track(t, k) {\n  if (!activeEffect) return;\n  let m = buckets.get(t);\n  if (!m) buckets.set(t, (m = new Map()));\n  let dep = m.get(k);\n  if (!dep) m.set(k, (dep = new Set()));\n  dep.add(activeEffect);\n}\nfunction trigger(t, k) {\n  const dep = buckets.get(t)?.get(k);\n  if (!dep) return;\n  for (const fn of [...dep]) fn();\n}\nfunction ref(v) {\n  return new Proxy({ value: v }, {\n    get(t, k, r) { track(r, k); return Reflect.get(t, k, r); },\n    set(t, k, val, r) { const ok = Reflect.set(t, k, val, r); trigger(r, k); return ok; },\n  });\n}\n\nlet currentInstance = null;\nfunction onUnmounted(fn) {\n  if (!currentInstance) { console.log('  [warn] 没有活动实例'); return; }\n  currentInstance.hooks.push(fn);\n}\nfunction setup(body) {\n  const inst = { hooks: [] };\n  currentInstance = inst;\n  try { return { inst, out: body() }; }\n  finally { currentInstance = null; }\n}\nfunction unmount(inst) { for (const fn of inst.hooks) fn(); inst.hooks.length = 0; }\n\nconst timers = new Set();\n\n// 只申请、不释放\nfunction useTickerLeaky() {\n  const count = ref(0);\n  const t = { tick() { count.value++; } };\n  timers.add(t);\n  return { count };\n}\n\n// 申请与释放写在同一个函数里，读的人能一行对一行\nfunction useTicker() {\n  const count = ref(0);\n  const t = { tick() { count.value++; } };\n  timers.add(t);\n  onUnmounted(() => { timers.delete(t); });\n  return { count };\n}\n\nfunction tickAll(n) { for (let i = 0; i < n; i++) for (const t of [...timers]) t.tick(); }\n\nconst L = setup(useTickerLeaky);\nconst R = setup(useTicker);\ntickAll(2);\nconsole.log('A) 卸载前：leaky =', L.out.count.value, '| proper =', R.out.count.value);\n\nunmount(L.inst); unmount(R.inst);\ntickAll(3);\nconsole.log('B) 卸载后再跑 3 次：leaky =', L.out.count.value, '| proper =', R.out.count.value);\nconsole.log('B) 仍在跑的定时器数 =', timers.size);\n\n// C. ref 不是值：传 ref 与传 ref.value 的区别\nconst price = ref(9.9);\nfunction format(v) { return '¥' + Number(v).toFixed(2); }\nconsole.log('C) 传 ref 本身：', format(price));\nconsole.log('C) 传 ref.value：', format(price.value));\nconsole.log('C) 直接塞进请求体：', JSON.stringify({ price, qty: 1 }));\n\n// 实跑输出：\n// A) 卸载前：leaky = 2 | proper = 2\n// B) 卸载后再跑 3 次：leaky = 5 | proper = 2\n// B) 仍在跑的定时器数 = 1\n// C) 传 ref 本身： ¥NaN\n// C) 传 ref.value： ¥9.90\n// C) 直接塞进请求体： {\"price\":{\"value\":9.9},\"qty\":1}\n",
+      "codeLang": "javascript",
+      "tips": [
+        "`setInterval`、`addEventListener`、`watch` 三个都要有对应注销，且写在同一个函数里，评审时能一行对一行。",
+        "`onScopeDispose` 覆盖面比 `onUnmounted` 广：没有组件实例但有效果作用域时也能清理。",
+        "跨模块传状态传 ref、接收端 `.value`；要在纯 JS 里用，先取 `.value` 的快照。"
+      ],
+      "pitfalls": [
+        "`useCountdown()` 里 `setInterval` 没在 `onUnmounted` 里 `clearInterval`，切走再回来数字跳得飞快——好几个 interval 在同时减。",
+        "`axios.post(\"/cart\", { price, qty })` 里 `price` 是 ref，后端收到 `{\"value\":9.9}`，字段校验全挂。",
+        "composable 里 `watch` 了外部传入的 ref，却把 `stop` 丢在局部变量里，页面切换后回调仍在跑。"
+      ]
+    },
+    {
+      "title": "为什么是 composable 而不是 mixin：把隐式合并换成显式返回",
+      "body": "mixin 的问题是结构性的：它把选项对象混进组件，`data` / `methods` / `computed` 同名就后者覆盖前者，**不报错、不提示**；组件里出现 `this.saving` 时看不出它来自哪个 mixin，只能顺着 `mixins: []` 一个个翻；多个 mixin 都写 `created` 时，执行顺序由数组顺序决定，而这个约定没人写下来。高阶组件把麻烦搬到别处：props 要手动透传（`v-bind=\"$attrs\"` 漏一个就丢）、拿不到子组件实例。\n\ncomposable 换来三件具体的事：\n\n- **来源显式**：名字在文件头的 `import` 里，返回什么看 `return`，不用猜。\n- **冲突变成可见错误**：两段逻辑都返回 `page`，解构时同名会被重复声明拦下，而不是静默覆盖。\n- **可以脱离组件测**：不碰钩子的那部分（构造状态、计算、参数校验）在 node 里直接 `useXxx()` 就能断言。\n\n边界也要说清：composable 不是「更小的组件」，它没有模板、没有 props 校验；跨组件通信仍然走 props/emit/provide。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// A. mixin：两段逻辑都声明 saving / save，合并时后者静默覆盖\n\nfunction mergeMixins(...mixins) {\n  const out = { data: {}, methods: {} };\n  for (const m of mixins) {\n    Object.assign(out.data, m.data || {});\n    Object.assign(out.methods, m.methods || {});\n  }\n  return out;\n}\n\nconst pagination = {\n  data: { page: 1, saving: false },\n  methods: { save() { return 'pagination.save'; } },\n};\nconst form = {\n  data: { saving: false, dirty: false },\n  methods: { save() { return 'form.save'; } },\n};\n\nconst merged = mergeMixins(pagination, form);\nconsole.log('A) 合并后的 data 键：', Object.keys(merged.data).join(','));\nconsole.log('A) this.save() 实际来自：', merged.methods.save());\nconsole.log('A) 被覆盖的一方没有任何提示');\n\n// B. composable：纯逻辑部分不需要组件实例就能断言\nconst ref = (v) => ({ value: v });   // 单测只需要 .value 语义，不需要依赖收集\n\nfunction usePagination(total, size = 10) {\n  const page = ref(1);\n  const pageCount = () => Math.max(1, Math.ceil(total / size));\n  function next() { page.value = Math.min(pageCount(), page.value + 1); }\n  function prev() { page.value = Math.max(1, page.value - 1); }\n  return { page, pageCount, next, prev };\n}\n\nconst p = usePagination(25);        // 没有 setup()、没有当前实例，照样能测\np.next(); p.next(); p.next(); p.next();\nconsole.log('B) 无实例测试：page =', p.page.value, '| pageCount =', p.pageCount());\n\n// 实跑输出：\n// A) 合并后的 data 键： page,saving,dirty\n// A) this.save() 实际来自： form.save\n// A) 被覆盖的一方没有任何提示\n// B) 无实例测试：page = 3 | pageCount = 3\n",
+      "codeLang": "javascript",
+      "tips": [
+        "按「纯逻辑」与「钩子」分层：纯逻辑那层不 import 任何跟实例有关的 API，单测成本最低。",
+        "返回值用对象不用数组，加字段时不会因为位置错位而静默取错。",
+        "一个 composable 只做一件事；`useUserAndOrdersAndSettings()` 只是给 mixin 换了个名字。"
+      ],
+      "pitfalls": [
+        "把 mixin 逐行翻译成 composable 时保留了 `this.xxx` 的调用，composable 里没有 `this`，直接 undefined。",
+        "mixin 里靠 `this.$refs` 摸 DOM，搬进 composable 后拿不到，得改成模板 ref 或参数注入。"
+      ]
+    }
+  ]
+}

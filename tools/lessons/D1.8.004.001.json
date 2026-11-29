@@ -1,0 +1,84 @@
+{
+  "kp_id": "D1.8.004.001",
+  "sections": [
+    {
+      "title": "隐式实现：判定标准是方法集，接口由使用方定义",
+      "body": "Go 没有 `implements`。类型 T 是否满足接口 I，只看一件事：**I 的方法集合里每个方法，是否都以完全相同的签名出现在 T 的方法集里**——方法名、参数类型、返回类型缺一不可。判定在**编译期**完成，产物里既没有类型注册表，也没有运行时的实现查找。\n\n自由就在这里：**接口不必由实现方提供**。`sort.Interface` 由 `sort` 包定义，任何包里的类型只要写了 `Len/Less/Swap` 就能用 `sort.Sort`；定义接口的包不必 import 实现者，实现者也不必 import 接口。\n\n于是惯例反过来：**接口定义在使用方，而且尽量小**。业务包需要一个「能接一行日志」的东西，就写三行的 `type sink interface { Write([]byte) (int, error) }`；同一个 `*os.File` 能同时满足许多互不知情的这种接口。\n\n代价是**可发现性差**：搜不到「谁实现了它」，方法改名后编译错误报在远处的赋值处而非定义处。把关系固化成 `var _ I = (*T)(nil)`，失败点就落在维护者看得见的那一行。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport \"fmt\"\n\n// 一个普通类型，没有 import 任何接口所在的包\ntype logSink struct {\n\tlines []string\n}\n\nfunc (s *logSink) Write(p []byte) (int, error) {\n\ts.lines = append(s.lines, string(p))\n\treturn len(p), nil\n}\n\nfunc (s *logSink) Count() int { return len(s.lines) }\n\n// 调用方 A：只要「能写」\ntype writer interface {\n\tWrite(p []byte) (int, error)\n}\n\n// 调用方 B：只要「能数」\ntype counter interface {\n\tCount() int\n}\n\n// 调用方 C：两样都要，用接口组合，而不是重抄两个方法\ntype writeCounter interface {\n\twriter\n\tcounter\n}\n\nfunc emit(w writer, msg string) {\n\t_, _ = w.Write([]byte(msg))\n}\n\nfunc report(c counter) { fmt.Println(\"条数:\", c.Count()) }\n\nfunc main() {\n\ts := &logSink{}\n\temit(s, \"hello \")\n\temit(s, \"world\")\n\treport(s)\n\n\tvar wc writeCounter = s // 组合接口同样被隐式满足\n\tfmt.Println(\"组合接口条数:\", wc.Count())\n\n\t// 把满足关系固化成编译期断言：不满足时错误就报在这一行\n\tvar _ writer = (*logSink)(nil)\n}",
+      "codeLang": "go",
+      "tips": [
+        "把 `var _ I = (*T)(nil)` 放在实现类型所在的文件里，让「满足关系」成为编译期错误而不是运行期惊喜。",
+        "要给第三方类型适配某个接口时，写一个包装类型转发方法即可，不必改对方源码——这正是隐式实现省下的 adapter。",
+        "接口只在出现第二个实现者（含测试 fake）时才值得抽；一个实现配一个接口通常只是多一层间接。"
+      ],
+      "pitfalls": [
+        "方法改名后编译错误出现在调用方的赋值处，作者容易在实现文件里反复找，其实要看报错行里点名的接口。",
+        "把接口定义在实现方包里，会让调用方为了一个方法去 import 整个实现包，接口的解耦作用随之消失。"
+      ]
+    },
+    {
+      "title": "方法集：值接收者与指针接收者分属不同的方法集",
+      "body": "方法集规则不是任意规定，是**可寻址性**的后果：`T` 的方法集只有**值接收者**方法，`*T` 的方法集是值接收者 **+** 指针接收者。\n\n指针接收者方法可能修改接收者，编译器必须拿到地址。写 `c.Inc()` 而 `c` 可寻址时，它会自动改写成 `(&c).Inc()`；但值装进接口时只剩一份拷贝或一个不可寻址的值，没有地址可给，规范干脆不允许。\n\n所以 `Inc` 是指针接收者时，`var i I = Counter{}` 必定编译失败：`Counter does not implement incer (method Inc has pointer receiver)`。判决在括号里——**不是 Counter 缺方法，而是那个方法属于 `*Counter`**；看到 `has pointer receiver` 就查接收者，别去给它补方法。\n\n推论：类型只要有指针接收者方法，就**始终以 `*T` 形式使用**——构造函数返回 `*T`，切片与 map 存 `*T`，参数收 `*T`。混用两种形式，会在某次从 `range` 取出元素赋给接口时突然编译失败。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport \"fmt\"\n\ntype Counter struct{ n int }\n\n// 值接收者：方法属于 Counter 和 *Counter\nfunc (c Counter) Get() int { return c.n }\n\n// 指针接收者：方法只属于 *Counter\nfunc (c *Counter) Inc() { c.n++ }\n\ntype getter interface{ Get() int }\ntype incer interface{ Inc() }\n\nfunc main() {\n\tc := Counter{}\n\tc.Inc()     // c 可寻址，编译器自动改写成 (&c).Inc()\n\t(&c).Inc()\n\n\tvar g getter = c   // OK：值接收者在 Counter 的方法集里\n\tvar g2 getter = &c // OK：*Counter 的方法集包含值接收者方法\n\tfmt.Println(g.Get(), g2.Get())\n\n\tvar i incer = &c // OK：只有 *Counter 有 Inc\n\ti.Inc()\n\n\t// 下面这行无法编译，错误文本（依据 Go 语言规范「方法集」一节）：\n\t//   cannot use c (variable of type Counter) as incer value\n\t//   in variable declaration: Counter does not implement incer\n\t//   (method Inc has pointer receiver)\n\t// var bad incer = c\n\n\tvar _ incer = (*Counter)(nil) // 编译期断言：指针类型满足 incer\n\tvar _ getter = Counter{}      // 编译期断言：值类型满足 getter\n\tfmt.Println(c.Get())\n}",
+      "codeLang": "go",
+      "tips": [
+        "构造函数返回 `*T`，容器与方法参数一律用 `*T`，不要在同一类型上混用值形式和指针形式。",
+        "看到 `has pointer receiver` 先检查接收者，而不是给类型补一个值接收者的同名方法。",
+        "要被接口持有同时又要修改内部状态的类型，所有方法统一用指针接收者。"
+      ],
+      "pitfalls": [
+        "`for _, v := range items { var i I = v }` 在 I 要求指针方法时直接编译失败，因为 `v` 是 `T` 的拷贝。",
+        "`var i I = &v` 虽然编译通过，但循环里取地址会让多个接口指向同一个变量（Go 1.22 起每次迭代才是新变量），先确认语言版本。",
+        "值接收者方法里改字段改的是拷贝，没有任何效果，而且编译器不会报错。"
+      ]
+    },
+    {
+      "title": "typed-nil：接口里装的 nil 和 nil 接口不是一回事",
+      "body": "接口值在运行时是**两个字**：类型指针 + 数据指针。`err == nil` 只有**两个字都为空**时才成立。于是有了 Go 最经典的一类 bug：接口本身不为 nil，里面装的却是一个 nil 指针。\n\n形态：函数声明 `func lookup(k string) error`，内部把结果类型写成 `*NotFoundError`，查不到时 `var e *NotFoundError` 直接 `return e`。返回时编译器做了一次完全合法的赋值——`*NotFoundError` 满足 `error`，接口的**类型字**就成了 `*NotFoundError`、**数据字**是 nil。调用方拿到 `err`，`err != nil` 为真：「表示没有错误」的错误对象诞生了。\n\n难查在于：编译期合法、隐式实现不给提示，上层的 `if err != nil { return err }` 还会把它当真错误往上传；真正炸在下游读字段——`err.(*NotFoundError).Key` 解引用 nil，栈顶指向的是读字段那行。\n\n修法：源头保证「没有错误就 `return nil`」，只在真有错误时返回具体指针类型。`errors.Is(err, nil)` 对这种值返回 **false**，不能当 nil 检查。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\t\"reflect\"\n)\n\ntype NotFoundError struct{ Key string }\n\n// 判 nil 再解引用：否则 nil 接收者一进来就 panic\nfunc (e *NotFoundError) Error() string {\n\tif e == nil {\n\t\treturn \"<nil NotFoundError>\"\n\t}\n\treturn \"not found: \" + e.Key\n}\n\n// 反例：签名声明返回 error，却把一个 *NotFoundError 的 nil 装了进去\nfunc lookupBroken(k string) error {\n\tvar e *NotFoundError // e 本身是 nil\n\treturn e             // 接口 = (type=*NotFoundError, data=nil)\n}\n\n// 正例：真的没有错误就返回无类型 nil 字面量\nfunc lookupOK(k string) error {\n\tvar e *NotFoundError\n\tif e == nil {\n\t\treturn nil // 接口两个字都为空\n\t}\n\treturn e\n}\n\n// 判断接口里是否装着一个 nil 指针（IsNil 只对可 nil 的种类成立）\nfunc isNilInside(err error) bool {\n\tif err == nil {\n\t\treturn true\n\t}\n\tv := reflect.ValueOf(err)\n\tswitch v.Kind() {\n\tcase reflect.Ptr, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:\n\t\treturn v.IsNil()\n\t}\n\treturn false\n}\n\n// 下游真正会炸的地方\nfunc readKey(e *NotFoundError) (out string) {\n\tdefer func() {\n\t\tif r := recover(); r != nil {\n\t\t\tout = fmt.Sprint(\"panic: \", r)\n\t\t}\n\t}()\n\treturn e.Key // 解引用 nil：panic: runtime error: invalid memory address or nil pointer dereference\n}\n\nfunc main() {\n\terr := lookupBroken(\"go\")\n\tfmt.Println(\"err == nil ?\", err == nil)                   // 预期 false：类型字非空\n\tfmt.Println(\"Error() =\", err.Error())                     // 不 panic，方法内部判了 e == nil\n\tfmt.Println(\"errors.Is(err, nil) ?\", errors.Is(err, nil)) // 预期 false\n\tfmt.Println(\"isNilInside ?\", isNilInside(err))            // 预期 true\n\tfmt.Println(\"readKey:\", readKey(err.(*NotFoundError)))\n\tfmt.Println(\"lookupOK 为 nil ?\", lookupOK(\"go\") == nil)   // 预期 true\n\tfmt.Println(\"lookupBroken 为 nil ?\", lookupBroken(\"go\") == nil) // 预期 false\n}",
+      "codeLang": "go",
+      "tips": [
+        "任何返回 `error` 的函数，在「没有错误」的分支里显式写 `return nil`，不要返回一个具体指针类型。",
+        "自定义错误类型用指针接收者时，构造函数返回 `error` 而不是 `*MyError`，从源头堵住 typed-nil。",
+        "`err.Error()` 打得出来不代表 `err` 安全，崩溃通常发生在下游读字段的那一步。"
+      ],
+      "pitfalls": [
+        "`var e *MyErr; return e` 让 `err != nil` 成立，是 typed-nil 的标准形态，评审代码时要专门盯这一行。",
+        "用 `errors.Is(err, nil)` 判断 typed-nil 会得到 false，因为它比较接口本身，不能当 nil 检查。",
+        "在 `Error()` 里直接解引用接收者字段，nil 接收者会 panic；方法里先判 `e == nil` 再取值。"
+      ]
+    },
+    {
+      "title": "any、类型断言与 type switch：把静态类型换回来",
+      "body": "`any` 是 `interface{}` 的别名（Go 1.18 起）。它的方法集为空，**空集被任何类型的方法集包含**，所以什么都能装进去；代价是装进去之后静态类型只剩「某个类型」，取回来必须靠运行时检查。\n\n两种断言语义完全不同：`x.(T)` 里 `T` 是**具体类型**时，要求动态类型**恰好等于** `T`；`x.(I)` 里 `I` 是**接口类型**时，检查动态类型是否**满足** `I`，所以 `x.(io.Reader)` 能匹配任何带 `Read` 的类型。\n\n写法也两种：`v, ok := x.(T)` 失败时 `v` 为零值、`ok` 为 false；单值 `v := x.(T)` 失败直接 panic，消息形如 `interface conversion: interface {} is int, not string`。\n\n`type switch` 是语法糖，按 `case` 顺序匹配：`case nil` 只匹配 nil 接口，多类型 case（`case int, int64`）里 `v` 仍是 `any`。边界处一次分派用它，只确认一个期望类型就用 comma-ok。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"strings\"\n)\n\nfunc describe(x any) string {\n\tswitch v := x.(type) {\n\tcase nil:\n\t\treturn \"nil 接口值\"\n\tcase int, int64:\n\t\treturn fmt.Sprintf(\"整数 %v\", v) // 多类型 case 里 v 仍是 any\n\tcase string:\n\t\treturn fmt.Sprintf(\"字符串，长度 %d\", len(v))\n\tcase io.Reader:\n\t\tb, _ := io.ReadAll(v)\n\t\treturn \"可读流: \" + string(b)\n\tdefault:\n\t\treturn fmt.Sprintf(\"其它 %T\", v)\n\t}\n}\n\nfunc main() {\n\tfmt.Println(describe(nil))\n\tfmt.Println(describe(42))\n\tfmt.Println(describe(\"hello\"))\n\tfmt.Println(describe(strings.NewReader(\"abc\")))\n\n\tvar x any = 7\n\ts, ok := x.(string) // 具体类型：要求动态类型恰好是 string\n\tfmt.Println(\"x.(string):\", s, ok)\n\n\tif r, ok := x.(io.Reader); !ok {\n\t\tfmt.Println(\"x 不满足 io.Reader，r 为 nil:\", r == nil)\n\t}\n\n\t// 单值断言失败直接 panic，消息形如：\n\t// interface conversion: interface {} is int, not string\n\t// _ = x.(string)\n\n\tvar holder any = &strings.Builder{}\n\tif w, ok := holder.(io.Writer); ok {\n\t\t_, _ = w.Write([]byte(\"hi\"))\n\t\tfmt.Println(\"写入:\", holder.(*strings.Builder).String())\n\t}\n\n\tvar empty any\n\t_, emptyIsString := empty.(string)\n\tfmt.Println(\"nil 接口断言成具体类型成功?\", emptyIsString)\n}",
+      "codeLang": "go",
+      "tips": [
+        "断言一律用 comma-ok 形式，把失败当普通数据分支处理，不要留给 panic。",
+        "想问「它是否实现了这个能力」就断言到接口类型，不要断言到某个具体类型。",
+        "type switch 的 case 顺序就是优先级：`case nil` 在最前，具体类型 case 排在接口 case 之前。"
+      ],
+      "pitfalls": [
+        "单值断言 `x.(T)` 失败会 panic，消息是 `interface conversion: interface {} is int, not string`，线上就是一次进程崩溃。",
+        "断言到具体类型时，即使该类型实现了目标接口也不会匹配——`x.(*bytes.Buffer)` 和 `x.(io.Reader)` 是两个不同问题。",
+        "对可能为 nil 的接口直接做单值断言必然 panic，先用 `x == nil` 排除。"
+      ]
+    },
+    {
+      "title": "小接口优先，接口组合用来拆解而不是继承",
+      "body": "标准库的接口几乎都很小：`io.Reader`、`io.Writer`、`error` 都只有一两个方法。这不是风格偏好，是**满足者数量**的算术：方法越少，能满足它的类型越多，函数能被复用的位置就越多。\n\n大接口的代价反过来看：测试里给「存储」写 fake，接口有 12 个方法，fake 就得写 12 个，其中 10 个是 `panic(\"not implemented\")`。若调用方按需定义 `type userGetter interface { GetUser(id string) (*User, error) }`，fake 只有三行。\n\n**接口组合**是把小接口拼起来，不是继承：`type ReadWriter interface { io.Reader; io.Writer }` 等于把方法集合并，同时满足两者的类型（`*bytes.Buffer`、`*os.File`）自动满足它，不需要任何声明。\n\n标准很直接：**调用方真的用得到哪几个方法**。只需要读就写 `io.Reader`，别写 `*os.File`，也别写 `ReadWriter`。顺序上先写实现，再按实际用到的几个方法抽接口。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n\t\"bufio\"\n\t\"fmt\"\n\t\"io\"\n\t\"strings\"\n)\n\n// 使用方声明的最小接口：只有 Write，满足者极多\ntype sink interface {\n\tWrite(p []byte) (int, error)\n}\n\n// 组合：把小接口拼起来，不重抄方法\ntype readSink interface {\n\tio.Reader\n\tsink\n}\n\ntype upper struct{ out strings.Builder }\n\nfunc (u *upper) Write(p []byte) (int, error) {\n\treturn u.out.WriteString(strings.ToUpper(string(p)))\n}\n\nfunc (u *upper) Read(p []byte) (int, error) { return 0, io.EOF }\n\nfunc drain(s sink) {\n\t// sink 的方法集覆盖 io.Writer，所以能直接交给标准库\n\tn, err := io.Copy(s, strings.NewReader(\"go interfaces\"))\n\tfmt.Println(\"拷贝字节:\", n, \"err:\", err)\n}\n\nfunc main() {\n\tu := &upper{}\n\tdrain(u)\n\tfmt.Println(\"结果:\", u.out.String())\n\n\tvar rs readSink = u // 组合接口同样被隐式满足\n\tbuf := make([]byte, 4)\n\tn, err := rs.Read(buf)\n\tfmt.Println(n, err)\n\n\t// bufio.Writer 也只要一个 Write，u 能直接塞进去\n\tbw := bufio.NewWriter(u)\n\t_, _ = bw.WriteString(\" + bufio\")\n\t_ = bw.Flush()\n\tfmt.Println(\"第二次:\", u.out.String())\n}",
+      "codeLang": "go",
+      "tips": [
+        "参数用能表达需求的最小接口（`io.Reader`/`io.Writer`），不要用具体类型。",
+        "需要组合能力时嵌入接口，而不是把方法一个个抄进新接口。",
+        "接口方法超过 3 个时先问一遍：每个调用方真的都用得到吗？"
+      ],
+      "pitfalls": [
+        "在 struct 里嵌入接口字段却不赋值，调用其方法会落到 nil 接口上，直接 panic。",
+        "把大接口当成「通用能力」暴露给所有调用方，改一个方法就要改全部实现和全部 fake。",
+        "接口体里只能嵌入接口；把具体类型写进接口体是泛型类型约束的语法，不能当普通接口用。"
+      ]
+    }
+  ]
+}

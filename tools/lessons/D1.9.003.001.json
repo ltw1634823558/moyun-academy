@@ -1,0 +1,101 @@
+{
+  "kp_id": "D1.9.003.001",
+  "sections": [
+    {
+      "title": "panic 与 Result 的分工：调用方能不能合理地继续",
+      "body": "选 `panic!` 还是 `Result`，判据只有一条：**调用方有没有合理的办法继续**。\n\n- 文件不存在、连接超时、输入格式不对：调用方能重试、能换条路、能报给用户，这类**可预期失败**返回 `Result`。\n- 下标越界、`None` 被当 `Some` 用、本该穷尽的分支漏了：**代码本身写错了**，返回值救不回来，该 `panic!`。\n\n默认 panic 走 **unwinding**：逐层退栈，**每退一层都跑该层局部变量的 `drop`**，直到 `catch_unwind` 接住，或退到 `main` 之外、以退出码 101 结束。`Cargo.toml` 里写 `panic = \"abort\"` 换成另一套语义：**直接 abort，一个 `drop` 都不跑**，代价是 `catch_unwind` 全面失效。\n\n库最该守住这条线：**别把 panic 抛给调用方**——调用方无从知道你会在哪种输入下炸，而 `Result` 把「这一步可能失败」写进了签名。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：《The Rust Programming Language》第 9 章「To panic! or Not to panic!」与 std::panic 文档\n// Cargo.toml 的 [profile.release] panic = \"abort\" 会换成直接 abort：不展开、不跑 drop、catch_unwind 失效\n\nstruct Conn(&'static str);\n\nimpl Drop for Conn {\n    fn drop(&mut self) {\n        println!(\"关闭连接 {}\", self.0);\n    }\n}\n\nfn read_port(raw: &str) -> Result<u16, String> {\n    raw.parse::<u16>().map_err(|e| format!(\"端口非法: {e}\"))\n}\n\nfn checked_index(v: &[u8], i: usize) -> u8 {\n    assert!(i < v.len(), \"下标 {i} 越界\");\n    v[i]\n}\n\nfn main() {\n    let mut conn = Conn(\"db-1\");\n    conn.0 = \"db-2\";\n\n    match read_port(\"99999\") {\n        Ok(p) => println!(\"port = {p}\"),\n        Err(e) => println!(\"上层自行处理: {e}\"),\n    }\n\n    let data = vec![1u8, 2, 3];\n    println!(\"ok = {}\", checked_index(&data, 1));\n    // checked_index(&data, 9);   // 越界属于代码 bug，这里就该 panic\n}\n\n// 预期输出：上层自行处理: 端口非法: number too large to fit in target type / ok = 2 / 关闭连接 db-2\n// 若放开注释那行：先打印 thread 'main' panicked at src/main.rs:行:列: 下标 9 越界，展开途中 drop 打印「关闭连接 db-2」，退出码 101",
+      "codeLang": "rust",
+      "tips": [
+        "判据只问一句：调用方能不能合理地继续？能就返回 `Result`，不能就是 `panic!`。",
+        "`panic = \"abort\"` 是部署形态的选择：换成它之后 `catch_unwind`、`Drop` 兜底、任务隔离的行为全部跟着变。",
+        "报告 panic 先看退出码：101 是展开后退出，abort 是信号终止，两种情况下能拿到的堆栈完整度不同。"
+      ],
+      "pitfalls": [
+        "把「文件不存在」这类可预期失败写成 `panic!`，调用方只能靠 `catch_unwind` 才能用你的库，等于库不可用。",
+        "以为 panic 时 `drop` 一定执行：`panic = \"abort\"` 构建里不执行，靠 `Drop` 回滚事务、删临时文件的逻辑会静默失效。",
+        "在 `Drop` 里调用会 panic 的代码（`unwrap`、`vec[i]`）：展开途中二次 panic 直接 abort，日志都来不及落盘。"
+      ]
+    },
+    {
+      "title": "`?` 的展开式：一次 `return Err(From::from(e))`",
+      "body": "`?` 不含隐藏的控制流：`Ok(v) => v`，`Err(e) => return Err(From::from(e))`，一次普通 `return`。\n\n机关在 **`From::from`**：每层只声明自己的错误类型，`io::Error` 各自经 `From` 收敛成你的 `AppError`。所以 `?` 要成立得凑齐三样——函数返回 `Result`（或 `Option`）、`E: From<底层错误>`、目标类型可用；少一样都是**编译期**错误。\n\n`?` 对 `Option` 同样有效：返回 `Option` 的函数里撞上 `None` 就是 `return None`；但它**不跨类型**，`Result` 的函数里要先用 `ok_or` 转过去。\n\n`main` 也能写成 `fn main() -> Result<(), E>`，`Err` 时打印 `Error: {e:?}`、退出码 1，而这要求 `E: Debug`。\n\n对照 Go：那边每层手写 `if err != nil`、用 `%w` 保真原错误；这里一个字符完成检查，同时把错误**类型收敛**——保真换样板，干净换丢中间层。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：《The Rust Programming Language》第 9 章「A Shortcut for Propagating Errors」；std::convert::From 与 rustc 错误索引 E0277\n// main 返回 Result 依赖 std::process::Termination 对 Result<T, E: Debug> 的实现\n\nuse std::fs;\nuse std::num::ParseIntError;\n\n#[derive(Debug)]\nenum AppError {\n    Io(std::io::Error),\n    Parse(ParseIntError),\n}\n\n// 有了这两个 From，? 才能把底层错误转上来；缺一个就是 E0277\nimpl From<std::io::Error> for AppError {\n    fn from(e: std::io::Error) -> Self {\n        AppError::Io(e)\n    }\n}\n\nimpl From<ParseIntError> for AppError {\n    fn from(e: ParseIntError) -> Self {\n        AppError::Parse(e)\n    }\n}\n\nfn read_number(path: &str) -> Result<usize, AppError> {\n    let text = fs::read_to_string(path)?;   // io::Error 经 From 变成 AppError::Io\n    let n: usize = text.trim().parse()?;    // ParseIntError 经 From 变成 AppError::Parse\n    Ok(n)\n}\n\nfn first_word(s: &str) -> Option<&str> {\n    let w = s.split_whitespace().next()?;   // 返回 Option 的函数里，None 直接 return None\n    Some(w)\n}\n\nfn main() -> Result<(), AppError> {\n    match read_number(\"/no/such/file\") {\n        Ok(n) => println!(\"n = {n}\"),\n        Err(e) => println!(\"自己处理: {e:?}\"),   // 这里不传播，main 继续跑\n    }\n\n    println!(\"word = {:?}\", first_word(\"  hello world\"));\n\n    let _n = read_number(\"/no/such/file\")?;      // 顶层 ? 生效：stderr 打印 Error: Io(...)，退出码 1\n    Ok(())\n}\n\n// 预期输出：自己处理: Io(Os { code: 2, kind: NotFound, message: \"...\" })\n//   / word = Some(\"hello\")\n//   / 随后 stderr 出现 Error: Io(Os { code: 2, ... })，进程退出码 1\n// 若删掉一个 impl From：error[E0277]: the trait bound AppError: From<std::io::Error> is not satisfied",
+      "codeLang": "rust",
+      "tips": [
+        "读 `?` 时在心里补成 `match { Ok(v) => v, Err(e) => return Err(From::from(e)) }`，报错位置就一目了然。",
+        "`?` 报 E0277 时先补 `impl From<底层错误> for 你的错误`，或者给 thiserror 变体加 `#[from]`，别急着改返回类型。",
+        "要在中途保留每种失败的字段，就别写 `map_err(|_| ...)`——那等于在传播链上把结构删掉。"
+      ],
+      "pitfalls": [
+        "返回 `Result<T, MyError>` 却直接对 `fs::read_to_string` 用 `?`，没写 `From<std::io::Error>`：E0277，note 会提 `FromResidual`。",
+        "在返回 `Result` 的函数里对 `Option` 用 `?`：E0277，`?` 只能用在返回 `Result` 的函数上，修法是 `opt.ok_or(...)?`。",
+        "`fn main() -> Result<(), MyErr>` 而 `MyErr` 只有 `Display`：同样 E0277，这次缺的是 `Debug`。"
+      ]
+    },
+    {
+      "title": "Option 与 Result 的互转：把「没有」翻译成「失败」",
+      "body": "`Option` 说「可能没有」，`Result` 说「可能失败」。差的这层是语义：**「没有」算不算错误只有上下文知道**，所以转换必须显式写。\n\n- `ok_or_else(|| ...)` 把错误构造**推迟到真失败那一刻**，错误体要 `format!` 时必须用它，否则成功路径白造一个没人看的错误。\n- 反向 `ok()`：**失败原因被丢掉**，只剩「有没有」；需要区分原因时用它就是把信息掐断。\n- 嵌套用 `transpose()`：`Option<Result<T, E>>` 变成 `Result<Option<T>, E>`，之后 `?` 就能用了。\n- 一批结果折成一个用 `collect::<Result<Vec<_>, _>>()`：给出 `Ok(vec)` 或**第一个 `Err`**，后面的元素不再处理；手写 `for` 加 `match` 要十行，短路还容易写漏。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：std::option::Option 的 ok_or / ok_or_else / transpose 文档；FromIterator 对 Result 的 collect 实现（首个 Err 短路）\n\n#[derive(Debug)]\nstruct FieldError(String);\n\nfn parse_port(cell: Option<&str>) -> Result<u16, FieldError> {\n    // ok_or_else 延迟构造：只有 None 真的出现时才跑闭包\n    let raw = cell.ok_or_else(|| FieldError(String::from(\"port 列为空\")))?;\n    raw.parse::<u16>()\n        .map_err(|e| FieldError(format!(\"port 非法: {e}\")))\n}\n\nfn main() {\n    let mut rows = vec![\"8080\", \"9090\", \"oops\"];\n\n    // 一堆 Result 折成一个：遇到第一个 Err 就停\n    let parsed: Result<Vec<u16>, FieldError> = rows.iter().map(|s| parse_port(Some(s))).collect();\n    println!(\"批量 = {parsed:?}\");\n\n    // transpose：Option<Result<..>> 换成 Result<Option<..>>，之后才能用 ?\n    let nested: Option<Result<u16, FieldError>> = Some(parse_port(Some(\"70000\")));\n    let flat: Result<Option<u16>, FieldError> = nested.transpose();\n    println!(\"flat = {flat:?}\");\n\n    // ok() 把错误体扔掉，只剩有没有\n    println!(\"ok() = {:?}\", parse_port(None).ok());\n\n    rows.truncate(2);\n    let good: Result<Vec<u16>, FieldError> = rows.iter().map(|s| parse_port(Some(s))).collect();\n    println!(\"全成功 = {good:?}\");\n}\n\n// 预期输出：批量 = Err(FieldError(\"port 非法: invalid digit found in string\"))\n//   / flat = Err(FieldError(\"port 非法: number too large to fit in target type\"))\n//   / ok() = None / 全成功 = Ok([8080, 9090])",
+      "codeLang": "rust",
+      "tips": [
+        "错误构造要分配（`format!`、`String::from`）就用 `ok_or_else`，闭包只在 `None` 时执行。",
+        "`collect::<Result<Vec<_>, _>>()` 的短路是「第一个错就停」；想收全部错误得自己收集成 `Vec<Result<..>>` 再逐条看。",
+        "`transpose` 成对存在，方向靠外层判断：外层是 `Option` 就转成 `Result<Option<T>, E>`，反过来是 `Option<Result<T, E>>`。"
+      ],
+      "pitfalls": [
+        "用 `ok()` 把错误降级成 `None`，上层再也分不出「没有」和「读取失败」，排障时日志一片沉默。",
+        "在成功路径上写 `ok_or(MyError::new(format!(...)))`，每次调用都白构造一次错误字符串。",
+        "`for` 里手动 `match` 一堆 `Result` 却忘了 `break`，前面的错误被后面成功的元素覆盖掉。"
+      ]
+    },
+    {
+      "title": "错误类型怎么设计：库要枚举，应用要 anyhow",
+      "body": "**库用具体类型。** 一个 `enum` 列出这层真正会失败的几件事，变体带结构化字段：`Display` 给用户读，`source()` 给上游追根。`thiserror` 把样板压成属性——`#[derive(Debug, Error)]` 加每个变体一个 `#[error]`，`#[from]` 顺手生成 `From` 与 `source`。代价是每接一种底层错误都要动枚举，而这正是好处：调用方 `match` 是**穷尽**的，新增变体让它编译不过，不会像比字符串那样静默漏掉。\n\n**应用用动态错误。** 二进制在一处收口几十种错误，`anyhow::Result` 更顺手：错误经 `?` 收进来，`.context(\"加载配置\")` 补语境，`{:#}` 打印整条链，要分支还能 `downcast_ref`。\n\n**`Box<dyn Error>` 的账单**：类型信息装箱即擦除，判断「是不是 NotFound」只能 `downcast_ref`；它**不带 `Send + Sync`**，跨线程就编译失败。\n\n**别用 `&str` / `String` 当错误体**：没有字段、没有 source 链，`?` 传 `io::Error` 时直接报 E0277。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：thiserror 与 anyhow 的 crate 文档（Error derive 的 #[error] / #[from] 属性）；std::error::Error::source 约定；rustc 错误索引 E0277\n// 这里手写 Display 与 Error，是为了看清 derive 到底生成了什么；真实项目写 #[derive(Debug, thiserror::Error)]\n\nuse std::fmt;\n\n#[derive(Debug)]\nenum LoadError {\n    Missing { path: String },\n    Bad(String),\n}\n\nimpl fmt::Display for LoadError {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        match self {\n            LoadError::Missing { path } => write!(f, \"配置不存在: {path}\"),\n            LoadError::Bad(msg) => write!(f, \"配置非法: {msg}\"),\n        }\n    }\n}\n\nimpl std::error::Error for LoadError {}\n\nfn load(path: &str) -> Result<u32, LoadError> {\n    if path.is_empty() {\n        return Err(LoadError::Missing { path: String::from(\"(空)\") });\n    }\n    Err(LoadError::Bad(String::from(\"port 不是数字\")))\n}\n\nfn main() {\n    // 具体枚举：调用方可以穷尽 match，新增变体会让它编译失败\n    match load(\"\") {\n        Ok(v) => println!(\"v = {v}\"),\n        Err(e @ LoadError::Missing { .. }) => println!(\"分支处理: {e}\"),\n        Err(e) => println!(\"其他: {e}\"),\n    }\n\n    // 装箱擦掉类型，还丢了 Send + Sync\n    let boxed: Box<dyn std::error::Error> = Box::new(load(\"a\").unwrap_err());\n    println!(\"装箱后 = {boxed}\");\n    match boxed.downcast_ref::<LoadError>() {\n        Some(LoadError::Bad(msg)) => println!(\"downcast 取回字段: {msg}\"),\n        _ => println!(\"downcast 失败\"),\n    }\n\n    let mut n = 1u32;   // 换成 Result<u32, String> 再用 ? 传播 io::Error，就是 E0277\n    n += 1;\n    println!(\"n = {n}\");\n}\n\n// 预期输出：分支处理: 配置不存在: (空) / 装箱后 = 配置非法: port 不是数字\n//   / downcast 取回字段: port 不是数字 / n = 2",
+      "codeLang": "rust",
+      "tips": [
+        "库的公开函数返回自己的错误枚举，`thiserror` 只生成样板；变体怎么切分仍要按调用方能处理的粒度来定。",
+        "`anyhow` 适合 `main.rs`、CLI、服务入口；库 crate 里出现 `anyhow::Result` 会把实现细节变成调用方的依赖。",
+        "要跨线程传错误就写 `Box<dyn Error + Send + Sync>`，或者直接用 `anyhow::Error`（它本来就满足这两个约束）。"
+      ],
+      "pitfalls": [
+        "为省事把库的错误类型定成 `String`，调用方想区分「超时」和「权限」时只能 `contains(\"timeout\")`。",
+        "自定义错误只 impl 了 `Display`、没 impl `Error`，`Box<dyn Error>` 转换和 `source()` 链都接不上，`?` 在某些位置直接 E0277。",
+        "`Box<dyn Error>` 当成 `tokio::spawn` 的返回错误：编译报 future 不能跨线程，原因就是缺 `Send`。"
+      ]
+    },
+    {
+      "title": "unwrap / expect 的边界：库里的缺陷，测试里的工具",
+      "body": "`unwrap()` 的语义是「`Ok` / `Some` 就取出来，否则 panic」，文案固定，认得出来就知道往哪查：\n\n- `Option::unwrap` 撞上 `None`：`called Option::unwrap() on a None value`\n- `Result::unwrap` 撞上 `Err`：`called Result::unwrap() on an Err value: …`\n- `expect(\"msg\")` 把 msg 顶在前面：`msg: <错误的 Debug>`\n\n`Result::unwrap` 带 `E: Debug` 约束，所以写了 `Display` 却**忘了 `#[derive(Debug)]`** 会直接编译不过：E0277，note 指向 `required by a bound in Result::unwrap`；`fn main() -> Result<(), E>` 同理。\n\n**库里的 `unwrap` 是缺陷**：它把「调用方该处理的失败」换成「线程或进程直接死」，签名还假装不可能失败。**测试里它是工具**：断言已经替你判定。中间地带用 `expect` 写清不变量。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：std::option::Option::unwrap 与 std::result::Result::unwrap / expect 的文档 panic 段落；rustc 错误索引 E0277\n// 关键约束：unwrap 需要 E: Debug\n\nuse std::fmt;\n\nstruct PlainErr;   // 没有 Debug：拿它当 E，unwrap 就编译不过\n\nimpl fmt::Display for PlainErr {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        write!(f, \"plain\")\n    }\n}\n\nimpl std::error::Error for PlainErr {}\n\nfn may_fail(ok: bool) -> Result<u8, PlainErr> {\n    if ok { Ok(1) } else { Err(PlainErr) }\n}\n\nfn main() {\n    let mut slot: Option<u8> = None;\n    // slot.unwrap();   // panic: called Option::unwrap() on a None value\n    slot = Some(7);\n    println!(\"slot = {}\", slot.unwrap());\n\n    // may_fail(false).unwrap();\n    // error[E0277]: the trait bound PlainErr: Debug is not satisfied\n    // note: required by a bound in Result::<T, E>::unwrap\n    println!(\"err() = {:?}\", may_fail(false).err());\n\n    let r = may_fail(false);\n    match r {\n        Ok(v) => println!(\"v = {v}\"),\n        Err(e) => println!(\"该显式处理的场合别用 unwrap: {e}\"),\n    }\n}\n\n// 预期输出：slot = 7 / err() = Some(PlainErr) / 该显式处理的场合别用 unwrap: plain",
+      "codeLang": "rust",
+      "tips": [
+        "写完 `unwrap` 问一句：这行的失败是「不可能」还是「没想」？后者换成 `?` 或 `expect` 并写明理由。",
+        "`clippy::unwrap_used` 能在库里把 `unwrap` 标出来，测试模块里放行即可。",
+        "`unwrap_or` / `unwrap_or_else` / `unwrap_or_default` 不 panic，但会**吞掉错误**，用之前确认失败不需要留痕。"
+      ],
+      "pitfalls": [
+        "环境变量、配置文件一律 `unwrap`：开发机上文件都在所以从不炸，部署到干净容器立刻 panic，退出码 101。",
+        "错误类型只实现了 `Display` 没 derive `Debug`，`unwrap` 报 E0277，还以为是类型写错了。",
+        "把 `unwrap_or_default()` 当安全保障：失败时静默给出 `0` 或空 `String`，上游拿着假数据继续算。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错，以及它们为什么反复发生",
+      "body": "**一、`?` 需要 `From`，缺了就 E0277。** 声明 `Result<T, MyError>` 却在里面写 `fs::read_to_string(p)?`，报 `MyError: From<std::io::Error> is not satisfied`。容易犯是因为 `?` 看着像别的语言的 `throw`，好像不用管类型；实际上它做了一次**显式转换**，转换器只能你提供。\n\n**二、`unwrap` 把可恢复错误升级成 panic。** 配置缺失本来 `Result` 已经表达了，`unwrap` 一按下去就是 `called Result::unwrap() on an Err value: …` 加退出码 101，还删掉了原本能补偿的分支。开发机上什么都不缺，所以它从来不炸。\n\n**三、在 `Drop` 里 panic。** 展开途中再 panic 一次，运行时会放弃展开并 abort：`thread panicked while panicking. aborting.`，`catch_unwind` 接不住。`Drop` 里只该做不会失败的事。\n\n共同点：**三处都在边界上换掉了失败的处理方式**，而 Rust 要求它们必须显式写出来。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：rustc 错误索引 E0277；std::result::Result::unwrap 的文档 panic 段落；std::thread::panicking 与 std::panic 文档\n// 形态一：? 缺 From    -> error[E0277]: the trait bound AppError: From<std::io::Error> is not satisfied\n// 形态二：None 上 unwrap -> panic: called Option::unwrap() on a None value\n// 形态三：Drop 里 panic  -> thread panicked while panicking. aborting.\n\nstruct NoisyGuard(&'static str);\n\nimpl Drop for NoisyGuard {\n    fn drop(&mut self) {\n        if !std::thread::panicking() {\n            println!(\"清理 {}\", self.0);\n        }\n        // 若这里无条件 panic!(\"清理失败\")：展开途中二次 panic，直接 abort，catch_unwind 接不住\n    }\n}\n\nfn main() {\n    let _guard = NoisyGuard(\"tmp\");\n\n    let mut env_port: Option<&str> = None;\n    // println!(\"{}\", env_port.unwrap());   // panic: called Option::unwrap() on a None value\n\n    env_port = Some(\"8080\");\n    match env_port {\n        Some(p) => println!(\"port = {p}\"),\n        None => println!(\"缺端口，回落到默认 80\"),\n    }\n\n    // 形态一的修法：给错误类型补 From，而不是把签名改成 Box<dyn Error>\n    let mut tries = 0u32;\n    tries += 1;\n    println!(\"tries = {tries}\");\n}\n\n// 预期输出：port = 8080 / tries = 1 / 清理 tmp（main 返回时 drop 触发）",
+      "codeLang": "rust",
+      "tips": [
+        "看到 `?` 的 E0277 先补 `From`；把返回类型改成 `Box<dyn Error>` 只是把类型问题藏起来，不是修。",
+        "`Drop` 里只做释放：写文件、发请求、`unwrap` 都别放进去，它们在展开途中都可能再失败一次。",
+        "同一段代码在默认展开与 `panic = \"abort\"` 两种构建下行为不同，涉及 `Drop` 的逻辑要在 release 配置下再验一遍。"
+      ],
+      "pitfalls": [
+        "为绕开 `From` 把整条链的返回类型换成 `Box<dyn Error>`，类型信息一起丢掉，调用方从此只能看字符串。",
+        "`Drop` 里写 `self.file.flush().unwrap()`：磁盘满时二次 panic，进程 abort，连一条日志都没落盘。",
+        "把 panic 当控制流（用 `catch_unwind` 做参数校验），`panic = \"abort\"` 一开全线失效。"
+      ]
+    }
+  ]
+}

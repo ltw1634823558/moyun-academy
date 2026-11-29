@@ -1,0 +1,117 @@
+{
+  "kp_id": "D1.10.004.001",
+  "sections": [
+    {
+      "title": "作用域出口与异常展开都会析构：RAII 的机制底座",
+      "body": "局部对象活在栈帧里：编译器在**每一条**退出路径上插入析构调用，退出顺序与构造顺序严格相反。异常抛出时同样如此——从抛出点向外逐层展开，凡是已经**完整构造**的对象都会被析构。C 里这件事靠 `goto cleanup` 手写：单出口、逆序释放，写对不难，但每条提前 `return`、每个 `throw`、每次 `longjmp` 都得靠人复查。C++ 把它编进类型：**只要释放写在析构函数里，退出路径就不再需要被记住**——这是 RAII 的机制底座，也是 `std::vector`、`std::unique_ptr` 能把手工 `free` 换成成员析构的前提。\n\n类层次上的顺序是两段镜像。构造时**基类先、成员按声明顺序、最后自己的函数体**；析构时严格反过来：**先自己的函数体，再成员逆序，最后基类**。于是派生类析构函数体执行时，派生成员全都还活着，基类子对象也仍然可用。\n\n还有一处常被漏掉：构造函数抛出异常时，这个对象**自己的析构不会被调用**（[except.ctor] 只保证已完成的基类与成员被析构）。所以构造函数里 `new` 出来、还没交给成员对象拥有的东西，抛出那一刻就没人收尾。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[except.ctor]（构造抛出时只析构已完成的子对象）、§[class.dtor]（析构顺序）、§[stmt.dcl]\n#include <iostream>\n#include <stdexcept>\n\nstruct Tracer {\n    const char* name;\n    explicit Tracer(const char* n) : name(n) {\n        std::cout << \"构造 \" << name << std::endl;\n    }\n    ~Tracer() { std::cout << \"析构 \" << name << std::endl; }\n};\n\nstruct Base {\n    Base() { std::cout << \"Base()\" << std::endl; }\n    ~Base() { std::cout << \"~Base()\" << std::endl; }\n};\n\nstruct Derived : Base {\n    Tracer member{\"member\"};\n    Derived() { std::cout << \"Derived()\" << std::endl; }\n    ~Derived() { std::cout << \"~Derived()\" << std::endl; }\n};\n\nint main() {\n    try {\n        Tracer a(\"a\");\n        Tracer b(\"b\");\n        Derived d;                  // Base() -> 构造 member -> Derived()\n        throw std::runtime_error(\"boom\");\n        Tracer c(\"c\");              // 永远不会构造\n    } catch (const std::exception& e) {\n        std::cout << \"捕获 \" << e.what() << std::endl;\n    }\n    std::cout << \"main 结束\" << std::endl;\n    return 0;\n}\n\n// 预期输出（顺序由标准强制，不是实现的自由发挥）：\n//   构造 a / 构造 b / Base() / 构造 member / Derived()\n//   ~Derived() / 析构 member / ~Base() / 析构 b / 析构 a\n//   捕获 boom / main 结束\n//   依据：§[class.dtor] 规定成员与基类按构造逆序析构；§[except.ctor] 规定展开时\n//   对每个已完成构造的自动对象调用析构。c 从未构造，因此不出现。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "把 `lock_guard`、`unique_ptr`、`fstream` 当默认写法：它们把 unlock/delete/close 绑在析构上，异常路径不留缺口。",
+        "想知道真实顺序就把一句话塞进构造/析构里打印（如上面的 Tracer），比读标准快；这类探针类在调试期只增不删也无害。",
+        "构造函数里若有两步资源获取，把每一步都交给成员对象；写成 `this->a = new A; this->b = new B;` 时，第二步抛出会漏掉第一步。"
+      ],
+      "pitfalls": [
+        "以为 `throw` 之后栈上的对象「不析构了」：展开一定会析构，真正不析构的只有构造未完成的那一个对象自身。",
+        "在析构函数里 `throw`：若此时正处在栈展开中，程序直接 `std::terminate`；析构里的清理一律 noexcept。",
+        "依赖「基类析构里访问派生成员」：那时派生部分已销毁，读到的是未定义的值（UB），常见实现上表现为打印乱码而不是崩溃。"
+      ]
+    },
+    {
+      "title": "虚函数靠虚表，只在指针或引用上生效",
+      "body": "带虚函数的类在常见 ABI 上每个实例多一个隐藏指针 `vptr`，指向该类的虚表（vtable），表里一项一个函数地址。**加多少虚函数都不会让对象再变大**，`sizeof` 只涨一次：64 位下 `struct Base { int id; virtual void f(); }` 从 8 字节涨到 16 字节（8 字节 vptr 加对齐填充）。\n\n虚调用只在**通过指针或引用**调用时发生。写成 `b.f()`（`b` 是对象）时编译器按静态类型直接定死目标，不查表——这不是优化掉了，而是语言规则：[class.virtual] 的动态分派前提就是 glvalue 的动态类型可能与静态类型不同。\n\n于是 `Base b = d;` 是陷阱：它只拷贝 `d` 的**基类子对象**，`b` 的 vptr 被设成 Base 的虚表，派生类新增的成员根本没有落脚处——这就是**对象切割**（slicing）。按值传参 `void f(Base b)` 与 `std::vector<Base> v; v.push_back(d);` 是同一件事，多态在拷贝那一刻静默消失，编译器不提示。\n\n要按值持有多态对象只有两条路：容器里存 `std::unique_ptr<Base>`，或给基类加虚 `clone()` 返回智能指针（见末节）。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[class.virtual]（只有通过指针/引用调用才动态分派）、\n//   §[class.copy.ctor]（拷贝只来自基类子对象，派生成员无处安放）\n#include <iostream>\n#include <string>\n#include <vector>\n\nstruct Base {\n    int id = 1;\n    virtual std::string name() const { return \"Base\"; }\n};\n\nstruct Derived : Base {\n    std::string tag = \"tag\";\n    std::string name() const override { return \"Derived:\" + tag; }\n};\n\nvoid by_value(Base b) { std::cout << \"按值: \" << b.name() << std::endl; }\nvoid by_ref(const Base& b) { std::cout << \"按引用: \" << b.name() << std::endl; }\n\nint main() {\n    Derived d;\n    std::cout << \"sizeof(Base)=\" << sizeof(Base)\n              << \" sizeof(Derived)=\" << sizeof(Derived) << std::endl;\n\n    by_ref(d);                       // 动态分派：Derived:tag\n    by_value(d);                     // 切割：Base\n\n    std::vector<Base> v;\n    v.push_back(d);                  // 又切一次，v[0] 里没有 tag\n    std::cout << \"vector 里: \" << v[0].name() << std::endl;\n\n    Base b = d;                      // 显式切片，vptr 换成 Base 的虚表\n    std::cout << \"切片对象: \" << b.name() << \" id=\" << b.id << std::endl;\n    return 0;\n}\n\n// 预期输出（x86-64 上 libstdc++ / MSVC 的常见 ABI）：\n//   sizeof(Base)=16 sizeof(Derived)=48    <- 8 字节 vptr + int/填充；Derived 再加 std::string(32)\n//   按引用: Derived:tag\n//   按值: Base\n//   vector 里: Base\n//   切片对象: Base id=1\n//   具体数值依赖 ABI：标准不规定 vptr 的存在与位置，只规定行为。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "多态参数一律收 `const Base&` 或 `Base*`；只有确实要一份独立快照时才按值传，并清楚快照里只有基类部分。",
+        "别用 `sizeof` 判断「有没有虚函数」：数值随 ABI、padding、`std::string` 的实现而变，用 `std::is_polymorphic_v<T>` 才是标准问法。",
+        "需要复制多态对象时给基类加虚 `clone()` 返回 `std::unique_ptr<Base>`，不要写 `Base b = *p;`。"
+      ],
+      "pitfalls": [
+        "在基类里写 `void run(Base self)` 做「装饰器」，调用时传派生对象，装饰器内部看到的永远是基类版本。",
+        "调试时用 `for (Base b : vec)` 遍历 `vector<Derived>`，改成引用 `for (const Base& b : vec)` 只解决遍历，容器本身仍是切割后的 Base。",
+        "以为 `sizeof` 大就代表虚函数生效了：对象大小只反映 vptr 存在，与调用是否动态分派无关。"
+      ]
+    },
+    {
+      "title": "虚析构：多态删除的唯一合法形状",
+      "body": "`delete p` 时若 `p` 的静态类型是 `Base*`、动态类型是 `Derived*`，而 `Base` 的析构不是虚函数，就是**未定义行为**（[expr.delete]：静态类型与动态类型不同且析构非虚）。常见实现上的表现是只执行 `Base::~Base()`——非虚析构走静态绑定——于是 `Derived` 的成员（`std::string` 缓冲、文件句柄、`unique_ptr` 持有的对象）全部不释放；多继承下基类子对象带偏移，`operator delete` 还可能收到错误地址而崩溃。\n\n判据只有一句：**类只要打算被继承、并且可能通过基类指针删除，析构就必须 `virtual`**。反过来也成立：不打算被多态删除的基类不该加虚析构，`struct Vec3` 加了之后 `sizeof` 从 12 涨到 24，还失去 trivially copyable 性质，按值传递的开销假设全部作废。这类基类给一个 `protected` 的非虚析构，`delete` 基类指针会在编译期直接报错——把运行时 UB 提前成编译错误。\n\n析构虚化本身不新增成本（类已有虚函数时 vptr 早就在了），所以「基类有虚函数却忘了虚析构」是纯粹的疏漏，不是取舍。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[expr.delete]（静态/动态类型不同且析构非虚则 UB）、§[class.dtor]、§[class.prop]\n#include <iostream>\n#include <string>\n\nstruct BadBase {\n    ~BadBase() { std::cout << \"~BadBase\" << std::endl; }        // 非虚：静态绑定\n};\n\nstruct BadDerived : BadBase {\n    std::string payload = std::string(1024, 'x');               // 本该在析构里还掉的堆内存\n    ~BadDerived() { std::cout << \"~BadDerived\" << std::endl; }\n};\n\nstruct GoodBase {\n    virtual ~GoodBase() { std::cout << \"~GoodBase\" << std::endl; }\n};\n\nstruct GoodDerived : GoodBase {\n    std::string payload = std::string(1024, 'x');\n    ~GoodDerived() override { std::cout << \"~GoodDerived\" << std::endl; }\n};\n\nint main() {\n    BadBase* bad = new BadDerived();\n    delete bad;                    // UB：常见实现上只打印 ~BadBase，payload 的 1024 字节泄漏\n\n    GoodBase* good = new GoodDerived();\n    delete good;                   // 先 ~GoodDerived 再 ~GoodBase，两条都执行\n\n    // 值类型不要「以防万一」加虚析构：\n    // struct Vec3 { float x, y, z; virtual ~Vec3(); };\n    // sizeof 从 12 涨到 24，且不再是 trivially copyable\n    return 0;\n}\n\n// 预期输出：~BadBase（仅此一行，~BadDerived 没有执行）/ ~GoodDerived / ~GoodBase\n//   UB 的实际表现依赖编译器：单继承下 GCC 13 与 MSVC 2022 通常只调基类析构，\n//   加 -Wall 或 /W4 可能给出 delete-non-virtual-dtor 警告，但标准不要求诊断。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "写基类时先把 `virtual ~Base() = default;` 打上，再写其他虚函数；反过来做几乎一定会漏。",
+        "不需要多态删除的基类（如 `Vec3`、`Point`）用 `protected` 非虚析构，编译期挡住 `delete Base*`，比运行时 UB 好定位。",
+        "派生类析构写 `override`（析构也可以标 override）：基类析构漏了 virtual 时立刻编译错误，而不是留到运行期。"
+      ],
+      "pitfalls": [
+        "只在基类加虚函数、没加虚析构：编译零警告，压测时内存曲线缓慢上涨，靠 leak sanitizer 才抓到。",
+        "以为给派生类析构加 `override` 就能修好：基类析构非虚时 `override` 报错是对的——它要求你去改基类，不是删掉这个关键字。",
+        "给已有虚函数的值类型（如 `struct Money`）顺手加虚析构，结果它不再能放进 `memcpy` 式序列化与回调接口。"
+      ]
+    },
+    {
+      "title": "三/五法则：默认拷贝是逐成员浅拷贝",
+      "body": "编译器默认生成的拷贝构造与拷贝赋值是**逐成员拷贝**（[class.copy.ctor]、[class.copy.assign]）。成员是 `int`、`std::string` 时完全正确；成员是裸指针时，拷出来的是「两个指针指向同一块内存」，而两个对象都认为自己是主人，先后析构就是 **double free**（UB）。症状极难定位：崩溃发生在 `}` 处，离出错的那行拷贝可能隔着上百行；块被复用时还会读到别人的数据。\n\n所以首选 **rule of zero**：把资源交给 `std::string`、`std::vector`、`std::unique_ptr`，让编译器生成的五个特殊成员函数全部正确。好处不只是省代码——`unique_ptr` 成员会让隐式拷贝**被删除**，误拷贝从运行时崩溃变成编译错误，这是最好的失败方式。\n\n手写析构那一刻就得补齐**三件套**（析构、拷贝构造、拷贝赋值）或**五件套**（再加移动构造、移动赋值）。理由很硬：只要声明了析构函数（哪怕 `= default`），隐式移动构造与移动赋值就不再生成，`push_back` 会悄悄退化成拷贝。深拷贝要自己分配再逐字节拷；拷贝赋值用 copy-and-swap，顺带解决自赋值与异常安全。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[class.copy.ctor] 与 §[class.copy.assign]（隐式拷贝逐成员进行；\n//   声明析构会抑制隐式移动操作的生成）\n#include <cstddef>\n#include <cstring>\n#include <iostream>\n#include <utility>\n\nclass Buffer {                       // 只写了析构 -> 隐式移动被抑制，隐式拷贝仍然存在\npublic:\n    explicit Buffer(std::size_t n) : data_(new char[n]), n_(n) {}\n    ~Buffer() { delete[] data_; }\n    std::size_t size() const { return n_; }\nprivate:\n    char* data_;                     // 拷贝后两个对象持有同一个指针\n    std::size_t n_;\n};\n\nclass Fixed {                        // 三件套：深拷贝\npublic:\n    explicit Fixed(std::size_t n) : data_(new char[n]), n_(n) {}\n    ~Fixed() { delete[] data_; }\n    Fixed(const Fixed& o) : data_(new char[o.n_]), n_(o.n_) {\n        std::memcpy(data_, o.data_, n_);\n    }\n    Fixed& operator=(const Fixed& o) {\n        if (this == &o) return *this;\n        Fixed tmp(o);                // copy-and-swap：异常安全，且天然处理自赋值\n        std::swap(data_, tmp.data_);\n        std::swap(n_, tmp.n_);\n        return *this;\n    }\nprivate:\n    char* data_;\n    std::size_t n_;\n};\n\nint main() {\n    Buffer a(16);\n    {\n        Buffer b = a;                // 浅拷贝：b.data_ == a.data_\n    }                                // b 在这里 delete[] 了 a 也还持有的块\n    std::cout << \"a.size=\" << a.size() << std::endl;\n\n    Fixed c(16);\n    Fixed d = c;                     // 深拷贝，两块内存互不相干\n    std::cout << \"d.size=\" << d.size() << std::endl;\n    return 0;                        // ~Buffer(a) 再 delete[] 一次 -> double free\n}\n\n// 预期输出：先打印 a.size=16 与 d.size=16，随后在 main 返回时崩溃\n//   （b 已经归还了 a 的块，~Buffer 再 delete[] 同一个地址）。\n//   UB 的实际表现依赖分配器与 sanitizer：开 ASan 立刻报 double-free 并给出两处栈，\n//   不开时可能「看起来正常」——这正是它危险的地方。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "新写的类型先想「成员里有没有裸资源」：没有就一个特殊成员函数都不写（rule of zero），让编译器生成。",
+        "需要禁止拷贝就 `Fixed(const Fixed&) = delete;`，比写一个空实现更早报错，也更准确表达意图。",
+        "容器元素类型要可移动：手写析构后补上 `Fixed(Fixed&&) noexcept` 与移动赋值，否则 `vector` 扩容会退化成深拷贝。"
+      ],
+      "pitfalls": [
+        "只写析构、不写拷贝，然后把对象 `push_back` 进 `vector`：扩容时拷贝出多个持有同一指针的元素，程序在退出时连环 double free。",
+        "拷贝赋值里先 `delete[] data_` 再分配：一旦 new 抛出或对象自赋值，`data_` 已是悬垂指针。",
+        "以为 `= default` 的析构「不算手写」：它同样抑制隐式移动，于是「加了一行 default」让容器性能掉一半。"
+      ]
+    },
+    {
+      "title": "override：把签名不匹配从静默失效变成编译错误",
+      "body": "签名差一个 `const`、参数类型不同、返回类型不满足协变，派生类那个函数就**不是覆盖**，而是一个新函数。基类版本仍然 virtual，通过 `Base&` 调用照样进基类实现：代码看起来是多态，跑的一直是基类版本，运行期没有任何迹象。\n\n`override` 写在声明末尾，让编译器核对「这确实覆盖了一个虚函数」，不匹配就报错。它不改变生成的代码，只把一个静默失效换成编译错误——C++11 里性价比最高的关键字之一。`final` 则用于禁止继续覆盖，或禁止整个类被继承。\n\n另一类同源问题不是覆盖而是**名字隐藏**：派生类声明任何同名函数，都会把基类所有同名重载从名字查找里藏起来（[class.member.lookup]），既不看参数也不看 `virtual`。要一起暴露就写 `using Base::f;`。\n\n两者合起来的实际含义是：C++ 的多态是一份手工维护的契约，编译器只在你写了 `override` 时才替你核对签名。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[class.virtual]（override 的语义）、§[class.member.lookup]（名字隐藏）\n#include <iostream>\n#include <string>\n\nstruct Shape {\n    virtual ~Shape() = default;\n    virtual std::string draw() const { return \"Shape::draw\"; }\n    virtual int area(int scale) const { return 1 * scale; }\n};\n\nstruct Bad : Shape {\n    // 漏了 const：这是一个新函数，不是覆盖\n    std::string draw() { return \"Bad::draw\"; }\n    // 参数类型不同：同样不覆盖，并且把 Shape::area 藏了起来\n    int area(double s) const { return 2 * static_cast<int>(s); }\n\n    // 补上 override 后同一行立刻报错（GCC 13 原文）：\n    //   error: 'virtual std::string Bad::draw()' marked 'override', but does not override\n    // std::string draw() override { return \"Bad::draw\"; }\n};\n\nstruct Good : Shape {\n    std::string draw() const override { return \"Good::draw\"; }\n    int area(int) const override { return 3; }\n    using Shape::area;               // 想同时暴露基类重载就显式写\n};\n\nint main() {\n    Bad bad;\n    Shape& s1 = bad;\n    std::cout << s1.draw() << std::endl;                     // 基类版本：Bad::draw 没覆盖上\n    std::cout << \"s1.area(1)=\" << s1.area(1) << std::endl;   // 走虚表 -> 1\n    std::cout << \"bad.area(1)=\" << bad.area(1) << std::endl; // 名字隐藏 -> 2\n\n    Good good;\n    Shape& s2 = good;\n    std::cout << s2.draw() << std::endl;                     // Good::draw\n    return 0;\n}\n\n// 预期输出：Shape::draw / s1.area(1)=1 / bad.area(1)=2 / Good::draw\n//   诊断文本依赖编译器：MSVC 报 C3668（override 没有覆盖任何基类方法）。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "所有覆盖一律写 `override`，不写就不算声明了意图；这是零成本的静态检查。",
+        "基类虚函数尽量加 `const`、返回类型尽量用协变可行的形式，减少派生类签名漂移的空间。",
+        "派生类要重载而不是覆盖时，记得 `using Base::f;`，并用 `override` 把「覆盖」那一条单独标出来。"
+      ],
+      "pitfalls": [
+        "以为 `override` 放在类外定义处也能生效：它必须与函数声明写在一起（类内声明），类外定义不能再标。",
+        "派生类函数多加了一个默认参数，以为能「扩展」基类接口：默认参数不参与签名比较，仍然是覆盖，但通过基类指针调用时用的是基类的默认值。",
+        "在派生类里加同名不同参的函数做「便捷重载」，结果 `Base&` 之外的调用点全部改道，老代码对基类版本的调用静默变少。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错：构造期虚调用、切片入容器、shared_ptr 非虚删除",
+      "body": "**一、在构造函数里调虚函数。** `Base()` 体内调用 `describe()` 拿到的是 Base 版本，不是派生版本。原因是顺序：基类构造体执行时派生成员还没初始化，vptr 仍指向 Base 的虚表（[class.cdtor]），要等派生构造开始才切换。容易犯是因为「打日志 / 注册自己」写在构造里很自然，输出还「看着对」——直到派生类真的加了覆盖才暴露。析构函数里调用同理，此时 vptr 已经退回基类。\n\n**二、把派生对象塞进 `vector<Base>`。** `v.push_back(d)` 编译通过、零警告，多态在拷贝时消失，之后遍历调的全是基类版本。它比第一类更阴：错误形状与正确写法只差一个模板参数（`vector<std::unique_ptr<Base>>`），评审时几乎看不出。\n\n**三、`std::shared_ptr<Base> p(new Derived);`** 很多人以为智能指针兜住了析构，实际上 `shared_ptr` 的类型擦除擦的是**删除器**：这里删除器被实例化成 `Base*`，仍然按 Base* 删除，基类没有虚析构就是同一个 UB。只有 `make_shared<Derived>()` 或基类虚析构才安全。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[class.cdtor]（构造/析构期间调虚函数按当前构造状态分派）、\n//   §[util.smartptr.shared.const]（用 Base* 构造的 shared_ptr 以 Base* 删除）\n#include <iostream>\n#include <memory>\n#include <string>\n#include <vector>\n\nstruct Base {\n    Base() { describe(); }           // vptr 此刻指向 Base 的虚表\n    virtual ~Base() = default;\n    virtual void describe() const { std::cout << \"Base 部分\" << std::endl; }\n};\n\nstruct Derived : Base {\n    std::string tag = \"tag\";         // 这行在 Base::Base() 之后才执行\n    void describe() const override {\n        std::cout << \"Derived(\" << tag << \")\" << std::endl;\n    }\n};\n\nint main() {\n    Derived d;                        // 构造期打印 \"Base 部分\"，不是 Derived(tag)\n    d.describe();                     // 构造完成后才是 Derived(tag)\n\n    std::vector<Base> v;\n    v.push_back(d);                   // 切片：v[0] 是 Base\n    v[0].describe();                  // 打印 \"Base 部分\"\n\n    // 非虚析构 + shared_ptr：类型擦除保的是删除器类型，不是动态类型\n    // std::shared_ptr<Base> p(new Derived);   // 仍以 Base* 删除，UB\n    // 修法：基类虚析构，或 std::shared_ptr<Base> p = std::make_shared<Derived>();\n    return 0;\n}\n\n// 预期输出：Base 部分 / Derived(tag) / Base 部分\n//   第一行是标准强制的构造顺序，不是优化：Base::Base() 执行时派生部分尚不存在。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "构造函数里只做「不依赖动态类型」的事：赋初值、打开资源；需要多态行为就放到 `init()` 里由调用方显式调用。",
+        "容器要存多态对象，类型直接写 `std::vector<std::unique_ptr<Base>>`，从源头断掉切片。",
+        "创建多态对象一律 `std::make_shared<Derived>()` / `std::make_unique<Derived>()`，永远不要 `shared_ptr<Base>(new Derived)`。"
+      ],
+      "pitfalls": [
+        "把「注册到全局表」写进基类构造：注册时对象还是基类形态，之后从表里取出来调虚函数，行为与预期不符。",
+        "用 `vector<Base>` 存多态对象后一切「正常」，直到某个派生类加了新字段，才发现字段从来没被拷贝过。",
+        "以为 `unique_ptr<Base> up(new Derived)` 比 `shared_ptr` 安全：它的删除器同样是 `Base*`，结论完全一样。"
+      ]
+    },
+    {
+      "title": "对照 Rust：切片与漏析构都被提到编译期",
+      "body": "对照 D1.9.005.001 的 Rust trait 分派：`Box<dyn Trait>` 是「数据指针 + vtable 指针」的胖指针，对位 `std::unique_ptr<Base>`；但 Rust 的 vtable 里固定带 `drop_in_place`，删除永远按动态类型走，所以**不存在漏写虚析构**这种漏洞。\n\n切片在 Rust 里也不成立：`dyn Trait` 是 unsized，`Vec<dyn Trait>` 直接编译错误，要存异构对象必须显式 `Box<dyn Trait>`。C++ 允许 `Base b = d;`，因为「按值拥有基类子对象」本身是有用的能力（值语义容器、传参快照）；代价是这个能力与多态共用同一个语法形状，误用没有任何提示。\n\n两边的取舍是同一道题：值语义与多态是两套语义。C++ 让它们共享 `Base` 这一个名字，Rust 用 `Base` 与 `dyn Trait` 把它们分开。Rust 里 `Clone` 不是 object safe，按虚函数克隆同样要手写 `clone_box`——与 C++ 的虚 `clone()` 是同一段手工分派代码，谁也没省掉。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[class.virtual]、§[class.copy.ctor]；Rust 侧对照 Box<dyn Trait> 的\n//   drop_in_place 槽位与 Clone 非 object safe 的已知限制\n#include <iostream>\n#include <memory>\n#include <string>\n#include <vector>\n\nstruct Shape {\n    virtual ~Shape() = default;\n    virtual std::string name() const = 0;\n    virtual std::unique_ptr<Shape> clone() const = 0;   // 虚 clone：显式的多态复制\n};\n\nstruct Circle : Shape {\n    double r;\n    explicit Circle(double r_) : r(r_) {}\n    std::string name() const override { return \"Circle\"; }\n    std::unique_ptr<Shape> clone() const override {\n        return std::make_unique<Circle>(*this);         // *this 的静态类型就是 Circle\n    }\n};\n\nint main() {\n    std::vector<std::unique_ptr<Shape>> shapes;\n    shapes.push_back(std::make_unique<Circle>(1.0));\n    shapes.push_back(shapes[0]->clone());               // 深拷贝，动态类型保持\n    for (const auto& s : shapes) {\n        std::cout << s->name() << \" \";\n    }\n    std::cout << std::endl;\n    std::cout << \"两个对象互相独立：\" << (shapes[0].get() != shapes[1].get()) << std::endl;\n    return 0;                                           // 经虚析构删 Circle，不泄漏\n}\n\n// 预期输出：Circle Circle（换行）两个对象互相独立：1\n//   unique_ptr 清空时走虚析构，对应 Rust 里 vtable 的 drop_in_place 槽位。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "把多态容器写成 `vector<unique_ptr<Base>>`，析构交给 unique_ptr，正好落到 rule of zero。",
+        "需要「复制一个多态对象」时给基类加虚 `clone()`，不要在调用方用 if 动态转型列表逐个判断。",
+        "跨语言对照时抓住一条线：C++ 的 vptr/vtable 与 Rust 的宽指针/vtable 是同一套机制，差别在编译器是否强制。"
+      ],
+      "pitfalls": [
+        "给 `clone()` 返回裸指针 `Base*`，调用方忘了 delete；返回 `unique_ptr` 才把所有权写进签名。",
+        "在 `clone()` 里写 `std::make_unique<Base>(*this)`，切回基类，复制出来的对象又丢了派生数据。",
+        "以为 Rust 的 `dyn` 也要手工管析构，于是在 FFI 边界又写一遍 delete：所有权一旦交给 `Box`，就不要再手动释放。"
+      ]
+    }
+  ]
+}

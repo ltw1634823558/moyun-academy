@@ -1,0 +1,102 @@
+{
+  "kp_id": "D1.10.002.001",
+  "sections": [
+    {
+      "title": "三块内存的分工，与 malloc 到底承诺了什么",
+      "body": "栈、静态区、堆的差别不在快慢，而在**谁负责回收**。栈由栈帧进出自动挪动指针，函数一返回那块空间就作废；`static` 局部变量和全局变量在加载时占好位置，活到进程退出；只有堆是分配器维护的池子，`malloc` 借出、`free` 归还，中间没有任何人记账。\n\nC11 §7.22.3 给 `malloc` 的承诺只有三条：返回一块**未初始化**的存储（内容不确定，要清零写 `calloc`）；对齐满足任何类型（按 `max_align_t`，返回的指针可直接当结构体用）；失败返回空指针。它**不知道**类型，也**不记录**长度——这两件事全落在调用方身上。\n\n`malloc(0)` 是契约的边界：实现可以返回 `NULL`，也可以返回一个**不能解引用、但可传给 free** 的指针，两者都合规。所以「分配 0 字节判空就退出」的代码换个平台会突然失败。",
+      "code": "// 本机无 C 工具链，以下为规范推导，未经实跑\n// 依据：ISO C11 §7.22.3（malloc/calloc/free 的契约）、§6.2.4（存储期）\n#include <stdio.h>\n#include <stdlib.h>\n\nstatic int g_counter = 0;          /* 静态存储期：进程退出前一直有效 */\n\nint main(void) {\n    int local = 42;                /* 自动存储期：main 返回就消失 */\n    static int calls = 0;          /* 静态存储期，但名字只在 main 内可见 */\n\n    int *heap = malloc(4 * sizeof *heap);\n    if (heap == NULL) {            /* 必须判空：契约允许失败 */\n        return 1;\n    }\n    /* heap[0..3] 此刻内容不确定，读它是未指定值，不是 0 */\n    for (int i = 0; i < 4; i++) {\n        heap[i] = i * 10;\n    }\n\n    calls++;\n    g_counter += calls;\n    printf(\"栈上 local 地址 = %p\\n\", (void *)&local);\n    printf(\"静态区 calls 地址 = %p\\n\", (void *)&calls);\n    printf(\"堆块起始地址     = %p\\n\", (void *)heap);\n    printf(\"heap[3] = %d, g_counter = %d\\n\", heap[3], g_counter);\n\n    free(heap);\n    heap = NULL;                   /* free 不改指针值，置空是调用方的事 */\n    return 0;\n}\n\n// 预期输出：三个地址互不相同，heap[3] = 30, g_counter = 1\n//   具体地址值依赖平台与 ASLR，不可断言；能断言的只有「三块不在同一区域」",
+      "codeLang": "c",
+      "tips": [
+        "`malloc` 返回的字节是**未初始化**的：`int *p = malloc(sizeof *p); printf(\"%d\", *p);` 读到的是不确定值而不是 0，要零初始化就写 `calloc`。",
+        "判空不是形式主义：32 位进程里 `malloc` 很容易因碎片失败，返回 `NULL` 后立刻解引用是段错误最常见的一行。",
+        "栈空间有上限（Windows 默认 1 MB 线程栈），几百 KB 的数组放栈上会直接栈溢出，这类数据应该进堆。"
+      ],
+      "pitfalls": [
+        "把 `malloc` 当 `calloc` 用、假设新块是 0：某些分配器上刚归还的块恰好是 0，测试全绿，换分配器后变成脏数据。",
+        "`malloc(0)` 判空后 `return -1`，在返回非 `NULL` 的实现上这条分支永远走不到，于是「零长度」边界从未被测过。",
+        "把字符串字面量赋给 `char *` 再写它（`char *s = \"abc\"; s[0] = 'x';`）：字面量在只读静态区，这是 UB。"
+      ]
+    },
+    {
+      "title": "free 只认它自己发出去的指针",
+      "body": "`free` 的合法输入只有两种：`NULL`，以及 `malloc`/`calloc`/`realloc` **曾经返回、且还没被释放过**的指针。`free(NULL)` 什么都不做。\n\n三种典型错误全落在合法输入之外，全是 UB：**double free**、**use-after-free**、**free 非堆指针**（`free(&local)`，或 `free(p + 1)` 这种没指向块起始的地址）。它们被归成一类，是因为后果相同又同样难查：分配器的记账一旦被写坏，崩溃往往发生在几十行之后的另一次 `malloc`，调用栈指向的代码通常是无辜的。\n\n关键在于 `free` **按值收指针**：它能归还内存，却改不了调用方那个变量。释放之后 `p` 里还是原地址——这就是悬垂指针。它不指向「空」，而指向一块「已经不属于你」的地方：读它有时还能读到旧值，写它可能改掉别人刚拿到的数据。",
+      "code": "// 本机无 C 工具链，以下为规范推导，未经实跑\n// 依据：ISO C11 §7.22.3.3（free 的合法参数）；UB 的实际表现依赖编译器与分配器\n// 注意：这段是故意演示 UB，不要照抄\n#include <stdio.h>\n#include <stdlib.h>\n\nint main(void) {\n    int *p = malloc(sizeof *p);\n    if (p == NULL) {\n        return 1;\n    }\n    *p = 7;\n    free(p);\n\n    /* 错误一：use-after-free。p 的值没变，读到的可能是 7，也可能不是 */\n    printf(\"释放后 *p = %d\\n\", *p);     /* UB */\n\n    /* 错误二：double free。分配器可能 abort，也可能悄悄写坏空闲链表 */\n    free(p);                            /* UB */\n\n    /* 错误三：free 一个不在堆上的地址 */\n    int local = 0;\n    free(&local);                       /* UB */\n\n    /* 正确写法：释放后立刻置空，第二次 free(NULL) 合法且无害 */\n    p = NULL;\n    free(p);\n    return 0;\n}\n\n// 预期输出：无法断言——上面三处都是 UB。常见实现上第一处会打印旧值 7\n//   （\"sometimes works\" 的来源），第二处可能被 glibc 判为 double free 而 abort",
+      "codeLang": "c",
+      "tips": [
+        "`free(p); p = NULL;` 是唯一能自证「这块已经还了」的写法，`free` 本身动不了调用方的指针。",
+        "`free(p + 1)` 即使 `p + 1` 仍落在块内也不合法：`free` 要求的是块的**起始地址**。",
+        "把释放包成宏 `#define XFREE(p) do { free(p); (p) = NULL; } while (0)`，让「释放并置空」成为一个动作；代价是只能传变量，不能传表达式。"
+      ],
+      "pitfalls": [
+        "释放结构体的成员却漏了本体，或顺序写反（`free(u); free(u->name);`）——第二次读 `u->name` 就是 UAF。",
+        "`free` 之后仍用 `p != NULL` 做判断：悬垂指针不是空指针，这个判断永远为真，代码看起来「检查过了」。",
+        "`if` 分支里提前 `free` 并返回，正常路径再 `free` 一次；重构时最容易漏掉某条 `goto` 上的重复释放。"
+      ]
+    },
+    {
+      "title": "realloc 会搬家，失败时旧指针还活着",
+      "body": "`realloc(p, n)` 的语义是「把这个块变成 `n` 字节」。原地有空间就**原地扩展**，返回地址可能等于 `p`；不够就另找一块、拷贝 `min(旧大小, 新大小)` 字节、释放旧的，返回新地址。C11 §7.22.3.5 只保证内容保留，**不保证地址不变**——所以指向旧块的指针、迭代器、内部指针，在 `realloc` 之后都不能再用。\n\n真正的坑在失败路径：`realloc` 失败返回 `NULL`，同时**原块保持有效、不会被释放**。于是 `p = realloc(p, n)` 一旦失败，`p` 被写成 `NULL`，原块地址永久丢失——泄漏，而且再也 `free` 不掉。正确写法必须用临时变量接：先判 `tmp`，非空时才赋回 `p`。\n\n`realloc(p, 0)` 属实现定义行为：可能等价于 `free(p)` 并返回 `NULL`，也可能返回一个不能解引用的指针。",
+      "code": "// 本机无 C 工具链，以下为规范推导，未经实跑\n// 依据：ISO C11 §7.22.3.5（realloc 保留内容、失败时原块不变）\n#include <stdio.h>\n#include <stdlib.h>\n\nint main(void) {\n    size_t cap = 4;\n    int *buf = malloc(cap * sizeof *buf);\n    if (buf == NULL) {\n        return 1;\n    }\n    for (size_t i = 0; i < cap; i++) {\n        buf[i] = (int)i;\n    }\n\n    size_t want = 64;\n    /* 错误写法：失败时 buf 变成 NULL，原块泄漏且再也 free 不到\n       buf = realloc(buf, want * sizeof *buf); */\n\n    int *tmp = realloc(buf, want * sizeof *buf);\n    if (tmp == NULL) {\n        /* 这里 buf 仍指向那块 4 个 int 的内存，必须自己收尾 */\n        fprintf(stderr, \"扩容失败，原块仍然有效\\n\");\n        free(buf);\n        buf = NULL;\n        return 1;\n    }\n    buf = tmp;              /* 从这行起 buf 是新地址，旧地址作废 */\n\n    buf[63] = 1234;         /* 前 4 个元素的值被保留下来了 */\n    printf(\"buf[0] = %d, buf[63] = %d\\n\", buf[0], buf[63]);\n\n    free(buf);\n    buf = NULL;\n    return 0;\n}\n\n// 预期输出：buf[0] = 0, buf[63] = 1234\n//   地址是否变化由分配器决定：原地扩展时不变，搬家时变化",
+      "codeLang": "c",
+      "tips": [
+        "把「接临时变量再赋回」练成肌肉记忆：`tmp = realloc(...)` 之后永远先判 `tmp`，不判 `p`。",
+        "扩容优先用 `realloc`，而不是 `malloc + memcpy + free`：前者有机会原地扩展，省掉一次整块拷贝。",
+        "`realloc` 回来之后旧指针立刻作废，哪怕它「看起来还有效」——它指向的块已经被归还了。"
+      ],
+      "pitfalls": [
+        "`p = realloc(p, n)` 失败后 `p` 变 `NULL`，下次调用又 `malloc` 一块，内存缓慢上涨，只有压测才看得出来。",
+        "循环里 `realloc` 一个指针数组，同时别处还存着元素地址——搬家后那些地址全部悬垂，写进去就污染堆。",
+        "拿 `realloc(p, 0)` 当 `free(p)` 用，然后在某些实现返回非空指针的情况下继续访问 `p`。"
+      ]
+    },
+    {
+      "title": "所有权约定长在接口形状上",
+      "body": "内存所有权在 C 里没有类型承载，只能靠**接口形状**表达。\n\n- **谁分配谁释放。** 函数内部 `malloc` 的块，要么在本函数 `free`，要么在命名和文档里明确「交给调用方」。返回内部 `static` 缓冲区的函数是反例：第二次调用会覆盖第一次的结果，`strtok` 的返回值既不能 `free`，也留不到下次调用之后。\n- **成对命名。** `xxx_create` / `xxx_destroy`、`fopen` / `fclose`、`strdup` / `free`——名字就是所有权说明书。库里只导出 create 不导出 destroy，等于逼调用方猜释放函数。\n- **把长度和指针一起传。** C 的指针不带边界，`void fill(int *a)` 无法知道 `a` 有几个元素，只能约定 `(int *a, size_t n)`。同一条理由也说明了为什么不能跨分配器释放：一块内存只能用**当初分配它的那个堆**来还，一个库 `malloc`、另一个库 `free`，在 Windows 上会直接崩溃。",
+      "code": "// 本机无 C 工具链，以下为规范推导，未经实跑\n// 依据：ISO C11 §7.22.3（分配与释放必须属于同一个堆）；Windows CRT 文档\n//   「Potential Errors Passing CRT Objects Across DLL Boundaries」\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\nstruct buffer {\n    char *data;\n    size_t len;\n    size_t cap;\n};\n\n/* 成对命名：create 分配，destroy 归还；调用方不需要知道里面调了几次 malloc */\nstruct buffer *buffer_create(size_t cap) {\n    struct buffer *b = malloc(sizeof *b);\n    if (b == NULL) {\n        return NULL;\n    }\n    b->data = calloc(cap + 1, 1);      /* +1 给结尾的 '\\0' 留位置 */\n    if (b->data == NULL) {\n        free(b);                       /* 半成品要自己收尾，否则每次失败漏一块 */\n        return NULL;\n    }\n    b->len = 0;\n    b->cap = cap;\n    return b;                          /* 所有权交给调用方 */\n}\n\nvoid buffer_destroy(struct buffer *b) {\n    if (b == NULL) {\n        return;                        /* 允许传 NULL，等价于 free(NULL) */\n    }\n    free(b->data);\n    free(b);                           /* 先成员后本体，顺序不能反 */\n}\n\n/* 指针与长度一起走：C 的指针不带边界，长度只能显式传 */\nint buffer_append(struct buffer *b, const char *src, size_t n) {\n    if (b->len + n > b->cap) {\n        return -1;\n    }\n    memcpy(b->data + b->len, src, n);\n    b->len += n;\n    b->data[b->len] = '\\0';\n    return 0;\n}\n\nint main(void) {\n    struct buffer *b = buffer_create(8);\n    if (b == NULL) {\n        return 1;\n    }\n    if (buffer_append(b, \"moyun\", 5) != 0) {\n        buffer_destroy(b);\n        return 1;\n    }\n    printf(\"data = %s, len = %zu\\n\", b->data, b->len);\n    buffer_destroy(b);\n    return 0;\n}\n\n// 预期输出：data = moyun, len = 5",
+      "codeLang": "c",
+      "tips": [
+        "在头文件注释里写清所有权：「返回的指针由调用方 free」或「返回内部缓冲，不要释放」——一句话省掉一整类 bug。",
+        "库导出 `xxx_create` 就必须导出 `xxx_destroy`，并让 destroy 在库里执行 `free`，不要指望调用方猜对分配器。",
+        "`strdup` 的返回值必须 `free`，`strtok` 的返回值不能 `free`；两者长得一样，差别全在文档和签名里。"
+      ],
+      "pitfalls": [
+        "跨 DLL 释放：插件返回 `malloc` 的指针，宿主直接 `free`，Debug 构建立刻断言，Release 构建悄悄写坏堆。",
+        "`create` 中途失败时只 `return NULL`：已经分配好的成员没释放，每次失败漏一块，长跑服务里就是缓慢泄漏。",
+        "返回指向局部数组的指针（`char buf[64]; return buf;`）：函数一返回就是悬垂指针，编译器最多给个警告。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错",
+      "body": "- **一、`malloc(sizeof(ptr))` 少分配。** `struct record *r = malloc(sizeof r);` 在 64 位上是 8 字节，写 `r->name` 就越界。这个错反复发生，因为 `sizeof *r` 与 `sizeof r` 只差一个星号，编译器不报错；越界写常落在分配器填充区，测试照样全绿。修法统一成 `malloc(n * sizeof *r)`。\n- **二、分配大小的乘法溢出。** `malloc(n * sizeof(int))` 里 `n` 来自文件头或网络包，`n = 2^62` 时乘法回绕成一个小数，分配成功，随后按原始 `n` 循环写——堆溢出。`calloc(n, sizeof *p)` 在常见实现上会检测溢出；坚持用 `malloc` 就先判 `n > SIZE_MAX / sizeof *p`。\n- **三、`free` 之后继续用。** 它最危险的地方是**经常能跑**：块刚归还、内容还没被覆盖，读出来仍是旧值，测试于是全绿。等某条并发路径抢先拿到同一块，数据才变脏，那时崩溃点已离出错点很远。",
+      "code": "// 本机无 C 工具链，以下为规范推导，未经实跑\n// 依据：ISO C11 §6.5.3.4（sizeof 作用于指针得到指针大小）、§7.22.3.2（calloc 零初始化）；\n//   POSIX 要求 calloc 在 n*size 溢出时失败，glibc 与 MSVC UCRT 的实现都会检测\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n\nstruct record {\n    int id;\n    char name[12];\n};\n\nint main(void) {\n    /* 错误一：分配的是「指针的大小」而不是 record 的大小（8 字节 vs 16 字节）\n       这段是故意演示 UB，不要照抄 */\n    struct record *bad = malloc(sizeof bad);\n    if (bad != NULL) {\n        bad->id = 1;                          /* 前 4 字节还落在块内，勉强没坏 */\n        printf(\"%s\\n\", bad->name);            /* 读块外：UB */\n        snprintf(bad->name, sizeof bad->name, \"%s\", \"overflow\");  /* 写块外：UB */\n        free(bad);\n    }\n\n    /* 正确写法：sizeof *good 让元素类型只出现一次，改类型时不会漏改 */\n    struct record *good = malloc(sizeof *good);\n    if (good == NULL) {\n        return 1;\n    }\n    good->id = 7;\n    snprintf(good->name, sizeof good->name, \"%s\", \"moyun\");\n    printf(\"id = %d, name = %s\\n\", good->id, good->name);\n    free(good);\n    good = NULL;\n\n    /* 错误二：n 来自外部输入时的乘法溢出。calloc 会把乘积溢出判成失败 */\n    size_t n = SIZE_MAX / 2 + 1;              /* 构造一个 16 * n 会回绕的个数 */\n    struct record *overflow = calloc(n, sizeof *overflow);\n    printf(\"calloc(%zu, %zu) -> %s\\n\", n, sizeof *overflow,\n           overflow == NULL ? \"NULL（溢出被拒绝）\" : \"非 NULL\");\n    free(overflow);\n    return 0;\n}\n\n// 预期输出：第一段先打印一行垃圾（内容不确定），随后可能段错误；这不重要，它本来就是 UB。\n//   id = 7, name = moyun\n//   calloc(...) -> NULL（溢出被拒绝）\n//   越界读写的实际表现依赖编译器与分配器，不能当作可靠断言",
+      "codeLang": "c",
+      "tips": [
+        "`sizeof *p` 当默认写法：元素类型只写一次，以后把 `int` 改成 `long long` 不用回头找 `malloc`。",
+        "外部长度在做任何分配之前先校验上限，`n > SIZE_MAX / sizeof *p` 一行就能挡住整类整数溢出。",
+        "怀疑 UAF 时先用 `-fsanitize=address` 或 Windows 的 Application Verifier 跑一遍，比盯着代码找快得多。",
+        "`free` 之后置 `NULL` 能把「再次使用」变成确定的段错误——把随机故障变成必现故障，是调试的一半。"
+      ],
+      "pitfalls": [
+        "`malloc(sizeof p)` 在 32 位机上「刚好够用」，迁到 64 位后同一行开始越界，这种跨架构才暴露的 bug 常被误判成平台兼容问题。",
+        "把长度写成字面量倍数（`malloc(n * 4)`），换个类型就漏改；回绕取决于乘出来的宽度，而不是 `n` 自己的类型。",
+        "UAF 只在压测时偶发，于是被当成「并发 bug」加锁了事，真正的悬垂指针还留在原地。"
+      ]
+    },
+    {
+      "title": "对照 Rust：同一组问题搬到编译期",
+      "body": "C 把「谁负责 free」写进注释和命名，Rust 把同一件事写进类型。`Box<T>`、`Vec<T>`、`String` 都拥有自己的堆内存，作用域结束时 `drop` **恰好执行一次**——编译器替你插入释放代码，double free 和「忘记 free」在安全代码里都构造不出来。`realloc` 那种「用返回值覆盖唯一句柄」也没有对应物：`Vec::reserve` 内部做的就是扩容搬迁，失败时 panic，调用方拿不到被置空的句柄。\n\n但两者处理的是同一组问题。跨 FFI 时所有权必须写回 C 的约定：`Box::into_raw` 交出去之后必须有一次 `Box::from_raw` 收回来，漏掉就是泄漏；内存要还给**同一个分配器**，`libc::malloc` 与 `libc::free` 必须配对。Rust 挡住的是同一进程、同一分配器上的 UAF 与 double free，「跨分配器释放」这条坑在 Rust 里依然是 UB。",
+      "code": "// 本机无 C 工具链，以下为规范推导，未经实跑\n// 依据：ISO C11 §7.22.3（分配与释放函数配对）；Rust 侧对照 std::boxed::Box 与 Vec::reserve 的文档语义\n#include <stdio.h>\n#include <stdlib.h>\n\n/* C 没有 drop：多资源函数靠「单一出口 + 逆序释放」模拟析构，\n   效果等价于 Rust 里按声明逆序执行的 drop */\nstatic int load_first_line(const char *path) {\n    FILE *fp = NULL;\n    char *line = NULL;\n    int rc = -1;\n\n    line = malloc(64);\n    fp = fopen(path, \"r\");\n    if (line == NULL || fp == NULL) {\n        goto cleanup;              /* 缺一个就不能继续，已拿到的交给 cleanup */\n    }\n    if (fgets(line, 64, fp) == NULL) {\n        goto cleanup;\n    }\n    printf(\"首行：%s\", line);\n    rc = 0;\n\ncleanup:\n    free(line);                    /* 堆上的东西用 free */\n    line = NULL;\n    if (fp != NULL) {\n        fclose(fp);                /* 文件句柄用 fclose，不是 free */\n    }\n    return rc;                     /* 每条路径都只经过一次 cleanup */\n}\n\nint main(void) {\n    printf(\"rc = %d\\n\", load_first_line(\"no-such-file.txt\"));\n    return 0;\n}\n\n// 预期输出：rc = -1\n//   文件不存在时 fopen 返回 NULL，cleanup 只做 free(NULL) 与跳过 fclose",
+      "codeLang": "c",
+      "tips": [
+        "多资源函数用 `goto cleanup` 收成单出口，比在每个 `return` 前手写释放更不容易漏；Linux 内核与 Windows 驱动都是这个套路。",
+        "释放顺序按申请的**逆序**来：先成员后本体、先句柄后缓冲，和 Rust 的 drop 顺序是同一个道理。",
+        "跨 FFI 时把配对写在注释里：`into_raw` 对应 `from_raw`，`malloc` 对应 `free`，配对断了就是 UB 或泄漏。"
+      ],
+      "pitfalls": [
+        "在 `cleanup` 标签之后又插入需要初始化的声明并继续使用，某条 `goto` 跳过去时变量还没赋值。",
+        "把 `fclose` 换成 `free`，或者对同一个 `FILE *` 既 `fclose` 又 `free`：两者管理的是不同的资源。",
+        "以为换成 Rust 就自动安全：`unsafe` 块、FFI 边界与分配器不匹配依旧是 UB，所有权还得人来写。"
+      ]
+    }
+  ]
+}

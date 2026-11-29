@@ -1,0 +1,85 @@
+{
+  "kp_id": "D1.11.003.001",
+  "sections": [
+    {
+      "title": "连接是笛卡尔积加过滤，ON 与 WHERE 在 OUTER JOIN 里分家",
+      "body": "`JOIN` 的物理起点是**笛卡尔积**：`FROM emp, dept` 把 5 行和 3 行配成 15 个候选对，`ON` 再对每一对判真假，只放行结果为 TRUE 的 3 对。所以连接是「先连再挑行」——这也解释了连接键没索引时为什么慢：候选量是两表行数之积。\n\n`INNER JOIN` 里条件写 `ON` 还是 `WHERE` **结果等价**（实跑都是 3 行）。`OUTER JOIN` 里**不等价**，因为「保留哪一侧的行」是它的义务：`LEFT JOIN` 必须为左表每一行留位置，配不上就拿 NULL 填右表列，填完才输出。条件写进 `WHERE` 时，判断已发生在 NULL 填好之后，`NULL = 'rd'` 不成立，占位行又被删掉，5 行变 2 行，外连接静默退化成内连接；写进 `ON` 只是让「匹配」更难成立，左表 5 行一个不少。\n\n判据：决定**哪些左表行该留下**的条件放 `ON`，决定**结果里有哪些行**的放 `WHERE`。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO dept (id, name) VALUES (1,'rd'), (2,'sales'), (3,'hr');\nCREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, mgr_id INTEGER, salary INTEGER);\nINSERT INTO emp (id, name, dept_id, mgr_id, salary) VALUES\n  (1,'ann',1,NULL,12000), (2,'bob',1,1,9000), (3,'cid',2,1,7000),\n  (4,'dan',NULL,1,7000), (5,'eve',9,2,NULL);\n-- 1) 连接的起点是笛卡尔积：5 行 × 3 行 = 15 个候选对\nSELECT count(*) FROM emp, dept;\n-- 实跑：15\n\n-- 2) INNER JOIN 里 ON 与 WHERE 等价\nSELECT count(*) FROM emp JOIN dept ON emp.dept_id = dept.id;\n-- 实跑：3\nSELECT count(*) FROM emp JOIN dept WHERE emp.dept_id = dept.id;\n-- 实跑：3（与上一句一致）\n\n-- 3) LEFT JOIN 里同一个条件换个位置，行数就变了\nSELECT count(*) FROM emp LEFT JOIN dept ON emp.dept_id = dept.id;\n-- 实跑：5（左表 5 行全在；dan 的 dept_id 为 NULL，eve 的 9 没有对应部门）\nSELECT count(*) FROM emp LEFT JOIN dept ON emp.dept_id = dept.id WHERE dept.name = 'rd';\n-- 实跑：2（WHERE 在补 NULL 之后执行，占位行被 NULL = 'rd' 判掉）\nSELECT count(*) FROM emp LEFT JOIN dept ON emp.dept_id = dept.id AND dept.name = 'rd';\n-- 实跑：5（条件进 ON 只是更难配上，左表一行不少）\n",
+      "codeLang": "sql",
+      "tips": [
+        "连接条件永远放 `ON`：以后改成外连接时不用回头搬条件，也就不会出现「昨天全的行今天少了」。",
+        "`LEFT JOIN` 写完先数行：等于左表行数才正常，多出来是右表键重复，少了是条件跑进了 `WHERE`。",
+        "`INNER JOIN` 下 `ON` 与 `WHERE` 等价只能用来理解旧代码，别拿它当理由把条件写在 `WHERE`。"
+      ],
+      "pitfalls": [
+        "把「只看 ann」写成 `LEFT JOIN ... WHERE e.name = 'ann'`：4 行变 1 行，sales、hr 整个消失。",
+        "以为 `LEFT JOIN` 一定保留左表：只要 `WHERE` 里碰了右表的列，它已经退化成内连接了。",
+        "给 `LEFT JOIN` 加右表过滤时顺手写进 `WHERE`，而本地数据右表刚好全有值，测不出问题。"
+      ]
+    },
+    {
+      "title": "四种连接只差「没配上时留谁」，CROSS 干脆不配",
+      "body": "五种写法同一份数据：`INNER` 3 行、`LEFT` 5 行、`RIGHT` 4 行、`FULL` 6 行、`CROSS` 15 行，差的全是**没配上时留谁**：\n\n- `INNER JOIN`：谁没配上谁走。\n- `LEFT JOIN`：左表 5 行全留，`dan`（键为 NULL）、`eve`（键悬空）的右表列补 NULL。\n- `RIGHT JOIN`：右表 3 个部门全留，`hr` 没员工也出现。\n- `FULL OUTER JOIN`：两侧都留，6 行——**不是 5+3=8**，配上的对只算一次，只额外补三个孤儿行（`dan`、`eve`、`hr`）。\n- `CROSS JOIN`：不做匹配，5×3=15。\n\n选型看「谁是主」：要看见没部门的员工 → `LEFT`；要看见空部门 → `RIGHT`；双向对账 → `FULL`。MySQL 没有 `FULL OUTER JOIN`，只能两次 `LEFT JOIN` 拼 `UNION`（MySQL 可用、未实跑）；sqlite 到 3.39 才支持 `RIGHT`/`FULL`。\n\n`A LEFT JOIN B` 与 `B RIGHT JOIN A` 行数相同，但「谁是左表」变了，之后加的 `WHERE` 会不会把外连接压回内连接也跟着变。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO dept (id, name) VALUES (1,'rd'), (2,'sales'), (3,'hr');\nCREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, mgr_id INTEGER, salary INTEGER);\nINSERT INTO emp (id, name, dept_id, mgr_id, salary) VALUES\n  (1,'ann',1,NULL,12000), (2,'bob',1,1,9000), (3,'cid',2,1,7000),\n  (4,'dan',NULL,1,7000), (5,'eve',9,2,NULL);\n-- 2) 同一份数据，五种写法\nSELECT 'INNER' AS kind, count(*) AS n FROM emp JOIN dept ON emp.dept_id = dept.id\nUNION ALL SELECT 'LEFT',  count(*) FROM emp LEFT  JOIN dept ON emp.dept_id = dept.id\nUNION ALL SELECT 'RIGHT', count(*) FROM emp RIGHT JOIN dept ON emp.dept_id = dept.id\nUNION ALL SELECT 'FULL',  count(*) FROM emp FULL OUTER JOIN dept ON emp.dept_id = dept.id\nUNION ALL SELECT 'CROSS', count(*) FROM emp CROSS JOIN dept;\n-- 实跑：INNER 3 / LEFT 5 / RIGHT 4 / FULL 6 / CROSS 15\n\n-- 缺口补 NULL：LEFT 保留左表全部\nSELECT e.name, d.name AS dept FROM emp e LEFT JOIN dept d ON e.dept_id = d.id ORDER BY e.id;\n-- 实跑：ann|rd, bob|rd, cid|sales, dan|(空), eve|(空)\n\n-- RIGHT 反过来：保留右表全部，hr 没有员工也出现\nSELECT d.name AS dept, e.name FROM emp e RIGHT JOIN dept d ON e.dept_id = d.id ORDER BY d.id;\n-- 实跑：rd|ann, rd|bob, sales|cid, hr|(空)\n\n-- FULL：两侧都留，匹配上的对只算一次，额外补的只有三个孤儿\nSELECT e.name, d.name AS dept FROM emp e FULL OUTER JOIN dept d ON e.dept_id = d.id ORDER BY e.id;\n-- 实跑：6 行 —— (空)|hr, ann|rd, bob|rd, cid|sales, dan|(空), eve|(空)\n",
+      "codeLang": "sql",
+      "tips": [
+        "判断该用哪种：先问「哪一侧的行一行都不能少」，那一侧就是外连接要保住的一侧。",
+        "`FULL` 的行数别按两侧行数相加估，只有「孤儿行」才额外补，匹配上的对只算一次。",
+        "`A LEFT JOIN B` 与 `B RIGHT JOIN A` 等价，选一种固定下来，换方向时把条件一起搬。"
+      ],
+      "pitfalls": [
+        "`RIGHT JOIN` 与 `LEFT JOIN` 随手混写，后来加 `WHERE` 时按错了主表方向，行数少了一半。",
+        "以为 `FULL` 会把两侧行数加起来：5+3 应得 8，实跑只有 6，匹配上的对只算一次。",
+        "在 MySQL 上写 `FULL OUTER JOIN` 直接语法报错，才想起来要拼 `UNION`。"
+      ]
+    },
+    {
+      "title": "连接键是 NULL 的行，那一行就没了",
+      "body": "三值逻辑落到连接键上，后果是**行直接消失**而不是值变成空：`ON` 只接受 TRUE，NULL 参与比较得到未知，未知不算配上。\n\n`emp` 的 5 行里有两种配不上：`dan` 的 `dept_id` 是 NULL，`eve` 的 9 指向不存在的部门（外键悬空）。`INNER JOIN` 实跑 3 行——「员工总数」若套 `INNER JOIN`，拿到的 3 不是 5。这类删行不报错、不留痕，是明细表接上维表后总数变少的头号原因。\n\n找孤儿行的标准写法是**左连接 + 右表主键 IS NULL**：右表那一侧必须是 `NOT NULL` 且唯一的列（通常就是主键），「没配上」时它才必然是 NULL。`WHERE d.id = NULL` 一行都不返回（实跑 0）；把 `= NULL` 写进 `ON` 则一行都配不上，左表 5 行原样保留，看着「有数据」其实全是占位行。\n\n统计时 `count(e.id)` 数真配上的，空部门才能报 0；`count(*)` 数占位行，永远 ≥ 1——实跑里 `hr` 两列正是 1 和 0。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO dept (id, name) VALUES (1,'rd'), (2,'sales'), (3,'hr');\nCREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, mgr_id INTEGER, salary INTEGER);\nINSERT INTO emp (id, name, dept_id, mgr_id, salary) VALUES\n  (1,'ann',1,NULL,12000), (2,'bob',1,1,9000), (3,'cid',2,1,7000),\n  (4,'dan',NULL,1,7000), (5,'eve',9,2,NULL);\n-- 连接键为 NULL 的那一行，INNER JOIN 之后就不见了\nSELECT count(*) FROM emp;\n-- 实跑：5\nSELECT count(*) FROM emp WHERE dept_id IS NULL;\n-- 实跑：1（dan）\nSELECT count(*) FROM emp JOIN dept ON emp.dept_id = dept.id;\n-- 实跑：3（dan 的 NULL 键与 eve 的悬空键都配不上）\n\n-- 找孤儿行：LEFT JOIN + 右表主键 IS NULL\nSELECT e.name FROM emp e LEFT JOIN dept d ON e.dept_id = d.id WHERE d.id IS NULL ORDER BY e.id;\n-- 实跑：dan, eve\n\n-- 写成 = NULL：一行都没有\nSELECT count(*) FROM emp e LEFT JOIN dept d ON e.dept_id = d.id WHERE d.id = NULL;\n-- 实跑：0\n\n-- 写成 ON ... = NULL：全都配不上，左表 5 行原样保留，右表列全空\nSELECT count(*) FROM emp e LEFT JOIN dept d ON e.dept_id = NULL;\n-- 实跑：5\n\n-- 要看见「0」就数右表的列；count(*) 数的是占位行\nSELECT d.name, count(*) AS with_placeholder, count(e.id) AS real_members\nFROM dept d LEFT JOIN emp e ON e.dept_id = d.id GROUP BY d.id;\n-- 实跑：rd|2|2, sales|1|1, hr|1|0\n",
+      "codeLang": "sql",
+      "tips": [
+        "找孤儿行固定用 `LEFT JOIN ... WHERE 右表主键 IS NULL`，别用 `<>`、`= NULL` 或 `NOT IN` 绕。",
+        "外键列尽量建 `NOT NULL`，让「悬空」和「空」两类问题在写入时就暴露，而不是等到报表。",
+        "左连接后统计人数用 `count(右表列)`；`count(*)` 数的是占位行，空部门会报 1。"
+      ],
+      "pitfalls": [
+        "把 `WHERE d.id = NULL` 当作「找不到部门」的判断，实跑 0 行，还以为数据干净。",
+        "用 `INNER JOIN` 数员工总数，NULL 键与悬空键的行被丢掉，5 行变 3 行没人发现。",
+        "在 `ON` 里写 `= NULL`，配不上却保留全部左行，报表看着有数据、值全空。"
+      ]
+    },
+    {
+      "title": "USING、NATURAL 与自连接：省下的字都要还",
+      "body": "`USING (k)` 与 `NATURAL JOIN` 省掉手写条件，代价是**把契约藏进了列名**。\n\n`ON ta.k = tb.k` 的 `SELECT *` 是 6 列，`USING (k)` 只有 5 列，同名列合并成一个；左连接时这个合并列取左表的值，实跑第 3 行是 `20` 而不是空——「右侧缺席」的信号被吃掉，找孤儿行得改用 `tb.id IS NULL`。\n\n`NATURAL JOIN` 更隐蔽：它拿**所有同名列**当连接键。`author` 与 `book` 只共享 `author_id` 时实跑 3 行；同事给 `book` 加一列 `name` 后，连接键变成 `author_id AND name`，同一句 SQL 实跑 0 行，不报错、一个字没改。列名不是契约——`NATURAL JOIN` 把语义押在「以后没人动列名」上。\n\n自连接必须起别名，否则 `SELECT name FROM emp JOIN emp ...` 实跑报 `ambiguous column name: name`。\n\n多表连接的**行数**不依赖顺序，**代价**依赖：索引缺失时退化成嵌套循环，候选对随表数按乘积增长——三张各 100 行，两表 10 000、三表 1 000 000（实跑）。固定顺序用 MySQL 的 `STRAIGHT_JOIN`、看代价用 `EXPLAIN FORMAT=JSON`（MySQL 可用、未实跑）。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO dept (id, name) VALUES (1,'rd'), (2,'sales'), (3,'hr');\nCREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, mgr_id INTEGER, salary INTEGER);\nINSERT INTO emp (id, name, dept_id, mgr_id, salary) VALUES\n  (1,'ann',1,NULL,12000), (2,'bob',1,1,9000), (3,'cid',2,1,7000),\n  (4,'dan',NULL,1,7000), (5,'eve',9,2,NULL);\nCREATE TABLE ta (id INTEGER PRIMARY KEY, k INTEGER, v TEXT);\nINSERT INTO ta (id,k,v) VALUES (1,10,'a'),(2,20,'b'),(3,NULL,'c');\nCREATE TABLE tb (id INTEGER PRIMARY KEY, k INTEGER, w TEXT);\nINSERT INTO tb (id,k,w) VALUES (1,10,'x'),(2,10,'y'),(3,30,'z');\n\n-- ON 保留两侧的 k（6 列），USING 合并成一个（5 列）\nSELECT * FROM ta JOIN tb ON ta.k = tb.k;\n-- 实跑：1|10|a|1|10|x, 1|10|a|2|10|y（6 列）\nSELECT * FROM ta JOIN tb USING (k);\n-- 实跑：1|10|a|1|x, 1|10|a|2|y（5 列，k 只剩一列）\n\n-- 左连接 + USING：合并列取左表的值，右侧缺席的 NULL 信号被吃掉\nSELECT * FROM ta LEFT JOIN tb USING (k) ORDER BY ta.id;\n-- 实跑：1|10|a|1|x, 1|10|a|2|y, 2|20|b|(空)|(空), 3|(空)|c|(空)|(空)\n\n-- 自连接必须起别名：同一张表出现两次，e 与 m 各指一侧\nSELECT e.name AS emp, m.name AS mgr FROM emp e JOIN emp m ON e.mgr_id = m.id ORDER BY e.id;\n-- 实跑：bob|ann, cid|ann, dan|ann, eve|bob（ann 的 mgr_id 为 NULL，没有匹配）\n\n-- NATURAL JOIN：加一列同名列，语义静默改变\nCREATE TABLE author (author_id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO author VALUES (1,'ann'),(2,'bob');\nCREATE TABLE book (book_id INTEGER PRIMARY KEY, author_id INTEGER, title TEXT);\nINSERT INTO book VALUES (10,1,'sql'),(11,1,'index'),(12,2,'join'),(13,NULL,'orphan');\nSELECT count(*) FROM author NATURAL JOIN book;\n-- 实跑：3（唯一的同名列是 author_id）\nALTER TABLE book ADD COLUMN name TEXT;\nUPDATE book SET name = title;\nSELECT count(*) FROM author NATURAL JOIN book;\n-- 实跑：0（连接键变成 author_id AND name，一行都对不上）\nSELECT count(*) FROM author JOIN book ON author.author_id = book.author_id;\n-- 实跑：3（写死连接键的语句不受影响）\n\n-- 三张各 100 行的表：候选对按乘积增长\nCREATE TABLE p (id INTEGER PRIMARY KEY, k INTEGER);\nCREATE TABLE q (id INTEGER PRIMARY KEY, k INTEGER);\nCREATE TABLE r (id INTEGER PRIMARY KEY, k INTEGER);\nINSERT INTO p (id, k) WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n < 100) SELECT n, n FROM s;\nINSERT INTO q (id, k) SELECT id, k FROM p;\nINSERT INTO r (id, k) SELECT id, k FROM p;\nSELECT count(*) FROM p, q;\n-- 实跑：10000\nSELECT count(*) FROM p, q, r;\n-- 实跑：1000000\nEXPLAIN QUERY PLAN SELECT count(*) FROM p JOIN q ON p.k = q.k;\n-- 实跑：SCAN p / BLOOM FILTER ON q (k=?) / SEARCH q USING AUTOMATIC COVERING INDEX (k=?)（无索引时 sqlite 临时建自动索引，MySQL 不会）\nCREATE INDEX iq ON q(k);\nEXPLAIN QUERY PLAN SELECT count(*) FROM p JOIN q ON p.k = q.k;\n-- 实跑：SCAN p / SEARCH q USING COVERING INDEX iq (k=?)（行数不变，代价变了）\n",
+      "codeLang": "sql",
+      "tips": [
+        "连接条件一律显式写 `ON`，即使两侧列名恰好相同——显式条件不会因为别人加列而改语义。",
+        "`USING` 的合并列在左连接下取左表的值，判断「右侧是否存在」只能看右表的主键列。",
+        "自连接先起别名（`emp e` / `emp m`），所有列都带前缀，省掉排查歧义的时间。"
+      ],
+      "pitfalls": [
+        "用 `NATURAL JOIN` 图省事，别人给表加了一列同名列，查询从 3 行变 0 行且不报错。",
+        "左连接配 `USING` 后用合并列 `IS NULL` 找孤儿行，永远找不出来（列里是左表的值）。",
+        "自连接不起别名，`SELECT name FROM emp JOIN emp ...` 直接报 `ambiguous column name`。"
+      ]
+    },
+    {
+      "title": "三种错法都不报错，只有行数不对",
+      "body": "三种错法都过语法检查、都不报错，只有行数不对。\n\n**错一：右表条件写进 `WHERE`，外连接退化成内连接。** 需求「列出所有部门，标出 ann 的薪资」，写成 `WHERE e.name = 'ann'` 后实跑 4 行变 1 行：`sales`、`hr` 的占位行被 `NULL = 'ann'` 判掉；条件挪进 `ON` 得 3 行。容易发生是因为 `INNER JOIN` 下两种写法等价，而「用哪种连接」和「条件写哪里」分两步定，改类型时没人回头搬条件。\n\n**错二：漏写 `ON`，`JOIN` 变笛卡尔积。** `FROM emp JOIN dept` 在 sqlite、MySQL 上都照跑，实跑 15 行、`sum(salary)` 从 28000 变 105000；员工真实合计 35000，被 3 个部门乘了 3 倍。金额虚增却查不出错，因为每行都长得像真的。\n\n**错三：拿 `INNER JOIN` 当「顺手清脏数据」的过滤器。** 实跑 5 行变 3 行，丢的正是 NULL 键的 `dan` 与悬空的 `eve`；看着像滤掉不规范行，但没人授权删这两行，报表口径从此对不上账。\n\n防法：连接写完先跑 `count(*)`，和主表行数、按连接键去重后的行数三条并排对。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO dept (id, name) VALUES (1,'rd'), (2,'sales'), (3,'hr');\nCREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, mgr_id INTEGER, salary INTEGER);\nINSERT INTO emp (id, name, dept_id, mgr_id, salary) VALUES\n  (1,'ann',1,NULL,12000), (2,'bob',1,1,9000), (3,'cid',2,1,7000),\n  (4,'dan',NULL,1,7000), (5,'eve',9,2,NULL);\n-- 错一：右表条件写进 WHERE，LEFT JOIN 静默退化成 INNER\nSELECT count(*) FROM dept d LEFT JOIN emp e ON e.dept_id = d.id;\n-- 实跑：4（rd 两个员工、sales 一个、hr 一行空位）\nSELECT count(*) FROM dept d LEFT JOIN emp e ON e.dept_id = d.id WHERE e.name = 'ann';\n-- 实跑：1（sales、hr 的占位行被 NULL = 'ann' 判掉）\nSELECT count(*) FROM dept d LEFT JOIN emp e ON e.dept_id = d.id AND e.name = 'ann';\n-- 实跑：3（rd 配上 ann，sales 与 hr 各留一行空位）\n\n-- 错二：漏写 ON，JOIN 变笛卡尔积\nSELECT count(*), sum(salary) FROM emp JOIN dept ON emp.dept_id = dept.id;\n-- 实跑：3 | 28000\nSELECT count(*), sum(salary) FROM emp JOIN dept;\n-- 实跑：15 | 105000\nSELECT sum(salary) FROM emp;\n-- 实跑：35000（真实合计被 3 个部门乘成了 105000）\n\n-- 错三：拿 INNER JOIN 当「顺手清脏数据」的过滤器\nSELECT count(*) FROM emp;\n-- 实跑：5\nSELECT count(*) FROM emp JOIN dept ON emp.dept_id = dept.id;\n-- 实跑：3（dan 的 NULL 键与 eve 的悬空键被静默丢掉）\n",
+      "codeLang": "sql",
+      "tips": [
+        "每个连接写完先数行，与主表行数并排看：`LEFT JOIN` 少了行是条件位置错，多了是右表键重复。",
+        "手写 `JOIN` 时把 `ON` 和 `JOIN` 写在同一行，别留到后面补——补的条件最容易被遗忘。",
+        "`JOIN` 只用来看关联，不用来清洗：要滤脏数据就显式写 `WHERE`，并把丢掉的计数打出来。"
+      ],
+      "pitfalls": [
+        "`LEFT JOIN` 后加 `WHERE` 过滤右表列，报表少了几个 0 值部门，被当成数据源问题查一整天。",
+        "`JOIN` 忘写 `ON`：3 行 28000 变 15 行 105000，两个数字都错得很自然，所以迟迟没人发现。",
+        "用 `INNER JOIN` 统计总数，NULL 键与悬空键的行被静默删除，对账时差 2 行查不到出处。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,102 @@
+{
+  "kp_id": "D1.11.008.001",
+  "sections": [
+    {
+      "title": "「慢」不是可执行的说法，计划才是",
+      "body": "「这条 SQL 慢」是抱怨不是线索：它没告诉你扫了多少行、用了哪个索引。**优化只能从计划开始**：把抱怨换成「这条查询全表扫描了 10 万行，执行了 31 万步」。\n\n- sqlite 用 `EXPLAIN QUERY PLAN`：`SCAN orders` 是逐行读完整张表；`SEARCH ... INDEX ... (created=?)` 是跳到起点再顺着读。\n- MySQL 用 `EXPLAIN`，看 `type`（`ALL` 即全表）、`key`（用上的索引）、`rows`（预估行数）、`Extra`（`Using filesort` / `Using temporary` / `Using index`）；这四列本机无 MySQL，未实跑。\n- 计划只说「打算怎么读」。数字用 `set_progress_handler` 数 VM 指令：同样 10 万行，`SCAN` 310,012 步 / 约 3.6ms，`SEARCH` 10,730 步 / 约 0.1ms。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT, created TEXT, amount INTEGER, memo TEXT);\nINSERT INTO orders (user_id, status, created, amount, memo)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)\nSELECT i % 500, CASE WHEN i % 10 = 0 THEN 'paid' ELSE 'new' END,\n       '2024-01-' || printf('%02d', (i % 28) + 1), i % 1000, 'memo-' || i\nFROM n;\nCREATE INDEX idx_orders_created ON orders(created);\nCREATE INDEX idx_orders_user_created ON orders(user_id, created);\n\n-- 条件列上没有索引：整表逐行读\nEXPLAIN QUERY PLAN SELECT count(*) FROM orders WHERE status = 'paid';\n-- 实跑：SCAN orders\n-- 实跑：310,012 步 / 约 3.6ms\n\n-- 同一个表，条件落在有索引的列上：跳到起点再顺着读\nEXPLAIN QUERY PLAN SELECT count(*) FROM orders WHERE created = '2024-01-05';\n-- 实跑：SEARCH orders USING COVERING INDEX idx_orders_created (created=?)\n-- 实跑：10,730 步 / 约 0.1ms\n",
+      "codeLang": "sql",
+      "tips": [
+        "先写 `EXPLAIN QUERY PLAN` 再动手改 SQL，改完再写一遍，两次计划不同才算改动生效。",
+        "把「慢」换算成步数或行数再汇报：310,012 步比「有点慢」能推动决策。",
+        "`rows` 一类的预估行数是估计值（MySQL 未实跑），有争议时用真实步数或慢查询日志（未实跑）对账。",
+        "毫秒数是同机多次取最优，波动约 ±20%；步数逐位精确，做前后对比以步数为准。"
+      ],
+      "pitfalls": [
+        "凭 SQL 的字面长度判断快慢：两条短 SQL 一条扫 10 万行、一条定位 1 行，看起来一样。",
+        "只在几千行的开发库上验证，数据涨到生产规模后计划换形状，问题才暴露。",
+        "把 `EXPLAIN` 的输出当成耗时报告，计划里没有任何时间信息。"
+      ]
+    },
+    {
+      "title": "计划原文怎么读：先分清 SCAN 与 SEARCH",
+      "body": "`EXPLAIN QUERY PLAN` 每行是四元组 `(id, parent, notused, detail)`，能读的只有 `detail` 与 `parent` 给出的嵌套：\n\n- `SCAN` 与 `SEARCH` 是第一个分水岭：前者逐行读，后者按索引定位，同一个 `count(*)` 差 310,012 步与 10,730 步。\n- `USING COVERING INDEX` 是第二个：要的列都在索引里，不必回原表。\n- `CORRELATED SCALAR SUBQUERY` 说明子查询随外层每行重跑——N+1 藏在一条 SQL 里就长这样。\n- `USE TEMP B-TREE FOR ORDER BY` 说明排序没借上索引。\n\nsqlite 的计划不写预估行数，只能拿 `sqlite_stat1` 反推；MySQL 的 `EXPLAIN` 给 `rows`，但那是**估计值不是事实**（未实跑）。",
+      "code": "sqlite 3.49 实跑输出（EXPLAIN QUERY PLAN 原样返回，每行是 (id, parent, notused, detail)）\n\n> EXPLAIN QUERY PLAN SELECT count(*) FROM orders WHERE status = 'paid';\n(3, 0, 216, 'SCAN orders')\n\n> EXPLAIN QUERY PLAN SELECT count(*) FROM orders WHERE created = '2024-01-05';\n(3, 0, 54, 'SEARCH orders USING COVERING INDEX idx_orders_created (created=?)')\n\n> EXPLAIN QUERY PLAN SELECT o1.id, (SELECT sum(amount) FROM orders o2 WHERE o2.user_id = o1.user_id) FROM orders o1 WHERE o1.id <= 200;\n(2, 0, 196, 'SEARCH o1 USING INTEGER PRIMARY KEY (rowid<?)')\n(9, 0, 0, 'CORRELATED SCALAR SUBQUERY 1')\n(15, 9, 61, 'SEARCH o2 USING INDEX idx_user (user_id=?)')\n\n> SELECT idx, stat FROM sqlite_stat1 WHERE tbl = 'ev';\n('idx_ev_tag', '201000 201')\n",
+      "codeLang": "text",
+      "tips": [
+        "从上往下读：先看最外层是 `SCAN` 还是 `SEARCH`，再看内层循环被调用了多少次。",
+        "看到 `COVERING` 说明这趟不碰原表，把它当成「这次读得够省」的第一条证据。",
+        "出现 `USE TEMP B-TREE FOR ORDER BY` 时，检查排序列是否与某个索引的前缀一致。"
+      ],
+      "pitfalls": [
+        "把第三列（`notused`）当成代价或行数去解读，它不承载结论。",
+        "只盯 `detail` 不看 `parent`，看不出子查询被外层每一行重复执行。",
+        "以为计划里没提排序就没有排序，`USE TEMP B-TREE` 常常被忽略。"
+      ]
+    },
+    {
+      "title": "三类最常见的消除：函数挪走、覆盖索引、少取列",
+      "body": "把「慢」变成计划之后，问题绝大多数落在三种形态里。\n\n- **函数套在列上**：`date(created) = '2024-01-05'` 每行先算一次 `date()`，索引存的是 `created` 原值，没有「函数之后」的序，退化成 `SCAN`（403,586 步 / 约 8ms）；挪到常量侧写成半开区间，计划变成 `SEARCH ... (created>? AND created<?)`，10,737 步 / 不到 0.2ms。`substr`、`lower`、`col + 0` 同类。\n- **本该覆盖的查询回了表**：`SELECT user_id, created` 一趟索引读完（400,006 步 / 约 56ms）；多要一个不在索引里的列就得按 rowid 回原表。\n- **取回不需要的列**：`SELECT *` 把同一句打回全表读，800,006 步 / 约 125ms。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT, created TEXT, amount INTEGER, memo TEXT);\nINSERT INTO orders (user_id, status, created, amount, memo)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)\nSELECT i % 500, CASE WHEN i % 10 = 0 THEN 'paid' ELSE 'new' END,\n       '2024-01-' || printf('%02d', (i % 28) + 1), i % 1000, 'memo-' || i\nFROM n;\nCREATE INDEX idx_orders_created ON orders(created);\nCREATE INDEX idx_orders_user_created ON orders(user_id, created);\nCREATE INDEX idx_user ON orders(user_id);\n\n-- 函数套在列上：索引里存的是 created 原值，没有「套完函数」的序\nEXPLAIN QUERY PLAN SELECT count(*) FROM orders WHERE date(created) = '2024-01-05';\n-- 实跑：SCAN orders USING COVERING INDEX idx_orders_user_created\n-- 实跑：403,586 步 / 约 8ms\n\n-- 同一个意思写成对列的半开区间，函数被挪到常量侧\nEXPLAIN QUERY PLAN SELECT count(*) FROM orders WHERE created >= '2024-01-05' AND created < '2024-01-06';\n-- 实跑：SEARCH orders USING COVERING INDEX idx_orders_created (created>? AND created<?)\n-- 实跑：10,737 步 / 不到 0.2ms\n\n-- 只要索引里有的列：一趟索引读完，不回表\nEXPLAIN QUERY PLAN SELECT user_id, created FROM orders;\n-- 实跑：SCAN orders USING COVERING INDEX idx_orders_user_created\n-- 实跑：400,006 步 / 约 56ms\n\n-- 多要不在索引里的列（memo 是大字段）：退回全表读\nEXPLAIN QUERY PLAN SELECT * FROM orders;\n-- 实跑：SCAN orders\n-- 实跑：800,006 步 / 约 120ms\n",
+      "codeLang": "sql",
+      "tips": [
+        "日期条件写成半开区间 `>= 起点 AND < 下一天`，函数只出现在常量侧。",
+        "把 `SELECT` 列表压缩到索引里已有的列，计划里出现 `COVERING` 才算覆盖成功。",
+        "大字段（备注、JSON、正文）单独放一张扩展表，列表查询就永远不会顺手把它拖出来。"
+      ],
+      "pitfalls": [
+        "`WHERE date(created) = ?` / `WHERE substr(day,1,7) = ?` 写成习惯，索引全部作废。",
+        "图省事写 `SELECT *`，把覆盖索引打回回表，行数一多就慢一个量级。",
+        "为了让条件「更好读」在列上加运算（`amount + 0`、`CAST(col AS TEXT)`），等于放弃索引。"
+      ]
+    },
+    {
+      "title": "统计信息：优化器看到的是平均值，不是事实",
+      "body": "优化器按统计信息估代价。sqlite 的统计在 `sqlite_stat1`：索引总行数、平均每键多少行。\n\n- **统计不跟着写入更新**：1,000 行时 `ANALYZE` 得到 `1000 1`，灌到 20 万行仍写 `1000 1`，重新 `ANALYZE` 才变 `201000 201`（MySQL 是 `ANALYZE TABLE`，未实跑）。\n- **平均值藏不住偏斜**：`201000 201` 说平均每键 201 行，`tag = 'hot'` 实有 20 万行；`sum(length(payload))` 走索引 1,200,013 步 / 约 23ms，全扫 1,203,012 步 / 约 22ms。\n- **统计确实会换计划**：全表同值的列，`ANALYZE` 前 `SEARCH ... COVERING INDEX`（30,011 步），之后 `SCAN`（40,012 步）——**计划变了不等于变快**。\n- **常量与参数**：sqlite 对 `kind = 'rare'` 与 `kind = ?` 给出逐字相同的计划（14 步 vs 600,009 步）；MySQL 有参数嗅探与计划缓存（未实跑）。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE ev (id INTEGER PRIMARY KEY, tag TEXT, payload TEXT);\nINSERT INTO ev (tag, payload)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)\nSELECT 't' || i, hex(randomblob(60)) FROM n;\nCREATE INDEX idx_ev_tag ON ev(tag);\nANALYZE;\nSELECT idx, stat FROM sqlite_stat1 WHERE tbl = 'ev';\n-- 实跑：idx_ev_tag | 1000 1\n\n-- 再灌 20 万行，统计不会自己更新\nINSERT INTO ev (tag, payload)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200000)\nSELECT 'hot', hex(randomblob(60)) FROM n;\nSELECT idx, stat FROM sqlite_stat1 WHERE tbl = 'ev';\n-- 实跑：idx_ev_tag | 1000 1（表已经 201,000 行，统计还停在 1,000）\n\nANALYZE;\nSELECT idx, stat FROM sqlite_stat1 WHERE tbl = 'ev';\n-- 实跑：idx_ev_tag | 201000 201（只有平均值：平均每键 201 行，而 'hot' 实际 20 万行）\nEXPLAIN QUERY PLAN SELECT sum(length(payload)) FROM ev WHERE tag = 'hot';\n-- 实跑：SEARCH ev USING INDEX idx_ev_tag (tag=?)\n-- 实跑：1,200,013 步 / 约 23ms；同一句加 NOT INDEXED 全扫是 1,203,012 步 / 约 22ms\n\n-- 统计真的会换计划：全表同值的列，ANALYZE 前后是两个形状\nCREATE TABLE s (id INTEGER PRIMARY KEY, flag TEXT);\nINSERT INTO s (flag)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)\nSELECT 'Y' FROM n;\nCREATE INDEX idx_s_flag ON s(flag);\nEXPLAIN QUERY PLAN SELECT count(*) FROM s WHERE flag = 'Y';\n-- 实跑：SEARCH s USING COVERING INDEX idx_s_flag (flag=?)\n-- 实跑：30,011 步 / 约 0.21ms\nANALYZE;\nSELECT idx, stat FROM sqlite_stat1 WHERE tbl = 's';\n-- 实跑：idx_s_flag | 10000 10000\nEXPLAIN QUERY PLAN SELECT count(*) FROM s WHERE flag = 'Y';\n-- 实跑：SCAN s\n-- 实跑：40,012 步 / 约 0.34ms（换了计划反而更慢：计划变了不等于变快）\n\n-- 同一逻辑，常量与参数在 sqlite 上是逐字相同的计划，代价却由值决定\nCREATE TABLE logs (id INTEGER PRIMARY KEY, kind TEXT);\nINSERT INTO logs (kind)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200000)\nSELECT CASE WHEN i = 1 THEN 'rare' ELSE 'bulk' END FROM n;\nCREATE INDEX idx_logs_kind ON logs(kind);\nEXPLAIN QUERY PLAN SELECT count(*) FROM logs WHERE kind = 'rare';\n-- 实跑：SEARCH logs USING COVERING INDEX idx_logs_kind (kind=?)\nEXPLAIN QUERY PLAN SELECT count(*) FROM logs WHERE kind = ?;\n-- 实跑：SEARCH logs USING COVERING INDEX idx_logs_kind (kind=?)（与常量版一字不差）\n-- 实跑：kind = 'rare' 14 步；kind = 'bulk' 600,009 步；换成参数分别是 16 步与 600,010 步\n",
+      "codeLang": "sql",
+      "tips": [
+        "大批量导入或删除之后跑一次 `ANALYZE`（MySQL 是 `ANALYZE TABLE`，未实跑），再看计划有没有变。",
+        "用 `sqlite_stat1` 的「平均每键行数」直接判索引收益：接近 1 很划算，几千上万基本白建。",
+        "计划翻转后按步数和耗时各量一次，只凭「换了计划」不能宣布优化成功。"
+      ],
+      "pitfalls": [
+        "统计停在导入之前，优化器按旧分布选计划，慢查询只在数据涨上来之后出现。",
+        "把 `ANALYZE` 当提速开关，跑完不重量，计划变了而查询更慢了也照报「已优化」。",
+        "在 sqlite 上验证过参数与常量计划一致，就假定 MySQL 也一样，忽略参数嗅探与计划缓存。"
+      ]
+    },
+    {
+      "title": "结构层面的优化：分页、N+1、批量写、聚合",
+      "body": "读计划修的是单条 SQL 的形状；另一类慢来自查询的数量与写法。\n\n- **深分页改成键集分页**：`OFFSET` 不是跳读，是「先数出前 99,980 行再丢掉」。实跑 `LIMIT 20 OFFSET 0` 130 步、`OFFSET 99980` 200,090 步，而 `WHERE id > 99980 ... LIMIT 20` 只要约 110 步。\n- **N+1 改成一次 JOIN 或批量 IN**：父行 200 条逐条查子表，trace 数出 200 条 SQL，一次 `IN` 是 1 条；本机毫秒无差，省的是往返。\n- **批量写进小事务**：文件库、`synchronous=FULL`、各 2,000 行，每行一事务约 7.8 秒，一个事务约 6ms，差的是 2,000 次 fsync。\n- **每行一次查询改成一次聚合**：500 个用户各查一次是 500 条 SQL / 约 50.7 万步，一条 `GROUP BY` 约 90.7 万步；本机耗时几乎打平，省的是那 499 次往返；外层只要 200 行时相关子查询 11.4ms 更省。判据是**聚合要碰多少行**。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT, created TEXT, amount INTEGER, memo TEXT);\nINSERT INTO orders (user_id, status, created, amount, memo)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)\nSELECT i % 500, CASE WHEN i % 10 = 0 THEN 'paid' ELSE 'new' END,\n       '2024-01-' || printf('%02d', (i % 28) + 1), i % 1000, 'memo-' || i\nFROM n;\nCREATE INDEX idx_orders_created ON orders(created);\nCREATE INDEX idx_orders_user_created ON orders(user_id, created);\n-- 深分页：OFFSET 先把前面那些行数出来再丢掉\nEXPLAIN QUERY PLAN SELECT id, amount FROM orders ORDER BY id LIMIT 20 OFFSET 0;\n-- 实跑：SCAN orders\n-- 实跑：130 步\nEXPLAIN QUERY PLAN SELECT id, amount FROM orders ORDER BY id LIMIT 20 OFFSET 99980;\n-- 实跑：SCAN orders\n-- 实跑：200,090 步\n\n-- 键集分页：从上一页最后一条的键往后取\nEXPLAIN QUERY PLAN SELECT id, amount FROM orders WHERE id > 99980 ORDER BY id LIMIT 20;\n-- 实跑：SEARCH orders USING INTEGER PRIMARY KEY (rowid>?)\n-- 实跑：约 110 步\n\n-- 一次聚合代替逐行查询：一条 GROUP BY 换掉 500 条 SQL\nEXPLAIN QUERY PLAN SELECT user_id, sum(amount) FROM orders GROUP BY user_id;\n-- 实跑：SCAN orders USING INDEX idx_user\n-- 实跑：907,018 步 / 约 26ms\n-- 对照实跑：循环 500 条 SELECT sum(amount) ... WHERE user_id = ? 共 507,000 步 / 约 26ms\n",
+      "codeLang": "sql",
+      "tips": [
+        "分页接口把上一页最后一条的键返回给前端，下一页用键集条件，不再传 offset。",
+        "批量写按「一次事务几百到几千行」切块，既摊薄 fsync 又不至于长时间持锁。",
+        "怀疑 N+1 时用 `set_trace_callback`（MySQL 用 general log，未实跑）数 SQL 条数，一条请求几百条就是它。"
+      ],
+      "pitfalls": [
+        "`LIMIT 20 OFFSET 99980` 在百万行表上从毫秒变秒级，索引齐全也没用，它要数完前面的行。",
+        "循环里逐条查询，父行一涨查询数就跟着涨，本地压测毫无感觉，上线后全是 RTT。",
+        "每行一个事务地导入数据，2,000 行要 7.8 秒，被误判成磁盘或数据库性能问题。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误",
+      "body": "- **一、给列套函数**：`WHERE date(created) = ?` 读起来像「按天查」，实跑 `SCAN orders USING COVERING INDEX ...`、403,586 步；换半开区间 10,737 步，38 倍。它贴合业务语义。\n- **二、深分页越翻越慢**：`OFFSET 99980` 200,090 步，键集约 110 步，差 1800 倍。接口层本来就是「第 N 页」的 offset 参数。\n- **三、`SELECT *` 打回回表**：400,006 步 / 约 56ms 变 800,006 步 / 约 125ms。\n\n共同点：**不报错、结果也对，只是慢**。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT, created TEXT, amount INTEGER, memo TEXT);\nINSERT INTO orders (user_id, status, created, amount, memo)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)\nSELECT i % 500, CASE WHEN i % 10 = 0 THEN 'paid' ELSE 'new' END,\n       '2024-01-' || printf('%02d', (i % 28) + 1), i % 1000, 'memo-' || i\nFROM n;\nCREATE INDEX idx_orders_created ON orders(created);\nCREATE INDEX idx_orders_user_created ON orders(user_id, created);\nCREATE INDEX idx_user ON orders(user_id);\n\n-- 错一：函数套在列上\nEXPLAIN QUERY PLAN SELECT count(*) FROM orders WHERE date(created) = '2024-01-05';\n-- 实跑：SCAN orders USING COVERING INDEX idx_orders_user_created / 403,586 步\nEXPLAIN QUERY PLAN SELECT count(*) FROM orders WHERE created >= '2024-01-05' AND created < '2024-01-06';\n-- 实跑：SEARCH orders USING COVERING INDEX idx_orders_created (created>? AND created<?) / 10,737 步\n\n-- 错二：OFFSET 深分页\nEXPLAIN QUERY PLAN SELECT id, amount FROM orders ORDER BY id LIMIT 20 OFFSET 99980;\n-- 实跑：SCAN orders / 200,090 步\nEXPLAIN QUERY PLAN SELECT id, amount FROM orders WHERE id > 99980 ORDER BY id LIMIT 20;\n-- 实跑：SEARCH orders USING INTEGER PRIMARY KEY (rowid>?) / 约 110 步\n\n-- 错三：SELECT * 把覆盖索引打回全表\nEXPLAIN QUERY PLAN SELECT user_id, created FROM orders;\n-- 实跑：SCAN orders USING COVERING INDEX idx_orders_user_created / 400,006 步 / 约 56ms\nEXPLAIN QUERY PLAN SELECT * FROM orders;\n-- 实跑：SCAN orders / 800,006 步 / 约 125ms\n",
+      "codeLang": "sql",
+      "tips": [
+        "把这三条写成评审清单：列上有没有函数、分页有没有 OFFSET、`SELECT` 列表里有没有 `*`。",
+        "改动前后各跑一次 `EXPLAIN QUERY PLAN` 并存档，步数是唯一可比的证据。",
+        "发现「结果对但慢」时先量步数，不要先怀疑硬件或连接池。"
+      ],
+      "pitfalls": [
+        "`WHERE date(created) = ?` 用不上索引（实跑 `SCAN`，403,586 步）。",
+        "分页只按 offset 翻，最后一页比第一页慢 1500 倍以上。",
+        "`SELECT *` 让覆盖索引失效，多搬了整整一倍的行。"
+      ]
+    }
+  ]
+}

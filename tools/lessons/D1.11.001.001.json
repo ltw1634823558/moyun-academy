@@ -1,0 +1,101 @@
+{
+  "kp_id": "D1.11.001.001",
+  "sections": [
+    {
+      "title": "写的顺序不是执行的顺序",
+      "body": "SQL 的逻辑执行顺序是 **FROM/JOIN → WHERE → GROUP BY → HAVING → SELECT（含别名与聚合）→ ORDER BY → LIMIT**，书写顺序却把 `SELECT` 摆在最前面。这个错位解释了一整类「这里为什么不能写」：\n\n- `WHERE` 在 `SELECT` 之前求值，别名还不存在，标准要求这里报错。\n- `ORDER BY` 在 `SELECT` 之后求值，所以别名与原始列名都能用。\n- `HAVING` 在分组之后、`SELECT` 之前，筛的是**组**；`WHERE` 筛的是**行**，跑在分组前，所以 `WHERE` 里不能写聚合函数——分组还没发生，没有 `count(*)` 可筛。\n\n移植陷阱：sqlite 比标准宽松，`WHERE` 里写别名居然能跑通（本节代码块实跑通过），搬到 MySQL 会报 `Unknown column 'annual' in 'where clause'`（本机无 MySQL，未经实跑）。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept TEXT, salary INTEGER);\nINSERT INTO emp (name, dept, salary) VALUES\n  ('ann','rd',12000), ('bob','rd',9000), ('cid','sales',7000),\n  ('dan','sales',7000), ('eve','sales',NULL);\n\n-- WHERE 在 SELECT 之前求值：这句能跑是 sqlite 的宽容，不是标准允许\nSELECT name, salary * 12 AS annual FROM emp WHERE annual > 100000;\n-- 实跑结果：ann|144000, bob|108000\n-- （MySQL 上同一句报 Unknown column 'annual' in 'where clause'，本机无 MySQL，未经实跑）\n\n-- ORDER BY 在 SELECT 之后求值：同一个别名这里合法，还能按它排序\nSELECT name, salary * 12 AS annual FROM emp ORDER BY annual DESC LIMIT 3;\n-- 实跑结果：ann|144000, bob|108000, cid|84000\n\n-- 先筛行（WHERE）、再分组、最后筛组（HAVING）\nSELECT dept, count(*) AS n, sum(salary) AS total\nFROM emp\nWHERE salary > 6000\nGROUP BY dept\nHAVING count(*) >= 2\nORDER BY dept;\n-- 实跑结果：rd|2|21000, sales|2|14000（eve 的 salary 是 NULL，先被 WHERE 去掉）\n\n-- 反例：HAVING 里写非聚合列，sqlite 拿组里某一行判断，别依赖\nSELECT dept, count(*) AS n FROM emp GROUP BY dept HAVING salary > 6000;\n-- 实跑结果：rd|2, sales|3",
+      "codeLang": "sql",
+      "tips": [
+        "记一条口诀：`WHERE` 只看得见表里的列，`ORDER BY` 看得见 `SELECT` 的结果。",
+        "能放到 `WHERE` 的过滤别放 `HAVING`：行先被砍掉，`GROUP BY` 要处理的行就更少，这是实打实的省。",
+        "`HAVING` 里写非聚合列（`HAVING salary > 6000`）在 sqlite 上取组里任意一行（实跑 sales 组给出 3 行），MySQL 默认 `ONLY_FULL_GROUP_BY` 直接报错，别写依赖引擎宽容度的 SQL。"
+      ],
+      "pitfalls": [
+        "以为 `LIMIT` 是先过滤再排序：`LIMIT` 最后执行，只有排在 `ORDER BY` 之后的截断才是真正的「前 N 条」。",
+        "在 `WHERE` 里写聚合函数（`WHERE count(*) > 2`）：分组还没发生，标准直接报错，这类条件属于 `HAVING`。",
+        "在 sqlite 上开发、MySQL 上部署，用「本地能跑」判断别名是否合法，迁库时整批查询报 Unknown column。"
+      ]
+    },
+    {
+      "title": "NULL 是第三个真值，= NULL 查不到任何行",
+      "body": "`NULL` 不是 0，也不是空串，它表示**这个值未知**。未知参与比较，结果仍是未知：`NULL = NULL` 得到 NULL 而不是 TRUE；而 `WHERE` 只保留结果为 TRUE 的行，未知既不算 TRUE 也不算 FALSE，整行就被丢掉。\n\n- `score = NULL` 一行都查不到，判断未知必须用 `IS NULL` / `IS NOT NULL`。\n- `score <> 90` 同样漏掉 NULL 行，所以 `score = 90 OR score <> 90` 不是「全集」：实跑里 4 行的表只返回 2 行。\n- 聚合函数**跳过** NULL：`count(*)` 数行，`count(col)` 只数非 NULL 值；`avg(col)` 的分母也是非 NULL 个数，于是 `avg(col)` 与 `sum(col)/count(*)` 是两个数（实跑 75.0 与 37）。\n\n报表里最容易出事的是最后一条：同一个「平均分」两种写法差一倍。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score INTEGER);\nINSERT INTO t (name, score) VALUES ('a',90), ('b',NULL), ('c',60), ('d',NULL);\n\n-- 未知参与比较，结果还是未知：NULL = NULL 不是 TRUE\nSELECT NULL = NULL, NULL IS NULL, NULL = 0, '' IS NULL;\n-- 实跑结果：NULL | 1 | NULL | 0（第一列显示为空，即未知）\n\n-- 用 = 查未知值：一行也查不到；只有 IS NULL 才行\nSELECT count(*) FROM t WHERE score = NULL;\n-- 实跑结果：0\nSELECT count(*) FROM t WHERE score IS NULL;\n-- 实跑结果：2\n\n-- 「等于 90 或 不等于 90」不是全集：NULL 行两头都不落\nSELECT count(*) FROM t WHERE score = 90 OR score <> 90;\n-- 实跑结果：2（表里一共 4 行）\n\n-- count(*) 数行，count(col) 跳过 NULL；avg 的分母也只是非 NULL 的个数\nSELECT count(*) AS rows_all, count(score) AS scored, sum(score) AS total,\n       round(avg(score), 2) AS avg_scored, sum(score) / count(*) AS avg_by_rows\nFROM t;\n-- 实跑结果：4 | 2 | 150 | 75.0 | 37（37 是整数除法，真实算术平均是 37.5）",
+      "codeLang": "sql",
+      "tips": [
+        "判断未知用 `IS NULL`；`=` 只用来比已知值，两者不能互换。",
+        "算平均之前先定分母：含 NULL 行用 `sum(col)/count(*)`，不含用 `avg(col)`，选哪个取决于业务问的是「所有行」还是「有值的行」。",
+        "建表时能给 `NOT NULL DEFAULT` 的列就别留空：NULL 一旦进数据，每个下游查询都得额外考虑第三值。"
+      ],
+      "pitfalls": [
+        "`WHERE col <> 'x'` 当作「除 x 以外全部」，NULL 行静默消失，行数对不上还找不到原因。",
+        "`avg` 与 `sum/count(*)` 混用，平均分从 75 变 37，两个数都不报错。",
+        "把空串当 NULL：`'' IS NULL` 是假（实跑 0），两者在唯一索引、外键、`GROUP BY` 里行为完全不同。"
+      ]
+    },
+    {
+      "title": "NOT IN 碰上 NULL，整个结果集归零",
+      "body": "`NOT IN` 展开后是「与列表里每个值都不相等」。子查询里只要有一个 NULL，比较链就变成 `TRUE AND NULL`，整体为未知，所有行被判成「不确定」而丢弃——不是少几行，是一行不剩。实跑里名单只有两行（60 和 NULL），`NOT IN` 返回 0 行；排掉 NULL 后返回 2 行。\n\n脏数据一般不在你写的 SQL 里，而在另一张表或别人导出的文件里，查询本身完全正确，「排除」却悄悄变成「全灭」，业务上表现为过滤没生效。\n\n两条修法：\n\n- 子查询加 `WHERE col IS NOT NULL`，保持逐值比较。\n- 换 `NOT EXISTS`，按「有没有匹配行」判断，NULL 插不进来；代价是外层为 NULL 的行被算成「不在名单里」（实跑 2 行变 4 行）。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE t (id INTEGER PRIMARY KEY, score INTEGER);\nINSERT INTO t (score) VALUES (90), (NULL), (60), (NULL), (80);\nCREATE TABLE blacklist (score INTEGER);\nINSERT INTO blacklist VALUES (60), (NULL);   -- 名单里混进一个未知值\n\n-- 期望「不在名单里的分」：实际一行都不返回\nSELECT count(*) FROM t WHERE score NOT IN (SELECT score FROM blacklist);\n-- 实跑结果：0（90 <> NULL 是未知，TRUE AND 未知 仍是未知，整行被丢掉）\n\n-- 把 NULL 排掉，语义才落地\nSELECT count(*) FROM t\nWHERE score NOT IN (SELECT score FROM blacklist WHERE score IS NOT NULL);\n-- 实跑结果：2（90 和 80）\n\n-- 换成 NOT EXISTS：按「有没有匹配行」判断，NULL 插不进来，但语义也变了\nSELECT count(*) FROM t\nWHERE NOT EXISTS (SELECT 1 FROM blacklist b WHERE b.score = t.score);\n-- 实跑结果：4（两行 NULL 也算「不在名单里」）\n\n-- 对照：<> 同样丢 NULL 行\nSELECT count(*) FROM t WHERE score <> 60;\n-- 实跑结果：2（90、80；两行 NULL 被丢掉）",
+      "codeLang": "sql",
+      "tips": [
+        "写 `NOT IN` 之前先确认子查询那一列是 `NOT NULL`，否则显式加 `WHERE col IS NOT NULL`。",
+        "名单来自外部（导入文件、配置、另一张表）时，NULL 检查放在子查询里，别指望上游会清洗干净。",
+        "要保留外层 NULL 行的「排除」语义用 `NOT EXISTS`；要严格逐值比较用过滤后的 `NOT IN`，两者行数不同。"
+      ],
+      "pitfalls": [
+        "`NOT IN` 的子查询返回空集时结果全中，返回含 NULL 的集合时结果全灭，两个极端都不报错。",
+        "把 `NOT IN` 改写成 `<> ALL (...)` 以为能绕开 NULL，语义完全相同，一样归零。",
+        "用 `LEFT JOIN ... WHERE b.id IS NULL` 找「没有匹配」，却把 `b.id` 的可空性忘了，条件一改就变成找「匹配但字段为空」。"
+      ]
+    },
+    {
+      "title": "没有 ORDER BY 就没有「第几页」",
+      "body": "`LIMIT n OFFSET m` 只做两件事：跳过前 m 行、取 n 行。它**不定义**第一行是哪行，那是执行计划的事：没有 `ORDER BY` 时顺序由实现决定；`ORDER BY` 的键有并列时，并列内部的次序也没有承诺。\n\n最硬的证据是「加个索引就换了顺序」：建索引前第 1 页是 `1,2,3`，建索引后变成 `3,2,1`，第 2 页从 `4,5,6` 变成 `5,4,6`（代码块实跑）。后果不是顺序难看，而是**翻页重复或漏行**：插入一条新数据，原来的第 3 条被挤进第 2 页，用户两次看到同一条。修法是让排序键唯一确定顺序（并列时补主键）。\n\n深分页还有第二个代价：`OFFSET 90000` 要先把前 9 万行数出来再丢掉。另一次实跑（10 万行、排序列有索引，用 `set_progress_handler` 数 VM 步数）：`OFFSET 0` 70 步、`OFFSET 50000` 100070 步、`OFFSET 99990` 200050 步，而键集写法只要 60 步。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE feed (id INTEGER PRIMARY KEY, score INTEGER);\nINSERT INTO feed (id, score) VALUES (1,90),(2,90),(3,90),(4,80),(5,80),(6,70);\n\n-- 排序键有三个并列的 90：第 1 页拿到谁，由执行计划决定\nSELECT id FROM feed ORDER BY score DESC LIMIT 3;\n-- 实跑结果：1, 2, 3（计划：SCAN feed + USE TEMP B-TREE FOR ORDER BY）\n\nCREATE INDEX idx_feed_score ON feed(score);\n-- 同一句、同一批数据，只加了一个索引，第 1 页就换了人\nSELECT id FROM feed ORDER BY score DESC LIMIT 3;\n-- 实跑结果：3, 2, 1（计划：SCAN feed USING COVERING INDEX idx_feed_score）\nSELECT id FROM feed ORDER BY score DESC LIMIT 3 OFFSET 3;\n-- 实跑结果：5, 4, 6（第 2 页也跟着变）\n\n-- 排序键补上主键，顺序被唯一确定，翻页不再依赖计划\nSELECT id FROM feed ORDER BY score DESC, id LIMIT 3 OFFSET 3;\n-- 实跑结果：4, 5, 6\n\n-- 键集分页：从「上一页最后一条的键」往后取，不数前面那些行\nSELECT id FROM feed WHERE id > 3 ORDER BY id LIMIT 3;\n-- 实跑结果：4, 5, 6（计划：SEARCH feed USING INTEGER PRIMARY KEY (rowid>?)）",
+      "codeLang": "sql",
+      "tips": [
+        "任何给用户看的分页查询都必须带 `ORDER BY`，并且排序键里包含主键，让顺序唯一。",
+        "深分页改成键集法：`WHERE id > :last_id ORDER BY id LIMIT 20`，把上一页最后一条的键交给下一页。",
+        "用 `EXPLAIN QUERY PLAN` 确认分页查询是 `SEARCH`（定位）而不是 `SCAN`（全扫）加临时排序。"
+      ],
+      "pitfalls": [
+        "`LIMIT 10 OFFSET 100000` 在百万行表上从几十毫秒变成秒级，索引明明都在，因为它要数完前面 10 万行。",
+        "排序键有并列又没加主键定序，翻页时同一条出现两次、另一条永远看不到，压测偶发、复现困难。",
+        "把查询顺序当保证：没有 `ORDER BY` 时数据库可以按任意顺序返回，加个索引就可能换顺序。"
+      ]
+    },
+    {
+      "title": "列上套函数、隐式转换：结果对，索引废",
+      "body": "有两件事不改变结果只改变速度，所以测试全绿、线上才超时。\n\n**一是隐式类型转换。** 列是文本、字面量是数字时，各库转换方向不同：sqlite 把字面量转成文本，`code = 123` 实际比的是 `'123'`，`'0123'` 不命中（实跑 0 行）；MySQL 反过来把列转成数字，`'0123'` 会命中，代价是列被包在转换里、**索引失效**（MySQL 侧未经实跑）。同一句 SQL 在两种引擎上返回不同行集，这才是最难查的部分。\n\n**二是列上套函数。** `WHERE substr(day,1,7) = '2024-01'` 每行都要先算 `substr`，而索引里存的是 `day` 原值，定位不到起点，只能整条扫（`SCAN`）；改写成对列的区间 `day >= '2024-01-01' AND day < '2024-02-01'` 就能定位（`SEARCH`）。文本列按字典序比较同属一类坑：`'100' < '9'`。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE v (id INTEGER PRIMARY KEY, code TEXT);\nINSERT INTO v (code) VALUES ('100'), ('9'), ('50'), ('0123');\n\n-- 文本列按字典序比：'1' < '9'，所以 '100' 不满足 > '5'\nSELECT code FROM v WHERE code > '5' ORDER BY code;\n-- 实跑结果：50, 9（按数字比应该是 9, 50, 100）\n\n-- 想让比较按数字走就得转换，而转换一上列，索引就废了\nSELECT code FROM v WHERE code + 0 > 5 ORDER BY code + 0;\n-- 实跑结果：9, 50, 100, 0123\n\n-- 数字字面量配文本列：sqlite 把字面量转成 '123' 去比，'0123' 不命中\nSELECT count(*) FROM v WHERE code = 123;\n-- 实跑结果：0（MySQL 走反方向：'0123' 会命中且不走索引，MySQL 侧未经实跑）\n\nCREATE TABLE ev (id INTEGER PRIMARY KEY, day TEXT);\nINSERT INTO ev (day) VALUES ('2024-01-01'), ('2024-01-02'), ('2024-02-01');\nCREATE INDEX idx_ev_day ON ev(day);\n\nEXPLAIN QUERY PLAN SELECT id FROM ev WHERE day = '2024-01-01';\n-- 实跑结果：SEARCH ev USING COVERING INDEX idx_ev_day (day=?)\n\nEXPLAIN QUERY PLAN SELECT id FROM ev WHERE substr(day, 1, 7) = '2024-01';\n-- 实跑结果：SCAN ev（列上套了函数，只能整表扫）\n\nEXPLAIN QUERY PLAN SELECT id FROM ev WHERE day >= '2024-01-01' AND day < '2024-02-01';\n-- 实跑结果：SEARCH ev USING COVERING INDEX idx_ev_day (day>? AND day<?)",
+      "codeLang": "sql",
+      "tips": [
+        "等值比较让两边类型一致：文本列就跟文本字面量比（`code = '123'`），别让数据库替你决定转哪一边。",
+        "日期范围写成半开区间 `>= 起点 AND < 下一天`，不要对列套 `substr` / `date` / `strftime`。",
+        "`DATE_FORMAT(day,'%Y-%m')`、`ENGINE=InnoDB`、反引号是 MySQL 写法，该写法 MySQL 可用、sqlite 不支持（sqlite 的等价写法是 `strftime('%Y-%m', day)`），本机无 MySQL，未经实跑。"
+      ],
+      "pitfalls": [
+        "文本列上写 `WHERE amount > 9` 以为在比数字，实际按字典序比较，`'100'` 反而不满足条件（实跑只返回 50 和 9）。",
+        "为了支持模糊搜索在条件里对列套 `lower()` 或 `substr()`，索引失效，数据量一大查询就超时。",
+        "把 `code = 123` 当数字匹配，在 sqlite 与 MySQL 上返回不同行集，测试通过不代表线上正确。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误",
+      "body": "- **一、把 `count(col)` 当总条数。** 代码块里 5 行的表，`count(likes)` 只有 3——两行 `likes` 为 NULL 被跳过。用它算总页数会少算，最后一页永远翻不到。这个错反复发生：两种写法只差一个参数，没有 NULL 时结果完全一样，测试环境往往刚好没有 NULL。\n- **二、`NOT IN` 列表里混进 NULL。** `author NOT IN ('a')` 实跑 4 行，改成 `NOT IN ('a', NULL)` 立刻 0 行。列表常来自另一个查询或外部配置，没人检查空值，「排掉一个」变成「排掉全部」。\n- **三、分页没有唯一排序键。** 第 1 页是 `5, 1`，插入一条新数据后第 2 页从 `1` 开始，而 `1` 已在第 1 页出现过；上一节「加索引换了计划」是同一个病的另一种触发方式。\n\n三者的共同点：**SQL 不报错、结果也不像错**，只是行数或顺序和预期不一样，只能对着预期一条条核。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE post (id INTEGER PRIMARY KEY, author TEXT, likes INTEGER);\nINSERT INTO post (author, likes) VALUES\n  ('a',5), ('b',NULL), ('c',5), ('d',NULL), ('e',9);\n\n-- 错一：count(likes) 被当成总条数，两行 NULL 没算进来\nSELECT count(*) AS rows_total, count(likes) AS count_col FROM post;\n-- 实跑结果：rows_total = 5, count_col = 3\n\n-- 错二：名单里混进一个 NULL，NOT IN 从「排掉 a」变成「排掉全部」\nSELECT count(*) FROM post WHERE author NOT IN ('a');\n-- 实跑结果：4\nSELECT count(*) FROM post WHERE author NOT IN ('a', NULL);\n-- 实跑结果：0\n\n-- 错三：排序键有并列 + OFFSET 翻页，第 2 页把第 1 页的 id=1 又拿了一遍\nSELECT id FROM post ORDER BY likes DESC LIMIT 2 OFFSET 0;\n-- 实跑结果：5, 1\nINSERT INTO post (id, likes) VALUES (6, 100);\nSELECT id FROM post ORDER BY likes DESC LIMIT 2 OFFSET 2;\n-- 实跑结果：1, 3",
+      "codeLang": "sql",
+      "tips": [
+        "总条数统一写 `count(*)`；需要非空计数时另起一列 `count(col)`，不要混用同一个别名。",
+        "分页接口把排序键的值一起返回，前端下次带回来，服务端就能用键集法翻页而不必 OFFSET。",
+        "怀疑行数不对时，把 `count(*)`、`count(col)`、带 `WHERE` 的 `count(*)` 并排跑一遍，差在哪一步立刻可见。"
+      ],
+      "pitfalls": [
+        "用 `count(col)` 算总页数，NULL 行不计入，最后一页永远翻不到。",
+        "`NOT IN` 的列表来自另一张表的查询结果，混进 NULL 后过滤从「排掉几条」变成「排掉全部」。",
+        "排序键不唯一，压测偶发重复数据，被当成缓存或前端问题排查半天。"
+      ]
+    }
+  ]
+}

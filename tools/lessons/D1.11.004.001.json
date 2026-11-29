@@ -1,0 +1,102 @@
+{
+  "kp_id": "D1.11.004.001",
+  "sections": [
+    {
+      "title": "索引是一份排好序的副本，不是加速开关",
+      "body": "索引不是「加速开关」，它是按索引列排好序的**另一份副本**，表里的行一行都没挪。它换来的只有一件事：把「找到某个区间」从 `SCAN`（逐行看完全表）变成 `SEARCH`（在有序结构里跳到起点，再顺着读）。\n\n- 实跑：主键找一行是 `SEARCH orders USING INTEGER PRIMARY KEY (rowid=?)`；同样条件换成没索引的 `amount` 就是 `SCAN orders`，建上索引后才变成 `SEARCH ... USING INDEX idx_orders_amount (amount=?)`。下面的计划文本都是 sqlite 3.49.1 的 `EXPLAIN QUERY PLAN` 输出；MySQL 的 `EXPLAIN` 是另一套列（type / key / rows / Extra），本机无 MySQL，MySQL 侧未实跑。\n- 代价在写侧：每多一个索引，每插一行就多维护一棵有序结构。同一份 20 万行实测插入：0 个索引 0.24 秒、1 个 0.65 秒、4 个 1.78 秒，约 **7 倍**，还多占磁盘与内存页。\n\n所以「索引越多越好」恰好是反的：读快、写慢、空间贵。索引只该给**真会被 `WHERE` / `ORDER BY` 用到、且选择性够高**的列。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT, created TEXT, amount INTEGER);\nINSERT INTO orders (user_id, status, created, amount)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 20000)\nSELECT i % 500, CASE WHEN i % 10 = 0 THEN 'paid' ELSE 'new' END,\n       '2024-01-' || printf('%02d', (i % 28) + 1), i % 1000 FROM n;\n\n-- 走 rowid 主键：直接定位一行\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE id = 500;\n-- 实跑：SEARCH orders USING INTEGER PRIMARY KEY (rowid=?)\n\n-- 同一个等值条件，列上没有索引：整表扫\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE amount = 500;\n-- 实跑：SCAN orders\n\n-- 建上索引，同一句才变成定位\nCREATE INDEX idx_orders_amount ON orders(amount);\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE amount = 500;\n-- 实跑：SEARCH orders USING INDEX idx_orders_amount (amount=?)\n\n-- 说明：另一次实跑，同一份 20 万行，0 / 1 / 4 个索引的插入耗时 0.24 / 0.65 / 1.78 秒\n",
+      "codeLang": "sql",
+      "tips": [
+        "看到计划里的 `SEARCH ... USING INDEX` 才算真用上索引；`SCAN` 就是整表读。加索引前后各跑一次 `EXPLAIN QUERY PLAN` 再下结论。",
+        "建索引前先问一句：这张表的写入量有多大？写多读少的表，每加一个索引都在给每次写入加税。",
+        "验证手段固定下来：sqlite 用 `EXPLAIN QUERY PLAN`，MySQL 用 `EXPLAIN`（本机无 MySQL，MySQL 侧未实跑），别靠读 SQL 猜。"
+      ],
+      "pitfalls": [
+        "把「建了索引」当成「查询会走索引」，从不看执行计划，结果索引只增加了写入成本、读一点没快。",
+        "给表上每个看起来像外键的字段都建索引，批量导入从 0.24 秒变成 1.78 秒，还以为是磁盘慢。",
+        "交易库和报表库共用一套索引设计：前者常常要少索引，后者才需要多加。"
+      ]
+    },
+    {
+      "title": "复合索引只能从最左列走进去",
+      "body": "复合索引 `(user_id, created)` 先按 user_id 排、再按 created 排，只有从左往右的连续前缀才对应索引里的一段连续区间。\n\n- 两列都给等值：`WHERE user_id = 7 AND created = '2024-01-05'` → `(user_id=? AND created=?)`，两列都参与定位。\n- 只给最左列：`WHERE user_id = 7` → `(user_id=?)`，仍然走索引。\n- 跳过最左列只查第二列：`WHERE created = '2024-01-05'` → **`SCAN orders`**。要的区间是「所有 user_id 之下的这一天」，在索引里被切成几百段，扫它不比扫表便宜，优化器直接放弃。\n\n`WHERE` 里两列的书写顺序无所谓：把 `created` 写在前面，计划仍是 `(user_id=? AND created=?)`。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT, created TEXT, amount INTEGER);\nINSERT INTO orders (user_id, status, created, amount)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 20000)\nSELECT i % 500, CASE WHEN i % 10 = 0 THEN 'paid' ELSE 'new' END,\n       '2024-01-' || printf('%02d', (i % 28) + 1), i % 1000 FROM n;\nCREATE INDEX idx_orders_user_created ON orders(user_id, created);\n\n-- 两列都是等值：都参与定位\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE user_id = 7 AND created = '2024-01-05';\n-- 实跑：SEARCH orders USING INDEX idx_orders_user_created (user_id=? AND created=?)\n\n-- 调换书写顺序：计划一字不变\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE created = '2024-01-05' AND user_id = 7;\n-- 实跑：SEARCH orders USING INDEX idx_orders_user_created (user_id=? AND created=?)\n\n-- 只给最左列：仍然走索引\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE user_id = 7;\n-- 实跑：SEARCH orders USING INDEX idx_orders_user_created (user_id=?)\n\n-- 跳过最左列、只按第二列查：索引白建\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE created = '2024-01-05';\n-- 实跑：SCAN orders\n",
+      "codeLang": "sql",
+      "tips": [
+        "复合索引的列序按「等值列在前、范围列在后、排序列最后」排，别按业务字段的重要性排。",
+        "写下 `WHERE b = ?` 时先看手上唯一的索引是不是 `(a, b)`；是的话它帮不上，得改查询或改索引。",
+        "计划里括号内出现的列才是参与定位的列（`(user_id=? AND created=?)`），没出现的列只是事后过滤。"
+      ],
+      "pitfalls": [
+        "`(a, b)` 索引配 `WHERE b = ?` 的查询，索引白建还拖慢写入。",
+        "以为把 `b` 写在 `WHERE` 最前面就能用上 `(a, b)`，书写顺序与索引顺序无关。",
+        "为了「查得到」给 `(a, b)` 和 `(b, a)` 各建一个索引，写入翻倍；多数情况只需要一个加改写查询。"
+      ]
+    },
+    {
+      "title": "范围一到，后面的列就只剩过滤；覆盖索引省掉回表",
+      "body": "某列用上范围条件（`>`、`<`、`BETWEEN`、前缀 `LIKE`）之后，它**后面的列就不能再参与定位**，只能在读出来的行上过滤。实跑 `WHERE user_id = 7 AND created > '2024-01-05' AND status = 'paid'`，计划是 `(user_id=? AND created>?)`——`status` 不在括号里。\n\n- 等值列放前、范围列放后：换成 `(status, user_id, created)`，计划变成 `(status=? AND user_id=? AND created>?)`，三个条件全用上。\n- **覆盖索引**：要的列全在索引里时计划写 `USING COVERING INDEX`，不必回表；`SELECT user_id, created, amount` 只是 `USING INDEX`，多要一列就得按 rowid 回原表取（MySQL 的二级索引叶子存主键，还要再查一次聚簇索引，也就是回表；MySQL 行为、未实跑）。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT, created TEXT, amount INTEGER);\nINSERT INTO orders (user_id, status, created, amount)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 20000)\nSELECT i % 500, CASE WHEN i % 10 = 0 THEN 'paid' ELSE 'new' END,\n       '2024-01-' || printf('%02d', (i % 28) + 1), i % 1000 FROM n;\nCREATE INDEX idx_orders_user_created ON orders(user_id, created);\n\n-- 第二列用了范围：还没轮到 status，它只能在取出的行上过滤\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE user_id = 7 AND created > '2024-01-05' AND status = 'paid';\n-- 实跑：SEARCH orders USING INDEX idx_orders_user_created (user_id=? AND created>?)\n\n-- 覆盖索引：要的列全在索引里，计划写明 COVERING\nEXPLAIN QUERY PLAN SELECT user_id, created FROM orders WHERE user_id = 7;\n-- 实跑：SEARCH orders USING COVERING INDEX idx_orders_user_created (user_id=?)\nEXPLAIN QUERY PLAN SELECT count(*) FROM orders WHERE user_id = 7;\n-- 实跑：SEARCH orders USING COVERING INDEX idx_orders_user_created (user_id=?)\n\n-- 多要一个不在索引里的列：只剩 USING INDEX，得按 rowid 回表\nEXPLAIN QUERY PLAN SELECT user_id, created, amount FROM orders WHERE user_id = 7;\n-- 实跑：SEARCH orders USING INDEX idx_orders_user_created (user_id=?)\n\n-- 等值列在前、范围列在后：三个条件全用上\nCREATE INDEX idx_orders_status_user_created ON orders(status, user_id, created);\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE status = 'paid' AND user_id = 7 AND created > '2024-01-05';\n-- 实跑：SEARCH orders USING INDEX idx_orders_status_user_created (status=? AND user_id=? AND created>?)\n",
+      "codeLang": "sql",
+      "tips": [
+        "范围条件之后的列如果还要筛，最好的办法是把它挪到索引最前面，或者另建一个以它开头的索引。",
+        "只查真正要用的列，让计划出现 `USING COVERING INDEX`；`SELECT *` 会把覆盖索引打回回表。",
+        "索引列顺序与 `ORDER BY` 一致时，范围扫描还能顺带省掉临时排序。"
+      ],
+      "pitfalls": [
+        "索引写成 `(created, status)` 却在 `created` 上用范围，`status` 那一段条件形同虚设。",
+        "`SELECT *` 让本该覆盖的查询退回回表，几万次随机读。",
+        "以为「索引里有这一列」就等于「能用这一列定位」，范围之后它只剩过滤的份。"
+      ]
+    },
+    {
+      "title": "索引失效的四种形态：有序结构被破坏",
+      "body": "四种失效**都不是优化器不够聪明**，而是索引赖以工作的有序结构被破坏了：\n\n- **列上套函数**：`date(created) = '2024-01-05'`、`substr(created, 1, 7) = '2024-01'` 实跑都是 `SCAN`——索引里存的是原值，没有「套完函数之后的值」的序，改成对列的半开区间就能定位。\n- **前导通配**：`LIKE '%01-05'` 起点无法确定 → `SCAN`。实跑还发现 `LIKE '2024-01-0%'` 在 sqlite 上**默认也是 `SCAN`**：默认 LIKE 不区分大小写、与索引的 BINARY 序不一致，`PRAGMA case_sensitive_like = ON` 后才变成 `(created>? AND created<?)`（MySQL 前缀 LIKE 可用索引，未实跑）。\n- **隐式类型转换**：字符串列与数字常量比较时 MySQL 把列转成数字、索引作废（MySQL 行为、未实跑）；sqlite 的同类证据是 `CAST(amount AS TEXT)` 或 `amount + 0`，实跑都是 `SCAN`。\n- **`OR` 连了没索引的列**：`created = '2024-01-05' OR status = 'paid'` → `SCAN`；两边都有索引才拆成 `MULTI-INDEX OR`。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE events (id INTEGER PRIMARY KEY, created TEXT, status TEXT, amount INTEGER);\nINSERT INTO events (created, status, amount)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 20000)\nSELECT '2024-01-' || printf('%02d', (i % 28) + 1),\n       CASE WHEN i % 10 = 0 THEN 'paid' ELSE 'new' END, i % 1000 FROM n;\nCREATE INDEX idx_events_created ON events(created);\nCREATE INDEX idx_events_amount ON events(amount);\n\n-- 列上套 date()：索引里没有函数值的序\nEXPLAIN QUERY PLAN SELECT * FROM events WHERE date(created) = '2024-01-05';\n-- 实跑：SCAN events\nEXPLAIN QUERY PLAN SELECT * FROM events WHERE substr(created, 1, 7) = '2024-01';\n-- 实跑：SCAN events\n-- 改写成对列的区间，立刻定位\nEXPLAIN QUERY PLAN SELECT * FROM events WHERE created >= '2024-01-01' AND created < '2024-02-01';\n-- 实跑：SEARCH events USING INDEX idx_events_created (created>? AND created<?)\n\n-- 前导通配：起点无法确定\nEXPLAIN QUERY PLAN SELECT * FROM events WHERE created LIKE '%01-05';\n-- 实跑：SCAN events\n-- 后缀通配：默认 LIKE 不区分大小写，与索引的 BINARY 序不一致，仍是扫表\nEXPLAIN QUERY PLAN SELECT * FROM events WHERE created LIKE '2024-01-0%';\n-- 实跑：SCAN events\nPRAGMA case_sensitive_like = ON;\nEXPLAIN QUERY PLAN SELECT * FROM events WHERE created LIKE '2024-01-0%';\n-- 实跑：SEARCH events USING INDEX idx_events_created (created>? AND created<?)\n\n-- 列上的运算与类型转换：和隐式类型转换是同一类失效\nEXPLAIN QUERY PLAN SELECT * FROM events WHERE CAST(amount AS TEXT) = '7';\n-- 实跑：SCAN events\nEXPLAIN QUERY PLAN SELECT * FROM events WHERE amount + 0 = 7;\n-- 实跑：SCAN events\n\n-- OR 连了没有索引的 status：整句退化为扫表\nEXPLAIN QUERY PLAN SELECT * FROM events WHERE created = '2024-01-05' OR status = 'paid';\n-- 实跑：SCAN events\n-- 两边都有索引时才会拆开各查一半再合并\nEXPLAIN QUERY PLAN SELECT * FROM events WHERE created = '2024-01-05' OR amount = 7;\n-- 实跑：MULTI-INDEX OR || INDEX 1 || SEARCH events USING INDEX idx_events_created (created=?) || INDEX 2 || SEARCH events USING INDEX idx_events_amount (amount=?)\n",
+      "codeLang": "sql",
+      "tips": [
+        "把条件改写成「对列的裸比较」：日期用半开区间，大小写和格式在写入时就统一，别在查询里套函数。",
+        "`%关键词%` 这种搜索 B-tree 本身帮不上，该换全文索引（sqlite 的 FTS5 / MySQL 的 FULLTEXT，本机未实跑），而不是硬套普通索引。",
+        "`OR` 要拆成 `UNION ALL` 之前先确认每个分支各自都能走索引，否则拆完还是扫表。"
+      ],
+      "pitfalls": [
+        "`WHERE date(created) = ?`、`WHERE lower(email) = ?` 写成习惯，索引全部作废。",
+        "字符串列和数字常量比较（`code = 123`）在 MySQL 上直接把索引废掉，还可能多匹配（MySQL 未实跑）。",
+        "`LIKE` 加前后双通配（`%x%`）当模糊搜索用，数据量一上来就超时。"
+      ]
+    },
+    {
+      "title": "选择性决定收益，统计信息决定优化器信不信你",
+      "body": "同一个索引，值散不散，收益差两个数量级。20 万行实测：`email` 接近唯一，等值查询 13ms → **0.1ms**；`gender` 只有两个值，`count(*)` 从 13ms 降到 2ms，但 `SELECT * FROM users WHERE gender = 'M'` 反而 85ms → **93ms**——索引把一半的行逐个指回原表，比顺序扫一遍还贵。\n\n优化器靠统计信息估这件事：sqlite 的 `ANALYZE` 把分布写进 `sqlite_stat1`，实跑读到 `200000 1`（每键 1 行）与 `200000 100000`（每键 10 万行）：\n\n- 一列全表同值时，`ANALYZE` 前计划是 `SEARCH ... USING COVERING INDEX`，之后直接变 `SCAN`——优化器看懂了这索引白建。\n- 两表 JOIN 的驱动顺序在 `ANALYZE` 后**翻了**：`ta` 每键 200 行、`tb` 每键 1 行，于是从 `tb` 出发。\n\n统计过期就会选错计划：MySQL 对应 `ANALYZE TABLE` 与基数估算（MySQL 行为、未实跑）。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE users (id INTEGER PRIMARY KEY, gender TEXT, email TEXT);\nINSERT INTO users (gender, email)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 200000)\nSELECT CASE WHEN i % 2 = 0 THEN 'M' ELSE 'F' END, 'u' || i || '@x.com' FROM n;\nCREATE INDEX idx_gender ON users(gender);\nCREATE INDEX idx_email ON users(email);\nANALYZE;\n\n-- 统计信息存在这里：第一列是索引总行数，后面是平均每个键多少行\nSELECT tbl, idx, stat FROM sqlite_stat1 WHERE tbl = 'users' ORDER BY idx;\n-- 实跑：users | idx_email | 200000 1 || users | idx_gender | 200000 100000\n\n-- 值散的一列：等值查询只捞一行\nEXPLAIN QUERY PLAN SELECT * FROM users WHERE email = 'u777@x.com';\n-- 实跑：SEARCH users USING INDEX idx_email (email=?)\n\n-- 值不散的一列：索引照样被用上，一捞就是 10 万行\nEXPLAIN QUERY PLAN SELECT * FROM users WHERE gender = 'M';\n-- 实跑：SEARCH users USING INDEX idx_gender (gender=?)\n-- 说明：20 万行实测，email 等值 13ms → 0.1ms；gender 取行 85ms → 93ms（更慢），count(*) 13ms → 2ms\n\n-- 全表同值的列：ANALYZE 前优化器以为索引有用，ANALYZE 后直接放弃\nCREATE TABLE s (id INTEGER PRIMARY KEY, flag TEXT);\nINSERT INTO s (flag) SELECT 'Y' FROM users;\nCREATE INDEX idx_s_flag ON s(flag);\nEXPLAIN QUERY PLAN SELECT count(*) FROM s WHERE flag = 'Y';\n-- 实跑：SEARCH s USING COVERING INDEX idx_s_flag (flag=?)\nANALYZE;\nSELECT idx, stat FROM sqlite_stat1 WHERE tbl = 's';\n-- 实跑：idx_s_flag | 200000 200000\nEXPLAIN QUERY PLAN SELECT count(*) FROM s WHERE flag = 'Y';\n-- 实跑：SCAN s\n\n-- 统计信息还会改 JOIN 的驱动顺序\nCREATE TABLE ta (id INTEGER PRIMARY KEY, g TEXT);\nCREATE TABLE tb (id INTEGER PRIMARY KEY, g TEXT);\nINSERT INTO ta (g) SELECT CASE WHEN id <= 1000 THEN 'k' || id ELSE 'X' END FROM users;\nINSERT INTO tb (g) VALUES ('k1'), ('k2'), ('k3');\nCREATE INDEX idx_ta_g ON ta(g);\nCREATE INDEX idx_tb_g ON tb(g);\nEXPLAIN QUERY PLAN SELECT count(*) FROM ta JOIN tb ON ta.g = tb.g WHERE tb.g = 'k1';\n-- 实跑：SEARCH ta USING COVERING INDEX idx_ta_g (g=?) || SEARCH tb USING COVERING INDEX idx_tb_g (g=?)\nANALYZE;\nEXPLAIN QUERY PLAN SELECT count(*) FROM ta JOIN tb ON ta.g = tb.g WHERE tb.g = 'k1';\n-- 实跑：SEARCH tb USING COVERING INDEX idx_tb_g (g=?) || SEARCH ta USING COVERING INDEX idx_ta_g (g=?)\n",
+      "codeLang": "sql",
+      "tips": [
+        "判断一列值不值得建索引，先看 `count(distinct col) / count(*)` 有多接近 1；性别、状态、布尔位这类低选择性列不要单独建。",
+        "大批量导入或删除之后跑一次 `ANALYZE`（MySQL 是 `ANALYZE TABLE`，未实跑），再回头看执行计划。",
+        "低选择性列确实要筛时，把它放在复合索引的第二位，让高选择性列先缩小范围。",
+        "MySQL 里可以用 `FORCE INDEX` 强推索引（MySQL 专有、未实跑），sqlite 的对应写法是 `INDEXED BY`；但在低选择性列上强推只会让取行更慢。"
+      ],
+      "pitfalls": [
+        "给 `status`、`is_deleted` 单独建索引，`count` 快了一点点，取行反而更慢。",
+        "统计信息停留在导入之前，优化器按老分布选计划，慢查询只在数据涨上来后出现。",
+        "把 `sqlite_stat1` / `information_schema.statistics` 里的基数当摆设，从不核对。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误",
+      "body": "**一、`WHERE date(created) = '2024-01-01'`。** 实跑计划 `SCAN logs`；换成 `created >= '2024-01-01' AND created < '2024-01-02'` 立刻是 `(created>? AND created<?)`。容易犯是因为 `date()` 让 SQL 读起来更像「按天查」，而 `created` 本是 TEXT，直接比字符串就够。\n\n**二、给 `(user_id, created)` 建了索引，却按 `created` 查。** 实跑 `SCAN orders`，补上 `user_id` 才是 `(user_id=? AND created=?)`。索引名里就写着 created，评审一看就放行，最左前缀却根本没满足。\n\n**三、给 `gender` 这种只有两个值的列单独建索引。** `count(*)` 快了（13 → 2ms），取行更慢（85 → 93ms），写还多维护一棵树。容易犯是因为「字段出现在 WHERE 里就建索引」是口口相传的经验，选择性那一维从没人量过。\n\n三个错误的共同点：**不报错、结果也对，只是慢**。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE logs (id INTEGER PRIMARY KEY, created TEXT);\nINSERT INTO logs (created)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 20000)\nSELECT '2024-01-' || printf('%02d', (i % 28) + 1) FROM n;\nCREATE INDEX idx_logs_created ON logs(created);\n\n-- 错一：date() 套在列上，索引废掉\nEXPLAIN QUERY PLAN SELECT * FROM logs WHERE date(created) = '2024-01-05';\n-- 实跑：SCAN logs\n-- 改成对列的半开区间\nEXPLAIN QUERY PLAN SELECT * FROM logs WHERE created >= '2024-01-05' AND created < '2024-01-06';\n-- 实跑：SEARCH logs USING COVERING INDEX idx_logs_created (created>? AND created<?)\n\n-- 错二：只建了 (user_id, created)，却按 created 查\nCREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, created TEXT);\nINSERT INTO orders (user_id, created) SELECT id % 500, created FROM logs;\nCREATE INDEX idx_orders_user_created ON orders(user_id, created);\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE created = '2024-01-05';\n-- 实跑：SCAN orders\n-- 补上最左列就恢复\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE user_id = 7 AND created = '2024-01-05';\n-- 实跑：SEARCH orders USING COVERING INDEX idx_orders_user_created (user_id=? AND created=?)\n\n-- 错三：给只有两个值的列单独建索引\nCREATE TABLE people (id INTEGER PRIMARY KEY, gender TEXT, email TEXT);\nINSERT INTO people (gender, email)\nSELECT CASE WHEN id % 2 = 0 THEN 'M' ELSE 'F' END, 'p' || id || '@x.com' FROM logs;\nCREATE INDEX idx_people_gender ON people(gender);\nEXPLAIN QUERY PLAN SELECT * FROM people WHERE gender = 'M';\n-- 实跑：SEARCH people USING INDEX idx_people_gender (gender=?)\n-- 说明：索引确实被用上了（不是 SCAN），但同一构造放大到 20 万行后取行反而更慢，见上一节的 85 → 93ms\n",
+      "codeLang": "sql",
+      "tips": [
+        "写日期条件先想「能不能用区间表示」，能就别在列上套函数。",
+        "把索引列顺序与查询里真实出现的条件列对一遍，重点检查最左列有没有被跳过。",
+        "评审索引改动只看两件事：计划有没有从 `SCAN` 变 `SEARCH`，写入耗时有没有明显上升。"
+      ],
+      "pitfalls": [
+        "`WHERE date(created) = '2024-01-01'` 用不上索引（实跑 `SCAN logs`）。",
+        "`(user_id, created)` 索引配 `WHERE created = ?`（实跑 `SCAN orders`）。",
+        "给只有两个值的列建索引，读略快写更慢，还被当成优化成果写进周报。"
+      ]
+    }
+  ]
+}

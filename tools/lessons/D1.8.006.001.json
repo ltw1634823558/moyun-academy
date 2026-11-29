@@ -1,0 +1,85 @@
+{
+  "kp_id": "D1.8.006.001",
+  "sections": [
+    {
+      "title": "WaitGroup：Add 写在 go 语句之前，而不是 goroutine 里",
+      "body": "`sync.WaitGroup` 是计数器：`Add(n)` 加 n，收尾的 goroutine 用 `Done()` 减 1，`Wait()` 在归零时返回。只有一个坑，踩上去却几乎必然出错：**`Add` 必须写在 `go` 语句之前**，不能写进 goroutine 内部。\n\n根源在 `Wait` 的判定：**计数器为 0 时它立刻返回**，不会等一等看有没有人马上要 Add。`go func() { wg.Add(1); defer wg.Done(); work() }()` 之后紧跟 `wg.Wait()`，主 goroutine 走到 `Wait` 时新 goroutine 往往还没被调度，计数器仍是 0，`Wait` 直接放行，`work()` 被掐断在中间——**进程退出时未完成的 goroutine 直接被终止**，没日志、没报错。它难查还因为低负载时会碰巧跑对：`go` 只是排队，何时执行与主 goroutine 后续指令无关。\n\n正确形态：`go` 之前写 `Add(1)`，或循环外一次 `Add(n)`。`Wait` 与最后一次 `Done` 之间的 happens-before 是 `sync` 包给的保证，前提是 `Add` 先于 `Wait`；顺序反了，这份保证连同数据可见性一起失效。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n    \"fmt\"\n    \"sync\"\n    \"time\"\n)\n\nfunc work() int {\n    time.Sleep(20 * time.Millisecond)\n    return 7 * 7\n}\n\nfunc main() {\n    // 错误写法：Add 在 goroutine 内部，Wait 时计数器还是 0\n    var bad sync.WaitGroup\n    var badOut int\n    go func() {\n        bad.Add(1)\n        defer bad.Done()\n        badOut = work()\n    }()\n    bad.Wait()\n    fmt.Println(\"错误写法 Wait 之后读到 =\", badOut)\n\n    // 正确写法：Add 先于 go，计数器在子 goroutine 启动前就是 1\n    var good sync.WaitGroup\n    var goodOut int\n    good.Add(1)\n    go func() {\n        defer good.Done()\n        goodOut = work()\n    }()\n    good.Wait()\n    fmt.Println(\"正确写法 Wait 之后读到 =\", goodOut)\n}\n\n// 预期输出（依据 sync 包文档：Add/Wait 在计数器为 0 时语义确定）\n//   错误写法 Wait 之后读到 = 0\n//   正确写法 Wait 之后读到 = 49\n// 第一行是概率性的：子 goroutine 若抢先跑完也可能读到 49，两种结果都算\n// 正确；这种不确定本身就是数据竞争的表现，加 -race 会把 bad.Add 与\n// badOut 两处冲突都报出来",
+      "codeLang": "go",
+      "tips": [
+        "固定形态：`wg.Add(1)` 独占一行，下一行才是 `go func() { defer wg.Done(); ... }`。",
+        "循环起 n 个 goroutine 时，在循环外 `wg.Add(n)` 一次，比在循环里逐个 Add 更不容易写错。",
+        "`Done()` 放在 goroutine 里 `defer` 的第一行，任何提前 return 或 panic 都还能把计数器减回去。"
+      ],
+      "pitfalls": [
+        "把 `Add(1)` 写进 goroutine 内部：`Wait` 在计数器为 0 时立即返回，主逻辑先跑完甚至进程先退出，活儿做到一半被掐断，全程无报错。",
+        "以为 `Wait()` 会「等一下」：计数器是 0 就是 0，它没有超时、没有延迟，也不看还有没有 goroutine 正要启动。",
+        "`Done()` 多调一次把计数器减成负数：运行时报 `sync: negative WaitGroup counter` panic，堆栈指向第二处 Done 而不是真正多调的那一处。"
+      ]
+    },
+    {
+      "title": "Mutex 不可重入：第二次 Lock 是永久阻塞，不是 panic",
+      "body": "`sync.Mutex` **没有重入概念**：只记「已锁/未锁」和等待队列，不记谁持有它（无从判断是不是同一个 goroutine 又进来）。所以同一 goroutine 连续两次 `Lock()`，第二次老实排队等一个永远不会到来的 `Unlock`——**永久阻塞，不 panic、不报错**。\n\n全部 goroutine 都卡住时，运行时打印 `fatal error: all goroutines are asleep - deadlock!` 退出，还算好查；只要还有别的 goroutine 在干活（HTTP server、定时任务），检测就永不触发，故障只剩「某个请求不返回」。这就是它比 panic 难定位的原因：现场在一条静默的等待队列上。\n\n真实触发几乎都是「带锁的方法互相调用」：`Deposit` 持锁后调 `add()`，而 `add()` 自己也 `Lock`，两层单看都正确，合起来就成了重入。解决办法是把「必须持锁才能调用」的逻辑抽成不加锁的小写内部方法，导出方法加锁后调它。同源问题：`Lock` 后 `panic` 又没 `defer Unlock`，锁被永久持有，后续调用者全卡死。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n    \"fmt\"\n    \"sync\"\n    \"time\"\n)\n\ntype Counter struct {\n    mu sync.Mutex\n    n  int\n}\n\nfunc (c *Counter) Inc() {\n    c.mu.Lock()\n    defer c.mu.Unlock()\n    c.n++\n}\n\n// 带锁的方法调用另一个带锁的方法：第二次 Lock 永久阻塞\nfunc (c *Counter) IncTwice() {\n    c.mu.Lock()\n    defer c.mu.Unlock()\n    c.n++\n    c.Inc()\n}\n\nfunc main() {\n    c := &Counter{}\n    done := make(chan struct{})\n    go func() {\n        c.IncTwice()\n        close(done)\n    }()\n\n    select {\n    case <-done:\n        fmt.Println(\"正常返回\")\n    case <-time.After(200 * time.Millisecond):\n        fmt.Println(\"200ms 内没有返回：第二次 Lock 永久阻塞\")\n    }\n\n    // 单层调用没有问题\n    c2 := &Counter{}\n    c2.Inc()\n    c2.Inc()\n    c2.mu.Lock()\n    fmt.Println(\"c2 计数 =\", c2.n)\n    c2.mu.Unlock()\n}\n\n// 预期输出（依据 sync 包文档：Mutex 不可重入，再次 Lock 会阻塞）\n//   200ms 内没有返回：第二次 Lock 永久阻塞\n//   c2 计数 = 2\n// 注：卡住的那个 goroutine 一直持有 c.mu，直到进程退出",
+      "codeLang": "go",
+      "tips": [
+        "`Lock()` 的下一行立刻 `defer mu.Unlock()`，panic 与提前 return 都不会漏放锁。",
+        "把临界区逻辑拆成不加锁的小写方法（如 `add`），导出的方法加锁后调它，层次单向就不会重入。",
+        "要给第三方类型加锁，用组合包一层（`mu sync.Mutex` 作第一个字段），别让若干方法各自去借同一把锁。"
+      ],
+      "pitfalls": [
+        "`Deposit` 持锁后调用同样加锁的 `Inc`：同一个 goroutine 第二次 Lock 永久阻塞；有别的 goroutine 在跑时连死锁检测都不触发。",
+        "以为重入会 panic 好排查：`sync.Mutex` 是静默挂起，现场只剩「这个请求没返回」一条线索。",
+        "`Lock` 写在 `if` 分支里、`Unlock` 写在分支外：某条路径漏放锁，之后所有调用者一起被拖住。"
+      ]
+    },
+    {
+      "title": "拷贝带锁的结构体：锁一分为二，go vet 的 copylocks 会报",
+      "body": "`sync.Mutex` 是**结构体里的一个字段**，所以拷贝结构体就等于拷贝锁的状态。锁保护的是**这把锁对应的那段临界区**，副本各持一把独立的锁，两个 goroutine 各自 `Lock` 各自的锁，都能进临界区——互斥彻底失效，**而且没有任何运行时报错**。\n\n三处最常见的拷贝：函数**按值**传参（`func bump(c Config)`）、把元素 **append** 进 `[]Config`、**range** 取元素（Go 1.22 起每轮是新变量，但仍然是一次拷贝）。共同点是它们都像「只是传个数据」。\n\n`go vet` 的 `copylocks` 就是抓这个，报错形如 `bump passes lock by value: main.Config contains sync.Mutex`，价值在于**编译期**挡住；代价是它只看静态形态，接口装箱、反射、自己写的复制函数都看不穿。所以约定要更狠：**带锁的结构体只以 `*T` 出现**。反向还有一个坑——用 `*c = Config{}` 重置对象，正持锁时会把锁状态一起抹掉，等待者永远醒不过来。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n    \"fmt\"\n    \"sync\"\n)\n\ntype Config struct {\n    mu   sync.Mutex\n    hits int\n}\n\nfunc (c *Config) Hit() {\n    c.mu.Lock()\n    defer c.mu.Unlock()\n    c.hits++\n}\n\nfunc (c *Config) Hits() int {\n    c.mu.Lock()\n    defer c.mu.Unlock()\n    return c.hits\n}\n\n// 按值接收者：c 是副本，副本里带着一把全新的锁\nfunc bumpByValue(c Config) {\n    c.Hit()\n    c.Hit()\n}\n\nfunc main() {\n    var c Config\n    c.Hit()\n    bumpByValue(c)\n    fmt.Println(\"按值传参后原对象 hits =\", c.Hits())\n\n    // 切片字面量与 append 同样会把锁复制一份\n    copies := []Config{c, c}\n    var wg sync.WaitGroup\n    for i := range copies {\n        wg.Add(1)\n        go func(p *Config) {\n            defer wg.Done()\n            for k := 0; k < 1000; k++ {\n                p.Hit()\n            }\n        }(&copies[i])\n    }\n    wg.Wait()\n    fmt.Println(\"两个副本各自计数 =\", copies[0].Hits(), copies[1].Hits())\n    fmt.Println(\"原对象依然是 =\", c.Hits())\n}\n\n// 预期输出（依据 Go 语言规范：结构体赋值是逐字段复制）\n//   按值传参后原对象 hits = 1\n//   两个副本各自计数 = 1001 1001\n//   原对象依然是 = 1\n// 注：go vet 的 copylocks 会对这里的参数与字面量各报一行；\n// 编译与运行都没有任何提示，计数悄悄分叉才是危险之处",
+      "codeLang": "go",
+      "tips": [
+        "带 `sync.Mutex` 的结构体只以 `*T` 出现：构造函数返回指针，方法全用指针接收者。",
+        "`go vet ./...` 进 CI：`copylocks` 报的每一处都是真实的互斥失效，不是代码风格问题。",
+        "确实需要复制时手写 `Clone()`，只拷业务字段，新对象自带一把零值锁。"
+      ],
+      "pitfalls": [
+        "按值传参、`append` 进切片、`range` 取元素：副本各带一把新锁，两个 goroutine 同时改副本互不阻塞，计数悄悄分叉且不报错。",
+        "用 `*c = Config{}` 重置对象：正持锁时把锁状态一并清零，其它等待者再也等不到 Unlock。",
+        "以为 `go vet` 什么都能抓：接口装箱、反射构造的拷贝它看不见，得靠「只用指针」的约定兜底。"
+      ]
+    },
+    {
+      "title": "数据竞争是未定义行为，不是「偶尔算错一次」",
+      "body": "`i++` 在机器层是**读、加一、写回**三步。两个 goroutine 交错成「A 读 0、B 读 0、A 写 1、B 写 1」，两次自增只剩一次，这就是丢更新。若只是「偶尔少加几次」还能靠重试糊过去；真正的麻烦是 Go 内存模型把 data race 定为**未定义行为**——行为不受任何约束，不是「得到某个具体但错误的数」。\n\n未定义意味着编译器可以重排、可以把变量提到寄存器里跨循环复用、可以因内联删掉它认为多余的读。于是同一份代码可能表现为计数偏少、恰好正确、循环里读到的值永远不变，或者换个 Go 版本就变。**你不能靠观察结果推断它是否正确**，「本机跑了一下没问题」因此毫无说服力。\n\n正确做法只有两条：用 `Mutex` 把所有读写**都**包进同一把锁的临界区（漏一处读等于没加锁）；或者把所有权交给 channel，让同一时刻只有一个 goroutine 能碰到这份数据——「不要用共享内存来通信，要用通信来共享内存」说的就是这个取舍。\n\n`go test -race` 值得常开，但边界要认清：它只发现**本次执行真正走到**的冲突，没触发的分支、没跑到的时序一律沉默，还有约十倍开销，线上通常不开。`-race` 干净只说明「没抓到」。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n    \"fmt\"\n    \"sync\"\n)\n\nfunc main() {\n    const n = 100000\n    const goroutines = 4\n\n    // 无同步：i++ 是读-改-写三步，交错即丢更新，且属于未定义行为\n    var raw int\n    var wg sync.WaitGroup\n    for g := 0; g < goroutines; g++ {\n        wg.Add(1)\n        go func() {\n            defer wg.Done()\n            for k := 0; k < n; k++ {\n                raw++\n            }\n        }()\n    }\n    wg.Wait()\n    fmt.Println(\"无锁计数 =\", raw, \"期望 =\", goroutines*n)\n\n    // 加锁：所有读写都进同一把锁，结果确定\n    var mu sync.Mutex\n    var safe int\n    for g := 0; g < goroutines; g++ {\n        wg.Add(1)\n        go func() {\n            defer wg.Done()\n            for k := 0; k < n; k++ {\n                mu.Lock()\n                safe++\n                mu.Unlock()\n            }\n        }()\n    }\n    wg.Wait()\n    fmt.Println(\"加锁计数 =\", safe, \"期望 =\", goroutines*n)\n}\n\n// 预期输出（依据 Go Memory Model：data race 的程序行为未定义）\n//   无锁计数 = 137842 期望 = 400000   （数值每次不同，通常小于 400000）\n//   加锁计数 = 400000 期望 = 400000\n// 注：第一行是未定义行为，不要引用它的确切数值；go run -race 会打印\n// DATA RACE 并指出 raw++ 这一行",
+      "codeLang": "go",
+      "tips": [
+        "「加了锁但有一处读没加」等于没加锁：读和写都要进同一把锁的临界区。",
+        "`go test -race ./...` 放进 CI；它干净只代表这次跑到的路径没有冲突。",
+        "改用 channel 传递所有权后，发送方交出去就不要再碰那个值，交接完别回头。"
+      ],
+      "pitfalls": [
+        "多个 goroutine 对同一个 `int` 做 `i++`，以为只是「偶尔丢几个」：这是未定义行为，结果可能偏小、可能恰好正确、换个版本就变。",
+        "用 `time.Sleep` 或「先跑起来看看」验证并发正确性：竞态窗口随时序变化，睡多久都不能证明没有竞争。",
+        "只给写加锁、读裸奔：读写之间仍构成 data race，读到的是哪一次写入无法预期，`-race` 往往在很远的位置报出来。"
+      ]
+    },
+    {
+      "title": "Once、RWMutex、Pool：三个各有前提的工具",
+      "body": "**`sync.Once`** 保证 `Do(f)` 里的 `f` 在一个进程内**恰好执行一次**，且文档明确：`Do` 返回时 `f` 一定已完成，`f` 的写入 happens-before 之后任何一次 `Do` 的返回。这正是懒加载单例要的语义——不必在 `init` 里提前付成本，也不必手写双重检查加锁（那份额外的锁本身就是错误来源）。反直觉之处：**`f` 里 panic 时 `Once` 仍认为它已执行完毕**，后续调用不会再试，错误被固化成半初始化的对象。\n\n**`sync.RWMutex`** 允许多读者并存，但别默认比 `Mutex` 快：每次 `RLock` 都要原子记账，**写多、临界区极短**时反而更慢；写者还得等已进入的读者全部退出，读临界区一长写者就被长时间推后（饥饿），递归 `RLock`（持读锁时再取读锁）更是文档明令禁止的死法。判据是「读远多于写、且读的临界区有实际耗时」。\n\n**`sync.Pool`** 只是临时对象的缓存：GC 时可能被清空，`Get` 允许返回 `nil`（所以要配 `New`）。它不是连接池，也不能当有状态容器，适合 `fmt` 缓冲这类「丢了能重建」的对象，省的是分配，不是存状态。",
+      "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n    \"fmt\"\n    \"sync\"\n)\n\ntype Store struct {\n    once sync.Once\n    data map[string]int\n}\n\nfunc (s *Store) Load() map[string]int {\n    s.once.Do(func() {\n        fmt.Println(\"初始化分支只执行一次\")\n        s.data = map[string]int{\"a\": 1, \"b\": 2}\n    })\n    return s.data\n}\n\nfunc main() {\n    var s Store\n    var wg sync.WaitGroup\n    for i := 0; i < 3; i++ {\n        wg.Add(1)\n        go func() {\n            defer wg.Done()\n            fmt.Println(\"读到 a =\", s.Load()[\"a\"])\n        }()\n    }\n    wg.Wait()\n\n    // Pool 只是缓存：给了 New，Get 才保证拿到可用对象\n    pool := sync.Pool{New: func() any { return make([]byte, 0, 1024) }}\n    buf := pool.Get().([]byte)\n    fmt.Println(\"Get 到的切片容量 =\", cap(buf))\n    pool.Put(buf)\n\n    // RWMutex 正常加解锁；持 RLock 时再 RLock 是文档禁止的递归读锁\n    var rw sync.RWMutex\n    rw.RLock()\n    fmt.Println(\"读锁区内只读，不写共享数据\")\n    rw.RUnlock()\n\n    // Once 里的函数 panic 后，Do 仍把状态标记为已完成\n    var bad sync.Once\n    func() {\n        defer func() { recover() }()\n        bad.Do(func() { panic(\"初始化失败\") })\n    }()\n    ran := false\n    bad.Do(func() { ran = true })\n    fmt.Println(\"panic 之后第二次 Do 执行了吗 =\", ran)\n}\n\n// 预期输出（依据 sync 包文档：Once 的状态迁移与 Pool 的 New 语义）\n//   初始化分支只执行一次\n//   读到 a = 1\n//   读到 a = 1\n//   读到 a = 1\n//   Get 到的切片容量 = 1024\n//   读锁区内只读，不写共享数据\n//   panic 之后第二次 Do 执行了吗 = false\n// 注：三个 goroutine 那三行的先后顺序不确定，但初始化那行只出现一次",
+      "codeLang": "go",
+      "tips": [
+        "懒加载用 `sync.Once`，不要再手写双重检查加锁，Once 自带 happens-before。",
+        "`Do` 里的初始化尽量别 panic：一旦 panic，Once 也不会再给第二次机会，要把失败转成可判断的返回值自己兜住。",
+        "`RWMutex` 只在读远多于写、且读的临界区有实际耗时时才换；写多时普通 `Mutex` 更快。"
+      ],
+      "pitfalls": [
+        "在 `Do` 里 panic：后续调用直接返回，拿到的是半初始化的对象，而且永远没有第二次初始化。",
+        "以为 `RWMutex` 一定更快：写多时原子记账与写者排队让整体更慢，递归 `RLock` 更是直接卡死。",
+        "把 `Pool` 当缓存或有状态容器：任意一次 GC 都可能清空它，`Get` 返回 `nil` 时没兜底就是空指针。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,103 @@
+{
+  "kp_id": "D1.12.004.001",
+  "sections": [
+    {
+      "title": "缓存与脏标记：读 10 次只算 1 次，调方法算 10 次",
+      "body": "`computed` 交出来的不是一个值，而是一段**会被记住的求值过程**：依赖变了它只把内部标记置脏，谁也不通知；等下一次有人读 `.value`，才真的跑一遍 getter 并把结果存下来。代码里这三步是拆开的：没人读时求值 0 次；连读 10 次仍是 1 次；改无关的键脏标记不动；改 `price` 后标记变脏、求值次数还是 1——**改依赖不花计算，读才花**。\n\n同一份表达式写成方法就是另一笔账：读 10 次，方法调用 10 次。模板里 `{{ total() }}` 每重渲染一次就重算一次，而这次重渲染可能只是父组件抖了一下。所以「派生值用 `computed`」不是风格偏好：它把重算次数从「渲染次数」换成了「依赖变化后被读取的次数」。\n\n代价也要说清：`computed` 常驻持有结果和依赖表，一次性的计算用普通函数更省；它缓存的是**返回值**，getter 里现造对象时每次重算引用都是新的，下游 `watch` 照样被触发。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// computed = 懒执行 + 缓存 + 脏标记；在模板里调方法 = 每读一次算一次。\n'use strict';\n\n// --- 极简依赖表：track / trigger 的机制在 D1.12.002.001 讲过，这里只用不解释 ---\nlet active = null;\nconst buckets = new WeakMap();\nfunction track(target, key) {\n  if (!active) return;\n  let m = buckets.get(target);\n  if (!m) buckets.set(target, (m = new Map()));\n  let s = m.get(key);\n  if (!s) m.set(key, (s = new Set()));\n  s.add(active);\n}\nfunction notify(target, key) {\n  const m = buckets.get(target);\n  const s = m && m.get(key);\n  if (s) for (const eff of [...s]) eff.schedule();\n}\nconst reactive = (raw) => new Proxy(raw, {\n  get(t, k) { track(t, k); return t[k]; },\n  set(t, k, v) { t[k] = v; notify(t, k); return true; },\n});\n\nfunction computed(getter) {\n  let value;\n  let dirty = true;\n  let evals = 0;\n  const eff = {\n    schedule() { dirty = true; },        // 依赖变了只置脏，一个字节都不算\n  };\n  return {\n    read() {\n      if (dirty) {\n        const prev = active;\n        active = eff;\n        try { value = getter(); } finally { active = prev; }\n        evals += 1;\n        dirty = false;\n      }\n      return value;\n    },\n    get evals() { return evals; },\n    get dirty() { return dirty; },\n  };\n}\n\nconst cart = reactive({ price: 100, count: 2 });\nconst total = computed(() => cart.price * cart.count);\n\nconsole.log('A 造好之后没人读：evals =', total.evals, '| dirty =', total.dirty);\n\nlet sumComputed = 0;\nfor (let i = 0; i < 10; i += 1) sumComputed += total.read();\nconsole.log('B 读 10 次（computed）：sum =', sumComputed, '| evals =', total.evals);\n\nlet sumMethod = 0;\nlet methodCalls = 0;\nconst totalByMethod = () => { methodCalls += 1; return cart.price * cart.count; };\nfor (let i = 0; i < 10; i += 1) sumMethod += totalByMethod();\nconsole.log('C 读 10 次（模板里调方法）：sum =', sumMethod, '| 方法调用 =', methodCalls);\n\ncart.note = '一个和总价无关的键';\nconsole.log('D 改一个无关的键：dirty =', total.dirty, '| evals =', total.evals);\n\ncart.price = 90;\nconsole.log('E 改 price 之后还没人读：dirty =', total.dirty, '| evals =', total.evals);\n\nconsole.log('F 读一次：', total.read(), '| evals =', total.evals);\nconsole.log('G 再读一次：', total.read(), '| evals =', total.evals);\n\n//\n// 运行结果（node 实跑）：\n//   A 造好之后没人读：evals = 0 | dirty = true\n//   B 读 10 次（computed）：sum = 2000 | evals = 1\n//   C 读 10 次（模板里调方法）：sum = 2000 | 方法调用 = 10\n//   D 改一个无关的键：dirty = false | evals = 1\n//   E 改 price 之后还没人读：dirty = true | evals = 1\n//   F 读一次： 180 | evals = 2\n//   G 再读一次： 180 | evals = 2\n",
+      "codeLang": "javascript",
+      "tips": [
+        "读 `.value` 才是求值点：在 `setup` 里写 `console.log(total.value)` 就等于强制算一次，调试时看到「没改也算了一次」多半是这行。",
+        "`computed` 也可以带 setter，但只用于「给派生值赋值」的场景（全选/半选），setter 内部仍要落到源数据上，别把它当独立状态。",
+        "值不值得抽：一次渲染内被读多次，或者计算本身不便宜（过滤大数组、正则替换），两条满足一条就该用 `computed`。"
+      ],
+      "pitfalls": [
+        "把 `computed` 当 `data` 用，直接 `total.value = 1` 又没有 setter：开发期告警 `Write operation failed: computed value is readonly`，生产期静默失败。",
+        "getter 里返回新对象/新数组字面量，再拿它当 `watch` 的源：每次重算引用都是新的，回调跟着跑，看着像「数据没变也触发了」。",
+        "在 getter 里用 `this`：`computed(() => this.x)` 的箭头函数拿不到组件实例，`this` 是 `undefined`，报错落在 getter 内部堆栈里，很难往箭头函数上想。"
+      ]
+    },
+    {
+      "title": "computed 里不能有副作用：算几次由读取方说了算",
+      "body": "`computed` 的 getter 只该做「读依赖、算值」。理由不是洁癖，而是执行时机**由读取方决定**：被 `v-if` 关掉的分支里没人读，它一次都不跑；同一轮渲染里两个地方读它，只跑一次；每改一次 `keyword` 再读一次，就多跑一次。把请求写在里面，请求数等于「界面什么时候读它」——哪天多一个 tab 也读它，请求量就变了，而 diff 里找不到一行跟请求有关的改动。\n\n再叠一层就是死循环：两个 `computed` 互相读，读的时候两边都还脏，于是互相触发求值，直接 `RangeError`（Vue 里给的是 `Maximum recursive updates exceeded` 警告，或同样的栈溢出）。\n\n判据只有一条：**除了返回值，还有没有别的影响**——发请求、改别的状态、上报埋点、碰 DOM。有就搬出去；`computed` 里只留纯计算：过滤、排序、拼串、求和。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// computed 里的副作用：算几次由「谁读、读几次」决定，不由写的人决定。\n'use strict';\n\n// --- 极简依赖表：track / trigger 的机制在 D1.12.002.001 讲过，这里只用不解释 ---\nlet active = null;\nconst buckets = new WeakMap();\nfunction track(target, key) {\n  if (!active) return;\n  let m = buckets.get(target);\n  if (!m) buckets.set(target, (m = new Map()));\n  let s = m.get(key);\n  if (!s) m.set(key, (s = new Set()));\n  s.add(active);\n}\nfunction notify(target, key) {\n  const m = buckets.get(target);\n  const s = m && m.get(key);\n  if (s) for (const eff of [...s]) eff.schedule();\n}\nconst reactive = (raw) => new Proxy(raw, {\n  get(t, k) { track(t, k); return t[k]; },\n  set(t, k, v) { t[k] = v; notify(t, k); return true; },\n});\n\nfunction computed(getter) {\n  let value;\n  let dirty = true;\n  let evals = 0;\n  const eff = {\n    schedule() { dirty = true; },\n  };\n  return {\n    read() {\n      if (dirty) {\n        const prev = active;\n        active = eff;\n        try { value = getter(); } finally { active = prev; }\n        evals += 1;\n        dirty = false;\n      }\n      return value;\n    },\n    get evals() { return evals; },\n  };\n}\n\nlet requests = 0;\nconst filters = reactive({ keyword: 'vue', page: 1 });\n\n// 反例：getter 里发请求（这里 requests += 1 代表一次真实请求）\nconst search = computed(() => {\n  requests += 1;\n  return filters.keyword + '/p' + filters.page + '（第 ' + requests + ' 次请求）';\n});\n\nconsole.log('A 这块界面被 v-if 关掉，没人读：requests =', requests);\n\nconst first = search.read();\nconst second = search.read();          // 同一轮渲染里 header 和 list 都用了它\nconsole.log('B 同一轮里读两次：requests =', requests, '| 两次拿到同一个缓存：', first === second);\n\nfilters.keyword = 'vu';\nsearch.read();\nfilters.keyword = 'vue';\nsearch.read();\nfilters.keyword = 'vue3';\nsearch.read();\nconsole.log('C 边输入边读三次：requests =', requests, '（前两次的结果已经没人要了）');\n\nfilters.keyword = 'vue4';\nconsole.log('D 改了依赖但没人读：requests =', requests, '（脏标记挂着，请求一个都没发）');\n\n// 两个 computed 互相读：读的时候两边都还是脏的\nconst a = computed(() => b.read() + 1);\nconst b = computed(() => a.read() + 1);\ntry {\n  a.read();\n} catch (e) {\n  console.log('E a 依赖 b、b 依赖 a：', e.constructor.name, '-', e.message);\n}\n\n//\n// 运行结果（node 实跑）：\n//   A 这块界面被 v-if 关掉，没人读：requests = 0\n//   B 同一轮里读两次：requests = 1 | 两次拿到同一个缓存： true\n//   C 边输入边读三次：requests = 4 （前两次的结果已经没人要了）\n//   D 改了依赖但没人读：requests = 4 （脏标记挂着，请求一个都没发）\n//   E a 依赖 b、b 依赖 a： RangeError - Maximum call stack size exceeded\n",
+      "codeLang": "javascript",
+      "tips": [
+        "需要副作用时先问「跑几次合适」：依赖每变一次跑一次 → `watch`；只做状态同步、不需要比较新旧值 → `watchEffect`。",
+        "`computed` 之间可以互相依赖，但链条要保持单向：`filtered → sorted → paginated`，方向一旦成环就是上面那个 `RangeError`。",
+        "把请求留在 `computed` 里最容易被 `v-if` 咬：隐藏的分支不读它，请求也就不发，切回来才发——接口时序和界面显隐绑在一起，很难查。"
+      ],
+      "pitfalls": [
+        "在 getter 里往外部数组 `push`「只是收集一下」：每次重算都追加一遍，数组长度按读取次数涨。",
+        "在 getter 里调用会改响应式状态的函数：读 A 触发写 B，B 又触发别的 effect，轻则重复渲染，重则 recursive updates。",
+        "把 `computed` 写成 `async`：缓存住的是 `Promise`，模板渲染 `[object Promise]`，`await` 之后的错误也没人接。"
+      ]
+    },
+    {
+      "title": "watch 与 watchEffect：谁决定依赖，谁给新旧值",
+      "body": "`watch` 和 `watchEffect` 的分水岭是**谁来决定依赖**。`watch` 要你手写源（getter 或一个 `ref`），它默认不在创建时执行，回调拿到 `(newValue, oldValue)`，用 `Object.is` 比较，值没变就不回调——对应「确实变了一次、要做件有代价的事」：发请求、写 `localStorage`、调第三方组件。`watchEffect` 正相反：创建时立刻跑一次，读到谁就算依赖谁，之后依赖一动整段重跑，不给新旧值——对应「把状态同步到外部」，比如 `document.title`。\n\n两个真会犯的错：一是 `watch(filters.keyword, cb)`，`filters.keyword` 只是当场读出的字符串，传进去的是快照，依赖表里什么都没有，回调一次都不来（代码第 2 组是 0 次），要写成 `() => filters.keyword`；二是 `watch(filters, cb)` 侦听整个对象，Vue 强制深比较，任意键变都回调、每次遍历整份数据，深侦听时新旧值还是同一个引用。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// watch：源要手写、给新旧值、值相等就不回调；watchEffect：自动收集，创建时先跑一次。\n'use strict';\n\n// --- 极简依赖表：track / trigger 的机制在 D1.12.002.001 讲过，这里只用不解释 ---\nlet active = null;\nconst buckets = new WeakMap();\nfunction track(target, key) {\n  if (!active) return;\n  let m = buckets.get(target);\n  if (!m) buckets.set(target, (m = new Map()));\n  let s = m.get(key);\n  if (!s) m.set(key, (s = new Set()));\n  s.add(active);\n}\nfunction notify(target, key) {\n  const m = buckets.get(target);\n  const s = m && m.get(key);\n  if (s) for (const eff of [...s]) eff.schedule();\n}\nconst reactive = (raw) => new Proxy(raw, {\n  get(t, k) { track(t, k); return t[k]; },\n  set(t, k, v) { t[k] = v; notify(t, k); return true; },\n});\n\n// source 是函数才登记依赖；传进来一个值，就只是个常量\nfunction toGetter(source) {\n  if (typeof source === 'function') return source;\n  if (source && typeof source === 'object') return () => ({ ...source });\n  return () => source;\n}\n\nfunction watch(source, cb, options) {\n  const deep = !!(options && options.deep) || (source && typeof source === 'object');\n  const getter = toGetter(source);\n  const same = deep ? (x, y) => JSON.stringify(x) === JSON.stringify(y) : Object.is;\n  let old;\n  let inited = false;\n  const eff = { schedule() { fire(); } };\n  function fire() {\n    const prev = active;\n    active = eff;\n    let next;\n    try { next = getter(); } finally { active = prev; }\n    if (!inited) { old = next; inited = true; return; }   // 创建时只登记依赖，不回调\n    if (!same(next, old)) { const o = old; old = next; cb(next, o); }\n  }\n  fire();\n  return eff;\n}\n\nfunction watchEffect(fn) {\n  let stopped = false;\n  const eff = {\n    schedule() { if (!stopped) eff.run(); },\n    run() {\n      const prev = active;\n      active = eff;\n      try { fn(); } finally { active = prev; }\n    },\n  };\n  eff.run();                                              // 立刻跑一次\n  return () => { stopped = true; };\n}\n\nconst state = reactive({ keyword: 'v', page: 1 });\n\nconsole.log('1) watch(() => state.keyword) —— getter 形式');\nwatch(() => state.keyword, (n, o) => console.log('   [1] keyword:', o, '->', n));\nstate.keyword = 'vu';\nstate.keyword = 'vue';\nconsole.log('   改 page（这个 getter 没读过它）：');\nstate.page = 2;\nconsole.log('   再赋一次同样的值：');\nstate.keyword = 'vue';\n\nconsole.log('2) watch(state.keyword) —— 传进去的是值，不是依赖');\nlet group2 = 0;\nwatch(state.keyword, () => { group2 += 1; });\nstate.keyword = 'vue3';\nconsole.log('   [2] 回调次数 =', group2);\n\nconsole.log('3) watch(state) —— 侦听整个 reactive 对象，强制深比较');\nlet group3 = 0;\nwatch(state, () => { group3 += 1; }, { deep: true });\nstate.page = 3;\nstate.keyword = 'vue4';\nconsole.log('   [3] 改了两个键，回调次数 =', group3, '（每次都要序列化整份对象）');\n\nconsole.log('4) watchEffect —— 自动收集，创建时先跑一次');\nconst stop = watchEffect(() => console.log('   [4] keyword =', state.keyword));\nstate.keyword = 'vue5';\nconsole.log('   改 page（effect 没读过它）：');\nstate.page = 4;\nstop();\nconsole.log('   stop() 之后再改 keyword：');\nstate.keyword = 'vue6';\n\n//\n// 运行结果（node 实跑）：\n//   1) watch(() => state.keyword) —— getter 形式\n//      [1] keyword: v -> vu\n//      [1] keyword: vu -> vue\n//      改 page（这个 getter 没读过它）：\n//      再赋一次同样的值：\n//   2) watch(state.keyword) —— 传进去的是值，不是依赖\n//      [1] keyword: vue -> vue3\n//      [2] 回调次数 = 0\n//   3) watch(state) —— 侦听整个 reactive 对象，强制深比较\n//      [1] keyword: vue3 -> vue4\n//      [3] 改了两个键，回调次数 = 2 （每次都要序列化整份对象）\n//   4) watchEffect —— 自动收集，创建时先跑一次\n//      [4] keyword = vue4\n//      [1] keyword: vue4 -> vue5\n//      [4] keyword = vue5\n//      改 page（effect 没读过它）：\n//      stop() 之后再改 keyword：\n//      [1] keyword: vue5 -> vue6\n",
+      "codeLang": "javascript",
+      "tips": [
+        "侦听 `reactive` 的属性一律写 getter；侦听 `ref` 就直接传 `ref`（`watch(count, ...)`），别写 `watch(count.value, ...)`。",
+        "要旧值就别开 `deep`：深侦听响应式对象时新旧值是同一个引用，`oldValue` 里还原不出变化前的数据。",
+        "`watchEffect` 适合依赖「一眼看不出」的同步动作（`document.title`、第三方图表 `setOption`），依赖自动收集，不会漏。",
+        "`watch` 返回停止函数：在 `setTimeout`、事件回调里创建的 `watch` 必须自己停，否则组件卸载后还在跑。"
+      ],
+      "pitfalls": [
+        "`watch(filters.keyword, cb)`：传的是值不是依赖，回调一次不来，典型表现是「改一下没反应，刷新页面才对」。",
+        "拿到 `ref` 却写 `watch(count.value, cb)`：传了个数字进去，同上，永不触发。",
+        "不加区分地侦听整个大对象（表单、列表）：任意字段变都深比较一遍，输入框每敲一个字符都在遍历整份数据。"
+      ]
+    },
+    {
+      "title": "flush：回调排在渲染前还是渲染后",
+      "body": "默认 `flush: 'pre'`：回调在组件重新渲染**之前**跑，此刻 DOM 还是上一轮的文本；`post` 排在渲染之后，量元素高度、设滚动位置必须用它；`sync` 完全不进队列，赋值那一刻同步执行。\n\n三个选项真正的差别就两处，代码跑得出来：**次数**和**看到的 DOM**。一次改动时三者各跑一次；同一轮里连改三次（连点按钮、接口连回三条），`sync` 跑满 4 次（首轮 1 次加连改 3 次），`pre` 与 `post` 各 2 次——队列把同一轮的多次改动去重成一次。`pre` 读到 DOM 1，`post` 读到 4。\n\n所以 `sync` 只值得用在一个场景：要在**下一次改动之前**保证某件事做完，比如把上一个值压进撤销栈，并且能接受回调按赋值次数放大。反过来在 `pre` 里量高度、设滚动，量到的是旧布局，表现是「内容出来了但没滚到底」——这类一律换 `post`。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// 同一个回调，flush 不同：跑几次、以及回调里看到的 DOM，都不一样。\n'use strict';\n\nlet count = 0;\nlet dom = '0';                          // 渲染之后 DOM 上真正显示的内容\nconst queue = { pre: new Set(), post: new Set() };   // Set：同一轮里同一条回调只排一次\n\nfunction render() {\n  dom = String(count);\n  console.log('       [render] DOM =', dom);\n}\n\nconst runs = { pre: 0, post: 0, sync: 0 };\nconst seen = { pre: null, post: null, sync: null };\n\nconst wPre = () => { runs.pre += 1; seen.pre = dom; console.log('       [pre]  回调看到 DOM =', dom); };\nconst wPost = () => { runs.post += 1; seen.post = dom; console.log('       [post] 回调看到 DOM =', dom); };\nconst wSync = () => { runs.sync += 1; seen.sync = dom; console.log('       [sync] 回调看到 DOM =', dom); };\n\nfunction setCount(v) {\n  count = v;\n  queue.pre.add(wPre);                  // pre / post 只进队列，同一个回调排队时被去重\n  queue.post.add(wPost);\n  wSync();                              // sync 不进队列，赋值这一刻就执行\n}\n\nfunction flushTick() {                  // 相当于一个微任务末尾发生的事\n  const pre = [...queue.pre];\n  queue.pre.clear();\n  pre.forEach((fn) => fn());\n  render();\n  const post = [...queue.post];\n  queue.post.clear();\n  post.forEach((fn) => fn());\n}\n\nconsole.log('--- 一次改动 ---');\nsetCount(1);\nflushTick();\n\nconsole.log('--- 同一轮里连改三次（连点按钮 / 接口连回三条）---');\nsetCount(2);\nsetCount(3);\nsetCount(4);\nflushTick();\n\nconsole.log('回调次数：sync =', runs.sync, '| pre =', runs.pre, '| post =', runs.post);\nconsole.log('回调里最后看到的 DOM：pre =', seen.pre, '| post =', seen.post, '| sync =', seen.sync);\nconsole.log('此刻 DOM =', dom, '| count =', count);\n\n//\n// 运行结果（node 实跑）：\n//   --- 一次改动 ---\n//          [sync] 回调看到 DOM = 0\n//          [pre]  回调看到 DOM = 0\n//          [render] DOM = 1\n//          [post] 回调看到 DOM = 1\n//   --- 同一轮里连改三次（连点按钮 / 接口连回三条）---\n//          [sync] 回调看到 DOM = 1\n//          [sync] 回调看到 DOM = 1\n//          [sync] 回调看到 DOM = 1\n//          [pre]  回调看到 DOM = 1\n//          [render] DOM = 4\n//          [post] 回调看到 DOM = 4\n//   回调次数：sync = 4 | pre = 2 | post = 2\n//   回调里最后看到的 DOM：pre = 1 | post = 4 | sync = 1\n//   此刻 DOM = 4 | count = 4\n",
+      "codeLang": "javascript",
+      "tips": [
+        "要读布局就 `flush: 'post'`；不想改选项也可以 `await nextTick()`，效果等价。",
+        "`pre` 里不要假设 DOM 已经是新值：读到的是上一轮渲染结果，用它算出来的宽高都会差一帧。",
+        "`sync` 也适合排障：怀疑「回调到底跑没跑」时临时改成 `sync`，跑几次立刻看得见，验完改回去。",
+        "`watchEffect` 的 `flush` 默认同样是 `pre`，在 `setup` 里创建的侦听器随组件卸载自动停止。"
+      ],
+      "pitfalls": [
+        "在 `pre` 回调里量元素高度再设滚动位置：量到旧布局，界面表现为「没滚到底」或闪一下。",
+        "用 `sync` 做请求或重计算：输入框逐字符触发，请求数按敲键次数涨。",
+        "在 `watchEffect` 里同步改自己刚读过的状态：`sync` 语义下会立刻再触发自己，得到 recursive update 警告。"
+      ]
+    },
+    {
+      "title": "异步回调的竞态：onCleanup 与「最后一次生效」",
+      "body": "搜索框、分页、筛选联动有同一个陷阱：**响应回来的顺序不等于发出去的顺序**。先输入 `a` 再输入 `ab`；`a` 的请求慢 30ms，`ab` 的快 5ms，于是 `ab` 先写进界面，`a` 后到又盖回去，用户看到的是上一轮的结果。本机全绿、线上偶发，「无清理」那段代码最终显示 A。\n\n`onCleanup`（`watch` 回调的第三个参数、`watchEffect` 的入参）在**每一次重新执行之前**被调用，正好是「作废上一次」的落点：登记 `stale = true`，旧响应回来查标记直接返回；换成 `AbortController` 语义一样。防抖救不了这件事——它只减少请求数，慢请求仍可能晚于快请求回来，两者要一起用。\n\n同一个理由也解释了 `computed` 里为什么不能发请求：那里连「清理入口」都没有。",
+      "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// 异步 watch 的竞态：不登记清理，慢请求回来会把快请求的结果盖掉。\n'use strict';\n\nconst LATENCY = { a: 30, ab: 5 };        // 同一个接口，a 慢，ab 快\nfunction request(q) {\n  return new Promise((resolve) => {\n    setTimeout(() => resolve(q.toUpperCase()), LATENCY[q]);\n  });\n}\n\n// 假 watcher：重跑之前，先把上一次登记的清理跑掉\nfunction makeWatcher(fn) {\n  let cleanups = [];\n  return async function run(input) {\n    cleanups.forEach((c) => c());\n    cleanups = [];\n    await fn(input, (c) => { cleanups.push(c); });\n  };\n}\n\n(async () => {\n  // 1) 不登记清理：谁最后回来谁写\n  let shownBad = '(空)';\n  const bad = makeWatcher(async (q) => {\n    const r = await request(q);\n    shownBad = r;\n    console.log('   [无清理] 收到', r, '-> 界面显示', shownBad);\n  });\n  await Promise.all([bad('a'), bad('ab')]);\n  console.log('   用户最后输入的是 ab，界面却停在：', shownBad);\n\n  // 2) 登记清理：重跑之前把上一次的结果作废\n  let shownGood = '(空)';\n  const good = makeWatcher(async (q, onCleanup) => {\n    let stale = false;\n    onCleanup(() => { stale = true; });   // 下一次重跑前执行\n    const r = await request(q);\n    if (stale) {\n      console.log('   [有清理] 收到', r, '但已过期，丢弃');\n      return;\n    }\n    shownGood = r;\n    console.log('   [有清理] 收到', r, '-> 界面显示', shownGood);\n  });\n  await Promise.all([good('a'), good('ab')]);\n  console.log('   用户最后输入的是 ab，界面停在：', shownGood);\n})();\n\n//\n// 运行结果（node 实跑）：\n//      [无清理] 收到 AB -> 界面显示 AB\n//      [无清理] 收到 A -> 界面显示 A\n//      用户最后输入的是 ab，界面却停在： A\n//      [有清理] 收到 AB -> 界面显示 AB\n//      [有清理] 收到 A 但已过期，丢弃\n//      用户最后输入的是 ab，界面停在： AB\n",
+      "codeLang": "javascript",
+      "tips": [
+        "`onCleanup` 里做两件事就够：置 `stale` 标记，或者 `controller.abort()`。",
+        "分页、筛选、搜索共用一个请求函数时，把「最后一次生效」做成通用封装（自增 `seq` 也行），别每个页面各写一遍。",
+        "`await` 之后不要用「当前输入框的值」判断是否过期——那已经是新值了，要用注册时捕获的查询词或标记。"
+      ],
+      "pitfalls": [
+        "只加防抖不加清理：请求数下来了，慢请求晚到仍然覆盖新结果。",
+        "把异步请求塞进 `computed`，再侦听这个 `computed` 收结果：请求次数跟着读取走，取消无处安放。",
+        "自己写 `setTimeout` 防抖却不清旧定时器：每次输入都排一个，最后跑的可能还是最早那次。"
+      ]
+    },
+    {
+      "title": "四件事在一份 SFC 里的样子",
+      "body": "四件事放进一份 SFC，看它们各自落在哪：\n\n- `computed` 只有一行表达式，没有 `async`、没有 `await`、没有赋值——它必须同步算完，否则缓存的是 `Promise`，模板渲染出 `[object Promise]`；\n- `watch` 的源写成 getter，要旧值就用第二个参数，别在外面另存一份副本，那份副本不跟着清理逻辑走；\n- `onCleanup` 从回调参数里拿，函数体里先 `await` 再做 `stale` 检查；\n- `flush` 按「要不要读 DOM」选，量尺寸、设滚动一律 `post`。\n\n一句话选型：**派生值用 `computed`，有代价的动作用 `watch`，把状态往外部同步用 `watchEffect`**。三者不是同一件事的三种写法，而是三种调度契约：谁触发、跑几次、什么时候跑、能不能取消。",
+      "code": "<!-- 本机无 Vue 运行时，模板为规范推导，未经实跑 -->\n<!-- 前面四件事落在一份 SFC 里：computed 出派生值、watch 管副作用、onCleanup 挡住过期响应 -->\n<script setup>\nimport { ref, reactive, computed, watch, watchEffect, onMounted, onUnmounted } from 'vue'\n\nconst price = ref(99)\nconst qty = ref(2)\nconst total = computed(() => price.value * qty.value)   // 依赖变了先置脏，下次被读才重算\n\nconst filters = reactive({ keyword: '', page: 1 })\nconst rows = ref([])\nconst loading = ref(false)\n\n// 反例：watch(filters.keyword, cb) —— 传进去的是字符串快照，回调一次都不来\nwatch(\n  () => filters.keyword,                                 // getter 形式才登记依赖\n  async (kw, _old, onCleanup) => {                       // 第三个参数就是清理入口\n    let stale = false\n    onCleanup(() => { stale = true })                    // 下一次触发前把这一次作废\n    loading.value = true\n    try {\n      const next = await fetchRows(kw, filters.page)\n      if (stale) return                                  // 过期响应直接丢掉\n      rows.value = next\n    } finally {\n      if (!stale) loading.value = false\n    }\n  },\n  { flush: 'post' },                                     // 要在 DOM 更新后量高度/改滚动就得 post\n)\n\n// 依赖一眼看不出、也不需要新旧值的同步动作，交给 watchEffect（创建时立刻跑一次）\nwatchEffect(() => { document.title = '搜索：' + filters.keyword + ' 第 ' + filters.page + ' 页' })\n\n// 在 setup 之外（setTimeout / 事件回调里）创建的 watch 必须自己 stop\nlet stopTick = null\nonMounted(() => { stopTick = watch(() => filters.page, () => window.scrollTo(0, 0)) })\nonUnmounted(() => { stopTick && stopTick() })\n\nasync function fetchRows(keyword, page) {\n  const r = await fetch('/api/items?kw=' + encodeURIComponent(keyword) + '&page=' + page)\n  return r.json()\n}\n</script>\n\n<template>\n  <input v-model=\"filters.keyword\" placeholder=\"搜索\" />\n  <p>单价 {{ price }} × {{ qty }} = {{ total }}</p>\n  <ul>\n    <li v-for=\"row in rows\" :key=\"row.id\">{{ row.name }}</li>\n  </ul>\n</template>\n",
+      "codeLang": "html",
+      "tips": [
+        "`computed` 里出现 `await` 就是选错了工具，改成 `watch` 加一个 `ref` 存结果。",
+        "把「派生值」和「外观副作用」分开：`computed` 算 `filteredRows`，`watch(filteredRows, ...)` 里再调分页、滚动、埋点。",
+        "`watch` 的源优先写成 `() => state.x`，别用字符串路径：依赖读得出来，重构时也不会漏改。"
+      ],
+      "pitfalls": [
+        "在 `computed` 里 `await`：模板拿到 `Promise`，渲染成 `[object Promise]`。",
+        "把 `onCleanup` 写成 `watch` 的第二个参数（它其实是回调的第三个参数）：拿不到，清理从未注册。",
+        "把 `watchEffect` 当 `computed` 用（在里面积累出一个值 return）：它的返回值是停止函数，不是结果。"
+      ]
+    }
+  ]
+}

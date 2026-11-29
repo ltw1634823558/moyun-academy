@@ -1,0 +1,101 @@
+{
+  "kp_id": "D1.9.005.001",
+  "sections": [
+    {
+      "title": "显式声明与显式实现：孤儿规则把 impl 锁在两个 crate 之间",
+      "body": "Go 里实现关系是**推出来**的（方法集对上就算），Rust 里是**写出来**的：少了 `impl fmt::Display for Money` 那一块，`Money` 就算有同名方法也不满足 `Display`。好处是可穷举：搜 `impl Display for` 能列出全部实现者；失败点也集中——签名写错，错误报在 impl 那一行。\n\n税收是孤儿规则：`impl` 只能写在 **trait 所在 crate** 或 **类型所在 crate**。给 `Vec<T>` 实现自己的 trait 合法；写 `impl std::fmt::Display for Vec<T>` 报 `error[E0117]`。\n\n它保的是 **coherence**：若两个 crate 都能给 `Vec<T>` 写 `Display`，下游同时依赖二者就有两份互斥实现，`format!` 该选谁无解。Rust 的 impl 是全局唯一字典，没有 Go 那种「谁先满足谁算」的余地。修法是 newtype 包一层，代价是多剥一层 `.0`。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：《The Rust Programming Language》第 10 章「Traits」；Rust Reference「Implementations」；rustc 错误索引 E0117\n\nstruct Money(i64);\n\ntrait Pretty {\n    fn pretty(&self) -> String;\n}\n\nimpl Pretty for Money {\n    fn pretty(&self) -> String {\n        format!(\"¥{}.{:02}\", self.0 / 100, self.0 % 100)\n    }\n}\n\n// trait 是本地的，所以给外部类型 Vec<Money> 写 impl 也合法\nimpl Pretty for Vec<Money> {\n    fn pretty(&self) -> String {\n        let mut out = String::new();\n        for m in self {\n            out.push_str(&m.pretty());\n            out.push(' ');\n        }\n        out\n    }\n}\n\n// 反例：外部 trait + 外部类型\n// impl std::fmt::Display for Vec<Money> {\n//     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n//         write!(f, \"{}\", self.pretty())\n//     }\n// }\n// error[E0117]: only traits defined in the current crate can be implemented\n//   for types defined outside of the crate\n\n// 修法：newtype 把类型变成本地的\nstruct Ledger(Vec<Money>);\n\nimpl std::fmt::Display for Ledger {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        write!(f, \"[{}]\", self.0.pretty())\n    }\n}\n\nfn main() {\n    let mut ledger = Ledger(vec![Money(1999), Money(5)]);\n    println!(\"{}\", ledger);\n    println!(\"{}\", ledger.0.pretty());\n    let drained = std::mem::take(&mut ledger.0);\n    println!(\"{}\", drained.pretty());\n}",
+      "codeLang": "rust",
+      "tips": [
+        "要给外部类型加能力，先问「这个 trait 是我的吗」：不是就 newtype，别去等上游加 impl。",
+        "把实现集中写在 impl 专用文件里，搜 `impl Trait for` 就能穷举实现者，评审时比读方法集可靠。",
+        "`pub struct Ledger(pub Vec<Money>)` 之前想清楚 `.0` 是不是公开契约——它一旦公开就改不动了。"
+      ],
+      "pitfalls": [
+        "给 `Vec<T>` 写 `fmt::Display` 图省事，撞 E0117 后改去动标准库——真正该做的是 newtype，它顺手给了你一个能挂文档的类型。",
+        "在 A crate 写 `impl MyTrait for ForeignType`，又在 B crate 写 `impl<T: MyTrait> OtherTrait for T`：各自单看合法，合到同一项目里可能在 blanket impl 上互斥。",
+        "以为孤儿规则限制的是「能不能 import」；它限制的是 impl 写在哪——类型和 trait 都来自外部时，import 了也不能写。"
+      ]
+    },
+    {
+      "title": "静态分派：单态化换来内联，也换来代码膨胀",
+      "body": "`fn log(x: impl Display)` 与 `fn log<T: Display>(x: T)` 生成的东西一模一样，前者只是不给类型参数起名。机制是**单态化**：为每个实参类型各生成一份取代表。\n\n三条后果：调用点不需要 vtable，方法体编译期已定，泛型函数在下游 crate 编译，所以**跨 crate 也能内联**；代码**按类型复制**，`log` 被 30 个类型调用就是 30 份机器码，大泛型被大量实例化时体积与 i-cache 一起疼；类型错误延到**实例化**才报，指向函数体里的 `it.area()` 而不是调用行。\n\nGo 相反：接口参数一律走 itab 间接，一份代码服务所有实现者。要同样的「一份代码 + 一次间接」，Rust 得显式写 `&dyn Display`——静态还是动态写在签名上，账单也写在签名上。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：《The Rust Programming Language》第 10 章「Traits as Parameters」「Performance of Trait Bounds」\n\ntrait Area {\n    fn area(&self) -> f64;\n}\n\nstruct Circle { r: f64 }\nstruct Square { a: f64 }\n\nimpl Area for Circle {\n    fn area(&self) -> f64 { 3.14159 * self.r * self.r }\n}\n\nimpl Area for Square {\n    fn area(&self) -> f64 { self.a * self.a }\n}\n\n// 每个 T 各生成一份 total_area：Circle 一份、Square 一份\nfn total_area<T: Area>(items: &[T]) -> f64 {\n    let mut sum = 0.0;\n    for it in items {\n        sum += it.area();\n    }\n    sum\n}\n\n// impl Trait 参数：与上面等价，只是不给类型参数起名，且无法用 turbofish 指定\nfn describe(shape: impl Area) -> String {\n    format!(\"面积 {:.2}\", shape.area())\n}\n\nfn main() {\n    let circles = vec![Circle { r: 1.0 }, Circle { r: 2.0 }];\n    let squares = vec![Square { a: 3.0 }];\n    println!(\"{}\", total_area(&circles));\n    println!(\"{}\", total_area(&squares));\n    println!(\"{}\", describe(Square { a: 1.5 }));\n\n    // 静态分派下混放两种类型做不到：切片元素必须是同一个 T\n    // let mixed = vec![Circle { r: 1.0 }, Square { a: 2.0 }];\n    // error[E0308]: mismatched types — expected Circle, found Square\n}",
+      "codeLang": "rust",
+      "tips": [
+        "参数写 `impl Trait` 就无法用 turbofish（`log::<String>` 不成立）；需要显式指定类型时用 `<T: Trait>`。",
+        "产物变大时先数实例化次数：把大泛型函数的内层逻辑抽成一个收 `&dyn` 的小函数，是最常见的瘦身手法。",
+        "边界写在签名上，别堆在函数体的 `where` 里；报错指向实例化处时，先核对调用方实参的类型。"
+      ],
+      "pitfalls": [
+        "在 `Vec` 里混放两个实现同一 trait 的类型，静态分派下直接 E0308；要异构就得先决定 `Box<dyn>`。",
+        "以为 `impl Trait` 参数能省掉泛型那份代码复制——它只是语法糖，实例化份数一份不少。",
+        "把 #[inline] 当万能药：泛型本来就能内联，这个注解不改变单态化产生的份数。"
+      ]
+    },
+    {
+      "title": "动态分派：胖指针、vtable 与异构集合",
+      "body": "`&dyn Area` 是**两个字**的胖指针：一个指向数据，一个指向该类型为这个 trait 生成的 vtable。vtable 是静态表，开头通常是 `drop_in_place`、`size`、`align` 三个槽（`Box<dyn Trait>` 靠后两个才能正确释放），之后按方法声明顺序排。\n\n`shape.area()` 的动作是「取槽 → 间接跳转」，于是：**跨不过内联**，热循环里比泛型慢一截；换来**异构集合**，`Vec<Box<dyn Area>>` 里 Circle 与 Square 能并排；一份代码服务所有实现者，二进制不膨胀。\n\nGo 的接口值是同一思路的另一种落地：`(itab, data)`。区别是 Go 编译器**替你选**，Rust 要你显式在 `impl Area` 与 `&dyn Area` 之间表态——Go 里加一层接口几乎零成本，Rust 里加 `dyn` 还得先过 object safety。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：《The Rust Programming Language》第 10 章「Trait Objects」；Rust Reference「Trait objects」\n\ntrait Area {\n    fn area(&self) -> f64;\n    fn name(&self) -> &'static str;\n}\n\nstruct Circle { r: f64 }\nstruct Square { a: f64 }\n\nimpl Area for Circle {\n    fn area(&self) -> f64 { 3.14159 * self.r * self.r }\n    fn name(&self) -> &'static str { \"circle\" }\n}\n\nimpl Area for Square {\n    fn area(&self) -> f64 { self.a * self.a }\n    fn name(&self) -> &'static str { \"square\" }\n}\n\n// 每个元素一次 vtable 间接调用，但一个函数服务全部实现者\nfn total_dyn(items: &[Box<dyn Area>]) -> f64 {\n    let mut sum = 0.0;\n    for it in items {\n        sum += it.area();\n    }\n    sum\n}\n\nfn main() {\n    let mut shapes: Vec<Box<dyn Area>> = Vec::new();\n    shapes.push(Box::new(Circle { r: 1.0 }));\n    shapes.push(Box::new(Square { a: 2.0 }));\n\n    println!(\"总面积 {:.2}\", total_dyn(&shapes));\n    for s in &shapes {\n        println!(\"{}: {:.2}\", s.name(), s.area());\n    }\n\n    // 只借用时用 &dyn，省掉那次堆分配\n    let c = Circle { r: 3.0 };\n    let borrowed: Vec<&dyn Area> = vec![&c];\n    for b in &borrowed {\n        println!(\"借用 {}\", b.name());\n    }\n    // Vec<dyn Area> 编译不过：dyn 是未定长类型，必须装在 Box / & / Arc 里\n}",
+      "tips": [
+        "`Box<dyn Trait>` 多一次堆分配；只借用不改所有权时用 `&dyn Trait`，把这次分配省掉。",
+        "同一 trait 既有静态又有动态调用时：热路径留泛型，集合、插件边界、测试替身放 `dyn`。",
+        "需要「trait 对象 + 克隆」时自己加 `fn clone_box(&self) -> Box<dyn Trait>`，因为 `Clone` 本身不是 object safe。"
+      ],
+      "pitfalls": [
+        "`Vec<dyn Trait>` 编译不过：`dyn` 是 unsized，必须装在 `Box`、`&` 或 `Arc` 里。",
+        "以为 `dyn` 调用不要钱：热循环里每个元素一次间接跳转，压测曲线看得见。",
+        "混用 `Box<dyn Trait>` 与 `&dyn Trait` 时漏了生命周期，借用版一旦要返回就得显式 `+ '_` 或具名生命周期。"
+      ],
+      "codeLang": "rust"
+    },
+    {
+      "title": "object safety：dyn 要求 vtable 布局在擦除后仍然确定",
+      "body": "`dyn` 要为 trait 造一张**槽位数量与含义固定**的 vtable，object safety 每条规则都在保这个前提：\n- 方法**不能有泛型参数**（含 `impl Trait` 参数）：`fn put<T: ToString>(&mut self, v: T)` 没法占一格。\n- 方法**不能返回 `Self`**，签名里不能有接收者之外的 `Self`：擦除后调用方不知道 `Self` 多大。\n- 不能有**关联常量**，它属于具体类型。\n- 没有 `self` 接收者的关联函数同样不合格，除非标 `where Self: Sized`；标了之后方法从 vtable 移除，`dyn` 上仍调不到，但 trait 可 dyn 了。\n\n违反任一条，`Box<dyn Store>` 处报 `error[E0038]`，附注点名原因（`has generic type parameters`、`has no receiver`）。这就是「带泛型方法的 trait 只能静态用」的机制解释。\n\nGo 恰好绕开：Go 的方法**语法上不能带自己的类型参数**，接口里不会有泛型方法；代价是这类能力在 Go 里写不出来，只能退化成 `any` 加断言。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：Rust Reference「Object safety」；rustc 错误索引 E0038\n\ntrait Store {\n    fn get(&self, key: &str) -> Option<String>;\n    fn put<T: ToString>(&mut self, key: &str, value: T);\n}\n\n// error[E0038]: the trait `Store` cannot be made into an object\n//   method `put` has generic type parameters\n// fn use_store(s: &mut dyn Store) {}\n\n// 拆成可 dyn 的版本：方法不再带泛型参数\ntrait Store2 {\n    fn get(&self, key: &str) -> Option<String>;\n    fn put(&mut self, key: &str, value: String);\n    // 无 self 的关联函数，加 where Self: Sized 就不影响 dyn\n    fn open(_path: &str) -> Self where Self: Sized;\n}\n\nstruct MemStore {\n    data: std::collections::HashMap<String, String>,\n}\n\nimpl Store2 for MemStore {\n    fn get(&self, key: &str) -> Option<String> {\n        self.data.get(key).cloned()\n    }\n    fn put(&mut self, key: &str, value: String) {\n        self.data.insert(key.to_string(), value);\n    }\n    fn open(_path: &str) -> Self {\n        MemStore { data: std::collections::HashMap::new() }\n    }\n}\n\nfn fill(s: &mut dyn Store2) {\n    s.put(\"k\", String::from(\"v\"));\n    println!(\"{:?}\", s.get(\"k\"));\n}\n\nfn main() {\n    let mut store = MemStore::open(\"mem\");\n    store.put(\"a\", String::from(\"1\"));\n    fill(&mut store);\n    println!(\"{:?}\", store.data);\n}",
+      "tips": [
+        "写库时在文档里标一句「本 trait 是否 object safe」；不确定就拆成「数据 trait（可 dyn）」+「构造 trait（带泛型/关联函数）」。",
+        "真要在 `dyn` 上调泛型方法，用 `fn put_dyn(&mut self, v: Box<dyn Any>)` 之类擦除签名，再在实现里 downcast。",
+        "关联函数一律补 `where Self: Sized`，这是把 trait 保持可 dyn 成本最低的做法。"
+      ],
+      "pitfalls": [
+        "在 trait 里加了一个带泛型的方法，原本能 `Box<dyn>` 的调用方全挂，报错位置离改动很远。",
+        "以为 `where Self: Sized` 只是给编译器的提示：它确实把方法从 vtable 移除，于是 `dyn` 上调不到，报 E0599。",
+        "把 `impl Trait` 参数当普通参数写进 trait 方法，等价于泛型方法，照样触发 E0038。"
+      ],
+      "codeLang": "rust"
+    },
+    {
+      "title": "关联类型与泛型参数：一条基数判据",
+      "body": "`trait Iterator { type Item; }` 与 `trait Convert<T>` 的差别不是风格，是**基数**：\n- 关联类型说「每个实现者**只有一种** `Item`」。改成泛型参数后，`String` 就能同时是 `Iterator<char>` 与 `Iterator<u8>`，`next()` 立刻无法推断。\n- 泛型参数说「一个类型**可以多实现**」。`From<T>` 靠这个成立：`impl From<i64> for Money` 与 `impl From<&str> for Money` 共存。\n\n判据很硬：**能力对该类型唯一 → 关联类型；要对多种输入分别生效 → 泛型参数**。\n\n默认方法与 supertrait 减少重复而不放弃静态性：`trait Shape: Area` 让 `Shape` 实现者必须先成为 `Area`，但它是**编译期约束**，不是 Go 接口嵌入那种方法集合并；默认方法体缺省时被复制进每个实现者，不引入 vtable 开销。\n\n反面是 blanket impl：std 已有 `impl<T: Display> ToString for T`，同时实现了 `Display` 的类型再写 `impl ToString for Money` 就是 `error[E0119]`——库作者写一条 blanket impl，等于把那片类型空间永久占掉。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：《The Rust Programming Language》第 10 章「Default Implementations」「Supertraits」；Rust Reference「Associated types」；rustc 错误索引 E0119\n\nstruct Money(i64);\n\n// 关联类型：一个实现者只有一种 Item\ntrait Wallet {\n    type Item;\n    fn first(&self) -> Option<&Self::Item>;\n    // 默认方法：impl 不写就有，写了可覆盖\n    fn is_empty(&self) -> bool {\n        self.first().is_none()\n    }\n}\n\nstruct Piggy(Vec<Money>);\n\nimpl Wallet for Piggy {\n    type Item = Money;\n    fn first(&self) -> Option<&Money> { self.0.first() }\n}\n\n// 泛型参数：同一个类型对多种输入各实现一次\nimpl From<i64> for Money {\n    fn from(v: i64) -> Self { Money(v) }\n}\n\nimpl From<&str> for Money {\n    fn from(v: &str) -> Self { Money(v.parse().unwrap_or(0)) }\n}\n\n// supertrait：Shape 的实现者必须先满足 Wallet\ntrait Named: Wallet {\n    fn label(&self) -> String;\n}\n\nimpl Named for Piggy {\n    fn label(&self) -> String { format!(\"{} 枚\", self.0.len()) }\n}\n\nfn main() {\n    let p = Piggy(vec![Money::from(19), Money::from(\"5\")]);\n    println!(\"{} empty={}\", p.label(), p.is_empty());\n\n    let mut total = 0i64;\n    for m in &p.0 {\n        total += m.0;\n    }\n    println!(\"total = {total}\");\n\n    // blanket impl 的冲突形态（std 已经占住了 ToString）\n    // impl std::string::ToString for Money {\n    //     fn to_string(&self) -> String { format!(\"{}\", self.0) }\n    // }\n    // error[E0119]: conflicting implementations of trait ToString for type Money\n}",
+      "tips": [
+        "设计 trait 先问「一个类型会不会有两种实现」：会就用泛型参数，不会就用关联类型；改这个决定是破坏性变更。",
+        "默认方法适合放「用其他方法拼出来」的逻辑（`is_empty` 基于 `first`），实现者只需实现最小方法集。",
+        "supertrait 只施加约束、不提供实现；要共享行为再补一条 blanket impl，两者常一起用。"
+      ],
+      "pitfalls": [
+        "把 `Iterator::Item` 设计成泛型参数，所有调用处被迫写类型标注，`for` 循环也失去推断。",
+        "在库里写 `impl<T: MyTrait> Other for T`，下游任何 `impl Other for 具体类型` 都报 E0119，而用户改不了你的 crate。",
+        "以为 supertrait 会自动转发方法：`trait Shape: Area` 不提供 `area` 的默认实现，实现者仍须自己 impl `Area`。"
+      ],
+      "codeLang": "rust"
+    },
+    {
+      "title": "三个真实会犯的错：E0117、E0038、E0308",
+      "body": "**一、给外部类型实现外部 trait。** 想给 `Vec<T>` 加 `pretty()`，写成 `impl std::fmt::Display for Vec<T>`，报 `error[E0117]`。容易犯是因为「我只在自己的 crate 里加一个 impl」听着无害——coherence 管全局唯一性，你的 impl 一旦被依赖，下游所有 `Vec<T>` 的 `format!` 都会选中它。\n\n**二、带泛型方法的 trait 进 `Box<dyn>`。** 存储抽象写成 `fn put<T: Serialize>(&mut self, v: T)` 一路通畅，改成 `Box<dyn Store>` 就报 `error[E0038]`。报错只在**擦除那一刻**出现，位置在 `Box<dyn Store>` 而不在 `put` 的定义处；漏写 `&self` 的关联函数同样报 E0038（`has no receiver`），而作者往往正盯着泛型参数找原因。\n\n**三、把 `impl Trait` 当 `dyn` 用。** `fn iter(flag: bool) -> impl Iterator<Item = u8>` 两个分支返回 `Vec::into_iter()` 与 `std::iter::once()`，报 `error[E0308]`，`expected std::vec::IntoIter<u8>, found std::iter::Once<u8>`。`impl Trait` 只是「**一个**具体类型的占位」，在返回处就被钉死。\n\n三种错误都在**定义处付款**，不会等到运行时才暴露。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：rustc 错误索引 E0117 / E0038 / E0308；Rust Reference「Object safety」\n\nuse std::fmt;\n\nstruct Money(i64);\n\n// 错误一：外部 trait 给外部类型实现\n// impl fmt::Display for Vec<Money> {\n//     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"?\") }\n// }\n// error[E0117]: only traits defined in the current crate can be implemented\n\n// 修法：newtype 后类型是本地的\nstruct Ledger(Vec<Money>);\n\nimpl fmt::Display for Ledger {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        write!(f, \"{} 笔\", self.0.len())\n    }\n}\n\n// 错误二：泛型方法让 trait 无法 dyn\ntrait Store {\n    fn put<T: ToString>(&mut self, v: T);\n}\n// fn erased(s: &mut dyn Store) {}\n// error[E0038]: the trait Store cannot be made into an object\n\nfn main() {\n    let mut ledger = Ledger(vec![Money(1), Money(2)]);\n    println!(\"{ledger}\");\n\n    // 错误三的修法：两个分支统一到 Box<dyn Iterator>\n    let boxed: Box<dyn Iterator<Item = u8>> = if true {\n        Box::new(vec![1u8].into_iter())\n    } else {\n        Box::new(std::iter::once(2u8))\n    };\n    let mut it = boxed;\n    println!(\"{:?}\", it.next());\n}",
+      "tips": [
+        "报 E0117 先看「类型和 trait 哪个是本地的」；两者都在外部时就只剩 newtype 一条路。",
+        "报 E0038 就读附注：`has generic type parameters` 把方法改成非泛型，`has no receiver` 补 `&self` 或加 `where Self: Sized`。",
+        "返回 `impl Trait` 的函数只允许一个具体类型；分支多就统一到 `Box<dyn Trait>` 或枚举。"
+      ],
+      "pitfalls": [
+        "把 E0117 理解成「孤儿规则不许扩展外部类型」，于是改写扩展 trait 却又把 impl 写错位置；扩展 trait 必须定义在自己的 crate 里。",
+        "为消掉 E0038 把 trait 里的泛型方法全删、参数退化成 `String`，类型安全一起丢了；更好的做法是拆成两个 trait。",
+        "用 `impl Trait` 返回不同的迭代器组合，以为编译器会合并——它不会，E0308 就报在返回处。"
+      ],
+      "codeLang": "rust"
+    }
+  ]
+}

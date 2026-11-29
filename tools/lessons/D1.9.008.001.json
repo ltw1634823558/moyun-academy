@@ -1,0 +1,85 @@
+{
+  "kp_id": "D1.9.008.001",
+  "sections": [
+    {
+      "title": "三种 Fn trait 就是三种捕获强度",
+      "body": "闭包和普通函数的差别只有一件事：**闭包多带了一份捕获的状态**。这份状态怎么进闭包，编译器就据此挑一个 trait——所以三个 `Fn*` 不是你要声明的标注，而是**由闭包体倒推出来的**：\n\n- 只读捕获的变量 → 只需要 `&T`，实现 `Fn`；\n- 要改捕获的变量 → 需要 `&mut T`，实现 `FnMut`；\n- 把捕获值交出去（`drop` 掉、按值返回、移动进别人）→ 实现 `FnOnce`。\n\n三者是**包含关系**，不是并列三档：`std::ops` 里写的是 `pub trait Fn<Args>: FnMut<Args>` 与 `pub trait FnMut<Args>: FnOnce<Args>`，所以实现了 `Fn` 的闭包自动也满足 `FnMut` 与 `FnOnce`。**方向别记反**：要求 `FnMut` 的地方能传 `Fn` 闭包；要求 `Fn` 的地方传只实现 `FnMut` 的闭包，报 `error[E0525]: expected a closure that implements the Fn trait, but this closure only implements FnMut`。\n\n实践含义：签名里把上界收到能满足的**最松**一档（只调用一次就写 `FnOnce`），调用方才有余地传开销更小的闭包，而不是被迫给变量补 `mut` 或白 clone 一份数据。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：std::ops 中 Fn<Args>: FnMut<Args>、FnMut<Args>: FnOnce<Args> 的祖先约束；rustc 错误索引 E0525\n\nfn call_twice<F: Fn()>(f: F) {\n    f();\n    f();\n}\n\nfn apply<F: FnMut() -> i32>(mut f: F) -> i32 {\n    f() + f()\n}\n\nfn consume_once<F: FnOnce() -> String>(f: F) -> String {\n    f()\n}\n\nfn main() {\n    let base = 10;\n    call_twice(|| println!(\"只读 base = {base}\"));   // 只借用 → Fn，三个 trait 都满足\n\n    let mut count = 0;\n    let total = apply(|| { count += 1; count });    // 改捕获值 → 只能是 FnMut\n    println!(\"total = {total}, count = {count}\");\n\n    let owned = String::from(\"payload\");\n    let taken = consume_once(move || owned);        // 把 owned 交出去 → 只能是 FnOnce\n    println!(\"taken = {taken}\");\n\n    // 反过来不行：FnMut 闭包传不进要求 Fn 的位置\n    // let mut n = 0;\n    // call_twice(|| n += 1);   // error[E0525]: expected a closure that implements the Fn trait, but this closure only implements FnMut\n}\n\n// 预期输出：只读 base = 10 / 只读 base = 10 / total = 3, count = 2 / taken = payload",
+      "codeLang": "rust",
+      "tips": [
+        "判断闭包落在哪一档，只看函数体对捕获变量做了什么：读 → `Fn`，写 → `FnMut`，交出去 → `FnOnce`。",
+        "写库时用能满足的最松上界：`FnOnce` 最松、`Fn` 最严；签名写松了，调用方才有余地传开销更小的闭包。",
+        "标准库自己就这么做：`Iterator::map` 收 `FnMut`，`Option::map` 收 `FnOnce`，只有确实要多次调用才把上界收到 `Fn`。"
+      ],
+      "pitfalls": [
+        "把包含关系记反成「需要 `Fn` 的地方可以传 `FnMut`」，于是反复撞 `error[E0525]`，还以为是编译器太严。",
+        "签名写 `F: FnOnce()` 却在函数体里循环调用两次，报 `error[E0382]: use of moved value: f`——`FnOnce` 一旦被调用就把捕获的值消耗掉了。",
+        "给 `Fn` 闭包捕获的计数变量加 `mut` 想「让它能改」：变量能不能改、和闭包实现哪个 trait 是两件事，后者不由 `mut` 决定。"
+      ]
+    },
+    {
+      "title": "闭包类型写不出来：泛型、Box<dyn Fn> 与 impl Trait",
+      "body": "每个闭包字面量都会被编译器展开成一个**独有的匿名类型**，没有名字可写（报错里显示成 `{closure@src/main.rs:12:9}` 这种形状）。于是「接收一个闭包」只能翻译成「接收一个实现了 `Fn` 的类型」，落地的写法有三种，代价完全不同：\n\n- **泛型参数** `fn run<F: Fn(i32) -> i32>(f: F)`：每个调用点的闭包类型各生成一份函数体（单态化），调用点能直接内联，运行时零开销；代价是代码体积与编译时间。\n- **`Box<dyn Fn(i32) -> i32>`**：一次堆分配加一次间接调用，换来把**不同**闭包塞进同一个 `Vec`，或把闭包放进结构体而不让泛型参数传染出去。\n- **返回位置的 `impl Fn(i32) -> i32`**：调用方知道「能调用」，不知道具体类型，也不需要装箱；限制是**只能有一种具体类型**——`if` 两个分支各返回一个闭包就编不过，因为两个闭包是两个不同类型。\n\n判断标准很具体：要混装、要存字段、要跨 FFI 边界，就 `Box<dyn Fn>`；只是「传进去调几次」，用泛型，别平白多一次堆分配。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：《The Rust Programming Language》第 13 章「Closures」与「Performance of Closures」；std 文档中 Box<dyn Fn> 的说明\n\nfn run_generic<F: Fn(i32) -> i32>(f: F, x: i32) -> i32 {\n    f(x)                                 // 单态化：每个闭包类型一份函数体，能内联\n}\n\nfn pick_ops() -> Vec<Box<dyn Fn(i32) -> i32>> {\n    let add = |x: i32| x + 1;            // 闭包 A 自己的匿名类型\n    let mul = |x: i32| x * 2;            // 闭包 B 又是另一个类型\n    vec![Box::new(add), Box::new(mul)]   // 擦掉类型才放得进同一个 Vec\n}\n\nfn make_adder(n: i32) -> impl Fn(i32) -> i32 {\n    move |x| x + n                       // impl Trait：能调用，但类型名依然写不出来\n}\n\nfn main() {\n    let base = 3;\n    println!(\"generic = {}\", run_generic(|x| x + base, 10));   // 只读 base → Fn\n\n    for (i, f) in pick_ops().into_iter().enumerate() {\n        println!(\"boxed#{0} = {1}\", i + 1, f(5));\n    }\n\n    let add5 = make_adder(5);\n    println!(\"impl Trait = {}\", add5(1));\n\n    // 两个分支返回不同闭包类型：返回类型写不出来\n    // fn choose(flag: bool) -> impl Fn(i32) -> i32 {\n    //     if flag { |x| x + 1 } else { |x| x * 2 }   // error[E0308]: if and else have incompatible types\n    // }\n}\n\n// 预期输出：generic = 13 / boxed#1 = 6 / boxed#2 = 10 / impl Trait = 6",
+      "codeLang": "rust",
+      "tips": [
+        "看到 `{closure@src/main.rs:12:9}` 不用查文档：那就是这个闭包的匿名类型，没有任何语法能把它写出来。",
+        "`impl Fn` 与 `Box<dyn Fn>` 都能隐藏类型，差别在分配：前者在栈上、可内联，后者在堆上、每次调用多一层间接。",
+        "要返回「两个分支不同的闭包」，先试着把两支都写成无捕获的 `fn` 指针，否则只能退回 `Box<dyn Fn>`。"
+      ],
+      "pitfalls": [
+        "把两个不同的闭包直接塞进同一个 `Vec`：`vec![|x| x + 1, |x| x * 2]` 报类型不匹配，因为每个闭包字面量都是独立类型。",
+        "以为 `Box<dyn Fn()>` 能 `clone()`：`dyn Fn` 没有 `Clone` 上界，要共享就 `Rc<dyn Fn()>` 或 `Arc<dyn Fn() + Send + Sync>`。",
+        "结构体用泛型参数存闭包，却想把 `Handler<A>` 和 `Handler<B>` 放进同一个 `Vec`：两个泛型实参就是两个不同类型，只能改回 `Box<dyn Fn>`。"
+      ]
+    },
+    {
+      "title": "捕获粒度按用到的字段算，move 改的只是方式",
+      "body": "闭包到底捕获多大一块，2021 edition 前后是两个答案。旧规则按**整个变量**算：闭包里只写了 `job.name`，被借走的却是整个 `job`，于是同一个结构体另一个字段想改也报 `error[E0502]`。**Rust 2021 起改成 disjoint closure captures（按字段捕获）**：闭包精确捕获被用到的那个字段，其余字段该读该改都不受影响——「只想读一个字段却把整个 self 借走了」这类报错在 2021 后消失。这不是编译器放松了检查，而是捕获范围本身就变小了。\n\n`move` 改的是**捕获方式**，不是捕获范围：它把「借用」换成「按值」，于是被用到的那几个字段被搬进闭包（`Copy` 类型则是复制），剩余字段仍留在原地。所以 `move` 并不是「制造所有权」，而是**让闭包自己持有它需要的那部分数据**——这正是它能被送进线程、能作为返回值活过当前栈帧的原因。代价要算清：`move` 之后外层在被搬走的字段上就用不了了，写 `println!` 得到 `error[E0382]: borrow of moved value`；而被捕获的值本身是引用时，`move` 搬走的只是那个引用，被引用数据的寿命约束一点没变。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：Rust Edition Guide「Disjoint Closure Captures」（Rust 2021）；《The Rust Programming Language》第 13 章「Capturing References or Moving Ownership」\n\nstruct Job {\n    name: String,\n    retries: u32,\n}\n\nfn main() {\n    let mut job = Job { name: String::from(\"sync\"), retries: 0 };\n\n    // 2021 edition：闭包只捕获 job.name 这一个字段，不借走整个 job\n    let report = || println!(\"name = {}\", job.name);\n    job.retries += 1;                    // 同一结构体的另一个字段，照样能改\n    report();\n    println!(\"retries = {}\", job.retries);\n\n    // move 改的是捕获方式：把用到的字段按值搬进闭包\n    let owned = String::from(\"worker\");\n    let show = move || owned.len();\n    // println!(\"{owned}\");              // error[E0382]: borrow of moved value: owned\n    println!(\"len = {}\", show());\n\n    // 被捕获字段是 Copy 时，move 只是复制，外层变量仍然可用\n    let attempts = 3;\n    let plus_one = move || attempts + 1;\n    println!(\"plus_one = {}, attempts 仍在 = {}\", plus_one(), attempts);\n}\n\n// 预期输出：name = sync / retries = 1 / len = 6 / plus_one = 4, attempts 仍在 = 3",
+      "codeLang": "rust",
+      "tips": [
+        "判断两个闭包会不会冲突，看它们用的是不是**同一个字段**，而不是看它们是不是同一个结构体。",
+        "`move` 仍按用到的字段搬运，不会顺手把整个结构体塞进闭包，所以 `move` 闭包未必搬走 `self` 的全部。",
+        "字段是 `Copy`（`u32`、`bool`、`&T`）时 `move` 只复制，外层照旧可用；不是 `Copy` 就真搬走了，之后再用就是 E0382。"
+      ],
+      "pitfalls": [
+        "在 `move` 闭包之后继续用被捕获的 `String`，报 `error[E0382]: borrow of moved value`——错不在闭包，在你还当它是借用。",
+        "2018 edition 的老项目里「一个字段读、另一个字段改」报 `error[E0502]`，改 Cargo.toml 到 `edition = \"2021\"` 后同一段代码通过，别误判成编译器变宽松了。",
+        "以为 `move` 能修掉生命周期问题：捕获的若是引用，搬进去的只是引用，那块数据仍要活得够久（E0597）。"
+      ]
+    },
+    {
+      "title": "闭包进线程、存进结构体：约束写在类型上",
+      "body": "`std::thread::spawn` 的签名是 `F: FnOnce() + Send + 'static`，三条上界一条都不能少，而它们全都落在**闭包捕获了什么**上：\n\n- `'static`：线程可能比创建它的函数活得更久，闭包不能借用栈上的数据。所以 spawn 前基本都要 `move`；漏掉就是 `error[E0373]: closure may outlive the current function, but it borrows ...`，rustc 还会把 `move` 的建议直接写进 note。\n- `Send`：捕获的值必须能跨线程移动。`Rc<T>` 不行，换 `Arc<T>`，否则报 `error[E0277]: Rc<i32> cannot be sent between threads safely`。\n- `move` 之后外层变量被搬走：循环里要给每轮各一份，就得先 `clone()` 再 `move`，否则第二轮报 E0382。\n\n存进结构体是同一件事的另一面——字段类型必须把「这是什么闭包」写下来：`struct Handler<F: Fn(i32) -> i32> { f: F }` 让类型带上泛型参数（零开销，但 `Handler<A>` 与 `Handler<B>` 不能混放）；`struct Handler { f: Box<dyn Fn(i32) -> i32> }` 擦掉类型（可混放，代价是装箱）。\n\n**字段类型还决定了结构体能不能 `Clone`**：泛型版在闭包捕获值都是 `Clone` 时自动 `Clone`（闭包是否 `Clone` 由捕获值决定）；`Box<dyn Fn>` 版永远不是 `Clone`，因为 `dyn Fn` 没有 `Clone` 上界——想共享就写 `Arc<dyn Fn(i32) -> i32 + Send + Sync>`。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：std::thread::spawn 的签名 F: FnOnce() + Send + 'static；rustc 错误索引 E0373 / E0277 / E0382\n\nuse std::sync::Arc;\nuse std::thread;\n\nstruct GenericHandler<F: Fn(i32) -> i32> {\n    f: F,\n    label: String,\n}\n\nimpl<F: Fn(i32) -> i32> GenericHandler<F> {\n    fn handle(&self, x: i32) -> i32 {\n        (self.f)(x)\n    }\n}\n\nstruct BoxedHandler {\n    f: Box<dyn Fn(i32) -> i32 + Send + Sync>,\n}\n\nfn main() {\n    let names = vec![String::from(\"a\"), String::from(\"b\")];\n    let mut handles = Vec::new();\n    for name in names {\n        handles.push(thread::spawn(move || format!(\"worker-{name}\")));   // move + Send + 'static\n    }\n    for h in handles {\n        println!(\"{}\", h.join().unwrap());\n    }\n\n    let shared = Arc::new(String::from(\"config\"));\n    let for_thread = Arc::clone(&shared);\n    let t = thread::spawn(move || for_thread.len());   // Arc<String> 是 Send\n    println!(\"len = {}\", t.join().unwrap());\n\n    // 漏掉 move：闭包借用栈上的 s，而线程可能比当前栈帧活得久\n    // let s = String::from(\"x\");\n    // thread::spawn(|| println!(\"{s}\"));   // error[E0373]: closure may outlive the current function, but it borrows s\n\n    let h = GenericHandler { f: |x| x + 1, label: String::from(\"inc\") };\n    println!(\"{} {}\", h.label, h.handle(1));\n\n    let boxed = BoxedHandler { f: Box::new(|x| x * 2) };\n    println!(\"{}\", (boxed.f)(3));\n}\n\n// 预期输出：worker-a / worker-b / len = 6 / inc 2 / 6",
+      "codeLang": "rust",
+      "tips": [
+        "spawn 的三个上界各管一件事：只调用一次（`FnOnce`）、捕获值能跨线程搬（`Send`）、捕获值不借栈（`'static`）。",
+        "循环里 spawn 用「先 `clone` 再 `move`」的惯例：`move` 只搬一份，搬完外层就没了，它不会替你复制。",
+        "结构体字段用 `Box<dyn Fn>` 就等于放弃 `Clone` / `Copy`；需要共享时直接写 `Arc<dyn Fn(i32) -> i32 + Send + Sync>`。"
+      ],
+      "pitfalls": [
+        "用 `Rc` 捕获进 `thread::spawn`，报 `error[E0277]: Rc<i32> cannot be sent between threads safely`，换 `Arc` 即可。",
+        "`move` 闭包送进线程后外层还想用那个变量：E0382。要么先 clone，要么把结果从 `JoinHandle` 收回来。",
+        "把会改状态的闭包塞进 `Box<dyn Fn>` 字段，报 `error[E0277]`（closure implements FnMut, not Fn）——应该声明成 `Box<dyn FnMut(i32) -> i32>`。"
+      ]
+    },
+    {
+      "title": "三个真会犯的错误：错误码、成因、修法",
+      "body": "**错误一：在 `FnMut` 闭包里把捕获值交出去。** 闭包体里写了 `drop(s)` 或直接把 `s` 当返回值，编译器立刻把它判成 `FnOnce`；此后它出现在要求 `FnMut` / `Fn` 的位置就是 `error[E0525]`，在循环里被调第二次则是 `error[E0382]: use of moved value`。为什么容易犯：三个 trait 不是手写标注，而是**由函数体倒推**的，你改一行体就换了一档能力。\n\n**错误二：返回的闭包借用了局部变量。** 省掉 `move` 直接返回 `|| s.len()`，得到 `error[E0373]: closure may outlive the current function`；加上 `move` 但捕获的是「指向局部变量的引用」，就换成 `error[E0597]: s does not live long enough`——`move` 搬的是那个引用，被引用的数据仍要活得够久。修法是让闭包持有数据本身（`move` 捕获 `String` 而不是 `&String`），不是继续加 `'a`。\n\n**错误三：`move` 之后还在用外层变量。** `let f = move || s.len();` 之后再 `println!(\"{s}\")` 就是 `error[E0382]: borrow of moved value: s`。把闭包交给线程或回调时几乎必犯一次，因为动态语言里「交出去」和「自己还留着」可以同时成立。\n\n三个错误的共同点：**捕获方式与使用方式不匹配**，而报错位置常常离真正改动的地方很远——先回头看闭包体对外层变量做了什么。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：rustc 错误索引 E0525 / E0373 / E0597 / E0382；《The Rust Programming Language》第 13 章\n\nfn take<F: FnMut()>(mut f: F) {\n    f();\n    f();\n}\n\nfn make_ref() -> impl Fn() -> usize {\n    let s = String::from(\"hi\");\n    let r = &s;\n    move || r.len()      // 预期 error[E0597]：s 活不到闭包被要求活的那个寿命\n}\n\nfn main() {\n    // 错误一：FnMut 位置上传了把捕获值交出去的闭包\n    // let s = String::from(\"x\");\n    // take(move || drop(s));   // error[E0525]: expected a closure that implements the FnMut trait, but this closure only implements FnOnce\n\n    // 错误三：move 之后外层变量不可再用\n    let owned = String::from(\"payload\");\n    let show = move || owned.len();\n    // println!(\"{owned}\");     // error[E0382]: borrow of moved value: owned\n    println!(\"show = {}\", show());\n\n    // 正确形态：需要被多次调用，就把会变的状态留在闭包自己身上\n    let count = 0;\n    take(move || {\n        let next = count + 1;\n        println!(\"call {next}\");\n    });\n}\n\n// 预期编译错误：make_ref 中 r 借用的 s 在函数返回时销毁，闭包却要求它活得更久（error[E0597]）\n// 预期输出（删掉 make_ref 后）：show = 7 / call 1 / call 2",
+      "codeLang": "rust",
+      "tips": [
+        "闭包实现哪个 trait 由函数体决定、不由声明决定；撞 E0525 时先查体里有没有把捕获值交出去。",
+        "要让闭包活过当前栈帧只有两条路：`move` 让它持有数据，或者它借用的本来就是 `'static` 数据（字面量、`&'static str`）。",
+        "读这类报错先看 rustc 的 note，它常直接写出「closure implements FnMut, not Fn」，比错误码本身更能定位。"
+      ],
+      "pitfalls": [
+        "给闭包变量加 `mut` 想修掉「不能调用」：`mut` 只让变量能被可变借用，不改变闭包实现的 trait。",
+        "为了消掉 E0373 把 `move` 删掉，改成让闭包借栈——一进线程或一返回，同样的问题以 E0597 再来一次。",
+        "在 `FnOnce` 闭包里把捕获值交出去之后又调第二次：报的是 use of moved value，而不是 trait 相关提示，容易被误读成变量作用域问题。"
+      ]
+    }
+  ]
+}

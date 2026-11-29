@@ -1,0 +1,69 @@
+{
+  "kp_id": "D1.10.003.001",
+  "sections": [
+    {
+      "title": "布局与对齐：sizeof 为什么大于成员之和",
+      "body": "`sizeof(struct S)` 几乎总比成员大小之和要大，差额来自两处：成员之间的**填充字节**，以及结尾补到最大对齐的**尾填充**。\n\n规则只有一条：**每个成员的起始偏移必须是它自身对齐要求的整数倍**；整个结构体再向上取整到「成员中最大的对齐要求」，这样结构体数组里每个元素都自动对齐。在 64 位 x86-64 + 常见 ABI 下，`char` 对齐 1、`int` 对齐 4、`double` 与指针对齐 8，于是 `struct { char c; int i; char d; }` 占 12 字节（1 + 3 填充 + 4 + 1 + 3 尾填充），把顺序换成 `struct { int i; char c; char d; }` 只占 8 字节。**同一批成员换个顺序，体积就少三分之一**——这就是「大对齐成员尽量放前面」能省内存的全部原因。\n\n对齐也不是编译器自作主张：ARM 上不少配置对非对齐访问直接触发 fault，SSE 指令要求 16 字节对齐的地址，跨缓存行的非对齐写还会失去原子性。填充是拿空间换「任何成员都落在硬件允许的地址上」。",
+      "code": "// 本机无 C 工具链，以下为规范推导，未经实跑\n// 依据：ISO C11 §6.7.2.1（结构与联合说明符）、§6.2.8（对象的对齐要求）\n// 数值前提：64 位 x86-64 + 常见 ABI（char 1 字节 / int 4 字节 / double 8 字节）\n#include <stdio.h>\n#include <stddef.h>\n\nstruct Packed {          /* 大成员在前：几乎没有内部填充 */\n    double d;\n    int    i;\n    char   c;\n};\n\nstruct Sparse {          /* 小成员在前：char 后面得先补到 4 */\n    char   c;\n    int    i;\n    double d;\n    char   tail;\n};\n\nint main(void) {\n    printf(\"Packed: %zu 字节 | offsetof d=%zu i=%zu c=%zu\\n\",\n           sizeof(struct Packed), offsetof(struct Packed, d),\n           offsetof(struct Packed, i), offsetof(struct Packed, c));\n    printf(\"Sparse: %zu 字节 | offsetof c=%zu i=%zu d=%zu tail=%zu\\n\",\n           sizeof(struct Sparse), offsetof(struct Sparse, c),\n           offsetof(struct Sparse, i), offsetof(struct Sparse, d),\n           offsetof(struct Sparse, tail));\n    return 0;\n}\n\n// 预期输出（按上述前提推导，未经实跑）：\n//   Packed: 16 字节 | offsetof d=0 i=8 c=12\n//   Sparse: 24 字节 | offsetof c=0 i=4 d=8 tail=16\n// 说明：Sparse 的成员只用到 17 字节，仍被补到 24；Packed 只需 13 字节，补到 16\n",
+      "codeLang": "c",
+      "tips": [
+        "把 `double`、指针这类大对齐成员排到前面，通常能省掉一半填充；成员顺序在 C 里是有成本的排版决定。",
+        "偏移量用 `stddef.h` 的 `offsetof(struct S, field)` 算，不要手数字节；它和 `sizeof` 都是编译期常量。",
+        "需要固定布局时写 `_Static_assert(sizeof(struct Hdr) == 16, \"Hdr 布局变了\")`，让布局变更在编译期就炸掉。"
+      ],
+      "pitfalls": [
+        "以为 `struct { char c; int i; }` 是 5 字节：在 64 位 x86-64 + 常见 ABI 上是 8 字节，多出的 3 字节是 `int` 前插的填充。",
+        "把结构体按 `sizeof` 字节整块写进文件、换平台再读回：填充位置和大小都变了，字段直接错位。",
+        "用 `#pragma pack(1)` 压出紧凑结构体后继续取成员地址：成员可能落在非对齐地址上，在 ARM 上解引用 `int *` 会 fault。"
+      ]
+    },
+    {
+      "title": "struct 是值语义：赋值、传参、返回都是整块拷贝",
+      "body": "`struct` 是**值类型**，不是引用：`b = a;`、`f(a)`、`return a` 三处都是把整个结构体拷一份。拷的是成员的值，**padding 里的字节不受约束**——实现可以逐成员拷，也可以整块 `memcpy`。\n\n由此有两个后果。其一，改副本不影响原件：函数里写 `p.x = 1` 只改形参，调用方看到「什么都没发生」，必须写 `p->x = 1`。其二，传值要付拷贝代价：200 字节的结构体按值传参就在栈上再占 200 字节，深递归几千层就是几百 KB，撞上默认 1 MB 线程栈。所以约定俗成：**改字段传 `struct S *`，只读传 `const struct S *`**，后者既禁误写又省拷贝。\n\n**真实会犯的错误：用 `memcmp` 判断两个结构体是否相等。**\n- 形态：`if (memcmp(&a, &b, sizeof a) == 0)` 当作「内容相同」。\n- 表现：字段逐一相等却被判为不等；换编译器、换优化级别，甚至只是赋值路径不同，结果都会变。\n- 为什么容易发生：`memcmp` 看起来就是「比较两块内存」，padding 却是看不见的——a 来自 `malloc`（脏字节）、b 来自 `{0}`（全零），逐字节比较必然失败。要判等就逐成员比；先 `memset` 清零再赋值只让 padding 稳定为 0，不是标准保证。",
+      "code": "// 本机无 C 工具链，以下为规范推导，未经实跑\n// 依据：ISO C11 §6.2.5（结构体是值类型）、§6.7.9（赋值按成员拷贝值）\n#include <stdio.h>\n\nstruct Point {\n    int  x;\n    int  y;\n    char tag;   /* 不对称的尾部成员，顺带制造填充 */\n};\n\nstatic void by_value(struct Point p) {   /* 形参是副本 */\n    p.x = 999;\n    p.tag = 'V';\n}\n\nstatic void by_pointer(struct Point *p) { /* 只写一个字段，调用方可见 */\n    p->x = 999;\n}\n\nstatic void read_only(const struct Point *p) { /* const：写不进去，也不必拷贝 */\n    printf(\"read_only 看到 x=%d tag=%c\\n\", p->x, p->tag);\n}\n\nint main(void) {\n    struct Point a = {1, 2, 'A'};\n    struct Point b = {0};\n\n    b = a;                       /* 整块拷贝：b 的成员与 a 相同 */\n    printf(\"b.x=%d b.y=%d b.tag=%c\\n\", b.x, b.y, b.tag);\n\n    by_value(a);                 /* 改的是副本，a 原地不动 */\n    printf(\"by_value 之后 a.x=%d a.tag=%c\\n\", a.x, a.tag);\n\n    by_pointer(&a);              /* 传地址，a.x 真的变了 */\n    printf(\"by_pointer 之后 a.x=%d\\n\", a.x);\n\n    read_only(&a);\n    return 0;\n}\n\n// 预期输出（按上述前提推导，未经实跑）：\n//   b.x=1 b.y=2 b.tag=A\n//   by_value 之后 a.x=1 a.tag=A\n//   by_pointer 之后 a.x=999\n//   read_only 看到 x=999 tag=A\n// 注意：b = a 之后两个对象逐成员相等，但 padding 字节是否一致不在标准保证之内\n",
+      "codeLang": "c",
+      "tips": [
+        "`b = a` 只保证成员值相同，padding 未必一起拷；要逐字节稳定，先 `memset` 清零再逐字段赋值。",
+        "参数写成 `const struct S *` 有两个收益：不复制整块数据，且把「误写只读数据」变成编译错误。",
+        "结构体里带数组或大缓冲区（几十字节以上）时几乎总该传指针；这是性能约定，不是风格问题。"
+      ],
+      "pitfalls": [
+        "`if (memcmp(&a, &b, sizeof a) == 0)` 判等：padding 不同就误判，测试环境越干净越容易掩盖。",
+        "写了 `void config_init(struct Config c)` 并在里面赋值，以为初始化了调用方的配置——调用方拿到的是原来那份。",
+        "深递归函数里按值收大结构体：每层一次拷贝，栈帧翻倍，Windows 默认 1 MB 线程栈很快见底。"
+      ]
+    },
+    {
+      "title": "union 是共享内存：先写哪个成员，就只能读哪个",
+      "body": "`union` 的成员**不是各自一块空间，而是同一块**：全部从偏移 0 开始，大小取最大的那个成员，再按最大的对齐向上取整。`union { int i; float f; char s[10]; }` 在 64 位 x86-64 + 常见 ABI 下是 12 字节（s 的 10 字节被 4 字节对齐补到 12），三个成员地址相同。\n\n写一个成员、读另一个成员叫**类型双关**（type punning）。C11 §6.5.2.3 把这种行为描述为「把对象表示重新解释为新类型」；规范真正给出明确保证的只有两种：读回**刚写入的同一个成员**，以及第 6 段那条「多个结构体共享**共同初始序列**时，可以查看任何成员的那部分前缀」。其余情形结果依赖字节序与表示——同一段代码在大端机器上给出另一个数。\n\n所以 union 的惯用法不是「省内存的万能容器」，而是**可判别联合**（tagged union）：配一个 `enum` tag 记录「现在有效的是哪个成员」，读取前先查 tag。C 不会替你维护它，也不会自动清零。\n\n**真实会犯的错误：先在 union 里写 `float`，再读 `int` 当整数用。**\n- 形态：`u.f = 1.0f; printf(\"%d\", u.i);`，本意是「看看 float 的位模式」。\n- 表现：得到 1065353216（IEEE-754 下 1.0f 的位模式）；换到大端平台或把成员改成 `double`，数就完全不同，极端情况下撞上 trap representation。\n- 为什么容易发生：小端机器上这段代码一直「对」，于是被当成可移植技巧抄进序列化代码；换架构时整体错位。要位模式就用 `memcpy` 到 `unsigned char` 数组再逐字节看。",
+      "code": "// 本机无 C 工具链，以下为规范推导，未经实跑\n// 依据：ISO C11 §6.5.2.3（union 成员存取、类型双关与共同初始序列）、§6.7.2.1（union 大小）\n// 前提：64 位 x86-64 + 常见 ABI、小端、IEEE-754\n#include <stdio.h>\n\nunion Value {\n    int   i;\n    float f;\n    char  s[10];     /* 10 字节，被 int/float 的 4 字节对齐补到 12 */\n};\n\nenum Kind { KIND_INT, KIND_FLOAT };   /* tag：记录当前有效成员 */\n\nstruct Tagged {\n    enum Kind   kind;\n    union Value v;\n};\n\nstatic void print_tagged(const struct Tagged *t) {\n    switch (t->kind) {               /* 先判 tag，再读联合体 */\n    case KIND_INT:\n        printf(\"int   = %d\\n\", t->v.i);\n        break;\n    case KIND_FLOAT:\n        printf(\"float = %.1f\\n\", (double)t->v.f);\n        break;\n    }\n}\n\nint main(void) {\n    printf(\"sizeof(union Value) = %zu, sizeof(int) = %zu\\n\",\n           sizeof(union Value), sizeof(int));\n\n    struct Tagged a = { KIND_INT,   { .i = 42 } };\n    struct Tagged b = { KIND_FLOAT, { .f = 1.5f } };\n    print_tagged(&a);\n    print_tagged(&b);\n\n    /* 类型双关：写 f 读 i。结果依赖字节序与 float 表示，不可移植 */\n    union Value u;\n    u.f = 1.0f;\n    printf(\"u.f 写入后读 u.i = %d （重解释的产物，不是可移植结论）\\n\", u.i);\n    return 0;\n}\n\n// 预期输出（按上述前提推导，未经实跑）：\n//   sizeof(union Value) = 12, sizeof(int) = 4\n//   int   = 42\n//   float = 1.5\n//   u.f 写入后读 u.i = 1065353216\n// 提醒：最后一行只在小端 + IEEE-754 下成立，换平台不保证\n",
+      "codeLang": "c",
+      "tips": [
+        "读 `union` 前先 `switch` tag，是唯一能保证「读到刚写进去的成员」的写法。",
+        "`union` 不记录当前哪个成员有效，也不清零；tag 和清零都是调用方的责任。",
+        "想打印位模式用 `memcpy` 拷进 `unsigned char buf[sizeof x]`，不要靠 union 双关——后者依赖字节序与表示。"
+      ],
+      "pitfalls": [
+        "写 `u.f` 读 `u.i` 当整数位模式用：小端机器上「总是对」，换架构或换成员类型就全错。",
+        "以为 `sizeof(union)` 就是最大成员的原样大小：还要按最大对齐向上取整（`char[10]` + `int` 是 12 而非 10）。",
+        "联合体里放了指针成员，切到小成员后又去 `free` 那个指针：读到的是被覆写的垃圾值。"
+      ]
+    },
+    {
+      "title": "灵活数组成员与位域：能用的地方很窄",
+      "body": "**灵活数组成员**（flexible array member）是结构体的最后一个成员，写成 `T data[]`：没有元素个数，`sizeof` 里不含数据，只含前面那些成员。C11 §6.7.2.1 第 18 段允许它前面留尾部填充，结构体大小可能略大于 `offsetof(struct S, data)`。\n\n它唯一的正确用法是配合堆：`struct Vec *v = malloc(sizeof *v + n * sizeof v->data[0]);`，再赋值 `v->len = n`，然后才能碰 `v->data[i]`。写成栈上变量、或只 `malloc(sizeof(struct Vec))`，data 后面一个字节都没有。\n\n**位域**（bit-field）方向相反：把若干窄字段塞进同一个分配单元，例如 `unsigned ready : 1;`。省空间是真的，代价是**布局由实现定义**——C11 §6.7.2.1 把分配单元大小、位序（字节内从哪端排）、能否跨分配单元全交给实现，所以位域只适合进程内的紧凑标志，不能直接 `memcpy` 落盘或上网。\n\n**真实会犯的错误：用 `sizeof` 算灵活数组成员的总长度。**\n- 形态：`struct Msg { size_t n; int data[]; };` 之后 `malloc(sizeof(struct Msg))`，或以为「结构体里有数组就有空间」。\n- 表现：堆上越界写，破坏分配器元数据；崩溃点常在几百行之后的一次 `free`，看起来毫无关系。\n- 为什么容易发生：data 明明声明成数组，`sizeof` 却把它算成 0——「结构体里有数组所以有空间」是最自然的错觉。",
+      "code": "// 本机无 C 工具链，以下为规范推导，未经实跑\n// 依据：ISO C11 §6.7.2.1（灵活数组成员、位域的布局由实现定义）、§7.22.3（malloc 契约）\n// 前提：64 位 x86-64 + 常见 ABI（size_t 8 字节）\n#include <stdio.h>\n#include <stdlib.h>\n\nstruct Vec {\n    size_t len;\n    double data[];       /* 灵活数组成员：sizeof 不含它 */\n};\n\nstruct Flags {           /* 位域：分配单元与位序由实现定义 */\n    unsigned ready : 1;\n    unsigned mode  : 3;\n};\n\nint main(void) {\n    const size_t n = 4;\n\n    /* 正确：一次要下「头部 + n 个元素」，空间连续 */\n    struct Vec *v = malloc(sizeof *v + n * sizeof v->data[0]);\n    if (v == NULL) {                 /* malloc 契约允许失败 */\n        return 1;\n    }\n    v->len = n;\n    for (size_t i = 0; i < n; i++) {\n        v->data[i] = (double)i * 1.5;\n    }\n    printf(\"sizeof(struct Vec) = %zu, data 偏移 = %zu\\n\",\n           sizeof(struct Vec), (size_t)((char *)v->data - (char *)v));\n    printf(\"len = %zu, data[3] = %.1f\\n\", v->len, v->data[3]);\n\n    free(v);                         /* 数据与头部同一块，只 free 一次 */\n    v = NULL;\n\n    /* 错误形态（只作对照，不要照抄）：\n         struct Vec w;                栈上只有头部\n         w.len = n; w.data[0] = 1.0;  越界写栈，UB\n         malloc(sizeof(struct Vec)) 后再写 data[i]：堆越界  */\n\n    struct Flags f = { 1u, 5u };\n    printf(\"sizeof(struct Flags) = %zu, ready = %u, mode = %u\\n\",\n           sizeof(struct Flags), f.ready, f.mode);\n    /* 把 f 的内存整块 fwrite/send 出去，字段含义随编译器变化 —— 不可移植 */\n    return 0;\n}\n\n// 预期输出（按上述前提推导，未经实跑）：\n//   sizeof(struct Vec) = 8, data 偏移 = 8\n//   len = 4, data[3] = 4.5\n//   sizeof(struct Flags) = 4, ready = 1, mode = 5\n// 说明：sizeof(struct Vec) 只有 8 字节；4 个 double 的 32 字节必须靠 malloc 一起要来\n",
+      "codeLang": "c",
+      "tips": [
+        "分配公式固定写成 `malloc(sizeof *p + n * sizeof p->data[0])`，比手算字节数安全，改成员类型时也不用重算。",
+        "`sizeof(struct S)` 对灵活数组成员只算到 data 之前（含尾部填充），拿它当头部长度是保守但正确的。",
+        "要落盘或上网，先把位域字段转成 `uint8_t`/`uint32_t`，再显式按字节序编码；别指望位域的内存长得像协议。"
+      ],
+      "pitfalls": [
+        "`malloc(sizeof(struct Vec))` 之后循环写 `data[i]`：堆越界，破坏分配器记账，崩溃点漂移。",
+        "把含位域的结构体整块 `fwrite`/`send` 出去：位序与分配单元由实现定义，换编译器后字段全乱。",
+        "对灵活数组成员单独 `free(v->data)`：它不是独立块，重复释放或释放内部指针都是 UB。"
+      ]
+    }
+  ]
+}

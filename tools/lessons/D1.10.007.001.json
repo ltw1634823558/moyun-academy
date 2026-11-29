@@ -1,0 +1,102 @@
+{
+  "kp_id": "D1.10.007.001",
+  "sections": [
+    {
+      "title": "unique_ptr：独占所有权，运行时零开销",
+      "body": "`std::unique_ptr<T>` 里只有一个 `T*`：默认删除器 `std::default_delete<T>` 是空类，靠**空基类优化**压掉，libstdc++ 与 MSVC 上 `sizeof(std::unique_ptr<T>) == sizeof(T*)`。拷贝构造与拷贝赋值是**删除的**，「两个对象同时拥有同一块资源」在类型层面构造不出来；转移只能显式 `std::move`，源指针被置空。\n\n差别体现在**失败方式**上：裸指针漏写 `delete` 是泄漏、多写一次是 double free，都得等运行时才暴露；而 `auto b = a;`、按值传参、进容器的拷贝分支在 `unique_ptr` 下全都**编译不过**，报错就指向出错那一行。D1.10.004.001 说过「手写析构就得补齐拷贝」；拿 `unique_ptr` 当成员，隐式拷贝自动被删除，rule of zero 免费成立，误拷贝从运行时崩溃变成编译错误。\n\n`std::make_unique<T>(args...)`（C++14 起）是默认写法：分配与接管在同一个表达式里完成，没有「裸指针已存在、还没人负责」的窗口。它不可共享，删除器也不做类型擦除，跨模块转移时删除器类型必须一致。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[util.smartptr.unique]（拷贝构造/拷贝赋值被删除，移动后源为空）、\n//   §[expr.delete]（默认删除器执行 delete p）、§[class.mem]（空基类不占空间）\n#include <iostream>\n#include <memory>\n#include <utility>\n\nstruct Widget {\n    explicit Widget(int i) : id(i) {}\n    ~Widget() { std::cout << \"析构 Widget(\" << id << \")\" << std::endl; }\n    int id;\n};\n\nvoid consume(std::unique_ptr<Widget> p) {      // 按值接：签名就是「交出来」\n    std::cout << \"接管 id=\" << p->id << std::endl;\n}                                              // p 在这里析构\n\nvoid observe(const Widget& w) {                // 引用：只是借用\n    std::cout << \"只看 id=\" << w.id << std::endl;\n}\n\nint main() {\n    std::cout << \"sizeof(Widget*)=\" << sizeof(Widget*)\n              << \" sizeof(unique_ptr<Widget>)=\" << sizeof(std::unique_ptr<Widget>)\n              << std::endl;\n\n    std::unique_ptr<Widget> a = std::make_unique<Widget>(1);\n    // std::unique_ptr<Widget> bad = a;            // 编译错误：拷贝构造被删除\n    std::unique_ptr<Widget> b = std::move(a);      // 转移所有权，a 被置空\n    std::cout << \"转移后 a \" << (a ? \"非空\" : \"为空\")\n              << \"，b->id=\" << b->id << std::endl;\n\n    observe(*b);                                   // 计数、所有权都不变\n    consume(std::move(b));                         // 之后 b 为空\n    std::cout << \"consume 之后 b \" << (b ? \"非空\" : \"为空\") << std::endl;\n    return 0;\n}\n\n// 预期输出（依据 §[util.smartptr.unique] 的移动语义与 §[expr.delete] 的删除方式）：\n//   sizeof(Widget*)=8 sizeof(unique_ptr<Widget>)=8   <- 64 位；空删除器被空基类优化压掉，\n//                                                       具体字节数标准不规定，随 ABI 变化\n//   转移后 a 为空，b->id=1\n//   只看 id=1\n//   接管 id=1\n//   析构 Widget(1)\n//   consume 之后 b 为空\n//   注意「析构 Widget(1)」的位置：发生在 consume 返回时，不在 main 末尾。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "把 `unique_ptr` 当默认的成员类型：它会自动删掉隐式拷贝，误拷贝变成编译错误，比手写 `= delete` 更早生效、也更难漏。",
+        "想验证零开销就打印一次 `sizeof(std::unique_ptr<T>)` 与 `sizeof(T*)` 对比，别把结论写在注释里当传说——不同标准库、不同删除器会给出不同数字。",
+        "自定义删除器会撑大 `unique_ptr`：`std::unique_ptr<FILE, int(*)(FILE*)>` 里真存了一个函数指针。要留住零开销就把无状态删除器写成空类（`struct FileCloser { void operator()(FILE*) const; };`）。"
+      ],
+      "pitfalls": [
+        "`return std::move(p);` 里的 `std::move` 多余且有害：它把返回值变成右值引用表达式，可能挡住返回值优化，直接 `return p;` 就好。",
+        "移动之后还解引用原指针：`p` 已是空指针，`p->id` 是 UB（常见表现是立刻崩溃，这一点反倒比泄漏好定位）。",
+        "给单个对象的 `unique_ptr<T>` 用下标 `p[0]`：它没有数组语义，要下标就必须显式写 `unique_ptr<T[]>`。"
+      ]
+    },
+    {
+      "title": "传参形状决定语义：const T&、按值加 move，还是工厂返回",
+      "body": "同一个「把对象交给函数」有三种形状，说的是三件事：\n\n- `void use(const Widget& w)`：**借用**，调用方的 `unique_ptr` 之后照样有效。\n- `void take(std::unique_ptr<Widget> w)`：**交出**，调用点必须写 `take(std::move(p))`，签名与调用点同时声明了「之后 `p` 是空的」。\n- 返回 `std::unique_ptr<Widget>`：**新建并移交**，工厂函数的正确形状，多条 `return` 路径天然不泄漏。\n\n按值加 `std::move` 比 `unique_ptr<T>&&` 好读：转移写在调用点上，`git grep std::move` 能列出全部转移点。最坏的形状是 `void take(Widget* p)` 再在函数体里 `delete p`——签名看着像借用，实际是接管。\n\n异常安全的窗口也在这一节：`Widget* raw = new Widget(1);` 之后再 `throw`，中间那段 `raw` 没有主人；`std::make_unique<Widget>(1)` 把 `new` 与接管合成一个动作，窗口不存在。C++17 把函数实参求值收成「不确定顺序」，`f(unique_ptr<T>(new T), g())` 这个经典漏点被关掉，但「先落进裸指针变量」的写法照样会漏。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[intro.execution]（函数实参的求值是不确定顺序的，一个实参完整求值后\n//   才轮到下一个）、§[util.smartptr.unique]；make_unique 自 C++14 起进入标准库\n#include <iostream>\n#include <memory>\n#include <stdexcept>\n\nstruct Widget {\n    explicit Widget(int i) : id(i) { std::cout << \"构造 Widget(\" << id << \")\" << std::endl; }\n    ~Widget() { std::cout << \"析构 Widget(\" << id << \")\" << std::endl; }\n    int id;\n};\n\nvoid leaky(bool boom) {                 // 故意演示：这条路径会漏一块\n    Widget* raw = new Widget(1);        // 窗口打开：裸指针已存在，还没有主人\n    if (boom) {\n        throw std::runtime_error(\"这里抛出，raw 再也没人 delete\");\n    }\n    std::unique_ptr<Widget> owner(raw); // 走到这里窗口才关闭\n}\n\nvoid safe(bool boom) {                  // 同样的分支，没有窗口\n    std::unique_ptr<Widget> owner = std::make_unique<Widget>(2);\n    if (boom) {\n        throw std::runtime_error(\"抛出时 owner 已经在管着它\");\n    }\n}\n\nstd::unique_ptr<Widget> factory(bool early) {   // 工厂：多条返回路径都不泄漏\n    std::unique_ptr<Widget> p = std::make_unique<Widget>(3);\n    if (early) {\n        return nullptr;                 // p 析构，Widget(3) 立刻被回收\n    }\n    return p;                           // 隐式移动，p 之后为空\n}\n\nint main() {\n    try {\n        leaky(true);\n    } catch (const std::exception& e) {\n        std::cout << \"leaky: \" << e.what() << std::endl;\n    }\n    try {\n        safe(true);\n    } catch (const std::exception& e) {\n        std::cout << \"safe: \" << e.what() << std::endl;\n    }\n\n    auto p = factory(true);\n    std::cout << \"factory(true) 返回\" << (p ? \"非空\" : \"空\") << std::endl;\n    auto q = factory(false);\n    std::cout << \"factory(false) 返回 id=\" << q->id << std::endl;\n    return 0;\n}\n\n// 预期输出（依据 §[except.ctor]：栈展开时对每个已完整构造的自动对象调用析构）：\n//   构造 Widget(1)\n//   leaky: 这里抛出，raw 再也没人 delete\n//   （Widget(1) 始终没有析构 —— raw 这块内存泄漏，正是本节要说明的窗口）\n//   构造 Widget(2)\n//   析构 Widget(2)                     <- owner 已完整构造，展开时被析构\n//   safe: 抛出时 owner 已经在管着它\n//   构造 Widget(3)\n//   析构 Widget(3)                     <- factory(true) 的 early return 让 p 析构\n//   factory(true) 返回空\n//   构造 Widget(3)\n//   factory(false) 返回 id=3\n//   析构 Widget(3)                     <- main 返回时 q 析构\n",
+      "codeLang": "cpp",
+      "tips": [
+        "判断要不要接管，只看函数体里有没有把这个指针存起来（成员、容器、回调）；只读一遍就返回的一律收 `const T&`。",
+        "工厂返回 `unique_ptr`，调用方需要共享时再写 `std::shared_ptr<T> sp = factory();`——这是少有的、既接管又不会造出第二套控制块的安全入口。",
+        "`take(std::unique_ptr<Widget>)` 的签名允许传 `nullptr`，想拒绝空指针就在第一行判空并抛出，别让调用方去猜。"
+      ],
+      "pitfalls": [
+        "为了「省一次拷贝」把参数写成 `std::unique_ptr<Widget>&&`：开销和按值加 move 一样，但调用点看不出所有权转移，可读性白丢。",
+        "拿 `release()` 当 `move` 用：`Widget* raw = p.release();` 之后又回到手工 `delete`，前面用智能指针的意义全没了。",
+        "构造函数里写成 `p_(p)` 而不是 `p_(std::move(p))`：`unique_ptr` 成员根本编译不过——这是好事，不要为了「让它编过」把成员退回裸指针。"
+      ]
+    },
+    {
+      "title": "shared_ptr：计数在控制块里，不在对象里",
+      "body": "`std::shared_ptr<T>` 是**两个指针**大小：一个指向对象，一个指向**控制块**。控制块里放强计数、弱计数、删除器与分配器，全部类型擦除——`shared_ptr<Base>` 能记住 `Derived` 的删除器靠的就是它，D1.10.004.001 末尾 `shared_ptr<Base>(new Derived)` 那个坑的根也在这里。\n\n对象自身**不含**计数。所以把裸指针交给 `shared_ptr` 必然**新建一个控制块**：裸指针那头没有任何登记，谁也不知道这个地址已经被谁数着了——第五节那个 double free 就是这么长出来的。\n\n`std::make_shared<T>(args...)` 把对象与控制块放进**同一次分配**：少一次分配，两者相邻，计数与对象常落在同一批 cache line 上。代价是一个延迟——强计数归零时对象照常析构，内存却要等弱计数也归零才归还。\n\n线程上分两句话说：**计数增减是原子的**，各线程拷贝、销毁自己的副本不会把计数搞坏；但 `*p` 与 `p->field = x` 完全不受保护。原子计数不是对象线程安全。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[util.smartptr.shared]（控制块持有强/弱计数与删除器，use_count 仅供调试）、\n//   §[util.smartptr.shared.create]（make_shared 一次分配对象与控制块）\n#include <iostream>\n#include <memory>\n\nstruct Resource {\n    explicit Resource(int i) : id(i) { std::cout << \"构造 Resource(\" << id << \")\" << std::endl; }\n    ~Resource() { std::cout << \"析构 Resource(\" << id << \")\" << std::endl; }\n    int id;\n};\n\nint main() {\n    std::cout << \"sizeof(Resource*)=\" << sizeof(Resource*)\n              << \" sizeof(unique_ptr)=\" << sizeof(std::unique_ptr<Resource>)\n              << \" sizeof(shared_ptr)=\" << sizeof(std::shared_ptr<Resource>)\n              << std::endl;\n\n    std::shared_ptr<Resource> a = std::make_shared<Resource>(1);\n    std::cout << \"make_shared 之后 use_count=\" << a.use_count() << std::endl;\n    {\n        std::shared_ptr<Resource> b = a;      // 拷贝：只有计数变化，控制块复用\n        std::cout << \"b 在作用域内 use_count=\" << a.use_count() << std::endl;\n    }\n    std::cout << \"b 离开作用域 use_count=\" << a.use_count() << std::endl;\n\n    std::weak_ptr<Resource> w = a;            // 只增弱计数，不影响对象存活\n    std::cout << \"挂了 weak_ptr 之后 use_count=\" << a.use_count() << std::endl;\n\n    a.reset();                                // 强计数归零 -> 对象立即析构\n    std::cout << \"reset 之后 lock() \" << (w.lock() ? \"成功\" : \"得到空指针\") << std::endl;\n    return 0;\n}\n\n// 预期输出（依据 §[util.smartptr.shared] 的计数语义）：\n//   sizeof(Resource*)=8 sizeof(unique_ptr)=8 sizeof(shared_ptr)=16\n//     <- 64 位常见实现：裸指针与 unique_ptr 同宽，shared_ptr 是「对象指针 + 控制块指针」\n//   构造 Resource(1)\n//   make_shared 之后 use_count=1\n//   b 在作用域内 use_count=2\n//   b 离开作用域 use_count=1\n//   挂了 weak_ptr 之后 use_count=1        <- 弱计数不进入 use_count()\n//   析构 Resource(1)                      <- a.reset() 时强计数归零，对象立刻析构\n//   reset 之后 lock() 得到空指针\n//   注：make_shared 那次分配的内存此刻还没还给分配器，要等 w 也消失。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "`sizeof(std::shared_ptr<T>)` 在常见实现上是两个指针，比 `unique_ptr` 大一倍；容器里存几百万个 `shared_ptr` 时，这个差值本身就是设计信号。",
+        "`use_count()` 只用于调试与断言：标准明确说它主要供调试，多线程下这个瞬时快照没有参考价值。",
+        "`make_shared` 不吃自定义删除器；`FILE*`、`SDL_Texture*` 这类资源只能写 `shared_ptr<T>(raw, deleter)`，此时对象与控制块是两次分配。"
+      ],
+      "pitfalls": [
+        "以为 `shared_ptr` 线程安全就能并发写对象：两个线程各自 `p->count++` 依然是数据竞争，原子的只有计数。",
+        "把 `shared_ptr` 塞进全局单例当缓存，指望它自动清理：全局变量活到进程退出，强计数永不归零，等于泄漏。",
+        "只看 `use_count()==1` 就断定「没有别人共享」：那是瞬时值，别的线程可能刚拷走一份，判断与使用之间就变了。"
+      ]
+    },
+    {
+      "title": "循环引用与 weak_ptr：让环自己断掉",
+      "body": "两个对象互相持有 `shared_ptr`，是「计数永远到不了零」的最短路径：`A` 的强计数由 `B` 的成员撑着，`B` 的由 `A` 撑着。函数返回时栈上两个 `shared_ptr` 都销毁了，可计数各自还剩 1，谁都无法先析构——两个对象连同它们持有的资源一起泄漏。\n\n这类形状不显眼：父节点存 `vector<shared_ptr<Child>>`、子节点为回调又存 `shared_ptr<Parent>`；观察者列表里双方互持；图的双向边。表现是内存曲线阶梯上涨不回落，而 valgrind / ASan 只报 *still reachable*，很容易被当成「还有全局引用」放过去。\n\n修法是把环上**一条**边降级成 `std::weak_ptr`：只增弱计数，不阻止对象销毁；用时 `lock()` 提升成 `shared_ptr`，对象还活着就拿到一个安全的临时强引用，已销毁就得到空指针——所以 `lock()` 的结果**必须判空**，从「还活着」到「你用上它」之间就是竞态窗口。\n\n除打断环，`weak_ptr` 还有两个正经用途：**缓存**（命中就 `lock()`，已被回收就重建）与**观察者**（被观察者不该决定观察者的寿命）。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[util.smartptr.shared]（强计数归零即析构对象）、\n//   §[util.smartptr.weak]（weak_ptr 只增弱计数，lock() 在对象已销毁时返回空 shared_ptr）\n#include <iostream>\n#include <memory>\n#include <string>\n#include <utility>\n\nstruct Node {\n    std::string name;\n    std::shared_ptr<Node> strong;   // 环上这条边是强引用\n    std::weak_ptr<Node> weak;       // 修法：这条边降级成弱引用\n    explicit Node(std::string n) : name(std::move(n)) {\n        std::cout << \"构造 \" << name << std::endl;\n    }\n    ~Node() { std::cout << \"析构 \" << name << std::endl; }\n};\n\nint main() {\n    auto a = std::make_shared<Node>(\"A\");\n    auto b = std::make_shared<Node>(\"B\");\n    a->strong = b;                  // A 强持有 B\n    b->strong = a;                  // B 强持有 A，环成立\n    std::cout << \"环成立后 use_count: a=\" << a.use_count()\n              << \" b=\" << b.use_count() << std::endl;\n\n    // 演示到此为止：不手动打断的话，A 与 B 要到进程退出才被回收，也就是泄漏。\n    a->strong.reset();\n    b->strong.reset();\n    std::cout << \"打断一条边后 a.use_count=\" << a.use_count() << std::endl;\n\n    {   // 修法：一条强边 + 一条弱边\n        auto c = std::make_shared<Node>(\"C\");\n        auto d = std::make_shared<Node>(\"D\");\n        c->strong = d;\n        d->weak = c;                // 弱引用不计入强计数\n        std::cout << \"weak 边不撑活对象：c.use_count=\" << c.use_count() << std::endl;\n        if (auto got = d->weak.lock()) {          // 提升：成功\n            std::cout << \"lock() 拿到 \" << got->name << std::endl;\n        }\n        c.reset();                                // C 只剩弱引用 -> 立即析构\n        std::cout << \"c 销毁后 lock() \"\n                  << (d->weak.lock() ? \"仍成功\" : \"得到空指针\") << std::endl;\n    }\n    return 0;\n}\n\n// 预期输出（依据强计数归零即析构、弱计数只影响控制块回收）：\n//   构造 A\n//   构造 B\n//   环成立后 use_count: a=2 b=2        <- 各多出对方那一条强边\n//   打断一条边后 a.use_count=1\n//   构造 C\n//   构造 D\n//   weak 边不撑活对象：c.use_count=1\n//   lock() 拿到 C\n//   析构 C\n//   c 销毁后 lock() 得到空指针\n//   析构 D（在作用域结束时）\n//   若把 main 里那两行 reset 删掉，输出里就不会出现「析构 A」「析构 B」——那就是泄漏。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "设计阶段就问一句：这两个对象谁该活得更久？答案决定哪条边写成 `weak_ptr`。",
+        "`if (auto p = w.lock()) p->notify();` 把生命周期收进一个 `if` 作用域，比先存成成员再判空安全得多。",
+        "`weak_ptr` 没有 `operator->`，这是刻意的：不 `lock()` 就拿不到指针，编译器逼你先处理「对象可能已经没了」。",
+        "缓存用 `weak_ptr` 的好处是自愈：对象被别人销毁后，下一次 `lock()` 失败就重建，不需要额外的通知机制。"
+      ],
+      "pitfalls": [
+        "写 `w.lock()->foo()` 不判空：对象已销毁时 `lock()` 返回空 `shared_ptr`，解引用立刻崩溃。",
+        "把环上两条边都改成 `weak_ptr`：对象可能在任何时刻消失，两个方向的访问都得 `lock()`，原本「父拥有子」的关系也表达不出来了。",
+        "在循环里反复 `lock()` 同一个 `weak_ptr`：每次都是一次原子操作，正确写法是提升一次、用局部变量用完即止。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错",
+      "body": "**一、同一个裸指针构造两次 `shared_ptr`。** `Widget* raw = new Widget(1); std::shared_ptr<Widget> a(raw); std::shared_ptr<Widget> b(raw);` 有了两套互不知情的控制块，各自计数 1，各自在结束时 `delete raw`——double free；`std::shared_ptr<Widget>(a.get())` 是同一个错的变体。易犯是因为把 `shared_ptr` 当成「会数数的指针」，以为它认得地址；它认的是**控制块**。要传出自己的 `shared_ptr`，用 `enable_shared_from_this` 的 `shared_from_this()`。\n\n**二、环上全是强引用。** 上一节拆过机制，这里只说症状：程序不崩，只在长跑里内存阶梯上涨，压测两小时才发现，sanitizer 还只报 *still reachable*。\n\n**三、把智能指针当普通指针传和存。** `void hot(std::shared_ptr<Config>)` 每调用一次两次原子加减，热点路径上这些计数在跨核 cache line 上互相争用，profile 里 `__atomic_add_fetch` 会异常显眼；函数内部不需要延长生命周期就写 `const Config&` 或 `Config*`。同族错误是 `std::vector<std::unique_ptr<Widget>> v; v.push_back(v[0]);`——编译错误，要移出写 `std::move(v[0])`，要保留原件先 `clone()`。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[util.smartptr.shared.const]（从裸指针构造一定新建控制块）、\n//   §[util.smartptr.enab]（shared_from_this 复用已有控制块）、\n//   §[util.smartptr.shared.obs]（get 只借出不转移所有权）\n#include <iostream>\n#include <memory>\n#include <vector>\n\nstruct Widget {\n    explicit Widget(int i) : id(i) {}\n    ~Widget() { std::cout << \"析构 Widget(\" << id << \")\" << std::endl; }\n    int id;\n};\n\nstruct Self : std::enable_shared_from_this<Self> {   // 需要把自己交出去时\n    int id = 9;\n    std::shared_ptr<Self> me() { return shared_from_this(); }\n};\n\nvoid by_value(std::shared_ptr<Widget> p) {           // 拷贝一份进函数\n    std::cout << \"函数内 use_count=\" << p.use_count() << std::endl;\n}\n\nvoid by_ref(const Widget& w) {                       // 借用，计数不变\n    std::cout << \"只看 id=\" << w.id << std::endl;\n}\n\nint main() {\n    Widget* raw = new Widget(1);\n    // std::shared_ptr<Widget> x(raw);\n    // std::shared_ptr<Widget> y(raw);   // 第二套控制块：析构时 double free\n    std::shared_ptr<Widget> a(raw);      // 只交给一个主人\n    std::cout << \"a.use_count=\" << a.use_count() << std::endl;\n\n    // delete a.get();                   // 禁止：get() 借出的指针不归调用方\n    by_ref(*a);                          // 借用\n    by_value(a);                         // 拷贝：计数临时变 2\n    std::cout << \"回来后 a.use_count=\" << a.use_count() << std::endl;\n\n    auto s = std::make_shared<Self>();\n    std::cout << \"shared_from_this 复用控制块，use_count=\"\n              << s->me().use_count() << std::endl;\n\n    std::vector<std::unique_ptr<Widget>> v;\n    v.push_back(std::make_unique<Widget>(2));\n    std::unique_ptr<Widget> tmp = std::make_unique<Widget>(3);\n    // v.push_back(tmp);                 // 编译错误：unique_ptr 拷贝构造被删除\n    v.push_back(std::move(tmp));         // 转移：tmp 之后为空\n    std::cout << \"v.size=\" << v.size() << \"，tmp \" << (tmp ? \"非空\" : \"为空\") << std::endl;\n    return 0;\n}\n\n// 预期输出（依据 §[util.smartptr.shared.const] 与 §[util.smartptr.shared.obs]）：\n//   a.use_count=1\n//   只看 id=1\n//   函数内 use_count=2                  <- 按值传参多了一个临时主人\n//   回来后 a.use_count=1\n//   shared_from_this 复用控制块，use_count=2\n//   v.size=2，tmp 为空\n//   析构 Widget(2) / 析构 Widget(3) / 析构 Widget(1) / 析构 Self\n//   最后几行的先后依赖容器与局部对象的析构顺序，能断言的只有「每个对象恰好析构一次」。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "创建 `shared_ptr` 只留两个入口：`make_shared`，以及「马上被交给 `shared_ptr` 的那一个 `new` 表达式」；其它从裸指针构造的地方都值得停下来看一眼。",
+        "热点路径要共享只读配置，就传 `const std::shared_ptr<Config>&`：不增计数也不拷贝，比按值传便宜得多。",
+        "`vector<unique_ptr<T>>` 的遍历写 `for (const auto& p : v)`；写 `for (auto p : v)` 会直接编译失败，这正是 `unique_ptr` 在替你挡错。"
+      ],
+      "pitfalls": [
+        "`std::shared_ptr<T>(raw.get())` 与 `shared_ptr<T>(raw)` 一样致命：看起来「复用了已有对象」，实际又新建一个控制块。",
+        "在热点函数里 `return member_;`（`shared_ptr` 成员）而不是返回 `const T&`，每次调用两次原子操作，压测时才发现 QPS 掉了一截。",
+        "把同一个对象的两个 `shared_ptr`（来自两套控制块）分别存进两个模块的对象池，各自 `reset()` 时 double free；崩溃落在第二个模块的析构里，栈上看不出雷是构造时埋的。"
+      ]
+    },
+    {
+      "title": "选型：unique_ptr、shared_ptr、vector 各管什么",
+      "body": "选型的判断只有一条：**有几个主人**。\n\n- 一个主人、单个对象：`std::unique_ptr<T>`，零开销，析构点确定，工厂函数返回它。\n- 一个主人、**一组对象**：`std::vector<T>`。`unique_ptr<T[]>` 只是「记好长度的 `delete[]`」，没有 `size()`、没有迭代器、扩不了容，只有接 C 接口的裸数组才用它。\n- 多个主人、生命周期确实无法确定：`std::shared_ptr<T>`，付出的是控制块、原子计数和不再确定的析构点。\n- 多态对象进容器：`std::vector<std::unique_ptr<Base>>` 配基类虚析构（见 D1.10.004.001）。\n\n对照 D1.10.002.001：C 的所有权只写在注释与命名里（`xxx_create` / `xxx_destroy`），编译器一无所知；智能指针把同一份约定搬进类型与签名——`take(std::unique_ptr<T>)` 说「我会接管」，`const T&` 说「只是借用」。代价是默认选项变多：拿不准就顺手写 `shared_ptr`，控制块、原子计数与循环引用一起进来。默认答案应是 `unique_ptr`，`shared_ptr` 是需要论证的例外。",
+      "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[util.smartptr.unique]（unique_ptr<T[]> 的删除器是 delete[]）、\n//   §[container.requirements]（vector 提供 size/迭代器/扩容）、§[class.dtor]（虚析构）\n#include <iostream>\n#include <memory>\n#include <string>\n#include <vector>\n\nstruct Shape {\n    virtual ~Shape() = default;\n    virtual std::string name() const = 0;\n};\n\nstruct Circle : Shape {\n    std::string name() const override { return \"Circle\"; }\n};\n\nstruct Square : Shape {\n    std::string name() const override { return \"Square\"; }\n};\n\nstd::unique_ptr<Shape> make_shape(bool round) {   // 工厂返回 unique_ptr\n    if (round) {\n        return std::make_unique<Circle>();\n    }\n    return std::make_unique<Square>();\n}\n\nint main() {\n    std::vector<std::unique_ptr<Shape>> shapes;    // 多态对象进容器\n    shapes.push_back(make_shape(true));\n    shapes.push_back(make_shape(false));\n    for (const auto& s : shapes) {\n        std::cout << s->name() << \" \";\n    }\n    std::cout << std::endl;\n\n    std::vector<int> numbers{1, 2, 3};             // 一组对象：vector\n    numbers.push_back(4);\n    std::cout << \"numbers.size()=\" << numbers.size() << std::endl;\n\n    std::unique_ptr<int[]> raw_array(new int[4]{1, 2, 3, 4});   // 只在接 C 接口时用\n    std::cout << \"raw_array[3]=\" << raw_array[3] << std::endl;  // 没有 size()，长度自己记\n    return 0;   // 元素经基类虚析构删除，numbers 自己管缓冲，raw_array 走 delete[]\n}\n\n// 预期输出：\n//   Circle Square\n//   numbers.size()=4\n//   raw_array[3]=4\n//   依据：unique_ptr<T[]> 的删除器是 delete[]，所以 sizeof 仍是裸指针的大小，\n//   但它不提供 size()、迭代器与扩容——这就是数组默认选 vector 的理由。\n",
+      "codeLang": "cpp",
+      "tips": [
+        "先写 `unique_ptr`，等真的出现第二个主人再升级成 `shared_ptr`；反过来（共享降级成独占）几乎不会发生。",
+        "「可能为空」的借用参数用 `T*`，「一定存在」用 `const T&`；两者都比 `shared_ptr` 便宜，也都更明确。",
+        "把 `unique_ptr` 塞进 `struct` 当成员，析构、移动、异常安全全部由编译器生成，正好落到 D1.10.004.001 的 rule of zero。"
+      ],
+      "pitfalls": [
+        "为了「省一次分配」把 `shared_ptr` 换成 `unique_ptr`，代码里却还在调 `shared_from_this()`：没有控制块可复用，运行期直接抛 `bad_weak_ptr`。",
+        "用 `unique_ptr<T[]>` 存动态数组再手写一个 `size` 变量，拷贝、扩容、异常安全三件事全要自己做——`vector` 免费提供。",
+        "把 `shared_ptr` 当「默认智能指针」写进公共接口，调用方为了一次只读访问也要付控制块与原子计数的成本。"
+      ]
+    }
+  ]
+}

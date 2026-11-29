@@ -1,0 +1,84 @@
+{
+  "kp_id": "D1.13.004.001",
+  "sections": [
+    {
+      "title": "四个名字，两处差别",
+      "body": "`include`、`require`、`include_once`、`require_once` 名字像四种能力，差别只在两处：**文件找不到时怎么办**、**同一文件第二次出现时怎么办**。\n\n- **找不到文件**：`include` 抛一条 `E_WARNING`，脚本继续跑——真正致命的是后面那句 `Call to undefined function greet()`，错误位置被推到几百行外。\n- **`require` 找不到文件**：升级成 `E_COMPILE_ERROR` 级致命错误，脚本当场停止。\n\n`_once` 不改错误级别，只在已包含文件表里按**解析后的绝对路径**查重，命中就跳过：`./a.php` 与 `../inc/a.php` 只要 realpath 相同就算一次。\n\n真正的事故是**不写 `_once` 的重复包含**：同一文件被 `include` 两次就执行两遍，里面是 `function greet() {}` 时第二次直接 `Fatal error: Cannot redeclare greet()`。",
+      "code": "<?php\n// 本机无 PHP 工具链，以下为规范推导，未经实跑\n// 依据：PHP 8.3 手册「include」「require」；错误级别 E_WARNING / E_COMPILE_ERROR\n// ①②③④ 请各自单独运行，不要放在同一个请求里\n\n// ① include 找不到文件：警告 + 继续\nvar_dump(include __DIR__ . '/missing.php');   // 预期：Warning: include(...): Failed to open stream，随后 bool(false)，脚本继续\n\n// ② require 找不到文件：致命错误 + 停止\nrequire __DIR__ . '/missing.php';             // 预期：Fatal error: Failed opening required ...，后续代码不执行\n\n// ③ 同一文件 include 两次：函数被重定义\ninclude __DIR__ . '/helpers.php';             // helpers.php 里写着 function greet() {}\ninclude __DIR__ . '/helpers.php';             // 预期：Fatal error: Cannot redeclare greet()\n\n// ④ 换成 *_once：按已包含的绝对路径去重\ninclude_once __DIR__ . '/helpers.php';\ninclude_once __DIR__ . '/helpers.php';        // 预期：无输出、无报错，第二次直接跳过",
+      "codeLang": "php",
+      "tips": [
+        "`require` 只留给「没有它整个请求毫无意义」的文件：autoload、配置、路由；页面片段用 `include`，局部缺失不至于拖死整个响应。",
+        "`*_once` 的代价只是一次哈希查表，比事后排查 `Cannot redeclare` 便宜得多——库文件与片段依赖一律用它。",
+        "`include_once` 的去重靠路径，符号链接、大小写不同的挂载点可能绕过它，别把它当成「只执行一次」的保证。"
+      ],
+      "pitfalls": [
+        "把 `include` 的返回值当成功标志：被包含文件里写 `return false;` 时，包含成功但表达式的值是 `false`，`if (include ...)` 于是走进了失败分支。",
+        "用 `@` 把 include 的 warning 压掉：提示没了，`false` 还在，后面照样 `undefined function`，排查时间翻倍。",
+        "用 `include` 引入配置文件、热重载逻辑里又 include 一次，同一请求内直接炸 `Cannot redeclare`，而单入口的本地测试永远只走到一次。"
+      ]
+    },
+    {
+      "title": "包含是文本插入，不是导入",
+      "body": "`include` 不是 `import`：引擎把被包含文件的源码**粘贴到 `include` 语句的位置**再继续执行，两段代码共用同一张变量表，没有模块边界。\n\n- **变量会漏进来**：被包含文件里的 `$title`、`$db` 在包含处立刻可见；包含处先定义的变量，被包含文件也读得到。bug 由此而来——`layout.php` 里一句 `$title = '后台';` 静默覆盖控制器算好的标题，无警告无日志。\n- **函数和类是例外**：它们进全局符号表，不受作用域影响（所以重定义才报 `Cannot redeclare`）；在函数体内 include，被包含文件的变量只活在该函数的局部作用域。\n- **路径按三条路找**：先 `include_path`，再**调用脚本所在目录**，最后**当前工作目录**。FPM 入口与 cron 入口的 CWD 不同，同一句 `include 'config.php';` 一边成功一边 warning；用 `__DIR__ . '/config.php'` 才与入口无关。",
+      "code": "<?php\n// 本机无 PHP 工具链，以下为规范推导，未经实跑\n// 依据：PHP 8.3 手册 include 章节（作用域继承、文件查找顺序）、php.ini 指令 include_path\n// 预期结果见行内注释\n\n// —— 文件 A：page.php ——\n$title = '用户列表';\ninclude __DIR__ . '/partials/layout.php';\necho $title;                                  // 预期输出「后台」：layout 里的 $title 覆盖了它\n\n// —— 文件 B：partials/layout.php ——\n// <?php\n// $title = '后台';            // 与包含处同一张变量表，直接改写调用方的变量\n// echo '<nav>...</nav>';\n\n// —— 相对路径的查找顺序：include_path → 调用脚本目录 → CWD ——\ninclude 'config.php';                         // 预期：CWD 是项目根时成功；CWD 是 bin/ 时 Warning\ninclude __DIR__ . '/../config.php';           // 预期：与入口无关，始终命中同一文件",
+      "codeLang": "php",
+      "tips": [
+        "片段文件（layout / nav / footer）只读不写：要产出就返回字符串给调用方，别在片段里给全局变量赋值。",
+        "跨目录引用只用 `__DIR__`、`dirname(__DIR__)`，不要靠 `../` 数层级——文件一移动，层级就错。",
+        "在函数内部 include 时，被包含文件要碰外层变量必须显式 `global $x;`，否则它拿到的是一个未定义变量。"
+      ],
+      "pitfalls": [
+        "被包含文件末尾 `?>` 后面那一个换行会被当成输出，随后 `header()` 报 `headers already sent`；纯 PHP 文件结尾干脆不写 `?>`。",
+        "两个片段都写 `$errors` 却都不初始化，先包含的那个把值留给后一个，报错信息串到了别的表单上。",
+        "以为 `include` 的返回值能判断片段是否渲染成功：它返回被包含文件 `return` 的值，片段没 `return` 时只得到 `1`。"
+      ]
+    },
+    {
+      "title": "把 `$_GET` 拼进 include，就是交出文件系统",
+      "body": "`include $_GET['page'] . '.php';` 是教科书级的本地文件包含（LFI），危害不是「读文件」，而是**把任意文件当 PHP 执行**：\n\n- `?page=../../../../etc/passwd` 把 `passwd` 当纯文本吐出来；`?page=php://filter/convert.base64-encode/resource=../config/db` 连执行都不用，源码直接被 base64 打印。\n- 指向日志或上传目录更致命：`?page=/var/log/nginx/access.log`，只要攻击者能让日志里出现 `<?php system($_GET['c']); ?>`（写进 User-Agent 就够），LFI 当场变成远程代码执行。\n\n`allow_url_include` 默认 `Off`（PHP 8.3），`http://`、`data://` 通常打不通；但**本地包含不需要任何开关**，把这个默认值当防线是误解。\n\n可靠做法只有一条：**不让用户输入进入路径**——白名单把「键」映射到「绝对路径」，非法键直接 404；再用 `open_basedir` 钉死可访问目录。`basename()` 之类的过滤只是补丁。",
+      "code": "<?php\n// 本机无 PHP 工具链，以下为规范推导，未经实跑\n// 依据：PHP 8.3 手册 include（流包装器与路径解析）、php.ini 指令 allow_url_include / open_basedir\n// 载荷只作说明，不要在任何真实环境尝试\n\n// ✗ 危险：把参数拼进路径\n// ?page=../../../../etc/passwd  → 预期：把 /etc/passwd 当文本输出\n// ?page=php://filter/convert.base64-encode/resource=index → 预期：源码被 base64 打印\ninclude $_GET['page'] . '.php';\n\n// ✓ 白名单映射：用户只能选键，永远碰不到路径\n$pages = [\n    'home'  => __DIR__ . '/pages/home.php',\n    'about' => __DIR__ . '/pages/about.php',\n];\n$key = $_GET['page'] ?? 'home';\nif (!is_string($key) || !isset($pages[$key])) {\n    http_response_code(404);\n    exit;                                     // 预期：非法键在这里结束，落不到 include\n}\ninclude $pages[$key];\n\n// php.ini 侧的第二道闸\n// open_basedir = /var/www/app/               ← 挡住 ../ 与绝对路径逃逸\n// allow_url_include = Off                    ← 默认值；只管 http:// data://，挡不住 LFI",
+      "codeLang": "php",
+      "tips": [
+        "所有 include 的路径都在一个数组或 `switch` 里出现，评审时一眼扫完；散落在各控制器里的 `include $x` 就是审计黑洞。",
+        "`open_basedir` 配在 `php.ini`、vhost 或镜像里：如果攻击者已经能改运行时配置，这道闸本来就已经被绕过了。",
+        "上传目录、日志目录、session 目录不要落在可包含路径内——`open_basedir` 恰好能一次挡掉这三类。"
+      ],
+      "pitfalls": [
+        "只过滤 `../` 却忘了绝对路径：`?page=/etc/passwd` 根本不经过遍历。",
+        "白名单用 `in_array()` 却不校验类型：`?page[]=home` 让 `$_GET['page']` 变成数组，PHP 8 里 `$pages[$key]` 抛 `TypeError: Illegal offset type`，拿到 500 而不是 404。",
+        "把扩展名硬拼在用户输入后面（`. '.php'`）当防线——`?page=../uploads/shell` 拼出 `shell.php`，而上传接口刚好允许 `.php`。"
+      ]
+    },
+    {
+      "title": "手工 require 链换成自动加载",
+      "body": "类多起来以后，手工 `require` 变成另一种债：每个入口都得列全依赖、顺序不能错（父类先于子类）、删一个文件就 500。\n\n`spl_autoload_register()` 把「类名 → 文件」的映射交给回调，引擎在**第一次遇到未定义的类**时才调用它，于是「用到才加载」：一次请求里 200 个类只有 15 个被 `new`，就只读 15 个文件，省下的是这些文件的解析与编译开销。\n\nPSR-4 把规则标准化成「命名空间前缀 → 目录前缀」：前缀 `App\\` 对应 `src/`，`App\\Service\\Mailer` 落到 `src/Service/Mailer.php`，反斜杠换成分隔符。Composer 生成的 `vendor/autoload.php` 就是这套规则的成品，入口只写一行 `require __DIR__ . '/vendor/autoload.php';`。\n\n代价：自动加载把「文件找不到」从启动期推到运行期，类名拼错时拿到的是运行中的 `Class \"App\\Servcie\\Mailer\" not found`，所以 CI 里要跑一遍全量类可加载检查。",
+      "code": "<?php\n// 本机无 PHP 工具链，以下为规范推导，未经实跑\n// 依据：PHP 8.3 手册 spl_autoload_register；Composer 文档 PSR-4 与 autoload 章节\n// 预期结果见行内注释\n\nspl_autoload_register(function (string $class): void {\n    $prefix  = 'App\\\\';                       // 命名空间前缀，PSR-4 的 App\\ 前缀\n    $baseDir = __DIR__ . '/src/';             // 对应的源码目录\n\n    if (!str_starts_with($class, $prefix)) {\n        return;                               // 不是我的命名空间，交给下一个加载器\n    }\n    $relative = substr($class, strlen($prefix));\n    $file = $baseDir . str_replace('\\\\', '/', $relative) . '.php';\n\n    if (is_file($file)) {\n        require $file;                        // 预期：App\\Service\\Mailer → src/Service/Mailer.php\n    }\n});\n\n$mailer = new App\\Service\\Mailer();           // 预期：此刻才触发回调；没被 new 的类一个文件都不读\n\n// 真实项目里上面这段由 Composer 生成，入口只写一行：\n// require __DIR__ . '/vendor/autoload.php';",
+      "codeLang": "php",
+      "tips": [
+        "改完 `composer.json` 的 `autoload` 段必须 `composer dump-autoload`；生产环境加 `-o` 生成 classmap，省掉每次请求的文件系统探测。",
+        "文件名大小写与类名严格一致：Linux 上 `Mailer.php` 和 `mailer.php` 是两个路径，Windows 开发机永远不会暴露这个问题。",
+        "一个文件一个类，是自动加载能成立的前提；两个类塞进一个文件，第二个永远加载不到。"
+      ],
+      "pitfalls": [
+        "回调里先 `is_file()` 再 `require`；直接 require 会让拼错的类名变成 `Failed opening required`，把「类不存在」伪装成「文件权限问题」。",
+        "加载器里用 `include` 而不是 `require`：文件存在但读失败时得到的是二次错误「类不存在」，原始原因被吃掉。",
+        "在 `spl_autoload_register` 回调里抛异常又不捕获，堆栈指向加载器而不是调用点；加载不到就 `return`，交给下一个加载器。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误",
+      "body": "**坑一：相对路径 include，换入口就找不到文件。** 形态 `include 'config.php';`。表现：web 入口 `public/index.php` 正常，cron 里 `cd bin && php cleanup.php` 满屏 `Warning: include(config.php): Failed to open stream`。为什么容易发生：本地 `php -S` 的 CWD 恰好是项目根；部署后 FPM 与 cron 的 CWD 不同，只在特定入口暴露。\n\n**坑二：同一文件被包含两次，`Cannot redeclare`。** 形态：`header.php` 与 `footer.php` 各自 `include 'helpers.php'`，而它定义了函数。表现：`Fatal error: Cannot redeclare my_helper()`。为什么容易发生：每个片段都「自给自足」地包含依赖，组合起来就重复。\n\n**坑三：把 include 当 import，变量被静默覆盖。** 形态：控制器先 `$title = '用户列表';` 再 include 布局，布局里也写 `$title = '后台';`。表现：标题变「后台」，无报错无日志。为什么容易发生：PHP 没有模块边界，谁后赋值谁赢，`_once` 只防重复包含不防覆盖。",
+      "code": "<?php\n// 本机无 PHP 工具链，以下为规范推导，未经实跑\n// 依据：PHP 8.3 手册 include（查找顺序：include_path → 调用脚本目录 → CWD）；fatal error 文案\n// 预期结果见行内注释\n\n// 入口 A：public/index.php，由 FPM 调用，CWD = 项目根\ninclude 'config.php';                          // 预期：命中 ./config.php，正常\n\n// 入口 B：bin/cleanup.php，由 cron 以 cd /var/www/app/bin && php cleanup.php 启动\ninclude 'config.php';                          // 预期：Warning: include(config.php): Failed to open stream\ninclude __DIR__ . '/../config.php';            // 预期：与 CWD 无关，始终命中同一文件\n\n// 变量被静默覆盖：控制器 → 片段\n$title = '用户列表';\ninclude __DIR__ . '/../partials/layout.php';   // layout.php 内也有 $title = '后台';\necho $title;                                   // 预期输出「后台」，无任何警告，也无日志",
+      "codeLang": "php",
+      "tips": [
+        "评审时搜一遍 `include '` 开头的裸相对路径（不带 `__DIR__`），比事后翻日志快得多。",
+        "约定：库文件与片段依赖用 `require_once`，页面区域用 `include`；片段既不接收也不写全局变量。",
+        "CI 里加 `php -l` 全量语法检查，再用 CLI 入口跑一次冒烟，CWD 相关的包含失败会提前暴露。"
+      ],
+      "pitfalls": [
+        "把 `include_once` 当成「只执行一次」的万能锁：它只按路径去重，同一份内容复制到两个文件里就各有一次。",
+        "开发机是 Windows，`__DIR__` 带反斜杠，把它拼进 URL 或与 `/` 开头的字符串比较时会出错；拼接时统一用 `/`（Windows 也认）。"
+      ]
+    }
+  ]
+}

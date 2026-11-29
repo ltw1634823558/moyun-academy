@@ -1,0 +1,96 @@
+{
+  "kp_id": "D1.9.002.001",
+  "sections": [
+    {
+      "title": "两种借用：读可以共享，写必须独占",
+      "body": "上一篇讲的是把所有权交出去；这里接着讲**借**：不改归属，只拿访问权。\n\n**读可以共享**：同一块数据上能同时挂任意多个 `&T`，谁都不改，看的人再多也不冲突。**写必须独占**：`&mut T` 同时只能有一个，且它存在期间不能有任何 `&T`。一句话——**别名与可变不能同时存在**。\n\n这条在编译期就被硬拦。于是只要代码过了编译，同一块内存在任何时刻要么没有写者、要么只有一个写者，数据竞争的条件（两方访问、至少一方写、无同步）在类型层面凑不齐：Rust 因此不需要运行时的数据竞争检测，也不需要 GC 兜底。Java 的 `ArrayList` 被并发 `add` 时编译器一声不吭，运行时才可能抛 `ConcurrentModificationException`。\n\n别扭的是直觉：检查器看**最后一次使用**（NLL），不看花括号闭没闭合，所以下面报错的是最后一行 `println!`，肇事者却是「读」还没用完。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\nfn main() {\n    let mut s = String::from(\"hi\");\n    let r1 = &s;\n    let r2 = &s;\n    println!(\"{} {}\", r1, r2);   // 两个只读借用同时存在：合法\n\n    let m = &mut s;              // r1、r2 若仍在使用，这里就是 error[E0502]\n    m.push_str(\"!\");\n    println!(\"{} {} {}\", r1, r2, m);\n}",
+      "codeLang": "rust",
+      "tips": [
+        "报错行与肇事行常常不在一处：先找最后一次使用在哪，再往回看是谁把借用续了命。",
+        "把最后那行 `println!` 删掉，同一段代码立刻通过——NLL 让借用随最后一次使用结束，而不是随作用域结束。",
+        "真要「一个读的、一个写的」并存，就得让其中之一持有所有权，或用 `split_at_mut` 把切片切成互不重叠的两段。"
+      ],
+      "pitfalls": [
+        "「先遍历 `&self.items` 再 `self.push`」在动态语言里随手就写，Rust 里是 error[E0502]：cannot borrow as mutable because it is also borrowed as immutable。",
+        "用 `RefCell` 把检查推到运行时不算绕过：编译期错误换成了运行时 panic，只在确实需要内部可变性（树、图）时才值得。",
+        "同一个可变借用还没用完又借第二个（`let a = &mut v; let b = &mut v;`），报 error[E0499] cannot borrow as mutable more than once at a time——「独占」在编译期就靠 E0499 管写写冲突、E0502 管读写冲突这两个码落实。"
+      ]
+    },
+    {
+      "title": "生命周期标注描述关系，不延长寿命",
+      "body": "`fn longest<'a>(x: &'a str, y: &'a str) -> &'a str` 翻成人话：**返回的引用活得不会超过 x 和 y 里较短的那个**。它说的是一组引用间的**相对关系**，不是哪块内存能活多久。\n\n`'a` 也不是「让它多活一会儿」的指令，而是编译器要求解的变量：调用点上 `'a` 取 `x`、`y` 借用期的**交集**。函数体一个字节没变，多出来的只是边界检查——编译器从此能验证「返回值指向的数据还活着」。\n\n反证：若标注真能延长寿命，把返回值一律标成 `'static` 就该万能，借用检查器也没有存在的必要。实际正相反——把局部数据的引用当 `'static` 返回是 error[E0597]，不写标注则报 error[E0106] missing lifetime specifier。\n\n所以加标注只在一种情况下有用：**关系本来没写下来，写下来编译器就能推**。关系不成立时（返回值来自马上要销毁的局部变量），加多少标注都没用。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\nfn longest<'a>(x: &'a str, y: &'a str) -> &'a str {\n    if x.len() > y.len() { x } else { y }\n}\n\nfn main() {\n    let s1 = String::from(\"long string\");\n    let result;\n    {\n        let s2 = String::from(\"xyz\");\n        result = longest(s1.as_str(), s2.as_str());\n    }   // s2 在这里销毁\n    println!(\"{}\", result);   // error[E0597]：result 可能指向已销毁的 s2\n}",
+      "codeLang": "rust",
+      "tips": [
+        "读签名时把 `'a` 念成「至少活这么久」，比念成「生命周期 a」有用得多。",
+        "标注只能出现在签名和类型定义里，函数体内部写不了 `'a`。",
+        "两个参数互不相关时就给两个参数：`fn pick<'a, 'b>(x: &'a str, y: &'b str) -> &'a str`。"
+      ],
+      "pitfalls": [
+        "以为加标注能修好「返回局部变量引用」，于是一路加 `'a` 直到自己都看不懂，最后靠 `clone` 掩盖——真正的结论是「这个值该被拥有」。",
+        "把 E0597 读成「编译器嫌我变量活得短」：它实际在说「你承诺了一个活到 `'a` 的引用，可数据活不到」。"
+      ]
+    },
+    {
+      "title": "省略规则：为什么大多数方法不用写 'a",
+      "body": "编译器并不总要求手写标注。Rust Reference 的 lifetime elision 三条规则，把最常见的三种关系设成了默认值：\n\n- **每个输入引用各得一个生命周期参数**：`fn f(x: &str, y: &str)` 即 `fn f<'a, 'b>(...)`。\n- **只有一个输入引用时，输出继承它**：`fn first_word(s: &str) -> &str` 合法。\n- **有 `&self` / `&mut self` 时，输出继承 self 的**：大部分方法一个 `'a` 都不用写，靠的就是这条。\n\n第三条有个易忽略的副作用：`fn name(&self) -> &str` 把返回值钉在 `self` 上，**整个 `self` 在返回值存活期间都处于不可变借用中**，这期间调不了任何 `&mut self` 方法——「getter 拿到字符串后 setter 编不过」就是它。\n\n前两条则说明何时必须手写：`fn longest(x: &str, y: &str) -> &str` 报 error[E0106]，因为输出有两个可能来源，编译器不猜。**要手写标注的地方，恰好是「返回值可能来自多个来源」的地方**；模块里到处是 `<'a, 'b>`，问题通常不在标注，而在数据归属没定。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\nstruct Parser {\n    input: String,\n}\n\nimpl Parser {\n    fn first_token(&self) -> &str {            // 省略后等价于 <'a>(&'a self) -> &'a str\n        self.input.split_whitespace().next().unwrap_or(\"\")\n    }\n\n    fn input_mut(&mut self) -> &mut String {   // 输出继承 &mut self 的生命周期\n        &mut self.input\n    }\n}\n\nfn main() {\n    let mut p = Parser { input: String::from(\"a b\") };\n    let tok = p.first_token().to_string();     // 先复制出来，借用到此结束\n    p.input_mut().push('!');\n    println!(\"{} {}\", tok, p.input);\n}",
+      "codeLang": "rust",
+      "tips": [
+        "判断要不要手写 `'a`：数一下输入引用有几个，再看返回的引用是不是只可能来自其中一个。",
+        "`fn get(&self) -> &str` 会让 `self` 在整个返回值使用期间不可变借用；想「读完立刻放手」就先 `to_string()` 或 `clone()`。",
+        "`&'a self` 与 `&self` 在省略规则下等价，多写的那个 `'a` 只是噪声。"
+      ],
+      "pitfalls": [
+        "省略规则只作用于**函数签名**：结构体字段上的引用一律要显式写 `<'a>`，写 `struct S { s: &str }` 直接报 E0106。",
+        "以为 `fn f(&self) -> &str` 返回的是「新数据」——它借的是 self，调用方一改 self 就冲突。"
+      ]
+    },
+    {
+      "title": "结构体持有引用：寿命写在类型上，'static 不是「静态变量」",
+      "body": "结构体里放引用，等于宣告「我不能比那块数据活得久」。这条约束藏不进函数体，必须写在类型上：`struct Excerpt<'a> { part: &'a str }`，`impl` 也得跟着写 `impl<'a> Excerpt<'a>`——第一次遇到结构体带生命周期时最常卡在这。\n\n`'static` 被误解最多：它表示**「这个引用在整个程序运行期间都有效」**，跟「static 变量」「全局变量」「堆还是栈」无关。字符串字面量 `\"hello\"` 是 `&'static str`，因为字节编进了二进制；从 `String` 借出来的数据都不是 `'static`，硬塞给 `&'static str` 就是 error[E0597]。\n\n而且生命周期参数**不占运行时空间**：`&'a str` 与 `&'b str` 都是「指针 + 长度」两个机器字，多几个 `'a` 没有开销，也别指望它决定「谁负责释放」。\n\n判据：结构体**借**数据是为了零拷贝引用一段已存在且活得够久的东西；一旦要放进容器、跨线程传递或活得比来源长，就该改成持有 `String`。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\nstruct Excerpt<'a> {\n    part: &'a str,\n}\n\nimpl<'a> Excerpt<'a> {\n    fn announce(&self) -> &'a str {   // 返回的是被借的那块数据，不是 self\n        self.part\n    }\n}\n\nfn main() {\n    let text = String::from(\"hello world\");\n    let first = Excerpt { part: &text[..5] };\n    println!(\"{}\", first.announce());\n    let bad: &'static str = text.as_str();   // error[E0597]：text 活不到 'static\n}",
+      "codeLang": "rust",
+      "tips": [
+        "`fn announce(&self) -> &'a str` 与 `fn announce(&self) -> &str` 不是一回事：后者把返回值钉在了 `self` 上。",
+        "结构体带生命周期参数后，`impl` 块和所有用到它的签名都得跟着传播，这就是「标注传染」的真实成本。",
+        "既要「有时借用」又要「有时拥有」时用 `Cow<'a, str>`，比硬塞 `&'a str` 灵活。"
+      ],
+      "pitfalls": [
+        "把 `'static` 理解成「静态变量 / 全局」：`Box<dyn Fn() + 'static>` 里的 `'static` 只表示闭包不捕获短命借用，与变量放在哪无关。",
+        "在 `impl` 里直接用 `'a` 却没写 `impl<'a> ...`，报 error[E0261] undeclared lifetime——泛型参数必须先声明。"
+      ]
+    },
+    {
+      "title": "标注爆炸时改设计：拿所有权、返下标、上 Arc",
+      "body": "有一种签名长这样：`fn build<'a, 'b: 'a, 'c>(cfg: &'a Config, buf: &'b mut Vec<&'c str>) -> &'a str`。能编过，但每加一个功能就得再调一次 `'b: 'a`。这不是「Rust 难用」，而是**数据归属没定下来**——生命周期参数在替「谁的数据、活多久」记账，账目越乱，参数越多。\n\n出路有三条，代价从低到高：\n\n- **返回下标而不是切片**：`fn find(&self, pat: &str) -> Option<usize>`，借用当场结束，调用方要文本时自己再切。\n- **让结构体持有所有权**：字段从 `&'a str` 换成 `String`，一次 `to_owned()` 换掉整条链上的 `<'a>`。\n- **共享用 `Arc<T>`**：跨线程共享只读数据时 `Arc<str>` 让类型里彻底没有 `'a`，代价是一次原子计数。\n\n**不要**把「`&str` 参数统统改成 `String`」当修复：能消掉一堆报错，但每个调用点多一次分配加复制，热路径上很实在；更糟的是抹掉了「我不需要所有权」这个意图。判断标准是**谁活得更久**：调用方数据更长寿 → 传引用；被调用方要存起来 → 拿所有权。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\nstruct Report {\n    title: String,          // 持有所有权：类型里没有 <'a>，随便返回、随便存\n    lines: Vec<String>,\n}\n\nimpl Report {\n    fn title_len(&self) -> usize {    // 返回长度而不是 &str，借用立刻结束\n        self.title.len()\n    }\n}\n\nfn main() {\n    let mut r = Report { title: String::from(\"q3\"), lines: Vec::new() };\n    let n = r.title_len();                    // 不可变借用到这里结束\n    r.lines.push(format!(\"{} chars\", n));     // 之后可以放心可变借用\n    println!(\"{} {}\", r.title, r.lines.len());\n}",
+      "codeLang": "rust",
+      "tips": [
+        "签名里出现 3 个以上生命周期参数，或需要 `'b: 'a` 这类 outlives 约束，先停下来问「这块数据到底归谁」。",
+        "返回 `usize` / `Range<usize>` 代替切片是零成本的解耦手段，标准库的 `str::find` 就是这么设计的。",
+        "想同时要「少一次分配」和「类型简单」，先试 `Cow<'a, str>`，别一上来就 `clone`。"
+      ],
+      "pitfalls": [
+        "把 `&str` 参数改成 `String` 当「修复」：编译过了，但每次调用都要复制，还丢掉了「不拥有」的语义。",
+        "在 `fn get(&self) -> &str` 外面再套 `&'a self` 想「延长」返回值——标注不改生存期，只会把约束写得更死。"
+      ]
+    },
+    {
+      "title": "三个真会犯的错误：错误码、成因、修错方向",
+      "body": "**错误一：同时持有 `&self` 与 `&mut self`，error[E0502]。** 遍历 `&self.items` 时顺手 `self.push(x)`，报 cannot borrow as mutable because it is also borrowed as immutable。为什么容易犯：动态语言里「边遍历边改」要么合法、要么运行时才炸，Rust 把它提前到编译期——**每行单看都正常，只是两个借用叠在了时间上**。\n\n**错误二：返回局部变量的引用，error[E0106] 或 error[E0515]。** `fn make() -> &str { let s = String::from(\"hi\"); &s }` 连标注都写不出来（E0106）；硬写 `-> &'static str` 变成 E0515 cannot return reference to local variable。为什么容易犯：有 GC 的语言里返回局部对象引用天经地义，而 Rust 的引用**不拥有**数据。正解是返回 `String`，不是加标注。\n\n**错误三：给两个参数套同一个 `'a`，约束过严。** `fn pick<'a>(x: &'a str, y: &'a str) -> &'a str { x }` 只返回 `x`，签名却宣称结果可能来自 `y`，两个输入就被要求活得一样久，`y` 短一点就 E0597。报错落在调用点，人以为「调用方传错了」，病根在签名——只给真正相关的参数标注就通了。\n\n错误码依据 rustc 错误索引，文案随版本可能微调。",
+      "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\nfn make_bad() -> &str {                    // error[E0106]：返回引用的来源无法确定\n    let s = String::from(\"hi\");\n    &s\n}\n\nfn pick<'a>(x: &'a str, y: &'a str) -> &'a str {   // 只返回 x，却把 y 也钉在 'a 上\n    x\n}\n\nfn main() {\n    let a = String::from(\"long\");\n    let r;\n    {\n        let b = String::from(\"short\");\n        r = pick(&a, &b);                  // error[E0597]：b 太短，尽管结果只用到 a\n    }\n    println!(\"{}\", r);\n}",
+      "codeLang": "rust",
+      "tips": [
+        "撞上 E0502 先找「读的那行」与「写的那行」谁先谁后，把读的结果先取出来（`clone` / `to_string` / 下标）再写。",
+        "撞上 E0515 / E0106 就问一句：这个值该由谁拥有？返回 `String`，或者让调用方传 `&mut String` 由函数写进去。",
+        "修法优先级：改数据归属 > 改返回类型（下标 / `Cow` / `Arc`）> 加标注 > 用 `clone` 兜底。"
+      ],
+      "pitfalls": [
+        "用 `unsafe` 或 `transmute` 把生命周期「接」上去：编译过了，未定义行为也留下了——借用检查器报的错不是误报。",
+        "到处套 `Rc<RefCell<T>>` 来消掉借用报错，等于把编译期错误换成运行时 panic，问题只是推迟暴露。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "kp_id": "D1.11.005.001",
+  "sections": [
+    {
+      "title": "ACID 的四项承诺，背后各有一份账单",
+      "body": "四项性质各有一套机制和成本：\n\n- **原子性靠 undo**：改数据页之前先把旧值写进回滚日志（sqlite 的 `-journal`、InnoDB 的 undo log），失败或 `ROLLBACK` 时按日志反向恢复。代价是写放大——本机实跑，2 万行的表在一个事务里改完，回滚日志从 53864 字节涨到 205712 字节，逼近库文件本身的 212992 字节。\n- **持久性靠 redo / WAL**：先把日志刷到盘上（`fsync`），数据页可以晚点再写。代价是每次提交至少一次 fsync：1 万条小事务就是 1 万次同步。\n- **隔离性靠锁或快照**：加锁简单，冲突时阻塞；MVCC 让读走快照、不挡写，代价是旧版本得留着，靠 purge 与 `VACUUM` 回收，长事务会把它们全钉住。\n- **一致性不在引擎的职责里**：数据库只检查声明过的约束（`NOT NULL`、`UNIQUE`、外键、`CHECK`）。「转出加转入总额不变」这种跨行业务不变量，没有任何一条约束能替你表达，它取决于你把哪几句圈进同一个事务、以及边界有没有划错。\n\n所以只有前三个是引擎给的，第四个靠约束加事务边界写出来。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE account (\n  id INTEGER PRIMARY KEY, name TEXT NOT NULL,\n  balance INTEGER NOT NULL CHECK (balance >= 0)\n);\nINSERT INTO account (id, name, balance) VALUES (1, 'ann', 100), (2, 'bob', 0);\n\n-- 一次转账：两条 UPDATE 必须在同一事务里，中间态不能让任何人看见\nBEGIN;\nUPDATE account SET balance = balance - 30 WHERE id = 1;\nUPDATE account SET balance = balance + 30 WHERE id = 2;\nSELECT id, balance FROM account ORDER BY id;\n-- 实跑：1|70, 2|30（事务内的中间态）\n\n-- 撤销整个事务：两条 UPDATE 一起消失，这就是原子性\nROLLBACK;\nSELECT id, balance FROM account ORDER BY id;\n-- 实跑：1|100, 2|0\n",
+      "codeLang": "sql",
+      "tips": [
+        "记成本别记名词：undo 涨在磁盘上的日志文件里，redo 涨在每次提交的 fsync 上，快照涨在没人清理的旧版本上。",
+        "`CHECK (balance >= 0)` 这类约束比业务代码可靠，但它只能表达单行规则；跨行规则必须靠事务边界。",
+        "把小事务合并成批事务能省掉大量 fsync，这是一次真实的取舍，不是风格问题。"
+      ],
+      "pitfalls": [
+        "以为「数据库保证一致性」：约束一条都没被违反，钱却少了一半，这种状态引擎拦不住。",
+        "把长事务当「一次做完更安全」：它同时钉住锁、旧版本和回滚日志，越跑越慢越占地方。",
+        "在只有单条语句的场景硬套事务，白白多付一次提交开销。"
+      ]
+    },
+    {
+      "title": "事务边界：autocommit、隐式提交与长事务",
+      "body": "边界由 `BEGIN` / `COMMIT` / `ROLLBACK` 划定，但真正定边界的是引擎默认值：\n\n- **autocommit=1**（MySQL 默认）：每条语句自带事务，「先查余额再更新」就是两个事务，中间有空窗。\n- **DDL 隐式提交**：MySQL 上 `CREATE` / `ALTER` / `DROP` / `TRUNCATE` 会先提交当前挂起的事务再执行。所以「建表加数据一起回滚」在 MySQL 上不成立（**MySQL 行为，本机无 MySQL，未实跑**）。sqlite 恰好相反，建表可以回滚，本节代码块实跑：`ROLLBACK` 之后 `sqlite_master` 里查不到那张表。**同一脚本在两种库上语义不同，sqlite 的「能一起回滚」搬不到 MySQL**。\n- **长事务**：只要不结束，锁和快照就不放：InnoDB 的旧版本没人清，undo 与 history list 只涨不落（**MySQL 行为，未实跑**）；sqlite 更直接——两连接实跑：A `BEGIN` 后改一行未提交，B 读到的仍是旧值 100，B 的写报 `database is locked`。\n\n边界只问一句：中途失败会不会违反业务不变量？会，就得放进同一个事务。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE account (id INTEGER PRIMARY KEY, name TEXT, balance INTEGER NOT NULL);\n\n-- sqlite 把 DDL 也当普通语句：建表可以回滚\n-- （MySQL 上 CREATE/ALTER/DROP 会先隐式提交当前事务，行为不同，未实跑）\nBEGIN;\nCREATE TABLE tmp_order (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL);\nINSERT INTO tmp_order (amount) VALUES (10), (20);\nSELECT count(*) FROM tmp_order;\n-- 实跑：2\nROLLBACK;\nSELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'tmp_order';\n-- 实跑：0（表和数据一起消失）\n\n-- 不写 BEGIN 就是自动提交：这条插完已经落地\nINSERT INTO account (id, name, balance) VALUES (3, 'cid', 50);\nSELECT count(*) FROM account;\n-- 实跑：1；此时再执行 ROLLBACK 报 cannot rollback - no transaction is active\n",
+      "codeLang": "sql",
+      "tips": [
+        "写迁移脚本时 DDL 与数据修改分开执行，别指望一个事务把它们一起回滚。",
+        "事务里只放写操作和必要的读；把网络调用、文件 IO、用户交互塞进事务，等于把锁按秒出租。",
+        "连接池场景要确认归还前事务已结束，否则下一个借用者会继承一个开着的事务。"
+      ],
+      "pitfalls": [
+        "以为「建表加插数据」在一个事务里能整体回滚：MySQL 上建表那步已经隐式提交，回滚只退掉后面几句。",
+        "忽略未提交的写对其他连接不可见、锁也不放：两连接实跑，第二个连接写就 `database is locked`（MySQL 上是锁等待超时）。",
+        "自动提交下漏写 `BEGIN`，以为后面有 `ROLLBACK` 兜底，实际每条语句都已落地，回滚时直接报 `cannot rollback - no transaction is active`。"
+      ]
+    },
+    {
+      "title": "隔离级别：三种读现象，以及 MySQL 超标的那一档",
+      "body": "四种隔离级别就是拿三种读现象做取舍，挡得越多并发越差：\n\n- **读未提交**：能读到别人未提交的中间值（脏读）。对方一回滚，你手里那份数据从未存在过。\n- **读已提交**：只读已提交的数据，脏读消失；但同一事务两次读同一行可能不同（不可重复读），因为中间别人提交了 `UPDATE`。\n- **可重复读**：同一事务两次读结果一致；标准允许幻读——同条件两次查询行数不同，新插入的行不在第一次的读集合里。\n- **串行化**：读也加锁，幻读也没了，代价是读之间互相排队，并发度最低。\n\nMySQL InnoDB 默认 `REPEATABLE READ`，却用 next-key lock（记录锁加间隙锁）把范围查询扫过的间隙也锁上，把标准允许的幻读大部分挡掉——这是「标准写可重复读、实现比标准更强」的典型例子。教科书表格不能当行为说明书：RR 下加锁范围比标准大（**MySQL 行为，未实跑**）。\n\nsqlite 的默认更粗：单写者、写事务互斥、`read_uncommitted` 为 0。它演示的是**语义**（未提交不可见），不是 MySQL 的 MVCC 加间隙锁实现。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE account (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL);\nINSERT INTO account (id, balance) VALUES (1, 100), (2, 0), (3, 50);\n\n-- sqlite 的默认：不读别人未提交的数据\nPRAGMA read_uncommitted;\n-- 实跑：0\n\n-- 没有 BEGIN 时每条语句自成事务，两次同样的查询可以给出不同答案\nSELECT count(*) FROM account;\n-- 实跑：3\nINSERT INTO account (id, balance) VALUES (4, 10);\nSELECT count(*) FROM account;\n-- 实跑：4（两条 SELECT 之间隔着一次提交，这就是「不可重复读」的成因）\n",
+      "codeLang": "sql",
+      "tips": [
+        "选级别看业务能容忍哪种现象：能忍读不一致就留在读已提交，关键写入靠唯一索引与乐观锁兜住。",
+        "可重复读挡不住逻辑上的过期判断：一致快照可能是十秒前的世界，写之前用条件更新或版本号再确认一次。",
+        "在 sqlite 上验证过的并发行为别当 MySQL 的结论，一个靠锁、一个靠 MVCC 加间隙锁。"
+      ],
+      "pitfalls": [
+        "把「默认级别是 RR」当成「不会幻读」：范围条件没走索引时，间隙锁可能退化成近似全表锁，也可能根本锁不住要锁的范围。",
+        "读了再写（check-then-act）不加条件：两个事务都读到余额 100、都认为够扣，最后一起提交成负数。",
+        "在长事务里反复读同一批数据做报表，拿到的是一份很旧的快照，和真实库差出几分钟。"
+      ]
+    },
+    {
+      "title": "ROLLBACK 与 SAVEPOINT：整体撤销还是撤销一段",
+      "body": "`ROLLBACK` 撤销整个事务，回到 `BEGIN` 那一刻。`SAVEPOINT name` 在事务内部打一个标记，`ROLLBACK TO name` 只撤销到标记为止，**事务本身不结束**，后面的语句照样能执行、最后 `COMMIT`。\n\n这个差别决定了嵌套逻辑怎么写：外层开事务，子步骤自己 `SAVEPOINT`、失败就 `ROLLBACK TO`，外层还能补偿后继续或整体放弃。用 `ROLLBACK` 做局部撤销会把外层的活一起干掉：本想重试子步骤，结果重做全流程。\n\n两个实跑现象：\n\n- `ROLLBACK TO` 之后，标记之后新建的 savepoint 全部失效，再去 `ROLLBACK TO` 它报 `no such savepoint: sp3`。\n- `ROLLBACK TO` 之后事务仍在进行中，锁还握着，必须自己 `COMMIT` 或 `ROLLBACK` 才结束。只写 `ROLLBACK TO` 就以为处理干净了，是连接池事务泄漏的常见来源。\n\n保存点也能用来「试试看」：`SAVEPOINT try1` 后插可能撞唯一键的数据，撞了就 `ROLLBACK TO try1`。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE account (id INTEGER PRIMARY KEY, name TEXT, balance INTEGER NOT NULL);\nINSERT INTO account (id, name, balance) VALUES (1, 'ann', 100);\n\nBEGIN;\nINSERT INTO account (id, name, balance) VALUES (10, 'x', 1);\nSAVEPOINT sp1;\nINSERT INTO account (id, name, balance) VALUES (11, 'y', 1);\nSAVEPOINT sp2;\nINSERT INTO account (id, name, balance) VALUES (12, 'z', 1);\nSELECT count(*) FROM account WHERE id >= 10;\n-- 实跑：3\n\n-- 只撤销 sp2 之后那一条，事务继续\nROLLBACK TO sp2;\nSELECT count(*) FROM account WHERE id >= 10;\n-- 实跑：2（12 没了，10 和 11 还在；此时 ROLLBACK TO sp3 报 no such savepoint: sp3）\n\nROLLBACK TO sp1;\nSELECT count(*) FROM account WHERE id >= 10;\n-- 实跑：1（只剩 10，事务仍然开着，没结束）\n\nCOMMIT;\nSELECT id, name FROM account ORDER BY id;\n-- 实跑：1|ann, 10|x\n",
+      "codeLang": "sql",
+      "tips": [
+        "子步骤用 savepoint、主流程用 BEGIN/COMMIT：撤销粒度与业务粒度对齐，才谈得上「部分失败可恢复」。",
+        "`ROLLBACK TO` 之后记得仍要结束事务，否则锁和快照一路握到连接归还。",
+        "savepoint 只在当前事务内有效，跨事务、跨连接都不认它。"
+      ],
+      "pitfalls": [
+        "在嵌套调用里用 `ROLLBACK` 做局部撤销，外层已完成的写被一起回滚，日志里却写着「只退了一步」。",
+        "`ROLLBACK TO` 之后又去 `ROLLBACK TO` 一个已被销毁的 savepoint，报 `no such savepoint`，代码把它当致命错误抛出。",
+        "以为 `ROLLBACK TO` 等于提交：它既不提交也不结束事务，忘了最后那句 COMMIT 或 ROLLBACK。"
+      ]
+    },
+    {
+      "title": "异常路径不回滚，半截数据就永久留下",
+      "body": "经典写法是 `BEGIN`、一组写、`COMMIT`。真正出事的是中间那句抛异常：控制流被带走，`COMMIT` 没执行，事务悬着。两种收场都糟：\n\n- **连接被复用（连接池）**：事务还开着、锁没放，下一个请求在这个连接上的写会被一起提交或一起回滚，归属说不清。\n- **连接被关闭**：多数驱动关闭时会回滚，但回滚不等于没发生——若有语句在 autocommit 下已落地（漏写 `BEGIN` 就是），半截数据留在库里。\n\n本节代码块真跑出了「部分失败」：第二条语句违反 `NOT NULL`（`OR IGNORE` 让它失败却不抛异常），第一条 `UPDATE` 却还留在事务里，查出来 ann 余额 60、账目 0 行——钱扣了、账没记，不变量已破；`ROLLBACK` 之后才回到 100 和 0。**回滚要写在 `except` 与 `finally` 里，不能写在正常流程的末尾**。\n\n还有个差异：语句级失败不等于事务级回滚。MySQL 里单条语句报错只撤销这条语句，前面改的仍在事务中；PostgreSQL 会把整个事务打成 aborted，后面每条语句都报错直到 `ROLLBACK`（两者**均未实跑**）。别指望引擎替你收拾事务。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE account (id INTEGER PRIMARY KEY, name TEXT, balance INTEGER NOT NULL);\nINSERT INTO account (id, name, balance) VALUES (1, 'ann', 100), (2, 'bob', 0);\nCREATE TABLE transfer_log (id INTEGER PRIMARY KEY, memo TEXT NOT NULL);\n\nBEGIN;\nUPDATE account SET balance = balance - 40 WHERE id = 1;\n\n-- 第二步本该记账，却违反 NOT NULL：OR IGNORE 让这条语句「失败但不抛异常」\nINSERT OR IGNORE INTO transfer_log (memo) VALUES (NULL);\n-- 不带 OR IGNORE 的同一条，实跑报 IntegrityError: NOT NULL constraint failed: transfer_log.memo\n\nSELECT (SELECT balance FROM account WHERE id = 1) AS ann_balance,\n       (SELECT balance FROM account WHERE id = 2) AS bob_balance,\n       (SELECT count(*) FROM transfer_log) AS log_rows;\n-- 实跑：60|0|0（钱扣了、账没记，业务不变量已破；异常路径不回滚就会提交这个状态）\n\nROLLBACK;\nSELECT (SELECT balance FROM account WHERE id = 1) AS ann_balance,\n       (SELECT count(*) FROM transfer_log) AS log_rows;\n-- 实跑：100|0\n",
+      "codeLang": "sql",
+      "tips": [
+        "`try:` 里 `BEGIN`，`except:` 里 `ROLLBACK`，`else:` 里 `COMMIT`——三段缺一段就有半截数据的可能。",
+        "对账类批处理用 `SAVEPOINT` 包住每条记录，坏数据跳过并记下来，好数据照常提交。",
+        "上线前故意在事务中间抛一次异常，看库里到底留下什么，比读文档快。"
+      ],
+      "pitfalls": [
+        "`except` 里只打印或记日志、不 `ROLLBACK`，事务随连接回到池子，下一个使用者的写被一起回滚。",
+        "用 `OR IGNORE` 或 `ON CONFLICT DO NOTHING` 掩盖失败，行被静默跳过，调用方以为全部成功。",
+        "多个写操作分散在几个函数里各自 commit，中途失败时前面的已经提交，谁也回不去。"
+      ]
+    }
+  ]
+}
