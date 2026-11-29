@@ -296,6 +296,8 @@ private fun CalloutBlock(
     container: androidx.compose.ui.graphics.Color,
     content: androidx.compose.ui.graphics.Color
 ) {
+    val codeBg = MaterialTheme.colorScheme.surfaceVariant
+    val mono = FontFamily.Monospace
     Surface(color = container, shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp)) {
             Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = content)
@@ -303,7 +305,12 @@ private fun CalloutBlock(
             lines.forEach { line ->
                 Row(Modifier.padding(vertical = 2.dp)) {
                     Text("• ", style = MaterialTheme.typography.bodySmall, color = content)
-                    Text(line, style = MaterialTheme.typography.bodySmall, color = content)
+                    // 提示与易错里的行内代码/粗体也要真渲染，否则真机上会看到一排反引号
+                    Text(
+                        spansToAnnotated(inlineSpans(line), mono, codeBg),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = content
+                    )
                 }
             }
         }
@@ -312,11 +319,20 @@ private fun CalloutBlock(
 
 @Composable
 private fun BulletLine(text: String) {
+    val codeBg = MaterialTheme.colorScheme.surfaceVariant
+    val mono = FontFamily.Monospace
     Row(Modifier.padding(vertical = 3.dp)) {
         Text("• ", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-        Text(text, style = MaterialTheme.typography.bodySmall)
+        Text(
+            spansToAnnotated(inlineSpans(text), mono, codeBg),
+            style = MaterialTheme.typography.bodySmall
+        )
     }
 }
+
+/** 单行文本（提示/易错/好处）走一遍行内 Markdown 解析，取出所有 span。 */
+private fun inlineSpans(text: String): List<MarkdownInline.Span> =
+    MarkdownInline.parse(text).flatMap { it.spans }
 /**
  * 讲义正文渲染：把 Markdown 行内标记变成真实样式。
  *
@@ -374,8 +390,7 @@ private fun MarkdownBody(body: String) {
     }
 }
 
-/** 把解析出的 span 拼成带样式的 AnnotatedString。 */
-@Composable
+/** 把解析出的 span 拼成带样式的 AnnotatedString（纯函数，方便在提示块里复用）。 */
 private fun spansToAnnotated(
     spans: List<MarkdownInline.Span>,
     mono: FontFamily,
