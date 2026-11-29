@@ -1,0 +1,82 @@
+{
+  "kp_id": "D2.4.1.001",
+  "sections": [
+    {
+      "title": "空间账差一个阶：V×V 的格子 vs 真实存在的边",
+      "body": "矩阵的格子数是 **V×V，与边数无关**；邻接表只装真实存在的边。同一张图（V=1000、E=2000、平均度 4）实测：\n\n- 矩阵 1000000 个格子，邻接表 4000 个条目，**有效格只占 0.4%**——另外 99.6% 装的是「这里没有边」；\n- 最省的矩阵（每格 1 字节的 `bytearray`）已要 1065800 B，合 1.07 B/格；教材式 `[[0] * V for _ in range(V)]` 要 8064128 B，合 8.06 B/格；\n- 同一张图的邻接表只要 116208 B，合 29.1 B/条目、116 B/点。\n\n矩阵的账按 V² 走，邻接表按 V+E 走。把 V 推到 10 万，按实测的每格开销外推：`bytearray` 版 **9.9 GiB**，`list[int]` 版 **75.1 GiB**，而那张图只有 2×10⁵ 条边。稀疏图上矩阵被淘汰的主因就是这笔**与边数无关**的空间：绝大多数格子是为「可能存在的边」预付的保证金，边越少越荒唐。",
+      "code": "\"\"\"同一张稀疏图：邻接矩阵 vs 邻接表的实际内存（tracemalloc 实测）。\"\"\"\nimport tracemalloc\n\nV = 1000\nEDGES = [(i, (i + 1) % V) for i in range(V)] + [(i, (i + 7) % V) for i in range(V)]\nE = len(EDGES)                       # 2000 条边，平均度 4\n\ndef build_byte_matrix():\n    m = [bytearray(V) for _ in range(V)]      # 最省的一版：每格 1 字节\n    for u, v in EDGES:\n        m[u][v] = 1\n        m[v][u] = 1\n    return m\n\ndef build_int_matrix():\n    m = [[0] * V for _ in range(V)]           # 教材版：每格一个指针\n    for u, v in EDGES:\n        m[u][v] = 1\n        m[v][u] = 1\n    return m\n\ndef build_adj():\n    nodes = list(range(V))                    # 共享 int 对象，只量容器开销\n    adj = [[] for _ in range(V)]\n    for u, v in EDGES:\n        adj[u].append(nodes[v])\n        adj[v].append(nodes[u])\n    return adj\n\ndef footprint(build):\n    tracemalloc.start()\n    obj = build()                      # 必须留住引用，否则测完就回收了\n    cur, _ = tracemalloc.get_traced_memory()\n    tracemalloc.stop()\n    del obj\n    return cur\n\nmat_b = footprint(build_byte_matrix)\nmat_i = footprint(build_int_matrix)\nadj = footprint(build_adj)\n\ncells = V * V\nentries = 2 * E\nprint(f\"V={V} E={E} 平均度={entries / V:.0f}\")\nprint(f\"矩阵格子={cells}  邻接表条目={entries}  有效格占比={entries / cells:.1%}\")\nprint(f\"矩阵 bytearray {mat_b:>9} B  每格 {mat_b / cells:.2f} B\")\nprint(f\"矩阵 list[int] {mat_i:>9} B  每格 {mat_i / cells:.2f} B\")\nprint(f\"邻接表 list    {adj:>9} B  每条目 {adj / entries:.1f} B  每点 {adj / V:.1f} B\")\nprint(f\"每组: 矩阵(list[int])/邻接表 = {mat_i / adj:.1f}x  bytearray版 = {mat_b / adj:.1f}x\")\nprint(f\"外推 V=100000: bytearray {mat_b / cells * 1e10 / 2**30:.1f} GiB, list[int] {mat_i / cells * 1e10 / 2**30:.1f} GiB\")\n",
+      "codeLang": "python",
+      "tips": [
+        "先数格子再数边：把 `V*V` 和 `2E` 并排写出来，比值就是矩阵的浪费率（实测 0.4% 有效）。",
+        "矩阵里每格 8 字节只是指针；想省就用 `bytearray` 或 `array('b')`，但稀疏图上仍救不回 V²。",
+        "估算容量按 V 走而不是按样例数据走：10⁵ 个点的 V² 是 10¹⁰，先算量级再写代码。"
+      ],
+      "pitfalls": [
+        "把 n=1000 时「矩阵跑得挺快」的经验带到 n=10^5：前者约 1 MB，后者按 8 B/格是 75 GiB。",
+        "用 `sys.getsizeof(mat)` 估矩阵内存：它只报外层列表，1000 行里每行 8 KB 全漏掉，得用 `tracemalloc` 或逐行累加。"
+      ]
+    },
+    {
+      "title": "查边的代价正好相反：常数 2 对上一个度",
+      "body": "矩阵查 `(u, v)` 就是 `mat[u][v]`：一次行取址、一次格取址，**恒为 2 次下标访问**，与 u 的度无关。邻接表要在 `adj[u]` 里找 v，步数等于 v 出现的位置，找不到就得扫满 `deg(u)`。\n\n实测 V=2000、0 号点是枢纽（度 2000）、其余点度 2~3：\n\n- `(0, 1999)`：矩阵 2 步，邻接表 1999 步；\n- `(0, 2)`：矩阵 2 步，邻接表 2 步；\n- `(1, 2)`（度 2 的点）：两边都是 2 步；\n- `(0, 0)`（不是边）：矩阵 2 步，邻接表 2000 步。\n\n0 号点的 2000 个候选邻居逐个查一遍：矩阵 4000 次读取，邻接表 2001000 次比较，**差 500 倍**。换成度 2 的 1 号点再查一遍：4000 对 3999，**打平**。\n\n所以「矩阵查边快」得加条件：矩阵的 2 是常数，邻接表的开销是一次位置扫描。只有平均度明显大于 2、并且判邻次数与遍历次数同量级（甚至更多）时，矩阵才真赚回来——典型是稠密图上的邻接判定、集合式的两两匹配，或本来就要走满 V² 的 Floyd。",
+      "code": "\"\"\"查一条边的步数：矩阵恒为 2 次下标，邻接表等于在 u 的邻居里数位置。\"\"\"\nV = 2000\n\nclass CountingRow(bytearray):\n    reads = 0\n    def __getitem__(self, i):\n        CountingRow.reads += 1\n        return bytearray.__getitem__(self, i)\n\nclass CountingMatrix(list):\n    reads = 0\n    def __getitem__(self, i):\n        CountingMatrix.reads += 1\n        return list.__getitem__(self, i)\n\nedges = [(0, v) for v in range(1, V)]                  # 0 号点是枢纽，度 2000\nedges += [(v, (v + 1) % V) for v in range(1, V)]       # 其余点连成环，度 2~3\n\nmat = CountingMatrix(CountingRow(V) for _ in range(V))\nadj = [[] for _ in range(V)]\nfor u, v in edges:\n    mat[u][v] = 1\n    mat[v][u] = 1\n    adj[u].append(v)\n    adj[v].append(u)\nCountingMatrix.reads = CountingRow.reads = 0\n\ndef mat_adjacent(u, v):\n    r0, c0 = CountingMatrix.reads, CountingRow.reads\n    ok = bool(mat[u][v])\n    return ok, (CountingMatrix.reads - r0) + (CountingRow.reads - c0)\n\ndef list_adjacent(u, v):\n    steps = 0\n    for w in adj[u]:\n        steps += 1\n        if w == v:\n            return True, steps\n    return False, steps\n\nprint(f\"{'query':>10}{'matrix':>8}{'adjlist':>9}{'exists':>8}\")\nfor u, v in ((0, 1999), (0, 2), (1, 2), (1, 1999), (0, 0), (5, 6)):\n    m_ok, m_steps = mat_adjacent(u, v)\n    l_ok, l_steps = list_adjacent(u, v)\n    assert m_ok == l_ok\n    print(f\"{str((u, v)):>10}{m_steps:>8}{l_steps:>9}{str(m_ok):>8}\")\n\nfor u in (0, 1):\n    d = len(adj[u])\n    m_total = sum(mat_adjacent(u, v)[1] for v in range(V))\n    l_total = sum(list_adjacent(u, v)[1] for v in range(V))\n    print(f\"把 {u} 号点的 {V} 个候选邻居全查一遍: 矩阵 {m_total} 次读取, 邻接表 {l_total} 次比较, 比值 {l_total / m_total:.0f}x (度={d})\")\n",
+      "codeLang": "python",
+      "tips": [
+        "查边之前先看度：度 2 时邻接表和矩阵打平（4000 对 3999），度 2000 时差 500 倍。",
+        "矩阵那 2 次下标也含两次内存往返，行跨度 V 越大，第二次跳转越可能跨缓存行。",
+        "判邻频繁且图稠密，矩阵是对的；但一旦还要遍历邻居，必须把下一节那笔账一起算。"
+      ],
+      "pitfalls": [
+        "把「矩阵查边 O(1)」当成选矩阵的理由，却忽略了 V² 的空间已经先把稀疏图卡死。",
+        "把「邻接表查边 O(deg)」当成绝对劣势：度 2 的图里它和矩阵同价，选型要看度分布而不是复杂度表。"
+      ]
+    },
+    {
+      "title": "遍历邻居：O(V) 还是 O(deg)，决定 BFS 的总价",
+      "body": "BFS 每弹出一个点都要回答「u 的邻居是谁」。矩阵没有邻居清单，只能把 u 那一行的 V 个格子逐个看；邻接表手里就是清单，有几条扫几条。\n\n实测 V=2000 的环（E=2000，度 2），从 0 号点做一次完整 BFS：\n\n- 矩阵读 **4000000** 格（正好 V×V），真邻居只有 2 个；\n- 邻接表扫 **4000** 条（正好 2E）；\n- 两种表示算出的可达集完全一样（2000 个点），差的全是白读的格子，**1000 倍**。\n\n这就是图算法复杂度里 V² 的出处：矩阵版 BFS/DFS 是 O(V²)，邻接表版是 O(V+E)。V=10 万时矩阵要读 10¹⁰ 个格子，邻接表只扫 2×10⁵ 条。所以 BFS、DFS、拓扑排序、Dijkstra 这些「按邻居推进」的算法，先确认底层是哪种表示；用矩阵跑，V 一过一万就开始等。",
+      "code": "\"\"\"一次 BFS 读了多少格：矩阵扫满 V 格/点，邻接表只走真实存在的边。\"\"\"\nfrom collections import deque\n\nV = 2000\nedges = [(i, (i + 1) % V) for i in range(V)]        # 一个环：E=V，度 2\nE = len(edges)\n\nclass CountingRow(bytearray):\n    reads = 0\n    def __getitem__(self, i):\n        CountingRow.reads += 1\n        return bytearray.__getitem__(self, i)\n\nmat = [CountingRow(V) for _ in range(V)]\nadj = [[] for _ in range(V)]\nfor u, v in edges:\n    mat[u][v] = 1\n    mat[v][u] = 1\n    adj[u].append(v)\n    adj[v].append(u)\n\ndef bfs_matrix(s):\n    CountingRow.reads = 0\n    seen = bytearray(V)\n    seen[s] = 1\n    q = deque([s])\n    while q:\n        row = mat[q.popleft()]\n        for w in range(V):                 # 不管有没有边，这 V 格都得看\n            if row[w] and not seen[w]:\n                seen[w] = 1\n                q.append(w)\n    return sum(seen), CountingRow.reads\n\ndef bfs_adj(s):\n    seen = bytearray(V)\n    seen[s] = 1\n    q = deque([s])\n    probes = 0\n    while q:\n        for w in adj[q.popleft()]:         # 只走真实存在的边\n            probes += 1\n            if not seen[w]:\n                seen[w] = 1\n                q.append(w)\n    return sum(seen), probes\n\nfor s in (0, V // 2):\n    n_m, probes_m = bfs_matrix(s)\n    n_a, probes_a = bfs_adj(s)\n    assert n_m == n_a == V              # 两种表示算出同样的可达集\n    print(f\"起点 {s}: 矩阵读 {probes_m} 格, 邻接表扫 {probes_a} 条, 比值 {probes_m / probes_a:.0f}x, 可达 {n_m}\")\n\nassert probes_m == V * V and probes_a == 2 * E\nprint(f\"V=100000: 矩阵 {10 ** 10:,} 格 vs 邻接表 {2 * 10 ** 5:,} 条\")\n",
+      "codeLang": "python",
+      "tips": [
+        "写 BFS 时别为了「统一接口」在邻接表外再套 `for v in range(V)`，那一层就是 O(V²) 的来源。",
+        "矩阵版遍历的代价是「已访问点数 × V」个格子，不是 E；V 大 E 小时这个乘积最难看。",
+        "CSR 或邻接表让遍历只碰真实边，这也是图库默认用 CSR 的原因。"
+      ],
+      "pitfalls": [
+        "用矩阵做 BFS，只在几十个点的样例上验证通过，上线遇到 10 万点直接卡住：格数从 10⁶ 涨到 10¹⁰。",
+        "把「矩阵遍历」记成 O(V+E)：复杂度表里差一个阶，实测 V=2000 时差 1000 倍。"
+      ]
+    },
+    {
+      "title": "工程变体：权值、CSR、方向",
+      "body": "工程落地的三种变体，在补「1 和 0 不够用」的缺口：\n\n**带权**：把 1 的位置换成权值，用 `None` 或 `INF` 表示无边——**不能拿 0 充当空**，因为 0 是合法权值。实测 `W[1][2] = 0` 与 `W[0][2] = None` 在代码里都是假值，一个 `if not w` 就把 0 权边吃掉。邻接表侧存 `(v, w)`，判邻同样要写 `w is None`。\n\n**CSR**：V=5 万、2E=20 万条目时，`list of lists` 要 4844264 B（24.2 B/条目、97 B/点），CSR 只要 1050224 B（5.3 B/条目、21 B/点），**4.6 倍**。省下的是每个点的 list 对象（56 B 起步）和扩容余量：CSR 摊成两个 `array('i')`，`offsets[u]..offsets[u+1]` 是 u 的邻居区间，邻居直接躺在 `nbrs` 里。代价是**建好即冻结**，加一条边要重建整个数组。\n\n**方向**：有向图只存出边（3 条边 → 3 个条目），无向图必须成对存（3 条边 → 6 个条目）。少存一半条目，遍历就少一半可达点：实测从 3 号点出发，有向版只到 1 个点，无向版到 4 个点。",
+      "code": "\"\"\"带权、CSR、方向：三个工程变体的实测账。\"\"\"\nimport tracemalloc\nfrom array import array\nfrom collections import deque\n\n# 1) 带权：1 换成权值，None 表示无边；0 是合法权值\nn = 4\nW = [[None] * n for _ in range(n)]\nfor u, v, w in ((0, 1, 5), (1, 2, 0), (2, 3, 7), (0, 3, 2)):\n    W[u][v] = W[v][u] = w\nprint(\"W[1][2] =\", W[1][2], \" W[0][2] =\", W[0][2], \" 0 权边合法:\", W[1][2] == 0 and W[0][2] is None)\n\n# 2) CSR：偏移数组 + 邻居数组\nV = 50_000\nedges = [(i, (i + 1) % V) for i in range(V)] + [(i, (i + 7) % V) for i in range(V)]\nE = len(edges)\n\ndef build_adj_list():\n    adj = [[] for _ in range(V)]\n    for u, v in edges:\n        adj[u].append(v)\n        adj[v].append(u)\n    return adj\n\ndef build_csr():\n    deg = [0] * (V + 1)\n    for u, v in edges:\n        deg[u + 1] += 1\n        deg[v + 1] += 1\n    for i in range(V):\n        deg[i + 1] += deg[i]\n    offsets = array('i', deg)\n    nbrs = array('i', bytes(4 * 2 * E))\n    cursor = list(offsets[:V])\n    for u, v in edges:\n        nbrs[cursor[u]] = v\n        cursor[u] += 1\n        nbrs[cursor[v]] = u\n        cursor[v] += 1\n    return offsets, nbrs\n\ndef footprint(build):\n    tracemalloc.start()\n    obj = build()                      # 留住引用，否则测完就被回收\n    cur, _ = tracemalloc.get_traced_memory()\n    tracemalloc.stop()\n    del obj\n    return cur\n\nadj_bytes = footprint(build_adj_list)\ncsr_bytes = footprint(build_csr)\noffsets, nbrs = build_csr()\nprint(f\"V={V} E={E} 条目=2E={2 * E}\")\nprint(f\"list-of-lists {adj_bytes:>10} B  每条目 {adj_bytes / (2 * E):.1f} B  每点 {adj_bytes / V:.0f} B\")\nprint(f\"CSR           {csr_bytes:>10} B  每条目 {csr_bytes / (2 * E):.1f} B  每点 {csr_bytes / V:.0f} B\")\nprint(f\"比值 {adj_bytes / csr_bytes:.1f}x  CSR = {len(offsets)} 个偏移 + {len(nbrs)} 个邻居\")\nassert len(nbrs) == 2 * E and offsets[-1] == 2 * E\n\n# 3) 有向只存出边，无向成对存\npairs = [(0, 1), (1, 2), (2, 3)]\ndirected = [[] for _ in range(4)]\nundirected = [[] for _ in range(4)]\nfor u, v in pairs:\n    directed[u].append(v)                  # 只有出边\n    undirected[u].append(v)\n    undirected[v].append(u)                # 成对\nprint(\"有向条目\", sum(map(len, directed)), \" 无向条目\", sum(map(len, undirected)))\n\ndef reach(adj, s):\n    seen, q = {s}, deque([s])\n    while q:\n        for w in adj[q.popleft()]:\n            if w not in seen:\n                seen.add(w)\n                q.append(w)\n    return len(seen)\n\nprint(\"从 3 号点出发: 有向到\", reach(directed, 3), \"个点, 无向到\", reach(undirected, 3), \"个点\")\n",
+      "codeLang": "python",
+      "tips": [
+        "带权图的空位只用 `None`、`INF` 或专用哨兵，0 要留给真实的 0 权边。",
+        "CSR 适合建完就只读的场景（图库、静态索引、批量计算）；要频繁增删就留在 list of lists。",
+        "无向图的两个方向要么都存，要么遍历时同时走 `(u,v)` 和 `(v,u)`；只存一半是 bug，不是优化。"
+      ],
+      "pitfalls": [
+        "把 `float('inf')` 塞进矩阵后又拿它做加法：`inf + w` 仍是 inf，看起来「没边」其实已参与松弛。",
+        "用 CSR 存动态图，每加一条边都重建两个数组，反而比 list of lists 慢一个量级。",
+        "只存出边却按无向图算连通分量：分量数凭空多出来，实测从 499 号点只到达 1 个点。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误",
+      "body": "**错误一：给 10⁵ 个点的稀疏图开矩阵。** 形态：`mat = [[0] * n for _ in range(n)]`，n=100000。实跑 n=10000（比目标小 10 倍）时，最省的 `bytearray` 版已占 100655120 B（96 MiB），同图邻接表只要 964392 B，**104 倍**；按每格外推到 n=100000 是 9.4 GiB 到 75.1 GiB。为什么容易犯：这行和 n=100 时写得一模一样，n² 在源码里看不见，要等 MemoryError 或被换页拖到假死。\n\n**错误二：无向图只存一个方向。** 形态：读入「u v」形式的无向边，只写 `adj[u].append(v)`。实跑 500 点、2000 边的随机无向图：单向 2000 个条目、成对 4000 个；从 0 号点出发单向只到 **110** 个点，从 499 号点出发只到 **1** 个点，成对存两次都是 500。为什么容易犯：边表若按 `u < v` 归一化过，所有边都朝大编号方向，从 0 号点看起来全对，换个起点才崩。\n\n**错误三：用 0 表示「无边」。** 形态：`if not w: continue`，或矩阵默认值填 0。实跑含两条 0 权边的 5 点图：正确 Dijkstra 得 `[0, 4, 4, 4, 10]`，把 0 当墙后变成 `[0, 4, inf, 106, 100]`——4 个格子被当成「没有边」，到 4 号点从 10 涨到 100。为什么容易犯：`None`、`INF`、`0` 在布尔判断里都是假，默认值写 0 更顺手，0/1 矩阵的习惯又强化了联想。",
+      "code": "\"\"\"三个真实会犯的错，每个都给实跑数字。\"\"\"\nimport heapq\nimport random\nimport tracemalloc\nfrom collections import deque\n\n# 错 1：10^5 个点的稀疏图用矩阵存\nV = 10_000\nedges = [(i, (i + 1) % V) for i in range(V)] + [(i, (i + 7) % V) for i in range(V)]\n\ndef footprint(build):\n    tracemalloc.start()\n    obj = build()                      # 留住引用，否则测完就被回收\n    cur, _ = tracemalloc.get_traced_memory()\n    tracemalloc.stop()\n    del obj\n    return cur\n\ndef build_matrix():\n    return [bytearray(V) for _ in range(V)]\n\ndef build_adj():\n    adj = [[] for _ in range(V)]\n    for u, v in edges:\n        adj[u].append(v)\n        adj[v].append(u)\n    return adj\n\nmb = footprint(build_matrix)\nab = footprint(build_adj)\nprint(f\"V={V}: 矩阵 {mb:,} B ({mb / 2**20:.0f} MiB) vs 邻接表 {ab:,} B ({ab / 2**20:.1f} MiB)  {mb / ab:.0f}x\")\nprint(f\"同比例外推 V=100000: {mb / (V * V) * 1e10 / 2**30:.1f} GiB (1 字节/格), list[int] 版 {8.06 * 1e10 / 2**30:.1f} GiB\")\n\n# 错 2：无向图只存一个方向\nrng = random.Random(20261129)\nNV, NE = 500, 2000\npairs = []\nwhile len(pairs) < NE:\n    u, v = sorted((rng.randrange(NV), rng.randrange(NV)))\n    if u != v:\n        pairs.append((u, v))           # 无序对先归一，方向就只剩「小 -> 大」\n\nhalf = [[] for _ in range(NV)]\nfull = [[] for _ in range(NV)]\nfor u, v in pairs:\n    half[u].append(v)                      # 只存 u -> v\n    full[u].append(v)\n    full[v].append(u)\n\ndef reach(adj, s):\n    seen, q = {s}, deque([s])\n    while q:\n        for w in adj[q.popleft()]:\n            if w not in seen:\n                seen.add(w)\n                q.append(w)\n    return len(seen)\n\nprint(f\"无向图 {NV} 点 {NE} 边: 条目 单向 {sum(map(len, half))} vs 成对 {sum(map(len, full))}\")\nfor s in (0, NV - 1):\n    print(f\"从 {s:>3} 号点出发: 单向到 {reach(half, s):>3} 点, 成对到 {reach(full, s):>3} 点\")\n\n# 错 3：用 0 表示「无边」\nW = [[None] * 5 for _ in range(5)]\nfor u, v, w in ((0, 1, 4), (1, 2, 0), (2, 3, 0), (3, 4, 6), (0, 4, 100)):\n    W[u][v] = W[v][u] = w\n\ndef dijkstra(zero_is_wall):\n    INF = float('inf')\n    dist = [INF] * 5\n    dist[0] = 0\n    pq = [(0, 0)]\n    while pq:\n        d, u = heapq.heappop(pq)\n        if d > dist[u]:\n            continue\n        for v in range(5):\n            w = W[u][v]\n            if w is None:\n                continue\n            if zero_is_wall and not w:\n                continue                   # 把 0 权边当成了「没有边」\n            if d + w < dist[v]:\n                dist[v] = d + w\n                heapq.heappush(pq, (d + w, v))\n    return dist\n\ngood = dijkstra(False)\nbad = dijkstra(True)\nprint(\"正确 dist =\", good)\nprint(\"0 当无边 dist =\", bad)\nprint(\"被吃掉的 0 权边数 =\", sum(1 for u in range(5) for v in range(5) if W[u][v] == 0))\nprint(f\"到 4 号点: 正确 {good[4]} vs 错误 {bad[4]}\")\nassert good[4] == 10 and bad[4] == 100 and good[3] == 4\n",
+      "codeLang": "python",
+      "tips": [
+        "写完 `[[0] * n for _ in range(n)]` 立刻算一下 n² 是多少字节，再决定要不要开。",
+        "无向图读完边表先断言条目数等于 2E，或者在 BFS 里同时走两个方向，二者至少做一件。",
+        "所有「0 表示没有」的默认值换成 `None`/`-1`/`INF`，判空统一用 `is None`。"
+      ],
+      "pitfalls": [
+        "在 10⁵ 点的图上先跑通再优化，结果第一步分配就失败，还以为是机器内存不够。",
+        "用 `if not w` 判「无边」，同时权值允许 0——距离、时间、费用都可能真的是 0。",
+        "把单向邻接表当无向图用，只在 0 号点做过连通性测试。"
+      ]
+    }
+  ]
+}

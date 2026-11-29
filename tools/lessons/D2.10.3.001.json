@@ -1,0 +1,85 @@
+{
+  "kp_id": "D2.10.3.001",
+  "sections": [
+    {
+      "title": "基线是「不再递归的那些输入」，三种失效形态的代价差很远",
+      "body": "基线不是「开头那个 `if`」，而是**所有不再展开的输入集合**：`n == 0`、`n == 1`、空数组、只剩一个元素。每个边界都要有一支**直接返回**的分支；漏一个，函数不是「少算一点」，而是把那个边界当普通情况继续展开。\n\n三种形态实跑，代价差得很远：\n\n- **一条基线都没有**：调用 **999** 次后抛 `RecursionError`（上限 1000）。\n- **只覆盖 `n == 1`**：`n = 1/2/10` 得 **1/3/55** 全对，`n = 0` 才是 **999 次调用后 `RecursionError`**。「测试全绿」与「边界没覆盖」可以同时成立。\n- **基线返回值写错**（一位数返回 0 而非 1）：`ndigits(2024)` 得 **3**（应为 4），到 10 亿仍是 **8 vs 9**，调用次数却一模一样（都 **4** 次）。没有异常，只是答案少 1。\n\n上限决定栈能涨多高：`sys.setrecursionlimit` 抬到 20 万，同一条没有基线的函数实测长到 **199998** 层才停；CPython 3.12 把它翻译成 `RecursionError`，换 C 或 Java 就是进程消失。",
+      "code": "\"\"\"基线的三种失效形态：没有、漏边界、返回值写错。\"\"\"\nimport subprocess\nimport sys\n\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\nLIMIT = sys.getrecursionlimit()\n\n\ndef no_base(n, calls):\n    calls[0] += 1\n    return n + no_base(n - 1, calls)          # 没有任何出口\n\n\ndef only_n1(n, calls):\n    calls[0] += 1\n    if n == 1:                                # 只覆盖 n == 1，0 没管\n        return 1\n    return n + only_n1(n - 1, calls)\n\n\ndef ndigits(n, calls, base):\n    calls[0] += 1\n    if n < 10:\n        return base                           # 一位数：base=1 对，base=0 少 1\n    return 1 + ndigits(n // 10, calls, base)\n\n\nc = [0]\ntry:\n    no_base(10, c)\nexcept RecursionError:\n    print(\"no_base   RecursionError, calls\", c[0], \"limit\", LIMIT)\n\nfor n in (1, 2, 10):\n    c = [0]\n    print(\"only_n1   n\", n, \"->\", only_n1(n, c), \"calls\", c[0])\nc = [0]\ntry:\n    only_n1(0, c)\nexcept RecursionError:\n    print(\"only_n1   n 0 RecursionError, calls\", c[0])\n\nfor n in (7, 2024, 999999999):\n    c1, c2 = [0], [0]\n    print(\"ndigits   n\", n, \"base1\", ndigits(n, c1, 1), \"base0\", ndigits(n, c2, 0),\n          \"calls\", c1[0], c2[0])\n\n# 上限抬到 20 万，同一条\"没有基线\"的函数会一路涨下去\nSNIPPET = (\n    \"import sys\\n\"\n    \"sys.setrecursionlimit(200000)\\n\"\n    \"deep = 0\\n\"\n    \"def f(n):\\n\"\n    \"    global deep\\n\"\n    \"    deep = n\\n\"\n    \"    return f(n + 1)\\n\"\n    \"try:\\n\"\n    \"    f(0)\\n\"\n    \"except RecursionError:\\n\"\n    \"    print('depth', deep, 'limit', sys.getrecursionlimit())\\n\"\n)\np = subprocess.run([sys.executable, \"-c\", SNIPPET], capture_output=True, text=True)\nprint(\"deep_run  rc\", p.returncode, p.stdout.strip())\n\n# 实测：no_base 999 次调用后 RecursionError；only_n1 在 1/2/10 得 1/3/55，\n# n=0 处同样 999 次调用后 RecursionError；ndigits 的 base0 每个值都比 base1 少 1\n# （2024 得 3 而不是 4），调用次数一模一样；上限抬到 20 万时深度涨到 199998 才停。\n",
+      "codeLang": "python",
+      "tips": [
+        "把边界列成清单再写代码：`n = 0`、`n = 1`、空数组、单元素，每个边界各配一条断言跑一次，比反复读代码可靠。",
+        "`RecursionError` 可以捕获：在测试里 `try/except RecursionError` 并断言「这个输入不该走到这里」，能把悄悄爆栈变成红色用例。",
+        "返回值写错的基线不会报错，只能靠断言兜：给每条基线各配一个最小输入（`ndigits(0)`、`ndigits(9)`），两个点就能锁住 0/1 的区别。"
+      ],
+      "pitfalls": [
+        "在 `n = 0` 处顺手 `return 0` 就以为边界验过了：求和时 `f(0) = 0` 恰好是正确值，验的是空操作，换个问题（位数、节点数）立刻错一位。",
+        "把 `RecursionError` 当成「Python 的限制」调大上限了事：上限抬到 20 万，同一条函数实测长到 199998 层才停，问题只是被推迟，堆栈现场还更难读。",
+        "只跑题目样例：样例通常 n 较大，正好绕开 0、1、空数组这三个真正会崩的边界。"
+      ]
+    },
+    {
+      "title": "基线写了也可能到不了：规模必须严格变小",
+      "body": "基线只规定「停在哪」，不保证「能到」。收敛是独立条件：**每次递归调用，参数必须比当前严格更小**，否则基线判定的那个值永远不被触达。\n\n实跑：\n\n- `f(n)` 里写 `return f(n)`（参数忘了减 1），旁边却有完好的 `if n == 0: return 0`。`f(0)` **1 次调用**返回，`f(1)`、`f(5)` 都是 **999 次调用后 `RecursionError`**——基线形同虚设。\n- 列表递归忘了切片：写 `contains(xs, t)` 而不是 `contains(xs[1:], t)`。目标在第一位 **1 次调用**返回 `True`，在第 3 位 **999 次调用后崩**，目标不存在同样崩；正确版是 **4** 次和 **11** 次。\n\n难发现的原因：两版文本只差几个字符，**命中靠前元素的用例 100% 通过**。判据是把参数打出来、断言「子调用参数严格小于当前参数」，并测「目标在末尾」。\n\n便宜的探测法：把 `sys.setrecursionlimit` 压到 50 再跑——收敛正常的版本只在大输入上失败，规模不变的那版**任何输入都失败**。",
+      "code": "\"\"\"有基线也可能到不了：规模没有严格变小。\"\"\"\nimport sys\n\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\n\ndef same_scale(n, calls):\n    calls[0] += 1\n    if n == 0:\n        return 0\n    return same_scale(n, calls)                  # 参数忘了减 1\n\n\ndef contains_noslice(xs, t, calls):\n    calls[0] += 1\n    if not xs:\n        return False\n    if xs[0] == t:\n        return True\n    return contains_noslice(xs, t, calls)        # 忘了 xs[1:]\n\n\ndef contains(xs, t, calls):\n    calls[0] += 1\n    if not xs:\n        return False\n    if xs[0] == t:\n        return True\n    return contains(xs[1:], t, calls)\n\n\nfor n in (0, 1, 5):\n    c = [0]\n    try:\n        print(\"same_scale n\", n, \"->\", same_scale(n, c), \"calls\", c[0])\n    except RecursionError:\n        print(\"same_scale n\", n, \"RecursionError, calls\", c[0])\n\nxs = list(range(10))\nfor t in (0, 3, 99):\n    c1, c2 = [0], [0]\n    try:\n        r1 = contains_noslice(xs, t, c1)\n        print(\"noslice    t\", t, \"->\", r1, \"calls\", c1[0])\n    except RecursionError:\n        print(\"noslice    t\", t, \"RecursionError, calls\", c1[0])\n    print(\"ok         t\", t, \"->\", contains(xs, t, c2), \"calls\", c2[0])\n\n# 实测：same_scale 在 n=0 时 1 次调用返回 0，n=1 与 n=5 都是 999 次后 RecursionError；\n# noslice 命中第一个元素只调 1 次，t=3 与 t=99 都崩在 999 次；正确版是 4 次和 11 次。\n",
+      "codeLang": "python",
+      "tips": [
+        "对每次递归只问一句「参数变小了吗」：`f(n-1)`、`xs[1:]`、`lo/hi` 收窄，三条写进 checklist，比记住「要有基线」有用得多。",
+        "把入口参数记进列表再打印：参数序列不是单调下降，收敛就已经坏了，不用等到 `RecursionError`。",
+        "测试固定加三个用例：目标在第一个、目标在最后一个、目标不存在。前两个测到边界，第三个才会逼出「规模不变」的循环。"
+      ],
+      "pitfalls": [
+        "以为「有基线就一定收敛」：`f(n)` 调 `f(n)` 也有基线，999 次调用后照样崩，两者是独立条件。",
+        "把切片方向写反成 `xs[:1]`：长度卡在 1 不再下降，同样一路递归到上限，而且代码看起来「确实在切片」。",
+        "觉得尾递归会被优化，就把循环改写成「看起来像尾递归」的形式：CPython 从不做尾递归消除，层数照样线性涨。"
+      ]
+    },
+    {
+      "title": "多条基线谁先判，决定语义：一句 `n <= 1` 吞掉整个 0 边界",
+      "body": "基线一旦合并，先命中的那条就代表语义。把阶乘/爬楼梯的 `if n <= 1: return 1` 抄进斐波那契，后面再补一条 `if n == 0: return 0`，实际是：\n\n- `fib(0)` 返回 **1**（应为 0），整表变成 `fib(n+1)`：**1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89**\n- 0~20 里 **20** 个值错（只有 `n = 1` 碰巧相等），`n = 25` 得 **121393**，真值 **75025**\n- 补上去的那条基线整轮命中 **0** 次——死代码，却让人以为守住了 0\n- 与正确版**调用次数完全相同**（`n = 25` 都是 **242785**），复杂度和耗时都看不出异常\n\n修法两条：写成表格式（先 `n == 0` 再 `n == 1`，用 `elif` 保证只走一支），或合成单条 `if n < 2: return n`。\n\n顺序敏感有前提：只有前一条判定**涵盖**后一条时才吞得掉它（`n <= 1` 涵盖 `n == 0`）；`if n == 1` 与 `if n == 0` 互斥，谁在前都不错。",
+      "code": "\"\"\"多条基线谁先判，决定语义；合并边界时小边界会被吞掉。\"\"\"\nimport sys\n\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\nhits = {\"b1\": 0, \"b2\": 0}\n\n\ndef fib_swallow(n, calls):\n    calls[0] += 1\n    if n <= 1:                     # 从阶乘/爬楼梯抄来的基线：把 0 和 1 一起吞了\n        hits[\"b1\"] += 1\n        return 1\n    if n == 0:                     # 永远走不到\n        hits[\"b2\"] += 1\n        return 0\n    return fib_swallow(n - 1, calls) + fib_swallow(n - 2, calls)\n\n\ndef fib_table(n, calls):\n    calls[0] += 1\n    if n == 0:                     # 表格式：小边界在前，elif 保证只走一支\n        return 0\n    elif n == 1:\n        return 1\n    return fib_table(n - 1, calls) + fib_table(n - 2, calls)\n\n\ndef fib_single(n, calls):\n    calls[0] += 1\n    if n < 2:                      # 单条基线：返回值和边界绑在一起\n        return n\n    return fib_single(n - 1, calls) + fib_single(n - 2, calls)\n\n\ndef true_fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n\n\nprint(\"swallow\", [fib_swallow(n, [0]) for n in range(11)])\nprint(\"true   \", [true_fib(n) for n in range(11)])\nprint(\"hits   \", hits, \"  <- baseline-2 hit count\")\n\nmis = [n for n in range(21) if fib_swallow(n, [0]) != true_fib(n)]\nprint(\"mismatch_0_20\", len(mis), \"first\", mis[0],\n      \"always_fib_n_plus_1\", all(fib_swallow(n, [0]) == true_fib(n + 1) for n in range(21)))\n\nfor name, fn in ((\"swallow\", fib_swallow), (\"table\", fib_table), (\"single\", fib_single)):\n    c = [0]\n    print(name, \"n25\", fn(25, c), \"calls\", c[0])\n\n# 实测：swallow 在 n=0 返回 1，整表等于 fib(n+1)；0..20 里 20 个错（只有 n=1 相等）；\n# n=25 得 121393（真值 75025）；第二条基线命中 0 次；三者调用次数都是 242785。\n",
+      "codeLang": "python",
+      "tips": [
+        "多条基线写成按参数从小到大排的 `if/elif` 表：`elif` 让「只走一支」成为结构上的保证，而不是依赖 return 的位置。",
+        "能合并就合并成 `if n < 2: return n`，但只在「两个边界的返回值恰好等于参数」时成立；一旦要分别返回不同常量，就别合并。",
+        "给每条基线挂一个命中计数器跑一轮：命中 0 次的那条就是死代码，比肉眼看顺序快。"
+      ],
+      "pitfalls": [
+        "相信「两个 `if` 都写了 return 就等于都覆盖了」：前一条 `n <= 1` 已经把 0 拦下，后一条永远不执行。",
+        "拿 `fib(1) == 1` 当基线验证通过：这是错版和正版唯一相等的点，单点验证必过。",
+        "把顺序问题说成「先判 n==1 就错」：`n == 1` 与 `n == 0` 互斥，真正吞掉 0 的是 `n <= 1`、`n < 2` 这类区间条件。"
+      ]
+    },
+    {
+      "title": "基线决定峰值层数：深度是能算出来的设计量",
+      "body": "递归深度是从入口到最远一次基线命中的层数，「最远」由基线切在哪里决定。看求和函数：\n\n- 基线写 `if n == 0`，`n = 500` 时峰值 **501** 层\n- 基线写 `if n <= 1: return n`，同一输入峰值 **500** 层\n\n差的这 1 层在上限边界上就是过与不过：默认上限 1000 时前者最大可用 `n = 998`，后者 **999**；上限设成 200/500/1000/5000 时最大 n 是 **198/498/998/4998**，恒为「上限 − 2」。所以**层数 = 基线切点 + 每层缩小的步长**，能不能跑根本不用试。\n\n深度与调用次数是两件事：二分查找 10^6 个元素峰值只有 **19~20** 层（每层折半）；汉诺塔 `n = 20` 要调 **1048575** 次，峰值也只有 **21** 层。内存同向涨：`tracemalloc` 记到 500 层 **7920** 字节、5000 层 **151920** 字节（约 30 字节/层的帧栈分块）。",
+      "code": "\"\"\"基线切在哪个 n，决定峰值层数，也决定撞不撞上限。\"\"\"\nimport sys\nimport tracemalloc\n\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\n\ndef sum_base0(n, st):\n    st[0] += 1\n    st[1] = max(st[1], st[0])\n    try:\n        if n == 0:\n            return 0\n        return n + sum_base0(n - 1, st)\n    finally:\n        st[0] -= 1\n\n\ndef sum_base1(n, st):\n    st[0] += 1\n    st[1] = max(st[1], st[0])\n    try:\n        if n <= 1:\n            return n\n        return n + sum_base1(n - 1, st)\n    finally:\n        st[0] -= 1\n\n\ndef hanoi(n, st):\n    st[0] += 1\n    st[1] = max(st[1], st[0])\n    try:\n        if n == 0:\n            return 0\n        return 2 * hanoi(n - 1, st) + 1\n    finally:\n        st[0] -= 1\n\n\nfor name, fn in ((\"base n==0\", sum_base0), (\"base n<=1\", sum_base1)):\n    st = [0, 0]\n    print(name, \"n500 sum\", fn(500, st), \"peak_depth\", st[1])\n\nsys.setrecursionlimit(1000)\nfor name, fn in ((\"base n==0\", sum_base0), (\"base n<=1\", sum_base1)):\n    lo, hi = 900, 1100\n    while lo < hi:\n        mid = (lo + hi + 1) // 2\n        try:\n            fn(mid, [0, 0])\n            lo = mid\n        except RecursionError:\n            hi = mid - 1\n    print(name, \"limit1000 max_n\", lo)\n\nfor lim in (200, 500, 1000, 5000):\n    sys.setrecursionlimit(lim)\n    lo, hi = 0, lim + 100\n    while lo < hi:\n        mid = (lo + hi + 1) // 2\n        try:\n            sum_base0(mid, [0, 0])\n            lo = mid\n        except RecursionError:\n            hi = mid - 1\n    print(\"limit\", lim, \"max_n\", lo, \"offset\", lim - lo)\n\nsys.setrecursionlimit(1000)\n\ndepth = [0]\n\n\ndef bs(xs, t, lo, hi):\n    depth[0] += 1\n    if lo > hi:\n        return -1\n    mid = (lo + hi) // 2\n    if xs[mid] == t:\n        return mid\n    if xs[mid] < t:\n        return bs(xs, t, mid + 1, hi)\n    return bs(xs, t, lo, mid - 1)\n\n\nxs = list(range(1000000))\nfor t in (0, 500000, 999999):\n    depth[0] = 0\n    print(\"bs n=1000000 target\", t, \"->\", bs(xs, t, 0, len(xs) - 1), \"depth\", depth[0])\n\nst = [0, 0]\nprint(\"hanoi n20 steps\", hanoi(20, st), \"peak_depth\", st[1])\n\nsys.setrecursionlimit(20000)\nfor n in (500, 5000):\n    tracemalloc.start()\n    sum_base0(n, [0, 0])\n    _, peak = tracemalloc.get_traced_memory()\n    tracemalloc.stop()\n    print(\"tracemalloc depth\", n, \"peak\", peak, \"per_level\", round(peak / n, 1))\n\n# 实测：base n==0 峰值 501 层、base n<=1 峰值 500 层；上限 1000 时最大 n 是 998 / 999；\n# limit 200/500/1000/5000 的最大 n 是 198/498/998/4998（恒为上限 - 2）。\n# 二分 10^6 个元素只有 19~20 层；汉诺塔 n=20 调 1048575 次、峰值 21 层；\n# tracemalloc 在 500 层记 7920 字节、5000 层记 151920 字节。\n",
+      "codeLang": "python",
+      "tips": [
+        "报「递归深度」时给两个数字：峰值层数、当前上限。只说「大概 n 层」没有信息量，也没法算安全边界。",
+        "选收敛方式时先估层数：折半是 log（10^6 只有 20 层），减一是线性（10^6 直接超上限），这个差别比常数因子重要得多。",
+        "把 `sys.setrecursionlimit` 当调试旋钮而非解法：它改的是进程上限，不是问题规模。",
+        "需要深递归时改成显式栈（while + list），层数就从「受上限约束」变成「受内存约束」。"
+      ],
+      "pitfalls": [
+        "把默认 1000 层当成 Python 的物理极限：它只是可改配置，真正的约束是内存与 C 栈。",
+        "用递归深度估复杂度：汉诺塔 21 层调了 1048575 次，深度和调用次数没有比例关系。",
+        "只在上限上做文章、不动基线：上限抬到 20 万只是把崩溃点往后推，输入规模照样能超过它。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错",
+      "body": "**错误一：基线写在递归调用之后。** 形态：`r = f(n - 1)` 先递归，`if n == 0: return 0` 写在它下面。实跑：`after_call(0)` 也要 **999 次调用后 `RecursionError`**；把同一段 `if` 挪到调用之前，`f(0)` **1 次调用**返回 0。为什么容易犯：加日志、加缓存时顺手重排语句，`if` 滑到递归下方，代码读起来仍然「有基线」。\n\n**错误二：只覆盖一个方向的边界，测试也只测那个方向。** 形态：`if n == 1: return 1`，其余全递归。实跑：`n = 1/2/10` 得 **1/3/55** 全对，`n = 0` **999 次调用后崩**。为什么容易犯：人写测试从 1 开始数，题面又常写「保证 n ≥ 1」；一旦上游传来 0，这个分支第一次执行就是崩溃现场。\n\n**错误三：从别的题抄基线，返回值跟着抄错。** 形态：`if n <= 1: return 1`，用在要区分 0 和 1 的地方。实跑：`fib_swallow(0)` 返回 **1**，`n = 25` 得 **121393** 而真值 **75025**。为什么容易犯：`n <= 1 → 1` 在阶乘和爬楼梯里都对，只有需要 `f(0) != f(1)` 的问题才暴露。",
+      "code": "\"\"\"三个真实会犯的错：基线位置、边界覆盖、基线返回值。\"\"\"\nimport sys\n\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\n\ndef after_call(n, calls):\n    calls[0] += 1\n    r = after_call(n - 1, calls)      # 先递归\n    if n == 0:                        # 后判基线 -> 死代码\n        return 0\n    return n + r\n\n\ndef before_call(n, calls):\n    calls[0] += 1\n    if n == 0:                        # 基线在调用之前\n        return 0\n    return n + before_call(n - 1, calls)\n\n\ndef only_n1(n, calls):\n    calls[0] += 1\n    if n == 1:                        # 只覆盖 n == 1\n        return 1\n    return n + only_n1(n - 1, calls)\n\n\ndef fib_swallow(n, calls):\n    calls[0] += 1\n    if n <= 1:                        # 0 被吞，返回 1\n        return 1\n    return fib_swallow(n - 1, calls) + fib_swallow(n - 2, calls)\n\n\ndef true_fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n\n\nc = [0]\ntry:\n    print(\"after_call n0 ->\", after_call(0, c), \"calls\", c[0])\nexcept RecursionError:\n    print(\"after_call n0 RecursionError, calls\", c[0])\n\nc = [0]\nprint(\"before_call n0 ->\", before_call(0, c), \"calls\", c[0])\n\nfor n in (1, 2, 10):\n    c = [0]\n    print(\"only_n1 n\", n, \"->\", only_n1(n, c), \"calls\", c[0])\nc = [0]\ntry:\n    only_n1(0, c)\nexcept RecursionError:\n    print(\"only_n1 n0 RecursionError, calls\", c[0])\n\nprint(\"fib_swallow n0\", fib_swallow(0, [0]), \"n25\", fib_swallow(25, [0]),\n      \"true n25\", true_fib(25))\n\n# 实测：after_call(0) 也要 999 次调用后 RecursionError，before_call(0) 1 次返回 0；\n# only_n1 在 1/2/10 得 1/3/55，n=0 崩在 999 次；fib_swallow(0)=1，n=25 得 121393（真值 75025）。\n",
+      "codeLang": "python",
+      "tips": [
+        "review 递归代码按「基线位置 → 收敛 → 返回值 → 顺序」四条走一遍，每条对应上面一个错误。",
+        "把基线统一放在函数第一行（一切计算与递归之前），这条纪律能直接消灭错误一。",
+        "基线返回常量时逐个查：`1` 在哪些问题是「空」、在哪些问题是「一个」，混用就是错误三。"
+      ],
+      "pitfalls": [
+        "把这三个错误归成粗心：它们都是「验证点选得太小」的系统性问题，换个人抄同一个递推式照样中招。",
+        "用样例通过来证明基线正确：样例通常 n 较大且非空，正好绕开 0、1、空这三个边界。"
+      ]
+    }
+  ]
+}

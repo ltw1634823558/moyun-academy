@@ -1,0 +1,85 @@
+{
+  "kp_id": "D2.5.3.001",
+  "sections": [
+    {
+      "title": "负载因子量的是探测长度的长尾",
+      "body": "负载因子就是**元素数 ÷ 桶数**。它不判断对错，只决定查找要探测多少格。固定 8192 个桶只改键数，同一套 blake2b 哈希加线性探测，实测四档水位：\n\n- 0.25：平均 **1.16** 步，最长 **5** 步，没有一个键超过 10 步；\n- 0.50：平均 **1.49** 步，最长 **17** 步，10 步以上 12 个键（0.29%）；\n- 0.75：平均 **2.36** 步，最长 **41** 步，10 步以上 219 个键（3.56%）；\n- 0.90：平均 **4.98** 步，最长 **247** 步，10 步以上 776 个键（10.53%）。\n\n0.5 到 0.75，平均值只涨 58%，10 步以上的键却从 0.29% 涨到 3.56%（12 倍），最长从 17 步变 41 步。**平均值被大量 1 步命中的键稀释了**，用户感知到的慢查询全在尾部。再到 0.9，一条探测序列要 247 步，等于在几千个元素上做线性扫描——「负载因子高不一定出错，但一定变慢」的准确含义就在这条长尾上。\n\n往另一边压也不免费：从 0.75 降到 0.25，平均只从 2.36 降到 1.16，桶数却要 3 倍。**阈值落在 0.7 附近，是长尾还能忍和内存不浪费的交点**：CPython 的 dict 实测在 len 为 6、11、22 时换档（容量 8→16→32→64），约 2/3 就扩。",
+      "code": "import hashlib\nimport sys\n\ndef bucket_of(key, B):\n    digest = hashlib.blake2b(key.encode(), digest_size=8).digest()\n    return int.from_bytes(digest, 'big') % B\n\ndef probe_lengths(keys, B):\n    slots = [None] * B\n    out = []\n    for k in keys:\n        i = bucket_of(k, B)\n        p = 1\n        while slots[i] is not None:      # 线性探测：撞了就看下一格\n            p += 1\n            i = (i + 1) % B\n        slots[i] = k\n        out.append(p)                    # 插入走几步 = 命中查找走几步\n    return out\n\nB = 8192\n# 本机实测：1.16/5、1.49/17、2.36/41、4.98/247；>=10 步占比 0.00%/0.29%/3.56%/10.53%\nfor load in (0.25, 0.5, 0.75, 0.9):\n    N = int(B * load)\n    probes = probe_lengths([f'k{i}' for i in range(N)], B)\n    long_ = [p for p in probes if p >= 10]\n    print(f'load={N / B:.3f} 平均={sum(probes) / N:.2f} 最长={max(probes)} '\n          f'>=10步={len(long_)} ({100 * len(long_) / N:.2f}%)')\n\n# 真实 dict 的换档点：新建先占 224 字节，len=6/11/22 各涨一档（容量 8->16->32->64）\nd, prev = {}, sys.getsizeof({})\nfor i in range(30):\n    d[i] = i\n    if sys.getsizeof(d) != prev:\n        prev = sys.getsizeof(d)\n        print(f'dict len={len(d)} 占用 {prev} 字节')",
+      "codeLang": "python",
+      "tips": [
+        "定位慢查询前先打一行 `元素数 / 桶数`，比读一百行代码快。",
+        "统计 10 步以上的键占比，它才对应 p99；平均值会被 1 步命中稀释掉。",
+        "阈值可以按场景挪：内存紧就 0.8，延迟敏感就 0.6，但挪完要重新量一遍长尾。"
+      ],
+      "pitfalls": [
+        "拿平均探测 2.36 步证明表很健康，忽略了 3.56% 的键要 10 步以上。",
+        "为了把负载压到 0.1 把桶数开大 10 倍：平均只从 2.36 降到 1 左右，内存却翻 10 倍。",
+        "把负载因子当『满没满』的布尔判断：0.9 时插得进去，就以为没问题。"
+      ]
+    },
+    {
+      "title": "翻倍是均摊 O(1)，一桶一桶加就是 O(n²)",
+      "body": "扩容那一次确实是 O(n)：桶数变了，新桶位是 `hash(key) % 新桶数`，**没有一个键能沿用旧位置**，n 个键全部重算重插。翻倍不能让这一次变便宜，只能让它变少。\n\n8000 个键、阈值 0.75、从 8 个桶起步，只改「一次扩多少」：\n\n- 每次翻倍：扩容 **11** 次，累计搬移 **12282** 次，摊到每次插入 **1.54** 次，桶数 8→16384；\n- 每次只加 16 个桶：扩容 **667** 次，累计搬移 **2669334** 次，摊到每次插入 **333.67** 次。\n\n再把键数从 4000 翻到 8000 看增长阶：翻倍方案搬移 6138→12282，**2 倍**；加 16 方案 665334→2669334，**4 倍**。几何增长的总量是等比级数，n 次插入的搬移不超过 2n；算术增长每轮只走固定距离，n 次插入要扩容 n/16 次、每次 O(n)，总量 O(n²)。\n\n「一次多开 16 个桶能省内存」这个念头本身就把哈希表毁了：摊还从 1.54 变 333.67，总搬移差 217 倍。要省内存就压初始桶数、上调阈值，别动增长方式——扩容必须一次翻倍。",
+      "code": "def bench(n, grow_by):\n    # grow_by=None 每次翻倍；grow_by=16 每次只加 16 个桶\n    B, size, moves, resizes = 8, 0, 0, 0\n    buckets = [[] for _ in range(B)]\n    for i in range(n):\n        if (size + 1) / B > 0.75:\n            newB = B * 2 if grow_by is None else B + grow_by\n            new_buckets = [[] for _ in range(newB)]\n            for j, b in enumerate(buckets):\n                for k in b:\n                    new_buckets[j % newB].append(k)\n            buckets, B = new_buckets, newB\n            moves += size\n            resizes += 1\n        buckets[i % B].append(i)\n        size += 1\n    return resizes, moves, B\n\nfor n in (4000, 8000):\n    r, m, b = bench(n, None)\n    print(f'n={n} 翻倍: 扩容 {r} 次 搬移 {m} 摊还 {m / n:.2f} 终桶数 {b}')\n    r, m, b = bench(n, 16)\n    print(f'n={n} 加16: 扩容 {r} 次 搬移 {m} 摊还 {m / n:.2f} 终桶数 {b}')\n\n# 本机实测：翻倍 10/11 次，搬移 6138/12282（摊还 1.53/1.54），终桶数 8192/16384\n# 加 16 ：333/667 次，搬移 665334/2669334（摊还 166.33/333.67）—— 键数翻倍，搬移翻 4 倍",
+      "codeLang": "python",
+      "tips": [
+        "初始桶数给小（8~16），让翻倍自己长到位；预分配只在元素上限已知时划算。",
+        "盯 `搬移次数 / 插入次数`：长期稳定在 1.x 才算摊还 O(1)，涨到几十就是增长方式不对。",
+        "真要省扩容就一次预估到位（`HashMap(int initialCapacity)`），而不是缩小每次的增长量。"
+      ],
+      "pitfalls": [
+        "『每次多开 16 个桶省内存』：实测摊还从 1.54 变 333.67，总搬移 217 倍。",
+        "扩容只改桶数不重算桶位（把旧下标截断到新范围），`% 新桶数` 对不上的键从此找不到。",
+        "边遍历边插入，扩容发生在遍历中途，迭代器失效，重复或漏访问。"
+      ]
+    },
+    {
+      "title": "收缩要留滞回区间，阈值贴身就每次插入都在搬全表",
+      "body": "扩容的反向操作是收缩，而**收缩阈值必须明显低于扩容阈值**，中间那段空档叫滞回区间。没有它，表就在阈值附近反复扩缩。\n\n实测一段水位在 0.49~0.76 之间往返的负载：先 500 个键打底，再跑 100 轮「加 280 个、删 280 个」，扩容阈值固定 0.75：\n\n- 收缩阈值 0.5：resize **200** 次，累计搬移 **154800** 次，平均每轮 1548 次；\n- 收缩阈值 0.2：resize **1** 次，累计搬移 **769** 次，此后不再动。\n\n差 **201 倍**。原因是小学算术：桶数减半会让负载因子乘 2。收缩发生在 0.5，减半后立刻是 1.0，比扩容阈值 0.75 还高，下一次插入必然又扩容——两个阈值贴身，等于自己给自己制造 O(n)。\n\n配置时先验一个不等式：**收缩阈值 × 2 < 扩容阈值**。0.75 配 0.2~0.25 才安全，写成 0.5 就等着抖。收缩本身也有成本，不少实现干脆不自动收缩：Java 的 `HashMap` 删完元素也不还内存。",
+      "code": "class Table:\n    def __init__(self, shrink_th, grow_th=0.75):\n        self.B, self.size = 1024, 0\n        self.grow_th, self.shrink_th = grow_th, shrink_th\n        self.resizes = self.moves = 0\n        self.keys, self.next_key = set(), 0\n\n    def _rehash(self, newB):\n        self.moves += self.size      # 桶数变了，每个键都要重算桶位\n        self.resizes += 1\n        self.B = newB\n\n    def insert(self):\n        self.keys.add(self.next_key)\n        self.next_key += 1\n        self.size += 1\n        if self.size / self.B > self.grow_th:\n            self._rehash(self.B * 2)\n\n    def delete(self):\n        if not self.keys:\n            return\n        self.keys.discard(max(self.keys))\n        self.size -= 1\n        if self.B > 1024 and self.size / self.B < self.shrink_th:\n            self._rehash(self.B // 2)\n\ndef workload(shrink_th):\n    t = Table(shrink_th)\n    for _ in range(500):\n        t.insert()\n    for _ in range(100):        # 100 轮：加 280 个再删 280 个\n        for _ in range(280):\n            t.insert()\n        for _ in range(280):\n            t.delete()\n    return t\n\nfor th in (0.5, 0.2):\n    t = workload(th)\n    # 本机实测：0.5 -> 200 次 resize / 154800 次搬移；0.2 -> 1 次 / 769 次\n    print(f'收缩阈值 {th}: resize {t.resizes} 次 搬移 {t.moves} 终桶数 {t.B} 元素 {t.size}')",
+      "codeLang": "python",
+      "tips": [
+        "配置完先验 `收缩阈值 × 2 < 扩容阈值`，比事后看火焰图便宜得多。",
+        "收缩可以偷懒：只在显式调用或定时任务里做，别放在 delete 的快路径上。",
+        "记两个数：当前负载、最近一次 resize 的触发原因；抖动会表现为 resize 次数暴涨。"
+      ],
+      "pitfalls": [
+        "扩容 0.75、收缩 0.5：桶数减半后负载变 1.0，下一次插入必扩容，实测 200 次 resize、154800 次搬移。",
+        "每删一个键就重分配一遍桶数组，把 O(1) 删除做成 O(n)。",
+        "收缩阈值和扩容阈值取同一个数，水位在阈值上抖一下就无限扩缩。"
+      ]
+    },
+    {
+      "title": "2 的幂换来一次位与，代价是低位规律原样变成桶号",
+      "body": "桶数是 2 的幂时，`hash % B` 可以写成 `hash & (B - 1)`：一次位与换掉一次除法。代价很具体——**低 k 位原封不动地成了桶号**，哈希函数在低位留下的任何规律都会被原样搬进桶里。\n\n4096 个键、1024 个桶，三种桶号算法的实测：\n\n- 键是 2 的倍数：`h & 1023` 只用到 **512** 个桶，最长链 **8**，命中平均比较 **4.50** 次；\n- 键是 1024 的倍数（地址对齐、时间戳取整都长这样）：`h & 1023` 全部落进 **1** 个桶，最长链 **4096**，命中平均比较 **2048.50** 次，和线性扫描没区别；\n- 同一批键先混合再 `& 1023`：占用 **1004** 个桶，最长链 **11**，命中 **3.02** 次。\n\n对照一下质数取模 `h % 1009`：2 的倍数那批最长链只要 **5** 步、平均 **2.54** 次，比混合还好——因为 `1024i mod 1009 = 15i mod 1009` 是确定性的均匀遍历。混合的作用是把灾难拉回正常水平，不是做到最优。\n\n结论是责任转移：选了 2 的幂，就必须自带混合。混合要做的事很具体——乘一个大奇数把低位差异进位推上高位，再用 xorshift 折回低位，让桶号同时看到高低位。",
+      "code": "MASK, PRIME = 1023, 1009\n\ndef mix(h):\n    # 高低位混合：大奇数乘法把低位差异进位到高位，xorshift 再折回低位\n    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9 & 0xFFFFFFFFFFFFFFFF\n    h = (h ^ (h >> 27)) * 0x94D049BB133111EB & 0xFFFFFFFFFFFFFFFF\n    return h ^ (h >> 31)\n\ndef stats(keys, bucket_fn, B):\n    cnt = {}\n    for k in keys:\n        b = bucket_fn(k)\n        cnt[b] = cnt.get(b, 0) + 1\n    sizes = list(cnt.values())\n    hits = sum(s * (s + 1) // 2 for s in sizes) / len(keys)   # 命中平均比较次数\n    return len(cnt), max(sizes), hits\n\nN = 4096\nfamilies = (('2 的倍数', [2 * i for i in range(N)]),\n            ('1024 的倍数', [1024 * i for i in range(N)]))\nrows = (('h & 1023', lambda k: k & MASK, 1024),\n        ('h % 1009', lambda k: k % PRIME, PRIME),\n        ('mix(h) & 1023', lambda k: mix(k) & MASK, 1024))\nfor name, keys in families:\n    print(f'键 = {name}，平均链长 {N / 1024:.2f}')\n    for label, fn, B in rows:\n        used, mx, hits = stats(keys, fn, B)\n        print(f'  {label:<13} 占用桶 {used:>4}/{B} 最长链 {mx:>4} 命中平均比较 {hits:>8.2f}')\n\n# 本机实测：1024 的倍数走 h & 1023 只占 1 个桶，最长链 4096，命中 2048.50 次比较",
+      "codeLang": "python",
+      "tips": [
+        "桶数用 2 的幂就必须有混合步骤；`& (B - 1)` 只能配已经充分随机的哈希（如 blake2b 的 64 位）。",
+        "混合别自创：乘奇数再 xorshift，抄 splitmix64 的尾部两步就够。",
+        "验收看『占用桶数 / 总桶数』，明显低于 0.6 就说明低位在扎堆。"
+      ],
+      "pitfalls": [
+        "键是对齐地址或自增偶数列，桶数取 2 的幂又不混合：4096 个键挤进 1 个桶，命中要 2048.50 次比较。",
+        "以为『2 的幂一定快』：省下的那一次除法，远小于一次长链遍历。",
+        "直接拿语言内置 `hash()` 的返回值当桶号：Python 的 str 哈希每进程加盐，重启后分布全变。"
+      ]
+    },
+    {
+      "title": "扩容该数元素数，不是写入次数",
+      "body": "扩容判据的分子是**表里当前有多少个不同的键**，不是「这张表被写过多少次」。覆盖写密集时两者差几个数量级，而这类错误不报错，只是内存悄悄涨。\n\n实测 100 个键、20 万次写入（每次覆盖已有键），初始 128 个桶、阈值 0.75：\n\n- 分子用**写入次数**：扩容 **12** 次，桶数涨到 **524288**，表里仍是 100 个元素，负载 **0.00019**；\n- 分子用**去重后的键数**：扩容 **1** 次，桶数停在 **256**，负载 **0.39**。\n\n桶数差 **2048 倍**，查找一步没快——桶几乎全空，缓存反而更差。\n\n为什么容易犯：写入路径上顺手 `count += 1`，覆盖写也走这条路；或者判断时用了一个只增不减的 `entries` 列表长度。反向的坑是删元素忘了 `count -= 1`，负载因子只升不降，表永远不收缩，内存按历史峰值常驻。约束只有一条：**分子必须等于当前有效键的个数**，覆盖写不改它，删除必须改它。",
+      "code": "def bench(n_writes, n_keys, gauge_writes):\n    B, size, writes, resizes = 128, 0, 0, 0\n    seen = set()\n    for i in range(n_writes):\n        k = i % n_keys                 # 只有 100 个不同的键，反复覆盖写\n        writes += 1\n        if k not in seen:\n            seen.add(k)\n            size += 1\n        gauge = writes if gauge_writes else size\n        if gauge / B > 0.75:\n            resizes += 1\n            B *= 2\n    return resizes, B, size\n\nfor flag, label in ((True, '分子=写入次数'), (False, '分子=去重键数')):\n    r, B, size = bench(200000, 100, flag)\n    # 本机实测：写入次数 -> 12 次扩容 / 524288 桶 / 负载 0.00019\n    #           去重键数 -> 1 次扩容 / 256 桶 / 负载 0.39\n    print(f'{label}: 扩容 {r} 次 桶数 {B} 元素 {size} 负载 {size / B:.5f}')",
+      "codeLang": "python",
+      "tips": [
+        "把计数口径写进注释：分子 = 有效键数，覆盖写不动它，删除必须动它。",
+        "覆盖写密集的表（计数器、缓存刷新）只用键数判断，别碰写入计数。",
+        "每次 resize 打印前后 (size, B)，误扩和抖动都会现形。"
+      ],
+      "pitfalls": [
+        "`insert` 无条件 `count += 1`：100 个键写 20 万次，桶数涨到 524288，负载 0.00019。",
+        "删除只打墓碑不 `count -= 1`：负载虚高，表永不收缩，内存按峰值常驻。",
+        "开放寻址里拿『非空槽数』当分子，墓碑被算成元素，负载永远偏高。"
+      ]
+    }
+  ]
+}

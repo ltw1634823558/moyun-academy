@@ -1,0 +1,85 @@
+{
+  "kp_id": "D2.17.4.001",
+  "sections": [
+    {
+      "title": "执行顺序：ORDER BY 在 SELECT 之后，所以别名可用",
+      "body": "SQL 的执行顺序不是书写顺序：FROM -> WHERE -> GROUP BY -> HAVING -> SELECT -> ORDER BY -> LIMIT。`ORDER BY` 在 `SELECT` **之后**，拿到的已是算完的结果集，所以 `qty * price AS total` 的别名在 `ORDER BY total` 里直接可用，实跑给出 `3 | 99.0`、`2 | 62.5`、`1 | 60.0`。\n\n`WHERE` 在 `SELECT` **之前**，那一刻别名还不存在。MySQL 上这句报 `ERROR 1054 Unknown column 'total' in 'where clause'`；SQLite 却**网开一面**：实跑 `WHERE total > 70` 照样返回 `3 | 99.0`，与手写表达式逐行相同，它把别名就地展开了——本机能跑，换库就炸。\n\n铁证得让别名指向 SELECT 阶段才存在的东西：`SUM(qty * price) AS total` 进 WHERE 抛 `misuse of aggregate: SUM()`，`ROW_NUMBER()` 的别名抛 `misuse of aliased window function rn`。聚合与窗口别名进得了 ORDER BY、进不了 WHERE——差别在执行阶段，不在写法。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）；\n-- 1) 别名写进 ORDER BY：SELECT 之后才执行，别名可见\nCREATE TABLE orders (id INTEGER PRIMARY KEY, qty INTEGER, price REAL);\nINSERT INTO orders VALUES (1, 2, 30.0), (2, 5, 12.5), (3, 1, 99.0);\nSELECT id, qty * price AS total FROM orders ORDER BY total DESC;\n-- => 3 | 99.0\n-- => 2 | 62.5\n-- => 1 | 60.0\n-- 2) 同一句 SQL 把别名挪进 WHERE：SQLite 展开别名后照跑，MySQL 报 1054\nSELECT id, qty * price AS total FROM orders WHERE total > 70;\n-- => 3 | 99.0\nSELECT id, qty * price AS total FROM orders WHERE qty * price > 70;\n-- => 3 | 99.0\n-- 3) 聚合别名进 WHERE：WHERE 早于 SELECT，别名还不存在，直接报错\nSELECT SUM(qty * price) AS total FROM orders WHERE total > 100;\n-- => ERROR: misuse of aggregate: SUM()\n-- 4) 同一个聚合别名进 ORDER BY：成功\nSELECT id, SUM(qty * price) AS total FROM orders GROUP BY id ORDER BY total DESC;\n-- => 3 | 99.0\n-- => 2 | 62.5\n-- => 1 | 60.0\n-- 5) 窗口别名进 WHERE：同样是阶段问题，报错\nSELECT id, ROW_NUMBER() OVER (ORDER BY price) AS rn FROM orders WHERE rn = 1;\n-- => ERROR: misuse of aliased window function rn\n-- 6) 同一个窗口别名进 ORDER BY：成功\nSELECT id, ROW_NUMBER() OVER (ORDER BY price) AS rn FROM orders ORDER BY rn DESC;\n-- => 3 | 3\n-- => 1 | 2\n-- => 2 | 1\n-- 7) 给别名加限定名：别名不是表的列，报 no such column\nSELECT id, qty * price AS total FROM orders o WHERE o.total > 70;\n-- => ERROR: no such column: o.total",
+      "codeLang": "sql",
+      "tips": [
+        "判断某处能不能用别名只问一句：它在逻辑顺序里排在 SELECT 前还是后。ORDER BY、HAVING 在后，WHERE、GROUP BY 在前。",
+        "SQLite 允许 WHERE 里出现结果别名是**扩展**，不是标准；本机能跑不能当写对了的证据。",
+        "别名指向聚合或窗口函数时 WHERE 立刻报错（misuse of aggregate / misuse of aliased window function），这是最省事的自检手段。"
+      ],
+      "pitfalls": [
+        "在 WHERE 里用计算列别名：MySQL 报 1054 Unknown column，SQLite 悄悄展开跑通，代码本地全绿、上线全红。",
+        "以为 ORDER BY 能用的别名 WHERE 也能用：SQLite 放行、MySQL 报 1054，就算在 SQLite 里写成 o.total 这种限定名也报 no such column。",
+        "给别名加表限定名（o.total）：别名不是表的列，SQLite 也直接报 no such column。"
+      ]
+    },
+    {
+      "title": "默认方向与 NULL 的位置：实现决定，别当标准",
+      "body": "默认方向是 `ASC`，`DESC` 只作用于紧挨着的那一列：`ORDER BY a, b DESC` 里 `a` 仍升序。\n\nNULL 排在哪里**不是标准规定的**，是实现选择。SQLite 实跑 5 行（2 行 score 为 NULL）：升序把 NULL 排在**最前**，降序排在**最后**。MySQL 8.0 方向相同，PostgreSQL 默认相反（升序时 NULL 落在最后）——「NULL 总在最后」一换库就不成立。\n\nSQLite 3.30+ 支持 `NULLS LAST` / `NULLS FIRST`：实测 `ASC NULLS LAST` 把两个 NULL 挪到末尾，`DESC NULLS FIRST` 把 NULL 顶到最前。MySQL 8.0 **不支持**，写了直接语法错误，只能用可移植写法 `ORDER BY score IS NULL, score`——`IS NULL` 得 0/1，NULL 行恒排最后，实跑与 `NULLS LAST` 逐行相同。\n\n`ORDER BY score ASC LIMIT 1` 取「最低分」实跑返回 NULL 行（b），真正的最小值 42 被跳过。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）；\n-- 5 行数据，其中 2 行 score 为 NULL\nCREATE TABLE s (name TEXT, score INTEGER);\nINSERT INTO s VALUES ('a', 70), ('b', NULL), ('c', 95), ('d', 42), ('e', NULL);\n-- 默认 ASC：NULL 在最前\nSELECT name, score FROM s ORDER BY score;\n-- => b | NULL\n-- => e | NULL\n-- => d | 42\n-- => a | 70\n-- => c | 95\n-- DESC：NULL 在最后\nSELECT name, score FROM s ORDER BY score DESC;\n-- => c | 95\n-- => a | 70\n-- => d | 42\n-- => b | NULL\n-- => e | NULL\n-- 显式控制：SQLite 3.30+ 的 NULLS LAST / NULLS FIRST（MySQL 不支持）\nSELECT name, score FROM s ORDER BY score ASC NULLS LAST;\n-- => d | 42\n-- => a | 70\n-- => c | 95\n-- => b | NULL\n-- => e | NULL\nSELECT name, score FROM s ORDER BY score DESC NULLS FIRST;\n-- => b | NULL\n-- => e | NULL\n-- => c | 95\n-- => a | 70\n-- => d | 42\n-- 可移植写法：IS NULL 得 0/1，NULL 行恒排最后\nSELECT name, score FROM s ORDER BY score IS NULL, score;\n-- => d | 42\n-- => a | 70\n-- => c | 95\n-- => b | NULL\n-- => e | NULL\n-- 代价：拿 ASC + LIMIT 1 取最低分，取到的是 NULL\nSELECT name, score FROM s ORDER BY score ASC LIMIT 1;\n-- => b | NULL",
+      "codeLang": "sql",
+      "tips": [
+        "ASC 是默认值，DESC 只管紧邻的那一列；ORDER BY a DESC, b 是 a 降序、b 升序。",
+        "NULLS FIRST / LAST 只在 SQLite 3.30+、PostgreSQL、Oracle 上有；MySQL 8.0 没有，只能靠 IS NULL 拼 0/1。",
+        "取 Top-N 前先决定 NULL 算不算候选：算就写死 NULLS FIRST，不算就加 WHERE score IS NOT NULL。"
+      ],
+      "pitfalls": [
+        "ORDER BY score ASC LIMIT 1 当「最低分」：NULL 排最前，返回的是 NULL 行。",
+        "把「NULL 排最后」当跨库常识：PostgreSQL 升序默认 NULL 在最后，SQLite 与 MySQL 在最前，迁移时排序翻面。",
+        "在 MySQL 上照抄 NULLS LAST：语法错误，错在解析阶段，整条查询都跑不起来。"
+      ]
+    },
+    {
+      "title": "多列排序与并列：ORDER BY a, b 的语义与稳定序",
+      "body": "`ORDER BY sal DESC, name` 读作「先按 sal 排，**只在 sal 相等时**再按 name」；sal 不等的两行之间第二列不参与比较。多列是逐级 tiebreak，不是两次排序叠加。\n\n并列区间内部的先后**没有保证**：SQL 只承诺按给定键有序，相等行谁先谁后由计划决定。实跑 7 行 emp（sal 只有 9000、6000 两档）：不加索引时 `ORDER BY sal DESC` 得 2,4,6,1,3,5,7（并列按 rowid）；建 `idx_sal(sal DESC, id DESC)` 后**同一条 SQL** 得 6,4,2,7,5,3,1，只是走了索引，并列被倒过来。\n\n定序只能把唯一键补进排序键：`ORDER BY sal DESC, id DESC` 实跑同样得 6,4,2,7,5,3,1，`DROP INDEX` 后再跑仍是它。代价落在分页：每页 3 行，无索引时第 1、2 页是 [2,4,6]、[1,3,5]，建索引后变成 [6,4,2]、[7,5,3]；第 2 页只重合 3 和 5，id=1 消失、id=7 冒出来。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）；\n-- 7 行，sal 只有 9000 / 6000 两档，并列部分靠计划决定\nCREATE TABLE emp (id INTEGER PRIMARY KEY, dept TEXT, name TEXT, sal INTEGER);\nINSERT INTO emp VALUES (1,'ops','an',6000),(2,'dev','bo',9000),(3,'ops','cy',6000),(4,'dev','di',9000),(5,'ops','ed',6000),(6,'dev','fu',9000),(7,'ops','gu',6000);\n-- 无索引：并列按 rowid 升序\nSELECT id FROM emp ORDER BY sal DESC;\n-- => 2\n-- => 4\n-- => 6\n-- => 1\n-- => 3\n-- => 5\n-- => 7\n-- 多列：sal 相等时才看 name\nSELECT id, sal, name FROM emp ORDER BY sal DESC, name;\n-- => 2 | 9000 | bo\n-- => 4 | 9000 | di\n-- => 6 | 9000 | fu\n-- => 1 | 6000 | an\n-- => 3 | 6000 | cy\n-- => 5 | 6000 | ed\n-- => 7 | 6000 | gu\n-- 建索引：同一条 SQL 的并列顺序被倒过来\nCREATE INDEX idx_sal ON emp(sal DESC, id DESC);\nSELECT id FROM emp ORDER BY sal DESC;\n-- => 6\n-- => 4\n-- => 2\n-- => 7\n-- => 5\n-- => 3\n-- => 1\n-- 补唯一键：全序，删掉索引也还是这个顺序\nSELECT id FROM emp ORDER BY sal DESC, id DESC;\n-- => 6\n-- => 4\n-- => 2\n-- => 7\n-- => 5\n-- => 3\n-- => 1\nDROP INDEX idx_sal;\nSELECT id FROM emp ORDER BY sal DESC, id DESC;\n-- => 6\n-- => 4\n-- => 2\n-- => 7\n-- => 5\n-- => 3\n-- => 1\n-- 分页每页 3 行：无索引时第 1、2 页\nSELECT id, sal FROM emp ORDER BY sal DESC LIMIT 3 OFFSET 0;\n-- => 2 | 9000\n-- => 4 | 9000\n-- => 6 | 9000\nSELECT id, sal FROM emp ORDER BY sal DESC LIMIT 3 OFFSET 3;\n-- => 1 | 6000\n-- => 3 | 6000\n-- => 5 | 6000\n-- 建索引后同一个第 1、2 页换了一批行\nCREATE INDEX idx_sal2 ON emp(sal DESC, id DESC);\nSELECT id, sal FROM emp ORDER BY sal DESC LIMIT 3 OFFSET 0;\n-- => 6 | 9000\n-- => 4 | 9000\n-- => 2 | 9000\nSELECT id, sal FROM emp ORDER BY sal DESC LIMIT 3 OFFSET 3;\n-- => 7 | 6000\n-- => 5 | 6000\n-- => 3 | 6000\n-- 补唯一键后两页不再随计划漂移\nSELECT id, sal FROM emp ORDER BY sal DESC, id DESC LIMIT 3 OFFSET 0;\n-- => 6 | 9000\n-- => 4 | 9000\n-- => 2 | 9000\nSELECT id, sal FROM emp ORDER BY sal DESC, id DESC LIMIT 3 OFFSET 3;\n-- => 7 | 6000\n-- => 5 | 6000\n-- => 3 | 6000",
+      "codeLang": "sql",
+      "tips": [
+        "多列排序是逐级比较：第一列相等才看第二列；第二列不会影响第一列的先后。",
+        "唯一键补齐才叫稳定：ORDER BY sal DESC, id DESC 在有无索引时结果一致。",
+        "分页必须用全序排序键，否则换计划、加索引、换版本都可能让第 2 页换一批行。"
+      ],
+      "pitfalls": [
+        "只写 ORDER BY sal DESC 就做分页：无索引与有索引时第 2 页分别是 [1,3,5] 与 [7,5,3]。",
+        "以为相等的行会保持插入顺序：SQL 只保证按排序键有序，并列区间的顺序由计划定。",
+        "把 ORDER BY a, b 理解成「先按 a 整体排一遍，再按 b 整体排一遍」：第二遍会打乱第一遍的结果。"
+      ]
+    },
+    {
+      "title": "排序能不能用上索引：前缀与方向两个条件",
+      "body": "`EXPLAIN QUERY PLAN` 里两种词最关键：`SCAN t USING INDEX idx_ab` 表示顺序由索引直接给出、不再排序；`USE TEMP B-TREE FOR ORDER BY` 表示先把结果丢进临时 B 树排一遍，行多就落磁盘。实跑 t(a,b,c) 建 `idx_ab(a,b)` 前后对照：建索引前 6 条 ORDER BY 全带临时 B 树；建完后 `ORDER BY a`、`a DESC`、`a, b` 都变成 `SCAN t USING INDEX idx_ab`。\n\n两个条件缺一不可：\n\n- **排序列是索引前缀**：`ORDER BY b` 用不上，b 不是最左列，实跑仍是 `SCAN t` 加临时 B 树。\n- **方向一致**：`ORDER BY a, b DESC` 只吃到一半，输出 `USE TEMP B-TREE FOR LAST TERM OF ORDER BY`，因为索引是 (a ASC, b ASC)；改成 `(a ASC, b DESC)` 后整条用上索引。\n- 反向扫描不算方向不一致：`ORDER BY a DESC` 照样能用升序索引。\n- 表达式用不上索引：`ORDER BY a + b` 实跑仍要临时 B 树。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）；\n-- 建索引前：所有 ORDER BY 都要临时 B 树\nCREATE TABLE t (a INT, b INT, c INT);\nINSERT INTO t VALUES (1,2,3),(2,1,4),(1,3,5),(3,2,6);\nEXPLAIN QUERY PLAN SELECT * FROM t ORDER BY a;\n-- => SCAN t\n-- => USE TEMP B-TREE FOR ORDER BY\nEXPLAIN QUERY PLAN SELECT * FROM t ORDER BY a DESC;\n-- => SCAN t\n-- => USE TEMP B-TREE FOR ORDER BY\nEXPLAIN QUERY PLAN SELECT * FROM t ORDER BY a, b;\n-- => SCAN t\n-- => USE TEMP B-TREE FOR ORDER BY\nEXPLAIN QUERY PLAN SELECT * FROM t ORDER BY a, b DESC;\n-- => SCAN t\n-- => USE TEMP B-TREE FOR ORDER BY\nEXPLAIN QUERY PLAN SELECT * FROM t ORDER BY b;\n-- => SCAN t\n-- => USE TEMP B-TREE FOR ORDER BY\nEXPLAIN QUERY PLAN SELECT * FROM t ORDER BY a, c;\n-- => SCAN t\n-- => USE TEMP B-TREE FOR ORDER BY\n-- 建 (a, b) 索引后：前缀与整体方向对得上的都能直接用\nCREATE INDEX idx_ab ON t(a, b);\nEXPLAIN QUERY PLAN SELECT * FROM t ORDER BY a;\n-- => SCAN t USING INDEX idx_ab\nEXPLAIN QUERY PLAN SELECT * FROM t ORDER BY a DESC;\n-- => SCAN t USING INDEX idx_ab\nEXPLAIN QUERY PLAN SELECT * FROM t ORDER BY a, b;\n-- => SCAN t USING INDEX idx_ab\nEXPLAIN QUERY PLAN SELECT * FROM t ORDER BY a, b DESC;\n-- => SCAN t USING INDEX idx_ab\n-- => USE TEMP B-TREE FOR LAST TERM OF ORDER BY\nEXPLAIN QUERY PLAN SELECT * FROM t ORDER BY b;\n-- => SCAN t\n-- => USE TEMP B-TREE FOR ORDER BY\nEXPLAIN QUERY PLAN SELECT * FROM t ORDER BY a, c;\n-- => SCAN t USING INDEX idx_ab\n-- => USE TEMP B-TREE FOR LAST TERM OF ORDER BY\n-- 把索引写成 (a ASC, b DESC)，混合方向的那条也能整条用上\nCREATE INDEX idx_ab2 ON t(a ASC, b DESC);\nEXPLAIN QUERY PLAN SELECT * FROM t ORDER BY a, b DESC;\n-- => SCAN t USING INDEX idx_ab2\n-- 表达式用不上索引；等值条件钉死前导列后，剩余列可以用\nEXPLAIN QUERY PLAN SELECT * FROM t ORDER BY a + b;\n-- => SCAN t\n-- => USE TEMP B-TREE FOR ORDER BY\nEXPLAIN QUERY PLAN SELECT * FROM t WHERE a = 1 ORDER BY b;\n-- => SEARCH t USING INDEX idx_ab2 (a=?)",
+      "codeLang": "sql",
+      "tips": [
+        "看 EXPLAIN QUERY PLAN 只盯两种词：USING INDEX 表示不用排，TEMP B-TREE 表示要额外排。",
+        "索引能服务 ORDER BY 的条件是「排序列是索引最左前缀」且「各列方向与索引定义一致，或整体反向」。",
+        "ORDER BY 里出现表达式（a + b、COLLATE、函数）就用不上索引；能改成按列排就改。"
+      ],
+      "pitfalls": [
+        "以为给排序列建了索引就万事大吉：ORDER BY b 在 idx_ab(a,b) 上仍然走临时 B 树。",
+        "混合方向（ORDER BY a, b DESC）只吃到第一列，剩下一列仍然要临时 B 树，却被当成已经优化。",
+        "把 ORDER BY a DESC 当成必须建 DESC 索引：升序索引可以反向扫描，实测就是 USING INDEX。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误",
+      "body": "**错误一：把 NULL 当最小值。** 形态 `ORDER BY score ASC LIMIT 1`。实跑 5 行里 2 行 score 为 NULL，它返回 `b | NULL`，而 `MIN(score)` 是 42。为什么容易犯：升序把 NULL 放最前，LIMIT 1 正好只取第一个；自测数据没有 NULL。\n\n**错误二：用列序号排序。** 形态 `SELECT id, name, sal FROM emp ORDER BY 2`，本意按 name，实跑顺序 an、bo、cy... 看着完全正确。有人为加一列写成 `SELECT id, dept, name, sal` 却没动 `ORDER BY 2`：同样 7 行、同样不报错，顺序变成 dev 三行在前、ops 四行在后。为什么容易犯：序号绑位置不绑列名，`SELECT *` 前插一列，序号整体后移。\n\n**错误三：以为 ORDER BY 就是字典序。** 形态是拿 `ORDER BY word` 当不分大小写的字母序、`ORDER BY n` 当中文拼音序。实跑默认 BINARY 给 Apple、Banana、apple、banana、cherry（大写全在小写前），加 `COLLATE NOCASE` 才是 apple、Apple、Banana、banana、cherry；中文按码点给 张三、李四、王五，拼音序应是 李、王、张。为什么容易犯：MySQL 默认 `utf8mb4_0900_ai_ci` 不分大小写，看着「对」，迁到 SQLite 立刻翻面。",
+      "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）；\n-- 错误一：ORDER BY score ASC LIMIT 1 取「最低分」，NULL 抢在最前\nCREATE TABLE s (name TEXT, score INTEGER);\nINSERT INTO s VALUES ('a', 70), ('b', NULL), ('c', 95), ('d', 42), ('e', NULL);\nSELECT name, score FROM s ORDER BY score ASC LIMIT 1;\n-- => b | NULL\nSELECT MIN(score) FROM s;\n-- => 42\n-- 错误二：ORDER BY 2 绑的是列的位置，不是列名\nCREATE TABLE emp (id INTEGER PRIMARY KEY, dept TEXT, name TEXT, sal INTEGER);\nINSERT INTO emp VALUES (1,'ops','an',6000),(2,'dev','bo',9000),(3,'ops','cy',6000),(4,'dev','di',9000),(5,'ops','ed',6000),(6,'dev','fu',9000),(7,'ops','gu',6000);\nSELECT id, name, sal FROM emp ORDER BY 2;\n-- => 1 | an | 6000\n-- => 2 | bo | 9000\n-- => 3 | cy | 6000\n-- => 4 | di | 9000\n-- => 5 | ed | 6000\n-- => 6 | fu | 9000\n-- => 7 | gu | 6000\nSELECT id, dept, name, sal FROM emp ORDER BY 2;\n-- => 2 | dev | bo | 9000\n-- => 4 | dev | di | 9000\n-- => 6 | dev | fu | 9000\n-- => 1 | ops | an | 6000\n-- => 3 | ops | cy | 6000\n-- => 5 | ops | ed | 6000\n-- => 7 | ops | gu | 6000\n-- 错误三：ORDER BY 的比较规则不是「字典序」，更不是拼音序\nCREATE TABLE w (word TEXT);\nINSERT INTO w VALUES ('apple'), ('Banana'), ('cherry'), ('Apple'), ('banana');\nSELECT word FROM w ORDER BY word;\n-- => Apple\n-- => Banana\n-- => apple\n-- => banana\n-- => cherry\nSELECT word FROM w ORDER BY word COLLATE NOCASE;\n-- => apple\n-- => Apple\n-- => Banana\n-- => banana\n-- => cherry\nCREATE TABLE cn (n TEXT);\nINSERT INTO cn VALUES ('张三'), ('李四'), ('王五');\nSELECT n FROM cn ORDER BY n;\n-- => 张三\n-- => 李四\n-- => 王五",
+      "codeLang": "sql",
+      "tips": [
+        "三个错误同一类根因：SQL 不报错，只给出「看起来对」的结果——拿具体行去核对才看得见。",
+        "取极值用 MIN/MAX，别用 ORDER BY + LIMIT 1；后者会被 NULL 和并列同时影响。",
+        "排序键写列名不写序号；跨库时把 collation 当成列定义的一部分明确写出来。"
+      ],
+      "pitfalls": [
+        "ORDER BY score ASC LIMIT 1 取最低分，返回 NULL 行而不是 42。",
+        "ORDER BY 2 在 SELECT 列表插列后静默换列，7 行数据一条不差，顺序全变。",
+        "拿 ORDER BY word 当不区分大小写：SQLite 给 Apple, Banana, apple, banana, cherry，MySQL 默认 collation 给的是另一套。"
+      ]
+    }
+  ]
+}

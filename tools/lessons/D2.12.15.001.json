@@ -1,0 +1,81 @@
+{
+  "kp_id": "D2.12.15.001",
+  "sections": [
+    {
+      "title": "O(1) 空间是辅助空间，链表本身不在账上",
+      "body": "`tracemalloc` 的窗口开在哪里，决定「空间」这个词指的是谁。窗口卡在算法内部（链表已建好），n=1000 的环上快慢指针新增峰值 **0 字节**：循环里只重新绑定 `slow` / `fast` 两个名字，一个对象都没新建；n=10000 仍是 **0**。这两个名字是两个指针槽，`struct.calcsize(\"P\")` 实测 8 字节/槽，合计 **16 字节**，与 n 无关。\n\n同一窗口换成哈希集合法：n=1000 峰值 **41176 字节**（41.2 字节/节点），n=10000 **655576 字节**（65.6 字节/节点）。拆开看，`set` 的哈希表占 32984 / 524504 字节（33.0 / 52.5 字节/节点），差额 8192 / 131072 是扩容那一瞬旧表还活着——峰值出现在**两张表同时存在**的时刻。\n\n所以 O(1) 对 O(n) 不是修辞：16 字节对 41 KB，n 翻十倍变成 16 字节对 640 KB。前提是这条 48 字节/节点（`sys.getsizeof` 实测）的链表在两边都不计入——它是被检测的数据，不是算法开的账。",
+      "code": "import struct\nimport sys\nimport tracemalloc\n\n\nclass Node:\n    __slots__ = (\"val\", \"nxt\")\n\n    def __init__(self, val, nxt=None):\n        self.val = val\n        self.nxt = nxt\n\n\ndef build_ring(mu, length):\n    \"\"\"mu 个环节点 + 长 length 的环：尾节点接回第 mu 个节点。\"\"\"\n    nodes = [Node(i) for i in range(mu + length)]\n    for i in range(mu + length - 1):\n        nodes[i].nxt = nodes[i + 1]\n    nodes[-1].nxt = nodes[mu]\n    return nodes[0]\n\n\ndef floyd_peak(head):\n    # 窗口卡在算法内部：链表已建好，只有算法新开的账会被记\n    tracemalloc.start()\n    slow = fast = head\n    while fast is not None and fast.nxt is not None:\n        slow = slow.nxt\n        fast = fast.nxt.nxt\n        if slow is fast:\n            break\n    peak = tracemalloc.get_traced_memory()[1]\n    tracemalloc.stop()\n    return peak\n\n\ndef set_peak(head):\n    tracemalloc.start()\n    seen = set()\n    cur = head\n    while cur is not None and cur not in seen:\n        seen.add(cur)\n        cur = cur.nxt\n    peak = tracemalloc.get_traced_memory()[1]   # 实测 41176 / 655576\n    table = sys.getsizeof(seen)                 # 只算哈希表本身：32984 / 524504\n    tracemalloc.stop()\n    return peak, table\n\n\nslot = struct.calcsize(\"P\")\nprint(f\"pointer={slot}B  two_slots={2 * slot}B  node={sys.getsizeof(Node(0))}B\")\nprint(\"n       floyd_aux  set_aux   per_node  table   table_per_node\")\nfor mu, length in ((300, 700), (3000, 7000)):\n    n = mu + length\n    head = build_ring(mu, length)\n    fp = floyd_peak(head)\n    sp, table = set_peak(head)\n    print(f\"{n:<7} {fp:<10} {sp:<9} {sp / n:<9.1f} {table:<7} {table / n:.1f}\")\n# floyd_aux 两行都是 0：循环里只重新绑定 slow / fast，一个对象都没新建\n",
+      "codeLang": "python",
+      "tips": [
+        "报复杂度前先写口径：辅助空间从 `tracemalloc.start()` 那一刻开始算，输入结构留在窗口外。",
+        "`sys.getsizeof(seen)` 只给哈希表本身；扩容瞬间新旧两张表并存，峰值要看 `tracemalloc`。",
+        "把「O(1) 空间」说成「16 字节」时补一句「不含输入」：链表 n 个节点本来就是 O(n) 的内存。"
+      ],
+      "pitfalls": [
+        "把链表本身算进 Floyd 的辅助空间，于是报出「Floyd 也占 O(n)」——那 48000 字节不是算法开的。",
+        "用 `len(seen) * 8` 估哈希集开销，预算少算 5 倍以上。"
+      ]
+    },
+    {
+      "title": "省空间不等于更快：2700 次访问对 1001 次",
+      "body": "把每次 `next` 解引用记 1 次访问。同一个环（mu=300、L=700、共 1000 节点）上：Floyd 判圈 **2100** 次（700 轮，每轮慢指针 1 步 + 快指针 2 步），再从 head 与相遇点同步走找入口 **600** 次，合计 **2700**；哈希集合法走到「第二次见到入口节点」为止，**1001** 次节点访问，一遍线性扫完。比值 **2.70**。\n\n换成 mu=300、L=3700（共 4000 节点）：11100 + 600 = **11700** 对 **4001**，比值 **2.92**。哈希集法每次比较都落在没见过的节点上，Floyd 的 1.70 / 1.92 倍则花在环内重复走同一批节点。\n\n- 哈希集合法：多存 n 个引用，换一次遍历；\n- Floyd：一个引用都不多存，换环内节点被反复走（第一幕），再加找入口的 2·mu（第二幕）。\n\n「O(1) 空间」描述的是内存，不是速度。把它和「更快」写进同一句话，评审时账就对不上了：省下的 41 KB，付的是 2.7 倍的指针追逐。",
+      "code": "class Node:\n    __slots__ = (\"val\", \"nxt\")\n\n    def __init__(self, val, nxt=None):\n        self.val = val\n        self.nxt = nxt\n\n\ndef build_ring(mu, length):\n    nodes = [Node(i) for i in range(mu + length)]\n    for i in range(mu + length - 1):\n        nodes[i].nxt = nodes[i + 1]\n    nodes[-1].nxt = nodes[mu]\n    return nodes[0]\n\n\ndef floyd_visits(head):\n    \"\"\"每次 next 解引用记 1 次访问：第一幕判圈，第二幕找入口。\"\"\"\n    slow = fast = head\n    visits = 0\n    while fast is not None and fast.nxt is not None:\n        slow = slow.nxt\n        visits += 1\n        fast = fast.nxt.nxt\n        visits += 2\n        if slow is fast:\n            break\n    phase1 = visits               # mu=300 L=700 时 2100\n    a, b = head, slow\n    while a is not b:             # 第二幕 2*mu = 600\n        a = a.nxt\n        b = b.nxt\n        visits += 2\n    return phase1, visits\n\n\ndef set_visits(head):\n    \"\"\"节点访问次数：最后一次访问用来发现「又见到同一个节点」。\"\"\"\n    seen = set()\n    cur = head\n    visits = 0\n    while cur is not None:\n        visits += 1               # 命中重复那一次也算一次访问\n        if cur in seen:\n            return visits\n        seen.add(cur)\n        cur = cur.nxt\n    return visits\n\n\nprint(\"n      mu    L      floyd_phase1  floyd_all  set    ratio\")\nfor mu, length in ((300, 700), (300, 3700)):\n    head = build_ring(mu, length)\n    p1, allv = floyd_visits(head)\n    sv = set_visits(head)\n    print(f\"{mu + length:<6} {mu:<5} {length:<6} {p1:<13} {allv:<10} {sv:<6} {allv / sv:.2f}\")\n    # 1000 节点: 2100 + 600 = 2700 对 1001 -> 2.70\n    # 4000 节点: 11100 + 600 = 11700 对 4001 -> 2.92\n",
+      "codeLang": "python",
+      "tips": [
+        "比较两种解法先统一度量：一次 `next` 解引用 = 1 次访问，别拿轮数对节点数。",
+        "需要入口就把第二幕的 2·mu 算进去；只判圈时 Floyd 的账是 3 步/轮，mu=999 时高达 2997。",
+        "比值随 mu/L 变：同一个环上 n 翻四倍，比值从 2.70 升到 2.92，因为 2·mu 是纯加项。"
+      ],
+      "pitfalls": [
+        "文档里写「O(1) 空间、更快」，实测 2.70~4.50 倍访问，正好相反。",
+        "只数第一幕的 2100 次、漏掉找入口的 600 次，把 Floyd 的常数报小 22%。"
+      ]
+    },
+    {
+      "title": "同一个 O(1) 里还有常数差：Brent 的短跑加比分",
+      "body": "Brent 也是 O(1) 空间，跑法不同：只有 hare 在跑，tortoise 每隔 2 的幂被搬到 hare 当前位置当锚点，环长 `lam` 直接由「两次搬锚点之间的步数」读出，判圈阶段连相遇点都不需要。\n\n- mu=300、L=700：Floyd 2100，Brent **1723**（0.82 倍）\n- mu=999、L=1（尾节点自环）：Floyd 2997，Brent **1024**（0.34 倍）\n- mu=9000、L=1000（共 10000 节点）：Floyd 27000，Brent **17383**（0.64 倍）——常说的「少约三分之一」出现在这一档\n\n但它省的是判圈，不是全部：要入口就得把 `lam` 用回来，先让 hare 单独走 lam 步，再同步走 mu 步，合计 lam + 2·mu。同一张 1000 节点的环上，Floyd 全程 **2700**，Brent **3023**（1.12 倍），反而更贵；只有 mu=999、L=1 这种「环极短、环外极长」的形态才反超（**4995** 对 **3023**）。\n\n所以「O(1) 空间」是一个类别，不是一个常数：只问有没有环，Brent 少跑 18%~66%；还要入口，Floyd 的两幕结构更划算。",
+      "code": "class Node:\n    __slots__ = (\"val\", \"nxt\")\n\n    def __init__(self, val, nxt=None):\n        self.val = val\n        self.nxt = nxt\n\n\ndef build_ring(mu, length):\n    nodes = [Node(i) for i in range(mu + length)]\n    for i in range(mu + length - 1):\n        nodes[i].nxt = nodes[i + 1]\n    nodes[-1].nxt = nodes[mu]\n    return nodes[0]\n\n\ndef floyd(head, find_entry):\n    \"\"\"慢指针 1 步、快指针 2 步；find_entry=False 时只判圈。\"\"\"\n    slow = fast = head\n    visits = 0\n    while fast is not None and fast.nxt is not None:\n        slow = slow.nxt\n        visits += 1\n        fast = fast.nxt.nxt\n        visits += 2\n        if slow is fast:\n            break\n    if not find_entry:\n        return visits\n    a, b = head, slow\n    while a is not b:             # 第二幕：两指针同速，相遇处即入口\n        a = a.nxt\n        b = b.nxt\n        visits += 2\n    return visits\n\n\ndef brent(head, find_entry):\n    \"\"\"Brent：只有 hare 在跑，tortoise 每隔 2 的幂搬到 hare 处当锚点。\"\"\"\n    tortoise = head\n    hare = head.nxt\n    visits = 1\n    power = lam = 1\n    while tortoise is not hare:\n        if power == lam:\n            tortoise = hare\n            power *= 2\n            lam = 0\n        hare = hare.nxt\n        lam += 1\n        visits += 1\n    if not find_entry:\n        return visits\n    a, b = head, head\n    for _ in range(lam):          # 环长 lam 是读出来的，不是推出来的\n        b = b.nxt\n        visits += 1\n    while a is not b:\n        a = a.nxt\n        b = b.nxt\n        visits += 2\n    return visits\n\n\nprint(\"mu    L     n      f_det  b_det  b/f   f_full  b_full  b/f\")\nfor mu, length in ((300, 700), (999, 1), (9000, 1000)):\n    head = build_ring(mu, length)\n    fd, bd = floyd(head, False), brent(head, False)\n    ff, bf = floyd(head, True), brent(head, True)\n    print(f\"{mu:<5} {length:<5} {mu + length:<6} {fd:<6} {bd:<6} {bd / fd:<5.2f} {ff:<7} {bf:<7} {bf / ff:.2f}\")\n# 判圈: 0.82 / 0.34 / 0.64  (9000/1000 那一档约少三分之一)\n# 加找入口: 1.12 / 0.61 / 0.81  (300/700 时 3023 对 2700，反而更贵)\n",
+      "codeLang": "python",
+      "tips": [
+        "Brent 省的是判圈，不是找入口；接口要返回入口时先把两种都数一遍再换。",
+        "「O(1) 空间」只定量级：同量级里的常数差实测到 0.34 与 1.12，差 3 倍多。",
+        "Brent 的环长是读出来的：`lam` 就是两次搬锚点之间的步数，不需要闭式推导。"
+      ],
+      "pitfalls": [
+        "以为 Brent 全面快于 Floyd：加上找入口后 3023 对 2700，反而更贵。",
+        "把 Brent 的 `lam` 当成入口位置：`lam` 是环长，入口还要从 head 与锚点同步走 mu 步才对得上。"
+      ]
+    },
+    {
+      "title": "两条边界：被检测的链表、以及递归调用栈",
+      "body": "「辅助空间 O(1)」有两处默认前提，跨过去就不成立。\n\n**第一处：被检测的数据结构本身不算在内。** 同一段 Floyd，`tracemalloc` 窗口盖住「造链表 + 跑算法」时峰值 **71808 字节**（n=1000，约 72 字节/节点），只盖算法时 **0 字节**。差出来的 71808 全是输入的账：链表本身 O(n) 一点没变，只是没有哪个算法能替它省掉。\n\n**第二处：递归调用栈要算进辅助空间。** 把遍历写成 `return 1 + walk(node.nxt)`，每层都要活到子调用返回。实测进程 RSS：深度 1000 / 5000 / 20000 时每层约 **180~194 字节**，随深度线性增长；而在默认 `sys.setrecursionlimit(1000)` 下，n=5000 的递归遍历直接 `RecursionError`。此时代码里的「O(1) 空间」变成 O(n) 空间再加一条深度天花板。",
+      "code": "import sys\nimport tracemalloc\n\nimport psutil\n\nRSS = psutil.Process().memory_info\n\n\nclass Node:\n    __slots__ = (\"val\", \"nxt\")\n\n    def __init__(self, val, nxt=None):\n        self.val = val\n        self.nxt = nxt\n\n\ndef build_chain(n):\n    head = tail = Node(0)\n    for i in range(1, n):\n        tail.nxt = Node(i)\n        tail = tail.nxt\n    return head\n\n\ndef floyd(head):\n    slow = fast = head\n    while fast is not None and fast.nxt is not None:\n        slow = slow.nxt\n        fast = fast.nxt.nxt\n        if slow is fast:\n            return True\n    return False\n\n\n# 边界一：同一段 Floyd，窗口盖住造链表 vs 只盖算法\ntracemalloc.start()\nhead = build_chain(1000)\nfloyd(head)\nwide = tracemalloc.get_traced_memory()[1]      # 71808\ntracemalloc.stop()\n\ntracemalloc.start()\nfloyd(head)\nnarrow = tracemalloc.get_traced_memory()[1]    # 0\ntracemalloc.stop()\nprint(f\"[1] window_with_build={wide}  window_algorithm_only={narrow}  n=1000\")\n\n\n# 边界二：递归遍历，栈深就是节点数\ndef depth_cost(n):\n    \"\"\"递归走 n 个节点，在走到最深一层时读一次进程 RSS。\"\"\"\n    head = build_chain(n)\n    base = RSS().rss\n    mark = {\"delta\": 0}\n\n    def walk(node, d=0):\n        if node is None:\n            return d\n        if d == n - 1:\n            mark[\"delta\"] = RSS().rss - base\n        return walk(node.nxt, d + 1)\n\n    walk(head)\n    return mark[\"delta\"]\n\n\nsys.setrecursionlimit(10 ** 6)\nprint(\"[2] depth  rss_delta  per_frame\")\nfor n in (1000, 5000, 20000):\n    delta = depth_cost(n)\n    print(f\"    {n:<6} {delta:<9} {delta / n:.0f}\")   # 每层约 180~194 字节，RSS 会抖动\n\n\ndef walk_plain(node):\n    if node is None:\n        return 0\n    return 1 + walk_plain(node.nxt)\n\n\nsys.setrecursionlimit(1000)          # 解释器默认值\ntry:\n    walk_plain(build_chain(5000))\n    print(\"[3] n=5000 finished, no error\")\nexcept RecursionError:\n    print(\"[3] n=5000 with default limit 1000 -> RecursionError\")\n",
+      "codeLang": "python",
+      "tips": [
+        "报「空间 O(1)」时补一句「不含输入」；输入是 O(n) 不假，但那不是算法造成的。",
+        "递归版遍历或判环的栈深等于节点数，深度一到 1000 就撞默认上限，先想清楚会不会线上崩。",
+        "量栈用进程 RSS（本机 psutil 7.2.2），别指望 `tracemalloc`——它只看 Python 堆。"
+      ],
+      "pitfalls": [
+        "把 `tracemalloc` 窗口开在读文件、建表之前，把输入算成算法开销，71808 字节全记在 Floyd 头上。",
+        "递归写 `has_cycle`，n=5000 直接 `RecursionError`，复杂度表上却还写着 O(1) 空间。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误",
+      "body": "**错误一：把哈希集成本手算成 8 字节/引用。** 形态是预算表里写 `n * 8`、注释里写「n 个指针，约 8n 字节」。实测 n=1000 是 **41176** 字节、n=10000 是 **655576**，比 8n 高 **5.1 / 8.2 倍**。为什么容易犯：`set` 的每个槽存 hash + 指针共 16 字节，还要留空槽维持装载因子，扩容那一瞬新旧两张表同时活着。\n\n**错误二：把 O(1) 空间读成更快。** 形态是注释或文档写 `O(1) space, faster than hash set`。实测 n=10000 的环上 Floyd **45000** 次访问、哈希集法 **10001** 次，Floyd 是 **4.50 倍**。为什么容易犯：「省资源」和「跑得快」在日常语感里是一件事，而这里省的是内存、付的是环内重复遍历。\n\n**错误三：用 `tracemalloc` 给递归写法自证 O(1)。** 形态是 `has_cycle` 写成递归，窗口里峰值恒为 **64 字节**（n=500 / 1000 / 2000 都是 64），看着完美。真相是 3.11 起 Python 内部调用不再新建堆上的帧对象，帧躺在解释器数据栈里，`tracemalloc` 看不见；实测 RSS 每层 **约 190 字节**，n=5000 在默认上限下直接 `RecursionError`。为什么容易犯：工具给出 0 字节太有说服力。",
+      "code": "import sys\nimport tracemalloc\n\nimport psutil\n\n\nclass Node:\n    __slots__ = (\"val\", \"nxt\")\n\n    def __init__(self, val, nxt=None):\n        self.val = val\n        self.nxt = nxt\n\n\ndef build_ring(mu, length):\n    nodes = [Node(i) for i in range(mu + length)]\n    for i in range(mu + length - 1):\n        nodes[i].nxt = nodes[i + 1]\n    nodes[-1].nxt = nodes[mu]\n    return nodes[0]\n\n\ndef build_chain(n):\n    head = tail = Node(0)\n    for i in range(1, n):\n        tail.nxt = Node(i)\n        tail = tail.nxt\n    return head\n\n\ndef hashset_peak(head):\n    tracemalloc.start()\n    seen = set()\n    cur = head\n    while cur is not None and cur not in seen:\n        seen.add(cur)\n        cur = cur.nxt\n    peak = tracemalloc.get_traced_memory()[1]\n    tracemalloc.stop()\n    return peak\n\n\ndef floyd_visits(head):\n    slow = fast = head\n    visits = 0\n    while fast is not None and fast.nxt is not None:\n        slow = slow.nxt\n        visits += 1\n        fast = fast.nxt.nxt\n        visits += 2\n        if slow is fast:\n            break\n    a, b = head, slow\n    while a is not b:\n        a = a.nxt\n        b = b.nxt\n        visits += 2\n    return visits\n\n\ndef set_visits(head):\n    seen = set()\n    cur = head\n    visits = 0\n    while cur is not None:\n        visits += 1\n        if cur in seen:\n            return visits\n        seen.add(cur)\n        cur = cur.nxt\n    return visits\n\n\nprint(\"[1] 把哈希集成本手算成 8 字节/引用\")\nfor mu, length in ((300, 700), (3000, 7000)):\n    n = mu + length\n    measured = hashset_peak(build_ring(mu, length))\n    print(f\"    n={n:<6} 8*n={8 * n:<8} measured={measured:<8} 低估 {measured / (8 * n):.1f} 倍\")\n    # 1000 -> 41176 对 8000，低估 5.1 倍；10000 -> 655576 对 80000，低估 8.2 倍\n\nprint(\"[2] 同一张环上「谁更快」\")\nhead = build_ring(9000, 1000)\nfv, sv = floyd_visits(head), set_visits(head)\nprint(f\"    n=10000  floyd={fv}  set={sv}  floyd/set={fv / sv:.2f}\")\n# 45000 对 10001 -> 4.50\n\n\ndef walk_rec(node):\n    if node is None:\n        return 0\n    return 1 + walk_rec(node.nxt)\n\n\ndef rss_per_frame(n):\n    head = build_chain(n)\n    base = psutil.Process().memory_info().rss\n    box = [0]\n\n    def walk(node, d=0):\n        if node is None:\n            return d\n        if d == n - 1:\n            box[0] = psutil.Process().memory_info().rss - base\n        return walk(node.nxt, d + 1)\n\n    walk(head)\n    return box[0] / n\n\n\nprint(\"[3] 用 tracemalloc 给递归自证 O(1)：链表建在窗口外\")\nsys.setrecursionlimit(10 ** 6)\nfor n in (500, 1000, 2000):\n    head = build_chain(n)          # 先建好，窗口里只剩递归\n    tracemalloc.start()\n    walk_rec(head)\n    peak = tracemalloc.get_traced_memory()[1]\n    tracemalloc.stop()\n    print(f\"    n={n:<6} tracemalloc_peak={peak} B\")   # 三行都是 64 字节\nprint(f\"    rss_per_frame at n=20000 = {rss_per_frame(20000):.0f} B\")   # 约 190\nsys.setrecursionlimit(1000)\ntry:\n    walk_rec(build_chain(5000))\n    print(\"    n=5000 finished, no error\")\nexcept RecursionError:\n    print(\"    n=5000 with default limit 1000 -> RecursionError\")\n",
+      "codeLang": "python",
+      "tips": [
+        "任何「内存/时间」结论，先把度量口径写下再跑数：窗口边界、单位（字节还是访问次数）。",
+        "`n * 8` 只对真正的指针数组成立；`set` / `dict` 先按 40~70 字节/元素估，再用 `tracemalloc` 校正。",
+        "文档里避免「省空间所以更快」这种连写，拆成两句分别给出数字。"
+      ],
+      "pitfalls": [
+        "按 8 字节/引用规划容量，n=10000 时实际要 640 KB，预算里只留了 80 KB。",
+        "在 `has_cycle` 里既跑 Floyd 又留一个 `seen` 做调试断言，O(1) 声明被自己的调试代码推翻。",
+        "把「辅助空间 O(1)」和「时间常数最小」混为一谈，选型时拿错了那一列。"
+      ]
+    }
+  ]
+}

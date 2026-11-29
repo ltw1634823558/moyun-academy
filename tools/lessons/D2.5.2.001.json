@@ -1,0 +1,101 @@
+{
+  "kp_id": "D2.5.2.001",
+  "sections": [
+    {
+      "title": "链地址法：冲突就是往链上加节点",
+      "body": "链地址法只做一件事：**把哈希到同一个桶的键串成一条链**。桶数组存链头，冲突就是「往链头插一个节点」，插入本身是 O(1)。\n\n- 表没有「满」这个状态，负载因子可以大于 1：实测 2000 个键塞进 500 个桶（负载因子 4.00），命中平均探测 2.99 次、最长链 11；塞进 200 个桶（10.00）时平均 5.96 次、最长链 17。\n- 删除是**摘链**：找到前驱、改一个指针，节点就没了。删掉一半后 `size=1000`，剩余键平均探测仍是 1.26 次，不需要墓碑。\n\n代价在**访存位置**而不是探测次数：2000 个键就是 2000 个独立堆节点，每次查键都要跳一次指针，碎片和缓存未命中才是真实成本；链长了查找退化成线性扫描，所以要么靠扩容压住链长，要么像 Java 8 的 `HashMap` 那样超过 8 个节点就转红黑树。",
+      "code": "M64 = (1 << 64) - 1\n\ndef mix(k):\n    x = (k * 0x9E3779B97F4A7C15 + 0x165667B19E3779F9) & M64\n    x ^= x >> 29\n    x = (x * 0xBF58476D1CE4E5B9) & M64\n    return x ^ (x >> 32)\n\nclass Node:\n    __slots__ = (\"key\", \"nxt\")\n\nclass Chaining:\n    def __init__(self, m):\n        self.m = m\n        self.buckets = [None] * m\n        self.size = 0\n\n    def insert(self, key):\n        i = mix(key) % self.m\n        node = Node()\n        node.key, node.nxt = key, self.buckets[i]\n        self.buckets[i] = node          # 冲突 = 挂到链头\n        self.size += 1\n\n    def find(self, key):\n        p = self.buckets[mix(key) % self.m]\n        probes = 0\n        while p is not None:\n            probes += 1\n            if p.key == key:\n                return probes\n            p = p.nxt\n        return probes\n\n    def remove(self, key):\n        i = mix(key) % self.m\n        prev, p = None, self.buckets[i]\n        while p is not None:\n            if p.key == key:\n                if prev is None:\n                    self.buckets[i] = p.nxt\n                else:\n                    prev.nxt = p.nxt\n                self.size -= 1          # 只摘链, 不留墓碑\n                return True\n            prev, p = p, p.nxt\n        return False\n\nN = 2000\n# 实测 0.50 / 1.00 / 4.00 / 10.00: 命中平均探测 1.26 / 1.49 / 2.99 / 5.96, 最长链 5 / 6 / 11 / 17\nfor m in (4000, 2000, 500, 200):\n    t = Chaining(m)\n    for k in range(N):\n        t.insert(k)\n    total = worst = 0\n    for k in range(N):\n        c = t.find(k)\n        total += c\n        worst = max(worst, c)\n    print(\"m=%5d 负载因子=%4.2f 命中平均探测=%5.2f 最长链=%d\" % (m, N / m, total / N, worst))\n\nt = Chaining(2000)\nfor k in range(N):\n    t.insert(k)\nfor k in range(0, N, 2):\n    t.remove(k)\nprint(\"删掉 1000 个: size=%d 剩余键平均探测=%.2f 墓碑数=0\"\n      % (t.size, sum(t.find(k) for k in range(1, N, 2)) / 1000))\n",
+      "codeLang": "python",
+      "tips": [
+        "选中「链头插入」是有原因的：新插入的键通常马上会被访问，插到链头等于自带缓存友好的加速。",
+        "想确认长链退化，数**最长链**比数平均链长更有效，平均值会被大量长度为 1 的桶稀释。",
+        "负载因子可以大于 1 只说明能装下，不说明该这么装：实测负载因子 10 时平均已经要跳 5.96 次指针。"
+      ],
+      "pitfalls": [
+        "只扩容不看链长：哈希函数有偏时（见最后一节），扩容几次依然是一条长链。",
+        "摘链时忘了处理「删的是链头」，`prev` 为 `None` 时没更新桶指针，整条链就丢了。",
+        "把链表换成红黑树之后忘了在节点变少时退化回链表，小桶也要付树的常数。"
+      ]
+    },
+    {
+      "title": "开放寻址：在表内找空位，必须留空洞",
+      "body": "开放寻址不挂链：**所有键都住在同一个数组里**，冲突时按探测序列往后挪，直到踩到空槽。\n\n- 线性探测 `(base + i) % m`，一格一格试；二次探测 `(base + i * i) % m` 越跳越远；双重哈希 `(base + i * step) % m` 的 `step` 来自第二个哈希，`m` 取质数就为了让步长与 `m` 互质。\n\n同一组 2000 个键、`m=2663`（负载因子 0.751）实测：命中平均探测 2.57（线性）/ 1.99（二次）/ 1.91（双重），缺失键平均 9.57 / 4.61 / 3.97。\n\n**关键约束是表里必须始终留空洞**：查不存在的键时，探测靠「撞到空槽」才停下。实测把 1000 个槽填满后，查一个缺失键要探 1000 次，再插一个直接报错。所以装载因子必须小于 1，常在 0.7 左右就扩容——没有空槽时连「查不到」都要花 O(m)。",
+      "code": "M64 = (1 << 64) - 1\n\ndef mix(k):\n    x = (k * 0x9E3779B97F4A7C15 + 0x165667B19E3779F9) & M64\n    x ^= x >> 29\n    x = (x * 0xBF58476D1CE4E5B9) & M64\n    return x ^ (x >> 32)\n\nEMPTY = object()\n\nclass OpenTable:\n    def __init__(self, m, mode):\n        self.m = m\n        self.mode = mode\n        self.slots = [EMPTY] * m\n        self.size = 0\n\n    def slot(self, key, i):\n        base = mix(key) % self.m\n        if self.mode == \"linear\":\n            return (base + i) % self.m\n        if self.mode == \"quad\":\n            return (base + i * i) % self.m\n        step = 1 + (mix(key) >> 32) % (self.m - 1)   # 步长与 m 互质需要 m 为质数\n        return (base + i * step) % self.m\n\n    def insert(self, key):\n        for i in range(self.m):\n            j = self.slot(key, i)\n            if self.slots[j] is EMPTY:\n                self.slots[j] = key\n                self.size += 1\n                return i + 1\n        raise RuntimeError(\"table full: no empty slot left\")\n\n    def find(self, key):\n        for i in range(self.m):\n            v = self.slots[self.slot(key, i)]\n            if v is EMPTY:          # 只有撞到空槽才能断定不存在\n                return i + 1, False\n            if v == key:\n                return i + 1, True\n        return self.m, False\n\nN, M = 2000, 2663        # 2663 是质数, 负载因子 0.751\n# 实测 0.751 (命中平均 / 未命中平均): 线性 2.57 / 9.57, 二次 1.99 / 4.61, 双重 1.91 / 3.97\nfor mode in (\"linear\", \"quad\", \"double\"):\n    t = OpenTable(M, mode)\n    for k in range(N):\n        t.insert(k)\n    hit = [t.find(k)[0] for k in range(N)]\n    miss = [t.find(10 ** 6 + k)[0] for k in range(500)]\n    print(\"%-6s 负载因子=%.3f 命中平均=%5.2f 命中最坏=%3d 未命中平均=%5.2f\"\n          % (mode, N / M, sum(hit) / N, max(hit), sum(miss) / 500))\n\n# 表里必须留空洞: 填满 1000 个槽, 探测就失去了终止条件\nfull = OpenTable(1000, \"linear\")\nfor k in range(1000):\n    full.insert(k)\nprobes, found = full.find(7 * 10 ** 8)\nprint(\"满表查缺失键: 探测 %d 次, 命中=%s\" % (probes, found))\ntry:\n    full.insert(10 ** 7)\nexcept RuntimeError as e:\n    print(\"再插一个键 ->\", e)\n",
+      "codeLang": "python",
+      "tips": [
+        "空槽、墓碑、有效键必须是三种可区分状态，用 `None` 当空槽标记会在真要存 `None~ 的那天出事。",
+        "双重哈希里 `step` 必须非零且与 `m` 互质，`1 + h2 % (m-1)` 配质数 `m` 是最省事的写法。",
+        "二次探测只保证走遍一半的槽（平方剩余），所以它的负载因子上限比线性探测还低。"
+      ],
+      "pitfalls": [
+        "拿「负载因子小于 1」当唯一保险：0.9 也小于 1，实测缺失键平均要探 37.6 次、最坏 247 次。",
+        "扩容时忘了重新计算 `base`，直接把旧表复制进新表，探测序列结构性错乱。",
+        "用 2 的幂做表长配双重哈希：步长几乎总是偶数，探测序列只覆盖一半槽位，装到 0.5 就卡死。"
+      ]
+    },
+    {
+      "title": "主集群：线性探测为什么会失控",
+      "body": "线性探测的探测序列挨着走，某个位置被占，邻居就更容易被占——**连续占用块（run）会自己长大**，这叫主集群；查一个键要先跳过落点所在的整块。\n\n同一组 2000 个键，只改桶数（负载因子 0.50 / 0.75 / 0.90）实测：\n\n- 最长连续占用块：23 → 101 → 248\n- 命中平均探测 1.54 → 2.43 → 4.82，最坏 20 → 61 → 155\n- 缺失键平均探测 2.6 → 8.4 → 37.6，最坏 24 → 100 → 247\n- 建表总探测步数：3090 → 4852 → 9635\n\n从 0.75 到 0.90 只多装 300 个键，建表步数就**翻了一倍**：每插一个键都要走完落点所在的整块，块越长插入越贵，插入又让块更长。\n\n阈值 0.7 的理由就在表里：0.75 时最坏查询还在几十次，0.9 时单个缺失键能被拖到 247 次；平均值看着还行，尾部的查询才是超时来源。Java 的 `HashMap` 默认 0.75，是同一个取舍：**用内存换探测长度的尾部**。",
+      "code": "M64 = (1 << 64) - 1\n\ndef mix(k):\n    x = (k * 0x9E3779B97F4A7C15 + 0x165667B19E3779F9) & M64\n    x ^= x >> 29\n    x = (x * 0xBF58476D1CE4E5B9) & M64\n    return x ^ (x >> 32)\n\nEMPTY = object()\n\nclass LinearTable:\n    def __init__(self, m):\n        self.m = m\n        self.slots = [EMPTY] * m\n\n    def insert(self, key):\n        for i in range(self.m):\n            j = (mix(key) + i) % self.m\n            if self.slots[j] is EMPTY:\n                self.slots[j] = key\n                return i + 1\n        raise RuntimeError(\"table full\")\n\n    def find(self, key):\n        for i in range(self.m):\n            v = self.slots[(mix(key) + i) % self.m]\n            if v is EMPTY:\n                return i + 1, False\n            if v == key:\n                return i + 1, True\n        return self.m, False\n\nN = 2000\n# 实测 0.50 / 0.75 / 0.90: 命中 1.54 / 2.43 / 4.82, 未命中 2.6 / 8.4 / 37.6,\n# 建表总探测步数 3090 / 4852 / 9635, 最长连续占用块 23 / 101 / 248\nfor lf in (0.5, 0.75, 0.9):\n    m = round(N / lf)\n    t = LinearTable(m)\n    steps = sum(t.insert(k) for k in range(N))\n    hit = [t.find(k)[0] for k in range(N)]\n    miss = [t.find(10 ** 6 + k)[0] for k in range(500)]\n    run = best = 0\n    for s in t.slots:\n        run = run + 1 if s is not EMPTY else 0\n        best = max(best, run)\n    print(\"m=%d 负载因子=%.2f 建表探测总步数=%d 命中平均=%.2f 命中最坏=%d \"\n          \"未命中平均=%.1f 未命中最坏=%d 最长占用块=%d\"\n          % (m, N / m, steps, sum(hit) / N, max(hit), sum(miss) / 500, max(miss), best))\n",
+      "codeLang": "python",
+      "tips": [
+        "评估线性探测只看平均值会误判，必须同时看最坏值——线上超时由最坏值决定。",
+        "「建表总探测步数」是很好用的容量指标，它比平均探测更早暴露正反馈。",
+        "集群长度用一次线性扫描就能统计（连续非空槽的最长一段），代价 O(m)，适合放进监控。"
+      ],
+      "pitfalls": [
+        "按「平均探测才 2 次」把阈值调到 0.85，尾部的几百次探测被平均值藏起来了。",
+        "扩容只扩 1.5 倍：一次扩容刚结束负载因子又回到 0.8，集群立刻重新长起来。",
+        "把线性探测的结论套到双重哈希上：双重的探测次数随负载因子缓和得多，但失去了连续访存的优势。"
+      ]
+    },
+    {
+      "title": "同一组键上的对比：探测次数不等于代价",
+      "body": "同一组 2000 个键、同样的负载因子（2663 个槽，0.751），把**探测次数**和**触及的 64 字节缓存行**一起数出来（依次是：命中平均探测 / 最坏 / 平均触行 / 2000 次查询总触行 / 额外分配节点）：\n\n- 链地址：1.38 / 5 / 2.38 / 4767 / 2000\n- 线性探测：2.57 / 54 / 1.20 / 2392 / 0\n- 双重哈希：1.91 / 17 / 1.90 / 3806 / 0\n\n线性探测探测次数最多，但**访问位置最集中**：相邻槽落在同一行，探 3 次也只摸 1 行，总触行反而最少（2392）。链地址每次探测都要跳一次指针，节点散在堆上，一次查询平均摸 2.38 行——探测次数最少，访存最多。\n\n所以取舍不是「谁更先进」：开放寻址省内存、缓存友好，适合键值小、查多改少、能承受删除麻烦的表；链地址删除只是一次摘链、负载因子能超过 1、不怕长尾，适合元素大、删除频繁或要稳定迭代顺序的场景。触行数是**模型计数**，不是计时。",
+      "code": "M64 = (1 << 64) - 1\n\ndef mix(k):\n    x = (k * 0x9E3779B97F4A7C15 + 0x165667B19E3779F9) & M64\n    x ^= x >> 29\n    x = (x * 0xBF58476D1CE4E5B9) & M64\n    return x ^ (x >> 32)\n\nN, M = 2000, 2663        # 2663 是质数: 双重哈希的步长才能走遍整张表\nLINES = 8                # 每个槽 8 字节, 64 字节缓存行装 8 个槽\n\nclass ChainedTable:\n    def __init__(self):\n        self.buckets = [None] * M\n        self.extra_nodes = 0\n\n    def insert(self, key):\n        i = mix(key) % M\n        self.buckets[i] = [key, self.buckets[i]]\n        self.extra_nodes += 1        # 每个键一个独立堆节点\n\n    def find(self, key):\n        i = mix(key) % M\n        p, probes = self.buckets[i], 0\n        lines = {(\"bucket\", i // LINES)}\n        while p is not None:\n            probes += 1\n            lines.add((\"node\", id(p)))    # 节点散在堆上: 每次访问算一行\n            if p[0] == key:\n                return probes, len(lines)\n            p = p[1]\n        return probes, len(lines)\n\nEMPTY = object()\n\nclass OpenTable:\n    def __init__(self, mode):\n        self.mode = mode\n        self.slots = [EMPTY] * M\n        self.extra_nodes = 0\n\n    def slot(self, key, i):\n        base = mix(key) % M\n        if self.mode == \"linear\":\n            return (base + i) % M\n        return (base + i * (1 + (mix(key) >> 32) % (M - 1))) % M\n\n    def insert(self, key):\n        for i in range(M):\n            j = self.slot(key, i)\n            if self.slots[j] is EMPTY:\n                self.slots[j] = key\n                return i + 1\n        raise RuntimeError(\"full\")\n\n    def find(self, key):\n        lines = set()\n        for i in range(M):\n            j = self.slot(key, i)\n            lines.add(j // LINES)     # 相邻槽落在同一行: 探测多次也只算一行\n            v = self.slots[j]\n            if v is EMPTY:\n                return i + 1, len(lines)\n            if v == key:\n                return i + 1, len(lines)\n        return M, len(lines)\n\ndef report(name, table):\n    for k in range(N):\n        table.insert(k)\n    probes = lines = worst = 0\n    for k in range(N):\n        c, l = table.find(k)\n        probes += c\n        lines += l\n        worst = max(worst, c)\n    print(\"%-6s 负载因子=%.3f 命中平均探测=%.2f 最坏=%d 平均触行=%.2f \"\n          \"查 2000 次总触行=%d 额外分配节点=%d\"\n          % (name, N / M, probes / N, worst, lines / N, lines, table.extra_nodes))\n\n# 实测 0.751: 链地址 1.38 探测 / 2.38 行 / 4767 行, 线性 2.57 / 1.20 / 2392, 双重 1.91 / 1.90 / 3806\nreport(\"链地址\", ChainedTable())\nreport(\"线性探测\", OpenTable(\"linear\"))\nreport(\"双重哈希\", OpenTable(\"double\"))\n",
+      "codeLang": "python",
+      "tips": [
+        "比较两种结构前先固定键集合与负载因子，否则测到的是分布差异而不是结构差异。",
+        "把槽的大小算进去：键值 32 字节以上时，开放寻址的数组本身开始挤占缓存，优势收窄。",
+        "链地址的节点可以池化分配（一次申请一批），能把 2.38 行的触行数压下来。"
+      ],
+      "pitfalls": [
+        "用计时对比两种结构却没控住解释器噪声，量到的差异比真实差异还小。",
+        "忘了对比删除代价：查得快不等于删得动，见下一节。",
+        "把「探测次数少」直接等同于「更快」，忽略了每次探测是连续数组访问还是随机指针跳转。"
+      ]
+    },
+    {
+      "title": "删除：摘链、墓碑与重建",
+      "body": "链地址删除是**摘链**：改一个 `next` 指针，节点直接消失。开放寻址不能这么干——把槽置成「空」，等于在探测序列中间挖了个洞，它后面的键再也找不到。\n\n实测：2663 个槽插入 2000 个键，再把偶数键「置空删除」，剩下 1000 个键里有 **277 个查不到**。这类 bug 难发现：不删永远是对的，删了也只在被删位置之后的键上出错。\n\n正确做法是**墓碑**：删除时标成 `DEL`，查找跳过但不停下，插入可复用。代价是墓碑一直占着探测路径：\n\n- 建表后（存活 2000、墓碑 0、占用率 0.75）：命中 2.57，缺失键 9.6\n- 删掉一半（存活 1000、墓碑 1000、占用率仍 0.75）：命中 2.52，**缺失键仍是 9.6**，实际只装了一半的键，查询代价一点没降\n- 重建到同样大小的新表（存活 1000、墓碑 0、占用率 0.38）：命中 1.29，缺失键 1.8\n\n所以墓碑要和阈值一起管：墓碑数超过存活数，或「存活 + 墓碑」触碰装载因子上限时就地重建。",
+      "code": "M64 = (1 << 64) - 1\n\ndef mix(k):\n    x = (k * 0x9E3779B97F4A7C15 + 0x165667B19E3779F9) & M64\n    x ^= x >> 29\n    x = (x * 0xBF58476D1CE4E5B9) & M64\n    return x ^ (x >> 32)\n\nEMPTY = object()\nDEL = object()          # 墓碑\n\nclass Table:\n    def __init__(self, m):\n        self.m = m\n        self.slots = [EMPTY] * m\n        self.live = 0\n        self.tombs = 0\n\n    def insert(self, key):\n        for i in range(self.m):\n            j = (mix(key) + i) % self.m\n            if self.slots[j] is EMPTY or self.slots[j] is DEL:\n                self.slots[j] = key     # 墓碑可以复用\n                self.live += 1\n                return i + 1\n        raise RuntimeError(\"table full\")\n\n    def find(self, key):\n        for i in range(self.m):\n            v = self.slots[(mix(key) + i) % self.m]\n            if v is EMPTY:\n                return i + 1, False\n            if v is not DEL and v == key:    # 跳过墓碑, 但不停下\n                return i + 1, True\n        return self.m, False\n\n    def remove_tombstone(self, key):\n        for i in range(self.m):\n            j = (mix(key) + i) % self.m\n            v = self.slots[j]\n            if v is EMPTY:\n                return False\n            if v is not DEL and v == key:\n                self.slots[j] = DEL\n                self.live -= 1\n                self.tombs += 1\n                return True\n        return False\n\ndef stats(t, live_keys, label):\n    hit = [t.find(k)[0] for k in live_keys]\n    miss = [t.find(10 ** 6 + k)[0] for k in range(500)]\n    print(\"%-18s 存活=%4d 墓碑=%4d 占用率=%.2f 命中平均=%.2f 未命中平均=%5.1f\"\n          % (label, t.live, t.tombs, (t.live + t.tombs) / t.m,\n             sum(hit) / len(hit), sum(miss) / 500))\n\nM = 2663\nt = Table(M)\nfor k in range(2000):\n    t.insert(k)\n# 实测: 命中 2.57 未命中 9.6\nstats(t, range(2000), \"建表后 负载0.751\")\nfor k in range(0, 2000, 2):\n    t.remove_tombstone(k)\n# 实测: 存活 1000 墓碑 1000, 命中 2.52, 未命中仍是 9.6\nstats(t, range(1, 2000, 2), \"删一半(墓碑)\")\nfresh = Table(M)\nfor k in range(1, 2000, 2):\n    fresh.insert(k)\n# 实测: 命中 1.29 未命中 1.8\nstats(fresh, range(1, 2000, 2), \"重建后 负载0.375\")\n",
+      "codeLang": "python",
+      "tips": [
+        "墓碑数要单独记（`tombs`），用「存活数 / 槽数」算负载因子会低估真实探测代价。",
+        "重建不需要更大：同样的槽数，去掉墓碑后缺失键探测从 9.6 掉到 1.8。",
+        "插入时优先复用墓碑能减缓墓碑增长，但探测路径上的占用一个没少。"
+      ],
+      "pitfalls": [
+        "把「删除 = 置空」直接照搬到开放寻址，实测 27.7% 的剩余键变成不可达。",
+        "墓碑只立不重建，长时间增删的缓存表最终退化成近似全表扫描。",
+        "重建时沿用旧的哈希种子或旧容量，墓碑刚清掉又重新长出来。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误",
+      "body": "**错误一：桶数取 2 的幂，哈希只看低位。** 为把取模换成位与，桶数固定 1024，桶号用 `k & 1023`。只要键是 4096 的倍数（对齐出的地址、固定步长的业务 ID），低位全是 0：实测 500 个键全落进同一个桶，最长链 500、命中平均探测 250.5 次；同一组键改用混合哈希，最长链 5、平均 1.29。优化本身没错，错在没人检查键的低位有没有规律。\n\n**错误二：开放寻址删除时把槽置空。** 上一节实测：剩余 1000 个键里 277 个查不到。容易发生是因为「删除 = 置空」在链式结构里完全正确，写的人把同一套直觉搬了过来，而不带删除的单元测试永远是绿的。\n\n**错误三：不设装载因子阈值，一路插到满。** 实测 1000 个槽：装到 0.7 用 1762 步（每键约 2.5 步），再塞 300 个又用 20355 步（每键约 67.9 步）；插满后查缺失键要 1000 次探测，再插一个直接失败。这种退化是**渐进**的：0.6 到 0.7 几乎看不出问题，流量涨上来才炸。",
+      "code": "M64 = (1 << 64) - 1\n\ndef mix(k):\n    x = (k * 0x9E3779B97F4A7C15 + 0x165667B19E3779F9) & M64\n    x ^= x >> 29\n    x = (x * 0xBF58476D1CE4E5B9) & M64\n    return x ^ (x >> 32)\n\n# 错误一: 桶数取 2 的幂, 哈希只看低位, 键本身又是 2 的幂的倍数\nM = 1024\nkeys = [4096 * i for i in range(500)]\n\ndef chain_stats(pos):\n    buckets = [[] for _ in range(M)]\n    for k in keys:\n        buckets[pos(k)].append(k)\n    probes = sum(buckets[pos(k)].index(k) + 1 for k in keys)\n    return max(len(b) for b in buckets), probes / len(keys)\n\nworst1, avg1 = chain_stats(lambda k: k & (M - 1))\nworst2, avg2 = chain_stats(lambda k: mix(k) % M)\n# 实测: 最长链 500 平均 250.5  ->  最长链 5 平均 1.29\nprint(\"k & 1023  : 最长链=%d 平均探测=%.1f\" % (worst1, avg1))\nprint(\"mix(k)    : 最长链=%d 平均探测=%.2f\" % (worst2, avg2))\n\n# 错误二: 开放寻址删除时把槽置空, 探测链断掉\nEMPTY = object()\nm = 2663\nslots = [EMPTY] * m\n\ndef insert(key):\n    for i in range(m):\n        j = (mix(key) + i) % m\n        if slots[j] is EMPTY:\n            slots[j] = key\n            return i + 1\n    raise RuntimeError(\"table full\")\n\ndef find(key):\n    for i in range(m):\n        v = slots[(mix(key) + i) % m]\n        if v is EMPTY:\n            return False\n        if v == key:\n            return True\n    return False\n\nfor k in range(2000):\n    insert(k)\nfor k in range(0, 2000, 2):\n    for i in range(m):\n        j = (mix(k) + i) % m\n        if slots[j] is not EMPTY and slots[j] == k:\n            slots[j] = EMPTY          # 错: 这里应该立墓碑\n            break\nlost = sum(1 for k in range(1, 2000, 2) if not find(k))\n# 实测: 查不到 277 个\nprint(\"置空删除后: 剩余 1000 个键里查不到 %d 个\" % lost)\n\n# 错误三: 不设装载因子阈值, 一路插到满\nslots2 = [EMPTY] * 1000\n\ndef insert2(key):\n    for i in range(1000):\n        j = (mix(key) + i) % 1000\n        if slots2[j] is EMPTY:\n            slots2[j] = key\n            return i + 1\n    raise RuntimeError(\"table full: no empty slot left\")\n\ndef find2(key):\n    for i in range(1000):\n        v = slots2[(mix(key) + i) % 1000]\n        if v is EMPTY or v == key:\n            return i + 1\n    return 1000\n\ns700 = sum(insert2(k) for k in range(700))\nmiss700 = sum(find2(10 ** 6 + k) for k in range(500)) / 500\ns300 = sum(insert2(k) for k in range(700, 1000))\nfull = find2(9 * 10 ** 8)\n# 实测: 1762 步 / 缺失键 8.5; 再塞 300 个 20355 步; 满表查缺失键 1000 次\nprint(\"m=1000 装到 0.7: %d 步, 缺失键平均探测 %.1f\" % (s700, miss700))\nprint(\"再塞进 300 个: %d 步, 满表查缺失键 %d 次探测\" % (s300, full))\ntry:\n    insert2(10 ** 7)\nexcept RuntimeError as e:\n    print(\"再插一个 ->\", e)\n",
+      "codeLang": "python",
+      "tips": [
+        "选桶数前先看键的生成方式：地址、自增 ID、时间戳的低位都可能有规律。",
+        "删除逻辑必须配一条「删完再查」的测试，而且要删到目标键之前的位置。",
+        "把装载因子阈值写进扩容条件而不是注释里，压测时才有东西可调。"
+      ],
+      "pitfalls": [
+        "只在 2 的幂桶数下测过哈希，换成质数取模才发现分布问题。",
+        "用「没报错」当作删除正确：置空删除不抛异常，只是让数据悄悄消失。",
+        "阈值设在 0.9 还自我安慰「小于 1 就安全」，实测缺失键平均要探 37.6 次、最坏 247 次。"
+      ]
+    }
+  ]
+}

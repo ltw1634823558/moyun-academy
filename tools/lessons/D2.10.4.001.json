@@ -1,0 +1,102 @@
+{
+  "kp_id": "D2.10.4.001",
+  "sections": [
+    {
+      "title": "三笔开销：帧里的三样东西、深度上限、调用本身",
+      "body": "一次调用没返回，栈帧就得活着：参数、局部变量、**返回地址**（回来从哪一行接着算）都要留。递归求 1 到 900 的和，实测 901 次调用、901 个帧同时未返回，`tracemalloc` 峰值 41280 字节（约 46 字节/层，不含帧本身）。同样的和用 `for` 循环：0 次调用、0 个帧、峰值 128 字节。\n\n显式栈省什么很直接：只放「还没算的量 + 已加出的和」一个元组（56 字节），**返回地址不用存**——下一次迭代在同一处代码。实测 push 901 次，栈长峰值只有 1，堆峰值 976 字节。\n\n第二笔是深度上限：`sys.getrecursionlimit()` 默认 1000。实测 n=998 通过（999 个帧），n=999 与 n=1000 都在第 999 层抛 `RecursionError`——崩点由「还有多少帧没返回」决定，与 n 无关。\n\n第三笔是调用本身：建帧、绑参数、改栈指针都省不掉。`timeit` 各跑 200 轮（400 深）：递归 0.0146 秒、循环 0.0017 秒，量级上差 4 到 9 倍。",
+      "code": "import sys\nimport timeit\nimport tracemalloc\n\n\ndef rsum(n, st, level=1):\n    st[\"calls\"] += 1\n    if level > st[\"peak\"]:\n        st[\"peak\"] = level\n    if n == 0:\n        return 0\n    return n + rsum(n - 1, st, level + 1)\n\n\nst = {\"calls\": 0, \"peak\": 0}\ntracemalloc.start()\ntotal = rsum(900, st)\n_, rec_heap = tracemalloc.get_traced_memory()\ntracemalloc.stop()\nprint(\"recursive sum(900):\", total, \"| calls\", st[\"calls\"], \"| frames alive\", st[\"peak\"], \"| heap peak B\", rec_heap)\n\ntracemalloc.start()\ns = 0\nfor k in range(901):\n    s += k\n_, loop_heap = tracemalloc.get_traced_memory()\ntracemalloc.stop()\nprint(\"for-loop  sum(900):\", s, \"| calls 0 | frames alive 0 | heap peak B\", loop_heap)\n\ntracemalloc.start()\nstack = [(900, 0)]\npushes, stack_peak = 1, 1\nwhile stack:\n    k, acc = stack.pop()\n    acc += k\n    if k > 0:\n        stack.append((k - 1, acc))\n        pushes += 1\n    stack_peak = max(stack_peak, len(stack))\n_, stk_heap = tracemalloc.get_traced_memory()\ntracemalloc.stop()\nprint(\"explicit sum(900):\", acc, \"| pushes\", pushes, \"| stack peak\", stack_peak, \"| heap peak B\", stk_heap)\n\nprint(\"recursionlimit =\", sys.getrecursionlimit())\nfor n in (998, 999, 1000):\n    st = {\"calls\": 0, \"peak\": 0}\n    try:\n        rsum(n, st)\n        print(\"n =\", n, \"ok | calls\", st[\"calls\"], \"| frames alive\", st[\"peak\"])\n    except RecursionError:\n        print(\"n =\", n, \"RecursionError | calls\", st[\"calls\"], \"| died at level\", st[\"peak\"])\n\n\ndef loop_sum(n):\n    s = 0\n    for k in range(n + 1):\n        s += k\n    return s\n\n\nt_rec = timeit.timeit(lambda: rsum(400, {\"calls\": 0, \"peak\": 0}), number=200)\nt_loop = timeit.timeit(lambda: loop_sum(400), number=200)\nprint(\"200 rounds of sum(400): recursion %.4fs loop %.4fs ratio %.1fx (timing is noisy)\" % (t_rec, t_loop, t_rec / t_loop))\n",
+      "codeLang": "python",
+      "tips": [
+        "报 `RecursionError` 时先数「还有多少帧没返回」，别先怀疑 n 太大。",
+        "上限是 1000，崩点在第 999 层附近：留给解释器自己的帧也算在里面。",
+        "显式栈省掉的是返回地址——循环的下一次迭代在同一处代码，不需要记「回到哪」。",
+        "`tracemalloc` 量不到帧，它报的是递归内存的下限而不是实值。"
+      ],
+      "pitfalls": [
+        "以为递归「不额外占空间」，实际空间就是未返回的帧数。",
+        "拿 `tracemalloc` 的读数给递归估内存，帧不在统计里，只会低估。",
+        "在递归里放大对象当局部变量（列表、字典），每层复制一份，峰值按深度成倍涨。"
+      ]
+    },
+    {
+      "title": "尾递归直译成循环：把累积量挪进参数",
+      "body": "判断能不能直译只看一个位置：递归调用是不是 `return` 的最后一个动作、返回后不再运算。`return n + f(n - 1)` 不是——回来还要加；`return f(n - 1, acc + n)` 是——回来直接原样交出去。\n\n规则只有一条：**把累积量从局部变量挪到参数里**。`acc` 顺着调用往下传，递归到底时它就是答案；翻成循环，`acc` 变成循环外的变量，每轮 `acc += n; n -= 1`。实测 sum(900) 两种写法都是 405450，递归 901 次调用，循环体跑 900 次。\n\n但 Python 没有尾调用消除：`return f(...)` 照样建新帧。实测尾递归版 n=900 通过（901 次调用），n=999 与 n=1000 都在第 999 次调用抛 `RecursionError`。这和 Scheme 不同——那边上面那段是 O(1) 空间，CPython 里仍是 O(n) 空间。所以「尾递归可以当循环用」必须带上语言。",
+      "code": "import sys\n\n\ndef sum_tail(n, acc, st):\n    st[\"calls\"] += 1\n    if n == 0:\n        return acc\n    return sum_tail(n - 1, acc + n, st)\n\n\ndef sum_loop(n):\n    acc, steps = 0, 0\n    while n > 0:\n        acc += n\n        n -= 1\n        steps += 1\n    return acc, steps\n\n\nst = {\"calls\": 0}\nprint(\"tail-recursive sum(900):\", sum_tail(900, 0, st), \"| calls\", st[\"calls\"])\nvalue, steps = sum_loop(900)\nprint(\"while-loop     sum(900):\", value, \"| loop body ran\", steps, \"times\")\n\nfor n in (900, 999, 1000):\n    st = {\"calls\": 0}\n    try:\n        sum_tail(n, 0, st)\n        print(\"n =\", n, \"ok | calls\", st[\"calls\"])\n    except RecursionError:\n        print(\"n =\", n, \"RecursionError | calls\", st[\"calls\"], \"| no tail-call elimination in Python\")\n",
+      "codeLang": "python",
+      "tips": [
+        "先确认递归调用是 `return` 的最后一个动作、返回后不再运算，才谈得上尾递归。",
+        "直译时把累积量挪进参数：`f(n - 1, acc + n)` 对应 `acc += n; n -= 1`。",
+        "Python 不消除尾调用，同一份代码在这里仍是 O(深度) 空间。"
+      ],
+      "pitfalls": [
+        "以为写得像尾递归就自动变成循环——CPython 不会，帧照建。",
+        "把 `return 1 + f(n - 1)` 当尾递归，转循环时漏掉那个 +1，结果差 n。",
+        "照搬别的语言的结论：Java、C 也没有强制尾调用消除，别默认 O(1)。"
+      ]
+    },
+    {
+      "title": "树形递归换显式栈：栈里存待访问，不存返回现场",
+      "body": "树形递归没法在 `return` 处收尾：前序要先进左子树、回来再进右子树，那个「回来」就是现场。这类递归的转法是显式栈。\n\n满树 4095 个节点（12 层）实测：递归 8191 次调用（4095 个节点 + 4096 次空孩子调用）、最大深度 12；显式栈版 push 4095 次、栈长峰值 12、遍历顺序完全一致。节点数一样，区别在栈里存什么：递归帧存「回来之后接着走右子树」的现场，显式栈存「还没访问的节点」。\n\n差别在深结构上才刺眼。1000 个节点的链：递归在第 999 层抛 `RecursionError`；显式栈版访问 1000 个、push 1000 次、**栈长峰值只有 1**——链上任何时刻都只有一个待办。而 999 个节点的链递归恰好还能过（深度 999）。所以「跑不跑得动」取决于形状和深度，不取决于节点数。",
+      "code": "class Node:\n    def __init__(self, v):\n        self.v = v\n        self.kids = []\n\n\ndef build(depth, v=1):\n    if depth == 0:\n        return None\n    node = Node(v)\n    node.kids = [build(depth - 1, v * 2), build(depth - 1, v * 2 + 1)]\n    return node\n\n\ndef chain(n):\n    root = Node(1)\n    cur = root\n    for v in range(2, n + 1):\n        nxt = Node(v)\n        cur.kids = [nxt]\n        cur = nxt\n    return root\n\n\ndef dfs_rec(node, st, level=1):\n    st[\"calls\"] += 1\n    if node is None:\n        return\n    st[\"depth\"] = max(st[\"depth\"], level)\n    st[\"order\"].append(node.v)\n    for k in node.kids:\n        dfs_rec(k, st, level + 1)\n\n\ndef dfs_stack(root):\n    box = [root]\n    order, pushes, peak = [], 1, 1\n    while box:\n        node = box.pop()\n        order.append(node.v)\n        for k in reversed(node.kids):\n            if k is not None:\n                box.append(k)\n                pushes += 1\n        peak = max(peak, len(box))\n    return order, pushes, peak\n\n\ntree = build(12)\nst = {\"calls\": 0, \"depth\": 0, \"order\": []}\ndfs_rec(tree, st)\nprint(\"full tree 4095 nodes rec : calls\", st[\"calls\"], \"| max depth\", st[\"depth\"])\norder, pushes, peak = dfs_stack(tree)\nprint(\"full tree 4095 nodes iter: pushes\", pushes, \"| stack peak\", peak, \"| same order\", order == st[\"order\"])\n\nfor n in (900, 999, 1000):\n    st = {\"calls\": 0, \"depth\": 0, \"order\": []}\n    try:\n        dfs_rec(chain(n), st)\n        print(\"chain\", n, \"rec : ok | max depth\", st[\"depth\"])\n    except RecursionError:\n        print(\"chain\", n, \"rec : RecursionError | died at level\", st[\"depth\"])\n\norder, pushes, peak = dfs_stack(chain(1000))\nprint(\"chain 1000 iter: visited\", len(order), \"| pushes\", pushes, \"| stack peak\", peak)\n",
+      "codeLang": "python",
+      "tips": [
+        "树形递归转显式栈：栈里放「待访问的节点」，不是「返回现场」。",
+        "前序 push 次数约等于节点数，可以拿它核对实现有没有写错。",
+        "满二叉树的递归调用数是节点数的两倍减一（含空孩子调用），4095 对 8191 正是这个关系。"
+      ],
+      "pitfalls": [
+        "把 `None` 也压进栈，链上峰值栈深会等于节点数，白占一倍空间。",
+        "以为显式栈一定更省内存——宽结构上它的峰值是宽度，不是深度。",
+        "中序、后序直接套前序模板，顺序错了但程序照样跑完。"
+      ]
+    },
+    {
+      "title": "递推式递归改自底向上：从 f(0) 往前推，别从 n 往下挖",
+      "body": "`f(n) = f(n - 1) + f(n - 2)` 这类「依赖更小的同一个问题」的递归，正确转法既不是尾递归直译，也不是显式栈，而是**自底向上**：从 f(0)、f(1) 出发按 n 递增往前推。\n\n同一个 fib 写成三种形态，n=25 实测：树形递归 242785 次调用、深度 25、堆峰值 272 字节；尾递归 26 次调用、堆峰值 416 字节；自底向上 25 步、只留两个变量、堆峰值 128 字节。三者结果都是 75025。\n\n边界在 900 与 1000 之间：尾递归版 fib(900) 通过（901 次调用），fib(1000) 在第 999 次调用抛 `RecursionError`；自底向上 fib(1000) 走 1000 步、堆峰值 468 字节——它没有「未返回的帧」，n 再大也只是多转几圈。\n\n三种手法对应三种形态：尾递归 → 直译成循环；树形（两个子问题都要回来收拾）→ 显式栈；线性递推 → 自底向上填表。",
+      "code": "import tracemalloc\n\n\ndef fib_rec(n, st, level=1):\n    st[\"calls\"] += 1\n    st[\"depth\"] = max(st[\"depth\"], level)\n    if n < 2:\n        return n\n    return fib_rec(n - 1, st, level + 1) + fib_rec(n - 2, st, level + 1)\n\n\ndef fib_tail(n, a, b, st):\n    st[\"calls\"] += 1\n    if n == 0:\n        return a\n    return fib_tail(n - 1, b, a + b, st)\n\n\ndef fib_iter(n):\n    a, b, steps = 0, 1, 0\n    for _ in range(n):\n        a, b = b, a + b\n        steps += 1\n    return a, steps\n\n\nst = {\"calls\": 0, \"depth\": 0}\ntracemalloc.start()\nv1 = fib_rec(25, st)\n_, h1 = tracemalloc.get_traced_memory()\ntracemalloc.stop()\nprint(\"tree recursion fib(25):\", v1, \"| calls\", st[\"calls\"], \"| depth\", st[\"depth\"], \"| heap peak B\", h1)\n\nst = {\"calls\": 0}\ntracemalloc.start()\nv2 = fib_tail(25, 0, 1, st)\n_, h2 = tracemalloc.get_traced_memory()\ntracemalloc.stop()\nprint(\"tail recursion fib(25):\", v2, \"| calls\", st[\"calls\"], \"| heap peak B\", h2)\n\ntracemalloc.start()\nv3, steps = fib_iter(25)\n_, h3 = tracemalloc.get_traced_memory()\ntracemalloc.stop()\nprint(\"bottom-up      fib(25):\", v3, \"| steps\", steps, \"| heap peak B\", h3)\nprint(\"three forms agree:\", v1 == v2 == v3)\n\ntracemalloc.start()\nbig, big_steps = fib_iter(1000)\n_, h4 = tracemalloc.get_traced_memory()\ntracemalloc.stop()\nprint(\"bottom-up fib(1000) last 6 digits:\", big % 10 ** 6, \"| steps\", big_steps, \"| heap peak B\", h4)\n\nst = {\"calls\": 0}\ntry:\n    fib_tail(1000, 0, 1, st)\n    print(\"tail-recursive fib(1000): ok | calls\", st[\"calls\"])\nexcept RecursionError:\n    print(\"tail-recursive fib(1000): RecursionError | calls\", st[\"calls\"])\n\nst = {\"calls\": 0}\ntry:\n    fib_tail(900, 0, 1, st)\n    print(\"tail-recursive fib(900): ok | calls\", st[\"calls\"])\nexcept RecursionError:\n    print(\"tail-recursive fib(900): RecursionError | calls\", st[\"calls\"])\n",
+      "codeLang": "python",
+      "tips": [
+        "`f(n)` 只依赖更小的 `f` 时优先自底向上，别上显式栈。",
+        "滚动变量能把 O(n) 空间压到 O(1)：只留 f(n-1) 和 f(n-2)。",
+        "记忆化和自底向上都降时间，只有自底向上把调用栈深度降到 0。"
+      ],
+      "pitfalls": [
+        "用递归加缓存解 fib(1000)，时间够了，深度照样爆。",
+        "滚动变量写成 `a = b; b = a + b`，b 用到了新的 a，等于每次加两遍。",
+        "填表顺序从大往小，依赖还没算出来就先取了默认值 0。"
+      ]
+    },
+    {
+      "title": "什么时候不该转：可读性、回溯、热路径",
+      "body": "转换有代价，先把收益算出来再动手。\n\n**可读性**是最直接的代价。后序遍历用递归是五行：左、右、输出。迭代版必须在栈里放 `(节点, 是否已展开)` 二元组，弹出未展开的就标成已展开再压回去。build(3) 只有 7 个节点，实测递归 15 次调用拿到 `[4, 5, 2, 6, 7, 3, 1]`；迭代版要为同样的 7 个节点 push 14 次、栈长峰值 5，才得到同一个顺序。深度只有 3 的时候，这笔改写是纯亏。\n\n**三条判据**：深度是否可控（几十层、形状可预测，递归更好读）；是否在热路径（每秒百万次的调用才值得为省一次建帧去折腾）；是否需要回溯（要回溯、要暂停、要在中间检查状态时，显式栈更好控制——你能随时打印栈、能给每个待办加标记，而递归的帧你碰不到）。\n\n反过来，一旦深度不可控的输入进来，前面那些「多花的调用」就都不是事了。",
+      "code": "class Node:\n    def __init__(self, v):\n        self.v = v\n        self.kids = []\n\n\ndef build(depth, v=1):\n    if depth == 0:\n        return None\n    node = Node(v)\n    node.kids = [build(depth - 1, v * 2), build(depth - 1, v * 2 + 1)]\n    return node\n\n\ndef post_rec(node, out, st):\n    st[\"calls\"] += 1\n    if node is None:\n        return\n    post_rec(node.kids[0], out, st)\n    post_rec(node.kids[1], out, st)\n    out.append(node.v)\n\n\ndef post_iter(root):\n    stack = [(root, False)]\n    out, pushes, peak = [], 1, 1\n    while stack:\n        node, expanded = stack.pop()\n        if expanded:\n            out.append(node.v)\n            continue\n        stack.append((node, True))\n        pushes += 1\n        for k in reversed(node.kids):\n            if k is not None:\n                stack.append((k, False))\n                pushes += 1\n        peak = max(peak, len(stack))\n    return out, pushes, peak\n\n\ntree = build(3)\nout_rec, st = [], {\"calls\": 0}\npost_rec(tree, out_rec, st)\nout_iter, pushes, peak = post_iter(tree)\nprint(\"nodes\", len(out_rec), \"| recursion calls\", st[\"calls\"])\nprint(\"iter pushes\", pushes, \"| stack peak\", peak, \"| same order\", out_rec == out_iter)\nprint(\"post order:\", out_rec)\n",
+      "codeLang": "python",
+      "tips": [
+        "深度可控、形状可预测、又不在热路径上，保留递归，可读性更值钱。",
+        "需要回溯、需要暂停或检查中间状态时，显式栈比递归好控制。",
+        "改写前先量三个数：调用次数、最大深度、峰值栈长，它们决定值不值得。"
+      ],
+      "pitfalls": [
+        "为了「绝对不用递归」，把 5 行的后序遍历改成 15 行带展开标记的版本。",
+        "把递归改迭代当成绩效优化，而真正的瓶颈在 IO 上。",
+        "改完只对了总和或集合，没有核对顺序，错误被掩盖。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误",
+      "body": "**错误一：加个缓存就以为不会爆栈。** 记忆化把 fib(25) 的调用从 242785 压到 49（缓存 26 项），fib(900) 只要 1799 次；但 fib(1000) 仍在第 999 次调用抛 `RecursionError`，缓存里只有 2 项——它顺着 n-1 一路往下，根本没回来过。缓存优化的是「同一子问题算几次」，深度是「几帧没返回」。为什么容易犯：性能对比都在小 n 上做，深度没被测过。\n\n**错误二：拿数据规模当深度。** 1023 个节点的满树递归深度只有 10，通过；1000 个节点的链在第 999 层就崩。规模相当，决定生死的是**形状**。为什么容易犯：压测输入常用 `build(k)` 这种平衡数据，恰好最难崩，上线换成链才炸。\n\n**错误三：以为改迭代一定更省内存。** 星形结构（1 个根挂 1000 孩子）：递归深度只有 2、堆峰值 128 字节；显式栈版栈长峰值 1000、堆峰值 8948 字节，贵了约 70 倍。递归的开销绑在深度上，显式栈绑在「同一时刻多少待办」，宽而扁的结构后者更大。为什么容易犯：教科书例子都是链和树。",
+      "code": "import tracemalloc\n\n\nclass Node:\n    def __init__(self, v):\n        self.v = v\n        self.kids = []\n\n\ndef build(depth, v=1):\n    if depth == 0:\n        return None\n    node = Node(v)\n    node.kids = [build(depth - 1, v * 2), build(depth - 1, v * 2 + 1)]\n    return node\n\n\ndef chain(n):\n    root = Node(1)\n    cur = root\n    for v in range(2, n + 1):\n        nxt = Node(v)\n        cur.kids = [nxt]\n        cur = nxt\n    return root\n\n\ndef star(n):\n    root = Node(0)\n    root.kids = [Node(i) for i in range(1, n + 1)]\n    return root\n\n\ndef fib_memo(n, memo, st):\n    st[\"calls\"] += 1\n    if n in memo:\n        return memo[n]\n    memo[n] = fib_memo(n - 1, memo, st) + fib_memo(n - 2, memo, st)\n    return memo[n]\n\n\nprint(\"--- error 1: memo only fixes time ---\")\nfor n in (25, 900, 1000):\n    memo, st = {0: 0, 1: 1}, {\"calls\": 0}\n    try:\n        fib_memo(n, memo, st)\n        print(\"memo fib(\" + str(n) + \"): ok | calls\", st[\"calls\"], \"| cached\", len(memo))\n    except RecursionError:\n        print(\"memo fib(\" + str(n) + \"): RecursionError | calls\", st[\"calls\"], \"| cached\", len(memo))\n\n\ndef walk(node, st, level=1):\n    st[\"calls\"] += 1\n    if node is None:\n        return\n    st[\"depth\"] = max(st[\"depth\"], level)\n    for k in node.kids:\n        walk(k, st, level + 1)\n\n\nprint(\"--- error 2: size is not depth ---\")\nfor name, root in ((\"balanced 1023 nodes\", build(10)), (\"chain 1000 nodes\", chain(1000))):\n    st = {\"calls\": 0, \"depth\": 0}\n    try:\n        walk(root, st)\n        print(name, \": ok | max depth\", st[\"depth\"])\n    except RecursionError:\n        print(name, \": RecursionError | died at level\", st[\"depth\"])\n\n\ndef wide_stack(root):\n    box = [root]\n    peak = 1\n    while box:\n        node = box.pop()\n        for k in reversed(node.kids):\n            if k is not None:\n                box.append(k)\n        peak = max(peak, len(box))\n    return peak\n\n\nprint(\"--- error 3: iterative is not always lighter ---\")\ns = star(1000)\nst = {\"calls\": 0, \"depth\": 0}\ntracemalloc.start()\nwalk(s, st)\n_, rec_heap = tracemalloc.get_traced_memory()\ntracemalloc.stop()\ntracemalloc.start()\npeak = wide_stack(s)\n_, stk_heap = tracemalloc.get_traced_memory()\ntracemalloc.stop()\nprint(\"star with 1000 kids | recursion: calls\", st[\"calls\"], \"depth\", st[\"depth\"], \"heap B\", rec_heap)\nprint(\"star with 1000 kids | explicit stack: peak\", peak, \"heap B\", stk_heap)\n",
+      "codeLang": "python",
+      "tips": [
+        "缓存解决重复计算，不解决深度，两个指标要分开测。",
+        "压测输入至少三种形状：链、平衡树、宽而扁的星形。",
+        "改迭代前先估峰值栈长：深结构收益大，宽结构可能倒亏。"
+      ],
+      "pitfalls": [
+        "把 `sys.setrecursionlimit` 调大当成修复：实测调到 40 万后 5 万层能跑通，但那是把「崩」换成了「内存随层数线性涨」，而且属于特定实现的行为。",
+        "用「节点数超过 1000」当改写触发条件。",
+        "只在小 n 上回归，深度和宽度两类输入都没覆盖。"
+      ]
+    }
+  ]
+}

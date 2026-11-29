@@ -1,0 +1,85 @@
+{
+  "kp_id": "D2.17.3.001",
+  "sections": [
+    {
+      "title": "0 基的算术依据：第一个元素就落在基址上",
+      "body": "**Java 的 `int[]` 就是一块连续内存**，`a[i]` 真正执行的只有一条式子：`地址 = 基址 + i × 元素大小`（`int` 是 4 字节，即 `Integer.BYTES`）。式子里没有 `n`——**下标乘元素大小就是字节偏移**，不用数「前面有几个元素」。JVM 不把地址交给 Java 代码（`hashCode` 不是地址），但偏移量可以算：JDK 21 实跑 `i=0..5` 打印出 0、4、8、12、16、20；`i=0` 那一行的偏移是 **0**，地址正好等于基址——0 基让第一个元素落在基点上，偏移量才正好等于 `i` 乘步长。\n\n**换成 1 基**：偏移得写 `(i-1) × 元素大小`，每次访问多一次减一，100 万次访问就是 300 万次算术对 200 万次。但 JIT 能把 `基址 - 元素大小` 折进基址，那次减一能消掉——「多减一次」不是 0 基胜出的根本理由。\n\n真正钉死 0 基的是区间：0 基用半开区间 `[lo,hi)`，长度就是 `hi-lo`；1 基闭区间 `[lo,hi]` 得写 `hi-lo+1`。代码末尾 `[1,5)` 长 4、对应的 `[1,5]` 却是 5——同一串数字在两套下标里不是同一段。",
+      "code": "public class Offsets {\n    public static void main(String[] args) {\n        final int ITEM = Integer.BYTES;      // int is 4 bytes\n        final int N = 6;\n        int[] a = new int[N];\n        for (int i = 0; i < N; i++) a[i] = 1000 + i;\n        final int BASE = 0x1000;             // pretend base; the JVM hides the real address\n\n        System.out.printf(\"%3s%9s%8s%5s%n\", \"i\", \"off=i*4\", \"addr\", \"ops\");\n        for (int i = 0; i < N; i++) {\n            int off = i * ITEM;              // 0-based: addr = base + i * itemsize\n            System.out.printf(\"%3d%9d%8d%5d%n\", i, off, BASE + off, 2);\n        }\n\n        System.out.println();\n        System.out.println(\"1-based view: offset needs (i-1), one extra sub per access\");\n        for (int i = 1; i <= N; i++) {\n            int off = (i - 1) * ITEM;\n            System.out.printf(\"i=%d  off=%3d  addr=%6d  sub=1  ops=3%n\", i, off, BASE + off);\n        }\n\n        final int ACC = 1_000_000;\n        System.out.println();\n        System.out.printf(\"%d accesses: 0-based arithmetic ops = %d, 1-based = %d%n\", ACC, 2 * ACC, 3 * ACC);\n        System.out.printf(\"folded base2 = base - ITEM: 1-based also %d ops -> op count is not the real argument%n\", 2 * ACC);\n\n        System.out.println();\n        System.out.println(\"range length: [lo, hi) -> hi - lo (1 op); [lo, hi] -> hi - lo + 1 (2 ops)\");\n        int[][] pairs = {{0, 5}, {1, 5}, {3, 5}};\n        for (int[] p : pairs) {\n            System.out.printf(\"  0-based [%d,%d)  len=%d  1-based [%d,%d] len=%d%n\",\n                    p[0], p[1], p[1] - p[0], p[0], p[1], p[1] - p[0] + 1);\n        }\n    }\n}\n",
+      "codeLang": "java",
+      "tips": [
+        "记住一句：`a[0]` 的偏移是 0，因为它就躺在基址上；整个寻址只要一次乘法 `i × Integer.BYTES`。",
+        "判断下标代码先算区间长度：0 基 `hi-lo`，1 基 `hi-lo+1`，多出来的 `+1` 就是错位来源。",
+        "说「0 基省一次减法」时补一句：JIT 能折叠它；0 基真正省的是长度、上界、末位三者之间的换算。"
+      ],
+      "pitfalls": [
+        "把这条式子背成「数组从 0 开始只是历史习惯」，于是以为换语言时随手改，实际上所有长度公式都要跟着改。",
+        "用 `System.identityHashCode(a)` 当基址去验偏移：那不是地址，JVM 也不承诺它稳定，验不出任何东西。",
+        "把元素大小当常量 4：它由元素类型决定（`int[]` 4 字节、`long[]` 8 字节），换类型整张偏移表就变。"
+      ]
+    },
+    {
+      "title": "合法区间是 0..n-1：n 个元素只有 n 个合法下标",
+      "body": "n 个元素占 n 个格子，编号 `0` 到 `n-1`，正好 n 个——**末位永远是 `n-1`，不是 `n`**。跑一遍代码：n=5 时 `a[0]` 到 `a[4]` 正常，`a[5]` 到 `a[9]` 每次都抛，实测消息是\n\n- `java.lang.ArrayIndexOutOfBoundsException: Index 5 out of bounds for length 5`\n- `java.lang.ArrayIndexOutOfBoundsException: Index 9 out of bounds for length 5`\n\n10 个候选下标只有 5 个合法；多越一格和多越五格是同一种错误，只是抛得晚一点。\n\n异常消息里带的是**出错的那个下标**，还带长度——JDK 8 里只有光秃秃的 `5`，JDK 9+ 才补上 `out of bounds for length 5`，排错时这一行直接告诉你是哪一位越界。但别指望在 `catch` 里取到这个数：这个异常类没有暴露 `index` / `length` 的 getter，要留证据就自己先打日志，或者**越界前先断言**。\n\nJava 的负下标一律越界：`a[-1]` → `Index -1 out of bounds for length 5`。Python 里 `a[-1]` 却是合法的末位元素——语义正好反过来，从 Python 过来的人最容易栽在这里。",
+      "code": "public class Bounds {\n    public static void main(String[] args) {\n        int n = 5;\n        int[] a = new int[n];\n        for (int i = 0; i < n; i++) a[i] = 10 + i;\n        System.out.println(\"n=\" + n + \"  legal indices = 0..\" + (n - 1) + \"  count=\" + n);\n\n        int legal = 0;\n        for (int i = 0; i < 2 * n; i++) {\n            String tag;\n            try {\n                tag = \"ok v=\" + a[i];\n                legal++;\n            } catch (ArrayIndexOutOfBoundsException e) {\n                tag = e.getClass().getName() + \": \" + e.getMessage();\n            }\n            System.out.println(\"  a[\" + i + \"] -> \" + tag);\n        }\n        System.out.println(\"legal \" + legal + \" / \" + (2 * n) + \" candidates\");\n\n        try {\n            int v = a[n];\n        } catch (ArrayIndexOutOfBoundsException e) {\n            System.out.println(\"a[\" + n + \"] -> \" + e);\n        }\n        try {\n            int v = a[-1];\n        } catch (ArrayIndexOutOfBoundsException e) {\n            System.out.println(\"a[-1] -> \" + e);\n        }\n        System.out.println(\"a.length = \" + a.length + \"  last legal index = \" + (a.length - 1));\n    }\n}\n",
+      "codeLang": "java",
+      "tips": [
+        "写 `a[n-1]` 时默念：`a.length` 是长度，`a.length-1` 才是末位下标。",
+        "跨语言先确认负下标合不合法：Python 合法（倒数），Java / C / Go 一律越界。",
+        "异常消息里带下标不等于你能拿到它：这个类没有 getter，要留证据就自己打日志。"
+      ],
+      "pitfalls": [
+        "把 `a.length` 当最后一个下标：`a[a.length]` 每次必炸，`a[a.length-1]` 才对。",
+        "以为越界只在 `a[n]` 发生：`a[n+3]` 一样越界，只是抛得更晚、更容易被别处的异常盖住。",
+        "把 Python 的 `a[-1]` 习惯带到 Java：编译通过、运行抛 `ArrayIndexOutOfBoundsException`，消息里的 `-1` 常被误读成「没初始化的怪值」。"
+      ]
+    },
+    {
+      "title": "三种边界写法：闭区间、半开区间、末位减一",
+      "body": "三个错例都是真实跑出来的，症状只有三种：漏元素、越界、或者两者一起来。\n\n**二分用 `lo <= hi` 还是 `lo < hi`。** 上界 `hi = n-1`（闭区间）必须配 `lo <= hi`；改成 `lo < hi` 后循环在 `lo == hi` 时退出，凡是「收缩到一格才命中」的元素全丢：8 个元素实测正确版 **8/8**，`lo < hi` 版只 **4/8**，漏掉 `[0, 2, 4, 7]`——首、尾、中间都漏。反向的错法更吵：上界写成半开 `hi = n` 却仍用 `lo <= hi`，`mid` 涨到 `n`，抛 `Index 8 out of bounds for length 8`。\n\n**`for (int i = 0; i < n; i++)` 与 `for (int i = 1; i <= n; i++)`**（Python 里对应 `range(n)` 与 `range(1, n+1)`）。两者都跑 n 次，后者的下标却是 `1..n`，最后一轮取 `a[n]`：8 个元素求和前者 56（等于总和），后者抛 `Index 8 out of bounds for length 8`。它的**次数是对的**，只是整体偏移一格——数循环次数查不出这个错。\n\n**反转写 `n-1-i` 还是 `n-i`。** `i` 从 0 起，`n-1-i` 从末位走到 0；漏掉 `-1` 写成 `n-i`，第一轮就是 `a[n]`，抛 `Index 8 out of bounds for length 8`；为绕开它再把范围改成 `i = 1 .. n-1`，又少一个元素——**两个错法互相掩护**，改一处必须重算另一处。",
+      "code": "public class Edges {\n    static int bsearch(int[] seq, int target, String variant) {\n        int n = seq.length;\n        if (variant.equals(\"ok\")) {                 // closed interval [0, n-1] with lo <= hi\n            int lo = 0, hi = n - 1;\n            while (lo <= hi) {\n                int mid = (lo + hi) / 2;\n                if (seq[mid] == target) return mid;\n                if (seq[mid] < target) lo = mid + 1; else hi = mid - 1;\n            }\n            return -1;\n        }\n        if (variant.equals(\"lt\")) {                 // hi = n-1 but loop is lo < hi: hits at lo == hi are lost\n            int lo = 0, hi = n - 1;\n            while (lo < hi) {\n                int mid = (lo + hi) / 2;\n                if (seq[mid] == target) return mid;\n                if (seq[mid] < target) lo = mid + 1; else hi = mid - 1;\n            }\n            return -1;\n        }\n        if (variant.equals(\"halfopen\")) {           // hi = n (half-open) but loop is lo <= hi: mid can reach n\n            int lo = 0, hi = n;\n            while (lo <= hi) {\n                int mid = (lo + hi) / 2;\n                if (seq[mid] == target) return mid; // throws on mid == n\n                if (seq[mid] < target) lo = mid + 1; else hi = mid - 1;\n            }\n            return -1;\n        }\n        throw new IllegalArgumentException(variant);\n    }\n\n    public static void main(String[] args) {\n        int[] arr = new int[8];\n        for (int i = 0; i < arr.length; i++) arr[i] = 2 * i;   // 0 2 4 ... 14\n        int n = arr.length;\n        System.out.print(\"arr = [\");\n        for (int i = 0; i < n; i++) System.out.print((i == 0 ? \"\" : \", \") + arr[i]);\n        System.out.println(\"]  n = \" + n);\n\n        for (String variant : new String[]{\"ok\", \"lt\"}) {\n            int found = 0;\n            StringBuilder missed = new StringBuilder();\n            for (int k = 0; k < n; k++) {\n                if (bsearch(arr, arr[k], variant) == k) found++;\n                else missed.append(missed.length() == 0 ? \"\" : \", \").append(k);\n            }\n            System.out.printf(\"  variant=%-9s found %d/%d  missed indices [%s]%n\", variant, found, n, missed);\n        }\n        try {\n            bsearch(arr, 99, \"halfopen\");\n        } catch (ArrayIndexOutOfBoundsException e) {\n            System.out.println(\"  variant=halfopen  target=99 -> \" + e);\n        }\n\n        System.out.println();\n        int total = 0;\n        for (int i = 0; i < n; i++) total += arr[i];\n        int sum = 0;\n        for (int i = 0; i < n; i++) sum += arr[i];\n        System.out.printf(\"  i < n   sum=%d == total %d%n\", sum, total);\n        try {\n            int bad = 0;\n            for (int i = 1; i <= n; i++) bad += arr[i];\n            System.out.println(\"  i <= n  sum=\" + bad);\n        } catch (ArrayIndexOutOfBoundsException e) {\n            System.out.println(\"  i <= n  -> \" + e);\n        }\n\n        int[] revOk = new int[n], revBad = new int[n];\n        for (int i = 0; i < n; i++) revOk[i] = arr[n - 1 - i];\n        System.out.print(\"  reverse n-1-i -> [\");\n        for (int i = 0; i < n; i++) System.out.print((i == 0 ? \"\" : \", \") + revOk[i]);\n        System.out.println(\"]\");\n        try {\n            for (int i = 0; i < n; i++) revBad[i] = arr[n - i];\n            System.out.println(\"  reverse n-i   -> no error\");\n        } catch (ArrayIndexOutOfBoundsException e) {\n            System.out.println(\"  reverse n-i   -> \" + e);\n        }\n    }\n}\n",
+      "codeLang": "java",
+      "tips": [
+        "上界与循环条件成对记：闭区间 `[0, n-1]` 配 `lo <= hi`，半开 `[0, n)` 配 `lo < hi`。",
+        "反转写 `n-1-i`；写成 `n-i` 第一轮就越界，别用 `i = 1 .. n-1` 去掩盖它。",
+        "次数对、下标错位的 bug（`i = 1; i <= n`）靠数循环查不出来，要打印首尾下标。"
+      ],
+      "pitfalls": [
+        "把闭区间的 `hi = n-1` 贴进半开区间模板，二分静默漏掉边界元素（实测只找到 4/8）。",
+        "半开区间 `hi = n` 配 `lo <= hi`，`mid` 取到 `n`，越界发生在循环最后一次。",
+        "用 `i = 1; i <= n` 遍历，最后一次 `a[n]` 越界，被外层 `try/catch` 吞掉后静默少一个元素。"
+      ]
+    },
+    {
+      "title": "从 0 基到 1 基：整体 +1，以及长度不是末位",
+      "body": "换到 MATLAB、R、Lua 这类 1 基语言，规则只有一条：**所有下标整体 +1**，那边的 `a[0]` 根本不存在。写个 1 基读取函数 `get1(seq, i)`（内部返回 `seq[i-1]`）把差别摆出来：`{\"a\",\"b\",\"c\",\"d\",\"e\"}`，照抄 0 基的 `i` 去调 1 基接口，`i=0` 当场抛 `1-based index 0 out of range 1..5`，而 `i=1` 不报错却取到 `\"a\"` 而不是 `\"b\"`——**从 `i=1` 起每次都是错一位的静默错值**。\n\n第二个坑：**长度和末位下标是两个数**。`n=3` 时 `last = n-1 = 2` 拿到 9，`last = n = 3` 抛 `ArrayIndexOutOfBoundsException`；`n=0` 时 `a[-1]` 和 `a[0]` 都抛。「小数组跑通」既不能证明 `n-1` 对，也不能证明 `n` 错。\n\n这三条贴在代码旁边，比逐行读快：\n\n- **区间上界**：闭区间写 `n-1`、半开写 `n`，同一函数里不许混；\n- **循环次数**：要跑 n 次就写 `i < n`；\n- **最后一个下标**：`last = n - 1`，别写 `last = n`。\n\n代码里的 `checklist` 就是它的机器版：正确的一组全 `[OK]`，三项各加一之后全 `[FAIL]`——**三个错误同源，都来自「长度 = 末位」的误解**。",
+      "code": "public class Migrate {\n    static String get1(String[] seq, int i) {          // R / MATLAB / Lua style 1-based read\n        if (i < 1 || i > seq.length) {\n            throw new IndexOutOfBoundsException(\"1-based index \" + i + \" out of range 1..\" + seq.length);\n        }\n        return seq[i - 1];\n    }\n\n    static void checklist(int n, int hi, int loops, int last) {\n        String[][] rows = {\n                {\"upper bound\", String.valueOf(hi == n - 1), \"hi=\" + hi + \" n-1=\" + (n - 1)},\n                {\"loop count\", String.valueOf(loops == n), \"loops=\" + loops + \" n=\" + n},\n                {\"last index\", String.valueOf(last == n - 1), \"last=\" + last + \" n-1=\" + (n - 1)},\n        };\n        for (String[] r : rows) {\n            System.out.printf(\"  [%s] %-12s%s%n\", r[1].equals(\"true\") ? \"OK\" : \"FAIL\", r[0], r[2]);\n        }\n    }\n\n    public static void main(String[] args) {\n        String[] names = {\"a\", \"b\", \"c\", \"d\", \"e\"};\n        int n = names.length;\n        System.out.printf(\"%10s%7s%13s%14s%11s%n\", \"i(0-based)\", \"elem\", \"i+1(1-based)\", \"get1(i)\", \"get1(i+1)\");\n        for (int i = 0; i < n; i++) {\n            String wrong;\n            try {\n                wrong = get1(names, i);\n            } catch (IndexOutOfBoundsException e) {\n                wrong = \"IndexOOB\";\n            }\n            System.out.printf(\"%10d%7s%13d%14s%11s%n\", i, names[i], i + 1, wrong, get1(names, i + 1));\n        }\n\n        System.out.println();\n        int[][] cases = {{7}, {7, 8, 9}, {}};\n        for (int[] seq : cases) {\n            int m = seq.length;\n            String ok, bug;\n            try {\n                ok = \"v=\" + seq[m - 1];\n            } catch (ArrayIndexOutOfBoundsException e) {\n                ok = \"AIOOBE\";\n            }\n            try {\n                bug = \"v=\" + seq[m];\n            } catch (ArrayIndexOutOfBoundsException e) {\n                bug = \"AIOOBE\";\n            }\n            System.out.printf(\"n=%d  last=n-1=%2d -> %-15s last=n=%d -> %s%n\", m, m - 1, ok, m, bug);\n        }\n\n        System.out.println();\n        checklist(5, 4, 5, 4);\n        checklist(5, 5, 6, 5);\n    }\n}\n",
+      "codeLang": "java",
+      "tips": [
+        "0 基换 1 基：所有下标 `+1`，包括长度换算和区间端点，漏一处就是错一位。",
+        "`last = a.length - 1`；`a.length` 是长度，永远不是合法下标。",
+        "小数据跑通不算验证：只有非空数组上的 `n` 与 `n-1` 才会暴露差异。"
+      ],
+      "pitfalls": [
+        "把 0 基循环的 `i` 直接传给 1 基接口：`i=0` 抛错（万幸），`i>=1` 全部错一位且不报错。",
+        "混用「长度」与「末位下标」：`last = n` 在非空数组上必炸，在空数组上又「看起来一样炸」，掩盖了真正原因。",
+        "以为 1 基只是「美学差异」：区间长度公式多一个 `+1`，切片、分页、偏移计算全要跟着改。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误",
+      "body": "**错误一：循环多跑一次。** 形态：`for (int i = 0; i <= n; i++)`，把「含末尾」写成了「到 n」。实跑 5 个元素：第 6 次访问抛 `Index 5 out of bounds for length 5`。为什么容易犯：`i < n` 跑 n 次、`i <= n` 跑 n+1 次，而 `n` 本身不是合法下标——「右端含不含」和「长度是 n」两条规则叠起来，正好多一次。\n\n**错误二：`Arrays.copyOfRange(a, n, n+1)` 静默补零。** 形态：想取最后一个元素，实参起点写成 `n` 而不是 `n-1`。实跑：`copyOfRange(a,4,5)` 得 `[50]`（长 1），`copyOfRange(a,5,6)` 得 `[0]`（长 1），**不抛异常**。为什么容易犯：以为它像 `a[n]` 一样会抛 `ArrayIndexOutOfBoundsException`；它不会——`copyOfRange` 按 `to` 定长度，超出部分补 `0`，于是「越界」变成了「一个假的 0」。\n\n**错误三：差分循环从 `i=0` 开始。** 形态：`for (int i = 0; i < n; i++) d[i] = a[i] - a[i-1];`。实跑 6 个元素：第一轮 `a[-1]` 就抛 `Index -1 out of bounds for length 6`。为什么容易犯：差分天然写成「`a[i]` 和 `a[i-1]` 两项」，可它只在 `i >= 1` 时有定义——起点写成 0，等于把「取前一项」写成了「取上一格」，而首元素没有上一格。",
+      "code": "import java.util.Arrays;\n\npublic class Mistakes {\n    public static void main(String[] args) {\n        int[] a = {10, 20, 30, 40, 50};\n        int n = a.length;\n\n        // M1: loop runs one extra time\n        try {\n            int s = 0;\n            for (int i = 0; i <= n; i++) s += a[i];\n            System.out.println(\"M1 i<=n -> sum=\" + s);\n        } catch (ArrayIndexOutOfBoundsException e) {\n            System.out.println(\"M1 i<=n -> \" + e);\n        }\n\n        // M2: copyOfRange starting at the length pads with zeros instead of failing\n        int[] tail = Arrays.copyOfRange(a, n - 1, n);\n        int[] padded = Arrays.copyOfRange(a, n, n + 1);\n        System.out.println(\"M2 copyOfRange(a,\" + (n - 1) + \",\" + n + \") -> \"\n                + Arrays.toString(tail) + \" len=\" + tail.length);\n        System.out.println(\"   copyOfRange(a,\" + n + \",\" + (n + 1) + \") -> \"\n                + Arrays.toString(padded) + \" len=\" + padded.length);\n\n        // M3: difference loop started at i = 0, so it reads a[i-1] == a[-1]\n        int[] seq = {3, 7, 15, 31, 63, 127};\n        try {\n            int[] d = new int[seq.length];\n            for (int i = 0; i < seq.length; i++) d[i] = seq[i] - seq[i - 1];\n            System.out.println(\"M3 -> \" + Arrays.toString(d));\n        } catch (ArrayIndexOutOfBoundsException e) {\n            System.out.println(\"M3 diff from i=0 -> \" + e);\n        }\n    }\n}\n",
+      "codeLang": "java",
+      "tips": [
+        "`i < n` 跑 n 次；写成 `i <= n` 就是 n+1 次，最后一次必越界。",
+        "`Arrays.copyOfRange` 的 `to` 超长时补零、不报错——它不是 `a[i]`，语义是「复制一段」。",
+        "差分、前缀和这类含 `i-1` 的循环，起点必须是 1。"
+      ],
+      "pitfalls": [
+        "把 `Arrays.copyOfRange(a, n, n+1)` 当作「取最后一个」，静默拿到 `[0]` 还以为是数据问题。",
+        "只在非空数据上测，`i <= n` 与多取一格的复制全被放过。",
+        "差分循环从 `i = 0` 起步，首轮 `a[i-1]` 就是 `a[-1]`，Java 直接抛 `ArrayIndexOutOfBoundsException`。"
+      ]
+    }
+  ]
+}

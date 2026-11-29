@@ -1,0 +1,101 @@
+{
+  "kp_id": "D2.17.7.001",
+  "sections": [
+    {
+      "title": "两件事，不是一件事：先求值成元组，再解包赋值",
+      "body": "`a, b = b, a` 常被当成一个「交换动作」，实际是两件事：**右边先求值**（`b, a` 先取出两个当前值组成元组 `(b, a)`），**左边再解包赋值**（第一项绑 `a`，第二项绑 `b`）。两步之间没有赋值，所以覆盖 `a` 不影响准备给 `b` 的值 —— 这是它不需要临时变量的全部原因。\n\n`dis` 让这件事可数：`a, b = b, a` 的字节码里两条 `LOAD_FAST`（取值）全排在两条 `STORE_FAST`（赋值）之前，实测 2 取 + 2 存；3.12 编译器还消掉了中间元组（没有 `BUILD_TUPLE`）。换成显式变量 `t = (b, a)` 再解包，`BUILD_TUPLE 2` 与 `UNPACK_SEQUENCE 2` 就露出来了。\n\n对照 `a = b; b = a`：指令是 `LOAD b, STORE a, LOAD a, STORE b`，第一个 STORE 在第二个 LOAD 之前。**差别不在长短，而在「所有取值是否都在第一次赋值之前」。**",
+      "code": "import dis\n\ndef swap_unpack(a, b):\n    a, b = b, a\n    return a, b\n\ndef swap_explicit(a, b):\n    t = (b, a)          # 显式建元组：编译器消不掉\n    a, b = t\n    return a, b\n\ndef swap_seq(a, b):\n    a = b\n    b = a\n    return a, b\n\ndef ops(fn):\n    \"\"\"只保留与「取值 / 建元组 / 赋值」相关的指令名。\"\"\"\n    keep = {\"LOAD_FAST\", \"STORE_FAST\", \"BUILD_TUPLE\", \"UNPACK_SEQUENCE\"}\n    return [i.opname for i in dis.get_instructions(fn) if i.opname in keep]\n\nfor fn in (swap_unpack, swap_explicit, swap_seq):\n    print(fn.__name__, ops(fn))\n\n# 1) 解包版：两条 LOAD 全部排在两条 STORE 之前 —— 先取完值，再赋值\nseq = ops(swap_unpack)[:4]          # 去掉结尾 return a, b 的那组指令\nassert seq == [\"LOAD_FAST\", \"LOAD_FAST\", \"STORE_FAST\", \"STORE_FAST\"], seq\nassert \"BUILD_TUPLE\" not in seq      # 3.12 的编译器把中间元组优化掉了\n\n# 2) 显式元组：机制暴露出来\nseq2 = ops(swap_explicit)\nassert \"BUILD_TUPLE\" in seq2 and \"UNPACK_SEQUENCE\" in seq2, seq2\n\n# 3) 顺次赋值：第一个 STORE 出现在第二个 LOAD 之前\nseq3 = ops(swap_seq)[:3]\nassert seq3 == [\"LOAD_FAST\", \"STORE_FAST\", \"LOAD_FAST\"], seq3\n\nprint(\"unpack  : 取值 %d 次，赋值 %d 次，取值全在赋值之前\"\n      % (seq.count(\"LOAD_FAST\"), seq.count(\"STORE_FAST\")))\nprint(\"seq-assn: 第一个 STORE 紧跟第一个 LOAD，b 的旧值在被读之前就被覆盖\")\n",
+      "codeLang": "python",
+      "tips": [
+        "判据只有一条：右侧全部求值完，才轮到赋值。写一行还是拆成临时变量，区别就在这里。",
+        "`a, b = b, a` 与 `q, r = divmod(a, b)` 是同一机制：右边一个可迭代对象，左边一组目标。",
+        "用 `dis.get_instructions` 看真实指令，比背语法定义可靠，也能看清优化前后的差别。"
+      ],
+      "pitfalls": [
+        "把 `a, b = b, a` 理解成「先 a=b 再 b=a 的简写」—— 简写说不通，两者结果不同。",
+        "看到 3.12 字节码里没有 `BUILD_TUPLE` 就以为「不建元组」：语义上右侧仍是一次求值的元组，只是编译器证明中间对象可省。",
+        "把元组解包当成新特性：它从 Python 2 起就是同一语义，3.12 优化的是字节码。"
+      ]
+    },
+    {
+      "title": "25 组输入里，顺次赋值只在 5 组「看起来对」",
+      "body": "同一批输入（`a`、`b` 各取 0~4，共 25 组）实测：`a, b = b, a` **25/25 正确**，`t = a; a = b; b = t` **25/25 正确**，`a = b; b = a` **5/25 正确**。那个 5 恰好是 `a == b` 的 5 组。\n\n5/25 是最该记住的数字：顺次赋值不是「时对时错」，两个值相等时必然对、不等时必然错（返回 `(b, b)`）。相等时交换本来就看不出差别，所以它特别容易在自测里蒙混过去；线上 `a != b` 几乎是常态，它就稳定丢值。\n\n再看「交换的是什么」：两个对象的 `id` 精确对调、内容一字未改 —— **名字的重绑定**，不是对象内容的互换。",
+      "code": "def swap_unpack(a, b):\n    a, b = b, a\n    return a, b\n\ndef swap_temp(a, b):\n    t = a\n    a = b\n    b = t\n    return a, b\n\ndef swap_seq(a, b):\n    a = b\n    b = a\n    return a, b\n\ncases = [(x, y) for x in range(5) for y in range(5)]\ncounts = {\"unpack\": 0, \"temp\": 0, \"seq\": 0}\nfor a, b in cases:\n    if swap_unpack(a, b) == (b, a):\n        counts[\"unpack\"] += 1\n    if swap_temp(a, b) == (b, a):\n        counts[\"temp\"] += 1\n    if swap_seq(a, b) == (b, a):\n        counts[\"seq\"] += 1\n\nprint(\"输入组合:\", len(cases), counts)\nassert counts == {\"unpack\": 25, \"temp\": 25, \"seq\": 5}\n\n# 顺次赋值「通过」的恰好是 a == b 的 5 组\neq_cases = [c for c in cases if c[0] == c[1]]\nassert len(eq_cases) == 5\nassert all(swap_seq(a, b) == (b, a) for a, b in eq_cases)\n# 只要两个值不同，顺次赋值就稳定失败：两个名字都指向原来的 b\nassert all(swap_seq(a, b) == (b, b) for a, b in cases if a != b)\n\n# 交换的是名字，不是对象：id 精确对调，对象内容一个字没改\np, q = [1, 2], [3, 4]\nip, iq = id(p), id(q)\nbefore_p, before_q = list(p), list(q)\np, q = q, p\nassert id(p) == iq and id(q) == ip\nassert p == before_q and q == before_p\nprint(\"id 对调:\", id(p) == iq, id(q) == ip, \"| p =\", p, \"| q =\", q)\n",
+      "codeLang": "python",
+      "tips": [
+        "先用 `a != b` 的数据测交换：相等的数据能掩盖一半错写法。",
+        "判断「交换了没有」看 `id` 更硬：`id(a)`、`id(b)` 对调、内容不变，说明只换了绑定。",
+        "临时变量版与元组版结果等价，选元组版是为了少一行、少一个可写错的中间名。"
+      ],
+      "pitfalls": [
+        "用 `(0, 0)` 这类相等值做验证，得出「顺次赋值也能交换」的结论。",
+        "以为 `a, b = b, a` 会就地改对象，交换完又去检查原对象的字段。",
+        "只测一组数据就下结论：25 组里有 5 组会给出完全相反的印象。"
+      ]
+    },
+    {
+      "title": "三变量轮转：64 组全一致，凭直觉的写法错 60 组",
+      "body": "`a, b, c = c, a, b` 把三个值右旋一格（`c`→`a`，`a`→`b`，`b`→`c`）。临时变量版要绕一圈：先存住马上被覆盖的 `c`，再反着推 `c = b; b = a; a = t`。在 (0~3)³ 共 64 组输入上两者结果**完全一致（64/64）**。\n\n凭直觉写的顺次轮转 `a = b; b = c; c = a` 在 64 组里错 **60 组**，只有 `a == b == c` 的 4 组碰巧对；`(1, 2, 3)` 实测出来是 `(2, 3, 2)`，原来的 `c` 丢了。\n\n元组版更不容易写错，靠的是**没有中间状态**：右边三个值在任何赋值前就定稿，左边怎么排都影响不到取值。临时变量版必须同时选对「先存谁」和「往哪推」，改方向就得重排三行，错一行就掉进那 60/64；元组版换方向只改右边，左边一个字不动。",
+      "code": "import itertools\n\ndef rot_tuple(a, b, c):\n    a, b, c = c, a, b          # 右旋一格：c -> a, a -> b, b -> c\n    return a, b, c\n\ndef rot_temp(a, b, c):\n    t = c                      # 先保住马上要被覆盖的 c\n    c = b\n    b = a\n    a = t\n    return a, b, c\n\ndef rot_naive(a, b, c):\n    a = b\n    b = c\n    c = a                      # 此刻 a 已经是原来的 b\n    return a, b, c\n\ntriples = list(itertools.product(range(4), repeat=3))\nsame = sum(1 for t in triples if rot_tuple(*t) == rot_temp(*t))\nnaive_ok = sum(1 for t in triples if rot_naive(*t) == rot_temp(*t))\nprint(\"组合数:\", len(triples), \"tuple==temp:\", same, \"naive 碰巧对:\", naive_ok)\n\nassert len(triples) == 64\nassert same == 64\nassert naive_ok == 4          # 只有 a == b == c 的 4 组碰巧对\n\nprint(\"(1,2,3) ->\", rot_tuple(1, 2, 3), rot_temp(1, 2, 3), rot_naive(1, 2, 3))\nassert rot_tuple(1, 2, 3) == (3, 1, 2)\nassert rot_naive(1, 2, 3) == (2, 3, 2)   # 原 c 丢了，最后一个值重复\n\n# 要改方向只改右边，左边目标列表一个字不动\ndef rot_left(a, b, c):\n    a, b, c = b, c, a\n    return a, b, c\n\nassert rot_left(1, 2, 3) == (2, 3, 1)\nassert rot_left(*rot_tuple(1, 2, 3)) == (1, 2, 3)   # 右旋再左旋回到原位\nprint(\"左旋(1,2,3) =\", rot_left(1, 2, 3))\n",
+      "codeLang": "python",
+      "tips": [
+        "轮转方向只写在右边：`(c, a, b)` 右旋、`(b, c, a)` 左旋，左边永远是 `a, b, c`。",
+        "临时变量版的关键是「先存被覆盖的那个」，不是「先存第一个」。",
+        "验证轮转用「右旋再左旋必须回到原值」，比肉眼比对可靠。"
+      ],
+      "pitfalls": [
+        "把 `a, b, c = c, a, b` 记成别的顺序：一旦写成 `c, b, a` 之类，结果是不动或首尾对调，测试里毫无异常。",
+        "以为三行顺次赋值「只要小心就没事」：方向一改就得重排，实测 60/64 错。",
+        "把 `a, b, c = c, a, b` 当成「整块右移」：它只轮转一格，四个值的轮转要写四个目标。"
+      ]
+    },
+    {
+      "title": "下标和属性交换：右侧全部求值，然后左侧依次赋值",
+      "body": "`a[i], a[j] = a[j], a[i]` 安全且常用：右边先取出两个元素，左边写回两个位置；`i == j` 也安全（实测 `[7, 9]` 原地不动）。探针对象实测 `x.val, y.val = y.val, x.val` 的事件顺序是 `get y → get x → set x=2 → set y=1`：**右侧两次读全部完成才开始写**，写顺序从左到右。\n\n真正会出事的是**左侧目标要再求值一次**：`f()[0], g()[0] = g()[0], f()[0]` 里 `f`、`g` 各被调用 2 次，实测顺序 `g, f, f, g`。返回同一持久对象时恰好换成；每次返回新对象时写操作落到马上被丢弃的对象上，交换「成功」却无人可见；`pool.pop(0)` 版第 3 次调用直接 `IndexError`。\n\n判据：**目标必须是稳定引用**（`a[i]`、`obj.attr`、`d[key]`），别在目标位置放会新建对象或改状态的调用。",
+      "code": "events = []\n\nclass Box:\n    \"\"\"记录每一次 .val 的读取与写入。\"\"\"\n    def __init__(self, tag, val):\n        object.__setattr__(self, \"tag\", tag)\n        object.__setattr__(self, \"val\", val)\n\n    def __getattribute__(self, name):\n        if name == \"val\":\n            events.append(\"get \" + object.__getattribute__(self, \"tag\"))\n        return object.__getattribute__(self, name)\n\n    def __setattr__(self, name, value):\n        if name == \"val\":\n            events.append(\"set %s=%s\" % (object.__getattribute__(self, \"tag\"), value))\n        object.__setattr__(self, name, value)\n\nx, y = Box(\"x\", 1), Box(\"y\", 2)\nevents.clear()\nx.val, y.val = y.val, x.val\nprint(\"attr swap:\", events)\nassert events == [\"get y\", \"get x\", \"set x=2\", \"set y=1\"], events\nassert (x.val, y.val) == (2, 1)\n\n# 下标交换：右侧全部读完才写；i == j 也安全\narr = [10, 20, 30, 40]\ni, j = 0, 3\narr[i], arr[j] = arr[j], arr[i]\nassert arr == [40, 20, 30, 10]\narr[1], arr[1] = arr[1], arr[1]\nassert arr == [40, 20, 30, 10]\nprint(\"arr:\", arr)\n\n# 目标位置放函数调用：每次调用都会真的执行\ncalls = []\ndef f():\n    calls.append(\"f\")\n    return [1]\ndef g():\n    calls.append(\"g\")\n    return [2]\n\nf()[0], g()[0] = g()[0], f()[0]\nprint(\"call order:\", calls)\nassert calls == [\"g\", \"f\", \"f\", \"g\"]     # 右侧 2 次 + 左侧目标各 1 次\n\n# 目标函数返回一次性对象时，交换彻底落空\npool = [[7], [8]]\ndef take():\n    return pool.pop(0)\ntry:\n    take()[0], take()[0] = take()[0], take()[0]\nexcept IndexError as e:\n    print(\"IndexError:\", e, \"| pool 剩余:\", pool)\n",
+      "codeLang": "python",
+      "tips": [
+        "把 `a[j]`、`f()` 的求值想成「右侧一次、左侧目标再一次」，副作用就会浮出来。",
+        "下标交换前确认 `i`、`j` 不会被别的副作用改掉：改掉就写到别的位置去了。",
+        "先存再换：`xi, yi = f(), g()` 之后 `xi[0], yi[0] = yi[0], xi[0]`，副作用只发生一次。"
+      ],
+      "pitfalls": [
+        "在 `x[0], y[0] = y[0], x[0]` 里让 `x`、`y` 来自会新建对象的函数调用。",
+        "以为「右侧先求值」等于「左侧目标也只求值一次」：左侧每个目标都要再求值。",
+        "用异或交换同一位置（`i == j`）把值清零，元组解包不会。"
+      ]
+    },
+    {
+      "title": "与 C/Java 对照：不需要临时变量，也不需要异或",
+      "body": "C 和 Java 都没有并行赋值（C 的逗号运算符是顺序求值），交换只能借临时变量：`int t = a; a = b; b = t;`。三元异或 `a ^= b; b ^= a; a ^= b;` 是「省一个变量」时代的补救，在 Python 里实测有两条硬伤：\n\n- **只对整数成立**：`p ^= q` 遇到浮点抛 `TypeError: unsupported operand type(s) for ^=: 'float' and 'float'`，字符串同理；元组解包对两者一律成立。\n- **两个目标同一对象时清零**：`m = n = [7]`（`m is n`）三步后都成 `[0]`；下标版 `i == j` 让 `[7, 9]` 变成 `[0, 9]`，同一情形元组解包仍是 `[7, 9]`。\n\n判据：**凡「多个值同时就位」就用元组解包** —— 交换、多值返回接收（`q, r = divmod(17, 5)`）、并行赋值、`return x, y`；否则分开写，别硬凑成一行。",
+      "code": "# 1) 异或交换只对整数成立\na, b = 3, 5\na ^= b\nb ^= a\na ^= b\nassert (a, b) == (5, 3)\nprint(\"xor int:\", a, b)\n\nfor pair in ((1.5, 2.5), (\"x\", \"y\")):\n    try:\n        p, q = pair\n        p ^= q\n        print(\"xor\", pair, \"-> 通过\")\n    except TypeError as e:\n        print(\"xor\", pair, \"-> TypeError:\", e)\n        assert \"unsupported operand type\" in str(e)\n\n# 2) 两个名字指向同一个对象时，三步异或会把它清零\nm = n = [7]\nassert m is n\nm[0] ^= n[0]\nn[0] ^= m[0]\nm[0] ^= n[0]\nprint(\"alias xor:\", m, n)\nassert m == [0] and n == [0]\n\n# 下标 i == j 的异或交换同样清零\narr = [7, 9]\ni = j = 0\narr[i] ^= arr[j]\narr[j] ^= arr[i]\narr[i] ^= arr[j]\nassert arr == [0, 9]\nprint(\"i==j xor:\", arr)\n\n# 3) 元组解包在 i == j 时不动值，且对任意类型成立\narr2 = [7, 9]\narr2[i], arr2[j] = arr2[j], arr2[i]\nassert arr2 == [7, 9]\ns, t = \"x\", \"y\"\ns, t = t, s\nf1, f2 = 1.5, 2.5\nf1, f2 = f2, f1\nassert (s, t) == (\"y\", \"x\") and (f1, f2) == (2.5, 1.5)\nprint(\"unpack any type:\", s, t, f1, f2)\n\n# 4) 链式赋值 vs 并行赋值：用 is 判身份\nc1 = c2 = []\np1, p2 = [], []\nassert c1 is c2\nassert not (p1 is p2)\nc1.append(1)\nassert c2 == [1] and p1 == [] and p2 == []\nprint(\"chained is:\", c1 is c2, \"| parallel is:\", p1 is p2)\n\n# 5) 多值返回是同一机制的常见用法\nquot, rem = divmod(17, 5)\nassert (quot, rem) == (3, 2)\nprint(\"divmod(17,5) ->\", quot, rem)\n",
+      "codeLang": "python",
+      "tips": [
+        "C 里那套写法搬进 Python 前先问：类型一定是整数吗？两个名字一定是不同对象吗？",
+        "接过别人的 `^=` 三步交换代码，直接改成元组版：类型安全，读者也省一遍心算。",
+        "`a, b = b, a` 只换名字；要换对象内部字段就写 `obj.x, obj.y = obj.y, obj.x`。"
+      ],
+      "pitfalls": [
+        "把异或交换当「通用技巧」用在浮点、字符串、Decimal 上，运行时才炸。",
+        "以为 `a = b = c` 是「一次给三个名字各赋一个值」—— 它只创建一个对象。",
+        "用 `a, b = []` 这种数量不匹配的并行赋值，运行时才收到 ValueError。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误",
+      "body": "**错误一：在函数里「交换」形参。** 形态：`def swap(a, b): a, b = b, a`。实跑：25 组 `(x, y)` 调用后外部变量 25/25 原样不动。为什么容易发生：这行看着像就地操作，交换的其实是函数自己的两个名字。要 `return b, a` 让调用方接住，或交换容器里的元素。\n\n**错误二：把 `a = b = []` 当并行赋值。** 形态：`c1 = c2 = []` 之后 `c1.append(1)`，`c2` 也成 `[1]`（`c1 is c2` 为真）；而 `p1, p2 = [], []` 时 `p1 is p2` 为假。为什么容易发生：只差一个逗号，链式赋值是「造一个对象、多个名字绑它」。\n\n**错误三：解包数量对不上。** 形态：`a, b = get_pair()` 而某条分支返回 1 个或 3 个值。实跑：`a, b = [1]` 抛 `ValueError: not enough values to unpack (expected 2, got 1)`，三个值则抛 `too many values to unpack`。为什么容易发生：交换与接收多值返回共用同一语法，改返回值分支时没人回头看解包那行。",
+      "code": "cases = [(x, y) for x in range(5) for y in range(5)]\n\n# 错误一：在函数里交换形参，调用方的变量不会变\ndef swap_params(a, b):\n    a, b = b, a\n    return a, b          # 函数内部确实换了\n\nunchanged = 0\nfor x, y in cases:\n    before = (x, y)\n    swap_params(x, y)    # 没接返回值\n    if (x, y) == before:\n        unchanged += 1\nprint(\"函数内交换、外部不变:\", unchanged, \"/\", len(cases))\nassert unchanged == 25\n\n# 正确做法一：把结果 return 出去，让调用方接住\ndef swap_pair(a, b):\n    return b, a\n\nx, y = 1, 2\nx, y = swap_pair(x, y)\nassert (x, y) == (2, 1)\n\n# 正确做法二：交换容器里的元素（调用方与函数共享同一个对象）\nlst = [1, 2]\ndef swap_items(seq):\n    seq[0], seq[1] = seq[1], seq[0]\nswap_items(lst)\nassert lst == [2, 1]\n\n# 错误二：a = b = [] 是链式赋值，不是并行赋值\nc1 = c2 = []\nc1.append(1)\nassert c2 == [1] and c1 is c2\np1, p2 = [], []\np1.append(1)\nassert p2 == [] and not (p1 is p2)\nprint(\"c1 is c2:\", c1 is c2, \"| p1 is p2:\", p1 is p2)\n\n# 错误三：解包数量对不上\nfor bad in (\"[1]\", \"[1, 2, 3]\"):\n    try:\n        u, v = eval(bad)\n        print(bad, \"-> ok\", u, v)\n    except ValueError as e:\n        print(bad, \"-> ValueError:\", e)\n\n# 稳妥写法：星号接收剩余项，或先接元组再解包\nfirst, *rest = [1, 2, 3]\nassert (first, rest) == (1, [2, 3])\npair = (1, 2)\nu, v = pair\nassert (u, v) == (1, 2)\nprint(\"star unpack ->\", first, rest)\n",
+      "codeLang": "python",
+      "tips": [
+        "函数要交换就 `return b, a` 让调用方 `x, y = ...` 接住；或交换共享容器里的元素。",
+        "解包前先确认长度，或用 `first, *rest = ...` 明确接受变长结果。",
+        "把 `a, b = [], []` 与 `a = b = []` 放在一起对比记：前者两个对象，后者一个。"
+      ],
+      "pitfalls": [
+        "靠函数里的 `print` 看到换了，就以为调用方的变量也换了。",
+        "把链式赋值当并行赋值，两个名字共享一个列表，改一个全变。",
+        "用 `a, b = b, a` 的写法接长度不定的返回值，出错信息指向解包那行，离改动处很远。"
+      ]
+    }
+  ]
+}

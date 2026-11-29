@@ -48,16 +48,40 @@ POSIX = {"bash", "shell", "text", "sql", "mysql"}
 
 
 def run_sql(code: str) -> tuple[bool, str]:
-    """用 sqlite3 内存库实跑 SQL（本机无 MySQL；方言差异需在正文标注）。"""
+    """用 sqlite3 内存库逐语句实跑 SQL（本机无 MySQL；方言差异需在正文标注）。
+
+    允许「故意演示的错误」：某条语句失败时，若紧邻的注释里写了 => ERROR，
+    就算作预期失败（仓库约定的教学写法）。非预期失败一律判不合格。
+    """
     import sqlite3
-    body = "\n".join(l for l in code.splitlines() if not l.strip().startswith("--"))
+    lines = code.splitlines()
+    con = sqlite3.connect(":memory:")
+    buf: list[str] = []
+    stmt_no = ok = expected = 0
     try:
-        con = sqlite3.connect(":memory:")
-        con.executescript(body)
+        for i, line in enumerate(lines):
+            buf.append(line)
+            joined = "\n".join(buf)
+            if not sqlite3.complete_statement(joined):
+                continue
+            stmt = joined.strip()
+            if stmt and not all(l.strip().startswith("--") or not l.strip() for l in stmt.splitlines()):
+                stmt_no += 1
+                around = " ".join(buf[-3:])
+                tail = " ".join(lines[i + 1 : i + 3])
+                declared = "ERROR" in around or "ERROR" in tail
+                try:
+                    con.executescript(stmt)
+                    ok += 1
+                except Exception as e:
+                    if declared:
+                        expected += 1
+                    else:
+                        return False, f"第 {stmt_no} 条语句非预期失败：{type(e).__name__}: {e}"
+            buf = []
+        return True, f"sqlite3 逐语句通过（成功 {ok}，预期报错 {expected}）"
+    finally:
         con.close()
-        return True, "sqlite3 实跑通过"
-    except Exception as e:
-        return False, f"sqlite3 报错：{type(e).__name__}: {e}"
 
 
 def run_code(lang: str, code: str, allow_fail: bool = False) -> tuple[bool, str]:
@@ -72,8 +96,12 @@ def run_code(lang: str, code: str, allow_fail: bool = False) -> tuple[bool, str]
         if kind == "py":
             p = os.path.join(tmp, "s.py")
             Path(p).write_text(code, encoding="utf-8")
+            # 用 UTF-8 的 stdout 跑：中文 Windows 把输出重定向到管道时默认 cp936，
+            # 会把 "✓" "↔" 这类字符判成 UnicodeEncodeError——那是终端编码问题，
+            # 不是讲义代码本身跑不起来（真控制台上 Python 走 WriteConsoleW 不受影响）。
             cp = subprocess.run([sys.executable, p], capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=120)
+                                encoding="utf-8", errors="replace", timeout=120,
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         elif kind == "node":
             p = os.path.join(tmp, "s.js")
             Path(p).write_text(code, encoding="utf-8")

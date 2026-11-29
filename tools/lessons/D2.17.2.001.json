@@ -1,0 +1,85 @@
+{
+  "kp_id": "D2.17.2.001",
+  "sections": [
+    {
+      "title": "append 是动作，返回值是 None：别把结果接走",
+      "body": "`append` 的契约是「**就地改这个列表，然后返回 `None`**」。所以要接住它就得认下：`b = a.append(1)` 里 `b` 是 `None`，不是新列表，而 `a` 已经多了一个元素。四种写法并排跑，区别在**返回值**和 **id 有没有变**：\n\n- `a.append(x)`：返回 `None`，`id(a)` 不变；\n- `a.extend([x])`：返回 `None`，`id(a)` 不变；\n- `a + [x]`：返回一个新列表，`id` 变了，原列表一个字没动；\n- `a += [x]`：就地扩展，`id` 不变（内部走的就是 `extend`）。\n\n实测：`[1, 2].append(3)` 返回 `None`、`id` 不变；`d + [3]` 得到新对象、原 `d` 还是 `[1, 2]`；`f = d; f += [4]` 后 `f is d` 为真，`d` 变成 `[1, 2, 4]`。**结果相同，语义相反**。\n\n为什么返回 `None`？因为**返回值会暗示「这是一个新东西」**：若 `append` 返回 `self`，`b = a.append(1)` 看起来像「b 是副本」，实际 `b is a`，别名 bug 最难查；返回 `None` 让它在下一行立刻炸掉。",
+      "code": "a = [1, 2]\nb = a.append(3)                 # 原地改 a，返回值是 None\nprint(\"a =\", a, \"| b =\", b, \"| b is None ->\", b is None)\n\nc = [1, 2]\nbefore = id(c)\nprint(\"append 返回:\", c.append(9), \"| extend 返回:\", c.extend([10]),\n      \"| id(c) 不变 ->\", id(c) == before, \"| c =\", c)\n\nd = [1, 2]\nbefore_d = id(d)\nplus = d + [3]                  # 新建列表，原 d 不动\nprint(\"d + [3] ->\", plus, \"| 新对象 ->\", id(plus) != before_d, \"| 原 d =\", d)\n\nf = d\nf += [4]                        # 就地 extend，id 不变\nprint(\"f += [4] -> d =\", d, \"| f is d ->\", f is d)",
+      "codeLang": "python",
+      "tips": [
+        "把「返回 None」当成 API 约定记：`list.append` / `extend` / `sort` / `reverse`、`dict.update`、`random.shuffle` 全是原地操作，全都不返回值。",
+        "要返回值就写 `b = a + [x]`，要改原列表就写 `a.append(x)`——别在两者之间用 `b = a.append(x)` 骑墙。",
+        "评审时搜 `= .*\\.append\\(` 和 `return .*\\.append\\(`，这两条正则能抓出绝大多数「拿 None 当列表」的 bug。"
+      ],
+      "pitfalls": [
+        "`b = a.append(1)` 之后继续 `b.append(2)`：`AttributeError: 'NoneType' object has no attribute 'append'`。",
+        "以为 `a += [x]` 是「新建再加」：它就地改，`id` 不变，所有别名一起变。",
+        "函数里 `return lst.append(x)`，调用方拿到 `None`，直到 `len()` 或索引时才报错，离出错点已经很远。"
+      ]
+    },
+    {
+      "title": "均摊 O(1) 的来历：几何扩容，单次仍是 O(n)",
+      "body": "列表容量撞到上限时，解释器必须申请更大内存、把旧元素整体搬过去、再释放旧的。关键在**每次扩多少**。实测 CPython 3.12 的扩容点（第几次 `append` 触发、搬几个元素）：`0, 4, 8, 16, 24, 32, 40, 52, 64, 76, 92, 108 ...`——按约 1.125 倍**几何增长**，不是 +1。\n\nn=100 / 1000 / 10000 / 100000 / 1000000 的扩容次数是 11 / 28 / 47 / 66 / 86，累计搬移 408 / 7556 / 83136 / 798128 / 8445096，`累计/n` = 4.08 / 7.56 / 8.31 / 7.98 / 8.45 被常数 9 卡住：**总额 O(n)，除以 n 得均摊 O(1)**。\n\n教科书翻倍策略的累计是 127 / 1023 / 16383 / 131071 / 1048575，`累计/n` 在 1.0~1.7，常数更小、**阶完全一样**：增长因子 r > 1 是常数，累计就约等于 `r/(r-1)·n`。\n\n**但均摊不是每一次。** n=100 万时那一次扩容要搬 938736 个引用，单次仍是 O(n)——「n 次 append 就是 n 次操作」只对总额成立。",
+      "code": "import sys\n\ndef grow_stats(n):\n    \"\"\"返回 (扩容次数, 累计搬移元素数, 单次最大搬移)。\"\"\"\n    lst = []\n    prev = sys.getsizeof(lst)\n    grow = total = peak = 0\n    for i in range(n):\n        lst.append(i)            # 第 i 次 append 若触发扩容，就要搬 i 个元素\n        cur = sys.getsizeof(lst)\n        if cur != prev:\n            grow += 1\n            total += i\n            peak = max(peak, i)\n            prev = cur\n    return grow, total, peak\n\nfor n in (100, 1000, 10000, 100000, 1000000):\n    grow, total, peak = grow_stats(n)\n    print(f\"n={n:>8} 扩容{grow:>3}次 累计搬移={total:>9} 累计/n={total / n:>6.2f} 单次峰值={peak:>7}\")\n\ndef double_stats(n):\n    \"\"\"教科书版翻倍扩容：容量 1,2,4,8... 做对照。\"\"\"\n    cap = size = total = peak = 0\n    while size < n:\n        if size == cap:\n            total += cap\n            peak = max(peak, cap)\n            cap = 1 if cap == 0 else cap * 2\n        size += 1\n    return total, peak\n\nfor n in (100, 1000, 10000, 100000, 1000000):\n    total, peak = double_stats(n)\n    print(f\"n={n:>8} 翻倍策略 累计={total:>9} 累计/n={total / n:.3f} 单次峰值={peak}\")",
+      "codeLang": "python",
+      "tips": [
+        "证明均摊只要一行：写出「前 n 次 append 的累计搬移」，证明它小于 c·n，再除以 n，全程不出现「概率」。",
+        "自己实现动态数组，扩容写 `cap * 2`；写 `cap + 1` 累计搬移立刻退化成 n(n-1)/2，均摊从 O(1) 变 O(n)。",
+        "看增长阶别看单点比值：4.08、7.56、8.31、7.98、8.45 全被 9 卡住，这才是 O(n) 总额的签名。"
+      ],
+      "pitfalls": [
+        "把「append 是 O(1)」理解成「每次 append 都只花一步」：单次扩容仍是 O(n)，n=100 万时要搬 938736 个引用。",
+        "用 `sys.getsizeof` 只量一次就下结论：容量是阶梯式的，必须连续采样才能看到扩容点。",
+        "以为 CPython 是严格翻倍：实测约 1.125 倍，所以累计搬移约 8.3n 而不是 2n——常数别照抄教科书。"
+      ]
+    },
+    {
+      "title": "append 装箱，extend 拆箱：一个元素和一堆元素",
+      "body": "`append` 与 `extend` 只差一个字母，语义是「装箱」与「拆箱」：`append` 把传进来的那个对象**原样**放进尾部，`extend` 把传进来的对象当可迭代对象**逐个取出**再追加。实测：`[1, 2].append([3, 4])` → `[1, 2, [3, 4]]`（长度 3）；`[1, 2].extend([3, 4])` → `[1, 2, 3, 4]`（长度 4）；`[].append('abc')` → `['abc']`（长度 1）；`[].extend('abc')` → `['a', 'b', 'c']`（长度 3）；`[1, 2] += 'ab'` → `[1, 2, 'a', 'b']`，`+=` 就是 `extend`。\n\n字符串这个坑最实在：`extend('a,b,c')` 得到 `['a', ',', 'b', ',', 'c']`——五个元素，而调用者往往只想要三列。判断标准是**「放一个东西」还是「并一堆东西」**：前者 `append`，后者 `extend`；拿到的可能是 str 时先 `split(',')`。",
+      "code": "a = [1, 2]\na.append([3, 4])                # 整个列表当一个元素塞进去\nprint(\"append([3,4]) ->\", a, \"len =\", len(a))\n\nb = [1, 2]\nb.extend([3, 4])                # 拆开逐个追加\nprint(\"extend([3,4]) ->\", b, \"len =\", len(b))\n\nc = []\nc.append(\"abc\")                 # 字符串也是一个对象\nprint(\"append('abc') ->\", c, \"len =\", len(c))\n\nd = []\nd.extend(\"abc\")                 # 字符串可迭代，被拆成三个字符\nprint(\"extend('abc') ->\", d, \"len =\", len(d))\n\ne = [1, 2]\ne += \"ab\"                       # += 等价于 extend\nprint(\"list += 'ab' ->\", e)\n\nline = \"a,b,c\"\nf = []\nf.extend(line)                  # 想要三列，拿到的是五个字符\nprint(\"extend(line) ->\", f, \"len =\", len(f))\n\ng = []\ng.extend(line.split(\",\"))       # 先 split 再 extend 才是三列\nprint(\"extend(line.split(',')) ->\", g, \"len =\", len(g))\n\nh = []\nh.append(line.split(\",\"))       # 或者整行当一个元素\nprint(\"append(line.split(',')) ->\", h, \"len =\", len(h))",
+      "codeLang": "python",
+      "tips": [
+        "把 `extend` 读成「把后面的东西拆开倒进来」，把 `append` 读成「把后面这一个东西放进去」，选错时立刻能发现。",
+        "合并两个列表用 `a.extend(b)` 或 `a += b`；`a.append(b)` 得到的是嵌套，后面取值要多一层下标。",
+        "`extend` 还接受生成器、集合、字典，全部按「迭代结果」拆——传参前先想清楚它迭代出来是什么。"
+      ],
+      "pitfalls": [
+        "想合并两个列表却写了 `a.append(b)`，得到 `[[...], [...]]`，后续 `for x in a` 拿到的还是列表。",
+        "CSV 处理写成 `rows.extend(line)`，一行 `'a,b,c'` 变成五个字符元素，行数统计直接翻几倍。",
+        "以为 `extend` 只收列表：喂 str 不报错，只是静默拆成字符，比报错难查得多。"
+      ]
+    },
+    {
+      "title": "append 存引用不存副本：改原对象会反映到列表",
+      "body": "列表的槽里放的是**指针**，`append` 只写指针，不复制对象。于是「追加之后原地改对象」和「追加之后重新绑定名字」结果完全不同：`d = {'n': 1}; items.append(d); d['n'] = 2` → `items` 变成 `[{'n': 2}]`（原地修改，列表里看到的是新值）；`x = 100; nums.append(x); x = 200` → `nums` 仍是 `[100]`（只是把名字绑到另一个整数上，列表里那个对象没变）。\n\n事故形态是「三次 append 同一个 row」：`row = [0, 0]; grid = []; for _ in range(3): grid.append(row)`，于是 `grid[0] is grid[1] is grid[2]` 为真，`grid[0][0] = 1` 让三行一起变。要独立的三行必须在 `append` 那一刻拷：`grid.append(list(row))`。\n\n一句话：**`append` 保存的是「谁」，不是「什么值」**。需要快照就当场拷，事后再补，原对象早被改掉了。",
+      "code": "row = [0, 0]\ngrid = []\nfor _ in range(3):\n    grid.append(row)             # 三次 append 的是同一个对象的引用\ngrid[0][0] = 1\nprint(\"grid =\", grid, \"| 三行同一个对象 ->\", grid[0] is grid[1] is grid[2])\n\nfresh = [0, 0]\nsnap = []\nfor _ in range(3):\n    snap.append(list(fresh))     # 每次都拷一份，才是独立的三行\nsnap[0][0] = 1\nprint(\"snap =\", snap, \"| 互不干扰 ->\", snap[0] is not snap[1])\n\nd = {\"n\": 1}\nitems = []\nitems.append(d)\nd[\"n\"] = 2                       # 原地改对象，列表里看到的是新值\nprint(\"items =\", items)\n\nx = 100\nnums = []\nnums.append(x)\nx = 200                          # 只是把名字 x 绑到新整数上\nprint(\"nums =\", nums)",
+      "codeLang": "python",
+      "tips": [
+        "「追加进来的东西后来变了」先查两件事：对象是不是被原地改了（`obj.attr = ...` / `obj[k] = ...`），列表里存的是不是同一个对象（`is` 判一下）。",
+        "二维网格要独立行，就在 `append` 里拷：`[list(row) for _ in range(n)]`；`[[0] * 2] * 3` 是同一个 bug 的另一种写法。",
+        "需要完整快照（嵌套两层以上）用 `copy.deepcopy`；`list(x)` 只解最外面一层。"
+      ],
+      "pitfalls": [
+        "以为 `append` 会复制一份：于是多个元素其实是同一个对象，改一个全变。",
+        "在循环外建一个 `temp = {}`，循环里 `append(temp)` 后改字段，结果所有元素都指向最后一份。",
+        "用 `row[:]` 拷二维数据：内层列表仍共享，改 `snap[0][1][0]` 依旧波及原数据。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误：None、加号、字符串",
+      "body": "三条都不是笔误，而是对「`append` 改的是谁」的误读。\n\n**错误一：把返回值当列表。** 形态 `b = a.append(4)` 后继续 `b.append(5)`。实跑抛 `AttributeError: 'NoneType' object has no attribute 'append'`。为什么容易犯：`sorted(a)` 返回新列表、`a.sort()` 返回 `None`，两套约定。\n\n**错误二：用 `a = a + [x]` 当 append。** 形态是循环里「追加」。实跑 n=100 / 1000 / 10000 的累计搬移 4950 / 499500 / 49950000，是 `append` 的 12.1 / 66.1 / 601.4 倍。为什么容易犯：结果完全一样，n 小时看不出代价。\n\n**错误三：`extend` 喂字符串。** 形态是「把一行 CSV 拆成列」。实跑 `extend('a,b,c')` 得到 5 个字符元素。为什么容易犯：`extend` 对 str 也接受、不报错，只是静默拆字符。",
+      "code": "import sys\n\n# ---------- 错误一：把 append 的返回值当列表 ----------\na = [1, 2, 3]\nb = a.append(4)\nprint(\"a =\", a, \"| b =\", b)\ntry:\n    b.append(5)\nexcept AttributeError as exc:\n    print(\"b.append(5) ->\", type(exc).__name__, \":\", exc)\ntry:\n    len(b)\nexcept TypeError as exc:\n    print(\"len(b)      ->\", type(exc).__name__, \":\", exc)\n\ndef add_item(lst, x):\n    return lst.append(x)         # 返回的是 None\n\nout = add_item([1], 2)\nprint(\"函数返回值:\", out)\n\n# ---------- 错误二：a = a + [x] 当 append 用 ----------\ndef plus_cost(n):\n    lst, copies = [], 0\n    for i in range(n):\n        copies += len(lst)       # 每次整体复制一份旧元素\n        lst = lst + [i]\n    return copies\n\ndef append_cost(n):\n    lst = []\n    prev = sys.getsizeof(lst)\n    total = 0\n    for i in range(n):\n        lst.append(i)\n        cur = sys.getsizeof(lst)\n        if cur != prev:\n            total += i\n            prev = cur\n    return total\n\nfor n in (100, 1000, 10000):\n    p, q = plus_cost(n), append_cost(n)\n    print(f\"n={n:>6} a = a + [x] 搬移={p:>9}  append 搬移={q:>7}  倍数={p / q:>6.1f}\")\n\n# ---------- 错误三：extend 把字符串拆成字符 ----------\nline = \"a,b,c\"\nbad = []\nbad.extend(line)\nprint(\"extend('a,b,c') ->\", bad, \"len =\", len(bad))\ngood = []\ngood.extend(line.split(\",\"))\nprint(\"extend(s.split(',')) ->\", good, \"len =\", len(good))\none = []\none.append(line)\nprint(\"append(s) ->\", one, \"len =\", len(one))",
+      "codeLang": "python",
+      "tips": [
+        "把「原地修改返回 None」当成本能：`lst.append`、`lst.extend`、`lst.sort`、`d.update` 都一样，接住返回值就一定是错的。",
+        "追加只用 `append` / `extend`；出现 `lst = lst + [x]` 直接改掉，这是纯收益，不用讨论。",
+        "收集「一行」用 `append`，收集「一行的各列」用 `extend(line.split(...))`，两者差一层嵌套，写之前先想清楚要几层。"
+      ],
+      "pitfalls": [
+        "把 `b = a.append(x)` 的结果传进函数，函数里 `len(b)` 直接 `TypeError`，堆栈指向被调函数，真凶在调用处。",
+        "以为 `+` 和 `append` 只是写法不同：n=10000 时搬移 49950000 对 83136，差 601 倍。",
+        "把 `str` 当元素传给 `extend`，元素个数从 3 变 5，后续按列取值全部错位且不报错。"
+      ]
+    }
+  ]
+}

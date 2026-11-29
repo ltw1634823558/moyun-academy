@@ -1,0 +1,101 @@
+{
+  "kp_id": "D2.13.3.001",
+  "sections": [
+    {
+      "title": "只换哈希函数：平均探测 1.50 变 2048.50",
+      "body": "桶数、元素数、冲突策略钉死，只换哈希函数：4096 个 256 对齐的句柄，8192 个桶（负载因子 0.50），线性探测。\n\n- 混合哈希（乘 + 异或 + 移位）：占用 **3208** 个桶，最长家桶 **4**，平均探测 **1.50** 次；\n- 只留低 8 位 `k & 0xFF`：占用 **1** 个桶，最长 **4096**，平均 **2048.50** 次；\n- 十进制各位求和：占用 **46** 个桶，最长 **230**，平均 **2026.41** 次。\n\n不是「慢一倍」，是 **1363 倍**。所有键的家桶重合，线性探测只能把它们从桶 0 往后摆成一排；求和哈希的桶号挤在 0~45，相邻桶连成一整段，代价因此和「全挤一格」几乎一样。坏哈希的实质是**把 8192 个桶偷偷压成 1~46 个**：别人调的是「每桶多长」，它调的是「有几个桶在用」，所以杠杆最大。",
+      "code": "MASK = (1 << 64) - 1\n\ndef h_mix(k):                       # 好哈希: 乘 + 异或 + 移位, 把高位信息压进低位\n    x = k & MASK\n    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9 & MASK\n    x = (x ^ (x >> 27)) * 0x94D049BB133111EB & MASK\n    return x ^ (x >> 31)\n\ndef h_low8(k):                      # 弱哈希 A: 只留低 8 位\n    return k & 0xFF\n\ndef h_dsum(k):                      # 弱哈希 B: 十进制各位求和\n    s = 0\n    while k:\n        s, k = s + k % 10, k // 10\n    return s\n\nN, B = 4096, 8192                   # 桶数与元素数固定, 三个函数共用同一批键\nkeys = [10**6 + 256 * i for i in range(N)]   # 256 对齐的句柄: 地址 / 步长主键都是这个形状\n\ndef measure(hf):\n    slots, total, worst = [None] * B, 0, 0\n    for k in keys:\n        i, p = hf(k) % B, 1\n        while slots[i] is not None:          # 线性探测: 撞了就看下一格\n            p, i = p + 1, (i + 1) % B\n        slots[i] = k\n        total, worst = total + p, max(worst, p)\n    homes = {}\n    for k in keys:\n        b = hf(k) % B\n        homes[b] = homes.get(b, 0) + 1\n    return total / N, max(homes.values()), len(homes), worst\n\nres = {}\n# 本机实测: mix  avg=1.50    max_bucket=4    used=3208 worst=16\n# 本机实测: low8 avg=2048.50 max_bucket=4096 used=1    worst=4096\n# 本机实测: dsum avg=2026.41 max_bucket=230  used=46   worst=4082\nfor name, hf in ((\"mix\", h_mix), (\"low8\", h_low8), (\"dsum\", h_dsum)):\n    avg, mx, used, worst = measure(hf)\n    res[name] = avg\n    print(\"%-4s avg=%8.2f max_bucket=%4d used=%4d worst=%4d\" % (name, avg, mx, used, worst))\n\n# 本机实测: low8/mix = 1363 倍, dsum/mix = 1348 倍\nprint(\"low8/mix = %.0fx   dsum/mix = %.0fx\" % (res[\"low8\"] / res[\"mix\"], res[\"dsum\"] / res[\"mix\"]))\n",
+      "codeLang": "python",
+      "tips": [
+        "判定哈希好坏别计时，数「占用了几个桶」和「平均探测次数」，两个数一起看，槽位塌缩立刻现形。",
+        "构造测试键要带上真实的坏形状：对齐步长的地址、共享长前缀的字符串、只有高位不同的 ID。",
+        "平均探测上千时先怀疑哈希函数，别急着扩桶——扩桶对这类输入基本无效，下一节给数字。"
+      ],
+      "pitfalls": [
+        "用 `k % B` 或 `k & 0xFF` 当哈希，然后抱怨「表开得够大还是慢」。",
+        "拿顺序 ID 压测拿到漂亮分布，上线遇到时间戳或对齐指针立刻退化——测试键里缺了「步长对齐」这种真实坏形状。",
+        "只比平均探测不看最坏：1.50 的平均里藏着 16 步，坏哈希直接把它变成 4096 步。"
+      ]
+    },
+    {
+      "title": "负载因子从 0.25 扫到 4：1.12 到 3.02",
+      "body": "哈希函数固定成混合哈希，只改桶数。用链地址才能让 α 超过 1，一次扫完整段区间：\n\n- α=0.25（16384 桶）：平均扫 **1.12** 个节点，最长链 **4**，**77.9%** 的桶空着；\n- α=0.50：**1.25** / **4**，空桶 60.8%；\n- α=1.00：**1.52** / **6**，空桶 37.5%；\n- α=2.00：**2.03** / **8**，空桶 14.3%；\n- α=4.00（1024 桶）：**3.02** / **13**，空桶只剩 **2.9%**。\n\nα 涨 16 倍，平均扫描只涨 2.7 倍，代价几乎全落在内存上：从 0.25 退到 1.00 省掉 75% 的桶，只多花 0.40 次扫描。这条曲线**次线性**的前提是哈希把键铺开了——链长期望就是 α；坏哈希下它不存在：每桶链长都是 4096，α 调到哪平均都是 2048 次。",
+      "code": "MASK = (1 << 64) - 1\n\ndef h_mix(k):\n    x = k & MASK\n    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9 & MASK\n    x = (x ^ (x >> 27)) * 0x94D049BB133111EB & MASK\n    return x ^ (x >> 31)\n\nN = 4096\nkeys = [10**6 + 256 * i for i in range(N)]\n\ndef scan(B):\n    chains = [[] for _ in range(B)]\n    for k in keys:\n        chains[h_mix(k) % B].append(k)\n    sizes = [len(c) for c in chains]\n    # 链上第 j 个元素被找到要比较 j 次, 所以命中平均 = sum(s*(s+1)/2) / N\n    hit = sum(s * (s + 1) // 2 for s in sizes) / N\n    return hit, max(sizes), sum(1 for s in sizes if s)\n\n# 本机实测: alpha 0.25/0.50/1.00/2.00/4.00\n#   avg_scan 1.12/1.25/1.52/2.03/3.02  max_chain 4/4/6/8/13  idle 77.9/60.8/37.5/14.3/2.9 %\nfor B in (16384, 8192, 4096, 2048, 1024):\n    hit, mx, used = scan(B)\n    print(\"alpha=%.2f B=%5d avg_scan=%.2f max_chain=%2d idle=%5.1f%%\"\n          % (N / B, B, hit, mx, 100 * (B - used) / B))\n",
+      "codeLang": "python",
+      "tips": [
+        "先打一行 `元素数 / 桶数` 再读代码：α 是最便宜的诊断量。",
+        "想压长尾就统计「10 步以上占比」，平均值会被大量 1 步命中稀释。",
+        "扫参数时用链地址，它允许 α 跨过 1，一次看完整条曲线。"
+      ],
+      "pitfalls": [
+        "把 α=0.9 当成「还没满」：插得进去不代表探得动。",
+        "为把 α 压到 0.1 把桶开大 10 倍：平均只省一点点，内存翻 10 倍。",
+        "扩容只改桶数不重算桶位（把旧下标截断到新范围），一半键从此找不到。"
+      ]
+    },
+    {
+      "title": "扩容救冲突，救不了坏哈希；翻倍与定长的摊还差 54 倍",
+      "body": "两件事要分开算。\n\n第一件，**扩容对坏哈希无效**：同一批键把桶数从 1024 拉到 8192（8 倍内存），混合哈希的平均扫描 3.02 → 1.25，只留低 8 位的 2048.50 → 2048.50，**零改善**。扩容只改分母，而坏哈希能取到的桶号本来就只有 1~46 个，分母再大也没有新信息可分。\n\n第二件，**扩容方式决定摊还**：阈值 0.75、从 4 个桶起步、插入 4000 个键——翻倍：扩容 **11** 次、搬移 **6141** 次、摊还 **1.54**；每次加 32 个桶：**167** 次、**333165** 次、**83.29**，差 **54 倍**。键数 4000→8000 看增长阶：翻倍 6141→12285（2 倍），加 32 是 333165→1335666（**4 倍**）。要省内存就压初始桶数、上调阈值，别动增长方式。",
+      "code": "MASK = (1 << 64) - 1\n\ndef h_mix(k):\n    x = k & MASK\n    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9 & MASK\n    x = (x ^ (x >> 27)) * 0x94D049BB133111EB & MASK\n    return x ^ (x >> 31)\n\ndef h_low8(k):\n    return k & 0xFF\n\nN = 4096\nkeys = [10**6 + 256 * i for i in range(N)]\n\ndef scan(hf, B):\n    chains = [[] for _ in range(B)]\n    for k in keys:\n        chains[hf(k) % B].append(k)\n    sizes = [len(c) for c in chains]\n    return sum(s * (s + 1) // 2 for s in sizes) / N\n\n# 本机实测: 桶数加 8 倍, mix 3.02->1.25 ; low8 恒为 2048.50 (一点没降)\nfor B in (1024, 2048, 4096, 8192):\n    print(\"B=%5d mix=%7.2f low8=%8.2f\" % (B, scan(h_mix, B), scan(h_low8, B)))\n\ndef bench(n, grow_by, th=0.75, B0=4):\n    B, size, moves, resizes = B0, 0, 0, 0\n    for _ in range(n):\n        if (size + 1) / B > th:              # 桶数变了, 每个键都要重算桶位\n            B = B * 2 if grow_by is None else B + grow_by\n            moves += size\n            resizes += 1\n        size += 1\n    return resizes, moves, B\n\n# 本机实测 n=4000: double 11 次/6141 搬移/摊还 1.54 ; plus32 167 次/333165/83.29\n# 本机实测 n=8000: double 12 次/12285 搬移/摊还 1.54 ; plus32 334 次/1335666/166.96\nfor n in (4000, 8000):\n    for label, g in ((\"double\", None), (\"plus32\", 32)):\n        r, m, b = bench(n, g)\n        print(\"n=%d %-6s resizes=%3d moves=%7d amortized=%7.2f finalB=%5d\"\n              % (n, label, r, m, m / n, b))\n",
+      "codeLang": "python",
+      "tips": [
+        "扩容前先问一句：这次的慢是桶不够，还是哈希没散开？前者扩容有效，后者扩容无效。",
+        "盯 `搬移次数 / 插入次数`，长期稳在 1.x 才算摊还 O(1)，涨到几十就是增长方式错了。",
+        "初始桶数给小（4~16），让翻倍自己长到位；预分配只在元素上限已知时做。"
+      ],
+      "pitfalls": [
+        "「每次多开 32 个桶省内存」：摊还从 1.54 变 83.29，总搬移 54 倍。诱因是「一次扩容很贵」的直觉，其实贵的是次数。",
+        "把扩容当万能药：坏哈希下花 8 倍内存换来 0 改善。",
+        "扩容发生在遍历中途，迭代器失效，重复或漏访问。"
+      ]
+    },
+    {
+      "title": "冲突策略与键长：探测次数之外还有两笔账",
+      "body": "同一批 4000 个键、同一个混合哈希、同样的 α=0.75（5333 个桶）：\n\n- 链地址：命中平均看 **1.74** 个节点，未命中 **0.75**，最长链 **5**；\n- 线性探测：命中 **2.55** 格，未命中 **8.78** 格；\n- 双重哈希：命中 **1.87** 格，未命中 **4.07** 格。\n\n链地址未命中最便宜，代价换成访存：每个节点是独立堆对象，顺着 `p.nxt` 走一步都可能缓存未命中；开放寻址的键在连续数组里，探测便宜但**必须留空洞**，未命中要探到空槽，8.78 就是它的软肋。\n\n第二笔账是键长。哈希本身 O(L)：4~128 字节的键，多项式哈希实测每键 **12 / 24 / 48 / 96 / 192 / 384** 步，而探测次数**一动不动**。128 字节的键，384 步哈希把 1.74 次探测完全盖住：键长翻 32 倍，总成本几乎也翻 32 倍。",
+      "code": "MASK = (1 << 64) - 1\n\ndef h_mix(k):\n    x = k & MASK\n    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9 & MASK\n    x = (x ^ (x >> 27)) * 0x94D049BB133111EB & MASK\n    return x ^ (x >> 31)\n\nN, B = 4000, 5333                  # 5333 是质数, 负载因子 0.750\nkeys = [10**6 + 7 * i for i in range(N)]\nEMPTY = object()\n\n# 链地址: 命中和未命中各看几个节点\nchains = [[] for _ in range(B)]\nfor k in keys:\n    chains[h_mix(k) % B].insert(0, k)\nch_hit = sum(len(chains[h_mix(k) % B]) for k in keys) / N\nch_miss = sum(len(chains[h_mix(10**9 + k) % B]) for k in range(N)) / N\n\ndef slot_index(k, i, mode):\n    base = h_mix(k) % B\n    if mode == \"linear\":\n        return (base + i) % B\n    step = 1 + (h_mix(k) >> 32) % (B - 1)    # 双重哈希: 步长与质数 B 互质\n    return (base + i * step) % B\n\ndef build(mode):\n    slots = [EMPTY] * B\n    for k in keys:\n        for i in range(B):\n            j = slot_index(k, i, mode)\n            if slots[j] is EMPTY:\n                slots[j] = k\n                break\n    return slots\n\ndef find(slots, k, mode):\n    for i in range(B):\n        v = slots[slot_index(k, i, mode)]\n        if v is EMPTY:            # 只有撞到空槽才能断定不存在\n            return i + 1\n        if v == k:\n            return i + 1\n    return B\n\n# 本机实测: chaining hit=1.74 miss=0.75 max_chain=5\n#           linear   hit=2.55 miss=8.78\n#           double   hit=1.87 miss=4.07\nprint(\"chaining hit=%.2f miss=%.2f max_chain=%d\"\n      % (ch_hit, ch_miss, max(len(c) for c in chains)))\nfor mode in (\"linear\", \"double\"):\n    slots = build(mode)\n    print(\"%-6s hit=%.2f miss=%.2f\"\n          % (mode, sum(find(slots, k, mode) for k in keys) / N,\n             sum(find(slots, 10**9 + k, mode) for k in range(N)) / N))\n\ndef poly_ops(key):\n    h, ops = 0, 0\n    for b in key:\n        h = (h * 131 + b) & MASK\n        ops += 3                       # 乘、加、掩码\n    return ops\n\n# 本机实测: 键长 4/8/16/32/64/128 -> 每键 12/24/48/96/192/384 步, 探测次数没变\nfor L in (4, 8, 16, 32, 64, 128):\n    ks = [str(i).zfill(L) for i in range(200)]\n    print(\"L=%3d hash_ops=%4d key_len=%d\"\n          % (L, sum(poly_ops(k.encode()) for k in ks) // len(ks), len(ks[0])))\n",
+      "codeLang": "python",
+      "tips": [
+        "链地址适合删除频繁、键大的场景；开放寻址适合小键、读多、能接受留空洞的场景。",
+        "比较两种策略要分开看命中和未命中：链地址赢在未命中，开放寻址赢在访存局部性。",
+        "键长超过几十字节就该确认运行时有没有把哈希值缓存在对象上，否则每查一次都重算 O(L)。"
+      ],
+      "pitfalls": [
+        "只看命中探测就说开放寻址更省：未命中 8.78 vs 0.75，差一个数量级。",
+        "长字符串当键还每次新建等价对象：哈希缓存挂在对象上，新对象里没有，O(L) 每查一次付一次。",
+        "开放寻址里用 `None` 当空槽标记，真要存 `None` 那天整表探测失去终止条件。"
+      ]
+    },
+    {
+      "title": "键类型：不是变慢，是查不到",
+      "body": "这一项不改常数，改**语义**。四类键（`list`、`dict`、`set`、`bytearray`）实测 **4/4** 抛 `TypeError: unhashable type`。\n\n- **等价类被合并**：`{1, 1.0, True}` 长度是 **1**；先 `d[1] = 'int'` 再 `d[True] = 'bool'`，表里只剩 1 个键，值被覆盖成 `bool`。`hash(0.0) == hash(-0.0)` 让 `-0.0 in {0.0}` 为 `True`。\n- **NaN 靠对象身份**：`nan == nan` 是 `False`，但用**同一个** NaN 对象查 `{nan}` 查得到，换一个就查不到（长度变 **2**）。\n- **内容哈希 + 可变内容**：`__hash__` 取自 `tuple(self.cells)`，`append` 之后 `r in s` 从 `True` 变 `False`，表里仍留着它：键永久查不到，还占内存。\n\n后果不是变慢，是键集合悄悄缩水（3 变 1）。",
+      "code": "# 1) 四类可变对象当键\nbad = 0\nfor k in ([1, 2], {\"a\": 1}, {1, 2}, bytearray(b\"xy\")):\n    try:\n        hash(k)\n    except TypeError:\n        bad += 1\nprint(\"unhashable=%d/4\" % bad)\n\n# 2) 1 / 1.0 / True 是同一个键\nprint(\"len({1, 1.0, True}) =\", len({1, 1.0, True}))\nd = {}\nd[1] = \"int\"\nd[True] = \"bool\"\nprint(\"d[1] then d[True]: len=%d value=%s\" % (len(d), d[1]))\nprint(\"hash(2**53)==hash(float(2**53)):\", hash(2**53) == hash(float(2**53)))\nprint(\"hash(0.0)==hash(-0.0):\", hash(0.0) == hash(-0.0),\n      \" -0.0 in {0.0}:\", -0.0 in {0.0})\n\n# 3) NaN: 查得到与否看是不是同一个对象\nnan = float(\"nan\")\nprint(\"nan == nan:\", nan == nan)\nprint(\"nan in {nan}:\", nan in {nan}, \" new float(nan) in {nan}:\", float(\"nan\") in {nan})\nprint(\"len({nan, float(nan)}) =\", len({nan, float(\"nan\")}))\n\n# 4) 内容哈希 + 可变内容: 键在表里却找不到\nclass Row:\n    def __init__(self, cells):\n        self.cells = cells\n    def __hash__(self):\n        return hash(tuple(self.cells))\n    def __eq__(self, other):\n        return isinstance(other, Row) and self.cells == other.cells\n\nr = Row([1, 2])\ns = {r}\nbefore = r in s\nr.cells.append(3)                  # 内容变了, 哈希值跟着变, 桶位对不上\nprint(\"before=%s after=%s len=%d\" % (before, r in s, len(s)))\n\n# 本机实测: unhashable=4/4 ; len({1,1.0,True})=1 ; d 的 len=1 value=bool\n# 本机实测: hash(2**53)==hash(float(2**53)) True ; -0.0 in {0.0} True\n# 本机实测: nan==nan False ; nan in {nan} True ; 新 float(nan) 查不到 ; len=2\n# 本机实测: before=True after=False len=1\n",
+      "codeLang": "python",
+      "tips": [
+        "能当键的判据只有一条：对象的整个生命期内哈希值不变。",
+        "自定义 `__eq__` 就必须自己决定 `__hash__`；只重写一个，Python 会把另一个设成 None（不可哈希）。",
+        "涉及浮点或 NaN 的键，先用规范化后的字符串或整数做键，别直接拿原始浮点。"
+      ],
+      "pitfalls": [
+        "拿 `1` 和 `True` 当两个键存两个值：实测合并成一个，后写的覆盖前面；打印出来仍像一个键，只有 `len` 对不上才暴露。",
+        "用 `float('nan')` 当哨兵键：换个对象就查不到，长度还悄悄变成 2。",
+        "自定义 `__hash__` 基于可变字段，键改了内容就永久丢失（还泄漏在原表里）。"
+      ]
+    },
+    {
+      "title": "运行环境：先分清「影响性能」和「影响可复现性」",
+      "body": "性能侧还有三项，都能数出来。\n\n- **桶内结构转换**：阈值 8/6（到 8 转树、退到 6 回链表）时，桶长在 8 与 7 之间抖 20 轮只转换 **1** 次、重排 **8** 个节点；退化阈值写成 7（与树化贴身）→ **40** 次转换、**300** 个节点。链与树的比较交叉点在 8：**4.5 vs 6**。\n- **锁竞争**：8 线程对同一计数器读-改-写，用 barrier 隔开读和写 → 最终 **1**，丢 **7** 次；加锁 8×1000 次自增得 **8000**，丢 **0**。单锁串行 80000 次，16 把分片锁每把只摊 **5000** 次。\n- **哈希种子（可复现性，不是性能）**：`PYTHONHASHSEED=0/1/2/3` 时 `hash('user-1')` 低 20 位是 **955296 / 188822 / 571249 / 731643**，落进 0 号分片的键数 **75 / 60 / 54 / 69**；种子 1 连跑两遍一位不差。\n\n界线：哈希质量、α、冲突策略、键长/键类型、树化阈值、锁竞争属于**性能**；种子与浮点等价类属于**可复现性**。",
+      "code": "import os\nimport math\nimport subprocess\nimport sys\nimport threading\n\nCODE = (\"import sys;\"\n        \"print(hash('user-1') % (1 << 20),\"\n        \" sum(hash('k%d' % i) % 16 == 0 for i in range(1000)),\"\n        \" sys.flags.hash_randomization)\")\n\n# 本机实测: 种子 0/1/2/3 -> 955296/188822/571249/731643, 0 号分片 75/60/54/69, randomized 0/1/1/1\n# 种子 1 出现两次, 两次输出完全一样: 同种子可复现, 换进程不可复现\nprint(\"seed  str_hash_low20  shard0_of_1000  randomized\")\nfor seed in (\"0\", \"1\", \"2\", \"3\", \"1\"):\n    env = dict(os.environ, PYTHONHASHSEED=seed)\n    out = subprocess.run([sys.executable, \"-c\", CODE], env=env,\n                         capture_output=True, text=True)\n    print(\"%-5s %s\" % (seed, out.stdout.strip()))\n\ndef convert(seq, tree_at, untree_at):\n    state, conv, moved = \"list\", 0, 0\n    for s in seq:\n        if state == \"list\" and s >= tree_at:\n            state, conv, moved = \"tree\", conv + 1, moved + s\n        elif state == \"tree\" and s <= untree_at:\n            state, conv, moved = \"list\", conv + 1, moved + s\n    return conv, moved\n\nseq = [8, 7] * 20                  # 桶长在 8 与 7 之间来回抖 20 轮\n# 本机实测: 8/6 -> 转换 1 次/重排 8 个节点 ; 8/7 -> 转换 40 次/重排 300 个节点\nprint(\"8/6 conversions=%d moved=%d\" % convert(seq, 8, 6))\nprint(\"8/7 conversions=%d moved=%d\" % convert(seq, 8, 7))\n# 本机实测: n=8 list=4.5 tree=6 ; n=32 list=16.5 tree=10 ; n=128 list=64.5 tree=14\nfor n in (8, 32, 128):\n    print(\"n=%3d list=%.1f tree=%.0f\" % (n, (n + 1) / 2, 2 * math.log2(n)))\n\ndef race():\n    counter = [0]\n    gate = threading.Barrier(8)\n    def work():\n        old = counter[0]\n        gate.wait()                # 8 个线程都读到同一个旧值, 再一起写回\n        counter[0] = old + 1\n    ts = [threading.Thread(target=work) for _ in range(8)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return counter[0]\n\ndef locked():\n    counter = [0]\n    lock = threading.Lock()\n    def work():\n        for _ in range(1000):\n            with lock:\n                counter[0] += 1\n    ts = [threading.Thread(target=work) for _ in range(8)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return counter[0]\n\n# 本机实测: 无锁 final=1 lost=7 ; 加锁 final=8000 lost=0\ngot = race()\nprint(\"no lock: final=%d lost=%d\" % (got, 8 - got))\ngot = locked()\nprint(\"with lock: final=%d lost=%d\" % (got, 8000 - got))\nprint(\"1 lock vs 16 stripes: ops/lock = %d vs %d\" % (80000, 80000 // 16))\n",
+      "codeLang": "python",
+      "tips": [
+        "跨进程要一致就把分片键换成稳定摘要（如 blake2b），别用内置 `hash`。",
+        "树化阈值和退化阈值必须留滞回区间：`退化阈值 + 1 < 树化阈值`，否则抖一次重建一次。",
+        "报告问题时把「影响性能」和「影响可复现性」分两栏写，混在一起会得出错误结论。"
+      ],
+      "pitfalls": [
+        "把 `hash(key)` 写进数据库当分片键：换个进程（不同种子）全部键重新洗牌，缓存全 miss；单进程测试永远看不出这个问题。",
+        "退化阈值写成和树化阈值只差 1（8/7）：实测 40 次转换、重排 300 个节点。",
+        "以为 `PYTHONHASHSEED` 影响所有类型：整数哈希不加盐，字符串和字节串才随机化。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+{
+  "kp_id": "D2.2.1.001",
+  "sections": [
+    {
+      "title": "把 n 从公式里删掉：地址算术",
+      "body": "`a[k]` 能一次到位，是因为元素在内存里按**固定步长**排列：第 k 个元素的地址 = `基址 + k × 元素大小`。这个式子里没有 n，也没有「前面还有多少元素」这种要数一遍的量——**它把一次遍历换成了两次算术**。\n\n把 `array('i')` 的内存快照逐字节对照就能验：n=10、1000、1000000 三种规模下，元素 k 都正好落在偏移 `k*4` 处（k=999999 → 3999996 字节），每次下标访问的账恒为 **2 次算术 + 1 次读取**，与 k、与 n 都无关。\n\n代价是三个约束：\n\n- 元素**必须等大**：变长记录没法用 `k × 大小` 算偏移；\n- 元素**必须紧挨着**：中间留了空洞，步长就不再固定；\n- 元素**不搬家**：中间插一个就得整段后移，此前所有下标一起作废。\n\n破一条，`k × 元素大小` 就不再是偏移量。所以「数组」与其他容器最本质的差别不在接口，而在**地址能不能由下标直接算出来**。",
+      "code": "import struct\nfrom array import array\n\nITEM = 4                          # array('i') 元素大小：4 字节\n\ndef build(n):\n    return array('i', range(1000, 1000 + n))\n\nprint(f\"{'n':>9}{'k':>9}{'offset':>10}{'addr_ops':>9}{'loads':>7}\")\nfor n in (10, 1000, 1_000_000):\n    a = build(n)\n    raw = a.tobytes()             # 真实内存布局的字节快照\n    for k in (0, 1, n // 2, n - 1):\n        off = k * ITEM            # 基址 + k * 元素大小\n        assert raw[off:off + ITEM] == struct.pack('<i', a[k])\n        print(f\"{n:>9}{k:>9}{off:>10}{2:>9}{1:>7}\")\n",
+      "codeLang": "python",
+      "tips": [
+        "写下 `基址 + k × 元素大小` 时先确认三件事：元素等大、连续、不搬家。",
+        "看到「下标是 O(1)」就追问一句：这 2 次算术是谁在做，`__getitem__` 里到底在算术还是走链。",
+        "n 从 10 到 1000000，地址算术次数都是 2——这就是 O(1) 的实物证据，比计时可靠。"
+      ],
+      "pitfalls": [
+        "以为 `dict[k]`、`deque[k]` 的下标也是地址算术：前者要算哈希，后者要顺着一串块往后走。",
+        "把「元素大小固定」当理所当然：元素一变长（字符串、变长记录），地址算术立刻退化成从头累加。",
+        "算完 `p + k * sizeof(T)` 之后又对同一块内存插入删除，指针和下标全部失效。"
+      ]
+    },
+    {
+      "title": "O(1) 不等于免费：一次访问就是一次内存往返",
+      "body": "O(1) 只承诺「算术次数不随 n 变」，它没说那一次读取有多贵。真正的代价是一次内存往返，而内存的搬运单位是缓存行——本机 `64` 字节，一次未命中搬来 64 字节，行内其余元素白送。\n\n把 64 字节行、512 行容量做成 LRU 模拟器，逐次统计 `1024×1024` 的遍历：\n\n- **行优先**：0.0625 次未命中/访问，每搬一行服务 16 个元素；\n- **列优先**：1.0000 次未命中/访问，步长 4KB，读一个换一行；\n- 计数比值 `16.0`；实测耗时 254~312 ms 对 1192~1251 ms，**4.0~4.7 倍**（3 次取最小，抖动 1%~11%，换机器会变）。\n\n计数差 16 倍、耗时只差 4 倍，是因为切片拷贝和解释器的固定开销吃掉了差额——方向一致，倍数不必对齐。",
+      "code": "import time\nfrom collections import OrderedDict\nfrom array import array\n\nLINE, PER, CAP = 64, 16, 512      # 64 字节行；每行 16 个 4 字节元素；缓存 512 行\n\ndef misses(indices):\n    # 按访问序列模拟 64 字节行 + LRU 缓存，返回未命中次数\n    lru = OrderedDict()\n    m = 0\n    for i in indices:\n        line = i // PER\n        if line in lru:\n            lru.move_to_end(line)\n        else:\n            m += 1\n            if len(lru) == CAP:\n                lru.popitem(last=False)\n            lru[line] = 1\n    return m\n\nN = 1024\ntotal = N * N\nrow_seq = range(total)\ncol_seq = [r * N + c for c in range(N) for r in range(N)]\nmr, mc = misses(row_seq), misses(col_seq)\nprint(f\"模拟 64B 行 / 512 行缓存  N={N}  访问 {total} 次\")\nprint(f\"行优先 未命中 {mr:>7} ({mr / total:.4f}/次)\")\nprint(f\"列优先 未命中 {mc:>7} ({mc / total:.4f}/次)  计数比值 {mc / mr:.1f}\")\n\nM = 8192                          # 8192 x 8192 个 int8 = 64MiB，远超 L3\nPAT = bytes(range(1, 65))\nslab = array('b', PAT * (M * M // 64))\n\ndef scan_row():\n    s = 0\n    for r in range(M):\n        s += sum(slab[r * M:(r + 1) * M])\n    return s\n\ndef scan_col():\n    s = 0\n    for c in range(M):\n        s += sum(slab[c::M])\n    return s\n\ndef best(fn, reps=3):\n    ts = []\n    for _ in range(reps):\n        t0 = time.perf_counter()\n        fn()\n        ts.append(time.perf_counter() - t0)\n    return min(ts), max(ts)\n\nassert scan_row() == scan_col()\nbr, wr = best(scan_row)\nbc, wc = best(scan_col)\n# 本机实测：行 254~312 ms，列 1192~1251 ms，约 4~4.7 倍；抖动 1%~11%，换机器会变\nprint(f\"行优先 {br * 1000:.0f} ms（3 次抖动 {(wr - br) / br * 100:.0f}%）\")\nprint(f\"列优先 {bc * 1000:.0f} ms（抖动 {(wc - bc) / bc * 100:.0f}%）  实测慢 {bc / br:.1f} 倍\")\n",
+      "codeLang": "python",
+      "tips": [
+        "缓存行是整块搬运：一次未命中搬 64 字节，行内其余元素白送，这是「顺序访问比随机访问便宜」的全部来源。",
+        "二维数据按行存放时，内层循环永远沿最后一维走；`for r: for c: a[r][c]` 才是对的。",
+        "行宽刚好是 2 的幂时每个元素都落到同一批缓存组上（冲突未命中）；实测行宽 8192 是 4 倍级，改成 8000 就只剩 2 倍级。"
+      ],
+      "pitfalls": [
+        "用 Python 显式下标循环去测同一件事，实测只差 1.2~1.3 倍——解释器开销把内存差距盖住了，别据此断定缓存效应不存在。",
+        "把 O(1) 读成「访问不要钱」，于是在内层循环里做随机访问（哈希查找、树节点跳转），n 不大也突然慢一个数量级。",
+        "只在 16MB 以下的数据上比较遍历次序：数据装得进 L3，两种次序几乎一样快，结论不成立。"
+      ]
+    },
+    {
+      "title": "Python 的 list 是指针数组：定位 O(1)，读取不是",
+      "body": "`lst[k]` 确实是 O(1)，但 list 里连续存放的是**指针**，不是元素本身。所以一次下标访问是两次内存往返：先读第 k 个指针（8 字节），再顺着它去读那个对象。\n\n用 `tracemalloc` 量 20 万个元素：`list(range(200000))` 共 7991832 字节，**40.0 字节/元素**（8 字节指针 + 32 字节 int 对象；`id(lst[1])-id(lst[0]) = 32` 是对象间距，不是元素间距）；`array('i')` 只要 845692 字节，**4.2 字节/元素**。换成 64 字节行：前者要触碰 124872 行，后者 13214 行，**差 9.4 倍**。\n\n「list 就是数组」这句话的偏差在这里：它拿到了数组的**寻址方式**，没拿到数组的**存储形态**。要紧凑就得自己用 `array` / `bytes` / `memoryview` 把元素摊平；代价是每次取元素都要把字节解释成对象——读得便宜了，取得贵了。",
+      "code": "import sys, tracemalloc\nfrom array import array\n\nN = 200_000\n\ndef footprint(build):\n    tracemalloc.start()\n    obj = build()\n    cur, _ = tracemalloc.get_traced_memory()\n    tracemalloc.stop()\n    return cur, obj\n\ncases = [\n    (\"list(range(N))\", lambda: list(range(N))),\n    (\"array('i', range(N))\", lambda: array('i', range(N))),\n    (\"[0] * N\", lambda: [0] * N),\n]\nfor name, build in cases:\n    b, obj = footprint(build)\n    print(f\"{name:<22}{b:>10} B  {b / N:>5.1f} B/elem  64B-lines={b / 64:>8.0f}\")\n\nlst = list(range(N))\narr = array('i', range(N))\n# 32 是 int 对象的间距，不是「元素间距」；指针数组本身并不被它反映\nprint(\"id(lst[1]) - id(lst[0]) =\", id(lst[1]) - id(lst[0]))\nprint(\"arr.itemsize =\", arr.itemsize)\n",
+      "codeLang": "python",
+      "tips": [
+        "要看真实占用就用 `tracemalloc`：`sys.getsizeof(lst)` 只报指针数组那 160 万字节，漏掉 560 万字节的 int 对象。",
+        "要紧凑用 `array` / `bytes` / `memoryview`；要频繁按下标读改写小整数，`list` 反而更快。",
+        "`[0] * n` 的 8 字节/元素是裸指针数组的开销，n 个格子仍然共享同一个 0 对象。"
+      ],
+      "pitfalls": [
+        "把 `sys.getsizeof(lst)` 当 list 的总内存：20 万元素时它报 1600056 字节，实际是 7991832 字节。",
+        "按「n 个元素 × 8 字节」做容量估算：`list(range(n))` 是 40 字节/元素级，估出来能差 5 倍。",
+        "把 `array` 当万能替代：它只装定长数值类型，塞字符串或大整数直接报错。"
+      ]
+    },
+    {
+      "title": "链表为什么做不到：第 k 个必须从头走 k 步",
+      "body": "链表节点的地址只能通过前驱的 `next` 拿到，没有可乘的步长——它根本不等距，`malloc` 给出什么位置就是什么位置。所以「取第 k 个」只能走 k 步。\n\n并排计数（n=1000）：k=0 → 0 步，k=10 → 10 步，k=500 → 500 步，k=999 → **999 步**；右边一列，数组的账**恒为 2**。把 1000 个下标全取一遍共 499500 步，平均 499.5 步/次，正好 `(n-1)/2`——**平均 O(n)**。\n\n绕开它只有两条路：\n\n- 把 k 换成一个**已经握在手里的指针**（迭代器 / 游标），顺序扫描立刻回到每步 O(1)——这正是迭代器存在的理由；\n- 花额外空间做索引（跳表、块状索引），把 O(k) 压到 O(log n)。\n\n两条路都要付费，这份红利是数组用「不能中间插入」换来的。",
+      "code": "class Node:\n    __slots__ = ('value', 'next')\n\n    def __init__(self, value, nxt=None):\n        self.value = value\n        self.next = nxt\n\ndef build(n):\n    head = None\n    for i in range(n - 1, -1, -1):\n        head = Node(i, head)\n    return head\n\ndef hops(head, k):\n    node, h = head, 0\n    while h < k:\n        node = node.next\n        h += 1\n    return h, node.value\n\nN = 1000\nhead = build(N)\nprint(f\"{'k':>6}{'linked_hops':>13}{'array_ops':>11}\")\nfor k in (0, 1, 10, 100, 500, N - 1):\n    h, v = hops(head, k)\n    assert h == k and v == k     # 第 k 个节点正好走 k 步\n    print(f\"{k:>6}{h:>13}{2:>11}\")\n\ntotal = sum(hops(head, k)[0] for k in range(N))\nprint(f\"全部 {N} 个下标共跳 {total} 步，平均 {total / N:.1f} 步/次\")\nassert total == N * (N - 1) // 2\n",
+      "codeLang": "python",
+      "tips": [
+        "比较「按下标取」时把两边步数都数出来：数组是一条 2 的水平线，链表是一条 45 度斜线。",
+        "链表不是不能按下标取，而是一取就等于宣布这是 O(n) 操作；要随机访问就换结构。",
+        "手里已经握着节点指针（迭代器、游标）时，链表的顺序访问确实是每步 O(1)——把 k 换成指针是唯一免费的加速。"
+      ],
+      "pitfalls": [
+        "在链表上写 `for i in range(n): get(i)`：整体退化成 O(n^2)，n=1000 时实测 499500 步。",
+        "以为「链表插入删除 O(1)」就等于「链表更快」：O(1) 的前提是你已经站在那个位置上，找位置本身还是 O(n)。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误",
+      "body": "**错误一：把「下标 O(1)」推广成「list 的操作都是 O(1)」。** 形态：`if x in lst`、`lst.index(x)` 写在循环里当去重。实跑 n=100000：`lst[99999]` 的账是 2 次算术，按值找到第 99999 位要 **100000 次比较**——k 一变账就线性涨。为什么容易犯：两种写法都叫「从 list 里拿东西」，`in` 和 `[]` 一样短。\n\n**错误二：用 `id()` 差分推「元素间距」。** 形态：想验证「数组连续」，打印 `id(lst[1]) - id(lst[0])` 得到 **32**，于是断言元素隔 32 字节。32 是 **int 对象**的间距；指针本身在另一块内存里，间距 8，而 `array('i')` 的 `itemsize` 是 4。为什么容易犯：list 的下标语义太像 C 数组，`id()` 又是唯一能打印出来的「地址」。\n\n**错误三：以为「紧凑存储一定更快」。** 形态：把 list 换成 `array('i')` 就宣布优化完成。实测 200 万个整数求和：逐元素循环 42.6~49.5 ms（list）对 57.6~64.7 ms（array），慢约 1.2~1.5 倍；内置 `sum` 更明显，**7.2~8.3 ms 对 17.4~20.8 ms，慢约 2.1~2.9 倍**（4 次独立实跑、每次 5 遍取最小，抖动 4%~53%，只看倍数方向）。为什么容易犯：省下的在内存和缓存行那一栏，付出的在「每次取元素都要新建一个 int 对象」那一栏——两笔账不在同一个账户。",
+      "code": "import time\nfrom array import array\n\ndef scan_for(lst, k):\n    c = 0\n    for i, x in enumerate(lst):\n        c += 1\n        if i == k:\n            return c, x\n    return c, None\n\nN = 100_000\nlst = list(range(N))\nfor k in (0, 1000, 50_000, N - 1):\n    c, v = scan_for(lst, k)\n    assert c == k + 1            # 按值找到第 k 位要 k+1 次比较\n    print(f\"k={k:>6}  lst[k] 算术 2 次   lst.index 式扫描 {c:>6} 次比较\")\n\nprint(\"id(lst[1]) - id(lst[0]) =\", id(lst[1]) - id(lst[0]))\n\nn = 2_000_000\nbig_list = list(range(n))\nbig_arr = array('i', range(n))\n\ndef loop_sum(seq):\n    s = 0\n    for x in seq:\n        s += x\n    return s\n\ndef best(fn, reps=5):\n    ts = []\n    for _ in range(reps):\n        t0 = time.perf_counter()\n        fn()\n        ts.append(time.perf_counter() - t0)\n    return min(ts), max(ts)\n\n# 本机多次实跑：循环 42.6~49.5 / 57.6~64.7 ms；内置 sum 7.2~8.3 / 17.4~20.8 ms（1.2~1.5 倍 / 2.1~2.9 倍）\n# 抖动 4%~53%，倍数方向稳定、具体数值随机器与负载变动\nfor label, fn in ((\"循环 list\", lambda: loop_sum(big_list)),\n                  (\"循环 array\", lambda: loop_sum(big_arr)),\n                  (\"内置 sum list\", lambda: sum(big_list)),\n                  (\"内置 sum array\", lambda: sum(big_arr))):\n    b, w = best(fn)\n    print(f\"{label:<16}{b * 1000:>6.1f} ms  抖动 {(w - b) / b * 100:>4.1f}%\")\n",
+      "codeLang": "python",
+      "tips": [
+        "`in`、`index`、`count`、`remove` 都是按值扫描，代价取决于位置；只有按下标取值才是 O(1)。",
+        "验证内存布局要拿字节偏移验（`itemsize`、`tobytes()` 切片），不要拿 `id()`：它给的是对象地址。",
+        "换数据结构前把两笔账分开记：内存与缓存行一笔，每次访问的 CPU 一笔，混在一起就会得出「紧凑=快」。"
+      ],
+      "pitfalls": [
+        "在循环里用 `if x in big_list` 去重，n 上万就开始卡，却归咎于「Python 慢」。",
+        "用 `id(a) - id(b)` 推出「元素隔 32 字节」，再拿这个数去做容量规划。",
+        "把「紧凑」当「快」的同义词：换完 `array` 发现更慢，又换回 list，却不知道为什么。"
+      ]
+    }
+  ]
+}

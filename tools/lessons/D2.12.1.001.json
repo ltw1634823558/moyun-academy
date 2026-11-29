@@ -1,0 +1,85 @@
+{
+  "kp_id": "D2.12.1.001",
+  "sections": [
+    {
+      "title": "「数组按下标访问是 O(1)」：这句话只承诺两步算术，没承诺时间",
+      "body": "先把断言拆成两个可以数的量：**定位要几步**、**读取碰几块内存**。C 里是 `p = base + i * sizeof(T)`——1 次乘、1 次加；Python 的 `array('i')` 也是 `基址 + i*4`。用 `ctypes` 读真实地址对照：n=10 与 n=10^6 上，k=0/1/5/9 与 k=0/1/500000/999999 的偏移都严格等于 `k*4`，账恒为 **2 次算术 + 1 次读取**。\n\n式子里**没有 n**：n 从 10 涨到 100 万倍，访问第 0 个和最后一个，步数一动不动。这就是 O(1) 的实物形态——不是「更快」，而是「常数不随规模变」。\n\n它没承诺**耗时**：同一段代码反复实跑，单次访问落在 46~63 ns，也出现过 74、100 ns 的轮次，与 n 不单调。拿「计时没明显变慢」论证 O(1) 的，都在赌环境不变；步数确定，计时不确定。",
+      "code": "import ctypes, timeit\nfrom array import array\n\nITEM = 4                                  # array('i') 一格 4 字节\n\ndef build(n):\n    return array('i', range(1000, 1000 + n))\n\ndef probe(n, ks):\n    a = build(n)\n    base = ctypes.addressof((ctypes.c_int * n).from_buffer(a))\n    for k in ks:\n        off = k * ITEM                    # 1 次乘法\n        addr = base + off                 # 1 次加法\n        assert ctypes.c_int.from_address(addr).value == a[k]\n        ns = min(timeit.repeat(lambda: a[k], number=20000, repeat=5)) / 20000 * 1e9\n        print(f\"n={n:>8} k={k:>8} offset={off:>9} arith=2 load=1  {ns:>6.1f} ns\")\n\nprint(\"addr = base + k * 4 ; same two steps at n=10 and n=10^6\")\nprobe(10, (0, 1, 5, 9))\nprobe(1_000_000, (0, 1, 500_000, 999_999))\n",
+      "codeLang": "python",
+      "tips": [
+        "把 O(1) 翻译成「步数表达式里没有 n」，比翻译成「很快」有用得多：前者可数，后者只能测。",
+        "验证地址算术要用 `ctypes` 读真实地址，别用 `id()`：`id()` 给的是对象地址，不是数组内部的偏移量。",
+        "计时只能说明「这一轮跑得快」，不能说明「常数与 n 无关」；两件事混用就会得出相反结论。"
+      ],
+      "pitfalls": [
+        "把 `a[k]` 的 O(1) 读成「耗时与 n 无关」：数组一大出缓存，同样的两步算术会慢 1.3~1.8 倍，账没变、时间变了。",
+        "只在 n=10 的样板上验证完就下结论：小数组全在 L1 里，任何写法都快，结构差别根本显不出来。",
+        "把「每次访问 2 步」当成「循环 n 次也是 2 步」：整段扫描的账是 n×2，量级由循环次数决定，不由单次访问决定。"
+      ]
+    },
+    {
+      "title": "三个前提：等大、连续、不搬家——四种「下标访问」的实测账",
+      "body": "`base + i*size` 成立，靠三件事同时为真：元素**等大**（size 是常数）、**连续**（步长就等于 size）、**不搬家**（下标与地址的对应不变）。破一条，这次乘法就不再是偏移量。\n\n四种「都是 `x[i]`」的结构，实测：\n\n- `lst[i]`：算术 2 步，但读 8 字节指针 + 32 字节 int 对象，**2 次往返**——list 存指针。\n- `arr[i]`：算术 2 步、读 4 字节、**1 次往返**；实测 45~51 ns，反而比 `lst[i]` 的 30~36 ns 慢——紧凑省的是内存，不省每次取值。\n- `dq[i]`：deque 是块链，每块 64 格（`getsizeof` 在 len=64/128/192 各跳 528 字节），取中点要**跳 1562 个块**，7000~8700 ns，是取两端（37~43 ns）的**约 200 倍**——这就是 O(n)。\n- `lst[i:j]`：下标算术只有 2 步，但要**拷贝 k 个指针**，k=10 万就是 800000 字节。\n\n四种写法四种代价，O(1) 只对前两种成立。",
+      "code": "import sys, timeit\nfrom array import array\nfrom collections import deque\n\nN = 200_000\nlst = list(range(N))\narr = array('i', range(N))\ndq = deque(range(N))\n\n# deque 一块装几格：len 长到块边界时 sizeof 跳一次\njumps, prev = [], None\nfor L in range(0, 260):\n    s = sys.getsizeof(deque(range(L)))\n    if prev is not None and s != prev:\n        jumps.append(L)\n    prev = s\nBLOCK = jumps[0]\nprint(f\"deque sizeof jumps at len={jumps[:4]} (+528 B each) -> {BLOCK} slots/block\")\n\ndef ns(fn, num=20000):\n    return min(timeit.repeat(fn, number=num, repeat=5)) / num * 1e9\n\nmid = N // 2\nprint(f\"lst[i]   arith=2  read=2 (8B ptr + 32B int)   {ns(lambda: lst[mid]):>8.1f} ns\")\nprint(f\"arr[i]   arith=2  read=1 (4B)                 {ns(lambda: arr[mid]):>8.1f} ns\")\nprint(f\"dq[0]    arith=2  hops=0      read=1          {ns(lambda: dq[0]):>8.1f} ns\")\nprint(f\"dq[mid]  arith=2  hops={mid // BLOCK:<6} read={mid // BLOCK + 1:<6}  {ns(lambda: dq[mid]):>8.1f} ns\")\n\nk = 100_000\ns = lst[:k]\nprint(f\"lst[:{k}] copies {k} pointers = {8 * k} B  getsizeof={sys.getsizeof(s)}\")\n",
+      "codeLang": "python",
+      "tips": [
+        "判断一个下标是不是 O(1)，问「要乘的 size 是不是常数」，而不是问「它长得像不像数组」。",
+        "deque 的块大小可以自己量：`sys.getsizeof(deque(range(L)))` 在 L=64/128/192 处各跳一次，跳一次 528 字节。",
+        "切片也写方括号，但代价是 k 不是 1；在循环里切窗口，等于把 O(k) 乘进循环次数。"
+      ],
+      "pitfalls": [
+        "以为 `deque` 支持 `d[i]` 就等于随机访问 O(1)：它只是从更近的一端开始走，最坏仍是 O(n/64)。",
+        "把 `array('i')` 的 4 字节/格记成 list 的 8 字节/格：list 每格是 8 字节指针，指向的对象还有 32 字节。",
+        "在循环里写 `total += sum(lst[i:i+w])` 做滑动窗口：n=2 万、w=200 时要拷 396 万个指针（31.7 MB）。"
+      ]
+    },
+    {
+      "title": "定位 O(1) 不等于完成 O(1)：同一个下标，耗时差 4.6~5.3 倍",
+      "body": "O(1) 只说「定位要几步」，没说「搬进寄存器要多久」。真实成本是**一次内存往返**，内存按缓存行整块搬：命中 L1 几纳秒，未命中走 DRAM，差两个数量级。同一个 `slab[r*M + c]`，r 在外层还是 c 在外层，算术都是 2 步，代价却不同。\n\n按 64 字节行、512 行容量做精确 LRU，把 1024×1024 的访问序列喂进去：行优先 **0.0156 次未命中/访问**（一行 64 格只搬一次），列优先 **1.0000 次/访问**（步长 1024 字节、跨 16 行，读一格换一行），计数比 **64**。\n\n实数在 8192×8192 的 64 MiB 面板上：行 210~334 ms、列 1091~1435 ms，**4.6~5.3 倍**（5 次取最小，抖动 4%~44%）。行宽 8192 改成 8256（避开 2 的幂）后列降到 580~673 ms、倍数 **2.7~2.8**——砍掉的那半是**冲突未命中**：同列元素全落到同一批缓存组，只因行宽恰是 2 的幂。",
+      "code": "import time\nfrom collections import OrderedDict\n\nLINE, PER, CAP = 64, 64, 512      # 64 字节一行；1 格 1 字节；缓存 512 行\n\ndef misses(indices):\n    lru, m = OrderedDict(), 0\n    for i in indices:\n        line = i // PER\n        if line in lru:\n            lru.move_to_end(line)\n        else:\n            m += 1\n            if len(lru) == CAP:\n                lru.popitem(last=False)\n            lru[line] = 1\n    return m\n\nN = 1024\ntotal = N * N\nmr = misses(range(total))\nmc = misses([r * N + c for c in range(N) for r in range(N)])\nprint(f\"LRU model {N}x{N}, {total} accesses:\")\nprint(f\"  row-major misses {mr:>8}  ({mr / total:.4f}/access)\")\nprint(f\"  col-major misses {mc:>8}  ({mc / total:.4f}/access)  count ratio {mc / mr:.0f}\")\n\nM = 8192\nPAT = bytes(range(1, 65))\n\ndef scan(slab, width, mode):\n    tot = 0\n    if mode == \"row\":\n        for r in range(M):\n            b = r * width\n            tot += sum(slab[b:b + M])\n    else:\n        for c in range(M):\n            tot += sum(slab[c:M * width:width])\n    return tot\n\ndef best(fn, reps=5):\n    ts = [0.0] * reps\n    for i in range(reps):\n        t0 = time.perf_counter()\n        fn()\n        ts[i] = time.perf_counter() - t0\n    ts.sort()\n    return ts[0], ts[-1]\n\nfor pad in (0, 64):\n    width = M + pad\n    slab = bytearray(PAT * ((M * width) // 64))\n    assert scan(slab, width, \"row\") == scan(slab, width, \"col\")   # 预热一遍\n    r1, r2 = best(lambda: scan(slab, width, \"row\"))\n    c1, c2 = best(lambda: scan(slab, width, \"col\"))\n    print(f\"{M}x{M} stride={width}: row {r1 * 1000:.0f}~{r2 * 1000:.0f} ms  col {c1 * 1000:.0f}~{c2 * 1000:.0f} ms\"\n          f\"  col/row {c1 / r1:.1f}x  jitter {(r2 - r1) / r1 * 100:.0f}%/{(c2 - c1) / c1 * 100:.0f}%\")\n    del slab\n",
+      "codeLang": "python",
+      "tips": [
+        "缓存行整块搬运：一次未命中搬 64 字节，行内其余元素白送——这是顺序访问便宜的全部来源。",
+        "二维数据按行存放时，内层循环必须沿最后一维走：`for r: for c: a[r][c]`，反过来就是逐列跨行。",
+        "行宽是 2 的幂时，同列元素全落到同一批缓存组；padding 到 8256 就把 4.6~5.3 倍压到 2.7~2.8 倍。"
+      ],
+      "pitfalls": [
+        "在 1 MiB 数据上比较两种遍历次序：全装得进 L2，两者几乎一样快，于是断定「缓存效应不存在」。",
+        "用 Python 逐元素下标循环去测同一件事：解释器开销盖住内存差距，只看得见 1.2 倍级。",
+        "把 O(1) 当「访问不要钱」，于是在内层循环里放心做哈希查找、指针跳转，n 不大也慢一个量级。"
+      ]
+    },
+    {
+      "title": "正确版本：一张对照表，和三种语言里「数组」的不同含义",
+      "body": "把前面的结论压成一张对照：\n\n| 结构 | 存什么 | `a[i]` | 按值 | 切片/插入 |\n|---|---|---|---|---|\n| C `int a[n]` / Java `int[]` | n×4B 元素 | O(1) 1 次往返 | O(n) | O(n) |\n| Python `array('i')` | n×4B 元素 | O(1) 1 次往返 | O(n) | O(n) |\n| Python `list` | n×8B 指针+对象 | O(1) 定位 2 次往返 | O(n) | 切片 O(k)，头插 O(n) |\n| Python `deque` | 块链 64 格/块 | O(min(i,n-i)/64) | O(n) | 两端 O(1) |\n\n第一列只决定**地址能不能由下标算出来**，右边三列不受它保护。10 万元素实测：`arr[99999]` 2 步算术；`index` 找第 99999 位 99999 次比较；切 1 万元素拷 80000 字节；头插搬 800000 字节。\n\n跨语言差别在**语义**：C 数组与 Java `int[]` 是一块连续内存，Python `list` 是指针数组 + 堆对象——同一个方括号后面是 1 次或 2 次往返。最常被踩的一句：**以为 `list` 的一切操作都是 O(1)**，而 `in`、`index`、切片、`insert(0)`、`pop(0)` 都是 O(n) 或 O(k)。",
+      "code": "import ctypes, sys, timeit\nfrom array import array\n\nN = 100_000\narr = array('i', range(N))\n\nbase = ctypes.addressof((ctypes.c_int * N).from_buffer(arr))\nassert ctypes.c_int.from_address(base + (N - 1) * 4).value == arr[N - 1]\nprint(f\"arr[{N - 1}]  arith=2  load=1  (4 B)\")\n\ncnt = [0]\n\nclass Box:\n    __slots__ = ('v',)\n    def __init__(self, v):\n        self.v = v\n    def __eq__(self, o):\n        cnt[0] += 1\n        return self.v == (o.v if isinstance(o, Box) else o)\n\nseq = [Box(i) for i in range(N)]\nfor pos in (0, 1, N // 2, N - 1):\n    c0 = cnt[0]\n    assert seq.index(seq[pos]) == pos\n    print(f\"index(pos={pos:>6})  comparisons={cnt[0] - c0:>6}\")\n\nk = 10_000\npart = seq[:k]\nprint(f\"slice k={k}: copies {k} ptrs = {8 * k} B  getsizeof={sys.getsizeof(part)}  (8k+56={8 * k + 56})\")\n\nfor n in (100_000, 200_000):\n    l = list(range(n))\n    us = min(timeit.repeat(lambda: l.insert(0, -1), number=2000, repeat=3)) / 2000 * 1e6\n    print(f\"insert(0) n={n:>7}: moves 8*n={8 * n:>7} B   {us:>6.2f} us/call\")\n",
+      "codeLang": "python",
+      "tips": [
+        "报复杂度时把操作名一起报：说「随机访问 O(1)、按值查找 O(n)」，比只说「数组是 O(1)」少一半误解。",
+        "拿不准就把代价写成 n 或 k 的表达式，再看它落在循环里会被乘几次——这才是真实的账单。",
+        "跨语言对照看「存的是什么」而不是「接口叫什么」：C 数组、Java `int[]` 存元素，Python `list` 存指针。"
+      ],
+      "pitfalls": [
+        "把 C/Java 的数组直觉套到 Python `list` 上：容量按 4 字节/格估算，实际是 40 字节/格级。",
+        "以为 `ArrayList` / `list` 的 `append` 是严格 O(1)：它是摊还 O(1)，扩容那一次要整段拷贝。",
+        "只记住「数组随机访问 O(1)」这一行，于是把 `in`、`index`、切片也当成同一档代价。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误：从「下标 O(1)」推出来的三笔错账",
+      "body": "**错误一：把「下标 O(1)」推广成「list 的操作都 O(1)」。** 形态：去重写成 `if x not in seen: seen.append(x)`。实测 n=500/2000，比较 124750 / 1999000 次，正好 **n(n-1)/2**；换 `set` 后比较 **0** 次。为什么容易犯：`in` 与 `[]` 都是方括号系写法，像同一个操作。\n\n**错误二：拿 list 当队列，循环 `pop(0)`。** 形态：`for _ in range(n): lst.pop(0)`。实测 n=1 万/2 万/4 万，搬动 **0.37 / 1.49 / 5.96 GiB**（= 4n(n-1) 字节，确定值），耗时从几十 ms 涨到 1 s 级（多轮 52~1339 ms，抖得厉害，看字节数）。为什么容易犯：「数组插入删除 O(1)」的印象来自链表，数组恰恰要为「连续」付出整段搬移。\n\n**错误三：用耗时给复杂度下判断。** 形态：在 n=10 与 n=10^6 上各测 `a[n-1]`，得 45~57 ns 和 59~100 ns，差 1.3~1.8 倍，于是说「不是 O(1)」；或在小数组上测出「很快」就交差。为什么容易犯：O 记号描述的是**步数随 n 的增长趋势**，计时差可能来自缓存、缺页、负载，而这两次步数都是 2。",
+      "code": "import time, timeit\nfrom array import array\n\ndef build(n):\n    cnt = [0]\n    class C:\n        __slots__ = ('v',)\n        def __init__(self, v):\n            self.v = v\n        def __eq__(self, o):\n            cnt[0] += 1\n            return self.v == (o.v if isinstance(o, C) else o)\n        def __hash__(self):\n            return hash(self.v)\n    return [C(i) for i in range(n)], cnt\n\nprint(\"err1: dedup by list + 'in'\")\nfor n in (500, 1000, 2000):\n    seq, cnt = build(n)\n    seen = []\n    for x in seq:\n        if x not in seen:\n            seen.append(x)\n    assert cnt[0] == n * (n - 1) // 2\n    print(f\"  n={n:>5} list  comparisons={cnt[0]:>8}  (= n(n-1)/2)\")\nfor n in (500, 1000, 2000):\n    seq, cnt = build(n)\n    seen = set()\n    for x in seq:\n        if x not in seen:\n            seen.add(x)\n    print(f\"  n={n:>5} set   comparisons={cnt[0]:>8}\")\n\nprint(\"err2: pop(0) in a loop\")\nfor n in (10_000, 20_000, 40_000):\n    lst = list(range(n))\n    t0 = time.perf_counter()\n    for _ in range(n):\n        lst.pop(0)\n    dt = time.perf_counter() - t0\n    print(f\"  n={n:>6} {dt * 1000:>8.1f} ms  moved {4 * n * (n - 1) / 2 ** 30:>5.2f} GiB\"\n          f\"  (= 4n(n-1) = {4 * n * (n - 1):>13} B)\")\n\nprint(\"err3: judging O(1) by clock\")\nfor n in (10, 1_000_000):\n    a = array('i', range(n))\n    t = min(timeit.repeat(lambda: a[n - 1], number=200000, repeat=5)) / 200000\n    print(f\"  n={n:>8} a[n-1] {t * 1e9:>6.1f} ns  (arith is always 2)\")\n",
+      "codeLang": "python",
+      "tips": [
+        "看到 `in` / `index` / `remove` / `pop(0)` / 切片，先把代价写成 n 或 k，再决定能不能放进循环。",
+        "去重、判重、计数先想 `set` / `dict`：把 n 次比较换成一次哈希加摊还 O(1)。",
+        "计时只用来给两笔账排序（谁更贵），不用来判定复杂度等级；等级看步数表达式。"
+      ],
+      "pitfalls": [
+        "在循环里 `if x in big_list` 去重，n 上万后卡顿，却归咎于「Python 慢」。",
+        "用 `lst.pop(0)` 实现队列：n=4 万时光搬指针就 6 GiB，换 `deque.popleft()` 才是 O(1)。",
+        "拿一次计时快慢当复杂度证据：同一段代码冷热缓存能差 2 倍，结论会跟着机器翻转。"
+      ]
+    }
+  ]
+}

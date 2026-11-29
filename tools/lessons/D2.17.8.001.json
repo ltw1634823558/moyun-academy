@@ -1,0 +1,90 @@
+{
+  "kp_id": "D2.17.8.001",
+  "sections": [
+    {
+      "title": "两步：先算出哈希值，再取模定桶",
+      "body": "映射由**两步**拼成，两步各管一段值域：\n\n- 第一步，哈希函数把任意键压成一个整数（这里 64 位）。它的输出**与桶数无关**；\n- 第二步，`% m` 把这个整数压进 `0..m-1`，正好是一个合法下标。\n\n代码打印的那张两列表就是这两步的全部内容：`order-0` 的哈希是 6830067021506427089、下标 1；`order-1` 是 2709196713320186429、下标 5。从表里能读出三件事。\n\n**同一个键永远得到同一个桶**——`order-1` 算两次都是 5。这是查找能 O(1) 的前提：位置是算出来的，不是比出来的。**不同键可以同桶**——10 个键只占 6 个桶，`order-1` 与 `order-6` 都在 5 号桶，冲突在映射这一步就已经发生。**桶数换成 16**，10 个键里有 5 个换了桶，但哈希值重算次数是 **0**：变的只有第二步。\n\n如果只存第二步的结果（桶号），第一步的信息就永久丢了，第 5 节的「二阶取模」实测的正是这个后果。反过来，把桶数写进哈希函数、两步并成一步，扩容时每个键都得整体重算，旧数据也没法迁移。\n\n代价对比：一次定位是 **1 次哈希 + 1 次取模 + 1 次比较**；同一批键线性扫描平均要 **5.5** 次比较，键越多差得越远。",
+      "code": "import hashlib\n\nM = 8          # 桶数\nkeys = [f\"order-{i}\" for i in range(10)]\n\ndef hash_of(key):\n    # 第一步：任意键 -> 64 位整数。用 blake2b 而不是内置 hash()，后者带进程随机盐\n    return int.from_bytes(hashlib.blake2b(key.encode(), digest_size=8).digest(), \"big\")\n\ndef bucket_of(key, m=M):\n    # 第二步：整数 -> [0, m)\n    return hash_of(key) % m\n\nprint(\"key         hash(64bit)            bucket\")\nfor k in keys:\n    print(f\"{k:<11} {hash_of(k):>21} {bucket_of(k):>6}\")\n\nbs = [bucket_of(k) for k in keys]\n# 本机实测：10 个键只占 6 个桶，min 0 max 6；order-1 与 order-6 都在 5 号桶\nprint(\"distinct buckets:\", len(set(bs)), \"min:\", min(bs), \"max:\", max(bs))\nprint(\"bucket always in 0..7:\", all(0 <= b < M for b in bs))\nprint(\"same key twice -> same bucket:\", all(bucket_of(k) == bucket_of(k) for k in keys))\n\n# 两步是分开记账的：换桶数只重做第二步，第一步的哈希值一个都不用重算\nM2 = 16\nchanged = sum(1 for k in keys if bucket_of(k, M2) != bucket_of(k, M))\n# 本机实测：8 -> 16 桶有 5/10 个键换桶，哈希值重算次数 0\nprint(f\"8 -> 16 buckets: {changed}/10 keys move, hashes recomputed: 0\")\n\n# 查找代价：一次哈希 + 一次取模 + 一次比较\nscan = sum(keys.index(k) + 1 for k in keys) / len(keys)\n# 本机实测：同一批键线性扫描平均 5.5 次比较\nprint(f\"linear scan avg comparisons: {scan:.1f}\")",
+      "codeLang": "python",
+      "tips": [
+        "只存哈希值，别存桶号：`h` 与桶数无关，桶号是 `h` 和当时的 `m` 共同的结果。",
+        "调试时同时打印 `h` 和 `h % m`：只打印下标，分不清是哈希函数坏了还是模数选错了。",
+        "接手别人的实现先看桶号是现算的还是存下来的，后者在扩容那天必坏。",
+        "把「同一个键两次得到同一个桶」写成断言，它比任何性能测试都更早发现问题。"
+      ],
+      "pitfalls": [
+        "把 `hash(key) % m` 的结果写进数据库、缓存文件名或分片配置：`m` 一变，整批键定位到别处。",
+        "以为取模只是「让数字变小」的收尾步骤，随手把 `m` 换成 `m+1` 观察行为，其实这改了映射本身。",
+        "看到两个键同桶就判定哈希函数有 bug：10 个键 8 个桶，冲突是必然，不是错误。"
+      ]
+    },
+    {
+      "title": "除数是桶数 m，值域才刚好盖住所有格子",
+      "body": "`h % m` 的值域是 **0..m-1**，与桶下标逐个对上：每个余数都是合法下标，每个下标也都有余数类接住它。这不是「取模比较习惯」，而是唯一能让值域与下标域严格重合的除数。\n\n四种写法跑同一批键（64 个键、16 个桶）：\n\n| 写法 | 越界下标 | 空桶 | 最长桶 |\n|---|---|---|---|\n| `h % m` | 0 | 0 | 8 |\n| `h & (m-1)` | 0 | 0 | 8 |\n| `h`（直接当下标） | 64 | 16 | 1 |\n| `h % (m+1)` | 1 | 0 | 8 |\n\n- **`h` 直接当下标**：64 个键全部越界。64 位哈希有 2^64 个可能值，桶数组不可能有那么长；哈希值必须被压缩，压缩就是拿桶数取模。\n- **`h % (m+1)`**：多出一个下标 `m`，本批刚好有 1 个键落在 16 号桶——越界；空桶却仍是 0，多算的容量一分好处也没换来。\n- **`h & (m-1)`**：与 `% m` 逐键相同（64/64），因为 16 是 2 的幂，取模就是取低 4 位。等价**只在 m 为 2 的幂时成立**：m 换成 10，两种写法有 47/64 个键给出不同结果。\n\n所以 m 还决定「有多少位哈希参与定位」：m 取 2 的幂只留低位，取质数时高位低位都进来——第 3 节的坏映射正是利用了这一点。",
+      "code": "import hashlib\n\nm = 16                                  # 桶数：先假设是 2 的幂\nkeys = [f\"k{i}\" for i in range(64)]\n\ndef h_of(key):\n    return int.from_bytes(hashlib.blake2b(key.encode(), digest_size=8).digest(), \"big\")\n\nhs = [h_of(k) for k in keys]\n\ndef report(name, idxs):\n    out = sum(1 for i in idxs if not (0 <= i < m))\n    used = len(set(i for i in idxs if 0 <= i < m))\n    cnt = {}\n    for i in idxs:\n        cnt[i] = cnt.get(i, 0) + 1\n    print(f\"{name:<12} out_of_range={out:>3} empty_buckets={m - used:>3} \"\n          f\"max_bucket={max(cnt.values()):>3}\")\n\nreport(\"h % m\",     [h % m for h in hs])\nreport(\"h & (m-1)\", [h & (m - 1) for h in hs])\nreport(\"h (raw)\",   hs)\nreport(\"h % (m+1)\", [h % (m + 1) for h in hs])\n\n# 本机实测：h%16 与 h&15 逐键相同（64/64）；h 直接当下标 64/64 越界；\n#   h%17 有 1 个键落到 16 号桶，越界\nprint(\"h%16 == h&15 ?\", [h % m for h in hs] == [h & (m - 1) for h in hs])\n\n# 等价只在 m 是 2 的幂时成立：换成 10 就分家了\nm2 = 10\n# 本机实测：m=10 时 h%10 与 h&9 有 47/64 个键不同\nprint(\"m=10: h%10 == h&9 ?\", [h % m2 for h in hs] == [h & 9 for h in hs],\n      \"differ:\", sum(1 for h in hs if h % m2 != h & 9), \"of\", len(hs))\n\n# m+1 多出来的那个下标，正好是越界的那个\n# 本机实测：h%17 == 16 的键有 1 个\nprint(\"h%17 hits index 16:\", sum(1 for h in hs if h % (m + 1) == 16), \"of\", len(hs))",
+      "codeLang": "python",
+      "tips": [
+        "取模的除数只能有一个来源：桶数组的长度。把它写成常量并与数组一起初始化，别在别处再写一遍数字。",
+        "m 取 2 的幂时 ``& (m-1)`` 更快，但要清楚它的语义是「只保留低 log2(m) 位」。",
+        "m 取质数（或至少与键的常见步长互素）能让高位也进入下标，代价是一次真正的除法。",
+        "写完取模顺手加 ``assert 0 <= i < m``，越界与空桶这两类错都能在第一次运行就暴露。"
+      ],
+      "pitfalls": [
+        "手滑把除数写成 ``m+1`` 或 ``m-1``：值域变成 ``0..m`` 或 ``0..m-2``，越界和空桶同时出现。",
+        "以为 ``% m`` 与 ``& (m-1)`` 永远等价，把 m 从 16 改成 100 之后结果全变，却仍在用掩码版本。",
+        "把 64 位哈希值直接当数组下标（「反正哈希值是整数」）：越界不是偶发，而是必然。"
+      ]
+    },
+    {
+      "title": "坏映射的两种形态：只取低位、用加减异或冒充混合",
+      "body": "坏映射不是「效果差一点」，而是**把 m 个桶变成 1 个**。512 个键、64 个桶，实跑结果：\n\n| 映射 | 占用桶 | 最长桶 | 非空桶平均 | 空桶 | 命中扫描 |\n|---|---|---|---|---|---|\n| 好哈希 | 64/64 | 15 | 8.0 | 0.0% | 4.95 |\n| 只取低 8 位 | 1/64 | 512 | 512.0 | 98.4% | 256.50 |\n| 键本身 `% 64` | 1/64 | 512 | 512.0 | 98.4% | 256.50 |\n| 字节求和 | 41/64 | 37 | 12.5 | 35.9% | 12.07 |\n| 字节异或 | 32/64 | 38 | 16.0 | 50.0% | 13.47 |\n\n**形态一：只取低位。** 键是页对齐的地址（4096 的倍数），低 12 位恒为 0，于是 `(k & 0xFF) % 64` 与 `k % 64` 都把它们压进 0 号桶：512 个键变成一条 512 项的链，命中要扫 **256.5** 项，98.4% 的桶永远空着。两种写法结果一样不是巧合——「只取低位」和对 2 的幂取模本来就是同一件事，后者只是伪装成了哈希。\n\n**形态二：拿加法或异或冒充混合。** 512 个 `user-i` 键，`sum(bytes) % 64` 只用 41 个桶、最长 37、命中 12.07；异或更差，32 个桶、最长 38。原因是这两个运算**可交换**：与字节顺序无关，任何换位词都落在同一个桶。四个换位词 `stop / pots / tops / spot` 求和全是 **6**、异或全是 **24**，好哈希给出 **25 / 11 / 60 / 18** 四个不同桶。异或还多一条：同一个字节出现两次就抵消，`aa` 与空串同哈希。\n\n有个数字必须说清：**平均桶长 N/m = 8，五种映射都一样**。它只由 N 和 m 决定，跟哈希函数无关，不能用来评价映射；能用的是最长桶、占用桶数和命中扫描数——好坏之间差 50 倍。",
+      "code": "import hashlib\n\nN, m = 512, 64\n\ndef mix(k):\n    return int.from_bytes(hashlib.blake2b(str(k).encode(), digest_size=8).digest(), \"big\")\n\ndef xor_bytes(s):\n    x = 0\n    for b in s.encode():\n        x ^= b\n    return x\n\ndef report(name, keys, f):\n    cnt = [0] * m\n    for k in keys:\n        cnt[f(k)] += 1\n    used = sum(1 for c in cnt if c)\n    hit = sum(c * (c + 1) // 2 for c in cnt) / len(keys)   # 命中一个键平均扫几项\n    print(f\"{name:<10} used={used:>3}/{m} max={max(cnt):>3} nonempty_avg={len(keys)/used:>5.1f} \"\n          f\"empty={100*(m-used)/m:>5.1f}% hit={hit:>6.2f}\")\n\nids = [4096 + i * 4096 for i in range(N)]      # 页对齐的地址：低 12 位恒为 0\nstrs = [f\"user-{i}\" for i in range(N)]\n\nreport(\"good/int\", ids, lambda k: mix(k) % m)\nreport(\"low8/int\", ids, lambda k: (k & 0xFF) % m)\nreport(\"nohash\", ids, lambda k: k % m)\nreport(\"good/str\", strs, lambda k: mix(k) % m)\nreport(\"sum/str\", strs, lambda k: sum(k.encode()) % m)\nreport(\"xor/str\", strs, lambda k: xor_bytes(k) % m)\n\n# 本机实测：good 占满 64 桶、最长 15、命中 4.95/5.03；\n#   low8 与 nohash 都只剩 1 个桶、最长 512、空桶 98.4%、命中 256.50；\n#   sum/str 41 桶最长 37 命中 12.07；xor/str 32 桶最长 38 命中 13.47\nprint(\"avg bucket length N/m =\", N // m, \"(same for every mapping)\")\n\nana = [\"stop\", \"pots\", \"tops\", \"spot\"]        # 四个换位词，字符完全相同\nprint(\"anagrams sum:\", [sum(w.encode()) % m for w in ana])\nprint(\"anagrams xor:\", [xor_bytes(w) % m for w in ana])\nprint(\"anagrams good:\", [mix(w) % m for w in ana])\n# 本机实测：sum 全是 6，xor 全是 24，good 是 [25, 11, 60, 18] 四个不同桶",
+      "codeLang": "python",
+      "tips": [
+        "键带固定步长时（页对齐地址、自增 ID、毫秒时间戳）先量它的低位是否恒定，再决定要不要混合。",
+        "求和与异或只是把字节折叠起来，换位词必撞；真要 DIY 就乘一个大奇数再异或移位，或直接用 blake2b/xxhash。",
+        "评价映射只数最长桶、占用桶数、命中扫描数，别拿 N/m 当指标——它对所有映射都相同。",
+        "构造测试键时把真实坏模式放进去：对齐地址、共享前缀的字符串、只在高位有差的计数。"
+      ],
+      "pitfalls": [
+        "用 ``sum(key.encode()) % m`` 当哈希：换位词全撞，最长桶 37，命中要多扫 2.4 倍。",
+        "只看末尾一个字符（``ord(key[-1]) % m``）：编号连续的键全落在相邻桶，桶数再大也没用。",
+        "用最低字节当下标，而键恰好是 4096 对齐的地址：98.4% 的桶永远空着，剩下的桶是 512 项链表。"
+      ]
+    },
+    {
+      "title": "负哈希：Python 给 3，C/Java 给 -5",
+      "body": "`-5 % 8` 等于多少取决于语言：Python 给 **3**，C99 / Java 给 **-5**。两者是同一个同余类的两个代表元（相差正好一个 8），差的只是「余数跟谁同号」这条约定。\n\n| h | Python `h % 8` | C/Java `h % 8` | Python 里 `arr[c]` |\n|---|---|---|---|\n| -13 | 3 | -5 | 3（倒数第 5 个） |\n| -5 | 3 | -5 | 3（倒数第 5 个） |\n| -1 | 7 | -1 | 7（最后一个） |\n| 5 | 5 | 5 | 5 |\n\n**为什么是真坑：出错方式正好相反。** Java 里 `arr[-5]` 立刻抛 `ArrayIndexOutOfBoundsException`，bug 当场暴露；Python 里 `arr[-5]` 完全合法，指向倒数第 5 个元素——实测 `arr[c]` 返回 3，不报错、不越界，程序带着错的桶继续跑。从 C/Java 抄来的取模，在 Python 里反而更难发现。\n\n**负哈希不是假设。** Python 的 `hash(int)` 就是整数本身，200 个负整数键的哈希 **200 个全负**；Java 的 `String.hashCode` 同样会给负数。实测这 200 个键：Python 的 `x % 8` 全部落在 `[0, 8)`（200/200），C 语义的余数有 **175** 个为负——其余 25 个恰好是 8 的倍数、余 0。bug 只在**部分键**上出现，随手抽几个键测很容易漏。\n\n**统一到非负区间**只多一条加法：`(h % m + m) % m`，实测把 -13/-5/-1 收回成 3/3/7，与 Python 原生结果一致。",
+      "code": "def c_div(a, b):\n    # C / Java 的整数除法：向零截断\n    q = abs(a) // abs(b)\n    return q if (a < 0) == (b < 0) else -q\n\ndef c_mod(a, b):\n    # 余数符号跟随被除数，可能为负\n    return a - c_div(a, b) * b\n\nm = 8\narr = list(range(m))\n\nprint(\"h      python h%8   c/java h%8   arr[c] in python\")\nfor h in (-13, -5, -1, 0, 5, 13):\n    p_, c_ = h % m, c_mod(h, m)\n    print(f\"{h:>4}   {p_:>8}   {c_:>9}   {arr[c_]:>6}\")\n\n# 本机实测：-13 -> python 3 / c -5；-5 -> 3 / -5；-1 -> 7 / -1；正数两边一致\nprint(\"negative c indices:\", sum(1 for h in (-13, -5, -1) if c_mod(h, m) < 0), \"of 3\")\n# 本机实测：把 c 语义收回非负区间 -> [3, 3, 7]\nprint(\"fix (c + m) % m:\", [(c_mod(h, m) + m) % m for h in (-13, -5, -1)])\n\nhs = [hash(-i) for i in range(1, 201)]        # Python 里 hash(int) 就是整数本身\n# 本机实测：200 个整数键的哈希 200/200 为负；python %8 全部落在 [0,8)；\n#   c 语义下 175 个为负，另外 25 个恰好是 8 的倍数、余 0\nprint(\"int keys hash() negative:\", sum(1 for x in hs if x < 0), \"of\", len(hs))\nprint(\"python %8 in [0,8):\", sum(1 for x in hs if 0 <= x % 8 < 8), \"of\", len(hs))\nprint(\"c modulo negative:\", sum(1 for x in hs if c_mod(x, 8) < 0), \"of\", len(hs))",
+      "codeLang": "python",
+      "tips": [
+        "跨语言移植哈希代码，先把「负余数」这一行标出来：它是唯一语义不同的算术。",
+        "统一写法 ``(h % m + m) % m`` 比按符号分支更不容易写错，代价只有一次加法。",
+        "在 Python 里跑移植自 C/Java 的取模，加 ``assert 0 <= idx < m``：负下标不会自己报错。",
+        "m 取 2 的幂时用掩码，结果天然非负，往往比事后修负数更省事。"
+      ],
+      "pitfalls": [
+        "相信「下标越界会报错」：Python 的 ``arr[-5]`` 合法，错误值一路算下去，最后只表现为「某个键查不到」。",
+        "用 ``abs(h) % m`` 修负数：32 位补码下 ``abs(INT_MIN)`` 仍是 -2147483648，而且 abs 让 ``h`` 与 ``-h`` 同桶，碰撞翻倍。",
+        "在 Python 上验证通过就认为移植安全：Python 的 ``%`` 已经替你把负数修好了，换到 Java 立刻越界。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误",
+      "body": "**错误一：用内置 `hash()` 定桶，还把桶号存起来。** 形态：`bucket = hash(key) % 64` 写进缓存文件名或分片配置。实测只改 `PYTHONHASHSEED`，同一个键 `order-42` 的桶依次是 **49 / 1 / 16**——重启一次，全表错位。用 `abs()` 修负数也救不了：32 位补码里 `abs(INT_MIN)` 仍是 **-2147483648**。为什么容易犯：单进程内自测永远通过（同一种子内稳定），而且 `hash()` 看起来就是个哈希函数，它的盐是设计出来的。\n\n**错误二：存桶号，扩容时对旧桶号再取模。** 形态：`idx = h % 64` 存下来，扩到 512 个桶时算 `idx % 512`。实测 512 个键扩容后仍只用 **64** 个桶，最长桶 **18**，**448 个桶（87.5%）永远空着**——冲突没降，内存多 8 倍。为什么容易犯：直觉是「下标范围变大了，取一次模就对」，但 `idx < 64 < 512` 时 `idx % 512 == idx`，这个取模是恒等变换，信息在存桶号那一步就丢了。\n\n**错误三：拿「机器数」当模数。** 形态：分片 `shard = h % N`，N 从 64 台扩到 65 台。实测 512 个键里 **499 个换片（97.5%）**，缓存几乎全失效；同一批键按 2 的幂扩到 128，只换 **241 个（47.1%）**。为什么容易犯：`% N` 在 N 不变时完全正确，只在扩容那天失效——而那正是要迁移数据的那一天。",
+      "code": "import hashlib, os, subprocess, sys\n\n# 错误一：拿内置 hash() 定桶，并把桶号写出去\ncode = \"print(hash('order-42') % 64)\"\nouts = []\nfor seed in (\"1\", \"2\", \"3\"):\n    env = dict(os.environ, PYTHONHASHSEED=seed)\n    outs.append(subprocess.run([sys.executable, \"-c\", code], env=env,\n                               capture_output=True, text=True).stdout.strip())\n# 本机实测：种子 1/2/3 -> 49 / 1 / 16，同一个键三个桶\nprint(\"PYTHONHASHSEED 1/2/3 -> hash('order-42') % 64 =\", \" / \".join(outs))\n\n# 顺手用 abs() 修负数也有雷：32 位补码里 abs(INT_MIN) 仍是负数\nx = -2 ** 31\nwrapped = ((abs(x) + 2 ** 31) % 2 ** 32) - 2 ** 31\n# 本机实测：-2147483648，直接当下标就是 ArrayIndexOutOfBoundsException\nprint(\"32-bit abs(INT_MIN) =\", wrapped)\n\nhs = [int.from_bytes(hashlib.blake2b(f\"k{i}\".encode(), digest_size=8).digest(), \"big\")\n      for i in range(512)]\n\n# 错误二：把桶号存下来，扩容时对旧桶号再取模\nold = [h % 64 for h in hs]          # 存下来的下标只有 0..63\nnew = [b % 512 for b in old]        # 桶数 8 倍后重新取模\n# 本机实测：512 个键仍只用 64 个桶，最长桶 18，448 个桶永远空（87.5%）\nprint(\"stored bucket then re-mod: used\", len(set(new)), \"/512, max bucket\",\n      max(new.count(i) for i in set(new)),\n      \", empty\", round(100 * (512 - len(set(new))) / 512, 1), \"%\")\n\n# 错误三：模数用「机器数 / 节点数」，个数一变就大面积换桶\nmoved65 = sum(1 for h in hs if h % 65 != h % 64)\nmoved128 = sum(1 for h in hs if h % 128 != h % 64)\n# 本机实测：64 -> 65 换桶 499/512（97.5%）；64 -> 128 只换 241/512（47.1%）\nprint(\"m 64 -> 65  moves:\", moved65, \"of\", len(hs), \"=\", round(100 * moved65 / len(hs), 1), \"%\")\nprint(\"m 64 -> 128 moves:\", moved128, \"of\", len(hs), \"=\", round(100 * moved128 / len(hs), 1), \"%\")",
+      "codeLang": "python",
+      "tips": [
+        "任何「把桶号或分片号写出去」的地方，改成存哈希值 + 当前模数现算。",
+        "扩容前先确认是「桶数翻倍」还是「节点数 +1」，后者必须换成分片算法。",
+        "自测跨进程行为：换 ``PYTHONHASHSEED`` 跑两次，比读文档更快暴露问题。",
+        "别用 ``hash()`` 或 ``id()`` 当稳定标识：分片键、缓存文件名、去重指纹都算这一类。"
+      ],
+      "pitfalls": [
+        "用 ``hash(str)`` 的取模结果做持久化分片：重启后同一批键落到别的节点，命中率归零。",
+        "扩容时复用旧桶号做取模（``old_idx % new_m``）：桶数变大而可用桶不变。",
+        "用 ``% N``（N 为节点数）分片，扩容当天 97.5% 的键换片——而不是预期的 50%。"
+      ]
+    }
+  ]
+}

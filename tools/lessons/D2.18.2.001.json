@@ -1,0 +1,101 @@
+{
+  "kp_id": "D2.18.2.001",
+  "sections": [
+    {
+      "title": "四种拼法：谁新建、谁原地改，看返回值与 id",
+      "body": "拼接列表有四种写法，结果看着一样，对象层面完全不同。实测（n=m=1000）：\n\n- `a + b`：新开 `n+m` 个槽逐个拷引用，净增 16000 字节（`8 × 2000`），`id` 变了，原 `a` 仍是 1000 个元素。\n- `a += b`：走 `__iadd__` → `extend`，就地长大，`id` 不变，容量 1000→2000，搬移 2000 个引用（1000 次写入 + 扩容搬运旧 1000 个）。\n- `a.extend(b)`：动作与 `+=` 相同，唯一差别是返回 `None`。\n- `[*a, *b]`：`BUILD_LIST 0` 加两次 `LIST_EXTEND`，得到新列表，`id` 变。\n\n「原列表不变」只对 `a + b` 和 `[*a, *b]` 成立，判据永远是 `id(a)` 变没变。另一处不对称：`a + (3,)` 抛 `TypeError`，而 `a += (3,)` 与 `[*a, *(3, 4)]` 都正常——`+` 要求右边也是列表，`+=` 与解包只要求可迭代。",
+      "code": "import sys\n\nEMPTY = sys.getsizeof([])\n\n\ndef slots(lst):\n    \"\"\"列表当前容量：能装多少个引用（不等于 len）。\"\"\"\n    return (sys.getsizeof(lst) - EMPTY) // 8\n\n\nn = m = 1000\na = list(range(n))\nb = list(range(m))\nprint(\"空列表头\", EMPTY, \"字节 | a 容量\", slots(a))\n\n# 1) a + b：新开 n+m 个槽，逐个拷引用，原列表一个字不动\nc = a + b\nprint(\"[a+b]    len\", len(c), \"容量\", slots(c), \"| id 变\", id(c) != id(a),\n      \"| 原 a 长度\", len(a), \"| 元素还是同一个对象\", c[0] is a[0])\n\n# 2) a += b：原列表长大，id 不变；容量不够时旧元素整体搬一次\nx = list(range(n))\ncap0, id0 = slots(x), id(x)\nx += b\nmoved = len(b) + (n if slots(x) != cap0 else 0)\nprint(\"[a+=b]   返回 None | id 不变\", id(x) == id0, \"| 容量\", cap0, \"->\", slots(x),\n      \"| 搬移引用\", moved, \"| 搬进来的就是 b 里的对象\", x[n] is b[0])\n\n# 3) a.extend(b)：和 += 同一套动作，只是把 None 还给你\ny = list(range(n))\ncap1 = slots(y)\nret = y.extend(b)\nprint(\"[extend] 返回\", ret, \"| 容量\", cap1, \"->\", slots(y), \"| len\", len(y))\n\n# 4) [*a, *b]：解包后新建，id 变\nu = [*a, *b]\nprint(\"[*a,*b]  len\", len(u), \"容量\", slots(u), \"| id 变\", id(u) != id(a),\n      \"| 与 a+b 结果相等\", u == c)\n\n# 类型要求不对称：+ 只认 list，解包和 += 认任何可迭代对象\ntry:\n    a + (3,)\nexcept TypeError as exc:\n    print(\"[a + (3,)] ->\", type(exc).__name__, \":\", exc)\nz = [1, 2]\nz += (3,)\nprint(\"[z += (3,)] ->\", z)\nprint(\"[*[1, 2], *(3, 4)] ->\", [*[1, 2], *(3, 4)])",
+      "codeLang": "python",
+      "tips": [
+        "判断「是不是新建」只看两件事：`id(a)` 变了没有、原列表长度变了没有。内容相等完全说明不了问题。",
+        "`extend` / `append` / `sort` 都是「改自己、返回 None」，凡是把它们的结果赋给变量的写法（`y = a.extend(b)`）都是错的。",
+        "只认列表拼接用 `a + b`；右边是 tuple、生成器、range 时用 `[*a, *it]` 或 `a += it`，别去 `+` 上撞 TypeError。"
+      ],
+      "pitfalls": [
+        "以为 `a += b` 就是 `a = a + b` 的简写：前者原地改、`id` 不变，后者每次新建列表、`id` 必变。",
+        "拿 `a + tuple(...)` 或 `a + \"ab\"` 拼异构序列，直接 `TypeError`，于是误以为「Python 不支持」而绕远路。",
+        "`x = a.extend(b)` 之后继续用 `x`：`x` 是 `None`，`len(x)` 会在离出错点很远的地方炸。"
+      ]
+    },
+    {
+      "title": "`+=` 的摊还 O(m)：扩容那一次仍然是 O(n)",
+      "body": "`a += b` 只有两笔开销：把 `b` 的 m 个引用写进尾部（m 次写），以及容量不够时换新缓冲区、把旧 n 个引用整体搬过去（n 次）。容量够时第二笔为 0：先把容量撑到 2000 再拼 1000 个元素，实测 `sys.getsizeof` 一字节没变。\n\n一笔一笔记：n=1000 扩容 28 次、扩容搬运 7554、写入 1000，合计 8554；n=10000 是 47 / 83134 / 10000，合计 93134；n=100000 是 66 / 798126 / 100000，合计 898126。三档「合计/n」= 8.55 / 9.31 / 8.98 被常数卡住，这就是摊还 O(1)。\n\n但摊还不是「每次都很便宜」：单次扩容仍要搬 n 个引用，n=100000 那一次搬了 8 万多个。一次 `a += b`（n=m=1000）只搬 2000 个引用，比逐个 `+= [x]` 累计的 8554 更省。",
+      "code": "import sys\n\nEMPTY = sys.getsizeof([])\n\n\ndef slots(lst):\n    return (sys.getsizeof(lst) - EMPTY) // 8\n\n\ndef grow_by_one(n):\n    \"\"\"a += [x] 建列表：每次 1 次写，撞到容量上限才整体搬一次。\"\"\"\n    lst, reallocs, moved, cap = [], 0, 0, slots([])\n    for i in range(n):\n        lst += [i]                    # 等价于 lst.extend([i])\n        if slots(lst) != cap:         # 容量变了 = 换过缓冲区，旧 i 个引用被搬走\n            reallocs += 1\n            moved += i\n            cap = slots(lst)\n    return lst, reallocs, moved\n\n\n# 实测 合计/n = 8.55 / 9.31 / 8.98，三档被常数卡住 => 摊还 O(1)\nfor n in (1000, 10000, 100000):\n    lst, reallocs, moved = grow_by_one(n)\n    writes = len(lst)\n    print(f\"n={n:>6} 扩容={reallocs:>3} 扩容搬运={moved:>7} 写入={writes:>7}\"\n          f\" 合计={moved + writes:>7} 合计/n={(moved + writes) / n:.2f}\")\n\n# 一次性 a += b：m 次写 + 最多一次 n 个旧引用的搬运\nn = m = 1000\na = list(range(n))\nb = list(range(m))\ncap0 = slots(a)\na += b\n# 实测：容量 1000 -> 2000，扩容 True，搬移引用 2000（= m 次写 + n 次整体搬运）\nmoved = m + (n if slots(a) != cap0 else 0)\nprint(\"一次性 a += b: 容量\", cap0, \"->\", slots(a), \"| 扩容\", slots(a) != cap0,\n      \"| 搬移引用\", moved)\n\n# 容量够就一分钱不多花：撑到 2000 再拼，getsizeof 不变\nc = list(range(n))\nc.extend([None] * n)\ndel c[n:]\ncap1 = slots(c)\nc += b\nprint(\"容量够时: 容量\", cap1, \"->\", slots(c), \"| getsizeof 不变\", slots(c) == cap1)",
+      "codeLang": "python",
+      "tips": [
+        "先数容量：够就只花 m 次写，不够才多付一次 n 个引用的整体搬运——「预留容量」在列表上同样有效。",
+        "摊还 O(1) 说的是总额与元素数成正比，不是每次 `append` / `+=` 都不花钱；单次扩容就是实打实的 O(n)。",
+        "拼一大批元素优先一次 `a += b` 或 `a.extend(b)`（实测搬移 2000），比循环里逐个拼（累计 8554）更省。"
+      ],
+      "pitfalls": [
+        "把摊还当单次：n=100000 时某一次扩容要搬 8 万多个引用，实时性敏感的循环会卡一下。",
+        "以为 `a += b` 的代价是 O(1)：它是 O(m)，m 是 `b` 的长度，拼一条长列表照样贵。",
+        "`x = a.extend(b)` 想拿返回的新列表：拿到的是 `None`。"
+      ]
+    },
+    {
+      "title": "循环里的 `a = a + [x]`：搬移量是 n(n-1)/2",
+      "body": "把 `a = a + [x]` 写进循环，第 i 次迭代要为新的 i 个槽再拷一遍旧的 i-1 个引用，n 次累加就是 `0+1+…+(n-1) = n(n-1)/2` 次搬移。实跑直接对上：n=1000 搬移 499500，n=10000 搬移 49995000；同样规模的 `a += [x]` 只有 8554 和 93134，倍数 **58.4 与 536.8**。\n\n平方项的签名在增长速度上：n 放大 10 倍，`+` 的搬移放大 100.1 倍，`+=` 只放大 10.9 倍（8554 → 93134）。\n\n为什么容易犯：结果与 `append` 一模一样，n 小时毫无异样。判据一句话：**`+` 一定新建列表，所以「往同一条列表反复加东西」的循环都不能用 `+`**；非要 `+` 就批量拼，把 chunk 攒到几百个再一次拼进去。",
+      "code": "import sys\n\nEMPTY = sys.getsizeof([])\n\n\ndef slots(lst):\n    return (sys.getsizeof(lst) - EMPTY) // 8\n\n\ndef plus_loop(n):\n    \"\"\"a = a + [x]：每次都给新缓冲区拷一遍已有的 i 个引用。\"\"\"\n    lst, copies = [], 0\n    for i in range(n):\n        copies += len(lst)        # 新列表里前 len(lst) 个槽是从旧列表拷来的\n        lst = lst + [i]\n    return lst, copies\n\n\ndef iadd_loop(n):\n    \"\"\"a += [x]：原地写一格，只有撞到容量上限才整体搬一次。\"\"\"\n    lst, moved, cap = [], 0, slots([])\n    for i in range(n):\n        lst += [i]\n        if slots(lst) != cap:\n            moved += i\n            cap = slots(lst)\n    return lst, moved + len(lst)   # 写入 + 扩容搬运\n\n\n# 实测 n=1000: 499500 对 8554（58.4 倍）；n=10000: 49995000 对 93134（536.8 倍）\nfor n in (1000, 10000):\n    _, p = plus_loop(n)\n    _, q = iadd_loop(n)\n    print(f\"n={n:>6} a=a+[x] 搬移={p:>9} (n(n-1)/2={n * (n - 1) // 2:>9})\"\n          f\"  +=[x] 搬移={q:>7} 倍数={p / q:>7.1f}\")\n\n# 实测：n 放大 10 倍，+ 的搬移放大 100.1 倍，+= 只放大 10.9 倍\np1, q1 = plus_loop(1000)[1], iadd_loop(1000)[1]\np2, q2 = plus_loop(10000)[1], iadd_loop(10000)[1]\nprint(\"n 放大 10 倍: + 放大\", round(p2 / p1, 1), \"倍 | += 放大\", round(q2 / q1, 1), \"倍\")",
+      "codeLang": "python",
+      "tips": [
+        "循环里往同一条列表追加，只允许 `append` / `extend` / `+=`；出现 `a = a + [...]` 直接改掉，这是纯收益、没有语义代价。",
+        "拿 `n(n-1)/2` 估量级：n=10000 就是 49995000 次搬移，实测与公式完全吻合，n 一过万就该警觉。",
+        "非要 `+` 就批量拼：把 chunk 攒到几百个再一次拼进去，拼接次数降一个量级，总搬移才降。"
+      ],
+      "pitfalls": [
+        "只在小 n 上测，看不出差别，就认为 `+` 与 `+=` 只是风格问题。",
+        "把 `a = a + [x]` 放进内层循环：外层再套一层就退化成 O(n²m) 级别的搬移。",
+        "以为拼完 `del` 旧列表能省事：旧列表在拼接那一刻已经被完整拷过一遍了。"
+      ]
+    },
+    {
+      "title": "别名陷阱：`b = a` 之后 `a += [x]` 改的是 b",
+      "body": "这是 `+=` 与 `+` 最本质的区别。`b = a` 之后两个名字指向同一个列表：`a += [3]` 原地扩展，实测 `a`、`b` 都是 `[1, 2, 3]`，`a is b` 为真；`a = a + [3]` 则把新列表绑到 `a`，实测 `b` 还是 `[1, 2]`，`a is b` 为假。一个改了别人手里的数据，一个没有，而单看 `a` 的输出完全一致。\n\n函数参数把差异放大成事故：`def attach(tags, tag): tags += [tag]` 实测让调用方的 `['py']` 变成 `['py', 'list']`；写成 `tags = tags + [tag]`，调用方毫无变化。\n\n默认参数是最经典的翻车现场：`def collect(v, acc=[])` 的 `acc` 只在定义时建一次，三次 `+=` 长在同一个列表上，实测三次都返回 `[1, 2, 3]`；改成 `acc=None` 再在函数内新建，才得到 `[1]`、`[2]`、`[3]`。",
+      "code": "def add_inplace(lst, x):\n    lst += [x]                # __iadd__：改的是传进来的那个列表\n\n\ndef add_rebind(lst, x):\n    lst = lst + [x]           # 只重绑本地名字\n\n\ndef collect_bad(value, acc=[]):\n    acc += [value]            # 默认参数只建一次，之后每次都在它身上原地长\n    return acc\n\n\ndef collect_ok(value, acc=None):\n    acc = [] if acc is None else acc\n    acc += [value]\n    return acc\n\n\n# 实测：a 和 b 都变成 [1, 2, 3]，a is b 为 True\na = [1, 2]\nb = a\na += [3]\nprint(\"b = a; a += [3]     -> a\", a, \"b\", b, \"| a is b\", a is b)\n\n# 实测：b 还是 [1, 2]，a is b 为 False\na = [1, 2]\nb = a\na = a + [3]\nprint(\"b = a; a = a + [3]  -> a\", a, \"b\", b, \"| a is b\", a is b)\n\nx = [1]\nadd_inplace(x, 9)\nprint(\"函数里 lst += [9]      调用方 x =\", x)\n\ny = [1]\nadd_rebind(y, 9)\nprint(\"函数里 lst = lst + [9] 调用方 y =\", y)\n\n# 实测：三次调用都返回 [1, 2, 3]，且是同一个列表对象\nprint(\"默认参数 acc=[] + += :\", collect_bad(1), collect_bad(2), collect_bad(3))\nprint(\"默认参数 acc=None + += :\", collect_ok(1), collect_ok(2), collect_ok(3))\nprint(\"同一个列表对象被复用 ->\", collect_bad(1) is collect_bad(2))",
+      "codeLang": "python",
+      "tips": [
+        "函数收到列表想改调用方：`+=` / `append`；不想改：第一行 `lst = lst + [...]` 或 `lst = list(lst)`。",
+        "默认参数不要用可变对象（`[]`、`{}`）；非用不可时在函数体内先拷一份。",
+        "怀疑别名就 `is` 判一下、把 `id` 打出来，比盯着代码推演快得多。"
+      ],
+      "pitfalls": [
+        "`b = a` 之后以为拿到的是副本，改 `b` 却动了 `a`。",
+        "默认参数 `acc=[]` 配 `+=`，多次调用共用同一个列表，结果随调用次数变化。",
+        "把 `+=` 当纯局部操作：它透过形参改到调用方，副作用藏在函数体里。"
+      ]
+    },
+    {
+      "title": "浅拷贝：`+`、`+=`、`[*a, *b]` 都只拷一层",
+      "body": "`+` 新建的只是**外层列表**，元素还是原来那些对象。实测 `a = [[1]]`、`c = a + b` 之后 `c[0] is a[0]` 为真，`c[0].append(99)` 让 `a` 变成 `[[1, 99]]`——只改了 `c`，脏的却是 `a`。`+=` 也只搬引用：`h = [a]; h += [b]; h[0][0].append(5)` 之后 `a` 是 `[[1, 5]]`；`a[:]`、`list(a)`、`[*a]`、`a + []` 这四种「像拷贝」的写法，`is` 判定全为真。\n\n要真独立只能 `copy.deepcopy`：同样 2000 个单元素列表，`a + b` 净增 16056 字节，`deepcopy` 净增 192296 字节，是 **12.0 倍**，多出来的全是为内层列表新分配的对象。\n\n所以「`+` 是防御性拷贝」是错的：它只保证外层容量独立，内层共享一点没解决。",
+      "code": "import copy\nimport sys\nimport tracemalloc\n\nEMPTY = sys.getsizeof([])\n\n\ndef slots(lst):\n    return (sys.getsizeof(lst) - EMPTY) // 8\n\n\ndef pair():\n    return [[1]], [[2]]\n\n\n# 实测：a 变成 [[1, 99]]，c[0] is a[0] 为 True\na, b = pair()\nc = a + b\nc[0].append(99)                # 只动 c 里的第一个内层列表\nprint(\"[a+b] 改 c[0] 后: a =\", a, \"| c =\", c, \"| c[0] is a[0] ->\", c[0] is a[0])\n\n# 实测：四种写法全是 True，都只拷了一层\na, b = pair()\nprint(\"[浅拷贝] a[:]\", a[:][0] is a[0], \"| list(a)\", list(a)[0] is a[0],\n      \"| [*a]\", [*a][0] is a[0], \"| a + []\", (a + [])[0] is a[0])\n\n# 实测：a 仍是 [[1]]，f[0] is a[0] 为 False\na, b = pair()\nf = copy.deepcopy(a + b)\nf[0].append(7)\nprint(\"[deepcopy] a =\", a, \"| f =\", f, \"| f[0] is a[0] ->\", f[0] is a[0])\n\n# 实测：+= 之后 a 变成 [[1, 5]]\na, b = pair()\nh = [a]\nh += [b]                       # += 也只是搬引用\nh[0][0].append(5)\nprint(\"[+=] 改 h[0][0] 后 a =\", a, \"| h =\", h)\n\n# 内存实测：2000 个元素时 a+b 净增 16056 字节，deepcopy 净增 192296 字节（12.0 倍）\nn = 1000\nbig_a = [[i] for i in range(n)]\nbig_b = [[i] for i in range(n)]\ntracemalloc.start()\nshallow = big_a + big_b\nnet1 = tracemalloc.get_traced_memory()[0]\ntracemalloc.stop()\ntracemalloc.start()\ndeep = copy.deepcopy(big_a + big_b)\nnet2 = tracemalloc.get_traced_memory()[0]\ntracemalloc.stop()\nprint(\"2000 个元素: a+b 净增\", net1, \"字节 =\", slots(shallow), \"槽 * 8 + 56 头\")\nprint(\"deepcopy 净增\", net2, \"字节 | 比值\", round(net2 / net1, 1))",
+      "codeLang": "python",
+      "tips": [
+        "`+`、`+=`、`[*a, *b]`、`a[:]`、`list(a)`、`a.copy()` 全是浅拷贝，判定方式是 `c[0] is a[0]`。",
+        "嵌套结构要独立就 `copy.deepcopy`；只有一层、元素又不可变（int、str、tuple）时浅拷贝就够。",
+        "要「拷一层但内层各自独立」，用推导式逐个拷：`[list(row) for row in a + b]`。"
+      ],
+      "pitfalls": [
+        "以为 `a + b` 是深拷贝，改 `c[0]` 的内层元素污染了原表。",
+        "用 `[[0] * n] * m` 建二维表：m 行是同一个列表对象，改一行全变。",
+        "`lst[:]` 当「备份」后继续改内层 dict，备份跟着一起变。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误：副作用、平方循环、拼字符串",
+      "body": "**错误一：函数里用 `+=` 拼装，改到调用方的数据。** 形态 `def attach(tags, tag): tags += [tag]`，实测调用方的 `['py']` 被改成 `['py', 'list']`；改成 `tags = tags + [tag]` 就没有副作用。为什么容易犯：函数体里的 `+=` 看着像「给局部变量加一下」。\n\n**错误二：循环里 `acc = acc + [row]` 收集结果。** 实测 n=1000 搬移 499500、n=10000 搬移 49995000，是 `+=` 的 58.4 倍与 536.8 倍。为什么容易犯：结果完全正确，n 小时无感；等 n 上到 10^4 才发现慢，而瓶颈就在这行拼接。\n\n**错误三：拿 `+=` 拼字符串。** 形态 `row = []; row += \"k=v\"`，实测得到 `['k', '=', 'v']` 三个元素——`+=` 走 `extend`，字符串被拆成字符。正确写法是 `row += [\"k=v\"]`，实测长度 1。",
+      "code": "import sys\n\nEMPTY = sys.getsizeof([])\n\n\ndef slots(lst):\n    return (sys.getsizeof(lst) - EMPTY) // 8\n\n\n# ---------- 错误一：函数里用 += 拼，改到了调用方的列表 ----------\ndef attach(tags, tag):\n    tags += [tag]              # 原地：调用方那个列表一起变长\n    return tags\n\n\ndef attach_safe(tags, tag):\n    return tags + [tag]        # 新建：调用方不受影响\n\n\nmine = [\"py\"]\nattach(mine, \"list\")\nprint(\"错误一 attach 之后 mine =\", mine)\n\nmine2 = [\"py\"]\nattach_safe(mine2, \"list\")\nprint(\"错误一 attach_safe 之后 mine2 =\", mine2)\n\n# ---------- 错误二：循环里 acc = acc + [x]，搬移 n(n-1)/2 ----------\ndef plus_loop(n):\n    acc, copies = [], 0\n    for i in range(n):\n        copies += len(acc)\n        acc = acc + [i]\n    return copies\n\n\ndef iadd_loop(n):\n    acc, moved, cap = [], 0, slots([])\n    for i in range(n):\n        acc += [i]\n        if slots(acc) != cap:\n            moved += i\n            cap = slots(acc)\n    return moved + n\n\n\n# 实测：499500 对 8554（58.4 倍）、49995000 对 93134（536.8 倍）\nfor n in (1000, 10000):\n    p, q = plus_loop(n), iadd_loop(n)\n    print(f\"错误二 n={n:>6} a=a+[x] 搬移={p:>9} +=[x] 搬移={q:>7} 倍数={p / q:>7.1f}\")\n\n# ---------- 错误三：拿 += 拼字符串，元素被拆成字符 ----------\nrow = []\nrow += \"k=v\"\nprint(\"错误三 [] += 'k=v' ->\", row, \"| len\", len(row))\n\ntry:\n    [1, 2] + \"ab\"\nexcept TypeError as exc:\n    print(\"错误三 [1,2] + 'ab' ->\", type(exc).__name__, \":\", exc)\n\nparts = []\nparts += [\"k=v\"]\nprint(\"错误三 改成 += ['k=v'] ->\", parts, \"| len\", len(parts))",
+      "codeLang": "python",
+      "tips": [
+        "评审抓三处：`tags += [` 在函数里（副作用）、`acc = acc + [`（循环里新建）、`+= \"` 或 `+= '`（把字符串当列表拼）。",
+        "拿 `+=` 拼一批元素时，右边一律写成列表字面量 `[\"k=v\"]`，别把裸字符串递进去。",
+        "不确定该不该改调用方时，函数开头拷一份，比事后查数据被谁改便宜得多。"
+      ],
+      "pitfalls": [
+        "在函数里 `+=` 后再 `return` 同一个列表，调用方拿到的是被一起改过的原对象。",
+        "循环用 `+` 收集结果，n 上万后退化成 O(n²)，此时换 `append` 是纯收益。",
+        "`+=` 拼字符串，元素被拆成字符，行数列数全错却不报错。"
+      ]
+    }
+  ]
+}

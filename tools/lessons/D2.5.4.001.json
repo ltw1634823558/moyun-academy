@@ -1,0 +1,101 @@
+{
+  "kp_id": "D2.5.4.001",
+  "sections": [
+    {
+      "title": "两个硬指标：散得开、算得快",
+      "body": "评价哈希函数看两件事：**键落进桶里够不够散**、**算一次多少步**。前者用方差和最长桶就能量出来：4096 键、4096 桶时理想方差约等于 1，大了就说明有人排队。\n\n同一批步长 16 的 ID（自增主键、对齐指针、时间戳都这样）：\n- 取模 `k % 4096`：方差 **15.00**、最长桶 **16**——步长 16 让只有 256 个桶被用到；\n- 只留低 8 位 `k & 0xFF`：**255.00** / **256**——高位信息整块丢掉；\n- 乘 + 异或 + 移位：**0.99** / **7**。\n\n字符串键上多项式滚动与 FNV-1a 是 **0.86** / **0.82**，最长桶都 **5**。弱哈希不是差一点，是差两个数量级——代价藏在最长桶里。\n\n第二个指标是步数：对短键该是 O(键长) 的乘加；排序或大数运算会把常数项做成平方。",
+      "code": "import statistics\n\nMASK = (1 << 64) - 1\nB = 4096\n\ndef h_mod(k):               # 弱哈希 A：整数本身取模，高低位一起丢\n    return k % B\n\ndef h_low8(k):              # 弱哈希 B：只留低 8 位\n    return (k & 0xFF) % B\n\ndef h_mix(k):               # 好哈希：乘 + 异或 + 移位，把高位信息压进低位\n    x = k & MASK\n    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9 & MASK\n    x = (x ^ (x >> 27)) * 0x94D049BB133111EB & MASK\n    return (x ^ (x >> 31)) % B\n\ndef h_poly(s, base=131):    # 字符串：多项式滚动\n    h = 0\n    for b in s.encode():\n        h = (h * base + b) & MASK\n    return h % B\n\ndef h_fnv(s):               # 字符串：FNV-1a\n    h = 0xCBF29CE484222325\n    for b in s.encode():\n        h ^= b\n        h = (h * 0x100000001B3) & MASK\n    return h % B\n\ndef report(name, keys, f):\n    cnt = [0] * B\n    for k in keys:\n        cnt[f(k)] += 1\n    print(\"%-8s var=%8.2f max=%4d\" % (name, statistics.pvariance(cnt), max(cnt)))\n\nN = 4096\nids = [10**6 + i * 16 for i in range(N)]     # 真实 ID 常带对齐/步长，低 4 位恒为 0\nfor name, f in ((\"mod\", h_mod), (\"low8\", h_low8), (\"mix\", h_mix)):\n    report(name, ids, f)\n\nstrs = [\"user-%d\" % i for i in range(N)]\nfor name, f in ((\"poly131\", h_poly), (\"fnv\", h_fnv)):\n    report(name, strs, f)\n\n# 本机实测（4096 键 / 4096 桶，理想方差约等于每桶平均键数 1）：\n#   ids  : mod 15.00 max 16 | low8 255.00 max 256 | mix 0.99 max 7\n#   strs : poly131 0.86 max 5 | fnv 0.82 max 5\n",
+      "codeLang": "python",
+      "tips": [
+        "先量方差和最长桶，再谈快慢：二十行代码就能打印出来，比任何跑分都可靠。",
+        "把 N/B 和期望方差（约等于 N/B）一起写进注释，方差是 1 还是 200 一眼就能看出来。",
+        "构造测试键时要带上真实的坏模式：步长对齐的 ID、只在高位有差异的指针、共享长前缀的字符串。"
+      ],
+      "pitfalls": [
+        "用 `k % B` 当哈希，然后抱怨「桶数明明够多还是慢」。",
+        "拿顺序 ID 做压测，得到漂亮分布，上线遇到时间戳或对齐指针立刻退化。",
+        "拿不同桶数下的方差绝对值互相比较：桶数一变，方差的基准（每桶平均键数）也变，要比的是 方差/均值。"
+      ]
+    },
+    {
+      "title": "雪崩效应：改一位，输出该翻一半",
+      "body": "雪崩可以量化：翻输入的一个比特，输出汉明距离应接近输出位数的一半。64 位输出、64 键、每键翻 64 位，共 4096 个样本：\n- 恒等哈希：平均 **1.00** 位，最小 1、最大 1；\n- 只留低 8 位：**0.12** 位，**3584/4096** 个样本一位没变；\n- 只乘一个大奇数：**16.08** 位，最小 **1**——抬不满所有位；\n- 乘 + 异或 + 移位三次：**31.97** 位，最小 14、最大 47，**3973/4096** 落在 24~40 位。\n\n弱哈希露馅很具体：**输入相邻则输出相邻**。键 0..4095 用恒等哈希，4096 个桶全占用却只形成 **1** 段连续区间（最长 **4096**）；混合哈希最长连续段只有 **18**。连续段就是局部性：键按时间或 ID 递增时被堆成一片，探测和扩容跟着劣化。\n\n「输出像随机数」因此是必要条件，不是美学要求。",
+      "code": "MASK = (1 << 64) - 1\n\ndef h_ident(x):  return x & MASK\ndef h_low8(x):   return x & 0xFF\ndef h_mul(x):    return (x * 0x9E3779B97F4A7C15) & MASK\ndef h_mix(x):\n    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9 & MASK\n    x = (x ^ (x >> 27)) * 0x94D049BB133111EB & MASK\n    return x ^ (x >> 31)\n\ndef distances(f, keys):\n    out = []\n    for k in keys:\n        h0 = f(k)\n        for bit in range(64):\n            out.append(bin(h0 ^ f(k ^ (1 << bit))).count(\"1\"))\n    return out\n\nkeys = [(i * 7919) * (1 << 32) + i * 37 for i in range(64)]\nfor name, f in ((\"ident\", h_ident), (\"low8\", h_low8), (\"mul\", h_mul), (\"mix\", h_mix)):\n    d = distances(f, keys)\n    print(\"%-6s mean=%5.2f min=%2d max=%2d zero=%4d of %d\"\n          % (name, sum(d) / len(d), min(d), max(d), d.count(0), len(d)))\n\nd = distances(h_mix, keys)\nprint(\"mix in 24..40: %d of %d\" % (sum(1 for x in d if 24 <= x <= 40), len(d)))\n\ndef longest_run(f, keys, B=4096):\n    occ = sorted({f(k) % B for k in keys})\n    best = run = 1\n    for a, b in zip(occ, occ[1:]):\n        run = run + 1 if b == a + 1 else 1\n        best = max(best, run)\n    return best, len(occ)\n\nseq = list(range(4096))\nfor name, f in ((\"ident\", h_ident), (\"mix\", h_mix)):\n    print(\"%-6s longest_run=%4d occupied=%4d\" % ((name,) + longest_run(f, seq)))\n\n# 本机实测：ident 1.00/1/1、zero 0；low8 0.12/0/1、zero 3584；mul 16.08/1/42；\n#   mix 31.97/14/47，落在 24~40 位的有 3973/4096\n#   相邻键 0..4095：ident 最长连续占用段 4096（占满 4096 桶），mix 只有 18（占 2611 桶）\n",
+      "codeLang": "python",
+      "tips": [
+        "验证雪崩别计时，数汉明距离：翻一位、比位数，几十行就能做完。",
+        "输出位数是上限：32 位输出最理想也只翻 16 位，别指望它撑起 64 位的表。",
+        "看最小距离比看平均更重要：平均 32 但存在距离 1 的样本，说明某些位的差异传不出去。"
+      ],
+      "pitfalls": [
+        "只乘一次就当混合好了：实测平均只翻 16.08 位，还有只翻 1 位的样本。",
+        "把雪崩好当成安全性：MurmurHash 的雪崩接近理想，碰撞仍然可以搜索构造。",
+        "把「相邻键落相邻桶」当局部性优点：哈希表要的正是没有局部性。"
+      ]
+    },
+    {
+      "title": "三种构造，同一件事",
+      "body": "三种构造都在做同一件事：**让每一位输入影响多位输出**。\n- 字符串用**多项式滚动** `h = h * base + byte`：每字节 3 步，键长 n 即 3n 步；基数取质数、与桶数无关。\n- 整数用**乘法散列** `h = (k * C) >> s`：乘接近 2^64 的大奇数再取高位，低位信息搬上来。\n- FNV-1a 与 MurmurHash3 是「乘 + 异或 + 移位」：FNV 每字节异或再乘，Murmur 的收尾 `fmix` 固定 **6** 步。\n\n实测步数（键长 4 → 128）：多项式与 FNV 严格是 **12 / 24 / 48 / 96 / 192 / 384**；先排序再哈希，比较 **3 / 17 / 65 / 263 / 1035 / 4056**；不掩码的多项式 limb 运算 **8 / 24 / 80 / 280 / 1036 / 3992**。128 字节是 3n 的 **10.6** 和 **10.4** 倍——**斜率是 2 不是 1**，O(1) 常数项变成键长的函数。",
+      "code": "MASK = (1 << 64) - 1\n\ndef poly(key, base=131):\n    h, ops = 0, 0\n    for b in key:\n        h = (h * base + b) & MASK\n        ops += 3                  # 乘、加、掩码：每字节 3 步\n    return h, ops\n\ndef fnv(key):\n    h, ops = 0xCBF29CE484222325, 0\n    for b in key:\n        h ^= b\n        h = (h * 0x100000001B3) & MASK\n        ops += 3                  # 异或、乘、掩码\n    return h, ops\n\ndef fmix(h):                      # MurmurHash3 收尾：乘 + 异或 + 移位，定长 6 步\n    h ^= h >> 33; h = h * 0xFF51AFD7ED558CCD & MASK\n    h ^= h >> 33; h = h * 0xC4CEB9FE1A85EC53 & MASK\n    h ^= h >> 33\n    return h, 6\n\ndef sort_then_hash(key):          # 反例一：先排序（插入排序，数比较次数）\n    a, cmp = list(key), 0\n    for i in range(1, len(a)):\n        x, j = a[i], i - 1\n        while j >= 0:\n            cmp += 1\n            if a[j] <= x:\n                break\n            a[j + 1] = a[j]\n            j -= 1\n        a[j + 1] = x\n    return bytes(a), cmp\n\ndef bigint_poly(key, base=131):   # 反例二：不掩码，整数随键长不断变长\n    h, limb = 0, 0\n    for b in key:\n        h = h * base + b\n        limb += 2 * ((h.bit_length() + 29) // 30)   # 按 30 位一个 limb 计\n    return h, limb\n\nprint(\"%4s %6s %5s %8s %8s\" % (\"n\", \"poly\", \"fnv\", \"sort\", \"bigint\"))\nfor n in (4, 8, 16, 32, 64, 128):\n    k = bytes((i * 37 + 65) % 256 for i in range(n))\n    print(\"%4d %6d %5d %8d %8d\"\n          % (n, poly(k)[1], fnv(k)[1], sort_then_hash(k)[1], bigint_poly(k)[1]))\n\nprint(\"fmix fixed 6 steps:\", fmix(12345))\n\n# 本机实测：poly 与 fnv 严格 3n —— 12/24/48/96/192/384\n#   排序比较 3/17/65/263/1035/4056；大数 limb 运算 8/24/80/280/1036/3992\n#   128 字节处：4056/384 = 10.6 倍，3992/384 = 10.4 倍\n",
+      "codeLang": "python",
+      "tips": [
+        "`h = h * base + byte` 里唯一需要斟酌的就是 base：质数，且与桶数无关。",
+        "收尾混合是常数开销，别省：省掉它，低位的差异传不到高位。",
+        "数步数只算乘、加、异或、掩码这类原语；把排序比较也算进去，斜率不对才看得出来。"
+      ],
+      "pitfalls": [
+        "先 `sorted(key)` 再哈希：换位词全撞，还白付一次排序。",
+        "省略 `& MASK`：Python 大整数随键长膨胀，步数从 3n 变成平方级。",
+        "以为「反正要取模，前面不用混合」：取模只砍高位，不补低位。"
+      ]
+    },
+    {
+      "title": "基数与桶数：一个公因子就够毁掉均匀性",
+      "body": "多项式哈希里最易被写坏的是 `base`，它和桶数 B 一起进模运算。4096 个 `user-i` 键、B=4096，只换基数（方差 / 最长桶）：\n- `base=131`（质数，与 4096 互素）：**0.86** / **5**；\n- `base=1000003`：**0.59** / **4**；\n- `base=256`（2 的幂）：**39.77** / **41**；\n- `base=4096`（等于桶数）：**408.60** / **410**，前面字节乘完都是 0，只剩最后一个字节；\n- `base=4097`（`≡ 1`）：**138.44** / **231**，退化成所有字节相加。\n\n整数侧同理：取低位等于把 B 调小。步长 16 的 ID 用 `k & 0xFFF` 取桶，最长桶 **16**；只在高位有区别的键（`i * 2^32`）最长桶 **4096**；换 `(k * 0x9E3779B97F4A7C15) >> 40` 两种都降到 **2**。",
+      "code": "import statistics\n\nMASK = (1 << 64) - 1\nB = 4096\n\ndef poly(key, base):\n    h = 0\n    for b in key:\n        h = (h * base + b) & MASK\n    return h % B\n\ndef report(name, keys, f):\n    cnt = [0] * B\n    for k in keys:\n        cnt[f(k)] += 1\n    print(\"%-12s var=%8.2f max=%4d\" % (name, statistics.pvariance(cnt), max(cnt)))\n\nkeys = [\"user-%d\" % i for i in range(4096)]\nfor base in (131, 1000003, 257, 256, 4096, 4097):\n    report(\"base=%d\" % base, keys, lambda k, b=base: poly(k.encode(), b))\n\nprint()\nids = [10**6 + i * 16 for i in range(4096)]      # 步长 16 的 ID\nptrs = [i * (1 << 32) for i in range(4096)]      # 只在高位有区别的键\ndef low(k):    return (k & 0xFFF) % B\ndef mulhi(k):  return (((k * 0x9E3779B97F4A7C15) & MASK) >> 40) % B\nfor name, ks in ((\"ids\", ids), (\"ptrs\", ptrs)):\n    report(name + \"/low\", ks, low)\n    report(name + \"/mulhi\", ks, mulhi)\n\n# 本机实测：base 131 -> 0.86/5，1000003 -> 0.59/4，257 -> 8.29/16，\n#   256 -> 39.77/41，4096 -> 408.60/410，4097 -> 138.44/231\n#   整数侧：ids low 15.00/16 vs mulhi 0.27/2；ptrs low 4095.00/4096 vs mulhi 0.50/2\n",
+      "codeLang": "python",
+      "tips": [
+        "基数和桶数放一起看：只要 `base % B` 是 0 或 1，均匀性立刻塌。",
+        "桶数取 2 的幂时，先用乘法散列把高位搬下来，再掩码。",
+        "整数键先乘大奇数再取高位，是在给「低位只有低位信息」打补丁。"
+      ],
+      "pitfalls": [
+        "沿用 `base = 31` 或 `base = 256` 的习惯值，配上 2 的幂桶数就退化。",
+        "以为取模能救一切：`k % B` 只是丢掉高于 B 的位，低位分布原样保留。",
+        "对地址、自增 ID 直接用 `% B`，压测看不出来，线上负载一高就全挤在一起。"
+      ]
+    },
+    {
+      "title": "安全边界：可预测就能被灌成一条链表",
+      "body": "算法公开、种子固定后，攻击者不用碰运气。多项式哈希满足 `h_new = (h_prev * base + b) % B`，给定前缀就能反解末尾字节，把哈希推进指定桶。实测：4096 个键全构造进 0 号桶，最长桶 **4096**，命中平均扫描 **2048.5** 项——查找从 O(1) 变 O(n)，这就是 HashDoS。\n\n防线是把攻击者不知道的东西塞进计算：基数与种子运行时随机取。同一批恶意键，最长桶回到 **6**，命中平均 **1.50** 项，差 **1369 倍**。CPython 3.4 起 `str` 用带随机种子的 SipHash（种子来自 `PYTHONHASHSEED`），所以「字符串哈希跨进程不稳定」是设计不是 bug。反过来，**把 `hash(str)` 持久化**（分片号、缓存键）重启后整片错位。\n\n自定义哈希也不能当摘要：它有**结构**，碰撞解方程就能构造；抗碰撞得用 SHA-256、BLAKE2。",
+      "code": "import random\n\nMASK = (1 << 64) - 1\nB = 4096\nBASE = 131\n\ndef poly(key, base=BASE):\n    h = 0\n    for b in key:\n        h = (h * base + b) & MASK\n    return h % B\n\n# 攻击者知道哈希函数与桶数，于是解方程而不是碰运气：\n# 追加两个字节后 h = ((h_pre*base + b1)*base + b2) % B，令它等于 0 就能解出 b2\nkeys = []\nfor i in range(B):\n    prefix = (\"user-%d-\" % i).encode()\n    h_pre = 0\n    for ch in prefix:\n        h_pre = (h_pre * BASE + ch) & MASK\n    for b1 in range(256):\n        b2 = (0 - h_pre * BASE * BASE - b1 * BASE) % B\n        if b2 < 256:\n            keys.append(prefix + bytes((b1, b2)))\n            break\nprint(\"crafted=%d  all_in_bucket_0=%s\" % (len(keys), all(poly(k) == 0 for k in keys)))\n\ndef chain_stats(keys, h):\n    cnt = [0] * B\n    for k in keys:\n        cnt[h(k)] += 1\n    # 命中一个键平均要扫的桶内项数：桶长 s 的桶贡献 s*(s+1)/2\n    return max(cnt), sum(s * (s + 1) // 2 for s in cnt) / len(keys)\n\nknown_max, known_hit = chain_stats(keys, poly)\nprint(\"known hash : max_bucket=%4d  hit_chain=%.1f\" % (known_max, known_hit))\n\ndef keyed(key, base, seed):          # 基数与种子由运行时随机取，攻击者看不到\n    h = seed\n    for ch in key:\n        h = ((h ^ ch) * base) & MASK\n        h ^= h >> 29\n    h = (h ^ (h >> 32)) * 0xFF51AFD7ED558CCD & MASK\n    h ^= h >> 29\n    return h % B\n\nrnd = random.Random(2026)\nb, s = rnd.randrange(1 << 20, 1 << 62) | 1, rnd.randrange(1 << 62)\nrng_max, rng_hit = chain_stats(keys, lambda k: keyed(k, b, s))\nprint(\"keyed hash : max_bucket=%4d  hit_chain=%.2f\" % (rng_max, rng_hit))\nprint(\"hit cost ratio: %.0fx\" % (known_hit / rng_hit))\n\n# 本机实测：crafted=4096 全部落在 0 号桶\n#   已知哈希 max_bucket 4096、hit_chain 2048.5；随机基数+种子 max_bucket 6、hit_chain 1.50\n#   比值 1369 倍\n",
+      "codeLang": "python",
+      "tips": [
+        "任何用户可控的字符串当键，都要假设哈希函数完全公开。",
+        "别用自制哈希做分片、缓存键、去重指纹：换个进程就变。",
+        "要抗碰撞用 SHA-256/BLAKE2，要快和散用 SipHash/MurmurHash——目标不同，别混用。"
+      ],
+      "pitfalls": [
+        "把 `hash(str)` 存库当分片键：重启后同一批键落到别的分片。",
+        "对外接口用 `sum(bytes) % B` 这类可预测的哈希，一个脚本就能把服务打成链表。",
+        "以为 64 位输出就抗碰撞：poly 哈希的碰撞是解方程解出来的，不需要搜索。"
+      ]
+    },
+    {
+      "title": "三种写坏的哈希，都能跑出数据",
+      "body": "**错法一：字节求和当哈希。** `sum(s.encode()) % B` 让 `abc`/`cba`/`bac` 都是 **294**；4096 个 `user-i` 键方差 **138.44**、最长桶 **231**。容易发生是因为它长得像哈希、两行就写完，而「换位词同哈希」测试里看不出来。\n\n**错法二：只看前 8 个字节。** 4096 个 `order-2026-%06d` 键只哈希前 8 字节，方差 **4095.00**、最长桶 **4096**（全是 `order-20` 开头），全键则最长桶 **3**。它被包装成优化「键很长，前缀够区分了」；压测前缀唯一，真实业务前缀是租户、日期。\n\n**错法三：有符号哈希值直接取模或取绝对值。** 按 C / Java 的截断取模：`-1 % 4096` 得 **-1**，`abs(INT_MIN) % 4093` 得 **-1152**，当下标就是负下标。Python 的 `-1 % 4096` 是 **4095**，移植过去最易踩。",
+      "code": "import statistics\n\nMASK = (1 << 64) - 1\nB = 4096\n\ndef report(name, keys, f):\n    cnt = [0] * B\n    for k in keys:\n        cnt[f(k)] += 1\n    print(\"%-9s var=%8.2f max=%4d\" % (name, statistics.pvariance(cnt), max(cnt)))\n\n# 错法一：字节求和当哈希 —— 换位词天然同哈希\ndef h_sum(s):\n    return sum(s.encode()) % B\n\nprint(\"anagrams:\", [h_sum(x) for x in (\"abc\", \"cba\", \"bac\")])\nreport(\"sum\", [\"user-%d\" % i for i in range(4096)], h_sum)\n\n# 错法二：为了快只哈希前 8 个字节\ndef h_prefix(s, n=8):\n    h = 0\n    for ch in s.encode()[:n]:\n        h = (h * 131 + ch) & MASK\n    return h % B\n\ndef h_full(s):\n    h = 0\n    for ch in s.encode():\n        h = (h * 131 + ch) & MASK\n    return h % B\n\norders = [\"order-2026-%06d\" % i for i in range(4096)]\nreport(\"prefix8\", orders, h_prefix)\nreport(\"full\", orders, h_full)\n\n# 错法三：哈希值有符号时直接 % 或 abs（复刻 C / Java 的截断取模）\ndef trunc_mod(h, m):\n    r = abs(h) % m\n    return -r if h < 0 else r\n\nINT_MIN = -2 ** 31\nprint(\"C/Java  -1 %% 4096      = %d\" % trunc_mod(-1, B))\nprint(\"C/Java  INT_MIN %% 4093 = %d\" % trunc_mod(INT_MIN, 4093))\nprint(\"Python  -1 %% 4096      = %d\" % (-1 % B))\n\n# 本机实测：anagrams 294/294/294；sum 138.44 max 231；prefix8 4095.00 max 4096；\n#   full 0.38 max 3；C/Java -1 % 4096 = -1；abs(INT_MIN) % 4093 = -1152\n",
+      "codeLang": "python",
+      "tips": [
+        "写自定义哈希前先拿三类键试：换位词、共享长前缀、边界值（INT_MIN）。",
+        "跨语言移植哈希代码，先确认取整除法、取模和整型溢出的语义。",
+        "每类错误都先跑出方差和最长桶再改代码，凭感觉改通常只修好一类。"
+      ],
+      "pitfalls": [
+        "用 `abs()` 修负下标：`abs(INT_MIN)` 还是负的。",
+        "压测键用 `user-1..user-4096`：分布永远漂亮，测不出前缀和对齐问题。",
+        "把「只哈希前 N 字节」当优化写死，却不写清它依赖什么前提。"
+      ]
+    }
+  ]
+}

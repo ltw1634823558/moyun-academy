@@ -1,0 +1,100 @@
+{
+  "kp_id": "D2.18.8.001",
+  "sections": [
+    {
+      "title": "先迭代、再过滤、后求 f：三个计数器钉住执行顺序",
+      "body": "`[f(x) for x in DATA if p(x)]` 的顺序是**先取 `x`，再交给 `if` 判，通过了才调用 `f`**。三个环节各插一个计数器，实测 8 个元素：迭代 8 次、`p` 8 次、`f` **4** 次（通过的是 2、4、6、8）。日志前 6 条：`filter 1`、`filter 2`、`map 2`、`filter 3`、`filter 4`、`map 4`——每个 `map` 都紧跟它那个元素通过 `filter` 之后。\n\n改成手写循环「先求值再筛」，结果一样（`[20, 40, 60, 80]`），`f` 调用从 4 变 **8**。所以：**副作用型 `f` 的执行次数等于「通过过滤的元素数」，不是元素总数**；`f` 幂等、纯算值时顺序无所谓，一旦有副作用，摆在 `elt` 位置就等于默认「只对通过的元素生效」。",
+      "code": "\nimport sys\n\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\nEVENTS = []\nDATA = list(range(1, 9))          # 8 个元素，通过 if 的是 2、4、6、8\n\n\ndef p(x):\n    EVENTS.append((\"filter\", x))\n    return x % 2 == 0\n\n\ndef f(x):\n    EVENTS.append((\"map\", x))\n    return x * 10\n\n\nresult = [f(x) for x in DATA if p(x)]\nprint(\"result\", result, \"| elements\", len(DATA),\n      \"| p_calls\", len([1 for k, _ in EVENTS if k == \"filter\"]),\n      \"| f_calls\", len([1 for k, _ in EVENTS if k == \"map\"]))\nprint(\"f_only_saw\", [v for k, v in EVENTS if k == \"map\"])\nprint(\"head6\", [(k, v) for k, v in EVENTS[:6]])\n\n# 手写循环：先把 f 算完再筛。结果一模一样，f 的调用次数却翻倍\nEVENTS.clear()\nslow = []\nfor x in DATA:\n    v = f(x)\n    if p(x):\n        slow.append(v)\nprint(\"naive_loop\", slow, \"| f_calls\", len([1 for k, _ in EVENTS if k == \"map\"]))\n\nassert result == [20, 40, 60, 80] == slow\nassert [v for k, v in EVENTS if k == \"map\"] == [1, 2, 3, 4, 5, 6, 7, 8]\n",
+      "codeLang": "python",
+      "tips": [
+        "验证顺序不要靠猜或靠计时：在迭代、过滤、求值三处各放一个计数器，`len()` 一比就知道。",
+        "副作用（计数、写日志、调接口）一律放 `for` 循环或单独一趟；推导式的 `elt` 只放纯表达式。",
+        "`f` 放进过滤条件（`if p(f(x))`）会让通过的元素被算两次，调用次数与元素总数都对不上。"
+      ],
+      "pitfalls": [
+        "以为两种拼写等价：`list(filter(p, map(f, it)))` 让 `f` 跑满 N 次，而推导式只跑「通过数」次。",
+        "在 `elt` 里做自增、`append`、打日志，再拿元素总数对账，发现少了一半还不知道为什么。",
+        "把过滤条件写成 `if p(f(x))`，既多算一次 `f`，又把过滤条件悄悄换成了映射后的值。"
+      ]
+    },
+    {
+      "title": "字节码里的顺序证据：跳转在 f 之前，推导式被内联",
+      "body": "AST 给出结构：`ListComp`，`iter` 与 `ifs` 挂在 `generators[0]` 上，`elt` 是 `f(x)`；顺序证据在字节码。3.12 里依次是 `FOR_ITER` → `STORE_FAST x` → `CALL p` → `POP_JUMP_IF_TRUE`（不通过就 `JUMP_BACKWARD` 跳回 `FOR_ITER`，`f` 那段不进）→ `CALL f` → `LIST_APPEND`，实测下标 `p`=9、跳转=12、`f`=14、追加=17。\n\n3.12 起（PEP 709）推导式还被**内联**：`co_consts` 里没有 `<listcomp>` code 对象（实测只有 `NoneType`），循环变量靠 `LOAD_FAST_AND_CLEAR` 清空、`STORE_FAST` 复原。生成器表达式相反：`co_consts` 里真有 `<genexpr>` code 对象，`co_flags`=51（含 `0x20`），指令含 `RETURN_GENERATOR`、`YIELD_VALUE`。",
+      "code": "\nimport ast\nimport dis\nimport sys\nimport types\n\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\nDATA = list(range(1, 9))\n\n\ndef p(x):\n    return x % 2 == 0\n\n\ndef f(x):\n    return x * 10\n\n\n# 1) AST 只说结构：一个 ListComp，iter 与 ifs 挂在 generators[0] 上\nnode = ast.parse(\"[f(x) for x in DATA if p(x)]\", mode=\"eval\").body\nprint(\"node\", type(node).__name__, \"| generators\", len(node.generators),\n      \"| target\", ast.unparse(node.generators[0].target),\n      \"| ifs\", [ast.unparse(i) for i in node.generators[0].ifs],\n      \"| elt\", ast.unparse(node.elt))\n\n\ndef listcomp():\n    return [f(x) for x in DATA if p(x)]\n\n\ndef genexp():\n    return (f(x) for x in DATA if p(x))\n\n\n# 2) 3.12 的列表推导式被内联：co_consts 里没有 <listcomp> code 对象\nconsts = [getattr(c, \"co_name\", type(c).__name__) for c in listcomp.__code__.co_consts]\nprint(\"listcomp co_consts\", consts, \"| has_code_object\",\n      any(isinstance(c, types.CodeType) for c in listcomp.__code__.co_consts))\n\nops = [(i.opname, str(i.argval)) for i in dis.get_instructions(listcomp)]\nprint(\"key_ops\", [v for v in ops if v[0] in (\"FOR_ITER\", \"LOAD_FAST_AND_CLEAR\",\n                                            \"STORE_FAST\", \"LOAD_GLOBAL\", \"CALL\",\n                                            \"POP_JUMP_IF_TRUE\", \"LIST_APPEND\",\n                                            \"JUMP_BACKWARD\")])\n\n\ndef first(pred):\n    return next(k for k, v in enumerate(ops) if pred(v))\n\n\ni_p = first(lambda v: v[0] == \"LOAD_GLOBAL\" and v[1].endswith(\"p\"))\ni_jump = first(lambda v: v[0].startswith(\"POP_JUMP\"))\ni_f = first(lambda v: v[0] == \"LOAD_GLOBAL\" and v[1].endswith(\"f\"))\ni_append = first(lambda v: v[0] == \"LIST_APPEND\")\nprint(\"positions p\", i_p, \"jump\", i_jump, \"f\", i_f, \"append\", i_append,\n      \"| p<jump<f<append\", i_p < i_jump < i_f < i_append)\n\n# 3) 生成器表达式：co_consts 里多出一个 <genexpr> code 对象，带 0x20 生成器位\ng = genexp()\nprint(\"genexp co_consts\", [getattr(c, \"co_name\", type(c).__name__) for c in genexp.__code__.co_consts])\nprint(\"gi_code\", g.gi_code.co_name, \"| flags\", g.gi_code.co_flags,\n      \"| is_generator\", bool(g.gi_code.co_flags & 0x20),\n      \"| varnames\", g.gi_code.co_varnames)\nprint(\"genexpr_ops\", [v for v in ((i.opname, str(i.argval)) for i in dis.get_instructions(g.gi_code))\n                      if v[0] in (\"RETURN_GENERATOR\", \"FOR_ITER\", \"YIELD_VALUE\")])\n\nassert i_p < i_jump < i_f < i_append\n",
+      "codeLang": "python",
+      "tips": [
+        "判断立即/惰性最直接的证据：`co_consts` 里有没有 code 对象、指令里有没有 `YIELD_VALUE`。",
+        "字节码细节随版本变（3.11 里列表推导式还是独立的 `<listcomp>` 函数），但「过滤用跳转、追加在末尾」的结构一直在。",
+        "`LOAD_FAST_AND_CLEAR` 说明推导式不是纯文本展开：它在名字解析上仍然独立，这正是第 4 节类体坑的根源。"
+      ],
+      "pitfalls": [
+        "在 3.12 上 dis 不到 `<listcomp>` 就以为推导式不再有独立作用域：内联的是代码，隔离的是名字解析（看 `LOAD_GLOBAL` 才看得出来）。",
+        "把「推导式能读外层局部变量」推广成「能读任何外层名字」：类作用域不是闭包作用域。"
+      ]
+    },
+    {
+      "title": "定义时就跑完 vs 用到才跑：7.65 MB 对 0.16 KB",
+      "body": "列表推导式**立即求值**：这行执行完，`f` 已调用 200000 次，`len(squares)`=200000，`tracemalloc` 峰值 7.65 MB（40.1 字节/元素）。生成器表达式建好后 `f` 调用 **0** 次，峰值 0.39 KB——只多一个迭代器对象。\n\n消费完（`sum(gen)`）峰值 0.16 KB，与列表差 **47759** 倍，结果 `2666646666700000` 与列表版一致；`list(gen)` 第二次是 `[]`，`squares` 仍是 200000 个元素。\n\n省的是「同时活着的量」和「只算用到的」：`next()` 两次实测只从源里拉 4 个元素，`f` 只跑 2 次；同数据用列表推导式，源拉满 1000、`f` 跑满 1000。要复用、要索引、要 `len` 就用列表推导式，只喂一次 `sum`/`max` 再用生成器表达式。",
+      "code": "\nimport sys\nimport tracemalloc\n\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\nCALLS = 0\nN = 200000\n\n\ndef f(x):\n    global CALLS\n    CALLS += 1\n    return x * x\n\n\n# 1) 列表推导式：这一行执行完，f 已经跑满 N 次，结果全在内存里\ntracemalloc.start()\nsquares = [f(x) for x in range(N)]\n_, peak_list = tracemalloc.get_traced_memory()\ntracemalloc.stop()\nprint(\"listcomp after_create calls\", CALLS, \"| len\", len(squares),\n      \"| peak_MB\", round(peak_list / 2 ** 20, 2),\n      \"| B_per_elem\", round(peak_list / N, 1))\n\n# 2) 生成器表达式：对象建好了，f 一次都没跑\nCALLS = 0\ntracemalloc.start()\ngen = (f(x) for x in range(N))\nafter_create = CALLS\n_, peak_create = tracemalloc.get_traced_memory()\ntracemalloc.stop()\nprint(\"genexpr after_create calls\", after_create, \"| peak_KB\", round(peak_create / 1024, 2))\n\n# 3) 边取边算，峰值不随 N 增长\ntracemalloc.start()\nrest = sum(gen)\n_, peak_consume = tracemalloc.get_traced_memory()\ntracemalloc.stop()\nprint(\"after_consume calls\", CALLS, \"| rest_sum\", rest,\n      \"| peak_KB\", round(peak_consume / 1024, 2),\n      \"| peak_ratio\", round(peak_list / max(peak_consume, 1), 1))\n\n# 4) 第二次迭代：生成器已经空了，列表还是满的\nprint(\"second_iter genexpr\", list(gen), \"| second_iter list len\", len(squares))\n\n# 5) 惰性省在哪：拉了几个源元素、跑了几次 f\nPULLED = 0\n\n\ndef source(n):\n    global PULLED\n    for x in range(n):\n        PULLED += 1\n        yield x\n\n\nCALLS = 0\nfew = (f(x) for x in source(1000) if x % 3 == 0)\nprint(\"lazy next1\", next(few), \"| pulled\", PULLED, \"| f_calls\", CALLS)\nprint(\"lazy next2\", next(few), \"| pulled\", PULLED, \"| f_calls\", CALLS)\n\nPULLED = 0\nCALLS = 0\nfull = [f(x) for x in source(1000)]\nprint(\"eager pulled\", PULLED, \"| f_calls\", CALLS, \"| len\", len(full))\n\nassert after_create == 0\nassert list(gen) == []\nassert len(squares) == N and squares[N - 1] == (N - 1) ** 2\n",
+      "codeLang": "python",
+      "tips": [
+        "生成器表达式只能迭代一次，要遍历两遍先 `list(...)` 落地，别指望重置。",
+        "内存对比取 `get_traced_memory()` 的第二个返回值（峰值）；第一个是当前值，生成器那条几乎恒为 0。",
+        "`next()` 的代价是「拉到够用为止」，不是「一个元素一次 `f`」：被过滤掉的元素照样要被拉出来判一遍。"
+      ],
+      "pitfalls": [
+        "把生成器表达式传给两个消费者，第二个拿到空序列，`sum` 得 0 而没有任何异常。",
+        "以为推导式是惰性的、可以用它避免一次性物化，结果峰值该多大还是多大。",
+        "对生成器表达式用 `len()` 或下标：前者 `TypeError`，后者不支持。"
+      ]
+    },
+    {
+      "title": "作用域：循环变量不泄漏，类体里的名字却落到全局",
+      "body": "推导式有独立作用域：`[x for x in range(3)]` 之后再用 `x` 抛 `NameError`，函数里的 `y` 同理。\n\n类体是另一半：**最外层可迭代对象在类作用域求值，体内对非循环变量走全局查找**。`class Good: xs=[1,2]; ys=[i for i in xs]` 实测得 `[1, 2]`（`xs` 是 iter，`LOAD_NAME` 找到），`class Bad: a=7; ys=[i*a for i in range(2)]` 实测抛 `NameError: name 'a' is not defined`（体内 `a` 是 `LOAD_GLOBAL`）。同一个名字，只因在 `iter` 还是体内，一个能跑一个炸。\n\n方法里同理：`[i*a ...]` 抛，`[i*self.a ...]` 得 `[0, 7]`；类体里的生成器表达式也抛。而 `def fn(): a=7; return [i*a ...]` 得 `[0, 7]`——函数是闭包作用域，类是字典作用域。",
+      "code": "\nimport dis\nimport sys\nimport types\n\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\n# 1) 循环变量不泄漏\n[x for x in range(3)]\ntry:\n    print(\"leak ->\", x)\nexcept NameError as exc:\n    print(\"leak_after_stmt -> NameError:\", exc)\n\n\ndef inner():\n    return [y for y in range(3)]\n\n\ninner()\ntry:\n    print(\"leak ->\", y)\nexcept NameError as exc:\n    print(\"leak_after_func -> NameError:\", exc)\n\n# 2) 类体：推导式体内引用类属性 -> NameError\ntry:\n    class Bad:\n        a = 7\n        ys = [i * a for i in range(2)]\nexcept NameError as exc:\n    print(\"class_body_ref -> NameError:\", exc)\n\n# 3) 同一个类体，把属性从「体内」挪到「iter」就能跑\nclass Good:\n    xs = [1, 2]\n    ys = [i for i in xs]\n\n\nprint(\"class_outer_iter ->\", Good.ys)\n\n# 4) 方法里的推导式：看不见类属性，看得见 self 的属性\nclass Method:\n    a = 7\n\n    def m(self):\n        return [i * a for i in range(2)]\n\n\ntry:\n    Method().m()\nexcept NameError as exc:\n    print(\"method_no_self -> NameError:\", exc)\n\n\nclass Method2:\n    a = 7\n\n    def m(self):\n        return [i * self.a for i in range(2)]\n\n\nprint(\"method_with_self ->\", Method2().m())\n\n# 5) 类体里的生成器表达式同样读不到类属性\nclass Holder:\n    a = 7\n    g = (a for _ in range(2))\n\n\ntry:\n    list(Holder.g)\nexcept NameError as exc:\n    print(\"genexpr_in_class -> NameError:\", exc)\n\n\n# 6) 函数作用域是闭包作用域，同一段代码能看见局部变量\ndef fn():\n    a = 7\n    return [i * a for i in range(2)]\n\n\nprint(\"function_closure ->\", fn())\n\n# 7) 证据：iter 用 LOAD_NAME（类作用域），体内用 LOAD_GLOBAL（全局）\nsrc = \"class P:\\n    xs = [1]\\n    ys = [i for i in xs]\\n    zs = [i * xs for i in range(2)]\\n\"\nbody = [c for c in compile(src, \"<p>\", \"exec\").co_consts if isinstance(c, types.CodeType)][0]\nloads = [(i.opname, str(i.argval)) for i in dis.get_instructions(body)\n         if i.opname in (\"LOAD_NAME\", \"LOAD_GLOBAL\")]\nprint(\"class_body_name_loads\", loads)\n",
+      "codeLang": "python",
+      "tips": [
+        "类体里碰到 `NameError`，先看这个名字出现在 `iter`、`if` 还是 `elt`：只有 `iter` 能看见类属性。",
+        "要读类属性就写进方法里用 `self.a`，或在类体里先算成模块级常量/函数参数。",
+        "别指望循环变量留在外面复用：3.x 里它在推导式结束后就被清掉了，模块层和函数内都一样。"
+      ],
+      "pitfalls": [
+        "照抄「类体里的推导式一定 `NameError`」：实测 `[i for i in xs]` 能跑，真正的坑是体内引用。",
+        "在类体里用生成器表达式读类属性，又以为「换成推导式就好了」，没分清名字在 `iter` 还是体内。",
+        "在方法里的推导式直接用属性名（漏 `self.`），报 `NameError` 后去怀疑推导式语法。"
+      ]
+    },
+    {
+      "title": "嵌套与顺序：括号位置决定形状，if 位置决定工作量",
+      "body": "`[(i, j) for i in A for j in B]` 与手写双重循环逐项相等（实测 6 个元组一致），顺序也一致：`(1,'a')`、`(1,'b')`、`(2,'a')`……**最右边的 `for` 跑得最快**，等价于 `for i in A: for j in B:`。\n\n加一层方括号就是二维表：`[[(i, j) for j in B] for i in A]` 实测 3 行 × 2 列，首行 `[(1,'a'),(1,'b')]`，且 `[p for row in grid for p in row] == flat` 为真。**括号把内层推导式变成一个元素**，形状是「外层长度 × 内层长度」；写成 `[[(i,j) for i in A] for j in B]` 就是 2×3 的转置版，`zip(*grid)` 与它逐行相等。\n\n`if` 位置不同，结果可同而工作量不同：`[... for i in A if i % 2 for j in B]` 与 `[... for i in A for j in B if i % 2]` 实测结果相同，内层被打开次数却是 **4 对 6**；而 `if` 只能引用左边已绑定的变量，`[(i,j) for i in A if j for j in B]` 抛 `UnboundLocalError`。",
+      "code": "\nimport sys\n\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\nA = [1, 2, 3]\nB = [\"a\", \"b\"]\n\nflat = [(i, j) for i in A for j in B]\ngrid = [[(i, j) for j in B] for i in A]\n\nmanual = []\nfor i in A:\n    for j in B:\n        manual.append((i, j))\n\nprint(\"flat\", flat)\nprint(\"flat == manual\", flat == manual)\nprint(\"grid\", grid)\nprint(\"shape flat\", len(flat), \"| grid rows\", len(grid), \"cols\", [len(r) for r in grid])\nprint(\"flatten(grid) == flat\", [p for row in grid for p in row] == flat)\n\n\nclass Tally:\n    def __init__(self, items):\n        self.items = items\n        self.yields = 0\n\n    def __iter__(self):\n        for v in self.items:\n            self.yields += 1\n            yield v\n\n\nt1, t2 = Tally(B), Tally(B)\nbetween = [(i, j) for i in A if i % 2 for j in t1]\ntrailing = [(i, j) for i in A for j in t2 if i % 2]\nprint(\"between\", between)\nprint(\"trailing\", trailing)\nprint(\"same_result\", between == trailing, \"| inner_yields\", t1.yields, \"vs\", t2.yields)\n\ntry:\n    [(i, j) for i in A if j for j in B]\nexcept Exception as exc:\n    print(\"if_before_binding ->\", type(exc).__name__, \":\", exc)\n\nt3 = Tally(B)\ngrid_tally = [[(i, j) for j in t3] for i in A]\nprint(\"grid_inner_yields\", t3.yields, \"| cols\", [len(r) for r in grid_tally])\n\nby_j = [[(i, j) for i in A] for j in B]\nprint(\"transposed grid\", by_j, \"| zip(*grid) equal\", [list(r) for r in zip(*grid)] == by_j)\n\nassert flat == manual and len(flat) == 6\nassert between == trailing == [(1, \"a\"), (1, \"b\"), (3, \"a\"), (3, \"b\")]\nassert t1.yields == 4 and t2.yields == 6\n",
+      "codeLang": "python",
+      "tips": [
+        "先数形状：要扁平列表写 `for ... for ...`；要二维表写 `[[...] for ...]`，把内层整成一个元素。",
+        "`if` 尽量靠左、贴着它判定的那一层，能连后面各层的迭代一起省掉；写末尾只省过滤不省遍历。",
+        "用 `zip(*grid)` 和 `[p for row in grid for p in row]` 两个对拍，行列写反立刻现形。"
+      ],
+      "pitfalls": [
+        "把 `[[...] for i in A for j in B]` 当二维结果：它只是把内层列表摊进一维的 6 个元素。",
+        "`if` 写在还没绑定的内层变量前面，得到 `UnboundLocalError`，却以为是变量名拼错。",
+        "两层 `for` 顺序反过来还指望结果一样：元素集合相同，顺序与形状全变。"
+      ]
+    },
+    {
+      "title": "三个真实的错：内层生成器、副作用、形状转置",
+      "body": "**错一：内层可迭代对象是一次性生成器。** `gen = (c for c in 'ab'); [(i, c) for i in A for c in gen]` 实测只有 **2** 个元组（应为 6）：最外层 `iter` 只求值一次，内层每轮重新求值表达式，但对象是同一个、首轮就耗尽。把 `(c for c in 'ab')` 写进推导式里才对。\n\n**错二：拿推导式做副作用。** `[stash.append(x) for x in range(4)]` 实测得 `[None, None, None, None]`，`stash` 却是 `[0, 1, 2, 3]`——数据填上了，收集到的是 `append` 的返回值；直到 `res[0] + 1` 才炸在 `None` 上。\n\n**错三：内外层写反。** `[[(i, j) for i in A] for j in B]` 实测形状从 `(3, 2)` 变 `(2, 3)`，`zip(*by_i)` 与它逐行相等。两层都叫 `for`，转置后元素仍是合法元组，只是行列颠倒；下游按行聚合取到另一列，数值看着正常。",
+      "code": "\nimport sys\n\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\nA = [1, 2, 3]\nB = [\"a\", \"b\"]\n\n# 错一：内层可迭代对象是一个一次性生成器\ngen = (c for c in \"ab\")\nbad = [(i, c) for i in A for c in gen]\nprint(\"wrong_1 bad\", bad, \"| len\", len(bad), \"| expected\", len(A) * len(B))\n\n# 每轮外层都新建一个生成器才对；注意它写在推导式里面\ngood = [(i, c) for i in A for c in (c for c in \"ab\")]\nprint(\"wrong_1 good\", good, \"| len\", len(good))\n\n# 错二：拿推导式做副作用\nstash = []\nres = [stash.append(x) for x in range(4)]\nprint(\"wrong_2 res\", res, \"| stash\", stash, \"| len(res)\", len(res))\n\n# 错三：内外层写反，形状被转置\nby_i = [[(i, j) for j in B] for i in A]\nby_j = [[(i, j) for i in A] for j in B]\nprint(\"wrong_3 shapes\", (len(by_i), len(by_i[0])), (len(by_j), len(by_j[0])))\nprint(\"wrong_3 transposed_equal\", [list(r) for r in zip(*by_i)] == by_j)\n\nassert len(bad) == 2 and len(good) == 6\nassert res == [None, None, None, None] and stash == [0, 1, 2, 3]\nassert (len(by_i), len(by_i[0])) == (3, 2) and (len(by_j), len(by_j[0])) == (2, 3)\n",
+      "codeLang": "python",
+      "tips": [
+        "内层要遍历一次性对象（生成器、文件、`csv.reader`）时，在推导式里现场新建，或先 `list()` 落地。",
+        "副作用交给 `for` 循环；推导式收集到一串 `None`，基本就是 `elt` 里写了 `append` 这类返回 `None` 的调用。",
+        "二维结果先打印 `(len(rows), len(rows[0]))`，形状对了再谈内容。"
+      ],
+      "pitfalls": [
+        "用同一个生成器当内层 iter：结果少一半却不报错，容易被误诊成过滤条件写错。",
+        "`[lst.append(x) ...]` 之后继续用返回值列表，`None` 会一路传播到很远的地方。",
+        "把行列顺序当风格问题：形状从 `(3, 2)` 变 `(2, 3)` 后，逐行聚合的数仍然「看着正常」。"
+      ]
+    }
+  ]
+}

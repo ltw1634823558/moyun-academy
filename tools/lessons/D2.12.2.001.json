@@ -1,0 +1,85 @@
+{
+  "kp_id": "D2.12.2.001",
+  "sections": [
+    {
+      "title": "「平均 O(1)」要三个前提，最坏是 O(n)",
+      "body": "「哈希表查询 O(1)」省略了三样东西：**是期望值**、**给定负载因子**、**没算哈希开销**。补回来才是能用的版本：哈希均匀打散、负载因子 alpha 受控时，一次查找的期望探测在 1+alpha/2 量级；前提破了就是 O(n)。\n实测（10000 个 16 字节随机键，只数探测次数）：\n- 16384 桶，alpha=0.61：平均探测 **1.30**、最长桶 **5**；\n- 4096 桶，alpha=2.44：**2.23** / **12**；\n- 1024 桶，alpha=9.77：**5.90** / **21**。\n只改桶数，单次代价就差 **4.5 倍**：O(1) 是「alpha 有上限」的产物，不是结构自带的属性。\n第二层：哈希本身是 O(键长)。4 / 64 / 256 / 1024 字节的键，哈希 **12 / 192 / 768 / 3072** 步，加探测后单次操作 **13.1 / 193.1 / 769.1 / 3073.1** 步——键长涨 256 倍，代价涨 **234 倍**。严格的界是 O(1+|k|)：长键先摘要，才算把常数压回常数。",
+      "code": "# 一次查找的真实代价 = 哈希步数(3*键长) + 桶内探测次数\n# 本机实测: 10000 个 16 字节随机键\n#   m=16384 (alpha=0.61) mean=1.30 max_chain= 5\n#   m= 4096 (alpha=2.44) mean=2.23 max_chain=12\n#   m= 1024 (alpha=9.77) mean=5.90 max_chain=21\n# 键长 4/64/256/1024 的单次总步数 = 13.1 / 193.1 / 769.1 / 3073.1\nimport random\nimport statistics\n\nMASK = (1 << 64) - 1\n\n\ndef poly(key):\n    h, steps = 0, 0\n    for b in key:\n        h = (h * 131 + b) & MASK\n        steps += 3                      # 乘、加、掩码，每字节 3 步\n    return h, steps\n\n\ndef probes(keys, m):\n    buckets = [[] for _ in range(m)]\n    for k in keys:\n        buckets[poly(k)[0] % m].append(k)\n    out = []\n    for k in keys:\n        chain = buckets[poly(k)[0] % m]\n        for i, x in enumerate(chain, 1):\n            if x == k:\n                out.append(i)\n                break\n    return out, max(len(c) for c in buckets)\n\n\nrnd = random.Random(7)\nkeys = [rnd.randbytes(16) for _ in range(10000)]\nmean = {}\nfor m in (16384, 4096, 1024):\n    p, mx = probes(keys, m)\n    mean[m] = statistics.mean(p)\n    print(\"alpha=%5.2f m=%5d mean_probe=%.2f max_chain=%2d\"\n          % (len(keys) / m, m, mean[m], mx))\n\nprint()\ntotal = {}\nfor n in (4, 64, 256, 1024):\n    ks = [rnd.randbytes(n) for _ in range(2000)]\n    p, mx = probes(ks, 16384)\n    total[n] = 3 * n + statistics.mean(p)\n    print(\"key_len=%4d hash_steps=%4d total_steps=%7.1f\" % (n, 3 * n, total[n]))\n\nassert mean[1024] > 4 * mean[16384]      # 负载因子一涨，\"常数\"就没了\nassert total[1024] > 200 * total[4]      # 键长涨 256 倍，单次代价涨 234 倍\n",
+      "codeLang": "python",
+      "tips": [
+        "说 O(1) 时把 alpha 的上限一起说出来，只给一个大 O 等于没给条件。",
+        "长键先摘要再当键：把 O(键长) 的成本换成一次固定长度的摘要。",
+        "量化时画分布别画平均：同一批键换桶数，平均探测 1.30 变 5.90，最长桶 5 变 21。"
+      ],
+      "pitfalls": [
+        "把 `O(1)` 解释成「与元素个数无关」：它依赖 alpha，而 alpha 由元素个数和桶数共同决定。",
+        "拿 1024 字节的键做缓存键却不摘要，单次查找 3073 步还当成常数开销。",
+        "用不同 alpha 下的平均探测互相比较：先把 alpha 对齐，再谈快慢。"
+      ]
+    },
+    {
+      "title": "最坏情况真能造出来：n 个键钉进同一个桶",
+      "body": "这里的「最坏」不用搜索碰撞，可以直接解出来。整数键在 CPython 里 `hash(i) == i`（唯一例外 `hash(-1) == -2`），桶号就是 `i % B`：提交 `0, B, 2B, ...` 这 n 个数字，全部落进 0 号桶。实测 B=4096：\n- n=256：最长桶 **256**，命中平均 **128.5** 次比较，随机键 **1.03** 次，**125 倍**；\n- n=1024：**1024** / **512.5** / **1.13**，**453 倍**；\n- n=4096：**4096** / **2048.5** / **1.50**，**1366 倍**；未命中扫完整条链 **4096** 次。\n倍数随 n 线性上涨——这就是退化成链表：命中 (n+1)/2、未命中 n。\n**错误一：以为开了随机化哈希就与最坏情况无关。** 形态：接口收 JSON，`id` 是数字，直接当字典键，理由写「str 哈希有随机种子」。为什么容易发生：随机化只作用在 str/bytes 上，int/float/bool 的哈希是确定值（`hash(2**61) == 2**61`），而数字恰好最好构造；字符串键受保护、数字键裸奔，压测又只用随机键，两头都发现不了。",
+      "code": "# 整数键在 CPython 里 hash(i) == i（唯一例外 hash(-1) == -2）\n# 桶号就是 i % B，提交 0, B, 2B, ... 就能把 n 个键钉在 0 号桶\n# 本机实测（B=4096）:\n#   n= 256 max_bucket= 256 hit= 128.5 | random max=2 hit=1.03 ratio= 125x\n#   n=1024 max_bucket=1024 hit= 512.5 | random max=5 hit=1.13 ratio= 453x\n#   n=4096 max_bucket=4096 hit=2048.5 | random max=6 hit=1.50 ratio=1366x\nimport random\n\nB = 4096\n\n\ndef chain_stats(keys, m=B):\n    cnt = [0] * m\n    for k in keys:\n        cnt[k % m] += 1\n    max_bucket = max(cnt)\n    # 命中一个键平均要扫的桶内项数：桶长 s 的桶贡献 s*(s+1)/2 次比较\n    hit = sum(s * (s + 1) // 2 for s in cnt) / len(keys)\n    return max_bucket, hit\n\n\nprint(\"hash(7)=%d hash(4096)=%d hash(-1)=%d\" % (hash(7), hash(4096), hash(-1)))\n\nrnd = random.Random(11)\nfor n in (256, 1024, 4096):\n    crafted = [i * B for i in range(n)]          # 攻击者提交的数字 id\n    mx, hit = chain_stats(crafted)\n    rk = [rnd.randrange(10 ** 9) for _ in range(n)]\n    rmx, rhit = chain_stats(rk)\n    print(\"n=%5d max_bucket=%4d hit=%7.1f | random max=%d hit=%.2f | ratio=%4.0fx\"\n          % (n, mx, hit, rmx, rhit, hit / rhit))\n    assert mx == n                               # 一个桶吃掉了全部键\n    assert abs(hit - (n + 1) / 2) < 1e-9         # 命中代价 (n+1)/2\n    assert hit / rhit > 100\n\nprint(\"bucket 0 holds %d keys, a miss there scans all of them\" % len(crafted))\n",
+      "codeLang": "python",
+      "tips": [
+        "先确认键的运行时类型：int/float/bool/None 的哈希是确定值，随机化兜不住。",
+        "退化代价写具体数：(n+1)/2 与 n，比写一句 O(n) 更能让评审看懂。",
+        "对外接口把数字 ID 当键时，先加一次固定盐再哈希，别指望运行时随机化。"
+      ],
+      "pitfalls": [
+        "以为 `PYTHONHASHSEED` 保护所有键类型：它只改 str/bytes 的哈希。",
+        "用随机键压测通过就认定抗退化：随机输入永远不会自己挤成一个桶。",
+        "混淆命中与未命中的代价：未命中要扫完 n 项，而不是平均 n/2 项。"
+      ]
+    },
+    {
+      "title": "防线一：随机种子让「离线构造」失效",
+      "body": "字符串键有另一道防线：CPython 3.4 起 `hash(str)` 是带随机种子的 SipHash，种子每个进程重取一次。同一批「知道 base=131 才构造得出来」的 4096 个同桶键：\n- 固定基数 131 的多项式哈希：最长桶 **4096**，命中平均 **2048.5** 次；\n- 换成内置 `hash()`：最长桶 **6**，命中平均 **1.50** 次；\n- 换 `PYTHONHASHSEED`，**4093/4096** 个键的桶号变了；两次都不设种子时几乎全变（每次不同，实测落在 4092 到 4096）。\n随机化买到的**不是**更均匀的分布（1.50 与随机键基线 1.50 同一量级），而是「离线构造失效」：构造依赖种子，攻击者只能在线逐个探测。\n代价是真的：哈希跨进程不可复现，所以 `hash()` 不能进数据库当分片号或缓存键——重启后整片错位；要「不可预测但可复现」就用 `blake2b(key, salt=...)` 或 `hmac`，付一次摘要换稳定。",
+      "code": "# 固定基数 131：知道 base 就能解方程，4096 个键全进 0 号桶\n# 本机实测:\n#   fixed poly     max_bucket=4096 hit=2048.5\n#   hash(str) s=0  max_bucket=   6 hit=1.50\n#   hash(str) s=1  max_bucket=   6 hit=1.50\n#   换种子: 4093/4096 个键的桶号变了; 不设种子的两次进程几乎全变(每次不同, 实测 4092~4096)\nimport json\nimport os\nimport subprocess\nimport sys\n\nMASK = (1 << 64) - 1\nB = 4096\nBASE = 131\n\n# 子进程自己重造同一批键，用内置 hash 报出桶号：键不变，哈希随种子变\nCHILD = r\"\"\"\nimport json\nMASK = (1 << 64) - 1\nB, BASE = 4096, 131\nkeys = []\nfor i in range(B):\n    prefix = (\"user-%d-\" % i).encode()\n    h = 0\n    for ch in prefix:\n        h = (h * BASE + ch) & MASK\n    for b1 in range(256):\n        b2 = (0 - h * BASE * BASE - b1 * BASE) % B\n        if b2 < 256:\n            keys.append(prefix + bytes((b1, b2)))\n            break\nprint(json.dumps([hash(k) % B for k in keys]))\n\"\"\"\n\n\ndef poly(key):\n    h = 0\n    for b in key:\n        h = (h * BASE + b) & MASK\n    return h % B\n\n\ndef crafted():\n    keys = []\n    for i in range(B):\n        prefix = (\"user-%d-\" % i).encode()\n        h = 0\n        for ch in prefix:\n            h = (h * BASE + ch) & MASK\n        for b1 in range(256):\n            b2 = (0 - h * BASE * BASE - b1 * BASE) % B\n            if b2 < 256:\n                keys.append(prefix + bytes((b1, b2)))\n                break\n    return keys\n\n\ndef stats(buckets):\n    cnt = [0] * B\n    for x in buckets:\n        cnt[x] += 1\n    return max(cnt), sum(s * (s + 1) // 2 for s in cnt) / len(buckets)\n\n\nkeys = crafted()\nmx, hit = stats([poly(k) for k in keys])\nprint(\"fixed poly     crafted=%d max_bucket=%4d hit=%.1f\" % (len(keys), mx, hit))\n\n\ndef run(seed):\n    env = dict(os.environ)\n    if seed is None:\n        env.pop(\"PYTHONHASHSEED\", None)\n    else:\n        env[\"PYTHONHASHSEED\"] = str(seed)\n    out = subprocess.run([sys.executable, \"-c\", CHILD],\n                         capture_output=True, text=True, check=True, env=env)\n    return json.loads(out.stdout)\n\n\ns0, s1, u1, u2 = run(0), run(1), run(None), run(None)\nprint(\"hash(str) s=0  max_bucket=%4d hit=%.2f\" % stats(s0))\nprint(\"hash(str) s=1  max_bucket=%4d hit=%.2f\" % stats(s1))\nprint(\"buckets changed seed0->seed1: %d/%d\"\n      % (sum(1 for a, b in zip(s0, s1) if a != b), len(s0)))\nprint(\"buckets changed unset->unset: %d/%d\"\n      % (sum(1 for a, b in zip(u1, u2) if a != b), len(u1)))\n\nassert (mx, hit) == (4096, 2048.5)           # 已知哈希 = 一条链\nassert stats(s0)[0] <= 12 and stats(s1)[0] <= 12\nassert sum(1 for a, b in zip(s0, s1) if a != b) >= 4000\n",
+      "codeLang": "python",
+      "tips": [
+        "随机化哈希的价值是让构造依赖种子，不是让分布更均匀——别拿方差去论证它的作用。",
+        "需要跨进程稳定就用 `blake2b(key, salt=...)`，别把 `hash()` 当稳定哈希。",
+        "换种子跑一次回归：同一批键的桶号变化比例几分钟就能量出来（实测 4093/4096）。"
+      ],
+      "pitfalls": [
+        "把 `hash()` 存进数据库当分片号或缓存键：重启后同一批键落到别处。",
+        "以为换了种子就防住整数键：`hash(int)` 与种子无关。",
+        "把随机化当抗碰撞：种子只让构造变贵，不阻止碰撞。"
+      ]
+    },
+    {
+      "title": "防线二：桶内转红黑树，8 和 64 是一对条件",
+      "body": "库层面走的是另一条路：**桶内条目超过阈值就转红黑树**。Java 8 的 `HashMap` 是 `TREEIFY_THRESHOLD=8` 且 `table.length >= MIN_TREEIFY_CAPACITY=64` 才树化，表还小就先 `resize()`。实测 4096 个同桶键：\n- 链表：命中 **2048.5** 次比较，未命中 **4096** 次；\n- 红黑树：命中平均 **11.50** 次、最深 **22** 次（2*log2(4097)=24 的上界内），差 **178 倍**。\n代价三条：树节点比链表多 `left/right/parent` 和颜色位；4096 次插入实测 **75827** 次比较、**4074** 次旋转；常数更大，桶短时树反而慢——阈值取 8 而非 2 是权衡。\n**错误二：以为扩容能压住退化。** 形态：监控只看 `size/capacity < 0.75`，链一长就扩容。为什么容易发生：负载因子被当成唯一的健康指标。实测桶数从 16 加到 8192，最长桶始终 **4096**、命中比较始终 **2048.5**——同桶的键在任何 2 的幂桶数下都还在同一个桶；扩容摊平的是桶与桶之间的拥挤，治不了桶内部的重复。",
+      "code": "# 模拟 Java 8 HashMap 的桶内树化：链表 >= 8 且 table >= 64 才转红黑树\n# 本机实测（4096 个同桶键）:\n#   链表  hit_cmp=2048.5  miss_cmp=4096\n#   红黑树 insert_cmp=75827 rotations=4074 lookup mean=11.50 max=22\n#   桶数 16/64/512/4096/8192 下 max_bucket 恒为 4096\nimport statistics\n\nRED, BLACK = 0, 1\n\n\nclass TN:\n    __slots__ = (\"k\", \"c\", \"l\", \"r\", \"p\")\n\n    def __init__(self, k):\n        self.k = k\n        self.c = RED\n        self.l = None\n        self.r = None\n        self.p = None\n\n\nclass RB:\n    def __init__(self):\n        self.root = None\n        self.cmp = 0\n        self.rot = 0\n\n    def _left(self, x):\n        y = x.r\n        x.r = y.l\n        if y.l is not None:\n            y.l.p = x\n        y.p = x.p\n        if x.p is None:\n            self.root = y\n        elif x is x.p.l:\n            x.p.l = y\n        else:\n            x.p.r = y\n        y.l = x\n        x.p = y\n        self.rot += 1\n\n    def _right(self, x):\n        y = x.l\n        x.l = y.r\n        if y.r is not None:\n            y.r.p = x\n        y.p = x.p\n        if x.p is None:\n            self.root = y\n        elif x is x.p.r:\n            x.p.r = y\n        else:\n            x.p.l = y\n        y.r = x\n        x.p = y\n        self.rot += 1\n\n    def insert(self, k):\n        z, y, x = TN(k), None, self.root\n        while x is not None:\n            y = x\n            self.cmp += 1\n            if k < x.k:\n                x = x.l\n            elif k > x.k:\n                x = x.r\n            else:\n                return\n        z.p = y\n        if y is None:\n            self.root = z\n        elif k < y.k:\n            y.l = z\n        else:\n            y.r = z\n        self._fix(z)\n\n    def _fix(self, z):\n        while z.p is not None and z.p.c == RED:\n            gp = z.p.p\n            if z.p is gp.l:\n                u = gp.r\n                if u is not None and u.c == RED:\n                    z.p.c, u.c, gp.c = BLACK, BLACK, RED\n                    z = gp\n                else:\n                    if z is z.p.r:\n                        z = z.p\n                        self._left(z)\n                    z.p.c, gp.c = BLACK, RED\n                    self._right(gp)\n            else:\n                u = gp.l\n                if u is not None and u.c == RED:\n                    z.p.c, u.c, gp.c = BLACK, BLACK, RED\n                    z = gp\n                else:\n                    if z is z.p.l:\n                        z = z.p\n                        self._right(z)\n                    z.p.c, gp.c = BLACK, RED\n                    self._left(gp)\n        self.root.c = BLACK\n\n    def find_cmp(self, k):\n        c, x = 0, self.root\n        while x is not None:\n            c += 1\n            if k < x.k:\n                x = x.l\n            elif k > x.k:\n                x = x.r\n            else:\n                return c\n        return c\n\n    def walk(self):\n        out, st, x = [], [], self.root\n        while st or x is not None:\n            while x is not None:\n                st.append(x)\n                x = x.l\n            x = st.pop()\n            out.append(x.k)\n            x = x.r\n        return out\n\n\nN = 4096\nkeys = [i * 8192 for i in range(N)]      # 全部等于 0 (mod 8192)\nprint(\"chain : max_bucket=%4d hit_cmp=%7.1f miss_cmp=%d\" % (N, (N + 1) / 2, N))\n\nt = RB()\nfor k in keys:\n    t.insert(k)\ncmp = [t.find_cmp(k) for k in keys]\nprint(\"tree  : insert_cmp=%d rotations=%d\" % (t.cmp, t.rot))\nprint(\"tree  : lookup mean=%.2f max=%d sorted_ok=%s\"\n      % (statistics.mean(cmp), max(cmp), t.walk() == sorted(keys)))\nprint(\"hit cost ratio chain/tree = %.0fx\" % (((N + 1) / 2) / statistics.mean(cmp)))\n\n\ndef chain_max(keys, m):\n    cnt = [0] * m\n    for k in keys:\n        cnt[k % m] += 1\n    return max(cnt), sum(s * (s + 1) // 2 for s in cnt) / len(keys)\n\n\nfor m in (16, 64, 512, 4096, 8192):\n    mx, hit = chain_max(keys, m)\n    print(\"m=%5d max_bucket=%4d hit_cmp=%7.1f treeify_allowed=%s\"\n          % (m, mx, hit, m >= 64))\n\nassert abs((N + 1) / 2 - 2048.5) < 1e-9\nassert 10 <= statistics.mean(cmp) <= 13      # O(log n)，不是 O(n)\nassert t.walk() == sorted(keys)\nassert all(chain_max(keys, m)[0] == N for m in (16, 64, 512, 4096, 8192))\n",
+      "codeLang": "python",
+      "tips": [
+        "阈值要连条件一起记：8 与 64 是一对，表小于 64 时先扩容再说树化。",
+        "树化的收益是 O(n) 变 O(log n)，成本是每节点多两个指针加颜色位，还要维护平衡。",
+        "模拟成本只用比较和旋转计数，不要计时：计时的噪声会把 178 倍淹掉。"
+      ],
+      "pitfalls": [
+        "只记住「超过 8 个就转红黑树」，漏掉 `table >= 64` 这个前置条件。",
+        "指望扩容解决同桶：桶数 16 加到 8192，最长桶还是 4096。",
+        "自己实现时把树化阈值设成 1 或 2：短桶上树，常数比链表还差。"
+      ]
+    },
+    {
+      "title": "验收要构造最坏输入看尾部，不看平均值",
+      "body": "结论按「键谁控制」分流：\n- **键由外部输入决定**（公网 API、上传文件名、查询串、第三方 ID）：必须用运行时随机化哈希，或对键加盐、先摘要；不能写 `sum(bytes) % B`、`k % B` 这类可预测哈希。\n- **键来自内部有限集合**（枚举、自增生成器、内部常量表）：可以接受「平均 O(1)」，但要写明三个前提——均匀哈希、alpha 有上限、键不可由外部构造。前提一变，结论就得重算。\n验收比结论更容易写错：要构造最坏输入看**尾部**。实测 100 万随机键 + 4096 个同桶键（占 **0.41%**，2^20 桶，alpha=0.96）：\n- 全部键：平均探测 **9.83**、p50 **1**、p99 **4**、p99.9 **3092**、max **4096**；\n- 随机键单独看：平均 **1.48**、最长桶 **8**。\n**错误三：拿平均值或 p99 验收。** 形态：压测只喂随机键，报告写「平均 9.8 次探测，健康」。为什么容易发生：攻击键只占 0.41%，平均值被 100 万条正常样本稀释到个位数，p99 甚至还是 4——退化完整地藏在 p99.9 和 max 里。监控同理：盯「最长桶 > 8」比盯「平均链长 < 2」有用。",
+      "code": "# 混合负载：100 万随机键 + 4096 个同桶键（占 0.41%），表 2^20 桶\n# 本机实测:\n#   random  mean_probe=1.48 max_chain=8\n#   crafted mean_probe=2048.5\n#   all     mean=9.83 p50=1 p99=4 p99.9=3092 max=4096\nimport random\nimport statistics\n\nrnd = random.Random(2026)\nM = 1 << 20\n\n\ndef probes(keys, m=M):\n    buckets = {}\n    for k in keys:\n        buckets.setdefault(k % m, []).append(k)\n    out = []\n    for k in keys:\n        chain = buckets[k % m]\n        for i, x in enumerate(chain, 1):\n            if x == k:\n                out.append(i)\n                break\n    return out, max(len(c) for c in buckets.values())\n\n\nNR, NC = 1000000, 4096\npr, maxr = probes([rnd.getrandbits(62) for _ in range(NR)])\npc, maxc = probes([i * M for i in range(NC)])\nallp = sorted(pr + pc)\n\n\ndef pct(p):\n    return allp[min(len(allp) - 1, int(len(allp) * p))]\n\n\nprint(\"keys=%d alpha=%.2f\" % (NR + NC, (NR + NC) / M))\nprint(\"random  mean_probe=%.2f max_chain=%d\" % (statistics.mean(pr), maxr))\nprint(\"crafted mean_probe=%.1f max_chain=%d\" % (statistics.mean(pc), maxc))\nprint(\"all     mean=%.2f p50=%d p99=%d p99.9=%d max=%d\"\n      % (statistics.mean(allp), pct(0.50), pct(0.99), pct(0.999), allp[-1]))\nprint(\"crafted share=%.2f%%\" % (100.0 * NC / (NR + NC)))\n\nassert maxc == NC                      # 一个桶装下全部攻击键\nassert pct(0.99) < 10                  # p99 看着健康\nassert allp[-1] == NC                  # 真相在尾部\nassert 9 <= statistics.mean(allp) <= 11\n",
+      "codeLang": "python",
+      "tips": [
+        "按「键谁控制」分流，别一刀切说安全或不安全。",
+        "验收脚本固定三组输入：全同桶、共享长前缀、随机基线，三组都要过。",
+        "监控盯最长桶：它是最早出现退化信号的地方，平均值最晚。"
+      ],
+      "pitfalls": [
+        "用随机键压测的平均延迟当验收结论。",
+        "只报 p99：0.41% 的攻击键能让 p99 保持 4 而 max 到 4096。",
+        "文档写「O(1)」却不写前提，换了键来源也没人回头重算。"
+      ]
+    }
+  ]
+}
