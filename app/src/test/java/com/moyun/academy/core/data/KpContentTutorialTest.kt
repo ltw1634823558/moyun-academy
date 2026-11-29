@@ -99,7 +99,10 @@ class KpContentTutorialTest {
         // 抓取器依然只动 sections，这条不变量没变；它只是让「生成 vs 人工」
         // 可区分，从而生成器能安全跳过人工正文、重跑保持幂等。
         val content = load()
-        val allowed = setOf("title", "concept", "keyPoints", "sections", "generated")
+        //
+        // `manual` 是 tools/merge_lessons.py 写的标记：该条讲义由人工撰写并合并。
+        // 它与 `generated` 互斥，供 audit 区分「人工精写 / 自动生成」；抓取器同样不写它。
+        val allowed = setOf("title", "concept", "keyPoints", "sections", "generated", "manual")
         content.forEach { (kpId, node) ->
             val keys = node.keys
             check(allowed.containsAll(keys)) {
