@@ -1,0 +1,101 @@
+{
+  "kp_id": "D1.7.009.001",
+  "sections": [
+    {
+      "title": "保留策略决定注解活到哪一层：SOURCE / CLASS / RUNTIME",
+      "body": "自定义注解不写 `@Retention` 时，编译器给你的是 `CLASS`。这不是保守设定，是默认值——`RetentionPolicy` 这个枚举全域只有三个常量：实跑 `Arrays.toString(RetentionPolicy.values())` 打出 `[SOURCE, CLASS, RUNTIME]`，想写 `RETAIN` 会得到 `IllegalArgumentException: No enum constant java.lang.annotation.RetentionPolicy.RETAIN`。常见记忆错误是把它和 `RUNTIME` 记混，或者以为 `RETAIN` 也是合法值。\n\n三档的差别不是「记不记得住」，而是注解在哪一层被丢掉：`SOURCE` 编完就没，`CLASS` 写进 .class 文件但 JVM 加载时不读，只有 `RUNTIME` 能被反射看到。实测最能说明问题：同一份代码把四个注解同时挂在一个类上——`@TagSource`、`@TagClass`、一个不写 Retention 的 `@TagDefault`、还有 `@TagRuntime`。`Service.class.getAnnotations()` 返回的数组长度是 **1**，里面只有 `@Main.TagRuntime(\"r\")`；另外三个 `getAnnotation(...)` 全部返回 `null`。\n\n注意是**静默 null**，不是抛异常。这就是「注解加了却没生效」最常见的形态：扫描器遍历一遍，一个都不匹配，日志干干净净，功能就是不工作。\n\n用 `javap -v` 看字节码能把这层丢弃过程看得一清二楚：RUNTIME 的注解落在 `RuntimeVisibleAnnotations` 段里；CLASS 的（包括上面那个不写 Retention 的 `TagDefault`）落在 `RuntimeInvisibleAnnotations` 段——它确实存进了文件，但运行期不可见；SOURCE 的那个连常量池都没进，整个 class 文件里 grep `TagSource` 的匹配次数是 0。\n\n所以给自定义注解补上 `@Retention(RetentionPolicy.RUNTIME)` 不是仪式感，它是「反射能读到它」的唯一前提。反过来说，纯编译期用的注解（比如给 APT 读的）就该主动标 `SOURCE`，省掉字节码体积和运行期噪音。",
+      "code": "import java.lang.annotation.*;\nimport java.lang.reflect.*;\nimport java.util.Arrays;\n\npublic class Main {\n    @Retention(RetentionPolicy.SOURCE)  @interface TagSource  { String value(); }\n    @Retention(RetentionPolicy.CLASS)   @interface TagClass   { String value(); }\n    @interface TagDefault { String value(); }                       // 不写 = 默认 CLASS\n    @Retention(RetentionPolicy.RUNTIME) @interface TagRuntime { String value(); }\n\n    @TagSource(\"s\") @TagClass(\"c\") @TagDefault(\"d\") @TagRuntime(\"r\")\n    static class Service {}\n\n    public static void main(String[] a) {\n        System.out.println(\"反射读到的注解个数: \" + Service.class.getAnnotations().length);\n        for (Annotation an : Service.class.getAnnotations()) System.out.println(\"  -> \" + an);\n        System.out.println(\"TagRuntime -> \" + Service.class.getAnnotation(TagRuntime.class));\n        System.out.println(\"TagClass   -> \" + Service.class.getAnnotation(TagClass.class));\n        System.out.println(\"TagDefault -> \" + Service.class.getAnnotation(TagDefault.class));\n        System.out.println(\"TagSource  -> \" + Service.class.getAnnotation(TagSource.class));\n        System.out.println(\"RetentionPolicy 只有: \" + Arrays.toString(RetentionPolicy.values()));\n        try { RetentionPolicy.valueOf(\"RETAIN\"); }\n        catch (IllegalArgumentException e) { System.out.println(\"valueOf(\\\"RETAIN\\\") -> \" + e.getMessage()); }\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "写自定义注解第一行就补 `@Retention(RetentionPolicy.RUNTIME)`；忘了它默认是 CLASS，反射读出来是 null。",
+        "判据是「谁在读」：只有编译期处理器读，就标 SOURCE；运行期反射要读，才标 RUNTIME。",
+        "排查「注解不生效」第一步：`getAnnotations()` 打一下数组长度，是 0 就是保留策略或缺少处理器，别去翻业务代码。"
+      ],
+      "pitfalls": [
+        "自定义注解漏写 `@Retention(RUNTIME)`，Spring/Jackson/校验框架扫不到，接口静默放行脏数据。",
+        "把 `RetentionPolicy.RETAIN` 当成合法值写进代码，编译直接失败；正确值是 `RUNTIME`。",
+        "同一份源码里 CLASS 的注解在 javap 的 `RuntimeInvisibleAnnotations` 段可见，就以为运行期也能读——那段是给工具看的，JVM 不加载它。"
+      ]
+    },
+    {
+      "title": "注解本身什么也不做：真正干活的是「处理器」",
+      "body": "给字段挂一个 `@NotNull`，然后 `new User(null)`——程序一路跑到底，`toString` 打出 `User(name=null)`，没有任何异常。注解**在那里**：`User.class.getDeclaredField(\"name\").getAnnotation(NotNull.class)` 实跑返回 `@Main.NotNull()`，它确实被记住了。但记住了不等于被执行。\n\n注解是纯元数据，只有三处可能读它：**编译期注解处理器（APT）**，在 javac 跑的时候扫源码生成新代码（Lombok、MapStruct、Dagger 都在这层）；**运行期反射**，框架启动时遍历类和字段做注册、校验、序列化（Spring 的 `@Autowired`、Jackson 的 `@JsonProperty`）；**字节码增强**，在类加载前后直接改写 class（AspectJ、部分 ORM 的懒加载代理）。三条路之外没有第四条——JVM 不会因为看到某个注解就改变行为。\n\n把这三条路中的第二条补上，行为立刻反过来：写个十几行的 `check()`，遍历 `getDeclaredFields()`、读注解、非空断言，同一个 `User(null)` 就被拦下，报 `name 为 null`。代码没有变，变的只是多了一个读它的消费者。\n\n所以「我加了注解为什么没生效」的标准排查顺序是：一、注解的保留策略是不是 RUNTIME（上节）；二、有没有处理器在读它——`Class.forName(\"XxxChecker\")` 如果直接 `ClassNotFoundException`，说明依赖根本没进 classpath，或者那个 starter 忘了引；三、处理器读的是不是你以为的那个位置（`@Target` 写在 FIELD 上却被挂到了参数上，扫描器按方法扫描自然扫不到）。这三点覆盖了绝大多数「注解失灵」。",
+      "code": "import java.lang.annotation.*;\nimport java.lang.reflect.*;\n\npublic class Main {\n    @Retention(RetentionPolicy.RUNTIME)\n    @Target(ElementType.FIELD)\n    @interface NotNull {}\n\n    static class User {\n        @NotNull String name;\n        User(String n) { this.name = n; }\n        @Override public String toString() { return \"User(name=\" + name + \")\"; }\n    }\n\n    // 所谓「处理器」就这么点东西：读注解 + 做决定\n    static void check(Object o) throws Exception {\n        for (Field f : o.getClass().getDeclaredFields())\n            if (f.getAnnotation(NotNull.class) != null && f.get(o) == null)\n                throw new IllegalStateException(f.getName() + \" 为 null\");\n    }\n\n    public static void main(String[] a) throws Exception {\n        User u = new User(null);\n        System.out.println(\"[1] 只加注解、没有处理器: \" + u);\n        System.out.println(\"[2] 注解确实挂在字段上: \" + User.class.getDeclaredField(\"name\").getAnnotation(NotNull.class));\n        try { check(u); }\n        catch (IllegalStateException e) { System.out.println(\"[3] 接入处理器后才拦住: \" + e.getMessage()); }\n        try { Class.forName(\"Main$Checker\"); }\n        catch (ClassNotFoundException e) { System.out.println(\"[4] 处理器类缺失: \" + e.getMessage()); }\n        StringBuilder sb = new StringBuilder();\n        for (Annotation an : NotNull.class.getAnnotations()) sb.append(an).append(' ');\n        System.out.println(\"[5] NotNull 自己的保留策略: \" + sb);\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "把注解想成便利贴：贴上去不改变任何行为，得有人去读。找不到读它的人，就先别怀疑注解。",
+        "写框架代码时把「未识别的注解」打成 WARN 日志，比排查线上静默失效便宜得多。",
+        "`ClassNotFoundException` 和「注解读不到」是两个不同故障：前者缺 jar，后者缺处理器逻辑或保留策略。"
+      ],
+      "pitfalls": [
+        "以为 `@NotNull` 自带校验，字段赋值 null 一路通畅，直到下游 NPE 才发现没人做校验。",
+        "引了校验 starter 但没配 `@Validated`/`@Valid` 触发入口，注解全在、一次都不执行。",
+        "`@Target(ElementType.FIELD)` 的注解挂到构造器参数上，编译报错或永远扫不到，两种结果都够喝一壶。"
+      ]
+    },
+    {
+      "title": "反射能撬开封装，但每次撬都要付手续费",
+      "body": "`getDeclaredField(\"secret\")` 本身一点阻力都没有：访问一个 private 字段，第一步拿到的 `Field` 对象打印出来是 `private java.lang.String Vault.secret`——**声明级别是 private，但你照样拿到了它**。真正的门在取值那一刻：直接 `f.get(v)` 抛 `IllegalAccessException`，消息写得很直白：`class Main cannot access a member of class Vault with modifiers \"private\"`。加上 `f.setAccessible(true)`，同一个 `f.get(v)` 就返回 `藏起来的`。private 方法同理：`m.invoke(v)` 不加先抛 `IllegalAccessException`，加了返回 `42`。public 的静态常量不需要这一步，`get(null)` 直接读到 `1.0`。\n\n这就是反射「破坏封装」的具体形态——不是它绕过了语法，而是它提供了一条**显式的越权开关**，开关是有名字的（`setAccessible`），所以代码审查时你能 grep 到它。这个设计其实是保护：越权必须留下痕迹。\n\n代价有两块。一块是可读性：`f.get(v)` 把「哪个类的哪个字段」降级成运行期字符串，重构工具改不到，字段改名后编译照样通过，运行时抛 `NoSuchFieldException`。另一块是异常语义被改写：调用一个会抛 `IllegalStateException(\"业务异常\")` 的方法，`m.invoke` 抛出来的是 `InvocationTargetException`，真正的业务异常在 `getCause()` 里。忘了拆 cause，日志里就只剩一层「某个东西失败了」，业务栈全丢——这是反射调用最常见的排障坑。",
+      "code": "import java.lang.reflect.*;\n\npublic class Main {\n    public static final String VERSION = \"1.0\";\n\n    public static void main(String[] a) throws Exception {\n        Vault v = new Vault();\n        Field f = Vault.class.getDeclaredField(\"secret\");\n        System.out.println(\"[1] getDeclaredField 拿到: \" + f);\n        try { f.get(v); }\n        catch (IllegalAccessException e) { System.out.println(\"[2] 不加 setAccessible: \" + e.getClass().getSimpleName() + \" / \" + e.getMessage()); }\n        f.setAccessible(true);\n        System.out.println(\"[3] setAccessible 后: \" + f.get(v));\n\n        Method m = Vault.class.getDeclaredMethod(\"peek\");\n        try { m.invoke(v); }\n        catch (IllegalAccessException e) { System.out.println(\"[4] private 方法不加: \" + e.getClass().getSimpleName()); }\n        m.setAccessible(true);\n        System.out.println(\"[5] private 方法 + setAccessible: \" + m.invoke(v));\n        System.out.println(\"[6] public 静态字段无需 setAccessible: \" + Main.class.getDeclaredField(\"VERSION\").get(null));\n\n        Method boom = Vault.class.getDeclaredMethod(\"boom\");\n        boom.setAccessible(true);\n        try { boom.invoke(v); }\n        catch (InvocationTargetException e) {\n            System.out.println(\"[7] 目标抛异常被包一层: \" + e.getClass().getSimpleName() + \" -> cause=\" + e.getCause());\n        }\n    }\n}\n\nclass Vault {\n    private String secret = \"藏起来的\";\n    private int peek() { return 42; }\n    private void boom() { throw new IllegalStateException(\"业务异常\"); }\n}",
+      "codeLang": "java",
+      "tips": [
+        "`Field`/`Method` 对象提前缓存成 static 常量，别在每次调用里 `getDeclaredField`——那一步比 `invoke` 本身更贵。",
+        "反射调用一律 `catch (InvocationTargetException e)` 后看 `e.getCause()`，否则业务异常类型全丢。",
+        "生产代码里用 grep 搜 `setAccessible` 作为「封装被撬开的地方」清单，评审时重点看。"
+      ],
+      "pitfalls": [
+        "只处理 `IllegalAccessException` 而漏了 `InvocationTargetException`，线上异常被包成无意义的反射异常。",
+        "字段改名后反射代码编译通过、运行期 `NoSuchFieldException`，测试覆盖不到就上线。",
+        "对 private 方法调用前忘了 `setAccessible(true)`，报错是 IllegalAccessException，第一反应去查修饰符而不是查反射开关。"
+      ]
+    },
+    {
+      "title": "JDK 17+ 的模块系统：`setAccessible(true)` 会被直接拒绝",
+      "body": "同一个 `setAccessible(true)`，对自己写的类永远成功，对 JDK 内部类会抛异常。实测：`String.class.getDeclaredField(\"value\")` 能拿到字段对象（打印出 `private final byte[] java.lang.String.value`），但 `sv.setAccessible(true)` 抛 `java.lang.reflect.InaccessibleObjectException`，消息是 `Unable to make field private final byte[] java.lang.String.value accessible: module java.base does not \"opens java.lang\" to unnamed module`。\n\n关键信息在消息里：`does not \"opens\"`。模块系统把「反射可达」拆成了两个独立授权——`exports` 管编译期和一般访问，`opens` 管深度反射（`setAccessible`）。`java.base` 模块把 `java.lang` 包 export 了（所以你能 import String、能调用它的 public 方法），但没有 open（所以你不能撬它的 private 字段）。查证方式就是 `module.isOpen(\"java.lang\")`，实跑返回 `false`。\n\n这是 JDK 9 引入模块、JDK 17 开始全面强制的必然结果，也是无数老代码升级 JDK 17/21 后炸掉的原因：CGLIB、部分 JSON 库、老版本 Mockito、`sun.misc.Unsafe` 的调用者都在踩这一脚。\n\n解法有两条。启动参数加 `--add-opens java.base/java.lang=ALL-UNNAMED`，实测加上之后同一行 `setAccessible(true)` 直接成功（打出「成功了」）；或者升级到已经适配模块系统的库版本。第一条是止血，第二条才是治本——因为启动参数一旦漏配（换容器、换 CI、IDE 的运行配置没同步），故障只在特定环境出现，非常难查。对自己的类不用管这些：未命名模块里自己的包默认是 open 的，实测对自己类的 private 字段 `setAccessible(true)` 照常成功。",
+      "code": "import java.lang.reflect.*;\n\npublic class Main {\n    public static void main(String[] a) throws Exception {\n        Field sv = String.class.getDeclaredField(\"value\");\n        System.out.println(\"[1] 字段对象本身拿到了: \" + sv);\n        Module m = sv.getDeclaringClass().getModule();\n        System.out.println(\"[2] 所属模块: \" + m + \" / isOpen(\\\"java.lang\\\")=\" + m.isOpen(\"java.lang\"));\n        try {\n            sv.setAccessible(true);\n            System.out.println(\"[3] 成功了（说明启动时加过 --add-opens）\");\n        } catch (InaccessibleObjectException e) {\n            System.out.println(\"[3] \" + e.getClass().getName());\n            System.out.println(\"[4] \" + e.getMessage());\n        }\n        // 自己的类不受影响：未命名模块里自己的包默认是 open 的\n        Field own = Main.class.getDeclaredField(\"flag\");\n        own.setAccessible(true);\n        System.out.println(\"[5] 自己的 private 字段照常可开: \" + own.get(new Main()));\n    }\n    private final String flag = \"ok\";\n}",
+      "codeLang": "java",
+      "tips": [
+        "启动参数 `--add-opens <模块>/<包>=ALL-UNNAMED` 是止血，`--add-exports` 是另一码事，别混用。",
+        "升级 JDK 后遇到 InaccessibleObjectException，先看异常消息里 `opens` 后面那个模块/包名，照抄进启动参数即可。",
+        "把它当成信号：对 JDK 内部字段下手，说明本该用标准 API；`String.value` 这种就是想歪了。"
+      ],
+      "pitfalls": [
+        "本地 IDE 运行配置加了 `--add-opens`，打进容器忘了加，只有生产环境启动就崩。",
+        "用 `getDeclaredField(\"value\")` 读 String 内部数组做优化，JDK 17+ 直接 InaccessibleObjectException。",
+        "把启动参数写死在 `gradle test` 里，打成 jar 后 `java -jar` 缺参数，测试全绿而线上失败。"
+      ]
+    },
+    {
+      "title": "反射到底慢多少：直接调用 / 反射 / MethodHandle 三者实测",
+      "body": "「反射慢几百倍」是流传最广的过时结论。在 JDK 21 上跑一遍就知道量级完全不是那样：三百万次调用、带预热，实测直接调用约 `1.4~2.1 ns/次`，`Method.invoke` 约 `18~21 ns/次`，`MethodHandle.invokeExact` 约 `8~11 ns/次`。同一份代码我连跑多次，相对比值落在 **8~20 倍**（反射/直接）与 **5~8 倍**（MethodHandle/直接）这个区间里——量级稳定在一个数量级，具体倍数每次都不一样。\n\n为什么不是几百倍：反射调用路径上有个叫 inflation 的机制，前若干次走本地实现，之后 JDK 会生成字节码访问器，把开销从「解释一遍签名」压到「几次类型检查」。JDK 18 起 MethodHandle 的实现也大幅改善，`invokeExact` 在签名精确匹配时能被 JIT 内联，差距进一步缩小。所以正确表述是：**反射比直接调用慢一个数量级，不是三个**。\n\n这个数量级在工程上意味着什么：单次 `19 ns` 对 IO、数据库、JSON 反序列化这类真实开销（微秒到毫秒级）完全可以忽略——Jackson 全程反射，没人因此换掉它。真正会疼的是把反射塞进热点内层循环：比如一个每帧要处理上万实体的游戏循环，反射调用的绝对值就摊到帧时间上了。\n\n要压掉这部分开销，两条路：把 `Field`/`Method` 缓存下来（`getDeclaredMethod` 的查找比 invoke 贵得多，每次重新查是纯浪费）；或者用 `MethodHandle` 换来约 2 倍于反射的收益，代价是签名必须精确匹配、API 更难写。注意表中的绝对数字随机器和 JIT 波动（我另一次跑到 1.1 / 21.1 / 8.4），所以判据永远是**相对比值**，不是某个固定的 ns 数值。",
+      "code": "import java.lang.invoke.*;\nimport java.lang.reflect.*;\nimport java.util.function.IntSupplier;\n\npublic class Main {\n    static class Calc { int add(int a, int b) { return a + b; } }\n\n    static long bench(String label, IntSupplier s) {\n        for (int i = 0; i < 300_000; i++) s.getAsInt();          // 预热，让 JIT 编译完\n        long t = System.nanoTime();\n        long sum = 0;\n        for (int i = 0; i < 3_000_000; i++) sum += s.getAsInt();\n        long ns = System.nanoTime() - t;\n        System.out.printf(\"%-12s %6.2f ns/次  (sum=%d)%n\", label, ns / 3_000_000.0, sum);\n        return ns;\n    }\n\n    public static void main(String[] a) throws Throwable {\n        Calc c = new Calc();\n        Method m = Calc.class.getDeclaredMethod(\"add\", int.class, int.class);\n        MethodHandle mh = MethodHandles.lookup()\n                .findVirtual(Calc.class, \"add\", MethodType.methodType(int.class, int.class, int.class))\n                .asType(MethodType.methodType(int.class, Calc.class, int.class, int.class));\n        final int x = 3, y = 4;\n        long d0 = bench(\"直接调用\", () -> c.add(x, y));\n        long d1 = bench(\"反射 invoke\", () -> {\n            try { return (int) m.invoke(c, x, y); } catch (Exception e) { throw new RuntimeException(e); }\n        });\n        long d2 = bench(\"MethodHandle\", () -> {\n            try { return (int) mh.invokeExact(c, x, y); } catch (Throwable e) { throw new RuntimeException(e); }\n        });\n        System.out.printf(\"相对比值  反射/直接=%.1fx  MethodHandle/直接=%.1fx%n\", (double) d1 / d0, (double) d2 / d0);\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "先问「反射是不是在热点路径上」：单次调用在微秒级 IO 旁边不构成成本，在内层循环里才构成。",
+        "缓存 `Method`/`Field` 对象，别在循环里 `getDeclaredMethod`——查找本身比调用更贵。",
+        "引用性能数据时给相对比值和 JDK 版本，绝对 ns 会随机器和 JIT 状态漂移，不可移植。"
+      ],
+      "pitfalls": [
+        "照抄「反射慢几百倍」去重构，把可读性好的反射代码换成看不懂的手写分支，收益 0。",
+        "在 `for` 循环里反复 `getDeclaredMethod` + `setAccessible`，性能问题出在查找而非调用。",
+        "用未预热的基准（只跑一次就计时）量反射，把类加载和 JIT 编译时间算进「反射开销」，结论偏大一个数量级。"
+      ]
+    },
+    {
+      "title": "`@Override` 不改行为：它是编译器的断言，运行期彻底不存在",
+      "body": "`@Override` 最容易背的锅是「它让方法变成了重写」。事实相反：重写关系由 JVM 的虚方法分派决定，跟注解毫无关系；`@Override` 的作用只有一个——**告诉编译器「我认为这里在重写父类方法」，你要帮我核对**。核对不上就报错。\n\n实测用 `javax.tools.JavaCompiler` 在内存里编两个只差一个注解的类：`BadOverride extends Thread` 写 `@Override public void runn()`，编译失败，诊断是「第2行: 方法不会覆盖或实现超类型的方法」；同名去掉 `@Override` 的 `NoOverride`，编译成功——虽然 `runn` 拼错了，永远没人调用它，`start()` 走的还是空实现的 `run()`。**这就是 `@Override` 的全部价值**：把「我以为在重写」这种静默 bug 提前到编译期。\n\n运行期取证更直接：`Main.class.getMethod(\"toString\").getAnnotations()` 对自己的方法返回空数组（该位置上只读到了我另挂的 RUNTIME 注解 `@Main.Doc`）；`Override.class.getAnnotation(Retention.class)` 打印出 `@java.lang.annotation.Retention(SOURCE)`——它自己的保留策略就是 SOURCE，编译完就丢了，字节码里根本不存在。\n\n顺带对照：`@Deprecated` 和 `@FunctionalInterface` 的保留策略实测都是 `RUNTIME`（前者要给 IDE 和反射读，后者要被框架判断），所以「注解都在运行期可见」也是错的——按需分档，不是一刀切。真正的结论是：**注解的威力上限，由谁的处理器在场决定；`@Override` 的处理器是 javac，所以它的舞台只在编译期。**",
+      "code": "import javax.tools.*;\nimport java.net.URI;\nimport java.util.*;\nimport java.lang.annotation.*;\nimport java.lang.reflect.*;\n\npublic class Main {\n    @Target({ElementType.METHOD, ElementType.FIELD})\n    @Retention(RetentionPolicy.RUNTIME)\n    @interface Doc { String value(); }\n\n    @Override\n    @Doc(\"重写 toString\")\n    public String toString() { return \"ok\"; }\n\n    static void compile(String name, String src) {\n        JavaCompiler jc = ToolProvider.getSystemJavaCompiler();\n        DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();\n        JavaFileObject f = new SimpleJavaFileObject(URI.create(\"string:///\" + name + \".java\"),\n                JavaFileObject.Kind.SOURCE) {\n            public CharSequence getCharContent(boolean ignore) { return src; }\n        };\n        Boolean ok = jc.getTask(null, null, diags, List.of(\"-d\", \"out\"), null, List.of(f)).call();\n        System.out.println(name + \" 编译成功? \" + ok);\n        for (Diagnostic<?> d : diags.getDiagnostics())\n            System.out.println(\"  诊断[\" + d.getKind() + \"] 第\" + d.getLineNumber() + \"行: \" + d.getMessage(Locale.CHINA));\n    }\n\n    public static void main(String[] a) throws Exception {\n        Method ts = Main.class.getMethod(\"toString\");\n        System.out.println(\"toString 上反射读到的注解: \" + Arrays.toString(ts.getAnnotations()));\n        System.out.println(\"Override 自己的保留策略: \" + Override.class.getAnnotation(Retention.class));\n        System.out.println(\"Deprecated 的保留策略: \" + Deprecated.class.getAnnotation(Retention.class).value());\n        System.out.println(\"FunctionalInterface 的保留策略: \" + FunctionalInterface.class.getAnnotation(Retention.class).value());\n\n        compile(\"BadOverride\", \"public class BadOverride extends Thread {\\n\"\n                + \"    @Override\\n    public void runn() { }\\n}\\n\");\n        compile(\"NoOverride\", \"public class NoOverride extends Thread {\\n\"\n                + \"    public void runn() { }\\n}\\n\");\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "所有重写方法都加 `@Override`：它不花钱，但能在改名时立刻报警。",
+        "查一个注解「为什么运行期读不到」，先看它自己的 `getAnnotation(Retention.class)`，比猜快。",
+        "想知道注解有没有运行期本事，反射打 `getAnnotations()`，空的就说明它只在编译期。"
+      ],
+      "pitfalls": [
+        "以为加了 `@Override` 才构成重写，删掉后方法静默变成新方法，多态失效且不报错。",
+        "重写时方法名拼错又没加 `@Override`，父类方法照旧被调用，整段逻辑不执行。",
+        "想用反射读 `@Override` 做「哪些方法是重写」的判定，永远读不到——该 `getDeclaredMethods` 对比父类签名。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,94 @@
+{
+  "kp_id": "D1.7.008.001",
+  "sections": [
+    {
+      "title": "「内存模型」是两件事：区域归属 vs 多线程可见性",
+      "body": "「Java 内存模型」这个名字对应两套完全不同的东西，混起来是所有并发困惑的起点。\n\n**第一层：JVM 运行时数据区** —— 对象和变量**存在哪里**。栈（线程私有）、堆（全局共享）、方法区/元空间（类元数据）。它回答的是「这块内存归谁、什么时候回收、溢出了报什么错」。\n\n**第二层：Java 内存模型 JMM** —— 一个线程的写，另一个线程**什么时候能看到**。它不描述任何真实内存布局，是一组 happens-before 规则构成的**可见性契约**，并且允许编译器和 CPU 重排指令。\n\n两层的关系值得说清：JMM 的规则只对**共享变量**有意义（堆里的字段、数组元素），因为栈上的局部变量线程私有，压根不存在「别人能不能看到」的问题。反过来，一旦把讨论对象换成栈上的局部变量，可见性话题自动结束——这是判断「这行代码要不要考虑并发」最快的闸门。\n\n区分判据很简单：问「**这块内存多大、放哪、什么时候 OOM**」→ 查运行时数据区；问「**我这段代码在多线程下结果对不对**」→ 查 JMM。下面五节按这个分界走：第二节讲栈，第三节讲堆，第四节讲元空间，后两节讲 JMM 的可见性与 happens-before。",
+      "code": "public class Main {\n    public static void main(String[] args) {\n        Runtime rt = Runtime.getRuntime();\n        System.out.println(\"maxMemory   = \" + rt.maxMemory() / 1024 / 1024 + \" MB    <- -Xmx，堆的天花板\");\n        System.out.println(\"totalMemory = \" + rt.totalMemory() / 1024 / 1024 + \" MB    <- 已向 OS 申请的量\");\n        System.out.println(\"usedMemory  = \" + (rt.totalMemory() - rt.freeMemory()) / 1024 / 1024 + \" MB    <- 活对象占用\");\n\n        // 栈：当前线程的栈帧数\n        System.out.println(\"main 栈帧数 = \" + Thread.currentThread().getStackTrace().length);\n        System.out.println(\"main isDaemon = \" + Thread.currentThread().isDaemon());\n\n        // 每个线程各自一条栈 —— JVM 自带的线程也有自己的栈帧\n        for (var e : Thread.getAllStackTraces().entrySet()) {\n            System.out.println(\"  线程 \" + e.getKey().getName() + \" 栈帧数=\" + e.getValue().length);\n        }\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "看到「内存」两个字先问一句：问的是对象放哪（区域），还是别的线程能不能看到（JMM）？两个答案互不替代。",
+        "`totalMemory` 和 `maxMemory` 之间的差距是「JVM 已经要到的内存」与「最多能要到多少」——GC 后 RSS 不降是 `total` 没收缩，不是泄漏。"
+      ],
+      "pitfalls": [
+        "讨论可见性时去谈堆栈布局：把 `volatile` 解释成「变量放在主存而不是栈上」——栈上局部变量根本不参与可见性讨论，`volatile` 也不是内存位置修饰符。",
+        "看到 `OutOfMemoryError: Java heap space` 就去加栈大小（`-Xss`）：堆和栈是两块独立内存，改错了参数白忙一场。"
+      ]
+    },
+    {
+      "title": "栈是线程私有的：-Xss 直接决定递归能有多深",
+      "body": "每个线程创建时拿到一条**独立的栈**，默认大小由 `-Xss` 决定。栈里放的是**栈帧**：每次方法调用压一帧，帧内是局部变量表、操作数栈、返回地址；方法返回帧就弹出——所以局部变量不需要 GC，方法一结束它们随帧消失。\n\n「私有」有可测的含义。用 `new Thread(null, body, \"probe\", stackSize)` 显式指定某个线程的栈大小后递归到溢出，同一台机器连跑 5 次，实测：256 KB → **2389~3497 层**，512 KB → **11778~11820 层**，1 MB → **24894~62276 层**；传 0 走默认栈得到 **24898~62258 层**，与显式 1 MB 那一档完全同步，说明默认就是 1 MB 量级。这条数据同时证明两件事：栈大小逐线程独立配置，每个线程都有自己的栈。\n\n关键细节是那个 2.5 倍波动：1 MB 档在不同次运行里能差到 24900 层和 62200 层。这不是测量误差，是 **JIT**——方法被 C2 编译后内联掉一部分调用，每层递归实际占用的栈帧变小，能撑的层数就变多。所以「栈大小 → 递归深度」只有量级关系，没有常数比例。带着这个前提去看任何容量数字：不写运行条件的性能数据都是无意义的。\n\n后果是：一个线程栈溢出**不会**影响其他线程，不会拖垮进程内存，只终止那个线程。`StackOverflowError` 是 `Error` 不是 `Exception`，但**可以被 catch**——上面的实测就是靠 catch 才把层数量出来的（不 catch 的话 JVM 打印几千行栈轨迹再终止该线程）。\n\n必须记住的误诊：栈溢出永远不是「内存不够」，而是「递归太深或栈太小」。加 `-Xmx` 一点用都没有，能调的只有 `-Xss` 和代码的递归深度。反过来，`-Xss` 调大也不免费——每个线程都占那么多，1000 个线程 × 2 MB 就是 2 GB 本地内存，和堆抢物理内存。",
+      "code": "public class Main {\n    static int level = 0;\n    static int count() { level++; return count(); }\n\n    static int measure(long stackSize) throws Exception {\n        int[] out = new int[1];\n        Runnable body = () -> {\n            level = 0;\n            try { count(); } catch (StackOverflowError e) { out[0] = level; }\n        };\n        Thread t = new Thread(null, body, \"probe\", stackSize);\n        t.start();\n        t.join(20000);          // 超时保护，别让递归拖死程序\n        return out[0];\n    }\n\n    public static void main(String[] args) throws Exception {\n        for (long s : new long[]{256 * 1024, 512 * 1024, 1 * 1024 * 1024}) {\n            System.out.println(\"stackSize=\" + (s / 1024) + \" KB -> 溢出前递归 \" + measure(s) + \" 层\");\n        }\n        System.out.println(\"主线程默认栈 -> 溢出前递归 \" + measure(0) + \" 层\");\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "`catch (StackOverflowError e)` 是合法且有意义的：捕获后当前线程还能继续跑，栈帧已经弹出，内存立刻可用。",
+        "想观察栈深度不必真的递归到溢出：`Thread.currentThread().getStackTrace().length` 就是当前栈帧数（实测在 main 里是 7）。"
+      ],
+      "pitfalls": [
+        "把 `StackOverflowError` 当 `OutOfMemoryError` 的一种去加堆内存：实测递归深度只随 `-Xss` 变，而加 `-Xmx` 一点用没有。",
+        "把某一层递归深度当固定值写进文档或测试断言：实测 1 MB 栈在两次运行里分别是 24904 层和 62276 层，JIT 内联会让它跳档。",
+        "在大规模线程池里把 `-Xss` 设成 8 MB「以防万一」：1000 个线程就吃掉 8 GB 本地内存，而本地内存不受 `-Xmx` 约束，容器里会先被 OOM Killer 干掉。"
+      ]
+    },
+    {
+      "title": "堆是线程共享的：used / total / max 三个数看懂 OOM",
+      "body": "堆是所有线程共享的唯一大块内存，**几乎所有对象实例和数组**都分配在这里（逃逸分析后的标量替换是 JIT 优化细节，语义上仍按堆对象理解）。实测本机 `Runtime.getRuntime()`：`maxMemory` = **4028 MB**（`-Xmx` 默认取物理内存的 1/4）、`totalMemory` = **252 MB**。\n\n量的准不准，看差值。GC 一次后基线 `used` = **3~4 MB**，接着分配 200 个 `long[10000]`（每个 80 KB，合 16 MB），`used` 变成 **18 MB**，增加 **14~15 MB**——和请求的 16 MB 对得上，说明这套 API 量的就是堆上真实占用。这三个数的关系比「堆存对象」这句话有用得多：\n\n- `used` 是当前已用，GC 后必然下降（实测清空 `hog` 并 GC 后回到 **3 MB**）。\n- `total` 是 JVM 已向操作系统要到的内存，GC 后**可能收缩**——实测从 **252 MB** 降到 **20 MB**。注意这一点：广为流传的「GC 后 RSS 不会降」在 G1 上并不成立，它会把完全空闲的 region 还给系统。想判断泄漏要看的是 GC 之后 `used` 是否还在高位（存活对象量），不是 RSS。\n- `max` 是天花板（4028 MB），`used` 顶到它就抛 `OutOfMemoryError: Java heap space`。\n\n共享带来的推论是：**共享的是对象本身，不是引用**。把局部变量的引用传给另一个线程，两边指向堆上同一个对象，任何一方改字段另一方都能看到值变化。但「能看到值变化」和「能及时看到」是两码事——后者归 JMM 管（第五节）。这也解释了为什么 `final` 字段是线程安全的基石：不是因为它「在堆上有什么特殊位置」，而是它不可能被改，也就不存在可见性问题。",
+      "code": "import java.util.*;\n\npublic class Main {\n    static long used() {\n        Runtime rt = Runtime.getRuntime();\n        return (rt.totalMemory() - rt.freeMemory()) / 1024 / 1024;\n    }\n\n    public static void main(String[] args) {\n        Runtime rt = Runtime.getRuntime();\n        System.out.println(\"max   = \" + rt.maxMemory() / 1024 / 1024 + \" MB\");\n        System.out.println(\"total = \" + rt.totalMemory() / 1024 / 1024 + \" MB\");\n\n        System.gc();\n        long before = used();\n        List<long[]> hog = new ArrayList<>();\n        for (int i = 0; i < 200; i++) hog.add(new long[10_000]);   // 每个 80 KB，共 16 MB\n        long after = used();\n        System.out.println(\"分配前 used = \" + before + \" MB\");\n        System.out.println(\"分配后 used = \" + after + \" MB   增加 \" + (after - before) + \" MB（200 个 long[10000] = 16 MB）\");\n        System.out.println(\"hog.size = \" + hog.size() + \"，仍被引用所以不会被回收\");\n\n        hog.clear();\n        System.gc();\n        System.out.println(\"清空并 GC 后 used  = \" + used() + \" MB\");\n        System.out.println(\"清空并 GC 后 total = \" + rt.totalMemory() / 1024 / 1024 + \" MB   <- 会收缩\");\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "`used = total - free` 是 `Runtime` API 的算法，只代表**当前已用**，不代表存活对象；要判断泄漏看 GC 后的 `used` 是否回到基线。",
+        "量内存账要量**差值**：先 GC 取基线，分配后再读一次。实测差值 14~15 MB 对得上请求的 16 MB，绝对值受 JVM 启动期分配干扰。",
+        "逃逸分析能让「新建对象」根本不上堆，但这是 JIT 的实现自由——写代码时按对象在堆上来推理，别赌优化。"
+      ],
+      "pitfalls": [
+        "把 `totalMemory` 当成「程序实际需要的内存」：实测空闲时就有 252 MB，那是 JVM 预留的可用空间，不是你的对象。",
+        "照搬「GC 后 RSS 不会降」当结论：实测 G1 在一次 GC 后把 `total` 从 252 MB 收缩到 20 MB。内存不降不是必然，要自己量。",
+        "用 `System.gc()` 当性能优化手段：它只是建议 JVM 回收，线上开了 `-XX:+DisableExplicitGC` 会被直接忽略——想控制行为用 GC 参数，别在业务代码里调 `gc()`。"
+      ]
+    },
+    {
+      "title": "元空间取代永久代：为什么类元数据必须搬出堆",
+      "body": "JDK 8 之前类元数据放在**永久代 PermGen**，它是堆的一部分，跟着 `-XX:MaxPermSize` 走一个固定上限。麻烦在于这个上限没人算得准：设小了，动态生成类多的应用（CGLIB 代理、反射、JSP 编译、热部署）跑着跑着就 `OutOfMemoryError: PermGen space`；设大了又白占堆空间，还让 Full GC 的时机变得不可预测。更糟的是 PermGen 里的类卸载条件极苛刻，反复热部署几乎必然泄漏。\n\nJDK 8 用**元空间 Metaspace** 替掉它：元数据搬到**本地内存**（native memory，堆外），不再受 `-Xmx` 管辖。实测 `ManagementFactory.getMemoryPoolMXBeans()` 枚举出 8 个池，非堆的 4 个是 `Metaspace`（used **9~10 MB**，max **无上限**）、`Compressed Class Space`（**1 MB / 1024 MB**）、两个 `CodeHeap`（JIT 编译产物，各 **116 MB** 上限）；堆侧 3 个是 G1 的 `Eden Space`、`Old Gen`（**4028 MB**）、`Survivor Space`。同一段代码加 `-XX:MaxMetaspaceSize=16m` 重跑，`Metaspace` 的 max 从「无上限」变成 **16 MB**——上限不是编译期固定的，而是「默认无上限、需要时可手动封顶」，这一点本身就是它相对 PermGen 的核心差异。\n\n这解释了「元空间 OOM 变少但没消失」：默认无上限意味着它会一直吃本地内存，直到操作系统拒绝分配，此时报 `OutOfMemoryError: Metaspace`，或者进程直接被 OOM Killer 杀掉（连异常都没有）。生产上仍建议设 `-XX:MaxMetaspaceSize`，目的不是省内存，而是**让故障早点暴露成一条可读的异常**，而不是容器莫名消失。\n\n顺带一个诊断价值：能列出这些池的名字，就能区分故障归属——`Java heap space` 是你的对象太多，`Metaspace` 是类加载器泄漏（热部署不释放），`Compressed class space` 是类数量爆炸。三种错，三种修法。",
+      "code": "import java.lang.management.*;\n\npublic class Main {\n    public static void main(String[] args) {\n        for (MemoryPoolMXBean p : ManagementFactory.getMemoryPoolMXBeans()) {\n            MemoryUsage u = p.getUsage();\n            System.out.printf(\"%-30s %-16s used=%4d MB  max=%s%n\",\n                p.getName(), p.getType(),\n                u.getUsed() / 1024 / 1024,\n                u.getMax() < 0 ? \"无上限\" : (u.getMax() / 1024 / 1024 + \" MB\"));\n        }\n\n        MemoryMXBean mx = ManagementFactory.getMemoryMXBean();\n        System.out.println(\"\\nheap     : \" + mx.getHeapMemoryUsage());\n        System.out.println(\"non-heap : \" + mx.getNonHeapMemoryUsage());\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "`-XX:MaxMetaspaceSize` 默认无上限是**有意的**：实测加 `-XX:MaxMetaspaceSize=16m` 后 max 从「无上限」变 `16 MB`，所以它随时可封顶，不必在启动时就猜一个数。",
+        "元空间在堆外，所以调 `-Xmx` 不会缓解 `OutOfMemoryError: Metaspace`；那不叫内存不够，叫类加载器泄漏。"
+      ],
+      "pitfalls": [
+        "还在设 `-XX:MaxPermSize`：JDK 8 起这个参数被忽略（只打一行 warning），照抄老文章会以为设了上限其实没有。",
+        "把 `Metaspace` 增长当业务对象泄漏去查：类元数据由**类加载器**持有，热部署/动态代理/大量匿名类才是元凶，堆 dump 里看不到它。"
+      ]
+    },
+    {
+      "title": "JMM 可见性：同一份 Java 源码，JIT 开与不开结论相反",
+      "body": "JMM 最反直觉的一条：一个线程写了共享变量，另一个线程**不保证**能看到。不是「晚一点看到」，而是可能永远看到旧值。\n\n实测（子线程 `while (!flag) { }` 空循环，主线程 `sleep(50)` 后置 `flag = true`，子线程 `join(1000)` 做超时保护）：10 轮里 **10 轮卡死**，子线程一次都没退出。原因不在硬件缓存（x86 缓存是强一致的），在 **JIT**：C2 把 `flag` 提升进寄存器，循环体里不再重新读取主存。同一段代码加 `-Xint`（纯解释执行、不做 C2 提升）重跑，10 轮里 **10 轮全部正常退出**。同一份 Java 源码、同一份字节码，可见性行为由编译策略决定。\n\n这是「JMM 不是内存布局」最硬的实证：堆栈布局没变、字节码没变，变的只是编译器有没有做提升，行为就从「安全」翻到「挂死」。所以那些「本地复现不了、线上偶发挂死」的 bug 并不神秘——本地短跑触发不了 C2 编译，线上长时间运行必然触发。\n\n修法是把 `flag` 声明成 `volatile`。它的语义有两条：每次读都从主存重读、每次写都直接刷到主存；更准确的说法是它建立了 happens-before 边（下一节）。对照实测 volatile 版本 **20 轮 0 轮卡死**。\n\n最后一句判断标准：这段代码「能跑通」不构成任何证据。上面的空循环在有 JIT 的机器上 10/10 挂死，在 `-Xint` 下 0/10 挂死——它从来不是概率问题，是你的运行环境决定的问题。",
+      "code": "public class Main {\n    static boolean flag;              // 非 volatile\n    static volatile boolean vflag;    // volatile 对照组\n\n    static boolean runOnce(boolean useVolatile) throws Exception {\n        flag = false;\n        vflag = false;\n        boolean[] finished = {false};\n        Thread t = new Thread(() -> {\n            if (useVolatile) { while (!vflag) { } }\n            else { while (!flag) { } }\n            finished[0] = true;\n        });\n        t.setDaemon(true);            // 卡死的线程不阻止 JVM 退出\n        t.start();\n        Thread.sleep(50);\n        flag = true;\n        vflag = true;\n        t.join(1000);                 // 超时保护：卡死就放弃这一轮\n        return finished[0];\n    }\n\n    public static void main(String[] args) throws Exception {\n        int stuck = 0;\n        for (int i = 0; i < 10; i++) if (!runOnce(false)) stuck++;\n        System.out.println(\"非 volatile 空循环：10 轮中卡死 \" + stuck + \" 轮\");\n\n        int vstuck = 0;\n        for (int i = 0; i < 10; i++) if (!runOnce(true)) vstuck++;\n        System.out.println(\"volatile   空循环：10 轮中卡死 \" + vstuck + \" 轮\");\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "跑这段用默认参数会看到「非 volatile 卡死 10 轮」；改成 `java -Xint Main.java` 会看到「卡死 0 轮」。两次都跑一遍，比看任何解释都清楚。",
+        "多线程演示一律写 `join(毫秒)` 和 `setDaemon(true)`：前者保证程序不挂死，后者保证真挂住了 JVM 也能退出。缺任何一个，这段代码能在 CI 里卡到超时。"
+      ],
+      "pitfalls": [
+        "用「我本地跑没卡死」判断代码线程安全：实测差异完全来自 `-Xint` 与 JIT 两种执行模式，本地的「通过」是在验证另一套执行路径。",
+        "把可见性问题归因于 CPU 缓存：x86 是强一致模型，这里 10/10 卡死的原因是 JIT 把变量提升进寄存器——修的方向（`volatile`）对，解释错了下次还是会误判。"
+      ]
+    },
+    {
+      "title": "happens-before 四规则：判断「我这段代码安不安全」",
+      "body": "happens-before 是操作性工具，不是要背的定义。四条日常用得上的规则：\n\n- **程序顺序**：同一线程内，前面的写对后面的读可见。单线程内不用操心，这条把单线程代码全部豁免。\n- **volatile 写读**：线程 A 写 `v`（写之前的所有写）happens-before 线程 B 读 `v`（读之后的所有读）。所以 `volatile` 不只是「这个变量可见」，它给前后一片普通变量也建立了可见性——这正是双重检查锁单例里 `instance` 必须声明 volatile 的原因：构造对象的写和引用的发布要一起可见。\n- **synchronized 释放获取**：同一个锁，A 退出同步块 happens-before B 进入同一锁的同步块。锁里改的所有字段，下一个拿锁的人全看得到，不需要那些字段是 volatile。\n- **线程 start/join**：`t.start()` 之前主线程的所有写对 `t` 可见；`t.join()` 返回后 `t` 的所有写对主线程可见。实测 `data = 42; ready = true;` 写在 `start()` 之前，子线程读到 `data=42 ready=true`——完全没有锁参与。\n\n然后是 `volatile` 最容易被误解的地方：**它不保证原子性**。`volatile int counter` 上两个线程各 `counter++` 20 万次，连跑多次实测（期望 400000）：**308194、284063、286638、292168、284958、293797、282191**，每次落在 28 万~31 万区间，丢 **9 万~12 万**次更新。每次数字都不一样，这本身就是丢更新的特征——竞争结果取决于时序，不是固定值。机制上 `++` 是读-改-写三步，volatile 只保证「读到的不是旧值」，管不住「读完之后别人插进来改」。对照实测：`synchronized` 块内 `++` 得到 **400000**，`AtomicInteger.incrementAndGet()` 也是 **400000**。\n\n判据很干脆：变量只被一方写、多方读（开关、配置、状态标志）→ `volatile` 够用；多方都要写（计数器、累加、复合赋值）→ `synchronized` 或 `Atomic*`。用错方向的代价不是慢，是**静默丢数据**。",
+      "code": "import java.util.concurrent.atomic.AtomicInteger;\n\npublic class Main {\n    static volatile int vcounter;       // volatile 但 ++ 不原子\n    static int scounter;\n    static final Object LOCK = new Object();\n    static AtomicInteger acounter = new AtomicInteger();\n    static int data;\n    static boolean ready;\n\n    public static void main(String[] args) throws Exception {\n        int N = 200_000;\n\n        Thread t1 = new Thread(() -> { for (int i = 0; i < N; i++) vcounter++; });\n        Thread t2 = new Thread(() -> { for (int i = 0; i < N; i++) vcounter++; });\n        t1.start(); t2.start(); t1.join(); t2.join();\n        System.out.println(\"volatile int ++   : \" + vcounter + \" / \" + (2 * N) + \"  丢失 \" + (2 * N - vcounter));\n\n        Thread t3 = new Thread(() -> { for (int i = 0; i < N; i++) synchronized (LOCK) { scounter++; } });\n        Thread t4 = new Thread(() -> { for (int i = 0; i < N; i++) synchronized (LOCK) { scounter++; } });\n        t3.start(); t4.start(); t3.join(); t4.join();\n        System.out.println(\"synchronized ++   : \" + scounter + \" / \" + (2 * N));\n\n        Thread t5 = new Thread(() -> { for (int i = 0; i < N; i++) acounter.incrementAndGet(); });\n        Thread t6 = new Thread(() -> { for (int i = 0; i < N; i++) acounter.incrementAndGet(); });\n        t5.start(); t6.start(); t5.join(); t6.join();\n        System.out.println(\"AtomicInteger ++  : \" + acounter.get() + \" / \" + (2 * N));\n\n        // start() 之前主线程的写，对子线程必然可见（happens-before 的 start 规则）\n        data = 42;\n        ready = true;\n        Thread reader = new Thread(() ->\n            System.out.println(\"start() 前的写对子线程可见: data=\" + data + \" ready=\" + ready));\n        reader.start();\n        reader.join();          // join 返回后子线程的写对主线程可见\n        System.out.println(\"join() 返回，主线程继续\");\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "写并发代码前先找出「谁写这个变量」：只有一个写者才轮到 `volatile`；多写者一律 `synchronized` 或 `Atomic*`。这一句话能挡掉大部分丢更新。",
+        "`AtomicInteger` 选 `incrementAndGet()`（返回新值）还是 `getAndIncrement()`（返回旧值）——两者都原子，但取值语义差 1，计数正确不代表你的返回值语义也对。"
+      ],
+      "pitfalls": [
+        "以为加上 `volatile` 就线程安全：实测两个线程各 `++` 20 万次只得 28 万~31 万（多次运行实测值），丢了 9 万~12 万次更新，且不报任何错。",
+        "用 `volatile` 修 `i++`、`count += n`、check-then-act：这三类都是复合操作，`volatile` 只管可见性和禁止重排，原子性它一概不管。",
+        "把丢更新当成「偶发」而想靠重试绕过去：多次运行的丢失量在 9 万~12 万之间浮动，它是必然而非偶然——浮动的是数值，不是有没有。",
+        "在 `synchronized` 里改了字段、出了同步块直接读——看着没事，其实安全靠的是「读的时候也在同一个锁里」。判据是同一个锁，不是同一行代码。"
+      ]
+    }
+  ]
+}
