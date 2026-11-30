@@ -1,0 +1,80 @@
+{
+  "kp_id": "D3.12.4.001",
+  "sections": [
+    {
+      "title": "判据是换顺序：24 种执行顺序里，20 种能把它跑挂",
+      "body": "一条用例的结果只取决于两样东西：它的断言，和它读到的状态。隔离性要保证的是——同一批用例换任意顺序跑，通过的集合不变。反过来测更好用：只要存在一种顺序能把用例跑挂，这批用例就没有隔离，它只是碰巧在某个顺序下绿。\n\n4 条用例共享一个模块级 `CACHE`，只在整批开头清一次，24 种执行顺序里有 **20 种挂过**，只有 4 种全绿。逐条看：`t_second_insert` 在 16 种顺序里挂——它要的是「缓存里恰好已有 1 行」，只有紧跟在 `t_first_insert` 后面才成立；`t_expect_empty` 挂 12 种；`t_first_insert` 挂 8 种。给每条用例一份自己的 arrange（跑之前把 `CACHE` 摆成它要的样子）之后，24 种顺序全绿。\n\n注意「清空缓存」救不了它：真正的前置不是「空」，而是「恰好 1 行」。所以在 `setUp` 里加一句 `CACHE.clear()` 之后，挂的用例从 3 条变成 1 条，剩下那条反而更难查。\n\n顺序不是你能控制的：`unittest` 按方法名字母序执行——把方法倒着定义成 `test_c_third` / `test_a_first` / `test_b_second`，实测执行顺序是 `test_a_first -> test_b_second -> test_c_third`；`pytest` 默认按文件里的定义序。本地绿、CI 挂，先怀疑收集顺序变了，再怀疑环境。",
+      "code": "\"\"\"4 条用例共享模块级 CACHE: 24 种顺序里 20 种挂过, 只有 4 种全绿。\"\"\"\nimport io\nimport itertools\nimport unittest\n\nCACHE = []\nSEEN = []\n\n\ndef t_expect_empty():\n    return len(CACHE) == 0\n\n\ndef t_first_insert():\n    CACHE.append(1)\n    return len(CACHE) == 1\n\n\ndef t_second_insert():\n    CACHE.append(2)\n    return len(CACHE) == 2\n\n\ndef t_cleanup():\n    CACHE.clear()\n    return len(CACHE) == 0\n\n\ndef prep_empty():\n    CACHE.clear()\n\n\ndef prep_one_row():\n    CACHE.clear()\n    CACHE.append(1)\n\n\ndef prep_dirty():\n    CACHE.clear()\n    CACHE.append(9)\n\n\n# (名字, 用例自带的 arrange, 断言)\nCASES = [\n    (\"t_expect_empty\", prep_empty, t_expect_empty),\n    (\"t_first_insert\", prep_empty, t_first_insert),\n    (\"t_second_insert\", prep_one_row, t_second_insert),\n    (\"t_cleanup\", prep_dirty, t_cleanup),\n]\n\n\ndef run_shared(order):\n    \"\"\"CACHE 只在整批开头清一次, 用例之间互相看见对方的写入。\"\"\"\n    CACHE.clear()\n    return [CASES[i][0] for i in order if not CASES[i][2]()]\n\n\ndef run_isolated(order):\n    \"\"\"每条用例先跑自己的 arrange, 再断言。\"\"\"\n    bad = []\n    for i in order:\n        CASES[i][1]()\n        if not CASES[i][2]():\n            bad.append(CASES[i][0])\n    return bad\n\n\nclass OrderProbe(unittest.TestCase):\n    \"\"\"验证 unittest 按什么顺序执行方法: 故意倒着定义。\"\"\"\n\n    def test_c_third(self):\n        SEEN.append(\"test_c_third\")\n\n    def test_a_first(self):\n        SEEN.append(\"test_a_first\")\n\n    def test_b_second(self):\n        SEEN.append(\"test_b_second\")\n\n\ndef main():\n    orders = list(itertools.permutations(range(len(CASES))))\n    shared_bad = [o for o in orders if run_shared(o)]\n    iso_bad = [o for o in orders if run_isolated(o)]\n    print(\"顺序总数                %d\" % len(orders))\n    print(\"共享 CACHE 时挂过的顺序 %d\" % len(shared_bad))\n    print(\"自带 arrange 时挂过的顺序 %d\" % len(iso_bad))\n    hits = {}\n    for o in shared_bad:\n        for name in run_shared(o):\n            hits[name] = hits.get(name, 0) + 1\n    for name in sorted(hits):\n        print(\"  %-16s 在 %2d 种顺序里挂掉\" % (name, hits[name]))\n    suite = unittest.TestLoader().loadTestsFromTestCase(OrderProbe)\n    unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)\n    print(\"unittest 实际执行顺序   %s\" % \" -> \".join(SEEN))\n\n\nmain()\n",
+      "codeLang": "python",
+      "tips": [
+        "判据可以自动跑：枚举执行顺序，通过的集合必须每个顺序都一样；24 种里挂过 20 种，就是没隔离。",
+        "前置不是「空」而是「恰好那样」：`t_second_insert` 需要 1 行，`CACHE.clear()` 给不了它，所以 clear 只治「空不空」，不治「有几行」。",
+        "顺序要钉住才可复现：`unittest` 按方法名字母序、`pytest` 按定义序，改名或挪文件都会改顺序，复现时先把顺序固定下来。"
+      ],
+      "pitfalls": [
+        "以为在 `setUp` 里 `CACHE.clear()` 就完成了隔离：实测挂的用例从 3 条降到 1 条，剩下那条恰恰是最不好查的「依赖上一条写入」型。",
+        "用 `-k` 或 IDE 单跑一条来自证「我这条是干净的」：泄漏只影响排在后面的用例，单跑永远绿，这个证据等于 0。"
+      ]
+    },
+    {
+      "title": "fixture 的作用域：省下的构造次数，用串味来付",
+      "body": "fixture 有两个正交的维度：生命周期（函数 / 类 / 模块 / 会话）和可变性。省钱和危险是同一个动作——把构造提到更外层：越外层构造次数越少，被写坏的东西活得越久。\n\n8 条用例，每条都假定「我拿到的仓库里只有我刚写的那一行」。类级构造（`setUpClass`，整类共用一个 `Repo`）：构造 1 次，8 条里挂 7 条——第一条写进去的那行，后面 7 条都看得见。改成 `setUp`（每条用例一个）：构造 8 次，挂 0 条。放大到 12 个测试类 × 8 个方法：构造 12 次对 96 次，比值 8.0 倍；代价是 12 × 7 = 84 条用例读到别人的数据。\n\n分界线很好划：**只读的可以提到会话级**（schema、字典常量、编译产物），**任何会被写的必须停在函数级**（数据库行、临时目录、可变对象属性、mock 的替换状态）。想两者兼得就走「类级外壳 + 函数级复位」，但复位必须幂等：`DELETE FROM` 不重置自增序列、不清进程内缓存，第二轮又串。",
+      "code": "\"\"\"setUpClass 与 setUp: 8 条用例, 构造 1 次挂 7 条 vs 构造 8 次挂 0 条。\"\"\"\nMADE = 0\n\n\nclass Repo:\n    def __init__(self):\n        global MADE\n        MADE += 1\n        self.rows = []\n\n    def add(self, value):\n        self.rows.append(value)\n\n    def count(self):\n        return len(self.rows)\n\n\ndef case_body(repo):\n    \"\"\"用例正文: 假定自己拿到的仓库里只有本用例写下的那一行。\"\"\"\n    empty_before = repo.count() == 0\n    repo.add(\"x\")\n    return empty_before and repo.count() == 1\n\n\ndef run_scope(methods, share):\n    \"\"\"share=True 模拟 setUpClass(整类一个), False 模拟 setUp(每例一个)。\"\"\"\n    global MADE\n    MADE = 0\n    repo = Repo() if share else None\n    fails = 0\n    for _ in range(methods):\n        if not share:\n            repo = Repo()\n        if not case_body(repo):\n            fails += 1\n    return MADE, fails\n\n\ndef main():\n    for label, share in ((\"setUpClass\", True), (\"setUp\", False)):\n        made, fails = run_scope(8, share)\n        print(\"%-11s 构造 %2d 次  失败 %d/8\" % (label, made, fails))\n    classes, methods = 12, 8\n    made_a, fails_a = run_scope(methods, True)\n    made_b, fails_b = run_scope(methods, False)\n    print(\"%d 个测试类 x %d 个方法:\" % (classes, methods))\n    print(\"  setUpClass 共构造 %d 次, 隐含失败 %d 个\" % (made_a * classes, fails_a * classes))\n    print(\"  setUp      共构造 %d 次, 隐含失败 %d 个\" % (made_b * classes, fails_b * classes))\n    print(\"  构造次数比值 %.1f 倍\" % (made_b / made_a))\n\n\nmain()\n",
+      "codeLang": "python",
+      "tips": [
+        "只读 fixture 提到会话级、可写 fixture 停在函数级——这条线比「哪个更快」好判断，也几乎不会判断错。",
+        "复位要幂等：`DELETE FROM` 不重置自增序列、不清应用内缓存（第二轮又串），复位语句必须和真实存储的语义对齐。",
+        "类级构造 + 函数级复位是常见折中，前提是复位只写在一个地方（基类 fixture）；散落到各用例里必然有漏网的。"
+      ],
+      "pitfalls": [
+        "用 `setUpClass` 建共享 `Repo` 省构造：8 条用例挂 7 条，而第一条是绿的——只跑单条的人永远看不到，CI 上却是 7 条红，很容易被当成「偶然」。",
+        "以为「对象是新的就干净」：类级构造下对象不新，列表字段、连接、内部缓存全都还是上一条用例留下的状态。"
+      ]
+    },
+    {
+      "title": "隐性全局状态：环境变量、单例、时钟，改完没人还原",
+      "body": "最常漏的三处：环境变量、模块级单例、时钟。共同点是它们不在用例签名里——改它们不用传参，也就没人想起要还原。\n\n6 条用例，第一条把 `os.environ[\"APP_REGION\"]` 改成 `eu` 就返回：后面 5 条断言默认值 `cn` 的用例全挂（失败 5/6）。同一批改成 `try/finally` 还原原值，失败 0/6。泄漏是单向的——只影响排在它后面的用例，所以「单独跑那一条」永远看不见，`-k` 单点复现也永远绿。\n\n时钟的形态更硬：`greeting(hour)` 只在 5:00–11:59 返回 `morning`，把 200 个 CI 触发时刻喂进去，**121 次**断言失败。把 hour 变成参数、注入 9 点：0 次失败；注入 15 点：200 次失败。同一份被测代码，成败完全由那个没出现在签名里的输入决定——这才是 flaky 的定义：不是代码随机，是输入里有你没控制的东西。\n\n清单照抄就能用：`os.environ`、模块级单例、`datetime.now()`、没 seed 的 `random`、当前工作目录、日志级别、locale。判据一句话：用例里读到的 `now`、配置、随机数，只能来自参数或 fixture。",
+      "code": "\"\"\"环境变量不还原: 后续 5 条用例全挂; 断言绑真实时钟: 200 个时刻里 121 次失败。\"\"\"\nimport os\nimport random\n\nKEY = \"APP_REGION\"\n\n\ndef region():\n    return os.environ.get(KEY, \"cn\")\n\n\ndef t_override_leaky():\n    os.environ[KEY] = \"eu\"\n    return region() == \"eu\"\n\n\ndef t_override_clean():\n    old = os.environ.get(KEY)\n    os.environ[KEY] = \"eu\"\n    try:\n        return region() == \"eu\"\n    finally:\n        if old is None:\n            os.environ.pop(KEY, None)\n        else:\n            os.environ[KEY] = old\n\n\ndef t_default_cn():\n    return region() == \"cn\"\n\n\ndef run_batch(first):\n    os.environ.pop(KEY, None)          # 每批开始前把进程环境恢复原样\n    batch = [first] + [t_default_cn] * 5\n    return sum(1 for fn in batch if not fn())\n\n\ndef greeting(hour):\n    if 5 <= hour < 12:\n        return \"morning\"\n    return \"afternoon\" if hour < 18 else \"night\"\n\n\ndef t_morning(hour):\n    return greeting(hour) == \"morning\"\n\n\ndef main():\n    print(\"改环境变量不还原: 6 个用例里失败 %d 个\" % run_batch(t_override_leaky))\n    print(\"try/finally 还原值:  6 个用例里失败 %d 个\" % run_batch(t_override_clean))\n\n    rng = random.Random(4)\n    stamps = [rng.randrange(24) for _ in range(200)]\n    print(\"200 个触发时刻 读真实时钟失败 %d 次\" % sum(1 for h in stamps if not t_morning(h)))\n    print(\"200 个触发时刻 注入 hour=9 后失败 %d 次\" % sum(1 for h in stamps if not t_morning(9)))\n    print(\"200 个触发时刻 注入 hour=15 后失败 %d 次\" % sum(1 for h in stamps if not t_morning(15)))\n\n\nmain()\n",
+      "codeLang": "python",
+      "tips": [
+        "环境变量改动一律 `try/finally` 还原**原值**：原本不存在和原本是 `cn` 是两种情况，一律 `pop` 掉或者一律写回 `cn` 都只对了一半。",
+        "时间、随机、网络都从签名注入，用例里不许出现 `now()`；`random` 要么注入 `Random(seed)` 实例，要么不许出现。",
+        "泄漏只影响排在后面的用例，「单跑通过」不能当作它已隔离的证据——这条判据对 `os.environ`、单例、时钟都成立。"
+      ],
+      "pitfalls": [
+        "改 `os.environ` 后不还原：6 条用例里 5 条后续用例全挂，而报错堆栈指向的是那 5 条无辜的用例，第一反应往往是「这 5 条怎么坏了」。",
+        "断言写死 `greeting == \"morning\"` 却不注入 hour：200 个触发时刻里 121 次失败——下午本地跑必绿，早上 CI 跑必红，于是被归因成「CI 不稳定」。"
+      ]
+    },
+    {
+      "title": "并行把「可能撞车」变成「必然撞车」",
+      "body": "并行不改任何逻辑，只是把「两边同时写同一个可写资源」从「偶尔」变成「只要跑就撞」。所以检查隔离性最省事的一步是：把并行度从 1 改成 4，用例集合还绿吗。\n\n8 个 worker × 25 个任务 = 200 个任务都写同一个 `out.txt`（临时目录里写死的文件名）：跑完磁盘上只剩 1 个文件，200 个任务里只有 1 个能读回自己写的内容。换成每个任务一条独占路径：200 个文件，200 个都对得上。\n\n这里不靠线程抢时序，只数「名字撞不撞」——真并行还会写出半截文件和交错内容，那种形态在单进程里造不出来，但撞名是它的前提。同一套用例单线程绿、加 `-n 4` 就红，原因在这：顺序执行时「写完立刻读」几乎不会错，并行时读的人可能是别人。\n\n对策是把独占资源交给系统分配：每用例一个 `tempfile.mkdtemp()`（`pytest` 的 `tmp_path` 就是这个）、端口填 0 让内核挑、库名带上 worker id。共享的那部分必须真只读；一旦有人写，并行度就变成一个必然失败的开关。",
+      "code": "\"\"\"8 worker x 25 task 都写同一个 out.txt: 磁盘上只剩 1 个文件, 只有 1 个任务对得上。\"\"\"\nimport os\nimport shutil\nimport tempfile\n\nWORKERS = 8\nTASKS = 25\nPAIRS = [(w, t) for w in range(WORKERS) for t in range(TASKS)]\n\n\ndef payload(w, t):\n    return \"w%d-t%d\" % (w, t)\n\n\nroot = tempfile.mkdtemp(prefix=\"par_\")\ntry:\n    fixed_dir = os.path.join(root, \"fixed\")\n    uniq_dir = os.path.join(root, \"uniq\")\n    os.makedirs(fixed_dir)\n    os.makedirs(uniq_dir)\n    fixed_path = os.path.join(fixed_dir, \"out.txt\")\n\n    # A: 所有 worker/task 都往同一个文件名里写\n    for w, t in PAIRS:\n        with open(fixed_path, \"w\", encoding=\"utf-8\") as f:\n            f.write(payload(w, t))\n\n    # B: 每个 task 一条独占路径\n    for w, t in PAIRS:\n        with open(os.path.join(uniq_dir, payload(w, t) + \".txt\"), \"w\", encoding=\"utf-8\") as f:\n            f.write(payload(w, t))\n\n    # 整批跑完再逐个对账: 我还读得到自己写的那份吗\n    final_a = open(fixed_path, encoding=\"utf-8\").read()\n    ok_a = sum(1 for w, t in PAIRS if final_a == payload(w, t))\n    ok_b = 0\n    for w, t in PAIRS:\n        with open(os.path.join(uniq_dir, payload(w, t) + \".txt\"), encoding=\"utf-8\") as f:\n            if f.read() == payload(w, t):\n                ok_b += 1\n\n    print(\"worker x task = %d 个并行任务\" % len(PAIRS))\n    print(\"写死路径: 磁盘上 %d 个文件, 对得上自己内容 %d 个\"\n          % (len(os.listdir(fixed_dir)), ok_a))\n    print(\"独占路径: 磁盘上 %d 个文件, 对得上自己内容 %d 个\"\n          % (len(os.listdir(uniq_dir)), ok_b))\nfinally:\n    shutil.rmtree(root, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "把并行度当隔离性的开关：`-n 1` 绿、`-n 4` 红，基本可以断定两边共享了某条可写路径。",
+        "独占资源交给系统分配（`mkdtemp`、端口 0、库名带 worker id），别用 `pid` 或时间戳拼名字——撞了还查不出来。",
+        "共享 fixture 只放只读数据；一旦有人往里写，并行度就从「加速手段」变成「失败开关」。"
+      ],
+      "pitfalls": [
+        "临时文件写死成 `tempfile.gettempdir()/out.txt`：200 个任务只剩 1 个文件，只有最后写的那个任务能对上内容。",
+        "以为「顺序执行没问题」就说明这处共享无害：顺序执行时写完立刻读，把共享的窗口盖住了，并行只是把窗口拉开。"
+      ]
+    },
+    {
+      "title": "隔离到哪一层停手：假对象省下的成本，用它漏掉的约束来付",
+      "body": "隔离性不是越强越好。把真实依赖换成假对象，换来「零 I/O、结果确定、分支能穷举」，付出的是「真实约束一条都没测」。这笔账通常要等约束变了才结。\n\n8 条用例批量写库，其中 4 条 `mail` 重复。接真库的那层带 `UNIQUE` 索引：失败 4/8。只校验列名的假对象：失败 0/8。给假对象补上唯一约束后又回到 4/8——漏检的正好是那 4 条。\n\n假对象真正的问题不是「假」，是它会长成第二份契约：列改名、加唯一索引、加 `NOT NULL`、字段类型收窄，它一概不知道。所以假对象的约束必须从真实契约来（共享列定义、共享校验函数，或者用契约测试拿真实 schema 比对），而不是手抄一遍。\n\n分工也就出来了：分支多、纯计算、要穷举的用隔离单测；约束、事务边界、序列化、schema 迁移用少量真集成测试盯着。回归漏测的本质不是「测得少」，是「这一层从来没被测过」——隔离性买的是可重复性，不是覆盖率。",
+      "code": "\"\"\"8 条用例里 4 条 mail 重复: 接真库挂 4/8, 只校验列名的假对象挂 0/8。\"\"\"\nCOLUMNS = {\"name\", \"mail\"}\n\n\ndef check_columns(rec):\n    extra = set(rec) - COLUMNS\n    if extra:\n        raise ValueError(\"unknown column %s\" % sorted(extra)[0])\n\n\nclass RealStore:\n    \"\"\"接了真库的那一层: 除了列名, 还有 UNIQUE 索引。\"\"\"\n\n    def __init__(self):\n        self.seen = set()\n\n    def add(self, rec):\n        check_columns(rec)\n        if rec[\"mail\"] in self.seen:\n            raise ValueError(\"UNIQUE constraint failed: people.mail\")\n        self.seen.add(rec[\"mail\"])\n        return dict(rec)\n\n\nclass FakeStore:\n    \"\"\"单测里的假对象: 只记列名, 往 list 里塞, 没有唯一约束。\"\"\"\n\n    def __init__(self):\n        self.rows = []\n\n    def add(self, rec):\n        check_columns(rec)\n        self.rows.append(dict(rec))\n        return dict(rec)\n\n\nclass FakeStoreFixed(FakeStore):\n    \"\"\"补齐唯一约束的假对象。\"\"\"\n\n    def __init__(self):\n        super().__init__()\n        self.seen = set()\n\n    def add(self, rec):\n        check_columns(rec)\n        if rec[\"mail\"] in self.seen:\n            raise ValueError(\"UNIQUE constraint failed: people.mail\")\n        self.seen.add(rec[\"mail\"])\n        return super().add(rec)\n\n\ndef run(store, cases):\n    fails = 0\n    for rec in cases:\n        try:\n            store.add(rec)\n        except ValueError:\n            fails += 1\n    return fails\n\n\ndef main():\n    mails = [\"a\", \"a\", \"b\", \"b\", \"c\", \"c\", \"d\", \"d\"]\n    cases = [{\"name\": \"u%d\" % i, \"mail\": m + \"@x\"} for i, m in enumerate(mails)]\n    print(\"8 条用例(其中 4 条 mail 重复):\")\n    print(\"  真实层 RealStore   失败 %d/8\" % run(RealStore(), cases))\n    print(\"  假对象 FakeStore   失败 %d/8\" % run(FakeStore(), cases))\n    print(\"  补齐约束的假对象   失败 %d/8\" % run(FakeStoreFixed(), cases))\n    print(\"漏检出的失败条数    %d\" % (run(RealStore(), cases) - run(FakeStore(), cases)))\n\n\nmain()\n",
+      "codeLang": "python",
+      "tips": [
+        "假对象的约束要来自真实契约（共享列定义 / 共享校验函数 / 契约测试比对 schema），手抄一遍就等于放弃了同步机制。",
+        "分工：分支穷举交给隔离单测，约束与事务边界交给集成测试；两层都要有人负责，缺一层就是漏测。",
+        "判断漏测看「这一层有没有被测过」，不看「测了多少条」——8 条假对象用例对唯一约束的检出是 0。"
+      ],
+      "pitfalls": [
+        "假对象只校验列名：真库挂 4/8、假对象挂 0/8，漏掉的 4 条全压到集成测试和线上才暴露。",
+        "拿「单测全绿」当上线依据：改名、加 `UNIQUE`、加 `NOT NULL` 这类变化假对象一概不知，绿得没有信息量。"
+      ]
+    }
+  ]
+}

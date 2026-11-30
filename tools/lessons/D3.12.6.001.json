@@ -1,0 +1,101 @@
+{
+  "kp_id": "D3.12.6.001",
+  "sections": [
+    {
+      "title": "被测对象是合并后的 tree：两个分支各自绿，合起来 import 就挂",
+      "body": "Git 里「同一份代码」不是一个东西：每个提交指向一个 tree 对象，合并提交的 tree 是三方合并**新造**的第三个对象，哈希与两个父 tree 都不同。\n实测 4 提交的仓库：feat-a 把 `util.parse` 改名成 `parse_v2` 并同步改了自己的调用点；main 上新加 `report.py` 调 `parse`。合并前分别跑，两边都绿——feat-a 打印 `a`，main 的 `report.build([' A '])` 得 `['a']`。\n`git merge feat-a` 退出码 0、冲突文件 0：两边改的不是同一批行。可这个新 tree 一跑就是 `ImportError: cannot import name 'parse' from 'util'`，退出码 1，合并前后两个 tree 哈希 `same=no`。\n所以 CI 的目标不是「验证每个分支」，而是「对合并后的那个 tree 再跑一遍」：只测分支 tip，漏掉的正是唯一会进主干的组合状态。",
+      "code": "set -u\nd=$(mktemp -d) || exit 1\ntrap 'cd /; rm -rf \"$d\" 2>/dev/null || true' EXIT\ncd \"$d\" || exit 1\ngit init -q -b main repo || exit 1\ncd repo || exit 1\ngit config user.email t@t.t\ngit config user.name t\ngit config core.autocrlf false\nmkdir app\nprintf 'def parse(s):\\n    return s.strip().lower()\\n' > app/util.py\nprintf 'from util import parse\\nprint(parse(\"  A  \"))\\n' > app/main.py\ngit add -A && git commit -q -m c0\n\ngit checkout -q -b feat-a\nprintf 'def parse_v2(s):\\n    return s.strip().lower()\\n' > app/util.py\nprintf 'from util import parse_v2\\nprint(parse_v2(\"  A  \"))\\n' > app/main.py\ngit commit -aq -m a1\n\ngit checkout -q main\nprintf 'from util import parse\\n\\n\\ndef build(rows):\\n    return [parse(r) for r in rows]\\n' > app/report.py\ngit add -A && git commit -q -m m1\n\necho \"[before merge] each branch on its own\"\ngit checkout -q feat-a\necho \"  feat-a: python app/main.py -> $( python app/main.py 2>&1 | tail -1 )\"\ngit checkout -q main\necho \"  main  : report.build    -> $( cd app && python -c \"import report; print(report.build([' A ']))\" 2>&1 | tail -1 )\"\n\nt0=$(git rev-parse main^{tree})\ngit merge feat-a -m merge -q\nmexit=$?\nconf=$(git diff --name-only --diff-filter=U | wc -l | tr -d ' ')\nt1=$(git rev-parse main^{tree})\necho \"[merge] exit=$mexit conflicted_files=$conf merge_parents=$(git cat-file -p HEAD | grep -c '^parent ')\"\necho \"[tree] pre_merge=$t0 merged=$t1 same=$([ \"$t0\" = \"$t1\" ] && echo yes || echo no)\"\n\necho \"[after merge] run the merged tree\"\ncd app\npython -c \"import report; print(report.build([' A ']))\" 2>err.txt\nrex=$?\necho \"  stderr: $( tail -1 err.txt | cut -c1-58 )\"\necho \"  exit=$rex\"\ncd ..\necho \"[graph] commits=$(git rev-list --count HEAD) files_in_head=$(git ls-tree -r --name-only HEAD | wc -l | tr -d ' ')\"\n",
+      "codeLang": "bash",
+      "tips": [
+        "合并提交的 tree 是三方合并的结果，不等于任何一方；`git merge` 的退出码只报告文本冲突，不报告语义冲突。",
+        "两个分支各自绿只证明了各自的 tree；要证明进主干的树，必须在合并结果上再跑一次。",
+        "改名、删函数这类改动，Python 到运行期才报 `ImportError`，Java 到编译期就报——CI 不跑那一步，两边都一样瞎。"
+      ],
+      "pitfalls": [
+        "CI 只挂在分支 push 上、主干直接接受合并：实测这种配置下 4 个提交里只有 2 个分支 tree 被构建过，第 3 个（合并 tree）从未构建。",
+        "看到 `git merge` 退出码 0、`git status` 干净就认为集成通过——冲突数是 0，可 `import` 失败 1 次。",
+        "把「分支都绿了」当成「集成没问题」：两个绿的分支合起来挂，恰恰是 CI 要抓的那类缺陷。"
+      ]
+    },
+    {
+      "title": "CI 覆盖的单位是 sha：一次 push 只构建 tip，历史一改那次运行就作废",
+      "body": "CI 的运行记录以提交哈希为键：一次 push 触发一次运行，跑的是 tip 那个 tree。推 3 个提交上去，构建记录只有 1 条，另外 2 个提交的状态从未被单独构建过。\n实测：feat 上 3 个提交、每个加 1 个文件，`git rebase --onto main <f1> feat`（左开右闭，`f1` 自己被留下）之后分支上只剩 2 个提交，退出码 0，全程没有冲突提示。\n`f1` 的对象还在库里（`cat-file -e` 返回 0），但已不是 feat 的祖先（`is-ancestor` 返回 1），`git fsck --unreachable` 数出 3 个不可达 commit——那次绿灯指向的提交已经不在分支上，现存 2 个提交被构建过的是 0 个。\n取舍上，3 个小提交和 1 个大提交运行次数一样（都 1 次），差别只在红灯的可定位范围：3 个提交能锁到 1 个，压成 1 个就剩 3 个可疑文件。小步提交的收益在粒度，不在省构建。",
+      "code": "\"\"\"CI 的覆盖单位是 sha: 一次 push 只构建 tip, 历史一改写那次运行就指向不可达提交。\"\"\"\nimport shutil\nimport subprocess\nimport tempfile\nfrom pathlib import Path\n\n\ndef git(repo, *args):\n    cp = subprocess.run([\"git\", \"-C\", repo] + list(args), capture_output=True,\n                        text=True, encoding=\"utf-8\", errors=\"replace\")\n    return cp.returncode, (cp.stdout or \"\").strip()\n\n\ndef write(repo, name, text):\n    (Path(repo) / name).write_text(text, encoding=\"utf-8\")\n\n\ntmp = tempfile.mkdtemp(prefix=\"ci_obj_\")\ntry:\n    repo = str(Path(tmp) / \"r\")\n    Path(repo).mkdir()\n    git(repo, \"init\", \"-q\", \"-b\", \"main\")\n    for k, v in ((\"user.email\", \"t@t.t\"), (\"user.name\", \"t\"), (\"core.autocrlf\", \"false\")):\n        git(repo, \"config\", k, v)\n\n    write(repo, \"base.py\", \"V = 0\\n\")\n    git(repo, \"add\", \"-A\")\n    git(repo, \"commit\", \"-q\", \"-m\", \"c0\")\n\n    git(repo, \"checkout\", \"-q\", \"-b\", \"feat\")\n    for i, name in enumerate([\"a.py\", \"b.py\", \"c.py\"], 1):\n        write(repo, name, \"V%d = %d\\n\" % (i, i))\n        git(repo, \"add\", \"-A\")\n        git(repo, \"commit\", \"-q\", \"-m\", \"f%d\" % i)\n    f1 = git(repo, \"rev-parse\", \"feat~2\")[1]\n    f3 = git(repo, \"rev-parse\", \"feat\")[1]\n    pushed = int(git(repo, \"rev-list\", \"--count\", \"main..feat\")[1])\n    touched = git(repo, \"diff\", \"--name-only\", \"main\", \"feat\")[1].split()\n\n    git(repo, \"checkout\", \"-q\", \"main\")\n    write(repo, \"m.py\", \"M = 1\\n\")\n    git(repo, \"add\", \"-A\")\n    git(repo, \"commit\", \"-q\", \"-m\", \"m1\")\n\n    print(\"[push ] 新提交 %d 个, CI 运行 %d 次(只构建 tip %s), 未单独构建的提交 %d 个\"\n          % (pushed, 1, f3[:7], pushed - 1))\n    print(\"        3 个提交共动 %d 个文件; 若压成 1 个大提交: 运行次数仍是 1\" % len(touched))\n\n    rc = git(repo, \"rebase\", \"--onto\", \"main\", f1, \"feat\")[0]\n    new_tip = git(repo, \"rev-parse\", \"feat\")[1]\n    left = int(git(repo, \"rev-list\", \"--count\", \"main..feat\")[1])\n    print()\n    print(\"[rebase --onto main %s feat] exit=%d, 分支上的提交 3 -> %d\" % (f1[:7], rc, left))\n    print(\"  %s 还在对象库里(cat-file -e -> %d), 但已不是分支祖先(is-ancestor -> %d)\"\n          % (f1[:7], git(repo, \"cat-file\", \"-e\", f1)[0],\n             git(repo, \"merge-base\", \"--is-ancestor\", f1, \"feat\")[0]))\n    print(\"  旧 tip %s 已被换掉: is-ancestor -> %d, 新 tip %s\"\n          % (f3[:7], git(repo, \"merge-base\", \"--is-ancestor\", f3, \"feat\")[0], new_tip[:7]))\n    dangling = [l for l in git(repo, \"fsck\", \"--unreachable\", \"--no-reflogs\")[1].splitlines()\n                if \"unreachable commit\" in l]\n    print(\"  不可达的 commit 对象: %d 个(3 个提交全部作废)\" % len(dangling))\n\n    built = {f3}\n    now = git(repo, \"rev-list\", \"main..feat\")[1].split()\n    print()\n    print(\"[覆盖率] 分支上现存 %d 个提交, 其中被 CI 构建过 %d 个\"\n          % (len(now), len(built & set(now))))\n    print(\"[取舍 ] 3 个小提交: 1 次红灯可定位到 1 个提交; 1 个大提交: 同样 1 次运行, \"\n          \"可疑文件仍是 %d 个\" % len(touched))\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "CI 的 run 表以 sha 为键；改写历史后旧 run 指向的对象可能已不可达，`merge-base --is-ancestor` 是验证「这个提交还在不在分支上」最短的命令。",
+        "`rebase --onto <新基> <上游>` 的上游是开区间端点，写错一个 `~` 就静默少搬一个提交，退出码仍是 0。",
+        "「一次运行」只证明 tip 的 tree；把提交压成一个，运行次数不变，反而失去把红灯缩到单个提交的能力。"
+      ],
+      "pitfalls": [
+        "以为 push 3 个提交 CI 就会分别构建 3 次——实际是 1 次，另外 2 个提交的中间状态从未被验证过。",
+        "rebase 后 CI 全绿就认为新提交已验证：新 sha 一个都没跑过，绿的是改写前那次运行。",
+        "用「构建次数」当覆盖率指标：3 个提交 1 次运行，数字上永远看不出漏了 2 个状态。"
+      ]
+    },
+    {
+      "title": "反馈延迟 = 排队 + 执行：利用率过 80%，「尽早」就被队列吃掉",
+      "body": "「尽早发现」的物理上限是墙钟时间，它等于排队 + 执行，跟测试写得多快无关。2 个 runner 一天有 172,800 runner 秒，单测 24s、集成 360s 的流水线，一次提交吃掉 340s 上下。\n模拟一天：200 个提交时利用率 39.9%，平均反馈 344.4s；400 个提交时 79.3%，平均反馈 342.6s；到 800 个提交，需要 272,640 runner 秒，是容量的 1.58 倍，平均反馈 25,123s、p95 47,736s——红灯 7 小时后才到。\n闸门顺序是第二笔账：单测先跑（挂了就不跑集成）对集成先跑，400 提交/天下平均反馈 342.6s 对 379.9s，runner 秒 137,040 对 151,944，省 9.8%。判据是「耗时 × 失败率」。\n幂等键是第三个数：键取 `(repo, sha, 流水线定义哈希)`。400 次投递里混进 16 次重投，没有键就是 416 次运行，多烧 5,482 runner 秒。",
+      "code": "\"\"\"反馈延迟 = 排队 + 执行: 闸门顺序与提交频率决定红灯多久才到。\"\"\"\nimport random\n\nUNIT = 24\nINTEG = 360\nRUNNERS = 2\nP_UNIT_FAIL = 0.12\nP_INTEG_FAIL = 0.06\nDAY = 86400\nCAP = RUNNERS * DAY\n\n\ndef pct(xs, q):\n    s = sorted(xs)\n    return s[min(len(s) - 1, int(round(q * (len(s) - 1))))]\n\n\ndef simulate(n_commit, order, seed=7):\n    \"\"\"order='unit': 先跑单测, 挂了就不跑集成; 'integ': 反过来。\"\"\"\n    rnd = random.Random(seed)\n    free = [0.0] * RUNNERS\n    gap = DAY / n_commit\n    feedback = []\n    runner_s = 0.0\n    for i in range(n_commit):\n        arrive = i * gap\n        k = min(range(RUNNERS), key=lambda r: free[r])\n        start = max(free[k], arrive)\n        unit_fail = rnd.random() < P_UNIT_FAIL\n        integ_fail = (not unit_fail) and rnd.random() < P_INTEG_FAIL\n        if order == \"unit\":\n            if unit_fail:\n                cost, signal = UNIT, start + UNIT\n            else:\n                cost, signal = UNIT + INTEG, start + UNIT + INTEG\n        else:\n            if integ_fail or unit_fail:\n                cost, signal = INTEG, start + INTEG\n            else:\n                cost, signal = INTEG + UNIT, start + INTEG + UNIT\n        free[k] = start + cost\n        runner_s += cost\n        feedback.append(signal - arrive)\n    return feedback, runner_s\n\n\nprint(\"%-8s %-7s %6s %10s %10s %10s\"\n      % (\"提交/天\", \"顺序\", \"利用率\", \"平均反馈\", \"p95\", \"runner秒\"))\nfor n in (200, 400, 800):\n    for order in (\"unit\", \"integ\"):\n        fb, rs = simulate(n, order)\n        print(\"%-8d %-7s %5.1f%% %9.1fs %9.1fs %10.0f\"\n              % (n, \"单测先\" if order == \"unit\" else \"集成先\",\n                 100.0 * rs / CAP, sum(fb) / len(fb), pct(fb, 0.95), rs))\n\nfb_u, rs_u = simulate(400, \"unit\")\nfb_i, rs_i = simulate(400, \"integ\")\nprint()\nprint(\"400 提交/天: 单测先平均反馈 %.1fs, 集成先 %.1fs, 差 %.1fs\"\n      % (sum(fb_u) / len(fb_u), sum(fb_i) / len(fb_i),\n         sum(fb_i) / len(fb_i) - sum(fb_u) / len(fb_u)))\nprint(\"400 提交/天: 单测先烧 %.0f runner 秒, 集成先烧 %.0f, 省 %.0f (%.1f%%)\"\n      % (rs_u, rs_i, rs_i - rs_u, 100.0 * (rs_i - rs_u) / rs_i))\nprint(\"800 提交/天: 需要 %.0f runner 秒, 2 个 runner 一天只有 %.0f 秒 -> 超配 %.2f 倍\"\n      % (simulate(800, \"unit\")[1], CAP, simulate(800, \"unit\")[1] / CAP))\n\nevents = 400\nruns = 0\nkeyed = set()\nfor i in range(events):\n    sha = \"c%03d\" % i\n    for _ in range(1 + (1 if i % 25 == 0 else 0)):\n        runs += 1\n        keyed.add((sha, \"pipe-v3\"))\navg = rs_u / events\nprint()\nprint(\"400 次投递(16 次重投): 无幂等键 %d 次运行, 有键 %d 次, 多烧 %.0f runner 秒\"\n      % (runs, len(keyed), (runs - len(keyed)) * avg))\n",
+      "codeLang": "python",
+      "tips": [
+        "反馈时长要跟提交间隔比：800 提交/天等于 108 秒来一次，而反馈是 25,123 秒，CI 的结论永远针对一个已经不存在的 tip。",
+        "闸门顺序按「耗时 × 失败率」排，不按「重要程度」排；单测 24s、集成 360s，把集成放前面等于每次红灯多等 6 分钟。",
+        "幂等键要含流水线定义哈希：改了 CI 配置那一次必须重跑，否则「同一 sha 只跑一次」会把这轮改动吃掉。"
+      ],
+      "pitfalls": [
+        "只优化测试执行时间：执行 384s、排队 10 小时的情况下，把测试砍一半也救不回反馈延迟。",
+        "用重试消化排队失败：runner 不够时重试只是把队列推得更长。",
+        "没有幂等键：webhook 重投与手动重跑叠在一起，同一 sha 跑两次，后一次的结果覆盖前一次。"
+      ]
+    },
+    {
+      "title": "镜像层的键是哈希链：改一行靠前的指令，后面全部重建",
+      "body": "镜像层不是文件夹，是一条链：每层的键 = 父层键 + 指令 + 该指令读到的文件内容，一起算成哈希。父层一变子层必变——缓存是**前缀式**的。\n6 层镜像（base 8s、工作目录 1s、copy requirements 1s、pip install 55s、copy 源码 1s、pytest 30s）冷构建 96s。改 `app.py`：重建 2 层 31s；改 `requirements.txt`：重建 4 层 87s。\n把 `COPY . .` 挪到 `pip install` 之前，改一次源码就要重建 4 层 87s，每次提交多烧 56s——一天 100 次提交白烧 1.5 小时。\n更隐蔽的一种：键里只有 `requirements.txt` 的文本，不含解析结果。文本没变、层键命中，索引更新后重新解析，40 个包里有 7 个版本变了（`pkg00` 1.0.0 -> 1.1.0）。命中缓存不等于依赖没变。",
+      "code": "\"\"\"镜像层的键 = 父层哈希 + 指令 + 输入文件内容; 改一处, 它后面全部重建。\"\"\"\nimport hashlib\n\nBASE_S, WORK_S, PIP_S, COPY_S, TEST_S = 8, 1, 55, 1, 30\n\n\ndef digest(parent, instr, payload):\n    raw = parent + \"|\" + instr + \"|\" + payload\n    return hashlib.sha256(raw.encode(\"utf-8\")).hexdigest()[:12]\n\n\ndef build(spec, files, cache):\n    \"\"\"spec: [(指令, 输入文件, 单层耗时)]; 返回 (重建层数, 秒数), 命中的键写回 cache。\"\"\"\n    parent = \"scratch\"\n    rebuilt = 0\n    secs = 0\n    for instr, src, cost in spec:\n        key = digest(parent, instr, files.get(src, \"\") if src else \"\")\n        if key not in cache:\n            rebuilt += 1\n            secs += cost\n            cache[key] = True\n        parent = key\n    return rebuilt, secs\n\n\nFILES = {\"requirements.txt\": \"flask\\nrequests\\n\", \"app.py\": \"print(1)\\n\"}\nGOOD = [(\"FROM python:3.12-slim\", None, BASE_S), (\"WORKDIR /app\", None, WORK_S),\n        (\"COPY requirements.txt\", \"requirements.txt\", COPY_S),\n        (\"RUN pip install -r requirements.txt\", None, PIP_S),\n        (\"COPY . .\", \"app.py\", COPY_S), (\"RUN pytest -q\", None, TEST_S)]\nBAD = [(\"FROM python:3.12-slim\", None, BASE_S), (\"WORKDIR /app\", None, WORK_S),\n       (\"COPY . .\", \"app.py\", COPY_S),\n       (\"RUN pip install -r requirements.txt\", None, PIP_S),\n       (\"COPY requirements.txt\", \"requirements.txt\", COPY_S), (\"RUN pytest -q\", None, TEST_S)]\n\ncache = {}\ncold_r, cold_s = build(GOOD, FILES, cache)\nprint(\"GOOD 冷构建: %d/%d 层重建, %ds\" % (cold_r, len(GOOD), cold_s))\n\ncase_code = dict(FILES, **{\"app.py\": \"print(2)\\n\"})\ncase_req = dict(FILES, **{\"requirements.txt\": \"flask\\nrequests==2.32.0\\n\"})\nr1, s1 = build(GOOD, case_code, cache)\nr2, s2 = build(GOOD, case_req, cache)\nprint(\"GOOD 改 app.py          重建 %d/%d 层, %2ds\" % (r1, len(GOOD), s1))\nprint(\"GOOD 改 requirements.txt 重建 %d/%d 层, %2ds\" % (r2, len(GOOD), s2))\n\nbad_cache = {}\nbuild(BAD, FILES, bad_cache)\nr3, s3 = build(BAD, case_code, bad_cache)\nprint(\"BAD  改 app.py          重建 %d/%d 层, %2ds (每次提交多烧 %ds)\"\n      % (r3, len(BAD), s3, s3 - s1))\n\nPKGS = [\"pkg%02d\" % i for i in range(40)]\nreq_text = \"\\n\".join(PKGS) + \"\\n\"\nindex = {p: [\"1.0.0\"] for p in PKGS}\nbefore = {p: max(index[p]) for p in PKGS}\nfor p in PKGS[:7]:\n    index[p].append(\"1.1.0\")\nafter = {p: max(index[p]) for p in PKGS}\ndrift = [p for p in PKGS if before[p] != after[p]]\nprint()\nprint(\"requirements.txt 未变 -> 层键 %s 命中, 但索引已发布新版本: %d/%d 个包解析结果变了\"\n      % (digest(\"x\", \"RUN pip install\", req_text), len(drift), len(PKGS)))\nprint(\"  例如 %s: %s -> %s\" % (drift[0], before[drift[0]], after[drift[0]]))\n",
+      "codeLang": "python",
+      "tips": [
+        "排序原则：变动越少越靠前。base、系统依赖、`requirements.txt` 在前，源码放在最接近末尾的位置。",
+        "键是「父层 + 指令 + 输入文件内容」，改文件或改指令都会让后面整段失效——把 `COPY . .` 提前，等于每次改源码都触发重装依赖。",
+        "要判断依赖是否真的没变，看锁文件哈希而不是 requirements 文本；解析结果不进镜像层键。"
+      ],
+      "pitfalls": [
+        "写下 `COPY . .` 再 `pip install`：实测改一行源码要重建 4 层、87s，其中 55s 花在重装早就装好的依赖上。",
+        "以为「缓存命中」就是「环境和上次一样」：未锁版本时 40 个包里有 7 个解析结果变了，层键却一动不动。",
+        "用 `--no-cache` 治依赖漂移：缓存没了问题照旧（漂移来自解析），只是构建更慢。"
+      ]
+    },
+    {
+      "title": "绿灯的三种来源：skip、重试和报表上看不见的技术债",
+      "body": "CI 变绿有三种原因：真没坏、没测、测了但被重试抹平。三种混在一起，绿灯就只剩一个颜色。\n412 条用例，其中 120 条是历史缺陷的回归测试。skip 从 3 条涨到 41 条（0.7% 到 10.0%），其中 40 条落在回归测试上，回归覆盖从 97.5% 掉到 66.7%，而这 12 个月 CI 每个月都是绿的。\n竞态用例单次失败率 30%：retry=0 时 1,000 次运行报红 292 次（29.2%），retry=2 时只剩 26 次（2.6%）。红灯从「五次一遇」变成噪音，下一步就是标成 flaky 再 skip，覆盖从这里归零。\n把 120 个已修复缺陷逐个重新注入：CI 拦住 80 个（66.7%），漏 40 个——漏的正好是被 skip 的那批。显性技术债（TODO 计数、工单）有人排期，隐性技术债（skip、retry、xfail）在报表上表现为健康，所以永远排不上。",
+      "code": "\"\"\"绿灯的三种来源: skip 掉的回归、重试压窄的红灯、看得见的技术债。\"\"\"\nimport random\n\nTESTS = 412\nREGR = 120\nSKIP0 = 3\nSKIP12 = 41\nSKIP_ON_REGR = 40\n\nprint(\"%-6s %6s %8s %10s %10s\" % (\"月\", \"skip\", \"占比\", \"回归覆盖\", \"CI 状态\"))\nfor m in range(0, 13, 3):\n    skip = SKIP0 + (SKIP12 - SKIP0) * m // 12\n    skipped_regr = min(SKIP_ON_REGR, skip)\n    cover = (REGR - skipped_regr) / REGR\n    print(\"%-6d %6d %7.1f%% %9.1f%% %10s\"\n          % (m, skip, 100.0 * skip / TESTS, 100.0 * cover, \"绿\"))\n\nrnd = random.Random(11)\nP_RACE = 0.30\nRUNS = 1000\nfor retry in (0, 2):\n    red = 0\n    for _ in range(RUNS):\n        attempts = retry + 1\n        if all(rnd.random() < P_RACE for _ in range(attempts)):\n            red += 1\n    print()\n    print(\"retry=%d (%d 次尝试): %d/%d 次运行报红 = %.1f%%\"\n          % (retry, retry + 1, red, RUNS, 100.0 * red / RUNS))\n\ncaught = REGR - SKIP_ON_REGR\nprint()\nprint(\"把 %d 个已修复缺陷逐个重新注入: CI 拦截 %d 个 (%.1f%%), 漏 %d 个\"\n      % (REGR, caught, 100.0 * caught / REGR, SKIP_ON_REGR))\nprint(\"这 %d 个漏检的缺陷, 对应的用例正是被标成 flaky 后 skip 掉的那批\" % SKIP_ON_REGR)\n",
+      "codeLang": "python",
+      "tips": [
+        "回归测试要么禁止 skip，要么在 skip 数量变化时让流水线变红；否则覆盖率的下降是静默的。",
+        "重试只该用于外部依赖抖动（网络、容器启动）；用在断言失败上就是在改判据，3 次尝试把 30% 的检出率压成 2.6%。",
+        "把 skip/retry 数当成和 TODO 数一样的指标公示——隐性技术债之所以隐性，是因为没人把它画进报表。"
+      ],
+      "pitfalls": [
+        "用 skip 处理不稳定用例：12 个月后 41 条被 skip，其中 40 条是回归测试，CI 依然全绿。",
+        "给所有失败加重试：竞态缺陷的检出率从 29.2% 掉到 2.6%，团队随后把它标成 flaky。",
+        "只统计 TODO/FIXME 当技术债：这批是显性的，真正在漏缺陷的是 skip 和 retry 这两个不进代码的东西。"
+      ]
+    },
+    {
+      "title": "失败能不能复盘：日志级别决定截断窗口里还剩几条错误",
+      "body": "CI 日志几乎都按字节截断保存，只留最后 1 MB 或 256 KB。级别调高省下字节，付掉的是失败现场。\n同样的 6,000 次迭代、40 条 error、保留窗口 256 KB：DEBUG 级写出 2,260,302 字节，窗口里只剩 4 条 error，36 条被挤出去；INFO 级 179,412 字节，40 条全在，每条 error 前一行都带 `input_id`；WARNING 级 2,111 字节，40 条 error 一条不少，带 `input_id` 的却是 0 条。\n所以「调到 WARNING 省磁盘」的真实后果不是丢日志，是丢**上下文**：错误还在，输入参数没了，那条 error 无法复现。DEBUG 也不是安全牌：2.2 MB 只留最后 11%，第一次失败的现场永远不在窗口里。\n做法是把上下文写进 error 那一行（`assert failed case=1200 input_id=8401`），别让它依赖前一行 INFO；再按结果分流——失败留全量，成功只留摘要。",
+      "code": "\"\"\"红灯要能复盘: 日志级别决定截断之后还剩多少现场。\"\"\"\nimport io\nimport logging\n\nN = 6000\nWINDOW = 256 * 1024\nBLOB = \"params=\" + \"k=v;\" * 80\n\n\ndef run(level):\n    buf = io.StringIO()\n    lg = logging.getLogger(\"ci_\" + str(level))\n    lg.handlers = [logging.StreamHandler(buf)]\n    lg.setLevel(level)\n    lg.propagate = False\n    lg.handlers[0].setFormatter(logging.Formatter(\"%(levelname)s %(message)s\"))\n    for i in range(N):\n        lg.debug(\"trace i=%d %s\", i, BLOB)\n        lg.info(\"case=%d input_id=%d\", i, i * 7 + 1)\n        if i % 150 == 0:\n            lg.error(\"assert failed case=%d expected=%d actual=%d\", i, 100, 99)\n    return buf.getvalue()\n\n\nprint(\"%-8s %10s %8s %10s %12s\" % (\"级别\", \"总字节\", \"错误行\", \"窗口内\", \"带输入id的\"))\nfor name, lvl in ((\"DEBUG\", logging.DEBUG), (\"INFO\", logging.INFO), (\"WARNING\", logging.WARNING)):\n    text = run(lvl)\n    lines = text.splitlines()\n    err = [i for i, l in enumerate(lines) if l.startswith(\"ERROR\")]\n    tail_lines = text[-WINDOW:].splitlines()\n    err_in = [i for i, l in enumerate(tail_lines) if l.startswith(\"ERROR\")]\n    with_id = sum(1 for i in err_in if i > 0 and \"input_id=\" in tail_lines[i - 1])\n    print(\"%-8s %10d %8d %10d %12d\" % (name, len(text), len(err), len(err_in), with_id))\n",
+      "codeLang": "python",
+      "tips": [
+        "让 error 自带复现所需的输入标识，而不是靠「前一行 INFO」：日志被截断、被并行交错、被采样时，上下文就没了。",
+        "保留窗口是字节不是行数：DEBUG 下 2.2 MB 只留 11%，看起来行数还很多，早期现场已经被切掉。",
+        "级别按「失败时需要什么」定，不按「平时想看到什么」定；日常看板靠指标，排障才回日志。"
+      ],
+      "pitfalls": [
+        "为省磁盘把日志调到 WARNING：实测 40 条 error 全留，带输入参数的 0 条，排障只能靠猜。",
+        "开 DEBUG 全量日志：2,260,302 字节里只保留最后 256 KB，40 条 error 只剩 4 条，第一次失败根本看不到。",
+        "把 error 写成「检查失败」，参数只打在 debug 行：截断之后这条日志除了「有事」什么也没说。"
+      ]
+    }
+  ]
+}

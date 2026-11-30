@@ -1,0 +1,95 @@
+{
+  "kp_id": "D3.14.17.001",
+  "sections": [
+    {
+      "title": "空闲连接要占一个线程，这才是复用要省的成本",
+      "body": "每连接一线程的模型里，「等待」是线程的属性：连接空闲时线程阻塞在 recv 上，但它照样占着栈、句柄和调度表项。实测（Python 3.12 / Windows）200 条已就绪连接：起 200 个线程并 join 共花 24.5 ms，平均每个 122.6 µs；进程句柄涨了 200 个，正好每线程 1 个。同样这 200 条连接改用单线程 select：一次 select 229.9 µs，随后 200 次 recv 共 244.2 µs，句柄增量为 0。两条路搬走的都是 200 字节，差别在于线程模型把一个「无事可做」的连接变成了一个不可回收的调度实体——栈要留住、内核对象要留住、调度器每轮扫描都要看它一眼。复用的价值因此在空闲量大时才显现：1 万个空闲长连接在线程模型下是 1 万个线程，在 select 下只是 fd 数组里的 1 万个整数。线程池能缓解创建开销，但缓解不了「阻塞的线程不能借给别人用」这件事。",
+      "code": "import socket, select, threading, time, ctypes\n\nk32 = ctypes.windll.kernel32\nk32.GetProcessHandleCount.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]\n\ndef handles():\n    n = ctypes.c_ulong(0)\n    k32.GetProcessHandleCount(k32.GetCurrentProcess(), ctypes.byref(n))\n    return n.value\n\nN = 200\nh0 = handles()\npairs = [socket.socketpair() for _ in range(N)]\nh1 = handles()\nprint(\"handles: +\", h1 - h0, \"for\", N, \"socketpairs ->\", (h1 - h0) // N, \"each\")\n\nfor a, b in pairs:\n    b.send(b\"x\")\n\ndef worker(sock):\n    sock.recv(64)\n\nt = time.perf_counter()\nths = [threading.Thread(target=worker, args=(a,)) for a, b in pairs]\nfor th in ths:\n    th.start()\nfor th in ths:\n    th.join()\nt_threads = time.perf_counter() - t\nh2 = handles()\nprint(\"threads\", N, \"start+join ms\", round(t_threads * 1000, 1), \"per thread us\", round(t_threads / N * 1e6, 1))\nprint(\"handles: +\", h2 - h1, \"for\", N, \"threads ->\", (h2 - h1) // N, \"each\")\n\nfds = [a for a, b in pairs]\nfor a, b in pairs:\n    b.send(b\"y\")\nt = time.perf_counter()\nready, _, _ = select.select(fds, [], [], 1.0)\nt_select = time.perf_counter() - t\nt = time.perf_counter()\ngot = sum(len(s.recv(64)) for s in ready)\nt_recv = time.perf_counter() - t\nprint(\"ready\", len(ready), \"select us\", round(t_select * 1e6, 1), \"drain us\", round(t_recv * 1e6, 1), \"bytes\", got)\nprint(\"handles: +\", handles() - h2, \"for one select over\", N, \"fds\")\n\nfor a, b in pairs:\n    a.close()\n    b.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "200 条连接用线程是 200 份栈 + 200 个句柄，用 select 是 0 个额外句柄——先量句柄再谈优化。",
+        "线程池只省创建/销毁，不省「空闲连接占住一个执行体」；长连接场景线程池救不了容量。",
+        "fd 数组可以复用（select 每次传入即可），但内核拷贝和扫描的代价随 N 增长，见下一节。"
+      ],
+      "pitfalls": [
+        "以为线程池把「一万连接」变成了「一万任务」——阻塞 recv 里的线程无法被调度给别的连接。",
+        "用「CPU 占用不高」证明线程模型没问题：空闲连接不烧 CPU，烧的是内存和句柄，症状出现在几千连接之后。"
+      ]
+    },
+    {
+      "title": "一次 select 换掉 N 次阻塞等待，代价是每次都要扫全表",
+      "body": "复用把「我该等哪个 fd」压成一个系统调用，但 select 每调用一次都要把整张 fd 位图从用户态拷进内核并线性扫描。实测空转一次 select：N=64 时 11.70 µs，N=128 时 17.22 µs，N=256 时 53.44 µs，N=512 时 110.15 µs——从 64 涨到 512，单次调用贵了 9.4 倍。按实测斜率 (110.15-11.70)/(512-64)≈0.22 µs/每 fd 外推，1 万连接一次 select 要 2.2 ms，单核每秒只能轮询 450 次上下；连接数再涨，轮询本身就成瓶颈。这正是 epoll 存在的理由：把「注册」和「等待」拆开，一次调用只返回就绪的那几个 fd，不随总数线性增长。本机还有一条硬边界：实测 512 个 socket 能过、513 个直接抛 ValueError: too many file descriptors in select()，因为 Windows 的 FD_SETSIZE 就是 512；Linux 上是 1024 且可通过 ulimit -n 调，别把某一台机器的上限写进配置。",
+      "code": "import socket, select, time\n\ncost = {}\nfor N in (64, 128, 256, 512):\n    pairs = [socket.socketpair() for _ in range(N)]\n    fds = [a for a, b in pairs]\n    rounds = 200\n    t = time.perf_counter()\n    for _ in range(rounds):\n        select.select(fds, [], [], 0)\n    cost[N] = (time.perf_counter() - t) / rounds * 1e6\n    print(\"N=\", N, \"per call us\", round(cost[N], 2), \"per fd us\", round(cost[N] / N, 3))\n    for a, b in pairs:\n        a.close()\n        b.close()\n\nslope = (cost[512] - cost[64]) / (512 - 64)\nprint(\"slope us per extra fd\", round(slope, 3))\nfor n in (1000, 10000):\n    print(\"extrapolated one select at N=\", n, \"ms\", round(slope * n / 1000, 2))\n\npairs = [socket.socketpair() for _ in range(513)]\nfds = [a for a, b in pairs]\ntry:\n    select.select(fds, [], [], 0)\n    print(\"513 fds: accepted\")\nexcept ValueError as e:\n    print(\"513 fds: rejected ->\", e)\nfor a, b in pairs:\n    a.close()\n    b.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "选型先看 N 的量级：几百连接用 select 足够，上万连接再考虑 epoll/kqueue。",
+        "单连接时复用几乎不加延迟：阻塞 recv 往返 37.28 µs，先 select 再 recv 是 36.03 µs，差在噪声内。",
+        "0.22 µs/每 fd 是这台机器的实测斜率，换机器要重测，不要当常数引用。"
+      ],
+      "pitfalls": [
+        "以为 select「只返回就绪 fd」就不扫表——拷贝和扫描发生在内核里，与返回值无关。",
+        "把 512 或 1024 当作应用层连接上限，换个平台或改 ulimit 后行为就变了。"
+      ]
+    },
+    {
+      "title": "忙轮询把等待变成运算：44.9 万次 recv 搬 0 字节",
+      "body": "不开复用的另一种写法是把 socket 设成非阻塞，然后死循环挨个 recv，用 EAGAIN 判断没数据。实测 100 ms 内，一个空 socketpair 上能完成 448,740 次/秒的 recv 尝试，全程 100% 占住一个核，搬走的字节是 0；同样 100 ms 内 select(0) 轮询了 625,240 次/秒，也吃满一个核。两者都烧 CPU，但成本结构不同：忙轮询的消耗随「连接数 × 轮询频率」线性叠加，1 万个连接就是 1 万倍空转；复用把判断交给内核，安静时有数据才唤醒——实测一次要求等 50 ms 的阻塞 select，实际睡了 52.7 ms 才返回 0 个就绪，这期间 CPU 可以给别人用。所以「让内核在事件上挂起」不是技巧而是唯一可行的省法：用户态永远不知道数据什么时候到，只有内核知道。",
+      "code": "import select, socket, time\n\nBUDGET = 0.1\na, b = socket.socketpair()\na.setblocking(False)\n\ntries = 0\nend = time.perf_counter() + BUDGET\nwhile time.perf_counter() < end:\n    try:\n        a.recv(1024)\n    except BlockingIOError:\n        tries += 1\nprint(\"busy recv attempts per sec\", tries * 10, \"bytes moved 0\")\n\npolls = 0\nend = time.perf_counter() + BUDGET\nwhile time.perf_counter() < end:\n    select.select([a], [], [], 0)\n    polls += 1\nprint(\"select(0) polls per sec\", polls * 10)\n\nt = time.perf_counter()\nready, _, _ = select.select([a], [], [], 0.05)\nprint(\"blocking select waited ms\", round((time.perf_counter() - t) * 1000, 1), \"ready\", len(ready))\na.close()\nb.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "阻塞 select 的等待时间由内核定时器保证，实测要求 50 ms 得到 52.7 ms，误差在调度粒度内。",
+        "忙轮询适合单 fd、纳秒级延迟要求的场景；连接数上万时必须换阻塞式复用。",
+        "非阻塞只是「不睡」的开关，它本身不提供「谁就绪」的信息，信息来自 select/poll/epoll。"
+      ],
+      "pitfalls": [
+        "EAGAIN 分支里既不 poll 也不 sleep，直接把 CPU 打满，压测时表现为「延迟很低但吞吐上不去」。",
+        "把「非阻塞 IO」等同于「IO 多路复用」——前者是标志位，后者是等待机制。"
+      ]
+    },
+    {
+      "title": "复用省的是等待，不是拷贝",
+      "body": "复用把「等哪几个 fd」压成一个系统调用，但一次拷贝都不会少：数据仍要从内核缓冲区拷到用户态（recv），再从用户态拷回内核（send）。实测同一台机器：1 MiB 按 4 KiB 块搬花 5.3 ms（199.7 MB/s，512 次系统调用），8 MiB 按 64 KiB 块搬只要 3.8 ms（2184 MB/s，256 次系统调用）——吞吐差 10.9 倍，全是每次系统调用的固定开销摊在更少字节上的结果，与等不等无关。想再省就得让内核直接搬：Linux 上是 sendfile/splice，本机是 Windows 的 TransmitFile（socket.sendfile）。实测 4 MiB 走 socketpair：手工 64 KiB 循环 11.52 ms（364 MB/s），sendfile 46.77 ms（90 MB/s）——这条路径上零拷贝反而更慢（另一次实跑是 7.30 ms / 574 MB/s 对 43.70 ms / 96 MB/s），所以「零拷贝一定更快」是假命题，要按真实路径量。",
+      "code": "import os, shutil, socket, tempfile, threading, time\n\nSIZE = 4 * 1024 * 1024\ntmp = tempfile.mkdtemp()\ntry:\n    big = os.path.join(tmp, \"big.bin\")\n    with open(big, \"wb\") as f:\n        f.write(b\"q\" * SIZE)\n\n    def run(kind):\n        a, b = socket.socketpair()\n        got = [0]\n        done = threading.Event()\n\n        def reader():\n            while got[0] < SIZE:\n                d = b.recv(1 << 20)\n                if not d:\n                    break\n                got[0] += len(d)\n            done.set()\n\n        th = threading.Thread(target=reader, daemon=True)\n        th.start()\n        t = time.perf_counter()\n        with open(big, \"rb\") as f:\n            if kind == \"sendfile\":\n                a.sendfile(f, 0)\n            else:\n                while True:\n                    d = f.read(65536)\n                    if not d:\n                        break\n                    a.sendall(d)\n        done.wait(10)\n        dt = time.perf_counter() - t\n        a.close()\n        b.close()\n        return dt, got[0]\n\n    for kind in (\"sendfile\", \"loop-64k\"):\n        dt, got = run(kind)\n        print(kind, got, \"bytes in\", round(dt * 1000, 2), \"ms ->\", round(got / dt / 1e6), \"MB/s\")\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\nprint(\"temp dir removed\")\n",
+      "codeLang": "python",
+      "tips": [
+        "系统调用次数可以算：4 MiB / 64 KiB 就是 64 次 read + 64 次 send。",
+        "块大小翻 16 倍、吞吐涨 10.9 倍——先调块大小，再谈零拷贝。",
+        "sendfile 的收益要在真实网卡路径上才体现，socketpair 上量不出来。"
+      ],
+      "pitfalls": [
+        "以为换了 epoll 就「少了拷贝」——复用只减少等待，拷贝次数由每次 recv/send 的块大小决定。",
+        "把 Linux 上 sendfile 的结论直接搬到 Windows，本机实测反而慢 4 倍以上。"
+      ]
+    },
+    {
+      "title": "fd 是表项不是文件：dup 共享偏移，mmap 改页就改文件",
+      "body": "用户态拿到的 fd 只是进程 fd 表里的下标，它指向内核的打开文件描述（记录偏移与状态标志），再指向 inode。三件能实测的事：一、os.dup 出来的两个 fd 共用同一个描述——在 fd1 上 read 4 字节后，fd1 和 fd2 的偏移都是 4，而重新 os.open 同一路径得到的 fd3 偏移还是 0；二、两个 fd 的 st_ino 相同（实测 25332747904718764），说明指向同一 inode，st_nlink 为 1；三、mmap 把文件页挂进地址空间后，改内存就是改文件——把 30 字节文件映射后写前 4 字节并 flush，文件内容变成 b'ZZZZ'，st_size 仍是 30，中间没有调用过 write()。缺页发生在第一次触碰那一页时，不在 mmap() 调用时，所以映射几个 G 的文件几乎是瞬时的。复用只决定「谁被唤醒」，它不改变 fd → 描述 → inode 这三层结构：epoll 注册的是 fd，dup 出来的新 fd 要单独注册。",
+      "code": "import mmap, os, shutil, tempfile\n\ntmp = tempfile.mkdtemp()\ntry:\n    path = os.path.join(tmp, \"a.txt\")\n    with open(path, \"wb\") as f:\n        f.write(b\"0123456789\" * 3)\n\n    fd1 = os.open(path, os.O_RDWR)\n    fd2 = os.dup(fd1)\n    fd3 = os.open(path, os.O_RDWR)\n    st = os.fstat(fd1)\n    print(\"inode of fd1\", st.st_ino, \"same as fd2\", st.st_ino == os.fstat(fd2).st_ino, \"nlink\", st.st_nlink)\n\n    os.read(fd1, 4)\n    print(\"offset fd1\", os.lseek(fd1, 0, os.SEEK_CUR), \"fd2\", os.lseek(fd2, 0, os.SEEK_CUR), \"fd3\", os.lseek(fd3, 0, os.SEEK_CUR))\n\n    m = mmap.mmap(fd3, 0)\n    print(\"mapped bytes\", len(m), \"byte sum\", sum(memoryview(m)))\n    m[0:4] = b\"ZZZZ\"\n    m.flush()\n    m.close()\n    with open(path, \"rb\") as f:\n        print(\"file now starts\", f.read(4), \"st_size\", os.stat(path).st_size, \"no write() called\")\n\n    os.close(fd1)\n    os.close(fd2)\n    os.close(fd3)\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\nprint(\"temp dir removed\")\n",
+      "codeLang": "python",
+      "tips": [
+        "偏移在「打开文件描述」里，所以 fork 出来的子进程和父进程共用偏移，这是很多并发读写错位事故的来源。",
+        "mmap 的脏页由内核回写，flush 只是提前触发；进程崩溃时未 flush 的修改不保证落盘。",
+        "按 fd 计数的监控（Linux 的 /proc/<pid>/fd）看到的是表项数，不是打开的文件数。"
+      ],
+      "pitfalls": [
+        "在 dup 出来的 fd 上 lseek，以为两个 fd 互不影响——实测两者偏移同步变化。",
+        "close(fd) 就以为文件被释放：还有别的 fd 或映射引用时 inode 不会被回收。"
+      ]
+    },
+    {
+      "title": "真实故障：句柄泄漏与 EOF 空转",
+      "body": "两类故障在生产里反复出现。一是句柄泄漏：每 accept 一个连接都要 close，漏一条就漏两个句柄——实测 1500 对未关闭的 socketpair 让句柄相对基准涨了 3005 个，正好每对 2 个，等差线性，跑多久都不回落；句柄用完后 accept 直接失败，而报错点可能离泄漏点隔了几小时。二是 EOF 空转：对端 close 之后，select 会一直报告这个 fd 可读，recv 返回空字节串。实测 100 ms 内被报告 31,690 次（316,900 次/秒），每次 recv 都是空的；代码里若没有「读到 0 就关闭并从监听集合里摘掉」的分支，一条已经断开的连接就能把一个核烧到 100%。两者的共同点是：复用的成本模型假设「事件 = 有活干」，一旦事件不带活，轮询本身就成了空转，而它在监控上看起来只是「CPU 高」。",
+      "code": "import ctypes, select, socket, time\n\nk32 = ctypes.windll.kernel32\nk32.GetProcessHandleCount.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]\n\ndef handles():\n    n = ctypes.c_ulong(0)\n    k32.GetProcessHandleCount(k32.GetCurrentProcess(), ctypes.byref(n))\n    return n.value\n\nbase = handles()\nleak = []\nfor i in range(1, 4):\n    for _ in range(500):\n        leak.append(socket.socketpair())\n    print(\"after\", i * 500, \"unclosed pairs: handles\", handles() - base, \"delta per pair\", round((handles() - base) / (i * 500), 2))\n\nfor pair in leak:\n    for s in pair:\n        s.close()\ntime.sleep(0.1)\nprint(\"after close: handles delta\", handles() - base)\n\na, b = socket.socketpair()\nb.close()\nreports = 0\nend = time.perf_counter() + 0.1\nwhile time.perf_counter() < end:\n    ready, _, _ = select.select([a], [], [], 0)\n    if ready:\n        reports += 1\n        data = a.recv(64)\n        assert data == b\"\"\nprint(\"EOF ready reports per sec\", reports * 10, \"each recv returned empty bytes\")\na.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "先量句柄再猜原因：本机 GetProcessHandleCount，Linux 上 ls /proc/<pid>/fd | wc -l。",
+        "recv 返回 0 是一个事件，必须 close 并从 select 集合里移除，丢了就是空转。",
+        "泄漏排查看等差增长：每连接固定 +2 或 +1 才说明是 fd 泄漏，而不是缓存涨。"
+      ],
+      "pitfalls": [
+        "客户端 close 了但 fd 没从 select 的列表里删掉，立刻开始空转，症状像是「网络抖动」。",
+        "异常分支里忘记 close，Python 上不写 with/finally 最容易漏。"
+      ]
+    }
+  ]
+}

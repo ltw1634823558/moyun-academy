@@ -1,0 +1,80 @@
+{
+  "kp_id": "D3.1.7.004",
+  "sections": [
+    {
+      "title": "没有流水线：一个时钟必须容下整条数据通路",
+      "body": "先看不切段的机器。一条指令要依次穿过取指、译码、执行、访存、写回五段电路，而时钟周期必须按**最长的那一段路径**来定，于是五段串起来的总延迟 20.0 ns 全被压进一个周期：主频只有 50.0 MHz，任何时刻整条通路里都只有一条指令在动，另外四段电路只能等着。\n\n切开的办法很土：每一级后面加一排寄存器。周期随即从 20.0 ns 降到「最慢一级 6.0 ns + 寄存器开销 0.30 ns = 6.30 ns」，主频 158.7 MHz，理想加速 3.1746 倍。\n\n但看各级的 busy：EX 0.952 之外，IF 0.635、ID 0.476、MEM 0.794，WB 只有 0.317，整机 36.5% 的档位是空转。这才是流水线的真面目 —— 它没有让任何一段电路变快，只是让同一批电路在同一拍里分别装着五条处于不同阶段的指令。所以衡量流水线的指标是**每周期退休几条**，而不是单条指令多久跑完。",
+      "code": "# 五级流水线的各级延迟（ns）：取指 / 译码 / 执行 / 访存 / 写回\nSTAGES = ((\"IF\", 4.0), (\"ID\", 3.0), (\"EX\", 6.0), (\"MEM\", 5.0), (\"WB\", 2.0))\nREG = 0.30   # 每级流水线寄存器的建立时间 + clk-to-q + 时钟偏移（ns）\n\nsingle = sum(d for _, d in STAGES)          # 单周期：一个时钟要容下整条通路\nclock = max(d for _, d in STAGES) + REG     # 流水线：只需容下最慢的一级 + 寄存器开销\n\nprint(f\"single-cycle : period={single:.1f} ns  f={1000 / single:.1f} MHz\")\nprint(f\"pipelined    : period={clock:.2f} ns  f={1000 / clock:.1f} MHz\")\nprint(f\"ideal speedup= {single / clock:.4f}x\")\nfor name, d in STAGES:\n    print(f\"  {name:>3}: {d:>4.1f} ns   busy={d / clock:.3f}\")\nprint(f\"idle slots   = {1 - single / (len(STAGES) * clock):.3f}\")",
+      "codeLang": "python",
+      "tips": [
+        "时钟周期 = 最慢一级 + 寄存器开销，所以各级延迟要尽量均衡：EX 6.0 ns 是 WB 2.0 ns 的三倍，这笔不均衡全记在周期上。",
+        "寄存器开销 0.30 ns 是真实支出（建立时间 + clk-to-q + 时钟偏移），级数越多它占比越大。",
+        "流水线的产出用「条/周期」量，不要用单条指令的延迟量 —— 后者在流水线上反而变长。"
+      ],
+      "pitfalls": [
+        "把流水线理解成「让指令跑得更快」：单条指令的走完时间从 20.0 ns 涨到 31.5 ns，是变慢了。",
+        "以为级数可以随便加：20.0 ns 的总逻辑不会因为切分而变少，每切一刀都要多付一次寄存器开销。"
+      ]
+    },
+    {
+      "title": "装满与排空：流水线抬高吞吐，却拉长单条延迟",
+      "body": "流水线有 4 个周期的装修期。第 1 条指令在第 0 拍进 IF、第 4 拍才写回，走完要 5 × 6.30 = 31.5 ns，比单周期的 20.0 ns 慢 57.5% —— **第一条指令是纯亏的**。第 2 条起就回本：两条一共 40.0 ns 对 37.8 ns，1.0582 倍；4 条 1.5873 倍；16 条 2.5397 倍；1000 条 20000.0 ns 对 6325.2 ns，3.1620 倍；10 万条 3.1745 倍，离 3.1746 的理论上限只剩零头。\n\n这里的取舍很干净：**拿延迟换吞吐**。代价落在「同时只有一两条指令」的场景里 —— 一次硬件中断的处理、I/O 轮询里每次只做一次比较、或者一次只搬一个字节的拷贝循环，流水线在这类负载上只赔不赚，而它们在嵌入式固件里到处都是。\n\n吞吐还能换成带宽：64 位数据通路每拍搬 8 B，50.00 MHz 只有 0.400 GB/s，158.73 MHz 就是 1.270 GB/s —— 同一套 ALU，时钟一改，对外说法就从「0.4 GB/s」变成「1.27 GB/s」。",
+      "code": "STAGES = ((\"IF\", 4.0), (\"ID\", 3.0), (\"EX\", 6.0), (\"MEM\", 5.0), (\"WB\", 2.0))\nREG, WIDTH_B = 0.30, 8        # 8 B = 64 位数据通路\nsingle = sum(d for _, d in STAGES)\nclock = max(d for _, d in STAGES) + REG\nDEPTH = len(STAGES)\n\nprint(f\"n=1  : single={single:.1f} ns  pipelined={DEPTH * clock:.1f} ns  (first instr slower)\")\nfor n in (2, 4, 16, 1000, 100000):\n    a, b = n * single, (n + DEPTH - 1) * clock\n    print(f\"n={n:>6}: single={a:>10.1f} ns  pipe={b:>10.1f} ns  speedup={a / b:.4f}x\")\n\nn = 1\nwhile n * single <= (n + DEPTH - 1) * clock:\n    n += 1\nprint(f\"crossover n = {n}\")\n\nfor f_mhz, tag in ((1000 / single, \"single-cycle\"), (1000 / clock, \"pipelined   \")):\n    print(f\"{tag}: f={f_mhz:>7.2f} MHz  bandwidth={f_mhz * 1e6 * WIDTH_B / 1e9:.3f} GB/s\")",
+      "codeLang": "python",
+      "tips": [
+        "估吞吐用 (n + 级数 - 1) × 周期，估延迟用 级数 × 周期，这两个公式回答的是不同的问题。",
+        "n 小于级数时流水线必然更慢；n 一大，加速比就贴着「级数」这个天花板走。",
+        "带宽 = 每周期位宽 × 时钟：8 B × 158.73 M = 1.270 GB/s，位宽和频率缺一不可。"
+      ],
+      "pitfalls": [
+        "拿 3.1746 当实际加速比：1000 条时实测 3.1620，n 再大也只能逼近，够不到。",
+        "只报吞吐不报延迟：单条指令从 20.0 ns 变成 31.5 ns，低流量场景里这就是净损失。"
+      ]
+    },
+    {
+      "title": "数据冒险：转发救不了 load-use 的那一拍",
+      "body": "流水线理想状态是每拍退休一条，前提是下一条指令要的数据已经在寄存器堆里。转发（forwarding）把 EX/MEM 的结果直接接回 ALU 输入，省掉等写回的那两拍；但 load 的数据要到 MEM 那一拍结束才出来，紧跟其后的指令在 EX 就要用它 —— 转发接不上，只能停一拍，插一个气泡。\n\n用一条 10000 条的合成指令流排程（load 22%、其中 35% 紧跟依赖使用；分支 15%、预测失败 12%）：752 对 load-use 各停 1 拍，158 次预测失败各冲刷 2 条，气泡合计 1068 拍，总周期 11072，**CPI 1.1072、IPC 0.9032**。也就是说每 10 条指令里就有 1 条是空转出来的。\n\n估算式 1 × 752 + 2 × 158 = 1068 与实测 1068 完全相等：在这个模型里两类停顿从没落到同一条指令上，所以可以放心相加。换成真机就要小心 —— 被冲刷掉的那几条指令如果本来就要停，两笔账会重复记。",
+      "code": "import random\n\nDEPTH = 5\n\ndef schedule(prog, mispredict_rate, rng):\n    \"\"\"把合成指令流排进 5 级流水线：逐条算出每级起始周期。\"\"\"\n    prev = [-1] * DEPTH\n    redirect = 0                 # 预测失败后，下一次取指最早能从哪一拍开始\n    ld_pairs = br_miss = 0\n    for i, kind in enumerate(prog):\n        s0 = prev[0] + 1 if i else 0\n        s0 = max(s0, redirect)\n        s1 = max(s0 + 1, prev[1] + 1)\n        s2 = max(s1 + 1, prev[2] + 1)\n        if i and prog[i - 1] == \"load\" and kind == \"use\":\n            ld_pairs += 1\n            s2 = max(s2, prev[3] + 1)   # load 的 MEM 那一拍之后才拿得到数据\n        s3 = max(s2 + 1, prev[3] + 1)\n        s4 = max(s3 + 1, prev[4] + 1)\n        prev = [s0, s1, s2, s3, s4]\n        if kind == \"beq\" and rng.random() < mispredict_rate:\n            br_miss += 1\n            redirect = s2 + 1           # EX 末尾才知道目标，下一拍重新取指\n    return prev[DEPTH - 1] + 1, ld_pairs, br_miss\n\ndef build_trace(n, rng):\n    prog = []\n    while len(prog) < n:\n        r = rng.random()\n        if r < 0.22:\n            prog.append(\"load\")\n            if rng.random() < 0.35 and len(prog) < n:\n                prog.append(\"use\")\n        elif r < 0.30:\n            prog.append(\"store\")\n        elif r < 0.45:\n            prog.append(\"beq\")\n        else:\n            prog.append(\"alu\")\n    return prog[:n]\n\nrng = random.Random(20261129)\nprog = build_trace(10000, rng)\ncycles, ld_pairs, br_miss = schedule(prog, 0.12, rng)\nn = len(prog)\nfill = DEPTH - 1\nbubbles = cycles - n - fill\nest = ld_pairs * 1 + br_miss * 2      # 每对 load-use 1 拍，每次预测失败冲刷 2 条\nprint(f\"instructions={n} cycles={cycles} fill={fill} bubbles={bubbles}\")\nprint(f\"load-use pairs={ld_pairs} mispredicts={br_miss}\")\nprint(f\"CPI={cycles / n:.4f}  IPC={n / cycles:.4f}\")\nprint(f\"upper bound={est}  measured={bubbles}  over={est - bubbles}  ({(est - bubbles) / est:.2%})\")",
+      "codeLang": "python",
+      "tips": [
+        "load 之后紧跟使用是最该躲的形状：中间插两条无关指令，那一拍就白捡回来。",
+        "CPI = 1 + 每指令气泡数；用指令流比例先算出气泡，再乘周期，比读性能计数器快得多。",
+        "5 级流水线里预测失败的罚是 2 拍（IF、ID 里两条作废），深流水线会变成 14 拍。"
+      ],
+      "pitfalls": [
+        "以为有了转发就没有停顿：load-use 那一拍转发补不上，实测 752 对就是 752 拍。",
+        "拿 CPI = 1 做时钟预算：实测 1.1072，多算 10.7% 的余量就得多 10.7% 的算力。"
+      ]
+    },
+    {
+      "title": "真实故障：工作集多 1 KB，流水线慢 3.9 倍",
+      "body": "流水线最怕的不是哪一级慢，而是整条流水一起等。顺序流水线没有乱序执行来填坑，一条 L1D 未命中就让后面的取指、译码全冻住。\n\n按 64 组 × 8 路 × 64 B = 32 KB 的近似 LRU 缓存做实测：工作集 16 KB、31 KB、32 KB 时命中率都是 0.9900，CPI 1.120；涨到 33 KB，命中率掉到 **0.7200**、CPI 4.360；48 KB 时 0.0000、CPI 13.000。按 3.2 GHz 的标称频率折算，有效吞吐从 2857.1 MHz 掉到 733.9 MHz、再掉到 246.2 MHz —— 慢 3.9 倍，而代码一行没改。\n\n33 KB 那 0.28 的失配率不是「多用了一点」这么温和：528 条线摊到 64 个组，有 16 个组各分到 9 条线，8 路装不下，LRU 于是把整组 9 条线挨个踢一遍。**多出来的那 1 KB 拖死的是一整组，不是它自己。** 这就是命中率悬崖的形状。",
+      "code": "LINE, WAYS, SETS = 64, 8, 64          # 64 组 x 8 路 x 64 B = 32 KB\nPASSES = 100\n\nclass L1:\n    def __init__(self):\n        self.tag = [[-1] * WAYS for _ in range(SETS)]\n        self.used = [[0] * WAYS for _ in range(SETS)]\n        self.tick = self.hits = self.misses = 0\n\n    def access(self, addr):\n        self.tick += 1\n        s = (addr // LINE) % SETS\n        t = (addr // LINE) // SETS\n        if t in self.tag[s]:\n            self.used[s][self.tag[s].index(t)] = self.tick\n            self.hits += 1\n            return\n        self.misses += 1\n        victim = min(range(WAYS), key=lambda w: self.used[s][w])   # 近似 LRU\n        self.tag[s][victim] = t\n        self.used[s][victim] = self.tick\n\ndef hit_rate(ws_kb):\n    c = L1()\n    n_line = ws_kb * 1024 // LINE\n    for _ in range(PASSES):\n        for i in range(n_line):\n            c.access(i * LINE)          # 反复顺序扫同一个工作集\n    return c.hits / (c.hits + c.misses)\n\nMEM_PER_INST, MISS_PENALTY = 0.30, 40\nfor kb in (16, 31, 32, 33, 48):\n    hr = hit_rate(kb)\n    cpi = 1 + MEM_PER_INST * (1 - hr) * MISS_PENALTY\n    print(f\"working set={kb:>3} KB  hit={hr:.4f}  CPI={cpi:>6.3f}  eff.f={3200 / cpi:>7.1f} MHz\")",
+      "codeLang": "python",
+      "tips": [
+        "悬崖的位置由「组数 × 路数」定，不是总字节数单独说了算；加 1 KB 也可能踢翻一整组。",
+        "命中率每掉 1 个点，按访存比例 0.30、未命中 40 拍算，CPI 就涨 0.12。",
+        "看到 0.72 这种中间值先怀疑心跳式互踢，别急着归因到「缓存太小」。"
+      ],
+      "pitfalls": [
+        "只按总容量对比：「32 KB 和 33 KB 差不多」—— 实测命中率差 27 个百分点，CPI 差 3.2。",
+        "把未命中当成一条指令的损失：命中的代价是拍数，未命中的代价是整条流水停住。"
+      ]
+    },
+    {
+      "title": "深度不是越深越好：31 级在 11.74% 处输给 15 级",
+      "body": "级数越多，每级逻辑越短，时钟越快，但两笔账同时变重：每级都要付固定的寄存器开销 0.12，而且冲刷变贵，失败一次赔 d - 1 拍。\n\n把一条指令的逻辑总量记作 1.00、寄存器开销记作 0.12，平衡切分后 5 / 15 / 31 级的周期是 0.3200 / 0.1867 / 0.1523，相对 5 级只有 1.714 倍和 2.102 倍 —— 远不到 3 倍和 6.2 倍，差额全被寄存器吃掉了。\n\n再叠加分支：分支占 15%，预测失败率 1% 时 31 级是 15 级的 1.1978 倍，5% 时 1.1059 倍，12% 时 **0.9967 倍**，拐点落在 11.74%。也就是说失败率一过一成，更深的流水线就只赔不赚。这不是纸面推演：Netburst 一路做到约 31 级、频率冲到 3.8 GHz，最后被功耗和冲刷罚掉，Core 微架构退回 14 级上下 —— 取舍在那个频率点上真的反转了。",
+      "code": "LOGIC, REG = 1.00, 0.12      # 一条指令的逻辑总量 / 每级流水线寄存器的开销（同一单位）\nBR = 0.15                    # 分支在指令流里的占比\n\ndef clock_of(d):\n    return LOGIC / d + REG   # 平衡切分：每级逻辑 1/d，再加固定的寄存器开销\n\ndef cpi_of(d, q):\n    return 1 + BR * q * (d - 1)      # 预测失败要冲刷 d-1 条\n\nfor d in (5, 15, 31):\n    print(f\"depth={d:>2}: clock={clock_of(d):.4f}  vs depth5={clock_of(5) / clock_of(d):.3f}x\")\n\nfor q in (0.01, 0.05, 0.12, 0.20):\n    t5 = 1 / cpi_of(5, q) / clock_of(5)\n    t15 = 1 / cpi_of(15, q) / clock_of(15)\n    t31 = 1 / cpi_of(31, q) / clock_of(31)\n    print(f\"q={q:.2f}: t5={t5 / t5:.3f} t15={t15 / t5:.3f} t31={t31 / t5:.3f}  t31/t15={t31 / t15:.4f}\")\n\nq = 0.0\nwhile 1 / cpi_of(31, q) / clock_of(31) > 1 / cpi_of(15, q) / clock_of(15):\n    q += 0.0001\nprint(f\"31 lose 15 at q={q:.4f}\")",
+      "codeLang": "python",
+      "tips": [
+        "加深之前先量预测失败率：本模型给的拐点是 11.74%，过了就别加级。",
+        "寄存器开销是固定支出，级数多了以后周期的主项已经不是逻辑延迟而是它。",
+        "分支密集的代码（解释器、解析器）配浅流水线，长直线代码才吃深流水线。"
+      ],
+      "pitfalls": [
+        "把主频当性能：31 级周期 0.1523 只换来 2.102 倍，理想值是 6.2 倍。",
+        "在分支密集的代码上堆深度：12% 失败率时 31 级已经输给 15 级（0.9967 倍）。"
+      ]
+    }
+  ]
+}

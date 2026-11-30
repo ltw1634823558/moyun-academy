@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.9.11.001",
+  "sections": [
+    {
+      "title": "命中行数先动：拼接把值放进了语法位置",
+      "body": "出问题时第一个动的指标是**返回行数**，不是错误率。登录接口的错误率还是 0、P99 也没变，但审计日志里「一个账号一次登录」变成了一口气返回整张表——因为拼进 SQL 的字符串已经越过了「值」的边界。\n\n机制卡在驱动这一层：应用把 `\"SELECT ... WHERE name='\" + name + \"' AND pwd='\" + pwd + \"'\"` 拼好交给数据库时，数据库收到的是一条**完整语句**，里面没有「参数」这种东西。输入里的一个单引号把字面量提前关掉，后面的字节就被当语法解析。\n\n实测一张 5 个账号的表：正常输入 `name='zhang'`、`pwd='123456'` 命中 **1 行**；换成 `' OR '1'='1` 却是 **0 行**——因为 `AND` 比 `OR` 结合得紧，`AND pwd='x'` 依然在拦；在同一串 payload 末尾追加 `--`，把后半句注释掉，命中立刻变成 **5 行**，密码条件整个消失。\n\n日志上的信号比错误率好认：参数被内联成字面量后，同一条查询的文本每次都不一样，慢查询平台按指纹聚合不出热点。代码里只有一条 SQL 模板、日志里却有上万种文本，这就是拼接的指纹。",
+      "code": "-- sqlite3 3.49.1 - 本机无 MySQL, 方言差异见正文\n-- account 是登录表: 5 行, 只有 admin 是管理员\nCREATE TABLE account(\n  id   INTEGER PRIMARY KEY,\n  name TEXT NOT NULL,\n  pwd  TEXT NOT NULL,\n  role TEXT NOT NULL\n);\nINSERT INTO account VALUES (1,'admin','S3cret!','admin');\nINSERT INTO account VALUES (2,'zhang','123456','student');\nINSERT INTO account VALUES (3,'li','qwerty','student');\nINSERT INTO account VALUES (4,'wang','pass2024','student');\nINSERT INTO account VALUES (5,'zhao','abc123','student');\n\n-- (a) 正常输入 name=zhang, pwd=123456 -> 应用读到 1 行, 放行\nSELECT COUNT(*) AS hit FROM account WHERE name='zhang' AND pwd='123456';\n\n-- (b) 注入输入 name=\"' OR '1'='1\", pwd=\"x\"\n--     拼出来是 WHERE name='' OR '1'='1' AND pwd='x'\n--     AND 结合更紧, 密码条件还在 -> 命中 0 行, 这条 payload 单独用是失败的\nSELECT COUNT(*) AS hit FROM account WHERE name='' OR '1'='1' AND pwd='x';\n\n-- (c) 同一句, 在 name 末尾加 -- 把后面全注释掉 -> 命中 5 行\n--     注意分号也被注释吃掉了, 所以语句只能靠换行再补一个分号\nSELECT COUNT(*) AS hit FROM account\nWHERE name='' OR '1'='1' --' AND pwd='x'\n;\n\n-- (d) 更短的 payload: name=\"admin' --\", 连密码都不用填\nSELECT id, name, pwd, role FROM account\nWHERE name='admin' --' AND pwd='x'\n;",
+      "codeLang": "sql",
+      "tips": [
+        "判定「被注入」先看返回行数和日志里的 SQL 文本多样性，再看错误率——成功注入时错误率通常是 0，5xx 一条都没有。",
+        "`' OR '1'='1` 不是万能 payload：后面还拼着 `AND pwd=...` 时它命中 0 行（`AND` 优先级高于 `OR`），拿它当唯一检测用例会漏判。",
+        "拼接的指纹很好认：代码里只有一条 SQL 模板，日志里却有上万种文本，且文本长度随输入长度抖动。"
+      ],
+      "pitfalls": [
+        "用手写转义代替参数化：`replace(\"'\", \"''\")` 只处理单引号，`;`、`--`、`%` 和 GBK 宽字节 `0xbf27` 全都兜不住，换个字符集就漏。",
+        "只把登录接口当注入面：真正被打穿往往是导出、搜索、排序这类次要接口，它们共用同一个还在拼字符串的 DAO。",
+        "看到错误率没涨就写「已排查无注入」：注入成功的证据是行数异常与 SQL 文本发散，不是异常堆栈。"
+      ]
+    },
+    {
+      "title": "预编译的边界：语句先编译，值后到达",
+      "body": "预编译把「语句」和「值」拆成两次交互：第一次只发 SQL 文本，数据库先把它编译成执行计划，`?` 被固定成结果集里的一个槽位；第二次只发值，值被直接写进槽位。词法分析早就结束了，所以后面到达的 `'`、`--`、`;` 没有机会改变语句结构——它们只是字符。\n\n实测同一串字节 `' OR '1'='1' --`：拼进语法命中 **5 行**（整表），当成值传进去命中 **0 行**。第二条 SQL 里每个单引号写成两个，这就是「值」在语法里的样子，也是 `?` 绑定后数据库看到的东西。**差别不在过滤，而在它有没有参与语法。**\n\n参数化还顺手修好一个可观测性问题：日志里 SQL 变成固定模板、参数单独打，慢查询指纹重新收敛，执行计划也能复用；代价是每轮多一次 prepare 往返，靠 statement cache 摊平。\n\n方言必须说清楚：MySQL 的 `?` 在 PDO 里默认是**客户端模拟**（emulated prepares），所谓预编译其实还是客户端拼串加转义；MySQL 默认 `multiStatements=0`，`; DROP` 不执行，而 sqlite3 的 `executescript`（等价 C 接口 `sqlite3_exec`）会照单执行。",
+      "code": "-- sqlite3 3.49.1 - 本机无 MySQL, 方言差异见正文\n-- 同一串字节, 两种到达方式\nCREATE TABLE account(\n  id   INTEGER PRIMARY KEY,\n  name TEXT NOT NULL,\n  pwd  TEXT NOT NULL,\n  role TEXT NOT NULL\n);\nINSERT INTO account VALUES (1,'admin','S3cret!','admin');\nINSERT INTO account VALUES (2,'zhang','123456','student');\nINSERT INTO account VALUES (3,'li','qwerty','student');\nINSERT INTO account VALUES (4,'wang','pass2024','student');\nINSERT INTO account VALUES (5,'zhao','abc123','student');\n\n-- (1) 拼进语法: payload 里的单引号关闭了字面量, 后半句成了条件 -> 整表 5 行\nSELECT COUNT(*) AS hit FROM account\nWHERE name='' OR '1'='1' --' AND pwd='x'\n;\n\n-- (2) 当成值: 同一串字节, 单引号按 SQL 规则写成两个\n--     语句结构在编译期就定了, 这里只是一个 15 字符的字符串 -> 0 行\nSELECT COUNT(*) AS hit FROM account\nWHERE name=''' OR ''1''=''1'' --' AND pwd='x'\n;\n\n-- (3) 最短的 payload 也一样: 把 admin' -- 当值绑进来 -> 0 行, 而不是 (d) 里的 1 行\nSELECT COUNT(*) AS hit FROM account\nWHERE name='admin'' --' AND pwd='x'\n;",
+      "codeLang": "sql",
+      "tips": [
+        "预编译必须真的走到服务端 prepare（例如 PDO 关掉 `ATTR_EMULATE_PREPARES`），否则只是客户端拼串加转义，安全边界没有前移。",
+        "参数化后日志要把 SQL 模板和参数分开打，否则指纹又散了，慢查询平台照样聚合不出热点。",
+        "占位符只替换值；列名、表名、排序方向都是标识符，不能绑定，只能白名单。"
+      ],
+      "pitfalls": [
+        "以为用了 ORM 就安全：`whereRaw`、`orderBy(\\`${col}\\`)`、`LIKE '%$kw%'` 这些逃生门是真实漏点，框架不会替你检查。",
+        "开着 emulated prepares 却对外宣称「已用预编译」，实际仍是客户端转义，GBK 宽字节 `0xbf27` 照样能闭合引号。",
+        "把 sqlite3 或 H2 上的注入结论直接搬到 MySQL：`;` 堆叠在默认 `multiStatements=0` 下不执行，影响面完全不同。"
+      ]
+    },
+    {
+      "title": "注释符与堆叠：破坏面由驱动决定",
+      "body": "最短的绕过不是 `OR 1=1`，是注释符。payload `admin' --` 让 `AND pwd='...'` 整段变成注释，只要应用是「查到一行就放行」，就进去了。实测返回 `(1,'admin','admin')` —— 密码根本没过比较。MySQL 里 `--` 后必须跟一个空格，`#` 也行，复现时最容易卡在这里。\n\n再上一层是堆叠：`;` 之后挂一条新语句。用 sqlite3 的 `executescript` 跑那条 `SELECT ...; DROP TABLE account;`，两条都执行，随后查 `sqlite_master` 得到 **0**——表没了。换成 Python DB-API 的 `execute`，同一串文本直接抛 `ProgrammingError: You can only execute one statement at a time.`；MySQL 默认 `multiStatements=0` 也拒。**破坏面由驱动的执行方式决定，不由方言决定。**\n\n真实故障：扫描报登录注入，开发把 `findByName` 改成参数化，灰度 10% 放量，扫描还报同一处——同 DAO 的 `findForExport` 仍在拼 `LIKE '%\" + kw + \"%'`。注入面没消失，只是从登录口挪到导出接口；灰度按流量切，不按 SQL 切。",
+      "code": "-- sqlite3 3.49.1 - 本机无 MySQL, 方言差异见正文\nCREATE TABLE account(\n  id   INTEGER PRIMARY KEY,\n  name TEXT NOT NULL,\n  pwd  TEXT NOT NULL,\n  role TEXT NOT NULL\n);\nINSERT INTO account VALUES (1,'admin','S3cret!','admin');\nINSERT INTO account VALUES (2,'zhang','123456','student');\nINSERT INTO account VALUES (3,'li','qwerty','student');\nINSERT INTO account VALUES (4,'wang','pass2024','student');\nINSERT INTO account VALUES (5,'zhao','abc123','student');\n\n-- (1) 拼接后: 输入 admin' -- 让 AND pwd='...' 整段变注释, 密码没参与比较 -> 1 行\nSELECT id, name, role FROM account\nWHERE name='admin' --' AND pwd='x'\n;\n\n-- (2) 堆叠: ; 之后还能挂一条。sqlite3 的 executescript 等价 C 接口 sqlite3_exec,\n--     两条都执行; 换成 Python DB-API 的 execute 会抛\n--     ProgrammingError: You can only execute one statement at a time.\nSELECT id FROM account WHERE id=1; DROP TABLE account;\n\n-- (3) 表还在吗: 0 表示 DROP 真的被执行了\nSELECT COUNT(*) AS account_left FROM sqlite_master WHERE type='table' AND name='account';\n",
+      "codeLang": "sql",
+      "tips": [
+        "复现注入先对齐注释语法：MySQL 的 `--` 必须跟一个空格、`#` 也行，写错就复现不出来，容易误判「不可注入」。",
+        "判断影响面要看驱动的执行模式：`executescript`/`sqlite3_exec`/`multiStatements=true` 会让 `;` 后面的语句真的跑，DB-API 的 `execute` 和默认 MySQL 不会。",
+        "改造注入面要按「SQL 清单」切，不是按流量切：同一 DAO 里所有字符串拼接点必须一起改，灰度比例对安全没有意义。"
+      ],
+      "pitfalls": [
+        "只改被扫描器点到的那一处，同文件的 `findForExport` 仍然拼接，扫描第二轮还在报同一行附近的注入。",
+        "为了跑批「顺手」打开 `multiStatements=true` 后留在生产：堆叠从理论风险变成可执行，`; DROP TABLE` 一句话就够。",
+        "把「查到一行就放行」当成登录成功判据：注释掉密码条件后返回的那一行，pwd 字段原样躺在结果里。"
+      ]
+    },
+    {
+      "title": "报错本身就是输出：UNION 与错误回显",
+      "body": "注入的能量取决于结果集的**形状**：列数对得上，就能用 `UNION` 把别的表拼进登录查询。实测 `SELECT id, name FROM account WHERE id=1 UNION SELECT id, what FROM audit_log` 返回 **4 行**——1 条账号记录外加 3 条审计日志，全都出现在「账号信息」的位置上。\n\n列数对不上就报错，而报错文本本身是情报：`UNION SELECT 1, 2, 3` 对上一个只有 1 列的结果集时，sqlite3 原样吐出 `SELECTs to the left and right of UNION do not have the same number of result columns`，等于告诉攻击者「左表 1 列，接着试」。所以生产上错误回显必须关掉，SQL 原文只进内网日志。\n\n反过来，这也是最快的排查线索：注入成功的请求，异常信息里常带用户可控片段，长度分布和正常请求对不上。",
+      "code": "-- sqlite3 3.49.1 - 本机无 MySQL, 方言差异见正文\nCREATE TABLE account(\n  id   INTEGER PRIMARY KEY,\n  name TEXT NOT NULL,\n  pwd  TEXT NOT NULL,\n  role TEXT NOT NULL\n);\nINSERT INTO account VALUES (1,'admin','S3cret!','admin');\nINSERT INTO account VALUES (2,'zhang','123456','student');\nCREATE TABLE audit_log(id INTEGER PRIMARY KEY, who TEXT, what TEXT);\nINSERT INTO audit_log VALUES (1,'ops','rotate key');\nINSERT INTO audit_log VALUES (2,'dev','deploy v3');\nINSERT INTO audit_log VALUES (3,'ops','grant dba');\n\n-- (1) 列数对得上: 注入 1 UNION SELECT id, what FROM audit_log\n--     账号查询本该只回 1 行, 实际回 1 + 3 = 4 行\nSELECT id, name FROM account WHERE id=1\nUNION SELECT id, what FROM audit_log;\n\n-- (2) 列数对不上: 报错原文把左表的列数告诉了对方, 这一句必定失败\n--     ERROR: SELECTs to the left and right of UNION do not have the same number of result columns\nSELECT id FROM account WHERE id=1\nUNION SELECT 1, 2, 3;\n",
+      "codeLang": "sql",
+      "tips": [
+        "UNION 能不能用全看列数，试列数（1,2,3……）是注入的标准动作；关掉错误回显能把这步逼回盲注，成本高一个量级。",
+        "响应体只回 request id，SQL 原文和参数进内网日志——错误信息对开发者是线索，对攻击者是 schema。",
+        "审计表、密钥表这类「业务查询不该碰到」的表，权限上就该和业务账号分开，别只靠一条 SQL 写对。"
+      ],
+      "pitfalls": [
+        "`return str(e)` 把异常 message 直接给前端，等于免费提供表名和列数。",
+        "以为列数不匹配就安全：攻击者按 1,2,3 往下试，报错只是让他多花几分钟。",
+        "给业务账号开 root/db_owner：UNION 能直接读 `sqlite_master`，一处注入就变成整库可读。"
+      ]
+    },
+    {
+      "title": "参数化挡不住的地方：标识符与通配符",
+      "body": "占位符只能替换**值**。表名、列名、`ORDER BY` 的字段名都是标识符，绑定进去就退化成常量：实测 `ORDER BY name` 返回 `admin, li, wang, zhang, zhao`，`ORDER BY name DESC` 正好反向，而 `ORDER BY 'name DESC'` 返回 `admin, zhang, li, wang, zhao`——**就是插入顺序，一点没排，而且不报错**。\n\n`LIKE` 的通配符同理。用户搜 `a`，`LIKE 'a%'` 命中 **1 行**；输入里带一个 `%` 就变成 `LIKE '%a%'`，命中 **4 行**（只有 li 不含 a）。这不是注入，但信息量按全表泄漏，够做枚举了。`IN (?,?,?)` 也一样：占位符个数是语法，必须按元素个数生成。\n\n反转场景：业务要「任意列排序 + 任意方向」时，白名单映射 `{'name':'name','id':'id'}` 加方向枚举就够；可选字段一旦涨到二十几个，该在接口层砍掉「任意排序」，而不是继续维护映射——那份映射本身会变成第二个注入面。",
+      "code": "-- sqlite3 3.49.1 - 本机无 MySQL, 方言差异见正文\nCREATE TABLE account(\n  id   INTEGER PRIMARY KEY,\n  name TEXT NOT NULL,\n  pwd  TEXT NOT NULL,\n  role TEXT NOT NULL\n);\nINSERT INTO account VALUES (1,'admin','S3cret!','admin');\nINSERT INTO account VALUES (2,'zhang','123456','student');\nINSERT INTO account VALUES (3,'li','qwerty','student');\nINSERT INTO account VALUES (4,'wang','pass2024','student');\nINSERT INTO account VALUES (5,'zhao','abc123','student');\n\n-- (1) 真列名排序: 5 行按字典序\nSELECT name FROM account ORDER BY name;\n\n-- (2) 真列名 + 方向: 正好反过来\nSELECT name FROM account ORDER BY name DESC;\n\n-- (3) 把 'name DESC' 当值绑定(这里用字面量模拟): 不排序也不报错\n--     返回的是插入顺序 admin, zhang, li, wang, zhao\nSELECT name FROM account ORDER BY 'name DESC';\n\n-- (4) LIKE 正常用: 前缀匹配只命中 1 行\nSELECT name FROM account WHERE name LIKE 'a%';\n\n-- (5) 用户输入里带 %: 整串变成 '%a%', 命中 4 行\nSELECT name FROM account WHERE name LIKE '%a%';\n",
+      "codeLang": "sql",
+      "tips": [
+        "标识符（表名、列名、排序方向）只能白名单映射，别指望绑定；`ORDER BY ?` 不报错也不排序，最容易在测试里漏掉。",
+        "`LIKE` 的参数要先转义 `%` 和 `_`，再自己包上 `%`，并在 SQL 里声明 `ESCAPE`；只转 `%` 等于没转。",
+        "`IN` 列表按元素个数生成占位符，生成完再逐个绑定；个数由数据决定，不由用户文本决定。"
+      ],
+      "pitfalls": [
+        "直接拼 `ORDER BY ` + 前端传来的列名：没有引号要闭合，但 `CASE WHEN` 和子查询照样能做盲注。",
+        "转义 LIKE 时只处理 `%` 忘了 `_`：`_` 匹配任意单字符，攻击者能一位一位把值试出来。",
+        "把「任意排序」当产品卖点写进接口文档：白名单维护成本会随字段数线性上涨，最后总会有人图省事直接拼。"
+      ]
+    }
+  ]
+}

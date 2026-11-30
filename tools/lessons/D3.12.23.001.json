@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.12.23.001",
+  "sections": [
+    {
+      "title": "门禁只在合并前那一秒做决定，七成用例对这次改动恒绿",
+      "body": "回归测试真正替你做决定的时刻只有一个：PR 合并前 CI 打出红或绿的那一秒。它不回答「代码好不好」，只回答「这批用例里有没有一盏红灯」。所以第一笔取舍不是覆盖多少，而是**为了这一秒的结论，让多少人等多久**。\n\n600 例、8 worker 的实测：全量串行 6647.6 s、并行 831.0 s；改动落在 m17，依赖闭包含它的只有 181 例，能给出信息的就是这 181 例，并行 245.3 s。剩下 419 例对这次改动恒绿，占全量 69.8%、占串行机时 70.5%。\n\n两行相减，831.0 s 降到 245.3 s、少等 585.7 s，就是按变更选测的全部收益。但恒绿不等于没用：它们的价值在发版前的全量回归，不在每次提交的门禁。塞进同一个集合，成本就摊到每个提 PR 的人头上——13.9 分钟换一句「没红」。\n\n所以门禁要拆成提交级快集与夜间全量两段：快的负责决策时刻，慢的负责兜底。",
+      "code": "\"\"\"一次改动进来: 全量回归 vs 按影响面选测, 各跑多少例、等多久。\"\"\"\nimport random\n\nM = 60\nT = 600\nW = 8\nrandom.seed(20261130)\n\ndeps = [[] for _ in range(M)]\nfor m in range(1, M):\n    for _ in range(random.randrange(0, 4)):\n        d = random.randrange(0, m)\n        if d not in deps[m]:\n            deps[m].append(d)\n\n\ndef closure(m):\n    seen = set()\n    stack = [m]\n    while stack:\n        u = stack.pop()\n        if u in seen:\n            continue\n        seen.add(u)\n        stack.extend(deps[u])\n    return seen\n\n\nCLO = [closure(m) for m in range(M)]\n\ntests = []\nfor t in range(T):\n    direct = set(random.sample(range(M), random.randrange(1, 4)))\n    reach = set()\n    for m in direct:\n        reach |= CLO[m]\n    tests.append({\"reach\": reach, \"dur\": round(random.uniform(0.4, 22.0), 1)})\n\n\ndef makespan(durs, w):\n    bins = [0.0] * w\n    for d in sorted(durs, reverse=True):\n        i = bins.index(min(bins))\n        bins[i] += d\n    return max(bins)\n\n\nchanged = 17\naffected = [t for t in tests if changed in t[\"reach\"]]\nall_dur = [t[\"dur\"] for t in tests]\naff_dur = [t[\"dur\"] for t in affected]\nfull_par = makespan(all_dur, W)\naff_par = makespan(aff_dur, W)\n\nprint(\"模块 %d, 用例 %d, worker %d\" % (M, T, W))\nprint(\"模块平均依赖闭包 %.1f 个\" % (sum(len(c) for c in CLO) / M))\nprint(\"改 1 个模块 (m%d) 之后: \" % changed)\nprint(\"  全量    %3d 例  串行 %7.1f s  8 并行 %6.1f s\" % (T, sum(all_dur), full_par))\nprint(\"  影响面  %3d 例  串行 %7.1f s  8 并行 %6.1f s\" % (len(affected), sum(aff_dur), aff_par))\nprint(\"  恒绿    %3d 例  占全量 %.1f%%  占串行耗时 %.1f%%\"\n      % (T - len(affected), 100.0 * (T - len(affected)) / T,\n         100.0 * (sum(all_dur) - sum(aff_dur)) / sum(all_dur)))\nprint(\"  并行等待 %.1f s -> %.1f s, 少等 %.1f%%, 少等 %.1f s\"\n      % (full_par, aff_par, 100.0 * (1 - aff_par / full_par), full_par - aff_par))\n",
+      "codeLang": "python",
+      "tips": [
+        "门禁只对「本次改动能不能进」负责，别用它的绿灯去证明整体质量。",
+        "算回归成本要分开两个数：串行机时是团队付的，并行墙钟是提 PR 那个人付的，决策时刻只由后者决定。",
+        "先量出「改动 -> 影响面」的平均闭包大小（本例 6.2 个模块），选测才有依据；按目录拍脑袋筛等于赌博。"
+      ],
+      "pitfalls": [
+        "把夜间全量塞进每次提交的门禁：831.0 s 的等待会让开发者改成跳过 CI 或先合并再补测。",
+        "反过来只跑一小撮冒烟用例就宣称回归通过：419 例恒绿里可能正好有一盏是因为本次跨模块调用才变红的。",
+        "用「跑完 600 例全绿」当验收口径：这次改动根本碰不到其中 69.8%，全绿这件事在决策上不成立。"
+      ]
+    },
+    {
+      "title": "改一个文件该跑哪些用例：粒度从文件名挪到函数，选中集少四成召回不变",
+      "body": "粒度决定「改了这个文件要跑哪些用例」。同一处改动（m17 的 f2 被改坏；真值按「闭包含 m17 且真的执行过 f2」算，65 例会红）三种选法：\n\n- 文件名直配（测试文件里出现过这个文件名）：选中 17 例，抓到 7，漏 58，召回 10.8%\n- import 传递闭包：选中 197 例，抓到 65、漏 0，白跑 132，召回 100%\n- 函数级覆盖：选中 114 例，抓到 65、漏 0，白跑 49，召回 100%\n\n文件名直配最像直觉，漏得也最狠：58 个该红的用例一个没跑，门禁照样绿。闭包法安全，但 197 例里 132 例白跑，拿 1.7 倍机时买零风险。函数级覆盖两头都占：比闭包少 42.1% 的用例，召回仍 100%。\n\n反转条件在维护成本由谁承担：函数级覆盖要平时存着每个用例的执行轨迹，账记在 CI 基建与构建时长上；用例不到一两百、一天只改几次时，闭包法白跑那点机时可以忽略，不值得维护轨迹表。\n\n还有一条前提：轨迹表与代码不同步时，新增函数被改坏了谁也不会红——那不是选测的错，是覆盖缺口被它暴露出来。",
+      "code": "\"\"\"同一个改动: 文件名直配 / import 闭包 / 函数级覆盖, 三种粒度的召回与成本。\"\"\"\nimport random\n\nM = 60\nT = 600\nF = 6\nrandom.seed(20261130)\n\ndeps = [[] for _ in range(M)]\nfor m in range(1, M):\n    for _ in range(random.randrange(0, 4)):\n        d = random.randrange(0, m)\n        if d not in deps[m]:\n            deps[m].append(d)\n\n\ndef closure(m):\n    seen = set()\n    stack = [m]\n    while stack:\n        u = stack.pop()\n        if u in seen:\n            continue\n        seen.add(u)\n        stack.extend(deps[u])\n    return seen\n\n\nCLO = [closure(m) for m in range(M)]\ntests = []\nfor t in range(T):\n    direct = set(random.sample(range(M), random.randrange(1, 4)))\n    reach = set()\n    for m in direct:\n        reach |= CLO[m]\n    funcs = set()\n    for m in range(M):\n        for f in range(F):\n            if random.random() < 0.12:\n                funcs.add((m, f))\n    for m in reach:\n        funcs.add((m, random.randrange(F)))\n    tests.append({\"direct\": direct, \"reach\": reach, \"funcs\": funcs})\n\nchanged = 17\nbad_func = 2\n# 真值: 依赖闭包含 changed 且真的执行到改坏的那个函数 -> 会红\ntruth = [t for t in tests if changed in t[\"reach\"] and (changed, bad_func) in t[\"funcs\"]]\ns_file = [t for t in tests if changed in t[\"direct\"]]\ns_closure = [t for t in tests if changed in t[\"reach\"]]\ns_func = [t for t in tests if (changed, bad_func) in t[\"funcs\"]]\n\nprint(\"会红的用例 %d 个 (依赖闭包含 m%d 且执行到 m%d.f%d)\" % (len(truth), changed, changed, bad_func))\nfor name, sel in ((\"文件名直配\", s_file), (\"import 闭包\", s_closure), (\"函数级覆盖\", s_func)):\n    hit = sum(1 for t in sel if t in truth)\n    miss = len(truth) - hit\n    extra = len(sel) - hit\n    print(\"  %-8s 选中 %3d 例 | 抓到 %2d | 漏 %2d | 白跑 %3d | 召回 %5.1f%%\"\n          % (name, len(sel), hit, miss, extra, 100.0 * hit / len(truth)))\n",
+      "codeLang": "python",
+      "tips": [
+        "挑粒度要靠「漏 58 例」这种真值对拍，而不是看响应时间：跑得快但漏检的选测比全量更危险。",
+        "闭包法要把测试基座和夹具算进依赖，否则共用 fixture 的用例永远选不中。",
+        "白跑不是纯浪费，它是容错余量；选测规则宁可保守，漏检一次就够抵消几个月省下的机时。"
+      ],
+      "pitfalls": [
+        "用 grep 文件名出现在哪个测试文件里来选测：跨模块调用不走文件名字面量，实测召回只有 10.8%。",
+        "把覆盖率快照当永久正确：重构挪走函数后轨迹指向已删除的行，选中集合悄悄变空，退出码仍是 0。",
+        "按「改动超过 3 个文件就跑全量」这类硬阈值切换：改动少但耦合深的场景恰好被漏掉，而那正是最该跑的场景。"
+      ]
+    },
+    {
+      "title": "顺序只省 8 秒，却把第一盏红灯推到第 817 秒",
+      "body": "同一批 600 例、8 worker（会红的是 0.9 s 的短用例，基线比上一节少 5 s），四种顺序记两个数：总时长、**第一盏红灯出现的时刻**。\n\n| 顺序 | 总时长 | 首红时刻 | 首红是什么 |\n|---|---|---|---|\n| 原序（目录序） | 826.0 s | 577.1 s | 真故障 |\n| 上次失败优先 | 826.5 s | 0.9 s | 假红（0.8 s 先到）|\n| 长例优先 | 818.0 s | 817.3 s | 真故障 |\n| 短例优先 | 826.9 s | 1.6 s | 真故障 |\n\n长例优先是调度论的最优解，818.0 s 只比原序省 8.0 s——1%：worker 远少于用例时装箱已接近饱和。代价是把见红推到 817.3 s，开发者死等 13.6 分钟才知道要改代码。\n\n短例优先只比原序多 1.1 s，却让见红提前 575.5 s。成本落在谁身上决定选哪个：总机时是团队的，见红延迟是当次提 PR 那个人的。\n\n「上次失败优先」看着最聪明，首红 0.9 s 就到——但那是 flaky 的假红，开发者先花五分钟确认跟自己无关。",
+      "code": "\"\"\"同一批 600 例: 四种顺序, 比总时长与\"第一盏红灯多快出现\"。\"\"\"\nimport random\n\nT = 600\nW = 8\nRED_ID = 423\nrandom.seed(20261130)\ntests = []\nfor t in range(T):\n    dur = 0.9 if t == RED_ID else round(random.uniform(0.4, 22.0), 1)\n    tests.append({\"id\": t, \"dur\": dur})\n\nFLAKY = [1.3, 1.6, 0.8]\n\n\ndef schedule(order):\n    free = [0.0] * W\n    done = {}\n    for t in order:\n        i = free.index(min(free))\n        free[i] += t[\"dur\"]\n        done[t[\"id\"]] = free[i]\n    return max(free), done\n\n\nbase = list(tests)\nby_id = {t[\"id\"]: t for t in tests}\nflaky_tests = [{\"id\": -k - 1, \"dur\": d} for k, d in enumerate(FLAKY)]\nred = by_id[RED_ID]\n\norders = [\n    (\"原序(目录序)\", base),\n    (\"上次失败优先\", flaky_tests + [red] + [t for t in base if t is not red]),\n    (\"长例优先\", sorted(base, reverse=True, key=lambda x: x[\"dur\"])),\n    (\"短例优先\", sorted(base, key=lambda x: x[\"dur\"])),\n]\n\nprint(\"用例 %d, worker %d, 串行总耗时 %.1f s\" % (T, W, sum(t[\"dur\"] for t in base)))\nprint(\"%-16s %9s %10s  %s\" % (\"顺序\", \"总时长\", \"首红时刻\", \"首红是什么\"))\nfor name, order in orders:\n    span, done = schedule(order)\n    first_red = done.get(red[\"id\"])\n    first_flaky = min([done[x[\"id\"]] for x in flaky_tests if x[\"id\"] in done], default=None)\n    if first_flaky is not None and first_flaky < first_red:\n        note = \"假红先到 (%.1f s)\" % first_flaky\n    else:\n        note = \"真故障\"\n    print(\"%-16s %8.1f s %9.1f s  %s\" % (name, span, first_red, note))\n",
+      "codeLang": "python",
+      "tips": [
+        "排序目标先写清楚是「最小化墙钟」还是「最早见红」：818.0 s 与 817.3 s 是同一份数据的两个方向，实测互斥。",
+        "顺序是零成本优化：不动用例、不加机器、不改代码，先做这个再谈并行扩容。",
+        "失败用例优先只在失败原因稳定时成立；把 flaky 用例排到队头，等于让假红霸占首红位置。"
+      ],
+      "pitfalls": [
+        "按文件名字母序跑（不少框架的默认行为）：实测首红 577.1 s，红灯在第 9.6 分钟才出现，反馈链路最长。",
+        "为压总时长改成 LPT，却没告诉团队它把见红推迟到最后一秒，于是大家的体感是「CI 变慢了」。",
+        "把「上次失败的先跑」做成永久策略，配合自动重跑，flaky 用例会长期占据队头也永远修不掉。"
+      ]
+    },
+    {
+      "title": "假红把门禁变成噪声：单例 flake 到 0.0011，十盏红灯九盏是假的",
+      "body": "假红（flaky）把门禁从信号变成噪声。判据不是概率本身，而是**红灯里有多少盏是真的**：600 例门禁、100 个 PR（5 个带真故障）、每盏灯 15 分钟人工排查。\n\n| 单例 flake | 至少一假红 | 灯总数 | 真灯占比 | 人工 | 重跑一次残留 |\n|---|---|---|---|---|---|\n| 0.0005 | 25.9% | 29.6 | 16.9% | 7.4 h | 0.0% |\n| 0.0010 | 45.1% | 47.9 | 10.4% | 12.0 h | 0.1% |\n| 0.0050 | 95.1% | 95.3 | 5.2% | 23.8 h | 1.5% |\n\n单例 flake 0.0005 时仍有 25.9% 的 PR 撞上至少一盏假红；到 0.0050，95.1% 的 PR 全红，真灯占比只剩 5.2%——20 盏红灯里 1 盏是真的。真灯占比跌破 10% 在单例 flake = 0.0011，600 例摊到 0.6 例偶发翻红。\n\n反转点就在这里：全阻塞的成本从「开发者等」变成「开发者学会无视」，而且失效静默——面板永远红，没人再看。此时换成快集必阻塞 + 全量只告警 + 红灯自动重跑。\n\n重跑的另一面是漏检：偶发真故障重跑一次就变绿。判据是同一用例一周内三次以上「首跑红、重跑绿」——若真是 flake，连续三次巧合的概率是 p 的三次方，0.0050 时约 1.25e-7。",
+      "code": "\"\"\"假红把门禁变成噪声: 100 个 PR 的红灯里, 有几盏是真的。\"\"\"\nN = 600\nPR = 100\nBUG = 5\nTRIAGE = 15\n\nprint(\"门禁用例 %d 例, 观察 %d 个 PR, 其中 %d 个带真故障, 每盏红灯人工调查 %d min\"\n      % (N, PR, BUG, TRIAGE))\nprint(\"%-11s %10s %8s %9s %8s %9s\"\n      % (\"单例flake\", \"至少一假红\", \"灯总数\", \"真灯占比\", \"人工/h\", \"重跑残留\"))\nfor p in (0.0005, 0.001, 0.002, 0.005, 0.01):\n    red = 1.0 - (1.0 - p) ** N\n    total = (PR - BUG) * red + BUG\n    share = 100.0 * BUG / total\n    hours = total * TRIAGE / 60.0\n    left = 1.0 - (1.0 - p) ** (N * p)\n    print(\"%-11.4f %9.1f%% %8.1f %8.1f%% %8.1f %8.1f%%\"\n          % (p, 100 * red, total, share, hours, 100 * left))\n\nlo, hi = 0.0, 0.1\nfor _ in range(80):\n    mid = (lo + hi) / 2.0\n    red = 1.0 - (1.0 - mid) ** N\n    if BUG / ((PR - BUG) * red + BUG) > 0.10:\n        lo = mid\n    else:\n        hi = mid\nprint()\nprint(\"真灯占比跌破 10%% 的位置: 单例 flake = %.4f (600 例摊到 %.1f 例偶发翻红)\" % (lo, N * lo))\n",
+      "codeLang": "python",
+      "tips": [
+        "先量真灯占比再决定门禁强度：占比低于一成时，加强阻塞只会加速团队学会无视红灯。",
+        "重跑只跑红灯用例，别重跑全量：把残留假红压到 1.5% 的代价是几十秒，而不是又一轮十几分钟。",
+        "把「首跑红、重跑绿」单独记一类指标，它是 flake 与偶发真 bug 唯一的公共入口。"
+      ],
+      "pitfalls": [
+        "给 flaky 用例打 skip 换绿：短期面板好看，长期等于删掉这条用例的检测能力，还没人记得它存在过。",
+        "用「重跑到绿」来稳定门禁：偶发真故障被掩盖，漏检成本落在用户身上，而 CI 面板一片祥和。",
+        "拿红灯总数当质量指标：单例 flake 从 0.0005 涨到 0.0050，红灯从 29.6 涨到 95.3，涨的是噪声不是缺陷。"
+      ]
+    },
+    {
+      "title": "三种错法的症状签名：一个用例都没收集到，CI 拿到的仍是绿灯",
+      "body": "三种错法各有签名，配置错最阴——它让门禁在什么都没跑的情况下返回绿灯。真跑两家 runner（Python 3.12.10 / pytest 9.1.1）：\n\n| 调用 | exit | 最后一行 |\n|---|---|---|\n| unittest discover -p test_*.py | 0 | OK |\n| unittest discover -p test_*_spec.py | 5 | NO TESTS RAN |\n| pytest -k zzz_none | 5 | 1 deselected in 0.01s |\n| pytest tests（目录不存在）| 4 | ERROR: file or directory not found |\n\n关键在 5：它不是失败，是「一个用例都没收集到」。CI 里写 `rc in (0, 5)`、`|| true`、或选测选出空集就放行的，两种错法全变绿灯——路径拼错、`-k` 拼错、空集合都静默通过。\n\n三条定位判据：\n- 配置错：exit 0 但收集数为 0。判据是断言「本次运行用例数 > 0」。\n- 粒度错：选中集合非空，但与变更文件依赖闭包的交集是 0。判据是打印两个方向的差集。\n- 顺序错：同一集合连跑两次结果不同。判据是同一 commit 跑两遍对拍。\n\n三者共同的坑是绿灯语义被稀释：门禁只证明「跑过的那批没红」。",
+      "code": "\"\"\"收集到 0 个用例时 CI 拿到绿灯还是红灯: 真跑两家 runner。\"\"\"\nimport os\nimport shutil\nimport subprocess\nimport sys\nimport tempfile\nimport textwrap\n\ntmp = tempfile.mkdtemp(prefix=\"gate_\")\ntry:\n    with open(os.path.join(tmp, \"test_cart.py\"), \"w\", encoding=\"utf-8\") as f:\n        f.write(textwrap.dedent('''\n            import unittest\n\n\n            class CartTest(unittest.TestCase):\n                def test_total(self):\n                    self.assertEqual(2 + 2, 4)\n        '''))\n    env = dict(os.environ, PYTHONIOENCODING=\"utf-8\")\n\n    def rc(args):\n        p = subprocess.run(args, cwd=tmp, capture_output=True, text=True,\n                           encoding=\"utf-8\", errors=\"replace\", env=env)\n        merged = ((p.stdout or \"\") + (p.stderr or \"\")).splitlines()\n        tail = [ln.strip() for ln in merged if ln.strip()]\n        return p.returncode, (tail[-1][:44] if tail else \"\")\n\n    py = sys.executable\n    cases = [\n        (\"unittest 正确 pattern\", [py, \"-m\", \"unittest\", \"discover\", \"-s\", \".\", \"-p\", \"test_*.py\"]),\n        (\"unittest 写错 pattern\", [py, \"-m\", \"unittest\", \"discover\", \"-s\", \".\", \"-p\", \"test_*_spec.py\"]),\n        (\"pytest -k 无匹配\", [py, \"-m\", \"pytest\", \"-q\", \"-p\", \"no:cacheprovider\", \"-k\", \"zzz_none\"]),\n        (\"pytest 路径写错\", [py, \"-m\", \"pytest\", \"-q\", \"-p\", \"no:cacheprovider\", \"tests\"]),\n    ]\n    print(\"%-22s %5s  %s\" % (\"调用\", \"exit\", \"最后一行\"))\n    for name, args in cases:\n        code, last = rc(args)\n        print(\"%-22s %5d  %s\" % (name, code, last))\n\n    print()\n    for name, args in cases[1:3]:\n        code, _ = rc(args)\n        naive = \"绿\" if code in (0, 5) else \"红\"\n        strict = \"绿\" if code == 0 else \"红\"\n        print(\"%-22s 宽松脚本(0/5 都当绿) -> %s | 严格脚本(只认 0) -> %s\"\n              % (name, naive, strict))\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "把「收集到的用例数」当断言而不是日志：0 与「全部通过」在 exit code 上经常是同一个值。",
+        "按变更选测必须打印选中集合与双向差集，空集要显式失败，不能 return 0。",
+        "同一 commit 跑两遍对拍是最便宜的顺序错探针，不需要任何额外工具。"
+      ],
+      "pitfalls": [
+        "在 CI 里写 `pytest ... || true` 来容忍已知失败：一次写下去，之后所有真实收集失败都被吞掉。",
+        "把 exit 4 当环境抖动去重试：路径写错不会自愈，正确动作是让这一步直接失败。",
+        "验收只看「CI 是绿的」：绿是结论不是证据，证据是这次跑了多少用例、选中了谁。"
+      ]
+    }
+  ]
+}

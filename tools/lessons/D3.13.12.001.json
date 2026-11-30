@@ -1,0 +1,83 @@
+{
+  "kp_id": "D3.13.12.001",
+  "sections": [
+    {
+      "title": "阻塞等待的那 50 毫秒，线程是被占死的",
+      "body": "同步 `recv()` 在数据没到时不会返回，内核把这个线程挂进等待队列并交出 CPU，所以 CPU 占用看起来是 0——但**线程被占住了**：栈、寄存器现场都在，不能拿去服务下一个连接。20 个请求排队走完花了 **1.03 s**，因为每个请求都要独占一个线程等满 50 ms，谁也没法插队。\n\n异步把\"等\"从线程里抽了出来：事件循环先把 fd 注册进 epoll/IOCP，`await` 一执行就把控制权交回循环，线程立刻去处理别的连接，数据到达时内核用就绪事件唤醒它。同样 20 个请求，**0.06 s** 全部完成，而且整个过程只用了 **1 个线程**（代码里用 `threading.get_ident()` 收集过，只有一个 id）。\n\n这里能看出异步 IO 的边界：它省的是**等待**，省不了计算。收益在并发连接数上——1 万个连接各等 100 ms，同步要 1 万个线程（默认 8 MB 栈，虚拟内存 80 GB 起），异步只要 1 个循环线程加 1 万个 socket 对象（几 MB）。省下的是内存和上下文切换。",
+      "code": "import asyncio, socket, socketserver, threading, time\n\nDELAY = 0.05\nN = 20\n\nclass Handler(socketserver.BaseRequestHandler):\n    def handle(self):\n        self.request.recv(16)\n        time.sleep(DELAY)\n        self.request.sendall(b\"ok\")\n\nserver = socketserver.ThreadingTCPServer((\"127.0.0.1\", 0), Handler)\nserver.daemon_threads = True\nport = server.server_address[1]\nthreading.Thread(target=server.serve_forever, daemon=True).start()\n\ndef blocking_get():\n    s = socket.create_connection((\"127.0.0.1\", port))\n    s.sendall(b\"ping\")\n    s.recv(16)\n    s.close()\n\nt0 = time.perf_counter()\nfor _ in range(N):\n    blocking_get()\nt_sync = time.perf_counter() - t0\n\nids = set()\n\nasync def async_get():\n    ids.add(threading.get_ident())\n    r, w = await asyncio.open_connection(\"127.0.0.1\", port)\n    w.write(b\"ping\")\n    await w.drain()\n    await r.readexactly(2)\n    w.close()\n    await w.wait_closed()\n\nasync def main():\n    await asyncio.gather(*(async_get() for _ in range(N)))\n\nt0 = time.perf_counter()\nasyncio.run(main())\nt_async = time.perf_counter() - t0\n\nprint(\"N=%d  delay=%.2f s\" % (N, DELAY))\nprint(\"blocking client %.2f s   (1 thread, one request at a time)\" % t_sync)\nprint(\"asyncio  client %.2f s   (%d thread, %d in flight)\" % (t_async, len(ids), N))\nprint(\"speedup         %.1fx\" % (t_sync / t_async))\nserver.shutdown()",
+      "codeLang": "python",
+      "tips": [
+        "判断一段代码能不能进事件循环，看它内部有没有阻塞调用，而不是看它写了几个 `await`。",
+        "连接数几十个时用线程池更省心：栈好读、调试器能停、异常不用跨协程传。",
+        "异步不省 CPU：把计算密集的活塞进协程，只会让所有连接一起变慢。"
+      ],
+      "pitfalls": [
+        "把 requests、同步驱动、同步 ORM 直接写进协程：一条慢 200 ms 的查询能让整条事件循环停 200 ms，几百个连接跟着排队。",
+        "为了\"看起来先进\"上 asyncio，结果依赖库全是同步的，一路 `to_thread` 兜底，复杂度白付还没拿到并发。"
+      ]
+    },
+    {
+      "title": "事件循环只有一条线程，一次阻塞调用就让所有请求排队",
+      "body": "asyncio 的并发是**协作式**的：只有执行到 `await` 才把控制权交回事件循环。协程里一旦出现 `time.sleep()`、`socket.recv()`、同步数据库驱动这类阻塞调用，循环就停在那里，**所有**协程一起停。4 个各等 200 ms 的协程本该 0.20 s 收工，把 `asyncio.sleep` 换成 `time.sleep` 后实测 **0.80 s**，正好 4×200 ms——并发彻底退化成串行。\n\n更麻烦的是它不像 bug，像\"接口变慢\"：一个 200 ms 的阻塞查询把排队的每个请求都往后推 200 ms。50 个请求排队时队尾要等 50×200 ms = 10 s，监控上只看到延迟抬高，看不到根因在哪一行。\n\n兜底手段是 `asyncio.to_thread()`（内部即 `run_in_executor`），把阻塞调用扔进线程池：同样 4 个任务实测 **0.21 s**。但线程池有上限——默认 20 个工作线程（`min(32, CPU+4)`，本机 16 核即 20），超了就排队。所以 `to_thread` 适合\"少数几个慢调用\"，不能当作\"把同步库变成异步库\"的通用解法。真到几千并发，瓶颈就转移到线程池。",
+      "code": "import asyncio, time\n\nCALLS = 4\nWAIT = 0.2\n\nasync def blocking():\n    time.sleep(WAIT)\n\nasync def native():\n    await asyncio.sleep(WAIT)\n\nasync def offload():\n    await asyncio.to_thread(time.sleep, WAIT)\n\nasync def gather_all(coros):\n    await asyncio.gather(*coros)\n\ndef timed(make):\n    t0 = time.perf_counter()\n    asyncio.run(gather_all([make() for _ in range(CALLS)]))\n    return time.perf_counter() - t0\n\nprint(\"CALLS=%d  WAIT=%.2f s  total wait if serialized %.1f s\" % (CALLS, WAIT, CALLS * WAIT))\nprint(\"time.sleep inside coroutine %.2f s\" % timed(blocking))\nprint(\"await asyncio.sleep        %.2f s\" % timed(native))\nprint(\"await asyncio.to_thread    %.2f s\" % timed(offload))",
+      "codeLang": "python",
+      "tips": [
+        "协程里出现 `time`、`socket`、`requests`、`pymysql` 的调用，基本都要 `to_thread` 包一层或换异步驱动。",
+        "怀疑循环被卡住时开 `loop.set_debug(True)`，慢回调会在日志里点名到具体函数。",
+        "`to_thread` 的并发上限就是线程池大小，别指望它扛住上千并发。"
+      ],
+      "pitfalls": [
+        "把 `asyncio.sleep(0)` 当\"喘口气\"的补丁：它只切换协程，不让出 GIL，阻塞调用照样把整条循环钉住。",
+        "在协程里同步读一个 200 MB 的 JSON、或 `subprocess.run` 等外部命令跑完，效果和 `time.sleep` 一样。"
+      ]
+    },
+    {
+      "title": "await 就是让出点，丢失更新从这条缝里钻进来",
+      "body": "竞态需要一个**让出点**夹在读和写之间。那段协程里 `cur = total` 之后 `await` 把控制权交出去，200 个任务在同一个旧值上读：预期 4000 次自增，实测只剩 **20 次**，丢了 **3980** 次，99.5% 的更新蒸发。线程版用 `time.sleep(0)` 主动让出 GIL，同一个位置上也丢：5 轮全错，最惨一轮丢了 1.37 万 / 16000。\n\n反直觉的是纯 `counter += 1`：8 线程各 20 万次、跑 3 轮，**一次都没丢**。因为 CPython 的 eval breaker 只在特定字节码处生效，四字节码的读-改-写序列被 GIL 保护得几乎原子。这最危险：它让\"Python 有 GIL，不用加锁\"成了能跑通测试的错误信念；把同样的逻辑搬进协程、或中间插一句 IO，丢失更新立刻出现。**结论不是\"GIL 保证安全\"，而是\"安全取决于有没有让出点\"**。\n\n代价实测（20 万次）：`with lock` 约 150 ns/次，裸 `acquire/release` 约 105 ns，`next(itertools.count())` 约 65 ns——锁比原子计数器贵 2 倍多。所以高频计数优先用 `itertools.count()`、`queue.Queue` 这种\"一次操作就完成\"的原语。",
+      "code": "import asyncio, itertools, threading, time\n\ntotal = 0\nTASKS, PER = 200, 20\n\nasync def bump_async():\n    global total\n    for _ in range(PER):\n        cur = total\n        await asyncio.sleep(0)\n        total = cur + 1\n\nasync def run_tasks():\n    await asyncio.gather(*(bump_async() for _ in range(TASKS)))\n\nasyncio.run(run_tasks())\nprint(\"async  expected %d got %d lost %d\" % (TASKS * PER, total, TASKS * PER - total))\n\ncounter = 0\n\ndef bump_sleep(per):\n    global counter\n    for _ in range(per):\n        tmp = counter\n        time.sleep(0)\n        counter = tmp + 1\n\ndef bump_plain(per):\n    global counter\n    for _ in range(per):\n        counter += 1\n\ndef trial(fn, per, rounds, threads=8):\n    global counter\n    wrong = 0\n    worst = 0\n    for _ in range(rounds):\n        counter = 0\n        ts = [threading.Thread(target=fn, args=(per,)) for _ in range(threads)]\n        for t in ts:\n            t.start()\n        for t in ts:\n            t.join()\n        exp = threads * per\n        if counter != exp:\n            wrong += 1\n            worst = max(worst, exp - counter)\n    return wrong, rounds, worst, threads * per\n\nw1, r1, l1, e1 = trial(bump_sleep, 2000, 5)\nw2, r2, l2, e2 = trial(bump_plain, 200000, 3)\nprint(\"thread sleep(0) mid  wrong %d/%d  worst lost %d of %d\" % (w1, r1, l1, e1))\nprint(\"thread plain +=      wrong %d/%d  worst lost %d of %d\" % (w2, r2, l2, e2))\n\nN = 200000\nlock = threading.Lock()\n\nt0 = time.perf_counter()\nfor _ in range(N):\n    with lock:\n        pass\nper_with = (time.perf_counter() - t0) / N * 1e9\n\nt0 = time.perf_counter()\nfor _ in range(N):\n    lock.acquire()\n    lock.release()\nper_pair = (time.perf_counter() - t0) / N * 1e9\n\nctr = itertools.count()\nt0 = time.perf_counter()\nfor _ in range(N):\n    next(ctr)\nper_next = (time.perf_counter() - t0) / N * 1e9\n\nprint(\"lock with-block %.0f ns  acquire+release %.0f ns  next(count) %.0f ns\" % (per_with, per_pair, per_next))\n\nctr = itertools.count()\n\ndef bump_atomic(per):\n    for _ in range(per):\n        next(ctr)\n\nworkers = [threading.Thread(target=bump_atomic, args=(50000,)) for _ in range(8)]\nfor t in workers:\n    t.start()\nfor t in workers:\n    t.join()\nprint(\"next(count) 8 threads -> %d (expected 400000)\" % next(ctr))",
+      "codeLang": "python",
+      "tips": [
+        "锁必须包住整个读-算-写：先读、再算、再写，三步都得在 `with lock:` 里面，锁外读到的值已经过期。",
+        "`itertools.count()`、`list.append`、`queue.Queue.put` 的单次操作在 CPython 里是原子的，但它们只解决\"一次操作\"，解决不了\"读-算-写\"。",
+        "Python 没有 `volatile`：GIL 顺带保证了可见性，所以用不上它，但也别指望有内存序语义可用。"
+      ],
+      "pitfalls": [
+        "`with lock:` 里只包住赋值那一步，读留在锁外：正确性没修好，还每次多付约 150 ns。",
+        "把 `next(itertools.count())` 的原子性当成语言保证：它是 CPython + GIL 的实现细节，free-threaded 构建和 PyPy 上不成立。",
+        "拿 GIL 当同步手段：单解释器下碰巧成立，一旦换多进程、子解释器或免费线程构建就全线失效。"
+      ]
+    },
+    {
+      "title": "可扩展性的三道上限：Amdahl、伪共享、背压",
+      "body": "可扩展性先用 Amdahl 估一遍再动手。设串行部分占比 s，加速比上界 `S(N) = 1 / (s + (1-s)/N)`。每个任务 50 ms 等 IO 加约 1.5 ms 纯 CPU，s ≈ 0.03；N=16 代入得 **11 倍**——并发开 16 路，上限也只有 11 倍。实测 12 倍左右，比预估略高（IO 之间有重叠），量级吻合。想再快只能把那段 CPU 挪走（多进程、原生扩展）。\n\n伪共享是另一条隐形上限：缓存行 64 字节，两个核心改同一行里的不同变量，硬件仍要来回倒手这一行，2M 次写就退化成 2M 次缓存行传输。但它在纯 Python 里**测不出来**：改相邻元素和改相距 64 字节的元素实测都在 0.026 s 上下，比值接近 1.00——GIL 早把两个线程串行化，缓存行没机会竞争。真正的惩罚出现在 Java/C 的 native 数组里，要按 64 字节填充热点字段。\n\n背压决定「接得住」还是「被压垮」：300 个 10 ms 任务不限并发时 0.02 s 全放出去，在飞 **300** 个；用 `Semaphore(8)` 限流后峰值稳在 **8**、耗时 0.59 s——慢下来是故意的，排队位置从不可控的内存队列挪进了可控窗口。",
+      "code": "import asyncio, statistics, threading, time\n\nIO = 0.05\nBURN = 60000\n\ndef burn(n):\n    s = 0\n    for i in range(n):\n        s += i\n    return s\n\nt0 = time.perf_counter()\nburn(BURN)\ncpu = time.perf_counter() - t0\nprint(\"cpu chunk inside one unit %.1f ms\" % (cpu * 1000))\n\nasync def unit():\n    await asyncio.sleep(IO)\n    burn(BURN)\n\nasync def run(n):\n    t0 = time.perf_counter()\n    await asyncio.gather(*(unit() for _ in range(n)))\n    return time.perf_counter() - t0\n\nbase = min(asyncio.run(run(1)) for _ in range(3))\ns = cpu / (IO + cpu)\nfor n in (1, 4, 16):\n    t = min(asyncio.run(run(n)) for _ in range(3))\n    amdahl = 1 / (s + (1 - s) / n)\n    print(\"N=%-2d t=%.3f s  measured %.1fx  amdahl %.1fx  ideal %dx\" % (n, t, n * base / t, amdahl, n))\n\ndef probe(offset, rounds=5):\n    times = []\n    for _ in range(rounds):\n        buf = [0] * 256\n        def hit(i):\n            for _ in range(300000):\n                buf[i] += 1\n        t0 = time.perf_counter()\n        th = [threading.Thread(target=hit, args=(i,)) for i in (0, offset)]\n        for t in th:\n            t.start()\n        for t in th:\n            t.join()\n        times.append(time.perf_counter() - t0)\n    return statistics.median(times)\n\nadj = probe(1)\nfar = probe(64)\nprint(\"same cache-line %.3f s  far apart %.3f s  ratio %.2f\" % (adj, far, adj / far))\n\nUNIT = 0.01\nstate = {\"peak\": 0, \"live\": 0}\n\nasync def job(sem):\n    if sem is None:\n        state[\"live\"] += 1\n        state[\"peak\"] = max(state[\"peak\"], state[\"live\"])\n        await asyncio.sleep(UNIT)\n        state[\"live\"] -= 1\n    else:\n        async with sem:\n            state[\"live\"] += 1\n            state[\"peak\"] = max(state[\"peak\"], state[\"live\"])\n            await asyncio.sleep(UNIT)\n            state[\"live\"] -= 1\n\nasync def sweep(limit):\n    state[\"peak\"] = 0\n    state[\"live\"] = 0\n    sem = asyncio.Semaphore(limit) if limit else None\n    t0 = time.perf_counter()\n    await asyncio.gather(*(job(sem) for _ in range(300)))\n    return time.perf_counter() - t0, state[\"peak\"]\n\nfor limit in (0, 8):\n    el, pk = asyncio.run(sweep(limit))\n    print(\"limit=%-4s elapsed %.2f s  peak in flight %d\" % (limit if limit else \"none\", el, pk))",
+      "codeLang": "python",
+      "tips": [
+        "算加速比先估 s：串行部分是锁、单线程队列、纯 CPU 段，任何一项都会把上界压到个位数。",
+        "限流阈值按下游容量设，不按上游请求量设；上游突发是常态，下游被打死才是事故。",
+        "纯 Python 里想验证伪共享是徒劳的，要么用 native 扩展，要么直接按 64 字节填充规避。"
+      ],
+      "pitfalls": [
+        "把 `Semaphore` 的初值设成 1000 就以为做了限流：等于没限，峰值照样打满下游连接池。",
+        "只盯平均加速比不看 s：8 核机器上并发开到 64，实测常常不如开 8，上下文切换和缓存抖动把收益吃光。",
+        "把伪共享当成「Python 也有」的通用结论：GIL 下测不出差异，换运行时或改写 C 扩展才会踩到。"
+      ]
+    },
+    {
+      "title": "四种真实故障：反序死锁、重入死锁、池饿死、限流误伤",
+      "body": "前面几节都是性能问题，这一节是**停机**问题：\"等不到就永远等下去\"。\n\n锁反序：两个线程分别按 A→B 和 B→A 拿锁，实测其中一个在 1.05 s 后放弃（`acquire(timeout=1)` 返回 False）。生产上没写超时就是永久挂起，而且 CPU 占用为 0，监控看着正常。`asyncio.Lock` 不可重入，同一个任务嵌套 `async with lock` 实测约 0.5 s 后抛 TimeoutError——比线程版更难查，因为事件循环还活着，其他协程照跑。\n\n线程池打满：4 个 worker 各往同一个池提交子任务，再 `result()` 等结果；池里没空位，子任务永远排不上。实测 4/4 全部饿死、2.01 s 后超时。这是\"协程里调同步接口再回调协程\"最常见的死法。\n\n限流误伤：令牌桶 10/s、桶容量 10，30 个请求同一瞬间到达，实测放行 10、拒了 20；同样 20 个请求按 100 ms 节奏发完则 20 个全过。按平均值调阈值，挡住的是正常用户的突发。",
+      "code": "import asyncio, threading, time\nfrom concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout\n\na, b = threading.Lock(), threading.Lock()\n\ndef worker(first, second):\n    first.acquire()\n    time.sleep(0.05)\n    got = second.acquire(timeout=1.0)\n    if got:\n        second.release()\n    first.release()\n    return got\n\nt0 = time.perf_counter()\norder = []\nthreads = [threading.Thread(target=lambda f=first, s=second: order.append(worker(f, s)))\n           for first, second in ((a, b), (b, a))]\nfor t in threads:\n    t.start()\nfor t in threads:\n    t.join()\nprint(\"lock order swapped: second-lock acquired %s, waited %.2f s\" % (order, time.perf_counter() - t0))\n\nasync def reenter():\n    lock = asyncio.Lock()\n    async with lock:\n        async with lock:\n            return \"never\"\n\nt0 = time.perf_counter()\ntry:\n    asyncio.run(asyncio.wait_for(reenter(), 0.5))\nexcept asyncio.TimeoutError:\n    print(\"async lock re-entered: TimeoutError after %.2f s\" % (time.perf_counter() - t0))\n\npool = ThreadPoolExecutor(max_workers=4)\n\ndef outer():\n    return pool.submit(time.sleep, 0.01).result(timeout=2.0)\n\nt0 = time.perf_counter()\nfuts = [pool.submit(outer) for _ in range(4)]\nstarved = 0\nfor f in futs:\n    try:\n        f.result(timeout=2.0)\n    except FutureTimeout:\n        starved += 1\nprint(\"pool starvation: starved %d/4, waited %.2f s\" % (starved, time.perf_counter() - t0))\npool.shutdown(wait=False)\n\nclass Bucket:\n    def __init__(self, rate, burst):\n        self.rate = rate\n        self.burst = burst\n        self.tokens = burst\n        self.stamp = time.monotonic()\n\n    def allow(self):\n        now = time.monotonic()\n        self.tokens = min(self.burst, self.tokens + (now - self.stamp) * self.rate)\n        self.stamp = now\n        if self.tokens >= 1:\n            self.tokens -= 1\n            return True\n        return False\n\nbkt = Bucket(rate=10, burst=10)\nburst = [bkt.allow() for _ in range(30)]\nprint(\"30 requests at once: allowed %d, rejected %d\" % (sum(burst), 30 - sum(burst)))\n\nbkt = Bucket(rate=10, burst=10)\nallowed = 0\nt0 = time.perf_counter()\nfor _ in range(20):\n    allowed += bkt.allow()\n    time.sleep(0.1)\nprint(\"20 requests paced 100 ms: allowed %d in %.1f s\" % (allowed, time.perf_counter() - t0))",
+      "codeLang": "python",
+      "tips": [
+        "所有 `acquire` 都带超时，所有跨服务调用都带 deadline；没有超时的等待等于把故障从\"慢\"升级成\"停\"。",
+        "线程池里禁止再往同一个池提交任务并同步等结果，要么拆成两级池，要么把等待改成回调。",
+        "限流同时配令牌桶和队列长度两个指标：只看平均 QPS 会漏掉突发，只看拒绝数会漏掉排队。"
+      ],
+      "pitfalls": [
+        "多把锁的获取顺序不固定（A→B 与 B→A 混用），代码评审根本看不出来，只在压测时偶发卡死。",
+        "把 `asyncio.Lock` 当 `threading.RLock` 用，在同一个协程里嵌套加锁：不报错，直接卡死整条循环。",
+        "限流阈值按平均值设、没有 burst 额度：整点批量任务一到，正常用户全被 429。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,101 @@
+{
+  "kp_id": "D3.3.5.001",
+  "sections": [
+    {
+      "title": "报文里每个字段都在替你做决定",
+      "body": "一次查询 29 字节：12 字节首部 + `example.com` 的 13 字节 QNAME + 4 字节 QTYPE/QCLASS。首部里几个字段决定了后面一切。\n\n**ID（16 位）** 是并发查询唯一的配对凭据：同一 socket 上挂 5 个查询，解析器只靠它把应答和问题对上，ID 撞了就「答非所问」。实测把应答 ID 从 0x1234 改成 0xBEEF，桩解析器必须丢掉这条报文继续等——不丢，调用方就拿 10.0.0.1 当 `example.com`。\n\n**RD / RA** 是双向能力声明：RD=1 表示「替我递归查完」，权威服务器永远回 RA=0。RD=0 只查本地缓存，解析器没答案时你什么都拿不到。\n\n**rcode** 把三种「没有」分开：rcode=0 且 ANCOUNT=0 是 NODATA（名字在、类型不在，可负缓存）；rcode=3 是 NXDOMAIN；rcode=2 是 SERVFAIL（解析器自己坏了）。混成一句「解析失败」，排障只剩猜。",
+      "code": "import struct\n\ndef encode_name(name):\n    out = b\"\"\n    for label in name.split(\".\"):\n        out += bytes([len(label)]) + label.encode(\"ascii\")\n    return out + b\"\\x00\"\n\ndef parse_name(msg, off):\n    labels = []\n    while True:\n        n = msg[off]\n        if n == 0:\n            return \".\".join(labels), off + 1\n        labels.append(msg[off + 1:off + 1 + n].decode(\"ascii\"))\n        off += 1 + n\n\ndef build_query(qid, name, qtype=1, rd=True):\n    flags = 0x0100 if rd else 0x0000\n    return (struct.pack(\"!HHHHHH\", qid, flags, 1, 0, 0, 0)\n            + encode_name(name) + struct.pack(\"!HH\", qtype, 1))\n\nq = build_query(0x1234, \"example.com\")\nprint(\"query bytes\", len(q))\nprint(\"qname bytes\", len(encode_name(\"example.com\")))\nqid, flags, qd, an, ns, ar = struct.unpack(\"!HHHHHH\", q[:12])\nprint(\"id\", hex(qid), \"flags\", hex(flags), \"counts\", qd, an, ns, ar)\nprint(\"QR\", bool(flags & 0x8000), \"RD\", bool(flags & 0x0100), \"rcode\", flags & 0x000F)\nname, off = parse_name(q, 12)\nprint(\"qname\", name, \"qtype\", struct.unpack(\"!H\", q[off:off + 2])[0], \"tail bytes\", len(q) - off)\n\nrr = b\"\\xc0\\x0c\" + struct.pack(\"!HHIH\", 1, 1, 300, 4) + bytes([93, 184, 216, 34])\nresp = (struct.pack(\"!HHHHHH\", 0x1234, 0x8180, 1, 1, 0, 0)\n        + encode_name(\"example.com\") + struct.pack(\"!HH\", 1, 1) + rr)\nprint(\"response bytes\", len(resp), \"answer rr bytes\", len(rr))\nfl = 0x8180\nprint(\"flags\", hex(fl), \"QR\", bool(fl & 0x8000), \"RD\", bool(fl & 0x0100),\n      \"RA\", bool(fl & 0x0080), \"rcode\", fl & 0x000F)\na_off = 12 + len(encode_name(\"example.com\")) + 4\nprint(\"answer offset\", a_off, \"first byte\", hex(resp[a_off]),\n      \"pointer ->\", resp[a_off + 1], \"ttl\", struct.unpack(\"!I\", resp[a_off + 6:a_off + 10])[0])\nprint(\"rdata\", \".\".join(str(b) for b in resp[a_off + 12:a_off + 16]))\n",
+      "codeLang": "python",
+      "tips": [
+        "抓包先看 ID 和 QR 位：ID 对不上就先怀疑并发串话（或伪造），别急着怪服务端。",
+        "`dig +norecurse` 看到 RA=0 的应答代表「我不知道」，不是「没有记录」，两种结果处理方式完全不同。",
+        "NODATA 与 NXDOMAIN 在 `dig` 输出里只差一行 `status:`，排障脚本要分开判定。"
+      ],
+      "pitfalls": [
+        "把 SERVFAIL 当成「域名不存在」，顺手给错误结果加了长缓存，故障被自己放大。",
+        "自己拼报文时漏算 QNAME 每段的长度字节，指针偏移整体错一位，解出的名字全是乱码。",
+        "以为 ID 随机就够安全：16 位只有 65536 种取值，要靠源端口 + ID 一起才有足够熵。"
+      ]
+    },
+    {
+      "title": "在 localhost 上真发一次，看 512 字节怎么把答案截断",
+      "body": "`dig` 让人以为解析是一次问答，实际是「带长度上限的问答」：UDP 不带 EDNS0 时应答上限 512 字节。\n\n一条 A 记录 RR 是 16 字节（2 字节压缩指针 + 2 type + 2 class + 4 TTL + 2 RDLEN + 4 地址）。问题段占 29 字节，于是 30 条 A 共 509 字节刚好塞下，31 条 525 字节就超限——服务端必须置 TC=1、清 ANCOUNT，回一个只有问题段的 29 字节应答。\n\nTC=1 的后果常被忽略：客户端看到它必须换 TCP 重查，忽略 TC 的那行代码只会看到「0 条记录」，于是得出「域名没配记录」的错误结论。\n\n同一端口上 ID 不匹配的报文必须丢：实测先发一条 ID=0xBEEF 的假应答再发正确的，客户端丢 1 条、收 1 条，总耗时仍只有一个往返。",
+      "code": "import socket, struct, time\n\ndef encode_name(name):\n    out = b\"\"\n    for label in name.split(\".\"):\n        out += bytes([len(label)]) + label.encode(\"ascii\")\n    return out + b\"\\x00\"\n\ndef build_query(qid, name):\n    return (struct.pack(\"!HHHHHH\", qid, 0x0100, 1, 0, 0, 0)\n            + encode_name(name) + struct.pack(\"!HH\", 1, 1))\n\nRR = b\"\\xc0\\x0c\" + struct.pack(\"!HHIH\", 1, 1, 300, 4) + bytes([10, 0, 0, 1])\n\ndef make_answer(query, n_ans):\n    qid = struct.unpack(\"!H\", query[:2])[0]\n    flags = 0x8180                      # QR=1 RA=1 rcode=0\n    msg = struct.pack(\"!HHHHHH\", qid, flags, 1, n_ans, 0, 0) + query[12:] + RR * n_ans\n    if len(msg) > 512:                  # 不带 EDNS0 时 UDP 应答的硬上限\n        flags |= 0x0200                 # TC=1：告诉对方「截断了，请用 TCP 重来」\n        msg = struct.pack(\"!HHHHHH\", qid, flags, 1, 0, 0, 0) + query[12:]\n    return msg\n\nsrv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\nsrv.bind((\"127.0.0.1\", 0))\nport = srv.getsockname()[1]\ncli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\ncli.bind((\"127.0.0.1\", 0))\ncli.settimeout(2.0)\nQID = 0x1234\n\nfor n_ans in (1, 30, 31):\n    q = build_query(QID, \"example.com\")\n    t0 = time.perf_counter()\n    cli.sendto(q, (\"127.0.0.1\", port))\n    data, peer = srv.recvfrom(4096)\n    srv.sendto(make_answer(data, n_ans), peer)\n    resp, _ = cli.recvfrom(4096)\n    t1 = time.perf_counter()\n    rid, flags, qd, an, ns, ar = struct.unpack(\"!HHHHHH\", resp[:12])\n    print(\"ans\", n_ans, \"req\", len(q), \"resp\", len(resp), \"TC\", bool(flags & 0x0200),\n          \"ancount\", an, \"rtt_us\", round((t1 - t0) * 1e6))\n\n# ID 不匹配：端口一样、格式也对，但 ID 不对，桩解析器必须丢掉继续等\nq = build_query(QID, \"example.com\")\ncli.sendto(q, (\"127.0.0.1\", port))\ndata, peer = srv.recvfrom(4096)\ngood = make_answer(data, 1)\nbait = struct.pack(\"!H\", 0xBEEF) + good[2:]\nsrv.sendto(bait, peer)\nsrv.sendto(good, peer)\nrejected = 0\nwhile True:\n    resp, _ = cli.recvfrom(4096)\n    if struct.unpack(\"!H\", resp[:2])[0] != QID:\n        rejected += 1\n        continue\n    print(\"bait rejected\", rejected, \"accepted answers\", struct.unpack(\"!H\", resp[6:8])[0])\n    break\n\nprint(\"one A rr bytes\", len(RR), \"room for answers\", 512 - len(build_query(QID, \"example.com\")))\nsrv.close()\ncli.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "`dig` 里看到 `flags: tc` 就加 `+tcp` 重查，别对着 0 条记录下结论。",
+        "自建 DNS 服务端时按真实 MTU 估算，别只盯着 512：EDNS0 的 4096 字节应答照样会被 IP 分片。",
+        "想做 ID 串话实验，伪造一条 ID 不同的应答即可，不需要真的投毒。"
+      ],
+      "pitfalls": [
+        "服务端不置 TC、直接把应答截到 512 字节：客户端拿到半条记录，解析出的地址是垃圾。",
+        "客户端发一次 UDP 就放弃：TC 本应触发 TCP 重查，漏掉这一步等于随机丢结果。",
+        "把 EDNS0 当成「上限不存在」：报文超过 MTU 后丢一片就整包作废，表现为「偶发解析超时」。"
+      ]
+    },
+    {
+      "title": "一次解析走几跳，TTL 抵消掉多少次查询",
+      "body": "冷启动一次解析 4 个 RTT：stub → 递归解析器（1），解析器 → 根（1），根 → TLD（1），TLD → 权威（1）。答案回来时，整条链的 TTL 也一起被缓存。\n\nTTL 是 DNS 撑住全球 QPS 的唯一机制。实测用本机假权威服务器计数：600 次请求（1 qps）下，TTL=0 时上游收到 600 次查询，TTL=60 时 10 次，TTL=300 时 2 次。负答案同理：NXDOMAIN 配 SOA minimum=60，600 次请求只打 10 次上游——没有负缓存，每个拼错的子域名都会重复打到权威服务器。\n\n代价反过来落在发布上：TTL 由权威方决定，改完记录后最长要等一整个 TTL（实测 TTL=3600 时 600 次请求只产生 1 次上游查询）。",
+      "code": "import socket, struct, time\n\ndef encode_name(name):\n    out = b\"\"\n    for label in name.split(\".\"):\n        out += bytes([len(label)]) + label.encode(\"ascii\")\n    return out + b\"\\x00\"\n\ndef parse_name(msg, off):\n    labels = []\n    while True:\n        n = msg[off]\n        if n == 0:\n            return \".\".join(labels), off + 1\n        labels.append(msg[off + 1:off + 1 + n].decode(\"ascii\"))\n        off += 1 + n\n\ndef build_query(qid, name):\n    return (struct.pack(\"!HHHHHH\", qid, 0x0100, 1, 0, 0, 0)\n            + encode_name(name) + struct.pack(\"!HH\", 1, 1))\n\ndef answer(query, rcode, ttl, soa_min=None):\n    qid = struct.unpack(\"!H\", query[:2])[0]\n    flags = 0x8180 | rcode\n    body = query[12:]\n    if rcode == 0:\n        rr = b\"\\xc0\\x0c\" + struct.pack(\"!HHIH\", 1, 1, ttl, 4) + bytes([10, 0, 0, 7])\n        return struct.pack(\"!HHHHHH\", qid, flags, 1, 1, 0, 0) + body + rr\n    # NXDOMAIN：带 SOA 记录，它的 minimum 字段就是负缓存时长\n    soa = (b\"\\xc0\\x0c\" + struct.pack(\"!HHIH\", 6, 1, ttl, 22)\n           + encode_name(\"ns.corp.test\") + encode_name(\"admin.corp.test\")\n           + struct.pack(\"!IIIII\", 1, 3600, 600, 86400, soa_min))\n    return struct.pack(\"!HHHHHH\", qid, flags, 1, 0, 1, 0) + body + soa\n\nsrv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\nsrv.bind((\"127.0.0.1\", 0))\nsrv.settimeout(5.0)\nport = srv.getsockname()[1]\ncli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\ncli.bind((\"127.0.0.1\", 0))\ncli.settimeout(2.0)\n\nTTL = 60\nNEG_TTL = 60\nupstream = 0\n\ndef ask(name, qid=1):\n    \"\"\"一次真正的上游查询：这里由本机的假权威服务器代答。\"\"\"\n    global upstream\n    q = build_query(qid, name)\n    cli.sendto(q, (\"127.0.0.1\", port))\n    data, peer = srv.recvfrom(4096)\n    upstream += 1\n    got, _off = parse_name(data, 12)\n    if got == \"api.corp.test\":\n        srv.sendto(answer(data, 0, TTL), peer)\n    else:\n        srv.sendto(answer(data, 3, 60, soa_min=NEG_TTL), peer)\n    return cli.recvfrom(4096)[0]\n\nfor ttl in (0, 60, 300):\n    TTL = ttl\n    cache = {}\n    upstream = 0\n    for i in range(600):                      # 1 qps，虚拟时钟，共 600 秒\n        expire = cache.get(\"api.corp.test\")\n        if expire is None or i >= expire:\n            ask(\"api.corp.test\")\n            cache[\"api.corp.test\"] = i + ttl  # 到期时刻\n    print(\"ttl\", ttl, \"-> upstream queries\", upstream)\n\nNEG_TTL = 60\nneg = {}\nupstream = 0\nfor i in range(600):\n    expire = neg.get(\"nope.corp.test\")\n    if expire is None or i >= expire:\n        ask(\"nope.corp.test\")\n        neg[\"nope.corp.test\"] = i + NEG_TTL     # SOA minimum 决定负缓存时长\nprint(\"nxdomain neg-ttl\", NEG_TTL, \"-> upstream queries\", upstream)\n\nt0 = time.perf_counter()\nfor _ in range(200):\n    socket.getaddrinfo(\"localhost\", 80, socket.AF_INET)\nt1 = time.perf_counter()\nprint(\"getaddrinfo localhost us/call\", round((t1 - t0) / 200 * 1e6))\n\nfor hops, label in ((4, \"cold: stub->resolver->root->tld->auth\"),\n                    (1, \"warm: stub->resolver only\"),\n                    (0, \"os cache hit\")):\n    print(label, \"rtt\", hops, \"ms@60rtt\", hops * 60)\n\nsrv.close()\ncli.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "把 TTL 当发布流程的一部分：要快速切换，先降 TTL 等一个周期，改完再升回去。",
+        "负缓存时长看 SOA 的 minimum，不看记录本身的 TTL。",
+        "「某地解析异常」先看递归解析器的缓存，再看权威，最后才怀疑记录写错。"
+      ],
+      "pitfalls": [
+        "缓存 key 只用域名不区分类型：A 和 AAAA 互相覆盖，IPv6 用户拿到 IPv4 结果。",
+        "为了「实时」把 TTL 设成 0：每个请求都打权威，权威一挂全网解析失败。",
+        "在 HTTP 服务里每次请求都 `getaddrinfo` 一遍：那几百微秒会随 QPS 线性叠加。"
+      ]
+    },
+    {
+      "title": "把 RTT 和窗口换成毫秒与 MB/s",
+      "body": "把 RTT 折成毫秒：冷启动首字节 = DNS 4 RTT + TCP 1 RTT + TLS 1.3 1 RTT = 6 RTT。RTT=60 ms 时 360 ms，RTT=150 ms 时 900 ms——用户就盯着白屏这么久。DNS 命中缓存后 3 RTT（180 / 450 ms）；TLS 1.2 则让冷启动变 7 个 RTT（420 / 1050 ms）。\n\nRTT 也是吞吐的分母：吞吐 = 窗口 ÷ RTT。64 KiB 窗口在 60 ms RTT 上只有 1.09 MB/s，1 MiB 窗口 17.48 MB/s；要让 100 Mbit/s 跑满，60 ms RTT 需要 750000 字节的 BDP。「带宽够但下载慢」多数是窗口小，不是链路差。\n\n回环上这 6 个 RTT 实测不到 1.1 ms，本机 demo 测不出代价，所以「本地很快、线上很慢」多半来自这条时间轴：解析没命中缓存，后面每一次握手都替它付一遍钱。",
+      "code": "import socket, time\n\ndef loopback_connect_us(n=200):\n    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    srv.bind((\"127.0.0.1\", 0))\n    srv.listen(128)\n    port = srv.getsockname()[1]\n    t0 = time.perf_counter()\n    for _ in range(n):\n        c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n        c.connect((\"127.0.0.1\", port))      # 一个 RTT 的握手\n        srv.accept()\n        c.close()\n    t1 = time.perf_counter()\n    srv.close()\n    return (t1 - t0) / n * 1e6\n\nprint(\"loopback connect us\", round(loopback_connect_us()))\n\nCOLD = {\"dns_cold\": 4, \"dns_warm\": 1, \"tcp\": 1, \"tls13\": 1, \"tls12\": 2}\nfor rtt in (10, 30, 60, 150):\n    cold = (COLD[\"dns_cold\"] + COLD[\"tcp\"] + COLD[\"tls13\"]) * rtt\n    warm = (COLD[\"dns_warm\"] + COLD[\"tcp\"] + COLD[\"tls13\"]) * rtt\n    cached = (COLD[\"tcp\"] + COLD[\"tls13\"]) * rtt\n    old = (COLD[\"dns_cold\"] + COLD[\"tcp\"] + COLD[\"tls12\"]) * rtt\n    print(\"rtt\", rtt, \"ms -> first byte cold\", cold, \"warm\", warm,\n          \"os-cache\", cached, \"tls1.2 cold\", old)\n\nfor win_kib in (16, 64, 256, 1024):\n    w = win_kib * 1024\n    for rtt_ms in (30, 60, 150):\n        mbs = w / (rtt_ms / 1000) / 1e6\n        print(\"win\", win_kib, \"KiB rtt\", rtt_ms, \"ms ->\", round(mbs, 2), \"MB/s\")\n\n# 要让 100 Mbit/s 跑满，窗口至少多大\nfor rtt_ms in (30, 60, 150):\n    need = 100e6 / 8 * (rtt_ms / 1000)\n    print(\"100 Mbit/s at rtt\", rtt_ms, \"ms needs window\", int(need), \"bytes\",\n          \"=\", int(need // 1024), \"KiB\")\n\n# HTTP/1.1 每域名 6 条连接：100 个请求串成几轮\nfor per_req_ms in (100, 200):\n    rounds = -(-100 // 6)\n    print(\"100 reqs / 6 conns, each\", per_req_ms, \"ms ->\", rounds, \"rounds =\",\n          rounds * per_req_ms, \"ms\")\n",
+      "codeLang": "python",
+      "tips": [
+        "先数 RTT 个数再乘 RTT：少算一个 TLS 往返就会低估 100~200 ms。",
+        "跨地域部署前先算 BDP：窗口小于 BDP 时加带宽没有用。",
+        "`dns-prefetch` 和 `preconnect` 省掉的正是最前面那 1~4 个 RTT。"
+      ],
+      "pitfalls": [
+        "在回环上压测后得出「握手不要钱」，上线被 6 个 RTT 打成白屏。",
+        "只调大发送端缓冲区，不看接收窗口：窗口是接收方通告的，单方面调大无效。",
+        "把 DNS 慢归因成「带宽不足」：它耗的是 RTT，不是 Mbps。"
+      ]
+    },
+    {
+      "title": "缓存型故障：改完记录为什么不生效",
+      "body": "改完 A 记录不生效，很少是「DNS 没刷新」，通常是三件事。\n\n**TTL 剩余**：解析器只认 TTL，不认你的发布动作。TTL=3600 的域名改完，最长 1 小时内一部分用户打到新 IP、一部分打到旧 IP。\n\n**负缓存**：名字曾经不存在时，NXDOMAIN 按 SOA 的 minimum 缓存（实测 minimum=60 时 600 次请求只打 10 次上游）。新上线的子域名先被缓存住的是「不存在」，时长由 SOA minimum 决定，不是你新加那条 A 的 TTL。\n\n**search 域展开**：容器里 `/etc/resolv.conf` 常带 `options ndots:5` 和两三个 search 域。服务名 `db` 没有点、小于 ndots，于是先试 `db.corp.local`、`db.svc.cluster.local`，最后才试裸 `db`——实测 3 个候选 × 5 秒超时，最坏 15 秒才失败。\n\nhosts 永远排在 DNS 前：实测 `getaddrinfo(\"localhost\")` 直接回 127.0.0.1。",
+      "code": "import socket, time\n\nCFG = \"\"\"nameserver 10.0.0.2\nsearch corp.local svc.cluster.local\noptions ndots:5\"\"\"\n\ndef parse_resolv(text):\n    search, ndots = [], 5\n    for line in text.splitlines():\n        parts = line.split()\n        if not parts:\n            continue\n        if parts[0] == \"search\":\n            search = parts[1:]\n        elif parts[0] == \"options\":\n            for opt in parts[1:]:\n                if opt.startswith(\"ndots:\"):\n                    ndots = int(opt.split(\":\")[1])\n    return search, ndots\n\ndef candidates(name, search, ndots):\n    if name.count(\".\") >= ndots:\n        return [name] + [name + \".\" + s for s in search]\n    return [name + \".\" + s for s in search] + [name]\n\nsearch, ndots = parse_resolv(CFG)\nprint(\"search\", search, \"ndots\", ndots)\nfor name in (\"db\", \"db.corp.local\"):\n    c = candidates(name, search, ndots)\n    print(name, \"dots\", name.count(\".\"), \"queries\", len(c), \"first\", c[0], \"last\", c[-1])\n\nn = len(candidates(\"db\", search, ndots))\nprint(\"db -> expanded queries\", n, \"x 5 s timeout =\", n * 5, \"s worst case\")\n\nt0 = time.perf_counter()\ninfo = socket.getaddrinfo(\"localhost\", 80, socket.AF_INET, socket.SOCK_STREAM)\nprint(\"localhost ->\", sorted({i[4][0] for i in info}),\n      \"in\", round((time.perf_counter() - t0) * 1000, 2), \"ms\")\n\nt0 = time.perf_counter()\ntry:\n    socket.getaddrinfo(\"moyun-no-such-host-9x7\", 80, socket.AF_INET, socket.SOCK_STREAM)\nexcept socket.gaierror as e:\n    print(\"bad name failed in\", round((time.perf_counter() - t0) * 1000, 1), \"ms, errno\", e.errno)\n",
+      "codeLang": "python",
+      "tips": [
+        "上线新子域名前先确认 SOA minimum，别让它是一条 3600 的负缓存。",
+        "容器里把 `ndots` 调小，或者直接用带结尾点的 FQDN，可以跳过 search 展开。",
+        "`getent hosts` 与 `dig` 结果不一致时，先查 hosts 文件和 search 域。"
+      ],
+      "pitfalls": [
+        "用短名连数据库，ndots:5 让每次连接先打几次不存在的域名，慢在「没有报错」的路径上。",
+        "改完记录发现部分用户仍是旧 IP，就去重启自己的服务——问题在别人的缓存里。",
+        "以为删掉记录访问会立刻失败：负缓存生效后要等 SOA minimum 才「真的不存在」。"
+      ]
+    },
+    {
+      "title": "建连之后的三处消耗：TIME_WAIT、队头阻塞、名字不匹配",
+      "body": "三个坑都在建连之后。\n\n**TIME_WAIT 堆积**：主动 close 的一方要等 2×MSL 才释放四元组。实测 200 次「客户端先关」后，本机 TIME_WAIT 恰好 200 条。Windows 动态端口只有 49152–65535 共 16384 个，服务端频繁主动断连时会被本地耗尽，新连接报 WSAEADDRINUSE。\n\n**队头阻塞**：一条连接上 5 个请求、服务端每个 sleep 100 ms，实测 0.507 秒；换 5 条连接并行 0.104 秒。字节流有序，前一个慢响应挡住后面全部——HTTP/1.1 才要开 6 条连接。\n\n**证书校验失败**：默认上下文 41 个信任根、`check_hostname=True`。SAN 大小写不敏感，但 `*.corp.test` 只能顶一层：`api.corp.test` 通过，`a.b.corp.test` 和 `corp.test` 都不通过。DNS 把名字解到 CDN 后，源站证书的 SAN 必须列上你请求的名字，否则报 CERTIFICATE_VERIFY_FAILED 而不是超时。",
+      "code": "import socket, ssl, threading, time\nimport psutil\n\n# 1) 谁先 close，谁进 TIME_WAIT\nN = 200\nsrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen(256)\nport = srv.getsockname()[1]\nfor _ in range(N):\n    c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    c.connect((\"127.0.0.1\", port))\n    s, _peer = srv.accept()\n    c.close()          # 客户端先关 -> 客户端侧进 TIME_WAIT\n    s.close()\ntime.sleep(0.2)\nsnap = psutil.net_connections(\"tcp\")\ntw = [x for x in snap if x.status == \"TIME_WAIT\" and x.raddr and x.raddr.port == port]\nprint(\"active closes\", N, \"TIME_WAIT on our port\", len(tw))\nprint(\"dynamic ports 49152-65535 =\", 65535 - 49152 + 1)\nsrv.close()\n\n# 2) 一条连接上的 5 个请求必须排队，5 条连接不必\nDELAY = 0.1\n\ndef serve(conn, n):\n    for _ in range(n):\n        conn.recv(16)\n        time.sleep(DELAY)\n        conn.sendall(b\"R\")\n    conn.close()\n\nsrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen(16)\np2 = srv.getsockname()[1]\n\nt0 = time.perf_counter()\nc = socket.create_connection((\"127.0.0.1\", p2))\na, _peer = srv.accept()\nth = threading.Thread(target=serve, args=(a, 5))\nth.start()\nfor _ in range(5):\n    c.sendall(b\"q\")\n    c.recv(16)\nth.join()\nc.close()\nt1 = time.perf_counter()\nprint(\"one connection, 5 requests\", round(t1 - t0, 3), \"s\")\n\nt2 = time.perf_counter()\npairs = []\nfor _ in range(5):\n    cc = socket.create_connection((\"127.0.0.1\", p2))\n    aa, _peer = srv.accept()\n    tt = threading.Thread(target=serve, args=(aa, 1))\n    tt.start()\n    pairs.append((tt, cc))\nfor tt, cc in pairs:\n    cc.sendall(b\"q\")\nfor tt, cc in pairs:\n    cc.recv(16)\n    tt.join()\n    cc.close()\nt3 = time.perf_counter()\nprint(\"five connections, 5 requests\", round(t3 - t2, 3), \"s\")\nsrv.close()\n\n# 3) 证书校验：名字对不上就是硬失败，不是「网速慢」\nctx = ssl.create_default_context()\nprint(\"trusted roots\", len(ctx.get_ca_certs()), \"verify\", ctx.verify_mode.name,\n      \"check_hostname\", ctx.check_hostname)\n\ndef name_ok(san, host):\n    host = host.lower().rstrip(\".\")\n    for entry in san:\n        e = entry.lower()\n        if e == host:\n            return True\n        if e.startswith(\"*.\") and host.count(\".\") == e.count(\".\") and host.endswith(e[1:]):\n            return True\n    return False\n\nfor host in (\"api.corp.test\", \"API.CORP.TEST\", \"api2.corp.test\"):\n    print(\"san api.corp.test vs\", host, \"->\", \"OK\" if name_ok([\"api.corp.test\"], host) else \"MISMATCH\")\nfor host in (\"api.corp.test\", \"a.b.corp.test\", \"corp.test\"):\n    print(\"san *.corp.test vs\", host, \"->\", \"OK\" if name_ok([\"*.corp.test\"], host) else \"MISMATCH\")\n",
+      "codeLang": "python",
+      "tips": [
+        "把断连权留给客户端：服务端不主动 close 空闲长连接，TIME_WAIT 就不会堆在自己身上。",
+        "压测脚本复用连接，别每次请求都新建 TCP，否则测的是端口表不是服务。",
+        "证书 SAN 一次写全所有对外域名，比事后换证书便宜得多。"
+      ],
+      "pitfalls": [
+        "把 `check_hostname=False` 当临时修法合进主干，等于永久关掉中间人防护。",
+        "给 CDN 配了 CNAME 就以为证书自动匹配：浏览器校验的是你请求的名字，不是 CNAME 目标。",
+        "TIME_WAIT 多了就去缩短系统超时，结果旧连接的迟到报文串进新连接，问题更难查。"
+      ]
+    }
+  ]
+}

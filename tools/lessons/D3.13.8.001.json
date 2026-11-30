@@ -1,0 +1,86 @@
+{
+  "kp_id": "D3.13.8.001",
+  "sections": [
+    {
+      "title": "池子大小从排队时间倒推，不从核数正推",
+      "body": "「线程池开多大」没有常数答案，只能从三个输入倒推：到达率 λ、单个任务占住线程的平均时长 W、你能忍受的排队时间。稳态利用率 ρ = λ·W / N，N 就是线程数。ρ 逼近 1 时排队不是线性变长而是爆炸：M/M/1 的队列长度 Lq = ρ²/(1-ρ)，等待 Wq = Lq/λ。\n\n本机实测（16 核，λ=200 次/秒，服务时长按均值 10ms 的指数分布，共 300 个任务）：N=2 时 ρ=1.00，平均等待 40.7ms、p95 106.3ms、峰值积压 27 个；N=3 时 ρ=0.67，p95 掉到 7.1ms（公式给 6.67ms）；N=4 时 ρ=0.50，p95 只有 0.9ms；N 加到 6 和 8，p95 都停在 0.8ms，再加线程只多占一份栈和调度开销。\n\n所以定容的姿势是：先算 ρ，取能做到 ρ ≤ 0.6~0.7 的最小 N，再用实测 p95 校验。这台机器 200/s 的负载 3 个线程就够，「核数×2=32」既不会更快，还掩盖真正的问题——五个配置的墙钟全锁在 1.5~1.6s，那是由到达率决定的，线程再多也超不过 λ。",
+      "code": "import os\nimport random\nimport threading\nimport time\nfrom concurrent.futures import ThreadPoolExecutor\n\nLAMBDA = 200.0   # 到达率：每秒进来 200 个任务\nMEAN = 0.010     # 单个任务占住线程的平均时长：10ms\nTASKS = 300\nrandom.seed(7)\n\n\ndef pct(vals, q):\n    s = sorted(vals)\n    return s[max(0, min(len(s) - 1, int(round(q * (len(s) - 1)))))]\n\n\nprint(\"cpu_count:\", os.cpu_count(), \"lambda/s:\", LAMBDA, \"mean_service_ms:\", MEAN * 1000)\nprint(f\"{'workers':>8}{'rho':>7}{'mean_wait':>11}{'p95_wait':>10}{'max_queue':>10}{'M/M/1_Wq':>10}\")\nfor workers in (2, 3, 4, 6, 8):\n    waits = []\n    lk = threading.Lock()\n\n    def task(arrive):\n        start = time.perf_counter()\n        time.sleep(random.expovariate(1 / MEAN))\n        with lk:\n            waits.append((start - arrive) * 1000)\n\n    maxq = 0\n    t0 = time.perf_counter()\n    with ThreadPoolExecutor(max_workers=workers) as ex:\n        for i in range(TASKS):\n            arrive = t0 + i / LAMBDA\n            now = time.perf_counter()\n            if arrive > now:\n                time.sleep(arrive - now)\n            ex.submit(task, arrive)\n            with lk:\n                maxq = max(maxq, i + 1 - len(waits))\n    wall = time.perf_counter() - t0\n    rho = LAMBDA * MEAN / workers\n    wq = rho * rho / (1 - rho) / LAMBDA * 1000 if rho < 1 else float(\"nan\")\n    # 实测（本机 16 核一次运行）：rho=1.00 -> mean 40.7 / p95 106.3 / 积压 27；\n    # rho=0.67 -> p95 7.1（M/M/1 给 6.67）；rho=0.50 -> p95 0.9（公式 2.50）；\n    # rho<=0.33 之后 p95 停在 0.8，再往上加线程没有收益\n    print(f\"{workers:>8}{rho:>7.2f}{sum(waits) / len(waits):>11.1f}{pct(waits, 0.95):>10.1f}\"\n          f\"{maxq:>10}{wq:>10.2f}   wall={wall:.2f}s\")\n",
+      "codeLang": "python",
+      "tips": [
+        "把 λ、W、可接受 p95 三个数写成注释贴在配置旁边，别人改 QPS 时才知道该重算什么。",
+        "用 p95 而不是平均值定容：ρ=0.50 的配置均值只有 0.5ms，p95 已经是 0.9ms，尾部才是投诉来源。",
+        "N 的硬上限由下游决定（数据库连接池、第三方 QPS 配额），越过这条线，线程池只是把压力转嫁给下游。"
+      ],
+      "pitfalls": [
+        "按「CPU 核数×2」拍板：同一个负载，N=2（ρ=1.00）的 p95 排队是 106.3ms，N=4（ρ=0.50）只有 0.9ms，差一百多倍，而这个差别跟核数毫无关系。",
+        "只看平均等待：ρ=0.67 时平均 1.5ms 看着健康，p95 已经是 7.1ms，尾部 5% 的请求在队列里泡了 4 倍于均值的时间。",
+        "把队列当缓冲：ρ>1 时任何有限线程数都追不上到达率，无界队列只是把「拒绝」推迟成「超时」。"
+      ]
+    },
+    {
+      "title": "CPU 型任务加线程只会更慢：Amdahl 与 GIL 的分岔",
+      "body": "Amdahl 公式给出加线程的理论上限：S = 1 / ((1-p) + p/N)，p 是可并行部分占的时间比例。p=0.95 时 N=8 只有 5.93x、N=16 只有 9.14x，天花板 20x；p 掉到 0.5，N=8 连 1.8x 都到不了。它解释了为什么「线程数 = 核数」在 CPU 型任务上是**上限**而不是起点。\n\n本机实测（16 核，8 个纯计算块，每块 150 万次循环）：线程池 1/2/4/8/16 个线程的墙钟是 491 / 483 / 474 / 484 / 600 ms，加速比 0.79~1.00，反解出的 p≈0——CPython 的 GIL 让纯计算没有并行度，16 线程甚至比单线程基准 476 ms 更慢。换进程池：1/2/4 进程是 659 / 413 / 315 ms，4 进程 2.14x、反解 p=0.71；加到 8 进程反而退到 338 ms，进程启动与分块开销把收益吃掉了。\n\n还有一类「加线程变慢」叫伪共享：两个线程写同一缓存行（x86 是 64 字节）里的相邻字段，每次写都要让对方的缓存行失效。本机用共享内存计数器对比相邻 / 64 字节对齐 / 128 字节三种布局，三轮最短值 683 / 667 / 541 ms，方向都不一致——在 CPython 线程这一层量不出稳定的伪共享惩罚，要观察它得去 JVM/C 上用带填充的结构体对比。\n\n所以池子大小先问任务类型：阻塞型（等 IO、等锁）N 可以远大于核数；CPU 型 N ≈ 核数，且先确认运行时有没有全局锁。",
+      "code": "import os\nimport time\nfrom concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor\n\nCHUNKS = 8\nPER = 1500000\n\n\ndef cpu_work(n):\n    s = 0\n    for i in range(n):\n        s += i * i\n    return s\n\n\ndef run(pool_cls, workers):\n    t0 = time.perf_counter()\n    with pool_cls(max_workers=workers) as ex:\n        list(ex.map(cpu_work, [PER] * CHUNKS))\n    return time.perf_counter() - t0\n\n\ndef main():\n    print(\"cpu_count:\", os.cpu_count(), \"chunks:\", CHUNKS, \"loop per chunk:\", PER)\n    base_t = run(ThreadPoolExecutor, 1)\n    # 实测（本机一次运行）：1/2/4/8/16 线程 = 491/483/474/484/600 ms，\n    # 16 线程比单线程基准（476 ms）还慢，speedup 只有 0.79x\n    for w in (1, 2, 4, 8, 16):\n        dt = run(ThreadPoolExecutor, w)\n        s = base_t / dt\n        p = (1 - 1 / s) / (1 - 1 / w) if w > 1 else 0.0\n        print(f\"threads {w:>3} {dt * 1000:7.0f} ms  speedup {s:5.2f}x  implied p={p:6.2f}\")\n    base_p = run(ProcessPoolExecutor, 1)\n    # 实测：1/2/4/8 进程 = 659/413/315/338 ms，4 进程 2.14x，8 进程反而退回去\n    for w in (1, 2, 4, 8):\n        dt = run(ProcessPoolExecutor, w)\n        s = base_p / dt\n        p = (1 - 1 / s) / (1 - 1 / w) if w > 1 else 0.0\n        print(f\"process {w:>3} {dt * 1000:7.0f} ms  speedup {s:5.2f}x  implied p={p:6.2f}\")\n    for n in (1, 2, 4, 8, 16, 64):\n        print(f\"amdahl p=0.95 N={n:<3} S={1 / (0.05 + 0.95 / n):5.2f}x  ceiling=20.00x\")\n\n\nif __name__ == \"__main__\":\n    main()\n",
+      "codeLang": "python",
+      "tips": [
+        "先测一段真实任务的阻塞占比 p：p≈0 就该换进程/换机型横向扩，p≥0.9 加线程才划算，别按语言习惯猜。",
+        "阻塞型任务的经验式是 N ≈ 核数 × (1 + 平均阻塞时长/平均计算时长)，但它只是起点，必须用实测 p95 收口。",
+        "进程池不是免费的：本机 8 进程（338 ms）比 4 进程（315 ms）慢，进程数超过任务块粒度后只剩启动开销。"
+      ],
+      "pitfalls": [
+        "以为「CPU 密集型开 2 倍核数的线程能压满 CPU」：实测 16 线程 600 ms 比单线程 476 ms 还慢，一点没省。",
+        "把 GIL 当成 Python 独有的问题：任何有全局锁/单点串行的运行时都会把 p 压到接近 0，看 p，不看语言。",
+        "进程池线程数照抄线程池：进程启动是几十到上百毫秒级的开销，短任务上直接吃掉并行收益，8 进程就是反例。"
+      ]
+    },
+    {
+      "title": "池子里的共享计数器：丢更新的分布比平均值更重要",
+      "body": "线程池里最常见的共享状态是一个统计计数器。最自然的写法 ctr.n += 1 在 CPython 3.12 上跑 5 轮全是 0 丢失——那几个字节码恰好落在 GIL 检查点之间，于是测试全绿，谁都以为它安全。但只要读和写之间夹一次函数调用，窗口就张开了：8 个线程各做 20000 次（合计 160000 次），把切换间隔调到 1µs 后丢了 113697~119727 次，丢更新率 71%~75%。\n\n更贴近业务的是「读出来 → 算一下 → 写回去」（读计数器后再查一次缓存就是这么写的）。默认 5ms 间隔下 5 轮丢 0? 不，是 716~40000：最少一轮几乎没丢，最多一轮丢了 25%；调到 1µs，稳定丢 129262~132990（81%~83%）。竞态最难缠的地方就在这里——它给过你「通过」的假象，丢多少取决于调度，不取决于代码。\n\n修法只有两类：不共享，或整体互斥。全局锁 5 轮 0 丢失，代价 27.1ms vs 线程本地的 6.9ms（1µs 间隔下 484.5ms vs 59.6ms，8.1 倍）；线程本地累加最后汇总既正确又快，前提是汇总点唯一。volatile 在这里帮不上忙：它只承诺可见性与顺序，n++ 仍是 load/add/store 三条指令，中间照样能被插进来。",
+      "code": "import sys\nimport threading\nimport time\nfrom concurrent.futures import ThreadPoolExecutor\n\nWORKERS, PER, ROUNDS = 8, 20000, 5\nTOTAL = WORKERS * PER\n\n\nclass Ctr:\n    __slots__ = (\"n\",)\n\n    def __init__(self):\n        self.n = 0\n\n\nctr = Ctr()\nlk = threading.Lock()\nlocals_ = []\n\n\ndef step():\n    return 1\n\n\ndef bump_plain():\n    for _ in range(PER):\n        ctr.n += 1\n\n\ndef bump_call():\n    for _ in range(PER):\n        ctr.n += step()\n\n\ndef bump_read_compute_write():\n    for _ in range(PER):\n        v = ctr.n\n        acc = 0\n        for k in range(20):\n            acc += k\n        ctr.n = v + 1\n\n\ndef bump_locked():\n    for _ in range(PER):\n        with lk:\n            ctr.n += step()\n\n\ndef bump_local():\n    s = 0\n    for _ in range(PER):\n        s += step()\n    locals_.append(s)\n\n\ndef one_round(fn):\n    ctr.n = 0\n    locals_.clear()\n    t0 = time.perf_counter()\n    with ThreadPoolExecutor(max_workers=WORKERS) as ex:\n        list(ex.map(lambda _i: fn(), range(WORKERS)))\n    dt = time.perf_counter() - t0\n    got = ctr.n if fn is not bump_local else sum(locals_)\n    return TOTAL - got, dt\n\n\nprint(\"workers:\", WORKERS, \"per-worker:\", PER, \"expected:\", TOTAL, \"rounds:\", ROUNDS)\nfor interval in (0.005, 1e-6):\n    sys.setswitchinterval(interval)\n    print(f\"--- switch_interval={interval * 1000:.3f} ms\")\n    # 实测（本机一次运行）：5ms 下 n += 1 与 n += step() 都是 0 丢失，\n    # read/compute/write 丢 716~40000；1us 下 n += step() 丢 113697~119727，\n    # read/compute/write 丢 129262~132990；锁与线程本地在任何间隔下都是 0 丢失，\n    # 锁的代价是 27.1ms vs 6.9ms（5ms）和 484.5ms vs 59.6ms（1us）\n    for fn, label in ((bump_plain, \"n += 1\"), (bump_call, \"n += step()\"),\n                      (bump_read_compute_write, \"read/compute/write\"),\n                      (bump_locked, \"lock + step()\"), (bump_local, \"thread-local\")):\n        losses, times = [], []\n        for _ in range(ROUNDS):\n            lost, dt = one_round(fn)\n            losses.append(lost)\n            times.append(dt)\n        print(f\"{label:<20} loss min/mean/max = {min(losses):>6}/{sum(losses) / len(losses):>7.0f}/{max(losses):>6}\"\n              f\"  mean_ms={sum(times) / len(times) * 1000:7.1f}\")\n",
+      "codeLang": "python",
+      "tips": [
+        "统计类共享状态优先改成「每个 worker 自己累加、最后一个汇总」：实测比全局锁快 3.9~8.1 倍，且同样 0 丢失。",
+        "用 `itertools.count`、队列单写者或数据库的原子 UPDATE 代替手写 `+=`：原子性由实现方保证，而不是靠每次 review。",
+        "压测时把 `sys.setswitchinterval` 调小当放大器：放大不出来不代表没有竞态，但放大出来了就一定有问题。"
+      ],
+      "pitfalls": [
+        "「跑 5 轮都是 0 丢失」当成没问题的证据：同一段 read/compute/write 在默认间隔下 5 轮里丢 716~40000 次，换台调度更密集的机器就开始丢。",
+        "给计数器加 volatile 就以为修好了：`n++` 是三条指令，volatile 只作用在最后那条 store 上。",
+        "`with lock:` 只包住写、读还留在锁外：窗口关一半等于没关，实测这种写法照样丢更新。"
+      ]
+    },
+    {
+      "title": "无界队列把过载藏成延迟，有界队列把过载变成拒绝",
+      "body": "4 个工作线程、单任务固定 20ms、生产者一次性灌进 200 个任务：无界队列版本墙钟 1024ms，峰值积压 200 个，端到端延迟均值 519.4ms、p95 977.2ms。排在最后的那个请求在队列里等了将近 1 秒，而它真正需要的时间只有 20ms——线程池没有变慢，是队列把过载换成了延迟。\n\n同样负载换成「并发上限 + 队列上限 8」：墙钟 43ms，拒绝 192 个，峰值积压 8，被接收的请求 p95 端到端 41.0ms。多出来的 192 个没有被悄悄塞进队列，而是立刻拿到明确拒绝，上游可以据此降级、退避或返回 429。这就是背压：线程数 N 决定服务能力，队列容量决定「能忍多久的过载」，两者都不设等于把超时责任推给调用方。\n\n设容量要一起定三件事：队列多长算过载、拒绝时返回什么、拒绝率超过多少告警。少了后两条，拒绝会变成上游的重试风暴——192 次拒绝被立刻重试，等于几百次额外请求。",
+      "code": "import threading\nimport time\nfrom concurrent.futures import ThreadPoolExecutor\n\nWORKERS, CAP, TASKS, SVC = 4, 8, 200, 0.020\n\n\ndef pct(vals, q):\n    s = sorted(vals)\n    return s[max(0, min(len(s) - 1, int(round(q * (len(s) - 1)))))]\n\n\ndef run_bounded():\n    pool = ThreadPoolExecutor(max_workers=WORKERS)\n    sem = threading.Semaphore(CAP)\n    lat = []\n    rejected = 0\n    peak = 0\n\n    def job(ts):\n        time.sleep(SVC)\n        lat.append((time.perf_counter() - ts) * 1000)\n        sem.release()\n\n    t0 = time.perf_counter()\n    for _ in range(TASKS):\n        if sem.acquire(blocking=False):\n            peak = max(peak, CAP - sem._value)\n            pool.submit(job, time.perf_counter())\n        else:\n            rejected += 1\n    pool.shutdown(wait=True)\n    return (time.perf_counter() - t0) * 1000, rejected, peak, lat\n\n\ndef run_unbounded():\n    pool = ThreadPoolExecutor(max_workers=WORKERS)\n    lat = []\n    peak = 0\n\n    def job(ts):\n        time.sleep(SVC)\n        lat.append((time.perf_counter() - ts) * 1000)\n\n    t0 = time.perf_counter()\n    for i in range(TASKS):\n        peak = max(peak, i + 1 - len(lat))\n        pool.submit(job, time.perf_counter())\n    pool.shutdown(wait=True)\n    return (time.perf_counter() - t0) * 1000, 0, peak, lat\n\n\nprint(\"workers:\", WORKERS, \"tasks:\", TASKS, \"service_ms:\", SVC * 1000)\n# 实测（本机一次运行）：无界队列 wall 1024ms、积压 200、p95 端到端 977.2ms；\n# 有界（并发+队列上限 8）wall 43ms、拒绝 192、积压 8、p95 端到端 41.0ms\nfor label, fn in ((\"unbounded queue\", run_unbounded), (\"bounded cap=8\", run_bounded)):\n    wall, rej, peak, lat = fn()\n    print(f\"{label:<16} wall={wall:6.0f} ms  rejected={rej:>3}  peak_backlog={peak:>3}\"\n          f\"  mean_end2end={sum(lat) / len(lat):7.1f} ms  p95_end2end={pct(lat, 0.95):7.1f} ms\")\n",
+      "codeLang": "python",
+      "tips": [
+        "队列容量按「能容忍的排队时长」反推：4 个 worker、服务 20ms、容量 8，最坏排队约 40ms；想要 100ms 就放到 20。",
+        "拒绝必须可观测：拒绝计数、拒绝率、队列深度三个指标一起上，否则过载时你只知道慢，不知道慢在哪。",
+        "上游收到拒绝要退避，不能立刻重试，立刻重试会把 192 次拒绝放大成几百次额外请求。"
+      ],
+      "pitfalls": [
+        "用无界队列求「一个都不丢」：实测同样的 200 个任务，p95 端到端 977.2ms；有界版对已接收的请求只要 41.0ms，代价是 192 个显式拒绝。",
+        "线程数和队列容量一起调大：池子越大下游越容易被压垮，队列越长超时越晚被发现。",
+        "拒绝策略选了 CallerRunsPolicy 却没算过它会阻塞提交线程：调用方自己跑 20ms 的任务，背压直接传导到上游。"
+      ]
+    },
+    {
+      "title": "池子被自己饿死：嵌套提交与快慢混跑",
+      "body": "第一种饿死：任务在池子里提交子任务并同步等结果。4 个工作线程、4 个外层任务，每个都向同一个池提交子任务再 result(timeout=0.5)：4 个外层把线程全占住，子任务永远排不到线程，实测 4/4 全部超时、墙钟 0.51s，池子从此卡死。线程池不知道等待中的线程其实在等自己，它只看到 4 个线程都忙着。\n\n第二种饿死：快慢任务混在一个池里。4 个 1 秒的慢任务先占满池子，随后 8 个 1ms 的快任务端到端从 1.8ms 涨到 981.9ms（墙钟 5.3ms → 983.7ms）——快任务自己只花 1ms，剩下 98% 的时间都在排队。这就是「拿池子并发数当限流」的典型误伤：限流本意是保护下游，结果先打死的是最便宜的那批请求。\n\n两种故障的修法方向一致：把「等待」和「执行」分开。池内不要等待同池任务（用独立池、直接同步调用，或用组合式 API 代替阻塞 get）；快慢任务分池，给慢任务单独的信号量配额，别让它们共享同一队线程。",
+      "code": "import threading\nimport time\nfrom concurrent.futures import ThreadPoolExecutor, TimeoutError as FTimeout\n\nprint(\"=== A. nested submit: outer task waits for a slot it is holding ===\")\npool = ThreadPoolExecutor(max_workers=4)\ntimeouts = []\n\n\ndef outer(i):\n    try:\n        inner = pool.submit(time.sleep, 0.05)\n        return inner.result(timeout=0.5)\n    except FTimeout:\n        timeouts.append(i)\n        return None\n\n\nt0 = time.perf_counter()\nfuts = [pool.submit(outer, i) for i in range(4)]\nfor f in futs:\n    f.result()\n# 实测（本机一次运行）：4 个外层任务 4/4 全部超时，墙钟 0.51s\nprint(f\"workers=4 outer=4  timed_out={len(timeouts)}/4  wall={time.perf_counter() - t0:.2f} s\")\npool.shutdown(wait=False)\n\nprint()\nprint(\"=== B. one pool for fast and slow work ===\")\n\n\ndef measure(with_slow):\n    pool = ThreadPoolExecutor(max_workers=4)\n    lk = threading.Lock()\n    fast_lat = []\n    if with_slow:\n        for _ in range(4):\n            pool.submit(time.sleep, 1.0)\n        time.sleep(0.02)\n\n    def fast(ts):\n        time.sleep(0.001)\n        with lk:\n            fast_lat.append((time.perf_counter() - ts) * 1000)\n\n    t0 = time.perf_counter()\n    fs = [pool.submit(fast, time.perf_counter()) for _ in range(8)]\n    for f in fs:\n        f.result()\n    wall = (time.perf_counter() - t0) * 1000\n    pool.shutdown(wait=True)\n    fast_lat.sort()\n    return wall, sum(fast_lat) / len(fast_lat), fast_lat[-1]\n\n\n# 实测：无慢任务时 8 个快任务均值 1.8ms；4 个 1s 慢任务占满后均值 981.9ms\nfor label, flag in ((\"no slow tasks\", False), (\"4 slow 1.0s\", True)):\n    wall, mean_lat, worst = measure(flag)\n    print(f\"{label:<13} 8 fast tasks: wall={wall:7.1f} ms  mean_end2end={mean_lat:7.1f} ms  worst_end2end={worst:7.1f} ms\")\n",
+      "codeLang": "python",
+      "tips": [
+        "外层任务要并发时用独立的池或组合式 API（`thenCompose`、`asyncio.gather`），不要在池内 `future.get()`。",
+        "为每种任务类型单独配池，并给慢任务单独的信号量配额：隔离比调参有效。",
+        "监控队列深度和任务等待时间，而不只是线程数——线程全忙在正常负载下就是常态。",
+        "池内等待一律加超时，把死锁从「永久挂起」降级成「可观测的失败」。"
+      ],
+      "pitfalls": [
+        "在池内用 `future.get()` 或 `join()` 等子任务：4 线程池配 4 个外层任务实测 4/4 超时，池子永久不可用。",
+        "用并发数一把尺子限所有任务：1ms 的快任务因为和 1s 的慢任务共用 4 个线程，端到端从 1.8ms 变成 981.9ms。",
+        "靠给池子加线程来缓解「卡住」：嵌套等待的形态下加线程只是把死锁推迟到更高并发才发生。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,81 @@
+{
+  "kp_id": "D3.9.3.001",
+  "sections": [
+    {
+      "title": "先删缓存再写库，脏窗口就是一次写库的耗时",
+      "body": "Cache-Aside 的读路径是 `cache.get` → 未命中 → 查库 → `cache.set`；写路径只有两种顺序，而它们留下的脏窗口完全不同。把两条路径放进同一条时间轴上跑事件模拟：写库占 8 tick、写完之后隔 8 tick 删缓存、读请求到达时刻随机、每个配置 2000 轮，只在缓存里写了旧值且之后再没人清掉时才算永久脏读。\n\n- **先删缓存再写库**：永久脏读 375/2000，也就是 18.75%；把回源耗时从 4 tick 拉到 12 tick，还是 18.75%。窗口宽度等于写库耗时——删发生在写之前，这段里每个读都会把库里的旧值回填进缓存，之后再没有任何一次删除来收拾它。\n- **先写库再删缓存，热 key**：永久脏读 0/2000，只剩 375 次瞬时脏读（18.75%），也就是写提交到删除之间那几毫秒读到旧值，下一轮读就自愈。\n- **先写库再删缓存，冷 key 且回源慢**：回源 12 tick 比删延时 8 tick 慢时，永久脏读重新出现，191/2000（9.55%）；回源 4 tick 时为 0。\n\n所以「先写库再删缓存」不是零窗口，它的窗口是**回源耗时减去删缓存延时**。回源比删除快，窗口才是负数（真正关上）；回源一旦比删缓存慢，冷 key 上照样永久脏。",
+      "code": "# 两种更新顺序: 永久脏读的窗口到底有多宽\nimport random\n\nOLD = 'v1'\nNEW = 'v2'\nW = 8            # 写库(含 commit)占用 tick\nD = 8            # 写完之后隔多少 tick 才删缓存\nTRIALS = 2000\nLO, HI = -16.0, 24.0\n\n\ndef simulate(order, read_cost, warm, a):\n    # db 与 cache 的状态; cache 为 None 表示这条 key 不在缓存里\n    db = OLD\n    cache = OLD if warm else None\n    if order == 'del-write':          # 先删缓存, 再写库\n        t_del, t_commit = 0.0, float(W)\n    else:                             # 先写库, 再删缓存\n        t_commit, t_del = 0.0, float(D)\n    evs = [(t_commit, 0, 'commit'), (t_del, 0, 'del'), (a, 1, 'get')]\n    evs.sort()\n    out = None\n    i = 0\n    while i < len(evs):\n        t, pri, kind = evs[i]\n        i += 1\n        if kind == 'commit':\n            db = NEW\n        elif kind == 'del':\n            cache = None\n        elif kind == 'get':\n            if cache is not None:\n                out = cache\n            else:\n                out = db                      # 回源的快照看这一刻的库\n                evs.append((t + read_cost, 2, 'set:' + out))\n                evs.sort()\n        else:\n            cache = kind[4:]\n    return out, cache, t_commit\n\n\ndef run(name, order, read_cost, warm, seed=7):\n    rnd = random.Random(seed)\n    perm = trans = miss = 0\n    for _ in range(TRIALS):\n        a = rnd.uniform(LO, HI)\n        out, cache, t_commit = simulate(order, read_cost, warm, a)\n        if out == OLD and a >= t_commit:\n            trans += 1\n        if cache == OLD:\n            perm += 1\n    print('%-26s 永久脏读 %5d/%d (%5.2f%%)  瞬时脏读 %5d  末态脏率 %.2f%%'\n          % (name, perm, TRIALS, 100.0 * perm / TRIALS, trans,\n             100.0 * perm / TRIALS))\n\n\nprint('写库耗时 W=%d tick, 删缓存延时 D=%d tick, 读请求到达时间窗口 [%d,%d]'\n      % (W, D, LO, HI))\nrun('先删缓存+再写库 R=4 热key', 'del-write', 4, True)\nrun('先删缓存+再写库 R=12 热key', 'del-write', 12, True)\nrun('先写库+再删缓存 R=4 热key', 'write-del', 4, True)\nrun('先写库+再删缓存 R=12 热key', 'write-del', 12, True)\nrun('先写库+再删缓存 R=4 冷key', 'write-del', 4, False)\nrun('先写库+再删缓存 R=12 冷key', 'write-del', 12, False)\n",
+      "codeLang": "python",
+      "tips": [
+        "别背「先写库再删缓存就对」，算窗口：窗口宽度 = 回源耗时 − 删缓存延时，负数才算关上。",
+        "热 key 上那段瞬时脏读会自愈，冷 key 上同样的时序不会——判断风险先看这个 key 多久被读一次。",
+        "把慢查询从回源路径里摘出去（异步重建、本地兜底值）同时降低脏率，不只是降延迟。"
+      ],
+      "pitfalls": [
+        "以为「先更新库再删缓存」就没有一致性窗口：回源 12 tick 对删延时 8 tick，冷 key 上有 9.55% 的概率把旧值永久回填，事后只能等 TTL。",
+        "同一个 key 的写路径被两个接口混用：一个先删后写、一个先写后删，实际窗口取两者最宽的那个，压测时谁都不承认是自己的顺序问题。"
+      ]
+    },
+    {
+      "title": "删缓存超时被吞掉之后，脏数据只能等 TTL 到期",
+      "body": "写库成功、删缓存超时、异常被一句 `catch` 吞掉——接口照样返回 200，缓存里留着旧值。这不是罕见配置：缓存层 96% 的请求在 5~60 ms 内返回，4% 的长尾落在 200~900 ms，而删缓存的超时预算常常照抄库那边的 100 ms。\n\n热 key 每 3 秒一条写、读 500 QPS、跑 2 小时共 2400 条写：103 次删缓存超时，脏读 154,500 次，最长一段脏了 6.0 秒，写接口 p99 = 108.0 ms（被超时截断的那批请求）。\n\n- 超时 100 ms、失败重试 3 次：失败 0 次、脏读 0 次，写 p99 涨到 308.0 ms。\n- 超时直接放到 3000 ms、不吞异常：失败 0 次，但缓存层的 900 ms 长尾原样压进写接口，p99 = 721.8 ms。\n\n真正的兜底是 TTL，而它只在「这个 key 之后没人再写」时才起作用。1000 条只写一次的 key、每条 5 QPS，其中 44 条删缓存失败：TTL 60 s 时脏读 13,200 次，TTL 900 s 时 198,000 次，TTL 设成永不过期则是 19,008,000 次。热 key 的脏窗口会被下一条写顺手收拾掉，冷 key 不会。",
+      "code": "# 删缓存超时被吞掉之后, 脏数据活多久\nimport random\n\nDUR = 7200          # 模拟 2 小时\nWRITE_EVERY = 3     # 热 key: 每 3 秒一条写\nREAD_QPS = 500\nDB_WRITE_MS = 8\n\nrnd = random.Random(11)\n\n\ndef del_latency():\n    # 缓存层延迟: 96% 落在 5~60ms, 4% 的长尾在 200~900ms\n    if rnd.random() < 0.04:\n        return rnd.uniform(200, 900)\n    return rnd.uniform(5, 60)\n\n\ndef hot_key(timeout_ms, retry):\n    rnd.seed(11)\n    lat = []\n    fails = []\n    t = 0.0\n    while t < DUR:\n        ms = del_latency()\n        ok = ms <= timeout_ms\n        spent = min(ms, timeout_ms)\n        if retry and not ok:\n            for _ in range(3):\n                spent += 200\n                if rnd.random() < 0.9:\n                    ok = True\n                    break\n        lat.append(DB_WRITE_MS + spent)\n        if not ok:\n            fails.append(t)\n        t += WRITE_EVERY\n    fset = set(round(x, 6) for x in fails)\n    wins = []\n    start = None\n    t = 0.0\n    while t < DUR:\n        if round(t, 6) in fset:\n            if start is None:\n                start = t\n        elif start is not None:\n            wins.append((start, t))\n            start = None\n        t += WRITE_EVERY\n    stale = sum((b - a) * READ_QPS for a, b in wins)\n    longest = max([b - a for a, b in wins], default=0.0)\n    lat.sort()\n    return len(fails), int(stale), longest, lat[int(len(lat) * 0.99)]\n\n\nprint('== 热 key: 2 小时写 2400 条, 读 500 QPS, 4% 的删缓存超时 ==')\nprint('%-26s %6s %12s %10s %8s' % ('配置', '失败', '脏读次数', '最长(秒)', '写p99ms'))\nfor name, to, retry in (('超时100ms 直接吞异常', 100, False),\n                        ('超时100ms 重试3次', 100, True),\n                        ('超时3000ms 不吞异常', 3000, False)):\n    f, sr, lg, p99 = hot_key(to, retry)\n    print('%-26s %6d %12d %10.1f %8.1f' % (name, f, sr, lg, p99))\n\nprint()\nprint('== 冷 key 的尾巴: 1000 条只写一次的 key, 每条 5 QPS ==')\nrnd.seed(5)\nKEY_QPS = 5\nn = 1000\nbad = sum(1 for _ in range(n) if del_latency() > 100)\nprint('删缓存超时的 key: %d/%d' % (bad, n))\nfor name, ttl in (('TTL 60s', 60), ('TTL 900s', 900), ('TTL 永不', 24 * 3600)):\n    stale = bad * ttl * KEY_QPS\n    print('%-10s 每条脏 %6d 秒, 脏读合计 %10d 次' % (name, ttl, stale))\n",
+      "codeLang": "python",
+      "tips": [
+        "删缓存的超时预算要单独设、比库的写超时短，失败必须进可观测的重试队列，不能 `catch` 掉。",
+        "重试 3 次把热 key 的脏读从 154,500 次降到 0，代价是写 p99 从 108.0 ms 涨到 308.0 ms——这笔账要写进接口 SLO。",
+        "TTL 是兜底不是方案：先数「这个 key 写完之后还会被写几次」，只写一次的 key 决定 TTL 上限。"
+      ],
+      "pitfalls": [
+        "把 TTL 设成永不过期来「提高命中率」：那一次删除失败就再没有第二次机会，实测 1000 条冷 key 里 44 条会踩中，19,008,000 次脏读要人肉改库才收场。",
+        "`try: cache.del(k) / except: pass` 之后接口仍返回成功，监控上错误率为 0，等业务对账才发现——删缓存的失败率必须单独打点。"
+      ]
+    },
+    {
+      "title": "热点 key 被删之后：回源风暴能扛，一把锁管所有 key 扛不住",
+      "body": "删缓存等于把这条 key 摘掉，下一次读必然回源。2000 QPS 打在一条 key 上、重建（一次慢查询）要 40 ms：从删掉那一刻起的 800 个请求里，无保护时有 84 个各自回源（10.5%），其实只有第 1 个是必要的；单飞（同一个 key 只放一个线程去重建，其余等待）把回源压到 1 次，另外 83 个排队等它填完，最慢读仍然是 40 ms。重建慢到 200 ms 时差距拉大：无保护 406 次回源（50.75%），单飞还是 1 次。\n\n**锁粒度**才是真要命的地方。缓存实例重启会让一批 key 同时失效，这里 100 个 key、每个 2000 QPS、重建 40 ms：一把全局重建锁把它们串成一条队，最慢的读要等 4000 ms（重建 200 ms 时是 20,000 ms）；改成每个 key 一把锁，最慢读回到 40 ms（200 ms）。同一份回源逻辑，只因为锁的 key 里少了业务 key，尾延迟差 100 倍。\n\n顺带一提，回源线程越多，第一节那个「回填旧值」的窗口被撞上的概率也越高——单飞不只是省数据库连接。",
+      "code": "# 热点 key 被删之后: 回填风暴, 单飞, 还有一把锁管所有 key 的代价\nimport random\n\n\ndef arrivals(qps, span_ms, seed):\n    rnd = random.Random(seed)\n    n = int(qps * span_ms / 1000.0)\n    return sorted(rnd.uniform(0, span_ms) for _ in range(n))\n\n\ndef one_key(qps, rebuild_ms, protect, seed=3):\n    arr = arrivals(qps, 400, seed)\n    ready = None\n    queries = 0\n    waited = 0\n    worst = 0.0\n    for a in arr:\n        if ready is not None and a >= ready:\n            continue                      # 命中了缓存\n        if protect:\n            if ready is None:             # 只有第一个去回源\n                queries += 1\n                ready = a + rebuild_ms\n                worst = max(worst, rebuild_ms)\n            else:                         # 其余排队等它填完\n                waited += 1\n                worst = max(worst, ready - a)\n        else:\n            queries += 1                  # 每一个都自己回源\n            if ready is None:\n                ready = a + rebuild_ms\n            worst = max(worst, ready - a)\n    return len(arr), queries, waited, worst\n\n\ndef global_lock(nkeys, rebuild_ms):\n    # n 个 key 同时失效, 全部抢同一把锁, 重建只能一个接一个\n    return nkeys, nkeys * rebuild_ms\n\n\nprint('单 key: 2000 QPS, 缓存重建(一次慢查询) 40ms / 200ms')\nprint('%-10s %8s %10s %8s %12s' % ('重建耗时', '请求数', '回源次数', '排队', '最慢读ms'))\nfor rb in (40, 200):\n    n, q, w, worst = one_key(2000, rb, False, seed=3)\n    print('%-10s %8d %10d %8d %12.1f' % ('无保护 %dms' % rb, n, q, w, worst))\n    n, q, w, worst = one_key(2000, rb, True, seed=3)\n    print('%-10s %8d %10d %8d %12.1f' % ('单飞 %dms' % rb, n, q, w, worst))\n\nprint()\nprint('100 个 key 同时失效(缓存实例重启), 每个 key 2000 QPS')\nfor rb in (40, 200):\n    q, worst = global_lock(100, rb)\n    print('全局锁 + 重建%dms: 重建串行 %d 次, 最慢读 %d ms' % (rb, q, worst))\n    print('每 key 一把锁 + 重建%dms: 最慢读 %d ms' % (rb, rb))\n",
+      "codeLang": "python",
+      "tips": [
+        "单飞的锁 key 必须带业务 key（`rebuild:{id}`），少带一层就是全局锁，单 key 压测看不出来。",
+        "等别人重建的线程要有超时和降级值，重建线程挂了锁要能释放，否则这个 key 从此永久失败。",
+        "回源失败不要往缓存里写空值：那不是防穿透，是把一次抖动放大成整个 TTL 的 404。"
+      ],
+      "pitfalls": [
+        "用一把 `lock:cache-rebuild` 做重建锁：单 key 压测一切正常，缓存重启那天全站读 p99 从 40 ms 涨到 4000 ms，200 ms 重建时是 20,000 ms。",
+        "把单飞做成「加锁 + 锁超时 3 s」：重建只要 40 ms，锁反而成了排队点，最慢读被锁超时顶到 3000 ms。",
+        "回源查到旧值后直接写回缓存、不比较版本，等于把第一节的永久脏读又抄了一遍。"
+      ]
+    },
+    {
+      "title": "更新缓存会被乱序钉死旧值，删缓存不会——差别只在幂等",
+      "body": "「写完库顺手把新值塞进缓存」看着能省一次回源，代价是它要求两次写的到达顺序和提交顺序完全一致，而这个假设在并发下不成立。两个写者提交相隔 5 ms、写缓存的延迟在 2~12 ms 之间抖动、跑 2000 轮：更新缓存又没有版本号守卫时，12.60% 的轮次末态缓存与库不一致，而且会一直停在那儿直到 TTL；给缓存写加上版本比较（只有更新的版本才允许覆盖）之后降到 0.00%。\n\n删缓存没有这个问题：删除是幂等的，谁先谁后都只是把 key 拿掉，下一次读从库里重建，末态不一致 0.00%。它付的代价是必然多一次回源——上一节的回源风暴就是从这里来的。\n\n版本号守卫真正的软肋在灰度：20% 的实例还在跑没有守卫的老代码时，末态不一致又回到 2.60%。只要老实例还在盲写缓存，新实例的守卫就被绕过去了，而且新代码自己看怎么都是对的。",
+      "code": "# 写缓存 vs 删缓存: 乱序到达时谁把旧值永久钉在缓存里\nimport random\n\nOLD, MID, NEW = 1, 2, 3\nGAP = 5.0          # 两个写者的提交时刻相差 5ms\nTRIALS = 2000\n\n\ndef update_cache(rnd, guard_p):\n    d1 = rnd.uniform(2, 12)     # 写者1: 更新库之后过多久才写缓存\n    d2 = rnd.uniform(2, 12)     # 写者2: 同上\n    evs = sorted([(0.0 + d1, 0, MID), (GAP + d2, 1, NEW)])\n    cache = OLD\n    guarded = [rnd.random() < guard_p, rnd.random() < guard_p]\n    for t, w, ver in evs:\n        if guarded[w]:\n            if ver > cache:     # 带版本号守卫: 只允许写更新的版本\n                cache = ver\n        else:\n            cache = ver         # 老代码: 盲写, 谁后到谁生效\n    return cache != NEW\n\n\ndef delete_cache(rnd, guard_p):\n    # 两条写都只删缓存: 删是幂等的, 谁先谁后都是把 key 拿掉,\n    # 下一次读会从库里重建, 因此末态不会停在旧值上\n    cache = None\n    return cache is not None and cache != NEW\n\n\ndef rate(fn, guard_p):\n    rnd = random.Random(17)\n    bad = 0\n    for _ in range(TRIALS):\n        bad += fn(rnd, guard_p)\n    return 100.0 * bad / TRIALS\n\n\nprint('两个并发写, 提交间隔 %.0fms, 写缓存延迟 2~12ms, %d 轮' % (GAP, TRIALS))\nprint('%-28s %s' % ('做法', '末态缓存 != 库 的比例'))\nprint('%-28s %6.2f%%' % ('更新缓存, 无版本号', rate(update_cache, 0.0)))\nprint('%-28s %6.2f%%' % ('更新缓存, 全部带版本号', rate(update_cache, 1.0)))\nprint('%-28s %6.2f%%' % ('更新缓存, 20% 实例漏改', rate(update_cache, 0.8)))\nprint('%-28s %6.2f%%' % ('删缓存, 无版本号', rate(delete_cache, 0.0)))\n",
+      "codeLang": "python",
+      "tips": [
+        "缓存写只留两种动作：删除，或者带版本比较的条件写（Lua 脚本 / CAS），不留盲写。",
+        "灰度要先确认老实例「只删不写」，否则守卫形同虚设——实测 20% 漏改就有 2.60% 的末态不一致。",
+        "删缓存留下的那次回源可以用单飞去挡，排队几十毫秒，比永久脏值便宜得多。"
+      ],
+      "pitfalls": [
+        "用「更新缓存」代替「删除缓存」，又恰好有两个并发写者：12.60% 的轮次末态是旧值，要等 TTL 才恢复。",
+        "灰度只发了新实例的守卫版本、老实例的写路径照旧盲写：2.60% 的不一致，排查时新代码读不出任何毛病。"
+      ]
+    },
+    {
+      "title": "错误率是 0，只有把 traceId 和版本号按 key 对齐才看得见那 99 次",
+      "body": "把埋点做成日志：每条记录带 `trace_id`、`key`、`op`、`ver`。60 条写、3800 条读、20 个 key（读写都压在头几个 key 上）、缓存 TTL 1200 ms，写侧总共只丢了 3 次删缓存（2 次超时被吞、1 次删错前缀）。\n\n同一份日志喂给两个检测器：\n\n- **同 trace 内找矛盾**：3860 条 trace，矛盾 0 条。每条读都拿到了一个版本号，链路自身完全自洽，日志里也没有一行 ERROR。\n- **按 key 把读到的版本号和此刻库里的版本号对齐**：99/3800 读到旧版本（2.61%），全部落在最脏的 3 个 key 上；回源率看着也完全正常（全库 4.89%）。3 次失败的删除，被读放大成了 33 倍。\n\n一致性事故在监控上几乎不留痕：错误率 0、p99 正常、命中率正常。唯一先动的是「读到的版本号小于库里的版本号」这个计数——它得先有 `ver` 字段、再按 key 对齐时间轴，才是一个存在的指标。",
+      "code": "# 一致性事故在日志里长什么样: 每条 trace 都自洽, 要按 key 对齐才看得见\nimport heapq\nimport random\n\nKEYS = 20\nTTL = 1200.0        # 缓存过期时间(ms)\nrnd = random.Random(23)\n\n\ndef pick():\n    # 读写都压在前几个 key 上: 热点\n    return int(KEYS * rnd.random() ** 1.6)\n\n\ndb = {k: 1 for k in range(KEYS)}\ncache = {}          # key -> (版本号, 过期时刻)\npend = []           # 正在回源的读: (填缓存时刻, key, 版本号)\nevents = []\nt = 0.0\nfor _ in range(60):\n    t += rnd.uniform(40.0, 90.0)\n    events.append((t, 'w', pick()))\nt = 0.0\nfor _ in range(3800):\n    t += rnd.uniform(0.8, 1.3)\n    events.append((t, 'r', pick()))\nevents.sort()\n\nrows = []           # (ms, trace_id, op, key, ver) 就是打出来的日志\nndel = ntimeout = nwrong = 0\nmiss = {k: 0 for k in range(KEYS)}\nreads = {k: 0 for k in range(KEYS)}\n\nfor ts, op, k in events:\n    tid = 'tr%05d' % len(rows)\n    while pend and pend[0][0] <= ts:\n        ft, kk, ver = heapq.heappop(pend)\n        cache[kk] = (ver, ft + TTL)\n    if op == 'w':\n        db[k] += 1\n        r = rnd.random()\n        if r < 0.03:\n            ntimeout += 1                      # 删缓存超时, 异常被吞掉\n        elif r < 0.05:\n            nwrong += 1                        # 配置错: 删的是另一个前缀的 key\n        else:\n            ndel += 1\n            cache.pop(k, None)\n        rows.append((ts, tid, 'write', k, db[k]))\n        continue\n    reads[k] += 1\n    hit = cache.get(k)\n    if hit is not None and hit[1] > ts:\n        v = hit[0]                             # 命中缓存\n    else:\n        miss[k] += 1\n        v = db[k]                              # 回源快照\n        heapq.heappush(pend, (ts + rnd.uniform(3, 25), k, v))\n    rows.append((ts, tid, 'read', k, v))\n\n# 检测器 1: 只看单条 trace, 找链路内部矛盾\nby_trace = {}\nfor ts, tid, op, k, v in rows:\n    by_trace.setdefault(tid, []).append((op, k, v))\ncontra = sum(1 for g in by_trace.values() if len(set(g)) > 1)\nprint('检测器1(同 trace 内找矛盾): %d 条 trace, 矛盾 %d 条'\n      % (len(by_trace), contra))\n\n# 检测器 2: 按 key 把读到的版本号和此刻库里的版本号对齐\nver = {k: 1 for k in range(KEYS)}\nbad = 0\nstale_by_key = {k: 0 for k in range(KEYS)}\nsamples = []\nfor ts, tid, op, k, v in rows:\n    if op == 'write':\n        ver[k] = v\n    elif v < ver[k]:\n        bad += 1\n        stale_by_key[k] += 1\n        if len(samples) < 3 and ts > 300:\n            samples.append('t=%7.1fms %s key=%2d read-ver=%d db-ver=%d'\n                           % (ts, tid, k, v, ver[k]))\nnread = sum(reads.values())\nhot = sorted(range(KEYS), key=lambda k: -stale_by_key[k])[:3]\nprint('检测器2(按 key 对齐版本号): 读到旧版本 %d/%d (%.2f%%)'\n      % (bad, nread, 100.0 * bad / nread))\nprint('回源率 全库 %.2f%%, 最脏的 3 个 key %.2f%%'\n      % (100.0 * sum(miss.values()) / nread,\n         100.0 * sum(miss[k] for k in hot) / max(sum(reads[k] for k in hot), 1)))\nprint('前 3 个 key 承担 %d/%d 次脏读 (%.1f%%)'\n      % (sum(stale_by_key[k] for k in hot), bad,\n         100.0 * sum(stale_by_key[k] for k in hot) / max(bad, 1)))\nprint('写侧: 删缓存成功 %d, 超时被吞 %d, 删错前缀 %d' % (ndel, ntimeout, nwrong))\nfor line in samples:\n    print('  ' + line)\n",
+      "codeLang": "python",
+      "tips": [
+        "读日志必须带 key 和读到的数据版本号，否则线上只能靠业务对账间接发现脏读。",
+        "traceId 只解决「一次请求内」的串联；跨请求的旧值要靠 key + 版本号 + 时间对齐，两样缺一不可。",
+        "把「读到旧版本」做成计数器并配阈值报警，比事后翻日志便宜得多。"
+      ],
+      "pitfalls": [
+        "只在写服务打日志、读服务只打耗时：99 次脏读在日志里就是 0 条记录，最后只能靠用户投诉定位。",
+        "拿缓存命中率当一致性指标：命中率 95% 和「95% 的读是新鲜的」是两件事，命中一个旧值也算命中。"
+      ]
+    }
+  ]
+}

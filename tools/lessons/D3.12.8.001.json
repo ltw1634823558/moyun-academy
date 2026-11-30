@@ -1,0 +1,84 @@
+{
+  "kp_id": "D3.12.8.001",
+  "sections": [
+    {
+      "title": "幂等键不是一句注释，是唯一索引上的那一行",
+      "body": "「接口要支持重试」写在设计文档里，实现里却写成先查后写：`SELECT ... FROM idem WHERE key = ?` 返回空就执行业务，再 `INSERT` 记一笔。这条路径在单测里永远是绿的——8 个重试**串行**到达时，第一次就写进去了，后 7 次查到已存在，扣款 1 次，完全正确。\n\n并发一来全塌：8 个请求几乎同时进到查询那一行，全都读到空，然后全都执行。用轮转调度复现这个交错（每个协程走一步就让出），同一张没有唯一约束的表上扣款 **8 次**、去重 0 次。换句话说，**幂等键本身并不幂等**：它只是把「判断」和「写入」拆成两条语句，中间那道时间窗（TOCTOU）从来没被关上。\n\n关窗的办法不是加锁，而是让判断和写入变成同一条语句：给 `idem_key` 建唯一索引，然后直接 `INSERT`——插入成功才继续扣款，抛唯一键冲突就说明这是重试，回头取上次的结果。同一份交错跑到唯一索引上，扣款 1 次、去重 7 次。做判断的从来是数据库的原子性，不是 `if`。",
+      "code": "\"\"\"check-then-act 的时间窗: 8 个并发重试怎样变成 8 次扣款。\"\"\"\n\nKEY = \"pay-7f3a\"\nWORKERS = 8\n\n\nclass Duplicate(Exception):\n    pass\n\n\nclass PlainTable:\n    \"\"\"没有唯一约束的去重表: 查询和写入是两条语句, 中间没有锁。\"\"\"\n\n    def __init__(self):\n        self.rows = set()\n\n    def exists(self, k):\n        return k in self.rows\n\n    def insert(self, k):\n        self.rows.add(k)\n\n\nclass UniqueTable:\n    \"\"\"去重表 + 唯一索引: 插入本身就是判断, 第二次插进去必然冲突。\"\"\"\n\n    def __init__(self):\n        self.rows = set()\n\n    def insert(self, k):\n        if k in self.rows:\n            raise Duplicate(k)\n        self.rows.add(k)\n\n\ndef worker_plain(i, table, log):\n    found = table.exists(KEY)\n    yield \"read\"\n    if found:\n        log.append((i, \"dup\"))\n        return\n    table.insert(KEY)\n    log.append((i, \"charge\"))\n\n\ndef worker_unique(i, table, log):\n    yield \"read\"\n    try:\n        table.insert(KEY)\n    except Duplicate:\n        log.append((i, \"dup\"))\n        return\n    log.append((i, \"charge\"))\n\n\ndef run_round_robin(worker, table):\n    \"\"\"轮转: 每个协程走一步就让出, 模拟并发请求交错执行。\"\"\"\n    log = []\n    gens = [worker(i, table, log) for i in range(WORKERS)]\n    for _ in range(4):\n        for g in gens:\n            try:\n                next(g)\n            except StopIteration:\n                pass\n    return log\n\n\ndef run_serial(worker, table):\n    log = []\n    for i in range(WORKERS):\n        for _ in worker(i, table, log):\n            pass\n    return log\n\n\ndef report(tag, log):\n    charge = sum(1 for _, a in log if a == \"charge\")\n    print(\"  %-10s 扣款 %d 次, 去重 %d 次\" % (tag, charge, WORKERS - charge))\n    return charge\n\n\nprint(\"同一个幂等键 %s, 8 个并发重试:\" % KEY)\na = report(\"先查后写\", run_round_robin(worker_plain, PlainTable()))\nb = report(\"唯一索引\", run_round_robin(worker_unique, UniqueTable()))\nprint(\"8 个重试串行到达 (同一张没有唯一约束的表):\")\nc = report(\"先查后写\", run_serial(worker_plain, PlainTable()))\nprint()\nprint(\"多扣的款: %d 笔; 串行时先查后写也只有 %d 笔\" % (a - b, c))\n",
+      "codeLang": "python",
+      "tips": [
+        "幂等键只有一种正确形状：`INSERT ... ON CONFLICT DO NOTHING` 或直接撞唯一索引，让判断与写入共用一次原子提交。",
+        "重试要能拿回结果：业务结果必须和幂等键在同一事务里落库，否则重试方拿不到上次的响应，只能再执行一遍。",
+        "验收方式不能只有串行单测：串行输入下先查后写 100% 正确（实测 1 次扣款），必须用并发交错或压测才能看到 8 次。"
+      ],
+      "pitfalls": [
+        "先查后写（check-then-act）在并发下漏判：8 个并发重试实测扣款 8 次，串行时却是 1 次，差 7 笔，普通单测永远发现不了。",
+        "把幂等键放在应用内存里（`dict`、本地缓存）：多实例部署时每个实例各存一份，去重率按实例数衰减，进程一重启就清零。"
+      ]
+    },
+    {
+      "title": "重试是乘法不是加法：8% 超时把 1000 次写放大成 1100 次",
+      "body": "超时重试的账要按「尝试次数」算，不能按「请求数」算。客户端 8% 超时、最多重试 4 次，1000 笔订单实际打出去 **1100 次**请求，放大 1.100 倍；其中 100 次是「服务端其实已经成功，只是响应在网络上丢了」。\n\n这 100 次落到扣款接口上就是 100 笔重复扣款，金额分布完全随机，对账时表现为「同一订单两条成功流水」。退避救不了它：重试策略决定的是**什么时候**再打一次，幂等键决定的才是**要不要**再执行一次，两者管的是不同的事。\n\n退避本身还有第二个坑：不加抖动等于给下游排队。1000 个客户端同时超时，退避时间相同，重试全部落进同一个 10ms 桶；加 0~500ms 均匀抖动后摊到 50 个桶，最大桶 29 个请求，峰值压到 2.9%。但这是削峰，它不减少重复执行——削峰和去重是两件事，别拿一个当另一个的替代。\n\n真正的分界在这句：at-least-once 投递 + 幂等消费 = 恰好一次的效果。让消息中间件保证「至少一次」，让业务表保证「至多一次」，两条性质叠起来才是 exactly-once；任何单方面的重试策略都给不出这个结果。",
+      "code": "\"\"\"超时重试 x at-least-once 投递: 1000 笔订单真扣了几次钱。\"\"\"\nimport random\n\nORDERS = 1000\nTIMEOUT_P = 0.08\nMAX_ATTEMPTS = 4\n\n\ndef simulate(dedupe, seed):\n    rnd = random.Random(seed)\n    executed = 0\n    suppressed = 0\n    attempts_total = 0\n    seen = set()\n    for i in range(ORDERS):\n        key = \"order-%04d\" % i\n        attempts = 0\n        while attempts < MAX_ATTEMPTS:\n            attempts += 1\n            if dedupe and key in seen:\n                suppressed += 1\n            else:\n                seen.add(key)\n                executed += 1\n            if rnd.random() >= TIMEOUT_P:\n                break\n        attempts_total += attempts\n    return executed, suppressed, attempts_total\n\n\nprint(\"%-10s %10s %10s %10s\" % (\"\", \"请求次数\", \"真执行\", \"被去重\"))\ne1, s1, t1 = simulate(False, 7)\nprint(\"%-10s %10d %10d %10d\" % (\"无幂等键\", t1, e1, s1))\ne2, s2, t2 = simulate(True, 7)\nprint(\"%-10s %10d %10d %10d\" % (\"有幂等键\", t2, e2, s2))\nprint(\"放大倍数 %.3f, 超时多打出去 %d 次请求\" % (t1 / float(ORDERS), t1 - ORDERS))\nprint()\n\nrnd = random.Random(11)\nno_jitter = {}\nfor _ in range(ORDERS):\n    no_jitter[0] = no_jitter.get(0, 0) + 1\nprint(\"退避无抖动: 1000 个客户端同时超时, 重试落在 %d 个 10ms 桶, 最大桶 %d 个请求\"\n      % (len(no_jitter), max(no_jitter.values())))\nbuckets = {}\nfor _ in range(ORDERS):\n    b = int(rnd.random() * 50)\n    buckets[b] = buckets.get(b, 0) + 1\nprint(\"退避加 0~500ms 均匀抖动: 落在 %d 个 10ms 桶, 最大桶 %d 个请求\"\n      % (len(buckets), max(buckets.values())))\n",
+      "codeLang": "python",
+      "tips": [
+        "放大倍数 = 期望尝试次数：8% 超时、4 次上限实测 1100/1000 = 1.100，超时率越高这个数涨得越快。",
+        "退避必须带抖动：无抖动时 1000 个重试挤在 1 个时间桶，加 0~500ms 抖动后最大桶只有 29 个。",
+        "`at-least-once` 是投递语义，`exactly-once` 是效果语义，中间那座桥就是幂等键加去重表。"
+      ],
+      "pitfalls": [
+        "以为「重试只发生在失败时」：8% 超时里有相当一部分是服务端已经成功、响应丢在链路上的，这一部分的重试是纯重复执行。",
+        "只给读接口加重试、写接口靠人工核对：写接口才是放大发生的地方（实测 1000 次写变 1100 次），读接口重试无害。"
+      ]
+    },
+    {
+      "title": "内容寻址让 Git 天然幂等，也让 rebase 真的会丢提交",
+      "body": "Git 的对象 id 是「类型 + 长度 + 内容」的 SHA-1，跟路径、跟时间、跟谁提交都没关系。同一份 `v1\\n` 算两次，都是 `626799f0f853...`；换成 CRLF 的 `v1\\r\\n`，立刻变成 `d45424f3677d...`。这就是内容寻址：同样的输入必然得到同样的 id，写入天然幂等——`git hash-object` 跑一百遍，仓库里还是一个对象。\n\n但提交对象不是纯内容：`commit` 里含 `tree`、`parent`、`author`、`committer` 和时间戳。所以**改写历史必然产生新 id**，旧 id 变成不可达对象。`rebase -i` 里删掉一行，`git log` 从 4 条变 3 条，被删掉的 c2 在 `git log` 里彻底消失——它不是「被回滚」，而是没有任何 ref 指向它。\n\n这时唯一的路是 reflog：`git cat-file -t <旧id>` 仍然返回 `commit`，`git reflog` 里还能翻到 7 条记录。默认 `gc.reflogExpireUnreachable` 30 天、`gc.reflogExpire` 90 天，过了才被 `git gc` 清掉，那时才是真丢。所以「rebase 丢提交」的准确表述是：**内容的 id 幂等，历史的 id 不幂等**。把提交 hash 写进工单、写进发布记录，就是在依赖一个不幂等的标识。",
+      "code": "t=$(mktemp -d)\ncd \"$t\"\ngit init -q .\ngit config user.name  \"demo\"\ngit config user.email \"demo@example.com\"\n\necho base > readme.md; git add .; git commit -qm \"c0 脚手架\"\necho a1   > a.txt;     git add .; git commit -qm \"c1 初始化\"\necho b1   > b.txt;     git add .; git commit -qm \"c2 热修\"\necho c1   > c.txt;     git add .; git commit -qm \"c3 主功能\"\n\necho \"--- 内容寻址: 同一份内容算两次对象 id ---\"\nprintf 'v1\\n'   > probe.txt; git hash-object probe.txt\nprintf 'v1\\n'   > probe.txt; git hash-object probe.txt\nprintf 'v1\\r\\n' > probe.txt; git hash-object probe.txt\nrm -f probe.txt\n\necho \"--- rebase -i 删掉 c2 那一行 ---\"\nC2=$(git rev-parse HEAD~1)\nGIT_SEQUENCE_EDITOR='sed -i 2d' git rebase -i HEAD~3\necho \"rebase exit=$?\"\ngit log --oneline\n\necho \"--- 被删掉的 c2 对象还在吗 ---\"\ngit cat-file -t \"$C2\"\necho \"reflog 条数: $(git reflog | wc -l)\"\ncd /; rm -rf \"$t\"\n",
+      "codeLang": "bash",
+      "tips": [
+        "同一个 blob 反复 `hash-object` 得到同一个 id，这是内容寻址的幂等；`commit` 含时间戳，改写历史必然换 id，这是历史引用的非幂等。",
+        "发布记录、工单、聊天里贴的提交号在 rebase 之后全部失效，要贴就贴 tag，或者贴一个稳定的内容摘要。",
+        "reflog 是最后一道保险：`gc.reflogExpireUnreachable` 默认 30 天，过期后 `git gc` 才真正删掉对象；这 30 天里 `git cat-file` 一直有效。"
+      ],
+      "pitfalls": [
+        "`git rebase` 冲突时用 `git checkout --ours` 解冲突：本分支的改动能整段消失，而 `git log` 只看得到「提交还在」，看不出内容被覆盖。",
+        "把 `git reset --hard` 当成「撤销」：`git log` 里立刻少一条，要等 reflog 过期才真丢；这期间以为丢了、直接重写代码，才是真损失。",
+        "以为「提交还在 `git log` 里就说明没丢」：`rebase -i` 删行后提交数从 4 变 3，但对象直到 gc 前都还在，`cat-file -t` 照样返回 `commit`。"
+      ]
+    },
+    {
+      "title": "镜像层的 cache key 是哈希链，不是 Dockerfile 的指令文本",
+      "body": "镜像层能不能复用，看的不是指令文本，而是 `父层 id + 指令 + 上下文摘要` 的哈希。所以层的复用是**前缀式**的：某一层失效，它后面所有层跟着失效，哪怕后面的指令一个字都没改。\n\n把「先 `COPY . /app` 再 `RUN pip install`」改成「先 `COPY requirements.txt` 装依赖、最后再 `COPY . /app`」，只改一行源码，重算的层数从 4/5 降到 2/6。差别不在指令数量，而在失效点的位置：`RUN pip install` 是最贵的那层（装依赖动辄几分钟），它一旦落在失效点之后就是白干。\n\n上下文摘要还顺手暴露第二个坑：`COPY .` 会把没被 `.dockerignore` 排除的一切都算进摘要。模拟目录里 3401 个文件、2,225,870 字节，其中 `.git/` 就占了 3000 个文件、1,260,000 字节；排除后是 401 个文件、965,870 字节，上下文小了 56.6%。不只是「传得快」——任何一次 `.git` 变动（哪怕只是 `git fetch`）都会让 `COPY .` 那层失效，构建缓存在替这次 fetch 买单。",
+      "code": "\"\"\"镜像层缓存: 层的 key = 父层 hash + 指令 + 该指令的上下文摘要。\"\"\"\nimport hashlib\n\n\ndef h(*parts):\n    m = hashlib.sha256()\n    for p in parts:\n        m.update(p.encode(\"utf-8\"))\n        m.update(b\"\\x1f\")\n    return m.hexdigest()[:12]\n\n\ndef ctx(files):\n    \"\"\"上下文摘要: 按路径排序, 路径 + 字节数一起进哈希。\"\"\"\n    m = hashlib.sha256()\n    for path in sorted(files):\n        m.update(path.encode(\"utf-8\"))\n        m.update(str(len(files[path])).encode(\"ascii\"))\n    return m.hexdigest()[:12]\n\n\ndef build(instructions, files):\n    \"\"\"逐层算 key: COPY 的上下文摘要参与 key, 其余指令只看父层。\"\"\"\n    layers = []\n    parent = \"scratch\"\n    for ins in instructions:\n        if ins.startswith(\"COPY \"):\n            src = ins.split()[1]\n            if src in files:\n                digest = ctx({src: files[src]})\n            else:\n                digest = ctx({p: c for p, c in files.items()\n                              if not p.startswith(\".git/\")})\n        else:\n            digest = \"\"\n        parent = h(parent, ins, digest)\n        layers.append(parent)\n    return layers\n\n\ndef first_miss(old, new):\n    for i, (a, b) in enumerate(zip(old, new), 1):\n        if a != b:\n            return i\n    return len(old) + 1\n\n\nfiles = {}\nfor n in range(400):\n    files[\"src/mod%03d.py\" % n] = (\"# module %d\\n\" % n + \"x = 1\\n\" * 400).encode()\nfiles[\"requirements.txt\"] = b\"\".join(b\"pkg%02d==1.0.0\\n\" % i for i in range(60))\nfor n in range(3000):\n    files[\".git/objects/%02x/%038x\" % (n % 256, n)] = b\"z\" * 420\n\nA = [\"FROM python:3.12-slim\",\n     \"COPY . /app\",\n     \"WORKDIR /app\",\n     \"RUN pip install -r requirements.txt\",\n     'CMD [\"python\",\"app.py\"]']\nB = [\"FROM python:3.12-slim\",\n     \"COPY requirements.txt /app/requirements.txt\",\n     \"WORKDIR /app\",\n     \"RUN pip install -r requirements.txt\",\n     \"COPY . /app\",\n     'CMD [\"python\",\"app.py\"]']\n\nedited = dict(files)\nedited[\"src/mod007.py\"] = edited[\"src/mod007.py\"] + b\"# hotfix\\n\"\n\nfor tag, df in ((\"A 先 COPY . 再装依赖\", A), (\"B 先装依赖再 COPY .\", B)):\n    miss = first_miss(build(df, files), build(df, edited))\n    rebuilt = len(df) - miss + 1\n    print(\"%-24s -> 第 %d 层失效, 重算 %d/%d 层\" % (tag, miss, rebuilt, len(df)))\n\ntotal_b = sum(len(c) for c in files.values())\ngit_b = sum(len(c) for p, c in files.items() if p.startswith(\".git/\"))\ngit_n = sum(1 for p in files if p.startswith(\".git/\"))\nprint()\nprint(\"构建上下文: 全量 %d 个文件 / %d 字节; 带 .dockerignore 去掉 .git 后 %d 个文件 / %d 字节 (-%.1f%%)\"\n      % (len(files), total_b, len(files) - git_n, total_b - git_b,\n         100.0 * git_b / total_b))\nprint(\"A 的 %d 层里含 RUN pip install, B 只重算 COPY 与 CMD\" % len(A))\n",
+      "codeLang": "python",
+      "tips": [
+        "把 `COPY requirements.txt` + `RUN pip install` 放在 `COPY .` 之前，源码改动只失效最后两层：实测从 4/5 层降到 2/6 层。",
+        "`RUN pip install` 那一层是最贵的：它一旦被源码改动拖着失效，每次构建都要重装依赖，这是「构建慢」最常见的原因。",
+        "`.dockerignore` 不是可选项：模拟上下文里 `.git/` 占了 56.6% 的字节，任何一次 fetch 都会让 `COPY .` 那层失效。"
+      ],
+      "pitfalls": [
+        "用 `docker build --no-cache` 掩盖缓存问题：它让每次构建都全量重跑，从「慢」变「更慢」，而失效根因（COPY 的顺序）一个字没动。",
+        "在 `RUN` 里 `apt-get install` 却不合并 `apt-get update` 和清理缓存：层是只读的，删除只是在新层里加白，镜像体积不减反增。",
+        "以为改了 `.dockerignore` 只是「少传点文件」：它改变的是上下文摘要，所有 `COPY .` 层会一次性失效，第一次构建反而更慢。"
+      ]
+    },
+    {
+      "title": "小步提交、分层测试、债务台账：用同一把尺子量三个取舍",
+      "body": "固定 10000 处改动、只改提交粒度：10 个大提交要 4 次判定、每次看 1000 个文件（160,000 行 diff）；10000 个小提交要 14 次判定、每次 1 个文件（560 行）。人工阅读量差 286 倍，而判定次数只从 4 涨到 14——**二分省的是次数，不是每次的成本**。\n\n但小步提交不免费：`git bisect run` 要求每个提交都能独立构建。按 180 秒一次全量构建算，10000 个小提交最坏要无人值守跑 2,520 秒（42 分钟）。这 42 分钟可以挂机，160,000 行 diff 不能。这条账说明「构建可重跑」的价值不在快，而在**能把人的时间换成机器的时间**。\n\n单测 vs 集成同理，量的是两个不同的东西：单测量「改动的局部是否自洽」，集成量「拼起来是否还通」。用同一个覆盖率数字去要求两者，只会逼出一堆 `assertTrue(true)`。\n\n技术债那句也一样：40 个 handler 里 4 行窗口共 280 个、重复 234 个（83.6%），而带工单号的 `TODO` 只有 40 条。台账上记得住的永远只是零头——**显性债务有编号，隐性债务只有重复率**。",
+      "code": "\"\"\"小步提交 vs 大提交: 定位成本 = 判定次数 x 每次要看的 diff 行数。\"\"\"\nimport math\n\nTOTAL = 10000          # 固定 10000 处文件级改动, 只是提交粒度不同\nLINES = 40             # 每个文件平均 40 行 diff\nBUILD = 180            # 一次全量构建 (含装依赖) 180 秒\n\nprint(\"%-8s %8s %10s %14s %14s\" % (\"提交数\", \"判定次数\", \"文件/次\", \"人工 diff 行\", \"无人值守秒\"))\nfor commits in (10, 100, 1000, 10000):\n    files = TOTAL // commits\n    steps = int(math.ceil(math.log2(commits + 1)))\n    print(\"%-8d %8d %10d %14d %14d\"\n          % (commits, steps, files, steps * files * LINES, steps * BUILD))\n\nprint()\n\nHANDLER = \"\"\"def handle_%02d(req):\n    key = req.get(\"idem_key\")\n    if not key:\n        return 400, \"missing key\"\n    if key in STORE:\n        return 200, STORE[key]\n    result = charge(req)\n    STORE[key] = result\n    # TODO(D3-118) 抽公共函数\n    return 200, result\n\"\"\"\n\nsrc = {}\nfor n in range(40):\n    src[\"handler%02d.py\" % n] = HANDLER % n\n\nWIN = 4\nseen = {}\ndup = 0\ntotal = 0\nfor name in sorted(src):\n    lines = [l.strip() for l in src[name].strip().splitlines() if l.strip()]\n    for i in range(len(lines) - WIN + 1):\n        key = \"\\n\".join(lines[i:i + WIN])\n        total += 1\n        if key in seen:\n            dup += 1\n        else:\n            seen[key] = name\n\ntodo = sum(s.count(\"TODO(\") for s in src.values())\nprint(\"40 个 handler: 4 行窗口共 %d 个, 重复 %d 个 (%.1f%%)\"\n      % (total, dup, 100.0 * dup / total))\nprint(\"显性台账 (带工单号的 TODO) 只有 %d 条, 隐性重复 %d 个窗口\" % (todo, dup))\nprint(\"重复窗口是台账条数的 %.2f 倍\" % (dup / float(todo)))\n",
+      "codeLang": "python",
+      "tips": [
+        "`git bisect` 的判定次数是 `ceil(log2(n+1))`：10 个提交 4 次、10000 个提交 14 次；省下的是次数，每次要看多少 diff 由提交粒度决定。",
+        "小步提交的前提是每个提交都能构建；`git bisect run` 遇到编译不过的提交只能 `skip`，坏点一多二分就退化回线性扫描。",
+        "技术债要两个数一起报：显性 TODO 的条数（40）和隐性重复的窗口数（234 个，占 83.6%），只报前者会系统性低估。",
+        "无人值守的 2,520 秒不是成本，人工的 160,000 行才是；把「能不能自动重跑」当验收线，比「跑得快不快」值钱。"
+      ],
+      "pitfalls": [
+        "把「提交小」本身当目标：为了拆而拆，拆出无法独立构建的中间提交，`git bisect run` 直接失效，比大提交更难查。",
+        "用集成测试的通过率替代单测覆盖率：两者量的是不同的失效面，替换只会让反馈时间从秒级掉到分钟级。",
+        "技术债只看 `grep TODO` 的条数：实测 40 条 TODO 对应 234 个重复窗口，重复窗口是台账的 5.85 倍。"
+      ]
+    }
+  ]
+}

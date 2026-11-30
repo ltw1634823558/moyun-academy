@@ -1,0 +1,86 @@
+{
+  "kp_id": "D3.14.5.001",
+  "sections": [
+    {
+      "title": "抖动是 CPU 利用率掉下去的那一段",
+      "body": "抖动不是「内存快满了」的另一种说法，而是**缺页率跨过某个点后，CPU 时间被换页吃掉、吞吐反而下降**的状态。判据只有一条：单位工作量的缺页次数持续上升、CPU 有效利用率下降。\n\n下面这段 LRU 模拟量出了边界的形状：工作集固定 2000 页，只改分到的页框数。顺序扫一遍再回头的模式下，1900 帧（工作集的 95%）缺页率仍是 1.000，每页访问都要换入；给到 2000 帧立刻掉到 0.100（这 0.1 只是首轮冷启动）。同一份工作集若访问有 80/20 局部性，100 帧时缺页率 0.672，1000 帧降到 0.118，2000 帧后停在地板 0.087。\n\n两个结论。第一，**决定抖动的是工作集，不是虚拟内存的申请量**：申请 8 GB 却只反复摸 50 MB 的进程不会抖，申请 2 GB 但每页都换的会。第二，**帧数与工作集之间没有渐变**：差 100 页就是从 1.000 到 0.100 的悬崖，所以线上表现为「某个版本上线后 QPS 突然腰斩」，不是慢慢变慢。多道程序度的倒 U 曲线是同一件事：并发上去、每进程帧变少，工作集之和超过可分配帧后，加并发只会加缺页。",
+      "code": "import random\nfrom collections import OrderedDict\n\nWS = 2000        # 工作集：进程真正反复访问的页数\nSTEPS = 20000    # 采样多少次访问\n\n\ndef fault_rate(mode, frames, ws=WS, steps=STEPS):\n    \"\"\"LRU 置换下统计缺页率。frames 是分给这个进程的物理页框数。\"\"\"\n    lru = OrderedDict()\n    faults = 0\n    cur = 0\n    rnd = random.Random(7)\n    for _ in range(steps):\n        if mode == \"scan\":                 # 无局部性：顺序扫遍整个工作集再回头\n            cur = (cur + 1) % ws\n            page = cur\n        else:                              # 80/20 局部性：八成访问落在 10% 的热页\n            if rnd.random() < 0.8:\n                page = rnd.randrange(ws // 10)\n            else:\n                page = rnd.randrange(ws)\n        if page in lru:\n            lru.move_to_end(page)\n        else:\n            faults += 1\n            if len(lru) >= frames:\n                lru.popitem(last=False)    # 淘汰最久未用的页\n            lru[page] = 1\n    return faults / steps\n\n\nprint(\"工作集 %d 页，共 %d 次访问\" % (WS, STEPS))\nfor mode in (\"scan\", \"hot\"):\n    for frames in (100, 200, 500, 1000, 1900, 2000, 4000):\n        rate = fault_rate(mode, frames)\n        print(\"%-4s 帧 %5d (帧/工作集 %.2f) 缺页率 %.3f\" % (mode, frames, frames / WS, rate))",
+      "codeLang": "python",
+      "tips": [
+        "抖动最直接的指标是「每秒缺页次数 / 每秒指令数」：Linux 读 `/proc/<pid>/stat` 的 min_flt、maj_flt 两列，Windows 用 `psutil.Process().memory_info().num_page_faults` 的增量。",
+        "调优顺序是先降工作集（分批、流式、限缓存容量），再谈加内存；加内存只是把悬崖往后推，不改变形状。",
+        "同一份数据改成顺序访问，实测 256 MB 工作集下每页成本从 125 ns 降到 66 ns——改局部性比换硬件便宜。"
+      ],
+      "pitfalls": [
+        "拿「内存占用高」当抖动判据：RSS 高但反复访问的只有几十 MB，缺页率接近 0，不会抖；反过来占 300 MB 却每页都换的进程才在抖。",
+        "并发调优朝反方向走：工作集 2000 页却只给 1900 帧，缺页率从 0.100 直接跳到 1.000（本文模拟的那一跳），多开的线程全在等换页。",
+        "把 swap 用量当唯一报警项：还没开始换出时可用页池已经在掉（实测分配 2 GB 期间 swap_used 一直是 762 MB 不动），等到 swap 涨起来，抖动已经发生了。"
+      ]
+    },
+    {
+      "title": "一次缺页把访存变成一次内核往返",
+      "body": "进程看到的是连续虚拟地址，硬件拿页表把它翻译成物理帧。页表项没有「已映射且已在内存」位时 CPU 抛缺页异常，内核接管：用户态那条指令原地停住，内核找到页、装进帧、补好页表、返回并重放指令。**对用户代码是一次「没发生的访存」，对内核是一次完整进出特权级。**\n\n用 mmap 映射 64 MB 文件、每页只读一个字节，缺页次数从 psutil 的 num_page_faults 读出：实测第 1 轮缺页 16416 次、页数 16384（多出的几十次是解释器自己的分配），冷读 1223 ns/页；紧接着第二遍读同一块内存只要 125 ns/页，差值 1098 ns/页就是缺页本身的价格，9.8 倍。第 2 轮重新映射同一文件冷读降到 1116 ns/页——页已在系统页缓存，这次是软缺页（minor fault），不碰磁盘；硬缺页还要加一次块设备搬 4 KB。\n\n页表还有第二层代价：工作集越大活跃 PTE 越多，TLB 覆盖不住就每次多查一次内存。实测每页碰一个字节，1 MB 工作集 50 ns/页，256 MB 随机 125 ns/页、顺序 66 ns/页，2.5 倍差距来自缓存与 TLB 命中率——缺页率是「内存够不够」与「访问是否集中」的乘积效应。",
+      "code": "import os, time, shutil, tempfile, mmap\nimport psutil\n\nPS = mmap.PAGESIZE\nSIZE = 64 * 1024 * 1024\nPAGES = SIZE // PS\nme = psutil.Process()\n\ntmp = tempfile.mkdtemp(prefix=\"mm_\")\ntry:\n    path = os.path.join(tmp, \"big.bin\")\n    with open(path, \"wb\") as f:\n        f.truncate(SIZE)          # 只改文件长度，不写数据\n    for rnd in (1, 2):\n        fd = os.open(path, os.O_RDWR)\n        m = mmap.mmap(fd, SIZE)\n        f0 = me.memory_info().num_page_faults\n        t0 = time.perf_counter()\n        s = 0\n        for i in range(PAGES):\n            s += m[i * PS]        # 每页只碰一个字节\n        t1 = time.perf_counter()\n        f1 = me.memory_info().num_page_faults\n        t2 = time.perf_counter()\n        for i in range(PAGES):\n            s += m[i * PS]        # 页已在物理内存，第二次不该再缺页\n        t3 = time.perf_counter()\n        m.close()\n        os.close(fd)\n        print(\"第 %d 轮: 缺页 %d 次 / %d 页, 冷读 %.0f ns/页, 热读 %.0f ns/页, 差 %.0f ns/页\"\n              % (rnd, f1 - f0, PAGES, (t1 - t0) * 1e9 / PAGES,\n                 (t3 - t2) * 1e9 / PAGES, ((t1 - t0) - (t3 - t2)) * 1e9 / PAGES))\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "软缺页实测 1098 ns/页，硬缺页还要加块设备往返：判断该不该优化，先分清 maj_flt 和 min_flt，别拿软缺页的价钱去估磁盘。",
+        "mmap 适合大文件里的随机读；纯顺序扫描时 `read` + 大缓冲区通常更快，省掉每页一次页表设置。",
+        "映射文件的页和匿名页抢同一个页缓存池：映射 10 GB 文件不等于占 10 GB 内存，但会把别人的热页挤出去。",
+        "想看零拷贝的收益：Linux 的 sendfile 让内核把页缓存直接送进 socket，省掉第 4 节 pipe 那两次用户态拷贝；代价是数据不能改。"
+      ],
+      "pitfalls": [
+        "把 mmap 当零成本：64 MB 文件冷读 1223 ns/页、热读 125 ns/页，差 9.8 倍；不做预热就在延迟敏感路径上随机 mmap，等于把缺页搬进请求链路。",
+        "以为 `m[i] = x` 写完就落盘：它只改进程的页缓存，进程崩了数据就没了，需要 msync/fsync 才算持久化。",
+        "忽略页表占用：工作集涨 10 倍，PTE 也涨，这部分内存常被算漏，最后「进程 RSS 不大、系统却没内存可用」。"
+      ]
+    },
+    {
+      "title": "文件名、inode、打开文件表：三层对象各自活多久",
+      "body": "用户态拿到的是整数 fd（Windows 上是句柄），它只是**进程内文件描述符表的下标**；表项指向内核的「打开文件表项」，再指向 inode。名字（dentry）与 inode 分离：一个 inode 可以有多个名字，删名字只是链接数减一。\n\n实测：a.txt 硬链接成 b.txt，两次 stat 的 st_ino 相同、st_nlink 为 2、大小 10 字节；os.unlink(a) 之后 nlink 变 1，b.txt 里的数据照样读出 0123。所以「删了文件磁盘没空」：还有 fd 或另一个名字引用这个 inode，数据块就不回收。\n\n同层还有 dup：os.dup(f1) 得到的 f2 共享同一表项，也就共享读偏移——从 f1 读 4 字节得到 0123，紧接着从 f2 读拿到 4567；另用 os.open 打开的 f3 有自己的表项，读到的又是 0123。\n\n平台差异实测：3 个 fd 让句柄数 189 -> 192，close 后回到 189，即**一个 fd 一个内核句柄**；Windows 上 fd 还开着时 os.unlink(b) 抛 PermissionError errno 13，关掉才成功——POSIX 允许名字先消失，数据等最后一个 fd 关闭才回收。",
+      "code": "import os, shutil, tempfile\nimport psutil\n\ntmp = tempfile.mkdtemp(prefix=\"ino_\")\ntry:\n    a = os.path.join(tmp, \"a.txt\")\n    with open(a, \"w\") as f:\n        f.write(\"0123456789\")\n    b = os.path.join(tmp, \"b.txt\")\n    os.link(a, b)                       # 硬链接：两个名字指向同一个 inode\n    sa, sb = os.stat(a), os.stat(b)\n    print(\"两个名字同一 inode: %s, 链接数 %d, 文件大小 %d\"\n          % (sa.st_ino == sb.st_ino, sa.st_nlink, sa.st_size))\n\n    os.unlink(a)                        # 删掉一个名字：inode 还在\n    print(\"删掉一个名字后链接数 %d, 数据仍可读: %s\"\n          % (os.stat(b).st_nlink, open(b).read()[:4]))\n\n    me = psutil.Process()\n    h0 = me.num_handles()\n    f1 = os.open(b, os.O_RDWR)\n    f2 = os.dup(f1)                     # 复制 fd：共享同一个打开文件表项\n    f3 = os.open(b, os.O_RDWR)          # 另开一次：独立的打开文件表项\n    print(\"3 个 fd 让句柄数 %d -> %d\" % (h0, me.num_handles()))\n    print(\"fd1 读 4 字节: %s\" % os.read(f1, 4))\n    print(\"fd2 读 4 字节: %s  (偏移被 fd1 带走了)\" % os.read(f2, 4))\n    print(\"fd3 读 4 字节: %s  (自己的偏移从 0 开始)\" % os.read(f3, 4))\n\n    try:\n        os.unlink(b)                    # Windows: 还有 fd 打开着，名字删不掉\n        print(\"关闭前 unlink: OK\")\n    except OSError as e:\n        print(\"关闭前 unlink: %s errno %d\" % (type(e).__name__, e.errno))\n    for fd in (f1, f2, f3):\n        os.close(fd)\n    print(\"全部 close 后句柄数 %d\" % me.num_handles())\n    try:\n        os.unlink(b)\n        print(\"关闭后 unlink: OK\")\n    except OSError as e:\n        print(\"关闭后 unlink: %s errno %d\" % (type(e).__name__, e.errno))\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "排查「删了文件磁盘没空」：找还开着的 fd 或硬链接，链接数降到 0 且没有 fd 引用，inode 和数据块才回收。",
+        "多线程读同一个 fd 是危险的，偏移共享；要么每线程自己 open，要么用 `os.pread` 显式传偏移。",
+        "跨平台移植：POSIX 允许 unlink 打开中的文件，Windows 抛 `PermissionError errno 13`；「先写临时文件再改名」的原子替换要换 `os.replace`。"
+      ],
+      "pitfalls": [
+        "用文件名当缓存键：硬链接下两个名字一个 inode（实测 st_ino 相同、nlink 2），缓存条目和内存占用都翻倍。",
+        "把 fd 泄漏当小事：一个 fd 一个句柄（实测 189 -> 192），8190 个就到上限，之后连日志都写不出去。",
+        "假设「删除后旧 fd 还能读」的行为跨平台一致，代码在 Linux 上通过、在 Windows 上直接抛 EACCES。"
+      ]
+    },
+    {
+      "title": "把单价算出来：stat、切换、pipe 各要多少钱",
+      "body": "抖动的破坏力要用单价算，否则「缺页很慢」只是形容词。同一台机器（16 核、16 GB、Windows 11、Python 3.12）实测三组数：\n\n- os.stat 连打 50000 次：5204 ns/次；同次数空循环 42.7 ns/次，差 122 倍。差值就是进内核、走路径解析、填 stat 结构再回来的固定成本，折算单核每秒最多付 19.2 万次——**每请求顺手 stat 五次，单核上限就被压到 3.8 万 QPS**。\n- 两线程用信号量来回倒手 20000 轮：单次切换约 9.93 us，单核每秒约 10 万次。锁竞争激烈时 CPU 报表跑满，实际全在切换。\n- os.pipe 在两线程间搬 64 MB：0.015 s，折合 4207 MB/s。\n\n对齐到线上：每秒 2 万请求、每请求 3 次 stat 就是 20000 × 3 × 5204 ns ≈ 0.31 秒 CPU/秒，即 0.31 个核；再叠加缺页 1098 ns/页 与切换 9.93 us/次，CPU 很快见顶。抖动之所以凶，是因为它把最便宜的访存（125 ns/页）批量换成缺页加可能的磁盘 IO，单价 9.8 倍起步——CPU 利用率下降而延迟上升，不是算得慢，是等得多。",
+      "code": "import os, time, threading, tempfile, shutil\n\ntmp = tempfile.mkdtemp(prefix=\"cost_\")\ntry:\n    path = os.path.join(tmp, \"f.bin\")\n    open(path, \"wb\").close()\n\n    N = 50000\n    t0 = time.perf_counter()\n    for _ in range(N):\n        os.stat(path)\n    t1 = time.perf_counter()\n    x = 0\n    t2 = time.perf_counter()\n    for _ in range(N):\n        x += 1\n    t3 = time.perf_counter()\n    stat_ns = (t1 - t0) * 1e9 / N\n    loop_ns = (t3 - t2) * 1e9 / N\n    print(\"os.stat 单价 %.0f ns, 空循环 %.1f ns, 相差 %.0f 倍\"\n          % (stat_ns, loop_ns, stat_ns / loop_ns))\n\n    rounds = 20000\n    a, b = threading.Semaphore(0), threading.Semaphore(0)\n\n    def peer():\n        for _ in range(rounds):\n            a.acquire()\n            b.release()\n\n    th = threading.Thread(target=peer)\n    t0 = time.perf_counter()\n    th.start()\n    for _ in range(rounds):\n        a.release()\n        b.acquire()\n    t1 = time.perf_counter()\n    th.join()\n    switch_us = (t1 - t0) / rounds * 1e6 / 2\n    print(\"线程来回 %d 轮, 单次切换约 %.2f us\" % (rounds, switch_us))\n\n    total = 64 * 1024 * 1024\n    chunk = b\"x\" * 65536\n    r, w = os.pipe()\n\n    def drain():\n        got = 0\n        while got < total:\n            got += len(os.read(r, 65536))\n\n    th = threading.Thread(target=drain)\n    t0 = time.perf_counter()\n    th.start()\n    sent = 0\n    while sent < total:\n        sent += os.write(w, chunk)\n    th.join()\n    t1 = time.perf_counter()\n    os.close(r)\n    os.close(w)\n    print(\"pipe 传送 %d MB 用了 %.3f s, 折合 %.0f MB/s\"\n          % (total // 2**20, t1 - t0, total / (t1 - t0) / 2**20))\n\n    print(\"单核每秒上限: stat %.0f 次, 线程切换 %.0f 次\"\n          % (1e9 / stat_ns, 1e6 / switch_us))\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "把「每请求 syscall 次数」当容量指标：5204 ns × 次数 × QPS 就是至少要几个核。",
+        "能批量就不要循环单条：1000 次 stat 就是 5.2 ms，抵得上一段真正的业务逻辑。",
+        "线程数超过核数后，9.93 us/次的切换成本会吃掉调度收益；CPU 密集任务用进程池，别用线程池。"
+      ],
+      "pitfalls": [
+        "在循环里先 `os.path.exists` 再 `os.stat` 再 `open`：同一个文件三次进内核，1.5 万 ns 起步，等于白送三次 stat。",
+        "用 pipe 搬大对象后又整包 pickle：4207 MB/s 是纯字节搬运的上限，序列化会先把这条上限打回去。",
+        "把延迟全归给磁盘：实测 stat 单价 5204 ns 里没有磁盘，缺页 1098 ns/页 也多数是软缺页——先量再加机器。"
+      ]
+    },
+    {
+      "title": "三种曲线：相变、线性、硬顶",
+      "body": "三者的曲线形状完全不同，量一次就能分清。\n\n**线性——泄漏。** 实跑把工作集按 256 MB 递增到 2 GB：RSS 从 24 MB 涨到 2072 MB，可用内存从 6180 MB 降到 4131 MB，swap_used 一直 762 MB 没动。可用页池被吃光之前系统不换页——**「swap 没涨」只证明还没到换出阶段**。\n\n**相变——抖动。** 页池见底后缺页率从百分之几跳到接近 1.000（第一段那一跳），吞吐断崖下跌，CPU 利用率反而掉：是拐点不是斜坡。\n\n**硬顶——句柄耗尽。** 死循环 os.open 同一个文件，第 8190 次抛 OSError: Too many open files (errno 24)，句柄数从 188 涨到 8377 后卡死，全 close 后回到 188。上限不是内存，是 8192 张 fd 表；**泄漏 8192 个 fd 只要几毫秒，此后进程连日志都写不出**。\n\n诊断顺序因此固定：先量缺页率，再量工作集与可用页池，最后数量句柄。Linux 上另有两个放大器：子进程退出而父进程不 wait 的僵尸让 PID 表项迟迟不释放；epoll 的 ET 模式没读到 EAGAIN 会丢事件，连接挂着不读，缓冲区只进不出，最后挤走页缓存。",
+      "code": "import os, shutil, tempfile, time, subprocess\nimport psutil\n\ntmp = tempfile.mkdtemp(prefix=\"leak_\")\ntry:\n    path = os.path.join(tmp, \"f.bin\")\n    open(path, \"wb\").close()\n    me = psutil.Process()\n\n    h0 = me.num_handles()\n    fds = []\n    try:\n        while True:\n            fds.append(os.open(path, os.O_RDONLY))\n    except OSError as e:\n        print(\"第 %d 次 open 失败: %s (errno %d)\" % (len(fds) + 1, e.strerror, e.errno))\n    print(\"句柄数 %d -> %d, 每个 fd 占一个句柄\" % (h0, me.num_handles()))\n    for fd in fds:\n        os.close(fd)\n    print(\"全部关闭后句柄数 %d\" % me.num_handles())\n\n    h1 = me.num_handles()\n    kids = [subprocess.Popen([\"cmd\", \"/c\", \"exit\"]) for _ in range(8)]\n    time.sleep(0.5)\n    print(\"8 个子进程退出后父进程句柄数 %d -> %d\" % (h1, me.num_handles()))\n    for k in kids:\n        k.wait()\n    print(\"wait() 之后句柄数 %d, 仍存活的子进程 %d\"\n          % (me.num_handles(), sum(1 for k in kids if k.poll() is None)))\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "先看曲线形状再定位：单调上升是泄漏，拐点是抖动，硬顶是 fd/句柄上限。",
+        "上限不是内存：Windows 上 CRT 上限 8192 张 fd，Linux 默认 `ulimit -n` 1024，先看上限再看当前数量。",
+        "换页指标：Linux 看 `/proc/vmstat` 的 pgmajfault，Windows 看 `psutil.swap_memory()` 的 sin/sout 与可用页池一起看。"
+      ],
+      "pitfalls": [
+        "只看 swap 用量判断内存压力：实测分配 2 GB 期间 swap_used 恒定 762 MB，可用内存已经从 6180 MB 掉到 4131 MB。",
+        "以为子进程退出资源就回来了：8 个 `cmd /c exit` 让父进程句柄数 188 -> 206，`wait()` 之后仍是 206，因为 Popen 对象还活着。",
+        "epoll 用 ET 模式却只 read 一次：不读到 EAGAIN 就不再收到事件，连接挂着不读，缓冲区只进不出，最后以「内存上涨 + 抖动」的形式暴露。"
+      ]
+    }
+  ]
+}

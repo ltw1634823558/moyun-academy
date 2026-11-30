@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.13.15.001",
+  "sections": [
+    {
+      "title": "共享计数悄悄少算：竞态的真实形态",
+      "body": "`shared[0] = add(shared[0])` 在字节码层是三步：读值、算新值、写回。三步之间只要发生一次线程切换，两个线程就会从同一个旧值出发，后写回的覆盖先写回的，这次增量永久消失。\n\n实测 40 轮 × 4 线程 × 500 次增量（每轮期望 2000）：同机不同负载下，40 轮里有 8~29 轮丢更新，累计丢 1560~9810 次，即少算 2%~12%。每轮都正常跑完、没抛异常——竞态最贵的地方就在这：它不报错，机器越忙丢得越多。\n\n**一个反直觉的细节**：同一行写成 `shared[0] += 1`，几乎一次都不丢。CPython 不会在这条语句的字节码之间检查切换标志，GIL 让它看起来是原子的。中间夹一次函数调用后竞态立刻显形，因为被调函数的入口（`RESUME`）正是切换检查点。所以\"我用 `+=` 试过没事\"证明不了线程安全。\n\n两条修法都写进代码了：加锁让线程排队进临界区；TLS 让每个线程只碰自己的副本、不用排队，只在合并时碰一次锁。",
+      "code": "import sys, threading\n\nsys.setswitchinterval(1e-6)      # 把切换间隔压到 1 微秒，放大竞态窗口\n\nROUNDS, INCREMENTS, THREADS = 40, 500, 4\n\ndef add(v):\n    return v + 1                 # 一次函数调用 = 一个可能被调度的点\n\ndef race_round():\n    shared = [0]\n    def work():\n        for _ in range(INCREMENTS):\n            shared[0] = add(shared[0])   # 读-算-写回，三步不原子\n    ts = [threading.Thread(target=work) for _ in range(THREADS)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return shared[0]\n\nexpect = THREADS * INCREMENTS\nlost_rounds = total_lost = worst = 0\nfor _ in range(ROUNDS):\n    d = expect - race_round()\n    if d:\n        lost_rounds += 1\n        total_lost += d\n        worst = max(worst, d)\n\nprint(\"expect %d/round | lost rounds %d/%d | total lost %d | worst %d\"\n      % (expect, lost_rounds, ROUNDS, total_lost, worst))\n# 实测：40 轮里 8~29 轮丢更新，累计丢 1560~9810 次；机器越忙丢得越多\n\ndef fixed(kind):\n    shared = [0]\n    local = threading.local()\n    parts = []\n    lk = threading.Lock()\n    bar = threading.Barrier(THREADS)\n    def work():\n        bar.wait()\n        if kind == \"lock\":\n            for _ in range(INCREMENTS):\n                with lk:\n                    shared[0] = add(shared[0])\n        else:\n            local.count = 0                 # 每个线程进来自建一份\n            for _ in range(INCREMENTS):\n                local.count = add(local.count)\n            with lk:\n                parts.append(local.count)   # 只在合并时碰一次锁\n    ts = [threading.Thread(target=work) for _ in range(THREADS)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return (shared[0] if kind == \"lock\" else sum(parts))\n\nfor kind in (\"lock\", \"tls\"):\n    print(\"%-4s total %d (expect %d)\" % (kind, fixed(kind), expect))\n# 实测：lock total 2000 (expect 2000) / tls  total 2000 (expect 2000)",
+      "codeLang": "python",
+      "tips": [
+        "判定竞态不能靠\"跑一遍看看\"：把轮数开到几十轮并统计丢失次数，才看得出概率形态。",
+        "在临界区里插一次函数调用或 IO，往往立刻复现——调度点常藏在调用边界。",
+        "`sys.setswitchinterval(1e-6)` 只是把窗口放大便于观察，永远不要拿它当修法。"
+      ],
+      "pitfalls": [
+        "`shared[0] += 1` 在 CPython 上几乎不丢，就断定代码线程安全；改成 `shared[0] = f(shared[0])` 或换掉 GIL 就崩。",
+        "只在 2 线程下验证过就上线，线程数一多丢更新概率显著上升。",
+        "把\"加锁能过测试\"当成\"逻辑没问题\"：锁只保证原子性，不保证顺序和幂等。"
+      ]
+    },
+    {
+      "title": "threading.local 的副本归线程所有，不归函数所有",
+      "body": "`threading.local()` 的读写按**当前线程**查表：同一个对象 `state`，线程 A 里 `state.tenant` 是 A 写入的值，线程 B 里读到的是 B 自己那份，互不可见；主线程写进去的东西，worker 一个也看不到（实测 `hasattr(state, \"tenant\")` 为 `False`）。副本归线程，不归函数也不归对象。\n\n真正会踩的是\"第一次才设置\"。`if not hasattr(state, \"tenant\"): state.tenant = req[\"tenant\"]` 看着像\"每个任务初始化一次\"，实际是**每个线程初始化一次**。线程池只有一个 worker 时，实测 3 个任务里 2 个被串成了前一个任务的租户（三行全打印 `tenant=A`）——跨租户读到别人的数据，而且没有任何报错。修法是进入就整体覆盖、离开时 `finally` 里删掉。\n\n第二件事是生命周期：副本跟着线程活。实测任务结束后 `weakref` 仍能取到那个 `Session`（`True`），直到 `executor.shutdown()` 线程退出才变 `False`。线程池常驻不关，TLS 缓存的大对象就一直不回收。",
+      "code": "import threading, gc, weakref\nfrom concurrent.futures import ThreadPoolExecutor\n\nstate = threading.local()\n\ndef handle(req):\n    if not hasattr(state, \"tenant\"):     # 看起来像\"每个任务初始化一次\"\n        state.tenant = req[\"tenant\"]\n    return \"task%d -> tenant=%s\" % (req[\"id\"], state.tenant)\n\nreqs = [{\"id\": 1, \"tenant\": \"A\"}, {\"id\": 2, \"tenant\": \"B\"}, {\"id\": 3, \"tenant\": \"C\"}]\n\nwith ThreadPoolExecutor(max_workers=1) as ex:\n    for line in ex.map(handle, reqs):\n        print(line)\n# 实测三行全是 tenant=A：任务 2、3 读到了任务 1 留在 worker 上的副本\n\ndef handle_fixed(req):\n    state.tenant = req[\"tenant\"]         # 每次进入都整体覆盖\n    try:\n        return \"task%d -> tenant=%s\" % (req[\"id\"], state.tenant)\n    finally:\n        del state.tenant                 # 用完清掉，线程回池时是干净的\n\nwith ThreadPoolExecutor(max_workers=1) as ex:\n    for line in ex.map(handle_fixed, reqs):\n        print(line)\n# 实测：task1 -> tenant=A / task2 -> tenant=B / task3 -> tenant=C\n\nprint(\"main thread sees tenant?\", hasattr(state, \"tenant\"))\n# 实测 False：主线程有自己的一份，worker 写的它看不见\n\nclass Session:\n    pass\n\nrefs = []\n\ndef stash():\n    state.sess = Session()\n    refs.append(weakref.ref(state.sess))\n\nex = ThreadPoolExecutor(max_workers=1)\nex.submit(stash).result()\ngc.collect()\nprint(\"after task, session alive?\", refs[0]() is not None)\n# 实测 True：任务结束了，对象还被 worker 线程的 TLS 拿着\nex.shutdown(wait=True)\ngc.collect()\nprint(\"after shutdown, session alive?\", refs[0]() is not None)\n# 实测 False：线程退出，副本随之消失",
+      "codeLang": "python",
+      "tips": [
+        "TLS 里的对象默认不清理；线程池里要么每次进入整体覆盖，要么 `finally` 里显式删。",
+        "请求级上下文是 TLS 的标准用法（Flask 的 `g`、Java 的 RequestContextHolder），但请求结束必须清理。",
+        "协程不换线程：`asyncio` 里多个任务跑在同一线程上共用一份 TLS，那种场景要用 `contextvars`。"
+      ],
+      "pitfalls": [
+        "懒初始化 + 线程池复用，把上一个任务的租户/用户带进下一个请求，越权读数据而不报错。",
+        "把 `threading.local` 当成\"每次函数调用一份\"，多个任务落在同一线程上时互相污染。",
+        "TLS 里缓存大对象而线程永不退出，`weakref` 一直是活的，内存只涨不跌。"
+      ]
+    },
+    {
+      "title": "线程局部存储与锁：语义差别落在每纳秒的账上",
+      "body": "三种手段解决的不是同一件事，选错的代价可以量出来：\n\n- **锁**：把并发改成串行，正确，但每个线程都要排队。\n- **原子操作**：单条指令不可分割（x86 的 `LOCK` 前缀、Java 的 `AtomicInteger`），适合单变量更新。\n- **volatile**（Java）只保证可见性与禁止重排，**不保证 `i++` 原子**——`i++` 是读、加、写三步，两个线程各来一次照样丢更新。Python 没有 volatile，但同款问题在 GIL 下依然存在。\n- **TLS**：根本不共享，所以不需要同步原语。\n\n实测单线程每次增量：裸局部变量 22~28 ns，`threading.local` 属性 73~95 ns（3~3.6 倍），`with lock` 154~196 ns（约 7 倍）。4 线程各做 5 万次：锁版约 158~186 ns/op、总耗时 0.032~0.037 s；TLS 版约 80~92 ns/op、总耗时 0.016~0.018 s——差近一倍，原因不在 TLS 更快，而在它只在最后合并时碰一次锁，争用从 20 万次降到 4 次",
+      "code": "import threading, time\n\nN = 200000\nREP = 3\n\ndef best_ns(fn):\n    best = None\n    for _ in range(REP):\n        t0 = time.perf_counter()\n        fn()\n        dt = time.perf_counter() - t0\n        best = dt if best is None or dt < best else best\n    return best / N * 1e9\n\nlocal = threading.local()\n\ndef plain():\n    x = 0\n    for _ in range(N):\n        x += 1\n    return x\n\ndef tls_one():\n    local.x = 0\n    for _ in range(N):\n        local.x += 1\n    return local.x\n\nlock = threading.Lock()\nshared = [0]\n\ndef locked_one():\n    for _ in range(N):\n        with lock:\n            shared[0] += 1\n\nprint(\"plain local     %6.1f ns/op\" % best_ns(plain))\nprint(\"threading.local %6.1f ns/op\" % best_ns(tls_one))\nprint(\"lock, 1 thread  %6.1f ns/op\" % best_ns(locked_one))\n# 实测：22.7~28.0 / 73.8~95.0 / 154.3~196.0 ns/op\n\nPER = N // 4\ntl = threading.local()\nmerged = []\n\ndef worker_lock():\n    for _ in range(PER):\n        with lock:\n            shared[0] += 1\n\ndef worker_tls():\n    tl.total = 0                 # 每线程一份，不需要同步\n    for _ in range(PER):\n        tl.total += 1\n    with lock:                   # 只在合并这一步用锁\n        merged.append(tl.total)\n\ndef run(fn):\n    merged.clear()\n    shared[0] = 0\n    ts = [threading.Thread(target=fn) for _ in range(4)]\n    t0 = time.perf_counter()\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return time.perf_counter() - t0\n\nfor name, fn, total in ((\"lock\", worker_lock, lambda: shared[0]),\n                        (\"tls\", worker_tls, lambda: sum(merged))):\n    best = min(run(fn) for _ in range(REP))\n    print(\"4 threads %-4s %6.1f ns/op total=%.3fs sum=%d\"\n          % (name, best / N * 1e9, best, total()))\n# 实测：lock 159.2~186.2 ns/op total=0.032~0.037s sum=200000\n#       tls   80.2~92.0 ns/op total=0.016~0.018s sum=200000",
+      "codeLang": "python",
+      "tips": [
+        "TLS 版比锁版快一倍的关键是\"只在最后合并一次\"：把临界区按批做，而不是按次做。",
+        "单变量计数优先用语言自带的原子类型，不要用锁再包一层。",
+        "开销顺序：裸变量 < TLS 属性 < 无争用锁；争用一上来，锁的代价由等待时间主导，涨得比常数项快得多。"
+      ],
+      "pitfalls": [
+        "以为 `volatile` 能保证 `i++` 线程安全（Java 高频误判，实际要 `AtomicInteger` 或 `synchronized`）。",
+        "用 TLS 替掉本来该共享的统计状态，结果每个线程各算一份，总数永远对不上。",
+        "锁包住的语句里夹着 IO 或远程调用，持锁时间被网络放大，吞吐断崖下跌。"
+      ]
+    },
+    {
+      "title": "可扩展性算例：Amdahl、64 字节缓存行与队列背压",
+      "body": "Amdahl：`S(n) = 1 / (s + (1-s)/n)`，`s` 是只能串行的那部分占比。\n\n用实测反推：TLS 计数 1 线程 0.012~0.014 s、4 线程 0.012~0.017 s，加速比在 **0.84~1.06** 之间（±10% 全是噪声），反解出 `s` 在 92%~125%——纯 Python 计算在 GIL 下没有并行份额，加线程只多出切换开销，所以\"换线程池治 CPU 密集\"是无效优化。串行只占 5% 时：n=4 得 3.48 倍、n=8 得 5.93 倍、n=16 得 9.14 倍，上限 20 倍。\n\n**伪共享**：缓存行 64 字节，能装 8 个 int64。两线程各写相邻计数器时落在同一行，每次写都要让整行失效再搬过来。4 线程各写 100 万次 → 400 万次行转移 × 64 B ≈ **244 MB** 额外流量；每个计数器独占一行则是 0。Java 用 `@Contended` 补填充，Python 靠分片。\n\n**背压**：无界队列里生产者在 0.002 s 内塞进 2000 个任务（峰值 2000），内存随流量涨；`maxsize=2` 时同样 2000 个任务，生产者被阻塞 1.13~1.18 s（峰值 2）。总时间几乎一样（都在 1.13~1.19 s），区别只是\"堆在内存里\"还是\"压在生产者身上\"。",
+      "code": "import threading, time, queue\n\nN = 160000\nREP = 3\nlock = threading.Lock()\ntl = threading.local()\nmerged = []\n\ndef run(threads):\n    n = N // threads\n    def work():\n        tl.c = 0\n        for _ in range(n):\n            tl.c += 1\n        with lock:\n            merged.append(tl.c)\n    merged.clear()\n    ts = [threading.Thread(target=work) for _ in range(threads)]\n    t0 = time.perf_counter()\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return time.perf_counter() - t0\n\ntimes = {n: min(run(n) for _ in range(REP)) for n in (1, 2, 4)}\nS = times[1] / times[4]\ns = (1 / S - 1 / 4) / (1 - 1 / 4)          # 由实测加速比反解 Amdahl 的串行比例\nprint(\"T1=%.3fs T2=%.3fs T4=%.3fs S4=%.2f serial=%.0f%%\"\n      % (times[1], times[2], times[4], S, s * 100))\n# 实测：T1=0.012~0.014s T4=0.012~0.017s S4=0.84~1.06 serial=92~125%\n\nfor n in (4, 8, 16):                        # 若串行只占 5% 的算例\n    print(\"s=5%% n=%2d -> %.2fx\" % (n, 1 / (0.05 + 0.95 / n)))\n# 实测：3.48x / 5.93x / 9.14x\n\nwrites = 4 * 1000000\nprint(\"cache line 64B holds %d int64; %d writes -> %.0f MB traffic\"\n      % (64 // 8, writes, writes * 64 / 1024 / 1024))\n# 实测：cache line 64B holds 8 int64; 4000000 writes -> 244 MB traffic\n\ndef produce(maxsize):\n    q = queue.Queue(maxsize=maxsize)\n    blocked = [0.0]\n    peak = [0]\n    def producer():\n        for i in range(2000):\n            t0 = time.perf_counter()\n            q.put(i)\n            blocked[0] += time.perf_counter() - t0\n            peak[0] = max(peak[0], q.qsize())\n        q.put(None)\n    def consumer():\n        while True:\n            item = q.get()\n            if item is None:\n                return\n            time.sleep(0.0002)\n    p = threading.Thread(target=producer)\n    c = threading.Thread(target=consumer)\n    t0 = time.perf_counter()\n    p.start(); c.start(); p.join(); c.join()\n    return time.perf_counter() - t0, blocked[0], peak[0]\n\nfor maxsize in (0, 2):\n    total, blocked, peak = produce(maxsize)\n    print(\"maxsize=%d total=%.3fs producer_blocked=%.3fs peak_qsize=%d\"\n          % (maxsize, total, blocked, peak))\n# 实测：maxsize=0 total=1.13~1.19s blocked=0.001~0.002s peak=2000\n#       maxsize=2 total=1.14~1.19s blocked=1.13~1.18s peak=2",
+      "codeLang": "python",
+      "tips": [
+        "算加速比之前先测 T1 和 T4，再用反解出的 s 判断瓶颈在算法还是在运行时。",
+        "伪共享只能靠\"让热点数据不共享缓存行\"解决：填充、分片、每线程副本，三者都不是靠加锁。",
+        "有界队列不是变慢，是把内存风险换成延迟；要同时监控生产者阻塞时间和队列深度。"
+      ],
+      "pitfalls": [
+        "拿线程池去优化 CPU 密集的 Python：实测加速比 0.84~1.03，复杂度白加。",
+        "以为 Amdahl 里把 n 调大就能线性扩展：串行 5% 时 n=16 只有 9.14 倍，上限 20 倍。",
+        "用无界队列当缓冲，峰值时任务对象把内存撑爆，表现是 OOM 而不是变慢。"
+      ]
+    },
+    {
+      "title": "四种真实故障：死锁、线程池打满、限流误伤",
+      "body": "**死锁**：两个线程反序加锁，且 `acquire()` 不带超时。实测 `join(0.5)` 之后两个线程仍然 `alive`（2/2），程序不报错，只是永久停在那里——线上表现是接口不返回、CPU 很低。要么统一加锁顺序，要么全部 `acquire(timeout=...)`；带超时后死锁会退化成\"每次牺牲一个受害者\"（实测交叉加锁时 T1 放弃后 T2 反而拿到了锁）。\n\n**线程池打满**：4 个 worker 都在等第 5 个参与者，排队的第 5 个任务永远上不了场——实测 5 个任务 5 个超时、耗时 0.41 s；`max_workers=5` 之后 0 超时、5 个通过。worker 内再向同一个池 `submit` 并同步等结果是它的变种：池满时嵌套任务只能排队，外层先超时。\n\n**限流误伤**：配额做成全局计数，先到的线程把 3 个额度吃干，另外两个租户拿到 0（实测总放行 3/15）；把配额放进 TLS 变成每线程一份，三个租户各 3 个、合计 9。代码只改了一处，语义从\"公平分配\"变成\"谁先到谁赢\"，监控看不出异常。\n\n共同点：不抛异常，只在压力下出现。并发代码的验收标准不是\"跑通了\"，而是\"最坏时怎么表现\"。",
+      "code": "import threading, time\nfrom concurrent.futures import ThreadPoolExecutor\n\n# 1) 真死锁：两个线程反序加锁，而且不带超时\na, b = threading.Lock(), threading.Lock()\nbar = threading.Barrier(2)\n\ndef grab(first, second):\n    bar.wait()\n    first.acquire()\n    time.sleep(0.02)\n    second.acquire()             # 永远等不到\n\nt1 = threading.Thread(target=grab, args=(a, b), daemon=True)\nt2 = threading.Thread(target=grab, args=(b, a), daemon=True)\nt1.start(); t2.start()\nt1.join(0.5); t2.join(0.5)\nprint(\"cross order alive after join(0.5): %d / 2\"\n      % (int(t1.is_alive()) + int(t2.is_alive())))\n# 实测：2 / 2 —— 两个线程都卡死，进程退出时才被丢弃\n\n# 2) 线程池打满：worker 都在等第 5 个参与者，排队的任务永远上不了场\ndef pool_test(workers, parties):\n    gate = threading.Barrier(parties)\n    pool = ThreadPoolExecutor(max_workers=workers)\n    def task(i):\n        try:\n            gate.wait(timeout=0.4)\n            return \"passed\"\n        except threading.BrokenBarrierError:\n            return \"timeout\"\n    t0 = time.perf_counter()\n    futs = [pool.submit(task, i) for i in range(parties)]\n    res = [f.result() for f in futs]   # 先全部提交，再等结果\n    el = time.perf_counter() - t0\n    pool.shutdown(wait=True)\n    return res.count(\"timeout\"), res.count(\"passed\"), el\n\nfor workers in (4, 5):\n    to, ok, el = pool_test(workers, 5)\n    print(\"workers=%d parties=5 -> timeout=%d passed=%d elapsed=%.2fs\"\n          % (workers, to, ok, el))\n# 实测：workers=4 -> timeout=5 passed=0 elapsed=0.41s\n#       workers=5 -> timeout=0 passed=5 elapsed=0.00s\n\n# 3) 限流误伤：全局配额被先到的线程吃干，每线程（每租户）配额才是本意\ndef quota(per_thread):\n    lk = threading.Lock()\n    shared = [3]\n    local = threading.local()\n    got = {}\n    def worker(name):\n        local.left = 3\n        n = 0\n        for _ in range(5):\n            with lk:\n                if per_thread:\n                    if local.left > 0:\n                        local.left -= 1\n                        n += 1\n                elif shared[0] > 0:\n                    shared[0] -= 1\n                    n += 1\n        got[name] = n\n    ts = [threading.Thread(target=worker, args=(\"t%d\" % i,)) for i in range(3)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return got, sum(got.values())\n\nfor per_thread in (False, True):\n    got, total = quota(per_thread)\n    print(\"per_thread=%-5s %s total=%d of 15\" % (per_thread, got, total))\n# 实测：global     {'t0': 3, 't1': 0, 't2': 0} total=3 of 15\n#       per_thread {'t0': 3, 't1': 3, 't2': 3} total=9 of 15",
+      "codeLang": "python",
+      "tips": [
+        "所有 `acquire` 都带超时：死锁会退化成可观测的超时错误，而不是无声挂死。",
+        "禁止在池内任务里向同一个池嵌套提交并同步等结果；要嵌套就单独建池或改成异步组合。",
+        "写配额/限流前先问\"维度是什么\"：全局、每租户、每线程是三个完全不同的东西。"
+      ],
+      "pitfalls": [
+        "不同代码路径的加锁顺序不一致（A→B 与 B→A），只在并发高峰才死锁，测试环境永远复现不了。",
+        "`ThreadPoolExecutor` 默认队列无界，任务堆积不报错，只表现为延迟一路飙升。",
+        "拿全局计数器当限流器，压测时单个租户打满配额、其他租户全 0，而监控上看不出异常。"
+      ]
+    }
+  ]
+}

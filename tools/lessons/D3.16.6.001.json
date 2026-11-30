@@ -1,0 +1,83 @@
+{
+  "kp_id": "D3.16.6.001",
+  "sections": [
+    {
+      "title": "git branch 只造不切，switch -c 一步造完就站上去",
+      "body": "**`git branch feat` 只造引用，不搬 HEAD**。实测建完之后 `git branch --show-current` 输出的还是 `main`：你以为在 feat 上改的代码，提交后全落在 main 线上，事后只能 `reset` 或 `cherry-pick` 收场。\n\n`git switch -c feat` 把两步压成一次：先在 `refs/heads/feat` 建一个指向当前 HEAD 提交的引用，再把 HEAD 换成它。省下的不是按键，而是「建了没切」这个中间态。\n\n老教程的 `git checkout -b feat` 效果相同，但 checkout 兼管两件事。实测 `git switch -- f.txt` 报 `fatal: invalid reference: f.txt`（128），而 `git checkout -- f.txt` 退出 0 并把文件还原了——同一串参数指向不同对象。Git 2.23 拆出 switch 正是为堵这个坑。本机 git 2.56.0.windows.4.niugit 的 `switch -h` 里 `-c` 写作 `--[no-]create`。",
+      "code": "import os, shutil, subprocess, tempfile\n\nGIT = [\"git\", \"-c\", \"user.name=t\", \"-c\", \"user.email=t@t\"]\n\ndef run(repo, *args):\n    p = subprocess.run(GIT + list(args), cwd=repo, capture_output=True, text=True,\n                       encoding=\"utf-8\", errors=\"replace\")\n    return p.returncode, (p.stdout + p.stderr).strip()\n\nroot = tempfile.mkdtemp(prefix=\"d3166_\")\ntry:\n    repo = os.path.join(root, \"repo\")\n    run(root, \"init\", \"-q\", \"-b\", \"main\", \"repo\")\n    with open(os.path.join(repo, \"f.txt\"), \"w\") as f:\n        f.write(\"one\\n\")\n    run(repo, \"add\", \"f.txt\")\n    run(repo, \"commit\", \"-qm\", \"c1\")\n\n    # 只造引用：退出码 0，HEAD 却一动不动（实测仍是 main）\n    print(\"branch feat       ->\", run(repo, \"branch\", \"feat\"))\n    print(\"HEAD after branch ->\", run(repo, \"branch\", \"--show-current\")[1])\n\n    # 真正切换：这一步 HEAD 才变成 feat\n    print(\"switch feat       ->\", run(repo, \"switch\", \"feat\"))\n    print(\"HEAD after switch ->\", run(repo, \"branch\", \"--show-current\")[1])\nfinally:\n    shutil.rmtree(root, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "`git switch -c <名>` 的 `-c` 是 `--create`：新建引用 + 搬 HEAD 一次做完；`git switch <名>` 只搬 HEAD，遇到不存在的分支直接失败。",
+        "起点不是当前提交时把起点写在后面：`git switch -c hotfix main`，等价于「从 main 建 hotfix 并切过去」，比先 switch 再 branch 少一次 HEAD 抖动。",
+        "新代码里用 `switch` / `restore`，只在需要兼容 Git 2.22 及更老的机器时才退回 `checkout`。"
+      ],
+      "pitfalls": [
+        "把 `git branch feat` 当成「建并切」：实测建完后 `branch --show-current` 仍是 main，接着写的提交全部记在 main 上。",
+        "用 `git switch -- f.txt` 想还原单个文件：实测 `fatal: invalid reference: f.txt`，退出码 128；还原文件要用 `git restore f.txt` 或 `git checkout -- f.txt`。",
+        "以为 `switch` 和 `checkout` 完全等价，脚本里混着写：`git checkout nosuch` 报 `error: pathspec 'nosuch' did not match any file(s) known to git`（退出码 1），`git switch nosuch` 报 `fatal: invalid reference: nosuch`（退出码 128），按退出码分支的脚本会走错路。"
+      ]
+    },
+    {
+      "title": "-c 撞名就失败，大写 -C 会悄悄重置旧分支",
+      "body": "两个选项只差一个字母，语义差一个「覆盖」。实测小写 `git switch -c dev` 建过一次后再执行，退出码 128，原文 `fatal: a branch named 'dev' already exists`；`git checkout -b dev` 报同一句、同一退出码——这是引用层拒绝重名，与命令无关。\n\n大写 `git switch -C dev` 退出 0，输出 `Switched to and reset branch 'dev'`，dev 的尖端从 `0443949` 变成 `0a09a44`。只属于旧分支的提交就此变成孤儿，reflog 之外找不回来。CI 里反复执行 `git switch -C preview` 正是这个后果：每次构建覆盖上一版，退出码 0 让流水线看着是成功的。\n\n第三种需求是只搬引用不切过去：`git branch -f dev main` 实测退出 0、无输出，`branch --show-current` 仍是 main。它常被误当 `-C` 的替代品，但 `-C` 顺带搬走了 HEAD。",
+      "code": "import os, shutil, subprocess, tempfile\n\nGIT = [\"git\", \"-c\", \"user.name=t\", \"-c\", \"user.email=t@t\", \"-c\", \"init.defaultBranch=main\"]\n\ndef run(repo, *args):\n    p = subprocess.run(GIT + list(args), cwd=repo, capture_output=True, text=True,\n                       encoding=\"utf-8\", errors=\"replace\")\n    return p.returncode, (p.stdout + p.stderr).strip()\n\nroot = tempfile.mkdtemp(prefix=\"d3166_\")\ntry:\n    repo = os.path.join(root, \"repo\")\n    run(root, \"init\", \"-q\", \"repo\")\n    open(os.path.join(repo, \"f.txt\"), \"w\").write(\"one\\n\")\n    run(repo, \"add\", \"f.txt\")\n    run(repo, \"commit\", \"-qm\", \"c1\")\n\n    # 1) 小写 -c 只新建：同名第二次直接失败，退出码 128\n    print(\"switch -c dev    ->\", run(repo, \"switch\", \"-c\", \"dev\"))\n    print(\"switch -c dev #2 ->\", run(repo, \"switch\", \"-c\", \"dev\"))\n    print(\"checkout -b dev  ->\", run(repo, \"checkout\", \"-b\", \"dev\"))\n\n    # 2) 大写 -C 强制重置再切过去，退出码 0，旧分支尖端被覆盖\n    open(os.path.join(repo, \"f.txt\"), \"w\").write(\"two\\n\")\n    run(repo, \"commit\", \"-qam\", \"c2\")\n    run(repo, \"switch\", \"main\")\n    print(\"dev before -C    ->\", run(repo, \"rev-parse\", \"--short\", \"dev\")[1])\n    print(\"switch -C dev    ->\", run(repo, \"switch\", \"-C\", \"dev\"))\n    print(\"dev after  -C    ->\", run(repo, \"rev-parse\", \"--short\", \"dev\")[1])\n\n    # 3) 只想搬引用不想切过去：branch -f 退出 0，HEAD 原地不动\n    run(repo, \"switch\", \"main\")\n    print(\"branch -f dev main ->\", run(repo, \"branch\", \"-f\", \"dev\", \"main\"))\n    print(\"HEAD still         ->\", run(repo, \"branch\", \"--show-current\")[1])\nfinally:\n    shutil.rmtree(root, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "`-c` 是 create（同名即失败），`-C` 是 force-create（同名则重置），判断标准只有一个：这条分支上已有的提交要不要保留。",
+        "只想把某分支指到别处、人还留在当前分支上，用 `git branch -f <分支> <起点>`，不要用 `-C`。",
+        "脚本里建分支前先 `git rev-parse --verify --quiet refs/heads/<名>` 判断存在性，把「已存在」当正常分支处理，而不是靠 `-C` 硬压。"
+      ],
+      "pitfalls": [
+        "把 `-c` 写成 `-C`：实测 dev 从 0443949 被重置到 0a09a44，退出码还是 0，旧提交悄悄丢失。",
+        "在 CI 里重复跑 `git switch -C preview`：每次构建都把 preview 指到最新提交，上一版内容无处可回滚。",
+        "以为 `git branch -f dev main` 会切到 dev：实测 HEAD 仍停在 main，后续提交还是落在 main 上。"
+      ]
+    },
+    {
+      "title": "起点是第三个参数：分支从哪个提交长出来",
+      "body": "`git switch -c` 的完整形态是 `git switch -c <新分支> <起点>`，省略起点才默认当前 HEAD。实测 `git switch -c hotfix main` 后 hotfix 与 main 同指 `ac3eebb`，HEAD 已是 hotfix——建和切一步完成，不存在「人还在 main 上」的窗口。\n\n空仓库是新手的第一个坑。`git init` 后立刻 `git branch dev`，实测退出 128，原文 `fatal: not a valid object name: 'main'`——报的是 main 不是 dev，因为 `git branch` 要拿 HEAD 指向的提交当起点，而它还没有任何提交。同样空仓库里 `git switch -c dev` 却退出 0：switch 允许「未出生分支」，只把 HEAD 改写成 `refs/heads/dev`，不要求此刻能解析成对象。",
+      "code": "import os, shutil, subprocess, tempfile\n\nGIT = [\"git\", \"-c\", \"user.name=t\", \"-c\", \"user.email=t@t\", \"-c\", \"init.defaultBranch=main\"]\n\ndef run(repo, *args):\n    p = subprocess.run(GIT + list(args), cwd=repo, capture_output=True, text=True,\n                       encoding=\"utf-8\", errors=\"replace\")\n    return p.returncode, (p.stdout + p.stderr).strip()\n\nroot = tempfile.mkdtemp(prefix=\"d3166_\")\ntry:\n    # 1) 空仓库：一个提交都没有，git branch 找不到可指的起点\n    empty = os.path.join(root, \"empty\")\n    run(root, \"init\", \"-q\", \"empty\")\n    print(\"empty branch dev    ->\", run(empty, \"branch\", \"dev\"))\n    print(\"empty switch -c dev ->\", run(empty, \"switch\", \"-c\", \"dev\"))\n\n    # 2) 有提交之后：起点写在名字后面\n    repo = os.path.join(root, \"repo\")\n    run(root, \"init\", \"-q\", \"repo\")\n    open(os.path.join(repo, \"f.txt\"), \"w\").write(\"one\\n\")\n    run(repo, \"add\", \"f.txt\")\n    run(repo, \"commit\", \"-qm\", \"c1\")\n    run(repo, \"switch\", \"-c\", \"dev\")\n    open(os.path.join(repo, \"f.txt\"), \"w\").write(\"two\\n\")\n    run(repo, \"commit\", \"-qam\", \"c2\")\n    run(repo, \"switch\", \"main\")\n    print(\"dev vs main        ->\", run(repo, \"rev-parse\", \"--short\", \"dev\")[1],\n          run(repo, \"rev-parse\", \"--short\", \"main\")[1])\n    print(\"switch -c hotfix main ->\", run(repo, \"switch\", \"-c\", \"hotfix\", \"main\")[0],\n          \"hotfix=\", run(repo, \"rev-parse\", \"--short\", \"hotfix\")[1],\n          \"HEAD=\", run(repo, \"branch\", \"--show-current\")[1])\nfinally:\n    shutil.rmtree(root, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "起点可以是分支名、tag、提交哈希或 `origin/xxx`：`git switch -c fix 3f2a1c9` 从历史某个提交开新分支，用来补旧版本的热修。",
+        "空仓库里 `git branch` 会失败（`not a valid object name`），`git switch -c` 不会；初始化脚本一律用后者或 `git init -b <名>`。",
+        "起点写远程跟踪分支（`origin/feature`）时上游会自动配好，写本地分支则不配——见后一节。"
+      ],
+      "pitfalls": [
+        "在空仓库里用 `git branch dev` 打底：实测 `fatal: not a valid object name: 'main'`，退出码 128，脚本 set -e 时直接中断。",
+        "想从 main 拉新分支却忘了写起点：如果此刻人在 dev 上，`git switch -c hotfix` 就从 dev 长出来，hotfix 里带着 dev 未合并的提交。",
+        "把起点写成相对引用 `HEAD~3` 又没核对：新分支少了最近 3 个提交，编译不过却找不到原因。"
+      ]
+    },
+    {
+      "title": "起点是远程分支时，switch -c 顺手把上游也配了",
+      "body": "这是 `switch -c` 最容易被忽略的副作用：起点写成远程跟踪分支时，新分支自动 track 它。实测在 clone 出来的仓库里 `git switch -c local1 origin/feature` 退出 0，输出两行——先 `branch 'local1' set up to track 'origin/feature'.` 再 `Switched to a new branch 'local1'`；`git rev-parse --abbrev-ref local1@{u}` 拿到 `origin/feature`。\n\n加 `--no-track` 就没有上游：`git switch -c local2 --no-track origin/feature` 退出 0，但 `local2@{u}` 报 `fatal: no upstream configured for branch 'local2'`（128）。起点是当前 HEAD 的 `git switch -c plain` 同样不配。\n\n自动跟踪在 fork 工作流里会咬人：从 `origin/main` 拉分支做实验，随手 `git push` 就把实验提交推到共享主干；建分支时加 `--no-track` 才安全。",
+      "code": "import os, shutil, subprocess, tempfile\n\nGIT = [\"git\", \"-c\", \"user.name=t\", \"-c\", \"user.email=t@t\", \"-c\", \"init.defaultBranch=main\"]\n\ndef run(repo, *args):\n    p = subprocess.run(GIT + list(args), cwd=repo, capture_output=True, text=True,\n                       encoding=\"utf-8\", errors=\"replace\")\n    return p.returncode, (p.stdout + p.stderr).strip()\n\nroot = tempfile.mkdtemp(prefix=\"d3166_\")\ntry:\n    origin = os.path.join(root, \"origin\")\n    run(root, \"init\", \"-q\", \"origin\")\n    open(os.path.join(origin, \"f.txt\"), \"w\").write(\"one\\n\")\n    run(origin, \"add\", \"f.txt\")\n    run(origin, \"commit\", \"-qm\", \"c1\")\n    run(origin, \"switch\", \"-c\", \"feature\")\n    run(origin, \"commit\", \"-q\", \"--allow-empty\", \"-m\", \"c2\")\n    run(origin, \"switch\", \"main\")\n\n    clone = os.path.join(root, \"clone\")\n    run(root, \"clone\", \"-q\", \"origin\", \"clone\")\n\n    # 起点是远程跟踪分支 -> 上游自动配好\n    print(\"switch -c local1 origin/feature ->\",\n          run(clone, \"switch\", \"-c\", \"local1\", \"origin/feature\")[0],\n          \"upstream=\", run(clone, \"rev-parse\", \"--abbrev-ref\", \"local1@{u}\")[1])\n    # 加 --no-track 就不配\n    print(\"switch -c local2 --no-track     ->\",\n          run(clone, \"switch\", \"-c\", \"local2\", \"--no-track\", \"origin/feature\")[0],\n          \"upstream=\", run(clone, \"rev-parse\", \"--abbrev-ref\", \"local2@{u}\"))\n    # 起点是本地分支 -> 也不配\n    print(\"switch -c plain                 ->\",\n          run(clone, \"switch\", \"-c\", \"plain\")[0],\n          \"upstream=\", run(clone, \"rev-parse\", \"--abbrev-ref\", \"plain@{u}\")[1])\nfinally:\n    shutil.rmtree(root, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "起点是 `origin/xxx` 这类远程跟踪分支时才自动配上游；起点是本地分支或省略起点，都不配。",
+        "不想继承上游就加 `--no-track`，fork 工作流、临时实验分支都该加，防止 `git push` 推错远端。",
+        "用 `git branch -vv` 检查上游：输出里方括号为空的分支就是没有 track 的。"
+      ],
+      "pitfalls": [
+        "从 `origin/main` 建本地分支后直接 `git push`：上游已指向 `origin/main`，实验提交被推到共享主干。",
+        "以为 `git switch -c` 总会配上游：实测 `switch -c plain` 后 `plain@{u}` 报 `fatal: no upstream configured`，退出码 128。",
+        "在已跟踪的分支上 `git pull` 前不核对上游：`git branch -vv` 显示的上游是旧远程时，拉下来的是别人分支的提交。"
+      ]
+    },
+    {
+      "title": "工作区不干净也能切，但未跟踪文件冲突会整体中止",
+      "body": "新建分支不要求工作区干净，因为新引用指向的就是当前提交，文件树没变。实测改了 f.txt 不提交，`git switch -c wip` 退出 0 输出 `Switched to a new branch 'wip'`，`git status --porcelain` 仍是 `M f.txt`——改动被原封不动带到 wip 上，这是特性不是 bug，也意味着「先开分支再提交」会把脏改动带到错误分支。\n\n真正会中止的是另一种：目标分支里的同名文件会覆盖你未跟踪的文件。实测在 main 上写未跟踪的 g.txt，再 `git switch side`（side 里 g.txt 已跟踪），退出 1，原文 `error: The following untracked working tree files would be overwritten by checkout: g.txt ... Aborting`，HEAD 停在 main。报错里仍写着 checkout——switch 底下还是那套检出逻辑。\n\n还有大小写：Windows 上 `core.ignorecase` 实测为 `true`，建过 dev 后再 `git switch -c DEV` 退出 128，`for-each-ref` 里只有 dev；Linux 上同样两行会真的建出两个分支。",
+      "tips": [
+        "`switch -c` 不检查工作区是否干净，脏改动会跟着你走；要留在原分支就先 `git stash`，切完再 `git stash pop`。",
+        "未跟踪文件被目标分支覆盖时切换会整体中止（退出码 1），删掉或挪走那个文件再切，别用 `-f` 硬来。",
+        "跨平台脚本里的分支名统一用小写加连字符，避开 `core.ignorecase` 带来的 `dev` / `DEV` 撞名。"
+      ],
+      "pitfalls": [
+        "带着一堆未提交改动 `git switch -c` 开新分支，以为改动留在原分支：实测 `status` 显示 `M f.txt` 跟到了新分支上。",
+        "在 Windows 上建 `feature/Fix` 和 `feature/fix` 两个分支：第二个直接被判重名（`core.ignorecase=true`），推送后与 Linux 同事的分支对不上。",
+        "遇到未跟踪文件冲突就加 `-f`：未跟踪文件被直接覆盖，内容再也找不回来。"
+      ]
+    }
+  ]
+}

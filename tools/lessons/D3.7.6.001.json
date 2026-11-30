@@ -1,0 +1,82 @@
+{
+  "kp_id": "D3.7.6.001",
+  "sections": [
+    {
+      "title": "同一句 WHERE，两种索引列序：先读计划里的 TEMP B-TREE",
+      "body": "场景先落地：200000 行的表，`st`（状态，10 个取值）、`rg`（地区，10 个取值）、`ts`（时间，散列分布），高频查询是「某状态某地区，按时间升序」。为 `WHERE st=? AND rg=? ORDER BY ts` 建 `(st,rg,ts)`，计划是 `SEARCH t USING INDEX idx (st=? AND rg=?)`，没有 `USE TEMP B-TREE FOR ORDER BY`，本例 2.6 ms。\n\n列序换成 `(st,ts,rg)`，同一条查询变成 `SEARCH t USING INDEX idx (st=?)`：只有第一列被用上，`rg` 逐行筛，扫的是 20000 行而不是 2000 行，3.0 ms。\n\n判据只有一句：**索引的读取顺序就是键的书写顺序**。等值条件把前缀钉死之后，紧接着的那一列才拥有全局有序。所以判断「这条索引能不能免排序」，不是看 WHERE 里出现了哪些列，而是看 ORDER BY 的第一列是不是等值列之后的下一列。",
+      "code": "\"\"\"同一张表、同一句 ORDER BY: 索引键的顺序决定要不要建临时 B 树。\"\"\"\n\nimport sqlite3\nimport time\n\nROWS = 200000\nDDL = \"\"\"\nCREATE TABLE t (id INTEGER PRIMARY KEY, st INT, rg INT, ts INT, pad TEXT);\nWITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM s WHERE i < 199999)\nINSERT INTO t SELECT i, i%10, (i/10)%10, (i*7919)%100003, printf('pad-%08d', i) FROM s;\n\"\"\"\n\n\ndef bench(index_sql, query, times=20):\n    con = sqlite3.connect(\":memory:\")\n    con.executescript(DDL)\n    con.execute(index_sql)\n    plan = \" ;; \".join(r[-1] for r in con.execute(\"EXPLAIN QUERY PLAN \" + query))\n    rows = len(con.execute(query).fetchall())\n    t0 = time.perf_counter()\n    for _ in range(times):\n        con.execute(query).fetchall()\n    ms = (time.perf_counter() - t0) * 1000 / times\n    con.close()\n    return plan, rows, ms\n\n\nQ_AND = \"SELECT id, pad FROM t WHERE st=5 AND rg=3 ORDER BY ts\"\nQ_ST = \"SELECT id, pad FROM t WHERE st=5 ORDER BY ts\"\n\nprint(\"表 %d 行, 内存库, 每句 20 次取平均\" % ROWS)\nfor label, idx in ((\"idx(st,rg,ts)\", \"CREATE INDEX idx ON t(st,rg,ts)\"),\n                   (\"idx(st,ts,rg)\", \"CREATE INDEX idx ON t(st,ts,rg)\")):\n    print()\n    print(label)\n    for name, q in ((\"AND+ORDER BY\", Q_AND), (\"st+ORDER BY\", Q_ST)):\n        plan, rows, ms = bench(idx, q)\n        mark = \"TEMP B-TREE\" if \"TEMP B-TREE\" in plan else \"no-sort\"\n        print(\"  %-13s rows=%-6d %6.2f ms  [%s]\" % (name, rows, ms, mark))\n        print(\"    %s\" % plan)\n",
+      "codeLang": "python",
+      "tips": [
+        "计划里出现 `USE TEMP B-TREE FOR ORDER BY` 就说明这份 ORDER BY 没吃到索引顺序，先改索引列序，别急着调缓存参数。",
+        "等值列全部钉死之后，索引里紧跟其后的那一段才有序；ORDER BY 的列序要与这一段完全一致。",
+        "下结论看计划文本，看性能再记毫秒：同一条查询两次跑可能是 2.45 ms 和 2.59 ms，计划一个字都不变。"
+      ],
+      "pitfalls": [
+        "为 `WHERE st=? AND rg=? ORDER BY ts` 只建 `(st,ts)`：`rg` 不在键里，虽然免排序却要把 `st` 的 20000 行全扫一遍筛 `rg`，比 `(st,rg,ts)` 的 2000 行慢。",
+        "以为「索引覆盖了 WHERE 里的每一列」就够：`(st,ts,rg)` 三列都在，但 `ts` 挡在 `rg` 前面，`AND+ORDER BY` 只能定位到 `st`，从 2.6 ms 变成 3.0 ms。"
+      ]
+    },
+    {
+      "title": "等值列可以换序，范围列一出现就把顺序切断",
+      "body": "等值列之间没有先后。`(st,rg,ts)` 与 `(rg,st,ts)` 对 `WHERE st=? AND rg=? ORDER BY ts` 都免排序，计划分别写成 `(st=? AND rg=?)` 和 `(rg=? AND st=?)`，1.96 ms 对 1.88 ms。两列都被等值钉死，谁在前只影响索引体积。\n\n范围会切断顺序。同一句把 `rg=3` 改成 `rg>3`，候选行从 2000 涨到 12000：`(st,rg,ts)` 的计划变成 `SEARCH t USING INDEX idx (st=? AND rg>?)` **加** `USE TEMP B-TREE FOR ORDER BY`——`rg` 一旦是范围，`ts` 在索引里只保证「每个 rg 内部有序」，跨 rg 就乱了。把排序列提到范围列之前，`(st,ts,rg)` 立刻恢复免排序。\n\n方向要看数据：本例 13.87 ms（带排序）对 13.20 ms（免排序），差别被「多扫 8000 行去筛 `rg>3`」吃掉。所以「有没有 TEMP B-TREE」只是判据之一，真正要比的是「过滤后行数 × 每行成本」；候选行本来就少时，不值得为消掉 btree 去动索引。",
+      "code": "\"\"\"等值列可以换序; 一旦某列变成范围条件, 它后面的列立刻失去顺序。\"\"\"\n\nimport sqlite3\nimport time\n\nDDL = \"\"\"\nCREATE TABLE t (id INTEGER PRIMARY KEY, st INT, rg INT, ts INT, pad TEXT);\nWITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM s WHERE i < 199999)\nINSERT INTO t SELECT i, i%10, (i/10)%10, (i*7919)%100003, printf('pad-%08d', i) FROM s;\n\"\"\"\n\n\ndef bench(index_sql, query, times=20):\n    con = sqlite3.connect(\":memory:\")\n    con.executescript(DDL)\n    con.execute(index_sql)\n    plan = \" ;; \".join(r[-1] for r in con.execute(\"EXPLAIN QUERY PLAN \" + query))\n    rows = len(con.execute(query).fetchall())\n    t0 = time.perf_counter()\n    for _ in range(times):\n        con.execute(query).fetchall()\n    ms = (time.perf_counter() - t0) * 1000 / times\n    con.close()\n    return rows, plan, ms\n\n\ndef show(label, index_sql, query):\n    rows, plan, ms = bench(index_sql, query)\n    mark = \"TEMP B-TREE\" if \"TEMP B-TREE\" in plan else \"no-sort\"\n    print(\"%-24s rows=%-5d %6.2f ms [%s]\" % (label, rows, ms, mark))\n    print(\"    %s\" % plan)\n\n\nEQ = \"SELECT id, pad FROM t WHERE st=5 AND rg=3 ORDER BY ts\"\nRANGE = \"SELECT id, pad FROM t WHERE st=5 AND rg>3 ORDER BY ts\"\n\nprint(\"A) 两个等值列换先后: WHERE st=5 AND rg=3 ORDER BY ts\")\nshow(\"idx(st,rg,ts)\", \"CREATE INDEX idx ON t(st,rg,ts)\", EQ)\nshow(\"idx(rg,st,ts)\", \"CREATE INDEX idx ON t(rg,st,ts)\", EQ)\n\nprint()\nprint(\"B) 第二列变成范围: WHERE st=5 AND rg>3 ORDER BY ts\")\nshow(\"idx(st,rg,ts)\", \"CREATE INDEX idx ON t(st,rg,ts)\", RANGE)\nshow(\"idx(st,ts,rg)\", \"CREATE INDEX idx ON t(st,ts,rg)\", RANGE)\n",
+      "codeLang": "python",
+      "tips": [
+        "等值列任意换序不改变顺序语义：`(a,b,c)` 与 `(b,a,c)` 对 `WHERE a=? AND b=?` 等价，只影响索引体积和后面列的取舍。",
+        "`>`、`<`、`BETWEEN`、`LIKE 'x%'`、`IN` 都算范围；范围列之后的键只剩「每段内部有序」。",
+        "常用布局是「等值列 … → 排序列 → 范围列」，让同一条索引同时吃住等值定位和 ORDER BY。"
+      ],
+      "pitfalls": [
+        "把范围列当等值列塞在中间：`WHERE st=? AND rg>? ORDER BY ts` 配 `(st,rg,ts)` 多出 `USE TEMP B-TREE FOR ORDER BY`，12000 行候选全要排一遍。",
+        "看见 TEMP B-TREE 就立刻改索引：本例改完 13.20 ms 对 13.87 ms，省不到 5%，却多付一份索引维护成本。"
+      ]
+    },
+    {
+      "title": "LIMIT 把排序的账一次结清：1.33 ms 对 0.007 ms",
+      "body": "`ORDER BY` 的账在带 `LIMIT` 时一次性结清。`WHERE st=5 ORDER BY ts LIMIT 10`：`(st,ts,rg)` 的计划是 `SEARCH t USING INDEX idx (st=?)`，扫够 10 行就停，0.007 ms；换成 `(st,rg,ts)`，计划多出 `USE TEMP B-TREE FOR ORDER BY`，必须先把 20000 行候选全部物化再排，1.33 ms——下标两个数量级。首屏无感，翻到深层或并发上来才炸。\n\n两种「看着没改、其实让排序复活」的写法：\n\n- `WHERE st IN (5,6) ORDER BY ts LIMIT 10`：`(st,ts)` 只能按 `st=?` 单点定位，两段扫描拼起来不是一份全局顺序，计划里重新出现 `USE TEMP B-TREE FOR ORDER BY`（0.013 ms 对 0.007 ms，行数少时代价主要在计划上）。\n- `ORDER BY ts + 0`：表达式让索引顺序失效，计划从 `SCAN t USING INDEX idx` 退化为 `SCAN t` 加 `USE TEMP B-TREE FOR ORDER BY`，0.020 ms 涨到 6.14 ms，同样是两数量级。",
+      "code": "\"\"\"ORDER BY 的真正放大器: 有临时 B 树就得先物化全部候选行, 无 btree 读到够就停。\"\"\"\n\nimport sqlite3\nimport time\n\nDDL = \"\"\"\nCREATE TABLE t (id INTEGER PRIMARY KEY, st INT, rg INT, ts INT, pad TEXT);\nWITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM s WHERE i < 199999)\nINSERT INTO t SELECT i, i%10, (i/10)%10, (i*7919)%100003, printf('pad-%08d', i) FROM s;\n\"\"\"\n\n\ndef bench(index_sql, query, times=50):\n    con = sqlite3.connect(\":memory:\")\n    con.executescript(DDL)\n    if index_sql:\n        con.execute(index_sql)\n    plan = \" ;; \".join(r[-1] for r in con.execute(\"EXPLAIN QUERY PLAN \" + query))\n    rows = len(con.execute(query).fetchall())\n    con.execute(query).fetchall()\n    t0 = time.perf_counter()\n    for _ in range(times):\n        con.execute(query).fetchall()\n    ms = (time.perf_counter() - t0) * 1000 / times\n    con.close()\n    return plan, rows, ms\n\n\ndef show(label, index_sql, query):\n    plan, rows, ms = bench(index_sql, query)\n    mark = \"TEMP B-TREE\" if \"TEMP B-TREE\" in plan else \"no-sort\"\n    print(\"%-30s rows=%-4d %7.3f ms [%s]\" % (label, rows, ms, mark))\n    print(\"    %s\" % plan)\n\n\nLIM = \" ORDER BY ts LIMIT 10\"\nprint(\"1) WHERE st=5 ORDER BY ts LIMIT 10, 只换索引列顺序\")\nshow(\"idx(st,rg,ts)\", \"CREATE INDEX idx ON t(st,rg,ts)\",\n     \"SELECT id, pad FROM t WHERE st=5\" + LIM)\nshow(\"idx(st,ts,rg)\", \"CREATE INDEX idx ON t(st,ts,rg)\",\n     \"SELECT id, pad FROM t WHERE st=5\" + LIM)\n\nprint()\nprint(\"2) 同样的索引, 等值条件换成 IN: WHERE st IN (5,6)\")\nshow(\"idx(st,ts) st=5\", \"CREATE INDEX idx ON t(st,ts)\",\n     \"SELECT id, pad FROM t WHERE st=5\" + LIM)\nshow(\"idx(st,ts) st IN(5,6)\", \"CREATE INDEX idx ON t(st,ts)\",\n     \"SELECT id, pad FROM t WHERE st IN (5,6)\" + LIM)\n\nprint()\nprint(\"3) ORDER BY 上套一层运算: ORDER BY ts vs ORDER BY ts+0\")\nshow(\"idx(ts) ORDER BY ts\", \"CREATE INDEX idx ON t(ts)\",\n     \"SELECT id, pad FROM t WHERE st=5\" + LIM)\nshow(\"idx(ts) ORDER BY ts+0\", \"CREATE INDEX idx ON t(ts)\",\n     \"SELECT id, pad FROM t WHERE st=5 ORDER BY ts+0 LIMIT 10\")\n",
+      "codeLang": "python",
+      "tips": [
+        "分页查询最该先查 `TEMP B-TREE`：有它就是「先全读、再排序、最后截断」，只要前 10 行也得付全量代价。",
+        "等值条件改写成 `IN` 列表时同步看一眼计划：一次有序扫描被拆成多段，顺序不再全局成立。",
+        "ORDER BY 里别放函数或运算（`ts+0`、`date(ts)`、`substr(ts,1,7)`）；确实要按表达式排就建表达式索引。"
+      ],
+      "pitfalls": [
+        "写 `ORDER BY ts+0` 这类「无害运算」：索引直接失效，计划从 `SCAN t USING INDEX idx` 退化成 `SCAN t` 加临时 B 树，0.020 ms 变 6.14 ms。",
+        "以为 `LIMIT 10` 只读 10 行：排序没被索引满足时，读多少行由 WHERE 的候选集决定（本例 20000 行），LIMIT 只决定排完之后取几行。",
+        "对带排序的查询用 `OFFSET 10000` 翻页：先排全部候选再跳过 10000 行，越翻越慢。"
+      ]
+    },
+    {
+      "title": "整条反向扫描可以，半段反向不行：ASC/DESC 混排",
+      "body": "`ORDER BY ts DESC` 配 `(st,ts)` 依然免排序（0.009 ms），因为整条索引可以反向扫描。但反向只能整条反，不能只反中间一段。`WHERE st=5 ORDER BY rg ASC, ts DESC LIMIT 10` 配 `(st,rg,ts)` 时，计划是 `USE TEMP B-TREE FOR LAST TERM OF ORDER BY`——只给最后一列排，说明 `rg` 那段还能顺着索引读，`ts` 要反过来而索引里没有「反过来的 ts」。1.23 ms 对 0.007 ms。\n\n修法不是拆两个索引，而是把方向写进键：`CREATE INDEX idx ON t(st, rg ASC, ts DESC)` 之后计划回到 `SEARCH t USING INDEX idx (st=?)`，免排序。\n\n版本差异：逐列 ASC/DESC 的索引键在 SQLite 3.49.1 上实测可用；MySQL 要 8.0 才真正支持索引列的降序键，8.0 之前解析后会忽略索引定义里的 `DESC`，同一份 DDL 在 5.7 上消除不了排序，别照抄。",
+      "code": "\"\"\"索引可以整体反向读, 但不能只把其中一段反过来; 混向排序要方向匹配的索引。\"\"\"\n\nimport sqlite3\nimport time\n\nDDL = \"\"\"\nCREATE TABLE t (id INTEGER PRIMARY KEY, st INT, rg INT, ts INT, pad TEXT);\nWITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM s WHERE i < 199999)\nINSERT INTO t SELECT i, i%10, (i/10)%10, (i*7919)%100003, printf('pad-%08d', i) FROM s;\n\"\"\"\n\n\ndef bench(index_sql, query, times=50):\n    con = sqlite3.connect(\":memory:\")\n    con.executescript(DDL)\n    con.execute(index_sql)\n    plan = \" ;; \".join(r[-1] for r in con.execute(\"EXPLAIN QUERY PLAN \" + query))\n    rows = len(con.execute(query).fetchall())\n    con.execute(query).fetchall()\n    t0 = time.perf_counter()\n    for _ in range(times):\n        con.execute(query).fetchall()\n    ms = (time.perf_counter() - t0) * 1000 / times\n    con.close()\n    return plan, rows, ms\n\n\ndef show(label, index_sql, query):\n    plan, rows, ms = bench(index_sql, query)\n    mark = \"TEMP B-TREE\" if \"TEMP B-TREE\" in plan else \"no-sort\"\n    print(\"%-30s rows=%-4d %7.3f ms [%s]\" % (label, rows, ms, mark))\n    print(\"    %s\" % plan)\n\n\nprint(\"1) 整段同向: WHERE st=5 ORDER BY ts DESC LIMIT 10\")\nshow(\"idx(st,ts)\", \"CREATE INDEX idx ON t(st,ts)\",\n     \"SELECT id, pad FROM t WHERE st=5 ORDER BY ts DESC LIMIT 10\")\n\nprint()\nprint(\"2) 混向: WHERE st=5 ORDER BY rg ASC, ts DESC LIMIT 10\")\nQ = \"SELECT id, pad FROM t WHERE st=5 ORDER BY rg ASC, ts DESC LIMIT 10\"\nshow(\"idx(st,rg,ts)\", \"CREATE INDEX idx ON t(st,rg,ts)\", Q)\nshow(\"idx(st,rg ASC,ts DESC)\", \"CREATE INDEX idx ON t(st, rg ASC, ts DESC)\", Q)\n",
+      "codeLang": "python",
+      "tips": [
+        "整条同向（全 ASC 或全 DESC）不用额外索引：索引可以反向读，`ORDER BY ts DESC` 配 `(st,ts)` 实测 0.009 ms。",
+        "混向排序就把方向写进键：`(st, rg ASC, ts DESC)` 与 `ORDER BY rg ASC, ts DESC` 逐列对齐。",
+        "计划里出现 `TEMP B-TREE FOR LAST TERM OF ORDER BY` 表示只有最末一列在排，比整条 `FOR ORDER BY` 便宜，但仍然是排序。"
+      ],
+      "pitfalls": [
+        "建了 `(st,rg,ts)` 就以为混向排序也没问题：实际多出 `LAST TERM` 排序，1.23 ms 对 0.007 ms。",
+        "把 MySQL 8.0 的降序键 DDL 搬到 5.7：索引定义里的 `DESC` 被忽略，键仍是全 ASC，排序照旧存在。"
+      ]
+    },
+    {
+      "title": "排查顺序：先看它选了哪个索引，再补统计信息，最后才动索引列",
+      "body": "真实故障里排查顺序经常反着来：先怀疑「索引没建」，其实建了，只是没被选中。表上同时有 `i1(st,ts)` 和 `i2(st,rg)`，查询 `WHERE st=5 AND rg=3 ORDER BY ts`：优化器挑 `i1`，计划 `SEARCH t USING INDEX i1 (st=?)`，扫 20000 行筛 `rg`，9.07 ms；`ANALYZE` 后改挑 `i2`，`SEARCH t USING INDEX i2 (st=? AND rg=?)` 加 `USE TEMP B-TREE FOR ORDER BY`，2.12 ms；再把 `ts` 补进索引成 `(st,rg,ts)`，1.87 ms 且彻底没有排序。\n\n顺序是：① 先看 EQP 里到底写了哪个索引、有没有 `TEMP B-TREE`；② 再看统计信息——没 `ANALYZE` 时优化器按默认假设估行数，两个索引都能用时容易选错；③ 最后才动索引列。\n\nEQP 还能判断覆盖：`SELECT st,rg,ts` 显示 `SEARCH t USING COVERING INDEX`，1.17 ms；`SELECT id,pad` 只能回表，2.18 ms。想覆盖就得把 SELECT 的列塞进键里，代价是索引变宽、写入变慢。",
+      "code": "\"\"\"排查顺序: 先看计划选了哪个索引, 再补统计信息, 最后才动索引列。\"\"\"\n\nimport sqlite3\nimport time\n\nDDL = \"\"\"\nCREATE TABLE t (id INTEGER PRIMARY KEY, st INT, rg INT, ts INT, pad TEXT);\nWITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM s WHERE i < 199999)\nINSERT INTO t SELECT i, i%10, (i/10)%10, (i*7919)%100003, printf('pad-%08d', i) FROM s;\n\"\"\"\n\n\ndef bench(index_sqls, query, analyze=False, times=30):\n    con = sqlite3.connect(\":memory:\")\n    con.executescript(DDL)\n    for ddl in index_sqls:\n        con.execute(ddl)\n    if analyze:\n        con.executescript(\"ANALYZE;\")\n    plan = \" ;; \".join(r[-1] for r in con.execute(\"EXPLAIN QUERY PLAN \" + query))\n    rows = len(con.execute(query).fetchall())\n    con.execute(query).fetchall()\n    t0 = time.perf_counter()\n    for _ in range(times):\n        con.execute(query).fetchall()\n    ms = (time.perf_counter() - t0) * 1000 / times\n    con.close()\n    return plan, rows, ms\n\n\ndef show(label, index_sqls, query, analyze=False):\n    plan, rows, ms = bench(index_sqls, query, analyze)\n    mark = \"TEMP B-TREE\" if \"TEMP B-TREE\" in plan else \"no-sort\"\n    print(\"%-26s rows=%-5d %6.2f ms [%s]\" % (label, rows, ms, mark))\n    print(\"    %s\" % plan)\n\n\nQ1 = \"SELECT id, pad FROM t WHERE st=5 AND rg=3 ORDER BY ts\"\nprint(\"1) 两个索引都在, 看优化器挑谁\")\nshow(\"i1(st,ts)+i2(st,rg)\", [\"CREATE INDEX i1 ON t(st,ts)\", \"CREATE INDEX i2 ON t(st,rg)\"], Q1)\nshow(\"同上 + ANALYZE\", [\"CREATE INDEX i1 ON t(st,ts)\", \"CREATE INDEX i2 ON t(st,rg)\"], Q1, True)\nshow(\"只留 i2(st,rg,ts)\", [\"CREATE INDEX i2 ON t(st,rg,ts)\"], Q1)\n\nprint()\nprint(\"2) 覆盖索引: 同一条 WHERE 和 ORDER BY, 只换 SELECT 的列\")\nCOVER = \"SELECT st, rg, ts FROM t WHERE st=5 AND rg=3 ORDER BY ts\"\nshow(\"SELECT st,rg,ts\", [\"CREATE INDEX i ON t(st,rg,ts)\"], COVER)\nshow(\"SELECT id,pad\", [\"CREATE INDEX i ON t(st,rg,ts)\"], Q1)\n",
+      "codeLang": "python",
+      "tips": [
+        "第一步永远是 `EXPLAIN QUERY PLAN`：确认它选了哪个索引、有没有 `TEMP B-TREE`、是不是 `COVERING`。",
+        "索引候选多时先 `ANALYZE` 再判断：统计信息一补，本例的选择从 `i1` 换成 `i2`，9.07 ms 降到 2.12 ms。",
+        "更好的解通常不是「选对索引」而是「改索引」：把排序列补到等值列后面，计划既精确又免排序。"
+      ],
+      "pitfalls": [
+        "以为优化器会自己挑更好的索引：没有 `ANALYZE` 时按默认假设估行数，本例它选了要扫 20000 行的 `i1`，比带排序的 `i2` 慢四倍多。",
+        "把 `COVERING` 当目标：`SELECT *` 永远覆盖不了，为覆盖把宽列塞进键里，索引膨胀、写入变慢，1.17 ms 的收益抵不上。",
+        "只改 SQL 不改索引：把 `ORDER BY ts` 改成 `ORDER BY rg, ts` 只是多排一列，索引没变，计划也不会变好。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,81 @@
+{
+  "kp_id": "D3.14.12.001",
+  "sections": [
+    {
+      "title": "一个 pipe 是 4096 字节内核缓冲加一对 fd",
+      "body": "`os.pipe()` 返回 `(r, w)`，两个 fd 指向内核里同一个 pipe 对象（file 结构 + 一个缓冲）。实测 `fstat(r)` 的 mode 是 0o10000：`S_ISFIFO=True`、`S_ISREG=False`，它不是普通文件，读不到「历史内容」，只有此刻还在缓冲里的字节。\n\n容量实测 4096 字节：把写端设成非阻塞，连续写 4096 字节的块，第 1 次成功、第 2 次抛 `BlockingIOError`，随后读回正好 4096 字节。也就是说任何时刻管道里只装得下 4 KB，而这份缓冲只有一份——这是半双工的物理基础，不是接口层的礼貌约定。\n\n`dup(r)` 拿到 fd 5，close 掉 dup 不影响原 fd，数据照样读得出来。可见 fd 只是进程 fd 表里的下标：删一个下标不等于销毁对象，内核对象的生命周期跟着「还剩几个打开者」走。顺带一个坑：Windows 上 `st_dev/st_ino/st_nlink` 全是 0，别用 inode 判断「两个 fd 是不是同一个管道」，那是 Linux 才有的信息。\n\n这个对象本身没有方向字段，方向完全由两个 fd 的打开方式强制：r 只能 read，w 只能 write。写错端的结果是 `OSError` errno 9（EBADF，实测 write 读端、read 写端都是 9），不是数据流反了——半双工在这里是硬约束。",
+      "code": "import os, stat\n\nr, w = os.pipe()\nst = os.fstat(r)\nprint(\"[1] fds=%d,%d mode=%o FIFO=%s REG=%s\"\n      % (r, w, st.st_mode, stat.S_ISFIFO(st.st_mode), stat.S_ISREG(st.st_mode)))\n# [1] fds=3,4 mode=10000 FIFO=True REG=False\nprint(\"[2] st_dev=%d st_ino=%d st_nlink=%d\" % (st.st_dev, st.st_ino, st.st_nlink))\n# [2] st_dev=0 st_ino=0 st_nlink=0        (win32 没有 inode 号)\n\nd = os.dup(r)\nprint(\"[3] dup fd=%d same file object=%s\" % (d, os.fstat(d).st_ino == st.st_ino))\nos.close(d)                                # 关掉 dup，原 fd 不受影响\n\nos.set_blocking(w, False)\ntotal = blocks = 0\ntry:\n    while True:\n        total += os.write(w, b\"x\" * 4096)\n        blocks += 1\nexcept BlockingIOError:\n    pass\nprint(\"[4] capacity=%d bytes, full 4096-byte writes=%d, blocked on write #%d\"\n      % (total, blocks, blocks + 1))       # capacity=4096, writes=1, blocked on #2\n\nos.set_blocking(w, True)\nos.set_blocking(r, False)\nback = 0\ntry:\n    while True:\n        b = os.read(r, 65536)\n        if not b:\n            break\n        back += len(b)\nexcept BlockingIOError:\n    pass\nprint(\"[5] read back=%d\" % back)           # 4096\nos.close(r); os.close(w)",
+      "codeLang": "python",
+      "tips": [
+        "管道容量不是「越大越好」：4 KB 意味着写者很快被读者节流，这既是背压也是性能天花板，吞吐要靠更大的写入块而不是更大的缓冲。",
+        "`st_ino` 在 Windows 上恒为 0，判断两个 fd 是否同一对象要用「关闭 dup 后原 fd 是否仍可用」这类行为验证，别只看 fstat。",
+        "管道读不出历史：没读走的数据只活到进程关闭 fd 为止，日志类需求必须自己落盘。"
+      ],
+      "pitfalls": [
+        "以为管道是文件，于是用 `os.lseek` 回退或重复读——管道不可 seek，第二次读只会读到后面新来的字节。",
+        "在 Windows 上靠 `st_ino` 去重连接（「同一个 inode 就是同一路数据」），结果所有管道 ino 都是 0，全部被当成同一条。",
+        "把 `r` 和 `w` 当成「两个方向」传参给下游函数，调用方先传错一次就直接 `OSError` errno 9，报错文本只有「Bad file descriptor」，看不出是参数顺序问题。"
+      ]
+    },
+    {
+      "title": "半双工：一条通道只能一个方向，双向得开两条管道",
+      "body": "管道里流动的只有字节，没有「谁发的」这一位。实测：同一个 pipe 里先写 `b'A:ping1'`，紧接着自己 read，读回来的正是刚写的那条——代码以为在等对方的回复，其实把自己的请求吃了。\n\n再写 `b'B:pong1'` 和 `b'A:ping2'`，一次 read 拿到 `b'B:pong1A:ping2'`：两个方向的数据在同一个缓冲里首尾相接，接收方没有任何字段可以区分谁是谁。这就是半双工的真实形态——不是速度减半，而是方向信息根本不存在。\n\n要双向就开两条 pipe：A 到 B 一条、B 到 A 一条，每条只留需要的端，不用的端必须关掉，否则对端读不到 EOF、永远阻塞在 read 上。实测两条管道之后，各自只读到本方通道的数据，`[3]` 与 `[4]` 互不串味。\n\n对比之下 socketpair / Unix socket 天生是两个方向的独立队列，双向通信直接用它更省事；pipe 的定位是单向数据流加背压。Android 里 Looper 的唤醒管道就是极致用法：只写一个字节，从不反向读，因为它只需要「叫醒」这一个语义。",
+      "code": "import os\n\nr, w = os.pipe()\nos.set_blocking(r, False)\nos.write(w, b\"A:ping1\")\nprint(\"[1] A read its own write:\", os.read(r, 4096))      # b'A:ping1'\nos.write(w, b\"B:pong1\")\nos.write(w, b\"A:ping2\")\nprint(\"[2] one buffer, both directions glued:\", os.read(r, 4096))\n# [2] b'B:pong1A:ping2'  <- 两个方向首尾相接，无法区分\nos.close(r); os.close(w)\n\n# 双向的正确做法：每个方向一条管道\nrab, wab = os.pipe()\nrba, wba = os.pipe()\nos.write(wab, b\"A:ping1\")\nprint(\"[3] B receives on A->B pipe:\", os.read(rab, 64))   # b'A:ping1'\nos.write(wba, b\"B:pong1\")\nprint(\"[4] A receives on B->A pipe:\", os.read(rba, 64))   # b'B:pong1'\nfor fd in (rab, wab, rba, wba):\n    os.close(fd)",
+      "codeLang": "python",
+      "tips": [
+        "设计协议时先问一句「这个方向的数据有回声吗」：一旦需要确认/重传，pipe 就不够用，直接换 socketpair。",
+        "关端是有语义的：关写端等于告诉读者「没有更多数据」，这也是 EOF 的唯一来源；忘记关就成了经典的「读者永远等下去」。",
+        "把 pipe 的一个方向当作「信号通道」用时，只写不读是正常状态，但要保证写端最终会被关闭，否则读者线程退不出来。"
+      ],
+      "pitfalls": [
+        "把「我在读、你在写」当成协议约定，结果两端都用同一个 fd 号空间里的同一对 r/w，一方读到自己的请求，表现为「请求被自己处理了两次」。",
+        "双向都用一条 pipe，靠「消息里带发送方名字」来区分方向——名字是自己写的，读者仍无法校验来源，调试期还能凑合，一旦两端并发写入就彻底乱序。"
+      ]
+    },
+    {
+      "title": "字节流：write 的边界不是 read 的边界",
+      "body": "管道是字节流设备。100 次 write 不产生 100 个「消息」，`read(n)` 只保证「最多 n 字节、当前有多少给多少」，返回多少完全由内核和缓冲区状态决定。\n\n实测：100 条 5 字节记录（共 500 字节）顺序写入，用 `read(8)` 读，一共 63 次调用才读完 500 字节，其中 50 次结束时正停在某条记录中间（累计偏移对 5 取模不为 0），只有 13 次恰好落在记录边界上。也就是说 79% 的读取都切坏了记录。\n\n换成 `read_exact(fd, 5)`（循环补读到够 5 字节）之后，100 条记录全部完整：首条 `0000|`、末条 `0099|`，没有一条错位。边界由协议保证，不由内核保证——长度前缀或分隔符，必须挑一个。\n\n这跟半双工是同一件事的两面：方向靠自己约定，边界也只能靠自己约定。要内核替你保留 write 边界，得用 `SOCK_SEQPACKET`、消息队列，或者老老实实加长度头——管道没有这个能力。",
+      "code": "import os\n\ndef read_exact(fd, n):\n    buf = b\"\"\n    while len(buf) < n:\n        b = os.read(fd, n - len(buf))\n        if not b:\n            raise EOFError\n        buf += b\n    return buf\n\nrecs = [(\"%04d|\" % i).encode() for i in range(100)]   # 每条 5 字节\nr, w = os.pipe()\nfor m in recs:\n    os.write(w, m)\ntotal = sum(len(m) for m in recs)\nsizes, left = [], total\nwhile left:\n    b = os.read(r, min(8, left))     # 故意用 8 字节去读 5 字节的记录\n    sizes.append(len(b))\n    left -= len(b)\nprint(\"[1] records=100 bytes=%d read(8) calls=%d head=%s\" % (total, len(sizes), sizes[:6]))\n# [1] records=100 bytes=500 read(8) calls=63 head=[8, 8, 8, 8, 8, 8]\nacc = off = 0\nfor c in sizes:\n    acc += c\n    if acc % 5:\n        off += 1\nprint(\"[2] calls ending off a record boundary: %d/%d\" % (off, len(sizes)))   # 50/63\nos.close(r); os.close(w)\n\nr, w = os.pipe()\nfor m in recs:\n    os.write(w, m)\ngot = [read_exact(r, 5).decode() for _ in range(100)]\nprint(\"[3] read_exact(5) x100 -> records=%d first=%s last=%s\"\n      % (len(got), got[0], got[-1]))                       # records=100 first=0000| last=0099|\nprint(\"[4] all well formed=%s\" % all(len(x) == 5 and x.endswith(\"|\") for x in got))   # True\nos.close(r); os.close(w)",
+      "codeLang": "python",
+      "tips": [
+        "定长协议就用 `read_exact` 这类循环补读；变长协议用「4 字节长度头 + 正文」，读完头再读正文，绝不用「一次 read 当一条消息」。",
+        "`os.read` 返回空字节串只有一个含义：所有写端都关了（EOF）。把它当「暂时没数据」会让循环空转。",
+        "上层已经有 `io.BufferedReader` 时，`readline()`/`read(n)` 会在用户态再缓冲一层，边界问题的表现会变，别拿裸 `os.read` 的实测数据去套。"
+      ],
+      "pitfalls": [
+        "用 `read(4096)` 的返回值当作「一条消息」解析，在数据量大时 79% 的包被切坏（实测 63 次读取里 50 次错位），而且错位是概率性的，本地测不出来、压测才炸。",
+        "只按分隔符 `\\n` 切分却允许正文里出现 `\\n`，等于把边界交给了用户输入。"
+      ]
+    },
+    {
+      "title": "写满就阻塞，读者消失就报错——堵了也没有反方向",
+      "body": "实测：写端每 1 KB 写、没有读者，累计 4096 字节后停住（15 次采样里 14 次无进展）。默认的 write 是阻塞的，它在等读者腾空间，而不是返回「满了」。\n\n半双工的另一个后果是堵了没有退路：没有反方向可以传一句「慢点」的请求。读者慢就等于写者挂起，整条调用链停在那儿，而且没有任何超时参数可调（socket 才有 `SO_SNDTIMEO`）。\n\n读者关闭后，挂起的写立刻失败：实测 `OSError` errno 22（EINVAL），而不是 POSIX 的 `EPIPE` + SIGPIPE。只 catch `BrokenPipeError` 会漏掉它——本机连 EPIPE 都不出现。Windows 上也没有 SIGPIPE，靠「忽略 SIGPIPE 再检查返回值」的老写法在这里不成立。\n\n所以管道程序必须有超时或看门狗：写端用非阻塞加重试，或者干脆开个读者线程。Windows 匿名管道连 `select` 都不支持——实测 `select.select([r], [], [], 0)` 直接抛 `OSError` errno 10038（不是套接字），这一点跟 Linux 完全不同，别照搬 select 循环。",
+      "code": "import os, select, socket, threading, time\n\n_r, _w = os.pipe()\nsock = socket.socket()                 # 先初始化 Winsock，才稳定拿到 10038 而不是 10093\ntry:\n    select.select([_r], [], [], 0)\n    print(\"[1] select on anonymous pipe: ok\")\nexcept OSError as e:\n    print(\"[1] select on anonymous pipe -> OSError errno=%d\" % e.errno)   # 10038\nsock.close()\nos.close(_r); os.close(_w)\n\nr, w = os.pipe()\nwritten = [0]\nerrs = []\n\ndef writer():\n    chunk = b\"x\" * 1024\n    while True:\n        try:\n            n = os.write(w, chunk)\n        except OSError as e:\n            errs.append((type(e).__name__, e.errno))\n            return\n        written[0] += n\n\nt = threading.Thread(target=writer, daemon=True)\nt.start()\nprev, stall = -1, 0\nfor _ in range(15):\n    time.sleep(0.02)\n    if written[0] == prev:\n        stall += 1\n    prev = written[0]\nprint(\"[2] accepted before blocking=%d bytes (1KB writes), stalled samples=%d/15\"\n      % (written[0], stall))            # 4096 bytes, stalled 14/15\n\nos.close(r)                             # 读者消失\ndeadline = time.perf_counter() + 2\nwhile not errs and time.perf_counter() < deadline:\n    time.sleep(0.01)\nprint(\"[3] reader closed -> writer alive=%s errors=%s accepted_total=%d\"\n      % (t.is_alive(), errs, written[0]))\n# [3] writer alive=False errors=[('OSError', 22)] accepted_total=5120\nos.close(w)",
+      "codeLang": "python",
+      "tips": [
+        "把「4096 字节」当成水位线来设计：单条消息超过容量时，写端必然分多次阻塞，读者必须边读边处理，不能攒完再读。",
+        "跨平台统一捕获 `OSError` 再判断 `errno`（EPIPE / EINVAL / 32 / 22），只捕获 `BrokenPipeError` 在 Windows 上等于没捕获。",
+        "写端设非阻塞后，任何一次 `write` 都可能只写一部分，必须用返回值推进偏移量，否则会静默丢掉尾巴。"
+      ],
+      "pitfalls": [
+        "在单线程里「先写 64 KB 再读回复」，管道容量只有 4096，写端在第 5 个 1 KB 块上就永久阻塞（实测 accepted=4096 后停滞 14/15 次采样），程序看起来像死锁。",
+        "以为读者 close 之后写端会收到 SIGPIPE（Windows 上表现为异常），实际是 errno 22；日志里只看到「Invalid argument」，很容易误判成参数写错了。"
+      ]
+    },
+    {
+      "title": "开销与 fd 泄漏：每次 write 都是一次内核穿越",
+      "body": "实测 8 MB 数据、单读者线程：512 字节块要 16 384 次 write，耗时 0.46 s，17.5 MB/s；4096 字节块 2 048 次、0.25 s、约 32 MB/s；65 536 字节块 128 次、0.03 s、约 248 MB/s。块大 128 倍，吞吐涨约 14 倍，而总字节数完全一样。\n\n复算一下：512 字节那次每次调用 27.9 µs，65 536 那次 252.4 µs——单次更贵，因为搬的字节多；但摊到每字节便宜约 14 倍。差价就是每次 write 的内核穿越、调度和 GIL 交互的固定成本，跟数据量几乎无关。\n\nfd 泄漏的形状很直观：扫一遍 fd 表，起手 3 个，开 100 个不关的 pipe 就变 203（+200，每个 pipe 占两个 fd），全部 close 后回到 3。fd 是内核对象在用户态的句柄，漏一个就少一份配额。\n\n长跑服务里每请求开一对 pipe 又不关，几小时后 write 开始报 EMFILE/句柄耗尽，而内存曲线一切正常——这类故障用内存监控永远发现不了。用 with/try-finally 或 `ExitStack` 成对关闭，顺序也有讲究：先关写端，读者才能读到 EOF 退出。",
+      "code": "import os, threading, time\n\ndef pump(chunk, total_bytes):\n    rf, wf = os.pipe()\n    def drain():\n        while True:\n            try:\n                if not os.read(rf, 1 << 20):\n                    break\n            except OSError:\n                break\n    threading.Thread(target=drain, daemon=True).start()\n    payload = b\"x\" * chunk\n    n = total_bytes // chunk\n    t0 = time.perf_counter()\n    for _ in range(n):\n        os.write(wf, payload)\n    dt = time.perf_counter() - t0\n    os.close(wf); time.sleep(0.05); os.close(rf)\n    return n, dt\n\ntotal = 8 * 1024 * 1024\nfor cs in (512, 4096, 65536):\n    n, dt = pump(cs, total)\n    print(\"[%6d-byte writes] calls=%6d time=%.3fs per-call=%.1fus rate=%.1f MB/s\"\n          % (cs, n, dt, dt / n * 1e6, total / dt / 1048576))\n# [   512-byte writes] calls= 16384 time=0.457s per-call=27.9us rate=17.5 MB/s\n# [  4096-byte writes] calls=  2048 time=0.251s per-call=122.5us rate=31.9 MB/s\n# [ 65536-byte writes] calls=   128 time=0.032s per-call=252.4us rate=247.6 MB/s\n\ndef count_fds(limit=3000):\n    n = 0\n    for fd in range(limit):\n        try:\n            os.fstat(fd)\n            n += 1\n        except OSError:\n            pass\n    return n\n\nbase = count_fds()\nkeep = [os.pipe() for _ in range(100)]      # 故意不关\nafter = count_fds()\nfor a, b in keep:\n    os.close(a); os.close(b)\nprint(\"[fd] base=%d after 100 unclosed pipes=%d delta=%d after close=%d\"\n      % (base, after, after - base, count_fds()))\n# [fd] base=3 after 100 unclosed pipes=203 delta=200 after close=3",
+      "codeLang": "python",
+      "tips": [
+        "管道吞吐几乎只由「每次 write 搬多少字节」决定，4 KB 容量下把消息批量合并成一次 write，比优化解析逻辑收益大得多。",
+        "fd 上限可以用 `ulimit -n`（Unix）或进程句柄配额查；上手先量 base，再量高峰，差值才是真需求。",
+        "管道两端是两份额度：一个 `os.pipe()` 占两个 fd，估算时别按「连接数」算，要按「连接数 × 2」。"
+      ],
+      "pitfalls": [
+        "把 `os.pipe()` 塞进列表当缓存用，只在异常分支里 close，正常路径漏掉——实测 100 个未关闭的 pipe 立刻让 fd 从 3 跳到 203。",
+        "只关写端不关读端：写到一半抛出异常时，读端留着的那个 fd 会让对端一直等 EOF，连接池里的线程被慢慢耗尽。"
+      ]
+    }
+  ]
+}

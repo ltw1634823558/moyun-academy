@@ -1,0 +1,84 @@
+{
+  "kp_id": "D3.12.16.001",
+  "sections": [
+    {
+      "title": "入队那一刻就替你做完了决定：拒绝变成等待",
+      "body": "削峰不是把峰削掉，而是把「这一刻必须算完」换成「迟早算完」。这个替换发生在**入队那一瞬间**：生产者拿到 ack，请求的生命周期就此结束，真正的处理被推迟到消费者下一次拉取。同一串流量（前 1.5 秒 1000 条/秒，之后 100 条/秒，消费者恒定 300 条/秒）跑两遍：入队版峰值积压 1053 条（t=1.49s），最长等待 3.50 秒，平均 1.390 秒，1443 条等了超过 1 秒，队列到 t=6.74s 才排空；当场拒绝版被拒 1050 条，占 41.2%。\n\n两个数字几乎相等不是巧合：那 1050 条本来就不会消失，只是从「失败」改写成「等待」。代价落在谁身上也就清楚了——入队版把 3.5 秒的等待和 1053 条消息的内存压在下游消费者和队列身上，调用方换来的是一条快速 ack；拒绝版把 41.2% 的失败甩回调用方，让它自己重试，而重试如果还打到同一个瓶颈，效果与排队等价。\n\n所以「什么时刻由队列替你决定」的答案是：在入队那一刻，它把**超时**翻译成了**延迟**，并把这段延迟从调用方的因果链里抹掉，只有队列深度在慢慢涨。",
+      "code": "\"\"\"削峰发生在入队那一刻: 生产者不再等, 等待被搬进队列。\"\"\"\nfrom collections import deque\n\nTICK = 0.01          # 10ms 一拍\nCAP_PER_TICK = 3     # 每拍消费 3 条 -> 300 条/秒\nBURST_RATE = 1000\nSTEADY_RATE = 100\nBURST_UNTIL = 1.5\nHORIZON = 12.0\n\n\ndef rate_at(t):\n    return BURST_RATE if t < BURST_UNTIL else STEADY_RATE\n\n\ndef run_queue(cap_per_tick):\n    \"\"\"plan A: 溢出进队列, 队列无上限, 消费者固定速率。\"\"\"\n    q = deque()\n    carry = 0.0\n    produced = 0\n    peak = 0\n    peak_t = 0.0\n    max_wait = 0.0\n    over_1s = 0\n    waited = 0\n    wait_sum = 0.0\n    drained_at = None\n    sample = {}\n    marks = (0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)\n    t = 0.0\n    while t < HORIZON:\n        carry += rate_at(t) * TICK\n        n = int(carry)\n        carry -= n\n        produced += n\n        q.extend([t] * n)\n        if len(q) > peak:\n            peak = len(q)\n            peak_t = t\n        for _ in range(min(cap_per_tick, len(q))):\n            w = t - q.popleft()\n            wait_sum += w\n            waited += 1\n            if w > max_wait:\n                max_wait = w\n            if w > 1.0:\n                over_1s += 1\n        for m in marks:\n            if abs(t - m) < TICK / 2:\n                sample[m] = len(q)\n        if drained_at is None and t > BURST_UNTIL and not q:\n            drained_at = t\n        t = round(t + TICK, 4)\n    return dict(produced=produced, peak=peak, peak_t=round(peak_t, 2),\n                max_wait=round(max_wait, 2), over_1s=over_1s, waited=waited,\n                mean_wait=round(wait_sum / max(waited, 1), 3),\n                drained=round(drained_at, 2) if drained_at else None, sample=sample)\n\n\ndef run_reject(cap_per_tick):\n    \"\"\"plan B: 不排队, 超出容量的请求当场拒绝(客户端自己重试)。\"\"\"\n    carry = 0.0\n    produced = 0\n    rejected = 0\n    t = 0.0\n    while t < HORIZON:\n        carry += rate_at(t) * TICK\n        n = int(carry)\n        carry -= n\n        produced += n\n        if n > cap_per_tick:\n            rejected += n - cap_per_tick\n        t = round(t + TICK, 4)\n    return dict(produced=produced, rejected=rejected)\n\n\na = run_queue(CAP_PER_TICK)\nb = run_reject(CAP_PER_TICK)\nprint(\"窗口: 前 1.5 秒 %.0f 条/秒, 之后 %.0f 条/秒; 消费者 %.0f 条/秒\"\n      % (BURST_RATE, STEADY_RATE, CAP_PER_TICK / TICK))\nprint()\nprint(\"plan A 入队缓冲\")\nprint(\"  总共到达 %d 条, 峰值积压 %d 条(出现在 t=%.2fs)\"\n      % (a[\"produced\"], a[\"peak\"], a[\"peak_t\"]))\nprint(\"  最长等待 %.2fs, 平均等待 %.3fs, 等待超过 1s 的 %d 条\"\n      % (a[\"max_wait\"], a[\"mean_wait\"], a[\"over_1s\"]))\nprint(\"  队列排空时刻 t=%.2fs\" % a[\"drained\"])\nprint(\"  积压曲线:\", \", \".join(\"t=%.1f:%d\" % (k, v) for k, v in sorted(a[\"sample\"].items())))\nprint()\nprint(\"plan B 当场拒绝\")\nprint(\"  总共到达 %d 条, 被拒 %d 条, 拒绝率 %.1f%%\"\n      % (b[\"produced\"], b[\"rejected\"], 100.0 * b[\"rejected\"] / b[\"produced\"]))\nprint()\nprint(\"两种做法丢给下游的同一笔账: A 让 %d 条多等, B 让 %d 条失败\" % (a[\"peak\"], b[\"rejected\"]))\n",
+      "codeLang": "python",
+      "tips": [
+        "削峰的收益要看「被拒之后调用方会做什么」：如果客户端本来就会退避重试，队列只是把重试从客户端搬到服务端，真正省下的只有实现分散度。",
+        "ack 只证明消息已落盘，不证明业务已完成；对外承诺「已受理」之后，任何失败都得靠补偿而不是靠报错。",
+        "峰值积压 1053 条意味着队列里同时存在 1053 条待处理消息，这些消息都带着各自的因果（下游查询、通知），延迟预算要按最长等待 3.50 秒算，不是按平均值 1.390 秒算。"
+      ],
+      "pitfalls": [
+        "用平均等待（1.390 秒）评估 SLO：实测 1443 条超过 1 秒，尾部才是用户投诉的那部分。",
+        "以为「队列无上限」是安全配置：峰值积压 1053 条时没事，流量翻十倍就是上万条堆在内存或磁盘里，真正被削掉的是稳定性。",
+        "把同步返回的 200ms ack 当成系统变快了：处理时间没变，只是没人等你。"
+      ]
+    },
+    {
+      "title": "队列深度不是指标，排队时间才是：积压除以速率",
+      "body": "队列深度只说明「还有多少活没干」，跟用户等多久无关。排队时间 = 积压 / 消费速率：积压是流量的积分，速率才是那个除数。同一串 10:1 流量，只改消费者数量：1 个（300 条/秒）峰值积压 1053 条、最长等待 3.50 秒；2 个（600 条/秒）积压掉到 606 条、等待 1.00 秒；4 个（1200 条/秒，已经高过峰值）积压只剩 10 条、最长等待 0.00 秒。三个点都对得上 Little 定律，预测 3.51 / 1.01 / 0.01 秒，实测 3.50 / 1.00 / 0.00 秒。\n\n反过来，把队列容量从 1053 加到十万条，峰值积压和最长等待一个数都不变——容量只决定「溢出时丢不丢」，不决定「等多久」。监控队列长度扩容，看的是条数，该看积压除以速率。\n\n反转条件也是量出来的：峰均比 1.2:1（360 条/秒 对 300 条/秒）跑同一模型，积压 93 条、最长等待 0.30 秒、超 1 秒的 0 条、1.94 秒排空。这时再引入队列，等于给每条消息白加一次落盘加一次拉取，而买两个消费者本来就能把 300 提到 600 条/秒。判据：`(峰均比 - 1) × 峰值持续秒数` 与延迟预算比，小于预算就别排队。",
+      "code": "\"\"\"队列深度不说明问题: 排队时间 = 积压 / 消费速率。\"\"\"\nfrom collections import deque\n\nTICK = 0.01\nSTEADY_RATE = 100\nHORIZON = 14.0\n\n\ndef run(consumers, burst_rate, burst_until=1.5):\n    cap = 3 * consumers\n    q = deque()\n    carry = 0.0\n    peak = 0\n    max_wait = 0.0\n    over_1s = 0\n    produced = 0\n    drained_at = None\n    t = 0.0\n    while t < HORIZON:\n        rate = burst_rate if t < burst_until else STEADY_RATE\n        carry += rate * TICK\n        n = int(carry)\n        carry -= n\n        produced += n\n        q.extend([t] * n)\n        peak = max(peak, len(q))\n        for _ in range(min(cap, len(q))):\n            w = t - q.popleft()\n            max_wait = max(max_wait, w)\n            if w > 1.0:\n                over_1s += 1\n        if drained_at is None and t > burst_until and not q:\n            drained_at = t\n        t = round(t + TICK, 4)\n    return dict(rate=cap / TICK, peak=peak, max_wait=round(max_wait, 2),\n                over_1s=over_1s, drained=round(drained_at, 2) if drained_at else None)\n\n\nprint(\"峰均比 10:1 (峰值 1000/s 持续 1.5s, 之后 100/s), 只改消费者数量\")\nprint(\"%-10s %-12s %-10s %-12s %-10s\" % (\"消费者\", \"消费速率/s\", \"峰值积压\", \"最长等待/s\", \"排空时刻/s\"))\nfor c in (1, 2, 4):\n    r = run(c, 1000)\n    print(\"%-10d %-12.0f %-10d %-12.2f %-10.2f\"\n          % (c, r[\"rate\"], r[\"peak\"], r[\"max_wait\"], r[\"drained\"]))\n\nprint()\nprint(\"Little 定律对账: 最长等待 ~= 峰值积压 / 消费速率\")\nfor c in (1, 2, 4):\n    r = run(c, 1000)\n    print(\"  %d 个消费者: 预测 %.2fs, 实测 %.2fs, 峰值积压 %d 条\"\n          % (c, r[\"peak\"] / r[\"rate\"], r[\"max_wait\"], r[\"peak\"]))\n\nprint()\nprint(\"峰均比降到 1.2:1 (峰值 360/s 持续 1.5s, 1 个消费者)\")\nr = run(1, 360)\nprint(\"  峰值积压 %d 条, 最长等待 %.2fs, 等待超 1s 的 %d 条, 排空 t=%.2fs\"\n      % (r[\"peak\"], r[\"max_wait\"], r[\"over_1s\"], r[\"drained\"]))\nprint(\"  对比峰均比 10:1: 峰值积压 %d 条, 最长等待 %.2fs\"\n      % (run(1, 1000)[\"peak\"], run(1, 1000)[\"max_wait\"]))\n",
+      "codeLang": "python",
+      "tips": [
+        "算 SLO 用「最长等待 ≈ 峰值积压 / 消费速率」，比排队论公式好记，实测三个点误差都在 0.01 秒内。",
+        "扩容前先分清是峰值高还是速率低：峰值 10:1 时加消费者立竿见影（1053 -> 10 条），队列容量加大毫无作用。",
+        "峰均比低于 1.5、峰值只持续一两秒时，削峰通常不如直接买容量，因为延迟预算被排队时间吃掉。"
+      ],
+      "pitfalls": [
+        "拿队列长度做告警阈值：1053 条在 300 条/秒的消费者下是 3.5 秒，在 1200 条/秒下是 0.9 秒，同一个数字含义完全不同。",
+        "以为「加消费者一定变快」：4 个消费者时积压只剩 10 条，再加就是空转，成本花在闲置 CPU 上。",
+        "把 Little 定律的 L 当成队列里排队的条数：它统计的是系统中的全部消息，正在处理的那几条也算。"
+      ]
+    },
+    {
+      "title": "消费速率卡在提交粒度上：一次提交摊几行，决定 μ 的上限",
+      "body": "消费速率 μ 不是「消费者个数 × 处理能力」，它经常被**提交粒度**锁死。用真实 sqlite3 落 2000 行，同一台机器三种写法：逐条 `execute` 加 `commit` 花约 7.8 秒（约 260 行/秒），每 100 条提交一次花约 0.08 秒（两万多行/秒），`executemany` 加单次提交花 0.005 秒（四十多万行/秒）。逐条提交比它慢三个数量级（实测 1500 倍以上），吞吐只有它的 0.06%：每条消息都付一次落盘加 fsync，而这笔固定开销跟消息多大完全无关。\n\n放进队列，这条曲线就是「消费端加机器也没用」的根因：瓶颈不在 CPU，在每次提交的固定成本。上一节里把消费者从 1 个加到 4 个能救峰值，是因为那里假设每次处理都很快；一旦每次处理都要一次 fsync，加消费者只是在抢同一块磁盘。\n\n批大小是双向旋钮。往上调，吞吐涨得极快（260 到四十万只差一个 `commit` 的位置）；往下调，延迟和失败面变小——攒 100 条再提交，最后一条要多等 99 条的时间，一条坏消息会让整批回滚。选值判据：单批耗时小于下游超时的一半，且批内条数乘单条处理时间仍留在延迟预算内。",
+      "code": "\"\"\"消费端的真实速率由\"每次提交摊到几行\"决定, 不由消费者个数决定。\"\"\"\nimport os\nimport shutil\nimport sqlite3\nimport tempfile\nimport time\n\nROWS = 2000\n\n\ndef bench(mode, path):\n    con = sqlite3.connect(path)\n    con.execute(\"CREATE TABLE consume(msg_id INTEGER PRIMARY KEY, body TEXT)\")\n    rows = [(i, \"payload-%d\" % i) for i in range(ROWS)]\n    t0 = time.perf_counter()\n    if mode == \"per_row\":\n        for r in rows:\n            con.execute(\"INSERT INTO consume(msg_id, body) VALUES (?, ?)\", r)\n            con.commit()\n    elif mode == \"batch_100\":\n        for i, r in enumerate(rows):\n            con.execute(\"INSERT INTO consume(msg_id, body) VALUES (?, ?)\", r)\n            if (i + 1) % 100 == 0:\n                con.commit()\n        con.commit()\n    else:\n        con.executemany(\"INSERT INTO consume(msg_id, body) VALUES (?, ?)\", rows)\n        con.commit()\n    cost = time.perf_counter() - t0\n    n = con.execute(\"SELECT COUNT(*) FROM consume\").fetchone()[0]\n    con.close()\n    return cost, n\n\n\ntmp = tempfile.mkdtemp(prefix=\"mq_\")\ntry:\n    res = []\n    for mode, label in ((\"per_row\", \"逐条提交\"), (\"batch_100\", \"每100条提交\"), (\"bulk\", \"单次提交\")):\n        cost, n = bench(mode, os.path.join(tmp, mode + \".db\"))\n        res.append((label, cost, n / cost, n))\n    print(\"%-14s %10s %12s %8s\" % (\"写法\", \"耗时/s\", \"行/秒\", \"行数\"))\n    for label, cost, rate, n in res:\n        print(\"%-14s %10.3f %12.0f %8d\" % (label, cost, rate, n))\n    base = res[2][1]\n    print()\n    print(\"逐条提交是单次提交的 %.0f 倍耗时, 每 100 条提交是它的 %.1f 倍\"\n          % (res[0][1] / base, res[1][1] / base))\n    print(\"逐条提交的吞吐只有单次提交的 %.2f%%\" % (100.0 * res[0][2] / res[2][2]))\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "先量「每行固定成本」再谈扩容：约 260 行/秒 说明 3.8 毫秒/行全花在提交上，这时候加消费者只是增加抢锁的线程。",
+        "实测口径要固定：三种写法都是 2000 行、同一个临时库，只有 commit 位置不同，比出来的倍数才可信。",
+        "批提交要配「超时兜底」：攒不满 100 条就一直不提交，低流量时消息会卡在内存里直到定时器触发。"
+      ],
+      "pitfalls": [
+        "在循环里 `con.commit()` 然后说「数据库慢」：慢的是提交次数，不是数据库。",
+        "把批大小调大后忘了失败语义：整批回滚意味着重投时那批里的好消息也会重复执行，重复面随批大小线性放大。"
+      ]
+    },
+    {
+      "title": "削峰把同步超时换成异步重复：幂等键才是那道闸",
+      "body": "同步调用的失败是「调用方看到 500」，异步的失败是「消息被再投一次」。消费者先落库再 ack，落库成功、ack 前进程崩了，消息就会重新出现——这不是缺陷，是 at-least-once 的定义。实测 2000 条消息、ack 前崩溃率 2%：只按自增主键落库，投递 2051 次、崩溃 51 次，表里 2051 行而不同消息只有 2000 条，膨胀 2.5%；把 `msg_id` 建成主键并用 `INSERT OR IGNORE`，投递 2038 次、崩溃 38 次，表里还是 2000 行，膨胀 0.0%。\n\n代价的分配很清楚：为了不丢，你必须接受重复；为了不重复，你必须让消费端自己认得出「这条我处理过」。前者由运维承担（对账、补偿脚本、人工排查重复扣款），后者由业务表多一个唯一键承担，成本是一次冲突判断。\n\n反转条件出现在「副作用不可重复」的时候：发短信、扣库存、发券这类操作，没有幂等键就绝不能开自动重投，宁可丢也不能重；反过来，纯计算的消费（重算一遍结果一样、或者本来就是覆盖写）可以不做幂等，省掉唯一索引和每次插入的冲突检查。判断标准不是「消息重要不重要」，而是「同一条消息执行两次，结果是否与一次相同」。",
+      "code": "\"\"\"削峰之后, 同步超时重试变成异步重复投递: 幂等键是唯一闸门。\"\"\"\nimport random\nimport sqlite3\n\nrandom.seed(7)\nTOTAL = 2000\nCRASH_RATE = 0.02\n\n\ndef consume(unique_key):\n    \"\"\"消费者: 先落库再 ack。落库后、ack 前崩溃 -> 消息会被重投。\"\"\"\n    con = sqlite3.connect(\":memory:\")\n    if unique_key:\n        con.execute(\"CREATE TABLE done(msg_id INTEGER PRIMARY KEY, v TEXT)\")\n    else:\n        con.execute(\"CREATE TABLE done(row_id INTEGER PRIMARY KEY, msg_id INTEGER, v TEXT)\")\n    attempts = acks = crashes = 0\n    for msg_id in range(TOTAL):\n        again = True\n        tries = 0\n        while again and tries < 3:\n            tries += 1\n            attempts += 1\n            if unique_key:\n                con.execute(\"INSERT OR IGNORE INTO done VALUES (?, ?)\", (msg_id, \"v%d\" % msg_id))\n            else:\n                con.execute(\"INSERT INTO done(msg_id, v) VALUES (?, ?)\", (msg_id, \"v%d\" % msg_id))\n            if random.random() < CRASH_RATE:\n                crashes += 1\n                con.commit()\n                again = True          # 没来得及 ack, 队列重投同一条\n            else:\n                acks += 1\n                con.commit()\n                again = False\n    rows = con.execute(\"SELECT COUNT(*) FROM done\").fetchone()[0]\n    uniq = con.execute(\"SELECT COUNT(DISTINCT msg_id) FROM done\").fetchone()[0]\n    con.close()\n    return dict(attempts=attempts, acks=acks, crashes=crashes, rows=rows, uniq=uniq)\n\n\nfor key, label in ((False, \"只按自增主键\"), (True, \"按 msg_id 去重\")):\n    r = consume(key)\n    print(\"%-14s 投递 %d 次, 崩溃 %d 次, 表里 %d 行, 不同消息 %d 条, 膨胀 %.1f%%\"\n          % (label, r[\"attempts\"], r[\"crashes\"], r[\"rows\"], r[\"uniq\"],\n             100.0 * (r[\"rows\"] - r[\"uniq\"]) / r[\"uniq\"]))\nprint()\nprint(\"消息 %d 条, ack 前崩溃率 %.0f%%: 每个崩溃点带来一次重投\" % (TOTAL, CRASH_RATE * 100))\n",
+      "codeLang": "python",
+      "tips": [
+        "幂等键要选业务主键（订单号、流水号），不要用消息 id：重投时消息 id 会变，业务主键不会。",
+        "`INSERT OR IGNORE` 的沉默是危险的：要顺手统计被忽略的条数，它等于重复投递率，2.5% 的膨胀就是这么量出来的。",
+        "至少要能做到「重复可见」：幂等键冲突要打日志，否则线上重复消费永远不会被发现。"
+      ],
+      "pitfalls": [
+        "先 ack 再处理：进程崩溃时消息已经不在队列里，直接丢，且没有任何重投机会，账对不上还查不到原因。",
+        "用「查一下有没有，没有再插」实现幂等：两个消费者并发时同时查到没有，然后各插一条，重复照样发生。",
+        "把重复消费当成低频事件：实测 2% 的 ack 前崩溃就带来约 2.5% 的行膨胀，一天百万条就是两万多条脏数据。"
+      ]
+    },
+    {
+      "title": "三种真实故障：配置错、顺序错、粒度错",
+      "body": "三种故障的症状和判据都不同，配错的位置也不在一处。\n\n**配置错（prefetch 太小）**：往返 20ms、单条处理 5ms，`prefetch=1` 只有 40.0 条/秒、处理占空比 20%——CPU 闲着，积压照涨；`prefetch=10` 到 142.9 条/秒，`prefetch=100` 到 192.3 条/秒、占空比 96%。判据：实测吞吐接近 `1/(往返 + 单条处理)` 而不是 `1/单条处理`，说明时间花在往返上，调 prefetch 比加消费者便宜。\n\n**顺序错（分区键错）**：300 个 key 各 5 条、4 个消费者从单队列轮转取，300/300 个 key 的顺序被打乱；按 key 分区后 0/300。判据：同 key 的两条消息落在不同消费者上，就没有任何机制能保证顺序——顺序来自「同 key 同分区 + 单消费者串行」。\n\n**粒度错（批太大）**：第 3 条是毒消息，批 500 时重试 3 次，牵连 500 条、重复投递 1500 次、丢掉 500 条，正常入账只剩 500 条；批 50 时正常入账 950 条；批 1 只丢 1 条。判据：重投量 = 批大小 × 重试次数，一条坏消息的代价随批大小线性放大。",
+      "code": "\"\"\"三种真实故障: prefetch 配置、分区顺序、批粒度。\"\"\"\nimport random\n\n# ---- 故障一: prefetch 太小, 吞吐被往返时间锁死 ----\nRTT = 0.020\nHANDLE = 0.005\nN_MSG = 1000\n\nprint(\"故障一 配置错: 一次往返 %.0fms, 单条处理 %.0fms, 待消费 %d 条\"\n      % (RTT * 1000, HANDLE * 1000, N_MSG))\nprint(\"%-10s %-14s %-10s %-10s\" % (\"prefetch\", \"吞吐条/秒\", \"跑完/s\", \"处理占空比\"))\nfor p in (1, 10, 100):\n    per_batch = RTT + p * HANDLE\n    rate = p / per_batch\n    print(\"%-10d %-14.1f %-10.2f %-10.0f%%\"\n          % (p, rate, N_MSG / rate, 100.0 * p * HANDLE / per_batch))\n\n# ---- 故障二: 单队列并行消费, 同 key 顺序被改 ----\nrandom.seed(11)\nKEYS = 300\nPER_KEY = 5\nWORKERS = 4\n\n\ndef disorder(shared_queue):\n    \"\"\"shared_queue=True 时按全局序号轮转发给 4 个消费者, 否则按 key 分区。\"\"\"\n    buckets = [[] for _ in range(WORKERS)]\n    if shared_queue:\n        for i, msg in enumerate((k, s) for k in range(KEYS) for s in range(PER_KEY)):\n            buckets[i % WORKERS].append(msg)\n    else:\n        for k in range(KEYS):\n            for s in range(PER_KEY):\n                buckets[k % WORKERS].append((k, s))\n    done = {}\n    for w in range(WORKERS):\n        t = 0.0\n        for k, s in buckets[w]:\n            t += random.uniform(0.002, 0.010)\n            done.setdefault(k, []).append((t, s))\n    bad = sum(1 for k in done if [s for _, s in sorted(done[k])] != sorted(s for _, s in done[k]))\n    return bad, len(done)\n\n\nprint()\nprint(\"故障二 顺序错: %d 个 key 各 %d 条, %d 个消费者\" % (KEYS, PER_KEY, WORKERS))\nfor shared in (True, False):\n    bad, total = disorder(shared)\n    label = \"单队列轮转\" if shared else \"按 key 分区\"\n    print(\"  %-12s 顺序被打乱的 key: %d / %d (%.1f%%)\"\n          % (label, bad, total, 100.0 * bad / total))\n\n# ---- 故障三: 批太大, 一条坏消息拖死整批 ----\nPOISON = 3\nRETRY = 3\n\n\ndef batch_run(size):\n    blocked = duplicates = lost = delivered = 0\n    for start in range(0, N_MSG, size):\n        chunk = list(range(start, min(start + size, N_MSG)))\n        if POISON in chunk:\n            blocked += len(chunk)\n            duplicates += len(chunk) * RETRY\n            lost += len(chunk)\n        else:\n            delivered += len(chunk)\n    return blocked, duplicates, lost, delivered\n\n\nprint()\nprint(\"故障三 粒度错: 第 %d 条是毒消息(永远处理失败), 重试 %d 次后整批丢弃\" % (POISON, RETRY))\nprint(\"%-10s %-14s %-14s %-10s %-10s\" % (\"批大小\", \"被牵连条数\", \"重复投递次数\", \"丢失\", \"正常入账\"))\nfor size in (500, 50, 1):\n    b, d, l, ok = batch_run(size)\n    print(\"%-10d %-14d %-14d %-10d %-10d\" % (size, b, d, l, ok))\n",
+      "codeLang": "python",
+      "tips": [
+        "prefetch 与并发是两种不同的钱：prefetch 买往返摊薄，并发买并行处理，先量占空比再决定往哪边花。",
+        "顺序要求写进「分区键」而不是写进文档：把 key 哈希到消费者，只有消费组内同分区单线程那一条路径能保证 FIFO。",
+        "批大小和重试次数要一起定：重试 3 次加批 500，等于一条坏消息能把 1500 条投递额度烧掉。"
+      ],
+      "pitfalls": [
+        "把「队列积压」直接当成消费者不够：实测 prefetch=1 时占空比只有 20%，机器加了也一样慢。",
+        "以为「消息有 id 就有顺序」：id 只做去重，不做排序，乱序发生在消费者之间而不是队列里。",
+        "毒消息直接重试到底：不做重试上限和死信队列，一条坏消息能把整个分区的进度按住不动。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.8.4.001",
+  "sections": [
+    {
+      "title": "每一步吃的是上一步吐出来的那个字段：6 种排列只有 1 种成立",
+      "body": "把三条报文当成三个函数：每条只声明自己**新建哪些字段**、**必须读到哪些字段**。SYN 新建客户端 ISN（x），无输入；SYN+ACK 要填 `ack=x+1`，必须先读到 x，同时新建服务端 ISN（y）；第三步 ACK 要写出 `seq=x+1`、`ack=y+1`，必须同时读到 x 和 y。\n\n这个依赖是可数的：三条报文的全排列共 6 种，只有 `SYN -> SYN+ACK -> ACK` 能做到「每次要读的字段都已在前面的报文里出现过」，其余 5 种都在某一跳卡死。\n\n更值得记的是「漏第三步」那一行：三个字段全齐，字段检查器放行，可服务端永远停在 SYN_RCVD——第三步**不生产任何新字段**，它唯一的作用是让服务端的 `snd_una` 从 y 前进到 y+1。所以字段依赖只证明了 1->2，2->3 靠的是状态推进。这正是线上「客户端说连上了、服务端说没有连接」的根源。",
+      "code": "import itertools\n\n# 每条报文只声明两件事：produce = 这条报文新造出来的字段；consume = 必须先拿到的字段\nMSG = {\n    \"SYN\":     {\"produce\": {\"isn_c\"},          \"consume\": set()},\n    \"SYN+ACK\": {\"produce\": {\"isn_s\", \"ack_c\"}, \"consume\": {\"isn_c\"}},\n    \"ACK\":     {\"produce\": set(),              \"consume\": {\"isn_c\", \"isn_s\"}},\n}\nORDER = (\"SYN\", \"SYN+ACK\", \"ACK\")\n\ndef dry_run(order):\n    have, lack = set(), []\n    for name in order:\n        miss = sorted(MSG[name][\"consume\"] - have)\n        if miss:\n            lack.append((name, miss))\n        have |= MSG[name][\"produce\"]\n    return lack\n\nprint(\"--- all 6 permutations of the 3 messages ---\")\nvalid = 0\nfor perm in itertools.permutations(ORDER):\n    lack = dry_run(perm)\n    if lack:\n        detail = \" ; \".join(\"%s needs %s\" % (n, \",\".join(f)) for n, f in lack)\n        print(\"[FAIL] %-22s %s\" % (\" -> \".join(perm), detail))\n    else:\n        valid += 1\n        print(\"[OK]   %-22s every consume is already produced\" % (\" -> \".join(perm),))\nprint(\"permutations=%d  valid=%d\" % (len(list(itertools.permutations(ORDER))), valid))\n\nprint(\"--- drop one message, keep field closure ---\")\nfor drop in ORDER:\n    keep = [m for m in ORDER if m != drop]\n    lack = dry_run(keep)\n    have = set().union(*(MSG[m][\"produce\"] for m in keep))\n    state = \"missing_field\" if lack else \"fields_ok_but_protocol_stuck\"\n    print(\"drop %-8s %-16s %-28s have=%s\" % (drop, \" -> \".join(keep), state, \",\".join(sorted(have))))\n\nprint(\"--- ack arithmetic: SYN occupies one sequence number ---\")\nx, y = 1000, 2000\nprint(\"step1 SYN     seq=%d\" % x)\nprint(\"step2 SYN+ACK seq=%d ack=%d  (ack = x+1, confirms the SYN byte)\" % (y, x + 1))\nprint(\"step3 ACK     seq=%d ack=%d  (seq = x+1, ack = y+1)\" % (x + 1, y + 1))\nfor wrong in (x, x + 1):\n    print(\"if step2 ack written as %d: confirmed bytes=%d  (should be %d)\" % (wrong, wrong - x, 1))",
+      "codeLang": "python",
+      "tips": [
+        "判断一条报文能不能提前发，只问一句：它要填的每个字段，前面有没有报文产生过。",
+        "第三步不产生新字段，只推进状态；只查字段的检查器会放过「漏第三步」，必须同时查两端状态。",
+        "两个 ISN 出现在两个方向的两条报文里，所以互相确认必须一来一回：这是「三步」而不是「两步」的唯一来源。"
+      ],
+      "pitfalls": [
+        "把顺序背成「客户端先确认」：第三步的 seq 属于客户端自己的序号空间，只能是 x+1，写成 y+1 就是把对端 ISN 当自己的用。",
+        "认为 ISN 固定为 0 或上一条连接序号 +1：ISN 是随机量，第三步的 ack 只能从收到的 SYN+ACK 里读，不能靠推测。",
+        "只看客户端 connect 返回成功就断定握手完成：服务端停在 SYN_RCVD 时客户端照样返回 0，错的是服务端。"
+      ]
+    },
+    {
+      "title": "内核替你握完了手：accept 还没调用，连接已经是 ESTABLISHED",
+      "body": "`connect()` 返回时，第三次 ACK 已由内核发出，你的进程一个应用层字节都没写。本机环回 7 轮实测：`connect()` 在 189~363 µs 内返回，此刻服务端连 `accept()` 都还没调用；随后 `accept()` 只花 41~75 µs 就返回，四元组早已固定（客户端本地端口 == `accept()` 返回的 `addr[1]`），服务端待读的应用层字节是 **0**——用 `MSG_PEEK` 加 200 ms 超时验证，一条数据都没有。握手是内核状态机走完的。\n\n两个推论。一，`accept()` 慢不等于握手慢：服务端 `listen()` 之后 `sleep(3)` 再 `accept()`，客户端 `connect()` 依然几百微秒就成功，连接躺在 accept 队列里没人取；`listen()` 之前则根本连不上。二，客户端「连上了」只代表它那侧的状态，服务端知不知情只取决于 `accept()`。\n\n连没人监听的端口，Windows 上要 2.02~2.06 s 才抛 `ConnectionRefusedError`（errno 10061）；有监听时 0.2 ms 级。",
+      "code": "import socket, time\n\nsrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen(8)\nport = srv.getsockname()[1]\nprint(\"listening on 127.0.0.1:%d   accept() not called yet\" % port)\n\ncli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nt0 = time.perf_counter()\ncli.connect((\"127.0.0.1\", port))\nt1 = time.perf_counter()\nprint(\"connect() returned in %6.0f us   (no application byte written)\" % ((t1 - t0) * 1e6))\n\nt2 = time.perf_counter()\nconn, addr = srv.accept()\nt3 = time.perf_counter()\nprint(\"accept()  returned in %6.0f us   peer port=%d\" % ((t3 - t2) * 1e6, addr[1]))\nprint(\"client half of the 4-tuple: local %s  peer %s\" % (cli.getsockname(), cli.getpeername()))\nprint(\"same port on both sides: %s\" % (cli.getsockname()[1] == addr[1]))\n\nconn.settimeout(0.2)\ntry:\n    n = len(conn.recv(1, socket.MSG_PEEK))\n    print(\"pending app bytes at server = %d\" % n)\nexcept socket.timeout:\n    print(\"pending app bytes at server = 0   (peek timed out after 200 ms)\")\n\n# 对照：没人监听的端口\ndead = socket.socket()\ndead.bind((\"127.0.0.1\", 0))\ndport = dead.getsockname()[1]\ndead.close()\nprobe = socket.socket()\nt4 = time.perf_counter()\ntry:\n    probe.connect((\"127.0.0.1\", dport))\n    print(\"closed port %d: connect succeeded (unexpected)\" % dport)\nexcept OSError as e:\n    print(\"closed port %d: %s errno=%s after %.2f ms\"\n          % (dport, type(e).__name__, e.errno, (time.perf_counter() - t4) * 1e3))\nprobe.close()\n\ncli.close()\nconn.close()\nsrv.close()",
+      "codeLang": "python",
+      "tips": [
+        "`connect()` 成功只说明客户端这一侧转成了 ESTABLISHED；服务端进程有没有「感知」到，取决于它有没有 `accept()`。",
+        "核对握手有没有完成，看四元组是否成对：客户端的 `getpeername()` 与 `accept()` 返回的 `addr` 必须是同一个端口。",
+        "握手阶段服务端待读字节数恒为 0；一旦有数据可读，说明连接早已建立，别把这两件事当成一件。"
+      ],
+      "pitfalls": [
+        "把服务端日志在 `accept()` 之前的空白当成「客户端没连上」：握手早完了，连接正在 accept 队列里排队。",
+        "用 `connect()` 的耗时代替网络质量判断：环回 0.2 ms、跨城 RTT 30 ms，同一个调用差三个数量级。",
+        "把 2 s 才回来的 errno 10061 读成「网络慢」：拒绝由没人监听触发，跟链路质量无关，换个端口就能复现。"
+      ]
+    },
+    {
+      "title": "最容易配错的三对报文：flag 只差一位，序号只差 1",
+      "body": "判据只有两条：**flag 位**，以及**SYN 占一个序号带来的 +1**。\n\n| 报文 | flags | 序号 | 属于哪一步 |\n|---|---|---|---|\n| SYN | 0x02 | seq=x | 第一步：无 ACK，无物可确认 |\n| SYN+ACK | 0x12 | seq=y，ack=x+1 | 第二步：交出 ISN 又确认对方 |\n| ACK | 0x10 | seq=x+1，ack=y+1 | 第三步：只确认，不带 ISN |\n| RST | 0x04 | 随上下文 | 不属于握手，随时终止 |\n\n三对最容易配错的组合：\n\n- **SYN+ACK 与纯 ACK**（0x12 对 0x10）：差一个 0x02 位。少这一位，服务端没送出 ISN，客户端第三步的 `ack` 永远算不出来——不是慢，是少了一个方向的输入。\n- **`ack=x` 与 `ack=x+1`**：SYN 占一个序号，确认它必须 +1；写成 x 就是「确认了 0 字节」（实测 `confirms 0 byte(s)`，正确值 1），`snd_una` 原地不动，反复重传。\n- **纯 SYN 与 SYN+ACK**：客户端在 SYN_SENT 收到不带 ACK 的 SYN 会当作**同时打开**，回一条 SYN+ACK 转 SYN_RCVD，报文从 3 条变 4 条。\n\n第三步的 `seq` 同理要 +1：写成 x 就重新占用 ISN 序号，对端当重传丢掉。",
+      "code": "FIN, SYN, RST, PSH, ACK, URG = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20\nNAME = {FIN: \"FIN\", SYN: \"SYN\", RST: \"RST\", PSH: \"PSH\", ACK: \"ACK\", URG: \"URG\"}\n\ndef human(flags):\n    return \"+\".join(NAME[b] for b in (SYN, ACK, FIN, RST, PSH, URG) if flags & b) or \"none\"\n\nx, y = 1000, 2000\nrows = [\n    (\"step1 client SYN\",     SYN,        x,     None,  \"SYN_SENT\",         \"SYN set, ACK clear: nothing to confirm yet\"),\n    (\"step2 server SYN+ACK\", SYN | ACK,  y,     x + 1, \"SYN_RCVD\",         \"0x12 = 0x02 | 0x10, carries own ISN y\"),\n    (\"step3 client ACK\",     ACK,        x + 1, y + 1, \"ESTABLISHED\",      \"ack only, no ISN, no data\"),\n    (\"fault: SYN, no ACK\",   SYN,        y,     None,  \"simultaneous open\",\"ACK bit missing -> 4 packets\"),\n    (\"fault: bare ACK\",      ACK,        x + 1, y + 1, \"peer replies RST\", \"confirms a SYN nobody sent\"),\n]\nprint(\"%-22s %-9s %-5s %-5s %-5s %-4s %s\" % (\"packet\", \"flags\", \"hex\", \"seq\", \"ack\", \"SYN?\", \"who it is / why wrong\"))\nfor name, fl, seq, ack, state, judge in rows:\n    print(\"%-22s %-9s 0x%02x  %-5d %-5s %-4s %s -> %s\" % (\n        name, human(fl), fl, seq, \"-\" if ack is None else ack,\n        \"yes\" if fl & SYN else \"no\", judge, state))\n\nprint()\nprint(\"SYN costs one sequence number in each direction:\")\nprint(\"  client side: step3 seq = %d = x+1, not x\" % (x + 1))\nprint(\"  server side: step3 ack = %d = y+1, not y\" % (y + 1))\nfor label, ack in ((\"ack=y+1\", y + 1), (\"ack=y\", y), (\"ack=y+2\", y + 2)):\n    print(\"  %-8s confirms %d byte(s) of the server ISN\" % (label, ack - y))\nprint()\nprint(\"SYN=0x%02x ACK=0x%02x SYN+ACK=0x%02x (%d)\" % (SYN, ACK, SYN | ACK, SYN | ACK))\nprint(\"a bare ACK (0x10) is not a SYN+ACK (0x12): differ in bit 0x02\")",
+      "codeLang": "python",
+      "tips": [
+        "flag 只看两位就够：0x02 决定对端要不要 +1，0x10 决定这条报文能不能当「确认」用。",
+        "核对 ack 号别从「收到的最后一个字节」推：握手阶段一个字节都没有，ack 是「下一个期望的序号」。",
+        "判 SYN+ACK 直接看 0x12：序号是随机量，每次抓包都不同；flag 位是确定的判据。"
+      ],
+      "pitfalls": [
+        "第二步写成纯 ACK（漏 SYN 位）：看着像「回了个确认」，实际服务端没交出 ISN，客户端第三步无从填 ack。",
+        "握手 ack 漏掉 +1：序号空间不前进，对端把重传报文的序号当旧数据，抓包里表现为 SYN+ACK 反复出现。",
+        "把 RST 当成「断了可以重试」：RST 的含义是「这条连接不存在」，同一条连接上的重试全部作废，必须重新发起 SYN。"
+      ]
+    },
+    {
+      "title": "顺序被打断之后：谁停在 SYN_RCVD，谁收到 RST，谁只是干等",
+      "body": "报文一条一条喂进状态机，四条路径的落点（代码 A 段）：正常 3 条两端 ESTABLISHED；第三步丢了，客户端 ESTABLISHED、服务端停在 SYN_RCVD；第二步漏 ACK 位，报文变 4 条但最终两端都建立；第二步一条没回来，两端各自干等。\n\n第三步丢失最有教育意义：客户端发完 ACK 就转态，不等回执；服务端在 SYN_RCVD 里按 1 s 起的 RTO 重传 SYN+ACK。这期间客户端只要写数据，数据段自带的 `ack=y+1` 就是第三步本身，服务端收到即建立——丢一次只值一个重传窗口。真正的灾难是 SYN 队列被占满：`accept()` 永不返回，客户端却仍显示「已连接」。\n\n第二种形态是对端状态没同步就直接拆。用 `SO_LINGER(1,0)` 让 `close()` 发 RST 而非 FIN，服务端 `recv()` 实测抛 `ConnectionResetError`（errno 10054）只花 84~165 µs，已读 **0** 字节；走四次挥手这里应返回 `b''`。RST 不协商、不排队，状态机直接销毁。\n\n第三种是「等不到」被当成「连不上」：连无应答地址只能等到自己设的 0.4 s 超时（`TimeoutError`），连没人监听的端口是 errno 10061。一个该查路由，一个该查 `listen()`。",
+      "code": "import socket, struct, time\n\n# --- A: 三条路径的状态机，报文一条一条地喂 ---\ndef walk(steps):\n    \"\"\"steps 是 (发送方, 报文名)。c=客户端 s=服务端。返回两边最终状态与包数。\"\"\"\n    c, s = \"CLOSED\", \"LISTEN\"\n    for who, msg in steps:\n        if who == \"c\" and msg == \"SYN\":\n            c, s = \"SYN_SENT\", \"SYN_RCVD\"          # 服务端收到 SYN 就记下对端 ISN\n        elif who == \"s\" and msg == \"SYN+ACK\":\n            c = \"ESTABLISHED\" if c == \"SYN_SENT\" else c\n        elif who == \"s\" and msg == \"SYN\":          # 少了 ACK 位\n            c = \"SYN_RCVD\"\n        elif who == \"c\" and msg == \"SYN+ACK\":      # 对裸 SYN 回 SYN+ACK\n            s = \"ESTABLISHED\" if s == \"SYN_RCVD\" else s\n        elif who == \"c\" and msg == \"ACK\":\n            s = \"ESTABLISHED\" if s == \"SYN_RCVD\" else s\n    return c, s, len(steps)\n\ncases = [\n    (\"normal 3-way\",                  [(\"c\", \"SYN\"), (\"s\", \"SYN+ACK\"), (\"c\", \"ACK\")]),\n    (\"3rd ACK lost\",                  [(\"c\", \"SYN\"), (\"s\", \"SYN+ACK\")]),\n    (\"2nd packet without ACK bit\",    [(\"c\", \"SYN\"), (\"s\", \"SYN\"), (\"c\", \"SYN+ACK\"), (\"s\", \"ACK\")]),\n    (\"2nd packet never arrives\",      [(\"c\", \"SYN\")]),\n]\nfor name, steps in cases:\n    c, s, n = walk(steps)\n    print(\"%-30s packets=%d client=%-11s server=%-11s\" % (name, n, c, s))\n\n# --- B: 对端状态没同步时，真实 socket 上看到的是 RST 不是 FIN ---\nsrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen(4)\nport = srv.getsockname()[1]\ncli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\ncli.connect((\"127.0.0.1\", port))\nconn, _ = srv.accept()\ncli.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(\"HH\", 1, 0))\nt0 = time.perf_counter()\ncli.close()                                  # SO_LINGER(1,0) 发 RST 而不是 FIN\nconn.settimeout(1.0)\ntry:\n    data = conn.recv(1024)\n    print(\"server recv -> bytes=%d  (a clean FIN would give b'' here)\" % len(data))\nexcept OSError as e:\n    print(\"server recv -> %s errno=%s after %.0f us, bytes read=0\"\n          % (type(e).__name__, e.errno, (time.perf_counter() - t0) * 1e6))\nconn.close()\nsrv.close()\n\n# --- C: 三种「第二步没回来」的客户端体感 ---\ndef probe(host, port, label, timeout):\n    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    s.settimeout(timeout)\n    t0 = time.perf_counter()\n    try:\n        s.connect((host, port))\n        print(\"%-28s connected in %.2f ms\" % (label, (time.perf_counter() - t0) * 1e3))\n    except OSError as e:\n        print(\"%-28s %s errno=%s after %.1f ms\"\n              % (label, type(e).__name__, e.errno, (time.perf_counter() - t0) * 1e3))\n    finally:\n        s.close()\n\nprobe(\"192.0.2.1\", 81, \"blackhole (no reply)\", 0.4)\ndeadport = socket.socket(); deadport.bind((\"127.0.0.1\", 0))\ndport = deadport.getsockname()[1]; deadport.close()\nprobe(\"127.0.0.1\", dport, \"closed port (RST)\", 6.0)",
+      "codeLang": "python",
+      "tips": [
+        "握手只做了一半时症状是不对称的：客户端能写，服务端 `accept()` 不返回；先查服务端 SYN_RECV 计数，再查丢包方向。",
+        "RST 与 FIN 是两种收尾：FIN 有序关闭、留缓冲区；RST 直接销毁状态，未读数据一起消失。",
+        "`connect()` 的异常类型比异常文本有用：10061 是没人监听，TimeoutError 是包没回来。"
+      ],
+      "pitfalls": [
+        "用 `SO_LINGER(1,0)` 或直接杀进程收尾，然后奇怪对端为什么报 10054、响应少了一半。",
+        "把「客户端 connect 成功」当成端到端可用：第三步或数据被丢时，客户端把字节写进内核缓冲就返回成功。",
+        "看到 SYN_RECV 堆积只调大 backlog：堆积说明第三步回不来，先确认 SYN+ACK 是不是被单向丢弃了。"
+      ]
+    },
+    {
+      "title": "三步是下界：1 个 RTT 能发数据，四步方案要 2 个",
+      "body": "给每个方向加 30 ms 单程时延（D=30 ms）实测两条路径：三次握手，客户端 61.0 ms 就能发数据（1 个 RTT），服务端 91.1 ms 建立（1.5 个 RTT）；四步（第二步只回 SYN、两边各补一条）客户端要 121.8 ms（2 个 RTT），服务端仍 91.1 ms，两边都就绪从 91.1 涨到 121.8 ms，1.34 倍。\n\n为什么不能两步：第二次握手已把「服务端 ISN」和「对客户端 ISN 的确认」塞进同一条报文；若第三步也省掉，服务端永远不知道客户端收到了 y，`snd_una` 停在 y，发不出数据。为什么不要四步：TCP 最初的对称设计是每边各发 SYN、各回 ACK；把第二、四条合成 SYN+ACK 省下一个 RTT，代价是第三步必须单方面发出、不等回执。\n\n首次请求还能捎在第三步上：首字节到达服务端只要 1.5 个 RTT。回环 RTT 实测最小 19~68 µs（3 轮各 20 次取样），跨城 60 ms，同一个握手差三个数量级。",
+      "code": "import socket, threading, time\n\nD = 0.030                      # 单程时延 30 ms，往返 60 ms\n\ndef handshake(steps):\n    \"\"\"逐条投递，每条耗一个单程时延；返回客户端/服务端进入 ESTABLISHED 的时刻(ms)。\"\"\"\n    t0 = time.perf_counter()\n    c_est = s_est = None\n    for who, msg in steps:\n        time.sleep(D)\n        now = time.perf_counter()\n        if who == \"s\" and msg in (\"SYN+ACK\", \"ACK\") and c_est is None:\n            c_est = now          # 客户端收到带 ACK 的报文才算建立\n        if who == \"c\" and msg in (\"ACK\", \"SYN+ACK\") and s_est is None:\n            s_est = now          # 服务端收到带 ACK 的报文才算建立\n    return (c_est - t0) * 1e3, (s_est - t0) * 1e3, len(steps)\n\nthree = [(\"c\", \"SYN\"), (\"s\", \"SYN+ACK\"), (\"c\", \"ACK\")]\nfour = [(\"c\", \"SYN\"), (\"s\", \"SYN\"), (\"c\", \"SYN+ACK\"), (\"s\", \"ACK\")]\nc3, s3, n3 = handshake(three)\nc4, s4, n4 = handshake(four)\nprint(\"3-way packets=%d  client ready %5.1f ms  server ready %5.1f ms  (D=30 ms)\" % (n3, c3, s3))\nprint(\"4-way packets=%d  client ready %5.1f ms  server ready %5.1f ms\" % (n4, c4, s4))\nprint(\"client-ready 4/3 = %.2f ; server-ready 4/3 = %.2f ; both-ready 4/3 = %.2f\"\n      % (c4 / c3, s4 / s3, max(c4, s4) / max(c3, s3)))\n\n# 真实回环 RTT：一次 send+recv 往返，20 次\nsrv = socket.socket(); srv.bind((\"127.0.0.1\", 0)); srv.listen(1)\nport = srv.getsockname()[1]\n\ndef serve():\n    c, _ = srv.accept()\n    while True:\n        buf = c.recv(16)\n        if not buf:\n            break\n        c.sendall(b\"y\")\n    c.close()\n\nth = threading.Thread(target=serve); th.start()\ncli = socket.create_connection((\"127.0.0.1\", port))\nrtt = []\nfor _ in range(20):\n    t0 = time.perf_counter()\n    cli.sendall(b\"x\")\n    cli.recv(16)\n    rtt.append((time.perf_counter() - t0) * 1e6)\nrtt.sort()\ncli.close(); th.join(); srv.close()\nprint(\"loopback RTT (20 probes): min %.0f us  median %.0f us  max %.0f us\"\n      % (rtt[0], rtt[len(rtt) // 2], rtt[-1]))\nprint(\"one extra round trip here = %.0f us ; at D=30 ms it would be %.0f ms\" % (rtt[0], 2 * D * 1e3))",
+      "codeLang": "python",
+      "tips": [
+        "按 RTT 记账：客户端 1 RTT 可发数据，服务端 1.5 RTT 建立，第三步捎带数据时首字节也是 1.5 RTT。",
+        "第三步之所以免费，是因为它不等回执；一旦给它加上「等对方确认」的逻辑，就退化成四步。",
+        "长连接把握手成本摊薄：每请求一次握手，等于把 1.5 个 RTT 加进每次请求的延迟。"
+      ],
+      "pitfalls": [
+        "把 `connect()` 的耗时当成 1.5 RTT：它只等到第三步发出，服务端建立还要多半个 RTT。",
+        "把「三次握手」读成「三个 RTT」：客户端视角只有 1 个，按三倍设超时会掩盖真实的重传问题。",
+        "以为 `TCP_NODELAY` 或 `SO_REUSEADDR` 能省掉握手：能省的只有报文条数，往返次数由顺序决定。"
+      ]
+    }
+  ]
+}

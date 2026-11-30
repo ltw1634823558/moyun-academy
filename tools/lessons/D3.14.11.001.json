@@ -1,0 +1,80 @@
+{
+  "kp_id": "D3.14.11.001",
+  "sections": [
+    {
+      "title": "中断由硬件打进内核，信号只是往进程位图上置一位",
+      "body": "中断的触发源在 CPU 之外：网卡、时钟、键盘把线路电平拉起来，CPU 停下当前指令流跳到内核的 ISR，整段执行发生在内核栈上，被中断的进程毫无感知。信号不同：`kill(pid, SIGINT)` 必须指明目标进程，内核只把该进程待处理位图上的某一位设成 1，真正跑代码的是目标进程自己在用户态调用的一个普通函数。\n\n这段差别能量出来。实测（win32 / CPython 3.12）主线程装 SIGINT handler，另一个线程在 0.05 s 时 `raise_signal`，主线程正在 `while` 里累加：handler 进入与退出时读到的 `counter` 差值是 0，handler 记录的线程 id 就是主线程。它不是并发执行，而是把主线程插了一刀，插点在两条字节码之间。\n\n所以这笔开销记在进程头上而不在内核：handler 里放 `time.sleep(0.15)`，同一个 0.35 s 窗口的迭代次数从 3 917 325 掉到 2 226 334，损失 43.2%。ISR 抢占 CPU 也压低吞吐，但那是中断上下文的账；信号的账直接写进你的主循环。也因此「信号是软件中断」只在「打断控制流」这一条上成立——中断没有目标、由硬件产生；信号有目标、默认动作可以是「忽略」，SIGCHLD 默认就被丢掉。",
+      "code": "import signal, threading, time, sys\n\ncounter = 0\nrecord = []\nmain_id = threading.get_ident()\n\ndef handler(signum, frame):\n    before = counter\n    t0 = time.perf_counter()\n    time.sleep(0.15)                 # 故意在 handler 里做慢活\n    record.append({\"thread\": threading.get_ident(),\n                   \"advanced\": counter - before,\n                   \"held_ms\": (time.perf_counter() - t0) * 1000})\n\nsignal.signal(signal.SIGINT, handler)\nthreading.Thread(target=lambda: (time.sleep(0.05),\n                                 signal.raise_signal(signal.SIGINT))).start()\n\nt0 = time.perf_counter()\nwhile time.perf_counter() - t0 < 0.35:\n    counter += 1\nwin = time.perf_counter() - t0\n\nclean = 0\nt1 = time.perf_counter()\nwhile time.perf_counter() - t1 < 0.35:\n    clean += 1\nclean_win = time.perf_counter() - t1\n\nprint(\"[1] platform:\", sys.platform)                                      # win32\nprint(\"[2] handler ran on main thread:\", record[0][\"thread\"] == main_id)   # True\nprint(\"[3] loop counter advanced inside handler:\", record[0][\"advanced\"])  # 0\nprint(\"[4] handler held main thread: %.0f ms\" % record[0][\"held_ms\"])      # 150 ms\nprint(\"[5] iterations: %.2fs window=%d, clean %.2fs window=%d\" % (win, counter, clean_win, clean))\nprint(\"[6] throughput loss: %.1f%%\" % ((1 - counter / clean) * 100))       # 43.2%",
+      "codeLang": "python",
+      "tips": [
+        "判断一段代码跑在内核中断里还是用户态，看它能不能阻塞：ISR 里不能睡，信号的 handler 能睡，只是睡的时候你自己的主线程跟着停。",
+        "handler 里读到的就是主线程的栈，局部变量、调用栈深度都和被打断的位置共享，别假设自己处在一个「干净状态」。",
+        "SIGCHLD 默认被忽略：不装 handler 也收不到通知，子进程照样变僵尸，直到有人 wait。"
+      ],
+      "pitfalls": [
+        "把信号当「中断的另一种写法」，在 handler 里直接做业务（写库、打日志、加锁）。实测一个 150 ms 的 handler 就让主循环吞吐掉 43.2%，线上表现是偶发卡顿、trace 里什么也没有。",
+        "以为多个信号会派给多个线程并行处理。CPython 只在主线程跑 handler，再频繁也只是串行插在同一个线程上。"
+      ]
+    },
+    {
+      "title": "处置是覆盖不是叠加，SIG_IGN 一旦装上就粘着",
+      "body": "每个信号都带一个默认动作：终止、终止并 core、忽略、停止、继续。捕获就是把这个处置换成一个函数，忽略是换成 `SIG_IGN`。实测本机 `SIG_DFL=0`、`SIG_IGN=1`，而 `getsignal(SIGINT)` 的默认值其实是 `default_int_handler` 这个函数——默认动作和「已经装了函数」在 API 上长得一样，光看类型分不出来。\n\n连续装 h1、h2、h3 三次，raise 之后只有 h3 跑，三次调用分别返回 `default_int_handler`、`h1`、`h2`。`signal.signal` 返回旧处置，是唯一能拼回覆盖链的线索：想串联处理器就得自己存旧值，退出时按逆序恢复，否则卸载顺序一乱，最后留下的可能是 h2。\n\n忽略会粘住：装成 `SIG_IGN` 后再 raise 什么都不发生，`getsignal` 返回 `Handlers.SIG_IGN`（值 1）。不少库初始化时把 SIGPIPE 设成忽略，于是你的进程写断管永远拿不到信号；Ctrl+C 变哑也是同一机理，实测显式装回 `default_int_handler` 后 KeyboardInterrupt 立刻恢复。",
+      "code": "import signal\n\ndef h1(s, f): print(\"   -> h1 ran\")\ndef h2(s, f): print(\"   -> h2 ran\")\ndef h3(s, f): print(\"   -> h3 ran\")\n\nprint(\"[1] default disposition:\", signal.getsignal(signal.SIGINT).__name__)   # default_int_handler\nprint(\"[2] SIG_DFL=%d SIG_IGN=%d\" % (int(signal.SIG_DFL), int(signal.SIG_IGN)))  # 0 / 1\nold = [signal.signal(signal.SIGINT, h) for h in (h1, h2, h3)]\nprint(\"[3] previous dispositions:\", [o.__name__ for o in old])  # ['default_int_handler', 'h1', 'h2']\nsignal.raise_signal(signal.SIGINT)                              # 只有 h3 会跑\n\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\ntry:\n    signal.raise_signal(signal.SIGINT)\n    print(\"[4] under SIG_IGN: silent, getsignal=%r\" % (signal.getsignal(signal.SIGINT),))\nexcept KeyboardInterrupt:\n    print(\"[4] under SIG_IGN: FAIL, got KeyboardInterrupt\")\n\nsignal.signal(signal.SIGINT, signal.default_int_handler)\ntry:\n    signal.raise_signal(signal.SIGINT)\nexcept KeyboardInterrupt:\n    print(\"[5] default_int_handler -> KeyboardInterrupt [OK]\")",
+      "codeLang": "python",
+      "tips": [
+        "库里改信号处置是最隐蔽的副作用之一：装自己的 handler 前先 `getsignal` 存一份，退出时恢复，别假设「系统默认」。",
+        "屏蔽中断是「挂起、稍后补上」，忽略信号是「彻底丢弃」，两者语义不同，别拿 SIG_IGN 当临时屏蔽用。",
+        "多个库抢同一个信号时，最后装的那个赢；要共享只能自己维护一层分发——先装一个总 handler，再在总 handler 里调业务回调链。"
+      ],
+      "pitfalls": [
+        "装完 handler 不保存返回值，卸载时直接 `signal.signal(SIGINT, SIG_DFL)`，把宿主进程原来的处置（可能是另一个库的 handler）永久改掉，表现为「集成之后父进程的优雅退出失灵」。",
+        "在 handler 里再装一次信号处置，链条越绕越乱，最后没人知道谁在收 SIGCHLD。"
+      ]
+    },
+    {
+      "title": "递送要等解释器检查点，同一信号也不会合并",
+      "body": "从内核置位到 handler 真正执行之间隔着 pending 这段路。进程只在下一个检查点（解释器主循环里）才调用 Python 层 handler，所以 handler 不是抢占式回调，更像一个排队事件。\n\n实测：外层 `time.sleep(0.30)`，0.05 s 时另一个线程 raise，handler 在 +0.051 s 进入、+0.132 s 退出（handler 内部睡 0.08），而外层 sleep 到 +0.301 s 才返回——PEP 475 自动重启，信号不会把阻塞调用截短。想用信号打断一个阻塞读，只能让那个 API 自己在返回后检查标志位。\n\n它也不合并：60 次 raise 打在每次睡 20 ms 的 handler 上，handler 最终跑了 60 次。ISR 那套「只置标志、立刻返回」在这里同样是硬要求，但别指望内核替你吸收突发。\n\n还有一条硬约束：handler 只能在主线程跑（下一节实测会抛 ValueError），「哪个线程处理信号」根本不由你选。",
+      "code": "import signal, threading, time\n\nlog = []\ndef handler(signum, frame):\n    log.append((\"enter\", time.perf_counter()))\n    time.sleep(0.08)\n    log.append((\"exit\", time.perf_counter()))\n\nsignal.signal(signal.SIGINT, handler)\nt0 = time.perf_counter()\nthreading.Thread(target=lambda: (time.sleep(0.05),\n                                 signal.raise_signal(signal.SIGINT))).start()\ntime.sleep(0.30)\nprint(\"[1] raise at +0.050s -> handler enter +%.3fs, exit +%.3fs\"\n      % (log[0][1] - t0, log[1][1] - t0))          # enter +0.051s, exit +0.132s\nprint(\"[2] outer sleep returned at +%.3fs\" % (time.perf_counter() - t0))   # +0.301s\n\nruns = []\ndef slow(signum, frame):\n    runs.append(1)\n    time.sleep(0.02)\nsignal.signal(signal.SIGINT, slow)\n\nstop = [False]\ndef burst():\n    for _ in range(60):\n        signal.raise_signal(signal.SIGINT)\n        time.sleep(0.001)\n    stop[0] = True\nthreading.Thread(target=burst).start()\ndeadline = time.perf_counter() + 5\nwhile not stop[0] and time.perf_counter() < deadline:\n    time.sleep(0.01)\ntime.sleep(0.1)\nprint(\"[3] 60 raises -> handler invocations:\", len(runs))    # 60",
+      "codeLang": "python",
+      "tips": [
+        "PEP 475 会自动重启被信号打断的 I/O，所以你收不到 EINTR 了；代价是「用信号打断阻塞」这种做法在 Python 里基本失效，得靠超时参数。",
+        "handler 里只置一个 `threading.Event` 或写一字节到 self-pipe，真正的处理放到事件循环里做，这样突发来得再密也只是标志位被重复设一次。",
+        "同一个信号连续来 60 次就跑 60 次 handler，说明 handler 必须可重入且幂等——第二次进来时世界已经变了。"
+      ],
+      "pitfalls": [
+        "拿信号当「取消异步任务」的手段，结果 handler 在 0.05 s 就被调用了，可主线程的阻塞 sleep 一直到 0.301 s 才结束，看起来像「信号没生效」。",
+        "在 handler 里执行耗时超过到达间隔的逻辑，信号会持续堆积在你的主线程上，表现为「程序越来越卡、越到后面越卡」。"
+      ]
+    },
+    {
+      "title": "一次信号往返约 476 ns，贵的是 handler 里干的活",
+      "body": "同一台机器多次实测：空 Python 函数调用 26~30 ns；`raise_signal` 加空 handler 439~476 ns；往有读者的管道写 16 字节 2.0~2.2 µs。一次信号往返约等于 16 次函数调用，量级上属于「便宜但不能白用」。\n\n投递本身可以忽略：每秒一万次信号，成本 476 ns × 10^4 = 4.76 ms/s。真正贵的是 handler 里做的事——前面那个 150 ms 的 handler 直接吃掉 43.2% 的主循环吞吐；若每秒一万次信号各做 1 ms 的活，就是 10 s/s，系统当场瘫。\n\n选型分界线就在这里：信号 handler 只该置标志、写一字节到 self-pipe 唤醒事件循环，重活交回正常代码路径。这和 ISR 只做「收数据 + 触发下半部」是同一个设计，因为两者处境相同——执行时压着别人。事件频率到千赫兹以上、或需要批量处理时，就该换 `epoll`/`select` 加事件队列，把信号降级成单纯的唤醒源。",
+      "code": "import os, signal, threading, time\n\ndef bench(fn, n):\n    t0 = time.perf_counter_ns()\n    for _ in range(n):\n        fn()\n    return (time.perf_counter_ns() - t0) / n\n\ndef noop():\n    return None\n\nprint(\"[1] empty python call: %.0f ns\" % bench(noop, 200000))        # 30 ns\nsignal.signal(signal.SIGINT, lambda s, f: None)\nprint(\"[2] raise_signal + handler: %.0f ns\"\n      % bench(lambda: signal.raise_signal(signal.SIGINT), 20000))    # 476 ns\n\nrfd, wfd = os.pipe()\ndef drain():\n    while True:\n        try:\n            if not os.read(rfd, 65536):\n                break\n        except OSError:\n            break\nthreading.Thread(target=drain, daemon=True).start()\nprint(\"[3] os.write 16B to a drained pipe: %.0f ns\"\n      % bench(lambda: os.write(wfd, b\"0123456789abcdef\"), 20000))     # 2225 ns\nos.close(wfd)",
+      "codeLang": "python",
+      "tips": [
+        "把 `476 ns × 次数` 和 `handler 里的耗时 × 次数` 分开算，前者几乎总是可以忽略，后者几乎总是瓶颈。",
+        "self-pipe 模式（handler 里 `os.write` 一个字节，主循环 `select` 它）是信号与事件循环之间的标准接口，Linux、Android 的 Looper 都是这个思路。",
+        "测 signal 开销时要在空 handler 下测，否则测到的是 handler 的业务耗时，不是递送成本。"
+      ],
+      "pitfalls": [
+        "把 handler 写成「收到 SIGHUP 就重新加载配置、重建连接池」，重载期间再来一个信号就并发进同一个 handler，锁和状态全乱。",
+        "用信号做定时器节拍：定时精度受调度影响，且 1000 Hz 的信号投递会把主线程的 GIL 争用推高，实测单次 476 ns 的账乘上高频就不便宜了。"
+      ]
+    },
+    {
+      "title": "三种真实故障：装错线程、平台缺 API、忽略残留",
+      "body": "① 在工作线程里装 handler：`signal.signal` 抛 `ValueError: signal only works in main thread of the main interpreter`（实测原文）。线程池里想让每个 worker 收自己的信号做不到，只能主线程收、再自己分发。\n\n② 平台缺 API：win32 上 `hasattr(signal, \"SIGALRM\")` 和 `hasattr(signal, \"setitimer\")` 都是 False，真调用时抛 `AttributeError: module 'signal' has no attribute 'setitimer'`。用 SIGALRM 做超时的代码在这台机器上第一行就崩；Android 上也没有这套语义，只能用 Handler 或定时器。\n\n③ 忽略残留：装过 `SIG_IGN` 之后 raise 静默，`getsignal` 返回 `Handlers.SIG_IGN`（值 1），必须显式装回 `default_int_handler` 才恢复。线上「Ctrl+C 杀不掉的进程」十有八九是这个原因，而不是终端的问题。\n\n排查手段很土但有效：启动时把关心的信号处置打一遍（`getsignal` 的名字或枚举值），比出事后猜快得多。",
+      "code": "import signal, threading\n\ndef install_from_worker():\n    out = []\n    def worker():\n        try:\n            signal.signal(signal.SIGINT, lambda s, f: None)\n        except Exception as e:\n            out.append(type(e).__name__ + \": \" + str(e))\n    t = threading.Thread(target=worker)\n    t.start(); t.join()\n    return out\n\nprint(\"[1] install handler in worker thread ->\", install_from_worker()[0])\n# ValueError: signal only works in main thread of the main interpreter\nprint(\"[2] has SIGALRM=%s has setitimer=%s\"\n      % (hasattr(signal, \"SIGALRM\"), hasattr(signal, \"setitimer\")))     # False False\ntry:\n    signal.setitimer(signal.ITIMER_REAL, 0.1)\nexcept Exception as e:\n    print(\"[3] setitimer ->\", type(e).__name__ + \":\", e)\n    # AttributeError: module 'signal' has no attribute 'setitimer'\n\ndef h(s, f):\n    print(\"   -> handler ran\")\nsignal.signal(signal.SIGINT, h)\nsignal.signal(signal.SIGINT, signal.SIG_IGN)      # 某个库偷偷改掉的情形\ntry:\n    signal.raise_signal(signal.SIGINT)\n    print(\"[4] SIG_IGN left behind: nothing ran, getsignal=%r\"\n          % (signal.getsignal(signal.SIGINT),))     # <Handlers.SIG_IGN: 1>\nexcept KeyboardInterrupt:\n    print(\"[4] FAIL\")\nsignal.signal(signal.SIGINT, signal.default_int_handler)\nprint(\"[5] after restore getsignal:\", signal.getsignal(signal.SIGINT).__name__)",
+      "codeLang": "python",
+      "tips": [
+        "把「信号处置快照」做成启动日志的一部分：一次 print 就能省掉几小时的排查，尤其是集成第三方 SDK 之后。",
+        "跨平台代码里 `signal` 的能力要用 `hasattr` 探测，不要用 `try/except AttributeError` 兜；缺 API 时换实现（线程定时器）比降级更容易维护。",
+        "Android 侧要去 Java 层想：`Signal`/`SIGALRM` 在应用进程里不可用，超时用 `Handler.postDelayed` 或 `ScheduledExecutorService`。"
+      ],
+      "pitfalls": [
+        "在子线程里 `try: signal.signal(...) except ValueError: pass` 吞掉异常，然后困惑「为什么我的进程收不到 TERM」——异常被吞了，信号根本没装上。",
+        "指望 SIGTERM handler 做完整的优雅退出：handler 里等锁、等线程池，很可能是等一个正在等你的东西，超时后进程被 SIGKILL，退出逻辑白写。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.9.10.001",
+  "sections": [
+    {
+      "title": "池打满时先动的是排队比例，不是平均响应时间",
+      "body": "池化不省时间，它把「建连 + 握手 + 认证」的一次性成本换成一次内存里的借还，同时把成本换成了**排队**。20 条连接、单次查询均值 40ms，账面容量 500/s。同一份流量只抬到达率：利用率 0.30 时一次都不排队；0.80 时 26.8% 的请求要排队，平均只等 3.8ms，p99 等待却已 42ms——**平均值骗人，尾部先动**。0.94 时平均等 24.5ms、p99 117ms，平均响应从空载的 39.8ms 涨到 64.3ms；0.98 时 61.9ms / 159ms、响应 101.7ms；越过容量（1.02）时平均等 158.3ms、p99 354ms、响应 198.1ms，是空载的 5.0 倍。\n\n更麻烦的是尾延迟会被服务时间自身的长尾淹掉：空载的 p99 响应就是 183ms（40ms 均值、指数分布，p99 是均值的 4.60 倍）。400/s 时 p99 响应 186ms，200ms 的 SLO 照样绿，池里已有 1/4 的请求在排队；470/s 才 223ms 越线，此时 69.2% 的请求在排队。**先动的是池等待队列**，日志形态是 `borrow wait_ms=42 pool=20 active=20 idle=0`：active 顶在 20、idle 归零不回，才是池的问题。",
+      "code": "\"\"\"池固定 20 条, 只抬到达率: 平均等待和尾部等待在哪里分叉。\"\"\"\nimport heapq\nimport random\n\n\ndef pct(xs, q):\n    s = sorted(xs)\n    return s[int(q * (len(s) - 1))]\n\n\ndef sim(rate, pool, mean_svc, n, seed):\n    rng = random.Random(seed)\n    t = 0.0\n    arrivals = []\n    for _ in range(n):\n        t += rng.expovariate(rate)\n        arrivals.append(t)\n    free = [0.0] * pool\n    heapq.heapify(free)\n    waits = []\n    rts = []\n    for a in arrivals:\n        ready = heapq.heappop(free)\n        borrow = ready if ready > a else a\n        waits.append(borrow - a)\n        done = borrow + rng.expovariate(1.0 / mean_svc)\n        rts.append(done - a)\n        heapq.heappush(free, done)\n    return waits, rts\n\n\nPOOL = 20\nSVC = 0.040\nN = 4000\nprint(\"pool=%d service_mean=%.0fms capacity=%.0f/s requests=%d\" % (POOL, SVC * 1000, POOL / SVC, N))\nprint(\"%6s %6s %11s %10s %10s %9s %8s\" % (\"rate\", \"util\", \"mean_wait\", \"p99_wait\", \"mean_rt\", \"p99_rt\", \"queued\"))\nfor rate in (150, 400, 470, 490, 510):\n    w, r = sim(rate, POOL, SVC, N, 11)\n    util = rate * SVC / POOL\n    queued = sum(1 for x in w if x > 0.0005) / float(len(w))\n    print(\"%6d %6.2f %9.1fms %8.0fms %8.1fms %7.0fms %7.1f%%\" % (\n        rate, util, 1000.0 * sum(w) / len(w), 1000.0 * pct(w, 0.99),\n        1000.0 * sum(r) / len(r), 1000.0 * pct(r, 0.99), 100.0 * queued))\n",
+      "codeLang": "python",
+      "tips": [
+        "定容量用 池大小 / 单次耗时 算（20 条、40ms 即 500/s），不要用 QPS 拍脑袋；利用率一过 0.8，等待的分布就开始变形。",
+        "池等待要单独打点（borrow 到手的耗时 + 排队请求占比），混在响应时间里看不清：400/s 时排队占比已 26.8%，平均响应只涨了 9.5%。",
+        "尾部比均值敏感十倍：同一组数据里平均等待从 3.8ms 到 158.3ms 是 41 倍，p99 从 42ms 到 354ms 是 8.4 倍，看均值会低估到你以为还有余量。"
+      ],
+      "pitfalls": [
+        "拿 p99 响应时间当池的健康指标：空载 p99 就是 183ms，400/s 时 186ms 几乎没动，但 26.8% 的请求已经在排队——分位数的分辨率被服务时间的长尾吃掉了。",
+        "看到平均响应从 39.8ms 涨到 64.3ms（+61%）就去查慢 SQL：那 24.5ms 全花在等连接上，SQL 执行时间一点没变；查错方向的代价是又加了一轮索引。",
+        "把池从 20 调到 200 想压掉 p99 等待：容量从 500/s 变 5000/s，排队消失，但数据库侧的并发也涨到 200，后端并发上限只有 8（见下节），瓶颈只是搬了家。"
+      ]
+    },
+    {
+      "title": "池上限只需追平后端并发数，再大只是把排队搬进数据库",
+      "body": "定池大小最常见的量纲错是拿 QPS 当答案：QPS 的单位是「次/秒」，连接的单位是「个」。按 Little 定律，需求并发 = 到达率 × 端到端耗时，150/s × 49ms ≈ 7.4 条。真跑两级队列（后端并发上限 8、服务均值 40ms、150/s、60 秒）：池 6 条时后端永远吃不饱，吞吐 148.8/s、池 p99 等待 1272ms、端到端 p99 1327ms；池 8 条吞吐 149.5/s、端到端 p99 209ms；池 12、24、150 条的吞吐和端到端 p99 与 8 条**完全一致**。\n\n差别只在排队发生在谁的地盘：池 8 条应用侧 p99 等 109ms、后端内部 0ms；池 24 条应用侧 3ms、后端 94ms；池 150 条应用侧 0ms、后端 109ms。同样那 109ms，在应用侧你能设 pool timeout 快速失败、算进自己的 SLO、日志里看见 active=8 idle=142；搬进数据库内部，只剩一个变慢的查询。所以池上限是「后端能真正并行处理的并发数」（本例 8），再按 max_connections 总预算分摊，不是峰值 QPS。反转也清楚：150 条对只要 7.4 条的负载，多出的 142 条只是 142 份后端内存。",
+      "code": "\"\"\"池上限和后端并发上限: 池小了后端吃不饱, 池大了只把排队搬进数据库。\"\"\"\nimport heapq\nimport random\n\n\ndef pct(xs, q):\n    s = sorted(xs)\n    return s[int(q * (len(s) - 1))]\n\n\ndef sim(rate, pool, cap, mean_svc, span, seed):\n    rng = random.Random(seed)\n    arrivals = []\n    t = 0.0\n    while True:\n        t += rng.expovariate(rate)\n        if t > span:\n            break\n        arrivals.append(t)\n    conn = [0.0] * pool\n    srv = [0.0] * cap\n    heapq.heapify(conn)\n    heapq.heapify(srv)\n    pw = []\n    bw = []\n    tot = []\n    done = 0\n    for a in arrivals:\n        borrow = max(heapq.heappop(conn), a)\n        start = max(heapq.heappop(srv), borrow)\n        end = start + rng.expovariate(1.0 / mean_svc)\n        heapq.heappush(conn, end)\n        heapq.heappush(srv, end)\n        pw.append(borrow - a)\n        bw.append(start - borrow)\n        tot.append(end - a)\n        if end <= span:\n            done += 1\n    return len(arrivals), done, pw, bw, tot\n\n\nSPAN = 60.0\nRATE = 150.0\nCAP = 8\nSVC = 0.040\nprint(\"backend_cap=%d rate=%.0f/s service=%.0fms span=%.0fs\" % (CAP, RATE, SVC * 1000, SPAN))\nprint(\"%6s %8s %6s %12s %10s %10s %10s %9s\" % (\"pool\", \"arrived\", \"done\", \"throughput\", \"pool_p99\", \"srv_p99\", \"e2e_p99\", \"need_conc\"))\nfor pool in (6, 8, 12, 24, 150):\n    n, done, pw, bw, tot = sim(RATE, pool, CAP, SVC, SPAN, 3)\n    print(\"%6d %8d %6d %10.1f/s %8.0fms %8.0fms %8.0fms %9.1f\" % (\n        pool, n, done, done / SPAN, 1000.0 * pct(pw, 0.99), 1000.0 * pct(bw, 0.99),\n        1000.0 * pct(tot, 0.99), RATE * sum(tot) / len(tot)))\n",
+      "codeLang": "python",
+      "tips": [
+        "用 Little 定律定容量：需求并发 = 到达率 × 端到端耗时（150/s × 49ms = 7.4），池配到 8 就够；QPS 与连接数不是同一个量纲。",
+        "池小于需求并发时，池等待会反噬需求本身：池 6 条时排队把端到端从 49ms 拉到 1.3s，需求并发名义值从 7.4 飙到 98.3。",
+        "池配得比后端并发大，唯一的确定收益是「应用侧的等待消失了」，代价是把等待藏进数据库——出问题时连 pool timeout 都救不了你。"
+      ],
+      "pitfalls": [
+        "按峰值 QPS 配池（150/s 就配 150 条）：实测吞吐 149.5/s 与配 8 条一模一样，但后端要同时维持 142 条多余连接，数据库 max_connections 很容易先被这套配置撑爆。",
+        "池调到 12 条就以为余量充足：应用侧 p99 等待还有 82ms、后端内部 40ms，两处排队和起来仍是 209ms；池真正富余的拐点在 24 条（应用侧 3ms），但那时全程 94ms 都发生在你看不见的一侧。",
+        "把池上限当限流器用：池 6 条的实测吞吐 148.8/s，比 8 条的 149.5/s 只低 0.5%，却换来 1327ms 的端到端尾延迟——它限不住流量，只限住了自己。"
+      ]
+    },
+    {
+      "title": "超时要逐层递减，重试次数会把外层 deadline 乘成 24 秒",
+      "body": "超时是乘法，不是一排独立开关。外层给 10s deadline，内层 connect 3s + read 5s、失败重试 2 次（共 3 次尝试），单请求最坏 3×(3+5)=24s，比外层长出 14s。这 14s 不浪费在客户端（10s 就断开走人），而是浪费在服务端和连接池：它还在替没人等的请求跑第 2、第 3 次尝试。\n\n按 20 请求/秒、10% 请求撞上慢依赖算：慢请求 100 个，依赖侧被调 300 次（3 倍放大），连接秒 2400s，其中 1400s（58.3%）发生在客户端放弃之后；稳态占用 0.10×20×24 = 48 条连接，池只有 20 条，当场打满，健康请求开始排队。把 read 降到 1.5s：最坏 13.5s、占用 27 条，还是打满。再把重试降到 2 次：最坏 9.0s（留 1s 余量）、占用 18 条，池里剩 2 条。三组数压成一行规则：**内层最坏耗时 × 尝试次数 < 外层 deadline**，并且尝试次数必须算进连接占用——重试放大的是连接需求，不只是流量。",
+      "code": "\"\"\"外层 deadline 10s, 内层 connect 3s + read 5s x 3 次: 谁把谁吃光。\"\"\"\nOUTER = 10.0\nN = 1000\nSLOW_P = 0.10\nRATE = 20.0\nPOOL = 20\n\n\ndef profile(attempts, connect, read, label):\n    worst = attempts * (connect + read)\n    slow_n = int(N * SLOW_P)\n    calls = slow_n * attempts\n    wasted = slow_n * max(0.0, worst - OUTER)\n    occ = SLOW_P * RATE * worst\n    print(\"%-16s att=%d worst=%5.1fs dep_calls=%4d conn_sec=%6.0f wasted=%5.0fs hold=%.1f/20 %s\" % (\n        label, attempts, worst, calls, slow_n * worst, wasted, occ,\n        \"POOL_FULL\" if occ >= POOL else \"spare\"))\n\n\nprint(\"outer_deadline=%.0fs slow=%d of %d rate=%.0f/s pool=%d\" % (\n    OUTER, int(N * SLOW_P), N, RATE, POOL))\nprofile(3, 3.0, 5.0, \"retry3+read5.0\")\nprofile(3, 3.0, 1.5, \"retry3+read1.5\")\nprofile(2, 3.0, 1.5, \"retry2+read1.5\")\n",
+      "codeLang": "python",
+      "tips": [
+        "先算最坏耗时再写配置：3 次尝试 × (3s connect + 5s read) = 24s，而外层只有 10s，等于 14s 的尝试全部白跑。",
+        "把「尝试次数 × 单次最坏耗时」当成连接占用看：0.10 × 20/s × 24s = 48 条，池 20 条时不是慢，是死。",
+        "留余量要留在外层：最坏 9.0s 对 10s deadline 留 1s，既覆盖网络抖动，也不至于让客户端比服务端先放弃。"
+      ],
+      "pitfalls": [
+        "内外层超时设成一样大（都 10s）：内层第一次尝试就用光外层预算，重试一次都没机会发生，日志里的「重试成功」全是零次。",
+        "只改 read 超时不管重试次数：read 从 5s 降到 1.5s 后最坏从 24s 降到 13.5s，占用从 48 条降到 27 条，池照样打满——单看一个旋钮会得出「已经优化过」的错误结论。",
+        "重试放在连接池外面而不是里面：每次重试重新借连接，第一次尝试泄漏的 24s 占用加第二次的，实际占用是按次数叠加的 2400 连接秒，而不是一次的 800。"
+      ]
+    },
+    {
+      "title": "漏归还的连接是定时炸弹：池在第 303 次请求见底，不是第一次报错时",
+      "body": "借了不还的池不会在第一次出错时炸，它是定时炸弹：泄漏率 p、到达率 λ、池大小 N，全黑时间 = N/(p·λ)。池 20 条、5% 请求抛异常、50 请求/秒，公式给 8.0 秒、约第 400 次请求；真跑 4000 次请求，第 303 次就见了底，之后 3697 次请求全部借不到连接——一条异常路径少写一个 finally，整条链路在 6.1 秒后 100% 失败。同一份代码加上 try/finally，跑满 4000 次请求池一次没见底、拒借 0 次。\n\n识别特征是**突变而非渐变**：前 300 次全正常，第 303 次起全挂，断崖不是斜坡，趋势告警一条都不会响。第二条线索是日志只有一句 `Connection is not available, request timed out after 30000ms`——它报「等连接超时」不是「泄漏」，于是第一步都是调大池或超时，把见底从 6.1 秒推到 12 秒，事故按同样节奏复发。真正先动的是 active 单调爬到池上限、idle 归零不回升，而 QPS 在见底前毫无变化；这也是「泄漏」和「池太小」唯一的分界：后者 idle 会随流量回落。",
+      "code": "\"\"\"漏归还: 异常分支不还连接, 池何时全黑由 池大小/泄漏速率 决定。\"\"\"\nimport random\n\nPOOL = 20\nLEAK = 0.05\nRATE = 50.0\nN = 4000\n\n\ndef run(guarded, seed=5):\n    rng = random.Random(seed)\n    free = POOL\n    dead_at = 0\n    refused = 0\n    for i in range(1, N + 1):\n        if free <= 0:\n            refused += 1\n            continue\n        free -= 1\n        bad = rng.random() < LEAK\n        if guarded or not bad:\n            free += 1\n        if not guarded and free == 0 and dead_at == 0:\n            dead_at = i\n    return dead_at, refused\n\n\nprint(\"pool=%d leak=%.0f%% rate=%.0f/s horizon=%d requests\" % (POOL, LEAK * 100, RATE, N))\nprint(\"formula pool/(leak*rate)=%.1fs, pool/leak=%d requests\" % (POOL / (LEAK * RATE), POOL / LEAK))\nd, r = run(False)\nprint(\"no_finally: pool empty at request #%d, then %d refused of %d\" % (d, r, N))\nd2, r2 = run(True)\nprint(\"try_finally: pool empty at %s, refused %d\" % (d2 if d2 else \"never\", r2))\n",
+      "codeLang": "python",
+      "tips": [
+        "记住 N/(p·λ) 这个式子：池 20 条、5% 泄漏、50/s 就是 8.0 秒寿命，把泄漏率从 5% 降到 0.5% 只是把爆炸时间从 8 秒推到 80 秒，不是修好。",
+        "借还必须写在 try/finally（或 with）里，且 finally 只做归还、不做可能再抛异常的清理，否则泄漏会换个位置复现。",
+        "区分「泄漏」与「池太小」只看 idle：泄漏时 idle 归零后不再回升，池太小时 idle 会跟着流量低谷回来。"
+      ],
+      "pitfalls": [
+        "以为必须 400 次请求才炸就还有时间：实测第 303 次见底、6.1 秒，压测里通常活不到第一个断言，而线上低流量实例可能几天才炸一次，更难复现。",
+        "在 finally 里先 rollback 再 close，rollback 抛异常就跳过了 close：泄漏点从业务代码换到清理代码，症状一模一样。",
+        "看到 `request timed out after 30000ms` 去把连接超时调到 60s：泄漏与超时无关，池仍在第 303 次请求见底，只是每个请求多等 30 秒才报错——告警被推后，泄漏照旧。"
+      ]
+    },
+    {
+      "title": "池的生死线是 p < 池大小/(到达率×超时)，小比例灰度又把它藏起来",
+      "body": "池能不能活下来由一条不等式决定：p < N/(λ·T)，p 是慢请求占比，N 池大小，λ 到达率，T 超时。池 20 条、20 请求/秒时，超时 2s 要 50.0% 的慢请求才打死池，5s 是 20.0%，10s 是 10.0%，30s 只剩 3.3%——同一套代码只把超时从 2s 调到 30s，脆弱性放大 15 倍。所以「超时调大一点先止血」几乎总是错的：它同时降低触发门槛，还让每个卡住的请求多占 30s 连接，1% 慢请求的稳态占用从 0.40 条涨到 6.00 条。\n\n第二层是灰度把它藏起来。20 个 pod 只放 1 个上新配置（5% 流量），新 pod 失败率 60% 时聚合失败率只有 3.00%，低于 5% 的告警阈值——监控全绿，那个 pod 上每一秒都在超时；要让聚合越线，灰度占比得超过 8.3%（≥1.7 个 pod）。真实事故是四个因素叠出来的：池配 200 而数据库 max_connections 只有 100，一半连接天生建不起来；连接超时 30s 大于上游 10s deadline，每个失败请求白占 30s；只灰度一个 pod。单项都无害，合起来才是聚合指标里看不见的全站抖动。",
+      "code": "\"\"\"池的生死线 p < pool/(rate*timeout); 灰度占比 5% 时聚合指标把它抹平。\"\"\"\n\nPOOL = 20\nRATE = 20.0\nALERT = 0.05\n\n\nprint(\"pool=%d rate=%.0f/s\" % (POOL, RATE))\nprint(\"%9s %10s %12s\" % (\"timeout\", \"p_crit\", \"hold_at_1pct\"))\nfor tmo in (2.0, 5.0, 10.0, 30.0):\n    pc = POOL / (RATE * tmo)\n    hold = 0.01 * RATE * tmo\n    print(\"%8.0fs %9.1f%% %10.2f conn\" % (tmo, 100 * pc, hold))\nprint(\"threshold_ratio 2s/30s = %.1fx\" % (30.0 / 2.0))\n\nPODS = 20\nGRAY = 1\nPOD_FAIL = 0.60\nagg = GRAY / PODS * POD_FAIL\nneed = ALERT / POD_FAIL\nprint(\"gray=%d/%d pod_fail=%.0f%% -> aggregate %.2f%% vs alert %.0f%%\" % (\n    GRAY, PODS, 100 * POD_FAIL, 100 * agg, 100 * ALERT))\nprint(\"to cross alert: gray share > %.1f%% = %.1f pods\" % (100 * need, need * PODS))\n",
+      "codeLang": "python",
+      "tips": [
+        "超时在分母上：把 T 从 2s 拉到 30s，打死池所需的慢请求占比从 50.0% 降到 3.3%，脆弱性放大 15 倍，而代码一个字没改。",
+        "配置校验要跨系统做：池 200 对数据库 max_connections 100，等于一半连接天生建不起来，本地连一下根本看不出来。",
+        "灰度期间看单 pod 指标：5% 流量能把 60% 的失败率稀释成 3.00%，聚合面板会一路绿到故障结束。"
+      ],
+      "pitfalls": [
+        "先调大超时止血：30s 的连接超时把生死线压到 3.3%，下一次数据库抖动（哪怕只有 4% 慢查询）就直接打满池，同类事故间隔从月变成天。",
+        "灰度按 pod 数算而不是按流量算：1/20 个 pod 恰好等于 5% 流量、聚合 3.00%，刚好藏在 5% 阈值下；换成 10% 灰度就 6% 露头，问题被当成「灰度策略有效」而不是「配置错了」。",
+        "把池大小和数据库 max_connections 分开评审：池 200 写在应用配置里、100 写在数据库参数里，两个仓库两个 owner，评审时没人对过这两个数。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,81 @@
+{
+  "kp_id": "D3.10.10.001",
+  "sections": [
+    {
+      "title": "三个都叫默认编码，分属三层",
+      "body": "一条字符串从磁盘到屏幕要跨过三个边界，各有一套「默认编码」。实测 `sys.getdefaultencoding()` 是 `utf-8`，`locale.getpreferredencoding(False)` 是 `cp936`，而 `open()` 不给 `encoding` 时用的正是后者。\n\n按时间线走：**解释器启动时**源码按 PEP 263 解码（默认 UTF-8，可用 `# -*- coding: gbk -*-` 覆盖），在你写代码之前已完成；**运行中** `str` 里只有码点，`len(\"编码\")` 是 2，与字节数无关，不可能出现编码错误；**`open()` 与 `write()` 的瞬间**解码器才翻译字节；**`print()` 时** `sys.stdout` 再按控制台代码页翻一次。\n\n所以 `UnicodeDecodeError` 的 traceback 永远指向 `open()` 或 `print()`，不指向处理逻辑——错误不在数据里，在边界的翻译器上。",
+      "code": "import io, locale, sys\n\n# 三个都叫\"默认\"的编码，分属三层，值不一样\nprint(\"sys.getdefaultencoding()      =\", sys.getdefaultencoding())           # utf-8\nprint(\"locale.getpreferredencoding() =\", locale.getpreferredencoding(False))  # cp936\nprint(\"io.TextIOWrapper().encoding   =\", io.TextIOWrapper(io.BytesIO()).encoding)  # cp936\n\n# 一次完整往返：str -> 字节 -> str\ns = \"编码\"\nraw = s.encode(\"utf-8\")\nprint(\"str len       =\", len(s))                        # 2 个码点\nprint(\"utf-8 bytes   =\", raw.hex(), len(raw))           # e7bc96e7a081 6\nprint(\"gbk   bytes   =\", s.encode(\"gbk\").hex(), len(s.encode(\"gbk\")))  # b1e0c2eb 4\nprint(\"round trip ok =\", raw.decode(\"utf-8\") == s)      # True\nprint(\"str is bytes? =\", isinstance(s, bytes), \"| bytes is str?\", isinstance(raw, str))  # False | False",
+      "codeLang": "python",
+      "tips": [
+        "`sys.getdefaultencoding()` 是 `str` 与 `bytes` 互转时的兜底编码，永远是 `utf-8`；它不是 `open()` 的默认值。",
+        "想确认某一层的真实编码，别查文档，打印它：`open(f).encoding`、`sys.stdout.encoding`、`locale.getpreferredencoding(False)`。",
+        "PEP 686 之后（Python 3.15）`open()` 的默认值才改成 UTF-8；要同时兼容 3.12 和 3.15，就必须显式写 `encoding`。"
+      ],
+      "pitfalls": [
+        "把 `sys.getdefaultencoding()` 当成文件默认编码，于是以为 `open()` 也是 UTF-8——3.12 上实测是 cp936，写表情直接崩。",
+        "在 `str` 上找编码：`str` 对象没有编码属性，`len()` 也不等于字节数，`len('编码')` 是 2 而 UTF-8 下是 6 字节。"
+      ]
+    },
+    {
+      "title": "首字节自己报长度：UTF-8 的自同步",
+      "body": "UTF-8 把长度写进首字节高位：`0xxxxxxx` 1 字节、`110xxxxx` 2 字节、`1110xxxx` 3 字节、`11110xxx` 4 字节，续字节固定 `10xxxxxx`。实测 U+0041 首字节 `0b100` 共 1 字节，U+00E9 是 `0b1100` 共 2 字节，U+4F60（你）是 `0b1110` 共 3 字节，U+1F600 是 `0b1111` 共 4 字节。\n\n三个后果。**能重新同步**：`你好世界` 的字符起点是 `[0, 3, 6, 9]`，`raw[3:]` 直接解出「好世界」。**截断立刻报错**：`b\"\\xe4\\xbd\"` 抛 `unexpected end of data`。**非法序列被拒**：代理码点 `ED A0 80` 与过长编码 `C0 80` 都抛错，一个字符只有一种字节串。\n\nGBK 不是这样：首字节 0x81~0xFE、第二字节 0x40~0xFE，后者能落进 ASCII 区。实测 U+4E00~U+9FA5 的 20902 个汉字里 **7308 个**第二字节小于 0x80（`丂` = `81 40`），「见到 0x40 就当 ASCII」的扫描器会错位一格直到全线崩，所以 GBK 随机定位只能靠索引表。",
+      "code": "# 1) 首字节的高位模式自己声明了长度\nfor cp, tag in ((0x41, \"A\"), (0xE9, \"e-acute\"), (0x4F60, \"NI\"), (0x1F600, \"GRIN\")):\n    b = chr(cp).encode(\"utf-8\")\n    lead = b[0]\n    if lead < 0x80:\n        n = 1\n    elif lead >> 5 == 0b110:\n        n = 2\n    elif lead >> 4 == 0b1110:\n        n = 3\n    else:\n        n = 4\n    print(\"U+%05X %-8s bytes=%d lead=%s declared=%d\" % (cp, tag, len(b), bin(lead >> 4), n))\n# U+00041 A        bytes=1 lead=0b100 declared=1\n# U+000E9 e-acute  bytes=2 lead=0b1100 declared=2\n# U+04F60 NI       bytes=3 lead=0b1110 declared=3\n# U+1F600 GRIN     bytes=4 lead=0b1111 declared=4\n\n# 2) 续字节都是 10xxxxxx，所以从任意字符边界都能重新同步\nraw = \"你好世界\".encode(\"utf-8\")\nstarts = [i for i in range(len(raw)) if raw[i] & 0xC0 != 0x80]\nprint(\"boundaries =\", starts)                        # [0, 3, 6, 9]\nprint(\"slice from 3 decodes to:\", raw[3:].decode(\"utf-8\"))   # 好世界\n\n# 3) 截断的半截序列不会静默通过\ntry:\n    b\"\\xe4\\xbd\".decode(\"utf-8\")\nexcept UnicodeDecodeError as e:\n    print(\"truncated ->\", e.reason, \"| start\", e.start, \"end\", e.end)\n    # unexpected end of data | start 0 end 2\n\n# 4) 非法序列同样被拒：代理码点、过长编码\nfor tag, data in ((\"ED A0 80\", b\"\\xed\\xa0\\x80\"), (\"C0 80\", b\"\\xc0\\x80\")):\n    try:\n        data.decode(\"utf-8\")\n    except UnicodeDecodeError as e:\n        print(tag, \"->\", e.reason)\n        # ED A0 80 -> invalid continuation byte\n        # C0 80 -> invalid start byte\n\n# 5) GBK 没有这个性质：第二字节可以落进 ASCII 区\nhits = [cp for cp in range(0x4E00, 0x9FA6) if chr(cp).encode(\"gbk\")[1] < 0x80]\nprint(\"hanzi U+4E00..U+9FA5:\", 0x9FA6 - 0x4E00, \"| 2nd byte < 0x80:\", len(hits))\n# 20902 | 7308\nprint(\"example:\", chr(0x4E02), chr(0x4E02).encode(\"gbk\").hex())   # 丂 8140",
+      "codeLang": "python",
+      "tips": [
+        "判断字符边界用 `b & 0xC0 != 0x80`，不要用 `b < 0x80`——后者只能认出单字节字符，把多字节字符全当边界。",
+        "UTF-8 可以按字节切分后再对齐边界；GBK 必须从头顺序扫，随机定位得先建索引。",
+        "`surrogatepass` 能把 `ED A0 80` 解出来，但那是在内存里造出非法 str，只在处理 WTF-8 这类脏数据时才用。"
+      ],
+      "pitfalls": [
+        "拿 `len(bytes)` 当字符数：`你好世界` 是 4 个字符、12 字节，分页按 4 算就会串行。",
+        "以为解对了：用 utf-8 解 GBK 文件时，报错位置只是第一个解不动的地方，它前面「解成功」的那段也可能是错的。"
+      ]
+    },
+    {
+      "title": "同一句中文：UTF-8 多五成，UTF-16 的定宽是假象",
+      "body": "实测 4 个汉字 `中文编码`：`len(str)` = 4，UTF-8 = 12 字节（恒定 1.5 倍于 GBK），GBK = 8 字节，UTF-16LE = 8 字节。纯 ASCII `abcd`：UTF-8 = 4、GBK = 4、UTF-16LE = 8。UTF-8 的 1.5 倍开销只落在非 ASCII 上，UTF-16 对纯英文恒 2 倍——**奖罚方向由文本构成决定**，所以传输与存储一律 UTF-8。\n\n「UTF-16 定宽 2 字节」是假象。U+FFFF 以上要拆代理对：`你` 加 U+1F600 的 UTF-16LE 是 `604f 3dd8 00de`，3 个代码单元 6 字节，而 `len()` 是 2。Java 的 `String.length()` 给 3，`codePointCount()` 才是 2，按 `charAt(i)` 遍历会停在代理对中间。\n\n硬墙在边界：UTF-8 的 3 字节只够到 U+FFFF，U+10000 以上必须 4 字节；GBK 天花板整个在 BMP 内。U+1F600~U+1F64F 的 80 个表情 gbk 命中 **0/80**，gb18030 是 80/80（每个 4 字节，`9439fc36`）。",
+      "code": "s = \"中文编码\"\nprint(\"len(str)        =\", len(s))                                    # 4\nprint(\"utf-8   bytes   =\", len(s.encode(\"utf-8\")), s.encode(\"utf-8\").hex())\n# 12 e4b8ade69687e7bc96e7a081\nprint(\"utf-16-le bytes =\", len(s.encode(\"utf-16-le\")))               # 8\nprint(\"gbk     bytes   =\", len(s.encode(\"gbk\")), s.encode(\"gbk\").hex())\n# 8 d6d0cec4b1e0c2eb\nprint(\"utf-16  bytes   =\", len(s.encode(\"utf-16\")), \"| bom =\", s.encode(\"utf-16\")[:2].hex())\n# 10 | bom = fffe\n\n# 纯 ASCII 场景反过来\na = \"abcd\"\nprint(\"ascii: utf8=%d gbk=%d utf16le=%d\" % (len(a.encode(\"utf-8\")), len(a.encode(\"gbk\")), len(a.encode(\"utf-16-le\"))))\n# ascii: utf8=4 gbk=4 utf16le=8\n\n# UTF-16 的\"定宽\"是假象：BMP 之外要拆代理对\nt = \"你\" + chr(0x1F600)\nu = t.encode(\"utf-16-le\")\nunits = [u[i:i + 2].hex() for i in range(0, len(u), 2)]\nprint(\"len(str)  =\", len(t))                                        # 2\nprint(\"utf-8     =\", t.encode(\"utf-8\").hex(), len(t.encode(\"utf-8\")), \"bytes\")\n# e4bda0f09f9880 7 bytes\nprint(\"utf-16-le =\", u.hex(), len(u), \"bytes /\", len(units), \"units\", units)\n# 604f3dd800de 6 bytes / 3 units ['604f', '3dd8', '00de']\n\n# GBK 的天花板在 BMP\nok = 0\nfor cp in range(0x1F600, 0x1F650):\n    try:\n        chr(cp).encode(\"gbk\")\n        ok += 1\n    except UnicodeEncodeError:\n        pass\nprint(\"gbk covers %d/80 of U+1F600..U+1F64F\" % ok)                    # 0/80\nprint(\"gb18030 for U+1F600 =\", chr(0x1F600).encode(\"gb18030\").hex())  # 9439fc36",
+      "codeLang": "python",
+      "tips": [
+        "算体积按文本构成估：纯中文 UTF-8 约 1.5 倍 GBK，纯英文两者都是 1 倍，UTF-16 恒 2 倍。",
+        "跨语言传长度必须写清单位：Python 给码点、Java 给 UTF-16 代码单元、协议给字节，三个数可以全不相同。",
+        "要支持表情和生僻字，字符集只能选 UTF-8 或 gb18030；gbk 在 BMP 之外命中 0。"
+      ],
+      "pitfalls": [
+        "在 Java 里用 `length()` 遍历、`charAt(i)` 取字符，遇到代理对会把一个表情拆成两个乱码字符写进库。",
+        "按「每字符 2 字节」预留缓冲区：UTF-8 下 BMP 外字符要 4 字节，中文也要 3 字节，直接越界。"
+      ]
+    },
+    {
+      "title": "解码器选错：BOM、宽写窄读、errors 开关",
+      "body": "**BOM。** UTF-8 规范不要求 BOM，但记事本与 Excel 导出的 CSV 常带 `EF BB BF`。实测 `b\"\\xef\\xbb\\xbf\" + b'{\"a\": 1}'` 用 `utf-8` 解出 **9** 个字符，首字符是 U+FEFF；用 `utf-8-sig` 解出 **8** 个。JSON 报 `Expecting value: line 1 column 1` 就是这么来的。\n\n**宽写窄读。** 别人按 UTF-8 写出 `{\"name\": \"张三\"}`（18 字节），你 `open()` 没写 encoding，cp936 把每两字节读成一个汉字，得到 `{\"name\": \"寮犱笁\"}`。它**无损**：按 cp936 编回字节与原文逐字节相等（实测 True），换解码器即可还原。\n\n**errors 开关。** 半截字节 `b\"\\xe4\\xbd\"`：`strict` 抛错，`replace` 得 1 个 U+FFFD，`ignore` 得 0 个字符。后两种不抛异常，下游字符数变成 1 或 0，长度校验与分页 offset 全部错位，却没有 traceback。",
+      "code": "# 形态一：BOM\nraw = b\"\\xef\\xbb\\xbf\" + b'{\"a\": 1}'\nprint(\"utf-8     -> %d chars, first = U+%04X\" % (len(raw.decode(\"utf-8\")), ord(raw.decode(\"utf-8\")[0])))\n# utf-8     -> 9 chars, first = U+FEFF\nprint(\"utf-8-sig -> %d chars, first = %r\" % (len(raw.decode(\"utf-8-sig\")), raw.decode(\"utf-8-sig\")[0]))\n# utf-8-sig -> 8 chars, first = '{'\n\n# 形态二：宽编码写出去，窄解码器读回来\nbody = '{\"name\": \"张三\"}'\ndisk = body.encode(\"utf-8\")\nprint(\"disk bytes =\", len(disk))                       # 18\nprint(\"cp936 read =\", disk.decode(\"cp936\"))            # {\"name\": \"寮犱笁\"}\nprint(\"lossless   =\", disk.decode(\"cp936\").encode(\"cp936\") == disk)   # True\nprint(\"utf-8 read =\", disk.decode(\"utf-8\"))            # {\"name\": \"张三\"}\n\n# 形态三：errors 开关把错误变成别的东西\nbad = b\"\\xe4\\xbd\"\nfor mode in (\"strict\", \"replace\", \"ignore\"):\n    try:\n        out = bad.decode(\"utf-8\", mode)\n        print(\"decode %-7s -> %s | len=%d\" % (mode, out.encode(\"unicode-escape\").decode(\"ascii\"), len(out)))\n        # decode replace -> \\ufffd | len=1\n        # decode ignore  ->  | len=0\n    except UnicodeDecodeError as e:\n        print(\"decode %-7s -> UnicodeDecodeError: %s\" % (mode, e.reason))\n        # decode strict  -> UnicodeDecodeError: unexpected end of data",
+      "codeLang": "python",
+      "tips": [
+        "读外部文件一律 `encoding='utf-8-sig'`：有 BOM 自动剥掉，没 BOM 也能读，成本是 0。",
+        "写文件不要用 `utf-8-sig`，那会主动加上 BOM，把下游的 JSON、CSV 解析器坑一遍。",
+        "`errors='replace'` 只适合展示层；入库和校验前用 `strict`，或者至少统计一次替换符个数。"
+      ],
+      "pitfalls": [
+        "用 `errors='ignore'` 处理用户上传，字段悄悄变短，事后完全无法定位是哪条记录被吞了字节。",
+        "看到乱码就重新上传文件——字节其实没坏，`encode('cp936').decode('utf-8')` 就能救回来，前提是中途没经过有损环节。",
+        "以为 `cp936` 和 `gbk` 是两种编码：实测异常里 `e.encoding` 报的就是 `gbk`，本机二者是同一套码表。"
+      ]
+    },
+    {
+      "title": "真实故障：写到一半的文件和第二行一起消失",
+      "body": "中文 Windows 上 `open(path, \"w\")` 忘记写 `encoding`，前几行日志正常，直到某用户把昵称改成带表情的样子。\n\n实测先写 `第一行 OK`、再写 `第二行` 加一个表情：第二次 `write()` 抛 `UnicodeEncodeError`，`e.encoding` 是 `gbk`，`e.start` 到 `e.end` 是 4 到 5，正好指着表情在**这一行**里的下标。`TextIOWrapper` 整段 str 一次编码，失败发生在任何字节落盘之前，所以第二行一个字节都没写；第一行早在缓冲区，异常退出时随 `close()` 落了盘。文件 11 字节（应为 19 字节），末尾是干净换行——看着像截断，实际是报错，且它是合法 cp936 文本。\n\n按字节截断更隐蔽：限长时用 `raw[:7]` 切 UTF-8，`你好世界` 的 12 字节被切在第 7 字节 `e4` 上，解码抛 `start 6 end 7`；下游若用 `errors='replace'`，你得到「你好」加一个 U+FFFD，替换符永久写进数据库。\n\n对策：读写显式 `encoding='utf-8'`；必须在字节层切分时先编码，再按字符边界切。",
+      "code": "import os, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"enc_\")\ntry:\n    p = os.path.join(d, \"report.txt\")\n    line1 = \"第一行 OK\\n\"\n    line2 = \"第二行 \" + chr(0x1F600) + \"\\n\"\n    try:\n        with open(p, \"w\") as f:                # 没写 encoding -> cp936\n            f.write(line1)\n            f.write(line2)\n    except UnicodeEncodeError as e:\n        print(\"fault1\", type(e).__name__, \"| codec\", e.encoding, \"| char index\", e.start, \"-\", e.end)\n        # fault1 UnicodeEncodeError | codec gbk | char index 4 - 5\n    disk = open(p, \"rb\").read()\n    print(\"fault1 bytes if ok =\", len((line1 + line2).encode(\"gbk\", \"replace\")), \"| on disk =\", len(disk))\n    # fault1 bytes if ok = 19 | on disk = 11\n    print(\"fault1 line2 landed =\", \"第二行\".encode(\"gbk\") in disk)      # False\n\n    s = \"你好世界\"\n    raw = s.encode(\"utf-8\")\n    cut = raw[:7]\n    print(\"fault2 full=%d bytes, cut to %d -> %s\" % (len(raw), len(cut), cut.hex()))\n    # fault2 full=12 bytes, cut to 7 -> e4bda0e5a5bde4\n    try:\n        cut.decode(\"utf-8\")\n    except UnicodeDecodeError as e:\n        print(\"fault2 ->\", e.reason, \"| start\", e.start, \"end\", e.end)\n        # fault2 -> unexpected end of data | start 6 end 7\n    print(\"fault2 replace ->\", cut.decode(\"utf-8\", \"replace\").encode(\"unicode-escape\").decode(\"ascii\"))\n    # fault2 replace -> \\u4f60\\u597d\\ufffd\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "所有 `open()` 都写 `encoding='utf-8'`；日志再加 `errors='backslashreplace'`，宁可看到 \\U0001f600 也别丢整行。",
+        "按字节限长时，`s.encode('utf-8')[:n].decode('utf-8', 'ignore')` 会悄悄吞掉半截字；正确做法是先按字符数截断再编码。",
+        "异常发生时文件已经落了一半：写完每行就 `flush()`，出问题时至少能定位到最后一条完整记录。"
+      ],
+      "pitfalls": [
+        "`print()` 同样会抛 `UnicodeEncodeError`：控制台代码页是 cp936 时打印表情会崩，而重定向到 UTF-8 文件反而成功——同一个程序两种结局。",
+        "只在开发机（UTF-8 locale）测过，上线到中文 Windows 服务器才炸：默认编码取决于运行环境，不取决于代码。"
+      ]
+    }
+  ]
+}

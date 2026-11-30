@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.4.3.001",
+  "sections": [
+    {
+      "title": "索引把 20 万行的逐行比较换成 3~4 次页定位",
+      "body": "`t` 表 20 万行、每页 4096 字节，表本身 946 页。不建索引时 `WHERE k=123456` 的计划只有一行 `SCAN t`——从第 1 页扫到第 946 页逐行判等，本机两次运行 9.49 ms 与 10.25 ms。建 `idx_k` 后变成 `SEARCH t USING INDEX idx_k (k=?)`，同一条查询 0.106 ms 与 0.118 ms；代价是库从 946 页涨到 1521 页，索引吃掉 575 页（约 2.2 MB）。\n\n这几十倍不是「索引有魔法」，而是 B+ 树把定位从 O(N) 压成 O(log 扇出 N)：一页塞几百个键，20 万行 3 到 4 层就落到叶子页。`SEARCH` 与 `SCAN` 的差别就是「能不能直接跳到那一页」。\n\n代价要一起算：同样插 20 万行，无索引 222 ms、有索引 838 ms（3.8 倍）。所以索引不是越多越好，而是「给哪些 `WHERE`/`ORDER BY` 付这笔写放大」：先看计划是 `SCAN` 还是 `SEARCH`，再看慢日志里的占比。",
+      "code": "import sqlite3, tempfile, os, shutil, time\n\ntmp = tempfile.mkdtemp(prefix=\"idx_\")\ntry:\n    con = sqlite3.connect(os.path.join(tmp, \"t.db\"))\n    con.executescript(\"\"\"\n    PRAGMA page_size=4096;\n    CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER NOT NULL, v TEXT);\n    INSERT INTO t(k,v) WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<200000)\n      SELECT x, 'v'||x FROM c;\n    \"\"\")\n    con.commit()\n\n    def plan(sql):\n        return [r[3] for r in con.execute(\"EXPLAIN QUERY PLAN \" + sql)]\n\n    def bench(sql, arg, n=5):\n        best = 1e9\n        for _ in range(n):\n            s = time.perf_counter()\n            con.execute(sql, (arg,)).fetchall()\n            best = min(best, time.perf_counter() - s)\n        return best * 1000\n\n    print(\"rows\", con.execute(\"SELECT count(*) FROM t\").fetchone()[0])\n    print(\"page_size\", con.execute(\"PRAGMA page_size\").fetchone()[0],\n          \"page_count\", con.execute(\"PRAGMA page_count\").fetchone()[0])\n    print(\"plan_no_index\", plan(\"SELECT v FROM t WHERE k=123456\"))\n    t_scan = bench(\"SELECT v FROM t WHERE k=?\", 123456)\n\n    con.execute(\"CREATE INDEX idx_k ON t(k)\")\n    con.commit()\n    print(\"page_count_with_index\", con.execute(\"PRAGMA page_count\").fetchone()[0])\n    print(\"plan_index\", plan(\"SELECT v FROM t WHERE k=123456\"))\n    t_seek = bench(\"SELECT v FROM t WHERE k=?\", 123456)\n    print(\"scan_ms %.2f  seek_ms %.3f  ratio %.0f\" % (t_scan, t_seek, t_scan / t_seek))\n    print(\"range_plan\", plan(\"SELECT v FROM t WHERE k BETWEEN 100 AND 200\"))\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "判断索引有没有用只看 `EXPLAIN QUERY PLAN` 首词：`SEARCH` 是跳到页，`SCAN` 是逐页翻，`SCAN ... USING COVERING INDEX` 依旧是翻。",
+        "建索引前先估写放大：本机 20 万行 222 ms 变 838 ms，写多读少的表上每个索引都在花这笔钱。",
+        "看索引体积用 `PRAGMA page_count` 前后相减乘 `page_size`，比任何估算都准。"
+      ],
+      "pitfalls": [
+        "给低基数列（状态、性别）建单列索引，20 万行里每个值 6 万多行，走索引要回表 6 万次，比 `SCAN` 还慢。",
+        "只看「加了索引变快」不看代价：批量导入 20 万行时先建索引，导入从 222 ms 涨到 838 ms，还被当成优化成果。",
+        "把 `COVERING INDEX` 当「走索引了」的证据，实际计划是 `SCAN`，数据量小的时候完全测不出来。"
+      ]
+    },
+    {
+      "title": "复合索引按最左前缀定位，范围之后的列只能过滤",
+      "body": "复合索引 `ix_uid_status_created(uid, status, created)` 在 5 万行上，几种写法的计划逐字不同：\n\n- 三列全等值 → `(uid=? AND status=? AND created=?)`，三段都进定位。\n- 跳过中间列 `uid=? AND created=?` → 只剩 `(uid=?)`。\n- `uid=7 AND status>'a' AND created>'2024-03-01'` → `(uid=? AND status>?)`：**范围之后的列不再参与定位**，因为 `status` 在该层有多个取值。\n- `uid>7 AND status='paid'` → `(uid>?)`，`status` 完全不参与。\n- `WHERE status='paid'` → `SCAN o USING COVERING INDEX ...`，整棵索引扫一遍。\n\n所以列序按「等值列 → 范围列 → 排序列」排，把范围列放前面等于让后面白建。`ORDER BY` 吃同一个顺序：`WHERE uid>7 ORDER BY status` 就多出 `USE TEMP B-TREE FOR ORDER BY`。`COVERING` 只说明不用回表，不代表走了定位。",
+      "code": "-- sqlite3 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE o(id INTEGER PRIMARY KEY, uid INT, status TEXT, created TEXT, amount INT);\nINSERT INTO o(uid,status,created,amount) WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<50000)\n  SELECT x%200, CASE x%3 WHEN 0 THEN 'paid' WHEN 1 THEN 'new' ELSE 'shipped' END,\n         date('2024-01-01','+'||(x%400)||' day'), x%1000 FROM c;\nCREATE INDEX ix_uid_status_created ON o(uid, status, created);\n\n-- 1) 三列等值：三段都进定位\nEXPLAIN QUERY PLAN SELECT count(*) FROM o WHERE uid=7 AND status='paid' AND created='2024-03-01';\n-- 实跑：SEARCH o USING COVERING INDEX ix_uid_status_created (uid=? AND status=? AND created=?)\n\n-- 2) 跳过中间列：只剩第一段\nEXPLAIN QUERY PLAN SELECT count(*) FROM o WHERE uid=7 AND created='2024-03-01';\n-- 实跑：SEARCH o USING COVERING INDEX ix_uid_status_created (uid=?)\n\n-- 3) 范围列之后的列不参与定位\nEXPLAIN QUERY PLAN SELECT count(*) FROM o WHERE uid=7 AND status>'a' AND created>'2024-03-01';\n-- 实跑：SEARCH o USING COVERING INDEX ix_uid_status_created (uid=? AND status>?)\n\n-- 4) 第一列就是范围：后面两列全废\nEXPLAIN QUERY PLAN SELECT count(*) FROM o WHERE uid>7 AND status='paid';\n-- 实跑：SEARCH o USING COVERING INDEX ix_uid_status_created (uid>?)\n\n-- 5) 排序列与索引同序：没有临时排序\nEXPLAIN QUERY PLAN SELECT * FROM o WHERE uid=7 ORDER BY status, created;\n-- 实跑：SEARCH o USING INDEX ix_uid_status_created (uid=?)\n\n-- 6) 第一列是范围：多出临时 B 树\nEXPLAIN QUERY PLAN SELECT * FROM o WHERE uid>7 ORDER BY status;\n-- 实跑：SEARCH o USING INDEX ix_uid_status_created (uid>?) / USE TEMP B-TREE FOR ORDER BY\n\n-- 7) 不用第一列：整棵索引扫一遍，形似走索引\nEXPLAIN QUERY PLAN SELECT count(*) FROM o WHERE status='paid';\n-- 实跑：SCAN o USING COVERING INDEX ix_uid_status_created\n\n-- 8) 对照：范围条件放掉了 status，两种写法行数不同\nSELECT count(*) FROM o WHERE uid=7 AND status='paid';\n-- 实跑：79\nSELECT count(*) FROM o WHERE uid>7 AND status='paid';\n-- 实跑：16667\n",
+      "codeLang": "sql",
+      "tips": [
+        "复合索引列序固定为「等值列 → 范围列 → 排序列」，范围列后面再放列等于留一个不会生效的字段。",
+        "计划里出现 `USE TEMP B-TREE FOR ORDER BY` 就是排序没吃到索引，优先调列序而不是加排序缓冲。",
+        "MySQL 的 `(a,b,c)` 前缀规则与 SQLite 一致，但 MySQL 有索引下推（`Using index condition`），范围列之后的列能少回表，SQLite 没这一层。"
+      ],
+      "pitfalls": [
+        "按「查询里出现的顺序」建索引，写成 `(uid, created, status)`，于是 `uid=? AND status=?` 只能用上 `uid`，`status` 全变过滤。",
+        "以为 `WHERE status='paid'` 用了 `ix_uid_status_created` 就没事，实际是 `SCAN o USING COVERING INDEX`，5 万行扫完才出结果。",
+        "给每列各建一个单列索引指望优化器自己拼，`EXPLAIN QUERY PLAN` 里只会挑一个，另外几个纯属写放大。"
+      ]
+    },
+    {
+      "title": "谓词包住列，索引就失效；混存类型还会静默漏行",
+      "body": "`WHERE` 里列被函数或运算符包住，索引就失效：`substr(phone,1,4)='1380'`、`CAST(phone AS INTEGER)=13800001234`、`k+0=50` 三条计划全是 `SCAN`。索引按列的**原值**排好序，`substr(phone,1,4)` 的值在树里没有位置可查，只能把这 2 万行算一遍。\n\n更坏的是**静默漏行**。`m(k)` 没写声明类型，5 行混着 `50`、`'50'`、`50.0`、`' 50'`、`51`：`WHERE k=50` 走索引导出 2 行，`k+0=50` 全表扫出 4 行——`'50'` 与 `' 50'` 只有把列强制转换才回得来。不报错、结果少一半，是「同一列存了不同亲和性」的典型症状。\n\n`LIKE` 同样：默认大小写不敏感，`phone LIKE '13800001%'` 是 `SCAN`；`PRAGMA case_sensitive_like=ON` 之后才变成 `SEARCH ... (phone>? AND phone<?)`。`<>`、`NOT IN`、`!= NULL` 也全表扫。MySQL 那边更狠：`varchar_col = 123` 直接让索引失效；SQLite 反过来把字面量转 TEXT，索引照走却静默漏掉前导零的行——同一句 SQL 两种库坏法不同。",
+      "code": "-- sqlite3 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE u(id INTEGER PRIMARY KEY, phone TEXT, name TEXT);\nINSERT INTO u(phone,name) WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<20000)\n  SELECT '138' || printf('%08d', x), 'n'||x FROM c;\nCREATE INDEX ix_phone ON u(phone);\n\n-- 1) 列本身做等值：走索引\nEXPLAIN QUERY PLAN SELECT * FROM u WHERE phone = '13800001234';\n-- 实跑：SEARCH u USING INDEX ix_phone (phone=?)\n\n-- 2) 数字字面量：SQLite 把它转成 TEXT 再比，索引照样走（MySQL 会失效）\nEXPLAIN QUERY PLAN SELECT * FROM u WHERE phone = 13800001234;\n-- 实跑：SEARCH u USING INDEX ix_phone (phone=?)\n\n-- 3) 函数/CAST 包住列：树里查不到位置，退化成全表扫\nEXPLAIN QUERY PLAN SELECT * FROM u WHERE substr(phone,1,4) = '1380';\n-- 实跑：SCAN u\nEXPLAIN QUERY PLAN SELECT * FROM u WHERE CAST(phone AS INTEGER) = 13800001234;\n-- 实跑：SCAN u\n\n-- 4) 默认 LIKE 大小写不敏感，前缀匹配也用不上索引\nEXPLAIN QUERY PLAN SELECT * FROM u WHERE phone LIKE '13800001%';\n-- 实跑：SCAN u\nPRAGMA case_sensitive_like = ON;\nEXPLAIN QUERY PLAN SELECT * FROM u WHERE phone LIKE '13800001%';\n-- 实跑：SEARCH u USING INDEX ix_phone (phone>? AND phone<?)\nPRAGMA case_sensitive_like = OFF;\n\n-- 5) 前导零：数字字面量静默漏行\nCREATE TABLE p(id INTEGER PRIMARY KEY, code TEXT);\nINSERT INTO p(code) VALUES ('00123'), ('123'), (' 123'), ('050');\nCREATE INDEX ix_code ON p(code);\nSELECT count(*) FROM p WHERE code = 123;\n-- 实跑：1（只命中 '123'，'00123' 与 ' 123' 都没了）\nSELECT count(*) FROM p WHERE code = '00123';\n-- 实跑：1\nSELECT count(*) FROM p WHERE code = ' 123';\n-- 实跑：1\n\n-- 6) 同一列混存不同亲和性：索引只覆盖其中一部分\nCREATE TABLE m(id INTEGER PRIMARY KEY, k);\nINSERT INTO m(k) VALUES (50), ('50'), (50.0), (' 50'), (51);\nCREATE INDEX ix_m_k ON m(k);\nSELECT count(*) FROM m;\n-- 实跑：5\nSELECT count(*) FROM m WHERE k = 50;\n-- 实跑：2（整数 50 与 50.0，'50' 与 ' 50' 不在结果里）\nSELECT count(*) FROM m WHERE k + 0 = 50;\n-- 实跑：4（全表转一遍才捞全，也才看得见 ' 50'）\nEXPLAIN QUERY PLAN SELECT * FROM m WHERE k + 0 = 50;\n-- 实跑：SCAN m\n\n-- 7) 否定谓词与 IS NOT NULL\nEXPLAIN QUERY PLAN SELECT * FROM m WHERE k <> 50;\n-- 实跑：SCAN m\nSELECT count(*) FROM m WHERE k <> 50;\n-- 实跑：3\nEXPLAIN QUERY PLAN SELECT * FROM m WHERE k IS NOT NULL;\n-- 实跑：SEARCH m USING COVERING INDEX ix_m_k (k>?)\n",
+      "codeLang": "sql",
+      "tips": [
+        "写完 `WHERE` 先搜一遍括号和运算符：列出现在函数里（`substr`、`date`、`CAST`）或参与运算（`k+0`、`k*1`），索引就废了，除非专门建表达式索引。",
+        "`SCAN` 与 `SEARCH` 是二选一的硬信号，`COVERING` 救不了 `SCAN`。",
+        "查不到数据先怀疑类型：同一列混存 `50` 与 `'50'` 时等值查询只覆盖其中一部分，`typeof(k)` 一查就现形。"
+      ],
+      "pitfalls": [
+        "手机号列存成 TEXT 却用数字查 `phone = 13800001234`，SQLite 恰好查得到，换到 MySQL 立刻全表扫 2 万行。",
+        "用 `LIKE '138%'` 做前缀检索，默认大小写不敏感导致索引失效，压测时才发现 QPS 掉了十倍。",
+        "导入脚本把一个数字写成了 `' 50'` 这样的字符串，`WHERE k=50` 少一行还查不出来，直到对账差一笔。"
+      ]
+    },
+    {
+      "title": "并发异常由隔离级别挡，两个连接的三步序列",
+      "body": "并发异常不能靠索引解决，只能靠隔离级别。两个连接、`isolation_level=None` 手控事务，在 WAL 库上跑三步序列，全挡住：\n\n1. 脏读：c1 `BEGIN` 后把 `bal` 改成 999 不提交，c2 读到 **100**；`ROLLBACK` 后还是 100。\n2. 不可重复读：c1 先读到 100，c2 提交 555，c1 再读**仍是 100**；c1 提交后才变 555。\n3. 幻读：c1 先数到 2 行，c2 插入并提交，c1 再数**仍是 2**；提交后才变 3。\n\n因为 SQLite 的隔离级别就是 SERIALIZABLE（WAL 下是快照隔离），这三类在协议层不存在，想复现只能换库——MySQL 默认 REPEATABLE READ 靠 MVCC 挡前两个、靠间隙锁挡幻读，别拿本地结论去推生产。\n\n真正的坑在**锁等待**：`timeout=0` 时 c2 的写直接抛 `OperationalError: database is locked`；切到 rollback journal 模式，c1 的只读事务还没结束，c2 的 `UPDATE` 就已经 locked——只有 WAL 才读写并行。所以「偶发 locked」八成是长事务没提交。",
+      "code": "import sqlite3, tempfile, os, shutil\n\ntmp = tempfile.mkdtemp(prefix=\"iso_\")\ntry:\n    for mode in (\"wal\", \"delete\"):\n        db = os.path.join(tmp, mode + \".db\")\n        c0 = sqlite3.connect(db, isolation_level=None)\n        c0.execute(\"PRAGMA journal_mode=\" + mode)\n        c0.executescript(\"CREATE TABLE acc(id INTEGER PRIMARY KEY, bal INT);\"\n                         \"INSERT INTO acc VALUES (1,100),(2,200);\")\n        c0.close()\n        # timeout=0：锁不到立刻报错，不掩盖「谁在等谁」\n        c1 = sqlite3.connect(db, isolation_level=None, timeout=0)\n        c2 = sqlite3.connect(db, isolation_level=None, timeout=0)\n        print(\"== journal_mode =\", c1.execute(\"PRAGMA journal_mode\").fetchone()[0])\n\n        # 1) 脏读：c1 未提交，c2 看不到\n        c1.execute(\"BEGIN\")\n        c1.execute(\"UPDATE acc SET bal=999 WHERE id=1\")\n        print(\" 1 dirty_read   c1 uncommitted=999, c2 sees\",\n              c2.execute(\"SELECT bal FROM acc WHERE id=1\").fetchone()[0])\n        c1.execute(\"ROLLBACK\")\n\n        # 2) 不可重复读：事务内两次读同一个快照\n        try:\n            c1.execute(\"BEGIN\")\n            a = c1.execute(\"SELECT bal FROM acc WHERE id=1\").fetchone()[0]\n            c2.execute(\"UPDATE acc SET bal=555 WHERE id=1\")\n            b = c1.execute(\"SELECT bal FROM acc WHERE id=1\").fetchone()[0]\n            print(\" 2 repeat_read  c1 first\", a, \"second\", b, \"(c2 committed 555)\")\n            c1.execute(\"COMMIT\")\n            print(\"   after commit c1 sees\",\n                  c1.execute(\"SELECT bal FROM acc WHERE id=1\").fetchone()[0])\n        except sqlite3.OperationalError as e:\n            print(\" 2 repeat_read  c2 write ->\", type(e).__name__ + \":\", e)\n            c1.execute(\"ROLLBACK\")\n\n        # 3) 幻读：事务内两次 count 一致\n        try:\n            c1.execute(\"BEGIN\")\n            n1 = c1.execute(\"SELECT count(*) FROM acc WHERE bal>0\").fetchone()[0]\n            c2.execute(\"INSERT INTO acc VALUES (3,300)\")\n            n2 = c1.execute(\"SELECT count(*) FROM acc WHERE bal>0\").fetchone()[0]\n            print(\" 3 phantom_read c1 first\", n1, \"second\", n2, \"(c2 inserted 1 row)\")\n            c1.execute(\"COMMIT\")\n            print(\"   after commit c1 sees\",\n                  c1.execute(\"SELECT count(*) FROM acc WHERE bal>0\").fetchone()[0])\n        except sqlite3.OperationalError as e:\n            print(\" 3 phantom_read c2 write ->\", type(e).__name__ + \":\", e)\n            c1.execute(\"ROLLBACK\")\n\n        # 4) 写写竞争：第二个写者直接 busy\n        try:\n            c1.execute(\"BEGIN IMMEDIATE\")\n            c2.execute(\"BEGIN IMMEDIATE\")\n            c2.execute(\"UPDATE acc SET bal=1 WHERE id=2\")\n            print(\" 4 write_lock   c2 write succeeded\")\n            c2.execute(\"ROLLBACK\")\n        except sqlite3.OperationalError as e:\n            print(\" 4 write_lock   c2 write ->\", type(e).__name__ + \":\", e)\n        finally:\n            c1.execute(\"ROLLBACK\")\n        c1.close()\n        c2.close()\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "复现并发问题必须两个连接，同一个 `sqlite3.connect` 里 `BEGIN` 两次只会把事务做长，什么都测不出来。",
+        "`timeout=0` 是排查锁竞争的开关：立刻报错才看得到「谁在等谁」，默认超时只会让你以为慢。",
+        "写库统一用 `BEGIN IMMEDIATE`，把拿写锁提前到事务开头，避免读到一半才发现升级失败。"
+      ],
+      "pitfalls": [
+        "以为 `database is locked` 是并发太高，实际是某个请求 `BEGIN` 之后做了 HTTP 调用，写锁被一个长事务占了十几秒。",
+        "rollback journal 模式下做「一个大查询 + 一个批量写」，读事务没结束写就 locked，还误判成数据库坏了。",
+        "拿 SQLite 的 SERIALIZABLE 结论去推 MySQL：那边默认 REPEATABLE READ，幻读靠间隙锁挡，同一段代码行为不同。"
+      ]
+    },
+    {
+      "title": "N+1：5001 条语句对一条 JOIN，差 170 倍",
+      "body": "50 个客户、5000 张订单。按「先查订单、再逐条查客户」要发 5001 条语句，本机多次运行 566.6~849.9 ms；一条 `JOIN` 只要 2 条语句、3.4~5.0 ms，差 169~170 倍。数据量两边一样多，多出来的 5000 次是单行定位：每次都要过语句解析、B 树下降、结果集构造。\n\n索引拦不住 N+1。JOIN 的计划是 `SCAN o USING COVERING INDEX ix_orders_cid` 配 `SEARCH c USING INTEGER PRIMARY KEY (rowid=?)`——两侧都走索引，慢的是**语句条数**。ORM 的懒加载、`for` 循环里的 `getById` 都是这个形状，本地 5000 行 0.85 秒，线性外推 5 万行就是 8 秒量级。\n\n诊断顺序固定：先看慢日志里同一条模板语句的 QPS 是否等于外层行数，是就换 `JOIN` 或 `WHERE id IN (...)` 批量取。",
+      "code": "import sqlite3, tempfile, os, shutil, time\n\ntmp = tempfile.mkdtemp(prefix=\"n1_\")\ntry:\n    con = sqlite3.connect(os.path.join(tmp, \"n1.db\"))\n    con.executescript(\"\"\"\n    CREATE TABLE customer(id INTEGER PRIMARY KEY, name TEXT, city TEXT);\n    CREATE TABLE orders(id INTEGER PRIMARY KEY, cid INT, amount INT);\n    INSERT INTO customer(id,name,city) WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<50)\n      SELECT x, 'c'||x, 'city'||(x%5) FROM c;\n    INSERT INTO orders(id,cid,amount) WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<5000)\n      SELECT x, x%50+1, x%900 FROM c;\n    CREATE INDEX ix_orders_cid ON orders(cid);\n    \"\"\")\n    print(\"orders\", con.execute(\"SELECT count(*) FROM orders\").fetchone()[0],\n          \"customers\", con.execute(\"SELECT count(*) FROM customer\").fetchone()[0])\n\n    # 写法 A：先查订单，再逐条查客户（ORM 懒加载的形状）\n    s = time.perf_counter()\n    rows = con.execute(\"SELECT id, cid FROM orders\").fetchall()\n    out_a = [(oid, con.execute(\"SELECT name, city FROM customer WHERE id=?\", (cid,)).fetchone())\n             for oid, cid in rows]\n    t_n1 = (time.perf_counter() - s) * 1000\n\n    # 写法 B：一条 JOIN\n    s = time.perf_counter()\n    out_b = con.execute(\"SELECT o.id, c.name, c.city FROM orders o JOIN customer c ON c.id=o.cid\").fetchall()\n    t_join = (time.perf_counter() - s) * 1000\n\n    print(\"A: %d statements -> %.1f ms\" % (len(rows) + 1, t_n1))\n    print(\"B: %d statements -> %.1f ms\" % (2, t_join))\n    print(\"ratio %.0fx  rows_equal %s\" % (t_n1 / t_join, len(out_a) == len(out_b) == 5000))\n    print(\"plan_join\", [r[3] for r in con.execute(\n        \"EXPLAIN QUERY PLAN SELECT o.id, c.name FROM orders o JOIN customer c ON c.id=o.cid\")])\n    print(\"plan_single\", [r[3] for r in con.execute(\n        \"EXPLAIN QUERY PLAN SELECT name FROM customer WHERE id=1\")])\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "慢日志里同一条模板语句的 QPS 等于外层行数，就是 N+1 的铁证，不用看代码。",
+        "批量取用 `WHERE id IN (...)` 时把列表切到几百个一片，几千个占位符的解析开销能吃掉一半收益。",
+        "JOIN 的计划要两头都看：驱动表 `SCAN` 加被驱动表主键 `SEARCH` 才是最快形态，缺一个就该补索引。"
+      ],
+      "pitfalls": [
+        "ORM 里给每张订单取一次客户对象，本地 5000 行 0.85 秒，上生产直接超时，日志里还全是「快」的单条语句。",
+        "以为加了索引就能救 N+1：语句数量不变，索引只让每次定位从全表变单行，往返 5001 次的开销一点没少。",
+        "用 `IN` 一次塞进上万个 id，SQL 文本几十 KB，解析时间比查询本身还长。"
+      ]
+    }
+  ]
+}

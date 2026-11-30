@@ -1,0 +1,101 @@
+{
+  "kp_id": "D3.13.24.001",
+  "sections": [
+    {
+      "title": "先量准计时器，再量程序",
+      "body": "“这个操作很慢”在测量之前只是一句猜测。先量计时器：本机 `time.perf_counter()` 分辨率 1e-7 秒，一次空计时读数 0.2 微秒——更短的差异这套工具分辨不出来。\n\n再看波动。同一段循环跑 7 次，用时从 450.7 微秒到 951.9 微秒，最快最慢差 111.2%，中位数 487.5 微秒。这个量级的噪声说明：只跑一次就下结论，等于在噪声里读信号。做法是预热一次（排除首次编译与分配的开销），重复多次，同时报 min 和 median，并把波动率写进结论。\n\n最后验证线性。工作量放大 10 倍，耗时从 487.5 微秒变成 5839.8 微秒，是 11.98 倍而不是 10 倍——多出来的是缓存失效与分配压力。这说明“每单位操作耗时”不是常数，拿单点数字外推，误差会随规模放大。",
+      "code": "import time, statistics\n\ninfo = time.get_clock_info(\"perf_counter\")\nprint(\"[clock] resolution=%g s monotonic=%s\" % (info.resolution, info.monotonic))\n\ndef work(n):\n    s = 0\n    for i in range(n):\n        s += i\n    return s\n\nwork(20000)                     # 预热一次，把首次编译/分配的开销排除掉\nsamples = []\nfor _ in range(7):              # 重复 7 次，看波动而不是只看一次\n    t0 = time.perf_counter()\n    work(20000)\n    samples.append((time.perf_counter() - t0) * 1e6)\nprint(\"[us] 7 samples:\", [round(x, 1) for x in samples])\nmn, md, mx = min(samples), statistics.median(samples), max(samples)\nprint(\"[us] min=%.1f median=%.1f max=%.1f spread=%.1f%%\" % (mn, md, mx, (mx - mn) / mn * 100))\n\nt0 = time.perf_counter(); t1 = time.perf_counter()\nprint(\"[us] empty timing =\", round((t1 - t0) * 1e6, 2))\n\nt0 = time.perf_counter()\nwork(200000)                    # 工作量放大 10 倍，看耗时是否也放大 10 倍\nbig = (time.perf_counter() - t0) * 1e6\nprint(\"[us] 10x workload=%.1f  big/median=%.2f\" % (big, big / md))",
+      "codeLang": "python",
+      "tips": [
+        "预热 + 重复 + 报 min/median，是比“多跑几次”更严格的最低要求；波动率几十个百分点时，结论只能写成“量级”。",
+        "要比较两种实现，就在同一进程里交替跑、跑同样次数，别让两次测量隔着编译、GC 或系统负载变化。",
+        "先想清楚要回答的问题：“它是不是瓶颈”靠采样剖析（cProfile、py-spy），“两种写法谁快”才用微基准。"
+      ],
+      "pitfalls": [
+        "只跑一次，或者只挑最快的那个结果，把 111.2% 的波动当成“偶发”，然后在噪声上做优化。",
+        "用 `time.time()` 量微秒级操作：Windows 上它的实际分辨率在毫秒量级，测出的差值大半是时钟粒度而非程序耗时。",
+        "把“工作量放大 10 倍、耗时放大 11.98 倍”解释成算法变差——那通常是缓存与分配，改算法前先确认常数因子在哪。"
+      ]
+    },
+    {
+      "title": "竞态：默认参数下 60 万次不丢，插一次让出就丢 74.96%",
+      "body": "4 个线程各做 5 万次自增，期望值 200000。\n\n紧挨着的读-改-写（`v = st[\"n\"]` 后立刻 `st[\"n\"] = v + 1`），默认切换间隔 5 毫秒，连跑 3 轮共 60 万次，丢失 0 次；中间插一次普通函数调用 `noop()`，默认参数下同样 0 次。把中间那行换成 `time.sleep(0)`——它显式让出 GIL——每轮只拿到 5 万左右，3 轮共丢 449767 / 600000 = **74.96%**。把 `sys.setswitchinterval` 调到 1e-6 后，插函数调用的版本丢 342642 / 600000 = **57.11%**；加锁的版本在任何参数下都是 0 丢失。\n\n机制在切换点上：CPython 3.12 不是每条字节码都能切线程，检查落在循环回边和调用、让出点，紧循环的读-改-写夹在两个检查点之间，等于“碰巧原子”。所以“我压测过，没出错”证明不了没有竞态——换机器、换版本、中间多一行日志，窗口就打开了。",
+      "code": "import sys, threading, time\n\nTHREADS, PER = 4, 50000\nEXPECT = THREADS * PER\n\ndef noop():\n    pass\n\ndef one_round(mode, interval):\n    st = {\"n\": 0}\n    lock = threading.Lock()\n\n    def tight():                       # 读-改-写紧挨着，中间没有切换点\n        for _ in range(PER):\n            v = st[\"n\"]\n            st[\"n\"] = v + 1\n\n    def call():                        # 中间插一次函数调用\n        for _ in range(PER):\n            v = st[\"n\"]\n            noop()\n            st[\"n\"] = v + 1\n\n    def sleepy():                      # 中间插一次 time.sleep(0)，显式让出 GIL\n        for _ in range(PER):\n            v = st[\"n\"]\n            time.sleep(0)\n            st[\"n\"] = v + 1\n\n    def locked():                      # 用锁把读-改-写包成不可分割\n        for _ in range(PER):\n            with lock:\n                v = st[\"n\"]\n                noop()\n                st[\"n\"] = v + 1\n\n    fn = {\"tight\": tight, \"call\": call, \"sleepy\": sleepy, \"locked\": locked}[mode]\n    old = sys.getswitchinterval()\n    sys.setswitchinterval(interval)\n    t0 = time.perf_counter()\n    try:\n        ts = [threading.Thread(target=fn) for _ in range(THREADS)]\n        for t in ts:\n            t.start()\n        for t in ts:\n            t.join()\n    finally:\n        sys.setswitchinterval(old)\n    return st[\"n\"], time.perf_counter() - t0\n\nprint(\"expect per round = %d x %d = %d\" % (THREADS, PER, EXPECT))\nprint(\"default switchinterval = %g\" % sys.getswitchinterval())\n\nfor mode, interval in ((\"tight\", 0.005), (\"call\", 0.005), (\"sleepy\", 0.005),\n                       (\"call\", 1e-6), (\"locked\", 1e-6)):\n    lost_all = 0\n    for r in range(3):                 # 每档跑 3 轮，看每次是否都丢\n        got, el = one_round(mode, interval)\n        lost = EXPECT - got\n        lost_all += lost\n        print(\"%-6s interval=%-7g round%d got=%6d lost=%6d (%.2f%%) %.2fs\"\n              % (mode, interval, r + 1, got, lost, lost / EXPECT * 100, el))\n    print(\"%-6s interval=%-7g LOST %d / %d = %.2f%%\"\n          % (mode, interval, lost_all, 3 * EXPECT, lost_all / (3 * EXPECT) * 100))",
+      "codeLang": "python",
+      "tips": [
+        "判断有没有竞态，要量“错误出现的概率”而不是“是否报错”：造一组会放大切换的输入，再数丢失次数。",
+        "锁要把“读-改-写”整段包住；只包一半等于没包，代价照付、错误照出。",
+        "把复现概率写进测试报告：449767/600000 这样的数字，比一句“并发不安全”有说服力得多。"
+      ],
+      "pitfalls": [
+        "因为 `x += 1` 在 CPython 上“测了几十万次都没丢”就删掉锁——同样的代码在 Java、Go 或 C 扩展里是必然丢的。",
+        "把 `threading.Lock` 放在错误粒度上：锁外面还留着一次 `qsize()` 之类的检查，检查与使用之间依然有窗口。",
+        "只在 2 核测试机上跑得飞快就断定没有竞态；并发缺陷的概率与核数、调度、GC 时机都相关，换台机器结论可能翻转。"
+      ]
+    },
+    {
+      "title": "锁、原子、屏障：语义不同，单价差 4 倍",
+      "body": "三种同步原语的单次操作成本：裸自增 43 纳秒；`with lock` 包住的自增 177 纳秒（4.1 倍）；只做 `acquire()` + `release()` 的锁对 90 纳秒（2.1 倍）。`threading.Barrier` 每次会合 19483 纳秒——比锁贵两个数量级，`threading.Event` 的一次 set+clear 是 688 纳秒。\n\n价格差背后是语义差：\n\n- **锁**：互斥 + 可见性 + 顺序，临界区里的写对下一个拿到锁的线程一定可见。\n- **原子**（`AtomicLong`、`std::atomic`）：单次读-改-写不可分割，但不保护多个操作组成的整体。\n- **volatile / 内存屏障**：只保证可见性与禁止重排，不保证互斥，`volatile++` 仍是读、加、写三步。\n- **屏障**：只负责“等齐”，不提供互斥，等齐之后线程各自继续跑。\n\n选择顺序：能无共享就不共享；单个标志用原子；多个变量要一起变就用锁；只是分阶段汇总用屏障。134 纳秒的差价买的是正确性，用屏障当锁买来的是空等和更隐蔽的竞态。",
+      "code": "import timeit, threading, time\n\nlock = threading.Lock()\nn = 0\n\ndef bare():                 # 裸自增\n    global n\n    n += 1\n\ndef locked():               # 带锁自增\n    global n\n    with lock:\n        n += 1\n\ndef lock_pair():            # 只 acquire + release，不带工作\n    lock.acquire()\n    lock.release()\n\nREP = 200000\nt_bare = timeit.timeit(bare, number=REP) / REP * 1e9\nt_locked = timeit.timeit(locked, number=REP) / REP * 1e9\nt_pair = timeit.timeit(lock_pair, number=REP) / REP * 1e9\nprint(\"[ns/op] bare=%.0f  locked=%.0f  lock_pair=%.0f\" % (t_bare, t_locked, t_pair))\nprint(\"[x] locked/bare=%.1f  lock_pair/bare=%.1f\" % (t_locked / t_bare, t_pair / t_bare))\n\nbarrier = threading.Barrier(2)\nN = 20000\n\ndef wait_loop():\n    for _ in range(N):\n        barrier.wait()\n\nt0 = time.perf_counter()\nts = [threading.Thread(target=wait_loop) for _ in range(2)]\nfor t in ts:\n    t.start()\nfor t in ts:\n    t.join()\nel = time.perf_counter() - t0\nprint(\"[us] barrier %d rounds: total=%.1f  per_sync=%.0f ns\" % (N, el * 1e6, el / N * 1e9))\n\nev = threading.Event()\n\ndef setter():\n    for _ in range(20000):\n        ev.set()\n        ev.clear()\n\nt0 = time.perf_counter()\nsetter()\nprint(\"[ns] Event set+clear pair=%.0f\" % ((time.perf_counter() - t0) / 20000 * 1e9))",
+      "codeLang": "python",
+      "tips": [
+        "先按语义选原语，再按单价调优：用屏障代替锁既慢又错，用 volatile 代替锁只剩错。",
+        "锁的粒度比锁的种类更影响性能：一把大锁会把可并行的部分串起来，效果和 GIL 一样。",
+        "Python 没有 volatile 关键字，可见性靠 GIL 与锁；讨论内存可见性时要把语境换到 Java/C++，别把结论直接搬回 CPython。"
+      ],
+      "pitfalls": [
+        "在 Java 里用 `volatile int counter` 做自增，以为“加了 volatile 就线程安全”——自增是三步，仍会丢更新。",
+        "把 `AtomicInteger` 的原子操作和普通读混用在两个变量上，以为原子类能保证跨变量的一致性。",
+        "把屏障当“让线程互斥”的工具：等齐之后所有线程同时往下跑，共享数据照样被同时改。"
+      ]
+    },
+    {
+      "title": "Amdahl 给上限，实测给真相：4 线程只快 1.02 倍",
+      "body": "Amdahl 的公式是 S(k) = 1 / (s + (1-s)/k)，s 是无法并行的串行分数。代入 s = 0.05 / 0.10 / 0.20、k = 4，上限分别是 3.48、3.08、2.50 倍——k 再大也突破不了 1/s。\n\n实测同一台机器（16 核）上的纯 Python CPU 任务：1 线程 0.167 秒，2 线程 0.173 秒（0.97 倍），4 线程 0.164 秒（1.02 倍），8 线程 0.173 秒（0.97 倍）。把 1.01 倍代回公式反解，串行分数是 **0.99**——比任何保守假设都差，因为 GIL 让字节码执行天然串行，线程越多只是切换越频繁。\n\n线程池同理：20 个任务交给 4 个 worker，实测 0.179 秒；真并行的话理想值只要 0.042 秒，差 4.3 倍。加 worker 不改变这个比例，只会让排队更长。\n\n顺序要反过来：先量出加速比或串行分数，再决定要不要并行、用多进程还是 C 扩展；公式只用来判断“还剩多少空间”。",
+      "code": "import threading, time\nfrom concurrent.futures import ThreadPoolExecutor\n\ndef cpu(n):\n    s = 0\n    for i in range(n):\n        s += i * i\n    return s\n\nTOTAL = 4000000\n\ndef run_threads(k):\n    per = TOTAL // k\n    ts = [threading.Thread(target=cpu, args=(per,)) for _ in range(k)]\n    t0 = time.perf_counter()\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return time.perf_counter() - t0\n\ncpu(200000)                                   # 预热\nbase = run_threads(1)\nprint(\"[s] 1 thread  = %.3f\" % base)\nfor k in (2, 4, 8):\n    el = run_threads(k)\n    print(\"[s] %d threads = %.3f  speedup=%.2fx\" % (k, el, base / el))\n\nfor s in (0.05, 0.10, 0.20):                  # Amdahl: S(k) = 1 / (s + (1-s)/k)\n    print(\"[amdahl] s=%.2f k=4 -> %.2fx\" % (s, 1 / (s + (1 - s) / 4)))\n\nmeasured = base / run_threads(4)               # 用实测加速比反解串行分数\ns_implied = (1 / measured - 1 / 4) / (1 - 1 / 4)\nprint(\"[implied] speedup=%.2fx -> serial fraction=%.3f\" % (measured, s_implied))\n\ndef task():\n    return cpu(TOTAL // 20)\n\nt0 = time.perf_counter()\nwith ThreadPoolExecutor(max_workers=4) as ex:\n    list(ex.map(lambda _: task(), range(20)))\npool = time.perf_counter() - t0\nprint(\"[s] pool 20 tasks / 4 workers = %.3f ; ideal if parallel = %.3f\" % (pool, base * 20 / 20 / 4))",
+      "codeLang": "python",
+      "tips": [
+        "先量串行分数或 k=1、k=4 的加速比，再决定并行方案；公式告诉你天花板在哪，测量告诉你离天花板有多远。",
+        "CPU 密集在 CPython 里要用 `multiprocessing` 或原生扩展；`ThreadPoolExecutor` 只对 I/O 等待型任务有意义。",
+        "线程池的指标要看排队时间与完成率，不只看吞吐；队列长度持续上涨意味着 worker 数或下游容量不足。"
+      ],
+      "pitfalls": [
+        "看到 16 核就配 16 个 worker 跑 CPU 任务，结果比单线程还慢：切换与排队都是成本，核数不是并行度。",
+        "用线程池跑 CPU 密集任务，因为“总耗时和单线程差不多”就怀疑代码写错——先确认解释器有没有 GIL。",
+        "把 Amdahl 的理论值当验收标准（“4 核应该快 3.08 倍”），达不到就继续加线程，越加越慢。"
+      ]
+    },
+    {
+      "title": "伪共享：Python 里测不出来，换种语言就是 4.02 倍",
+      "body": "缓存不是按变量搬运的，是按 64 字节缓存行搬运的。两个线程各写自己的计数器，只要它们落在同一行，这一行就在两个核之间来回失效、迁移——逻辑上没有共享，硬件上共享了缓存行，这就是伪共享（false sharing）。\n\nJava 实测（JBR 21、16 核、每线程自增 5000 万次）：两个 `volatile long` 相邻，1562 毫秒；中间塞 15 个 long 隔开 128 字节，389 毫秒，差 4.02 倍。唯一的变量是内存布局。\n\n为什么 Python 量不到：GIL 保证同一时刻只有一个线程执行字节码，四线程跑 CPU 任务实测只有 1.02 倍加速，线程之间没有真正的并行写，也就没有缓存行互撕。所以“在 Python 里加多线程没变慢”不能当成“没有伪共享风险”的证据——换成 `multiprocessing`、C 扩展或直接换语言，写相邻高频计数器就会复现上面那个 4 倍。\n\n对策：用 padding 把高频写的计数器按缓存行对齐，或每个线程写本地副本、最后汇总。",
+      "code": "public class X {\n    static final int N = 50000000;          // 每个线程自增 5000 万次\n\n    static final class Adj {                // 两个计数器相邻 8 字节：同一缓存行\n        volatile long a;\n        volatile long b;\n    }\n\n    static final class Pad {                // 中间塞 15 个 long，隔开 128 字节：不同缓存行\n        volatile long a;\n        long p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15;\n        volatile long b;\n    }\n\n    static long timeAdj() throws Exception {\n        Adj s = new Adj();\n        Thread t1 = new Thread(() -> { for (int i = 0; i < N; i++) s.a++; });\n        Thread t2 = new Thread(() -> { for (int i = 0; i < N; i++) s.b++; });\n        long t0 = System.nanoTime();\n        t1.start(); t2.start(); t1.join(); t2.join();\n        return (System.nanoTime() - t0) / 1000000L;\n    }\n\n    static long timePad() throws Exception {\n        Pad s = new Pad();\n        Thread t1 = new Thread(() -> { for (int i = 0; i < N; i++) s.a++; });\n        Thread t2 = new Thread(() -> { for (int i = 0; i < N; i++) s.b++; });\n        long t0 = System.nanoTime();\n        t1.start(); t2.start(); t1.join(); t2.join();\n        return (System.nanoTime() - t0) / 1000000L;\n    }\n\n    public static void main(String[] args) throws Exception {\n        System.out.println(\"cpus=\" + Runtime.getRuntime().availableProcessors() + \" N=\" + N);\n        long adj = timeAdj();\n        long pad = timePad();\n        System.out.println(\"adjacent_ms=\" + adj + \" padded_ms=\" + pad);\n        System.out.println(String.format(\"ratio=%.2f\", adj / (double) pad));\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "缓存行通常 64 字节：隔开两个高频写的变量，间隔至少 128 字节才稳，能避开相邻行预取与边界。",
+        "先确认瓶颈是缓存行迁移（同一行被多个核写）再补白；纯读共享、几乎不写的变量不值得付这个内存代价。",
+        "per-thread 累加最后汇总，通常比补白更省事，也更容易在 Python/Java/Go 之间迁移。"
+      ],
+      "pitfalls": [
+        "在 Python 多线程里做伪共享实验，测出“没有影响”，再把结论写进跨语言的性能报告。",
+        "给所有字段都加 padding，内存翻几倍、缓存命中率反而下降——补白只针对高频写的邻居。",
+        "把伪共享和真共享混为一谈：真共享是逻辑上就要共享，伪共享只是布局问题，改布局就能消除。"
+      ]
+    },
+    {
+      "title": "三种真实故障：死锁、无背压、限流误伤",
+      "body": "**死锁**：两个线程各持一把锁、再去要对方那把。用 `acquire(timeout=0.1)` 把“永久挂起”变成可测量的 False：实测 2/2 超时，全程 0.11 秒。生产代码若用不带超时的 `acquire()`，这两行会永久卡住。带超时 + 全局加锁顺序，是唯一能把它变成线上可观测信号的办法。\n\n**无背压**：有界队列 `maxsize=4`、生产者推 20 个元素，实测最大深度恰好 4。换成无界队列，失败形态就不是“慢”，而是内存涨到 OOM——有界加阻塞把故障从“悄悄涨内存”变成“生产者变慢”，后者能告警。\n\n**限流误伤**：令牌桶 rate=100/s、cap=5，30 个请求每 4 毫秒一个（平均速率正好 100/s，完全合规），实测只放行 16 个、拒 14 个；同一批请求只把 cap 调到 30，放行 30、拒 0。误伤来自桶容量而不是速率，调参前先量这批请求的真实突发形状。",
+      "code": "import threading, time, queue\n\n# --- 1) 交叉加锁：两个线程各持一把、再等对方那一把 ---\na = threading.Lock()\nb = threading.Lock()\ngate = threading.Barrier(2)\nseen = []\n\ndef t1():\n    a.acquire()\n    gate.wait()                       # 让两个线程都先持锁，再同时去要对方的锁\n    got = b.acquire(timeout=0.1)\n    seen.append((\"t1 wants b\", got))\n    if got:\n        b.release()\n    a.release()\n\ndef t2():\n    b.acquire()\n    gate.wait()\n    got = a.acquire(timeout=0.1)\n    seen.append((\"t2 wants a\", got))\n    if got:\n        a.release()\n    b.release()\n\nt0 = time.perf_counter()\nth = [threading.Thread(target=t1), threading.Thread(target=t2)]\nfor t in th:\n    t.start()\nfor t in th:\n    t.join()\nprint(\"[deadlock] %.2fs %s timed_out=%d/2\" % (time.perf_counter() - t0, seen,\n                                              sum(1 for _, g in seen if not g)))\n\n# --- 2) 有界队列：背压把\"内存涨穿\"换成\"生产者变慢\" ---\nq = queue.Queue(maxsize=4)\ndepth = {\"max\": 0}\n\ndef producer():\n    for i in range(20):\n        q.put(i)\n        depth[\"max\"] = max(depth[\"max\"], q.qsize())\n\ndef consumer():\n    for _ in range(20):\n        q.get()\n        time.sleep(0.002)\n\np, c = threading.Thread(target=producer), threading.Thread(target=consumer)\np.start(); c.start(); p.join(); c.join()\nprint(\"[backpressure] max_depth=%d of maxsize=4, items=20\" % depth[\"max\"])\n\n# --- 3) 令牌桶：同一批请求，只改桶容量 ---\nclass Bucket:\n    def __init__(self, rate, cap):\n        self.rate, self.cap = rate, cap\n        self.tokens, self.t = float(cap), 0.0\n\n    def allow(self, now):\n        self.tokens = min(self.cap, self.tokens + (now - self.t) * self.rate)\n        self.t = now\n        if self.tokens >= 1:\n            self.tokens -= 1\n            return True\n        return False\n\nreqs = [round(i * 0.004, 3) for i in range(30)]      # 30 个请求，每 4ms 一个\nfor cap in (5, 30):\n    bk = Bucket(rate=100, cap=cap)\n    ok = sum(1 for t in reqs if bk.allow(t))\n    print(\"[ratelimit] rate=100/s cap=%2d -> allowed %d / 30, rejected %d\" % (cap, ok, 30 - ok))",
+      "codeLang": "python",
+      "tips": [
+        "所有阻塞式获取都带超时，并把超时计数打点上报：死锁就从不可观测的挂起，变成一个会告警的指标。",
+        "队列、连接池、线程池都要有界，把“队列深度 / 拒绝数”作为一线指标——它们比 CPU 使用率更早暴露问题。",
+        "限流同时压速率和突发额度（rate + burst），并按真实流量形状回放验证误伤率。"
+      ],
+      "pitfalls": [
+        "用不带超时的 `lock.acquire()`，死锁时线程永远停在那里，监控上只看到“请求变慢”，查不出原因。",
+        "为了“不丢消息”把队列改成无界，高峰期内存打满、进程被 OOM killer 杀掉，丢的是全部消息。",
+        "限流只调 rate 不调 burst，把正常的秒杀式突发流量全拒掉，误伤率远高于真实超限率。"
+      ]
+    }
+  ]
+}

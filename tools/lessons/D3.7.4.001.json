@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.7.4.001",
+  "sections": [
+    {
+      "title": "分母不是行数：AVG 忽略 NULL，整组缺考时 SUM 直接是 NULL",
+      "body": "场景：期末按班出平均分。9 条选课记录里 4 条缺考——不是 0 分，只是没值。\n\n`SUM`、`AVG`、`COUNT` 都会跳过 NULL，但口径不一样：`COUNT(*)` 数行，`COUNT(score)` 数有值的行，`AVG` 的分母是后者。实测同一张表 `COUNT(*)`=9、`COUNT(score)`=5、`SUM(score)`=355、`AVG(score)`=71.00；若在应用层自己算 `SUM/COUNT(*)`，得到 39.44——差 31.56 分，不是小数误差，是把 4 个缺考当 0 分摊进了分母。\n\n整组都缺考时更明显：C 班 1 行、0 个分数，`SUM` 与 `AVG` 都是 NULL；`cls` 为空的 2 行只有 1 行有分数，`AVG`=50.00。判据：缺考与 0 分在业务上是两件事，所以报表必须把 `COUNT(*)` 和 `COUNT(score)` 并排输出，读者才知道平均分按几个人算。",
+      "code": "-- sqlite3 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE exam (id INTEGER PRIMARY KEY, cls TEXT, name TEXT, score INTEGER);\nINSERT INTO exam VALUES\n  (1,'A','jia',90), (2,'A','yi',80),  (3,'A','bing',75),\n  (4,'B','ding',60), (5,'B','wu',NULL), (6,'B','ji',NULL),\n  (7,NULL,'geng',50), (8,NULL,'xin',NULL), (9,'C','ren',NULL);\n\n-- 全表口径：9 行里只有 5 行有分数\nSELECT COUNT(*) AS rows_all, COUNT(score) AS scored,\n       SUM(score) AS sum_score, AVG(score) AS avg_score,\n       SUM(score) * 1.0 / COUNT(*) AS avg_if_all_rows\nFROM exam;\n-- 实测：rows_all=9  scored=5  sum_score=355  avg_score=71.00  avg_if_all_rows=39.44\n\n-- 按班看：C 班全员缺考，SUM 与 AVG 都是 NULL，不是 0\nSELECT cls, COUNT(*) AS rows_all, COUNT(score) AS scored,\n       SUM(score) AS sum_score, AVG(score) AS avg_score\nFROM exam\nGROUP BY cls\nORDER BY cls;\n-- 实测（NULL 组排最前）：(NULL)|2|1|50|50.00   A|3|3|245|81.67   B|3|1|60|60.00   C|1|0|(NULL)|(NULL)",
+      "codeLang": "sql",
+      "tips": [
+        "`AVG(x)` 的分母是 `COUNT(x)` 而不是 `COUNT(*)`：要「按全班人数算的平均」就自己写 `SUM(x)/COUNT(*)`，并把口径写进报表说明。",
+        "把 `COUNT(*)` 与 `COUNT(x)` 一起输出是最省事的自证方式：两个数不相等，这一组里就有 NULL，不用额外查。",
+        "整组无值时 `SUM`/`AVG` 都是 NULL，报表层要立刻决定显示为空还是显示 0，别把这个判断留给下游。"
+      ],
+      "pitfalls": [
+        "把 `AVG(score)` 和「总分 ÷ 人数」混着用：实测 71.00 与 39.44 都叫「平均分」，差 31.56 分，两套报表永远对不上。",
+        "以为空组 `SUM` 会返回 0：C 班 `SUM` 是 NULL，拿去参与除法，整列跟着变 NULL，页面上表现为「这个班没有数」。",
+        "加 `WHERE score IS NOT NULL` 之后忘了行数已经变了：分母从 9 掉到 5，再算「参考率」时 5/5 就是 100%，4 个缺考全被算成已参考。"
+      ]
+    },
+    {
+      "title": "同一个 COALESCE：塞进 SUM 是空转，塞进 AVG 换了分母",
+      "body": "想让缺考按 0 分参与计算，直觉是 `AVG(COALESCE(score,0))`。实测同一句里的两个聚合表现完全不同：`SUM(COALESCE(score,0))` 与 `SUM(score)` 都是 355——因为 `SUM` 本来就跳过 NULL，补 0 不改和；`AVG(COALESCE(score,0))` 却是 39.44，而 `AVG(score)` 是 71.00，分母从 5 变成了 9。\n\n所以 `COALESCE` 只在你想让「缺考算 0 分」参与平均时才有意义；写进 `SUM` 是纯噪音，还会让读代码的人以为这里在处理 NULL。\n\n空集更隐蔽：0 行时 `SUM`/`AVG` 返回 NULL 不是 0，而不带 `GROUP BY` 的聚合永远返回 1 行，`if not rows:` 永远不成立，拿到的是 None。SQLite 给了 `total()`：空表和全 NULL 都返回 0.00；MySQL 8 / PostgreSQL 都没有这个函数，只能自己兜底 `IFNULL(SUM(v),0)` / `COALESCE(SUM(v),0)`（三家 `SUM` 在空集上都返回 NULL，差别只在兜底函数名）。",
+      "code": "-- sqlite3 3.49.1 实跑（total() 是 SQLite 方言，MySQL 无此函数）\nCREATE TABLE exam (id INTEGER PRIMARY KEY, cls TEXT, score INTEGER);\nINSERT INTO exam VALUES (1,'A',90), (2,'A',80), (3,'A',75), (4,'B',60),\n  (5,'B',NULL), (6,'B',NULL), (7,NULL,50), (8,NULL,NULL), (9,'C',NULL);\n\n-- 同一个 COALESCE：放进 SUM 什么都没改，放进 AVG 把分母从 5 换成 9\nSELECT SUM(score) AS sum_raw,\n       SUM(COALESCE(score,0)) AS sum_filled,\n       AVG(score) AS avg_ignored_null,\n       AVG(COALESCE(score,0)) AS avg_filled_zero\nFROM exam;\n-- 实测：sum_raw=355  sum_filled=355  avg_ignored_null=71.00  avg_filled_zero=39.44\n\n-- 空表：不带 GROUP BY 的聚合仍返回 1 行，SUM/AVG 与 SUM(COALESCE(...)) 全是 NULL\nCREATE TABLE empty_t (v INTEGER);\nSELECT COUNT(*) AS n, COUNT(v) AS nv, SUM(v) AS s, AVG(v) AS a,\n       SUM(COALESCE(v,0)) AS s_filled, total(v) AS t\nFROM empty_t;\n-- 实测：n=0  nv=0  s=(NULL)  a=(NULL)  s_filled=(NULL)  t=0.00\n\n-- 补 0 只在「有行」时生效：2 行全 NULL，SUM(COALESCE(v,0)) 才是 0\nINSERT INTO empty_t VALUES (NULL), (NULL);\nSELECT COUNT(*) AS n, COUNT(v) AS nv, SUM(v) AS s,\n       SUM(COALESCE(v,0)) AS s_filled, COALESCE(SUM(v),-1) AS s_fixed, total(v) AS t\nFROM empty_t;\n-- 实测：n=2  nv=0  s=(NULL)  s_filled=0  s_fixed=-1  t=0.00",
+      "codeLang": "sql",
+      "tips": [
+        "`COALESCE` 的位置就是口径本身：放在 `SUM` 里不改结果，放在 `AVG` 里改的是分母；写之前先定「缺考算 0 分」还是「缺考不参与」。",
+        "空集上的聚合不是「没有结果」，而是「1 行、全 NULL」：要 0 就显式兜底，SQLite 用 `total()`，MySQL / PostgreSQL 用 `IFNULL` / `COALESCE` 包在 `SUM` 外面。",
+        "`total()` 是 SQLite 专有（3.x 一直有），跨库脚本别直接抄；它和 `SUM` 的唯一区别就是空集与全 NULL 时返回 0.0 而不是 NULL。"
+      ],
+      "pitfalls": [
+        "以为 `SUM(COALESCE(v,0))` 能把空集变 0：实测空表上它仍是 NULL，因为 COALESCE 作用在行上，没有行就没有输入。",
+        "用 `AVG(COALESCE(score,0))` 出报表却按「实考人数」解释：实测 39.44 与 71.00，4 个缺考被摊进分母，平均分凭空低 31.56 分。",
+        "把 `total()` 当 `SUM` 的可移植替代：MySQL 8 里没有这个函数，脚本从 SQLite 搬到生产库会直接报函数不存在（本机无 MySQL，此条按文档，未实跑）。"
+      ]
+    },
+    {
+      "title": "WHERE 在聚合前删行，HAVING 在聚合后删组，NULL 在两头都会静默消失",
+      "body": "需求是「去掉 80 分那一条」。写 `WHERE score <> 80`，实测 9 行只剩 4 行（`SUM`=275、`AVG`=68.75），而真正该少的只有 1 行——因为 `NULL <> 80` 的结果是 UNKNOWN，`WHERE` 只放行 TRUE，4 个缺考行整片消失。补成 `WHERE score <> 80 OR score IS NULL` 后行数回到 8，但 `SUM` 还是 275：补回来的 4 行全是 NULL。这正是下一节漏斗要盯的。\n\n`HAVING` 是同一件事发生在聚合之后：按班汇总后 `HAVING SUM(score) > 0`，组数从 4 掉到 3，消失的恰是整组缺考的 C 班（`NULL > 0` 是 UNKNOWN）。要留住空组必须显式写 `HAVING SUM(score) > 0 OR SUM(score) IS NULL`，实测回到 4 组。\n\n判据：三值逻辑里只有 TRUE 能通过 `WHERE`/`HAVING`，UNKNOWN 与 FALSE 同样被丢弃；过滤条件里只要出现可能为 NULL 的列或聚合结果，就得显式补 `IS NULL`，补的位置决定删的是行还是组。",
+      "code": "-- sqlite3 3.49.1 实跑\nCREATE TABLE exam (id INTEGER PRIMARY KEY, cls TEXT, score INTEGER);\nINSERT INTO exam VALUES (1,'A',90), (2,'A',80), (3,'A',75), (4,'B',60),\n  (5,'B',NULL), (6,'B',NULL), (7,NULL,50), (8,NULL,NULL), (9,'C',NULL);\n\n-- 只想去掉 80 分那一条：实测 9 行剩 4 行，4 个缺考行被 <> 判成 UNKNOWN 一起删掉\nSELECT COUNT(*) AS kept, SUM(score) AS sum_kept, AVG(score) AS avg_kept\nFROM exam\nWHERE score <> 80;\n-- 实测：kept=4  sum_kept=275  avg_kept=68.75\n\n-- 补上 OR ... IS NULL 后行数回到 8，但 SUM 仍是 275：补回来的 4 行全是 NULL\nSELECT COUNT(*) AS kept, SUM(score) AS sum_kept\nFROM exam\nWHERE score <> 80 OR score IS NULL;\n-- 实测：kept=8  sum_kept=275\n\n-- HAVING 在聚合之后删组：NULL > 0 是 UNKNOWN，整组缺考的 C 班消失\nSELECT COUNT(*) AS groups_kept\nFROM (SELECT cls FROM exam GROUP BY cls HAVING SUM(score) > 0);\n-- 实测：groups_kept=3\n\n-- 显式留住空组\nSELECT COUNT(*) AS groups_kept\nFROM (SELECT cls FROM exam GROUP BY cls HAVING SUM(score) > 0 OR SUM(score) IS NULL);\n-- 实测：groups_kept=4",
+      "codeLang": "sql",
+      "tips": [
+        "过滤「排除某个值」时先想 NULL 行怎么办：`<>` 会连 NULL 行一起删，加 `OR col IS NULL` 才是真的只排除一条。",
+        "`HAVING` 里比较聚合结果要先兜底：`SUM(x) > 0` 会丢掉整组空值的组，是留是删由业务定，但必须写成显式条件。",
+        "行数补回来不等于聚合值变了：实测 4 行变 8 行而 `SUM` 仍是 275，因为补的全是 NULL，所以对账要同时看 `COUNT(*)` 和 `COUNT(col)`。"
+      ],
+      "pitfalls": [
+        "用 `WHERE score <> 80` 当「排除一条」：实测 9 行剩 4 行，多删的 4 行全是缺考，报表人数直接腰斩。",
+        "用 `HAVING SUM(score) > 0` 过滤「有效班级」：整组缺考的班静默消失（实测 4 组变 3 组），看到的班数比教务处少一个。",
+        "在 `WHERE` 里写 `score = NULL` 想筛缺考：实测 0 行，而且不报错，看起来像「这批数据没有缺考」。"
+      ]
+    },
+    {
+      "title": "GROUP BY 把 NULL 归成一组，等号和 NOT IN 却比不出来",
+      "body": "`GROUP BY` 与 `DISTINCT` 把 NULL 当成**相等**的键：9 行分成 4 组，其中 `(NULL)` 组就是 `cls` 为空的 2 行。这和 `=` 的行为正好相反——实测 `WHERE cls = NULL` 返回 0 行，`WHERE cls IS NULL` 才拿到 2 行。\n\n三值逻辑在 `IN`/`NOT IN` 上更容易出事：`cls IN ('A', NULL)` 返回 3 行（A 命中即 TRUE），`cls NOT IN ('C')` 返回 6 行，可一旦子查询里带出 NULL，`cls NOT IN (SELECT cls FROM exam)` 直接 0 行——每行都要跟 NULL 比，结果全是 UNKNOWN。\n\n更阴的是「排除 A、B，其余留下」：子查询 `SELECT cls FROM exam WHERE cls <> 'C'` 自己先把 2 个 NULL 行滤掉了，`NOT IN` 于是只返回 1 行（只剩 C 班），期望却是 3 行（C 班 + 2 行空 cls）；换 `NOT EXISTS` 写才是 3 行。判据：反选一律用 `NOT EXISTS`，或先 `WHERE col IS NOT NULL` 收窄子查询，别赌数据里没有 NULL。",
+      "code": "-- sqlite3 3.49.1 实跑\nCREATE TABLE exam (id INTEGER PRIMARY KEY, cls TEXT, score INTEGER);\nINSERT INTO exam VALUES (1,'A',90), (2,'A',80), (3,'A',75), (4,'B',60),\n  (5,'B',NULL), (6,'B',NULL), (7,NULL,50), (8,NULL,NULL), (9,'C',NULL);\n\n-- 分组与比较是两套语义：GROUP BY / DISTINCT 把 NULL 当一个相等的键\nSELECT COUNT(*) AS groups       FROM (SELECT cls FROM exam GROUP BY cls);     -- 实测 4\nSELECT COUNT(*) AS distinct_vals FROM (SELECT DISTINCT cls FROM exam);        -- 实测 4\nSELECT COUNT(*) AS eq_null      FROM exam WHERE cls = NULL;                   -- 实测 0\nSELECT COUNT(*) AS is_null      FROM exam WHERE cls IS NULL;                  -- 实测 2\n\n-- IN 只放行 TRUE；反选一旦碰上 NULL 就归零\nSELECT COUNT(*) AS in_with_null  FROM exam WHERE cls IN ('A', NULL);          -- 实测 3\nSELECT COUNT(*) AS not_in_plain  FROM exam WHERE cls NOT IN ('C');            -- 实测 6\nSELECT COUNT(*) AS not_in_all    FROM exam WHERE cls NOT IN (SELECT cls FROM exam);  -- 实测 0\n\n-- 子查询自己的 WHERE 先把 NULL 行滤掉了：同一个 NOT IN 又有结果，但只剩 1 行\nSELECT COUNT(*) AS not_in_narrow\nFROM exam WHERE cls NOT IN (SELECT cls FROM exam WHERE cls <> 'C');            -- 实测 1\n\n-- 同一条件换 NOT EXISTS：期望的 3 行（C 班 + 2 行空 cls）才对\nSELECT COUNT(*) AS not_exists\nFROM exam AS a\nWHERE NOT EXISTS (SELECT 1 FROM (SELECT cls FROM exam WHERE cls <> 'C') AS t\n                  WHERE t.cls = a.cls);                                       -- 实测 3",
+      "codeLang": "sql",
+      "tips": [
+        "分组和比较是两套语义：`GROUP BY`/`DISTINCT` 把 NULL 当一个值处理，`=`/`IN` 永远得不到 TRUE，同一列两处都能写、结论不同。",
+        "`NOT IN` 配一个可能含 NULL 的子查询等于把结果归零，是「查询突然没数据」的高频来源；改 `NOT EXISTS`，或给子查询加 `IS NOT NULL`。",
+        "行数对不上时先数子查询自己的行数：本例子查询只有 6 行（`<> 'C'` 把 NULL 滤掉了），而不是你以为的 8 行。"
+      ],
+      "pitfalls": [
+        "把 NULL 混进 `IN` 列表当无害：`IN ('A', NULL)` 还能出 3 行，`NOT IN ('A', NULL)` 直接 0 行，两行代码的差距是全部数据。",
+        "用 `WHERE cls = NULL` 筛空值：实测 0 行且不报错，排查时极易误判成「这批数据没有空 cls」。",
+        "以为 `NOT IN (子查询)` 与 `NOT EXISTS` 等价：实测 1 行 vs 3 行，差的就是被 NULL 吃掉的 2 行。"
+      ]
+    },
+    {
+      "title": "排查顺序：先数行，再数非空，最后才碰聚合函数",
+      "body": "真实故障：月报里班级平均分少了 31 分，还少了一个班。第一反应若是去改 `AVG` 的写法，就会在错的地方耗掉半小时——实测 `AVG(score)` 本身没错（71.00），31.56 分的差来自分母口径（`SUM/COUNT(*)`=39.44）；少掉的班也不是聚合算错，而是 `HAVING SUM(score) > 0` 把空组过滤了。\n\n正确顺序是四步漏斗，每步只数一个数：源表行数 9 → 每道过滤之后的行数与非空数（`score <> 80` 之后是 4 行 / 4 个非空，期望 8 行）→ 分组数 4 → 每组里有分数的行数（C 班 0）。任一环节明显偏离就不必再看平均数：前三步错，后面全错。\n\n排序同判据：SQLite 认为 NULL 比任何值都小，`ORDER BY AVG(score) ASC` 会把整组缺考的 C 班排在第一行，读者只会读成「平均分最低」。要沉底就显式写 `ORDER BY AVG(score) ASC NULLS LAST`（SQLite 3.30 起支持；MySQL 8 没有这个子句，改用 `ORDER BY AVG(score) IS NULL, AVG(score)`；PostgreSQL 默认就是 NULLS LAST，照抄 SQLite 写法反而会换顺序）。",
+      "code": "-- sqlite3 3.49.1 实跑\nCREATE TABLE exam (id INTEGER PRIMARY KEY, cls TEXT, score INTEGER);\nINSERT INTO exam VALUES (1,'A',90), (2,'A',80), (3,'A',75), (4,'B',60),\n  (5,'B',NULL), (6,'B',NULL), (7,NULL,50), (8,NULL,NULL), (9,'C',NULL);\n\n-- 第 1、2 步：源表行数 -> 每道过滤之后的「行数 / 非空数」\nSELECT 'src' AS step, COUNT(*) AS rows_kept, COUNT(score) AS scored FROM exam\nUNION ALL SELECT 'score <> 80', COUNT(*), COUNT(score) FROM exam WHERE score <> 80\nUNION ALL SELECT 'score >= 60', COUNT(*), COUNT(score) FROM exam WHERE score >= 60\nUNION ALL SELECT 'score >= 60 or null', COUNT(*), COUNT(score)\n  FROM exam WHERE score >= 60 OR score IS NULL;\n-- 实测：src|9|5   score <> 80|4|4   score >= 60|4|4   score >= 60 or null|8|4\n\n-- 第 3、4 步：分组数 -> 一组都没分数的组数 -> 有分数的行总数\nSELECT COUNT(*) AS groups_all,\n       SUM(CASE WHEN sc = 0 THEN 1 ELSE 0 END) AS groups_no_score,\n       SUM(sc) AS scored_rows\nFROM (SELECT cls, COUNT(score) AS sc FROM exam GROUP BY cls);\n-- 实测：groups_all=4  groups_no_score=1  scored_rows=5\n\n-- 排序判据：NULL 比任何值都小，ASC 把整组缺考的班排在第一行\nSELECT cls, AVG(score) AS avg_score\nFROM exam GROUP BY cls ORDER BY AVG(score) ASC;\n-- 实测：C|(NULL)   (NULL)|50.00   B|60.00   A|81.67\n\n-- 要沉底就显式声明（SQLite 3.30 起支持 NULLS LAST）\nSELECT cls, AVG(score) AS avg_score\nFROM exam GROUP BY cls ORDER BY AVG(score) ASC NULLS LAST;\n-- 实测：(NULL)|50.00   B|60.00   A|81.67   C|(NULL)",
+      "codeLang": "sql",
+      "tips": [
+        "排查顺序固定为「源表行数 -> 过滤后行数与非空数 -> 分组数 -> 每组的 `COUNT(col)`」，聚合函数永远最后查。",
+        "排序键可能为 NULL 时必须显式声明：`NULLS LAST`（SQLite 3.30+ / PostgreSQL）或 `ORDER BY avg IS NULL, avg`（MySQL 8 可用），别依赖默认值。",
+        "「少了一行」和「平均值偏了」往往是两个独立故障：本例一个是 `WHERE` 吃掉 NULL 行，一个是 `HAVING` 吃掉空组。"
+      ],
+      "pitfalls": [
+        "先怀疑聚合函数：把 `AVG(score)` 换成 `SUM/COUNT(*)`，71.00 变 39.44，越修越偏，真正的问题在过滤和分组。",
+        "用 `ORDER BY AVG(score) ASC` 出排名表：整组缺考的班排在第一行被读成最低分，实测顺序 C(null) / 50.00 / 60.00 / 81.67。",
+        "只对账 `COUNT(*)`：`score <> 80 OR score IS NULL` 让行数回到 8，看着像修好了，但 `SUM` 仍是 275，均值口径依旧错。"
+      ]
+    }
+  ]
+}

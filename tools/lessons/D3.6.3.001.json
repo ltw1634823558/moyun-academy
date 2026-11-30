@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.6.3.001",
+  "sections": [
+    {
+      "title": "「消息边界不是 TCP 送的」：判据是「你愿不愿意自己数字节」",
+      "body": "把 `send()` 次数当成消息条数，是这一节要拆掉的直觉。实测：TCP 连接上连写三次 100 字节，接收端第一次 `recv` 拿到 **300 字节**——三条消息在线上合成了一条；同一个连接写 70000 字节，内核按缓冲切成 **2 次**交付（65536 + 4464）。TCP 头里没有长度字段，它只承诺**字节顺序**，不承诺**消息边界**。UDP 反过来：三次 `sendto` 各 100 字节，`recvfrom` 三次各拿到 100 字节，边界由头里那个 16 位长度字段保下来。\n\n判据因此不是「谁更可靠」，而是：**你的业务愿不愿意自己数字节？** 愿意，就在 TCP 上加 4 字节长度前缀（实测把 7 / 13 / 21 三条原样切回来）；不愿意，UDP 也不会替你拼——它只是不粘，且一条消息有硬上限 **65507 字节**：发 65508 直接 `WSAEMSGSIZE(10040)`。",
+      "code": "import socket\nimport struct\nimport time\n\n\ndef tcp_pair():\n    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    srv.bind((\"127.0.0.1\", 0))\n    srv.listen(1)\n    cli = socket.create_connection(srv.getsockname())\n    con, _ = srv.accept()\n    return srv, con, cli\n\n\ndef recv_at_least(sock, n):\n    buf = b\"\"\n    while len(buf) < n:\n        part = sock.recv(n - len(buf))\n        if not part:\n            break\n        buf += part\n    return buf\n\n\nsrv, con, cli = tcp_pair()\n\n# 1) 三次 write 100 字节：接收端第一次 recv 拿到 300 字节（实测）\nfor tag in b\"ABC\":\n    cli.sendall(bytes([tag]) * 100)\ntime.sleep(0.05)\nmerged = recv_at_least(con, 300)\nprint(\"[TCP] 3 writes x 100 B -> 1st recv = %d B, head = %r\" % (len(merged), merged[:1]))\n\n# 2) 自己补 4 字节长度前缀，边界就回来了：切出 7/13/21 三条\nmsgs = (b\"x\" * 7, b\"y\" * 13, b\"z\" * 21)\ncli.sendall(b\"\".join(struct.pack(\"!I\", len(m)) + m for m in msgs))\ntime.sleep(0.05)\nbuf = recv_at_least(con, sum(len(m) + 4 for m in msgs))\nframes, cur = [], 0\nwhile cur + 4 <= len(buf):\n    n = struct.unpack(\"!I\", buf[cur:cur + 4])[0]\n    if cur + 4 + n > len(buf):\n        break\n    frames.append(buf[cur + 4:cur + 4 + n])\n    cur += 4 + n\nprint(\"[TCP] with 4B length prefix -> frames = %d, sizes = %s\"\n      % (len(frames), [len(f) for f in frames]))\n\n# 3) UDP：三次 sendto 100 字节，三次 recvfrom 各拿 100 字节\nusrv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\nusrv.bind((\"127.0.0.1\", 0))\nucli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\nfor tag in b\"ABC\":\n    ucli.sendto(bytes([tag]) * 100, usrv.getsockname())\nsizes = [len(usrv.recvfrom(65535)[0]) for _ in range(3)]\nprint(\"[UDP] 3 sendto x 100 B -> recvfrom sizes = %s\" % sizes)\n\n# 4) 一条数据报有硬上限，字节流没有\nBIG = 70000\ntry:\n    ucli.sendto(b\"u\" * BIG, usrv.getsockname())\n    print(\"[UDP] %d B datagram accepted\" % BIG)\nexcept OSError as e:\n    print(\"[UDP] %d B datagram refused: winerror=%s errno=%s\"\n          % (BIG, getattr(e, \"winerror\", None), e.errno))\ncli.sendall(b\"t\" * BIG)\ntime.sleep(0.05)\nchunks, got = [], 0\nwhile got < BIG:\n    d = con.recv(65536)\n    if not d:\n        break\n    chunks.append(len(d))\n    got += len(d)\nprint(\"[TCP] one write of %d B -> %d recv calls, sizes = %s\"\n      % (BIG, len(chunks), chunks[:5]))\n",
+      "codeLang": "python",
+      "tips": [
+        "判据问「业务能不能自己数字节」，比问「谁更可靠」有用：前者当场能答，后者要靠记忆。",
+        "TCP 上加 4 字节长度前缀是最小可用的分帧方案，实测能把 7 / 13 / 21 三条消息原样切回来。",
+        "UDP 一条消息有硬上限 65507 字节（65508 直接 WSAEMSGSIZE 10040），并不适合搬运大对象。"
+      ],
+      "pitfalls": [
+        "把一次 `send` 当一条消息：接收端一次 `recv` 拿到 300 字节（三次写合并），按条解析的代码会错位。",
+        "以为 `recv(65536)` 总能一次拿完一次 `send`：70000 字节被切成 65536 + 4464 两次交付，只读一次就丢数据。",
+        "为了「保住边界」而选 UDP 搬运大对象：超过 65507 直接报错，中间尺寸还会被 IP 分片放大丢包。"
+      ]
+    },
+    {
+      "title": "丢一条之后：UDP 后面照走，TCP 整条排队",
+      "body": "UDP 的「不可靠」在实现上只意味着一件事：**丢包之后怎么办由应用决定**，内核不替你补。实测：连发 30 条 100 字节数据报，接收端按到达顺序每第 3 个丢弃，最终交付 **20 条、丢 10 条**；紧跟在被丢那条后面的数据报 **0.017~0.019 ms** 就交到应用层——不等前面那条，也没有任何重传。回环一次往返只有 **23~24 µs**，这个数字不是抖动，是根本没有等待逻辑。\n\nTCP 没有这个自由度：字节流必须按序交付，一段丢失时内核把后面已到达的字节扣在接收缓冲里，等重传补齐才一起放行，这就是队头阻塞。代价可以直接乘出来：丢一段，后面所有消息一起等一个 RTO（RFC 6298 起始 1 s，Windows 默认 300 ms）。1000 条/秒 时一个 RTO 里又压进 **300 条**；1% 的段丢失率意味着每 100 条一个洞，300 ÷ 100 = **3.00 倍**积压，队列只会越等越长。\n\n判据一句话：**丢一条之后「跳过」是不是合法动作？** 合法就用 UDP（音视频、状态同步、采集上报）；不合法就必须让「补齐」真的发生——交给 TCP，或者自己在 UDP 上做序号 + 确认。",
+      "code": "import socket\nimport threading\nimport time\n\n\ndef median(xs):\n    xs = sorted(xs)\n    return xs[len(xs) // 2]\n\n\n# 实测锚点 1：本机回环 RTT\nsrv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\nsrv.bind((\"127.0.0.1\", 0))\nsrv.settimeout(2.0)\ncli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\ncli.settimeout(2.0)\naddr = srv.getsockname()\nrtt = []\nfor _ in range(200):\n    t0 = time.perf_counter()\n    cli.sendto(b\"p\" * 32, addr)\n    _, peer = srv.recvfrom(2048)\n    srv.sendto(b\"q\", peer)\n    cli.recvfrom(2048)\n    rtt.append((time.perf_counter() - t0) * 1e6)\nprint(\"[real] loopback RTT median = %.0f us\" % median(rtt))\nsrv.close()\ncli.close()\n\n# 实测锚点 2：丢一条之后，后面那条等多久\nrx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\nrx.bind((\"127.0.0.1\", 0))\nrx.settimeout(0.3)\ntx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\nraddr = rx.getsockname()\narrived, done = [], [False]\n\n\ndef reader():\n    seen = 0\n    while not done[0]:\n        try:\n            d, _ = rx.recvfrom(2048)\n        except socket.timeout:\n            return\n        seen += 1\n        if seen % 3 == 0:\n            continue                      # 每第 3 个到达的数据报丢弃，不回任何东西\n        arrived.append((int.from_bytes(d[:2], \"big\"), time.perf_counter()))\n\n\nth = threading.Thread(target=reader, daemon=True)\nth.start()\nsent = {}\nfor seq in range(30):\n    sent[seq] = time.perf_counter()\n    tx.sendto(seq.to_bytes(2, \"big\") + b\"x\" * 98, raddr)\ntime.sleep(0.3)\ndone[0] = True\nth.join(1.0)\ngot = {seq for seq, _ in arrived}\nlost = [s for s in range(30) if s not in got]\nbehind = [(t - sent[q]) * 1000 for q, t in arrived if q - 1 in lost]\nprint(\"[real] UDP 30 datagrams, every 3rd arrival dropped -> lost %d, delivered %d\"\n      % (len(lost), len(arrived)))\nprint(\"[real] a datagram right behind a lost one was delivered after %.3f ms\"\n      % min(behind))\n\n# 复算：TCP 用 RTO 补一条丢包，压住后面多少条\nRTO_MS, P_LOSS = 300, 0.01\nprint(\"[calc] TCP: one lost segment holds back everything behind it for RTO = %d ms\"\n      % RTO_MS)\nfor rate in (100, 1000, 5000):\n    blocked = rate * RTO_MS / 1000.0\n    gap = 1.0 / P_LOSS\n    print(\"  rate=%5d msg/s -> %5.0f msgs blocked per hole, one hole per %3.0f msgs, \"\n          \"backlog factor %.2f\" % (rate, blocked, gap, blocked / gap))\n",
+      "codeLang": "python",
+      "tips": [
+        "判断丢包是否可容忍，只要问：跳过这一条之后业务还能继续吗？能，UDP 的账就算得过来。",
+        "队头阻塞的代价可以直接乘出来：速率 × RTO，1000 条/秒配 300 ms RTO 就是 300 条消息被压住。",
+        "丢包率 1% 在 1000 条/秒的连接上不是「偶尔卡一下」，而是每 100 条一次、每次压住 300 条，积压因子 3.00。"
+      ],
+      "pitfalls": [
+        "在 TCP 上做「超时就丢掉这一帧」：字节流按序交付，丢不掉，只能干等重传，画面反而更卡。",
+        "按「平均延迟」评估 TCP 实时性：平均值被大量正常消息稀释，队头阻塞是长尾，要按 RTO 看最坏情况。",
+        "把 UDP 的「无连接」当成「无成本」：丢包后没有内核帮你补，业务层必须自己决定丢、补还是降级。"
+      ]
+    },
+    {
+      "title": "首字节之前的那一个往返：握手把 RTT 变成固定成本",
+      "body": "TCP 在发出第一个数据字节之前必须先花掉一个往返：SYN、SYN-ACK、ACK。回环上量得出来但很小——`connect()` 中位数 **97~117 µs**，UDP 一来一回 **10 µs**；跨公网就不是这个量级：RTT 40 ms 时首字节到对端应用要 **60 ms**（1.5 RTT），UDP 只要 **20 ms**（0.5 RTT），两列之差**恒等于 1 个 RTT**。短连接、小请求偏 UDP，省的就是这固定一个往返。\n\n第二个可算的量是分片。MTU 1500 减掉 20 字节 IP 头与 8 字节 UDP 头，单数据报载荷上限 **1472 字节**；越界后切成多片，任一片丢失整条作废。按每片 1% 丢失率复算：1472 字节仍是 **1.00%**，1473 字节 2 片 **1.99%**，3000 字节 3 片 **2.97%**，8000 字节 6 片 **5.85%**——载荷涨 5 倍，到达率掉近 6 倍。同样 8000 字节走 TCP 是 6 个 MSS 段，丢一段只补那 1460 字节。\n\n判据：**首包预算小于 1 个 RTT，且单条消息稳定小于 1472 字节吗？** 两个都「是」，UDP 的账才算得过来。",
+      "code": "import socket\nimport time\n\n\ndef median(xs):\n    xs = sorted(xs)\n    return xs[len(xs) // 2]\n\n\nhost = \"127.0.0.1\"\n\n# 1) 实测：TCP 建连（SYN / SYN-ACK / ACK）\nsrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsrv.bind((host, 0))\nsrv.listen(64)\nport = srv.getsockname()[1]\ntcp_us = []\nfor _ in range(200):\n    t0 = time.perf_counter()\n    c = socket.create_connection((host, port))\n    tcp_us.append((time.perf_counter() - t0) * 1e6)\n    s, _ = srv.accept()\n    s.close()\n    c.close()\nprint(\"[real] TCP connect (3-way handshake) median = %.0f us\" % median(tcp_us))\n\n# 2) 实测：UDP 首包，没有任何前置往返\nusrv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\nusrv.bind((host, 0))\nusrv.settimeout(2.0)\nucli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\nuaddr = usrv.getsockname()\nudp_us = []\nfor _ in range(200):\n    t0 = time.perf_counter()\n    ucli.sendto(b\"ping\", uaddr)\n    usrv.recvfrom(64)\n    udp_us.append((time.perf_counter() - t0) * 1e6)\nprint(\"[real] UDP sendto -> recvfrom median = %.0f us (data goes out with no handshake)\"\n      % median(udp_us))\n\n# 3) 复算：换成真实网络 RTT，两列之差恒等于 1 个 RTT\nprint(\"[calc] gap between the columns is exactly 1 RTT = the handshake\")\nfor rtt in (1, 10, 40, 150):\n    print(\"  RTT=%4d ms  first byte at peer app: TCP +%5.1f / UDP +%4.1f ms   \"\n          \"first reply here: TCP +%5.1f / UDP +%4.1f ms\"\n          % (rtt, 1.5 * rtt, 0.5 * rtt, 2.5 * rtt, 1.5 * rtt))\n\n# 4) 复算：UDP 大包被 IP 分片，丢一片等于整条作废\nMTU, IPH, UDPH = 1500, 20, 8\nLIMIT = MTU - IPH - UDPH\n\n\ndef frags(payload):\n    if payload <= LIMIT:\n        return 1\n    return 1 + -(-(payload - LIMIT) // (MTU - IPH))\n\n\nprint(\"[calc] UDP payload ceiling per datagram = %d B (MTU %d)\" % (LIMIT, MTU))\nfor L in (100, 512, 1200, 1472, 1473, 3000, 8000):\n    f = frags(L)\n    print(\"  payload %5d B -> %d fragment(s), p=1%%/fragment => datagram loss %.2f%%%s\"\n          % (L, f, (1 - 0.99 ** f) * 100, \"  [splits]\" if f > 1 else \"\"))\nprint(\"[calc] TCP: the same 8000 B is %d MSS segments; a loss costs 1 segment\"\n      % -(-8000 // 1460))\n",
+      "codeLang": "python",
+      "tips": [
+        "TCP 比 UDP 多花的不是带宽而是一个 RTT：RTT 越大、请求越短，这一个往返占比越高。",
+        "1472 字节是 IPv4 + 以太网 MTU 1500 下的单数据报上限；越界就分片，任一片丢失整条作废。",
+        "同样 8000 字节：UDP 要 6 片、整条到达率 94.15%，TCP 是 6 段、丢一段只补 1460 字节。"
+      ],
+      "pitfalls": [
+        "以为「带宽够就不会有问题」：跨洋链路 RTT 150 ms 时，TCP 首字节要 225 ms，慢的是往返不是带宽。",
+        "把 1472 当成「随便超一点没事」：1473 字节就裂成 2 片，丢失率从 1.00% 跳到 1.99%。",
+        "只在局域网里调优：回环 TCP 建连只要 97~117 µs，任何协议在本地都显得一样快。"
+      ]
+    },
+    {
+      "title": "最容易记混的一条：「UDP 不可靠」被读成「UDP 不能可靠」",
+      "body": "最容易被记混的是这句推导：「UDP 不可靠，所以需要可靠就得用 TCP」。它不是记忆陷阱，是**机制误解**——可靠性不是协议的固有属性，而是**由谁来实现**的问题：TCP 把序号、确认、重传、排序做进内核，UDP 把这些留白。实测：同样 30 条消息、同样每第 3 个到达就丢弃，纯 UDP 交付 **20/30**（10 条永久丢失，0.8 ms）；加上 2 字节序号 + ACK + 5 ms 超时重传后 **30/30**，代价是 **14 次重传、219.7 ms**。可靠性买到了，账单是延迟——QUIC / HTTP3 就是在 UDP 上重建可靠有序，为的是绕开 TCP 把重传与排序绑在整条连接上的队头阻塞。\n\n顺带一个实测细节：名义 RTO 写 5 ms，实测每次重传等 **15.0 ms**——Windows 定时器粒度约 15.6 ms，写不出 5 ms 的超时。\n\n第二个误解是「DNS 是 UDP 协议」。DNS 的规则是「默认 UDP、装不下换 TCP」：经典上限 512 字节，EDNS0 抬到 1232，响应超限置 TC 位后客户端改用 TCP 重查，区域传送本来就走 TCP。判据落在「能不能塞进一个数据报」，不是「DNS 和 UDP 绑定」——把它记成后者的人，遇到大响应时找不到故障点。",
+      "code": "import socket\nimport threading\nimport time\n\nMSG = b\"m\" * 100\n\n\ndef run(use_ack, drop_every=3, n=30, rto=0.005):\n    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n    srv.bind((\"127.0.0.1\", 0))\n    srv.settimeout(0.2)\n    addr = srv.getsockname()\n    got, arrivals, done = [], [0], [False]\n\n    def rx():\n        while not done[0]:\n            try:\n                d, peer = srv.recvfrom(2048)\n            except socket.timeout:\n                continue\n            arrivals[0] += 1\n            if arrivals[0] % drop_every == 0:\n                continue                   # 丢弃，不回 ACK\n            got.append(int.from_bytes(d[:2], \"big\"))\n            if use_ack:\n                srv.sendto(b\"ACK\", peer)\n\n    th = threading.Thread(target=rx, daemon=True)\n    th.start()\n    cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n    cli.settimeout(rto)\n    t0 = time.perf_counter()\n    retries, waited = 0, 0.0\n    for seq in range(n):\n        while True:\n            t_send = time.perf_counter()\n            cli.sendto(seq.to_bytes(2, \"big\") + MSG, addr)\n            if not use_ack:\n                break\n            try:\n                cli.recv(16)\n                break\n            except socket.timeout:\n                retries += 1\n                waited += (time.perf_counter() - t_send) * 1000\n    elapsed = (time.perf_counter() - t0) * 1000\n    time.sleep(0.2)\n    done[0] = True\n    th.join(1.0)\n    cli.close()\n    srv.close()\n    return len(got), n, retries, waited, elapsed\n\n\nd1, n1, _, _, e1 = run(use_ack=False)\nprint(\"[udp only]           %d/%d delivered, %d lost, %.1f ms\" % (d1, n1, n1 - d1, e1))\nd2, n2, r2, w2, e2 = run(use_ack=True)\nprint(\"[udp + seq/ack/rto]  %d/%d delivered, retransmissions=%d, %.1f ms\"\n      % (d2, n2, r2, e2))\nprint(\"nominal RTO 5 ms, measured wait per retransmission = %.1f ms\"\n      % (w2 / r2))\n",
+      "codeLang": "python",
+      "tips": [
+        "可靠性是「谁来实现」的问题，不是协议的固有属性：UDP 上也能做出 30/30 的交付。",
+        "自己实现可靠的账单是延迟：14 次重传换来 10 条补偿，耗时从 0.8 ms 涨到 219.7 ms。",
+        "DNS 不是「UDP 协议」，而是「默认 UDP，装不下换 TCP」：512 字节 / EDNS0 1232 是分界。"
+      ],
+      "pitfalls": [
+        "因为「要可靠」就直接选 TCP：在 40 ms 预算的实时场景里，一次 RTO 重传就超预算 7.5 倍。",
+        "因为「UDP 快」就不做序号与确认：30 条控制指令丢 10 条，业务层毫无察觉。",
+        "把 RTO 当成可以随意配置的小数：写 5 ms，Windows 实测每次等 15.0 ms，定时器粒度不给。"
+      ]
+    },
+    {
+      "title": "三个二值问题：把场景判断压成一次查表",
+      "body": "把前三节的判据压成三个二值问题，场景题就不用背清单：\n\n1. **一对多吗？** 广播、多播、海量客户端上报——只有 UDP 能做，TCP 严格一对一。\n2. **服务端要不要为每个客户端保留连接状态？** 千万级短请求（DNS、NTP）走 UDP 才撑得住；长连接推送、天然有状态（数据库、HTTP 业务）就用 TCP。\n3. **整条消息必须到齐吗，预算够不够一个 RTO？** 不够就得在 UDP 上自己做可靠或接受丢帧。\n\n三个真会犯的错，症状都能对上数：\n\n- **内网 RPC 用 UDP 发 3000 字节**：IP 切 3 片，整条到达率从 99.00% 跌到 **97.03%**，丢一片等于整条没了；抓包只看到「偶发失败」，因为分片在抓包里是三条记录。\n- **控制指令走纯 UDP、不做序号确认**：30 条里 **10 条**永远不会被执行，表现为「设备偶尔没响应」，且丢包不产生任何错误码。\n- **实时语音 / 直播硬套 TCP**：丢一个段就要等一个 RTO（Windows 300 ms），40 ms 一帧的预算直接超 **7.5 倍**，播放器表现为「越播越延迟，最后卡死」。\n\n判据能一句话判，就不必背场景清单。",
+      "code": "import socket\n\nMTU = 1500\nUDP_MAX = 65507          # 实测上限：65507 字节发得出去，65508 直接报错\n\n\ndef frags(payload):\n    limit = MTU - 20 - 8\n    if payload <= limit:\n        return 1\n    return 1 + -(-(payload - limit) // (MTU - 20))\n\n\ndef pick(atomic, one_to_many, stateless_fan_in, deadline_ms, rtt_ms):\n    # 三个二值问题，顺序就是判据的优先级\n    if one_to_many:\n        return \"UDP\", \"one-to-many exists only over UDP\"\n    if stateless_fan_in:\n        return \"UDP\", \"no per-client state, millions of short requests\"\n    if not atomic:\n        return \"UDP\", \"a half message is usable, retransmit only adds delay\"\n    if deadline_ms < 1.5 * rtt_ms:\n        return \"UDP+own reliability\", \"TCP handshake alone eats the budget\"\n    return \"TCP\", \"whole object must arrive, budget covers a retransmit\"\n\n\nCASES = [\n    (\"DNS query, 512 B answer\", True, False, True, 100, 40),\n    (\"live video frame\", False, False, False, 80, 40),\n    (\"file upload, 8 MB\", True, False, False, 60000, 40),\n    (\"LAN multicast discovery\", False, True, False, 200, 1),\n    (\"order submit RPC\", True, False, False, 300, 40),\n]\nprint(\"%-26s %-20s %s\" % (\"scenario\", \"verdict\", \"why\"))\nfor name, atomic, many, stateless, dl, rtt in CASES:\n    v, why = pick(atomic, many, stateless, dl, rtt)\n    print(\"%-26s %-20s %s\" % (name, v, why))\n\nprint(\"\")\nprint(\"symptoms of the wrong pick (recomputed):\")\nfor L in (1200, 1472, 1473, 3000, 8000):\n    f = frags(L)\n    print(\"  UDP %5d B -> %d fragment(s): %.2f%% of datagrams arrive whole\"\n          % (L, f, 100 * 0.99 ** f))\nprint(\"  TCP frame budget 40 ms vs RTO 300 ms -> %.1fx over budget\"\n      % (300 / 40))\nprint(\"  UDP control channel, 30 cmds, 1/3 loss, no seq/ack -> %d cmds never applied\"\n      % (30 // 3))\nprint(\"  DNS answer cap: 512 B, or 1232 B with EDNS0; bigger sets TC=1 -> retry over TCP\")\n\n# 真实上限：65507 能发，65508 报 WSAEMSGSIZE\nu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\nu.bind((\"127.0.0.1\", 0))\nt = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\nfor n in (65507, 65508):\n    try:\n        t.sendto(b\"z\" * n, u.getsockname())\n        print(\"  UDP %d B accepted\" % n)\n    except OSError as e:\n        print(\"  UDP %d B refused: winerror=%s\" % (n, getattr(e, \"winerror\", None)))\n",
+      "codeLang": "python",
+      "tips": [
+        "先问「一对多吗」，再问「要不要为每个客户端保存状态」，最后才问可靠性与延迟预算。",
+        "判据落地成函数之后，同一份场景清单每次都给同一个答案，不依赖当时记得哪句话。",
+        "选错之后要能说出症状：分片丢包、静默丢失、队头阻塞延迟，这三种症状对应三种选错的路径。"
+      ],
+      "pitfalls": [
+        "把「实时」当成选 UDP 的充分条件：控制指令也实时，但丢一条就是状态错乱。",
+        "把「小报文」当成选 UDP 的充分条件：DNS 小响应走 UDP 是因为服务端无状态、扛并发，不是因为小。",
+        "用「文件大所以 TCP 慢」判断：大文件走 TCP 的丢包代价只按段算，走 UDP 反而整条作废。"
+      ]
+    }
+  ]
+}

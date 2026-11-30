@@ -1,0 +1,80 @@
+{
+  "kp_id": "D3.18.3.001",
+  "sections": [
+    {
+      "title": "命中率要看两次快照的窗口差值",
+      "body": "发布后接口变慢，第一件要确认的是「这次发布改了什么」，而其中变化最快、最容易量化的就是**缓存命中率**。Redis 的 `keyspace_hits` / `keyspace_misses` 都是累计计数器，直接相除得到的是开机以来的平均命中率。实测一份发布前后的快照：累计命中率 0.9854，看起来毫无问题；但两次快照做差后，窗口内只有 62000 次命中、48000 次未命中，**窗口命中率 0.5636**，未命中折算 800 QPS 全部压到数据库上。\n\n两个数差 42 个百分点，因为累计值被发布前几天的历史稀释了——发布才几分钟，它在总量里只占很小一格。同一份快照里 `evicted_keys=0`、`used_memory_human=1.21G`，说明不是内存不足导致的淘汰，那剩下的解释只有两个：key 变了，或者 key 还没被写进去。\n\n所以命令层的顺序是：先对 `INFO stats` 两次快照做差算窗口命中率，再用 `evicted_keys` 排掉淘汰，最后才轮到 `SLOWLOG GET`。命中率没恢复之前翻慢日志，看到的全是「本来就不该打到库上」的查询。",
+      "code": "#!/usr/bin/env bash\nset -eu\nSNAP=$(mktemp)\ntrap 'rm -f \"$SNAP\"' EXIT\n# 两次 redis-cli INFO stats / INFO memory 的快照（发布前后各一次）\ncat > \"$SNAP\" <<'EOF'\nbase keyspace_hits=9900000 keyspace_misses=100000 evicted_keys=0 used_memory_human=1.20G\nnow  keyspace_hits=9962000 keyspace_misses=148000 evicted_keys=0 used_memory_human=1.21G\nEOF\nawk '{\n    who = $1\n    for (i = 2; i <= NF; i++) { split($i, kv, \"=\"); v[who, kv[1]] = kv[2] }\n  }\n  END {\n    ch = v[\"now\",\"keyspace_hits\"] - v[\"base\",\"keyspace_hits\"]\n    cm = v[\"now\",\"keyspace_misses\"] - v[\"base\",\"keyspace_misses\"]\n    printf \"cumulative_hit_ratio=%.4f\\n\", v[\"now\",\"keyspace_hits\"] / (v[\"now\",\"keyspace_hits\"] + v[\"now\",\"keyspace_misses\"])\n    printf \"window_hits=%d window_misses=%d\\n\", ch, cm\n    printf \"window_hit_ratio=%.4f\\n\", ch / (ch + cm)\n    printf \"window_miss_qps=%.0f  (60s window)\\n\", cm / 60\n    printf \"evicted_keys=%s used_memory=%s\\n\", v[\"now\",\"evicted_keys\"], v[\"now\",\"used_memory_human\"]\n  }' \"$SNAP\"",
+      "codeLang": "bash",
+      "tips": [
+        "`keyspace_hits` / `keyspace_misses` 是累计值，必须两次快照做差，累计命中率对发布这种短事件几乎没有分辨力。",
+        "看 `window_miss_qps` 而不是命中率本身：800 QPS 的未命中直接等于数据库多出来的读流量。",
+        "`evicted_keys=0` 是排除项，它把「内存不够导致淘汰」这条分支直接砍掉，剩下的解释才收敛。"
+      ],
+      "pitfalls": [
+        "看到 `INFO stats` 里 0.9854 的命中率就宣布缓存正常——真实窗口命中率只有 0.5636，差 42 个百分点。",
+        "发布后直接 `SLOWLOG GET` 看前 10 条，把 800 QPS 的穿透查询当成「SQL 变慢了」去优化。"
+      ]
+    },
+    {
+      "title": "全量重启把 8 份冷启动叠在同一秒",
+      "body": "8 个实例、总 2000 QPS、单实例缓存容量 2500 大于 key 总数 2000，稳态应该是零穿透。全量冷启动时实测第 1 秒数据库要扛 1799 QPS，第 10 秒 511，第 60 秒才降到 11；只让 1 个实例冷启动、其余 7 个保持热，第 1 秒只有 219 QPS。60 秒累计多出来的库查询是 15880 对 1986，**8.0 倍**。\n\n这就是滚动发布为什么要分批：一次性全量重启把 8 份冷启动叠在同一秒，数据库看到的是 8 倍瞬时穿透；分批重启只有一份，而且上一批在下一批启动前已经把热点重新灌满，后面几批的冷启动被摊薄。\n\n看输出要盯 `db_qps` 的**时间曲线**而不是均值。全量冷启动的 60 秒均值只有 265，看着不离谱，但峰值 1799 是稳态的几十倍——连接池、`Threads_running`、慢查询告警全是在峰值那一两秒被打爆的，均值把它们平均掉了。",
+      "code": "import random\nfrom collections import OrderedDict\n\nKEYS = 2000\nCAP = 2500          # 容量大于 key 总数，稳态命中率应接近 1\n\nclass Lru:\n    def __init__(self):\n        self.d = OrderedDict()\n    def get(self, k):\n        if k in self.d:\n            self.d.move_to_end(k)\n            return True\n        return False\n    def put(self, k):\n        self.d[k] = 1\n        self.d.move_to_end(k)\n        if len(self.d) > CAP:\n            self.d.popitem(last=False)\n\ndef run(instances, cold_mask, seconds=60, qps=2000, seed=21):\n    rnd = random.Random(seed)\n    w = [8.0 if i < KEYS * 0.2 else 2.0 for i in range(KEYS)]\n    keys = list(range(KEYS))\n    caches = [Lru() for _ in range(instances)]\n    for i, c in enumerate(caches):\n        if not cold_mask[i]:              # 已预热的实例\n            for k in range(KEYS):\n                c.put(k)\n    rows = []\n    for t in range(seconds):\n        miss = 0\n        for _ in range(qps):\n            i = rnd.randrange(instances)\n            k = rnd.choices(keys, weights=w)[0]\n            c = caches[i]\n            if not c.get(k):\n                miss += 1\n                c.put(k)\n        rows.append(miss)\n    return rows\n\nall_cold = run(8, [True] * 8)\ncanary   = run(8, [True] + [False] * 7)\nprint(\"8 instances, cap=2500 > keys=2000, total 2000 qps, DB qps = misses/s\")\nprint(\" t(s)   all_cold_db_qps   canary_db_qps\")\nfor t in (0, 1, 3, 9, 29, 59):\n    print(\"%5d %17d %15d\" % (t + 1, all_cold[t], canary[t]))\nprint(\"extra_db_queries_60s: all_cold=%d canary=%d ratio=%.1fx\"\n      % (sum(all_cold), sum(canary), sum(all_cold) / sum(canary)))",
+      "codeLang": "python",
+      "tips": [
+        "冷启动穿透的峰值取决于「同时变冷的实例数」，不是取决于总 QPS，所以分批发布是最便宜的解法。",
+        "第 1 秒 1799 QPS、第 60 秒 11 QPS，说明穿透窗口大约持续一分钟，预热脚本跑满这一分钟就够。",
+        "容量大于 key 总数时稳态穿透为 0，这时任何非零穿透都只可能来自冷启动或 key 变化。"
+      ],
+      "pitfalls": [
+        "只报 60 秒均值 265 QPS，看不出问题；真正的杀伤在峰值 1799，连接池就是在那一秒耗尽的。",
+        "发布窗口选在流量低谷，以为能躲过去——低谷时缓存同样冷，穿透比例反而更高。"
+      ]
+    },
+    {
+      "title": "回滚会再触发一次冷启动",
+      "body": "回滚常被当成「一键恢复」，但如果新版本给缓存 key 加了版本前缀（`v2:question:123`），回滚后代码去读 `v1:`，而缓存里全是 v2 的 key——等于又做了一次冷启动。实测：t=30s 回滚，t=31s 库查询从 189 跳到 773，是基线 307 的 **2.5 倍**，t=45s 才回到 1.2 倍基线以内，到 t=90s 仍有 94。\n\n更糟的是旧 key 没人清，内存里同时躺着 v1 和 v2 两套；一旦容量上限不够，两套 key 互相淘汰，把刚预热好的热点又挤出去，形成来回抖动的命中率。所以发布方案里要写死两条：key 前缀变更必须伴随预热或双写；回滚脚本必须包含缓存处理，而不是只回滚镜像。\n\n判据很直接：回滚之后如果库 QPS 不降反升，先看 key 前缀和预热记录，别急着去看 SQL——SQL 一个字都没改。",
+      "code": "import random\nfrom collections import OrderedDict\n\nKEYS = 20000\nCAP = 20000          # 容量够大，稳态命中率接近 1\n\nclass Lru:\n    def __init__(self):\n        self.d = OrderedDict()\n    def get(self, k):\n        if k in self.d:\n            self.d.move_to_end(k)\n            return True\n        return False\n    def put(self, k):\n        self.d[k] = 1\n        self.d.move_to_end(k)\n        if len(self.d) > CAP:\n            self.d.popitem(last=False)\n\ndef run(seconds=90, qps=800, seed=33):\n    rnd = random.Random(seed)\n    w = [8.0 if i < KEYS * 0.2 else 2.0 for i in range(KEYS)]\n    keys = list(range(KEYS))\n    c = Lru()\n    prefix = \"v2\"\n    rows = []\n    for t in range(seconds):\n        if t == 30:                  # t=30s 回滚到 v1，key 前缀随之换回 v1\n            prefix = \"v1\"\n        miss = 0\n        for _ in range(qps):\n            k = (prefix, rnd.choices(keys, weights=w)[0])\n            if not c.get(k):\n                miss += 1\n                c.put(k)\n        rows.append(miss)\n    return rows\n\nrows = run()\nbase = sum(rows[10:30]) / 20\nprint(\"rollback v2 -> v1 at t=30s: cache key prefix changes, old entries stay\")\nprint(\" t(s)   db_qps(miss/s)\")\nfor t in (29, 30, 31, 33, 41, 51, 61, 89):\n    print(\"%5d %12d\" % (t + 1, rows[t]))\nprint(\"baseline_miss_qps(t=11..30) = %.0f\" % base)\nprint(\"peak_miss_qps_after_rollback = %d (t=32s)  = %.1fx baseline\" % (max(rows[30:]), max(rows[30:]) / base))\nprint(\"back_under_1.2x_baseline_at_t = %ds\"\n      % next((t + 1 for t in range(30, 90) if rows[t] < base * 1.2), -1))",
+      "codeLang": "python",
+      "tips": [
+        "key 前缀带版本号时，回滚等于换了一套 key 空间，缓存命中率会瞬间归零。",
+        "回滚脚本要和发布脚本对称：清理或预热缓存，不能只回滚镜像。",
+        "回滚后观察库 QPS 是否先冲高再回落，2.5 倍峰值、45 秒恢复是这类场景的典型形态。"
+      ],
+      "pitfalls": [
+        "以为回滚是「回到昨天」，实际回到的是一个空缓存的新环境，库 QPS 从 189 冲到 773。",
+        "两套前缀的 key 长期共存又不设 TTL，内存翻倍后开始互相淘汰，命中率反复抖动。"
+      ]
+    },
+    {
+      "title": "无上限缓存与 OOM 重启的连锁反应",
+      "body": "缓存不设上限，就是内存泄漏的另一种写法。实测 600 秒、每秒 200 次写入：无上限时 300 秒 6.9MB / 51783 条，600 秒 12.7MB / 90191 条，严格线性；加上限 20000 后，两个时间点都是 3.0MB / 20000 条，完全持平。\n\n线性增长本身不致命，致命的是它和容器内存上限的交点。按实测斜率折算约 76MB/小时，进程 RSS 还要更大，几小时后容器被 OOM kill；重启之后缓存又是冷的，于是内存问题和上一节的冷启动穿透串成一条链：OOM → 重启 → 全量冷启动 → 库被打爆 → 接口变慢，看起来像「数据库又出问题了」。\n\n看输出要把 MB 和 entries 两列对齐到同一时刻：只有 MB 涨而 entries 不涨，是对象变大或真的泄漏；两者同步涨，就是 key 基数没被限制，加个上限或换成带淘汰策略的容器即可。",
+      "code": "import tracemalloc, random\n\ndef run(cap, seconds=600, rps=200, seed=9):\n    rnd = random.Random(seed)\n    cache = {}\n    tracemalloc.start()\n    base = tracemalloc.get_traced_memory()[0]\n    marks = {}\n    for t in range(seconds):\n        for _ in range(rps):\n            k = rnd.randrange(200000)\n            if k not in cache:\n                cache[k] = \"answer_payload_%d\" % k\n        if cap is not None and len(cache) > cap:\n            for k in list(cache)[: len(cache) - cap]:\n                del cache[k]\n        if t + 1 in (300, 600):\n            marks[t + 1] = ((tracemalloc.get_traced_memory()[0] - base) / 1024 / 1024, len(cache))\n    tracemalloc.stop()\n    return marks\n\nfor cap in (None, 20000):\n    marks = run(cap)\n    print(\"cap=%-6s t=300s: %6.1f MB / %6d entries | t=600s: %6.1f MB / %6d entries\"\n          % (cap, marks[300][0], marks[300][1], marks[600][0], marks[600][1]))",
+      "codeLang": "python",
+      "tips": [
+        "用 `tracemalloc` 同时记录 MB 和 entries，两列一起看才能区分「泄漏」和「基数失控」。",
+        "把实测斜率折算成每小时增量，和容器内存上限相除，就能算出距离 OOM 还有多久。",
+        "带容量上限的缓存 300 秒和 600 秒完全持平（3.0MB / 20000 条），这是「稳定」的可验证形态。"
+      ],
+      "pitfalls": [
+        "用字典当缓存且只增不删，12.7MB/10 分钟的斜率几小时后把容器打挂。",
+        "OOM 重启后只看到「接口变慢」，没把它和上一轮的内存曲线连起来，于是又去查数据库。"
+      ]
+    },
+    {
+      "title": "判据顺序：命中率优先于线程数",
+      "body": "同一个故障现场，先看哪个指标决定了结论对不对。实测同一份快照：v1.0 稳态 `cache_hit=1.0000`、`db_qps=0`；v2.0 冷启动 `cache_hit=0.7448`、`db_qps=306`，此刻 `threads_running=41`。按「先看线程数」的判据得到「扩容」，按「先看命中率」的判据得到「冷启动或 key 前缀变了」。扩容只缓解排队，穿透照旧；后者才是根因。\n\n所以判据要有固定顺序，每条都带阈值：命中率 < 0.90 归缓存层；命中率正常而 `threads_running` 超过连接池的 80% 归容量层；两者都正常，才轮到慢日志和执行计划。顺序反了，你会拿着一个「看起来也说得通」的结论越查越远。\n\n真实工单里跳过第一步的代价可以量化：把 0.7448 的命中率当成「发布期正常波动」，去 `EXPLAIN` 和加索引折腾了 40 分钟，最后发现是发布脚本把 key 前缀从 v1 改成 v2；补上预热后 45 秒恢复。整个过程里 SQL 和执行计划一次都没变过。",
+      "code": "import random\nfrom collections import OrderedDict\n\nKEYS = 20000\nCAP = 40000\n\nclass Lru:\n    def __init__(self):\n        self.d = OrderedDict()\n    def get(self, k):\n        if k in self.d:\n            self.d.move_to_end(k)\n            return True\n        return False\n    def put(self, k):\n        self.d[k] = 1\n        self.d.move_to_end(k)\n        if len(self.d) > CAP:\n            self.d.popitem(last=False)\n\ndef window(cache, prefix, seconds=60, qps=1200, seed=41):\n    rnd = random.Random(seed)\n    w = [8.0 if i < KEYS * 0.2 else 2.0 for i in range(KEYS)]\n    keys = list(range(KEYS))\n    miss = 0\n    for _ in range(seconds):\n        for _ in range(qps):\n            k = (prefix, rnd.choices(keys, weights=w)[0])\n            if not cache.get(k):\n                miss += 1\n                cache.put(k)\n    return miss / seconds, 1 - miss / (qps * seconds)\n\ndef threads_first(hit_ratio, threads_running):\n    if threads_running > 32:\n        return \"threads_running=41 -> scale out\"\n    return \"threads_running=12 -> check slow log\"\n\ndef cache_first(hit_ratio, threads_running):\n    if hit_ratio < 0.90:\n        return \"cache_hit=%.4f -> cold start / key prefix changed\" % hit_ratio\n    return \"cache_hit=%.4f -> queueing, scale out\" % hit_ratio\n\nwarm = Lru()\nfor k in range(KEYS):            # v1.0 跑了一整天，缓存是热的\n    warm.put((\"v1\", k))\n\ndb1, hit1 = window(warm, \"v1\")\ndb2, hit2 = window(Lru(), \"v2\")\nprint(\"v1.0 steady     cache_hit=%.4f db_qps=%4.0f\" % (hit1, db1))\nprint(\"v2.0 cold start cache_hit=%.4f db_qps=%4.0f\" % (hit2, db2))\nprint(\"same snapshot, threads_running=41:\")\nprint(\"  check threads first -> \" + threads_first(hit2, 41))\nprint(\"  check cache  first -> \" + cache_first(hit2, 41))",
+      "codeLang": "python",
+      "tips": [
+        "把判据写成带阈值的分支（命中率 0.90、线程数 80% 连接池），值班时照抄，不要临场发明顺序。",
+        "同一份快照用两种顺序能得到两个都「说得通」的结论，只有带阈值的那条能收敛。",
+        "结论要能被证伪：命中率 0.7448 对 1.0000 是硬证据，`threads_running=41` 只是现象。"
+      ],
+      "pitfalls": [
+        "先看 `threads_running=41` 就扩容，排队缓解了但穿透照旧，半小时后同样的告警再来一次。",
+        "把发布期的命中率下跌当成正常波动，花 40 分钟改 SQL，而 SQL 从头到尾没变过。"
+      ]
+    }
+  ]
+}

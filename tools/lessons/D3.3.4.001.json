@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.3.4.001",
+  "sections": [
+    {
+      "title": "ClientHello 里少一个扩展，代价是一个 RTT 或一张错证书",
+      "body": "TLS 握手第一步不是「协商加密」，而是客户端把自己会什么摊在桌上。ClientHello 里四个扩展就定了后面三件事：用哪张证书、走 1.3 还是退回 1.2、密钥协商要不要多跑一趟。\n\n- `server_name`（0x0000）：SNI。同一台 IP 挂 20 个域名只能靠它选证，缺了退默认站点证书，报主机名不匹配（码 62）。\n- `signature_algorithms`（0x000d）：声明能验哪些签名算法，缺了服务端只能假设客户端接受 SHA-1 那一档，严一点的验签库直接 handshake_failure（alert 40）。\n- `supported_versions`（0x002b）：`0x0304` 才是 TLS 1.3，不带它服务端最高只敢用 1.2，握手从 1 个 RTT 变 2 个。\n- `key_share`（0x0033）：直接带 x25519 公钥，缺了服务端要发 HelloRetryRequest 让客户端重来，白花 1 个 RTT。\n\n这不是修辞：实跑这份 ClientHello 记录长 **139 字节**（握手体 130），四个扩展体长 24、8、3、36；去掉 SNI 变 **111**（差 28），去掉 key_share 变 **99**（差 40）。长度少写 1 字节，服务端丢掉整条记录，连 alert 都不回。",
+      "code": "import socket, struct\n\ndef ext(t, body):\n    return struct.pack(\"!HH\", t, len(body)) + body\n\ndef client_hello(with_sni=True, with_keyshare=True):\n    name = b\"academy.moyun.local\"\n    parts = []\n    if with_sni:\n        parts.append(ext(0x0000, struct.pack(\"!H\", len(name) + 3) + b\"\\x00\"\n                                   + struct.pack(\"!H\", len(name)) + name))\n    parts.append(ext(0x000d, struct.pack(\"!H\", 6) + struct.pack(\"!HHH\", 0x0804, 0x0403, 0x0503)))\n    parts.append(ext(0x002b, struct.pack(\"!BH\", 2, 0x0304)))\n    if with_keyshare:\n        parts.append(ext(0x0033, struct.pack(\"!HH\", 34, 0x001d) + bytes(range(32))))\n    exts = b\"\".join(parts)\n    body = (struct.pack(\"!H\", 0x0303) + bytes(range(32)) + b\"\\x00\"\n            + struct.pack(\"!H\", 2) + b\"\\x13\\x01\" + b\"\\x01\\x00\"\n            + struct.pack(\"!H\", len(exts)) + exts)\n    hs = b\"\\x01\" + struct.pack(\"!I\", len(body))[1:] + body      # 1 字节类型 + 3 字节长度\n    return b\"\\x16\\x03\\x01\" + struct.pack(\"!H\", len(hs)) + hs    # 记录头 5 字节\n\ndef parse(record):\n    hs = record[5:5 + struct.unpack(\"!H\", record[3:5])[0]]\n    i = 4 + 2 + 32                    # 握手头 4 + legacy_version 2 + random 32\n    i += 1 + hs[i]                    # session_id\n    i += 2 + struct.unpack(\"!H\", hs[i:i + 2])[0]    # cipher_suites\n    i += 1 + hs[i]                    # compression_methods\n    total = struct.unpack(\"!H\", hs[i:i + 2])[0]\n    i += 2\n    out, end = {}, i + total\n    while i < end:\n        t, ln = struct.unpack(\"!HH\", hs[i:i + 4])\n        i += 4\n        out[t] = hs[i:i + ln]\n        i += ln\n    return hs, out, total\n\ndef pick_cert(exts):\n    sni = exts.get(0x0000)\n    if sni is None:\n        return \"default vhost: CN=www.moyun.local\"      # 没有 SNI 只能给默认证书\n    n = struct.unpack(\"!H\", sni[3:5])[0]\n    return \"vhost: CN=\" + sni[5:5 + n].decode()\n\nsrv = socket.socket()\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen(4)\nport = srv.getsockname()[1]\n\nrecord = client_hello()\ncli = socket.create_connection((\"127.0.0.1\", port))\nconn, _ = srv.accept()\ncli.sendall(record)\nbuf = b\"\"\nwhile len(buf) < 5:\n    buf += conn.recv(5 - len(buf))\nneed = struct.unpack(\"!H\", buf[3:5])[0]\nwhile len(buf) < 5 + need:\n    buf += conn.recv(5 + need - len(buf))\n\nhs, exts, total = parse(buf)\nprint(\"record bytes\", len(record), \"handshake body\", len(hs) - 4, \"ext block\", total)\nfor t in sorted(exts):\n    print(\"  ext\", hex(t), \"len\", len(exts[t]))\nprint(\"sni ->\", pick_cert(exts))\nprint(\"keyshare group\", hex(struct.unpack(\"!H\", exts[0x0033][2:4])[0]))\nprint(\"supported_versions\", hex(struct.unpack(\"!H\", exts[0x002b][1:3])[0]))\ncli.close(); conn.close(); srv.close()\n\nbare = client_hello(with_sni=False)\n_, bare_exts, _ = parse(bare)\nprint(\"drop SNI:\", len(bare), \"bytes, exts\", sorted(hex(t) for t in bare_exts))\nprint(\"drop SNI ->\", pick_cert(bare_exts))\nprint(\"drop key_share:\", len(client_hello(with_keyshare=False)), \"bytes\")",
+      "codeLang": "python",
+      "tips": [
+        "extension 长度是最常见的自研握手 bug：扩展头 4 字节、握手头 1+3 字节、记录头 5 字节，三层长度各自独立，错一层整条记录被丢弃。",
+        "0x0304 只在 `supported_versions` 里表达，legacy_version 仍写 0x0303 做兼容，抓包里看到 0x0303 不代表是 TLS 1.2。",
+        "SNI 是明文：TLS 1.3 加密了证书和后续数据，SNI 仍在 ClientHello 里裸露，这正是 ECH 要解决的问题。"
+      ],
+      "pitfalls": [
+        "多域名站点把 `default_server` 指到错误站点：缺 SNI 或 SNI 拼错时返回默认证书，报码 62，看起来却像「证书配错了」。",
+        "为兼容老客户端只留 TLS 1.3 的 cipher suite 又不带 `supported_versions`：握手直接失败，日志里只有 handshake_failure。",
+        "自研 TLS 客户端把 cipher_suites 长度少算 2 字节：整条 ClientHello 就短 2 字节，服务端按长度解析越界后静默丢弃，客户端只看到超时。"
+      ]
+    },
+    {
+      "title": "记录层把正文切成 16384 字节，多切一刀多一个队头",
+      "body": "TLS 记录头只有 5 字节：类型 1 + 版本 2 + 长度 2；明文上限 16384 字节（2^14），AEAD 再在尾部贴 16 字节标签。这一刀定两件事：带宽税和「丢一个包卡多久」。\n\n实跑复算：100 000 字节正文切成 **7 条**记录，线上 **100 035** 字节，税 0.035%；300 字节的 JSON 响应只有 1 条 305 字节，税 1.667%——小响应上记录头占比是大文件的 47 倍。16384 仍是 1 条（16389），16385 就裂成 2 条（16395），多出的 6 字节全是第二条的头加标签。\n\n为什么不一条 64 KB？每条记录要留接收缓冲；记录必须整条收齐才能解密验签，半条等于零；长度字段是明文，抓包者数得出「几条记录」，CRIME/BREACH 就靠这个可数性；记录没有独立序号，一条 TCP 段丢了，后面全得等。\n\n这就是 HTTPS 的队头阻塞：7 条记录（100 KB）已发出，中间丢 1 个 1460 字节的段要重传 1 个 RTT，这 40 ms 里 7 条全停在接收缓冲。",
+      "code": "import struct\n\nMAX, HDR, TAG = 16384, 5, 16        # 明文上限 / 记录头 / AEAD 标签\n\ndef record(payload):\n    # 类型 23 = application_data，版本 0x0303，长度含标签\n    return struct.pack(\"!BHH\", 23, 0x0303, len(payload) + TAG) + payload\n\nprint(\"one full record on the wire:\", len(record(b\"x\" * MAX)), \"bytes\")\n\nfor n in (300, 16384, 16385, 100000):\n    parts = [bytes(min(MAX, n - i)) for i in range(0, n, MAX)]\n    wire = sum(len(record(p)) for p in parts)\n    print(\"plain %6d  records %d  wire %6d  overhead %.3f pct\"\n          % (n, len(parts), wire, (wire - n) / n * 100))\n\nrec = record(b\"x\" * MAX)\nctype, cver, clen = struct.unpack(\"!BHH\", rec[:HDR])\nprint(\"header type\", ctype, \"ver\", hex(cver), \"len\", clen, \"payload\", clen - TAG)\n\n# 队头：7 条记录在途中丢 1 个段，重传 1 个 RTT\nfor rtt_ms in (10, 40, 150):\n    print(\"lost segment at rtt\", rtt_ms, \"ms -> 7 records stall\", rtt_ms, \"ms\")",
+      "codeLang": "python",
+      "tips": [
+        "线上一条满记录是 16405 字节（5 + 16384 + 16），按 16 KB 整数去算分段会差 21 字节。",
+        "记录边界不是消息边界：一次 read 可能只拿到半条记录，也可能拿到三条，应用层必须自己维护长度前缀。",
+        "TLS 1.3 允许在记录尾部补 padding 把长度凑齐，用来对抗按长度猜内容的 BREACH。"
+      ],
+      "pitfalls": [
+        "把大响应在应用层自己攒成 64 KB 再写一次：TLS 库照样先切成 16384 的记录，合并是白费。",
+        "以为「加密只是 CPU 开销」：100 KB 响应被切成 7 条，接收端要 7 次完整解密，而首字节只依赖第 1 条。",
+        "把 TLS 当作「每条记录独立到达」：记录没有序号，丢了只能靠 TCP 重传，应用层收不到也查不出少了哪条。"
+      ]
+    },
+    {
+      "title": "证书校验是四道独立的门，过期只是其中一道",
+      "body": "证书校验不是「有没有证书」，而是四道独立的门，任何一道不过客户端立刻中断，错误码各不相同：\n\n1. **有效期**：本机默认信任库 41 张根证书里就有 3 张已过期，最早的 2016-10-24 到期。信任库不做新鲜度检查，过期只在这张证书被某条连接用到时才暴露，报 code 10。\n2. **主机名**：`*.moyun.local` 匹配 `api.moyun.local`，但**不匹配** `a.b.moyun.local`（通配符只吃一段），也不匹配裸域，报 code 62。\n3. **链到信任锚**：只发 leaf 忘了中间证书，客户端找不到签发者，报 code 20；自签报 code 18。\n4. **用途**：`extendedKeyUsage` 里没有 `serverAuth` 的证书当站点证书用，校验器直接拒。\n\n还有个常被忽略的数字：这批根证书有效期跨度最小 301 天、最大 12784 天（35 年）。续期只能按手上最短的那张排，用管根证书的习惯管 90 天的站点证书必然漏。",
+      "code": "import ssl\nfrom datetime import datetime, timezone\n\ndef when(s):\n    return datetime.strptime(s, \"%b %d %H:%M:%S %Y %Z\").replace(tzinfo=timezone.utc)\n\nctx = ssl.create_default_context()\ncerts = ctx.get_ca_certs()        # Windows 上读的就是\"受信任的根证书颁发机构\"\nnow = datetime.now(timezone.utc)\nprint(\"trusted roots\", len(certs))\n\nexpired = [c for c in certs if when(c[\"notAfter\"]) < now]\nprint(\"already expired\", len(expired))\nfor c in expired:\n    print(\"  notAfter\", c[\"notAfter\"], \"days\", (when(c[\"notAfter\"]) - now).days)\n\nrows = sorted(certs, key=lambda c: when(c[\"notAfter\"]))\nprint(\"earliest\", rows[0][\"notAfter\"])\nprint(\"latest  \", rows[-1][\"notAfter\"])\nspans = sorted((when(c[\"notAfter\"]) - when(c[\"notBefore\"])).days for c in certs)\nprint(\"validity span days: min\", spans[0], \"max\", spans[-1])\n\ndef match(pattern, host):\n    if pattern == host:\n        return True\n    if not pattern.startswith(\"*.\"):\n        return False\n    hp, pp = host.split(\".\"), pattern.split(\".\")\n    return len(hp) == len(pp) and hp[1:] == pp[1:]    # 通配符只吃一段\n\nfor pat, host in ((\"*.moyun.local\", \"api.moyun.local\"),\n                  (\"*.moyun.local\", \"a.b.moyun.local\"),\n                  (\"*.moyun.local\", \"moyun.local\")):\n    print(pat, host, \"MATCH\" if match(pat, host) else \"MISMATCH\")",
+      "codeLang": "python",
+      "tips": [
+        "先看错误码再看现象：10 过期、62 主机名、20 缺中间证书、18 自签，四个码对应四种完全不同的修法。",
+        "通配符只匹配一级，需要多级域名就写多条 SAN；用 IP 访问要求 SAN 里直接写这个 IP。",
+        "容器时钟漂移会让刚签发的证书被判「尚未生效」（code 9），先校时再怀疑证书。"
+      ],
+      "pitfalls": [
+        "只部署 leaf 不部署中间证书：本机 curl 能过（系统缓存过中间证书），手机端报 20 —— 「我们这儿访问正常」多半来自这里。",
+        "用 IP 直连做测试：证书 SAN 里没有这个 IP 就一定报 62，和证书好坏无关。",
+        "把测试自签根证书装进自己机器就以为线上没问题：用户侧没有这张根，报 18。"
+      ]
+    },
+    {
+      "title": "把首字节拆成 RTT 加法，再用窗口除法看吞吐",
+      "body": "首字节时延 = DNS + TCP 1 RTT + TLS 握手 + 请求/响应 1 RTT。RTT 40 ms 时换算出来：明文 HTTP 新连接 **80 ms**，TLS 1.3 **120 ms**，TLS 1.3 会话复用 0-RTT **80 ms**，TLS 1.2 **160 ms**；跨洋 RTT 150 ms 时是 300 / 450 / 300 / 600 ms。TLS 1.3 省的这 1 个 RTT 不是算得快，而是把 ServerHello 和证书合成一个 flight 一次发完。\n\n握手后的第一个 flight 还受窗口限制：初始拥塞窗口 10 MSS = 14600 字节，一条满记录线上 16405 字节，比值 **0.89**——第一条满记录都发不完整。窗口停在 65535 时吞吐上限 = 窗口 ÷ RTT：10 ms 是 **52.4 Mbps**，40 ms 是 **13.1 Mbps**，150 ms 是 **3.5 Mbps**；被初始 cwnd 限住时是 11.7 / 2.9 / 0.8 Mbps。千兆口 + 150 ms 只跑出 3.5 Mbps，原因不在带宽。",
+      "code": "RTT_MS = (10, 40, 150)\nHOPS = ((\"http\", 2), (\"tls1.3\", 3), (\"tls1.3-0rtt\", 2), (\"tls1.2\", 4))\n\nfor rtt_ms in RTT_MS:\n    rtt = rtt_ms / 1000\n    print(\"rtt %3d ms: \" % rtt_ms\n          + \"  \".join(\"%s=%dms\" % (n, round(h * rtt * 1000)) for n, h in HOPS))\n\nINIT_CWND = 10 * 1460              # RFC 6928 的初始拥塞窗口 = 10 个 MSS\nFULL_RECORD = 5 + 16384 + 16       # 满记录线上字节\nWINDOW = 65535                     # 没协商窗口缩放时的窗口上限\nprint(\"init cwnd\", INIT_CWND, \"vs full record\", FULL_RECORD,\n      \"ratio\", round(INIT_CWND / FULL_RECORD, 2))\n\nfor rtt_ms in RTT_MS:\n    rtt = rtt_ms / 1000\n    print(\"rtt %3d ms  window 65535 %.1f Mbps  init cwnd %.1f Mbps\"\n          % (rtt_ms, WINDOW / rtt / 1e6 * 8, INIT_CWND / rtt / 1e6 * 8))",
+      "codeLang": "python",
+      "tips": [
+        "TTFB 里的 DNS 别漏：递归查询 50~200 ms 和 1 个 RTT 同量级，预连接、预解析省的就是这一段。",
+        "0-RTT 只能给幂等请求，POST 有重放风险，服务端要么拒绝要么做去重。",
+        "T×R 是最快的诊断乘法：在途字节对不上任何一个窗口值，就别再怀疑带宽了。"
+      ],
+      "pitfalls": [
+        "拿回环上的 0.2 ms 当真实链路：回环上握手成本几乎看不见，结论会正好反过来。",
+        "以为上了 HTTP/2 就快：一条连接上所有流共享窗口，窗口给小了比 6 条 HTTP/1.1 连接还慢。",
+        "把 TLS 1.2 记成 1 个 RTT：它要等服务端 ServerHello + Certificate + ServerKeyExchange 一个 flight，再一个 RTT 才发 Finished。"
+      ]
+    },
+    {
+      "title": "TIME_WAIT 锁的是四元组，不是端口",
+      "body": "TIME_WAIT 限制的不是「端口」，是**四元组**。本机实测（Windows）：服务端主动关闭 20 条连接后，监听端口不带 SO_REUSEADDR 重新 bind **成功**；真正失败的是从同一个本地端口再连同一个目的端口——第一次 ok，第二次 **10048**（WSAEADDRINUSE），打开 SO_REUSEADDR 依旧 10048，3 秒后仍然 10048。\n\n- Linux 上监听端口重启会报 EADDRINUSE，加 SO_REUSEADDR 立刻恢复；Windows 上监听端口本来就能重绑，报 10048 的几乎都是「客户端固定源端口连同一个后端」。\n- 短连接的天花板能算：Windows 默认动态端口 49152~65535 共 16384 个，TIME_WAIT 若持续 120 秒就是 16384 / 120 = **136.5 连接/秒**，按 240 秒是 68.3。超过它 connect 开始随机失败，QPS 曲线却什么都看不出来。\n\nDNS 缓存把故障时间拉长是同一类：TTL 300 秒 + 客户端缓存，域名切到新 IP 后最多还有 300 秒的请求打到已下线机器，200 QPS 就是 60 000 个失败请求，比 TLS 那 40 ms 贵得多。",
+      "code": "import socket, time\n\nsrv = socket.socket()\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen(64)\nsport = srv.getsockname()[1]\n\ndef dial(local, reuse=0):\n    s = socket.socket()\n    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, reuse)\n    try:\n        s.bind((\"127.0.0.1\", local))\n        s.connect((\"127.0.0.1\", sport))\n    except OSError as e:\n        s.close()\n        return getattr(e, \"winerror\", None) or e.errno\n    conn, _ = srv.accept()\n    s.sendall(b\"x\")\n    conn.recv(16)\n    s.close()                                  # 主动关闭：这个四元组进 TIME_WAIT\n    conn.close()\n    return \"ok\"\n\nprint(\"1st dial        \", dial(21000))\nprint(\"same tuple again\", dial(21000))\nprint(\"reuse=1 same    \", dial(21000, 1))\ntime.sleep(3)\nprint(\"after 3 s       \", dial(21000))\nsrv.close()\n\n# 监听端口重绑：Windows 上不需要 SO_REUSEADDR\nsrv2 = socket.socket()\nsrv2.bind((\"127.0.0.1\", 0))\nsrv2.listen(8)\np2 = srv2.getsockname()[1]\nfor _ in range(20):\n    c = socket.create_connection((\"127.0.0.1\", p2))\n    conn, _ = srv2.accept()\n    conn.close()                               # 服务端主动关闭\n    c.recv(16)\n    c.close()\nsrv2.close()\nprobe = socket.socket()\ntry:\n    probe.bind((\"127.0.0.1\", p2))\n    print(\"rebind listener no-reuse: OK\")\nexcept OSError as e:\n    print(\"rebind listener no-reuse:\", getattr(e, \"winerror\", None) or e.errno)\nprobe.close()\n\nfor secs in (120, 240):\n    print(\"16384 ports /\", secs, \"s =\", round(16384 / secs, 1), \"conn/s\")",
+      "codeLang": "python",
+      "tips": [
+        "先看 socket 状态再改代码：netstat 里成片的 TIME_WAIT 是「谁先关」的问题，不是端口泄漏；本机长探测显示同一个四元组 400 秒后仍不可用。",
+        "要保 TIME_WAIT 就别用 SO_LINGER=0 强关：RST 能绕过 TIME_WAIT，但会让对端收到半截数据。",
+        "DNS 的 TTL 要在故障前改小，故障中改已经晚了：客户端缓存和中间递归都会继续用旧记录。"
+      ],
+      "pitfalls": [
+        "把「端口被占用」一律当成进程没退干净：Windows 上监听端口能重绑，10048 多半来自同四元组重连。",
+        "压测时把源端口绑死：同一个本地端口连同一个后端，第二次就 10048，量还没起来就失败了。",
+        "以为加 SO_REUSEADDR 能解决 10048：本机实测加不加都一样报 10048，它解决的是监听端口重启，不是四元组复用。"
+      ]
+    }
+  ]
+}

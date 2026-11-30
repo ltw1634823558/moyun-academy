@@ -1,0 +1,87 @@
+{
+  "kp_id": "D3.1.7.003",
+  "sections": [
+    {
+      "title": "1 kHz 传感器全靠轮询：每秒 100 万次空读买走 10% 的 CPU",
+      "body": "没有中断，CPU 想知道设备好没好只能自己去问：读状态寄存器。这个「问」不便宜，一次 MMIO 读要走总线到设备，量级 100 ns，而它读回来的绝大多数时候答案都是「还没好」。\n\n一个设备每秒产生 1000 个事件、要求最坏 1 µs 内响应。轮询只能每 1 µs 读一次，一秒 100 万次，10.0% 的 CPU 时间永远烧在空读上。改用中断，每次进出 2 µs，1000 次只占 0.20%——差 50 倍；事件率降到 100 Hz，差距拉到 500 倍。\n\n但轮询不是永远的输家。轮询的成本只由「你要多快的响应」决定，与事件率无关，是常数；中断的成本跟事件率成正比，事件一多就线性上涨。两者在 50 kHz 相等（10.00% 对 10.00%），到 100 kHz 中断要 20.00%，轮询还是 10.0%，反超了。高包率网卡驱动改用 NAPI 轮询、中断合并存在，都是因为这根滑杆——不是中断不好，是它按事件收费。\n\n中断还买到一件轮询买不到的东西：不丢事件。两次变化落在同一个轮询间隔里，状态寄存器只留最后一次。",
+      "code": "MMIO_NS = 100          # 一次状态寄存器读（MMIO，不走缓存）约 100 ns\nISR_NS = 2000          # 一次中断从响应到 iret 约 2 us\nLAT_US = 1.0           # 要求的最坏响应延迟\n\npolls_per_s = 1_000_000 / LAT_US          # 每 1 us 轮询一次\npoll_frac = polls_per_s * MMIO_NS / 1e9   # 每秒烧掉的 CPU 比例\nprint(f\"poll every {LAT_US} us -> {polls_per_s:.0f} reads/s, CPU {poll_frac:.1%}\")\n\nfor f in (100, 1_000, 10_000, 50_000, 100_000):\n    isr_frac = f * ISR_NS / 1e9\n    print(f\"rate {f:>7} Hz -> ISR {isr_frac:>6.2%} CPU, poll/ISR = {poll_frac / isr_frac:>6.2f}\")\n\ncross = poll_frac * 1e9 / ISR_NS          # 两种方式开销相等的事件率\nprint(f\"break-even event rate = {cross:.0f} Hz\")\nassert abs(cross - 50_000) < 1\n",
+      "codeLang": "python",
+      "tips": [
+        "两个量级记牢：一次 MMIO 读约 100 ns，一次中断进出约 2 µs。",
+        "中断开销 = 事件率 x 2 µs；30 万 pps 就是 60% CPU。",
+        "轮询成本只由响应延迟决定，与事件率无关——交叉点就是这么来的。",
+        "要求「一个事件都不能丢」时别用轮询：状态寄存器只保留当前值。"
+      ],
+      "pitfalls": [
+        "用轮询做 1 kHz 以上的实时响应，还觉得 CPU 占用低是因为活少。",
+        "以为中断一定比轮询省：100 kHz 时中断 20.00%，轮询还是 10.0%。",
+        "在 ISR 里做长活（打印、分配内存），把 2 µs 的账放大到几十 µs。"
+      ]
+    },
+    {
+      "title": "中断真正贵的是关中断窗口：115200 波特率下 1.39 ms 就溢出一个 FIFO",
+      "body": "中断让 CPU 不必等：设备拉高 IRQ 线，控制器按优先级排出向量号，CPU 在指令边界响应，用向量号查表直接跳到对应 ISR，不必逐个设备问过去。这个固定成本是 2 µs 量级：保存现场、流水线冲刷、派发、iret 恢复。\n\n真正贵的不是 2 µs，是你为了原子性关掉中断的那段窗口。115200 无校验串口一字节 10 位，86.81 µs 到一字节，合计 11520 B/s；8250 兼容 UART 的接收 FIFO 只有 16 字节，1.39 ms 就填满。屏蔽 1.5 ms，进来 17.3 字节，溢出 1.3 字节；2.0 ms 溢出 7.0 字节；5.0 ms 溢出 41.6 字节。\n\n溢出不是「晚点再读」，是永久丢失：新字节把 FIFO 里的旧字节顶掉。overrun 标志只告诉你「丢过」，丢的是哪几个、丢了多少，硬件不记。上层看到的就是一行乱码或一个 CRC 失败。\n\n设计取舍在这里：ISR 要短，重活推到下半部；推得越远，端到端延迟越大。优先级嵌套能救实时性，代价是每嵌套一层多存一份现场，栈也跟着长。",
+      "code": "BAUD = 115200\nBITS = 10              # 起始 1 + 数据 8 + 停止 1，无校验\nFIFO = 16              # 8250 兼容 UART 的接收 FIFO 深度\n\nbyte_us = BITS * 1e6 / BAUD\nprint(f\"{BAUD} baud -> {1e6 / byte_us:.0f} B/s, one byte = {byte_us:.2f} us\")\nprint(f\"FIFO {FIFO} B fills in {FIFO * byte_us / 1000:.2f} ms\")\n\nfor mask_ms in (0.5, 1.0, 1.5, 2.0, 5.0):\n    arrived = mask_ms * 1000 / byte_us\n    lost = max(0.0, arrived - FIFO)\n    print(f\"mask {mask_ms:>4.1f} ms -> {arrived:>5.1f} B arrive -> overrun {lost:>5.1f} B\")\n\nassert abs(byte_us - 86.8055) < 0.001\n",
+      "codeLang": "python",
+      "tips": [
+        "115200 波特率 = 11520 B/s = 86.81 µs 一字节；16 字节 FIFO 的容错窗口只有 1.39 ms。",
+        "关中断时长要按「FIFO 深度 / 到达速率」算，不能凭感觉拍。",
+        "向量表的意义是 O(1) 派发：省掉逐个设备轮询状态寄存器的过程。"
+      ],
+      "pitfalls": [
+        "在关中断的临界区里写日志或分配内存，几毫秒的窗口直接把 FIFO 打溢。",
+        "把 overrun 当成「稍后能补读」——被顶掉的字节没有任何地方还留着。",
+        "在 ISR 里等锁或睡眠：中断上下文不能睡，轻则死锁重则看门狗复位。"
+      ]
+    },
+    {
+      "title": "每 16 位一次 I/O 周期：PIO 搬 1 GiB 要 512 s，DMA 只留 26 万条描述符",
+      "body": "早期 CPU 搬数据只有一条路：PIO。CPU 执行 in/out，一次搬一个 16 位字。一个 I/O 端口周期连设备等待算下来约 1 µs，2 字节，也就是 2 MB/s——这个天花板跟主频无关，卡在总线周期上。\n\n1 GiB 走 PIO：536,870,912 次 I/O 周期，512.000 s，这 512 秒里 CPU 一步都不能走开。同样 1 GiB：UDMA-33 用 31.030 s，SATA III 1.862 s，PCIe 4.0 x4 的 NVMe 0.146 s。\n\nDMA 换掉的就是这 5.37 亿次周期。CPU 不再搬字节，只写描述符（源地址、目的地址、长度、控制位），把「开始」写进门铃寄存器，然后回去干别的；引擎以总线主控身份直接读写内存，搬完发一次中断收尾。按 4 KiB 切，1 GiB 是 262,144 条描述符，一条顶 2048 次 I/O 周期。\n\n代价也得说清：引擎占内存带宽，与 CPU 抢总线（周期窃取）；地址要过 IOMMU 翻译，映射表和 TLB 项本身也要内存。数据量小的时候，这些固定开销比搬数据还贵——下一节算这笔账。",
+      "code": "PIO_CYCLE_NS = 1000    # 一次 16 位 I/O 端口周期（含设备等待）约 1 us\nWIDTH_BYTES = 2        # 16 位数据线\nsize_mib = 1024        # 搬 1 GiB\n\npio_mbps = WIDTH_BYTES * 1e9 / PIO_CYCLE_NS / 1e6\nprint(f\"16-bit PIO at 1 us/cycle = {pio_mbps:.0f} MB/s\")\nfor name, mbps in ((\"16-bit PIO\", pio_mbps), (\"UDMA-33\", 33.0),\n                   (\"SATA III\", 550.0), (\"NVMe PCIe 4.0 x4\", 7000.0)):\n    print(f\"{name:<18} {mbps:>7.0f} MB/s -> 1 GiB in {size_mib / mbps:>8.3f} s\")\n\nwords = size_mib * 1024 * 1024 // WIDTH_BYTES\ndescr = size_mib * 1024 * 1024 // 4096\nprint(f\"1 GiB = {words} 16-bit I/O cycles = {descr} 4 KiB descriptors\")\nprint(f\"word cycles per descriptor = {words / descr:.0f}\")\nassert pio_mbps == 2.0 and words // descr == 2048\n",
+      "codeLang": "python",
+      "tips": [
+        "PIO 的瓶颈是总线周期不是主频：1 µs 一个 16 位周期 = 2 MB/s。",
+        "DMA 的接口只有三样：描述符表、门铃寄存器、完成中断。",
+        "1 GiB / 4 KiB = 262,144 条描述符，一条顶 2048 次 16 位 I/O 周期。"
+      ],
+      "pitfalls": [
+        "以为换更快的 CPU 就能让 PIO 变快——它卡在 I/O 端口周期上。",
+        "描述符长度单位搞错（字节、扇区、块），一次传输搬错几倍的数据。",
+        "DMA 缓冲用未对齐地址或跨页栈变量，传输落到别处或维护行数翻倍。"
+      ]
+    },
+    {
+      "title": "DMA 绕过 CPU 也绕过缓存：4 KiB 缓冲先付 1.92 µs 维护费",
+      "body": "引擎直接读写内存，不经过 CPU，也不经过 CPU 的缓存。这是它的优势（不吃 CPU 周期），也是它的账单：CPU 刚写过的数据可能还在 cache 里没落内存，DMA 读到的是旧值；DMA 新写进来的数据，cache 里的旧副本又会把 CPU 骗过去。所以每次传输前后要 clean/invalidate。\n\n按 64 字节一行、每行 30 ns 算，4 KiB 缓冲 64 行，维护 1.92 µs；这 4 KiB 从 7 GB/s 的盘搬过来只要 0.585 µs。维护是传输的 3.28 倍，占总时间 76.6%。绕过 CPU 省下的周期，被缓存维护吃回去大半。\n\n另一条路是把缓冲放进 uncached 区，维护成本变成 0，但 CPU 每次访问都要走总线：一次 uncached 读 100 ns，L1 命中只要 1.25 ns，差 80 倍。所以 uncached 只适合「CPU 几乎不碰」的缓冲，不适合当共享队列。\n\n取舍在传输粒度上反转：一次 DMA 交易的固定开销约 1 µs（写描述符、敲门铃、收尾）。2 MiB 拆成 512 B 一轮要 4096 次交易，固定成本 4096.0 µs，是 299.6 µs 数据时间的 13.67 倍；改成 64 KiB 一轮，32 次交易 32.0 µs，只占 0.11 倍。分散-聚集描述符就是在做这件事：把小交易聚成大交易，摊薄固定成本。",
+      "code": "LINE = 64              # 缓存行\nCLEAN_NS = 30          # 逐行 clean+invalidate 约 30 ns\nBUF = 4096             # 一次 DMA 的缓冲\nBW_MBps = 7000.0       # NVMe 顺序读\n\nlines = BUF // LINE\nmaint_ns = lines * CLEAN_NS\ndata_ns = BUF / (BW_MBps * 1e6) * 1e9\nprint(f\"{BUF} B buffer = {lines} cache lines, maintenance {maint_ns / 1000:.2f} us\")\nprint(f\"data transfer {data_ns / 1000:.3f} us -> maintenance/data = {maint_ns / data_ns:.2f}x\")\nprint(f\"maintenance share of total = {maint_ns / (maint_ns + data_ns):.1%}\")\n\nl1_ns = 4 / 3.2e9 * 1e9      # L1 命中 4 个周期 @3.2 GHz\nuncached_ns = 100.0          # 一次 uncached 读\nprint(f\"L1 hit {l1_ns:.2f} ns, uncached {uncached_ns:.0f} ns -> {uncached_ns / l1_ns:.0f}x slower\")\n\nTX_SETUP_US = 1.0            # 一次 DMA 交易：写描述符 + 门铃 + 收尾\nTOTAL = 2 * 1024 * 1024      # 一共 2 MiB\ndata_us = TOTAL / (BW_MBps * 1e6) * 1e6\nfor chunk in (512, 4096, 65536, 1048576):\n    tx = TOTAL // chunk\n    fixed_us = tx * TX_SETUP_US\n    print(f\"chunk {chunk:>7} B -> {tx:>4} tx, fixed {fixed_us:>8.1f} us, \"\n          f\"data {data_us:.1f} us, fixed/data {fixed_us / data_us:>6.2f}x\")\n",
+      "codeLang": "python",
+      "tips": [
+        "64 行 x 30 ns = 1.92 µs：4 KiB 缓冲的维护费是数据时间 0.585 µs 的 3.28 倍。",
+        "uncached 读 100 ns，L1 命中 1.25 ns，差 80 倍；共享队列别放 uncached 区。",
+        "512 B 一轮做 DMA，固定开销是数据时间的 13.67 倍；聚到 64 KiB 只剩 0.11 倍。"
+      ],
+      "pitfalls": [
+        "传输前忘 clean、传输后忘 invalidate，CPU 读到缓存里的旧数据——压测才复现的偶发错包。",
+        "小传输也硬上 DMA：512 B 一轮的固定开销连数据本身都收不回来。",
+        "把描述符环当无限队列用：环满时不检查就继续提交，数据被覆盖或丢掉。"
+      ]
+    },
+    {
+      "title": "30 万 pps 每包一次中断吃掉 60% CPU，合并 32 个包降到 16.88%",
+      "body": "中断按事件收费：每包一次中断，30 万 pps 就是每秒 30 万次乘 2 µs，0.60 s，60% 的 CPU 光花在进出中断上，一个字节的业务数据还没处理。换成「每 32 个包一次中断」：中断降到 9375 次/s，中断开销 1.88%，加上每包 0.5 µs 的数据路径 15%，合计 16.88%。\n\n省下来的 43 个百分点不是白拿的：合并窗口 50 µs，最坏延迟从 2.0 µs 变成 52.0 µs。吞吐型业务（备份、大文件）这笔账划算，延迟敏感的业务（撮合、实时音视频）就是灾难。所以合并参数永远可调，而默认值通常偏吞吐。\n\n最坏的情况是中断风暴：电平触发的中断在 ISR 里没清掉设备的中断源，CPU 一退出中断线还拉着，立刻再进来。到达间隔 1 µs、服务 3 µs，负载 300%，backlog 永远增长——CPU 满在中断里，用户态一行代码都跑不动，日志里是 soft lockup 或看门狗复位。修法是先清源再返回，或者干脆屏蔽这条线转轮询。",
+      "code": "PPS = 300_000\nISR_NS = 2000          # 每次中断开销 2 us\nPKT_NS = 500           # 每包数据路径 0.5 us\nCOALESCE = 32          # 每 32 个包一次中断\nWINDOW_US = 50         # 合并窗口\n\nirq_s = PPS * ISR_NS / 1e9\nprint(f\"{PPS} pps, one IRQ per packet -> irq {irq_s:.2f} s per second = {irq_s:.0%} CPU\")\n\nirq_co = PPS / COALESCE\nco_s = irq_co * ISR_NS / 1e9 + PPS * PKT_NS / 1e9\nprint(f\"coalesce {COALESCE} -> {irq_co:.0f} IRQ/s, total {co_s:.2%} CPU\")\nprint(f\"latency {ISR_NS / 1000:.1f} us -> {WINDOW_US + ISR_NS / 1000:.1f} us\")\n\nARRIVE_US, SERVE_US = 1.0, 3.0\nutil = SERVE_US / ARRIVE_US\nprint(f\"storm: arrive every {ARRIVE_US} us, serve {SERVE_US} us -> load {util:.0%}, backlog grows forever\")\nassert util > 1.0\n",
+      "codeLang": "python",
+      "tips": [
+        "中断开销 = pps x 2 µs：30 万 pps 就是 0.60 s/s。",
+        "合并 32 个包：60% 降到 16.88%，代价是最坏延迟 2.0 µs 变 52.0 µs。",
+        "电平触发中断必须在 ISR 里清源，否则 300% 负载的 livelock。",
+        "轮询、中断、合并是同一根滑杆：按事件率选档，没有永远最优的一档。"
+      ],
+      "pitfalls": [
+        "开了中断合并又抱怨小包延迟抖动——延迟正是合并窗口买来的。",
+        "电平触发中断没清源就返回，中断风暴把 CPU 钉死在 ISR 里。",
+        "用「每包一次中断」的设计跑 30 万 pps，60% 的 CPU 花在派发而不是处理。"
+      ]
+    }
+  ]
+}

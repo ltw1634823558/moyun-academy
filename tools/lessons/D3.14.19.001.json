@@ -1,0 +1,75 @@
+{
+  "kp_id": "D3.14.19.001",
+  "sections": [
+    {
+      "title": "容器共享内核，隔离的只是进程能看到的那份视图",
+      "body": "跑 `docker run` 进去 `uname -r`，和宿主机一模一样——这不是巧合，是容器的定义：**容器里没有第二个内核**。一个进程在内核里的身份是一组结构体：`task_struct`（调度实体）、`mm_struct`（页表）、`files_struct`（fd 表）、`nsproxy`（指向它所属的各个 namespace 实例），再加上挂着的 cgroup 控制组。「创建容器」就是让一批新进程的 `nsproxy` 指向新建的 namespace 实例、把它们塞进一个 cgroup 记账。系统调用表、调度器、页缓存、驱动，全都还是宿主那一份。\n\n所以隔离的是**可见性**：能看到几个进程、挂载点长什么样、自己的 PID 是几号。它隔离不了内核本身——内核 panic 一次所有容器一起死。\n\n本机（Windows 11 / python 3.12.10）实测：`psutil.pids()` 数出 283 个进程，`os.cpu_count()` 是 16，`platform.uname()` 报 `Windows 11 / 10.0.26300 / AMD64`。容器里的 `ps aux` 只看到自己那一个（PID 1），但 `uname`、`cpu_count` 这类读内核全局量的接口不会跟着变。",
+      "code": "import os, platform, psutil\n\nu = platform.uname()\nprint(\"system :\", u.system, u.release)      # Windows 11\nprint(\"version:\", u.version)                # 10.0.26300\nprint(\"machine:\", u.machine)                # AMD64\nprint(\"cpus   :\", os.cpu_count())           # 16\nprint(\"pids   :\", len(psutil.pids()))       # 283\nprint(\"pid    :\", os.getpid())              # 25152\n",
+      "codeLang": "python",
+      "tips": [
+        "容器 = namespace（视图） + cgroup（配额） + 一份普通的 rootfs，没有虚拟化层；`uname`、`/proc/version`、`syscall` 表都和宿主共用。",
+        "判断一个「容器」是不是真隔离，就看它有没有独立的 PID namespace：容器里 `ps` 只该看到自己。"
+      ],
+      "pitfalls": [
+        "以为容器有独立内核，于是在容器里升级内核参数或加载模块——改的是宿主机，直接影响到所有邻居。",
+        "把 `--privileged` 当万能开关：它同时打开了设备和能力，等于把隔离边界拆得只剩 cgroup 记账。"
+      ]
+    },
+    {
+      "title": "页表管内存、句柄表管资源，两道门各关各的",
+      "body": "fork 复制两样东西：页表（写时复制）和 fd 表；exec 换掉地址空间、但**保留** fd 表。这就是为什么「父子进程变量不共享」和「父子进程文件共享」能同时成立——它们是两道独立的门。\n\n实测（本机 python 3.12.10 / Windows 11）：父进程打开 500 个文件前 `num_handles()` 是 188，打开后 688（正好 +500），fd 从 3 排到 502；同一时刻 spawn 出来的子进程 `num_handles()` 只有 159、RSS 17.5 MB，父进程 RSS 18.6 MB。句柄表各算各的（子进程那 159 个是解释器自己开的），地址空间也各算各的。\n\n这解释了两件常被误解的事——容器里 `lsof` 看不到宿主的文件，不是权限问题，是 `files_struct` 根本不在同一张表里；「子进程继承父进程的监听 socket」也不是意外，是默认行为。要跨过这道门只有两条路：把 fd 显式传过去（POSIX 的 `SCM_RIGHTS`、Windows 的句柄继承），或者双方各自打开同一个内核对象（管道、共享内存、socket）。",
+      "code": "import os, shutil, subprocess, sys, tempfile, psutil\n\nme = psutil.Process()\nprint(\"parent handles before:\", me.num_handles())      # 188\n\nd = tempfile.mkdtemp(prefix=\"fd_\")\nfds = []\ntry:\n    fds = [os.open(os.path.join(d, \"f%d\" % i), os.O_CREAT | os.O_RDWR) for i in range(500)]\n    print(\"parent handles after :\", me.num_handles())   # 688 = 188 + 500\n    print(\"fd range             :\", fds[0], \"->\", fds[-1])   # 3 -> 502\n\n    child = (\n        \"import psutil\\n\"\n        \"p = psutil.Process()\\n\"\n        \"print('child handles :', p.num_handles())\\n\"          # 159\n        \"print('child rss MB  :', round(p.memory_info().rss / 1048576, 1))\\n\"  # 17.5\n    )\n    cp = subprocess.run([sys.executable, \"-c\", child], capture_output=True, text=True)\n    print(cp.stdout.strip())\n    print(\"parent rss MB        :\", round(me.memory_info().rss / 1048576, 1))  # 18.6\nfinally:\n    for f in fds:\n        os.close(f)\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "页表决定「谁能看到哪块内存」，句柄表决定「谁能操作哪个内核对象」；容器同时管这两样，但它们的语义完全不同。",
+        "在子进程里 `num_handles()` 和 `memory_info().rss` 一起量，就能一次看清两道门都是独立翻页的。"
+      ],
+      "pitfalls": [
+        "以为 `fork` 之后变量是共享的，于是用全局变量在父子进程间传状态——实测子进程读到的是自己那份拷贝，改父进程完全看不到。",
+        "以为「文件是我打开的，子进程看不到」，结果子进程一直持有监听 socket，父进程重启后端口仍被占用（`Address already in use`）。"
+      ]
+    },
+    {
+      "title": "fd 只是表里的下标，关掉就被下一个 open 拿走",
+      "body": "fd 是 `files_struct` 里的数组下标，Linux 上从 3 开始（0/1/2 是 stdin/out/err）。`open` 返回**当前最小的空闲下标**，于是关掉的号立刻被下一次 open 拿走。实测：连开 5 个文件拿到 `[3, 4, 5, 6, 7]`；关掉 5 号再 open 一个新文件，回来的还是 5，而 `os.fstat` 读到的 `st_ino` 已经是另一个值。\n\n把「fd 号」当身份的写法全部是定时炸弹：`{fd: 文件名}` 的缓存里，某个 fd 被关掉、号码被别处复用，之后查表就指向错误的文件，而且**不报错**。更糟的是这个问题在 Windows 上测不出来——Windows 的 `HANDLE` 是内核分配的句柄值，不复用同一个数，所以本地一切正常，一上 Linux 容器就现形。\n\n正确身份用 `(st_dev, st_ino)`：它指向 inode，不是下标。NTFS 上这两个字段也有值（文件索引），所以这段代码在 Windows 上一样能验证。",
+      "code": "import os, shutil, tempfile\n\nd = tempfile.mkdtemp(prefix=\"reuse_\")\nfds = []\ntry:\n    fds = [os.open(os.path.join(d, \"f%d\" % i), os.O_CREAT | os.O_RDWR) for i in range(5)]\n    print(\"opened fds :\", fds)                     # [3, 4, 5, 6, 7]\n\n    victim = fds[2]\n    st = os.fstat(victim)\n    print(\"fd %d -> dev %d ino %d\" % (victim, st.st_dev, st.st_ino))\n    # fd 5 -> dev 9582623970676549352 ino 11821949022607306\n    os.close(victim)\n\n    again = os.open(os.path.join(d, \"other\"), os.O_CREAT | os.O_RDWR)\n    fds.append(again)\n    print(\"reopened   :\", again, \"reused:\", again == victim)   # 5 reused: True\n\n    st2 = os.fstat(again)\n    print(\"same file  :\", (st.st_dev, st.st_ino) == (st2.st_dev, st2.st_ino))   # False\nfinally:\n    for f in fds:\n        try:\n            os.close(f)\n        except OSError:\n            pass\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "需要给 fd 做标识时用 `(st_dev, st_ino)` 或 `os.dup()` 保住的句柄，不要用整数 fd 号本身。",
+        "`os.close()` 之后立刻把变量置 `None`，比事后猜「这个号是不是还有效」便宜得多。"
+      ],
+      "pitfalls": [
+        "用 fd 号做字典键缓存已打开的文件：号被复用后查到的是另一个文件，写坏数据却不报错。",
+        "`close()` 之后又 `close()` 一次：第二次关掉的可能是刚被复用出去的 fd，能把别人的连接掐断（`EBADF` 反而是好事，最怕的是不报错）。"
+      ]
+    },
+    {
+      "title": "跨界只有一条路：双方都打开同一个内核对象",
+      "body": "内存不共享，跨进程传数据就必须落在一个**双方都打开的内核对象**上：匿名管道、命名共享内存、socket、Linux 的 `memfd` / `shm_open`。代价是每次跨界一次系统调用加一次内核拷贝。\n\n实测：`mmap(-1, 4096, tagname=\"moyun_lesson_shm\")` 父进程写进 `b\"HELLO\"`，spawn 出来的子进程用同名 tagname attach，读回来就是 `b'HELLO'`——这块页在内核里只有一份，两个进程的页表各自映射到它，中间没有拷贝。所以共享内存既是唯一的零拷贝通道，也是攻击面：谁拿到名字谁就能读。\n\ncgroup 的 cpuset 是同一类东西：本机 `cpu_count()` 16，父进程 `cpu_affinity([0])` 之后子进程继承 `[0]`。容器里 `nproc` 显示 1 就是这么来的——不是内核少了一个 CPU，是调度器只把这个任务放进了单个 CPU 的位图。所以 `os.cpu_count()` 在容器里经常是**错的**：它读内核的 CPU 数，cgroup 配额不在里面。",
+      "code": "import mmap, os, subprocess, sys, psutil\n\nTAG = \"moyun_lesson_shm\"\nms = mmap.mmap(-1, 4096, tagname=TAG)      # 内核里一块页，按名字索引\nms[0:5] = b\"HELLO\"                          # 只写自己的页表，不拷贝\nchild = (\n    \"import mmap\\n\"\n    \"m = mmap.mmap(-1, 4096, tagname='%s')\\n\"\n    \"print('child reads:', m[0:5])\\n\" % TAG\n)\ncp = subprocess.run([sys.executable, \"-c\", child], capture_output=True, text=True)\nprint(cp.stdout.strip())                     # child reads: b'HELLO'\nms.close()\n\nme = psutil.Process()\nprint(\"cpus            :\", os.cpu_count())                  # 16\nprint(\"affinity before :\", me.cpu_affinity())              # [0, 1, ..., 15]\ntry:\n    me.cpu_affinity([0])\n    print(\"affinity after  :\", me.cpu_affinity())           # [0]\n    child = \"import psutil; print('child affinity  :', psutil.Process().cpu_affinity())\"\n    cp = subprocess.run([sys.executable, \"-c\", child], capture_output=True, text=True)\n    print(cp.stdout.strip())                                 # child affinity  : [0]\nfinally:\n    me.cpu_affinity(list(range(os.cpu_count())))\n",
+      "codeLang": "python",
+      "tips": [
+        "共享内存是零拷贝的，但**同步**仍要自己做：`mmap` 不提供任何顺序保证，多写者必须配锁或原子变量。",
+        "判断容器配额看 cgroup 文件（`cpu.max`、`memory.max`），不要信 `os.cpu_count()` 和 `free`。"
+      ],
+      "pitfalls": [
+        "以为 `mmap` 之后就自动共享了：不指定 `tagname` 拿到的是匿名私有映射，父子进程各写各的，看起来「不生效」。",
+        "共享内存里的对象忘了显式 `close()`/`unlink()`，名字一直挂在系统里，下次启动 attach 到脏数据（Linux 上是 `/dev/shm` 残留）。"
+      ]
+    },
+    {
+      "title": "真实故障：继承来的句柄和不回收的进程对象",
+      "body": "隔离边界默认是关的。POSIX 的 fork 天生复制 fd 表，子进程默认持有父进程所有 fd，除非每个 fd 都设了 close-on-exec（Python 3.4+ 的 fd 默认 `inheritable=False`）。实测：默认状态下子进程拿 fd 号 `os.write` 得到 `[Errno 9] Bad file descriptor`；`os.set_inheritable(w, True)` 再 `close_fds=False` spawn，子进程用 `msvcrt.open_osfhandle` 拿到 fd 写出 `hi-from-child`，父进程 `os.read` 原样读到。这就是「nginx 热重启端口不释放」的最小模型：老进程的监听 socket 被新进程继承，以为关掉了其实还挂着。\n\n第二个坑更隐蔽：`Popen.wait()` 只回收退出码，**进程句柄要等对象被 GC 才关**。实测 50 次 spawn+wait 后本进程句柄 189 -> 289（+100，2 个/进程），`del procs; gc.collect()` 回到 191。POSIX 那边对应的是僵尸进程——子进程退了但父进程不 `waitpid`，`task_struct` 一直挂着，PID 号不释放，最后 `fork` 报 `EAGAIN`；容器里 PID 1 不收尸就是这个形态。",
+      "code": "import gc, os, msvcrt, subprocess, sys, psutil\n\nr, w = os.pipe()\nprint(\"inheritable by default:\", os.get_inheritable(w))    # False\nos.set_inheritable(w, True)\nprint(\"after set_inheritable :\", os.get_inheritable(w))    # True\n\nh = msvcrt.get_osfhandle(w)\nchild = (\n    \"import msvcrt, os, sys\\n\"\n    \"h = int(sys.argv[1])\\n\"\n    \"fd = msvcrt.open_osfhandle(h, os.O_WRONLY)\\n\"\n    \"os.write(fd, b'hi-from-child')\\n\"\n    \"os.close(fd)\\n\"\n    \"print('child wrote via handle', h)\\n\"\n)\ncp = subprocess.run([sys.executable, \"-c\", child, str(h)],\n                    capture_output=True, text=True, close_fds=False)\nprint(cp.stdout.strip(), \"rc =\", cp.returncode)              # child wrote via handle 348 rc = 0\nprint(\"parent read:\", os.read(r, 64))                        # b'hi-from-child'\nos.close(r)\nos.close(w)\n\nme = psutil.Process()\nh0 = me.num_handles()                                        # 189\nprocs = [subprocess.Popen([sys.executable, \"-c\", \"pass\"]) for _ in range(50)]\nfor p in procs:\n    p.wait()\nh1 = me.num_handles()                                        # 289\nprint(\"handles %d -> %d (delta %+d, %.1f per proc)\" % (h0, h1, h1 - h0, (h1 - h0) / 50))\ndel procs\ngc.collect()\nprint(\"after gc.collect:\", me.num_handles())                 # 191\n",
+      "codeLang": "python",
+      "tips": [
+        "子进程之前一律 `close_fds=True`（Python 默认），需要传递时只放行指定的那几个 fd，不要整表放开。",
+        "长驻服务里把 `Popen` 对象放进容器集中管理，或者用 `with Popen(...) as p:` —— 否则句柄要等 GC 才释放。"
+      ],
+      "pitfalls": [
+        "为了「方便」把 `close_fds` 设成 `False`：父进程的所有句柄（包括日志文件、数据库连接）全部漏进子进程，泄漏面直接翻倍。",
+        "容器里 PID 1 用 `sh -c` 启动且不转发信号、不 `wait`：子进程全变僵尸，PID 号池耗尽后 `fork` 直接失败。"
+      ]
+    }
+  ]
+}

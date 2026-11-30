@@ -1,0 +1,82 @@
+{
+  "kp_id": "D3.2.8.001",
+  "sections": [
+    {
+      "title": "页框归内核，页表项归进程：缺页时谁做决定",
+      "body": "物理页框是**全局资源**，虚拟地址是**进程私有的**——这条所有权分界线决定了缺页时谁做决定。进程手里只有虚拟页号，它在页表里对应的表项（PTE）才指向真正的页框。PTE 至少带三个状态位：`present`（此刻在不在内存）、`referenced`（最近被访问过）、`dirty`（被改过，置换前必须先回写）。\n\n缺页异常由 MMU 在地址翻译失败时抛出，内核的缺页处理程序负责分配页框、读入内容、更新 PTE；**换掉哪一页的决策权也在内核**，进程只能用 `madvise` / `mmap` 提建议。进程退出时页表被销毁，页框由内核收回再分配。\n\n文件描述符是另一套账。实测同一进程 `status=running`、4 个线程、句柄 188；连续 `os.open` 50 个文件后句柄 188→238、这期间缺页只涨 1 次，关掉又回到 188——fd 表和页框池互不影响。但 `mmap` 进来的文件页和匿名页**共用同一个帧池**，置换时两者直接竞争。\n\n本机页大小 4096 字节、物理 16109MB，折算 **4,124,030 个页框**；一段只碰内存、不读写任何文件的代码触碰 96MB（24576 页），缺页增加 24626 次，约 **1.002 次/页**。缺页的大头是「第一次碰这一页」的软故障，**硬缺页（major fault）**才是真去读盘——把缺页次数直接当性能指标会看错方向。",
+      "code": "import mmap, os, shutil, tempfile\nimport psutil\n\np = psutil.Process()\nprint(\"pid\", os.getpid())                          # 每次运行不同\nprint(\"status\", p.status())                        # running\nprint(\"threads\", p.num_threads())                  # 4\nprint(\"page_size\", mmap.PAGESIZE)                  # 4096\n\ntmp = tempfile.mkdtemp(prefix=\"pgfault_\")\ntry:\n    h0 = p.num_handles()\n    f0 = p.memory_info().num_page_faults\n    fds = [os.open(os.path.join(tmp, \"f%d.txt\" % i), os.O_CREAT | os.O_WRONLY)\n           for i in range(50)]\n    print(\"handles\", h0, \"->\", p.num_handles())     # 188 -> 238\n    print(\"faults_while_open\", p.memory_info().num_page_faults - f0)   # 1\n    for fd in fds:\n        os.close(fd)\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n\nvm = psutil.virtual_memory()\nprint(\"total_MB\", vm.total // 2**20)                     # 16109\nprint(\"page_frames\", vm.total // mmap.PAGESIZE)          # 4124030\n\nf0 = p.memory_info().num_page_faults\nblob = bytearray(96 * 2**20)                             # 96 MiB = 24576 页\nfor off in range(0, len(blob), mmap.PAGESIZE):\n    blob[off] = 1                                        # 每页只摸第一个字节\ndelta = p.memory_info().num_page_faults - f0\npages = len(blob) // mmap.PAGESIZE\nprint(\"pages_touched\", pages)                            # 24576\nprint(\"faults\", delta)                                   # 24626~24628\nprint(\"faults_per_page\", round(delta / pages, 3))        # 1.002",
+      "codeLang": "python",
+      "tips": [
+        "量缺页用 `psutil.Process().memory_info().num_page_faults` 前后取差，比盯着 RSS 准。",
+        "PTE 的 `dirty` 位决定置换时要不要先回写：只读的文件页被换掉不丢数据，脏页必须先写回。",
+        "页大小用 `mmap.PAGESIZE` 取，写死 4096 在 16K 页的 ARM 机器上会把页框数算错。"
+      ],
+      "pitfalls": [
+        "把缺页次数当性能指标：实测 24576 页触碰换来 24626 次缺页，但这些全是软故障，没有一次读盘。",
+        "以为进程能指定换掉哪一页：置换策略在内核，`madvise(MADV_DONTNEED)` 只是提示，内核可以不理。",
+        "以为进程死了内存就归自己管：页表随进程销毁，页框是内核的资源，回收和再分配都不经进程。"
+      ]
+    },
+    {
+      "title": "FIFO 便宜在哪里，Belady 异常贵在哪里",
+      "body": "FIFO 的淘汰依据是「进入内存的时间」，不看用过没有：缺页且没有空闲帧时，踢掉最早进来的那一页。它只需要一个队列，缺页时 O(1) 进出队，**不需要 MMU 提供任何状态位**——这是它在早期系统流行的唯一理由。\n\n引用串 1,2,3,4,1,2,5,1,2,3,4,5，3 帧 FIFO 的逐次结果：\n\n- 步 1~3：装入 1、2、3，帧 {1,2,3}，无淘汰\n- 步 4：页 4 缺页，淘汰 1 → {2,3,4}\n- 步 5：页 1 缺页，淘汰 2 → {1,3,4}\n- 步 6：页 2 缺页，淘汰 3 → {1,2,4}\n- 步 7：页 5 缺页，淘汰 4 → {1,2,5}\n- 步 8~9：页 1、2 命中\n- 步 10：页 3 缺页，淘汰 1 → {2,3,5}\n- 步 11：页 4 缺页，淘汰 2 → {3,4,5}\n- 步 12：页 5 命中\n\n合计 9 次缺页（9/12 = 75%）。同一串改成 4 帧，实测 **10 次（83.3%）**：第 6 步装入 5 时踢掉了 1，而 1、2 马上要连用，第 7~12 步 6 次访问里 5 次缺页，越滚越坏。淘汰顺序与访问模式无关时，**多给一帧反而更容易缺页**，这就是 Belady 异常。",
+      "code": "REF = [1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5]\n\ndef fifo(ref, n):\n    queue, faults = [], 0\n    for page in ref:\n        if page in queue:\n            continue\n        faults += 1\n        if len(queue) == n:\n            queue.pop(0)              # 淘汰最早进来的那一页\n        queue.append(page)\n    return faults\n\nfor n in (3, 4):\n    print(\"frames\", n, \"faults\", fifo(REF, n))\n# 实测输出：frames 3 faults 9 / frames 4 faults 10",
+      "codeLang": "python",
+      "tips": [
+        "验任何置换算法都是三步：固定引用串、固定帧数、逐次记录帧集合，缺页数自己数一遍。",
+        "FIFO 用在一次性顺序扫描（备份、日志批处理）上还算合理，这类负载本来就没有重用。"
+      ],
+      "pitfalls": [
+        "以为加内存一定降缺页：实测 4 帧比 3 帧多 1 次（10 对 9），多给帧反而更差。",
+        "把 FIFO 用在循环访问大数组的场景：每轮从零开始，命中率就是 0。",
+        "拿一篇博客的缺页率下结论：换个引用串，FIFO 的排名能从第一掉到第三。"
+      ]
+    },
+    {
+      "title": "LRU 的精度要用每次访问来买单",
+      "body": "LRU 的淘汰依据是「最后一次访问的时间」，它需要**每次访问都写一次记录**。软件实现是有序链表或 `OrderedDict`：命中时把该页移到表尾，缺页时从表头踢；单次 O(1)，但每次命中都要改一个全局共享的结构，多核上就是同一个缓存行的争用。硬件实现要给每个页框存时间戳、在每次地址翻译时更新，代价比一个 bit 高得多——这正是真实系统不用精确 LRU 的原因。\n\n实测（20 次访问的引用串 7,0,1,2,0,3,0,4,2,3,0,3,2,1,2,0,1,7,0,1）：\n\n- 2 帧：FIFO 15 次，LRU 17 次——**LRU 输了 2 次**\n- 3 帧：FIFO 15 次，LRU 12 次\n- 4 帧：FIFO 10 次，LRU 8 次\n\nLRU 是**栈算法**：帧数 2→3→4 时缺页 17→12→8，单调不增，所以它天生没有 Belady 异常。但「没有异常」不等于「每个串上都赢 FIFO」：2 帧时它多缺 2 次页。判断置换算法优劣必须固定引用串、固定帧数，否则结论随时会翻。",
+      "code": "from collections import OrderedDict\n\nREF = [7, 0, 1, 2, 0, 3, 0, 4, 2, 3, 0, 3, 2, 1, 2, 0, 1, 7, 0, 1]\n\ndef fifo(ref, n):\n    queue, faults = [], 0\n    for page in ref:\n        if page in queue:\n            continue\n        faults += 1\n        if len(queue) == n:\n            queue.pop(0)\n        queue.append(page)\n    return faults\n\ndef lru(ref, n):\n    recent, faults = OrderedDict(), 0\n    for page in ref:\n        if page in recent:\n            recent.move_to_end(page)   # 命中也要写，这就是 LRU 的成本\n        else:\n            faults += 1\n            if len(recent) == n:\n                recent.popitem(last=False)\n            recent[page] = 1\n    return faults\n\nfor n in (2, 3, 4):\n    print(\"frames\", n, \"fifo\", fifo(REF, n), \"lru\", lru(REF, n))\n# 实测：frames 2 fifo 15 lru 17 / frames 3 fifo 15 lru 12 / frames 4 fifo 10 lru 8",
+      "codeLang": "python",
+      "tips": [
+        "LRU 是栈算法，缺页数随帧数单调不增；用 `for n in (2,3,4)` 跑一遍就能验证这条性质。",
+        "把「命中」也当成写操作来算成本，才能理解为什么内核宁可用近似 LRU。"
+      ],
+      "pitfalls": [
+        "认为 LRU 永远优于 FIFO：实测 2 帧时 LRU 17 次，比 FIFO 的 15 次更差。",
+        "在多线程里用 `OrderedDict` 手写 LRU 缓存：`move_to_end` 不是原子的，得自己加锁。",
+        "把 LRU 列表长度当成缓存大小：容量按字节算和按条数算，缺页曲线完全不同。"
+      ]
+    },
+    {
+      "title": "CLOCK 用一位标志换掉整条链表",
+      "body": "Clock（二次机会）不再维护访问顺序，只给每个页框一个 `referenced` 位：命中时由 MMU 把它置 1；缺页时指针沿环扫描，遇到 1 就清 0 放过，遇到 0 就换掉。它省掉了链表和锁，把成本从「每次命中写链表」换成「缺页时扫描」，而扫描次数是可以实测的。\n\n同一引用串（7,0,1,2,0,3,0,4,2,3,0,3,2,1,2,0,1,7,0,1）：\n\n- 3 帧：Clock 14 次缺页，指针扫描 27 次，平均 1.93 次/缺页；同条件 LRU 12 次\n- 4 帧：Clock 9 次缺页，扫描 15 次，平均 1.67 次/缺页；同条件 LRU 8 次\n\n多出的这 2 次和 1 次缺页，换回来的是「命中只写一个 bit」而不是「移动一个链表节点」。真实内核走的就是这条路：Linux 用 active/inactive 两条 LRU 链表加 `PG_referenced` 做近似，扫描由 `kswapd` 在后台完成；`vm.swappiness` 调的不是置换算法，而是文件页和匿名页谁先被扫。",
+      "code": "REF = [7, 0, 1, 2, 0, 3, 0, 4, 2, 3, 0, 3, 2, 1, 2, 0, 1, 7, 0, 1]\n\ndef clock(ref, n):\n    frames, use, hand, faults, scans = [], {}, 0, 0, 0\n    for page in ref:\n        if page in frames:\n            use[page] = 1                  # 命中只写一个 bit\n            continue\n        faults += 1\n        if len(frames) < n:\n            frames.append(page)\n            use[page] = 1\n            continue\n        while True:\n            scans += 1\n            slot = frames[hand % n]\n            if use[slot] == 0:\n                frames[hand % n] = page\n                use[page] = 1\n                hand = (hand + 1) % n\n                break\n            use[slot] = 0                  # 二次机会：清位后放过\n            hand = (hand + 1) % n\n    return faults, scans\n\nfor n in (3, 4):\n    faults, scans = clock(REF, n)\n    print(\"frames\", n, \"faults\", faults, \"scans\", scans,\n          \"per_fault\", round(scans / faults, 2))\n# 实测：frames 3 faults 14 scans 27 per_fault 1.93 / frames 4 faults 9 scans 15 per_fault 1.67",
+      "codeLang": "python",
+      "tips": [
+        "Clock 的成本是扫描次数，不只看缺页数；两个指标一起量才有意义（实测 1.67~1.93 次/缺页）。",
+        "Linux 的 active/inactive 双链表是 Clock 的工业版，`/proc/vmstat` 里的 `pgscan_*` 就是扫描计数。"
+      ],
+      "pitfalls": [
+        "以为 `referenced` 位由软件维护：它是 MMU 在每次访问时置位的，软件只负责清零。",
+        "把 Clock 当精确 LRU 用：3 帧时 14 对 12 次缺页，20 次访问里已经差 10%。",
+        "以为二次机会一圈一定能换掉：整圈都是 1 时要扫满 n 个表项，最坏情况是 O(n)。"
+      ]
+    },
+    {
+      "title": "抖动不是算法选错，是帧比工作集少",
+      "body": "抖动的定义是**分给进程的帧数少于它的工作集**。此时缺页率不是缓慢上升而是跳变：CPU 大量时间花在等页上，并发越高吞吐越低。\n\n实测（`random.seed(0)`，300 次访问，只有 8 个不同页，LRU）：\n\n- 1 帧：261 次缺页（87.0%）\n- 6 帧：91 次（30.3%）\n- 7 帧：55 次（18.3%）\n- 8 帧：8 次（2.7%）\n- 9、10、12 帧：仍是 8 次（2.7%）\n\n拐点正好落在工作集大小 8 上：8 帧以下每多一帧都在救命，8 帧以上再给帧一次也不省。极端情形更清楚——循环访问 20 个页只给 8 帧，60 次访问 **60 次全缺页（100%）**；给到 20 帧就降到 20 次（33.3%）。\n\n真实故障长这样：QPS 掉了但 CPU 使用率不低，磁盘队列长时间打满，进程缺页速率持续上升。定位先看「硬缺页/秒」而不是 CPU——Windows 资源监视器的硬缺页曲线、Linux 的 `/proc/vmstat` 里 `pgmajfault` 增长，说明页在被反复读回。这时加线程只会让每个线程的工作集更小；该做的是降并发、抬工作集上限、把随机访问改顺序。",
+      "code": "import random\nfrom collections import OrderedDict\n\nrandom.seed(0)\nref = [random.randrange(8) for _ in range(300)]   # 300 次访问，只有 8 个不同页\n\ndef lru(ref, n):\n    recent, faults = OrderedDict(), 0\n    for page in ref:\n        if page in recent:\n            recent.move_to_end(page)\n        else:\n            faults += 1\n            if len(recent) == n:\n                recent.popitem(last=False)\n            recent[page] = 1\n    return faults\n\nfor n in range(1, 13):\n    f = lru(ref, n)\n    print(\"frames\", n, \"faults\", f, \"rate\", round(100.0 * f / len(ref), 1))\n# 实测：1->261(87.0) 6->91(30.3) 7->55(18.3) 8->8(2.7) 9..12->8(2.7)",
+      "codeLang": "python",
+      "tips": [
+        "先量工作集大小（一段时间内碰过的不重复页数），再决定给多少帧或多少内存。",
+        "抖动时看硬缺页速率而不是 CPU：CPU 高只是症状，页被反复读回才是原因。",
+        "拐点之后的帧是浪费：实测 8 帧以后，9、10、12 帧都还是 8 次缺页。"
+      ],
+      "pitfalls": [
+        "看到 CPU 高就加线程加并发：抖动时每个线程的工作集更小，缺页率只会更高。",
+        "把缺页次数高直接判成内存泄漏：泄漏是 RSS 单调涨且不回落，抖动是 RSS 稳定但缺页持续高。",
+        "给 JVM 设超过物理内存的 `-Xmx` 靠 swap 撑住，等于把抖动写进启动参数。"
+      ]
+    }
+  ]
+}

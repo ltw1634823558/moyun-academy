@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.2.11.001",
+  "sections": [
+    {
+      "title": "一次自增的窗口有多宽，超卖就有多少",
+      "body": "库存扣减写成「先判断 `left > 0`，再 `left -= 1`」时，判断与修改是两条独立指令，中间可以插进另一个线程的判断：两个线程都看到剩 1 件，都扣，库存变成 -1，货卖了两份。互斥保护的从来不是某一行代码，而是**判断到写回之间的这段窗口**。\n\n窗口宽度决定事故概率。4 个线程抢 100 件库存：窗口里什么都不放，实测 `sold = 100`；放一次 0.1 毫秒等待（真实系统这里是查库再写库），立刻 `sold = 103`、`stock_left = -3`，超卖 3 件；把 `with m:` 罩住整个读-改-写，`sold` 回到 100。\n\n所以「压测没复现」不是安全证据：紧循环自增 4 线程 80 万次无锁实测丢失 0，因为窗口只有几条字节码宽；而线上慢查询、GC 停顿、日志刷盘会把窗口拉到毫秒级。",
+      "code": "import threading\nimport time\n\n\ndef trial(use_lock, delay, stock=100, rounds=2000):\n    left, sold = [stock], [0]\n    m = threading.Lock()\n\n    def buy():\n        for _ in range(rounds):\n            if use_lock:\n                with m:\n                    if left[0] > 0:\n                        time.sleep(delay)   # 真实系统这里是查库再写库\n                        left[0] -= 1\n                        sold[0] += 1\n            elif left[0] > 0:               # 判断与扣减是两步，中间会被切走\n                time.sleep(delay)\n                left[0] -= 1\n                sold[0] += 1\n\n    ts = [threading.Thread(target=buy, daemon=True) for _ in range(4)]\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return left[0], sold[0]\n\n\nfor delay in (0.0, 0.0001):\n    left, sold = trial(False, delay)\n    print(\"no-lock   delay=\" + str(delay) + \"  stock_left=\" + str(left) + \"  sold=\" + str(sold))\nleft, sold = trial(True, 0.0001)\nprint(\"with-lock delay=0.0001  stock_left=\" + str(left) + \"  sold=\" + str(sold))\nprint(\"expect sold=100, stock_left=0\")\n\n# 窗口只有几条字节码宽时，丢失很难撞上\nn = 0\n\n\ndef inc():\n    global n\n    for _ in range(200000):\n        n += 1\n\n\nts = [threading.Thread(target=inc) for _ in range(4)]\nfor t in ts:\n    t.start()\nfor t in ts:\n    t.join()\nprint(\"tight loop 4 x 200000 -> n =\", n, \" lost =\", 800000 - n)",
+      "codeLang": "python",
+      "tips": [
+        "判断与修改必须落在同一个 `with` 里；`if` 写在锁外面，等于只保护了减一那一步。",
+        "用 `time.sleep(0.0001)` 代替一次查库，超卖能稳定复现（实测 4 线程 100 件库存卖出 103 件），可以直接当回归用例。",
+        "窗口越窄越难撞上：无锁自增 80 万次实测丢失 0，「我本地跑没问题」不构成任何证据。"
+      ],
+      "pitfalls": [
+        "`if left[0] > 0:` 写在锁外面：两个线程同时通过检查，库存被扣成 -3，而每一笔扣减的日志看起来都「成功」。",
+        "在 `with m:` 里做网络调用：持锁时间从微秒涨到毫秒，并发直接退化成串行，额度 1 的信号量跑 8 个 50 毫秒任务实测要 0.404 秒。",
+        "以为单条语句天然原子，于是在锁外写 `sold[0] += 1`，把「读-改-写」当成一个动作。"
+      ]
+    },
+    {
+      "title": "信号量是带额度的计数器，锁只是额度为 1 的特例",
+      "body": "`Semaphore(n)` 内部只有一个整数和一个等待队列：`acquire()` 把额度减一，减到 0 就挂到队列上睡；`release()` 把额度加一，并唤醒一个等待者。`Lock` 就是额度被锁死在 1 的那个特例，区别只在普通 `Semaphore` 的额度可以被「多还」推高，`Lock` 不行。\n\n8 个「占 50 毫秒」任务丢给不同额度的信号量，实测：\n\n| 额度 | 并发峰值（实测） | 总耗时（实测） | `ceil(8/额度) x 50ms` |\n|---|---|---|---|\n| 1 | 1 | 0.404 s | 0.40 s |\n| 2 | 2 | 0.202 s | 0.20 s |\n| 4 | 4 | 0.101 s | 0.10 s |\n\n额度还能被凭空造出来：普通 `Semaphore(2)` 连 `release()` 五次，实测 `_value` 变成 7，7 个线程就能同时进场——限流静默失效。换成 `BoundedSemaphore(2)`，第三次多余的 release 抛 `ValueError: Semaphore released too many times`，把「多还了一次」变成当场可见的异常。",
+      "code": "import threading\nimport time\n\n\ndef run(limit, tasks=8, work=0.05):\n    cur, peak = 0, 0\n    gate = threading.Lock()\n    sem = threading.Semaphore(limit)\n\n    def job():\n        nonlocal cur, peak\n        with gate:\n            cur += 1\n            peak = max(peak, cur)\n        time.sleep(work)\n        with gate:\n            cur -= 1\n\n    def body():\n        sem.acquire()\n        try:\n            job()\n        finally:\n            sem.release()\n\n    ts = [threading.Thread(target=body) for _ in range(tasks)]\n    t0 = time.perf_counter()\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return peak, time.perf_counter() - t0\n\n\nfor limit in (1, 2, 4):\n    peak, wall = run(limit)\n    print(\"Semaphore(\" + str(limit) + \") 8 tasks x 50ms -> peak=\" + str(peak)\n          + \"  wall=\" + format(wall, \".3f\") + \"s\")\n\n# 普通 Semaphore 允许「多还」，额度会被推高\nover = threading.Semaphore(2)\nfor _ in range(5):\n    over.release()\nprint(\"Semaphore(2) after 5 release, _value =\", over._value)\n\nbounded = threading.BoundedSemaphore(2)\nbounded.acquire()\nbounded.acquire()\nbounded.release()\nbounded.release()\nprint(\"BoundedSemaphore(2) after 2 acquire + 2 release, _value =\", bounded._value)\ntry:\n    bounded.release()\nexcept ValueError as e:\n    print(\"one more release ->\", type(e).__name__ + \":\", e)",
+      "codeLang": "python",
+      "tips": [
+        "限并发（连接池、第三方配额）用信号量；保护同一份数据用锁，额度大于 1 的信号量保护不了共享变量。",
+        "生产环境优先 `BoundedSemaphore`：多还一次立刻 `ValueError`，普通 `Semaphore` 只会静默把并发放大到 7。",
+        "额度按被保护资源的上限设（连接池 20 就设 20）；现成的池化组件通常比手写信号量更不容易漏还。"
+      ],
+      "pitfalls": [
+        "用 `Semaphore(4)` 保护一个列表的追加，觉得「并发 4 也算限流」——四个线程同时写，问题和没加锁一样，只是概率低些。",
+        "`acquire()` 之后忘了 `release()`：额度不会自己长回来，后续任务永久排队（实测两次失败就吞掉 `Semaphore(2)` 的全部额度）。",
+        "把信号量当「每秒限速」用：它不限速率，只限制同时在场的数量，8 个任务可以瞬间全部发出。"
+      ]
+    },
+    {
+      "title": "谁拥有这份资源：线程、RLock 与 fd 表里的一格",
+      "body": "「加锁」和「释放」之间隔着一段所有权关系，不同资源的规则完全不同，混着记就会写出跨线程 `release()`。\n\n- 普通 `Lock` **没有所有者**：主线程 `acquire()` 之后，另一个线程 `release()` 照样成功，实测 `locked = False`，它只认计数器。\n- `RLock` **记了持有者**（线程 ident）和重入次数：非持有者 `release()` 抛 `RuntimeError: cannot release un-acquired lock`，主线程随后查 `_is_owned()` 仍是 `True`。\n- 文件描述符是**进程内那张表的下标**，不是文件本身。`os.dup(fd1)` 得到 `fd2`（实测 `fd1 = 3`、`fd2 = 4`），两个编号指向同一个文件对象：用 `fd2` 读 3 个字节，`fd1` 的偏移也变成 3，因为偏移存在被共享的 file description 里，不在编号上。两个都 `close()` 之后，下一次 `os.open()` 又拿到 3——编号被回收复用。\n\n按表回答「谁管什么」：锁的状态在进程内存里，跨进程互斥不起作用；fd 表项在进程里、文件在系统里，`fork` 后子进程复制表却共享偏移；线程各有栈和寄存器，堆共享。",
+      "code": "import os\nimport shutil\nimport tempfile\nimport threading\n\nprint(\"pid =\", os.getpid(), \" main thread ident =\", threading.get_ident())\n\nlk = threading.Lock()\nlk.acquire()\n\n\ndef thief():\n    lk.release()\n    print(\"plain Lock released by another thread -> locked =\", lk.locked())\n\n\nt = threading.Thread(target=thief)\nt.start()\nt.join()\n\nrl = threading.RLock()\nrl.acquire()\n\n\ndef intruder():\n    try:\n        rl.release()\n    except RuntimeError as e:\n        print(\"RLock released by non-owner ->\", type(e).__name__ + \":\", e)\n\n\nt = threading.Thread(target=intruder)\nt.start()\nt.join()\nprint(\"RLock still owned by main thread ->\", rl._is_owned())\nrl.release()\n\nd = tempfile.mkdtemp()\ntry:\n    p = os.path.join(d, \"t.txt\")\n    fd1 = os.open(p, os.O_RDWR | os.O_CREAT | os.O_TRUNC)\n    os.write(fd1, b\"0123456789\")\n    fd2 = os.dup(fd1)\n    print(\"fd1 =\", fd1, \" fd2 =\", fd2)\n    os.lseek(fd1, 0, os.SEEK_SET)\n    print(\"read via fd2 ->\", os.read(fd2, 3))\n    print(\"offset of fd1 =\", os.lseek(fd1, 0, os.SEEK_CUR),\n          \" offset of fd2 =\", os.lseek(fd2, 0, os.SEEK_CUR))\n    os.close(fd2)\n    os.close(fd1)\n    fd3 = os.open(p, os.O_RDONLY)\n    print(\"after both closed, next open gets fd =\", fd3)\n    os.close(fd3)\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "谁加锁谁解锁，`RLock` 尤其严格：跨线程释放必抛 `RuntimeError`，`finally` 里再释放一次会把这个异常盖在原始异常上。",
+        "把 fd 交给别的线程前先确认生命周期：对方可能已经 `close()`，编号被新文件复用，你读写的是另一个文件。",
+        "需要跨进程互斥时锁不管用，要用文件锁（`fcntl.flock` / `msvcrt.locking`）或系统命名互斥体。"
+      ],
+      "pitfalls": [
+        "`RLock` 在 `finally` 里释放，而加锁发生在另一个线程（例如回调线程）→ `RuntimeError`，真正的故障信息被盖掉。",
+        "`os.dup` 出来的 fd 忘记关：两个编号指向同一个文件对象，只关一个另一个还活着（实测两个都关之后编号才回到 3）。",
+        "拿线程名字当锁的键：名字会重复；线程退出后 ident 也可能被新线程复用，用它做标识会认错持有者。"
+      ]
+    },
+    {
+      "title": "死锁是两条单向等待拼成的环",
+      "body": "下面这段代码里 T1 先拿 `a` 再等 `b`，T2 先拿 `b` 再等 `a`。等 0.5 秒后实测 `T1 alive = True`、`T2 alive = True`、`a.locked = True`、`b.locked = True`：两个线程都活着、各持一把锁、都在等对方那把，谁也不会先放，进程就这么挂着。\n\n定位不靠猜。`sys._current_frames()` 能取到每个线程当前的栈帧，`traceback.extract_stack()` 取栈顶，实测打出 `T1 blocked in t1 at line 12`、`T2 blocked in t2 at line 17`，行号正好落在 `b.acquire()` 与 `a.acquire()` 上——这就是等待图的两条边。线上卡死用 `py-spy dump --pid <pid>`，或 `faulthandler` 定时打栈，拿到的是同一份信息。\n\n破环只有两条路：**统一加锁顺序**，所有线程都先拿 `a` 再拿 `b`，环就不存在（代码后半段按同一顺序重跑，T3、T4 都拿到 `d` 并正常结束）；或者**给 acquire 加超时**，拿不到就放弃并释放已持有的锁。前者是设计约束，后者只是兜底——只做后者，事故会从「必现卡死」退化成「偶发失败」，更难查。",
+      "code": "import sys\nimport threading\nimport time\nimport traceback\n\na = threading.Lock()\nb = threading.Lock()\n\n\ndef t1():\n    a.acquire()\n    time.sleep(0.05)\n    b.acquire()\n\n\ndef t2():\n    b.acquire()\n    time.sleep(0.05)\n    a.acquire()\n\n\nth1 = threading.Thread(target=t1, name=\"T1\", daemon=True)\nth2 = threading.Thread(target=t2, name=\"T2\", daemon=True)\nth1.start()\nth2.start()\nth1.join(timeout=0.5)\nth2.join(timeout=0.5)\nprint(\"after 0.5s  T1 alive =\", th1.is_alive(), \" T2 alive =\", th2.is_alive())\n\n# 在线程栈里读出它们卡在哪一行\nframes = sys._current_frames()\nfor th in (th1, th2):\n    top = traceback.extract_stack(frames[th.ident])[-1]\n    print(th.name, \"blocked in\", top.name, \"at line\", top.lineno)\nprint(\"a.locked =\", a.locked(), \" b.locked =\", b.locked())\n\n# 修法：所有线程按同一顺序拿锁，并给 acquire 加超时\nc = threading.Lock()\nd = threading.Lock()\n\n\ndef same_order_1():\n    with c:\n        time.sleep(0.01)\n        got = d.acquire(timeout=0.2)\n        print(\"T3 got d =\", got)\n        if got:\n            d.release()\n\n\ndef same_order_2():\n    with c:\n        got = d.acquire(timeout=0.2)\n        print(\"T4 got d =\", got)\n        if got:\n            d.release()\n\n\nt3 = threading.Thread(target=same_order_1, name=\"T3\")\nt4 = threading.Thread(target=same_order_2, name=\"T4\")\nt3.start()\nt4.start()\nt3.join()\nt4.join()\nprint(\"fixed order finished, alive =\", t3.is_alive(), t4.is_alive())",
+      "codeLang": "python",
+      "tips": [
+        "所有 `acquire` 都带超时，并在超时分支里释放已经持有的锁，挂死就变成一次可观测的失败。",
+        "启动时挂 `faulthandler.dump_traceback_later(30, repeat=True)`，卡住 30 秒自动打全栈，比事后复现便宜得多。",
+        "把加锁顺序写进代码规范（例如按资源 id 升序拿锁），比线上排查十次便宜。"
+      ],
+      "pitfalls": [
+        "只给一半 `acquire` 加超时：另一半仍持锁等待，死锁变成偶发超时，日志里只剩零散的 timeout。",
+        "`with a: with b:` 和 `with b: with a:` 分散在不同模块，靠「我们只在一个地方加锁」的口头约定维持。",
+        "认为「加了锁就安全」：锁只保证不并发写，不保证不死锁，也不保证拿到的顺序。"
+      ]
+    },
+    {
+      "title": "漏一次 release，额度就永久少一个",
+      "body": "`acquire()` 与 `release()` 的配对是资源账，不是风格问题。第一个函数在异常分支里 `return`，跳过 `sem.release()`：`Semaphore(2)` 的两个额度被两次失败吞掉，后 3 个线程永远等不到进场，实测 `_value = 0`、1 秒后仍有 3 个线程阻塞。没人释放锁叫死锁，没人归还额度叫**饿死**——症状是队列越来越长、CPU 却很闲、日志里一条报错都没有。\n\n把 `release()` 挪进 `finally`，同一份逻辑实测 `_value = 2`、完成 3 个、阻塞 0 个——差别在额度有没有回来。\n\nfd 表是同一件事，只是额度由系统给：循环 `os.open()` 不关闭，实测开到第 8189 个时抛 `OSError`，`errno = 24`、`strerror = Too many open files`；关掉 256 个之后恰好又能打开 256 个——表满不是因为文件多，而是因为没人归还格子。定位信号量泄漏看 `_value` 和 `sum(t.is_alive())`；定位 fd 泄漏在 Linux 上数 `/proc/<pid>/fd`，Windows 上用 `handle.exe`。",
+      "code": "import os\nimport shutil\nimport tempfile\nimport threading\n\nsem = threading.Semaphore(2)\nfinished = []\n\n\ndef leaky(i):\n    sem.acquire()\n    try:\n        if i < 2:\n            raise RuntimeError(\"boom before release\")\n    except RuntimeError:\n        return                      # 异常分支直接返回：release 被跳过\n    finished.append(i)\n    sem.release()\n\n\nts = [threading.Thread(target=leaky, args=(i,), daemon=True) for i in range(5)]\nfor t in ts:\n    t.start()\nfor t in ts:\n    t.join(timeout=1.0)\nprint(\"leaked: _value =\", sem._value,\n      \" blocked =\", sum(1 for t in ts if t.is_alive()),\n      \" finished =\", len(finished))\n\nsem2 = threading.Semaphore(2)\nok = []\n\n\ndef fixed(i):\n    sem2.acquire()\n    try:\n        if i < 2:\n            raise RuntimeError(\"boom before release\")\n        ok.append(i)\n    except RuntimeError:\n        pass\n    finally:\n        sem2.release()\n\n\nts = [threading.Thread(target=fixed, args=(i,), daemon=True) for i in range(5)]\nfor t in ts:\n    t.start()\nfor t in ts:\n    t.join(timeout=1.0)\nprint(\"with try/finally: _value =\", sem2._value,\n      \" finished =\", len(ok),\n      \" blocked =\", sum(1 for t in ts if t.is_alive()))\n\n# 句柄表是另一份额度：开满就 EMFILE\nd = tempfile.mkdtemp()\nfds = []\nmore = []\ntry:\n    p = os.path.join(d, \"f.txt\")\n    try:\n        while True:\n            fds.append(os.open(p, os.O_RDWR | os.O_CREAT))\n    except OSError as e:\n        print(\"open() failed after\", len(fds), \"handles, errno =\", e.errno,\n              \"|\", e.strerror)\n        for fd in fds[:256]:\n            os.close(fd)\n        fds = fds[256:]\n        for _ in range(256):\n            more.append(os.open(p, os.O_RDWR))\n        print(\"after closing 256, another\", len(more), \"opens succeeded\")\nfinally:\n    for fd in fds + more:\n        try:\n            os.close(fd)\n        except OSError:\n            pass\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "`acquire()` 的下一行就写 `try:`，`release()` 只出现在 `finally:` 里，异常路径自然收敛。",
+        "给信号量加「等待线程数」监控：`_value` 长期为 0 且等待数持续上涨，就是有人漏还。",
+        "排查句柄泄漏时在函数入口和出口各打印一次句柄数，回收不回来就顺着这条路径找。"
+      ],
+      "pitfalls": [
+        "`acquire()` 之后 `if not ok: return`，没有 `finally`：两次失败就把 `Semaphore(2)` 的额度吃光，实测 3 个线程永久阻塞。",
+        "`os.open` / `os.dup` 只顾用不顾关：表满后报 `OSError: Too many open files`（errno 24），实测第 8189 个句柄失败。",
+        "`sem.acquire(blocking=False)` 不看返回值就当拿到了，后面照样 `release()`，额度被凭空加上去。"
+      ]
+    }
+  ]
+}

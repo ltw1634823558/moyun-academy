@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.3.13.001",
+  "sections": [
+    {
+      "title": "报文里那几个字节决定缓存还是回源",
+      "body": "边缘节点收到一包请求时，只读请求行和头部，body 连碰都不碰——所以 CDN 的全部判据都压缩在那几十个字节里。\n\n**Host 是必填字段，不是可选项。** 一个回源 IP 上可能挂着上千个站点，TLS 的 SNI 只能解决握手阶段挑哪张证书，握手完成之后应用层还得靠 `Host` 再确认一次\"你要的是哪个站点\"。少了它，边缘不知道该用哪份源站配置、哪份证书、哪份缓存。\n\n**Cache-Control 的两个值完全不是一回事。** `no-store` 是\"不准写盘\"，`no-cache` 是\"可以存，但每次用之前必须回源验证\"。写错一个词，一个带用户隐私的响应就会被边缘缓存 30 天，或者一个永远不变的静态资源每次都要多花一个 RTT。\n\n**`X-Cache` 是排查的第一手证据。**\"用户拿到旧版本\"的第一步永远是看这包头写 HIT 还是 MISS，而不是猜。",
+      "code": "import socket, threading\n\nCACHE = {}\n\ndef edge(srv_sock, hops):\n    srv_sock.settimeout(5)\n    for _ in range(hops):\n        conn, _addr = srv_sock.accept()\n        raw = b\"\"\n        while b\"\\r\\n\\r\\n\" not in raw:\n            part = conn.recv(4096)\n            if not part:\n                break\n            raw += part\n        head = raw.split(b\"\\r\\n\\r\\n\", 1)[0].decode(\"latin-1\")\n        lines = head.split(\"\\r\\n\")\n        method, path, _ver = lines[0].split(\" \")\n        hdr = {}\n        for line in lines[1:]:\n            k, _, v = line.partition(\":\")\n            hdr[k.strip().lower()] = v.strip()\n        print(\"  edge<- %3d bytes  %s %s\" % (len(raw), method, path))\n        print(\"  edge   host=%-18r cc=%-9r enc=%r\"\n              % (hdr.get(\"host\"), hdr.get(\"cache-control\"), hdr.get(\"accept-encoding\")))\n        if \"host\" not in hdr:\n            conn.sendall(b\"HTTP/1.1 400 Bad Request\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n\")\n            conn.close()\n            continue\n        if hdr.get(\"cache-control\") == \"no-store\" or path not in CACHE:\n            CACHE[path] = b\"/static/app.v7.js  (180000 bytes)\"\n            state = b\"MISS\"\n        else:\n            state = b\"HIT\"\n        body = CACHE[path]\n        conn.sendall(b\"HTTP/1.1 200 OK\\r\\nX-Cache: \" + state\n                     + b\"\\r\\nContent-Length: \" + str(len(body)).encode()\n                     + b\"\\r\\n\\r\\n\" + body)\n        conn.close()\n\nREQS = [\n    [\"GET /static/app.v7.js HTTP/1.1\", \"Host: cdn.moyun.test\", \"Accept-Encoding: br, gzip\"],\n    [\"GET /static/app.v7.js HTTP/1.1\", \"Host: cdn.moyun.test\", \"Accept-Encoding: br, gzip\"],\n    [\"GET /static/app.v7.js HTTP/1.1\", \"Accept-Encoding: br, gzip\"],\n    [\"GET /static/app.v7.js HTTP/1.1\", \"Host: cdn.moyun.test\", \"Cache-Control: no-store\"],\n]\n\nsrv = socket.socket()\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind((\"127.0.0.1\", 0))\nPORT = srv.getsockname()[1]\nsrv.listen(8)\nt = threading.Thread(target=edge, args=(srv, len(REQS)))\nt.start()\n\nfor lines in REQS:\n    s = socket.create_connection((\"127.0.0.1\", PORT), timeout=5)\n    req = (\"\\r\\n\".join(lines) + \"\\r\\n\\r\\n\").encode(\"latin-1\")\n    s.sendall(req)\n    data = b\"\"\n    while True:\n        part = s.recv(4096)\n        if not part:\n            break\n        data += part\n    s.close()\n    status = data.split(b\"\\r\\n\")[0]\n    xcache = [x for x in data.split(b\"\\r\\n\") if x.startswith(b\"X-Cache\")]\n    print(\"client-> %3d bytes  %-28r  %r\" % (len(req), status, xcache[0] if xcache else b\"\"))\n\nt.join()\nsrv.close()\nprint(\"cache entries kept:\", len(CACHE))\n",
+      "codeLang": "python",
+      "tips": [
+        "线上判断\"用户拿到旧版本\"的第一步：看响应头 `X-Cache` 是 HIT 还是 MISS，再看 `Age` 有多大。",
+        "`Vary` 决定\"同一个 URL 因哪些请求头不同而算不同对象\"，写多了命中率崩，写少了会串内容。",
+        "`Cache-Control` 对边缘生效的是 `s-maxage`，对浏览器生效的是 `max-age`——两者可以不一样。"
+      ],
+      "pitfalls": [
+        "带 `Host` 的请求 83 字节，去掉这一行只剩 61 字节，服务端直接 400；反过来，把 `Host` 写成源站域名而不是加速域名，边缘会当成另一个站点、命中率归零。",
+        "把 `no-cache` 当成\"不缓存\"写进配置：它依然会被写入缓存，只是每次用前都回源验证，带宽没省，延迟还多一个 RTT。",
+        "只在浏览器侧验证过就上线：浏览器有本地缓存，边缘没命中你也看不出来，必须看 `X-Cache`。"
+      ]
+    },
+    {
+      "title": "冷启动是 RTT 的整数倍，慢启动是 RTT 的平方级",
+      "body": "冷启动的首字节要花掉几倍 RTT，这是 CDN 存在的全部理由。一个空缓存请求的时间线是：DNS 解析、TCP 三次握手（1 个 RTT）、TLS 握手（TLS 1.2 要 2 个 RTT，TLS 1.3 只要 1 个）、最后才是请求/响应（1 个 RTT）。\n\n**把 RTT 减半，等于把所有按 RTT 计价的开销一起减半。** 实测模型：同城边缘 10ms 时 TLS 1.3 冷启动 30ms、TLS 1.2 是 40ms；跨省 60ms 时是 180ms 和 240ms；跨洋 250ms 时是 750ms 和 1000ms。协议版本带来的 10/60/250ms 差距随距离线性放大。\n\n**握手之后还有慢启动。** 初始拥塞窗口只有 10 个 MSS（14600 字节），之后每个 RTT 翻倍；链路能装下的数据量 BDP = RTT × 带宽。100ms × 200Mbps = 2.5MB，从 14600 字节涨到 2.5MB 要 8 个 RTT（800ms）带宽才跑满；同样 200Mbps、RTT 只有 10ms 时只要 5 个 RTT（50ms）。\n\n**所以 CDN 不是让源站变快，是让 RTT 变小。** 250ms 跨洋配 200Mbps 要 9 个 RTT（2250ms）才灌满管道，用户早就走了——只买带宽不搬节点，钱花在最没用的地方。",
+      "code": "MSS = 1460\nICWND = 10 * MSS          # RFC 6928: 初始拥塞窗口 10*MSS = 14600 字节\n\ndef bdp_bytes(rtt_ms, bw_mbps):\n    return rtt_ms / 1000.0 * bw_mbps * 1e6 / 8.0\n\ndef rounds_to_fill(rtt_ms, bw_mbps):\n    target = bdp_bytes(rtt_ms, bw_mbps)\n    cwnd, n = ICWND, 0\n    while cwnd < target:\n        cwnd *= 2\n        n += 1\n    return target, n, cwnd\n\nprint(\"RTT    BW     BDP(B)     rounds  fill(ms)  TTFB-cold(ms)\")\nfor rtt in (10, 30, 60, 100, 250):\n    for bw in (50, 200):\n        bdp, n, cwnd = rounds_to_fill(rtt, bw)\n        print(\"%4d %5d %10.0f %7d %8.0f %11d\" % (rtt, bw, bdp, n, n * rtt, 3 * rtt))\n\nprint()\nprint(\"only the handshake, cold cache, one object:\")\nfor name, rtt in ((\"same-city edge 10ms\", 10), (\"cross-province 60ms\", 60), (\"cross-border 250ms\", 250)):\n    tls13 = 1 * rtt + 1 * rtt + 1 * rtt          # TCP + TLS1.3 + 请求/响应\n    tls12 = 1 * rtt + 2 * rtt + 1 * rtt          # TLS1.2 多一个往返\n    print(\"  %-22s tls1.3=%4dms  tls1.2=%4dms  diff=%3dms\"\n          % (name, tls13, tls12, tls12 - tls13))\n",
+      "codeLang": "python",
+      "tips": [
+        "算 TTFB 时把 DNS、TCP、TLS、请求响应四段分开列，才知道该砍哪一段——砍错一段，指标不动。",
+        "\"回源慢\"和\"用户慢\"是两件事：源站处理 200ms 加边缘 RTT 20ms，用户体感 220ms；反过来 20ms 处理加 250ms RTT，体感 270ms，**放大器在 RTT 上**。",
+        "HTTP/2 或 HTTP/3 的收益里有一半来自\"少握手、少连接\"，不只是多路复用。"
+      ],
+      "pitfalls": [
+        "只盯源站 QPS 和 CPU，忽略 BDP：200Mbps 链路上单条连接在 100ms RTT 下前 800ms 都在爬窗口，压测出的\"慢\"根本不是应用代码慢。",
+        "以为 TLS 1.3 的 0-RTT 可以随便开：它只对\"恢复会话\"生效，重放风险得业务自己扛，不可重放的接口（下单、支付）必须禁用。",
+        "把 CDN 当带宽扩容买：带宽够但 RTT 高时，多买带宽对首屏几乎没帮助，瓶颈是往返次数不是吞吐。"
+      ]
+    },
+    {
+      "title": "缓存键加一个字段，命中率从 99.6% 掉到 37.8%",
+      "body": "缓存键就是\"两个请求算不算同一个对象\"的那组字段。默认是 `(Host, path, query)`，你要往里面加任何东西，等于把缓存切成更多份——命中率不是线性下降，是断崖式下降。\n\n**实测：只按 path 做键，10000 次请求打在 40 条路径上，键只有 40 个，命中率 99.60%。加上 `Vary: User-Agent` 之后，240 种 UA 版本把键撑到 6216 个，命中率掉到 37.84%。** 同一份流量、同一个对象，只是键里多了一个字段。大站不敢随便 Vary，原因就在这里。想按设备给不同内容，正确做法是独立的 URL（`/m/` 前缀）或客户端渲染，不是往缓存键里塞 UA。\n\n**回源验证也有一条账要算。** 对象 180000 字节，每小时被验证 10000 次：每次都吐完整 200 响应是 1800000000 字节；用 `ETag` / `If-None-Match` 换回 190 字节的 304，只要 1900000 字节，省 1798.1 MB，比例 99.89%。\n\n**但 304 不等于免费。** 它仍是一次完整的 RTT 往返，只是字节数被压掉了。`no-cache` 用在\"内容会变但不多\"的资源上划算，用在能静态化的 JS/CSS 上就是白送一个 RTT——文件名带内容哈希、TTL 拉一年，才是它们该有的形态。",
+      "code": "import random\nrandom.seed(20261129)\n\nPATHS = [\"/p%02d.js\" % i for i in range(40)]\nUAS = [\"ua-%d.%d\" % (m, n) for m in range(100, 140) for n in range(6)]\nprint(\"distinct paths =\", len(PATHS), \" distinct UA =\", len(UAS))\n\nREQS = [(random.choice(PATHS), random.choice(UAS)) for _ in range(10000)]\n\ndef hit_rate(keyfunc):\n    cache, miss = {}, 0\n    for path, ua in REQS:\n        k = keyfunc(path, ua)\n        if k in cache:\n            cache[k] += 1\n        else:\n            cache[k] = 1\n            miss += 1\n    return len(cache), miss, 100.0 * (len(REQS) - miss) / len(REQS)\n\nfor name, f in ((\"key = path\", lambda p, u: p),\n                (\"key = path + UA (Vary: User-Agent)\", lambda p, u: (p, u))):\n    keys, miss, rate = hit_rate(f)\n    print(\"%-38s keys=%5d miss=%5d hit=%6.2f%%\" % (name, keys, miss, rate))\n\nOBJ, H304, N = 180000, 190, 10000\nprint()\nprint(\"one asset, %d revalidations per hour:\" % N)\nprint(\"  full 200 responses : %d bytes\" % (OBJ * N))\nprint(\"  304 responses      : %d bytes\" % (H304 * N))\nprint(\"  saved              : %.1f MB  (%.2f%%)\"\n      % ((OBJ - H304) * N / 1e6, 100.0 * (OBJ - H304) / OBJ))\n",
+      "codeLang": "python",
+      "tips": [
+        "上线前先算键空间：键的可能取值数除以请求总数，就是命中率的天花板。",
+        "`Vary` 只有 `Accept-Encoding` 是安全的；`Vary: Cookie`、`Vary: User-Agent` 基本等于关掉 CDN。",
+        "`s-maxage` 只对共享缓存（CDN、反向代理）生效，`max-age` 对浏览器生效，两个都写才能各管各的。"
+      ],
+      "pitfalls": [
+        "URL 里带时间戳或随机数（`?v=1700000000`、`?t=Math.random()`）防缓存：键空间直接等于请求数，命中率 0，CDN 沦为纯代理。",
+        "只给 `ETag` 不校验 `If-None-Match`，或者源站对同一资源每次算出不同 ETag（含时间戳），304 永远不生效，回源流量一点没省。",
+        "把登录用户的响应缓存成公共对象却不带 `private`：这类串号事故在带 `Vary` 的站上尤其隐蔽，因为 HIT 的那一份看起来完全正常。"
+      ]
+    },
+    {
+      "title": "六条连接上的排队：队头阻塞与 DNS 的滞后",
+      "body": "浏览器对同一个域名只开 6 条连接，这 6 条就是全部的并发度。设 RTT 100ms、源站每个对象处理 40ms、页面 100 个小对象：单连接串行要 24.000 秒，6 条连接降到 4.080 秒，32 条连接能到 0.960 秒。但继续加倍不会更快——瓶颈从\"连接数\"变成\"RTT × 批次数\"，这也是 CDN 分域名老把戏的收益与代价所在。\n\n**队头阻塞是这个模型里最贵的一格。** 同一条连接上排第 2 位的请求，必须等第 1 个回源完成：第 1 个本来 40ms，突然变成 800ms，后面的只多等 0.760 秒，但页面渲染就卡在这一格上。HTTP/2 把阻塞从\"请求级\"降到\"流级\"，可是 TCP 层丢一个包照样堵住整条连接——这也是 HTTP/3 换到 QUIC 的真实动机，不是\"更新更先进\"。\n\n**DNS 是另一个隐蔽的滞后。** TTL 60 秒、峰值 3000 请求/秒，切 IP 之后还有 180000 个请求会打到旧节点上；TTL 调到 600 秒就是 180 万。所以\"切流\"从来不是改个解析就完事，必须先在旧节点上留够时间，且旧节点要能继续回源。",
+      "code": "import math\n\nRTT = 0.100          # 端到端单程往返 100 ms\nSRV = 0.040          # 每个对象在源站的处理时间 40 ms\nN = 100              # 页面里 100 个小对象\n\ndef http11(n_obj, conns, rtt=RTT, srv=SRV):\n    batches = math.ceil(n_obj / conns)\n    return batches * (2 * rtt + srv)\n\nprint(\"RTT=100ms  server=40ms  objects=100\")\nprint(\"  1 connection  serial : %6.3f s\" % http11(N, 1))\nprint(\"  6 connections (chrome): %6.3f s\" % http11(N, 6))\nprint(\" 32 connections        : %6.3f s\" % http11(N, 32))\n\n# 队头阻塞：同一条连接上排在第 2 位的请求，必须等第 1 个回源完成\nSLOW = 0.800\nprint(\"  one 800ms origin-miss blocks the next one by %+.3f s\" % (SLOW - SRV))\n\n# DNS：TTL 决定了切换 IP 后旧节点还要继续接多久流量\nTTL, QPS = 60, 3000\nprint()\nprint(\"DNS TTL=%ds, peak %d req/s -> %d requests still served by the old IP\"\n      % (TTL, QPS, TTL * QPS))\n",
+      "codeLang": "python",
+      "tips": [
+        "算页面加载时间时，用\"批次数 × (2×RTT + 服务端耗时)\"估上限，比看瀑布图猜要快得多。",
+        "DNS TTL 是\"最长滞后时间\"，不是\"立即生效时间\"；切流留的时间至少是 TTL 的两倍。",
+        "对象越碎，RTT 的系数越大：100 个小对象在 6 条连接上要跑 17 批，合并成 20 个对象只要 4 批。"
+      ],
+      "pitfalls": [
+        "为了\"并行\"把站点拆成十几个域名：每多一个域名就多一次 DNS 加一次握手，在 250ms RTT 上这些固定开销比并行省下的还多。",
+        "给静态资源设很长的 DNS TTL 又想做快速切流：切的时候旧 IP 还在接流量，回滚窗口被 TTL 锁死。",
+        "把 `Cache-Control: no-store` 挂在入口 HTML 上就以为解决了旧版本问题：真正卡住用户的是那一层 304 之后的旧 JS，入口永远是新鲜的，版本对不上更隐蔽。"
+      ]
+    },
+    {
+      "title": "两种不产生业务错误码的翻车：TIME_WAIT 与握手失败",
+      "body": "**故障一：主动关闭的一端要占 2MSL（TIME_WAIT）。** 本机实测：先数基线（第一次跑是 176 个），做 30 次\"客户端先 close\"的 localhost 连接，再看是 206 个，差值正好 30；绝对值会因上次运行残留的 TIME_WAIT 漂移，只有差值算得准。Windows 临时端口 49152–65535 共 16384 个、2MSL 默认 240 秒，所以每条连接只用一次请求的话，100 连接/秒就要 24000 个槽位，直接超出端口数。线上表现不是超时也不是 5xx，而是 `connect()` 报\"地址已被占用\"、连接数上不去，监控上看不到错误率。修法只有两条：连接复用（keep-alive / 连接池），或把流量分摊到多个源站 IP。\n\n**故障二：证书在握手阶段就失败。** 把 TLS 客户端指向一个只会说 HTTP 的端口，实测拿到 `ssl.SSLError: [SSL: WRONG_VERSION_NUMBER]`——一个字节的 HTTP 都没收到。证书过期、证书链缺中间 CA、回源域名和证书 SAN 不匹配都是这个形态：业务侧报\"超时\"，边缘访问日志里一条记录都没有——日志写在 HTTP 层，而握手根本没成功。\n\n**共同点：这两类故障都不产生业务错误码。** 排查前先分清哪一层在失败——TCP 层看连接数和端口，TLS 层看握手，HTTP 层才轮到 `X-Cache` 和状态码。",
+      "code": "import socket, ssl, subprocess, threading, time\n\ndef time_wait_count():\n    out = subprocess.run([\"netstat\", \"-an\", \"-p\", \"TCP\"], capture_output=True).stdout\n    return out.count(b\"TIME_WAIT\")\n\nbase = time_wait_count()\nprint(\"baseline TIME_WAIT on this host =\", base)\n\nsrv = socket.socket()\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind((\"127.0.0.1\", 0))\nPORT = srv.getsockname()[1]\nsrv.listen(64)\n\npairs = []\nfor _ in range(30):\n    c = socket.create_connection((\"127.0.0.1\", PORT), timeout=5)\n    s, _ = srv.accept()\n    pairs.append((c, s))\n\nfor c, s in pairs:\n    c.close()            # 客户端先发 FIN -> 客户端侧进入 TIME_WAIT\n    time.sleep(0.05)\n    s.close()\nsrv.close()\ntime.sleep(0.5)\nafter = time_wait_count()\nprint(\"after 30 client-initiated closes =\", after, \" delta =\", after - base)\n\nholder = {}\n\ndef junk_server():\n    p = socket.socket()\n    p.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n    p.bind((\"127.0.0.1\", 0))\n    p.listen(1)\n    holder[\"port\"] = p.getsockname()[1]\n    conn, _ = p.accept()\n    conn.recv(2048)\n    conn.sendall(b\"HTTP/1.1 400 Bad Request\\r\\nContent-Length: 0\\r\\n\\r\\n\")\n    conn.close()\n    p.close()\n\nth = threading.Thread(target=junk_server, daemon=True)\nth.start()\nwhile \"port\" not in holder:\n    time.sleep(0.01)\n\nctx = ssl.create_default_context()\ntry:\n    raw = socket.create_connection((\"127.0.0.1\", holder[\"port\"]), timeout=5)\n    ctx.wrap_socket(raw, server_hostname=\"static.moyun.test\")\n    print(\"handshake unexpectedly succeeded\")\nexcept ssl.SSLError as e:\n    print(\"ssl.SSLError ->\", str(e)[:110])\nexcept OSError as e:\n    print(\"OSError ->\", type(e).__name__, str(e)[:110])\n\nprint(\"port range 49152-65535 =\", 65535 - 49152 + 1, \"ephemeral ports\")\n",
+      "codeLang": "python",
+      "tips": [
+        "连接数上不去而错误率正常时，先数 `netstat` 里的 TIME_WAIT，而不是查应用日志。",
+        "回源连接一定用连接池；每请求新建连接在 QPS 上百之后必然撞端口。",
+        "证书问题一律查 TLS 层日志（握手失败原因），HTTP 访问日志里它是不存在的。"
+      ],
+      "pitfalls": [
+        "用 `SO_LINGER` 设 0 秒强行 RST 关连接来\"解决\" TIME_WAIT：TIME_WAIT 确实没了，代价是半关闭连接里的数据被丢，偶发响应截断。",
+        "把 TIME_WAIT 都算成\"泄漏\"：它是 TCP 的正常状态，只有\"新建连接速率 × 2MSL\"超过可用四元组数量才是问题。",
+        "回源开 `verify=False` 或跳过证书校验\"先把功能跑通\"：这等于关掉中间人防护，且线上出问题时连证据都没有。"
+      ]
+    }
+  ]
+}

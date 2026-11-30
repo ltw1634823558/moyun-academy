@@ -1,0 +1,84 @@
+{
+  "kp_id": "D3.1.7.002",
+  "sections": [
+    {
+      "title": "同一块 4 字节，两条约定读出两个数",
+      "body": "先看没有约定会怎样。写端把 `0x12345678` 存进 4 个连续字节，按大端放成 `12 34 56 78`；读端从同一个地址按小端解释，得到 `0x78563412`（十进制 2018915346），与真值异或得 `0x6A62626A`。字节数没变，字节内容也一个没改，唯一的差别是「哪一端算低位」这条约定。\n\n这就是端序故障的形态：**它不报错，它给你另一个合法的数**。两个读数都落在 uint32 范围内，4 个字节里没有一位是「序标记」，任何校验和都区分不出来。所以报文头、文件格式、共享内存、序列化结果都必须把序写进规范；靠「两边实现一样」保证不了——x86 上是小端，同一份代码换台大端机器立刻变结果。\n\n反过来，转换本身极便宜，贵的是排查：一次字节交换在硬件上就是一条 `bswap`，1 个时钟周期（3.0 GHz 下 0.333 ns），而定位一个 256 倍的长度错误往往要几个小时。这笔账决定工程做法——**在边界上显式转换，内部只用主机序**，而不是到处写「应该没问题」。",
+      "code": "v = 0x12345678\nbe = v.to_bytes(4, 'big')\nle = v.to_bytes(4, 'little')\nprint('value        = 0x%08X  (%d)' % (v, v))\nprint('big   bytes  =', be.hex(' '))\nprint('little bytes =', le.hex(' '))\nprint('big bytes read as little = 0x%08X  (%d)' % (int.from_bytes(be, 'little'), int.from_bytes(be, 'little')))\nprint('little bytes read as big = 0x%08X' % int.from_bytes(le, 'big'))\nprint('xor with the real value  = 0x%08X' % (v ^ int.from_bytes(be, 'little')))\nprint('swap twice restores:      ', int.from_bytes(be[::-1], 'little') == v)\nprint('byte count unchanged:     ', len(be) == len(le) == 4)\nprint('both readings fit uint32: ', max(int.from_bytes(be, 'little'), int.from_bytes(le, 'big')) < 2**32)",
+      "codeLang": "python",
+      "tips": [
+        "跨进程、跨机器交换的二进制数据，必须把序写进协议；不写就等于赌两边硬件同构。",
+        "读到离谱的数量级（长度、计数、偏移）先怀疑序：反读常见结果正好是 256 倍或 65536 倍。",
+        "字节交换只要 1 个周期，别为了省它牺牲可移植性——代价在排查，不在 CPU。"
+      ],
+      "pitfalls": [
+        "把「两边都是 C 结构体直写直读」当成约定一致：同一份代码在大端机器上编译就换了序。",
+        "看到数值离谱先去查数据源，跳过了最先该查的字节序假设。",
+        "以为只有整数有端序问题：float 的 4/8 字节同样要约定，`struct.pack('<f')` 与 `'>f'` 不同。"
+      ]
+    },
+    {
+      "title": "小端是大端的整串反转，粒度是 1 字节",
+      "body": "`0x0102030405060708` 在大端内存里是 `01 02 03 04 05 06 07 08`，在小端里是 `08 07 06 05 04 03 02 01`——代码里 `le[::-1] == be` 为 True：**小端就是大端的整串反转**，反转粒度恰好 1 字节。\n\n这条粒度线最容易跨错。字节内部那 8 位的先后完全没动：`0x08` 在两种序里都是 `00001000`，位反转才会把它变成 `0x10`，而任何字节序转换都不会。串口、SPI、I2C 的**位序**是另一根轴：UART 先发最低位，字符 A（0x41，msb→lsb 是 `01000001`）的线序是起始位 + `10000010` + 停止位，即 `0100000101`——数据位正好是 `01000001` 的倒序。\n\n分清两根轴之后术语才好用：字节序只回答「多字节标量的哪个字节落在低地址」，常见取值就大端、小端两种；位序要按字段逐个约定（MSB-first 还是 LSB-first）。把两者混在一起，就会写出「在小端机器上把每个字节的位反转一遍」这种既不必要也不正确的代码。",
+      "code": "v = 0x0102030405060708\nbe = v.to_bytes(8, 'big')\nle = v.to_bytes(8, 'little')\nprint('value  = 0x%016X' % v)\nprint('big    =', be.hex(' '))\nprint('little =', le.hex(' '))\nprint('little reversed == big:', le[::-1] == be)\n\nb = 0x08\nprint('byte 0x08, bits msb->lsb =', format(b, '08b'))\nprint('bit-reverse of 0x08      = 0x%02X' % int(format(b, '08b')[::-1], 2))\n\nch = 0x41\nframe = [0] + [(ch >> i) & 1 for i in range(8)] + [1]\ndata_bits = ''.join(str((ch >> i) & 1) for i in range(8))\nprint('UART frame for A 0x41    =', ''.join(str(x) for x in frame))\nprint('its 8 data bits          =', data_bits, ' 0x41 msb->lsb =', format(ch, '08b'))",
+      "codeLang": "python",
+      "tips": [
+        "字节序反转 = 整串字节反转；位反转是另一件事，两者不能互推。",
+        "画内存图时以地址为横轴、逐字节标值，比背「高位放哪」可靠得多。",
+        "串行协议上的 LSB-first 属于位序，与主机大小端无关。"
+      ],
+      "pitfalls": [
+        "把「字节交换」实现成逐字节位反转：`0x08` 会变成 `0x10`，而不是换位置。",
+        "以为 16 位值错的是「两个字节各自的位序」——错的是字节落在哪个地址。"
+      ]
+    },
+    {
+      "title": "小端换来的截断便利，和它丢掉的字节可比性",
+      "body": "小端把最低有效字节放在最低地址，收益很具体。`0x11223344` 在小端内存里是 `44 33 22 11`，截成 16 位只需从同一地址读 2 字节，得到 `0x3344`，**偏移 0、移位 0**；大端内存里同地址读到的是 `0x1122`（高半部分），要低半部分得跳到 `addr+2`。C 里的 `*(uint16_t*)&u32`、x86 上 32 位寄存器截到 16 位（直接取低半），都吃了这份红利；加法进位从低位起，小端也正好让先读到的字节先参与运算。\n\n代价落在另一个方向：**按内存字节直接比较会给出错误的顺序**。三组实测小端错两组：`0x00000001` 与 `0x00000100` 的 memcmp 判前者大（真值相反），`0x0000FFFF` 与 `0x00010000` 同样反了；大端三组全对。所以把无符号整数当字节串排序——数据库二进制索引、有序散列键、`memcmp` 去重——大端的字节可比性是白送的正确性，小端必须逐值解包再比。\n\n取舍就在这里：小端优化「取低位、截断、变长整数」，大端优化「比较、判符号、人眼读 hexdump」。协议边界选大端（网络字节序），寄存器与内存布局选小端，两边各自成立。",
+      "code": "v = 0x11223344\nle = v.to_bytes(4, 'little')\nbe = v.to_bytes(4, 'big')\nprint('value = 0x%08X' % v)\nprint('little mem:', le.hex(' '), '-> byte[0] = 0x%02X' % le[0])\nprint('big    mem:', be.hex(' '), '-> byte[0] = 0x%02X' % be[0])\nprint('low 16 bits of value = 0x%04X' % (v & 0xFFFF))\nprint('little: uint16 at the same address = 0x%04X (no shift)' % int.from_bytes(le[:2], 'little'))\nprint('big   : uint16 at the same address = 0x%04X (high half, wrong)' % int.from_bytes(be[:2], 'big'))\nprint('big   : uint16 at addr+2           = 0x%04X (one offset)' % int.from_bytes(be[2:], 'big'))\nprint()\nprint('memcmp on raw bytes (1 = left bigger, -1 = right bigger):')\nfor x, y in ((0x00000001, 0x00000100), (0x12345678, 0x12345679), (0x0000FFFF, 0x00010000)):\n    lx, ly = x.to_bytes(4, 'little'), y.to_bytes(4, 'little')\n    bx, by = x.to_bytes(4, 'big'), y.to_bytes(4, 'big')\n    print('  x=0x%08X y=0x%08X  little=%2d big=%2d true=%2d'\n          % (x, y, (lx > ly) - (lx < ly), (bx > by) - (bx < by), (x > y) - (x < y)))",
+      "codeLang": "python",
+      "tips": [
+        "做二进制键排序或范围查询前，先确认字节序与比较语义一致，否则索引错得很隐蔽。",
+        "取低位、截断、类型双关在小端上零成本，这正是 x86 选小端的现实理由之一。",
+        "需要人读的 hexdump、需要 memcmp 的键，优先大端。"
+      ],
+      "pitfalls": [
+        "在 x86 上对两个 uint32 直接 `memcmp` 当数值比较：`0x00000001` 会被判大于 `0x00000100`。",
+        "把小端当 bug 去改字节序，结果破坏了与既有文件的兼容性。",
+        "用 `*(uint16_t*)&u32` 取低半却不管对齐，在严格对齐的架构上直接异常。"
+      ]
+    },
+    {
+      "title": "长度前缀被反读：1024 变成 262144",
+      "body": "一个 4 字节长度前缀，写端按主机序（x86 小端）写入 1024，字节是 `00 00 04 00`；读端按协议的大端解释，得到 **262144**，正好 256 倍。故障形态不是崩溃，而是**错位**：解析器按 256 倍去申请缓冲区，或者去读一段并不存在的载荷。\n\n放大一档更致命：声明 1000000 字节的块，字节是 `00 0f 42 40`，小端读成 **1078071040**，约 1.00 GiB，1078 倍。用临时文件真跑一遍：4 字节头 + 1024 字节载荷共 1028 字节，按小端取长度得 262144，可用载荷只有 1024，**短读 1024 字节，缺口 261120**。后果分两种：一是 256 倍内存申请把进程顶死；二是读不满就继续解析，后面每个字段整体前移，报错点离真正的错位处隔了几百字节，日志里只剩一句「字段校验失败」。\n\n为什么会发生：写端用 `struct.pack('<I')` 或 C 结构体直写，读端用大端约定（PNG、BMP、WAV 的块长度都是大端，网络协议也是）；更常见的是跨语言——Java 的 `DataOutputStream.writeInt` 写大端，C 的 `fwrite(&len, 4, 1)` 在小端机器上写小端。两端各自自洽，接口处没人核对。",
+      "code": "import os\nimport shutil\nimport struct\nimport tempfile\n\nv = 1024\nbe4 = struct.pack('>I', v)\nprint('declared length =', v, ' big-endian bytes:', be4.hex(' '))\nprint('same 4 bytes parsed little ->', struct.unpack('<I', be4)[0], ' ratio =', struct.unpack('<I', be4)[0] // v)\n\nv2 = 1_000_000\nbe4b = struct.pack('>I', v2)\nwrong = struct.unpack('<I', be4b)[0]\nprint('declared', v2, 'bytes:', be4b.hex(' '), '-> misread', wrong)\nprint('that is %.2f GiB, ratio = %.0f' % (wrong / 2**30, wrong / v2))\n\ntmp = tempfile.mkdtemp(prefix='endian_fault_')\ntry:\n    path = os.path.join(tmp, 'chunk.bin')\n    with open(path, 'wb') as f:\n        f.write(be4)\n        f.write(b'x' * 1024)\n    raw = open(path, 'rb').read()\n    promised = struct.unpack('<I', raw[:4])[0]\n    body = raw[4:]\n    print('file bytes =', len(raw), ' promised =', promised, ' available =', len(body))\n    print('short read =', len(body[:promised]), ' shortfall =', promised - len(body[:promised]))\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n    print('temp dir removed:', not os.path.exists(tmp))",
+      "codeLang": "python",
+      "tips": [
+        "长度、偏移字段解析后先做 sanity 检查（不超过文件剩余长度），256 倍这类错误当场暴露。",
+        "跨语言读写二进制时显式写 `</>`，别用本机默认的 `=`/`@`。",
+        "解析器报「字段校验失败」时，先把头部 16 字节打成 hex，序错位在那里一眼可见。"
+      ],
+      "pitfalls": [
+        "用 `struct.unpack('I', ...)`（本机序）读协议字段：在同一台机器上自测永远发现不了。",
+        "只拿首块数据验证解析器：首块短、恰好不越界，错位到第二块才炸。",
+        "把长度字段直接交给 `read(n)` 或 `malloc(n)` 且不设上限，256 倍就够打满内存。"
+      ]
+    },
+    {
+      "title": "转换只发生在边界：一条 bswap 对一次切片",
+      "body": "检测本身只要一次实测：把 `01 00` 两字节按 uint16 小端解释，得 1 就是小端，得 256 就是大端；`sys.byteorder` 更直接，但必须在**目标机器**上取——容器、交叉编译、模拟器里宿主的值不作数。\n\n转换只放在边界：读入立刻转主机序，内部逻辑一律主机序，写出前转回协议序。`struct.pack('=I')` 给出 `04 03 02 01`（主机序），`'!I'` 给出 `01 02 03 04`（网络序）；在大端机器上两者字节相同，转换退化成空操作——这也说明它为什么不能当免费：代价依赖目标平台，不可预测。\n\n量级要分两层。硬件 `bswap` 是 1 个周期，3.0 GHz 下 0.333 ns；1 GB/s 链路按 8 字节一个值算，每秒 1.250e8 次转换，只占单核 **4.17%**。解释器里逐值反转就完全不同量级：多轮实测落在 137~180 ns/值（5 次取最小，随负载浮动），比硬件慢 400~550 倍，同样 1 GB/s 的流量要 16~23 个核。所以别在 Python 里手写 `[::-1]`：用 `struct`、`array.byteswap`、`numpy` 这类批量接口，或选自带序声明的格式（protobuf、JSON）绕开它。",
+      "code": "import struct\nimport sys\nimport time\n\nprint('sys.byteorder =', sys.byteorder)\nprobe = b'\\x01\\x00'\nprint('bytes 01 00 as uint16 little =', int.from_bytes(probe, 'little'))\nprint('bytes 01 00 as uint16 big    =', int.from_bytes(probe, 'big'))\n\nv = 0x01020304\nprint('struct native =I =', struct.pack('=I', v).hex(' '), ' network !I =', struct.pack('!I', v).hex(' '))\n\nvals = list(range(4000))\nraw = b''.join(struct.pack('<I', x) for x in vals)\n\n\ndef swap_once():\n    t0 = time.perf_counter()\n    out = b''.join(raw[i:i + 4][::-1] for i in range(0, len(raw), 4))\n    return out, (time.perf_counter() - t0) * 1e9 / len(vals)\n\n\nswapped, per_ns = swap_once()\nper_ns = min([per_ns] + [swap_once()[1] for _ in range(4)])\nback = struct.unpack('>' + 'I' * len(vals), swapped)\nprint('raw bytes =', len(raw), 'values =', len(vals), 'round-trip ok:', list(back) == vals)\nprint('python per-value swap, best of 5 = %.0f ns' % per_ns)\n\nhw_ns = 1 / 3.0\nprint('hardware bswap 1 cycle at 3.0 GHz = %.3f ns -> python %.0fx slower' % (hw_ns, per_ns / hw_ns))\nper_sec = 1e9 / 8\nprint('1 GB/s link, 8 B per value -> %.3e swaps/s' % per_sec)\nprint('hardware swaps for it: %.2f%% of one 3.0 GHz core' % (per_sec * hw_ns * 1e-9 * 100))\nprint('python swaps for it:   %.1f cores' % (per_sec * per_ns * 1e-9))",
+      "codeLang": "python",
+      "tips": [
+        "边界转换、内部统一：`<`/`>` 只出现在 I/O 接口处，业务代码永远看不到字节交换。",
+        "批量转换用库（`struct`、`array.byteswap`、`numpy`），别在 Python 循环里反转切片。",
+        "`sys.byteorder` 只有运行时在目标机器上取才可信，构建期脚本的判断不作数。"
+      ],
+      "pitfalls": [
+        "对同一块缓冲区转换两次（两处都调了转换函数），值又回到原样，故障表现为「数据偶尔是对的」。",
+        "在 Python 里逐值 `[::-1]`：1 GB/s 就要 20 多个核，吞吐直接塌。",
+        "假设运行时字节序与编译期一致，忘了代码可能跑在另一种 ABI 的容器或模拟层里。"
+      ]
+    }
+  ]
+}

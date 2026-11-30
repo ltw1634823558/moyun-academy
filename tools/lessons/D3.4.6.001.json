@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.4.6.001",
+  "sections": [
+    {
+      "title": "索引有没有生效只看一个词：SEARCH 还是 SCAN",
+      "body": "`EXPLAIN QUERY PLAN` 只吐一行，但这一行决定语句是十万次比较还是几次页搜索。同一张 10 万行的 `logs`、同一条等值查询，建 `idx_uid` 前计划是 `SCAN logs`（顺着叶子链把每行过一遍），建完变成 `SEARCH logs USING COVERING INDEX idx_uid (uid=?)`（从根二分到叶子，只读命中的几页）。两次都返回 2 行，代价差两个数量级：用 `set_progress_handler` 数虚拟机指令，整表扫 400016 条，索引定位 17 条。\n\nB+ 树的卖点：节点塞几百个键、扇出极大，百万行也只有 3~4 层，定位成本由**树高**决定而不是**行数**；叶子按顺序串成链表，范围查询拿到起点就能顺链扫。\n\n判断索引有没有用，只看计划里那个词：`SCAN` 就是没用上。`WHERE uid + 0 = 12345` 的计划是 `SCAN logs USING COVERING INDEX idx_uid`——索引被用了，但只是被当成更小的表整扫，指令数还是四十万级。",
+      "code": "import sqlite3\n\ncon = sqlite3.connect(\":memory:\")\ncon.executescript(\n    \"\"\"\n    CREATE TABLE logs(id INTEGER PRIMARY KEY, uid INTEGER, action TEXT, ts INTEGER);\n    INSERT INTO logs(uid, action, ts)\n      SELECT (x * 7919) % 50000, 'act' || (x % 7), 1700000000 + x\n        FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000)\n              SELECT x FROM c);\n    \"\"\"\n)\nprint(\"rows\", con.execute(\"SELECT count(*) FROM logs\").fetchone()[0])\n\n\ndef plan(sql):\n    \"\"\"SCAN 是整表扫，SEARCH 才是按索引定位。\"\"\"\n    print([r[3] for r in con.execute(\"EXPLAIN QUERY PLAN \" + sql)])\n\n\ndef vm_steps(sql):\n    \"\"\"数这条语句跑过多少条虚拟机指令，把访问代价变成可比较的数字。\"\"\"\n    n = [0]\n\n    def tick():\n        n[0] += 1\n        return 0\n\n    con.set_progress_handler(tick, 1)\n    con.execute(sql).fetchall()\n    con.set_progress_handler(None, 0)\n    return n[0]\n\n\nplan(\"SELECT count(*) FROM logs WHERE uid = 12345\")\ncon.execute(\"CREATE INDEX idx_uid ON logs(uid)\")\ncon.execute(\"ANALYZE\")\nplan(\"SELECT count(*) FROM logs WHERE uid = 12345\")\nprint(\"rows_match\", con.execute(\"SELECT count(*) FROM logs WHERE uid = 12345\").fetchone()[0])\nprint(\"steps_scan\", vm_steps(\"SELECT count(*) FROM logs WHERE uid + 0 = 12345\"))\nprint(\"steps_index\", vm_steps(\"SELECT count(*) FROM logs WHERE uid = 12345\"))\nprint(\"steps_count_all\", vm_steps(\"SELECT count(*) FROM logs\"))",
+      "codeLang": "python",
+      "tips": [
+        "[SCAN] 计划里只认 SEARCH；出现 SCAN 就说明这一列没有可用的索引前缀。",
+        "把 EXPLAIN QUERY PLAN 贴进 code review：优化器走哪条路会被 ANALYZE 的统计信息改掉，猜不如看。",
+        "COVERING INDEX 意味着不用回表：要的列都在索引里时，代价只跟索引页数有关，和表宽度无关。"
+      ],
+      "pitfalls": [
+        "看到 SCAN ... USING COVERING INDEX 就以为索引生效了：它只是把整条索引当表扫，10 万行照样四十万条指令。",
+        "建完索引不再看计划：`uid + 0 = ?` 这类写法把索引废掉，数据量小时完全测不出来。",
+        "拿 EXPLAIN（字节码）代替 EXPLAIN QUERY PLAN：前者要读懂二十条操作码，后者一眼能分出 SCAN 和 SEARCH。"
+      ]
+    },
+    {
+      "title": "复合索引的列顺序就是前缀，第二列离开第一列就没序",
+      "body": "`idx_user_status(user_id, status)` 不是「两个单列索引」的简写。键按 `(user_id, status)` 的字典序排列，只有在 `user_id` 固定的那一段里 `status` 才有序。\n\n同一张 10 万行 `orders` 实测：`WHERE user_id = 17` 走 `SEARCH ... (user_id=?)`，163 条指令；两列都给走 `SEARCH ... (user_id=? AND status=?)`，68 条；只给 `status = 'paid'` 时退化成 `SCAN orders USING COVERING INDEX idx_user_status`，333346 条。索引在、索引用不上——要按 `status` 过滤就得把整条索引读一遍。这是最左前缀原则的物理来源，不是语法规定。\n\n覆盖也能量出来：多要一列 `created`，计划从 `USING COVERING INDEX` 退成 `USING INDEX`，114 条指令，因为每命中一行都要用 rowid 回表取它。`ORDER BY` 与索引同序时排序顺带完成，180 条指令。范围列之后的列不再能定位。",
+      "code": "import sqlite3\n\ncon = sqlite3.connect(\":memory:\")\ncon.executescript(\n    \"\"\"\n    CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT, amount INTEGER, created INTEGER);\n    INSERT INTO orders(user_id, status, amount, created)\n      SELECT (x * 37) % 2000,\n             CASE x % 3 WHEN 0 THEN 'paid' WHEN 1 THEN 'open' ELSE 'void' END,\n             x % 500, 1700000000 + x\n        FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000)\n              SELECT x FROM c);\n    CREATE INDEX idx_user_status ON orders(user_id, status);\n    \"\"\"\n)\n\n\ndef probe(sql):\n    n = [0]\n\n    def tick():\n        n[0] += 1\n        return 0\n\n    con.set_progress_handler(tick, 1)\n    con.execute(sql).fetchall()\n    con.set_progress_handler(None, 0)\n    print(n[0], [r[3] for r in con.execute(\"EXPLAIN QUERY PLAN \" + sql)])\n\n\nprobe(\"SELECT count(*) FROM orders WHERE user_id = 17\")\nprobe(\"SELECT count(*) FROM orders WHERE status = 'paid'\")\nprobe(\"SELECT count(*) FROM orders WHERE user_id = 17 AND status = 'paid'\")\nprobe(\"SELECT id, created FROM orders WHERE user_id = 17 AND status = 'paid'\")\nprobe(\"SELECT user_id, status FROM orders WHERE user_id = 17 AND status > 'p' ORDER BY status\")\nprint(\"n_user17\", con.execute(\"SELECT count(*) FROM orders WHERE user_id = 17\").fetchone()[0])",
+      "codeLang": "python",
+      "tips": [
+        "等值列排在前、范围列排在后：范围条件之后的列在索引里不再能用来定位。",
+        "索引设计要把 WHERE 命中的列和 ORDER BY 的列一起算，同序就免掉一次排序。",
+        "只给第二列做条件时计划必然是 SCAN，别指望优化器把两条单列索引拼起来用。"
+      ],
+      "pitfalls": [
+        "为「两列都会查」建两条单列索引：实测只查 status 时指令数 333346，还是整扫。",
+        "把区分度低的列放最左：一个前缀就命中一大批行，索引前缀等于没筛。",
+        "随手写 SELECT * 让覆盖索引失效，每一行都多一次回表。"
+      ]
+    },
+    {
+      "title": "NULL 不是 0 也不是空串：它让 NOT IN 一行都不吐",
+      "body": "`count(*)` 数行，`count(列)` 数非 NULL，同一张 5 行的 `emp` 实跑是 `5|3`。比较运算符碰到 NULL 一律返回未知，`WHERE` 只放行 TRUE，所以 `bonus <> 100` 只回 2 行（300、500），两个 NULL 行静默消失；要连 NULL 一起算得写 `bonus IS NOT 100`，实跑 4 行。报表分子分母对不上，多半就是这两个函数混用。\n\n更狠的是 `NOT IN`：`dept_id NOT IN (SELECT mgr_id FROM emp)` 实跑 0 行，同一件事换 `NOT EXISTS` 实跑 2 行——子查询里有两个 NULL，`x NOT IN (…, NULL)` 对任何 x 只能得到未知或假，永远不为真，条件变成永假。所以 `NOT IN` 的子查询列必须先保证 `NOT NULL`。唯一索引也只约束非 NULL 值，建完 `UNIQUE INDEX` 连插三个 NULL 全成功（实跑 `4|1`）。而 B+ 树把 NULL 当可比较的键存，`WHERE v IS NULL` 照样是 `SEARCH`。",
+      "code": "-- sqlite3 3.49.1 实跑（本机无 MySQL；方言差异见正文）\nCREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO dept (id, name) VALUES (1,'rd'), (2,'sales');\nCREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, mgr_id INTEGER, bonus INTEGER);\nINSERT INTO emp (id, name, dept_id, mgr_id, bonus) VALUES\n  (1,'ann',1,NULL,100), (2,'bob',1,1,NULL), (3,'cid',2,1,300),\n  (4,'dan',9,1,NULL), (5,'eve',NULL,NULL,500);\n\n-- 1) count(*) 数行，count(列) 数非 NULL\nSELECT count(*), count(bonus) FROM emp;                  -- 实跑：5|3\nSELECT count(*) FROM emp WHERE bonus <> 100;             -- 实跑：2（300 与 500，两个 NULL 行消失）\nSELECT count(*) FROM emp WHERE bonus IS NOT 100;         -- 实跑：4（IS NOT 把 NULL 也算了进来）\nSELECT count(*) FROM emp WHERE bonus = NULL;             -- 实跑：0（= NULL 永远不为真）\n\n-- 2) 真正的孤儿只有 dan 一行（dept_id=9）\nSELECT count(*) FROM emp WHERE dept_id NOT IN (1, 2);                    -- 实跑：1\nSELECT count(*) FROM emp WHERE dept_id NOT IN (SELECT id FROM dept);     -- 实跑：1\n\n-- 3) 同一个 NOT IN，子查询列可空就变成永假\nSELECT count(*) FROM emp WHERE dept_id NOT IN (SELECT mgr_id FROM emp);  -- 实跑：0\nSELECT count(*) FROM emp WHERE NOT EXISTS (SELECT 1 FROM dept d WHERE d.id = emp.dept_id);  -- 实跑：2\n\n-- 4) 唯一索引只保证非 NULL 值唯一\nCREATE TABLE u (code TEXT);\nCREATE UNIQUE INDEX ux ON u(code);\nINSERT INTO u (code) VALUES (NULL), (NULL), (NULL), ('a');\nSELECT count(*), count(code) FROM u;                     -- 实跑：4|1（三个 NULL 全插进去了）\n\n-- 5) B+ 树把 NULL 当成可比较的键，IS NULL 也走索引\nCREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER);\nINSERT INTO s (v) VALUES (1), (NULL), (3), (NULL);\nCREATE INDEX iv ON s(v);\nSELECT id FROM s WHERE v IS NULL;                        -- 实跑：2 和 4\nEXPLAIN QUERY PLAN SELECT id FROM s WHERE v IS NULL;     -- 实跑：SEARCH s USING COVERING INDEX iv (v=?)",
+      "codeLang": "sql",
+      "tips": [
+        "统计口径写清楚：count(*) 是行数，count(列) 是非 NULL 数，两者不等就是有 NULL。",
+        "NOT IN 的子查询列先确认 NOT NULL，否则换 NOT EXISTS，语义更稳、计划一般也更好。",
+        "判断空值只能 IS NULL / IS NOT NULL，= NULL 恒为未知，永远一行不返回。"
+      ],
+      "pitfalls": [
+        "WHERE bonus <> 100 以为能拿到所有「不是 100」的人，实测 5 行里只回 2 行。",
+        "NOT IN (SELECT 可空列 FROM t) 实跑 0 行，接口返回空列表，被当成「没有异常数据」。",
+        "以为唯一索引能防重复空值：三个 NULL 全插进去了，实跑 count(*)=4、count(code)=1。"
+      ]
+    },
+    {
+      "title": "隔离级别不是配置项，是锁和快照的副产品",
+      "body": "两个连接、同一个文件库，`timeout=0.2`、`isolation_level=None` 手工写事务，实测：A `BEGIN IMMEDIATE` 把余额改成 0，A 自己读到 0，B 在另一连接读到的仍是 100——未提交页 B 看不见，脏读演不出来。同一刻 B 想写另一行，200ms 后抛 `database is locked`（`waited_200ms True`）：写者握着 RESERVED 锁，第二个写者只能等或失败。\n\n不可重复读和幻读要靠「两次独立读」才复现：B 的两次读在自动提交下各算一个事务，余额 100 读到 50，`count(*)` 从 3 变 4。把这两次读包进同一个 `BEGIN`，rollback journal 模式下 B 一读就持 SHARED 锁，A 的写事务同样 200ms 后 `database is locked`，B 再读还是 4——可重复读是挡住写者买来的。切 WAL，A 的写在 B 的读事务进行中提交成功（表里变 5 行），B 事务内仍读到 4，提交后才见 5。\n\n所以「什么隔离级别」不是开关，而是它用什么机制挡并发：锁、快照，或者让人等。",
+      "code": "import os\nimport shutil\nimport sqlite3\nimport tempfile\nimport time\n\nwork = tempfile.mkdtemp(prefix=\"lesson_\")\ntry:\n    db = os.path.join(work, \"bank.db\")\n    init = sqlite3.connect(db)\n    init.isolation_level = None\n    init.execute(\"CREATE TABLE acct(id INTEGER PRIMARY KEY, name TEXT, bal INTEGER)\")\n    init.execute(\"INSERT INTO acct VALUES (1,'ann',100),(2,'bob',100)\")\n    init.execute(\"CREATE TABLE tx(id INTEGER PRIMARY KEY, amt INTEGER)\")\n    init.execute(\"INSERT INTO tx VALUES (1,10),(2,20),(3,30)\")\n    init.close()\n\n    def open_conn():\n        return sqlite3.connect(db, timeout=0.2, isolation_level=None)\n\n    A, B = open_conn(), open_conn()\n    print(\"journal_mode\", A.execute(\"PRAGMA journal_mode\").fetchone()[0])\n    print(\"busy_timeout_ms\", A.execute(\"PRAGMA busy_timeout\").fetchone()[0])\n\n    # 1) 未提交的写，另一个连接看不到：脏读演不出来\n    A.execute(\"BEGIN IMMEDIATE\")\n    A.execute(\"UPDATE acct SET bal = 0 WHERE id = 1\")\n    print(\"A_in_txn\", A.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n    print(\"B_in_other_conn\", B.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n\n    # 2) 第二个写者只能等：等到 busy_timeout 就失败\n    t0 = time.perf_counter()\n    try:\n        B.execute(\"UPDATE acct SET bal = 999 WHERE id = 2\")\n        print(\"B_write_during_A\", \"committed\")\n    except sqlite3.OperationalError as e:\n        print(\"B_write_during_A\", e, \"waited_200ms\", time.perf_counter() - t0 >= 0.2)\n    A.execute(\"ROLLBACK\")\n    print(\"after_rollback\", A.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n\n    # 3) 两次独立读：不可重复读与幻读都能复现\n    print(\"B_read1\", B.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n    A.execute(\"BEGIN IMMEDIATE\")\n    A.execute(\"UPDATE acct SET bal = 50 WHERE id = 1\")\n    A.execute(\"COMMIT\")\n    print(\"B_read2\", B.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n\n    print(\"B_count1\", B.execute(\"SELECT count(*) FROM tx\").fetchone()[0])\n    A.execute(\"BEGIN IMMEDIATE\")\n    A.execute(\"INSERT INTO tx VALUES (4,40)\")\n    A.execute(\"COMMIT\")\n    print(\"B_count2\", B.execute(\"SELECT count(*) FROM tx\").fetchone()[0])\n\n    # 4) 两次读包进同一个事务：写者被挡住，读者看到的是同一个数\n    B.execute(\"BEGIN\")\n    print(\"B_txn_read1\", B.execute(\"SELECT count(*) FROM tx\").fetchone()[0])\n    t1 = time.perf_counter()\n    try:\n        A.execute(\"BEGIN IMMEDIATE\")\n        A.execute(\"INSERT INTO tx VALUES (5,50)\")\n        A.execute(\"COMMIT\")\n        print(\"writer_during_reader_txn\", \"committed\")\n    except sqlite3.OperationalError as e:\n        print(\"writer_during_reader_txn\", e, \"waited_200ms\", time.perf_counter() - t1 >= 0.2)\n    print(\"B_txn_read2\", B.execute(\"SELECT count(*) FROM tx\").fetchone()[0])\n    B.execute(\"COMMIT\")\n\n    # 5) WAL：写不挡读，读事务拿到的是一份快照\n    A.close()\n    B.close()\n    A, B = open_conn(), open_conn()\n    print(\"journal_mode\", A.execute(\"PRAGMA journal_mode=WAL\").fetchone()[0])\n    B.execute(\"PRAGMA journal_mode=WAL\")\n    B.execute(\"BEGIN\")\n    print(\"WAL_txn_read1\", B.execute(\"SELECT count(*) FROM tx\").fetchone()[0])\n    A.execute(\"BEGIN IMMEDIATE\")\n    A.execute(\"INSERT INTO tx VALUES (6,60)\")\n    A.execute(\"COMMIT\")\n    print(\"WAL_after_write\", A.execute(\"SELECT count(*) FROM tx\").fetchone()[0])\n    print(\"WAL_txn_read2\", B.execute(\"SELECT count(*) FROM tx\").fetchone()[0])\n    B.execute(\"COMMIT\")\n    print(\"WAL_after_commit\", B.execute(\"SELECT count(*) FROM tx\").fetchone()[0])\nfinally:\n    shutil.rmtree(work, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "「读—判断—写」要放进同一个事务，否则判断依据可能已被别人改掉。",
+        "写事务尽量短：BEGIN IMMEDIATE 一开始就拿写锁，冲突在开头就暴露，不会拖到提交才失败。",
+        "WAL 下读不挡写、写不挡读，但长读事务会一直看旧快照，别拿它做长时间报表。"
+      ],
+      "pitfalls": [
+        "在自动提交模式里连做两次读，以为「同一个事务里的两次读」，实测 100 变 50。",
+        "把 database is locked 当偶发故障直接重试：根因是长事务持锁，重试只是把超时叠起来。",
+        "以为调高隔离级别就能消灭幻读，实际是让写者等或让读者读快照，代价落在并发度上。"
+      ]
+    },
+    {
+      "title": "N+1、列上套函数、跨类型比较：三种让索引白建的写法",
+      "body": "**N+1**：200 个用户逐个查明细，`set_trace_callback` 数到 201 条语句（1 条列表 + 200 条明细），换一条 `LEFT JOIN ... GROUP BY` 只要 1 条。差的是往返次数，不是 SQL 复杂度。\n\n**列上套函数**：`phone = '13800000123'` 15 条指令，`substr(phone,1,3) = '138'` 计划变 `SCAN t`、500014 条，`CAST(phone AS INTEGER)` 400013 条。B+ 树里存的是原值，函数改写了待比较的键，优化器只能整扫。`LIKE '138%'` 默认大小写不敏感，实跑也是 `SCAN`；开 `PRAGMA case_sensitive_like=ON` 才变成范围 `SEARCH`，3019 条。\n\n**跨类型比较**：`phone` 声明了 TEXT，`phone = 13800000123` 会被悄悄转成字符串，索引照用（实跑 1 行）；`CREATE TABLE noaff(v)` 这种没声明类型的列没有亲和性可套，`v = '5'` 实跑 2 行、`v = 5` 实跑 0 行，计划仍写着 `SEARCH`，只是永远匹配不到，错得静默。MySQL 上同类写法会让索引直接失效（本机无 MySQL，未实跑），排查入口仍是先看 `SEARCH` 还是 `SCAN`。",
+      "code": "import sqlite3\n\ncon = sqlite3.connect(\":memory:\")\ncon.executescript(\n    \"\"\"\n    CREATE TABLE t(id INTEGER PRIMARY KEY, phone TEXT);\n    INSERT INTO t(phone) SELECT '138' || printf('%08d', x % 100000)\n      FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000) SELECT x FROM c);\n    CREATE INDEX idx_phone ON t(phone);\n    CREATE TABLE noaff(v);\n    INSERT INTO noaff VALUES ('5'), ('7'), ('5');\n    CREATE INDEX i_noaff ON noaff(v);\n    CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);\n    INSERT INTO users(name) SELECT 'u' || x\n      FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200) SELECT x FROM c);\n    CREATE TABLE notes(id INTEGER PRIMARY KEY, uid INTEGER, body TEXT);\n    INSERT INTO notes(uid, body) SELECT (x % 200) + 1, 'n' || x\n      FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000) SELECT x FROM c);\n    CREATE INDEX idx_notes_uid ON notes(uid);\n    \"\"\"\n)\n\n\ndef vm_steps(sql):\n    n = [0]\n\n    def tick():\n        n[0] += 1\n        return 0\n\n    con.set_progress_handler(tick, 1)\n    con.execute(sql).fetchall()\n    con.set_progress_handler(None, 0)\n    return n[0]\n\n\n# 1) 列上套函数 / CAST：索引作废\nprint(\"steps_eq\", vm_steps(\"SELECT count(*) FROM t WHERE phone = '13800000123'\"))\nprint(\"steps_func\", vm_steps(\"SELECT count(*) FROM t WHERE substr(phone, 1, 3) = '138'\"))\nprint(\"steps_cast\", vm_steps(\"SELECT count(*) FROM t WHERE CAST(phone AS INTEGER) = 13800000123\"))\nprint(\"plan_func\", [r[3] for r in con.execute(\n    \"EXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE substr(phone, 1, 3) = '138'\")])\n\n# 2) 前缀 LIKE 想走索引，得让 LIKE 变成大小写敏感的\ncon.execute(\"PRAGMA case_sensitive_like = ON\")\nprint(\"plan_like_prefix\", [r[3] for r in con.execute(\n    \"EXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE phone LIKE '13800000%'\")])\nprint(\"steps_like_prefix\", vm_steps(\"SELECT count(*) FROM t WHERE phone LIKE '13800000%'\"))\n\n# 3) 没有声明类型的列：索引还在走，结果却不是你要的\nprint(\"noaff_text_lit\", con.execute(\"SELECT count(*) FROM noaff WHERE v = '5'\").fetchone()[0],\n      \"noaff_num_lit\", con.execute(\"SELECT count(*) FROM noaff WHERE v = 5\").fetchone()[0])\n\n# 4) N+1：数语句条数，而不是凭感觉\ncounted = [0]\n\n\ndef trace(sql):\n    counted[0] += 1\n    return 0\n\n\ncon.set_trace_callback(trace)\nfor row in con.execute(\"SELECT id, name FROM users\").fetchall():\n    con.execute(\"SELECT count(*) FROM notes WHERE uid = ?\", (row[0],)).fetchone()\ncon.set_trace_callback(None)\nprint(\"n_plus_1_statements\", counted[0])\n\ncounted[0] = 0\ncon.set_trace_callback(trace)\ncon.execute(\n    \"SELECT u.id, u.name, count(n.id) FROM users u LEFT JOIN notes n ON n.uid = u.id GROUP BY u.id\"\n).fetchall()\ncon.set_trace_callback(None)\nprint(\"join_statements\", counted[0])",
+      "codeLang": "python",
+      "tips": [
+        "列表接口里出现「循环里查库」，先用 trace 数语句条数：201 和 1 的差距是结构问题，不是调优问题。",
+        "条件列上别套 substr / date() / CAST：要么改写成范围条件，要么建表达式索引。",
+        "迁移来的老表把列类型补上，跨类型比较会静默返回 0 行，还不报错。"
+      ],
+      "pitfalls": [
+        "分页列表逐条查关联表：200 条数据 201 次往返，网络一慢就成倍放大。",
+        "WHERE date(created_at) = '2026-11-29' 让日期列上的索引失效，应改成 >= 当天 AND < 次日。",
+        "无类型列上 WHERE v = 5 实跑 0 行，计划里还写着 SEARCH，看着一切正常。"
+      ]
+    }
+  ]
+}

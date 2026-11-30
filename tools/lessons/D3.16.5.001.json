@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.16.5.001",
+  "sections": [
+    {
+      "title": "DISTINCT 管的是整行，不是第一列",
+      "body": "`SELECT DISTINCT` 的作用域是**整张选择列表拼起来的行**，不是第一个列。SQLite 3.49.1 实测：7 行订单数据里 `SELECT DISTINCT user_id` 返回 3 行，`SELECT DISTINCT user_id, item` 返回 5 行，`SELECT DISTINCT *` 返回 7 行——每多带一列，可比较的组合就多一维，「重复」立刻变少。\n\n括号不会改变作用域：`SELECT DISTINCT(user_id), item` 与不带括号的版本实测都是 5 行，因为 DISTINCT 后面跟的不是函数调用，括号只被解析成表达式的一部分。想「只对一列去重、其余列照常输出」，SQL 没有这个语义——要么用 GROUP BY 配聚合，要么在子查询里先去重再 JOIN 回来。\n\n列的顺序不影响行数，只影响输出的列顺序：`DISTINCT item, user_id` 同样是 5 行，但每行是 `('pen', 1)` 而不是 `(1, 'pen')`。",
+      "code": "-- sqlite3 3.49\nCREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER, item TEXT);\nINSERT INTO orders(user_id, item) VALUES\n (1,'pen'),(1,'pen'),(1,'cup'),(2,'pen'),(2,'cup'),(3,'cup'),(3,'cup');\n\n-- 原始 7 行\nSELECT COUNT(*) FROM orders;                 -- 7\n-- 只去重 user_id：3 行\nSELECT DISTINCT user_id FROM orders;         -- (1,) (2,) (3,)\n-- 两列一起参与去重：5 行\nSELECT DISTINCT user_id, item FROM orders;\n-- 括号不是函数调用，仍然是 5 行\nSELECT DISTINCT(user_id), item FROM orders;\n-- 顺序换了不影响行数，只换输出的列顺序\nSELECT DISTINCT item, user_id FROM orders;\n",
+      "codeLang": "sql",
+      "tips": [
+        "先数一遍「去重后应该有几行」，再对照 `SELECT DISTINCT` 的结果，差得多半是选择列表多带了一列。",
+        "`DISTINCT` 与 `COUNT` 放同一层时，先确认 DISTINCT 修饰的到底是输出行还是聚合入参。",
+        "只要某一列是主键或唯一键，`DISTINCT *` 就永远等于不去重——行本来就各不相同。"
+      ],
+      "pitfalls": [
+        "以为 `SELECT DISTINCT user_id, item` 是「按 user_id 去重、顺手带上 item」：实测返回 5 行而不是 3 行，item 参与了比较。",
+        "写 `SELECT DISTINCT(user_id), item` 想用括号限定范围：实测仍是 5 行，括号不是作用域。",
+        "在 `DISTINCT *` 上做去重：7 行原始数据实测返回 7 行，因为 id 列让每行都唯一。"
+      ]
+    },
+    {
+      "title": "UNIQUE 不是它的别名：SQLite 报语法错，GROUP BY 才是通用替代",
+      "body": "两个近邻写法，一个能跑一个不能。`SELECT UNIQUE v FROM t` 在 SQLite 3.49.1 上直接报 `OperationalError: near \"UNIQUE\": syntax error`——`UNIQUE` 是建表、建索引时的约束关键字，根本不进 SELECT 的语法；MySQL 8 的文档把 `UNIQUE` 列为 `DISTINCT` 的同义词，本机没有 MySQL 无法实跑，跨库迁移时这一条最容易踩。\n\n`SELECT DISTINCT ON (v) v FROM t` 是 PostgreSQL 的扩展（按表达式取每组第一行），SQLite 报 `near \"ON\": syntax error`。\n\n真正通用的替代是 `GROUP BY`：`SELECT DISTINCT v FROM t` 与 `SELECT v FROM t GROUP BY v` 实测都返回 2 行；区别在于 GROUP BY 之后还能挂聚合（`SELECT v, COUNT(*) ... GROUP BY v` 得到 `(1, 2)`、`(2, 1)`），DISTINCT 只能去重，拿不到每组的条数。反过来，只想问「这列有哪些取值」时 DISTINCT 更短，也不用把非聚合列全列出来。",
+      "code": "-- sqlite3 3.49\nCREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);\nINSERT INTO t(v) VALUES (1),(1),(2);\n\n-- UNIQUE 不是 DISTINCT 的同义词：SQLite 直接语法错 => ERROR\nSELECT UNIQUE v FROM t;\n-- DISTINCT ON 是 PostgreSQL 的写法：SQLite 同样报错 => ERROR\nSELECT DISTINCT ON (v) v FROM t;\n\n-- 能跑的两条路：DISTINCT 与 GROUP BY\nSELECT DISTINCT v FROM t;                -- 2 行\nSELECT v FROM t GROUP BY v;              -- 2 行\n-- GROUP BY 还能顺手带上聚合，DISTINCT 拿不到每组的条数\nSELECT v, COUNT(*) FROM t GROUP BY v;    -- (1,2) (2,1)\n",
+      "codeLang": "sql",
+      "tips": [
+        "报错信息里出现 `near \"XXX\": syntax error` 时，先怀疑关键字放错了位置，而不是拼写。",
+        "要「每组一行 + 组内统计」用 GROUP BY；只要「有哪些不同取值」用 DISTINCT，别互相替代。",
+        "从 MySQL 迁到 SQLite 时，把 `SELECT UNIQUE` 全量替换成 `SELECT DISTINCT`，这类错误在开发库上不报、换库才炸。"
+      ],
+      "pitfalls": [
+        "把 MySQL 里能跑的 `SELECT UNIQUE v` 直接搬到 SQLite：实测 `near \"UNIQUE\": syntax error`，整条语句不执行。",
+        "照抄 PostgreSQL 的 `DISTINCT ON (v)`：SQLite 实测 `near \"ON\": syntax error`，需要改写成 GROUP BY 或窗口函数。",
+        "用 DISTINCT 代替 GROUP BY 去「顺便统计条数」：DISTINCT 版本根本得不到每组计数，只能再查一次。"
+      ]
+    },
+    {
+      "title": "什么算「相同」：类型、NULL 和排序规则都参与判定",
+      "body": "「相同」不是看字面，而是按存储类型和排序规则比较。SQLite 3.49.1 实测 6 行数据：`DISTINCT v` 返回 3 行 `1`、`'1'`、`NULL`——整数 1 与文本 '1' 是两组（`typeof` 分别是 `integer` 与 `text`），而多个 NULL 被合并成一组，因为 DISTINCT 认为 NULL 与 NULL 相同，这与 `=` 比较不同（`NULL = NULL` 得到的是 NULL）。\n\n文本比较默认走 BINARY：`DISTINCT g` 对 'A' 与 'a' 返回 2 行；写成 `DISTINCT g COLLATE NOCASE` 只返回 1 行 'A'。去重结果依赖列的排序规则，而不只是值本身。\n\n所以「去重后还有两条看着一样的记录」，先查 `typeof()` 和列的 COLLATE，别急着怀疑 DISTINCT 没生效。MySQL 的默认排序规则大小写不敏感，同一份数据在 MySQL 上往往只剩 1 行——跨库对数时，这条差异会直接改行数。",
+      "code": "-- sqlite3 3.49\nCREATE TABLE t(id INTEGER PRIMARY KEY, v, g TEXT);\nINSERT INTO t(v,g) VALUES (1,'A'),(1,'a'),('1','A'),(NULL,'A'),(NULL,'a'),(1,'A');\n\n-- 6 行原始数据，DISTINCT v 只剩 3 组：整数 1、文本 '1'、NULL\nSELECT DISTINCT v FROM t;\n-- 三组的存储类型各不相同\nSELECT v, typeof(v) FROM t GROUP BY v;       -- integer / text / null\n-- 文本默认 BINARY 比较：'A' 与 'a' 是两行\nSELECT DISTINCT g FROM t;                    -- 2 行\n-- 指定 NOCASE 后合成一行\nSELECT DISTINCT g COLLATE NOCASE FROM t;     -- 1 行\n",
+      "codeLang": "sql",
+      "tips": [
+        "行数对不上时先用 `SELECT v, typeof(v) ... GROUP BY v` 看每个取值组的存储类型，能一眼看穿 1 与 '1'。",
+        "要大小写不敏感的去重，把 COLLATE 写在 DISTINCT 的表达式上：`DISTINCT g COLLATE NOCASE`。",
+        "NULL 只算一组，`COUNT(DISTINCT v)` 也不计 NULL，两者口径一致。"
+      ],
+      "pitfalls": [
+        "以为 1 和 '1' 是同一个值：实测 DISTINCT 后是两组，`typeof` 一个 integer 一个 text。",
+        "以为 'A' 和 'a' 会被合并：默认 BINARY 排序规则下实测 2 行，必须显式 NOCASE 才是 1 行。",
+        "把 SQLite 上去重后的行数直接当 MySQL 的预期值：排序规则不同，实测差 1 行，报表口径直接错。"
+      ]
+    },
+    {
+      "title": "COUNT(DISTINCT x) 与 DISTINCT COUNT(*)：位置一换就废",
+      "body": "`DISTINCT` 修饰的是**输出行**，`COUNT(DISTINCT x)` 修饰的是**聚合的入参**，位置一换结果完全不同。SQLite 3.49.1 实测，6 行数据：`COUNT(*)` = 6，`COUNT(user_id)` = 6，`COUNT(DISTINCT user_id)` = 3——最后这个才是「有多少个不同的用户」。\n\n写成 `SELECT DISTINCT COUNT(*)` 只返回 1 行、值 6：聚合先把 6 行压成 1 行，DISTINCT 面对 1 行无事可做。更隐蔽的是 `SELECT DISTINCT user_id, COUNT(*)`，实测返回 1 行 `(1, 6)`——`user_id` 是裸列，取值来自扫描到的某一行，看上去像「用户 1 有 6 条」，其实只是巧合。\n\n要「每个用户几条」只能分组：`SELECT user_id, COUNT(*) ... GROUP BY user_id` 实测 3 行 `(1,3)`、`(2,2)`、`(3,1)`。看到 DISTINCT 和聚合挤在同一个 SELECT 里，基本可以直接判定写错了。",
+      "code": "-- sqlite3 3.49\nCREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER);\nINSERT INTO orders(user_id) VALUES (1),(1),(1),(2),(2),(3);\n\nSELECT COUNT(*) FROM orders;                 -- 6\nSELECT COUNT(user_id) FROM orders;           -- 6\nSELECT COUNT(DISTINCT user_id) FROM orders;  -- 3\n-- DISTINCT 套在聚合结果外面：只剩 1 行可去重，等于没写\nSELECT DISTINCT COUNT(*) FROM orders;        -- 1 行，值 6\n-- 裸列 + 聚合 + DISTINCT：也是 1 行，列值取自某一行\nSELECT DISTINCT user_id, COUNT(*) FROM orders;   -- 1 行 (1, 6)\n-- 正确写法：分组聚合\nSELECT user_id, COUNT(*) FROM orders GROUP BY user_id;   -- 3 行\n",
+      "codeLang": "sql",
+      "tips": [
+        "数「有多少种」用 `COUNT(DISTINCT 列)`，数「有多少条」用 `COUNT(*)`，两者差多少就是重复了多少。",
+        "DISTINCT 和聚合同层出现时先停下：多半想写的是 GROUP BY。",
+        "`COUNT(列)` 会跳过 NULL，`COUNT(*)` 不会——去重前后对比时要固定用同一个。"
+      ],
+      "pitfalls": [
+        "用 `SELECT DISTINCT COUNT(*)` 想「先去重再计数」：实测只有 1 行、值 6，一点没去重。",
+        "用 `SELECT DISTINCT user_id, COUNT(*)` 当分组统计：实测 1 行 `(1, 6)`，其余用户的计数全丢了。",
+        "把 `COUNT(user_id)` 当「不同用户数」：实测 6，与 `COUNT(DISTINCT user_id)` 的 3 差一倍。"
+      ]
+    },
+    {
+      "title": "去重要付一次排序的钱：索引把临时 B 树消掉",
+      "body": "去重不是免费的：SQLite 要把所有行按选择列表建一棵临时 B 树。`EXPLAIN QUERY PLAN SELECT DISTINCT uid FROM big` 在 2000 行表上实测给出两行——`SCAN big` 和 `USE TEMP B-TREE FOR DISTINCT`；建了 `idx_uid` 之后只剩 `SCAN big USING COVERING INDEX idx_uid`，临时 B 树消失，因为索引本身就是有序的，扫一遍跳过相邻重复即可。\n\n代价实打实：另做一组 20 万行、500 个不同 uid 的计时，无索引 `SELECT DISTINCT uid` 耗时 13.9 ms，建索引后 3.7 ms；`GROUP BY uid` 分别是 35.7 ms 和 6.5 ms——去重列上有索引时，DISTINCT 比 GROUP BY 快将近一倍，因为 GROUP BY 还要为每组准备聚合上下文。\n\n还有两处边界：`SELECT DISTINCT uid FROM big LIMIT 2` 实测返回 `(0,)`、`(1,)`，LIMIT 作用在去重之后；而 `SELECT DISTINCT uid ... ORDER BY cat` 里 cat 不在选择列表，SQLite 3.49.1 照跑不报错，MySQL 8 会报 3065（ORDER BY 的列不在 SELECT 列表中），迁移时这条会突然变成错误。",
+      "code": "-- sqlite3 3.49\nCREATE TABLE big(id INTEGER PRIMARY KEY, uid INTEGER, cat TEXT);\nWITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < 2000)\nINSERT INTO big(uid, cat) SELECT i % 50, 'c' || (i % 4) FROM seq;\n\n-- 没有索引：临时 B 树做去重\nEXPLAIN QUERY PLAN SELECT DISTINCT uid FROM big;\nCREATE INDEX idx_uid ON big(uid);\n-- 有覆盖索引：临时 B 树消失，只剩一次有序扫描\nEXPLAIN QUERY PLAN SELECT DISTINCT uid FROM big;\n\n-- 先去重再截断：LIMIT 2 得到 2 行\nSELECT DISTINCT uid FROM big LIMIT 2;            -- (0,) (1,)\n-- 排序键不在选择列表里：SQLite 3.49.1 放行（MySQL 8 会报 3065）\nSELECT DISTINCT uid FROM big ORDER BY cat LIMIT 3;   -- (4,) (8,) (12,)\n",
+      "codeLang": "sql",
+      "tips": [
+        "看执行计划里有没有 `USE TEMP B-TREE FOR DISTINCT`：有就说明每查一次都要建临时结构。",
+        "去重列上建索引，最好让索引覆盖选择列表，执行计划才会变成 `USING COVERING INDEX`。",
+        "LIMIT 在去重之后生效，所以 `DISTINCT ... LIMIT n` 拿到的是 n 个不同值，不是前 n 行去重。"
+      ],
+      "pitfalls": [
+        "在大表上对无索引列做 DISTINCT：实测 20 万行 13.9 ms，建索引后 3.7 ms，慢在临时 B 树而不是扫描。",
+        "以为 LIMIT 能减少去重开销：去重必须看完全部行才能确定有哪些不同值，LIMIT 只截断输出。",
+        "在 SQLite 上写 `DISTINCT ... ORDER BY 非选择列` 验证通过就上线：MySQL 8 会报 3065，同一句 SQL 换库就失败。"
+      ]
+    }
+  ]
+}

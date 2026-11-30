@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.2.4.001",
+  "sections": [
+    {
+      "title": "页号查表、偏移直通：MMU 只做两件事",
+      "body": "分页把虚拟地址切成两段：高位是**页号**，低位是**页内偏移**。4 KiB 页固定占 12 位偏移，所以页号 = `va >> 12`、偏移 = `va & 0xFFF`。MMU 只做两件事：拿页号查页表换出物理页框号（PFN），再把 PFN 拼回偏移。\n\n关键在于**偏移这一半不经过任何翻译**。`0x400000` 到 `0x400FFF` 这 4096 个地址页号恒为 1024，永远落在同一个物理页框里。这条推论的实用价值很高：页内越界（数组末尾多写 3 个字节）一个页表项都不改，硬件完全察觉不到；只有跨页、踩到未映射页或只读页，MMU 才抛缺页或保护异常。guard page 必须紧贴缓冲区末尾、ASan 的 redzone 必须按页对齐，原因就在这里——不对齐到页边界，越界就永远撞不上保护页。\n\n页表自身也有成本。32 位、4 KiB 页意味着 2^20 个虚拟页，每项 4 字节，平坦页表就是 **4 MiB/进程**，1000 个进程光页表吃掉 4 GiB。两级页表把账压到 8 KiB（一级 4 KiB + 一个二级 4 KiB），只覆盖真正映射的 1 MiB，省 512 倍；代价是 TLB 未命中时要多访存一次。",
+      "code": "PAGE = 4096            # 4 KiB = 2**12\nSHIFT = 12\n\nfor va in (0x400000, 0x400001, 0x401000, 0x7FF612345678):\n    print(\"va=0x%012X pageno=%d offset=%d\" % (va, va >> SHIFT, va & (PAGE - 1)))\n\na, b = 0x400000, 0x400FFF\nprint(\"same_page\", a >> SHIFT == b >> SHIFT, \"offset_diff\", (b & (PAGE - 1)) - (a & (PAGE - 1)))\n\nBITS, PTE = 32, 4\npages = 1 << (BITS - SHIFT)\nflat = pages * PTE\nprint(\"pages\", pages, \"flat_table_kb\", flat // 1024)\n\nroot = (1 << 10) * PTE\nleaf = (1 << 10) * PTE\nmapped = 256                      # 只映射 1 MiB = 256 页\nneed_leaf = (mapped + 1023) // 1024\ntwo = root + need_leaf * leaf\nprint(\"two_level_kb\", two // 1024, \"ratio\", flat // two)",
+      "codeLang": "python",
+      "tips": [
+        "`va >> 12` 只在 4 KiB 页下成立；换成 2 MiB 大页时偏移是 21 位，同一个地址算出的页号完全不同。",
+        "TLB 命中时 MMU 直接拿 PFN，跳过整轮表遍历；顺序访问每 4 KiB 才新占一个 TLB 项，随机访问大数组则几乎次次未命中。",
+        "两级页表的收益来自稀疏：地址空间大部分是空洞，空洞下的二级表可以不存在；平坦表必须为空洞也付钱。"
+      ],
+      "pitfalls": [
+        "把页号当物理页框号：页号只是虚拟页编号，还得查表换成 PFN 才能定位物理页。",
+        "以为页内小越界会被保护页抓住：实测 `0x400000` 到 `0x400FFF` 页号恒为 1024（offset_diff 4095），只要没跨页，MMU 全程放行。",
+        "拿 4 MiB/进程 去估 64 位程序：48 位虚拟地址、8 字节页表项时平坦表要 2^36 × 8 B = 512 GiB，根本建不出来，多级页表不是优化而是唯一可行解。"
+      ]
+    },
+    {
+      "title": "分配不等于占用：缺页才是常态",
+      "body": "`malloc` 和 `mmap` 返回的只是一张\"欠条\"：内核记下这段虚拟范围，页表项标成 present=0，物理页框一个都没给。实测映射 64 MiB 匿名内存，只增加了 **2 次缺页、RSS 涨 8 KiB**。\n\n第一次写某个页里的任意一个字节，才触发缺页异常：内核挑一个空闲页框（匿名页的备份在 pagefile），清零、填页表项、把 present 置 1，然后重新执行刚才那条指令。实测每碰 256 页（每页只写 1 字节），RSS 涨 **1024 KiB**，正好 256 × 4 KiB，一次不差；剩下 16128 页碰完，RSS 再涨 **64512 KiB** = 63 MiB。第二遍按同样顺序再走一遍，缺页 **0 次**——页还在，只是 PTE 已经填好了。\n\n所以容量账要分开算：vms（承诺）和 rss（落实）差得离谱，实测承诺 64 MiB、落实 8 KiB，比值 8000 倍。拿 vms 规划内存会高估到荒谬，拿 RSS 判断\"有没有泄漏\"又会漏掉刚分配还没用上的部分。缺页次数是把两者连起来的第三个数字：它涨说明在用新页，它不涨而 RSS 涨说明在重复碰老页。",
+      "code": "import mmap, psutil\n\nPAGE = mmap.PAGESIZE\nSIZE = 64 * 1024 * 1024\nproc = psutil.Process()\n\ndef snap():\n    mi = proc.memory_info()\n    return mi.num_page_faults, mi.rss // 1024\n\nf0, r0 = snap()\nbuf = mmap.mmap(-1, SIZE)          # 只登记映射，不落实物理页\nf1, r1 = snap()\nprint(\"alloc_mb\", SIZE // 1048576, \"faults\", f1 - f0, \"rss_delta_kb\", r1 - r0)\n\nfor off in range(0, 1024 * 1024, PAGE):\n    buf[off] = 1                   # 每页只写 1 字节\nf2, r2 = snap()\nprint(\"first_256_pages faults\", f2 - f1, \"rss_delta_kb\", r2 - r1)\n\nfor off in range(1024 * 1024, SIZE, PAGE):\n    buf[off] = 1\nf3, r3 = snap()\nprint(\"rest_pages\", SIZE // PAGE - 256, \"faults\", f3 - f2, \"rss_delta_kb\", r3 - r2)\n\nfor off in range(0, SIZE, PAGE):\n    buf[off] = 2                   # 第二遍，页还在内存里\nf4, r4 = snap()\nprint(\"warm_faults\", f4 - f3, \"rss_delta_kb\", r4 - r3)\nbuf.close()",
+      "codeLang": "python",
+      "tips": [
+        "判断\"这块内存真的用了吗\"看 RSS，判断\"还在用新页吗\"看缺页数，两个数一起看才知道在增长还是在重复碰老页。",
+        "第二遍访问同一批页时实测缺页 0 次、RSS 再涨 0 KiB：缺页是\"第一次落页\"的代价，不是每次访问都有。",
+        "匿名页的备份在 pagefile，文件页的备份是原文件；两者都在缺页时由内核补上，区别只在于补数据的来源。"
+      ],
+      "pitfalls": [
+        "拿 VSZ 做容量规划：实测承诺 64 MiB、实际驻留 8 KiB，按承诺申请配额会把节点估大 8000 倍。",
+        "以为缺页一定是故障：软缺页是正常路径，第一遍约 1.6 万次、第二遍 0 次，把缺页数当错误数会误杀健康进程。",
+        "只看任务管理器的\"提交大小\"或 vms 判断泄漏：刚分配还没碰过的内存不计入 RSS，泄漏是慢慢显形的，早一步看不会发现。"
+      ]
+    },
+    {
+      "title": "加帧反而更缺页：FIFO 的 Belady 异常",
+      "body": "引用串 `1 2 3 4 1 2 5 1 2 3 4 5`，三帧时 FIFO 缺页 9 次、LRU 10 次、OPT 7 次；给到**四帧，FIFO 反而涨到 10 次**，LRU 降到 8 次、OPT 6 次。帧变多、缺页变多，这就是 Belady 异常。\n\n原因在 FIFO 的淘汰依据：它只看装入时间，完全不管这一页刚刚是否被用过。多加一帧会改变整个淘汰节奏，把马上要用的热页提前踢出去。LRU 不会这样，因为它属于**栈算法**：任何时刻 n 帧里的内容都由\"最近 n 次不同的页引用\"唯一决定，与总帧数无关，所以 n 帧的驻留集合必然是 n+1 帧集合的子集，缺页数随帧数单调不增。验证一个替换算法是否栈算法，只需看它是否满足这条包含关系。\n\nOPT 是拿未来引用序列做淘汰的下界，现实中不可实现（要预知未来），只用来量 LRU 还差多远：三帧时 LRU 10 次 vs OPT 7 次，即便算法对了也追不平。真实系统不会做精确 LRU——每次访问都更新时间戳太贵——Linux 用 active/inactive 双链加 refault 检测：一个页被换出后在短时间内又被缺页拉回来，说明工作集被挤了，才提升它的优先级。",
+      "code": "def faults(ref, frames, policy):\n    mem, n = [], 0\n    for i, p in enumerate(ref):\n        if p in mem:\n            if policy == \"lru\":\n                mem.remove(p); mem.append(p)\n            continue\n        n += 1\n        if len(mem) < frames:\n            mem.append(p)\n            continue\n        if policy == \"opt\":\n            victim, far = mem[0], -1\n            for q in mem:\n                nxt = next((j for j in range(i + 1, len(ref)) if ref[j] == q), len(ref))\n                if nxt > far:\n                    far, victim = nxt, q\n            mem.remove(victim)\n        else:\n            mem.pop(0)             # fifo 按装入序淘汰；lru 命中时已把页挪到队尾\n        mem.append(p)\n    return n\n\nref = [1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5]\nprint(\"ref\", ref)\nfor fr in (3, 4, 5):\n    print(\"frames\", fr, \"fifo\", faults(ref, fr, \"fifo\"),\n          \"lru\", faults(ref, fr, \"lru\"), \"opt\", faults(ref, fr, \"opt\"))",
+      "codeLang": "python",
+      "tips": [
+        "判断栈算法只需一条：帧数加一后，驻留集合是否恒为前一帧数集合的超集。LRU 满足，FIFO 不满足，所以 FIFO 会异常。",
+        "OPT 只当下界用：三帧 7 次、四帧 6 次、五帧 5 次，正好等于不同页数，说明引用串每个页只碰一次时它已达理论最优。",
+        "页表项的 accessed / dirty 位是近似 LRU 的原料：硬件替你记录\"最近碰过\"和\"改过\"，比软件时间戳便宜得多。"
+      ],
+      "pitfalls": [
+        "把 `mem.pop(0)` 当成 LRU：命中时不移到队尾，淘汰的永远是装入最早的那页，那是 FIFO——实测四帧时 FIFO 10 次、LRU 8 次。",
+        "以为加内存必定提升命中率：三帧到四帧，FIFO 从 9 次涨到 10 次，Belady 异常真实存在。",
+        "追求精确 LRU：每次访存都要改页表项或时间戳，代价可能高过缺页本身，真实系统都用近似。"
+      ]
+    },
+    {
+      "title": "页表跟着进程走，不跟着线程走",
+      "body": "实测父子两个进程（一次运行里父 pid 18576、子 pid 3704）；子进程把全局变量改成 999，父进程 join 之后读到的仍是 **0**，子进程看到的共享列表长度是 **0**。换成线程：线程往 `shared` 里 append，父线程立刻看到 `['from-thread']`，而线程的 ident 不等于 pid。\n\n差别在页表归谁所有。页表挂在进程的地址空间对象上，线程只是同一地址空间里的执行流，共享同一份页表——任意线程写同一个虚拟地址，落到同一个物理页框。进程之间默认各有一份页表；Linux 的 fork 用写时复制把它变便宜：父子页表项指向同一物理页并标成只读，谁先写就缺页，内核此时才复制那一页。Windows 没有 fork，spawn 出来的是全新地址空间，连全局变量都不共享，这正是上面计数器不互通的原因。\n\n内核表同样是进程私有的：文件描述符/句柄表由进程持有。实测连续 `os.open` 100 次不关闭，句柄数 +100（某次运行是 199 → 299），RSS 变化 **0 KiB**。所以\"内存没涨但程序越来越慢\"这类现象，先数句柄再怀疑内存。",
+      "code": "import os, threading, multiprocessing as mp, psutil\n\ncounter = {\"v\": 0}\nshared = []\n\ndef child(q):\n    counter[\"v\"] = 999             # 改的是子进程自己地址空间里的副本\n    q.put((os.getpid(), counter[\"v\"], len(shared)))\n\ndef worker():\n    shared.append(\"from-thread\")\n\nif __name__ == \"__main__\":\n    proc = psutil.Process()\n    print(\"state\", proc.status(), \"threads_before\", proc.num_threads())\n    q = mp.Queue()\n    p = mp.Process(target=child, args=(q,))\n    p.start()\n    cpid, cval, clen = q.get()\n    p.join()\n    print(\"parent_pid\", os.getpid(), \"child_pid\", cpid)\n    print(\"child_counter\", cval, \"parent_counter\", counter[\"v\"], \"child_shared_len\", clen)\n\n    t = threading.Thread(target=worker)\n    t.start(); t.join()\n    print(\"thread_visible\", shared, \"ident_vs_pid\", threading.get_ident() != os.getpid())\n\n    h0, r0 = proc.num_handles(), proc.memory_info().rss\n    fds = [os.open(__file__, os.O_RDONLY) for _ in range(100)]\n    h1, r1 = proc.num_handles(), proc.memory_info().rss\n    for fd in fds:\n        os.close(fd)\n    h2 = proc.num_handles()\n    print(\"handles\", h0, h1, h2, \"rss_delta_kb\", (r1 - r0) // 1024)",
+      "codeLang": "python",
+      "tips": [
+        "线程共享页表，所以线程间传大对象不需要复制；进程间必须过序列化，spawn 更彻底，连全局变量都不共享。",
+        "写时复制让 fork 看起来免费，但 fork 后立刻 exec、或子进程大面积改写内存，复制成本会连本带利还回来。",
+        "句柄和页表都是进程私有资源，鉴别泄漏的方式一样：看它是否随请求数线性增长。"
+      ],
+      "pitfalls": [
+        "在子进程里改全局变量、期望父进程看见：实测子进程改成 999、父进程读到 0，日志里对不上数就是这个原因。",
+        "Windows 上 `multiprocessing` 默认 spawn，脚本没写 `if __name__ == '__main__':` 会无限重启子进程——本节例子必须带这个守卫才跑得起来。",
+        "打开文件不关：实测 100 次 `os.open` 后句柄数 +100（某次 199 → 299），RSS 变化 0 KiB，只看内存永远发现不了。"
+      ]
+    },
+    {
+      "title": "抖动：加内存不解决的那种慢",
+      "body": "同一份引用串（1000 次页引用、38 个不同页、90% 命中在 8 个热页）跑不同帧数，LRU 缺页率从 8 帧的 **26.4%** 一路降到 40 帧的 **3.8%**，但曲线不是直线：8→12 帧降了 14.7 个点，24→32 帧只降 1.7 个点，40 帧时剩下的 3.8% 全是第一次访问的 compulsory 缺页（38 次），再怎么加内存也消不掉。\n\n这条曲线就是抖动的判据：帧数逼近工作集之前，缺页率一直很高；一旦帧数小于工作集，程序每一轮循环都得先缺页把页拉回来，CPU 几乎全花在内核的缺页处理上，业务代码反而跑不动——表现得像磁盘慢，实际是分页在空转。\n\n定位按三步走。第一，按秒采样缺页数和 RSS：两者一起涨是在正常扩展工作集，只有 RSS 涨说明缓存对象在泄漏，缺页涨而 RSS 平说明每轮都在把页挤出去再拉回来。第二，把并发减半看缺页率：抖动的需求随并发线性放大，泄漏不会。第三，加内存后观察缺页率是否下降——不降说明需求本身就是\"并发 × 每请求工作集\"，加内存只是推迟崩溃。\n\n真正的解法通常是压小每请求工作集：分块读写、流式处理、把中间结果落到临时文件，而不是无限加内存。",
+      "code": "import random\n\ndef run(ref, frames, policy):\n    mem, n = [], 0\n    for p in ref:\n        if p in mem:\n            if policy == \"lru\":\n                mem.remove(p); mem.append(p)\n            continue\n        n += 1\n        if len(mem) < frames:\n            mem.append(p)\n        else:\n            mem.pop(0); mem.append(p)\n    return n\n\nrnd = random.Random(20261129)\nref = [rnd.randrange(8) if rnd.random() < 0.9 else 8 + rnd.randrange(32) for _ in range(1000)]\nprint(\"refs\", len(ref), \"distinct_pages\", len(set(ref)))\nprint(\"frames fifo lru lru_rate\")\nfor fr in (8, 12, 16, 24, 32, 40):\n    f, l = run(ref, fr, \"fifo\"), run(ref, fr, \"lru\")\n    print(\"%6d %4d %3d %6.1f%%\" % (fr, f, l, 100.0 * l / len(ref)))",
+      "codeLang": "python",
+      "tips": [
+        "先量再改：缺页率、RSS、并发三个数一起看，单看任何一个都会误判。",
+        "压小工作集（分块、流式）比加内存更根本，因为需求本身会随并发一起涨。",
+        "抖动时把并发降到工作集能装下的水平，缺页率会立刻掉下来——这是最低成本的验证手段。"
+      ],
+      "pitfalls": [
+        "把抖动当泄漏去加内存：帧数从 32 加到 40，缺页率只从 4.6% 降到 3.8%，剩下的 3.8% 是 compulsory 缺页，加多少都消不掉。",
+        "只看 CPU 使用率：抖动时 CPU 大量耗在缺页处理，用户态占比反而不高，容易被误判成 IO 慢。",
+        "靠调高并发提吞吐：缺页需求随并发线性放大，很可能直接把系统推进抖动区。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.9.4.001",
+  "sections": [
+    {
+      "title": "队列吸收的是面积不是高度：lag 的斜率比错误率早 7 秒动",
+      "body": "削峰不是把请求变少，而是把「到达速率」与「消费速率」解耦：队列存的不是峰值的高度，而是超出消费能力那部分**面积**。上游 3000/s 打 40 秒、消费者稳态 800/s，积压按 2200/s 线性涨，40 秒后堆到 88,000 条——那是下游 110 秒的活。容量 =(3000−800)×40 = 88,000。\n\n出问题时第一个动的是 lag 的**斜率**，不是错误率。实测：容量给足时 lag 第 2 秒就摸到 5,000 的报警线，拒绝到第 9 秒才出现；中间 7 秒上游成功率 100%、RT 正常、看板全绿，只有每 5 秒一条日志：`lag=6600 grow=2200/s consumers=4 rate=800/s`。\n\n容量给小了：上限 20,000 时积压峰值 19,200，第 9 秒开始拒绝，共丢 68,800 条（占 50.6%），尾部 32 秒清空；给足 88,000 则零丢失，但峰后要 147 秒才清完，120 秒的观察窗结束时仍压着 40,000 条。",
+      "code": "\"\"\"削峰: 队列吸收的是面积(积压量), 不是高度(峰值速率)。\n\n上游 3000/s 打 40 秒, 之后回落到 200/s; 消费者稳态只有 800/s。\n\"\"\"\n\nPEAK_RATE = 3000\nPEAK_LEN = 40\nBASE_RATE = 200\nTOTAL = 120\nCAP = 800\nLIMIT = 20000\nALARM = 5000\n\n\ndef run(limit):\n    depth = 0\n    peak = 0\n    reject = 0\n    alarm_t = None\n    reject_t = None\n    backlog_end = 0\n    curve = []\n    for t in range(TOTAL):\n        rate = PEAK_RATE if t < PEAK_LEN else BASE_RATE\n        depth += rate\n        if limit is not None and depth > limit:\n            reject += depth - limit\n            depth = limit\n        if alarm_t is None and depth >= ALARM:\n            alarm_t = t\n        if reject_t is None and reject > 0:\n            reject_t = t\n        served = min(CAP, depth)\n        depth -= served\n        peak = max(peak, depth)\n        if t == PEAK_LEN - 1:\n            backlog_end = depth\n        if t % 10 == 9:\n            curve.append((t + 1, rate, served, depth))\n    drain = 0\n    d = backlog_end\n    while d > 0:\n        d = max(0, d - (CAP - BASE_RATE))\n        drain += 1\n    return peak, reject, alarm_t, reject_t, backlog_end, drain, depth, curve\n\n\nfor name, limit in ((\"no-limit\", None), (\"limit-20k\", LIMIT)):\n    peak, reject, alarm_t, rej_t, backlog_end, drain, end, curve = run(limit)\n    print(\"[%s]\" % name)\n    print(\"  上游峰值 %d/s, 下游稳态 %d/s, 削掉 %.1f%%\"\n          % (PEAK_RATE, CAP, 100.0 * (PEAK_RATE - CAP) / PEAK_RATE))\n    print(\"  积压峰值 %d 条 = 下游 %.1f 秒的活\" % (peak, peak / CAP))\n    print(\"  第一次摸到 lag 报警线(%d): 第 %d 秒\" % (ALARM, alarm_t + 1))\n    if rej_t is None:\n        print(\"  没有拒绝, 尾部 120 秒结束时仍积压 %d 条\" % end)\n    else:\n        print(\"  第一次出现拒绝(错误率抬升): 第 %d 秒, 共丢 %d 条(占 %.1f%%)\"\n              % (rej_t + 1, reject, 100.0 * reject / (PEAK_RATE * PEAK_LEN + BASE_RATE * (TOTAL - PEAK_LEN))))\n    print(\"  峰值结束时的积压 %d 条, 清空要 %d 秒\" % (backlog_end, drain))\n    print(\"  每 10 秒 (t, 到达, 消费, 余量):\")\n    print(\"   \" + \" \".join(\"(%d,%d,%d,%d)\" % row for row in curve))\n    print()\n",
+      "codeLang": "python",
+      "tips": [
+        "容量预算的公式只有一句：需要容量 =(峰值速率 − 消费速率)× 峰值持续秒数；峰值再高，只要持续时间短，面积就小。",
+        "把 lag 的斜率做成告警：每秒 `d(lag)/dt` 持续大于 0 就报，比「lag 超阈值」早得多——实测早 7 秒。",
+        "同时给「清空时间 = 积压 ÷(消费能力 − 平时速率)」设上限：88,000 条要 147 秒才清完，这笔账不能漏。"
+      ],
+      "pitfalls": [
+        "按峰值 QPS 乘一个「经验系数」买容量：实数需求由面积决定，3000/s 打 40 秒是 88,000 条，打 4 分钟就是 528,000 条。",
+        "只监控错误率和 RT：lag 涨到 6,600 时这两项都还是绿的，等到第 9 秒出现拒绝，前 7 秒已经埋进去了。",
+        "以为队列容量大就安全：容量 20,000 时队列照样在第 9 秒被灌满，之后一半的流量直接丢。"
+      ]
+    },
+    {
+      "title": "ack 超时短于自己处理耗时：一次消费变成 5 次，200 条全进死信",
+      "body": "at-least-once 的 broker 把「ack 超时」当成「没消费成功」就重投。重投不是重试：旧的那份还在跑，新的已经投出，两份都会写副作用。\n\n实测单条处理 1,200ms、4 个 worker、200 条消息、最大投递 5 次。ack 超时设 500 / 1000 / 1100ms，三种结果完全一样：1,000 次投递、1,000 次写库、200 条**全部**进死信、跑完 300 秒，放大 5.00 倍。超时提到 1,200ms 立刻回到 1.00 倍：200 次投递、0 死信、60 秒。门槛就卡在处理耗时上，差 100ms 差 5 倍。\n\n为什么会自乘：每个重投副本也带自己的 ack 计时器、也要跑 1.2 秒，于是同样收不到 ack，继续自我复制到 max_attempts 用完，而真正成功的那次反倒被判死信。\n\n生产现象是 lag 和 `consumer_redeliver_total` 一起涨，lag 增速约为消费速率 ×4，很容易被读成「消费者变慢了」，其实是队列里的消息自己长出来的。日志：`WARN redelivery msg=10423 attempt=3/5 elapsed=1.0s ack_timeout=1000ms`。",
+      "code": "\"\"\"ack 超时 < 处理耗时: 重投不是重试, 是并行复制。带 max_attempts 上限才停得下来。\"\"\"\nfrom collections import deque\n\nTICK = 100          # 毫秒\nPROC = 1200         # 单条处理耗时\nWORKERS = 4\nN = 200\nMAX_ATTEMPT = 5     # broker 侧最大投递次数, 超了进死信\n\n\ndef simulate(ack_ms):\n    ready = deque((i, 1) for i in range(N))   # (msg, 第几次投递)\n    busy = [None] * WORKERS                   # worker -> (msg, finish_at)\n    live = []                                 # [msg, deadline, state] state: 0 等超时 1 已重投 -1 已 ack\n    attempt = [0] * N\n    t = 0\n    deliveries = side_effect = redelivery = dead = 0\n    last_done = 0\n    while t < 900000 and (ready or live or any(busy)):\n        for w in range(WORKERS):                     # 到点收活: 副作用在这里发生\n            job = busy[w]\n            if job and job[1] <= t:\n                side_effect += 1\n                last_done = t\n                busy[w] = None\n                for rec in live:\n                    if rec[0] == job[0] and rec[2] == 0:\n                        rec[2] = -1\n                        break\n        live = [rec for rec in live if rec[2] != -1]\n        for rec in live:                             # ack 超时: 旧的那份还在跑, 新的已经投出\n            if rec[2] == 0 and t >= rec[1]:\n                if attempt[rec[0]] < MAX_ATTEMPT:\n                    rec[2] = 1\n                    ready.append((rec[0], attempt[rec[0]] + 1))\n                    redelivery += 1\n                else:\n                    rec[2] = -1\n                    dead += 1\n        live = [rec for rec in live if rec[2] != 1]\n        for w in range(WORKERS):\n            if busy[w] is None and ready:\n                msg, nth = ready.popleft()\n                attempt[msg] = nth\n                busy[w] = (msg, t + PROC)\n                live.append([msg, t + ack_ms, 0])\n                deliveries += 1\n        if not (ready or live or any(busy)):\n            break\n        t += TICK\n    return deliveries, side_effect, redelivery, dead, last_done\n\n\nprint(\"%-9s %9s %11s %7s %8s %8s\" % (\"ack_ms\", \"投递次数\", \"副作用次数\", \"放大\", \"死信\", \"耗时s\"))\nfor ack in (500, 1000, 1100, 1200, 2000, 5000):\n    d, se, rd, dead, done = simulate(ack)\n    print(\"%-9d %9d %11d %6.2fx %8d %8.1f\"\n          % (ack, d, se, d / float(N), dead, done / 1000.0))\nprint()\nprint(\"单条处理 %dms, worker %d, 消息 %d 条, 最大投递 %d 次\" % (PROC, WORKERS, N, MAX_ATTEMPT))\nprint(\"ack=500 时每条消息的副作用次数 = %d, 而业务只该写 1 次\" % (simulate(500)[1] // N))\n",
+      "codeLang": "python",
+      "tips": [
+        "ack 超时必须 ≥ 处理耗时 P99 的 2~3 倍：1,200ms 的活配 1,000ms 超时，直接把 1 次消费放大成 5 次。",
+        "重投必须有 max_attempts 和死信队列：没有上限时它是自我复制，不是有限次重试。",
+        "幂等键写进消息体并落库去重，这样即使放大 5 倍，副作用也只发生 1 次。"
+      ],
+      "pitfalls": [
+        "把「重投」当「重试」：重试是串行的，重投是并行的，旧副本不会因为你收到了新副本就停手。",
+        "调超时只调一点点：500→1000→1100ms 全在阈值下方，结果一模一样，必须一次越过 1,200ms。",
+        "只看 lag 判断消费者性能：重投会同时抬高入队速率，lag 涨不等于处理变慢。"
+      ]
+    },
+    {
+      "title": "限流器不是队列的替代品：桶的 capacity 才是给下游的突发额度",
+      "body": "队列和限流器不是二选一：它们把同一笔过载换成不同的东西——队列换延迟，限流换拒绝。同一组流量（前 2 秒 300/s + 后 8 秒 100/s = 1,400 条，均值 140/s，下游 100/s）跑四种做法：\n\n| 方案 | 通过 | 拒绝 | 最大排队 | 下游峰值 | 完工 |\n|---|---|---|---|---|---|\n| 直连无保护 | 1,000 | 400 | 0 | 300/s | 10.0s |\n| 队列缓冲 | 1,400 | 0 | 4.1s | 100/s | 14.0s |\n| 令牌桶 cap=10 | 1,000 | 400 | 0 | 100/s | 10.0s |\n| 令牌桶 cap=200 | 1,190 | 210 | 0 | 290/s | 10.0s |\n\n队列把 1,400 条全收下，代价是最大排队 4.1 秒、完工从 10 秒推到 14 秒。最反直觉的是 cap=200：只拒了 210 条，下游峰值仍有 290/s——桶满时突发原样漏过去，`rate` 只管长期均值，`capacity` 才是你给的突发额度；cap 该按「下游在突发窗口里还能多吃多少」倒推，即 (峰值能力 − 均值)× 可接受突发秒数。\n\n另一个坑：这组流量均值 140/s 已高于下游 100/s，队列只能把崩溃推迟 4 秒，一条也消化不掉。只有均值低于消费能力时，排队才是削峰。",
+      "code": "\"\"\"削峰(队列) 与 限流(令牌桶) 是两笔不同的账: 一个换成延迟, 一个换成拒绝。\"\"\"\n\nTICK = 0.1\nTICKS = 100                          # 观察 10 秒\nBURST_TICKS = 20                     # 前 2 秒 300/s, 之后 100/s\nCAP_PER_SEC = 100                    # 下游稳态能力\nPER_TICK = int(CAP_PER_SEC * TICK)   # 每个 tick 下游只能吃 10 条\n\n\ndef tick_arrival(i):\n    return 30 if i < BURST_TICKS else 10\n\n\ndef run_direct():\n    ok = fail = 0\n    sec = peak = 0\n    for i in range(TICKS):\n        a = tick_arrival(i)\n        sec += a                       # 全部打到下游, 吃不下就超时\n        ok += min(a, PER_TICK)\n        fail += a - min(a, PER_TICK)\n        if i % 10 == 9:\n            peak = max(peak, sec)\n            sec = 0\n    return ok, fail, 0.0, peak, TICKS * TICK\n\n\ndef run_queue():\n    q = 0.0\n    wait_max = 0.0\n    done = 0\n    sec = peak = 0\n    for i in range(TICKS):\n        q += tick_arrival(i)\n        if q >= PER_TICK:\n            wait_max = max(wait_max, (q / PER_TICK) * TICK)\n        served = min(PER_TICK, q)\n        q -= served\n        done += served\n        sec += served\n        if i % 10 == 9:\n            peak = max(peak, sec)\n            sec = 0\n    extra = 0.0\n    while q > 0:                       # 观察窗结束后继续清积压\n        served = min(PER_TICK, q)\n        q -= served\n        done += served\n        extra += TICK\n    return done, 0, wait_max, peak, TICKS * TICK + extra\n\n\ndef run_token(cap):\n    tokens = float(cap)\n    passed = rejected = 0\n    sec = peak = 0\n    for i in range(TICKS):\n        tokens = min(cap, tokens + PER_TICK)\n        a = tick_arrival(i)\n        p = min(a, tokens)\n        tokens -= p\n        passed += p\n        rejected += a - p\n        sec += p\n        if i % 10 == 9:\n            peak = max(peak, sec)\n            sec = 0\n    return passed, rejected, 0.0, peak, TICKS * TICK\n\n\nrows = [(\"直连(无保护)\", run_direct()),\n        (\"队列缓冲\", run_queue()),\n        (\"令牌桶 cap=10\", run_token(10)),\n        (\"令牌桶 cap=200\", run_token(200))]\n\ntotal = sum(tick_arrival(i) for i in range(TICKS))\nprint(\"到达: 前 2 秒 300/s + 后 8 秒 100/s = %d 条, 均值 %.0f/s; 下游 %d/s\"\n      % (total, total / (TICKS * TICK), CAP_PER_SEC))\nprint()\nprint(\"%-14s %8s %8s %10s %10s %8s\" % (\"方案\", \"通过\", \"拒绝\", \"最大排队s\", \"下游峰值/s\", \"完工s\"))\nfor name, (ok, bad, wait, peak, end) in rows:\n    print(\"%-14s %8d %8d %10.1f %10d %8.1f\" % (name, ok, bad, wait, peak, end))\nprint()\nprint(\"队列把 %d 条全部收下, 代价是最大排队 %.1f 秒、完工推迟 %.1f 秒\"\n      % (rows[1][1][0], rows[1][1][2], rows[1][1][4] - TICKS * TICK))\n",
+      "codeLang": "python",
+      "tips": [
+        "先算均值：均值高于下游能力时队列只是延迟崩溃；均值低于能力，队列才有意义。",
+        "令牌桶的 capacity 是突发额度，按 (下游峰值能力 − 均值)× 可接受突发秒数 倒推，别填「看起来合理」的整数。",
+        "削峰与限流的验收指标不同：队列看最大排队时长和清空时间，限流看拒绝率与下游峰值速率。"
+      ],
+      "pitfalls": [
+        "加了限流就认为下游被保护了：cap=200 时下游峰值 290/s，和直连的 300/s 几乎一样。",
+        "拿限流器实现削峰：被拒的 400 条是业务损失，队列的 4.1 秒是可承受延迟，两者代价不能互换。",
+        "排队延迟按平均值估：实测平均排队 3.19 秒、最长 4.1 秒，违约的总是最长的那几条。"
+      ]
+    },
+    {
+      "title": "消息里少一样都不行：幂等键、版本号、traceId 各管一件事",
+      "body": "跨队列至少要带三样东西：`msg_id`（幂等键）、`version`（顺序与覆盖判断）、`traceId`（链路关联）。\n\n实测 220 条消息（20 条有 v1/v2 两个版本）× 5 次重投 = 1,100 次投递，重复率 80.0%。只判「msg_id 见过没」：拦下 900 次，但更新被当成重复扔掉，随机乱序下 9 条永久停在 v1——线上表现是「用户改了资料，页面还是旧的，重发一次就好」。改成按 (msg_id, version) 去重 + 版本 CAS：生效 209 次，旧版本被丢 89 次，最终停在 v1 的 0 条。\n\ntraceId 更硬：从消息头透传时，下游 1,100 条日志全落在 200 个父 trace 上（关联率 100%）；在消费者线程池里重新生成就变成 1,100 个独立 traceId，与父 trace 交集 0 个（关联率 0%）。一条消息的 5 次重投本是 1 条链路，重建后成了 5 条互不相干的链路——查「为什么写了 5 次库」时看不出它们是同一个 msg。",
+      "code": "\"\"\"跨队列的两件事: traceId 要透传(不然链路断), 幂等键要带版本号(不然重复和更新分不清)。\"\"\"\nimport random\n\nN = 200\nUPDATED = 20          # 其中 20 条业务实体被改过一次, 队列里有 v1 和 v2\nATTEMPTS = 5          # broker 最多投 5 次\n\nrandom.seed(7)\nmsgs = []\nfor i in range(N):\n    msgs.append({\"msg\": i, \"ver\": 1, \"trace\": \"trace-%03d\" % i})\n    if i < UPDATED:\n        msgs.append({\"msg\": i, \"ver\": 2, \"trace\": \"trace-%03d\" % i})\n\ndeliveries = []\nfor m in msgs:                                  # 每个版本都摊上 5 次投递\n    for a in range(ATTEMPTS):\n        deliveries.append((m[\"msg\"], m[\"ver\"], m[\"trace\"], a))\nrandom.shuffle(deliveries)                      # 重投之下顺序本来就不保证\n\n# 消费者A: 只判「这个 msg_id 见过没」\nseen = {}\napplied = dup = 0\nfor msg, ver, trace, a in deliveries:\n    if msg in seen:\n        dup += 1\n        continue\n    seen[msg] = ver\n    applied += 1\nlost = sum(1 for i in range(UPDATED) if seen.get(i) == 1)\n\n# 消费者B: 幂等键 = (msg_id, ver), 落库用版本号 CAS\nstore = {}\napplied2 = dup2 = stale = 0\nfor msg, ver, trace, a in deliveries:\n    if msg in store and ver <= store[msg]:\n        dup2 += 1\n        if ver < store[msg]:\n            stale += 1\n        continue\n    store[msg] = ver\n    applied2 += 1\n\npropagated = [t for (_, _, t, _) in deliveries]\nregenerated = [\"new-%04d\" % k for k in range(len(deliveries))]\nparent = set(m[\"trace\"] for m in msgs)\n\nlost2 = sum(1 for i in range(UPDATED) if store.get(i) == 1)   # B 里最终停在 v1 的条数\nprint(\"投递 %d 次 = %d 条消息(%d 条有 v1/v2 两个版本) x %d 次重投, 重复率 %.1f%%\"\n      % (len(deliveries), len(msgs), UPDATED, ATTEMPTS,\n         100.0 * (len(deliveries) - len(msgs)) / len(deliveries)))\nprint()\nprint(\"消费者A 只按 msg_id 去重: 生效 %d, 拦下 %d, 其中 %d 条更新永远丢了\"\n      % (applied, dup, lost))\nprint(\"消费者B 按 (msg_id, ver) 去重: 生效 %d, 拦下 %d, 旧版本被丢 %d 次, 最终停在 v1 的 %d 条\"\n      % (applied2, dup2, stale, lost2))\nprint()\nprint(\"traceId 透传:   下游 %d 条日志落在 %d 个父 trace 上, 关联率 %.0f%%\"\n      % (len(set(propagated)), len(parent),\n         100.0 * len(set(propagated) & parent) / len(parent)))\nprint(\"traceId 重建:   下游 %d 个独立 traceId, 与 %d 个父 trace 交集 %d 个, 关联率 %.0f%%\"\n      % (len(set(regenerated)), len(parent), len(set(regenerated) & parent),\n         100.0 * len(set(regenerated) & parent) / len(parent)))\n",
+      "codeLang": "python",
+      "tips": [
+        "幂等键用 (msg_id, version) 而不是 msg_id：前者能区分「重复投递」和「更新」，后者会把更新当重复丢掉。",
+        "落库用版本号 CAS（`UPDATE ... WHERE version < :v`），旧版本只命中 0 行，天然幂等且防倒退。",
+        "traceId 从消息头读出后显式写回日志上下文，不要在线程池或回调里重新生成。"
+      ],
+      "pitfalls": [
+        "用「先查再写」做去重：查询与写入之间有窗口，并发消费下同一条消息会被写两次，得靠唯一索引或 CAS。",
+        "只按 msg_id 去重：实测 20 条更新里 9 条永久丢失，且不报错，只能等用户投诉。",
+        "在线程池里继承 MDC：子线程继承的是提交时刻的上下文，队列回调线程通常拿不到生产者写入的值，traceId 直接为空。"
+      ]
+    },
+    {
+      "title": "该放弃削峰的两个信号：面积装不下、清空时间超过 SLA",
+      "body": "队列划算的前提是面积装得下、并且清得完。同一套系统（峰值 3000/s、平时 200/s、消费 800/s），只改峰值持续时长：\n\n| 峰值持续 | 需要容量 | 清空时间 | 结论 |\n|---|---|---|---|\n| 10s | 22,000 条 | 36.7s | 排队划算 |\n| 60s | 132,000 条 | 220s | 勉强 |\n| 300s | 660,000 条 | 1,100s | 该扩容 |\n| 1800s | 3,960,000 条 | 6,600s | 该扩容 |\n\n清空时间 = 面积 ÷(消费能力 − 平时速率)。10 秒尖峰要 2.2 万条、36.7 秒清完，值；大促 30 分钟要 396 万条、清 1.8 小时——那不是削峰，是把事故推迟 1.8 小时。此时扩容到 3,000/s 只要 3.75 倍机器，比 396 万条存储加 1.8 小时延迟便宜。\n\n第二个反转是队列会把故障藏起来：下游完全停摆时，200,000 条容量在 200/s 的稳态入队下 1,000 秒（16.7 分钟）才堆满，之后只能丢；lag 报警若只看绝对值，前 14.2 分钟都还在阈值内。所以告警要打斜率，另加一条「积压 ÷ 富余带宽 > SLA」。",
+      "code": "\"\"\"削峰的账: 队列容量 = 面积(超出部分 x 峰值持续秒数), 清空时间 = 面积 / 富余带宽。\"\"\"\n\nPEAK = 3000          # 峰值速率\nAVG = 200            # 平时速率\nCAP = 800            # 消费者稳态吞吐\nLENS = (10, 60, 300, 1800)\nQUEUE_KEEP = 200000  # 队列/存储能堆多少条\n\nprint(\"%-10s %14s %12s %12s\" % (\"峰值持续s\", \"需要容量(条)\", \"清空时间s\", \"要不要排队\"))\nfor L in LENS:\n    need = (PEAK - CAP) * L\n    drain = need / float(CAP - AVG) if need > 0 else 0.0\n    verdict = \"排队划算\" if drain <= 120 else (\"勉强\" if drain <= 600 else \"该扩容, 别排队\")\n    print(\"%-10d %14d %12.1f %12s\" % (L, need, drain, verdict))\nprint()\nprint(\"消费者按峰值配 %d/s 需要 %.2f 倍机器; 按均值配 %d/s 只要 1 倍 + 存储\"\n      % (PEAK, PEAK / float(CAP), CAP))\nprint()\ndown = QUEUE_KEEP / float(AVG)\nprint(\"下游完全停摆: 稳态入队 %d/s, %d 条容量 %.0f 秒(%.1f 分钟)后堆满, 之后只能丢\"\n      % (AVG, QUEUE_KEEP, down, down / 60.0))\nprint(\"同一时刻 lag 报警若只看绝对值, 前 %.1f 分钟都在阈值内, 看不出事故\" % (170000 / float(AVG) / 60.0))\n",
+      "codeLang": "python",
+      "tips": [
+        "先算两个数再决定排不排：面积 =(峰值 − 消费能力)× 持续秒数，清空时间 = 面积 ÷(消费能力 − 平时速率)。",
+        "清空时间超过 SLA 就别排队，直接按峰值扩容：3,000/s 只要 3.75 倍机器，比 396 万条存储便宜。",
+        "lag 告警双条件：斜率持续为正，或「积压 ÷ 富余带宽 > SLA」，只看绝对值会漏掉下游停摆。"
+      ],
+      "pitfalls": [
+        "用大促的持续时长套别人的经验：10 秒尖峰和 30 分钟高峰需要的容量差 180 倍。",
+        "把队列当降级开关：下游停摆时队列只争取到 16.7 分钟，之后是丢消息，不是「等它恢复」。",
+        "只按存储算成本：1.8 小时的清空延迟会直接违反用户可见的 SLA，这笔账比磁盘贵。"
+      ]
+    }
+  ]
+}

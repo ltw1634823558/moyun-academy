@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.4.5.001",
+  "sections": [
+    {
+      "title": "隔离级别回答的是「读哪一版」，sqlite 直接发快照",
+      "body": "隔离级别这个名词回答的只有两件事：**这个事务读到的行是哪个版本**，以及**它什么时候放锁**。四档标准的差别只用一条序列就能量出来：一个连接改而不提交、另一个连接读（脏读）；提交后再读同一行（不可重复读）；再插一行后数行数（幻读）。\n\n实测（sqlite 3.49.1，WAL）：A 把 bal 改成 0 还没提交时，B 读到 100；B 在 `BEGIN` 里读到 100 之后，A 提交 bal=55 并插入 id=3，B 第二次仍读到 100、`count(*)` 仍是 2；B 提交后才读到 55、count 3。三档异常一个都没出现。\n\n原因在**版本**而不在级别：WAL 下写者往新页里写，读者继续读事务开始时的快照，写不覆盖读，读者也不用等写者。所以 sqlite 实际只有两种形态：显式事务里拿快照（等价快照隔离，强于 READ COMMITTED），或者每条语句一个快照（等于读已提交）。它**不提供 READ UNCOMMITTED**，读不到未提交的行。\n\n代价是：快照挡住读冲突，挡不住写冲突。两个事务从同一份快照各算出新值再写回，后提交的覆盖先提交的——第 4 节会用 1050 而不是 1100 把它量出来。",
+      "code": "import os, shutil, sqlite3, tempfile\n\nd = tempfile.mkdtemp()\nsetup = a = b = None\ntry:\n    p = os.path.join(d, \"app.db\")\n    setup = sqlite3.connect(p, isolation_level=None)\n    print(\"journal_mode:\", setup.execute(\"PRAGMA journal_mode=WAL\").fetchone()[0])\n    setup.execute(\"CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER)\")\n    setup.executemany(\"INSERT INTO acct VALUES (?, ?)\", [(1, 100), (2, 100)])\n\n    a = sqlite3.connect(p, isolation_level=None, timeout=0.2)\n    b = sqlite3.connect(p, isolation_level=None, timeout=0.2)\n\n    # 1) 脏读试探：A 改完不提交，B 能不能看见\n    a.execute(\"BEGIN IMMEDIATE\")\n    a.execute(\"UPDATE acct SET bal = 0 WHERE id = 1\")\n    print(\"A 未提交，A 自己读:\", a.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n    print(\"B 读同一行:\", b.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n\n    # 2) 可重复读 / 幻读试探：B 在同一个事务里读两次，中间 A 提交\n    b.execute(\"BEGIN\")\n    print(\"B 事务内第 1 次读:\", b.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n    a.execute(\"ROLLBACK\")\n    a.execute(\"BEGIN IMMEDIATE\")\n    a.execute(\"UPDATE acct SET bal = 55 WHERE id = 1\")\n    a.execute(\"INSERT INTO acct VALUES (3, 7)\")\n    a.execute(\"COMMIT\")\n    print(\"A 提交 bal=55 并插入 id=3\")\n    print(\"B 事务内第 2 次读:\", b.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n    print(\"B 事务内 count(*):\", b.execute(\"SELECT count(*) FROM acct\").fetchone()[0])\n    b.execute(\"COMMIT\")\n    print(\"B 提交后再读:\", b.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0],\n          \"count:\", b.execute(\"SELECT count(*) FROM acct\").fetchone()[0])\nfinally:\n    for c in (a, b, setup):\n        if c is not None:\n            c.close()\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "`BEGIN` 之后的第一条 SELECT 才决定快照起点：想在事务里连读两次同一份数据，必须先 BEGIN 再读，不是读完再补 BEGIN。",
+        "别在 sqlite 上调「读未提交」试脏读：它没有这一档，任何配置都读不到未提交的行。",
+        "并发实验必须用文件库：`PRAGMA journal_mode=WAL` 在 `:memory:` 上返回 memory，两个连接就是两个独立的库。"
+      ],
+      "pitfalls": [
+        "以为「可重复读」默认就有：连接开在 `isolation_level=None` 的自动提交模式下，两条 SELECT 之间别人提交，第二次就读到新值。",
+        "在 WAL 里开了读事务却不 COMMIT，同一个连接后续的写会拿到 database is locked，看起来像随机失败，其实是自己没放掉快照。",
+        "按「能读到别人未提交的改动」去设计补偿逻辑：sqlite 永远读不到，这段代码永远不触发，也永远测不出来。"
+      ]
+    },
+    {
+      "title": "NULL 让比较多出第三个真值：`<>` 少一行、`NOT IN` 一行不剩",
+      "body": "NULL 不是空字符串、也不是 0，它是第三个真值 **UNKNOWN**：任何比较碰到 NULL 就返回 UNKNOWN，`WHERE` 只放行 TRUE，UNKNOWN 和 FALSE 一样被丢掉。\n\n实测 t 表三行 `(1,10) (2,NULL) (3,0)`：`count(*)`=3 而 `count(v)`=2，因为 `count(列)` 跳过 NULL；`v = 10` 命中 1 行，`v <> 10` 也只命中 1 行（id=3 那个 0），id=2 两次都不算——`NULL <> 10` 是 UNKNOWN；换成 `IS NOT 10` 就变成 2 行，`IS NOT` 判的是「值不同**或**为 NULL」；`v NOT IN (10,20)` 命中 1 行，把 NULL 写进列表变成 `NOT IN (10,20,NULL)` 立刻 0 行——整个条件恒为 UNKNOWN，这就是子查询混进一个 NULL 就查不出数据的成因；`sum`=10 而 `avg`=5.0，NULL 不进分母，平均值被抬高。\n\n还有一处边界：`UNIQUE` 列插两个 NULL 不报错，`count` 变 3。",
+      "code": "-- sqlite3 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);\nINSERT INTO t (id, v) VALUES (1, 10), (2, NULL), (3, 0);\nSELECT count(*) AS n_rows, count(v) AS n_not_null FROM t;\nSELECT count(*) FROM t WHERE v = 10;\nSELECT count(*) FROM t WHERE v <> 10;\nSELECT count(*) FROM t WHERE v IS NOT 10;\nSELECT count(*) FROM t WHERE v NOT IN (10, 20);\nSELECT count(*) FROM t WHERE v NOT IN (10, 20, NULL);\nSELECT sum(v) AS s, avg(v) AS a FROM t;\nCREATE TABLE s (code TEXT UNIQUE);\nINSERT INTO s (code) VALUES ('a'), (NULL), (NULL);\nSELECT count(*) FROM s;",
+      "codeLang": "sql",
+      "tips": [
+        "拿 `count(*)` 和 `count(列)` 对一遍：两个数不相等就说明这一列有空值，比逐行 `IS NULL` 快得多。",
+        "`IS NULL` / `IS NOT NULL` 是唯一不返回 UNKNOWN 的判断，其余比较遇 NULL 全是 UNKNOWN。",
+        "平均值先想清分母：`avg(列)` 跳过 NULL，要「按总行数算」就写 `sum(列)/count(*)`。"
+      ],
+      "pitfalls": [
+        "把 `status <> 'DONE'` 当「所有没完成的」用：NULL 行被整批漏掉，报表少一行，而本地数据这一列恰好都有值。",
+        "`WHERE id NOT IN (SELECT id FROM blacklist)` 的子查询列里出现一个 NULL，整个查询恒为 UNKNOWN，返回 0 行。",
+        "给 `UNIQUE` 列连插多个 NULL 以为会冲突：sqlite（以及 MySQL、PostgreSQL）都允许多个 NULL。"
+      ]
+    },
+    {
+      "title": "执行计划里 SEARCH 与 SCAN 的分界，就是你有没有把索引写对",
+      "body": "执行计划只有两种形态：`SEARCH` 是按索引定位（走几层 B 树），`SCAN` 是从头读（读多少行就多少行）。\n\n实测 20000 行：`code = '000042'` 是 `SEARCH users USING INDEX idx_code (code=?)`；把它写成 `code = 42`，计划**还是** SEARCH，但返回 **0 行**——`code` 没声明类型（BLOB 亲和性）存的是文本 `'000042'`，文本和整数 42 不相等，隐式转换在这一层不是「把列转成数字」，而是「不转换、直接判不等」。计划没变、结果没了。\n\n真正把索引打掉的是把列包一层：`CAST(code AS INTEGER) = 42` 与 `code + 0 = 42` 都变成 `SCAN users`；`name LIKE 'user4%'` 也是 SCAN，因为默认 LIKE 大小写不敏感，用不了 BINARY 排序的索引。\n\n两招对症：别在列上做运算或转换，把转换挪到常量侧；给 LIKE 配 `COLLATE NOCASE` 索引后，同一条 LIKE 变成 `SEARCH ... idx_name_nocase (name>? AND name<?)`。时间差（20 万行、本机实测）：0.13 ms 对 11.2 ms，约 85 倍。",
+      "code": "-- sqlite3 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE users (id INTEGER PRIMARY KEY, code, name TEXT, amount INTEGER);\nINSERT INTO users (code, name, amount)\n  SELECT printf('%06d', v), 'user' || v, v % 1000\n  FROM (WITH RECURSIVE c(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM c WHERE v < 20000)\n        SELECT v FROM c);\nCREATE INDEX idx_code ON users (code);\nCREATE INDEX idx_name ON users (name);\nSELECT count(*) FROM users WHERE code = '000042';\nSELECT count(*) FROM users WHERE code = 42;\nEXPLAIN QUERY PLAN SELECT * FROM users WHERE code = '000042';\nEXPLAIN QUERY PLAN SELECT * FROM users WHERE CAST(code AS INTEGER) = 42;\nEXPLAIN QUERY PLAN SELECT * FROM users WHERE code + 0 = 42;\nEXPLAIN QUERY PLAN SELECT * FROM users WHERE name LIKE 'user4%';\nCREATE INDEX idx_name_nocase ON users (name COLLATE NOCASE);\nEXPLAIN QUERY PLAN SELECT * FROM users WHERE name LIKE 'user4%';",
+      "codeLang": "sql",
+      "tips": [
+        "看计划只看第一个词：SEARCH 是定位，SCAN 是遍历；出现 SCAN 就先检查 WHERE 左边有没有函数、运算或类型转换。",
+        "`LIKE 'abc%'` 想走索引，索引必须带 `COLLATE NOCASE`（或开 `PRAGMA case_sensitive_like`），否则大小写不敏感的 LIKE 用不了 BINARY 索引。",
+        "索引有没有被用上，`EXPLAIN QUERY PLAN` 一秒就能确认，别靠猜。"
+      ],
+      "pitfalls": [
+        "给文本列不加类型声明（写 `code` 而不是 `code TEXT`）又用数字去查：计划显示 SEARCH、索引在、结果 0 行，查半天以为是数据没写进去。",
+        "为了「兼容」在 WHERE 里写 `CAST(col AS INTEGER) = 42`：索引立刻失效，20 万行从 0.13 ms 变成 11.2 ms。",
+        "加了索引却没加 `COLLATE NOCASE`，`LIKE 'User%'` 照样全表扫，索引白建。"
+      ]
+    },
+    {
+      "title": "同一串读改写，放进显式事务和放在自动提交里结果不同",
+      "body": "隔离级别管的是**数据库**给什么保证；「先读再改再写」跨了两条语句，就归**应用层**管。同一串两步序列换种放法，结果就不一样。\n\n自动提交（`isolation_level=None`）下：步1 读到 bal 1000，步2 另一个连接提交 900，步3 再读就是 900——不可重复读；`count(*)` 1 行，别人插入并提交 id=2，再数是 2 行——幻读。每条语句各自一个快照，中间的提交对下一条可见。\n\n把同样的三步塞进 `BEGIN`：步1 读到 900 / 2 行，别人提交 700 并插入 id=3，步3 仍是 900 / 2 行，`COMMIT` 之后才看到 700 / 3 行。\n\n但快照关不掉**丢更新**：两个连接都读到 1000，各自加 50 写回，最终 1050 而不是 1100，那 50 没有报错、异常、日志。挡住它只有两条路：用 `BEGIN IMMEDIATE` 把读和写框进同一把写锁；或者把增量交给数据库——`SET bal = bal + 50` 在服务端加法，不回传旧值就没有覆盖的机会。",
+      "code": "import os, shutil, sqlite3, tempfile\n\nd = tempfile.mkdtemp()\nsetup = auto = other = None\ntry:\n    p = os.path.join(d, \"iso.db\")\n    setup = sqlite3.connect(p, isolation_level=None)\n    setup.execute(\"PRAGMA journal_mode=WAL\")\n    setup.execute(\"CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER)\")\n    setup.execute(\"INSERT INTO acct VALUES (1, 1000)\")\n\n    auto = sqlite3.connect(p, isolation_level=None, timeout=0.2)   # 每条语句各自提交\n    other = sqlite3.connect(p, isolation_level=None, timeout=0.2)  # 扮演另一个请求\n\n    # 1) 自动提交下：两次读之间别人提交，第二次就读到新值\n    print(\"步1 auto 读 bal:\", auto.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n    other.execute(\"UPDATE acct SET bal = 900 WHERE id = 1\")\n    print(\"步2 other 提交 bal=900\")\n    print(\"步3 auto 再读 bal:\", auto.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n\n    # 2) 自动提交下：两次 count(*) 之间别人插入，行数变了\n    print(\"步1 auto count:\", auto.execute(\"SELECT count(*) FROM acct\").fetchone()[0])\n    other.execute(\"INSERT INTO acct VALUES (2, 50)\")\n    print(\"步2 other 提交插入 id=2\")\n    print(\"步3 auto 再 count:\", auto.execute(\"SELECT count(*) FROM acct\").fetchone()[0])\n\n    # 3) 同一个两步序列放进显式事务：读到的是同一份快照\n    auto.execute(\"BEGIN\")\n    print(\"步1 txn 读 bal:\", auto.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0],\n          \"count:\", auto.execute(\"SELECT count(*) FROM acct\").fetchone()[0])\n    other.execute(\"UPDATE acct SET bal = 700 WHERE id = 1\")\n    other.execute(\"INSERT INTO acct VALUES (3, 5)\")\n    print(\"步2 other 提交 bal=700 并插入 id=3\")\n    print(\"步3 txn 再读 bal:\", auto.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0],\n          \"count:\", auto.execute(\"SELECT count(*) FROM acct\").fetchone()[0])\n    auto.execute(\"COMMIT\")\n    print(\"步4 提交后再读 bal:\", auto.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0],\n          \"count:\", auto.execute(\"SELECT count(*) FROM acct\").fetchone()[0])\n\n    # 4) 丢更新：两个连接各自「读-改-写」，后写的把前写的盖掉\n    other.execute(\"UPDATE acct SET bal = 1000 WHERE id = 1\")\n    ra = auto.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0]\n    rb = other.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0]\n    print(\"两个连接都读到 bal:\", ra, rb)\n    auto.execute(\"UPDATE acct SET bal = ? WHERE id = 1\", (ra + 50,))\n    other.execute(\"UPDATE acct SET bal = ? WHERE id = 1\", (rb + 50,))\n    print(\"各加 50 之后 bal:\", auto.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\nfinally:\n    for c in (auto, other, setup):\n        if c is not None:\n            c.close()\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "一个业务判断要读到几行才决定写什么，那几行和写语句就必须在同一个事务、同一把锁里。",
+        "能把计算搬进 SQL 就别搬回应用：`SET bal = bal + 50` 不会丢更新，`SET bal = 读到值 + 50` 会。",
+        "写事务用 `BEGIN IMMEDIATE` 抢锁，别用默认的 `BEGIN`：它延迟到第一条写语句才升级锁，升级失败直接就是 database is locked。"
+      ],
+      "pitfalls": [
+        "两次读之间别人提交，第二次读到新值，于是用它算出的结果和第一次看到的对不上——自动提交下的典型不可重复读。",
+        "两个请求都读到 1000、各自加 50 写回：最终 1050，少 50，没有任何报错和日志，靠对账才会发现。",
+        "拿「读的时候值没变」当并发安全的证明：快照保证读稳定，不保证写不冲突。"
+      ]
+    },
+    {
+      "title": "N+1 与长事务：两个能在监控上量出来的故障",
+      "body": "两个故障都能在监控上量出来，不用猜。\n\n**N+1**：1000 张订单，循环里每张查一次客户名，查询次数 = 1001（1 次取订单 + 1000 次取客户）；一条 JOIN 做同样的事只要 1 次查询、同样 1000 行。本地 4 ms 对 0.6 ms 看似无所谓；换成往返 0.2 ms 的库，1001 次就是 200 ms 起，表现是「没报错、就是慢」。\n\n**锁等待**：A 开 `BEGIN IMMEDIATE` 插 5000 行不提交，B 用 `timeout=0.5` 的连接去拿写锁，实测等满 619 ms 才抛 `database is locked`。B 不是立刻失败，而是**一直等到超时**，这段时间它占着线程和连接；把 10 万行导入放在一个事务的定时任务，会让写请求排队到超时。\n\npython 客户端还有个雷：默认 `isolation_level=''` 时一条 INSERT 就开了隐式事务，再手写 `BEGIN` 直接抛 `cannot start a transaction within a transaction`；要自己管事务就显式设 `isolation_level=None`。",
+      "code": "import os, shutil, sqlite3, tempfile, time\n\nd = tempfile.mkdtemp()\ncon = a = b = None\ntry:\n    p = os.path.join(d, \"shop.db\")\n    con = sqlite3.connect(p, isolation_level=None)\n    con.execute(\"PRAGMA journal_mode=WAL\")\n    con.execute(\"CREATE TABLE customer(id INTEGER PRIMARY KEY, name TEXT)\")\n    con.execute(\"CREATE TABLE orders(id INTEGER PRIMARY KEY, customer_id INTEGER, amount INTEGER)\")\n    con.executemany(\"INSERT INTO customer VALUES (?, ?)\", ((i, \"c%d\" % i) for i in range(1, 201)))\n    con.executemany(\"INSERT INTO orders(customer_id, amount) VALUES (?, ?)\",\n                    ((i % 200 + 1, i) for i in range(1, 1001)))\n\n    # 1) N+1：1000 张订单，每张单独查一次客户名\n    q = 0\n    rows = con.execute(\"SELECT id, customer_id FROM orders\").fetchall()\n    q += 1\n    names = []\n    for oid, cid in rows:\n        names.append(con.execute(\"SELECT name FROM customer WHERE id = ?\", (cid,)).fetchone()[0])\n        q += 1\n    print(\"N+1: 查询次数=%d 订单数=%d\" % (q, len(names)))\n\n    # 2) 一条 JOIN 取同样的数据\n    q = 0\n    joined = con.execute(\"SELECT o.id, c.name FROM orders o JOIN customer c ON c.id = o.customer_id\").fetchall()\n    q += 1\n    print(\"JOIN: 查询次数=%d 行数=%d\" % (q, len(joined)))\n\n    # 3) 大事务锁等待：A 开着写事务不提交，B 只能等到 busy_timeout 超时\n    a = sqlite3.connect(p, isolation_level=None, timeout=0.5)\n    b = sqlite3.connect(p, isolation_level=None, timeout=0.5)\n    a.execute(\"BEGIN IMMEDIATE\")\n    a.executemany(\"INSERT INTO orders(customer_id, amount) VALUES (?, ?)\", ((1, i) for i in range(5000)))\n    t0 = time.perf_counter()\n    try:\n        b.execute(\"BEGIN IMMEDIATE\")\n        print(\"B 拿到写锁（不该发生）\")\n    except sqlite3.OperationalError as e:\n        print(\"B 等了 %d ms: %s\" % ((time.perf_counter() - t0) * 1000, e))\n    a.execute(\"ROLLBACK\")\n\n    # 4) python 默认 isolation_level 下的隐式事务\n    c = sqlite3.connect(p)\n    print(\"默认 isolation_level=%r\" % c.isolation_level)\n    c.execute(\"INSERT INTO orders(customer_id, amount) VALUES (1, 1)\")\n    try:\n        c.execute(\"BEGIN\")\n    except sqlite3.OperationalError as e:\n        print(\"隐式事务里再 BEGIN: %s\" % e)\n    c.close()\nfinally:\n    for x in (a, b, con):\n        if x is not None:\n            x.close()\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "N+1 不用看代码就能判定：慢日志里同一个语句模板的条数与结果行数成正比，就是 N+1。",
+        "批量化只有两条路——一次 JOIN 取回，或者 `IN (...)` 批量取回后在内存里配对。",
+        "长事务要拆批：导入按 1000 行一批提交，锁占用时间就从分钟级降到毫秒级。"
+      ],
+      "pitfalls": [
+        "1000 行 1001 次查询，本地 4 ms 看不出问题，换到往返 0.2 ms 的库就是 200 ms 起。",
+        "把批量导入放在一个事务里，其他写请求全部排队到 busy_timeout 超时，报 database is locked，日志里还看不到是谁锁的。",
+        "python 默认 `isolation_level=''` 已有隐式事务，再手写 `BEGIN` 直接抛 cannot start a transaction within a transaction。"
+      ]
+    }
+  ]
+}

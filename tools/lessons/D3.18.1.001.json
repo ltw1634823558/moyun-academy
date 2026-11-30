@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.18.1.001",
+  "sections": [
+    {
+      "title": "先钉死口径：20% 是 attempt 的错误率还是 request 的错误率",
+      "body": "20% 这个数字本身不含信息，先问清三件事：分子算哪些状态码，分母是「用户请求」还是「服务端尝试」，统计窗口多长。\n\n服务端按 attempt 计数、用户按 request 计数，两边能差一个数量级。实测同一份流量：2000 个逻辑请求，单次尝试失败率 20%，客户端最多重试 4 次，最终实际尝试 2520 次（放大 1.26 倍），服务端口径算出 20.79%，用户视角只有 4/2000 = 0.20%，相差 104 倍。面板上写着 20% 时先确认它是哪一种，否则后面所有结论都建在错的分母上。\n\n第二件要确认的是重试有没有幂等键：同一段流量，无幂等键落库 2135 行、重复 135 行（6.3%），加上幂等键后重复 0 行。20% 的错误率里如果有重复提交，现象会从「报错」变成「数据翻倍」，排查方向完全不同。这也是为什么第一步永远不是看代码，而是把指标的定义钉死。",
+      "code": "\"\"\"重试放大: 服务端按 attempt 记错误率, 用户按 request 记, 两边不是一个数。\"\"\"\nimport random\n\nrandom.seed(7)\nREQ = 2000           # 逻辑请求数(用户点了几次)\nP_FAIL = 0.20        # 单次尝试的真实失败率(服务端每次尝试都记一条日志)\nP_COMMITTED = 0.25   # 失败里有 1/4 是「已落库但客户端超时」\nMAX_ATTEMPT = 4\n\nattempts = failed_attempts = 0\nrequest_failed = 0\nrows = 0                      # 没有幂等键时, 每次尝试都真的写了一行\n\nfor _ in range(REQ):\n    ok = False\n    for _ in range(MAX_ATTEMPT):\n        attempts += 1\n        if random.random() < P_FAIL:\n            failed_attempts += 1\n            if random.random() < P_COMMITTED:\n                rows += 1          # 写成功了, 但响应没回到客户端\n            continue\n        rows += 1                  # 正常成功\n        ok = True\n        break\n    if not ok:\n        request_failed += 1\n\nprint(\"逻辑请求 request = %d, 实际尝试 attempt = %d, 放大 %.2f 倍\"\n      % (REQ, attempts, attempts / REQ))\nprint(\"服务端口径(按 attempt): 失败 %d / %d = %.2f%%\"\n      % (failed_attempts, attempts, 100.0 * failed_attempts / attempts))\nprint(\"用户口径(按 request) : 失败 %d / %d = %.2f%%\"\n      % (request_failed, REQ, 100.0 * request_failed / REQ))\nprint(\"同一份流量, 两个口径差 %.0f 倍\"\n      % ((failed_attempts / attempts) / max(request_failed / REQ, 1e-9)))\nprint(\"无幂等键: 落库 %d 行, 业务单只有 %d 个, 重复 %d 行 (%.1f%%)\"\n      % (rows, REQ, rows - REQ, 100.0 * (rows - REQ) / rows))\n\n# 加幂等键: 同一个业务单号只允许落库一次\nrandom.seed(7)\nseen = set()\nrows2 = 0\nfor rid in range(REQ):\n    for _ in range(MAX_ATTEMPT):\n        if random.random() < P_FAIL:\n            if random.random() < P_COMMITTED and rid not in seen:\n                seen.add(rid)\n                rows2 += 1\n            continue\n        if rid not in seen:\n            seen.add(rid)\n            rows2 += 1\n        break\nprint(\"有幂等键: 落库 %d 行, 覆盖业务单 %d 个, 重复 %d 行\"\n      % (rows2, len(seen), rows2 - len(seen)))",
+      "codeLang": "python",
+      "tips": [
+        "先问三件事：分子含哪些状态码、分母是 request 还是 attempt、窗口多长；三个答案不同，数字就没有可比性。",
+        "重试会同时放大分母和绝对错误数：实测 2000 个请求放大成 2520 次尝试，服务端算出 20.79%，用户只感受到 0.20%。",
+        "有重试就必须有幂等键，否则「报错」会变成「重复落库」——实测无键重复 135 行，有键 0 行。"
+      ],
+      "pitfalls": [
+        "拿网关的 5xx 率当用户体验指标：网关按 attempt 计，重试成功的那次不计入失败，两个数能差 104 倍。",
+        "看到错误率升高先去查数据库：口径没定时，20% 可能只是重试把分母缩小了，数据库根本没变。",
+        "重试不加幂等键就上线：同一次提交落库两次，错误率降了，脏数据却开始成倍增长。"
+      ]
+    },
+    {
+      "title": "三层切分定位拐点：总量、按分钟、按状态码加路径",
+      "body": "口径定了，第二步是切时间。总量、按分钟、按状态码加路径，三层依次收窄，比直接 grep 报错快得多，也不会被噪音带偏。\n\n实测 6 分钟、每分钟 100 条的日志：总量 600 请求里 60 个 5xx，等于 10.0%；按分钟切开，10:01 到 10:03 全是 0.0%，10:04 起稳定跳到 20.0%——这说明是「某个时刻开始的新故障」，不是「一直有问题只是没人看」。第三层按状态码与路径聚合，540 条 200 全落在 GET /api/question/list，60 条 502 全落在 POST /api/answer/submit，范围一下从「整个服务」缩到一个写接口。\n\n判据是拐点时间：拿它去对发布记录、配置变更、流量曲线、下游公告，时间重合的那一项就是头号嫌疑。只有从头到尾都在错的持续故障，才值得跳过这一步直接查代码。",
+      "code": "#!/usr/bin/env bash\n# 三步定位: 总量口径 -> 按分钟拐点 -> 按状态码与路径收窄\nset -u\nd=$(mktemp -d)\ntrap 'rm -rf \"$d\"' EXIT\nlog=\"$d/access.log\"\n\n# 造 6 分钟日志: 每分钟 100 条, 从第 4 分钟起每 5 条有 1 条 502\nfor m in 01 02 03 04 05 06; do\n  for i in $(seq 1 100); do\n    if [ \"$m\" -ge 04 ] && [ $((i % 5)) -eq 0 ]; then\n      printf '10.0.0.9 - - [30/Nov/2026:10:%s:%02d +0800] \"POST /api/answer/submit HTTP/1.1\" 502 128 0.032\\n' \"$m\" \"$((i % 60))\"\n    else\n      printf '10.0.0.7 - - [30/Nov/2026:10:%s:%02d +0800] \"GET /api/question/list HTTP/1.1\" 200 2048 0.012\\n' \"$m\" \"$((i % 60))\"\n    fi\n  done\ndone > \"$log\"\n\necho \"== 1) 总量: 5xx 占比 ==\"\nawk '{s=$9; n++; if (s ~ /^5/) e++} END {printf \"requests=%d 5xx=%d rate=%.1f%%\\n\", n, e, 100*e/n}' \"$log\"\n\necho \"== 2) 按分钟看拐点 ==\"\nawk '{split($4, t, \":\"); m=t[2]\":\"t[3]; n[m]++; if ($9 ~ /^5/) e[m]++}\n     END {for (k in n) printf \"%s  total=%-4d 5xx=%-3d rate=%.1f%%\\n\", k, n[k], e[k]+0, 100*e[k]/n[k]}' \"$log\" | sort\n\necho \"== 3) 按状态码与路径收窄 ==\"\nawk '{print $9, $6, $7}' \"$log\" | sort | uniq -c | sort -rn | head -4",
+      "codeLang": "bash",
+      "tips": [
+        "顺序固定：先总量确认「真的变了」，再按分钟找拐点，最后按状态码 + 路径把范围缩到一个接口。",
+        "按分钟聚合时同时打印 total 和 5xx，才能分辨「错误变多」和「流量变少导致比例变高」。",
+        "拐点时间要拿去对发布记录与配置变更，时间重合的那一项才是头号嫌疑。"
+      ],
+      "pitfalls": [
+        "直接 grep ERROR 找异常栈：日志量大时先被噪音淹没，而且看不出是哪个接口在错。",
+        "只看总错误率不看分母：实测错误率从 0.1% 跳到 20% 也可能是流量骤降，接口本身一条没坏。",
+        "把日志按小时聚合：故障往往几分钟内爆发又恢复，小时粒度会把拐点抹平。"
+      ]
+    },
+    {
+      "title": "CPU 型还是等待型：看 CPU 时间与墙上时间的比值",
+      "body": "有了拐点，还要分清两类：CPU 打满，还是在等 I/O。判据是 CPU 时间与墙上时间的比值，接近 1 说明线程一直在算，远小于 1 说明时间花在等待上。\n\n实测一个回溯爆炸的正则：n=16 时 2.046 ms，n=18 涨到 8.977 ms，n=20 是 37.284 ms，n=22 是 141.330 ms，每多 2 个字符大约乘 4；同样的输入换成线性正则只要 0.007 ms 级。单次坏正则实测 wall=145.0 ms、cpu=156.2 ms，比值 1.08——线程完全没在等，就是在烧 CPU，这时候加机器能立刻缓解，但根因是那段正则的写法。\n\n反过来，比值远小于 1 说明时间花在等数据库、等下游、等锁上，加机器只会把压力转移到下一个环节。这一步判断错了，后面就会去优化一段根本不是瓶颈的代码，改完指标一点不动。",
+      "code": "\"\"\"CPU 打满: 正则回溯, 耗时随长度翻倍; 用 CPU 时间而不是墙上时间判断。\"\"\"\nimport re\nimport time\n\nbad = re.compile(r\"^(a+)+$\")\ngood = re.compile(r\"^a+$\")\n\nprint(\"%-6s %-14s %-14s\" % (\"n\", \"backtrack(ms)\", \"linear(ms)\"))\nprev = None\nfor n in (16, 18, 20, 22):\n    s = \"a\" * n + \"b\"\n    t0 = time.perf_counter(); bad.match(s); t1 = time.perf_counter()\n    good.match(s); t2 = time.perf_counter()\n    bt = (t1 - t0) * 1000\n    ratio = \"\" if prev is None else \"  x%.1f\" % (bt / prev)\n    print(\"%-6d %-14.3f %-14.6f%s\" % (n, bt, (t2 - t1) * 1000, ratio))\n    prev = bt\n\n# CPU 打满的判据: 用户态 CPU 时间接近墙上时间, 说明线程没在等 I/O\nt0w = time.perf_counter(); t0c = time.process_time()\nbad.match(\"a\" * 22 + \"b\")\nwall = (time.perf_counter() - t0w) * 1000\ncpu = (time.process_time() - t0c) * 1000\nprint(\"单次坏正则: wall=%.1f ms cpu=%.1f ms cpu/wall=%.2f\" % (wall, cpu, cpu / wall))",
+      "codeLang": "python",
+      "tips": [
+        "cpu/wall 接近 1 是 CPU 型（回溯、死循环、序列化），远小于 1 是等待型（DB、下游、锁）。",
+        "正则回溯是典型 CPU 型故障：实测每多 2 个字符耗时乘 4，从 2.046 ms 涨到 141.330 ms。",
+        "判断类型之后再决定扩容还是改代码：等待型扩容只会把压力推到下一个环节。"
+      ],
+      "pitfalls": [
+        "看到 CPU 高就去加机器：坏正则是单请求 145 ms，加机器只是让更多请求同时烧 CPU。",
+        "把平均耗时当判据：p99 才反映长尾，实测 n=22 的单次就比 n=16 慢 69 倍。",
+        "用墙上时间判断是否 CPU 密集：线程被抢占或等待时墙上时间照样涨，必须同时看 process_time。"
+      ]
+    },
+    {
+      "title": "内存型故障的判据：gc 之后还不回落才算泄漏",
+      "body": "内存型故障的判据只有一条：强制回收之后占用还不回落。缓存条目变多、对象数上涨都只是线索，不是证据。\n\n用 tracemalloc 实测一个只增不减的会话缓存：5 轮、每轮 1000 次请求，traced 从 2133 KB 一路涨到 10638 KB，每轮约 2126 KB，中间每轮都调了 gc.collect()，一次都没回落——这就是泄漏的形态，回收器没问题，是有东西一直持有引用。同一份负载只给缓存加 500 条上限（超了淘汰最老的一条），5 轮只涨 1079 KB，条目稳定在 500。\n\n对照才是关键：加上限后曲线变平，问题就锁定在无界缓存；照样涨，才去怀疑引用环、全局注册表、线程局部变量。上来就改分配逻辑，改的往往是那段无辜的代码，而真凶还在继续涨。",
+      "code": "\"\"\"内存泄漏的最小形态: 只增不减的缓存, gc 之后不回落。\"\"\"\nimport gc\nimport tracemalloc\n\ntracemalloc.start()\n\nCACHE = {}\n\n\ndef handle(req_id):\n    key = \"session:%d\" % (req_id % 5000)\n    if key not in CACHE:\n        CACHE[key] = bytearray(2048)     # 每个会话 2 KB\n    return len(CACHE)\n\n\nmarks = []\nfor rnd in range(1, 6):\n    for i in range(1000):\n        handle(rnd * 1000 + i)\n    gc.collect()                          # 强制回收, 泄漏者不受影响\n    cur, _ = tracemalloc.get_traced_memory()\n    marks.append(cur / 1024)\n    print(\"round=%d cache_entries=%d traced=%.0f KB (gc 之后)\" % (rnd, len(CACHE), cur / 1024))\n\nprint(\"5 轮涨了 %.0f KB, 每轮平均 %.0f KB, gc.collect() 没让它回落\"\n      % (marks[-1] - marks[0], (marks[-1] - marks[0]) / 4))\n\n# 对照: 同一个负载, 只给缓存加一条上限\nCACHE.clear()\ngc.collect()\nBOUND = {}\n\n\ndef handle_bounded(req_id):\n    key = \"session:%d\" % (req_id % 5000)\n    if key not in BOUND:\n        if len(BOUND) >= 500:\n            BOUND.pop(next(iter(BOUND)))  # 最朴素的淘汰\n        BOUND[key] = bytearray(2048)\n\n\nbase, _ = tracemalloc.get_traced_memory()\nfor rnd in range(5):\n    for i in range(1000):\n        handle_bounded(rnd * 1000 + i)\n    gc.collect()\ncur2, _ = tracemalloc.get_traced_memory()\nprint(\"加上限后: 条目=%d, 5 轮只涨了 %.0f KB\" % (len(BOUND), (cur2 - base) / 1024))\ntracemalloc.stop()",
+      "codeLang": "python",
+      "tips": [
+        "判据只有一条：强制 gc 后占用不回落；条目数上涨只是线索，不是证据。",
+        "对照组是必须的：同一负载只加一条容量上限，曲线立刻变平（5 轮 1079 KB vs 8505 KB）。",
+        "泄漏形态往往是「只增不减的字典」，先找全局缓存和注册表，再怀疑引用环。"
+      ],
+      "pitfalls": [
+        "看 RSS 涨就断定泄漏：分配器不归还内存也会让 RSS 只增不减，要用 tracemalloc 这类对象级数据。",
+        "不调 gc.collect() 就下结论：循环垃圾要等回收器跑，实测每轮强制回收后仍然涨才算真泄漏。",
+        "直接把缓存清空当修复：清空只是掩盖，下一次流量高峰还会涨回来，得上限或过期。"
+      ]
+    },
+    {
+      "title": "跳过第一步的代价：改完 SQL 错误率纹丝不动",
+      "body": "最常见的误判是跳过前四步直接改代码。形态：看到 20% 就断定「SQL 慢，加索引」，改完发布，错误率纹丝不动，因为真正的原因是连接池排队。\n\n实测两组数：N+1 写法 400 条语句、8.78 ms，一次 join 只要 1 条语句、0.91 ms，语句数差 400 倍而耗时只差 9.7 倍——语句数才是会被放大的量，池子吃紧时它直接换算成排队时间。连接池 10 条、每请求占 5 ms：到达速率 1.6/ms（利用率 0.8）时平均排队 0.0 ms、p95 0.0 ms；速率 3.0/ms（利用率 1.5）时平均排队 15.8 ms、p95 31.7 ms。利用率越过 1 才开始排队，这就是判据：排队时间涨而 CPU 不高，就是池子，不是索引。\n\n顺序不能反：先定口径，再切时间，再分 CPU 型与等待型，最后才动代码。改完必须回到第一步复测同一个口径，否则无法证明修好了。",
+      "code": "\"\"\"慢查询: N+1 的语句数放大; 连接池吃满后的排队时间。\"\"\"\nimport sqlite3\nimport time\n\ncon = sqlite3.connect(\":memory:\")\ncon.execute(\"CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)\")\ncon.execute(\"CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, amount INTEGER)\")\ncon.executemany(\"INSERT INTO users VALUES (?, ?)\", [(i, \"u%d\" % i) for i in range(1, 201)])\ncon.executemany(\"INSERT INTO orders VALUES (?, ?, ?)\",\n                [(i, i % 200 + 1, 10 + i % 50) for i in range(1, 2001)])\n\nN = 200\n\n\ndef n_plus_one():\n    total = 0\n    for uid in range(1, N + 1):\n        con.execute(\"SELECT name FROM users WHERE id = ?\", (uid,)).fetchone()\n        total += con.execute(\"SELECT COUNT(*) FROM orders WHERE user_id = ?\", (uid,)).fetchone()[0]\n    return total\n\n\ndef one_join():\n    rows = con.execute(\n        \"SELECT u.id, COUNT(o.id) FROM users u LEFT JOIN orders o ON o.user_id = u.id \"\n        \"WHERE u.id <= ? GROUP BY u.id\", (N,)).fetchall()\n    return sum(r[1] for r in rows)\n\n\nt0 = time.perf_counter(); a = n_plus_one(); t1 = time.perf_counter()\nb = one_join(); t2 = time.perf_counter()\nprint(\"N+1 : %d 条语句  %.2f ms  结果 %d\" % (2 * N, (t1 - t0) * 1000, a))\nprint(\"join: 1 条语句    %.2f ms  结果 %d\" % ((t2 - t1) * 1000, b))\nprint(\"语句数比 %d 倍, 耗时比 %.1f 倍\" % (2 * N, (t1 - t0) / (t2 - t1)))\n\n# 连接池只有 10 条, 每请求占 5 ms; 到达速率决定利用率, 利用率 > 1 才开始排队\nPOOL, SLOT, REQS = 10, 5.0, 200\nfor RATE in (1.6, 3.0):\n    free_at = [0.0] * POOL\n    waits = []\n    for i in range(REQS):\n        arrive = i / RATE\n        j = min(range(POOL), key=lambda k: free_at[k])\n        start = max(arrive, free_at[j])\n        waits.append(start - arrive)\n        free_at[j] = start + SLOT\n    waits.sort()\n    print(\"到达 %.1f/ms, 利用率 %.1f: 平均排队 %.1f ms, p95 %.1f ms, 最大 %.1f ms\"\n          % (RATE, RATE * SLOT / POOL, sum(waits) / len(waits),\n             waits[int(len(waits) * 0.95)], waits[-1]))",
+      "codeLang": "python",
+      "tips": [
+        "语句数比耗时更容易放大：实测 N+1 是 400 条 vs 1 条，耗时只差 9.7 倍，但池子吃紧时语句数直接换算成排队。",
+        "连接池的判据是利用率：实测 0.8 时排队 0.0 ms，1.5 时平均 15.8 ms、p95 31.7 ms。",
+        "改完必须回到第一步复测同一口径，否则无法证明修好了。"
+      ],
+      "pitfalls": [
+        "跳过口径与拐点直接加索引：真正瓶颈是连接池排队，索引加完错误率一点没降。",
+        "只看平均耗时忽略 p95：实测 p95 是平均值的 2 倍，用户投诉的正是那 5%。",
+        "把连接池调大当万能药：池子变大只是把排队推到数据库，慢查询依旧，连接数反而打满。"
+      ]
+    }
+  ]
+}

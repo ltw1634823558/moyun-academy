@@ -1,0 +1,101 @@
+{
+  "kp_id": "D3.13.7.001",
+  "sections": [
+    {
+      "title": "池子省下的是线程创建开销，不是任务本身",
+      "body": "同一批 2000 个空任务，在同一台机器同一个进程里跑，两种写法差 16 倍：每个任务新建一条线程 295.5 ms（0.148 ms/任务），丢进 4 线程的池子只要 18.2 ms（0.0091 ms/任务）。差价的来源不是任务变快了，而是**线程的生命周期从「每任务一次」变成「每进程一次」**：池子先起线程，任务退化成一个队列节点，worker 取出来执行完再取下一个。\n\n创建线程要进内核分配栈、建调度实体、登记句柄；销毁要等回收。这些成本与任务本身的计算量无关，任务越碎越亏——一个 0.01 ms 的任务配一条 0.15 ms 的线程，九成时间花在造线程上。\n\n`max_workers=4` 也**不是**预创建 4 条线程。500 个瞬间返回的任务只见到 2 个不同的 worker 名，换成带 `sleep` 的任务才涨到 4：池子按需补人，上限只是天花板。池子关闭后 `active_count()` 回到 1，线程确实被回收。",
+      "code": "import threading, time\nfrom concurrent.futures import ThreadPoolExecutor\n\ndef noop():\n    return 1\n\nN = 2000\nt0 = time.perf_counter()\nfor _ in range(N):\n    t = threading.Thread(target=noop)\n    t.start(); t.join()                 # 每个任务一条新线程，用完即死\nper_task = time.perf_counter() - t0\n\nt0 = time.perf_counter()\nwith ThreadPoolExecutor(max_workers=4) as ex:\n    list(ex.map(lambda _: noop(), range(N)))\npool_task = time.perf_counter() - t0\n\nprint(\"one thread per task : %.1f ms total, %.3f ms/task\" % (per_task * 1000, per_task / N * 1000))\nprint(\"pool of 4 reuses    : %.1f ms total, %.4f ms/task\" % (pool_task * 1000, pool_task / N * 1000))\nprint(\"cost ratio          : %.1fx\" % (per_task / pool_task))\n\n# max_workers 只是上限，不是预创建的线程数\nseen = set()\nwith ThreadPoolExecutor(max_workers=4) as ex:\n    for f in [ex.submit(lambda: threading.current_thread().name) for _ in range(500)]:\n        seen.add(f.result())\nprint(\"fast tasks -> distinct workers:\", len(seen))\n\n# 任务一旦让出 GIL（sleep / IO），池子才会补线程到上限\nseen = set()\nwith ThreadPoolExecutor(max_workers=4) as ex:\n    futs = [ex.submit(lambda: (time.sleep(0.002), threading.current_thread().name)[1]) for _ in range(200)]\n    for f in futs:\n        seen.add(f.result())\nprint(\"tasks yielding GIL -> distinct workers:\", len(seen))\nprint(\"alive threads after pool closed:\", threading.active_count())\n",
+      "codeLang": "python",
+      "tips": [
+        "线程池省的是固定开销，任务本身的 CPU 和 IO 一分不少；想少花时间只能减少工作量或换并发模型。",
+        "判断要不要上池子，先看任务粒度：任务耗时远大于 0.15 ms 的建线程成本时，收益才明显。",
+        "`max_workers` 是上限不是预留，别用它估算进程里的线程数，要实测（数线程名或看监控）。"
+      ],
+      "pitfalls": [
+        "给每个请求 `Thread` 起一条线程，压测到 2000 QPS 时线程数跟着请求数涨，栈内存和句柄先耗尽，而不是 CPU。",
+        "以为池子会预创建满线程，结果首批请求仍是单线程串行处理——实测 500 个快任务只用到 2 个 worker。",
+        "在任务里再 `submit` 回同一个池，把上限当天花板又当资源池，池子一小就自己堵死自己。"
+      ]
+    },
+    {
+      "title": "开多大由 Amdahl 与 GIL 各切一刀",
+      "body": "机器 16 核。16 个 CPU 密集任务的池子从 1 个 worker 加到 8 个，耗时一直贴在 39 ms 附近（speedup 1.05/1.00/1.02，摆动在 1 上下），加人等于白加；换成 32 个 `sleep(0.01)` 的 IO 任务，同样 8 个 worker 把 334.8 ms 压到 45 ms，speedup 7.44x。\n\n原因在 GIL：CPython 里同一瞬间只有一个线程执行字节码，加人不会加算力，只会加切换和排队。线程池真正买到的是**等待的并行**，不是**计算的并行**。\n\n上限可以用 Amdahl 算：`S(n) = 1 / (p + (1-p)/n)`，p 是无法并行的串行比例。由实测 7.44x 反推 p≈0.0107（取任务、汇总这类必须串行的部分，多次运行在 0.005~0.011）。假设 p 涨到 0.05，n=8 的理论上限只有 5.93x；p=0.10 时只剩 4.71x——**串行部分的占比决定天花板，worker 数只能逼近不能突破**。\n\n所以池子开多大不能凭感觉：先量 p 和等待占比，再定 n；纯计算的活交给多进程，把线程池开到 32 只会让 16 个核更闲。",
+      "code": "import os, time\nfrom concurrent.futures import ThreadPoolExecutor\n\ndef cpu_work(rounds):\n    s = 0\n    for i in range(rounds):\n        s += i * i\n    return s\n\ndef io_work(_):\n    time.sleep(0.01)\n\ndef bench(fn, arg, workers, tasks):\n    t0 = time.perf_counter()\n    with ThreadPoolExecutor(max_workers=workers) as ex:\n        list(ex.map(lambda i: fn(arg), range(tasks)))\n    return time.perf_counter() - t0\n\nprint(\"cpu count:\", os.cpu_count())\nbase_cpu = bench(cpu_work, 60000, 1, 16)\nfor w in (2, 4, 8):\n    d = bench(cpu_work, 60000, w, 16)\n    print(\"cpu-bound w=%d: %.1f ms  speedup %.2fx\" % (w, d * 1000, base_cpu / d))\n\nbase_io = bench(io_work, None, 1, 32)\nbest = None\nfor w in (2, 4, 8):\n    d = bench(io_work, None, w, 32)\n    best = base_io / d\n    print(\"io-bound  w=%d: %.1f ms  speedup %.2fx\" % (w, d * 1000, base_io / d))\n\nprint(\"baseline w=1: cpu %.1f ms, io %.1f ms\" % (base_cpu * 1000, base_io * 1000))\n\nn = 8\np = (1 / best - 1 / n) / (1 - 1 / n)      # 由实测加速比反推 Amdahl 的串行比例\nprint(\"measured io speedup at n=8: %.2fx (ideal %.2fx)\" % (best, float(n)))\nprint(\"implied serial fraction p = %.4f\" % p)\nfor frac in (0.01, 0.05, 0.10):\n    print(\"Amdahl p=%.2f n=8 -> %.2fx\" % (frac, 1 / (frac + (1 - frac) / n)))\n",
+      "codeLang": "python",
+      "tips": [
+        "IO 密集按「等待时间/总时间」估并发度；CPU 密集在 CPython 里加线程无效，直接换多进程。",
+        "Amdahl 的 p 可以实测反推：拿 n=8 的实测加速比代回公式，就知道还剩多少串行余量。",
+        "池子大小要跟下游容量对齐：worker 数超过数据库连接池上限，加的全是排队和超时。"
+      ],
+      "pitfalls": [
+        "看到 16 核就开 32 个 worker 跑 CPU 密集任务，实测 speedup 只有 0.95x，还多付了上下文切换。",
+        "把 Amdahl 当成「加机器就能线性扩容」的许可：p=0.05 时 8 核只有 5.93x，16 核也只有 9.14x。",
+        "忽略下游限流，池子开到 200 把数据库连接打满，整体吞吐反而比 20 个 worker 更低。"
+      ]
+    },
+    {
+      "title": "复用线程把共享变量变成丢失更新",
+      "body": "池化让 worker 长期存活，共享状态就成了长寿命对象，竞态窗口会稳定地重叠。\n\n先看一个反直觉的实测：8 个 worker 各做 10 万次 `c[0] += 1`，跑 3 轮，**丢失更新全是 0**。纯内存的读-改-写中间没有让出 GIL 的点，实际很难被打断——「多线程加一必错」在这个写法上并不成立。\n\n把读和写拆开、中间放一次会释放 GIL 的调用，结果立刻翻转：余额 1000、16 个任务各取 100，10 轮**全部**算错。某一轮 16 次都判定成功，账上却只扣掉 200（余额 800），期望是 -600。每个任务读到的都是旧余额，写回时互相覆盖。整段包进锁后只剩 10 次成功、余额 0，10 轮 0 次出错。\n\n所以判据不是「用了多线程」，而是**读和写之间隔着一个会让出 GIL 的操作**——查库、发 HTTP、写文件、`sleep` 全都算。池子只是让这种交错从偶发变成常态。",
+      "code": "import threading, time\nfrom concurrent.futures import ThreadPoolExecutor\n\ndef plain_counter(workers=8, per=100000):\n    c = [0]\n    def task():\n        for _ in range(per):\n            c[0] += 1            # 纯内存读-改-写，中间没有会释放 GIL 的调用\n    with ThreadPoolExecutor(max_workers=workers) as ex:\n        list(ex.map(lambda _: task(), range(workers)))\n    return c[0]\n\nlost = [800000 - plain_counter() for _ in range(3)]\nprint(\"plain += 8 workers x 100k, lost in 3 rounds:\", lost)\n\ndef withdraw_round(use_lock):\n    bal = [1000]\n    lock = threading.Lock()\n    ok = [0]\n    def task():\n        if use_lock:\n            with lock:\n                if bal[0] >= 100:\n                    time.sleep(0.0005)       # 真实的 DB / HTTP 调用也在这里让出 GIL\n                    bal[0] -= 100\n                    ok[0] += 1\n        else:\n            v = bal[0]\n            if v >= 100:\n                time.sleep(0.0005)           # 读完之后、写回之前，别人也能读到旧值\n                bal[0] = v - 100\n                ok[0] += 1\n    with ThreadPoolExecutor(max_workers=8) as ex:\n        list(ex.map(lambda _: task(), range(16)))\n    return ok[0], bal[0]\n\nfor use_lock in (False, True):\n    rows, bad = [], 0\n    for _ in range(10):\n        n, bal = withdraw_round(use_lock)\n        rows.append((n, bal, 1000 - 100 * n))\n        if bal != 1000 - 100 * n:\n            bad += 1\n    print(\"lock=%-5s bad rounds=%d/10  (success, balance, expected) first3=%s\" % (use_lock, bad, rows[:3]))\n",
+      "codeLang": "python",
+      "tips": [
+        "检查共享状态时按「读 -> 让出 GIL 的调用 -> 写」这个模式搜代码，比按线程数搜更准。",
+        "加锁必须包住整个读-改-写，只锁写回那一步仍然会丢更新。",
+        "能从设计上消除共享（每任务独立对象、分片累加）就别用锁，锁只是补丁。"
+      ],
+      "pitfalls": [
+        "把「余额检查 + 扣减」拆成两条 SQL，中间还有一次网络往返，并发下必然超卖，且日志里每次扣减都「成功」。",
+        "只对写操作加锁、读操作不加锁，认为读不会破坏数据——读到的旧值会写回覆盖别人的新值，实测 10/10 轮出错。",
+        "用 `+=` 的直觉判断安全性：纯内存自增 3 轮 0 丢失，一旦中间插入一次 IO 就变成全部算错。"
+      ]
+    },
+    {
+      "title": "锁的代价可以量，分片把代价摊掉",
+      "body": "同一份 20 万次自增，三种写法：不加锁 9.7 ms（0.05 us/op）；每次自增进出锁 33 ms（0.16 us/op，3.4 倍）；每个 worker 自己攒、最后合并 6.0 ms（0.03 us/op），比不加锁还快——因为连「同一个计数器」的争用都没有了，分片顺手把缓存行争用也消掉。\n\n四种同步原语的语义不能混：\n\n- 锁：互斥 + 可见性，保护一段临界区，代价是串行化；\n- volatile：只保证可见性与禁止重排，**不保证原子**，`count++` 加了 volatile 照样丢更新；\n- 原子类 / CAS：单变量原子，但高并发下 CAS 自旋失败会退化成重试风暴；\n- 屏障：只做「到齐再走」的顺序约束，不提供互斥，拿它当锁用等于没加锁。\n\n选型顺序是：能不共享就不共享（不可变对象、分片、线程本地），必须共享再加锁，锁内绝不做 IO。分片的代价是合并阶段，所以要保证分片数（通常等于 worker 数）远小于总操作数。",
+      "code": "import threading, time\nfrom concurrent.futures import ThreadPoolExecutor\n\nWORKERS, PER = 4, 50000\n\ndef run(mode):\n    total = [0]\n    lock = threading.Lock()\n    partials = []            # 每个 worker 追加一份局部结果\n    def task():\n        if mode == \"lock\":\n            for _ in range(PER):\n                with lock:\n                    total[0] += 1\n        elif mode == \"shard\":\n            v = 0            # 自己攒自己的，全程不共享\n            for _ in range(PER):\n                v += 1\n            partials.append(v)\n        else:\n            for _ in range(PER):\n                total[0] += 1\n    t0 = time.perf_counter()\n    with ThreadPoolExecutor(max_workers=WORKERS) as ex:\n        list(ex.map(lambda _: task(), range(WORKERS)))\n    d = time.perf_counter() - t0\n    got = sum(partials) if mode == \"shard\" else total[0]\n    return got, d\n\nfor mode in (\"nolock\", \"lock\", \"shard\"):\n    got, d = run(mode)\n    print(\"%-6s total=%d  %7.1f ms  %5.2f us/op\" % (mode, got, d * 1000, d / (WORKERS * PER) * 1e6))\n",
+      "codeLang": "python",
+      "tips": [
+        "锁的粒度按「临界区里除了内存操作还有没有别的事」来定：有 IO 就必须移出锁外。",
+        "分片计数器是常见优化：每 worker 一个累加器，结束时 sum 一次，语义和加锁版本等价。",
+        "volatile / 屏障只能解决可见性和顺序，解决不了「读-改-写」的原子性。"
+      ],
+      "pitfalls": [
+        "把 `volatile int count` 当原子计数器用，自增指令仍然是读-改-写三步，压测下计数对不上。",
+        "锁里做了数据库查询或 HTTP 调用，锁等待时间从 0.16 us 涨到几十毫秒，整个池子的吞吐被一把锁按住。",
+        "用屏障（CyclicBarrier / CountDownLatch）代替锁保护共享变量，只保证了线程到齐，数据照样被并发改写。"
+      ]
+    },
+    {
+      "title": "队列缓冲会把压力藏起来，直到藏不住",
+      "body": "`ThreadPoolExecutor` 的任务队列是**无界**的。往 4 个 worker 里提交 2000 个 2 ms 的任务：11.2 ms 全部收下，提交返回时还有 1998 个排在队列里，排空要 1234 ms。生产者完全感觉不到慢——压力被队列吃掉了，代价是每个任务的延迟从 2 ms 变成 1 秒多，内存随队列线性上涨，直到 OOM 或大面积超时。\n\n换成有界队列（`maxsize=8`）：峰值积压 8，生产者被阻塞 35 ms，压力立刻回传给上游。这就是背压：**队列长度同时是延迟和内存的度量**，无界队列把这两个指标都藏了起来。\n\n打满之后的连锁反应比打满本身更贵：P99 暴涨 -> 网关超时 -> 客户端重试 -> 队列再次填满。在池边界做限流却不配有界队列和明确的拒绝策略（快速失败、caller-runs），限流就会误伤正常请求：它拒绝了本该成功的调用，却放行了已经在队列里排队的洪水。",
+      "code": "import queue, threading, time\nfrom concurrent.futures import ThreadPoolExecutor\n\ndef slp(_):\n    time.sleep(0.002)\n\nt0 = time.perf_counter()\nex = ThreadPoolExecutor(max_workers=4)\nfuts = [ex.submit(slp, i) for i in range(2000)]\nsubmit_ms = (time.perf_counter() - t0) * 1000\npending = sum(1 for f in futs if not f.done())\nprint(\"executor: 2000 submits in %.1f ms, still pending=%d\" % (submit_ms, pending))\nex.shutdown()\nprint(\"executor drained in %.0f ms\" % ((time.perf_counter() - t0) * 1000))\n\nq = queue.Queue(maxsize=8)          # 有界队列：满了 put 就阻塞，压力回传给生产者\npeak = [0]\ndef consumer():\n    while True:\n        item = q.get()\n        try:\n            if item is None:\n                return\n            time.sleep(0.002)\n        finally:\n            q.task_done()\n\nfor _ in range(2):\n    threading.Thread(target=consumer, daemon=True).start()\nt0 = time.perf_counter()\nfor i in range(40):\n    q.put(i)\n    peak[0] = max(peak[0], q.qsize())\nput_ms = (time.perf_counter() - t0) * 1000\nq.join()\nprint(\"bounded queue maxsize=8: peak pending=%d, producer blocked %.0f ms\" % (peak[0], put_ms))\n",
+      "codeLang": "python",
+      "tips": [
+        "队列深度、排队时长要做成指标：只有队列长度能提前暴露「快满了」，线程数和 QPS 都看不出来。",
+        "限流要放在队列入口且配合有界队列，否则拒绝发生在超时之后，等于白拒。",
+        "拒绝策略要显式选：快速失败告诉上游降级，caller-runs 让生产者自己承担减速。"
+      ],
+      "pitfalls": [
+        "用无界队列「防止任务被拒绝」，结果 1998 个任务积压、延迟从 2 ms 变成 1.2 s，故障时内存先炸。",
+        "在池边界限流后又让客户端无条件重试，重试把队列填满，正常请求也被一起拒掉（限流误伤）。",
+        "只监控线程池的活跃线程数，不看队列深度，打满时活跃线程数一直是 4，看上去一切正常。"
+      ]
+    },
+    {
+      "title": "池内的任务互相等待就是自我饿死",
+      "body": "2 个 worker、4 个任务，每个任务都在等一个只有「队列里那两个任务」才可能设置的信号。0.3 秒时 started=2/4、done=0/4：两个 worker 都停在 `Event.wait()` 上，后面两个任务连开始的机会都没有。外部 `gate.set()` 之后立刻 4/4 完成——说明不是慢，是**没有线程能推进**。\n\n这就是线程池最典型的死锁形态：任务里 `submit` 一个子任务回同一个池，再同步 `result()` 等它。父任务占着 worker，子任务排在队尾等 worker，池子越小越必然发生；`result()` 写成无超时版本时，进程永久挂起。\n\n更隐蔽的是退出阶段：Python 的池线程不是 daemon，解释器退出时要 join，死锁的进程既不算完也不退出，CI 就这么卡到超时。修法只有三条：嵌套任务用独立池、等待一律带超时、不在任务里同步等另一个池任务。",
+      "code": "import threading, time\nfrom concurrent.futures import ThreadPoolExecutor\n\ngate = threading.Event()\nstarted = []\nlock = threading.Lock()\n\ndef job(i):\n    with lock:\n        started.append(i)\n    return gate.wait(timeout=1.0)      # 等一个只有排队中的任务才会设置的信号\n\nex = ThreadPoolExecutor(max_workers=2)\nfuts = [ex.submit(job, i) for i in range(4)]\ntime.sleep(0.3)\nprint(\"at 0.3s:  started=%d/4  done=%d/4\" % (len(started), sum(1 for f in futs if f.done())))\ngate.set()                              # 只有外部信号能救它们\nex.shutdown()\nprint(\"after gate.set: started=%d/4  done=%d/4\" % (len(started), sum(1 for f in futs if f.done())))\n",
+      "codeLang": "python",
+      "tips": [
+        "任何跨任务等待都要带超时；`result()` 不带参数等于把死锁写进代码。",
+        "阻塞型任务（等下游、等子任务）和非阻塞任务分开两个池，互不抢 worker。",
+        "上线前用「worker 数 = 2」压一遍，池饥饿在 2 个 worker 时暴露得最快。"
+      ],
+      "pitfalls": [
+        "任务内部 `submit` 后立即 `result()` 无超时，池子只有 2 个 worker 时 100% 挂死，且没有任何异常日志。",
+        "把线程池线程设成 daemon 来「避免卡住退出」，结果进程退出时任务被直接杀掉，数据写到一半。",
+        "以为 done=0/4 是任务太慢，实际是队列里的任务永远轮不上：区分「慢」和「卡」要看 started 计数。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,86 @@
+{
+  "kp_id": "D3.13.5.001",
+  "sections": [
+    {
+      "title": "竞态的真实形态：40 万次自增，只活下来 10.6 万",
+      "body": "`box[0] = inc(box[0])` 看着是一次自增，实际是三步：读 `box[0]`、调 `inc()` 算新值、写回。CPython 只在函数入口、循环回跳这类位置检查切换标志，`inc()` 的入口正好卡在「读」和「写」之间——别的线程插进来，读到的还是旧值，两次自增只剩一次。\n\n8 线程各 5 万次、把 `sys.setswitchinterval` 压到 1 微秒，多轮实测只拿到 9.4 万~11.6 万，40 万次里丢掉 **71%~76%**。丢得这么稳定才是关键：不是偶发，是**每次切换都在丢**。\n\n对照组：换成 `box[0] += 1`，同样 8 线程 40 万次，两轮都是精确的 400000，**一次没丢**。不是它原子，是读-算-写落在同一段字节码里、中间没有检查点，碰巧没被打断。把「碰巧」当「保证」就是这类 bug 的起点：中间插一个函数调用，立刻回到 73%。\n\n要解决的不是「这行代码长不长」，而是**谁能保证「读-算-写」三段之间不被打断**。",
+      "code": "import sys\nimport threading\nimport time\n\n# 把线程切换间隔压到 1 微秒（默认 5 毫秒），人为放大切换窗口\nsys.setswitchinterval(1e-6)\n\nTHREADS, PER = 8, 50000\nEXPECT = THREADS * PER\n\n\ndef inc(v):\n    return v + 1\n\n\ndef race(work):\n    ts = [threading.Thread(target=work) for _ in range(THREADS)]\n    t0 = time.perf_counter()\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return time.perf_counter() - t0\n\n\n# 形态一：读在函数调用外面，写在调用之后 —— inc() 的入口就是切换点\nfor r in range(2):\n    box = [0]\n\n    def via_call():\n        for _ in range(PER):\n            box[0] = inc(box[0])\n\n    wall = race(via_call)\n    lost = EXPECT - box[0]\n    # 实测多轮 got 9.4 万~11.6 万，lost_pct 71~76\n    print(\"via_call round\", r, \"got\", box[0], \"lost\", lost,\n          \"lost_pct %.1f\" % (lost * 100 / EXPECT), \"wall %.2fs\" % wall)\n\n# 形态二：读-算-写落在同一段字节码里，碰巧没有检查点\nfor r in range(2):\n    box = [0]\n\n    def via_iadd():\n        for _ in range(PER):\n            box[0] += 1\n\n    wall = race(via_iadd)\n    lost = EXPECT - box[0]\n    # 实测两轮都是 got 400000，lost 0\n    print(\"via_iadd round\", r, \"got\", box[0], \"lost\", lost,\n          \"lost_pct %.1f\" % (lost * 100 / EXPECT), \"wall %.2fs\" % wall)",
+      "codeLang": "python",
+      "tips": [
+        "复现竞态要主动放大窗口：`sys.setswitchinterval(1e-6)` + 多线程 + 几十万次循环，缺一样都常常跑不出来。",
+        "判断有没有竞态，问的是「读和写之间能不能插进别的线程」，不是「这一行有多短」。",
+        "对照组和实验组要一起写：只看到 `+=` 不丢，很容易得出「有 GIL 不用管」的错误结论。"
+      ],
+      "pitfalls": [
+        "用默认 5 毫秒切换间隔跑同一段代码，三轮常常一次不丢，于是把「这次没复现」当成「不存在」。",
+        "把自增写在函数里（`def bump(slot): slot[0] += 1`）反而丢不了——切换点在函数入口，读和写都在入口之后；换个写法就丢七成，结论完全相反。",
+        "以为 CPython 的 `+=` 不丢就是线程安全，换 Jython、free-threading 构建或 Java 的 `volatile int` 后同一个写法立刻丢一半以上。"
+      ]
+    },
+    {
+      "title": "CAS 循环：一条指令换掉一把锁，账记在重试率上",
+      "body": "CAS 的语义只有一句：`cas(期望值, 新值)` 在「当前值仍等于期望值」时写入新值并报告成功，否则一个字节都不改；比较和写入不可分割，硬件上是一条 `CMPXCHG` 或 `LL/SC` 指令。\n\n写成循环就是无锁自增：读当前值 → 算新值 → CAS；失败就重读重来。代码里 `cas()` 用一把锁模拟「比较并写入」这一步（Python 没有硬件 CAS），其余逻辑写在锁外。实测 8 线程 40 万次自增，结果精确等于 400000，但**尝试了 52 万~62 万次，24%~35% 是白干的重试**。\n\n对照：同样工作量改用普通互斥锁、8 线程抢要 1.1~1.2 秒；CAS 循环 3~4 秒，慢 2~4 倍。这不是 CAS 的性质，是「用一把锁加解释器层忙等模拟一条硬件指令」的代价；下一节实测 `AtomicInteger` 自增 5 ns 上下。\n\n要记的是：**锁把等待交给调度器，线程阻塞、让出 CPU；CAS 把等待变成重试，占着 CPU 空转**。冲突少时几乎不额外花钱，冲突多时重试随线程数上涨、吞吐反降。",
+      "code": "import sys\nimport threading\nimport time\n\nsys.setswitchinterval(1e-6)\n\nTHREADS, PER = 8, 50000\nEXPECT = THREADS * PER\n\n\nclass Cell:\n    \"\"\"用一把锁模拟 CPU 的 CAS 指令：比较与写入这一步不可分割。\"\"\"\n\n    __slots__ = (\"v\", \"lk\")\n\n    def __init__(self, v=0):\n        self.v = v\n        self.lk = threading.Lock()\n\n\ndef load(cell):\n    with cell.lk:\n        return cell.v\n\n\ndef cas(cell, expect, new):\n    with cell.lk:\n        if cell.v == expect:\n            cell.v = new\n            return True\n        return False\n\n\ncell = Cell(0)\nfails = [0]\nflk = threading.Lock()\n\n\ndef cas_loop():\n    local = 0\n    for _ in range(PER):\n        while True:\n            old = load(cell)                 # 读\n            if cas(cell, old, old + 1):      # 算新值 + 比较并写\n                break\n            local += 1                       # 有人插队：重读重来\n    with flk:\n        fails[0] += local\n\n\nt0 = time.perf_counter()\nts = [threading.Thread(target=cas_loop) for _ in range(THREADS)]\nfor t in ts:\n    t.start()\nfor t in ts:\n    t.join()\ncas_wall = time.perf_counter() - t0\n\nattempts = EXPECT + fails[0]\n# 实测 value 400000 attempts 52万~62万 retry_pct 24~35 wall 3~4s\nprint(\"cas loop : value\", cell.v, \"expect\", EXPECT, \"attempts\", attempts,\n      \"retry_pct %.1f\" % (fails[0] * 100 / attempts), \"wall %.2fs\" % cas_wall)\n\nlocked = [0]\nlock = threading.Lock()\n\n\ndef lock_loop():\n    for _ in range(PER):\n        with lock:\n            locked[0] += 1\n\n\nt0 = time.perf_counter()\nts = [threading.Thread(target=lock_loop) for _ in range(THREADS)]\nfor t in ts:\n    t.start()\nfor t in ts:\n    t.join()\nlock_wall = time.perf_counter() - t0\n\n# 实测 lock wall 1.1~1.2s，cas/lock 2~4x\nprint(\"lock     : value\", locked[0], \"wall %.2fs\" % lock_wall,\n      \"cas/lock %.0fx\" % (cas_wall / lock_wall))",
+      "codeLang": "python",
+      "tips": [
+        "CAS 是乐观的：默认没人抢，抢了才发现，然后重来；锁是悲观的，先占住再说。",
+        "重试率是判断争用的最直接指标：失败尝试/总尝试超过 30%，就说明这个热点要么该换设计，要么该拆分。",
+        "CAS 循环里只放「读值、算新值、比较并写」三件事，任何 I/O、日志、加锁都会把重试窗口拉长。"
+      ],
+      "pitfalls": [
+        "在 CAS 循环体内做有副作用的动作（打日志、写审计、扣库存），重试时副作用跟着重复执行，变成重复扣款。",
+        "把「失败就重试」写成无界循环，超高争用下退化成活锁：所有线程都在重试，吞吐趋近于 0，且没有超时点。",
+        "以为有了原子类就不用管复合条件：`if (map.get(k) == null) counter.increment()` 这种两步判断，原子类保护不了。"
+      ]
+    },
+    {
+      "title": "ABA：值回来了，身份没回来",
+      "body": "ABA 是 CAS 最阴的一种失败：值看回去一模一样，中间的世界已经换了一轮。\n\n栈 A→B→C。T1 想 pop：读到 `top = A`、`A.next = B`，被切走。T2 跑完 pop A、pop B，又把 A 推回栈顶（对象池复用正是这么干的），栈变成 A→C，版本号从 3 变成 6。T1 回来执行 `cas(A, B)`：栈顶确实还是 A，CAS 通过，栈顶被设成 B——可 B 早被弹走并复用，刚推回去的 A 又被这次写覆盖，直接泄漏。\n\n代码把这段交错手工演了一遍（固定调度，不靠运气）：不加版本号时 `cas` 返回 True，pop 序列 `['A', 'B', 'B']`，B 被弹两次，栈里剩 `B-C`；加版本号后 `cas` 返回 False，pop 序列 `['A', 'B']`，栈里剩 `A-C`，T1 重读重试才轮到 C。\n\n要不要版本号，看 CAS 保护的是「值」还是「身份」。计数加法天然免疫 ABA。指针、节点、连接、槽位这类身份型状态必须带 tag；对象池、free-list、把同一对象重新入栈，在有 GC 的语言里照样造出 ABA。",
+      "code": "class Node:\n    __slots__ = (\"name\", \"next\")\n\n    def __init__(self, name, nxt=None):\n        self.name = name\n        self.next = nxt\n\n    def __str__(self):\n        return self.name\n\n\nclass Stack:\n    \"\"\"Treiber 栈：cas 可以只比栈顶指针，也可以连版本号一起比。\"\"\"\n\n    def __init__(self):\n        self.top = None\n        self.ver = 0\n\n    def cas(self, expect, new, ver=None):\n        if self.top is not expect:\n            return False\n        if ver is not None and self.ver != ver:\n            return False\n        self.top = new\n        self.ver += 1\n        return True\n\n    def push(self, node, tagged):\n        while True:\n            old, ver = self.top, self.ver\n            node.next = old\n            if self.cas(old, node, ver if tagged else None):\n                return\n\n    def pop(self, tagged):\n        while True:\n            old, ver = self.top, self.ver\n            if old is None:\n                return None\n            if self.cas(old, old.next, ver if tagged else None):\n                return old\n\n    def dump(self):\n        out, cur = [], self.top\n        while cur is not None:\n            out.append(str(cur))\n            cur = cur.next\n        return \"-\".join(out) if out else \"(empty)\"\n\n\ndef scenario(tagged):\n    a, b, c = Node(\"A\"), Node(\"B\"), Node(\"C\")\n    st = Stack()\n    for node in (c, b, a):\n        st.push(node, tagged)        # 栈顶 A -> B -> C\n    top1, ver1 = st.top, st.ver      # T1 读到快照就被切走\n    nxt1 = top1.next                 # A.next 是 B\n\n    # T2 完整跑完一轮：pop A、pop B，再把 A 推回去（对象复用）\n    first = st.pop(tagged)\n    second = st.pop(tagged)\n    st.push(a, tagged)\n\n    # T1 回来，用陈旧快照做 CAS：想把栈顶从 A 改成 B\n    ok = st.cas(top1, nxt1, ver1 if tagged else None)\n    pops = [str(first), str(second)]\n    if ok:\n        pops.append(str(nxt1))\n    return ok, pops, st.dump()\n\n\n# 实测 tagged=False: cas_ok True  pops ['A', 'B', 'B']  stack B-C\n#      tagged=True : cas_ok False pops ['A', 'B']       stack A-C\nfor tagged in (False, True):\n    ok, pops, dump = scenario(tagged)\n    print(\"tagged=\", tagged, \"cas_ok\", ok, \"pops\", pops, \"stack\", dump)",
+      "codeLang": "python",
+      "tips": [
+        "解药是一条 CAS 里最便宜的东西：值旁边塞一个版本号，比较时一起比，成本几乎为零。",
+        "先问「状态能不能在中间回到完全相同的值」：能，就必须带 tag，别靠代码审查。",
+        "复现 ABA 别等随机调度，把交错步骤手工写死，输出才稳定、才能解释给别人听。"
+      ],
+      "pitfalls": [
+        "只比指针不比版本号，在连接池、对象池、复用缓冲区的系统里几乎必然踩：同一个指针值代表两个不同生命周期的对象。",
+        "版本号用 int 又不处理回绕，高频更新下几十亿次之后 ABA 会重新出现。",
+        "以为「我用的语言有 GC」就不会有 ABA，结果翻车在无锁栈把同一节点重新入栈的场景上。"
+      ]
+    },
+    {
+      "title": "volatile 保可见不保原子，原子类用一条 CAS 换掉锁",
+      "body": "`volatile` 只承诺可见性与有序性：写之前的操作不会被重排到写之后，读到的一定是最新值；它**不承诺原子性**。`vol++` 是读-加-写三步，8 线程各 20 万次共 160 万次，实测只落下 62.9 万~67.6 万次，丢掉 57%~61%，墙钟 36~38ms——和第一节同一个病。\n\n同一份工作量换 `synchronized`：160 万次一次不丢，103~124ms；换 `AtomicInteger.incrementAndGet()`：同样一次不丢，30~32ms，快 3~4 倍，因为它内部只有一条 CAS 重试循环，没有 monitor 进出与阻塞唤醒。\n\n单线程每次操作成本（本机实测）：普通写 0.9~1.2 ns、volatile 写 2.2~3.4 ns、原子自增 5.2~5.7 ns、`synchronized` 自增 9.2~9.4 ns。四个台阶对应四种承诺：普通写什么都不保证；volatile 保证顺序与可见，每次写付一次内存屏障；CAS 保证原子、还要应付重试；`synchronized` 再加排他、可重入与阻塞等待。\n\n选型有判据了：一写多读的开关位用 `volatile`；计数、累加、状态单点转移用原子类；「多个变量一起变」才上锁。",
+      "code": "// 文件名必须是 X.java：单文件启动器 java X.java 要求 public 类名与文件名一致\nimport java.util.concurrent.atomic.AtomicInteger;\n\npublic class X {\n    static volatile int vol = 0;\n    static int synced = 0;\n    static int plain = 0;\n    static final Object LOCK = new Object();\n    static final AtomicInteger atom = new AtomicInteger(0);\n    static final int THREADS = 8;\n    static final int PER = 200_000;\n\n    interface Body { void run() throws Exception; }\n\n    static long runAll(Body b) throws Exception {\n        Thread[] ts = new Thread[THREADS];\n        for (int i = 0; i < THREADS; i++) {\n            ts[i] = new Thread(() -> {\n                try { b.run(); } catch (Exception e) { throw new RuntimeException(e); }\n            });\n        }\n        long t0 = System.nanoTime();\n        for (Thread t : ts) t.start();\n        for (Thread t : ts) t.join();\n        return (System.nanoTime() - t0) / 1_000_000;\n    }\n\n    public static void main(String[] args) throws Exception {\n        final int expect = THREADS * PER;\n\n        long ms = runAll(() -> { for (int i = 0; i < PER; i++) vol++; });\n        // 实测 got 62.9万~67.6万 / 1600000 lost 92.4万~97.1万 wall 36~38ms\n        System.out.println(\"volatile++     got \" + vol + \" / \" + expect + \"  lost \"\n                + (expect - vol) + \"  wall \" + ms + \"ms\");\n\n        ms = runAll(() -> { for (int i = 0; i < PER; i++) { synchronized (LOCK) { synced++; } } });\n        // 实测 got 1600000 / 1600000 lost 0 wall 103~124ms\n        System.out.println(\"synchronized   got \" + synced + \" / \" + expect + \"  lost \"\n                + (expect - synced) + \"  wall \" + ms + \"ms\");\n\n        ms = runAll(() -> { for (int i = 0; i < PER; i++) atom.incrementAndGet(); });\n        // 实测 got 1600000 / 1600000 lost 0 wall 30~32ms\n        System.out.println(\"AtomicInteger  got \" + atom.get() + \" / \" + expect + \"  lost \"\n                + (expect - atom.get()) + \"  wall \" + ms + \"ms\");\n\n        final int N = 5_000_000;\n        long t0 = System.nanoTime();\n        for (int i = 0; i < N; i++) plain = i;\n        long t1 = System.nanoTime();\n        System.out.printf(\"plain write      %.2f ns/op  (plain=%d)%n\", (t1 - t0) / (double) N, plain);\n\n        t0 = System.nanoTime();\n        for (int i = 0; i < N; i++) vol = i;\n        t1 = System.nanoTime();\n        System.out.printf(\"volatile write   %.2f ns/op  (vol=%d)%n\", (t1 - t0) / (double) N, vol);\n\n        t0 = System.nanoTime();\n        for (int i = 0; i < N; i++) atom.incrementAndGet();\n        t1 = System.nanoTime();\n        System.out.printf(\"atomic incr      %.2f ns/op  (atom=%d)%n\", (t1 - t0) / (double) N, atom.get());\n\n        t0 = System.nanoTime();\n        for (int i = 0; i < N; i++) { synchronized (LOCK) { synced++; } }\n        t1 = System.nanoTime();\n        System.out.printf(\"sync block incr  %.2f ns/op  (synced=%d)%n\", (t1 - t0) / (double) N, synced);\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "volatile 的正当用法是「发布标志」：先写数据，再写 flag；读方先读 flag 再读数据，靠的正是 release/acquire 语义。",
+        "`AtomicBoolean.compareAndSet(false, true)` 是最便宜的一次性闸门，做「只初始化一次」比 `synchronized` 合适得多。",
+        "原子类只提供零星几个复合操作（`incrementAndGet`、`getAndAdd`、`compareAndSet`），超出这些的组合逻辑就得上锁。"
+      ],
+      "pitfalls": [
+        "用 volatile 修饰计数器当作省锁手段：8 线程 160 万次丢 57%~61%，这是最容易在线上复现的一类事故。",
+        "以为 volatile 保护的是「一组字段」：它只约束单个变量的读写顺序，两个 volatile 字段之间没有任何整体性。",
+        "把 `synchronized` 加在方法上却忘了方法里还有 I/O，一次 5ms 的日志把 9.3 ns 的临界区放大六个数量级，吞吐被单点串行拖死。"
+      ]
+    },
+    {
+      "title": "可扩展性算账：Amdahl 的天花板、伪共享的行、线程池与背压",
+      "body": "Amdahl：`S(n) = 1 / (s + (1-s)/n)`，s 是只能串行的比例。s=0.05 时 8 线程上限 5.9 倍；s=0.5 时 8 线程只剩 1.8 倍。**串行比例就是天花板，加核只能逼近 1/s**。\n\n实测：同一个加锁计数器、固定 40 万次，1 线程和 8 线程的墙钟都在 0.07 秒上下，加速比 0.7~1.2 倍，等于没加速。并行部分是同一把全局锁，根本没并行——Amdahl 默认并行部分零争用，这个假设在共享锁面前直接失效。\n\n伪共享是同一件事在缓存行粒度上的版本：8 个核各写同一行里的独立变量，每次写都要抢整行。按 80 ns 行转移、0.6 ns 独占写推算：共享一行合计约 12.5M 次/秒，各自独占一行合计约 13333M 次/秒。修法是隔离：补 padding、按 64 字节对齐（`@Contended`、`alignas(64)`）。\n\n线程池打满是「并行度算错」：4 线程的池，16 个任务各自向同一个池提交子任务并同步等结果，子任务永远排在后面，**16 个全部超时，墙钟 2.0~2.2 秒**。限流误伤是近亲：按线程数配令牌，却让共享队列里的请求互相等。\n\n背压是反面：无界队列让 producer 0.002 秒塞完 2000 条、峰值 2000 条；有界 `maxsize=8` 时 producer 被压到 1.14~1.17 秒、峰值 8。丢不丢数据是策略，**积压有没有上限是安全问题**。",
+      "code": "import queue\nimport threading\nimport time\nfrom concurrent.futures import ThreadPoolExecutor, TimeoutError\n\n\ndef amdahl(s, n):\n    \"\"\"加速比 S(n) = 1 / (s + (1-s)/n)\"\"\"\n    return 1.0 / (s + (1.0 - s) / n)\n\n\nprint(\"Amdahl: 串行占比 s 决定天花板\")\nfor s in (0.01, 0.05, 0.10, 0.50):\n    print(\"  s=%.2f  \" % s + \"  \".join(\"n=%d:%.1fx\" % (n, amdahl(s, n))\n                                      for n in (1, 2, 4, 8, 16)))\n\nTOTAL = 400_000\nLOCK = threading.Lock()\n\n\ndef scale(n):\n    counter = [0]\n\n    def body():\n        for _ in range(TOTAL // n):\n            with LOCK:\n                counter[0] += 1\n\n    ts = [threading.Thread(target=body) for _ in range(n)]\n    t0 = time.perf_counter()\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return time.perf_counter() - t0, counter[0]\n\n\nbase = None\nprint(\"实测: 同一个加锁计数器，固定 40 万次总操作\")\nfor n in (1, 2, 4, 8):\n    wall, got = scale(n)\n    base = base or wall\n    # 实测 n=1~8 墙钟都约 0.07s，加速比 0.7~1.2x\n    print(\"  n=%d wall %.3fs speedup %.2fx count %d\" % (n, wall, base / wall, got))\n\nLINE_NS, OWN_NS = 80.0, 0.6\nprint(\"伪共享模型(行转移 %.0fns、独占写 %.1fns): 8 核共享一行合计 %.1fM ops/s，\"\n      \"各自独占一行合计 %.0fM ops/s\"\n      % (LINE_NS, OWN_NS, 1e3 / LINE_NS, 8 * 1e3 / OWN_NS))\n\n# 线程池打满：任务内部向同一个池提交子任务并同步等结果\npool = ThreadPoolExecutor(max_workers=4)\n\n\ndef outer(i):\n    try:\n        pool.submit(time.sleep, 0.2).result(timeout=0.5)\n        return \"OK\"\n    except TimeoutError:\n        return \"TIMEOUT\"\n\n\nt0 = time.perf_counter()\nfuts = [pool.submit(outer, i) for i in range(16)]\nres = [f.result() for f in futs]\nwall = time.perf_counter() - t0\npool.shutdown(wait=False)\n# 实测 TIMEOUT 16 / 16，wall 2.0~2.2s\nprint(\"pool starvation: TIMEOUT %d / %d wall %.2fs\"\n      % (sum(1 for x in res if x == \"TIMEOUT\"), len(res), wall))\n\n\ndef run_queue(bounded):\n    q = queue.Queue(maxsize=8) if bounded else queue.Queue()\n    n, peak, p_done = 2000, [0], [0.0]\n    t0 = time.perf_counter()\n\n    def producer():\n        for i in range(n):\n            q.put(i)\n            if q.qsize() > peak[0]:\n                peak[0] = q.qsize()\n        p_done[0] = time.perf_counter() - t0\n\n    def consumer():\n        for _ in range(n):\n            q.get()\n            time.sleep(0.0002)\n\n    tp = threading.Thread(target=producer)\n    tc = threading.Thread(target=consumer)\n    tp.start()\n    tc.start()\n    tp.join()\n    tc.join()\n    # 实测 bounded8: producer 1.14~1.17s / 总 1.17s peak 8；unbounded: 0.002s / 1.15s peak 2000\n    print(\"%-10s producer_done %.3fs consumer_done %.3fs peak_queue %d\"\n          % (\"bounded8\" if bounded else \"unbounded\", p_done[0],\n             time.perf_counter() - t0, peak[0]))\n\n\nrun_queue(True)\nrun_queue(False)",
+      "codeLang": "python",
+      "tips": [
+        "Amdahl 算的是上界，不是承诺：把它当「加 8 台机器快 8 倍」的预算依据，需求评审就会翻车。",
+        "伪共享的判据是「两个线程写的数据是不是落在同一个 64 字节块里」，不是「它们写的是不是同一个变量」。",
+        "线程池的任务里再向同一个池提交任务并等待，是死锁的定式；要么另开一个池，要么改成异步回调不阻塞。",
+        "背压要在设计阶段定：队列有无上限、满了是阻塞还是拒绝，直接决定故障时是「变慢」还是「OOM」。"
+      ],
+      "pitfalls": [
+        "按核数算吞吐、却不测争用率：本机 8 线程加速比约 1 倍，按 8 倍做容量规划等于超卖 8 倍。",
+        "把 8 个计数器放进同一个数组连续下标，线程各自写各自的，仍然共享同一条缓存行，必须靠 padding 或按 64 字节对齐才分得开。",
+        "无界队列 + 无限重试凑成「不会丢消息」的假象，故障时内存先炸；限流按线程数配令牌又把正常请求一起拒掉。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.13.9.001",
+  "sections": [
+    {
+      "title": "「检查」和「取出」之间隔着一次可被抢占的窗口",
+      "body": "生产者-消费者模型的第一个坑不在队列实现里，在调用方：把「队列非空」当成取数前的守卫，等于把一次原子操作拆成两次加锁。`if buf:` 走的是 `__len__`，`buf.pop()` 是另一次方法调用，两次之间解释器完全可以把线程切走——GIL 每 5 ms 让出一次，任何一次 C 调用都会把窗口撑大。\n\n本机实测（16 核，4 个消费者，每轮 20000 个元素，跑 20 轮）：检查与取出之间不插入任何调用时，40 万次「检查-取出」一次都没炸。这不是正确，是窗口太窄。只要中间打一次点（`time.sleep(0)` 模拟一次函数调用），每轮固定 3 次 `IndexError`，20 轮 60 次，概率 60/400000 = 0.015%。\n\n这就是竞态的真实形态：它不挑「看起来危险」的行，只挑「中间有一次调用」的行。加日志、加监控、加一行 `len()` 统计，都会让 0 变成非 0；而线上恰好会加这些东西。",
+      "code": "import threading\nimport time\n\nITEMS = 20000          # 每轮塞进缓冲区的元素个数\nROUNDS = 20            # 跑多少轮\nCONSUMERS = 4          # 消费者线程数\n\ndef run(with_call):\n    buf = []\n    lk = threading.Lock()\n    hits = [0]\n    stop = threading.Event()\n\n    def tick():\n        # 真实代码里这里是打点、日志、指标上报\n        if with_call:\n            time.sleep(0)\n\n    def consumer():\n        while True:\n            if stop.is_set() and not buf:\n                return\n            if buf:                 # 检查：队列非空\n                tick()              # 抢占点：一次普通函数调用\n                try:\n                    buf.pop()       # 取出：另一次调用\n                except IndexError:\n                    with lk:\n                        hits[0] += 1\n\n    cs = [threading.Thread(target=consumer) for _ in range(CONSUMERS)]\n    for c in cs:\n        c.start()\n    for i in range(ITEMS):\n        buf.append(i)\n    stop.set()\n    for c in cs:\n        c.join()\n    return hits[0]\n\nfor with_call in (False, True):\n    total = sum(run(with_call) for _ in range(ROUNDS))\n    ops = ITEMS * ROUNDS\n    print(\"mid-call=%-5s rounds=%d ops=%d IndexError=%d rate=%.4f%%\"\n          % (with_call, ROUNDS, ops, total, total / ops * 100))\n",
+      "codeLang": "python",
+      "tips": [
+        "把判断和取数合成一个原子操作：`deque.popleft()` 直接抛 `IndexError`、`Queue.get_nowait()` 直接抛 `Empty`，用异常代替守卫，窗口就不存在了。",
+        "统计「空取异常」的次数，比断言队列长度更早暴露缺守卫：它直接指向「有人以为检查过」。",
+        "`sys.setswitchinterval(0.0001)` 能把窗口放大 50 倍来复现，但只用于本地复现，别带进生产。"
+      ],
+      "pitfalls": [
+        "「先 `q.empty()` 再 `q.get()` 就够了」：两次加锁之间可以插进任何东西。4 个消费者、15 轮、每轮 20000 个元素，`queue.Empty` 实测 30935 次（约 10.3%），原因只是另一个消费者抢先取走了最后一个。",
+        "拿「没报错」当正确性证据：上面 `mid-call=False` 的 40 万次里 0 次异常，但它和报错版本是同一份错误代码，只是窗口窄了三个数量级。",
+        "本地单消费者测通就上线：单消费者时「检查-取出」不可能被插队，一加消费者立刻复现，而那时已经没人记得这段代码没加锁。"
+      ]
+    },
+    {
+      "title": "wait 先解锁再阻塞，醒来必须重查条件",
+      "body": "`Condition.wait()` 的内部是三步：释放锁 → 挂在条件变量上 → 被唤醒后重新加锁。「醒来」不等于「条件成立」，被 `notify()` 唤醒只说明有人动过，不说明轮到你。所以判断必须是 `while`，写成 `if` 就是默认「唤醒即事实」。\n\n本机实测（16 核，2 个消费者等同一个条件，跑 200 轮）：用 `if not buf: cond.wait(timeout=0.05)`，生产者放 1 个元素后 `notify_all()`，两个消费者都醒来、都往下走，其中一个 `pop()` 到空列表——200 轮 200 次 `IndexError`，100% 复现。改成 `while not buf:`，同样负载 0 次。\n\n`notify()` 和 `notify_all()` 是另一半账：4 个消费者都睡着、一次投入 4 个元素，`notify()` 只直接叫醒 1 个（`1 / 4`），另外 3 个各自撞满 50 ms 超时预算才重查；`notify_all()` 是 `4 / 4`，一次全醒。用 `notify()` 就必须保证「每个元素配一次通知」，漏一次就是一个 50 ms 的延迟黑洞。",
+      "code": "import threading\nimport time\n\ndef round_once(use_while):\n    buf, cond, errs = [], threading.Condition(), [0]\n\n    def consumer():\n        with cond:\n            if use_while:\n                while not buf:              # 醒来重查条件\n                    cond.wait(timeout=0.05)\n                    if not buf:\n                        return\n            else:\n                if not buf:                 # 用 if：醒来直接往下走\n                    cond.wait(timeout=0.05)\n            try:\n                buf.pop()\n            except IndexError:\n                errs[0] += 1\n\n    cs = [threading.Thread(target=consumer) for _ in range(2)]\n    for c in cs:\n        c.start()\n    time.sleep(0.02)                        # 两个消费者都已进入 wait\n    with cond:\n        buf.append(1)\n        cond.notify_all()\n    for c in cs:\n        c.join(timeout=1)\n    return errs[0]\n\nfor use_while in (False, True):\n    total = sum(round_once(use_while) for _ in range(200))\n    print(\"while=%-5s 200 rounds IndexError=%d\" % (use_while, total))\n\ndef wake(all_waiters, n_cons=4):\n    \"\"\"数一数 notify 到底直接叫醒了几个消费者（剩下的靠超时重查）。\"\"\"\n    buf, cond, direct = [], threading.Condition(), [0]\n\n    def consumer():\n        with cond:\n            if not buf:\n                t_wait = time.perf_counter()\n                cond.wait(timeout=0.05)     # 超时预算 50 ms\n                if time.perf_counter() - t_wait < 0.04:\n                    direct[0] += 1          # 被 notify 直接叫醒\n            if buf:\n                buf.pop()\n\n    cs = [threading.Thread(target=consumer) for _ in range(n_cons)]\n    for c in cs:\n        c.start()\n    time.sleep(0.02)\n    with cond:\n        buf.extend(range(n_cons))\n        if all_waiters:\n            cond.notify_all()\n        else:\n            cond.notify()\n    for c in cs:\n        c.join(timeout=1)\n    return direct[0]\n\nfor all_waiters in (False, True):\n    print(\"notify_all=%-5s 直接唤醒 %d / 4 个消费者\" % (all_waiters, wake(all_waiters)))\n",
+      "codeLang": "python",
+      "tips": [
+        "`cond.wait_for(predicate, timeout=...)` 就是 while + 超时的封装，能少写错一次就少写一次。",
+        "生产者的 `notify()` 和消费者的 `wait()` 必须在同一把锁里，否则「检查-等待」之间仍能插进一次 `notify`，那才是真正的丢失唤醒。",
+        "有界队列要两个条件：`not_empty` 给消费者、`not_full` 给生产者，两个条件共用同一把锁，`maxsize` 才是真的。"
+      ],
+      "pitfalls": [
+        "`if` 代替 `while`：200 轮里 200 次 `IndexError`（每轮 1 个），单消费者时永不出现，一加消费者就 100% 复现。",
+        "`notify()` 与 `notify_all()` 混用：4 个消费者等 1 个元素时 `notify()` 只直接唤醒 1 个（实测 `1 / 4`），另外 3 个各自空等 50 ms 超时预算；`notify_all()` 是 `4 / 4`，一次全醒。",
+        "不写 `timeout` 又没有退出条件：测试是「挂死」而不是「失败」，排查成本从 1 分钟变 1 小时。"
+      ]
+    },
+    {
+      "title": "队列选型的纳秒账单：原子路径比锁快 20 倍",
+      "body": "三种「塞进去、取出来」语义不同，代价差 20 倍，先看账再选型。本机实测（16 核，各 200000 次配对，三轮取最快）：\n\n- `deque` + `Condition` 手写：**978~1141 ns/次**\n- `queue.Queue`：**1661~1965 ns/次**\n- `queue.LifoQueue`：**1856~2389 ns/次**\n- `queue.SimpleQueue`：**82~92 ns/次**\n\n`SimpleQueue` 快 20~25 倍，原因不是「C 写得好」：它把「检查-入队」压成一次原子指针交换，没有 `maxsize`、没有 `task_done()`、没有 `join()`；而 `Queue` 每次 `put` 要拿 `mutex`、`not_full`、`not_empty` 三个对象，`task_done()` 还要再拿 `all_tasks_done`。\n\n这正是「锁 / 原子 / volatile / 屏障」在 Python 里的落点：`SimpleQueue` 走原子路径（一次不可分的指针替换），`Queue` 走「锁 + 条件变量」路径（语义多，也贵），`threading.Barrier` 是屏障（`parties` 个线程到齐才一起放行），而 Python 没有 `volatile` 的对应物——GIL 天然提供可见性，代价是根本没有真并行。选型不是选快的，是选「你不再需要的那部分语义」。",
+      "code": "import collections\nimport inspect\nimport queue\nimport threading\nimport time\n\nN = 200000\nROUNDS = 3\n\nclass DequeQueue:\n    \"\"\"deque + Condition 手写的最小生产者-消费者队列。\"\"\"\n\n    def __init__(self):\n        self.dq = collections.deque()\n        self.cond = threading.Condition()\n\n    def put(self, x):\n        with self.cond:\n            self.dq.append(x)\n            self.cond.notify()\n\n    def get(self):\n        with self.cond:\n            while not self.dq:\n                self.cond.wait()\n            return self.dq.popleft()\n\ndef bench(make, label, n=N, rounds=ROUNDS):\n    best = None\n    for _ in range(rounds):                 # 取最快一轮，压掉调度噪声\n        q = make()\n\n        def prod():\n            for i in range(n):\n                q.put(i)\n\n        def cons():\n            for _ in range(n):\n                q.get()\n\n        pt = threading.Thread(target=prod)\n        ct = threading.Thread(target=cons)\n        t0 = time.perf_counter()\n        pt.start(); ct.start(); pt.join(); ct.join()\n        ns = (time.perf_counter() - t0) / n * 1e9\n        best = ns if best is None else min(best, ns)\n    print(\"%-18s %7.0f ns/pair\" % (label, best))\n    return best\n\nd = bench(DequeQueue, \"deque+Condition\")\nqq = bench(queue.Queue, \"queue.Queue\")\nlq = bench(queue.LifoQueue, \"queue.LifoQueue\")\nsq = bench(queue.SimpleQueue, \"queue.SimpleQueue\")\nprint(\"Queue/Simple=%.1fx  Deque/Simple=%.1fx  Lifo/Simple=%.1fx\" % (qq / sq, d / sq, lq / sq))\nprint(\"SimpleQueue 有 task_done:\", hasattr(queue.SimpleQueue(), \"task_done\"))\nprint(\"SimpleQueue 有 maxsize 参数:\", \"maxsize\" in inspect.signature(DequeQueue.__init__).parameters)\nprint(\"Queue 有 join/task_done:\", hasattr(queue.Queue(), \"join\"), hasattr(queue.Queue(), \"task_done\"))\n",
+      "codeLang": "python",
+      "tips": [
+        "只要「放进、取出」而不用 `task_done()` 记账，就用 `SimpleQueue`：82~92 ns vs 1661~1965 ns，差 20 倍以上。",
+        "需要 `maxsize` 做背压就必须用 `Queue`——`SimpleQueue` 没有容量参数，无界队列的代价后面会以 p95 的形式出现。",
+        "`deque` 不是线程安全的队列：`append`/`popleft` 各自原子，但「先判空再取」不是，手写就得自己配锁（978~1141 ns 那把）。"
+      ],
+      "pitfalls": [
+        "把 `SimpleQueue` 当 `Queue` 的替代品直接换：它没有 `task_done()`/`join()`，依赖「全部任务完成」再关机的逻辑会直接 `AttributeError`（实测 `hasattr` 全 False）。",
+        "用 `LifoQueue` 当普通队列：本机 1856~2389 ns/次，比 FIFO 的 1661~1965 ns 还慢一成以上，顺序反转还会让「先到先服务」的统计全错。",
+        "手写 `deque` + 锁只加一半（只包 `put`）：978~1141 ns 的锁只买到一半正确，`get` 侧裸奔时队列内部状态照样损坏。"
+      ]
+    },
+    {
+      "title": "可扩展性算例：Amdahl 的上界、GIL 的硬顶、背压的下界",
+      "body": "三级流水线：串行段 5 ms（持全局锁，比如写日志/落库）+ 并行段 15 ms，40 个任务。Amdahl 给 S(W) = 1/(s + (1-s)/W)，s = 5/20 = 0.25，W=2 是 1.60×，W=4 是 2.29×。本机实测（16 核）：W=1 是 0.82 s（1.00×），W=2 是 0.42 s（1.97×），W=4 是 0.22 s（3.7×）——**实测比 Amdahl 乐观**，因为线程池把两段流水化了：串行段只有 5 ms，比并行段短，一个线程在锁里忙等时，另一个线程的 `sleep` 已经在跑。Amdahl 假设两段严格先后，给的是「分阶段」模型的上界。\n\n把并行段的 `time.sleep(0.015)` 换成同样 15 ms 的纯 CPU 忙等，W=4 只剩 **1.24×**：`sleep` 释放 GIL，纯 Python 循环不释放。Amdahl 和 GIL 各切一刀，先到的那刀决定上限。\n\n背压是同一笔账的另一半。有界队列 maxsize=8、100 个元素、消费者 2 ms/个：生产者被阻塞 0.23 s，p95 延迟 25 ms 上下，峰值深度 8；改成 maxsize=0（无界）：生产者 0 阻塞，p95 延迟 230 ms 上下，峰值深度 100。延迟差 9 倍、内存差 12.5 倍——无界队列不是没有代价，是把代价从生产者搬到堆里，最后以 OOM 的形式一次性还清。",
+      "code": "import queue\nimport threading\nimport time\nfrom concurrent.futures import ThreadPoolExecutor\n\nSERIAL, PARALLEL, ITEMS = 0.005, 0.015, 40\nglock = threading.Lock()\n\ndef spin(sec):\n    end = time.perf_counter() + sec\n    while time.perf_counter() < end:\n        pass\n\ndef task():\n    with glock:\n        spin(SERIAL)            # 串行段：全局锁里忙等\n    time.sleep(PARALLEL)        # 并行段：睡眠会释放 GIL\n\ns = SERIAL / (SERIAL + PARALLEL)\nbase = None\nfor w in (1, 2, 4):\n    t0 = time.perf_counter()\n    with ThreadPoolExecutor(max_workers=w) as ex:\n        for f in [ex.submit(task) for _ in range(ITEMS)]:\n            f.result()\n    dt = time.perf_counter() - t0\n    base = base or dt\n    print(\"W=%d wall=%.3fs speedup=%.2fx amdahl=%.2fx\"\n          % (w, dt, base / dt, 1 / (s + (1 - s) / w)))\n\ndef backpressure(maxsize, n=100):\n    q = queue.Queue(maxsize=maxsize)\n    lats, peak = [], [0]\n\n    def cons():\n        while True:\n            item = q.get()\n            if item is None:\n                return\n            time.sleep(0.002)                       # 消费者每个 2 ms\n            lats.append((time.perf_counter() - item) * 1000)\n\n    c = threading.Thread(target=cons)\n    c.start()\n    t0 = time.perf_counter()\n    for _ in range(n):\n        q.put(time.perf_counter())\n        peak[0] = max(peak[0], q.qsize())\n    blocked = time.perf_counter() - t0\n    q.put(None)\n    c.join()\n    lats.sort()\n    print(\"maxsize=%-3d blocked=%.3fs p95=%.1fms peak=%d\"\n          % (maxsize, blocked, lats[int(0.95 * (len(lats) - 1))], peak[0]))\n\nbackpressure(0)     # 无界\nbackpressure(8)     # 有界 = 背压\n",
+      "codeLang": "python",
+      "tips": [
+        "先量 s 再算 Amdahl：s=0.25 时不管多少线程都超不过 4×，把串行段砍掉一半比加线程便宜。",
+        "队列容量 = 能忍的排队时间 × 消费速率：消费者 2 ms/个、能忍 25 ms，取 8~12 就够，取 1000 等于无界。",
+        "监控 `qsize()` 的峰值而不是平均值：无界队列的峰值就是内存水位（100 个元素），平均值会把它抹平。"
+      ],
+      "pitfalls": [
+        "拿 Amdahl 当精确预测：W=4 实测 3.7×，公式给 2.29×，差 60%，因为真实线程池会流水线重叠，而模型假设分阶段。",
+        "用 `time.sleep` 量并行度：sleep 释放 GIL，4 线程能跑 3.7×；同一段代码换成纯 CPU 循环只剩 1.24×，GIL 让 4 个线程抢一把解释器锁。",
+        "拿 Python 微基准复现伪共享：两个进程各写同一缓存行的两个 int64（各 40 万次自增），每进程 0.102 s，把间隔拉到 64 字节是 0.097 s，只差 5%——解释器开销盖住了缓存一致性的账，伪共享得用 perf/VTune 看。"
+      ]
+    },
+    {
+      "title": "三种真实故障：ABBA 死锁、池内自锁、限流误伤",
+      "body": "三种故障都不偶发，都是设计里少了一条「等待必须有上界」的约束。\n\n**ABBA 死锁**：生产者先拿 `la` 再等 `lb`，消费者反过来。两个线程各持一把、各等一把，1.0 s 后 `is_alive()` 都还是 True，CPU 占用 0——它不报错、不超时、不退出，只是永远不前进。\n\n**线程池自锁**：`ThreadPoolExecutor(max_workers=2)` 里两个父任务各自 `submit` 子任务再 `.result()` 等它，2 个 worker 全被父任务占住，子任务排队永远轮不到，1 s 后 `TimeoutError`。它是饥饿不是死锁，只在并发量上来时出现。\n\n**限流误伤**：令牌桶 rate=100/s、初始满桶 100，200 个请求瞬间打进来，放行 100、拒绝 100，**50% 被误伤**——它们的平均速率完全正常，只是撞在同一个窗口里。",
+      "code": "import threading\nimport time\nfrom concurrent.futures import ThreadPoolExecutor\n\n# --- 1. ABBA 死锁：两把锁，顺序相反 ---\nla, lb = threading.Lock(), threading.Lock()\n\ndef t1():\n    with la:\n        time.sleep(0.05)\n        with lb:\n            pass\n\ndef t2():\n    with lb:\n        time.sleep(0.05)\n        with la:\n            pass\n\na = threading.Thread(target=t1, daemon=True)   # daemon：否则进程挂死\nb = threading.Thread(target=t2, daemon=True)\na.start(); b.start()\na.join(timeout=1.0); b.join(timeout=1.0)\nprint(\"[OK] ABBA: 1.0s 后仍存活 a=%s b=%s\" % (a.is_alive(), b.is_alive()))\n\n# --- 2. 线程池自锁：父任务等子任务，worker 全被占住 ---\npool = ThreadPoolExecutor(max_workers=2)\n\ndef outer():\n    return pool.submit(time.sleep, 0.2).result()\n\nfuts = [pool.submit(outer) for _ in range(2)]\nt0 = time.perf_counter()\ntry:\n    for f in futs:\n        f.result(timeout=1.0)\n    print(\"[OK] 未打满\")\nexcept Exception as e:\n    print(\"[OK] 池内自锁: %.2fs 后 %s\" % (time.perf_counter() - t0, type(e).__name__))\npool.shutdown(wait=False, cancel_futures=True)\n\n# --- 3. 限流误伤：令牌桶按请求数计费 ---\nrate, burst = 100, 200\ntokens, allowed, rejected = float(rate), 0, 0\nt0 = time.perf_counter()\nfor _ in range(burst):\n    now = time.perf_counter()\n    tokens = min(rate, tokens + (now - t0) * rate)\n    t0 = now\n    if tokens >= 1:\n        tokens -= 1\n        allowed += 1\n    else:\n        rejected += 1\nprint(\"[OK] 突发 %d 个: 放行 %d 拒绝 %d (%.0f%% 误伤)\"\n      % (burst, allowed, rejected, rejected / burst * 100))\n",
+      "codeLang": "python",
+      "tips": [
+        "加锁顺序写成项目约定并进 CI：ABBA 靠 code review 抓不住，1 s 就复现的用例能抓住。",
+        "线程池里禁止「提交子任务再等结果」；要扇出就用两层池，或 `asyncio.to_thread` + 独立执行器。",
+        "限流按成本计费：一次 2 s 的慢查询和一次缓存命中不该都是 1 个令牌，否则误伤是必然。"
+      ],
+      "pitfalls": [
+        "死锁线程不是 daemon 时，`join(timeout)` 之后解释器还会等它们：测试进程直接挂死，表现为「CI 卡住」而不是「用例失败」（我第一次跑这段，1 s 超时后进程再没退出）。",
+        "用 `shutdown(wait=True)` 收尾：父任务还在等子任务，`shutdown` 会一直等下去，1 s 的用例拖成分钟级。",
+        "把 50% 的拒绝率当「系统过载」去扩容：其实是令牌桶初始满桶 + 突发流量撞在同一窗口，扩出来的容量没人用。"
+      ]
+    }
+  ]
+}

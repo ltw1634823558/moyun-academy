@@ -1,0 +1,80 @@
+{
+  "kp_id": "D3.13.19.001",
+  "sections": [
+    {
+      "title": "队列长度不是性能指标，是压力表",
+      "body": "生产者快、消费者慢时，第一反应是把队列做大。**队列放大只是把速度差换成积压与延迟**：实测 0.3 秒里生产者塞进 23.8 万~24.6 万项，按每件 20 ms 处理的消费者只取走 35 项左右，队列峰值与产出同量级。这些对象连同请求体、上下文、连接一起占着内存。调用方看到「已受理」，实际要等 24 万件处理完。\n\n**有界队列把同一份压力反向推给生产者。** 换成 `maxsize=8` 后，同样 0.3 秒里生产者只成功放入 24 次，`put()` 等空位的累计阻塞 307~308 ms（平均每次约 13 ms），队列长度恒为 8。积压不再增长，内存和延迟变成有上限的常量。\n\n这就是背压：**下游的慢必须能传回上游**，而不是被缓冲区吃掉。差别很直观：无界队列时进程内存稳步上涨、CPU 却不满；有界队列时生产者线程卡在阻塞等待上，监控里表现为「吞吐下降」，而不是「延迟失控」。\n\n代价要认：有界就必须有拒绝（阻塞、超时或丢弃），容量按「下游吞吐 × 排队时长」估：250 件/秒 × 2 秒 ≈ 500，别拍 10000。",
+      "code": "import queue, threading, time\n\ndef run(maxsize, duration=0.3, cost=0.02):\n    q = queue.Queue(maxsize) if maxsize else queue.Queue()\n    stop = threading.Event()\n    st = {\"produced\": 0, \"consumed\": 0, \"peak\": 0, \"blocked_ms\": 0.0}\n    lk = threading.Lock()\n\n    def producer():\n        while not stop.is_set():\n            t = time.perf_counter()\n            q.put(1)                      # 无界时立刻返回；有界满了就在这里等\n            dt = (time.perf_counter() - t) * 1000\n            with lk:\n                st[\"produced\"] += 1\n                st[\"blocked_ms\"] += dt\n                if q.qsize() > st[\"peak\"]:\n                    st[\"peak\"] = q.qsize()\n\n    def consumer():\n        while True:\n            try:\n                q.get(timeout=0.02)\n            except queue.Empty:\n                return\n            time.sleep(cost)              # 每件处理 20 ms\n            with lk:\n                st[\"consumed\"] += 1\n\n    t0 = time.perf_counter()\n    c = threading.Thread(target=consumer, daemon=True); c.start()\n    p = threading.Thread(target=producer, daemon=True); p.start()\n    time.sleep(duration)\n    stop.set()\n    p.join(1.0); c.join(0.5)\n    return st, time.perf_counter() - t0\n\nfor ms in (0, 8):                         # 0 = 无界\n    st, el = run(ms)\n    print(f\"maxsize={ms:>2} produced={st['produced']:>6} consumed={st['consumed']:>4} \"\n          f\"peak_qsize={st['peak']:>6} put_blocked_total={st['blocked_ms']:.0f}ms elapsed={el:.2f}s\")",
+      "codeLang": "python",
+      "tips": [
+        "`queue.Queue()` 不传 `maxsize` 就是无界队列，`put()` 永不阻塞——默认值本身就最容易埋雷。",
+        "容量按「下游吞吐 × 可接受延迟」估：250 件/秒 × 2 秒 ≈ 500 件，别凭手感定 10000。",
+        "盯 `q.qsize()` 的峰值：长期贴着 `maxsize` 说明下游一直是瓶颈，加内存不如加消费者。"
+      ],
+      "pitfalls": [
+        "只把 `maxsize` 改小、不定拒绝策略：超时被 `except: pass` 吞掉，指标上一切正常，对账时才发现少了订单。",
+        "以为加大队列是在「削峰」：峰被削进了内存，进程一重启积压全丢，而且重启前内存已经涨到 OOM 边缘。"
+      ]
+    },
+    {
+      "title": "先看再写的背压是假背压",
+      "body": "自己写限流最容易写出 `if len(buf) < LIMIT: buf.append(x)`。检查和写入之间没有原子性，实测 4 生产者 2 消费者、`LIMIT=10`，三轮峰值 12~13，**全部越过上限**。\n\n更反直觉的是「测不出竞态」。CPython 3.12 上 `c += 1` 的紧密循环 4 轮 0 次丢更新（每轮 160000 全对），因为 3.11+ 把 LOAD/BINARY_OP/STORE 融合成一条超指令，字节码之间不再给切换机会。只要在读写之间插一次让出（`time.sleep(0)`，真实代码里是 json 序列化、日志、数据库调用），同样 4 轮全部出错，最好的一轮也只累加到 2.4 万 / 160000，**丢了约 85%**。\n\n结论是**「本地跑不出来」不能当安全证据**。可靠写法：让「判断容量 + 入队」由同一个原子操作完成，`queue.Queue.put(block=True)` 内部就是用 `Condition` 把这两步锁在一起的；自己拆成 `if` 加赋值，就一定留窗口。\n\n概率 = 单次被打断的概率 × 线程数 × 迭代次数，可以低到千分之一，后果却是确定性的（超卖、丢更新、缓冲区爆掉）——只跑一次不算测过。",
+      "code": "import collections\nimport sys\nimport threading\nimport time\n\nsys.setswitchinterval(5e-6)          # 切换间隔调到 5 微秒，放大竞态窗口\nTH, PER = 8, 20000\nEXPECT = TH * PER\n\ndef run_race(gap):\n    c = 0\n    bar = threading.Barrier(TH)\n    def work():\n        nonlocal c\n        bar.wait()\n        for _ in range(PER):\n            v = c\n            if gap:\n                time.sleep(0)        # 读之后让出 CPU（真实代码里是解析/日志/IO）\n            c = v + 1\n    ts = [threading.Thread(target=work) for _ in range(TH)]\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return c\n\nfor gap in (False, True):\n    vals = [run_race(gap) for _ in range(4)]\n    lost = sum(1 for v in vals if v != EXPECT)\n    print(f\"gap={str(gap):<5} lost_rounds={lost}/4 min={min(vals)} expect={EXPECT}\")\n\nLIMIT, PRODUCERS, STEPS = 10, 4, 5000\ndef buffer_round():\n    buf = collections.deque()\n    peak = 0\n    bar = threading.Barrier(PRODUCERS + 2)\n    def produce():\n        nonlocal peak\n        bar.wait()\n        for _ in range(STEPS):\n            if len(buf) < LIMIT:     # 先\"看\"\n                time.sleep(0)\n                buf.append(1)        # 再\"写\"：中间别人也看到没满\n                peak = max(peak, len(buf))\n    def consume():\n        bar.wait()\n        for _ in range(STEPS):\n            if buf:\n                buf.pop()\n    ts = [threading.Thread(target=produce) for _ in range(PRODUCERS)]\n    ts += [threading.Thread(target=consume) for _ in range(2)]\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return peak\n\npeaks = [buffer_round() for _ in range(3)]\nprint(f\"limit={LIMIT} peaks={peaks} exceeded={sum(1 for p in peaks if p > LIMIT)}/3\")",
+      "codeLang": "python",
+      "tips": [
+        "`sys.setswitchinterval()` 调小只能放大窗口，帮你复现，不能证明代码没有竞态。",
+        "把「判断 + 修改」整体放进 `with lock:`，或者直接换成 `Queue.put`、`Semaphore.acquire` 这类自带原子性的原语。",
+        "压力测试至少跑 4 轮并统计「出错轮数」；单次通过没有信息量。"
+      ],
+      "pitfalls": [
+        "用 `q.empty()` / `q.full()` 做控制流：它们只反映调用那一瞬间，下一行的 `get` 已经不是那个状态。",
+        "以为 GIL 让 `+=` 原子：GIL 只保证字节码不并行执行，不保证多条字节码之间不被插入；3.12 紧密循环测不出问题正是超指令的副作用。"
+      ]
+    },
+    {
+      "title": "锁、条件变量、原子：语义不同，价差两个数量级",
+      "body": "背压要用三类原语，语义和价格差得多。\n\n**互斥锁**给的是「临界区互斥 + 内存可见性」。实测 200000 次自增：无锁 7~8 ms（35~39 ns/次），单线程加锁 31~36 ms（155~177 ns/次），**纯锁开销约 4~5 倍**；4 个线程抢同一把锁 32~38 ms（161~190 ns/次），而各写本地变量只要 5.5~6.5 ms（28~33 ns/次）——差 5~6 倍。\n\n**原子操作 / `volatile`** 只保证单次读-改-写的原子性或可见性，没有互斥语义：能保证计数不丢，但保护不了「先判断后写入」。`AtomicInteger`、`memory_order_relaxed` 属这一档，代价比锁低一到两个数量级。\n\n**条件变量 / 信号量**是背压的原生实现：`Condition.wait()` 挂起线程直到 `notify()`。实测一次 notify/wait 往返 25~36 μs，比反复 `sleep(1ms)` 轮询判断便宜几十倍，也不像忙等那样烧 CPU。\n\n选型：**只保护计数用原子；保护「判断 + 修改」用锁；等待某个条件用条件变量。**",
+      "code": "import threading, time\n\nN = 200_000\ndef bench(label, fn):\n    t0 = time.perf_counter()\n    fn()\n    dt = (time.perf_counter() - t0) * 1000\n    print(f\"{label:<34} {dt:8.1f} ms   {dt*1e6/N:6.0f} ns/op\")\n\ncnt = 0\ndef plain():\n    global cnt\n    for _ in range(N):\n        cnt += 1\nbench(\"single thread, no lock\", plain)\n\nlk = threading.Lock()\ndef locked_single():\n    global cnt\n    for _ in range(N):\n        with lk:\n            cnt += 1\nbench(\"single thread, with lock\", locked_single)\n\ndef four_locked():\n    global cnt\n    def work():\n        global cnt\n        for _ in range(N // 4):\n            with lk:\n                cnt += 1\n    ts = [threading.Thread(target=work) for _ in range(4)]\n    for t in ts: t.start()\n    for t in ts: t.join()\nbench(\"4 threads, one shared lock\", four_locked)\n\ndef four_local():\n    acc = []\n    def work():\n        s = 0\n        for _ in range(N // 4):\n            s += 1\n        acc.append(s)\n    ts = [threading.Thread(target=work) for _ in range(4)]\n    for t in ts: t.start()\n    for t in ts: t.join()\nbench(\"4 threads, thread-local counters\", four_local)\n\n# 条件变量往返一次的成本\ncond = threading.Condition()\ndef pingpong():\n    for _ in range(2000):\n        with cond:\n            cond.notify()\n            cond.wait(timeout=0.01)\nt0 = time.perf_counter()\nth = threading.Thread(target=pingpong, daemon=True); th.start()\npingpong()\ndt = (time.perf_counter() - t0) * 1000\nprint(f\"condition notify/wait round-trip x2000: {dt:.1f} ms -> {dt*1000/2000:.0f} us each\")",
+      "codeLang": "python",
+      "tips": [
+        "临界区里不要做 IO 或序列化：158 ns 的锁一旦包住 `json.dumps`，排队时间按并发数翻倍。",
+        "`cond.wait()` 必须写在 `while not 条件:` 循环里，虚假唤醒会让缓冲区越过上限。",
+        "`Semaphore(n)` 是最省事的并发度背压：`acquire` 阻塞到有名额为止，比手写计数器安全。"
+      ],
+      "pitfalls": [
+        "持锁调用下游服务：锁持有时间从微秒变成毫秒，20 个线程立刻排队到超时，看起来像下游挂了。",
+        "用 `RLock` 绕开锁顺序问题：可重入让「同一线程重复加锁」不报错，反而把死锁藏得更深。"
+      ]
+    },
+    {
+      "title": "可扩展性算例：Amdahl 曲线与伪共享",
+      "body": "Amdahl：`S(n) = 1 / ((1 - p) + p / n)`，p 是真正能并行的比例。表比「核多就快」现实：p=0.95 时 n=4 只有 3.48x，n=16 是 9.14x，给到 64 核也只有 15.42x；p=0.75 时 64 核才 3.82x。**串行段定上限，核数只决定你多快撞上去。**\n\n实测印证了：CPU 密集循环 1 线程 164~180 ms、4 线程 165~178 ms，speedup 0.92x~1.09x（重跑有 ±10% 噪声）——GIL 就是 p≈0 的极端。给同一任务再加一次「每件都更新共享计数器」，1 线程 679~709 ms、4 线程 690~736 ms，speedup 0.96x~1.03x，**并发一分钱没赚**。\n\n伪共享是同一笔账在硬件层：两线程写同一缓存行里的不同变量，每次写都要抢整行所有权。按公开量级估，跨核传一次行约 100 周期（3 GHz 下约 33 ns），两线程各写 10^7 次，光等待就 0.66 秒。（估算，非本机实测——GIL 会盖住它；修法是热字段按缓存行填充或每线程一份。）\n\n背压与可扩展性是同一件事：**队列有没有上限，等于把 p 调大还是调小**——无界让生产者永远「可并行」，代价是延迟与内存；有界强制同步，换来过载时可预测的退化。",
+      "code": "import threading\nimport time\n\ndef amdahl(p, n):\n    return 1 / ((1 - p) + p / n)\n\nfor p in (0.95, 0.9, 0.75):\n    cells = \" \".join(f\"n={n}:{amdahl(p, n):5.2f}x\" for n in (1, 4, 16, 64))\n    print(f\"p={p:<5}{cells}\")\n\ndef cpu(k):\n    s = 0\n    for i in range(k):\n        s += i * i\n    return s\n\ndef run_plain(n, total=4_000_000):\n    per = total // n\n    ts = [threading.Thread(target=cpu, args=(per,)) for _ in range(n)]\n    t0 = time.perf_counter()\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return time.perf_counter() - t0\n\nbase = run_plain(1)\nprint(f\"plain    1 thread  {base*1000:6.0f} ms  speedup=1.00x\")\nfor n in (2, 4):\n    dt = run_plain(n)\n    print(f\"plain    {n} threads {dt*1000:6.0f} ms  speedup={base/dt:.2f}x  (Amdahl p=1.0 predicts {amdahl(1.0, n):.2f}x)\")\n\nlk = threading.Lock()\nshared = 0\n\ndef run_locked(n, total=4_000_000):\n    per = total // n\n    def work():\n        global shared\n        for i in range(per):\n            v = i * i\n            with lk:\n                shared += v\n    ts = [threading.Thread(target=work) for _ in range(n)]\n    t0 = time.perf_counter()\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return time.perf_counter() - t0\n\nlb = run_locked(1)\nprint(f\"locked   1 thread  {lb*1000:6.0f} ms  speedup=1.00x\")\nfor n in (2, 4):\n    dt = run_locked(n)\n    print(f\"locked   {n} threads {dt*1000:6.0f} ms  speedup={lb/dt:.2f}x\")",
+      "codeLang": "python",
+      "tips": [
+        "先量 p 再谈扩容：把串行段（配置读取、单库写入、日志落盘）压到 5% 以内，16 核才有 9 倍。",
+        "`numpy` 这类在 C 层释放 GIL 的库能把 p 拉高，纯 Python 循环不行——同一台机器上两者扩展性差一个量级。",
+        "热字段用填充或 `Contended` 隔到 64 字节以外，是伪共享的常规修法。"
+      ],
+      "pitfalls": [
+        "按「4 核 → 期望 4 倍」做容量规划，实测只拿到 0.9~1.1x，扩容上线后才发现没用。",
+        "为了让日志「不丢」在临界区里同步写盘，串行段从 5% 涨到 30%，Amdahl 上限直接掉到 3 倍附近。"
+      ]
+    },
+    {
+      "title": "三种真实故障：死锁、池打满、限流误伤",
+      "body": "**死锁**：两把锁、相反的加锁顺序。实测两个线程各持一把等对方，`join(1.0)` 后仍存活 2/2，进程不报错、不打日志，就是卡住。背压里最常见的是「持锁调用下游，下游回调又要同一把锁」。防线：定全局加锁顺序，或 `acquire(timeout=...)` 让等待失败。\n\n**线程池打满**：`ThreadPoolExecutor(max_workers=4)` 提交 40 个 50 ms 任务，`submit` 只用 1~3 ms 就全返回（全塞进无界内部队列），但最后一个任务实际等了 505~507 ms 才拿到结果。吞吐上限 4 / 0.05 s = 80 任务/秒，上游按 800 任务/秒送进来，缺口 10 倍——积压全在内存里，而调用方看到的是「提交成功」。\n\n**限流误伤**：令牌桶容量 5、速率 10/s，100 个请求的突发里放行 5、拒绝 95——按平均速率设的桶扛不住突发。可行做法：容量按突发预算、速率按长期配额，被拒时回 `Retry-After`。\n\n共同点：**没有被显式传播的背压，最终都会变成内存、延迟或拒绝**——区别只在发生在哪一层。",
+      "code": "import threading, time\nfrom concurrent.futures import ThreadPoolExecutor\n\n# 1) 死锁：两把锁，相反的加锁顺序\nA, B = threading.Lock(), threading.Lock()\ndef order_ab():\n    with A:\n        time.sleep(0.05)\n        with B:\n            pass\ndef order_ba():\n    with B:\n        time.sleep(0.05)\n        with A:\n            pass\nt1 = threading.Thread(target=order_ab, daemon=True)\nt2 = threading.Thread(target=order_ba, daemon=True)\nt1.start(); t2.start()\nt1.join(1.0); t2.join(1.0)\nprint(\"deadlock stuck threads:\", int(t1.is_alive()) + int(t2.is_alive()), \"/ 2\")\n\n# 2) 线程池打满：submit 不会阻塞，任务在无界队列里排队\npool = ThreadPoolExecutor(max_workers=4)\nt0 = time.perf_counter()\nfuts = [pool.submit(time.sleep, 0.05) for _ in range(40)]\nsubmit_done = time.perf_counter() - t0\nwaits = []\nfor f in futs:\n    f.result()\n    waits.append((time.perf_counter() - t0) * 1000)\nprint(f\"submit 40 tasks took {submit_done*1000:.1f} ms; last task waited {waits[-1]:.0f} ms\")\nprint(f\"throughput ceiling = 4 workers / 0.05 s = {4/0.05:.0f} tasks/s, demand 800 tasks/s -> quotient {800/(4/0.05):.1f}\")\npool.shutdown()\n\n# 3) 限流误伤：令牌桶 capacity=5, refill 10/s\nclass Bucket:\n    def __init__(self, cap, rate):\n        self.cap, self.rate, self.tokens = cap, rate, cap\n        self.last = time.perf_counter()\n        self.lk = threading.Lock()\n    def take(self):\n        with self.lk:\n            now = time.perf_counter()\n            self.tokens = min(self.cap, self.tokens + (now - self.last) * self.rate)\n            self.last = now\n            if self.tokens >= 1:\n                self.tokens -= 1\n                return True\n            return False\n\nb = Bucket(5, 10)\nok = rej = 0\nfor _ in range(100):\n    if b.take():\n        ok += 1\n    else:\n        rej += 1\nprint(f\"burst of 100 requests against 5+10/s bucket: allowed={ok} rejected={rej}\")",
+      "codeLang": "python",
+      "tips": [
+        "线程池的 `submit` 从不阻塞，`max_workers` 只限制并发数、不限制排队长度——背压要加在外面那一层。",
+        "所有跨服务等待都设超时（`acquire(timeout=)`、`future.result(timeout=)`），死锁才会以异常而不是挂起收场。",
+        "限流阈值按「突发容量 + 速率 × 时间」算，别只写一个 QPS 数字。"
+      ],
+      "pitfalls": [
+        "把 `ThreadPoolExecutor` 当背压用：任务在内部无界队列里堆积，OOM 之前没有任何指标报警。",
+        "限流阈值按平均 QPS 设，秒杀或重试风暴时几乎全拒，被拒请求还会重试，形成二次压力。"
+      ]
+    }
+  ]
+}

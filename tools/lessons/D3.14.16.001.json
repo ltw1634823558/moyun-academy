@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.14.16.001",
+  "sections": [
+    {
+      "title": "exec 换的是映像，进程本身不动",
+      "body": "exec 不创建新进程：它把当前进程的用户态地址空间（代码段、数据段、堆、栈、映射区）整个换成新程序的映像，然后从新程序的入口开始执行。pid（Unix 上）、进程组、会话、fd 表、环境变量、当前工作目录、优先级都原样保留——被换掉的只有内存。\n\n实测（Python 3.12 / Windows 11）：驱动进程打印 `parent pid = 8460`，exec 之后新映像打印 `child pid = 14736`、`argv = ['child.py']`、`env = kept-by-parent`，而 execv 后面那行 `line after execv` 一次也没有出现。三件事同时被证实：argv 被换掉、环境变量被继承、exec 之后的旧代码永不执行。\n\npid 的差异是平台细节。Unix 上 exec 保持同一个 pid，ps 里看到的是“同一个进程换了程序”；Windows 上 `os.execv` 的实现是启动新进程后让旧进程退出，所以 pid 变了（8460 对 14736），退出码也不再传递。用 pid 做日志关联的代码在 Windows 上会突然对不上。",
+      "code": "import os, shutil, subprocess, sys, tempfile\n\nd = tempfile.mkdtemp()\ntry:\n    child = os.path.join(d, \"child.py\")\n    with open(child, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"import os, sys\\n\"\n                \"print('child  pid =', os.getpid())\\n\"\n                \"print('child  argv=', [os.path.basename(a) for a in sys.argv])\\n\"\n                \"print('child  env =', os.environ.get('MYVAR'))\\n\")\n    drv = os.path.join(d, \"drv.py\")\n    with open(drv, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"import os, sys\\n\"\n                \"print('parent pid =', os.getpid())\\n\"\n                \"sys.stdout.flush()\\n\"\n                \"os.environ['MYVAR'] = 'kept-by-parent'\\n\"\n                \"os.execv(sys.executable, [sys.executable, sys.argv[1]])\\n\"\n                \"print('line after execv')\\n\")\n    cp = subprocess.run([sys.executable, drv, child], capture_output=True, text=True)\n    print(cp.stdout.rstrip())\n    print(\"driver exit =\", cp.returncode)\n    print(\"'line after execv' appeared:\", \"line after execv\" in cp.stdout)\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "exec 保留的是进程级资源：fd 表、环境变量、cwd、rlimit、信号处理；被换掉的是整个内存映像。",
+        "想把信息带过 exec 边界，只能用环境变量、argv 或管道，内存里的变量一律带不过去。",
+        "Windows 上 exec 后 pid 会变，日志关联和“同一进程”假设都要重新检查。"
+      ],
+      "pitfalls": [
+        "以为 `os.execv` 像 `subprocess` 一样会返回：它成功就再也不回来了，写在后面的日志永远不会打印。",
+        "在 exec 前用 `print` 打调试信息却不 flush，exec 之后什么也看不到，误判成“没执行到”。",
+        "把 pid 写进日志再 exec，Windows 上新进程 pid 变了，两份日志对不上。"
+      ]
+    },
+    {
+      "title": "不 flush 的输出会跟着旧映像一起蒸发",
+      "body": "stdout 接终端时是行缓冲，接管道或文件时是**块缓冲**，print 的内容先躺在用户态内存里。exec 会把这块内存直接丢掉，于是还没刷出的行永远不出现——不是写丢了，是从来没写出去。\n\n实测对照：同一个驱动进程先 print 两行再 exec。\n- 不 flush：子进程拿到的 stdout 只有 1 行（`child line, pid 22944`），旧映像的两行全没了\n- 加 `sys.stdout.flush()`：3 行都在，两行旧映像加一行新映像\n\n这就是“重定向到日志文件后，日志总缺最后几句”的经典原因：进程在崩溃或 exec 前没刷缓冲。同样的坑在 `logging`（handler 自己缓冲）、`print(..., file=f)`、stdin 管道上都存在。判断缓冲类型很简单：本地接终端是行缓冲，上线接管道变块缓冲（通常 8 KiB），所以本地测试正常、容器里丢日志。\n\n它和 fork 的双缓冲问题是两件相反的事：fork 后父子各有一份缓冲，两边都刷会**输出两遍**；exec 是缓冲被丢弃，**一行都不输出**。原因相同——缓冲在用户态内存里，exec 换的正是内存。",
+      "code": "import os, shutil, subprocess, sys, tempfile\n\nd = tempfile.mkdtemp()\ntry:\n    child = os.path.join(d, \"child.py\")\n    with open(child, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"import os\\nprint('child line, pid', os.getpid())\\n\")\n    for flush in (False, True):\n        drv = os.path.join(d, \"drv_%d.py\" % flush)\n        with open(drv, \"w\", encoding=\"utf-8\") as f:\n            f.write(\"import os, sys\\n\"\n                    \"print('line 1 from the old image')\\n\"\n                    \"print('line 2 from the old image')\\n\"\n                    + (\"sys.stdout.flush()\\n\" if flush else \"\")\n                    + \"os.execv(sys.executable, [sys.executable, sys.argv[1]])\\n\")\n        cp = subprocess.run([sys.executable, drv, child], capture_output=True, text=True)\n        print(\"flush=%-5s -> %d line(s): %r\" % (flush, len(cp.stdout.splitlines()), cp.stdout))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "凡在 fork/exec 之前，都要 `sys.stdout.flush()` 加 `sys.stderr.flush()`，logging 还要逐个 handler flush。",
+        "`python -u` 或 `PYTHONUNBUFFERED=1` 能关掉这层缓冲，容器里排查丢日志时先用它确认。",
+        "丢日志先判断是“没写出去”还是“写出去又被覆盖”：缓冲问题属于前者，exec 前 flush 就能验证。"
+      ],
+      "pitfalls": [
+        "只 flush stdout 忘了 stderr，异常栈照样丢。",
+        "用 `print(..., flush=True)` 只覆盖 print，C 扩展和 logging 的缓冲还在。",
+        "把 fork 的双份输出当成“日志重复”、把 exec 的丢输出当成“没执行”，两者根因相同、表现相反。"
+      ]
+    },
+    {
+      "title": "重定向必须在 exec 之前做完，fd 表是继承的",
+      "body": "exec 换映像、不换 fd 表：新程序的 0/1/2 指向哪里，完全由 exec 之前的旧映像决定。shell 的 `cmd > out.txt` 就是这么做的——父进程 fork 出子进程，子进程 open 文件、`dup2` 到 fd 1，然后 exec，新程序一启动 stdout 就已经是那个文件。\n\n实测：驱动进程把临时文件 `dup2` 到 fd 1（`inheritable=True`），打印一行后 exec。结果驱动进程被父进程捕获到的 stdout 是空字符串 `''`，而 out.txt 里有两行——旧映像那行加新映像那行。重定向确实穿过了 exec 边界。\n\n两个必须记住的细节。第一，Windows 上 `os.open` 得到的句柄默认**不可继承**，不写 `inheritable=True` 新映像就看不到它；Linux 对应的是 `FD_CLOEXEC`，默认在 exec 时关闭，所以监听 socket 不会漏给子程序。第二，文本模式的换行会翻两次：重定向到文件后实测字节是 `one line\\r\\r\\n`，Python 把 `\\n` 翻成 `\\r\\n`，CRT 又翻一次，多出一个 `\\r`，按文本读回来就变成空行。",
+      "code": "import os, shutil, subprocess, sys, tempfile\n\nd = tempfile.mkdtemp()\ntry:\n    child = os.path.join(d, \"child.py\")\n    with open(child, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"import os\\nprint('hello from', os.path.basename(sys.argv[0]) if False else 'the new image')\\n\")\n    drv = os.path.join(d, \"drv.py\")\n    with open(drv, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"import os, sys\\n\"\n                \"fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)\\n\"\n                \"os.dup2(fd, 1, inheritable=True)\\n\"\n                \"os.close(fd)\\n\"\n                \"print('written by the old image before exec')\\n\"\n                \"sys.stdout.flush()\\n\"\n                \"os.execv(sys.executable, [sys.executable, sys.argv[1]])\\n\")\n    out = os.path.join(d, \"out.txt\")\n    cp = subprocess.run([sys.executable, drv, child, out], capture_output=True, text=True)\n    print(\"driver stdout captured by parent:\", repr(cp.stdout))\n    print(\"out.txt content:\", repr(open(out, encoding=\"utf-8\").read()))\n    print(\"driver exit =\", cp.returncode)\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "重定向在 exec 前用 `os.dup2(fd, 1, inheritable=True)` 做完，新程序不需要知道文件路径。",
+        "不想让新程序继承的 fd 要在 exec 前关掉，否则数据库连接、监听 socket 会一路带过去。",
+        "二进制输出别走文本模式：用 `newline=''` 或 `os.fdopen(fd, 'wb')`，避免 `\\r\\r\\n` 这种双重转换。"
+      ],
+      "pitfalls": [
+        "忘了 `inheritable=True`，新映像的 stdout 还是控制台，日志没进文件。",
+        "dup2 之后忘了关原来的 fd，白多一个句柄；顺序应是 dup2、close 旧 fd、exec。",
+        "exec 前用 Python 的 `open()` 包一层再 dup2，两层缓冲归属混乱，最后一段输出丢在旧进程的缓冲里。"
+      ]
+    },
+    {
+      "title": "exec 之后地址空间归零，成本都花在装载新映像上",
+      "body": "exec 的第一步就是丢弃整个旧映像，所以内存会突然掉下来。实测：驱动进程先建 32 MiB 私有映射并写满每一页，`parent rss = 49.49 MiB`；exec 之后新映像 `child rss = 17.28 MiB`——32 MiB 的页表和数据全部还给了系统，而环境变量 `MYVAR=kept` 还在。被保留的是 fd、环境这类进程级资源，不是内存。\n\n花钱的地方全在装载：起一个最小 Python 进程 38.8 ms，创建线程 0.109 ms，一次 `os.stat` 4.86 us。可复算的比值：一次进程创建约等于 8000 次 `os.stat`，也约等于 356 个线程——这 38.8 ms 里几乎全是装载解释器和 import，跟父进程原来占多少内存无关。\n\n所以 fork+exec 组合在整个地址空间交接上**没有发生过一次真正的内存拷贝**：fork 只复制页表（写时复制，不复制页），exec 又把页表整个丢弃。省掉的正是“复制父进程内存”这一步，这也是 vfork / posix_spawn 能比 fork+exec 更快的原因。反过来说，如果你的程序在 exec 前刚把 32 MiB 读进内存，那笔开销一分也省不下来。",
+      "code": "import mmap, os, shutil, subprocess, sys, tempfile, threading, time\nimport psutil\n\nd = tempfile.mkdtemp()\ntry:\n    big = os.path.join(d, \"big.bin\")\n    with open(big, \"wb\") as f:\n        f.truncate(32 * 2 ** 20)\n    child = os.path.join(d, \"child.py\")\n    with open(child, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"import os, psutil\\n\"\n                \"print('child  rss = %.2f MiB' % (psutil.Process().memory_info().rss / 2 ** 20))\\n\"\n                \"print('child  env =', os.environ.get('MYVAR'))\\n\")\n    drv = os.path.join(d, \"drv.py\")\n    with open(drv, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"import mmap, os, sys, psutil\\n\"\n                \"f = open(sys.argv[2], 'r+b')\\n\"\n                \"m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY)\\n\"\n                \"for off in range(0, 32 * 2 ** 20, 4096):\\n\"\n                \"    m[off] = 1\\n\"\n                \"print('parent rss = %.2f MiB' % (psutil.Process().memory_info().rss / 2 ** 20))\\n\"\n                \"sys.stdout.flush()\\n\"\n                \"os.environ['MYVAR'] = 'kept'\\n\"\n                \"os.execv(sys.executable, [sys.executable, sys.argv[1]])\\n\")\n    cp = subprocess.run([sys.executable, drv, child, big], capture_output=True, text=True)\n    print(cp.stdout.rstrip())\n    print(\"driver exit =\", cp.returncode)\n\n    p = os.path.join(d, \"t.txt\")\n    with open(p, \"w\") as f:\n        f.write(\"x\" * 4096)\n    trivial = os.path.join(d, \"trivial.py\")\n    with open(trivial, \"w\") as f:\n        f.write(\"pass\\n\")\n    N = 20000\n    t0 = time.perf_counter()\n    for _ in range(N):\n        os.stat(p)\n    dt = time.perf_counter() - t0\n    print(\"os.stat        %6.2f us/call\" % (dt / N * 1e6))\n    t0 = time.perf_counter()\n    for _ in range(200):\n        threading.Thread(target=lambda: None).start()\n    dt = time.perf_counter() - t0\n    print(\"thread create  %6.3f ms each\" % (dt / 200 * 1000))\n    t0 = time.perf_counter()\n    subprocess.run([sys.executable, trivial], capture_output=True)\n    dt = time.perf_counter() - t0\n    print(\"spawn python   %6.1f ms\" % (dt * 1000))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "量 exec 或 fork 的成本要用最小子程序（`pass`），否则量到的是 import 时间。",
+        "一次进程创建约 8000 次 `os.stat`，能复用进程就别每次新起。",
+        "exec 后内存掉下来是正常的：被保留的是 fd 和环境，不是堆。"
+      ],
+      "pitfalls": [
+        "拿“exec 前 49 MiB、exec 后 17 MiB”推断泄漏被修好了——那是映像被丢弃，不是回收。",
+        "以为用了写时复制的 fork 就不花钱：装载新映像的 38.8 ms 一分不少。",
+        "在 exec 前把状态放在全局变量里“传给”新程序，必然拿不到，只能走环境变量、argv 或文件。"
+      ]
+    },
+    {
+      "title": "exec 失败和退出码，两条都靠不住",
+      "body": "exec 成功时永不返回；一旦返回或抛异常，说明**失败**，旧映像继续往下跑。实测：`os.execv('/nonexistent/xyz', ['xyz'])` 抛 `OSError errno 2 No such file or directory`，捕获后 A、B、C 三行全部打印出来。如果代码假设“exec 之后就是新程序”，就会在同一进程里同时跑新旧两套逻辑，后面的清理代码还会作用在旧状态上。\n\n第二个坑是退出码。实测让新映像 `sys.exit(3)`，驱动进程的返回码仍然是 0：Windows 上 exec 是“启动新进程加旧进程退出”，新进程的退出码根本传不回来；Unix 上 exec 后 pid 不变、退出码就是同一个进程的退出码，这段代码在 Linux 上行为完全不同。\n\n可靠写法只有一种：exec 放在 try 里，成功即消失，失败就当异常处理并立刻 `os._exit(127)`；子程序的成败用退出码、文件或管道自己约定，不要指望 exec 帮你转交。顺带一提，`execv` 不查 PATH，裸文件名或相对路径会直接 errno 2——要查 PATH 得用 `execvp`。",
+      "code": "import os, shutil, subprocess, sys, tempfile\n\nd = tempfile.mkdtemp()\ntry:\n    drv1 = os.path.join(d, \"drv1.py\")\n    with open(drv1, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"import os\\n\"\n                \"print('A: old image is running')\\n\"\n                \"try:\\n\"\n                \"    os.execv('/nonexistent/xyz', ['xyz'])\\n\"\n                \"except OSError as e:\\n\"\n                \"    print('B: exec failed, errno', e.errno, e.strerror)\\n\"\n                \"print('C: old image keeps running after the failed exec')\\n\")\n    cp1 = subprocess.run([sys.executable, drv1], capture_output=True, text=True)\n    print(cp1.stdout.rstrip())\n    print(\"driver1 exit =\", cp1.returncode)\n\n    child = os.path.join(d, \"child.py\")\n    with open(child, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"import sys\\nprint('child exits with code 3')\\nsys.exit(3)\\n\")\n    drv2 = os.path.join(d, \"drv2.py\")\n    with open(drv2, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"import os, sys\\n\"\n                \"print('parent about to exec')\\n\"\n                \"sys.stdout.flush()\\n\"\n                \"os.execv(sys.executable, [sys.executable, sys.argv[1]])\\n\")\n    cp2 = subprocess.run([sys.executable, drv2, child], capture_output=True, text=True)\n    print(cp2.stdout.rstrip())\n    print(\"child called sys.exit(3), driver exit =\", cp2.returncode)\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "exec 家族调用都要包 try/except，失败后要么换路径重试，要么 `os._exit(127)`，别继续跑旧逻辑。",
+        "`execv` 不查 PATH，`execvp` 才查；路径不确定时先用 `os.path.exists` 验一下。",
+        "跨平台判断 exec 语义：`hasattr(os, 'fork')` 为 False 时，pid 和退出码都不能按 Unix 假设。"
+      ],
+      "pitfalls": [
+        "execv 写裸文件名或相对路径：PATH 不参与查找，实测直接 errno 2。",
+        "以为 exec 失败会抛到上层就不写 try：异常直接终止进程，临时文件和锁的清理全部跳过。",
+        "用 exec 起子程序后还指望父进程读 stdout：父进程已经消失，输出只能靠继承的 fd 接走。"
+      ]
+    }
+  ]
+}

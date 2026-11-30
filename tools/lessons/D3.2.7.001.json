@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.2.7.001",
+  "sections": [
+    {
+      "title": "资源归内核记账，用户态手里只有编号",
+      "body": "进程碰得到的东西没有一样归它自己所有：页表由内核维护，打开的文件与 socket 记在内核的**文件描述符表**里。用户态拿到的只是索引：0/1/2 是标准流，之后每次 `os.open` 领当前最小的空闲号。实测连开四个文件拿到 `[3, 4, 5, 6]`，`os.close(4)` 后再 open 拿回来的还是 `4`：**内核永远发最低空闲下标**，fd 号既不唯一也不单调，只在同一进程内有意义。\n\n- **线程共享**：主线程的 fd 3，工作线程直接 `os.fstat(3)` 成功，读到 `st_size=0`，因为线程与所属进程共用一张表。\n- **进程独占**：同一个 `3` 交给子进程，`os.fstat(3)` 抛 `OSError`，`errno=9`，子进程有自己那张表。\n\n一句话收束：**内核管状态机，用户态管编号**。`close` 不是删号，是把槽位标空，下一次 open 立刻复用——所以「关掉之后继续用这个号」不报错，只会读到别人的文件。",
+      "code": "import os, subprocess, sys, threading\n\nprint(\"parent pid=%d ppid=%d\" % (os.getpid(), os.getppid()), flush=True)\n\nfds = [os.open(os.devnull, os.O_RDONLY) for _ in range(4)]\nprint(\"opened fds:\", fds)\nos.close(fds[1])                            # 关掉中间那个 4 号\nreuse = os.open(os.devnull, os.O_RDONLY)\nprint(\"next fd after close(4):\", reuse)     # 4 —— 最低空闲下标被复用\nos.close(reuse)\n\nseen = {}\ndef worker():\n    try:\n        seen[\"fd\"] = fds[0]\n        seen[\"size\"] = os.fstat(fds[0]).st_size\n    except OSError as exc:\n        seen[\"errno\"] = exc.errno\n\nt = threading.Thread(target=worker)\nt.start()\nt.join()\nprint(\"thread on main's fd:\", seen, flush=True)   # 线程共享同一张 fd 表\n\nchild = (\n    \"import os, sys\\n\"\n    \"fd = int(sys.argv[1])\\n\"\n    \"print('child pid=%d' % os.getpid())\\n\"\n    \"try:\\n\"\n    \"    os.fstat(fd)\\n\"\n    \"    print('child used fd', fd)\\n\"\n    \"except OSError as exc:\\n\"\n    \"    print('child errno', exc.errno, 'on fd', fd)\\n\"\n)\nsubprocess.run([sys.executable, \"-c\", child, str(fds[0])])   # 子进程是另一张表\n\nfor fd in fds:\n    try:\n        os.close(fd)\n    except OSError:\n        pass\nprint(\"parent pid still %d\" % os.getpid())\n",
+      "codeLang": "python",
+      "tips": [
+        "fd 是索引不是 id：要跨进程传递，得用内核提供的复制或传递机制，光传那个整数没有意义。",
+        "看到 `errno=9` 先怀疑「表被换了」——子进程、另一个进程，或者这个号早就 close 了。",
+        "想看进程手里有哪些 fd，Linux 上一行 `ls -l /proc/<pid>/fd`，每个符号链接都指向真实目标。"
+      ],
+      "pitfalls": [
+        "close 之后继续用同一个号：槽位会被下一次 open 复用，读到的可能是完全另一个文件，而且不报错。",
+        "把 fd 号当唯一标识写进日志或数据库：子进程里同一个号指向别的东西，实测直接 `errno=9`。",
+        "以为线程有自己的 fd 表：线程共享一张表，一个线程 close 掉，另一个线程的读写立刻失效。"
+      ]
+    },
+    {
+      "title": "一次陷入要付多少钱：模式切换的账本",
+      "body": "一次系统调用不是一次函数调用。执行 `syscall` 后 CPU 切到 ring0、换内核栈、保存寄存器和返回地址、按编号查表、逐项校验参数（含指针可读性），干活，再切回 ring3。搬数据只占几十个周期，其余全花在往返路径上。\n\n| 操作 | 单次耗时 | 陷入 |\n| --- | --- | --- |\n| Python 纯函数调用 | 22.9 ns | 0 |\n| `os.getpid` | 32.9 ns | 0 |\n| `os.open` + `os.close` | 2944 ns | 2 |\n| `os.stat('.')` | 4950 ns | 1 |\n\n`os.stat` 是纯函数调用的 **217 倍**；`os.getpid` 只贵 10 ns，因为 pid 建进程时就写进控制块，根本没陷入（Linux 从 glibc 2.25 起也缓存它）。`clock_gettime` 走 vDSO 是同一套路。\n\n缓冲层由此而来：2000 次 16 字节写，两个文件都是 32000 字节，裸 `os.write` 花 16.31 ms（每次 8156 ns），缓冲版只 1.16 ms，**14.1 倍**——按 8192 缓冲算，理论上是 4 次陷入而不是 2000 次。",
+      "code": "import os, shutil, tempfile, time, timeit\n\nn = 100000\npure = timeit.timeit(lambda: 1, number=n) / n * 1e9\npid = timeit.timeit(os.getpid, number=n) / n * 1e9\nstat = timeit.timeit(lambda: os.stat(\".\"), number=20000) / 20000 * 1e9\nopenclose = timeit.timeit(lambda: os.close(os.open(os.devnull, os.O_RDONLY)),\n                          number=20000) / 20000 * 1e9\nprint(\"python 纯函数调用   %8.1f ns\" % pure)\nprint(\"os.getpid           %8.1f ns\" % pid)\nprint(\"os.stat('.')        %8.1f ns\" % stat)\nprint(\"os.open + os.close  %8.1f ns\" % openclose)\nprint(\"stat 是纯调用的 %.0f 倍\" % (stat / pure))\n\nd = tempfile.mkdtemp(prefix=\"d327blk2_\")\ntry:\n    p_raw = os.path.join(d, \"raw.bin\")\n    p_buf = os.path.join(d, \"buf.bin\")\n    payload = b\"x\" * 16\n    rounds = 2000\n\n    t0 = time.perf_counter()\n    fd = os.open(p_raw, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)\n    for _ in range(rounds):\n        os.write(fd, payload)          # 16 字节一次，每次都是一次陷入\n    os.close(fd)\n    t1 = time.perf_counter()\n\n    with open(p_buf, \"wb\") as f:\n        for _ in range(rounds):\n            f.write(payload)           # 先进用户态缓冲区，满了才陷入\n    t2 = time.perf_counter()\n\n    raw_ms = (t1 - t0) * 1000\n    buf_ms = (t2 - t1) * 1000\n    print(\"%d 次 os.write : %6.2f ms, 每次 %.0f ns\" % (rounds, raw_ms, raw_ms * 1e6 / rounds))\n    print(\"%d 次 write    : %6.2f ms, 每次 %.0f ns\" % (rounds, buf_ms, buf_ms * 1e6 / rounds))\n    print(\"裸写的耗时是缓冲写的 %.1f 倍\" % (raw_ms / buf_ms))\n    print(\"两个文件大小:\", os.path.getsize(p_raw), os.path.getsize(p_buf))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "判断一次调用有没有进内核，先看耗时量级：和纯函数同量级（几十 ns）的基本没陷入。",
+        "给管道或设备写小包、每行都 flush，等于把陷入次数乘以行数；攒够一批再发。",
+        "`os.stat`、`os.path.exists`、`os.listdir` 都是真陷入（本机约 5 µs），别放进百万次的循环做校验。"
+      ],
+      "pitfalls": [
+        "拿 `os.getpid` 或 `time.time()` 当系统调用基准：它们可能根本不陷入，测出来的不是切换成本。",
+        "每次都 `os.fsync()` 求「立刻落盘」：一次陷入之外还要等设备，QPS 会掉一个数量级。",
+        "为了「不丢数据」把缓冲关掉：`with` 退出时缓冲会 flush，真正丢数据的是进程被强杀那次。"
+      ]
+    },
+    {
+      "title": "阻塞态不是运行态：线程状态与调度实测",
+      "body": "内核眼里的线程只有三态：**就绪**（排队等 CPU）、**运行**（占一个核）、**阻塞**（等事件，不进就绪队列）。`time.sleep(0.2)` 是内核定时器上的等待，睡着的线程不参与调度、不占 GIL，所以 4 个线程各睡 0.2 秒，墙钟还是 200 ms。\n\n| 线程数 | CPU 密集墙钟 | 倍数 | sleep 墙钟 | 倍数 |\n| --- | --- | --- | --- | --- |\n| 1 | 14 ms | 1.00 | 200 ms | 1.00 |\n| 2 | 30 ms | 2.06 | 201 ms | 1.00 |\n| 4 | 59 ms | 4.04 | 201 ms | 1.00 |\n\n阻塞态 4 线程倍数是 **1.00**，四个线程同时在等，谁也不抢 CPU；CPU 密集是 **4.04**，几乎等于线程数——一根接一根排队跑，GIL 保证同一时刻只有一个线程执行字节码。\n\n僵尸进程是同一状态机的产物：子进程 `exit` 后先进入 **Z** 态，退出码留在内核表项里等父进程 `wait`，父进程不 wait 就攒着，每个僵尸还占一个 PID。",
+      "code": "import threading, time\n\ndef sleeper():\n    time.sleep(0.2)\n\ndef burner():\n    total = 0\n    for i in range(500000):\n        total += i\n    return total\n\ndef wall(fn, k):\n    ts = [threading.Thread(target=fn) for _ in range(k)]\n    t0 = time.perf_counter()\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return (time.perf_counter() - t0) * 1000\n\ncpu = {k: wall(burner, k) for k in (1, 2, 4)}\nslp = {k: wall(sleeper, k) for k in (1, 2, 4)}\n\nprint(\"CPU 密集 单线程 %.0f ms\" % cpu[1])\nfor k in (1, 2, 4):\n    print(\"CPU 密集 k=%d -> %5.0f ms，耗时倍数 %.2f\" % (k, cpu[k], cpu[k] / cpu[1]))\nprint(\"阻塞 sleep 单线程 %.0f ms\" % slp[1])\nfor k in (1, 2, 4):\n    print(\"阻塞 sleep k=%d -> %5.0f ms，耗时倍数 %.2f\" % (k, slp[k], slp[k] / slp[1]))\n",
+      "codeLang": "python",
+      "tips": [
+        "阻塞 I/O、sleep、等锁都在让出 CPU；先判断这段代码是在等还是在算，再决定要不要加线程。",
+        "CPU 密集的倍数接近线程数就是被 GIL 串行了，该换多进程或会释放 GIL 的库，不是加线程。",
+        "查僵尸：Linux 上 `ps -eo stat,pid,ppid,cmd` 找 `Z` 态，父进程必须 wait 或处理 SIGCHLD。"
+      ],
+      "pitfalls": [
+        "拿线程数当并发度：阻塞型任务线程数约等于并发数，CPU 密集型加线程只会让调度更慢。",
+        "父进程忘了 `wait`，子进程的退出码和 PID 表项都收不回来，僵尸攒到上限后 fork 直接失败。",
+        "把 `time.sleep` 当同步手段：它只保证「至少过了这么久」，不保证另一个线程已经做完。"
+      ]
+    },
+    {
+      "title": "fd 泄漏：300 个没关的句柄，第 8189 个开始报警",
+      "body": "症状从不在泄漏点。服务跑几天后，某个毫不相干的 `open` 抛 `OSError: [Errno 24] Too many open files`，或 Windows 上句柄涨到上限后 `CreatePipe` 开始随机失败——**上限是进程级的，报错却落在最后一次分配上**。\n\n定位靠基线加斜率：本机进程常驻句柄 162 个，循环 `os.open` 300 次不关涨到 462（`delta` 正好 300），fd 号从 3 连续排到 302，**单调递增就是没关的强信号**（正常 open/close 一直复用低位号），全关后回到 162。\n\n上限也能量：连续 open 到第 **8189** 个才报 `errno=24`——CRT 按 8192 个槽位分配，0/1/2 被标准流占掉，剩下的正好 8189。\n\n成因都是资源生命周期和代码路径没对齐：`open` 之后某行抛异常跳过 `close`；循环里开多个文件只关最后一个；`Popen` 起了进程不管 `wait`；`accept` 的连接没进 `with`。原则一条：**资源作用域等于代码块作用域**。",
+      "code": "import os, shutil, tempfile\nimport psutil\n\nd = tempfile.mkdtemp(prefix=\"fd327_\")\ntry:\n    path = os.path.join(d, \"data.log\")\n    with open(path, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"x\" * 100)\n\n    proc = psutil.Process()\n    base = proc.num_handles()\n    leaked = []\n    for _ in range(300):\n        leaked.append(os.open(path, os.O_RDONLY))   # 只 open，从不 close\n    top = proc.num_handles()\n    print(\"handles %d -> %d (delta %d)\" % (base, top, top - base))\n    print(\"fd 号区间: %d .. %d\" % (leaked[0], leaked[-1]))\n    for fd in leaked:\n        os.close(fd)\n    print(\"全部 close 后 handles = %d\" % proc.num_handles())\n\n    with open(path, \"rb\") as f:          # with 保证异常路径也会关\n        f.read()\n    print(\"with 块之后 handles = %d\" % proc.num_handles())\n\n    hold = []\n    err = None\n    try:\n        for _ in range(20000):\n            hold.append(os.open(path, os.O_RDONLY))\n    except OSError as exc:\n        err = exc\n    if err is None:\n        print(\"连续 open 20000 个都没报错\")\n    else:\n        print(\"连续 open 到第 %d 个时报错 errno=%d %s\"\n              % (len(hold), err.errno, err.strerror))\n    for fd in hold:\n        os.close(fd)\n    print(\"清理后 handles = %d\" % proc.num_handles())\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "监控里加一条进程 fd / 句柄数曲线，斜率持续为正就是泄漏，不用等报错。",
+        "`with` 只管一个块：多个资源用 `contextlib.ExitStack`，`enter_context` 会按进入顺序逆序关闭。",
+        "`Popen` 记得 `wait()`（或用 `with`），否则句柄和子进程表项一起留着。"
+      ],
+      "pitfalls": [
+        "异常路径跳过 close：`open` 之后某行抛异常，栈退掉了，fd 还挂在进程上。",
+        "循环里打开一堆文件只关最后一个（或把句柄塞进列表忘了关），实测 300 次就涨 300 个句柄。",
+        "把 `os.open` 返回的整数当成「文件对象」，以为离开作用域会自动关——它必须显式 close。"
+      ]
+    },
+    {
+      "title": "环形等待：两把锁如何把两个线程同时钉死",
+      "body": "死锁要四个条件同时成立，真实代码里凑齐很容易：互斥、持有并等待（拿着 a 还要 b）、不可剥夺（`threading.Lock` 没有抢占）、环形等待（left 拿 a 等 b，right 拿 b 等 a）。\n\n实测录到了现场：两个线程各拿到第一把锁后都卡在第 11 行——同一个 `second.acquire(timeout=0.4)`；此刻 `a.locked=True`、`b.locked=True`，两边都是 `second=False`，而它们**故意不释放第一把锁**，现场就成了真死锁：再一个线程抢 a，`acquire(timeout=0.2)` 返回 `False`，白等 0.20 秒。死锁不是变慢，是永远拿不到。\n\n定位逻辑各语言一致：把每个线程停在哪个栈帧打出来。Python 用 `sys._current_frames()` 配 `traceback.extract_stack`，或让 `faulthandler.dump_traceback_later(30, exit=False)` 自动落一份；JVM 用 `jstack` 抓 thread dump。\n\n修法最便宜的是打破环形等待：约定全局加锁顺序（一律 a → b），或每次 `acquire` 都带 `timeout` 并**检查返回值**。",
+      "code": "import sys, threading, time, traceback\n\na = threading.Lock()\nb = threading.Lock()\nlog = []\n\ndef grab(first, second, name):\n    first.acquire()\n    log.append(name + \" got first lock\")\n    time.sleep(0.05)\n    ok = second.acquire(timeout=0.4)      # 卡点：另一把锁被对面握着\n    log.append(\"%s second=%s\" % (name, ok))\n    if not ok:\n        return                            # 故意不释放，留下现场\n\nt1 = threading.Thread(target=grab, args=(a, b, \"left\"), name=\"left\")\nt2 = threading.Thread(target=grab, args=(b, a, \"right\"), name=\"right\")\nt1.start()\nt2.start()\ntime.sleep(0.25)                          # 两边都已持锁，正卡在第二把\n\nframes = sys._current_frames()\nfor t in threading.enumerate():\n    if t.name in (\"left\", \"right\"):\n        top = traceback.extract_stack(frames[t.ident])[-1]\n        print(\"thread %s 卡在第 %d 行 %s()\" % (t.name, top.lineno, top.name))\nprint(\"a.locked=%s b.locked=%s\" % (a.locked(), b.locked()))\n\nt1.join()\nt2.join()\nprint(\"log:\", log)\n\nt0 = time.perf_counter()\nprint(\"再来一个线程抢 a，结果=%s，等了 %.2f s\"\n      % (a.acquire(timeout=0.2), time.perf_counter() - t0))\na.release()\nb.release()\nprint(\"清理后 a.locked=%s b.locked=%s\" % (a.locked(), b.locked()))\n",
+      "codeLang": "python",
+      "tips": [
+        "约定全局加锁顺序（按地址或按业务层级编号），比出事之后再排查便宜得多。",
+        "`acquire(timeout=...)` 只有在**检查返回值**时才有意义，`False` 表示这次没拿到，要回滚。",
+        "线上卡住别急着重启，先用 `faulthandler` / `py-spy` / `jstack` 把栈抓下来。"
+      ],
+      "pitfalls": [
+        "`acquire(timeout=0.5)` 之后不看返回值就改共享数据，锁等于没加。",
+        "以为 `RLock` 能解决跨线程问题：它只认同一个线程重入，跨线程照样死锁。",
+        "单线程单测永远测不出环形等待，必须写固定顺序的并发用例（用 sleep 放大时间窗）。"
+      ]
+    }
+  ]
+}

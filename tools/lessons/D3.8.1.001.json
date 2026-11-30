@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.8.1.001",
+  "sections": [
+    {
+      "title": "80 和 443 登记在系统表里，3306 和 6379 没有",
+      "body": "查默认端口时，很多人以为 `socket.getservbyname(\"https\", \"tcp\")` 返回的 443 是内核算出来的。它不是：这个值来自一行文本，Windows 上是 `C:\\Windows\\System32\\drivers\\etc\\services` 里的一行（Linux 是 `/etc/services`）。同一张表里躺着 `http 80/tcp`、`ssh 22/tcp`、`domain 53/tcp` 与 `domain 53/udp`、`https 443/tcp` 与 `443/udp`；而 `mysql`、`redis`、`postgresql` 三个名字一个都查不到，反查 3306、5432、6379、8080、8443 也全是 `-`。\n\n差别在这里：**3306 是 MySQL 文档和驱动里的默认值，443 才是操作系统也认得的编号**。`https://host` 省略端口能连上，靠的是客户端库自己填的默认参数（浏览器、requests、pymysql 各写死一份），不是网络。没人去对齐这两个数字：默认值一改，另一端毫不知情，第 5 节三种故障都从这里长出来。",
+      "code": "import socket\n\ndef lookup(name, proto):\n    try:\n        return str(socket.getservbyname(name, proto))\n    except OSError:\n        return \"-\"\n\nprint(\"name           tcp    udp    # rows from the OS services table\")\nfor name in (\"http\", \"https\", \"ssh\", \"domain\", \"smtp\", \"imaps\",\n             \"mysql\", \"redis\", \"postgresql\", \"ms-wbt-server\"):\n    print(f\"{name:<14} {lookup(name, 'tcp'):<6} {lookup(name, 'udp'):<6}\")\n\nprint()\nprint(\"port   tcp            udp            # reverse lookup\")\nfor p in (22, 53, 80, 443, 993, 3306, 3389, 5432, 6379, 8080, 8443):\n    row = []\n    for proto in (\"tcp\", \"udp\"):\n        try:\n            row.append(socket.getservbyport(p, proto))\n        except OSError:\n            row.append(\"-\")\n    print(f\"{p:<6} {row[0]:<14} {row[1]}\")",
+      "codeLang": "python",
+      "tips": [
+        "查默认端口先查表：`socket.getservbyname(name, proto)` 返回 `-` 就说明这个号是应用约定（3306、6379 都查不到），只能去对应服务的文档里确认。",
+        "反查要带 `proto`：同一个编号可以同时登记给 tcp 和 udp（443、53、3389 都是这样），不带协议的那次查询可能不是你想要的答案。",
+        "省略端口时补值的是客户端库而不是协议本身，换库、换语言、换大版本都可能换默认值；配置文件里显式写端口最省事。"
+      ],
+      "pitfalls": [
+        "把 3306 当操作系统登记的端口：本机反查 3306、5432、6379、8080、8443 全部是 `-`，它们只存在于驱动和文档里。",
+        "用 `getservbyname('https')` 证明「443 上一定是 HTTPS」：它只说明 443 这个号登记给了 https，不代表这个号后面必须跑 TLS。",
+        "只放行 53/tcp：`domain` 的主力是 53/udp，只开 TCP 会让解析全部超时，而端口扫描看着还是「通的」。"
+      ]
+    },
+    {
+      "title": "四步产物链：第 3 步同时要第 1 步的名字和第 2 步的连接",
+      "body": "一条 HTTPS 连接是四步：① 解析，消费 `host` 与 `scheme`，产出 `ip` 和 `port`；② 建连，消费 `ip`+`port`，产出 `sock`；③ 握手，消费 `sock` 与**第 1 步的 `host`**，产出已认证的 `chan`；④ 请求，消费 `chan`，产出 `resp`。四节点七条边，其中只有**一条跨级边**：第 3 步要的 `host` 来自第 1 步。\n\n这条边就是顺序不能换的全部理由。TCP 只认 `ip:port`，第 2 步看不见名字；TLS 要把名字塞进 SNI、还要拿它比对证书里的名字，所以第 3 步离不开第 1 步的产物。倒过来先握手再解析，握手没有名字可用；先发请求再握手，请求没有通道可写。现实里出现的是「缺哪个产物」的具体报错，而不是一句「顺序错了」。\n\n还有一处：第 1 步的产物不是单个 IP，而是候选列表。本机 `getaddrinfo('localhost', 443)` 给了 2 条（`::1` 与 `127.0.0.1`），挑错候选就报 `errno=10061`，看起来却像「服务根本没起」。",
+      "code": "import socket\n\nSTEPS = [\n    (\"1 resolve\", (\"host\", \"scheme\"), (\"ip\", \"port\")),\n    (\"2 connect\", (\"ip\", \"port\"), (\"sock\",)),\n    (\"3 tls\", (\"sock\", \"host\"), (\"chan\",)),\n    (\"4 http\", (\"chan\",), (\"resp\",)),\n]\nD = {n: (c, p) for n, c, p in STEPS}\n\nprint(\"step        consumes        produces\")\nfor n, c, p in STEPS:\n    print(f\"{n:<11} {','.join(c):<15} {','.join(p)}\")\nprint(f\"\\nnodes={len(STEPS)} edges={sum(len(c) for _, c, _ in STEPS)}\"\n      f\"  cross_level=1  (3 tls consumes the host made by 1 resolve)\")\n\ndef run(order):\n    have = {\"host\": \"shop.example.com\", \"scheme\": \"https\"}\n    for name in order:\n        c, p = D[name]\n        missing = [x for x in c if x not in have]\n        if missing:\n            return f\"FAIL {name}  missing {','.join(missing)}\"\n        have.update(dict.fromkeys(p, 1))\n    return \"OK   all artifacts present\"\n\nfor order in ([\"1 resolve\", \"2 connect\", \"3 tls\", \"4 http\"],\n              [\"2 connect\", \"1 resolve\", \"3 tls\", \"4 http\"],\n              [\"1 resolve\", \"3 tls\", \"2 connect\", \"4 http\"],\n              [\"1 resolve\", \"2 connect\", \"4 http\", \"3 tls\"]):\n    print(\" \".join(o[0] for o in order), \"->\", run(order))\n\n# 1 resolve 的产物不是一个值，而是一个候选列表\ninfo = socket.getaddrinfo(\"localhost\", 443, type=socket.SOCK_STREAM)\nprint(f\"\\ngetaddrinfo('localhost',443) -> {len(info)} candidates \"\n      f\"{[i[4][0] for i in info]}\")\nprint(\"port filled in by the scheme:\", socket.getservbyname(\"https\", \"tcp\"))\n\n# 2 connect 只消费其中一个候选：挑错了就是 10061\ns = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)\ns.settimeout(3)\ntry:\n    s.connect((\"::1\", 443))\n    print(\"[::1]:443 -> connected\")\nexcept OSError as e:\n    print(f\"[::1]:443 -> {type(e).__name__} errno={e.errno}\")\nfinally:\n    s.close()",
+      "codeLang": "python",
+      "tips": [
+        "排查连接问题按四步切开问：名字解析出了什么、连接建到了哪、握手用的名字是谁、请求有没有走上通道。",
+        "画依赖图比读文档快：四节点七条边里只有一条跨级边（3 要 1 的 host），换顺序时缺的产物立刻显形。",
+        "先试 `::1` 还是 `127.0.0.1` 决定你看到 10061 还是 200，第 1 步的候选顺序值得打日志。"
+      ],
+      "pitfalls": [
+        "把「先解析后连接」当成编码习惯：它其实是依赖——TLS 需要名字，TCP 只需要 IP，两者不是同一个输入。",
+        "在 `wrap_socket` 之后再用 `getpeername()` 判断该不该连：拿回来的是 IP，不是你要校验的那个名字。",
+        "假定 `getaddrinfo` 只返回一条：本机 `localhost` 是 2 条，先连 `::1` 而服务只监听 IPv4，就会稳定复现 10061。"
+      ]
+    },
+    {
+      "title": "52 字节的握手包换回 560 字节的 HTML：端口只决定进哪扇门",
+      "body": "把第 2、3 步对调，看不到「顺序错误」，只有与真实原因无关的报错。实测：本机起一个明文 HTTP 服务，27 字节的 `GET / HTTP/1.1` 换来 `HTTP/1.0 200 OK`；同一扇门塞进 52 字节、首字节 `0x16` 的 TLS ClientHello，服务端按请求行硬解，解不动，回了 560 字节 HTML，`Error code: 400`，而且**连状态行都没有**——请求行里没有版本号，HTTP/0.9 回退只发正文。\n\n同一个握手交给 ssl 客户端，拿到 `SSLError reason=WRONG_VERSION_NUMBER`：它把那页 HTML 的首字节当成了 TLS 记录类型。\n\n分工就在这里：**端口只决定哪个进程 accept，协议身份由门后第一个字节决定**。所以报错总长在「离错误最远」的那一层：读到的字节不像 TLS，报在 SSL 层；解析不动请求行，报成 400。两条报错里一个「端口」字样都没有。",
+      "code": "import http.server, socket, ssl, threading\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        body = b\"OK plain\"\n        self.send_response(200)\n        self.send_header(\"Content-Length\", str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n    def log_message(self, *a):\n        pass\n\nsrv = http.server.ThreadingHTTPServer((\"127.0.0.1\", 0), H)\nPORT = srv.server_address[1]\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nprint(f\"plain HTTP listening on 127.0.0.1:{PORT}\")\n\n# [1] matching protocol: 27-byte request, first byte 0x47 ('G')\nget = b\"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n\"\ns = socket.create_connection((\"127.0.0.1\", PORT), timeout=5)\ns.sendall(get)\nr = s.recv(256)\ns.close()\nline = r.split(b\"\\r\\n\", 1)[0].decode(\"latin-1\")\nprint(f\"[1] GET {len(get)}B first3={get[:3].hex()} -> {line}\")\n\n# [2] wrong protocol on the same door: 52-byte ClientHello, first byte 0x16\nhello = b\"\\x16\\x03\\x01\\x00\\x2f\" + bytes(47)\ns = socket.create_connection((\"127.0.0.1\", PORT), timeout=5)\ns.sendall(hello)\ns.shutdown(socket.SHUT_WR)\nraw = b\"\"\nwhile True:\n    chunk = s.recv(4096)\n    if not chunk:\n        break\n    raw += chunk\ns.close()\ntext = raw.decode(\"latin-1\")\nprint(f\"[2] ClientHello {len(hello)}B first3={hello[:3].hex()} -> reply {len(raw)}B \"\n      f\"status_line={raw.startswith(b'HTTP/')} code400={'Error code: 400' in text}\")\n\n# [3] the same connection handed to an ssl client\nctx = ssl.create_default_context()\nctx.check_hostname = False\nctx.verify_mode = ssl.CERT_NONE\ns = socket.create_connection((\"127.0.0.1\", PORT), timeout=5)\ntry:\n    ctx.wrap_socket(s, server_hostname=\"localhost\")\n    print(\"[3] handshake unexpectedly succeeded\")\nexcept ssl.SSLError as e:\n    print(f\"[3] ssl client -> {type(e).__name__} reason={e.reason}\")\nsrv.shutdown()",
+      "codeLang": "python",
+      "tips": [
+        "判协议先看首字节：`0x16` 是 TLS 记录，`0x47`/`0x50` 开头的多半是 HTTP 方法，`0x32` 开头常见于 SMTP banner。",
+        "400 页没有状态行不是服务端 bug：请求行里没有版本号时走 HTTP/0.9 回退，只发正文，这正是 ssl 客户端误判的来源。",
+        "看到 `WRONG_VERSION_NUMBER` 先查端口和 scheme，再查证书与协议版本——它说的是「读到的字节不像 TLS」，与证书无关。"
+      ],
+      "pitfalls": [
+        "把 `WRONG_VERSION_NUMBER` 当证书问题处理：本机实测它在握手读到第一个字节时就抛，证书链根本没参与。",
+        "以为服务端会回一个「协议不匹配」的明确错误：它只会按自己的解析器硬解，回 400 或者直接断链。",
+        "只把 scheme 改成 https 而端口仍写 80（`https://host:80`）：门后面还是明文服务，症状和本节实测一模一样。"
+      ]
+    },
+    {
+      "title": "最容易配错的六组：判据只有「谁先开口」和「首字节」",
+      "body": "最容易配错的是这六组。判据只有三条：谁先开口、首字节是什么、系统表认不认这对。\n\n| 容易混的一对 | 差别落在哪一步 | 现场判据 |\n|---|---|---|\n| 443 / 8443 | 同一个 https，客户端默认只补 443 | 不带端口时谁在听 |\n| 80 / 8080 | 都是明文 HTTP | 回复首字节 `0x48`（`HTTP/1.x`） |\n| 53/tcp / 53/udp | 同一编号，两套端口空间 | 实测 UDP 绑 53940 后 TCP 连 53940 → `errno=10061` |\n| 465 / 587 | 顺序相反：465 先 TLS 再 banner，587 先 `220 ` 再 STARTTLS | 客户端先发 ClientHello = 465 |\n| 3306 / 33060 | classic protocol 与 X Protocol | 服务端先发握手包 |\n| 6379 / 6380 | 明文 RESP 与 TLS | 客户端首字节 `0x2a`（`*`）还是 `0x16` |\n\n六组里有四组共用「谁先开口」：TLS 永远客户端先发 ClientHello，SMTP 与 MySQL 是服务端先送 banner 或握手包，Redis 是客户端先发命令。所以「连上以后没反应」多半是你在等一个不会来的 banner，或对方在等你先握手。465 与 587 尤其如此：填错不报错，只在一侧等 `220`、另一侧等 ClientHello。",
+      "code": "import socket\n\n# criterion 1: who speaks first, and the first three bytes\nprint(\"TLS ClientHello  :\", b\"\\x16\\x03\\x01\".hex(), \"(0x16 handshake, 0x0301 record version)\")\nprint(\"plain HTTP GET   :\", b\"GET\".hex(), \"(ASCII 'GET')\")\nprint(\"plain SMTP banner:\", b\"220 \".hex(), \"(ASCII '220 ')\")\n\n# criterion 2: same number, two port spaces\nu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\nu.bind((\"127.0.0.1\", 0))\nUP = u.getsockname()[1]\ns = socket.socket()\ns.settimeout(3)\ntry:\n    s.connect((\"127.0.0.1\", UP))\n    print(f\"udp bound {UP}, tcp connect same number -> OK\")\nexcept OSError as e:\n    print(f\"udp bound {UP}, tcp connect same number -> {type(e).__name__} errno={e.errno}\")\nfinally:\n    s.close()\n    u.close()\n\n# criterion 3: is the pair registered in the OS table at all\nfor p in (443, 53, 3306, 6379, 465, 587):\n    got = []\n    for proto in (\"tcp\", \"udp\"):\n        try:\n            got.append(f\"{proto}={socket.getservbyport(p, proto)}\")\n        except OSError:\n            got.append(f\"{proto}=-\")\n    print(f\"{p:>5}  \" + \"  \".join(got))",
+      "codeLang": "python",
+      "tips": [
+        "配端口前先问「谁先开口」：客户端先发（TLS、Redis 命令）还是服务端先送 banner（SMTP、MySQL 握手包）。",
+        "同一编号要和传输层一起记：53/tcp 与 53/udp 是两套端口空间，防火墙规则也得分开写两条。",
+        "465 与 587 的差别是 TLS 在前面还是在后面，不是「哪个更安全」——这是顺序问题，不是强度问题。"
+      ],
+      "pitfalls": [
+        "把 465 当 587 的别名：一个是隐式 TLS，一个是明文 STARTTLS 升级，握手顺序相反，换过去必然卡住。",
+        "防火墙只放行 53/tcp：DNS 默认走 UDP，查询会静默超时，而端口扫描看着「有服务」。",
+        "用端口号判断「是不是 HTTPS」：8443、9443 上跑 HTTPS 很常见，反查 8443 在系统表里是 `-`。"
+      ]
+    },
+    {
+      "title": "三种真实故障：10061、WRONG_VERSION_NUMBER、check_hostname requires server_hostname",
+      "body": "**故障一：服务在跑，客户端连不上。** 服务监听 55160，客户端照默认端口去连 55161，回 `errno=10061`；连 55160 是 `OK`。更刺眼的是：本机 `connect 127.0.0.1:443` 同样 `errno=10061`。原因不是防火墙：客户端按 `https` 补 443，服务端按配置写了别的号。\n\n**故障二：https 指到了明文端口。** 报 `SSLError reason=WRONG_VERSION_NUMBER`。它不是「连不上」，而是握手读到第一字节就判定不像 TLS，于是日志关键词全是证书和协议版本，人会顺着往错的方向查；真正错的是端口。\n\n**故障三：握手时把名字弄丢了。** 用 IP 直连，或封装前把 host 丢掉，都会撞上 `ValueError: check_hostname requires server_hostname`。它证伪了「TLS 只要一个 socket」：输入是 `sock` 加上第 1 步的 `host`。若为了绕开关掉校验，故障会推迟——连接「成功」但 SNI 为空，虚拟主机回默认站点证书，症状变成「证书域名不对」。",
+      "code": "import http.server, socket, ssl, threading\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.send_header(\"Content-Length\", \"2\")\n        self.end_headers()\n        self.wfile.write(b\"OK\")\n    def log_message(self, *a):\n        pass\n\nsrv = http.server.ThreadingHTTPServer((\"127.0.0.1\", 0), H)\nPORT = srv.server_address[1]\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\n\n# fault 1: server sits on PORT, client dials the number it filled in by default\nprobe = socket.socket()\nprobe.bind((\"127.0.0.1\", 0))\nOTHER = probe.getsockname()[1]\nprobe.close()\nfor p in (PORT, OTHER):\n    s = socket.socket()\n    s.settimeout(3)\n    try:\n        s.connect((\"127.0.0.1\", p))\n        print(f\"[1] connect {p} -> OK\")\n    except OSError as e:\n        print(f\"[1] connect {p} -> {type(e).__name__} errno={e.errno}\")\n    finally:\n        s.close()\n\n# fault 2: an https client pointed at the plaintext port\nctx = ssl.create_default_context()\nctx.check_hostname = False\nctx.verify_mode = ssl.CERT_NONE\ns = socket.create_connection((\"127.0.0.1\", PORT), timeout=5)\ntry:\n    ctx.wrap_socket(s, server_hostname=\"localhost\")\nexcept ssl.SSLError as e:\n    print(f\"[2] wrap_socket -> {type(e).__name__} reason={e.reason}\")\n\n# fault 3: only the socket is handed over, the host from step 1 is gone\ns = socket.create_connection((\"127.0.0.1\", PORT), timeout=5)\nctx2 = ssl.create_default_context()\ntry:\n    ctx2.wrap_socket(s)\nexcept Exception as e:\n    print(f\"[3] wrap_socket(server_hostname=None) -> {type(e).__name__}: {e}\")\nfinally:\n    s.close()\nsrv.shutdown()",
+      "codeLang": "python",
+      "tips": [
+        "`errno=10061` 是对端拒绝：先核对两端各自补的端口号，再看服务绑的是 `127.0.0.1` 还是 `0.0.0.0`。",
+        "把 TLS 报错劈成两类：读不到合法记录（端口/协议错）与校验不通过（名字/证书错），先分类再查，能省掉一半弯路。",
+        "host 要沿调用链一路传：`check_hostname=True` 时缺它直接 ValueError，绕过校验只会把错误推到更晚的地方。"
+      ],
+      "pitfalls": [
+        "看到 TLS 错误就去换证书：`WRONG_VERSION_NUMBER` 在证书参与之前就抛出来了。",
+        "以为握手成功就等于配置正确：关掉校验能「走通」，但 SNI 为空，后续证书与虚拟主机都会指向默认站点。",
+        "把 10061 归因于防火墙：回环地址上没有过滤，它只表示这个号上没有监听，和本机实测的 443 一模一样。"
+      ]
+    }
+  ]
+}

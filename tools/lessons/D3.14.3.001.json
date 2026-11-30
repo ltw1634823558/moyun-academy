@@ -1,0 +1,81 @@
+{
+  "kp_id": "D3.14.3.001",
+  "sections": [
+    {
+      "title": "缺页按页计，置换算法只在缺页那一刻被调用",
+      "body": "进程看到的是连续地址，硬件看到的是页表项。PTE 的有效位是 0 时 CPU 触发缺页异常，内核把那一页装进一个**页框**；只有物理内存不够、要从现有页里挑一个牺牲页时，置换算法才登场。所以 LRU 的输入不是「读了多少字节」，而是「触及了哪些页」。\n\n实测（Windows 11 + CPython 3.12，用 psapi 的 `PageFaultCount` 计数，`EmptyWorkingSet` 把本进程的页踢出工作集模拟冷启动，映射同一个 16 MiB 文件，共 4096 页）：\n\n- 冷着扫完 4096 页：缺页 **+4322**，4.60 ms\n- 同一页反复读 4096 次（字节量小两个数量级）：缺页只有 **+163**，0.26 ms；这 163 主要是被 trim 掉的解释器代码页和栈页，不是文件页\n- 不 trim 直接扫第二遍：又回到 **+4300**，刚被踢掉的页一个都没留住\n- 只碰前 512 页、连读两遍：第一遍 +657，第二遍 **+5**\n\n最后一组才是 LRU 存在的理由：512 页装得下，第二遍就几乎不缺页；而一次性的全量扫描无论读多少字节，都接近 100% 缺页。命中率的分子分母都是**页次**，跟单次 IO 多大没有关系。",
+      "code": "import ctypes, ctypes.wintypes as wt, mmap, os, tempfile, time, shutil\n\nclass PMC(ctypes.Structure):\n    _fields_ = [(\"cb\", wt.DWORD), (\"PageFaultCount\", wt.DWORD),\n                (\"PeakWorkingSetSize\", ctypes.c_size_t), (\"WorkingSetSize\", ctypes.c_size_t),\n                (\"QuotaPeakPagedPoolUsage\", ctypes.c_size_t), (\"QuotaPagedPoolUsage\", ctypes.c_size_t),\n                (\"QuotaPeakNonPagedPoolUsage\", ctypes.c_size_t), (\"QuotaNonPagedPoolUsage\", ctypes.c_size_t),\n                (\"PagefileUsage\", ctypes.c_size_t), (\"PeakPagefileUsage\", ctypes.c_size_t)]\n\nk32, psapi = ctypes.WinDLL(\"kernel32\"), ctypes.WinDLL(\"psapi\")\n_get, _trim = k32.K32GetProcessMemoryInfo, psapi.EmptyWorkingSet\n_get.argtypes = [wt.HANDLE, ctypes.POINTER(PMC), wt.DWORD]\n_trim.argtypes = [wt.HANDLE]\nPAGE = 4096\n\ndef faults():\n    p = PMC()\n    p.cb = ctypes.sizeof(PMC)\n    _get(k32.GetCurrentProcess(), ctypes.byref(p), p.cb)\n    return p.PageFaultCount\n\ndef measure(label, fn, trim=True):\n    if trim:\n        _trim(k32.GetCurrentProcess())      # 把本进程的页踢出工作集，模拟冷启动\n    f0, t0 = faults(), time.perf_counter()\n    fn()\n    print(\"%s faults=+%-5d %.2f ms\" % (label, faults() - f0, (time.perf_counter() - t0) * 1000))\n\ntmp = tempfile.mkdtemp(prefix=\"pgfault_\")\ntry:\n    path = os.path.join(tmp, \"data.bin\")\n    with open(path, \"wb\") as f:\n        f.write(os.urandom(16 * 1024 * 1024))\n    with open(path, \"rb\") as f:\n        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)\n        allp = list(range(0, len(mm), PAGE))\n        hot = list(range(0, 512 * PAGE, PAGE))\n        print(\"file pages       : %d\" % (os.path.getsize(path) // PAGE))\n        measure(\"cold scan 4096  :\", lambda: [mm[o] for o in allp])\n        measure(\"1 page x 4096    :\", lambda: [mm[0] for _ in range(PAGE)])\n        measure(\"cold scan again  :\", lambda: [mm[o] for o in allp])\n        _trim(k32.GetCurrentProcess())\n        measure(\"hot 512 pass 1   :\", lambda: [mm[o] for o in hot], trim=False)\n        measure(\"hot 512 pass 2   :\", lambda: [mm[o] for o in hot], trim=False)\n        mm.close()\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "缺页计数算的是页数：热集合装得下时第二遍几乎不计缺页（实测 512 页 657 -> 5）。",
+        "`EmptyWorkingSet` 只是把页移出工作集，页还在物理内存里，所以 trim 后重新访问是软缺页，比真读盘快得多。",
+        "缓存容量按帧（页）算，不按 MB 算；设 cache_size 时先换算成页数再决定。"
+      ],
+      "pitfalls": [
+        "拿「读了多少 MB」当命中率分母：同样 16 MiB，扫 4096 页与死磕 1 页的缺页数差 20 倍以上。",
+        "用顺序 mmap 扫大文件当「预热」，它把一次性页全灌进工作集，反而把真正的热页挤出去。"
+      ]
+    },
+    {
+      "title": "同一参考串上，FIFO / LRU / OPT 的真实缺页数",
+      "body": "经典参考串 1,2,3,4,1,2,5,1,2,3,4,5，三种策略各数缺页：\n\n- 3 个帧：FIFO **9**、LRU **10**、OPT **7**\n- 4 个帧：FIFO **10**、LRU **8**、OPT **6**\n\n两个反直觉的事实都在这两行数字里。\n\n**一、帧变多，LRU 少 2 次缺页，FIFO 反而多 1 次。**这就是 Belady 异常。LRU 具备**栈性质**：k 个帧时驻留的页集合，一定是 k+1 个帧时驻留集合的子集——多给一个帧只会多留住东西，不会打乱已留住的东西。FIFO 没有这个性质，它按「进入内存的先后」淘汰，多一个帧会整体错开淘汰时序，把马上要用的页提前踢掉。\n\n**二、3 个帧时 LRU 比 FIFO 还差一次（10 vs 9）。**LRU 用「过去最久没用」预测「将来最久不用」，这个预测依赖局部性；序列太短、局部性撑不起来时，它不保证赢。OPT 是不可实现的对照基准（它直接看未来），LRU 赢 FIFO 靠的是长 trace 上的局部性统计，而不是某个短序列。所以评审要求用真实 trace 测命中率，不是形式主义。",
+      "code": "REF = [1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5]\n\ndef faults(seq, frames, policy):\n    mem, order, n = [], [], 0\n    for i, p in enumerate(seq):\n        if p in mem:\n            if policy == \"lru\":\n                order.remove(p)\n                order.append(p)\n            continue\n        n += 1\n        if len(mem) < frames:\n            mem.append(p)\n        else:\n            if policy == \"opt\":\n                future = seq[i + 1:]\n                victim, far = mem[0], -1\n                for cand in mem:\n                    nxt = future.index(cand) if cand in future else 10 ** 9\n                    if nxt > far:\n                        far, victim = nxt, cand\n            else:\n                victim = order.pop(0)\n            mem[mem.index(victim)] = p\n        order.append(p)\n    return n\n\nprint(\"ref string:\", REF)\nfor fr in (3, 4):\n    print(\"frames=%d  FIFO=%d  LRU=%d  OPT=%d\" % (\n        fr, faults(REF, fr, \"fifo\"), faults(REF, fr, \"lru\"), faults(REF, fr, \"opt\")))\n",
+      "codeLang": "python",
+      "tips": [
+        "LRU 有栈性质，帧数增加永不导致缺页增加；这一条可以一句话否掉 FIFO。",
+        "OPT 只当上界：它给出「这段 trace 最多还能优化多少」，不能实现。",
+        "比较策略要用同一份 trace、同一容量，否则数字没有可比性。"
+      ],
+      "pitfalls": [
+        "以为帧越多越好：FIFO 从 3 帧加到 4 帧，缺页 9 -> 10。",
+        "拿短序列下结论：3 帧时 LRU 10 次比 FIFO 9 次还差，短 trace 不体现局部性。"
+      ]
+    },
+    {
+      "title": "O(1) 的 LRU 要哈希表加双向链表，缺一个就退化",
+      "body": "LRU 每次访问要做两件不同的事：**按 key 定位节点**（哈希表，O(1)），**把它移到「最新」端、从「最旧」端淘汰**（双向链表，O(1)）。少一个就退化：\n\n- 只有哈希表：找不到「谁最久没用」，要么挂时间戳每次全表扫 O(n)，要么干脆不淘汰——那就不是 LRU 了\n- 只有链表：定位要线性扫 O(n)，容量一大就崩\n\n实测 60000 次访问、40000 个不同 key：\n\n- `OrderedDict`（dict + 双向链表）容量 500：**0.21 us/op**\n- 用 `list` 的 `in` / `remove` / `pop(0)`，容量 500：**2.51 us/op**，命中数 764 与 OrderedDict 一模一样——慢的只是实现，不是策略\n- 容量放大到 5000：**30.76 us/op**，容量 x10，单次开销 x12，线性恶化坐实\n\n换算成数量级：容量 5000 时每秒 100 万次访问，list 版要烧掉 30 秒，OrderedDict 版 0.2 秒。所以生产代码里不要手写「列表当 LRU」——它不是「稍慢」，是随容量线性崩。",
+      "code": "import random, time\nfrom collections import OrderedDict\n\nrng = random.Random(7)\nOPS = 60000\ntrace = [rng.randrange(40000) for _ in range(OPS)]\n\ndef lru_ordered(tr, cap):\n    od, hits = OrderedDict(), 0\n    for k in tr:\n        if k in od:\n            od.move_to_end(k)\n            hits += 1\n        else:\n            od[k] = 1\n            if len(od) > cap:\n                od.popitem(last=False)\n    return hits\n\ndef lru_list(tr, cap):\n    box, hits = [], 0\n    for k in tr:\n        if k in box:\n            box.remove(k)\n            box.append(k)\n            hits += 1\n        else:\n            box.append(k)\n            if len(box) > cap:\n                box.pop(0)\n    return hits\n\nfor name, fn, cap in ((\"OrderedDict\", lru_ordered, 500),\n                      (\"list.remove\", lru_list, 500),\n                      (\"list.remove\", lru_list, 5000)):\n    t0 = time.perf_counter()\n    hits = fn(trace, cap)\n    ms = (time.perf_counter() - t0) * 1000\n    print(\"%-11s cap=%-5d hits=%-5d %8.1f ms  %6.2f us/op\" % (name, cap, hits, ms, ms * 1000 / OPS))\n",
+      "codeLang": "python",
+      "tips": [
+        "`OrderedDict.move_to_end(k)` 加 `popitem(last=False)` 就是完整的 O(1) LRU，不必自己写链表。",
+        "命中数一致而耗时差 12 倍，说明优化前要先分清「策略错」还是「实现慢」。",
+        "自己写双向链表时漏掉 `prev` 指针，删除就退化成 O(n)，等于白写。"
+      ],
+      "pitfalls": [
+        "用 `list` 加 `remove` 当 LRU：容量 5000 时 30.76 us/op，容量再翻倍开销继续涨。",
+        "把普通 `dict`（3.7+ 保序）当 LRU：它只能保证插入顺序，没法把已存在的 key 移到末尾，淘汰的是最早插入而不是最早使用。"
+      ]
+    },
+    {
+      "title": "内核只做近似 LRU：clock 用硬件位换掉每次访问的写",
+      "body": "精确 LRU 要求**每一次引用**都把该页提到链表头，也就是命中路径上也要写共享元数据、还要锁住页框。而 MMU 每次访问只会免费置一个 accessed 位，链表不会自己动。\n\n于是内核走近似路线：clock（二次机会）。命中只置引用位（硬件本来就置了），缺页时 hand 指针扫一圈，遇到引用位为 1 的清零放过（给第二次机会），遇到 0 就直接淘汰。\n\n实测同一份 20 万次引用、2048 个帧、2 万个 key 的 trace：\n\n- LRU：缺页 **134537**，链表维护 **200000** 次（每次引用一次）\n- CLOCK：缺页 **136420**（多 1.4%），hand 前进 **158632** 次，命中路径的链表写 **0** 次\n\n质量几乎一样，代价结构完全不同：LRU 的开销随**引用次数**增长，clock 的开销只在**缺页路径**上发生。真实 CPU 每秒上亿次引用、缺页只有千到万级，差四五个数量级——这就是 Linux 用 active/inactive 双链加 accessed 位、Windows 用工作集裁剪，都不做教科书式精确 LRU 的原因。",
+      "code": "import random, time\nfrom collections import OrderedDict\n\nrng = random.Random(11)\nKEYS, CAP, OPS = 20000, 2048, 200000\ntrace = [int(KEYS * rng.random() ** 3) for _ in range(OPS)]\n\ndef lru(tr, cap):\n    od, faults, moves = OrderedDict(), 0, 0\n    for k in tr:\n        moves += 1                     # every reference writes the list\n        if k in od:\n            od.move_to_end(k)\n        else:\n            faults += 1\n            od[k] = 1\n            if len(od) > cap:\n                od.popitem(last=False)\n    return faults, moves\n\ndef clock(tr, cap):\n    slot_of, page_of = {}, [None] * cap\n    ref, hand, sweep, faults, live = [0] * cap, 0, 0, 0, 0\n    for k in tr:\n        i = slot_of.get(k)\n        if i is not None:\n            ref[i] = 1                 # only set a bit, list untouched\n            continue\n        faults += 1\n        if live < cap:\n            slot_of[k] = live\n            page_of[live] = k\n            ref[live] = 1\n            live += 1\n            continue\n        while ref[hand] == 1:\n            ref[hand] = 0\n            hand = (hand + 1) % cap\n            sweep += 1\n        del slot_of[page_of[hand]]\n        page_of[hand] = k\n        slot_of[k] = hand\n        ref[hand] = 1\n        hand = (hand + 1) % cap\n    return faults, sweep\n\n# LRU: extra = list writes per reference; CLOCK: extra = hand steps\nfor name, fn in ((\"LRU  \", lru), (\"CLOCK\", clock)):\n    t0 = time.perf_counter()\n    faults, extra = fn(trace, CAP)\n    print(\"%s faults=%-6d extra=%-6d %.0f ms\" % (name, faults, extra, (time.perf_counter() - t0) * 1000))\nprint(\"references:\", OPS, \" frames:\", CAP)\n",
+      "codeLang": "python",
+      "tips": [
+        "clock 的关键是「引用位为 1 就给第二次机会」，扫描量是摊销出来的，不是每次扫满整圈。",
+        "缺页只差 1.4%，收益不在命中率，而在每次访问少写一次共享元数据。",
+        "近似算法的质量要用真实 trace 验收：拿 134537 与 136420 的差值当近似代价的量尺。"
+      ],
+      "pitfalls": [
+        "把「每次访问都更新时间戳」的精确 LRU 照搬进高 QPS 服务：0.21 us 的单次开销会被锁竞争放大成几十微秒。",
+        "以为 clock 每次缺页都要扫满一圈：实测 158632 次 hand 前进对应 136420 次缺页，约 1.16 次/缺页。"
+      ]
+    },
+    {
+      "title": "命中率塌陷、无界增长、迭代崩溃：LRU 的三类真实故障",
+      "body": "**一、命中时不更新顺序。**缓存写成 `if k in od: return od[k]`，忘了 `move_to_end`，结构退化成 FIFO，而测试全绿、代码看着完全正常。实测 4000 次访问（40 个热键占 90%，2000 个冷键流式扫过，容量 64）：正确 LRU **89.1%** 命中，漏了 touch 的版本 **78.3%**，掉 10.8 个百分点——回源量按同比例上涨，P99 延迟跟着变脸。\n\n**二、淘汰条件漏写。**只 `od[k] = v` 而不加 `if len(od) > cap: popitem(last=False)`，缓存变成只增字典。实测塞 20 万个整数键值对，工作集从 13.8 MB 涨到 30.0 MB，多出 **16.2 MB**；线上 key 换成 URL、SQL、图片字节时，这一条能吃掉几个 GB。\n\n**三、遍历时改顺序。**`for k in od: od.move_to_end(k)` 在 CPython 3.12 直接抛 `RuntimeError: OrderedDict mutated during iteration`。定时清理、统计命中率时最容易撞上——改成遍历 `list(od.items())` 快照再动手。",
+      "code": "import ctypes, ctypes.wintypes as wt\nfrom collections import OrderedDict\n\nclass PMC(ctypes.Structure):\n    _fields_ = [(\"cb\", wt.DWORD), (\"PageFaultCount\", wt.DWORD),\n                (\"PeakWorkingSetSize\", ctypes.c_size_t), (\"WorkingSetSize\", ctypes.c_size_t),\n                (\"QuotaPeakPagedPoolUsage\", ctypes.c_size_t), (\"QuotaPagedPoolUsage\", ctypes.c_size_t),\n                (\"QuotaPeakNonPagedPoolUsage\", ctypes.c_size_t), (\"QuotaNonPagedPoolUsage\", ctypes.c_size_t),\n                (\"PagefileUsage\", ctypes.c_size_t), (\"PeakPagefileUsage\", ctypes.c_size_t)]\nk32 = ctypes.WinDLL(\"kernel32\")\n_g = k32.K32GetProcessMemoryInfo\n_g.argtypes = [wt.HANDLE, ctypes.POINTER(PMC), wt.DWORD]\n\ndef ws_mb():\n    p = PMC()\n    p.cb = ctypes.sizeof(PMC)\n    _g(k32.GetCurrentProcess(), ctypes.byref(p), p.cb)\n    return p.WorkingSetSize / 1048576.0\n\nHOT, COLD, CAP, N = 40, 2000, 64, 4000\ntrace = [(i % HOT) if i % 10 else HOT + (i * 37) % COLD for i in range(N)]\n\ndef simulate(tr, cap, touch_on_get):\n    od, hits = OrderedDict(), 0\n    for k in tr:\n        if k in od:\n            hits += 1\n            if touch_on_get:\n                od.move_to_end(k)\n        else:\n            od[k] = 1\n            if len(od) > cap:\n                od.popitem(last=False)\n    return hits\n\na = simulate(trace, CAP, True)\nb = simulate(trace, CAP, False)\nprint(\"touch on get (LRU)    : %d hits  %.1f%%\" % (a, 100.0 * a / N))\nprint(\"no touch on get       : %d hits  %.1f%%\" % (b, 100.0 * b / N))\n\nbase = ws_mb()\ncache = {}\nfor i in range(200000):\n    cache[i] = i\nprint(\"dict without eviction : %d keys, ws %.1f -> %.1f MB\" % (len(cache), base, ws_mb()))\n\nod = OrderedDict(a=1, b=2, c=3)\ntry:\n    for k in od:\n        od.move_to_end(k)\nexcept RuntimeError as e:\n    print(\"RuntimeError          :\", e)\n",
+      "codeLang": "python",
+      "tips": [
+        "命中分支一定要 `move_to_end`；把它收进一个 `_touch(k)` 函数，漏写的机会就少一半。",
+        "给缓存加一句 `assert len(od) <= cap`，无界增长会在第一分钟暴露，而不是上线三天后。",
+        "淘汰只写 `popitem(last=False)`：默认 `last=True` 会踢掉最新的那个，正好反了。"
+      ],
+      "pitfalls": [
+        "忘了 `move_to_end`：命中率 89.1% -> 78.3%，且没有任何异常提示，只能靠指标发现。",
+        "遍历 `OrderedDict` 时调用 `move_to_end` / `popitem`：直接 `RuntimeError: OrderedDict mutated during iteration`。",
+        "淘汰写成 `popitem()`（默认删最新），于是淘汰的是刚写入的热数据，命中率反而低于 FIFO。"
+      ]
+    }
+  ]
+}

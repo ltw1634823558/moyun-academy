@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.2.9.001",
+  "sections": [
+    {
+      "title": "一个管道对象，两个句柄引用",
+      "body": "管道本身不是进程的东西。内核里有**一个管道对象**（POSIX 是 pipe inode，Windows 是管道对象），它持有那 4096 字节的缓冲区；进程手里只有**句柄**——Windows 的 HANDLE 存进 CRT 的 fd 表，`os.pipe()` 交给你的 `3`、`4` 就是这张表的下标，`0/1/2` 已经被 stdin/stdout/stderr 占了。\n\n所以「谁负责释放」要按层数：\n\n| 对象 | 谁持有 | 什么时候消失 |\n|---|---|---|\n| 管道缓冲区 | 内核 | 最后一个句柄被关闭 |\n| fd（整数下标） | 进程自己的 fd 表 | `os.close()` |\n| 子进程继承的那份 | 子进程 | 子进程退出 |\n\n`close` 只是把本进程表里的**一个引用**去掉，不是杀掉管道。`os.dup()` 会把同一个写端变成两个引用：我只关掉其中一个，读者线程照样阻塞在 `read` 上；关掉最后一个，`read` 才返回 `b''`，也就是 EOF。把 stdout 交给子进程的写法同理——父进程必须关掉自己那份写端，否则子进程退出后一样等不到 EOF。",
+      "code": "import os, subprocess, sys, threading, time\n\nr, w = os.pipe()\nprint(\"pipe fds:\", r, w)\nprint(\"inheritable:\", os.get_inheritable(r), os.get_inheritable(w))\n\nchild = \"import os; os.write(1, ('child pid %d' % os.getpid()).encode())\"\np = subprocess.Popen([sys.executable, \"-c\", child], stdout=w)\nos.close(w)\nprint(\"child pid:\", p.pid)\nprint(\"read:\", os.read(r, 100))\np.wait()\nprint(\"read after child exit:\", os.read(r, 100))\nos.close(r)\n\nr, w = os.pipe()\nw2 = os.dup(w)\nseen = []\n\ndef reader():\n    while True:\n        chunk = os.read(r, 100)\n        if not chunk:\n            return\n        seen.append(chunk)\n\nt = threading.Thread(target=reader, daemon=True)\nt.start()\ntime.sleep(0.2)\nos.write(w, b\"a\")\nos.close(w)\ntime.sleep(0.3)\nprint(\"closed 1 of 2 writers -> reader still blocked:\", t.is_alive(), \"seen:\", seen)\nos.close(w2)\nt.join(2.0)\nprint(\"closed last writer -> reader done:\", not t.is_alive(), \"seen:\", seen)\nos.close(r)\n\npairs = [os.pipe() for _ in range(3)]\nprint(\"three pipes:\", pairs)\nfor a, b in pairs:\n    os.close(a); os.close(b)\nr, w = os.pipe()\nprint(\"fd reused after close:\", r, w)\nos.close(r); os.close(w)",
+      "codeLang": "python",
+      "tips": [
+        "`os.pipe()` 拿到的 fd 从 3 开始，因为 0/1/2 被标准流占了；编号是进程私有的，两个进程可以同时拥有 3 号 fd。",
+        "Python 3.4 起创建的 fd 默认不可继承（`os.get_inheritable` 返回 False），要让子进程拿到必须显式 `os.set_inheritable(fd, True)`。",
+        "`os.dup()` 复制的是引用而不是数据，两个 fd 指向同一个管道对象，关掉任何一个都不影响另一个还在用。"
+      ],
+      "pitfalls": [
+        "只关掉一个写端就以为会等到 EOF：只要还有 dup 出来的或子进程继承的写端，`read` 就一直挂住，表现为「程序莫名其妙不动了」。",
+        "close 之后 fd 编号立刻被复用——本机实测关掉三对管道再 `os.pipe()`，拿回的又是 3、4。所以在别的线程里误关一个 fd，可能把别人刚打开的管道关掉，症状是对方读到 `OSError`。",
+        "fd 上限不是内存上限：本机连续开管道到 4094 对（8188 个 fd）时抛 `OSError errno 22`。fd 泄漏的症状是「跑几个小时后所有 open 都失败」，不是内存涨。"
+      ]
+    },
+    {
+      "title": "缓冲区只有 4096 字节：写满即阻塞",
+      "body": "管道是有界队列，不是无限水管。本机实测**容量正好 4096 字节**：非阻塞模式下逐字节写，第 4097 个字节抛 `BlockingIOError`；把这 4096 字节读走，写端又能继续写。\n\n三种状态对应三种写方行为：\n\n| 管道状态 | 阻塞模式 `os.write` | 非阻塞模式 |\n|---|---|---|\n| 未满 | 返回实际写入字节数 | 立即返回 |\n| 满 | 挂起，直到读者腾出空间 | 抛 `BlockingIOError` |\n| 读端全部关闭 | `OSError errno 22` | 同左 |\n\n「写满就挂起」不是缺陷，是**背压**：内核替你强制生产者减速，不用自己轮询重试。它也解释了死锁怎么来的——双方都在 `write` 上挂住，谁也不会去 `read`。跨平台差异必须记住：向已关闭读端的管道写，Linux 抛 `BrokenPipeError`（errno 32），本机 Windows 实测是 `OSError errno 22`，所以 `except BrokenPipeError` 在这里抓不到。",
+      "code": "import os\n\nr, w = os.pipe()\nos.set_blocking(w, False)\nn = 0\ntry:\n    while n < 1 << 20:\n        os.write(w, b\"x\")\n        n += 1\nexcept BlockingIOError:\n    pass\nprint(\"capacity bytes:\", n)\n\nos.set_blocking(r, False)\ndrained = 0\ntry:\n    while True:\n        chunk = os.read(r, 65536)\n        if not chunk:\n            break\n        drained += len(chunk)\nexcept BlockingIOError:\n    pass\nprint(\"drained:\", drained)\n\nos.close(r)\ntry:\n    os.write(w, b\"x\")\nexcept OSError as e:\n    print(\"write after reader gone:\", type(e).__name__, \"errno\", e.errno)\nos.close(w)",
+      "codeLang": "python",
+      "tips": [
+        "写端在阻塞模式下 `write` 挂起时，进程状态是睡眠而不是运行，任务管理器里看不到 CPU 占用——这就是「没反应但也没崩」。",
+        "`os.set_blocking(fd, False)` 对管道和 socket 有效，对普通文件没有意义，磁盘文件永远不阻塞。",
+        "大块数据拆成不超过 4096 字节的 chunk 写，可以避免「一次 write 被切成两半」这种只在边界上出现的 bug。"
+      ],
+      "pitfalls": [
+        "把管道当无界队列：一次 `write` 10 MB，缓冲满时挂住，调用方却以为数据已经交给对端了。",
+        "`except BrokenPipeError` 在 Windows 上抓不到，实测抛的是 `OSError errno 22`。要么抓 `OSError`，要么按 `errno` 判断。",
+        "把 `read` 返回的 `b''` 当成「暂时没数据」继续重试：`b''` 表示 EOF（所有写端都没了），不是空转信号，重试只会立刻返回同一次 `b''`。"
+      ]
+    },
+    {
+      "title": "字节流没有消息边界，分帧是你的活",
+      "body": "往管道里连写 `b\"AB\"`、`b\"CDE\"`、`b\"FG\"` 三条消息，再按 4 字节读：第一次 `read(4)` 得到 `b'ABCD'`——两条消息被粘成一条，`AB` 和 `CD` 之间的边界消失了。管道只保证字节顺序，既不保证「一次 write 对应一次 read」，也不保证读满：4096 字节的缓冲会让大块写入被切开。\n\n「消息」这个概念必须由协议自己造出来，常见三种做法：\n\n- **长度前缀**：`struct.pack(\">I\", n) + payload`，读方先读 4 字节头再读 n 字节，并且要循环读\n- **分隔符**：换行分帧，代价是 payload 里不能出现该分隔符，二进制数据得转义\n- **定长记录**：固定大小，简单但浪费空间\n\n消息队列（POSIX `mq_send`、Windows 消息模式管道）反过来：内核替你保存记录边界，一次收一条，代价是单条有大小上限、内核要维护记录元数据、吞吐低于裸管道。选型的分界线是：你要的是「字节流 + 自己的协议」，还是「现成的记录边界」。",
+      "code": "import os, struct\n\nr, w = os.pipe()\nfor msg in (b\"AB\", b\"CDE\", b\"FG\"):\n    os.write(w, msg)\nos.close(w)\nprint(\"read(4):\", os.read(r, 4))\nprint(\"read(4):\", os.read(r, 4))\nprint(\"read(4):\", os.read(r, 4))\nos.close(r)\n\ndef send(fd, msg):\n    os.write(fd, struct.pack(\">I\", len(msg)) + msg)\n\ndef recv(fd, size):\n    buf = b\"\"\n    while len(buf) < size:\n        chunk = os.read(fd, size - len(buf))\n        if not chunk:\n            break\n        buf += chunk\n    return buf\n\ndef recv_msg(fd):\n    (n,) = struct.unpack(\">I\", recv(fd, 4))\n    return recv(fd, n)\n\nr, w = os.pipe()\nfor msg in (b\"AB\", b\"CDE\", b\"FG\"):\n    send(w, msg)\nos.close(w)\nprint(\"framed:\", recv_msg(r), recv_msg(r), recv_msg(r))\nos.close(r)",
+      "codeLang": "python",
+      "tips": [
+        "`os.read(fd, n)` 返回的字节数可能小于 n，必须循环读到够为止——本机管道缓冲只有 4096 字节，大块读写一定被切。",
+        "帧头用 `struct.pack(\">I\", n)` 固定成 4 字节大端，两端字节序、语言都不同时也不用改代码。",
+        "共享内存同样没有消息边界，帧格式仍要自己定；只有消息队列这类内核维护记录的对象才有边界。"
+      ],
+      "pitfalls": [
+        "按「一次 write 一次 read」设计协议：实测 `read(4)` 把 `AB` 和 `CDE` 粘成 `b'ABCD'`，收方解析直接错位。",
+        "用换行分帧却往里塞二进制（含 0x0A），收方会提前截断，后面每个字段都跟着错位。",
+        "把 `read` 的返回值直接 `json.loads`：短读时拿到半个 JSON，抛 `JSONDecodeError`，还以为是编码问题。"
+      ]
+    },
+    {
+      "title": "共享内存省掉的是拷贝，不是同步",
+      "body": "`shared_memory` 让两个进程的页表指向**同一块物理页**，谁写都落在同一处，没有 send/recv，也没有内核中转。按数据被拷贝的次数算：\n\n| 方式 | 用户态与内核态之间的拷贝 | 谁负责同步 |\n|---|---|---|\n| 匿名管道 | 2 次（写进缓冲、读出缓冲） | 不需要，有界缓冲自带背压 |\n| 消息队列 | 2 次，外加内核维护记录 | 不需要 |\n| 共享内存 | 0 次，映射后直接读写 | **你自己** |\n\n本机实测 10 轮 × 4 MiB：共享内存侧做 10 次 `bytes(view)` 用 18.3 ms，管道搬运同样数据用 34.8 ms。差距来自拷贝和系统调用次数，不是什么玄学加速。\n\n省掉拷贝的同时也省掉了所有保护。两个进程按「读—等—写」的顺序各加 1，最终值是 **1** 而不是 2：两边都读到 0，都写回 1。真实并发下更隐蔽——两个进程各加 10 万次，一次实测只剩 100731，丢掉 99269 次更新。要正确就得加 `multiprocessing.Lock`（底层是信号量），或改用自带锁的 `Value`。另外 `unlink()` 之后按名字再挂接会 `FileNotFoundError`，但已映射的进程不受影响，最后一块映射关掉内存才真正回收。",
+      "code": "import multiprocessing as mp\nfrom multiprocessing import shared_memory\n\ndef worker(name, started, read_done):\n    shm = shared_memory.SharedMemory(name=name)\n    ints = shm.buf.cast(\"i\")\n    started.wait()\n    value = ints[0]\n    read_done.wait()\n    ints[0] = value + 1\n    del ints\n    shm.close()\n\nif __name__ == \"__main__\":\n    shm = shared_memory.SharedMemory(create=True, size=8)\n    name = shm.name\n    ints = shm.buf.cast(\"i\")\n    ints[0] = 0\n    started = mp.Barrier(2)\n    read_done = mp.Barrier(2)\n    ps = [mp.Process(target=worker, args=(name, started, read_done)) for _ in range(2)]\n    for p in ps:\n        p.start()\n    for p in ps:\n        p.join(30)\n    print(\"two increments -> value:\", ints[0])\n    del ints\n    shm.close()\n    shm.unlink()\n    try:\n        shared_memory.SharedMemory(name=name)\n    except FileNotFoundError:\n        print(\"attach after unlink -> FileNotFoundError\")",
+      "codeLang": "python",
+      "tips": [
+        "`shm.buf` 是 memoryview，按整数读写要 `cast(\"i\")`；`close()` 前先 `del` 掉 cast 出来的视图，否则抛 `BufferError: cannot close exported pointers exist`。",
+        "共享内存只在同一内核的地址空间里成立，跨机器、跨容器不能用；跨机器要么走 socket，要么走别的传输层。",
+        "读者要等「写方写完」的信号（事件、信号量、往管道里发一个字节），否则会读到写了一半的数据。"
+      ],
+      "pitfalls": [
+        "以为共享内存自带同步：实测两个进程各加 1，结果停在 1，没有任何报错，只是少了一次更新——这种 bug 不抛异常，只在对账时露出来。",
+        "忘记 `unlink()`：Linux 上 /dev/shm 会留下文件直到重启，Windows 上对象在最后一个句柄关闭后消失，两边表现不一致。",
+        "把共享块按字节类型做计数器：值超过 255 就踩坏相邻字节，本机实测抛 `ValueError: memoryview: invalid value for format 'B'`。"
+      ]
+    },
+    {
+      "title": "真实故障：父子进程互相等",
+      "body": "最常见的 IPC 死锁不在共享内存里，在 `subprocess` 上：子进程往 stdout 写，父进程先 `wait()` 后读。\n\n链路是这样闭合的：子进程写满 4096 字节的管道缓冲后阻塞在 `write`，等有人读；父进程阻塞在 `wait`，等子进程退出。两边都不动，CPU 占用为 0。\n\n症状很好认：进程还在，但没有输出、没有 CPU、一直等到超时。**CPU 不涨**是区分「阻塞等待」和「忙等」的第一判据。\n\n定位靠栈，不靠猜：`faulthandler.dump_traceback_later(1.5, exit=False)` 在卡住 1.5 秒后把所有线程的栈打到 stderr，实测输出直接指到 `subprocess.py line 1590 in _wait` ← `wait` ← 自己脚本里发起等待的那一行。Linux 上还可以 `cat /proc/<pid>/wchan`（看到 pipe_read、do_wait）或 `py-spy dump --pid`。\n\n修法三条：用 `communicate()`，它内部同时读写，实测一次拿走 204800 字节、2.006 秒结束；把 stdout 重定向到文件或 `subprocess.DEVNULL`；或者自己开读线程、写线程分开做。",
+      "code": "import faulthandler, subprocess, sys, time\n\nCHILD = (\n    \"import sys\\n\"\n    \"for i in range(50):\\n\"\n    \"    sys.stdout.write('x' * 4096)\\n\"\n    \"    sys.stdout.flush()\\n\"\n)\np = subprocess.Popen([sys.executable, \"-c\", CHILD], stdout=subprocess.PIPE)\nfaulthandler.dump_traceback_later(1.5, exit=False)\nt0 = time.perf_counter()\ntry:\n    p.wait(timeout=2.0)\n    print(\"wait returned\")\nexcept subprocess.TimeoutExpired:\n    print(\"wait blocked %.3f s, child alive: %s\" % (time.perf_counter() - t0, p.poll() is None))\nout, _ = p.communicate()\nfaulthandler.cancel_dump_traceback_later()\nprint(\"communicate got %d bytes in %.3f s, rc=%s\" % (len(out), time.perf_counter() - t0, p.returncode))",
+      "codeLang": "python",
+      "tips": [
+        "`subprocess.run()` 内部就是 `communicate()`，所以它不踩这个坑；出事的总是手写 `Popen(...) + wait()` 的流程。",
+        "`faulthandler.dump_traceback_later()` 是超时兜底，正常结束后记得 `cancel_dump_traceback_later()`，否则退出时还会再打一次。",
+        "怀疑 IPC 卡死时先分清「等数据」还是「等退出」：`/proc/<pid>/fd` 里那对管道是否两边都还开着，能直接排除 EOF 永远不来的情况。"
+      ],
+      "pitfalls": [
+        "`Popen(..., stdout=PIPE)` 之后直接 `wait()`：子进程输出超过 4096 字节就双向死锁，日志一片空白，看起来像程序卡住。",
+        "先 `p.stdout.read()` 再 `wait()`，但子进程同时往 stderr 写很多（stderr 也接了管道），照样死锁——要读的管道不止一条。",
+        "把超时当解药：`wait(timeout=2)` 抛异常后子进程还在跑，不 `communicate()` 或 `kill()` 就会留下孤儿进程继续占端口。"
+      ]
+    }
+  ]
+}

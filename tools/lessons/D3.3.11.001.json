@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.3.11.001",
+  "sections": [
+    {
+      "title": "max-age 划出的是新鲜期，过期不等于重新下载",
+      "body": "`Cache-Control: max-age=600` 只声明一件事：从响应生成那一刻起，600 秒内这份副本是**新鲜**的。命中不看存了多久，而看 `当前时间 - 响应时间` 是否小于 `max-age`。响应时间来自源站的 `Date`；`Age` 由共享缓存追加，表示副本已经在外面漂了多久。\n\n`Expires` 写的是绝对时间，客户端时钟快 5 分钟就整段提前作废，所以同时出现时 `max-age` 优先。实测源站这三个响应里 `age=-`——`Age` 不该由源站发；浏览器拿到 `Age: 40` 就把剩余新鲜期算成 600-40=560 秒。\n\n真正危险的是两个都没写。RFC 9111 允许此时用启发式算法：拿 `Date - Last-Modified` 的 10% 当新鲜期。实测只放一个 3600 秒前的 `Last-Modified`，缓存就认定它 360 秒内不必回源——改了文件却没让 mtime 变（`cp -p`、时间戳固定的镜像层），用户最长等 6 分钟。",
+      "code": "import http.server, socket, threading, time\n\nBODY = b\"hello-cache\\n\"\nNOW = time.time()\n\n\nclass H(http.server.BaseHTTPRequestHandler):\n    protocol_version = \"HTTP/1.1\"\n\n    def log_message(self, *a):\n        pass\n\n    def do_GET(self):\n        self.send_response(200)\n        if self.path == \"/explicit\":\n            self.send_header(\"Cache-Control\", \"max-age=600\")\n        elif self.path == \"/heuristic\":\n            # 只有 Last-Modified，既没有 Cache-Control 也没有 Expires\n            lm = time.strftime(\"%a, %d %b %Y %H:%M:%S GMT\", time.gmtime(NOW - 3600))\n            self.send_header(\"Last-Modified\", lm)\n        elif self.path == \"/nostore\":\n            self.send_header(\"Cache-Control\", \"no-store\")\n        self.send_header(\"Content-Length\", str(len(BODY)))\n        self.end_headers()\n        self.wfile.write(BODY)\n\n\nsrv = http.server.ThreadingHTTPServer((\"127.0.0.1\", 0), H)\nsrv.daemon_threads = True\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nPORT = srv.server_address[1]\n\n\ndef raw_get(path):\n    s = socket.create_connection((\"127.0.0.1\", PORT), timeout=5)\n    req = (\"GET %s HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\" % path).encode()\n    s.sendall(req)\n    data = b\"\"\n    while True:\n        chunk = s.recv(4096)\n        if not chunk:\n            break\n        data += chunk\n    s.close()\n    head, _, body = data.partition(b\"\\r\\n\\r\\n\")\n    lines = head.split(b\"\\r\\n\")\n    status = int(lines[0].split(b\" \")[1])\n    hdrs = {}\n    for line in lines[1:]:\n        k, _, v = line.partition(b\":\")\n        hdrs[k.strip().decode().lower()] = v.strip().decode()\n    return status, hdrs, body, len(data)\n\n\nfor path in (\"/explicit\", \"/heuristic\", \"/nostore\"):\n    status, hdrs, body, total = raw_get(path)\n    print(\"%-11s status=%d wire=%3d cache-control=%-10s last-modified=%s\"\n          % (path, status, total, hdrs.get(\"cache-control\", \"-\"),\n             hdrs.get(\"last-modified\", \"-\")))\n    print(\"           age=%s date=%s\" % (hdrs.get(\"age\", \"-\"), hdrs.get(\"date\", \"-\")))\n\nage_of_doc = 3600\nprint(\"heuristic lifetime = 10%% of %d s = %d s\" % (age_of_doc, age_of_doc // 10))\nprint(\"explicit max-age=600 -> fresh for 600 s, no request sent in that window\")\nsrv.shutdown()",
+      "codeLang": "python",
+      "tips": [
+        "`max-age` 是相对秒数，`Expires` 是绝对时间；同时出现时以 `max-age` 为准，只写 `Expires` 的页面在时钟不准的机器上会立刻过期。",
+        "`Age` 由共享缓存追加，源站不该手写；判断 CDN 有没有命中，看响应里有没有 `Age`。",
+        "响应里既无 `Cache-Control` 也无 `Expires` 时浏览器按 `Last-Modified` 算启发式过期；实测三条报文分别只有 153 / 171 / 150 字节，差别全在首部。"
+      ],
+      "pitfalls": [
+        "只写 `Last-Modified` 不写 `Cache-Control`：实测 3600 秒前的文件被启发式判成 360 秒新鲜，改了内容用户还在看旧的。",
+        "在源站响应里手写 `Age`，共享缓存之后会再叠加一次，新鲜期被算成负数，每个请求都回源。",
+        "用 `Expires` 却照抄服务器本地时间没转 GMT，客户端时区不同就解析失败，等于没写缓存策略。"
+      ]
+    },
+    {
+      "title": "304 省下 99.6% 的字节，一个 RTT 都没省",
+      "body": "命中缓存省的是字节，条件请求省的也是字节，两者都不省往返。实测对同一个 40 KiB 的资源发两次请求：第一次 `200`，线上 41131 字节（首部 167、正文 40960）；第二次带上 `If-None-Match: \"v1\"`，服务端回 `304`，线上 158 字节，正文 0。字节少了 99.62%，往返一次没少——还是 2 次，因为 304 也必须由浏览器问、服务器答走完这一趟。\n\n这就是 `no-cache` 和 `max-age=0, must-revalidate` 的真实价格：语义是「可以存，但每次用之前必须验证」，于是每次访问都要付 1 个 RTT 去换一句「没变」。RTT 200 ms、60 个资源分 6 条连接，就是 10 轮 = 2 秒，一毫秒都省不掉。\n\n想让浏览器**根本不发请求**，只能让副本在它需要的时候仍然新鲜：给足 `max-age`，或者给带内容哈希的文件名配 `immutable`——有效期内连刷新都不再验证。",
+      "code": "import http.server, socket, threading\n\nPAYLOAD = b\"x\" * (40 * 1024)          # 40 KiB 的静态资源\nETAG = '\"v1\"'\n\n\nclass H(http.server.BaseHTTPRequestHandler):\n    protocol_version = \"HTTP/1.1\"\n\n    def log_message(self, *a):\n        pass\n\n    def do_GET(self):\n        if self.headers.get(\"If-None-Match\") == ETAG:\n            self.send_response(304)\n            self.send_header(\"ETag\", ETAG)\n            self.send_header(\"Cache-Control\", \"max-age=0, must-revalidate\")\n            self.end_headers()          # 304 不带 body，也不带 Content-Length\n            return\n        self.send_response(200)\n        self.send_header(\"ETag\", ETAG)\n        self.send_header(\"Cache-Control\", \"max-age=0, must-revalidate\")\n        self.send_header(\"Content-Length\", str(len(PAYLOAD)))\n        self.end_headers()\n        self.wfile.write(PAYLOAD)\n\n\nsrv = http.server.ThreadingHTTPServer((\"127.0.0.1\", 0), H)\nsrv.daemon_threads = True\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nPORT = srv.server_address[1]\n\n\ndef raw_get(extra=b\"\"):\n    s = socket.create_connection((\"127.0.0.1\", PORT), timeout=5)\n    req = b\"GET /app.js HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\" + extra + b\"\\r\\n\"\n    s.sendall(req)\n    data = b\"\"\n    while True:\n        chunk = s.recv(65536)\n        if not chunk:\n            break\n        data += chunk\n    s.close()\n    head, _, body = data.partition(b\"\\r\\n\\r\\n\")\n    status = int(head.split(b\"\\r\\n\")[0].split(b\" \")[1])\n    return status, len(data), len(head), len(body)\n\n\nst1, wire1, head1, body1 = raw_get()\nprint(\"request 1  status=%d wire=%6d head=%4d body=%5d  (1 round trip)\" % (st1, wire1, head1, body1))\n\nst2, wire2, head2, body2 = raw_get(b'If-None-Match: \"v1\"\\r\\n')\nprint(\"request 2  status=%d wire=%6d head=%4d body=%5d  (1 round trip)\" % (st2, wire2, head2, body2))\n\nprint(\"body bytes saved = %d (%.2f%%)\" % (body1 - body2, 100.0 * (body1 - body2) / body1))\nprint(\"wire bytes saved = %d (%.2f%%)\" % (wire1 - wire2, 100.0 * (wire1 - wire2) / wire1))\nprint(\"round trips: 200 needs 1, 304 needs 1, saved 0\")\nsrv.shutdown()",
+      "codeLang": "python",
+      "tips": [
+        "要「不验证直接用」，写 `max-age` 或 `immutable`；`no-cache` 的名字容易误解——它允许存，只是每次必须验证。",
+        "`If-None-Match` 配 `ETag`，`If-Modified-Since` 配 `Last-Modified`；后者只有秒级精度，同一秒内改两次会被漏掉。",
+        "量缓存效果要分开看：`Content-Length` 少了多少是带宽，请求数少了多少才是延迟。"
+      ],
+      "pitfalls": [
+        "把 304 算进缓存命中率，做延迟预算时全错——304 依然占满一次往返。",
+        "给 40 KiB 的资源设 `max-age=0` 又不发 ETag，每次访问全量重下，实测 41131 字节 × 60 个资源。",
+        "在 304 响应里塞 `Content-Length` 或正文，部分代理会挂住连接等 body，页面一直白屏。"
+      ]
+    },
+    {
+      "title": "ETag 跟着机器走，缓存就永远追不上",
+      "body": "ETag 是「能不能换到 304」的开关，而它最常见的写法——文件大小加 mtime——在多机部署里必然失效。\n\n实测两台机器上内容完全相同（各 40 KiB），ETag 由 mtime+size 生成，只差 8 秒。客户端连续发 6 次请求，每次都带上一次拿到的 ETag：6 次全是 `200`，线上合计 246594 字节，平均每次 41099 字节。同一份字节被下载了 6 遍，缓存条目被一次次覆盖，永远升不到 304。\n\n把 ETag 换成正文 sha256 的前 16 位之后，同样的 6 次请求变成 `[200, 304, 304, 304, 304, 304]`，线上 41747 字节，平均每次 6957 字节，省掉 83% 的流量和六分之五的正文传输。\n\n原因在语义上：条件请求说的是「我手里这份的标识是 X，你那份也是 X 就把正文省了」。标识只要跟机器绑定，同一个 URL 在两台机器上就成了两个资源，负载均衡后面的客户端永远追不上。修法是让标识只依赖内容：构建时算哈希写进 ETag，文件名带同一段哈希；或者去掉 ETag，用哈希文件名配长 `max-age`，让浏览器连条件请求都不发。",
+      "code": "import hashlib\nimport http.server\nimport socket\nimport threading\n\nPAYLOAD = b\"y\" * (40 * 1024)\nHASH_ETAG = '\"' + hashlib.sha256(PAYLOAD).hexdigest()[:16] + '\"'\n\n\ndef start(etag):\n    class H(http.server.BaseHTTPRequestHandler):\n        protocol_version = \"HTTP/1.1\"\n\n        def log_message(self, *a):\n            pass\n\n        def do_GET(self):\n            if self.headers.get(\"If-None-Match\") == etag:\n                self.send_response(304)\n                self.send_header(\"ETag\", etag)\n                self.end_headers()\n                return\n            self.send_response(200)\n            self.send_header(\"ETag\", etag)\n            self.send_header(\"Content-Length\", str(len(PAYLOAD)))\n            self.end_headers()\n            self.wfile.write(PAYLOAD)\n\n    srv = http.server.ThreadingHTTPServer((\"127.0.0.1\", 0), H)\n    srv.daemon_threads = True\n    threading.Thread(target=srv.serve_forever, daemon=True).start()\n    return srv\n\n\ndef one_get(port, inm):\n    s = socket.create_connection((\"127.0.0.1\", port), timeout=5)\n    req = b\"GET /app.js HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\"\n    if inm:\n        req += b\"If-None-Match: \" + inm.encode() + b\"\\r\\n\"\n    s.sendall(req + b\"\\r\\n\")\n    data = b\"\"\n    while True:\n        chunk = s.recv(65536)\n        if not chunk:\n            break\n        data += chunk\n    s.close()\n    head = data.partition(b\"\\r\\n\\r\\n\")[0]\n    status = int(head.split(b\"\\r\\n\")[0].split(b\" \")[1])\n    etag = \"\"\n    for line in head.split(b\"\\r\\n\")[1:]:\n        k, _, v = line.partition(b\":\")\n        if k.strip().lower() == b\"etag\":\n            etag = v.strip().decode()\n    return status, etag, len(data)\n\n\ndef drive(name, etags):\n    servers = [start(e) for e in etags]\n    inm = \"\"\n    codes, total = [], 0\n    for i in range(6):\n        srv = servers[i % len(servers)]\n        status, etag, wire = one_get(srv.server_address[1], inm)\n        codes.append(status)\n        total += wire\n        inm = etag\n    for srv in servers:\n        srv.shutdown()\n    print(\"%-26s codes=%s wire_total=%6d bytes\" % (name, codes, total))\n    print(\"   200 x %d, 304 x %d, wire per request = %d bytes\"\n          % (codes.count(200), codes.count(304), total // 6))\n\n\n# 两台机器，文件内容完全相同，ETag 由 mtime+size 生成，mtime 差 8 秒\ndrive(\"ETag from mtime+size:\", ['\"6733b2a1-9f3d\"', '\"6733b2a9-9f3d\"'])\n# 两台机器，ETag 由正文字节算出来，必然相同\ndrive(\"ETag from body hash:\", [HASH_ETAG, HASH_ETAG])\nprint(\"body hash etag =\", HASH_ETAG)",
+      "codeLang": "python",
+      "tips": [
+        "ETag 只该依赖内容：构建产物算 sha256，文件名和 ETag 用同一段哈希。",
+        "Nginx 默认 `etag on` 用 mtime+size 生成，多机部署下先关掉或换成内容哈希，别指望 `Last-Modified` 兜底。",
+        "怀疑 ETag 抖动时，直接连着请求两台机器对比 `ETag` 首部，比翻日志快得多。"
+      ],
+      "pitfalls": [
+        "多台机器用 `rsync` 同步静态资源，只要有一台是单独构建的，mtime 就不一致，实测 6 次请求全 200。",
+        "把用户 id 或时间戳拼进 ETag 想「更精确」，结果同一个文件每次响应 ETag 都变，缓存永远停在 200。",
+        "只改 `Last-Modified` 不改内容：ETag 不变，客户端拿旧副本换来 304，改动永远不生效。"
+      ]
+    },
+    {
+      "title": "把 RTT 和带宽分开算，才知道 max-age 买的是什么",
+      "body": "把一次首屏拆成两笔开销：`首屏耗时 = 轮数 × RTT + 字节数 × 8 / 带宽`。实测参数：60 个资源、每个 40 KiB、同域 6 条连接、RTT 200 ms、下行 10 Mbit/s，轮数 = ceil(60/6) = 10。\n\n- `no-store`：延迟 2.000 s + 传输 1.974 s = 3.974 s，下行 2467620 字节。\n- `must-revalidate`（每次 304）：延迟 2.000 s + 传输 0.008 s = 2.008 s，字节 9480。带宽省 99.6%，时间只省 49.5%。\n- `max-age` 命中：0 轮、0 字节，0.000 s。\n\n带宽救不了延迟：全量重下一次，带宽翻倍也只是把 1.974 s 变成 0.987 s，那 2.000 s 往返一分不少。\n\n更要紧的是 `max-age` 的取值。20 次访问、间隔 300 秒：`max-age=0` 合计 42.12 s，`max-age=60` 也是 42.12 s——因为 300 > 60，每次访问时副本都已过期，一次都没命中，等于白设；`max-age=600` 掉到 3.97 s（首次加载之外全是 0 请求）。",
+      "code": "import math\n\nRTT = 0.200          # 一次往返 200 ms\nASSETS = 60          # 首屏 60 个静态资源\nSIZE = 40 * 1024     # 每个 40 KiB\nCONN = 6             # 浏览器同域 6 条连接\nLINK = 10e6          # 下行 10 Mbit/s\nHEAD_200 = 167       # 实测的 200 响应头字节数\nHEAD_304 = 158       # 实测的 304 响应头字节数\n\nrounds = math.ceil(ASSETS / CONN)\nprint(\"assets=%d size=%d conns=%d rounds=%d RTT=%.3f s\" % (ASSETS, SIZE, CONN, rounds, RTT))\n\n\ndef cost(body_bytes, head_bytes, r):\n    latency = r * RTT\n    transfer = ASSETS * (body_bytes + head_bytes) * 8 / LINK\n    return latency, transfer\n\n\nlat, tr = cost(SIZE, HEAD_200, rounds)\nprint(\"[no-store]      latency=%.3f s transfer=%.3f s total=%.3f s bytes=%d\"\n      % (lat, tr, lat + tr, ASSETS * (SIZE + HEAD_200)))\n\nlat2, tr2 = cost(0, HEAD_304, rounds)\nprint(\"[must-revalidate] latency=%.3f s transfer=%.3f s total=%.3f s bytes=%d\"\n      % (lat2, tr2, lat2 + tr2, ASSETS * HEAD_304))\n\nprint(\"[max-age hit]   latency=%.3f s transfer=%.3f s total=0.000 s\" % (0.0, 0.0))\nprint(\"time saved by 304 only = %.1f%%, bandwidth saved = %.1f%%\"\n      % (100 * (1 - (lat2 + tr2) / (lat + tr)), 100 * (1 - HEAD_304 / (SIZE + HEAD_200))))\n\n# 20 次页面访问，间隔 300 秒\nGAP = 300\nVIEWS = 20\nfull = lat + tr\nreval = lat2 + tr2\n\n\ndef total(max_age):\n    secs = full\n    for _ in range(VIEWS - 1):\n        secs += 0.0 if max_age >= GAP else reval\n    return secs\n\n\nfor max_age in (0, 60, 600, 86400):\n    t = total(max_age)\n    print(\"max-age=%-6d gap=%d s views=%d -> %.2f s total, %.2f s per view\"\n          % (max_age, GAP, VIEWS, t, t / VIEWS))",
+      "codeLang": "python",
+      "tips": [
+        "`max-age` 必须大于回访间隔：间隔 300 秒配 `max-age=60`，实测 20 次访问 42.12 s，和 `max-age=0` 一模一样。",
+        "延迟和带宽要分开算：`轮数 × RTT` 是延迟，`字节 × 8 / 带宽` 是传输，两者不能互相抵消。",
+        "资源数除以并发连接数要向上取整：60 个资源 6 条连接是 10 轮。"
+      ],
+      "pitfalls": [
+        "把 `max-age` 设成 60 就以为「一分钟内都命中」，可用户五分钟才来一次，一次都没命中，还多了一份维护成本。",
+        "只盯压缩和带宽，忽略 10 轮往返：带宽翻倍只省 0.987 s，那 2 秒往返不动。",
+        "用长 `max-age` 缓存入口 HTML，发布后浏览器连问都不问，回滚到旧版本也看不见。"
+      ]
+    },
+    {
+      "title": "共享缓存另有一本账，Vary 按变体数把命中率除开",
+      "body": "浏览器和 CDN 用的不是同一套判据。共享缓存必须多守几条：`private` 不存；带 `Authorization` 或 `Set-Cookie` 而没写 `public` / `s-maxage` 的，默认也不存。实测五个真实响应头：\n\n- `max-age=31536000, immutable` → 可存\n- `private, max-age=60` → 不可存\n- `max-age=0, s-maxage=60` 加 `Set-Cookie` → **可存**\n- `no-store` → 不可存\n- `max-age=300` 加 `Authorization` → 不可存\n\n第三条是真实事故的形态：接口只给单个用户看，有人为让 CDN 少回源加了 `s-maxage=60`，共享缓存的门被打开，带 `Set-Cookie` 的响应被存进边缘节点，下一个用户拿到别人的会话。\n\n`Vary` 的命中率约等于 1/变体数。`Accept-Encoding` 三个编码 → 33.3%；`User-Agent` 实测 12 种 UA → 8.3%；叠到 36 个变体 → 2.8%，等于给每个用户单独建一份缓存。回源量按 `max-age` 反比放大：80 个节点、`max-age=60` 是 80 次/分钟，`max-age=600` 只有 8 次/分钟。",
+      "code": "def shared_cacheable(h):\n    cc = h.get(\"cache-control\", \"\").lower()\n    shareable = \"public\" in cc or \"s-maxage\" in cc\n    if \"no-store\" in cc:\n        return False, \"no-store\"\n    if \"private\" in cc:\n        return False, \"private\"\n    if h.get(\"authorization\") and not shareable:\n        return False, \"Authorization, no public/s-maxage\"\n    if h.get(\"set-cookie\") and not shareable:\n        return False, \"Set-Cookie, no public/s-maxage\"\n    return True, \"edge may store\"\n\n\nCASES = [\n    (\"static js, immutable\", {\"cache-control\": \"max-age=31536000, immutable\"}),\n    (\"user api, private\", {\"cache-control\": \"private, max-age=60\"}),\n    (\"login json, s-maxage\", {\"cache-control\": \"max-age=0, s-maxage=60\",\n                              \"set-cookie\": \"sid=abc123\"}),\n    (\"user api, no-store\", {\"cache-control\": \"no-store\"}),\n    (\"user api, Authorization\", {\"cache-control\": \"max-age=300\",\n                                 \"authorization\": \"Bearer t\"}),\n]\n\nfor name, h in CASES:\n    ok, why = shared_cacheable(h)\n    print(\"%-26s shared_cacheable=%-5s (%s)\" % (name, ok, why))\n\nprint()\nfor vary, variants in ((\"Accept-Encoding\", 3), (\"User-Agent\", 12),\n                       (\"User-Agent, Accept-Language\", 36)):\n    print(\"Vary: %-28s variants=%2d -> hit ratio %5.1f%%\"\n          % (vary, variants, 100.0 / variants))\n\nprint()\nfor max_age in (60, 600, 86400):\n    print(\"80 edges, max-age=%-6d -> origin %6.2f req/min\" % (max_age, 80 * 60.0 / max_age))",
+      "codeLang": "python",
+      "tips": [
+        "`s-maxage` 只对共享缓存生效，并且它顺带解除了 `Set-Cookie` 和 `Authorization` 的禁令，写之前先确认响应里没有用户数据。",
+        "`Vary` 的变体数就是命中率的分母：UA 加 `Accept-Language` 到 36 个变体，只剩 2.8%。",
+        "边缘节点数除以 `max-age` 就是回源量级：80 个节点、`max-age=60` 是 80 次/分钟。"
+      ],
+      "pitfalls": [
+        "为了让 CDN 少回源，给登录态接口加 `s-maxage=60`，实测判定为「可存」，带 `Set-Cookie` 的响应被缓存给下一个用户。",
+        "`Vary: User-Agent` 想「按设备给不同资源」，实测 12 种 UA 只剩 8.3% 命中，回源压力比不加缓存还大。",
+        "以为 `private` 和 `no-store` 等价：`private` 仍会被浏览器缓存，只是不共享；想彻底不留痕得写 `no-store`。"
+      ]
+    }
+  ]
+}

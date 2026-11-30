@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.13.20.001",
+  "sections": [
+    {
+      "title": "一次自增在一致性协议眼里是三次访存",
+      "body": "缓存一致性协议（MESI 一类）保证的是「每一次读、每一次写看到的值一致」，它从没承诺「一串读改写是整体」。`counter[0] = counter[0] + 1` 会拆成读、加、写三步：两个核都读到 100，各自加一写回 101。协议让这两次写有序、可见、不撕裂，但少加的那一次不会自己补回来——这就是**丢失更新**。\n\n本机 CPython 3.12.10 实测：8 线程各做 2000 次读改写，期望 16000。临界区里没有任何调用时，5 轮丢失 `[0, 0, 0, 0, 0]`；在读写之间插一次 `time.sleep(0)`（等价于任何函数调用或 I/O），5 轮分别丢 13989~13999 次（换次运行会在这个区间抖动），16000 次更新只剩约两千次落地，**丢失率 87% 上下**。\n\n同一行代码两个结论，差别只在窗口有没有被打开：CPython 的 GIL 只在调用、跳转这些检查点才可能换线程，纯字节码的读改写看起来像原子的；临界区里一出现调用，8 个线程就会读到同一个旧值。真实业务的临界区几乎必然带调用，所以「我压测几十遍没出问题」证明不了线程安全，只证明那段时间窗口没开。",
+      "code": "import threading, time\n\nTHREADS, PER = 8, 2000\nEXPECTED = THREADS * PER\n\n\ndef run(with_call):\n    counter = [0]\n    start = threading.Barrier(THREADS)\n\n    def worker():\n        start.wait()                 # 8 个线程同一刻起跑，把窗口叠在一起\n        for _ in range(PER):\n            v = counter[0]           # 1. 读：缓存行进入 Shared 状态\n            if with_call:\n                time.sleep(0)        # 2. 一次调用/IO -> GIL 让出，窗口被撕开\n            counter[0] = v + 1       # 3. 写：要先独占缓存行，向其他核发 Invalidate\n\n    ts = [threading.Thread(target=worker) for _ in range(THREADS)]\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return counter[0]\n\n\nfor label, with_call in ((\"no-call\", False), (\"one-call\", True)):\n    # 本机实测：no-call 5 轮全丢 0 次；one-call 每轮丢 13987~13999 次（期望 16000）\n    losses = [EXPECTED - run(with_call) for _ in range(5)]\n    print(\"%-9s expected=%d losses=%s\" % (label, EXPECTED, losses))",
+      "codeLang": "python",
+      "tips": [
+        "读改写必须整体保护：要么整段加锁，要么改用原子指令（`AtomicLong`、`VarHandle` 的 CAS）。",
+        "复现竞态时用 `threading.Barrier` 让所有线程同一刻起跑，比 `sleep` 排队更容易撞出窗口。",
+        "「跑了很多次没出错」只能说明窗口没打开；能打开窗口的还有 JIT 重排、CPU 乱序、缓存失效延迟、调试断点。"
+      ],
+      "pitfalls": [
+        "`x += 1`、`d[k] = d.get(k, 0) + 1`、`if k not in cache: cache[k] = build(k)` 全是读改写，没有一个是原子操作。",
+        "锁只包住写、没包住读（`v = counter[0]` 在锁外，`counter[0] = v + 1` 在锁内），窗口照样存在。",
+        "靠 GIL 侥幸不出错：换到无 GIL 构建、或把同样的逻辑搬到 Java/Go，丢失立刻出现。"
+      ]
+    },
+    {
+      "title": "volatile 给的是可见性，不是原子性",
+      "body": "Java 的 `volatile` 只解决两件事：写立刻对其他核可见、屏障两侧的访存不许重排。它**不**把 `v++` 变成原子操作——`v++` 仍是读、加、写三条指令，三条之间别的线程照样能插进来。\n\n本机实测（16 核，JDK 21，4 线程各 100 万次，跑多次）：`volatile long v` 自增，期望 4000000，实际 2306558、1699649、1865762，丢 169 万~230 万次（42%~58%）；`AtomicLong` 和 `synchronized` 每次都是 4000000。\n\n开销（单线程 500 万次，预热后）：普通字段自增 0.4~0.6 ns/op，`volatile` 自增 7.0~7.8，`VarHandle.fullFence()` 0.8~1.0，`AtomicLong` 5.1~6.4，`VarHandle.getAndAdd` 5.3~5.6，`synchronized` 方法 17.6~18.5。`volatile` 那 7 ns 买的就是一次 StoreLoad 屏障：把写缓冲刷进一致性域，等别的核确认。\n\n争用时排序会反转：4 线程下 `volatile++` 17.7~20.6 ns/op（结果还是错的）、`AtomicLong` 14.4~15.6（对的）、`synchronized` 86~118（对的）。临界区只有几十纳秒时 CAS 比锁便宜，因为锁要挂起和唤醒线程；临界区一长，CAS 空转的核就在白烧 CPU，锁反而划算。选型看临界区长度和争用强度，不是谁更高级。",
+      "code": "import java.lang.invoke.MethodHandles;\nimport java.lang.invoke.VarHandle;\nimport java.util.concurrent.atomic.AtomicLong;\n\npublic class Cost {\n    static class Plain { long v; }\n    static class Vol { volatile long v; }\n    static class Sync { long v; synchronized void inc() { v++; } }\n\n    static final VarHandle SLOT = MethodHandles.arrayElementVarHandle(long[].class);\n    static final int N = 5_000_000;\n\n    interface Work { void run(); }\n\n    static void report(String label, int n, Work w) {\n        long t0 = System.nanoTime();\n        w.run();\n        long dt = System.nanoTime() - t0;\n        System.out.println(String.format(\"%-26s %6.2f ns/op  (%d ms)\",\n                label, dt / (double) n, dt / 1_000_000));\n    }\n\n    static void contended(String label, int threads, int per, Work w) throws Exception {\n        long t0 = System.nanoTime();\n        Thread[] ts = new Thread[threads];\n        for (int i = 0; i < threads; i++) {\n            ts[i] = new Thread(() -> { for (int k = 0; k < per; k++) w.run(); });\n        }\n        for (Thread t : ts) t.start();\n        for (Thread t : ts) t.join();\n        long dt = System.nanoTime() - t0;\n        System.out.println(String.format(\"%-26s %6.2f ns/op  (%d ms for %d ops)\",\n                label, dt / (double) (threads * per), dt / 1_000_000, threads * per));\n    }\n\n    public static void main(String[] args) throws Exception {\n        Plain p = new Plain(); Vol v = new Vol(); Sync s = new Sync();\n        AtomicLong al = new AtomicLong(); long[] slot = new long[16];\n\n        for (int r = 0; r < 3; r++) {          // 预热：不预热量到的是解释执行\n            for (int i = 0; i < N; i++) p.v++;\n            for (int i = 0; i < N; i++) v.v++;\n            for (int i = 0; i < N; i++) s.inc();\n            for (int i = 0; i < N; i++) al.incrementAndGet();\n            for (int i = 0; i < N; i++) SLOT.getAndAdd(slot, 0, 1L);\n        }\n        // 本机实测（单线程 N=5_000_000）：0.4~0.6 / 7.0~7.8 / 17.6~18.5 / 5.1~6.4 / 5.3~5.6 / 0.8~1.0 ns/op\n        System.out.println(\"-- single thread, N=\" + N + \" --\");\n        report(\"plain field ++\", N, () -> { for (int i = 0; i < N; i++) p.v++; });\n        report(\"volatile field ++\", N, () -> { for (int i = 0; i < N; i++) v.v++; });\n        report(\"synchronized method\", N, () -> { for (int i = 0; i < N; i++) s.inc(); });\n        report(\"AtomicLong.incrementAndGet\", N, () -> { for (int i = 0; i < N; i++) al.incrementAndGet(); });\n        report(\"VarHandle.getAndAdd\", N, () -> { for (int i = 0; i < N; i++) SLOT.getAndAdd(slot, 0, 1L); });\n        report(\"VarHandle.fullFence\", N, () -> { for (int i = 0; i < N; i++) VarHandle.fullFence(); });\n\n        // 本机实测（4 线程 x 1_000_000）：volatile 17.7~20.6 / AtomicLong 14.4~15.6 / synchronized 86~118 ns/op\n        System.out.println(\"-- 4 threads x 1_000_000, one shared counter --\");\n        Vol cv = new Vol();\n        contended(\"volatile++\", 4, 1_000_000, () -> cv.v++);\n        System.out.println(\"   volatile final=\" + cv.v + \"  expected=4000000\");\n        AtomicLong cal = new AtomicLong();\n        contended(\"AtomicLong.incrementAndGet\", 4, 1_000_000, () -> cal.incrementAndGet());\n        System.out.println(\"   atomic   final=\" + cal.get() + \"  expected=4000000\");\n        Sync cs = new Sync();\n        contended(\"synchronized inc\", 4, 1_000_000, () -> cs.inc());\n        System.out.println(\"   sync     final=\" + cs.v + \"  expected=4000000\");\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "计数器用 `AtomicLong`，高争用再换 `LongAdder`；`volatile` 只适合「一个写者发布状态、多个读者读」的开关。",
+        "`synchronized` 同时给互斥、可见性、有序性（进入=acquire，退出=release）；`volatile` 只给后两者。",
+        "微基准必须先预热：不预热时 `volatile` 和普通字段的差距会被解释执行糊掉。"
+      ],
+      "pitfalls": [
+        "把 `volatile int count` 当计数器，压测时少了几十万，还要从业务代码查起。",
+        "拿单线程微基准给锁定价：本机单线程 `synchronized` 约 18 ns/op，4 线程争用下 86~118 ns/op。",
+        "以为 `volatile` 引用能安全发布整个对象；对象内部字段的可见性要靠 `final` 或显式屏障。"
+      ]
+    },
+    {
+      "title": "争用的单位是缓存行，不是变量",
+      "body": "一致性协议按 **64 字节缓存行**搬运数据，不是按变量。本机 8 字节 `long`，一行装 8 个元素：两个线程改**不同**的下标，只要落在同一行，每次写都要把整行从对方核抢过来（Invalidate -> 对方下次访问 miss -> 再抢回来），这就是**伪共享**。\n\n实测：两个线程各对一个 `long[16]` 的不同槽做 2000 万次原子加（消费返回值，防止被优化掉）。相邻槽（下标 0 和 1，相距 8 字节）三轮 446~540 ms，每 op 约 11~13 ns；相隔 64 字节（下标 0 和 8，两行）三轮 91~144 ms，每 op 约 2.3~3.6 ns。**比值 3~5 倍**，多数轮次在 4.5 倍上下，而两边做的运算量完全一样。\n\n伪共享最阴的地方是它**不产生错误结果**，只产生「莫名其妙慢 4 倍」，于是被误判成算法不行、机器不够；往上加核还会更慢——抢同一行的核越多，行归属转移越频繁。修法三层：填充到 64 字节（Java 用 `@Contended` 加 `-XX:-RestrictContended`，C++ 用 `alignas(64)`）；每线程本地累加、最后合并；数组按线程分片，保证一行只有一个人写。",
+      "code": "import java.lang.invoke.MethodHandles;\nimport java.lang.invoke.VarHandle;\n\npublic class Sharing {\n    // 8 字节 long、64 字节缓存行 -> 一行装 8 个元素，下标相差 8 就是相邻两行\n    static final VarHandle CELL = MethodHandles.arrayElementVarHandle(long[].class);\n    static final int N = 20_000_000;\n\n    static long hammer(long[] cells, int idx) {\n        long sink = 0;\n        for (int i = 0; i < N; i++) {\n            sink += (long) CELL.getAndAdd(cells, idx, 1L);   // 消费返回值，防止循环被优化掉\n        }\n        return sink;\n    }\n\n    static long round(long[] cells, int a, int b) throws Exception {\n        long[] sink = new long[2];\n        Thread t1 = new Thread(() -> sink[0] = hammer(cells, a));\n        Thread t2 = new Thread(() -> sink[1] = hammer(cells, b));\n        long t0 = System.nanoTime();\n        t1.start();\n        t2.start();\n        t1.join();\n        t2.join();\n        sink[0] = (System.nanoTime() - t0) / 1_000_000;\n        return sink[0];\n    }\n\n    public static void main(String[] args) throws Exception {\n        System.out.println(\"cores=\" + Runtime.getRuntime().availableProcessors()\n                + \"  N=\" + N + \"/thread  long=8B  line=64B\");\n        long[] cells = new long[16];\n        // 本机三轮实测：same-line 446~540 ms，other-line 91~144 ms，比值 3.3x~5.1x\n        for (int r = 0; r < 3; r++) {\n            long same = round(cells, 0, 1);    // 下标 0 与 1，相距 8 字节，同一行\n            long apart = round(cells, 0, 8);   // 下标 0 与 8，相距 64 字节，两行\n            System.out.println(String.format(\n                    \"round %d  same-line=%3d ms  other-line=%3d ms  ratio=%.2fx  (%.1f vs %.1f ns/op)\",\n                    r, same, apart, same * 1.0 / apart,\n                    same * 1e6 / (2.0 * N), apart * 1e6 / (2.0 * N)));\n        }\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "确诊方式很简单：把下标 0 和 1 改成 0 和 8 再跑一遍，耗时掉 4 倍就是伪共享。",
+        "`LongAdder` 内部就是按缓存行分散的 cells 数组——高争用计数优先它，别用 `AtomicLong`。",
+        "填充要 >=64 字节，并留意相邻行预取（部分 Intel 按 128 字节对取），必要时填到 128。"
+      ],
+      "pitfalls": [
+        "只填 8 或 16 字节，两个字段仍落在同一 64 字节行里，等于没填。",
+        "两个线程分别写同一个结构体的两个字段，觉得「不是同一个变量就没事」。",
+        "以为伪共享只发生在 C/C++；Java 的数组元素、对象字段一样会落在同一行。"
+      ]
+    },
+    {
+      "title": "串行段决定上限，队列深度决定尾延迟",
+      "body": "Amdahl：`S(n) = 1 / ((1-p) + p/n)`，p 是可并行比例，n 是核数。实测算例：p=0.95 时 n=2 得 1.90x、n=8 得 5.93x、n=64 得 15.42x，天花板 20x；p=0.99 时 n=8 得 7.48x、n=64 得 39.26x，天花板 100x。也就是说 5% 的串行段，让 64 核只拿到 15.42 倍。**维护缓存一致性本身就是串行段的一部分**：共享写越多、一致性流量越大，有效 p 越低——这正是「加机器不加吞吐」的常见来源。\n\n背压是另一面。200 个元素、消费者每个 0.5 ms：无界队列峰值积压 200，最坏入队等待 204~210 ms，总耗时 206~212 ms；`maxsize=8` 时峰值 8，最坏等待 10.2~11.1 ms，总耗时 211~213 ms。总耗时几乎一样，**尾延迟差近 20 倍**。无界队列不是更快，它只是把内存和延迟当缓冲；有界队列把压力推回生产者（那几毫秒耗时差就是回压的代价），你必须明确选择阻塞谁。",
+      "code": "import queue, threading, time\n\n\ndef amdahl(p, n):\n    return 1.0 / ((1.0 - p) + p / n)\n\n\nfor p in (0.95, 0.99):\n    print(\"p=%.2f\" % p, \" \".join(\"n=%d:%.2fx\" % (n, amdahl(p, n)) for n in (1, 2, 4, 8, 16, 64)))\n    print(\"        ceiling=%.0fx\" % (1.0 / (1.0 - p)))\n\nITEMS, COST = 200, 0.0005\n\n\ndef run(maxsize):\n    q = queue.Queue(maxsize=maxsize)\n    stats = {\"peak\": 0, \"worst\": 0.0}\n\n    def producer():\n        for i in range(ITEMS):\n            q.put((i, time.perf_counter()))\n            stats[\"peak\"] = max(stats[\"peak\"], q.qsize())\n        q.put(None)\n\n    def consumer():\n        while True:\n            item = q.get()\n            if item is None:\n                return\n            stats[\"worst\"] = max(stats[\"worst\"], time.perf_counter() - item[1])\n            time.sleep(COST)\n\n    t0 = time.perf_counter()\n    a = threading.Thread(target=producer)\n    b = threading.Thread(target=consumer)\n    a.start(); b.start(); a.join(); b.join()\n    return time.perf_counter() - t0, stats\n\n\n# 本机实测（多次运行区间）：unbounded wall 206~212 ms peak 200 worst 204~210 ms\n#           maxsize=8 wall 211~213 ms peak 8 worst 10.2~11.1 ms\nfor maxsize in (0, 8):\n    el, s = run(maxsize)\n    tag = \"unbounded\" if maxsize == 0 else \"maxsize=8\"\n    print(\"%-10s wall=%.0f ms peak_queue=%d worst_wait=%.1f ms\"\n          % (tag, el * 1000, s[\"peak\"], s[\"worst\"] * 1000))",
+      "codeLang": "python",
+      "tips": [
+        "先按 Amdahl 算天花板再决定加不加核：p=0.95 时 64 核也只有 15.42x。",
+        "队列容量约等于「能容忍的排队延迟 / 单元素处理时间」，本例 11 ms / 0.5 ms 取 8 已经偏紧。",
+        "监控队列深度和最坏入队等待，比监控平均吞吐更早发现容量问题。"
+      ],
+      "pitfalls": [
+        "把无界 `queue.Queue()` 当解耦工具，积压到 200 个元素时内存跟着涨，最后 OOM。",
+        "只看平均耗时：两种队列 206~212 vs 211~213 ms 看着差不多，尾延迟其实是 204~210 vs 10~11 ms。",
+        "用加线程掩盖串行段：线程加到 64，p=0.95 也只有 15.42x，还多付一致性开销。"
+      ]
+    },
+    {
+      "title": "死锁、线程池打满与超时误伤",
+      "body": "三个故障在本机都复现了，形状各不相同。\n\n**死锁**：两个线程按相反顺序拿同一对锁，20 轮里 20 轮卡住（要用 `acquire(timeout=0.05)` 才看得到，否则进程静默挂住）；改成全局固定顺序后 0/20。线上表现是「服务卡死但 CPU 不高」，因为线程在等锁，不在算。\n\n**线程池打满**：4 个 worker、20 个 50 ms 的任务，理论 250 ms，实测 253 ms——吞吐看着正常，可排队等待最大 202 ms，最后一批请求在队列里干等了两百毫秒才轮到。\n\n**超时误伤**：给同样的任务加 100 ms 准入超时，20 个请求里 10~12 个被判超时；而这 20 个任务全部在 253 ms 内正常完成。超时值按「单任务耗时」设，就等于把排队时间算成「服务慢」，打掉本来能成功的请求。线上表现是超时率五成以上，下游监控一切正常——你怀疑下游，其实是自己的池子排满了。",
+      "code": "import threading, time\nfrom concurrent.futures import ThreadPoolExecutor\n\nROUNDS = 20\n\n\ndef round_(opposite):\n    a, b = threading.Lock(), threading.Lock()\n    stalled = []\n\n    def worker(first, second):\n        with first:\n            time.sleep(0.002)\n            if not second.acquire(timeout=0.05):   # 用超时才看得到，否则进程静默挂住\n                stalled.append(1)\n                return\n            second.release()\n\n    x = threading.Thread(target=worker, args=(a, b))\n    y = threading.Thread(target=worker, args=(b, a) if opposite else (a, b))\n    x.start(); y.start(); x.join(); y.join()\n    return bool(stalled)\n\n\nfor opposite in (True, False):\n    n = sum(round_(opposite) for _ in range(ROUNDS))\n    print(\"opposite_lock_order=%s stalled=%d/%d\" % (opposite, n, ROUNDS))\n\nJOBS, WORKERS, TASK, DEADLINE = 20, 4, 0.05, 0.1\nwaits = []\n\n\ndef job(submitted):\n    waits.append(time.perf_counter() - submitted)\n    time.sleep(TASK)\n\n\nwith ThreadPoolExecutor(max_workers=WORKERS) as ex:\n    t0 = time.perf_counter()\n    futs = [ex.submit(job, time.perf_counter()) for _ in range(JOBS)]\n    for f in futs:\n        f.result()\n    wall = time.perf_counter() - t0\n\n# 本机实测：wall 253~254 ms  queue_wait min=0 max=202 ms  killed_by_100ms_deadline=10~12/20\nprint(\"pool %d jobs / %d workers / %.0f ms each: wall=%.0f ms\"\n      % (JOBS, WORKERS, TASK * 1000, wall * 1000))\nprint(\"queue_wait min=%.0f ms max=%.0f ms\" % (min(waits) * 1000, max(waits) * 1000))\nprint(\"killed_by_%.0fms_deadline=%d/%d\"\n      % (DEADLINE * 1000, sum(1 for w in waits if w > DEADLINE), JOBS))",
+      "codeLang": "python",
+      "tips": [
+        "锁顺序写进评审清单；能不嵌套锁就不嵌套，必须嵌套时用 tryLock + 退避。",
+        "池大小按「下游能承受的并发」定，不是按核数；排队时间要单独打点。",
+        "超时按「排队 + 处理」的 p99 设，或者传 deadline，别让每一跳各自超时。"
+      ],
+      "pitfalls": [
+        "A->B 与 B->A 的加锁顺序，代码里隔了几百行，评审时根本看不出来。",
+        "`max_workers` 太小又配无界队列：请求在队列里等到超时，本例 10~12/20。",
+        "把超时值调大当修复：排队 202 ms 的问题还在，只是误伤推迟发生。"
+      ]
+    }
+  ]
+}

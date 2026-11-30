@@ -1,0 +1,84 @@
+{
+  "kp_id": "D3.12.14.001",
+  "sections": [
+    {
+      "title": "穿透就发生在缓存未命中之后的那一个判断上",
+      "body": "一次读请求到服务端，真正替你做决定的不是缓存，而是「未命中之后的第一行代码」。这一行有三种写法，后果完全不同：直接回源、先问布隆过滤器、先写空值占位。所谓穿透不是缓存的缺陷——缓存对不存在的 key 永远命中不了，它只是把每次请求都原样放行到数据库。\n\n用 20,000 次请求实测（库内 2,000 个 sku，70% 的请求反复打同一批 200 个不存在的 id）：只缓存查到的 key 时回源 15,903 次、命中 4,097 次；把空值也写进缓存后回源 2,043 次、命中 17,957 次。差别只是多写了一个 `cache[k] = None`。\n\n代价立刻显形：留驻条目从 1,903 涨到 2,043，而这些条目没有任何业务价值——它们和真数据抢同一份 Redis 内存、走同一套淘汰策略，却永远读不出内容；攻击者换一批 id，这批空值就全成垃圾，只能靠 TTL 兜底。",
+      "code": "\"\"\"缓存未命中之后谁来定要不要回源: 穿透就发生在这个判定点上。\"\"\"\nimport random\n\nrandom.seed(20261130)\n\nDB_KEYS = {\"sku:%d\" % i for i in range(2000)}\nHOT_MISS = [\"sku:%d\" % (900000 + i) for i in range(200)]\nREQUESTS = 20000\n\nreqs = []\nfor i in range(REQUESTS):\n    if i % 10 < 7:\n        reqs.append(HOT_MISS[i % len(HOT_MISS)])\n    else:\n        reqs.append(\"sku:%d\" % random.randrange(2000))\n\n\ndef serve(cache_negative):\n    cache = {}\n    db = 0\n    hit = 0\n    for k in reqs:\n        if k in cache:\n            hit += 1\n            continue\n        db += 1\n        if k in DB_KEYS:\n            cache[k] = {\"id\": k}\n        elif cache_negative:\n            cache[k] = None\n    return db, hit, len(cache)\n\n\nfor flag, name in ((False, \"只缓存查到的 key\"), (True, \"空值也写进缓存\")):\n    db, hit, n = serve(flag)\n    print(\"%-18s 回源 %5d 次 | 缓存命中 %5d 次 | 留驻条目 %5d\"\n          % (name, db, hit, n))",
+      "codeLang": "python",
+      "tips": [
+        "判定的位置比判定的算法重要：任何挡穿透的结构都必须站在「查库之前」，否则它只是事后日志。",
+        "空值缓存省钱的地方是重复请求，不是单次请求：同一批 miss key 被打 N 次才摊得平这笔内存。",
+        "空值条目必须带短 TTL（分钟级），且要短于业务数据的变更窗口，否则会盖住刚入库的真数据。"
+      ],
+      "pitfalls": [
+        "用 `cache[k] = \"\"` 或 `{}` 当空值标记，读的时候 `if cache[k]` 判空又把空串/空字典当未命中，压力原样回到库上。",
+        "负缓存 TTL 设成和正常数据一样的 30 分钟：新建的商品在半小时内被查成「不存在」，排查时看到缓存里有值，最容易被误判成业务 bug。"
+      ]
+    },
+    {
+      "title": "布隆过滤器只有两种回答：一定不在，和可能在",
+      "body": "布隆过滤器把 n 个 key 压进 m 位，k 个哈希各置一位。查询只有两种回答：k 位全为 1 说「可能在」，任一位为 0 说「一定不在」。两者可信度不对称——说不在是确定的（真存在过的 key 一定把它的 k 位都置过 1），说在只是一个概率。\n\n用 1,000 个 key 实测（md5 切两半做双重哈希，20,000 个不存在的 key 当探针）：m/n=8、k=3 时位数组 1,000 字节、填充率 0.311、误判 602/20,000；m/n=12、k=7 时填充率 0.439、误判 75/20,000；而 m/n=4 还硬用 k=7，填充率冲到 0.818、误判 4,940/20,000，比同容量下 k=3 的 2,908 更差。\n\n所以 k 不是越大越好，它由 m/n 决定：位太挤时多哈希几次，只是把「k 位恰好全 1」的概率往上推。理论上界 (1-e^(-kn/m))^k 与实测基本吻合（差得最多的那档也只差 0.016），可以用它从「能容忍多少误判」反推 m，再按峰值容量留余量。",
+      "code": "\"\"\"m 位数组 + k 个哈希: 一定不在是确定的, 可能在只是一个概率。\"\"\"\nimport hashlib\nimport math\n\n\ndef indexes(key, m, k):\n    \"\"\"双重哈希: 一次摘要切两半, 线性推出 k 个下标。\"\"\"\n    h = hashlib.md5(key.encode()).digest()\n    h1 = int.from_bytes(h[:8], \"big\")\n    h2 = int.from_bytes(h[8:], \"big\") | 1\n    return [(h1 + i * h2) % m for i in range(k)]\n\n\nclass Bloom:\n    def __init__(self, m, k):\n        self.m = m\n        self.k = k\n        self.bits = bytearray(m)\n\n    def add(self, key):\n        for i in indexes(key, self.m, self.k):\n            self.bits[i] = 1\n\n    def maybe_has(self, key):\n        return all(self.bits[i] for i in indexes(key, self.m, self.k))\n\n    def fill(self):\n        return sum(self.bits) / self.m\n\n\ndef theory(m, k, n):\n    return (1 - math.exp(-k * n / m)) ** k\n\n\nN = 1000\nfor ratio in (4, 8, 12):\n    m = ratio * N\n    for k in (3, 7):\n        b = Bloom(m, k)\n        for i in range(N):\n            b.add(\"user:%d\" % i)\n        seen = sum(1 for j in range(20000) if b.maybe_has(\"miss:%d\" % j))\n        print(\"m/n=%2d k=%d 位数组=%6d 字节 填充率=%.3f 理论误判=%.4f 实测误判=%d/20000\"\n              % (ratio, k, m // 8, b.fill(), theory(m, k, N), seen))",
+      "codeLang": "python",
+      "tips": [
+        "只用「一定不在」这一侧做拦截：布隆适合判否，把「可能在」直接当成数据存在，就会写出拒绝合法请求的代码。",
+        "m 按峰值容量的 2~3 倍预留，别按当下的数据量配：把 5 万个 key 塞进按 1 万设计的表，填充率就会从 0.517 涨到 0.974。",
+        "哈希要独立且分布均匀，双重哈希（一次摘要切两半线性推 k 个下标）就够；别用带进程随机种子的 str.__hash__，多进程部署时每台机器的位数组都不一样。"
+      ],
+      "pitfalls": [
+        "把 k 固定成 7 或 10 而不看 m/n：实测 m/n=4 时 k=7 误判 4,940，是 k=3 的 1.7 倍。",
+        "拿「可能在」当「一定在」直接返回缓存对象，缓存却早已过期，最后把 null 返回给前端，表现为「偶发数据丢失」。",
+        "忘了误判是单向的：说不在只能用来省一次回源，不能拿来当业务结论（比如据此判定用户被封禁），否则一次误判就是一次误伤。"
+      ]
+    },
+    {
+      "title": "位数组不能删除：只剩误杀、计数膨胀、全量重建三条路",
+      "body": "位数组的每一位都被多个 key 共享，所以不存在「删掉一个 key」这个操作。硬把某个 key 的 k 位清 0，会把共享这些位的其它 key 一起打成「不存在」——假阴性，也就是把真实存在的数据判成查无此物。这比穿透严重：穿透只是多查一次库，假阴性是直接答错。\n\n实测 50,000 个 order key、m=500,000 位（62,500 字节）、k=7、填充率 0.503：清掉 1 个 key 的 7 个位，其余 49,999 个 key 里 2 个当场变成假阴性。五万分之一的概率看着小，但删除是持续发生的（订单取消、商品下架、退款），每天删几千条就是稳定漏单，而症状是「偶发查不到」，最难复现。\n\n另两条路都要付钱。计数布隆把每位从 1 bit 换成计数：1 字节是原来 62,500 字节的 8 倍、4 字节是 32 倍，而且计数有上限（1 字节到 255），热点 key 反复增删会把计数器打满回绕，回绕后的位不清零，误判只升不降。不删只重建，则每轮都要把 50,000 个 key 重新哈希一遍，上游还得再吐一次全量 id。",
+      "code": "\"\"\"位数组没有删除操作: 想删只能误杀, 或者加计数, 或者全量重建。\"\"\"\nimport hashlib\n\n\ndef indexes(key, m, k):\n    h = hashlib.md5(key.encode()).digest()\n    h1 = int.from_bytes(h[:8], \"big\")\n    h2 = int.from_bytes(h[8:], \"big\") | 1\n    return [(h1 + i * h2) % m for i in range(k)]\n\n\nN = 50000\nm = 10 * N\nk = 7\nbits = bytearray(m)\nkeys = [\"order:%d\" % i for i in range(N)]\nfor key in keys:\n    for i in indexes(key, m, k):\n        bits[i] = 1\n\nraw = m // 8\nprint(\"位数组 %d 位 = %d 字节, 装 %d 个 key, 填充率 %.3f\"\n      % (m, raw, N, sum(bits) / m))\n\nvictim = keys[0]\nfor i in indexes(victim, m, k):\n    bits[i] = 0\ndead = sum(1 for key in keys[1:] if not all(bits[i] for i in indexes(key, m, k)))\nprint(\"清掉 1 个 key 的 %d 个位当删除: 其余 %d 个 key 里 %d 个被判成不存在\"\n      % (k, N - 1, dead))\n\nprint(\"计数布隆每位 1 字节 = %d 字节 = %.1f 倍; 每位 4 字节 = %d 字节 = %.1f 倍\"\n      % (m, m / raw, 4 * m, 4 * m / raw))\nprint(\"不删只重建: 每轮都要把 %d 个 key 重新哈希一遍\" % N)",
+      "codeLang": "python",
+      "tips": [
+        "要删除就用定期整表重建（rehash 到一个新位数组再原子替换指针），绝不在原位上清 0。",
+        "重建周期取「业务能容忍的最长过期时间」，切换时用双缓冲：先生成新表再切，避免切换窗口全放行。",
+        "重建的数据源必须是全量：本篇第五节实测只扫 60% 的库内数据，4,000 个真 key 里 3,995 个变成假阴性。"
+      ],
+      "pitfalls": [
+        "商品下架时顺手把布隆对应位清 0「省点内存」，其它共享这些位的 key 被判不存在，线上表现是「商品页偶发 404」。",
+        "以为重建免费：5 万个 key 要跑 35 万次哈希 + 一次全表扫描，百万级数据必须在低峰做，否则单次重建的 IO 峰值能打挂从库。",
+        "1 字节计数布隆用在增删极频繁的热点 key 上，计数器回绕后位不清零，误判率只升不降，且没有任何日志能看出来。"
+      ]
+    },
+    {
+      "title": "成本落在不同账本上：空值缓存吃存储，布隆吃写入路径",
+      "body": "两种方案都能把不存在的 key 挡在库外，但成本记在不同账本上。空值缓存把成本记在**存储**：10 万个攻击 key 实测占 8.42 MB，条目数直接等于攻击基数，且每条都要单独带 TTL；布隆过滤器把成本记在**写入路径**：同样 10 万个 key、误判上界 0.01 只需 958,506 位 = 117 KB，内存差 73.7 倍。\n\n反转条件很清楚。key 空间小、删除频繁、要求精确——选空值缓存：布隆删不了，而几万条的内存谁都不心疼。key 空间大、基数不可预知、攻击者能无限换 id——选布隆：它的内存只跟容量参数走，不跟攻击量走；空值缓存则随攻击 key 数线性膨胀，攻击者换 1,000 万个新 id 就能把 Redis 打满。\n\n还有第三条路：叠起来用。布隆挡掉绝大部分，漏过的按百分之一算（第五节实测 6,127 次回源里有 127 次是误判放行），再由空值缓存接住，库只承担这点余量。代价是两套状态要同时失效：重建窗口内必须临时全放行，而且要分别监控两层命中率，否则出问题时分不清是哪一层失效。",
+      "code": "\"\"\"同一批 10 万个不存在的 key: 两种方案把钱花在不同地方。\"\"\"\nimport math\nimport tracemalloc\n\nATTACK = 100000\nFPR = 0.01\n\ntracemalloc.start()\nneg = {}\nfor i in range(ATTACK):\n    neg[\"act:%d\" % i] = None\ncur, peak = tracemalloc.get_traced_memory()\ntracemalloc.stop()\nneg_bytes = cur\n\nm = int(-ATTACK * math.log(FPR) / (math.log(2) ** 2)) + 1\nbloom_bytes = m // 8\n\nprint(\"空值缓存: %d 条, 实测 %.2f MB\" % (len(neg), neg_bytes / 1024 / 1024))\nprint(\"布隆过滤器: %d 位 = %.0f KB, 误判率上界 %.2f\" % (m, bloom_bytes / 1024, FPR))\nprint(\"内存比 空值缓存/布隆 = %.1f 倍\" % (neg_bytes / bloom_bytes))\nprint(\"空值缓存每一条都要带 TTL, 布隆的每一位都不带\")",
+      "codeLang": "python",
+      "tips": [
+        "先算内存账再选方案：空值缓存约等于攻击基数乘 88 字节（实测 10 万条 8.42 MB），布隆约 -n*ln(p)/(ln2)^2 位，两者差两个数量级。",
+        "空值缓存必须能被写路径主动删：新数据落库后同步删掉对应负缓存，否则新数据在 TTL 内一律查不到。",
+        "布隆的容量参数要写进配置并与实际写入量对齐：超容不是慢一点，而是直接失效，实测 84% 误判。"
+      ],
+      "pitfalls": [
+        "把两种方案的成本都当成「内存」，于是选了布隆却在 Redis 里存全量 key 做重建，重建时的 IO 峰值反而成了新瓶颈。",
+        "空值缓存和正常缓存共用同一个 LRU 池且不设上限，攻击 key 把池子刷满，真数据的命中率被挤掉——症状是「正常接口也跟着变慢」。",
+        "用布隆替代缓存的「不存在」判断却忘了它没有 TTL 语义：业务数据删了布隆还说在，缓存又没有，每次请求都回源，比不做还多一层开销。"
+      ]
+    },
+    {
+      "title": "三种真实故障：顺序、容量、粒度各有一组判据",
+      "body": "三种错法各有可观测的症状，判据都能当场量出来。**顺序错**：过滤器写在查库之后，结论没人消费。实测 20,000 次请求（6,000 个真 key + 14,000 个不存在的 id）：过滤器在查库之前回源 6,127 次；放到查库之后，回源仍是 20,000 次，过滤器判否 13,873 次全是事后。判据是「回源量 / 缓存未命中量」这个比值，接近 1 就说明过滤没生效。\n\n**容量错**：按 1 万容量建的位数组（95,851 位）插 1 万个 key 时填充率 0.517、误判 199/20,000；实插 5 万个 key 时填充率 0.974、误判 16,795/20,000，过滤器形同虚设。判据要看填充率而不是误判率：超过 0.6 就该扩容报警，等误判涨上来时保护早已失效。\n\n**粒度错**：重建只扫到 60% 的库内数据，剩下 4,000 个真 key 里 3,995 个被判成不存在——假阴性直接表现成「用户查自己的订单显示不存在」，而服务端日志一条异常都没有。判据是拿全量 id 抽样回放过滤器，假阴性只要不为 0，就说明重建数据源不全。",
+      "code": "\"\"\"三种真实故障: 顺序错、容量配置错、重建粒度错。\"\"\"\nimport hashlib\nimport math\nimport random\n\n\ndef indexes(key, m, k):\n    h = hashlib.md5(key.encode()).digest()\n    h1 = int.from_bytes(h[:8], \"big\")\n    h2 = int.from_bytes(h[8:], \"big\") | 1\n    return [(h1 + i * h2) % m for i in range(k)]\n\n\ndef m_for(n, fpr):\n    return int(-n * math.log(fpr) / (math.log(2) ** 2)) + 1\n\n\ndef build(keys, m, k):\n    bits = bytearray(m)\n    for key in keys:\n        for i in indexes(key, m, k):\n            bits[i] = 1\n    return bits\n\n\nK = 7\nrandom.seed(7)\nexisting = [\"sku:%d\" % i for i in range(10000)]\nm = m_for(10000, 0.01)\nbits = build(existing, m, K)\nreqs = [random.choice(existing) for _ in range(6000)]\nreqs += [\"miss:%d\" % i for i in range(14000)]\n\nfront = 0\nfor key in reqs:\n    if all(bits[j] for j in indexes(key, m, K)):\n        front += 1\nprint(\"过滤器放在查库之前: %d 次请求回源 %d 次, 位数组 %d 位\"\n      % (len(reqs), front, m))\n\ndb = 0\nlate = 0\nfor key in reqs:\n    db += 1\n    if not all(bits[j] for j in indexes(key, m, K)):\n        late += 1\nprint(\"过滤器放在查库之后: %d 次请求回源 %d 次, 过滤器判否 %d 次全是事后\"\n      % (len(reqs), db, late))\n\nfor real_n in (10000, 50000):\n    b = build([\"sku:%d\" % i for i in range(real_n)], m, K)\n    fp = sum(1 for j in range(20000) if all(b[i] for i in indexes(\"q:%d\" % j, m, K)))\n    print(\"按 1 万容量设计的位数组, 实插 %5d 个 key: 填充率 %.3f, 误判 %5d/20000\"\n          % (real_n, sum(b) / m, fp))\n\nb2 = build(existing[:6000], m, K)\nkilled = sum(1 for key in existing[6000:] if not all(b2[j] for j in indexes(key, m, K)))\nprint(\"重建只扫到 60%% 的库内数据: %d 个真 key 里 %d 个被判成不存在\"\n      % (len(existing) - 6000, killed))",
+      "codeLang": "python",
+      "tips": [
+        "把「回源次数 / 缓存未命中次数」做成常驻指标，正常应远小于 1；这条曲线抬头就是过滤器失效或顺序错。",
+        "填充率 sum(bits)/m 是最便宜的预警：不用探针就能算，它同时反映容量参数和实际写入量。",
+        "重建后必须做假阴性抽检（取 N 个真 key 回放），切换用原子替换，旧表留到新表验证通过为止。"
+      ],
+      "pitfalls": [
+        "重建的数据源用分页导出的热数据，只覆盖一部分 key，剩下的真数据被判不存在——症状是「部分用户查不到自己的数据」，日志里没有任何异常。",
+        "容量按上线当下的数据量配，不留增长余量；三个月后填充率到 0.97，运维看到的现象只是「数据库 QPS 莫名上涨」。",
+        "把「过滤器判否」当成业务错误直接抛 400：过滤器一旦漏建（重建不全或写入失败），真 key 会被大面积判否，第五节那组数据里 4,000 个真 key 有 3,995 个会被拒成 400。"
+      ]
+    }
+  ]
+}

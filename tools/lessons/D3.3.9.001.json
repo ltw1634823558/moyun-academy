@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.3.9.001",
+  "sections": [
+    {
+      "title": "cwnd 藏在发送端内存里，报文上只剩一个 16 位窗口",
+      "body": "拥塞控制的全部输出，最后都落到 TCP 首部的一个字段上：**16 位窗口（window）**。接收方在每个 ACK 里回填自己还能收多少字节（rwnd），发送方把在途字节数压在 `min(cwnd, rwnd)` 之内。注意谁发什么：**cwnd 是发送方自己算的，报文里没有这个字段**，接收方发 rwnd，发送方拿它和自己的 cwnd 取小，抓包只能看到 cwnd 生效后的在途字节数。\n\n为什么必须补一个 Window Scale 选项：16 位封顶 65535。套上吞吐 = 窗口 / RTT，RTT 100 ms 时 64240 字节的窗口只值 5.14 Mbit/s（代码末行实测打印），千兆链路大半带宽用不上。于是 SYN 里双方各带一个 Window Scale 选项约定左移位数；代码里 shift=7，同一个 64240 被解释成 8222720 字节（7.84 MiB），100 ms 下上限变成 657.8 Mbit/s。少了这个选项，窗口就永远卡在 64 KB。\n\n其余选项同理，缺一个都有代价：没有 MSS 选项，对端按默认 536 字节切段，一个 1460 字节的段被拆成三份；没有 SACK permitted，丢一个段只能整窗重传。而选项本身还要 `doff` 配合——8 字节选项把首部从 20 撑到 28 字节，doff 必须写 7，写错对端就把选项字节当载荷解析。",
+      "code": "import struct\n\nMSS_OPT = struct.pack(\"!BBH\", 2, 4, 1460)\nWS_OPT = struct.pack(\"!BBBB\", 3, 3, 7, 0)\n\ndef build(sport, dport, seq, ack, flags, window, options=b\"\"):\n    doff = 5 + len(options) // 4\n    hdr = struct.pack(\"!HHIIHHHH\", sport, dport, seq, ack, (doff << 12) | flags, window, 0, 0)\n    return hdr + options\n\npkt = build(50000, 443, 1001, 2002, 0x02, 64240, MSS_OPT + WS_OPT)\nsport, dport, seq, ack, dofflags, win, csum, urg = struct.unpack(\"!HHIIHHHH\", pkt[:20])\ndoff = dofflags >> 12\nprint(\"len(pkt) =\", len(pkt), \"doff =\", doff, \"header =\", doff * 4, \"bytes\")\nprint(\"sport =\", sport, \"dport =\", dport, \"flags =\", hex(dofflags & 0x1ff))\nprint(\"window field =\", win, \"scale 1<<7 =\", 1 << 7)\neff = win << 7\nprint(\"effective window =\", eff, \"bytes =\", round(eff / 1048576, 2), \"MiB\")\nfor rtt_ms in (20, 100, 200):\n    print(\"RTT\", rtt_ms, \"ms -> cap\", round(eff * 8 / (rtt_ms / 1000) / 1e6, 1), \"Mbit/s\")\nprint(\"no scale:\", win, \"at 100 ms ->\", round(win * 8 / 0.1 / 1e6, 2), \"Mbit/s\")\nprint(\"IW10 =\", 10 * 1460, \"bytes\")",
+      "codeLang": "python",
+      "tips": [
+        "怀疑窗口卡住时先看握手包：SYN 上没有 WS 选项，或只在单侧出现，双方就都停在 64 KB 上限。",
+        "`min(cwnd, rwnd)` 里 rwnd 是线上真有的字段，cwnd 只在内核内存里，抓包只能反推在途字节数。",
+        "MSS 常规值是 MTU-40（1500-40=1460）；走 VPN 或隧道时 MTU 更小，还按 1460 算就会分片。"
+      ],
+      "pitfalls": [
+        "把 65535 当成实际窗口上限：没有 WS 时确实封顶 65535，RTT 100 ms 的链路上限只有 5.14 Mbit/s，这是千兆网跑出 5 Mbit/s 最常见的真凶。",
+        "手写报文把 doff 填成选项之前的长度：8 字节选项让首部从 20 变成 28（doff=7），填错后对端把选项当载荷，连接直接 Reset。",
+        "以为抓包里的 window 就是带宽上限：它只是接收方还能收多少，环回上把 rwnd 压到 4096，256 KiB 就要跑 336.2 ms。"
+      ]
+    },
+    {
+      "title": "慢启动快得不正常：一个 RTT 就把窗口翻一倍",
+      "body": "慢启动的名字是历史误会，它一点也不慢。规则只有一条：**每收到一个 ACK，cwnd 加一个 MSS**；一个 RTT 内回来的 ACK 数等于窗口里的段数，所以 cwnd 每个 RTT 翻一倍。代码按 IW=10 MSS（14600 字节）、ssthresh=64 MSS 走一遍：round 1 是 10 MSS（14.3 KiB），round 2 是 20，round 3 是 40，round 4 撞上 ssthresh 停在 64 MSS（91.2 KiB）——3 个 RTT 就把窗口从 14.3 KiB 拉到 91.2 KiB。\n\n为什么必须指数：链路容量事先谁也不知道，唯一可靠的测法是把窗口涨到开始丢包，指数是探到上限所需 RTT 最少的走法。为什么到 ssthresh 就踩刹车：再翻一倍可能一次性把中间队列压满，代价是整窗丢包。转入拥塞避免后每个 RTT 只加 1 个 MSS，从 64 涨到 128 MSS 要 64 个 RTT = 6.4 秒（代码末行打印）。长肥管道的矛盾就在这里：RTT 越大，探测期越贵。\n\nssthresh 没有标准初值，内核通常先取尽量大，第一次检测到拥塞时执行 `ssthresh = cwnd / 2` 并把窗口压到它以下——减半不是客气：刚好在这个窗口丢包，说明链路容量就在附近，从 1 重爬要再花 3 个 RTT 才回到 64 MSS。",
+      "code": "MSS = 1460\ncwnd = 10\nssthresh = 64\nrtt = 0.100\nt = 0.0\nprint(\"init cwnd =\", cwnd, \"MSS =\", cwnd * MSS, \"bytes; ssthresh =\", ssthresh, \"MSS\")\nfor rnd in range(1, 9):\n    print(\"round\", rnd, \"t =\", round(t, 1), \"s cwnd =\", cwnd, \"MSS =\", round(cwnd * MSS / 1024, 1), \"KiB\")\n    if cwnd < ssthresh:\n        cwnd = min(cwnd * 2, ssthresh)\n    else:\n        cwnd += 1\n    t += rtt\nprint(\"64 -> 128 MSS needs\", 128 - 64, \"RTT =\", (128 - 64) * rtt, \"s\")",
+      "codeLang": "python",
+      "tips": [
+        "ssthresh 只是内核里的一个数，报文里没有它，抓包看不到，改它只能靠算法逻辑或内核参数。",
+        "IW10=14600 字节意味着短请求几乎全在慢启动里结束：一个 RTT 只送 10 个段。",
+        "丢包后若把 cwnd 直接归 1，要再爬 3 个 RTT 才回到 64 MSS，所以现代内核用快恢复。"
+      ],
+      "pitfalls": [
+        "把慢启动理解成慢：它每个 RTT 翻倍，3 个 RTT 就从 14.3 KiB 到 91.2 KiB；真正慢的是之后的拥塞避免，64 到 128 MSS 要 6.4 秒。",
+        "以为到了 ssthresh 就不再增长：只是从每 RTT 翻倍改成每 RTT 加 1 MSS，窗口仍在涨，形状从指数变线性。",
+        "在应用层靠加大并发提速：每条新连接都从 IW=10 重爬，总量没变，反而堆满中间队列触发丢包。"
+      ]
+    },
+    {
+      "title": "在 localhost 真发 256 KiB：瓶颈往往不是带宽",
+      "body": "localhost 上跑一次真实传输，不是模拟：代码用 socket 建真连接、真发 256 KiB，唯一变量是接收缓冲区。`SO_RCVBUF=4096` 时 getsockopt 回读也是 4096，实测 **336.2 ms**、6.2 Mbit/s；调到 65536 时 **0.27 ms**、7881.1 Mbit/s——同样的数据、同样的路径，耗时差 1245 倍。\n\n算一下就知道原因：256 KiB 除以 4 KiB 要 64 个窗口轮，除以 64 KiB 只要 4 个，每一轮都得等接收方回一个带新窗口值的 ACK。窗口越小轮数越多，吞吐被「窗口 / 往返」卡住，这就是首部那个 16 位字段的物理意义。\n\n所以调优顺序是先判断瓶颈在不在窗口：BDP = 带宽 × RTT，1 Gbit/s × 100 ms = 12.5 MB；BDP 12.5 MB 而 rwnd 只有 64 KB 时，换任何拥塞算法都填不满管道。",
+      "code": "import socket, threading, time\n\ndef serve(ready, rcvbuf):\n    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)\n    srv.bind((\"127.0.0.1\", 0))\n    srv.listen(1)\n    ready.append((srv.getsockname()[1], srv.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)))\n    conn, _ = srv.accept()\n    total = 0\n    while True:\n        buf = conn.recv(65536)\n        if not buf:\n            break\n        total += len(buf)\n    conn.close()\n    srv.close()\n    ready.append(total)\n\nfor rcvbuf in (4096, 65536):\n    ready = []\n    th = threading.Thread(target=serve, args=(ready, rcvbuf), daemon=True)\n    th.start()\n    while not ready:\n        time.sleep(0.002)\n    port, actual = ready[0]\n    c = socket.create_connection((\"127.0.0.1\", port))\n    payload = b\"x\" * (256 * 1024)\n    t0 = time.perf_counter()\n    c.sendall(payload)\n    c.shutdown(socket.SHUT_WR)\n    th.join(timeout=20)\n    dt = time.perf_counter() - t0\n    print(\"req rcvbuf\", rcvbuf, \"actual\", actual, \"sent\", len(payload), \"recv\", ready[1],\n          \"elapsed_ms\", round(dt * 1000, 2), \"goodput_Mbit_s\",\n          round(len(payload) * 8 / dt / 1e6, 1))\n    c.close()",
+      "codeLang": "python",
+      "tips": [
+        "先在两端量 getsockopt(SO_RCVBUF) 的生效值，申请值和回读值可能不同，只改申请值是常见自欺。",
+        "BDP = 带宽 × RTT；窗口小于 BDP 的连接永远跑不满链路，先算这个再谈算法。",
+        "环回上的毫秒级数字不能外推到跨洋链路，但「窗口 / 往返」的换算关系可以。"
+      ],
+      "pitfalls": [
+        "把 SO_RCVBUF 调小当省内存：实测 256 KiB 从 0.27 ms 变成 336.2 ms，省下 61 KB 换来 1245 倍耗时。",
+        "只调发送缓冲区不看接收方：窗口是接收方通告的，发送方再大也超不过对端的 rwnd。",
+        "把环回测出的 7881.1 Mbit/s 当真实带宽：那是本地内存拷贝速度，不含任何链路时延和丢包。"
+      ]
+    },
+    {
+      "title": "一个 RTT 的账本：握手、爬坡、DNS 与证书都在同一张单上",
+      "body": "把 1 MiB 响应用 IW=10、ssthresh=64 的模型算一遍（代码）：RTT 20 ms 要 13 个轮次 = 0.26 s，吞吐 32.26 Mbit/s；100 ms 是 1.3 s / 6.45 Mbit/s；200 ms 是 2.6 s / 3.23 Mbit/s。同样 1 MiB，只因 RTT 从 20 变到 200 ms，吞吐掉到十分之一，全程一个包都没丢。\n\n握手同样在账上：TCP 三次握手吃掉 1 个 RTT 才发得出第一个数据字节，TLS 1.3 再加 1 个，RTT 200 ms 时首字节要等 400 ms。DNS 缓存省的就是前面那一个 RTT，TTL 到期后第一次请求要重新递归查询，压测时这段常被误记成服务端变慢。证书校验失败更贵：握手已走到 Certificate 才发现链不对，前面 1~2 个 RTT 全白花，不少客户端还整条重试。\n\n这也是连接复用比算法调参更值钱的原因：keep-alive 省掉握手 RTT，外加一次从 IW=10 重爬。",
+      "code": "MSS = 1460\ndef rounds_for(total, iw=10, ssthresh=64):\n    cwnd, sent, rnds = iw, 0, 0\n    while sent < total:\n        sent += cwnd * MSS\n        cwnd = min(cwnd * 2, ssthresh) if cwnd < ssthresh else cwnd + 1\n        rnds += 1\n    return rnds, sent\nfor rtt in (0.020, 0.100, 0.200):\n    n, sent = rounds_for(1024 * 1024)\n    t = n * rtt\n    print(\"RTT\", rtt * 1000, \"ms: 1 MiB needs\", n, \"rounds =\", round(t, 2), \"s, goodput\",\n          round(8 * 1024 * 1024 / t / 1e6, 2), \"Mbit/s\")\n    print(\"   TCP handshake =\", rtt * 1000, \"ms, TLS1.3 +1 RTT, first byte at\",\n          round(2 * rtt * 1000, 1), \"ms\")",
+      "codeLang": "python",
+      "tips": [
+        "算首字节时间要把 DNS、TCP、TLS 三段 RTT 相加，别只看服务端处理耗时。",
+        "DNS 缓存的 TTL 是延迟预算的一部分：TTL 到期那一刻的请求会多花一个完整递归查询的 RTT。",
+        "证书问题发生在握手内部，前面的 RTT 已经付出去了，失败后重试会成倍放大延迟。"
+      ],
+      "pitfalls": [
+        "忽略 RTT 对吞吐的影响：同样 1 MiB，20 ms 是 32.26 Mbit/s，200 ms 只有 3.23 Mbit/s，掉到十分之一且零丢包。",
+        "用带宽估传输时间：1 MiB 在 1 Gbit/s 上算出来 8.4 ms，实际 200 ms RTT 下要 2.6 秒，差 310 倍。",
+        "忘记握手成本：RTT 200 ms 时 TCP 加 TLS1.3 两个 RTT 就是 400 ms，短连接每次都要重付。"
+      ]
+    },
+    {
+      "title": "两类真实故障：TIME_WAIT 把端口烧光，队头阻塞让连接空转",
+      "body": "TIME_WAIT 是主动关闭方的状态，占着一个临时端口在 2×MSL 内不能复用。代码实测：连开 60 条、全部由客户端关闭，netstat 的 TIME_WAIT 计数正好 +60（两次运行都 +60）。`netsh int ipv4 show dynamicport tcp` 报的临时端口是 49152 起共 16384 个，注册表没有 TcpTimedWaitDelay 覆盖，按默认 120 秒算：单机对单目标可持续新建连接约 16384 / 120 = 136.5 条/秒。300 QPS 的短连接调用要 36000 个端口同时挂着，于是 connect 直接报 10048。\n\n丢包那一侧是队头阻塞：一个段丢了，后面已到达的段因为 ACK 是累积确认，必须等空洞填上才能交付应用；SACK 只让发送方知道该重传哪一段，不改变按序交付。三次重复 ACK 说明后面还有段到达、链路没断，所以立刻重传并进快恢复（ssthresh 减半、cwnd 从减半值按拥塞避免涨），不必干等 RTO 的 200 ms 起指数退避。\n\n两类故障都不在拥塞算法里，却都表现为网络慢：一个让新连接建不起来，一个让建好的连接空转。",
+      "code": "import socket, subprocess, threading, time\n\nPORTS = 16384      # netsh int ipv4 show dynamicport tcp: start 49152, count 16384\nTW_SECONDS = 120   # Windows default TcpTimedWaitDelay (no registry override here)\n\ndef count_tw():\n    out = subprocess.run([\"netstat\", \"-an\"], capture_output=True, text=True, errors=\"replace\").stdout\n    return sum(1 for ln in out.splitlines() if \"TIME_WAIT\" in ln)\n\ndef serve(srv, stop):\n    while not stop.is_set():\n        try:\n            srv.settimeout(0.2)\n            conn, _ = srv.accept()\n        except OSError:\n            continue\n        conn.recv(1024)\n        conn.close()\n\nbefore = count_tw()\nsrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen(200)\nport = srv.getsockname()[1]\nstop = threading.Event()\nthreading.Thread(target=serve, args=(srv, stop), daemon=True).start()\nfor _ in range(60):\n    c = socket.create_connection((\"127.0.0.1\", port))\n    c.sendall(b\"hi\")\n    time.sleep(0.002)\n    c.close()                # active closer -> TIME_WAIT, one ephemeral port held\ntime.sleep(1.5)\nafter = count_tw()\nstop.set()\nsrv.close()\nprint(\"TIME_WAIT before\", before, \"after\", after, \"delta\", after - before)\nprint(\"ports in pool\", PORTS, \"held seconds\", TW_SECONDS,\n      \"-> max sustained new conns/s\", round(PORTS / TW_SECONDS, 1))\nprint(\"at 300 conns/s, ports parked\", 300 * TW_SECONDS, \">\", PORTS, \"-> bind fails\")",
+      "codeLang": "python",
+      "tips": [
+        "TIME_WAIT 堆在主动关闭方：客户端先关就堆在客户端，服务端先关就堆在服务端，先确认是谁主动关的。",
+        "端口耗尽的表现是 connect 报 EADDRINUSE(10048) 或 EADDRNOTAVAIL，不是超时——排错方向完全不同。",
+        "开了 SACK，接收端仍按序交付；SACK 只减少重传量，消不掉 TCP 层的队头阻塞。"
+      ],
+      "pitfalls": [
+        "把 TIME_WAIT 当连接泄漏去清：它是协议正常状态，真正的上限是 16384 个端口除以 120 秒的 136.5 条/秒。",
+        "以为 HTTP/2 多路复用解决了队头阻塞：TCP 按序字节流的队头阻塞还在，真正绕开的做法是把流搬进 UDP（QUIC）。",
+        "调小 TcpTimedWaitDelay 来解决问题：MSL 是报文在网络里的最长存活时间，调小会让旧连接的迟到报文污染新连接。"
+      ]
+    }
+  ]
+}

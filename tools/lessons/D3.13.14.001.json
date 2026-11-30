@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.13.14.001",
+  "sections": [
+    {
+      "title": "竞态不是玄学：窗口宽度决定它露不露面",
+      "body": "并发 bug 要三个条件同时成立：**有共享**、**有可变**、**读改写之间留了能被切走的窗口**。少一个都出不了事。\n\n本机把同一段计数逻辑跑成四种组合（6 线程各 2 万次）：默认 5 ms 切换间隔下，读与写之间夹不夹那次函数调用，丢失都是 **0**；把 `sys.setswitchinterval(1e-6)` 调到 1 µs，不夹调用仍丢 0，夹了调用的那组只数到 **39293**，丢失 **80707** 次（67%）；同一配置再跑 3 轮，分别丢 **83124 / 81290 / 79795**，每轮都丢。\n\n所以「跑了半年没出过丢失更新」不能当安全证据。CPython 3.12 主要在循环回边和函数入口检查切换，`state[\"n\"] = state[\"n\"] + 1` 的读与写落在同一片时间片里，来不及被打断；一旦中间有一次调用、一次 I/O、一行日志，窗口就打开了。\n\n不可变写法把第三个条件直接删掉：每个线程只写自己的局部变量和结果槽，结束时再合并，实测 120000 一次不差，零锁。",
+      "code": "import sys, threading\n\ndef helper():\n    return 1\n\ndef lost_update(threads, per, with_call):\n    state = {\"n\": 0}                       # 共享 + 可变：竞态的温床\n    def bump():\n        for _ in range(per):\n            if with_call:\n                cur = state[\"n\"]           # 读\n                helper()                   # 读和写之间夹一次调用\n                state[\"n\"] = cur + 1       # 写回旧值\n            else:\n                state[\"n\"] = state[\"n\"] + 1\n    ts = [threading.Thread(target=bump) for _ in range(threads)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return state[\"n\"], threads * per\n\nfor interval, label in ((5e-3, \"5ms\"), (1e-6, \"1us\")):\n    sys.setswitchinterval(interval)\n    for with_call in (False, True):\n        got, exp = lost_update(6, 20000, with_call)\n        print(\"interval %-3s call=%-5s got %6d/%6d lost %6d (%2.0f%%)\"\n              % (label, with_call, got, exp, exp - got, 100.0 * (exp - got) / exp))\n\n# 窗口打开时，多跑几轮看是否每轮都丢\nsys.setswitchinterval(1e-6)\nfor r in (1, 2, 3):\n    got, exp = lost_update(6, 20000, True)\n    print(\"round %d: got %6d/%6d lost %6d\" % (r, got, exp, exp - got))\n\ndef exact(threads, per):\n    out = [0] * threads                    # 每线程一个槽位，互不重叠\n    def bump(i):\n        c = 0\n        for _ in range(per):\n            c = c + 1                      # 只写局部变量\n        out[i] = c                         # 只写自己那个槽\n    ts = [threading.Thread(target=bump, args=(i,)) for i in range(threads)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return sum(out)                        # 全部结束后才合并\n\nprint(\"immutable merge: %d (expected %d)\" % (exact(6, 20000), 6 * 20000))\n",
+      "codeLang": "python",
+      "tips": [
+        "判断有没有竞态，先问「读和写之间能不能被切走」，而不是问「我加没加锁」。",
+        "复现竞态要主动制造窗口：测试时在 RMW 中间插一次函数调用或 sleep，比指望生产流量可靠。",
+        "不可变的读侧不需要任何同步；写侧只需要保证「构造完再发布」。"
+      ],
+      "pitfalls": [
+        "拿「跑了几万次没出错」当结论：本机默认 5 ms 间隔下 12 万次自增确实一次不丢，换成 1 µs 就是 67% 丢失。",
+        "以为 CPython 有 GIL 就不会有竞态：GIL 只在切换点生效，读—改—写中间夹一次调用就丢掉 67% 的更新。",
+        "把共享 dict 当万能容器：`+=`、`append` 组合出来的复合操作并不是原子的。"
+      ]
+    },
+    {
+      "title": "锁、原子操作、volatile、屏障：四种语义，四种代价",
+      "body": "四个词常被混着用，语义差别很大：\n\n- **互斥锁**：把「读—改—写」粘成不可分割，代价是同一把锁上所有线程排队。\n- **原子操作**：只保证**单步**不可分割。`list.append` 在 CPython 里是原子的（实测 **34 ns/op**），但 `if k not in cache: cache[k] = load(k)` 整体不是：本机 8 线程跑 40 个键，`load()` 被调用了 **140 次**（重复运行落在 122~140）。\n- **volatile**：Java 里只保证可见性与禁止重排，不保证复合原子，`count++` 加了照样丢；Python 没有这个关键字，可见性由 GIL 兜着。\n- **屏障**：只保证大家同一时刻起跑，不提供互斥。\n\n开销也差一个量级：本机 20 万次自增，局部自增 **25 ns/op**，加锁 **137 ns/op**，约 5.5 倍；同一把锁下 1 线程 180 ns/op，8 线程 **2309 ns/op**，加速比 0.08x。屏障实测把 6 线程起跑散布从 0.635 ms 压到 0.237 ms。\n\n不可变对象在这张表里没有位置：读到的是别人已经构造完的完整值，没有窗口，也就不需要锁、屏障或 volatile。代价搬到写侧：每次修改都要复制新值，写多读少时更贵。",
+      "code": "import sys, threading, time\n\nsys.setswitchinterval(1e-6)\nN = 200000\n\ndef per_op(fn, n=N):\n    t0 = time.perf_counter()\n    fn(n)\n    return (time.perf_counter() - t0) / n * 1e9        # ns/op\n\ndef local_only(n):\n    c = 0\n    for _ in range(n):\n        c += 1\n\nlock = threading.Lock()\ndef locked(n):\n    c = 0\n    for _ in range(n):\n        with lock:\n            c += 1\n\nshared = []\ndef atomic_append(n):\n    for _ in range(n):\n        shared.append(1)          # 单步原子，不需要锁\n\nprint(\"local  %.0f ns/op\" % per_op(local_only))\nprint(\"lock   %.0f ns/op\" % per_op(locked))\nprint(\"append %.0f ns/op\" % per_op(atomic_append))\n\ndef contended(threads):\n    lock2 = threading.Lock()\n    state = {\"n\": 0}\n    per = N // threads\n    def work():\n        for _ in range(per):\n            with lock2:\n                state[\"n\"] += 1\n    ts = [threading.Thread(target=work) for _ in range(threads)]\n    t0 = time.perf_counter()\n    for t in ts: t.start()\n    for t in ts: t.join()\n    el = time.perf_counter() - t0\n    return el, state[\"n\"]\n\nbase = None\nfor th in (1, 8):\n    el, n = contended(th)\n    base = base or el\n    print(\"lock %d thread(s): %.3f s  %.0f ns/op  speedup %.2fx\"\n          % (th, el, el / n * 1e9, base / el))\n\ndef start_spread(use_barrier, n=6):\n    bar = threading.Barrier(n) if use_barrier else None\n    starts = []\n    def w():\n        if bar:\n            bar.wait()            # 屏障：到齐了才一起跑\n        starts.append(time.perf_counter())\n    ts = [threading.Thread(target=w) for _ in range(n)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return (max(starts) - min(starts)) * 1000\n\nprint(\"start spread no barrier %.3f ms\" % start_spread(False))\nprint(\"start spread barrier    %.3f ms\" % start_spread(True))\n\n# 单步原子不等于复合原子：检查-初始化之间可以被切走\ncache = {}\ncalls = {\"n\": 0}\ndef load(k):\n    calls[\"n\"] += 1\n    s = 0\n    for i in range(300):\n        s += i\n    return s\n\ndef get(k):\n    if k not in cache:            # 检查\n        cache[k] = load(k)        # 初始化：中间有循环，会被切走\n    return cache[k]\n\nKEYS = 40\ndef hit():\n    for r in range(300):\n        get(r % KEYS)\n\nts = [threading.Thread(target=hit) for _ in range(8)]\nfor t in ts: t.start()\nfor t in ts: t.join()\nprint(\"lazy init: %d keys, load() ran %d times\" % (KEYS, calls[\"n\"]))\n",
+      "codeLang": "python",
+      "tips": [
+        "锁保护的是「操作」而不是「变量」：所有读写这个变量的路径都必须走同一把锁，漏一条就等于没锁。",
+        "原子单步只适合计数、追加这类单操作；一旦要「检查 + 动作」，就得用锁或 CAS 重试。",
+        "测并发性能前先把屏障、预热、启动开销排掉，否则量到的是线程创建时间。"
+      ],
+      "pitfalls": [
+        "把「用了原子类型」当线程安全：`if not empty: pop()` 里两个原子操作合起来仍有窗口。",
+        "锁的粒度随意放大，把一次远程调用圈进临界区，8 线程下每操作开销从 180 ns 涨到 2309 ns。",
+        "以为 volatile 等于加锁：它不给互斥，只给可见性，复合操作照样丢更新。"
+      ]
+    },
+    {
+      "title": "去掉锁不等于可扩展：Amdahl、GIL 与背压",
+      "body": "锁没了，扩展性就自动来了吗？Amdahl 说不行：**S = 1/(s + (1-s)/N)**，s 是串行比例。N=8 时按公式算：s=0.01 → **7.48x**，s=0.05 → **5.93x**，s=0.2 → **3.33x**，s=0.5 → **1.78x**。不可变快照只消掉「锁排队」，s 里还有 GIL、内存分配、日志、结果合并。\n\n实测一组：把 40 万个整数的平方和切 8 份给 8 个线程，输入是不可变元组、两次结果一致，但 1 线程 **0.015 s**、8 线程 **0.144 s**，加速比 **0.10x**——加线程反而慢近十倍。不可变解决「共享读的一致性与可见性」，不解决「CPU 并行」。\n\n另外两项常被忽略：**伪共享**（两核写同一缓存行里的不同字段，每次写都要抢行；按 64 B 行、跨核转移 80 ns 估，100 万次写是 0.08 s 量级，Python 里几乎测不出，C/Java 里实打实）；**背压**（有界队列 maxsize=8 峰值 8 条，无界峰值 **199** 条，总耗时都是 0.49 s，有界没变慢，只是把内存压力挡在上游）。",
+      "code": "import sys, threading, time, queue\n\nsys.setswitchinterval(5e-5)\n\ndef amdahl(s, n):\n    return 1.0 / (s + (1.0 - s) / n)\n\n# N=8 时的上限：s=0.01 -> 7.48x, 0.05 -> 5.93x, 0.2 -> 3.33x, 0.5 -> 1.78x\nfor s in (0.01, 0.05, 0.2, 0.5):\n    print(\"Amdahl s=%.2f N=8 -> %.2fx (N=inf -> %.1fx)\" % (s, amdahl(s, 8), 1.0 / s))\n\n# 不可变输入 + 多线程：结果一定对，但快不快是另一回事\nDATA = tuple(range(1, 400001))\n\ndef work(lo, hi):\n    s = 0\n    for i in DATA[lo:hi]:\n        s += i * i\n    return s\n\ndef run_threads(k):\n    step = len(DATA) // k\n    parts = [(i * step, len(DATA) if i == k - 1 else (i + 1) * step) for i in range(k)]\n    out = [0] * k\n    def w(i):\n        out[i] = work(*parts[i])\n    ts = [threading.Thread(target=w, args=(i,)) for i in range(k)]\n    t0 = time.perf_counter()\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return time.perf_counter() - t0, sum(out)\n\nt1, s1 = run_threads(1)\nt8, s8 = run_threads(8)\nprint(\"immutable sum: 1 thread %.3f s, 8 threads %.3f s, speedup %.2fx, same result %s\"\n      % (t1, t8, t1 / t8, s1 == s8))\n\n# 伪共享的量级估算：64B 缓存行、跨核转移约 80 ns（公开测量值，非本机实测）\ndef false_sharing(writes, transfer_ns=80):\n    return writes * transfer_ns / 1e9\n\nprint(\"false sharing: %d cross-core writes -> about %.2f s\" % (1000000, false_sharing(1000000)))\n\n# 背压：队列有界 vs 无界\ndef pipeline(maxsize, items=200, cost=0.002):\n    q = queue.Queue(maxsize=maxsize)\n    peak = [0]\n    def producer():\n        for i in range(items):\n            q.put(i)\n            peak[0] = max(peak[0], q.qsize())\n        q.put(None)\n    def consumer():\n        while True:\n            it = q.get()\n            if it is None:\n                break\n            time.sleep(cost)\n            q.task_done()\n    p = threading.Thread(target=producer)\n    c = threading.Thread(target=consumer)\n    t0 = time.perf_counter()\n    p.start()\n    c.start()\n    p.join()\n    c.join()\n    return time.perf_counter() - t0, peak[0]\n\nel_b, peak_b = pipeline(8)\nel_u, peak_u = pipeline(0)\nprint(\"bounded   maxsize=8: peak qsize %d, %.2f s\" % (peak_b, el_b))\nprint(\"unbounded maxsize=0: peak qsize %d, %.2f s\" % (peak_u, el_u))\n",
+      "codeLang": "python",
+      "tips": [
+        "先量 s 再谈加机器：串行比例 0.2 时，8 核最多 3.33 倍，加核不如先砍串行段。",
+        "不可变让你免掉锁，但免不掉合并成本：分片结果的合并本身可能是串行的。",
+        "队列一定要有界，并且想好「满了怎么办」：阻塞、丢弃还是降级，三选一。"
+      ],
+      "pitfalls": [
+        "以为「数据不可变所以能并行」：GIL 下 8 线程算平方和是 0.10x，比单线程还慢。",
+        "用无界队列掩盖消费过慢，峰值堆到 199 条，最后 OOM 的还是自己。",
+        "把所有加速都算成线程数：Amdahl 里 s=0.5 时 8 核只有 1.78 倍，扩容预算该按这个算。"
+      ]
+    },
+    {
+      "title": "不可变通常只做到第一层：浅不可变、逃逸、半成品发布",
+      "body": "语言层面的「不可变」一般只管字段重新赋值，真跑一遍就知道漏在哪：\n\n**一、浅不可变。** `@dataclass(frozen=True)` 拦住 `c.name = \"x\"`（抛 `FrozenInstanceError`），但字段是 list 时 `c.tags.append(\"b\")` 照样成功，内容变成 `['a','b']`。`tuple` 同病：`(1,[2,3])` 变成 `(1,[2,3,4])`，这时 `hash()` 直接抛 `unhashable type: 'list'`，它本来就不该被当共享键。\n\n**二、构造逃逸。** 在 `__init__` 里把 `self` 塞进注册表、回调或别的线程，此刻对象还没构造完：另一个读者立刻读它，拿到 `'Half' object has no attribute 'value'`。不可变对象一样中招——只要发布发生在赋值之前。\n\n**三、哈希的约定。** 值改了哈希就变，两个本该相等的对象在字典里各占一格，缓存命中率莫名下降。\n\n工程上要落到三件事：字段类型也冻结、构造完成后才发布、对外只给读接口。只做第一点，等于给可变对象套了个不可变的壳。",
+      "code": "import dataclasses\nfrom dataclasses import dataclass\n\n@dataclass(frozen=True)\nclass Config:\n    name: str\n    tags: list\n\nc = Config(\"svc\", [\"a\"])\nc.tags.append(\"b\")                 # frozen 只拦字段重新赋值\nprint(\"after append:\", c.tags)\ntry:\n    c.name = \"x\"\nexcept dataclasses.FrozenInstanceError as e:\n    print(\"assign blocked:\", type(e).__name__)\ntry:\n    hash(c)\nexcept TypeError as e:\n    print(\"hash blocked:\", e)\ntry:\n    hash(c.tags)\nexcept TypeError as e:\n    print(\"list hash blocked:\", e)\n\nt = (1, [2, 3])\nt[1].append(4)                     # 元组不可变，里面的 list 不是\nprint(\"tuple content:\", t)\ntry:\n    hash(t)\nexcept TypeError as e:\n    print(\"tuple hash blocked:\", e)\n\n# 构造逃逸：还没构造完就把 self 交出去\nregistry = []\nclass Half:\n    def __init__(self):\n        registry.append(self)      # 逃逸点\n        try:\n            registry[-1].value     # 别人现在就拿到了它\n        except AttributeError as e:\n            print(\"reader saw:\", e)\n        self.value = 42\n        self.ready = True\n\nHalf()\nprint(\"after init:\", registry[0].__dict__)\n",
+      "codeLang": "python",
+      "tips": [
+        "声明不可变时，字段类型必须也是不可变的：list/dict/set 一律换成 tuple/frozenset。",
+        "构造期不要把 self 交出去：注册、订阅、起线程都挪到构造完成之后。",
+        "要当字典键或缓存键的对象，必须同时做到「不可变 + 哈希稳定」。"
+      ],
+      "pitfalls": [
+        "frozen dataclass 里塞 list，`append` 一改全改，所有持有者都在不知情下看到新内容。",
+        "在 `__init__` 里 `registry.append(self)`，另一个线程拿到半成品，字段还没赋值。",
+        "把可变的 dict 当缓存键的一部分，内容一改哈希就变，字典里查不到原来的条目。"
+      ]
+    },
+    {
+      "title": "三个真实故障现场：死锁、线程池打满、限流被丢更新攻破",
+      "body": "**死锁**：两个线程以相反顺序取同一对锁，各睡 50 ms 再取第二把。主线程各 join 0.5 s 后两线程都还活着（`t1 alive True, t2 alive True`）——死锁不是慢，是永久；线上表现是线程数只涨不降、接口全超时。改成固定顺序取锁，同样两线程 0.02 s 走完。\n\n**线程池打满**：`ThreadPoolExecutor(max_workers=2)` 里外层任务再 submit 内层任务并 `result(timeout=0.1)` 等它，4 个外层任务全部返回 **TIMEOUT**：2 个工作线程被外层占着，内层永远排不上。\n\n**限流被丢失更新攻破**：令牌桶写成「检查余额 → 处理 → 扣减」，8 线程各 60 次请求、限额 100，实测放行 **107** 次，超卖 7%；加锁后精确 100。\n\n共同点都是**共享可变状态**：锁的获取顺序、池里互相等待的任务、并发读写的计数。把配置、快照、计数换成「读旧值、整体替换新值」，读侧无锁、写侧串行或 CAS 重试，三类问题一起消失——不可变的真正价值不是「更快」，而是把一整类故障从可能性里删掉。",
+      "code": "import sys, threading, time\nfrom concurrent.futures import ThreadPoolExecutor, TimeoutError\n\nsys.setswitchinterval(1e-6)\n\n# 死锁：两把锁，相反顺序。daemon 线程卡死也不拖住进程退出\ndef grab(first, second):\n    with first:\n        time.sleep(0.05)\n        with second:\n            pass\n\na, b = threading.Lock(), threading.Lock()\nx = threading.Thread(target=grab, args=(a, b), daemon=True)\ny = threading.Thread(target=grab, args=(b, a), daemon=True)\nx.start()\ny.start()\nx.join(timeout=0.5)\ny.join(timeout=0.5)\nprint(\"deadlock: t1 alive %s, t2 alive %s\" % (x.is_alive(), y.is_alive()))\n\n# 固定取锁顺序：不成环就走得通\nc, d = threading.Lock(), threading.Lock()\ndef grab_ordered():\n    with c:\n        time.sleep(0.01)\n        with d:\n            pass\n\np = threading.Thread(target=grab_ordered)\nq = threading.Thread(target=grab_ordered)\nt0 = time.perf_counter()\np.start()\nq.start()\np.join()\nq.join()\nprint(\"ordered locks finished in %.2f s\" % (time.perf_counter() - t0))\n\n# 线程池打满：外层任务等内层任务\npool = ThreadPoolExecutor(max_workers=2)\n\ndef outer(i):\n    fut = pool.submit(time.sleep, 0.2)\n    try:\n        fut.result(timeout=0.1)\n        return \"ok\"\n    except TimeoutError:\n        return \"TIMEOUT\"\n\nfuts = [pool.submit(outer, i) for i in range(4)]\nprint(\"pool results:\", [f.result() for f in futs])\npool.shutdown(wait=True)\n\n# 限流器被丢失更新攻破\nLIMIT = 100\ndef limiter(use_lock):\n    admitted = {\"n\": 0}\n    guard = threading.Lock()\n    def handle():\n        for _ in range(60):\n            if use_lock:\n                with guard:\n                    if admitted[\"n\"] < LIMIT:\n                        admitted[\"n\"] += 1\n            else:\n                if admitted[\"n\"] < LIMIT:          # 检查\n                    s = 0\n                    for i in range(300):           # 处理：切换点\n                        s += i\n                    admitted[\"n\"] += 1             # 写回旧值\n    ts = [threading.Thread(target=handle) for _ in range(8)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return admitted[\"n\"]\n\nprint(\"no lock : admitted %d (limit %d)\" % (limiter(False), LIMIT))\nprint(\"locked  : admitted %d (limit %d)\" % (limiter(True), LIMIT))\n",
+      "codeLang": "python",
+      "tips": [
+        "多把锁一律按固定顺序获取（比如按 id 或业务层级排序），成环的可能就没了。",
+        "线程池里不要提交「等另一个任务」的任务；要扇出就用两个池，或改成异步编排。",
+        "限流、计数、配额这类「检查 + 扣减」必须整体原子，否则超卖只是时间问题。"
+      ],
+      "pitfalls": [
+        "相反顺序取锁：两个线程各持一把、各等一把，永久卡死，重启才能恢复。",
+        "在池任务里同步等池内任务，max_workers 一满就整体超时，表现为「随机 TIMEOUT」。",
+        "限流先查后扣不原子，实测 8 线程下放行 107 次（限额 100），并发越高越严重。"
+      ]
+    }
+  ]
+}

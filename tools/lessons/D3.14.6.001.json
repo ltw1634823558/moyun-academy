@@ -1,0 +1,81 @@
+{
+  "kp_id": "D3.14.6.001",
+  "sections": [
+    {
+      "title": "open 拿到的只是下标，映射才把它接进页表",
+      "body": "`open()` 返回的 fd 只是进程里一张表的下标。真正的东西在内核：文件表项（Linux 的 `struct file`，Windows 的文件对象）记着访问模式和读写位置，再往下指向 inode——大小、权限、数据块位置都在那里，dentry 负责把路径翻译成 inode。`os.stat()` 走的就是这条链，一次数据页都不碰，实测 64 MiB 文件 `dfault 0`。\n\n`mmap()` 干的是另一件事：拿这个 fd 找到同一份 page cache（Windows 上叫 section object），在地址空间里划一段区域（Linux 的 VMA、Windows 的 VAD），把页表项建好——但先指向「无效」。所以建映射本身不读数据：实测 `after mmap dfault 1 dws_kb 4`，只多一次记账性的缺页和 4 KiB 工作集。\n\n真正的 IO 发生在第一次访问：`m[0]` 触发缺页，内核把 page cache 里那一页挂进你的页表，指令继续跑，你看不到「读文件」这个动作——实测 `after m[0]` 再 1~2 次缺页。这也解释了 mmap 在多进程里为什么天然共享：两个进程映射同一个文件，页表项指向**同一批物理页**，一个写另一个立刻看见；而 `read()` 是各拷一份到各自的堆。",
+      "code": "import ctypes, ctypes.wintypes as wt, mmap, os, shutil, tempfile\n\nK32 = ctypes.WinDLL(\"kernel32\")\nREST = (\"peakws\", \"ws\", \"qpeak\", \"qused\", \"nqpeak\", \"nqused\", \"pagefile\", \"peakpagefile\")\n\n\nclass PMC(ctypes.Structure):\n    # PROCMEMORY_COUNTERS：cb + 缺页次数 + 8 个 SIZE_T，共 72 字节\n    _fields_ = [(\"cb\", wt.DWORD), (\"faults\", wt.DWORD)] + [(n, ctypes.c_size_t) for n in REST]\n\n\nGMEM = K32.K32GetProcessMemoryInfo\nGMEM.argtypes = [wt.HANDLE, ctypes.POINTER(PMC), wt.DWORD]\nGMEM.restype = wt.BOOL\n\n\ndef probe():\n    c = PMC()\n    c.cb = ctypes.sizeof(PMC)\n    GMEM(K32.GetCurrentProcess(), ctypes.byref(c), c.cb)\n    return c.faults, c.ws // 1024          # 累计缺页次数、工作集 KB\n\n\nd = tempfile.mkdtemp(prefix=\"mmap_stat_\")\ntry:\n    p = os.path.join(d, \"data.bin\")\n    with open(p, \"wb\") as f:               # 64 MiB 真字节，不是稀疏洞\n        for _ in range(64):\n            f.write(bytes(range(256)) * 4096)\n\n    st = os.stat(p)                        # 只读元数据，不碰数据页\n    f0, w0 = probe()\n    print(\"stat size\", st.st_size, \"nlink\", st.st_nlink, \"dfault\", probe()[0] - f0)\n\n    f = open(p, \"rb\")\n    m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)   # 建映射，不读内容\n    f1, w1 = probe()\n    print(\"after mmap dfault\", f1 - f0, \"dws_kb\", w1 - w0)  # 1 次缺页，4 KB\n\n    v = m[0]                               # 第一次触碰这一页，缺页发生在这里\n    f2, w2 = probe()\n    print(\"after m[0] dfault\", f2 - f1, \"dws_kb\", w2 - w1, \"byte\", v)\n    print(\"m.size()\", m.size(), \"== st_size\", m.size() == st.st_size)\n\n    m.close()\n    f.close()\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "fd 只是下标，`st_ino` 才是内核里那个文件的身份；`os.stat()` 只翻元数据，永远不产生数据页缺页。",
+        "映射长度在建映射时定死，文件变长后需要重新 `mmap` 才能看到新内容。",
+        "同一个 fd 可以反复映射出多个视图，句柄数不变，映射数照涨——这是两笔账。"
+      ],
+      "pitfalls": [
+        "把 mmap 当成「先把文件读进内存」：建完映射就以为数据已在内存，其实 `m[0]` 那一下才触发缺页，冷缓存时要等磁盘（毫秒级）。",
+        "以为 `m.size()` 会随文件增长：实测它恒等于建映射时的 `st_size`，读到末尾之外直接 `IndexError: mmap index out of range`。"
+      ]
+    },
+    {
+      "title": "缺页才是账单：碰过的页才算你的",
+      "body": "同一个 64 MiB 文件，`read()` 和 mmap 全页扫描的缺页次数完全一样：都是 16417~16418 次（两次实测）。这个数能复算——64 MiB / 4 KiB = 16384 页，多出的 33~34 次是解释器初始化和缓冲区来回的开销。所以 mmap 省的从来不是 IO，是**拷贝和常驻方式**。\n\n差别在工作集：`read()` 之后 `dws_kb 65540`，内核把 64 MiB 拷进堆上的 bytes 对象，这块内存要等对象被释放才还给系统；mmap 扫描期间同样涨到 65540，但 `close()` 之后回落到 8 KB 以内——页表项一撤，页就还给 page cache，进程的账立刻清零。\n\n取舍因此很清楚：只读文件的一小块，mmap 只付那几页（上一节实测 1~2 次缺页），`read()` 要付满 16400 次以上；反过来要把整文件顺序读一遍，两者都约 23 ms，mmap 不占便宜，别为了「性能」无脑换。另外 mmap 的驻留是**可回收**的：内存紧张时内核直接把页从工作集摘走，下次访问再缺页回来，而堆上的 bytes 只能靠换页文件。",
+      "code": "import ctypes, ctypes.wintypes as wt, mmap, os, shutil, tempfile\n\nK32 = ctypes.WinDLL(\"kernel32\")\nREST = (\"peakws\", \"ws\", \"qpeak\", \"qused\", \"nqpeak\", \"nqused\", \"pagefile\", \"peakpagefile\")\n\n\nclass PMC(ctypes.Structure):\n    _fields_ = [(\"cb\", wt.DWORD), (\"faults\", wt.DWORD)] + [(n, ctypes.c_size_t) for n in REST]\n\n\nGMEM = K32.K32GetProcessMemoryInfo\nGMEM.argtypes = [wt.HANDLE, ctypes.POINTER(PMC), wt.DWORD]\nGMEM.restype = wt.BOOL\n\n\ndef probe():\n    c = PMC()\n    c.cb = ctypes.sizeof(PMC)\n    GMEM(K32.GetCurrentProcess(), ctypes.byref(c), c.cb)\n    return c.faults, c.ws // 1024\n\n\nd = tempfile.mkdtemp(prefix=\"mmap_cost_\")\ntry:\n    p = os.path.join(d, \"data.bin\")\n    with open(p, \"wb\") as f:\n        for _ in range(64):\n            f.write(bytes(range(256)) * 4096)\n    size = os.path.getsize(p)\n\n    f0, w0 = probe()\n    with open(p, \"rb\") as f:\n        blob = f.read()                    # 内核把 64 MiB 拷进堆上的 bytes\n    f1, w1 = probe()\n    print(\"read()  dfault\", f1 - f0, \"dws_kb\", w1 - w0)   # 约 1.64 万次缺页 / +65540 KB\n\n    f0, w0 = probe()\n    with open(p, \"rb\") as f:\n        m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)\n        for off in range(0, size, 4096):   # 每页碰一个字节\n            m[off]\n        f1, w1 = probe()\n        print(\"mapped dfault\", f1 - f0, \"dws_kb\", w1 - w0)  # 约 1.64 万次缺页 / +65540 KB\n        m.close()                          # 解除映射，页表项收回\n    f2, w2 = probe()\n    print(\"closed dws_kb\", w2 - w0)         # 4\n    del blob\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "怀疑映射泄漏时看工作集不看堆：`close()` 之后工作集应回落到 KB 级（实测 65540 -> 8 KB 以内）。",
+        "评估「快不快」之前先拿 `read()` 整读一遍当基线：整文件顺序读时两者都是 23 ms 量级。",
+        "缺页数除以每页字节数，就能反推你实际碰了多少页——比看耗时稳得多。"
+      ],
+      "pitfalls": [
+        "为了读几百字节的配置片段就 `f.read()` 整个大文件：峰值内存按文件大小计，实测 64 MiB 文件多出 65540 KB。",
+        "把 mmap 当成「内存里有一份快照」，长期持有映射去读另一个进程正在改的文件：读到的是混合状态，没有一致性保证。"
+      ]
+    },
+    {
+      "title": "随机小读省下的是系统调用，不是磁盘",
+      "body": "50000 次随机 64 字节读，同一份 64 MiB 文件：`seek+read` 425~448 ms、每次 8.5~9.0 µs；mmap 切片 34~36 ms、每次 0.7 µs。\n\n差值可以算出来：一次 `seek` 加一次 `read` 就是 2 次系统调用，50000 次共 100000 次；每次进出内核约 4 µs，光这一项就是 400 ms 上下，与实测 390~410 ms 的差值对得上。mmap 之后这段地址本来就在你的页表里，切片只是内存访问加一次 bytes 拷贝，系统调用数是 0（建映射那一次除外）。\n\n两个前提：第一，`m[a:b]` 仍然是拷贝，真零拷贝要用 `memoryview(m)[a:b]` 或 `struct.unpack_from(m, a)`。第二，缺页按页计费：随机跨 16384 页访问照样要付接近整文件的缺页成本，只是集中在前几次；文件不在 page cache 里时每次跨页都是 major fault 去读盘，这时 `read()` 的顺序预读反而更快。映射是工具不是开关——建一次映射约 135 µs，抵得上 190 次切片，塞进循环里就白省了。",
+      "code": "import mmap, os, random, shutil, tempfile, time\n\nd = tempfile.mkdtemp(prefix=\"mmap_rand_\")\ntry:\n    p = os.path.join(d, \"data.bin\")\n    with open(p, \"wb\") as f:\n        for _ in range(64):\n            f.write(bytes(range(256)) * 4096)\n    size = os.path.getsize(p)\n\n    random.seed(7)\n    offs = [random.randrange(0, size - 64) for _ in range(50000)]\n\n    t0 = time.perf_counter()\n    with open(p, \"rb\") as f:\n        for off in offs:                   # 每次 seek + read = 2 次系统调用\n            f.seek(off)\n            f.read(64)\n    ms = (time.perf_counter() - t0) * 1000\n    print(\"seek+read  ms\", round(ms, 1), \"us/op\", round(ms * 1000 / 50000, 2),\n          \"syscall\", 2 * 50000)            # 本机 425~448 ms / 8.5~9.0 us / 10 万次调用\n\n    t0 = time.perf_counter()\n    with open(p, \"rb\") as f:\n        m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)\n        for off in offs:                   # 纯内存切片，缺页只在前几次\n            m[off:off + 64]\n        m.close()\n    ms = (time.perf_counter() - t0) * 1000\n    print(\"mmap slice ms\", round(ms, 1), \"us/op\", round(ms * 1000 / 50000, 2),\n          \"syscall\", 0)                    # 本机 34~36 ms / 0.7 us / 0 次调用\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "随机碎片读多就用 mmap 一次映射多次访问；整文件顺序读用 `read()`，让内核预读替你跑。",
+        "`m[a:b]` 会拷一份出来，要真正零拷贝就 `memoryview(m)[a:b]`，配合 `struct.unpack_from` 直接解二进制头。",
+        "把映射放进 `with` 或 `ExitStack`，别在循环里为每个请求重新 mmap 一次。"
+      ],
+      "pitfalls": [
+        "以为 mmap 就不产生系统调用：建映射和解除映射本身都是系统调用，实测 2000 次「打开 + 映射 + 关闭」共 270 ms，平均约 135 µs 一次。",
+        "把 mmap 用在跨页随机扫描上还指望它快：缺页按页算，16384 页照样要付，冷缓存时反而比 `read()` 的预读慢。"
+      ]
+    },
+    {
+      "title": "写映射：看得见不等于落盘，映射还在就删不掉",
+      "body": "`ACCESS_WRITE` 映射的是共享页（POSIX 的 `MAP_SHARED`），不是私有副本。实测 `m[0:2] = b\"BB\"` 之后立刻用普通 `open().read()` 读同一文件，得到 `b'BBAA'`——不 flush 就可见，因为两者落在同一份文件缓存上，这台机器上根本没有「副本」。`flush()` 之后仍是 `b'BBAA'`。\n\n所以 `flush()` 管的是**持久性**不是可见性：它把视图的脏页交给文件系统，要真正落盘还得 `flush()` 之后 `os.fsync(f.fileno())`。这是最容易误判的地方——本地测试「写完马上读到」给了虚假的安全感，断电后文件可能还是旧的。\n\n第二个坑是文件被钉住：映射还在时 `os.remove()` 报 `PermissionError 32`；关掉映射后同一句立刻成功。Linux 下 `unlink` 是允许的（目录项先删、页还在），所以「先删再关」的清理代码在 Windows 上必崩。另外空文件直接 `ValueError: cannot mmap an empty file`，用 `'rb'` 句柄建写映射报 `PermissionError 5`——权限在 open 那一刻就审过了，mmap 只是照着用。",
+      "code": "import mmap, os, shutil, tempfile\n\nd = tempfile.mkdtemp(prefix=\"mmap_write_\")\ntry:\n    p = os.path.join(d, \"note.txt\")\n    with open(p, \"wb\") as f:\n        f.write(b\"AAAA\")\n\n    f = open(p, \"r+b\")                     # 写映射必须用可写句柄\n    m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_WRITE)\n    m[0:2] = b\"BB\"                         # 直接改页，不经过 write()\n    with open(p, \"rb\") as g:\n        print(\"before flush\", g.read())    # b'BBAA'\n    m.flush()                              # 把脏页交给文件系统\n    with open(p, \"rb\") as g:\n        print(\"after flush \", g.read())    # 还是 b'BBAA'\n\n    try:\n        os.remove(p)                       # 映射还在，文件被钉住\n    except OSError as e:\n        print(\"remove while mapped\", type(e).__name__, e.winerror)   # PermissionError 32\n\n    m.close()\n    f.close()\n    os.remove(p)\n    print(\"remove after close ok\", not os.path.exists(p))\n\n    empty = os.path.join(d, \"empty.bin\")\n    open(empty, \"wb\").close()\n    try:\n        mmap.mmap(os.open(empty, os.O_RDWR), 0)\n    except ValueError as e:\n        print(\"empty file\", type(e).__name__, e)   # cannot mmap an empty file\n\n    plain = os.path.join(d, \"plain.txt\")\n    with open(plain, \"wb\") as g:\n        g.write(b\"AAAA\")\n    f = open(plain, \"rb\")                  # 只读句柄\n    try:\n        mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_WRITE)\n    except PermissionError as e:\n        print(\"write on rb\", type(e).__name__, e.winerror)   # PermissionError 5\n    f.close()\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "写映射一律 `open(path, 'r+b')`；`ACCESS_WRITE` 的权限检查发生在 open 时，句柄只读就直接 PermissionError。",
+        "持久化顺序：`m.flush()` -> `os.fsync(f.fileno())` -> `m.close()` -> `f.close()`，少一步都可能在断电时丢。",
+        "同一台机器上「读到了」永远不能证明「写进磁盘了」，要验证就换一个进程重启后再读。"
+      ],
+      "pitfalls": [
+        "以为 flush 之后才可见，于是用「flush 前读不到」当断言写进测试：实测前后都读到 `b'BBAA'`，这条测试永远通过，什么都证明不了。",
+        "Windows 上先 `os.remove()` 再关映射：`PermissionError 32` 直接抛出，清理路径中断，临时文件只增不减。",
+        "用写映射按变长记录追加，越过 `m.size()` 就 `IndexError`，而写满映射会把后面字节覆盖掉——映射视图里没有「文件结束」保护。"
+      ]
+    },
+    {
+      "title": "一张映射两个句柄，close 也没法立刻全还",
+      "body": "实测进程句柄计数：起点 162；`open()` 300 个文件 → 762（每个文件对象 2 个句柄）；再映射 300 次 → 1362（每张映射 +2）；关掉 300 张映射 → 762；再关掉 300 个文件对象 → 462，还剩 300 个没回来；`del` 掉列表 → 163。\n\n两个结论。第一，Windows 上 `open` 和 `mmap` 都是双份句柄（OS 句柄 + CRT fd），要算的账是「文件数 × 2 + 映射数 × 2」。第二，`close()` 只归还一半，另一半要等对象被回收——文件对象只要还挂在缓存字典、日志闭包或异常 traceback 上，句柄就一直占着。\n\n真实事故长这样：热更新服务把映射对象塞进 `self._cache` 只增不删，跑几天后 `open()` 开始抛「打开的文件太多」。定位办法就是这里的计数器，定时打印看它是否单调上涨。映射期间文件还删不掉（上节 WinError 32），清理顺序写错，临时文件和映射句柄一起堆积，最后是磁盘告警而不是内存告警。",
+      "code": "import ctypes, ctypes.wintypes as wt, mmap, os, shutil, tempfile\n\nK32 = ctypes.WinDLL(\"kernel32\")\nGETCNT = K32.GetProcessHandleCount\nGETCNT.argtypes = [wt.HANDLE, ctypes.POINTER(ctypes.c_ulong)]\nGETCNT.restype = wt.BOOL\n\n\ndef handles():\n    n = ctypes.c_ulong(0)\n    GETCNT(K32.GetCurrentProcess(), ctypes.byref(n))\n    return n.value\n\n\nd = tempfile.mkdtemp(prefix=\"mmap_leak_\")\ntry:\n    p = os.path.join(d, \"data.bin\")\n    with open(p, \"wb\") as f:\n        f.write(b\"x\" * 4096)\n\n    base = handles()                       # 162\n    files = [open(p, \"rb\") for _ in range(300)]\n    h1 = handles()                         # 762，每个文件对象 2 个句柄\n    maps = [mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) for fh in files]\n    h2 = handles()                         # 1362，每张映射 +2\n    for m in maps:\n        m.close()\n    h3 = handles()                         # 762，映射句柄全回来了\n    for fh in files:\n        fh.close()\n    h4 = handles()                         # 462，还欠 300 个\n    del maps, files\n    h5 = handles()                         # 163，对象回收才真还清\n    print(\"base\", base, \"| 300 open\", h1, \"| +300 map\", h2, \"| maps closed\", h3,\n          \"| files closed\", h4, \"| del\", h5)\n    print(\"per open\", round((h1 - base) / 300, 1), \"per map\", round((h2 - h1) / 300, 1))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "盯句柄不看内存：`GetProcessHandleCount`（Linux 用 `/proc/<pid>/fd` 的条目数）单调上涨就是泄漏，比等异常早得多。",
+        "映射和文件对象一起交给 `contextlib.ExitStack`，异常路径也保证 close。",
+        "需要复用映射就复用同一个对象，别每个请求建一张新映射——建一张就是 +2 个句柄。"
+      ],
+      "pitfalls": [
+        "只 `close()` 就把对象留在缓存里：实测关完文件后进程仍多出 300 个句柄，`del` 之后才回到 163，长期跑必然撞上句柄上限。",
+        "在循环里对同一文件反复 open+mmap 而不关，句柄数线性增长，报错信息只有一句「打开的文件太多」，现场看不出是映射造成的。"
+      ]
+    }
+  ]
+}

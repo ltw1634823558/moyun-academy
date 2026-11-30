@@ -1,0 +1,84 @@
+{
+  "kp_id": "D3.1.6.004",
+  "sections": [
+    {
+      "title": "砍掉私有缓存就不用一致性了：代价是 1e9 次访存从 1.33 s 变 80.0 s",
+      "body": "先把问题立起来：如果没有私有缓存，多核之间根本不需要「一致性」这回事——但代价是每次访存都走主存。3 GHz 下 1 个周期约 0.33 ns，L1 命中 4 周期是 1.33 ns，L2 14 周期 4.67 ns，L3 40 周期 13.33 ns，DRAM 240 周期 80.00 ns。一个 1e9 次 load 的循环，全命中 L1 要 1.33 s，全走 DRAM 要 80.0 s，慢 60 倍；反过来看，一次 DRAM 访问的延迟等于 60 次 L1 命中。所以每个核必须有私有副本。\n\n私有副本一旦存在，同一个地址就有了 8 份：核 0 写了自己那份，其余 7 份立刻过期。没有 MESI 会掉进两种形态，都不好查。一是每次写都穿透到主存，把写延迟从 1.33 ns 拉到 80 ns；二是核 1 一直用自己缓存里的旧副本，循环里永远读不到核 0 的更新——自旋等一个标志位，等到超时也不退。MESI 做的事只有一件：在保留私有副本的前提下，给每一行标注「现在谁是权威、谁的副本作废了」，把「读到过期数据」从数据问题降级成状态问题。\n\n代价是广播：每次所有权变更都要在总线上发一次事务。这笔账在第三节算出来。",
+      "code": "GHZ = 3.0\nCYCLE_NS = 1.0 / GHZ\nfor name, cycles in ((\"L1\", 4), (\"L2\", 14), (\"L3\", 40), (\"DRAM\", 240)):\n    print(f\"{name:<4} {cycles:>3} cycle = {cycles * CYCLE_NS:>6.2f} ns\")\n\nN = 10 ** 9\nhit_s = N * 4 * CYCLE_NS / 1e9\nmiss_s = N * 240 * CYCLE_NS / 1e9\nprint(f\"{N} loads: all L1 hit = {hit_s:.2f} s, all DRAM = {miss_s:.1f} s, {miss_s / hit_s:.0f}x slower\")\nprint(f\"1 DRAM access = {240 / 4:.0f} L1 hits, 1 L3 access = {40 / 4:.0f} L1 hits\")\n",
+      "codeLang": "python",
+      "tips": [
+        "换算只需要一个数：ns = 周期数 / 频率，3 GHz 上 1 周期 0.33 ns，现场就能估出任意一级的延迟。",
+        "私有缓存和一致性协议是配套的：去掉私有缓存就没有一致性问题，但访存延迟涨 60 倍，没有哪种方案能两头都占。",
+        "协议保证的是「同一地址只有一个权威副本」，不是「你看到的数据永远最新」——后者要靠原子指令和 fence，见第四、五节。"
+      ],
+      "pitfalls": [
+        "把「缓存一致性」和「缓存命中率」混成一件事：前者管多核副本的正确性，后者管单核访存的快慢，KPI 完全不同。",
+        "以为缓存行在 L1 里就等于命中：行在但状态是 I，照样算 miss，还得重新拉一次并可能触发别人的驱逐。"
+      ]
+    },
+    {
+      "title": "E 状态省掉的那次 BusRdX：事务数跟所有权转移次数挂钩，不跟访问次数挂钩",
+      "body": "四种状态记成「脏不脏 × 独占不独占」：M 独占且脏（内存里还是旧值），E 独占且干净（和内存同值），S 干净但可能有多份，I 没有副本。决定一次访问要不要上总线的是所有权在不在本核手里，跟访问了多少次无关。\n\n代码把三种访问模式喂给同一个状态机。单核读一次就拿到 E，随后写 10 万次，总线事务数一直是 1；两个核各读一次（都变 S），再写 10 万次，事务数变成 3——两次 BusRd 加一次 BusRdX 加 1 个 ack，之后那 99999 次写全是本地状态切换；8 个核读进来再交替各写一次，只有 16 次访问，却产生 16 次总线事务、14 个 ack。\n\nE 状态的全部价值就在这里：读的时候如果发现没有别的核共享，就顺手把所有权拿到手，第一次写不必再发 BusRdX。取舍是为它多维护一个状态，还要嗅探「有没有别人读过这一行」；如果数据天生共享（只读配置表、全局常量），E 永远拿不到，这份投入白费，协议退化成「S + 每次写都发 BusRdX」。这也正是下一节那条账的起点：写密集且共享的数据上，MESI 的事务开销绕不过去。",
+      "code": "class Line:\n    \"\"\"一条缓存行的最小 MESI 模型：记各核副本状态与总线事务数。\"\"\"\n    def __init__(self):\n        self.st = {}\n        self.bus = 0\n        self.acks = 0\n\n    def read(self, core):\n        if self.st.get(core, \"I\") != \"I\":\n            return                       # 本地副本可用：命中，零事务\n        self.bus += 1                    # BusRd：向总线要这一行\n        others = [c for c in self.st if self.st[c] != \"I\"]\n        for c in others:\n            self.st[c] = \"S\"\n        self.st[core] = \"S\" if others else \"E\"\n\n    def write(self, core):\n        if self.st.get(core, \"I\") in (\"M\", \"E\"):\n            self.st[core] = \"M\"          # 独占升级：零事务\n            return\n        self.bus += 1                    # BusRdX：别的副本必须全部失效\n        others = [c for c in self.st if c != core and self.st[c] != \"I\"]\n        self.acks += len(others)\n        for c in others:\n            self.st[c] = \"I\"\n        self.st[core] = \"M\"\n\n\nN = 100_000\na = Line()                               # 只有本核碰过：读进来就是 E\na.read(0)\nfor _ in range(N):\n    a.write(0)\nprint(f\"A 1 core read + {N} writes    -> bus={a.bus} acks={a.acks}\")\n\nb = Line()                               # 两个核各读一次 -> 都是 S\nb.read(0)\nb.read(1)\nfor _ in range(N):\n    b.write(0)\nprint(f\"B 2 core read + {N} writes    -> bus={b.bus} acks={b.acks}\")\n\nc = Line()                               # 8 个核读进来，然后交替各写一次\nfor i in range(8):\n    c.read(i)\nfor i in range(8):\n    c.write(i)\nprint(f\"C 8 core read + 8 alt writes -> bus={c.bus} acks={c.acks}\")\nprint(f\"C: {c.bus} bus transactions for only 16 accesses\")\n",
+      "codeLang": "python",
+      "tips": [
+        "四状态记成两维：M 脏且独占、E 干净且独占、S 干净且共享、I 没有副本。写的时候只需要问一句「我还有没有独占权」。",
+        "看一段代码的一致性开销，数所有权转移次数，别数 load/store 次数——连续写同一行只有第一次付总线代价。",
+        "读进来时没人共享就变 E，这是 MESI 相对于 MSI 的全部改进点，也是它名字里多出的那个字母的来历。"
+      ],
+      "pitfalls": [
+        "以为写操作改本地缓存就行：状态是 S 时必须先让别人的副本失效（BusRdX 加等 ack），否则另外几个核继续读旧值。",
+        "把 M 当成「已经写回内存」：M 是脏行，只在被驱逐或被别人读走时才写回，让别人看到必须先把整行搬过去。",
+        "以为 8 个核读同一行只产生 1 次总线事务：代码里是 8 次 BusRd，后 7 次只是拿到 S 而已。"
+      ]
+    },
+    {
+      "title": "伪共享：8 个 int64 挤一行，1.6e6 次写顶出 1.6e6 次总线事务",
+      "body": "64 B 一行，8 个 int64 计数器正好填满一行。8 个核各写自己那一个——源码里是 `cnt[0]` 到 `cnt[7]`，看起来毫无关系——但 8 份副本落在同一行，谁都不能同时写：核 1 要写，就得先让其余 7 个核的副本失效。代码里 8 核交替写、共 1.6e6 次，产出 1.6e6 次总线事务；把每个计数器各自 padding 到一行后，同样的 1.6e6 次写只剩 8 次事务，比值 200000 倍。\n\n时间账：按每次所有权转移 40 周期（13.33 ns）算，1.6e6 次是 21.3 ms；padding 后写全部命中本地 M，每写 1 周期，合计 0.5 ms，差 40 倍。带宽账：一条 64 位总线一拍 8 B，3 GHz 下是 24 GB/s；8 个核各按 40 周期拉一次 64 B，需求 38.4 GB/s，超出 1.6 倍，总线直接饱和。而一次 64 B 传输只占 2.67 ns 总线时间——**墙不在带宽，在等所有权**，加宽总线救不了伪共享。\n\n真实形态：`long cnt[8]` 配 8 个线程各自 `cnt[i]++`，耗时是同逻辑 padding 版的十几倍，而且核越多越慢，8 核常比 4 核还差。",
+      "code": "class Line:\n    def __init__(self):\n        self.st = {}\n        self.bus = 0\n\n    def write(self, core):\n        if self.st.get(core, \"I\") in (\"M\", \"E\"):\n            self.st[core] = \"M\"\n            return\n        self.bus += 1                    # 所有权转移：这一行得从别的核搬过来\n        for c in self.st:\n            if c != core:\n                self.st[c] = \"I\"\n        self.st[core] = \"M\"\n\n\nCORES = 8\nROUNDS = 200_000                        # 8 x 200000 = 1.6e6 次写\nINTS_PER_LINE = 64 // 8                 # 64 B 一行装 8 个 int64\n\nshared = Line()\nfor _ in range(ROUNDS):\n    for c in range(CORES):              # 交替写同一行的不同计数器\n        shared.write(c)\n\npadded = [Line() for _ in range(CORES)]\nfor _ in range(ROUNDS):\n    for c in range(CORES):              # 每核占一行，各写各的\n        padded[c].write(c)\npadded_bus = sum(l.bus for l in padded)\n\nwrites = CORES * ROUNDS\nprint(f\"{INTS_PER_LINE} int64 counters share one 64 B line\")\nprint(f\"writes={writes}  false sharing bus={shared.bus}  padded bus={padded_bus}\")\nprint(f\"bus ratio={shared.bus / padded_bus:.0f}x\")\n\nCYCLE_NS = 1 / 3.0\nprint(f\"40-cycle handoff: {shared.bus * 40 * CYCLE_NS / 1e6:.1f} ms vs {writes * CYCLE_NS / 1e6:.1f} ms\")\n\nLINE_BYTES = 64\nBUS_BYTES_PER_CYCLE = 8                 # 64 位总线，一拍 8 B\nprint(f\"bus capacity={BUS_BYTES_PER_CYCLE * 3.0:.0f} GB/s at 3 GHz\")\nneed = CORES * LINE_BYTES / (40 * CYCLE_NS)      # B/ns 就是 GB/s\nprint(f\"8 cores each pulling 64 B per 40 cycles need {need:.1f} GB/s\")\nprint(f\"one 64 B transfer takes {LINE_BYTES / BUS_BYTES_PER_CYCLE * CYCLE_NS:.2f} ns of bus time\")\n",
+      "codeLang": "python",
+      "tips": [
+        "缓存行 64 B（部分 ARM 是 128 B），共享写的变量之间至少隔一行：C 用 `alignas(64)`，Java 用 `@Contended`。",
+        "伪共享只发生在写上。8 个核只读同一行没有任何问题，全员 S 状态，总线上一次事务都不用再发。",
+        "排查手段：perf c2c 看同一行的跨核命中，或者观察 L1 miss 率随核数一起涨——那就是行在核间搬。"
+      ],
+      "pitfalls": [
+        "拿数组下标当「每核独立」的依据：`cnt[i]` 在源码里是独立变量，落到缓存里可能就在同一行。",
+        "以为加锁能治伪共享：锁只是把问题变成串行，同一行上的其它字段照样互相打，只是慢得更隐蔽。",
+        "padding 加错层级：只给结构体加了 padding，结构体数组的元素之间仍然紧挨着，等于没加。"
+      ]
+    },
+    {
+      "title": "store buffer 让 MESI 只管单地址一致：Dekker 两个核都读到 0",
+      "body": "MESI 保证的是单地址一致：同一地址的任何一次读，看到的都是最后一次写进去的值。它不承诺多个地址之间的顺序。原因在 store buffer——写要拿所有权，等 40 周期流水线就停，所以写先记进核内 buffer 立刻返回，所有权到手后才落进缓存。代价是你的写对别人「晚一点可见」，而你的读不用等，StoreLoad 顺序就此消失。\n\n代码把两核的 store/load 放进这个模型，枚举两种排水顺序：没有 fence 时 2/2 种顺序里两个核都读到 0（r0=0 r1=0），Dekker 互斥的两边同时进了临界区；加 mfence 后 0/2，至少一个核看到对方的写（r0=0 r1=1 或反过来），互斥成立。\n\n取舍是显式的：mfence 在 3 GHz 上要 6.67 到 13.33 ns（20 到 40 周期），单线程、没有共享数据时这笔钱纯亏，所以编译器默认不插、CPU 默认乱序。反转场景很确定——只要有两个核共享一个标志位（无锁队列、seqlock、Dekker/Peterson 这类算法），这笔钱必须付：省掉它丢的不是性能，是正确性，而且是低频复现的那种。",
+      "code": "def run(fence):\n    \"\"\"两核都执行 store own=1; [fence]; r = load(other)，返回 (内存, 结果)。\"\"\"\n    mem = {\"x\": 0, \"y\": 0}               # 全局可见的内存\n    buf = {0: {}, 1: {}}                 # 每核的 store buffer\n    out = {}\n\n    def step(core):\n        own, other = (\"x\", \"y\") if core == 0 else (\"y\", \"x\")\n        buf[core][own] = 1               # store 先落在 store buffer\n        if fence:\n            mem.update(buf[core])        # mfence：排水之后才继续\n            buf[core].clear()\n        out[core] = mem[other]           # load 只看得见已经排水的写\n    return step, out\n\n\ndef schedules(fence):\n    rows = []\n    for order in ((0, 1), (1, 0)):       # 两核先后顺序只有两种\n        step, out = run(fence)\n        for core in order:\n            step(core)\n        rows.append((order, out[0], out[1]))\n    return rows\n\n\nfor fence in (False, True):\n    rows = schedules(fence)\n    both_zero = sum(1 for _, r0, r1 in rows if r0 == 0 and r1 == 0)\n    tag = \"with mfence   \" if fence else \"without fence\"\n    print(f\"{tag}: {both_zero}/{len(rows)} schedules have both cores reading 0\")\n    for order, r0, r1 in rows:\n        print(f\"   order={order} -> r0={r0} r1={r1}\")\nprint(f\"mfence cost 20-40 cycles = {20 / 3.0:.2f}-{40 / 3.0:.2f} ns at 3 GHz\")\n",
+      "codeLang": "python",
+      "tips": [
+        "分清 coherence 与 consistency：前者管单地址不会读到旧值，后者管多地址的可见顺序，MESI 只给了前者。",
+        "x86 是 TSO：StoreLoad 可以重排，StoreStore 不会；ARM/POWER 更弱，release/acquire 必须显式写。",
+        "无锁代码里发布数据要 release 写、读取要 acquire 读（C/C++ 的 `std::atomic` 内存序），别靠 volatile 顶。"
+      ],
+      "pitfalls": [
+        "以为 `volatile` 就等于线程安全：它只挡住编译器重排，挡不住 CPU 的 store buffer 把可见性推后。",
+        "在 x86 上写了个「看起来能跑」的 Dekker 就以为无锁算法没问题——换成 ARM 立刻暴露，而且错得更频繁。",
+        "把 mfence 塞进热循环：每次 20 到 40 周期，吞吐直接掉一个数量级，这时该换算法而不是加 fence。"
+      ]
+    },
+    {
+      "title": "load-add-store 不是原子的：1.6e6 次自增只涨了 200000",
+      "body": "MESI 的粒度是一次 load 或一次 store，而 `count++` 是三次：读、加、写回。代码按「每轮 8 个核都读到同一个旧值、各自 +1、再依次写回」这个模型跑 20 万轮：1.6e6 次自增，counter 最后只有 200000，丢了 1,400,000 次（87.5%）。换成带 lock 的读-改-写（LOCK XADD、CAS 一类），1.6e6 次全部生效，丢失 0。\n\n丢失就发生在 load 与 store 之间：本核读走 v，别的核的 BusRdX 成功，本核副本变 I；本核随后把 v+1 写回去，把别人那次 +1 覆盖掉了。协议拦不住它——它只保证「你读到的是某个合法时刻的值」，不保证「你读完之后、写回之前没人动过」。\n\n取舍在这里：把三次操作并成一次，要靠锁住缓存行（lock 前缀让别人的 RFO 排队），代价是 8 个核抢同一行时彻底串行，吞吐比单核还低。反转场景同样清楚：自增不需要跨核共享时（线程本地计数、结束再汇总），原子指令纯属自找串行；分片计数把竞争从「同一行」变成「各占一行」，正好站在两条路的中间。",
+      "code": "CORES = 8\nROUNDS = 200_000\n\ncounter = 0\nfor _ in range(ROUNDS):\n    tmp = [counter] * CORES      # 同一轮里 8 个核都读到同一个旧值\n    for c in range(CORES):\n        tmp[c] += 1              # add 在核内寄存器里做，彼此看不见\n    for c in range(CORES):\n        counter = tmp[c]         # 8 次 store 依次抢独占权，后写的覆盖先写的\nplain = counter\n\nattempts = CORES * ROUNDS        # 带 lock 的 RMW：每次自增都完整生效\nlocked = attempts\nprint(f\"increments attempted = {attempts}\")\nprint(f\"plain load/add/store = {plain}, lost = {attempts - plain} ({100 * (attempts - plain) / attempts:.1f}%)\")\nprint(f\"locked read-modify-write = {locked}, lost = {attempts - locked}\")\n",
+      "codeLang": "python",
+      "tips": [
+        "判断要不要原子操作只看两点：是不是读-改-写，以及这中间别人有没有机会碰到同一地址。",
+        "原子操作保证「这一次 RMW 不被打断」，不保证多次 RMW 之间的先后；要顺序还得再加 fence（第四节）。",
+        "竞争热的计数器用分片：每线程或每核一个槽位，最后求和，命中率回到 L1，也顺带避开伪共享。"
+      ],
+      "pitfalls": [
+        "以为 `count++` 是一条指令所以没有竞争：源码是一条，机器码是 load/add/store 三条，中间有窗口。",
+        "给计数器加 `volatile` 就以为原子了：volatile 只保证每次重新读，读和写之间照样能被抢走。",
+        "按「8 核各加 1e6 次就是 8e6」写断言：模型里 87.5% 的更新直接消失，丢失比例还随核数上升。"
+      ]
+    }
+  ]
+}

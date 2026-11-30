@@ -1,0 +1,86 @@
+{
+  "kp_id": "D3.15.5.001",
+  "sections": [
+    {
+      "title": "配对的第一列不算数：进入数相同，释放权与重入性才分得开",
+      "body": "这一组概念爱出错，是因为 `Lock`、`Semaphore(1)`、`RLock` 在「同时能进来几个线程」上给出的答案完全一样。8 个线程各持锁 4 ms 实测峰值并发：无保护 8、`Lock` 1、`Semaphore(3)` 3、`Semaphore(1)` 1、`RLock` 1——只看这一列，五种配法里有三种无法区分。\n\n分得开它们的是另外两列：**同一线程能不能重复进入**、**释放权归谁**。`Lock` 没有持有者概念，让另一个线程替它 `release()` 实测输出 accepted by non-owner；`RLock` 记 owner，非持有者释放直接 `RuntimeError: cannot release un-acquired lock`；信号量不跟踪持有者，只维护一个计数，于是 `Semaphore(1)` 被多放一次后连做 5 次非阻塞 `acquire`，有 2 次成功进去，互斥当场破掉。\n\n所以判据是数三样东西：进入数上限（常数 1 还是可配置 N）、重入性、释放权。换一对为什么不成立，就落在第三列上：把「互斥锁」换成「计数 1 的信号量」，前两列都对得上，第三列对不上——信号量的许可可以由任何线程补上，而互斥的语义里没有这个动作。",
+      "code": "import threading, time\n\n\nclass NoGuard:                      # 对照组：没有任何保护\n    def __enter__(self):\n        return self\n\n    def __exit__(self, *exc):\n        return False\n\n\ndef peak(guard, n=8, hold=0.004):   # 8 个线程，每个持锁 4 ms，量峰值并发\n    cur = [0]\n    top = [0]\n    m = threading.Lock()\n\n    def body():\n        with guard:\n            with m:\n                cur[0] += 1\n                top[0] = max(top[0], cur[0])\n            time.sleep(hold)\n            with m:\n                cur[0] -= 1\n\n    ts = [threading.Thread(target=body) for _ in range(n)]\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return top[0]\n\n\nprint(\"8 threads, each holds the guard 4 ms: peak concurrent entries\")\nfor name, g in ((\"no guard\", NoGuard()), (\"Lock\", threading.Lock()),\n                (\"Semaphore(3)\", threading.Semaphore(3)),\n                (\"Semaphore(1)\", threading.Semaphore(1)),\n                (\"RLock\", threading.RLock())):\n    print(f\"  {name:<13} peak={peak(g)}\")\n\n\ndef probe_release(make, label):     # 释放权归谁：让另一个线程来 release\n    lk = make()\n    lk.acquire()\n    out = []\n\n    def other():\n        try:\n            lk.release()\n            out.append(\"accepted by non-owner (no owner concept)\")\n        except RuntimeError as e:\n            out.append(f\"RuntimeError: {e}\")\n\n    t = threading.Thread(target=other)\n    t.start()\n    t.join()\n    try:\n        lk.release()\n    except RuntimeError:\n        pass\n    print(f\"  {label:<13} release from another thread -> {out[0]}\")\n\n\nprint(\"who may release:\")\nprobe_release(threading.Lock, \"Lock\")\nprobe_release(threading.RLock, \"RLock\")\n\nsem = threading.Semaphore(1)        # 多放一次许可，上限会被抬到 2\nsem.release()\nok = sum(1 for _ in range(5) if sem.acquire(blocking=False))\nprint(f\"  Semaphore(1) + 1 stray release -> non-blocking acquires that got in = {ok}\")\n",
+      "codeLang": "python",
+      "tips": [
+        "先问「这个机制约束的是进入数、原子性还是等待方式」，再问名字像谁；名字相似度是干扰项。",
+        "`Lock` 被非持有者释放后会直接变成未上锁，再放一次就 `RuntimeError`；信号量被多放一次是把上限从 1 抬到 2，两种溢出形态不同。",
+        "重入性要用 `RLock`：`Lock` 在同一线程里第二次 `acquire()` 会把自己锁死，这是「把互斥锁填错」之后最常见的现场。"
+      ],
+      "pitfalls": [
+        "把 `Semaphore(1)` 当互斥锁用：只要有一处多 `release()`（异常路径、`finally` 写重复），上限就从 1 变成 2，实测两次 `acquire` 同时进去，临界区静默失效。",
+        "以为 `Lock` 有持有者：它没有，任何线程都能 `release()`，所以「锁一定由持有者释放」这条不变式在 Python 的 `Lock` 上不成立。",
+        "用「峰值并发 = 1」验证互斥：8 线程实测在 `Lock`/`Semaphore(1)`/`RLock` 上全是 1，这个指标验证不出任何区别。"
+      ]
+    },
+    {
+      "title": "条件变量不记事、信号量记账：通知在没人等的时候去了哪里",
+      "body": "两者的差别可以压成一个问题：**通知发出时没有等待者，它去哪了**。条件变量把通知直接丢掉，所以「先置谓词再 `notify_all()`、消费者随后才 `wait()`」这三次试验里，3 次都超时返回——谓词早就为真，等待者却永远等不到。\n\n信号量相反，它记账：先 `release()` 两次再让消费者来，实测连做非阻塞 `acquire` 拿到 2 个许可，一个都没丢。这也解释了为什么条件变量只能表达「谓词为真」而不能表达「发生了几次」——把两件事塞进一个布尔（实测 items=2），可用的唤醒只有 1 次；同样两件事换成两个许可，可用唤醒就是 2 次。\n\n于是配对判据变成「等待的对象是什么」：等一个**状态**用条件变量（必须持锁检查谓词、醒来要 `while` 重查），等一个**计数**用信号量。把「条件变量」那格填成信号量，读代码的人会以为可以丢事件；把「信号量」那格填成条件变量，`while` 就永远绕不出来——因为谓词为真之后没人再置它。",
+      "code": "import threading\n\nprint(\"A) notification fired before anybody is waiting\")\nlost = 0\nfor _ in range(3):\n    cv = threading.Condition()\n    flag = {\"ready\": False}\n    with cv:\n        seen = flag[\"ready\"]                      # 1 读谓词：False\n    with cv:\n        flag[\"ready\"] = True                      # 2 置位 + 通知（0 个等待者）\n        cv.notify_all()\n    with cv:\n        woke = seen if seen else cv.wait(timeout=0.05)   # 3 这才进入等待\n    if not woke:\n        lost += 1\nprint(f\"   Condition: predicate already true, yet wait timed out {lost}/3 trials\")\n\nprint(\"B) two permits released before the consumer arrives\")\nsem = threading.Semaphore(0)\nsem.release()\nsem.release()\ngot = 0\nwhile sem.acquire(blocking=False):\n    got += 1\nprint(f\"   Semaphore: immediate acquires = {got} (permits are counted, none lost)\")\n\nprint(\"C) one boolean cannot carry two events\")\ncv2 = threading.Condition()\nitems = []\nwith cv2:\n    items.extend([11, 22])\n    cv2.notify_all()\n    cv2.notify_all()\nwakeups = 0\nwith cv2:\n    while not items:\n        cv2.wait(timeout=0.05)\n    wakeups += 1\nprint(f\"   Condition: items={len(items)} wakeups available={wakeups} (notifications not queued)\")\nprint(f\"   Semaphore: items={got} wakeups available={got} (one permit per event)\")\n",
+      "codeLang": "python",
+      "tips": [
+        "`wait()` 要放在 `while not predicate:` 里，不是 `if`：被唤醒不等于谓词为真（超时、虚假唤醒、别人先抢走）。",
+        "条件变量必须在持锁状态下改完谓词再 `notify`，否则消费者可能在「检查完谓词」与「进入 wait」之间错过通知。",
+        "需要「发生了几次」就必须用计数型原语；条件变量天生会把多次事件合并成一次唤醒。"
+      ],
+      "pitfalls": [
+        "把 `if` 当谓词检查：实测通知早于等待 3/3 次丢失，进程表现为「没有报错，就是不动」。",
+        "以为 `notify_all()` 能把两次事件分别投递：实测两个事件只换来 1 次唤醒，剩下的那件被永久合并。",
+        "在没持有锁的时候 `notify_all()`：Python 直接抛 `RuntimeError: cannot notify on un-acquired lock`，这类错在异常路径里最常见。"
+      ]
+    },
+    {
+      "title": "死锁与活锁：都停在 progress=0，CPU 一列把它们分开（0.0 ms 对 187~203 ms）",
+      "body": "这两种故障在日志里长得一模一样：进度不走、没有任何异常。区分它们的是**等待者占不占 CPU**。200 ms 采样窗口实测：环路等待的两把锁版本 progress 增量为 0、CPU 时间 0.0 ms；两个「拿不到就重试」的线程 progress 同样为 0，CPU 时间 187~203 ms，几乎把 200 ms 的窗口整个烧光。\n\n这个数字直接决定排查动作：CPU 为 0 就去 dump 线程栈，能看到两个线程各自停在内层 `acquire` 上、外层锁互相持有；CPU 打满就去看重试循环，栈里全是同一个函数。它也决定修复方向：死锁要给所有锁定一个全局获取顺序（构成全序，环路自然不存在），活锁要给退避加随机量（打破两个线程的对称）。\n\n相邻两格对调的代价很具体：把「活锁」配成「两个线程互相等对方释放锁」，那其实是死锁；按活锁的思路去加随机退避，只会让两个线程更忙，锁还是没人放。",
+      "code": "import threading, time\n\n\ndef sample(probe, label, window=0.2):\n    prog = [0]\n    stop = [False]\n    th = threading.Thread(target=probe, args=(prog, stop), daemon=True)\n    th.start()\n    time.sleep(0.05)                     # 让线程进入阻塞或自旋\n    t0 = time.process_time()             # 只统计本进程所有线程的 CPU 时间\n    n0 = prog[0]\n    time.sleep(window)\n    cpu = (time.process_time() - t0) * 1000\n    dn = prog[0] - n0\n    stop[0] = True\n    th.join(timeout=1.0)\n    print(f\"  {label:<26} progress+={dn:<2} cpu={cpu:6.1f} ms / {window * 1000:.0f} ms\")\n\n\ndef deadlock_probe(prog, stop):          # 两把锁，相反的获取顺序 -> 环路等待\n    a, b = threading.Lock(), threading.Lock()\n\n    def w(first, second):\n        with first:\n            time.sleep(0.02)\n            with second:\n                prog[0] += 1\n\n    for args in ((a, b), (b, a)):\n        threading.Thread(target=w, args=args, daemon=True).start()\n\n\ndef spin_probe(prog, stop):              # 拿不到就重试，从不进入等待\n    def w():\n        while not stop[0]:\n            pass\n\n    for _ in range(2):\n        threading.Thread(target=w, daemon=True).start()\n\n\nprint(\"both shapes stop making progress; the cpu column separates them\")\nsample(deadlock_probe, \"deadlock (lock wait)\")\nsample(spin_probe, \"livelock (retry loop)\")\n",
+      "codeLang": "python",
+      "tips": [
+        "把区分标准写成可测量的一句：`progress` 不涨且 CPU 不涨是死锁/阻塞；`progress` 不涨但 CPU 涨是活锁/自旋。",
+        "`time.process_time()` 只统计本进程所有线程的 CPU 时间，正好用来量「等待者是不是在烧 CPU」。",
+        "死锁的修复是给锁排序（全序），活锁的修复是随机退避（打破对称），两者互换着用都无效。"
+      ],
+      "pitfalls": [
+        "看到进程卡住就先怀疑死锁：实测活锁形态下线程全在运行，dump 出来的栈里没有任何 lock wait。",
+        "把「两个线程都反复退让」判成死锁：CPU 会告诉你它们在跑（187~203 ms / 200 ms），死锁版本是 0.0 ms。",
+        "死锁排查只 dump 一次栈：环路要两把锁同时在场才看得见，采样太早只有一把锁被持有。"
+      ]
+    },
+    {
+      "title": "排序题的唯一解来自 4 条依赖边：删一条，合法顺序从 1 涨到 5 或 10",
+      "body": "把五个概念排成一列，真正的依据是「后一格补的是前一格留下的漏洞」：竞态条件（待解的问题）→ 原子操作（单变量读改写不被打断）→ 互斥锁（多步临界区）→ 条件变量（等谓词而不是忙等轮询）→ 信号量（计数许可、可跨线程补许可）。每一步的产出都能写出来：一个需要被保护的读改写、一段不能被打断的多语句、一个不轮询也能等到的等待点、一份可以被别人归还的许可。\n\n用入度表逐步产出（Kahn）：step1 选 race，此刻 atomic/mutex/condvar/sem 入度都是 1；step2 选 atomic 后 mutex 仍是 1；step3 选 mutex；step4 选 condvar；step5 选 sem。全程只有一个入度为 0 的候选，所以合法顺序数 = 1。\n\n删掉任意一条边，答案空间立刻膨胀：删 condvar→sem 得 5 种，删 mutex→condvar 得 10 种，删 atomic→mutex 得 10 种，删 race→atomic 得 5 种，删两条得 20 种。这就是排序题必须给全依赖的原因——少给一条，题目就有多个「正确」答案，判分只能靠背顺序。",
+      "code": "CONCEPTS = [\"race\", \"atomic\", \"mutex\", \"condvar\", \"sem\"]\nEDGES = [(\"race\", \"atomic\"), (\"atomic\", \"mutex\"),\n         (\"mutex\", \"condvar\"), (\"condvar\", \"sem\")]\n\n\ndef kahn(nodes, edges):                  # 按入度逐步产出，每步只打一张表\n    indeg = {n: 0 for n in nodes}\n    adj = {n: [] for n in nodes}\n    for u, v in edges:\n        adj[u].append(v)\n        indeg[v] += 1\n    ready = [n for n in nodes if indeg[n] == 0]\n    order = []\n    step = 0\n    while ready:\n        pick = ready.pop(0)\n        step += 1\n        order.append(pick)\n        table = \" \".join(f\"{n}={indeg[n]}\" for n in nodes)\n        print(f\"  step{step} pick {pick:<8} indegree now: {table}\")\n        for v in adj[pick]:\n            indeg[v] -= 1\n            if indeg[v] == 0:\n                ready.append(v)\n    return order\n\n\ndef extensions(nodes, edges):            # 数一数有多少个合法全序\n    n = len(nodes)\n    idx = {x: i for i, x in enumerate(nodes)}\n    need = [0] * n\n    for u, v in edges:\n        need[idx[v]] |= 1 << idx[u]\n    dp = [0] * (1 << n)\n    dp[0] = 1\n    for mask in range(1 << n):\n        if not dp[mask]:\n            continue\n        for i in range(n):\n            if (mask >> i) & 1 or (need[i] & ~mask):\n                continue\n            dp[mask | (1 << i)] += dp[mask]\n    return dp[(1 << n) - 1]\n\n\nprint(\"five concepts, four dependency edges:\")\norder = kahn(CONCEPTS, EDGES)\nprint(\"  order ->\", \" -> \".join(order))\nprint(f\"  valid total orders: {extensions(CONCEPTS, EDGES)}\")\nfor drop in ((\"condvar\", \"sem\"), (\"mutex\", \"condvar\"), (\"atomic\", \"mutex\"), (\"race\", \"atomic\")):\n    e2 = [e for e in EDGES if e != drop]\n    print(f\"  drop {drop[0]}->{drop[1]:<8} valid orders = {extensions(CONCEPTS, e2)}\")\nprint(f\"  drop two edges (condvar->sem, mutex->condvar): valid orders = \"\n      f\"{extensions(CONCEPTS, [e for e in EDGES if e not in (('condvar', 'sem'), ('mutex', 'condvar'))])}\")\n",
+      "codeLang": "python",
+      "tips": [
+        "排序题先写依赖边再排序：边是「谁的前提来自谁」，顺序是边的传递闭包，不是记忆。",
+        "每一步的产出写得出来，这一格才成立；写不出「它补了上一步哪个漏洞」，这一格就是凑数。",
+        "用线性扩展计数验证唯一性：`dp[全掩码]` 大于 1 就说明有多个合法顺序。"
+      ],
+      "pitfalls": [
+        "凭「先有锁才能有条件变量」的直觉排完就交：方向对，但少了「原子操作」这一格，实测仍有 10 种合法顺序，说明依赖没给全。",
+        "以为少一条边只是相邻两格可以互换：实测删一条边的合法顺序是 5 或 10 种，被删掉的那格能插到整条链的多个位置。",
+        "把 `Semaphore` 排在 `Mutex` 前面：信号量的许可语义建立在「已经有一把锁保证互斥」之上，顺序反了，讲不通谁保证临界区。"
+      ]
+    },
+    {
+      "title": "把「原子操作」与「互斥锁」对调：不变式破了，但短窗口里 0 违例",
+      "body": "不变式是 `x == y`，8 个写线程、每个 20000 轮，读线程采样上限 60000 次，读侧按写侧的粒度拿锁。三种填法实测：\n\n- 每个变量各配一把锁（把「互斥锁」那格填成「原子操作」），两条临界区紧挨着写：采样 1.2~3.4 万次（写线程先跑完），0 次违例；\n- 同样两把锁，中间插一条会让出 GIL 的语句（真实代码里是写日志、取值、调别的函数）：60000 次采样 60000 次违例，100%；\n- 一把锁同时覆盖两个变量（配对正确），同样插那条语句：采样 1.9~6 万次，0 次违例。\n\n最有用的结论是第一条：**0 违例不证明配对正确**。前两种填法语义完全一样，差别只是两条原子操作之间的窗口宽度，而窗口宽度由业务代码决定，不由你决定。反过来说，测量本身也会骗人——我第一版实验里读侧没持锁，`x` 和 `y` 分两次读，连「一把锁护两个变量」的正确写法都测出 100% 违例；那是假阳性，来源是读的时候两次取值本来就可能属于不同时刻。",
+      "code": "import threading, time\n\nNT, ROUNDS = 8, 20000\nx = [0]\ny = [0]\nlx, ly = threading.Lock(), threading.Lock()\n\n\ndef run(mode, gap):\n    x[0] = 0\n    y[0] = 0\n    done = threading.Event()\n    samples = [0]\n    viol = [0]\n    LIMIT = 60000\n\n    def writer():\n        for _ in range(ROUNDS):\n            if mode == \"split\":              # 每个变量各一把锁 = 只在单变量上原子\n                with lx:\n                    x[0] += 1\n                if gap:                      # 真实代码里这里是写日志/取值/调函数\n                    time.sleep(0)\n                with ly:\n                    y[0] += 1\n            else:                            # 一把锁覆盖两个变量\n                with lx:\n                    x[0] += 1\n                    if gap:\n                        time.sleep(0)\n                    y[0] += 1\n\n    def reader():                            # 读侧也按写侧的粒度拿锁\n        while not done.is_set() and samples[0] < LIMIT:\n            if mode == \"split\":              # 分两次拿锁 -> 两次读数属于不同时刻\n                with lx:\n                    a = x[0]\n                with ly:\n                    b = y[0]\n            else:                            # 一次拿锁读完整对 -> 读数属于同一时刻\n                with lx:\n                    a = x[0]\n                    b = y[0]\n            samples[0] += 1\n            if a != b:\n                viol[0] += 1\n\n    ws = [threading.Thread(target=writer) for _ in range(NT)]\n    rt = threading.Thread(target=reader)\n    for t in ws:\n        t.start()\n    rt.start()\n    for t in ws:\n        t.join()\n    done.set()\n    rt.join()\n    return samples[0], viol[0]\n\n\nprint(\"invariant x == y, 8 writers x 20000 rounds, reader samples <= 60000\")\nfor mode, gap, label in (\n        (\"split\", False, \"two locks, no gap\"),\n        (\"split\", True, \"two locks, one statement between\"),\n        (\"one\", True, \"one lock over both (correct)\")):\n    s, v = run(mode, gap)\n    pct = v / s * 100 if s else 0.0\n    print(f\"  {label:<36} samples={s:>6} violations={v:>6} ({pct:5.1f}%)\")\n",
+      "codeLang": "python",
+      "tips": [
+        "原子操作的对象是「一个存储位置」，不是「一次业务事务」；不变式一旦跨两个变量，就必须由同一把锁覆盖读写两侧。",
+        "评审时问「这条不变式由谁保证」，而不是问「每一步是不是原子的」：每一步都原子、合起来仍然会破。",
+        "复现这类 bug 要在两条原子操作之间加一条真实语句（日志、取值），窗口才够宽；否则只会拿到 0 违例的假阴性。",
+        "读侧要和写侧用同样的粒度拿锁，否则你测的是读者自己的分片读取，不是被写坏的共享状态。"
+      ],
+      "pitfalls": [
+        "拿「6 万次采样 0 违例」当证据说配对没问题：这个数字只说明窗口窄于两条语句之间的距离，不说明不变式成立。",
+        "给每个共享变量各配一把锁就以为互斥了：实测 100% 违例，读侧按同样粒度拿锁后，看到的 `x` 与 `y` 仍属于不同时刻。",
+        "读侧不持锁就采样：实测连「一把锁护两个变量」这个正确写法都会被测成 100% 违例，假阳性会把你带向错误的结论。"
+      ]
+    }
+  ]
+}

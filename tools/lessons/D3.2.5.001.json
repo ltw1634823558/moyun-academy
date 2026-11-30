@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.2.5.001",
+  "sections": [
+    {
+      "title": "四个条件是一条因果链，只有最后一环能靠代码断开",
+      "body": "互斥、占有并等待、不可剥夺、循环等待，这四个条件不是并列的四条定义，而是一条因果链的四段：资源本身不可共享（互斥），于是线程只能一份一份地拿（占有并等待），操作系统又不肯从持有者手里强行收回（不可剥夺），最后两个线程互相等着对方手上那份，环就闭合了。\n\n工程上真正能动的是最后一环。互斥由资源性质决定——一段文件写入不能让两个线程同时做。不可剥夺是内核的设计选择——抢占式回收锁会直接破坏临界区的不变量。所以操作点只剩一个：把“谁先拿哪把锁”固定下来。\n\n同一段代码只改获取顺序，实测差距是这样的：两线程分别按 A->B 和 B->A 获取，10 次试验 10 次卡死，耗时 2.05 秒（每次都靠 0.2 秒的 acquire 超时才脱身）；两边都改成 A->B，500 次试验 0 次卡死，1.59 秒跑完。这不是“概率降低”，是结构性消失：顺序一致时，环在拓扑上不可能形成。",
+      "code": "# 两个线程两把锁：只改获取顺序，死锁率从 100% 变成 0%\nimport threading\nimport time\n\n\ndef run(n_trials, fixed, timeout=0.2):\n    stuck = 0\n    for _ in range(n_trials):\n        A, B = threading.Lock(), threading.Lock()\n        done = []\n\n        def worker(first, second, tag):\n            first.acquire()\n            time.sleep(0.001)                 # 让对手有时间拿到另一把锁\n            if second.acquire(timeout=timeout):\n                second.release()\n                done.append(tag)\n            else:\n                done.append(\"TIMEOUT:\" + tag)\n            first.release()\n\n        if fixed:                             # 全局锁序：都先 A 后 B\n            t1 = threading.Thread(target=worker, args=(A, B, \"T1\"))\n            t2 = threading.Thread(target=worker, args=(A, B, \"T2\"))\n        else:                                 # 各自按业务需要的顺序\n            t1 = threading.Thread(target=worker, args=(A, B, \"T1\"))\n            t2 = threading.Thread(target=worker, args=(B, A, \"T2\"))\n        t1.start(); t2.start(); t1.join(); t2.join()\n        stuck += any(d.startswith(\"TIMEOUT\") for d in done)\n    return stuck\n\n\nt0 = time.perf_counter()\nbad = run(10, fixed=False)\nprint(\"reversed order: %d / 10 trials deadlocked, %.2fs\" % (bad, time.perf_counter() - t0))\n\nt0 = time.perf_counter()\nbad = run(500, fixed=True)\nprint(\"fixed order   : %d / 500 trials deadlocked, %.2fs\" % (bad, time.perf_counter() - t0))",
+      "codeLang": "python",
+      "tips": [
+        "破坏循环等待最便宜：给所有锁编号，任何线程只能按编号从小到大获取，跨模块也一样。",
+        "只想让同一线程重复进入时用 RLock；它不是“可剥夺”，只是把重入次数记在锁上。",
+        "把 acquire 超时当兜底：死锁从“永久挂住”变成“可重试的失败”，至少还能报警和回滚。"
+      ],
+      "pitfalls": [
+        "只在一个函数里统一了加锁顺序，另一个模块仍按反向获取，环照样闭合——锁序必须是全局约定，要写进模块文档并靠评审守住。",
+        "把“持有 A 之后再调用一个内部会拿 B 的外部回调”当成安全：回调把锁序打乱，静态检查看不出来，只能在运行时才发现。",
+        "看到 0/500 就觉得没风险：固定锁序只挡住“同一组锁的反向获取”，挡不住锁与信号量、锁与条件变量混用造成的等待环。"
+      ]
+    },
+    {
+      "title": "锁是有主的：把所有权表读成等待图",
+      "body": "死锁不是“锁坏了”，是所有权链成了环。CPython 的 threading.Lock 是 C 实现，既不记录持有者也没有 owner 属性，所以工程上要自己包一层：acquire 时登记 owner 和 waiters，release 时清空。\n\n有了这张表，死锁能被直接读出来。实测输出 `lock A owner=T1 waiters=['T2']`、`lock B owner=T2 waiters=['T1']`，翻成等待图是 `{'T2': 'T1', 'T1': 'T2'}`，走一遍 DFS 得到环 `T2 -> T1 -> T2`——到这一步才能断言是死锁，而不是“某个线程比较慢”。再用 `sys._current_frames()` 取每个线程的当前栈，两段都停在同一个 `second.acquire()` 上，行号就是现场。\n\n还有一个容易被忽略的事实：阻塞的线程不烧 CPU。两线程卡死后 1.0 秒内进程 CPU 只涨 0.00 秒；对照组开一个忙等线程 0.5 秒，CPU 涨 0.50 秒。所以“CPU 平、请求全超时、队列一直涨”才是死锁的形状，盯 CPU 曲线抓不到它。",
+      "code": "import sys\nimport threading\nimport time\nimport traceback\n\nimport psutil\n\n\nclass TracedLock:\n    \"\"\"记录持有者与等待者的锁：定位死锁靠的就是这张归属表\"\"\"\n\n    def __init__(self, name):\n        self.name = name\n        self._l = threading.Lock()\n        self.owner = None\n        self.waiters = []\n\n    def acquire(self, timeout=None):\n        me = threading.current_thread().name\n        self.waiters.append(me)\n        ok = self._l.acquire(timeout=timeout) if timeout is not None else self._l.acquire()\n        self.waiters.remove(me)\n        if ok:\n            self.owner = me\n        return ok\n\n    def release(self):\n        self.owner = None\n        self._l.release()\n\n\nA, B = TracedLock(\"A\"), TracedLock(\"B\")\n\n\ndef worker(first, second):\n    first.acquire()\n    time.sleep(0.1)\n    second.acquire()          # 对手正拿着它，这一行永不返回\n\n\nt1 = threading.Thread(target=worker, args=(A, B), name=\"T1\", daemon=True)\nt2 = threading.Thread(target=worker, args=(B, A), name=\"T2\", daemon=True)\nt1.start(); t2.start()\ntime.sleep(0.6)\n\nfor lk in (A, B):\n    print(\"lock %s owner=%s waiters=%s locked=%s\"\n          % (lk.name, lk.owner, lk.waiters, lk._l.locked()))\n\nframes = sys._current_frames()\nfor t in (t1, t2):\n    stack = traceback.extract_stack(frames[t.ident])\n    print(\"thread %s blocked in %s:%d  caller: %s\"\n          % (t.name, stack[-1].filename.split(chr(92))[-1], stack[-1].lineno, stack[-2].line))\n\n# 等待图：等待者 -> 持有者；有环就是死锁\nedge = {}\nfor lk in (A, B):\n    for w in lk.waiters:\n        edge[w] = lk.owner\n\n\ndef find_cycle(graph):\n    for start in graph:\n        seen, n = [], start\n        while n in graph and n not in seen:\n            seen.append(n)\n            n = graph[n]\n        if n in seen:\n            return seen[seen.index(n):] + [n]\n    return []\n\n\ncyc = find_cycle(edge)\nprint(\"wait-for graph:\", edge)\nprint(\"cycle:\", \" -> \".join(cyc) if cyc else \"none\")\n\n# 阻塞的线程不烧 CPU：死锁 1.0 秒进程 CPU 只涨 0.00 秒，忙等线程 0.5 秒烧 0.50\nproc = psutil.Process()\nc0 = proc.cpu_times().user + proc.cpu_times().system\ntime.sleep(1.0)\nc1 = proc.cpu_times().user + proc.cpu_times().system\nprint(\"cpu seconds while deadlocked, 1.0s wall: %.2f\" % (c1 - c0))\n\nstop = False\n\n\ndef spin():\n    while not stop:\n        pass\n\n\nth = threading.Thread(target=spin, name=\"busy\")\nth.start()\nc2 = proc.cpu_times().user + proc.cpu_times().system\ntime.sleep(0.5)\nstop = True\nth.join()\nc3 = proc.cpu_times().user + proc.cpu_times().system\nprint(\"cpu seconds for a busy thread, 0.5s wall: %.2f\" % (c3 - c2))\nprint(\"alive threads:\", threading.active_count())",
+      "codeLang": "python",
+      "tips": [
+        "给每把锁起名字并记录 owner/waiters，出事时不用猜谁拿了什么。",
+        "怀疑卡死先打栈再决定重启：栈是唯一能区分“慢”和“死”的证据。",
+        "监控看“在飞请求数、队列深度、P99 延迟”，不要只看 CPU。"
+      ],
+      "pitfalls": [
+        "用 threading.enumerate() 看到线程还活着就以为在干活：阻塞的线程也活着，而且 CPU 占用是 0。",
+        "以为 Lock 能查持有者：CPython 的 Lock 没有 owner，RLock 的 `_is_owned()` 只返回布尔值，给不出线程 id。",
+        "只在 acquire 之前打日志：真正卡住的位置在 acquire 内部，日志最后停在“准备拿锁”，看不出是谁持有。"
+      ]
+    },
+    {
+      "title": "卡死取证：让进程自己把三层栈倒出来",
+      "body": "真实故障长这样：凌晨服务挂住，12 个 worker 都不返回，CPU 0%，健康检查超时，日志最后一行是某个任务的开始时间。这时候重启只会让现场消失，下次仍然复现。\n\nPython 自带 `faulthandler`，它由 C 层的定时器线程驱动，Python 代码卡在锁上照样能把栈吐出来。`faulthandler.dump_traceback_later(2, exit=True)` 让进程在 2 秒后把所有线程的栈写到 stderr，然后 `_exit(1)`。实测：子进程 2.05 秒后以退出码 1 结束，stderr 里 3 段线程栈——两段停在 `worker` 里的 `second.acquire()`，一段是主线程卡在 `join()`。谁等谁一目了然。\n\n线上更常用的是不杀进程的版本：Linux 上 `faulthandler.register(signal.SIGUSR1)`，`kill -USR1 <pid>` 打一次栈、进程继续跑；或者从外部 `py-spy dump --pid`。Windows 没有 SIGUSR1，只能用定时器版本或 py-spy。注意它只吐 Python 栈：卡在 C 扩展的 socket 读上时只能看到 recv，要配合网络层证据。",
+      "code": "import os\nimport subprocess\nimport sys\nimport tempfile\nimport time\nfrom pathlib import Path\n\nCHILD = '''\nimport faulthandler\nimport threading\nimport time\n\nfaulthandler.dump_traceback_later(2, exit=True)   # 2 秒后把所有线程栈写到 stderr 再 _exit(1)\n\nA, B = threading.Lock(), threading.Lock()\n\n\ndef worker(first, second):\n    first.acquire()\n    time.sleep(0.05)\n    second.acquire()          # 永不返回\n\n\nt1 = threading.Thread(target=worker, args=(A, B), name=\"T1\")\nt2 = threading.Thread(target=worker, args=(B, A), name=\"T2\")\nt1.start(); t2.start(); t1.join(); t2.join()\n'''\n\ntmp = tempfile.mkdtemp(prefix=\"fh_\")\ntry:\n    child = os.path.join(tmp, \"child.py\")\n    Path(child).write_text(CHILD, encoding=\"utf-8\")\n    t0 = time.perf_counter()\n    cp = subprocess.run([sys.executable, child], capture_output=True, text=True,\n                        encoding=\"utf-8\", errors=\"replace\", timeout=30)\n    dt = time.perf_counter() - t0\n    err = cp.stderr or \"\"\n    print(\"child exit code:\", cp.returncode, \"elapsed: %.2fs\" % dt)\n    print(\"thread dumps in stderr:\", err.count(\"Thread 0x\"))\n    for line in err.splitlines():\n        if \"most recent call first\" in line or \" in worker\" in line or \" in <module>\" in line:\n            print(\"  |\", line.strip())\nfinally:\n    import shutil\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "faulthandler 是标准库，不用装任何东西就能在卡死后吐出全线程栈。",
+        "dump_traceback_later(..., exit=True) 适合“卡住就自杀并留证据”，要和进程重启策略一起上。",
+        "Linux 上用 SIGUSR1 注册可以反复取样，进程不死，能对比两次栈的变化。"
+      ],
+      "pitfalls": [
+        "在生产上直接用 dump_traceback_later 却不设 exit：进程继续卡着，栈每隔几秒刷一次日志，反而淹没证据。",
+        "用 SIGUSR1 方案却没确认信号没被别的库占用：faulthandler.register 会覆盖原有处理器，可能破坏别人的逻辑。",
+        "只 dump 一次就重启，没把 stderr 收进日志系统：证据当场丢失，等于没做。"
+      ]
+    },
+    {
+      "title": "文件描述符：同一套归属规则，泄漏比死锁更常见",
+      "body": "fd 不是一个文件，是进程内部的一个整数槽位：open 时分一个，close 时归还，进程退出时全部回收。归属只有一个方向——谁 open 谁负责 close，别的线程拿到的只是同一个编号。\n\n实测（Windows）：三个 open 依次拿到 fd 3、4、5；关掉第 2 个再 open 一个新文件，新 fd 是 4——槽位立刻被复用。所以 fd 号不能当文件身份，日志里同一个号指向不同文件是常态，排查时必须连路径或 inode 一起记。\n\n更值得记住的是归还的延迟：100 次 open 让进程句柄数 +200；逐个 close 之后还剩 +99；把列表删掉再 gc 才回到 +0。close 只还了大约一半，另一半要等对象被回收。于是“忘了 close，反正有 GC”在长跑进程里真的会堆到上限：Linux 单进程默认 1024 个 fd，到顶就是 `OSError: [Errno 24] Too many open files`，症状是 accept 或读取突然失败，而 CPU、内存都正常。",
+      "code": "import gc\nimport os\nimport shutil\nimport tempfile\n\nimport psutil\n\nd = tempfile.mkdtemp(prefix=\"fd_\")\ntry:\n    p = psutil.Process()\n    path = os.path.join(d, \"a.txt\")\n    fs = [open(path, \"a\") for _ in range(3)]\n    fds = [f.fileno() for f in fs]\n    print(\"fileno of 3 opens:\", fds)                 # [3, 4, 5]\n    fs[1].close()\n    nf = open(path, \"a\")\n    print(\"next open gets fd\", nf.fileno(), \"| slot reused:\", nf.fileno() == fds[1])\n    nf.close()\n    for f in (fs[0], fs[2]):\n        f.close()\n    del fs, nf\n    gc.collect()\n\n    base = p.num_handles()\n    junk = [open(path, \"a\") for _ in range(100)]\n    print(\"100 opens -> handles +%d\" % (p.num_handles() - base))       # +200\n    for f in junk:\n        f.close()\n    print(\"after close -> handles +%d\" % (p.num_handles() - base))     # +99\n    del junk\n    gc.collect()\n    print(\"after gc -> handles +%d\" % (p.num_handles() - base))        # +0\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "用 with open(...) 保证释放；需要长期持有的句柄要显式 close，不要等 GC。",
+        "日志里记 (fd, 路径) 组合或 inode，别只记数字，否则复用会让你对错文件。",
+        "Linux 上数一句 `ls /proc/<pid>/fd | wc -l`，再用 `lsof -p <pid>` 看是谁没关。"
+      ],
+      "pitfalls": [
+        "把 close 当成“句柄立刻归还”：实测 100 次 open/close 后仍多 99 个句柄，要 gc 才归零。",
+        "在循环里 open 却不 close、只依赖 GC：进程跑到 fd 上限时抛 Errno 24，表现却像“文件损坏”或“网络抖动”。",
+        "fd 泄漏不看 CPU 也看不出：CPU、内存全正常，只有句柄数和 errno 24 会说话，所以监控要单独采句柄数。"
+      ]
+    },
+    {
+      "title": "把“避免”算成一张表：安全序列是可复算的",
+      "body": "预防死锁（固定锁序）是静态规则，写死在代码里；避免死锁要在每次分配前算一次“假设给了它，系统还安全吗”。判据是安全状态：存在一个进程完成序列，按这个顺序每个进程的剩余需求都能被当前可用资源满足。\n\n3 类资源 (A,B,C)、5 个进程、初始可用 (3,3,2)，已分配与剩余需求（need = max - alloc）如下：\n\n| 进程 | alloc | need |\n|---|---|---|\n| P0 | 0,1,0 | 7,4,3 |\n| P1 | 2,0,0 | 1,2,2 |\n| P2 | 3,0,2 | 6,0,0 |\n| P3 | 2,1,1 | 0,1,1 |\n| P4 | 0,0,2 | 4,3,1 |\n\n从 (3,3,2) 出发逐轮扫：P1 need (1,2,2) 满足，可用变 (5,3,2)；P3 (0,1,1) 满足 -> (7,4,3)；P0 (7,4,3) 满足 -> (7,5,3)；P2 (6,0,0) 满足 -> (10,5,5)；P4 (4,3,1) 满足 -> (10,5,7)。安全序列 P1,P3,P0,P2,P4，全部跑完可用回到 (10,5,7)。\n\n接着 P1 申请 (1,0,2)：满足后可用 (2,3,0)，仍能排出同一条序列，放行。再让 P0 申请 (2,2,0)：可用掉到 (0,1,0)，此后没有进程的 need 能满足，序列为空、推不动，判定不安全，必须等或回滚。代价是每个进程要预先声明最大需求、每次分配都跑一遍 O(n²m) 检查，所以真实系统多用锁序加强制超时，只有配额固定的资源池才值得算这张表。",
+      "code": "AVAIL = [3, 3, 2]\nMAXM = {\"P0\": [7, 5, 3], \"P1\": [3, 2, 2], \"P2\": [9, 0, 2], \"P3\": [2, 2, 2], \"P4\": [4, 3, 3]}\nALLOC = {\"P0\": [0, 1, 0], \"P1\": [2, 0, 0], \"P2\": [3, 0, 2], \"P3\": [2, 1, 1], \"P4\": [0, 0, 2]}\n\n\ndef need_of(k, alloc):\n    return [MAXM[k][i] - alloc[k][i] for i in range(3)]\n\n\ndef safe(avail, alloc):\n    \"\"\"返回 (安全序列, 推行到最后的 work, 是否安全)\"\"\"\n    work, done, seq = list(avail), set(), []\n    while True:\n        for k in sorted(alloc):\n            if k in done:\n                continue\n            if all(need_of(k, alloc)[i] <= work[i] for i in range(3)):\n                work = [work[i] + alloc[k][i] for i in range(3)]\n                done.add(k)\n                seq.append(k)\n                break\n        else:\n            return seq, work, len(done) == len(alloc)\n\n\ndef grant(alloc, avail, k, req):\n    a = {p: list(v) for p, v in alloc.items()}\n    v = list(avail)\n    a[k] = [a[k][i] + req[i] for i in range(3)]\n    v = [v[i] - req[i] for i in range(3)]\n    return a, v\n\n\nprint(\"need table (A,B,C):\")\nfor k in sorted(ALLOC):\n    print(\"  %s alloc=%-9s need=%s\" % (k, ALLOC[k], need_of(k, ALLOC)))\n\nseq, work, ok = safe(AVAIL, ALLOC)\nprint(\"avail=%s safe=%s seq=%s finish=%s\" % (AVAIL, ok, seq, work))\n\nalloc1, avail1 = grant(ALLOC, AVAIL, \"P1\", [1, 0, 2])\nseq1, work1, ok1 = safe(avail1, alloc1)\nprint(\"P1 asks (1,0,2): avail=%s safe=%s seq=%s\" % (avail1, ok1, seq1))\n\nalloc2, avail2 = grant(alloc1, avail1, \"P0\", [2, 2, 0])\nseq2, work2, ok2 = safe(avail2, alloc2)\nprint(\"then P0 asks (2,2,0): avail=%s safe=%s stopped_at=%s\" % (avail2, ok2, work2))",
+      "codeLang": "python",
+      "tips": [
+        "安全序列不唯一，只要有一条能排到底就说明当前状态安全。",
+        "银行家算法的前提是预先声明最大需求，声明错了判据就失效，比不检查更危险。",
+        "只有配额固定、申请可预知的资源池才值得做动态检查；通用业务代码用锁序加强制超时更划算。"
+      ],
+      "pitfalls": [
+        "把“当前还有资源能分出去”当成安全：安全要求的是存在完整序列，不是一步能走通。",
+        "算出安全序列就以为万事大吉：它只是一个快照，进程下一秒还会继续申请，必须每次分配都重算。",
+        "用银行家算法替代锁序：它管的是资源数量，管不了同一进程内两把锁的获取顺序。"
+      ]
+    }
+  ]
+}

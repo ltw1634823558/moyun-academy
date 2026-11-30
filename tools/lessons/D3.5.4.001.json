@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.5.4.001",
+  "sections": [
+    {
+      "title": "超时只是个未知数：重试之前先数清服务端执行了几次",
+      "body": "客户端看到的超时只证明**响应没回来**，不证明请求没到；这两件事之间隔着一个已经提交的副作用。\n\n下面这段把一次转账拆成「服务端已写账」和「响应在路上丢了」两半。实测 `[A]`：第 1 次请求已经写进 ledger，客户端只收到 TimeoutError 然后重试，第 2 次拿到 `200 OK`——客户端认为成功，服务端账上是 `[100, 100]`，`total=200`，而用户只点了一次。加上幂等键 `ord-7` 走同一条时间线 `[B]`，第 2 次被认成重放，返回 `200 OK (replay, no side effect)`，ledger 只剩 `[100]`。\n\n所以幂等不是「更健壮的编程习惯」，而是重试的**前置条件**：网络的不确定性和重试的再执行乘在一起就是重复扣款。代价也具体——每次写请求多一次去重表查询，以及一张必须过期的表；TTL 要覆盖客户端最大重试窗口，过期早于重试，第 25 小时的重放照样扣第二次。",
+      "code": "LEDGER = []\n\ndef server(amount, attempt, key=None, seen=None):\n    if key is not None:\n        if key in seen:\n            return \"200 OK (replay, no side effect)\"\n        seen.add(key)\n    LEDGER.append(amount)                       # side effect already committed\n    if attempt == 1:\n        raise TimeoutError(\"response lost\")      # the client only sees a timeout\n    return \"200 OK\"\n\ndef client(amount, use_key):\n    seen = set()\n    for attempt in range(1, 4):\n        key = \"ord-7\" if use_key else None\n        try:\n            return server(amount, attempt, key, seen), attempt\n        except TimeoutError:\n            print(f\"  attempt {attempt}: timeout -> retry\")\n    return \"gave up\", 3\n\nprint(\"intent: transfer 100 exactly once\")\nprint(\"[A] no idempotency key\")\nres, n = client(100, False)\nprint(f\"  client saw {res} at attempt {n}\")\nprint(f\"  server ledger {LEDGER} total={sum(LEDGER)}\")\n\nLEDGER.clear()\nprint(\"[B] with idempotency key ord-7\")\nres, n = client(100, True)\nprint(f\"  client saw {res} at attempt {n}\")\nprint(f\"  server ledger {LEDGER} total={sum(LEDGER)}\")",
+      "codeLang": "python",
+      "tips": [
+        "幂等键必须由**客户端**生成，并在所有重试里保持同一个值；网关或 SDK 的自动重试要透传它，否则等于没做。",
+        "去重表的 TTL 是安全参数，不是性能参数：它必须大于「客户端可能重试的最长时间」，而不是随便写个 1 小时。",
+        "服务端也可以自己兜底：给业务表加唯一约束（订单号、幂等键），让重复写入在数据库层直接失败，比应用层判断更抗并发。"
+      ],
+      "pitfalls": [
+        "看到 `TimeoutError` 就当成「请求没发出去」：实测这一次请求已经写完账，重试后账上从 100 变 200。",
+        "只在最外层服务加幂等，内层 RPC 的重试自己生成新键：重试一次就多一个新键，去重表形同虚设。",
+        "去重表先 `insert` 再「查一下有没有」：两个并发的重复请求同时通过了「没查到」这一步，判断要落在同一个唯一索引上。"
+      ]
+    },
+    {
+      "title": "幂等键的熵：能被猜到的键不是去重，是留给别人的后门",
+      "body": "键的可预测性直接决定攻击面：谁能造出别人的键，谁就能读到别人的响应，或把别人的请求「重放」掉。\n\n三种来源实测。时间戳加自增给出 `ord-1771000000-1`、`ord-1771000001-2`，攻击者把秒数 ±1 枚举，服务端回 200 还是 409 就是免费的**存在性探针**。`random` 更糟：`seed(2024)` 两次运行给出完全相同的 `[492925, 190532, 763640]`，MT19937 可复现即不可当密钥。`secrets.token_urlsafe(16)` 给 22 个字符、**128 bit** 熵。\n\n碰撞账用生日公式算：100 万个键在 6 位数字空间里期望撞 **500000** 次，在 128 bit 空间里是 **1.469e-27**，差 10^32.5 个数量级。\n\n但熵够不等于安全：键放在 URL query 里就会进 access log、Referer 和浏览器历史，等于把去重凭据公开。反转场景也有——单机内部批处理用「业务主键 + 日期」当键反而对，可读、可查、天然去重，因为外部拿不到它。",
+      "code": "import math, random, secrets\n\nprint(\"[1] timestamp based key\")\nbase = 1_771_000_000\nprint(\"  ord-%d-1\" % base)\nprint(\"  ord-%d-2   <- +1 s, the attacker just walks the clock\" % (base + 1))\n\nprint(\"[2] random.seed -> MT19937 is replayable\")\nrandom.seed(2024)\na = [random.randrange(10 ** 6) for _ in range(3)]\nrandom.seed(2024)\nb = [random.randrange(10 ** 6) for _ in range(3)]\nprint(\"  first run :\", a)\nprint(\"  replay    :\", b, \"identical =\", a == b)\n\nprint(\"[3] secrets.token_urlsafe(16)\")\nk = secrets.token_urlsafe(16)\nprint(\"  key =\", k, \"len =\", len(k), \"entropy bits =\", 16 * 8)\n\nN = 1_000_000\nprint(\"[4] expected birthday collisions for %d keys\" % N)\nsmall = N * N / (2 * 10 ** 6)\nbig = N * N / (2 * 2 ** 128)\nprint(\"  6-digit space (10^6)  : %.0f\" % small)\nprint(\"  128-bit space (2^128) : %.3e\" % big)\nprint(\"  ratio                 : 10^%.1f\" % math.log10(small / big))",
+      "codeLang": "python",
+      "tips": [
+        "判断一个键够不够，问「攻击者猜中一个要发多少次请求」，而不是问「它看起来乱不乱」。",
+        "键放 header（如 `Idempotency-Key`）而不是 query string：query 会进日志和 Referer，header 不会。",
+        "用 `secrets` 而不是 `random`：前者的用途就是密码学安全，后者是可复现的伪随机数生成器。"
+      ],
+      "pitfalls": [
+        "用 `uuid.uuid1()` 当幂等键：它含时间戳和 MAC 地址，可预测还泄漏主机信息。",
+        "以为键越长越安全就写 `token_urlsafe(64)`：熵早够了，多出来的 128 bit 只是让 URL 和日志更难读。",
+        "把键当成鉴权凭据：键能去重，但**不能**证明请求者是谁，去重和鉴权是两件事。"
+      ]
+    },
+    {
+      "title": "去重表存什么：存指纹不存明文，同一个键配不同请求体必须拒绝",
+      "body": "去重表要判断「这次请求是不是那次的重复」，就得给请求体一个身份。最省事的做法是把 body 原样存进去，`[A]` 实测这一行就是 `{\"user\": \"alice\", \"password\": \"P@ssw0rd-2024\", \"amount\": 100}`：密码、卡号全部明文落库，还进日志和备份。去重表只设 24 小时 TTL，但泄漏发生在**写入的那一秒**。\n\n正确做法是存 sha256 指纹 `[B]`：64 个十六进制字符，同 body 同指纹；`amount` 从 100 改到 101 只动一个字段，指纹翻掉 **168/256** 位（雪崩），不会出现「改一点点还是同一条」的误判。\n\n但只比指纹不够：**同键 + 不同请求体**必须 409，不能返回缓存响应。`[C]` 里 amount 100 命中缓存拿回旧响应，amount 101 判 409。反过来若按 body 指纹去重，用户连下两笔一模一样的单会被合并成一笔。\n\n代价：hash 前必须规范化（`sort_keys`、去空白），否则 `{\"a\":1,\"b\":2}` 与 `{\"b\":2,\"a\":1}` 指纹不同，重复请求被当成两笔。",
+      "code": "import hashlib, json\n\ndef fingerprint(body):\n    raw = json.dumps(body, sort_keys=True, separators=(\",\", \":\")).encode()\n    return hashlib.sha256(raw).hexdigest()\n\nbody = {\"user\": \"alice\", \"password\": \"P@ssw0rd-2024\", \"amount\": 100}\n\nprint(\"[A] raw body in the dedup table\")\nprint(\"  row =\", json.dumps(body, ensure_ascii=False))\n\nprint(\"[B] sha256 fingerprint instead\")\nfp = fingerprint(body)\nprint(\"  fp  =\", fp, \"len =\", len(fp))\nprint(\"  same body -> same fp:\", fingerprint(body) == fp)\n\ntampered = dict(body, amount=101)\nfp2 = fingerprint(tampered)\nflip = sum(bin(x ^ y).count(\"1\") for x, y in zip(fp.encode(), fp2.encode()))\nprint(\"  amount 100 -> 101 flips %d of 256 bits\" % flip)\n\nprint(\"[C] same key, different body\")\nseen = {\"ord-7\": fp}\nfor amount in (100, 101):\n    f = fingerprint(dict(body, amount=amount))\n    print(\"  amount %3d -> %s\" % (amount, \"replay cached response\" if seen[\"ord-7\"] == f else \"409 conflict\"))",
+      "codeLang": "python",
+      "tips": [
+        "去重表只存 `(key, sha256(body), status, response)`，永远不存 body 原文；要排查就由请求方带 trace id 去查别处的脱敏日志。",
+        "规范化（键排序、去空白、统一编码）放在 hash 之前，否则同一个语义的请求会长出多个指纹。",
+        "同键不同体返回 409 而不是 200，让调用方立刻知道自己的键用错了，而不是拿到一份对不上的响应。"
+      ],
+      "pitfalls": [
+        "把整个请求体 JSON 存进去重表「方便排查」：一条 `password` 字段就让去重表变成了明文凭据库。",
+        "按请求体指纹去重：两次合法的相同下单被合并成一笔，用户付了一次钱只收到一份货。",
+        "提取指纹前忘了 `sort_keys`：字段顺序不同的同一笔请求被判定为两笔不同业务。"
+      ]
+    },
+    {
+      "title": "去重表认不认人：越权重放、伪造 alg 与常量时间比较",
+      "body": "去重表如果只以 key 为索引，这个键就变成跨用户的能力凭据。`[B]` 实测：alice 用 `ord-42` 下单，bob 用同一个键请求，拿到 `200 replay -> {\"user\": \"alice\", \"amount\": 100}`——一次越权读，不需要漏洞工具，只要撞到一个键。修法是把索引改成 `(user_id, key)`。\n\n越权的另一条入口在重试链的 token 上。`[A]` 把 header 改成 `{\"alg\":\"none\",\"typ\":\"JWT\"}` 拼出 `eyJhbGciOiAibm9uZSIsICJ0eXAiOiAiSldUIn0.eyJzdWIiOiAiYWRtaW4iLCAiYW1vdW50IjogOTk5fQ.`，不验签的实现直接返回 `{'sub': 'admin', 'amount': 999}`；把 alg 锁成 HS256 白名单的实现返回 `None`。攻击者不需要密钥，只需要服务端**信任 header 里的 alg**。\n\n比较键也得常量时间：`[C]` 手写逐字节比较，第一位不同 183.3 ns、最后一位不同 1875.7 ns，差 **10 倍**，可以一位一位试出前缀；`hmac.compare_digest` 是 71.8 ns 对 74.9 ns，几乎不动。权衡只是省一次函数调用，赌时序侧信道不划算。",
+      "code": "import base64, hmac, json, time\n\ndef b64e(raw):\n    return base64.urlsafe_b64encode(raw).rstrip(b\"=\").decode()\n\ndef b64d(s):\n    return base64.urlsafe_b64decode(s + \"=\" * (-len(s) % 4))\n\nSECRET = b\"server-side-secret\"\n\nhdr = json.dumps({\"alg\": \"none\", \"typ\": \"JWT\"}).encode()\npld = json.dumps({\"sub\": \"admin\", \"amount\": 999}).encode()\nforged = b64e(hdr) + \".\" + b64e(pld) + \".\"\n\ndef verify_bad(token):\n    h, p, s = token.split(\".\")\n    if json.loads(b64d(h))[\"alg\"] == \"none\":\n        return json.loads(b64d(p))\n    return None\n\ndef verify_good(token):\n    h, p, s = token.split(\".\")\n    if json.loads(b64d(h))[\"alg\"] != \"HS256\":\n        return None\n    expect = hmac.new(SECRET, (h + \".\" + p).encode(), \"sha256\").digest()\n    return json.loads(b64d(p)) if hmac.compare_digest(b64d(s), expect) else None\n\nprint(\"[A] forged token:\", forged)\nprint(\"  verify_bad  ->\", verify_bad(forged))\nprint(\"  verify_good ->\", verify_good(forged))\n\nprint(\"[B] dedup table keyed by key only\")\ncache = {}\ndef handle(user, key, amount):\n    if key in cache:\n        return \"200 replay -> \" + json.dumps(cache[key])\n    cache[key] = {\"user\": user, \"amount\": amount}\n    return \"201 created -> \" + json.dumps(cache[key])\n\nprint(\"  alice:\", handle(\"alice\", \"ord-42\", 100))\nprint(\"  bob  :\", handle(\"bob\", \"ord-42\", 1))\n\nprint(\"[C] key comparison timing\")\ndef naive_eq(a, b):\n    if len(a) != len(b):\n        return False\n    for x, y in zip(a, b):\n        if x != y:\n            return False\n    return True\n\ndef ns(fn, a, b, n=100000):\n    t = time.perf_counter()\n    for _ in range(n):\n        fn(a, b)\n    return (time.perf_counter() - t) / n * 1e9\n\ngood = b\"a\" * 64\nfor name, fn in ((\"naive ==\", naive_eq), (\"compare_digest\", hmac.compare_digest)):\n    e = ns(fn, good, b\"b\" + b\"a\" * 63)\n    l = ns(fn, good, b\"a\" * 63 + b\"b\")\n    print(\"  %-15s early-diff %6.1f ns  late-diff %6.1f ns\" % (name, e, l))",
+      "codeLang": "python",
+      "tips": [
+        "JWT 的 alg 必须由服务端白名单决定，绝不能读 token 头里的值再据此选择验签算法——那是把安全策略交给攻击者。",
+        "去重表的索引一定是 `(主体, 键)` 二元组；只有键没有主体，等于把所有人的响应混在一个命名空间里。",
+        "任何把用户输入和秘密做比较的地方（token、API key、签名、重置码）都换成 `hmac.compare_digest`。"
+      ],
+      "pitfalls": [
+        "去重表全局共享 key 命名空间：bob 用 alice 的键拿到 alice 的完整响应，越权读一次就够。",
+        "写 `if header['alg'] == 'none': return payload` 这种「兼容老客户端」的分支：等于给所有人发管理员 token。",
+        "用 `==` 比较 token 或签名：实测首字节不同 183 ns、末字节不同 1876 ns，时序差足够做前缀爆破。"
+      ]
+    },
+    {
+      "title": "重试的时钟：指数退避加抖动，别让重试变成第二次故障",
+      "body": "重试是有成本的：它把「一次失败」变成「N 次请求」，而失败往往意味着服务端已经过载，重试正是压垮它的那一下。\n\n1000 个客户端同时失败、按 50 ms 一个桶统计第一次重试的落点，实测：固定 1 秒重试全挤在同一个桶里（`peak=1000  busy buckets= 1`）；指数退避但**不加抖动**峰值一样是 1000——退避只把尖峰往后挪；加 full jitter 峰值降到 **61**，摊进 20 个桶，降约 16 倍。\n\n放大倍数还要乘调用链层数：每层重试 3 次，3 层下游就是 1+3+9=13 个请求，4 层 40 个。所以重试只该在**最外层**做，内层用超时快速失败。\n\n什么时候反转：带幂等键的写可以放心重试，没有键的 POST 重试就是第一节的重复扣款。重试要有总预算（deadline），不是「每次最多 3 次」，否则一次请求能在链路上挂 30 秒；full jitter 的代价是尾部延迟拉长一个退避窗口，对延迟敏感的 RPC 用 decorrelated jitter 更稳。",
+      "code": "import random\n\nCLIENTS = 1000\nWINDOW = 0.05\nrandom.seed(7)\n\ndef fixed(attempt):\n    return 1.0\n\ndef expo(attempt):\n    return min(8.0, 1.0 * 2 ** (attempt - 1))\n\ndef full_jitter(attempt):\n    return random.uniform(0, min(8.0, 1.0 * 2 ** (attempt - 1)))\n\ndef peak(strategy):\n    buckets = {}\n    for _ in range(CLIENTS):\n        b = int(strategy(1) / WINDOW)\n        buckets[b] = buckets.get(b, 0) + 1\n    return max(buckets.values()), len(buckets)\n\nprint(\"%d clients fail at t=0; first retry lands in a %d ms bucket\" % (CLIENTS, WINDOW * 1000))\nfor name, s in ((\"fixed 1 s\", fixed), (\"expo 1 s\", expo), (\"expo + full jitter\", full_jitter)):\n    top, nb = peak(s)\n    print(\"  %-20s peak=%4d  busy buckets=%2d\" % (name, top, nb))\n\nfor attempts in (2, 3, 4):\n    total = sum(attempts ** i for i in range(3))\n    print(\"  3 layers x %d attempts -> %d requests for one user action\" % (attempts, total))",
+      "codeLang": "python",
+      "tips": [
+        "重试预算用「总截止时间」表达，而不是「每层重试 3 次」：层数一多，后者会变成乘法和雪崩。",
+        "抖动是重试的必要组成，不是可选项：不加抖动的退避只改变尖峰出现的时间，不改变它的大小。",
+        "只重试**可重试**的错误：连接超时、502、503 可以；400、401、409、422 重试多少次结果都一样，只是浪费配额。"
+      ],
+      "pitfalls": [
+        "每层都配「重试 3 次」：3 层链路实测放大到 13 个请求，4 层 40 个，服务端刚恢复就被打回挂起。",
+        "对非幂等的 POST 直接开自动重试：没有幂等键时，这就是第一节里 `total=200` 的重复扣款。",
+        "退避上限设得比超时还大（比如退避到 60 秒、请求超时 30 秒）：重试还没发生，调用方早就放弃了。"
+      ]
+    }
+  ]
+}

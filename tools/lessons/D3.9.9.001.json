@@ -1,0 +1,84 @@
+{
+  "kp_id": "D3.9.9.001",
+  "sections": [
+    {
+      "title": "del 之后对象数不降：环是引用计数管不到的那块",
+      "body": "Python 有两套回收：**引用计数**即时生效，`del` 掉最后一个引用，对象当场归还；**循环引用**里每个对象都还被同伴指着，计数到不了 0，只能等分代 GC 来扫。这条分界线决定了内存曲线长什么样。\n\n实测：造 20,000 个 `Node`（`__slots__`，两两互指），组成 10,000 个两元环。建完追踪对象数 +20,002，`del objs` 之后仍是 **+20,001**，一个都没掉；`gc.collect()` 一次收回 **20,000** 个、余额归零（两次读数差 1，来自 `get_objects()` 自己的临时列表）。同样 20,000 个节点但不结环：`del` 后直接回到 +1，`collect()` 返回 0，引用计数已经清干净了。\n\n分辨方法就在这里：环垃圾在 `gc.collect()` 之后**回落**，于是「出事就手动 collect」看着有效，反而掩盖了成因；可达泄漏（模块级缓存、全局注册表、未注销的监听器）`collect()` 之后一个字节都不掉。日志要记的不是「跑过 GC」，而是每次 GC 前后 `collected` 的增量和 RSS 的差值。",
+      "code": "\"\"\"环 vs 无环: del 之后对象数掉不掉, 是引用计数与 GC 的分界线。\"\"\"\nimport gc\n\n\nclass Node:\n    __slots__ = (\"nxt\", \"tag\")\n\n    def __init__(self, tag):\n        self.nxt = None\n        self.tag = tag\n\n\ndef make_pairs(n, cyclic):\n    objs = []\n    for i in range(n):\n        a = Node(2 * i)\n        b = Node(2 * i + 1)\n        if cyclic:\n            a.nxt = b\n            b.nxt = a\n        objs.append(a)\n        objs.append(b)\n    return objs\n\n\ngc.collect()\ngc.disable()\nbase = len(gc.get_objects())\nfor label, cyc in ((\"cyclic\", True), (\"acyclic\", False)):\n    objs = make_pairs(10000, cyc)\n    built = len(gc.get_objects()) - base\n    del objs\n    after = len(gc.get_objects()) - base\n    freed = gc.collect()\n    rest = len(gc.get_objects()) - base\n    print(\"[%s] built=+%d after_del=+%d collect()=%d rest=+%d\"\n          % (label, built, after, freed, rest))\ngc.enable()\n",
+      "codeLang": "python",
+      "tips": [
+        "诊断第一刀：手动 `gc.collect()` 前后各读一次 RSS。回落是环与循环垃圾，不回落就是可达泄漏，后面所有排查方向都不一样。",
+        "对象数用 `len(gc.get_objects())` 取差值比读绝对数可靠：基线里有几千个解释器自身对象，只看增量。",
+        "`gc.collect()` 的返回值是「本次收回的对象个数」，不是字节数；它能证明「有垃圾被收」，不能证明「内存已经还给操作系统」。"
+      ],
+      "pitfalls": [
+        "看到 `del` 之后 RSS 没降就断定泄漏：环对象本来就要等 GC，RSS 也不会立刻还给 OS（arena 被缓存），这是正常现象。",
+        "在有 `__del__` 的对象里结环并期望立刻释放：终结器让对象至少多活一轮 GC，Python 3.4 之后虽然能收，但顺序不确定。"
+      ]
+    },
+    {
+      "title": "缓存漏写上界：峰值跟 key 基数走，不跟 QPS 走",
+      "body": "`functools.lru_cache(maxsize=None)` 和它的语法糖 `@cache` 是同一个东西：没有上界。上界缺失时，内存曲线不跟 QPS 走，跟 **key 基数**走——QPS 平稳、基数随用户量涨，RSS 就单调线性涨，且 `gc.collect()` 之后纹丝不动。\n\n实测：20,000 个不同 key，每个 value 带 1 KiB 的 `bytearray`。`maxsize=None` 时驻留 20,000 条，tracemalloc 峰值 **25.3 MiB**；`maxsize=1024` 时驻留 1,024 条，峰值 **1.5 MiB**，差 17.3 倍。关键在 `misses`：两版都是 20,000——每个 key 首次必然未命中，加不加边界命中率完全一样，省下的内存一点没花在正确性上。\n\n配置错的形态太常见：为了「少打一次库」顺手写 `@cache`，key 是 `user_id` 或查询参数，单机基数从几千涨到几十万，上线三周才被 OOM 打断。可观测顺序是：`currsize` 贴着 key 基数走、RSS 单调涨、`collect()` 无效、重启就恢复——四步全齐时别再怀疑 GC，直接去数缓存条数。",
+      "code": "\"\"\"缓存上界: 同样的访问量, maxsize 决定峰值内存。\"\"\"\nimport functools\nimport gc\nimport tracemalloc\n\nKEYS = 20000\n\n\ndef run(maxsize):\n    gc.collect()\n    tracemalloc.start()\n\n    @functools.lru_cache(maxsize=maxsize)\n    def load(k):\n        return {\"k\": k, \"blob\": bytearray(1024)}\n\n    for k in range(KEYS):\n        load(k)\n    cur, peak = tracemalloc.get_traced_memory()\n    tracemalloc.stop()\n    info = load.cache_info()\n    return info.currsize, info.misses, peak\n\n\nca, ma, pa = run(None)\ncb, mb, pb = run(1024)\nprint(\"[cache] maxsize=None currsize=%d misses=%d peak=%.1f MiB\" % (ca, ma, pa / 1048576))\nprint(\"[cache] maxsize=1024 currsize=%d misses=%d peak=%.1f MiB\" % (cb, mb, pb / 1048576))\nprint(\"[cache] ratio=%.1fx\" % (pa / pb))\n",
+      "codeLang": "python",
+      "tips": [
+        "上界按 key 基数设计，不按 QPS：`maxsize=1024` 在 20,000 个 key 上的命中率与 `None` 完全相同（misses 都是 20,000），边界是白拿的。",
+        "验证「上界没伤命中率」只看 `cache_info()` 的 `misses`：两次跑同一个 key 集合，misses 不变就说明淘汰策略没把热数据踢掉。",
+        "值的生命周期本来就该跟着调用方走的场景，用 `weakref.WeakValueDictionary`：没人引用就自动掉出缓存，不会变成泄漏源。"
+      ],
+      "pitfalls": [
+        "把 `@cache` 当成「加个缓存更快」：它等价于 `maxsize=None`，和 `@lru_cache()` 默认的 128 差的就是有没有上界这一件事。",
+        "压测只压 QPS 不压 key 基数：压测里 key 集合只有几百个，跑多久都不涨；线上基数一上来，同一份代码立刻穿。",
+        "自己写模块级 `if key not in cache: cache[key] = ...`：没有上界也没有淘汰，连 `cache_info()` 这种现成观测点都没有，只能靠 OOM 告诉你。"
+      ]
+    },
+    {
+      "title": "gen0 次数照涨、collected 挂零：这才是泄漏的指纹",
+      "body": "分代 GC 的触发条件是**净分配量**：第 0 代每新增约 700 个可追踪对象扫一次，活下来的往第 1 代推。于是 `collections` 跟「分配了多少」严格成正比，**跟「泄漏了多少」无关**——只看它，泄漏进程和健康进程的曲线几乎一样。\n\n实测：同一份「造 20,000 个两元环」的代码。边造边丢（真垃圾）时第 0 代触发 **47** 次、收回 **36,574** 个；全塞进 `box` 留住（可达泄漏）时触发 **52** 次、收回 **0** 个。次数几乎一样，`collected` 是 36,574 对 0——这就是泄漏的指纹。\n\n监控要记的是每代 `collections` 与 `collected` 的一对数，外加「gen2 跑完 RSS 有没有降」。`collected` 长期为 0 而 RSS 单调涨，说明对象全都可达，GC 再勤快也没用；`collected` 很高而 RSS 不降，那是 arena 没还给操作系统，属于容量问题。",
+      "code": "\"\"\"gen0 的 collections 与 collected: 泄漏版的 collected 挂零。\"\"\"\nimport gc\n\n\ndef mk_cycle(i):\n    a = [i]\n    b = [a]\n    a.append(b)\n    return a\n\n\ndef phase(keep):\n    gc.collect()\n    s0 = gc.get_stats()\n    box = []\n    for i in range(20000):\n        c = mk_cycle(i)\n        if keep:\n            box.append(c)\n    s1 = gc.get_stats()\n    g0c = s1[0][\"collections\"] - s0[0][\"collections\"]\n    g0n = s1[0][\"collected\"] - s0[0][\"collected\"]\n    gc.collect()\n    return g0c, g0n, len(box)\n\n\ngc.set_threshold(700, 10, 10)\nfor keep in (False, True):\n    c, n, k = phase(keep)\n    print(\"[keep=%s] gen0 collections=%d collected=%d kept=%d\"\n          % (\"yes\" if keep else \"no\", c, n, k))\n",
+      "codeLang": "python",
+      "tips": [
+        "`collections` 是「扫了几次」，`collected` 是「收回几个」；判断泄漏只认后者的增量。",
+        "`gc.get_stats()` 是进程启动至今的累计值，必须取差值再上报，否则重启一次告警就永远安静。",
+        "回收不下来的对象一律可达：顺着 `gc.get_referrers()` 往上找持有者，比盯 GC 参数有用得多。"
+      ],
+      "pitfalls": [
+        "拿「GC 次数暴涨」当泄漏证据：本例泄漏版 52 次、垃圾版 47 次，次数几乎相同，结论会完全相反。",
+        "以为 `gc.collect(0)` 能救老对象：它只扫第 0 代，早被推到 gen2 的对象要靠 `gc.collect()` 全量扫。",
+        "把「回收后 RSS 不降」当成泄漏：那多半是 arena 未归还，先把 `collected` 与 RSS 分开记再下结论。"
+      ]
+    },
+    {
+      "title": "把 gen0 阈值从 700 调到 50000：省下的 GC 次数用峰值内存买",
+      "body": "调 GC 参数最容易被当成「解决泄漏」，它其实只改变账单的付法：扫得稀，CPU 省了，峰值内存涨。\n\n实测：300 轮、每轮造 100 个两元环再丢弃。阈值 `(700,10,10)` 时第 0 代触发 **70** 次、收回 **47,210** 个，峰值追踪对象比基线多 **2,281** 个、峰值内存 **0.28 MiB**；改成 50,000 后只触发 **1** 次、收回 **49,800** 个，峰值对象 **49,801** 个（约 22 倍）、峰值内存 **4.85 MiB**（约 17 倍）。\n\n反转条件写清楚：短命批处理、CLI 脚本、一次性转换，进程活几十秒，`gc.disable()` 是纯赚；带 `fork` 的常驻服务要在 fork 前 `gc.freeze()`，把已有对象挪进永久代，子进程才不会因为 GC 改写引用计数而 COW 整堆复制；而**已有可达泄漏时调大阈值只是把峰值放大**，等于把每周一次的告警改成每天一次。",
+      "code": "\"\"\"阈值是账单的付法: gen0 阈值 700 vs 50000, 次数与峰值内存互换。\"\"\"\nimport gc\nimport tracemalloc\n\n\ndef run(g0):\n    old = gc.get_threshold()\n    gc.set_threshold(g0, old[1], old[2])\n    gc.collect()\n    base = len(gc.get_objects())\n    s0 = gc.get_stats()\n    tracemalloc.start()\n    peak_obj = 0\n    peak_mem = 0\n    for r in range(300):\n        junk = []\n        for i in range(100):\n            a = [i]\n            b = [a]\n            a.append(b)\n            junk.append(a)\n        del junk\n        peak_obj = max(peak_obj, len(gc.get_objects()) - base)\n        cur, pk = tracemalloc.get_traced_memory()\n        peak_mem = max(peak_mem, pk)\n    s1 = gc.get_stats()\n    tracemalloc.stop()\n    gc.set_threshold(*old)\n    return (s1[0][\"collections\"] - s0[0][\"collections\"],\n            s1[0][\"collected\"] - s0[0][\"collected\"], peak_obj, peak_mem / 1048576.0)\n\n\nfor g0 in (700, 50000):\n    c, n, po, pm = run(g0)\n    print(\"[threshold=%d] gen0_collections=%d collected=%d peak_objects=%d peak_mem=%.2f MiB\"\n          % (g0, c, n, po, pm))\n",
+      "codeLang": "python",
+      "tips": [
+        "动阈值前先量三个数：gen0 次数、峰值追踪对象数、峰值内存。只报其中一个等于没量。",
+        "`gc.freeze()` 在 fork 之前调用，把现存对象移进永久代，避免子进程把整堆复制一遍。",
+        "`gc.disable()` 只适合短命进程；常驻服务里禁用 GC，环垃圾会一直堆到 OOM。"
+      ],
+      "pitfalls": [
+        "用调大阈值掩盖泄漏：峰值从 0.28 MiB 涨到 4.85 MiB，泄漏速率一点没变，只是观察窗口变短了。",
+        "把 `threshold0` 设成 0 想让 GC「更积极」：实测第 0 代 0 次触发、收回 0 个，20,000 个环堆积成 +40,003 个对象——0 是关掉自动 GC，不是最勤快。",
+        "在常驻服务里 `gc.disable()` 图省 CPU：环垃圾永远不回收，健康压测下看不出来，跑几小时才 OOM。"
+      ]
+    },
+    {
+      "title": "三个真会犯的错：存异常、监听器不注销、超时设成 None",
+      "body": "**错误一：把异常对象存进成员变量。** `except ValueError as e: self.last_error = e`——异常持有 `__traceback__`，traceback 持有帧，帧持有当时的全部局部变量。实测：`handle()` 里一个 8 MiB 的 `Payload`，except 中把异常 append 进列表，函数返回后 weakref 仍取得出对象，tracemalloc 显示 **8.0 MiB** 未释放；`saved.clear()` 后立刻 released、**0.0 MiB**。每次只多几 KiB，最容易被当成正常波动。\n\n**错误二：全局注册了不注销。** 10,000 次请求各 new 一个 Handler 挂上模块级 bus，weakref 存活 **10,000/10,000**；配对的 remove 版本 **0/10,000**。事件总线、`atexit`、单例里的字典都算这一类，加进去的必须能拿出来。\n\n**错误三：超时设成 None 的重试队列。** 10,000 个任务，`timeout=None` 时 pending **10,000**、丢弃 **0**；改成 0.05s 后 pending **51**、丢弃 **9,949**。这也是灰度遗漏的典型形态：补丁只上 1/5 实例，队列增长率只降到原来的 1/5，看着「有效」，其实还在涨。",
+      "code": "\"\"\"三个真会犯的错: 存异常、监听器不注销、把超时设成 None。\"\"\"\nimport gc\nimport tracemalloc\nimport weakref\n\n\nclass Payload:\n    __slots__ = (\"blob\", \"__weakref__\")\n\n    def __init__(self, mb):\n        self.blob = bytearray(mb * 1024 * 1024)\n\n\nsaved = []\n\n\ndef handle():\n    p = Payload(8)\n    ref = weakref.ref(p)\n    try:\n        raise ValueError(\"boom\")\n    except ValueError as e:\n        saved.append(e)\n    return ref\n\n\ngc.collect()\ntracemalloc.start()\nref = handle()\ngc.collect()\nheld = ref() is not None\ncur1, _ = tracemalloc.get_traced_memory()\nsaved.clear()\ngc.collect()\nreleased = ref() is None\ncur2, _ = tracemalloc.get_traced_memory()\ntracemalloc.stop()\nprint(\"[exc] held=%s cur=%.1f MiB | cleared released=%s cur=%.1f MiB\"\n      % (held, cur1 / 1048576.0, released, cur2 / 1048576.0))\n\n\nclass Handler:\n    __slots__ = (\"name\", \"__weakref__\")\n\n    def __init__(self, name):\n        self.name = name\n\n\nbus = []\n\n\ndef subscribe(i):\n    h = Handler(\"req-%d\" % i)\n    bus.append(h)\n    return weakref.ref(h)\n\n\nrefs = [subscribe(i) for i in range(10000)]\nalive_bad = sum(1 for r in refs if r() is not None)\n\nbus2 = []\n\n\ndef subscribe_ok(i):\n    h = Handler(\"req-%d\" % i)\n    r = weakref.ref(h)\n    bus2.append(h)\n    bus2.remove(h)\n    return r\n\n\nrefs2 = [subscribe_ok(i) for i in range(10000)]\ngc.collect()\nalive_ok = sum(1 for r in refs2 if r() is not None)\nprint(\"[listener] leak alive=%d/%d | unsub alive=%d/%d\"\n      % (alive_bad, len(refs), alive_ok, len(refs2)))\n\n\ndef retry_queue(timeout_s):\n    now = 0.0\n    q = []\n    dropped = 0\n    for i in range(10000):\n        now += 0.001\n        q.append(None if timeout_s is None else now + timeout_s)\n        if timeout_s is not None:\n            kept = [d for d in q if d is None or d > now]\n            dropped += len(q) - len(kept)\n            q = kept\n    return len(q), dropped\n\n\nk1, d1 = retry_queue(None)\nk2, d2 = retry_queue(0.05)\nprint(\"[timeout] None: pending=%d dropped=%d | 0.05s: pending=%d dropped=%d\"\n      % (k1, d1, k2, d2))\n",
+      "codeLang": "python",
+      "tips": [
+        "把异常对象存起来等于把当次请求的整个帧存起来：要留痕就 `traceback.format_exc()` 存字符串，别存异常本身。",
+        "凡是 `append`、`register`、`add_listener` 的调用点，同一个函数里写配对的注销；不方便配对就用 `weakref.WeakSet`。",
+        "队列一律带上界和超时：`timeout=None` 不是「永不放弃」，是「永不清理」。"
+      ],
+      "pitfalls": [
+        "在 `except` 里打完日志又把异常对象塞进上报队列：日志是字符串，队列里那个对象把帧一起拖住了。",
+        "监听器用弱引用注册、回调却是强引用的闭包：闭包持有 self，弱引用一样救不回来。",
+        "把「超时设成 None」当可靠性配置：队列只进不出，还没有丢弃计数，出事时日志里什么都看不到。"
+      ]
+    }
+  ]
+}

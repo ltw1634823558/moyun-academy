@@ -1,0 +1,86 @@
+{
+  "kp_id": "D3.3.3.001",
+  "sections": [
+    {
+      "title": "状态行是唯一带着三位数字的那一行",
+      "body": "响应报文第一行是状态行，三段之间**必须**各有一个空格：`HTTP/1.1 404 Not Found`。程序只认中间那位三位数字；`Not Found` 这段 reason phrase 在 RFC 9110 里已降级成「给人看着舒服的装饰」，客户端不允许拿它判断结果——网关改写成中文也不影响任何正常客户端，但少了状态码后面那个空格，状态行就从三段变两段，数字字段直接消失。\n\n这一行由谁写：应用框架（Flask 的 `abort(404)`）、反向代理（nginx 连不上 upstream 时自己发 502）、CDN 边缘节点，三处都能生成或改写它。所以「用户看到 502」和「应用日志里没有 502」可以同时成立，排查第一步是确认这一行出自哪一跳。\n\n下面在 127.0.0.1 上手写一份 59 字节的响应，把原始字节、状态行长度、拆出的三个字段都打出来，再演示漏掉空格时会发生什么。",
+      "code": "import socket, threading\n\n# 手写一份最小响应：状态行 + 两个头 + 空行，共 59 字节\nRESP = (b\"HTTP/1.1 404 Not Found\\r\\n\"\n        b\"Server: demo\\r\\n\"\n        b\"Content-Length: 0\\r\\n\"\n        b\"\\r\\n\")\n\nsrv = socket.socket()\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind((\"127.0.0.1\", 0))          # 端口 0：让系统分配，不占固定端口\nsrv.listen(1)\nport = srv.getsockname()[1]\n\ndef once():\n    c, _ = srv.accept()\n    c.recv(4096)                    # 先读掉请求；不读就关，对端可能只收到 RST\n    c.sendall(RESP)\n    c.close()\n\nt = threading.Thread(target=once)\nt.start()\n\ns = socket.create_connection((\"127.0.0.1\", port), timeout=5)\ns.sendall(b\"GET /missing HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\")\nraw = b\"\"\nwhile True:\n    chunk = s.recv(4096)\n    if not chunk:\n        break\n    raw += chunk\ns.close(); t.join(); srv.close()\n\nline = raw.split(b\"\\r\\n\")[0]\nfields = line.split(b\" \")\nprint(\"total bytes  :\", len(raw))          # 59\nprint(\"first line   :\", line)              # b'HTTP/1.1 404 Not Found'\nprint(\"line length  :\", len(line))         # 22\nprint(\"three fields :\", fields[0], fields[1], b\" \".join(fields[2:]))\nprint(\"code as int  :\", int(fields[1]))    # 404\nprint(\"header count :\", len([x for x in raw.split(b\"\\r\\n\")[1:] if x]))   # 2\n\n# 少一个 SP：三段变两段，\"数字字段\" 落到 b'Not' 上\nbad = b\"HTTP/1.1404 Not Found\"\ntry:\n    int(bad.split(b\" \")[1])\nexcept ValueError as e:\n    print(\"missing SP   :\", type(e).__name__, \"->\", e)",
+      "codeLang": "python",
+      "tips": [
+        "`curl -sS -D -` 只看响应头第一行，能立刻分清 404 是应用发的还是网关发的。",
+        "转发上游响应时连 reason phrase 一起转，别硬编码 `Not Found`，否则同一个 404 的语义在不同上游下会混淆。",
+        "日志里记 `status=404` 这个整数而不是整行状态行，后面统计 4xx 占比才不用再写正则。"
+      ],
+      "pitfalls": [
+        "把 reason phrase 当语义：`HTTP/1.1 200 Something Wrong` 这种自造短语会让只看文本的日志系统判成成功，实测客户端解析到的只有 `200`，真相在 body 里。",
+        "用代理层的 502 冒充应用的 500：nginx 连不上 upstream 时自己生成 502，应用日志里查不到任何痕迹，先看 access log 的 `$upstream_status` 是否为空。",
+        "手写响应时漏掉状态码后的空格，客户端不是「降级猜测」而是直接抛 `ValueError`，整条连接废掉。"
+      ]
+    },
+    {
+      "title": "204 和 304 没有 body，多读 5 字节后面全乱",
+      "body": "204 和 304 是协议规定**没有消息体**的两个状态码（HEAD 响应同理），即使头部写着 `Content-Length: 5`，客户端也必须直接跳到下一条报文。判定顺序固定：HEAD / 204 / 304 -> 0 字节；否则 `Transfer-Encoding: chunked` 优先于 `Content-Length`；两个头同时出现是请求走私的危险信号，规范要求丢掉整条连接。\n\n为什么这条规则性命攸关：HTTP/1.1 长连接上的响应之间没有分隔符，消息边界全靠长度算出来。中间的代理、网关或自研 SDK 多读了 5 字节，下一条响应就从第 5 个字节开始解析——状态行成了 `1.1 200 OK`，整数解析抛异常；更坏的是没抛异常但整体错位，把响应 A 的 body 当成响应 B 的头部，日志里表现为莫名其妙的 400 和内容串号。\n\n下面的代码把 304 和 200 拼进同一条字节流，分别用「信 Content-Length」和「按 RFC 跳过 body」算偏移，差出来的 5 字节就是错位的起点。",
+      "code": "# 同一条长连接上连着两条响应：304（不该有 body）+ 200（body 是 hello）\nwire = (b\"HTTP/1.1 304 Not Modified\\r\\nContent-Length: 5\\r\\nETag: \\\"v7\\\"\\r\\n\\r\\n\"\n        b\"HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\n\\r\\nhello\")\n\nhead_end = wire.index(b\"\\r\\n\\r\\n\") + 4\nfirst_cl = int(wire.split(b\"Content-Length: \")[1].split(b\"\\r\\n\")[0])\n\nnaive = head_end + first_cl        # 错：304 也按 Content-Length 读 body\nprint(\"304 body start :\", head_end)             # 60\nprint(\"naive offset   :\", naive)                # 65\nprint(\"next 16 bytes  :\", wire[naive:naive + 16])\nprint(\"desync bytes   :\", naive - head_end)     # 5\n\nprint(\"rfc offset     :\", head_end)             # 60\nprint(\"next 16 bytes  :\", wire[head_end:head_end + 16])\nprint(\"wire total     :\", len(wire), \"consumed ok:\", head_end + 15 + 5)",
+      "codeLang": "python",
+      "tips": [
+        "算 body 长度前先看状态码，再看 `Transfer-Encoding`，最后才信 `Content-Length`，顺序颠倒就会踩上面这个坑。",
+        "304 响应仍然要带 `ETag` 和 `Cache-Control`，否则客户端下次不知道该拿什么去比对，只能退回无条件 200。",
+        "自研 HTTP 客户端时把「已消费字节数」打进日志，错位问题一眼就能定位。"
+      ],
+      "pitfalls": [
+        "给 304 顺手加一个表示资源大小的 `Content-Length`（本意是给监控看），严格的客户端按长度读 body，长连接上后面所有响应整体错位 5 字节。",
+        "同时返回 `Transfer-Encoding: chunked` 和 `Content-Length`，不同实现谁优先的看法不一致，这是请求走私的经典入口。",
+        "把 204 当成「空 body 的 200」用，还带上 `Content-Type`，部分客户端会因此报协议错。"
+      ]
+    },
+    {
+      "title": "304 省的是一个 RTT，窗口才是吞吐的天花板",
+      "body": "同城 RTT 按 30 毫秒算：冷连接首字节 = TCP 1 RTT + TLS1.3 1 RTT + 请求响应 1 RTT = 90 毫秒，命中缓存、复用连接只要 30 毫秒。这就是 304 的真正价值——它省掉的不只是字节，还有「让你再走一趟」的那段时间。\n\n字节账可以自己复算：首屏 HTML 48 KiB 加 540 B 响应头是 49692 B，304 整条只要 180 B。刷新 20 次，全发 200 是 993840 B，1 次 200 加 19 次 304 只有 53112 B，省掉 94.7%。\n\n吞吐那边是硬上限，跟 CPU 无关：窗口 64 KiB、RTT 30 毫秒时单连接上限 = 65536 / 0.03 约 2.18 MB/s，也就是 17.48 Mbit/s，加机器也超不过这条线，因为瓶颈是「窗口除以 RTT」。要跑满 100 Mbit/s，窗口至少 100e6 / 8 * 0.03 = 375000 B（366 KiB）；窗口提到 256 KiB，同一条链路能到 69.91 Mbit/s。跨洋 RTT 200 毫秒时这个数字还要再除以 6，这正是窗口缩放和 BBR 存在的理由。",
+      "code": "RTT = 0.030              # 往返 30 ms\nW = 64 * 1024            # 接收窗口 64 KiB\nHTML = 48 * 1024         # 首屏 HTML\nHDR = 540                # 200 的响应头\nRESP304 = 180            # 304 整条响应\n\n# 冷连接：TCP 1 RTT + TLS1.3 1 RTT + 请求响应 1 RTT\nprint(\"cold first byte ms :\", round(RTT * 3 * 1000, 1))    # 90.0\nprint(\"warm first byte ms :\", round(RTT * 1000, 1))        # 30.0\n\nfull = HDR + HTML\nprint(\"200 bytes          :\", full)                        # 49692\nprint(\"304 bytes          :\", RESP304)                     # 180\nprint(\"saved per hit      :\", full - RESP304, \"=>\", round((full - RESP304) / full * 100, 1), \"%\")\nprint(\"20 hits always 200 :\", full * 20)                   # 993840\nprint(\"20 hits 1x200+19x304:\", full + RESP304 * 19)        # 53112\n\ntput = W / RTT                                             # 字节/秒上限\nprint(\"64KiB/30ms B/s     :\", round(tput), \"->\", round(tput * 8 / 1e6, 2), \"Mbit/s\")\nneed = 100e6 / 8 * RTT\nprint(\"100Mbit/s needs B  :\", round(need), \"=>\", round(need / 1024), \"KiB window\")\nprint(\"256KiB window Mbit/s:\", round(256 * 1024 / RTT * 8 / 1e6, 2))",
+      "codeLang": "python",
+      "tips": [
+        "先量 RTT（`ping` 或浏览器 Timing 的 `connectStart`），再按「窗口不小于带宽乘 RTT」反推需要的窗口，别凭感觉调。",
+        "缓存命中用条件请求（`If-None-Match` 加 304），别用「200 加空 body」——后者会让客户端拿空内容覆盖缓存。",
+        "冷连接每次都要付 3 个 RTT，长连接池和预连接省的就是这部分固定开销。"
+      ],
+      "pitfalls": [
+        "只调大服务端发送缓冲却不看客户端接收窗口：吞吐由较小的那一端决定，改错端等于没改。",
+        "把 304 当「响应体为空」透给前端，前端以为拿到了新内容，把渲染结果清空。",
+        "在 30 毫秒链路上靠加并发连接追吞吐，连接数翻倍的收益递减，还可能触发服务端 429。"
+      ]
+    },
+    {
+      "title": "4xx 别重试，5xx 也未必能重试",
+      "body": "4xx 的含义是「你这条请求本身有问题」，原样重发结果不会变：401 要先换令牌，403 是权限不够，409 是状态冲突（得先拉最新版本再改），422 是字段校验失败。把它们塞进重试队列，只是把一次错误放大成四次。\n\n5xx 看上去都该重试，实际要分三种：\n\n- **502 / 504** 是网关视角——上游挂了或超时。此时上游很可能**已经执行**完了，POST 重试就是重复下单。\n- **503 / 429** 常带 `Retry-After`，服务端在明说「等 N 秒」，立刻重试等于帮着把它压垮。\n- **500** 一般是代码抛异常，重试多半原样再失败一次。\n\n所以判定函数需要三个输入：状态码、这个方法是否幂等、已经试过几次。下面 10 条日志跑出来是放行 2 条、重试 2 条、等 Retry-After 1 条、判死 5 条；而对 504 的非幂等请求机械重试 3 次，等于同一笔订单写了 4 遍。",
+      "code": "IDEMP = {\"GET\", \"HEAD\", \"PUT\", \"DELETE\"}     # 幂等：重发不会多出副作用\n\ndef decide(method, code, attempt):\n    if code in (429, 503):                     # 服务端在说\"等一会儿\"\n        return \"wait-retry-after\"\n    if code in (502, 504):                     # 上游可能已经执行过\n        return \"retry\" if method in IDEMP else \"fail\"\n    if 500 <= code < 600:\n        return \"retry\" if method in IDEMP and attempt < 2 else \"fail\"\n    if 400 <= code < 500:                      # 请求本身有问题，重发无效\n        return \"fail\"\n    return \"ok\"\n\nlog = [(\"GET\", 200, 1), (\"GET\", 304, 1), (\"POST\", 409, 1), (\"GET\", 429, 1),\n       (\"POST\", 502, 1), (\"GET\", 504, 1), (\"POST\", 500, 1), (\"PUT\", 500, 1),\n       (\"GET\", 500, 2), (\"GET\", 500, 3)]\ntally = {}\nfor method, code, att in log:\n    d = decide(method, code, att)\n    tally[d] = tally.get(d, 0) + 1\n    print(f\"{method:4s} {code} try={att} -> {d}\")\nprint(\"summary:\", tally)      # 10 条：ok 2、retry 2、wait-retry-after 1、fail 5\n\n# 反例：非幂等请求在 504 上机械重试\nn = 3\nprint(\"POST 504 attempts total:\", n + 1, \"=> duplicate writes:\", n)   # 4 => 3",
+      "codeLang": "python",
+      "tips": [
+        "重试前先问两句：重发会不会产生第二份副作用？服务端有没有给 `Retry-After`？",
+        "重试用指数退避加抖动，别用固定 100 毫秒——同一批客户端会同时回来打第二波。",
+        "把 429/503 的 `Retry-After` 直接读进调度器，比自己猜间隔准确。"
+      ],
+      "pitfalls": [
+        "对所有 5xx 无脑重试 3 次：POST 支付遇到 504 时上游多半已扣款，重试等于重复下单，4 次请求产生 4 笔。",
+        "把 429 归进 4xx 分支直接失败，用户看到「请求错误」，其实等 2 秒就能成功。",
+        "把 401 和 403 混为一谈：401 换令牌后重放能成功，403 重放只会再吃一次 403。"
+      ]
+    },
+    {
+      "title": "拿不到状态码的那一半故障",
+      "body": "排障时最容易被忽略的，是那些客户端**根本拿不到状态码**的故障：TCP 没连上、名字没解析、TLS 没握完，HTTP 层还没开始对话。浏览器里显示 `ERR_CONNECTION_REFUSED`，SDK 里是一个异常对象，不是 502，所以在 5xx 日志里永远查不到。\n\n- **TIME_WAIT 堆积**：主动关闭方要占住四元组 2 乘 MSL（Linux 默认 60 秒）。临时端口只有 28232 个，每秒 300 次主动关闭就是稳态 18000 个占用（64%），到 500 次每秒就超过 100%，新建连接直接报 `EADDRNOTAVAIL`——现象是「突然连不上」，日志里一个 5xx 都没有。\n- **队头阻塞**：HTTP/1.1 长连接上一个慢响应挡住后面所有请求；HTTP/2 上一个丢包让同一条 TCP 上所有流一起等。表现是延迟整体抬升，状态码全是 200。\n- **DNS 缓存**：TTL 60 秒意味着改记录后 1 分钟内仍有请求打到旧 IP，旧机器下线时就是一片 502；TTL 3600 就要等一小时。\n- **证书校验失败**：`SSLCertVerificationError` 发生在握手阶段，服务端连请求都收不到，自然无从「返回 401」。\n\n下面实测本机回环一次建连加关闭约 165 微秒，而跨城一次 RTT 是 30 毫秒，差三个数量级——这就是为什么短连接压测的数字和长连接的真实延迟完全不是一回事。",
+      "code": "import socket, errno, time, threading\n\n# 1) 连到没人监听的端口：客户端拿到的是连接异常，不是任何状态码\nprobe = socket.socket()\nprobe.bind((\"127.0.0.1\", 0))\ndead = probe.getsockname()[1]\nprobe.close()\ntry:\n    socket.create_connection((\"127.0.0.1\", dead), timeout=5)\nexcept OSError as e:\n    print(\"refused :\", type(e).__name__, \"errno=\", e.errno)\n\n# 2) 名字解析失败发生在 HTTP 之前，同样没有状态码\ntry:\n    socket.getaddrinfo(\"api.no-such-host.invalid\", 80)\nexcept socket.gaierror as e:\n    print(\"dns     :\", type(e).__name__, \"errno=\", e.errno, errno.errorcode.get(e.errno))\n\n# 3) 实测本机回环一次建连+关闭的成本\nsrv = socket.socket()\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen(512)\naddr = srv.getsockname()\n\ndef accept_loop():\n    while True:\n        try:\n            c, _ = srv.accept()\n        except OSError:\n            return\n        c.close()\n\nth = threading.Thread(target=accept_loop)\nth.start()\ntime.sleep(0.5)\nN = 500\nt0 = time.perf_counter()\nfor _ in range(N):\n    s = socket.socket()\n    s.connect(addr)\n    s.close()\nt1 = time.perf_counter()\nsrv.close()\nth.join()\nprint(\"loopback connect+close us:\", round((t1 - t0) / N * 1e6, 1))\n\n# 4) TIME_WAIT 占住四元组：Linux 默认 60 秒，临时端口 28232 个\nfor rate in (100, 300, 500, 800):\n    print(f\"conn/s={rate:4d} steady_tw={rate * 60:6d} ports={rate * 60 / 28232:6.0%}\")",
+      "codeLang": "python",
+      "tips": [
+        "排查顺序固定：DNS -> TCP -> TLS -> HTTP。前三段失败不会有状态码，别一头扎进 5xx 日志。",
+        "看到一片连不上先数 `netstat -an | grep TIME_WAIT | wc -l`，接近临时端口总数就是端口耗尽。",
+        "证书问题用 `openssl s_client -connect host:443 -servername host` 验证，漏掉 `-servername` 会把 SNI 站点误判成证书不匹配。",
+        "DNS 变更前先把 TTL 调小，等过一个旧 TTL 周期再切，回滚窗口就从小时级降到分钟级。"
+      ],
+      "pitfalls": [
+        "把 TLS 握手失败当 401 排查：服务端根本没收到请求，鉴权日志里当然什么都没有。",
+        "短连接压测只看 QPS 不看 TIME_WAIT，跑到端口耗尽后现象是随机报错，很容易误判成服务端不稳。",
+        "用了长 TTL 又直接改 DNS 记录，旧 IP 上的请求要等 TTL 过期才消失，灰度期间新旧流量比例完全不受控。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.14.7.001",
+  "sections": [
+    {
+      "title": "fd 是进程表里的下标，文件在内核对象里",
+      "body": "`open()` 返回的整数是**本进程 fd 表的下标**，不是文件本身。下标指向内核里的「打开文件描述」（open file description），描述里存着**当前偏移**和打开方式；描述再指向 inode，那里才是数据和元数据。\n\n对号入座三个反直觉的现象：\n\n- 同一路径 `open()` 两次得到两个表项，偏移各走各的——实测 `a`、`b` 读 3 字节后分别是 3 和 0。\n- `os.dup(a)` 复制的是**表项的引用**，不是表项，所以 `c` 与 `a` 共享偏移：实测三者是 3、0、3。\n- `close()` 只是把引用计数减一，归零才真正释放，所以关掉一个 fd 不影响它 `dup` 出来的兄弟。\n\nfd 号永远是**当前最小可用**的：关掉 4 之后紧接着 `open()` 又拿到 4（实测 `True`）。这说明 fd 数值没有业务含义，只反映表里的空位——把它当文件 ID 存进配置或日志，换个进程就指向别的东西了。`fork` 继承的是整张表的引用，父子共享同一批偏移，这就是父进程 `read` 过之后子进程接着往下读的原因。",
+      "code": "import os, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"fd_\")\ntry:\n    p = os.path.join(d, \"a.txt\")\n    with open(p, \"w\") as f:\n        f.write(\"0123456789\")\n\n    a = os.open(p, os.O_RDONLY)     # fd 3\n    b = os.open(p, os.O_RDONLY)     # fd 4: second open, own file description\n    c = os.dup(a)                   # fd 5: same description as a\n\n    os.read(a, 3)\n    print(\"fd a,b,c =\", a, b, c)                       # fd a,b,c = 3 4 5\n    print(\"offset a,b,c =\", os.lseek(a, 0, os.SEEK_CUR),\n          os.lseek(b, 0, os.SEEK_CUR), os.lseek(c, 0, os.SEEK_CUR))\n    # offset a,b,c = 3 0 3  -> dup shares the offset, separate open does not\n    print(\"same inode a,b:\", os.fstat(a).st_ino == os.fstat(b).st_ino)\n    # same inode a,b: True  -> two descriptions, one inode\n\n    os.close(b)\n    e = os.open(p, os.O_RDONLY)     # lowest free number wins\n    print(\"lowest free reused:\", e, e == b)            # lowest free reused: 4 True\n    for fd in (a, c, e):\n        os.close(fd)\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "记住三层：fd 数字（进程私有） -> 打开文件描述（偏移与标志，dup 和 fork 共享） -> inode（数据与元数据，跨进程共享）。",
+        "调试时 `os.fstat(fd).st_ino` 比路径可靠：路径可能已被 rename，或同一 inode 挂了多个名字。",
+        "自己封装 fd 时返回对象并实现 `__enter__`/`__exit__`，比记着手写 close 靠谱。"
+      ],
+      "pitfalls": [
+        "把 fd 数字当稳定标识存进数据库或配置：进程重启后 3 可能是完全不同的文件。",
+        "以为 `dup` 得到的是「副本」、两边各读各的；实际共享偏移，一边读走 3 字节，另一边就从第 4 字节开始。",
+        "多线程共用一个 fd 却没做偏移保护：两个线程 `read` 同一 fd 会互相踩偏移。"
+      ]
+    },
+    {
+      "title": "路径只是名字，stat 和 unlink 作用在 inode 上",
+      "body": "路径只是 **dentry**（目录项）的名字，`stat` 返回的是它指向的 inode。把名字和对象分开看，几个现象就都顺了：\n\n- `os.link(p, q)` 给同一个 inode 挂两个名字，`st_nlink` 变 2，两个路径的 `st_ino` 完全相等（实测 `True`）。\n- `os.rename()` 只改 dentry，inode 号不变（实测 `True`）。\n- 删名字是 dentry 层的事，inode 的生死由引用计数决定。\n\n第三条在本机（Windows）上以报错形式出现：文件被打开时不允许 `unlink`，实测 `errno 13` / `winerror 32`，关掉 fd 之后再删就成功了。POSIX 的语义相反——`unlink` 立刻成功、名字消失，但只要还有 fd 指向 inode，数据仍在盘上，最后一个 `close` 才回收。所以 Linux 上「删了文件空间没回来」是正常现象，`lsof +L1` 能看到标着 `(deleted)` 的持有者。日志轮转用「rename 再 reopen」而不是直接截断，原因也在这里：rename 不打断旧 inode 上的 fd，截断才会。",
+      "code": "import os, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"ino_\")\ntry:\n    p = os.path.join(d, \"data.txt\")\n    q = os.path.join(d, \"alias.txt\")\n    with open(p, \"w\") as f:\n        f.write(\"hello\")\n    os.link(p, q)\n    s = os.stat(p)\n    print(\"hardlink nlink:\", s.st_nlink, \"same ino:\", os.stat(q).st_ino == s.st_ino)\n    # hardlink nlink: 2 same ino: True  -> two names, one inode\n    r = os.path.join(d, \"renamed.txt\")\n    os.rename(p, r)\n    print(\"ino after rename same:\", os.stat(r).st_ino == s.st_ino)\n    # ino after rename same: True  -> rename only moves the dentry\n    fd = os.open(q, os.O_RDONLY)\n    try:\n        os.unlink(q)\n        print(\"unlink while open: OK\")\n    except OSError as e:\n        print(\"unlink while open: errno\", e.errno, \"winerror\", getattr(e, \"winerror\", None))\n    # unlink while open: errno 13 winerror 32  (POSIX allows it; inode lives on)\n    print(\"fd still readable:\", os.read(fd, 5))      # fd still readable: b'hello'\n    os.close(fd)\n    os.unlink(q)\n    print(\"unlink after close: OK, nlink now\", os.stat(r).st_nlink)\n    # unlink after close: OK, nlink now 1\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "`st_nlink` 是名字的个数，不是引用计数：删掉一个硬链接名字，inode 不会动。",
+        "判断「空间为什么没释放」先找持有者：`lsof +L1`；找不到就不是 fd 的事。",
+        "硬链接只能同分区；跨分区 `os.link` 会 `EXDEV`，得用软链接。"
+      ],
+      "pitfalls": [
+        "用 `os.path.exists()` 判断文件是否「还在被使用」——它只查 dentry，删了名字的在用文件会判 False。",
+        "拿 inode 号当唯一 ID 做缓存键：不同分区的 inode 号会重复，必须 `(st_dev, st_ino)` 一起用。",
+        "在 Windows 上写「打开着的文件可以删」的跨平台代码：实测直接 errno 13 / winerror 32。"
+      ]
+    },
+    {
+      "title": "mmap 把页表接到页缓存上，缺页是它的账单",
+      "body": "`read()` 必须把数据从内核页缓存**复制**到用户缓冲区；`mmap` 不复制，它把你的页表项直接指向页缓存里的物理页。省掉的是那次 64 MiB 的拷贝，代价换成**缺页**：第一次碰某一页时触发缺页中断，内核才把页表填上。\n\n实测 64 MiB（16384 页）：`mmap.find()` 扫第一遍 29.92 ms，第二遍 16.64 ms，差值 13.28 ms 就是 16384 次首次触页的成本，摊到每页 0.81 us。同一文件的 `read()` 一次 23.2 ms（含用户缓冲的分配和一次完整拷贝）。\n\n于是取舍会反转：只扫一遍的大文件 `read()` 更快（23.2 < 29.92），因为 mmap 的缺页要当场付；反复随机访问同一段，mmap 只付一次缺页，第二遍的 16.64 ms 就是纯内存读的成本，而 `read()` 每遍都要再拷一次。零拷贝的收益也在这里被量化——省下的是 13.9 ms 量级的 memcpy，不是省下几次系统调用。\n\n直接证据：`mmap` 写进去的字节，`read()` 立刻读到 `Z`，两条路径访问同一份页缓存，不需要 `fsync`。",
+      "code": "import os, mmap, time, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"mm_\")\ntry:\n    p = os.path.join(d, \"big.bin\")\n    size = 64 * 1024 * 1024\n    with open(p, \"wb\") as f:\n        f.write(b\"a\" * size)\n        f.flush()\n        os.fsync(f.fileno())\n\n    t0 = time.perf_counter()\n    with open(p, \"rb\") as f:\n        data = f.read()          # page cache -> user buffer: one full copy\n    t_read = time.perf_counter() - t0\n\n    fd = os.open(p, os.O_RDWR)\n    mm = mmap.mmap(fd, size)\n    t0 = time.perf_counter()\n    mm.find(b\"zz\")               # first pass: every page faults in\n    t_first = time.perf_counter() - t0\n    t0 = time.perf_counter()\n    mm.find(b\"zz\")               # second pass: pages already mapped\n    t_second = time.perf_counter() - t0\n    t0 = time.perf_counter()\n    copied = bytes(memoryview(mm))\n    t_copy = time.perf_counter() - t0\n\n    mm[0:1] = b\"Z\"               # write through the mapping\n    mm.flush()\n    mm.close()\n    os.close(fd)\n    with open(p, \"rb\") as f:\n        b0 = f.read(1)\n\n    pages = size // 4096\n    print(\"read() ms:\", round(t_read * 1000, 1), \"bytes:\", len(data))\n    # read() ms: 23.2 bytes: 67108864\n    print(\"mmap pages:\", pages, \"first ms:\", round(t_first * 1000, 2),\n          \"second ms:\", round(t_second * 1000, 2))\n    # mmap pages: 16384 first ms: 29.92 second ms: 16.64\n    print(\"per-page first touch us:\", round((t_first - t_second) * 1e6 / pages, 2))\n    # per-page first touch us: 0.81\n    print(\"mmap->bytes copy ms:\", round(t_copy * 1000, 1), \"copied:\", len(copied))\n    # mmap->bytes copy ms: 13.9 copied: 67108864\n    print(\"byte0 seen through read() after mmap write:\", b0)\n    # byte0 seen through read() after mmap write: b'Z'\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "mmap 的收益来自「省一次拷贝 + 反复访问只付一次缺页」，单次顺序读大文件它反而更慢。",
+        "映射写回不是立刻落盘：`flush()` 只把脏页交给内核，真正持久化还要 `os.fsync(fd)`。",
+        "映射区的写入不要假设「进程退出就落盘」，脏页由内核按自己的节奏写回。"
+      ],
+      "pitfalls": [
+        "切片赋值大小对不上映射区，直接 `ValueError: mmap slice assignment is wrong size`。",
+        "映射了文件再把它截断，访问映射区在 Linux 上是 `SIGBUS`，不是普通异常，进程直接挂。",
+        "以为 mmap 省内存：映射占的是虚拟地址空间，物理页仍是页缓存那一份，两件事别混。"
+      ]
+    },
+    {
+      "title": "一次系统调用值多少钱：92 倍与 4.2 倍",
+      "body": "系统调用的价格可以现场量，不必背「几千个时钟周期」。本机 CPython 3.12，每项 20000 次取平均：\n\n- `os.stat(path)` 4874 ns，`os.fstat(fd)` 9019 ns——省掉路径解析反而更贵（Windows 实现路径不同），别把「少查一次目录」当成必然更快。\n- 同进程查一次字典 53 ns，所以**一次 stat ≈ 92 次字典查询**。\n- `os.pipe` 写一个字节再读回来 1251 ns，这是两次系统调用。\n- 两个线程用 `Event` 来回一次 20464 ns，约等于 **4.2 次 stat**。\n\n量级顺序就此明确：内存操作 < 系统调用 < 上下文切换。1000 次 stat 是 4.9 ms，一个「遍历目录逐文件 stat」的接口在 1 万文件上就是 49 ms 起步；而一次阻塞唤醒 20 us 的量级意味着「线程多、唤醒密」比「多几次 stat」贵一个档。所以优化要对准量级：先砍上下文切换（线程模型、锁粒度），再砍系统调用（批量、缓冲），最后才谈零拷贝里那点 memcpy。",
+      "code": "import os, time, tempfile, shutil, threading\n\nd = tempfile.mkdtemp(prefix=\"sys_\")\ntry:\n    p = os.path.join(d, \"f\")\n    with open(p, \"w\") as f:\n        f.write(\"x\")\n    N = 20000\n\n    t0 = time.perf_counter()\n    for _ in range(N):\n        os.stat(p)\n    t_stat = (time.perf_counter() - t0) / N\n\n    fd = os.open(p, os.O_RDONLY)\n    t0 = time.perf_counter()\n    for _ in range(N):\n        os.fstat(fd)\n    t_fstat = (time.perf_counter() - t0) / N\n\n    dct = {\"k\": 1}\n    t0 = time.perf_counter()\n    for _ in range(N):\n        dct[\"k\"]\n    t_lookup = (time.perf_counter() - t0) / N\n\n    r, w = os.pipe()\n    t0 = time.perf_counter()\n    for _ in range(N):\n        os.write(w, b\"x\")\n        os.read(r, 1)\n    t_pipe = (time.perf_counter() - t0) / N\n\n    rounds = 2000\n    ev1, ev2 = threading.Event(), threading.Event()\n    def worker():\n        for _ in range(rounds):\n            ev1.wait()\n            ev1.clear()\n            ev2.set()\n    th = threading.Thread(target=worker)\n    th.start()\n    t0 = time.perf_counter()\n    for _ in range(rounds):\n        ev1.set()\n        ev2.wait()\n        ev2.clear()\n    t_wake = (time.perf_counter() - t0) / rounds\n    th.join()\n\n    for fd_ in (fd, r, w):\n        os.close(fd_)\n\n    print(\"stat ns:\", round(t_stat * 1e9))       # stat ns: 4874\n    print(\"fstat ns:\", round(t_fstat * 1e9))     # fstat ns: 9019\n    print(\"dict ns:\", round(t_lookup * 1e9))     # dict ns: 53\n    print(\"stat / dict =\", round(t_stat / t_lookup))          # stat / dict = 92\n    print(\"pipe write+read ns:\", round(t_pipe * 1e9))        # pipe write+read ns: 1251\n    print(\"thread wakeup ns:\", round(t_wake * 1e9), \"= stat x\",\n          round(t_wake / t_stat, 1))                            # thread wakeup ns: 20464 = stat x 4.2\n    print(\"1000 stat calls ms:\", round(t_stat * 1000 * 1000, 1))  # 1000 stat calls ms: 4.9\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "先量再优化：这些数字随手一测就能拿到，比记「系统调用很贵」有用得多。",
+        "`os.scandir()` 一次系统调用就能拿到名字和类型，别用 `os.listdir()` 再逐个 `stat`。",
+        "批量接口（`readv`/`writev`、`sendfile`）省的是系统调用次数，不是拷贝次数，两件事要分开算。"
+      ],
+      "pitfalls": [
+        "把「减少系统调用」当成「零拷贝」：前者省 us 级开销，后者省 memcpy 带宽，优化方向完全不同。",
+        "用 sleep 或忙等模拟并发来量上下文切换，量到的全是调度器噪声，不是真实唤醒成本。",
+        "在循环里对每个文件 `os.path.getsize()`：那就是又一次 stat，几千个文件就多几十毫秒。"
+      ]
+    },
+    {
+      "title": "表会被填满：8189 个 fd、僵尸进程与 inode 耗尽",
+      "body": "fd 表是有限资源，上限可以撞出来：反复 `os.open` 同一文件，**第 8189 次之后失败**，`errno 24`（EMFILE），最大 fd 号 8191——Windows CRT 上限 8192，Linux 默认 `ulimit -n` 常是 1024，服务端会调到 65535。\n\n泄漏的形态很朴素：异常路径没 close、socket 没关、`Popen` 忘了 wait。计数怎么看：Linux 数 `/proc/<pid>/fd` 的目录条目，Windows 用 `psutil.Process().num_handles()`——实测开 50 个 fd，句柄数从 188 涨到 238，全关回落到 188。\n\n另外三类真实故障：\n\n- **僵尸进程**：子进程退出、父进程没 `wait`，留下 `Z` 条目，占 pid 不占内存，`ps` 里一排 `Z` 就是它。\n- **inode 耗尽**：几十万小文件占满 `df -i`，`df -h` 还显示有空间，`open` 直接 `ENOSPC`。\n- **LT/ET 用错**：epoll 边缘触发只在状态变化时通知一次，必须循环读到 `EAGAIN`，否则剩下的数据永远不再通知；水平触发没读完会重复通知，「LT 正常、换 ET 丢事件」是最常见的线上事故。",
+      "code": "import os, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"lim_\")\ntry:\n    p = os.path.join(d, \"f\")\n    open(p, \"w\").close()\n\n    try:\n        import psutil\n        pr = psutil.Process()\n        base = pr.num_handles()\n        keep = [os.open(p, os.O_RDONLY) for _ in range(50)]\n        grown = pr.num_handles()\n        for fd in keep:\n            os.close(fd)\n        print(\"handles:\", base, \"->\", grown, \"delta:\", grown - base,\n              \"after close:\", pr.num_handles())\n        # handles: 188 -> 238 delta: 50 after close: 188\n    except ImportError:\n        print(\"no psutil, skip handle count\")\n\n    fds = []\n    try:\n        while True:\n            fds.append(os.open(p, os.O_RDONLY))\n    except OSError as e:\n        print(\"opened before failure:\", len(fds), \"errno:\", e.errno,\n              \"max fd:\", max(fds))\n        # opened before failure: 8189 errno: 24 max fd: 8191\n    finally:\n        for fd in fds:\n            try:\n                os.close(fd)\n            except OSError:\n                pass\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "所有 fd 的获取都要有配对的释放路径：`with`、`try/finally`，或 `contextlib.ExitStack` 集中管。",
+        "调大 `ulimit -n` 之前先查泄漏；本机没有 `/proc`，访问它抛 `FileNotFoundError` errno 2。",
+        "监控里加一条「进程 fd 数」曲线，比出事之后 `lsof` 现抓快得多。"
+      ],
+      "pitfalls": [
+        "`except` 分支里 return 却没关 fd：这正是 8189 之后 EMFILE 最常见的来源。",
+        "以为关掉文件对象就一定关掉 fd：CPython 靠引用计数回收时才关，其他实现不保证这么及时。",
+        "epoll 注册了 ET 却只 `recv` 一次：剩下的数据不再触发事件，表现为「偶发丢包、请求卡住」。"
+      ]
+    }
+  ]
+}

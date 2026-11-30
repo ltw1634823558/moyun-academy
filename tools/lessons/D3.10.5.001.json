@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.10.5.001",
+  "sections": [
+    {
+      "title": "握手时间线上，谁在什么时候做了什么",
+      "body": "把一次首屏请求拆成时间线，才看得出 QUIC 省的是哪一段往返。\n\n**TCP + TLS 1.3**：内核发 SYN；服务端回 SYN+ACK；客户端回 ACK 时**顺便**捎上 ClientHello（TCP 握手和 TLS 握手没法合包，只能这样叠一层）；服务端回 ServerHello 到 Finished；客户端才发 HTTP GET；响应首字节回来 —— 一共 **2.5 个 RTT**。代码跑出来：RTT 30 ms 时首字节 75 ms。\n\n**QUIC 首次连接**：ClientHello 装在 Initial 包里，服务端一个 flight 带回 ServerHello、证书和 Finished，客户端发 Finished 时**同时**发 GET，首字节 **1.5 个 RTT = 45 ms**。省下的 1 个往返单看只有 30 ms，但首屏要连好几个域名，每个各付一次。\n\n**0-RTT 恢复**：GET 跟着缓存的密钥直接发出，首字节 0.5 个 RTT = 15 ms，比 TCP 省 60 ms。代价是 0-RTT 数据**可以被重放** —— 攻击者录下整段再发一次，服务端分不出。所以只允许幂等请求走 0-RTT；一个「下单」请求走了 0-RTT，用户可能被扣两次钱。\n\n防重放靠客户端自律（不发非幂等请求）加服务端限额，规范给了能力，没有给保证。",
+      "code": "# 首字节要等几个 RTT：RTT = 30 ms 的移动网络，客户端发出第一个包记为 t = 0\nRTT = 0.030\n\ntimeline = [\n    (\"TCP+TLS1.3\", [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]),  # SYN / SYN+ACK / ACK+ClientHello / Finished / GET / first byte\n    (\"QUIC first\", [0.0, 0.5, 1.0, 1.5]),            # Initial / server flight / Finished+GET / first byte\n    (\"QUIC 0-RTT\", [0.0, 0.5]),                      # 0-RTT 里直接带 GET\n]\nfor name, t in timeline:\n    print(\"%-12s first byte at %.1f RTT = %d ms\" % (name, t[-1], round(t[-1] * RTT * 1000)))\nprint(\"QUIC first  saves %d ms vs TCP+TLS1.3\" % round((2.5 - 1.5) * RTT * 1000))\nprint(\"QUIC 0-RTT  saves %d ms vs TCP+TLS1.3\" % round((2.5 - 0.5) * RTT * 1000))",
+      "codeLang": "python",
+      "tips": [
+        "记账时以「客户端发出第一个包」为 t=0，否则易把服务端处理时间算成往返。",
+        "首次连接省 1 个 RTT，恢复连接靠 0-RTT 再省 1 个 RTT —— 这两笔要分开算，0-RTT 有重放前提。",
+        "0-RTT 只放 GET 这类幂等请求；POST、支付、投票一律等 1-RTT 握手完成。"
+      ],
+      "pitfalls": [
+        "把 0-RTT 当默认加速开关：客户端缓存密钥过期、服务端拒收 0-RTT 时请求要重发，反而比直接 1-RTT 更慢。",
+        "以为 QUIC 首次连接也「零往返」：首次必须 1 RTT，0-RTT 只对恢复连接成立。",
+        "忽略连接迁移和 0-RTT 都需要服务端配置支持，本地跑通 curl 不等于生产链路可用。"
+      ]
+    },
+    {
+      "title": "丢一个包，为什么只有一条流被卡住",
+      "body": "TCP 的一条连接就是一条**有序**字节流。应用层开四个并发请求，HTTP/2 切成帧交织到这条流上，但内核交付只有一个顺序：缺口没补齐，后面的字节一个都不交给应用 —— 哪怕它们早躺在接收缓冲区里。这是**传输层**队头阻塞，HTTP/2 只解决了 HTTP 层那一个。\n\nQUIC 把「有序」下沉到流：每条 stream 有自己的偏移和重传队列，丢包只让那一条流等，其余照常交付。谁在什么时候放行交付由端点决定，而不是内核的单一接收队列。\n\n模型量了两个方向。大文件丢一个包：三条小接口从 1 个 RTT（40 ms）变成 3 个 RTT（120 ms），正好 3 倍；反过来小接口丢包，40 个 RTT 的大下载被拖成 41 个（1600 ms → 1640 ms）。1% 丢包、4 条流、400 个包约 4 次丢包，TCP 累计浪费 16 个「流·RTT」，QUIC 只有 4 个。\n\n代价同样真实：每包独立头部、用户态加解密、每流独立状态，CPU 开销高于 TCP。干净局域网里两者几乎没差别，QUIC 有时还略慢 —— 它换的是弱网下的延迟。",
+      "code": "# 场景：一条长下载（流 A，40 个 RTT）与三个小接口（流 B/C/D，各 1 个 RTT）并发\n# RTT = 40 ms；第 2 个 RTT 丢了一个包，重传在第 3 个 RTT 到达\nRTT_MS = 40\nbig_need, small_need = 40, 1\nrepair_at = 3\n\n# TCP：一条有序字节流。小接口的字节排在大文件第一段后面，缺口没补就交付不了\ntcp_big, tcp_small = big_need + 1, max(small_need, repair_at)\n# QUIC：每条流独立。大文件丢包，小接口按自己的节奏完成\nquic_big, quic_small = big_need + 1, small_need\n\nprint(\"loss inside the big stream:\")\nprint(\"  TCP : big %d RTT (%d ms), small %d RTT (%d ms)\" % (tcp_big, tcp_big * RTT_MS, tcp_small, tcp_small * RTT_MS))\nprint(\"  QUIC: big %d RTT (%d ms), small %d RTT (%d ms)\" % (quic_big, quic_big * RTT_MS, quic_small, quic_small * RTT_MS))\nprint(\"  small-stream latency: %d ms -> %d ms (x%d)\" % (quic_small * RTT_MS, tcp_small * RTT_MS, tcp_small // quic_small))\n\n# 反过来：小接口丢一个包，单条字节流会把大文件一起拖住 1 个 RTT\nprint(\"loss inside a small stream:\")\nprint(\"  TCP : big %d RTT (%d ms)\" % (big_need + 1, (big_need + 1) * RTT_MS))\nprint(\"  QUIC: big %d RTT (%d ms)\" % (big_need, big_need * RTT_MS))\n\n# 1% 丢包、4 条流、共 400 个包：每次丢包拖慢几条流\nevents = round(400 * 0.01)\nprint(\"1%% loss over 400 packets -> %d events, TCP wastes %d stream-RTT, QUIC %d\" % (events, 4 * events, 1 * events))",
+      "codeLang": "python",
+      "tips": [
+        "队头阻塞分两层：HTTP/2 解决 HTTP 层的，传输层的要靠 QUIC 的独立流。",
+        "收益和「并发流数 × 丢包率」正相关：单流、干净链路时 QUIC 几乎没有延迟优势。",
+        "只有同源资源才会共用一条连接，跨域名并发本来就不会踩 TCP 队头阻塞。"
+      ],
+      "pitfalls": [
+        "以为 HTTP/2 多路复用就消除了阻塞：一条 TCP 上一个丢包仍会冻结全部流，实测小接口延迟差 3 倍。",
+        "给每条流都配很大的初始流控窗口，内存按流数相乘，一条连接吃掉几百 MB。",
+        "只看平均延迟：差距集中在 P99，平均值会被大量健康请求稀释掉。"
+      ]
+    },
+    {
+      "title": "连接的身份证：从四元组换成 CID 之后",
+      "body": "TCP 的连接身份是四元组：源 IP、源端口、目的 IP、目的端口。手机从 WiFi 切到 4G，源地址一变，服务端那条 established 连接就匹配不上，内核只能 RST 或等超时，应用看到「连接被重置」然后重握手。\n\nQUIC 把身份从地址里摘出来：包里带的是 Connection ID，服务端按 CID 查状态。地址变了，TLS 密钥、流偏移、重传队列都还在，不需要重握手。模型里一天 50 次切换，TCP 付 50×2 个 RTT = 4000 ms，QUIC 付 50×1 个 RTT = 2000 ms。\n\n迁移不是无损的：新路径的 RTT 和带宽都未知，规范要求重置拥塞控制与 RTT 估计，窗口退回初始值。1200 字节数据报下初始窗口 12000 字节，RTT 40 ms 只能跑 0.30 MB/s，而稳态 1 MiB 窗口是 26.2 MB/s —— 差 87 倍。切网那一下卡顿，是窗口在从零爬。\n\n两个易漏的约束：只有客户端能发起迁移，服务端不得主动挪地址，否则谁都能把流量反射给受害者；迁移前必须做路径验证（PATH_CHALLENGE / PATH_RESPONSE），验证完成前发送量仍受放大限制。",
+      "code": "# 手机在 WiFi 和 4G 之间切换：连接身份挂在四元组上，还是挂在 CID 上\nRTT = 0.040\nSWITCHES = 50                 # 一天通勤路上的网络切换次数\n\n# TCP：源地址/源端口一变，四元组就查不到旧连接，内核只能重建\n# 重建成本 = 1 RTT 三次握手 + 1 RTT TLS1.3 会话恢复\ntcp_rtt = SWITCHES * 2\n# QUIC：用 CID 找回旧状态（密钥、流偏移都还在），只需 1 RTT 路径验证\nquic_rtt = SWITCHES * 1\nprint(\"50 switches: TCP %.0f ms vs QUIC %.0f ms\" % (tcp_rtt * RTT * 1000, quic_rtt * RTT * 1000))\n\n# 迁移后拥塞窗口被重置：吞吐从稳态窗口落到初始窗口\nsteady_cwnd = 1 << 20         # 1 MiB\ninitial_cwnd = 12000          # 1200 字节数据报下的初始窗口\nprint(\"steady %.1f MB/s -> after migration %.2f MB/s\" % (steady_cwnd / RTT / 1e6, initial_cwnd / RTT / 1e6))\nprint(\"throughput ratio: x%.1f\" % (steady_cwnd / initial_cwnd))",
+      "codeLang": "python",
+      "tips": [
+        "迁移要生效，服务端得下发备用 CID（NEW_CONNECTION_ID），客户端才有地址无关的标识可用。",
+        "四层负载均衡按 CID 做一致性哈希，否则换后端一样把连接状态丢掉。",
+        "迁移后第一件事是路径验证，第二件事是重新摸 RTT —— 两者都发生在应用无感的地方。"
+      ],
+      "pitfalls": [
+        "在 LB 后面按四元组做会话保持：地址一变就换后端，「支持迁移」等于没开。",
+        "以为迁移后吞吐立刻恢复：窗口被重置，实测掉到 0.30 MB/s，要几十个 RTT 才爬回稳态。",
+        "把 CID 当凭证：它只是索引，泄露 CID 不等于泄露密钥，但也别原样写进日志和监控标签。"
+      ]
+    },
+    {
+      "title": "初始窗口、流控窗口，默认值从哪来",
+      "body": "初始拥塞窗口不是拍脑袋定的：规范给的是 min(10×max_datagram_size, max(2×max_datagram_size, 14720))。1200 字节数据报算出 12000（10 个包），到 1500 字节才吃到常数 14720。\n\n慢启动每个 RTT 翻一倍，从 12000 爬到 1 MiB 要 7 个 RTT —— RTT 40 ms 就是 280 ms。这 280 ms 和握手那 1.5 个往返是两笔账，都在首字节之后才结清。\n\n更容易踩的是流控：客户端声明的 initial_max_data 才是服务端能发的硬上限，跟拥塞窗口无关。声明 64 KiB、链路 100 Mbps / RTT 40 ms（BDP 500000 字节）时，吞吐被钉在 64 KiB×8 ÷ 0.04 s = 13.11 Mbps，带宽只用掉一成多。想跑满，窗口至少等于 BDP，工程上再留 2 倍余量。\n\n边界也在这里：窗口远超 BDP 没有收益，只让丢包恢复更慢；initial_max_streams 开大，内存按流数相乘，一条连接上千条流、每条留几百 KB 缓冲就是几百 MB。",
+      "code": "# 初始拥塞窗口、慢启动爬升、流控窗口上限：三个数决定首屏速度\nMAX_DGRAM = 1200              # QUIC 的最小数据报 1200 字节\nRTT = 0.040\n\ndef initial_cwnd(mds):\n    # RFC 9002 第 7.2 节：min(10 * mds, max(2 * mds, 14720))\n    return min(10 * mds, max(2 * mds, 14720))\n\nfor mds in (1200, 1350, 1500):\n    print(\"max_datagram_size=%d -> initial cwnd %d bytes\" % (mds, initial_cwnd(mds)))\n\n# 慢启动每个 RTT 翻一倍，多久能到 1 MiB\ncwnd, rtts = initial_cwnd(MAX_DGRAM), 0\nwhile cwnd < (1 << 20):\n    cwnd *= 2\n    rtts += 1\nprint(\"from %d to 1 MiB: %d RTT afterwards cwnd=%d (%d ms)\" % (initial_cwnd(MAX_DGRAM), rtts, cwnd, rtts * int(RTT * 1000)))\n\n# 流控窗口比 BDP 还小时，窗口而不是带宽决定吞吐\ndef cap_mbps(window, rtt):\n    return window * 8 / rtt / 1e6\n\nbdp = 100e6 / 8 * RTT\nprint(\"BDP for 100 Mbps @ 40 ms = %d bytes\" % bdp)\nfor w in (65536, int(bdp)):\n    print(\"window %6d bytes -> %.2f Mbps\" % (w, cap_mbps(w, RTT)))",
+      "codeLang": "python",
+      "tips": [
+        "initial_max_data 是服务端发送的硬上限，调它比调拥塞控制算法更直接地影响吞吐。",
+        "窗口按 BDP = 带宽 × RTT 估：100 Mbps × 40 ms ≈ 500 KB，64 KiB 的窗口只能跑出 13.11 Mbps。",
+        "慢启动的 7 个 RTT 是固定成本，短连接（几 KB 的接口）根本爬不出初始窗口，别为此调大参数。"
+      ],
+      "pitfalls": [
+        "把流控窗口当成「越大越好」：超 BDP 后不再提速，反而让丢包恢复更慢、内存占用更高。",
+        "只在客户端调 initial_max_data，忘了检查服务端是否按 MAX_DATA 帧及时补充窗口，中途照样卡住。",
+        "拿 14720 当成「初始窗口就是 14720」：那是 1500 字节数据报下的值，1200 字节时是 12000。"
+      ]
+    },
+    {
+      "title": "UDP 上的两个硬上限：3 倍放大与 1200 字节",
+      "body": "UDP 没有握手，谁都能伪造源地址砸来一个 Initial。防反射的硬规矩：地址验证之前，服务器发出的字节数不得超过收到字节数的 3 倍。客户端首个 Initial 必须补齐到至少 1200 字节，预算正好 3600 字节。\n\n3600 装得下短证书链加签名；带中间证书的 RSA 链常在 3~4 KB，超过 3600 就得等客户端下一个 ACK。4000 字节的 flight 要拆成 2 轮、多等 40 ms；8000 字节拆成 3 轮、多等 80 ms —— 「证书链越长握手越慢」的量化版本。\n\n对策是 Retry：先回带 token 的 Retry，客户端带 token 重发 Initial，地址视为已验证、放大限制解除，代价固定多 1 个往返（40 ms）。被扫段时开，平常关。\n\n1200 这个下限还有副作用：路径 MTU 未知时只发 1200 字节数据报，探到更大 MTU（DPLPMTUD）才放大；有效载荷比 TCP 的 1460 少约 18%，头部占比更高，QUIC 的 CPU 开销一部分来自这里。",
+      "code": "# 地址验证前，服务器最多只能发「收到字节数的 3 倍」\nCLIENT_INITIAL = 1200         # 客户端首个 Initial 必须补齐到至少 1200 字节\nBUDGET = 3 * CLIENT_INITIAL   # 3 倍放大上限 = 3600 字节\nRTT_MS = 40\n\ndef flights(payload):\n    # 每多发一轮，客户端回一个 ACK，预算再涨 3 x ACK 字节\n    ack_bytes = 80\n    sent, rounds, budget = 0, 0, BUDGET\n    while sent < payload:\n        sent += min(payload - sent, budget)\n        rounds += 1\n        budget += 3 * ack_bytes\n    return rounds\n\nprint(\"budget after client Initial: %d bytes\" % BUDGET)\nfor chain in (1200, 2500, 3600, 4000, 8000):\n    r = flights(chain)\n    print(\"handshake payload %5d bytes -> %d flight(s), +%d RTT (%d ms)\" % (chain, r, r - 1, (r - 1) * RTT_MS))\n\n# Retry 先验证地址：token 换掉放大限制，代价是固定多一个往返\nprint(\"Retry: amplification limit lifted, cost +1 RTT (%d ms)\" % RTT_MS)",
+      "codeLang": "python",
+      "tips": [
+        "3600 是「1200×3」算出来的死数：装不下大证书链，只能瘦身证书或开 Retry。",
+        "把证书换成 ECDSA、去掉多余中间证书，对握手延迟是直接收益，比调拥塞算法更快见效。",
+        "自建服务端握手慢，先怀疑放大限制和证书链大小，再怀疑 CPU 和加密套件。"
+      ],
+      "pitfalls": [
+        "只在内网测：企业防火墙和部分运营商对 UDP 443 限速或直接丢，客户端要等探测超时才回落 TCP，首屏白等几百毫秒。",
+        "把 1200 当 MTU 上限：它只是发送方必须遵守的最小值，探到 1500 后照样能发更大包。",
+        "上了大证书链又关掉 Retry，握手平白多 1~2 个往返，还以为是网络抖动。"
+      ]
+    }
+  ]
+}

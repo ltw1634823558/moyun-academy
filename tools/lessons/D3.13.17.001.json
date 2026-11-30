@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.13.17.001",
+  "sections": [
+    {
+      "title": "锁的个数不等于粒度，临界区进出次数才是",
+      "body": "同一份计数逻辑，4 线程各做 5 万次自增，本机实测四种写法（每轮取 3 次最好成绩）：一把全局锁 156.6~160.6 ns/op；改成 8 把分片锁、按键 `k % 8` 取锁 178.7~185.4 ns/op——比全局锁还慢 12%~16%。锁多了 8 倍反而退步：每个操作仍要进出一次临界区（20 万次一次没少），多出来的是取锁和下标开销，而每个线程照样走遍全部 8 把锁，争用没被摊开。\n\n真正的杠杆在另一层：同样是那 8 把锁，改成每次持锁做 200 次自增，实测 39.0~42.4 ns/op，约快 4 倍，临界区进出次数从 20 万降到 1000。可见「锁粒度」是两件事——锁保护的数据范围，以及每次持锁做多少工作。想让吞吐上去，第二层的收益比第一层大一个量级；第一层主要决定争用概率和正确性边界。\n\n还有一个反常数字：每线程只写自己那一格、不加锁，实测 52.3~54.8 ns/op，仍慢于批量加锁版——4 个线程写同一 list 的相邻元素，落在同一条 64 字节缓存行上，行所有权在核间来回搬（第 4 节算这笔账）。分片必须分到不同缓存行，否则等于没分。",
+      "code": "import threading, time\n\nTHREADS, PER = 4, 50000          # 4 线程，每线程 5 万次自增\nSTRIPES, BATCH = 8, 200\n\ndef timed(fn):\n    t0 = time.perf_counter()\n    ts = [threading.Thread(target=fn, args=(i,)) for i in range(THREADS)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return time.perf_counter() - t0\n\nbig = threading.Lock()\ntotal = [0]\nstripes = [threading.Lock() for _ in range(STRIPES)]\ncounts = [0] * (THREADS + STRIPES)\n\ndef one_big(i):\n    for _ in range(PER):\n        with big:                 # 每次自增都进出一次临界区\n            total[0] += 1\n\ndef striped(i):\n    for k in range(PER):\n        s = k % STRIPES           # 8 把锁轮着用，但每个线程仍走遍全部 8 把\n        with stripes[s]:\n            counts[s] += 1\n\ndef batched(i):\n    for base in range(0, PER, BATCH):\n        s = (base // BATCH) % STRIPES\n        with stripes[s]:          # 一次持锁做 200 次：临界区进出从 20 万降到 1000\n            for _ in range(BATCH):\n                counts[s] += 1\n\ndef per_thread(i):\n    for _ in range(PER):\n        counts[STRIPES + i] += 1  # 零锁，但 4 个线程写同一 list 的相邻格\n\nmodes = ((\"1 global lock\", one_big), (\"8 stripes per op\", striped),\n         (\"8 stripes batch 200\", batched), (\"1 slot per thread\", per_thread))\nfor name, fn in modes:\n    total[0] = 0\n    for k in range(len(counts)):\n        counts[k] = 0\n    best = min(timed(fn) for _ in range(3))\n    print(\"%-20s %7.1f ns/op  %6.2f ms  sum=%d\"\n          % (name, best / (THREADS * PER) * 1e9, best * 1e3, total[0] + sum(counts)))\n# 实测：1 global lock 156.6~160.6 / 8 stripes per op 178.7~185.4\n#       8 stripes batch 200 39.0~42.4 / 1 slot per thread 52.3~54.8 ns/op\n#       sum 一律 600000",
+      "codeLang": "python",
+      "tips": [
+        "先问「每单位工作量要进出临界区几次」，再问「要几把锁」——前者决定吞吐上限，后者只改变争用概率。",
+        "把临界区内的纯计算攒成一批、一次锁处理完，是性价比最高的粒度调整，实测能差 4 倍。",
+        "分片数不是越多越好：分片只降低撞锁概率，锁对象本身有开销，全遍历模式下 8 片实测反而更慢。"
+      ],
+      "pitfalls": [
+        "把「给每张表 / 每个 key 配一把锁」当成优化，临界区进出次数没变，吞吐不升反降。",
+        "只在单线程下压测「分片更快」——无争用时各种写法都接近，结论会反过来。",
+        "持锁批量时把 IO 也塞进批次里，单次持锁时间被网络放大，尾延迟反而更差。"
+      ]
+    },
+    {
+      "title": "一个业务动作切成两段临界区，中间态就被人看见了",
+      "body": "把转账按账户拆成两把锁，一次业务动作就变成两段临界区：先 `with locks[src]: acct[src] -= 1`，中间夹一段记账，再 `with locks[dst]: acct[dst] += 1`。两段之间的间隙里所有锁都是空闲的，任何「读全量再求和」的程序都能在那一刻看到总数少了 1。\n\n实测（`sys.setswitchinterval(1e-6)` 放大窗口，4 线程 × 1500 笔转账，审计线程按固定顺序拿全部 8 把锁求和）：一把总锁时审计读到不完整快照 0 次；改成 8 把账户锁后 827821 次，而两者终值都是 8000，一分不差。\n\n这才是最贵的地方：不报错、终值正确、账目最终平衡，只有读方付代价。对账任务会把中间态记成差额；风控若写成「总资产低于阈值就拦截」，这些窗口里就会拦掉合法请求。锁保证的从来只是「临界区内互斥」，不是「这个业务动作原子」。业务原子性要么用一把锁覆盖整个动作，要么让所有读方与写方共用同一把锁——审计线程已经拿了全部 8 把锁，仍然读得到中间态，因为它拿锁的时机是任意的。",
+      "code": "import sys, threading, time\n\nsys.setswitchinterval(1e-6)      # 把切换间隔压到 1 微秒，放大两段临界区之间的窗口\nK = 8\nWORKERS, PER_WORKER = 4, 1500    # 4 线程 x 1500 笔转账\nBOOKKEEPING = 0.00005            # 两段临界区之间还要记一笔账：50 微秒\n\ndef probe(mode):\n    acct = [1000] * K\n    g = threading.Lock()\n    locks = [threading.Lock() for _ in range(K)]\n    torn = [0]\n    stop = threading.Event()\n\n    def transfer(src, dst, amt):\n        if mode == \"one lock\":\n            with g:                  # 一个动作 = 一段临界区，不变量始终成立\n                acct[src] -= amt\n                acct[dst] += amt\n        else:\n            with locks[src]:         # 第一段临界区结束就放锁\n                acct[src] -= amt\n            time.sleep(BOOKKEEPING)\n            with locks[dst]:         # 第二段临界区才开始\n                acct[dst] += amt\n\n    def worker(w):\n        for _ in range(PER_WORKER):\n            transfer(w % K, (w + 1) % K, 1)\n\n    def auditor():\n        while not stop.is_set():\n            if mode == \"one lock\":\n                with g:              # 读方与写方共用同一把锁\n                    s = sum(acct)\n            else:\n                for l in locks:      # 按固定顺序拿全部 8 把锁，已经尽力了\n                    l.acquire()\n                s = sum(acct)\n                for l in locks:\n                    l.release()\n            if s != 1000 * K:\n                torn[0] += 1\n\n    a = threading.Thread(target=auditor, daemon=True)\n    a.start()\n    ws = [threading.Thread(target=worker, args=(w,)) for w in range(WORKERS)]\n    for t in ws: t.start()\n    for t in ws: t.join()\n    stop.set(); a.join()\n    return torn[0], sum(acct)\n\nfor mode in (\"one lock\", \"8 account locks\"):\n    bad, s = probe(mode)\n    print(\"%-16s torn snapshots=%5d  final sum=%d (expect %d)\" % (mode, bad, s, 1000 * K))\n# 实测：one lock 0 次 / 8 account locks 827821 次；终值两者都是 8000",
+      "codeLang": "python",
+      "tips": [
+        "先写下这块数据的不变量（这里是 Σ=8000），再列出所有会读它的人；读方必须与写方共用同一把锁，否则必然读到中间态。",
+        "两段临界区之间必须做的事（写审计、发消息）越多，窗口越大：要么把顺序改成「两边都改完再提交」，要么用版本号做快照读。",
+        "验证正确性别只看终值——终值永远是对的；要用并发的读方统计「读到了几次不一致」。"
+      ],
+      "pitfalls": [
+        "只断言「跑完 sum 还是 8000」就认为拆分安全：中间态出现在过程中，终值断言一条都抓不到。",
+        "认为「读方把相关锁全拿一遍就安全」——写方两段之间已经放锁，读方拿得再多也是拿在空隙里。",
+        "把「按 key 分锁」用在跨 key 的业务动作上（转账、调拨、配额扣减），把一个原子动作拆成了两次提交。"
+      ]
+    },
+    {
+      "title": "多把锁就有获取顺序，顺序不统一就 100% 卡住",
+      "body": "粒度一细，一个业务动作就要碰两把以上的锁，获取顺序立刻变成正确性问题。\n\n实测 100 轮：两个线程抢同一对锁，A 先拿 lock1 再拿 lock2，B 反过来；拿到第一把后 sleep 1 ms，第二把用 `acquire(timeout=0.02)` 检测。结果 100/100 轮都有线程卡住——不是偶尔，是必然。把 B 的获取顺序改成和 A 一致后：0/100。\n\n原因是 1 ms 的持锁窗口足够让两个线程都先拿到自己那把：A 握着 lock1 等 lock2，B 握着 lock2 等 lock1，谁都不肯放。所以锁粒度越细、一次动作牵涉的锁越多，成环组合数越多，死锁概率按组合数涨而不是线性涨。这也解释了为什么「按 key 分锁」在单 key 场景很安全，一到跨 key 动作就频频挂住。\n\n退路有两条。其一，全局获取顺序：按账户 id 从小到大加锁，`sorted()` 就能从结构上排除环。其二，承认这段逻辑没法细粒度，退成一把粗锁覆盖整个动作，用吞吐换确定性。`acquire(timeout=...)` 只适合检测与自愈，不该当常规路径——代码里频繁出现「拿不到就重试」，说明顺序有问题，不是超时给得太短。",
+      "code": "import threading, time\n\nROUNDS = 100\nHOLD, WAIT = 0.001, 0.02      # 拿到第一把锁后停 1 毫秒；第二把最多等 20 毫秒\n\ndef trial(ordered):\n    pair = (threading.Lock(), threading.Lock())\n    stuck = []\n\n    def worker(rev):\n        a, b = (pair[0], pair[1]) if not rev else (pair[1], pair[0])\n        with a:               # 先拿自己看中的第一把\n            time.sleep(HOLD)\n            if b.acquire(timeout=WAIT):\n                b.release()\n            else:\n                stuck.append(rev)   # 20 毫秒都拿不到：成环了\n\n    ts = [threading.Thread(target=worker, args=(False,)),\n          threading.Thread(target=worker, args=(ordered is False,))]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return len(stuck)\n\nfor ordered in (False, True):\n    stuck_rounds = sum(1 for _ in range(ROUNDS) if trial(ordered))\n    print(\"ordered=%-5s rounds with a stuck thread: %d/%d\" % (ordered, stuck_rounds, ROUNDS))\n# 实测：ordered=False 100/100 轮卡住（两线程各持一把互相等）\n#       ordered=True    0/100 轮",
+      "codeLang": "python",
+      "tips": [
+        "在文档里给每把锁标明「获取顺序」，跨模块尤其重要（订单锁 → 库存锁）；排序后的 id 列表就是天然的加锁顺序。",
+        "必须同时持多把锁时，用 `sorted(ids)` 生成获取顺序，不要按请求参数里的先后顺序拿。",
+        "用 `acquire(timeout=...)` + 记录卡住次数做线上监控：死锁变成可观测指标，比等事故便宜。"
+      ],
+      "pitfalls": [
+        "在锁里回调外部代码或发布事件，外部代码再去要自己的锁，环就跨模块形成了。",
+        "用超时重试兜底：反复重试加随机退避只是把死锁变成活锁，CPU 打满，顺序问题一点没解决。",
+        "只在 2 把锁上验证「顺序无所谓，来得及」——3 把锁时环的数量是 2 倍以上，测试也更容易漏。"
+      ]
+    },
+    {
+      "title": "并发度算账：Amdahl 上限、池大小、队列排队与伪共享",
+      "body": "Amdahl：`S(n) = 1 / (s + (1-s)/n)`，s 是只能串行那部分的占比。串行占 5% 时 n=4/8/16 得 3.48/5.93/9.14 倍，封顶 20 倍；占 10% 只剩 3.08/4.71/6.40。20 个核也可能只值 4 倍——「并发度」的天花板是 `1/s`，不是线程数；先量 s 再决定开多少并发。\n\n池大小实测（32 个任务、每个 `sleep(2ms)`）：池 1/2/4/8/16 → 82.1/41.1/20.9/11.5/7.3 ms，吞吐 389.9 → 4402.7 tasks/s，基本线性，等待时间被让出去了；CPU 型负载不会这样，加线程只多出切换开销。\n\n队列：池 2、投 12 个 20 ms 的任务，各自从提交到完成的耗时是 20 21 40 41 61 61 81 82 102 102 122 123 ms，约 `(序号 // 2) × 20ms`。按 Little 定律 `L = λW`，第 12 个任务等 6 批。队列不设上界，等待和内存一起涨，所以入口必须有背压：有界队列加拒绝策略。\n\n伪共享：4 线程各写 100 万次相邻计数器，同一缓存行（64 B 装 8 个 int64）→ 400 万次行转移 × 64 B = 244.1 MiB 额外流量，10 GB/s 下就是 25.6 ms 纯搬运；每个计数器独占一行是 0。Java 用 `@Contended` 填充，Python 只能换对象。",
+      "code": "import time\nfrom concurrent.futures import ThreadPoolExecutor\n\n# 1) Amdahl 上限：s 是只能串行那部分的占比\nfor s in (0.05, 0.10, 0.20):\n    row = [\"serial %2.0f%%\" % (s * 100)]\n    for n in (2, 4, 8, 16):\n        row.append(\"n=%2d %.2fx\" % (n, 1 / (s + (1 - s) / n)))\n    print(\"  \".join(row))\n# 实测：5%  -> n=2 1.90x  n=4 3.48x  n=8 5.93x  n=16 9.14x（封顶 20x）\n#       10% -> 1.82x  3.08x  4.71x  6.40x\n#       20% -> 1.67x  2.50x  3.33x  4.00x\n\n# 2) 池大小 vs 吞吐：32 个各睡 2 毫秒的 IO 型任务\nTASKS, SLEEP = 32, 0.002\n\ndef work(_):\n    time.sleep(SLEEP)\n\nfor w in (1, 2, 4, 8, 16):\n    t0 = time.perf_counter()\n    with ThreadPoolExecutor(max_workers=w) as ex:\n        list(ex.map(work, range(TASKS)))\n    dt = time.perf_counter() - t0\n    print(\"workers %2d  wall %6.1f ms  %6.1f tasks/s\" % (w, dt * 1e3, TASKS / dt))\n# 实测：82.1 / 41.1 / 20.9 / 11.5 / 7.3 ms，389.9 -> 4402.7 tasks/s\n\n# 3) 队列排队：池 2，投 12 个 20 毫秒的任务，看每个任务从提交到完成\nWAIT_MS = 0.020\nlat = [0.0] * 12\nsubmit_at = [0.0] * 12\n\ndef slow(i):\n    time.sleep(WAIT_MS)\n    lat[i] = time.perf_counter() - submit_at[i]\n\nwith ThreadPoolExecutor(max_workers=2) as ex:\n    for i in range(12):\n        submit_at[i] = time.perf_counter()\n        ex.submit(slow, i)\nprint(\"pool=2, 12 tasks of 20 ms -> per-task wall:\",\n      \" \".join(\"%.0f\" % (v * 1e3) for v in lat), \"ms\")\n# 实测：20 21 40 41 61 61 81 82 102 102 122 123 ms，约 (序号//2)*20ms\n\n# 4) 伪共享的流量账：64 字节缓存行装得下 8 个 int64\nWRITES, THREADS, LINE = 1000000, 4, 64\nunpadded = WRITES * THREADS * LINE\nprint(\"false sharing: %d writes x %d B = %.1f MiB extra traffic\"\n      % (WRITES * THREADS, LINE, unpadded / 1024 / 1024))\nprint(\"padded (1 counter per line): 0 B, saves %.1f MiB\" % (unpadded / 1024 / 1024))\nprint(\"at 10 GB/s that is %.1f ms of pure bus time\" % (unpadded / 10e9 * 1e3))\n# 实测：244.1 MiB / 0 B / 25.6 ms",
+      "codeLang": "python",
+      "tips": [
+        "先量串行占比 s，再决定并发度；s 未知时加线程，很可能只是把等待换成切换开销。",
+        "池大小按「等待 / 计算」比来定：IO 型可以远大于核数（实测 16 线程仍在涨），CPU 型 ≈ 核数。",
+        "有界队列加拒绝策略就是最小背压；无界队列会把过载从「报错」变成「延迟涨到分钟级」。"
+      ],
+      "pitfalls": [
+        "只看平均延迟调池大小：池小的时候 p100 由排队主导，均值几乎看不出问题。",
+        "把多个线程争用的计数器放进同一结构的相邻位置（数组元素、相邻字段），核数越多越慢。",
+        "用 Little 定律算出的并发数直接当池大小，忘了下游还各有自己的队列，总等待是各段之和。"
+      ]
+    },
+    {
+      "title": "锁的 key 决定误伤范围：一把总锁把租户串成一队",
+      "body": "同样是「每租户一份配额状态」，锁的 key 选在哪，决定了故障会不会互相传染。\n\n实测：A 租户连发 300 个请求、每个在临界区里干 1 ms，B 租户同时发 30 个。全局一把锁时，B 的 p50 只有 1.6~1.7 ms，p100 却到 15.9~25.8 ms——按 5 ms 预算算，30 个里有 6~9 个超时。改成按租户分锁后，B 的 p100 降到 1.7~1.9 ms、超预算 0/30；而 A 自己两种情况都要 485~532 ms，说明 B 的损失纯粹来自排队，不是它自己慢。\n\n全局锁把「某个租户忙」翻译成「所有租户慢」，于是 B 的超时重试开始误伤，重试又给 A 加压，越忙越糟；监控上表现为「整条链路抖动」，排查方向还容易被带到 B 身上。分锁之后并发度随租户数增长，而不是恒等于 1。\n\n代价要说清楚：锁对象数量随 key 增长，分片锁表必须带淘汰（LRU / TTL），否则锁字典自己就成了内存泄漏；跨 key 的全局约束（总配额）不能顺手塞进同一个临界区，要单独用一把汇总锁或原子累加，并注意它的获取顺序。",
+      "code": "import threading, time\n\nSLOW_REQS, FAST_REQS, WORK, BUDGET = 300, 30, 0.001, 0.005\n\ndef run(mode):\n    all_lock = threading.Lock()                     # 一把总锁：所有租户排队\n    keyed = {\"A\": threading.Lock(), \"B\": threading.Lock()}   # 按租户分锁\n    fast, slow_wall = [], [0.0]\n\n    def handle(tenant):\n        lk = all_lock if mode == \"global\" else keyed[tenant]\n        t0 = time.perf_counter()\n        with lk:\n            time.sleep(WORK)                        # 临界区里干 1 毫秒的活\n        return time.perf_counter() - t0\n\n    def client(tenant, n):\n        t0 = time.perf_counter()\n        got = [handle(tenant) for _ in range(n)]\n        if tenant == \"B\":\n            fast.extend(got)\n        else:\n            slow_wall[0] = time.perf_counter() - t0\n\n    ta = threading.Thread(target=client, args=(\"A\", SLOW_REQS))\n    tb = threading.Thread(target=client, args=(\"B\", FAST_REQS))\n    ta.start(); tb.start(); ta.join(); tb.join()\n    fast.sort()\n    over = sum(1 for v in fast if v > BUDGET)\n    return sum(fast) / len(fast), fast[len(fast) // 2], fast[-1], over, slow_wall[0]\n\nfor _ in range(2):\n    for mode in (\"global\", \"keyed\"):\n        mean, p50, p100, over, wall = run(mode)\n        print(\"%-6s B mean %6.1f  p50 %6.1f  p100 %6.1f ms | over 5ms: %2d/%d | A wall %6.1f ms\"\n              % (mode, mean * 1e3, p50 * 1e3, p100 * 1e3, over, FAST_REQS, wall * 1e3))\n    print(\"--\")\n# 实测：global B p100 15.9~25.8 ms，超 5ms 预算 6~9/30，A 跑完 485~532 ms\n#       keyed  B p100  1.7~1.9 ms，超 5ms 预算 0/30，A 仍是 485 ms",
+      "codeLang": "python",
+      "tips": [
+        "选 key 的准则：同一个 key 的操作需要互斥，不同 key 之间互不影响；业务隔离边界通常就是最好的 key。",
+        "分片锁表要有淘汰策略，否则锁对象只会越建越多，变成另一种泄漏。",
+        "跨 key 的全局约束单独处理（汇总锁或原子累加），不要和热路径的锁混成一把。"
+      ],
+      "pitfalls": [
+        "用拼接出来的字符串做锁 key 却不清理，十万租户就是十万个常驻锁对象。",
+        "分租户锁里再取全局锁（比如更新总量），获取顺序反了，和其它路径立刻成环。",
+        "分锁后忽略热 key：单个大租户照样能把一把分片锁打满，还得再按请求类型细分或加令牌桶。"
+      ]
+    }
+  ]
+}

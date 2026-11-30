@@ -1,0 +1,82 @@
+{
+  "kp_id": "D3.13.22.001",
+  "sections": [
+    {
+      "title": "固定窗口：跨边界的两批请求各算各的账",
+      "body": "固定窗口在内存里只有两个整数：`slot[0]` 记本窗口已放行多少、`slot[1]` 记窗口号。漏洞不在计数逻辑，而在**窗口边界**——时间上只隔几毫秒的两批请求，落在两个互不相干的计数器上，各自都觉得自己没超配额。\n\n实测：配额 100/s，客户端在 0.990 秒攒 100 个请求、在 1.001 秒又攒 100 个，两次全部放行，**任意 1 秒窗口内最多放行 200 次**，正好是配额的 2 倍（超发比例 2.0）。限流器对「持续 100/s」守得住，对「攒批发送」一个都拦不住；而攒批恰恰是重试、定时器批量提交、离线任务补数据最容易产生的形态。\n\n流量完全均匀也有残余误差：200 个请求按 10ms 均匀铺开，实测滚动 1 秒峰值是 101，多出来的那 1 个就是边界上的一颗。\n\n取舍点在窗口粒度：窗口从 1s 缩到 100ms、配额同比缩到 10，单次边界突发的绝对损失从 100 降到 10，但计数写入次数涨 10 倍——先被打满的往往不是业务，是 Redis 或那把锁。",
+      "code": "# 固定窗口的边界效应：同一\"秒\"内放行两次满额\nLIMIT = 100          # 每 1 秒配额\nWINDOW = 1.0\n\nstate = {\"ip\": [0, 0]}   # [本窗口已放行, 窗口号]\n\ndef admit_fixed(t):\n    win = int(t // WINDOW)\n    slot = state[\"ip\"]\n    if slot[1] != win:\n        slot[0], slot[1] = 0, win\n    if slot[0] < LIMIT:\n        slot[0] += 1\n        return True\n    return False\n\n# 客户端在窗口末尾攒了一批，在下一窗口开头又攒了一批\nburst_a = [0.990 + i * 0.00009 for i in range(100)]\nburst_b = [1.001 + i * 0.00009 for i in range(100)]\ntrace = sorted(burst_a + burst_b)\n\nok = [t for t in trace if admit_fixed(t)]\nprint(\"提交\", len(trace), \"放行\", len(ok))\n\ndef rolling_max(times, width=WINDOW):\n    best, j = 0, 0\n    for i in range(len(times)):\n        while times[i] - times[j] >= width:\n            j += 1\n        best = max(best, i - j + 1)\n    return best\n\nprint(\"任意 1 秒窗口内最多放行\", rolling_max(ok), \"次，配额是\", LIMIT)\nprint(\"超发比例\", round(rolling_max(ok) / LIMIT, 2))\n\n# 对照：把同样 200 个请求均匀铺在 2 秒里\neven = [i * 0.01 for i in range(200)]\nstate[\"ip\"] = [0, 0]\nok2 = [t for t in even if admit_fixed(t)]\nprint(\"均匀到达时放行\", len(ok2), \"次，滚动峰值\", rolling_max(ok2))\n",
+      "codeLang": "python",
+      "tips": [
+        "固定窗口只适合粗粒度配额（每日 1000 次调用、每小时 100 封邮件），粒度越粗，边界突发的相对影响越小。",
+        "评估限流器别盯平均 QPS，要量「任意 1 秒窗口内的最大放行数」——固定窗口自己算出来的数字永远等于配额。",
+        "多实例部署时若窗口按整点对齐（`int(t // 60)`），边界突发会同时命中所有实例，超发倍数乘以实例数。"
+      ],
+      "pitfalls": [
+        "把「窗口内计数」当成「任意 1 秒内计数」：前者在边界处可以放行 2 倍，后者才是用户感知到的速率。",
+        "以为调小窗口就万事大吉：窗口 100ms、配额 10 时计数器的读改写频率涨 10 倍，热点 key 上 Redis 单分片先被打满。"
+      ]
+    },
+    {
+      "title": "滑动窗口日志与加权计数：精确度和内存只能选一个",
+      "body": "要精确就记住窗口内每个请求的时间戳（滑动日志，`deque` 里一串 float）；要省内存就只留两个窗口的整数并按时间加权（滑动计数，只有 `cur` 和 `prev` 两个字段）。Cloudflare 后来用的是后者，因为前者在单机上就撑不住。\n\n同一段穿越边界的流量，实测两种做法差得很远：日志法两次都恰好放行 100 个、滚动峰值 100，一个不多；计数法在突发落在新窗口开头时放行 101 个、峰值 101，看着还行；可把突发推迟到新窗口末尾（1.9 秒处），上一窗口的权重系数只剩 0.1，那 100 个几乎被忽略，结果放行 191 个、滚动峰值 191。\n\n**误差不是固定值，取决于突发落在窗口的哪个位置。**这才是它最坑的地方：压测时流量均匀，误差接近 0；线上流量是尖峰，而尖峰往往正好落在窗口末尾，误差接近 1 倍。\n\n内存账也算得出来：每个时间戳在 CPython 里约 32 字节（float 对象 24 + 列表指针 8），100/s 的单 key 就是 3200 字节；计数法三个 int 一共 84 字节，差 38 倍。10 万 key 时前者 320 MB，后者 8 MB 出头——这就是真实的选择依据。",
+      "code": "import sys\nfrom collections import deque\n\nLIMIT, WINDOW = 100, 1.0\n\nclass SlidingLog:\n    \"\"\"滑动窗口日志：保留窗口内每个请求的时间戳。\"\"\"\n    def __init__(self):\n        self.ts = deque()\n        self.peak = 0\n    def admit(self, t):\n        while self.ts and t - self.ts[0] >= WINDOW:\n            self.ts.popleft()\n        if len(self.ts) < LIMIT:\n            self.ts.append(t)\n            self.peak = max(self.peak, len(self.ts))\n            return True\n        return False\n\nclass SlidingCounter:\n    \"\"\"加权计数：只记上一窗口和本窗口的整数。\"\"\"\n    def __init__(self):\n        self.win = 0\n        self.cur = 0\n        self.prev = 0\n    def admit(self, t):\n        w = int(t // WINDOW)\n        if w != self.win:\n            self.prev = self.cur if w - self.win == 1 else 0\n            self.cur, self.win = 0, w\n        weight = 1 - (t - w * WINDOW) / WINDOW   # 上一窗口剩余权重\n        est = self.prev * weight + self.cur\n        if est < LIMIT:\n            self.cur += 1\n            return True\n        return False\n\ndef trace(gap):\n    a = [0.990 + i * 0.00009 for i in range(100)]\n    b = [1.0 + gap + i * 0.00009 for i in range(100)]\n    return sorted(a + b)\n\ndef rolling_max(times, width=WINDOW):\n    best, j = 0, 0\n    for i in range(len(times)):\n        while times[i] - times[j] >= width:\n            j += 1\n        best = max(best, i - j + 1)\n    return best\n\nfor label, gap in ((\"突发落在下一窗口开头\", 0.001), (\"突发落在下一窗口末尾\", 0.900)):\n    tr = trace(gap)\n    log, cnt = SlidingLog(), SlidingCounter()\n    ok_log = [t for t in tr if log.admit(t)]\n    ok_cnt = [t for t in tr if cnt.admit(t)]\n    print(label)\n    print(\"  日志法放行\", len(ok_log), \"滚动峰值\", rolling_max(ok_log), \"峰值条目\", log.peak)\n    print(\"  计数法放行\", len(ok_cnt), \"滚动峰值\", rolling_max(ok_cnt))\n\nper_entry = sys.getsizeof(0.0) + 8      # float 对象 + 列表槽位里的指针\nprint(\"每个时间戳约\", per_entry, \"字节；100 个则\", per_entry * 100, \"字节\")\nprint(\"计数法 3 个 int 约\", sys.getsizeof(0) * 3, \"字节\")\n",
+      "codeLang": "python",
+      "tips": [
+        "加权系数用「上一窗口剩余权重」`1 - 已过时间/窗口长度`；写成固定 0.5 会让误差在两个方向上都存在。",
+        "知道误差方向才能选：突发集中在窗口开头时低估（放行偏少），集中在末尾时高估（放行偏多）。",
+        "配额大时别用日志法，或把时间戳换成环形数组 + 计数，避免每个请求都新建一个 float 对象。"
+      ],
+      "pitfalls": [
+        "日志法用 list 存时间戳，清理时 `pop(0)` 每次 O(n) 搬移，配额一大 CPU 全耗在搬移上——该用 `collections.deque`。",
+        "单 key 配额 1 万/秒还上日志法：32 字节 × 1 万约 312 KB/key，10 万 key 就是 30 GB 级别的内存，必然 OOM。"
+      ]
+    },
+    {
+      "title": "令牌桶发额度，漏桶排队：突发和延迟只能选一个",
+      "body": "令牌桶按速率往桶里补令牌（`token_bucket()` 里只有一个 `tokens` 浮点数），桶容量就是允许的突发量；漏桶把请求排队、按固定速率流出（`leaky_bucket()` 用 `free_at` 记下一次可用时刻）。长期吞吐一样，差别全在**瞬时行为和延迟**，而这两样恰好是限流事故的两端。\n\n实测（速率 5/s、容量 10）：20 个请求同时到达——令牌桶立刻放行 10 个（等待 0），其余 10 个直接被拒；漏桶放行 11 个、拒绝 9 个，但最大等待 2.00 秒、p50 等待 1.00 秒。同样的配额，令牌桶给的是秒回，漏桶给的是排队。\n\n换成持续 8/s 的过载（81 个请求铺满 10 秒）：令牌桶放行 60、拒绝 21，p50 等待 0.00 秒；漏桶放行 61、拒绝 20，但 p50 等待 1.88 秒、p99 2.00 秒。注意漏桶只多放行了 1 个请求，却让一半请求多等近 2 秒——**它不是在保护下游，它是在把超载转成延迟**。\n\n选择依据很直接：要平滑下游写库、允许排队，用漏桶；要保护自己、让客户端立刻退避，用令牌桶。把漏桶接进同步 Web 请求链路，等于把限流器变成延迟放大器，而延迟又会触发上游超时重试，重试再放大流量。",
+      "code": "RATE, CAP = 5.0, 10          # 5 个/秒，突发容量 10\n\ndef token_bucket(times):\n    tokens, last = CAP, 0.0\n    out, rejected = [], 0\n    for t in times:\n        tokens = min(CAP, tokens + (t - last) * RATE)\n        last = t\n        if tokens >= 1:\n            tokens -= 1\n            out.append((t, 0.0))\n        else:\n            rejected += 1\n    return out, rejected\n\ndef leaky_bucket(times):\n    \"\"\"队列版漏桶：队列满即拒，出队时刻 = 队首等待 + 1/RATE。\"\"\"\n    free_at, out, rejected = 0.0, [], 0\n    for t in times:\n        start = max(t, free_at)\n        wait = start - t\n        if len([1 for at, _ in out if at > t]) >= CAP:\n            rejected += 1\n            continue\n        free_at = start + 1.0 / RATE\n        out.append((start, wait))\n    return out, rejected\n\ndef report(name, times, res):\n    out, rejected = res\n    waits = sorted(w for _, w in out)\n    p50 = waits[len(waits) // 2] if waits else 0\n    p99 = waits[int(len(waits) * 0.99) - 1] if waits else 0\n    print(f\"{name}: 放行 {len(out)} 拒绝 {rejected} 最大等待 {out[-1][0] - times[-1] if out else 0:.2f}s \"\n          f\"p50 等待 {p50:.2f}s p99 等待 {p99:.2f}s\")\n\nburst = [0.0] * 20\nreport(\"令牌桶 突发20\", burst, token_bucket(burst))\nreport(\"漏桶   突发20\", burst, leaky_bucket(burst))\n\nsteady = [i * 0.125 for i in range(81)]      # 8 个/秒，持续 10 秒\nreport(\"令牌桶 8/s \", steady, token_bucket(steady))\nreport(\"漏桶   8/s \", steady, leaky_bucket(steady))\n",
+      "codeLang": "python",
+      "tips": [
+        "令牌桶的容量是「允许突发量」这个业务参数的唯一落点：容量 10 意味着任何时刻都能瞬间放行 10 个，与速率无关。",
+        "漏桶队列长度决定最坏延迟：队列 10、速率 5/s，最坏等待就是 2 秒，上游再快也改不了这个数。",
+        "容量设成 1 的令牌桶会退化成严格间隔，突发全拒，却比漏桶少了一个排队能力——两个参数都要显式配。"
+      ],
+      "pitfalls": [
+        "令牌桶按需补充时用 `last = now` 而不是按整数个令牌推进 `last`，补出的令牌数会随调用频率漂移，长期速率偏快。",
+        "把漏桶实现成「没令牌就 sleep」，同步请求会一直占着 worker；正确做法是快速拒绝（429）或交给异步队列。"
+      ]
+    },
+    {
+      "title": "先查后写：计数器上的竞态，以及那把锁的价格",
+      "body": "`if self.n < LIMIT: self.n += 1` 看起来是一件事，实际是三条字节码：读属性、加法、写属性。线程在任意两条之间被切走，两个线程就会读到同一个旧值、各自写回同一个新值，配额被悄悄突破。\n\n实测：8 线程各抢 200 次、总共争 1000 个配额，跑 100 轮——无锁时 **100 轮全部超发**，单轮最大超发 2~5 次；用 `threading.Barrier` 让 8 个线程同时起跑，最大超发升到 7 次（几乎每个线程都读到了同一个旧值）。加 `threading.Lock` 后 100 轮全部 0 超发。这也说明压测的坑：并发起跑才暴露竞态，顺序跑一万次都是绿的。\n\n锁的代价同样能测：裸自增 43 ns/次，`with lock` 159~184 ns/次，慢 3.6~4.2 倍。这笔钱在单请求处理 200 us 的接口里可以忽略：串行占比 p 约 0.0009，8 核 Amdahl 上限 7.95 倍；但限流器如果只是一次内存检查（2 us），p 升到 0.074，8 核上限掉到 5.27 倍。**限流器越薄，那把全局锁越贵**——这就是计数要分片、按 key 分段加锁的原因。",
+      "code": "import dis, threading, time\n\nLIMIT, ROUNDS, THREADS, PER_THREAD = 1000, 100, 8, 200\n\nclass Buggy:\n    def __init__(self):\n        self.n = 0\n    def admit(self):\n        if self.n < LIMIT:      # 先看\n            time.sleep(0)       # 真实的调度点：查库、打日志、算权重\n            self.n += 1         # 再写\n            return True\n        return False\n\nclass Fixed:\n    def __init__(self):\n        self.n = 0\n        self.lock = threading.Lock()\n    def admit(self):\n        with self.lock:\n            if self.n < LIMIT:\n                self.n += 1\n                return True\n            return False\n\ndef run(limiter, use_barrier):\n    over, worst = 0, 0\n    for _ in range(ROUNDS):\n        bar = threading.Barrier(THREADS) if use_barrier else None\n        def worker():\n            if bar:\n                bar.wait()\n            for _ in range(PER_THREAD):\n                limiter.admit()\n        ts = [threading.Thread(target=worker) for _ in range(THREADS)]\n        for t in ts:\n            t.start()\n        for t in ts:\n            t.join()\n        excess = limiter.n - LIMIT\n        if excess > 0:\n            over += 1\n            worst = max(worst, excess)\n    return over, worst\n\nfor name, barrier in ((\"无屏障\", False), (\"带 Barrier\", True)):\n    over, worst = run(Buggy(), barrier)\n    print(f\"无锁 {name}: {ROUNDS} 轮里 {over} 轮超发，单轮最大超发 {worst} 次\")\nprint(\"加锁 带 Barrier: 超发轮数/最大超发 =\", run(Fixed(), True))\n\nclass Counter:\n    def __init__(self):\n        self.n = 0\n    def inc(self):\n        self.n += 1\n\nprint(\"self.n += 1 编译出来的字节码：\")\nfor ins in dis.get_instructions(Counter.inc):\n    print(\"   \", ins.opname)\n\nN = 200000\nx = 0\nt0 = time.perf_counter()\nfor _ in range(N):\n    x += 1\nplain = (time.perf_counter() - t0) / N * 1e9\nlk = threading.Lock()\nt0 = time.perf_counter()\nfor _ in range(N):\n    with lk:\n        x += 1\nlocked = (time.perf_counter() - t0) / N * 1e9\nprint(f\"裸自增 {plain:.0f} ns/次，加锁 {locked:.0f} ns/次，慢 {locked / plain:.1f} 倍\")\n\nfor work_us in (2.0, 200.0):\n    p = locked / (locked + work_us * 1000)\n    print(f\"单请求处理 {work_us:.0f} us -> 串行占比 p={p:.4f}，8 核上限 {1 / (p + (1 - p) / 8):.2f} 倍\")\n",
+      "codeLang": "python",
+      "tips": [
+        "锁只保证临界区不交错，不保证业务语义完整：检查必须放进临界区，只锁自增那一步等于没锁。",
+        "进程内锁管不了多实例，跨进程要靠 Redis 的 `INCR`+`EXPIRE` 或 Lua 脚本把「判断 + 写入」做成一次原子操作。",
+        "用 Amdahl 公式 `1/(p + (1-p)/N)` 先估上限，再决定是在临界区里省指令，还是干脆把计数器分片。"
+      ],
+      "pitfalls": [
+        "先 `n += 1` 再把结果和上限比较，等于把判断移出临界区，锁白加了，超发照旧。",
+        "压测时没加屏障、线程顺序起跑，得出「没有竞态」的结论；这是假阴性，线上第一个流量尖峰就会打脸。",
+        "把计数结果当「第几个请求」直接下发序号：多线程下同一个序号会发给两个请求，重放、重复扣费就是这么来的。"
+      ]
+    },
+    {
+      "title": "上线后才暴露的三件事：实例数、key 维度、阻塞式等待",
+      "body": "第一件，**多实例各算各的窗口**。4 个实例各配 25/s、总配额 100/s，单看配置文件毫无问题；但每个实例独立计数，突发时 4 个同时在自己的窗口里放满 25 个，实测突发后任意 1 秒内共放行 200 次，是总配额的 2 倍。实例越多倍数越大——扩容本身就在放大限流阈值。要么集中计数，要么把各实例窗口错开。\n\n第二件，**key 维度选错，误伤比漏放更贵**。500 个用户都在同一个 NAT 后面，限流按 IP 聚合、20/s：实测 500 个请求里被拒 281 个（56%），而每个用户实际只发了 0.1 个/秒；换成按用户 ID 限流，同样流量被拒 0 个。按 IP 是为了挡攻击，按用户是为了挡刷单，两个目标要两套 key，混用就是拿正常用户当攻击者。\n\n第三件，**阻塞式限流打满线程池**。把漏桶实现成「没令牌就等」，`ThreadPoolExecutor(max_workers=8)` 的 8 个工作线程会全部卡在等令牌上。实测 40 个普通任务外加一个 0.3 秒后提交的紧急任务：总耗时 8.0 秒，**那个紧急任务等了 7.7 秒**才拿到线程。限流只能快速失败或离开请求线程，阻塞等待等于把限流器变成了线程池的容量上限。",
+      "code": "import time\nfrom concurrent.futures import ThreadPoolExecutor\n\n# 故障一：多实例各算各的窗口，配额被实例数放大\nINST, QUOTA = 4, 25\nburst = [0.990 + i * 0.00009 for i in range(QUOTA)] + [1.001 + i * 0.00009 for i in range(QUOTA)]\nok = []\nfor _ in range(INST):\n    win, cnt = 0, 0\n    for t in burst:\n        w = int(t // 1.0)\n        if w != win:\n            win, cnt = w, 0\n        if cnt < QUOTA:\n            cnt += 1\n            ok.append(t)\nprint(\"4 实例各 25/s：突发后任意 1 秒内共放行\", len(ok), \"次，4 实例总配额\", INST * QUOTA)\n\n# 故障二：key 只按 IP 聚合，NAT 后 500 人共享一份额度\nRATE, CAP, USERS, DURATION = 20.0, 20.0, 500, 10.0\n\ndef token_bucket(times, rate=RATE, cap=CAP):\n    tokens, last, rejected = cap, times[0], 0\n    for t in times:\n        tokens = min(cap, tokens + (t - last) * rate)\n        last = t\n        if tokens >= 1:\n            tokens -= 1\n        else:\n            rejected += 1\n    return rejected\n\nper_user = {}\nfor j in range(USERS):\n    per_user.setdefault(j, []).append(j * DURATION / USERS)\nip_times = sorted(t for v in per_user.values() for t in v)\nprint(\"共享 IP 维度：\", len(ip_times), \"个请求中被拒\", token_bucket(ip_times))\nprint(\"按用户维度：  \", len(ip_times), \"个请求中被拒\", sum(token_bucket(v) for v in per_user.values()))\n\n# 故障三：阻塞式限流把线程池的线程全部挂住\nRATE2 = 5.0\ndef run_pool(n_tasks):\n    free_at = [0.0]\n    def work(i):\n        start = max(time.time(), free_at[0])\n        free_at[0] = start + 1.0 / RATE2\n        time.sleep(max(0.0, start - time.time()))\n    t0 = time.time()\n    with ThreadPoolExecutor(max_workers=8) as ex:\n        for i in range(n_tasks):\n            ex.submit(work, i)\n        time.sleep(0.3)\n        t_sub = time.time()\n        ex.submit(work, 999).result()\n        urgent_wait = time.time() - t_sub\n    return time.time() - t0, urgent_wait\n\ntotal, urgent = run_pool(40)\nprint(f\"40 个普通任务 + 1 个紧急任务：总耗时 {total:.1f}s，紧急任务等了 {urgent:.1f}s\")\n",
+      "codeLang": "python",
+      "tips": [
+        "限流 key 的维度就是「谁该共享一份额度」的业务答案：IP 挡攻击、用户 ID 挡刷单、接口 ID 挡热点，不能互相替代。",
+        "集中式限流要算清 Redis 那一跳：每请求一次往返就是给所有接口加的串行点，本地批量预取能把它摊薄。",
+        "限流拒绝返回 429 并带上 `Retry-After`，客户端才知道等多久；返 500 会让上游把它当故障狂重试。"
+      ],
+      "pitfalls": [
+        "按「总配额 / 实例数」静态分摊：缩容后配额不会自动回收，实际放行量变成配置值的一半，压测时才发现容量不够。",
+        "只在本机做限流、跨实例靠配置凑数：突发同时到达时每个实例都觉得自己守规矩，聚合起来照样翻倍。",
+        "把限流器做成阻塞式并配一个较小的线程池：一次流量尖峰之后所有线程都在等令牌，健康检查也跟着超时。"
+      ]
+    }
+  ]
+}

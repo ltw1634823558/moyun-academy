@@ -1,0 +1,80 @@
+{
+  "kp_id": "D3.1.6.003",
+  "sections": [
+    {
+      "title": "不选策略就是每条 store 都等 70 ns：192 GB/s 对 89.6 GB/s",
+      "body": "缓存命中只解决「读得快」。写的麻烦在别处：一写，主存里的副本就旧了，缓存必须在某个时刻把新值送出去。写策略规定的就是这个时刻：写直达（`write-through`）写一次就送一次，写回（`write-back`）攒到整行淘汰再送；它回答的从来不是「写不写缓存」。\n\n先看不选会怎样。假设每条 `store` 都立刻穿透到 DRAM：DDR5-5600 单通道 44.8 GB/s，双通道 89.6 GB/s；8 个 3.0 GHz 的核每周期各发一条 8 字节 `store`，需求 192 GB/s，是供给的 **2.14 倍**。总线从第一纳秒就排队，每条 store 退化成等内存：L1 命中 4 个周期 = 1.33 ns，DRAM 写 70 ns，差 **52.5 倍**。\n\n写回把这个需求除以 8：一行 64 字节装 8 条 store，8 条写完才回写一次，写流量从 192 GB/s 落到 24 GB/s；加上写分配那次读，合计 48 GB/s，需求/供给 0.54，总线这才有空。\n\n所以两种策略的第一性差别不是「谁先进」，而是**一条 store 要不要占一次总线事务**；省多少，全看一行能吞掉几条 store。",
+      "code": "\n# 写的需求与供给：DDR5-5600 双通道 vs 8 个 3.0 GHz 核的 store\nCHANNEL = 5600e6 * 8 / 1e9          # MT/s * 8 字节 / 1e9 -> GB/s\nSUPPLY = CHANNEL * 2                # 双通道\nCORES, GHZ, STORE = 8, 3.0, 8\nDEMAND = CORES * GHZ * 1e9 * STORE / 1e9\n\nprint(f\"单通道 {CHANNEL:.1f} GB/s，双通道 {SUPPLY:.1f} GB/s\")\nprint(f\"{CORES} 核 x {GHZ} GHz x 每周期 1 条 {STORE} 字节 store = {DEMAND:.1f} GB/s\")\nprint(f\"需求/供给 = {DEMAND / SUPPLY:.2f}，写直达下总线立刻打满\")\n\nLINE = 64\nSPLIT = LINE // STORE               # 一行能装几条 store\nWB_WRITE = DEMAND / SPLIT           # 每 SPLIT 条 store 才回写一行\nWB_TOTAL = WB_WRITE * 2             # 写分配：先读整行，再回写\nprint(f\"写回：{SPLIT} 条 store 合成 1 次 {LINE} 字节回写 = {WB_WRITE:.1f} GB/s\")\nprint(f\"再加写分配的 {WB_WRITE:.1f} GB/s 读，合计 {WB_TOTAL:.1f} GB/s，需求/供给 = {WB_TOTAL / SUPPLY:.2f}\")\n\nL1_NS = 4 / GHZ\nDRAM_NS = 70.0\nprint(f\"L1 命中 {L1_NS:.2f} ns，DRAM 写 {DRAM_NS:.0f} ns，差 {DRAM_NS / L1_NS:.1f} 倍\")\n",
+      "codeLang": "python",
+      "tips": [
+        "写策略只回答一个时刻问题：写命中之后，主存里的副本什么时候变新。",
+        "估写带宽先除行宽：64 字节行 / 8 字节 `store` = 8，写回的流量天然是 store 流量的 1/8。",
+        "L1 的 1.33 ns 与 DRAM 的 70 ns 差 52.5 倍，这个比值是后面所有取舍的标尺。"
+      ],
+      "pitfalls": [
+        "把「写进缓存」当成「写进内存」——写回下这两件事隔着一整个淘汰周期。",
+        "用 store 的字节数估总线流量，忘了部分写会被放大成整行，甚至变成读改写。"
+      ]
+    },
+    {
+      "title": "攒够一行才回写：128 MiB 的总线流量降到 16 MiB",
+      "body": "写回的收益全在「攒」这个动作上。同一份写轨迹——8 MiB 缓冲、1,048,576 条 8 字节 store、每行被写 8 次——三种策略的总线流量是：写直达且不做写合并 **128 MiB**（1.50 ms），写回 **16 MiB**（0.19 ms），省 87.5%，正好是 1/8。\n\n为什么省 8 倍而不是省 8 次：写直达的每条 8 字节 `store` 都是一次**部分写**（partial write）。DDR5 颗粒带 ECC，做不了 8 字节写，必须读 64 字节、改那 8 个字节、再写回 64 字节，于是每条 store 按 128 字节收账。写回则把 8 条 store 留在 L1 里合并，只在整行被淘汰时写一次 64 字节。\n\n代价藏在表里那一行「写直达+写合并」：只要 8 MiB，比写回还少 50%。写回为了写还得先读一次整行（`write-allocate`，写分配），这笔读是写回独有的成本，而本例里每行本来就写满，读进来的 64 字节一次都没用上。这笔账值不值，取决于一行到底被写几次——第四节按 k 算。",
+      "code": "\n# 同一份写轨迹（8 MiB 缓冲，每 8 字节一条 store）在三种策略下的总线流量\nLINE, STORE, MIB = 64, 8, 8\ntotal = MIB * 1024 * 1024\nlines = total // LINE\nstores = total // STORE\nper_line = LINE // STORE\nprint(f\"{MIB} MiB -> {lines:,} 行 x {LINE} 字节；{stores:,} 条 {STORE} 字节 store，每行被写 {per_line} 次\")\n\n# 写直达、没有写合并：8 字节的部分写要读改写（DDR5 + ECC 下 = 读 64 + 写 64）\nwt_raw = stores * LINE * 2\n# 写直达 + 写合并缓冲：攒满一行再发\nwt_comb = lines * LINE\n# 写回 + 写分配：缺行时填一次，淘汰时回写一次（不识别整行写）\nwb = lines * LINE * 2\n\nGBPS = 89.6e9\nfor name, b in ((\"写直达(部分写读改写)\", wt_raw), (\"写直达+写合并\", wt_comb), (\"写回+写分配\", wb)):\n    print(f\"{name:<22} {b / 2**20:>7.0f} MiB  {b / GBPS * 1e3:>7.2f} ms\")\nprint(f\"写回相对写直达省 {1 - wb / wt_raw:.1%} 的总线流量，正好是 1/{wt_raw // wb}\")\nprint(f\"写合并的写直达比写回还少 {1 - wt_comb / wb:.1%}：留到第 4 节算账\")\n",
+      "codeLang": "python",
+      "tips": [
+        "写回省的倍数 = 一行装几条 `store`，本例 `64/8 = 8`；行宽变了倍数就变。",
+        "部分写在 DDR5+ECC 上按读改写计价：一条 8 字节 store 记 128 字节总线流量。",
+        "写合并缓冲是写直达的救命稻草，没有它写直达在现代 DRAM 上几乎不可用。"
+      ],
+      "pitfalls": [
+        "以为写回「缓存写一份、内存写一份」所以两边各付一次——实际只在淘汰时付一次。",
+        "拿有效字节数 8 MiB 去对总线字节数 128 MiB 比，结论会差出 16 倍。"
+      ]
+    },
+    {
+      "title": "脏行谁也看不见：一次回写要摊到 22 条 store 才不亏带宽",
+      "body": "写回把可见性推迟了，代价是别人看不见。3.0 GHz 每周期一条 store = 30 亿条/秒；设备每 10 µs 轮询一次描述符，两次轮询之间就有 **30,000 条** store 只进了 L1，DRAM 里还是第 0 版。设备读到的不是「稍旧」，是落后 3 万个版本。\n\n要恢复可见性只能主动回写，但粒度是整行：每条 store 之后回写一次 64 字节，流量 192 GB/s，又是供给的 2.14 倍，把上一节省下的全吐回去，还把每次迭代从 1.33 ns 拖到 70 ns。可行的折中是摊薄——只肯花 10% 的供给做可见性，回写至少摊到 21.43 条 store 上一次，取整 **N = 22**，窗口 7.33 ns。\n\n这就是写回真正的取舍：省带宽靠「拖」，要可见靠「快」，摊薄倍数 N 一挪两者就互换——摊到 22 条时流量 8.73 GB/s，乘上 7.33 ns 的窗口恰好是一行 64 字节，谁也占不到便宜。缓存越大越糟：32 MiB 的 L3 全脏要 **374.49 µs**，合 1,123,474 条 store 的时间，这期间设备读到的全是旧值；48 KiB 的 L1d 只要 0.55 µs，差 682 倍。",
+      "code": "\nimport math\n\nGHZ, LINE = 3.0, 64\nSUPPLY = 89.6e9          # B/s\nPOLL_US = 10.0\nrate = GHZ * 1e9         # 每周期一条 store\ngap = rate * POLL_US * 1e-6\nprint(f\"{GHZ} GHz 每周期一条 store = {rate:,.0f} store/秒\")\nprint(f\"设备每 {POLL_US:.0f} us 轮询一次 -> 两次轮询之间 {gap:,.0f} 条 store 留在 L1 里没出去\")\n\nflush = rate * LINE                       # 每条 store 后都回写整行\nprint(f\"每条 store 都回写整行：{flush / 1e9:.0f} GB/s，是供给的 {flush / SUPPLY:.2f} 倍\")\nneed = flush / (0.10 * SUPPLY)            # 只肯花 10% 供给做可见性\nn = math.ceil(need)\nprint(f\"要压到供给的 10% 以下，回写至少摊到 {need:.2f} 条 store 上 -> N = {n}\")\nprint(f\"对应的可见性窗口 = {n / rate * 1e9:.2f} ns\")\namort = flush / n\nprint(f\"摊到 {n} 条后流量 = {amort / 1e9:.2f} GB/s，窗口 {n / rate * 1e9:.2f} ns，乘积 = {amort * (n / rate):.0f} 字节\")\n\nprint(\"换一块脏缓存回写要多久：\")\nfor name, kib in ((\"L1d 48 KiB\", 48), (\"L2 1280 KiB\", 1280), (\"L3 32 MiB\", 32 * 1024)):\n    b = kib * 1024\n    us = b / SUPPLY * 1e6\n    print(f\"{name:<12} 全脏 {kib:>5} KiB -> {us:>9.2f} us = {us * 1e-6 * rate:>12,.0f} 条 store 的时间\")\nprint(f\"L3 与 L1d 的全脏回写时间比 = {(32 * 1024) / 48:.2f}\")\n",
+      "codeLang": "python",
+      "tips": [
+        "可见性窗口 = 回写摊薄的条数 / store 速率，本例 22 条 = 7.33 ns。",
+        "回写粒度是行不是字段：改 1 个字节也要搬 64 字节（部分写还要读改写）。",
+        "脏缓存越大，一次「让它可见」越贵：L3 全脏 374.49 µs，L1d 全脏 0.55 µs。"
+      ],
+      "pitfalls": [
+        "只 flush 自己写的那几个字节——回写单位是整行，漏一行等于没 flush。",
+        "拿 `mfence` / `smp_wmb` 当 cache clean 用：屏障管的是顺序，不管脏行有没有到内存。"
+      ]
+    },
+    {
+      "title": "写分配先读整行：一行只写一遍，写回多花一倍流量",
+      "body": "上一节的模型假设「一行被淘汰前被改了很多次」。这个假设在流式写下不成立。按每行被写 k 次算：写回固定 128 字节（填 64 + 淘汰 64，常驻时整段只算一次），写直达+写合并是 `ceil(k*8/64)*64` 字节。实测 k=8 是 128 对 64、k=9 到 16 打平、k=17 是 0.67、k=32 是 0.50、k=64 是 0.25。\n\n分界卡在 `k=9` 的原因只有一条：写回的 128 字节里有一半是写分配先读进来的整行，这 64 字节只在「同一行还会被再写」时才不白花。工作集超过缓存后条件更苛刻：256 MiB 缓冲扫 4 趟，每趟都要重新填行，写回 512 字节/行、写直达+合并 256 字节/行，比值 2.00，写回一直输；8 MiB 缓冲能常驻，比值 0.50，写回一直赢。\n\n反转场景就是「写一次、再没人读」：清零大块内存、填帧缓冲、写日志尾、把矩阵转置写出去。所以 x86 给了 `movntdq`（非临时存储），ARM 给了 `stnp`，glibc 的 `memset` 超过阈值就切非临时写——都是绕开写分配，按行直接写出去。",
+      "code": "\nLINE, STORE, CACHE_MIB = 64, 8, 32\n\ndef wb_bytes(k, resident):\n    \"\"\"写回+写分配：常驻时整段只算一次 填 64+淘汰 64；不常驻则每趟都要重来。\"\"\"\n    return LINE * 2 if resident else k * LINE * 2\n\ndef wt_bytes(k):\n    \"\"\"写直达+写合并：整行才发一次。\"\"\"\n    return -(-(k * STORE) // LINE) * LINE\n\nprint(f\"{'每行写次数':<12}{'有效字节':>10}{'写回':>8}{'写直达+合并':>14}{'写回/写直达':>14}\")\nfor k in (8, 9, 16, 17, 32, 64):\n    wb, wt = wb_bytes(k, True), wt_bytes(k)\n    print(f\"{k:<12}{k * STORE:>10}{wb:>8}{wt:>14}{wb / wt:>14.2f}\")\n\nprint(\"工作集超过缓存时（每趟都重新填行），写回的 128 字节要按趟数翻倍：\")\nPASSES = 4\nfor buf_mib in (8, 32, 256):\n    resident = buf_mib <= CACHE_MIB\n    wb = wb_bytes(PASSES, resident)\n    wt = wt_bytes(8) * PASSES\n    print(f\"缓冲 {buf_mib:>3} MiB 扫 {PASSES} 趟: 写回 {wb:>4} B/行  写直达+合并 {wt:>4} B/行  写回/写直达 = {wb / wt:.2f}\")\n",
+      "codeLang": "python",
+      "tips": [
+        "判断依据是「一行被写几次」而不是「写了多少次」：k≤8 写回输一倍，k≥17 才赚。",
+        "工作集一旦大于缓存，写回按趟数×128 字节计，流式写应该换非临时存储。",
+        "`movntdq` / `stnp` / glibc 大块 `memset` 走非临时写，就是这条结论的硬件实现。"
+      ],
+      "pitfalls": [
+        "在随机写的大数组上期待写回省带宽——行不常驻，省下来的又被填行吃掉。",
+        "把非临时存储用在马上要读的数据上：绕过缓存等于之后要从 DRAM 重新读回来。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误",
+      "body": "**错误一：把写回当默认最优，用在流式写上。** 形态：256 MiB 缓冲只写一遍、再没人读，写回要 512 MiB 流量（5.99 ms），写直达+合并 256 MiB（3.00 ms），多花 100%。为什么会发生：写回省的是「同一行反复改」的账，只写一遍时写分配的读完全浪费，而人一旦看到「写回更快」就默认它对所有写都更快。\n\n**错误二：只写 1 个字节的字段。** 形态：packed 结构里的 bool flag、引用计数、状态机的一格，一条 store 只动 1 字节；写直达且没有写合并时一次读改写收 128 字节，3 GHz 每周期一条就是 384 GB/s，是供给的 4.29 倍，放大 128 倍。为什么会发生：代码里写的是 1 个字节，总线上搬的是整行；写合并只在连续写满一行时才救得回来，而随机跳着改 flag 恰好绕开它。\n\n**错误三：写回 + DMA 忘了 flush。** 形态：生产者每周期更新一次 head，设备每 10 µs 轮询，最多落后 30,000 个版本；驱动漏了 `dma_wmb()` 或 cache clean，设备读到旧描述符，表现为偶发校验错、丢帧，复现率还随轮询周期变化。为什么会发生：写回把「写」和「可见」拆成两件事，CPU 视角的写顺序不等于设备视角的可见顺序。",
+      "code": "\nLINE, STORE, GHZ = 64, 8, 3.0\nSUPPLY = 89.6e9\n\n# 错误一：流式写用写回 —— 256 MiB 只写一遍、之后再没人读\nbuf = 256 * 1024 * 1024\nlines = buf // LINE\nwb = lines * LINE * 2\nwt = lines * LINE\nprint(f\"错误一 256 MiB 只写一遍：写回 {wb / 2**20:.0f} MiB / {wb / SUPPLY * 1e3:.2f} ms，\"\n      f\"写直达+合并 {wt / 2**20:.0f} MiB / {wt / SUPPLY * 1e3:.2f} ms，多花 {wb / wt - 1:.0%}\")\n\n# 错误二：写 1 字节（packed 结构里的 flag）在写直达且无合并时 = 一次读改写\nper_store = LINE * 2\nrate = GHZ * 1e9\nprint(f\"错误二 每周期写 1 字节：{rate * per_store / 1e9:.0f} GB/s，是供给的 {rate * per_store / SUPPLY:.2f} 倍\")\nprint(f\"        放大倍数 {per_store}：1 字节有效数据换来 {per_store} 字节总线\")\n\n# 错误三：写回 + DMA，脏行没 flush，设备读到旧值\nPOLL_US = 10.0\ngap = rate * POLL_US * 1e-6\nprint(f\"错误三 设备每 {POLL_US:.0f} us 轮询一次，最多落后 {gap:,.0f} 个版本\")\nprint(f\"        改成每条 store 后 flush 一次：延迟 {70.0:.0f} ns / {4 / GHZ:.2f} ns = {70.0 / (4 / GHZ):.1f} 倍\")\n",
+      "codeLang": "python",
+      "tips": [
+        "先问「这行会被写几次、写完谁读」，再选策略，别按「谁更先进」选。",
+        "写 1 字节的循环要么批处理合并，要么把热字段塞进同一条缓存行。",
+        "DMA 前后的 clean / invalidate 是硬要求，不是可选优化。"
+      ],
+      "pitfalls": [
+        "用 memset / memcpy 测「写带宽」——这两个函数本身走非临时写，测不到写回的成本。",
+        "在写回缓存上做持久化假设：掉电丢掉的是整个缓存窗口里的脏行，不是最后一条写。"
+      ]
+    }
+  ]
+}

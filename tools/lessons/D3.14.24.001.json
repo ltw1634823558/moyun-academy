@@ -1,0 +1,76 @@
+{
+  "kp_id": "D3.14.24.001",
+  "sections": [
+    {
+      "title": "一次建文件要改四处，断电落在中间就留下垃圾",
+      "body": "磁盘不认识「事务」这个词。新建一个 4096 字节文件，至少要让四处更新落盘：数据块位图标记已分配、数据块写入内容、inode 记下大小和块指针、目录里加一条 `(名字, inode 号)`。这四处分散在不同扇区，块设备的最小原子单位只有 512 字节到 4 KB，**它们不可能一起完成**。\n\n本机实测把这四种更新按 4! = 24 种顺序排开，每种顺序取 5 个断电点，共 120 个场景：跑完只剩 16 种终态，其中 **72 个场景（60%）落在不一致状态**——`dir->inode` 悬空 20 次、`inode 指向未写块` 20 次、`其它不完整` 12 次、`块被占用无人引用` 10 次、`块被引用却未标占用` 10 次。\n\n这些终态各自对应一种真实的坏法：目录项指向还没初始化的 inode，`ls` 能看到文件、`cat` 直接报错；inode 的块指针指向一个位图里没标记的块，读出来是别的文件的残留数据。`fsck` 做的就是收拾这堆残局——删悬空项、回收孤儿 inode。",
+      "code": "import itertools\n\n# 新建一个 4096 字节文件，落到盘上要改四处\n#   0 bitmap : 数据块位图标记「已分配」\n#   1 data   : 数据块内容\n#   2 inode  : 分配 inode，size=4096，块指针指向 b\n#   3 dir    : 目录里加一条 (名字, inode)\ndef dirty(state):\n    \"\"\"断电后不一致就返回损坏形态，一致返回 None。\"\"\"\n    bm, data, ino, dent = state\n    if state.count(1) in (0, 4):\n        return None\n    if dent and not ino:\n        return \"dir->inode 悬空\"\n    if ino and not data:\n        return \"inode 指向未写块\"\n    if bm and not ino:\n        return \"块被占用无人引用\"\n    if ino and not bm:\n        return \"块被引用却未标占用\"\n    return \"其它不完整\"\n\norders = list(itertools.permutations(range(4)))\nstates, bad, total = {}, {}, 0\nfor order in orders:\n    for k in range(5):                    # 断电前完成了 k 次写\n        s = [0, 0, 0, 0]\n        for i in order[:k]:\n            s[i] = 1\n        key = tuple(s)\n        states[key] = states.get(key, 0) + 1\n        total += 1\n        d = dirty(key)\n        if d:\n            bad[d] = bad.get(d, 0) + 1\n\nprint(\"顺序数 %d x 断电点 %d = %d 个场景\" % (len(orders), 5, total))\nprint(\"不同终态 %d 个，其中不一致 %d 个场景\" % (len(states), sum(bad.values())))\nfor k in sorted(bad):\n    print(\"  %-16s %3d\" % (k, bad[k]))\n",
+      "codeLang": "python",
+      "tips": [
+        "断电一致性要按「哪几次写在盘上、顺序如何」来想，而不是按代码行数；一次 `open(O_CREAT)` 背后是四处独立的块更新。",
+        "`fsck` 不是杀毒，它只是在跑一组一致性规则：目录项必须指向已分配的 inode，inode 的每个块必须在位图里标占用。"
+      ],
+      "pitfalls": [
+        "以为 `os.rename` 原子就等于「不会留下垃圾」：rename 的原子性只覆盖目录项这一步，之前的 inode 分配和块写照样可能被截断。",
+        "把 60% 这个数当成「每次崩溃有 60% 概率坏」：它是本模型 120 个场景的分布，真实概率取决于写入顺序与磁盘缓存策略。"
+      ]
+    },
+    {
+      "title": "预写日志把「不可分割」换成「可以重放」",
+      "body": "日志文件系统的做法是：先在一块连续的日志区里把四处更新的**新值顺序追加**进去，最后再写一条提交记录（带校验和）。这条提交记录落盘，就是事务「已提交」的唯一分界。\n\n崩溃之后逻辑只有两条：提交记录完整 → 按日志把四处更新整段重做一遍（重做是幂等的，做几次结果都一样）；提交记录缺失或校验不过 → 整段丢弃，磁盘回到事务之前的状态。\n\n同一套 24 种顺序、5 个断电点，加上三种提交记录状态（缺失 / 撕裂 / 完整），合法组合 168 个场景，**重放后不一致 0 个**。代价是写次数从 4 变成 9（日志 4 + 提交 1 + 归宿 4），写放大 2.25 倍。\n\n关键点：日志区是顺序追加、连续大块，所以多出来的写几乎不花寻道时间；真正花时间的是等提交记录落盘（下一节）。另外，「日志」不是备份，成功 checkpoint 之后日志块会被覆盖，它只保证崩溃后的可重放性。",
+      "code": "import itertools\n\norders = list(itertools.permutations(range(4)))   # 四处更新的任意落盘顺序\n\ndef state_after(writes):\n    s = [0, 0, 0, 0]\n    for i in writes:\n        s[i] = 1\n    return tuple(s)\n\ndef clean(st):\n    return st.count(1) in (0, 4)\n\nscenarios = bad = 0\nfor order in orders:\n    for k in range(5):                            # 日志区已落 k 条记录\n        for commit in (\"缺失\", \"撕裂\", \"完整\"):\n            if commit != \"缺失\" and k < 4:\n                continue                          # 记录没写全，不可能有提交记录\n            scenarios += 1\n            # 只有提交记录完整 = 事务已提交，才把 4 条记录整段重放\n            applied = order[:4] if commit == \"完整\" else ()\n            if not clean(state_after(applied)):\n                bad += 1\n\nprint(\"场景 %d 个（24 种顺序 x 7 种合法断电组合）\" % scenarios)\nprint(\"重放后不一致 %d 个\" % bad)\nprint(\"写次数 4 -> 4(日志) + 1(提交) + 4(归宿) = %d\" % (4 + 1 + 4))\nprint(\"写放大 %.2f x\" % (9 / 4))\n",
+      "codeLang": "python",
+      "tips": [
+        "判断一个设计是否「崩溃安全」，就看它有没有一条可辨认的提交边界：单个落盘的提交记录、原子 rename、或者一次带校验的追加。",
+        "重做必须幂等：重放过程中再次崩溃，下次启动还得能从同一条日志重放，结果不能变。"
+      ],
+      "pitfalls": [
+        "把日志当成「数据一定不丢」：日志保证的是元数据能重放到一致状态，数据块是否在盘上取决于 mount 选项（见最后一节）。",
+        "自己实现提交标记却没写校验和：撕裂的提交记录会被当成有效事务重放，把只写了一半的值写进归宿，比没有日志更糟。"
+      ]
+    },
+    {
+      "title": "fsync 才是提交点：一条 596 us，攒 20 条省 12.83 倍",
+      "body": "`os.write` 只把字节交给 page cache，返回时数据还在内存里；断电就没了。要让提交记录真的落盘必须 `fsync`，而这一步的价不在拷贝，在等设备确认。\n\n本机实测（4 KB 记录，每组 100 次、5 轮取最小值以去掉调度抖动）：只 `write` 是 10.48 us/条；每条都 `fsync` 是 595.69 us/条；每 20 条 `fsync` 一次是 46.42 us/条。所以 `fsync` 的边际成本 585.21 us，比写本身贵 55.9 倍——**日志式文件系统的吞吐天花板就是它**。换算成速率：每条提交 1679 条/秒，攒 20 条提交 21540 条/秒，快 12.83 倍。多轮重测，边际成本落在 585.21~601.37 us、加速比落在 10.90~12.83 倍，结论稳定。\n\n这就是数据库 group commit 的全部秘密：提交延迟不是被优化掉的，是被**摊薄**的——20 个事务共用一次设备确认。反过来说，如果业务要求「一条都不能丢且立刻可见」，那就只能付约 600 us/条，一秒 1600 条左右封顶。\n\n顺便纠正一个直觉：日志不比数据慢，慢的是「等确认」。所以把日志和数据写进同一次 fsync 的覆盖范围几乎不额外花钱（下一节实测延迟差在 ±20 us 内）。",
+      "code": "import os, shutil, tempfile, time\n\nd = tempfile.mkdtemp(prefix=\"fsync_\")\ntry:\n    p = os.path.join(d, \"journal.log\")\n    rec = b\"R\" * 4096\n    N, ROUNDS = 100, 5\n\n    def once(sync_every):\n        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_BINARY, 0o666)\n        t0 = time.perf_counter()\n        for i in range(N):\n            os.write(fd, rec)\n            if sync_every and i % sync_every == sync_every - 1:\n                os.fsync(fd)\n        dt = (time.perf_counter() - t0) / N * 1e6\n        os.close(fd)\n        return dt\n\n    def best(sync_every):                 # 5 轮取最小，去掉调度抖动\n        return min(once(sync_every) for _ in range(ROUNDS))\n\n    plain, per, grp = best(0), best(1), best(20)\n    print(\"write 4KB only        -> %8.2f us/rec\" % plain)\n    print(\"write 4KB + fsync     -> %8.2f us/rec\" % per)\n    print(\"write 4KB + fsync/20  -> %8.2f us/rec\" % grp)\n    print(\"fsync marginal        -> %8.2f us\" % (per - plain))\n    print(\"fsync / write ratio   -> %8.1f x\" % ((per - plain) / plain))\n    print(\"group commit speedup  -> %8.2f x\" % (per / grp))\n    print(\"single-fsync tput cap -> %8.0f rec/s\" % (1e6 / per))\n    print(\"group-20 tput cap     -> %8.0f rec/s\" % (1e6 / grp))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "任何「事务提交耗时」的数字都要问清是否包含 fsync；不含的话它只反映内存拷贝速度（本机 10.48 us）。",
+        "延迟基准要取多轮最小值：单轮结果本轮就在 585.21~601.37 us 之间漂移，用平均值会把调度噪声当成实现差异。",
+        "`os.fsync` 连元数据一起刷，`fdatasync` 只保证数据与长度；日志提交关心记录本身，很多实现用后者省一次元数据写。"
+      ],
+      "pitfalls": [
+        "以为 `f.flush()` 就是落盘：它只是把用户态缓冲交给内核，连 page cache 都没出去，掉电照样丢。",
+        "把日志模式当成「不用 fsync 也安全」：ext4 默认 `commit=5`，最坏情况下掉电会丢最后 5 秒内已经返回成功的提交。"
+      ]
+    },
+    {
+      "title": "日志区是环形的：128 MB 只装 32768 个 4 KB 事务",
+      "body": "日志区大小固定，写满一圈就得回到开头覆盖，而覆盖的前提是那块内容已经被 checkpoint（写回真正的归宿位置）。所以日志不是「数据的另一份」，它是一段会被反复复用的缓冲区。\n\n实测一个反直觉的结论：直接写归宿并 `fsync` 是 603.63 us/txn，走「写日志 + fsync 日志 + 写归宿」是 594.79 us/txn，延迟差 −8.84 us（0.99 倍）；连跑三轮，差值在 −8.84~+19.41 us 之间摆——**日志模式的延迟代价测不出来**，因为多出来的那次写落进同一批被刷的脏页，设备确认只付一次。它真正的代价是写字节数：每事务 4096 字节变 8192 字节，整整 2.00 倍，摊在闪存寿命和带宽上。\n\n容量可以直接算：128 MB ÷ 4 KB = 32768 个槽位，按 594.79 us/txn 填满要 19.5 秒，稳态 1681 txn/s（多轮重测落在 19.5~20.2 秒、1624~1681 txn/s）。也就是说 checkpoint 必须在 20 秒内把这 32768 个事务的归宿写完；跟不上，日志用尽，文件系统只能停下来等——外部表现就是整机 IO 突然卡住几秒。\n\n这也解释了 journal 默认 128 MB 的取舍：调小省空间，但容易被 checkpoint 卡住；调大能吸收更长的写突发，代价是崩溃后重放时间变长（重启时那一圈「转文件系统」）。",
+      "code": "import os, shutil, tempfile, time\n\nd = tempfile.mkdtemp(prefix=\"jcap_\")\ntry:\n    log = os.path.join(d, \"journal.log\")\n    home = os.path.join(d, \"home.dat\")\n    rec = b\"J\" * 4096\n    N, ROUNDS = 50, 5\n\n    def once(targets):\n        fds = [os.open(t, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_BINARY, 0o666)\n               for t in targets]\n        t0 = time.perf_counter()\n        for _ in range(N):\n            for fd in fds:\n                os.write(fd, rec)\n            os.fsync(fds[0])              # 只等第一个目标（日志）落盘\n        dt = (time.perf_counter() - t0) / N * 1e6\n        for fd in fds:\n            os.close(fd)\n        return dt\n\n    def best(targets):\n        return min(once(targets) for _ in range(ROUNDS))\n\n    one = best([home])          # 直接写归宿 + fsync\n    both = best([log, home])    # 写日志 + fsync 日志 + 写归宿\n    print(\"home only      -> %8.2f us/txn\" % one)\n    print(\"log + home     -> %8.2f us/txn\" % both)\n    print(\"latency delta  -> %8.2f us/txn (%.2f x)\" % (both - one, both / one))\n    print(\"bytes / txn    -> %d vs %d (%.2f x)\" % (4096, 8192, 2.0))\n\n    J = 128 * 1024 * 1024        # ext4 默认 journal 大小\n    txn = 4096\n    slots = J // txn\n    print(\"128 MB journal / 4 KB txn -> %d slots\" % slots)\n    print(\"fill time at measured cost -> %8.1f s\" % (slots * both / 1e6))\n    print(\"sustained txn rate         -> %8.0f /s\" % (1e6 / both))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "日志模式的开销要分两笔算：延迟几乎不变（实测差在 ±20 us 内），写字节数翻倍（2.00 倍）——对 SSD 寿命和带宽都得按后者算。",
+        "调 journal 大小的判据是「峰值写速率 × 可接受的重放时间」，不是「越大越安全」。"
+      ],
+      "pitfalls": [
+        "把日志区当持久化队列用（自己攒一堆记录写进 journal 文件）：那是应用层 WAL，内核日志区满了不会替你等，只会把写者堵住或报错。",
+        "benchmark 只测延迟不测写字节数：日志模式下同样的业务写入让闪存多写一倍，寿命与带宽成本被完全掩盖。"
+      ]
+    },
+    {
+      "title": "顺序写错了，日志也救不了：ordered 与 writeback",
+      "body": "日志保证的是**元数据一致**，不是数据正确。同样一次「新建文件」，两处更新（数据块、元数据）的先后顺序决定了崩溃后读者看到什么。\n\n实测枚举：`ordered` 模式数据先落盘，断点 1 时读者看到的是「文件看不到（一致）」——只是丢了新文件；`writeback` 模式元数据可以先落盘，断点 1 时读者看到的是「文件在，内容为空/垃圾（坏）」，因为 inode 已经指向那个块，块里却是别人的残留。ext4 的默认 `data=ordered` 就是拿这个风险换性能：数据先写，元数据提交排在后面。\n\n第二种坏法是撕裂写。4 KB 记录只落了前 2048 字节：`crc32 full=2727420034`、`half=2673794392`，两者不相等。校验和是唯一能识别这种「半条记录」的手段——没有它，撕裂的提交记录会被当成有效事务重放，把写了一半的位图或 inode 原样写回归宿。\n\n所以「日志式文件系统」这四个字背后是三件事：一份有序追加的记录、一个带校验的提交边界、外加一条数据与元数据的落盘顺序约束。缺任何一件，一致性都不成立。",
+      "code": "import zlib\n\n# 崩溃时读者能看到什么：两种落盘顺序，3 个断电点\ndef observe(order, k):\n    data_on_disk = \"data\" in order[:k]\n    meta_on_disk = \"meta\" in order[:k]\n    if not meta_on_disk:\n        return \"文件看不到（一致）\"\n    if not data_on_disk:\n        return \"文件在，内容为空/垃圾（坏）\"\n    return \"正常（一致）\"\n\nfor name, order in ((\"ordered   (数据先)\", (\"data\", \"meta\")),\n                    (\"writeback (元数据先)\", (\"meta\", \"data\"))):\n    for k in range(3):\n        print(\"%-22s 断点%d -> %s\" % (name, k, observe(order, k)))\n\n# 撕裂写：4 KB 记录只落了前一半，只有校验和认得出\nrec = bytes(range(256)) * 16\ngood = zlib.crc32(rec)\nhalf = zlib.crc32(rec[:2048])\nprint(\"crc32 full=%d half=%d equal=%s\" % (good, half, good == half))\nprint(\"record bytes=%d half bytes=%d\" % (len(rec), len(rec) // 2))\n",
+      "codeLang": "python",
+      "tips": [
+        "`data=journal` 会把数据也写进日志（最慢但最稳），`data=ordered` 只保证数据先于元数据，`data=writeback` 最快也最危险——选型时明确自己在买哪一档。",
+        "自己写 WAL 时给每条记录加长度和校验和，重放时校验不过就停在那条之前（而不是跳过它继续），否则后面的记录会覆盖掉正确的值。"
+      ],
+      "pitfalls": [
+        "只 `fsync` 文件本体、不 `fsync` 所在目录：文件内容在盘上，目录项还没落地，断电后重启文件直接不存在（Linux 上必须对目录 fd 再做一次 fsync）。",
+        "以为「崩溃后文件是空的」只是丢了数据：`writeback` 下空文件或垃圾内容说明 inode 指向了未写块，这种状态可能读到别的文件的历史数据，属于信息泄漏。"
+      ]
+    }
+  ]
+}

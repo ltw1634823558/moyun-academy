@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.14.13.001",
+  "sections": [
+    {
+      "title": "pipe 把同一份数据搬了两趟",
+      "body": "`read` / `write` 的开销不在函数调用，而在数据被搬几趟：`write` 把用户缓冲拷进内核（page cache 或管道缓冲），`read` 再从内核拷出来。一次「发送」= 两次拷贝 + 两次系统调用。实测 128 MB：pipe 一端写、一端读，用时 0.0443 s（3.03 GB/s）；同一台机上一次纯 memcpy 128 MB 只要 0.0111 s（12.09 GB/s）。比值 3.99——管道跑一趟等于四次纯拷贝的时间，比「两次拷贝」的理论下限还多一倍。\n\n多出来的那一倍来自两处：每发一块就要进一次内核（参数检查、权限检查、碰内核数据结构），以及一次 1 MB 的 `write` 在管道里塞不下，被内核切成多段、写者还得等读者取走。\n\n把这条账记住：**任何经过内核缓冲区的 IPC，成本 = 2 × 拷贝 + 系统调用次数**。共享内存要回答的正是最后那个问题——能不能一次都不拷。",
+      "code": "import os, shutil, tempfile, threading, time\n\nMB = 1024 * 1024\nSIZE = 128 * MB\nd = tempfile.mkdtemp(prefix=\"cp_\")\ntry:\n    src = bytearray(SIZE)\n    dst = bytearray(SIZE)\n    dst[:] = src                       # 预热：先把页建好，别把缺页算进来\n    t0 = time.perf_counter()\n    dst[:] = src                       # 一次纯内存拷贝\n    t1 = time.perf_counter()\n    one_copy = t1 - t0\n\n    r, w = os.pipe()\n    chunk = b\"x\" * MB\n    def pump():\n        for _ in range(SIZE // MB):\n            os.write(w, chunk)\n        os.close(w)\n    t0 = time.perf_counter()\n    t = threading.Thread(target=pump)\n    t.start()\n    got = 0\n    while True:\n        b = os.read(r, MB)\n        if not b:\n            break\n        got += len(b)\n    t.join()\n    t1 = time.perf_counter()\n    os.close(r)\n    pipe_s = t1 - t0\n\n    print(\"one 128MB copy     : %.4f s -> %.2f GB/s\" % (one_copy, SIZE / one_copy / 1e9))\n    print(\"pipe 128MB through : %.4f s -> %.2f GB/s (recv %d bytes)\" % (pipe_s, got / pipe_s / 1e9, got))\n    print(\"pipe / one copy    : %.2f\" % (pipe_s / one_copy))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "想量「拷贝成本」就先 memcpy 一次做基线，再看 pipe / socket 的耗时是基线的几倍——这个倍数才是你要解释的东西。",
+        "预热那一行 `dst[:] = src` 不能省：不预热时第一趟要建页，测出来的是缺页成本，不是拷贝带宽。",
+        "`readinto(buf)` 复用同一块缓冲，比 `read()` 每次新分配 bytes 快得多（实测 5.50 GB/s 对 2.41 GB/s）。"
+      ],
+      "pitfalls": [
+        "以为 pipe 只拷一次：写进管道缓冲是一次，读出来又是一次，两趟都在 CPU 上走，数据量翻倍时带宽直接腰斩。",
+        "用 `read()` 在循环里读大文件：每轮都新分配一个 1 MB 的 bytes 对象再丢掉，分配和 GC 的成本混进了 I/O 时间里。",
+        "拿「管道比共享内存慢」当结论却不看消息大小：小消息输在系统调用次数上，大块数据才输在拷贝上，两者的修法完全不同。"
+      ]
+    },
+    {
+      "title": "fd 只是表里的下标，mmap 挂的是 inode 的页",
+      "body": "进程手里拿到的 `fd` 只是自己表里的下标：连续 `os.open` 三次拿到 3、4、5（0/1/2 是标准流），关掉 4 之后再开一个，新 fd 又是 4——内核分配的是最小可用下标，扩容和复用都不会通知你。fd 指向系统级的打开文件表（当前偏移、读写标志），文件表项再指向 inode。\n\n`os.link` 造出的第二个名字 `st_ino` 与原名相同、`st_nlink` 变 2、`st_size` 都是 11 字节，物理上只有一份内容。`mmap` 做的事就是把 inode 背后的 page cache 页直接挂进进程页表：用默认的 `ACCESS_WRITE` 映射写 `HELLO`，另一个名字立刻读到 `HELLO-pages`，中间一次 `read` 都没有发生。\n\n换成 `ACCESS_COPY` 就分叉了：映射里看到 `LOCAL-pages`，文件里仍是 `HELLO-pages`。写时复制发生在页表这一层——先复制那一页，再把映射指向副本。",
+      "code": "import mmap, os, shutil, tempfile\n\nd = tempfile.mkdtemp(prefix=\"view_\")\ntry:\n    a = os.path.join(d, \"a.bin\")\n    with open(a, \"wb\") as f:\n        f.write(b\"hello-pages\")\n    b = os.path.join(d, \"b.bin\")\n    os.link(a, b)                          # 目录项 +1，inode 还是那一个\n\n    fds = [os.open(a, os.O_RDONLY) for _ in range(3)]\n    print(\"fd numbers:\", fds)              # 0/1/2 已被占，从 3 开始\n    os.close(fds[1])\n    again = os.open(a, os.O_RDONLY)\n    print(\"fd after closing %d:\" % fds[1], again)\n    for fd in (fds[0], fds[2], again):\n        os.close(fd)\n\n    sa, sb = os.stat(a), os.stat(b)\n    print(\"same inode:\", sa.st_ino == sb.st_ino, \"nlink:\", sa.st_nlink, \"size:\", sa.st_size)\n\n    with open(a, \"r+b\") as f:\n        mm = mmap.mmap(f.fileno(), 0)      # ACCESS_WRITE：直接映射 inode 的页缓存\n        mm[0:5] = b\"HELLO\"\n        print(\"through mapping:\", bytes(mm[0:11]))\n        print(\"through b, mapping open:\", open(b, \"rb\").read(11))\n        mm.close()\n\n    with open(a, \"r+b\") as f:\n        mc = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY)\n        mc[0:5] = b\"LOCAL\"\n        print(\"through COPY mapping:\", bytes(mc[0:11]))\n        mc.close()\n    print(\"file after COPY closed:\", open(b, \"rb\").read(11))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "判断两个路径是不是同一个文件，比 `(st_dev, st_ino)` 或直接 `os.path.samefile()`；比字符串会被 `..`、大小写、软链接骗过。",
+        "映射的写不是「立即落盘」：`ACCESS_WRITE` 的改动先进 page cache，另一个进程能读到，但崩溃就没了——要保证落盘必须 `flush()`。",
+        "`mmap` 之后原文件对象可以关掉，映射自己持着引用；但这个引用会阻止 Windows 删除文件，清理顺序是 `mm.close()` 再 unlink。"
+      ],
+      "pitfalls": [
+        "把 fd 当身份：fd 只在本进程内有效，关掉会被立刻复用，跨进程传递 fd 数字得到的是毫不相干的另一个文件。",
+        "用 `ACCESS_COPY` 改数据然后奇怪「为什么另一个进程看不到」：COW 的副本只属于当前进程的页表，从来没写回 page cache。",
+        "映射打开时对文件 `truncate` 缩短：Windows 上直接 `PermissionError`（实测 errno 13，共享冲突），Linux 上截短会成功，但访问被截掉的那一页会收到 SIGBUS——两边都不是「读到零」。"
+      ]
+    },
+    {
+      "title": "缺页只收一次钱，之后按内存带宽走",
+      "body": "`mmap` 本身几乎不做事：它只登记一段虚拟地址范围、指向某个文件，一次 I/O 都不发起。真正的代价在第一次访问——CPU 查页表发现没有有效项，触发缺页，内核才把 page cache 里的那一页填进页表。\n\n实测 64 MB 文件映射、按 4096 字节步长扫过 16384 页：第一趟 0.0180 s，合 1.099 us/页；第二趟 0.0015 s，合 0.090 us/页。差值 1.009 us/页就是一次缺页的价钱，两趟相差 12.2 倍。\n\n所以「共享内存快」不是没有成本，而是成本一次性付清：每页第一次触碰付 1 us 左右，之后全按内存带宽算。反过来看，随机访问一个 4 GB 的映射文件，等于把缺页成本摊到每一次跳跃上——那时决定性能的是命中率，不是带宽。预读（readahead）能救顺序访问，救不了随机访问。",
+      "code": "import mmap, os, shutil, tempfile, time\n\nMB = 1024 * 1024\nSIZE = 64 * MB\nd = tempfile.mkdtemp(prefix=\"pf_\")\ntry:\n    p = os.path.join(d, \"map.bin\")\n    with open(p, \"wb\") as f:\n        f.write(b\"\\x00\" * SIZE)            # 先写一遍，页缓存里有内容，只观察映射缺页\n    with open(p, \"rb\") as f:\n        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)\n        step = mmap.PAGESIZE\n        n = SIZE // step\n        t0 = time.perf_counter()\n        acc = 0\n        for off in range(0, SIZE, step):\n            acc += mm[off]                 # 每页第一次访问 -> 一次缺页\n        t1 = time.perf_counter()\n        cold = t1 - t0\n        t0 = time.perf_counter()\n        for off in range(0, SIZE, step):\n            acc += mm[off]                 # 页表已填好，不再缺页\n        t1 = time.perf_counter()\n        warm = t1 - t0\n        mm.close()\n    print(\"page size %d, pages %d\" % (step, n))\n    print(\"cold pass %.4f s -> %.3f us/page\" % (cold, cold / n * 1e6))\n    print(\"warm pass %.4f s -> %.3f us/page\" % (warm, warm / n * 1e6))\n    print(\"per fault %.3f us, cold/warm %.1fx\" % ((cold - warm) / n * 1e6, cold / warm))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "量缺页成本用「同一段地址扫两趟、取差值」，第二趟的耗时就是循环本身的开销，差值除以页数才是单次缺页。",
+        "Linux 上数 `/proc/<pid>/stat` 的 min_flt、maj_flt，Windows 用 `psutil.Process().memory_info().num_page_faults` 的增量。",
+        "顺序扫用 `mm[:]` 或大块 `readinto` 都行，别一页一页地 `mm[off]`——真正的程序里 Python 的循环开销会盖过缺页。"
+      ],
+      "pitfalls": [
+        "以为 `mmap` 之后数据就在内存里：映射建立时一个字节都没读，第一次访问才拉页，冷启动的延迟全在那一次。",
+        "把第二趟的 0.090 us/页当成「访问内存的成本」：那是 Python 索引加循环的字节码开销，不是硬件延迟。",
+        "文件刚写完立刻 mmap 就以为测的是磁盘 I/O：页还在 page cache 里，你测到的是软缺页，换算成硬盘延迟会差几个数量级。"
+      ]
+    },
+    {
+      "title": "共享内存省掉的是第二段路",
+      "body": "共享内存的「零拷贝」不玄：同一块物理页同时出现在两个进程的页表里，生产者往里写、消费者直接读，谁都不经过内核缓冲。\n\n实测 64 字节的小消息：pipe 一次 `write` + 一次 `read` 要 1.255 us；同样的 64 字节写进 `shared_memory` 的槽再读回来只要 0.108 us，差 11.6 倍。差距不在拷贝本身（64 字节的拷贝几乎不花时间），而在两次系统调用：进出内核要切特权级、检查参数、动内核数据结构。消息越小，这个固定成本占比越高；1 KB 的消息里系统调用仍是微秒级，拷贝只有几纳秒。\n\n反过来，单条消息越大两者越接近：128 MB 整块写进共享内存实测 11.76 GB/s，与 memcpy 的 12.09 GB/s 基本重合——那时唯一的成本就是内存带宽。所以选型判据是消息大小：几十字节的控制消息用共享内存，MB 级的批量数据两者差距会被带宽吃掉。",
+      "code": "import os, time\nfrom multiprocessing import shared_memory\n\nN = 20000\nmsg = b\"m\" * 64\n\nr, w = os.pipe()\nt0 = time.perf_counter()\nfor _ in range(N):\n    os.write(w, msg)           # 系统调用 1：用户 -> 内核管道缓冲\n    os.read(r, 64)             # 系统调用 2：内核缓冲 -> 用户\nt1 = time.perf_counter()\nos.close(r)\nos.close(w)\npipe_us = (t1 - t0) / N * 1e6\n\nshm = shared_memory.SharedMemory(create=True, size=4096)\ntry:\n    view = memoryview(shm.buf)\n    view[0:64] = msg\n    t0 = time.perf_counter()\n    for _ in range(N):\n        view[0:64] = msg       # 就地写，0 次系统调用\n        seen = view[0]         # 读的是同一个物理页\n    t1 = time.perf_counter()\n    shm_us = (t1 - t0) / N * 1e6\n    view.release()\nfinally:\n    shm.close()\n    shm.unlink()               # 不 unlink，这个段会一直留在系统里\n\nprint(\"pipe 64B %.3f us/msg ; shm 64B %.3f us/msg ; ratio %.1fx\"\n      % (pipe_us, shm_us, pipe_us / shm_us))",
+      "codeLang": "python",
+      "tips": [
+        "共享内存只解决「数据怎么过去」，不解决「怎么知道数据到了」：同步要自己加（信号量、事件、原子标志），这部分成本经常比传输还大。",
+        "`shared_memory` 的段是系统级资源：`close()` 只放开视图，`unlink()` 才删除名字，两者缺一个就是泄漏。",
+        "跨机就用不上了——共享内存的前提是同一台机器的同一块物理内存，跨机只能退回 socket，拷贝省不掉。"
+      ],
+      "pitfalls": [
+        "以为共享内存天然线程安全：它连边界检查都没有，两个进程同时写同一段就是在 CAS 一个没有保护的变量，等待你的是数据竞争，不是异常。",
+        "在 `memoryview` 还活着时 `close()`：抛 `BufferError: cannot close exported pointers exist`，我第一版脚本就栽在这，段和映射都没释放。",
+        "拿共享内存传大块数据却先 `bytes` 再切片：等于在用户态又拷了两遍，把省下来的两次内核拷贝原样还回去了。"
+      ]
+    },
+    {
+      "title": "真实故障：句柄漏到 8189 就报 EMFILE",
+      "body": "共享内存和映射都建在内核对象上，而这些对象不在 Python 的 GC 视野里。\n\n**第一种：fd 泄漏。** 对着同一个文件循环 `os.open` 且不关：到第 8189 个就失败，`errno 24 Too many open files`；整个过程句柄数 +8189，全部 `close()` 之后回到 +0。换成 200 个没关的 `open()` 文件对象，句柄是 +400（一个 file 对象占 2 个），`close()` 只退一半，剩下的要等对象被回收——所以「我在循环里 open 了但忘了关」在 Windows 上是先到上限、而不是先泄漏内存。（Linux 上数 `/proc/<pid>/fd`，同一个道理。）\n\n**第二种：映射锁文件。** 有映射打开时 `os.unlink` 直接失败，`errno 13 / winerror 32`；`mm.close()` 之后同一句 unlink 立刻成功。日志轮转程序删不掉旧文件，十次里有八次是有人还映射着它。\n\n**第三种：段没 unlink。** `SharedMemory.close()` 只放开视图，段名还在系统里，下一个进程用同一个名字还能打开——看起来「内存没释放」，其实是名字没人删。",
+      "code": "import ctypes, mmap, os, shutil, tempfile\n\nk32 = ctypes.WinDLL(\"kernel32\", use_last_error=True)\nk32.GetCurrentProcess.restype = ctypes.c_void_p\nk32.GetProcessHandleCount.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]\nme = k32.GetCurrentProcess()\n\ndef handles():\n    n = ctypes.c_ulong()\n    assert k32.GetProcessHandleCount(me, ctypes.byref(n))\n    return n.value\n\nd = tempfile.mkdtemp(prefix=\"leak_\")\ntry:\n    p = os.path.join(d, \"f.bin\")\n    with open(p, \"wb\") as f:\n        f.write(b\"x\" * 4096)\n\n    base = handles()\n    keep = []\n    while True:\n        try:\n            keep.append(os.open(p, os.O_RDONLY))\n        except OSError as e:\n            print(\"exhausted at %d fds: errno %d %s\" % (len(keep), e.errno, e.strerror))\n            break\n    print(\"handles now %+d\" % (handles() - base))\n    for fd in keep:\n        os.close(fd)\n    print(\"handles after close %+d\" % (handles() - base))\n\n    fh = open(p, \"rb\")\n    mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)\n    try:\n        os.unlink(p)\n        print(\"unlink while mapped: ok\")\n    except OSError as e:\n        print(\"unlink while mapped: errno %d winerror %d\" % (e.errno, getattr(e, \"winerror\", 0)))\n    mm.close()\n    fh.close()\n    os.unlink(p)\n    print(\"unlink after close: ok\")\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "压测时定期打印句柄数（Windows `GetProcessHandleCount`，Linux 数 `/proc/<pid>/fd`），斜率不归零就是泄漏，不用等 OSError。",
+        "`GetCurrentProcess.restype` 必须显式设成 `c_void_p`：HANDLE 是 64 位值，默认 `c_int` 会截断成 0xFFFFFFFF，函数返回 0 却不报错，你会得到「句柄一直没涨」的假结论。",
+        "清理顺序固定为「关映射 -> 关文件 -> 删文件」，`finally` 里也照这个顺序写。"
+      ],
+      "pitfalls": [
+        "在 `finally` 里只 `rmtree` 不 `close`：临时目录被映射占着，`rmtree` 抛异常，真正的清理动作一个都没执行。",
+        "把 `errno 24` 当成「磁盘满了」：它是文件描述符表耗尽，和磁盘空间无关，扩容磁盘不会好。",
+        "用 `mmap` 读大文件后忘了 `close()`：映射会一直占着地址空间和文件锁，几十个之后连自己的临时文件都删不掉。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.15.6.001",
+  "sections": [
+    {
+      "title": "握手顺序由 ack 字段算不算得出来决定，不是习惯",
+      "body": "把三条报文按字段算一遍，顺序从哪里来就清楚了。客户端 ISN 取 1000、服务端取 5000：第 1 条 `SYN seq=1000`，ack 字段空着；第 2 条 `SYN,ACK seq=5000 ack=1001`；第 3 条 `ACK seq=1001 ack=5001`。注意 1001 与 5001 都是「对方 ISN + 1」——SYN 本身占一个序号，所以第一个数据字节的序号是 ISN+1，而不是 ISN。\n\n判据是**每个字段在发这条报文时算不算得出来**。让 ACK 排到第一位，它的 ack 字段要填 `server_isn + 1`，而这时服务端 ISN 还不存在：代码里取 `known[\"server_isn\"]` 直接 `KeyError`，实测「第 1 条能否算出 ack」返回 False，第 2、3 条都是 True。\n\n所以顺序不是约定，是信息依赖排出的拓扑序：SYN 唯一携带 ISN_c，SYN-ACK 唯一携带 ISN_s，ACK 只是把「我收到了 ISN_s」回传。换一对就不成立——把 SYN 与 SYN-ACK 互换，SYN-ACK 的 ack 字段立刻变成未定义，报文根本填不满。",
+      "code": "ISN_C, ISN_S = 1000, 5000\n\n\ndef show(no, name, seq, ack, flags, resolves):\n    a = \"-\" if ack is None else str(ack)\n    print(f\"  {no}. {name:<9} seq={seq:<6} ack={a:<6} {flags:<8} resolves: {resolves}\")\n\n\nprint(\"same connection, three segments, two independent ISNs\")\nshow(1, \"SYN\", ISN_C, None, \"SYN\", \"server learns ISN_c, ack field must stay empty\")\nshow(2, \"SYN,ACK\", ISN_S, ISN_C + 1, \"SYN ACK\", \"client learns ISN_s; ack=ISN_c+1\")\nshow(3, \"ACK\", ISN_C + 1, ISN_S + 1, \"ACK\", \"server learns nothing new, only confirms\")\nprint()\nprint(\"what each step can fill in:\")\nknown_c = {\"next_byte\": ISN_C + 1}\nknown_s = {\"next_byte\": ISN_S + 1}\nprint(f\"  before segment 1: client knows own next byte {known_c['next_byte']}, server ISN = unknown\")\nprint(f\"  before segment 3: client knows own {known_c['next_byte']}, server {known_s['next_byte']}\")\ntry:\n    ack_for_server = known_c[\"server_isn\"] + 1      # 此时服务端 ISN 还不存在\nexcept KeyError:\n    ack_for_server = None\nprint(f\"  ack field of segment 1 computable? {ack_for_server is not None} (KeyError on server_isn)\")\nprint(f\"  ack field of segment 2 computable? {ISN_C + 1 is not None} -> {ISN_C + 1}\")\nprint(f\"  ack field of segment 3 computable? {ISN_S + 1 is not None} -> {ISN_S + 1}\")\nprint()\nprint(\"SYN eats one sequence number, so data starts at ISN+1:\")\nfor name, isn in ((\"client\", ISN_C), (\"server\", ISN_S)):\n    print(f\"  {name}: SYN seq={isn}, first data byte seq={isn + 1}, window advance after SYN = 1 byte\")\n",
+      "codeLang": "python",
+      "tips": [
+        "判断某条报文能不能提前：看它的 seq/ack 字段所需的两个 ISN 是不是都已经到手，缺一个就填不出来。",
+        "SYN 与 FIN 各占 1 个序号，所以确认号是 ISN+1；把这一点记住，seq/ack 的加减就不会错位。",
+        "「三次」的最小性来自两个方向的 ISN 各需要一次传递；任何一条省掉，都有一方的 ISN 没被确认。"
+      ],
+      "pitfalls": [
+        "把 ack 写成「下一个期望序号」以外的含义：ack=1001 表示 1001 之前的字节都收到了，写成 1000 就是把 SYN 那 1 个序号漏掉。",
+        "以为 SYN-ACK 可以不带 ack：它必须同时确认对方 ISN，只带自己的 seq 就退化成一个没有意义的 SYN。",
+        "把三次握手记成「客户端发两次、服务端发一次」：第 2 条是服务端发的，第 3 条才是客户端发的，背错方向后面全错。"
+      ]
+    },
+    {
+      "title": "第三次报文省掉的代价：服务端永远停在 SYN_RCVD",
+      "body": "第 2 条报文之后两边状态并不对称：客户端已经 ESTABLISHED，服务端还停在 SYN_RCVD，accept 队列里没有这一项；第 3 条 ACK 到了才建队列项。所以省掉第 3 条不是「少一次确认」这么轻——客户端会立刻开始发数据，服务端连 `accept()` 都不会返回。\n\n实测两种后果：单客户端漏第 3 条，半开条目 1 个，`accept()` 永远拿不到它；把 1000 个只发 SYN、不发 ACK 的客户端摆在一个 `backlog=128` 的模型上，半开 1000 个、溢出 872 个，而每个半开条目都真实占用内核内存，同时 1000 个客户端都以为自己连上了。\n\n这就是第三次报文的唯一职责：让被动方确认「对方收到了我的 ISN」。没有它，服务端无法区分「对方只是慢」和「对方在诈」——SYN flood 正是靠这个不对称吃饭；对策（SYN cookie）也是把「先分配状态」改成「先算一个可验证的 cookie，等第 3 条到了再分配」。",
+      "code": "BACKLOG = 128\n\nserver_states = {}\n\n\ndef syn(conn):\n    server_states.setdefault(conn, \"SYN_RCVD\")\n\n\ndef ack(conn):\n    if server_states.get(conn) != \"SYN_RCVD\":\n        return \"ignored: not in SYN_RCVD\"\n    server_states[conn] = \"ESTABLISHED\"\n    return \"accept queue entry created\"\n\n\nprint(\"A) three-way handshake, one client\")\nserver_states.clear()\nsyn(\"c1\")\nprint(f\"  after segment 1: server[c1]={server_states['c1']:<11} client[c1]=SYN_SENT\")\nprint(f\"  after segment 2: server[c1]={server_states['c1']:<11} client[c1]=ESTABLISHED\")\nprint(f\"  after segment 3: server[c1]={server_states['c1']:<11} -> {ack('c1')}\")\n\nprint()\nprint(\"B) two-way handshake, segment 3 dropped\")\nserver_states.clear()\nsyn(\"c2\")\nprint(f\"  server[c2]={server_states['c2']} forever; client[c2]=ESTABLISHED and already sending\")\nprint(f\"  accept() returns nothing for c2: half-open entries={sum(1 for v in server_states.values() if v == 'SYN_RCVD')}\")\n\nprint()\nprint(\"C) SYN flood: 1000 SYNs, no third segment\")\nserver_states.clear()\nfor i in range(1000):\n    syn(f\"a{i}\")\nhalf = sum(1 for v in server_states.values() if v == \"SYN_RCVD\")\nover = max(0, half - BACKLOG)\nprint(f\"  backlog={BACKLOG} half-open={half} overflow={over} accepted_without_handshake=0\")\nprint(f\"  memory held per half-open entry is a real allocation; client thinks it is connected 1000/1000\")\n",
+      "codeLang": "python",
+      "tips": [
+        "三次握手结束时，客户端比服务端早半步进入 ESTABLISHED；这半步里客户端发的数据会先被服务端缓冲，直到 ACK 到达。",
+        "半开连接是「服务端已分配状态、客户端已认为连上」的那类条目，排查时看 SYN_RCVD 计数。",
+        "SYN cookie 的思路是把第 3 条之前的资源消耗降为零，而不是把 backlog 调大。"
+      ],
+      "pitfalls": [
+        "把 backlog 当成「最多能连多少客户端」：它限制的是未完成握手的半开队列，实测 1000 个 SYN 在 backlog=128 下溢出 872 个。",
+        "以为少了第 3 条只会「慢一点」：客户端已经在发数据，服务端一个字节都不会交给 accept 出来的连接，因为根本没有这条连接。",
+        "在 SYN_RCVD 阶段就调用 `accept()` 拿到连接：这个状态下的条目还没进 accept 队列，拿不到。"
+      ]
+    },
+    {
+      "title": "挥手为什么是四条：半关闭实测 32 B 上行关掉、64 B 下行还在",
+      "body": "挥手四条不是把三次握手反过来，而是因为 TCP 是全双工：两个方向的字节流各自独立关闭，一条 FIN 只表示「我这一半不再发数据」。\n\nloopback 实测：客户端发 32 B 后 `shutdown(SHUT_WR)`；服务端读到 32 B 后 `recv` 返回 `b\"\"`（对端的 FIN 到了），此时服务端处于 CLOSE_WAIT，**仍然可以发**；它 `sendall` 了 64 B，客户端在自己已经发过 FIN 之后，照样收到 64 B。上行关了、下行还开着，这就是半关闭。\n\n所以被动方的 ACK（确认对方 FIN）与 FIN（我这边也关了）必须拆成两条，能合并的条件只有一个：应用已经决定关闭且发送缓冲为空——这时才退化成 3 条（ACK 与 FIN 捎带）。题里问「四次挥手」，问的是四个报文的位置，位置由「哪个方向还没关完」决定，不由报文数量决定。",
+      "code": "import socket\nimport threading\n\nsrv = socket.socket()\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen(1)\nport = srv.getsockname()[1]\nseen = {}\n\n\ndef serve():\n    c, _ = srv.accept()\n    c.settimeout(3)\n    buf = b\"\"\n    while True:\n        b = c.recv(4096)\n        if not b:                       # 收到 FIN：对方这一半不再发数据\n            break\n        buf += b\n    seen[\"request\"] = len(buf)\n    seen[\"state_after_eof\"] = \"CLOSE_WAIT\"\n    c.sendall(b\"R\" * 64)                # 自己这一半还开着，照样能发\n    seen[\"reply\"] = 64\n    c.close()\n\n\nt = threading.Thread(target=serve)\nt.start()\ncli = socket.create_connection((\"127.0.0.1\", port), timeout=3)\ncli.sendall(b\"Q\" * 32)\ncli.shutdown(socket.SHUT_WR)             # 只关自己这一半：发 FIN\nresp = b\"\"\nwhile True:\n    b = cli.recv(4096)\n    if not b:\n        break\n    resp += b\ncli.close()\nt.join()\nsrv.close()\n\nprint(f\"loopback port {port}: client sent 32 B then shutdown(SHUT_WR)\")\nprint(f\"  server read {seen['request']} B, then recv returned b'' -> FIN arrived\")\nprint(f\"  server state at that moment: {seen['state_after_eof']}, still allowed to send\")\nprint(f\"  client got {len(resp)} B after its own FIN was sent\")\nprint(f\"  half-close worked: upload 32 B closed, download {len(resp)} B still open\")\n",
+      "codeLang": "python",
+      "tips": [
+        "一条 FIN 只关一个方向；收到 FIN 之后仍能发数据，这时连接处于半关闭（CLOSE_WAIT 那一侧）。",
+        "主动关闭方最后进入 TIME_WAIT 并等 2MSL，是为了让最后那个 ACK 丢了还能被对方的 FIN 重传唤醒。",
+        "ACK 与 FIN 能合并的条件是「发送缓冲为空且应用已决定关闭」，两个条件缺一个就还得四条。"
+      ],
+      "pitfalls": [
+        "以为 `close()` 一定发 FIN：接收缓冲里还有未读数据时会改发 RST，对端看到的是 ConnectionResetError 而不是 EOF。",
+        "把 `shutdown(SHUT_WR)` 当 `close()`：前者只关发送方向、连接还能收，后者释放描述符并把两个方向都推进关闭流程。",
+        "在收到 FIN 的那一侧立刻 `close()`：如果还有数据没发完，会直接变成 RST，对方拿不到完整的最后一段数据。"
+      ]
+    },
+    {
+      "title": "七条报文六条边：入度表逐步产出，删一条边就有 21 种合法顺序",
+      "body": "七条报文（SYN、SYN-ACK、ACK、FIN、ACK-1、FIN-2、ACK-2）之间有六条依赖边，构成一条链。用入度表逐步产出：step1 只有 SYN 入度为 0，其余六个都是 1；每选走一格，只把它后面那格的入度减 1，所以全程只有一个候选，合法顺序数 = 1，位置映射是 SYN=1、SYN-ACK=2、ACK=3、FIN=4、ACK-1=5、FIN-2=6、ACK-2=7。\n\n删掉一条边，答案空间就不是「相邻两格互换」那么小：删 ACK-1→FIN-2 得 21 种合法顺序，删 FIN→ACK-1 得 35 种，删 SYN-ACK→ACK 得 21 种。也就是说，「ACK-1 与 FIN-2 可以合并（延迟确认捎带）」这条真实情况在排序题里必须被显式排除，否则 21 个答案都对；而抓包里确实两种都能看到，这正是排序题和真实协议对不上的地方。\n\n每一步的产出也要写出来：step2 的产出是「客户端拿到 ISN_s」，step5 的产出是「被动方确认对方 FIN，进入 CLOSE_WAIT」，step7 的产出是「主动方进入 TIME_WAIT」。产出写得出来，这一格才算排对。",
+      "code": "MSGS = [\"SYN\", \"SYN-ACK\", \"ACK\", \"FIN\", \"ACK-1\", \"FIN-2\", \"ACK-2\"]\nEDGES = [(MSGS[i], MSGS[i + 1]) for i in range(len(MSGS) - 1)]\n\n\ndef kahn(nodes, edges):\n    indeg = {n: 0 for n in nodes}\n    adj = {n: [] for n in nodes}\n    for u, v in edges:\n        adj[u].append(v)\n        indeg[v] += 1\n    ready = [n for n in nodes if indeg[n] == 0]\n    order, step = [], 0\n    while ready:\n        pick = ready.pop(0)\n        step += 1\n        order.append(pick)\n        print(f\"  step{step} pick {pick:<8} remaining indegree: \"\n              + \" \".join(f\"{n}={indeg[n]}\" for n in nodes))\n        for v in adj[pick]:\n            indeg[v] -= 1\n            if indeg[v] == 0:\n                ready.append(v)\n    return order\n\n\ndef extensions(nodes, edges):\n    n = len(nodes)\n    idx = {x: i for i, x in enumerate(nodes)}\n    need = [0] * n\n    for u, v in edges:\n        need[idx[v]] |= 1 << idx[u]\n    dp = [0] * (1 << n)\n    dp[0] = 1\n    for mask in range(1 << n):\n        if not dp[mask]:\n            continue\n        for i in range(n):\n            if (mask >> i) & 1 or (need[i] & ~mask):\n                continue\n            dp[mask | (1 << i)] += dp[mask]\n    return dp[(1 << n) - 1]\n\n\nprint(f\"{len(MSGS)} segments, {len(EDGES)} dependency edges, one chain:\")\norder = kahn(MSGS, EDGES)\nprint(\"  order ->\", \" -> \".join(order))\nprint(\"  segment positions:\", {n: i + 1 for i, n in enumerate(order)})\nprint(f\"  valid total orders: {extensions(MSGS, EDGES)}\")\nfor drop in ((\"ACK-1\", \"FIN-2\"), (\"FIN\", \"ACK-1\"), (\"SYN-ACK\", \"ACK\")):\n    e2 = [e for e in EDGES if e != drop]\n    print(f\"  drop {drop[0]}->{drop[1]:<8} valid orders = {extensions(MSGS, e2)}\")\n",
+      "codeLang": "python",
+      "tips": [
+        "排序题先列依赖边，再按入度产出：每步只有一个候选，这道题的答案才是唯一的。",
+        "把「位置」和「产出」一起记：第 5 位是 ACK-1，产出是被动方的 CLOSE_WAIT，两者绑在一起就不容易错位。",
+        "用线性扩展计数自查：算出 21 或 35，说明你漏了一条边，而不是题目有问题。"
+      ],
+      "pitfalls": [
+        "把挥手也算成「客户端发两条、服务端发两条」：FIN 与 ACK-1 都来自被动方一侧的先后顺序，方向记反就排不出来。",
+        "以为删一条边只是两格互换：实测删 ACK-1→FIN-2 后有 21 种合法顺序，被删掉的那格能插到多个位置。",
+        "把 TIME_WAIT 排在 ACK-2 之前：最后那个 ACK 发出后才进入 TIME_WAIT，顺序反了整条链就断了。"
+      ]
+    },
+    {
+      "title": "顺序真的错了会怎样：接收缓冲有未读数据时，FIN 变成 RST 10054",
+      "body": "顺序错在纸上只是扣分，错在系统里是另一个现象。每个条件 5 次试验实测：客户端把服务端排好的 64 B **读完再** `close()`，对端 5/5 收到 EOF（`recv` 返回 `b\"\"`，那是 FIN）；客户端**不读**就 `close()`，对端 5/5 抛 `ConnectionResetError 10054`，RST 抢先，四条挥手报文一条都没走完；先读完再打开 `SO_LINGER(1,0)` 关闭，同样 5/5 是 RST。\n\n这就是「挥手第 3、4 步缺失」在真实系统里的样子：对端看到的不是「连接关了」，而是「连接被打断了」。凡是把 FIN 与 ACK 的顺序配错、或者以为 `close()` 一定发 FIN 的写法，都会在这里翻车——`close()` 发什么取决于接收缓冲里还有没有未读数据、`shutdown` 有没有先做、linger 怎么设置。\n\n反过来，排障时看到 10054 就从这三处查；看到 `b\"\"` 才是正常关闭。题里问的「第四次 ACK」不是礼仪：它是让双方都能安全回收这个四元组的最后一步，主动方还要在 TIME_WAIT 里等 2MSL 才允许同四元组复用。",
+      "code": "import socket\nimport struct\n\nTRIALS = 5\n\n\ndef trial(drain, linger0):\n    srv = socket.socket()\n    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n    srv.bind((\"127.0.0.1\", 0))\n    srv.listen(1)\n    port = srv.getsockname()[1]\n    cli = socket.create_connection((\"127.0.0.1\", port), timeout=3)\n    peer, _ = srv.accept()\n    peer.settimeout(3)\n    peer.sendall(b\"Z\" * 64)          # 64 B：客户端读不读，决定 close() 发 FIN 还是 RST\n    if drain:\n        cli.settimeout(3)\n        got = 0\n        while got < 64:\n            got += len(cli.recv(4096))\n    if linger0:\n        cli.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(\"ii\", 1, 0))\n    cli.close()\n    out = \"?\"\n    try:\n        while True:\n            b = peer.recv(4096)\n            if not b:\n                out = \"EOF (FIN)\"\n                break\n    except ConnectionResetError as e:\n        out = f\"ConnectionResetError {e.winerror} (RST)\"\n    peer.close()\n    srv.close()\n    return out\n\n\nprint(f\"client closes after the server queued 64 B, {TRIALS} trials each\")\nfor drain, linger0, label in ((True, False, \"drain then close\"),\n                              (False, False, \"close with 64 B unread\"),\n                              (True, True, \"drain then SO_LINGER(1,0)\")):\n    res = {}\n    for _ in range(TRIALS):\n        r = trial(drain, linger0)\n        res[r] = res.get(r, 0) + 1\n    print(f\"  {label:<26} {res}\")\n",
+      "codeLang": "python",
+      "tips": [
+        "`close()` 的报文取决于状态：有未读数据或 linger=0 就是 RST，正常情况才是 FIN。",
+        "出现 10054 先查「对端关之前有没有没读完的数据」，再查 linger 配置，最后才怀疑网络。",
+        "要保证优雅关闭，就先读完、再 `shutdown(SHUT_WR)`、等对端 EOF，最后才 `close()`。"
+      ],
+      "pitfalls": [
+        "把「客户端已经 FIN 了」当成「连接结束」：半关闭阶段双向独立，服务端还能发 64 B，客户端也还能收。",
+        "用 `SO_LINGER(1,0)` 换「快」：实测 5/5 变成 RST，对端丢掉缓冲里的数据，看起来就是「偶发的连接重置」。",
+        "在收到 FIN 后不读缓冲直接关：对端拿不到 ACK-2，重传 FIN 也换不回 EOF，日志里只剩 RST。"
+      ]
+    }
+  ]
+}

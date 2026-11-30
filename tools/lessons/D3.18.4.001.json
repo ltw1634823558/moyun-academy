@@ -1,0 +1,80 @@
+{
+  "kp_id": "D3.18.4.001",
+  "sections": [
+    {
+      "title": "先量命中率和回源倍数，把慢查询、CPU、内存逐条排除",
+      "body": "线上「DB 被打满」至少四类原因：慢查询、连接池太小、缓存整体失效、流量真涨了。排查顺序的价值在于**每一步砍掉一整类**。\n\n1. **缓存命中率**：`keyspace_hits / (hits + misses)` 掉到接近 0，说明这一秒缓存没挡住。\n2. **回源放大倍数** = 回源 QPS / DB 容量。实测 120000 对 500 是 **240 倍**。\n3. **慢查询**：`SHOW PROCESSLIST` 的 State 加扫描行数。主键等值查询每次扫 1 行，12 万条 miss 共 12 万行；退化成全表扫描是 144,000,000,000 行。单条 < 1000 行即排除慢查询。\n4. **线程状态**：`jstack` 里 RUNNABLE 与 WAITING 的比例。实测 800 线程全忙，200 条压在 DB 上、600 条等连接池——没有线程在算，CPU 高是结果。\n5. **过期时刻分布**：TTL 直方图显示 12 万个 key 全落在同一个秒桶。\n\n真实故障：值班同学看到 DB CPU 100%，跳过前两步直接认定慢 SQL，加索引、把连接池从 20 扩到 200，两小时后再次打满。加索引救不了每 miss 只扫 1 行的等值查询；扩池更糟——连接池 20 时 QPS 1724、排空 69.6 秒，200 时 QPS 676、排空 177.6 秒。",
+      "code": "\"\"\"雪崩排查顺序: 每个指标先判掉一类别的故障, 最后才轮到改代码。\"\"\"\n\nN = 120000          # 同一秒过期的 key 数 = 同一秒回源的请求数\nCAP = 500           # DB 每秒能处理的查询数\nPOOL = 200          # 连接池上限\nTHREADS = 800       # 应用线程池上限\nROWS_PER_KEY = 1        # 主键等值查询, 每次扫 1 行\nROWS_FULL_SCAN = 1200000  # 若退化成全表扫描\n\narrive = N\nserved = CAP\nbacklog = arrive - served\nbusy = min(THREADS, arrive)\non_db = min(busy, POOL)\nwait_conn = busy - on_db\namp = arrive / CAP\nrows = arrive * ROWS_PER_KEY\nrows_bad = arrive * ROWS_FULL_SCAN\n\nprint(\"== 步骤 1 缓存命中率 ==\")\nprint(\"  命中 0 / 请求 %d -> 命中率 0.0%%, 缓存层这一秒完全没挡住\" % arrive)\nprint(\"== 步骤 2 回源放大倍数 ==\")\nprint(\"  回源 %d / DB 容量 %d = %.1f 倍\" % (arrive, CAP, amp))\nprint(\"== 步骤 3 慢查询 ==\")\nprint(\"  每个 miss 扫 %d 行, 总量 %d 行; 全表扫描的话是 %d 行\" % (ROWS_PER_KEY, rows, rows_bad))\nprint(\"  判据: 单条扫描行数 < 1000 -> 排除慢查询\")\nprint(\"== 步骤 4 线程状态 ==\")\nprint(\"  线程 %d/%d 全忙: %d 条在 DB 上, %d 条在等连接池\" % (busy, THREADS, on_db, wait_conn))\nprint(\"  判据: 没有线程在算 -> 瓶颈在 DB, 不在 CPU\")\nprint(\"== 步骤 5 过期时刻分布 ==\")\nprint(\"  %d 个 key 全部落在同一个秒桶, 桶宽 1 秒\" % arrive)\nprint(\"== 步骤 6 连接池 ==\")\nprint(\"  连接池 %d 已满, 但 DB 每秒只处理 %d 条 -> 扩容只是让 %d 条一起排队\" % (POOL, CAP, arrive))\nprint()\nprint(\"结论: 先改过期时刻, 而不是先改连接池/线程池/加机器\")",
+      "codeLang": "python",
+      "tips": [
+        "先算「回源 QPS / DB 容量」这一个比值，它一句话就能否掉「流量增长」这类解释：实测 240 倍。",
+        "线程栈的作用是分「在算」还是「在等」：800 个线程里 600 个在等连接池，说明瓶颈在 DB 侧而不在应用侧。",
+        "每一步都留数字，事后复盘才说得清；「感觉是慢 SQL」这种结论无法证伪，也无法证明。"
+      ],
+      "pitfalls": [
+        "看到 DB CPU 100% 就认定慢 SQL：主键等值查询每次只扫 1 行（实测 12 万次 miss 共 12 万行），加索引对这类查询完全无效。",
+        "把连接池当成「容量旋钮」往上拧：实测 20 连接 1724 QPS，200 连接反而 676 QPS，排空同一批请求从 69.6 秒涨到 177.6 秒。"
+      ]
+    },
+    {
+      "title": "最小复现：12 万个 key 同一秒过期，峰值就是容量的 240 倍",
+      "body": "复现雪崩不用真开 Redis 和 MySQL：把每个 key 的过期时刻建模成秒桶，再按 DB 每秒的处理能力排队，峰值 QPS、积压、超时数都能算出来。\n\n实测三组（12 万个 key，容量 500 QPS，超时线 3 秒）：\n\n- **A 同一秒写入 + 固定 TTL**：峰值 120000 QPS，是容量的 **240 倍**，239 秒内有积压，118500 个请求排队超过 3 秒。\n- **B 写入摊到 120 秒 + 固定 TTL**：峰值降到 1000，超时仍有 117500 个。过期时刻 = 写入秒 + TTL，写入摊开只是把一次大雪崩切成 120 个 1000 QPS 的小雪崩。\n- **C 同一秒写入 + TTL 抖动 ±600 秒**：峰值 135，超时 **0**。\n\n决定峰值的是**过期时刻的分布**，既不是写入时刻，也不是缓存总容量。B 组最能说明问题：写入端已经错峰，读端照样全线超时。\n\n模型只算「同一秒回源多少条」和「排多久队」，不算网络与 DB 内部锁等待；它用来判断要不要改过期分布，不是精确预测线上 QPS。",
+      "code": "\"\"\"12 万个 key 在同一秒写入, 数 DB 峰值 QPS 与被拖到超时的请求数。\"\"\"\nimport random\n\nN = 120000\nTTL = 3600\nCAP = 500          # DB 每秒能处理的查询数\nWAIT_MAX = 3       # 排队超过 3 秒, 客户端已经超时\nHORIZON = 7200\n\n\ndef build(write_at, ttl_of):\n    \"\"\"把每个 key 的过期时刻放进秒桶: 桶 = 写入秒 + TTL。\"\"\"\n    buckets = {}\n    for i in range(N):\n        t = write_at(i) + ttl_of(i)\n        buckets[t] = buckets.get(t, 0) + 1\n    return buckets\n\n\ndef drain(buckets):\n    \"\"\"每秒处理 CAP 条; 到达时已有积压 P, 新来的人要等 P/CAP 秒, 等过 WAIT_MAX 就超时。\"\"\"\n    pending = peak = timeout = busy = 0\n    for t in range(HORIZON):\n        a = buckets.get(t, 0)\n        if a > peak:\n            peak = a\n        room = CAP * WAIT_MAX - pending      # 这一秒最多还能接下多少人不超时\n        if room < 0:\n            room = 0\n        timeout += max(0, a - room)\n        pending = max(0, pending + a - CAP)\n        if pending > 0:\n            busy += 1\n    return peak, pending, timeout, busy\n\n\nrandom.seed(7)\ncases = [\n    (\"A 同一秒写入 + 固定 TTL\", lambda i: 0, lambda i: TTL),\n    (\"B 写入摊到 120 秒 + 固定 TTL\", lambda i: i % 120, lambda i: TTL),\n    (\"C 同一秒写入 + TTL 抖动 600 秒\", lambda i: 0,\n     lambda i: TTL + random.randint(-600, 600)),\n]\nprint(\"N=%d  CAP=%d/秒  超时线=%d 秒\" % (N, CAP, WAIT_MAX))\nprint(\"%-32s %8s %8s %8s %6s\" % (\"场景\", \"峰值QPS\", \"超时请求\", \"有积压秒\", \"相对CAP\"))\nfor name, w, t in cases:\n    peak, _, timeout, busy = drain(build(w, t))\n    print(\"%-32s %8d %8d %8d %6.1f倍\" % (name, peak, timeout, busy, peak / CAP))",
+      "codeLang": "python",
+      "tips": [
+        "把「过期时刻」而不是「写入时刻」当成随机量：B 组写入已错峰，超时仍有 117500 个。",
+        "超时判据要写成「排队时间 > 客户端超时线」，而不是「有没有积压」：积压 0 秒和积压 239 秒是两种完全不同的处置。",
+        "复现脚本先跑一遍基线（不抖动），拿到 120000 这个峰值，后面任何优化都拿它对比。"
+      ],
+      "pitfalls": [
+        "以为「写入时分批」就等于错峰：过期时刻由写入秒 + TTL 决定，写入摊到 120 秒只把峰值压到 1000，仍是容量的 2 倍。",
+        "只看峰值 QPS 不看超时数：峰值 1000 听起来温和，实测仍有 117500 个请求被拖过 3 秒。"
+      ]
+    },
+    {
+      "title": "抖动窗口要盖住 N/CAP，抖 ±5 秒和没抖差不多",
+      "body": "「加随机抖动」缺了最关键的一个参数：抖多大。窗口太窄等于没抖。\n\n判据：把 N 个 key 摊到不积压，窗口至少要 **N/CAP = 240 秒**（12 万条 / 500 QPS）。实测扫描：\n\n| 抖动 | 窗口 | 峰值 QPS | 超时请求 |\n|---|---|---|---|\n| 0 秒 | 1 秒 | 120000 | 118500 |\n| ±5 秒 | 11 秒 | 11118 | 118500 |\n| ±60 秒 | 121 秒 | 1076 | 117489 |\n| ±120 秒 | 241 秒 | 564 | 0 |\n| ±600 秒 | 1201 秒 | 135 | 0 |\n\n±5 秒把峰值压到 11118（降 90.7%），超时数一个没少。±60 秒峰值只有容量的 2.15 倍，超时还有 117489 个。峰值降不等于工作量变小：总排队时间超过 3 秒超时线，请求照样全废。窗口盖过 240 秒临界值，超时才归零。\n\n抖动改的是分布形状，错峰要的是窗口宽度。窗口也不是越大越好——抖 ±1800 秒会让热点数据多留半小时，脏读窗口跟着放大。",
+      "code": "\"\"\"抖动幅度扫一遍: 峰值约等于 N/(2J+1), 窗口盖不住 N/CAP 就还会积压超时。\"\"\"\nimport random\n\nN = 120000\nTTL = 3600\nCAP = 500\nWAIT_MAX = 3\nHORIZON = 7200\n\n\ndef run(jitter, seed=7):\n    random.seed(seed)\n    buckets = {}\n    for i in range(N):\n        t = TTL + random.randint(-jitter, jitter)\n        buckets[t] = buckets.get(t, 0) + 1\n    pending = peak = timeout = 0\n    for t in range(HORIZON):\n        a = buckets.get(t, 0)\n        if a > peak:\n            peak = a\n        room = CAP * WAIT_MAX - pending\n        if room < 0:\n            room = 0\n        timeout += max(0, a - room)\n        pending = max(0, pending + a - CAP)\n    return peak, pending, timeout\n\n\nprint(\"把 %d 个 key 摊到不积压, 窗口至少要 N/CAP = %d 秒\" % (N, N // CAP))\nprint(\"%6s %8s %9s %8s %9s\" % (\"抖动秒\", \"窗口秒\", \"峰值QPS\", \"收尾积压\", \"超时请求\"))\nfor j in (0, 5, 60, 120, 600, 1800):\n    peak, rest, timeout = run(j)\n    print(\"%6d %8d %9d %8d %9d\" % (j, 2 * j + 1, peak, rest, timeout))",
+      "codeLang": "python",
+      "tips": [
+        "抖动幅度的下限由 N/CAP 算出来：12 万条对 500 QPS 就是 240 秒，抖 ±120 秒（窗口 241 秒）刚好压线过关。",
+        "验收看「超时请求数」而不是「峰值 QPS」：峰值 1076 时超时仍是 117489 个。",
+        "抖动上限受一致性窗口约束：抖 ±1800 秒意味着脏读窗口也接近半小时。"
+      ],
+      "pitfalls": [
+        "把「加了随机数」当成已经修好：±5 秒抖动实测峰值降 90.7%，超时数一条没减。",
+        "抖动写死成固定值 `TTL + 300`：固定偏移只把整批 key 平移 300 秒，下一次还是同一秒一起过期。"
+      ]
+    },
+    {
+      "title": "三类失效靠两个数分开：miss 的 key 有多散、回填能不能成功",
+      "body": "雪崩、击穿、穿透在监控上是同一副面孔——miss 暴涨、DB 打满——处置却完全不同。分开它们只要两个统计量：**这一批 miss 涉及多少个不同的 key**，以及**回源后能不能查到数据**。\n\n实测同样 12 万次 miss：\n\n- **雪崩**：120000 个不同 key，top1 占比 0.00%，回填全成功，DB 零行占比 0%。\n- **击穿**：1 个不同 key，top1 占比 100.00%，回填全成功，DB 零行占比 0%。\n- **穿透**：40000 个不同 key，top1 占比 0.00%，回填成功 0 条，DB 零行占比 100.0%。\n\n处置跟着分叉：雪崩改过期分布 + 按 N/CAP 定抖动窗口；击穿对单个热 key 做互斥重建或逻辑过期，一个线程回源、其余等结果；穿透靠布隆过滤器或空值缓存——加抖动对穿透毫无作用，目标本身不存在，抖到哪一秒都是零行。\n\n穿透还有体量特征：4 万个不存在的 key 各打 3 轮就是 12 万次 miss，DB 每次都要扫一遍索引再返回空集。",
+      "code": "\"\"\"三类失效: 靠 miss 的 key 有多散 + 回填能不能成功来分。\"\"\"\n\nTOTAL = 120000\n\n\ndef snowball():\n    \"\"\"雪崩: 大量不同 key 在同一秒一起失效。\"\"\"\n    return [(\"item:%d\" % i, True) for i in range(TOTAL)]\n\n\ndef breakdown():\n    \"\"\"击穿: 同一个热点 key 被并发打穿。\"\"\"\n    return [(\"hot:42\", True)] * TOTAL\n\n\ndef penetrate():\n    \"\"\"穿透: key 在 DB 里也不存在, 回填永远失败。\"\"\"\n    return [(\"ghost:%d\" % i, False) for i in range(40000)] * 3\n\n\ndef stats(rows):\n    total = len(rows)\n    cnt = {}\n    for k, ok in rows:\n        cnt[k] = cnt.get(k, 0) + 1\n    top1 = max(cnt.values())\n    filled = sum(1 for _, ok in rows if ok)\n    return total, len(cnt), 100.0 * top1 / total, filled, 100.0 * (total - filled) / total\n\n\nprint(\"%-6s %8s %9s %10s %9s %10s\" %\n      (\"场景\", \"miss数\", \"不同key\", \"top1占比\", \"回填成功\", \"DB零行占比\"))\nfor name, rows in ((\"雪崩\", snowball()), (\"击穿\", breakdown()), (\"穿透\", penetrate())):\n    total, distinct, top1, filled, zero = stats(rows)\n    print(\"%-6s %8d %9d %9.2f%% %9d %9.1f%%\" % (name, total, distinct, top1, filled, zero))",
+      "codeLang": "python",
+      "tips": [
+        "判据是两个比值：top1 key 占比 100% → 击穿；DB 零行占比 100% → 穿透；都不满足 → 雪崩。",
+        "统计口径要落在「同一批 miss」上，而不是全量累计；把一小时的数据混在一起算，top1 占比会被稀释。",
+        "穿透的成本不比真查低：4 万个不存在的 key 打 3 轮就是 12 万次索引扫描，返回空集也要走完 B+ 树。"
+      ],
+      "pitfalls": [
+        "把雪崩的处置套到穿透上：加随机抖动对零行查询毫无作用，实测回填成功率 0%。",
+        "只数总 miss 不看 distinct key：12 万次 miss 可能来自 12 万个 key，也可能来自同一个 key 被并发 12 万次，处置方向正好相反。"
+      ]
+    },
+    {
+      "title": "命令层面：每条命令看哪一列，别拿累计值当速率",
+      "body": "线上排查最容易犯的错不是敲错命令，而是**看错列**。四条按顺序敲，每条只盯一列。\n\n**一、缓存层**：`redis-cli info stats` 看 `keyspace_hits` 与 `keyspace_misses` 的比值。`expired_keys` 是**累计值**，必须两次采样相减才知道这一分钟真正过期多少 key——直接读绝对值会差一个数量级。\n\n**二、TTL 直方图**：抽 20 万 key 取 `ttl`，`sort -n | uniq -c` 后看**第一列**（计数）。前几行集中在同一个 TTL 值上就是同一秒过期；分散在几千个值上说明已摊开。\n\n**三、DB 侧**：`mysqladmin ext -i1` 看 `Threads_running` 是否顶到池上限；`Questions` 是累计值要差分。`SHOW PROCESSLIST` 用 awk 取 State 列分组，清一色 `Sending data` 说明都在等结果集。\n\n**四、应用线程**：`jstack` 数线程状态分布。RUNNABLE 占绝大多数是 CPU 型问题；大面积 `TIMED_WAITING` 且栈里有 `socketRead` 才是等 DB。\n\n顺序不能颠倒：先确认「是不是这一秒集体失效」，再看「被打成什么样」。反过来先看 DB，看到的永远是 100% CPU。",
+      "code": "# 1. 先看缓存层的命中/过期计数, 别先翻代码\nredis-cli -h 10.0.0.21 info stats | grep -E 'keyspace_hits|keyspace_misses|expired_keys'\n# 看 keyspace_hits 与 keyspace_misses 的比值: 故障秒内 miss 陡增才是雪崩\n# expired_keys 是累计值, 两次采样相减得到这一分钟真正过期了多少 key\n\n# 2. 抽 20 万个业务 key 的剩余 TTL, 按秒做直方图\nredis-cli -h 10.0.0.21 --scan --pattern 'item:*' | head -n 200000 > /tmp/keys.txt\nxargs -a /tmp/keys.txt -n 200 redis-cli -h 10.0.0.21 ttl | sort -n | uniq -c | sort -rn | head -n 20\n# 看第一列: 若前几行集中在同一个 TTL 值, 就是同一秒过期, 不是随机失效\n\n# 3. 再看 DB 侧: 并发连接与正在执行的语句\nmysqladmin -uroot -p ext -i1 | grep -E 'Threads_connected|Threads_running|Questions'\nmysql -uroot -p -e 'SHOW PROCESSLIST' | awk '{print $7}' | sort | uniq -c | sort -rn | head\n# 看 Threads_running 与连接池上限是否相等; 看 State 列是不是清一色 Sending data\n\n# 4. 最后才看应用线程栈: 确认线程是卡在等 DB 还是在算\njstack 12345 | grep -A3 'pool-.*-thread' | grep -E 'java.lang.Thread.State' | sort | uniq -c\n# 看 RUNNABLE 与 WAITING/TIMED_WAITING 的比例: 全在 socketRead 就是等 IO",
+      "codeLang": "bash",
+      "tips": [
+        "凡是名字里带 `_keys`、`Questions`、`Threads_` 的多数是累计值，采样两次相减才等于速率。",
+        "TTL 直方图看第一列的计数：集中在一个值 → 同一秒过期；摊在几千个值上 → 过期已经分散，别再往雪崩方向查。",
+        "命令顺序按「缓存层 → DB → 应用线程」走，倒过来只会看到 100% CPU 这个结果，看不到原因。"
+      ],
+      "pitfalls": [
+        "拿 `expired_keys` 的绝对值当这一分钟的过期量：它是自启动以来的累计值，会直接把结论带偏一个数量级。",
+        "`SHOW PROCESSLIST` 只看条数不看 State 列：条数多可能全是空闲连接，State 才能区分等锁、等结果集还是卡在排序。"
+      ]
+    }
+  ]
+}

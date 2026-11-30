@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.10.7.001",
+  "sections": [
+    {
+      "title": "请求进门那一刻，谁在哪一层替你记住身份",
+      "body": "把带登录态的请求拆成时间线，才看清「无状态」要求谁搬家。\n\n**第 0 毫秒，浏览器**：`SESSID` 随每个请求自动发出，是唯一不依赖进程的副本。\n**第 0.05 毫秒，网关**：查粘性表把 `SESSID` 钉在 `node-B`；表一清、节点一摘就认不出你。\n**随后，应用进程**：本地 map 查 `userId -> cart`，重启全丢。\n**第 0.35 毫秒，共享存储**：一次往返读 `session:42`，写完再刷 TTL。\n**第 0.40 毫秒，Token**：验签即可，不查库。\n\n判据只有一条：**任意实例收到这个请求，能不能自己重建上下文**。时间线前面的层都是本地副本，重启即蒸发；只有让请求自带（cookie / token）或放进共享存储，扩容、发布、故障转移才不用迁移会话。\n\n代价：实测 Token 路径每请求 0.052 ms，共享存储 0.60 ms，2000 QPS 下光等存储就烧 1.20 个核。",
+      "code": "# one request, five places that can answer \"who is this\"; each has its own clock\nlayers = [\n    (\"browser\",  \"SESSID cookie, 2 KB header\", \"close tab / clear cookie\",     \"session\"),\n    (\"gateway\",  \"SESSID -> node-B sticky\",    \"node removed / table reset\",    \"3600 s\"),\n    (\"app-heap\", \"userId -> cart\",             \"process restart\",               \"1800 s\"),\n    (\"redis\",    \"session:42\",                 \"TTL expired\",                   \"1800 s\"),\n    (\"token\",    \"sub=42, exp=+7d\",            \"expired / key rotated\",         \"604800 s\"),\n]\nCOST_MS = {\"browser\": 0.0, \"gateway\": 0.05, \"app-heap\": 0.001, \"redis\": 0.300, \"token\": 0.002}\n\nt = 0.0\nfor i, (name, state, forget, ttl) in enumerate(layers, 1):\n    t += COST_MS[name]\n    print(\"%d %-8s %-26s forget=%-26s ttl=%-9s +%.3f ms\" % (i, name, state, forget, ttl, COST_MS[name]))\n\nprint(\"\")\nprint(\"stateless path  : cookie + gateway + token = %.3f ms per request\" % (COST_MS[\"gateway\"] + COST_MS[\"token\"]))\nprint(\"shared-store    : read + refresh TTL      = %.2f ms per request\" % (COST_MS[\"redis\"] * 2))\nprint(\"at 2000 rps the store path burns %.2f core in pure waiting\" % (2000 * COST_MS[\"redis\"] * 2 / 1000))\nprint(\"restart 1 of 3 instances -> %.1f%% of heap sessions gone\" % (100 / 3))\n",
+      "codeLang": "python",
+      "tips": [
+        "判断有状态/无状态只看一件事：实例重启后同一个请求还能不能处理完，与有没有 cookie 无关。",
+        "网关的粘性表也是状态：它一丢，用户被重新分到别的实例，本地会话照样失效。",
+        "共享存储路径每请求是两次往返（读一次、刷 TTL 一次），做预算按两次算。"
+      ],
+      "pitfalls": [
+        "只把 session 搬进 Redis，却在应用里留着本地 `ConcurrentHashMap` 缓存：发布期间新旧实例读到不同副本，表现为购物车「时有时无」。",
+        "在实例内存里缓存「已登录用户」做快速判断；扩容后新实例看到空表，登录态随机丢失，日志里没有异常。",
+        "把粘性路由当成无状态方案：3 台实例重启 1 台，上面代码算出来 33.3% 的堆内会话跟着消失。"
+      ]
+    },
+    {
+      "title": "四条倒计时，最短的那条说了算",
+      "body": "「登录态还能撑多久」不是某个配置项，是四个时钟取最小值：cookie 不写 Max-Age 就是会话级、浏览器一关就没；Tomcat 的 session 超时默认 **1800 s**；Redis 键 TTL 随会话一起写，也是 **1800 s**；access token 的 exp 常见 7 天，**604800 s**。\n\n最短的有界时钟是 1800 s —— 用户感受到的免登录时长由它决定。把 token 改成 30 天而 cookie 还是会话级，关一次浏览器照样重登。\n\n更隐蔽的账在后面：浏览器关掉时 cookie 消失，服务端那行还在等 TTL 归零。10 万日活、每天关 5 次 = 50 万次「cookie 丢了但会话还活着」，稳态常驻 **10417 行僵尸会话（4.0 MB）**；TTL 提到 8 小时，僵尸行 **×16 = 63 MB**。\n\n重登还要算哈希：本机 PBKDF2-SHA256 10 万轮实测 **约 39 ms**，而同一份会话在堆里占 **399 字节**、序列化成 JSON 只有 **95 字节**（差 4.2 倍）。50 万次重登白烧 **5.5 核·小时**，调优边界就在这两组数之间：TTL 往上加省重登、加僵尸行，往下减省内存、加 CPU。",
+      "code": "import hashlib, json, time, tracemalloc\n\n# 1) what one live session record really costs, vs its serialized form\ntracemalloc.start()\nrows = {}\nfor uid in range(2000):\n    rows[uid] = {\"uid\": uid, \"cart\": [1001, 1002, 1003], \"roles\": [\"user\"], \"csrf\": \"a\" * 32}\nlive = tracemalloc.get_traced_memory()[0] / 2000\ntracemalloc.stop()\nsample = {\"uid\": 2000, \"cart\": [1001, 1002, 1003], \"roles\": [\"user\"], \"csrf\": \"a\" * 32}\nwire = len(json.dumps(sample, separators=(\",\", \":\")))\nprint(\"one session record: %.0f bytes live, %d bytes as JSON (%.1fx)\" % (live, wire, live / wire))\n\n# 2) the clocks a \"still logged in\" user really depends on\nclocks = [\n    (\"cookie Max-Age\", None, \"no Max-Age -> gone when the browser closes\"),\n    (\"server session\", 1800, \"tomcat session-timeout default\"),\n    (\"redis key ttl\", 1800, \"SETEX written by the session store\"),\n    (\"access token\", 604800, \"exp claim, 7 days\"),\n]\nfor name, ttl, note in clocks:\n    print(\"%-15s %-10s %s\" % (name, \"unbounded\" if ttl is None else \"%d s\" % ttl, note))\nprint(\"user-visible lifetime = shortest bounded clock = %d s\" % min(t for _, t, _ in clocks if t))\n\n# 3) closing the browser drops the cookie, the server row lives on\nDAU, CLOSES, TTL = 100000, 5, 1800\nevents = DAU * CLOSES\nsteady = events * TTL / 86400\nprint(\"cookie lost %d times/day -> %.0f zombie rows -> %.1f MB\" % (events, steady, steady * live / 2**20))\nprint(\"ttl 1800 -> 28800 s: zombie rows x%.0f -> %.0f MB\" % (28800 / 1800, steady * (28800 / 1800) * live / 2**20))\n\n# 4) re-login is expensive; measure both ends\nt0 = time.perf_counter()\nfor _ in range(20):\n    hashlib.pbkdf2_hmac(\"sha256\", b\"pass1234\", b\"0123456789abcdef\", 100000)\nlogin_ms = (time.perf_counter() - t0) * 1000 / 20\nt0 = time.perf_counter()\nfor _ in range(20000):\n    hashlib.sha256(b\"header.payload\").hexdigest()\nverify_us = (time.perf_counter() - t0) * 1e6 / 20000\nprint(\"login %.1f ms vs signature check %.2f us per request\" % (login_ms, verify_us))\nprint(\"%d logins/day = %.0f s of hashing = %.1f core-hours\" % (events, events * login_ms / 1000, events * login_ms / 1000 / 3600))\n",
+      "codeLang": "python",
+      "tips": [
+        "改会话时长要同时改 cookie Max-Age、服务端 TTL、Redis TTL，否则最短的那条偷偷生效。",
+        "登录验密用 PBKDF2/bcrypt（几十毫秒）是刻意的慢；每请求验签必须走微秒级快路径。",
+        "僵尸会话是「cookie 先死、服务端后死」的产物，量它用「丢 cookie 次数 × TTL」。"
+      ],
+      "pitfalls": [
+        "只调 `server.servlet.session.timeout`，忘了 Redis TTL 与 cookie Max-Age：用户 30 分钟被踢，Redis 里行还留 8 小时。",
+        "把整个 User 实体（权限树 + 头像 bytes）放进 session：单条从 400 字节涨到几十 KB，10 万在线就是 GB 级。",
+        "把记住我（remember-me）token 和会话 TTL 混成一个配置，结果勾了记住我下次仍要登录。"
+      ]
+    },
+    {
+      "title": "签名 Token 把状态换成带宽，把撤销换成等待",
+      "body": "Token 常被说成「服务端不存状态」，但状态没消失，它被搬进了请求头。构造真的 HS256 token 实测：4 个声明 **165 字节**；再加 200 个角色声明变成 **3089 字节**，平均每角色 **14.6 字节**。浏览器单个 cookie 上限 4096 字节，按这个膨胀率约装得下 **265 个角色**。\n\n带宽账：100 万次请求，小 token 带 **157.4 MB** 请求头，胖 token 带 **2945.9 MB**。会话越「富」，无状态越贵。\n\n撤销才是真痛点。要立刻封掉一个 token 就得每请求查名单：进程内集合 **0.152 μs**，走一次网络 **300 μs**，差 **1975 倍**；2000 QPS 下后者要 **0.60 个核**，等于把省下的存储换成常驻查询。不查名单，撤销窗口就等于 ttl —— 7 天。\n\n所以生产上折中是两段式：分钟级的短 access token（撤销靠等过期）加存 Redis 的 refresh token（可立刻吊销）。「纯无状态」只在你能接受「封号延迟 = token 剩余寿命」时成立。",
+      "code": "import base64, hashlib, hmac, json, time\n\ndef b64(raw):\n    return base64.urlsafe_b64encode(raw).rstrip(b\"=\").decode()\n\ndef sign(payload, secret=b\"k\" * 32):\n    head = b64(json.dumps({\"alg\": \"HS256\", \"typ\": \"JWT\"}, separators=(\",\", \":\")).encode())\n    body = b64(json.dumps(payload, separators=(\",\", \":\")).encode())\n    return head + \".\" + body + \".\" + b64(hmac.new(secret, (head + \".\" + body).encode(), hashlib.sha256).digest())\n\nbase = {\"sub\": \"42\", \"iat\": 1764500000, \"exp\": 1764500000 + 604800, \"roles\": [\"user\"]}\nfat = dict(base, roles=[\"role_%03d\" % i for i in range(200)])\nsmall, big = sign(base), sign(fat)\nprint(\"token bytes: 4 claims = %d, same claims + 200 roles = %d\" % (len(small), len(big)))\nprint(\"each role claim costs %.1f bytes; a 4096-byte cookie holds about %d roles\" % ((len(big) - len(small)) / 200, 200 * 4096 // len(big)))\nprint(\"1e6 requests carry %.1f MB of header (small) / %.1f MB (fat)\" % (1e6 * len(small) / 2**20, 1e6 * len(big) / 2**20))\n\ndeny = {\"jti-777\"}\nt0 = time.perf_counter()\nhits = 0\nfor i in range(200000):\n    if \"jti-%d\" % (i % 1000) in deny:\n        hits += 1\nlocal_us = (time.perf_counter() - t0) * 1e6 / 200000\nprint(\"in-process deny check %.3f us vs 300 us over the network -> %.0f times\" % (local_us, 300 / local_us))\nprint(\"network deny check at 2000 rps = %.2f core; no denylist = exposure %d s = %.0f days\" % (2000 * 300 / 1e6, 604800, 604800 / 86400))\n",
+      "codeLang": "python",
+      "tips": [
+        "token 的字节账要按「每请求都带」算，不是按存储算；角色、权限这类大字段别塞进 token。",
+        "需要秒级撤销就必须留一份有状态的名单或 refresh token，别声称纯无状态。",
+        "cookie 上限 4096 字节是浏览器限制，超了整条 cookie 会被静默丢弃，表现为随机掉登录。"
+      ],
+      "pitfalls": [
+        "把权限列表全塞进 token：单条 3 KB，1e6 次请求多带 2.8 GB 请求头，还卡在 4096 字节上限附近。",
+        "以为无状态就等于不可撤销：泄露后只能等 7 天过期，或临时换签名密钥把所有用户一起踢下线。",
+        "用 token 又在前端把用户信息存 localStorage 供二次鉴权，等于又造了一份撤销不掉的状态。"
+      ]
+    },
+    {
+      "title": "扩容时掉多少用户，可以提前算出来",
+      "body": "有状态方案的成本不在「存了会话」，在「扩容时搬多少」。用 5 万个 key 真跑三种路由：\n\n- 3 台缩到 2 台：取模路由 **67.0%** 的 key 换了实例，一致哈希 **32.3%** —— 正好是被摘掉那台的份额，这部分无论如何都要搬。\n- 100 台加到 101 台：取模 **99.0%** 全动，因为 `hash % 100` 与 `hash % 101` 几乎处处不同；一致哈希只有 **1.0%**，约 1/N。\n\n一致哈希解决的是「加一台不要全搬」，它并不让本地会话免于迁移：3→2 时仍有三分之一用户被登出。真正零迁移只有两条路 —— 会话放共享存储（重映射 0%，每请求 0.6 ms、2000 QPS 下 1.2 个核），或放签名 Token（零存储零迁移，代价是带宽与撤销延迟）。\n\n量化判据：若「每请求 0.6 ms + 1.2 核」比「一次发布掉 1/N 用户」便宜，就上共享存储；连这 1.2 核都要省，才轮到 Token。",
+      "code": "import bisect, hashlib, random\n\ndef h32(s):\n    return int(hashlib.md5(s.encode()).hexdigest()[:8], 16)\n\nrng = random.Random(7)\nkeys = [\"u%d\" % rng.randint(0, 10 ** 9) for _ in range(50000)]\n\ndef mod_route(nodes):\n    return lambda k: nodes[h32(k) % len(nodes)]\n\ndef ring_route(nodes, vnodes=200):\n    pts = sorted((h32(\"%s#%d\" % (n, i)), n) for n in nodes for i in range(vnodes))\n    names = [p[1] for p in pts]\n    return lambda k: names[bisect.bisect(pts, (h32(k), \"\")) % len(pts)]\n\ndef moved(a, b):\n    return sum(1 for k in keys if a(k) != b(k)) / len(keys) * 100\n\nthree, two = [\"A\", \"B\", \"C\"], [\"A\", \"B\"]\nprint(\"shrink 3 -> 2  : mod=%5.1f%%  ring=%5.1f%%\" % (moved(mod_route(three), mod_route(two)), moved(ring_route(three), ring_route(two))))\n\nn100 = [\"n%d\" % i for i in range(100)]\nn101 = n100 + [\"n100\"]\nprint(\"grow 100 -> 101: mod=%5.1f%%  ring=%5.1f%%\" % (moved(mod_route(n100), mod_route(n101)), moved(ring_route(n100), ring_route(n101))))\n\n# shared store: nobody moves, but every request pays the hop\nHOP_MS, RPS = 0.30, 2000\nprint(\"shared store: remapped keys 0.0%%, extra %.1f ms per request, %.2f core at %d rps\" % (HOP_MS * 2, RPS * HOP_MS * 2 / 1000, RPS))\n",
+      "codeLang": "python",
+      "tips": [
+        "取模路由的迁移量是 1-1/N（3→2 为 67%），一致哈希是 1/N（100→101 为 1%），分母不同别混着说。",
+        "一致哈希只减少搬迁，不消除有状态；要零迁移必须让状态离开进程。",
+        "虚拟节点太少会让环上负载倾斜，200~1000 是常见区间。"
+      ],
+      "pitfalls": [
+        "用 `hash % N` 做会话路由，然后在线加一台：99% 的会话瞬间失效，用户被集体登出。",
+        "以为上了 Redis 就无状态，却在应用里留了本地 LRU 会话副本，发布期间新旧实例行为不一致。",
+        "共享存储没做连接池和超时，Redis 一抖动直接拖死应用线程池（见下一节）。"
+      ]
+    },
+    {
+      "title": "真实故障：一次没有超时的会话读，吃掉整个实例",
+      "body": "落到生产：1800 QPS、200 个工作线程、每请求读一次 Redis 会话。某天主从切换，主库停 **8 s**，而客户端没设读超时。\n\n- 200 个线程全阻塞在 socket 读上，新请求只能排队：8 s 内积压 **14400 个请求**；\n- 每个请求上下文约 60 KB，队列吃掉 **844 MB** 堆 —— 队列无界就是 OOM 的路径；\n- 客户端 5 s 超时后重试一次，到达率翻倍到 3600/s，积压变 **28800**、**1688 MB**；\n- 健康检查超时 3 s 小于停摆 8 s，所有实例被判死，**整服务不可用**。\n\n同一个 8 s 停摆，只把读超时改成 200 ms：队列剩 **360 个**（**21.1 MB**，比 844 MB 少 **40 倍**），请求照样失败，但每个 **200 ms** 就返回，线程不被长期占用。结论：服务的「无状态」只针对会话，线程池、队列、连接池都是进程内状态；无界队列把「慢」翻译成「OOM」，缺超时把「部分失败」翻译成「整体宕机」。",
+      "code": "# redis failover: the master stops for 8 s; the app reads the session synchronously, no read timeout\nRPS, THREADS, STALL, CTX_KB = 1800, 200, 8.0, 60\n\nqueued = int(RPS * STALL)\nprint(\"no timeout   : threads all busy (%d), queued %d requests, %.0f MB of contexts\" % (THREADS, queued, queued * CTX_KB / 1024))\n\nRETRY = 2\nqueued2 = int(RPS * RETRY * STALL)\nprint(\"client 5 s + 1 retry: arrivals %d/s, queued %d, %.0f MB\" % (RPS * RETRY, queued2, queued2 * CTX_KB / 1024))\n\nSMALL = 0.2\nprint(\"200 ms timeout: queued %d, %.1f MB\" % (int(RPS * SMALL), RPS * SMALL * CTX_KB / 1024))\nprint(\"same 8 s stall: %d requests fail fast, each returns in %d ms\" % (int(RPS * STALL), int(SMALL * 1000)))\nprint(\"health check 3 s < stall 8 s -> all instances marked down -> whole service out\")\nprint(\"memory held by the queue: %.0fx of the 200 ms case\" % (queued / (RPS * SMALL)))\n",
+      "codeLang": "python",
+      "tips": [
+        "读会话这类跨进程调用必须带超时，且服务端超时要小于调用方超时（5 s 客户端配 200 ms~1 s 服务端）。",
+        "队列必须有界：无界队列在故障时只负责把延迟故障升级成内存故障。",
+        "健康检查超时要大于依赖抖动时间，否则一次主从切换把全部实例一起摘掉。"
+      ],
+      "pitfalls": [
+        "只给 HTTP 客户端设超时，忘了 Redis / JDBC 的 socket 超时，线程池照样被无限等待拖死。",
+        "用无界 `LinkedBlockingQueue` 配线程池，积压时堆直接爆，拒绝策略永远不会触发。",
+        "健康检查只看进程存活不看依赖，Redis 抖 8 s 就把整个集群判死，本来只是部分请求失败。"
+      ]
+    }
+  ]
+}

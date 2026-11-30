@@ -1,0 +1,90 @@
+{
+  "kp_id": "D3.10.9.001",
+  "sections": [
+    {
+      "title": "一条时间戳走过的四层：时钟、Instant、时区规则、格式串",
+      "body": "同一个时刻在两台机器间走动只经过四层，每层的负责方和发生时刻都不同。\n\n**时钟**给出 epoch 毫秒（`long`），语义只有「距离 1970-01-01T00:00:00Z 过了多久」，不含时区。**`Instant`** 只是这个 long 的包装，相等即同一时刻：`1719806400000` 在 UTC 是 `2024-07-01T04:00Z`，在上海是 `12:00+08:00`，在纽约是 `00:00-04:00`。**`ZoneId`** 在渲染或解析那一刻才出场，拿 tzdb 反查偏移：JDK 21 自带 604 个时区，Android 换成系统 tzdata 靠 OTA 更新。**格式串**决定输出 `12:00` 还是 `12:00+08:00`。\n\n能存储、能比较、能跨设备传的只有前两层的毫秒值。宽度也得管：必须 64 位，`(int) 1730568600000L` 得到 `-303220288`，日期掉回 1970 年。",
+      "code": "import java.time.Instant;\nimport java.time.ZoneId;\nimport java.time.ZoneOffset;\nimport java.time.format.DateTimeFormatter;\n\npublic class X {\n    public static void main(String[] args) {\n        long ms = 1719806400000L;                       // 2024-07-01T04:00:00Z\n        Instant t = Instant.ofEpochMilli(ms);           // 只有绝对值，不带时区\n        System.out.println(\"instant=\" + t);\n        System.out.println(\"utc=\" + t.atZone(ZoneOffset.UTC));\n        System.out.println(\"shanghai=\" + t.atZone(ZoneId.of(\"Asia/Shanghai\")));\n        System.out.println(\"newyork=\" + t.atZone(ZoneId.of(\"America/New_York\")));\n        System.out.println(\"round_trip_ms=\" + t.atZone(ZoneId.of(\"America/New_York\")).toInstant().toEpochMilli());\n        System.out.println(\"zones=\" + ZoneId.getAvailableZoneIds().size());\n        // 宽度不够：long 降到 int 会翻符号，日期直接掉回 1970\n        int narrow = (int) 1730568600000L;\n        System.out.println(\"int_cast=\" + narrow);\n        System.out.println(\"as_time=\" + Instant.ofEpochMilli(narrow & 0xFFFFFFFFL)\n                .atZone(ZoneId.of(\"Asia/Shanghai\"))\n                .format(DateTimeFormatter.ofPattern(\"yyyy-MM-dd HH:mm:ss\")));\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "跨进程只传 epoch 毫秒，不要传格式化后的字符串——字符串已经丢掉了它属于哪个时区。",
+        "`Instant` 没有接受 `DateTimeFormatter` 的 `format`，要按某地显示必须先 `atZone()`。"
+      ],
+      "pitfalls": [
+        "把毫秒塞进 `int`：`(int) 1730568600000L` 变成 `-303220288`，回显成 `1970-02-16 12:49:07`，编译和运行都不报错。",
+        "拿 `System.currentTimeMillis()` 和 `LocalDateTime.now()` 相减：前者是绝对值，后者是墙上时间，差值里混进一个时区偏移。"
+      ]
+    },
+    {
+      "title": "atZone 在两个边界上的默认答案：缺口往后推，重叠取较早",
+      "body": "`atZone()` 撞上夏令时边界不抛异常，直接给答案——这正是它能藏住 bug 的原因。\n\n**缺口**：2024-03-10 纽约把 02:00 拨到 03:00，`02:30` 不存在；`atZone(ny)` 返回 `2024-03-10T03:30-04:00`，整体推后一小时，设好的「02:30 闹钟」实际在 03:30 响。**重叠**：2024-11-03 的 01:00–02:00 走两遍，同一墙上时间对应 `-04:00`（偏移秒数 `-14400`）和 `-05:00` 两个 Instant，默认取较早的，两值差 `delta_sec=3600`。\n\n代价在后面：两个值格式化出的文本完全相同，实际相隔 3600 秒，按文本排序、去重、当业务主键都会把事件并成一个。纽约一年有 177 条规则切换。要取后一个偏移得显式 `withLaterOffsetAtOverlap()`；要避开歧义，入库前存 `Instant`，墙上时间只用于展示。",
+      "code": "import java.time.LocalDateTime;\nimport java.time.ZoneId;\nimport java.time.ZonedDateTime;\n\npublic class X {\n    public static void main(String[] args) {\n        ZoneId ny = ZoneId.of(\"America/New_York\");\n        // 缺口：2024-03-10 02:00 直接跳到 03:00，02:30 这个墙上时间不存在\n        System.out.println(\"gap=\" + LocalDateTime.of(2024, 3, 10, 2, 30).atZone(ny));\n        // 重叠：2024-11-03 01:00-02:00 出现两次，默认取较早的偏移\n        ZonedDateTime amb = LocalDateTime.of(2024, 11, 3, 1, 30).atZone(ny);\n        System.out.println(\"overlap_default=\" + amb + \" offset_sec=\" + amb.getOffset().getTotalSeconds());\n        System.out.println(\"overlap_later=\" + amb.withLaterOffsetAtOverlap());\n        System.out.println(\"delta_sec=\" + (amb.withLaterOffsetAtOverlap().toEpochSecond() - amb.toEpochSecond()));\n        System.out.println(\"transitions=\" + ny.getRules().getTransitions().size());\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "`ZonedDateTime` 同时存了本地时间、偏移和 `ZoneId`，三者在缺口/重叠时并不自洽，别当唯一真值。",
+        "定时任务落在 01:30 这类重叠窗口会一天触发两次；要求只触发一次就按 `Instant` 去重。"
+      ],
+      "pitfalls": [
+        "以为 `atZone` 遇到不存在的本地时间会抛异常——它不抛，直接把 02:30 变成 03:30，日志里没有任何提示。",
+        "用本地时间字符串当去重键：重叠时段两个相隔一小时的事件文本一模一样，第二个被当成重复丢掉。"
+      ]
+    },
+    {
+      "title": "格式串的大小写就是字段语义：大写 Y 是周基年",
+      "body": "`DateTimeFormatter` 的格式化字母区分大小写，不是风格问题，是**字段语义**问题。\n\n`Y` 是 week-based-year（ISO 周所属的年，周一起算），`y` 才是日历年。`2024-12-30` 属于 2025 年第 1 周，`ofPattern(\"YYYY-MM-dd\")` 输出 `2025-12-30`，换 `yyyy` 才是 `2024-12-30`；`2025-01-01` 两者相同，用年初数据写的测试永远测不出来。每年 12 月最后两三天，按年归档的账单、按年切分的日志目录会集体错位一年。\n\n第二个默认值是 `SimpleDateFormat` 的 lenient：`parse(\"2024-02-30\")` 不报错，返回 `2024-03-01`，脏数据被悄悄改成合法但无关的日期；同样输入给 `LocalDate.parse(\"2024-02-30\")` 直接抛 `DateTimeParseException`。",
+      "code": "import java.text.SimpleDateFormat;\nimport java.time.LocalDate;\nimport java.time.LocalDateTime;\nimport java.time.format.DateTimeFormatter;\nimport java.time.format.DateTimeParseException;\nimport java.util.Locale;\nimport java.util.TimeZone;\n\npublic class X {\n    public static void main(String[] args) throws Exception {\n        LocalDate d = LocalDate.of(2024, 12, 30);\n        System.out.println(\"week_year=\" + d.format(DateTimeFormatter.ofPattern(\"YYYY-MM-dd\")));\n        System.out.println(\"calendar_year=\" + d.format(DateTimeFormatter.ofPattern(\"yyyy-MM-dd\")));\n        System.out.println(\"jan1=\" + LocalDate.of(2025, 1, 1).format(DateTimeFormatter.ofPattern(\"YYYY-MM-dd\")));\n\n        SimpleDateFormat lenient = new SimpleDateFormat(\"yyyy-MM-dd\", Locale.ROOT);\n        lenient.setTimeZone(TimeZone.getTimeZone(\"Asia/Shanghai\"));\n        try {\n            System.out.println(\"lenient_02_30=\" + lenient.format(lenient.parse(\"2024-02-30\")));\n        } catch (Exception e) {\n            System.out.println(\"lenient_02_30=throw \" + e.getClass().getSimpleName());\n        }\n        try {\n            System.out.println(\"strict_02_30=\" + LocalDate.parse(\"2024-02-30\"));\n        } catch (DateTimeParseException e) {\n            System.out.println(\"strict_02_30=throw \" + e.getClass().getSimpleName());\n        }\n\n        DateTimeFormatter cached = DateTimeFormatter.ofPattern(\"yyyy-MM-dd HH:mm:ss\");\n        LocalDateTime t = LocalDateTime.of(2024, 7, 1, 12, 0, 0);\n        long s1 = System.nanoTime();\n        for (int i = 0; i < 100000; i++) {\n            t.format(DateTimeFormatter.ofPattern(\"yyyy-MM-dd HH:mm:ss\"));\n        }\n        long s2 = System.nanoTime();\n        for (int i = 0; i < 100000; i++) {\n            t.format(cached);\n        }\n        long s3 = System.nanoTime();\n        System.out.println(\"per_call_pattern_ms=\" + (s2 - s1) / 1000000 + \" cached_ms=\" + (s3 - s2) / 1000000);\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "格式化统一写小写 `yyyy-MM-dd HH:mm:ss`，代码评审时把大写 `Y`、`HH`/`hh` 一起查一遍。",
+        "解析外部输入先 `setLenient(false)`；`java.time` 的解析器默认就是严格的，不用额外设置。",
+        "预编译一次再复用：10 万次格式化，循环内每次 `ofPattern` 要 64~74 ms，`static final` 缓存只要 11~12 ms。"
+      ],
+      "pitfalls": [
+        "把 `yyyy` 打成 `YYYY`：12 月 30 日会变成下一年，用 1 月 1 日做的用例恰好测不出来。",
+        "把 `mm`（分钟）和 `MM`（月）打反，`HH:MM` 会把「小时:月份」写进库里，一眼看不出错。"
+      ]
+    },
+    {
+      "title": "默认时区是进程级可变量，SimpleDateFormat 在构造时快照它",
+      "body": "`ZoneId.systemDefault()` 不是常量，是 JVM 的全局可变状态，来源依次是 `-Duser.timezone`、`TZ` 环境变量、系统设置。\n\n实测：先 `setDefault(Asia/Shanghai)` 构造 `built`，再 `setDefault(America/New_York)` 构造 `fresh`，同一个 `1719806400000` 被格式化成 `2024-07-01 12:00` 与 `2024-07-01 00:00`，差 12 小时。关键在 `SimpleDateFormat` 于 `new` 那一刻快照默认时区，之后改默认对它无效。\n\n`Asia/Shanghai` 也不恒定 `+08:00`：1986–1991 年中国实行夏令时，`1988-07-01T12:00` 偏移是 `+09:00`、`millis=583729200000`，`2007-07-01T12:00` 才是 `+08:00`。历史偏移由 tzdb 决定。",
+      "code": "import java.text.SimpleDateFormat;\nimport java.time.LocalDateTime;\nimport java.time.ZoneId;\nimport java.time.ZonedDateTime;\nimport java.util.Date;\nimport java.util.TimeZone;\n\npublic class X {\n    public static void main(String[] args) {\n        TimeZone.setDefault(TimeZone.getTimeZone(\"Asia/Shanghai\"));\n        System.out.println(\"default_a=\" + ZoneId.systemDefault());\n        SimpleDateFormat built = new SimpleDateFormat(\"yyyy-MM-dd HH:mm\");\n\n        TimeZone.setDefault(TimeZone.getTimeZone(\"America/New_York\"));\n        SimpleDateFormat fresh = new SimpleDateFormat(\"yyyy-MM-dd HH:mm\");\n        System.out.println(\"default_b=\" + ZoneId.systemDefault());\n        System.out.println(\"old_instance=\" + built.getTimeZone().getID() + \" -> \" + built.format(new Date(1719806400000L)));\n        System.out.println(\"new_instance=\" + fresh.getTimeZone().getID() + \" -> \" + fresh.format(new Date(1719806400000L)));\n\n        // 同一个 ZoneId，历史偏移由 tzdb 决定\n        for (String s : new String[]{\"1988-07-01T12:00:00\", \"2007-07-01T12:00:00\"}) {\n            ZonedDateTime z = LocalDateTime.parse(s).atZone(ZoneId.of(\"Asia/Shanghai\"));\n            System.out.println(s.substring(0, 4) + \" offset=\" + z.getOffset() + \" millis=\" + z.toInstant().toEpochMilli());\n        }\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "服务启动参数固定 `-Duser.timezone=Asia/Shanghai`，不要让它随宿主机或容器镜像漂。",
+        "存储与比较用 `Instant` 加显式 `ZoneId`，展示才用设备默认时区，两者不要互相替代。"
+      ],
+      "pitfalls": [
+        "在 `static` 初始化之后调 `TimeZone.setDefault()`，以为所有格式化都会跟着变——已构造的 `SimpleDateFormat` 不会。",
+        "把「东八区」当常量写进业务代码，遇到 1988 年这类历史数据会整体偏一小时。"
+      ]
+    },
+    {
+      "title": "共享 SimpleDateFormat：两万次解析里一万五千次不可信",
+      "body": "`SimpleDateFormat` 内部持有可变的 `Calendar`，`parse()` 会就地改它；`static` 实例被多线程共用时，两个线程在同一次解析里互相踩字段。\n\n实测 4 线程 × 5000 次解析同一字符串 `2024-11-03 01:30:00`（期望 `1730568600000`）：`wrong=8942`、`exception=6288`，合计 15230/20000 不可信；另三次运行 15504、16314、11797，从不接近 0。同循环换成共享 `DateTimeFormatter`，20000 次 `wrong=0`。\n\n危险的不是异常——异常会立刻炸出来；危险的是 `wrong` 那 8942 次：解析成功、不报错、返回错的 `Date`，写进库没人发现。修法两条：换 `DateTimeFormatter`，或 `ThreadLocal<SimpleDateFormat>` 每线程一份。",
+      "code": "import java.text.SimpleDateFormat;\nimport java.time.LocalDateTime;\nimport java.time.ZoneId;\nimport java.time.format.DateTimeFormatter;\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.concurrent.ExecutorService;\nimport java.util.concurrent.Executors;\nimport java.util.concurrent.Future;\nimport java.util.concurrent.atomic.AtomicInteger;\n\npublic class X {\n    static final String TEXT = \"2024-11-03 01:30:00\";\n    static final SimpleDateFormat SDF = new SimpleDateFormat(\"yyyy-MM-dd HH:mm:ss\");\n    static final DateTimeFormatter DTF = DateTimeFormatter.ofPattern(\"yyyy-MM-dd HH:mm:ss\");\n\n    public static void main(String[] args) throws Exception {\n        final long expect = LocalDateTime.of(2024, 11, 3, 1, 30)\n                .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();\n        final AtomicInteger bad = new AtomicInteger();\n        final AtomicInteger err = new AtomicInteger();\n        run(4, 5000, () -> {\n            try {\n                if (SDF.parse(TEXT).getTime() != expect) bad.incrementAndGet();\n            } catch (Exception e) {\n                err.incrementAndGet();\n            }\n        });\n        System.out.println(\"expect_ms=\" + expect + \" total=\" + (4 * 5000)\n                + \" wrong=\" + bad.get() + \" exception=\" + err.get());\n\n        final AtomicInteger bad2 = new AtomicInteger();\n        run(4, 5000, () -> {\n            if (!LocalDateTime.parse(TEXT, DTF).equals(LocalDateTime.of(2024, 11, 3, 1, 30))) bad2.incrementAndGet();\n        });\n        System.out.println(\"formatter_total=\" + (4 * 5000) + \" wrong=\" + bad2.get());\n    }\n\n    static void run(int threads, int loops, Runnable body) throws Exception {\n        ExecutorService pool = Executors.newFixedThreadPool(threads);\n        List<Future<?>> fs = new ArrayList<>();\n        for (int t = 0; t < threads; t++) {\n            fs.add(pool.submit(() -> {\n                for (int i = 0; i < loops; i++) body.run();\n            }));\n        }\n        for (Future<?> f : fs) f.get();\n        pool.shutdown();\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "`DateTimeFormatter` 不可变、线程安全，定义成 `static final` 是推荐做法。",
+        "必须留用 `SimpleDateFormat`（老代码或第三方接口）时，用 `ThreadLocal` 或每次 `new`，不要共享。"
+      ],
+      "pitfalls": [
+        "只做单线程测试：共享实例的错在单线程下 100% 正确，压测才暴露，所以单元测试永远是绿的。",
+        "看到 `ParseException` 就判定是输入格式不对，实际是并发把共享 `Calendar` 写坏了。"
+      ]
+    },
+    {
+      "title": "手拼 +08:00 对拍：现代日期对得上，1988 年差 3600 秒",
+      "body": "只服务「北京时间」时容易写成 `timezone(timedelta(hours=8))` 这条常量。它在现代日期上完全正确：`2024-07-01T12:00` 算出 `1719806400000`，与 JDK 逐位相同。\n\n换到 1980 年代就露馅：`1988-07-01T12:00` 手算 `583732800000`，JDK 的 `Asia/Shanghai` 给 `583729200000`，差 `3600000` 毫秒——整一小时；1991 年同样差一小时，因为中国 1986–1991 年实行夏令时。固定偏移不是「简化」，是把 tzdb 的历史规则替换成一条直线。\n\n给用户看的「现在几点」可以用固定偏移；涉及生日、历史订单、跨年报表、节假日，就必须用带 tzdb 的 `ZoneId`。落地存 epoch 毫秒，另存当时用的 `ZoneId` 字符串，展示时 `ZoneId.of(存下来的值)` 翻译。",
+      "code": "from datetime import datetime, timedelta, timezone\n\nCST = timezone(timedelta(hours=8))          # 手拼的固定 +08:00\n\n\ndef millis(text):\n    return int(datetime.fromisoformat(text).replace(tzinfo=CST).timestamp() * 1000)\n\n\nprint(\"py_2024=\" + str(millis(\"2024-07-01T12:00:00\")))\nprint(\"py_1988=\" + str(millis(\"1988-07-01T12:00:00\")))\nprint(\"py_1991=\" + str(millis(\"1991-07-01T12:00:00\")))",
+      "codeLang": "python",
+      "tips": [
+        "存时间优先存 epoch 毫秒；确实要存本地时间，就把 `ZoneId` 一起存。",
+        "怀疑偏移时先用 `ZoneId.of(x).getRules().getOffset(instant)` 打印出来，不要靠心算。"
+      ],
+      "pitfalls": [
+        "用 `UTC+8` 常量处理历史数据：1988 年中国是 `+09:00`，整整差 `3600000` 毫秒。",
+        "把 `isoformat()` 出来的字符串当唯一值：重叠时段两个不同时刻的字符串完全相同。"
+      ]
+    }
+  ]
+}

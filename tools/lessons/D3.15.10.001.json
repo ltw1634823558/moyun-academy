@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.15.10.001",
+  "sections": [
+    {
+      "title": "八步链的判据：这一步要用的东西，上一步给出来了吗",
+      "body": "题干给的是八个打乱的句子，判据不能靠语感，只能问一句：**这一步要用的东西，上一步给出来了吗**。把一次系统调用写成八条记录，每条四个字段——动作、层、产出物、需要的产物：\n\n- `call` 算出 fd/buf/n，产出 `req`，无前置；`marshal` 装进 rax=1 与 rdi/rsi/rdx，产出 `regs`，要 `req`；\n- `trap` 执行 `syscall` 指令，产出 `ring0`，要 `regs`；`save` 在内核栈上写 trap frame，产出 `frame`，要 `ring0`；\n- `dispatch` 拿 frame 里的 rax 查 `sys_call_table`，产出 `handler`，要 `frame`；`service` 由 handler 真正写文件，产出 `retval`，要 `handler`；\n- `restore` 把 retval 放回 frame 再 `iretq`，产出 `ring3`，要 `retval` 与 `frame`；`unmarshal` 回用户态检查符号，产出 `result`，要 `ring3` 与 `retval`。\n\n实跑打印 8 行、用户层 4 步、内核层 4 步、7 条内部链接 `[(0, 1), …, (6, 7)]`。产物表首尾两格空着：第 0 步不消费任何东西（**入口假设**），第 7 步的 `result` 没人要（**出口产物**）。只有这两格开着，中间每格的「需要」都能在前面找到「产出」——这才叫链。「保存现场」与「陷入内核」这类相邻概念之所以不能换位，就因为前者要的 `ring0` 只有后者能给。",
+      "code": "CHAIN = [\n    (\"call\",      \"user\",   \"算出 fd/buf/n\",            \"req\"),\n    (\"marshal\",   \"user\",   \"装进 rax=1 rdi/rsi/rdx\",   \"regs\"),\n    (\"trap\",      \"user\",   \"执行 syscall 指令\",         \"ring0\"),\n    (\"save\",      \"kernel\", \"在栈上写 trap frame\",       \"frame\"),\n    (\"dispatch\",  \"kernel\", \"rax 查 sys_call_table\",    \"handler\"),\n    (\"service\",   \"kernel\", \"handler 真正写文件\",        \"retval\"),\n    (\"restore\",   \"kernel\", \"retval + iretq\",           \"ring3\"),\n    (\"unmarshal\", \"user\",   \"检查 retval 的符号\",        \"result\"),\n]\nprint(\"步骤 层      动作                          产出\")\nfor i, (name, layer, act, out) in enumerate(CHAIN):\n    print(\"%-4d %-7s %-28s %s\" % (i, layer, act, out))\nprint(\"步数=%d 用户层=%d 内核层=%d\" % (len(CHAIN),\n      sum(1 for s in CHAIN if s[1] == \"user\"),\n      sum(1 for s in CHAIN if s[1] == \"kernel\")))\n\nprod = {s[3]: i for i, s in enumerate(CHAIN)}\ncons = {CHAIN[i][3]: i + 1 for i in range(len(CHAIN) - 1)}\nprint(\"产物       生产者 消费者\")\nfor s in CHAIN:\n    print(\"%-10s %-6s %s\" % (s[3], prod[s[3]], cons.get(s[3], \"-\")))\nlinks = [(prod[a], cons[a]) for a in cons]\nprint(\"内部链接 %d 条: %s\" % (len(links), links))\nprint(\"入口假设: 第 0 步不需要任何前置产物; 出口产物 result 没人消费\")\n",
+      "codeLang": "python",
+      "tips": [
+        "先给每一步起一个**唯一的产物名**，再谈顺序：产物名重复的链，任何自动判据都会被骗过去。",
+        "入口和出口各留一格空白：第 0 步不消费任何东西、最后一步的产物没人要，这两格是链的边界，不是漏填。",
+        "「在同一层」不等于「相邻」：`call` 与 `unmarshal` 都在用户层，中间隔着 6 步。"
+      ],
+      "pitfalls": [
+        "把 `trap` 和 `save` 当成同一步：前者是用户态执行的指令（产出「进了内核」），后者是内核态做的第一件事（产出 trap frame），产出物不同就不能合并。",
+        "认为 `restore` 只依赖 `retval`：`iretq` 还要读 `save` 时写下的 frame 才能恢复寄存器，少这条边，后面第 4 节的对调检查就查不出来。",
+        "把 `dispatch` 写成「内核开始干活」：它只负责用 rax 查表拿到处理函数地址，真正的写盘/写文件发生在 `service`。"
+      ]
+    },
+    {
+      "title": "排序题考的是全序：闭包填满 28 对，答案才唯一",
+      "body": "「按顺序排列」背后藏着一个更强的主张：这八步两两都比得出先后。验证只有一条路——把依赖连成边后求**传递闭包**，看它填满多少对。\n\n实测：8 个步骤两两组合共 `C(8,2)=28` 对，线性链 7 条边求闭包正好 **28** 对，一格不剩。闭包填满即全序，答案唯一：`permutations` 枚举出的 **40320** 种顺序里，满足 7 条依赖的只有 **1** 种。Kahn 逐轮取入度 0 的点，八轮里每轮候选都只有一个（`[0]` 到 `[7]`），也从另一侧说明链上没有分叉。\n\n两条「第二条入边」值得单说：`restore` 还要读 `save` 写下的 frame，`unmarshal` 还要读 `service` 的 retval。加上它们闭包仍是 28 对——早被传递关系覆盖，加不加都不改变全序。反过来抽掉 `dispatch -> service` 这条真实依赖，闭包只剩 **13** 对，链一断，答案就从「唯一」变成「多个都说得通」。闭包对数是能拿来对账的硬指标。",
+      "code": "import itertools\n\nN = 8\nEDGES = [(i, i + 1) for i in range(N - 1)]      # 只保留「上一步的产出喂下一步」这一种边\nclose = set(EDGES)\nwhile True:\n    add = {(a, d) for a, b in close for c, d in close if b == c} - close\n    if not add:\n        break\n    close |= add\nprint(\"直接依赖 %d 条, 传递闭包 %d 对, 全组合 C(%d,2)=%d\"\n      % (len(EDGES), len(close), N, N * (N - 1) // 2))\n\nindeg = [0] * N\nfor a, b in EDGES:\n    indeg[b] += 1\nready = [i for i in range(N) if indeg[i] == 0]\norder = []\nwhile ready:\n    print(\"入度 0 的候选 %s -> 取 %d\" % (ready, ready[0]))\n    v = ready.pop(0)\n    order.append(v)\n    for a, b in EDGES:\n        if a == v:\n            indeg[b] -= 1\n            if indeg[b] == 0:\n                ready.append(b)\nprint(\"拓扑序 %s\" % order)\n\ndef obey(p):\n    pos = {v: i for i, v in enumerate(p)}\n    return all(pos[a] < pos[b] for a, b in EDGES)\n\nperms = list(itertools.permutations(range(N)))\ngood = [p for p in perms if obey(p)]\nprint(\"全排列 %d 条, 满足 %d 条依赖的 %d 条\" % (len(perms), len(EDGES), len(good)))\n",
+      "codeLang": "python",
+      "tips": [
+        "判断排序题是否唯一，数闭包对数：等于 `n*(n-1)/2` 才是全序，少于它说明还有并行分支。",
+        "Kahn 每轮候选集合的大小就是「此刻有多少种选择」；全程只有一个候选，等于答案唯一。",
+        "边只从「产出物」连到「消费者」，不要按语义相近连边，否则闭包会虚高。"
+      ],
+      "pitfalls": [
+        "把「都在内核层」当成依赖：内核层的四步之间没有层约束，只有产物约束。",
+        "只连相邻边就宣布唯一：相邻边本来就构成链，真正该查的是「有没有被漏掉的跨步依赖」，加进去后闭包必须仍是 28 对。",
+        "用 8! 手算可能性：40320 条里能过的只有 1 条，靠枚举筛比靠直觉排更可靠。"
+      ]
+    },
+    {
+      "title": "四步可复算流程，每步都留一个能对账的产出",
+      "body": "把判据落成流程，四步各有产出，产出还能互相对账：\n\n- **步骤 1 拆记录**：输出 8 行「动作/层/产出/需要」，产出物名互不重复。\n- **步骤 2 连边**：只在「产出 → 消费」之间连边，得 7 条直接依赖；闭包 28 对等于 `C(8,2)`，说明是全序。\n- **步骤 3 拓扑排序**：Kahn 逐轮取入度 0，输出唯一序 `[0, 1, 2, 3, 4, 5, 6, 7]`。\n- **步骤 4 全排列验收**：40320 条候选逐条走，看每步的「需要」是否已出现。\n\n步骤 4 的价值是暴露**伪判据**。按「用户态三步、内核四步、最后回用户态」筛，放过 **576** 条——4 个用户步骤任意排 `4!=24` 种，内核同理，`24×24=576`，一个都没筛掉。按「产物是否到位」筛，40320 条只剩 **1** 条。层顺序是必要条件，产物依赖才是充分判据；差 575 条，这个差值就是排序题的全部难度。",
+      "code": "import itertools\n\nCHAIN = [\n    (\"call\",      \"user\",   \"req\",     ()),\n    (\"marshal\",   \"user\",   \"regs\",    (\"req\",)),\n    (\"trap\",      \"user\",   \"ring0\",   (\"regs\",)),\n    (\"save\",      \"kernel\", \"frame\",   (\"ring0\",)),\n    (\"dispatch\",  \"kernel\", \"handler\", (\"frame\",)),\n    (\"service\",   \"kernel\", \"retval\",  (\"handler\",)),\n    (\"restore\",   \"kernel\", \"ring3\",   (\"retval\", \"frame\")),\n    (\"unmarshal\", \"user\",   \"result\",  (\"ring3\", \"retval\")),\n]\nN = len(CHAIN)\n\ndef artifacts_ok(order):\n    have = set()\n    for i in order:\n        need = CHAIN[i][3]\n        if any(a not in have for a in need):\n            return False\n        have.add(CHAIN[i][2])\n    return True\n\ndef layer_ok(order):\n    return [CHAIN[i][1] for i in order] == [\"user\", \"user\", \"user\"] + [\"kernel\"] * 4 + [\"user\"]\n\nperms = list(itertools.permutations(range(N)))\nprint(\"候选顺序 %d 条\" % len(perms))\nprint(\"只查层顺序 user,user,user,kernel,kernel,kernel,kernel,user 通过 %d 条\"\n      % sum(1 for p in perms if layer_ok(p)))\nprint(\"只查每步产物是否已到位 通过 %d 条\" % sum(1 for p in perms if artifacts_ok(p)))\nprint(\"两条判据都通过 %d 条\"\n      % sum(1 for p in perms if layer_ok(p) and artifacts_ok(p)))\n",
+      "codeLang": "python",
+      "tips": [
+        "步骤 4 必须跑全排列：只验证你排出来的那一条，永远不知道还有多少条也能过。",
+        "把「伪判据的通过数」也打印出来，576 与 1 的对比本身就是讲清依赖关系的最好证据。",
+        "576 = 4! × 4! 可以手算复核：层顺序只约束「哪些位置属于哪一层」，不约束层内次序。"
+      ],
+      "pitfalls": [
+        "把层顺序当最终答案：它放过 576 条，等于把 4 个内核步骤的所有排列都判成正确。",
+        "验收时只看相邻两步能不能接上：`restore` 需要 `save` 的 frame 这种跨步依赖，相邻判据完全看不见。",
+        "记录里省略「需要」字段：没有需要字段，产物到位与否无从判断，步骤 4 退化成人工目测。"
+      ]
+    },
+    {
+      "title": "对调与漏步：两种坏法，一种能查出来，一种查不出来",
+      "body": "**对调**：把 `dispatch` 与 `service` 交换，输出第 4 步 `service 需要=handler FAIL 缺 handler`，8 步里只失败 1 步。这个错很隐蔽——层顺序串是 `UUUKKKKU`，与正确顺序**完全一致**，按层检查看不出来；但按产物检查，`handler` 还没生成就有人要用。两步语义相近又同在内核层，凭语感就会写反。\n\n**漏步**：删掉 `restore`，8 步变 7 步，第 6 步 `unmarshal 需要=ring3,retval FAIL 缺 ring3`。漏步还留下外部痕迹：层顺序变成 `UUUKKKU`，4 用户/4 内核的计数对不上。\n\n两种坏法成本不同：漏步有「步数少了」「层计数不对」兜底，对调没有——三项外部指标全正常，只有产物依赖抓得住它。\n\n「读返回值」的位置同样有对调风险：内核返回 `-2` 表示错误，按**有符号**读是 `-2`，按**无符号 64 位**读是 `18446744073709551614`，差 `2^64`。`unmarshal` 排在 `restore` 之后不是仪式，它决定符号位按哪种约定解释。",
+      "code": "CHAIN = [\n    (\"call\",      \"user\",   \"req\",     ()),\n    (\"marshal\",   \"user\",   \"regs\",    (\"req\",)),\n    (\"trap\",      \"user\",   \"ring0\",   (\"regs\",)),\n    (\"save\",      \"kernel\", \"frame\",   (\"ring0\",)),\n    (\"dispatch\",  \"kernel\", \"handler\", (\"frame\",)),\n    (\"service\",   \"kernel\", \"retval\",  (\"handler\",)),\n    (\"restore\",   \"kernel\", \"ring3\",   (\"retval\", \"frame\")),\n    (\"unmarshal\", \"user\",   \"result\",  (\"ring3\", \"retval\")),\n]\n\ndef audit(order):\n    have, fails = set(), []\n    for pos, i in enumerate(order):\n        name, layer, out, need = CHAIN[i]\n        missing = [a for a in need if a not in have]\n        print(\"%d %-9s %-6s 需要=%-15s %s\" % (pos, name, layer,\n              \",\".join(need) or \"-\", \"OK\" if not missing else \"FAIL 缺 \" + \",\".join(missing)))\n        if missing:\n            fails.append(name)\n        have.add(out)\n    return fails\n\ndef layers(order):\n    return \"\".join(\"U\" if CHAIN[i][1] == \"user\" else \"K\" for i in order)\n\nprint(\"-- 对调第 4、5 步 dispatch 与 service --\")\nf = audit([0, 1, 2, 3, 5, 4, 6, 7])\nprint(\"8 步里失败 %d 步: %s\" % (len(f), f))\nprint(\"层顺序 %s 与正确顺序 %s 完全一致, 层检查看不出来\"\n      % (layers([0, 1, 2, 3, 5, 4, 6, 7]), layers(range(8))))\n\nprint(\"-- 漏掉第 6 步 restore, 8 步变 7 步 --\")\ng = audit([0, 1, 2, 3, 4, 5, 7])\nprint(\"7 步里失败 %d 步: %s\" % (len(g), g))\nprint(\"层顺序 %s, 比正确顺序少一个 K\" % layers([0, 1, 2, 3, 4, 5, 7]))\n",
+      "codeLang": "python",
+      "tips": [
+        "对调检查必须用产物依赖：步数、层顺序、层计数三项全部正常时，只有依赖能定位错误。",
+        "漏步检查看两个外部指标：总步数（8 变 7）和层计数（4 用户 / 4 内核）。",
+        "错误码按有符号读是 `-2`，按无符号读是 `18446744073709551614`，差 `2^64`；判据是「谁负责解释符号位」。"
+      ],
+      "pitfalls": [
+        "把 `dispatch` 和 `service` 合并成一步「内核处理」：合并后 handler 与 retval 混成一个产物，对调错误反而永远查不出来。",
+        "以为漏一步只是少写一行：`unmarshal` 缺 `ring3` 会 FAIL，而 `restore` 本身那一步是 OK 的，错误报在受害者身上，容易改错地方。",
+        "用层顺序串（`UUUKKKKU`）当验收判据：对调后的错误顺序与正确顺序的层串一模一样。"
+      ]
+    },
+    {
+      "title": "真机复现：retval 与 result 是两个产物，别在排序题里合成一个",
+      "body": "链上的 `retval`（`service` 的产出）与 `result`（`unmarshal` 的产出）在真机上分得清清楚楚。\n\n`open` 一个不存在的文件：输出 `errno=2(ENOENT) 内核返回 -2, 库函数返回 -1`；`os.write(9999, b\"x\")` 用非法 fd：输出 `errno=9(EBADF) 内核返回 -9, 库函数返回 -1`。同一个失败两个数字：内核层是**负的错误码**，用户态库函数换成 **-1** 并把 errno 置成对应正数。实测 `ENOENT=2 EBADF=9 EINTR=4`，与 `-2`、`-9` 一一对上。\n\n最容易漏的是 `write` 写 0 字节：返回 `0`，**不是错误**。把「小于等于 0 就报错」写进 `unmarshal`，每次写空缓冲区都会误报。`getpid` 则是纯成功路径，返回正整数、无错误。\n\n这也说明为什么不能把 `service` 与 `unmarshal` 合并：合并后只剩一个产物，`-2` 与 `-1` 谁产生的说不清。`restore` 恰是这两个数字分离的位置，不是可有可无的收尾。",
+      "code": "import errno, os\n\ndef probe(tag, fn):\n    try:\n        r = fn()\n        print(\"%-14s 返回值 %r, 无错误\" % (tag, r))\n    except OSError as e:\n        print(\"%-14s errno=%d(%s) 内核返回 -%d, 库函数返回 -1\"\n              % (tag, e.errno, errno.errorcode.get(e.errno, \"?\"), e.errno))\n\nprobe(\"open 缺文件\", lambda: open(\"no_such_file_9f3a.txt\", \"rb\"))\nprobe(\"write 非法 fd\", lambda: os.write(9999, b\"x\"))\nprobe(\"write 0 字节\", lambda: os.write(1, b\"\"))\nprobe(\"getpid\", os.getpid)\nprint(\"errno 常量: ENOENT=%d EBADF=%d EINTR=%d\" % (errno.ENOENT, errno.EBADF, errno.EINTR))\n",
+      "codeLang": "python",
+      "tips": [
+        "内核层返回负的错误码，用户态库函数返回 -1 并置 errno；两个数字差一个符号位，别混用。",
+        "`write` 返回 0 是合法的「写了 0 字节」，只有 -1 才是错误；判据写 `<= 0` 会误报。",
+        "拿 `errno.errorcode` 把数字翻成名字（2 -> ENOENT），日志里比裸数字好查。"
+      ],
+      "pitfalls": [
+        "把 `service` 与 `unmarshal` 当成一步：`-2` 与 `-1` 是两层各自的产物，合并后错误来源无法定位。",
+        "看到返回 0 就判失败：写空缓冲区实测返回 0、无错误，误判会让正常路径每次报错。",
+        "在 `restore` 之前就去读 errno：errno 是用户态线程局部的变量，由 unmarshal 之后的库函数层写入，位置放错读到的是上一次的残留值。"
+      ]
+    }
+  ]
+}

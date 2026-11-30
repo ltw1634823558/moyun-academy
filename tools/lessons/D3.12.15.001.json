@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.12.15.001",
+  "sections": [
+    {
+      "title": "TTL 记的是「从现在起多久」，批量写入把一万个 key 的过期时刻压进 17 毫秒",
+      "body": "缓存的过期不是「到点被删」，而是「到点后第一次读被判成 miss」。所以雪崩的第一因不是 TTL 太长，而是**所有 key 的写入时刻是同一个瞬间**：预热脚本、批量导入、发布重启后重建缓存，全都在几百毫秒内把一个分片的 key 写进去，而 `EXPIRE key 3600` 记的是「从这一次写入起 3600 秒」。3600 秒后的那**一秒**里，这一万个 key 一起到期，回源从每秒个位数跳到每秒一万。\n\n实测：往内存 sqlite 逐条写 10000 个 key 用 17.0 毫秒（1.7 微秒一个），TTL 统一给 3600 秒，过期时刻的跨度只有 0.0169 秒，单秒最多同时过期 10000 个。写入速度有多快，过期就有多准地叠在一起。\n\n给同一批 key 加 U(0,600) 秒的抖动后，过期时刻跨度 599.8628 秒，单秒峰值 30 个，是无抖动时的 0.30%——333 个 key 里才有一个落在同一秒。抖动不改 TTL 的期望，只把「一个瞬间」摊成「十分钟」。",
+      "code": "\"\"\"TTL 是相对写入时刻的偏移: 一万个 key 的过期时刻被压进同一点。\"\"\"\nimport random\nimport sqlite3\nimport time\n\nN = 10000\nTTL = 3600.0\n\ncon = sqlite3.connect(\":memory:\")\ncur = con.cursor()\ncur.execute(\"CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)\")\nt0 = time.perf_counter()\nstamps = []\nfor i in range(N):\n    cur.execute(\"INSERT INTO kv VALUES (?,?)\", (\"k%05d\" % i, \"x\" * 40))\n    stamps.append(time.perf_counter() - t0)\n\n\ndef peak(expires):\n    \"\"\"把过期时刻按 1 秒分桶, 返回单桶最大 key 数。\"\"\"\n    buckets = {}\n    for t in expires:\n        b = int(t)\n        buckets[b] = buckets.get(b, 0) + 1\n    return max(buckets.values())\n\n\nrng = random.Random(20261130)\nplain = [s + TTL for s in stamps]\njitter = [s + TTL + rng.uniform(0.0, 600.0) for s in stamps]\n\nprint(\"写 %d 个 key, 每个 key 的 TTL 都是 %.0f 秒\" % (N, TTL))\nprint(\"写入耗时 %.1f 毫秒, 平均 %.1f 微秒/个\" % (stamps[-1] * 1000, stamps[-1] * 1e6 / N))\nprint()\nprint(\"%-18s %16s %18s\" % (\"\", \"过期时刻跨度(秒)\", \"单秒最多过期(个)\"))\nfor name, seq in ((\"固定 TTL\", plain), (\"加 U(0,600) 抖动\", jitter)):\n    print(\"%-18s %16.4f %18d\" % (name, max(seq) - min(seq), peak(seq)))\nprint()\nprint(\"抖动后单秒峰值 %d 个, 是无抖动时的 %.2f%%\"\n      % (peak(jitter), 100.0 * peak(jitter) / peak(plain)))",
+      "codeLang": "python",
+      "tips": [
+        "抖动的幅度要按「最怕同时过期多少 key」反推：10000 个 key 摊到 600 秒，每秒只剩 30 个；摊到 60 秒就是 167 个。",
+        "写入时刻就是过期时刻，所以预热脚本本身就要限速或分批：一次性灌 10000 个 key，等于给自己排了一个 3600 秒后的定时炸弹。",
+        "TTL 不是「缓存多久有用」，而是「多久之后最坏情况发生一次」；同一批 key 共用一个 TTL，就是把最坏情况排到同一秒。"
+      ],
+      "pitfalls": [
+        "以为「key 是逐个写的，过期自然就错开了」：逐条写 10000 个只花 17.0 毫秒，1.7 微秒一个的错开量对 3600 秒的 TTL 毫无意义，实测过期时刻跨度 0.0169 秒。",
+        "发布时先 `FLUSHDB` 再预热：预热完成前所有请求都 miss，回源从「一秒一万」变成「连续十秒每秒一万」，比不做缓存还慢。",
+        "把 TTL 设成一个整数常量（`EXPIRE key 3600`）写在公共函数里：所有业务共用同一个偏移量，谁也躲不开同一秒。"
+      ]
+    },
+    {
+      "title": "雪崩的杀伤力不在峰值 QPS，而在「并发 ÷ 池大小」这个倍数上",
+      "body": "缓存挡住的恰恰是慢查询。同一张 20 万行的表，走索引的点查 0.004 毫秒，走全表的 `LIKE '%...%'` 19.85 毫秒，差 4962 倍——缓存平时替你省下的就是这 19.85 毫秒，雪崩时它一次性还回来。\n\n10000 个 key 同时到期、连接池 50，两种回源计划的排队结果：\n\n- 走索引（0.004 毫秒）：平均等待 0.4 毫秒，p99 0.7 毫秒，全部清空 0.8 毫秒，等待超过 1 秒的请求 0 个。\n- 全表扫描（19.85 毫秒）：平均等待 1939.5 毫秒，p99 3895.7 毫秒，清空 4016.3 毫秒，7357 个请求等待超过 1 秒。\n\nDB 的 CPU 只花了 10000 × 19.85 毫秒 ÷ 50 = 3.97 秒，但每个客户端看到的是「卡了 4 秒」。雪崩不是把 DB 打死，是把**每一个请求的等待时间**乘上「并发 ÷ 池大小」= 200 倍。判据就是这个乘法：p99 等待 ≈ 单次回源耗时 × 并发 ÷ 池大小，与 DB 的 QPS 上限无关。所以雪崩现场最先报警的是超时率，不是 CPU。",
+      "code": "\"\"\"回源雪崩: 先量一次回源多贵(sqlite3 实测), 再看并发撞进连接池要排多久。\"\"\"\nimport heapq\nimport random\nimport sqlite3\nimport time\n\nROWS = 200000\nWORKERS = 50\nMISS = 10000\n\ncon = sqlite3.connect(\":memory:\")\ncur = con.cursor()\ncur.execute(\"CREATE TABLE t(id INTEGER PRIMARY KEY, code TEXT, payload TEXT)\")\ncur.executemany(\"INSERT INTO t VALUES (?,?,?)\",\n                ((i, \"c%08d\" % i, \"x\" * 80) for i in range(ROWS)))\ncur.execute(\"CREATE INDEX idx_code ON t(code)\")\ncon.commit()\n\n\ndef per_query_ms(sql, arg, n):\n    \"\"\"同一条语句连打 n 次, 返回单次耗时(毫秒)。\"\"\"\n    t0 = time.perf_counter()\n    for i in range(n):\n        cur.execute(sql, (arg(i),)).fetchone()\n    return (time.perf_counter() - t0) / n * 1000.0\n\n\nwarm = per_query_ms(\"SELECT payload FROM t WHERE code = ?\",\n                    lambda i: \"c%08d\" % ((i * 7919) % ROWS), 2000)\ncold = per_query_ms(\"SELECT payload FROM t WHERE payload LIKE ?\",\n                    lambda i: \"%\" + str((i * 7919) % ROWS) + \"%\", 8)\n\n\ndef simulate(service_ms, n=MISS, workers=WORKERS, seed=7):\n    \"\"\"n 个请求同时到达, workers 个连接轮转; 返回各自的排队等待(毫秒)与清空耗时。\"\"\"\n    rng = random.Random(seed)\n    free = [0.0] * workers\n    heapq.heapify(free)\n    waits = []\n    done = 0.0\n    for _ in range(n):\n        t = heapq.heappop(free)\n        waits.append(t * 1000.0)\n        t2 = t + rng.expovariate(1.0 / (service_ms / 1000.0))\n        heapq.heappush(free, t2)\n        done = max(done, t2)\n    waits.sort()\n    return waits, done * 1000.0\n\n\nprint(\"表 %d 行, 连接池 %d, 同时到期 %d 个 key\" % (ROWS, WORKERS, MISS))\nprint(\"实测单次回源: 走索引 %.3f 毫秒 | 不走索引 %.2f 毫秒\" % (warm, cold))\nprint()\nprint(\"%-12s %10s %10s %12s %10s\" % (\"回源耗时\", \"平均等待\", \"p99 等待\", \"清空耗时\", \"超 1 秒\"))\nfor name, ms in ((\"命中索引\", warm), (\"全表扫描\", cold)):\n    waits, clear = simulate(ms)\n    over = sum(1 for w in waits if w > 1000.0)\n    print(\"%-12s %8.1f ms %8.1f ms %10.1f ms %8d\"\n          % (name, sum(waits) / len(waits), waits[int(len(waits) * 0.99)], clear, over))",
+      "codeLang": "python",
+      "tips": [
+        "先算「并发 ÷ 池大小」这个倍数，再决定加不加抖动：池 50、并发 10000 时，任何非零的回源耗时都会被放大 200 倍。",
+        "回源语句本身要压到亚毫秒：把 19.85 毫秒的全表扫描改成 0.004 毫秒的索引点查，清空时间从 4016.3 毫秒降到 0.8 毫秒，比任何抖动都彻底。",
+        "p99 等待约等于平均等待两倍（1939.5 对 3895.7）说明是均匀排队、池子不够，不是某一条慢 SQL 在拖。"
+      ],
+      "pitfalls": [
+        "只看 DB 的 QPS 和 CPU 曲线：雪崩时 DB 每秒就接 10000 次查询、CPU 不高，而 7357 个请求在池外等了超过 1 秒，监控上只有一条超时率 73%。",
+        "把连接池从 50 调到 500 当解法：清空时间只从 4 秒缩到 0.4 秒，但 10000 个请求同时压进 DB 的并发从 50 变 500，锁竞争和上下文切换反而更糟。",
+        "用「有缓存时」的延迟做压测验收：命中时 p99 0.7 毫秒，破了一次就是 3895.7 毫秒，中间没有过渡；压测必须在「刚过期」那一秒做。"
+      ]
+    },
+    {
+      "title": "单飞省的是回源次数、逻辑过期省的是等待，两者都拿不到免费午餐",
+      "body": "200 个并发请求打同一个刚过期的热点 key，四种做法各付什么账（单次回源 8 毫秒）：\n\n| 做法 | 回源次数 | 平均延迟 | p99 延迟 |\n|---|---|---|---|\n| 无锁 | 200 | 8.605 毫秒 | 48.448 毫秒 |\n| 单飞 | 1 | 4.817 毫秒 | 4.817 毫秒 |\n| 排队拿锁 | 200 | 840.154 毫秒 | 1718.825 毫秒 |\n| 逻辑过期 | 0 | 0.054 毫秒 | 0.303 毫秒 |\n\n单飞把回源从 200 次压到 1 次，199 个请求等第一个完成，p99 4.817 毫秒；而「排队拿锁」这种写错的单飞是 200 次串行，p99 涨到 1718.825 毫秒——省下的查询变成了排队的代价。逻辑过期不阻塞读，回源 0 次、p99 0.303 毫秒，代价是读到**上一次**写入的值。\n\n回源变成 800 毫秒的慢查询后账目翻转：无锁 p99 4844.786 毫秒（全部超时），单飞 481.738 毫秒（1 个慢查询拖住 199 个），排队拿锁 171882.526 毫秒，逻辑过期仍是 0.303 毫秒。取舍不在「哪个更好」，而在「单次回源 p99 与客户端超时之比」：远小于 1 用单飞，接近或超过 1 只有逻辑过期能救。",
+      "code": "\"\"\"同一个热点 key 200 个并发 miss: 四种做法各付什么账。\"\"\"\nimport random\n\nN = 200\n\n\ndef run(strategy, service_ms, hit_ms=0.05, seed=11):\n    \"\"\"返回 (回源次数, 平均延迟毫秒, p99 延迟毫秒)。\"\"\"\n    rng = random.Random(seed)\n    if strategy == \"no-lock\":\n        loads = N\n        lat = [rng.expovariate(1.0 / (service_ms / 1000.0)) for _ in range(N)]\n    elif strategy == \"singleflight\":\n        loads = 1\n        lat = [rng.expovariate(1.0 / (service_ms / 1000.0))] * N\n    elif strategy == \"serial-lock\":\n        loads = N\n        lat = []\n        t = 0.0\n        for _ in range(N):\n            t += rng.expovariate(1.0 / (service_ms / 1000.0))\n            lat.append(t)\n    else:\n        loads = 0\n        lat = [rng.expovariate(1.0 / (hit_ms / 1000.0)) for _ in range(N)]\n    lat.sort()\n    return loads, sum(lat) / len(lat) * 1000.0, lat[int(N * 0.99)] * 1000.0\n\n\nprint(\"%d 个并发请求打同一个刚过期的 key\" % N)\nfor svc in (8.0, 800.0):\n    print()\n    print(\"单次回源 %.0f 毫秒\" % svc)\n    print(\"%-14s %10s %14s %14s\" % (\"做法\", \"回源次数\", \"平均延迟\", \"p99 延迟\"))\n    for st in (\"no-lock\", \"singleflight\", \"serial-lock\", \"logic-expire\"):\n        loads, avg, p99 = run(st, svc)\n        print(\"%-14s %10d %11.3f ms %11.3f ms\" % (st, loads, avg, p99))",
+      "codeLang": "python",
+      "tips": [
+        "单飞省的是「DB 的 199 次查询」，付的是「199 个请求等同一个 8 毫秒」；回源一旦超过客户端超时（常见 1 秒），省下的查询就变成省不掉的超时。",
+        "逻辑过期的刷新要异步、且只让一个执行者做，否则「0 次回源」会退化成 200 次——它不靠锁，靠的是把读路径从刷新里摘出去。",
+        "选型只看一个比值：单次回源 p99 ÷ 客户端超时。8 毫秒对 1 秒是 0.008，单飞几乎免费；800 毫秒对 1 秒是 0.8，单飞就是放大器。"
+      ],
+      "pitfalls": [
+        "单飞写成「加锁 -> 查库 -> 写缓存 -> 解锁」：等待者拿到锁后自己再查一遍，回源还是 200 次，p99 从 48.448 毫秒涨到 1718.825 毫秒，比不加锁慢 35 倍。",
+        "以为逻辑过期等于永不过期：它只是把过期判断挪到应用层，刷新任务挂了就一直读旧值，没有任何报错。",
+        "抖动 + 单飞一起上就以为万事大吉：单飞只对「同一时刻同一个 key」有效，10000 个不同 key 同时到期时回源仍是 10000 次。"
+      ]
+    },
+    {
+      "title": "抖动幅度就是有效期的折扣：U(0, TTL) 让回源涨 83%",
+      "body": "抖动写错的方式几乎都是把幅度取成 TTL 本身：`ttl = random.uniform(0, 3600)`。看着只是「随机一下」，实际把平均有效期从 3600 秒砍成 1800 秒。\n\n20 万次访问的更新过程模拟（λT 是「一个有效期内平均来几次访问」）：\n\n| λT | 固定 TTL | ±10% 抖动 | U(0,TTL) | 多出回源 | 放大 |\n|---|---|---|---|---|---|\n| 2 | 66605 | 66710 | 100154 | 33549 | 1.50 倍 |\n| 10 | 18216 | 18208 | 33315 | 15099 | 1.83 倍 |\n| 100 | 1985 | 1986 | 3948 | 1963 | 1.99 倍 |\n\nλT=10 时命中率从 90.9% 掉到 83.3%。±10% 抖动的 18208 次和固定的 18216 次只差 8 次——**抖动幅度只要不改变期望，命中率几乎不动**。这就是取舍：抖动买到的是「时刻错开」，价格必须是「期望不变」；一旦幅度吃到平均值，你就是在用命中率换错开，而且越亏越接近 2 倍上限（λT=100 时 1.99 倍）。",
+      "code": "\"\"\"抖动幅度取错 = 平均有效期减半: 命中率与回源放大。\"\"\"\nimport random\n\nTRIALS = 200000\n\n\ndef run(lam_t, mode, seed=42):\n    \"\"\"lam_t 就是 lambda*TTL, 即一个有效期内平均来几次访问; 返回回源次数。\"\"\"\n    rng = random.Random(seed)\n    remaining = 0.0\n    miss = 0\n    for _ in range(TRIALS):\n        gap = rng.expovariate(1.0)\n        if gap < remaining:\n            remaining -= gap\n        else:\n            miss += 1\n            if mode == \"fixed\":\n                remaining = lam_t\n            elif mode == \"pm10\":\n                remaining = rng.uniform(0.9 * lam_t, 1.1 * lam_t)\n            else:\n                remaining = rng.uniform(0.0, lam_t)\n    return miss\n\n\nprint(\"%d 次访问, TTL 以 1/lambda 为单位\" % TRIALS)\nprint(\"%-10s %10s %10s %10s %14s %8s\"\n      % (\"lambda*TTL\", \"固定\", \"抖动 10%\", \"U(0,TTL)\", \"U(0,TTL) 多回源\", \"放大\"))\nfor lam_t in (2.0, 10.0, 100.0):\n    f = run(lam_t, \"fixed\")\n    p = run(lam_t, \"pm10\")\n    u = run(lam_t, \"uniform\")\n    print(\"%-10.0f %10d %10d %10d %14d %7.2fx\" % (lam_t, f, p, u, u - f, u / f))\nprint()\nprint(\"lambda*TTL=10 时: 固定 TTL 命中率 %.1f%%, U(0,TTL) 命中率 %.1f%%\"\n      % (100.0 * (1 - run(10.0, \"fixed\") / TRIALS),\n         100.0 * (1 - run(10.0, \"uniform\") / TRIALS)))",
+      "codeLang": "python",
+      "tips": [
+        "抖动用 `ttl * (0.9 + 0.2 * random.random())`：期望仍是 TTL、幅度 ±10%，实测回源 18208 次对固定的 18216 次，差 8 次。",
+        "别用 `random.uniform(0, ttl)` 当抖动：它的期望是 ttl/2，等于把缓存容量砍半，回源从 18216 涨到 33315。",
+        "抖动解决的是「同时过期」，解决不了「同时不存在」：预热时一次性写 10000 个 key，抖动只把那一秒摊成 600 秒、每秒 30 个（见第 1 节）。"
+      ],
+      "pitfalls": [
+        "把抖动写成 `ttl + random.uniform(0, ttl)`：期望变成 1.5 倍，命中率反而好看，但它同时把过期时间整体推后，内存占用涨 50%，线上 OOM 时没人会想到是抖动写反了。",
+        "在每次 `GET` 命中时重设 TTL（滑动过期）：热点 key 永不过期，冷 key 照样一起到期，雪崩一点没缓解，还把「过期」变成「必须有人访问才会过期」。",
+        "抖动只加在业务侧的 `set` 包装里，漏了预热脚本里的 `setex(key, 3600, v)`：上线后只有一部分 key 带抖动，剩下 9000 个仍在同一秒过期，监控上「抖动已上线」和「过期尖峰还在」同时成立。"
+      ]
+    },
+    {
+      "title": "雪崩、击穿、穿透的指纹不同：先看不同 key 数，再看库里返回几行",
+      "body": "三种 miss 在「回源总次数」这条曲线上长得一模一样，都是 10000 次，运维看到的只有「回源涨了」。分开它们只要两个数：**不同 key 数** 和 **DB 返回行数**。\n\n- 雪崩：10000 次回源里不同 key 10000 个，每 key 1.0 次，库里都查得到 1 行。\n- 击穿：10000 次回源只有 1 个 key（每 key 10000 次），库里查得到 1 行。\n- 穿透：同样 1 个 key、每 key 10000 次，但库里 0 行。\n\n判据因此是两问：不同 key 数 ÷ 回源次数 ≈ 1 就是雪崩；≈ 0.0001 是单个 key，再问 DB 返回 0 行就分得出击穿和穿透。时间形状也不同：60 秒窗口里雪崩是「每秒 10000 次全部落在同一秒、之后归零」的尖峰，容量不足是「持续高位」。定位时先看形状、再看 key 分布，能省掉一半误判——三种故障的修法互相无效，按错判据修就是白干。",
+      "code": "\"\"\"三种 miss 的指纹: 回源次数 / 不同 key 数 / 每 key 回源 / 库里命中行数。\"\"\"\n\n\ndef metrics(trace, rows_in_db):\n    n = len(trace)\n    distinct = len(set(trace))\n    return n, distinct, n / distinct, rows_in_db\n\n\navalanche = [\"k%05d\" % i for i in range(10000)]\nbreakdown = [\"hot:config\"] * 10000\npenetrate = [\"user:nonexistent\"] * 10000\n\nprint(\"%-8s %10s %10s %12s %10s  %s\"\n      % (\"场景\", \"回源次数\", \"不同 key\", \"每 key 回源\", \"库里命中\", \"判据\"))\nfor name, trace, rows in ((\"雪崩\", avalanche, 1), (\"击穿\", breakdown, 1), (\"穿透\", penetrate, 0)):\n    n, d, pk, hit = metrics(trace, rows)\n    if d > 1:\n        tag = \"不同 key %d 个 -> 雪崩\" % d\n    elif hit:\n        tag = \"单 key 反复 miss 且库里有 -> 击穿\"\n    else:\n        tag = \"单 key 反复 miss 且库里没有 -> 穿透\"\n    print(\"%-8s %10d %10d %12.1f %10d  %s\" % (name, n, d, pk, hit, tag))\nprint()\nprint(\"雪崩窗口 60 秒: 回源 %d 次, 每秒 %d 次, 全部落在同一秒\"\n      % (len(avalanche) * 60, len(avalanche)))",
+      "codeLang": "python",
+      "tips": [
+        "告警别只看「回源 QPS」：把它拆成回源次数和不同 key 数两个指标，两者比值就是每 key 回源次数，这个比值突变才是雪崩。",
+        "雪崩的形状是尖峰 + 断崖：每秒 10000 次只出现在一个桶里，下一个桶就归零；持续高位说明是容量不足，加抖动没用。",
+        "DB 返回 0 行是穿透的签名、返回 1 行是击穿：热点 key 被反复回源时，先去库里数一下它到底存在不存在。"
+      ],
+      "pitfalls": [
+        "把雪崩当击穿治：给单个 key 加互斥锁，10000 个不同的 key 各锁各的，回源次数一次都不减。",
+        "把穿透当雪崩治：加抖动、加预热对「查不到的 key」完全无效，只是把 10000 次 0 行查询摊开。",
+        "用总回源次数做告警阈值：正常波峰也能涨到 10000 次/秒，告警天天响；看不同 key 数和 DB 返回行数才有区分度。"
+      ]
+    }
+  ]
+}

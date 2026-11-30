@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.8.2.001",
+  "sections": [
+    {
+      "title": "502 和 504 不是你的代码写的：状态码记的是流水线上哪一站出的问题",
+      "body": "一次请求的 5xx 里，只有 500 是应用自己「正常地」回出来的。502 和 504 只能由**站在上游前面的那一层**（网关、反向代理、负载均衡）生成：它去连上游，连上了却一个字节都没收到，就回 502；连上了却等不到响应、超时了，就回 504。两个码是同一次失败的两个阶段，判据是「网关有没有从上游收到过状态行」，跟耗时的绝对值无关——慢但最终回了 200 的上游不会变成 504，快但断连的上游也不会变成 502。\n\n实测：让网关分别打「接受连接后立刻关闭」和「2 秒后才回」两个上游（超时设 0.5 秒），前者 22.8 ms 回 502，后者 512.8 ms 回 504。\n\n这两次失败里，应用侧一行日志都不会有：请求根本没到应用手上。所以看到 502 先查网关到上游的连通性（端口、容器名、健康检查、TLS 版本），看到 504 先查上游自己的处理时间；去翻应用日志是白翻。反过来说，应用要是自己回了 502，说明它正在当别人的网关——这时候该看的还是它下游的那一层。",
+      "code": "import http.client, http.server, socket, threading, time\n\nclass Slow(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        time.sleep(2.0)                      # 上游要 2 秒才回\n        try:\n            self.send_response(200)\n            self.send_header(\"Content-Length\", \"2\")\n            self.end_headers()\n            self.wfile.write(b\"ok\")\n        except OSError:                      # 客户端已经超时走了\n            pass\n    def log_message(self, *a):\n        pass\n\nslow = http.server.HTTPServer((\"127.0.0.1\", 0), Slow)\nthreading.Thread(target=slow.serve_forever, daemon=True).start()\n\ndrop = socket.socket()\ndrop.bind((\"127.0.0.1\", 0))\ndrop.listen(5)\n\ndef accept_and_close():\n    while True:\n        try:\n            conn, _ = drop.accept()\n        except OSError:\n            return\n        conn.close()                         # 收到连接，一个字节都不回\n\nthreading.Thread(target=accept_and_close, daemon=True).start()\n\ndef gateway(port, timeout):\n    t0 = time.perf_counter()\n    try:\n        c = http.client.HTTPConnection(\"127.0.0.1\", port, timeout=timeout)\n        c.request(\"GET\", \"/\")\n        r = c.getresponse()\n        r.read()\n        c.close()\n        return r.status, \"upstream answered\", (time.perf_counter() - t0) * 1000\n    except TimeoutError:\n        return 504, \"connected, never answered\", (time.perf_counter() - t0) * 1000\n    except OSError:\n        return 502, \"closed, zero bytes back\", (time.perf_counter() - t0) * 1000\n\nprint(\"upstream          code  what the gateway saw     elapsed\")\nfor label, port, to in ((\"accept+close\", drop.getsockname()[1], 1.0),\n                         (\"slow (2 s)\", slow.server_address[1], 0.5)):\n    code, why, ms = gateway(port, to)\n    print(f\"{label:<18}{code}  {why:<24}{ms:7.1f} ms\")\nslow.shutdown()\ndrop.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "判 502 还是 504，看网关有没有收到过状态行：收到过再断是 502，连响应都没等到是 504。",
+        "责任划分是惯例也是判据：500 由应用返回，502/504 由中间层返回，混用会把排查引到错的机器上。",
+        "网关的读超时应该小于上游的 P99 处理时间，否则 504 会盖住真实的慢查询，只留下「偶发超时」四个字。"
+      ],
+      "pitfalls": [
+        "把 502 当应用 bug 查：实测请求根本没到应用，应用日志里没有任何记录，查一整天都是空的。",
+        "用调大超时的办法「修复」504：从 30 秒调到 300 秒，只是把失败从 504 变成更慢的 504，上游该慢还是慢。",
+        "应用代码里手写 502：应用不是网关，返回它会让下游以为上游挂了，实际是自己的逻辑错误（该是 500 或 4xx）。"
+      ]
+    },
+    {
+      "title": "一次重定向是两次请求：301 与 302 的分岔在第二跳才显形",
+      "body": "第一跳的响应里其实有两个产物：`Location` 给下一跳的 URL，状态码本身决定「下一跳要不要重放方法和请求体」以及「这个映射要不要进缓存」。301/308 是永久：浏览器把 URL 映射写进本地缓存，第二次导航一个字节都不发；302/307 是临时：第二次照样发。\n\n实测（服务端数命中次数，客户端手工跟随重定向）：`/301` 第一次 2 跳、第二次 0 跳走缓存，应用只被问 1 次；`/302` 两次都是 2 跳，应用被问 2 次。更要命的是方法：同一个 POST（15 字节表单体）跟到 302 后面变成 GET、体 0 字节，跟在 307 后面还是 POST、体仍是 15 字节。\n\n所以「下单成功后跳支付页」用 302，等于把订单参数丢在第一跳——除非服务端把参数塞进 `Location` 的查询串，让第二跳从 URL 里重新读一遍。用 301 做临时活动页更糟：那个映射会跟着用户好几个月，活动结束后用户还在被送去旧地址。",
+      "code": "import http.server, threading\nfrom http.client import HTTPConnection\n\nhits = {\"301\": 0, \"302\": 0, \"307\": 0}\nfinal_seen = []\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self._route()\n    def do_POST(self):\n        self._route()\n    def _route(self):\n        body = self.rfile.read(int(self.headers.get(\"Content-Length\") or 0))\n        if self.path in (\"/301\", \"/302\", \"/307\"):\n            hits[self.path[1:]] += 1\n            self.send_response(int(self.path[1:]))\n            self.send_header(\"Location\", \"/final\")\n            self.send_header(\"Content-Length\", \"0\")\n            self.end_headers()\n            return\n        final_seen.append((self.command, len(body)))\n        self.send_response(200)\n        self.send_header(\"Content-Length\", \"2\")\n        self.end_headers()\n        self.wfile.write(b\"ok\")\n    def log_message(self, *a):\n        pass\n\nsrv = http.server.HTTPServer((\"127.0.0.1\", 0), H)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nport = srv.server_address[1]\n\ndef navigate(start, method, body, cache):\n    hops = 0\n    while True:\n        if start in cache:                    # 缓存命中：一个字节都不发\n            return hops, \"GET\", 0, \"cache\"\n        c = HTTPConnection(\"127.0.0.1\", port, timeout=5)\n        c.request(method, start, body=body)\n        r = c.getresponse()\n        r.read()\n        c.close()\n        hops += 1\n        if r.status in (301, 302, 303, 307, 308):\n            loc = r.getheader(\"Location\")\n            if r.status in (301, 308):\n                cache[start] = loc            # 永久重定向：写进本地缓存\n            if r.status in (301, 302, 303):\n                method, body = \"GET\", None    # 方法被重写，请求体丢在原地\n            start = loc\n            continue\n        return hops, method, len(body or b\"\"), \"network\"\n\nprint(\"start  nav  hops  method  body  source\")\nfor start in (\"/301\", \"/302\", \"/307\"):\n    cache = {}\n    for nav in (\"1st\", \"2nd\"):\n        hops, method, blen, src = navigate(start, \"POST\", b\"amount=100&id=7\", cache)\n        print(f\"{start:<7}{nav:<5}{hops:<6}{method:<8}{blen:<6}{src}\")\nprint(\"redirect responses served by app:\", hits)\nprint(\"what the final handler saw:      \", final_seen)\nsrv.shutdown()\n",
+      "codeLang": "python",
+      "tips": [
+        "重定向的两个产物分开想：`Location` 决定去哪，状态码决定「怎么去」和「记不记」。",
+        "要原样保留方法就只认 307/308；301/302/303 都可能被客户端改写成 GET，表单体随之消失。",
+        "301 是不可撤回的：映射已经进了用户浏览器缓存，回滚服务端也追不回来，只适合域名迁移这类真永久的事。"
+      ],
+      "pitfalls": [
+        "用 302 做下单后的跳转，然后在支付页报「缺少订单号」：POST 体在第 1 跳就被丢掉了，实测 15 字节变 0 字节。",
+        "用 301 做 A/B 测试或临时活动页：第二次导航 0 请求，实验停了用户还在被送去旧地址。",
+        "以为 308 只是 301 的别名：308 同样「永久」，但它承诺保留方法，301 不承诺。"
+      ]
+    },
+    {
+      "title": "401 与 403 的分界是 WWW-Authenticate 那一行，不是「有没有登录」",
+      "body": "401 和 403 都是「没让你过」，分界只有一条：响应里有没有 `WWW-Authenticate`。有它，客户端才知道该用哪种方式（Basic / Bearer / Digest）证明身份，然后带着凭证重发一次；没有它，401 在客户端看来和 403 一样是死路一条。\n\n实测用 urllib 的 `HTTPBasicAuthHandler` 打三个端点：`/private` 回 401 且带 `WWW-Authenticate: Basic realm=\"d3\"`，一共发了 **2** 次请求，第二次拿到 200 和正文；`/admin` 回 403，只发 **1** 次就抛 `HTTPError`；`/broken` 回 401 但漏了挑战头，同样只发 **1** 次就抛错——它和 403 的表现一模一样。\n\n这就是「漏一行头」的代价：登录框永远弹不出来，用户以为是自己密码错了，而你只看到一条 401。反过来，在 403 上补 `WWW-Authenticate` 也是错的：客户端会拿旧凭证反复重试，把「权限不足」变成「一直弹登录框」。",
+      "code": "import http.server, threading, urllib.error, urllib.request\n\nseen = []\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        seen.append(self.path)\n        if self.path == \"/private\":\n            if self.headers.get(\"Authorization\") == \"Basic dXNlcjpwdw==\":\n                self._ok(b\"secret\")\n            else:\n                self.send_response(401)\n                self.send_header(\"WWW-Authenticate\", 'Basic realm=\"d3\"')\n                self.send_header(\"Content-Length\", \"0\")\n                self.end_headers()\n        elif self.path == \"/admin\":           # 登录了但没权限：不带挑战\n            self.send_response(403)\n            self.send_header(\"Content-Length\", \"0\")\n            self.end_headers()\n        elif self.path == \"/broken\":          # 401 却漏了挑战头\n            self.send_response(401)\n            self.send_header(\"Content-Length\", \"0\")\n            self.end_headers()\n    def _ok(self, data):\n        self.send_response(200)\n        self.send_header(\"Content-Length\", str(len(data)))\n        self.end_headers()\n        self.wfile.write(data)\n    def log_message(self, *a):\n        pass\n\nsrv = http.server.HTTPServer((\"127.0.0.1\", 0), H)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nbase = \"http://127.0.0.1:%d\" % srv.server_address[1]\n\npm = urllib.request.HTTPPasswordMgrWithDefaultRealm()\npm.add_password(None, base, \"user\", \"pw\")\nopener = urllib.request.build_opener(urllib.request.HTTPBasicAuthHandler(pm))\n\nprint(\"path      requests  result\")\nfor path in (\"/private\", \"/admin\", \"/broken\"):\n    seen.clear()\n    try:\n        with opener.open(base + path, timeout=5) as r:\n            out = \"%d %s\" % (r.status, r.read().decode())\n    except urllib.error.HTTPError as e:\n        out = \"%d HTTPError\" % e.code\n    print(\"%-10s%-10d%s\" % (path, len(seen), out))\nsrv.shutdown()\n",
+      "codeLang": "python",
+      "tips": [
+        "401 必须带 `WWW-Authenticate`，这是 RFC 的 MUST；少了它，401 在客户端眼里就退化成 403。",
+        "需要重试的语义放 401，不需要重试的放 403——客户端的自动重试逻辑只认这两个码。",
+        "挑战头要写在响应头里，写在响应体里客户端读不到，等于没写。"
+      ],
+      "pitfalls": [
+        "接口权限不足时返回 401：前端会跳登录页，用户明明登录着却被登出，凭证被清掉。",
+        "登录失败也用 403：客户端不重试，用户永远等不到登录框。",
+        "把 401 当「密码错」直接换提示：真正的毛病可能是那个端点压根不返回挑战头。"
+      ]
+    },
+    {
+      "title": "四组最易混的组合：判据都能从响应里读出来",
+      "body": "配错状态码的人，通常不是不知道 301 是永久，而是不知道**该看哪个字段**。四组易混对的判据如下：\n\n| 组合 | 判据（看哪里） | 配错的后果 |\n|---|---|---|\n| 301 / 302 | 同一个 URL 第二次导航，请求还发不发 | 301 写进临时活动，用户几个月后仍被送去旧地址 |\n| 307 / 302 | 下一跳的 method 与请求体是否原样重放 | 支付回跳用 302，订单参数丢在第一跳 |\n| 401 / 403 | `WWW-Authenticate` 在不在 | 漏怀疑挑战头，登录框不弹；403 补挑战头，拿旧凭证死循环 |\n| 404 / 410 | 是「没有」还是「有过且永久移除」 | 用 404 表示下架，搜索引擎永远留着这条索引 |\n| 502 / 504 | 网关有没有从上游收到过状态行 | 报错指向错的机器，一半时间在查不存在的应用异常 |\n\n把判据写成代码跑一遍更直观：下面这段给 13 个真实响应分类，每个都打印「用哪个头判的」。401 两行的差别只在 `WWW-Authenticate=None` 与 `Basic realm=\"x\"`；503 两行只在 `Retry-After` 有没有值——重试时间该由服务端给，不给只能让客户端瞎猜。500 那行的 `Server=BaseHTTP/0.6 Python/3.12.10` 暴露了响应是谁生成的，是分辨 500 与 502/504 最快的线索。",
+      "code": "import http.server, threading\nfrom http.client import HTTPConnection\n\nTABLE = {\n    \"/301\": (301, {\"Location\": \"/new\"}),\n    \"/302\": (302, {\"Location\": \"/new\"}),\n    \"/307\": (307, {\"Location\": \"/new\"}),\n    \"/401\": (401, {\"WWW-Authenticate\": 'Basic realm=\"x\"'}),\n    \"/401b\": (401, {}),\n    \"/403\": (403, {}),\n    \"/404\": (404, {}),\n    \"/410\": (410, {}),\n    \"/500\": (500, {\"Content-Type\": \"application/json\"}),\n    \"/502\": (502, {\"Server\": \"nginx/1.24.0\"}),\n    \"/503\": (503, {\"Retry-After\": \"30\"}),\n    \"/503b\": (503, {}),\n    \"/504\": (504, {\"Server\": \"nginx/1.24.0\"}),\n}\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        code, headers = TABLE.get(self.path, (404, {}))\n        self.send_response(code)\n        for k, v in headers.items():\n            self.send_header(k, v)\n        self.send_header(\"Content-Length\", \"0\")\n        self.end_headers()\n    def log_message(self, *a):\n        pass\n\nsrv = http.server.HTTPServer((\"127.0.0.1\", 0), H)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\n\ndef fetch(path):\n    c = HTTPConnection(\"127.0.0.1\", srv.server_address[1], timeout=5)\n    c.request(\"GET\", path)\n    r = c.getresponse()\n    r.read()\n    c.close()\n    return r.status, dict(r.getheaders())\n\ndef classify(code, h):\n    if code in (301, 308):\n        return \"permanent\", \"Location=\" + h.get(\"Location\", \"-\"), \"cache it, never ask again\"\n    if code in (302, 303, 307):\n        return \"temporary\", \"Location=\" + h.get(\"Location\", \"-\"), \"ask again next time\"\n    if code == 401:\n        ch = h.get(\"WWW-Authenticate\")\n        return \"challenge\", \"WWW-Authenticate=\" + str(ch), \"retry with credentials\" if ch else \"no way to retry\"\n    if code == 403:\n        return \"forbidden\", \"no WWW-Authenticate\", \"do not retry\"\n    if code in (404, 410):\n        return \"missing\", \"no Location, no challenge\", \"do not retry\"\n    if code == 500:\n        return \"app error\", \"Server=\" + h.get(\"Server\", \"-\"), \"app itself failed\"\n    if code in (502, 504):\n        return \"gateway\", \"Server=\" + h.get(\"Server\", \"-\"), \"upstream failed\"\n    if code == 503:\n        ra = h.get(\"Retry-After\")\n        return \"unavailable\", \"Retry-After=\" + str(ra), \"retry after \" + ra + \"s\" if ra else \"client guesses\"\n    return \"other\", \"-\", \"-\"\n\nprint(\"path   code  class        evidence                            next\")\nfor path in TABLE:\n    code, headers = fetch(path)\n    cls, why, nxt = classify(code, headers)\n    print(\"%-7s%-6d%-13s%-36s%s\" % (path, code, cls, why, nxt))\nsrv.shutdown()\n",
+      "codeLang": "python",
+      "tips": [
+        "判据只有四个头加一个方法：`Location`、`WWW-Authenticate`、`Retry-After`、`Server`，全都能从响应里读到。",
+        "表要按「客户端接下来做什么」排，而不是按数字大小：同一个 4xx 里，401 会重试、403 不会。",
+        "5xx 里 503 最特殊：它承诺「将来可以」，所以必须带 `Retry-After`，否则客户端的退避只能靠猜。"
+      ],
+      "pitfalls": [
+        "把 404 和 410 当同义词：410 是「有过且永久移除」，可以放心从索引里删；404 不能，明天可能就有了。",
+        "只看状态码不看头就下结论：同一个 401，带不带挑战头是两条完全不同的处理路径。",
+        "给 503 不写 `Retry-After` 就上线：客户端按自己的节奏重试，流量曲线和故障时长完全脱钩。"
+      ]
+    },
+    {
+      "title": "顺序颠倒或漏一步：两个现场，日志里都只有一串 302/401",
+      "body": "**现场一：重定向环。** `/loop` 302 到自己。urllib 在第 **5** 次请求后抛 `HTTPError 302 ... would lead to an infinite loop`——5 = 1 次原始请求 + `max_repeats` 的 4 次。浏览器更宽容，要跳到 20 次上下才显示 `ERR_TOO_MANY_REDIRECTS`。如果环是 301 搭的，用户端会把这个环**缓存**下来，清缓存之前怎么改服务端都没用。\n\n**现场二：拆掉「401 带挑战就重试」这一步。** `/app` 302 到 `/login`，`/login` 回 401 带挑战。带 `HTTPBasicAuthHandler` 的 opener 一共发 **3** 次请求，第三次拿到 200 和登录表单；不带 handler 的 opener 只发 **2** 次就抛 401。同一条链、同一个服务端，差的就是「401 且带挑战 → 带凭证重发」这一步，用户看到的是错误页而不是登录页。\n\n两个现场的共同点：日志里只有一串 302/401，单看任何一条都正常，只有把请求序列列出来，断点才显形。客户端顺序固定为 1xx → 3xx → 401（带挑战才重试）→ 其它 4xx → 5xx；把 `if code >= 400: raise` 的兜底写到 401 重试前面，整条受保护的跳转链都会断在第二跳。",
+      "code": "import http.server, threading, urllib.error, urllib.request\n\nhits = {\"loop\": 0, \"app\": 0, \"login\": 0}\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        p = self.path\n        if p == \"/loop\":\n            hits[\"loop\"] += 1\n            self.send_response(302)\n            self.send_header(\"Location\", \"/loop\")\n        elif p == \"/app\":\n            hits[\"app\"] += 1\n            self.send_response(302)\n            self.send_header(\"Location\", \"/login\")\n        elif p == \"/login\":\n            hits[\"login\"] += 1\n            if self.headers.get(\"Authorization\") == \"Basic dXNlcjpwdw==\":\n                self.send_response(200)\n                self.send_header(\"Content-Length\", \"10\")\n                self.end_headers()\n                self.wfile.write(b\"login-form\")\n                return\n            self.send_response(401)\n            self.send_header(\"WWW-Authenticate\", 'Basic realm=\"d3\"')\n        else:\n            self.send_response(404)\n        self.send_header(\"Content-Length\", \"0\")\n        self.end_headers()\n    def log_message(self, *a):\n        pass\n\nsrv = http.server.HTTPServer((\"127.0.0.1\", 0), H)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nbase = \"http://127.0.0.1:%d\" % srv.server_address[1]\n\ntry:\n    urllib.request.urlopen(base + \"/loop\", timeout=5)\nexcept urllib.error.HTTPError as e:\n    print(\"loop  -> HTTPError %d  requests=%d\" % (e.code, hits[\"loop\"]))\n\npm = urllib.request.HTTPPasswordMgrWithDefaultRealm()\npm.add_password(None, base, \"user\", \"pw\")\nwith_auth = urllib.request.build_opener(urllib.request.HTTPBasicAuthHandler(pm))\n\nfor label, opener in ((\"no auth handler\", urllib.request.build_opener()),\n                      (\"with handler  \", with_auth)):\n    hits[\"app\"] = hits[\"login\"] = 0\n    try:\n        with opener.open(base + \"/app\", timeout=5) as r:\n            out = \"%d %s\" % (r.status, r.read().decode())\n    except urllib.error.HTTPError as e:\n        out = \"%d HTTPError\" % e.code\n    print(\"%s -> %s  requests=%d\" % (label, out, hits[\"app\"] + hits[\"login\"]))\nsrv.shutdown()\n",
+      "codeLang": "python",
+      "tips": [
+        "把请求序列打出来：只有最后一跳的状态码会进访问日志，中间的 302 得靠客户端的重定向记录才看得见。",
+        "重定向环在监控里是有形态的：单 URL 的 3xx 计数暴涨、`Location` 指回自己，两条同时出现基本可以确定。",
+        "客户端处理顺序固定为 1xx → 3xx → 401（带挑战才重试）→ 其它 4xx → 5xx，兜底分支必须最后。"
+      ],
+      "pitfalls": [
+        "把 `if code >= 400: raise` 写在 401 重试之前：实测同一条 302→401 的链，顺序对时发 3 次拿到登录页，颠倒后发 2 次就报错。",
+        "只改服务端不通知用户清缓存：301 的环已经进了浏览器缓存，改完仍然转圈。",
+        "以为客户端会无限跟随重定向：urllib 到第 5 次就放弃，浏览器到 20 次上下也放弃，超出的部分全变成用户看到的错误页。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.6.2.001",
+  "sections": [
+    {
+      "title": "判据：把同一请求重发一次，看结论会不会变",
+      "body": "判断状态码属于 4xx 还是 5xx，不用背清单：**把同一个请求逐字节重发，看结论会不会变**。结论封死不动，说明服务端根本没打算处理它，理由长在请求上；结论会变，说明服务端或上游的状态变了，理由不在请求上。\n\n实测：把 `GET /order/42` 连发 3 次，服务器里只有一个计数器在动。返回 400 的路径三次都是 `[400, 400, 400]`，去重 1 种；返回 503 的是 `[503, 503, 200]`，去重 2 种；返回 429 的也是 `[429, 429, 200]`，去重 2 种。\n\n这暴露了判据的边界：**4xx 里有两个挂在时间窗上的例外**——408 与 429，重发同样会变，但说的仍是「请求方该改」，改的是发送时机。所以判据要升级成：**改请求（路径、参数、头部、凭证、节奏）能解决的是 4xx；必须改服务端（代码、依赖、超时、容量）才能解决的是 5xx**。重发测试只是它的快速近似。",
+      "code": "import http.client, threading\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n\nSTATE = {\"mode\": \"400\", \"n\": 0}\n\nclass H(BaseHTTPRequestHandler):\n    def log_message(self, *a):\n        pass\n    def do_GET(self):\n        STATE[\"n\"] += 1\n        mode, n = STATE[\"mode\"], STATE[\"n\"]\n        if mode == \"400\":\n            code = 400                    # 请求本身不合格，服务端连解析都不做\n        elif mode == \"503\":\n            code = 503 if n < 3 else 200  # 第 3 次依赖才恢复，与请求无关\n        else:\n            code = 429 if n < 3 else 200  # 4xx 里的时间窗例外：窗口一过就放行\n        body = b\"ok\"\n        self.send_response(code)\n        self.send_header(\"Content-Length\", str(len(body)))\n        if code in (429, 503):\n            self.send_header(\"Retry-After\", \"0\")\n        self.end_headers()\n        self.wfile.write(body)\n\nsrv = ThreadingHTTPServer((\"127.0.0.1\", 0), H)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nport = srv.server_address[1]\n\ndef replay(mode, k=3):\n    STATE[\"mode\"], STATE[\"n\"] = mode, 0\n    seen = []\n    for _ in range(k):\n        c = http.client.HTTPConnection(\"127.0.0.1\", port, timeout=3)\n        c.request(\"GET\", \"/order/42\")     # 每次都逐字节相同的请求\n        r = c.getresponse()\n        seen.append(r.status)\n        r.read()\n        c.close()\n    return seen\n\nprint(\"same GET /order/42, resent 3 times, server state is the only thing that moves\")\nfor mode in (\"400\", \"503\", \"429\"):\n    s = replay(mode)\n    print(f\"  server={mode} -> {s}  distinct_status={len(set(s))}\")\nsrv.shutdown()\n",
+      "codeLang": "python",
+      "tips": [
+        "判据只有一句：修请求能解决的是 4xx，修服务端才能解决的是 5xx；「连发三次看结果变不变」是它的快速近似。",
+        "408 与 429 是 4xx 里挂在时间窗上的两个例外：重发会变，但改的仍然是请求的时机，不是服务端代码。",
+        "重发测试要求逐字节相同的请求，并且要能控制服务端状态怎么变，否则你测到的是服务器的心情，不是状态码的归属。"
+      ],
+      "pitfalls": [
+        "把「重发后变 200」当成「5xx 一律可重试」：可重试的前提是请求幂等，POST 下单重发三次会生成三张单，实测里服务端只是被多计了一次数，真实系统里那是三笔钱。",
+        "看到 429 就断定「这是服务端限流，归 5xx 管」：429 的第一位是 4，修复动作在客户端（退避、降速），记进服务端故障面板会盖掉真实的容量问题。",
+        "用「重发没变」反推 4xx 时忘了 401：不带凭证重发三次都 401，但补上凭证就 200——结论变不变取决于你改不改请求，所以判据要问「能不能靠改请求修好」，不是「原样重发」。"
+      ]
+    },
+    {
+      "title": "第一位数字定类，第二位定「缺哪一样」",
+      "body": "三位数字是字段不是编号：第一位是**类**（谁的问题），第二位是**子类**（缺哪一样），第三位只是序号。4xx 的第二位几乎都在说「请求里缺了什么」：401 缺身份、403 缺权限、404 缺资源、405 缺方法、409 缺一致的前置状态、413 太大、415 类型不对。\n\n数一遍码表（本机 python 3.12.10 的 `http.client.responses`）：登记 **62** 个，1xx 4 个、2xx 10 个、3xx 8 个、**4xx 29 个**、5xx 11 个。4xx 占了近一半——请求能错的花样远多于服务端能坏的花样，边界题也都挤在这一侧。\n\n第二位还能定排查顺序：同一接口先报 415 再报 400，说明类型这一层被挡、语义那一层还没走到，此时改业务参数是白改。\n\n登记表不是白名单：`420`、`499`、`599` 查不到，照样能发到线上（协议只要求三位数字），客户端拿到 599 也按 5xx 处理。「查不到」只等于「名字没被收录」。",
+      "code": "import collections, http.client, sys\n\nreg = http.client.responses\nby = collections.Counter(int(k) // 100 for k in reg)\nprint(\"python\", sys.version.split()[0], \"registers\", len(reg), \"codes\")\nfor h in sorted(by):\n    print(f\"  {h}xx  {by[h]:>2} codes\")\nprint(\"4xx:\", [int(k) for k in sorted(reg) if 400 <= int(k) < 500])\nprint(\"5xx:\", [int(k) for k in sorted(reg) if 500 <= int(k) < 600])\nfor k in (201, 204, 301, 304, 400, 401, 403, 404, 418, 429, 500, 502, 503, 504):\n    print(f\"  {k} -> {reg.get(k, 'unregistered')}\")\nprint(\"unregistered but legal on the wire:\", [k for k in (420, 499, 599) if k not in reg])\n",
+      "codeLang": "python",
+      "tips": [
+        "先看第一位判归属，再看第二位判「缺什么」，不要背整张表。",
+        "登记表不是白名单：420/499/599 查不到，但协议允许任何三位数字，第一位仍然决定类。",
+        "4xx 有 29 个、5xx 只有 11 个，这个比例说明边界题为什么都挤在 4xx 一侧。"
+      ],
+      "pitfalls": [
+        "把 3xx 当错误：301/302/304 都是「还要再走一步」，不是失败；把 304 记进错误率看板，缓存命中会被算成故障。",
+        "把 418、451 这类冷门码当成编造的：它们都在登记表里（418 I'm a Teapot、451 Unavailable For Legal Reasons），拿「没见过」当「不合法」。",
+        "只看第一位就下结论「5xx 一定是服务端代码有 bug」：502/504 的代码可能一行没错，错在超时配置和上游。"
+      ]
+    },
+    {
+      "title": "客户端库按具体哪一位行动，不按分类行动",
+      "body": "分类是给人看的，客户端库看的是**具体哪一位**。urllib 只有一条判断：`200 <= code < 300` 就正常返回，其余一律抛 `HTTPError`——它根本不区分 4xx 和 5xx。实测 6 条路由：\n\n- `/created` 发 201 → 正常返回，`final=201`，body 9 字节；`/empty` 发 204 → 正常返回，body 0 字节。\n- `/moved` 发 301 → 库自动跟随到 `/final`，客户端看到的 `final=200`，**301 在客户端代码里根本没出现过**。\n- `/notmod` 发 304 → 抛 `HTTPError code=304`。304 的语义是「没改，用你缓存的那份」，不是错误，但第一位是 3，库照样当异常抛。\n- `/boom` 发 500 抛 `HTTPError code=500`，`/missing` 发 404 抛 `HTTPError code=404`，两者的处理路径一模一样。\n\n所以只写 `except HTTPError` 的「4xx/5xx 分流」其实什么都没分流，必须读 `e.code` 再判断。反过来说，拿「库抛异常了」当「服务端出错了」，是 5xx 误判最常见的来源：在异常这一层，404 和 500 长得一样。\n\n另一个反向的坑：204 与 304 都没有 body，别把「空响应体」当失败信号。",
+      "code": "import threading, urllib.error, urllib.request\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n\nROUTES = {\n    \"/created\": (201, b'{\"id\": 7}', {\"Location\": \"/items/7\"}),\n    \"/empty\":   (204, b\"\", {}),\n    \"/moved\":   (301, b\"\", {\"Location\": \"/final\"}),\n    \"/notmod\":  (304, b\"\", {}),\n    \"/final\":   (200, b\"final\", {}),\n    \"/boom\":    (500, b\"upstream died\", {}),\n}\nSENT = {}\n\nclass H(BaseHTTPRequestHandler):\n    def log_message(self, *a):\n        pass\n    def do_GET(self):\n        code, body, extra = ROUTES.get(self.path, (404, b\"no\", {}))\n        SENT[self.path] = code\n        self.send_response(code)\n        for k, v in extra.items():\n            self.send_header(k, v)\n        self.send_header(\"Content-Length\", str(len(body)))\n        self.end_headers()\n        if body:\n            self.wfile.write(body)\n\nsrv = ThreadingHTTPServer((\"127.0.0.1\", 0), H)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nbase = f\"http://127.0.0.1:{srv.server_address[1]}\"\n\nfor path in (\"/created\", \"/empty\", \"/moved\", \"/notmod\", \"/boom\", \"/missing\"):\n    sent = ROUTES.get(path, (404,))[0]\n    try:\n        with urllib.request.urlopen(base + path, timeout=3) as r:\n            data = r.read()\n            print(f\"GET {path:>8}  sent={sent}  ok  final={r.status}  end_of_url={r.geturl().rsplit('/', 1)[-1]}  bytes={len(data)}\")\n    except urllib.error.HTTPError as e:\n        body = e.read()\n        print(f\"GET {path:>8}  sent={sent}  raise HTTPError code={e.code}  bytes={len(body)}\")\nsrv.shutdown()\n",
+      "codeLang": "python",
+      "tips": [
+        "库按 200<=code<300 二分，不按 4xx/5xx 分流；要分流必须自己读 e.code。",
+        "重定向在客户端代码里是隐形的：301 被跟随之后，你看到的 status 是最后一跳的 200。",
+        "304 语义上是成功（用缓存），但第一位是 3，多数库会当异常抛；判断成功要看码，不能看有没有抛异常。"
+      ],
+      "pitfalls": [
+        "用 except HTTPError 当「服务端出错」的信号：404 和 500 在异常层一模一样，实测两者只给出 code。",
+        "把 201 当失败：201 属于 2xx，body 里还有 Location 指向新资源（实测 9 字节 body），前端因为「没拿到 200」把它当异常处理。",
+        "相信「重定向一定会出现在日志里」：实测 301 被跟随，客户端只看到 final=200、URL 末尾变成 final，中间那一跳不记录就永久丢失。"
+      ]
+    },
+    {
+      "title": "401、403、404：三种「拿不到」，修复动作完全不同",
+      "body": "三个码都说「你没拿到东西」，但修复动作不同。判据一句话：**换一份凭证能不能解决？**\n\n- 401：服务端不知道你是谁，响应**必须**带 `WWW-Authenticate`（浏览器据此弹登录框），不带这个头的 401 本身就是不合格的响应。实测不带凭证请求 `/admin`，三次都是 401，且 3/3 次带 `WWW-Authenticate`；换成不存在的令牌 `tok-bad`，同样三次 401、3/3 带挑战。\n- 403：服务端知道你是谁，但你这个身份不许，补凭证没用，要改授权。实测带合法但只有 viewer 权限的令牌请求 `/admin`，三次全是 403，`WWW-Authenticate` 出现 0/3 次；同一个令牌请求 `/reports` 却是 200——403 是「这个身份对这个资源」，不是「这个身份」。\n- 404：这个地址下没有东西；安全实践里也常用它遮盖 403，避免泄露「资源存在」。\n\n**最容易记混的是 401 与 403**，而且它是**记忆陷阱**，不是机制误解：两者由同一个鉴权中间件产生，只在「凭证无效」与「凭证有效但权限不足」处二分，坏在中文里两个词都被译成「未授权/无权限」。\n\n代价很具体：前端把 403 当「未登录」跳登录页，登录后 403 依旧，于是无限登录循环，日志里只有 401/403 交替。区分成本很低：有 `WWW-Authenticate` 就是 401。",
+      "code": "import http.client, threading\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n\nTOKENS = {\"tok-admin\": \"admin\", \"tok-guest\": \"viewer\"}\n\nclass H(BaseHTTPRequestHandler):\n    def log_message(self, *a):\n        pass\n    def do_GET(self):\n        auth = self.headers.get(\"Authorization\", \"\")\n        token = auth[len(\"Bearer \"):] if auth.startswith(\"Bearer \") else \"\"\n        role = TOKENS.get(token)\n        extra = {}\n        if self.path == \"/nope\":\n            code = 404\n        elif role is None:\n            code = 401                       # 不知道你是谁\n            extra[\"WWW-Authenticate\"] = 'Bearer realm=\"acme\"'\n        elif self.path == \"/admin\" and role != \"admin\":\n            code = 403                       # 知道你是谁，但不许\n        else:\n            code = 200\n        body = b\"x\"\n        self.send_response(code)\n        for k, v in extra.items():\n            self.send_header(k, v)\n        self.send_header(\"Content-Length\", str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n\nsrv = ThreadingHTTPServer((\"127.0.0.1\", 0), H)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nport = srv.server_address[1]\n\ndef hit(path, token=None, times=1):\n    seen, chal = [], 0\n    for _ in range(times):\n        c = http.client.HTTPConnection(\"127.0.0.1\", port, timeout=3)\n        hdrs = {\"Authorization\": \"Bearer \" + token} if token else {}\n        c.request(\"GET\", path, headers=hdrs)\n        r = c.getresponse()\n        seen.append(r.status)\n        chal += 1 if r.getheader(\"WWW-Authenticate\") else 0\n        r.read()\n        c.close()\n    return seen, chal\n\ncases = [(\"/admin\", None), (\"/admin\", \"tok-bad\"), (\"/admin\", \"tok-guest\"),\n         (\"/admin\", \"tok-admin\"), (\"/reports\", \"tok-guest\"), (\"/nope\", \"tok-admin\")]\nprint(\"path       token        status  WWW-Authenticate  resend x3 distinct\")\nfor path, tok in cases:\n    seen, chal = hit(path, tok, 3)\n    print(f\"{path:<10} {str(tok):<12} {seen[0]:<7} {chal:>3}/3             {len(set(seen))}\")\nsrv.shutdown()\n",
+      "codeLang": "python",
+      "tips": [
+        "401 看「换凭证能不能修好」，403 看「改权限能不能修好」；补凭证没用就是 403。",
+        "401 必须带 WWW-Authenticate，不带就是不合格的响应；靠这个头区分 401/403，比靠记忆可靠。",
+        "403 是「这个身份对这个资源」，同一个令牌对 /reports 是 200、对 /admin 是 403，不要把它当全局状态缓存。"
+      ],
+      "pitfalls": [
+        "前端把 403 也当「未登录」跳登录页：用户登录后 403 依旧，形成无限登录循环。",
+        "安全策略上把 403 统一改成 404 却忘了同步文档：调用方按「资源不存在」排查，永远找不到权限配置。",
+        "用重试掩盖 401：令牌过期后重发三次仍是 401（实测 3/3），重试只是把过期凭证多送三遍给服务端。"
+      ]
+    },
+    {
+      "title": "5xx 说的是上游，重试的收益只在这一侧",
+      "body": "502 和 504 尤其容易被读成「我们服务器崩了」，其实说的是**上游**：502 是网关收到的上游响应不像 HTTP（连不上，或回了一堆垃圾字节），504 是等上游等到超时，只有 500 才是「我自己的代码抛了」。\n\n实测：让网关请求一个只会回 `this is not an http response` 的端口，得到 **502**，耗时 23 ms；让它用 0.1 s 超时等一个要睡 0.35 s 的上游，得到 **504**，108 ms；把超时放宽到 0.6 s，同一个上游返回 **200**，367 ms——修复动作在超时配置或上游容量，客户端一行都不用改。\n\n重试的收益也只在这一侧：同一个 400 连发 5 次仍全是 400，本地只烧 3 ms；同一个 504 连发 5 次仍全是 504，烧掉 538 ms，还把上游排队压得更深。真实症状是给 400 配指数退避，一次输错变成 4 次请求，故障时 QPS 放大 4 倍。\n\n还有一条真正的**机制误解**：把「4xx = 不要重试」当定律。429 带 `Retry-After`、408 都是叫你等一会儿再来——重试有窗口，不是没意义。",
+      "code": "import http.client, socket, threading, time\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n\ngarbage = socket.socket()\ngarbage.bind((\"127.0.0.1\", 0))\ngarbage.listen(8)\nGARBAGE = garbage.getsockname()[1]\n\ndef serve_garbage():\n    while True:\n        try:\n            conn, _ = garbage.accept()\n        except OSError:\n            return\n        try:\n            conn.recv(4096)\n            conn.sendall(b\"this is not an http response\\r\\n\\r\\n\")\n            time.sleep(0.05)\n        except OSError:\n            pass\n        finally:\n            conn.close()\n\nthreading.Thread(target=serve_garbage, daemon=True).start()\n\nclass H(BaseHTTPRequestHandler):\n    def log_message(self, *a):\n        pass\n    def do_GET(self):\n        path, _, qs = self.path.partition(\"?\")\n        q = dict(p.split(\"=\") for p in qs.split(\"&\")) if qs else {}\n        inner = self.server.server_address[1]\n        if path == \"/fast\":\n            code, body = 200, b\"ok\"\n        elif path == \"/slow\":\n            time.sleep(0.35)\n            code, body = 200, b\"ok\"\n        elif path == \"/proxy\":\n            try:\n                c = http.client.HTTPConnection(\"127.0.0.1\", inner, timeout=float(q.get(\"t\", \"0.1\")))\n                c.request(\"GET\", \"/slow\")\n                r = c.getresponse()\n                r.read()\n                c.close()\n                code, body = r.status, b\"ok\"\n            except (socket.timeout, TimeoutError):\n                code, body = 504, b\"upstream timeout\"    # 等上游，等到超时\n        elif path == \"/garbage\":\n            try:\n                c = http.client.HTTPConnection(\"127.0.0.1\", GARBAGE, timeout=2)\n                c.request(\"GET\", \"/x\")\n                r = c.getresponse()\n                code, body = r.status, b\"?\"\n            except (http.client.HTTPException, OSError):\n                code, body = 502, b\"upstream sent junk\"  # 上游连不上 / 回的不是 HTTP\n        else:\n            code, body = 400, b\"bad path\"\n        self.send_response(code)\n        self.send_header(\"Content-Length\", str(len(body)))\n        self.end_headers()\n        try:\n            self.wfile.write(body)\n        except (BrokenPipeError, ConnectionAbortedError):\n            pass\n\nsrv = ThreadingHTTPServer((\"127.0.0.1\", 0), H)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nport = srv.server_address[1]\n\ndef once(path):\n    t0 = time.perf_counter()\n    c = http.client.HTTPConnection(\"127.0.0.1\", port, timeout=5)\n    c.request(\"GET\", path)\n    r = c.getresponse()\n    r.read()\n    c.close()\n    return r.status, (time.perf_counter() - t0) * 1000\n\ndef best(path, k=3):\n    return sorted(once(path) for _ in range(k))[0]\n\nprint(\"route          status  class    ms\")\nfor p in (\"/fast\", \"/proxy\", \"/proxy?t=0.6\", \"/garbage\", \"/nope\"):\n    st, ms = best(p)\n    print(f\"{p:<14} {st:>6}  {st // 100}xx  {ms:>6.0f}\")\n\nfor p, k in ((\"/nope\", 5), (\"/proxy\", 5)):\n    st, ms = best(p, k)\n    print(f\"{p:<14} resent x{k} -> every answer {st}, {ms * k:>5.0f} ms spent, still {st}\")\nsrv.shutdown()\ngarbage.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "502 问「上游回的像我认识的吗」，504 问「我等够了吗」；两者的修复位置都在网关和上游，不在调用方。",
+        "重试只对幂等请求、且只对 5xx/408/429 有意义；400 重发 5 次仍是 400，实测只烧 3 ms，但请求量被放大 5 倍。",
+        "504 的第一反应是量上游耗时再定超时，而不是把超时调大到「不报错」——调到 0.6 s 后 200 了，367 ms 的延迟还在。"
+      ],
+      "pitfalls": [
+        "把 504 归到客户端超时去加前端 loading 动画：服务端 108 ms 就返回了 504，前端等多久都没用。",
+        "对非幂等的 POST 做 5xx 重试：网关超时的时候请求可能已经在服务端执行完，重试等于重复下单。",
+        "把 5xx 的重试次数调大当成「提高可用性」：实测 5 次 504 花 538 ms，全部落空，还把上游排队压得更深。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.6.8.001",
+  "sections": [
+    {
+      "title": "平均 O(1) 与最坏 O(n) 是同一个 dict 的两种 key：比较次数从 0 走到 n",
+      "body": "同一个 `dict`、同一行 `key in d`，成本完全由 key 的哈希分布决定。做一个 `__hash__` 恒返回 0 的假 key 塞进 2048 个，字典只能沿着同一条链逐个 `__eq__`：查一个不存在的 key，比较次数**恰好等于 n**（实测 n=256/1024/2048 -> 256/1024/2048 次，16.7/68.4/139.7 µs，随 n 线性涨）。换成均匀哈希的同一个类，命中只要 1 次比较、未命中撞到空槽是 0 次，2048 个 key 查一次 0.10 µs——差约 1400 倍，而表、代码、数据量一个字没改。\n\n所以判据只有一句：**看桶里那条链的长度是不是常数**。是常数 -> 平均 O(1)；能被人构造出长链（哈希全等，或者对手知道你的哈希函数）-> 最坏 O(n)。「哈希表查找 O(1)」里藏着「哈希均匀」这个前提，题面会省掉它，答题时不能省。\n\n这不是「Python 实现得不好」：链长一旦到 8，Java 8 的 HashMap 就把桶转成红黑树，最坏压到 O(log n)；Python 的 dict 用开放寻址，没有这层保护，实测就是 n 次比较。",
+      "code": "\nimport sys, timeit\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\nCMP = [0]\n\nclass Key:\n    __slots__ = (\"v\",)\n    def __init__(self, v): self.v = v\n    def __hash__(self): return 0                 # 全部撞进同一个桶\n    def __eq__(self, o):\n        CMP[0] += 1                              # 每比较一次 key 记一笔\n        return self.v == o.v\n\nclass EvenKey(Key):\n    def __hash__(self): return hash(self.v)      # 均匀分布\n\ndef cost(cls, n):\n    d = {cls(i): i for i in range(n)}\n    probe = cls(n)                               # 查一个不存在的 key\n    CMP[0] = 0\n    probe in d\n    c = CMP[0]                                   # 先取计数，再计时\n    t = min(timeit.repeat(lambda: probe in d, number=1, repeat=5)) * 1e6\n    return c, t\n\nprint(\"same dict, same 'key in d' line, only the keys differ\")\nfor n in (256, 1024, 2048):\n    c, t = cost(Key, n)\n    print(f\"all-equal hash  n={n:>5}  comparisons={c:>5}  {t:>8.1f} us\")\nc, t = cost(EvenKey, 2048)\nprint(f\"evenly spread   n= 2048  comparisons={c:>5}  {t:>8.2f} us\")\n",
+      "codeLang": "python",
+      "tips": [
+        "证据是「链长是不是常数」，不是「跑得快不快」：先数比较次数（256/1024/2048 恰好等于 n），再看时间。",
+        "验证自己的哈希表，用 `__hash__` 恒返回 0 的假 key 就够了——平均情况一秒变最坏情况。",
+        "命中要 1 次比较、未命中撞空槽是 0 次：只用命中的 key 做基准，会低估碰撞的代价。"
+      ],
+      "pitfalls": [
+        "把「哈希平均 O(1)」记成「哈希 O(1)」：Java 8 靠红黑树把最坏压到 O(log n)，Python 的 dict 没有这层，实测最坏就是 n 次比较。",
+        "用随机 key 压测完就断言「dict 永远快」：随机 key 恰好是均匀分布，等于只测了最好情况。",
+        "以为「碰撞了不过是慢一点」：n=2048 时单次查询 139.7 µs，比均匀分布的 0.10 µs 慢约 1400 倍，单线程 qps 从千万级掉到七千。"
+      ]
+    },
+    {
+      "title": "二分查找的 log 是数出来的：log2(n) 次取值，每次砍掉一半候选",
+      "body": "二分查找的 log 可以直接数：给序列套一层 `__getitem__` 计数器，`bisect_left` 每取一格记一笔。n=8/1024/1048576 分别取 **3/10/20** 次，正好等于 log2(n)——n 涨 13 万倍，取值只多 17 次。线性扫描在同一个 n=1024 上命中中间元素要 **513** 次比较，是二分的 **51 倍**；n 翻倍，线性翻倍，二分只多 1 次。时间上 1e6 元素的 `in` 是 4761.4 µs，`bisect` 是 0.13 µs。\n\n判据：**这一次比较能不能砍掉一半候选**。能 -> log；只能排除一个 -> n。而「砍半」要两个前提同时成立：数据**有序**（否则砍掉的那半可能正藏着答案）、**能随机访问**（链表取中点是 n/2 步，二分退化成 O(n log n)，还不如扫一遍）。\n\n无序表上跑二分不会报错，这才是它最坑的地方：把 1000 个元素的表打乱后 `bisect_left(1500)` 返回下标 16，`data[16]` 是 2913，而 1500 确实在表里。查到了、答案是错的、没有任何异常。",
+      "code": "\nimport bisect, sys, timeit\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\nclass CountingSeq:\n    __slots__ = (\"d\", \"cmp\")\n    def __init__(self, d): self.d = d; self.cmp = 0\n    def __len__(self): return len(self.d)\n    def __getitem__(self, i):\n        self.cmp += 1                            # 每取一格记一笔\n        return self.d[i]\n\ndef bisect_cmp(n):\n    data = list(range(0, 3 * n, 3))              # 有序、互不相同\n    s = CountingSeq(data)\n    bisect.bisect_left(s, data[n // 2])\n    return s.cmp\n\ndef scan_cmp(n):\n    data = list(range(n))\n    tgt = data[n // 2]\n    cnt = 0\n    for v in data:                               # 每次只能排除一个\n        cnt += 1\n        if v == tgt:\n            break\n    return cnt\n\nprint(\"half the candidates per step vs one per step, counted not timed\")\nfor n in (8, 1024, 1 << 20):\n    print(f\"n={n:>8}  bisect cmp={bisect_cmp(n):>3}  log2(n)={n.bit_length() - 1:>2}\")\nprint(f\"n=    1024  linear cmp={scan_cmp(1024):>3}  bisect cmp={bisect_cmp(1024):>3}\")\n\nbig = list(range(1_000_000))\ndef us(fn, num):\n    return min(timeit.repeat(fn, number=num, repeat=5)) / num * 1e6\nprint(f\"1e6 'in' on list     {us(lambda: 999_999 in big, 20):>9.1f} us\")\nprint(f\"1e6 bisect on sorted {us(lambda: bisect.bisect_left(big, 999_999), 20000):>9.2f} us\")\n",
+      "codeLang": "python",
+      "tips": [
+        "数比较次数比计时可靠：时间受缓存影响能差几倍，比较次数是确定的 3/10/20。",
+        "「有序 + 随机访问」缺一不可：链表上二分每次取中点要 O(n/2) 步，总账 O(n log n)，不如扫一遍。",
+        "排序是 O(n log n) 的前置成本，只有查询次数足够多才回本（末节给了 53 次的临界点）。"
+      ],
+      "pitfalls": [
+        "把无序数据直接喂 `bisect`：不抛异常，返回错位下标（实测 idx=16 指向 2913），下游拿到「查到了但答案是错的」。",
+        "在迭代器或生成器上写二分：它们没有 `__getitem__`，`bisect` 直接 TypeError；链表能取中点但取一次是 O(n)。",
+        "把 `bisect_left` 的返回值当成「一定命中」：它只保证插入位置，命中与否要自己回查 `data[i] == tgt`。"
+      ]
+    },
+    {
+      "title": "按下标 O(1) 的物理前提：元素等大且连续，地址一步就能算出来",
+      "body": "按下标访问是 O(1)，因为地址能一步算出来：`addr = base + k * 8`，式子里没有 n。链表没有这个式子，只有 `next` 指针，取第 k 个必须走 k 步。10 万节点的链实测：取第 0/50000/99999 个分别走 **0/50000/99999** 步，与 k 严格相等；同一位置 `lst[k]` 27.0 ns，`walk(k)` 1350161.0 ns，**50006 倍**。\n\n判据：**给了位置，能不能一步算出地址**。能（三件事同时成立：元素等大、连续存放、不搬家）-> O(1)；不能（下一格的地址存在上一格里，只能跟指针）-> O(k)。\n\n注意 50006 倍不是「链表慢」，而是「这一步在链表上根本不是同一种操作」。链表在它擅长的操作上是 O(1)：头插、已知节点后插入都只改两个指针；数组做同样的事要搬后面所有元素。所以「哪个快」必须连着操作一起说，脱离操作谈结构没有答案。",
+      "code": "\nimport sys, timeit\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\nclass Node:\n    __slots__ = (\"v\", \"nxt\")\n    def __init__(self, v):\n        self.v = v\n        self.nxt = None\n\nN = 100_000\nhead = None\nfor v in range(N - 1, -1, -1):                   # 头插建表，每个 O(1)\n    nd = Node(v)\n    nd.nxt = head\n    head = nd\n\ndef walk(k):\n    nd, hops = head, 0\n    while hops < k:                              # 只能一格一格跟指针\n        nd = nd.nxt\n        hops += 1\n    return nd.v, hops\n\nlst = list(range(N))\nfor k in (0, 50_000, 99_999):\n    v, hops = walk(k)\n    assert v == lst[k]\n    print(f\"k={k:>6}  list: base+k*8, arith=2, cmp=0 | chain: hops={hops:>6}\")\n\ndef ns(fn, num=200):\n    return min(timeit.repeat(fn, number=num, repeat=5)) / num * 1e9\n\nk = 50_000\na, b = ns(lambda: lst[k]), ns(lambda: walk(k))\nprint(f\"lst[{k}] = {a:>8.1f} ns | walk({k}) = {b:>10.1f} ns | {b / a:.0f}x\")\n",
+      "codeLang": "python",
+      "tips": [
+        "判据问「地址怎么来」：算出来的叫数组，跟指针走出来的叫链表。",
+        "用 hops 计数（走几步）代替计时：k=50000 就是 50000 步，机械可复算，不受机器和缓存影响。",
+        "链表一旦把 `__getitem__` 实现成走 k 步，`for i in range(n): s += lst[i]` 就是 O(n^2)——小数据无感，十万条时卡住。"
+      ],
+      "pitfalls": [
+        "把「链表也是线性结构」推成「按下标也快」：10 万节点取第 50000 个要 50000 步、1350161.0 ns，是数组的 5 万倍。",
+        "用 `list` 模拟链表做中间插入：`lst.insert(50000, x)` 要搬后面 5 万个指针（400000 字节），链表只改两个指针。",
+        "以为 Python 的 `list` 元素连续：连续的是 8 字节指针，对象散在堆上；真正的连续内存是 `array('i')`、`bytes`。"
+      ]
+    },
+    {
+      "title": "最容易记混的一条：查找 O(1) 说的是给了位置，不是给了值",
+      "body": "这是全篇最容易记混的一条，而且它是**记忆陷阱**，不是机制误解：题库和速查表把「数组查找 O(1)」压成一行，读者把「查找」当成一个动作背下来，忘了它有两个完全不同的入口。\n\n- `lst[k]`：你**给了位置**，地址 = base + k*8，2 次算术、0 次比较。\n- `v in lst` 或 `lst.index(v)`：你**只给了值**，没有任何算术能定位它，只能逐个比：n=100000 时找最后一个要 **100000** 次比较（实测）。\n\n同一句「查找」，一个 O(1) 一个 O(n)，差 10 万倍。判据一句话：**问自己有没有把位置交出去**。交了 -> O(1)；没交 -> 必须比较，至少 O(n)，只有数据有序才能靠二分降到 log n。\n\n同一个陷阱的第二个受害者是「链表头插 O(1)」：搬到 `list.insert(0, x)` 上就是 O(n)，要把后面 n 个指针整体后移。实测 n=1e4/1e5/1e6 是 3.5/82.7/2131.1 µs，而 `deque.appendleft` 是 0.10/0.30/2.20 µs：前者随 n 涨约 600 倍，后者基本不动。",
+      "code": "\nimport sys, time\nfrom collections import deque\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\nN = 100_000\nlst = list(range(N))\ntgt = N - 1\ncnt = 0\nfor v in lst:                                    # 只给值：只能一个个比\n    cnt += 1\n    if v == tgt:\n        break\nprint(f\"value only: found {tgt} after {cnt} comparisons (n={N})\")\nprint(f\"position  : lst[{N - 1}] = {lst[N - 1]}, arith=2, comparisons=0\")\n\ndef once(mk, op, reps=7):\n    ts = []\n    for _ in range(reps):\n        x = mk()\n        t0 = time.perf_counter()\n        op(x)\n        ts.append(time.perf_counter() - t0)\n    return min(ts) * 1e6\n\nfor n in (10_000, 100_000, 1_000_000):\n    a = once(lambda: list(range(n)), lambda x: x.insert(0, -1))\n    b = once(lambda: deque(range(n)), lambda x: x.appendleft(-1))\n    print(f\"n={n:>8}  list.insert(0,x)={a:>9.1f} us  deque.appendleft={b:>7.2f} us  list moved={8 * n} B\")\n",
+      "codeLang": "python",
+      "tips": [
+        "判据是「位置有没有交出去」，不是「这个结构叫什么」：同一个 list 上两个入口能差 10 万倍。",
+        "`insert(0, x)` 的成本能算：移动 (n-1) 个指针 = 8n 字节，n=1e6 就是 8 MB 内存搬移。",
+        "Python 的 `list` 不是链表，「课本说链表头插 O(1)」不会让 `list.insert(0)` 变成 O(1)。"
+      ],
+      "pitfalls": [
+        "把「数组 O(1)」套到 `in` / `index` / `remove` 上：n=1e5 一次 410.6 µs，十次就 4 ms，P99 直接翻倍。",
+        "用 `list.pop(0)` 写 BFS 队列：每次弹头搬 n 个指针，10 万节点比 `deque.popleft` 慢两个数量级。",
+        "拿「链表头插 O(1)」去优化 `list.insert(0)`：这是记忆陷阱的连锁反应，改完不多快，还多一次 realloc。"
+      ]
+    },
+    {
+      "title": "三段误判的实测后果：410 µs 的 in list、2131 µs 的头插、53 次查询的临界点",
+      "body": "**案例一：用 list 判存在。** 10 万条记录里写 `if uid in lst`，每次 410.6 µs；换成 `set` 是 0.035 µs，**11823 倍**。症状是接口 P99 从几毫秒涨到几十毫秒，CPU 却不高——时间全花在 10 万次指针比较上，没有分配、没有 IO，profiler 里只有一行 `list.__contains__`，很容易被归因成「框架慢」。\n\n**案例二：把「头插 O(1)」用到 list 上。** 上一节的 82.7 µs 对 0.30 µs（n=1e5）就是它：任务队列一上量，每次入队搬 800000 字节，几秒的耗时看起来像「网络抖动」，查一周也查不到队列上。\n\n**案例三：为 log 先排序，却只查 20 次。** 排序 1e6 个整数 281.4 ms，单次扫描 5318.9 µs，单次二分 0.12 µs。临界点是 **53 次扫描**（或 2262840 次二分）：查 20 次就排序，等于花 281.4 ms 去省 20×5318.9 µs=106.4 ms，净亏 175 ms。\n\n判据：**先数清 n 多大、这个操作要做几次，再谈复杂度**。数量级只有乘上调用次数才变成时间；单看一个 O(...) 决定不了要不要改代码。",
+      "code": "\nimport sys, time, random, bisect, timeit\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\ndef us(fn, num):\n    return min(timeit.repeat(fn, number=num, repeat=5)) / num * 1e6\n\nN = 100_000\nlst, st = list(range(N)), set(range(N))\nprobe = N - 1\na, b = us(lambda: probe in lst, 5), us(lambda: probe in st, 20000)\nprint(f\"[1] membership n={N}: list {a:>8.1f} us | set {b:>7.3f} us | {a / b:>8.0f}x\")\n\nrandom.seed(20261130)\nbig = list(range(1_000_000))\nrandom.shuffle(big)\nt0 = time.perf_counter()\nbig.sort()\nt_sort = (time.perf_counter() - t0) * 1e3        # ms\nt_scan = us(lambda: 999_999 in big, 20)\nt_bs = us(lambda: bisect.bisect_left(big, 999_999), 20000)\nprint(f\"[2] sort 1e6 {t_sort:.1f} ms | one scan {t_scan:.1f} us | one bisect {t_bs:.2f} us\")\nprint(f\"    break-even {t_sort * 1e3 / t_scan:.0f} scans or {t_sort * 1e3 / t_bs:.0f} bisects\")\n",
+      "codeLang": "python",
+      "tips": [
+        "两个数就能定优先级：单次成本差多少倍，乘上每秒调用多少次。",
+        "1 万条时 list 与 set 都只要几微秒，所以压测必须用生产量级的数据，否则测不出结构差别。",
+        "排序换二分有临界点（本机 53 次），换机器要重算：它等于排序耗时除以单次查询耗时。"
+      ],
+      "pitfalls": [
+        "只看 profiler 的函数总耗时排序，于是漏掉散在几百行里的 `in list`：每行几微秒，加起来才是大头。",
+        "把临界点当成常数：53 次来自本机 281.4 ms / 5318.9 µs，数据分布和硬件一换就变。",
+        "以为「换成 set 就一定对」：key 每次现构造且 `__hash__` 是 id 时，查的是身份不是内容，换了结构等于没换。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,76 @@
+{
+  "kp_id": "D3.10.1.001",
+  "sections": [
+    {
+      "title": "一次 execute 走到拒绝的四段路",
+      "body": "`execute()` 返回之前，线程池只做四件事，顺序固定：当前 worker 数小于 `corePoolSize` 就 `addWorker(cmd, true)`，新建核心线程**直接跑这个任务**；否则 `workQueue.offer(cmd)`，塞进队列就返回；队列也满了才 `addWorker(cmd, false)` 扩到 `maximumPoolSize`；四条都失败才交给 `RejectedExecutionHandler`。\n\n用 core=2、max=4、`ArrayBlockingQueue(2)`、每个任务睡 300ms 跑一遍，实测投递 7 个任务的轨迹是：`#1 poolSize=1 queueSize=0`、`#2 poolSize=2 queueSize=0`、`#3 queueSize=1`、`#4 queueSize=2`、`#5 poolSize=3`、`#6 poolSize=4`、`#7 REJECTED`。\n\n有一处细节常被忽略：第 5、6 个任务没有再进队列——扩容出来的 worker 直接领了这个新任务，所以队列数字卡在 2 不动，队列要等前面的任务跑完才开始往下排。所以「先排队、队列满了才扩容」的顺序，代价是最大线程数基本用不上。",
+      "code": "import java.util.concurrent.*;\nimport java.util.concurrent.atomic.AtomicInteger;\n\npublic class X {\n    public static void main(String[] args) throws Exception {\n        AtomicInteger seq = new AtomicInteger();\n        ThreadPoolExecutor pool = new ThreadPoolExecutor(\n                2, 4, 60L, TimeUnit.SECONDS,\n                new ArrayBlockingQueue<>(2),\n                r -> new Thread(r, \"w\" + seq.incrementAndGet()),\n                new ThreadPoolExecutor.AbortPolicy());\n        Runnable job = () -> { try { Thread.sleep(300); } catch (InterruptedException e) { } };\n        for (int i = 1; i <= 7; i++) {\n            int id = i;\n            try {\n                pool.execute(job);\n                System.out.println(\"submit#\" + id + \" accepted  poolSize=\" + pool.getPoolSize()\n                        + \" queueSize=\" + pool.getQueue().size());\n            } catch (RejectedExecutionException e) {\n                System.out.println(\"submit#\" + id + \" REJECTED  poolSize=\" + pool.getPoolSize()\n                        + \" queueSize=\" + pool.getQueue().size() + \" handler=AbortPolicy\");\n            }\n        }\n        pool.shutdown();\n        pool.awaitTermination(3, TimeUnit.SECONDS);\n        System.out.println(\"largestPoolSize=\" + pool.getLargestPoolSize());\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "判定顺序就是 `ThreadPoolExecutor.execute()` 那十几行源码，core → queue → max → handler，没有别的分支。",
+        "想看池子的真实轨迹，在每次 `execute()` 后立刻打印 `getPoolSize()` 和 `getQueue().size()`，比事后看监控图准得多。"
+      ],
+      "pitfalls": [
+        "以为「先扩容再排队」——顺序其实相反，队列没满就永远不扩，`maximumPoolSize` 配了也白配。",
+        "把 core 设成 2、队列设成 10000，然后困惑 200 并发时为什么只有 2 条线程在干活。"
+      ]
+    },
+    {
+      "title": "无界队列让 maximumPoolSize 形同虚设",
+      "body": "`Executors.newFixedThreadPool(4)` 实测参数是 `core=4 max=4 queue=LinkedBlockingQueue remaining=2147483647 keepAliveMs=0`：队列容量等于 `Integer.MAX_VALUE`，core 又等于 max，这台池永远只有 4 条线程，多出来的任务全堆在队列里。另一个极端 `newCachedThreadPool()` 是 `core=0 max=2147483647 queue=SynchronousQueue keepAliveSec=60`，没有队列，来一个任务起一条线程。\n\n把 core=1、max=8、无界队列放在一起连投 5000 个短任务，实测 `peakPool=1 peakQueue=4999`：**一条线程都没扩**，因为 `offer` 永远成功，走不到第三步的 `addWorker(cmd, false)`。\n\n后果不是「慢」而是「看不见」：这 4999 个任务既不超时也不报错，调用方只能感知到响应时间被拉长几千倍；`shutdownNow()` 那一刻实测一次性丢掉 4999 个还没开跑的请求，返回值就是它们。所以队列容量必须给有限值，并且和「一个任务允许等多久」绑定——队列越深能扛的突发越大，但入队到执行的时间差也越大，这段延迟没有任何超时机制替你兜底。",
+      "code": "import java.util.concurrent.*;\n\npublic class X {\n    public static void main(String[] args) throws Exception {\n        ThreadPoolExecutor fixed = (ThreadPoolExecutor) Executors.newFixedThreadPool(4);\n        System.out.println(\"newFixedThreadPool(4): core=\" + fixed.getCorePoolSize()\n                + \" max=\" + fixed.getMaximumPoolSize()\n                + \" queue=\" + fixed.getQueue().getClass().getSimpleName()\n                + \" remaining=\" + fixed.getQueue().remainingCapacity()\n                + \" keepAliveMs=\" + fixed.getKeepAliveTime(TimeUnit.MILLISECONDS));\n        fixed.shutdown();\n\n        ThreadPoolExecutor cached = (ThreadPoolExecutor) Executors.newCachedThreadPool();\n        System.out.println(\"newCachedThreadPool(): core=\" + cached.getCorePoolSize()\n                + \" max=\" + cached.getMaximumPoolSize()\n                + \" queue=\" + cached.getQueue().getClass().getSimpleName()\n                + \" keepAliveSec=\" + cached.getKeepAliveTime(TimeUnit.SECONDS));\n        cached.shutdown();\n\n        ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 8, 60L, TimeUnit.SECONDS,\n                new LinkedBlockingQueue<>());\n        Runnable job = () -> { try { Thread.sleep(5); } catch (InterruptedException e) { } };\n        int peakPool = 0, peakQueue = 0;\n        for (int i = 0; i < 5000; i++) {\n            pool.execute(job);\n            peakPool = Math.max(peakPool, pool.getPoolSize());\n            peakQueue = Math.max(peakQueue, pool.getQueue().size());\n        }\n        System.out.println(\"core=1 max=8 unbounded queue, submitted=5000 peakPool=\" + peakPool\n                + \" peakQueue=\" + peakQueue);\n        java.util.List<Runnable> dropped = pool.shutdownNow();\n        System.out.println(\"shutdownNow() droppedQueuedTasks=\" + dropped.size());\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "`Executors` 的工厂方法都藏了默认值：`newFixedThreadPool` 配无界队列、`newCachedThreadPool` 配无界线程数，都不适合直接上生产。",
+        "队列容量按「允许等待时间 x 处理速率」估，再留 20% 余量；给 100000 只是把 OOM 从线程栈挪到了堆里。"
+      ],
+      "pitfalls": [
+        "把 `newFixedThreadPool(200)` 当成 200 并发用——实际受核数、DB 连接数限制，池子只是把压力搬进了队列。",
+        "`shutdownNow()` 返回的排队任务直接丢掉、没做补偿，重启时这批请求就静默消失了。"
+      ]
+    },
+    {
+      "title": "四种拒绝策略：谁丢、丢哪个、谁在跑",
+      "body": "固定 core=1、max=1、`ArrayBlockingQueue(1)`，投 3 个各睡 300ms 的任务，前两个能被接收，第三个必然走拒绝路径。四种策略实测：`AbortPolicy`（默认）让第三次 `execute()` 抛 `RejectedExecutionException`，实际执行 `ran=[1, 2]`；`DiscardPolicy` 不抛不记，`ran=[1, 2]`，与上一行**完全一样**，唯一差别是调用方没收到异常；`DiscardOldestPolicy` 得到 `ran=[1, 3]`，它把队伍里排最久的 `#2` 挤掉、把新任务塞进去；`CallerRunsPolicy` 的第三次在 `thread=main` 上执行，调用方被阻塞 `308ms`。\n\n`DiscardOldestPolicy` 真正的危险是「丢的是已经排到前面的旧任务」：对下单、扣减这类有先后依赖的业务，等于让后到的请求插队，而且和 `DiscardPolicy` 一样不留日志。想用丢弃类策略，必须自己包一层 handler 记计数器，用 `getCompletedTaskCount()` 和提交总数对账，否则丢单只能靠用户投诉发现。",
+      "code": "import java.util.*;\nimport java.util.concurrent.*;\n\npublic class X {\n    static List<Integer> run = Collections.synchronizedList(new ArrayList<>());\n\n    static void trial(String name, RejectedExecutionHandler h) throws Exception {\n        run.clear();\n        ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,\n                new ArrayBlockingQueue<>(1), r -> new Thread(r, \"wk\"), h);\n        for (int id = 1; id <= 3; id++) {\n            final int k = id;\n            Runnable job = () -> { run.add(k); try { Thread.sleep(300); } catch (InterruptedException e) { } };\n            try {\n                pool.execute(job);\n            } catch (RejectedExecutionException e) {\n                System.out.println(\"  [\" + name + \"] submit#\" + k + \" -> RejectedExecutionException\");\n            }\n        }\n        pool.shutdown();\n        pool.awaitTermination(3, TimeUnit.SECONDS);\n        System.out.println(name + \" ran=\" + run + \" queueLeft=\" + pool.getQueue().size());\n    }\n\n    public static void main(String[] args) throws Exception {\n        System.out.println(\"core=1 max=1 queue=ArrayBlockingQueue(1), submit 1..3, each task sleeps 300ms\");\n        trial(\"AbortPolicy\", new ThreadPoolExecutor.AbortPolicy());\n        trial(\"DiscardPolicy\", new ThreadPoolExecutor.DiscardPolicy());\n        trial(\"DiscardOldestPolicy\", new ThreadPoolExecutor.DiscardOldestPolicy());\n\n        ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,\n                new ArrayBlockingQueue<>(1), r -> new Thread(r, \"wk\"),\n                new ThreadPoolExecutor.CallerRunsPolicy());\n        long t0 = System.nanoTime();\n        pool.execute(() -> { try { Thread.sleep(300); } catch (InterruptedException e) { } });\n        pool.execute(() -> { try { Thread.sleep(300); } catch (InterruptedException e) { } });\n        long before = System.nanoTime();\n        pool.execute(() -> { try { Thread.sleep(300); } catch (InterruptedException e) { } });\n        long ms = (System.nanoTime() - before) / 1_000_000;\n        System.out.println(\"CallerRunsPolicy: 3rd execute() ran on thread=\" + Thread.currentThread().getName()\n                + \" blockedCallerForMs=\" + ms);\n        pool.shutdown();\n        pool.awaitTermination(3, TimeUnit.SECONDS);\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "`AbortPolicy` 是默认值：`execute()` 直接抛给调用方，`submit()` 则把异常藏进 `Future`，要 `get()` 才会抛 `ExecutionException`。",
+        "自建 handler 里只做计数和打点，不要在里面阻塞、重试或落库——拒绝路径本身会变成新的瓶颈。"
+      ],
+      "pitfalls": [
+        "把 `DiscardPolicy` 当「降级」用：任务静默消失，等发现 `getCompletedTaskCount()` 对不上提交总数，往往已经过了几天。",
+        "用 `DiscardOldestPolicy` 处理按序消费的业务，丢的偏偏是最早那笔订单；而且队列越深，丢的越早。"
+      ]
+    },
+    {
+      "title": "keepAliveTime 默认回收不到核心线程",
+      "body": "core=2、max=2、keepAlive=100ms，提交两个空任务后空闲 400ms，实测 `poolSize=2`、`allowCoreThreadTimeOut=false`——四个 keepAlive 周期过去，核心线程一条都没退；打开 `allowCoreThreadTimeOut(true)` 后同样空闲 400ms，`poolSize=0`。keepAliveTime 默认只覆盖「超出 core 的那部分 worker」，想让池子缩到 0 必须显式开这个开关。\n\n另一组更反直觉：core=2、max=4、`ArrayBlockingQueue(8)`，并发投 4 个任务，实测 `largestPoolSize=2`，池子根本没扩到 4——队列容量 8 远没满，扩容条件不成立。池子的实际大小是 `core + min(并发数, 队列容量)` 算出来的，max 只在队列被打满的那一瞬生效；把队列调到 10000 再调 max 到 200 毫无效果，因为前一道闸门先堵住了。",
+      "code": "import java.util.concurrent.*;\n\npublic class X {\n    public static void main(String[] args) throws Exception {\n        ThreadPoolExecutor pool = new ThreadPoolExecutor(2, 2, 100L, TimeUnit.MILLISECONDS,\n                new LinkedBlockingQueue<>());\n        pool.execute(() -> { });\n        pool.execute(() -> { });\n        Thread.sleep(400);\n        System.out.println(\"core=2 max=2 keepAlive=100ms; idle 400ms -> poolSize=\" + pool.getPoolSize()\n                + \" allowCoreThreadTimeOut=\" + pool.allowsCoreThreadTimeOut());\n\n        pool.allowCoreThreadTimeOut(true);\n        Thread.sleep(400);\n        System.out.println(\"after allowCoreThreadTimeOut(true); idle 400ms -> poolSize=\" + pool.getPoolSize());\n\n        ThreadPoolExecutor burst = new ThreadPoolExecutor(2, 4, 100L, TimeUnit.MILLISECONDS,\n                new ArrayBlockingQueue<>(8));\n        for (int i = 0; i < 4; i++) {\n            burst.execute(() -> { try { Thread.sleep(50); } catch (InterruptedException e) { } });\n        }\n        Thread.sleep(500);\n        System.out.println(\"core=2 max=4 queueCap=8; after burst -> largestPoolSize=\" + burst.getLargestPoolSize()\n                + \" poolSizeNow=\" + burst.getPoolSize());\n        burst.shutdown();\n        burst.awaitTermination(2, TimeUnit.SECONDS);\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "`allowCoreThreadTimeOut(true)` 之前 keepAliveTime 必须大于 0，否则调用时抛 `IllegalArgumentException`。",
+        "想让池子按需伸缩，用 `SynchronousQueue` 配一个较大的 max，而不是把有界队列调到很小。"
+      ],
+      "pitfalls": [
+        "把 `maximumPoolSize` 当实际并发上限报给容量评审：实测 core=2 max=4 的池子在突发下只起了 2 条线程。",
+        "开了 `allowCoreThreadTimeOut` 又高频提交小任务，线程反复创建销毁；此时该把 core 设小并保留空闲线程，而不是设 0。",
+        "GC 长停顿时所有 worker 一起停摆，keepAlive 按挂钟时间算，一次停顿就能让空闲 worker 同一时刻集体到期退出，恢复后还得重建。"
+      ]
+    },
+    {
+      "title": "线上两种失血：调用方被反向拖住、Future 没有超时",
+      "body": "`CallerRunsPolicy` 的意图是「池满了让提交者自己跑」，天然限流。但 Web 容器里提交者往往就是处理 HTTP 请求的工作线程：core=1、max=1、队列 2 的池子，前 3 个任务占满池和队列后，第 4 次 `execute()` 实测在 `main` 上阻塞了 410ms，恰好等于一个任务的耗时。过载被转嫁给调用方线程池，延迟从「排队时间」跳成「排队时间 + 任务耗时」，也不产生可告警的拒绝信号。\n\n第二种是 `Future` 不传超时。提交一个睡 800ms 的任务，`get(200, MILLISECONDS)` 实测在 204ms 抛 `TimeoutException`，此时 `isCancelled=false isDone=false`——**超时只是调用方不等了，任务还在 worker 上跑**；不跟 `cancel(true)` 的话它继续占线程、继续写库。\n\n止血动作只有一个：`get(timeout)` 后面必须跟 `cancel(true)`。",
+      "code": "import java.util.concurrent.*;\n\npublic class X {\n    public static void main(String[] args) throws Exception {\n        ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,\n                new ArrayBlockingQueue<>(2), r -> new Thread(r, \"wk\"),\n                new ThreadPoolExecutor.CallerRunsPolicy());\n        Runnable slow = () -> { try { Thread.sleep(400); } catch (InterruptedException e) { } };\n        pool.execute(slow);\n        pool.execute(slow);\n        pool.execute(slow);\n        long t0 = System.nanoTime();\n        pool.execute(slow);\n        long ms = (System.nanoTime() - t0) / 1_000_000;\n        System.out.println(\"4th execute() on caller thread=\" + Thread.currentThread().getName()\n                + \" callerBlockedMs=\" + ms + \" queueSize=\" + pool.getQueue().size());\n        pool.shutdown();\n        pool.awaitTermination(3, TimeUnit.SECONDS);\n\n        ThreadPoolExecutor p2 = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,\n                new LinkedBlockingQueue<>());\n        long start = System.nanoTime();\n        Future<String> f = p2.submit(() -> { Thread.sleep(800); return \"done\"; });\n        try {\n            f.get(200, TimeUnit.MILLISECONDS);\n        } catch (TimeoutException e) {\n            long waited = (System.nanoTime() - start) / 1_000_000;\n            System.out.println(\"get(200ms) -> TimeoutException after \" + waited + \"ms, isCancelled=\" + f.isCancelled()\n                    + \" isDone=\" + f.isDone());\n        }\n        f.cancel(true);\n        System.out.println(\"after cancel(true): isCancelled=\" + f.isCancelled());\n        p2.shutdownNow();\n        p2.awaitTermination(2, TimeUnit.SECONDS);\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "`get(timeout)` 之后紧跟 `cancel(true)`，任务里要响应 `Thread.currentThread().isInterrupted()`，否则 cancel 也停不下来。",
+        "拒绝策略按「能不能丢」选：不能丢用 `CallerRunsPolicy` 或 `AbortPolicy`，能丢才用丢弃类，并且一定要计数。"
+      ],
+      "pitfalls": [
+        "`Future.get()` 不传超时，下游一卡住上游线程就永久挂起，线程池和连接池会被一起耗尽。",
+        "`execute()` 抛出的 `RejectedExecutionException` 被空 catch 吞掉，线上表现成「少了几单」而不是报错，排查时连堆栈都没有。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,83 @@
+{
+  "kp_id": "D3.16.11.001",
+  "sections": [
+    {
+      "title": "len 读的是对象里存着的长度字段，不是从头数一遍",
+      "body": "`len` 之所以该用它而不是自己数，理由是**代价**。CPython 3.12.10 上实测：`len(small)`（10 个元素的 list）每次 0.0158 微秒，`len(big)`（100 万元素）0.0233 微秒，`len` 一个 100 万字符的字符串同样是 0.0233 微秒。规模涨了十万倍，耗时几乎不动——它只是把对象头里的长度字段读出来返回，不做任何遍历。\n\n对照手动数一遍：`sum(1 for _ in big)` 要 24.38 毫秒，`for` 循环累加要 20.74 毫秒。同一个问题，两条路的差距是**六个数量级**。这个差距在热路径上会变成事故：一个每次请求都遍历日志列表求长度的接口，QPS 一上来 CPU 就打满。\n\nO(1) 还有个不直观的后果：`len(range(10**18))` 立刻返回 `1000000000000000000`，没有循环也没有内存分配，因为 `range` 只用起止和步长就能算出长度。所以「对象太大不敢求长度」在 Python 里通常不成立——真正 O(n) 的是 `sum(1 for ...)`、`list(generator)` 这类**遍历**，不是 `len`。",
+      "code": "# len 是 O(1)：读对象里存着的长度字段，不是从头数一遍\nimport timeit\n\nbig = list(range(1_000_000))\nsmall = list(range(10))\ns = \"a\" * 1_000_000\n\ndef per_call(stmt, number):\n    return timeit.timeit(stmt, number=number, globals=globals()) / number\n\nprint(\"len(small)        %8.4f us\" % (per_call(\"len(small)\", 20000) * 1e6))\nprint(\"len(big)          %8.4f us\" % (per_call(\"len(big)\", 20000) * 1e6))\nprint(\"len(1e6-char str) %8.4f us\" % (per_call(\"len(s)\", 20000) * 1e6))\nprint(\"sum(1 for _ in big) %6.2f ms\" % (per_call(\"sum(1 for _ in big)\", 3) * 1e3))\nprint(\"manual for-loop     %6.2f ms\" % (per_call(\"n = 0\\nfor _ in big:\\n    n += 1\", 3) * 1e3))\nprint(\"len(range(10**18))  ->\", len(range(10 ** 18)))",
+      "codeLang": "python",
+      "tips": [
+        "任何「求元素个数」的地方优先写 `len`，不要写 `sum(1 for _ in x)`：后者是遍历，代价差六个数量级。",
+        "`len` 不改变对象、不消耗迭代器，可以放心在条件判断和日志里反复调用。",
+        "对象大小不影响 `len` 的耗时，只影响你遍历它的耗时——优化时先分清是哪一种。"
+      ],
+      "pitfalls": [
+        "用 `sum(1 for _ in big)` 求长度：实测 24.38 毫秒，而 `len(big)` 是 0.0233 微秒，慢约一百万倍。",
+        "以为「数据量大时 len 会变慢」而预先缓存长度：`len` 本来就是 O(1)，缓存只会引入失效 bug。"
+      ]
+    },
+    {
+      "title": "len 只数最外层：str 数字符、bytes 数字节，同一段文字两个答案",
+      "body": "`len` 永远只回答「这一层有几个元素」。二维列表 `[[1,2,3],[4,5,6]]` 的 `len` 是 `2`，不是 6；要总数得自己 `sum(map(len, grid))`，实测得到 `6`。这是最常见的「长度不对」——拿到的是行数，却当成单元格数用。\n\n字符串更容易出错，因为「一个字符」在三种编码下是三种长度。实测 `len(\"中文\")` 是 `2`，而 `len(\"中文\".encode())` 是 `6`（UTF-8 每个汉字 3 字节）；`len(\"abc\")` 是 `3`，UTF-8 也是 `3`——纯 ASCII 时两者恰好相等，这就是「本地测试没问题、上线遇到中文就截断」的根源。emoji 更极端：`len(\"👍\")` 是 `1`，UTF-8 是 `4` 字节，UTF-16 是 `2` 个码元，所以在 JS 里同一个 emoji 的 `length` 是 2。\n\n还有一种「看起来一样、长度不同」：NFC 与 NFD。实测 `len(NFC(\"é\"))` 是 `1`、`len(NFD(\"é\"))` 是 `2`，而两者 `==` 是 `False`。要按「人看到的字数」比较，先 `unicodedata.normalize` 再 `len`。",
+      "code": "# len 只数最外层；str 数的是「字符」，bytes 数的是「字节」\ngrid = [[1, 2, 3], [4, 5, 6]]\nprint(\"len(grid)      ->\", len(grid), \"  sum(map(len, grid)) ->\", sum(map(len, grid)))\n\nprint('len(\"中文\")     ->', len(\"中文\"), \"  utf8 bytes ->\", len(\"中文\".encode()))\nprint('len(\"abc\")      ->', len(\"abc\"), \"  utf8 bytes ->\", len(\"abc\".encode()))\n\nemoji = \"\\U0001F44D\"\nprint(\"len(emoji)     ->\", len(emoji),\n      \"  utf8 ->\", len(emoji.encode()),\n      \"  utf16 units ->\", len(emoji.encode(\"utf-16-le\")) // 2)\n\nd = {\"a\": 1, \"b\": 2}\nprint(\"len(d)         ->\", len(d), \"  len(d.keys()) ->\", len(d.keys()))\nprint(\"len(set())     ->\", len(set()), \"  len(frozenset([1,1,2])) ->\", len(frozenset([1, 1, 2])))\n\nimport unicodedata\nnfc = unicodedata.normalize(\"NFC\", \"e\\u0301\")\nnfd = unicodedata.normalize(\"NFD\", \"\\u00e9\")\nprint(\"nfc == nfd     ->\", nfc == nfd, \"  len(nfc) ->\", len(nfc), \"  len(nfd) ->\", len(nfd))",
+      "codeLang": "python",
+      "tips": [
+        "按字节算长度（做存储限制、协议头）就用 `len(s.encode())`，别拿 `len(s)` 当字节数。",
+        "按「用户看到的字数」统计前先 `unicodedata.normalize(\"NFC\", s)`，否则组合字符会多算。",
+        "多维结构要总数就显式写 `sum(map(len, rows))`，`len` 不会替你把内层也数了。"
+      ],
+      "pitfalls": [
+        "用 `len(s)` 当字节数做数据库字段长度校验：实测 `len(\"中文\")` 是 2，而 UTF-8 占 6 字节，写进 4 字节列直接截断。",
+        "以为 emoji 的 `len` 是 2（照搬 JS 的 `length`）：Python 实测是 1，UTF-16 才是 2 个码元，跨语言对账必错。"
+      ]
+    },
+    {
+      "title": "没有长度就没有答案：TypeError 的三种形态，和把迭代器数空的代价",
+      "body": "`len` 只对「知道自己有多长」的对象成立。实测四类对象全部抛 TypeError，原文是 `object of type 'int' has no len()`，只换类型名：int、float、NoneType、bool 都这样。注意 `len(True)` 也报错——布尔不是「长度为 1 的容器」。\n\n生成器是另一种：它压根没实现 `__len__`，所以 `len(g)` 同样 TypeError。真正危险的不是报错，而是**绕过去**：写 `sum(1 for _ in g)` 确实能数出 `5`，但迭代器被数空了，紧接着 `list(g)` 返回 `[]`——数据在数长度的过程中被消费掉。这是「先数长度再处理」在流式数据上必然踩的坑。\n\n两种拼写错误也要认得。`[1,2].len()` 抛 `AttributeError: 'list' object has no attribute 'len'`——`len` 是内置函数不是方法。`len([1,2], 3)` 抛 `TypeError: len() takes exactly one argument (2 given)`——它只收一个参数。",
+      "code": "# 没有长度的对象：len 抛 TypeError，报错原文里带类型名\nfor obj in (123, 1.5, None, True):\n    try:\n        len(obj)\n    except TypeError as e:\n        print(\"len(%-8s) -> TypeError: %s\" % (type(obj).__name__, e))\n\ndef gen():\n    yield from range(5)\n\ng = gen()\ntry:\n    len(g)\nexcept TypeError as e:\n    print(\"len(generator) -> TypeError:\", e)\n\nprint(\"counted by consuming ->\", sum(1 for _ in g))\nprint(\"list(g) after that   ->\", list(g))\n\ntry:\n    [1, 2].len()\nexcept AttributeError as e:\n    print(\"list.len() -> AttributeError:\", e)\n\ntry:\n    len([1, 2], 3)\nexcept TypeError as e:\n    print(\"len(x, 3)  -> TypeError:\", e)",
+      "codeLang": "python",
+      "tips": [
+        "对可能为 None 的返回值求长度前先判空：`if x is None` 或 `if not x`，别把 TypeError 留给线上。",
+        "需要长度的迭代器先 `list()` 物化一次，再对列表 `len`：物化之后可以反复用，数长度不会消耗它。",
+        "`len` 是内置函数不是方法：写 `len(x)`，不要写 `x.len()`，Python 没有这个方法。"
+      ],
+      "pitfalls": [
+        "用 `sum(1 for _ in g)` 代替 `len(g)` 数迭代器：实测数出 5 个之后 `list(g)` 变成 `[]`，后续逻辑拿到空数据。",
+        "把 `len` 当方法调用写 `data.len()`：抛 `AttributeError: 'list' object has no attribute 'len'`，Java/C++ 转过来的开发者常犯。",
+        "对 `None` 直接 `len(u)`：实测报 `object of type 'NoneType' has no len()`，而 `if u:` 判假不需要长度。"
+      ]
+    },
+    {
+      "title": "__len__ 的契约：必须是非负 int；bool() 会偷偷调它",
+      "body": "自己写容器时，`len` 走的是 `__len__`，它有三条硬约束。返回负数抛 `ValueError: __len__() should return >= 0`；返回浮点抛 `TypeError: 'float' object cannot be interpreted as an integer`；返回超大整数抛 `OverflowError: cannot fit 'int' into an index-sized integer`。而返回 `True` 不报错，`len` 得到 `1`——布尔是 int 子类，会被静默接受，这是最隐蔽的一种。\n\n第二条容易忽略：**真值判断优先用 `__len__`**。只定义了 `__len__` 的对象，`bool(obj)` 等于「`len(obj) != 0`」。实测 `bool(c)` 之后 `__len__` 的调用计数从 0 变 1，`len(c)` 之后变 2——每写一次 `if c:` 就多跑一次 `__len__`。里面若做了数据库查询，开销会在判断语句里悄悄发生。\n\n例外是定义了 `__bool__` 的类：实测 `Both` 类 `len` 返回 0 但 `bool` 返回 `True`，因为 `__bool__` 优先级更高。补它能表达「空对象也判真」，但也会让 `if obj:` 和 `len(obj) == 0` 得出相反结论。",
+      "code": "# __len__ 必须返回非负 int；bool() 也走 __len__，除非定义了 __bool__\nclass Negative:\n    def __len__(self):\n        return -1\n\nclass FloatLen:\n    def __len__(self):\n        return 2.0\n\nclass Huge:\n    def __len__(self):\n        return 2 ** 63\n\nclass BoolLen:\n    def __len__(self):\n        return True\n\nfor cls in (Negative, FloatLen, Huge):\n    try:\n        len(cls())\n    except Exception as e:\n        print(\"%-9s -> %s: %s\" % (cls.__name__, type(e).__name__, e))\n\nprint(\"BoolLen    ->\", len(BoolLen()), type(len(BoolLen())).__name__)\n\ncalls = {\"n\": 0}\nclass Counted:\n    def __len__(self):\n        calls[\"n\"] += 1\n        return 5\n\nc = Counted()\nprint(\"bool(c) ->\", bool(c), \" __len__ calls:\", calls[\"n\"])\nprint(\"len(c)  ->\", len(c), \" __len__ calls:\", calls[\"n\"])\n\nclass Both:\n    def __len__(self):\n        return 0\n    def __bool__(self):\n        return True\n\nprint(\"len(Both()) ->\", len(Both()), \" bool(Both()) ->\", bool(Both()))",
+      "codeLang": "python",
+      "tips": [
+        "`__len__` 里只做常数时间的事：读缓存字段，别查库、别遍历，因为它会被 `bool()`、`if`、`list()` 反复调用。",
+        "要「空但判真」就实现 `__bool__`，它优先于 `__len__`，能明确表达意图。",
+        "返回类型必须是 int：布尔会被静默当成 1，浮点和负数则直接抛异常，测试里要覆盖这三种情况。"
+      ],
+      "pitfalls": [
+        "在 `__len__` 里做统计查询：`if obj:`、`bool(obj)`、`len(obj)` 每次都会触发，实测一次判断就多调一次 `__len__`。",
+        "让 `__len__` 返回 `True`/`False` 表示「有没有内容」：实测 `len()` 得到 1，类型是 int，长度恒为 1，语义彻底错位。",
+        "同时定义 `__len__` 和 `__bool__` 却让两者矛盾：实测 `len(Both())` 是 0 而 `bool(Both())` 是 True，调用方按哪个写都对不上另一半。"
+      ]
+    },
+    {
+      "title": "len 既不是 count，也不等于内存：三个实测出来的错账",
+      "body": "`len` 回答「有几个元素」，不回答「出现了几次」。实测 `\"abcabc\".count(\"abc\")` 是 `2`，`len(\"abcabc\")` 是 `6`——做关键词命中统计时用错，结果差三倍。\n\n`len` 也不等于内存。实测 3 个元素的列表 `sys.getsizeof` 是 `80` 字节，3000 个元素是 `24056` 字节：长度涨 1000 倍，内存只涨约 300 倍，因为列表存的是指针，元素本身不在其中。估内存要用 `sys.getsizeof`，且它对容器只算浅层。\n\n第三个错账来自「查不到就返回 None」的老代码：`len(find_user(2))` 抛 `TypeError: object of type 'NoneType' has no len()`，而同一个值 `if u:` 判假、不报错。判断「有没有数据」优先写 `if data:`。另外 `del lst[0]` 之后 `len` 立刻从 6 变 5，长度是实时的。",
+      "code": "# 真实故障：len 数的是「长度」，不是「出现了几次」，也不等于内存\nprint('\"abcabc\".count(\"abc\") ->', \"abcabc\".count(\"abc\"), ' len(\"abcabc\") ->', len(\"abcabc\"))\n\nimport sys\nfor n in (3, 3000):\n    lst = [0] * n\n    print(\"list of %-5d len=%-5d sys.getsizeof=%d\" % (n, len(lst), sys.getsizeof(lst)))\n\ndef find_user(uid):\n    if uid == 1:\n        return {\"id\": 1}\n    return None\n\nu = find_user(2)\ntry:\n    len(u)\nexcept TypeError as e:\n    print(\"len(None result) -> TypeError:\", e)\n\nprint(\"if u: ->\", bool(u), \"  (None is falsy, no len needed)\")\ndata = {\"a\": 1}\nif data:                     # 推荐：直接判真假\n    print(\"if data: -> True\")\n\nlst = [1, 2, 3, 4, 5, 6]\ndel lst[0]\nprint(\"len after del lst[0] ->\", len(lst))",
+      "codeLang": "python",
+      "tips": [
+        "统计「命中几次」用 `count`，统计「总共几个」用 `len`，两者不可互换。",
+        "估内存用 `sys.getsizeof`，而且要知道它对容器只算浅层，元素的真实占用要另算。",
+        "`len` 是实时计算的：`del`、`append`、`pop` 之后立刻反映，不要自己维护一份长度副本。"
+      ],
+      "pitfalls": [
+        "用 `len(s)` 当「关键词出现次数」：实测 `\"abcabc\"` 的 `len` 是 6，`count` 是 2，差了三倍。",
+        "把 `len(lst)` 当内存占用做限流：实测 3000 个元素 24056 字节、3 个元素 80 字节，长度和字节数不是线性关系。",
+        "对 `find_user()` 的返回值直接 `len`：查不到时是 None，抛 TypeError；写 `if u:` 就不会。"
+      ]
+    }
+  ]
+}

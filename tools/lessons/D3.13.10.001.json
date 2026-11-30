@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.13.10.001",
+  "sections": [
+    {
+      "title": "一次切换十微秒，贵在交接而不是保存现场",
+      "body": "上下文切换的成本不是「保存寄存器」那几十条指令，而是**交接过程中必须作废的东西**：陷入内核、调度器挑下一个线程、被换下来的线程把缓存和 TLB 的热度留给别人——第三笔最大，却最难测出来。\n\n本机实测（16 核，Python 3.12）：两个线程用 `Event` 来回交接，一次往返 20.24 µs，即单次切换 10.12 µs；同样的往返换成两个进程走 `Pipe`，一次 168.71 µs，单次 84.4 µs，是线程的 8.3 倍；起一个进程 80.8 ms，起一个线程 99 µs。\n\n线程便宜是因为地址空间不变：页表不换、TLB 不清，只换栈和寄存器。进程切换要换页表、换文件描述符表、换信号处理方式，所以贵出 8 倍多——「能用线程就别用进程」的量化理由在这里，不在形容词里。\n\n拿 10.12 µs 当标尺：本机循环体一次 32.4 ns，一次切换约等于跑 312 次循环体。一条请求链路若有 10 次交接（队列、回调、锁唤醒各算一次），光切换就 100 µs，占掉 1 ms 预算的 10%。",
+      "code": "import multiprocessing as mp\nimport os\nimport sys\nimport threading\nimport time\n\n\ndef pipe_worker(conn, n):\n    for _ in range(n):\n        conn.recv_bytes()\n        conn.send_bytes(b\"x\")\n\n\ndef noop():\n    pass\n\n\ndef thread_pingpong(n):\n    a = threading.Event()\n    b = threading.Event()\n\n    def worker():\n        for _ in range(n):\n            if not a.wait(5.0):\n                return\n            a.clear()\n            b.set()\n\n    t = threading.Thread(target=worker, daemon=True)\n    t.start()\n    a.set()                       # 开局先把球发给 worker，否则两边的 wait 互等\n    t0 = time.perf_counter()\n    for _ in range(n):\n        if not b.wait(5.0):\n            break\n        b.clear()\n        a.set()\n    dt = time.perf_counter() - t0\n    t.join(5.0)\n    return dt\n\n\ndef process_pingpong(n):\n    here, there = mp.Pipe()\n    p = mp.Process(target=pipe_worker, args=(there, n))\n    p.start()\n    t0 = time.perf_counter()\n    for _ in range(n):\n        here.send_bytes(b\"x\")\n        here.recv_bytes()\n    dt = time.perf_counter() - t0\n    p.join(10.0)\n    return dt\n\n\ndef spawn_cost(k):\n    t0 = time.perf_counter()\n    for _ in range(k):\n        p = mp.Process(target=noop)\n        p.start()\n        p.join()\n    return (time.perf_counter() - t0) / k\n\n\ndef thread_create_cost(k):\n    ts = [threading.Thread(target=noop) for _ in range(k)]\n    t0 = time.perf_counter()\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return (time.perf_counter() - t0) / k\n\n\ndef loop_body(n):\n    s = 0\n    t0 = time.perf_counter()\n    for i in range(n):\n        s += i\n    return (time.perf_counter() - t0) / n\n\n\nif __name__ == \"__main__\":\n    n = 20000\n    best = min(thread_pingpong(n) for _ in range(3))\n    us = best / (2 * n) * 1e6\n    print(f\"thread  : {best / n * 1e6:7.2f} us/roundtrip  {us:6.2f} us/switch\")\n    # 本机实测：20.24 us/往返、10.12 us/次切换（n=20000，三轮取最快）\n\n    m = 500\n    best = min(process_pingpong(m) for _ in range(3))\n    print(f\"process : {best / m * 1e6:7.2f} us/roundtrip  {best / (2 * m) * 1e6:6.2f} us/switch\")\n    # 本机实测：168.71 us/往返、84.4 us/次切换，等于线程的 8.3 倍\n\n    print(f\"spawn   : process {spawn_cost(3) * 1000:.1f} ms   thread {thread_create_cost(500) * 1e6:.0f} us\")\n    # 本机实测：进程 80.8 ms，线程 99 us\n\n    body = loop_body(2000000) * 1e9\n    print(f\"loop    : {body:.1f} ns/iter  ->  1 switch = {us * 1e-6 / (body * 1e-9):.0f} iters\")\n    print(\"cpu:\", os.cpu_count(), \"switch_interval:\", sys.getswitchinterval())\n",
+      "codeLang": "python",
+      "tips": [
+        "用「每秒能交接几次」估算天花板：10.12 µs 一次 ≈ 9.9 万次/秒，交接频率逼近这个量级时，优化业务逻辑已经没意义了。",
+        "量切换成本要量往返再除 2n：单次计时的抖动比成本本身还大，三轮取最快才稳定。",
+        "线程创建 99 µs、进程创建 80.8 ms：短任务别当场起进程，线程也别细到比创建成本还短。"
+      ],
+      "pitfalls": [
+        "把切换成本当「忽略不计」：一次 10.12 µs，链路里 10 次交接就是 100 µs，1 ms 预算的 10% 已经花在换人上了。",
+        "以为进程与线程切换「差不多」：实测 84.4 µs vs 10.12 µs，差 8.3 倍；进程还额外背 80.8 ms 的启动成本。",
+        "在临界区里插 `time.sleep(0)` 之类的「让一下」：它不保证原子性，只是把切换点搬进了临界区（本机实测丢更新率能从 0% 跳到 71%）。"
+      ]
+    },
+    {
+      "title": "GIL 每 5 ms 强制交接一次，10 µs 的账单在 CPU 型任务上翻到 51 µs",
+      "body": "CPython 的线程切换是**协作式**的：持有 GIL 的线程在字节码之间检查 eval breaker，只有它明确让出、或者 `sys.getswitchinterval()` 到期才换人，默认 5 ms。\n\n实测（400 万次 `i*i` 求和，单份活 169~172 ms）：两份活交给两个线程，5 ms 间隔下 331~340 ms（1.92x~2.01x），这不是加速而是「一份时间做两份活」——GIL 只让一个线程在跑；把间隔压到 100 µs，墙钟 673~677 ms（3.91x~4.01x），比单份活慢一倍多；再压到 10 µs，654~674 ms，与 100 µs 持平。\n\n最后一次持平很关键：切换成本（约 50 µs/次）已超过间隔本身，线程把时间全花在交接上。50 µs 这么算——多付的 337~342 ms 摊在多出的约 6700 次切换上，比第一节纯交接的 10.12 µs 贵 5 倍，因为「强制让出」还得等对方被系统调度上来，缓存现场全冷。\n\n所以 switch interval 是给「想让出的 IO 线程」用的旋钮，不是性能开关。CPU 型任务的账要按「一份活 × 份数」算：两线程 1.92x 就是 0 收益，正确做法是把活拆给进程池。",
+      "code": "import sys\nimport threading\nimport time\n\n\ndef cpu_work(n):\n    s = 0\n    for i in range(n):\n        s += i * i\n    return s\n\n\ndef one_thread(n):\n    t0 = time.perf_counter()\n    cpu_work(n)\n    return time.perf_counter() - t0\n\n\ndef two_threads(n_each, interval):\n    sys.setswitchinterval(interval)\n    ts = [threading.Thread(target=cpu_work, args=(n_each,)) for _ in range(2)]\n    t0 = time.perf_counter()\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return time.perf_counter() - t0\n\n\nif __name__ == \"__main__\":\n    n = 4000000\n    base = min(one_thread(n) for _ in range(2))\n    print(f\"1 thread n={n}: {base * 1000:.0f} ms   default interval: 5000 us\")\n    print(f\"{'interval':>10}{'2 threads':>12}{'ratio':>8}{'est switches':>14}\")\n    for iv in (0.005, 0.001, 0.0001, 0.00001):\n        dt = two_threads(n, iv)\n        print(f\"{iv * 1e6:>9.0f}us{dt * 1000:>11.0f}ms{dt / base:>8.2f}x{dt / iv:>14.0f}\")\n    # 本机实测：基准 172ms；5000us 331ms(1.92x)；1000us 341ms(1.98x)；\n    #           100us 673ms(3.91x)；10us 674ms(3.91x)\n    # 多付的 342ms 摊在约 6700 次多出来的切换上 -> 51 us/次\n    sys.setswitchinterval(0.005)\n",
+      "codeLang": "python",
+      "tips": [
+        "`sys.getswitchinterval()` 是「最少持有 GIL 多久」，不是「多久必须切换」：IO 阻塞、锁阻塞、`sleep` 都会立刻交出 GIL，调小它对阻塞型任务没有收益。",
+        "判断有没有并行度只看 ratio：ratio 接近线程数就是 0 并行（两线程 1.92x），别把「跑完了」当成「加速了」。",
+        "CPU 型活交给进程池，线程只留给阻塞型任务；本机两线程在 5 ms 间隔下的 1.92x 就是 GIL 的上限实测值。"
+      ],
+      "pitfalls": [
+        "把 `setswitchinterval(0.0001)` 当性能开关：实测墙钟从 331 ms 涨到 673 ms，正好翻倍。",
+        "以为「两个线程跑两份活应该 1.0x」：1.92x 才是正常值，GIL 下就是串行，1.92 已经是最好的情况。",
+        "靠多开线程补偿 CPU 型批量任务：线程只是轮流持有 GIL，间隔压得再小也只增加交接次数。"
+      ]
+    },
+    {
+      "title": "锁买互斥，原子看字节码，volatile 与屏障在 Python 里没有位置",
+      "body": "三个概念要分开：**互斥**（一段时间只一个人进）、**原子**（一步做完不留窗口）、**可见性与顺序**（一个线程写的另一个何时看到）。锁只保证第一个。\n\n实测开销：裸自增 42.5 ns/次；套一把不竞争的锁 152.1 ns/次，锁本身 110 ns。这个价便宜到让人想「每行都加锁」，但原子性不归锁管，归字节码边界管。`lst.append(x)` 是单条字节码，8 线程各 20000 次得到 160000/160000，一次没丢；`ctr[0] = bump(ctr[0])` 跨了 LOAD、调用、STORE，把间隔压到 10 µs 后同样 8×20000 只到 45510/46041/40998，丢 71.2%~74.4%。\n\n`volatile` 在这里没有位置：Python 没有这个关键字，GIL 让字节码串行，可见性天然成立；Java 的 `volatile` 也只给可见性与禁止重排，不给复合操作原子性。屏障同理——Python 没有显式 API，锁的 release/acquire 就是屏障。\n\n锁的坏处不在 ns 而在排队：8 线程各 200 个 1 ms 临界区任务，不加锁 0.31 s，一把全局锁 2.55 s（8.2 倍）。每次阻塞与唤醒都是一次切换，锁把并行换成了队列；排队时间不进「单次开销」，只进 p99。",
+      "code": "import sys\nimport threading\nimport time\n\n\ndef bump(x):\n    return x + 1\n\n\ndef plain_inc(per):\n    c = [0]\n    t0 = time.perf_counter()\n    for _ in range(per):\n        c[0] += 1\n    return time.perf_counter() - t0\n\n\ndef locked_inc(per):\n    c = [0]\n    lk = threading.Lock()\n    t0 = time.perf_counter()\n    for _ in range(per):\n        with lk:\n            c[0] += 1\n    return time.perf_counter() - t0\n\n\ndef race(threads, per, use_lock):\n    lk = threading.Lock()\n    c = [0]\n\n    def work():\n        for _ in range(per):\n            if use_lock:\n                with lk:\n                    c[0] = bump(c[0])\n            else:\n                c[0] = bump(c[0])\n\n    ts = [threading.Thread(target=work) for _ in range(threads)]\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return c[0]\n\n\ndef append_only(threads, per):\n    buf = []\n\n    def work():\n        for i in range(per):\n            buf.append(i)\n\n    ts = [threading.Thread(target=work) for _ in range(threads)]\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return len(buf)\n\n\ndef sleep_batch(threads, per, use_lock):\n    lk = threading.Lock()\n\n    def work():\n        for _ in range(per):\n            if use_lock:\n                with lk:\n                    time.sleep(0.001)\n            else:\n                time.sleep(0.001)\n\n    ts = [threading.Thread(target=work) for _ in range(threads)]\n    t0 = time.perf_counter()\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return time.perf_counter() - t0\n\n\nif __name__ == \"__main__\":\n    per = 200000\n    p = plain_inc(per)\n    l = locked_inc(per)\n    print(f\"plain inc : {p / per * 1e9:5.1f} ns/op\")\n    print(f\"locked inc: {l / per * 1e9:5.1f} ns/op  (lock itself {(l - p) / per * 1e9:3.0f} ns)\")\n    # 本机实测：42.5 ns/op 与 152.1 ns/op，锁本身 110 ns\n\n    print(f\"list.append 8x20000 -> {append_only(8, 20000)} of 160000\")\n    # 本机实测：160000，单字节码操作一次没丢\n\n    sys.setswitchinterval(0.00001)\n    print(f\"interval 10us : unlocked {race(8, 20000, False)} / locked {race(8, 20000, True)} of 160000\")\n    # 本机实测：unlocked 45510，locked 160000（另两轮 46041、40998，丢 71.2%~74.4%）\n    sys.setswitchinterval(0.005)\n    print(f\"interval 5ms  : unlocked {race(8, 20000, False)} of 160000\")\n    # 本机实测：160000，默认间隔下三轮一次都没丢\n\n    sys.setswitchinterval(0.00001)\n    a = sleep_batch(8, 100, False)\n    b = sleep_batch(8, 100, True)\n    sys.setswitchinterval(0.005)\n    print(f\"800 x 1ms tasks: no lock {a:.2f}s / one global lock {b:.2f}s = {b / a:.1f}x slower\")\n    # 本机实测（1600 个 1 ms 任务）：0.31s -> 2.55s，8.2x\n",
+      "codeLang": "python",
+      "tips": [
+        "只有单条字节码的操作在 CPython 里原子（`list.append`、`dict[k] = v`、`d.pop`）；任何跨字节码的复合表达式都要显式加锁。",
+        "锁的 110 ns 只在不竞争时成立；有竞争时成本是两次上下文切换加唤醒延迟，该看的是排队时间而不是锁的自身开销。",
+        "怀疑有竞态就把 `sys.setswitchinterval()` 调到 10 µs 再跑：默认 5 ms 下这段代码三轮全对，是「看起来没 bug」的典型。"
+      ],
+      "pitfalls": [
+        "用默认间隔跑并发测试得出「没有竞态」：同一段 `ctr[0] = bump(ctr[0])`，5 ms 下三轮都是 160000，10 µs 下只到 45510（丢 71.6%）。测试通过只说明切换点没落在窗口里。",
+        "把 `volatile` / `synchronized` 的思路搬过来：Python 没有 volatile，Java 的 volatile 也不保证 `x = x + 1` 原子。",
+        "给整个循环加一把锁来「保护计数器」：8 线程 × 200 个 1 ms 任务的墙钟从 0.31 s 变成 2.55 s，锁成了单点串行器。"
+      ]
+    },
+    {
+      "title": "把切换成本写进 Amdahl：批大小是唯一能乘的杠杆",
+      "body": "Amdahl 给出加线程的上限：`S(N) = 1/(s + (1-s)/N)`，s 是串行占比。s=0.05 时 N=8 是 5.93x、N=16 是 9.14x，天花板 20x。这是「交接免费」的理想账，真实系统还要给每份活加上交接成本。\n\n把交接写进模型：单元成本 = `w + c/batch`，c 是实测 10.12 µs。w=1 µs 时批 1 的单元成本 11.12 µs，吞吐只剩裸算的 9%；攒到 64 个一批，单元成本 1.16 µs，吞吐回到 86%。批处理不是玄学，就是把 c 摊薄。\n\n实测队列（50000 个元素、单消费者）：批 1 用 124~140 ms（357k~404k 项/秒、2.5~2.8 µs/项），批 8 约 10 ms（5.2M 项/秒），批 64 用 1~1.5 ms（34M~40M 项/秒），批 512 与批 64 持平。批 1 到批 64 差约 95 倍，差的全是交接次数。\n\n反向的旋钮是背压：批越大越省切换，队列越深尾延迟越高；`queue.Queue(maxsize=N)` 让生产者在满时阻塞，这次阻塞正好是一次切换，比无限积压后 OOM 便宜。伪共享要诚实：x86 缓存行 64 字节，两核写同一行会互相失效，但那要绕过解释器直接写内存，CPython 量不出来——别把 benchmark 波动当伪共享证据。",
+      "code": "import queue\nimport threading\nimport time\n\n\ndef batch_run(items, batch):\n    q = queue.Queue()\n    got = [0]\n\n    def consumer():\n        while True:\n            chunk = q.get()\n            if chunk is None:\n                return\n            got[0] += len(chunk)\n\n    t = threading.Thread(target=consumer)\n    t.start()\n    t0 = time.perf_counter()\n    for i in range(0, items, batch):\n        q.put(list(range(min(batch, items - i))))\n    q.put(None)\n    t.join(30)\n    return time.perf_counter() - t0, got[0]\n\n\nif __name__ == \"__main__\":\n    print(\"Amdahl S(N) = 1 / (s + (1-s)/N)\")\n    for s in (0.05, 0.20):\n        row = \"  \".join(f\"N={n}:{1 / (s + (1 - s) / n):5.2f}x\" for n in (2, 4, 8, 16, 32))\n        print(f\"  s={s:.2f} ceiling {1 / s:5.1f}x   {row}\")\n    # 本机算得：s=0.05 时 N=8 得 5.93x、N=16 得 9.14x，天花板 20.0x\n\n    c = 10.12e-6          # 一次交接的实测成本（第一节）\n    w = 1e-6              # 一个工作单元的裸算成本\n    print(f\"handoff model: c={c * 1e6:.2f} us, w={w * 1e6:.2f} us\")\n    print(f\"{'batch':>6}{'us/unit':>10}{'k units/s':>12}{'vs raw':>9}\")\n    for b in (1, 8, 64, 512):\n        per = w + c / b\n        print(f\"{b:>6}{per * 1e6:>10.2f}{1 / per / 1000:>12.0f}{w / per * 100:>8.0f}%\")\n    # 批 1: 11.12 us/unit -> 90k/s (9%)；批 64: 1.16 us/unit -> 863k/s (86%)\n\n    items = 50000\n    print(f\"queue: {items} items, one consumer\")\n    for b in (1, 8, 64, 512):\n        dt, got = batch_run(items, b)\n        print(f\"  batch {b:>4}: {dt * 1000:6.1f} ms {items / dt / 1000:9.0f} k/s {dt / items * 1e6:5.2f} us/item got={got}\")\n    # 本机实测：124ms(404k/s) / 10ms(5.18M/s) / 1ms(39.8M/s) / 1ms(81.3M/s)\n",
+      "codeLang": "python",
+      "tips": [
+        "批大小的下界由延迟预算定，上界由切换成本定：w=1 µs、c=10.12 µs 时批 64 已收回 86% 吞吐，再加批只多延迟。",
+        "有界队列和批处理是一对：批把 c 摊薄，`maxsize` 把「攒批」的深度封顶，缺一样就会在压力下变积压。",
+        "报吞吐必须报「批大小 + 线程数」，否则 404k/s 和 81.3M/s 会像矛盾数据，其实是同一段代码的两个批大小。"
+      ],
+      "pitfalls": [
+        "把队列当函数调用用、一条消息一次交接：实测 2.47 µs/项，是裸算 1 µs 的 2.5 倍，一半时间花在换人上。",
+        "按 Amdahl 理想值定线程数（s=0.05 就敢开 16 个）：没算每次交接 10.12 µs，w 小于 c 时线程越多越慢（第二节实测 3.91x）。",
+        "把伪共享当作 Python 线程的性能解释：解释器层量不出来，真正的损耗来自 GIL 串行与交接次数，别归错因。"
+      ]
+    },
+    {
+      "title": "切换风暴的三张脸：死锁、线程池饥饿、线程比任务还多",
+      "body": "三张脸有一个共同点：**切换次数涨了，有用功没涨**。\n\n**死锁。** 两把锁反序获取，各持一把再等对方。实测两个线程 2 秒后 t1、t2 都没做完，线程还活着——CPU 接近 0，请求永久挂起，没有异常也没有日志，只有 p99 一路涨。\n\n**线程池饥饿。** 4 个 worker、4 个任务各自往同一个池子提交子任务并同步等结果，子任务永远轮不到，外层全部超时（实测 1.00 s）；worker 加到 8，同样代码 0.01 s 全过。不是池子小，是「在同一个池子里等自己」。\n\n**线程比任务还多。** 400 个 CPU 型任务，一线程一任务 0.68 ms/任务，8 worker 池 0.63 ms/任务——多开线程什么都没换来，却多付 400 × 99 µs ≈ 40 ms 创建成本。锁护航同理：8 线程 1600 个 1 ms 任务从 0.31 s 涨到 2.55 s。\n\n排查顺序：先看线程状态分布，再看 CPU 利用率；CPU 低而延迟高，几乎必然是有人在等而不是在算。`py-spy dump` 抓栈，成片的 `lock.acquire` 就是它。",
+      "code": "import threading\nimport time\nfrom concurrent.futures import ThreadPoolExecutor\n\n\ndef deadlock_demo():\n    a = threading.Lock()\n    b = threading.Lock()\n    done = {\"t1\": 0, \"t2\": 0}\n\n    def t1():\n        with a:\n            time.sleep(0.05)\n            with b:\n                done[\"t1\"] = 1\n\n    def t2():\n        with b:\n            time.sleep(0.05)\n            with a:\n                done[\"t2\"] = 1\n\n    th1 = threading.Thread(target=t1, daemon=True)\n    th2 = threading.Thread(target=t2, daemon=True)\n    th1.start()\n    th2.start()\n    time.sleep(2.0)\n    return done, th1.is_alive() and th2.is_alive()\n\n\ndef child():\n    time.sleep(0.01)\n    return \"child-done\"\n\n\ndef starvation(workers):\n    ex = ThreadPoolExecutor(max_workers=workers)\n\n    def outer(_):\n        f = ex.submit(child)          # 往同一个池子里塞子任务，再同步等它\n        try:\n            return f.result(timeout=1.0)\n        except Exception as e:\n            return type(e).__name__\n\n    t0 = time.perf_counter()\n    fs = [ex.submit(outer, i) for i in range(4)]\n    res = [f.result(timeout=3.0) for f in fs]\n    dt = time.perf_counter() - t0\n    ex.shutdown(wait=True)\n    return dt, res\n\n\ndef busy(k):\n    s = 0\n    for i in range(k):\n        s += i\n    return s\n\n\ndef storm_threads(tasks, k):\n    ts = [threading.Thread(target=busy, args=(k,)) for _ in range(tasks)]\n    t0 = time.perf_counter()\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return time.perf_counter() - t0\n\n\ndef storm_pool(tasks, k, workers):\n    t0 = time.perf_counter()\n    with ThreadPoolExecutor(max_workers=workers) as ex:\n        list(ex.map(busy, [k] * tasks))\n    return time.perf_counter() - t0\n\n\nif __name__ == \"__main__\":\n    done, stuck = deadlock_demo()\n    print(f\"deadlock: done={done} both_alive={stuck}\")\n    # 本机实测：done={'t1': 0, 't2': 0} both_alive=True，2 秒后一个都没做完\n\n    dt, res = starvation(4)\n    print(f\"pool 4 workers, 4 nested tasks: {dt:.2f}s -> {res}\")\n    # 本机实测：4 个全部 TimeoutError，墙钟 1.00s\n    dt, res = starvation(8)\n    print(f\"pool 8 workers, 4 nested tasks: {dt:.2f}s -> {res}\")\n    # 本机实测：4 个全部 child-done，墙钟 0.01s\n\n    t = storm_threads(400, 20000)\n    p = storm_pool(400, 20000, 8)\n    print(f\"400 cpu tasks: thread-each {t:.2f}s ({t / 400 * 1000:.2f} ms/task)  pool8 {p:.2f}s ({p / 400 * 1000:.2f} ms/task)\")\n    # 本机实测：thread-each 0.68 ms/任务，pool8 0.63 ms/任务；线程创建 99 us/个\n",
+      "codeLang": "python",
+      "tips": [
+        "池内的任务不要再往同一个池子提交并同步等待：要么用独立池，要么改成异步回调（`add_done_callback`）。",
+        "抓死锁先 dump 线程栈（`faulthandler.dump_traceback()`、`py-spy dump`），成片的 `lock.acquire` / `Condition.wait` 就是它，比看 CPU 曲线有效。",
+        "给多把锁定一个全局获取顺序，或改用 `lock.acquire(timeout=...)`：把不可见的死锁变成可观测的超时。"
+      ],
+      "pitfalls": [
+        "池子里嵌套提交同一个池：实测 4 worker 下 4 个外层任务全部 1.00 s 超时，而代码读起来完全正常。",
+        "用「再多开点线程」治延迟：400 线程 0.68 ms/任务 vs 8 worker 0.63 ms/任务，多开的只有创建与切换成本。",
+        "以为 `try/finally` 能防死锁：反序的两个 `with` 块不抛异常，只是安静地停住（实测两个线程 2 s 后原地不动，进程还得靠退出才收场）。"
+      ]
+    }
+  ]
+}

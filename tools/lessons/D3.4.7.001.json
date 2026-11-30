@@ -1,0 +1,101 @@
+{
+  "kp_id": "D3.4.7.001",
+  "sections": [
+    {
+      "title": "聚簇索引的叶子放的是整行，二级索引的叶子只有主键",
+      "body": "InnoDB 里一张表就是一棵按主键排序的 B+ 树，叶子页直接放整行，这棵树就是**聚簇索引**：按主键查一行只下降一次就拿到全部列。\n\n二级索引是另一棵树，叶子只存 `(索引列, 主键值)`。按 `org_id` 拿到主键后还要回聚簇索引再走一次才取到 `name`，这叫**回表**。同一条 WHERE、只改 select 列，代价就差一个量级：20 万行表上 `count(org_id)` 是 `USING COVERING INDEX`，`count(name)` 变成 `USING INDEX`（每行回表），实测 5.1 ms 对 42.9 ms。\n\nSQLite 的对应物：rowid 表按 rowid 聚簇，`INTEGER PRIMARY KEY` 是 rowid 别名；`WITHOUT ROWID` 表更接近 InnoDB。\n\n取舍：把查询要用的列都放进索引能省掉回表，代价是索引变宽、写入变贵。",
+      "code": "import sqlite3, time\n\ncon = sqlite3.connect(\":memory:\")\ncon.executescript(\"\"\"\nCREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT, org_id INTEGER);\nCREATE INDEX i_org ON u(org_id);\n\"\"\")\ncon.execute(\"WITH RECURSIVE r(v) AS (SELECT 1 UNION ALL SELECT v+1 FROM r WHERE v<200000)\"\n            \" INSERT INTO u(id, name, org_id) SELECT v, 'name-'||v, v%100 FROM r\")\n\n# 同一个 WHERE，只改 select 的列：只查索引列 = 覆盖索引；查别的列 = 回表\nfor sql, tag in [(\"SELECT count(org_id) FROM u WHERE org_id BETWEEN 10 AND 89\", \"covering\"),\n                 (\"SELECT count(name)   FROM u WHERE org_id BETWEEN 10 AND 89\", \"lookup\")]:\n    steps = [row[-1] for row in con.execute(\"EXPLAIN QUERY PLAN \" + sql)]\n    best = 1e9\n    for _ in range(5):\n        t0 = time.perf_counter()\n        n = con.execute(sql).fetchone()[0]\n        best = min(best, (time.perf_counter() - t0) * 1000)\n    print(\"%-8s rows=%-6d %-56s best=%.1f ms\" % (tag, n, steps[0], best))",
+      "codeLang": "python",
+      "tips": [
+        "执行计划里出现 `USING COVERING INDEX` 就说明这次没回表；把 select 列收窄到索引覆盖的范围，能省掉每行一次树下降。",
+        "按主键分页只要一次树下降，按时间列分页是「二级索引 + 回表」，这是深分页越翻越慢的一半原因。",
+        "建表时先想清楚「谁会按哪列查、还要取哪些列」，再决定要不要把这几列一起放进索引。"
+      ],
+      "pitfalls": [
+        "`SELECT *` 让本该覆盖的查询退化成回表：只把 `count(org_id)` 换成 `count(name)`，实测 5.1 ms 变 42.9 ms。",
+        "以为二级索引「直接」能取到行：二级索引叶子只有主键，取任何非索引列都必然回表。",
+        "在二级索引上做深分页却不带主键：偏移越大越慢，因为每一页都要回表一次。"
+      ]
+    },
+    {
+      "title": "主键宽度不是一张表的事，它被复制进每个二级索引",
+      "body": "聚簇索引有连带成本：**主键值会被复制进每一个二级索引**。InnoDB 二级索引叶子是 `(索引列, 主键)`，主键若是 36 字节 UUID，每个条目多背 36 字节，5 个索引就多背 5 份。\n\nSQLite 的 `WITHOUT ROWID` 表能把这笔账算清：3 万行，`INTEGER` 主键时表 901120 B（30.0 B/行）、二级索引 311296 B；换成 36 字符文本主键后表 2060288 B（68.7 B/行）、二级索引 1478656 B —— 索引 4.7 倍，总占用 1212416 B 到 3538944 B。\n\n自增整型主键流行的另一半理由是插入位置：新值总落在最右叶子是追加写，随机 UUID 落在树中间会触发页分裂（MySQL 文档行为，本机无 MySQL，未实跑）。\n\n取舍会反转：表只有几百行、或业务永远只按 UUID 查，为省 36 字节再加一次 ID 映射反而更贵。",
+      "code": "import sqlite3, os, tempfile, shutil\n\ndef size(keytype, with_index, root):\n    path = os.path.join(root, \"%s_%d.db\" % (keytype, with_index))\n    con = sqlite3.connect(path)\n    con.execute(\"CREATE TABLE t(k %s PRIMARY KEY, org INTEGER NOT NULL, payload TEXT NOT NULL)\"\n                \" WITHOUT ROWID\" % keytype)\n    if with_index:\n        con.execute(\"CREATE INDEX i_org ON t(org)\")\n    rows = [((i if keytype == \"INTEGER\" else \"usr-%032d\" % i), i % 50, \"payload-%08d\" % i)\n            for i in range(1, 30001)]\n    con.executemany(\"INSERT INTO t VALUES (?,?,?)\", rows)\n    con.commit()\n    page_count = con.execute(\"PRAGMA page_count\").fetchone()[0]\n    page_size = con.execute(\"PRAGMA page_size\").fetchone()[0]\n    con.close()\n    return page_count * page_size\n\nroot = tempfile.mkdtemp(prefix=\"idxsize_\")\ntry:\n    for keytype in (\"INTEGER\", \"TEXT\"):\n        table_only = size(keytype, False, root)\n        with_index = size(keytype, True, root)\n        print(\"%-8s table=%8d B  table+index=%8d B  index=%8d B  per_row=%5.1f B\"\n              % (keytype, table_only, with_index, with_index - table_only,\n                 table_only / 30000.0))\nfinally:\n    shutil.rmtree(root, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "聚簇主键选短：`INT` / `BIGINT` 或 8 字节雪花 ID，别把 36 字符 UUID 直接当聚簇键。",
+        "二级索引不能随便加：每个索引都背一份主键，宽主键下这份副本可能比索引列本身还大。",
+        "验表膨胀先跑 `PRAGMA page_count` 乘 `page_size`，比凭「感觉慢」可靠。"
+      ],
+      "pitfalls": [
+        "拿 UUID 当主键后加了 3 个二级索引，实测索引从 311296 B 涨到 1478656 B，磁盘和 buffer pool 一起吃紧。",
+        "用 32 位业务单号（字符串）当主键，一页装不下几行，同样的查询要多读一倍的页。",
+        "以为索引只存索引列：主键被复制进每个二级索引，容量规划少算了一大块。"
+      ]
+    },
+    {
+      "title": "三种写法让索引白建：函数包列、前导百分号、隐式类型转换",
+      "body": "索引能用上的前提很窄：**被比较的必须是索引列本身，且字面量类型对得上**。\n\n一是列上套函数或运算：`substr(name,1,8)='name-777'`、`id + 0 = 7`，计划都是 `SCAN u`，因为索引存的是原始值。\n\n二是 `LIKE`：前导 `%` 无法定界必然全扫；就算前缀 `'name-77%'`，SQLite 默认 `LIKE` 大小写不敏感，也用不上索引。打开 `PRAGMA case_sensitive_like=ON` 后才变成 `SEARCH`，命中 1111 行。\n\n三是隐式类型转换：`code TEXT` 列存了 `'013800138000'` 与 `'13800138000'` 两行，查 `code = 13800138000` 时 SQLite 按 TEXT 亲和把字面量转成 `'13800138000'`，索引照样用上却只返回 1 行，带前导零那行永远查不到。MySQL 方向相反：字符串列与数字比较时列被转成数字，索引不可用（`type=ALL`；未实跑）。",
+      "code": "import sqlite3\n\ncon = sqlite3.connect(\":memory:\")\ncon.executescript(\"\"\"\nCREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT);\nCREATE INDEX i_name ON u(name);\n\"\"\")\ncon.execute(\"WITH RECURSIVE r(v) AS (SELECT 1 UNION ALL SELECT v+1 FROM r WHERE v<200000)\"\n            \" INSERT INTO u(id, name) SELECT v, 'name-'||v FROM r\")\n\ndef step(sql):\n    return [row[-1] for row in con.execute(\"EXPLAIN QUERY PLAN \" + sql)][0]\n\n# 1) 前导通配 + LIKE 默认大小写不敏感 -> 索引整条用不上\nprint(\"LIKE 'name-77%' default :\", step(\"SELECT name FROM u WHERE name LIKE 'name-77%'\"))\ncon.execute(\"PRAGMA case_sensitive_like = ON\")\nprint(\"LIKE 'name-77%' cs-like :\", step(\"SELECT name FROM u WHERE name LIKE 'name-77%'\"))\nprint(\"rows matched           :\", con.execute(\"SELECT count(*) FROM u WHERE name LIKE 'name-77%'\").fetchone()[0])\n\n# 2) 列上套函数或运算 -> 被比较的不再是索引列本身\nprint(\"substr(name,1,8)       :\", step(\"SELECT name FROM u WHERE substr(name,1,8)='name-777'\"))\nprint(\"id + 0                 :\", step(\"SELECT name FROM u WHERE id + 0 = 7\"))\n\n# 3) 隐式类型转换：索引用上了，命中的却不是那一行\ncon.executescript(\"\"\"\nCREATE TABLE phone(code TEXT);\nCREATE INDEX i_code ON phone(code);\nINSERT INTO phone VALUES ('013800138000'), ('13800138000');\n\"\"\")\nprint(\"rows in phone          :\", con.execute(\"SELECT count(*) FROM phone\").fetchone()[0])\nprint(\"code = 13800138000     :\", [r[0] for r in con.execute(\"SELECT code FROM phone WHERE code = 13800138000\")])\nprint(\"code = '013800138000'  :\", [r[0] for r in con.execute(\"SELECT code FROM phone WHERE code = '013800138000'\")])",
+      "codeLang": "python",
+      "tips": [
+        "拿到慢查询先看执行计划：出现 `SCAN` / `type=ALL` 说明索引没进条件，先改写查询再谈加索引。",
+        "字符串列一律用字符串字面量比较，电话、邮编、订单号这类带前导零的值必须按文本存、按文本查。",
+        "列上要套函数时把函数挪到条件右边（`created_at >= '2026-11-01'`），或者干脆建表达式索引。"
+      ],
+      "pitfalls": [
+        "`WHERE date(created_at) = '2026-11-01'` 让 `created_at` 的索引失效，全表扫；本地数据少，测不出差别。",
+        "手机号存 TEXT，代码里写 `WHERE phone = 13800138000`：测试库数据没有前导零所以查得到，生产上带 0 的记录一条都查不出。",
+        "以为前缀 `LIKE 'abc%'` 一定走索引：SQLite 默认 `LIKE` 不区分大小写，实测计划是 `SCAN u`，打开 `case_sensitive_like` 才变 `SEARCH`。"
+      ]
+    },
+    {
+      "title": "NULL 进得了索引，却永远不等于任何值",
+      "body": "`NULL` 不是值，是「不知道」，`= NULL` 的结果是 unknown 而非 TRUE。实测：10 行里 4 行 `org_id IS NULL`，`WHERE org_id = NULL` 返回 0 行；`IS NULL` 才拿到 4 行，计划是 `SEARCH u USING COVERING INDEX i_org (org_id=?)`，NULL 确实写进了索引条目。\n\n聚合会跳过 NULL：`count(*)` 是 10，`count(org_id)` 是 6，差的 4 行就是那批 NULL。报表里「总数」和「有归属的数」对不上，通常在这里。\n\n更隐蔽的是 `NOT IN`：子查询只要返回一个 NULL，整个比较恒为 unknown。同一份数据里 `NOT IN (含 NULL 的子查询)` 返回 0 行，等价的 `NOT EXISTS` 返回 7 行。",
+      "code": "import sqlite3\n\ncon = sqlite3.connect(\":memory:\")\ncon.executescript(\"\"\"\nCREATE TABLE u(id INTEGER PRIMARY KEY, org_id INTEGER);\nCREATE INDEX i_org ON u(org_id);\n\"\"\")\ncon.executemany(\"INSERT INTO u VALUES (?,?)\",\n                [(i, i * 10 if i <= 6 else None) for i in range(1, 11)])\n\ndef step(sql):\n    return [row[-1] for row in con.execute(\"EXPLAIN QUERY PLAN \" + sql)][0]\n\nprint(\"count(*)            :\", con.execute(\"SELECT count(*) FROM u\").fetchone()[0])\nprint(\"count(org_id)       :\", con.execute(\"SELECT count(org_id) FROM u\").fetchone()[0])\nprint(\"org_id = NULL       :\", con.execute(\"SELECT count(*) FROM u WHERE org_id = NULL\").fetchone()[0])\nprint(\"org_id IS NULL      :\", con.execute(\"SELECT count(*) FROM u WHERE org_id IS NULL\").fetchone()[0],\n      \"|\", step(\"SELECT count(*) FROM u WHERE org_id IS NULL\"))\nprint(\"NULL = NULL         :\", con.execute(\"SELECT NULL = NULL\").fetchone()[0])\n\n# 子查询里只要混进一个 NULL，NOT IN 就永远不成立\nsub = \"SELECT org_id FROM u WHERE id <= 3 OR id = 10\"\nprint(\"NOT IN (has NULL)   :\", con.execute(\"SELECT count(*) FROM u WHERE org_id NOT IN (\" + sub + \")\").fetchone()[0])\nprint(\"NOT EXISTS          :\", con.execute(\"SELECT count(*) FROM u WHERE NOT EXISTS\"\n                                            \" (SELECT 1 FROM u x WHERE x.id <= 3 AND x.org_id = u.org_id)\").fetchone()[0])",
+      "codeLang": "python",
+      "tips": [
+        "空值判断只写 `IS NULL` / `IS NOT NULL`，`= NULL` 和 `<> NULL` 都恒不成立。",
+        "子查询可能返回 NULL 时，把 `NOT IN` 换成 `NOT EXISTS`，或者先在子查询里加 `IS NOT NULL`。",
+        "用 `count(*)` 和 `count(列)` 互相校验：两个数不等就说明这一列有 NULL，统计口径要重新确认。"
+      ],
+      "pitfalls": [
+        "`WHERE org_id != 5` 的结果里不含 `org_id IS NULL` 的行（unknown 不是 TRUE），对账时整片少算。",
+        "用 `NOT IN (SELECT ...)` 过滤黑名单，子查询某天多了一个 NULL，整张报表变成 0 行。",
+        "以为唯一索引能保证「这一列最多一个空」：NULL 之间并不相等，多行 NULL 都能插进去。"
+      ]
+    },
+    {
+      "title": "同一句读隔着一次别人提交：快照还是新值由事务边界决定",
+      "body": "同一句 SQL、隔着别人一次提交读两次，结果由**事务边界**决定。\n\n自动提交时每条语句自成一个事务：读到 3 → 别人插入并提交 → 再读变成 4，这是不可重复读。把两次读放进显式 `BEGIN`（WAL 模式），第一次 4、别人提交后仍是 4，`COMMIT` 后才是 5：整个事务共享一份快照，幻读也被挡住（`v='ghost'` 从 0 到 0，提交后才 1）。脏读不会出现：写者 `BEGIN IMMEDIATE` 插了未提交的行，读者查到 0 行。\n\nMySQL 侧：默认 REPEATABLE READ 下普通 `SELECT` 是快照读，`FOR UPDATE` 与写语句是当前读，READ UNCOMMITTED 才允许脏读。\n\n锁的等待是实打实的：一个 20000 行、18 ms 写完却未提交的事务让读者只看到旧值 1 行；第二个写者 `timeout=0.5` 秒，633 ms 后拿到 `database is locked`，提交后重试 3 ms 成功，最终 20002 行。",
+      "code": "import sqlite3, os, tempfile, shutil, time\n\nroot = tempfile.mkdtemp(prefix=\"iso_\")\ntry:\n    # 1) WAL：语句各自提交 vs 显式事务，同一个读者读两次\n    a = sqlite3.connect(os.path.join(root, \"i.db\"), timeout=0.3, isolation_level=None)\n    b = sqlite3.connect(os.path.join(root, \"i.db\"), timeout=0.3, isolation_level=None)\n    a.execute(\"PRAGMA journal_mode=WAL\")\n    a.execute(\"CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)\")\n    a.execute(\"INSERT INTO t VALUES (1,'x'),(2,'y'),(3,'z')\")\n\n    r1 = b.execute(\"SELECT count(*) FROM t\").fetchone()[0]\n    a.execute(\"INSERT INTO t VALUES (4,'w')\")\n    r2 = b.execute(\"SELECT count(*) FROM t\").fetchone()[0]\n    print(\"autocommit reader : %d -> %d\" % (r1, r2))\n\n    b.execute(\"BEGIN\")\n    s1 = b.execute(\"SELECT count(*) FROM t\").fetchone()[0]\n    a.execute(\"INSERT INTO t VALUES (5,'v')\")\n    s2 = b.execute(\"SELECT count(*) FROM t\").fetchone()[0]\n    b.execute(\"COMMIT\")\n    s3 = b.execute(\"SELECT count(*) FROM t\").fetchone()[0]\n    print(\"one txn reader    : %d -> %d -> after commit %d\" % (s1, s2, s3))\n\n    b.execute(\"BEGIN\")\n    p1 = b.execute(\"SELECT count(*) FROM t WHERE v='ghost'\").fetchone()[0]\n    a.execute(\"INSERT INTO t VALUES (6,'ghost')\")\n    p2 = b.execute(\"SELECT count(*) FROM t WHERE v='ghost'\").fetchone()[0]\n    b.execute(\"COMMIT\")\n    p3 = b.execute(\"SELECT count(*) FROM t WHERE v='ghost'\").fetchone()[0]\n    print(\"phantom in txn    : %d -> %d -> after commit %d\" % (p1, p2, p3))\n\n    a.execute(\"BEGIN IMMEDIATE\")\n    a.execute(\"INSERT INTO t VALUES (7,'dirty')\")\n    print(\"uncommitted row   :\", b.execute(\"SELECT count(*) FROM t WHERE v='dirty'\").fetchone()[0])\n    a.execute(\"ROLLBACK\")\n    a.close()\n    b.close()\n\n    # 2) 写锁等待：大事务没提交，第二个写者只能等到超时\n    w1 = sqlite3.connect(os.path.join(root, \"j.db\"), timeout=5.0, isolation_level=None)\n    w2 = sqlite3.connect(os.path.join(root, \"j.db\"), timeout=0.5, isolation_level=None)\n    w1.execute(\"PRAGMA journal_mode=DELETE\")\n    w1.execute(\"CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)\")\n    w1.execute(\"INSERT INTO t VALUES (1,'a')\")\n    w1.execute(\"BEGIN IMMEDIATE\")\n    t0 = time.perf_counter()\n    w1.executemany(\"INSERT INTO t VALUES (?,?)\", [(i, \"row-%d\" % i) for i in range(2, 20002)])\n    print(\"big txn           : 20000 rows in %.0f ms, uncommitted\"\n          % ((time.perf_counter() - t0) * 1000))\n    print(\"reader sees       :\", w2.execute(\"SELECT count(*) FROM t\").fetchone()[0])\n    t0 = time.perf_counter()\n    try:\n        w2.execute(\"INSERT INTO t VALUES (99999,'blocked')\")\n    except sqlite3.OperationalError as e:\n        print(\"second writer     : failed after %.0f ms: %s\"\n              % ((time.perf_counter() - t0) * 1000, e))\n    w1.execute(\"COMMIT\")\n    t0 = time.perf_counter()\n    w2.execute(\"INSERT INTO t VALUES (99999,'blocked')\")\n    print(\"after commit      : retried in %.0f ms, count=%d\"\n          % ((time.perf_counter() - t0) * 1000,\n             w2.execute(\"SELECT count(*) FROM t\").fetchone()[0]))\n    w1.close()\n    w2.close()\nfinally:\n    shutil.rmtree(root, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "需要「一组读彼此一致」就必须显式开事务；只查一次，自动提交就够，别为了省事把整段逻辑包进大事务。",
+        "事务里只放必须原子化的语句；把 HTTP 调用、文件写入塞进事务，写锁会被握到别人超时。",
+        "看到 `database is locked` / 锁等待超时应退避重试，而不是把 timeout 调大掩盖住慢事务。"
+      ],
+      "pitfalls": [
+        "在自动提交下做「读-判断-写」，中间被别人插入，判断依据已经过期（不可重复读）。",
+        "一个事务里先查余额、再调外部接口、再更新，锁被握几百毫秒，实测并发写者在 633 ms 后直接失败。",
+        "以为设了 REPEATABLE READ 就不会读到新数据：加 `FOR UPDATE` 的那条读是当前读，读到的是最新已提交版本。"
+      ]
+    },
+    {
+      "title": "N+1 查询：1001 条 SELECT 换 1 条 JOIN 的实测代价",
+      "body": "1000 个用户各查一次订单金额：循环里共 1001 条 `SELECT`，本机实测 116~196 ms；一条 `JOIN` 只有 1 条语句、0.4 ms，两边总和都是 271550。语句数 1001 对 1，耗时 300~500 倍。\n\n慢的根因不是 SQL 写得差，而是**往返次数**：每次 `execute` 都要解析、加锁、定位 B 树、取结果。进程内一次 0.1 ms 看不出来，换成网络往返 0.5~2 ms，1000 次就是 0.5~2 秒。ORM 懒加载的 `user.orders` 就是这条路径。\n\n三种修法：一次 `JOIN` 取回；`WHERE user_id IN (...)` 批量取回再在内存分组；让 ORM 显式预加载。`JOIN` 要防一对多放大行数，`IN` 列表太长要分片。\n\n判据：在驱动层数语句条数（`set_trace_callback` / MySQL general log），条数随列表长度线性增长就是 N+1。",
+      "code": "import sqlite3, os, tempfile, shutil, time\n\nroot = tempfile.mkdtemp(prefix=\"n1_\")\ntry:\n    con = sqlite3.connect(os.path.join(root, \"n.db\"), isolation_level=None)\n    con.executescript(\"\"\"\nCREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);\nCREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER, amount INTEGER);\nCREATE INDEX i_uid ON orders(user_id);\n\"\"\")\n    con.executemany(\"INSERT INTO users VALUES (?,?)\", [(i, \"u%d\" % i) for i in range(1, 1001)])\n    con.executemany(\"INSERT INTO orders VALUES (?,?,?)\",\n                    [(i, i % 1000 + 1, 10 + i % 90) for i in range(1, 5001)])\n\n    counter = {\"select\": 0}\n    def trace(sql):\n        if sql.lstrip().upper().startswith(\"SELECT\"):\n            counter[\"select\"] += 1\n    con.set_trace_callback(trace)\n\n    # 1) N+1：先取用户列表，再逐个用户查一次订单金额\n    t0 = time.perf_counter()\n    total = 0\n    for (uid,) in con.execute(\"SELECT id FROM users\").fetchall():\n        total += con.execute(\"SELECT coalesce(sum(amount),0) FROM orders WHERE user_id=?\",\n                             (uid,)).fetchone()[0]\n    ms_n1, stmt_n1 = (time.perf_counter() - t0) * 1000, counter[\"select\"]\n\n    # 2) 一条 JOIN 拿同样的结果\n    counter[\"select\"] = 0\n    t0 = time.perf_counter()\n    total2 = con.execute(\"SELECT sum(amount) FROM users u JOIN orders o ON o.user_id = u.id\").fetchone()[0]\n    ms_join, stmt_join = (time.perf_counter() - t0) * 1000, counter[\"select\"]\n    con.close()\n\n    print(\"N+1 : statements=%d sum=%d %.1f ms\" % (stmt_n1, total, ms_n1))\n    print(\"JOIN: statements=%d sum=%d %.1f ms\" % (stmt_join, total2, ms_join))\n    print(\"ratio: statements %.0fx, time %.0fx\" % (stmt_n1 / stmt_join, ms_n1 / ms_join))\nfinally:\n    shutil.rmtree(root, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "先数语句条数再看耗时：数据量小时耗时看不出 N+1，语句数一眼就能看出来。",
+        "批量取回后在内存里分组，通常比 JOIN 更好复用，因为 JOIN 会因一对多把结果行数放大。",
+        "ORM 的懒加载要显式关掉或预加载，`for u in users: u.orders` 就是 N+1 的模板代码。"
+      ],
+      "pitfalls": [
+        "列表页 20 行时接口 30 ms，导出 5000 行时超时 —— 同一条代码路径，语句数从 21 涨到 5001。",
+        "用 JOIN 修了 N+1 却没注意一对多，5 万行订单被放大成几十万行，内存先爆。",
+        "只在本地 SQLite 上测性能：本地一次查询 0.1 ms，N+1 看起来「也不慢」，上线换成网络往返才暴露。"
+      ]
+    }
+  ]
+}

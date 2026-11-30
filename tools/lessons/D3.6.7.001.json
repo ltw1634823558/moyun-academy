@@ -1,0 +1,101 @@
+{
+  "kp_id": "D3.6.7.001",
+  "sections": [
+    {
+      "title": "「默认端口」住在客户端库里，不在服务器上——判据是「谁替你补了这个号」",
+      "body": "判据只有一句：URL 里没写端口时，是谁把 80 填进去的。填它的是客户端类上的一个常量，不是服务器上的某个开关。CPython 里这个常量有两份：`http.client.HTTPConnection.default_port` 是 80，`HTTPSConnection.default_port` 是 443；而 `urlparse('http://example.com/').port` 返回的是 `None`——URL 文本里根本没有端口这个字段。两边一对照就能定位：默认端口是**客户端发起连接前的猜测**，服务器只是碰巧监听在那里。\n\n所以「HTTPS 默认 443」的准确含义是「客户端在 https:// 后面什么也不写时会拨 443」，而不是「443 上只能跑 HTTPS」。判据可判定：你能指出那个常量挂在哪个类上，就答对了；你想说「服务器规定必须是 443」，就答错了。",
+      "code": "import http.client\nfrom urllib.parse import urlparse\n\n# 默认端口不是服务器属性，而是客户端类上的一个常量\nprint(\"HTTPConnection.default_port  =\", http.client.HTTPConnection.default_port)    # 80\nprint(\"HTTPSConnection.default_port =\", http.client.HTTPSConnection.default_port)   # 443\n\n# URL 文本里根本没有端口字段：没写就是 None\nfor u in (\"http://example.com/\", \"https://example.com/\",\n          \"http://example.com:8080/\", \"https://example.com:8443/\"):\n    print(f\"{u:<28} urlparse.port={urlparse(u).port!r}\")\n\n# 构造连接对象不会建连，可以放心读它替你补的那个号\nprint(\"HTTPConnection('example.com').port  =\", http.client.HTTPConnection(\"example.com\").port)   # 80\nprint(\"HTTPSConnection('example.com').port =\", http.client.HTTPSConnection(\"example.com\").port)  # 443",
+      "codeLang": "python",
+      "tips": [
+        "判据：URL 里没写端口时是谁补的——`urlparse` 给 `None`，`HTTPConnection.default_port` 给 80。",
+        "`HTTPConnection('example.com')` 只构造不连接，可以放心用它读默认端口；`.port` 在构造时已经填好。",
+        "默认端口 = IANA 注册表 + 客户端实现的一份约定；改一行客户端常量就能让它指向别处，服务器毫无察觉。"
+      ],
+      "pitfalls": [
+        "拿 `urlparse('https://example.com/').port` 直接拼 socket 地址：它是 `None` 不是 443，`TypeError` 抛在连接之前。",
+        "以为默认端口是协议规范：`http://example.com:8080/` 一样是 HTTP，没有任何东西校验它必须是 80。",
+        "把「默认」读成「只能」：客户端不写端口才补 443，写了 8443 就拨 8443，服务端照样听得懂。"
+      ]
+    },
+    {
+      "title": "端口是 16 位无符号整数：65535 是最后一个，65536 在进内核之前就被拒",
+      "body": "「默认端口」的取值空间先钉死，否则背下来的数没有容身之处。端口字段是 16 位无符号整数，区间 0~65535，硬边界在 `bind` 里：`bind(('127.0.0.1', 65535))` 成功且 `getsockname()` 原样回显 65535；`bind(..., 65536)` 直接 `OverflowError: bind(): port must be 0-65535.`，`-1` 报同一条。`struct.pack('>H', 65536)` 也拒收，报 `'H' format requires 0 <= number <= 65535`——两个独立入口给出同一个区间，这是类型宽度，不是谁的规定。\n\n真正危险的是中间那层掩码。`65536 & 0xFFFF` 等于 **0**，而 0 的含义是「请内核随便挑一个」。于是写错的 65536 不会报错，会静默变成临时端口：服务看起来起来了，客户端连 65536 永远连不上。同一个掩码作用在 `-1` 上得到 65535，在 `131072` 上又得到 0——越界值全被折叠进合法区间，一个错都不报。",
+      "code": "import socket, struct\n\n# 16 位无符号：65535 是最后一个合法值，65536 在进内核之前就被拒\nfor v in (65535, 65536, -1, 0):\n    s = socket.socket()\n    try:\n        s.bind(('127.0.0.1', v))\n        print(f\"bind({v:>6}) -> OK  getsockname={s.getsockname()}\")\n    except Exception as e:\n        print(f\"bind({v:>6}) -> {type(e).__name__}: {e}\")\n    finally:\n        s.close()\n\n# 第二个独立入口给出同一个区间：这是类型宽度，不是约定\nfor v in (65535, 65536):\n    try:\n        print(f\"struct.pack('>H', {v}) ->\", struct.pack('>H', v).hex())\n    except Exception as e:\n        print(f\"struct.pack('>H', {v}) -> {type(e).__name__}: {e}\")\n\n# 危险的是中间那层掩码：越界值被折叠进合法区间，一个错都不报\n# 掩码结果为 0 时含义是「请内核现发一个临时端口」\nfor v in (65536, 65537, 131072, -1):\n    print(f\"{v:>7} & 0xFFFF = {v & 0xFFFF:>5}\")",
+      "codeLang": "python",
+      "tips": [
+        "边界只记两个数：65535 能用、65536 不能用；`-1` 和 `65536` 报的是同一条 `OverflowError`。",
+        "`bind` 到 0 不是「端口 0」，是「请内核分配」，`getsockname()` 回读到的才是真端口。",
+        "端口号一旦经过 `& 0xFFFF` 或 `struct.pack('>H', ...)` 就回不去了，越界值会被折叠成区间内的另一个数。"
+      ],
+      "pitfalls": [
+        "配置里写 65536 想避开常用端口，结果被 `& 0xFFFF` 折叠成 0：服务随机监听，健康检查永远连不上。",
+        "把 `-1` 当「未设置」传进 `bind`：`OverflowError` 抛在启动路径上，容器直接起不来。",
+        "以为端口能到 65536 因为有 65536 个：个数是 65536，最大值是 65535，差一这件事只能靠边界试出来。"
+      ]
+    },
+    {
+      "title": "一条连接是四元组，默认端口只描述服务端那一半",
+      "body": "把「默认端口」放到连接上看，它只覆盖四元组 `(客户端IP, 客户端端口, 服务端IP, 服务端端口)` 里的一个位置。服务端 `bind` 一次、`listen` 之后端口固定；每来一个客户端，内核从动态端口段现发一个新号——三次连接拿到的客户端端口互不相同，而服务端端口三次都是同一个。两条连接能同时存在，靠的正是客户端端口不同。\n\n这就是「客户端默认端口」这个说法根本不成立的原因：客户端没有默认端口，只有 `bind(..., 0)` 让内核挑。`netsh int ipv4 show dynamicport tcp` 在本机给出 Start Port 49152、Number of Ports 16384，即 49152~65535 这一段。所以背端口只背服务端那一个数，客户端那个数是操作系统每次现发的，记也记不住。",
+      "code": "import socket\n\nsrv = socket.socket()\nsrv.bind(('127.0.0.1', 0))       # 0 = 请内核挑；服务端拿到的那个才是固定端口\nsrv.listen(8)\nsport = srv.getsockname()[1]\nprint(f\"server listens on fixed port {sport}\")\n\npairs = []\nfor i in range(3):\n    c = socket.create_connection(('127.0.0.1', sport))\n    conn, addr = srv.accept()\n    print(f\"conn{i}: client_port={c.getsockname()[1]:<6} server_port={conn.getsockname()[1]}\")\n    pairs.append((c, conn))\n\nclient_ports = [c.getsockname()[1] for c, _ in pairs]\nserver_ports = [conn.getsockname()[1] for _, conn in pairs]\nprint(\"client ports all different:\", len(set(client_ports)) == len(client_ports))\nprint(\"server port constant      :\", len(set(server_ports)) == 1)\nfor c, conn in pairs:\n    c.close()\n    conn.close()\nsrv.close()",
+      "codeLang": "python",
+      "tips": [
+        "背端口只背服务端那一个；客户端端口由内核从 49152~65535 现发，每次连接都不同。",
+        "服务端端口固定不等于「一个端口只能一条连接」：四元组不同就是两条连接，区分它们的是客户端端口。",
+        "查本机动态端口段：`netsh int ipv4 show dynamicport tcp`，本机是 49152 起、16384 个。"
+      ],
+      "pitfalls": [
+        "在客户端 `bind(('0.0.0.0', 8080))` 去连服务端：第二条连接就 `OSError: Address already in use`，四元组被自己锁死了。",
+        "看到 `netstat` 里 5 位数端口就以为「服务换端口了」：那是客户端临时端口，服务端还是原来那个。",
+        "把 `bind(..., 0)` 的成功当成「监听在 0 端口」：0 是分配请求，回读 `getsockname()` 才有端口。"
+      ]
+    },
+    {
+      "title": "端口号不携带协议语义：443 上跑明文 HTTP 完全合法",
+      "body": "80 和 443 的差别不在线路上，在「客户端连上之后先不先握手」。做一个可复现的对照：在随机端口起一个纯明文 `http.server`，`urllib` 用 `http://` 访问，返回 200 和正文；同一个端口换成 `ssl` 去握手，立刻 `SSLError: [SSL: WRONG_VERSION_NUMBER]`。加不加密由**客户端发什么**决定，端口号一个字节都没参与——服务端收到的是被当成 TLS 记录解析的 HTTP 响应，于是报版本号错。\n\n反过来同样成立：把 SSH 从 22 挪到 2222，安全性一点没变，变的只是自动扫描脚本的命中率。端口是门牌号，不是门锁。任何「端口号更大/更冷门所以更安全」的说法，都在讲机制之外的东西，它的收益只体现在扫描流量上。\n\n由此可以推出一条实用结论：改端口是**降噪**，不是**加密**；两者要分别做，不能互相替代。",
+      "code": "import http.server, socket, ssl, threading, urllib.request\n\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        body = b\"plaintext http, no tls\"\n        self.send_response(200)\n        self.send_header(\"Content-Length\", str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n\n    def log_message(self, *args):\n        pass\n\nsrv = http.server.HTTPServer((\"127.0.0.1\", 0), H)\nport = srv.server_address[1]\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nprint(f\"plain HTTP server on 127.0.0.1:{port} (no TLS)\")\n\nwith urllib.request.urlopen(f\"http://127.0.0.1:{port}/\", timeout=5) as r:\n    print(\"urllib http://  ->\", r.status, r.read().decode())\n\nctx = ssl.create_default_context()\ntry:\n    s = socket.create_connection((\"127.0.0.1\", port), timeout=5)\n    ctx.wrap_socket(s, server_hostname=\"127.0.0.1\")\n    print(\"tls handshake -> OK (unexpected)\")\nexcept Exception as e:\n    print(\"tls handshake ->\", type(e).__name__, \"|\", str(e)[:60])\n\nsrv.shutdown()\nsrv.server_close()",
+      "codeLang": "python",
+      "tips": [
+        "判据：加密与否看客户端第一个字节是不是 TLS ClientHello，与端口号无关。",
+        "`WRONG_VERSION_NUMBER` 的含义是「对端回的不是 TLS 记录」，先查对端协议，别去查证书。",
+        "改默认端口只能降低被扫到的概率；认证与加密强度发生在握手层，两件事分开做。"
+      ],
+      "pitfalls": [
+        "以为服务改到 8443 就安全了：明文 HTTP 照样被中间人读走，8443 只是另一个数字。",
+        "用 `https://` 访问明文端口，拿到 `WRONG_VERSION_NUMBER` 就去查证书链，方向从一开始就错了。",
+        "把「443 是加密端口」当成 HTTPS 必须 443 的理由：换个端口的 HTTPS 一样加密，443 上的明文一样明文。"
+      ]
+    },
+    {
+      "title": "最容易记混的 20/21 是记忆陷阱，「443 比 80 安全」才是机制误解",
+      "body": "分界线可以下得很硬：两个候选答案能不能在同一个服务的同一时刻**同时为真**。FTP 就是同时为真的那一类——`getservbyport(21)` 返回 `ftp`，`getservbyport(20)` 返回 `ftp-data`，两条都在本机服务表里：21 走控制连接，20 走数据连接，且只在主动模式下由服务端发起。这是**记忆陷阱**：没有哪一条是错的，你只是记混了哪条管什么。\n\n另一类正好相反：`getservbyport(443)` 是 `https`、`getservbyport(80)` 是 `http`，但「443 更安全因为它是加密端口」这句是**机制误解**——端口号根本不参与任何加密计算，要删的是那个因果，不是换个数字。\n\n顺带一个能记住的实测：本机服务表里有 1433 的 `ms-sql-s`，却没有 3306 和 5432，`getservbyport(3306)` 直接 `OSError`。3306 只存在于 IANA 注册表，系统表里查不到——查得到的可以现场读，查不到的才真的要背。",
+      "code": "import socket\n\n# 两个都在本机服务表里：21 控制连接，20 数据连接\nfor p in (20, 21, 22, 23, 25, 80, 443, 1433, 3306, 5432):\n    try:\n        print(f\"getservbyport({p:<5}) -> {socket.getservbyport(p)}\")\n    except OSError as e:\n        print(f\"getservbyport({p:<5}) -> {type(e).__name__}: {e}\")\n\n# 反向查：名字 -> 端口\nfor name in (\"ftp\", \"ftp-data\", \"https\", \"ms-sql-s\", \"mysql\"):\n    try:\n        print(f\"getservbyname({name!r:<11}) -> {socket.getservbyname(name)}\")\n    except OSError as e:\n        print(f\"getservbyname({name!r:<11}) -> {type(e).__name__}\")",
+      "codeLang": "python",
+      "tips": [
+        "分界线：两个答案能同时为真 = 记忆陷阱（记职责）；只有一个能产生声称的效果 = 机制误解（删因果）。",
+        "FTP 记 21 控制、20 数据；主动模式下 20 是服务端主动连回来的，所以它平时不监听。",
+        "别拿「本机服务表里查不到」当「端口不对」：3306、5432 本来就不在 Windows 的 services 文件里。"
+      ],
+      "pitfalls": [
+        "把 20/21 记反成「21 是数据」：防火墙只放 21 时能登录、不能传文件，症状是登录成功后 `ls` 卡住。",
+        "把「443 是加密端口」当成协议事实：同一台机器的 443 上完全可以跑明文，加密与否由应用层决定。",
+        "以为 `getservbyport` 能查到所有默认端口：它只读本机服务表，3306、5432、6379 一律 `OSError`。"
+      ]
+    },
+    {
+      "title": "端口写错之后，症状由「谁在监听」决定，不由你写错的数字决定",
+      "body": "三种可区分的形态，都能复现。**对端没有监听**：本机连 11 个无人监听的端口（20/21/22/23/25/80/443/3306/5432/6379/27017），11 次全是 `TimeoutError`，每次耗满 2 秒超时（多轮实测 1999.7~2015.3 ms）；同一个程序连一个真正 `listen` 的端口，15.1 ms 就 `CONNECTED`。注意这里**不是** `ConnectionRefusedError`——Windows 防火墙对未监听端口静默丢包，于是「端口写错」和「网络不通」在客户端看起来一模一样。\n\n**对端有监听但协议不同**：连接立刻成功，你读到的第一个字节不是 `HTTP/1.1`，症状是解析错误而不是连接错误。**端口越界**：`OverflowError` 在 `bind` 阶段就抛，服务根本没起来，这种反而最好查，因为它不装成网络问题。\n\n所以排查顺序固定成三步：先看连接是「秒成功」「卡满超时」还是「启动就崩」，再决定去查协议、查防火墙、还是查配置里的数字范围。",
+      "code": "import socket, time\n\ndef probe(port, timeout=2.0):\n    s = socket.socket()\n    s.settimeout(timeout)\n    t0 = time.perf_counter()\n    try:\n        s.connect(('127.0.0.1', port))\n        res = \"CONNECTED\"\n    except OSError as e:\n        res = type(e).__name__\n    finally:\n        s.close()\n    return res, round((time.perf_counter() - t0) * 1000, 1)\n\n# 11 个无人监听的默认端口：全部卡满超时，没有一个是 ConnectionRefused\nfor p in (20, 21, 22, 23, 25, 80, 443, 3306, 5432, 6379, 27017):\n    res, ms = probe(p)\n    print(f\"127.0.0.1:{p:<6} {res:<14} {ms:>7} ms\")\n\nsrv = socket.socket()\nsrv.bind(('127.0.0.1', 0))\nsrv.listen(1)\nres, ms = probe(srv.getsockname()[1])\nprint(f\"listening port      {res:<14} {ms:>7} ms\")\nsrv.close()",
+      "codeLang": "python",
+      "tips": [
+        "先分类再排查：秒成功 -> 查协议；卡满超时 -> 查监听与防火墙；启动即崩 -> 查端口数值范围。",
+        "本机 11 个未监听端口全部 `TimeoutError`，别拿「没有 ConnectionRefused」证明端口是对的。",
+        "用 `netstat -ano | findstr :端口` 确认到底有没有人监听，比猜快得多。"
+      ],
+      "pitfalls": [
+        "看到超时就去查路由和 DNS：本机 loopback 的未监听端口也是满超时，2004.2 ms 一样白等。",
+        "把「连上了」当成「端口对了」：任何进程都能接受 TCP 握手，协议不对只会在读第一个字节时炸。",
+        "只改客户端端口不改服务端：秒级的超时会被当成网络故障，实际是两边配置对不上。"
+      ]
+    }
+  ]
+}

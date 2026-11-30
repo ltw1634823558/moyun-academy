@@ -1,0 +1,82 @@
+{
+  "kp_id": "D3.12.22.001",
+  "sections": [
+    {
+      "title": "指标在打点那一刻就替你决定了以后还能查什么",
+      "body": "指标不是「先记下来、事后慢慢算」的东西：`counter.inc()` 或 `histogram.observe()` 执行的那一刻，标签组合就被固化成一条时间序列，之后你只能在这些列上重算聚合。这一刀比想象中狠，因为它同时决定了**哪些问题以后永远问不出来**。\n\n20,000 条请求、5 个 route、2 种 status、2,000 个用户：按 `route+status` 打点得到 10 条序列，一次抓取 588 字节；标签换成 `route+user`，序列涨到 8,646 条，一次抓取 474,164 字节。按 15 秒抓一次算，前者一天 3.23 MB，后者 2,604.66 MB——同一个计数器，字节放大 806.4 倍。\n\n代价也不止字节：8,646 条 `route+user` 序列里 2,767 条（32.0%）整段只收到 1 个请求，平均 2.31 个请求/条，在这种序列上算分位数等于掷骰子。而如果第一次只打了 `route+status`，事后想回答「用户 1387 的提交慢不慢」，只能改代码、重新发布、等新数据积累：存量数据没有这一列。",
+      "codeLang": "python",
+      "tips": [
+        "标签就是 schema：加一个 `user_id` 标签等于把序列数乘以用户数（实测 10 -> 8,646，抓取字节 806.4 倍）。上线前先算「每个标签取值数之积」，超过几千就别打。",
+        "高频维度（`user_id`、`order_id`、原始 path、`trace_id`）永远不进标签，写进日志字段或 exemplar 里。",
+        "序列数不是越大越好：实测 32.0% 的序列只有一个请求，这种序列上的聚合没有统计意义，只是账单。"
+      ],
+      "pitfalls": [
+        "拿原始 URL 当 route 标签：`/quiz/123/submit` 每个 id 一条序列，一天就能把 5 条打成几千条，先超时的是抓取，不是磁盘。",
+        "先上 `route+status` 发现不够用，再想补 `user_id`：历史样本里没有这一列，只能从改代码那天重新积累。"
+      ],
+      "code": "\"\"\"打点那一刻就决定了「以后还能问什么」: 标签基数与抓取字节。\"\"\"\nimport random\n\nrandom.seed(7)\n\nROUTES = [\"/quiz/list\", \"/quiz/submit\", \"/user/login\", \"/sync/pull\", \"/report/upload\"]\nUSERS = 2000\nN = 20000\n\nreq = []\nfor i in range(N):\n    st = 200 if random.random() < 0.96 else 500\n    req.append((ROUTES[i % len(ROUTES)], st, random.randrange(USERS), random.randint(8, 900)))\n\n\ndef series_count(fn):\n    return len({fn(r) for r in req})\n\n\ndef expose(fn, names):\n    agg = {}\n    for r in req:\n        k = fn(r)\n        agg[k] = agg.get(k, 0) + 1\n    lines = []\n    for k, v in agg.items():\n        lab = \",\".join('%s=\"%s\"' % (n, x) for n, x in zip(names, k))\n        lines.append('quiz_requests_total{%s} %d' % (lab, v))\n    return len(\"\\n\".join(lines).encode(\"utf-8\"))\n\n\nby_route_status = lambda r: (r[0], r[1])\nby_route_user = lambda r: (r[0], r[2])\n\nn1 = series_count(by_route_status)\nn2 = series_count(by_route_user)\nb1 = expose(by_route_status, (\"route\", \"status\"))\nb2 = expose(by_route_user, (\"route\", \"user\"))\nscrapes = 86400 // 15\n\nprint(\"请求 %d 条: route 5 个, status 2 种, user %d 个\" % (N, USERS))\nprint(\"route+status: 序列 %3d, 一次抓取 %6d 字节, 一天 %.2f MB\" % (n1, b1, b1 * scrapes / 2 ** 20))\nprint(\"route+user  : 序列 %3d, 一次抓取 %6d 字节, 一天 %.2f MB\" % (n2, b2, b2 * scrapes / 2 ** 20))\nprint(\"序列放大 %.1f 倍, 字节放大 %.1f 倍\" % (n2 / n1, b2 / b1))\n\ncnt = {}\nfor r in req:\n    k = (r[0], r[2])\n    cnt[k] = cnt.get(k, 0) + 1\nsingle = sum(1 for v in cnt.values() if v == 1)\nprint(\"这 %d 条序列里有 %d 条只收到 1 个请求 (%.1f%%), 平均 %.2f 个/条\"\n      % (n2, single, single / n2 * 100, N / n2))\nprint(\"两种打点方式都能回答的组数: route+status %d 组 / route+user %d 组, \"\n      \"但 status=500 的占比只有带 status 标签才看得见\" % (n1, n2))\n"
+    },
+    {
+      "title": "只有 sum、count、直方图能跨实例合并：平均的 p99 不是答案",
+      "body": "聚合能不能跨实例，取决于**落盘时存的是什么形态**，而不是查询时套哪个函数。均值只要存了 `sum` 和 `count`，怎么合并都精确；分位数只存了一个数字，合并就只能瞎猜。\n\n先走最常见的错路——平均各窗口的均值：6 个 10 秒窗口共 20,000 条请求，真均值 66.81 ms。把 6 个窗口各自的均值再平均一次得 49.04 ms，偏 -17.77 ms（-26.6%），因为窗口请求数从 9,000 掉到 700，等权平均给了小窗口同样的票。改存 sum/count 再合并，偏差 0.00 ms。\n\n分位更糟：3 个实例各 10,000 条，p99 分别是 808 / 267 / 360 ms，直接平均得 478.3 ms，而池化后真 p99 是 737 ms，偏低 35.1%——平均把慢实例的尾巴抹平了。换成直方图，各实例桶计数相加、取 99% 所在桶的上界得 800 ms，偏高 8.5%；桶放宽到 500 ms 步长偏到 +42.5%。直方图的误差方向已知（永远不低于真值，最多一个桶宽），平均分位的误差方向与大小都不知道——这就是为什么 `histogram_quantile` 只吃桶，不吃别人算好的 p99。",
+      "codeLang": "python",
+      "tips": [
+        "均值存 `sum`/`count`、分位存桶：这两种形态可合并，误差分别是 0 和一个桶宽。",
+        "跨实例算 p99 只有两条路：拉原始样本，或合并直方图。平均别人算好的 p99 实测偏 -35.1%，方向还是偏低，大促前不会报警。",
+        "桶宽直接决定误差上限：最大步长 1600 ms 时偏 +8.5%，500 ms 步长偏 +42.5%。宁可多几个桶，也别回头算平均。"
+      ],
+      "pitfalls": [
+        "把各实例的 p99 平均（或取 `max_over_time`）当全局 p99：慢实例被稀释，实测 737 ms 被报成 478.3 ms。",
+        "对已经按窗口算好的均值再平均：低流量窗口拿到同样的票，实测偏 -26.6%。",
+        "以为 `histogram_quantile` 能修正桶边界：它只能在桶内插值，桶没覆盖到的地方只能返回上界。"
+      ],
+      "code": "\"\"\"只有 sum/count/直方图能跨实例合并; 平均的分位不是答案。\"\"\"\nimport random\n\nrandom.seed(11)\n\n# 6 个 10 秒窗口, 前后负载与耗时都不同\nWINDOWS = [(9000, 40, 120), (5000, 40, 120), (2500, 20, 60),\n           (1600, 20, 60), (1200, 15, 40), (700, 15, 40)]\nlat_all = []\nwin_mean = []\nwin_sum = 0\nfor cnt, lo, hi in WINDOWS:\n    vals = [random.randint(lo, hi) for _ in range(cnt)]\n    lat_all.extend(vals)\n    win_sum += sum(vals)\n    win_mean.append(sum(vals) / cnt)\n\ntrue_mean = sum(lat_all) / len(lat_all)\nnaive = sum(win_mean) / len(win_mean)\nprint(\"6 个窗口共 %d 条: 真均值 %.2f ms\" % (len(lat_all), true_mean))\nprint(\"平均这 6 个「窗口均值」: %.2f ms, 偏 %+.2f ms (%+.1f%%)\"\n      % (naive, naive - true_mean, (naive - true_mean) / true_mean * 100))\nprint(\"存 sum/count 再合并: %.2f ms, 偏 %+.2f ms\"\n      % (win_sum / len(lat_all), win_sum / len(lat_all) - true_mean))\n\n# p99: 3 个实例, 实例 0 是慢节点\nINST, PER = 3, 10000\ninst = []\nfor i in range(INST):\n    base = 420 if i == 0 else 120\n    vals = []\n    for _ in range(PER):\n        v = max(1, int(random.gauss(base, base * 0.35)))\n        if random.random() < 0.01:\n            v *= 6\n        vals.append(v)\n    inst.append(vals)\n\n\ndef p99(vals):\n    s = sorted(vals)\n    return s[int(len(s) * 0.99)]\n\n\nper = [p99(v) for v in inst]\npooled = [v for vals in inst for v in vals]\ntrue_p99 = p99(pooled)\navg_p99 = sum(per) / len(per)\nprint(\"\")\nprint(\"3 个实例各 %d 条, 各自 p99 = %s ms\" % (PER, per))\nprint(\"平均这三个 p99 = %.1f ms, 池化真 p99 = %d ms, 偏 %+.1f%%\"\n      % (avg_p99, true_p99, (avg_p99 - true_p99) / true_p99 * 100))\n\n\ndef hist(vals, bounds):\n    c = [0] * (len(bounds) + 1)\n    for v in vals:\n        for i, b in enumerate(bounds):\n            if v <= b:\n                c[i] += 1\n                break\n        else:\n            c[-1] += 1\n    need = sum(c) * 0.99\n    acc = 0\n    for i, x in enumerate(c):\n        acc += x\n        if acc >= need:\n            return bounds[i] if i < len(bounds) else bounds[-1]\n    return bounds[-1]\n\n\nfor bounds in ([50, 100, 200, 400, 800, 1600, 3200],\n               list(range(50, 3250, 500))):\n    est = hist(pooled, bounds)\n    step = max(bounds[i + 1] - bounds[i] for i in range(len(bounds) - 1))\n    print(\"合并直方图 %d 个桶, 最大步长 %4d ms: p99 估 %4d ms, 偏 %+.1f%%\"\n          % (len(bounds), step, est, (est - true_p99) / true_p99 * 100))\n"
+    },
+    {
+      "title": "日志按条计费、指标按序列计费：3,127 倍买的是身份",
+      "body": "同一个 1,000 rps 的接口，日志和指标的账单差三个数量级，因为计费单位不同：日志按**条**，指标按**序列**。\n\n实测一条 JSON 结构化日志 191 字节。1,000 rps × 86,400 秒 = 86,400,000 条/天，未压缩 15.3 GB；zlib -6 压到 2.3 GB/天，压缩比 6.59 倍。同样这批请求打成一个 `quiz_requests_total` 计数器：15 条序列、样本 61 字节、15 秒抓一次，一天 5,270,400 字节即 5.03 MB。日志是它的 3,127 倍。\n\n这 3,127 倍买的是**身份**：日志每条带 user_id，一天 86,400,000 条可逐条追溯；指标只有 15 组，用户维度 0 组，`{route,status}` 之外的问题一律答不了。\n\n所以取舍不是「日志还是指标」，而是「要问多久、问多细」：报警、趋势、留一年 —— 指标（5.03 MB/天）；回答「凌晨 3 点 12 分用户 1387 那次提交为什么慢」 —— 只能靠日志或链路。反转条件明确：一旦按 user_id 打标签，指标就退化成昂贵的日志（806.4 倍）。",
+      "codeLang": "python",
+      "tips": [
+        "先按「问多久、问多细」分流：报警与趋势 -> 指标；单请求归因 -> 日志或链路。",
+        "日志的 3,127 倍不是浪费，是身份的价钱；压缩比只有 6.59 倍，别指望 gzip 抹平数量级差。",
+        "留存策略按实测数字定：指标留一年是 GB 级（5.03 MB/天），日志留一年是 TB 级（2.3 GB/天）。"
+      ],
+      "pitfalls": [
+        "把 `trace_id`、`user_id` 塞进指标标签「方便查」：这一步就让指标退化成昂贵的日志，字节放大 806.4 倍。",
+        "用日志算 P99 做报警：查询延迟随数据量线性上涨，15.3 GB/天 的扫描成本远超一条指标查询。"
+      ],
+      "code": "\"\"\"同样 1,000 rps: 日志按条计费, 指标按序列计费, 一天各多少字节。\"\"\"\nimport json\nimport random\nimport zlib\n\nrandom.seed(3)\nRPS, DAY, SERIES, SCRAPE = 1000, 86400, 15, 15\nROUTES = [\"/quiz/list\", \"/quiz/submit\", \"/user/login\", \"/sync/pull\", \"/report/upload\"]\n\n\ndef rec(i):\n    return {\"ts\": \"2026-11-30T03:%02d:%02d.%03d+08:00\" % ((i // 60) % 60, i % 60, i % 1000),\n            \"level\": \"INFO\", \"route\": ROUTES[i % 5],\n            \"status\": 200 if random.random() < 0.96 else 500,\n            \"user_id\": random.randrange(2000), \"latency_ms\": random.randint(8, 900),\n            \"trace_id\": \"%016x\" % random.getrandbits(64),\n            \"span_id\": \"%06x\" % random.getrandbits(24), \"msg\": \"request done\"}\n\n\nlines = [json.dumps(rec(i), ensure_ascii=False, separators=(\",\", \":\")) + \"\\n\" for i in range(5000)]\nblob = \"\".join(lines).encode(\"utf-8\")\nper = len(blob) / 5000\nprint(\"5000 条 JSON 日志共 %d 字节, 平均 %.0f 字节/条\" % (len(blob), per))\n\nn_day = RPS * DAY\ntotal = per * n_day\nprint(\"%d rps x %d 秒 = %s 条/天, 未压缩 %.1f GB\" % (RPS, DAY, \"{:,}\".format(n_day), total / 2 ** 30))\n\ncomp = zlib.compress(blob, 6)\nratio = len(blob) / len(comp)\nprint(\"zlib -6: %d -> %d 字节, 压缩比 %.2f 倍, 落盘 %.1f GB/天\"\n      % (len(blob), len(comp), ratio, total / ratio / 2 ** 30))\n\nsample = 'quiz_requests_total{route=\"/quiz/submit\",status=\"200\"} 84213'\nm_bytes = len(sample.encode(\"utf-8\")) + 1\nscrapes = DAY // SCRAPE\nm_total = m_bytes * SERIES * scrapes\nprint(\"一条指标样本 %d 字节: %d 序列 x %d 次抓取 = %s 字节/天 (%.2f MB)\"\n      % (m_bytes, SERIES, scrapes, \"{:,}\".format(m_total), m_total / 2 ** 20))\nprint(\"日志 / 指标 = %.0f 倍\" % (total / m_total))\nprint(\"指标可区分 %d 组; 日志每条带 user_id, 一天 %s 条可单独追溯\"\n      % (SERIES, \"{:,}\".format(n_day)))\n"
+    },
+    {
+      "title": "采样的决定发生在你还不知道结果的那一刻",
+      "body": "采样率在采集端定，而那一刻你还不知道这条请求会不会失败。头采样（按 trace_id 哈希取 10%）在入口就决定丢不丢，成本最低；代价是把「错误」这种稀有事件也按比例砍掉。\n\n20,000 条 trace、234,988 个 span，错误 trace 225 条（1.12%）。头采样 10% 留 2,000 条 trace、23,490 个 span（10.0%），错误只剩 17/225：花 10% 的存储，换来 7.6% 的错误可见率，92% 的失败根本不在库里。尾采样（错误全留 + 健康流量 10%）留 2,208 条、42,217 个 span（18.0%），错误 225/225：span 只多 1.8 倍，覆盖率从 7.6% 到 100%。\n\n尾采样不免费：它得先把整条 trace 的 span 缓冲在内存里，等 trace 结束才决定留不留。200 rps × 30 秒 × 平均 11.75 个 span = 70,496 个 span，每个 153 字节，约 10.3 MB；流量涨十倍就是 103 MB，而这份内存在采集侧不在存储侧。反转条件：错误率极低、长尾极贵（长尾 trace 只占 2.19% 却带走 16.8% 的 span）时尾采样几乎总划算；只关心容量趋势时头采样更省。",
+      "codeLang": "python",
+      "tips": [
+        "头采样的错误可见率约等于采样率：1.12% 错误率下 10% 采样只留下 7.6%，错误越稀有越不能头采样。",
+        "尾采样要先缓冲后决策：200 rps、30 秒窗口约 10.3 MB，流量涨十倍就是 103 MB，内存要在采集侧预留。",
+        "别只按 trace 数评估成本：长尾 trace 只占 2.19%，却带走 16.8% 的 span，按 trace 计费和按 span 计费差很远。"
+      ],
+      "pitfalls": [
+        "线上配好 10% 头采样就以为「错误也有 10% 的样本」：实际只剩 17/225，92% 的失败从未落库。",
+        "尾采样只按「错误」保留、不按「慢」保留：慢但成功的 trace 全被丢掉，性能回归时无据可查。"
+      ],
+      "code": "\"\"\"采样的决定发生在结果未知时: 头采样 vs 尾采样, 错误可见率与 span 预算。\"\"\"\nimport json\nimport random\n\nrandom.seed(23)\nTRACES, HEAD, RPS, WIN = 20000, 10, 200, 30\n\ntraces = []\nfor i in range(TRACES):\n    err = random.random() < 0.012\n    slow = err or random.random() < 0.01\n    spans = random.randint(60, 120) if slow else random.randint(8, 12)\n    traces.append((i, err, spans))\n\ntotal_spans = sum(t[2] for t in traces)\nerrs = [t for t in traces if t[1]]\nlong_tail = [t for t in traces if t[2] >= 60]\nprint(\"trace %d 条, span %s 个, 错误 trace %d 条 (%.2f%%)\"\n      % (TRACES, \"{:,}\".format(total_spans), len(errs), len(errs) / TRACES * 100))\nprint(\"长尾 trace %d 条 (%.2f%%) 占了 %s 个 span (%.1f%%)\"\n      % (len(long_tail), len(long_tail) / TRACES * 100,\n         \"{:,}\".format(sum(t[2] for t in long_tail)),\n         sum(t[2] for t in long_tail) / total_spans * 100))\n\n\ndef keep_head(t):\n    return (t[0] * 2654435761) % 100 < HEAD\n\n\nhead = [t for t in traces if keep_head(t)]\nhead_spans = sum(t[2] for t in head)\nprint(\"\")\nprint(\"头采样 %d%%: 留 %d 条 trace, %s 个 span (%.1f%%), 错误 trace 只留 %d/%d (%.0f%% 漏掉)\"\n      % (HEAD, len(head), \"{:,}\".format(head_spans), head_spans / total_spans * 100,\n         len([t for t in head if t[1]]), len(errs),\n         (1 - len([t for t in head if t[1]]) / len(errs)) * 100))\n\ntail = [t for t in traces if t[1] or keep_head(t)]\ntail_spans = sum(t[2] for t in tail)\nprint(\"尾采样 (错误全留 + 健康 %d%%): 留 %d 条, %s 个 span (%.1f%%), 错误 trace %d/%d\"\n      % (HEAD, len(tail), \"{:,}\".format(tail_spans), tail_spans / total_spans * 100,\n         len([t for t in tail if t[1]]), len(errs)))\n\navg = total_spans / TRACES\nbuf = int(RPS * WIN * avg)\nspan_bytes = len(json.dumps({\"trace_id\": \"4f9a2c1e8b7d3a05\", \"span_id\": \"b1c7e2\",\n                             \"parent_id\": \"a0f3\", \"name\": \"GET /quiz/submit\",\n                             \"start_us\": 1764450000123456, \"dur_us\": 184231,\n                             \"status\": \"OK\"}, separators=(\",\", \":\")).encode())\nprint(\"\")\nprint(\"尾采样要缓冲: %d rps x %d 秒 x 平均 %.2f span = %s 个 span, 每个 %d 字节 -> %.1f MB\"\n      % (RPS, WIN, avg, \"{:,}\".format(buf), span_bytes, buf * span_bytes / 2 ** 20))\n"
+    },
+    {
+      "title": "三个真会犯的错：单位、父子时序、抓取间隔",
+      "body": "**单位错**：桶按毫秒定义（10…1000 ms），打点时却把秒传了进去。5,000 条 80~900 ms 的样本 100.0% 落进第一个桶，p99 报 10 ms，真值 892 ms；同样的样本按毫秒记，p99 估 900 ms（+0.9%）。定位判据：首桶占比 100% 且 p99 恒等于最细桶上界，先查单位。\n\n**父子时序倒挂**：父 span 在 HTTP 响应写出时就结束，异步 DB、队列子 span 拖着尾巴。500 条 trace × 3 个子 span，24.1% 的子 span 结束时间晚于父 span，最多超出 74 ms。表现为子 span 探出父 span 之外、自耗时算出负数；看到负自耗时，先查结束时刻从哪来。\n\n**抓取间隔太粗**：300 秒里有一段 950 ms 尖峰。15 秒抓取看到最高 950.0 ms，`avg > 500` 触发 3 次；5 分钟抓取看到 161.3 ms，一次都不触发。尖峰 8 秒时：15 秒抓取最高 525.3 ms（触发 1 次），5 分钟抓取 64.3 ms（0 次）。判据：同一指标在 1 分钟与 5 分钟窗口上结论相反，问题在粒度，不在阈值。",
+      "codeLang": "python",
+      "tips": [
+        "首桶 100% + p99 恒等于最细桶上界 = 单位错（秒/毫秒混用），先查打点处，再查桶配置。",
+        "父 span 应在最后一个子 span 结束后再结束：异步调用靠 context 传递，别在响应写出时就 `end()`。",
+        "抓取间隔要小于尖峰持续时间的二分之一，否则 `avg` 把尖峰抹平；对尖峰敏感就改 `max` 或缩短 scrape_interval。"
+      ],
+      "pitfalls": [
+        "单位错靠「重启看看」定位：p99 报 10 ms 看着像优化成功，其实是 5,000 条样本全挤进首桶。",
+        "父 span 提前 `end()` 又用网络抖动解释尾巴：24.1% 的子 span 会探出父 span，自耗时算出负数。",
+        "用 5 分钟抓取 + `avg` 做尖峰告警：40 秒的 950 ms 尖峰被摊成 161.3 ms，看似阈值错，实为粒度错。"
+      ],
+      "code": "\"\"\"三个真会犯的错: 单位错、父子时序倒挂、抓取粒度把尖峰抹平。\"\"\"\nimport random\n\nrandom.seed(31)\n\n# 1) 单位错: 桶按毫秒定义, 记数时传了秒\nBOUNDS = list(range(10, 1010, 10))          # 10, 20, ..., 1000 ms\nraw = [random.randint(80, 900) for _ in range(5000)]\n\n\ndef bucket(vals):\n    c = [0] * (len(BOUNDS) + 1)\n    for v in vals:\n        for i, b in enumerate(BOUNDS):\n            if v <= b:\n                c[i] += 1\n                break\n        else:\n            c[-1] += 1\n    return c\n\n\ndef p99(c):\n    need = sum(c) * 0.99\n    acc = 0\n    for i, x in enumerate(c):\n        acc += x\n        if acc >= need:\n            return BOUNDS[i] if i < len(BOUNDS) else BOUNDS[-1]\n    return BOUNDS[-1]\n\n\nsrt = sorted(raw)\nprint(\"5000 条 80~900 ms, 真 p99 = %d ms\" % srt[int(len(srt) * 0.99)])\ngood = bucket(raw)\nbad = bucket([v / 1000.0 for v in raw])\nprint(\"按毫秒记: p99 估 %4d ms, 首桶(=10 ms) %4d 条 (%.1f%%)\"\n      % (p99(good), good[0], good[0] / sum(good) * 100))\nprint(\"按秒记:   p99 估 %4d ms, 首桶(=10 ms) %4d 条 (%.1f%%)\"\n      % (p99(bad), bad[0], bad[0] / sum(bad) * 100))\n\n# 2) 父子时序倒挂: 异步子 span 在父 span 结束后才结束\nTR = 500\nover = 0\nover_max = 0\nfor _ in range(TR):\n    p_dur = random.randint(120, 200)\n    for _ in range(3):\n        c_start = random.randint(5, 60)\n        c_dur = random.randint(60, 140)\n        if c_start + c_dur > p_dur:\n            over += 1\n            over_max = max(over_max, c_start + c_dur - p_dur)\nprint(\"\")\nprint(\"%d 条 trace x 3 子 span: 子 span 结束晚于父 span %d 个 (%.1f%%), 最多超出 %d ms\"\n      % (TR, over, over / (TR * 3) * 100, over_max))\n\n# 3) 抓取粒度: 300 秒里有一段 950 ms 的尖峰\nfor spike in (40, 8):\n    sec = [40] * (300 - spike) + [950] * spike\n    w15 = [sum(sec[i:i + 15]) / 15 for i in range(0, 300, 15)]\n    w300 = sum(sec) / 300\n    print(\"尖峰 %2d 秒: 15 秒抓取最高 %6.1f ms, 300 秒抓取 %6.1f ms, avg>500 触发 %d / %d 次\"\n          % (spike, max(w15), w300, sum(1 for x in w15 if x > 500), int(w300 > 500)))\n"
+    }
+  ]
+}

@@ -1,0 +1,80 @@
+{
+  "kp_id": "D3.14.18.001",
+  "sections": [
+    {
+      "title": "LT 报的是水位：同一批数据被通知 10 次",
+      "body": "select/poll 的语义是每次调用都检查每个 fd 当前「有没有数据」，有就报——它报的是水位，不是变化。实测把 10 字节写进 socketpair，然后每次 poll 只读 1 字节：select 连续 10 次报告可读，总共搬走 10 字节，其中 9 次是同一批数据的重复通知。重复通知不只是浪费——每次都要一次系统调用，还要一次从内核到用户态的返回。但 LT 换来一个非常实用的性质：幂等。这一轮读不完，下一轮一定还会被告知；处理函数写错、抛异常、想分批处理，都不会丢数据。所以 LT 是「正确性优先」的默认值，代价是可预期的重复唤醒；ET 把这份重复换成一条强契约——一次通知必须处理干净，处理不完就没人再提醒你。",
+      "code": "import socket, select\n\na, b = socket.socketpair()\nb.send(b\"0123456789\")\n\nreports = 0\nmoved = 0\nwhile True:\n    ready, _, _ = select.select([a], [], [], 0)\n    if not ready:\n        break\n    reports += 1\n    moved += len(a.recv(1))\nprint(\"LT reports\", reports, \"bytes moved\", moved, \"redundant reports\", reports - 1)\na.close()\nb.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "LT 下每轮处理不完可以留到下一轮，不用自己记账，这是它最值钱的地方。",
+        "重复通知的次数等于「读了几个字节」，实测 10 次通知搬 1..10 字节。",
+        "LT 的额外开销是每次通知一次系统调用，不是数据拷贝。"
+      ],
+      "pitfalls": [
+        "以为 LT 报过一次就不再报，把处理扔给后台线程后主循环继续 poll，同一个 fd 被两个线程同时读。",
+        "拿 LT 的「重复通知」当性能问题去优化，结果改成 ET 却没改读循环。"
+      ]
+    },
+    {
+      "title": "ET 只在 0 到 1 的跳变时报一次，漏读就是永久丢",
+      "body": "epoll 的 EPOLLET 把判据从「有没有数据」换成「有没有新数据到达」。本机没有 epoll（Windows），用 select 加一个水位标志模拟 ET：只有上一轮不可读、这一轮可读才算一次事件。实测写 10 字节、每条边只读 1 字节，200 ms 轮询里只收到 1 次事件、读了 1 字节；事后用 recv 探底才发现还有 9 字节躺在缓冲区里，而这两个数字在 200 ms 内再没变过——因为在核看来「可读」这个状态从头到尾没变，没有新的跳变可报。这就是 ET 丢事件的完整机制：内核只在 0 到 1 那一笔记账，中间高了多久它不关心，既然你已经在高电平上，它就没有新消息给你。ET 省掉的正是 LT 那些重复通知，代价是把「自己记着还剩多少」的责任交给了应用。",
+      "code": "import socket, select, time\n\na, b = socket.socketpair()\na.setblocking(False)\nb.send(b\"0123456789\")\n\nprev = False\nedges = 0\nread_bytes = 0\nend = time.perf_counter() + 0.2\nwhile time.perf_counter() < end:\n    ready, _, _ = select.select([a], [], [], 0.005)\n    level = bool(ready)\n    if level and not prev:\n        edges += 1\n        read_bytes += len(a.recv(1))\n    prev = level\nprint(\"edges\", edges, \"bytes read\", read_bytes)\n\nleft = 0\ntry:\n    while True:\n        d = a.recv(4096)\n        if not d:\n            break\n        left += len(d)\nexcept BlockingIOError:\n    pass\nprint(\"bytes still queued after 200 ms\", left)\na.close()\nb.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "模拟 ET 的关键是 prev 变量，它代表内核对「上一次状态」的记忆。",
+        "ET 的事件数等于「状态跳变次数」，跟数据量、跟读了几次都无关。",
+        "9 字节不是丢了，是没人通知；用 recv 探底就能看见它，所以排查时先怀疑事件而不是数据。"
+      ],
+      "pitfalls": [
+        "把 ET 当性能开关，不改读循环直接切 EPOLLET，线上表现为偶发卡住、重启又好。",
+        "用 ET 却不把 fd 设成非阻塞，最后一次 recv 会把整个线程挂死。"
+      ]
+    },
+    {
+      "title": "读到 EAGAIN 才叫读完：一次 recv 留下 55904 字节",
+      "body": "ET 的契约是「一次事件把这个 fd 读到 EAGAIN」，写错就丢数据。实测把 60000 字节写进 socketpair，只调一次 recv(4096)：拿到 4096 字节，缓冲区还剩 55904 字节；改成 while True 循环 recv(4096) 直到 BlockingIOError，15 次调用拿全 60000 字节（14 次 4096 共 57344，最后一次 2656）。两个数字的差别不是性能，是正确性：前者在 ET 下会让 55904 字节永久滞留，客户端看到的是「请求发出去了，服务端不响应」。循环的退出条件必须是 BlockingIOError/EWOULDBLOCK，不能写成「读到的字节数小于缓冲区大小」——最后一块正好等于 4096 时那个判断会再多读一次，阻塞 fd 上直接挂住，非阻塞 fd 上白跑一次系统调用。同样的循环也解释了为什么要先 setblocking(False)：EAGAIN 是循环唯一的正常出口。",
+      "code": "import socket, time\n\ndef ready_pair(size):\n    a, b = socket.socketpair()\n    b.send(b\"x\" * size)\n    time.sleep(0.05)\n    a.setblocking(False)\n    return a, b\n\na, b = ready_pair(60000)\none = len(a.recv(4096))\nleft = 0\ntry:\n    while True:\n        d = a.recv(4096)\n        if not d:\n            break\n        left += len(d)\nexcept BlockingIOError:\n    pass\nprint(\"single recv got\", one, \"left behind\", left)\n\na2, b2 = ready_pair(60000)\ncalls = 0\ngot = 0\ntry:\n    while True:\n        d = a2.recv(4096)\n        if not d:\n            break\n        calls += 1\n        got += len(d)\nexcept BlockingIOError:\n    pass\nprint(\"drain loop recv calls\", calls, \"bytes\", got)\na.close(); b.close(); a2.close(); b2.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "非阻塞是 ET 的前置条件：setblocking(False) 要在注册事件之前，不能事后补。",
+        "读干净的判据是 BlockingIOError，不是「读了一轮」也不是「读得比上次少」。",
+        "15 次 recv 全是用户态循环里的系统调用，ET 用它们换掉了 LT 的 15 次事件通知。"
+      ],
+      "pitfalls": [
+        "用 len(d) < 4096 当退出条件，最后一块正好整块时多读一次，阻塞 fd 就挂死。",
+        "recv 返回空字节串后继续循环——那是对端关闭，必须关掉 fd 并从事件集合里移除。"
+      ]
+    },
+    {
+      "title": "accept 也是一次事件：一条边只接一个，漏 4 个连接",
+      "body": "监听 fd 的可读语义是「backlog 非空」，不是「恰好来了一个连接」。实测 5 个客户端连上本机端口后：用 LT 轮询会连续 5 次报告可读、5 次 accept 全部收下；用 ET 模拟（每条边只 accept 一次）时只收到 1 次跳变、接走 1 个连接，剩余 4 个在没有新连接到达前不会被通知。线上表现是「部分用户连不上，重试一下就好」——因为新连接到达会制造新的跳变，故障看起来是偶发，极难复现定位；更糟的是它跟负载相关，压测时反而更难触发。正确写法同样是循环到 BlockingIOError：实测 while True: accept() 一次收齐全部 5 个。这条规则对所有「可读 = 有队列非空」的 fd 都成立：监听 socket、epoll 通知的管道、inotify fd 的语义都一样。",
+      "code": "import socket, select, time\n\ndef listener():\n    ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n    ls.bind((\"127.0.0.1\", 0))\n    ls.listen(16)\n    return ls\n\nls = listener()\nclients = [socket.create_connection(ls.getsockname()) for _ in range(5)]\ntime.sleep(0.1)\n\nls.setblocking(False)\nprev = False\nedges = 0\naccepted = []\nend = time.perf_counter() + 0.2\nwhile time.perf_counter() < end:\n    ready, _, _ = select.select([ls], [], [], 0.005)\n    level = bool(ready)\n    if level and not prev:\n        edges += 1\n        s, _ = ls.accept()\n        accepted.append(s)\n    prev = level\nprint(\"ET-sim edges\", edges, \"accepted\", len(accepted))\n\npending = 0\nwhile True:\n    ready, _, _ = select.select([ls], [], [], 0)\n    if not ready:\n        break\n    s, _ = ls.accept()\n    pending += 1\n    s.close()\nprint(\"connections left in backlog\", pending)\n\nfor s in accepted:\n    s.close()\nfor c in clients:\n    c.close()\nls.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "listen fd 也要设非阻塞，否则 accept 循环的最后一次会挂住，而不是抛 EAGAIN。",
+        "「可读」在监听 fd 上表示队列非空，必须循环取空，跟 recv 循环是同一条规则。",
+        "backlog 大小影响一次能积多少，但不改变「必须循环 accept」这条结论。"
+      ],
+      "pitfalls": [
+        "每条边只 accept 一次，剩余连接靠客户端超时重连掩盖过去。",
+        "把 EMFILE（句柄耗尽）当成「没有更多连接」直接 break，剩下排队的连接被饿死。"
+      ]
+    },
+    {
+      "title": "写侧：LT 的写就绪会空转，ET 要自己记账",
+      "body": "读侧看「有没有数据」，写侧看「缓冲区有没有空位」，两种触发语义在写侧的表现完全不同。实测一个空 socketpair 上，LT 的写就绪在 100 ms 内为真 61,693 次（约 61.7 万次/秒）——只要注册了写事件又不写，它就一直来，等于自造一个忙轮询，CPU 直接满。缓冲区被写满后能塞多少由内核决定：本机 SO_SNDBUF 是 65536，连续 send 到 EAGAIN 共被接收 458,752 字节，另一次实跑是 327,680——同一台机器两次结果不同，所以绝不能假设「一次 send 一定全进」。ET 下写侧的规则是：收到事件就把待发队列排空到 EAGAIN，队列空了立刻注销写事件，有积压再注册。判断标准不是「有没有写过」，而是「还有没有积压」。",
+      "code": "import socket, select, time\n\na, b = socket.socketpair()\na.setblocking(False)\n\npolls = 0\nend = time.perf_counter() + 0.1\nwhile time.perf_counter() < end:\n    _, writable, _ = select.select([], [a], [], 0)\n    if writable:\n        polls += 1\nprint(\"writable polls per sec\", polls * 10)\n\nsent = 0\ntry:\n    while True:\n        sent += a.send(b\"z\" * 65536)\nexcept BlockingIOError:\n    pass\nprint(\"bytes accepted before EAGAIN\", sent, \"SO_SNDBUF\", a.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF))\na.close()\nb.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "写事件用「有积压」驱动注册与注销，常开就是忙轮询。",
+        "两次实跑分别收下 458,752 与 327,680 字节，说明可写量是内核当轮给的，不是常量。",
+        "LT 的写就绪为真只代表「至少还能写一点」，不代表能写完你手上的 buffer。"
+      ],
+      "pitfalls": [
+        "在非阻塞 fd 上 sendall 大 buffer，抛 BlockingIOError 后没有续传逻辑，数据被静默截断。",
+        "LT 下把写事件常开，压测时 CPU 打满而吞吐不变，很容易误判成「网络慢」。"
+      ]
+    }
+  ]
+}

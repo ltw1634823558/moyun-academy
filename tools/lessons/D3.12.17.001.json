@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.12.17.001",
+  "sections": [
+    {
+      "title": "它在 ack 丢失的那一刻替你做决定：第二次投递到手，执行还是不执行",
+      "body": "幂等消费不是 broker 的一个开关，而是消费者对「第 N 次投递」当场做的判断。触发时刻非常具体：业务已经执行完，结果还没回给 broker，连接断了、进程 OOM 了、网关超时了；broker 没有收到 ack，只能按 at-least-once 的约定重投。这一刻链路上下没有任何一层知道「上次到底做成没有」，唯一能回答的就是消费者手里那套判重键。\n\n12 条消息、每 3 条里的第一条第一次 ack 丢掉，实测投递 16 次：不做幂等，业务执行 16 次、记账 160 元，应为 120 元，多算 40 元，平均每条被执行 1.33 次；加了按 msg id 的 set，投递仍然是 16 次，业务执行回落到 12 次，拦下 4 次重投。投递次数一次都没少——幂等改的从来不是 broker 的投递行为，而是第二次投递到手之后那一步动作。\n\n它替你做决定的代价同样具体：主链路上多一次写、多一张键表的存储、外加一条「什么算同一条消息」的判定标准；而且这条标准必须在最坏的时机（崩溃、超时、乱序）依然成立。判定标准错一次，症状不是抛异常，而是几天后账目对不上。",
+      "code": "\"\"\"at-least-once 的触发点: 处理成功、ack 没回去, broker 只能重投。\"\"\"\n\nMSGS = [{\"id\": \"m%02d\" % i, \"amount\": 10} for i in range(1, 13)]\n\n# 每 3 条里的第一条, 第 1 次投递的 ack 丢在路上(消费者 push 完就 OOM / 网关抖动)\nLOST_ACK = {\"m01\", \"m04\", \"m07\", \"m10\"}\n\n\ndef consume(msgs, seen=None):\n    \"\"\"seen=None 表示没有幂等; 给了 set 就按 msg id 去重。\"\"\"\n    handed = 0\n    effects = 0\n    amount = 0\n    blocked = 0\n    for m in msgs:\n        tries = 0\n        while True:\n            tries += 1\n            handed += 1\n            if seen is not None and m[\"id\"] in seen:\n                blocked += 1\n            else:\n                if seen is not None:\n                    seen.add(m[\"id\"])\n                effects += 1\n                amount += m[\"amount\"]\n            if m[\"id\"] in LOST_ACK and tries == 1:\n                continue\n            break\n    return handed, effects, amount, blocked\n\n\nh1, e1, a1, _b1 = consume(MSGS)\nh2, e2, a2, b2 = consume(MSGS, set())\n\nprint(\"broker 侧: %d 条消息, 其中 %d 条第一次的 ack 丢失\" % (len(MSGS), len(LOST_ACK)))\nprint(\"无幂等: 投递 %d 次, 业务执行 %d 次, 记账 %d 元, 应为 %d 元\"\n      % (h1, e1, a1, len(MSGS) * 10))\nprint(\"      多算 %d 元, 单条平均被执行 %.2f 次\"\n      % (a1 - len(MSGS) * 10, e1 / float(len(MSGS))))\nprint(\"有幂等: 投递 %d 次, 业务执行 %d 次, 记账 %d 元, 拦下 %d 次重投\"\n      % (h2, e2, a2, b2))\nprint(\"投递次数一样是 %d: 幂等改的不是 broker, 是第 2 次投递到手的动作\" % h2)",
+      "codeLang": "python",
+      "tips": [
+        "先确定消息的唯一标识由谁生成、什么时候定下来，再谈去重：键是生产者的责任，不是消费者的自由发挥。",
+        "判重必须发生在业务副作用之前，并且和副作用在同一个原子写里，否则第 4 节的两种错法必然出现。",
+        "重复次数取决于 ack 丢失率，不是「网络稳定就能忽略」：4/12 的丢失率就足以把账算错三分之一。"
+      ],
+      "pitfalls": [
+        "把幂等当成 broker 的开关：以为开了「消息去重」就万事大吉。ack 丢失发生在消费端提交之后，broker 看到的只有「没收到确认」。",
+        "只在单实例内存里去重：消费者一扩到 2 个实例，或者滚动发版一次，判重表就没了，第 2 节实测窗口直接归零。",
+        "把「处理耗时」或自增版本号当重复判据：重投的消息和原消息在消费者眼里完全一样，时间维度上分辨不出来。"
+      ]
+    },
+    {
+      "title": "去重表放哪，等于判重窗口有多长——进程内 set 的重启窗口是 0",
+      "body": "判重键存在哪，等价于问「这条消息的重投最晚什么时候还会到」。存进程内存，窗口就是从写入到进程结束，重启、发版、被 OOM kill 全部归零；存 Redis，窗口是 TTL，还要接受主从切换丢写的那一段；存业务库的一张唯一键表，窗口是那一行被删掉的时刻，和业务结果同生共死。\n\n实测 40 条消息在第 20 条时进程被杀，其中 5 条没来得及 ack：库里已写入 20 行去重记录，重启后这 5 条被重投，唯一键拦下 5 条、业务重做 0 次；换成重启即清空的进程内 set，拦下 0 条、业务重做 5 次。窗口不是变短，是变成 0。\n\n写法上一步定生死：INSERT OR IGNORE 一条语句同时完成判重与写入，25 次投递发 25 条语句；先 SELECT 再 INSERT 要发 50 条，中间还留着一个并发窗口。不带 OR IGNORE 直接插已有的键，拿到的是 UNIQUE constraint failed: seen.msg_id——这就是「让约束兜底」和「先查后写」的实质差别。\n\n代价落在行数上：5000 msg/s 跑满 5 年，去重表就是 7884 亿行。所以真实系统不会永久保留，都要给 TTL；而 TTL 一旦短于重投窗口，判重就漏——第 5 节把这条窗口算给你看。",
+      "code": "\"\"\"去重表放哪: 进程内 set 随重启清零, 库里的唯一键才活得过重启。\"\"\"\n\nimport os\nimport shutil\nimport sqlite3\nimport tempfile\n\nIDS = [\"m%03d\" % i for i in range(1, 41)]\nDIE_AT = 20\nREDO = IDS[15:20]          # 重启后 broker 把这 5 条重投回来\n\ntmp = tempfile.mkdtemp(prefix=\"dedup_\")\ntry:\n    path = os.path.join(tmp, \"seen.db\")\n    con = sqlite3.connect(path)\n    con.execute(\"CREATE TABLE seen (msg_id TEXT PRIMARY KEY)\")\n    con.commit()\n\n    def db_take(ids):\n        \"\"\"一次 INSERT OR IGNORE = 判重 + 写入, 不是先 SELECT 再 INSERT。\"\"\"\n        fresh = 0\n        for mid in ids:\n            cur = con.execute(\"INSERT OR IGNORE INTO seen (msg_id) VALUES (?)\", (mid,))\n            fresh += cur.rowcount\n        con.commit()\n        return fresh\n\n    first = db_take(IDS[:DIE_AT])\n    con.close()\n    con = sqlite3.connect(path)          # 新进程, 同一张表还在\n    again = db_take(REDO)\n\n    mem = set()                          # 进程内去重表, 重启后是空的\n    mem_fresh = 0\n    for mid in REDO:\n        if mid not in mem:\n            mem.add(mid)\n            mem_fresh += 1\n\n    try:\n        con.execute(\"INSERT INTO seen (msg_id) VALUES (?)\", (IDS[0],))\n    except sqlite3.IntegrityError as exc:\n        err = str(exc)\n    con.commit()\n\n    total_del = DIE_AT + len(REDO)\n    rows = con.execute(\"SELECT COUNT(*) FROM seen\").fetchone()[0]\n    per_year = 5000 * 86400 * 365\n\n    print(\"崩溃前写库 %d 行; 重启后重投 %d 条\" % (first, len(REDO)))\n    print(\"唯一键拦下 %d 条, 业务重做 %d 次\" % (len(REDO) - again, again))\n    print(\"进程内 set 拦下 %d 条, 业务重做 %d 次\" % (len(REDO) - mem_fresh, mem_fresh))\n    print(\"不带 OR IGNORE 再插一次 -> %s\" % err)\n    print(\"表里 %d 行; 5 年按 5000 msg/s 算 -> %.1f 亿行\" % (rows, per_year * 5 / 1e8))\n    print(\"%d 次投递: INSERT OR IGNORE 发 %d 条语句, SELECT+INSERT 发 %d 条\"\n          % (total_del, total_del, total_del * 2))\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "判重表和业务结果同库同事务，是唯一能让窗口「和业务同生共死」的放法；跨库时先确认能不能接受中间态的丢单。",
+        "写库用 INSERT OR IGNORE（或 ON CONFLICT DO NOTHING）并读 rowcount：rowcount 为 0 就是重复，不要靠再查一次判断。",
+        "不要再造一张「已处理」日志表当判重表：它和唯一键表的区别只是少了一个约束，代价却多了一次全表扫描。"
+      ],
+      "pitfalls": [
+        "用进程内 set 或本地缓存做去重：单机演示永远正常，一上多实例就开始重复扣款。",
+        "去重表放 Redis 却给短 TTL：主从切换和过期同时发生时，重投会直接穿过判重层，日志上完全看不出异常。",
+        "先 SELECT 看存不存在、再 INSERT：两个并发投递同时查到「不存在」，双双写入业务结果，唯一键这时才报错，而副作用已经发生。"
+      ]
+    },
+    {
+      "title": "拿什么当键：内容哈希会把两笔真实的同额单吞成一笔",
+      "body": "常见的键有三种：消息自带的 msg id、payload 内容的哈希、生产者给的业务单号。在同一条 9 次投递的流上量这三个，差别不是「差一点」，而是错的方向完全相反。\n\n场景是 6 笔业务、每笔 100 元，应记 600 元且每笔成交 1 次。payload 里没有单号，只能拿金额和时间戳算哈希：结果记出 600 元，跟正确答案一模一样，可明细是 ord-2 成交 2 次、ord-6 一次都没成交——总额对得上，错 2 笔。两笔真实的同额单撞了哈希被吞掉，而 ord-2 的重投把时间戳重新取过一次、哈希变了没拦住，两个方向的错互相抵消掉了。\n\n用「每次投递新生成的 msg id」当键更直接：9 次投递 9 次执行，记 900 元，错 3 笔，重投一条也没拦住。只有业务单号（生产者生成、重试时原样重发）是全对的：拦 3 次、6 笔各成交 1 次、错 0 笔。\n\n所以键的判据不在算法，而在归属：键必须在生产者发出第一条之前就存在，并随重试一起重发。消费者自己算出来的键，在「内容相同但业务不同」和「业务相同但内容变了」这两种情况下必然各错一次，而这两种情况在真实流量里都不罕见。",
+      "code": "\"\"\"键选错: 用 payload 哈希当键, 会把两笔真实的同额单吞成一笔; 用每次投递新生成的 id 当键, 一条也拦不住。\"\"\"\n\nimport hashlib\n\n# 真相: 6 笔业务, 每笔 100 元, 每笔只该成交 1 次\nTRUTH = [\"ord-%d\" % i for i in range(1, 7)]\n\n# 9 次投递: ord-1 / ord-3 重投一次; ord-2 的重投把时间戳重新取过; ord-6 与 ord-5 同额、时间戳也撞了\nDELIVERIES = [\n    (\"e01\", \"ord-1\", 100, 1000),\n    (\"e02\", \"ord-1\", 100, 1000),\n    (\"e03\", \"ord-2\", 100, 1001),\n    (\"e04\", \"ord-3\", 100, 1002),\n    (\"e05\", \"ord-3\", 100, 1002),\n    (\"e06\", \"ord-2\", 100, 2000),\n    (\"e07\", \"ord-4\", 100, 1003),\n    (\"e08\", \"ord-5\", 100, 1004),\n    (\"e09\", \"ord-6\", 100, 1004),\n]\n\n\ndef key_payload(ev):\n    body = \"%d|%d\" % (ev[2], ev[3])\n    return hashlib.sha1(body.encode(\"ascii\")).hexdigest()[:8]\n\n\ndef key_msgid(ev):\n    return ev[0]\n\n\ndef key_biz(ev):\n    return ev[1]\n\n\ndef consume(keyfn):\n    seen = set()\n    hit = {}\n    total = 0\n    skipped = 0\n    for ev in DELIVERIES:\n        k = keyfn(ev)\n        if k in seen:\n            skipped += 1\n            continue\n        seen.add(k)\n        hit[ev[1]] = hit.get(ev[1], 0) + 1\n        total += ev[2]\n    return total, len(hit), skipped, hit\n\n\nprint(\"真相: %d 笔 x 100 元 = %d 元\" % (len(TRUTH), len(TRUTH) * 100))\nfor name, fn in ((\"payload 哈希\", key_payload), (\"每次投递的 msg_id\", key_msgid),\n                 (\"业务单号 biz\", key_biz)):\n    total, kinds, skipped, hit = consume(fn)\n    detail = \" \".join(\"%s:%d\" % (b, hit.get(b, 0)) for b in TRUTH)\n    off = sum(1 for b in TRUTH if hit.get(b, 0) != 1)\n    print(\"%-16s 记账 %d 元 拦截 %d 次 明细 %s 错笔数 %d\"\n          % (name, total, skipped, detail, off))",
+      "codeLang": "python",
+      "tips": [
+        "键的验收标准只有一条：同一条消息重发 10 次，键完全一致；两笔不同业务，键一定不同。拿真实流量回放一遍就能验。",
+        "payload 哈希只适合「内容即身份」的场景（配置下发、全量覆盖式的幂等 PUT），不适合带金额、带时间的订单类消息。",
+        "生产者侧把业务单号写在消息头而不是消息体：体重建、序列化顺序变化都不影响头里的键。"
+      ],
+      "pitfalls": [
+        "用 payload 哈希当键，还对账只看总额：两个方向的错互相抵消，账平了，明细里却有一笔成交两次、一笔永远没成交。",
+        "重试框架在每次重试时给消息换一个新的 msg id（很常见：new Message(...) 重新组装，或 UUID 在重试分支里生成），消费端判重率 0%，实测 9 次投递 9 次执行、记账 900 元。",
+        "把「订单号 + 状态」当键：同一订单的两次不同状态变更被当成同一条消息，第二次变更被静默丢弃。"
+      ]
+    },
+    {
+      "title": "先写去重行还是先做业务：崩溃让它二选一，丢单或重复",
+      "body": "判重和副作用是两次写。中间崩溃时磁盘上只留得下其中一次，留下哪次完全由顺序决定，所以这一步不是风格问题，是正确性问题。\n\n模拟一次崩溃加一次重投，实测三组：两步放进同一个事务提交，崩后两步一起回滚，重投正常成交，账本 1 笔 100 元，丢 0 重 0；先写去重行并提交、再做业务，崩在中间时重投被判重跳过，账本 0 笔，静默丢 1 单；先做业务并提交、再写去重行，崩在中间时重投又成交一次，账本 2 笔 200 元，重复 1 笔。\n\n丢单比重复更难查：重复有两行账可以对比，丢单是「去重表里有一行、业务表里没有」，只有对账才会浮出来，浮出来时通常已经隔了几天。定位判据就两句话：去重行在而业务行不在，是第二步被跳过；业务行两行而去重行只有一行，是第一次没写进键。\n\n规模换算：100000 单/日、0.05% 的单落在两步之间，每天就是 50 单丢或重。发版、OOM、连接池打满都会制造这个窗口，它不需要多罕见的故障。",
+      "code": "\"\"\"顺序错: 去重行和业务结果不在同一个事务里, 崩溃让它二选一——丢单, 或重复成交。\"\"\"\n\nAMT = 100\nMID = \"ord-7\"\n\n\ndef run(mode):\n    \"\"\"一次投递 + 一次崩溃后的重投。mode: A 同事务 / B 先写去重行 / C 先做业务。\"\"\"\n    disk = {\"seen\": set(), \"ledger\": []}\n\n    def commit(staged):\n        disk[\"seen\"] = set(staged[\"seen\"])\n        disk[\"ledger\"] = list(staged[\"ledger\"])\n\n    def delivery(crash):\n        staged = {\"seen\": set(disk[\"seen\"]), \"ledger\": list(disk[\"ledger\"])}\n        if MID in staged[\"seen\"]:\n            return \"判重跳过\"\n        if mode == \"B\":\n            staged[\"seen\"].add(MID)\n            commit(staged)\n            if crash:\n                return \"崩(去重行已提交)\"\n            staged[\"ledger\"].append(AMT)\n            commit(staged)\n        elif mode == \"C\":\n            staged[\"ledger\"].append(AMT)\n            commit(staged)\n            if crash:\n                return \"崩(业务已提交)\"\n            staged[\"seen\"].add(MID)\n            commit(staged)\n        else:\n            staged[\"seen\"].add(MID)\n            staged[\"ledger\"].append(AMT)\n            if crash:\n                return \"崩(事务未提交, 两步一起回滚)\"\n            commit(staged)\n        return \"成交\"\n\n    first = delivery(1)\n    second = delivery(0)\n    return first, second, disk[\"ledger\"]\n\n\nprint(\"一次崩溃 + 一次重投, 期望账本恰好 1 笔 %d 元\" % AMT)\nfor mode, name in ((\"A\", \"同事务\"), (\"B\", \"先写去重行\"), (\"C\", \"先做业务\")):\n    first, second, ledger = run(mode)\n    lost = 1 if len(ledger) == 0 else 0\n    dup = len(ledger) - 1 if len(ledger) > 1 else 0\n    print(\"%s %-6s 首次[%s] 重投[%s] 账本 %d 笔 = %d 元 丢单 %d 重复 %d\"\n          % (mode, name, first, second, len(ledger), sum(ledger), lost, dup))\n\nday = 100000\nbad_rate = 0.0005\nprint(\"按 %d 单/日、%.2f%% 的单落在两步之间算: 每天 %d 单丢或重\"\n      % (day, bad_rate * 100, int(day * bad_rate)))",
+      "codeLang": "python",
+      "tips": [
+        "能同一个库就同一个事务：去重行与业务结果一起 commit，崩溃只会回滚，不会二选一。",
+        "跨库时用「业务表先落库 + 状态位标记已消费」的两段式，把判重降级成一次带条件的 UPDATE，条件不成立就是重复。",
+        "监控成对看：去重行数减业务行数的差值持续为正说明在丢单，持续为负说明在重复，比只看重复率有效得多。"
+      ],
+      "pitfalls": [
+        "先插去重行并提交，再调下游接口：接口超时后重投被判重跳过，业务永远不执行，而这个 bug 只会表现为「用户说没收到」。",
+        "先调下游、再写去重行，且下游不是幂等的：崩溃窗口里的每一次重投都是一笔真实扣款。",
+        "用「本地消息表 + 定时重扫」代替判重，却把重扫当补偿：重扫只补没发出去的，补不了已经发出去两次的。"
+      ]
+    },
+    {
+      "title": "代价落在谁身上：TTL 与写放大，以及什么时候该反过来不做逐条去重",
+      "body": "TTL 必须盖住重投窗口，而重投窗口由退避策略决定。8 次投递、60 秒起翻倍退避，重试落在 60 / 180 / 420 / 900 / 1860 / 3780 / 7620 秒，最晚一次在第 7620 秒，也就是 127 分钟。TTL 给 300 秒，有 5 次迟到重试，每条消息最多被重复执行 5 次；给 3600 秒仍有 2 次；给 7200 秒还差 420 秒，剩 1 次；给 86400 秒才归零。TTL 不是随手写的 30 分钟，它得比退避表的最大值大。\n\n反过来，TTL 越长常驻行数越多：5000 msg/s 下 300 秒是 150 万行，86400 秒是 43200 万行，差 288 倍。成本落在写路径和存储上，收益落在业务账上，这是判重表最典型的取舍。\n\n反转条件也能量出来：5000 msg/s、重投率 0.2%，每秒多算 10 次业务，而逐条去重要多写 5000 行，写放大是重复量的 500 倍。所以当业务动作本身天然幂等（绝对赋值式的 SET balance = 500、或带版本号条件的 UPSERT），去重表的收益就是 0，只剩每秒 5000 行的写；当重复率低于写成本、且副作用可以事后对账（不发短信、不扣款），对账比逐条判重便宜。一旦副作用不可逆（发短信、扣款、发券），500 倍写放大也值得——重复赔付一次的成本远高于一行去重记录。\n\n选边的依据不是消息量，而是副作用能不能撤销：撤销得掉就靠对账，撤销不掉就只能靠逐条去重。",
+      "code": "\"\"\"去重行的 TTL 必须盖住重投窗口: 退避能拖多久, 就得留多久。\"\"\"\n\nBASE = 60\nMAX_ATTEMPTS = 8\ndelays = []\nt = 0\nfor i in range(1, MAX_ATTEMPTS):\n    t += BASE * (2 ** (i - 1))\n    delays.append(t)\n\nprint(\"最多 %d 次投递: 重试落在 %s 秒\" % (MAX_ATTEMPTS, \",\".join(str(d) for d in delays)))\nprint(\"最晚一次在第 %d 秒 = %.1f 分钟\" % (delays[-1], delays[-1] / 60.0))\nprint()\nfor ttl in (300, 3600, 7200, 86400):\n    late = [d for d in delays if d > ttl]\n    print(\"TTL %6d 秒: 迟到重试 %d 次, 每条消息最多被重复执行 %d 次\"\n          % (ttl, len(late), len(late)))\n\nprint()\nmsg_s = 5000\nfor ttl in (300, 86400):\n    print(\"TTL %6d 秒 -> 常驻去重行约 %d 万行 (按 %d msg/s)\"\n          % (ttl, msg_s * ttl / 10000, msg_s))\nprint()\ndup_rate = 0.002\nprint(\"%d msg/s 下重投率 %.1f%%: 每秒多算 %.0f 次业务; 逐条去重每秒多写 %d 行\"\n      % (msg_s, dup_rate * 100, msg_s * dup_rate, msg_s))\nprint(\"写放大是重复量的 %.1f 倍\" % (msg_s / (msg_s * dup_rate)))",
+      "codeLang": "python",
+      "tips": [
+        "TTL 的下界用退避表的最大值算，上界用表的行数预算算，两个数一夹就得到唯一可用的区间。",
+        "退避策略改了（比如最大重试从 8 次提到 12 次），TTL 必须同步改，这是最容易漏的一次配置联动。",
+        "天然幂等的动作优先靠 SQL 语义解决（绝对赋值、条件更新），而不是加一张判重表。"
+      ],
+      "pitfalls": [
+        "TTL 写 300 秒，而重试退避能拖到 127 分钟：5 次迟到的重投全部穿过判重层，日志里一次「重复」都不会出现。",
+        "把去重表设成永久保留：5000 msg/s 五年 7884 亿行，最后不是算力问题，是备份和 DDL 都跑不动。",
+        "在天然幂等的链路上也照抄一张判重表：收益 0、每秒多 5000 行写，还把「为什么有这张表」的维护成本传给下一个人。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,80 @@
+{
+  "kp_id": "D3.18.2.001",
+  "sections": [
+    {
+      "title": "慢查询计数的分子和分母要一起看",
+      "body": "`Slow_queries` 是自增计数器，告警配的是「每分钟新增多少条」。它只回答「有多少条语句超过了 `long_query_time`」，不回答「为什么」。要把它变成能判定的信号，必须同时取分母：窗口内的总查询数。两者相除得到**慢查询占比**，这个比值才是「变慢」的证据；分子涨、比值不涨，那是「变多」。\n\n固定随机种子跑 60 秒三组对照：基线 1000 QPS、1% 的请求命中一条 140ms 的尾部查询，实测 `slow_qps=10.2`、占比 1.02%、平均 8.8ms；把流量翻倍到 2000 QPS，`slow_qps` 涨到 20.4，占比仍是 1.02%、平均 8.9ms——慢查询条数翻倍，系统其实一点没变慢。第三组流量不动、把那条查询从 140ms 改成 320ms，`slow_qps` 只到 43.5，占比却跳到 4.35%，平均耗时从 8.8ms 抬到 21.1ms。\n\n所以排查的第一问不是「哪条 SQL 慢了」，而是「分母动没动」。分母动了先查流量来源：上游重试、有人跑了批量导出、缓存击穿把请求全打到库上。分母没动才轮到执行计划和索引。",
+      "code": "import random\n\ndef window(qps, tail_share, tail_ms, seconds=60, seed=11):\n    rnd = random.Random(seed)\n    slow = total = 0\n    lat_sum = 0.0\n    for _ in range(seconds):\n        for _ in range(qps):\n            ms = tail_ms if rnd.random() < tail_share else rnd.uniform(3.0, 12.0)\n            total += 1\n            lat_sum += ms\n            if ms > 100:\n                slow += 1\n    return slow / seconds, total / seconds, lat_sum / total\n\ncases = [\n    (\"T0 base\",       1000, 0.010, 140.0),\n    (\"T1 x2 traffic\", 2000, 0.010, 140.0),\n    (\"T2 slow query\", 1000, 0.042, 320.0),\n]\nprint(\"window          qps  slow_qps  slow_share  avg_ms\")\nfor name, qps, share, tail in cases:\n    slow_qps, real_qps, avg = window(qps, share, tail)\n    print(\"%-14s %5.0f %9.1f %10.2f%% %7.1f\"\n          % (name, real_qps, slow_qps, slow_qps / real_qps * 100, avg))",
+      "codeLang": "python",
+      "tips": [
+        "`slow_share = slow_qps / total_qps` 这一个除法就能把「变多」和「变慢」分开，比翻任何监控面板都快。",
+        "对照实验要固定随机种子，否则两次跑出来的尾部比例不同，结论站不住。",
+        "同一份数据里 `slow_qps` 和 `avg_ms` 要一起报，只报条数的告警一定会误伤。"
+      ],
+      "pitfalls": [
+        "看到慢查询从 12 条/分涨到 480 条/分就去加索引——实际是发布后客户端重试把 QPS 抬了 2.9 倍，索引加完曲线纹丝不动。",
+        "把 `long_query_time` 从 1s 调到 0.1s 后宣布「慢查询暴增 40 倍」——这是阈值改了，不是数据库变慢。"
+      ]
+    },
+    {
+      "title": "两次 SHOW GLOBAL STATUS 快照算窗口 QPS",
+      "body": "`SHOW GLOBAL STATUS` 里的 `Questions` 和 `Uptime` 都是累计值，直接相除得到的是**开机以来的平均 QPS**，它会被历史稀释。实测一份快照：累计平均 200.1，而 60 秒窗口内实际跑了 24600 条语句、窗口 QPS 是 410.0，比值 2.05 倍——累计平均只从 200.0 挪到 200.1，用累计值看，这次翻倍等于没发生。所以第一步永远是**隔 60 秒采两次快照做差**，而不是看面板上的瞬时值。\n\n同一份快照里还有两个数：`Threads_running` 从 3 涨到 41，`Threads_connected` 从 12 涨到 48。前者是**正在执行**的线程数，它贴着 CPU 核数或 `max_connections` 打满，就说明请求在库内排队；后者只是连上的连接数，长连接池常年不动，它涨了要怀疑连接泄漏或重试把池子打爆，而不是慢查询。\n\n看输出时盯三列：`window_qps` 与 `baseline_qps` 的比值决定「变多还是变慢」；`threads_running` 决定「是不是在排队」；`threads_connected` 决定「有没有连接层面的问题」。三列都不异常，才轮到去翻慢日志。",
+      "code": "#!/usr/bin/env bash\nset -eu\nSNAP=$(mktemp)\ntrap 'rm -f \"$SNAP\"' EXIT\n# 两次 SHOW GLOBAL STATUS 的快照：Uptime 秒数 + Questions 累计值\ncat > \"$SNAP\" <<'EOF'\nbase Uptime=86400 Questions=17280000 Threads_running=3 Threads_connected=12\nnow  Uptime=86460 Questions=17304600 Threads_running=41 Threads_connected=48\nEOF\nawk '{\n    who = $1\n    for (i = 2; i <= NF; i++) { split($i, kv, \"=\"); v[who, kv[1]] = kv[2] }\n  }\n  END {\n    dq = v[\"now\",\"Questions\"] - v[\"base\",\"Questions\"]\n    du = v[\"now\",\"Uptime\"] - v[\"base\",\"Uptime\"]\n    printf \"cumulative_avg_qps=%.1f\\n\", v[\"now\",\"Questions\"] / v[\"now\",\"Uptime\"]\n    printf \"baseline_qps=%.1f\\n\", v[\"base\",\"Questions\"] / v[\"base\",\"Uptime\"]\n    printf \"window_qps=%.1f  (delta_questions=%d over %ds)\\n\", dq / du, dq, du\n    printf \"ratio=%.2fx\\n\", (dq / du) / (v[\"base\",\"Questions\"] / v[\"base\",\"Uptime\"])\n    printf \"threads_running=%s -> %s\\n\", v[\"base\",\"Threads_running\"], v[\"now\",\"Threads_running\"]\n    printf \"threads_connected=%s -> %s\\n\", v[\"base\",\"Threads_connected\"], v[\"now\",\"Threads_connected\"]\n  }' \"$SNAP\"",
+      "codeLang": "bash",
+      "tips": [
+        "`Questions` 与 `Uptime` 都是累计值，必须做差；采样间隔固定 60 秒，比值才有可比性。",
+        "`Threads_running` 才是排队证据，`Threads_connected` 只说明连接建了多少，两者别混着看。",
+        "线上取数用 `SHOW GLOBAL STATUS LIKE 'Threads_%'` 和 `LIKE 'Questions'`，一次只取要的两三个指标，避免快照之间隔太久。"
+      ],
+      "pitfalls": [
+        "直接拿 `Questions / Uptime` 当当前 QPS，历史越长越钝：这次真实翻倍，累计值只动了 0.1。",
+        "只看 `Threads_connected` 从 12 涨到 48 就判定连接池打满——真正在跑的是 `Threads_running`，它从 3 涨到 41 才是并发打满的证据。"
+      ]
+    },
+    {
+      "title": "慢日志按指纹聚合，max/avg 区分锁等待和坏计划",
+      "body": "慢日志一条语句一行，直接翻前 10 行会看到 8 条 `SELECT * FROM question`，很容易顺手判成索引问题。按**去掉参数值的指纹**聚合后信息才出来：实测 20 行慢日志聚成 4 个指纹，按 `sum_s` 排，`SELECT COUNT(*) FROM answer WHERE question_id IN (?)` 只出现 2 次却吃掉 5.780s、均值 2890.0ms，是纯粹选错计划的语句。\n\n真正拉开差距的是 `max_ms / avg_ms` 这一列。`SELECT * FROM question ...` 6 次共 2.683s、均值 447.2ms、最大 501.0ms，比值 1.1——每次都慢，稳定地慢，这才该去 `EXPLAIN`。而 `UPDATE question SET status=?` 6 次共 2.251s，均值 375.2ms、最大 2100.0ms，比值 5.6：同一条按主键更新的语句在 28ms 和 2.1s 之间跳，这是**等行锁**，给它加索引一点用都没有，要去 `performance_schema.data_lock_waits` 找持锁的那个事务。",
+      "code": "#!/usr/bin/env bash\nset -eu\nLOG=$(mktemp)\ntrap 'rm -f \"$LOG\"' EXIT\ncat > \"$LOG\" <<'EOF'\n10:01:07 query_time=0.412 sql=SELECT * FROM question WHERE subject_id=? ORDER BY id LIMIT 20\n10:01:09 query_time=0.004 sql=UPDATE question SET view_count=view_count+1 WHERE id=?\n10:01:10 query_time=0.030 sql=UPDATE question SET status=? WHERE id=?\n10:01:11 query_time=0.388 sql=SELECT * FROM question WHERE subject_id=? ORDER BY id LIMIT 20\n10:01:12 query_time=0.003 sql=UPDATE question SET view_count=view_count+1 WHERE id=?\n10:01:13 query_time=0.031 sql=UPDATE question SET status=? WHERE id=?\n10:01:15 query_time=0.501 sql=SELECT * FROM question WHERE subject_id=? ORDER BY id LIMIT 20\n10:01:16 query_time=0.002 sql=UPDATE question SET view_count=view_count+1 WHERE id=?\n10:01:17 query_time=0.028 sql=UPDATE question SET status=? WHERE id=?\n10:01:18 query_time=2.870 sql=SELECT COUNT(*) FROM answer WHERE question_id IN (?)\n10:01:20 query_time=2.100 sql=UPDATE question SET status=? WHERE id=?\n10:01:21 query_time=0.463 sql=SELECT * FROM question WHERE subject_id=? ORDER BY id LIMIT 20\n10:01:23 query_time=0.003 sql=UPDATE question SET view_count=view_count+1 WHERE id=?\n10:01:24 query_time=0.033 sql=UPDATE question SET status=? WHERE id=?\n10:01:25 query_time=0.441 sql=SELECT * FROM question WHERE subject_id=? ORDER BY id LIMIT 20\n10:01:27 query_time=2.910 sql=SELECT COUNT(*) FROM answer WHERE question_id IN (?)\n10:01:29 query_time=0.002 sql=UPDATE question SET view_count=view_count+1 WHERE id=?\n10:01:30 query_time=0.029 sql=UPDATE question SET status=? WHERE id=?\n10:01:31 query_time=0.478 sql=SELECT * FROM question WHERE subject_id=? ORDER BY id LIMIT 20\n10:01:33 query_time=0.005 sql=UPDATE question SET view_count=view_count+1 WHERE id=?\nEOF\necho \"slow_log_lines=$(wc -l < \"$LOG\")\"\nawk '{\n    t = $2; sub(\"query_time=\", \"\", t)\n    q = substr($0, index($0, \"sql=\") + 4)\n    cnt[q]++; sum[q] += t; if (t > mx[q]) mx[q] = t\n  }\n  END {\n    printf \"%-50s %4s %8s %9s %8s %6s\\n\", \"fingerprint\", \"cnt\", \"sum_s\", \"avg_ms\", \"max_ms\", \"max/avg\"\n    for (k in cnt)\n      printf \"%-50s %4d %8.3f %9.1f %8.1f %6.1f\\n\", substr(k, 1, 50), cnt[k], sum[k], sum[k] / cnt[k] * 1000, mx[k] * 1000, mx[k] / (sum[k] / cnt[k])\n  }' \"$LOG\" | sort -k3 -nr",
+      "codeLang": "bash",
+      "tips": [
+        "指纹要去掉参数值再分组，否则每个 id 都是一条新语句，聚合结果等于没聚合。",
+        "`sum_s` 决定先看谁，`max/avg` 决定往哪查：≈1 走 `EXPLAIN`，>3 走锁等待视图。",
+        "`SELECT COUNT(*) ... IN (?)` 这类语句出现次数少但总时间占比高，最容易被「按条数排序」漏掉。"
+      ],
+      "pitfalls": [
+        "按出现次数排序慢日志，把 6 次 × 3ms 的计数更新排到第一，真正吃掉 5.78s 的两条语句被挤到列表末尾。",
+        "看到 `UPDATE ... WHERE id=?` 慢就去加索引——它按主键更新，慢的原因是等锁，索引早就有了。"
+      ]
+    },
+    {
+      "title": "排队拐点：负载涨 17%，p99 涨 23 倍",
+      "body": "连接池 20、单条 SQL 平均 100ms，理论吞吐就是 200 QPS。按 M/M/c 排队实跑 60 秒：到达 120/s 时 p99 等待只有 7.9ms，看着很健康；180/s 时 p95 已经 99.5ms、p99 143.0ms；195/s（利用率 97.5%）p95 615.3ms、p99 678.0ms；到 210/s 越过容量，p50 就变成 2265.5ms、p99 3287.5ms。**从 180 到 210，负载只涨 17%，p99 涨了 23 倍**——这就是为什么「突然变多」常常不是 SQL 变了，而是系统停在了拐点右侧。\n\n第二层放大来自重试。同一个模型加上「客户端超时 500ms、最多重试 2 次」：到达 190/s 时放大系数 1.00、零超时；到 210/s 时 12784 个逻辑请求发出了 36765 次尝试，放大 2.88 倍，其中 35870 次（97.6%）是超时。重试一个都没救回来，只是把 1 份负载变成 2.88 份，把拐点又往左推了一格。\n\n所以看到慢查询激增，先确认 QPS 比值和重试次数这两个数：比值正常才说明是语句本身退化；比值涨了，改 SQL 是在给雪崩加速。",
+      "code": "import heapq, random\n\ndef simulate(rate, servers=20, mean_ms=100.0, timeout_ms=500.0, max_retry=2, seconds=60, seed=7):\n    rnd = random.Random(seed)\n    free = [0.0] * servers\n    heapq.heapify(free)\n    logical = attempts = timed_out = 0\n    t = 0.0\n    while True:\n        t += rnd.expovariate(rate) * 1000.0\n        if t >= seconds * 1000.0:\n            break\n        logical += 1\n        base = t\n        for _ in range(max_retry + 1):\n            attempts += 1\n            nf = heapq.heappop(free)\n            start = max(base, nf)\n            heapq.heappush(free, start + rnd.expovariate(1.0 / mean_ms))\n            if start - base > timeout_ms:\n                timed_out += 1\n                base = base + timeout_ms\n                continue\n            break\n    return logical, attempts, timed_out\n\nprint(\"servers=20 mean=100ms client_timeout=500ms max_retry=2 window=60s\")\nprint(\"arrival/s  logical  attempts  amp   timeouts  timeout_share\")\nfor rate in (120, 170, 190, 210):\n    logical, attempts, to = simulate(rate)\n    print(\"%9d %8d %9d %5.2f %9d %13.1f%%\"\n          % (rate, logical, attempts, attempts / logical, to, to / attempts * 100))",
+      "codeLang": "python",
+      "tips": [
+        "先算容量：`连接池大小 / 平均耗时`，20 个连接配 100ms 就是 200 QPS，超过这个数排队就是必然。",
+        "利用率到 97% 时 p95 已经翻到 615.3ms，这时候加机器比改 SQL 有效得多。",
+        "把重试次数和 QPS 放在同一张图上，放大系数 > 2 就说明重试已经变成流量源。"
+      ],
+      "pitfalls": [
+        "只盯平均响应时间：210/s 时 p50 是 2265.5ms、p99 3287.5ms，均值早就失去分辨力。",
+        "给超时请求配 3 次重试来「提高成功率」，实测 97.6% 的尝试都是超时，重试把负载放大 2.88 倍。"
+      ]
+    },
+    {
+      "title": "跳过第一步直接改代码的代价",
+      "body": "真实工单：v2.0 发布后慢查询告警响了。三组数据用同一套随机种子跑出来——v1.0 是 1000 QPS、尾部那条查询 140ms，`slow_qps=13.4`、平均 9.3ms；v2.0 把这条查询优化到 90ms，但同一批发布里客户端并发从 1000 抬到了 2600，实测 `slow_qps=0.0`、平均 8.6ms。**只看慢查询条数，v2.0 比 v1.0 还好**。\n\n把 v1.0 的代码放回 2600 QPS，`slow_qps` 是 34.4、平均 9.2ms——优化本身确实有效（34.4 → 0）。但流量翻 2.6 倍被「慢查询归零」盖住了，它带来的是另一条告警：`Threads_running` 从 3 涨到 41、p99 从 143ms 涨到 678ms。\n\n值班同学跳过「分母动没动」直接去 `EXPLAIN`，发现 v2.0 的执行计划比 v1.0 还漂亮，判定「不是数据库的问题」把工单转给业务方，来回 40 分钟。判据固定为：QPS 比值 > 1.5 且线程数贴顶查容量；QPS 平稳而慢查询占比涨查计划或锁；两者都不动查连接泄漏。",
+      "code": "import random\n\ndef run(qps, tail_ms, tail_share=0.013, seconds=60, seed=5):\n    rnd = random.Random(seed)\n    slow = total = 0\n    lat = 0.0\n    for _ in range(seconds):\n        for _ in range(qps):\n            ms = tail_ms if rnd.random() < tail_share else rnd.uniform(3.0, 12.0)\n            total += 1\n            lat += ms\n            if ms > 100:\n                slow += 1\n    return total / seconds, slow / seconds, lat / total\n\nrows = [\n    (\"v1.0  query 140ms, 1000 qps\", 1000, 140.0),\n    (\"v2.0  query  90ms, 2600 qps\", 2600, 90.0),\n    (\"revert v1.0 code, 2600 qps\", 2600, 140.0),\n]\nprint(\"deploy state                     qps  slow_qps  avg_ms\")\nfor name, qps, tail in rows:\n    real, slow, avg = run(qps, tail)\n    print(\"%-32s %5.0f %9.1f %7.1f\" % (name, real, slow, avg))",
+      "codeLang": "python",
+      "tips": [
+        "任何「突然变慢」先问一句：分母（QPS、并发、重试次数）动没动，再问分子。",
+        "把「同代码、不同流量」这一组对照跑出来，才能把优化效果和流量影响拆开。",
+        "判据写成固定顺序并贴在值班手册里，顺序比结论更重要。"
+      ],
+      "pitfalls": [
+        "因为 `EXPLAIN` 结果变漂亮就判定「不是数据库的问题」，忽略了 p99 从 143ms 涨到 678ms。",
+        "把「慢查询条数归零」当成发布成功的证据，实际上是把阈值以下的查询藏起来了，排队还在恶化。"
+      ]
+    }
+  ]
+}

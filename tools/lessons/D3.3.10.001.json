@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.3.10.001",
+  "sections": [
+    {
+      "title": "请求行 25 个字符，副作用却由首部的几个字段划界",
+      "body": "HTTP/1.1 请求的骨架只有四样：请求行、若干首部、一个空行、body。方法只是请求行里那几个大写字母——实测 `POST /api/orders HTTP/1.1` 一共 25 个字符，服务端把它映射到路由和事务语义。**真正划定 body 边界的是首部，不是方法。**\n\n实测这份报文：3 个首部，空行结束在第 91 字节，body 10 字节，服务端一次 `recv` 就把首部读完。把 `Content-Length: 10` 删掉，body 一个字没变，服务端却必须一直读到对端关闭写方向（打印 `waited for EOF = True`）才知道请求结束，这条连接于是不能复用——keep-alive 池子能复用，前提正是长度可算。把 `Host` 删掉，同一个请求直接换来 `400 Bad Request`：HTTP/1.1 里 Host 是唯一说明「你要找哪个虚拟主机」的字段，缺了它路由表无从查起。\n\n`Idempotency-Key` 协议本身不认识，但它是 POST 敢重试的唯一前提：服务端拿这个键去重，同键第二次到达时把第一次的结果原样返回，而不是再下一单。",
+      "code": "import socket, threading\n\nBODY = b'{\"n\": 42}\\n'                       # 10 字节\n\ndef build(headers):\n    head = b\"\".join(h + b\"\\r\\n\" for h in headers)\n    return b\"POST /api/orders HTTP/1.1\\r\\n\" + head + b\"\\r\\n\" + BODY\n\nBASE = [b\"Host: 127.0.0.1\", b\"Idempotency-Key: 3f9c1a\",\n        b\"Content-Length: %d\" % len(BODY)]\n\ndef serve(listener, declared, out):\n    conn, _ = listener.accept()\n    buf = b\"\"\n    calls = 0\n    while b\"\\r\\n\\r\\n\" not in buf:            # 首部结束的唯一标记是空行\n        buf += conn.recv(4096)\n        calls += 1\n    head, _, body = buf.partition(b\"\\r\\n\\r\\n\")\n    lines = head.split(b\"\\r\\n\")\n    out[\"request_line\"] = lines[0].decode()\n    out[\"method\"], out[\"target\"], out[\"version\"] = lines[0].decode().split(\" \")\n    out[\"headers\"] = [l.decode() for l in lines[1:]]\n    out[\"header_calls\"] = calls\n    out[\"header_bytes\"] = len(head) + 4\n    out[\"eof_needed\"] = False\n    if declared is None:                     # 没声明长度，只能读到对端关写\n        while True:\n            chunk = conn.recv(4096)\n            if not chunk:\n                out[\"eof_needed\"] = True\n                break\n            body += chunk\n    else:\n        while len(body) < declared:\n            body += conn.recv(4096)\n    out[\"body\"] = body\n    has_host = any(h.lower().startswith(\"host:\") for h in out[\"headers\"])\n    status = \"201 Created\" if has_host else \"400 Bad Request\"\n    conn.sendall((\"HTTP/1.1 %s\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nok\" % status).encode())\n    conn.close()\n\ndef talk(req, declared):\n    ln = socket.socket()\n    ln.bind((\"127.0.0.1\", 0))\n    ln.listen(1)\n    out = {}\n    t = threading.Thread(target=serve, args=(ln, declared, out))\n    t.start()\n    s = socket.create_connection(ln.getsockname(), timeout=5)\n    s.sendall(req)\n    s.shutdown(socket.SHUT_WR)               # 请求写完了\n    resp = b\"\"\n    while True:\n        chunk = s.recv(4096)\n        if not chunk:\n            break\n        resp += chunk\n    s.close()\n    t.join()\n    ln.close()\n    return out, resp.split(b\"\\r\\n\")[0].decode()\n\nok, st_ok = talk(build(BASE), len(BODY))\nprint(\"request line =\", repr(ok[\"request_line\"]), \"=\", len(ok[\"request_line\"]), \"chars\")\nprint(\"method/target/version =\", ok[\"method\"], ok[\"target\"], ok[\"version\"])\nprint(\"headers =\", len(ok[\"headers\"]), \"| recv calls to finish header =\", ok[\"header_calls\"])\nprint(\"header block ends at byte\", ok[\"header_bytes\"], \"| body bytes =\", len(ok[\"body\"]))\nprint(\"needed EOF to end body =\", ok[\"eof_needed\"], \"| status:\", st_ok)\n\nno_len, st_nolen = talk(build(BASE[:2]), None)\nprint(\"without Content-Length: body bytes =\", len(no_len[\"body\"]),\n      \"| waited for EOF =\", no_len[\"eof_needed\"], \"| status:\", st_nolen)\n\nno_host, st_nohost = talk(build(BASE[1:]), len(BODY))\nprint(\"without Host on HTTP/1.1 ->\", st_nohost)",
+      "codeLang": "python",
+      "tips": [
+        "HTTP/1.1 里唯一不可省的首部是 `Host`：缺了它服务端连虚拟主机都判断不了，只能回 400。",
+        "`Content-Length` 和 `Transfer-Encoding: chunked` 只能出现一个，同时出现会被判 400——请求走私正是从这里进来的。",
+        "长度按**字节**算：`{\"名\":\"张三\"}` 是 10 个字符、16 个字节，拿 `len(str)` 去填 `Content-Length`，服务端就会少读 6 字节。"
+      ],
+      "pitfalls": [
+        "用 `\\n` 拼报文而不用 `\\r\\n`：服务端只认 CRLF，整个请求被当成一行畸形首部，回 400 或直接断开。",
+        "不声明长度也不 `shutdown(SHUT_WR)` 就去读响应：服务端在等 body 结束，两边互等，最后各自超时。",
+        "中间件重新序列化了 body 却没更新 `Content-Length`，服务端按旧长度截断，JSON 少一个字节就解析失败。"
+      ]
+    },
+    {
+      "title": "幂等是服务端的一本账，不是方法标签",
+      "body": "幂等只有一句有用的定义：**执行 N 次和 1 次，最终状态相同**。它由服务端实现决定，方法只是约定。实测一台本地服务：`POST /orders` 重试 3 次得到 3 条资源、3 次副作用；`PUT /orders/1` 重试 3 次只剩 1 条资源，可写入次数仍是 3；`DELETE /orders/1` 三次的响应是 `[204, 404, 404]`——响应码不一样，最终状态一样，这才是幂等的判据。\n\nPUT 幂等有前提：URI 由客户端确定，语义是整体替换。把 PUT 用在集合 `/orders` 上做追加，或在 PUT 里自增 id、写审计流水，幂等立刻失效；服务端生成 id 的创建只能叫 POST。DELETE 同理：真删和标记删除都幂等，「删除时顺手发一封通知邮件」就不幂等。\n\n安全性是另一个维度。GET/HEAD 不该改状态，因为浏览器预取、爬虫、CDN 预热、企业代理都会替你发 GET：把删除挂成 `GET /del?id=7`，第一次被预取就删掉了。HEAD 必须回和 GET 一样的首部、只是不带 body，否则监控脚本拿到的心跳数据就是假的。",
+      "code": "import http.server, threading, http.client, json\n\nSTORE = {}\nLOG = {\"post\": 0, \"put\": 0, \"delete\": 0, \"seq\": 0}\n\nclass H(http.server.BaseHTTPRequestHandler):\n    protocol_version = \"HTTP/1.1\"\n    def log_message(self, *a):\n        pass\n    def _body(self):\n        n = int(self.headers.get(\"Content-Length\", 0))\n        return self.rfile.read(n)\n    def _send(self, code, payload=b\"\"):\n        self.send_response(code)\n        self.send_header(\"Content-Length\", str(len(payload)))\n        self.end_headers()\n        self.wfile.write(payload)\n    def do_POST(self):\n        body = self._body()\n        LOG[\"post\"] += 1\n        LOG[\"seq\"] += 1\n        STORE[LOG[\"seq\"]] = json.loads(body)      # 每次调用都新开一个 id\n        self._send(201, b\"created\")\n    def do_PUT(self):\n        body = self._body()\n        LOG[\"put\"] += 1\n        STORE[1] = json.loads(body)               # 同一个 URI 整体替换\n        self._send(204)\n    def do_DELETE(self):\n        LOG[\"delete\"] += 1\n        if 1 in STORE:\n            del STORE[1]\n            self._send(204)\n        else:\n            self._send(404)\n\nsrv = http.server.ThreadingHTTPServer((\"127.0.0.1\", 0), H)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nport = srv.server_address[1]\n\ndef call(method, path, body=None):\n    c = http.client.HTTPConnection(\"127.0.0.1\", port, timeout=5)\n    c.request(method, path, body=body, headers={\"Content-Type\": \"application/json\"})\n    r = c.getresponse()\n    data = r.read()\n    c.close()\n    return r.status, data\n\nPAYLOAD = '{\"n\": 42}'\ncodes = [call(\"POST\", \"/orders\", PAYLOAD)[0] for _ in range(3)]\nprint(\"POST /orders x3 -> status\", codes, \"resources =\", len(STORE), \"side effects =\", LOG[\"post\"])\n\nSTORE.clear()\ncodes = [call(\"PUT\", \"/orders/1\", PAYLOAD)[0] for _ in range(3)]\nprint(\"PUT /orders/1 x3 -> status\", codes, \"resources =\", len(STORE), \"writes =\", LOG[\"put\"])\n\ncodes = [call(\"DELETE\", \"/orders/1\", PAYLOAD)[0] for _ in range(3)]\nprint(\"DELETE /orders/1 x3 -> status\", codes, \"resources =\", len(STORE), \"deletes =\", LOG[\"delete\"])\nsrv.shutdown()",
+      "codeLang": "python",
+      "tips": [
+        "判断幂等看最终状态，不看响应码：DELETE 第二次回 404 依然是幂等。",
+        "要在 POST 上重试，就让客户端生成 `Idempotency-Key`，服务端存「键 → 结果」，保存时长至少覆盖整条重试链路。",
+        "PUT 的 URI 必须由客户端给出；服务端分配 id 的创建语义只能用 POST。"
+      ],
+      "pitfalls": [
+        "PUT 里写的是 `INSERT` 而不是 `UPSERT`：语义上幂等，实现上第二次重试撞唯一键报 500。",
+        "用 POST 做「更新第 3 条」，网关超时后自动重试，库里出现两条第 3 条。",
+        "把浏览计数、推荐权重自增放进 GET，被 CDN 预热和爬虫刷走一半数据，还查不出是谁干的。"
+      ]
+    },
+    {
+      "title": "重试的价格：握手 RTT、队头阻塞与窗口上限",
+      "body": "重试贵不贵，看它要不要重新握手。新建 HTTPS 连接 = 1 RTT TCP + 1 RTT TLS1.3 才有首字节，RTT 200 ms 时是 0.4 秒；复用连接 0.2 秒。5 个串行请求：新连接 7 个 RTT = 1.4 秒，keep-alive 复用 5 个 RTT = 1.0 秒，重试一次 POST 再 +0.2 秒。**减少往返次数比压缩 body 更值钱。**\n\nkeep-alive 只复用连接，不并行：同一连接上的响应严格按请求顺序返回。前面挂一个 500 ms 的慢接口，后面 4 个请求全被堵住，总耗时 5×0.5 = 2.5 秒，并行只要 0.5 秒——这是队头阻塞，HTTP/2 用流编号解决它。\n\n吞吐则被窗口卡死：吞吐 = 窗口 / RTT。64 KiB 窗口在 100 ms 往返上只有 5.24 Mbit/s，256 KiB 是 20.97 Mbit/s，1024 KiB 才到 83.89 Mbit/s；同样是 1024 KiB 窗口，RTT 拉到 200 ms 立刻腰斩到 41.94 Mbit/s。200 KiB 的 body 在 64 KiB 窗口下要 4 个 RTT = 0.4 秒，重试三次 1.2 秒；换到 1024 KiB 窗口只要 1 个 RTT，三次合计 0.3 秒。",
+      "code": "import math\n\nRTT = 0.200          # 200 ms 往返\n\ndef sec(rtts):\n    return round(rtts * RTT, 3)\n\nprint(\"TCP 1 RTT + TLS1.3 1 RTT -> first byte at\", sec(2), \"s\")\nprint(\"reuse connection, 1 request ->\", sec(1), \"s\")\nprint(\"5 requests on a fresh connection ->\", sec(2 + 5), \"s\")\nprint(\"5 requests on a kept-alive connection ->\", sec(5), \"s\")\nprint(\"1 retry of a POST costs ->\", sec(1), \"s\")\n\nslow = 0.5\nprint(\"head-of-line: 1 slow (0.5 s) + 4 queued =\", 5 * slow, \"s, parallel =\", slow, \"s\")\n\nfor win_kib, rtt_ms in ((64, 100), (256, 100), (1024, 100), (1024, 200)):\n    win = win_kib * 1024\n    print(\"window %4d KiB, RTT %3d ms -> %6.2f Mbit/s\" % (win_kib, rtt_ms, win * 8 / (rtt_ms / 1000) / 1e6))\n\nbody = 200 * 1024\nfor win_kib in (64, 1024):\n    win = win_kib * 1024\n    rtts = max(1, math.ceil(body / win))\n    print(\"200 KiB body, %4d KiB window, RTT 100 ms -> %d RTT = %.1f s, 3 attempts = %.1f s\"\n          % (win_kib, rtts, rtts * 0.1, 3 * rtts * 0.1))",
+      "codeLang": "python",
+      "tips": [
+        "RTT 超过 100 ms 的链路上，减少往返次数比压缩 body 更有效：一次重连就是 0.4 秒。",
+        "`Connection: keep-alive` 只省握手不解决队头阻塞；要并行只能上 HTTP/2 或开多个连接。",
+        "算不出吞吐时先量 RTT：1024 KiB 窗口在 200 ms 往返上只有 41.94 Mbit/s。"
+      ],
+      "pitfalls": [
+        "以为开了 keep-alive 就能并发，压测 QPS 上不去，其实是同域连接串行排队。",
+        "重试不看幂等性：POST 超时后自动重试，用户被扣两次钱。",
+        "只对超时重试、不对 5xx 区分，服务端已经过载还在加码，把局部慢变成雪崩。"
+      ]
+    },
+    {
+      "title": "TIME_WAIT 把端口吃光，服务端却一切正常",
+      "body": "TIME_WAIT 是主动关闭那一方必然进入的状态，作用是让迟到的重复报文在网络里死掉，不至于串进下一个复用同一五元组的连接。代价是这段时间内，同一个本地端口配上同一个对端不能再建连接。\n\n实测：客户端主动关闭 100 条连接，再用这 100 个本地端口 bind 后连回同一个服务端，100 个全部失败，错误码 10048（Windows 的 WSAEADDRINUSE）。也就是说每条短连接都要吃掉一个本地端口，一吃就是 2 倍 MSL。本机动态端口区间 49152–65535 共 16384 个：按每条记录占 120 秒算，每秒 136.5 条新建连接就能吃干净；重试风暴下 500 条/秒，32.8 秒见底，此后 `connect()` 直接报错，而服务端一切正常，监控上看不出任何异常。\n\n根治只有池化复用：一次握手服务上百个请求，端口占用从「每请求一个」降到「每连接一个」。`SO_REUSEADDR` 解决的是服务端重启时 bind 失败，不解决客户端端口耗尽；`tcp_fin_timeout` 管的是 FIN_WAIT_2 而不是 TIME_WAIT，调它没用。",
+      "code": "import socket, threading, time\n\nPORT_MIN, PORT_MAX = 49152, 65535        # Windows 动态端口区间\nPORTS = PORT_MAX - PORT_MIN + 1\nHOLD = 120.0                             # 一条 TIME_WAIT 记录占住端口的秒数\nN = 100\n\nln = socket.socket()\nln.bind((\"127.0.0.1\", 0))\nln.listen(256)\nsrv_port = ln.getsockname()[1]\nheld = []\n\ndef accept_all(n, l):\n    for _ in range(n):\n        c, _ = l.accept()\n        held.append(c)\n\nthreading.Thread(target=accept_all, args=(N, ln), daemon=True).start()\n\nlocals_used = []\nfor _ in range(N):\n    s = socket.create_connection((\"127.0.0.1\", srv_port), timeout=5)\n    locals_used.append(s.getsockname()[1])\n    s.close()                            # 客户端先关，服务端随后关 -> 客户端进 TIME_WAIT\ntime.sleep(0.6)\nwhile len(held) < N:\n    time.sleep(0.02)\nfor c in held:\n    c.close()\ntime.sleep(0.6)\n\nfailed = 0\nlast = None\nfor p in locals_used:\n    probe = socket.socket()\n    try:\n        probe.bind((\"127.0.0.1\", p))\n        probe.connect((\"127.0.0.1\", srv_port))   # 五元组还压在 TIME_WAIT 里\n    except OSError as e:\n        failed += 1\n        last = e.errno\n    finally:\n        probe.close()\n\nprint(\"connections closed by client =\", N, \"| local ports locked =\", failed, \"| errno =\", last)\nprint(\"dynamic ports on this platform =\", PORTS)\nprint(\"conn/s that exhausts them while holding %.0f s = %.1f\" % (HOLD, PORTS / HOLD))\nprint(\"at 500 conn/s the held ports would be\", int(500 * HOLD), \">\", PORTS)\nprint(\"at 500 conn/s ports run out after %.1f s\" % (PORTS / 500))\nln.close()",
+      "codeLang": "python",
+      "tips": [
+        "`SO_REUSEADDR` 只救服务端重启时的 bind 失败，救不了客户端端口耗尽。",
+        "缩短 TIME_WAIT 会削弱防串包能力，先考虑连接池，再考虑参数。",
+        "TIME_WAIT 堆在客户端说明是客户端主动关闭，堆在服务端说明是服务端先关——两个方向的处理完全不同。"
+      ],
+      "pitfalls": [
+        "看到 TIME_WAIT 数量高就调内核参数，没分清谁在主动关闭，改完毫无变化。",
+        "把 `tcp_fin_timeout` 当成 TIME_WAIT 时长去调：它管 FIN_WAIT_2，数值改了 TIME_WAIT 一秒都不会少。",
+        "压测脚本每条请求新建连接，压出来的是端口耗尽，被当成服务端瓶颈查了几天。"
+      ]
+    },
+    {
+      "title": "DNS 缓存与证书校验：改完配置也不生效的两个原因",
+      "body": "改完 DNS 不生效，通常是两层缓存叠在一起：权威记录的 TTL 加客户端自己的缓存。TTL 300 秒意味着切换后最多 300 秒内请求还打向旧 IP；按 5 秒一次重试算，60 次重试全部落空，每次新建连接 2 个 RTT，光握手就烧掉 24 秒。运行时还有自己的一层：JDK 的 `networkaddress.cache.ttl` 默认 30 秒、负缓存 10 秒，容器里再套一层，所以「改了解析、等五分钟还没好」是常态。\n\n证书校验失败是另一类沉默故障。`*.example.com` 只吃一级标签：`api.example.com` 匹配，`a.b.example.com` 和裸域 `example.com` 都不匹配（代码里打印的四条判定）。只把域名写进 CN 而不写 SAN，现代客户端直接拒；企业代理做中间人时链上多一张自签证书，报 `CERTIFICATE_VERIFY_FAILED`。最危险的处理是把校验关掉——一次失败变成整条重试链路长期裸奔，而且没人会发现。",
+      "code": "def match(pattern, host):\n    p, h = pattern.lower(), host.lower()\n    if p == h:\n        return True\n    if p.startswith(\"*.\"):\n        suffix = p[1:]                     # \".example.com\"\n        if not h.endswith(suffix):\n            return False\n        label = h[: -len(suffix)]\n        return label != \"\" and \".\" not in label   # 通配符只吃一级标签\n    return False\n\nhosts = [\"api.example.com\", \"a.b.example.com\", \"example.com\", \"api.example.com.evil.net\"]\nfor pat in (\"*.example.com\", \"example.com\"):\n    for h in hosts:\n        print(\"%-14s vs %-28s -> %s\" % (pat, h, \"MATCH\" if match(pat, h) else \"reject\"))\n\nttl = 300\nretry_every = 5\nstale = ttl // retry_every\nprint(\"TTL\", ttl, \"s, retry every\", retry_every, \"s -> retries still hitting the stale IP =\", stale)\nprint(\"each retry opens a new connection (2 RTT at 200 ms) ->\", stale * 2 * 0.2, \"s spent before the TTL expires\")",
+      "codeLang": "python",
+      "tips": [
+        "切换 IP 之前先把 TTL 调小（比如 30 秒），等一个旧 TTL 周期再切，故障窗口就从 300 秒压到 30 秒。",
+        "要覆盖裸域就单独加一条 SAN；通配符不顶用，`*.example.com` 不含 `example.com`。",
+        "排查证书用 `openssl s_client -connect host:443 -servername host`，看实际下发的链和 SAN 列表。"
+      ],
+      "pitfalls": [
+        "只配了 `*.example.com` 就以为覆盖主域，移动端首次请求直接失败，而浏览器里看着一切正常。",
+        "内网自签证书配「关掉校验」，搬到公网后没人再想起这件事。",
+        "改完 DNS 只验证 `nslookup`，没验证业务进程自己的缓存（JDK、容器、Sidecar），以为已经生效。"
+      ]
+    }
+  ]
+}

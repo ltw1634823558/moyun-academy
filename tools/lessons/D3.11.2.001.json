@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.11.2.001",
+  "sections": [
+    {
+      "title": "拼接方向决定代价：为什么往前插会掉进平方级",
+      "body": "反转的两种写法只差拼接方向：把字符追加到已拼好串的尾部（`out += s[i]`），还是插到头部（`out = s[i] + out`）。前者每步只多写一个字符，后者每步都要把已有内容整体复制一遍。\n\n实跑 n=20000 / 80000 / 160000：追加是 1.02 / 4.05 / 8.15 ms，每翻一倍耗时约 x2；往前插是 3.86 / 68.25 / 276.46 ms，每翻一倍 x4 以上。差别可以直接数出来：往前插累计复制的字符数是 n(n-1)/2，160000 长度时是 12,799,920,000 个字符，而原地追加全程只写 160,000 个。\n\nCPython 3.12 还多一层：`out = out + ch` 看着每次都新建字符串，实际会被自适应解释器特化成 `BINARY_OP_INPLACE_ADD_UNICODE`，所以它同样是线性的（1.00 / 4.14 / 8.52 ms），和 `+=` 打平。换成 `box[0] = box[0] + ch`，字节码就退回 `+`，耗时立刻回到 3.77 / 70.81 / 273.83 ms。\n\n判断反转是线性还是平方，看新建的串要不要搬一遍旧内容。",
+      "code": "import dis\nimport time\n\n\ndef build_plus(s):\n    out = \"\"\n    for ch in s:\n        out += ch\n    return out\n\n\ndef build_rebind(s):\n    out = \"\"\n    for ch in s:\n        out = out + ch\n    return out\n\n\ndef build_prepend(s):\n    out = \"\"\n    for ch in s:\n        out = ch + out\n    return out\n\n\ndef build_box(s):\n    box = [\"\"]\n    for ch in s:\n        box[0] = box[0] + ch\n    return box[0]\n\n\ndef best_ms(fn, s, k=3):\n    best = float(\"inf\")\n    for _ in range(k):\n        t0 = time.perf_counter()\n        fn(s)\n        best = min(best, time.perf_counter() - t0)\n    return best * 1000\n\n\nbuild_rebind(\"abcdefghij\" * 200)\nprint(\"rebind 特化后的字节码:\", [i.opname for i in dis.get_instructions(build_rebind, adaptive=True)\n                                if i.opname.startswith(\"BINARY_OP\")])\nprint(\"box 的字节码:\", [i.argrepr for i in dis.get_instructions(build_box)\n                        if i.opname == \"BINARY_OP\"])\n\nfor n in (20000, 80000, 160000):\n    s = \"abcdefghij\" * (n // 10)\n    line = []\n    for fn in (build_plus, build_rebind, build_prepend, build_box):\n        ms = best_ms(fn, s)\n        # 原地追加每步只写 1 个字符（共 n 次）；往前插/写列表元素每步整串复制，累计 n(n-1)/2\n        copied = n * (n - 1) // 2 if fn in (build_prepend, build_box) else n\n        line.append(\"%s=%7.2fms copied=%d\" % (fn.__name__[6:], ms, copied))\n        assert (fn(s) == s[::-1]) if fn is build_prepend else (fn(s) == s)\n    print(\"n=%-7d %s\" % (n, \" | \".join(line)))\n",
+      "codeLang": "python",
+      "tips": [
+        "把拼好的串当成只增不减的容器：能往尾部写就别往头部写，头部插入每次都要新建整串。",
+        "字节码是最好的证人：`dis.get_instructions(fn, adaptive=True)` 能直接看出有没有特化成 `BINARY_OP_INPLACE_ADD_UNICODE`。",
+        "想知道自己写的反转差几个数量级，就测 n 翻倍时耗时翻几倍（x2 是线性，x4 是平方），比背复杂度符号可靠。"
+      ],
+      "pitfalls": [
+        "把 `out = s[i] + out` 当成「和 `+=` 只是风格不同」：本机 160000 长度实测 276.46 ms 对 8.15 ms，差 34 倍，串再长还会继续拉开。",
+        "看到 `out = out + ch` 跑得快，就以为 Python 拼接字符串便宜——同样的式子挪到列表元素上立刻变平方（273.83 ms）。",
+        "计时前不热身：第一次调用还带着代码特化和分配器冷启动的开销，测出来的倍数不可信。"
+      ]
+    },
+    {
+      "title": "边界是三个具体下标，不是函数开头的一个 if",
+      "body": "反转的边界落在三处：起点 `len(s)-1`、最左端 0、越过 0 后循环该停。\n\n对拍用穷举最省事：字母表只有 a、b，长度 0 到 6，共 127 个串——空串 1 个、单字符 2 个、含重复字符 122 个。正确写法 `for i in range(len(s)-1, -1, -1)` 与 `s[::-1]` 127/127 一致，空串时 `range(-1,-1,-1)` 是空序列，直接返回 `''`。\n\n真出错的是 range 的 stop 写成 0：`range(len(s)-1, 0, -1)` 让下标 0 永远取不到。`'ab'` 变成 `'b'`、`'abc'` 变成 `'cb'`，126/127 失败，唯一「通过」的是空串——空串本来就该返回 `''`。「我测了空串和单字符，都过」却仍然错一整片：边界子集只有 3 个用例，占 127 个的 2.4%。\n\n另一类边界是直接取下标：`s[-1]` 或 `s[len(s)-1]` 对空串抛 `IndexError: string index out of range`。还有「多走一格」：start 写成 `len(s)`，第一个下标就越界，短串连一次交换都跑不完。\n\n反转整数的变体另有两坑：`str(-123)[::-1]` 得 `'321-'`，`int()` 抛 `ValueError`；`-2147483648` 的绝对值是 2147483648，越过 `2**31-1`，32 位下就溢出。",
+      "code": "import itertools\n\n\ndef rev_slice(s):\n    return s[::-1]\n\n\ndef rev_loop(s):\n    out = \"\"\n    for i in range(len(s) - 1, -1, -1):\n        out += s[i]\n    return out\n\n\ndef rev_drop_first(s):\n    out = \"\"\n    for i in range(len(s) - 1, 0, -1):     # stop 写成 0：下标 0 永远取不到\n        out += s[i]\n    return out\n\n\ndef outcome(fn, s):\n    try:\n        return fn(s)\n    except IndexError as e:\n        return \"IndexError: %s\" % e\n\n\ncases = []\nfor n in range(0, 7):\n    for tup in itertools.product(\"ab\", repeat=n):\n        cases.append(\"\".join(tup))\n\nprint(\"用例 %d 个：空串 %d，单字符 %d，含重复字符 %d\"\n      % (len(cases), sum(1 for c in cases if not c),\n         sum(1 for c in cases if len(c) == 1),\n         sum(1 for c in cases if len(set(c)) < len(c))))\nprint(\"rev_loop 与 s[::-1] 对拍：%d/%d 一致\"\n      % (sum(1 for c in cases if rev_loop(c) == rev_slice(c)), len(cases)))\nbad = sum(1 for c in cases if outcome(rev_drop_first, c) != rev_slice(c))\nprint(\"rev_drop_first 失败 %d/%d，唯一通过的是 %r，'ab' -> %r，'abc' -> %r\"\n      % (bad, len(cases), \"\", rev_drop_first(\"ab\"), rev_drop_first(\"abc\")))\nprint(\"空串上：rev_loop=%r，rev_drop_first=%r，s[-1] -> %s\"\n      % (rev_loop(\"\"), rev_drop_first(\"\"), outcome(lambda x: x[-1], \"\")))\n",
+      "codeLang": "python",
+      "tips": [
+        "边界集合至少三件：空串、单字符、全相同字符（`'aaa'`），它们分别暴露空返回、无交换、重复元素三类问题。",
+        "对拍对象优先选标准库 `s[::-1]`：它的实现和自己写的循环毫无关系，对不上才是真错。",
+        "range 版反转天生免特判：空串时 `range(-1, -1, -1)` 不产生任何下标，不需要 `if not s` 兜底。"
+      ],
+      "pitfalls": [
+        "只测空串与单字符就宣称边界处理完毕：本机 127 个用例里这两个子集只占 3 个，丢首字符的实现在这 3 个上全过。",
+        "用 `if not s: return s` 兜住空串就放心了，可非空路径上仍在 `s[-1]` 取值，空串分支根本没被走到。",
+        "把 `len(s)-1` 当安全表达式：`len(s)` 为 0 时它是 -1，负索引会静默取到最后一个字符，错误被吃掉而不报错。"
+      ]
+    },
+    {
+      "title": "比较符写反与排序冒充：边界用例为什么挡不住",
+      "body": "两个看着像笔误的写法，症状却完全不同。\n\n**比较符写反。** `while i > j`（该写 `while i < j`）在任何非空输入上循环体一次都不执行，函数原样返回输入——`'abc'` 进去 `'abc'` 出来。可到了空串上，`i=0`、`j=-1`，`0 > -1` 恰好为真，于是对一个空列表执行交换，抛 `IndexError: list index out of range`。127 个用例里它错 99 个，边界子集（空串 + 单字符）只抓到 1 个。\n\n**排序冒充反转。** `''.join(sorted(s, reverse=True))` 在字符互异时「碰巧」正确，一旦出现重复字符就把同字符的相对顺序也抹平：`'aba'` 得 `'baa'`，正确答案是 `'aba'`。127 个用例错 99 个，但边界子集 0/3——长度 ≤1 的串怎么排都一样。\n\n**顺手去重更糟。** `sorted(set(s))` 把 `'aab'` 变成 `'ba'`，长度从 3 掉到 2，123/127 失败。\n\n这三者说明同一件事：边界用例只覆盖长度，覆盖不了顺序。要挡住顺序类错误，对照物必须与长度无关。",
+      "code": "import itertools\n\n\ndef rev_slice(s):\n    return s[::-1]\n\n\ndef rev_while_flipped(s):\n    a = list(s)\n    i, j = 0, len(a) - 1\n    while i > j:                     # 比较符写反：应该是 i < j\n        a[i], a[j] = a[j], a[i]\n        i += 1\n        j -= 1\n    return \"\".join(a)\n\n\ndef rev_sorted(s):                   # 用排序冒充反转\n    return \"\".join(sorted(s, reverse=True))\n\n\ndef rev_sorted_set(s):               # 排序之后顺手去重\n    return \"\".join(sorted(set(s), reverse=True))\n\n\ndef outcome(fn, s):\n    try:\n        return fn(s)\n    except IndexError as e:\n        return \"IndexError: %s\" % e\n\n\ncases = []\nfor n in range(0, 7):\n    for tup in itertools.product(\"ab\", repeat=n):\n        cases.append(\"\".join(tup))\nedge = [c for c in cases if len(c) <= 1]\n\nfor name, fn in ((\"while_flipped\", rev_while_flipped), (\"sorted\", rev_sorted),\n                 (\"sorted_set\", rev_sorted_set)):\n    bad = sum(1 for c in cases if outcome(fn, c) != rev_slice(c))\n    bad_edge = sum(1 for c in edge if outcome(fn, c) != rev_slice(c))\n    print(\"%-13s 全量失败 %3d/%d   只跑边界子集失败 %d/%d\"\n          % (name, bad, len(cases), bad_edge, len(edge)))\n\nprint(\"while_flipped('abc')=%r，空串 -> %s\"\n      % (rev_while_flipped(\"abc\"), outcome(rev_while_flipped, \"\")))\nprint(\"sorted('aba')=%r，sorted('aab')=%r，sorted_set('aab')=%r 长度 %d\"\n      % (rev_sorted(\"aba\"), rev_sorted(\"aab\"), rev_sorted_set(\"aab\"), len(rev_sorted_set(\"aab\"))))\n",
+      "codeLang": "python",
+      "tips": [
+        "反转的判据是逐位置核对，不是「元素集合相同」：sorted 版和正确版的多重集完全一样，只有位置不同。",
+        "任何「用排序代替顺序操作」的写法，都要拿含重复元素的用例验一遍——重复元素是唯一能区分两者的输入。",
+        "写两指针循环时把不变量写进注释（`i < j` 时 `a[i]` 与 `a[j]` 尚未换位），比较符写反会在读代码这一关就被抓住。"
+      ],
+      "pitfalls": [
+        "把 `while i > j` 当成「最多死循环」：它不死循环，只是安静地返回原串，线上表现是「某个列表页顺序没变」。",
+        "测试集全是互异字符的短串（`'abc'`、`'abcd'`），sorted 冒充版 100% 通过，等遇到 `'aba'` 才炸。",
+        "指望空输入抛异常来兜底：`while i > j` 在空串上抛 IndexError，被上层 `except` 吞掉后变成「返回空」的假象。"
+      ]
+    },
+    {
+      "title": "原地反转改的是共享对象：幂等性、别名与常数差",
+      "body": "反转 list 有三种写法，改的对象不一样。\n\n`xs.reverse()` 和 `xs[i], xs[j] = xs[j], xs[i]` 都是原地修改：同一个对象内部换位，所有指向它的名字都看见变化（实测别名与它同一个对象，返回值也是它）。`xs[:] = xs[::-1]` 同样是原地——切片先新建一份，再整段写回原对象，id 不变。只有 `xs[::-1]` 新建，原对象不动。\n\n原地版本的第一个后果是**幂等性丢失**：同一份输入连调两次，第二次把顺序还原了。实测 shared 从 `['a','b','c','d']` 变 `['d','c','b','a']`，再调一次 `回到原值` 为 True。单测跑两遍就会看到「时好时坏」。\n\n第二个后果是代价。n=1000 / 10000 / 100000 时，内置 `s[::-1]` 是 0.0007 / 0.0039 / 0.0361 ms，手写两指针是 0.033 / 0.330 / 3.262 ms，约 90 倍。两者都是 O(n)，交换次数严格等于 n//2（500 / 5000 / 50000）；差在每步都要过一遍解释器，内置走 C 层。",
+      "code": "import time\n\n\ndef rev_two_pointer(xs):\n    i, j = 0, len(xs) - 1\n    swaps = 0\n    while i < j:\n        xs[i], xs[j] = xs[j], xs[i]\n        swaps += 1\n        i += 1\n        j -= 1\n    return swaps\n\n\ndef best_ms(fn, arg, k=3):\n    best = float(\"inf\")\n    for _ in range(k):\n        t0 = time.perf_counter()\n        fn(arg)\n        best = min(best, time.perf_counter() - t0)\n    return best * 1000\n\n\nprobe = list(\"abc\")\nrev_two_pointer(probe)\nassert probe == list(\"cba\")\n\nshared = [\"a\", \"b\", \"c\", \"d\"]\nalias = shared\nprint(\"交换 %d 次后 shared=%r alias=%r 同一个对象=%s\"\n      % (rev_two_pointer(shared), shared, alias, alias is shared))\nrev_two_pointer(shared)\nprint(\"再调一次 shared=%r 回到原值=%s\"\n      % (shared, shared == [\"a\", \"b\", \"c\", \"d\"]))\n\nsrc = [\"a\", \"b\", \"c\"]\nout = src[::-1]\nprint(\"xs[::-1] 返回新对象=%s src 仍是 %r\" % (out is not src, src))\n\nfor n in (1000, 10000, 100000):\n    s = \"abcdefghij\" * (n // 10)\n    ms_c = best_ms(lambda x: x[::-1], s)\n    ms_py = best_ms(lambda x: rev_two_pointer(list(x)), s)\n    print(\"n=%-7d 内置 %8.4fms | 两指针 %7.3fms | 交换 %d 次 = n//2\"\n          % (n, ms_c, ms_py, n // 2))\n",
+      "codeLang": "python",
+      "tips": [
+        "函数名就把契约写清楚：`reverse_in_place(xs)` 与 `reversed_copy(xs)`，调用方一眼知道自己的 list 会不会被改。",
+        "对外工具函数默认返回新对象；确实要原地改时，学 `list.sort` 返回 None，逼调用方看出这是副作用。",
+        "操作次数比计时稳定：交换恒为 n//2、写入恒为 n，可以直接断言；计时只能看数量级。"
+      ],
+      "pitfalls": [
+        "把 list 传进「反转一下看看」的辅助函数，调用方那份数据顺序被换了但长度没变，日志里看不出任何异常。",
+        "以为 `xs[:] = xs[::-1]` 是「赋值给切片所以不污染原对象」——切片赋值恰恰写回原对象，实测 id 不变。",
+        "同一份输入连调两次得到「正确」结果就以为幂等：反转是对合运算，两次调用互相抵消，正好掩盖输入已被改的事实。"
+      ]
+    },
+    {
+      "title": "码点不是字符：代理对与组合符把反转切成两半",
+      "body": "`len` 数的是码点，不是用户看到的一个字。\n\n同一个笑脸，`\"\\U0001F600\"` 是 1 个码点，写成两个代理码元就是 2 个（实测 1 / 2）。按码元反转后得到两个孤立代理 `['0xde00', '0xd83d']`，`encode('utf-8')` 直接抛 `UnicodeEncodeError: surrogates not allowed`。\n\n组合符更隐蔽：`\\u00e9`（NFC）是 1 个码点，NFD 的 `e` + U+0301 是 2 个，肉眼一样却 `==` 为 False；直接反转会把重音符挪到串首。\n\n样本有 7 个码点、4 个字素簇：直接反转得 `u\\u0302o\\u0300a\\u0301e`（重音落到别的字母上），按簇反转才是 `uo\\u0302a\\u0300e\\u0301`。两者长度和码点集合都一样，所以「反转两次等于原串」抓不到它。",
+      "code": "import unicodedata\n\nSMILE = \"\\U0001F600\"             # 一个码点\nSURROGATE_PAIR = \"\\ud83d\\ude00\"  # 同样一个笑脸，写成 UTF-16 两个代理码元\nprint(\"笑脸: 码点 %d / %d，两个写法相等=%s\"\n      % (len(SMILE), len(SURROGATE_PAIR), SMILE == SURROGATE_PAIR))\n\nbroken = SURROGATE_PAIR[::-1]\nprint(\"按码元反转后的码点:\", [hex(ord(c)) for c in broken])\ntry:\n    broken.encode(\"utf-8\")\nexcept UnicodeEncodeError as e:\n    print(\"[FAIL] encode -> %s: %s\" % (type(e).__name__, e.reason))\n\nNFC = \"\\u00e9\"          # e-acute，一个码点\nNFD = \"e\\u0301\"         # 同样的字：e 后面跟一个组合重音符\nprint(\"e-acute: NFC %d 码点 / NFD %d 码点，相等=%s\" % (len(NFC), len(NFD), NFC == NFD))\nprint(\"NFD 直接反转的码点:\", [hex(ord(c)) for c in NFD[::-1]],\n      \"首字符是组合符:\", unicodedata.combining(NFD[::-1][0]) > 0)\n\n\ndef split_clusters(s):\n    groups = []\n    for ch in s:\n        if unicodedata.combining(ch) and groups:\n            groups[-1] += ch\n        else:\n            groups.append(ch)\n    return groups\n\n\ndef rev_graphemes(s):\n    return \"\".join(reversed(split_clusters(s)))\n\n\nword = \"e\\u0301a\\u0300o\\u0302u\"      # e-acute, a-grave, o-circumflex, u\nprint(\"样本: 码点 %d，字素簇 %d\" % (len(word), len(split_clusters(word))))\nprint(\"直接反转:\", word[::-1].encode(\"unicode_escape\").decode())\nprint(\"按簇反转:\", rev_graphemes(word).encode(\"unicode_escape\").decode())\n\nassert rev_graphemes(word) != word[::-1]\nassert split_clusters(rev_graphemes(word)) == list(reversed(split_clusters(word)))\nassert rev_graphemes(NFD) == NFD\nassert len(SMILE) == 1 and len(SURROGATE_PAIR) == 2\n",
+      "codeLang": "python",
+      "tips": [
+        "字符级反转的正确单位是字素簇：基字符加上其后所有 `unicodedata.combining(ch) > 0` 的字符算一个整体。",
+        "`len()` 只能当码点计数用；要报「字数」得先 normalize 再按簇数，本节样本 7 个码点只对应 4 个字。",
+        "遇到 emoji 或带重音的外语文本，先 `[hex(ord(c)) for c in s]` 把码点摊开看，0xD800-0xDFFF 段一眼可见。"
+      ],
+      "pitfalls": [
+        "在 JS/Java 里按 UTF-16 码元反转：表情被拆成两个孤立代理，编码时直接报 `surrogates not allowed`，日志里变成一串问号。",
+        "把 NFC 与 NFD 当成同一个串做去重或缓存 key：实测 1 个码点对 2 个码点，`==` 为 False，缓存命中率凭空减半。",
+        "只用 ASCII 输入自测：`abc` 到 `cba` 永远对，问题只在多码点字符上才现形。"
+      ]
+    }
+  ]
+}

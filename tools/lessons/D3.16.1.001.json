@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.16.1.001",
+  "sections": [
+    {
+      "title": "def 是语句而不是表达式：它在哪一层就被谁执行",
+      "body": "`def` 属于**语句**，不是表达式，不能出现在需要值的位置。实跑 `exec(\"f = def(): pass\")` 得到 `SyntaxError: invalid syntax | line 1 offset 5`——解析器在等号右边第 5 个字符就卡住，那里需要表达式，`def` 给不出来。\n\n后果比语法细节重要：**语句在模块执行时被执行**，`def` 一执行，函数对象当场建好、名字当场绑定，函数体一行都不跑。放模块顶层还是函数体内，差别只是执行时机。\n\nlambda 是它的表达式版：`sorted(words, key=lambda s: len(s))` 能把函数值直接当实参传出去。代价写在 `__name__` 上——实测 `g.__name__` 是 `'<lambda>'`，`def` 建出来的则是源码里的名字。回溯、日志、`functools.wraps` 都读它，所以除「一行写完、只用一次」外，`def` 是唯一能留下身份的选择。",
+      "code": "import sys\n\nprint(\"Python\", sys.version.split()[0])\n\n# def 是语句：不能出现在表达式位置\ntry:\n    exec(\"f = def(): pass\")\nexcept SyntaxError as e:\n    print(\"f = def(): pass -> SyntaxError:\", e.msg, \"| line\", e.lineno, \"offset\", e.offset)\n\n# 同一件事用 lambda 就合法：lambda 是表达式，值可以直接传出去\nwords = [\"bb\", \"a\", \"ccc\", \"dd\"]\nprint(\"sorted(key=lambda s: len(s)) ->\", sorted(words, key=lambda s: len(s)))\ng = lambda x: x + 1\nprint(\"g(41) =\", g(41), \"| g.__name__ =\", repr(g.__name__))\n",
+      "codeLang": "python",
+      "tips": [
+        "判断该用 `def` 还是 `lambda`，先问「这个值需要名字吗」：需要名字、需要出现在回溯里，就用 `def`。",
+        "`def` 执行完函数对象就已存在，函数体要等调用；把「定义」和「第一次执行」当成同一件事是很多误解的源头。",
+        "`def` 可以带语句块（docstring、注释、多条语句），lambda 的体内只能放一个表达式。"
+      ],
+      "pitfalls": [
+        "写 `f = def(): ...` 想给匿名函数起名：实测在第 5 个字符抛 `SyntaxError: invalid syntax`，`def` 不能出现在表达式位置。",
+        "用 `lambda` 写复杂逻辑再赋给变量：`__name__` 变成 `'<lambda>'`，线上回溯里全是 `<lambda>`，定位不到是哪一个。",
+        "以为模块顶层的 `def` 会在导入时「运行函数」：导入只建对象，函数体的第一次执行发生在第一次调用。"
+      ]
+    },
+    {
+      "title": "def 这一行会当场做四件事，漏算一件就会写出共享状态",
+      "body": "执行到 `def` 这一行时，Python 按固定次序做四件事，每步都有可观测后果：\n\n1. **算默认值**：`def f(a, b=expr)` 的 `expr` 此刻求值一次，存进 `f.__defaults__`。\n2. **建 code 对象**：函数体编译成字节码，参数计数记在里面。\n3. **建函数对象**：打包 code、`__globals__`、默认值、注解。\n4. **绑定名字**，同时**应用装饰器**。\n\n第 4 步最反直觉：实测 `@tag` 在 `def hello` 执行完就打印了 `装饰器在 def 执行时就被调用, 收到 hello`，函数体要等下一行调用才跑。「装饰器是运行期行为」只对一半——它在**定义期**就跑了。\n\n第 1 步是可变默认值的全部原因：`def collect(x, acc=[])` 的 `[]` 只创建一次，实测三次调用前后 `id(collect.__defaults__[0])` 始终是 `2092714694848`，`__defaults__` 从 `([1, 2],)` 长到 `[1, 2, 3]`。默认值属于函数对象而非某次调用；要每次新建只能写 `acc=None`。",
+      "code": "def tag(fn):\n    print(\"装饰器在 def 执行时就被调用, 收到\", fn.__name__)\n    return fn\n\n@tag\ndef hello():\n    print(\"hello 的函数体在调用时才跑\")\n\nprint(\"到这里 hello 已定义, 但函数体一次都没跑\")\nhello()\n\ndef collect(x, acc=[]):\n    acc.append(x)\n    return acc\n\nprint(\"默认值对象 id =\", id(collect.__defaults__[0]))\ncollect(1)\ncollect(2)\nprint(\"两次调用后 __defaults__ =\", collect.__defaults__)\nprint(\"再次调用返回 =\", collect(3), \" 同一个列表, id =\", id(collect.__defaults__[0]))\n",
+      "codeLang": "python",
+      "tips": [
+        "默认值在 `def` 执行时求值一次，存在 `__defaults__` 里；用 `id()` 看它跨调用不变，就能确认共享。",
+        "装饰器在定义期执行，所以「导入模块」也可能触发副作用（注册、打日志、发请求）。",
+        "可变默认值一律写 `None` 哨兵；不可变默认值（数字、字符串、元组）可以放心写。"
+      ],
+      "pitfalls": [
+        "写 `def collect(x, acc=[])` 收集结果：实测第二次调用返回 `[1, 2]`，上一次的数据被带进了这一次。",
+        "以为 `@decorator` 只在第一次调用时生效：它在 `def` 那一行就执行了，模块导入即触发。",
+        "在默认值里写 `time.time()` 想要「调用时刻」：拿到的是定义时刻，两者可能差几分钟到几天。"
+      ]
+    },
+    {
+      "title": "三个近邻各自的代价：lambda、async def、只赋值不定义",
+      "body": "**lambda**：体内只能是表达式。实测 `lambda x: x = 1` 报 `SyntaxError: cannot assign to lambda`——赋值是语句，放不进去；要在体内写 `if`、循环或多条语句只能用 `def`。\n\n**async def**：调用不执行函数体，返回 `coroutine`。实测 `fetch()` 返回类型是 `coroutine`，丢掉不 await 时 `catch_warnings` 记到 **1** 条 `RuntimeWarning`；加 `asyncio.run` 后才拿到 `数据`。它把「调用」与「执行」又拆开一层。\n\n**只赋值不定义**：`alias = real` 只是给同一对象再绑个名字，实测 `alias is real` 为 `True`，`alias.__name__` 仍是 `real`。而 `functools.partial(real, 1)` 不是函数，实测 `hasattr(p, '__name__')` 为 `False`，访问 `p.__name__` 抛 `AttributeError: 'functools.partial' object has no attribute '__name__'`。",
+      "code": "import asyncio, warnings, functools\n\n# 近邻 1: lambda -- 体内只能是表达式\ntry:\n    exec(\"h = lambda x: x = 1\")\nexcept SyntaxError as e:\n    print(\"lambda 里赋值 -> SyntaxError:\", e.msg)\n\n# 近邻 2: async def -- 调用返回协程, 不 await 就不执行\nasync def fetch():\n    return \"数据\"\n\nwith warnings.catch_warnings(record=True) as ws:\n    warnings.simplefilter(\"always\")\n    c = fetch()\n    print(\"async def 调用返回:\", type(c).__name__, \"| __name__ =\", fetch.__name__)\n    del c\n    print(\"未 await 的警告条数 =\", len(ws), \"|\", ws[0].category.__name__ if ws else \"-\")\n\nprint(\"asyncio.run 之后才拿到:\", asyncio.run(fetch()))\n\n# 近邻 3: 赋值已有函数 vs def 新定义\ndef real(a, b):\n    return a + b\n\nalias = real\nprint(\"alias is real ->\", alias is real, \"| alias.__name__ =\", alias.__name__)\n\np = functools.partial(real, 1)\nprint(\"partial 有 __name__ 属性:\", hasattr(p, \"__name__\"))\ntry:\n    p.__name__\nexcept AttributeError as e:\n    print(\"partial.__name__ -> AttributeError:\", e)\n",
+      "codeLang": "python",
+      "tips": [
+        "lambda 只能装表达式；一旦需要赋值或语句块，就是 `def` 的场合。",
+        "`async def` 的函数调用只是造协程，`await` 或 `asyncio.run` 才执行；不 await 会收到 RuntimeWarning。",
+        "`partial` 不是函数对象，没有 `__name__`；需要身份就套一层 `def` 或 `functools.wraps`。"
+      ],
+      "pitfalls": [
+        "用 `lambda` 写带赋值的回调：实测直接 `SyntaxError: cannot assign to lambda`，得改成 `def`。",
+        "调了 `async def` 却忘了 await：函数体一次都没跑，日志里只有一条 RuntimeWarning，业务静默失败。",
+        "给 `partial` 对象设置 `__name__` 后当成函数用：属性可以硬塞，但 `inspect.signature`、装饰器链路仍按函数协议处理，行为不一致。"
+      ]
+    },
+    {
+      "title": "签名在 def 那一行就固定了：四个属性各自记着什么",
+      "body": "`def` 那一行把签名固化进四个地方，之后想改只能重建函数对象：\n\n- `__defaults__`：位置参数的默认值。实测 `area(w, h=2, *rest, unit=\"cm\", **kw)` 得 `(2,)`。\n- `__kwdefaults__`：仅关键字参数的默认值，实测 `{'unit': 'cm'}`。**两者分开存**，最易记错。\n- `__code__.co_argcount`：位置参数个数，实测 **2**；仅关键字参数记在 `co_kwonlyargcount`，实测 **1**；`*rest`、`**kw` 不占计数。\n- `__annotations__`：只收注解，实测 `{'return': <class 'str'>}`——`w`、`h` 没写注解所以不在里面，注解也不被自动检查。\n\n两个名字属性分工不同：`area.__name__` 与 `__qualname__` 都是 `area`，但嵌套函数实测 `__qualname__` 是 `outer.<locals>.inner`。回溯与 `repr` 用 `__qualname__`，靠 `__name__` 判断「属于谁」在闭包里会失灵。",
+      "code": "def area(w, h=2, *rest, unit=\"cm\", **kw) -> str:\n    \"矩形面积\"\n    return \"%d%s\" % (w * h, unit)\n\nprint(\"__name__      =\", area.__name__)\nprint(\"__qualname__  =\", area.__qualname__)\nprint(\"__doc__       =\", area.__doc__)\nprint(\"co_argcount   =\", area.__code__.co_argcount)\nprint(\"co_kwonlyargcount =\", area.__code__.co_kwonlyargcount)\nprint(\"__defaults__  =\", area.__defaults__)\nprint(\"__kwdefaults__=\", area.__kwdefaults__)\nprint(\"__annotations__ =\", area.__annotations__)\nprint(\"area(3) =\", area(3), \"| area(3, unit='m') =\", area(3, unit=\"m\"))\n\ndef outer():\n    def inner():\n        pass\n    return inner\n\nprint(\"嵌套函数 __qualname__ =\", outer().__qualname__)\n",
+      "codeLang": "python",
+      "tips": [
+        "位置参数默认值看 `__defaults__`，仅关键字默认值看 `__kwdefaults__`，两者不合并。",
+        "数参数个数用 `co_argcount`（位置）+ `co_kwonlyargcount`（仅关键字），`*args`/`**kwargs` 不计入。",
+        "回溯里显示的是 `__qualname__`，闭包里的函数会带 `outer.<locals>.` 前缀。"
+      ],
+      "pitfalls": [
+        "以为 `__defaults__` 里也有 `unit='cm'`：实测它只装 `(2,)`，仅关键字默认值在 `__kwdefaults__`。",
+        "用 `__name__` 区分同名嵌套函数：两个模块里的 `inner` 短名一模一样，`__qualname__` 才带得出外层。",
+        "以为写了 `-> str` 就会校验返回值：注解只是字典里的一条记录，实测 `area` 返回字符串也不会被拦，类型检查靠外部工具。"
+      ]
+    },
+    {
+      "title": "真机故障：大小写、缺冒号、缩进与版本，四种报错长得不一样",
+      "body": "四种写法错误喂给 `compile`，本机 Python **3.12.10** 报错原文各不相同：\n\n- `'Def f(): pass'` -> `SyntaxError: invalid syntax | line 1 offset 5`。大小写敏感，`Def` 不是关键字。\n- `'def f()\\n    pass'` -> `SyntaxError: expected ':' | line 1 offset 8`。缺冒号。\n- `'def 1f(): pass'` -> `SyntaxError: invalid decimal literal | line 1 offset 5`。标识符不能以数字开头。\n- `'def f():\\npass'` -> `SyntaxError: expected an indented block after function definition on line 1`。函数体没缩进。\n\n版本差异：PEP 695 的 `def first[T](xs: list[T]) -> T:` 在本机 3.12.10 上编译通过、返回 `7`，**3.11 及更早**则直接报 `SyntaxError: invalid syntax`。",
+      "code": "import sys\nprint(\"Python\", sys.version.split()[0])\n\nfor src in [\"Def f(): pass\", \"def f()\\n    pass\", \"def 1f(): pass\", \"def f():\\npass\"]:\n    try:\n        compile(src, \"<t>\", \"exec\")\n        print(repr(src), \"-> 编译通过\")\n    except SyntaxError as e:\n        print(repr(src), \"-> SyntaxError:\", e.msg, \"| line\", e.lineno, \"offset\", e.offset)\n\ndef bad(a, b=[]):\n    b.append(a)\n    return b\n\nprint(\"第一次 bad(1) =\", bad(1))\nprint(\"第二次 bad(2) =\", bad(2), \"  <- 默认值只在 def 时求值一次\")\n\n# 3.12 起支持 PEP 695 泛型函数语法\nsrc = \"def first[T](xs: list[T]) -> T:\\n    return xs[0]\\n\"\ntry:\n    ns = {}\n    exec(src, ns)\n    print(\"def first[T](...) 在本机返回:\", ns[\"first\"]([7, 8]))\nexcept SyntaxError as e:\n    print(\"def first[T](...) -> SyntaxError:\", e.msg)\nprint(\"3.11 及更早版本对该语法报 SyntaxError: invalid syntax\")\n",
+      "codeLang": "python",
+      "tips": [
+        "报错位置（line/offset）比报错文案可靠：缺冒号实测指向 `offset 8`，正好在 `)` 之后。",
+        "`Def`、`DEF` 都不是关键字，Python 大小写敏感，这类错误的表现是 `invalid syntax` 而不是「未定义」。",
+        "PEP 695 的 `def f[T](...)` 要 3.12+；跨版本发布前先用目标版本编译一遍。"
+      ],
+      "pitfalls": [
+        "把 `def f():` 后面的函数体顶格写：实测报 `expected an indented block`，且错误行号是第 2 行，容易去改第 1 行。",
+        "用大写 `Def` 起手：解析器只给 `invalid syntax`，不会提示「你是不是想写 def」。",
+        "在 3.11 环境里用 `def f[T]()` 语法：不是运行期警告，是导入即 SyntaxError，整个模块都加载不了。"
+      ]
+    }
+  ]
+}

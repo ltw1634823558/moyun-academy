@@ -1,0 +1,101 @@
+{
+  "kp_id": "D3.4.11.001",
+  "sections": [
+    {
+      "title": "取模分片：12 台加到 13 台，实测搬走 92.4% 的键",
+      "body": "分片的第一行代码通常是 `shard = hash(user_id) % N`。问题不在哈希，在 `N`：12 改成 13，归属就从「除 12 的余数」变成「除 13 的余数」，两个余数对绝大多数键都不同。20000 个键实跑，18482 个换了机器（92.4%），与 `1 - 1/13 = 92.3%` 吻合。扩一台机器搬走九成数据，而每个键都是一次「源库删、目标库插、路由表改」的跨库写。\n\n范围分片换了个形状：扩容时**重新均分成 13 段**，实跑 10001 个键换归属（50.0%），因为每段边界都动了；**只把一段一分为二**（第 6 段后半段交给新机器）只搬 833 个（4.17%），代价是段大小从此不均，热段还得继续切。\n\n所以分片键和扩容策略必须一起定：`% N` 只在 N 永不变化时安全；要扩又不想搬全量，就从一开始按范围切、只切不重排，或者改用与 N 无关的一致性哈希（下一节）。",
+      "code": "import hashlib\n\nN = 20000\nkeys = [\"user:%d\" % i for i in range(N)]\n\ndef h(s):\n    return int(hashlib.md5(s.encode()).hexdigest(), 16)\n\n# 取模分片：12 台 -> 13 台，键的归属由 hash % N 决定\nbefore = [h(k) % 12 for k in keys]\nafter = [h(k) % 13 for k in keys]\nmoved = sum(1 for a, b in zip(before, after) if a != b)\nprint(\"[mod] 12 -> 13 moved %d/%d = %.1f%%\" % (moved, N, 100.0 * moved / N))\nprint(\"[mod] formula 1 - 1/13 = %.1f%%\" % (100.0 * (1 - 1 / 13.0)))\n\n# 范围分片（按序号切段）两种扩法\nW = N / 12.0\ndef re_slice(i, n):\n    return min(int(i // (N / float(n))), n - 1)\nrs = sum(1 for i in range(N) if re_slice(i, 12) != re_slice(i, 13))\nprint(\"[range-reslice] moved %d = %.1f%%\" % (rs, 100.0 * rs / N))\n\ndef split_one(i):\n    lo = 5 * W\n    if lo <= i < lo + W / 2:\n        return 5\n    if lo + W / 2 <= i < lo + W:\n        return 12\n    return int(i // W)\nsp = sum(1 for i in range(N) if int(i // W) != split_one(i))\nprint(\"[range-split-one] moved %d = %.2f%%\" % (sp, 100.0 * sp / N))",
+      "codeLang": "python",
+      "tips": [
+        "分片键选高基数、写入后不再改的列（user_id、order_id）；改一次键值就是跨库搬一行。",
+        "能预分片就别取模：一开始切 1024 个逻辑片再映射物理机，扩容变成搬整片，不用重算每个键。",
+        "加机器前先算 `1 - 1/(N+1)`：12 台扩到 13 台是 92.3%，这个数字就是你要搬的行数比例。"
+      ],
+      "pitfalls": [
+        "把扩容当纯运维动作：加完一台机器 92.4% 的键换了归属，缓存全部失效、回源打满，比不加还慢。",
+        "一开始按 16 台规划却只买了 4 台：取模的 N 只能是 16，剩下 12 台的容量提前锁死。",
+        "范围分片按「每段行数相等」切，但写只落在最新一段：一台机器扛全部写入，等于没分片。"
+      ]
+    },
+    {
+      "title": "一致性哈希：加一个节点只动相邻弧，虚拟节点把负载差压到 1.19 倍",
+      "body": "一致性哈希把节点也哈希到同一个 0 ~ 2^128 的环上，键归属「顺时针第一个节点」；新增节点只从前一个节点手里截走一段弧，搬迁量只与那段弧的长度有关。\n\n实测 20000 个键、12 台、每台 1 个环点：新增一台只搬 5238 个（26.19%），不是理论上的 7.7%，因为一个节点的弧可以很长，新环点正好落进大弧里；负载也极不均，最忙 7099 个键、最闲 61 个，差 **116.38 倍**。\n\n每台放到 160 个虚拟节点后，同一个实验变成：搬迁 1455 个（7.28%，接近 `1/13 = 7.7%`），负载 1778 / 1498 = **1.19 倍**。虚拟节点没改算法，它让每台机器在环上占 160 小段，把「一段可能很大」拆成「160 段各自独立」，均衡交给大数定律。\n\n代价是元数据：12 × 160 = 1920 个环点，每个客户端都要持有路由表并感知增删；环点变了键就换机器，旧环会把写打到错库。",
+      "code": "import bisect\nimport collections\nimport hashlib\n\nN = 20000\nkeys = [\"user:%d\" % i for i in range(N)]\n\ndef h(s):\n    return int(hashlib.md5(s.encode()).hexdigest(), 16)\n\ndef ring_of(nodes, vnodes):\n    return sorted((h(\"%s#%d\" % (n, v)), n) for n in nodes for v in range(vnodes))\n\ndef owners(ring, ks):\n    pts = [p for p, _ in ring]\n    return [ring[bisect.bisect_left(pts, h(k)) % len(ring)][1] for k in ks]\n\nnodes12 = [\"db%d\" % i for i in range(12)]\nnodes13 = nodes12 + [\"db12\"]\n\nfor vn in (1, 10, 40, 160):\n    o12 = owners(ring_of(nodes12, vn), keys)\n    o13 = owners(ring_of(nodes13, vn), keys)\n    mv = sum(1 for a, b in zip(o12, o13) if a != b)\n    c = collections.Counter(o12)\n    lo, hi = min(c.values()), max(c.values())\n    print(\"[ring vnodes=%3d] moved %5d = %5.2f%%  load max/min = %d/%d = %.2f\"\n          % (vn, mv, 100.0 * mv / N, hi, lo, hi / lo))",
+      "codeLang": "python",
+      "tips": [
+        "虚拟节点起手就给足：实跑 1 -> 116 倍、10 -> 2.19 倍、40 -> 1.87 倍、160 -> 1.19 倍，前 10 个最值钱。",
+        "搬迁量的上限是 `1/(N+1)`：12 扩 13 时 7.28% 与 7.7% 同量级，规划带宽按这个数算，别按弧长赌。",
+        "环点用 \"节点名#序号\" 生成，序号必须唯一且不重复（db1#0 与 db1#00 会哈希到同一点），否则实际点数少于预期。"
+      ],
+      "pitfalls": [
+        "只放 1 个环点就上线：实跑负载差 116 倍，监控上是「一台 100% CPU、其余空闲」，热键还全压在一台上。",
+        "以为一致性哈希能省掉迁移：它把全量重映射变成本地迁移，但热用户、大 key 仍要单独拆，环不解决热点。",
+        "客户端缓存路由表且不设过期：节点扩容后旧客户端把 7% 的写打到已下线的机器，表现为零星写失败。"
+      ]
+    },
+    {
+      "title": "分片之后的 NULL：count(*)、<> 与 NOT IN 给出三个不同答案",
+      "body": "分片后每台机器各算各的，NULL 的坑集中爆发。6 行订单实跑：`count(*)` = 6、`count(user_id)` = 4，差的 2 行分片键为 NULL，不属于任何一片；报表拿 `count(*)` 当用户数，虚增 50%。\n\n`WHERE user_id <> 1` 实跑 3 行而不是 5 行：`<>` 只放行 TRUE，NULL 行得到 unknown，被静默丢掉；补上 `OR user_id IS NULL` 才是 5 行。`= NULL` 与 `IS NULL` 更直接：0 行对 2 行。\n\n`NOT IN (子查询)` 的行数取决于子查询里有没有 NULL：子查询回一行 NULL 时实跑 0 行；加上 `user_id IS NOT NULL` 让子查询变空集，实跑 6 行。0 与 6 差的是「子查询恰好命中 NULL」，测试库干净时看不到。\n\n跨片聚合同理：某片整组金额为 NULL 时 `sum()` 回 NULL、`total()` 回 0.0，直接相加会把整条求和拖成 NULL；`GROUP BY` 里 NULL 自成一组（实跑 2 行、sum 50）。",
+      "code": "-- sqlite3 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, amount INTEGER);\nINSERT INTO orders (id, user_id, amount) VALUES\n  (1, 1, 100), (2, 2, NULL), (3, 3, 0), (4, NULL, 50), (5, 2, 200), (6, NULL, NULL);\n\n-- 1) count(*) 数行，count(列) 跳过 NULL：6 / 4 / 4\nSELECT count(*), count(user_id), count(amount) FROM orders;\n-- 实跑：6|4|4\n\n-- 2) 分片路由函数吃到 NULL 还是 NULL：这一行落不进任何分片\nSELECT id, user_id, user_id % 4 AS shard FROM orders;\n-- 实跑：id=4 与 id=6 的 shard 为空\n\n-- 3) <> 只放行 TRUE，NULL 行得到 unknown，被静默丢掉\nSELECT count(*) FROM orders WHERE user_id <> 1;\n-- 实跑：3（6 行里 2 行 user_id 为 NULL）\nSELECT count(*) FROM orders WHERE user_id <> 1 OR user_id IS NULL;\n-- 实跑：5\n\n-- 4) = NULL 与 IS NULL 是两个不同的问题\nSELECT count(*) FROM orders WHERE user_id = NULL;\n-- 实跑：0\nSELECT count(*) FROM orders WHERE user_id IS NULL;\n-- 实跑：2\n\n-- 5) 子查询里有没有 NULL，决定 NOT IN 是 0 行还是 6 行\nSELECT count(*) FROM orders WHERE user_id NOT IN (SELECT user_id FROM orders WHERE id = 4);\n-- 实跑：0（子查询回一行 NULL，x NOT IN (NULL) 恒为 unknown）\nSELECT count(*) FROM orders WHERE user_id NOT IN\n  (SELECT user_id FROM orders WHERE id = 4 AND user_id IS NOT NULL);\n-- 实跑：6（子查询变成空集，NOT IN (空集) 恒真）\n\n-- 6) 整组金额全为 NULL 时 sum 返回 NULL，只有 total() 给 0\nSELECT sum(amount), avg(amount), total(amount) FROM orders WHERE id = 6;\n-- 实跑：空|空|0.0\n\n-- 7) GROUP BY 把 NULL 聚成一组：该组 2 行里 1 行金额为 NULL，sum 只加另一行\nSELECT user_id, count(*), sum(amount) FROM orders GROUP BY user_id ORDER BY user_id;\n-- 实跑：空|2|50, 1|1|100, 2|2|200, 3|1|0",
+      "codeLang": "sql",
+      "tips": [
+        "分片键列设 NOT NULL 并给兜底值，或单列一个 not_sharded 分片，让「无归属」在写入时就暴露。",
+        "跨片求和先在各片算 coalesce(sum(x), 0) 再相加，否则一片整列 NULL 就把总数变 NULL。",
+        "「排除某集合」用 NOT EXISTS 或显式 OR col IS NULL，不要用 NOT IN (子查询)。"
+      ],
+      "pitfalls": [
+        "报表用 count(*) 当用户数：6 行里 2 行分片键为 NULL，每台机器都多算，汇总虚增 50%。",
+        "用 `<>` 排除测试号：2 行 NULL 键订单从所有导出里消失，对账时才发现差 2 行，源头无从查起。",
+        "分片键列可空且没兜底：这些行写入不报错、也进不了任何分片，只在跨片全量查询里看得见、查不着。"
+      ]
+    },
+    {
+      "title": "执行计划：SEARCH 与 SCAN 的分界，在「列有没有被包起来」",
+      "body": "2000 行 orders、created 与 phone 各建索引，EXPLAIN QUERY PLAN 实跑：等值与范围条件是 SEARCH；`date(created) = 值`、`CAST(phone AS INTEGER)` 一包上函数就变 SCAN；没建索引的 status + amount 直接 SCAN orders。分界不在「有没有索引」，而在「列有没有被包起来」：索引还在（COVERING INDEX 只扫索引不读表）也只能从头扫到尾，2000 行里命中几十行也读满 2000 行。\n\n隐式转换更隐蔽：phone 是 TEXT 列，`phone = 1234` 实跑只中 1 行（'1234'），'0001234' 被亲和性判成不等；改成 `CAST(phone AS INTEGER) = 1234` 得 3 行，计划却是 SCAN。选对答案就得放弃索引。MySQL 反向：`phone = 1234` 把列转 double，3 行都对但索引失效（未实跑）。\n\nDDL 漏写类型同样咬人：`CREATE TABLE loose (k)` 没有亲和性，`k = 5` 中 integer 那行、`k = '5'` 中 text 那行，`k > 0` 却中 2 行（text 在类型序里大于所有数字）。",
+      "code": "-- sqlite3 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders (id INTEGER PRIMARY KEY, created TEXT, phone TEXT, amount INTEGER, status TEXT);\nINSERT INTO orders (created, phone, amount, status)\n  WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 2000)\n  SELECT '2026-01-' || substr('0' || ((i % 28) + 1), -2),\n         '138' || substr('00000000' || i, -8), i * 10,\n         CASE WHEN i % 3 = 0 THEN 'paid' ELSE 'new' END\n  FROM seq;\nCREATE INDEX idx_created ON orders(created);\nCREATE INDEX idx_phone ON orders(phone);\n\n-- 1) 等值 / 范围：SEARCH 直接定位到区间\nEXPLAIN QUERY PLAN SELECT count(*) FROM orders WHERE created = '2026-01-05';\n-- 实跑：SEARCH orders USING COVERING INDEX idx_created (created=?)\nEXPLAIN QUERY PLAN SELECT count(*) FROM orders\n  WHERE created >= '2026-01-05' AND created < '2026-01-06';\n-- 实跑：SEARCH orders USING COVERING INDEX idx_created (created>? AND created<?)\n\n-- 2) 列被函数包起来：索引还在，但只能从头扫到尾\nEXPLAIN QUERY PLAN SELECT count(*) FROM orders WHERE date(created) = '2026-01-05';\n-- 实跑：SCAN orders USING COVERING INDEX idx_created\n\n-- 3) 没建索引的列：连索引都没有，只能读表\nEXPLAIN QUERY PLAN SELECT count(*) FROM orders\n  WHERE status = 'paid' AND amount > 10000;\n-- 实跑：SCAN orders\n\n-- 4) 隐式转换：SEARCH 但答案不对，CAST 答案对了却退化成 SCAN\nCREATE TABLE phonebook (phone TEXT);\nINSERT INTO phonebook (phone) VALUES ('0001234'), ('1234'), ('0001234x');\nCREATE INDEX idx_pb ON phonebook(phone);\nSELECT count(*) FROM phonebook WHERE phone = 1234;\n-- 实跑：1（TEXT 亲和性把 1234 变成 '1234'，'0001234' 判成不等）\nSELECT count(*) FROM phonebook WHERE CAST(phone AS INTEGER) = 1234;\n-- 实跑：3\nEXPLAIN QUERY PLAN SELECT count(*) FROM phonebook WHERE phone = 1234;\n-- 实跑：SEARCH phonebook USING COVERING INDEX idx_pb (phone=?)\nEXPLAIN QUERY PLAN SELECT count(*) FROM phonebook WHERE CAST(phone AS INTEGER) = 1234;\n-- 实跑：SCAN phonebook\nEXPLAIN QUERY PLAN SELECT count(*) FROM phonebook WHERE phone LIKE '000%';\n-- 实跑：SCAN phonebook（sqlite 默认 LIKE 不走索引）\n\n-- 5) DDL 漏写类型：同一列上 = 与 > 的口径自相矛盾\nCREATE TABLE loose (k);\nINSERT INTO loose (k) VALUES (5), ('5');\nSELECT typeof(k), count(*) FROM loose WHERE k = 5;\n-- 实跑：integer|1\nSELECT typeof(k), count(*) FROM loose WHERE k = '5';\n-- 实跑：text|1\nSELECT count(*) FROM loose WHERE k > 0;\n-- 实跑：2（text 在类型序里大于所有数字，所以两行都算 > 0）",
+      "codeLang": "sql",
+      "tips": [
+        "别在索引列上套函数：`date(created) = ?` 改写成 `created >= ? AND created < ?`，计划从 SCAN 回到 SEARCH。",
+        "慢查询先看 EXPLAIN QUERY PLAN 的第一个词：SEARCH 是按值定位，SCAN 是扫全表或全索引。",
+        "分片键跨库传输时按原类型带回：TEXT 列用数字查，实跑要么漏行要么退化，两种都难查。"
+      ],
+      "pitfalls": [
+        "给日期列写 `where date(created) = ?`：索引建了也白搭，实跑 SCAN，数据量涨十倍才被发现。",
+        "手机号存 TEXT 却用数字查：`0001234` 被漏掉（实跑 1 行而不是 3 行），补数据时又把 `0001234x` 当合法号。",
+        "建表漏写类型（`phone` 不写 TEXT）：`=` 只中一半行、`>` 又全中，两套口径同时存在于线上。"
+      ]
+    },
+    {
+      "title": "并发异常：两步序列里每一步到底看到了什么",
+      "body": "两个连接对同一个库跑七步（WAL 模式）。A：autocommit 下第一次 `count(*)` 读到 3，另一连接提交后第二次读到 4——同一段业务代码的两次读落在两个事务里，各拿一个快照，这就是不可重复读；按范围查再读，多出来的行就是幻读。\n\nB：用 `BEGIN` 显式包住，读到 4，别人提交后再读仍是 4，自己 `COMMIT` 后才变 5——快照挡住异常，代价是可能读到旧版本。C：脏读复现不了，写者 `BEGIN IMMEDIATE` 把 v 改成 999 未提交，读者仍读到 10；sqlite 只有快照隔离，没有 READ UNCOMMITTED。\n\nD：写写互斥，第二个写者 `busy_timeout=200` 实测约 300 ms 后抛 database is locked（两次运行 292 / 297 ms）；E：第一个提交后 1 ms 内重试成功。分片后这条最要命——跨片事务的锁持有时间是各片等待之和，一个慢片把其他片的写者全拖成超时。",
+      "code": "import os\nimport shutil\nimport sqlite3\nimport tempfile\nimport time\n\ntmp = tempfile.mkdtemp(prefix=\"d3411c_\")\npath = os.path.join(tmp, \"shop.db\")\ntry:\n    c1 = sqlite3.connect(path, isolation_level=None, timeout=5)\n    c1.execute(\"PRAGMA journal_mode=WAL\")\n    c1.executescript(\"\"\"\n        CREATE TABLE stock (id INTEGER PRIMARY KEY, v INTEGER);\n        INSERT INTO stock (id, v) VALUES (1,10),(2,20),(3,30);\n    \"\"\")\n    c2 = sqlite3.connect(path, isolation_level=None, timeout=5)\n\n    # A) autocommit：两条语句各是一个事务，两次读到不同结果\n    a = c1.execute(\"SELECT count(*) FROM stock\").fetchone()[0]\n    c2.execute(\"INSERT INTO stock (id, v) VALUES (4, 40)\")\n    b = c1.execute(\"SELECT count(*) FROM stock\").fetchone()[0]\n    print(\"A autocommit: first read %d, second read %d\" % (a, b))\n\n    # B) 显式事务（WAL 快照）：同一事务内两次读同一个版本\n    c1.execute(\"BEGIN\")\n    x = c1.execute(\"SELECT count(*) FROM stock\").fetchone()[0]\n    c2.execute(\"INSERT INTO stock (id, v) VALUES (5, 50)\")\n    y = c1.execute(\"SELECT count(*) FROM stock\").fetchone()[0]\n    c1.execute(\"COMMIT\")\n    z = c1.execute(\"SELECT count(*) FROM stock\").fetchone()[0]\n    print(\"B txn: before %d, after other commit %d, after own commit %d\" % (x, y, z))\n\n    # C) 脏读：写者未提交，读者看不到未提交值\n    c1.execute(\"BEGIN IMMEDIATE\")\n    c1.execute(\"UPDATE stock SET v = 999 WHERE id = 1\")\n    seen = c2.execute(\"SELECT v FROM stock WHERE id = 1\").fetchone()[0]\n    print(\"C writer holds v=999 uncommitted, reader sees v=%d\" % seen)\n\n    # D) 写写互斥：锁等待到 busy_timeout 就抛错\n    c2.execute(\"PRAGMA busy_timeout=200\")\n    t0 = time.perf_counter()\n    try:\n        c2.execute(\"INSERT INTO stock (id, v) VALUES (6, 60)\")\n        print(\"D second writer: unexpected success\")\n    except sqlite3.OperationalError as e:\n        print(\"D second writer: %s after %.0f ms\" % (e, (time.perf_counter() - t0) * 1000))\n\n    # E) 第一个写者提交后重试\n    c1.execute(\"COMMIT\")\n    t0 = time.perf_counter()\n    c2.execute(\"INSERT INTO stock (id, v) VALUES (6, 60)\")\n    n = c2.execute(\"SELECT count(*) FROM stock\").fetchone()[0]\n    print(\"E retry after commit: %d rows, %.1f ms\" % (n, (time.perf_counter() - t0) * 1000))\n    c1.close()\n    c2.close()\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "一个业务操作要用一个事务包住：「读余额、算、写回」拆成两个事务，中间永远能插进别人的提交。",
+        "分片后不要指望跨片快照：同一笔业务只走一个分片键，跨片读用版本号或补偿校验。",
+        "锁等待时间要显式设（busy_timeout / lock_timeout），不设就是无限等，设太小就是随时抛错。"
+      ],
+      "pitfalls": [
+        "把「两次查询结果不一样」当成数据库 bug：autocommit 下本来就是两个事务、两个快照，实跑 3 和 4。",
+        "以为读了就是最新的：显式事务里别人提交后仍是旧值（实跑 4），据此做库存判断会超卖。",
+        "大事务里做远程调用：锁被占住几百毫秒，下游一抖动，全片写者排队到超时。"
+      ]
+    },
+    {
+      "title": "N+1 与大事务：5001 条语句对 1 条，和 405 ms 的锁等待",
+      "body": "5000 个订单、50 个用户。N+1 写法先查一次订单，再为每一单查用户名：trace 回调数出 5001 条语句，JOIN 只有 1 条，两者结果完全相同（比对 True）；本机两次实跑 24~55 ms 对 3.7~6.0 ms。单机只差几十毫秒，一旦每单要走一次网络（0.5 ms 往返）就是 2.5 秒，分片后还有一部分跨片。\n\n另一头是大事务：5000 行一次提交 5.6~8.9 ms，逐行提交 500 行就要 341~379 ms（外推 5000 行约 3.4~3.8 秒），差几百倍，差别全在每次 commit 的 fsync。但单事务不是白拿：持锁期间另一个写者 `busy_timeout=300` 实测约 405 ms 后抛 database is locked。\n\n两条教训合起来是一条：往返次数压到常量（列表页固定 2 条 SQL），提交次数压到每批一次，每批行数由锁持有时间倒推——500 到 1000 行一块。",
+      "code": "import os\nimport shutil\nimport sqlite3\nimport tempfile\nimport time\n\ntmp = tempfile.mkdtemp(prefix=\"d3411n_\")\npath = os.path.join(tmp, \"app.db\")\ntry:\n    con = sqlite3.connect(path, isolation_level=None, timeout=10)\n    con.execute(\"PRAGMA journal_mode=WAL\")\n    con.executescript(\"\"\"\n        CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);\n        CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, amount INTEGER);\n        CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT);\n    \"\"\")\n    con.executemany(\"INSERT INTO users (id, name) VALUES (?,?)\",\n                    [(i, \"u%d\" % i) for i in range(1, 51)])\n    con.executemany(\"INSERT INTO orders (id, user_id, amount) VALUES (?,?,?)\",\n                    [(i, i % 50 + 1, i * 3) for i in range(1, 5001)])\n\n    cnt = [0]\n    con.set_trace_callback(lambda s: cnt.__setitem__(0, cnt[0] + 1))\n\n    # N+1：一次查订单，再为每一单查一次用户名\n    cnt[0] = 0\n    t0 = time.perf_counter()\n    rows = con.execute(\"SELECT id, user_id, amount FROM orders\").fetchall()\n    names = [con.execute(\"SELECT name FROM users WHERE id = ?\", (r[1],)).fetchone()[0]\n             for r in rows]\n    n1 = (time.perf_counter() - t0) * 1000\n    print(\"N+1: %d orders, %d statements, %.1f ms\" % (len(rows), cnt[0], n1))\n\n    cnt[0] = 0\n    t0 = time.perf_counter()\n    joined = con.execute(\"SELECT o.id, u.name, o.amount FROM orders o \"\n                         \"JOIN users u ON u.id = o.user_id\").fetchall()\n    nj = (time.perf_counter() - t0) * 1000\n    print(\"JOIN: %d rows, %d statements, %.1f ms, same answer: %s\"\n          % (len(joined), cnt[0], nj, [r[1] for r in joined] == names))\n    con.set_trace_callback(None)\n\n    # 大事务：一次提交 vs 逐行提交\n    t0 = time.perf_counter()\n    con.execute(\"BEGIN\")\n    con.executemany(\"INSERT INTO big (id, v) VALUES (?,?)\",\n                    [(i, \"x\" * 20) for i in range(1, 5001)])\n    con.execute(\"COMMIT\")\n    one = (time.perf_counter() - t0) * 1000\n    print(\"big txn: 5000 rows in 1 commit, %.1f ms\" % one)\n\n    t0 = time.perf_counter()\n    for i in range(1, 501):\n        con.execute(\"INSERT INTO big (id, v) VALUES (?,?)\", (10000 + i, \"y\" * 20))\n    per = (time.perf_counter() - t0) * 1000\n    print(\"per-row: 500 rows in 500 commits, %.1f ms -> 5000 rows about %.0f ms\"\n          % (per, per * 10))\n\n    # 大事务持锁：另一个连接等到超时\n    other = sqlite3.connect(path, isolation_level=None, timeout=10)\n    other.execute(\"PRAGMA busy_timeout=300\")\n    con.execute(\"BEGIN IMMEDIATE\")\n    con.executemany(\"INSERT INTO big (id, v) VALUES (?,?)\",\n                    [(20000 + i, \"z\") for i in range(2000)])\n    t0 = time.perf_counter()\n    try:\n        other.execute(\"INSERT INTO big (id, v) VALUES (99999, 'q')\")\n        print(\"lock: unexpected success\")\n    except sqlite3.OperationalError as e:\n        print(\"lock: %s after %.0f ms while 2000 rows uncommitted\"\n              % (e, (time.perf_counter() - t0) * 1000))\n    con.execute(\"COMMIT\")\n    other.execute(\"INSERT INTO big (id, v) VALUES (99999, 'q')\")\n    print(\"lock: writer ok after commit, rows=%d\"\n          % other.execute(\"SELECT count(*) FROM big\").fetchone()[0])\n    other.close()\n    con.close()\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "列表页固定两条 SQL：先查主表拿 id，再 `WHERE id IN (...)` 查从表，语句数不随行数增长。",
+        "批量导入按 500~1000 行一个事务切块，别用一个事务包十万行：持锁时间与 fsync 次数同时受控。",
+        "用 `set_trace_callback` 数语句：N+1 在单机只慢几十毫秒，只有语句计数能在上线前抓到它。"
+      ],
+      "pitfalls": [
+        "「加个缓存就好」掩盖 N+1：缓存一失效语句数仍是 5001 条，先挂的是数据库。",
+        "一个事务导入十万行：期间所有写排队，超时从非核心业务开始报错，排查还以为是网络问题。",
+        "逐行 commit 导数据：5000 行要 3.4 秒，99% 时间在等 fsync，把批任务拖进下一个调度窗口。"
+      ]
+    }
+  ]
+}

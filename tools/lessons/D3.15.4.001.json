@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.15.4.001",
+  "sections": [
+    {
+      "title": "配对的判据：名字住在目录项里，元数据住在 inode 里",
+      "body": "把四个词放到两层结构上就分得开：**inode** 是一个不含名字的元数据块（大小、时间戳、数据块位置），**dentry** 是目录里的一条「名字 → inode 号」记录，**硬链接**是第二条指向同一 inode 的 dentry，**软链接**是一条 dentry 指向一个新 inode，而那个 inode 的内容就是一段路径字符串。判据可以压成两个可观测的问题：这个名字消失时，inode 的引用计数会不会掉到 0？这个对象自己占不占数据块？\n\n拿真实文件走一遍：建 5 字节的 a.txt（nlink=1、size=5），给它添一个名字 b.txt，两个名字的 ino 完全相同、nlink 变 2、size 仍是 5，多花 0 字节；从 b.txt 写入一个 ! 之后，a.txt 读到 hello!、size 变 6；把 a.txt 改名成 c.txt，ino 不变、nlink 仍是 2；删掉 b.txt，nlink 回到 1，内容原样还在。四步里 ino 只在「最后一个名字消失」时才失去引用——这就是文件名不进 inode 的直接证据，也是硬链接与「复制一份」的分界线。",
+      "code": "import os, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"ino_\")\ntry:\n    a = os.path.join(d, \"a.txt\")\n    with open(a, \"w\", encoding=\"utf-8\") as fh:\n        fh.write(\"hello\")                        # 5 个字节\n\n    s = os.stat(a)\n    print(\"1 create   ino=%d nlink=%d size=%d\" % (s.st_ino, s.st_nlink, s.st_size))\n\n    b = os.path.join(d, \"b.txt\")\n    os.link(a, b)                                # 第二个名字，不是第二份数据\n    sa, sb = os.stat(a), os.stat(b)\n    print(\"2 link     ino equal=%s nlink=%d size=%d extra_bytes=%d\"\n          % (sa.st_ino == sb.st_ino, sb.st_nlink, sb.st_size, sb.st_size - sa.st_size))\n\n    with open(b, \"a\", encoding=\"utf-8\") as fh:\n        fh.write(\"!\")                            # 从第二个名字写进去\n    print(\"3 write    via b.txt -> a.txt = %r size=%d\"\n          % (open(a, encoding=\"utf-8\").read(), os.stat(a).st_size))\n\n    c = os.path.join(d, \"c.txt\")\n    os.rename(a, c)                              # 只改目录项里的名字\n    print(\"4 rename   a.txt -> c.txt ino kept=%s nlink=%d\"\n          % (os.stat(c).st_ino == sa.st_ino, os.stat(c).st_nlink))\n\n    os.unlink(b)                                 # 删掉一个名字\n    sc = os.stat(c)\n    print(\"5 unlink   b.txt gone, nlink=%d content=%r\"\n          % (sc.st_nlink, open(c, encoding=\"utf-8\").read()))\n\n    os.unlink(c)                                 # 最后一个名字也没了\n    print(\"6 unlink   last name gone, exists=%s\" % os.path.exists(c))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "先用「谁跟着谁消失」判配对：删名字只动目录项，删到 nlink 归零才动数据块。",
+        "看 ino 而不是看路径：改名、移动、加链接都可能改路径，ino 变不变才是结构层面的证据。",
+        "软链接多一层：它是独立 inode，所以它有自己的 ino、自己的大小（路径长度），删目标它还在，只是解析失败。"
+      ],
+      "pitfalls": [
+        "把「多一个文件名」当成「多一份文件」：实测两个名字共用 5 字节，复制一份要 10 字节。",
+        "以为文件名存在 inode 里：那样同一个 inode 就不可能同时有两个名字，而实测 nlink 可以到 2 甚至更多。",
+        "用路径当文件身份：改名之后路径变了、ino 没变，用路径做键会把同一个文件记成两个。"
+      ]
+    },
+    {
+      "title": "硬链接：第二个名字的成本是 0 字节，共享是双向的",
+      "body": "硬链接的成本可以数出来：给 65536 字节的文件加一个跨目录别名后，两个名字的 size 都是 65536、多花 0 字节，ino 与 st_dev（卷序列号）完全相同，nlink 变成 2。共享是双向的——通过别名写入 4 个字节 MARK，原名开头立刻读出 MARK；反过来写也一样。删掉原名之后，别名仍能完整读出 65536 字节，nlink 掉到 1；删掉最后一个名字，exists 变 False，数据这时才释放。\n\n有一件事硬链接不能做：给目录建。实测 os.link 对目录返回 PermissionError，errno=13、winerror=5。原因不是权限没给够，而是目录硬链接会让文件系统出现环：有了环，父目录指针与「从根开始遍历」都不再唯一，检查修复也无法收敛，所以内核直接拒绝。跨卷同样不行，因为 inode 号只在单个文件系统内唯一。\n\n边界就清楚了：硬链接是「同一 inode 的另一个名字」，它不复制数据、不占额外空间、与原名完全等价，代价是两者绑定在同一个卷、同一个 inode 上，删不干净谁都别想释放数据。",
+      "code": "import os, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"hl_\")\ntry:\n    sub = os.path.join(d, \"sub\")\n    os.mkdir(sub)\n    a = os.path.join(d, \"data.bin\")\n    with open(a, \"wb\") as fh:\n        fh.write(b\"\\0\" * 65536)\n    sa = os.stat(a)\n\n    b = os.path.join(sub, \"alias.bin\")\n    os.link(a, b)\n    sb = os.stat(b)\n    print(\"size a=%d b=%d  extra_bytes=%d\" % (sa.st_size, sb.st_size, sb.st_size - sa.st_size))\n    print(\"ino equal=%s dev equal=%s nlink=%d\" % (sa.st_ino == sb.st_ino, sa.st_dev == sb.st_dev, sb.st_nlink))\n\n    with open(b, \"r+b\") as fh:\n        fh.seek(0)\n        fh.write(b\"MARK\")\n    print(\"write via alias.bin -> data.bin first 4 bytes = %r\" % open(a, \"rb\").read(4))\n\n    os.unlink(a)\n    print(\"unlink data.bin: exists=%s  alias nlink=%d  still readable bytes=%d\"\n          % (os.path.exists(a), os.stat(b).st_nlink, len(open(b, \"rb\").read())))\n\n    try:\n        os.link(d, os.path.join(d, \"dirlink\"))\n        print(\"link on a directory: created\")\n    except OSError as e:\n        print(\"link on a directory: refused %s errno=%s winerror=%s\"\n              % (type(e).__name__, e.errno, getattr(e, \"winerror\", None)))\n\n    os.unlink(b)\n    print(\"last name gone: exists=%s\" % os.path.exists(b))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "硬链接的账要用「多花多少字节」来记：0 字节、0 份新数据，只多一条目录项。",
+        "nlink 是数据存活计数：它不表示「有几个用户」，只表示「还有几条目录项指过来」。",
+        "目录不能建硬链接，跨卷也不能；前者防环，后者因为 inode 号只在卷内唯一。"
+      ],
+      "pitfalls": [
+        "把硬链接当备份：原名和别名是同一份数据，误删、误改都会同时作用到两个名字上。",
+        "用 nlink==1 判断「没有别人在用」：进程打开的文件即使 nlink 归零，数据也要等句柄关闭才释放。",
+        "对目录试 os.link 之后归咎于权限：errno=13 是内核按策略拒绝，加权限也建不出来。"
+      ]
+    },
+    {
+      "title": "dentry：改名只改一条记录，耗时与文件大小无关",
+      "body": "实测（各 3 次取最小）：1、8、64 MiB 的文件，rename 分别是 550.8、768.6、727.8 微秒——大小涨 64 倍，耗时没动；同一批文件的 copy 是 1.9、3.8、20.9 毫秒，涨了 11 倍，64 MiB 时 copy 是 rename 的 29 倍。原因很直接：改名只写一条目录项，把「名字 → inode 号」这条记录换掉，数据块一个都不搬；copy 要把 64 MiB 读出来再写回去。\n\n同一机制解释另外两件事。把文件改名进子目录，ino 前后完全相同；os.replace(y, x) 之后，x 的 ino 变成了 y 的 ino，x 原来那个 inode 不再被任何名字引用，内容是 new-y、nlink=1。所以「移动」在同一卷内是目录项操作，跨卷才退化成拷贝；「覆盖保存」在文件系统层面就是「换一条目录项指向」——这也正是编辑器先写临时文件再 rename 能保证原子性的原因：任何时刻目录项都指向一个完整的文件。\n\n反过来看，rename 与 copy 的差值正好标出「搬数据」这一项：64 MiB 时 copy 比 rename 多花约 20 毫秒，那是把 64 MiB 读出来再写回去的成本；改名一个字节的数据都没碰。名字与数据分离，这 20 毫秒就是差价。",
+      "code": "import os, tempfile, shutil, time\n\nd = tempfile.mkdtemp(prefix=\"dn_\")\ntry:\n    def timed_rename(p, reps=3):\n        t = []\n        for _ in range(reps):\n            t0 = time.perf_counter()\n            os.rename(p, p + \".mv\")\n            t.append(time.perf_counter() - t0)\n            os.rename(p + \".mv\", p)          # 换回来，下一轮还能用\n        return min(t)\n\n    def timed_copy(p, reps=3):\n        t = []\n        for _ in range(reps):\n            t0 = time.perf_counter()\n            shutil.copy2(p, p + \".cp\")\n            t.append(time.perf_counter() - t0)\n            os.unlink(p + \".cp\")\n        return min(t)\n\n    print(\"rename vs copy, same volume (3 reps, min):\")\n    for mb in (1, 8, 64):\n        p = os.path.join(d, \"f%d.bin\" % mb)\n        with open(p, \"wb\") as fh:\n            fh.write(b\"\\0\" * (mb << 20))\n        t_ren = timed_rename(p) * 1e6\n        t_cp = timed_copy(p) * 1e3\n        print(\"  %3d MiB  rename %7.1f us   copy %8.1f ms   copy/rename %5.0f\"\n              % (mb, t_ren, t_cp, t_cp * 1e3 / t_ren))\n        os.unlink(p)\n\n    print()\n    f = os.path.join(d, \"move.txt\")\n    open(f, \"w\").write(\"m\")\n    ino0 = os.stat(f).st_ino\n    sub = os.path.join(d, \"sub\")\n    os.mkdir(sub)\n    os.rename(f, os.path.join(sub, \"move.txt\"))\n    ino1 = os.stat(os.path.join(sub, \"move.txt\")).st_ino\n    print(\"rename into sub/: ino before=%d after=%d same=%s\" % (ino0, ino1, ino0 == ino1))\n\n    x = os.path.join(d, \"x.txt\")\n    y = os.path.join(d, \"y.txt\")\n    open(x, \"w\").write(\"old-x\")\n    open(y, \"w\").write(\"new-y\")\n    ino_x, ino_y = os.stat(x).st_ino, os.stat(y).st_ino\n    os.replace(y, x)\n    sx = os.stat(x)\n    print(\"os.replace(y, x): x ino %d -> %d, equals old y ino=%s, content=%r, nlink=%d\"\n          % (ino_x, sx.st_ino, sx.st_ino == ino_y, open(x).read(), sx.st_nlink))\n    print(\"old x inode %d now referenced? %s\" % (ino_x, ino_x == sx.st_ino))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "用「耗时随大小增长吗」区分两类操作：rename 平、copy 线性，这是目录项操作与数据搬运的分水岭。",
+        "原子替换靠 rename / os.replace：先写临时文件，再一条目录项替换，读者永远看不到半个文件。",
+        "统计目录项数量比统计文件个数更接近真实开销：同一 inode 有几个名字，就有几条目录项。"
+      ],
+      "pitfalls": [
+        "以为 mv 一定很快：同卷内是目录项操作，跨卷时 mv 退化成「复制 + 删除」，64 MiB 就是 20.9 ms 级的拷贝。",
+        "用 rename 覆盖时忘了目标会被顶掉：os.replace(y, x) 之后 x 原来的 inode 引用数归零，数据直接没了。",
+        "把「文件改名」记成「文件被修改」：内容、ino、nlink 都没变，变的只有目录项里的名字。"
+      ]
+    },
+    {
+      "title": "软链接：它自己就是一个 inode，内容是目标路径",
+      "body": "本机建软链接直接失败：OSError errno=22、winerror=1314。Windows 只有持有 SeCreateSymbolicLinkPrivilege（或开了开发者模式）才允许创建重解析点；而上一节的硬链接不需要任何特权就建成了。这个不对称本身就是判据：硬链接只是往目录里加一条记录，软链接要新建一个对象。\n\n用两层模型把行为算清（同一张 inode 表 + 目录项表）：target.txt 是 1 号 inode、nlink=2（多出来的那个名字是硬链接 hard.txt）；link.txt 是 2 号 inode、kind=symlink、size=10——正好是 target.txt 这 10 个字符、nlink=1。解析一次软链接是 1 跳、2 次查表（1 次目录项 + 1 次 inode 读取），读出 inode 里的字符串再从头解析一遍。\n\n链长有硬上限：40 层能解析，41 层报 ELOOP（errno 40）；删掉 target.txt 之后，link.txt 解析报 ENOENT（errno 2），而 hard.txt 照样解析到自己。三件事拼起来就是软链接的定义：独立 inode、内容是路径、每次访问都要重新解析——所以它能跨卷、能指向目录、能指向不存在的目标。",
+      "code": "import os, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"sl_\")\ntry:\n    open(os.path.join(d, \"target.txt\"), \"w\").write(\"payload\")\n    try:\n        os.symlink(\"target.txt\", os.path.join(d, \"link.txt\"))\n        print(\"symlink on this host: created\")\n    except OSError as e:\n        print(\"symlink on this host: refused %s errno=%s winerror=%s\"\n              % (type(e).__name__, e.errno, getattr(e, \"winerror\", None)))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n\nMAXSYMLINKS = 40          # Linux 的 ELOOP 阈值\n\nclass Tree:\n    \"\"\"只有 inode 表与目录项表两层：名字 -> inode，inode 里没有名字。\"\"\"\n    def __init__(self):\n        self.inode, self.dentry, self.next = {}, {}, 1\n    def _new(self, kind, data):\n        i = self.next\n        self.next += 1\n        self.inode[i] = {\"kind\": kind, \"data\": data, \"nlink\": 1}\n        return i\n    def create(self, name, content):\n        self.dentry[name] = self._new(\"file\", content)\n    def link(self, old, new):\n        self.dentry[new] = self.dentry[old]\n        self.inode[self.dentry[old]][\"nlink\"] += 1\n    def symlink(self, target, name):\n        self.dentry[name] = self._new(\"symlink\", target)\n    def unlink(self, name):\n        i = self.dentry.pop(name)\n        self.inode[i][\"nlink\"] -= 1\n        if self.inode[i][\"nlink\"] == 0:\n            del self.inode[i]\n    def resolve(self, name):\n        hops = 0\n        while True:\n            try:\n                i = self.dentry[name]        # 1 次目录项查找\n            except KeyError:\n                raise OSError(2, \"ENOENT\", name)\n            node = self.inode[i]             # 1 次 inode 读取\n            if node[\"kind\"] == \"file\":\n                return name, i, hops\n            hops += 1\n            if hops > MAXSYMLINKS:\n                raise OSError(40, \"ELOOP\", name)\n            name = node[\"data\"]              # 软链接的 inode 里存的是路径字符串\n\nt = Tree()\nt.create(\"target.txt\", b\"payload\" * 8)\nt.symlink(\"target.txt\", \"link.txt\")\nt.link(\"target.txt\", \"hard.txt\")\n\nprint(\"\\nmodel inode table:\")\nprint(\"  %-11s %4s %-8s %5s %6s\" % (\"name\", \"ino\", \"kind\", \"size\", \"nlink\"))\nfor name in (\"target.txt\", \"hard.txt\", \"link.txt\"):\n    i = t.dentry[name]\n    n = t.inode[i]\n    size = len(n[\"data\"]) if n[\"kind\"] == \"file\" else len(n[\"data\"])\n    print(\"  %-11s %4d %-8s %5d %6d\" % (name, i, n[\"kind\"], size, n[\"nlink\"]))\n\nres, ino, hops = t.resolve(\"link.txt\")\nprint(\"\\nresolve link.txt -> %s (ino %d) in %d hop(s) = %d lookups\" % (res, ino, hops, hops + 1))\nprint(\"hard.txt and target.txt share ino: %s\" % (t.dentry[\"hard.txt\"] == t.dentry[\"target.txt\"]))\n\nt2 = Tree()\nt2.create(\"f0\", b\"data\")\nfor n in range(1, 41):\n    t2.symlink(\"f%d\" % (n - 1), \"f%d\" % n)\ntry:\n    t2.resolve(\"f40\")\n    print(\"chain of 40 symlinks: resolved\")\nexcept OSError as e:\n    print(\"chain of 40 symlinks: %s\" % e.strerror)\nt2.symlink(\"f40\", \"f41\")\ntry:\n    t2.resolve(\"f41\")\n    print(\"chain of 41 symlinks: resolved\")\nexcept OSError as e:\n    print(\"chain of 41 symlinks: %s (errno %s)\" % (e.strerror, e.errno))\n\nt.unlink(\"target.txt\")\ntry:\n    t.resolve(\"link.txt\")\nexcept OSError as e:\n    print(\"after removing target.txt, link.txt resolves: %s (errno %s)\" % (e.strerror, e.errno))\nprint(\"hard.txt after removing target.txt: %s\" % t.resolve(\"hard.txt\")[0])\n",
+      "codeLang": "python",
+      "tips": [
+        "软链接的大小就是路径字符串的长度：模型里 target.txt 十个字符，size 就是 10；换个更长的目标，size 跟着变。",
+        "判断「删了目标还在不在」就能分开软硬链接：软链接留个死链报 ENOENT，硬链接照样读得到数据。",
+        "ELOOP 的阈值是 40 跳，41 跳就报错——这是防止自引用链接把解析卡死的硬上限。"
+      ],
+      "pitfalls": [
+        "在 Windows 上把 os.symlink 失败当成代码写错：errno=22、winerror=1314 是权限策略，不是路径笔误。",
+        "以为软链接能省一次 IO：每次访问都要重新解析路径，多一层查表，热路径上反而更慢。",
+        "拿软链接当硬链接用：目标一删链接就变死链，而硬链接的 nlink 计数会保护数据。"
+      ]
+    },
+    {
+      "title": "把相邻两对对调之后看到的现象",
+      "body": "错误一：把硬链接当「复制一份」。形态：以为改一个名字不会影响另一个名字。实测两个名字 ino 相同，磁盘上总共只有 5 字节（真复制要 10 字节），从 b.txt 写入 5 个字节的 HELLO 之后，a.txt 立刻读到 HELLO。为什么会犯：「多一个文件名」直觉上等于「多一份文件」，而在 inode 层根本没有第二份。\n\n错误二：把 dentry 当 inode 的字段，即以为文件名存在 inode 里。形态：解释不了「两个名字同时存在」（nlink=2），也解释不了改名不动 ino（a.txt 改 c.txt，ino 一模一样）。若名字真在 inode 里，改一个名字就得改 inode，另一个名字会跟着变——而实测两个名字各自独立存在。\n\n错误三：漏算 nlink。形态：删掉 c.txt 就判定文件没了。实测删掉之后 b.txt 的 nlink 从 2 掉到 1，内容 HELLO 仍可读、size 仍是 5；真正释放发生在删掉 b.txt，这时 exists 才变 False。对照上一节：如果这一对是软链接，删掉目标后引用者会直接 ENOENT（errno 2），两种「删了还在不在」正好相反。",
+      "code": "import os, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"swap_\")\ntry:\n    a = os.path.join(d, \"a.txt\")\n    open(a, \"w\").write(\"hello\")\n    b = os.path.join(d, \"b.txt\")\n    os.link(a, b)\n    sa, sb = os.stat(a), os.stat(b)\n\n    print(\"pair 1: hard link vs copy\")\n    print(\"  ino a=%d b=%d equal=%s\" % (sa.st_ino, sb.st_ino, sa.st_ino == sb.st_ino))\n    print(\"  two names, total bytes on disk=%d (= one file), a copy would need %d\"\n          % (sa.st_size, sa.st_size * 2))\n    open(b, \"w\").write(\"HELLO\")\n    print(\"  write 5 bytes via b.txt -> a.txt = %r (a copy would still read 'hello')\"\n          % open(a).read())\n\n    print()\n    print(\"pair 2: dentry vs inode field\")\n    c = os.path.join(d, \"c.txt\")\n    os.rename(a, c)\n    print(\"  rename a.txt->c.txt: ino %d -> %d, same=%s, nlink=%d\"\n          % (sa.st_ino, os.stat(c).st_ino, sa.st_ino == os.stat(c).st_ino, os.stat(c).st_nlink))\n    print(\"  two names alive at once: %s , %s\"\n          % (os.path.exists(c), os.path.exists(b)))\n    print(\"  if the name lived inside the inode, ino=%d could not have 2 names\"\n          % os.stat(c).st_ino)\n\n    print()\n    print(\"pair 3: nlink accounting\")\n    os.unlink(c)\n    print(\"  after removing c.txt: nlink=%d, b.txt readable=%r, size=%d\"\n          % (os.stat(b).st_nlink, open(b).read(), os.stat(b).st_size))\n    os.unlink(b)\n    print(\"  after removing b.txt: exists=%s (this is when the data goes)\" % os.path.exists(b))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "对一个「名字」做操作的结论，先问它改的是目录项还是 inode：删名字、改名只动目录项，删到 nlink=0 才动数据。",
+        "对调两对之后要能说出「看到什么现象」：硬链接改一个名另一个跟着变，软链接删目标引用者报 ENOENT。",
+        "把 nlink 当唯一的数据存活计数：删到 0 之外，还要考虑打开中的句柄。"
+      ],
+      "pitfalls": [
+        "删掉原文件就当数据没了：实测别名还在、nlink=1、内容可读，误删的第一反应不该是恢复备份。",
+        "以为同一 inode 只能有一个名字：硬链接就是反例，nlink=2 时两条目录项都指向它。",
+        "把软链接当成「指向 inode 的指针」：它存的是路径字符串，目标改名或移动后它立刻失效。"
+      ]
+    }
+  ]
+}

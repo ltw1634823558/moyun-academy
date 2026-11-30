@@ -1,0 +1,80 @@
+{
+  "kp_id": "D3.18.9.001",
+  "sections": [
+    {
+      "title": "先有 trace_id 才能归并：1000 行日志靠人拼是 3.2e11 种组合",
+      "body": "「调用链上某一段变慢」这句描述里藏着最关键的缺失：**哪一段**。五个服务各打日志，每条请求产生 5 行、共 1000 行；没有 trace_id 时要把它们拼回 200 条链，可能的组合是 200^5 = 3.2e11 量级，人力拼不出来。\n\n能定位到具体哪一段的机制只有一个：**分布式追踪**——入口生成 trace_id，沿途每次跨进程调用都带下去，每个服务上报自己的 span（服务名、parent_id、开始时间、耗时）。有了 trace_id，归并就是一次分组。\n\n实测 200 条请求：日志 1000 行，归并出 200 个不同 trace_id，每条恰好 5 个 span。归并完先看两件事：**每条 trace 的 span 数是否一致**，以及**总耗时的分布**。实测 7 条超过 500 毫秒（3.5%），其余都在 85 毫秒上下。\n\n按 service 汇总 self 时间：payment 11000 ms 占 47.3%，inventory 7265 ms 占 31.2%。这是**总耗时占比**，它回答「谁最费资源」，不回答「谁让请求变慢」——两者不是一回事。",
+      "code": "\"\"\"200 条请求的调用链: 先按 trace_id 归并, 才能算出每段的 self 时间。\"\"\"\nimport random\n\nrandom.seed(7)\nN = 200\nBASE = {\"gateway\": 5, \"auth\": 8, \"order\": 12, \"payment\": 55}\nSLOW_EVERY, SLOW_MS, FAST_MS = 33, 900, 5\n\n# 每条请求产生 5 条 span 日志, 共 1000 行\nspans = []\nfor i in range(N):\n    self_ms = dict(BASE)\n    self_ms[\"inventory\"] = SLOW_MS if i % SLOW_EVERY == 0 else FAST_MS\n    for svc, ms in self_ms.items():\n        spans.append({\"trace_id\": \"t%03d\" % i, \"service\": svc, \"self_ms\": ms})\n\nprint(\"log lines = %d, distinct trace_id = %d\"\n      % (len(spans), len({s[\"trace_id\"] for s in spans})))\n\ntraces = {}\nfor s in spans:\n    traces.setdefault(s[\"trace_id\"], []).append(s)\nsizes = sorted({len(v) for v in traces.values()})\nprint(\"spans per trace = %s\" % sizes)\n\ntotals = {t: sum(s[\"self_ms\"] for s in v) for t, v in traces.items()}\nslow = [t for t, v in totals.items() if v > 500]\nprint(\"slow traces = %d / %d = %.1f%%\" % (len(slow), N, 100.0 * len(slow) / N))\n\nprint()\nprint(\"%-10s %10s %8s\" % (\"service\", \"total(ms)\", \"share\"))\nby_svc = {}\nfor s in spans:\n    by_svc[s[\"service\"]] = by_svc.get(s[\"service\"], 0) + s[\"self_ms\"]\ngrand = sum(by_svc.values())\nfor k in sorted(by_svc, key=lambda x: -by_svc[x]):\n    print(\"%-10s %10d %7.1f%%\" % (k, by_svc[k], 100.0 * by_svc[k] / grand))\n\nprint()\nprint(\"without trace_id: %d lines, %d^5 = %.3e possible groupings\"\n      % (len(spans), N, float(N) ** 5))",
+      "codeLang": "python",
+      "tips": [
+        "入口生成 trace_id、沿途透传、每个服务上报 span（service / parent_id / start_ms / dur_ms），四件套缺一个就归并不回去。",
+        "归并后第一件事是数「每条 trace 的 span 数」，实测本例是 [5]；数量不齐说明有服务没上报，那一段会变成看不见的黑洞。",
+        "先分群再看指标：7 条慢 trace 占 3.5%，和其余 193 条混在一起算平均（116.3 ms）等于什么都没说。"
+      ],
+      "pitfalls": [
+        "只在入口和出口打时间戳：总耗时 980 ms 是已知的，但 5 段里哪段占 900 ms 完全无从下手。",
+        "trace_id 只在网关生成却不往下传：下游日志里没有它，归并时 1000 行退回成 200^5 = 3.2e11 种组合。"
+      ]
+    },
+    {
+      "title": "inclusive 永远指向入口，减掉子 span 的区间并集才得到 self 时间",
+      "body": "拿到一条 trace 的 span 树，第一反应通常是按耗时倒排。但 span 的 `dur` 是 **inclusive**——它包含所有子调用，按它排永远是入口网关第一，因为它的耗时就是整条请求的耗时。\n\n要看「这一段自己花了多久」，必须减掉子 span 占掉的部分：**self 时间 = 自身耗时 − 子 span 覆盖的区间**。实测这条 200 毫秒的 trace：gateway inclusive 200 ms，减掉子 span 的 188 ms，self 只有 12 ms，占整条请求 6%。\n\ninventory inclusive 160 ms、无子 span，self 就是 160 ms，占 80%。按 inclusive 排第一名是 gateway（200 ms），按 self 排第一名是 inventory（160 ms）——**同一个 trace，两种排法指向两个服务**。\n\n还有个必须处理的细节：子 span 可能是**并行**的。order 的子 span 是 inventory 30-190 与 payment 40-60，直接相加得 180 > 170，self 变成 -10 ms。负数不是 bug，是并行重叠——必须先对子区间求**并集**（30-190，覆盖 160 ms），self 才是 10 ms。",
+      "code": "\"\"\"同一条 trace: 按 inclusive 排序永远指向入口, 减掉子 span 才看得见真凶。\"\"\"\n\n# (span_id, service, parent_id, start_ms, dur_ms)  一条 200 毫秒的超时 trace\nSPANS = [\n    (\"s1\", \"gateway\",   None, 0,   200),\n    (\"s2\", \"auth\",      \"s1\", 2,    18),\n    (\"s3\", \"order\",     \"s1\", 22,  170),\n    (\"s4\", \"inventory\", \"s3\", 30,  160),\n    (\"s5\", \"payment\",   \"s3\", 40,   20),\n]\n\ninfo = {sid: (svc, parent, st, dur) for sid, svc, parent, st, dur in SPANS}\nkids = {}\nfor sid, svc, parent, st, dur in SPANS:\n    kids.setdefault(parent, []).append(sid)\n\n\ndef covered(parent):\n    \"\"\"子 span 区间求并集: 并行调用重叠的部分只能算一次。\"\"\"\n    spans = sorted((info[k][2], info[k][2] + info[k][3]) for k in kids.get(parent, []))\n    total, cur_s, cur_e = 0, None, None\n    for s, e in spans:\n        if cur_e is None or s > cur_e:\n            if cur_e is not None:\n                total += cur_e - cur_s\n            cur_s, cur_e = s, e\n        else:\n            cur_e = max(cur_e, e)\n    if cur_e is not None:\n        total += cur_e - cur_s\n    return total\n\n\nprint(\"%-10s %10s %10s %10s\" % (\"service\", \"inclusive\", \"children\", \"exclusive\"))\nfor sid, svc, parent, st, dur in SPANS:\n    c = covered(sid)\n    print(\"%-10s %10d %10d %10d\" % (svc, dur, c, dur - c))\n\nnaive = 170 - (info[\"s4\"][3] + info[\"s5\"][3])\nprint()\nprint(\"order: sum-of-children gives %d ms (negative), union gives %d ms\"\n      % (naive, 170 - covered(\"s3\")))\nrank_in = max(SPANS, key=lambda x: x[4])\nrank_ex = max(SPANS, key=lambda x: x[4] - covered(x[0]))\nprint(\"top by inclusive: %s (%d ms)\" % (rank_in[1], rank_in[4]))\nprint(\"top by exclusive: %s (%d ms)\" % (rank_ex[1], rank_ex[4] - covered(rank_ex[0])))\nprint(\"gateway exclusive = %d ms, %.0f%% of the 200 ms request\"\n      % (200 - covered(\"s1\"), 100.0 * (200 - covered(\"s1\")) / 200))",
+      "codeLang": "python",
+      "tips": [
+        "span 的 dur 是 inclusive，按它排序入口网关必然第一（200 ms）；要看真凶必须算 self = dur − 子 span 区间并集。",
+        "子 span 并行时必须求区间并集：本例 order 直接把 160 + 20 相加得 180 > 170，self 变成 -10 ms。",
+        "self 为负数就是并行重叠的信号，不是数据错误；求并集后 order 的 self 是 10 ms，排序才恢复意义。"
+      ],
+      "pitfalls": [
+        "按 inclusive 倒排就下结论：gateway 200 ms 看着最该背锅，其实 self 只有 12 ms、占整条请求 6%。",
+        "把子 span 耗时直接相加：并行调用会被重复计数，实测 order 的 self 被算成 -10 ms，整张表失去可比性。"
+      ]
+    },
+    {
+      "title": "均值、p99、总耗时占比会给出三个不同的嫌疑人，先问清在修哪一种慢",
+      "body": "同一条链路，换个统计口径就换个嫌疑人。实测 200 条 trace 上三个口径给出的答案：按**均值**排 payment 55.0 ms 第一；按 **p99** 排 inventory 900 ms 第一；按**总耗时占比**排 payment 47.3% 又回到第一。\n\n为什么会分裂：inventory 只在 3.5% 的请求上慢（7 条，900 ms），其余 193 条只要 5 ms，均值被摊薄到 36.3 ms；但它一旦慢就把那条请求顶到 980 ms，p99 立刻指向它。payment 相反，每次都慢 55 ms，总占比 47.3%，却从没制造过超时。\n\n所以「哪一段变慢」必须先说清问的是哪一种：**用户感知到的慢**看 p99 排名，**机器资源的浪费**看总耗时占比，**平均体验**才看均值。三者排序不同不是矛盾，是三个不同的问题。\n\n本例 7 条慢 trace 贡献 6860 / 23265 ms = 29% 的总耗时——3.5% 的请求吃掉近三成资源。判据：p99 第一名与总占比第一名不是同一个服务时不要二选一，先修 p99 那个（用户在等），再修总占比那个（在烧钱）。",
+      "code": "\"\"\"同一批 200 条 trace 的三个口径: 均值、p99、总耗时占比, 排序完全不同。\"\"\"\nimport random\n\nrandom.seed(7)\nN = 200\nBASE = {\"gateway\": 5, \"auth\": 8, \"order\": 12, \"payment\": 55}\nSLOW_EVERY, SLOW_MS, FAST_MS = 33, 900, 5\n\nrows = []\nfor i in range(N):\n    d = dict(BASE)\n    d[\"inventory\"] = SLOW_MS if i % SLOW_EVERY == 0 else FAST_MS\n    rows.append(d)\n\nsvcs = [\"gateway\", \"auth\", \"order\", \"payment\", \"inventory\"]\ngrand = sum(sum(r.values()) for r in rows)\nprint(\"%-10s %9s %9s %11s\" % (\"service\", \"mean(ms)\", \"p99(ms)\", \"total share\"))\nfor s in svcs:\n    v = sorted(r[s] for r in rows)\n    p99 = v[min(len(v) - 1, int(len(v) * 0.99))]\n    share = 100.0 * sum(v) / grand\n    print(\"%-10s %9.1f %9d %10.1f%%\" % (s, sum(v) / len(v), p99, share))\n\nprint()\nprint(\"top by mean  : %s\" % max(svcs, key=lambda s: sum(r[s] for r in rows) / N))\nprint(\"top by p99   : %s\" % max(svcs, key=lambda s: sorted(r[s] for r in rows)[int(N * 0.99)]))\nprint(\"top by share : %s\" % max(svcs, key=lambda s: sum(r[s] for r in rows)))\nprint()\ntot = sorted(sum(r.values()) for r in rows)\nprint(\"end-to-end: mean %.1f ms, p99 %d ms, max %d ms\"\n      % (sum(tot) / N, tot[int(N * 0.99)], tot[-1]))\nprint(\"7 条慢 trace 贡献了 %d / %d ms = %.0f%% 的总耗时\"\n      % (7 * 980, sum(tot), 100.0 * 7 * 980 / sum(tot)))",
+      "codeLang": "python",
+      "tips": [
+        "p99 与总占比第一名不同时不要二选一：先修 p99 那个（用户在等 980 ms），再修总占比那个（每次多烧 55 ms）。",
+        "3.5% 的慢请求吃掉 29% 总耗时（6860 / 23265 ms），这个比值才是把 p99 和资源账接起来的桥。",
+        "均值最会骗人：inventory 均值只有 36.3 ms，因为它 96.5% 的请求只要 5 ms，均值把 900 ms 摊平了。"
+      ],
+      "pitfalls": [
+        "只看均值就动手：payment 均值 55.0 ms 排第一，改它不会让任何一条请求从 980 ms 降下来。",
+        "把 p99 第一名当成唯一要修的：inventory 只影响 3.5% 的请求，剩下 96.5% 的请求仍要为 payment 的 55 ms 付费。"
+      ]
+    },
+    {
+      "title": "采样率会筛掉你要找的慢请求：3.5% 的慢 trace 在 1% 采样下九成采不到",
+      "body": "追踪系统默认不会全量采，因为 span 写入有成本。但采样率直接决定「这段慢」能不能被看见——尤其当慢请求本身就是少数派的时候。\n\n实测 200 条 trace 里 7 条慢（3.5%）。按**头部采样**（入口决定整条链留不留）：1% 采样只留 2 条，期望出现 0.07 条慢 trace，**一条慢 trace 都采不到的概率是 0.931**；5% 采样是 10 条、P(零慢) = 0.700；即使 20% 采样仍有 0.240 的概率白采一轮。\n\n这就是为什么「加了追踪还是定位不到」：不是机制不对，是采样率把 3.5% 的事件筛掉了。慢请求少、采样又均匀，等于专门避开你要找的东西。\n\n解法是**按结果采样（尾部采样）**：先完整收集，再按「是否超时/是否超过 p99 阈值」决定留不留。本例只保留「总耗时 > 500 ms」的 trace，7 条一条不漏，存储量还从 1000 个 span 降到 35 个。判据：P(零慢) = (1 − 慢占比)^采样条数，大于 0.5 就说明当前采样率下追踪系统看不见这类故障。",
+      "code": "\"\"\"采样率决定你能看见多少条慢 trace, 以及会不会一条都看不见。\"\"\"\nN = 200\nSLOW = 7              # 200 条里 7 条命中库存慢路径, 3.5%\nSPANS_PER_TRACE = 5\n\nprint(\"total traces = %d, slow ones = %d (%.1f%%)\"\n      % (N, SLOW, 100.0 * SLOW / N))\nprint()\nprint(\"%8s %10s %12s %14s\" % (\"rate\", \"traces\", \"slow seen\", \"P(zero slow)\"))\nfor rate in (0.01, 0.02, 0.05, 0.20, 1.00):\n    n = max(1, int(N * rate))\n    p_zero = (1 - SLOW / N) ** n\n    seen = n * SLOW / N\n    print(\"%7.0f%% %10d %12.2f %14.3f\" % (rate * 100, n, seen, p_zero))\n\nprint()\nprint(\"spans kept at 1%% sampling = %d, at 100%% = %d\"\n      % (max(1, int(N * 0.01)) * SPANS_PER_TRACE, N * SPANS_PER_TRACE))\nprint(\"head sampling keeps a whole trace or none; slow traces are only 3.5%%,\")\nprint(\"so 1%% sampling expects just %.2f slow trace(s)\"\n      % (max(1, int(N * 0.01)) * SLOW / N))",
+      "codeLang": "python",
+      "tips": [
+        "先算 P(零慢 trace) = (1 − 慢请求占比)^采样条数：本例 1% 采样下是 0.931，追踪系统基本看不见这类故障。",
+        "慢请求是少数派时用尾部采样：按「耗时 > 500 ms」留，7 条一条不漏，span 从 1000 降到 35。",
+        "头部采样只能整条留或整条丢，它保不住 3.5% 的稀有事件，这不是配置问题而是策略问题。"
+      ],
+      "pitfalls": [
+        "以为「接了追踪就能定位」：均匀 1% 采样下 200 条只留 2 条，期望 0.07 条慢 trace，九成概率一条都看不到。",
+        "把采样率调到 100% 当解法：span 数从 10 涨到 1000，存储和写入开销同时涨 100 倍，尾部采样才是对的解。"
+      ]
+    },
+    {
+      "title": "线上顺序：先归并数 span、再算 self、最后按 self 倒排取前三",
+      "body": "真实故障：告警说「下单接口 p99 从 200 ms 涨到 980 ms」。值班同学第一反应是「库存服务最近加了新逻辑」，直接翻 inventory 的代码、加日志、优化循环，发版后 p99 纹丝不动。他跳过的第一步是**归并**：没先按 trace_id 把 span 拼回树，就没法确认那 980 ms 落在哪一段。\n\n正确的三步全是只读的：**一、数每条 trace 的 span 数**（本例 t1 有 5 个、t2 和 t3 各 2 个，数量不齐说明有服务没上报）；**二、算每个 span 的 self 时间**（inclusive 减子 span 区间并集）；**三、按 self 倒排取前三**（实测 160 inventory / 33 gateway / 30 order）。\n\n只有第三步的输出才配得上「定位到具体哪一段」：inventory 的 self 是 160 ms，占这条 200 ms trace 的 80%。前两步的作用是**排除**——排除「网关慢」（self 12 ms）、排除「auth 慢」（18 ms）、排除并行子 span 造成的负数假象。\n\n顺序的价值在于：先归并才知道有没有黑洞，先算 self 才知道谁在 inclusive 的掩护下躲着。跳过它们直接改代码，改的是一个没被数据指认过的服务。",
+      "code": "#!/usr/bin/env bash\n# 定位\"哪一段慢\"只需要一张表: 每条 trace 的 span 数 + 每个 span 的 self 时间。\nSPANS=$(mktemp)\ntrap 'rm -f \"$SPANS\"' EXIT\ncat > \"$SPANS\" <<'CSV'\ntrace_id,span_id,parent_id,service,start_ms,dur_ms\nt1,s1,,gateway,0,200\nt1,s2,s1,auth,2,18\nt1,s3,s1,order,22,170\nt1,s4,s3,inventory,30,160\nt1,s5,s3,payment,40,20\nt2,s6,,gateway,0,45\nt2,s7,s6,auth,2,12\nt3,s8,,gateway,0,38\nt3,s9,s8,order,3,30\nCSV\n\necho \"=== 1. 每条 trace 的 span 数: 数量不齐 = 有服务没上报, 这段会变成黑洞 ===\"\nawk -F, 'NR>1{c[$1]++} END{for(t in c) print c[t], t}' \"$SPANS\" | sort -n\n\necho\necho \"=== 2. inclusive 与 self: 看 self 列, 不看 inclusive 列 ===\"\nawk -F, 'NR>1{dur[$2]=$6; svc[$2]=$4; par[$2]=$3}\nEND{\n  for(s in dur) child[s]=0\n  for(s in dur) if(par[s] != \"\") child[par[s]] += dur[s]\n  for(s in dur) printf \"%-10s incl=%4d child_sum=%4d self=%5d\\n\",\n                        svc[s], dur[s], child[s], dur[s]-child[s]\n}' \"$SPANS\" | sort -t= -k4 -n -r\n\necho\necho \"=== 3. 按 self 倒排前 3 行, 这就是要查的段 ===\"\nawk -F, 'NR>1{dur[$2]=$6; svc[$2]=$4; par[$2]=$3}\nEND{\n  for(s in dur) child[s]=0\n  for(s in dur) if(par[s] != \"\") child[par[s]] += dur[s]\n  for(s in dur) if(dur[s]-child[s] > 0) printf \"%5d %s\\n\", dur[s]-child[s], svc[s]\n}' \"$SPANS\" | sort -rn | head -n 3",
+      "codeLang": "bash",
+      "tips": [
+        "第一步数 span 数：本例 t1 有 5 个、t2/t3 各 2 个，数量不齐就是有服务没上报，那段会变成看不见的黑洞。",
+        "第二步看 `self` 列不看 `incl` 列：`incl=200` 的 gateway self 只有 12，`incl=160` 的 inventory self 就是 160。",
+        "第三步 `sort -rn | head -n 3` 的输出才是结论：实测 160 inventory / 33 gateway / 30 order，占 200 ms 的 80%。"
+      ],
+      "pitfalls": [
+        "跳过归并直接翻代码：告警说 p99 从 200 ms 涨到 980 ms，凭「库存最近改过」去改 inventory，改完 p99 纹丝不动。",
+        "`awk` 里把子 span 耗时直接相加：并行调用会被重复计数，实测 order 的 self 算出 -10 ms，排序整张表作废。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,80 @@
+{
+  "kp_id": "D3.18.11.001",
+  "sections": [
+    {
+      "title": "先把「活跃」写成一行能跑的聚合，再谈数据量大",
+      "body": "「每天活跃用户数」不是指标，是一个**待定义的口径**。同一份 12 万行的当日明细，四种数法给出四个数字：明细行数 120000、去重 `device_id` 38029、去重 `user_id` 且排掉匿名与爬虫 36372、当天有 `answer_submit` 行为的用户 26627。最小口径只有最大口径的 **0.700**，也就是说口径没定死之前，「日活掉了 30%」这句话无法判断是真跌还是换了算法。\n\n所以拿到需求的第一件事，是把口径写成一行能跑的聚合（`count(distinct user_id) where ...`），在样本上先跑通、人工核对两三个用户，再去谈数据量大怎么办。顺序反了，会得到一个跑得很快但数错的管道——而且错得很安静。\n\n顺带一个必须当场问清的点：爬虫。实测 1148 个账号占去重设备的 3.0%，它们有 `device_id`、没有真实登录行为；这 3% 是剔除、单列还是留着，直接决定口径，也决定后面所有优化在优化什么。",
+      "code": "\"\"\"一天的事件日志按三种口径各数一遍, 看数字差在哪一层掉队。\"\"\"\nimport random\n\nrandom.seed(7)\n\nEVENTS_PER_DAY = 120_000\nUSERS = 40_000\nBOT_RATIO = 0.03          # 3% 的\"用户\"是爬虫, 有 device_id 但没有真实登录\nANON_RATIO = 0.08         # 8% 的请求没登录, user_id 为空\n\nrows = []\nfor i in range(EVENTS_PER_DAY):\n    uid = random.randrange(USERS)\n    is_bot = uid < int(USERS * BOT_RATIO)\n    is_anon = (not is_bot) and random.random() < ANON_RATIO\n    ev = \"answer_submit\" if random.random() < 0.42 else \"page_view\"\n    rows.append((uid, is_bot, is_anon, ev))\n\ntotal_rows = len(rows)\ndevices = len({r[0] for r in rows})\nlogin_users = len({r[0] for r in rows if not r[2] and not r[1]})\nsubmit_users = len({r[0] for r in rows if r[3] == \"answer_submit\" and not r[2] and not r[1]})\nbot_users = len({r[0] for r in rows if r[1]})\n\nprint(\"%-26s %10s %8s\" % (\"口径\", \"人数\", \"相对明细行\"))\nfor name, v in ((\"原始明细行数\", total_rows),\n                (\"去重 device_id\", devices),\n                (\"去重 user_id(排匿名/爬虫)\", login_users),\n                (\"有 answer_submit 的用户\", submit_users)):\n    print(\"%-26s %10d %8.2fx\" % (name, v, v / float(total_rows)))\nprint()\nprint(\"爬虫账号 %d 个, 占去重设备 %.1f%%\" % (bot_users, bot_users * 100.0 / devices))\nprint(\"最小口径 / 最大口径 = %.3f\" % (submit_users / float(devices)))\nprint(\"按 120000 行/天 估算: 一年明细 %s 行\" % format(total_rows * 365, \",\"))",
+      "codeLang": "python",
+      "tips": [
+        "口径要落成一句可执行的聚合语句，不是一句中文描述：同一句「活跃用户」四种实现，最小口径只有最大口径的 0.700。",
+        "先在小样本上跑通并人工核对，再谈预聚合、近似去重、分库分表——否则优化的是一段数错的 SQL。",
+        "把「匿名请求怎么算」「爬虫与内部账号怎么算」「重复上报怎么去重」写进口径文档，这三条是后面所有争议的来源。"
+      ],
+      "pitfalls": [
+        "直接把明细行数当活跃数：实测 120000 行对 38029 个设备，虚高 3 倍多，且随请求量波动，涨跌与用户无关。",
+        "同一张报表混用 device_id 与 user_id：重装、换机、免登录让两个口径在同一天相差 4.4%（38029 对 36372，差 1657 人）。"
+      ]
+    },
+    {
+      "title": "数据量大先换粒度：逐日去重压成按天一行，行数从 150 万降到 30",
+      "body": "「数据量大」有两条完全不同的解法：把查询变快，或者让查询**不必扫那么多行**。日活这类指标的正确顺序是先换粒度——它每天只产出一行，明细却每天新增几十万行，两者的行数差是 50000 倍（实测 30 天 150 万行明细对 30 行汇总）。\n\n代价要算清。30 天全量去重一次，峰值集合内存 3146512 B；只保留单日集合则只要 1048792 B，差 3.00 倍。更要紧的是**月活不能由日活相加得到**：实测平均日活 24544、全期去重 50000，比值 2.04，把 30 个日活加起来会得到 73 万这种荒谬数字。凡是「跨天去重」的指标（月活、周活、留存、连续 N 天），要么留明细，要么留位图/集合快照，光有按天汇总表是算不出来的。\n\n所以预聚合表要按「指标 + 天」建主键并支持幂等重刷：口径改了（比如把爬虫剔掉）要能把历史重算一遍，重刷脚本必须能覆盖写而不是追加。",
+      "code": "\"\"\"30 天明细: 逐日去重 vs 一次性去重, 数字和内存各差多少。\"\"\"\nimport random\nimport tracemalloc\n\nrandom.seed(11)\n\nDAYS = 30\nEVENTS_PER_DAY = 50_000\nUSERS = 50_000\nCORE = 6_000\n\nday_sets = []\nrows_total = 0\nfor d in range(DAYS):\n    s = set()\n    for _ in range(EVENTS_PER_DAY):\n        uid = random.randrange(USERS) if random.random() > 0.45 else random.randrange(CORE)\n        s.add(uid)\n    day_sets.append(s)\n    rows_total += EVENTS_PER_DAY\n\nper_day = [len(s) for s in day_sets]\navg_dau = sum(per_day) / float(DAYS)\nmau = len(set().union(*day_sets))\n\ntracemalloc.start()\none = set(day_sets[0])\npeak_one = tracemalloc.get_traced_memory()[1]\ntracemalloc.stop()\ntracemalloc.start()\nallu = set().union(*day_sets)\npeak_all = tracemalloc.get_traced_memory()[1]\ntracemalloc.stop()\n\nprint(\"%-24s %10s\" % (\"项\", \"值\"))\nprint(\"%-24s %10d\" % (\"明细行数(30 天)\", rows_total))\nprint(\"%-24s %10d\" % (\"单日去重峰值(人)\", max(per_day)))\nprint(\"%-24s %10d\" % (\"平均日活\", round(avg_dau)))\nprint(\"%-24s %10d\" % (\"全期去重(月活)\", mau))\nprint(\"%-24s %10.2f\" % (\"月活 / 平均日活\", mau / avg_dau))\nprint(\"%-24s %10d\" % (\"单日集合内存峰值(B)\", peak_one))\nprint(\"%-24s %10d\" % (\"全期集合内存峰值(B)\", peak_all))\nprint(\"%-24s %10.2f\" % (\"内存倍数\", peak_all / float(peak_one)))\nprint(\"%-24s %10d\" % (\"按天汇总表行数\", DAYS))\nprint(\"%-24s %10.2f\" % (\"明细/汇总 行数比\", rows_total / float(DAYS)))",
+      "codeLang": "python",
+      "tips": [
+        "先问「这个指标能不能按天压成一行」：日活能，月活/留存不能，后者需要位图或明细快照。",
+        "跨天去重绝不能把日活相加：实测 30 天日活相加得 73 万，真实全期去重是 50000，比值 2.04。",
+        "预聚合表用（指标, 日期）做主键、重刷用覆盖写，口径调整才能一次性重算历史。"
+      ],
+      "pitfalls": [
+        "把月活写成「日活求和」：实测平均日活 24544 × 30 = 736320，与真实的 50000 差 14.7 倍，且随天数线性放大。",
+        "只做预聚合不留明细，等到要看「连续 7 天活跃」时才想起没数据，只能回补一个月的历史。"
+      ]
+    },
+    {
+      "title": "去重之前先定边界：重复上报和时区会把日活直接劈成两半",
+      "body": "去重不是 `count(distinct)` 一写就完事，得先说清「什么算同一条」。客户端重试、网关重放、埋点 SDK 失败重发，都会让同一动作落两行。实测 6 万条真实动作因 8% 的重试落到 64900 行，按行数当活跃数虚高 240.9%——而按（用户, 时间, 事件）三元组去重后正好回到 60000，说明去重键选对了，多余的行一行不剩。\n\n第二个边界是**自然日的定义**。同一批数据按 UTC 分桶和按 +08:00 分桶，2026-03-01 分别是 12691 和 9696，差 2995 人；按 UTC 算还会多出一个只有 0 行的「2026-03-04」，而按本地时间它是 5742 人。三天合计 37907 对 40741，差 2834。业务说「昨天的日活」，指的几乎一定是本地自然日，代码里却常写着 UTC 的时间戳截断。\n\n这两件事都属于口径，不属于性能。先定边界再谈数据量大，否则你优化的是一个从定义上就错的查询。",
+      "code": "\"\"\"重复上报 + 时区分桶: 同一批数据三种数法。\"\"\"\nimport random\nfrom datetime import datetime, timedelta, timezone\n\nrandom.seed(5)\n\nN = 60_000\nDUP = 0.08          # 8% 的请求客户端重试过, 服务端落了两行\nTZ = 8              # 业务按 +08:00 的自然日算\n\nbase = datetime(2026, 3, 1, tzinfo=timezone.utc)\nrows = []\nfor i in range(N):\n    uid = random.randrange(20_000)\n    ts = base + timedelta(seconds=random.randrange(3 * 86400))\n    rows.append((uid, ts, \"submit\" if random.random() < 0.3 else \"view\"))\n    if random.random() < DUP:\n        rows.append((uid, ts, rows[-1][2]))\n\nprint(\"落库行数 %d, 去重(用户+时间+事件)后 %d\" % (len(rows), len(set(rows))))\n\nutc_day = {}\nloc_day = {}\nfor uid, ts, ev in rows:\n    utc_day.setdefault(ts.strftime(\"%Y-%m-%d\"), set()).add(uid)\n    loc_day.setdefault((ts + timedelta(hours=TZ)).strftime(\"%Y-%m-%d\"), set()).add(uid)\n\nprint()\nprint(\"%-12s %8s %8s %8s\" % (\"日期\", \"UTC日活\", \"+08日活\", \"差\"))\ntot_u = tot_l = 0\nfor d in sorted(set(utc_day) | set(loc_day)):\n    u = len(utc_day.get(d, ()))\n    l = len(loc_day.get(d, ()))\n    tot_u += u\n    tot_l += l\n    print(\"%-12s %8d %8d %8d\" % (d, u, l, l - u))\nprint(\"%-12s %8d %8d %8d\" % (\"合计\", tot_u, tot_l, tot_l - tot_u))\nprint()\nprint(\"不去重按行数当活跃数: %d\" % len(rows))\nprint(\"去重后三天合计: %d\" % len(set(u for u, _, _ in rows)))\nprint(\"虚高 %.1f%%\" % ((len(rows) - len(set(u for u, _, _ in rows))) * 100.0 / len(set(u for u, _, _ in rows))))",
+      "codeLang": "python",
+      "tips": [
+        "去重键要显式写出来：（用户, 时间, 事件）三元组去重实测把 64900 行压回 60000 行，一行不多一行不少。",
+        "自然日一律按业务时区截断：同一批数据 UTC 与 +08:00 分桶，单日相差 2995 人（12691 对 9696）。",
+        "时间戳统一存 UTC，分桶时再转业务时区，别在写入时就把本地时间当时间戳存。"
+      ],
+      "pitfalls": [
+        "用行数当活跃数：实测 64900 行对 60000 条真实动作，虚高 240.9%，且重试率一涨指标就跟着涨。",
+        "按 UTC 截断自然日：会凭空多出边界日（实测多出一个只有 0 行的日期），且首尾两天各少算一大截。"
+      ]
+    },
+    {
+      "title": "命令行先数行数再数人：三行 awk 就能把「采集断了」和「用户走了」分开",
+      "body": "在写任何聚合 SQL 之前，先用原始日志数三个东西，顺序不能换。第一看 `wc -l` 的总行数——实测 21000 行，和昨天的量级对得上，说明采集链路是通的；差一个数量级就先查上报，别查业务。第二看**事件名分布**：实测 `page_view` 12660、`answer_submit` 6231、`answer_submit_v2` 2109，第三列就是事件名，并排一看才发现同一个动作有两个名字。第三看按天与按小时的行数：三天各 7000 行、小时级在 286 到 307 之间平稳，说明没有断档。\n\n这三步的共同点是**只用行数，不用去重**。行数掉一半有两种可能：上报链路断了，或者用户真的少了。前者会在小时维度上露出一个 0 值缺口，后者是全时段均匀下滑；把小时序列打出来，五秒钟就能分开。跳过这一步直接去优化「日活查询慢」，很可能优化的是一个采集已经断掉、数字本来就在往下掉的报表。",
+      "code": "# 1) 今天到底有多少行（第一眼看的应该是这个数字）\nwc -l access-2026-03.log\n# 2) 事件名分布：第三列是事件名，同一动作改名会在这里露出来\nawk -F'\\t' '{c[$3]++} END {for (k in c) printf \"%-24s %10d\\n\", k, c[k]}' access-2026-03.log | sort -k2 -nr\n# 3) 按天看行数：某天掉一半通常是上报链路断了，不是用户跑了\nawk -F'\\t' '{c[substr($1,1,10)]++} END {for (d in c) printf \"%s  %6d\\n\", d, c[d]}' access-2026-03.log | sort\n# 4) 按小时看：个别小时为 0 是采集断档，全天均匀下滑才是真业务变化\nawk -F'\\t' '$1 ~ /^2026-03-01/ {c[substr($1,12,2)]++} END {for (h in c) printf \"%s  %6d\\n\", h, c[h]}' access-2026-03.log | sort | head -6",
+      "codeLang": "bash",
+      "tips": [
+        "第一眼看行数而不是看人数：21000 行和昨天的量级对不上时，先修采集，指标的事后面再说。",
+        "事件名分布那一列（实测 answer_submit 6231 对 answer_submit_v2 2109）最容易被忽略，又最能解释「指标腰斩」。",
+        "小时序列里出现 0 值缺口 = 采集断档；全时段均匀下滑 = 真实业务变化，两者处置完全不同。"
+      ],
+      "pitfalls": [
+        "只查日活不查行数：采集断了一截时，日活因为有缓存与补报被摊平，看着只像业务波动，实际是埋点坏了。",
+        "用 awk 统计时忘了 -F'\\t'：日志用制表符分隔，默认按空白切分会把带空格的事件名劈成两列，$3 取到半个字段。"
+      ]
+    },
+    {
+      "title": "真实故障：跳过第一步去加索引，把「数错了」当成「查得慢」",
+      "body": "故障现场：日活从 8870 掉到 8242，掉了 7.1%。值班同学的第一反应是「查询变慢导致统计任务超时」，于是加索引、加缓存、把统计拆成并行——查询确实快了不少，**数字一点没变**。\n\n根因在库里：同一个动作有两个事件名，`answer_submit` 22153 行、`answer_submit_v2` 17847 行，埋点 SDK 升级后新客户端只发新名字，而报表 SQL 里还只认旧名。只认旧名算出 8242，两个名字都认算出 8870，漏掉的正是新端用户。把口径改对，指标当场恢复；这时候再谈索引，优化的才是一个正确的查询。\n\n判据可以固化成检查单，顺序不能换：一、口径是否落成一行能跑的聚合，且与人工核对的样本一致；二、行数、事件名分布、小时序列是否正常，采集有没有断；三、以上都通过，才允许动索引、缓存、预聚合。前两步跳过的代价不是慢，是**快而错**——而且错得很有说服力，因为它一直很稳定。",
+      "code": "\"\"\"事件名被改名后指标归零: 改代码和改口径各试一次。\"\"\"\nimport random\n\nrandom.seed(3)\n\nROWS = 40_000\nUSERS = 9_000\n\nrows = []\nfor _ in range(ROWS):\n    uid = random.randrange(USERS)\n    old = random.random() < 0.55\n    rows.append((uid, \"answer_submit\" if old else \"answer_submit_v2\"))\n\ndef dau(ev_names):\n    return len({u for u, e in rows if e in ev_names})\n\nv1 = dau({\"answer_submit\"})\nv2 = dau({\"answer_submit_v2\"})\nboth = dau({\"answer_submit\", \"answer_submit_v2\"})\n\nprint(\"库里事件名分布: answer_submit=%d, answer_submit_v2=%d\"\n      % (sum(1 for _, e in rows if e == \"answer_submit\"),\n         sum(1 for _, e in rows if e == \"answer_submit_v2\")))\nprint(\"SQL 只认旧名  -> 日活 %d\" % v1)\nprint(\"SQL 只认新名  -> 日活 %d\" % v2)\nprint(\"两个名字都认  -> 日活 %d\" % both)\nprint(\"只认旧名时漏掉 %.1f%% 的用户\" % ((both - v1) * 100.0 / both))\nprint()\nprint(\"排查顺序: 先对齐口径(两个名字都算) 才恢复 %d, 再谈加索引/加缓存\" % both)",
+      "codeLang": "python",
+      "tips": [
+        "指标异常的第一问是「口径变了吗」，不是「查询慢了吗」：实测改名后只认旧名漏掉 7.1% 的用户，加索引完全无效。",
+        "把检查单固化成三步：口径对齐 -> 数据完整性 -> 性能优化，顺序不可交换。",
+        "两个事件名并存时用 IN 或映射表统一，并在埋点侧设弃用期限，别让旧名长期躺在库里。"
+      ],
+      "pitfalls": [
+        "看到指标下跌就去加索引/加缓存：这次实测查询变快了、指标一动不动，白改一轮还引入了缓存不一致的新问题。",
+        "只按「新名字」重算历史：新端上线前的历史数据全是旧名，重算会把过去的日活打成 0，正确做法是 IN (新旧) 或做事件名映射。"
+      ]
+    }
+  ]
+}

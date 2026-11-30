@@ -1,0 +1,83 @@
+{
+  "kp_id": "D3.14.4.001",
+  "sections": [
+    {
+      "title": "帧数加一，FIFO 的淘汰指针就换了一套轨迹",
+      "body": "FIFO 的实现是「帧数组 + 环形指针」，指针位置只由已经缺页的次数决定，与页面被访问的频次无关。所以帧数从 3 改成 4，不是简单多出一个空位：指针回绕周期变了，被淘汰的页面与访问序列之间的相位关系整个换了一套。\n\n经典 12 次引用串 `1 2 3 4 1 2 5 1 2 3 4 5` 上，3 帧缺页 9 次（命中 25.0%），4 帧缺页 10 次（命中 16.7%）——多给一帧，反而多一次缺页。\n\n翻下面代码打印的轨迹就能看到原因：4 帧时第 7 次引用 page 5，被淘汰的是 page 1，而 page 1 在第 8 次立刻要用；3 帧时同一步淘汰的是 page 4，page 4 直到第 11 次才出现。FIFO 眼里的「最老」是**装入时间**，它跟「谁马上要被用」没有任何关系，帧数一变，错位就换到别处发生。",
+      "code": "def fifo(ref, n):\n    \"\"\"帧数组 + 环形淘汰指针：指针位置只由缺页次数决定。\"\"\"\n    frames, ptr, faults, log = [], 0, 0, []\n    for p in ref:\n        if p in frames:\n            log.append((p, \"hit\", tuple(frames)))\n            continue\n        faults += 1\n        if len(frames) < n:\n            frames.append(p)\n            log.append((p, \"load\", tuple(frames)))\n        else:\n            out = frames[ptr]\n            frames[ptr] = p\n            ptr = (ptr + 1) % n\n            log.append((p, f\"evict {out}\", tuple(frames)))\n    return faults, log\n\nref = [1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5]\n# 实测：3 帧 faults=9 hit=25.0 pct；4 帧 faults=10 hit=16.7 pct\nfor n in (3, 4):\n    faults, log = fifo(ref, n)\n    print(f\"frames={n} faults={faults} hit={100 * (len(ref) - faults) / len(ref):.1f} pct\")\n    for p, act, st in log:\n        print(f\"   ref={p} {act:8s} {st}\")",
+      "codeLang": "python",
+      "tips": [
+        "想快速判断一个置换策略会不会出现异常，看它是否满足包含性质；FIFO 的全部问题就是它不满足。",
+        "调试置换逻辑时把「每步帧内容 + 淘汰了谁」都打出来，只看缺页总数看不到相位。",
+        "真实内核里几乎没有拿 FIFO 当页置换主策略的（Linux 用 active/inactive 双 LRU），Belady 异常更多出现在自己写的缓存队列、缓冲池、连接池淘汰逻辑里。"
+      ],
+      "pitfalls": [
+        "拿一个 3 帧的模拟就断言「扩容一定变差」：异常只在特定序列上出现，换条序列就消失。",
+        "把 FIFO 的 ptr 放进配置热更新路径：容量从 3 改 4 时指针不重置，线上会出现和模拟对不上的淘汰顺序。"
+      ]
+    },
+    {
+      "title": "包含性质：为什么 LRU 和 OPT 不可能异常",
+      "body": "LRU 和 OPT 满足**包含性质**（stack property）：任何时刻，n 帧下的驻留集一定是 n+1 帧下驻留集的子集。既然 n+1 帧能命中的一次访问，n 帧也必然命中，缺页数就只能随帧数单调不增，异常在数学上被排除。\n\nFIFO 不满足这条性质：它淘汰谁取决于装入时间，而装入时间本身依赖帧数，于是 n 帧和 n+1 帧的驻留集可能谁也不包含谁。\n\n同一串在 2~6 帧上的实测：FIFO 12 / 9 / 10 / 5 / 5，在 3→4 处反升；LRU 12 / 10 / 8 / 5 / 5；OPT 9 / 7 / 6 / 5 / 5。后两者一路不增，且 OPT 在每个帧数上都不高于 LRU——OPT 要预知未来，只能当下界参照，LRU 才是能落地的近似。\n\n这也解释了真实系统为什么看起来「免疫」：Linux 用 active/inactive 双链表近似 LRU，缺页时页面在两条链表之间升降，永远淘汰最冷的一端，天然带包含性质。",
+      "code": "def fifo(ref, n):\n    frames, ptr, faults = [], 0, 0\n    for p in ref:\n        if p in frames:\n            continue\n        faults += 1\n        if len(frames) < n:\n            frames.append(p)\n        else:\n            frames[ptr] = p\n            ptr = (ptr + 1) % n\n    return faults\n\ndef lru(ref, n):\n    frames, faults = [], 0\n    for p in ref:\n        if p in frames:\n            frames.remove(p)\n            frames.append(p)          # 命中也算一次使用，移到最近端\n            continue\n        faults += 1\n        if len(frames) < n:\n            frames.append(p)\n        else:\n            frames.pop(0)             # 淘汰最久未使用\n            frames.append(p)\n    return faults\n\ndef opt(ref, n):\n    frames, faults = [], 0\n    for i, p in enumerate(ref):\n        if p in frames:\n            continue\n        faults += 1\n        if len(frames) < n:\n            frames.append(p)\n            continue\n        far, victim = -1, frames[0]\n        for q in frames:\n            nxt = next((j for j in range(i + 1, len(ref)) if ref[j] == q), 10 ** 9)\n            if nxt > far:\n                far, victim = nxt, q\n        frames[frames.index(victim)] = p\n    return faults\n\nref = [1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5]\n# 实测：FIFO 12/9/10/5/5（3->4 反升）；LRU 12/10/8/5/5；OPT 9/7/6/5/5\nprint(\"frames  FIFO  LRU  OPT\")\nfor n in range(2, 7):\n    print(f\"{n:6d} {fifo(ref, n):5d} {lru(ref, n):4d} {opt(ref, n):4d}\")",
+      "codeLang": "python",
+      "tips": [
+        "判据一句话：淘汰决策只依赖「使用顺序」的是栈式算法；依赖「帧数」的（FIFO）不是。",
+        "OPT 的数字只能当理论下界，不要拿它当验收目标。",
+        "「LRU 不会有 Belady 异常」成立，但 LRU 在循环扫描上会退化到接近 0 命中，那是另一个问题。"
+      ],
+      "pitfalls": [
+        "把「FIFO 会异常」读成「FIFO 平均更差」：随机游走序列上异常只占 0.09% 的组合，多数场景下两者的差距来自别的原因。",
+        "认为 Clock / second-chance 是 FIFO 的变种所以也会异常：它带引用位，行为介于 FIFO 与 LRU 之间，不能直接套 FIFO 的结论。"
+      ]
+    },
+    {
+      "title": "异常的结构条件：循环恰好比容量多一页",
+      "body": "我把 2000 条随机游走序列（8 页、长 150）放在 4 组帧数上逐一对比，只有 7/8000 = 0.09% 的组合出现「多一帧反而多缺页」。所以异常不是随机噪声，它有明确的结构条件：访问序列必须在「比帧数多 1 的循环」上恰好错位，环形指针才会每次都踩在马上要用的那一页上。\n\n把结构固定下来，异常就稳定复现：12 元素的经典序列重复 10 遍，3 帧命中 25.0%，4 帧命中 16.7%，差距随重复次数线性放大。\n\n比异常本身更值得防的是同一机制的极端形态——相位锁死。10 页循环扫描时，帧数 3 到 9 的命中率全是 0.0%，到 10 帧才跳到 95.0%。差一帧不是「差一点」，而是从全 miss 到几乎全中。判断线上有没有踩到它，只看容量等于工作集减一时那段命中率曲线有没有断崖。",
+      "code": "import random\n\ndef fifo_faults(ref, n):\n    frames, ptr, f = [], 0, 0\n    for p in ref:\n        if p in frames:\n            continue\n        f += 1\n        if len(frames) < n:\n            frames.append(p)\n        else:\n            frames[ptr] = p\n            ptr = (ptr + 1) % n\n    return f\n\ndef hit_rate(ref, n):\n    return 100.0 * (len(ref) - fifo_faults(ref, n)) / len(ref)\n\nrandom.seed(5150)\n\ndef walk(npages, length):\n    cur, ref = random.randrange(npages), []\n    for _ in range(length):\n        cur = min(npages - 1, max(0, cur + random.randint(-1, 1)))\n        ref.append(cur)\n    return ref\n\n# 1) 随机游走序列上，多一帧反而多缺页的比例\nT = 2000\nrefs = [walk(8, 150) for _ in range(T)]\nanomalies = pairs = 0\nfor m in (2, 3, 4, 5):\n    pairs += T\n    anomalies += sum(1 for r in refs if fifo_faults(r, m + 1) > fifo_faults(r, m))\n# 实测：7/8000 = 0.09 pct\nprint(f\"random walks : {anomalies}/{pairs} = {100.0 * anomalies / pairs:.2f} pct\")\n\n# 2) 把结构固定下来：经典序列重复 10 遍\nclassic = [1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5] * 10\n# 实测：frames3 hit=25.0 pct，frames4 hit=16.7 pct\nprint(f\"classic x10  : frames3 hit={hit_rate(classic, 3):.1f} pct  frames4 hit={hit_rate(classic, 4):.1f} pct\")\n\n# 3) 相位锁死：循环扫描 10 页，帧数从 3 加到 11\nloop = 10\nscan = [i % loop for i in range(20 * loop)]\n# 实测：3..9 帧全部 0.0 pct，10 帧起 95.0 pct\nprint(\"cycle 10 pages, hit rate by frames:\")\nprint(\"  \" + \" \".join(f\"{n}:{hit_rate(scan, n):.1f}\" for n in range(3, 12)))",
+      "codeLang": "python",
+      "tips": [
+        "验收扩容别只看平均命中率，要看「容量 − 工作集」为 −1 和 0 这两个点附近的曲线。",
+        "需要抗扫描污染就用 LRU / CLOCK，或者带 scan resistance 的 2Q、SLRU。",
+        "模拟罕见现象必须固定 seed，否则别人复现不出你贴的数字。"
+      ],
+      "pitfalls": [
+        "用几十条随机序列去「证明」FIFO 有没有异常：实测比例 0.09%，样本不够时结论很容易反过来。",
+        "拿平均命中率验收扩容：平均值会把某个容量点上的 0 命中摊平，问题留到线上才暴露。",
+        "把「异常」当成唯一风险：实测里真正让命中率归零的是相位锁死，而不是某一对帧数之间的微小回退。"
+      ]
+    },
+    {
+      "title": "帧从哪来：页表、缺页与 mmap 的第一遍",
+      "body": "Belady 异常里的「帧」是内核的物理页框，不是进程能 malloc 的东西。用户态手里只有 fd 和 mmap 映射出来的地址区间，而它们在内核里落到同一批对象上：`os.stat(path)` 与 `os.fstat(fd)` 拿到的是同一个 inode 号（实测两个号完全相同），因为路径和 fd 最终都指到同一个 inode，区别只在路径要先过 dentry 缓存。\n\n`mmap` 只是建立一段 VMA，页框并不预先分配；真正的分配发生在你第一次触碰那一页的时候，这就是缺页。实测 8 MiB 文件按 4 KiB 逐页触碰：2048 页触发 2052 次缺页（多出的几次是解释器自身的抖动），本机一次实测 1.94 ms；第二遍同样 2048 次触碰，缺页增量是 **0**，耗时 0.17 ms。页表项建好之后，同一段循环快了一个数量级。\n\n所以「帧够不够」这件事，用户态唯一能直接数到的证据就是缺页计数：它把页表项、物理页框、换页策略三者压成了一个数字。Belady 讨论的置换，就发生在这个数字增长的那条路径上。",
+      "code": "import ctypes, mmap, os, shutil, tempfile, time\nfrom ctypes import wintypes\n\nclass PMC(ctypes.Structure):                      # PROCESS_MEMORY_COUNTERS\n    _fields_ = [(\"cb\", wintypes.DWORD), (\"PageFaultCount\", wintypes.DWORD),\n                (\"PeakWorkingSetSize\", ctypes.c_size_t), (\"WorkingSetSize\", ctypes.c_size_t),\n                (\"QuotaPeakPagedPoolUsage\", ctypes.c_size_t), (\"QuotaPagedPoolUsage\", ctypes.c_size_t),\n                (\"QuotaPeakNonPagedPoolUsage\", ctypes.c_size_t), (\"QuotaNonPagedPoolUsage\", ctypes.c_size_t),\n                (\"PagefileUsage\", ctypes.c_size_t), (\"PeakPagefileUsage\", ctypes.c_size_t)]\n\nK32 = ctypes.WinDLL(\"kernel32\", use_last_error=True)\nPSAPI = ctypes.WinDLL(\"psapi\", use_last_error=True)\nK32.GetCurrentProcess.restype = wintypes.HANDLE\nPSAPI.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(PMC), wintypes.DWORD]\nHANDLE = K32.GetCurrentProcess()\n\ndef page_faults():\n    c = PMC()\n    c.cb = ctypes.sizeof(PMC)\n    PSAPI.GetProcessMemoryInfo(HANDLE, ctypes.byref(c), c.cb)\n    return c.PageFaultCount\n\nPAGE, SIZE = 4096, 8 * 1024 * 1024\ntmp = tempfile.mkdtemp(prefix=\"pgfault_\")\ntry:\n    path = os.path.join(tmp, \"data.bin\")\n    with open(path, \"wb\") as f:\n        f.write(os.urandom(SIZE))\n\n    # 路径和 fd 在内核里落到同一个 inode：实测两个号相同\n    fd = os.open(path, os.O_RDONLY | getattr(os, \"O_BINARY\", 0))\n    try:\n        a, b = os.stat(path), os.fstat(fd)\n    finally:\n        os.close(fd)\n    print(f\"st_ino stat={a.st_ino} fstat={b.st_ino} same={a.st_ino == b.st_ino}\")\n\n    # 实测：2048 页触发 2052 次缺页；第二遍 0 次（本机一次实测 1.94 ms 对 0.17 ms）\n    with open(path, \"rb\") as f:\n        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:\n            f0, t0 = page_faults(), time.perf_counter()\n            s = 0\n            for off in range(0, SIZE, PAGE):\n                s += m[off]\n            f1, t1 = page_faults(), time.perf_counter()\n            for off in range(0, SIZE, PAGE):\n                s += m[off]\n            f2, t2 = page_faults(), time.perf_counter()\n    print(f\"pages={SIZE // PAGE} first-pass faults={f1 - f0} {1000 * (t1 - t0):.2f} ms\")\n    print(f\"second-pass faults={f2 - f1} {1000 * (t2 - t1):.2f} ms\")\n    print(f\"per-page first-pass cost={1e6 * (t1 - t0) / (SIZE // PAGE):.2f} us\")\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "想确认文件是否已在页缓存：跑两遍，看第二遍的缺页增量是不是 0。",
+        "换页策略只在缺页路径上生效，命中时连内核都不进，别指望调策略改善命中路径。",
+        "长期持有就用 `os.fstat`：路径可能被替换，fd 不会。"
+      ],
+      "pitfalls": [
+        "把 minor fault 的成本（本机 0.94 µs/页）当成换页成本报给业务方：一旦真要读盘，量级差两个数量级以上。",
+        "mmap 的长度按当时的文件大小取整，文件后来被截断，再访问已不存在的页会直接抛异常（POSIX 上是 SIGBUS），而不是读到 0。",
+        "把缺页计数直接当成「页框不足」的证据：同样 2048 次触碰，第二遍是 0 次缺页——缺页只说明页表项还没建，不说明帧不够。"
+      ]
+    },
+    {
+      "title": "一次缺页和一次系统调用各值多少钱",
+      "body": "有了「每页多少钱」，才能把多出来的那一次缺页换算成预算。同一个 8 MiB 文件、三条路径实测：2048 次 `os.read(4096)` 用 9.75 ms（4.76 µs/页，2048 次系统调用）；一次 `os.read(8MiB)` 用 2.89 ms（1.41 µs/页，1 次系统调用加一次 8 MiB 拷贝）；mmap 逐页触碰 1.87 ms（0.91 µs/页，0 次 read 系统调用、2048 次缺页）。\n\n可复算的差值：把 2048 次小 read 换成 1 次大 read，省下 6.86 ms，摊到每次系统调用约 3.3 µs；mmap 再省掉那一次 8 MiB 拷贝。再看纯系统调用的底价——`os.stat` 5.03 µs/次，同进程 `dict.get` 0.03 µs/次，差 157 倍：即使 inode 全在缓存里，一次进内核再出来的门票也值 150 次内存查表。\n\n按 0.91 µs/页记预算：一台每秒触碰 1e6 页的服务，每页多一次缺页就是每秒多 0.91 s 的 CPU 时间。异常本身很罕见，但放到吞吐量上一点都不便宜——这也是为什么扩容前要先测容量曲线，而不是先加内存。",
+      "code": "import mmap, os, shutil, tempfile, time\n\nPAGE, SIZE = 4096, 8 * 1024 * 1024\nNP = SIZE // PAGE\nBIN = getattr(os, \"O_BINARY\", 0)\ntmp = tempfile.mkdtemp(prefix=\"iocost_\")\ntry:\n    path = os.path.join(tmp, \"f.bin\")\n    with open(path, \"wb\") as f:\n        f.write(os.urandom(SIZE))\n\n    fd = os.open(path, os.O_RDONLY | BIN)\n    try:\n        t0 = time.perf_counter()\n        for _ in range(NP):\n            os.read(fd, PAGE)\n        t1 = time.perf_counter()\n        os.lseek(fd, 0, 0)\n        buf = os.read(fd, SIZE)\n        t2 = time.perf_counter()\n    finally:\n        os.close(fd)\n    with open(path, \"rb\") as f:\n        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:\n            t3 = time.perf_counter()\n            for off in range(0, SIZE, PAGE):\n                m[off]\n            t4 = time.perf_counter()\n\n    # 本机一次实测：4.76 / 1.41 / 0.91 us/页，系统调用 2048 / 1 / 0\n    print(f\"read 4KB x {NP} : {1000 * (t1 - t0):6.2f} ms = {1e6 * (t1 - t0) / NP:5.2f} us/page syscalls={NP}\")\n    print(f\"read 8MiB x 1   : {1000 * (t2 - t1):6.2f} ms = {1e6 * (t2 - t1) / NP:5.2f} us/page syscalls=1 bytes={len(buf)}\")\n    print(f\"mmap touch      : {1000 * (t4 - t3):6.2f} ms = {1e6 * (t4 - t3) / NP:5.2f} us/page syscalls=0\")\n\n    N = 20000\n    t5 = time.perf_counter()\n    for _ in range(N):\n        os.stat(path)\n    t6 = time.perf_counter()\n    d = {}\n    for _ in range(N):\n        d.get(\"k\")\n    t7 = time.perf_counter()\n    # 实测：stat 5.03 us/call，dict.get 0.03 us/call，比值 157x\n    print(f\"os.stat x {N} : {1e6 * (t6 - t5) / N:5.2f} us/call\")\n    print(f\"dict.get x {N}: {1e6 * (t7 - t6) / N:5.2f} us/call\")\n    print(f\"ratio: {(t6 - t5) / (t7 - t6):.0f}x\")\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "换算模板：多余缺页数 × 每页成本 × 每秒页数 = 每秒浪费，先测每页成本再谈策略。",
+        "批量 IO 的收益主要在砍系统调用次数，不在砍字节数。",
+        "mmap 省的是拷贝和系统调用，不是磁盘 IO——文件本来不在页缓存里时，缺页照样要去读盘。"
+      ],
+      "pitfalls": [
+        "`os.open` 忘了 `O_BINARY`：Windows CRT 的文本模式把 0x1A 当文件结束符，实测同一个 8 MiB 文件只读到 9 字节（第一个 0x1A 就在偏移 9），现场表现像「文件被截断」。",
+        "把 `mmap` 挂在长生命周期对象上却从不 `close`：句柄和映射都不释放，Windows 上连临时文件都删不掉，表现为 PermissionError。",
+        "拿「一次 read 8 MiB 的总时间 ÷ 页数」当每页系统调用成本，会把 8 MiB 拷贝的成本算进系统调用里。"
+      ]
+    }
+  ]
+}

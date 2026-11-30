@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.14.21.001",
+  "sections": [
+    {
+      "title": "填充字节是对齐约束的直接产物",
+      "body": "对齐不是编译器优化，而是一条**地址必须整除**的硬约束：一个 8 字节的字段，起始偏移必须是 8 的倍数；4 字节字段必须是 4 的倍数。不满足时编译器只有两个选择——插填充字节，或者让这条指令跨两个总线周期。它选了前者，代价就变成了内存。\n\n打开 Python 的 `struct` 就能看见这条约束的两副面孔：`'='` 前缀是标准大小、**不对齐**，`'@'` 是原生大小、**按本机对齐**。同样两个字段 `b`（1 字节）和 `q`（8 字节），标准大小是 9，原生大小是 16——多出来的 7 个字节一个信息都没装，纯粹为了让 `q` 落在 8 的倍数上。\n\n用 `ctypes` 把偏移打出来更直观：`flag` 在 0，`seq` 在 8，中间空着的 1 到 7 就是填充。这个结构体 `sizeof` 是 16，而字段真实占用只有 9——**四成以上的字节是空的**。凡是走二进制协议、写文件格式、做共享内存的地方，这 7 个字节都会变成线上流量和磁盘占用；反过来 `'='` 打包的 9 字节在 x86 上照样能读，只是每条指令要多做一次拆分访问换回来。",
+      "code": "import struct, ctypes\n\nprint(\"standard '=bq'\", struct.calcsize(\"=bq\"))\nprint(\"native   '@bq'\", struct.calcsize(\"@bq\"))\n\nclass Header(ctypes.Structure):\n    _fields_ = [(\"flag\", ctypes.c_char), (\"seq\", ctypes.c_int64)]\n\nprint(\"sizeof\", ctypes.sizeof(Header))\nfor name, _ in Header._fields_:\n    off = getattr(Header, name).offset\n    print(\"  field\", name, \"offset\", off)\nprint(\"padding after flag\", Header.seq.offset - 1)\n# 实跑输出: standard 9 / native 16 / sizeof 16 / flag 0 / seq 8 / padding 7",
+      "codeLang": "python",
+      "tips": [
+        "跨进程、跨机器、落盘的二进制格式一律用 `'<'` 或 `'>'` 显式指定字节序，顺带获得无填充语义；`'@'` 只适合本进程内的一次性解析。",
+        "`struct.calcsize()` 是唯一可靠的尺寸来源，手算 1 + 8 = 9 在原生对齐下是错的。",
+        "对齐要求随架构变化：x86-64 要求 8 字节字段 8 字节对齐，某些 32 位 ARM 上 `double` 只要求 4 字节，所以本机测到的 16 不能写死进协议。"
+      ],
+      "pitfalls": [
+        "用 `'@bq'` 序列化后发给另一台机器或另一个语言实现：对方按 9 字节解析，读到的是填充字节而不是数据，表现为字段整体错位、后面的值全变成垃圾。",
+        "以为 `ctypes.sizeof` 等于各字段尺寸之和：本例 1 + 8 = 9，实际 16，按 9 去分配 buffer 会少 7 字节，越界写。",
+        "在 Python 里用 `bytes` 切片手工解析二进制帧时忘掉填充，偏移写死成 1 而不是 8，只有遇到 `seq` 超过 255 的样本才暴露。"
+      ]
+    },
+    {
+      "title": "字段顺序决定结构体大小，对齐数从大到小排",
+      "body": "填充的大小不取决于字段有多少，而取决于**它们怎么排**。同样三个字段（1 字节、8 字节、4 字节），声明顺序不同，`sizeof` 就是 24 和 16 两个值。\n\n算一遍就明白：小的在前时，`flag` 占 0 号字节，`seq` 要 8 的倍数，于是 1 到 7 全部填掉，`seq` 在 8 到 15，`uid` 在 16 到 19，最后整个结构体还要补齐到最大对齐数 8 的倍数，再补 4 个字节，总共 24。把最大的放最前面时，`seq` 占 0 到 7，`uid` 占 8 到 11，`flag` 占 12，尾部补 3 个字节，总共 16——**零内部填充**。\n\n差出来的 8 个字节不是 8 个字节的事：一百万条记录就是 8,000,000 字节，约 7.6 MiB。而且填充越多，同样的缓存能装的记录越少，遍历时的缓存未命中率同步上升。所以内存里长期驻留的数组应该按对齐数从大到小排，落盘的格式则按可读性和兼容性排——两者不冲突，转换逻辑写在一个构造函数里就行。",
+      "code": "import ctypes\n\nclass Bad(ctypes.Structure):\n    _fields_ = [(\"flag\", ctypes.c_char), (\"seq\", ctypes.c_int64),\n                (\"uid\", ctypes.c_int32)]\n\nclass Good(ctypes.Structure):\n    _fields_ = [(\"seq\", ctypes.c_int64), (\"uid\", ctypes.c_int32),\n                (\"flag\", ctypes.c_char)]\n\nN = 1_000_000\nfor cls in (Bad, Good):\n    print(cls.__name__, \"size\", ctypes.sizeof(cls),\n          \"x1M =\", ctypes.sizeof(cls) * N, \"bytes\")\nprint(\"wasted\", (ctypes.sizeof(Bad) - ctypes.sizeof(Good)) * N, \"bytes\")\n# 实跑输出: Bad 24 / Good 16 / 24000000 / 16000000 / wasted 8000000",
+      "codeLang": "python",
+      "tips": [
+        "排序规则只有一条：按字段的对齐数（通常等于自身大小）从大到小声明，填充自然归零。",
+        "结构体总大小一定是最大对齐数的整数倍，所以尾部填充无法通过重排消除——16 已经是这个字段组合的下限。",
+        "需要和 C 侧 `struct` 二进制兼容时，不要重排字段，改用 `__attribute__((packed))` 或显式填充字段，并把字节序写死。"
+      ],
+      "pitfalls": [
+        "只看到 `sizeof` 从 24 变 16 就以为省了 33% 内存：如果这些结构体是逐个 `malloc` 分配的，每条还有分配器头和 16 字节对齐，实际省下的比例远没有 33% 那么高。",
+        "为了省内存把字段重排，却忘了同时改 `struct.pack` 的格式串和磁盘上已有的旧数据，老文件全部解析失败，且没有任何报错——只是数值全错。",
+        "把 `bool` 和 `char` 混排后以为它们是 1 字节对齐，实测某些 ABI 下 `bool` 是 1 字节但枚举是 4 字节，重排后仍然有洞。"
+      ]
+    },
+    {
+      "title": "对齐买的是访存次数，付的是内存",
+      "body": "对齐真正的收益不在字节数，在**访存次数**。CPU 不以字节为单位从内存取数，一次取 64 字节的缓存行；如果一条 8 字节的字段横跨两行，这次访问就要两次行填充。\n\n下面这个模型不测时间，只数次数：把 1000 条记录按各自布局铺进地址空间，对每个字段算出它落在哪一行，统计起止行不同的访问。13 字节打包布局共 13000 字节、204 行，但有 157 次访问跨行；16 字节对齐布局 16000 字节、250 行，跨行 0 次。也就是说，打包版省下 46 行（2944 字节）的流量，代价是 3000 次字段访问里有 5.2% 要多付一次行填充。\n\n这就是取舍的全部：**打包省带宽，对齐省访问**。顺序扫描时硬件预取器会把第二条行提前拉进来，跨行的代价基本被摊平，此时打包更划算；随机访问（哈希表、B 树节点、索引寻址）时每次跨行都是实打实的两次未命中，对齐明显更好。所以同一份数据在磁盘上打包、在内存索引里对齐，是很常见的做法。",
+      "code": "LINE = 64\nPAGE = 4096\nN = 1000\nlayouts = {\n    \"packed 13B\": (13, [(0, 1), (1, 8), (9, 4)]),\n    \"aligned 16B\": (16, [(0, 8), (8, 4), (12, 1)]),\n}\nfor name, (stride, fields) in layouts.items():\n    lines = set()\n    straddle = 0\n    for i in range(N):\n        for off, size in fields:\n            start = i * stride + off\n            a, b = start // LINE, (start + size - 1) // LINE\n            lines.add(a)\n            lines.add(b)\n            if a != b:\n                straddle += 1\n    total = N * stride\n    print(name, \"bytes\", total, \"lines\", len(lines),\n          \"pages\", -(-total // PAGE), \"straddle\", straddle)\n# packed 13B  bytes 13000  lines 204  pages 4  straddle 157\n# aligned 16B bytes 16000  lines 250  pages 4  straddle 0",
+      "codeLang": "python",
+      "tips": [
+        "缓存行不一定都是 64 字节（部分 ARM 是 128），但“按 64 设计、用 `getconf` 或 CPU 手册校准”是稳妥做法。",
+        "跨行之外还有跨页：一条记录跨越 4 KiB 页边界时多一次 TLB 查询，随机访问大数组时这项开销比行填充更贵。",
+        "判断该用哪种布局，看访问模式是顺序还是随机，而不是看哪个 `sizeof` 更小。"
+      ],
+      "pitfalls": [
+        "把 `bytes` 切片当结构体数组用（`buf[i*13:(i+1)*13]`），每次切片都新建对象并复制 13 字节，实测比对齐布局慢一个数量级——问题不在对齐，而在复制。",
+        "以为对齐布局一定更快：顺序全量扫描时打包版更省带宽，实测可能反超，必须按真实访问模式测。",
+        "只优化单个结构体的对齐，却让记录起始地址本身没有按 8 对齐（例如从 `bytearray` 的奇数偏移开始），所有字段的相对偏移全部失效。"
+      ]
+    },
+    {
+      "title": "Python 对象同样有头部对齐和填充",
+      "body": "C 里的对齐规则在 Python 里同样成立，只是藏得更深。每个 Python 对象都以 16 字节的 `PyObject` 头开头（8 字节引用计数 + 8 字节类型指针），头部按 8 字节对齐，所以对象地址一定能被 8 整除——这是分配器给用户态视图的保证，也是 `id()` 出来永远是 8 的倍数的原因。\n\n实测几个具体数字：`int 0` 是 28 字节（16 字节头 + 8 字节变长长度 + 4 字节数字），`float 0.0` 是 24 字节（16 字节头 + 8 字节 double），多出来的零头都是对齐补齐；一个普通实例是 48 字节，可它的 `__dict__` 单独又是 296 字节——**三个属性花了 344 字节，其中 296 字节是哈希表本身**。换成 `__slots__` 后实例是 56 字节：注意它比 48 **更大**，因为三个槽内联进了对象体、还要补齐对齐；真正省下的是那整张 296 字节的字典。一百万个实例就是 (48 + 296) - 56 = 288 字节，合计 288,000,000 字节（约 274 MiB）。\n\n再加上 CPython 循环 GC 的 16 字节头，一个 48 字节的实例实际占 64 字节，正好一条缓存行——这不是巧合，分配器就是按对齐粒度切块的。",
+      "code": "import sys\n\nclass WithDict:\n    def __init__(self):\n        self.a, self.b, self.c = 1, 2, 3\n\nclass WithSlots:\n    __slots__ = (\"a\", \"b\", \"c\")\n    def __init__(self):\n        self.a, self.b, self.c = 1, 2, 3\n\nx, y = WithDict(), WithSlots()\nprint(\"dict-based obj\", sys.getsizeof(x))\nprint(\"its __dict__\", sys.getsizeof(x.__dict__))\nprint(\"slots obj\", sys.getsizeof(y))\nprint(\"int 0\", sys.getsizeof(0), \"float 0.0\", sys.getsizeof(0.0))\nprint(\"x1M extra\", (sys.getsizeof(x) + sys.getsizeof(x.__dict__)\n                     - sys.getsizeof(y)) * 1_000_000)\n# dict-based obj 48 / its __dict__ 296 / slots obj 56 / int 0 28 float 0.0 24 / x1M extra 288000000",
+      "codeLang": "python",
+      "tips": [
+        "`sys.getsizeof` 只算对象自身，不含它引用的容器内容；量“一个对象带不带字典”要分别取两次再相加。",
+        "`__slots__` 的收益来自消掉 `__dict__`，不是让单个对象变小——对象体反而可能变大。",
+        "只读属性多、实例上千万的热点类才值得上 `__slots__`；属性数量少于 3 个时，字典的整体开销可能还没对齐填充大。"
+      ],
+      "pitfalls": [
+        "以为 `__slots__` 一定让对象更小：实测 56 比 48 大 8 字节，只按单个对象大小评估会得出错误结论。",
+        "给 `__slots__` 的类动态加属性：运行时报 `AttributeError: 'WithSlots' object has no attribute 'd'`，而且很多序列化库（如旧版 `pickle`、`json` 的 `__dict__` 路径）会静默丢字段。",
+        "用 `sys.getsizeof` 的差值当内存收益：分配器按 16 字节粒度向上取整、还有 GC 头，实际占用常常比 `getsizeof` 的结果大 16 到 32 字节。"
+      ]
+    },
+    {
+      "title": "真实故障：把页大小当映射粒度、把填充当数据",
+      "body": "对齐假设写错时，最先炸的往往不是性能，是**跨平台**。\n\n第一类：把页大小当映射粒度。Linux 上 `mmap` 的 offset 只要是 4096 的倍数就行，代码搬到 Windows 上，offset 4096 直接 `OSError` 1132（`ERROR_MAPPED_ALIGNMENT`），65536 才通得过。原因是 Windows 的文件映射按 64 KiB 的分配粒度切分，`mmap.ALLOCATIONGRANULARITY` 就是 65536，而 `mmap.PAGESIZE` 是 4096——两个常量差 16 倍，混用必然出错。\n\n第二类更隐蔽：填充字节被当成数据解析。用 `'@bq'` 打出 16 字节，再用 `'=bq'` 读前 9 个字节，`flag` 依然是 7，而 `seq` 从 2 的 40 次方变成了 **0**——没有异常，没有告警，只有值错了。因为标准布局从偏移 1 开始取那 8 个字节，取到的全是填充的零。\n\n这类 bug 的可怕之处在于它**只在特定取值下暴露**：小数值的低位字节刚好落在偏移 1 到 8 里时看起来是对的，一旦数值高到某些字节非零，就突然错乱，而 `=bq` 这边从头到尾都不会抛异常。所以二进制协议的第一条纪律是：格式串一个字都不能凭习惯写。",
+      "code": "import mmap, os, struct, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"align_\")\ntry:\n    p = os.path.join(d, \"blob.bin\")\n    with open(p, \"wb\") as f:\n        f.write(b\"\\x00\" * 200_000)\n    print(\"ALLOCATIONGRANULARITY\", mmap.ALLOCATIONGRANULARITY)\n    print(\"PAGESIZE\", mmap.PAGESIZE)\n    fd = os.open(p, os.O_RDONLY)\n    for off in (4096, 65536):\n        try:\n            m = mmap.mmap(fd, 4096, access=mmap.ACCESS_READ, offset=off)\n            print(\"offset\", off, \"-> OK, first byte\", m[0])\n            m.close()\n        except (OSError, ValueError) as e:\n            print(\"offset\", off, \"->\", type(e).__name__,\n                  \"winerror\", getattr(e, \"winerror\", None))\n    os.close(fd)\n\n    std = struct.pack(\"=bq\", 7, 1 << 40)\n    nat = struct.pack(\"@bq\", 7, 1 << 40)\n    print(\"std len\", len(std), \"native len\", len(nat))\n    print(\"native parsed as standard ->\", struct.unpack(\"=bq\", nat[:9]))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n# ALLOCATIONGRANULARITY 65536 / PAGESIZE 4096\n# offset 4096 -> OSError winerror 1132 / offset 65536 -> OK, first byte 0\n# std len 9 native len 16 / native parsed as standard -> (7, 0)",
+      "codeLang": "python",
+      "tips": [
+        "判断映射偏移是否合法只看 `ALLOCATIONGRANULARITY`，不要用 `PAGESIZE`，两者在 Windows 上差 16 倍。",
+        "二进制协议的格式串统一加显式前缀 `'<'` 或 `'>'`，既固定字节序又消除填充，评审时一眼能看出有没有漏。",
+        "解析前先用 `struct.calcsize` 校验帧长，长度对不上立刻抛错，比等到字段错位再查便宜得多。"
+      ],
+      "pitfalls": [
+        "写死 `offset=4096` 做分块映射：Linux 能跑、Windows 上第一次调用就 `OSError 1132`，而且错误信息是本地化文本，日志里常是乱码，很难搜到原因。",
+        "用 `'@'` 序列化、用 `'='` 反序列化（或反过来）：2 的 40 次方被静默解析成 0，测试用 1、2、3 这种小值永远发现不了。",
+        "以为填充字节一定是 0：某些编译器和 `memset` 优化下填充是残留值，把整个结构体 `memcmp` 比较会出现“内容相同却不相等”的诡异结果。"
+      ]
+    }
+  ]
+}

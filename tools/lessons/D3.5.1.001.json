@@ -1,0 +1,88 @@
+{
+  "kp_id": "D3.5.1.001",
+  "sections": [
+    {
+      "title": "拖库之后才算账：攻击者的分母是每秒算多少次，不是你的 CPU",
+      "body": "要算的账只有一条：攻击者拿到库后**离线算一次摘要要多久**。分母是攻击者的机器，不是你服务器的性能。本机实测：sha256 **每秒 170 万~200 万次**、md5 160 万~180 万次，而 pbkdf2-600k 只有 **每秒 3.7~4.5 次**——同一台机器，差近 40 万倍。\n\n换成候选空间就有了时间：6 位纯数字（10^6）在 sha256 下 **0.5~0.6 秒**跑完，在 pbkdf2 下要 **2.5~3.1 天**；8 位小写字母加数字（36^8 = 2,821,109,907,456）在 sha256 下 **16~19 天**，pbkdf2 下 **2.0 万~2.4 万年**。\n\n裸哈希还有一个放大器：三个账号用同一个口令 `123456`，库里只有 **1 个**不同摘要。撞库表按摘要反查，所以攻破一个口令的实际产出是 N 个账号。\n\n因果链是：明文或快哈希入库 -> 拖库即等于拿到明文 -> 攻击者拿同一批口令去撞别的站（用户复用）-> 你的成本是全员强制改密、加风控和处理工单，落在不相关的业务上。不做慢哈希，省下的只是每次登录几毫秒。",
+      "code": "import hashlib, time\n\ndef rate(fn, n):\n    t0 = time.perf_counter()\n    for i in range(n):\n        fn(i)\n    return n / (time.perf_counter() - t0)\n\nplain = b\"123456\"\n# 三个账号口令相同，裸 sha256 入库\ndigests = {hashlib.sha256(plain).hexdigest() for _ in range(3)}\nprint(\"3 users, same password -> distinct digests:\", len(digests))\nprint(\"digest[:16] =\", sorted(digests)[0][:16])\n\nr_md5 = rate(lambda i: hashlib.md5(plain).digest(), 200_000)\nr_sha = rate(lambda i: hashlib.sha256(plain).digest(), 200_000)\nr_pbk = rate(lambda i: hashlib.pbkdf2_hmac(\"sha256\", plain, b\"saltsalt\", 600_000), 4)\nprint(f\"md5 {r_md5:,.0f}/s   sha256 {r_sha:,.0f}/s   pbkdf2-600k {r_pbk:.2f}/s\")\n\ndef human(s):\n    for unit, div in ((\"s\", 1), (\"min\", 60), (\"h\", 3600), (\"d\", 86400), (\"y\", 31536000)):\n        if s < div * 60 or unit == \"y\":\n            return f\"{s / div:,.1f} {unit}\"\n    return f\"{s:.0f} s\"\n\n# 6 位纯数字 10**6 个候选；8 位小写字母+数字 36**8 个候选\nfor name, space in ((\"6-digit PIN\", 10**6), (\"8-char a-z0-9\", 36**8)):\n    print(f\"{name:14} space={space:>14,}  sha256={human(space / r_sha):>12}  pbkdf2={human(space / r_pbk):>12}\")",
+      "codeLang": "python",
+      "tips": [
+        "把「安全」换算成「攻击者每秒能算多少次」才有可比的数字：本机 sha256 170 万~200 万/s，pbkdf2-600k 3.7~4.5/s，差近 40 万倍。",
+        "口令空间比算法更决定成败：6 位数字只有 10^6 个候选，任何快哈希都撑不住，加什么盐都救不回来。",
+        "破解时间用 `候选数 / 每秒次数` 算；字典只决定尝试顺序，不改变总量，别拿「字典里没有这个口令」当防线。"
+      ],
+      "pitfalls": [
+        "用 sha256 再加个盐存口令就以为安全了：加盐只打掉彩虹表和「一片同摘要」，爆破速度仍是 190 万/s 量级，6 位数字 1 秒内出结果。",
+        "把摘要写进日志或导出 CSV 当「脱敏」：`8d969eef...` 这类值一查表就还原成 123456，等于没脱敏。",
+        "只给新用户加盐迁移、老用户留裸哈希：两种格式共存时攻击者只攻老格式那批，而它们往往是最早注册、权限最高的账号。"
+      ]
+    },
+    {
+      "title": "盐与 pepper：把「算一次命中一片」逼回「一人算一次」",
+      "body": "盐解决的是「一次计算命中多个账号」。1000 个账号用同一个口令 `123456`，实测：无盐时库里只有 **1** 个不同摘要；每个账号配 16 字节随机盐，变成 **1000** 个；把盐压到 1 字节，只剩 **247~255** 个不同值——1000 个账号落进两三百个桶，算一次平均换到 **3.9~4.0** 个账号。\n\n所以盐的两个要求是**唯一**和**够长**，不是「保密」：盐本来就要和摘要一起入库，攻击者看得见。短盐的危害不在强度，在桶数。\n\npepper 是另一层：`stored = HMAC(pepper, kdf(pw, salt))`，pepper 只放环境变量或 KMS，不入库。只有库的攻击者连「这个猜测对不对」都无法验证——实测 2000 个随机 pepper 命中 **0** 次，剩下的路是把 2^256 的密钥空间也爆破一遍。\n\npepper 丢失或轮换时全部摘要得重算，所以要么留 key id 做多版本，要么接受全员重置口令。加盐之后每个账号都是独立一次计算，攻击者的成本从 1 变成 N，你的成本只是每次登录多拼 16 字节。",
+      "code": "import hashlib, hmac, secrets\n\nN = 1000\npw = b\"123456\"\n# 迭代 1 次的 pbkdf2 代表「一次哈希」，本节只看桶数，不看慢哈希强度\nno_salt = {hashlib.sha256(pw).hexdigest() for _ in range(N)}\nsalt16 = {hashlib.pbkdf2_hmac(\"sha256\", pw, secrets.token_bytes(16), 1).hex() for _ in range(N)}\nsalt1 = {hashlib.sha256(pw + bytes([secrets.randbelow(256)])).hexdigest() for _ in range(N)}\nprint(f\"users={N}  no-salt distinct={len(no_salt)}  16B-salt distinct={len(salt16)}  1B-salt distinct={len(salt1)}\")\nprint(f\"1B salt: {N} accounts collapse to {len(salt1)} buckets -> work ratio {N / len(salt1):.1f}x\")\n\nPEPPER = secrets.token_bytes(32)\nsalt = secrets.token_bytes(16)\nkdf = hashlib.pbkdf2_hmac(\"sha256\", pw, salt, 200_000)\ndb_only = kdf.hex()\nstored = hmac.new(PEPPER, kdf, hashlib.sha256).hexdigest()\nwrong = sum(1 for _ in range(2000)\n            if hmac.compare_digest(hmac.new(secrets.token_bytes(32), kdf, hashlib.sha256).hexdigest(), stored))\nprint(\"stored = HMAC(pepper, kdf);  db-value == stored:\", hmac.compare_digest(db_only, stored))\nprint(f\"2000 random peppers matched stored: {wrong}   pepper space = 2^{32 * 8}\")",
+      "codeLang": "python",
+      "tips": [
+        "盐要唯一且够长（16 字节随机来自 `secrets`）：盐短到 1 字节时，1000 个账号只剩 247~255 个桶，一次计算平均命中 3.9~4.0 个账号。",
+        "pepper 必须与库分离（环境变量/KMS），它防的是「只拖走了库」这种最常见形态：实测 2000 个随机 pepper 命中 0 次，攻击者连猜得对不对都无法验证。",
+        "为轮换留位置：库里存 key id + 盐 + 摘要，换 pepper 时按 id 分版本重算；没有 id 就只能全员重置口令。"
+      ],
+      "pitfalls": [
+        "把盐和 pepper 当同一件事：盐入库、可公开、只影响桶数；pepper 不入库、保密、提供 2^256 的额外爆破量。把 pepper 写进同一张用户表，这一层直接消失。",
+        "用全库固定盐或固定前缀（`sha256(\"SALT\" + pw)`）：同盐等于无盐，1000 个账号仍是 1 个不同摘要。",
+        "拿用户 ID 或邮箱当盐：ID 可枚举、与账号一一对应，改邮箱还得重设口令，且挡不住同一口令的跨库比对。"
+      ]
+    },
+    {
+      "title": "两类加密的两笔账：密钥分发按对数涨，运算成本差三个数量级",
+      "body": "密钥关系直接决定两笔成本。**密钥分发**：对称加密要求双方预先共享同一把钥匙，N 个对端就要 N(N-1)/2 对钥匙（100 个对端 4,950 对，1000 个对端 **499,500 对**）；非对称每人一对公私钥，总共 2N（1000 个对端 **2,000 把**）。**每次运算**：本机 RSA 私钥签名 **2.8~3.7 ms**，HMAC-SHA256 只要 **2.1 µs** 上下，差 1,400~1,800 倍；公钥验签 **0.04~0.05 ms**，比签名快 65~80 倍——贵的是私钥那一侧。\n\n两笔账合起来解释 TLS 的形状：握手用非对称解决「和陌生人建立共享密钥」（此时还没有秘密可共享），之后每个字节走对称。搬数据是硬账：1024-bit RSA 单次最多带 117 字节，1 MiB 要 **8,963 次**公钥运算、**350~430 ms**，单流哈希 0.53~0.6 ms，差 **600~740 倍**。\n\n反转场景：双方本来就有共享秘密（同一内网、同一进程）还用非对称，是把三个数量级的开销当装饰；反过来，给几百万人群发、无法预先分发密钥，就只能靠非对称换会话密钥。非对称最贵的其实不是 CPU，是**信任锚**：公钥是谁的说不清，中间人就能两头冒充，所以必须有证书链或预置指纹。",
+      "code": "import hashlib, hmac, secrets, time\n\n# 密钥数量：N 个对端两两共享 vs 每人一对公私钥\nfor N in (10, 100, 1000):\n    print(f\"N={N:>5} peers   symmetric pair keys={N * (N - 1) // 2:>8,}   asymmetric keys={2 * N:>6,}\")\n\ndef bench(fn, n):\n    t0 = time.perf_counter()\n    for _ in range(n):\n        fn()\n    return (time.perf_counter() - t0) / n\n\ndef is_prime(n, k=16):\n    if n < 2:\n        return False\n    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):\n        if n % p == 0:\n            return n == p\n    d, s = n - 1, 0\n    while d % 2 == 0:\n        d //= 2\n        s += 1\n    for _ in range(k):\n        a = secrets.randbelow(n - 3) + 2\n        x = pow(a, d, n)\n        if x in (1, n - 1):\n            continue\n        for _ in range(s - 1):\n            x = x * x % n\n            if x == n - 1:\n                break\n        else:\n            return False\n    return True\n\ndef gen_prime(bits):\n    while True:\n        p = secrets.randbits(bits) | (1 << (bits - 1)) | 1\n        if is_prime(p):\n            return p\n\nt0 = time.perf_counter()\np, q = gen_prime(512), gen_prime(512)\nn = p * q\ne = 65537\nd = pow(e, -1, (p - 1) * (q - 1))\nprint(f\"keygen {((time.perf_counter() - t0) * 1e3):.0f} ms, modulus {n.bit_length()} bits\")\n\nh = int.from_bytes(hashlib.sha256(b\"token\").digest(), \"big\")\nsig = pow(h, d, n)\nt_sign = bench(lambda: pow(h, d, n), 30)          # 私钥运算：贵的一侧\nt_verify = bench(lambda: pow(sig, e, n), 3000)    # 公钥运算：e=65537，只 17 位\nt_mac = bench(lambda: hmac.new(b\"k\" * 32, b\"token\", hashlib.sha256).digest(), 20000)\nprint(f\"sign(private d) {t_sign * 1e3:.2f} ms   verify(e=65537) {t_verify * 1e3:.3f} ms   hmac-sha256 {t_mac * 1e6:.2f} us\")\nprint(f\"sign / hmac = {t_sign / t_mac:,.0f}x   sign / verify = {t_sign / t_verify:,.0f}x\")\n\n# 1024-bit 模数 128 字节，PKCS#1 v1.5 填充后单次最多带 117 字节\nblob = secrets.token_bytes(1 << 20)\nt_hash = bench(lambda: hashlib.sha256(blob).digest(), 5)\nops = -(-len(blob) // 117)\nprint(f\"1 MiB: {ops:,} RSA public ops = {ops * t_verify * 1e3:.0f} ms; one hash stream = {t_hash * 1e3:.2f} ms; ratio {ops * t_verify / t_hash:,.0f}x\")",
+      "codeLang": "python",
+      "tips": [
+        "记两个数：N 个对端对称要 N(N-1)/2 对钥匙，非对称要 2N 把；1000 个对端是 499,500 对 2,000，这是非对称存在的唯一理由。",
+        "非对称的贵在私钥运算：本机签名 2.8~3.7 ms、验签 0.04~0.05 ms，差 65~80 倍，所以签名侧要缓存或批处理，验签侧可以放开。",
+        "用非对称搬数据先算「单次能带多少字节」：1024-bit 去掉 PKCS#1 v1.5 填充只剩 117 字节，1 MiB 要 8,963 次运算，六七百倍的开销就是这么来的。",
+        "混合加密的分界线是会话密钥：非对称只搬 32 字节密钥，剩下全交给对称——这不是折中，是唯一可行解。"
+      ],
+      "pitfalls": [
+        "以为「非对称更安全所以全用它」：强度不是这样比的（AES-128 与 RSA-2048 同属 112 bit 量级），全用非对称只是把 CPU 打满、把握手拖到几百毫秒。",
+        "把公钥当身份：从接口拿到公钥就直接用它验签，不校验证书链和指纹，中间人换一把公钥就能伪造任意签名。",
+        "手搓教科书 RSA 当签名（直接 `pow(m, d, n)`）：没有哈希封装和填充，签名可乘，拿到两条消息的签名就能拼出第三条，必须走 PSS/OAEP 这类标准封装。"
+      ]
+    },
+    {
+      "title": "迭代次数是唯一能自己拧的旋钮，而它两头一样沉",
+      "body": "迭代次数是唯一能自己调的参数，但收益和代价同阶。同一台机器实测：10,000 次 **3.5~4.2 ms/次**、单核 **245~285 QPS**、8 位口令破解 **315~377 年**；600,000 次 **225~260 ms**、**3.9~4.4 QPS**、**2.0 万~2.3 万年**。从 100k 到 600k，破解成本约 ×6，登录延迟和 QPS 也约 ×6——没有白拿的那一半。\n\n第一个反转是 DoS：8 核全给 600k 迭代，登录吞吐上限只有 **32~35 QPS**，1000 个并发错误密码就让队列排 **28~31 秒**；你这边每个错密码烧 240 ms CPU，攻击者只花一个请求。正解是在 KDF **之前**限流、排队、上验证码，而不是把迭代降下去。\n\n第二个反转是批量：10 万用户导入要 **6.4~7.1 小时**，迁移只能离线算或灰度。\n\n第三个反转是「慢哈希不该出现在每个请求上」：验一个请求的 HMAC 只要 **2~4 µs**，慢哈希是 **230~260 ms**，差 **6 万倍以上**——会话 token、Webhook 签名一律走 HMAC，慢哈希只用于人输入的口令。\n\n内存维度：scrypt n=2^14 每次 16 MiB、**46~68 ms**，100 并发 1.6 GiB。",
+      "code": "import hashlib, hmac, secrets, time\n\ndef bench(fn, n):\n    t0 = time.perf_counter()\n    for _ in range(n):\n        fn()\n    return (time.perf_counter() - t0) / n\n\ndef cost(iters, reps=3):\n    salt = secrets.token_bytes(16)\n    ts = []\n    for _ in range(reps):\n        t0 = time.perf_counter()\n        hashlib.pbkdf2_hmac(\"sha256\", b\"123456\", salt, iters)\n        ts.append(time.perf_counter() - t0)\n    return min(ts)\n\nprint(f\"{'iters':>10} {'ms/login':>9} {'login/s/core':>13} {'crack 8-char':>14} {'import 100k':>12}\")\nfor iters in (10_000, 100_000, 600_000, 1_200_000):\n    t = cost(iters)\n    per_s = 1 / t\n    crack_y = 36**8 / per_s / 31_536_000\n    print(f\"{iters:>10,} {t * 1e3:>9.1f} {per_s:>13.1f} {crack_y:>12,.0f} y {100_000 * t / 3600:>10.1f} h\")\n\nt600 = cost(600_000)\nprint(f\"8 cores on 600k iters: login ceiling {8 / t600:.1f} QPS; 1000 queued bad passwords -> {1000 * t600 / 8:.0f} s wait\")\n\nt_mac = bench(lambda: hmac.new(b\"k\" * 32, b\"request-body\", hashlib.sha256).digest(), 200_000)\nprint(f\"hmac verify one request {t_mac * 1e6:.2f} us vs pbkdf2-600k {t600 * 1e3:.0f} ms = {t600 / t_mac:,.0f}x\")\n\nt0 = time.perf_counter()\nhashlib.scrypt(b\"123456\", salt=secrets.token_bytes(16), n=2**14, r=8, p=1, dklen=32)\nt_sc = time.perf_counter() - t0\nmem = 128 * 2**14 * 8   # 128 * n * r 字节\nprint(f\"scrypt n=2^14 r=8: {t_sc * 1e3:.0f} ms, {mem / 2**20:.0f} MiB per login; 100 concurrent = {100 * mem / 2**30:.1f} GiB\")",
+      "codeLang": "python",
+      "tips": [
+        "选迭代数的依据是登录延迟预算和「破解成本/持有时间」的比值，不是「越大越安全」：600k 把破解推到 2 万年量级，代价是 240 ms 和 4.1 QPS。",
+        "先限流再算哈希：600k 迭代下 8 核上限只有 32.0 QPS，1000 个错密码排队 31 秒，攻击者用零成本请求就能打瘫登录。",
+        "MAC 与口令是两类东西：每个请求都要验的用 HMAC（2~4 µs），只在登录时算一次的才用慢哈希（240 ms），差 6 万倍以上。",
+        "内存硬哈希（scrypt n=2^14 每次 16 MiB）抗 GPU，但并发 100 就是 1.6 GiB，扩容要按这个数算。"
+      ],
+      "pitfalls": [
+        "为了压登录延迟把迭代降到 10,000：单核吞吐上到 250 QPS 上下，但 8 位口令的破解时间也短 60 倍，拖库后的账全回来了。",
+        "在登录接口里同步做 600k 迭代又没限流：1000 个撞库请求就把 8 核 CPU 占满 30 秒，正常的用户也登不进来，安全性换来了可用性归零。",
+        "把慢哈希用在每次 API 请求的签名校验上：单请求 240 ms，一台 8 核机器只能扛 33 QPS，网关直接被自己拖死。"
+      ]
+    },
+    {
+      "title": "校验环节的三次翻车：提前返回、alg 头、可重放",
+      "body": "校验层的翻车不表现为「口令被破」，而是直接给出 admin 身份。**提前返回**：逐字节比较在 diff@0 只走 **1 步**、diff@last 走 **4096 步**，对应 0.2 µs 与 **110~160 µs**——攻击者从响应时间读回「前缀对了几字节」，逐字节拼出 MAC；`hmac.compare_digest` 在同样 4096 字节上恒 **2.2~2.9 µs**，与差异位置无关。**alg 头**：校验器按头里的 `alg` 选算法，又把公开的公钥字节当 HMAC 密钥，攻击者自签 `sub=admin` 就能通过（实测 signature ok）；留了 `alg: none` 分支更是一句话放行。**可重放**：带 exp 的 token 没有 jti，同一请求发两次都 accepted，加一次性台账后第二次才 rejected: replay。三个洞的共同点是「把外部输入当配置」：比较方式、算法名、有没有状态，都得由服务端定。",
+      "code": "import base64, hashlib, hmac, json, secrets, time\n\ndef bench(fn, n):\n    best_us = 1e18\n    for _ in range(5):\n        t0 = time.perf_counter()\n        for _ in range(n):\n            fn()\n        best_us = min(best_us, (time.perf_counter() - t0) / n)\n    return best_us * 1e6\n\nmac = secrets.token_bytes(4096)\noff0 = bytes([mac[0] ^ 1]) + mac[1:]          # 第 0 字节就不同\noff_last = mac[:-1] + bytes([mac[-1] ^ 1])    # 只有最后一个字节不同\n\ndef naive_eq(a, b):\n    if len(a) != len(b):\n        return False, 0\n    for i in range(len(a)):\n        if a[i] != b[i]:\n            return False, i + 1   # 提前返回：步数 = 匹配长度 + 1\n    return True, len(a)\n\nfor name, other in ((\"differs at byte 0\", off0), (\"differs at last byte\", off_last), (\"identical\", mac)):\n    ok, steps = naive_eq(mac, other)\n    print(f\"naive_eq {name:22} ok={ok!s:5} steps={steps}\")\n\nprint(f\"naive_eq  diff@0    {bench(lambda: naive_eq(mac, off0), 300):>7.1f} us\")\nprint(f\"naive_eq  diff@last {bench(lambda: naive_eq(mac, off_last), 300):>7.1f} us\")\nprint(f\"time ==   diff@0    {bench(lambda: mac == off0, 300):>7.2f} us\")\nprint(f\"time ==   diff@last {bench(lambda: mac == off_last, 300):>7.2f} us\")\nprint(f\"digest    diff@0    {bench(lambda: hmac.compare_digest(mac, off0), 300):>7.2f} us\")\nprint(f\"digest    diff@last {bench(lambda: hmac.compare_digest(mac, off_last), 300):>7.2f} us\")\n\nPUB = secrets.token_bytes(256)   # 服务端 jwks 上公开的公钥字节\n\ndef b64(b):\n    return base64.urlsafe_b64encode(b).rstrip(b\"=\").decode()\n\ndef b64d(s):\n    return base64.urlsafe_b64decode(s + \"=\" * (-len(s) % 4))\n\ndef hs256(payload, key):\n    head = b64(json.dumps({\"alg\": \"HS256\", \"typ\": \"JWT\"}).encode())\n    body = b64(json.dumps(payload, sort_keys=True).encode())\n    sig = b64(hmac.new(key, f\"{head}.{body}\".encode(), hashlib.sha256).digest())\n    return f\"{head}.{body}.{sig}\"\n\nKEYS = {\"HS256\": PUB, \"RS256\": PUB}   # 错在这里：按头里的 alg 取密钥，公开的公钥成了 HMAC 密钥\n\ndef verify(token):\n    h_b, p_b, s_b = token.split(\".\")\n    alg = json.loads(b64d(h_b)).get(\"alg\")\n    if alg == \"none\":\n        return json.loads(b64d(p_b)), \"alg=none, no signature checked\"\n    want = hmac.new(KEYS[alg], f\"{h_b}.{p_b}\".encode(), hashlib.sha256).digest()\n    if hmac.compare_digest(want, b64d(s_b)):\n        return json.loads(b64d(p_b)), \"signature ok\"\n    return None, \"bad signature\"\n\nprint(\"forged HS256 with public key ->\", verify(hs256({\"sub\": \"admin\", \"role\": \"admin\"}, PUB)))\nhead = b64(json.dumps({\"alg\": \"none\", \"typ\": \"JWT\"}).encode())\nbody = b64(json.dumps({\"sub\": \"root\"}, sort_keys=True).encode())\nprint(\"alg=none token ->\", verify(f\"{head}.{body}.\"))\n\ntok = hs256({\"sub\": \"alice\", \"exp\": 1_800_000_000}, b\"server-side-secret\")\n\ndef consume(token, ledger):\n    jti = token.split(\".\")[1]\n    if ledger is not None and jti in ledger:\n        return \"rejected: replay\"\n    if ledger is not None:\n        ledger.add(jti)\n    return \"accepted\"\n\nprint(\"no ledger  :\", consume(tok, None), \"/\", consume(tok, None))\nused = set()\nprint(\"with ledger:\", consume(tok, used), \"/\", consume(tok, used))",
+      "codeLang": "python",
+      "tips": [
+        "比较一律用 `hmac.compare_digest`：逐字节循环在 diff@0 只走 1 步、diff@last 走 4096 步（0.2 µs 对 120 µs 上下），时间差就是攻击者的读数。",
+        "别用「Python 计时看不出差」当安全证据：CPython 的 `==` 走 C 层 memcmp，4096 字节上只差 0.1 µs，已被计时器噪声盖住；保证要来自 API，不是来自测量。",
+        "JWT 的 alg 是不可信输入：算法白名单固定，密钥按类型分开（HS256 只配对称密钥，RS256 只配公钥），并显式拒绝 none。",
+        "任何无状态校验都要配一次性状态：jti/nonce 台账 + 时间窗，否则同一条合法请求能重放任意次。"
+      ],
+      "pitfalls": [
+        "在网关里写 `if sig == expected` 校验签名：逐字节提前返回，首字节错只花 0.2 µs、末字节错花 120 µs 以上，时间侧信道把 MAC 一字节一字节送出去。",
+        "JWT 校验读头里的 alg 再选算法：把 RS256 的公钥字节当 HMAC 密钥，攻击者自签 `sub=admin` 直接通过（实测 signature ok），越权不需要任何口令。",
+        "只校验 exp 不校验重放：同一个 token 连发两次都是 accepted，转账、下单接口等于允许重复执行；按 jti 去重后第二次才 rejected: replay。"
+      ]
+    }
+  ]
+}

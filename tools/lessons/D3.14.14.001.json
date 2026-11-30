@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.14.14.001",
+  "sections": [
+    {
+      "title": "线程锁是用户态的一段代码，进程锁是一次系统调用",
+      "body": "无竞争时 `threading.Lock` 根本不进内核：CPython 的锁走的是原子操作 fast path，抢到了就直接返回，代价只是几条指令。`multiprocessing.Lock` 不一样——它在 Windows 上创建的是命名信号量，`acquire` 必须 `WaitForSingleObject`，`release` 必须 `ReleaseSemaphore`，每一次都是一次内核调用。\n\n实测（本机 python 3.12 / Windows 11）：空循环 0.012 us/op；`threading.Lock` 的 acquire+release 0.078 us/op，只比空循环贵 6.5 倍；`with lock:` 版本 0.127 us/op；`multiprocessing.Lock` 0.383 us/op，是线程版的 4.9 倍，扣掉循环基线每次多花 0.370 us——这就是一次系统调用的价。\n\n所以「线程同步比进程同步便宜」不是玄学，是**有没有进内核**。但要注意前提是「无竞争」：一旦第二个线程真的等上来，线程锁也会走 slow path 阻塞、交给调度器，那时两者的差距会迅速缩小。",
+      "code": "import threading, time\nfrom multiprocessing import Lock as ProcessLock\n\ndef bench(label, fn, n):\n    t0 = time.perf_counter()\n    fn(n)\n    t1 = time.perf_counter()\n    per = (t1 - t0) / n * 1e6\n    print(\"%-24s %6d ops -> %.3f us/op\" % (label, n, per))\n    return per\n\nN = 200000\ntl = threading.Lock()\n\ndef empty(n):\n    for _ in range(n):\n        pass\n\ndef thread_lock(n):\n    a, r = tl.acquire, tl.release\n    for _ in range(n):\n        a()\n        r()\n\ndef thread_with(n):\n    for _ in range(n):\n        with tl:\n            pass\n\npl = ProcessLock()\n\ndef proc_lock(n):\n    a, r = pl.acquire, pl.release\n    for _ in range(n):\n        a()\n        r()\n\nbase = bench(\"empty loop\", empty, N)\nt_cost = bench(\"threading.Lock\", thread_lock, N)\nbench(\"threading.Lock + with\", thread_with, N)\np_cost = bench(\"multiprocessing.Lock\", proc_lock, 20000)\nprint(\"process/thread %.1fx ; process minus baseline %.3f us\"\n      % (p_cost / t_cost, p_cost - base))",
+      "codeLang": "python",
+      "tips": [
+        "量锁的开销一定要先量一个空循环做基线，否则测到的是 Python 字节码的速度，不是锁的速度。",
+        "无竞争的微基准是最乐观的数：真实争用下线程锁会走慢路径、让出 GIL，测出来的往往是几十微秒而不是 0.08 us。",
+        "进程锁的 `acquire` / `release` 方法可以先取到局部变量，循环里少两次属性查找，微基准里这部分能占到 30%。"
+      ],
+      "pitfalls": [
+        "把无竞争基准当生产性能：库里一把锁被 8 个线程抢时，成本从 0.078 us 涨到调度级别，容量规划全错。",
+        "以为 `multiprocessing.Lock` 能保护内存里的共享变量：它只保证互斥，数据要放在 `Value` / `Array` / 共享内存里才真的共享，普通变量各进程一份。",
+        "在循环里创建 `multiprocessing.Lock()`：每建一个就是 +1 个内核句柄（实测 200 个 +201），循环里建锁等于句柄泄漏。"
+      ]
+    },
+    {
+      "title": "一次往返：线程 10.6 us，进程 28.6 us，外加 0.086 s 启动",
+      "body": "线程切换只换栈指针和寄存器，地址空间、页表、TLB 全都不用动。进程切换要换页表基址，TLB 里属于旧进程的条目立刻失效，还得把寄存器组和 FPU 状态存进另一个 PCB——这就是同一句「发消息、等回复」在两个世界里差出一截的原因。\n\n实测：两个线程用 `queue.SimpleQueue` 来回 ping-pong，一次往返 10.562 us；父子进程用 `multiprocessing.Pipe` 来回同样一次 28.550 us，2.7 倍。启动成本单独算：子进程从 `start()` 到真正收得到消息要 0.086 s——Windows 用 spawn，要重新拉起解释器、import 一遍模块，这段和消息大小完全无关。\n\n所以进程同步的固定成本有三段：**启动**（几百毫秒级，一次性）、**切换**（几十微秒，每次）、**数据过界**（每条消息两次拷贝）。只有第三段能被共享内存抹掉，前两段只能靠「少起进程、少往返」来摊销。",
+      "code": "import queue, threading, time\nimport multiprocessing as mp\n\ndef thread_pingpong(n):\n    to_worker, to_main = queue.SimpleQueue(), queue.SimpleQueue()\n\n    def worker():\n        while True:\n            m = to_worker.get()\n            if m is None:\n                return\n            to_main.put(m)\n\n    t = threading.Thread(target=worker)\n    t.start()\n    t0 = time.perf_counter()\n    for _ in range(n):\n        to_worker.put(b\"x\")\n        to_main.get()\n    t1 = time.perf_counter()\n    to_worker.put(None)\n    t.join()\n    return (t1 - t0) / n * 1e6\n\ndef echo(conn):\n    conn.send_bytes(b\"ready\")\n    while True:\n        m = conn.recv_bytes()\n        if m == b\"stop\":\n            return\n        conn.send_bytes(m)\n\nif __name__ == \"__main__\":\n    t_us = thread_pingpong(20000)\n    print(\"thread round trip %.3f us/msg\" % t_us)\n\n    parent, child = mp.Pipe()\n    p = mp.Process(target=echo, args=(child,))\n    t0 = time.perf_counter()\n    p.start()\n    child.close()\n    parent.recv_bytes()                 # 等到子进程 import 完，才算真实启动成本\n    ready = time.perf_counter() - t0\n\n    n = 2000\n    t0 = time.perf_counter()\n    for _ in range(n):\n        parent.send_bytes(b\"x\")\n        parent.recv_bytes()\n    t1 = time.perf_counter()\n    p_us = (t1 - t0) / n * 1e6\n    parent.send_bytes(b\"stop\")\n    p.join()\n    print(\"process spawn %.3f s ; pipe round trip %.3f us/msg ; ratio %.1f\"\n          % (ready, p_us, p_us / t_us))",
+      "codeLang": "python",
+      "tips": [
+        "进程池的意义就是把 0.086 s 的启动成本摊到成百上千个任务上：池里 4 个进程跑 10 万个任务，启动成本可以忽略。",
+        "测量往返延迟要先握手（让子进程回一条 ready），否则第一轮把 spawn 的 import 时间算进了延迟里，能差一个数量级。",
+        "Windows 上 `mp.Process` 必须放在 `if __name__ == \"__main__\":` 里，否则 spawn 时子进程重新 import 主模块会无限递归创建进程。"
+      ],
+      "pitfalls": [
+        "以为进程切换和线程切换一个价：换页表要刷 TLB，跨核迁移更贵，实测 2.7 倍只是同机空闲状态下的下限。",
+        "在请求路径里按需 `mp.Process(...).start()`：每次请求多付 0.086 s 启动，QPS 直接腰斩，正确做法是常驻工作进程。",
+        "用 `Pipe` 传大对象还指望它快：`send` 会 pickle，接收端再 unpickle，两端各一次全量序列化，和共享内存差两个数量级。"
+      ]
+    },
+    {
+      "title": "1 KB 过界：Queue 36.3 us，共享页 0.28 us",
+      "body": "`multiprocessing.Queue` 的名字骗人：它不是共享内存，是一条「pickle → 管道 → unpickle」的流水线。`put` 把对象序列化成字节流写进管道（一次内核拷贝），后台 feeder 线程再把它搬进管道缓冲；`get` 端反序列化，重新构造一个对象。三步里两步是 CPU 在序列化，中间还要两次系统调用。\n\n实测 1 KB 消息 `put` + `get`：36.284 us/次。同样 1 KB 写进 `shared_memory` 的页再读回来：0.278 us/次，差 130.6 倍。注意这里共享内存也做了两次拷贝（用户缓冲 ↔ 共享页），所以差距不在拷贝，在序列化和系统调用。\n\n选型因此很干脆：**消息小、次数少**（任务分发、关闭信号）用 Queue，图的是省事和自带同步；**数据大、频率高**（图像、日志块、采样数据）用共享内存加自己的同步原语，否则 pickle 会把带宽吃干。",
+      "code": "import time\nfrom multiprocessing import Queue, shared_memory\n\nM = 2000\npayload = b\"p\" * 1024\n\nq = Queue()\nt0 = time.perf_counter()\nfor _ in range(M):\n    q.put(payload)                  # pickle + 管道 + 后台 feeder 线程\nfor _ in range(M):\n    q.get()                         # 反序列化 + 再拷一次\nt1 = time.perf_counter()\nq.close()\nq.join_thread()\nq_us = (t1 - t0) / M * 1e6\n\nshm = shared_memory.SharedMemory(create=True, size=4096)\ntry:\n    view = memoryview(shm.buf)\n    t0 = time.perf_counter()\n    for _ in range(M):\n        view[0:1024] = payload      # 用户缓冲 -> 共享页\n        got = bytes(view[0:1024])   # 共享页 -> 用户缓冲\n    t1 = time.perf_counter()\n    view.release()\nfinally:\n    shm.close()\n    shm.unlink()\ns_us = (t1 - t0) / M * 1e6\n\nprint(\"Queue 1KB %.3f us/op ; shm 1KB %.3f us/op ; queue/shm %.1fx\"\n      % (q_us, s_us, q_us / s_us))",
+      "codeLang": "python",
+      "tips": [
+        "`Queue` 的 feeder 线程是异步的：`put` 返回不代表数据到了对方，要确认必须自己加应答，或者用 `join()` 等队列排空。",
+        "共享内存方案里同步要自己写：一个 `multiprocessing.Lock` 加两个 `Event`（写好了 / 读完了），否则读到的半条数据。",
+        "传 numpy 数组走共享内存最划算：`np.frombuffer(shm.buf, dtype=...)` 是零拷贝视图，连那两次拷贝都省了。"
+      ],
+      "pitfalls": [
+        "以为 `Queue` 里的对象到对端还是同一个：它被 pickle 过，身份、锁、文件句柄全丢，对端拿到的是一个副本。",
+        "往 `Queue` 塞超大对象（几十 MB）：pickle 在临界区里跑，占着 GIL，父进程自己都卡住。",
+        "共享内存不 unlink 只 close：段名留在系统里，下个进程用同名还能打开，看起来「数据没释放」其实是名字没人删。"
+      ]
+    },
+    {
+      "title": "Lock 没有 owner：第二次 acquire 要等 0.205 s 才放弃",
+      "body": "`threading.Lock` 不记录持有者——谁调用 `acquire` 都行，包括已经拿着它的同一个线程。于是「函数加了锁，另一个加锁函数调它」这种代码一跑就卡死：外层拿到了，内层再 acquire 就把自己堵在门口，而它永远等不到自己释放。\n\n实测：同一线程对已持有的 `Lock` 再 `acquire(timeout=0.2)`，0.205 s 后才返回 `False`；换成 `RLock`，同线程立刻返回 `True`。更常见的是异常路径：`acquire()` 之后抛异常又没 `release()`，锁永久停在 `locked=True`，后续每次 `acquire(timeout=0.2)` 都返回 `False`——在服务里的表现是「接口全部超时、日志没有任何报错」。\n\n进程之间更阴：信号量是内核对象，进程崩了它可能停在已锁定状态，没人替你恢复。所以 `finally: release()` 不是风格问题，是唯一能让锁回到可用状态的地方。",
+      "code": "import threading, time\n\nlk = threading.Lock()\nlk.acquire()\nt0 = time.perf_counter()\ngot = lk.acquire(timeout=0.2)        # 同一线程二次 acquire，Lock 不可重入\nt1 = time.perf_counter()\nprint(\"second acquire on locked Lock: %s after %.3f s\" % (got, t1 - t0))\n\nlk.release()\nprint(\"after release, acquire(timeout=0):\", lk.acquire(timeout=0))\nlk.release()\n\nrl = threading.RLock()\nrl.acquire()\nprint(\"RLock re-acquire, same thread:\", rl.acquire(timeout=0))\nrl.release()\nrl.release()\n\nlk2 = threading.Lock()\ntry:\n    lk2.acquire()\n    raise RuntimeError(\"boom\")       # 异常路径没有 release\nexcept RuntimeError:\n    pass\nprint(\"after exception, acquire(timeout=0.2):\", lk2.acquire(timeout=0.2))\nprint(\"still locked:\", lk2.locked())",
+      "codeLang": "python",
+      "tips": [
+        "只要加锁的函数可能被另一个持有同一把锁的函数调用，就用 `RLock`；不确定时 `RLock` 的额外开销可以忽略。",
+        "所有 `acquire()` 都配 `try/finally`，缩进里只放真正需要互斥的几行，别把 I/O 包进去。",
+        "跨进程用 `acquire(timeout=...)` 兜底：对端崩溃留下的死锁能靠超时暴露出来，无超时就是永久挂起。"
+      ],
+      "pitfalls": [
+        "在锁里做网络请求或 sleep：持有时间从微秒变到毫秒，所有等待者排队，吞吐被一把锁钉死。",
+        "用 `if lock.locked():` 或 `acquire(blocking=False)` 去「试探」再干活：检查和获取之间别人可能已经拿到了，这是竞态不是优化。",
+        "把 `RLock` 当成万能解：重入计数忘了配对释放（acquire 两次只 release 一次）同样永久锁死，只是晚一点暴露。"
+      ]
+    },
+    {
+      "title": "真实故障：子进程不收尸，句柄一直挂着",
+      "body": "同步对象和子进程都占内核句柄，而句柄完全不在 Python 的引用计数管辖内——这一点决定了它们泄漏时没有任何异常可抓。\n\n实测（`GetProcessHandleCount`，Windows 没有 `/proc`）：建 200 个 `multiprocessing.Lock`，句柄 +201；`del` 加 `gc.collect()` 回到 +1，靠的是 SemLock 自己的终结器，不是引用计数。子进程更典型：20 个 `Popen` 立刻 +42 个句柄；0.8 s 后子进程早已退出，仍是 +42；`wait()` 拿到退出码之后还是 +42；只有把 Popen 对象一起丢掉、gc 收走，才回到 +2。\n\nPOSIX 上这个状态有名字叫僵尸进程（`ps` 里 `Z` 状态，占着 PID 和退出码），Windows 没有这个名字，但「进程死了、句柄还挂着」的现象一模一样。持续 `Popen` 不收尸的采集器跑几天就会卡在创建子进程失败上，而不是先报内存不足。",
+      "code": "import ctypes, gc, subprocess, sys, time\nfrom multiprocessing import Lock\n\nk32 = ctypes.WinDLL(\"kernel32\", use_last_error=True)\nk32.GetCurrentProcess.restype = ctypes.c_void_p\nk32.GetProcessHandleCount.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]\nme = k32.GetCurrentProcess()\n\ndef handles():\n    n = ctypes.c_ulong()\n    assert k32.GetProcessHandleCount(me, ctypes.byref(n))\n    return n.value\n\nif __name__ == \"__main__\":\n    base = handles()\n    locks = [Lock() for _ in range(200)]\n    print(\"200 sync objects: %+d handles\" % (handles() - base))\n    del locks\n    gc.collect()\n    print(\"after del + gc  : %+d\" % (handles() - base))\n\n    b2 = handles()\n    procs = [subprocess.Popen([sys.executable, \"-c\", \"pass\"]) for _ in range(20)]\n    print(\"20 children     : %+d\" % (handles() - b2))\n    time.sleep(0.8)\n    print(\"0.8 s later     : %+d\" % (handles() - b2))\n    for pr in procs:\n        pr.wait()\n    print(\"after wait()    : %+d\" % (handles() - b2))\n    del procs, pr\n    gc.collect()\n    print(\"after del + gc  : %+d\" % (handles() - b2))",
+      "codeLang": "python",
+      "tips": [
+        "长时间跑的服务定期打印句柄数（Windows `GetProcessHandleCount`，Linux 数 `/proc/<pid>/fd`），斜率不归零就是泄漏，比等 OSError 早得多。",
+        "用 `mp.Pool` 或 `concurrent.futures.ProcessPoolExecutor`，回收由库负责；手写 `Popen` 就必须自己 `wait()` 并丢掉对象。",
+        "`GetCurrentProcess.restype` 要显式设 `c_void_p`，默认 `c_int` 会截断 64 位句柄，函数返回 0 却静默成功，你会得到「句柄没涨」的假结论。"
+      ],
+      "pitfalls": [
+        "只 `wait()` 不释放对象：退出码拿到了，句柄还在，实测仍是 +42，很多人以为 `wait()` 就等于回收。",
+        "把 `mp.Lock()` 写在请求处理函数里：每个请求 +1 个内核句柄，压测 10 分钟就到上限。",
+        "在 `finally` 里 `terminate()` 却不 `join()`：僵住的进程表项不消失，`terminate` 只是发信号，不是回收。"
+      ]
+    }
+  ]
+}

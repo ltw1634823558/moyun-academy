@@ -1,0 +1,82 @@
+{
+  "kp_id": "D3.10.8.001",
+  "sections": [
+    {
+      "title": "重复从哪来：三个组件在三个时刻各自制造一次",
+      "body": "重复消费不是一处 bug，是三个组件在三个不同时刻各自制造的结果。按时间线：\n\n- **生产端**：`send()` 之后 Broker 已经追加成功，但 ack 在回程丢了，客户端只能重发。重发次数实际无上限（`retries` 默认 2147483647），真正的约束是 `delivery.timeout.ms=120000` 这个总预算：每次重发要等 `request.timeout.ms=30000` 超时再加退避，实跑算下来 120 秒内只够重发 **3 次**，累计用掉 90700 ms，剩 29300 ms 不够再等一次 30 秒。\n\n- **Broker**：Kafka 的位点不是「消息级」而是「消费组 offset」级。消费者把 100 条处理完、offset 还没提交就被杀，重启后从上次提交的位置重投，一次回放一整段连续区间。\n\n- **消费端**：处理完成到 offset 提交之间那段时间。`auto.commit.interval.ms=5000` 时，200 条/秒的流量一次崩溃最多回放 1000 条。\n\n三类重复粒度不同：同分区同 key 两条、一段连续区间、整批。`enable.idempotence=true`（3.0 起默认）只压住第一类，而且只在单个 producer 会话内有效（PID 换了就失效），对 rebalance 回放一点办法没有。所以幂等只能做在消费端。",
+      "code": "# Kafka 3.x 生产者默认值：delivery.timeout.ms 是重试的总预算\nDELIVERY_TIMEOUT_MS = 120_000   # delivery.timeout.ms\nREQUEST_TIMEOUT_MS = 30_000     # request.timeout.ms\nBACKOFF_MS = 100                # retry.backoff.ms\nBACKOFF_MAX_MS = 1_000          # retry.backoff.max.ms\n\nelapsed = 0\nbackoff = BACKOFF_MS\nattempt = 0\nwhile elapsed + REQUEST_TIMEOUT_MS + backoff <= DELIVERY_TIMEOUT_MS:\n    elapsed += REQUEST_TIMEOUT_MS + backoff\n    attempt += 1\n    print(f\"第 {attempt} 次重发: 累计已耗 {elapsed} ms, 下次退避 {min(backoff * 2, BACKOFF_MAX_MS)} ms\")\n    backoff = min(backoff * 2, BACKOFF_MAX_MS)\n\nprint(f\"120s 预算内最多重发 {attempt} 次, 用掉 {elapsed} ms\")\nprint(f\"剩余 {DELIVERY_TIMEOUT_MS - elapsed} ms, 不够再等一次 {REQUEST_TIMEOUT_MS} ms 超时\")\n",
+      "codeLang": "python",
+      "tips": [
+        "`delivery.timeout.ms` 是重试的总预算，不是单次超时；它必须不小于 `linger.ms + request.timeout.ms`，否则启动就报配置错误。",
+        "排查重复先定位来源：看消费组 lag 曲线是「整段跳回」还是「单条多出」，前者是 rebalance 回放，后者是生产端重发。",
+        "`enable.idempotence=true` 只是让单会话内的重发不产生重复，不能替代消费端幂等。"
+      ],
+      "pitfalls": [
+        "以为 Kafka 的「至少一次」等价于「很少重复」：0.2% 的重发率在 10 万 QPS 下就是每秒 200 条重复，业务侧照样炸。",
+        "只给生产端加重试上限（`retries=3`）来「消灭重复」，结果是 Broker 抖动时消息直接丢，比重复更糟。"
+      ]
+    },
+    {
+      "title": "唯一约束与先查后写：原子性差在哪一步",
+      "body": "把重复拦在库门口，唯一约束和「先查后写」看起来等价，差的是原子性。\n\n- `SELECT ... WHERE msg_id=?` 返回空，进程切走，另一条重复消息走完同样的查询也返回空，两条都执行 `INSERT`。判断和执行是**两条语句**，中间那段时间对并发完全敞开。\n\n- `msg_id` 上建唯一索引后，写语句自己完成「判重 + 写」，冲突时抛错，业务侧捕获即可 —— 判断和执行被合并成一个不可分割的动作。\n\n实跑对拍：1000 个 key × 2 份拷贝 × 8 个线程并发，查与写之间隔 1 ms 模拟一次内网往返。结果：\n\n- 先查后写：16000 次投递，表里落下 **6796** 行，多出 5796 个重复业务键\n- 唯一索引：表里正好 **1000** 行，捕获 15000 次冲突\n\n这不是偶发，是 1 ms 窗口下的常态：8 个线程在同一毫秒看到同一行不存在，就会写 8 次。业务处理里再调一次远程接口，窗口拉宽到几十毫秒，重复比例只会更高。所以判重必须交给数据库的约束，而非应用层的两次查询。",
+      "code": "import os\nimport shutil\nimport sqlite3\nimport tempfile\nimport threading\nimport time\n\nDISTINCT = 1000        # 1000 个不同的消息 key\nCOPIES = 2             # 每条在 broker 里出现两次（同 key 重复投递）\nTHREADS = 8            # 8 个消费线程\nWINDOW_MS = 1          # 查与写之间的网络往返\n\n\ndef run(mode):\n    tmp = tempfile.mkdtemp(prefix=\"dedup_\")\n    try:\n        con = sqlite3.connect(os.path.join(tmp, \"m.db\"), check_same_thread=False)\n        lock = threading.Lock()\n        con.execute(\"CREATE TABLE t (msg_id TEXT PRIMARY KEY)\" if mode == \"unique\"\n                    else \"CREATE TABLE t (msg_id TEXT)\")\n        conflict = 0\n\n        def worker():\n            nonlocal conflict\n            for i in range(DISTINCT):\n                key = f\"m-{i}\"\n                for _ in range(COPIES):\n                    if mode == \"unique\":\n                        with lock:\n                            try:\n                                con.execute(\"INSERT INTO t VALUES (?)\", (key,))\n                            except sqlite3.IntegrityError:\n                                conflict += 1\n                        continue\n                    with lock:                       # 第 1 条 SQL: SELECT\n                        hit = con.execute(\"SELECT 1 FROM t WHERE msg_id=?\", (key,)).fetchone()\n                    if hit:\n                        continue\n                    time.sleep(WINDOW_MS / 1000)     # 两次 SQL 之间的往返\n                    with lock:                       # 第 2 条 SQL: INSERT\n                        con.execute(\"INSERT INTO t VALUES (?)\", (key,))\n\n        ts = [threading.Thread(target=worker) for _ in range(THREADS)]\n        for t in ts:\n            t.start()\n        for t in ts:\n            t.join()\n        rows = con.execute(\"SELECT COUNT(*) FROM t\").fetchone()[0]\n        con.close()\n        return rows, conflict\n    finally:\n        shutil.rmtree(tmp, ignore_errors=True)\n\n\nprint(f\"投递总数={DISTINCT * COPIES * THREADS}, 不同 key={DISTINCT}\")\nfor mode in (\"check_then_insert\", \"unique\"):\n    rows, conflict = run(mode)\n    print(f\"{mode:<18} 表内行数={rows} 重复业务键={rows - DISTINCT} 唯一键冲突={conflict}\")\n",
+      "codeLang": "python",
+      "tips": [
+        "去重键选业务键（订单号、支付流水号），不要选 offset：分区扩容或 topic 重建后 offset 会重复出现。",
+        "MySQL 用 `INSERT ... ON DUPLICATE KEY UPDATE`，PostgreSQL / SQLite 用 `ON CONFLICT DO NOTHING`，把判重与写合成一条语句。",
+        "去重表的 TTL 必须大于最大重投窗口：Kafka 默认保留 168 小时，去重记录存活时间短于它就等于没去重。"
+      ],
+      "pitfalls": [
+        "先 `SELECT` 再 `INSERT`，单机压测看不出来，并发一上来重复率高到 36%（实测 16000 次投递落 6796 行）。",
+        "把唯一索引建在主键上，`msg_id` 仍是普通列 —— 加了索引却没有唯一性，冲突永远不触发。",
+        "去重表放在另一个库、和业务写入各自提交，跨库没有事务，崩溃时两张表状态分裂。"
+      ]
+    },
+    {
+      "title": "去重记录与业务写入必须同生共死",
+      "body": "幂等方案的正确性不在「有没有去重表」，而在去重记录和业务写入是不是**同一个原子边界**。实跑 2 万条消息，参数 0.2% 生产者重发 + 0.06% 处理中进程被杀：\n\n- 裸 at-least-once：重复 **54** 条、丢失 0 —— 其中 40 条来自重发，14 条来自崩在提交前\n- 先 `SETNX` 打标再处理：重复 0、**丢失 12 条**\n- 去重键与业务写在同一事务：重复 0、丢失 0\n\n第二种为什么反而丢？`SETNX` 成功、进程被杀，重投时这条 key 已在去重表里，被当成「处理过了」跳过，可业务根本没做。标记落地而业务没落地，就是静默丢消息，监控上还看不出异常：没有报错、位点正常推进、lag 归零。这就是「先占坑」型方案在生产里翻车的原因 —— 它把幂等做成了，代价是把至少一次降成了至多一次。\n\n第三种能全对，是因为事务回滚时去重键一起消失，重投会真正重做一遍。",
+      "code": "import random\n\nN = 20000\nP_ACK_LOST = 0.002      # 生产者重发：broker 已落盘，ack 在回程丢了\nP_CRASH = 0.0006        # 进程在处理与提交 offset 之间被杀\n\n\ndef simulate(mode, seed=11):\n    rnd = random.Random(seed)\n    done, effect = set(), {}\n    for seq in range(N):\n        pending = 2 if rnd.random() < P_ACK_LOST else 1\n        while pending:\n            pending -= 1\n            if mode != \"none\" and seq in done:\n                continue                                # 去重命中，跳过\n            if mode == \"premark\":\n                done.add(seq)                           # Redis SETNX 先落标记\n                if rnd.random() < P_CRASH:\n                    pending += 1                        # 标记在，业务没做 -> 重投也被跳过\n                    continue\n            effect[seq] = effect.get(seq, 0) + 1        # 业务副作用\n            if rnd.random() < P_CRASH:\n                if mode == \"sametx\":\n                    effect[seq] -= 1                    # 事务回滚，副作用没落盘\n                pending += 1                            # offset 没提交 -> 会被重投\n                continue\n            if mode == \"sametx\":\n                done.add(seq)\n    dup = sum(c - 1 for c in effect.values() if c > 1)\n    lost = N - len(effect)\n    return dup, lost\n\n\nprint(f\"{'策略':<26}{'重复':>6}{'丢失':>6}  重复率\")\nfor mode, name in ((\"none\", \"无去重(裸 at-least-once)\"),\n                   (\"premark\", \"先 SETNX 再处理\"),\n                   (\"sametx\", \"去重键与业务同事务\")):\n    dup, lost = simulate(mode)\n    print(f\"{name:<26}{dup:>6}{lost:>6}  {dup / N * 100:.2f}%\")\n",
+      "codeLang": "python",
+      "tips": [
+        "能放进同一个本地事务的，就别用 Redis 占坑：去重表 `INSERT IGNORE` 与业务更新一起 commit 或一起回滚。",
+        "状态机是更轻的幂等：`UPDATE orders SET status='PAID' WHERE id=? AND status='NEW'`，影响行数为 0 即重复，无需额外表。",
+        "确实要跨服务时，用「业务幂等键 + 结果表」：先写带唯一索引的结果表，再对外发送。"
+      ],
+      "pitfalls": [
+        "先 `SETNX` 再处理业务：标记成功而业务没落地，重投被跳过，实测 2 万条里静默丢 12 条，日志里一条错误都没有。",
+        "用 `ConcurrentHashMap` 在单实例内存里做去重：实例重启或多实例部署后直接失效，重复照旧。"
+      ]
+    },
+    {
+      "title": "默认参数把重复窗口放大到多少",
+      "body": "默认值决定重复窗口有多宽，算一遍就知道边界在哪（数字全部来自实跑）：\n\n- `max.poll.interval.ms=300000` 配 `max.poll.records=500`：一批 500 条要在 5 分钟内 `poll()` 回来，**单条平均超过 600 ms 就超时**。按单条 800 ms 算，一批需要 400000 ms，是上限的 **1.33 倍** —— 每次都超，每次超都 rebalance，回来又拉同一批 500 条，再超，形成 rebalance 风暴。\n\n- `session.timeout.ms=45000` 配 `heartbeat.interval.ms=3000`：只有 **15 次**心跳机会。旧版本心跳在 poll 线程里发，处理耗时超过 45 秒直接被踢出组。\n\n- `auto.commit.interval.ms=5000`：200 条/秒回放 1000 条；5000 条/秒回放 25000 条。\n\n调优边界：把 `max.poll.interval.ms` 调到 30 分钟能把报错压下去，但故障感知也变成 30 分钟，而重复量一条没少。真正的解是 `max.poll.records` 降到 100 以内、处理下放异步，让一批耗时不随批量线性膨胀。",
+      "code": "MAX_POLL_INTERVAL_MS = 300_000    # max.poll.interval.ms\nMAX_POLL_RECORDS = 500            # max.poll.records\nAUTO_COMMIT_MS = 5_000            # auto.commit.interval.ms\nSESSION_TIMEOUT_MS = 45_000       # session.timeout.ms (Kafka 3.0 起)\nHEARTBEAT_MS = 3_000              # heartbeat.interval.ms\n\n# 1) 一批 500 条要在 5 分钟内 poll 回来, 单条耗时的天花板\nceiling = MAX_POLL_INTERVAL_MS / MAX_POLL_RECORDS\nprint(f\"单条耗时超过 {ceiling:.0f} ms, 一批 {MAX_POLL_RECORDS} 条就撞上 {MAX_POLL_INTERVAL_MS // 1000}s 上限\")\n\n# 2) 一条批处理链的真实取值\nbatch_ms = 800\ntotal = batch_ms * MAX_POLL_RECORDS\nprint(f\"单条 {batch_ms} ms -> 一批 {MAX_POLL_RECORDS} 条需要 {total} ms, 是上限的 {total / MAX_POLL_INTERVAL_MS:.2f} 倍\")\n\n# 3) 自动提交窗口内会回放多少条\nprint(\"auto.commit.interval.ms=5000, 崩溃后最多回放:\")\nfor rate in (50, 200, 1000, 5000):\n    print(f\"  {rate:>5} 条/秒 -> {AUTO_COMMIT_MS / 1000 * rate:.0f} 条\")\n\n# 4) 心跳预算\nprint(f\"心跳机会 = {SESSION_TIMEOUT_MS // HEARTBEAT_MS} 次, 连续 {SESSION_TIMEOUT_MS // HEARTBEAT_MS} 次心跳丢失才判死\")\n",
+      "codeLang": "python",
+      "tips": [
+        "关掉自动提交（`enable.auto.commit=false`），在业务提交成功后同步提交位点，重复窗口从 5 秒缩到一条消息的处理时间。",
+        "注册 `ConsumerRebalanceListener`，在 `onPartitionsRevoked` 里提交已完成位点，能明显减少 rebalance 造成的整批回放。",
+        "`max.poll.records` 与单条耗时相乘必须明显小于 `max.poll.interval.ms`，留 3 倍以上余量。"
+      ],
+      "pitfalls": [
+        "把 `max.poll.interval.ms` 调到 30 分钟来「消灭 rebalance 报错」：故障感知同样变成 30 分钟，重复量一条没少。",
+        "处理逻辑里调下游 HTTP 接口却没设超时，一条卡住整批，500 条一起超时回放。"
+      ]
+    },
+    {
+      "title": "无界队列与缺失超时：重复、丢失、OOM 三连",
+      "body": "消费端最常见的「提速」写法是 `new LinkedBlockingQueue<>()`，它默认容量 `Integer.MAX_VALUE`。jbr-21 实跑 20 个阻塞任务：\n\n- 核心 2 / 最大 8 / 无界队列：`poolSize=2`，队列里躺着 18 个，剩余容量 2147483629 —— **maximumPoolSize 永远用不上**，任务全在堆里排队\n- 换成 `ArrayBlockingQueue(4)`：`poolSize=8`，队列 4，剩下 8 个当场被拒绝\n\n在幂等语境里这是致命的：无界队列制造了「提交任务 = 消费成功」的错觉：\n\n- offset 在任务入队时提交：进程崩溃，队列里那 18 条随堆消失，位点已前移，它们**再也不会被投递** —— 丢消息，且无重投\n- offset 等处理完回传后才提交：崩溃后整批重投 —— 重复\n\n堆里排队的消息对象还拉长了存活时间，老年代增长触发 Full GC；一次超过 45000 ms 的停顿足以让 15 次心跳全部落空，成员被判死 -> rebalance -> 位点回退。无界队列加缺失超时，最终是「丢消息 + OOM + rebalance」三连。",
+      "code": "import java.util.concurrent.ArrayBlockingQueue;\nimport java.util.concurrent.CountDownLatch;\nimport java.util.concurrent.LinkedBlockingQueue;\nimport java.util.concurrent.RejectedExecutionException;\nimport java.util.concurrent.ThreadPoolExecutor;\nimport java.util.concurrent.TimeUnit;\n\npublic class X {\n    public static void main(String[] args) throws Exception {\n        CountDownLatch gate = new CountDownLatch(1);\n        Runnable task = () -> {\n            try { gate.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n        };\n\n        ThreadPoolExecutor unbounded = new ThreadPoolExecutor(\n                2, 8, 60, TimeUnit.SECONDS, new LinkedBlockingQueue<>());\n        for (int i = 0; i < 20; i++) unbounded.execute(task);\n        Thread.sleep(200);\n        System.out.println(\"unbounded: poolSize=\" + unbounded.getPoolSize()\n                + \" queue=\" + unbounded.getQueue().size()\n                + \" remainingCapacity=\" + unbounded.getQueue().remainingCapacity());\n\n        ThreadPoolExecutor bounded = new ThreadPoolExecutor(\n                2, 8, 60, TimeUnit.SECONDS, new ArrayBlockingQueue<>(4));\n        int rejected = 0;\n        for (int i = 0; i < 20; i++) {\n            try { bounded.execute(task); } catch (RejectedExecutionException e) { rejected++; }\n        }\n        Thread.sleep(200);\n        System.out.println(\"bounded(4): poolSize=\" + bounded.getPoolSize()\n                + \" queue=\" + bounded.getQueue().size() + \" rejected=\" + rejected);\n\n        gate.countDown();\n        unbounded.shutdownNow();\n        bounded.shutdownNow();\n    }\n}\n",
+      "codeLang": "java",
+      "tips": [
+        "队列必须有界，拒绝策略选 `CallerRunsPolicy`（反压回 poll 线程，自然变慢）而不是丢任务。",
+        "在途消息数用信号量卡住不超过 `max.poll.records`，让「一批处理完」与「位点提交」对齐。",
+        "线程池任务要带超时（`CompletableFuture.orTimeout`），否则一条慢消息能把整个池子拖死。"
+      ],
+      "pitfalls": [
+        "`new LinkedBlockingQueue<>()` 不传容量：容量是 `Integer.MAX_VALUE`，`maximumPoolSize` 形同虚设，实测 20 个任务只起了 2 个线程、18 个在堆里排队。",
+        "`Executors.newFixedThreadPool(n)` 内部同样是无界队列，直接拿来当消费线程池就是同一个坑。",
+        "在「提交任务」那一行就提交 offset：崩溃后队列里的任务全丢，位点已前移，消息永久丢失。"
+      ]
+    }
+  ]
+}

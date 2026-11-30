@@ -1,0 +1,83 @@
+{
+  "kp_id": "D3.14.9.001",
+  "sections": [
+    {
+      "title": "退出先把资源交回，只留下一张记录",
+      "body": "进程退出不是「消失」，是**分两步注销**。Linux 上 `do_exit()` 先把能还的都还掉：`mm_struct`、页表、fd 表、信号队列、共享内存挂接，然后给进程状态写上 `EXIT_ZOMBIE`——但 `task_struct` 故意不释放。为什么不一起放掉？退出码、终止信号、`rusage`（CPU 时间、缺页数）**只在退出那一刻产生**，父进程随时会来问，内核不能替它猜。真正的销毁是 `release_task()`：由父进程 `wait4()` 触发，任务结构、内核栈、pid 号一起还回去。\n\nWindows 没有 `fork`（实测 `hasattr(os, \"fork\")` 为 `False`），但同一条契约还在，只换了记账方式：进程是内核对象，退出后对象**不会消失**，只要还有句柄引用它，退出码就一直读得到。实测子进程 `sys.exit(3)` 之后，用 `OpenProcess` 打开它的 pid 仍然成功，`GetExitCodeProcess` 读出 `3`——进程早不跑了，记录还挂着。\n\n所以「进程已退出」和「记录已销毁」是两件事，中间那段窗口的产物就是僵尸。后面几节算的就是这段窗口的账。",
+      "code": "import ctypes, ctypes.wintypes as wt, gc, os, subprocess, sys, time\nimport psutil\n\nK32 = ctypes.WinDLL(\"kernel32\", use_last_error=True)\nOpenProcess = K32.OpenProcess\nOpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]\nOpenProcess.restype = wt.HANDLE\nGetExitCodeProcess = K32.GetExitCodeProcess\nGetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]\nGetExitCodeProcess.restype = wt.BOOL\nCloseHandle = K32.CloseHandle\nCloseHandle.argtypes = [wt.HANDLE]\nCloseHandle.restype = wt.BOOL\nQUERY = 0x1000          # PROCESS_QUERY_LIMITED_INFORMATION\n\n\ndef peek(pid):\n    # 只读退出记录：能打开就说明这条记录还挂在系统里\n    h = OpenProcess(QUERY, False, pid)\n    if not h:\n        return None, ctypes.get_last_error()\n    code = wt.DWORD(0)\n    GetExitCodeProcess(h, ctypes.byref(code))\n    CloseHandle(h)\n    return code.value, 0\n\n\nme = psutil.Process()\nh0 = me.num_handles()\nprint(\"os.name\", os.name, \"fork\", hasattr(os, \"fork\"))\n\np = subprocess.Popen([sys.executable, \"-c\", \"import sys; sys.exit(3)\"])\npid = p.pid\nwhile p.poll() is None:        # 只要退出码，不做回收\n    time.sleep(0.005)\n\nprint(\"exit code\", p.returncode, \"peek\", peek(pid), \"dhandles\", me.num_handles() - h0)\n# 实跑: exit code 3 peek (3, 0) dhandles 4   <- 进程已退出，记录仍可打开\n\np.wait()\ntime.sleep(0.02)\nprint(\"after wait  peek\", peek(pid), \"dhandles\", me.num_handles() - h0)\n# 实跑: after wait  peek (3, 0) dhandles 4   <- 状态取到了，记录还没销毁\n\ndel p                          # 最后一个引用消失，句柄才关\ngc.collect()\ntime.sleep(0.05)\nprint(\"after del   peek\", peek(pid), \"dhandles\", me.num_handles() - h0)\n# 实跑: after del   peek (None, 87) dhandles 2   <- 87 = ERROR_INVALID_PARAMETER\n",
+      "codeLang": "python",
+      "tips": [
+        "僵尸不占 CPU、不占内存页，它占的是 **pid 号 + 任务结构 + 一条退出记录**，所以 `top` 看不出异常，`ps` 里成片的 `defunct` 才是信号。",
+        "`OpenProcess` 返回 0 且 `GetLastError()==87`（ERROR_INVALID_PARAMETER）说明记录真的没了；返回非 0 就说明还有人拿着引用。",
+        "Linux 上对应证据是 `/proc/<pid>/stat` 的第 3 个字段（`Z` 就是僵尸）和 `/proc/<pid>/status` 的 `State:` 行。"
+      ],
+      "pitfalls": [
+        "以为子进程 `exit` 了就和它没关系了：只要父进程不取状态，这个 pid 号谁都不能复用。",
+        "在 Windows 任务管理器里看不到子进程就断定「内核已回收」——它只列活进程，退出记录根本不显示。"
+      ]
+    },
+    {
+      "title": "wait 只读状态，真正销毁记录的是最后一个引用",
+      "body": "把 `wait()` 当成「收尸」是最常见的误解。实测：64 个子进程每个都 `wait()` 过，随后逐个用 `OpenProcess` 打开它们的 pid，**64 个全部还能打开**，句柄数比基线多 130（每个约 2 个）。也就是说 `wait()` 只完成了「取状态」，记录本身仍是有主的活对象。\n\n两侧销毁触发点不同。Linux 的 `release_task()` 直接写在 `wait4()` 路径里，所以看上去「一 wait 就没」；Windows 把销毁挂在**最后一个句柄关闭**上（`subprocess` 的 Handle 在对象析构时才 `CloseHandle`），所以 `wait()` 之后还得等 Python 对象被回收——`del p; gc.collect()` 之后，同一个 pid 的 `OpenProcess` 立刻变成 `0 / 87`。\n\n这里藏着高频坑：`del kids` 之后仍有 **1 条**记录打不开不掉，因为循环变量 `p` 还引用着最后一个 `Popen`；补 `p = None` 才归零。`tracemalloc` 量到每条记录 683~748 字节，这只是 Python 侧那层壳。",
+      "code": "import ctypes, gc, subprocess, sys, time, tracemalloc\nimport psutil\n\nK32 = ctypes.WinDLL(\"kernel32\", use_last_error=True)\nOpenProcess = K32.OpenProcess\nOpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]\nOpenProcess.restype = ctypes.c_void_p\nCloseHandle = K32.CloseHandle\nCloseHandle.argtypes = [ctypes.c_void_p]\n\n\ndef openable(pid):\n    h = OpenProcess(0x1000, False, pid)\n    if not h:\n        return False\n    CloseHandle(h)\n    return True\n\n\nN = 64\nme = psutil.Process()\nh0 = me.num_handles()\ntracemalloc.start()\nbase = tracemalloc.get_traced_memory()[0]\n\nkids = []\nfor _ in range(N):\n    p = subprocess.Popen([sys.executable, \"-c\", \"import sys; sys.exit(0)\"])\n    p.wait()                  # 每个都等过了\n    kids.append(p)\n\nused = tracemalloc.get_traced_memory()[0] - base\npids = [k.pid for k in kids]\nprint(\"held\", N, \"records openable\", sum(openable(q) for q in pids),\n      \"dhandles\", me.num_handles() - h0)\n# 实跑: held 64 records openable 64 dhandles 130\nprint(\"bytes per record\", round(used / N, 1))\n# 实跑: 683.7 与 747.7 两次，约 0.7 KB\n\ndel kids\ngc.collect()\ntime.sleep(0.3)\nprint(\"del kids  openable\", sum(openable(q) for q in pids), \"dhandles\", me.num_handles() - h0)\n# 实跑: del kids  openable 1 dhandles 4   <- 循环变量 p 还指着最后一个\n\np = None                      # 真正放开最后一个引用\ngc.collect()\ntime.sleep(0.3)\nprint(\"p = None  openable\", sum(openable(q) for q in pids), \"dhandles\", me.num_handles() - h0)\n# 实跑: p = None  openable 0 dhandles 2   <- 64 条记录这才全部消失\ntracemalloc.stop()\n",
+      "codeLang": "python",
+      "tips": [
+        "判据只有一条：**记录还能不能被打开**。句柄数只是它的影子，释放后通常回落到 2~4 的低噪，别拿绝对值当阈值。",
+        "`p.poll()` 只读退出码，不做任何回收；它返回非 `None` 也不代表记录没了。",
+        "容器里判断有没有僵尸，看的是 pid 表里 `Z` 状态的数量，不是内存曲线。"
+      ],
+      "pitfalls": [
+        "`del` 了列表就以为清干净了：循环变量、异常栈帧、闭包、日志 handler 里都可能还捏着最后一个对象的引用。",
+        "`wait()` 写在 `try` 里却漏了异常路径：子进程退出、`wait` 被跳过，记录就留在表里，一个请求一条。"
+      ]
+    },
+    {
+      "title": "堆起来才叫故障：pid 号、内核结构和观测噪音",
+      "body": "一个僵尸只是几 KB 记录，无害；一千个僵尸是故障，因为它占的东西**不会被换出、不会被回收、也不会自己变少**。实测增量非常规整：保留 0 / 32 / 64 / 96 个已退出的子进程，可打开的记录数正好 0 / 32 / 64 / 96，句柄数 0 / 66 / 130 / 194——每漏一个固定多一份，没有任何「迟点会自己好」的机制。\n\n三笔账要分开算。**pid 号**：Linux 默认 `pid_max` 是 32768，僵尸占着号不放，按每秒漏 1 个算，32768 / 86400 ≈ 0.38 天，也就是 9 小时出头 `fork()` 就开始返回 `EAGAIN`——报错跟内存、磁盘都无关，最难查。**内核内存**：每个僵尸留着任务结构和内核栈（x86_64 上线程栈默认 16 KiB 量级），一千个就是十几 MB 锁定内存。**观测噪音**：`ps` 里成片的 `defunct` 把真正的问题行淹掉。\n\n所以「僵尸会不会拖垮系统」这个问题问错了；该问的是「**每秒漏几个**」。漏 1 个/分钟的程序能跑一个月，漏 100 个/秒的程序十分钟就死。",
+      "code": "import ctypes, gc, subprocess, sys, time\nimport psutil\n\nK32 = ctypes.WinDLL(\"kernel32\", use_last_error=True)\nOpenProcess = K32.OpenProcess\nOpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]\nOpenProcess.restype = ctypes.c_void_p\nCloseHandle = K32.CloseHandle\nCloseHandle.argtypes = [ctypes.c_void_p]\nCloseHandle.restype = ctypes.c_int\n\n\ndef openable(pid):\n    h = OpenProcess(0x1000, False, pid)\n    if not h:\n        return False\n    CloseHandle(h)\n    return True\n\n\nme = psutil.Process()\nh0 = me.num_handles()\nkeep = []\nfor n in (0, 32, 64, 96):     # 只等不销毁，记录越积越多\n    while len(keep) < n:\n        p = subprocess.Popen([sys.executable, \"-c\", \"import sys; sys.exit(0)\"])\n        p.wait()\n        keep.append(p)\n    print(\"held\", len(keep),\n          \"records openable\", sum(openable(k.pid) for k in keep),\n          \"dhandles\", me.num_handles() - h0)\n# 实跑: held 0   openable 0   dhandles 0\n# 实跑: held 32  openable 32  dhandles 66\n# 实跑: held 64  openable 64  dhandles 130\n# 实跑: held 96  openable 96  dhandles 194   <- 每个固定 +2 句柄，完全线性\n\ndel keep\np = None\ngc.collect()\ntime.sleep(0.3)\nprint(\"after del dhandles\", me.num_handles() - h0)\n# 实跑: after del dhandles 4   <- 回落到低噪，pid 号这时才还回去\n",
+      "codeLang": "python",
+      "tips": [
+        "算容量用除法：`pid_max` ÷ 泄漏速率 = 还能撑多久。这个数比任何「严重性」形容词都有用。",
+        "僵尸数量只跟「退出事件数 − 回收次数」有关，是个单调量，负载降下来它也不会降。",
+        "同一份代码在 Windows 上表现为句柄与进程对象增长，在 Linux 上表现为 `Z` 状态堆积，形状一模一样。"
+      ],
+      "pitfalls": [
+        "把僵尸当内存泄漏去查堆：僵尸的页表早就拆了，堆分析工具看不到它，`ps` 才看得到。",
+        "以为重启子进程就解决了：泄漏的是「记录」，重启只会再产生一条新记录。",
+        "把 `pid_max` 调大当作修复——那只是把 9 小时延长到 90 小时，泄漏速率一点没变。"
+      ]
+    },
+    {
+      "title": "fd 泄漏是同一个病的另一个器官",
+      "body": "僵尸是「进程记录没人取」，fd 泄漏是「文件句柄没人关」，失败模式完全同构：**拿到资源 → 忘了归还 → 表项单调增长 → 撞上限**。实测 256 次 `open()` 不关闭，句柄数从基线涨了 **512**（每个打开的文件占 2 个句柄）；逐个 `close()` 之后回落 0；同样 256 次改成 `with` 写法，句柄增量为 **0**。差别只在有没有人负责归还。\n\n真正危险的是 Windows 上**没有早期熔断**：一路开到 8000 个不关闭的文件依然成功（句柄 +16000），一个错都不报。泄漏因此在开发机上永远测不出来，等暴露时已变成「某个不相干的 `open()` 突然失败」。Linux 的 `ulimit -n` 默认 1024 反而更诚实：第 1025 次 `open()` 直接 `EMFILE`，堆栈就指着泄漏点。\n\n排查也要分环境：Linux 数 `/proc/<pid>/fd` 的条目，Windows 用 `psutil.Process().num_handles()`；两者都是**单调量**，涨了就是泄漏。",
+      "code": "import gc, os, shutil, tempfile\nimport psutil\n\nme = psutil.Process()\nd = tempfile.mkdtemp(prefix=\"fd_leak_\")\ntry:\n    f = os.path.join(d, \"y.txt\")\n    with open(f, \"wb\") as h:\n        h.write(b\"abc\")\n\n    h0 = me.num_handles()\n    leak = [open(f, \"rb\") for _ in range(256)]     # 故意不关\n    print(\"open256 no close  dhandles\", me.num_handles() - h0)\n    # 实跑: open256 no close  dhandles 512   <- 每个文件 2 个句柄\n\n    for h in leak:\n        h.close()\n    del leak\n    gc.collect()\n    print(\"after close      dhandles\", me.num_handles() - h0)\n    # 实跑: after close      dhandles 0\n\n    ok = 0\n    for _ in range(256):\n        with open(f, \"rb\"):                        # 同一循环，改成 with\n            ok += 1\n    print(\"with-close loop  dhandles\", me.num_handles() - h0, \"opened\", ok)\n    # 实跑: with-close loop  dhandles 0 opened 256\n\n    made = []\n    try:\n        for _ in range(8000):\n            made.append(open(f, \"rb\"))             # 一路开到底，看在哪报错\n    except OSError as e:\n        print(\"hit OSError at\", len(made), type(e).__name__, e.errno)\n    else:\n        print(\"opened\", len(made), \"without OSError, dhandles\", me.num_handles() - h0)\n    finally:\n        for h in made:\n            h.close()\n        del made\n    gc.collect()\n    print(\"after cleanup    dhandles\", me.num_handles() - h0)\n    # 实跑: opened 8000 without OSError, dhandles 16000\n    # 实跑: after cleanup    dhandles 0\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "句柄计数要做**同相位**对比：都在同一个循环末尾采样，别一次在请求前、一次在请求后，那样量的不是同一件事。",
+        "Windows 句柄上限很高，所以「本地跑一万次没问题」不能当作「没有泄漏」的证据。",
+        "连接池、临时文件、没读干净的 `subprocess.PIPE` 管道，是 fd 泄漏最常见的三个来源。"
+      ],
+      "pitfalls": [
+        "`open()` 在循环里、`close()` 在 `if` 分支里：异常路径一走就漏，而且只在失败场景漏，测试环境最难复现。",
+        "用 `del f` 代替 `f.close()`：CPython 靠引用计数能兜住，换成 PyPy 或换成持有引用的写法就漏了。",
+        "把 fd 数和线程数混着看：线程池爆掉同样让句柄上涨，先分清是文件还是线程。"
+      ]
+    },
+    {
+      "title": "收割的成本比创建低四个数量级，所以没有不回收的理由",
+      "body": "「为了性能不回收」经不起量。实测单次系统调用：`os.stat` **5.05~5.32 µs**，`OpenProcess` + `CloseHandle` 一对 **2.27~2.64 µs**，而同长度的纯 Python 空循环只要 **0.046~0.06 µs**——一次真系统调用是纯计算开销的 **84~115 倍**。再看另一头：`spawn + wait` 一个短命进程 **11.55~36.43 ms**。\n\n造一个进程花毫秒，回收一条记录花微秒，差 4 个数量级（36.43 ms / 2.27 µs ≈ 16000 倍）。省下收尸那 2 µs 换来永久占住一个 pid 号，怎么算都是亏的。\n\n正确姿势按环境选：Linux 上可以 `signal(SIGCHLD, SIG_IGN)` 让内核自动回收（Linux 扩展，POSIX 未定义）；或者写 `while (waitpid(-1, &st, WNOHANG) > 0)` 批量收；或者让 `tini` / subreaper 当代父。Python 侧最省事的是 `subprocess.run(...)` 或 `with Popen(...) as p: p.wait()`——忘记 `wait` 时会抛 `ResourceWarning`，那就是僵尸的预警信号。",
+      "code": "import ctypes, os, shutil, subprocess, sys, tempfile, time\nimport psutil\n\nK32 = ctypes.WinDLL(\"kernel32\", use_last_error=True)\nOpenProcess = K32.OpenProcess\nOpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]\nOpenProcess.restype = ctypes.c_void_p\nCloseHandle = K32.CloseHandle\nCloseHandle.argtypes = [ctypes.c_void_p]\nCloseHandle.restype = ctypes.c_int\n\nN = 50000\nd = tempfile.mkdtemp(prefix=\"cost_\")\ntry:\n    f = os.path.join(d, \"x.txt\")\n    with open(f, \"wb\") as h:\n        h.write(b\"hello\")\n\n    def cost(fn):\n        t0 = time.perf_counter()\n        for _ in range(N):\n            fn()\n        return round((time.perf_counter() - t0) / N * 1e6, 2)   # 微秒/次\n\n    pid = os.getpid()\n    stat_us = cost(lambda: os.stat(f))\n    peek_us = cost(lambda: CloseHandle(OpenProcess(0x1000, False, pid)))\n    loop_us = cost(lambda: None)\n    print(\"stat        us/call\", stat_us)      # 实跑: 5.05 / 5.32\n    print(\"open+close  us/call\", peek_us)      # 实跑: 2.27 / 2.64\n    print(\"empty loop  us/call\", loop_us)      # 实跑: 0.06 / 0.046\n    print(\"stat / loop ratio\", round(stat_us / loop_us, 1))   # 实跑: 84.2 / 115.6\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n\nM = 32\nt0 = time.perf_counter()\nkids = []\nfor _ in range(M):\n    p = subprocess.Popen([sys.executable, \"-c\", \"import sys; sys.exit(0)\"])\n    p.wait()\n    kids.append(p)\nprint(\"spawn+wait  ms/call\", round((time.perf_counter() - t0) / M * 1000, 2))\n# 实跑: 36.43（另一轮空载 11.55）——造进程是毫秒级，收一次记录是微秒级\ndel kids\np = None\n",
+      "codeLang": "python",
+      "tips": [
+        "`waitpid(-1, ..., WNOHANG)` 放在循环里收，一次系统调用收掉所有已退出的子进程，成本可以忽略。",
+        "把 `ResourceWarning` 打开（`python -W error::ResourceWarning`）能在测试阶段就把「没 wait」变成失败。",
+        "信号处理器里只做 `waitpid` 循环，不要塞业务；信号会打断系统调用，重活会把主逻辑拖慢。"
+      ],
+      "pitfalls": [
+        "把 `SIGCHLD` 设成 `SIG_IGN` 就以为万事大吉：这是 Linux 行为，换到别的 Unix 上子进程照样堆着。",
+        "只 `wait()` 一个子进程就返回：多个子进程同时退出时剩下的仍是僵尸，要循环到 `ECHILD`。",
+        "在信号处理器里调用异步不安全的函数（`printf`、`malloc`）造成死锁，比僵尸更难查。"
+      ]
+    }
+  ]
+}

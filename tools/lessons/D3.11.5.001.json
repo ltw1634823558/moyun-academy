@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.11.5.001",
+  "sections": [
+    {
+      "title": "并列规则不写成全序，第一名就由插入顺序决定",
+      "body": "`max(count, key=count.get)` 只比次数、不看词：次数打平时它返回**迭代顺序里第一个**最大值，而字典的迭代顺序就是插入顺序（词第一次出现的先后）。同一张词频表 `{'b': 2, 'a': 2, 'c': 1}`，两种插入顺序跑出两个第一名——`['b', 'a', 'c']` 得 `'b'`，`['a', 'b', 'c']` 得 `'a'`；计数结果一致（`counts_same=True`），答案却不同。\n\n修法不是「打平时再比一次」，而是把规则写成**全序**：键取 `(-次数, 词)` 再用 `min`，即「次数多的优先，同次数字典序小的优先」。这个键对任意两个词都给出确定先后，结果就与插入顺序无关：两种顺序都返回 `'a'`，`rule_same=True`。\n\n这不是边角情形。200 段随机短文本（5 词的词表、每段 6 个词）里，`top_first` 与显式规则给出不同答案的有 **40 段**，正好两成。词表越小、文本越短，打平越频繁——线上字段（状态、级别、城市）的重复度远高于随机词。JS 的 `new Map()` 同样按插入顺序迭代，遍历时取「第一个最大值」复刻的是同一个坑。",
+      "code": "from collections import Counter\nimport random\n\n\ndef top_first(count):\n    # 按字典迭代顺序取第一个最大值：并列时谁先插入谁赢\n    return max(count, key=count.get)\n\n\ndef top_by_rule(count):\n    # 显式全序：次数降序，同次数按字典序升序\n    return min(count, key=lambda w: (-count[w], w))\n\n\nwords = \"b a b a c\".split()\nc1 = Counter()\nfor w in words:                 # 插入顺序 b, a, c\n    c1[w] += 1\nc2 = Counter()\nfor w in sorted(words):         # 插入顺序 a, b, c\n    c2[w] += 1\n\nprint(\"counts_same=%s counts=%s\" % (dict(c1) == dict(c2), dict(c1)))\nprint(\"order1=%s top_first=%r\" % (list(c1), top_first(c1)))\nprint(\"order2=%s top_first=%r\" % (list(c2), top_first(c2)))\nprint(\"rule_same=%s winner=%r\" % (top_by_rule(c1) == top_by_rule(c2), top_by_rule(c1)))\n\nassert dict(c1) == dict(c2)                     # 计数完全一致\nassert top_first(c1) == \"b\" and top_first(c2) == \"a\"   # 答案随插入顺序漂移\nassert top_by_rule(c1) == top_by_rule(c2) == \"a\"       # 显式规则稳定\n\nrandom.seed(5)\nvocab = [\"alpha\", \"bravo\", \"charlie\", \"delta\", \"echo\"]\ndiff = 0\nfor _ in range(200):\n    t = [random.choice(vocab) for _ in range(6)]\n    c = Counter(t)\n    if top_first(c) != top_by_rule(c):\n        diff += 1\nprint(\"random200 mismatch=%d\" % diff)\nassert diff == 40",
+      "codeLang": "python",
+      "tips": [
+        "判据只有一句：把规则写成键 `(-次数, 词)` 之后，输出与输入顺序无关，才算规则写死了。",
+        "比较器要能对任意两个候选给出确定先后，只比次数不算全序。",
+        "测试数据必须包含「第一名并列」的用例，`a b a c` 这种只有尾部长尾打平的文本测不出问题。"
+      ],
+      "pitfalls": [
+        "用 `max(count, key=count.get)` 一行搞定，在随机数据上碰巧总对，等到词表变小、文本变短就换答案。",
+        "以为 Python 3.7+ 字典有序所以没有坑：有序恰恰意味着结果绑定插入顺序，换个切分顺序就换冠军。",
+        "在 JS 里用 `count.set` 计数、再遍历 `for (const [w, n] of count)` 取第一个最大值，同一份数据在 V8 某个版本前后给出不同答案。"
+      ]
+    },
+    {
+      "title": "空输入先定「没有答案」返回什么，再谈计数",
+      "body": "`''.split(' ')` 返回 `['']`，不是 `[]`：空字符串被当成一个词，`Counter` 得到 `{'': 1}`，三个空格得到 `{'': 4}`。于是 `max(count, key=count.get)` 稳稳返回 `''`——不抛异常，只是把一个不存在的空词当第一名交上去。\n\n换成不带参数的 `text.split()`（或先过滤空串）计数对了，可空输入下 `max()` 会抛 `ValueError: max() iterable argument is empty`：日志里只有异常类型，没有输入上下文。所以接口要先回答「一个词都没有时返回什么」，本篇统一返回 `None`，空串、纯空格、空格与制表符混排三种输入实测都返回 `None`。\n\n越界同理：`''.split()[0]` 抛 `IndexError: list index out of range`，别先取 `words[0]` 再判空——判空顺序反了，空输入走不到那一行。\n\n计数还会溢出：`ctypes.c_int32` 从 `2**31-2` 连加三次得 `-2147483647`，词频回绕成负数后永远排不到第一，且没有任何报错；Java 的 `int`、JS 的 `Number`（安全整数上限 `2**53`）是同一类风险。",
+      "code": "from collections import Counter\nimport ctypes\n\n\ndef top_word(text):\n    # 不带参数的 split() 会吞掉连续空白；空输入得到空表\n    count = Counter(text.split())\n    if not count:\n        return None\n    return min(count, key=lambda w: (-count[w], w))\n\n\nfor t in [\"\", \"   \", \"\\t\\n \", \"hello\", \"a  b   a\"]:\n    print(\"in=%-9s -> %r\" % (repr(t), top_word(t)))\nassert top_word(\"\") is None and top_word(\"   \") is None and top_word(\"\\t\\n \") is None\nassert top_word(\"hello\") == \"hello\" and top_word(\"a  b   a\") == \"a\"\n\nprint(\"''.split(' ')=%r Counter=%s\" % (\"\".split(' '), dict(Counter(\"\".split(' ')))))\nprint(\"blank.split(' ')=%r Counter=%s\" % (\"   \".split(' '), dict(Counter(\"   \".split(' ')))))\nblank = Counter(\"   \".split(' '))\nprint(\"naive max on blank -> %r\" % max(blank, key=blank.get))\n\ntry:\n    empty = Counter(w for w in \"   \".split(' ') if w)\n    max(empty, key=empty.get)\nexcept ValueError as e:\n    print(\"ValueError:\", e)\n\ntry:\n    \"\".split()[0]\nexcept IndexError as e:\n    print(\"IndexError:\", e)\n\nprint(\"tokens=%d uniq=%d\" % (len(\"a  b   a\".split()), len(set(\"a  b   a\".split()))))\n\nc = ctypes.c_int32(2 ** 31 - 2)\nfor _ in range(3):\n    c.value += 1\nprint(\"c_int32 from 2**31-2 plus3 ->\", c.value)\nassert c.value == -2147483647",
+      "codeLang": "python",
+      "tips": [
+        "先定契约再写循环：空输入返回 `None` 还是抛异常，写进函数名或文档，调用方就不用猜。",
+        "`split(' ')` 与 `split()` 是两个函数：前者保留空 token，后者合并任意空白。词频统计几乎总该用后者。",
+        "边界用例至少四条：空串、纯空白、单个词、只剩一个词与别人并列。"
+      ],
+      "pitfalls": [
+        "用 `split(' ')` 切词，`{'': 4}` 这种表在本地小样本上不显眼，上线后空行、连续空格一多就冒出来。",
+        "先写 `words[0]` 再判空，空输入直接 `IndexError`，而异常信息里连输入是什么都没有。",
+        "把计数塞进 `int`/`Number` 之类定宽类型还做累加，2**31 之后静默回绕成负数。"
+      ]
+    },
+    {
+      "title": "比较符写反：`>` 与 `>=` 只差一个字符，答案差一个词",
+      "body": "同一份计数，四个变体给出四种答案。文本 `alpha bravo alpha bravo`（各 2 次）在「严格 `>` 比次数 + 字典序升序兜底」下得 `'alpha'`，把 `>` 换成 `>=` 就得 `'bravo'`：`>=` 让最后一次打平的词顶掉前面的赢家，等价于「取最后出现的最大值」，和字典序兜底互相打架。反过来把兜底写成 `w > best`（取字典序大的），`kiwi fig kiwi fig lime` 从 `'fig'` 变成 `'kiwi'`——降序兜底把规则整个反转了。\n\n200 段随机文本上量一下：`>=` 版与正确规则差 **35 段**，降序兜底版差 **67 段**（三分之一），两个都错时又回到 35 段。为什么容易犯：`>` 和 `>=` 只差一个字符，在「第一名不并列」的数据上完全等价，而手写用例 `a b a c` 恰好只有尾部长尾打平（`a` 2 次，`b`、`c` 各 1 次），第一名并列这条路径一次都没被走到，单测于是全绿。",
+      "code": "import random\nfrom collections import Counter\n\n\ndef top(text, strict=True, lex_asc=True):\n    # strict=False 时用 >= 比次数：最后一次打平会顶掉前面的赢家\n    count = Counter(text.split())\n    best, bestn = \"\", 0\n    for w, n in count.items():\n        if (n > bestn) if strict else (n >= bestn):\n            best, bestn = w, n\n        elif n == bestn and ((w < best) if lex_asc else (w > best)):\n            best, bestn = w, n\n    return best\n\n\nsamples = [\"alpha bravo alpha bravo\", \"kiwi fig kiwi fig lime\", \"b a b a c\"]\nfor t in samples:\n    row = [top(t, s, a) for s, a in ((True, True), (False, True), (True, False), (False, False))]\n    print(\"%-26s strict/asc=%-7r ge/asc=%-7r strict/desc=%-7r ge/desc=%r\"\n          % (t, row[0], row[1], row[2], row[3]))\n\nassert [top(t, True, True) for t in samples] == [\"alpha\", \"fig\", \"a\"]\n\nrandom.seed(11)\nvocab = [\"alpha\", \"bravo\", \"charlie\", \"delta\"]\ntexts = [\" \".join(random.choice(vocab) for _ in range(random.randint(3, 8))) for _ in range(200)]\nbase = [top(t, True, True) for t in texts]\nfor name, s, a in ((\"ge+asc\", False, True), (\"strict+desc\", True, False), (\"ge+desc\", False, False)):\n    got = [top(t, s, a) for t in texts]\n    diff = sum(1 for x, y in zip(got, base) if x != y)\n    print(\"%-12s diff_vs_rule=%d / 200\" % (name, diff))\n\nge_asc = sum(1 for x, y in zip([top(t, False, True) for t in texts], base) if x != y)\ndesc = sum(1 for x, y in zip([top(t, True, False) for t in texts], base) if x != y)\nassert (ge_asc, desc) == (35, 67)",
+      "codeLang": "python",
+      "tips": [
+        "先写规则再写比较符：把 `(-次数, 词)` 当键之后，`>` 还是 `>=` 的选择空间就消失了。",
+        "测试集里必须有一条「两个词次数相同且并列第一」的用例，其余边角覆盖不到这个分支。",
+        "把四种变体的答案并排打印，比读代码更容易发现兜底方向反了。"
+      ],
+      "pitfalls": [
+        "用 `>=` 更新赢家，写起来更像「取最大」，但在并列时返回最后一个，结果依赖遍历顺序。",
+        "强（`<`/`>`）弱（`<=`/`>=`）比较符随手互换，并声称「反正只差一个等于号」。",
+        "只对拍最终答案、不对拍「打平时选了谁」，错误被正确率掩盖。"
+      ]
+    },
+    {
+      "title": "计数 O(n) 与选最大 O(k)：把比较次数数出来",
+      "body": "两个阶段的代价要分开数。n=5000 个 token、词表 1000 个词，实际落成 k=993 个不同词：计数阶段读字典 5000 次、写字典 5000 次，合计 10000 次操作，严格 2n；选择阶段一趟扫描只要 **993** 次比较（k−1），`min()` 加键是 **992** 次，而「全排序再取第一个」要 **8535** 次比较，是扫描的 8.6 倍。暴力解（每个不同词都把全部 token 重数一遍）**4965000** 次，正好 n·k，是扫描的 5000 倍。\n\n规模变化说明代价归属：n=2000/4000/8000 时 k=853/977/1000，字典操作 4000/8000/16000（永远 2n），扫描比较 853/977/1000——选择阶段只跟 k 有关，跟 n 无关。所以只要第一名时排序整张表是白花钱；反过来要 top-10 或全量有序输出，排序才划算。\n\n断言对拍：100 段随机短文本上，扫描版、`min()` 版与暴力解三者答案 **0 处不一致**，说明省掉的比较不是靠牺牲正确性换来的。",
+      "code": "import random\n\n\ndef count_words(words):\n    # 每来一个 token 都是「读一次 + 写一次」字典\n    count = {}\n    gets = sets = 0\n    for w in words:\n        gets += 1\n        count[w] = count.get(w, 0) + 1\n        sets += 1\n    return count, gets, sets\n\n\nclass K:\n    # 给键套一层，用 __lt__ 数出真实比较次数\n    __slots__ = (\"v\",)\n    cmps = 0\n\n    def __init__(self, v):\n        self.v = v\n\n    def __lt__(self, other):\n        K.cmps += 1\n        return self.v < other.v\n\n\ndef top_min(count):\n    K.cmps = 0\n    best = min(count, key=lambda w: K((-count[w], w)))\n    return best, K.cmps\n\n\ndef top_sort(count):\n    K.cmps = 0\n    best = sorted(count, key=lambda w: K((-count[w], w)))[0]\n    return best, K.cmps\n\n\ndef top_scan(count):\n    cmps = 0\n    best, bestn = None, -1\n    for w, n in count.items():\n        cmps += 1\n        if n > bestn or (n == bestn and w < best):\n            best, bestn = w, n\n    return best, cmps\n\n\ndef top_brute(words):\n    # 暴力解：每个不同词都把全部 token 重数一遍\n    uniq = sorted(set(words))\n    best, bestn, cmps = None, -1, 0\n    for w in uniq:\n        c = 0\n        for x in words:\n            cmps += 1\n            if x == w:\n                c += 1\n        if c > bestn or (c == bestn and w < best):\n            best, bestn = w, c\n    return best, cmps\n\n\nrandom.seed(9)\nvocab = [\"w%03d\" % i for i in range(1000)]\nwords = [random.choice(vocab) for _ in range(5000)]\ncount, gets, sets = count_words(words)\nk = len(count)\nb1, c1 = top_scan(count)\nb2, c2 = top_min(count)\nb3, c3 = top_sort(count)\nb4, c4 = top_brute(words)\nprint(\"n=%d k=%d gets=%d sets=%d\" % (len(words), k, gets, sets))\nprint(\"scan  best=%r cmps=%d\" % (b1, c1))\nprint(\"min() best=%r cmps=%d\" % (b2, c2))\nprint(\"sort  best=%r cmps=%d\" % (b3, c3))\nprint(\"brute best=%r cmps=%d\" % (b4, c4))\nassert b1 == b2 == b3 == b4\nassert (k, c1, c2, c3, c4) == (993, 993, 992, 8535, 4965000)\n\nfor n in (2000, 4000, 8000):\n    random.seed(9)\n    ws = [random.choice(vocab) for _ in range(n)]\n    ct, g, s = count_words(ws)\n    bb, cc = top_scan(ct)\n    print(\"n=%-5d k=%-5d ops=%-6d scan_cmps=%d\" % (n, len(ct), g + s, cc))\n\nbad = 0\nfor _ in range(100):\n    ws = [random.choice(vocab[:50]) for _ in range(random.randint(1, 12))]\n    ct, _, _ = count_words(ws)\n    if top_scan(ct)[0] != top_brute(ws)[0] or top_min(ct)[0] != top_brute(ws)[0]:\n        bad += 1\nprint(\"crosscheck 100 texts mismatch=%d\" % bad)\nassert bad == 0",
+      "codeLang": "python",
+      "tips": [
+        "把「比较次数」包成可计数的对象（`__lt__` 自增），比读代码估 O(·) 可靠得多。",
+        "两个阶段的量纲要分开报：计数是 2n 次字典操作，选择是 k−1 次比较，混在一起就说不清瓶颈。",
+        "k 远小于 n 时选线性扫描；要 top-N 才值得排序。同一份代码在 k≈n 时两种做法就持平了。"
+      ],
+      "pitfalls": [
+        "拿 `sorted(count.items(), key=...)[0]` 取第一名，n=5000 时白花 8535 次比较换一个只扫 993 次就能得到的答案。",
+        "看到 n 翻倍就以为选择阶段也翻倍：这里 n 从 2000 到 8000，扫描比较只从 853 涨到 1000。",
+        "用计时而不是操作次数比较两种写法，同一台机器两次运行就能差出三成。"
+      ]
+    },
+    {
+      "title": "默认参数与共享入参：统计函数把调用方的数据写坏",
+      "body": "`def top_word_cached(text, count={})` 的默认值只在定义时创建一次，之后每次调用共用同一个 dict。第一次调用 `z z` 得 `'z'`，第二次调用 `y x` 仍返回 `'z'`——而单独统计 `y x` 应该是 `'x'`（1:1 并列取字典序小的）。返回的词根本不在这次输入里。\n\n换个马甲：把结果写进调用方传进来的 dict。`shared` 初始 `{'a': 0}`，第一次 `a b` 后是 `{'a': 1, 'b': 1}`，第二次同样的文本变成 `{'a': 2, 'b': 2}`——调用方以为只是算个词频，数据被翻倍。修法两条：默认参数写 `None`、进函数再新建；或者返回新 dict、不碰入参。\n\n第三种：`set` 去重。`delta alpha charlie alpha bravo` 的首次出现顺序是 `[delta, alpha, charlie, bravo]`，而 `list(set(words))` 在 `PYTHONHASHSEED=0` 下是 `[charlie, alpha, delta, bravo]`；固定种子 0~4 各起一个子进程跑同一行代码，拿到 **5 种互不相同**的顺序。「先 set 去重再按次数排序」在并列时结果随机；要保序用 `dict.fromkeys`。",
+      "code": "import os, subprocess, sys\nfrom collections import Counter\n\n\ndef top_word_cached(text, count={}):\n    # 默认值只在定义时创建一次：这个 dict 在多次调用之间存活\n    for w in text.split():\n        count[w] = count.get(w, 0) + 1\n    return min(count, key=lambda w: (-count[w], w))\n\n\nr1 = top_word_cached(\"z z\")\nr2 = top_word_cached(\"y x\")\nprint(\"call1 'z z' ->\", r1, \"| call2 'y x' ->\", r2)\nc = Counter(\"y x\".split())\nprint(\"call2 standalone ->\", min(c, key=lambda w: (-c[w], w)), dict(c))\nassert (r1, r2) == (\"z\", \"z\")          # 第二次调用被第一次的残留污染\n\n\ndef count_into(text, out):\n    # 原地改调用方传进来的 dict\n    for w in text.split():\n        out[w] = out.get(w, 0) + 1\n    return out\n\n\nshared = {\"a\": 0}\ncount_into(\"a b\", shared)\nprint(\"shared after 1st ->\", dict(shared))\ncount_into(\"a b\", shared)\nprint(\"shared after 2nd ->\", dict(shared))\nassert dict(shared) == {\"a\": 2, \"b\": 2}\n\nwords = \"delta alpha charlie alpha bravo\".split()\nprint(\"first_appearance ->\", list(dict.fromkeys(words)))\n\norders = {}\nfor seed in (\"0\", \"1\", \"2\", \"3\", \"4\"):\n    r = subprocess.run([sys.executable, \"-c\",\n                        \"print(' '.join(set('delta alpha charlie alpha bravo'.split())))\"],\n                       capture_output=True, text=True,\n                       env={**os.environ, \"PYTHONHASHSEED\": seed})\n    orders[seed] = r.stdout.split()\nprint(\"seed0 order      ->\", orders[\"0\"])\nprint(\"seeds=5 distinct_orders=%d\" % len({tuple(v) for v in orders.values()}))\nprint(\"seed0_equal_first ->\", orders[\"0\"] == list(dict.fromkeys(words)))\nassert orders[\"0\"] == [\"charlie\", \"alpha\", \"delta\", \"bravo\"]\nassert len({tuple(v) for v in orders.values()}) == 5",
+      "codeLang": "python",
+      "tips": [
+        "统计函数只读入参、返回新对象；要复用缓冲区就由调用方显式传一个「已经被清空」的容器。",
+        "看到 `def f(..., acc={})` 或 `acc=[]` 就改：默认值只创建一次，这是唯一不需要复现就能判定的 bug。",
+        "去重保序用 `dict.fromkeys`；`set` 只保证成员关系，不保证顺序，也不保证跨进程稳定。"
+      ],
+      "pitfalls": [
+        "把统计 dict 当默认参数缓存，第二次调用把上一次的词带上，返回一个不在输入里的词。",
+        "「就地把结果累加进入参」，调用方复用同一个 dict 时数据被翻倍，而函数签名上完全看不出来。",
+        "先 `set` 去重再排序输出，并列时顺序随哈希种子变，CI 上时过时不过。"
+      ]
+    }
+  ]
+}

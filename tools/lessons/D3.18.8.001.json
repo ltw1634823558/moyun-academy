@@ -1,0 +1,80 @@
+{
+  "kp_id": "D3.18.8.001",
+  "sections": [
+    {
+      "title": "内存一直涨，先分清三条曲线：只有斜率恒定的那条才叫泄漏",
+      "body": "「内存持续上涨且不下降」不是结论，是三种现象的共同描述。第一步不是翻代码，而是把「请求数 -> gc 后仍占用的字节」画成曲线看**形状**：全局容器只加不删是**线性**，斜率恒定、gc 后不回落；有界缓存是**先涨后平**；瞬时对象是**锯齿**，gc 后回基线。\n\n实测 2 万次请求、三个检查点（5000 / 10000 / 20000）：线性那条占 1093500 / 2196948 / 4404908 B，每请求稳定在 220 上下；cap=1000 的有界缓存封顶在 284856 B，每请求摊销从 56.9 B 掉到 14.2 B；瞬时对象只留下 672 B。\n\n判据只有一条：**每请求字节数会不会随请求数下降**。有界缓存会掉（56.9 -> 28.5 -> 14.2），泄漏不会（218.7 -> 219.7 -> 220.2）。这是两者在数据上唯一的区别，也是唯一能落到工单上的定性依据。\n\n斜率还能换成时间：220.2 B/请求 × 300 QPS = 226.8 MB/h，1200 MB 预算除以它就是 5.3 小时后的 OOMKilled。没有这个换算，「内存泄漏」只是一句猜测。",
+      "code": "\"\"\"三条内存曲线 + 从斜率算出的容量账。\"\"\"\nimport gc\nimport tracemalloc\n\nCHECKPOINTS = (5000, 10000, 20000)\nCAP = 1000\nQPS = 300\nSTART_MB, LIMIT_MB = 300.0, 1500.0\n\n\ndef make_leak():\n    \"\"\"模块级列表持有每一次请求的数据, 只 append 不删。\"\"\"\n    store = []\n    def step():\n        store.append({\"id\": len(store), \"body\": \"x\" * 200})\n    return step\n\n\ndef make_bounded():\n    \"\"\"有界缓存: 超过 CAP 就丢掉最老的一条。\"\"\"\n    store, order, cnt = {}, [], [0]\n    def step():\n        i = cnt[0]\n        cnt[0] += 1\n        store[i] = {\"id\": i, \"body\": \"x\" * 200}\n        order.append(i)\n        if len(order) > CAP:\n            store.pop(order.pop(0), None)\n    return step\n\n\ndef make_transient():\n    \"\"\"瞬时对象: 只有最后一个被引用, 其余交给 GC。\"\"\"\n    sink, cnt = [None], [0]\n    def step():\n        i = cnt[0]\n        cnt[0] += 1\n        sink[0] = {\"id\": i, \"body\": \"x\" * 200}\n    return step\n\n\ndef curve(factory):\n    tracemalloc.start()\n    base = tracemalloc.get_traced_memory()[0]\n    step, done, rows = factory(), 0, []\n    for cp in CHECKPOINTS:\n        while done < cp:\n            step()\n            done += 1\n        gc.collect()\n        cur = tracemalloc.get_traced_memory()[0] - base\n        rows.append((cp, cur, cur / cp))\n    tracemalloc.stop()\n    return rows\n\n\nprint(\"%-20s %8s %13s %11s\" % (\"shape\", \"reqs\", \"retained(B)\", \"per_req(B)\"))\nlast = {}\nfor name, factory in ((\"A global list\", make_leak),\n                      (\"B bounded cap=1000\", make_bounded),\n                      (\"C transient\", make_transient)):\n    rows = curve(factory)\n    last[name] = rows[-1][2]\n    for cp, cur, per in rows:\n        print(\"%-20s %8d %13d %11.1f\" % (name, cp, cur, per))\n\nper_req = last[\"A global list\"]\nmb_per_h = per_req * QPS * 3600 / 1024 / 1024\nbudget = LIMIT_MB - START_MB\nprint()\nprint(\"slope A = %.1f B/req * %d QPS = %.1f MB/h\" % (per_req, QPS, mb_per_h))\nprint(\"budget %.0f MB -> OOMKilled at hour %.1f\" % (budget, budget / mb_per_h))\nprint(\"24h without fix -> %.0f MB\" % (START_MB + mb_per_h * 24))\nprint(\"restart every 4h -> %d restarts/day, %d s downtime/day\"\n      % (24 // 4, (24 // 4) * 40))",
+      "codeLang": "python",
+      "tips": [
+        "盯「每请求字节数」这一列的趋势：有界缓存会往下掉（56.9 -> 28.5 -> 14.2），泄漏恒定在 220 左右，这是唯一可靠的定性判据。",
+        "必须 `gc.collect()` 之后再读 `get_traced_memory`，读到的是「还活着」的部分；不 collect 读到的是峰值，会把临时对象算成泄漏。",
+        "斜率要换算成时间才有说服力：220.2 B/请求 × 300 QPS = 226.8 MB/h，1200 MB 预算 = 5.3 小时。"
+      ],
+      "pitfalls": [
+        "只报「内存占用 1.2 GB」不报斜率：1.2 GB 稳定一周和 1.2 GB 每小时涨 226.8 MB 是两种病，处置相反。",
+        "看到曲线往上就判定泄漏：有界缓存冷启动阶段也在涨（实测 5000 次时已占 284584 B），它只是封顶了，不是漏。"
+      ]
+    },
+    {
+      "title": "斜率 = 每秒留下几条 × 每条多大，先砍条数再砍体积",
+      "body": "工单要回答的第二问是「多快」。斜率由两个因子相乘：**每秒留下多少条** × **每条占多少字节**。两者的可压缩性差一个数量级，处置顺序因此固定：先砍条数，再砍每条大小。\n\n实测同一条业务数据（`uid` / `sku` / `ts` 三个字段）：dict 存 2 万条占 6203208 B，即 310.2 B/行；换成 `__slots__` 类占 3644736 B，即 182.2 B/行，比值 1.70x。\n\n这里有个特别骗人的坑：`sys.getsizeof` 读 dict 行只有 184 B，读 slots 行 56 B；而整行实测差 127 B 是 **key 字符串与哈希表槽位**，`getsizeof` 一个都看不到，拿它估总量会低估 40% 以上。\n\n放回线上：20 万条 dict 行 = 200000 × 310.2 B ≈ 59.2 MiB，一个「只缓存 20 万条、看起来很克制」的字典就能吃掉近 60 MB，且随流量线性叠加。\n\n顺序不能反：条数从 20 万砍到 2 千，斜率按比例掉到 1/100；换 `__slots__` 只降到 0.59 倍（实测斜率 226.8 -> 133.2 MB/h，OOM 从 5.3 推到 9.0 小时，还是死）。",
+      "code": "\"\"\"同一条数据, dict 与 __slots__ 各占多少: 涨得快不快取决于单条多大。\"\"\"\nimport gc\nimport sys\nimport tracemalloc\n\nN = 20000\n\n\nclass Row:\n    __slots__ = (\"uid\", \"sku\", \"ts\")\n\n    def __init__(self, uid, sku, ts):\n        self.uid, self.sku, self.ts = uid, sku, ts\n\n\ndef measure(build):\n    tracemalloc.start()\n    base = tracemalloc.get_traced_memory()[0]\n    keep = [build(i) for i in range(N)]\n    gc.collect()\n    used = tracemalloc.get_traced_memory()[0] - base\n    tracemalloc.stop()\n    return used, len(keep)\n\n\nd_bytes, _ = measure(lambda i: {\"uid\": i, \"sku\": \"SKU-%05d\" % i, \"ts\": 1700000000 + i})\ns_bytes, _ = measure(lambda i: Row(i, \"SKU-%05d\" % i, 1700000000 + i))\nprint(\"%d 条记录被模块级列表持有\" % N)\nprint(\"  dict 行 : %8d B  %6.1f B/行\" % (d_bytes, d_bytes / N))\nprint(\"  slots 行: %8d B  %6.1f B/行\" % (s_bytes, s_bytes / N))\nprint(\"  比值    : %.2fx\" % (d_bytes / s_bytes))\nprint()\nprint(\"sys.getsizeof(dict 行)  = %d B\" % sys.getsizeof({\"uid\": 1, \"sku\": \"SKU-00001\", \"ts\": 1}))\nprint(\"sys.getsizeof(slots 行) = %d B\" % sys.getsizeof(Row(1, \"SKU-00001\", 1)))\nprint(\"差 %.0f B 是 key 与哈希表槽位, getsizeof 看不到\" % (d_bytes / N - s_bytes / N))",
+      "codeLang": "python",
+      "tips": [
+        "先算条数再算字节：20 万条 dict 行 = 200000 × 310.2 B ≈ 59.2 MiB，一个「只缓存 20 万条」的字典就够吃掉 60 MB。",
+        "`sys.getsizeof` 只报外壳（dict 行 184 B），整行实测 310.2 B，差额 127 B 全是 key 与哈希槽位，估总量会低估 40%。",
+        "顺序固定：有界化把斜率按比例砍到 1/100，`__slots__` 只砍到 0.59 倍（226.8 -> 133.2 MB/h），所以先做有界再做瘦身。"
+      ],
+      "pitfalls": [
+        "用 `sys.getsizeof` 累加估算进程内存：它不递归，也不含 dict 的 key 字符串，估出来的数只有实际的一半多。",
+        "把「只缓存 20 万条」当成有界：条数上限设得比真实数据量还大，等于没有上限，实测仍是 226.8 MB/h 线性增长。"
+      ]
+    },
+    {
+      "title": "gc 后不降就做两次快照取差：涨在哪一行由 lineno 直接指出来",
+      "body": "曲线说明「有泄漏」，斜率说明「多快」，第三步才是**定位到代码行**：跑一段取快照，再跑同样流量取第二次，两张快照做差按增量排序。\n\n实测 2000 次请求取快照 1、再跑 8000 次取快照 2，`compare_to(s1, \"lineno\")` 净增 1809512 B，除以 8000 次是 226.2 B/次——和曲线量出的 220.2 B/请求同一量级。两条独立路径对上了，才敢在工单上写结论。\n\n排第一的行 `+1309184 B` 指向 line 19 的 `self.payload = \"x\" * 200`，排第二的 `+251872 B` 指向 line 14 的 `self.seq`，即实例 `__dict__` 槽位。快照给的是**分配点**，不是「谁持有它」，持有者还得读代码确认。\n\n一击定性的证据是 `cache_info()`：`CacheInfo(hits=0, misses=10000, maxsize=None, currsize=10000)`。请求 10000 次、misses 也是 10000、缓存躺着 10000 条，**命中 0 次**——键里混进了 `self`，每个请求开一个新键，缓存一条都复用不上，只是在把实例钉在内存里。",
+      "code": "\"\"\"一次请求建一个对象 + 挂一个无上限 lru_cache, 两次快照之间涨了多少。\"\"\"\nimport gc\nimport tracemalloc\nfrom functools import lru_cache\n\n\nclass OrderService:\n    def __init__(self, seq):\n        self.seq = seq\n        self.payload = \"x\" * 200\n\n    @lru_cache(maxsize=None)          # 键里含 self: 实例被缓存钉住, 永不回收\n    def rate_of(self, sku_id):\n        return sku_id * 2\n\n\ndef run(n):\n    for i in range(n):\n        OrderService(i).rate_of(i)\n    gc.collect()\n\n\ntracemalloc.start(5)\nrun(2000)\ns1 = tracemalloc.take_snapshot()\nrun(8000)\ns2 = tracemalloc.take_snapshot()\n\nprint(\"snapshot 1: 2000 次请求后   snapshot 2: 再 8000 次后\")\nfor stat in s2.compare_to(s1, \"lineno\")[:2]:\n    frame = stat.traceback[0]\n    print(\"  %8d B  (%+9d B)  line %d\" % (stat.size, stat.size_diff, frame.lineno))\ntotal = sum(st.size_diff for st in s2.compare_to(s1, \"lineno\"))\nprint(\"两次快照之间净增 %d B, 除以 8000 次 = %.1f B/次\" % (total, total / 8000))\nprint(\"cache_info: %s\" % (OrderService.rate_of.cache_info(),))\ntracemalloc.stop()",
+      "codeLang": "python",
+      "tips": [
+        "快照要 `tracemalloc.start(5)` 才有回溯帧；两次快照之间跑同样的流量，差值才有意义。",
+        "两条独立路径对得上才敢下结论：曲线量出 220.2 B/请求，快照差算出 226.2 B/次，同一量级。",
+        "`cache_info()` 里 `currsize` 追平总请求数且 `hits=0`，就是键含 `self` 的铁证，不是缓存是泄漏。"
+      ],
+      "pitfalls": [
+        "把 `@lru_cache` 挂在实例方法上还写 `maxsize=None`：键里含 `self`，每个实例被钉住，实测 10000 次请求命中 0 次。",
+        "把快照里的分配点当成「持有者」：lineno 指的是 `self.payload` 的创建位置，真正钉住它的是那个缓存，两处都要改。"
+      ]
+    },
+    {
+      "title": "扩容、重启、调缓存上限都只是把 OOM 往后推，斜率不会自己归零",
+      "body": "同一个故障有五种「处置」，对斜率的影响差一个数量级，用同一把尺子量一遍就知道谁在敷衍。基线：220.2 B/请求、300 QPS、226.8 MB/h，1200 MB 预算，5.3 小时后 OOMKilled。\n\n**扩内存**：limit 从 1500 翻到 3000 MB，OOM 从 5.3 推到 11.9 小时，斜率一点没变。**扩机器**更糟：QPS 从 300 涨到 600，斜率 453.6 MB/h，2.6 小时就死——扩容在泄漏面前经常是加速。\n\n**改缓存上限**：`cap 20000 -> 2000` 这条，斜率仍是 226.8 MB/h、OOM 还是 5.3 小时，改的不是那个在漏的容器。**换对象布局**：`dict -> __slots__` 把斜率压到 133.2 MB/h、OOM 推到 9.0 小时，有改善但仍然会死。\n\n**定时重启**：每 4 小时一次是 6 次/天、240 秒停机/天，把 OOMKilled 换成计划内重启，24 小时堆需求仍是 5743 MB，只是被切成锯齿。只有 `per_req=0`（真正断掉引用）那一行斜率 0.0 MB/h、24 小时后仍是 300 MB。\n\n验收标准就该这么写：**修复后斜率必须是 0，不是「涨得慢一点」**。",
+      "code": "\"\"\"扩容 / 重启 / 改缓存上限 / 换对象布局 四种处置对斜率的影响。\"\"\"\nPER_REQ = 220.2          # 实测: 每请求 gc 后仍保留的字节\nDICT_B, SLOT_B = 310.2, 182.2   # 实测: 单条 dict 行 / __slots__ 行的字节\nSTART_MB, LIMIT_MB = 300.0, 1500.0\nRESTART_S = 40\n\n\ndef slope(per_req, qps):\n    return per_req * qps * 3600 / 1024 / 1024\n\n\ndef oom_hour(per_req, qps, limit=LIMIT_MB):\n    s = slope(per_req, qps)\n    return s, ((limit - START_MB) / s if s else None)\n\n\nbase_s, base_h = oom_hour(PER_REQ, 300)\nprint(\"baseline : %.1f B/req, 300 QPS -> %.1f MB/h, OOM at hour %.1f\"\n      % (PER_REQ, base_s, base_h))\nprint(\"24h 不修  : %.0f MB\" % (START_MB + base_s * 24))\nprint()\nscaled = PER_REQ * SLOT_B / DICT_B\nfor label, per_req, qps, limit in (\n        (\"limit 翻倍到 3000MB\", PER_REQ, 300, 3000.0),\n        (\"QPS 翻到 600\", PER_REQ, 600, LIMIT_MB),\n        (\"cap 20000 -> 2000\", PER_REQ, 300, LIMIT_MB),\n        (\"dict -> __slots__\", scaled, 300, LIMIT_MB),\n        (\"断掉引用 per_req=0\", 0.0, 300, LIMIT_MB)):\n    s, h = oom_hour(per_req, qps, limit)\n    tail = (\"hour %.1f\" % h) if h is not None else \"never\"\n    print(\"%-22s slope %6.1f MB/h -> OOM %s\" % (label, s, tail))\nprint()\nprint(\"restart every 4h : %d restarts/day, %d s downtime/day\"\n      % (24 // 4, (24 // 4) * RESTART_S))",
+      "codeLang": "python",
+      "tips": [
+        "把每种处置都换算成「OOM 在第几小时」再比较：翻倍内存 5.3 -> 11.9 小时，换布局 -> 9.0 小时，断引用 -> never。",
+        "验收口径写「斜率 = 0.0 MB/h，24 小时后仍是 300 MB」，不要写「内存涨得慢了」。",
+        "重启的代价要算进去：每 4 小时一次 = 6 次/天、240 秒停机/天，24 小时堆需求仍是 5743 MB。"
+      ],
+      "pitfalls": [
+        "把 `cap 20000 -> 2000` 当成修复：实测斜率仍是 226.8 MB/h、OOM 仍是 5.3 小时，改的不是那个在漏的容器。",
+        "用扩容顶住：limit 翻倍只买到 6.6 小时，QPS 同时翻倍的话反而 2.6 小时就死，扩容经常是加速。"
+      ]
+    },
+    {
+      "title": "线上先量再改：跳过第一步直接改代码，改完斜率一点没动",
+      "body": "真实故障：告警说「服务内存持续上涨」，值班同学第一眼看代码就锁定了那个「缓存 2 万条 sku 的字典」，认定是缓存太大，把上限从 20000 改成 2000 发了版。第二天内存照样涨到 OOMKilled，斜率 226.8 MB/h 一分没少。\n\n错在哪：他没先量「谁在涨」。真实泄漏是上一节那个挂在实例方法上的 `lru_cache`，跟 sku 缓存无关，改小缓存上限对总斜率的影响是 0.0 MB/h——还顺带打低命中率、顶高数据库 QPS。\n\n正确第一步是纯只读的三条命令：按 RSS 倒排出头号进程、每 30 秒采样算出 MB/h 斜率、看容器 `memory.max` 与 `oom_kill` 计数。这一步不改任何东西，却能把「内存泄漏」变成「226.8 MB/h，5.3 小时后死」这句可核对的判断。\n\n实测这段脚本对一个真在增长的进程跑出 6 个采样点 592 / 1152 / 1711 / 2271 / 2831 MB，五段斜率全部落在 67080 ~ 67200 MB/h，抖动不到 0.2%——**斜率稳定才是泄漏**，抖动大说明只是冷启动或采样太密。",
+      "code": "# 线上排查第一步: 先量斜率, 再谈原因。全程只读, 不改任何东西。\nPID=${1:?用法: bash mem_triage.sh <pid>}\n\n# 1. 先确认这个进程是不是头号嫌疑(按 RSS 倒排, 单位 KB)\nps -eo pid,rss,comm --sort=-rss | head -n 5\n# 看 RSS 这一列: 它才是常驻内存; VSZ 里大量是从未触碰的地址空间\n\n# 2. 每 30 秒采一次, 6 个点直接算出 MB/h 斜率\nLOG=$(mktemp)\ntrap 'rm -f \"$LOG\"' EXIT\nfor i in 1 2 3 4 5 6; do\n  RSS=$(ps -eo pid,rss,comm | awk -v p=\"$PID\" '$1==p{print int($2/1024)}')\n  printf '%s %s\\n' \"$(date +%s)\" \"${RSS:-0}\" >> \"$LOG\"\n  sleep 30\ndone\nawk 'NR>1{d=($2-p)/($1-t); printf \"%5.0fs rss=%4d MB slope=%8.1f MB/h\\n\", $1-t, $2, d*3600} {p=$2;t=$1}' \"$LOG\"\n# 看 slope 这一列: 连续几段稳定在同一量级才是泄漏; 上下乱跳说明还没稳定或采样太密\n\n# 3. 容器里再看上限与历史 OOM 次数, 把斜率换算成\"几小时后死\"\ncat /sys/fs/cgroup/memory.max 2>/dev/null || echo \"not in a cgroup v2 container\"\ngrep oom /sys/fs/cgroup/memory.events 2>/dev/null || echo \"no memory.events\"\n# memory.max 是字节上限; memory.events 里 oom_kill 那一行是历史被杀次数",
+      "codeLang": "bash",
+      "tips": [
+        "`ps -eo pid,rss,comm --sort=-rss` 里看 **RSS 列**（单位 KB），VSZ 含大量从未触碰的地址空间，拿它判断泄漏必然误判。",
+        "`slope` 列连续几段稳定在同一量级才是泄漏；本次实测五段为 67080 / 67200 / 67080 / 67200 / 67200 MB/h，抖动不到 0.2%。",
+        "`memory.events` 里 `oom_kill` 那一行是历史被杀次数，配合 `memory.max`（字节）就能把斜率直接换算成「几小时后死」。"
+      ],
+      "pitfalls": [
+        "跳过量斜率直接改代码：把 sku 缓存上限 20000 改成 2000，实测斜率仍是 226.8 MB/h、仍是 5.3 小时 OOM，还白白打低了缓存命中率。",
+        "采样太密（1 秒一次）或点太少（只有 2 个）：GC 与分配器抖动会淹没趋势，斜率列上下乱跳，读不出结论。"
+      ]
+    }
+  ]
+}

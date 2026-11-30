@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.2.2.001",
+  "sections": [
+    {
+      "title": "进程管账本，线程管执行：状态记在谁名下",
+      "body": "Linux 内核里没有「进程状态」这个字段，只有每个 `task_struct` 自己的状态；页表、fd 表、凭据被同一线程组共享。所以「进程状态」是**对线程状态的聚合**：`TASK_RUNNING` 的含义是「在就绪队列里或正在 CPU 上」，不是「正在跑」——排队等 20 ms 的线程也是它。\n\n账本归属决定谁能把谁打死。主线程 `fileno=3`，子线程拿到的也是 3，同一张 fd 表；`close(4)` 之后下一次 `open` 立刻又拿到 **4**，编号按最小可用复用，于是裸 fd 号在线程之间传递会指到别人刚打开的文件。也正因为账本属于进程，泄漏的 fd 不随线程退出归还：本机只开不关，到第 **8189** 个 `open` 才失败，`errno=24`（EMFILE），此前进程一切正常。\n\n内存是两本账：普通模块变量私有，子进程里 `GLOBAL` 加到 1，父进程仍是 **0**；只有显式申请 `mp.Value` 才落在共享内存上，父进程立刻看到 1。**状态机记在「谁被调度」上，账本记在「谁拥有」上**，故障时先分清在查哪一本。",
+      "code": "import os\nimport threading\n\nGLOBAL = 0                                  # 普通模块变量: 每个进程一份\n\n\ndef open_fds(limit=64):\n    \"\"\"数一遍本进程的 fd 表: 0 号起逐个 fstat, 不报错的就算被占了。\"\"\"\n    out = []\n    for i in range(limit):\n        try:\n            os.fstat(i)\n        except OSError:\n            return out\n        out.append(i)\n    return out\n\n\ndef child(q, shared):\n    global GLOBAL\n    shared.value += 1                       # 走共享内存, 父进程看得到\n    GLOBAL += 1                             # 走私有内存, 父进程看不到\n    q.put((os.getpid(), shared.value, GLOBAL))\n\n\ndef main():\n    print(f\"pid={os.getpid()} ppid={os.getppid()} 刚启动时 fd 编号={open_fds()}\")\n\n    # 线程共享进程的 fd 表: 子线程拿到的 fileno 与主线程是同一个编号\n    f = open(__file__, \"rb\")\n    seen = {}\n    t = threading.Thread(target=lambda: seen.setdefault(\"no\", f.fileno()))\n    t.start()\n    t.join()\n    print(f\"主线程 fileno={f.fileno()} 子线程 fileno={seen['no']} 相同={f.fileno() == seen['no']}\")\n    f.close()\n\n    # 编号立刻复用: close 掉的号, 下一次 open 就能拿到\n    fds = [os.open(__file__, os.O_RDONLY) for _ in range(3)]\n    os.close(fds[1])\n    again = os.open(__file__, os.O_RDONLY)\n    print(f\"连开 3 个={fds}, 关掉 {fds[1]} 再开一个={again} 复用={again == fds[1]}\")\n    for fd in (fds[0], fds[2], again):\n        os.close(fd)\n\n    # 泄漏形态: 没人 close 的表项一直占着, 直到表满\n    held = []\n    for _ in range(9000):\n        try:\n            held.append(os.open(__file__, os.O_RDONLY))\n        except OSError as e:\n            print(f\"只开不关: 第 {len(held)} 个之后 open 失败, errno={e.errno}\")\n            break\n    else:\n        print(f\"只开不关: 开了 {len(held)} 个仍未到上限\")\n    for fd in held:\n        os.close(fd)\n    print(f\"全部关掉后 fd 编号={open_fds()}\")\n\n    # 子进程是另一本账: 新 pid, 私有内存不共享, 想共享得显式要 mp.Value\n    import multiprocessing as mp\n    q, shared = mp.Queue(), mp.Value(\"i\", 0)\n    p = mp.Process(target=child, args=(q, shared))\n    p.start()\n    cpid, cshared, cglobal = q.get()\n    p.join()\n    print(f\"子进程 pid={cpid} 与本进程不同={cpid != os.getpid()}\")\n    print(f\"子进程里 shared={cshared} GLOBAL={cglobal}; 父进程里 shared={shared.value} GLOBAL={GLOBAL}\")\n\n\nif __name__ == \"__main__\":\n    main()",
+      "codeLang": "python",
+      "tips": [
+        "`fileno` 是进程级下标：线程之间传文件对象，别传数字，数字会被下一次 `open` 复用掉。",
+        "查 fd 泄漏先量基线：本机刚启动只占 `[0, 1, 2]` 三个编号，跑到几千就是有地方只开不关。",
+        "跨进程共享数据要显式要 `mp.Value`、`mmap` 或队列；普通模块变量在 spawn 出来的子进程里是另一份。"
+      ],
+      "pitfalls": [
+        "两个线程共用一个文件对象同时 `read`，偏移量互相踩——偏移量属于 fd 项、不属于线程，读到的内容会错位。",
+        "在 `finally` 之外 `os.open`：异常路径漏掉 `close`，单次看不出来，累积到第 8189 个才炸，日志里通常只有一句 Too many open files。",
+        "以为 `close(fd)` 等于「这个文件关了」：另一个线程手里的同名编号可能已经指向新文件，读到的是别人的数据。"
+      ]
+    },
+    {
+      "title": "五态之间只剩六条边，每条边都有发起人",
+      "body": "教科书把转换画成一圈箭头，真正决定行为的是**每条边的发起人**——它决定这条转换能不能被你写的代码触发。\n\n- `NEW -> READY`：父进程 `fork` / `execve` 返回时，PCB 被放进就绪队列。\n- `READY -> RUN`：**调度器**发起，进程无权决定。\n- `RUN -> READY`：时钟中断到点或更高优先级抢占，也**不是进程自己要的**。\n- `RUN -> BLOCK`：唯一纯自愿的边，进程自己执行系统调用（读一个还没到的 fd）陷进内核。\n- `BLOCK -> READY`：I/O 完成中断或 DMA 回调把 PCB 挂回队列，来自**外部**。\n- `RUN -> EXIT`：`exit_group`，或被信号杀死。\n\n剩下三条边在内核里不存在。`READY -> BLOCK` 最容易被想错：就绪态手里没有 CPU，发不出系统调用，想阻塞必须先被调度上去。`BLOCK -> RUN` 同理——阻塞态不在就绪队列里，调度器看不见它，必须先被中断改回 `READY`。自环 `READY -> READY` 连账都不改。实测一条 11 步 trace：合法 8 次、非法 3 次，其中 `READY -> RUN` 出现 3 次，`RUN -> READY`、`RUN -> BLOCK` 各 1 次——**图上最活跃的发起人是调度器**，「状态转换」最后总会落到调度策略。",
+      "code": "LEGAL = {\n    (\"NEW\", \"READY\"): \"创建完成, 进就绪队列\",\n    (\"READY\", \"RUN\"): \"调度器选中 (不是进程自己决定的)\",\n    (\"RUN\", \"READY\"): \"时间片用完或被更高优先级抢占\",\n    (\"RUN\", \"BLOCK\"): \"自己发起系统调用等 I/O (自愿)\",\n    (\"BLOCK\", \"READY\"): \"等待的事件完成, 中断把你放回队列\",\n    (\"RUN\", \"EXIT\"): \"exit() 或被信号杀死\",\n}\n\nTRACE = [\n    (\"NEW\", \"READY\"), (\"READY\", \"RUN\"), (\"RUN\", \"BLOCK\"), (\"BLOCK\", \"READY\"),\n    (\"READY\", \"RUN\"), (\"RUN\", \"READY\"), (\"READY\", \"RUN\"), (\"RUN\", \"EXIT\"),\n    (\"READY\", \"BLOCK\"), (\"BLOCK\", \"RUN\"), (\"READY\", \"READY\"),\n]\n\ncount = {k: 0 for k in LEGAL}\nbad = []\nfor e in TRACE:\n    if e in LEGAL:\n        count[e] += 1\n    else:\n        bad.append(e)\n\nprint(f\"{'edge':<18}{'times':>6}  why\")\nfor (src, dst), n in count.items():\n    print(f\"{src + '->' + dst:<18}{n:>6}  {LEGAL[(src, dst)]}\")\nprint(f\"合法边共 {sum(count.values())} 次, 非法边 {len(bad)} 次\")\nfor e in bad:\n    print(f\"  FAIL {e[0]}->{e[1]}\")\n\n\ndef why_illegal(src, dst):\n    if src == \"READY\" and dst == \"BLOCK\":\n        return \"就绪态手里没有 CPU, 发不出系统调用, 想阻塞得先被调度上去\"\n    if src == \"BLOCK\" and dst == \"RUN\":\n        return \"阻塞态不在就绪队列里, 调度器看不见它, 必须先被中断改回 READY\"\n    if src == dst:\n        return \"同一状态之间的转移不改变账本, 内核里不存在这条边\"\n    return \"不存在\"\n\n\nfor e in bad:\n    print(f\"  {e[0]}->{e[1]}: {why_illegal(*e)}\")",
+      "codeLang": "python",
+      "tips": [
+        "判断一条边能不能写进代码，先问「谁发起」：六条合法边里只有 `RUN -> BLOCK` 由进程自己发起。",
+        "`ps` 或 `/proc/<pid>/stat` 里的 `R` 是合并态，同时覆盖「在跑」和「在就绪队列里等」。",
+        "阻塞必须经就绪队列再被调度，是内核有意为之：调度器只有一个入口，就不存在「进程自己唤醒自己」这条捷径。"
+      ],
+      "pitfalls": [
+        "在状态机图上画出 `READY -> BLOCK`（理由常写「在就绪队列里等锁」）——就绪态没有 CPU，发不出系统调用；真实等锁的线程在内核里已经进了阻塞态。",
+        "统计转换次数不区分发起人，把抢占造成的 `RUN -> READY` 算成进程自己的行为，结论就成了「进程会主动让出 CPU」。",
+        "把 `time.sleep(1)` 当成 `RUN -> BLOCK` 的样本：它确实进阻塞，但走的是定时器而不是 I/O 队列，用它解释磁盘等待会得到错误的排队模型。"
+      ]
+    },
+    {
+      "title": "退出码记在父进程账上，不 wait 就停在半死",
+      "body": "`exit()` 只做完一半就走了：交出 CPU、拆页表、关 fd 表，这些内核替你办；但**退出码和终止原因留在内核里等父进程来读**。父进程不 `wait`，那块 PCB 就不释放——僵尸占的是一个槽位，内存和 fd 早就还了。\n\n实测四种退出：`sys.exit(0)` → `0`；`sys.exit(3)` → `3`；父进程故意不收尸，0.5 s 后内核状态已是 `exited`（Linux 上 `/proc/<pid>/stat` 第三个字段是 `Z`），而 `Popen.returncode` 还是 `None`——死是死了，账没结；`wait()` 之后变成 `7`，再 `wait` 一次仍是 `7`，重复收尸安全。被 `terminate()` 杀掉的返回 `1`，Linux 上是 `-15`：**负数表示不是自己退出的**。\n\n「进程死了」和「僵尸被回收」是两件事：`kill -9` 对僵尸无效，要动的是它的父进程。孤儿是反面——父进程先走，子进程被 PID 1 或 subreaper 收养，`ppid` 变 1 继续跑。真出事时形态是：父进程从不回收，`ps` 里 `Z` 越积越多，PID 空间被吃掉，最后 `fork` 报 `EAGAIN`。",
+      "code": "import ctypes\nimport os\nimport subprocess\nimport sys\nimport time\n\n\ndef os_state(pid):\n    \"\"\"问内核: 这个 pid 现在还在跑, 已经退出, 还是在等收尸。\"\"\"\n    if os.name == \"nt\":\n        k32 = ctypes.windll.kernel32\n        h = k32.OpenProcess(0x00100000, False, pid)      # SYNCHRONIZE\n        r = k32.WaitForSingleObject(h, 0)                # 0 = 对象已 signaled\n        k32.CloseHandle(h)\n        return \"exited\" if r == 0 else \"alive\"\n    with open(f\"/proc/{pid}/stat\", \"rb\") as fh:\n        raw = fh.read().decode()\n    return raw.rsplit(\") \", 1)[1][0]        # 第 3 个字段, Z 就是僵尸\n\n\npy = sys.executable\n\np0 = subprocess.Popen([py, \"-c\", \"import sys; sys.exit(0)\"])\np0.wait()\nprint(f\"[1] 自己退, 码 0: returncode={p0.returncode}\")\n\np3 = subprocess.Popen([py, \"-c\", \"import sys; sys.exit(3)\"])\np3.wait()\nprint(f\"[2] 自己退, sys.exit(3): returncode={p3.returncode}\")\n\npz = subprocess.Popen([py, \"-c\", \"import sys; sys.exit(7)\"])\ntime.sleep(0.5)                                     # 子进程早就退出了\nprint(f\"[3] 父进程不收尸: 内核状态={os_state(pz.pid)}, Popen.returncode={pz.returncode}\")\npz.wait()                                           # wait() 才把退出码收回来\nprint(f\"[3] wait() 之后 returncode={pz.returncode}, 再 wait 一次仍是 {pz.wait()}\")\n\npk = subprocess.Popen([py, \"-c\", \"import time; time.sleep(30)\"])\ntime.sleep(0.3)\nbefore = pk.poll() is None\npk.terminate()\npk.wait()\nprint(f\"[4] 被杀: terminate 前存活={before}, terminate 后 returncode={pk.returncode}\")",
+      "codeLang": "python",
+      "tips": [
+        "`returncode` 是 `None` 只说明「父进程还没收」，不说明子进程还活着；判存活要问内核状态。",
+        "正数退出码是进程自己给的，负数是「被信号杀」的标记，取绝对值就是信号编号，两者在告警规则里要区别对待。",
+        "`wait()` 可以重复调用，第二次仍返回同一个码；长跑父进程要么 `wait`，要么用 `SIGCHLD` 处理，不能只 start 不回收。"
+      ],
+      "pitfalls": [
+        "子进程 `sys.exit(3)`，上层只判断「有没有崩」而不看具体码，`3` 被吞成「偶发失败」，排障时只能靠二分复现。",
+        "父进程起了一堆子进程却从不 `wait`，本例里 `returncode` 一直是 `None` 的信号被忽略，直到 PID 或进程表撑不住。",
+        "以为 `terminate()` 是优雅退出：Windows 上是 `TerminateProcess`（强杀，返回 1），POSIX 上是 `SIGTERM`（可捕获，返回 -15），被杀进程不一定来得及 flush。"
+      ]
+    },
+    {
+      "title": "调度器只在一条边上做决策：就绪到运行",
+      "body": "调度器在这个状态机上只做三件事：从就绪队列挑下一个、把当前运行的打回就绪、决定时间片多大。它**不做**「运行→阻塞」（那是进程自己发的系统调用），也**不做**「阻塞→就绪」（那是完成中断）。\n\n4 个进程复算：P1(0,7)、P2(2,4)、P3(4,1)、P4(5,4)，总服务 16。FCFS 平均等待 4.75、切换 0 次；时间片取 1/2/3/7 时 RR 是 5.50/5.00/7.00/4.75，切换 16/9/8/4 次。两个反直觉点：**q=3 比 q=2 更差**，因为时间片与到达时刻错位，P1 的长片把 P4 挤到后面；**q=7 退化成 FCFS**（4.75、4 次切换）——时间片超过最长服务时间，轮转名存实亡。\n\nq=2 的时间线可复算：`0-2:P1 2-4:P2 4-6:P1 6-7:P3 7-9:P2 9-11:P4 11-13:P1 13-15:P4 15-16:P1`，9 片，末片只用掉 1 个单位。时间片小则响应均匀但切换多（16 次 vs 4 次，每次都要保存恢复寄存器和栈）；时间片大则短作业排在长作业后面干等。平均等待这一项 FCFS 反而赢了。",
+      "code": "PROCS = [(\"P1\", 0, 7), (\"P2\", 2, 4), (\"P3\", 4, 1), (\"P4\", 5, 4)]   # 名字, 到达, 服务\n\n\ndef fcfs(procs):\n    t, wait, order = 0, 0, []\n    for name, arrive, burst in sorted(procs, key=lambda p: p[1]):\n        t = max(t, arrive)\n        wait += t - arrive\n        order.append(name)\n        t += burst\n    return wait / len(procs), order\n\n\ndef rr(procs, q):\n    left = {n: b for n, a, b in procs}\n    ready_at = {n: a for n, a, b in procs}\n    t = wait = 0\n    timeline = []\n    queue = [n for n, a, b in procs if a == 0]\n    pend = sorted([n for n, a, b in procs if a > 0], key=lambda n: ready_at[n])\n    while queue or pend:\n        if not queue:\n            t = ready_at[pend[0]]\n            queue.append(pend.pop(0))\n        n = queue.pop(0)\n        wait += t - ready_at[n]\n        step = min(q, left[n])\n        timeline.append((t, t + step, n))\n        t += step\n        left[n] -= step\n        for x in [x for x in pend if ready_at[x] <= t]:\n            pend.remove(x)\n            queue.append(x)\n        if left[n]:\n            queue.append(n)\n        ready_at[n] = t\n    return wait / len(procs), timeline\n\n\nprint(f\"4 个进程(到达, 服务)={[(n, a, b) for n, a, b in PROCS]}, 总服务={sum(b for _, _, b in PROCS)}\")\nw, order = fcfs(PROCS)\nprint(f\"FCFS: 执行序={order}, 平均等待={w:.2f}, 切换=0\")\nfor q in (1, 2, 3, 7):\n    w2, tl = rr(PROCS, q)\n    print(f\"RR q={q}: 平均等待={w2:.2f}, 切换={len(tl)} 次\")\nw2, tl = rr(PROCS, 2)\nprint(\"q=2 的时间线: \" + \" \".join(f\"{s}-{e}:{n}\" for s, e, n in tl))",
+      "codeLang": "python",
+      "tips": [
+        "比较调度算法先固定三样东西：到达序列、服务时间、时间片。换一个时间片排名就可能翻，本例 q=2 与 q=3 的结论就相反。",
+        "既要报平均等待，也要报切换次数：q=1 那 16 次切换就是 16 次上下文保存，开销要单独算。",
+        "短作业优先那类场景看的是完成时间不是平均等待；先定目标指标，再选算法。"
+      ],
+      "pitfalls": [
+        "默认「轮转更公平所以更快」：本例 FCFS 平均等待 4.75，优于 q=2 的 5.00 和 q=3 的 7.00，只有响应时间上 RR 占优。",
+        "以为时间片越小响应越好：q=1 平均等待反而升到 5.50，还多付 16 次切换的代价。",
+        "拿「CPU 利用率高」当调度良好的证据：利用率和排队长度可以同时很高，等待时间才是用户能感知的那个数。"
+      ]
+    },
+    {
+      "title": "环形成的那一刻，两个线程都停在自己的 acquire 上",
+      "body": "死锁不是「程序不动了」，而是 wait-for 图成环：每个线程握着一把锁、同时在等另一把。实测：T1 持 A 取 B、T2 持 B 取 A，0.25 s 的快照里 A 在 T1 手里、B 在 T2 手里，两个线程的栈都停在**同一行** `acquire` 上；各带 0.6 s 超时之后两次都以 `BLOCKED` 结束。改成统一「先 A 后 B」，`BLOCKED=0`。\n\n定位按顺序来：先看栈（两个线程落在同一个 `acquire` 行，就是环上的两条边），再看持有者快照（谁持有谁，画有向图），最后靠超时兜底——没有超时的 `acquire` 会让两个线程永远不自己醒来。\n\n最阴的地方是**它不占 CPU**：Linux 上等 futex 的线程是 `S` 态，CPU 利用率、内存、fd 个数全都健康，只有吞吐掉下去、排队涨起来。所以「资源都正常但服务卡死」优先查锁。预防按成本排序：全局加锁顺序、`acquire(timeout)` 加退避、把多把锁换成单锁或一条消息队列。",
+      "code": "import sys\nimport threading\nimport time\n\nA, B = threading.Lock(), threading.Lock()\nLOCKS = {\"A\": A, \"B\": B}\n\n\ndef run(order, use_barrier):\n    \"\"\"order 决定每个线程先抓哪把锁。返回日志、快照、卡住的线程数。\"\"\"\n    state, log = {}, []\n    bar = threading.Barrier(len(order)) if use_barrier else None\n\n    def worker(tag, first, second):\n        with LOCKS[first]:\n            state[first] = tag                       # 记下谁持有哪把\n            log.append(f\"{tag} 持 {first}\")\n            if bar is not None:\n                bar.wait(1.0)                        # 两个都握住第一把再往下走\n            got = LOCKS[second].acquire(timeout=0.6)  # 带超时, 否则永久挂起\n            log.append(f\"{tag} 取 {second}: {'OK' if got else 'BLOCKED'}\")\n            if got:\n                LOCKS[second].release()\n                state.pop(second, None)\n            state.pop(first, None)\n\n    ts = [threading.Thread(target=worker, args=a, daemon=True) for a in order]\n    for t in ts:\n        t.start()\n    time.sleep(0.25)\n    snapshot = dict(state)\n    frames = [fr.f_lineno for fr in sys._current_frames().values()\n              if fr is not None and fr.f_code.co_name == \"worker\"]\n    for t in ts:\n        t.join(3.0)\n    return log, snapshot, sorted(frames), sum(t.is_alive() for t in ts)\n\n\nlog, snap, lines, alive = run([(\"T1\", \"A\", \"B\"), (\"T2\", \"B\", \"A\")], True)\nprint(\"逆序加锁: \" + \" | \".join(log))\nprint(f\"0.25s 快照: A 被 {snap.get('A')} 持有, B 被 {snap.get('B')} 持有\")\nprint(f\"两个线程都停在 worker 第 {lines} 行, BLOCKED={sum(x.endswith('BLOCKED') for x in log)}, 仍在跑={alive}\")\n\nlog2, snap2, lines2, alive2 = run([(\"T1\", \"A\", \"B\"), (\"T2\", \"A\", \"B\")], False)\nprint(\"统一顺序: \" + \" | \".join(log2))\nprint(f\"BLOCKED={sum(x.endswith('BLOCKED') for x in log2)}, 仍在跑={alive2}\")",
+      "codeLang": "python",
+      "tips": [
+        "所有 `acquire` 都写 `timeout`：本例去掉 0.6 s 超时，两个线程都不会自己醒来，测试会直接挂死。",
+        "定位死锁先 dump 栈，两个线程落在同一行 `acquire` 是最强的证据；再看锁持有者，才能画出环。",
+        "给锁编号，永远按编号从小到大加锁，环就不可能形成——这条规则能防掉绝大多数双锁死锁。"
+      ],
+      "pitfalls": [
+        "两处代码各自都没错：一处「先 A 后 B」、一处「先 B 后 A」，合起来就是 `BLOCKED=2`，评审单看一处发现不了。",
+        "用 `RLock` 掩盖问题：可重入只解决同一线程重复加锁，跨线程的环照样成立。",
+        "看到 CPU 空闲就以为一切正常：等锁的线程在 `S` 态，CPU、内存、fd 全都健康，只有延迟在涨。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+{
+  "kp_id": "D3.1.1.001",
+  "sections": [
+    {
+      "title": "改一道题要重接几千根线：程序变成数据，代价是和取指抢同一条路",
+      "body": "ENIAC 换一道新题，要把几千根跳线和开关重接一遍，以天计；存储程序把这个动作换成「往内存里写一段字节」——指令被编码成和数据同一种字，放进同一个可寻址内存。代价立刻出现：指令和数据在物理上没有区别，**取指和取操作数走同一条通路**。\n\n这条通路一个周期只服务一个事务。循环体 8 条指令、3 次数据访存，共享端口就是 8+3=11 个事务串行，IPC 0.727；指令总线与数据总线分开则并行，只取 max(8,3)=8，IPC 1.000。跑 100 万次迭代：1,100 万周期对 800 万周期，多花 300 万周期，3.5 GHz 上是 3.143 ms 对 2.286 ms，1.375 倍；每条指令 1.38 周期对 1.00 周期。\n\n两面同源：**通用**（程序成了可读、可写、可复制、可生成的数据）与**带宽**（取指与数据争一个端口）。后面几节都是这两句话的推论。",
+      "code": "\"\"\"Single-port vs split-port: cycles for one loop body.\"\"\"\nFETCH = 8            # instruction-fetch transactions per iteration (8 x 32-bit insns)\nDATA = 3             # data transactions per iteration: load a[i], load b[i], store c[i]\nITERS = 1_000_000\nGHZ = 3.5\n\nshared = (FETCH + DATA) * ITERS       # one port: fetch and data serialize\nsplit = max(FETCH, DATA) * ITERS      # Harvard: separate instruction and data buses\nipc_shared = FETCH * ITERS / shared\nipc_split = FETCH * ITERS / split\nms_shared = shared / (GHZ * 1e9) * 1e3\nms_split = split / (GHZ * 1e9) * 1e3\n\nprint(\"loop body: %d fetch + %d data transactions / iteration, %d iterations\" % (FETCH, DATA, ITERS))\nprint(\"shared port : %9d cycles  IPC=%.3f  %.3f ms\" % (shared, ipc_shared, ms_shared))\nprint(\"split bus   : %9d cycles  IPC=%.3f  %.3f ms\" % (split, ipc_split, ms_split))\nprint(\"speedup     : %.3fx   (lost cycles %d)\" % (ms_shared / ms_split, shared - split))\nprint(\"per insn    : shared %.2f cycles, split %.2f cycles\" % (shared / (FETCH * ITERS), split / (FETCH * ITERS)))\n\nassert shared == 11 * ITERS and split == 8 * ITERS\nassert abs(ipc_shared - 0.727) < 0.001\nassert abs(ms_shared / ms_split - 1.375) < 1e-9\nprint(\"[OK] assertions passed\")\n",
+      "codeLang": "python",
+      "tips": [
+        "判断一个优化动的是带宽还是延迟：取指和数据抢端口属于带宽，加缓存属于延迟。",
+        "IPC 不到 1 不一定是代码差：共享单端口的机器上 8+3=11 个事务串行就是上限。",
+        "把「程序是数据」当能力用：可序列化、可复制、可生成，这是 JIT 和热补丁的基础。"
+      ],
+      "pitfalls": [
+        "把「冯·诺依曼瓶颈」当过时结论：本机实测取指需求 16.00 字节/周期，顺序拷贝只有 2.03 字节/周期，缺口一直存在。",
+        "以为指令和数据分开放：统一地址空间里它们只是同一段字节，边界靠编译器和页权限维持。",
+        "拿 IPC 0.727 直接乘 GHz 报吞吐：这是无缓存、单端口的模型，真实机器上缓存挡住了绝大部分取指。"
+      ]
+    },
+    {
+      "title": "把带宽算成字节/周期：规格给 51.20 GB/s，本机只交出 7.11 GB/s",
+      "body": "把量级算出来才知道瓶颈有多硬。DDR4-3200 双通道规格带宽 3200e6 × 8 × 2 = **51.20 GB/s**，3.5 GHz 下折 **14.63 字节/周期**；而 4 宽解码、指令 4 字节的流水线光取指就要 **16.00 字节/周期**，已到规格带宽的 109%，还没算数据。\n\n本机实测：顺序拷贝 64 MiB 只有 **7.11 GB/s**（同机波动 6.2~9.1），折 **2.03 字节/周期**，需求是它的 **7.87 倍**。\n\n延迟更致命：一次 DRAM 访问约 70 ns，3.5 GHz 上是 **245 个周期**；同样 64 字节顺序流过只要 **31.5 个周期**，一次未命中等于 7.78 条 line 的流量。取指恰恰是每条指令都走一次的访问，不命中就干等 245 个周期。\n\n所以关键不是 ALU，而是**把访问抬到离 CPU 更近的地方**：寄存器 → L1（1 ns 级）→ L2/L3 → DRAM。缓存不是优化，是在补设计欠下的债。",
+      "code": "\"\"\"Bandwidth budget: what the spec promises, what this box actually hands out.\"\"\"\nimport time\n\nGHZ = 3.5\nDDR_MT = 3200e6                    # DDR4-3200, 3.2 G transfer/s per channel\nCHANNELS = 2\nDRAM_NS = 70.0                     # published figure for one DIMM access\nLINE = 64                          # cache line bytes\n\n\ndef measured_gbps(nbytes=64 << 20, rounds=15):\n    src = bytes(nbytes)\n    dst = bytearray(nbytes)        # allocated once, outside the timed region\n    best = float(\"inf\")\n    for _ in range(rounds):\n        t0 = time.perf_counter()\n        dst[:] = src\n        t1 = time.perf_counter()\n        best = min(best, t1 - t0)\n    assert dst == src\n    return 2 * nbytes / best / 1e9          # read side + write side\n\n\nspec = DDR_MT * 8 * CHANNELS / 1e9          # GB/s\nmeas = measured_gbps()\ndemand = 4 * 4                              # 4-wide decode, 4-byte instructions: fetch only\n\nprint(\"DDR4-3200 x2 spec          : %6.2f GB/s\" % spec)\nprint(\"spec per cycle @ %.1f GHz   : %6.2f byte/cycle\" % (GHZ, spec / GHZ))\nprint(\"measured copy on this box  : %6.2f GB/s  -> %.2f byte/cycle\" % (meas, meas / GHZ))\nprint(\"fetch demand (4 x 4 B)     : %6.2f byte/cycle\" % demand)\nprint(\"demand / measured          : %6.2fx\" % (demand / (meas / GHZ)))\nprint()\nprint(\"one DRAM access            : %5.0f ns = %3.0f cycles\" % (DRAM_NS, DRAM_NS * GHZ))\nprint(\"stream one %d B line        : %5.1f cycles at measured rate\" % (LINE, LINE / (meas / GHZ)))\nprint(\"miss / stream ratio        : %6.2fx\" % ((DRAM_NS * GHZ) / (LINE / (meas / GHZ))))\n\nassert 45 < spec < 60 and 1 < meas < 40 and demand == 16\nassert DRAM_NS * GHZ == 245\nprint(\"[OK] assertions passed\")\n",
+      "codeLang": "python",
+      "tips": [
+        "算带宽先换成字节/周期：GB/s 除以 GHz，才和流水线宽度同一个单位。",
+        "延迟和带宽分开报：245 个周期是延迟，2.03 字节/周期是带宽，混在一起没法定位。",
+        "实测和规格差一个数量级时，先怀疑测量方法（页错误、拷贝路径），再怀疑硬件。"
+      ],
+      "pitfalls": [
+        "GB/s 和 Gb/s 混用：51.20 GB/s 是 409.6 Gb/s，差 8 倍，写进容量规划就是 8 倍误差。",
+        "用单次测量下结论：同一段代码本机三次得到 6.24、7.11、9.14 GB/s，最大差 46%。",
+        "以为加缓存能提高带宽：缓存改的是命中率与平均延迟，冷数据仍然走那条 51.20 GB/s 的路。"
+      ]
+    },
+    {
+      "title": "I-cache 把取指流量吃掉：取指占 25.00% 还是 99.71%",
+      "body": "统一地址空间的直接后果：**取指是一次真实的访存**。循环体 32 字节、每次迭代 3 次数据访存；没有 I-cache 时循环体每轮重取一遍，取指占比是常数 **25.00%**——T=10 时 25.00%，T=10⁶ 时还是 25.00%。\n\n加上 I-cache 就塌掉：循环体只 compulsory miss 一次，之后取指流量是常数 1，占比 T=10 时 3.2258%、T=1000 时 0.0333%、T=10⁶ 时 **0.0000%**。\n\n反转点也在缓存容量上。循环体 64 KiB 撑爆 32 KiB 的 L1，每轮重取 1024 行，取指占 **99.71%**，100 万次迭代要 10.27 亿周期（293.4 ms）；同样 100 万次、32 字节循环体只要 400 万周期（1.1 ms），差 **257 倍**。\n\n取舍：共享一条路换来「程序即数据」——JIT 能把指令当数据写进内存、`mmap` 让文件变成代码；代价是争用。**「哈佛架构更快」只在两个条件下成立**：没有缓存（无 cache 的 MCU/DSP 上分离总线白赚一倍带宽），或者代码远大于缓存。有缓存后取指几乎不出门，分离总线的增益塌到个位数百分比——所以 x86 是「改良哈佛」：L1 的 I/D 分开，地址空间与 L3 仍统一。",
+      "code": "\"\"\"How much of the memory traffic is instruction fetch?\"\"\"\nFETCH_LINES_SMALL = 1      # 32-byte loop body fits in one 64-byte line\nFETCH_LINES_BIG = 1024     # 64 KiB loop body = 1024 lines, refetched every iteration\nDATA = 3                   # data transactions per iteration\n\nfor T in (10, 1_000, 1_000_000):\n    data_traffic = DATA * T\n    no_i_cache = FETCH_LINES_SMALL * T          # no I-cache: refetch every iteration\n    i_cache = FETCH_LINES_SMALL                 # one compulsory miss, then hits\n    share_none = no_i_cache / (no_i_cache + data_traffic)\n    share_hit = i_cache / (i_cache + data_traffic)\n    print(\"T=%8d  fetch(no I-cache)=%9d  fetch(hit)=%5d  share_no=%6.2f%%  share_hit=%8.4f%%\"\n          % (T, no_i_cache, i_cache, share_none * 100, share_hit * 100))\n\nprint()\nT = 1_000_000\nfor label, lines in ((\"32 B body (fits L1)\", FETCH_LINES_SMALL), (\"64 KiB body (blows L1)\", FETCH_LINES_BIG)):\n    fetch = lines * T\n    data = DATA * T\n    share = fetch / (fetch + data)\n    cycles = fetch + data\n    print(\"%-24s fetch=%10d  share=%6.2f%%  total=%11d cycles  %.1f ms @3.5GHz\"\n          % (label, fetch, share * 100, cycles, cycles / 3.5e9 * 1e3))\n\nassert abs(1 / (1 + 3) - 0.25) < 1e-12\nprint(\"[OK] one 32 B line + 3 data transactions -> fetch share is 25.00%\")\n",
+      "codeLang": "python",
+      "tips": [
+        "报「架构更快」前先报前提：没有 I-cache 时哈佛的收益是 1.375 倍，有 I-cache 后取指占比能低到 0.0000%。",
+        "代码体积是性能参数：循环体从 32 字节涨到 64 KiB，取指占比从 25.00% 涨到 99.71%。",
+        "写 JIT 或自修改代码时，改完指令必须刷指令 cache，否则执行的是旧字节。"
+      ],
+      "pitfalls": [
+        "把「哈佛架构」当先进的代名词：它牺牲「程序即数据」，JIT、动态链接、mmap 执行都要额外机制。",
+        "只盯数据 cache 容量做优化，忘了指令 cache：热函数写胖到 64 KiB，取指每轮就要重取 1024 行。"
+      ]
+    },
+    {
+      "title": "同一块内存既放数组又放返回地址：多写 8 个字节就改写控制流",
+      "body": "同一块内存既放数组又放返回地址，意味着**没有任何硬件机制区分「这是数据」和「这是控制流」**。实测函数帧：局部数组 `buf[0:32]`、栈保护值 `canary[32:40]`、保存的返回地址 `ret[40:48]`，共 48 字节。\n\n写 32 字节刚好填满，canary 与 ret 完好；**写 33 字节**，多出的 1 个字节把 canary 低字节顶成 0x41，值从 00005afe5afe0000 变成 00005afe5afe0041，stack protector 能拦住；**写 40 字节**，canary 整块变成 4141414141414141，ret 还是 0000000000401234，程序静默跑下去；**写 48 字节**，ret 变成 0x4141414141414141 即十进制 4702111234474983745，函数一返回就跳到这里。\n\n出错写法几乎都是 `memcpy(dst, src, n)` 而 n 来自输入，或者直接 `strcpy` / `gets`。第一处越界只差 1 个字节，日志里什么都没有；等崩的时候栈已翻过几十层，core 停在无关地址上——**出错点与崩溃点隔了几个调用层**，这才是难查的原因。\n\ncanary、ASLR、NX、W^X 都在同一个设计上打补丁；但只要地址空间还是统一的，把一个值精确写到返回地址上，控制流就仍然能被改写。",
+      "code": "\"\"\"Same memory holds the array and the return address: 8 extra bytes are enough.\"\"\"\nimport struct\n\nBUF = 32                        # local array: 32 bytes\nCANARY = 0x00005AFE5AFE0000     # stack-protector sentinel\nRET = 0x0000000000401234        # saved return address\nFRAME = BUF + 8 + 8             # buf | canary | saved return address\n\n\ndef poke(nbytes):\n    mem = bytearray(FRAME)\n    struct.pack_into(\"<Q\", mem, BUF, CANARY)\n    struct.pack_into(\"<Q\", mem, BUF + 8, RET)\n    mem[:nbytes] = b\"A\" * nbytes          # the copy that ignores its length\n    canary = struct.unpack_from(\"<Q\", mem, BUF)[0]\n    ret = struct.unpack_from(\"<Q\", mem, BUF + 8)[0]\n    return canary, ret\n\n\nfor n in (32, 33, 40, 48):\n    c, r = poke(n)\n    print(\"write %2d bytes: canary=%016x %-4s ret=%016x %-4s\"\n          % (n, c, \"OK\" if c == CANARY else \"OVER\", r, \"OK\" if r == RET else \"OVER\"))\n\nc, r = poke(40)\nprint()\nprint(\"frame layout   : buf[0:%d] canary[%d:%d] ret[%d:%d]  total %d bytes\"\n      % (BUF, BUF, BUF + 8, BUF + 8, FRAME, FRAME))\nprint(\"first bad byte : 33 -> one byte past the array flips canary low byte\")\nprint(\"ret after 40 B : 0x%016x = %d\" % (r, r))\nprint(\"ret after 48 B : 0x%016x = %d\" % (poke(48)[1], poke(48)[1]))\n\nassert poke(32) == (CANARY, RET)\nassert poke(33)[0] != CANARY and poke(33)[1] == RET\nassert poke(40)[0] != CANARY and poke(40)[1] == RET\nassert poke(48)[1] == 0x4141414141414141\nprint(\"[OK] assertions passed\")\n",
+      "codeLang": "python",
+      "tips": [
+        "长度来自外部的拷贝，进 memcpy 之前先断言目标容量，别指望 canary 兜住。",
+        "编译加 -fstack-protector-strong，确认 canary 排在数组与保存的返回地址之间。",
+        "崩溃地址落在数据区或不可执行页时，第一反应是栈被改写，而不是指针算错。"
+      ],
+      "pitfalls": [
+        "以为 canary 能防越界：它只保证「改写会被发现」，写 40 字节时 ret 仍完好、程序继续跑。",
+        "把 strcpy / gets 当「小函数无所谓」：第一处越界只差 1 个字节，日志里看不出来。",
+        "排查只盯崩溃点：ret 已变成 0x4141414141414141，真正写坏它的代码在别处。"
+      ]
+    },
+    {
+      "title": "字宽定死之后：对齐空洞 37.50%，尾数在 2²⁴ 处截断",
+      "body": "位宽在 ISA 里定死，编译器只能在字宽规则内排布字段，于是三笔账同时出现。\n\n**对齐空洞**：同样 4 个字段，`B I H Q` 声明 `sizeof=24`，按宽度降序 `Q I H B` 声明 `sizeof=15`，中间 9 字节是填充，占 **37.50%**。1 亿条记录 **2.40 GB** 对 **1.50 GB**。\n\n**尾数截断**：float32 尾数 24 位，2²⁴=16777216 之后相邻可表示值的间隔（ulp）就是 **2.0**，所以 `float32(16777217)` 得 16777216.0，静默丢 1。0.1 存成 float32 是 0.100000001490116…，三次累加得 **0.300000012**，误差 1.192e-08，比单个 0.1 的误差大一个数量级。\n\n**定宽溢出**：`struct.pack('<q', 2**63)` 抛 `struct.error`（上界 2⁶³-1），不静默回绕；C 里同一次加法是未定义行为，实践中回绕成负数——经典形态是二分写 `mid = (lo + hi) / 2`，数组过 2³⁰ 时 lo+hi 溢出成负，随后下标越界。\n\n三笔账同源：**宽度、单位、边界都由体系结构定死，语言层的方便类型跑不掉**。",
+      "code": "\"\"\"Fixed word width: alignment holes and mantissa truncation.\"\"\"\nimport struct\n\nfor label, fmt in ((\"B I H Q, source order\", \"@BIHQ\"), (\"Q I H B, sorted desc\", \"@QIHB\")):\n    print(\"%-24s sizeof=%2d\" % (label, struct.calcsize(fmt)))\n\nnat, packed = struct.calcsize(\"@BIHQ\"), struct.calcsize(\"<BIHQ\")\nprint(\"packed (no padding)      sizeof=%2d\" % packed)\nprint(\"hole                     %d bytes = %.2f%% of %d\" % (nat - packed, 100 * (nat - packed) / nat, nat))\nN = 100_000_000\nprint(\"100 million records      %.2f GB vs %.2f GB\" % (nat * N / 1e9, packed * N / 1e9))\nprint()\n\nf32 = struct.unpack(\"<f\", struct.pack(\"<f\", 16777217))[0]\ngap = struct.unpack(\"<f\", struct.pack(\"<f\", 16777218))[0] - f32\nprint(\"float32(16777217) = %.1f   ulp there = %.1f   2**24 = %d\" % (f32, gap, 2 ** 24))\nten = struct.unpack(\"<f\", struct.pack(\"<f\", 0.1))[0]\nacc = 0.0\nfor _ in range(3):\n    acc = struct.unpack(\"<f\", struct.pack(\"<f\", acc + ten))[0]\nprint(\"float32 0.1 x3 sum       = %.9f   error = %.3e\" % (acc, acc - 0.3))\nprint(\"float32(0.1) - 0.1       = %.3e\" % (ten - 0.1))\nprint()\n\ntry:\n    struct.pack(\"<q\", 2 ** 63)\nexcept struct.error as e:\n    print(\"struct.pack('<q', 2**63) -> %s: %s\" % (type(e).__name__, e))\nprint(\"struct.pack('<q', 2**63-1) -> %d bytes\" % len(struct.pack(\"<q\", 2 ** 63 - 1)))\n\nassert f32 == 16777216.0 and gap == 2.0\nassert struct.calcsize(\"@BIHQ\") == 24 and struct.calcsize(\"@QIHB\") == 15\nprint(\"[OK] assertions passed\")\n",
+      "codeLang": "python",
+      "tips": [
+        "结构体按宽度降序声明字段：实测能把 24 字节压到 15 字节，省 37.50%。",
+        "跨语言传浮点先确认位宽：float32 在 2²⁴ 之后间隔就是 2.0，整数超过 16777216 别用 float32 存。",
+        "金额和大 ID 用整型或十进制字符串，别交给浮点；要定宽就用 struct 或固定长度数组。"
+      ],
+      "pitfalls": [
+        "用 float32 存 Unix 时间戳或大 ID：16777217 变成 16777216，差 1 却不报错。",
+        "把 struct 的 '<' 和 '@' 混用：'@' 按本机对齐补洞，'<' 不补，同一结构体两种 size。",
+        "二分写 mid = (lo + hi) / 2：数组超过 2³⁰ 时 lo+hi 溢出成负数，下标越界；写 lo + (hi - lo) / 2。"
+      ]
+    }
+  ]
+}

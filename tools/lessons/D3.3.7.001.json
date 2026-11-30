@@ -1,0 +1,75 @@
+{
+  "kp_id": "D3.3.7.001",
+  "sections": [
+    {
+      "title": "FIN 只关一个方向：四包里的字段逐个变",
+      "body": "主动关闭方（先调 `close()` 的一端）第一个包是 **FIN + ACK**，不是单独 FIN。FIN 会占掉一个序号：设客户端 ISN 为 1000（SYN 已用掉），FIN 的 `seq=1001`，服务器回的 `ack` 必须是 `1002`。\n\n用 `struct` 拆开真实的 20 字节固定头（`data offset` = 5），四个包的字段这样变：\n\n- 第 1 包 `seq=1001 ack=7001 flags=0x11(FIN|ACK)`\n- 第 2 包 `seq=7001 ack=1002 flags=0x10(ACK)` —— 纯 ACK 不占序号\n- 第 3 包 `seq=7001 ack=1002 flags=0x11(FIN|ACK)` —— FIN 挂同一序号\n- 第 4 包 `seq=1002 ack=7002 flags=0x10(ACK)` —— 确认 FIN 也 +1\n\n少一个字段就出问题：FIN 不占序号，对端就认为最后那个字节没被确认、反复重传；ACK 忘 +1，被动方会以为 FIN 丢了。\n\n那为什么抓包常只看到 3 个包？被动方若无数据要发，内核可以把 ACK 和 FIN 合进同一个包——**四次是上限，不是定值**。",
+      "code": "import struct\n\nBITS = [(0x01, \"FIN\"), (0x02, \"SYN\"), (0x04, \"RST\"), (0x08, \"PSH\"), (0x10, \"ACK\")]\n\ndef flags_str(f):\n    s = \"|\".join(name for bit, name in BITS if f & bit)\n    return s or \"-\"\n\ndef hdr(sp, dp, seq, ack, flags, win=64240):\n    offset = 5                      # 5 * 4 = 20 字节固定头，无选项\n    return struct.pack(\"!HHIIHHHH\", sp, dp, seq, ack, (offset << 12) | flags, win, 0, 0)\n\ndef show(tag, raw):\n    sp, dp, seq, ack, off_flags, win, csum, urg = struct.unpack(\"!HHIIHHHH\", raw)\n    off = (off_flags >> 12) * 4\n    f = off_flags & 0x1FF\n    print(\"%-10s %5d -> %-5d bytes=%d hdr=%d seq=%d ack=%d flags=0x%02x(%s) win=%d\"\n          % (tag, sp, dp, len(raw), off, seq, ack, f, flags_str(f), win))\n\nC, S = 40000, 80                   # 客户端端口、服务器端口\ncisn, sisn = 1000, 7000            # 各自的初始序号（SYN 已各用掉一个）\n\nshow(\"1 close\", hdr(C, S, cisn + 1, sisn + 1, 0x11))   # 主动方 FIN+ACK\nshow(\"2 ack\", hdr(S, C, sisn + 1, cisn + 2, 0x10))     # 被动方 ACK\nshow(\"3 close\", hdr(S, C, sisn + 1, cisn + 2, 0x11))   # 被动方 FIN+ACK\nshow(\"4 ack\", hdr(C, S, cisn + 2, sisn + 2, 0x10))     # 主动方 ACK\n\nprint()\nprint(\"第2包 ack=%d = 对端 seq %d + 1  (FIN 占一个序号)\" % (cisn + 2, cisn + 1))\nprint(\"第3包 seq 仍是 %d  (被动方的 ACK 不占序号, FIN 复用同一序号)\" % (sisn + 1))\nprint(\"flags 低6位: 0x11 = %s\" % format(0x11, \"08b\"))\nprint(\"头部长度字段 5 -> %d 字节\" % (5 * 4))",
+      "codeLang": "python",
+      "tips": [
+        "FIN 和 SYN 一样各吃一个序号，所以确认它们的 ACK 号都是「对方的 seq + 1」；纯 ACK 不吃序号。",
+        "只看到 3 个包不代表协议异常——被动方在延迟确认窗口内 close，内核会捎带 FIN。"
+      ],
+      "pitfalls": [
+        "写自定义协议栈或抓包分析时把 FIN 当「无序号控制位」，于是 ack 少加 1，对端会判定最后一个字节未确认并反复重传 FIN。",
+        "把 20 字节当成固定长度去按字节偏移读选项：带 MSS/SACK 时 `data offset` 是 8，头部实际 32 字节，按 20 偏移读到的 window 是错的。"
+      ]
+    },
+    {
+      "title": "为什么不能合并成三次：半关闭与延迟确认",
+      "body": "四次挥手的全部理由是**半关闭**：`shutdown(SHUT_WR)` 只关写方向，读方向照样能收。\n\n本地实测（`socket.socketpair()`）：客户端 `sendall` 发 27 字节请求后 `shutdown`，服务端第一次 `recv` 拿到 27 字节，第二次 `recv` 得到 `b''`——这就是 FIN 到达的信号；同时服务端还能反向 `sendall` 回 `HTTP/1.1 200 OK`，客户端照样收得到。\n\n若硬把第 2、3 包合并，等于假设「我一说完了，你也说完了」；可被动方收到 FIN 时往往正忙着生成响应，这个假设立刻失效。\n\n「四次」退化成「三次」只发生在被动方于**延迟确认**窗口（Linux 最多 40 ms）内也 `close()` 时——内核把 ACK 和 FIN 捎带成一个包。所以包数取决于应用层时序，不是协议规定。\n\n对称的另一半：收到 FIN 却没 `close()` 的一端停在 **CLOSE_WAIT**，那是应用忘了关连接，责任方与 TIME_WAIT 恰好相反。",
+      "code": "import socket\n\na, b = socket.socketpair()          # 走本机回环，真实 TCP 语义\na.sendall(b\"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n\")\na.shutdown(socket.SHUT_WR)          # 主动方发 FIN：写方向关闭，读方向仍在\n\nprint(\"server recv %d bytes\" % len(b.recv(65535)))\n# 再读一次拿到 EOF：这就是对端 FIN 的效果\nprint(\"server recv again %r  <- FIN arrived, EOF\" % b.recv(65535))\n\n# 半关闭的另一半：写方向关了，反向数据仍然能发能收\nb.sendall(b\"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok\")\nprint(\"reverse still works: %r\" % a.recv(65535))\na.close(); b.close()",
+      "codeLang": "python",
+      "tips": [
+        "实现优雅关闭用 `shutdown(SHUT_WR)` 再读到 `b''`，而不是直接 `close()`：后者会连同未读的接收缓冲一起丢掉。",
+        "排查连接泄漏先看 `CLOSE_WAIT` 数量（应用没 close），再看 `TIME_WAIT` 数量（主动关闭方在等 2MSL），两者修法完全相反。"
+      ],
+      "pitfalls": [
+        "服务端只 `close()` 不 `shutdown()`，客户端还挂在等待响应上：`close()` 会立刻发 RST，客户端读到 `ConnectionResetError 10054`，日志里看起来像「随机断连」。",
+        "把「四次挥手」当硬性包数去比对抓包结果，看到 3 个包就判定网络设备丢包，浪费一整轮排查。"
+      ]
+    },
+    {
+      "title": "TIME_WAIT 为什么必须存在 2MSL",
+      "body": "TIME_WAIT 挂在**主动关闭方**身上，持续 2 MSL。它干两件事：\n\n**一、兜住丢失的第 4 个 ACK。** 它丢了，被动方会重传 FIN；主动方若已消失，重传的 FIN 只换来 RST，对方看到的是异常终止。TIME_WAIT 让它还活着，能再补一个 ACK。\n\n**二、让旧报文自然死亡。** 四元组上迟到的重复段、乱序段最长活 MSL 就该没了；等 2 MSL 再复用四元组，旧段撞不进新连接。少了这层，序列号回绕（发满 4 GB 之后）能拼出错位数据。\n\nMSL 是一个报文在网络里最长活多久，2 MSL 是「去 + 回」。RFC 793 建议 2 分钟，Linux 固定按 60 秒算，Windows 默认 120 秒（`TcpTimedWaitDelay`）。\n\n代价很具体：这期间端口不能给新连接用。Linux 默认 `ip_local_port_range=32768-60999` 共 28232 个端口，新建速率上限就是 60 秒 470.5 条/秒、120 秒 235.3 条/秒、240 秒 117.6 条/秒。调大 2 MSL 是拿吞吐换安全，调小并不能提速——拆掉的是上面那两条保护。",
+      "code": "LINUX = (32768, 60999)             # net.ipv4.ip_local_port_range 默认值\nWINDOWS = (49152, 65535)           # Windows 动态端口范围默认值\n\ndef ports(r):\n    return r[1] - r[0] + 1\n\nprint(\"Linux   ports=%d\" % ports(LINUX))\nfor t in (60, 120, 240):          # t 就是 2MSL，单位秒\n    print(\"  2MSL=%3ds -> %.1f conn/s\" % (t, ports(LINUX) / t))\nprint(\"Windows ports=%d\" % ports(WINDOWS))\nfor t in (60, 120, 240):\n    print(\"  2MSL=%3ds -> %.1f conn/s\" % (t, ports(WINDOWS) / t))\n\nprint()\nprint(\"TIME_WAIT 存量 = 新建速率 * 2MSL\")\nprint(\"  1000 conn/s * 60s  = %d 个端口被占\" % (1000 * 60))\nprint(\"  1000 conn/s * 120s = %d 个端口被占\" % (1000 * 120))",
+      "codeLang": "python",
+      "tips": [
+        "TIME_WAIT 只出现在主动关闭方：服务端回完响应主动 close，它自己就背 2 MSL 的端口占用；让客户端先关，压力就转移到客户端。",
+        "`netstat -ano | findstr TIME_WAIT`（Windows）或 `ss -tan state time-wait`（Linux）数出来的条数，等于「新建速率 × 2 MSL」。"
+      ],
+      "pitfalls": [
+        "为了「减少 TIME_WAIT」去设 `tcp_tw_reuse=1` / 调小 `tcp_fin_timeout`：前者让旧连接的迟到段混进新连接，后者直接砍掉重传 FIN 的窗口，症状是偶发的连接被 RST。",
+        "以为 TIME_WAIT 是「没关掉的连接」去 kill 进程：进程退了 TIME_WAIT 也还在内核里，等满 2 MSL 自己消失，杀进程一点用没有。"
+      ]
+    },
+    {
+      "title": "TIME_WAIT 堆积：先证明它真是元凶",
+      "body": "真实故障长这样：客户端短连接 QPS 一高，`connect()` 报 `Cannot assign requested address`（Windows 是 `WSAEADDRINUSE 10048`），`netstat` 里 TIME_WAIT 上万条。\n\n先换算再归因：**存量 ≈ 新建速率 × 2 MSL**。1000 连接/秒 × 60 秒 = 60000 个端口被占，已超过 28232 个；只有 100 连接/秒时怎么跑都到不了上限。低于这个量级的卡顿，元凶常常是三个替身：**队头阻塞**（串行请求被慢响应卡住）、**DNS 缓存**（TTL 到期集中解析，20~100 ms 尖刺）、**证书校验失败**（`CERTIFICATE_VERIFY_FAILED` 被吞成「随机超时」）。\n\n端口复用的语义也容易搞错。实测：服务端监听 53374 时，第二个 socket 不开 `SO_REUSEADDR` 直接 `bind` 报 10048；开了就**绑定成功**——Windows 允许两个 socket 抢同一端口，Linux 只在 TIME_WAIT 时放行。主动关闭方的端口在 `netstat` 里显示 `TCP 127.0.0.1:53375 127.0.0.1:53374 TIME_WAIT 0`，印证「谁先关谁等」。",
+      "code": "import socket, subprocess, time\n\nsrv = socket.socket()\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen(5)\nport = srv.getsockname()[1]\nprint(\"listen port = %d\" % port)\n\n# 1) 不开 SO_REUSEADDR：端口已被监听，必然被拒\nplain = socket.socket()\ntry:\n    plain.bind((\"127.0.0.1\", port))\n    print(\"[OK] bind without SO_REUSEADDR succeeded\")\nexcept OSError as e:\n    print(\"[FAIL] bind without SO_REUSEADDR errno=%d %s\" % (e.errno, e.strerror))\nfinally:\n    plain.close()\n\n# 2) 开 SO_REUSEADDR：Windows 下直接抢走同一个端口\nreuse = socket.socket()\nreuse.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ntry:\n    reuse.bind((\"127.0.0.1\", port))\n    print(\"[OK] bind with SO_REUSEADDR on port %d succeeded\" % port)\nexcept OSError as e:\n    print(\"[FAIL] bind with SO_REUSEADDR errno=%d\" % e.errno)\nfinally:\n    reuse.close()\n\n# 3) 谁先进 TIME_WAIT：客户端先 close\nc = socket.socket()\nc.connect((\"127.0.0.1\", port))\nconn, _ = srv.accept()\nlport = c.getsockname()[1]\nc.close()\nconn.close()\ntime.sleep(0.3)\nout = subprocess.run([\"netstat\", \"-ano\", \"-p\", \"tcp\"], capture_output=True,\n                     text=True, encoding=\"gbk\", errors=\"replace\").stdout\nhits = [l.strip() for l in out.splitlines() if \"TIME_WAIT\" in l and (\":%d \" % lport) in (l + \" \")]\nprint(\"client local port = %d\" % lport)\nprint(\"netstat TIME_WAIT lines for that port = %d\" % len(hits))\nfor h in hits[:2]:\n    print(\"  \" + \" \".join(h.split()))\nsrv.close()",
+      "codeLang": "python",
+      "tips": [
+        "归因前先算「新建速率 × 2 MSL」，算出来的数远小于端口数就别再纠结 TIME_WAIT，去看队头阻塞和 DNS。",
+        "服务端热重启才需要 `SO_REUSEADDR`；客户端开它只会掩盖端口被占，让真正的连接泄漏更难发现。"
+      ],
+      "pitfalls": [
+        "把监听端口的 10048 当成「TIME_WAIT 没散」：抓包里根本没有 FIN，是这个端口还被上一个进程占着（Linux 上 `ss -ltnp` 能直接看到 pid）。",
+        "在客户端设 `SO_REUSEADDR` 后在 Linux 上仍然 `bind` 失败——Linux 对 TIME_WAIT 放行、对 LISTEN 端口不放行，和 Windows 的行为并不一致，跨平台脚本必须分别验证。"
+      ]
+    },
+    {
+      "title": "把挥手成本换算成吞吐",
+      "body": "把两次挥手换算成时间，才知道优化该往哪使劲。RTT = 20 ms 时：短连接要 1 个 RTT 建连 + 1 个 RTT 请求/响应 = 40 ms，单连接上限 **25.0 请求/秒**；keep-alive 只付请求/响应 = 20 ms，上限 **50.0 请求/秒**；再加 TLS 1.2 的两次握手往返，短连接变 4 个 RTT，掉到 12.5 请求/秒。\n\n窗口与吞吐同样是除法 `吞吐 = 窗口 / RTT`：16 KB → 800.0 KB/s（6.55 Mbit/s）、64 KB → 3200.0 KB/s（26.21 Mbit/s）、256 KB → 12800.0 KB/s（104.86 Mbit/s）。100 Mbit/s 链路的带宽时延积是 244.1 KB，窗口小于它就等于让链路空转等 ACK。\n\n放在一起看：2 MSL 是**秒级**的端口占用，RTT 是**毫秒级**但被短连接乘 2~4 倍、而且乘在每一个请求上。所以「上连接池、开 keep-alive」的收益比调 TIME_WAIT 参数大一个数量级。",
+      "code": "RTT_MS = 20\nRTT = RTT_MS / 1000.0\n\nprint(\"throughput = window / RTT (RTT = %d ms)\" % RTT_MS)\nfor name, w in ((\"16 KB\", 16 * 1024), (\"64 KB\", 64 * 1024), (\"256 KB\", 256 * 1024)):\n    b = w / RTT\n    print(\"  window %-8s -> %8.1f KB/s = %6.2f Mbit/s\" % (name, b / 1024, b * 8 / 1e6))\n\nbdp = 100e6 / 8 * RTT                  # 带宽时延积：填满管道所需的最小窗口\nprint(\"BDP of 100 Mbit/s link = %.1f KB\" % (bdp / 1024))\n\nprint()\nshort = 2 * RTT                        # 建连 + 请求/响应\nkeep = 1 * RTT                         # keep-alive 只付请求/响应\nprint(\"short conn: %.0f ms -> %.1f req/s\" % (short * 1000, 1 / short))\nprint(\"keepalive : %.0f ms -> %.1f req/s\" % (keep * 1000, 1 / keep))\nprint(\"teardown  : %.0f ms of FIN round trip\" % (RTT * 1000))",
+      "codeLang": "python",
+      "tips": [
+        "要多少条并发连接，直接除：20 ms RTT 下 1000 QPS，keep-alive 需要 20 条，短连接需要 40 条。",
+        "16 位窗口字段最大 65535 字节，64 KB 就是天花板；想超过它必须协商 `window scaling` 选项，而不是改 `SO_RCVBUF` 了事。"
+      ],
+      "pitfalls": [
+        "RTT 只取一次 ping 的均值：均值 20 ms 配 200 ms 尾延迟时，实际吞吐掉一个数量级，按均值算出的连接数永远不够。",
+        "响应缺 `Content-Length` 又想复用连接：没有长度定界，keep-alive 直接失效，现象和「窗口太小」一模一样，改内核参数毫无效果。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.9.2.001",
+  "sections": [
+    {
+      "title": "0 行受影响就是冲突信号，别把它当异常吞掉",
+      "body": "乐观锁的一切都压在一条 SQL 上：`UPDATE doc SET body=?, version=version+1 WHERE id=? AND version=?`。数据库把「比对 version」和「写这一行」放在同一个语句、同一把行锁里完成，中间没有空隙；客户端读到 version=7 算完再写回，若这期间别人把它推到 8，条件不成立，语句影响 0 行。**这个 0 行就是唯一的冲突信号**——不是异常也不是错误码，有的 ORM 把它翻译成 `StaleObjectStateException`，JdbcTemplate 只返回一个 int，被 `if (rows > 0)` 之外的路径忽略就彻底消失。\n20 个写者、每个都「先读快照再写回」，重复 50 轮共 1000 次写：带 version 条件时成功 50 次、拒绝 950 次、真正被覆盖 0 次，version 停在 50；去掉 version 条件，1000 次全部返回「成功」，其中 950 次（95.00%）是覆盖掉别人的写，version 一直是 0，数据库一声不吭。\n生产上先动的指标不是错误率，而是「写入成功数」和「业务事件数」对不上；日志里 `affected rows=0` 的占比从一个接近 0 的数涨到 95%，而读到的数据看起来总是「最后提交的那个人的」。",
+      "code": "\"\"\"20 个写者 x 50 轮「先读快照再写回」: 带 version 条件 vs 裸 UPDATE。\"\"\"\nimport sqlite3\n\nWRITERS = 20\nROUNDS = 50\n\n\ndef run(with_version):\n    \"\"\"一轮 = 20 个写者都先读、再写; 读写之间那段空隙就是丢更新的窗口。\"\"\"\n    con = sqlite3.connect(\":memory:\")\n    con.execute(\"CREATE TABLE doc (id INTEGER PRIMARY KEY, body TEXT, version INTEGER)\")\n    con.execute(\"INSERT INTO doc VALUES (1, 'v0', 0)\")\n    con.commit()\n    ok = 0\n    rejected = 0\n    for _ in range(ROUNDS):\n        snap = []\n        for w in range(WRITERS):          # 阶段一: 20 个写者各读一份快照\n            ver, body = con.execute(\"SELECT version, body FROM doc WHERE id=1\").fetchone()\n            snap.append((ver, body, w))\n        for ver, body, w in snap:         # 阶段二: 按各自读到的快照写回\n            if with_version:\n                cur = con.execute(\n                    \"UPDATE doc SET body=?, version=version+1 WHERE id=1 AND version=?\",\n                    (body + \".%d\" % w, ver))\n            else:\n                cur = con.execute(\"UPDATE doc SET body=? WHERE id=1\", (body + \".%d\" % w,))\n            if cur.rowcount:\n                ok += 1\n            else:\n                rejected += 1\n        con.commit()\n    final = con.execute(\"SELECT body, version FROM doc\").fetchone()\n    return ok, rejected, final\n\n\nfor with_version in (False, True):\n    ok, rejected, final = run(with_version)\n    lost = ok - ROUNDS                    # 每轮只该有 1 次写真正落地, 多出来的都是覆盖\n    print(\"带 version 条件=%s  尝试=%d  成功=%d  拒绝=%d  被覆盖=%d  version 终值=%d\"\n          % (with_version, ok + rejected, ok, rejected, lost, final[1]))",
+      "codeLang": "python",
+      "tips": [
+        "判冲突只看影响行数：`rows == 0` 意味着「我读到的那一版已经不存在」，必须重读整段再算，而不是去掉条件重发一次 UPDATE。",
+        "`version=version+1` 交给 SQL 自己算，别在应用层算好再传；并发下两个请求会算出同一个新值，等于两人都「成功」。",
+        "ORM 的 `@Version` 抛异常与你手写 rowcount 判断是一回事，区别只在于 catch 之后你有没有把失败当成功。"
+      ],
+      "pitfalls": [
+        "把「更新成功」当「数据正确」：不带 version 的 1000 次写全部返回成功，950 次是覆盖（95.00%）。",
+        "冲突后 catch 住异常 `return true`，前端提示保存成功，库里其实留着别人的版本。",
+        "用 `WHERE id=?` 兜底「重试」，重试就地变成强制覆盖，冲突检测从头到尾没生效。"
+      ]
+    },
+    {
+      "title": "并发一上去，重试成本不是线性涨：32 个写者抢一行，每条写平均要发 21 条 UPDATE",
+      "body": "单行热点上，同一时刻只有一次写能成功，其余全部带着过期的 version 回来。8 个写者抢一行、400 次逻辑写、读改写窗口 1 跳、无退避重试：并发 2/4/8/16/32 对应每条写平均发 1.97 / 3.83 / 7.23 / 12.84 / 21.00 条 UPDATE，同时有 6 / 16 / 35 / 75 / 124 条写把 64 次上限耗光后放弃。并发翻倍，重试成本不止翻倍——大促时数据库 QPS 突然打满、业务量却没变，多半就是这个形状。\n抖动比加大上限划算得多：C=32 无退避 21.00 条、放弃 124 条；抖动上限 4 跳降到 11.36 条、放弃 61 条；抖动 16 跳 4.97 条、放弃只剩 2 条。而把上限从 3 次提到 5 次、仍然不加抖动，放弃率只从 364/400（91.00%）降到 341/400（85.25%）。拿单线程压测得出的「重试 3 次够用」，放到 32 并发就是全量失败。",
+      "code": "\"\"\"写者抢同一行: 每成功写一次要发几条 UPDATE, 重试上限该定多少。\"\"\"\nimport heapq\nimport random\n\nJOBS = 400\n\n\ndef sim(writers, jitter, cap, seed=5):\n    \"\"\"读到 version 后隔 1 跳才尝试; 只有 version 没变的人成功, 其余重读重试。\"\"\"\n    random.seed(seed)\n    version = 0\n    started = 0\n    attempts = 0\n    conflicts = 0\n    giveups = 0\n    seq = 0\n    in_flight = 0\n    tick = 0\n    heap = []\n\n    def fill(now):\n        nonlocal started, seq, in_flight\n        while in_flight < writers and started < JOBS:\n            heapq.heappush(heap, (now + 1, seq, version, 0))\n            seq += 1\n            started += 1\n            in_flight += 1\n\n    fill(0)\n    while heap:\n        t, _, read_v, att = heapq.heappop(heap)\n        tick = max(tick, t)\n        attempts += 1\n        if read_v == version:\n            version += 1\n            in_flight -= 1\n        else:\n            conflicts += 1\n            att += 1\n            if att >= cap:\n                giveups += 1\n                in_flight -= 1\n            else:\n                heapq.heappush(heap, (tick + random.randint(1, jitter), seq, version, att))\n                seq += 1\n        fill(tick)\n    return attempts, conflicts, giveups\n\n\nprint(\"并发  抖动  上限  尝试条数  冲突   每条写平均  放弃\")\nfor writers, jitter, cap in ((2, 1, 64), (4, 1, 64), (8, 1, 64), (16, 1, 64), (32, 1, 64),\n                             (32, 4, 64), (32, 16, 64), (32, 1, 3), (32, 1, 5)):\n    a, c, g = sim(writers, jitter, cap)\n    print(\"%-4d  %-4d  %-4d  %-8d  %-5d  %-11.2f  %d/%d\"\n          % (writers, jitter, cap, a, c, a / float(JOBS), g, JOBS))",
+      "codeLang": "python",
+      "tips": [
+        "重试必须带抖动：C=32 时抖动 16 跳把放弃从 124/400 压到 2/400，加退避比加上限有效。",
+        "上限按峰值并发实测标定；无抖动的上限意义有限，3 次放弃 91.00%，5 次仍有 85.25%。",
+        "重试要重读整个对象再重算，不是重发那条 UPDATE，否则「重试」只是换了名字的覆盖写。"
+      ],
+      "pitfalls": [
+        "固定重试 3 次且无退避，高峰 91.00% 的写失败，日志里刷满 `affected rows=0`。",
+        "重试不带抖动，CPU 全烧在互相撞车上，加多少次上限都在空转（5 次仍放弃 85.25%）。",
+        "把上限开到 100 次：冲突没了，P99 从几十毫秒涨到秒级，线程池被拖死。"
+      ]
+    },
+    {
+      "title": "少写一条 `version=version+1` 的旁路，500 次冲突全部隐身",
+      "body": "版本号不是某一层的私有字段，而是**所有写者共同维护的不变量**：只要有一条写路径改了这行却没推动 version，其他写者手里的 version 就仍然「有效」，他们的 UPDATE 会照常成功，覆盖掉那次改动。\n同一张表、两条写路径：后台脚本 `UPDATE doc SET body=?`（不动 version），客户端按读到的 version 写回。500 轮里客户端 500/500 全部成功，也就是 500 次把脚本刚写的值盖掉，冲突检出 0 次；把脚本改成 `version=version+1`，客户端一行代码没改，立刻变成 500/500 检出冲突。\n真实形态有五种：数据回灌脚本、运营后台、DBA 手工 UPDATE、另一个服务的 JDBC 直连、以及灰度期间没带 version 字段的老客户端。最后一种最阴——发布时新老接口并存，服务端为兼容写成「version 为空就走旧 SQL」，等于给老客户端开了一条永久覆盖通道，而且只在灰度窗口里出现，回滚后就再也复现不了。\n可观测的判据只有一个：统计「body 变了但 version 没变」的行数，线上应当恒为 0；一旦大于 0，这套乐观锁已经名存实亡，而此时用户侧看到的是「保存成功但内容被改回去了」。",
+      "code": "\"\"\"两条写路径: 后台脚本改这一行时, 到底有没有 +1 version。\"\"\"\nimport sqlite3\n\nROUNDS = 500\n\n\ndef run(job_bumps_version):\n    con = sqlite3.connect(\":memory:\")\n    con.execute(\"CREATE TABLE doc (id INTEGER PRIMARY KEY, body TEXT, version INTEGER)\")\n    con.execute(\"INSERT INTO doc VALUES (1, 'v0', 0)\")\n    con.commit()\n    detected = 0\n    silent = 0\n    for i in range(ROUNDS):\n        ver = con.execute(\"SELECT version FROM doc WHERE id=1\").fetchone()[0]   # 客户端读到的版本\n        if job_bumps_version:                                                  # 后台脚本改同一行\n            con.execute(\"UPDATE doc SET body=?, version=version+1 WHERE id=1\", (\"job%d\" % i,))\n        else:\n            con.execute(\"UPDATE doc SET body=? WHERE id=1\", (\"job%d\" % i,))\n        cur = con.execute(                                                     # 客户端按旧版本写回\n            \"UPDATE doc SET body=?, version=version+1 WHERE id=1 AND version=?\",\n            (\"cli%d\" % i, ver))\n        if cur.rowcount == 0:\n            detected += 1\n        else:\n            silent += 1\n        con.commit()\n    return detected, silent\n\n\nfor bump in (False, True):\n    detected, silent = run(bump)\n    print(\"后台脚本 +1 version=%-5s 静默覆盖=%d/%d 冲突检出=%d/%d\"\n          % (bump, silent, ROUNDS, detected, ROUNDS))",
+      "codeLang": "python",
+      "tips": [
+        "所有写路径收敛到一个 mapper / repository，version 自增写在 SQL 里而不是调用方手里。",
+        "用触发器或 binlog 抽样交叉校验「body 变了 version 没变」的行，这个数应当是 0。",
+        "兼容老接口时缺 version 就必须拒绝或强制重读，不能降级成无条件 UPDATE。"
+      ],
+      "pitfalls": [
+        "后台脚本/回灌不动 version，实测 500/500 静默覆盖，冲突检出 0。",
+        "灰度期为兼容老客户端「version 为空就跳过条件」，这条后门会一直留到下次重构。",
+        "只给应用层加了 version，数据库触发器、级联更新、别的服务直连都没加，冲突照样隐身。"
+      ]
+    },
+    {
+      "title": "拿 `updated_at` 当版本号：200 次写只跨 2 个毫秒值，199 次冲突被吃掉",
+      "body": "`UPDATE ... WHERE updated_at = ?` 看起来和 version 等价，前提是「每次写完之后时间戳必然变」。1 毫秒精度的列做不到：连做 200 次写，实际只落在 2 个毫秒值上，中间一百多次写共享同一个时间戳（本机实测）。两个写者读到同一个 T，先写的把 updated_at 写成 now，只要 now == T，后写的 `WHERE updated_at = T` 依然成立——200 轮里 199 轮两个写者都通过（99.50%），冲突等于没检测。\n第二个坑是时钟：NTP 校时、容器漂移都会让系统时间往回跳。模拟一次 -500ms 回拨后，100 个持旧时间戳的写全部通过（100/100）；换成自增 version，同样场景通过 0 个——整数只增不减，与时钟无关。\n所以版本号必须是单调递增的整数（自增列、序列、雪花号），`updated_at` 留在审计和排序的位置上。顺带一句：`WHERE updated_at >= ?` 这种写法把条件放宽成恒真，比用错字段更糟，它连「看起来在工作」都做不到。",
+      "code": "\"\"\"拿毫秒时间戳当版本号: 同一毫秒内的两次写互相看不见。\"\"\"\nimport itertools\nimport sqlite3\nimport time\n\nROUNDS = 200\n\n\ndef now_ms():\n    return int(time.time() * 1000)\n\n\ncon = sqlite3.connect(\":memory:\")\ncon.execute(\"CREATE TABLE doc (id INTEGER PRIMARY KEY, body TEXT, upd_ms INTEGER)\")\ncon.execute(\"INSERT INTO doc VALUES (1, 'v0', ?)\", (now_ms(),))\ncon.commit()\n\nmissed = 0\nstamps = []\nfor i in range(ROUNDS):\n    seen = con.execute(\"SELECT upd_ms FROM doc WHERE id=1\").fetchone()[0]   # 两个写者都读到它\n    now = now_ms()\n    stamps.append(now)\n    a = con.execute(\"UPDATE doc SET body=?, upd_ms=? WHERE id=1 AND upd_ms=?\",\n                    (\"A%d\" % i, now, seen))\n    b = con.execute(\"UPDATE doc SET body=?, upd_ms=? WHERE id=1 AND upd_ms=?\",\n                    (\"B%d\" % i, now, seen))\n    if a.rowcount and b.rowcount:      # 时间戳没动过, 两个人都以为自己是第一个\n        missed += 1\n    con.commit()\n\nruns = [len(list(grp)) for _, grp in itertools.groupby(stamps)]\nprint(\"轮数=%d 两个写者都通过=%d (%.2f%%) %d 次写只落在 %d 个毫秒值上, 最长一段 %d 次\"\n      % (ROUNDS, missed, 100.0 * missed / ROUNDS, ROUNDS, len(set(stamps)), max(runs)))\n\ncon2 = sqlite3.connect(\":memory:\")\ncon2.execute(\"CREATE TABLE doc (id INTEGER PRIMARY KEY, body TEXT, version INTEGER, upd_ms INTEGER)\")\ncon2.execute(\"INSERT INTO doc VALUES (1, 'v0', 0, 1000000)\")\ncon2.commit()\ntrail = 1000000\nstepped = 1000000 - 500          # NTP 把钟往回拨了 500ms\npassed = 0\nfor i in range(100):\n    cur = con2.execute(\"UPDATE doc SET body=?, upd_ms=? WHERE id=1 AND upd_ms=?\",\n                       (\"s%d\" % i, stepped, trail))\n    if cur.rowcount:\n        trail = stepped\n        passed += 1\n    con2.commit()\nprint(\"时钟回拨 500ms 后, 持旧时间戳的写通过 %d/100\" % passed)",
+      "codeLang": "python",
+      "tips": [
+        "CAS 用的值必须单调递增：整数 version 列、数据库序列、雪花号；时间戳只做审计字段。",
+        "跨表统一版本时用序列，别用时间戳；同一毫秒内的批量写会一起卡住。",
+        "代码里见到 `WHERE updated_at = ?` 当并发条件，一律换成 `AND version = ?`。"
+      ],
+      "pitfalls": [
+        "用 `DATETIME(0)` 存版本，批量写里同一秒内的更新全部被吞（实测 199/200）。",
+        "容器时钟被 NTP 回拨 500ms，所有过期写通过（100/100），日志里一片成功。",
+        "把 `>=` 当等号用，冲突条件退化成恒真，看起来「没有冲突」其实是没检测。"
+      ]
+    },
+    {
+      "title": "重做成本才是乐观锁的反转点：窗口从 1 跳到 40，墙钟快 4.91 倍、算力却贵 4.06 倍",
+      "body": "乐观锁不免费：失败那一次要把「读 + 算 + 写」整段重做。8 个写者、400 次写，读写窗口 1 跳时每次成功 1.83 条 UPDATE、重做 333 次；窗口 10 跳是 5.46 条、重做 1786 次；窗口 40 跳 4.06 条、重做 1224 次。窗口越长冲突概率越接近 1，重试补不回来。\n把两条轴拆开看才看得清：窗口 40 跳时乐观锁 3341 跳跑完，悲观锁排队要 16400 跳，墙钟快 4.91 倍；但算力是 66584 对 16400，贵 4.06 倍，窗口 10 跳时更贵 5.47 倍（24046 对 4400）。如果一次重做里含一次 RPC 或一个慢查询，这 4 到 5 倍直接变成下游压力和钱。\n该反转的三类场景：重做昂贵（跨库查询、外部调用、大对象序列化）；行必然是热点（库存、计数器、账务日账），冲突率接近 100%，重试就是空转；临界区里有必须串行的跨行不变量（两行之和、余额不为负），单行 CAS 根本管不住，得上 `SELECT ... FOR UPDATE`、串行化隔离级别或分布式锁。反过来，冲突率低、窗口短、写便宜时，乐观锁省下的锁等待就是纯赚，别为了「保险」去抢锁。",
+      "code": "\"\"\"读改写窗口变长: 乐观锁要重做多少遍, 悲观锁排队要多久。\"\"\"\nimport heapq\nimport random\n\nJOBS = 400\nWRITERS = 8\n\n\ndef optimistic(gap, jitter=16, seed=5):\n    \"\"\"写者读到 version 后隔 gap 跳才尝试, 失败就重读重试。\"\"\"\n    random.seed(seed)\n    version = 0\n    attempts = 0\n    conflicts = 0\n    started = 0\n    seq = 0\n    in_flight = 0\n    tick = 0\n    heap = []\n\n    def fill(now):\n        nonlocal started, seq, in_flight\n        while in_flight < WRITERS and started < JOBS:\n            heapq.heappush(heap, (now + gap, seq, version))\n            seq += 1\n            started += 1\n            in_flight += 1\n\n    fill(0)\n    while heap:\n        t, _, read_v = heapq.heappop(heap)\n        tick = max(tick, t)\n        attempts += 1\n        if read_v == version:\n            version += 1\n            in_flight -= 1\n        else:\n            conflicts += 1\n            heapq.heappush(heap, (tick + random.randint(1, jitter), seq, version))\n            seq += 1\n        fill(tick)\n    return attempts, conflicts, tick\n\n\nprint(\"窗口  优化条数  重做次数  乐观墙钟  悲观墙钟  乐观算力  悲观算力\")\nfor gap in (1, 10, 40):\n    attempts, conflicts, ticks = optimistic(gap)\n    pess_ticks = JOBS * (gap + 1)      # 悲观锁: 一次只放一个写者, 持锁 gap+1 跳\n    print(\"%-4d  %-8d  %-8d  %-8d  %-8d  %-8d  %d\"\n          % (gap, attempts, conflicts, ticks, pess_ticks,\n             attempts * (gap + 1), JOBS * (gap + 1)))",
+      "codeLang": "python",
+      "tips": [
+        "先量「每次成功几条 UPDATE」再选型：1.x 可以乐观，5 以上就该考虑排队或分段。",
+        "把重试成本计入容量规划：乐观锁的 QPS 里有一半可能是空转的 UPDATE。",
+        "热点行用悲观锁或分段（把一行拆成 16 个桶再求和），别在单行上叠无上限重试。"
+      ],
+      "pitfalls": [
+        "在读改写窗口里塞 RPC，再叠乐观锁：窗口从 1 跳变成几十跳，重做量翻 5 倍。",
+        "单行热点用乐观锁 + 无上限重试，数据库 QPS 打满而业务吞吐不变。",
+        "跨行不变量靠单行 version 守护，余额被写成负数却「没有冲突」。"
+      ]
+    }
+  ]
+}

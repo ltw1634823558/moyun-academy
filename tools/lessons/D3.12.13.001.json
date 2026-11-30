@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.12.13.001",
+  "sections": [
+    {
+      "title": "N+1 是一个条数：1 条主查询加每行一条子查询",
+      "body": "N+1 不是一个查询语法，而是一个**条数**：列表页先发 1 条查询取回 N 行父数据，然后代码在循环里对每一行发一条子查询，总条数就是 1+N。ORM 的「延迟加载」是最常见的成因——`author.books` 在被访问的那一刻才发 SQL，所以循环里访问几次就发几条，看起来只写了一行属性访问，实际每条都是一次往返。\n\n把这段逻辑翻译成显式 SQL，用内存 sqlite 数条数：N=1 时 2 条，N=10 时 11 条，N=100 时 101 条，N=1000 时 1001 条。改成「1 条主查询 + 1 条 IN 批量 + 内存分组」后，四种规模都恒定 2 条，而且两种实现返回的行完全一致（`same` 列全 True）。\n\n代价全在往返次数，不在单条 SQL 的速度。2000 位作者、6000 本书，本机两次实测：延迟加载版 2001 条、297 ms 上下；批量版 2 条、7 ms 上下，差 40 倍以上。每条子查询只扫几行，耗时几乎全花在「发一条、等一条」的固定开销上，所以条数线性涨、总耗时也线性涨。",
+      "code": "\"\"\"N+1: 一条主查询 + 每行一条子查询。用内存 sqlite 真跑，数 SQL 条数。\"\"\"\n\nimport sqlite3\nimport time\n\ncon = sqlite3.connect(\":memory:\")\ncon.executescript(\n    \"create table author(id integer primary key, name text);\"\n    \"create table book(id integer primary key, author_id integer, title text);\"\n)\n\nQUERIES = [0]\n\n\ndef q(sql, args=()):\n    \"\"\"所有读操作都走这里，数一条是一条。\"\"\"\n    QUERIES[0] += 1\n    return con.execute(sql, args).fetchall()\n\n\ndef seed(n_author, per_author):\n    con.executescript(\"delete from author; delete from book;\")\n    con.executemany(\"insert into author(id, name) values (?,?)\",\n                    [(i, \"a%d\" % i) for i in range(1, n_author + 1)])\n    books = []\n    bid = 1\n    for aid in range(1, n_author + 1):\n        for _ in range(per_author):\n            books.append((bid, aid, \"b%d\" % bid))\n            bid += 1\n    con.executemany(\"insert into book(id, author_id, title) values (?,?,?)\", books)\n    return len(books)\n\n\ndef lazy():\n    \"\"\"先查作者，再对每个作者查一次书：ORM 延迟加载的等价写法。\"\"\"\n    authors = q(\"select id, name from author order by id\")\n    return [(name, len(q(\"select title from book where author_id=?\", (aid,))))\n            for aid, name in authors]\n\n\ndef eager():\n    \"\"\"一次 IN 取回全部书，再在内存里按 author_id 分组。\"\"\"\n    authors = q(\"select id, name from author order by id\")\n    ids = [a[0] for a in authors]\n    if not ids:\n        return []\n    rows = q(\"select author_id, title from book where author_id in (%s)\"\n             % \",\".join(\"?\" * len(ids)), ids)\n    cnt = {}\n    for aid, _t in rows:\n        cnt[aid] = cnt.get(aid, 0) + 1\n    return [(name, cnt.get(aid, 0)) for aid, name in authors]\n\n\nprint(\"%-9s %-7s %-9s %-10s %s\" % (\"authors\", \"books\", \"lazy_SQL\", \"eager_SQL\", \"same\"))\nfor n in (1, 10, 100, 1000):\n    nb = seed(n, 2)\n    QUERIES[0] = 0\n    r1 = lazy()\n    c1 = QUERIES[0]\n    QUERIES[0] = 0\n    r2 = eager()\n    c2 = QUERIES[0]\n    print(\"%-9d %-7d %-9d %-10d %s\" % (n, nb, c1, c2, r1 == r2))\n\nseed(2000, 3)\nQUERIES[0] = 0\nt0 = time.perf_counter()\nlazy()\nms1 = (time.perf_counter() - t0) * 1000\nc1 = QUERIES[0]\nQUERIES[0] = 0\nt0 = time.perf_counter()\neager()\nms2 = (time.perf_counter() - t0) * 1000\nc2 = QUERIES[0]\nprint(\"2000 authors / 6000 books: lazy %d SQL %.1f ms | eager %d SQL %.2f ms | %.1fx\"\n      % (c1, ms1, c2, ms2, ms1 / max(ms2, 0.001)))",
+      "codeLang": "python",
+      "tips": [
+        "看到 `for row in rows: row.children` 这种形态就是 N+1；ORM 的预加载选项（`prefetch_related`、`selectinload`）做的正是「1 + 1」这两条。",
+        "先数条数再谈优化：N=1 时 2 条、N=1000 时 1001 条，差值恰好是 N，量出来才知道该改哪里。",
+        "返回行相同不代表代价相同：本例两种实现的行完全一致（same 列全 True），差的是 2001 条和 2 条。"
+      ],
+      "pitfalls": [
+        "在循环或模板/序列化里访问关联属性：1000 行数据就是 1001 条 SQL，本机实测 2001 条对 2 条、297 ms 对 7 ms。",
+        "以为「单条子查询有索引所以很快」：单条只扫几行，时间全在往返上，条数一多就线性叠加。",
+        "只在开发库（几条数据）上试：3 位作者时延迟加载只多 3 条往返，肉眼看不出来，数据量上来才暴露。"
+      ]
+    },
+    {
+      "title": "IN 批量把条数压成 2，参数个数却有 32766 的硬上限",
+      "body": "批量版把 N 条子查询压成 1 条 `where author_id in (...)`，但 IN 列表里的占位符个数有硬上限，超了不是变慢，是直接抛 `OperationalError: too many SQL variables`，整个请求失败。上限不该猜，用二分探测最快：本机 sqlite 3.49.1 实测 32766，塞 40000 个占位符立刻报上面那句错。\n\n于是分批是必须的。20000 个 id 取回全部书（80000 行），chunk=1 发 20000 条，chunk=100 发 200 条，chunk=1000 发 20 条，chunk=5000 发 4 条——条数按 `ceil(N/chunk)` 掉。耗时却是 63~68 / 35 / 34~35 / 36~41 ms：chunk 到 100 之后基本持平，因为往返次数已经不是瓶颈了。\n\nchunk 要两头卡：上界是参数上限 32766（还要给同一个语句里其它参数留位置，所以实际取 500~1000）；下界是单条 SQL 的解析成本和结果集大小。把 chunk 写成 40000 不是「更激进」，是直接 500。",
+      "code": "\"\"\"IN 批量：把 N+1 压成 2 条，但参数个数有硬上限。\"\"\"\n\nimport sqlite3\nimport time\n\ncon = sqlite3.connect(\":memory:\")\ncon.execute(\"create table book(id integer primary key, author_id integer)\")\ncon.execute(\"create index ix_book_author on book(author_id)\")\nN = 20000\nAUTHORS = 5000\ncon.executemany(\"insert into book(id, author_id) values (?,?)\",\n                [(i, i % AUTHORS + 1) for i in range(1, N + 1)])\n\n# 二分探测 IN 列表的参数上限，不查文档\nlo, hi = 1, 200000\nwhile lo < hi:\n    mid = (lo + hi + 1) // 2\n    sql = \"select count(*) from book where author_id in (%s)\" % \",\".join(\"?\" * mid)\n    try:\n        con.execute(sql, [(i % AUTHORS) + 1 for i in range(mid)])\n        lo = mid\n    except sqlite3.OperationalError:\n        hi = mid - 1\nCAP = lo\nprint(\"IN list param cap:\", CAP)\n\ntry:\n    con.execute(\"select count(*) from book where author_id in (%s)\" % \",\".join(\"?\" * 40000),\n                [1] * 40000)\n    print(\"chunk=40000 placeholders: ok\")\nexcept sqlite3.OperationalError as e:\n    print(\"chunk=40000 placeholders:\", type(e).__name__, \"-\", e)\n\nids = [(i % AUTHORS) + 1 for i in range(1, N + 1)]\n\n\ndef fetch_in(ids, chunk):\n    \"\"\"一次只取 chunk 个 id：chunk 决定 SQL 条数。\"\"\"\n    used = 0\n    got = 0\n    for i in range(0, len(ids), chunk):\n        part = ids[i:i + chunk]\n        used += 1\n        got += len(con.execute(\"select id from book where author_id in (%s)\"\n                               % \",\".join(\"?\" * len(part)), part).fetchall())\n    return used, got\n\n\nprint(\"%-14s %-9s %-8s %s\" % (\"chunk\", \"queries\", \"rows\", \"ms\"))\nfor chunk in (1, 100, 1000, 5000):\n    t0 = time.perf_counter()\n    used, got = fetch_in(ids, chunk)\n    ms = (time.perf_counter() - t0) * 1000\n    print(\"%-14d %-9d %-8d %.1f\" % (chunk, used, got, ms))",
+      "codeLang": "python",
+      "tips": [
+        "上限先测再用：本机 32766，多一个就抛 `too many SQL variables`，整条请求失败而不是变慢。",
+        "chunk 取 500~1000：远离 32766（同一语句里还要留位置给其它参数），又不至于让单条 SQL 太肥。",
+        "条数就是 `ceil(N/chunk)`：20000 个 id，chunk=1000 是 20 条，chunk=100 是 200 条，chunk=1 退回 20000 条。"
+      ],
+      "pitfalls": [
+        "一次把 40000 个 id 塞进 IN：实测 `OperationalError: too many SQL variables`，接口 500；改成 1000 一批后 20 条 SQL 跑完 80000 行只要 35 ms 上下。",
+        "把 chunk 设成 1 当作「已经在批量了」：实测仍是 20000 条、68.0 ms，只是把子查询搬进了 IN 里。",
+        "以为分批越少越好：20 条 35 ms 与 4 条 37~41 ms 基本持平，再减没有收益，反而让单条 SQL 更肥、执行计划更难复用。"
+      ]
+    },
+    {
+      "title": "join 一次取回，LIMIT 数的却是子行",
+      "body": "把 N+1 改成 join 一次取回，条数确实变成 1，但 LIMIT 数的对象变了：连表之后每一行是**子行**，父行的列被复制到它的每个子行上。6 位作者、12 本书、24 个标签：两表 join 得到 12 行（等于书的行数），三表 join 得到 24 行（12 本书 × 2 个标签），父表那 6 行被复制了 4 次。\n\n后果落在分页上。想要「前 5 位作者和他们的书」，`order by a.id, b.id limit 5` 返回 5 行，只覆盖 2 位作者（a1 的 4 本 + a2 的 1 本）；再加一层标签，同一句 `limit 5` 的 5 行全属于第一位作者。`limit 20` 才勉强凑出 5 位作者——页与页之间的父行数量完全不可控。\n\n正确做法是先在父表上分页，再用派生表连子行：`(select id from author order by id limit 5) a join book b`，实测 10 行、5 位作者、10 本书；再连标签层是 20 行。先用 `count(distinct a.id)` 验证翻出了几位作者，别拿 `len(rows)` 当条数。\n\n方言说明：本机没有 MySQL，这一段用 sqlite 3.49.1 实跑；MySQL 的 `limit`、`count(distinct)` 语义一致，差异只在建表写法（`integer primary key` 对应 `int primary key auto_increment`）。",
+      "code": "-- sqlite3 3.49（本机 python 内建 3.49.1；MySQL 方言差异见正文）\ncreate table author(id integer primary key, name text);\ncreate table book(id integer primary key, author_id integer, title text);\ncreate table tag(id integer primary key, book_id integer, name text);\ninsert into author(id, name) values (1,'a1'),(2,'a2'),(3,'a3'),(4,'a4'),(5,'a5'),(6,'a6');\ninsert into book(id, author_id, title) values\n  (1,1,'b1'),(2,1,'b2'),(3,1,'b3'),(4,1,'b4'),\n  (5,2,'b5'),(6,3,'b6'),(7,3,'b7'),\n  (8,4,'b8'),(9,4,'b9'),(10,5,'b10'),(11,6,'b11'),(12,6,'b12');\ninsert into tag(book_id, name) values\n  (1,'t1'),(1,'t2'),(2,'t1'),(2,'t2'),(3,'t1'),(3,'t2'),(4,'t1'),(4,'t2'),\n  (5,'t1'),(5,'t2'),(6,'t1'),(6,'t2'),(7,'t1'),(7,'t2'),(8,'t1'),(8,'t2'),\n  (9,'t1'),(9,'t2'),(10,'t1'),(10,'t2'),(11,'t1'),(11,'t2'),(12,'t1'),(12,'t2');\n\n-- 两表 join：行数 = 书的行数 12，父表 6 行被复制\nselect count(*) from author a join book b on b.author_id = a.id;\n-- 实测 12 行\n\n-- 再叠一层 1:N（标签）：行数 = 12 本书 x 2 个标签\nselect count(*) from author a join book b on b.author_id = a.id\n  join tag t on t.book_id = b.id;\n-- 实测 24 行\n\n-- 想要「前 5 位作者 + 他们的书」：limit 数的是子行\nselect a.name, b.title from author a join book b on b.author_id = a.id\n  order by a.id, b.id limit 5;\n-- 实测 5 行，只覆盖 2 位作者（a1 的 4 本 + a2 的 1 本）；三表版同一句 limit 5 只剩 1 位作者\n\n-- 正确做法：先在父表分页，再连子行\nselect count(*), count(distinct a.id) from\n  (select id from author order by id limit 5) a\n  join book b on b.author_id = a.id;\n-- 实测 10 行 / 5 位作者 / 10 本书；再加 tag 层是 20 行",
+      "codeLang": "sql",
+      "tips": [
+        "join 之后 `LIMIT` 数的是结果行，不是父行；要分页就先在父表上分页，再连子行。",
+        "两层 1:N 叠加时行数是乘积：12 本书 × 2 个标签 = 24 行，6 行父数据被复制了 4 次。",
+        "用 `count(distinct a.id)` 验证到底翻出几位父行，别用结果行数当条数。"
+      ],
+      "pitfalls": [
+        "`join ... limit 10` 当分页用：实测 10 行只覆盖 5 位作者，第 2 页只剩 a6 一位作者，每页数量不可控。",
+        "三表 join 再 `limit 5`：5 行全属于第一位作者，一页只出一条父记录。",
+        "用行数判断「这页满了」：24 行的 join 结果里有 12 本书、6 位作者，任何一个数字都不是页大小。"
+      ]
+    },
+    {
+      "title": "只有 SQL 条数断言能抓住 N+1 的回归",
+      "body": "N+1 改回去不会报错，只会变慢，所以只能靠断言守着。把「一次请求发了几条 SQL」做成常量：`MAX_SQL = 3`。实测批量版在 3 位作者时 2 条、50 位时还是 2 条（PASS）；延迟加载版 3 位作者时 4 条（已超）、50 位时 51 条（FAIL）。条数是整数，不随机器抖动，适合进 CI。\n\n「结果相同」这件事会骗人：两种实现的返回行在 3 位和 50 位作者下都完全相同（True / True）。只断言内容的测试对 N+1 完全免疫——diff 只改了取数方式，测试全绿，等真实数据量上来才超时。这就是回归漏测的标准形态。\n\n阈值和数据量也有关系：延迟加载版在 3 位作者时只发 4 条，阈值写成 10 会判 PASS，涨到 50 位（51 条）才暴露。判据要按常数定（主查询 1 + 批量 1 + 容错 1），不要按「当前开发库有几条数据」定。另外条数只有打开 SQL 日志才看得见，生产把日志级别调回 INFO 之后这条线索就断了，所以它得落成监控指标。",
+      "code": "\"\"\"回归断言：把每次请求的 SQL 条数钉成上限，才能抓住退化成 N+1 的改动。\"\"\"\n\nimport sqlite3\n\ncon = sqlite3.connect(\":memory:\")\ncon.executescript(\n    \"create table author(id integer primary key, name text);\"\n    \"create table book(id integer primary key, author_id integer, title text);\"\n)\nQUERIES = [0]\n\n\ndef q(sql, args=()):\n    QUERIES[0] += 1\n    return con.execute(sql, args).fetchall()\n\n\ndef seed(n, per):\n    con.executescript(\"delete from author; delete from book;\")\n    con.executemany(\"insert into author(id, name) values (?,?)\",\n                    [(i, \"a%d\" % i) for i in range(1, n + 1)])\n    rows = []\n    bid = 1\n    for aid in range(1, n + 1):\n        for _ in range(per):\n            rows.append((bid, aid, \"b%d\" % bid))\n            bid += 1\n    con.executemany(\"insert into book(id, author_id, title) values (?,?,?)\", rows)\n\n\ndef page_batched():\n    \"\"\"合入的版本：2 条 SQL。\"\"\"\n    authors = q(\"select id, name from author order by id\")\n    if not authors:\n        return []\n    ids = [a[0] for a in authors]\n    rows = q(\"select author_id, title from book where author_id in (%s)\"\n             % \",\".join(\"?\" * len(ids)), ids)\n    cnt = {}\n    for aid, _t in rows:\n        cnt[aid] = cnt.get(aid, 0) + 1\n    return [(name, cnt.get(aid, 0)) for aid, name in authors]\n\n\ndef page_lazy():\n    \"\"\"退化的版本：1 + N 条 SQL，返回的行完全一样。\"\"\"\n    authors = q(\"select id, name from author order by id\")\n    return [(name, len(q(\"select title from book where author_id=?\", (aid,))))\n            for aid, name in authors]\n\n\nMAX_SQL = 3\n\n\ndef run(impl, name, n):\n    seed(n, 3)\n    QUERIES[0] = 0\n    rows = impl()\n    used = QUERIES[0]\n    ok = used <= MAX_SQL\n    print(\"%-8s authors=%-4d rows=%-4d SQL=%-4d limit=%d -> %s\"\n          % (name, n, len(rows), used, MAX_SQL, \"PASS\" if ok else \"FAIL\"))\n    return rows\n\n\nprint(\"-- small table --\")\na = run(page_batched, \"batched\", 3)\nb = run(page_lazy, \"lazy\", 3)\nprint(\"   rows equal:\", a == b)\nprint(\"-- bigger table --\")\na = run(page_batched, \"batched\", 50)\nb = run(page_lazy, \"lazy\", 50)\nprint(\"   rows equal:\", a == b)\nprint(\"-- content-only assertion --\")\nprint(\"   assert rows == expected  -> batched PASS, lazy PASS\")",
+      "codeLang": "python",
+      "tips": [
+        "断言条数，不断言耗时：耗时随机器抖动，条数是整数（2 条就是 2 条）。",
+        "阈值按常数定：主查询 1 + 批量 1 + 容错 1 = 3，和数据量无关，50 位作者时照样是 3。",
+        "把条数打成监控指标（每请求平均 SQL 条数），比翻日志可靠，日志级别改回 INFO 也不影响。"
+      ],
+      "pitfalls": [
+        "只断言返回内容：本例两种实现在 3 位和 50 位作者下内容完全相同，测试全绿，N+1 照样上线。",
+        "用开发库的几条数据调阈值：延迟版在 3 位作者时只发 4 条，阈值写成 10 会判 PASS，50 位时 51 条才炸。",
+        "靠 SQL 日志发现 N+1：生产日志级别是 INFO 时 SQL 不落盘，问题只在耗时曲线上出现，已经过了定位窗口。"
+      ]
+    },
+    {
+      "title": "join 还是两段式：按回传字节和往返次数算",
+      "body": "join 和两段式都能消掉 N+1，选哪个看**父表的列有多宽**。2000 位作者、每位 10 本书（共 20000 行）：父表 `bio` 是 2000 字符时，join 回传 40,657,824 字节，两段式 4,451,787 字节，join 是 9.13 倍；把 `bio` 换成 8 字符，join 817,824 字节、两段式 467,787 字节，只差 1.75 倍。\n\n机制很直接：join 把父行的每一列复制到它的每个子行上，放大倍数约等于「每个父行有几个子行」。父列宽 W、子行均宽 w、每父 M 个子行，join 约 `M×(W+w)`，两段式约 `W + M×w`——W 越大 join 越吃亏。\n\n反过来，join 唯一省下的是**一次往返**。本机进程内实测没有网络往返，于是两种数据量下 join 都更慢（337~404 ms vs 18~26 ms，26~30 ms vs 17~24 ms）。所以判据不是「哪种更高级」：父表窄、M 小、往返贵（跨机房）→ join；父表带正文、M 大 → 两段式，用一次额外往返换掉几 MB 的重复字节。两段式的第二个查询自己也要分批，别忘。",
+      "code": "\"\"\"取舍：join 一次取回 vs 两段式批量，按真正回传的字节数算。\"\"\"\n\nimport sqlite3\nimport time\n\ncon = sqlite3.connect(\":memory:\")\ncon.executescript(\n    \"create table author(id integer primary key, name text, bio text);\"\n    \"create table book(id integer primary key, author_id integer, title text);\"\n)\n\nNA = 2000\nPER = 10\n\n\ndef seed(bio_len, name_len):\n    con.executescript(\"delete from author; delete from book;\")\n    con.executemany(\"insert into author(id, name, bio) values (?,?,?)\",\n                    [(i, \"n\" * name_len + str(i), \"x\" * bio_len) for i in range(1, NA + 1)])\n    rows = []\n    bid = 1\n    for aid in range(1, NA + 1):\n        for _ in range(PER):\n            rows.append((bid, aid, \"t\" * 17 + str(bid)))\n            bid += 1\n    con.executemany(\"insert into book(id, author_id, title) values (?,?,?)\", rows)\n    return len(rows)\n\n\ndef by_join():\n    \"\"\"一条 SQL 取回全部，父行的 name/bio 在每个子行上重复。\"\"\"\n    rows = con.execute(\"\"\"\n        select a.name, a.bio, b.title from author a join book b on b.author_id = a.id\n        order by a.id, b.id\"\"\").fetchall()\n    return rows, sum(len(r[0]) + len(r[1]) + len(r[2]) for r in rows)\n\n\ndef by_two_phase():\n    \"\"\"两条 SQL：父表一次、子表一次，父列只回传 2000 份。\"\"\"\n    authors = con.execute(\"select id, name, bio from author order by id\").fetchall()\n    books = con.execute(\"select author_id, title from book order by author_id, id\").fetchall()\n    return authors, books, (sum(len(a[1]) + len(a[2]) for a in authors)\n                            + sum(len(b[1]) for b in books))\n\n\nprint(\"%-6s %-8s %-9s %-12s %-13s %s\"\n      % (\"bio\", \"join_row\", \"2ph_row\", \"join_bytes\", \"2phase_bytes\", \"ratio\"))\nfor bio_len in (2000, 8):\n    seed(bio_len, 8)\n    t0 = time.perf_counter()\n    jr, jb = by_join()\n    jms = (time.perf_counter() - t0) * 1000\n    t0 = time.perf_counter()\n    ar, br, tb = by_two_phase()\n    tms = (time.perf_counter() - t0) * 1000\n    print(\"%-6d %-8d %-9d %-12d %-13d %.2fx   rows: join=%d, 2ph=%d+%d, %.1f/%.1f ms\"\n          % (bio_len, len(jr), len(ar) + len(br), jb, tb, jb / tb,\n             len(jr), len(ar), len(br), jms, tms))",
+      "codeLang": "python",
+      "tips": [
+        "先量父行列宽：bio 2000 字符时 join 是两段式的 9.13 倍字节，8 字符时只有 1.75 倍。",
+        "放大倍数约等于「每个父行有几个子行」，本文数据是每父 10 个子行；子行越多、父列越宽，join 越亏。",
+        "两段式的第二个查询照样要分批（chunk 500~1000），并且要复制父表的过滤条件，别漏 `where` 变成全表扫。"
+      ],
+      "pitfalls": [
+        "以为 join 一次取回必然更快：本机进程内实测（无网络往返）join 337~404 ms、两段式 18~26 ms，宽列上多付的 36 MB 盖过一次往返。",
+        "以为两段式免费：它多一次往返、第二条 SQL 要自己分批，父表过滤条件要抄一遍，抄漏就退化成取回全表。",
+        "用 join 顺手做分页：见第 3 节，`limit` 数的是子行，页大小随父行的子行数漂移。"
+      ]
+    }
+  ]
+}

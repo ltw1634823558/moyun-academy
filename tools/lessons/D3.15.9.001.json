@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.15.9.001",
+  "sections": [
+    {
+      "title": "三个状态是三个等待位置：进程此刻被哪个容器装着，决定了它能做什么",
+      "body": "状态转换题最常见的做法是背箭头，可箭头本身没有依据。换成能核对的一问：这一刻进程被哪个容器装着？代码里就三个容器——`runq`（就绪队列）、`cpu`（同一时刻只装一个）、`wait`（阻塞表，值是它在等谁）。\n\n跑四步看账：t0 三个进程刚创建，`runq=[1, 2, 3]`、`wait={}`、`cpu=None`；t1 调度器 `popleft` 走 1 号，`runq=[2, 3]`、`cpu=1`；t2 1 号发起 read，被从 `cpu` 搬进 `wait`，`runq` 仍是 `[2, 3]`；t3 磁盘中断把 1 号搬回队尾，`runq=[2, 3, 1]`。四个时刻 `total` 都是 3——状态变化不产生也不消灭进程，只是换容器。\n\n这条不变量立刻判死两个写法：就绪队列里的人没有 CPU，无法发起任何操作，所以「就绪→阻塞」不存在；能进 `cpu` 的唯一入口是 `runq.popleft()`，而 `wait` 里的进程不在 `runq` 里，所以「阻塞→运行」也不存在。合法边是从数据结构读出来的，不是背出来的。",
+      "code": "from collections import deque\n\nclass State:\n    def __init__(self, n):\n        self.runq = deque(range(1, n + 1))\n        self.wait = {}\n        self.cpu = None\n\n    def dispatch(self):\n        if self.cpu is None and self.runq:\n            self.cpu = self.runq.popleft()\n\n    def io_request(self, dev):\n        if self.cpu is not None:\n            self.wait[self.cpu] = dev\n            self.cpu = None\n\n    def io_done(self, dev):\n        ready = [p for p, d in self.wait.items() if d == dev]\n        for p in ready:\n            del self.wait[p]\n            self.runq.append(p)\n        return ready\n\n    def account(self):\n        return len(self.runq) + len(self.wait) + (0 if self.cpu is None else 1)\n\ndef dump(tag, s):\n    print(\"[%s] runq=%s wait=%s cpu=%s total=%d\"\n          % (tag, list(s.runq), dict(s.wait), s.cpu, s.account()))\n\ns = State(3)\ndump(\"t0 创建完成\", s)\ns.dispatch()\ndump(\"t1 调度器挑队首\", s)\ns.io_request(\"disk\")\ndump(\"t2 1 号发起 read\", s)\nprint(\"-- 三个状态各归谁管 --\")\nfor name, box, mover in ((\"READY\", \"runq\", \"调度器主动挑\"),\n                         (\"RUNNING\", \"cpu\", \"时钟中断 / 陷入\"),\n                         (\"BLOCKED\", \"wait\", \"设备中断服务程序\")):\n    print(\"%-8s 装在 %-5s 谁搬得动: %s\" % (name, box, mover))\nwoke = s.io_done(\"disk\")\ndump(\"t3 磁盘中断唤醒 %s\" % woke, s)\nprint(\"不变量: total 恒为 3, 换状态只是换了容器\")",
+      "codeLang": "python",
+      "tips": [
+        "把状态写成「哪个容器装着它」，合法边就能在 `popleft` / `append` 的调用点读出来，不用背表。",
+        "每步 dump 一次 `len(runq)+len(wait)+cpu` 的总和：实测四个时刻都是 3，一旦不是 3 就是记账漏了。",
+        "阻塞表的值记「在等谁」而不是布尔：设备中断只唤醒来等这台设备的进程，唤醒源一多才不会误唤醒。"
+      ],
+      "pitfalls": [
+        "把 `cpu` 当布尔标志：真正要记的是「装的是哪个 pid」，否则中断回来不知道该恢复谁。",
+        "以为「阻塞→就绪」只是记账：必须真的 `runq.append(pid)`，只在日志里改成 READY 的进程会永远留在 `wait` 里。",
+        "遍历 `self.wait` 时直接 `del`：会抛 `RuntimeError: dictionary changed size during iteration`，必须先取 `[p for p, d in ...]` 再删。"
+      ]
+    },
+    {
+      "title": "判据是（状态 × 事件）这个坐标：光看事件会把两个目的地混成一个",
+      "body": "把题干里的「事件」单独当判据就会翻车。代码里 3 个状态 × 5 个事件 = 15 个组合，只承认 5 个，剩下 10 个必须拒绝；这 5 条边就是整道排序题的全部素材。\n\n关键在粒度。把事件粗化成「让出CPU」，它同时指向 `BLOCKED` 和 `READY`（实测打印 `让出CPU -> BLOCKED/READY 两个目的地, 判不出来`），这正是排序题最常见的对调：把「运行→阻塞」写成「运行→就绪」。拆开它只加一问：这次让出 CPU，进程是不是在等一个现在拿不到的资源？等（read 磁盘）就是阻塞，不等（时间片被抢）就是就绪。同一张表里「拿到CPU」「等待结束」各只有一个目的地，所以不必拆。\n\n再补一个能复现的失败：对没阻塞过的 pid 调唤醒，返回 `FAIL pid=2 不在阻塞表, 没有可唤醒的对象`；对 1 号返回 `OK pid=1 BLOCKED -> READY`。唤醒的本质是从 `wait` 删一个键再 `append` 回 `runq`，键不在就什么也没发生——这就是「阻塞→就绪」省不掉的机制原因：它是唯一能把进程搬回就绪队列的操作，不是纸上的标签。",
+      "code": "EVENTS = [\"创建完成\", \"调度\", \"发起read\", \"磁盘中断\", \"时间片用完\"]\nSTATES = [\"READY\", \"RUNNING\", \"BLOCKED\"]\nT = {\n    (\"READY\", \"调度\"): \"RUNNING\",\n    (\"RUNNING\", \"发起read\"): \"BLOCKED\",\n    (\"RUNNING\", \"时间片用完\"): \"READY\",\n    (\"BLOCKED\", \"磁盘中断\"): \"READY\",\n    (\"READY\", \"创建完成\"): \"READY\",\n}\nprint(\"%-8s %-12s %-8s\" % (\"from\", \"event\", \"to\"))\nfor st in STATES:\n    for ev in EVENTS:\n        d = T.get((st, ev))\n        if d:\n            print(\"%-8s %-12s %-8s\" % (st, ev, d))\npairs = len(STATES) * len(EVENTS)\nprint(\"候选组合 %d, 合法 %d, 必须拒绝 %d\" % (pairs, len(T), pairs - len(T)))\n\nCOARSE = {\"让出CPU\": (\"BLOCKED\", \"READY\"),\n          \"拿到CPU\": (\"RUNNING\",),\n          \"等待结束\": (\"READY\",)}\nfor ev, ds in COARSE.items():\n    print(\"%-8s -> %-16s %s\" % (ev, \"/\".join(ds),\n          \"唯一\" if len(ds) == 1 else \"两个目的地, 判不出来\"))\n\nwait = {1: \"disk\"}\ndef wake(wait, pid):\n    if pid not in wait:\n        return \"FAIL pid=%d 不在阻塞表, 没有可唤醒的对象\" % pid\n    del wait[pid]\n    return \"OK pid=%d BLOCKED -> READY\" % pid\nprint(wake(wait, 2))\nprint(wake(wait, 1))",
+      "codeLang": "python",
+      "tips": [
+        "先列（状态 × 事件）矩阵再数合法格：15 个组合里只有 5 个有目的地，其余 10 个是要被拒绝的答案。",
+        "一个事件出现两个目的地，说明事件粒度太粗；补的那一问必须指向「是否在等一个拿不到的资源」。",
+        "唤醒只对阻塞表里存在的键有效：先判存在性再动手，别拿 `KeyError` 当控制流。"
+      ],
+      "pitfalls": [
+        "把「时间片用完」也写成转阻塞：它没等任何资源，转过去以后没人来唤醒，进程就永久挂住。",
+        "把「IO完成」套在 RUNNING 上：正在跑的进程不在 `wait` 里，唤醒静默失败，日志看着成功、进程总数却对不上。",
+        "只用事件名做判据（如「等待结束→就绪」）而不看来源状态：题干换个事件名，判据整体失效。"
+      ]
+    },
+    {
+      "title": "排序题就是拓扑排序：四步，每一步都留一个能对账的产出",
+      "body": "排序题给的是一条链，但链是结果，判据得自己建。步骤1 把题干拆成 5 条记录（源状态、事件、目的状态），输出 5 行事件表；步骤2 相邻记录连边得到 4 条直接依赖，求传递闭包得到 10 对，正好等于 5 个点的全组合 C(5,2)=10——闭包填满，说明这条链是全序，任意两步都比得出先后。\n\n步骤3 用 Kahn 逐轮取入度为 0 的点：每轮候选只有一个（`[0]` 到 `[4]`），所以拓扑序唯一 `[0, 1, 2, 3, 4]`。步骤4 用 120 条全排列穷举验收：满足 4 条依赖的只有 1 条。\n\n真正要盯的是同一段代码里的第二条判据：只用「上一条的目的状态 = 下一条的源状态」来筛，120 条里放过 2 条——`[0, 1, 2, 3, 4]` 和 `[0, 4, 2, 3, 1]`。后者把第二次调度排到了发起 read 之前，接缝照样对得上（#4 目的 `RUNNING` 接 #2 源 `RUNNING`），状态标签没毛病，事件因果反了。所以判分与自检都必须先建依赖再排，只查相邻接缝会漏。",
+      "code": "import itertools\n\nREC = [\n    (\"NONE\",    \"创建完成\", \"READY\"),\n    (\"READY\",   \"调度\",     \"RUNNING\"),\n    (\"RUNNING\", \"发起read\", \"BLOCKED\"),\n    (\"BLOCKED\", \"磁盘中断\", \"READY\"),\n    (\"READY\",   \"调度\",     \"RUNNING\"),\n]\nprint(\"步骤1 事件序列 %d 条\" % len(REC))\nfor i, (a, ev, b) in enumerate(REC):\n    print(\"  #%d %-8s --%-9s--> %-8s\" % (i, a, ev, b))\n\nEDGES = [(i, i + 1) for i in range(len(REC) - 1)]\nprint(\"步骤2 直接依赖 %d 条: %s\" % (len(EDGES), EDGES))\nclose = set(EDGES)\nwhile True:\n    add = {(a, d) for a, b in close for c, d in close if b == c} - close\n    if not add:\n        break\n    close |= add\nprint(\"      传递闭包 %d 对, 全组合 %d 对\"\n      % (len(close), len(REC) * (len(REC) - 1) // 2))\n\nindeg = [0] * len(REC)\nfor a, b in EDGES:\n    indeg[b] += 1\nready = [i for i in range(len(REC)) if indeg[i] == 0]\norder = []\nwhile ready:\n    print(\"步骤3 入度 0 的候选 %s -> 取 #%d\" % (ready, ready[0]))\n    v = ready.pop(0)\n    order.append(v)\n    for a, b in EDGES:\n        if a == v:\n            indeg[b] -= 1\n            if indeg[b] == 0:\n                ready.append(b)\nprint(\"      唯一拓扑序 %s\" % order)\n\ndef obey(p, edges):\n    pos = {v: i for i, v in enumerate(p)}\n    return all(pos[a] < pos[b] for a, b in edges)\n\nperms = list(itertools.permutations(range(len(REC))))\ngood = [p for p in perms if obey(p, EDGES)]\nprint(\"步骤4 全排列 %d 条, 满足依赖 %d 条\" % (len(perms), len(good)))\n\ndef adjacent(p):\n    return all(REC[p[i]][2] == REC[p[i + 1]][0] for i in range(len(p) - 1))\n\nnaive = [p for p in perms if adjacent(p)]\nprint(\"      朴素相邻判据放过 %d 条: %s\" % (len(naive), [list(x) for x in naive]))",
+      "codeLang": "python",
+      "tips": [
+        "先写事件表再连边：上一条的「目的状态」必须等于下一条的「源状态」，接不上的地方就是题干缺的一步。",
+        "闭包对数 = C(n,2) 就是全序（答案唯一）；小于 C(n,2) 说明有不可比的两步，排序题会出现多个答案。",
+        "用 120 条全排列穷举做交叉验收，比人工顺读更能暴露「看起来通顺」的错序。"
+      ],
+      "pitfalls": [
+        "照题干文字顺序抄答案：题干读起来顺，但漏掉「被唤醒的是阻塞的那个进程」，第二段就排反。",
+        "省掉传递闭包：看不出哪几对先后其实是被中间那一步驮着的，一删边就分不清剩余依赖。",
+        "用相邻接缝判据验收：实测 120 条里放过 2 条，其中一条 `[0, 4, 2, 3, 1]` 正是错的顺序。"
+      ]
+    },
+    {
+      "title": "哪条边是承重墙：删一条，合法答案从 1 条涨到 10 条",
+      "body": "把 4 条依赖边逐条删掉再穷举，得到一张很实用的表：基线 1 条合法答案；删 `(0,1)`（创建完成→调度）剩 5 条；删 `(1,2)`（调度→发起read）剩 10 条；删 `(2,3)`（发起read→磁盘中断）剩 10 条；删 `(3,4)`（磁盘中断→再调度）剩 5 条。\n\n两端的边只放开 5 个替代答案，中间两条各放开 10 个——删掉中间边后链断成两段，段内顺序仍锁死，段与段之间可以整体互换或交错。这也解释了「把两步对调」之后答案为什么看着仍通顺：对调只破坏一处接缝，漏掉的依赖常在接缝之外。\n\n同一段代码还暴露判据强度的反向问题：用「上一条目的状态 = 下一条源状态」去筛这 5/10 条候选，每一行都只放过 1 条（「相邻放过」列全是 1）。边全的时候它太松（放过 2 条），边缺的时候它太紧（10 条只留 1 条）。所以自检要先回答：我用的判据能区分到几条候选？能区分到 1 条才叫判据，区分不出就只是过滤器。",
+      "code": "import itertools\n\nREC = [\n    (\"NONE\",    \"创建完成\", \"READY\"),\n    (\"READY\",   \"调度\",     \"RUNNING\"),\n    (\"RUNNING\", \"发起read\", \"BLOCKED\"),\n    (\"BLOCKED\", \"磁盘中断\", \"READY\"),\n    (\"READY\",   \"调度\",     \"RUNNING\"),\n]\nEDGES = [(0, 1), (1, 2), (2, 3), (3, 4)]\n\ndef obey(p, edges):\n    pos = {v: i for i, v in enumerate(p)}\n    return all(pos[a] < pos[b] for a, b in edges)\n\ndef count(edges):\n    return sum(1 for p in itertools.permutations(range(5)) if obey(p, edges))\n\ndef adjacent(p):\n    return all(REC[p[i]][2] == REC[p[i + 1]][0] for i in range(len(p) - 1))\n\nprint(\"基线: %d 条边 -> 合法答案 %d 条\" % (len(EDGES), count(EDGES)))\nprint(\"%-10s %-7s %-8s %s\" % (\"删掉的边\", \"合法数\", \"相邻放过\", \"唯一吗\"))\nfor e in EDGES:\n    rest = [x for x in EDGES if x != e]\n    cand = [p for p in itertools.permutations(range(5)) if obey(p, rest)]\n    leak = sum(1 for p in cand if adjacent(p))\n    print(\"%-10s %-7d %-8d %s\" % (str(e), len(cand), leak,\n          \"是\" if len(cand) == 1 else \"否\"))",
+      "codeLang": "python",
+      "tips": [
+        "删边实验比背答案有用：它直接告诉你哪条边一破，唯一答案就散成 5 条或 10 条。",
+        "两端边（链头、链尾）删掉只放开 5 条，中间边删掉放开 10 条——中间边驮着最多信息。",
+        "判据强度要跟着边的条数走：同一套接缝判据，在完整链上太松、在缺边后太紧。"
+      ],
+      "pitfalls": [
+        "以为「对调相邻两步」一定被相邻判据抓住：实测完整链下它放过 2 条。",
+        "把 10 条候选当成「题目表述不清」：其实是自己漏了一条依赖，10 就是中间边被删后的真实候选数。",
+        "删边验证只数个数、不打印是哪些排列：看不出被放开的是哪两段之间的先后，就定位不到漏掉的那一步。"
+      ]
+    },
+    {
+      "title": "抄近道的代价要量出来：就绪等待翻倍，总时长反而更长",
+      "body": "把「磁盘中断→就绪」改写成「磁盘中断→运行」（跳过就绪队列，IO 一完成就抢 CPU），其余参数不动：6 个进程、每个 3 轮、每轮跑 2 tick 再等 IO 3 tick。两版实测对照——正确版第 25 tick 全部结束，CPU 空转 1 tick，最长就绪等待 11 tick，抢占 0 次，调度 18 次；抄近道版第 28 tick 才结束，空转 4 tick，最长就绪等待 21 tick，抢占 4 次，调度只剩 10 次（另外 8 次是 IO 完成后直接跳进 CPU，绕过了队列）。\n\n三个方向一起变差：总时长 +3 tick（12%），最长就绪等待 11→21（近 2 倍），空转 1→4。原因在队列语义被破坏：`append`（回队尾）换成 `appendleft`（插队），被抢占的进程塞回队首，排队关系被反复打断，原本能连续跑完的时间片被切碎；IO 完成时刻直接决定谁上 CPU，调度顺序与到达顺序脱钩，于是出现没人可跑的空转 tick。\n\n这条实测否掉了「状态机多画一条边只是示意图问题」：状态机是调度器必须遵守的约束，改一条边，吞吐、延迟、利用率一起变。",
+      "code": "from collections import deque\n\ndef sim(shortcut, nproc=6, rounds=3, slice_=2, io=3, limit=400):\n    runq = deque(range(nproc))\n    wait = {}\n    need = {p: rounds for p in range(nproc)}\n    used = {p: 0 for p in range(nproc)}\n    enq = {p: 0 for p in range(nproc)}\n    cpu, done, t = None, 0, 0\n    pre, disp = 0, 0\n    max_runq, max_wait, idle = 0, 0, 0\n    while done < nproc and t < limit:\n        t += 1\n        if cpu is not None:\n            used[cpu] += 1\n            if used[cpu] >= slice_:\n                need[cpu] -= 1\n                if need[cpu] == 0:\n                    done += 1\n                    cpu = None\n                else:\n                    wait[cpu] = io\n                    cpu = None\n        for pid in [p for p, r in wait.items() if r <= 1]:\n            del wait[pid]\n            if shortcut:\n                if cpu is not None:\n                    runq.appendleft(cpu)\n                    pre += 1\n                cpu = pid\n            else:\n                runq.append(pid)\n                enq[pid] = t\n        for pid in list(wait):\n            wait[pid] -= 1\n        if cpu is None and runq:\n            pid = runq.popleft()\n            max_wait = max(max_wait, t - enq.get(pid, t))\n            cpu = pid\n            disp += 1\n        elif cpu is None:\n            idle += 1\n        max_runq = max(max_runq, len(runq))\n    return t, max_runq, done, idle, max_wait, pre, disp\n\nfor name, sc in ((\"正确 io_done -> READY\", False),\n                 (\"抄近道 io_done -> RUNNING\", True)):\n    ms, mr, dn, idle, mw, pre, disp = sim(sc)\n    print(\"%-24s 结束 %3d tick 完成 %d/6 就绪峰值 %d 空转 %d 最长等待 %2d 抢占 %d 调度 %d\"\n          % (name, ms, dn, mr, idle, mw, pre, disp))",
+      "codeLang": "python",
+      "tips": [
+        "状态机要用模拟验证，不要只画图：`append` 与 `appendleft` 一字之差，实测总时长差 3 tick、最长等待差 10 tick。",
+        "盯三个量就够：完成时刻（吞吐）、最长就绪等待（公平性）、空转 tick（利用率）。",
+        "抄近道版「调度次数」反而更少（10 vs 18），因为 8 次是绕过队列直接进 CPU——次数少不等于效率高。"
+      ],
+      "pitfalls": [
+        "把「IO 完成直接回运行」当优化：省掉一次入队，却让最长就绪等待从 11 tick 涨到 21 tick。",
+        "只统计完成时间不看等待分布：总时长只差 3 tick 看着接近，单个进程的等待已经翻倍。",
+        "`append` 与 `appendleft` 混着写却不留计数器：抢占 4 次这件事在日志里完全看不出来。"
+      ]
+    }
+  ]
+}

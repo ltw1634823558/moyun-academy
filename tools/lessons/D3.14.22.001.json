@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.14.22.001",
+  "sections": [
+    {
+      "title": "read 加 write 的四趟搬运",
+      "body": "一次 `read` 加一次 `write`，看起来只碰了一次数据，实际在内存里被搬了**四趟**：磁盘 DMA 写进内核页缓存、页缓存复制到用户缓冲、用户缓冲复制回内核的 socket 发送队列、发送队列再 DMA 给网卡。CPU 亲手做了中间那两趟，而它本可以什么都不做。\n\n更现实的问题是，拷贝次数是固定的，能调的只有缓冲大小。同一个 64 MiB 文件复制一份，4 KiB 缓冲要 32768 次系统调用、0.208 秒、308 MiB/s；换成 64 KiB 缓冲只要 2048 次调用、0.050 秒、1286 MiB/s，快了 4 倍多，**数据一个字节都没少搬**。省掉的是 30720 次用户态与内核态之间的往返：每次往返都要保存寄存器、切换栈、刷 TLB。\n\n继续把缓冲加到 1 MiB，只从 1286 涨到 1254 MiB/s，反而微降。这说明调用开销已经摊平，剩下的时间全是真实的内存带宽在扛。换句话说，**缓冲调优的天花板就是拷贝本身**；想再快，只能去减少那四趟里的某几趟——这正是零拷贝要解决的事。",
+      "code": "import os, time, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"zc_\")\ntry:\n    src = os.path.join(d, \"src.bin\")\n    chunk = b\"\\xa5\" * (1 << 20)\n    with open(src, \"wb\") as f:\n        for _ in range(64):\n            f.write(chunk)\n    size = os.path.getsize(src)\n    print(\"size\", size, \"bytes\")\n\n    for bs in (4096, 65536, 1 << 20):\n        dst = os.path.join(d, \"dst.bin\")\n        t = time.perf_counter()\n        with open(src, \"rb\") as fi, open(dst, \"wb\") as fo:\n            while True:\n                buf = fi.read(bs)\n                if not buf:\n                    break\n                fo.write(buf)\n        el = time.perf_counter() - t\n        print(\"bs=%-8d %.3f s  %4.0f MiB/s  syscalls=%d\"\n              % (bs, el, size / el / 2 ** 20, -(-size // bs) * 2))\n        os.remove(dst)\n\n    dst = os.path.join(d, \"dst_shutil.bin\")\n    t = time.perf_counter()\n    shutil.copyfile(src, dst)\n    el = time.perf_counter() - t\n    print(\"shutil.copyfile %.3f s  %4.0f MiB/s\" % (el, size / el / 2 ** 20))\n    os.remove(dst)\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n# 实跑: size 67108864 bytes\n# 实跑: bs=4096   0.208 s   308 MiB/s  syscalls=32768\n# 实跑: bs=65536  0.050 s  1286 MiB/s  syscalls=2048\n# 实跑: bs=1048576 0.051 s 1254 MiB/s  syscalls=128\n# 实跑: shutil.copyfile 0.034 s  1865 MiB/s",
+      "codeLang": "python",
+      "tips": [
+        "缓冲大小的经验区间是 64 KiB 到 1 MiB；再往上收益趋零，反而多占内存、抬高单次延迟。",
+        "把系统调用次数算出来心里才有数：`文件大小 / 缓冲大小 * 2`，这个数直接决定模式切换的开销占比。",
+        "先确认瓶颈是调用开销还是内存带宽：加大缓冲有明显提升说明是前者，加不上去说明已经撞到带宽。"
+      ],
+      "pitfalls": [
+        "把缓冲调到 1 MiB 就以为优化完了：实测 1286 到 1254 MiB/s 已经是天花板，真正的瓶颈是那四趟拷贝而不是缓冲。",
+        "用 `read()` 不传大小读整个文件（`f.read()`）：64 MiB 文件会一次性分配 64 MiB 连续内存，峰值内存翻倍，在容器里容易直接 OOM。",
+        "在循环里忘了检测空串，把 `if not buf: break` 写成 `while buf` 却没重新赋值，小文件跑得通、大文件死循环。"
+      ]
+    },
+    {
+      "title": "拷贝账本：四趟砍到两趟",
+      "body": "sendfile 的做法不是\"更快地拷贝\"，而是**让 CPU 一次都不碰数据**：内核把页缓存里的页描述符挂进 socket 的分散聚合列表，网卡 DMA 直接按这些描述符去读内存，用户态只负责发起一次调用。\n\n账本很清楚：64 MiB 数据，传统方式要写 256 MiB（四趟），sendfile 只写 128 MiB（两趟），按实测 1286 MiB/s 折算就是 0.199 秒对 0.100 秒，**整整一半的内存写带宽**。系统调用从 2048 次降到 1 次（内核替你循环），用户态与内核态的切换从 4096 次降到 2 次。\n\n代价是数据必须**可原样搬运**。中间只要有任何变换——TLS 加密、gzip 压缩、内容改写、脱敏——sendfile 就用不上，只能退回用户态拷贝。这就是为什么 HTTPS 长期享受不到零拷贝，直到 ktls 把加解密封装进内核才补回来。splice 走的是另一条路：用管道当中间层，数据仍然不落用户态，但只能从管道一端搬到另一端，适用范围更窄。",
+      "code": "SIZE_MIB = 64\nTRADITIONAL = 4      # DMA 进页缓存 + 进用户缓冲 + 进发送队列 + 进网卡\nSENDFILE = 2         # 只剩首尾两次 DMA\nMEASURED = 1286      # 上一节实测的 read+write 吞吐 MiB/s\n\nfor name, copies in ((\"read+write\", TRADITIONAL), (\"sendfile\", SENDFILE)):\n    moved = SIZE_MIB * copies\n    print(\"%-10s copies=%d moved=%3d MiB time=%.3f s\"\n          % (name, copies, moved, moved / MEASURED))\nprint(\"saved MiB\", SIZE_MIB * (TRADITIONAL - SENDFILE))\nprint(\"syscalls 2048 -> 1, mode switches\", 2048 * 2, \"->\", 2)\n# read+write copies=4 moved=256 MiB time=0.199 s\n# sendfile   copies=2 moved=128 MiB time=0.100 s\n# saved MiB 128 / syscalls 2048 -> 1, mode switches 4096 -> 2",
+      "tips": [
+        "判断能不能用 sendfile 只有一条：数据是否原样传输。要加密就先看 ktls，要压缩就先看压缩能否放在发送端之前。",
+        "把 ${BT}move = 数据量 × 拷贝趟数${BT} 写进设计文档，评审时这比${LQ}我们用零拷贝${RQ}有说服力。",
+        "splice 适合做代理和日志转发：两端都是 fd，中间用管道串起来，数据不进用户态。"
+      ],
+      "pitfalls": [
+        "以为换成 sendfile 就能同时省 CPU 和延迟：内存写带宽是省了，但首字节延迟不变，网络往返才是延迟主项。",
+        "在需要统计或审计流的场景硬上 sendfile：数据不经过用户态，你就拿不到任何字节级内容，日志中间件会直接失效。",
+        "把管道缓冲当无限队列：splice 的一端是管道时容量受 ${BT}/proc/sys/fs/pipe-max-size${BT} 限制，大文件下必须边读边写，否则阻塞在写端。"
+      ],
+      "codeLang": "python"
+    },
+    {
+      "title": "mmap 用缺页换掉拷贝",
+      "body": "mmap 走的是完全不同的路：它**不复制**，只在进程页表里建立一段映射，指向文件的页缓存。第一次访问某个地址时触发缺页中断，内核把对应的页缓存页挂进页表，然后返回。\n\n同一个 32 MiB 文件，`read()` 整个读一遍要 13.659 毫秒——里面包含分配 32 MiB 新缓冲和一次全量复制；而 `mmap` 加读一个字节只要 0.104 毫秒，差 132 倍。但别把这个倍数当常态：它成立的前提是\"只碰了 1 个字节\"。如果真遍历全部 32 MiB，4 KiB 一页就是 8192 次缺页中断，总耗时向 `read()` 靠拢，因为两者最终都受内存带宽限制。\n\n所以 mmap 真正省的是两样东西：**一次完整的复制**，以及**32 MiB 的用户态常驻缓冲**。收益大小取决于你访问文件的比例——只读 1% 的页时，`read()` 要付 100% 的拷贝，mmap 只付 1% 的缺页。这也是数据库、搜索引擎、以及 Python 的 `mmap` 模块处理大索引文件时偏爱它的原因。",
+      "code": "import mmap, os, time, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"zc3_\")\ntry:\n    p = os.path.join(d, \"big.bin\")\n    with open(p, \"wb\") as f:\n        f.write(b\"\\\\x00\" * (32 << 20))\n    N = 50\n\n    t = time.perf_counter()\n    for _ in range(N):\n        with open(p, \"rb\") as f:\n            f.read()\n    read_ms = (time.perf_counter() - t) / N * 1e3\n\n    t = time.perf_counter()\n    for _ in range(N):\n        fd = os.open(p, os.O_RDONLY)\n        m = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)\n        first = m[0]\n        m.close()\n        os.close(fd)\n    mmap_ms = (time.perf_counter() - t) / N * 1e3\n\n    print(\"read whole   %.3f ms\" % read_ms)\n    print(\"mmap + one   %.3f ms\" % mmap_ms)\n    print(\"ratio %.0fx\" % (read_ms / mmap_ms))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n# read whole   13.659 ms\n# mmap + one   0.104 ms\n# ratio 132x",
+      "tips": [
+        "mmap 适合随机访问大文件：访问比例越低，省下的拷贝越多。",
+        "顺序读整个文件时 mmap 和 read 差不多，别为了性能硬换；${BT}madvise${BT} 的预读提示才可能带来额外收益。",
+        "用 ${BT}mmap.ACCESS_READ${BT} 显式声明只读，既安全又能避免写映射带来的回写开销。"
+      ],
+      "pitfalls": [
+        "把 132 倍当成普遍收益：那只是访问 1 个字节对访问 32 MiB 的对比，全量遍历时两者差距会收敛到 1 倍出头。",
+        "以为 mmap 能减少磁盘 IO：缺页仍然要读盘，只是省掉了${LQ}再复制一份到用户缓冲${RQ}这一步。",
+        "映射远超物理内存的文件并随机访问：缺页换入换出会打满磁盘，实测比 read 的顺序预读慢得多。"
+      ],
+      "codeLang": "python"
+    },
+    {
+      "title": "小文件上零拷贝更贵，Windows 上还没有 sendfile",
+      "body": "零拷贝的收益与数据量成正比，与固定开销无关。一个 1 KiB 文件走一遍 `open + read + close` 要 126.32 微秒，其中绝大部分花在打开和关闭上；换成 mmap 是 102.23 微秒，只快了 19%——它把复制换成了缺页，可固定开销一个都没少。公式很直白：省下的时间约等于数据量乘以减少的拷贝趟数再除以带宽，当这个乘积小于固定开销时，零拷贝就是负优化。\n\n平台现实比公式更该先确认。Windows 上 `os.sendfile` 和 `os.copy_file_range` 都不存在，`socket.sendfile` 虽然存在，但它的文档写明：os.sendfile 不可用时（例如 Windows）退回 `send` 循环。也就是说名字叫 sendfile，实际还是两次拷贝。真正走内核的是 `shutil.copyfile`（Windows 上落到 CopyFile2）：64 MiB 文件 0.034 秒、1865 MiB/s，对用户态 64 KiB 循环的 0.050 秒、1286 MiB/s，快 1.45 倍，代码还更短。\n\n所以工程上的第一问不是怎么调零拷贝 API，而是这条路上有没有内核能代劳的动作。有就交给内核，没有就是普通拷贝加个好缓冲。",
+      "code": "import mmap, os, shutil, socket, tempfile, time\n\nprint(\"os.sendfile        \", hasattr(os, \"sendfile\"))\nprint(\"os.copy_file_range \", hasattr(os, \"copy_file_range\"))\nprint(\"socket.sendfile    \", hasattr(socket.socket, \"sendfile\"))\n\nd = tempfile.mkdtemp(prefix=\"zc4_\")\ntry:\n    p = os.path.join(d, \"small.bin\")\n    with open(p, \"wb\") as f:\n        f.write(b\"\\x00\" * 1024)\n    N = 2000\n\n    t = time.perf_counter()\n    for _ in range(N):\n        with open(p, \"rb\") as f:\n            f.read()\n    read_us = (time.perf_counter() - t) / N * 1e6\n\n    t = time.perf_counter()\n    for _ in range(N):\n        fd = os.open(p, os.O_RDONLY)\n        m = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)\n        first = m[0]\n        m.close()\n        os.close(fd)\n    mmap_us = (time.perf_counter() - t) / N * 1e6\n    print(\"1 KiB per call: read %.2f us, mmap %.2f us\" % (read_us, mmap_us))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n# os.sendfile         False\n# os.copy_file_range  False\n# socket.sendfile     True\n# 1 KiB per call: read 126.32 us, mmap 102.23 us",
+      "codeLang": "python",
+      "tips": [
+        "先量固定开销再谈零拷贝：`open` 加 `close` 的耗时在 1 KiB 文件上占了九成以上，任何拷贝优化都被它淹没。",
+        "Windows 上交给 `shutil.copyfile` 或 `CopyFile2`，不要手写循环；跨平台库应该按平台分支选择实现。",
+        "评估收益用可复算的公式（数据量乘拷贝趟数除以带宽），别用感觉代替测量。"
+      ],
+      "pitfalls": [
+        "看到 `socket.sendfile` 存在就以为零拷贝生效了：在 Windows 上它内部退化成 `send` 循环，小文件上实测几乎没有差别，压测报告里的收益全是假的。",
+        "在小文件（几十 KB）上套零拷贝：固定开销占绝对主导，实测反而比 `shutil.copyfile` 慢，代码却更复杂。",
+        "用 `hasattr(os, 'sendfile')` 判断后没做兜底：Windows 上直接 `AttributeError`，而这条分支往往只在生产环境的 Windows 机器上被走到。"
+      ]
+    },
+    {
+      "title": "真实故障：文件被截断、套接字非阻塞、对端提前关闭",
+      "body": "截断是最容易踩的一个。把 65536 字节的文件映射进地址空间后，另一端把它截断到 4096 字节，此时读 `m[5000]` 不会报错，**静默返回 0**。POSIX 把越界访问定义为未定义行为，Linux 上通常以 SIGBUS 直接杀掉进程；Windows 上则是本节实测的静默零值或复用旧页。所以零拷贝的隐含前提是：文件在映射生命周期内不会被截断——日志轮转的 rename 加新建、临时文件清理、容器卷上的 TTL 删除，全都踩这条线。\n\n第二类是参数校验。给非阻塞 socket 调 `sendfile`，直接 `ValueError: non-blocking sockets are not supported`；asyncio 里的 socket 默认就是非阻塞的，必须走 `loop.sendfile()` 或丢进线程池。文件用文本模式打开则是 `ValueError: file should be opened in binary mode`。\n\n第三类最疼：对端提前关闭时，`sendfile` 抛 `ConnectionResetError`（winerror 10054），而**已经发出多少字节没有返回值**，只能从 `f.tell()` 取回那个偏移。漏掉它就等于续传时重复发送或整段丢失。",
+      "code": "import mmap, os, shutil, socket, tempfile\n\nd = tempfile.mkdtemp(prefix=\"zc5_\")\ntry:\n    p = os.path.join(d, \"f.bin\")\n    with open(p, \"wb\") as f:\n        f.write(b\"\\x00\" * 65536)\n    fd = os.open(p, os.O_RDWR)\n    m = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)\n    print(\"mapped\", len(m), \"bytes\")\n    os.truncate(p, 4096)\n    print(\"after truncate, m[5000] =\", m[5000])\n    m.close()\n    os.close(fd)\n\n    a, b = socket.socketpair()\n    a.setblocking(False)\n    with open(p, \"rb\") as f:\n        try:\n            a.sendfile(f)\n        except (ValueError, OSError) as e:\n            print(\"non-blocking ->\", type(e).__name__, e)\n    a.close()\n    b.close()\n\n    c, e2 = socket.socketpair()\n    with open(p, \"r\") as f:\n        try:\n            c.sendfile(f)\n        except (ValueError, OSError) as err:\n            print(\"text mode    ->\", type(err).__name__, err)\n    c.close()\n    e2.close()\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n# mapped 65536 bytes\n# after truncate, m[5000] = 0\n# non-blocking -> ValueError non-blocking sockets are not supported\n# text mode    -> ValueError file should be opened in binary mode",
+      "codeLang": "python",
+      "tips": [
+        "映射文件前先确认它的生命周期：日志、临时文件、会被清理的卷不适合直接 mmap。",
+        "asyncio 里用 `loop.sendfile()`，它会替你在执行器里跑阻塞版本，绕开非阻塞限制。",
+        "续传逻辑必须从 `f.tell()` 取已发送偏移，不能靠 `sendfile` 的返回值——异常路径上根本没有返回值。"
+      ],
+      "pitfalls": [
+        "以为越界访问一定会抛异常：实测截断后 `m[5000]` 静默返回 0，校验和、反序列化会把 0 当成真实数据继续算下去。",
+        "对非阻塞 socket 直接调 `sendfile`：`ValueError: non-blocking sockets are not supported`，在 asyncio 里写同步 sendfile 必炸。",
+        "用文本模式打开文件后 sendfile：`ValueError: file should be opened in binary mode`，而且异常堆栈指向库内部，第一眼很难定位到自己那行 `open`。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "kp_id": "D3.16.10.001",
+  "sections": [
+    {
+      "title": "答案是 TTL，不是 PTTL：差在单位，不差在语义",
+      "body": "填空题问「剩余过期时间」，命令名只有一个：`TTL`。它和近邻 `PTTL` 的差别不在语义，在**单位**——`TTL` 返回秒，`PTTL` 返回毫秒。同一个键上几乎同时读两条命令，实测 `SET k1 v1 EX 10` 之后 `TTL k1` 给 `10`，`PTTL k1` 给 `9930`：9930 毫秒就是 10 秒扣掉建连与往返的损耗。\n\n选哪个取决于精度需求。给前端做「还剩 10 秒」的倒计时，用 `TTL` 就够；要做毫秒级限流窗口、判断「是不是已经小于 200ms」，必须用 `PTTL`——第三节会看到，400ms 的键 `TTL` 已经报 `0`，用它做判断会把「还剩 0.4 秒」当成「已经过期」。\n\n另外两个容易被误选的是 `EXPIRE` 和 `TYPE`：`EXPIRE` 是**写**，设过期时间并返回 1/0，不告诉你还剩多少；`TYPE` 回答键是什么类型，与过期无关。而 `TTL` 是纯读、不挑类型——实测对 list 和 hash 查出来都是 `30`。",
+      "code": "# 本机把 redis-server 7.4.2 起在 6399 端口，换成你自己的端口即可\nCLI=\"redis-cli -p 6399\"\n\n$CLI SET k1 v1 EX 10                 # -> OK\necho \"TTL  k1 = $($CLI TTL k1)\"      # -> 10\necho \"PTTL k1 = $($CLI PTTL k1)\"     # -> 9930 上下，每次略有差异，取决于往返耗时\n\n# TTL 不挑类型：list / hash 一样能查\n$CLI RPUSH L 1 2 3                   # -> 3\n$CLI EXPIRE L 30                     # -> 1\necho \"TTL  L  = $($CLI TTL L)\"       # -> 30\n$CLI HSET H f v                      # -> 1\n$CLI EXPIRE H 30                     # -> 1\necho \"TTL  H  = $($CLI TTL H)\"       # -> 30",
+      "codeLang": "bash",
+      "tips": [
+        "记单位不记语义：TTL=秒、PTTL=毫秒，两条命令问的是同一件事。",
+        "要判断「马上要过期」用 PTTL 比阈值（例如 < 200），不要用 TTL 比 0。",
+        "TTL 是只读命令，可以放心放在监控探针里轮询，不会改变键的状态。"
+      ],
+      "pitfalls": [
+        "把 TTL 的返回值当毫秒直接除以 1000，倒计时瞬间变成 0：实测 10 秒的键 TTL 就是 10，不是 10000。",
+        "以为 TTL 只能查 string：对 list、hash、set 同样有效，实测 list 的 TTL 返回 30，不需要换命令。"
+      ]
+    },
+    {
+      "title": "三个非正数：-1 是「没有过期时间」，-2 是「键不存在」",
+      "body": "`TTL` 最容易被读错的是它的负数返回值。`-1` 表示键**存在但没有过期时间**（永久键），`-2` 表示键**不存在**，而 `0` 表示键还在、但一秒之内就会过期。三者的后续动作完全不同：`-1` 什么都不用做，`-2` 通常要回源重建，`0` 是「马上就没」，抢在过期前刷新才有意义。\n\n实测三种状态：`SET k2 v2`（不带 EX）之后 `TTL k2` 是 `-1`；对不存在的键 `TTL nosuchkey` 是 `-2`；`SET s v PX 100` 之后 `TTL s` 是 `0` 而 `EXISTS s` 仍是 `1`，等 500ms 再查，`TTL` 变成 `-2`、`EXISTS` 变成 `0`。\n\n为什么不用 0 表示不存在？因为 0 是合法状态。为什么不用 -1 表示不存在？因为「缓存里有个永久键」和「缓存里没这个键」在业务上是两件事，混在一起会让回源逻辑对永久键反复打数据库。判断存在性请用 `EXISTS`，`TTL` 只回答过期时间这一件事。",
+      "code": "# TTL 的三个非正数返回值，交给一个函数分流\ndef ttl_state(ttl: int) -> str:\n    if ttl == -2:\n        return \"missing key\"\n    if ttl == -1:\n        return \"no expiry\"\n    if ttl == 0:\n        return \"expires within 1s\"\n    return f\"{ttl}s left\"\n\nfor name, ttl in ((\"k1\", 10), (\"k2\", -1), (\"gone\", -2), (\"almost\", 0)):\n    print(f\"{name:<7} TTL={ttl:>3}  ->  {ttl_state(ttl)}\")",
+      "codeLang": "python",
+      "tips": [
+        "先判 -2 再判 -1：两个负数都要单独分支，顺序写反不影响结果，但漏掉一个就错。",
+        "0 是「还活着但快过期」，不能当成过期处理，否则缓存会在最后一秒被无谓地重建。",
+        "要判断键在不在用 EXISTS，要判断会不会自动消失才用 TTL。"
+      ],
+      "pitfalls": [
+        "写成 `if ttl < 0: return \"no expiry\"`：不存在的键也被当成永久键，缓存永远不重建，读到的是空值。",
+        "写成 `if not ttl:` 判空：TTL 返回 0 时也成立，快过期的键被误判成不存在，实测那一刻 EXISTS 仍是 1。"
+      ]
+    },
+    {
+      "title": "TTL 不是截断而是四舍五入：400 毫秒的键报 0，900 毫秒的键报 1",
+      "body": "拿到 `PTTL` 再想「秒数就是除 1000」会算错。用 Lua 脚本在同一时刻原子地读 `PTTL` 和 `TTL`，实测四组：`PX 1400` 得到 PTTL 1363 / TTL 1；`PX 900` 得到 867 / 1；`PX 400` 得到 367 / 0；`PX 2500` 得到 2466 / 2。\n\n把这四组代进三种公式：向下取整（`//1000`）对 867 给 0，而 Redis 给 1；向上取整（`ceil`）对 1363 给 2、对 2466 给 3，都偏大；只有四舍五入（`round`）四组全中。所以 `TTL` 是把剩余毫秒**四舍五入**到秒，不是截断。\n\n后果很具体：一个 400ms 的键，`TTL` 报 `0`，但它还活着——同一时刻 `EXISTS` 返回 `1`，`PTTL` 返回 `366`。反过来，900ms 的键报 `1`，你以为还有整整一秒，实际只剩 0.867 秒。做「剩余不足 1 秒就提前刷新」这类逻辑，阈值必须落在 `PTTL` 上；用 `TTL` 只能得到「大致还剩几秒」，误差最多半秒。",
+      "code": "# 用 Python 复算：哪一种取整规则能同时对上这四组实测值\nimport datetime as dt\n\n# (实测 PTTL 毫秒, 同一时刻实测 TTL 秒)\nsamples = [(1363, 1), (867, 1), (367, 0), (2466, 2)]\n\nprint(f\"{'PTTL':>6} {'round':>6} {'floor':>6} {'ceil':>6} {'redis':>6}\")\nfor ms, redis_ttl in samples:\n    print(f\"{ms:>6} {round(ms / 1000):>6} {ms // 1000:>6} {-(-ms // 1000):>6} {redis_ttl:>6}\")\n\nok_round = all(round(ms / 1000) == ttl for ms, ttl in samples)\nok_floor = all(ms // 1000 == ttl for ms, ttl in samples)\nok_ceil = all(-(-ms // 1000) == ttl for ms, ttl in samples)\nprint(\"round matches all ->\", ok_round)\nprint(\"floor matches all ->\", ok_floor)\nprint(\"ceil  matches all ->\", ok_ceil)\n\n# EXPIRETIME 与 PEXPIRETIME 的关系同样是四舍五入，不是截断\npexpire, expire = 1796006010711, 1796006011\nprint(\"pexpire\", pexpire, \"expire\", expire,\n      \"floor=\", pexpire // 1000, \"round=\", round(pexpire / 1000))\nprint(\"expires_at_utc ->\", dt.datetime.fromtimestamp(pexpire / 1000, dt.timezone.utc).isoformat())",
+      "codeLang": "python",
+      "tips": [
+        "TTL 是四舍五入：它可能比真实剩余时间多报最多半秒，也可能少报最多半秒。",
+        "要精确到毫秒就用 PTTL，别拿 TTL 乘 1000 反推——那是猜。",
+        "写「剩余不足 N 毫秒」的判断时，比较对象必须是 PTTL，TTL 的粒度撑不住这种阈值。"
+      ],
+      "pitfalls": [
+        "用 `ttl * 1000` 当剩余毫秒：实测 PTTL=367 时 TTL=0，反推得到 0，误差 367 毫秒。",
+        "以为 TTL 是向下取整，于是拿 `pttl // 1000` 去对齐服务端：867 毫秒时你的 0 和服务端的 1 永远对不上。"
+      ]
+    },
+    {
+      "title": "SET 会顺手删掉过期时间，INCR 和 APPEND 不会",
+      "body": "查出来的 `TTL` 突然变成 `-1`，绝大多数不是 `TTL` 读错了，而是有人用 `SET` 覆盖过这个键。`SET` 是整键替换：不写 `EX`/`PX` 就等于「新值 + 无过期时间」，旧的 TTL 被一起扔掉。实测 `SET c1 v EX 100` 之后 `TTL c1` 是 `100`，再执行一条不带参数的 `SET c1 v2`，`TTL c1` 立刻变 `-1`；要保留就显式写 `SET c1 v4 KEEPTTL`，实测 TTL 仍是 `100`。\n\n`INCR`、`APPEND` 这类**原地改值**的命令则不动 TTL：`SET m 1 EX 100` 之后 `INCR m` 返回 `2`、`TTL m` 还是 `100`，`APPEND m x` 返回 `2`、`TTL m` 仍是 `100`。但 `GETSET` 是陷阱——名字像读，实现是「取旧值 + 写新值」，等价于一次 `SET`，实测 `GETSET m 9` 之后 `TTL m` 变成 `-1`。\n\n反向操作 `PERSIST` 主动去掉过期时间：返回 `1` 表示真删掉了，`0` 表示本来就没有。排查「TTL 为什么是 -1」按这个顺序问：有没有 SET/GETSET 覆盖过、有没有 PERSIST 过、是不是一开始就没设过期。",
+      "code": "CLI=\"redis-cli -p 6399\"\n\n$CLI SET c1 v EX 100                 # -> OK\necho \"TTL c1 = $($CLI TTL c1)\"       # -> 100\n$CLI SET c1 v2                       # -> OK   整键替换，不写 EX 就是永久\necho \"TTL c1 = $($CLI TTL c1)\"       # -> -1   过期时间被一起扔掉\n$CLI SET c1 v3 EX 100                # -> OK\n$CLI SET c1 v4 KEEPTTL               # -> OK   显式要求保留\necho \"TTL c1 = $($CLI TTL c1)\"       # -> 100\n\n$CLI SET m 1 EX 100                  # -> OK\necho \"INCR   m -> $($CLI INCR m)\"    # -> 2\necho \"TTL    m = $($CLI TTL m)\"      # -> 100  原地改值不动 TTL\necho \"APPEND m -> $($CLI APPEND m x)\" # -> 2\necho \"TTL    m = $($CLI TTL m)\"      # -> 100\necho \"GETSET m -> $($CLI GETSET m 9)\" # -> 2x\necho \"TTL    m = $($CLI TTL m)\"      # -> -1   GETSET 等于 SET，TTL 没了\n\n$CLI SET p v EX 100                  # -> OK\necho \"PERSIST p = $($CLI PERSIST p)\" # -> 1    主动删掉过期时间\necho \"TTL     p = $($CLI TTL p)\"     # -> -1\necho \"PERSIST p = $($CLI PERSIST p)\" # -> 0    本来就没有，删不掉",
+      "codeLang": "bash",
+      "tips": [
+        "刷新缓存值时用 `SET key val EX ttl` 一条写全，别先 SET 再 EXPIRE：中间那段时间键是永久的。",
+        "要保留旧 TTL 就用 `SET key val KEEPTTL`，Redis 6.0 起才有；老版本只能 `TTL` 读出来再 `SET ... EX`。",
+        "GETSET 已被标记为过时，改用 `SET key val GET`，但两者都会清掉 TTL，别指望它保留。"
+      ],
+      "pitfalls": [
+        "用 `SET` 更新缓存内容后忘了重设过期：实测 TTL 从 100 变 -1，缓存从此不再淘汰，内存一路涨。",
+        "以为 GETSET 是只读的「取值」：它同时写入，实测执行后 TTL 由 100 变 -1。",
+        "先 `SET` 再 `EXPIRE` 分两步写：中间崩溃就留下永久键，而且两步之间读到的 TTL 是 -1。"
+      ]
+    },
+    {
+      "title": "报错原文：命令名大小写不敏感，键名大小写敏感",
+      "body": "两条最常被混淆的「大小写」规则，实测结论相反。**命令名不敏感**：`ttl a`、`TtL a` 都返回 `100`。**键名敏感**：`SET Key v EX 100` 之后 `TTL Key` 返回 `100`，`TTL key` 和 `TTL KEY` 都返回 `-2`——键不存在，不是「没有过期时间」。\n\n拼错的报错原文也要认得：`TTLL a`、`TTLX a` 都返回 `ERR unknown command 'TTLL', with args beginning with: 'a'`；而 `TTL` 不带参数或 `TTL a b` 传两个参数，返回 `ERR wrong number of arguments for 'ttl' command`，说明命令名对、参数个数错。\n\n两个静默坑：空字符串键 `TTL ''` 返回 `-2` 而不报错，因为空串是合法键名，只是没人建过；`SET z v EX 0` 直接返回 `ERR invalid expire time in 'set' command`，想「立刻失效」得用 `DEL` 或 `PX 1`。\n\n版本方面：本机是 Redis 7.4.2。`KEEPTTL` 需要 6.0+，`PEXPIRETIME`/`EXPIRETIME` 需要 7.0+，5.x 上直接 `unknown command`；老版本查过期时间只有 `TTL`/`PTTL`，没有绝对时间戳可用。",
+      "code": "CLI=\"redis-cli -p 6399\"\n\n$CLI SET a v EX 100 > /dev/null    # 先建一个 100 秒后过期的键\n\n# 命令名大小写不敏感，两种写法都能用\necho \"ttl a   -> $($CLI ttl a)\"       # -> 100\necho \"TtL a   -> $($CLI TtL a)\"       # -> 100\n\n# 拼错：unknown command\necho \"TTLL a  -> $($CLI TTLL a)\"      # -> ERR unknown command 'TTLL', ...\necho \"TTLX a  -> $($CLI TTLX a)\"      # -> ERR unknown command 'TTLX', ...\n\n# 参数个数错：wrong number of arguments\necho \"TTL     -> $($CLI TTL)\"         # -> ERR wrong number of arguments for 'ttl' command\necho \"TTL a b -> $($CLI TTL a b)\"     # -> ERR wrong number of arguments for 'ttl' command\n\n# 键名大小写敏感\n$CLI SET Key v EX 100 > /dev/null\necho \"TTL Key -> $($CLI TTL Key)\"     # -> 100\necho \"TTL key -> $($CLI TTL key)\"     # -> -2   键不存在\necho \"TTL KEY -> $($CLI TTL KEY)\"     # -> -2\n\n# 静默与报错各一例\necho \"TTL ''  -> $($CLI TTL '')\"      # -> -2   空串是合法键名，只是没建过\n$CLI SET z v EX 0                     # -> ERR invalid expire time in 'set' command\n\n$CLI INFO server | grep redis_version # -> redis_version:7.4.2",
+      "codeLang": "bash",
+      "tips": [
+        "键名一律用统一前缀加业务键（如 `user:1001`），别靠大小写区分两个键：`Key` 和 `key` 是两条不同的键。",
+        "看到 `unknown command` 查拼写和版本（KEEPTTL 6.0+、PEXPIRETIME 7.0+），看到 `wrong number of arguments` 查参数个数。",
+        "写过期时间别用 0：`EX 0` 直接报错，要「立刻失效」用 `DEL`，要「1 毫秒后失效」用 `PX 1`。"
+      ],
+      "pitfalls": [
+        "把 `TTL key` 的 -2 当成「没有设置过期时间」：那是键不存在，真正没设过期的是 -1，两者处理方式完全不同。",
+        "在 Redis 5.x 上照抄 `SET k v KEEPTTL`：直接 `unknown command`，因为 KEEPTTL 是 6.0 才加的选项。",
+        "用 `SET k v EX 0` 想立刻让缓存失效：命令整个失败、键保持原样，旧值继续被读到。"
+      ]
+    }
+  ]
+}

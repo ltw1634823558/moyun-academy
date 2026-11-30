@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.17.4.001",
+  "sections": [
+    {
+      "title": "0.1 + 0.2 差的是最后一位：double 只有 53 位有效位",
+      "body": "**下面每个数字都来自 node v24.14.0 实跑。** 先钉死现象：`0.1 + 0.2` 打印 `0.30000000000000004`，`=== 0.3` 为 false，差 `5.551115123125783e-17`。这不是 V8 的 bug：双精度只有 53 位有效位，0.1、0.2、0.3 一个都存不准，加法是对两个**已带误差**的数再舍入一次。\n\n拆成 64 位更直接：`bits(0.3)` 尾数末位 `...0011`，`bits(0.1+0.2)` 是 `...0100`，实测中间只隔 **1 个 ulp**（`steps(sum, 0.3) = 1`，0.3 量级上 1 ulp 恰为 `5.551115123125783e-17`，与差值相同）。两数紧挨着，中间没有可表示的数。\n\n所以不是「算错了」，而是「真答案落在两个可表示数之间，被就近舍入到隔壁」。`Number.EPSILON` 实测 `2.220446049250313e-16`，正是 1.0 处一个 ulp。误差还会攒：`0.1` 连加 10 次实测 `0.9999999999999999`。",
+      "code": "'use strict';\n// 0.1 + 0.2 到底错在哪一位：把 double 拆成 符号/指数/尾数 三段看。\nconst buf = new DataView(new ArrayBuffer(8));\nfunction bits(x) {\n  buf.setFloat64(0, x);\n  return buf.getUint32(0).toString(2).padStart(32, '0') + buf.getUint32(4).toString(2).padStart(32, '0');\n}\nfunction ulp(x) {                       // 该数量级上相邻两个可表示数的间距\n  return Math.pow(2, Math.floor(Math.log2(x)) - 52);\n}\nfunction steps(x, y) {                  // 两个 double 之间隔了几个可表示数\n  const a = BigInt('0b' + bits(x)), b = BigInt('0b' + bits(y));\n  return Number(a > b ? a - b : b - a);\n}\n\nconst s = 0.1 + 0.2;\nconsole.log('0.1 + 0.2                = ' + s);\nconsole.log('0.1+0.2 === 0.3          -> ' + (s === 0.3));\nconsole.log('0.1+0.2 - 0.3            = ' + (s - 0.3));\nconsole.log('steps(sum, 0.3)          = ' + steps(s, 0.3) + '  (1 step = ' + ulp(0.3) + ')');\nconsole.log('ulp at 1.0               = ' + ulp(1) + '  Number.EPSILON = ' + Number.EPSILON);\nconsole.log('bits(0.3)                = ' + bits(0.3));\nconsole.log('bits(0.1+0.2)            = ' + bits(s));\nconsole.log('bits(0.1)                = ' + bits(0.1));\nconsole.log('(0.1+0.2).toFixed(17)    = ' + s.toFixed(17));\nconsole.log('(0.1+0.2).toPrecision(20)= ' + s.toPrecision(20));\n\n// 误差会随累加攒起来：0.1 加 10 次不是 1\nlet acc = 0;\nfor (let i = 0; i < 10; i++) acc += 0.1;\nconsole.log('0.1 added 10 times       = ' + acc + '   (acc === 1 -> ' + (acc === 1) + ')');\nconsole.log('Number((0.1*10).toFixed(0)) = ' + Number((0.1 * 10).toFixed(0)));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "记忆锚：`0.1 + 0.2` 与 `0.3` 在数轴上**紧挨着**（相差 1 个 ulp），不是差得远，只是不重合。",
+        "`Number.EPSILON` 是 1.0 处的 ulp（实测 2.220446049250313e-16），不是「所有场景的误差上限」，数量级变了它也跟着变。",
+        "要展示误差用 `toPrecision(20)`：实测 `0.30000000000000004441`，比 `toFixed(17)` 更能看出尾巴。"
+      ],
+      "pitfalls": [
+        "以为只是「打印的问题」：`0.1 + 0.2` 参与 `===` 比较、进 `Set`、做 `switch` 分支时全都按 `0.30000000000000004` 算，实测判 false 直接走错分支。",
+        "用 `0.1` 连加 10 次来「累加到 1」：实测得到 0.9999999999999999，`=== 1` 为 false，循环里的退出条件永远差一点。",
+        "把 `0.1 + 0.2` 的误差当成「随机噪声」：它是确定性的，同一台机器每次都是同一个值，所以能被测试稳定复现——也能被稳定写错。"
+      ]
+    },
+    {
+      "title": "=== 有两个盲点，Object.is 补上，includes 又是第三套",
+      "body": "**实跑：** `NaN === NaN` 是 false，`Object.is(NaN, NaN)` 是 true；`0 === -0` 是 true，`Object.is(0, -0)` 是 false。`===` 两端都失灵——认不出 NaN，也分不开正负零。规范里这是两个抽象操作：Strict Equality 与 SameValue。\n\n集合类 API 走**第三套** SameValueZero：像 `===` 一样认为 `0` 与 `-0` 相等（`[0].includes(-0)` 为 true、`new Set([0, -0]).size` 是 1），又像 `Object.is` 一样认为 NaN 等于自己（`[NaN].includes(NaN)` 为 true、`Set([NaN, NaN]).size` 是 1、`Map` 能用 NaN 取回值）。`indexOf` 偏偏用 `===`，实测 `[NaN].indexOf(NaN)` 是 -1。\n\n`-0` 不是理论产物：`Math.round(-0.4)` 实测就是 `-0`。它与 `0` 运算等价，只有 `Object.is` 和 `1 / x`（实测 `-Infinity`）能看出区别。",
+      "code": "'use strict';\n// 三种相等：===（严格相等）、Object.is（同值）、SameValueZero（includes/Set/Map）。\nconst show = (label, v) => console.log(label.padEnd(34) + ' -> ' + String(v));\nshow('NaN === NaN', NaN === NaN);\nshow('Object.is(NaN, NaN)', Object.is(NaN, NaN));\nshow('0 === -0', 0 === -0);\nshow('Object.is(0, -0)', Object.is(0, -0));\nshow('1 / -0', 1 / -0);\nshow('Object.is(1/-0, -Infinity)', Object.is(1 / -0, -Infinity));\nshow('[NaN].indexOf(NaN)', [NaN].indexOf(NaN));\nshow('[NaN].includes(NaN)', [NaN].includes(NaN));\nshow('[0].includes(-0)', [0].includes(-0));\nshow('new Set([NaN, NaN]).size', new Set([NaN, NaN]).size);\nshow('new Set([0, -0]).size', new Set([0, -0]).size);\nshow('new Map([[NaN, 1]]).get(NaN)', new Map([[NaN, 1]]).get(NaN));\n// -0 从哪来：负数舍入到 0、正数乘负零\nshow('Math.round(-0.4)', Math.round(-0.4));\nshow('Object.is(Math.round(-0.4), -0)', Object.is(Math.round(-0.4), -0));\nshow('-1 * 0', -1 * 0);\nshow('Object.is(-1 * 0, -0)', Object.is(-1 * 0, -0));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "记忆锚：**`===` 认零不认 NaN，`Object.is` 认 NaN 不认零，`includes` 两个都认。**",
+        "判 NaN 别写 `x === NaN`（恒 false），用 `Number.isNaN(x)` 或 `Object.is(x, NaN)`；`isNaN` 会先做 ToNumber，`isNaN(\"abc\")` 也是 true。",
+        "要区分 `0` 和 `-0` 只有 `Object.is` 和 `1 / x` 两条路，`JSON.stringify(-0)` 输出的是 `0`，序列化会把它抹平。"
+      ],
+      "pitfalls": [
+        "用 `arr.indexOf(x) > -1` 判存在：x 是 NaN 时实测恒为 -1，和 `includes` 的 true 正好相反。",
+        "用 `===` 比较可能为 NaN 的计算结果：两个都是 NaN 也判 false，缓存永远不命中，接口被重复调用。",
+        "以为 `0` 和 `-0` 在 `Set` 里是两个元素：实测 size 是 1，去重时负零被合并掉。"
+      ]
+    },
+    {
+      "title": "关系比较先 ToNumber，== 走特例表：null 那组最好记反",
+      "body": "**实跑：** `\"10\" > \"9\"` 是 false，`10 > 9` 是 true，`\"10\" > 9` 是 true。差别只在两边类型是否相同：`>` `<` `>=` `<=` 先看是不是都为字符串，是就按 UTF-16 码元比字典序（`\"1\"` 小于 `\"9\"`，故 \"10\" < \"9\"），否则两边都过 ToNumber。\n\nToNumber 拿到 NaN，比较就恒假：实测 `\"abc\" > 1`、`NaN > 0`、`NaN <= 0` 全 false。`NaN <= 0` 不是「不小于」而是「无法判定」，所以 `!(x > 0)` 与 `x <= 0` 在 NaN 上结果相反。\n\n`==` 先按类型查特例表。最典型是 `null`——实测 `null >= 0` 是 **true**（关系比较 ToNumber(null)=0），`null == 0` 是 **false**（相等比较里 null 只等于 undefined），`null > 0` 也是 false。`undefined == null` 为 true，`undefined >= 0` 为 false；`[] == 0`、`\"\" == 0` 全 true。",
+      "code": "'use strict';\n// 关系比较与 == 是两套规则：> < >= <= 走 ToNumber，== 有自己的特例表。\nconst show = (label, v) => console.log(label.padEnd(30) + ' -> ' + String(v));\nshow('\"10\" > \"9\"', '10' > '9');            // 两边都是字符串 -> 逐码元比字典序\nshow('10 > 9', 10 > 9);\nshow('\"10\" > 9', '10' > 9);                // 一边是数字 -> 两边都过 ToNumber\nshow('\"abc\" > 1', 'abc' > 1);              // ToNumber(\"abc\") 是 NaN，关系比较一律 false\nshow('NaN > 0', NaN > 0);\nshow('NaN <= 0', NaN <= 0);\nshow('NaN == NaN', NaN == NaN);\nshow('null >= 0', null >= 0);              // 关系比较：ToNumber(null) 是 0\nshow('null > 0', null > 0);\nshow('null == 0', null == 0);              // 相等比较：null 只等于 undefined\nshow('undefined == null', undefined == null);\nshow('undefined >= 0', undefined >= 0);    // ToNumber(undefined) 是 NaN\nshow('[] == 0', [] == 0);\nshow('[] == \"\"', [] == '');\nshow('\"\" == 0', '' == 0);\nshow('true == 1', true == 1);\nshow('\"1\" == true', '1' == true);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "记忆锚：**`null` 只在 `==`/`>=` 这类里当 0 用，在 `==` 里只等于 undefined**；`undefined` 转数字永远是 NaN。",
+        "两边都是字符串的 `>` 是字典序，不是数值序：要按数值比就先 `Number()` 显式转，别指望运算符替你猜。",
+        "遇到 NaN，`>` 和 `<=` 可能同时为 false：判区间要写 `x > a && x <= b`，不要写成 `!(x <= a || x > b)` 这种取反形式。"
+      ],
+      "pitfalls": [
+        "用 `if (obj.value >= 0)` 判「非负」：`null` 实测通过（true），`undefined` 实测不通过，同一份数据两种空值给出相反结论。",
+        "把 `!(a > b)` 当 `a <= b`：a 或 b 是 NaN 时前者 true、后者 false，排序比较器里直接导致顺序错乱。",
+        "以为 `==` 总会做数值转换：`null == 0` 实测 false，而 `null >= 0` 实测 true，同一对值两个答案。"
+      ]
+    },
+    {
+      "title": "超过 2^53 之后，两个不同的整数会判等",
+      "body": "**实跑：** `2 ** 53` 是 9007199254740992，`2 ** 53 + 1` 打印出来还是 9007199254740992，`2 ** 53 === 2 ** 53 + 1` 竟然是 **true**；`9007199254740993 === 9007199254740992` 也 true。`Number.isSafeInteger(2 ** 53)` 为 false——`MAX_SAFE_INTEGER` 停在 9007199254740991。\n\n还是那 53 位尾数：整数超过 2^53 后相邻整数间距大于 1 个 ulp，落不进可表示集合，只能就近舍入到同一个值。指数越大越糟：`1e21 === 1e21 + 1` 实测 true，`1e21 + 1 - 1e21` 直接是 **0**。\n\n这是雪花 ID / 订单号的经典事故：`JSON.parse('{\"id\":9007199254740993}')` 实测拿到 ...992，少 1 且不报错。出路：ID 全程当字符串传；要算就用 `BigInt`，且必须从字符串构造——`BigInt(9007199254740993)` 实测得 ...992，参数在调用前已被舍入。",
+      "code": "'use strict';\n// 安全整数之外，两个不同的数会判等：2^53 之后相邻整数不再可表示。\nconst show = (label, v) => console.log(label.padEnd(40) + ' -> ' + String(v));\nshow('Number.MAX_SAFE_INTEGER', Number.MAX_SAFE_INTEGER);\nshow('2 ** 53', 2 ** 53);\nshow('2 ** 53 + 1', 2 ** 53 + 1);\nshow('2 ** 53 === 2 ** 53 + 1', 2 ** 53 === 2 ** 53 + 1);\nshow('9007199254740993 === 9007199254740992', 9007199254740993 === 9007199254740992);\nshow('Number.isSafeInteger(2 ** 53)', Number.isSafeInteger(2 ** 53));\nshow('Number.isSafeInteger(2 ** 53 - 1)', Number.isSafeInteger(2 ** 53 - 1));\nshow('1e21 === 1e21 + 1', 1e21 === 1e21 + 1);\nshow('1e21 + 1 - 1e21', 1e21 + 1 - 1e21);\n// 大整数只能走 BigInt，或者从字符串读\nshow('BigInt(\"9007199254740993\")', BigInt('9007199254740993'));\nshow('BigInt(9007199254740993)', BigInt(9007199254740993));\nshow('Number(\"9007199254740993\")', Number('9007199254740993'));\nshow('JSON.parse 大 id', JSON.parse('{\"id\":9007199254740993}').id);\nshow('BigInt(2) ** 53n + 1n', BigInt(2) ** 53n + 1n);\nshow('BigInt(2) ** 53n + 1n === 9007199254740993n', BigInt(2) ** 53n + 1n === 9007199254740993n);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "记忆锚：**2^53 之内整数精确，2^53 之外只保证「数量级对」，相邻整数可能合并成一个。**",
+        "外部 ID 一律按字符串收：`Number(...)`、`JSON.parse` 的 number 分支、`parseInt` 都会静默丢精度。",
+        "`BigInt` 只从字符串或整数字面量构造：`BigInt(9007199254740993)` 的参数在调用前就已经被舍入了。"
+      ],
+      "pitfalls": [
+        "把 19 位订单号当 number 存：实测 9007199254740993 存进去读出来是 ...992，两条不同订单被判成同一单。",
+        "用 `Number.isInteger` 判「是不是合法整数」：它对 2^53 以上的数照样返回 true，要判安全性得用 `Number.isSafeInteger`。",
+        "`BigInt` 与 `number` 混算：`1n + 1` 抛 TypeError，`Math.max(1n, 2n)` 也抛，只能先统一类型。"
+      ]
+    },
+    {
+      "title": "舍入与容差：toFixed 看真实值，eps 必须相对",
+      "body": "**实跑：** `(1.005).toFixed(2)` 得到 `\"1.00\"`，`(8.575).toFixed(2)` 得到 `\"8.57\"`，`(1.335).toFixed(2)` 得到 `\"1.33\"`。三个「看起来该进位」的数全没进位——`1.005` 实际存的是略小于 1.005 的那个 double，`toFixed` 按二进制真实值舍入。\n\n金额换算同理：`19.99 * 100` 实测 `1998.9999999999998`，`Math.floor` 给 1998（少一分），`Math.round` 给 1999；`4.35 * 100` 实测 `434.99999999999994`。所以元转分必须 round。\n\n容差更隐蔽：`1e16 + 1 - 1e16` 实测 **0**，于是 `Math.abs(a - b) <= 1e-9` 恒真——两个差 1 的大数被判相等。换成相对误差 `|x-y| <= EPSILON * max(|x|,|y|)` 后，`relClose(1, 1+1e-15)` 为 false。",
+      "code": "'use strict';\n// 舍入与容差：toFixed 按二进制真实值走，eps 要相对不要绝对。\nconst show = (label, v) => console.log(label.padEnd(40) + ' -> ' + String(v));\nshow('(1.005).toFixed(2)', (1.005).toFixed(2));      // 1.005 的实际值比 1.005 略小\nshow('(8.575).toFixed(2)', (8.575).toFixed(2));\nshow('(1.335).toFixed(2)', (1.335).toFixed(2));\nshow('(0.5).toFixed(0)', (0.5).toFixed(0));\nshow('(2.5).toFixed(0)', (2.5).toFixed(0));\nshow('Math.round(-0.5)', Math.round(-0.5));\nshow('19.99 * 100', 19.99 * 100);\nshow('Math.floor(19.99 * 100)', Math.floor(19.99 * 100));\nshow('Math.round(19.99 * 100)', Math.round(19.99 * 100));\nshow('4.35 * 100', 4.35 * 100);\nshow('Math.round(4.35 * 100)', Math.round(4.35 * 100));\n\n// 绝对 eps 在大数上恒真，相对误差才有分辨力\nconst big = 1e16;\nshow('1e16 + 1 - 1e16', big + 1 - big);\nshow('Math.abs((1e16+1)-1e16) <= 1e-9', Math.abs(big + 1 - big) <= 1e-9);\nconst relClose = (x, y) => Math.abs(x - y) <= Number.EPSILON * Math.max(Math.abs(x), Math.abs(y));\nshow('relClose(1e16 + 1, 1e16)', relClose(big + 1, big));\nshow('relClose(0.1+0.2, 0.3)', relClose(0.1 + 0.2, 0.3));\nshow('relClose(1, 1 + 1e-15)', relClose(1, 1 + 1e-15));\nshow('relClose(1, 1.1)', relClose(1, 1.1));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "记忆锚：**`toFixed` 舍的是「二进制里真存着的那个值」，不是你心里的小数。**",
+        "元转分用 `Math.round(x * 100)`，不要 `Math.floor`/`parseInt`：实测 19.99 会被截成 1998。",
+        "容差写成相对形式 `eps * max(|a|,|b|)`：绝对 eps 在大数上恒真、在小数上恒假，两头都不可靠。"
+      ],
+      "pitfalls": [
+        "用 `toFixed(2)` 做金额四舍五入：实测 1.005 得 \"1.00\"、8.575 得 \"8.57\"，账单差一分且对不上账。",
+        "用 `parseInt(x * 100)` 做元转分：实测 19.99 得到 1998，`parseInt` 还会先转字符串，对负数和大数更容易错。",
+        "用固定 `1e-6` 当 eps 比所有数：对 1e16 量级恒真，两个差 1 的数判等；对 1e-12 量级的数恒假，明明相等却判不等。"
+      ]
+    }
+  ]
+}

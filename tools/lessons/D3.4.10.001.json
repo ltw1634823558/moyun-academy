@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.4.10.001",
+  "sections": [
+    {
+      "title": "主从复制重放的是语句，从库会自己再算一遍",
+      "body": "语句级复制搬的是**SQL 文本**，从库把同一条语句再执行一遍，「算一次」就变成「算两次」。实测：同一条 `INSERT INTO t (id, v) VALUES (600, abs(random()) % 1000)` 分别灌进两个库，5 行里 5 行取值不同，两库 `sum(v)` 对不上（随机值每次不同，差多少看运气）；`strftime('%s','now')` 因为从库晚 1.1 秒回放，两边时间戳差整 1 秒（实测一对 1795966981 与 1795966982，具体数值随运行时刻变）。行级复制只传「哪一行的值从什么变成什么」，同一个值两边必然相同（实测 same = True），所以 MySQL 5.7 起默认 `binlog_format=ROW`：语句级把正确性押在「两边执行环境完全一致」上，而 `NOW()`、`UUID()`、`@@session` 变量、没有 `ORDER BY` 的 `LIMIT` 都不保证这个前提。代价在体积：一句 `UPDATE t SET flag = 1` 改 10 万行，ROW 要写 10 万份行镜像，语句级只写一行 SQL。选型判据不是谁更先进，而是「这条链路能不能容忍一次重算」。",
+      "code": "import sqlite3, time\n\nDDL = (\"CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);\"\n       \"INSERT INTO t (id, v) VALUES (1,10),(2,20),(3,30),(4,40),(5,50);\")\n\ndef fresh():\n    con = sqlite3.connect(\":memory:\")\n    con.executescript(DDL)\n    return con\n\n# 语句级复制：两个库各自执行同一段 SQL 文本\nprimary, replica = fresh(), fresh()\nfor i in range(5):\n    sql = \"INSERT INTO t (id, v) VALUES (%d, abs(random()) %% 1000)\" % (100 + i)\n    primary.execute(sql)\n    replica.execute(sql)\nprimary.commit()\nreplica.commit()\ndiff = 0\nfor i in range(5):\n    a = primary.execute(\"SELECT v FROM t WHERE id=?\", (100 + i,)).fetchone()\n    b = replica.execute(\"SELECT v FROM t WHERE id=?\", (100 + i,)).fetchone()\n    diff += a != b\nprint(\"statement mode: diff rows =\", diff, \"of 5\")\nprint(\"statement mode: sum primary =\", primary.execute(\"SELECT sum(v) FROM t\").fetchone()[0],\n      \"replica =\", replica.execute(\"SELECT sum(v) FROM t\").fetchone()[0])\n\n# 行级复制：主库算好这一个值，只把值发过去\nsp, sr = fresh(), fresh()\nval = sp.execute(\"SELECT abs(random()) % 1000\").fetchone()[0]\nfor con in (sp, sr):\n    con.execute(\"INSERT INTO t (id, v) VALUES (600, ?)\", (val,))\nprint(\"row mode: same =\", sp.execute(\"SELECT v FROM t WHERE id=600\").fetchone()\n      == sr.execute(\"SELECT v FROM t WHERE id=600\").fetchone())\n\n# 时间函数：从库晚 1.1 秒回放同一条语句\ntp, tr = fresh(), fresh()\nts = \"INSERT INTO t (id, v) VALUES (700, strftime('%s','now'))\"\ntp.execute(ts)\ntp.commit()\ntime.sleep(1.1)\ntr.execute(ts)\ntr.commit()\nprint(\"time func: primary =\", tp.execute(\"SELECT v FROM t WHERE id=700\").fetchone()[0],\n      \"replica =\", tr.execute(\"SELECT v FROM t WHERE id=700\").fetchone()[0])",
+      "codeLang": "python",
+      "tips": [
+        "判断一条语句能不能进语句级复制：连跑两次结果必须逐字节相同，`random()`、`NOW()`、`UUID()` 都不满足。",
+        "主从对账别只比 `count(*)`：语句级复制下两库行数一样、值不一样，实测 `sum(v)` 直接不相等。",
+        "切 `binlog_format` 要重启实例或重连会话，先在从库上用真实业务 SQL 回放一遍再改生产。"
+      ],
+      "pitfalls": [
+        "在 `binlog_format=STATEMENT` 下用 `NOW()` 写支付过期时间：从库回放晚 1.1 秒，两库时间戳差 1 秒（实测 1795966981 / 1795966982），对账脚本把正常订单判成过期。",
+        "用 `random()` 直接生成主键：实测 5 条插入 5 条分叉，之后 `UPDATE ... WHERE pk = ?` 在从库一行都改不到，从库安静地少数据。",
+        "以为主从延迟都是网络问题：两个库在同一台机器、没有网络，延迟来自「回放要把语句再算一遍」。"
+      ]
+    },
+    {
+      "title": "延迟窗口里读自己的写，读到的是旧版本",
+      "body": "写主读从把强一致换成最终一致，代价是这次读可能正好落进延迟窗口。实测：主库连写 3 条（`seq` 1/2/3），从库只回放到第 1 条时，`count(*), max(seq)` 主库读到 (3, 3)、从库读到 (1, 1)；在这个窗口里连读 200 次，200 次都是旧版本（stale reads = 200 of 200），也就是说窗口内的「读自己写」不是偶尔出错，而是**必然**读旧。两条修法代价不同：**读自己的写走主库**——实测 200 次全部命中最新值，但把写后必读流量搬回主库，主库越忙延迟越大；**等位点**——把落后的 2 条补完，从库回到 (3, 3)，代价是要把「读到哪个位点」记在会话里，跨请求就得落到 Cookie 或缓存，位点丢了就退化成一秒一次轮询。判据是这次读会不会立刻改变用户下一步动作：下单后跳订单详情必须读主库，订单列表容忍 1 秒旧值。折中办法是「写后 N 秒粘住主库」：把一致性强度降级成一个时间窗，过期再放回从库——它不保证正确，只保证概率。",
+      "code": "import sqlite3\n\ndef make():\n    con = sqlite3.connect(\":memory:\")\n    con.executescript(\"CREATE TABLE orders (id INTEGER PRIMARY KEY, seq INTEGER, amt INTEGER);\")\n    return con\n\nprimary, replica = make(), make()\nwrites = [(1, 10), (2, 20), (3, 30)]\nfor oid, amt in writes:                 # 应用把 3 条写全发给主库\n    primary.execute(\"INSERT INTO orders VALUES (?, ?, ?)\", (oid, oid, amt))\n    primary.commit()\nreplica.execute(\"INSERT INTO orders VALUES (?, ?, ?)\", (writes[0][0], writes[0][0], writes[0][1]))\nreplica.commit()                        # 从库这时只回放到第 1 条\nq = \"SELECT count(*), max(seq) FROM orders\"\nprint(\"primary rows/seq =\", primary.execute(q).fetchone())\nprint(\"replica rows/seq =\", replica.execute(q).fetchone())\n\nstale = 0\nfor _ in range(200):                    # 延迟窗口里的读全打到从库\n    stale += replica.execute(\"SELECT max(seq) FROM orders\").fetchone()[0] < 3\nprint(\"stale reads =\", stale, \"of 200\")\n\nlatest = 0\nfor _ in range(200):                    # 修法一：读自己的写走主库\n    latest += primary.execute(\"SELECT max(seq) FROM orders\").fetchone()[0] == 3\nprint(\"read-own-write to primary =\", latest, \"of 200\")\n\nfor oid, amt in writes[1:]:             # 修法二：等位点，把落后的 2 条补上\n    replica.execute(\"INSERT INTO orders VALUES (?, ?, ?)\", (oid, oid, amt))\nreplica.commit()\nprint(\"after catching up replica rows/seq =\", replica.execute(q).fetchone())",
+      "codeLang": "python",
+      "tips": [
+        "写后立刻要读的那条路径（下单成功页、支付回跳页）显式指定主库，别指望从库「应该已经追上了」。",
+        "监控要看从库的位点落后量，不只看 CPU：落后量决定窗口宽度，实测窗口内 200 次读 200 次是旧值。",
+        "「写后 N 秒粘住主库」是概率方案，写清楚窗口长度和失效场景，别当强一致用。"
+      ],
+      "pitfalls": [
+        "下单后跳详情页读从库：用户看到「订单不存在」，刷新又有了——实测窗口内 200 次读 200 次旧值，不是偶发。",
+        "把等位点写成客户端轮询 `SELECT sleep`：主库压力翻倍，延迟反而更长。",
+        "只按「读多写少」上读写分离，却没给「写后必读」留主库通道，故障时最先坏的是支付回跳页。"
+      ]
+    },
+    {
+      "title": "隔离开关决定第二次读看到哪个版本",
+      "body": "三种并发异常用几条连接按顺序走两步就能复现，关键是**哪一步看到了什么**。脏读：写方 `BEGIN IMMEDIATE` 把 100 改成 300 却不提交，另一个连接读到的还是 100，默认隔离把脏读挡掉了；换成同一份 shared cache 上把读方 `read_uncommitted` 设成 1，同一时刻就真读到 300，写方 `ROLLBACK` 后又变回 100——看到过又消失的那个 300 才是脏读。不可重复读：读方不开显式事务时，两条 `SELECT` 各取一次快照，同一条 `id = 1` 先读到 300、再读到 500；幻读是同一个毛病落在行数上，窗口里插进一行，`count(*)` 从 1 变 2。反过来，读方先 `BEGIN`（WAL 下取快照），同一事务两次读都是 (500, 1)，`COMMIT` 之后才变 (700, 2)：余额和行数一起冻住，幻读也一起消失。所以「能不能重复读」取决于这段代码有没有显式事务，而不是数据库默认隔离级别写得多高。读从库时这一点最刺眼：从库连接通常每条语句一次新快照，等价于 READ COMMITTED，同一个接口先查用户再查订单，两次读可能来自两个不同版本。",
+      "code": "import os, shutil, sqlite3, tempfile\n\ntmp = tempfile.mkdtemp(prefix=\"iso_\")\ntry:\n    pth = os.path.join(tmp, \"bank.db\")\n    w = sqlite3.connect(pth, isolation_level=None)      # 写方\n    r = sqlite3.connect(pth, isolation_level=None)      # 读方，独立连接\n    print(\"journal:\", w.execute(\"PRAGMA journal_mode=WAL\").fetchone()[0])\n    w.executescript(\"CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER);\"\n                    \"INSERT INTO acct VALUES (1, 100);\")\n\n    # 1) 写方改了不提交：另一个连接读不到\n    w.execute(\"BEGIN IMMEDIATE\")\n    w.execute(\"UPDATE acct SET bal = 300 WHERE id = 1\")\n    print(\"uncommitted, reader sees:\", r.execute(\"SELECT bal FROM acct WHERE id=1\").fetchone()[0])\n    w.execute(\"ROLLBACK\")\n    print(\"after rollback, reader sees:\", r.execute(\"SELECT bal FROM acct WHERE id=1\").fetchone()[0])\n\n    # 2) 同一份 shared cache 上打开 read_uncommitted：未提交的值也读得到\n    k1 = sqlite3.connect(\"file:m1?mode=memory&cache=shared\", uri=True, isolation_level=None)\n    k2 = sqlite3.connect(\"file:m1?mode=memory&cache=shared\", uri=True, isolation_level=None)\n    k1.executescript(\"CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER);\"\n                     \"INSERT INTO acct VALUES (1, 100);\")\n    k2.execute(\"PRAGMA read_uncommitted = 1\")\n    k1.execute(\"BEGIN IMMEDIATE\")\n    k1.execute(\"UPDATE acct SET bal = 300 WHERE id = 1\")\n    print(\"read_uncommitted=1, reader sees:\", k2.execute(\"SELECT bal FROM acct WHERE id=1\").fetchone()[0])\n    k1.execute(\"ROLLBACK\")\n    print(\"after rollback, reader sees:\", k2.execute(\"SELECT bal FROM acct WHERE id=1\").fetchone()[0])\n\n    # 3) 每条语句各自取快照：不可重复读\n    out = []\n    for new in (300, 500):\n        w.execute(\"BEGIN IMMEDIATE\")\n        w.execute(\"UPDATE acct SET bal = ? WHERE id = 1\", (new,))\n        w.execute(\"COMMIT\")\n        out.append(r.execute(\"SELECT bal FROM acct WHERE id=1\").fetchone()[0])\n    print(\"no txn:\", out[0], \"->\", out[1])\n\n    # 4) 显式事务：同一事务里两次读一致，幻读也不出现\n    r.execute(\"BEGIN\")\n    first = r.execute(\"SELECT bal, (SELECT count(*) FROM acct) FROM acct WHERE id = 1\").fetchone()\n    w.execute(\"BEGIN IMMEDIATE\")\n    w.execute(\"UPDATE acct SET bal = 700 WHERE id = 1\")\n    w.execute(\"INSERT INTO acct VALUES (2, 50)\")\n    w.execute(\"COMMIT\")\n    second = r.execute(\"SELECT bal, (SELECT count(*) FROM acct) FROM acct WHERE id = 1\").fetchone()\n    print(\"in txn:\", first, \"->\", second)\n    r.execute(\"COMMIT\")\n    print(\"after commit:\", r.execute(\"SELECT bal, (SELECT count(*) FROM acct) FROM acct WHERE id = 1\").fetchone())\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "要「同一事务内多次读一致」，就显式 `BEGIN` 包住这几次读，别指望默认隔离级别替你兜住。",
+        "`read_uncommitted=1` 只在 shared cache 下能真读到未提交值（实测 300），生产别开——它是给你复现问题用的。",
+        "把「一致性要求」写成两条读的先后顺序：先读后读之间允许别人提交吗？允许就用快照，不允许就加锁或合并成一条 SQL。"
+      ],
+      "pitfalls": [
+        "把「余额校验」拆成先查余额再扣款两条独立 SQL：中间被提交了一次，扣款依据的余额已经过期（实测 300 之后已是 500）。",
+        "以为没写 `BEGIN` 就没有事务：sqlite3 模块在 `isolation_level=None` 时每条语句都是一个事务，等于每次都是新快照。",
+        "用 `read_uncommitted=1` 去「提升读性能」，结果读到回滚掉的 300，账对不上还查不出原因。"
+      ]
+    },
+    {
+      "title": "大事务握着写锁，回放队列跟着一起堵",
+      "body": "锁等待可以直接量出来。主库一个 5000 行的写事务没提交，第二个写请求在 `busy_timeout=300` 下 400 ms 出头拿到 `database is locked`——比 300 ms 长，因为 SQLite 按 100 ms 步进重试，实际会超。同一时刻的读请求 0 ms 就返回，但只看见 0 行：未提交的数据读不到，这不是延迟，是隔离。主库 `COMMIT` 只用几毫秒。反方向的坑更常见：一个长读事务（`BEGIN` 加一条 `SELECT`）握着共享锁，写事务提交要升级成排他锁，约 400 ms 后照样 locked；读事务一释放，重试十毫秒内就过。换 WAL 之后写请求 2 ms 就穿透，读事务里两次都读到 5001，提交后才 5002。对读写分离的含义是：延迟是两条队列叠加——主库写锁队列加从库回放队列。一个大事务改 10 万行，binlog 位点前进慢，从库还必须按顺序重放，延迟约等于事务持续时间加回放时间；拆成 1 万行一批，延迟就从分钟级压回百毫秒级。这也是「读写分离能救读、救不了写」的原因：写锁是单点的，加从库只分担读。",
+      "code": "import os, shutil, sqlite3, tempfile, time\n\ntmp = tempfile.mkdtemp(prefix=\"lock_\")\ntry:\n    p = os.path.join(tmp, \"shop.db\")\n    s = sqlite3.connect(p, isolation_level=None)\n    s.execute(\"PRAGMA journal_mode=DELETE\")\n    s.executescript(\"CREATE TABLE log (id INTEGER PRIMARY KEY, v INTEGER);\")\n    s.close()\n\n    def ms(t0):\n        return int((time.perf_counter() - t0) * 1000)\n\n    # 1) 5000 行的写事务没提交，第二个写请求排队\n    w = sqlite3.connect(p, isolation_level=None, timeout=0.3)     # busy_timeout=300ms\n    w.execute(\"BEGIN IMMEDIATE\")\n    for i in range(1, 5001):\n        w.execute(\"INSERT INTO log (id, v) VALUES (?, ?)\", (i, i))\n    w2 = sqlite3.connect(p, isolation_level=None, timeout=0.3)\n    t0 = time.perf_counter()\n    try:\n        w2.execute(\"INSERT INTO log (id, v) VALUES (9001, 1)\")\n    except sqlite3.OperationalError as e:\n        print(\"big txn: writer2 ->\", e, \"after\", ms(t0), \"ms\")\n    t0 = time.perf_counter()\n    print(\"big txn: reader sees\", w2.execute(\"SELECT count(*) FROM log\").fetchone()[0],\n          \"rows in\", ms(t0), \"ms\")\n    t0 = time.perf_counter()\n    w.execute(\"COMMIT\")\n    print(\"big txn: commit ok in\", ms(t0), \"ms, rows =\",\n          w2.execute(\"SELECT count(*) FROM log\").fetchone()[0])\n\n    # 2) 长读事务把提交挡住\n    r = sqlite3.connect(p, isolation_level=None, timeout=0.3)\n    r.execute(\"BEGIN\")\n    r.execute(\"SELECT count(*) FROM log\").fetchone()\n    w3 = sqlite3.connect(p, isolation_level=None, timeout=0.3)\n    w3.execute(\"BEGIN IMMEDIATE\")\n    w3.execute(\"INSERT INTO log (id, v) VALUES (9002, 1)\")\n    t0 = time.perf_counter()\n    try:\n        w3.execute(\"COMMIT\")\n        print(\"long reader: commit ok in\", ms(t0), \"ms\")\n    except sqlite3.OperationalError as e:\n        print(\"long reader: commit ->\", e, \"after\", ms(t0), \"ms\")\n    r.execute(\"COMMIT\")\n    t0 = time.perf_counter()\n    w3.execute(\"COMMIT\")\n    print(\"long reader: retry commit ok in\", ms(t0), \"ms\")\n\n    # 3) WAL：读事务不挡写，但读到的还是旧快照\n    q = sqlite3.connect(p, isolation_level=None)\n    print(\"journal now:\", q.execute(\"PRAGMA journal_mode=WAL\").fetchone()[0])\n    r5 = sqlite3.connect(p, isolation_level=None, timeout=0.3)\n    r5.execute(\"BEGIN\")\n    before = r5.execute(\"SELECT count(*) FROM log\").fetchone()[0]\n    w5 = sqlite3.connect(p, isolation_level=None, timeout=0.3)\n    t0 = time.perf_counter()\n    w5.execute(\"INSERT INTO log (id, v) VALUES (9003, 1)\")\n    print(\"wal: writer ok in\", ms(t0), \"ms while reader in txn\")\n    print(\"wal: reader in txn sees\", before, \"->\",\n          r5.execute(\"SELECT count(*) FROM log\").fetchone()[0])\n    r5.execute(\"COMMIT\")\n    print(\"wal: reader after commit sees\", r5.execute(\"SELECT count(*) FROM log\").fetchone()[0])\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "量锁等待用 `busy_timeout` 加计时，别只看报错：实测 300 ms 的超时实际等了 400 ms 出头，监控按 300 ms 设阈值会误报。",
+        "把长读事务压短：它挡住的是写事务的提交（实测 400 ms 左右后 locked），不是自己那条读。",
+        "批量改数据按 1 万行分批提交，让位点稳定前进，从库的延迟才是可控的。"
+      ],
+      "pitfalls": [
+        "一次事务改 10 万行，从库延迟从毫秒涨到几十秒，紧接着大批读请求全打到从库拿到旧数据。",
+        "把 `busy_timeout` 调到 5 秒「避免报错」：写请求串行排队，主库吞吐掉一半，报错只是被推后。",
+        "开着事务做 RPC 或算报表，写锁一握几十秒，其它写请求全部超时——实测 5000 行未提交时第二个写请求直接 locked。"
+      ]
+    },
+    {
+      "title": "索引失效与 N+1 把从库的 CPU 一起吃满",
+      "body": "读流量全压到从库后，从库的瓶颈一般是 CPU，分水岭在执行计划。2 万行的 `orders` 上实测：`WHERE order_no = 'NO012345'` 的计划是 SEARCH ... USING COVERING INDEX，0.003 ms/次；把转换写进条件：`CAST(order_no AS INTEGER) = 12345`，计划变成 SCAN（全索引扫 2 万项），0.872 ms/次——差约 400 倍。还要记一个方言分叉：`order_no = 12345` 在 SQLite 里仍然走索引（0.002 ms，按列亲和性把字面量转成 TEXT，代价是匹配不到行），MySQL 的 varchar 列碰到数字字面量却是把整列转成数字，索引直接失效——同一条 SQL 两个库两种命运，所以「隐式转换导致索引失效」必须落到具体方言上验证。另外三种写法同样退化：`order_no || ''` 1.167 ms、`LIKE '%12345'` 1.212 ms、`LIKE 'NO0123%'` 1.008 ms（LIKE 默认大小写不敏感，前缀优化不启用）。第二类读放大是 N+1：500 个用户按 uid 逐个查订单，实测 501 条语句 14.8 ms 才拉回 2 万行；一条 LEFT JOIN 加 GROUP BY 只用 1.7 ms 就给出 500 行——语句数从 501 降到 1。",
+      "code": "-- sqlite3 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders (id INTEGER PRIMARY KEY, order_no TEXT, user_id INTEGER, amt INTEGER);\nWITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20000)\nINSERT INTO orders (id, order_no, user_id, amt)\nSELECT n, 'NO' || printf('%06d', n), n % 500, n FROM seq;\nCREATE INDEX idx_orders_no ON orders(order_no);\nCREATE INDEX idx_orders_user ON orders(user_id);\n\n-- 1) 字面量是字符串：SEARCH，只碰一行\nEXPLAIN QUERY PLAN SELECT id FROM orders WHERE order_no = 'NO012345';\n-- 实跑：SEARCH orders USING COVERING INDEX idx_orders_no (order_no=?)   0.003 ms/次\n\n-- 2) 数字字面量：SQLite 按列亲和性转成 '12345'，仍然 SEARCH（MySQL 上这里会全表扫描）\nEXPLAIN QUERY PLAN SELECT id FROM orders WHERE order_no = 12345;\n-- 实跑：SEARCH orders USING COVERING INDEX idx_orders_no (order_no=?)   0.002 ms/次，0 行（库里没有 '12345'）\n\n-- 3) 把转换写进条件：索引还在，但只能 SCAN 全索引（2 万项）\nEXPLAIN QUERY PLAN SELECT id FROM orders WHERE CAST(order_no AS INTEGER) = 12345;\n-- 实跑：SCAN orders USING COVERING INDEX idx_orders_no                  0.872 ms/次\n\n-- 4) 拼接、前导通配同样退化\nEXPLAIN QUERY PLAN SELECT id FROM orders WHERE order_no || '' = 'NO012345';\n-- 实跑：SCAN orders USING COVERING INDEX idx_orders_no                  1.167 ms/次\nEXPLAIN QUERY PLAN SELECT id FROM orders WHERE order_no LIKE '%12345';\n-- 实跑：SCAN orders USING COVERING INDEX idx_orders_no                  1.212 ms/次\nEXPLAIN QUERY PLAN SELECT id FROM orders WHERE order_no LIKE 'NO0123%';\n-- 实跑：SCAN orders USING COVERING INDEX idx_orders_no                  1.008 ms/次（默认 LIKE 大小写不敏感，前缀优化不启用）\n\n-- 5) 列本身是整数、比较值是字符串：仍然 SEARCH\nEXPLAIN QUERY PLAN SELECT id FROM orders WHERE user_id = '123';\n-- 实跑：SEARCH orders USING COVERING INDEX idx_orders_user (user_id=?)   0.017 ms/次",
+      "codeLang": "sql",
+      "tips": [
+        "看计划只看一个词：SEARCH 是定位，SCAN 是逐项过；条件里出现函数、拼接、前导通配就先怀疑 SCAN。",
+        "换数据库前把关键 SQL 的 EXPLAIN 在两个方言里各跑一次，别拿 SQLite 的 SEARCH 推断 MySQL 也走索引。",
+        "读从库前先数语句数：一个列表页发 501 条 SQL，加两个从库也只是把 501 条摊给两台，不是 1 条。"
+      ],
+      "pitfalls": [
+        "ORM 里写 `WHERE date(created_at) = '2026-11-29'`，列被函数包住，索引失效，计划从 SEARCH 掉回 SCAN（同类退化在本机实测 0.003 变 0.872 ms/次）。",
+        "把 SQLite 的结论直接搬到 MySQL：`varchar_col = 12345` 在 SQLite 走索引、在 MySQL 全表扫描，压测数据全不可信。",
+        "列表页按父 id 循环查子表：500 个用户 501 条语句 14.8 ms，一条 JOIN 1.7 ms；换成从库只是把 N+1 复制到每台从库上。"
+      ]
+    }
+  ]
+}

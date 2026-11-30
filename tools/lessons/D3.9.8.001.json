@@ -1,0 +1,81 @@
+{
+  "kp_id": "D3.9.8.001",
+  "sections": [
+    {
+      "title": "分流键：稳定哈希把用户钉住一边，random 让 918 人来回跳",
+      "body": "分流的分母是「谁」，分桶函数只能跟身份有关。写成 `random.random() < 0.1` 时每次请求重新抽签，同一个 uid 的 6 次请求会在两个版本之间来回跳：2000 个用户各打 6 次，实测 **918 人两个版本都见过、相邻请求换边 1772 次**；换成 `md5(uid) % 100 < 10` 后，同样负载换边 0 次、见过两版的 0 人。\n\n生产上先动的不是错误率，而是同一份数据裂成两份：购物车、会话、幂等键、本地缓存在两个版本里各写一份，日志里同一个 uid 的 `build` 字段在 `1.8.0` 和 `1.7.2` 之间交替，用户刷新一次少一件商品。这类问题不产生 5xx，面板全绿，只能靠按 uid 聚合 `build` 的取值个数发现。\n\n稳定哈希也不白送：100 个桶装 2000 人，实测最挤 37 人、最空 5 人，**极差 7.40 倍**，10% 档实际流量 9.9%——分桶分的是人数，不是订单量，大客户落进灰度桶时 10% 的流量可能扛着更多订单。\n\n反转：做统计实验、要独立同分布的 A/B 采样时 `random` 才对，粘性哈希会让同一用户的多次观测强相关，样本量算小。",
+      "code": "\"\"\"灰度的粘性: 同一用户连续 6 次请求会不会在两个版本之间跳。\"\"\"\nimport hashlib\nimport random\n\nUSERS = 2000\nREQ_PER_USER = 6\nPCT = 10\n\n\ndef bucket(uid):\n    \"\"\"稳定分桶: 只看 uid, 与进程、时间、随机种子都无关。\"\"\"\n    h = hashlib.md5((\"gray-v2:\" + str(uid)).encode(\"utf-8\")).hexdigest()\n    return int(h[:8], 16) % 100\n\n\ndef pick_hash(uid):\n    return bucket(uid) < PCT\n\n\ndef pick_random(uid):\n    return random.randrange(100) < PCT\n\n\ndef run(name, picker):\n    both = 0\n    flips = 0\n    v2_req = 0\n    for uid in range(USERS):\n        seen = []\n        for _ in range(REQ_PER_USER):\n            v = \"v2\" if picker(uid) else \"v1\"\n            if v == \"v2\":\n                v2_req += 1\n            seen.append(v)\n        if \"v1\" in seen and \"v2\" in seen:\n            both += 1\n        for a, b in zip(seen, seen[1:]):\n            if a != b:\n                flips += 1\n    total = USERS * REQ_PER_USER\n    print(\"%-6s 灰度流量 %5.1f%% | 两个版本都见过 %4d/%d 人 | 相邻两次请求换边 %4d 次\"\n          % (name, 100.0 * v2_req / total, both, USERS, flips))\n    return both, flips\n\n\nprint(\"%d 个用户 x %d 次请求, 灰度档位 %d%%\" % (USERS, REQ_PER_USER, PCT))\nprint()\nrandom.seed(20261130)\nrb, rf = run(\"random\", pick_random)\nhb, hf = run(\"hash\", pick_hash)\nprint()\nprint(\"换边次数: random %d 次 / hash %d 次\" % (rf, hf))\nspread = [sum(1 for u in range(USERS) if bucket(u) == b) for b in range(100)]\nprint(\"稳定桶: 100 个桶, 最挤 %d 人, 最空 %d 人, 极差 %.2f 倍\"\n      % (max(spread), min(spread), max(spread) / min(spread)))\n",
+      "codeLang": "python",
+      "tips": [
+        "分桶键要选会话期内不变的维度：uid、租户 id、设备 id；用 ip 或随机数，用户切一次网就换一次边。",
+        "桶数（100 或 1000）要写进发布单：改桶数等于重新洗牌，全量用户都会换一次版本。",
+        "按 uid 分的是人数不是业务量；大客户集中在少数 uid 时，要么按订单量加权分桶，要么单独走白名单。"
+      ],
+      "pitfalls": [
+        "用 `random.random() < pct` 做灰度：实测 2000 人里 918 人两个版本都见过、换边 1772 次，表现为同一用户的购物车与会话数据分裂，而错误率毫无反应。",
+        "把分桶写进实例内存（`random.seed()` 或进程内计数器）：实例间种子不同，同一 uid 在负载均衡后落到不同版本。",
+        "分桶键直接用自增 uid 取模：0~9 号桶全是早期测试账号，10% 的人群变成 100% 老用户；实测 100 个桶人数极差 7.40 倍。"
+      ]
+    },
+    {
+      "title": "回滚是改开关，不是重新发版：1.25s 与 45s 差 36 倍",
+      "body": "回滚速度是个常量，爆炸半径 = QPS x 这个常量。800 QPS 下把开关切回 0%，实测生效 1.25s（下发 1.2s + 半个轮询周期），期间 **1,000 个请求**落在坏版本上；换成滚动重启 6 台、每台 7.5s，串行 45s，同一段时间 **36,000 个请求**，差 36 倍。轮询间隔从 0.1s 放宽到 2.0s，生效 1.25s -> 2.20s、暴露请求 1,000 -> 1,760，这就是「配置中心 30s 轮询」的团队回滚要等半分钟的原因。\n\n更常见的失败是开关根本没生效：回滚值写成空串或数字 0，配置中心按 schema 校验失败拒绝下发，实例保留旧配置继续跑新版本代码——你盯着「已回滚」的按钮，日志里还是新版本的 `build`。所以回滚开关必须是布尔或枚举，且下发后要回读确认。\n\n并行重启能压缩这个常量，但锁粒度是双刃剑：按可用区加锁可 3 台并行、45s 降到 15s；锁放宽到「按批次」就可能同时摘掉全部旧实例，容量腰斩。宁可慢 30 秒，不要一次摘空。\n\n反转：单实例、无状态、启动 300ms 的服务，重新部署反而更干净——开关回滚会留下「代码是新的、开关是旧的」混合状态。",
+      "code": "\"\"\"回滚要多久生效: 暴露请求数 = QPS x 生效时间。\"\"\"\nQPS = 800\nPUSH = 1.2\nPOLLS = (0.1, 0.5, 1.0, 2.0)\nINSTANCES = 6\nPER_INSTANCE = 7.5\n\n\ndef expose(sec):\n    return int(round(QPS * sec))\n\n\nprint(\"QPS %d, 配置下发到配置中心 %0.1fs\" % (QPS, PUSH))\nprint()\nfor poll in POLLS:\n    eff = PUSH + poll / 2.0\n    print(\"开关 轮询 %0.1fs -> 生效 %5.2fs -> %7s 个请求\"\n          % (poll, eff, \"{:,}\".format(expose(eff))))\nrolling = INSTANCES * PER_INSTANCE\nprint(\"滚动重启 %d 台 x %0.1fs -> 生效 %5.2fs -> %7s 个请求\"\n      % (INSTANCES, PER_INSTANCE, rolling, \"{:,}\".format(expose(rolling))))\nfast = PUSH + POLLS[0] / 2.0\nprint()\nprint(\"开关最快 %0.2fs 与滚动重启 %0.2fs 差 %.1f 倍\"\n      % (fast, rolling, rolling / fast))\nprint(\"同样一次回滚: 开关 %s 个请求, 滚动重启 %s 个请求\"\n      % (\"{:,}\".format(expose(fast)), \"{:,}\".format(expose(rolling))))\n",
+      "codeLang": "python",
+      "tips": [
+        "回滚演练要量三段时间：配置下发、轮询周期的一半、客户端热加载，加起来乘 QPS 就是爆炸半径。",
+        "回滚开关用布尔或枚举，下发后回读确认，别用空串或数字这种会被 schema 校验拒掉的取值。",
+        "滚动重启的锁按可用区或批次加，既不要一把全局锁（太慢）也不要无锁（会摘空容量）。"
+      ],
+      "pitfalls": [
+        "回滚值写成空串或数字 0，配置中心校验失败拒绝下发，实例继续跑新版本，界面却显示「已回滚」。",
+        "用「重新部署上一版镜像」当回滚：45s 起步，800 QPS 下多暴露 36,000 个请求，还要赌构建产物还在。"
+      ]
+    },
+    {
+      "title": "灰度漏了消费者：新读旧 90% 抛异常，旧读新一条不报错",
+      "body": "灰度最容易漏的不是入口，是入口后面的一切：MQ 消费者、定时任务、离线批处理、管理后台。它们没有「按比例」这一说，部署即全量，于是 10% 的 v2 生产者和 90% 的 v1 生产者一起去喂一个 100% v2 的消费者。\n\n实测 1000 条混合消息：v2 消费者（硬要新字段 `tax_cents`）失败 **900 条、90.0%**；v1 消费者读同一队列失败 0 条。方向的不对称才是关键——旧读新只是静默丢字段，100 条消息里 `tax_cents` 被忽略、金额算错却没人报错；新读旧直接抛 `KeyError`。\n\n真正炸的是回滚：只回滚 web 入口后生产者 100% 变回 v1，消费者还在 v2，失败率从 90% 变成 **100%（1000/1000）**。日志形态是消费线程整片 `KeyError: 'tax_cents'`、堆积量 45 度上扬，而 web 指标全绿——因为 web 确实回滚成功了。\n\n反转：给消费者也灰度，意味着按消息头版本路由到两套消费组，成本和消息重复风险都不低。多数团队选择「消费者只做向后兼容、不灰度」，用兼容窗口换掉这部分复杂度。",
+      "code": "\"\"\"入口灰度 10%, 消费者却没灰度: 消息格式两个方向的兼容性。\"\"\"\nN = 1000\nV2_SHARE = 10\n\n\ndef msg_v1(i):\n    return {\"order_id\": i, \"amount_cents\": 100 + (i % 7) * 10}\n\n\ndef msg_v2(i):\n    m = msg_v1(i)\n    m[\"tax_cents\"] = 6\n    return m\n\n\ndef consume_v2(m):\n    \"\"\"新消费者: 硬要 tax_cents, 少一个字段就抛 KeyError。\"\"\"\n    return m[\"order_id\"] + m[\"amount_cents\"] + m[\"tax_cents\"]\n\n\ndef consume_v1(m):\n    \"\"\"旧消费者: 只取自己认识的字段, 多余的直接忽略。\"\"\"\n    return m[\"order_id\"] + m[\"amount_cents\"]\n\n\ndef count_fail(fn, msgs):\n    bad = 0\n    for m in msgs:\n        try:\n            fn(m)\n        except KeyError:\n            bad += 1\n    return bad\n\n\nv2_prod = N * V2_SHARE // 100\nmixed = [msg_v2(i) if i < v2_prod else msg_v1(i) for i in range(N)]\nall_v1 = [msg_v1(i) for i in range(N)]\nall_v2 = [msg_v2(i) for i in range(N)]\n\nprint(\"灰度期间: web 入口 %d%% 跑 v2, 消息消费者只有 v2 一个版本在跑\" % V2_SHARE)\nprint(\"混合队列 %d 条: v2 产 %d 条, v1 产 %d 条\" % (N, v2_prod, N - v2_prod))\nprint()\nfor name, fn, feed, label in (\n    (\"v2 消费者\", consume_v2, mixed, \"混合队列\"),\n    (\"v1 消费者\", consume_v1, mixed, \"混合队列\"),\n    (\"v2 消费者\", consume_v2, all_v1, \"回滚后全 v1\"),\n    (\"v1 消费者\", consume_v1, all_v2, \"全 v2\"),\n):\n    bad = count_fail(fn, feed)\n    print(\"%-9s 读 %-11s 失败 %4d/%d (%6.1f%%)\"\n          % (name, label, bad, len(feed), 100.0 * bad / len(feed)))\nprint()\nprint(\"旧读新: %d 条里丢字段 %d 条但一条不报错; 新读旧: %d 条里 %d 条直接抛异常\"\n      % (N, v2_prod, N, count_fail(consume_v2, all_v1)))\n",
+      "codeLang": "python",
+      "tips": [
+        "发布检查单要把「消费方」列全：MQ 消费者、定时任务、离线任务、管理后台、开放 API 调用方。",
+        "兼容规则两条够用：新字段必带默认值，旧字段永不删；窗口至少覆盖一个完整回滚周期。",
+        "回滚顺序看消息方向：新读旧会抛异常，所以先回滚消费者，再回滚生产者。"
+      ],
+      "pitfalls": [
+        "「web 回滚完成」就宣布故障结束：消费者还停在 v2，失败率从 90% 直接变成 100%（实测 1000/1000）。",
+        "只在入口做灰度，把消息队列、定时任务这类「部署即全量」的组件跳过，等于只保护了半条链路。"
+      ]
+    },
+    {
+      "title": "回滚不清缓存：脏条目按自己的 TTL 过期，头 50 分钟错误率不动",
+      "body": "回滚代码不会回滚数据。同一批 key、TTL 3600s、灰度跑 600s、v2 用新序列化格式写过 10% 的 key，回滚后 v1 读到它们直接反序列化失败。实测读错率在回滚后 0s / 600s / 1800s / 3000s **全是 10.00%**，DB QPS 从 1,200 抬到 1,440；3300s 掉到 4.98%，3599s 剩 0.04%，3600s 归零。\n\n头 50 分钟错误率一动不动，很多人的第一反应是「回滚没生效」，于是回滚第二次、第三次，一层层往上翻。真实原因是 TTL 从写入时刻算，回滚不会重置它：脏条目的过期时刻全落在回滚后 3000s~3600s 那 10 分钟里，然后一起消失。\n\n更难救的是 schema：灰度期间跑一次 `ALTER TABLE ... DROP COLUMN`，回滚代码回去也读不到那一列，只能靠备份恢复。DDL 必须拆成 expand（加列双写）、migrate（回填校验）、contract（删列，排在灰度结束、观察满一个周期之后）三步，删列永远在回滚能力之外。\n\n反转：读路径本来就把解析失败降级成 miss 回源，窗口就可控，代价是回源洪峰、得配限流；靠「回滚时清缓存」救场更糟——全量失效会把回源压力一次叠满。",
+      "code": "\"\"\"回滚不清缓存: 新格式条目只能等自己的 TTL 到期。\"\"\"\nimport random\n\nKEYS = 10000\nCANARY_SHARE = 10\nTTL = 3600\nCANARY = 600\nBASE_QPS = 1200\n\nrandom.seed(398001)\nn_stale = KEYS * CANARY_SHARE // 100\nstale = [random.uniform(0.0, CANARY) + TTL for _ in range(n_stale)]\n\nprint(\"key %d 个, TTL %ds, 灰度跑了 %ds, v2 用新格式写过 %d 个 key\"\n      % (KEYS, TTL, CANARY, n_stale))\nprint(\"v1 读这些 key 反序列化失败 -> 回源数据库\")\nprint()\nprint(\"%9s %8s %8s %9s\" % (\"回滚后s\", \"脏key\", \"读错率\", \"DB QPS\"))\nfor t in (0, 600, 1800, 3000, 3300, 3599, 3600):\n    now = CANARY + t\n    left = sum(1 for e in stale if e > now)\n    err = 100.0 * left / KEYS\n    qps = int(BASE_QPS + BASE_QPS * 2.0 * left / KEYS)\n    print(\"%10d %8d %7.2f%% %9s\" % (t, left, err, \"{:,}\".format(qps)))\nfirst = min(stale) - CANARY\nlast = max(stale) - CANARY\nprint()\nprint(\"最早 %0.0fs、最晚 %0.0fs 过期: 回滚头 %0.0f 分钟读错率一动不动\"\n      % (first, last, first / 60.0))\n",
+      "codeLang": "python",
+      "tips": [
+        "回滚预案里写明哪些 key 的格式变了、TTL 多长——脏条目的过期窗口就是错误率的窗口。",
+        "DDL 一律 expand/contract，删列、改类型放到观察期之后，永远不放进灰度批次。",
+        "读路径把解析失败降级成 miss 时要配限流，否则回源洪峰会先于故障本身打穿 DB。"
+      ],
+      "pitfalls": [
+        "以为回滚等于恢复原状：实测回滚后头 50 分钟读错率稳定在 10.00%、DB QPS 一直 1,440，于是又回滚一次，越滚越乱。",
+        "灰度期间跑不可逆 DDL（DROP COLUMN、改列类型），回滚代码回去时旧列已经不存在了。"
+      ]
+    },
+    {
+      "title": "指标顺序：p99 先破线，5xx 晚 100 秒才到",
+      "body": "发布后第一个动的指标是延迟尾部，不是错误率。模型里依赖中位耗时每秒涨 3.0ms、超时 500ms：t=30s 时 p99 已 354ms 破线，超时率只有 0.12%，5xx 仍是 0.00%；到 t=130s 5xx 才首次过 1%（2.04%），此时 p99 已 1,268ms。两个报警点差 **100 秒**，这段窗口按 800 QPS、1.00~1.57 倍尝试倍数，多打了 **91,346 个请求**。\n\n滞后是因为 5xx 要等「重试都失败」才出现：t=100s 时超时率 19.80%，尝试倍数才 1.24、5xx 只有 0.15%——头部请求早就在重试，错误率还没到阈值。等它报警，线程池和连接池已被占满，切回旧版本也要排队恢复。\n\n日志形态是 `WARN upstream slow cost=...` 刷屏而一条 `ERROR` 都没有，正确的判据是 p99 与超时率的比值。\n\n超时设错会改变这个滞后：设 2s，5xx 在破线后几分钟才来甚至永远不来，但线程全卡在等响应、容量先塌；设 200ms，5xx 立刻报，却把大量本来能成功的慢请求打成误报。灰度档位的超时要短于稳态值。",
+      "code": "\"\"\"发布后指标谁先动: p99 先爬, 5xx 后到, 重试把两者都放大。\"\"\"\nimport random\n\nQPS = 800\nSLO_MS = 300\nTIMEOUT_MS = 500\nMAX_ATTEMPT = 4\nSAMPLES = 4000\nrandom.seed(398001)\n\n\ndef p50_at(t):\n    \"\"\"依赖的中位耗时: 每秒钟涨 3.0ms, 起点 40ms。\"\"\"\n    return 40.0 + 3.0 * t\n\n\ndef bucket(t):\n    lat = sorted(random.lognormvariate(0.0, 0.45) * p50_at(t) for _ in range(SAMPLES))\n    p99 = lat[int(SAMPLES * 0.99)]\n    slow = sum(1 for v in lat if v > TIMEOUT_MS) / float(SAMPLES)\n    attempts = sum(slow ** k for k in range(MAX_ATTEMPT))\n    return p99, slow, attempts, slow ** MAX_ATTEMPT\n\n\nprint(\"QPS %d, SLO p99 %dms, 超时 %dms, 最多 %d 次尝试, 每档 %d 次采样\"\n      % (QPS, SLO_MS, TIMEOUT_MS, MAX_ATTEMPT, SAMPLES))\nprint()\nprint(\"%6s %8s %9s %9s %9s\" % (\"t(s)\", \"p99(ms)\", \"超时率\", \"5xx率\", \"尝试倍数\"))\nrows = []\nfor t in range(0, 151, 10):\n    p99, slow, attempts, five = bucket(t)\n    rows.append((t, p99, slow, five, attempts))\n    print(\"%7d %8.0f %8.2f%% %8.2f%% %9.2f\" % (t, p99, 100 * slow, 100 * five, attempts))\n\nt_lat = next(t for (t, p99, _, _, _) in rows if p99 > SLO_MS)\nt_err = next(t for (t, _, _, five, _) in rows if five > 0.01)\nextra = sum(int(QPS * 10 * a) for (t, _, _, _, a) in rows if t_lat <= t < t_err)\nprint()\nprint(\"p99 首破 %dms 在 t=%ss, 5xx 首破 1%% 在 t=%ss, 相差 %ss\"\n      % (SLO_MS, t_lat, t_err, t_err - t_lat))\nprint(\"这段差别里多打了 %s 个请求\" % \"{:,}\".format(extra))\n",
+      "codeLang": "python",
+      "tips": [
+        "灰度放量按 p99/p999 加超时率放行，5xx 只能当确认信号，不能当触发信号。",
+        "灰度的超时阈值要比稳态更短，才能在 100 秒的窗口里看到问题。",
+        "重试要有预算（次数 + 总时长），否则错误率滞后的那段时间里重试会把容量吃光。"
+      ],
+      "pitfalls": [
+        "盯着 5xx 等报警：实测 p99 在 t=30s 破 300ms，5xx 到 t=130s 才过 1%，中间 91,346 个请求白打在新版本上。",
+        "把超时放大到 2s 让 5xx 永不出现：错误率好看了，线程池却全卡在等响应，回滚切回来还要先等连接释放。"
+      ]
+    }
+  ]
+}

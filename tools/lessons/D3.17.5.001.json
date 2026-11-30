@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.17.5.001",
+  "sections": [
+    {
+      "title": "length 数的是 UTF-16 码元，一个表情算两个",
+      "body": "**以下数字全部来自 node v24.14.0 实跑。** 一个 `\\u{1F600}` 表情，`emoji.length` 是 **2**，而 `[...emoji].length` 和 `Array.from(emoji).length` 都是 **1**。因为 JS 字符串的「一个下标」指一个 16 位码元：`charCodeAt(0)` 实测 `d83d`、`charCodeAt(1)` 是 `de00`，这对高低代理拼起来才是 `codePointAt(0)` 的 `1f600`。\n\n所以 `length` 数的是**码元个数**，不是字符数，也不是码点个数。ASCII 段三者一致（`'abc'.length` 是 3），出了基本平面就分家。同一个「e 加尖音符」还有第二种分家：预组合 `\\u00e9` 长度是 **1**，写成 `e` 加组合符 `\\u0301` 则是 **2**，两者 `===` 实测 false，`normalize()` 后才相等、长度变回 1。\n\n更长的组合还有：区域旗帜长度 **4**，家庭 emoji 长度 **8**（5 个码点 + 2 个零宽连接符）。UTF-8 字节数是另一套——同一个表情 `Buffer.byteLength` 是 **4**。",
+      "code": "'use strict';\n// str.length 数的是 UTF-16 码元，不是「看起来几个字」。输出转成 ASCII 转义，避免控制台编码问题。\nconst esc = (s) => Array.from(s, (c) => {\n  const cp = c.codePointAt(0);\n  return cp >= 0x20 && cp < 0x7f ? c : '\\\\u{' + cp.toString(16) + '}';\n}).join('');\nconst show = (label, v) => console.log(label.padEnd(34) + ' -> ' + String(v));\nconst emoji = '\\u{1F600}';                      // 一个码点，UTF-16 里占两个码元\nshow('emoji.length', emoji.length);\nshow('[...emoji].length', [...emoji].length);\nshow('Array.from(emoji).length', Array.from(emoji).length);\nshow('emoji.codePointAt(0).toString(16)', emoji.codePointAt(0).toString(16));\nshow('emoji.charCodeAt(0).toString(16)', emoji.charCodeAt(0).toString(16));\nshow('emoji.charCodeAt(1).toString(16)', emoji.charCodeAt(1).toString(16));\nshow(\"'abc'.length\", 'abc'.length);\n// 同一个「e 加尖音符」两种写法：预组合 1 个码点，组合符 2 个码点\nshow('u00e9.length', '\\u00e9'.length);\nshow('e + u0301 .length', 'e\\u0301'.length);\nshow('e + u0301 === u00e9', 'e\\u0301' === '\\u00e9');\nshow('normalize().length', 'e\\u0301'.normalize().length);\nshow('normalize() === u00e9', 'e\\u0301'.normalize() === '\\u00e9');\n// 再往上：区域旗帜两个码点，家庭 emoji 5 个码点 + 2 个零宽连接符\nshow('flag length', '\\u{1F1E8}\\u{1F1F3}'.length);\nshow('family emoji length', '\\u{1F468}\\u200D\\u{1F469}\\u200D\\u{1F467}'.length);\nshow('family code points', [...'\\u{1F468}\\u200D\\u{1F469}\\u200D\\u{1F467}'].length);\nshow('esc(family)', esc('\\u{1F468}\\u200D\\u{1F469}\\u200D\\u{1F467}'));\nshow('Buffer.byteLength(emoji)', Buffer.byteLength(emoji, 'utf8'));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "记忆锚：**`length` 数码元，`[...s].length` 数码点，`Intl.Segmenter` 才数字素簇。**",
+        "要按「用户看到的字」遍历就用 `for (const ch of s)` 或 `Array.from(s)`，它们走字符串迭代器，按码点给。",
+        "同一个字形可能有多种码点写法：比较前先 `normalize()`，否则 `e\\u0301` 和 `\\u00e9` 实测判不等。"
+      ],
+      "pitfalls": [
+        "以为 `'😀'.length` 是 1：实测是 2，凡是按 length 分配缓冲区、算进度条的都会翻倍。",
+        "以为「长度相同就是同一个字符串」：`e\\u0301` 与 `\\u00e9` 视觉一致、长度不同、`===` 为 false，做去重时会被当成两个。",
+        "把 `length` 当字节数去做接口长度校验：一个表情 4 字节却只占 2 个 length，两边永远对不上。"
+      ]
+    },
+    {
+      "title": "slice 切在 length 边界上，会留下孤立的代理",
+      "body": "**实跑：** `text = 'abc😀def'` 的 `text.length` 是 **8**（7 个码点、8 个码元）。`text.slice(0, 4)` 拿到 `abc\\u{d83d}`，长度确实是 4，但第 4 个码元 `d83d` 是**孤立的高代理**——搭档被切掉了。这个字符串在 JS 里是合法值，一出圈就炸：`encodeURIComponent(cut)` 实测抛 `URIError: URI malformed`。\n\n这不是理论情况：按「最多 140 字」截标题、按「前 20 个字」做预览，只要输入里有表情就会稳定切出半个字符。写 MySQL utf8mb4 更直接——非法 UTF-8 被拒收；写日志则变成 `?`，原文再也还原不了。\n\n修法只有一句：**按码点切，不按 length 切**。`Array.from(text).slice(0, 3).join('')` 实测得到 `\"abc\"`；`[...text]` 的长度实测 7 而不是 8，逐项是 `a b c \\u{1f600} d e f`。`slice`/`substring`/`substr` 全按码元工作，换哪个都不解决问题。",
+      "code": "'use strict';\n// 按下标取出来的是「码元」不是字符：按 length 截断会切出半个 emoji。\nconst esc = (s) => Array.from(s, (c) => {\n  const cp = c.codePointAt(0);\n  return cp >= 0x20 && cp < 0x7f ? c : '\\\\u{' + cp.toString(16) + '}';\n}).join('');\nconst emoji = '\\u{1F600}';\nconsole.log('emoji[0] charCode = ' + emoji.charCodeAt(0).toString(16) + '   emoji[0].length = ' + emoji[0].length);\nconsole.log('emoji[1] charCode = ' + emoji.charCodeAt(1).toString(16) + '   emoji[1].length = ' + emoji[1].length);\nconsole.log('emoji[0] + emoji[1] === emoji -> ' + (emoji[0] + emoji[1] === emoji));\nconsole.log('esc(emoji[0]) = ' + esc(emoji[0]) + '   esc(emoji) = ' + esc(emoji));\n\n// 按 length 切 4 个码元，正好切在 emoji 中间\nconst text = 'abc\\u{1F600}def';\nconsole.log('esc(text)         = ' + esc(text) + '   text.length = ' + text.length);\nconst cut = text.slice(0, 4);\nconsole.log('esc(slice(0, 4))  = ' + esc(cut) + '   cut.length = ' + cut.length);\nconsole.log('cut.charCodeAt(3) = ' + cut.charCodeAt(3).toString(16) + '  (lone surrogate)');\nlet enc = 'ok';\ntry { encodeURIComponent(cut); } catch (e) { enc = e.name + ': ' + e.message; }\nconsole.log('encodeURIComponent(cut) -> ' + enc);\n\n// 按码点切：Array.from 走字符串迭代器\nconst fixed = Array.from(text).slice(0, 3).join('');\nconsole.log('Array.from slice(0,3) = ' + esc(fixed) + '   length = ' + fixed.length);\nconsole.log('[...text].length  = ' + [...text].length + '   text.length = ' + text.length);\nconsole.log('[...text]         = ' + JSON.stringify([...text].map(esc)));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "截断一律走 `Array.from(s).slice(0, n).join('')`，`slice`/`substring`/`substr` 都是码元口径。",
+        "已经切坏了能救：检测孤立代理（`/^[\\uD800-\\uDBFF]$/` 结尾）再补一位，但正确做法是一开始就按码点切。",
+        "`JSON.stringify` 会把孤立代理写成 `\"\\ud83d\"` 转义——日志里看着像正常转义，实际已经损坏。"
+      ],
+      "pitfalls": [
+        "用 `str.slice(0, 140)` 做长度限制：实测切出 `\"abc\\ud83d\"`，`encodeURIComponent` 抛 URIError，请求直接失败。",
+        "以为 `str.substring` 会比 `slice` 安全：两者都按码元，切在第 4 位同样留下孤立代理。",
+        "用 `str[0]` 取「第一个字」：emoji 上拿到的是 `\\ud83d` 半个字符，`emoji[0] + emoji[1]` 拼回去才 `=== emoji`。"
+      ]
+    },
+    {
+      "title": "字符串的 length 只读，数组的 length 可写：别把两套记混",
+      "body": "**实跑：** `Object.getOwnPropertyDescriptor('hello', 'length')` 的 `writable` 是 **false**，`enumerable` 与 `configurable` 也都是 false——它是不可写、不可配置的自有数据属性。严格模式下 `s.length = 2` 实测抛 `TypeError: Cannot assign to read only property 'length' of string 'hello'`，非严格模式下则**静默什么都不做**，`s.length` 仍是 5。\n\n这一点常和数组混：`a.length = 2` 实测真的把 `[1,2,3,4,5]` 截成 `[1,2]`。同名属性两处语义相反——数组的 length 是**可写计数器**，字符串的 length 是**只读常量**。把 `str.length = n` 当「截断字符串」写，非严格模式一行报错都没有，只是没生效。\n\n包装对象也救不了：`new String('hello').length = 2` 实测同样抛 `TypeError`。字符串想变短只能造新串，`s.slice(0, 2)` 得到 `'he'`，原串不动。",
+      "code": "'use strict';\n// str.length 是只读的：写它静默失败（严格模式下抛 TypeError），数组的 length 却能写。\nconst show = (label, v) => console.log(label.padEnd(38) + ' -> ' + String(v));\nconst s = 'hello';\nconst desc = Object.getOwnPropertyDescriptor(s, 'length');\nshow('typeof desc.writable', typeof desc.writable);\nshow('desc.writable', desc.writable);\nshow('desc.enumerable', desc.enumerable);\nshow('desc.configurable', desc.configurable);\nlet msg = 'no throw';\ntry { s.length = 2; } catch (e) { msg = e.name + ': ' + e.message; }\nshow('s.length = 2 (strict mode)', msg);\nshow('s.length after write', s.length);\n\nconst a = [1, 2, 3, 4, 5];\na.length = 2;                       // 数组的 length 是可写的自有数据属性\nshow('array a.length = 2', a.length);\nshow('array content', JSON.stringify(a));\n\n// 想「改长度」只能造一个新串\nshow('s.slice(0, 2)', s.slice(0, 2));\nshow('s unchanged', s);\n\nconst boxed = new String('hello');\nlet msg2 = 'no throw';\ntry { boxed.length = 2; } catch (e) { msg2 = e.name; }\nshow('new String(...).length = 2', msg2);\nshow('boxed.length', boxed.length);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "记忆锚：**数组 length 可写（增删元素），字符串 length 只读（改了也白改）。**",
+        "字符串「修改」永远是产生新串：`slice`/`replace`/`trim` 都返回新值，原变量不变。",
+        "用 `'use strict'` 或 ES module 能让这类静默失败立刻变成 TypeError，越早暴露越好。"
+      ],
+      "pitfalls": [
+        "写 `str.length = 10` 想「补空格到固定长度」：实测静默无效（严格模式抛 TypeError），后续按 length 做的对齐全错。",
+        "把数组的截断习惯搬到字符串：`a.length = 2` 有效、`s.length = 2` 无效，同一个写法两种结果。",
+        "以为 `new String(s)` 能得到可变的字符串对象：实测 `length` 依旧只读，抛 TypeError。"
+      ]
+    },
+    {
+      "title": "四种口径：码元、码点、字素簇、UTF-8 字节",
+      "body": "**实跑一张表**（列依次是 `length` / 码点数 / 字素簇数 / UTF-8 字节数）：ascii 是 5/5/5/5；`\\u00e9` 是 1/1/1/**2**；`e\\u0301` 是 2/2/**1**/3；单个 emoji 是 2/1/1/**4**；带肤色的 👍🏽 是 4/2/**1**/8；旗帜是 4/2/**1**/8；家庭 emoji 是 8/5/**1**/**18**。\n\n四列各有用途，混用就是 bug：`length` 是引擎内部的码元数，只适合做切片；码点数是「逻辑字符」的近似；字素簇才是**用户眼里的一个字**（`Intl.Segmenter` 的 `granularity: 'grapheme'`）；UTF-8 字节数是存储与传输口径（varchar 字节上限、HTTP 头长度都按它算）。\n\n用户输入框最典型：打 10 个表情，`length` 实测 **20**、码点 10、字素簇 10。计数器若用 `length` 又限制 20，用户打 10 个表情就被拦住，像「才打 10 个字就不让输了」。",
+      "code": "'use strict';\n// 四种口径：length 数码元、[...s] 数码点、Intl.Segmenter 数字素簇、Buffer 数 UTF-8 字节。\nconst samples = [\n  ['ascii', 'hello'],\n  ['accent composed', '\\u00e9'],\n  ['accent combining', 'e\\u0301'],\n  ['emoji', '\\u{1F600}'],\n  ['emoji + skin tone', '\\u{1F44D}\\u{1F3FD}'],\n  ['flag', '\\u{1F1E8}\\u{1F1F3}'],\n  ['family ZWJ', '\\u{1F468}\\u200D\\u{1F469}\\u200D\\u{1F467}'],\n];\nconst seg = new Intl.Segmenter('zh', { granularity: 'grapheme' });\nconst graphemes = (s) => [...seg.segment(s)].length;\nconst pad = (n, w) => String(n).padStart(w);\nconsole.log('name'.padEnd(20) + 'length  codePoints  graphemes  utf8Bytes');\nfor (const [name, s] of samples) {\n  console.log(name.padEnd(20) + pad(s.length, 6) + pad([...s].length, 12) +\n    pad(graphemes(s), 11) + pad(Buffer.byteLength(s, 'utf8'), 11));\n}\nconst typed = '\\u{1F600}'.repeat(10);      // 用户眼里打了 10 个表情\nconsole.log('10 emoji: length=' + typed.length + '  codePoints=' + [...typed].length + '  graphemes=' + graphemes(typed));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "先问「这个数字给谁看」：给用户看用字素簇，给引擎用码元，给数据库/网络用 UTF-8 字节。",
+        "`Intl.Segmenter` 在 node v24 里可直接用，`granularity: 'grapheme'` 就是「一个字」的口径。",
+        "做长度上限时最好同时卡两列：字素簇防体验崩、UTF-8 字节防存储崩（家庭 emoji 一个就 18 字节）。"
+      ],
+      "pitfalls": [
+        "输入框用 `value.length` 当字数：实测 10 个表情算 20 个字，用户被莫名拦住。",
+        "用 `length` 估存储占用：实测家庭 emoji `length` 是 8，UTF-8 却要 18 字节，按 8 算会写超列宽。",
+        "以为 `normalize()` 能统一所有写法：它只做 Unicode 规范化，旗帜、肤色、ZWJ 组合都不会被合并成一个码点。"
+      ]
+    },
+    {
+      "title": "三个真实错误：截断、校验、字节数",
+      "body": "**错误一：按 length 截断。** `'abc😀def'` 的 `slice(0, 4)` 实测得到 `abc\\u{d83d}`，`Buffer.byteLength` 是 6 而不是 4，`encodeURIComponent` 抛 `URIError`。容易犯是因为 `slice` 的签名看起来就是「取前 n 个字符」，而 n 的口径是码元。\n\n**错误二：按 length 校验字数。** `'a😀b😀c'` 用户眼里 5 个字，`name.length` 实测 **7**，`name.length <= 5` 为 false 直接判超限；而 `[...name].length <= 5` 为 true。同一个输入两个结论。\n\n**错误三：把 length 当字节数。** 同一串 `length` 是 7，`Buffer.byteLength` 实测 **11**；`'中😀'` 是 3 对 7。正确做法只有一条：`Array.from(s).slice(0, n).join('')`，实测切完 `safeCut(safe, 4) === safe` 成立。",
+      "code": "'use strict';\n// 三个真实错误：按 length 截断、按 length 校验字数、把 length 当字节数。\nconst esc = (s) => Array.from(s, (c) => {\n  const cp = c.codePointAt(0);\n  return cp >= 0x20 && cp < 0x7f ? c : '\\\\u{' + cp.toString(16) + '}';\n}).join('');\nconst show = (label, v) => console.log(label.padEnd(34) + ' -> ' + String(v));\n\n// 错误一：按 length 截到 4 个码元，切在 emoji 中间\nconst text = 'abc\\u{1F600}def';\nconst cut = text.slice(0, 4);\nshow('text.length', text.length);\nshow('esc(cut)', esc(cut));\nshow('Buffer.byteLength(cut)', Buffer.byteLength(cut, 'utf8'));\nlet enc = 'ok';\ntry { enc = encodeURIComponent(cut); } catch (e) { enc = e.name + ': ' + e.message; }\nshow('encodeURIComponent(cut)', enc);\n\n// 错误二：按 length 校验「不超过 5 个字」\nconst name = 'a\\u{1F600}b\\u{1F600}c';      // 5 个码点、7 个码元\nshow('name.length', name.length);\nshow('name.length <= 5', name.length <= 5);\nshow('[...name].length <= 5', [...name].length <= 5);\n\n// 错误三：把 length 当字节数（utf8 那一列才是）\nshow('name.length', name.length);\nshow('Buffer.byteLength(name)', Buffer.byteLength(name, 'utf8'));\nconst mixed = '\\u4e2d\\u{1F600}';\nshow('mixed.length', mixed.length);\nshow('Buffer.byteLength(mixed)', Buffer.byteLength(mixed, 'utf8'));\n\n// 正确截断：按码点切，切完不会有孤立代理\nconst safeCut = (s, n) => Array.from(s).slice(0, n).join('');\nconst safe = safeCut(text, 4);\nshow('esc(safeCut(text, 4))', esc(safe));\nshow('safeCut(safe, 4) === safe', safeCut(safe, 4) === safe);\nshow('Buffer.byteLength(safe)', Buffer.byteLength(safe, 'utf8'));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "截断用 `Array.from(s).slice(0, n).join('')`，切完可以用 `safeCut(safe, n) === safe` 自检幂等。",
+        "长度校验同时报两个数：字素簇给用户看，UTF-8 字节给后端看，两边都不会超。",
+        "凡是「按字符数」的需求，先确认口径是码元、码点还是字素簇，再决定用哪个 API。"
+      ],
+      "pitfalls": [
+        "用 `slice` 截断后直接拼进 URL 或存库：实测抛 URIError / 被 utf8mb4 拒收，而且只在有表情的输入上复现。",
+        "校验用 `value.length`、显示用 `[...value].length`：同一输入一边判超限一边显示没超，用户看到的是矛盾提示。",
+        "按 `length` 预留缓冲区或算分页偏移：表情多的那条记录会算少一半字节，分页错位。"
+      ]
+    }
+  ]
+}

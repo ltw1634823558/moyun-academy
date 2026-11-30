@@ -1,0 +1,81 @@
+{
+  "kp_id": "D3.18.10.001",
+  "sections": [
+    {
+      "title": "熔断挡的不是错误，是把「等超时」换成「立即失败」",
+      "body": "下游挂住时，拖垮调用方的不是报错，是线程被占住。实测 20 个 worker、100 rps、下游每次要 2s 才超时、跑 30 秒：无熔断时只有 300 个请求真正完成，队列末尾堆了 2700 个，20 个 worker 全忙，p50 从正常的一百多毫秒涨到 14600ms、p99 是 27200ms——用户等 27 秒换来的还是一次失败。\n\n加熔断后，2940 个请求在 1ms 内被拒，队列始终为 0，p50=1ms、p99=2000ms（只剩探测请求的真实耗时），跳闸 3 次。差别不在「少发了多少请求」，而在失败发生的**位置**：无熔断是「排队、等 2 秒超时、失败」，一次失败要占住一个 worker 两秒；熔断是「进来就失败」，一个 worker 都不占。\n\n所以熔断的收益要用「被占住的 worker 数乘每次超时时长」来估，不是用拒绝率来估。判据也很直接：线程池活跃数长期顶在上限、同时下游 RT 在涨，就是该跳闸的信号；反过来线程池很闲只是错误率偶发，跳闸没有收益。",
+      "code": "\n\"\"\"下游每次调用要 2s 才超时: 调用方线程池被占满, 排队越拖越长。\"\"\"\nPOOL = 20            # 调用方线程池\nDOWN_MS = 2000       # 下游挂住, 每次调用 2s 才失败\nARRIVAL_MS = 10      # 100 rps\nHORIZON = 30000\nWIN = 20             # 统计窗口: 最近 20 次\nERR_RATE = 0.5       # 错误率 >= 50% 跳闸\nOPEN_MS = 10000      # 跳闸后保持 10s\n\n\ndef simulate(use_breaker):\n    free_at = [0] * POOL\n    queue = []                 # 排队请求的到达时刻\n    lat = []                   # 每个请求的端到端耗时\n    window = []                # 最近若干次调用的成败\n    open_until = -1\n    served = rejected = trips = 0\n    peak_queue = 0\n\n    for t in range(0, HORIZON, ARRIVAL_MS):\n        # 1. 回收到点的 worker\n        for i in range(POOL):\n            if free_at[i] <= t:\n                free_at[i] = 0\n        # 2. 把排队的请求按先来后到派出去\n        for i in range(POOL):\n            if free_at[i] or not queue:\n                continue\n            arr = queue.pop(0)\n            free_at[i] = t + DOWN_MS\n            lat.append(t - arr + DOWN_MS)\n            served += 1\n        # 3. 新请求到达\n        if use_breaker and t < open_until:\n            rejected += 1\n            lat.append(1)\n            continue\n        idle = [i for i in range(POOL) if not free_at[i]]\n        if idle:\n            free_at[idle[0]] = t + DOWN_MS\n            lat.append(DOWN_MS)\n            served += 1\n            window.append(False)          # 这次调用失败了\n            if len(window) > WIN:\n                window.pop(0)\n            if use_breaker and len(window) == WIN and window.count(False) / WIN >= ERR_RATE:\n                open_until = t + OPEN_MS\n                trips += 1\n                window = []\n        else:\n            queue.append(t)\n            peak_queue = max(peak_queue, len(queue))\n\n    lat.sort()\n    n = len(lat)\n    busy = sum(1 for v in free_at if v)\n    return served, rejected, len(queue), peak_queue, busy, trips, lat[n // 2], lat[int(n * 0.99)], n\n\n\nprint(\"%-4s %6s %6s %6s %6s %6s %5s %8s %9s\" %\n      (\"\", \"完成\", \"拒绝\", \"末队列\", \"队列峰\", \"忙线程\", \"跳闸\", \"p50\", \"p99\"))\nfor label, flag in ((\"无熔断\", False), (\"有熔断\", True)):\n    s, r, q, pq, b, tr, p50, p99, n = simulate(flag)\n    print(\"%-4s %6d %6d %6d %6d %6d %5d %6dms %7dms (共 %d 个请求)\"\n          % (label, s, r, q, pq, b, tr, p50, p99, n))\n",
+      "codeLang": "python",
+      "tips": [
+        "熔断保护的是调用方的线程和队列，不是下游：下游已经挂了，熔断救不了它，只能让调用方别跟着一起挂。",
+        "排队长度比响应时间更早报警：队列一开始堆积就说明到达速率已经超过处理速率，此时 RT 还没明显变化。",
+        "拒绝要快：拒绝路径上不能有锁、不能打同步日志，否则拒绝本身也会把线程占住。"
+      ],
+      "pitfalls": [
+        "只盯错误率不盯线程池：无熔断那 30 秒里错误率要到第 2 秒才起来，而队列在第 100 毫秒就已经堆了上百个。",
+        "把熔断当限流用：熔断是「下游不可用时快速失败」，下游健康时它不该拦任何请求，拿它压 QPS 会在正常时误伤。"
+      ]
+    },
+    {
+      "title": "只按错误率配熔断，遇到「慢而不错」的下游永远不会跳",
+      "body": "多数熔断器默认只看失败率：5xx、超时、连接异常。实测 20 个采样点，状态码全是 200、错误率 0.0%，但平均耗时 2097.8ms、超过 2000ms 的占比 100.0%。同一份数据跑两条判据：按错误率跳闸输出 no，按慢调用跳闸输出 yes。\n\n这就是「下游没挂、只是变慢」的形态：它一个错误都不返回，只把调用方的线程一个个占满，最后调用方自己 5xx 一片。从监控上看错误是调用方产生的，很容易把排查方向引到自己身上——这也是第一节那张表里 p50 涨到 14600ms 却一条下游错误都没有的原因。\n\nResilience4j 的 slowCallDurationThreshold 与 slowCallRateThreshold、Sentinel 的 RT 规则都是为这个场景存在的。判据：错误率与慢调用率必须分别配阈值，并且慢调用阈值要小于调用方超时时间——否则慢调用在统计到之前就被超时改写成错误，慢调用率永远是 0。",
+      "code": "FILE=metrics.tsv\n\nawk '{n++; c[$1]++; s+=$2; if($2>2000) slow++}\n     END{printf \"n=%d non200=%d err_rate=%.1f%% avg=%.1fms slow_rate=%.1f%%\\n\",\n                 n, n-c[200], 100*(n-c[200])/n, s/n, 100*slow/n}' \"$FILE\"\n\nawk '{n++; c[$1]++; if($2>2000) slow++}\n     END{err=100*(n-c[200])/n; slowr=100*slow/n\n         printf \"trip_by_error_rate: %-3s (err_rate %.1f%%)\\n\", (err>=50?\"yes\":\"no\"), err\n         printf \"trip_by_slow_rate : %-3s (slow_rate %.1f%%)\\n\", (slowr>=50?\"yes\":\"no\"), slowr}' \"$FILE\"\n",
+      "codeLang": "bash",
+      "tips": [
+        "慢调用阈值取调用方超时时间的 50%~80%：太低会把正常的尾部当故障，太高则等到超时才记账，等于没配。",
+        "两条判据要各自独立计数：一次慢调用不算错误，别让慢调用污染错误率，否则恢复后会因为错误率残留而反复跳闸。",
+        "统计要按调用方视角计时（含排队），只统计下游返回耗时会把排队时间漏掉，而排队正是拖垮调用方的部分。"
+      ],
+      "pitfalls": [
+        "只配失败率阈值：本例错误率 0.0% 而下拉满 100% 慢调用，熔断器一次都不会跳，配置看起来「生效了」其实全程没工作。",
+        "把慢调用阈值设得比超时时间还大：请求先被超时打断，慢调用计数器永远为 0，两条判据同时失效。"
+      ]
+    },
+    {
+      "title": "窗口太短会误跳，跳闸后没有冷却会连跳 8000 次",
+      "body": "同一串 10 万次调用，两种判据各跑一遍。0.5% 随机抖动时，连续 5 次失败判据与 20 次窗口、50% 阈值判据都是 0 次跳闸，都扛住了噪声。第 6 万条之后下游整体挂掉：连续 5 次判据跳闸 8000 次（首次在第 60004 条），窗口判据跳闸 334 次（首次在第 60009 条）。\n\n8000 次不是「更灵敏」，是没有冷却：跳闸之后若继续按失败计数，每 5 次失败就再跳一次，日志被打爆、半开探测被反复打断，这个数字还会被误读成「故障发生了 8000 次」。窗口判据晚 5 个请求才跳（60009 对 60004），代价可以接受，换来跳闸次数少一个多量级。\n\n判据：窗口至少要装得下几十次调用，太小会被 0.5% 这种正常抖动误跳；跳闸后必须有保持时长，保持期内不重复计数、不重复告警。窗口按次数还是按时间要看流量——低流量服务用次数窗口，10 分钟才 20 个请求时按时间窗口更稳。",
+      "code": "\n\"\"\"两种跳闸判据: 连续失败计数 vs 滑动窗口错误率。\"\"\"\nimport random\n\nrandom.seed(3)\nN = 100000\n\n\ndef pattern_random(p):\n    return [random.random() < p for _ in range(N)]\n\n\ndef pattern_burst():\n    # 前 60% 正常(0.5% 抖动), 之后下游整体挂掉\n    out = [random.random() < 0.005 for _ in range(int(N * 0.6))]\n    out += [True] * (N - len(out))\n    return out\n\n\ndef consec(fails, k=5):\n    \"\"\"连续 k 次失败才跳闸; 返回跳闸次数与首次跳闸位置。\"\"\"\n    run = 0\n    trips = []\n    for i, f in enumerate(fails):\n        run = run + 1 if f else 0\n        if run >= k:\n            trips.append(i)\n            run = 0\n    return trips\n\n\ndef window(fails, size=20, rate=0.5, cool=100):\n    \"\"\"最近 size 次里错误率 >= rate 才跳闸, 跳闸后冷却 cool 次。\"\"\"\n    buf = []\n    trips = []\n    cooldown = 0\n    for i, f in enumerate(fails):\n        if cooldown:\n            cooldown -= 1\n            continue\n        buf.append(f)\n        if len(buf) > size:\n            buf.pop(0)\n        if len(buf) == size and sum(buf) / size >= rate:\n            trips.append(i)\n            buf = []\n            cooldown = cool\n    return trips\n\n\nfor name, fails in ((\"0.5%随机抖动\", pattern_random(0.005)),\n                    (\"60%后整体挂掉\", pattern_burst())):\n    a = consec(fails)\n    b = window(fails)\n    print(\"%-12s 连续5次判据: 跳闸 %d 次, 首次在第 %s 条\"\n          % (name, len(a), a[0] if a else \"-\"))\n    print(\"%-12s 窗口50%%判据: 跳闸 %d 次, 首次在第 %s 条\"\n          % (\"\", len(b), b[0] if b else \"-\"))\n",
+      "codeLang": "python",
+      "tips": [
+        "窗口按「最近 N 次」比按「最近 N 秒」更抗流量波动：QPS 掉一个量级时，时间窗口里的样本会少到没有统计意义。",
+        "跳闸后清空窗口再进入冷却，否则冷却结束的第一批请求会立刻用旧样本再次触发跳闸。",
+        "跳闸次数要单独打点：它是判断「熔断器是否在震荡」的唯一指标，正常故障一次跳闸就该稳定住。"
+      ],
+      "pitfalls": [
+        "用「连续 5 次失败」当唯一判据：本例在下游整体挂掉时跳了 8000 次，运维看到的是告警风暴而不是一次故障。",
+        "窗口设成 5 次：0.5% 抖动下窗口里出现 3 次失败的概率已经不可忽略，正常流量也会被误跳。"
+      ]
+    },
+    {
+      "title": "半开只放几个探测：20 个一起放，15 个失败，熔断器再也合不上",
+      "body": "熔断器跳闸 10 秒后要试探下游是否恢复，这一步叫半开。实测下游只能同时扛 5 个请求、每个要 2 秒：半开时一次放 3 个探测，3 个全部成功、熔断器闭合；一次放 20 个（等于没有并发限制），20 个里 15 个失败，闭合状态为否，又被打回打开。\n\n原因是探测本身就是负载：下游刚恢复时余量最小，一次放 20 个并发、超过它能扛的 5 个，探测必然失败，于是「已恢复」被误判成「还没恢复」，熔断器在打开与半开之间来回震荡，实际可用性比不熔断还差——因为每次震荡都会给下游补一刀。\n\n判据：半开允许的并发要显式配置，通常 1~5 个或一个百分比，绝不能等于线程池大小；探测请求走和正常请求一样的超时与重试策略（不能带重试）；达到成功阈值才闭合，任何一个探测失败就立刻回到打开并重新计时。",
+      "code": "\n\"\"\"半开: 恢复瞬间同时放几个探测。下游只能同时扛 5 个, 超了就算失败。\"\"\"\nCAP = 5\nDOWN_MS = 2000\nPOOL = 20\nTICK = 10\nHORIZON = 60000\nOPEN_MS = 10000\n\n\ndef sim(probe_limit):\n    free_at = [0] * POOL\n    inflight = []\n    sent = failed = 0\n    closed = False\n    probes_left = probe_limit\n    for t in range(0, HORIZON, TICK):\n        inflight = [x for x in inflight if x > t]\n        for i in range(POOL):\n            if free_at[i] <= t:\n                free_at[i] = 0\n        if closed or t < OPEN_MS:\n            continue\n        allow = min(sum(1 for v in free_at if v == 0), probes_left)\n        for i in range(POOL):\n            if allow <= 0:\n                break\n            if free_at[i] == 0:\n                free_at[i] = t + DOWN_MS\n                sent += 1\n                allow -= 1\n                probes_left -= 1\n                inflight.append(t + DOWN_MS)\n                if len(inflight) > CAP:\n                    failed += 1\n                elif probes_left <= 0:\n                    closed = True\n    return sent, failed, closed\n\n\nfor lim in (3, 20):\n    s, f, c = sim(lim)\n    print(\"半开放 %2d 个: 打到下游 %2d 个, 其中失败 %2d 个, 熔断器闭合=%s\"\n          % (lim, s, f, \"是\" if c else \"否\"))\n",
+      "codeLang": "python",
+      "tips": [
+        "半开期要限流不要限时：给探测一个固定的并发额度，比给它一个时间窗更容易推理。",
+        "探测成功阈值通常取「连续 N 次成功」而不是「成功率过半」，前者不会被一次抖动带偏。",
+        "半开期间的请求要么走探测、要么直接拒绝，不要一部分探测一部分正常放行，那等于没有半开。"
+      ],
+      "pitfalls": [
+        "半开时直接放全部线程：本例 20 个并发里 15 个失败，熔断器永远合不上，服务在「打开-半开」之间死循环。",
+        "探测请求带重试：下游没恢复时，3 个探测会放大成 9 次调用，把刚有的一点余量又打光。"
+      ]
+    },
+    {
+      "title": "真实故障：下游抖了一下，重试把它拖成两小时",
+      "body": "下游 50% 失败时，调用方配 3 次重试：第 1 次 1000 次/s、第 2 次 500、第 3 次 250、第 4 次 125，下游总共承受 1875 次/s，是正常流量的 1.88 倍，而成功率只从 50% 抬到 93.75%，剩下 62.5 次/s 依然失败。再加一条「重试量不超过正常流量 10%」的预算，100 次/s 的预算只够覆盖 20% 的失败请求，等价于 0.20 轮重试——重试次数和重试预算天然打架，必须先算再配。\n\n真实故障的形态是：值班同学看到调用方大量 5xx，第一反应是「下游不稳，加超时、加重试、把线程池调大」，跳过了「现在打到下游的流量里，有多少是我自己重试放大出来的」这一步。1.88 倍的重试叠加线程池扩容，把下游一次 30 秒的抖动拖成两小时。\n\n熔断在这里的作用是**掐断放大器**：跳闸后重试也一并被拒，下游拿到的流量立刻降到探测级别，它才有余量恢复。判据：先比下游入口 QPS 与调用方请求量，比值大于 1 就说明有放大，此时加任何重试都是在帮倒忙。",
+      "code": "\n\"\"\"重试放大: 3 次重试, 下游 50% 失败。\"\"\"\nQPS = 1000\nFAIL = 0.5\nRETRIES = 3\n\ntotal = 0.0\nfor attempt in range(RETRIES + 1):\n    reaching = QPS * (FAIL ** attempt)\n    total += reaching\n    print(\"第 %d 次尝试: %8.1f 次/s, 其中失败 %8.1f\" % (attempt + 1, reaching, reaching * FAIL))\nsucc = QPS * (1 - FAIL ** (RETRIES + 1))\nprint(\"下游总承受 %.1f 次/s, 放大 %.2f 倍\" % (total, total / QPS))\nprint(\"最终成功率 %.4f, 仍有 %.1f 次/s 失败\" % (succ / QPS, QPS - succ))\n\nprint()\nprint(\"加重试预算: 重试量不超过正常流量的 10%\")\nbudget = QPS * 0.1\nprint(\"预算 %.0f 次/s, 而失败量 %.0f 次/s, 只够重试 %.1f%% 的失败请求\"\n      % (budget, QPS * FAIL, 100.0 * budget / (QPS * FAIL)))\nprint(\"等价于最多 %.2f 轮重试\" % (budget / (QPS * FAIL)))\n",
+      "codeLang": "python",
+      "tips": [
+        "重试只对「偶发、无状态、幂等」的失败有意义：下游整体不可用时，重试是纯粹的流量放大器。",
+        "重试要带预算（如不超过正常流量的 10%）并配合退避与抖动，否则重试会在同一时刻二次打满。",
+        "熔断、超时、重试三者的顺序是：先超时兜住单次耗时，再熔断掐断整体流量，最后才轮到重试处理残余。"
+      ],
+      "pitfalls": [
+        "看到下游报错就加重试：本例 3 次重试把下游压力放大到 1.88 倍，成功率只从 50% 抬到 93.75%。",
+        "把线程池调大当解法：线程池越大，等超时的线程越多，故障时堆积的队列越长，恢复后的一次性冲击越猛。",
+        "熔断阈值配得比下游超时还宽松：等熔断器数够失败样本，调用方线程早就被占满了。"
+      ]
+    }
+  ]
+}

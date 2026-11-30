@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.2.1.001",
+  "sections": [
+    {
+      "title": "进程持表和地址空间，线程只持栈",
+      "body": "进程是资源的**所有者**，线程只是**执行流**：地址空间（页表）、fd 表、信号处理、当前目录、环境变量都归进程；线程独占的只有栈、寄存器上下文和线程局部存储。\n\n| 观察项 | 3 个线程之间 | 子进程 |\n|---|---|---|\n| `os.getpid()` | 只有 1 个值 | 新 pid，`ppid` 指回父进程 |\n| `threading.get_ident()` | 3 个不同值 | — |\n| 往同一个列表 append | 3000 条，主进程可见 | 只看到自己那 1 条 |\n| `os.open()` 同一文件 | 与主线程同一个 fd | fd=4（父进程是 3） |\n\n最后一行最关键：fd 是**进程级表里的槽位号**，同一个文件在两个进程里落在不同槽位，父进程的 3 号槽子进程看不见。所谓「线程共享内存」，准确说法是**共享同一地址空间和同一张 fd 表**——一个线程 `seek()` 之后，另一个线程的 `read()` 会从错位的偏移继续读，这种 bug 只在多线程下复现。\n\n退出状态也是进程级的：由父进程回收（`exitcode`），线程没有独立退出状态，随进程一起消失——排查线程问题时能拿到的只有栈。",
+      "code": "import os, threading, multiprocessing as mp, tempfile, shutil\n\ndef child_list(shared):\n    shared.append(\"child\")\n    print(\"  child  pid=%d ppid=%d list_len=%d\" % (os.getpid(), os.getppid(), len(shared)), flush=True)\n\ndef child_fd(path):\n    fd = os.open(path, os.O_CREAT | os.O_RDWR)\n    print(\"  child  same file opened -> fd=%d\" % fd, flush=True)\n    os.close(fd)\n\ndef main():\n    d = tempfile.mkdtemp(prefix=\"proc_\")\n    try:\n        print(\"parent pid=%d ppid=%d\" % (os.getpid(), os.getppid()), flush=True)\n\n        seen = []\n        def worker():\n            seen.append((os.getpid(), threading.get_ident()))\n        ts = [threading.Thread(target=worker) for _ in range(3)]\n        for t in ts: t.start()\n        for t in ts: t.join()\n        print(\"3 threads: distinct pid=%d, distinct tid=%d\"\n              % (len({p for p, _ in seen}), len({i for _, i in seen})), flush=True)\n\n        shared = []\n        def appender():\n            for _ in range(1000):\n                shared.append(1)\n        ts = [threading.Thread(target=appender) for _ in range(3)]\n        for t in ts: t.start()\n        for t in ts: t.join()\n        print(\"3 threads x 1000 appends -> parent list_len=%d\" % len(shared), flush=True)\n\n        own = []\n        p = mp.Process(target=child_list, args=(own,))\n        p.start(); p.join()\n        print(\"after child exit -> parent list_len=%d (child appended to its own copy)\" % len(own), flush=True)\n\n        f = os.path.join(d, \"shared.txt\")\n        pfd = os.open(f, os.O_CREAT | os.O_RDWR)\n        print(\"parent same file opened -> fd=%d\" % pfd, flush=True)\n        p = mp.Process(target=child_fd, args=(f,))\n        p.start(); p.join()\n        os.close(pfd)\n    finally:\n        shutil.rmtree(d, ignore_errors=True)\n\nif __name__ == \"__main__\":\n    main()",
+      "codeLang": "python",
+      "tips": [
+        "判断一段逻辑能不能多线程跑，先看它操作的是进程级资源（fd、cwd、环境变量、信号）还是局部变量。",
+        "`os.chdir()` 是进程级的：一个线程改了工作目录，所有线程的相对路径全部跟着变。",
+        "子进程的 `ppid` 指回父进程 pid，父进程退出后会被重新挂到别的父进程下，别用 ppid 做长期标识。"
+      ],
+      "pitfalls": [
+        "线程里 `open()` 没关，漏掉的 fd 记在整个进程账上，报错时看不出是哪个线程干的。",
+        "把 `multiprocessing.Process` 的 target 写成 lambda 或局部函数，Windows 的 spawn 直接报 `AttributeError: Can't get local object`（实测），换成模块级函数即可。",
+        "以为「参数传进去就隔离了」：只要传的是同一个可变对象，两个线程改的就是同一份数据。"
+      ]
+    },
+    {
+      "title": "页表共享还是复制，直接决定创建与切换的代价",
+      "body": "差距不是「优化程度」，而是**要不要新建地址空间**：页表是共享还是复制。实测（本机 Python 3.12 / Windows，右侧代码）：\n\n- 线程 `create+join` **0.13~0.17 ms**，进程 **87~104 ms**，差 **570~830 倍**。Windows 上 `multiprocessing` 走 spawn：新起解释器、重新导入主模块——`if __name__` 那道护栏就是为此存在的。\n- 内存：100 个空闲线程每线程 **31~36 KB**（只有一个栈）；10 个空闲子进程每个 **约 19 MB**（整套解释器 + 独立地址空间）。\n- 线程间唤醒：两个 `Event` 往返 20000 次约 **0.4~0.7 s**，每次 **20~36 µs**，这是同一地址空间内只换栈和寄存器的量级。\n\n所以选型不是偏好：I/O 密集、频繁交换数据用线程（共享内存免序列化）；CPU 密集用进程（绕开 GIL）。反向代价也真实：进程间传 10 MB 数据要序列化复制，线程传引用是纳秒级——但共享引用带来了后面两节的同步问题。\n\n进程池必须复用也在这里：90 ms 进了请求路径，QPS 就被它封顶。",
+      "code": "import time, threading, multiprocessing as mp\nimport psutil\n\ndef noop():\n    pass\n\ndef sleeper():\n    time.sleep(30)\n\ndef report():\n    proc = psutil.Process()\n    base = proc.memory_info().rss\n    print(\"baseline rss=%.1f MB\" % (base / 1048576), flush=True)\n\n    t0 = time.perf_counter()\n    for _ in range(50):\n        t = threading.Thread(target=noop); t.start(); t.join()\n    t_thread = (time.perf_counter() - t0) / 50\n\n    t0 = time.perf_counter()\n    for _ in range(5):\n        p = mp.Process(target=noop); p.start(); p.join()\n    t_proc = (time.perf_counter() - t0) / 5\n    print(\"create+join: thread=%.3f ms  process=%.1f ms  ratio=%.0f x\"\n          % (t_thread * 1000, t_proc * 1000, t_proc / t_thread), flush=True)\n\n    threads = [threading.Thread(target=sleeper, daemon=True) for _ in range(100)]\n    for t in threads: t.start()\n    time.sleep(0.3)\n    per_thread = (proc.memory_info().rss - base) / 100\n    print(\"100 idle threads: per thread=%.0f KB\" % (per_thread / 1024), flush=True)\n\n    kids = [mp.Process(target=sleeper) for _ in range(10)]\n    for p in kids: p.daemon = True; p.start()\n    time.sleep(1.5)\n    total = sum(psutil.Process(p.pid).memory_info().rss for p in kids)\n    print(\"10 idle processes: per process=%.1f MB\" % (total / 10 / 1048576), flush=True)\n    for p in kids: p.terminate()\n    for p in kids: p.join()\n\n    a, b = threading.Event(), threading.Event()\n    def ping(n):\n        for _ in range(n):\n            b.wait(); b.clear(); a.set()\n    def pong(n):\n        for _ in range(n):\n            a.wait(); a.clear(); b.set()\n    b.set()\n    n = 20000\n    t1 = threading.Thread(target=ping, args=(n,)); t2 = threading.Thread(target=pong, args=(n,))\n    t0 = time.perf_counter()\n    t1.start(); t2.start(); t1.join(); t2.join()\n    dt = time.perf_counter() - t0\n    print(\"%d wakeups between 2 threads: %.0f ms, %.1f us each\" % (n, dt * 1000, dt / n * 1e6), flush=True)\n\nif __name__ == \"__main__\":\n    report()",
+      "codeLang": "python",
+      "tips": [
+        "估算并发方案先用这两个数打底：线程约 0.15 ms、进程约 90 ms；每秒要起上千个任务时，进程池必须复用而不是每次新建。",
+        "进程池传大数据时改传文件路径或共享内存，`chunksize` 太小会让序列化开销盖过计算。",
+        "`multiprocessing` 在 Windows 上必须把入口放进 `if __name__ == \"__main__\":`，否则子进程会重新导入主模块并递归启动。"
+      ],
+      "pitfalls": [
+        "用进程池「顺便共享一个全局字典」：子进程各有一份副本，父进程永远看不到修改（实测子进程 append 后父进程仍是 0 条）。",
+        "线程开太多：单线程看似只要几十 KB，但每个线程一个栈加调度开销，几千线程时切换和 GIL 争抢会把收益吃光。",
+        "把 90 ms 的进程创建放进请求处理路径，QPS 被这一个数字封顶，加机器也没用。"
+      ]
+    },
+    {
+      "title": "fd 表归进程所有，泄漏先从句柄数上看出来",
+      "body": "一个 `open()` 在 Windows 上占**两个**句柄（实测 300 个文件把句柄从 161 推到 761），Linux 上占一个 fd 槽位；这张表归进程，**不存在「每个线程几个 fd」**。所以线程漏掉的 fd 记在整个进程头上：等服务报 `[Errno 24] Too many open files` 时，出错处和当初打开的线程毫无关系。\n\n- 300 个文件开完不关：fd 号 **3 → 302**，句柄 **161 → 761**（+600，每文件 2 个）\n- 同样 300 个用 `with` 打开：句柄停在 **162**\n- 一直开到崩：第 **8189** 次 `os.open` 抛 `OSError: Too many open files`，最后一个成功的 fd 是 **8191**（上限 8192），耗时 9.9 s\n\n定位顺序：先看句柄数是否随请求量单调上涨（Windows `psutil.Process().num_handles()`，Linux `/proc/<pid>/fd` 或 `lsof -p`），再看增长斜率与哪个接口的调用量吻合。别先怀疑内存泄漏：fd 泄漏的症状是「跑到第 N 个请求才崩、重启就好」，最容易被当成偶发故障。",
+      "code": "import gc, os, tempfile, shutil\nimport psutil\n\ndef handles():\n    p = psutil.Process()\n    if hasattr(p, \"num_handles\"):              # Windows\n        return p.num_handles()\n    return len(os.listdir(\"/proc/self/fd\"))    # Linux\n\nd = tempfile.mkdtemp(prefix=\"fd_\")\ntry:\n    base = handles()\n    print(\"baseline handles=%d\" % base, flush=True)\n\n    leaked = []\n    for i in range(300):\n        leaked.append(open(os.path.join(d, \"leak_%03d.txt\" % i), \"w\"))\n    now = handles()\n    print(\"300 files opened, never closed: handles=%d (delta=%+d, %.1f per file)\"\n          % (now, now - base, (now - base) / 300), flush=True)\n    print(\"their fd numbers: %d .. %d\" % (leaked[0].fileno(), leaked[-1].fileno()), flush=True)\n    for f in leaked: f.close()\n    leaked = None; gc.collect()\n    print(\"after close+gc: handles=%d\" % handles(), flush=True)\n\n    for i in range(300):\n        with open(os.path.join(d, \"ok_%03d.txt\" % i), \"w\") as f:\n            f.write(\"x\")\n    print(\"300 files opened with 'with': handles=%d\" % handles(), flush=True)\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "`psutil.Process().num_handles()`（Windows）与 `/proc/<pid>/fd`（Linux）是排查 fd 泄漏的第一手段，比看内存快得多。",
+        "临时文件、socket、数据库连接、`subprocess.Popen` 的管道都算 fd，都要 `with` 或 `finally: close()`。",
+        "连接池的上限也是 fd 上限的一部分：8192 里已经被池子占掉的槽位，业务代码看不见。"
+      ],
+      "pitfalls": [
+        "`open(p).read()` 把返回值丢掉靠 GC 回收，CPython 恰好会关，换个实现或出现循环引用时就不一定了。",
+        "只关进程、忘了 `subprocess.Popen` 的 `stdout` 管道，父进程等子进程时管道缓冲区写满，两边一起挂住。",
+        "fd 上限不只有 8192：Linux `ulimit -n` 常被调到 65535，同一份代码在开发机和线上报错的时机完全不同。"
+      ]
+    },
+    {
+      "title": "GIL 保护解释器内部，不保护你的读-改-写",
+      "body": "「有 GIL 就不会有竞态」是最常见的错误结论。GIL 只保证同一时刻一个线程执行字节码，**不保证一段逻辑不被切开**；切换检查发生在循环回边和函数调用处，窗口宽度由代码形状决定。\n\n| 写法 | 期望 | 实测（单次） | 丢失 |\n|---|---|---|---|\n| `total += 1` 紧循环 | 40000 | 40000 | 0 |\n| 读 → `time.sleep(0)` → 写 | 40000 | 5162 | 34838 |\n| 同上，外面加 `Lock` | 40000 | 40000 | 0 |\n\n第二行丢了约 **87%** 的更新：A 读到旧值后让出 GIL，B 读到同一个旧值写回 +1，A 再写回 +1，两次增加合并成一次。危险的不是 `sleep(0)`，而是它代表的**任何会让出 GIL 的调用**：查 Redis、发 HTTP 都在这条路径上。第一行没问题只是窗口窄到 40000 次里撞不上，本质是**靠运气**。\n\n修法：`with lock` 只包内存操作；`queue.Queue` 把共享状态改成消息传递；要 CPU 并行就换进程加 `multiprocessing.Value`。",
+      "code": "import threading, time\n\ntotal = 0\nlock = threading.Lock()\n\ndef tight(n):\n    global total\n    for _ in range(n):\n        total += 1\n\ndef yielding(n):\n    global total\n    for _ in range(n):\n        cur = total\n        time.sleep(0)          # 这里代表任何会让出 GIL 的调用：查库、读文件、发请求\n        total = cur + 1\n\ndef locked(n):\n    global total\n    for _ in range(n):\n        with lock:\n            cur = total\n            time.sleep(0)\n            total = cur + 1\n\ndef trial(fn, threads=8, per=5000):\n    global total\n    total = 0\n    ts = [threading.Thread(target=fn, args=(per,)) for _ in range(threads)]\n    t0 = time.perf_counter()\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return total, time.perf_counter() - t0\n\nexpected = 8 * 5000\nfor name, fn in ((\"tight +=\", tight), (\"yield inside\", yielding), (\"yield + lock\", locked)):\n    got, dt = trial(fn)\n    print(\"%-13s expected=%d got=%-6d lost=%-6d (%.2f s)\"\n          % (name, expected, got, expected - got, dt), flush=True)",
+      "codeLang": "python",
+      "tips": [
+        "临界区里只放内存操作；把 I/O 放进锁内，等于用一个线程的速度服务所有请求。",
+        "怀疑竞态时先试着把窗口拉大：在读写之间插一个 `time.sleep(0)`，能稳定复现的才是真竞态。",
+        "`list.append`、`dict[k] = v` 这类单步操作在 CPython 里是原子的，但「先判断再写入」永远不是。"
+      ],
+      "pitfalls": [
+        "以为加了 `Lock` 就安全：锁只保护 `with` 里的那几行，跨多个方法的「检查-再操作」照样互相穿插。",
+        "把 `+=` 当成一个原子操作：它是读、加、写三步，中间换成任何函数调用都会暴露。",
+        "用 `threading.local()` 想绕开共享问题，结果每个线程各存一份，汇总时忘了合并。"
+      ]
+    },
+    {
+      "title": "死锁的可复现形态：两把锁反序获取",
+      "body": "死锁不需要复杂代码：两把锁、两个线程、相反的获取顺序。实测 t1 先拿 A 再等 B，t2 先拿 B 再等 A，3 秒后完成 **0/2** 个线程，两个都还活着、都卡在 `acquire` 上。\n\n这类故障最难的是**没有异常、没有日志**：进程活着、CPU 接近 0、接口全超时，外面看一切正常。定位只能靠「把栈打出来」，加 `print` 没用——卡住的线程根本没机会执行到那行。`faulthandler.dump_traceback_later(2.0, exit=False)` 在 2 秒后把所有线程栈打到 stderr（实测输出 `Timeout (0:00:02)!`，两个栈顶都停在 `with second:`），环在哪里一眼看出。\n\n预防比定位便宜：给锁**编号**，所有线程按同一顺序获取；用 `acquire(timeout=1)` 把死锁变成可观测的超时；能不嵌套就不嵌套。线程死锁与进程死锁机制相同（等待环），区别是进程死锁还能 `kill -9` 清场，线程死锁会把整个进程拖住。",
+      "code": "import faulthandler, threading, time\n\nA, B = threading.Lock(), threading.Lock()\ndone = []\n\ndef worker(name, first, second):\n    with first:\n        time.sleep(0.2)\n        with second:            # 两个线程在这里各等对方那一把 -> 等待环\n            done.append(name)\n\ndef main():\n    t1 = threading.Thread(target=worker, args=(\"t1\", A, B), daemon=True)\n    t2 = threading.Thread(target=worker, args=(\"t2\", B, A), daemon=True)\n    t1.start(); t2.start()\n    faulthandler.dump_traceback_later(2.0, exit=False)   # 2 秒后把每个线程的栈打到 stderr\n    t1.join(1.5); t2.join(1.5)\n    faulthandler.cancel_dump_traceback_later()\n    print(\"after 3 s: finished=%d of 2\" % len(done), flush=True)\n    print(\"still alive=%s\" % [t.name for t in (t1, t2) if t.is_alive()], flush=True)\n\nmain()",
+      "codeLang": "python",
+      "tips": [
+        "所有多锁场景先定一个全局获取顺序（按地址、按层级、按编号），写进注释，review 时专门检查。",
+        "`faulthandler.dump_traceback_later()` 也能在线上用信号触发（`faulthandler.register(SIGUSR1)`），卡死时不用重启就能取栈。",
+        "`py-spy dump --pid` 之类的工具读的是同一份线程栈，排查思路与这里一致。"
+      ],
+      "pitfalls": [
+        "两把锁反序只在「双方都拿到第一把」时才死锁，压测几千次可能一次都不出现，上线后才爆。",
+        "用 `daemon=True` 让卡死的线程随主线程一起退出，看起来问题消失了，其实那步业务逻辑从来没执行过（实测 finished=0）。",
+        "把 `acquire()` 换成 `acquire(timeout=1)` 却不处理超时分支，等于把死锁变成了静默丢数据。"
+      ]
+    }
+  ]
+}

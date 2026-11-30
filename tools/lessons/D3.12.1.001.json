@@ -1,0 +1,82 @@
+{
+  "kp_id": "D3.12.1.001",
+  "sections": [
+    {
+      "title": "打开 .git 看分支：它只是 refs/heads 下 41 字节的文件",
+      "body": "仓库里没有「分支对象」这种东西。`git branch` 只做一件事：往 `.git/refs/heads/` 写一个文件，内容是 40 位哈希加一个换行，正好 41 字节。实测一个刚提交过的仓库：`refs/heads/main` 的内容就是那次提交的哈希，`wc -c` 得 41；`HEAD` 的内容是 `ref: refs/heads/main`，它是指向引用的引用，本身不存历史。\n\n于是「切分支」= 改写 HEAD 这一个文件（`git symbolic-ref HEAD` 读回 `refs/heads/main`）；「造 50 个分支」= 写 50 个 41 字节的文件，`git count-objects -v` 的对象数从 3 到 3，一个新对象也没产生。分支便宜到可以随手开，因为它只是入口，重的是入口背后那张对象图。\n\n游离 HEAD 是同一个模型的反面：`git switch --detach` 把 HEAD 文件从 `ref: ...` 换成裸哈希，`git rev-parse --abbrev-ref HEAD` 立刻返回 `HEAD` 而不是分支名。此时你提交的东西没有任何引用指着它，HEAD 一走就只剩 reflog —— 这是「我明明写完也提交了，代码却不见了」最常见的一类事故。",
+      "code": "# 分支是什么: 打开 .git 看两个文件\nR=$(mktemp -d); cd \"$R\"\ngit init -q -b main .\ngit config user.email t@e; git config user.name t\necho a > f.txt; git add f.txt; git commit -qm \"c1: init\"\necho \"refs/heads 目录: $(ls .git/refs/heads)\"\necho \"refs/heads/main 内容: $(cat .git/refs/heads/main)\"\necho \"refs/heads/main 字节数: $(wc -c < .git/refs/heads/main)\"\necho \"HEAD 内容: $(cat .git/HEAD)\"\necho \"symbolic-ref HEAD: $(git symbolic-ref HEAD)\"\necho \"--- 再造 50 个分支, 看对象数\"\nB=$(git count-objects -v | sed -n 's/^count: //p')\nfor i in $(seq 1 50); do git branch \"b$i\"; done\nA=$(git count-objects -v | sed -n 's/^count: //p')\necho \"对象数: $B -> $A\"\necho \"refs/heads 文件数: $(ls .git/refs/heads | wc -l)\"\necho \"b1 字节数: $(wc -c < .git/refs/heads/b1)\"\necho \"--- 游离 HEAD\"\ngit switch -q --detach HEAD\necho \"HEAD 内容: $(cat .git/HEAD)\"\necho \"abbrev-ref HEAD: $(git rev-parse --abbrev-ref HEAD)\"\ncd /; rm -rf \"$R\"\n",
+      "codeLang": "bash",
+      "tips": [
+        "`git branch` 只是写文件，所以几乎瞬时；别用「分支开太多会不会拖慢仓库」当理由压制分支使用。",
+        "判断自己在不在分支上：`git symbolic-ref HEAD` 成功就是分支，失败（返回 `HEAD` 哈希）就是游离状态。",
+        "`git switch -c 新名` 一次写两个 41 字节文件：新建的 `refs/heads/新名` 和改写后的 `HEAD`，没有别的动作。"
+      ],
+      "pitfalls": [
+        "在游离 HEAD 上提交完就 `git switch main`：新提交从 `git log` 里消失，只剩 reflog，新人常以为提交失败又重做一遍。",
+        "手写 `echo <哈希> > .git/refs/heads/x` 造分支时多打一个回车或少了字符，git 会报 `not a valid object name`，仓库里留下一个坏引用。"
+      ]
+    },
+    {
+      "title": "提交只认 parent：分支是可达子图的入口",
+      "body": "Git 存的每个提交都是完整快照，历史形状却由提交里的 `parent` 字段决定。`git log` 不遍历全部提交，它从引用出发沿 parent 往上走，走到的就是你能看见的。\n\n9 个提交、3 个引用的模型里：main 可达 7 个、feature 3 个、wip 3 个；把 feature 从 `c3` 改名成 `e5`，提交对象数还是 9 —— 引用改写不产生对象；删掉 wip 引用后 `w8`、`w9` 变成不可达，`git log` 只剩 7 条，可对象目录里躺着 9 个提交，差 2 个。\n\n两条推论决定了后面所有操作：① `git merge-base` 就是两边祖先集的交集里「没有谁是别人祖先」的提交，它等于对方 tip 就能快进；② 所有「提交丢了」的事故都是「从任何引用都走不到」，而不是对象被删 —— 对象还在，缺的是入口。reflog 也算一个入口，这才是误删还能救回来的原因。",
+      "code": "\"\"\"把 9 个提交画成对象图: 分支就是一个 名字 -> 哈希 的映射。\"\"\"\n\nCOMMITS = {\n    \"a1\": ([], \"init\"),\n    \"b2\": ([\"a1\"], \"feat: 列表页\"),\n    \"c3\": ([\"b2\"], \"feat: 分页\"),\n    \"d4\": ([\"a1\"], \"fix: 首页文案\"),\n    \"e5\": ([\"d4\"], \"fix: 文案 2\"),\n    \"f6\": ([\"c3\", \"e5\"], \"merge feat -> main\"),\n    \"g7\": ([\"f6\"], \"docs: README\"),\n    \"w8\": ([\"a1\"], \"wip: 草稿\"),\n    \"w9\": ([\"w8\"], \"wip: 草稿 2\"),\n}\n\n\ndef reach(tip):\n    \"\"\"从某个提交沿 parent 往上走: 走到的集合就是 git log 能看见的东西。\"\"\"\n    out, stack = [], [tip]\n    while stack:\n        h = stack.pop()\n        if h in out:\n            continue\n        out.append(h)\n        stack.extend(COMMITS[h][0])\n    return out\n\n\ndef merge_base(x, y):\n    \"\"\"merge-base: 两边祖先集的交集里, 没有任何一个是另一个的祖先。\"\"\"\n    common = set(reach(x)) & set(reach(y))\n    return sorted(c for c in common if not any(c in reach(o) for o in common if o != c))\n\n\nREFS = {\"main\": \"g7\", \"feature\": \"c3\", \"wip\": \"w9\"}\n\nprint(\"总共 %d 个提交对象, %d 个分支\" % (len(COMMITS), len(REFS)))\nfor name in (\"main\", \"feature\", \"wip\"):\n    print(\"  %-8s -> %s  可达 %d 个提交\" % (name, REFS[name], len(reach(REFS[name]))))\n\nprint()\nfor x, y in ((\"main\", \"feature\"), (\"main\", \"wip\")):\n    mb = merge_base(REFS[x], REFS[y])\n    ff = mb == [REFS[y]]\n    print(\"merge-base(%s, %s) = %s  %s\"\n          % (x, y, \",\".join(mb), \"等于对方 tip, 快进即可\" if ff else \"不是对方 tip, 要造双亲提交\"))\n\nprint()\nprint(\"把 feature 这个引用从 c3 改成 e5: 一次改名, 提交对象还是 %d 个\" % len(COMMITS))\nREFS[\"feature\"] = \"e5\"\nprint(\"此时三个引用指向: %s\" % \" \".join(\"%s=%s\" % (k, REFS[k]) for k in sorted(REFS)))\n\ndel REFS[\"wip\"]\nalive = sorted({h for t in REFS.values() for h in reach(t)})\ndead = sorted(h for h in COMMITS if h not in alive)\nprint()\nprint(\"删掉 wip 引用后, 分支能走到的提交: %s\" % \",\".join(alive))\nprint(\"变成不可达的提交: %s\" % (\",\".join(dead) or \"无\"))\nprint(\"git log 里数得到的条数 = %d, 对象目录里还有 %d 个提交, 差 %d 个\"\n      % (len(alive), len(COMMITS), len(dead)))\n",
+      "codeLang": "python",
+      "tips": [
+        "`git log --all` 才是所有引用的并集；只看默认的 `git log`（HEAD）会漏掉别的分支，看起来像丢了提交。",
+        "对象还在但不可达时，`git fsck --unreachable` 能列出来，`git branch rescue <哈希>` 一步救回。",
+        "判断一个提交会不会丢只看一件事：还有没有引用（分支、tag、stash、reflog）指着它。"
+      ],
+      "pitfalls": [
+        "以为 `git branch -d` 会删提交：它只删那个 41 字节的文件，提交对象原样躺着，`git fsck` 还能捞出来。",
+        "以为 `git gc` 会清掉所有不可达提交：默认要等 reflog 过期；一旦加上 `--prune=now`，回收就是不可逆的（见 rebase 一节的实测）。"
+      ]
+    },
+    {
+      "title": "merge-base 是对方 tip 就快进，否则造一个双亲提交",
+      "body": "合并的判定只有一句：`merge-base(main, feat)` 是否等于 `feat` 的 tip。\n\n情形一（main 没动过）：merge-base 就是 feat tip，`git merge --ff-only` 把 main 那个 41 字节文件换成 feat 的 tip，提交数 1 变 3，可新 tip 的 `parent` 行数是 1 —— 那 2 个提交本来就是 feat 造的，快进只挪指针，不造合并提交，历史保持一条直线，事后看不出这里曾经分叉过。\n\n情形二（main 自己也提交了）：merge-base 不再是 feat tip，git 必须造一个新提交同时记住两条线，`parent` 行数 2，提交数 4 变 6。这个双亲提交就是「分支边界」的唯一物证。\n\n取舍：`--no-ff` 强制造合并提交，换来一次功能合并的边界，之后 `git revert -m 1` 能整块回滚；默认快进省掉一个提交，代价是边界消失，回滚一个功能得逐条挑提交。这条该由「回滚粒度」决定，而不是由命令默认值决定。",
+      "code": "# 同一个 feat, 两种时机: 快进 与 三方合并\nR=$(mktemp -d); cd \"$R\"\ngit init -q -b main .; git config user.email t@e; git config user.name t\necho base > f.txt; git add f.txt; git commit -qm c1\ngit switch -q -c feat\necho f1 >> f.txt; git commit -q -am f1\necho f2 >> f.txt; git commit -q -am f2\ngit switch -q main\necho \"== 情形一: main 没动过\"\necho \"合并前 main=$(git rev-parse --short main) 提交数=$(git rev-list --count HEAD)\"\ngit merge -q --ff-only feat\necho \"合并后 main=$(git rev-parse --short main) 提交数=$(git rev-list --count HEAD)\"\necho \"新 tip 的 parent 行数=$(git cat-file -p HEAD | grep -c '^parent')\"\necho \"== 情形二: main 自己也提交了\"\necho m1 > g.txt; git add g.txt; git commit -qm c2\ngit switch -q feat; echo f3 >> f.txt; git commit -q -am f3; git switch -q main\nif [ \"$(git merge-base main feat)\" = \"$(git rev-parse feat)\" ]; then\n  echo \"merge-base 等于 feat tip: 能快进\"\nelse\n  echo \"merge-base 不等于 feat tip: 必须造合并提交\"\nfi\necho \"合并前提交数=$(git rev-list --count HEAD)\"\ngit merge -q --no-edit feat\necho \"合并后提交数=$(git rev-list --count HEAD) 新 tip 的 parent 行数=$(git cat-file -p HEAD | grep -c '^parent')\"\necho \"两个 parent 分别是 $(git rev-parse --short HEAD^1) 与 $(git rev-parse --short HEAD^2)\"\ncd /; rm -rf \"$R\"\n",
+      "codeLang": "bash",
+      "tips": [
+        "`git merge --ff-only` 是一次安全检查：main 已经前进过时会直接失败，比事后发现一个意料外的合并提交便宜。",
+        "`git revert -m 1 <合并提交>` 回滚的是「把 feat 并进来」这个动作，不是 feat 里某一条改动；`-m` 选主line。",
+        "冲突时真正的比对基准是 merge-base 那个提交，不是 `HEAD`；`git diff $(git merge-base a b) b` 才是「这一支改了什么」。"
+      ],
+      "pitfalls": [
+        "对已经快进合并的分支再 `git revert`：你回滚的是 feat 自己的提交，不是合并动作，后续基于 feat 的提交会跟着一起被撤掉。",
+        "把 `git pull` 当纯快进用：默认配置下它会造出 `Merge branch 'main' of ...` 这类合并提交，历史里全是边界消失后的噪音。"
+      ]
+    },
+    {
+      "title": "rebase 换个 parent 就换哈希：旧提交只剩 reflog 兜着",
+      "body": "rebase 不移动提交，它把每个提交的改动在目标提交上重新应用一遍，造出全新提交。哈希由 tree、parent、message、时间戳一起算出，parent 变了哈希必变。\n\n实测：feat 上 2 个提交、main 前进 1 个，`git rebase main` 之后 feat 的提交数 3 变 4，tip 换成了另一个哈希，`git branch --contains <旧 tip>` 返回 0 个分支 —— 旧提交从所有引用都走不到了。它们并没有消失：`git reflog feat` 里还留着旧 tip 那一行，`git cat-file -t` 仍返回 `commit`；但执行 `git reflog expire --expire=now --all` 加 `git gc --prune=now` 之后，`git cat-file -t` 直接变成 `fatal: could not get object info`。`gc.reflogExpireUnreachable` 未设置时默认 30 天，过了这个窗口就真没了。\n\n所以 rebase 前先 `git branch backup`，或至少记下 `git rev-parse HEAD`。别人已经 pull 过的分支不要 rebase：他们本地提交仍挂在旧哈希上，再 push 会把两条线一起带回来。",
+      "code": "# rebase 之后, 旧提交去哪了\nR=$(mktemp -d); cd \"$R\"\ngit init -q -b main .; git config user.email t@e; git config user.name t\necho a > f.txt; git add f.txt; git commit -qm c1\ngit switch -q -c feat\necho f1 >> f.txt; git commit -q -am f1\necho f2 >> f.txt; git commit -q -am f2\nOLD=$(git rev-parse feat)\ngit switch -q main; echo m1 > g.txt; git add g.txt; git commit -qm c2\ngit switch -q feat\necho \"rebase 前: 提交数=$(git rev-list --count HEAD) tip=$(git rev-parse --short feat)\"\ngit rebase -q main\necho \"rebase 后: 提交数=$(git rev-list --count HEAD) tip=$(git rev-parse --short feat)\"\necho \"旧 tip 还是某个分支的祖先吗: $(git branch --contains \"$OLD\" | wc -l) 个分支\"\necho \"旧 tip 对象还在吗: $(git cat-file -t \"$OLD\")\"\necho \"reflog 里提到旧 tip 的行数: $(git reflog feat | grep -c \"$(git rev-parse --short \"$OLD\")\")\"\necho \"reflog 过期策略: $(git config --get gc.reflogExpireUnreachable || echo '未设置, 默认 30 天')\"\ngit reflog expire --expire=now --all\ngit gc --prune=now -q\necho \"过期+gc 之后读旧 tip: $(git cat-file -t \"$OLD\" 2>&1 | head -1)\"\ncd /; rm -rf \"$R\"\n",
+      "codeLang": "bash",
+      "tips": [
+        "rebase 前 `git branch backup-日期` 是最便宜的保险；reflog 不是引用，会被 gc 清掉。",
+        "只在没推送过的本地分支上 rebase；公共分支用 `git revert` 或 merge，别用 force push 改历史。",
+        "`git rebase --abort` 只在冲突进行中有效；已经跑完的 rebase 只能用 `git reset --hard <分支>@{1}` 从 reflog 回退。"
+      ],
+      "pitfalls": [
+        "rebase 完发现丢提交，先跑了 `git gc`：reflog 一过期对象真的被回收，实测 `git cat-file -t` 直接 fatal，这时谁也救不回来。",
+        "在同事已 pull 的分支上 rebase 再 force push：他本地仍挂在旧哈希上，下一次 push 把旧线一起带回，历史里出现两份同一个改动。",
+        "`git rebase` 不带参数，在错的分支上执行，整段提交被搬到意想不到的位置；养成显式写 `git rebase <目标分支>`。"
+      ]
+    },
+    {
+      "title": "提交粒度决定 bisect 的步数：20 个小提交 5 次测试定位",
+      "body": "bisect 的代价只取决于候选区间能被砍几次。20 个提交、第 13 个引入 bug，`git bisect run` 实际只跑了 5 次测试就定位到 c13（log 里 `running` 行数 = 5）：19 个候选区间每问一次砍一半，2 的 5 次方 32 已经盖住 20。\n\n同样的 20 步改动压成 1 个提交：提交数 1，`git show --stat` 是 `20 files changed, 20 insertions(+)`，bisect 完全用不上，只能人工读 20 个文件的 diff 去找哪一步坏的 —— 这就是「大提交把成本推到出事那天」的具体形态。\n\n取舍要算清：小步提交的成本是 rebase 冲突次数、commit 噪声、每次提交都得可构建；收益是二分定位、`git revert` 定点回滚、`git log -S` 与 blame 能指到具体改动。另外 bisect 假设每个提交都能跑测试，中途提交「编译不过」的代码，bisect 撞上构建失败只能 skip，二分退化成线性扫。",
+      "code": "# 20 个小提交: bisect 几次测试能定位\nR=$(mktemp -d); cd \"$R\"\ngit init -q -b main .; git config user.email t@e; git config user.name t\nGOOD=\"\"\nfor i in $(seq 1 20); do\n  echo \"v$i\" > v.txt\n  if [ \"$i\" -ge 13 ]; then echo bug > bug.txt; fi\n  git add -A; git commit -qm \"c$i\"\n  if [ \"$i\" = 1 ]; then GOOD=$(git rev-parse HEAD); fi\ndone\ncat > t.py <<'PY'\nimport os\nraise SystemExit(1 if os.path.exists(\"bug.txt\") else 0)\nPY\necho \"提交数=$(git rev-list --count HEAD)\"\ngit bisect start > /dev/null 2>&1\ngit bisect bad HEAD > /dev/null 2>&1\ngit bisect good \"$GOOD\" > /dev/null 2>&1\ngit bisect run python t.py > log.txt 2>&1\nBAD=$(grep -m1 'is the first' log.txt | cut -d' ' -f1)\necho \"bisect 实际测试次数=$(grep -c running log.txt) 定位到=$(git show -s --format=%s \"$BAD\")\"\ngit bisect reset > /dev/null 2>&1\ncd /; rm -rf \"$R\"\necho \"== 对照: 同样 20 步改动压成 1 个提交\"\nR2=$(mktemp -d); cd \"$R2\"\ngit init -q -b main .; git config user.email t@e; git config user.name t\nfor i in $(seq 1 20); do echo \"v$i\" > \"f$i.txt\"; done\ngit add -A; git commit -qm \"all 20 steps\"\necho \"提交数=$(git rev-list --count HEAD)\"\ngit show --stat --oneline HEAD | tail -1\ncd /; rm -rf \"$R2\"\n",
+      "codeLang": "bash",
+      "tips": [
+        "`git bisect run` 的退出码语义：0 好、1 到 127 坏、125 跳过；测试脚本必须按这个约定返回，否则判定全错。",
+        "bisect 前先确认每个提交都能构建、能跑测试，不可测的提交会让二分退化。",
+        "5 次测试是二分的下界，不是 git 有多快；真正省时间的是「每个提交都能自动判好坏」这件事。"
+      ],
+      "pitfalls": [
+        "把一个功能的所有改动压成一个提交：bisect 只能告诉你「这 20 个文件里有一个错」，等于回到人工排查。",
+        "提交里混入编译不过的中间态，bisect 的探测一半白跑，最后还得靠人读 diff。",
+        "忘了 `git bisect reset`：仓库停在 detached HEAD 上，接着提交的东西没有分支接住。"
+      ]
+    }
+  ]
+}

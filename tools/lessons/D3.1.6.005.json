@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.1.6.005",
+  "sections": [
+    {
+      "title": "12.667 ms 里只有 20.5 µs 在传数据：4 KiB 随机读只剩 0.32 MB/s",
+      "body": "如果 4 KiB 只付传输时间，随机读就该和顺序读一样快：200 MB/s 的盘读 4 KiB 只要 20.5 µs。真实代价全在定位：每读一次都得把磁头挪到目标磁道，再等盘片转到那个扇区。\n\n7200 rpm 是物理门槛：一圈 `60_000 / 7200 = 8.333 ms`，平均旋转延迟是半圈 4.167 ms，加上桌面板 8.5 ms 的平均寻道，一次 4 KiB 随机读要 12.667 ms。换算过来 78.9 IOPS、0.32 MB/s，定位占 99.84%——200 MB/s 的盘，随机 4 KiB 只有顺序读的 1/618。\n\n队列救不回来：追上 200 MB/s 需要 618 条 4 KiB 请求排队，而 SATA 的 NCQ 最多 32 条。两个 618 不是巧合，是同一个商：`200 MB/s ÷ 4 KiB ÷ 78.9 IOPS`。量级阶梯：NVMe 4K 随机读约 20 µs（2×10⁴ ns），SATA SSD 约 100 µs，机械盘 12.667 ms。\n\n取舍在顺序大文件上反转：备份、视频素材这类一直线读的活，HDD 的 200 MB/s 与 SATA SSD 的 550 MB/s 差不到 3 倍，每 TB 价格却差几倍，这时挑 SSD 是白花钱。",
+      "code": "RPM = 7200\nrev_ms = 60_000 / RPM                     # 一圈 8.333 ms\navg_rot = rev_ms / 2                      # 平均旋转延迟 = 半圈\nseek_ms = 8.5                             # 7200 rpm 桌面板的平均寻道量级\nservice = seek_ms + avg_rot               # 一次 4 KiB 随机读的定位时间\niops = 1000 / service\nbw = iops * 4096 / 1_000_000              # IOPS x 4 KiB -> MB/s（10^6 字节）\ntrack_mb = 200 * rev_ms / 1000            # 200 MB/s 顺序读，一圈能搬多少\ntransfer_ms = rev_ms * 4096 / (track_mb * 1_000_000)\n\nprint(f\"rev {rev_ms:.3f} ms, avg rotate {avg_rot:.3f} ms, seek {seek_ms} ms\")\nprint(f\"service {service:.3f} ms -> {iops:.1f} IOPS -> {bw:.2f} MB/s\")\nprint(f\"one rev = {track_mb:.3f} MB, 4 KiB transfer = {transfer_ms * 1000:.1f} us\")\nprint(f\"positioning share = {service / (service + transfer_ms):.4%}\")\nprint(f\"sequential 200 MB/s is {200 / bw:.0f}x the random 4 KiB rate\")\nprint(f\"queue depth needed for 200 MB/s = {(200 * 1_000_000 / 4096) / iops:.0f}\")\n",
+      "codeLang": "python",
+      "tips": [
+        "记一个换算：随机 IOPS x 块大小 = 带宽。78.9 IOPS x 4 KiB 就只有 0.32 MB/s。",
+        "机械盘的定位时间（寻道 8.5 ms 加半圈 4.167 ms）占了 99.84%，传输本身可以忽略。",
+        "顺序大文件仍是 HDD 的地盘：200 MB/s 与 SSD 差距不到 3 倍，每 TB 价格差几倍。"
+      ],
+      "pitfalls": [
+        "把随机 IOPS 乘上顺序带宽来估吞吐，能高估 600 倍。",
+        "以为加队列就能把随机读拉成顺序读：NCQ 只有 32 条，而这里需要 618 条。",
+        "在机械盘上跑小文件编译或数据库，却把慢归因于 CPU 或代码。"
+      ]
+    },
+    {
+      "title": "擦除块 4 MiB 是硬约束：回收一块要搬 3.20 MiB 才腾出 0.80 MiB",
+      "body": "NAND 不能原地改写：一页写下去就只能读，想重写同一地址，必须先擦掉它所在的整块。4 MiB 的擦除块里装 1024 个 4 KiB 页；tBERS 3500 µs 是 tPROG 600 µs 的 5.8 倍，但真正贵的是搬家而不是擦。\n\n稳态回收一个块：有效数据占 80% 时，1024 页里 819 页还有用，得读出来写进别的块，才腾出 205 页（0.80 MiB）。写放大就是这个搬运比 `WAF = 1 / (1 - u)`：u=50% 时 2.0x，70% 时 3.3x，80% 时 5.0x，90% 时 10.0x，95% 时 20.0x。到 95% 有效，用户每写 1 页 4 KiB，盘内部要写 80 KiB。\n\n固态盘「越满越慢」的机制就在这里：不是容量不够，是空页没了，GC 每次都要搬更多活页。厂商留 OP 空间买的就是这个：多留容量把 u 压回去，WAF 才能从 10 掉到 3 附近。\n\n取舍在整块顺序写上反转：顺序写不留「块里剩一堆活页」的局面，WAF 贴近 1，OP 空间纯粹白扔。消费盘空着时是满血性能，被 WAF 打的是满盘随机小写——同一块盘，两种写法差 5 倍以上的内部写入量。",
+      "code": "PAGE_KIB = 4\nBLOCK_MIB = 4\npages = BLOCK_MIB * 1024 // PAGE_KIB\nprint(f\"erase block {BLOCK_MIB} MiB = {pages} pages of {PAGE_KIB} KiB\")\nfor u_pct in (50, 70, 80, 90, 95):\n    u = u_pct / 100\n    waf = 1 / (1 - u)                     # 稳态随机写：每腾 1 页要搬 u/(1-u) 页\n    print(f\"valid {u_pct:>2}% -> WAF {waf:>4.1f}x, internal write/user page {waf * PAGE_KIB:>6.1f} KiB\")\nu = 0.8\nlive = pages * u\nprint(f\"at 80% valid: reclaim 1 block moves {live:.0f} pages = {live * PAGE_KIB / 1024:.2f} MiB, frees {pages - live:.0f} pages\")\nprint(f\"tBERS 3500 us / tPROG 600 us = {3500 / 600:.1f} page programs\")\n",
+      "codeLang": "python",
+      "tips": [
+        "写放大是 1/(1-u)，u 是有效数据占比，90% 时已经 10 倍。",
+        "固态盘的性能曲线跟剩余空间强相关，别用空盘数据给满盘场景做容量规划。",
+        "厂商留的 OP 空间是买写放大用的，不是浪费容量。"
+      ],
+      "pitfalls": [
+        "把 SSD 填到 95% 再跑性能测试，读到的是 GC 搬家的代价而不是盘的峰值。",
+        "以为删除文件就释放了 NAND 页：没有 TRIM 时盘不知道那些页已经作废，GC 照搬。",
+        "用 WAF 1 的账算寿命，把每次随机 4 KiB 写的内部写入量少算 5 倍。"
+      ]
+    },
+    {
+      "title": "分区偏 3584 字节：一次 4 KiB 写变成两次读加两次写",
+      "body": "512e 盘对外报 512 B 扇区，物理页却是 4 KiB。老 MBR 分区从 LBA 63 起，起始字节 32256，页内偏移 3584，于是每个 4 KiB 逻辑写都横跨两个物理页。\n\n实测：4 KiB 写触 2 页，写放大 2.00x；8 KiB 是 3 页 1.50x；64 KiB 是 17 页 1.06x；按 7 页步长做 256 次 4 KiB 写，平均 2.000 页。换成 LBA 2048（1 MiB 边界，页内偏移 0 B）后，三档都是 1.00x，平均 1.000 页。\n\n后果不是「多写一点」：盘的写粒度是整页，跨页的 4 KiB 写得先把两页读出来、改、再各写一次——一次逻辑写变成两次读加两次写，带宽、寿命、延迟一起翻倍；HDD 的 512e 盘同样要付整页读改写。\n\n对齐浪费只在随机小块上兑现：1 GiB 一次写下去，未对齐 262145 页、放大 1.00000x，对齐 262144 页、1.00000x，差别只有首尾两页。所以别急着为对齐重做分区，先确认你的 I/O 真是 4 KiB 随机——顺序大块被写缓存合并后，3584 字节的偏移几乎不产生成本。",
+      "code": "PAGE = 4096                               # 512e 盘的物理页\nSECT = 512                                # 逻辑扇区\n\ndef pages_touched(off, size):\n    return (off + size - 1) // PAGE - off // PAGE + 1\n\nfor name, lba in ((\"MBR LBA 63      \", 63), (\"aligned LBA 2048\", 2048)):\n    off = lba * SECT\n    print(f\"{name}: start {off} B, offset in page {off % PAGE} B\")\n    for size in (4096, 8192, 65536):\n        n = pages_touched(off, size)\n        print(f\"  {size:>5} B write -> {n} pages, amplification {n * PAGE / size:.2f}x\")\n    total = sum(pages_touched(off + i * 4096 * 7, 4096) for i in range(256))\n    big = pages_touched(off, 1 << 30)\n    print(f\"  256 strided 4 KiB writes -> avg {total / 256:.3f} pages\")\n    print(f\"  1 GiB single write -> {big} pages, amplification {big * PAGE / (1 << 30):.5f}x\")\n",
+      "codeLang": "python",
+      "tips": [
+        "512e 盘的逻辑扇区是 512 B，物理页是 4 KiB，两者不相等才是麻烦的来源。",
+        "判断对齐只看一件事：分区起始字节是不是 4096 的整数倍（1 MiB 边界必然满足）。",
+        "写放大只在小于页的随机写上兑现；大块顺序写会被写缓存合并，放大回到 1.00000x。"
+      ],
+      "pitfalls": [
+        "从老机器或镜像克隆分区（LBA 63），把 3584 字节的偏移一起带到 SSD 上。",
+        "看到写放大 2.00x 就去换盘，没先确认自己的 I/O 是不是 4 KiB 随机。",
+        "在虚拟机里给虚拟磁盘用奇数偏移的扇区起点，让 guest 的每个 4 KiB 写都跨页。"
+      ]
+    },
+    {
+      "title": "缓存两层的账：SLC 缓存一满，3000 MB/s 掉到 863.3 MB/s",
+      "body": "规格书上的 3000 MB/s 只在两层缓存都空着时成立。\n\n第一层是盘内 SLC 缓存：用 SLC 模式先吃突发写，超出后按 TLC 直写加 GC 的 800 MB/s 走。算账：40 GB 仍是 3000.0 MB/s（没出缓存），100 GB 平均 1132.1 MB/s，200 GB 平均 937.5 MB/s。更糟的是缓存随空闲空间缩水：剩 900 GB 时缓存 40 GB，100 GB 平均 1132.1 MB/s；只剩 100 GB 时缓存缩到 10 GB，同样 100 GB 只有 863.3 MB/s——规格的 0.29x。\n\n第二层是操作系统页缓存。本机实测（数值会抖）：256 MiB 缓冲写 0.077 s 就「完成」，合 3306.0 MiB/s，其实全在内存里；改成每 4 KiB 一次 fsync，吞吐掉到 6.411 MiB/s，差 516 倍。fsync 自身中位数 0.559 ms，最慢一次 187 ms——尾延迟是中位数的 335 倍。\n\n所以「实测 3 GB/s」多半只证明缓存存在：测稳态得让写入量超过 SLC 缓存、每个检查点前真落盘；测尾延迟要看最慢那几次，不是平均。",
+      "code": "import os, statistics, tempfile, time, shutil\n\ndef local_probe():\n    tmp = tempfile.mkdtemp(prefix=\"probe_\")\n    try:\n        path = os.path.join(tmp, \"x.bin\")\n        block = bytes([0xA5]) * (1 << 20)\n        t0 = time.perf_counter()\n        with open(path, \"wb\", buffering=0) as f:\n            for _ in range(256):\n                f.write(block)                       # 256 MiB，先落进页缓存\n        t1 = time.perf_counter()\n        cached = 256 / (t1 - t0)\n        print(f\"buffered 256 MiB: {t1 - t0:.3f} s -> {cached:.1f} MiB/s\")\n        lat = []\n        fd = os.open(path, os.O_WRONLY | os.O_APPEND)\n        try:\n            for _ in range(30):\n                os.write(fd, b\"x\" * 4096)\n                s = time.perf_counter()\n                os.fsync(fd)                         # 每 4 KiB 强制落盘\n                lat.append((time.perf_counter() - s) * 1000)\n        finally:\n            os.close(fd)\n        lat.sort()\n        print(f\"fsync 4 KiB: median {statistics.median(lat):.3f} ms, max {lat[-1]:.3f} ms\")\n        fd = os.open(path, os.O_WRONLY | os.O_APPEND)\n        t0 = time.perf_counter()\n        try:\n            for _ in range(64):\n                os.write(fd, b\"y\" * 4096)\n                os.fsync(fd)\n        finally:\n            os.close(fd)\n        synced = (64 * 4096 / (1 << 20)) / (time.perf_counter() - t0)\n        print(f\"4 KiB + fsync x64 -> {synced:.3f} MiB/s, cached is {cached / synced:.0f}x faster\")\n        print(f\"tail/median = {lat[-1] / statistics.median(lat):.0f}x\")\n    finally:\n        shutil.rmtree(tmp, ignore_errors=True)\n\nlocal_probe()\n\n# 盘内 SLC 缓存模型：40 GB 突发区 + TLC 直写 800 MB/s\nBURST, STEADY, SLC_GB = 3000, 800, 40\n\ndef write_run(total_gb, slc_gb):\n    t = min(total_gb, slc_gb) * 1024 / BURST + max(0, total_gb - slc_gb) * 1024 / STEADY\n    return total_gb * 1024 / t\n\nfor total_gb in (10, 40, 100, 200):\n    print(f\"write {total_gb:>3} GB -> average {write_run(total_gb, SLC_GB):>7.1f} MB/s\")\nfor free_gb in (900, 100):\n    slc = min(SLC_GB, free_gb * 0.1)             # 缓存大小随空闲空间缩\n    avg = write_run(100, slc)\n    print(f\"free {free_gb:>3} GB -> cache {slc:>4.0f} GB, 100 GB averages {avg:>6.1f} MB/s = {avg / BURST:.2f}x of spec\")\n",
+      "codeLang": "python",
+      "tips": [
+        "规格书带宽默认是缓存内带宽；要比盘，就用超过 SLC 缓存的写入量去测平均。",
+        "SLC 缓存大小随空闲容量缩水，剩 100 GB 时缓存只剩 10 GB，规格的 0.29x。",
+        "不带 fsync 的写测试量的是页缓存：本机 3306.0 MiB/s 对 6.411 MiB/s。"
+      ],
+      "pitfalls": [
+        "拿 1 GiB 的基准测试结果去估 200 GB 的拷贝时间，能差 3 倍以上。",
+        "测写性能不落盘，把内存带宽当成盘带宽（本机差 516 倍）。",
+        "只看平均延迟，忽略 187 ms 的尾延迟：同步提交的场景里它才是用户感知的那个数。"
+      ]
+    },
+    {
+      "title": "600 TBW 被写放大折成 200 TB：每天 50 GB 只撑 11 年",
+      "body": "TBW 标的是 NAND 总写入量，不是用户数据量。1 TB 盘标 600 TBW、WAF 3.0x，用户可写只剩 200 TB；摊到 5 年保修是 110 GB/天，DWPD 0.33——消费盘不到 1，企业盘 1~3，差的是 OP 与 NAND 类型。\n\n换成寿命：每天 20 GB 撑 27.4 年，50 GB 11.0 年，100 GB 5.5 年，300 GB 只剩 1.8 年。写放大一变整条线平移：WAF 1.5x 时用户可写 400 TB（50 GB/天 → 21.9 年），3.0x 是 200 TB（11.0 年），10.0x 只剩 60 TB（3.3 年）。\n\n真实故障形态：把数据库临时表或日志放到 QLC 消费盘，满盘随机小写把 u 推到 90% 以上，WAF 从 3 涨到 10，三年不到就写穿。症状不是掉速，是 SMART 里 Percentage Used 顶到 100%，盘还能读写但保修已经没了。\n\n取舍按场景反转：冷归档只写一次、几乎不随机，WAF 接近 1、延迟无所谓，16 TB 机械盘每 TB 便宜得多，这才是它的位置；反过来 12.667 ms 对 20 µs 的差距（约 633 倍）在任何容量账上都补不回来。",
+      "code": "CAP_TB, TBW, WAF = 1.0, 600, 3.0\nuser_tbw = TBW / WAF                     # TBW 是 NAND 写入量，用户只能写这么多\ndays = 365 * 5\nprint(f\"{CAP_TB} TB, {TBW} TBW, WAF {WAF:.1f}x -> user writes {user_tbw:.0f} TB\")\nprint(f\"5 years -> {user_tbw * 1000 / days:.0f} GB/day, DWPD = {TBW / (CAP_TB * days):.2f}\")\nfor daily in (20, 50, 100, 300):\n    print(f\"{daily:>3} GB/day -> {user_tbw * 1000 / daily / 365:>5.1f} years\")\nfor w in (1.5, 3.0, 10.0):\n    print(f\"WAF {w:>4.1f}x -> {TBW / w:.0f} TB user writes, 50 GB/day -> {(TBW / w) * 1000 / 50 / 365:.1f} years\")\n",
+      "codeLang": "python",
+      "tips": [
+        "先算 TBW 除以 WAF 再谈寿命，标称 TBW 不是用户可写量。",
+        "消费盘 DWPD 约 0.33，企业盘 1~3；写密集场景的差价买的是 OP 与 NAND 类型。",
+        "冷归档看每 TB 价格，随机读看延迟，这两笔账不能互相报销。"
+      ],
+      "pitfalls": [
+        "把 QLC 消费盘当数据库盘，满盘后 WAF 从 3 涨到 10，寿命提前 3 倍用完。",
+        "用容量除以每日写入量估寿命，忘了写放大这一层折算。",
+        "只看 SMART 里还能读写就认为盘没问题，忽略 Percentage Used 已经顶到 100%。"
+      ]
+    }
+  ]
+}

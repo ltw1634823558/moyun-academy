@@ -1,0 +1,80 @@
+{
+  "kp_id": "D3.16.9.001",
+  "sections": [
+    {
+      "title": "404 说的是「这个 URI 上没有资源」，不是「服务器坏了」",
+      "body": "404 属于 4xx：**请求方给的地址找不到东西**。它和三个近邻的分界线，用本机 Python 3.12.10 的 `http.server` 实测最清楚：存在的文件 `/ok.txt` 返回 200、正文 2 字节；不存在的 `/nope` 返回 **404**、正文 335 字节（默认那页 HTML）；被拒绝的 `/priv/secret.txt` 返回 **403**、349 字节；主动标记为已消失的 `/gone` 返回 **410**、12 字节；服务端自己炸了返回 **500**、8 字节。\n\n为什么不是 403：403 的含义是「资源可能存在，但你没资格看」。把权限问题写成 404 是安全上的常见取舍（不泄露路径是否存在），但反过来把 404 写成 403 就是错的——它会让客户端以为「登录一下就能拿到」，于是无限重试。为什么不是 410：410 明确宣告「曾经有、永远没了」，可以被缓存和爬虫永久删除；404 只表示此刻查不到，资源随时可能回来，所以 404 是可缓存的、410 是不可逆的。\n\n一句话：404 是**地址层面的否定**，把「找不到」和「没权限」「已删除」「服务出错」混用，客户端就再也做不出正确决策。",
+      "code": "import http.server, socketserver, threading, urllib.request, urllib.error, tempfile, shutil, os\n\nroot = tempfile.mkdtemp(prefix=\"s404_\")\nopen(os.path.join(root, \"ok.txt\"), \"w\", encoding=\"utf-8\").write(\"OK\")\nos.makedirs(os.path.join(root, \"priv\"), exist_ok=True)\nopen(os.path.join(root, \"priv\", \"secret.txt\"), \"w\", encoding=\"utf-8\").write(\"S\")\n\n\nclass H(http.server.SimpleHTTPRequestHandler):\n    def __init__(self, *a, **k):\n        super().__init__(*a, directory=root, **k)\n\n    def do_GET(self):\n        special = {\"/gone\": (410, b\"gone forever\"),\n                   \"/boom\": (500, b\"internal\"),\n                   \"/soft\": (200, b\"<h1>page not found</h1>\")}\n        if self.path in special:\n            code, body = special[self.path]\n            self.send_response(code)\n            self.send_header(\"Content-Type\", \"text/html; charset=utf-8\")\n            self.send_header(\"Content-Length\", str(len(body)))\n            self.end_headers()\n            self.wfile.write(body)\n            return\n        if self.path.startswith(\"/priv/\"):\n            self.send_error(403, \"Forbidden\")\n            return\n        super().do_GET()\n\n    def log_message(self, *a):\n        pass\n\n\nhttpd = socketserver.TCPServer((\"127.0.0.1\", 0), H)\nport = httpd.server_address[1]\nthreading.Thread(target=httpd.serve_forever, daemon=True).start()\n\n\ndef probe(path):\n    try:\n        with urllib.request.urlopen(f\"http://127.0.0.1:{port}{path}\", timeout=5) as r:\n            return r.status, len(r.read())\n    except urllib.error.HTTPError as e:\n        return e.code, len(e.read())\n\n\ntry:\n    for p in (\"/ok.txt\", \"/nope\", \"/priv/secret.txt\", \"/gone\", \"/boom\", \"/soft\"):\n        status, size = probe(p)\n        print(f\"[1] {p:18s} -> status={status} body_bytes={size}\")\nfinally:\n    httpd.shutdown()\n    httpd.server_close()\n    shutil.rmtree(root, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "404 = 地址上没有资源；403 = 有资源但不给你；410 = 曾经有、永久没了；500 = 服务端自己出错。",
+        "404 可缓存、可重试后改变，410 是终态；用 410 就等于承诺这个 URI 不再复活。",
+        "安全场景里可以用 404 掩盖 403 的存在性泄露，但反方向（403 掩盖 404）只会让客户端反复重试。"
+      ],
+      "pitfalls": [
+        "把后端抛的异常一律转成 404：实测 500 正文 8 字节、404 正文 335 字节，语义完全不同，混用后前端会把服务故障当成「数据还没建」。",
+        "给「已删除」的详情页返回 404：搜索引擎会反复回抓；语义上该用 410，实测 410 正文只有 12 字节也能被正确识别。"
+      ]
+    },
+    {
+      "title": "客户端里 404 是抛出来的异常，不是返回值",
+      "body": "Python 的 `urllib.request.urlopen` 对 4xx/5xx 的行为是**抛 `HTTPError`**，不是返回一个带状态码的对象。实测请求不存在的路径：`HTTPError: code=404 reason='File not found' body_bytes=335`——异常里既带状态码也带正文，正文得靠 `e.read()` 主动取，不读就丢。\n\n后果是：不写 `except` 的代码在「资源正常」时跑得好好的，一上线碰到 404 就整段 traceback 冒到最外层。写成 `fetch()` 把 `HTTPError` 收成 `(404, '')` 之后，调用方拿到的才是可判断的值——实测 `fetch('/a.txt')=(200, 'A')` 与 `fetch('/missing')=(404, '')` 形状一致。\n\n还有一条容易漏的：`HEAD` 请求 404 时，状态码照给（实测 `code=404`），正文却是 **0 字节**。拿 HEAD 探测存在性是对的（省带宽），但别指望从 HEAD 的响应体里读出任何错误说明——正文只在 GET 里。同理，`URLError`（连不上、DNS 失败）与 `HTTPError`（连上了、服务器说 404）是两棵不同的树，只 catch 一个就会漏。",
+      "code": "import http.server, socketserver, threading, urllib.request, urllib.error, tempfile, shutil, os\n\nroot = tempfile.mkdtemp(prefix=\"s404b_\")\nopen(os.path.join(root, \"a.txt\"), \"w\", encoding=\"utf-8\").write(\"A\")\n\n\nclass H(http.server.SimpleHTTPRequestHandler):\n    def __init__(self, *a, **k):\n        super().__init__(*a, directory=root, **k)\n\n    def log_message(self, *a):\n        pass\n\n\nhttpd = socketserver.TCPServer((\"127.0.0.1\", 0), H)\nport = httpd.server_address[1]\nthreading.Thread(target=httpd.serve_forever, daemon=True).start()\nbase = f\"http://127.0.0.1:{port}\"\n\ntry:\n    # 1) 不捕获：404 在 urllib 里是抛出的异常，不是返回值\n    try:\n        urllib.request.urlopen(base + \"/missing\", timeout=5)\n        print(\"[1] no exception\")\n    except urllib.error.HTTPError as e:\n        print(f\"[1] HTTPError: code={e.code} reason={e.reason!r} body_bytes={len(e.read())}\")\n\n    # 2) HEAD：状态码照给，正文不给\n    req = urllib.request.Request(base + \"/missing\", method=\"HEAD\")\n    try:\n        urllib.request.urlopen(req, timeout=5)\n    except urllib.error.HTTPError as e:\n        print(f\"[2] HEAD 404 -> code={e.code} body_bytes={len(e.read())}\")\n\n    # 3) 同一个函数里把 404 收成返回值，调用方才有得判断\n    def fetch(path):\n        try:\n            with urllib.request.urlopen(base + path, timeout=5) as r:\n                return r.status, r.read().decode()\n        except urllib.error.HTTPError as e:\n            return e.code, \"\"\n        except urllib.error.URLError as e:\n            return None, str(e.reason)\n\n    print(f\"[3] fetch('/a.txt')={fetch('/a.txt')}  fetch('/missing')={fetch('/missing')}\")\nfinally:\n    httpd.shutdown()\n    httpd.server_close()\n    shutil.rmtree(root, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "`HTTPError` 同时是响应对象：`e.code`、`e.headers`、`e.read()` 都能用，不必再发一次请求取正文。",
+        "`HTTPError` 是 `URLError` 的子类，`except URLError` 能一起兜住，但分不清「连不上」和「404」，该分开写。",
+        "探测存在性用 HEAD 省带宽，但要接受「没有正文」这个事实。"
+      ],
+      "pitfalls": [
+        "只写 `except URLError` 却把 404 当成网络故障重试：实测 404 是连上以后服务器明确回答的，重试不会有任何变化。",
+        "`e.read()` 读了一次就把对象丢掉，日志里只剩状态码没有正文：实测默认 404 正文有 335 字节，全是有用的报错页。"
+      ]
+    },
+    {
+      "title": "软 404 与斜杠重定向：状态码 200 也可能什么都没找到",
+      "body": "状态码是**服务器自己说的**，不是事实。一个把不存在的路径渲染成「页面不见了」却仍返回 200 的实现，就是软 404：实测 `/soft` 返回 200、正文 23 字节，内容是 h1 标签包着的 page not found。对客户端来说这是「成功」，监控里 404 计数是 0，爬虫会把这一页收进索引——故障被 200 完美掩盖。判断软 404 只能看内容特征，或者干脆要求服务端别这么干。\n\n斜杠同理：请求目录 `/docs` 时服务器回 **301**（实测不跟随重定向时 301、正文 0 字节），跟随后才是 200、232 字节的目录列表；而 `/docs/` 直接 200。少一个斜杠就多一次往返，写死链接时漏掉尾斜杠，爬虫和 CDN 就会各存一份。\n\n最后一条最阴：本机 Windows 文件系统**大小写不敏感**，`/DOCS/A.TXT` 实测也返回 200、1 字节。开发机上「大小写随便写」都能过，部署到大小写敏感的 Linux 容器后同一个链接立刻变 404——这不是 404 的错，是把开发机的宽容当成了协议保证。",
+      "code": "import http.server, socketserver, threading, urllib.request, urllib.error, tempfile, shutil, os\n\nroot = tempfile.mkdtemp(prefix=\"s404c_\")\nopen(os.path.join(root, \"index.html\"), \"w\", encoding=\"utf-8\").write(\"<h1>home</h1>\")\nos.makedirs(os.path.join(root, \"docs\"), exist_ok=True)\nopen(os.path.join(root, \"docs\", \"a.txt\"), \"w\", encoding=\"utf-8\").write(\"A\")\n\n\nclass NoRedirect(urllib.request.HTTPRedirectHandler):\n    def redirect_request(self, *a, **k):\n        return None\n\n\nhttpd = socketserver.TCPServer((\"127.0.0.1\", 0),\n                              lambda *a, **k: http.server.SimpleHTTPRequestHandler(*a, directory=root, **k))\nport = httpd.server_address[1]\nthreading.Thread(target=httpd.serve_forever, daemon=True).start()\nbase = f\"http://127.0.0.1:{port}\"\n\n\ndef raw(path, follow=True):\n    opener = urllib.request.build_opener() if follow else urllib.request.build_opener(NoRedirect)\n    try:\n        with opener.open(base + path, timeout=5) as r:\n            return r.status, len(r.read())\n    except urllib.error.HTTPError as e:\n        return e.code, len(e.read())\n\n\ntry:\n    print(f\"[1] /docs        no-follow -> {raw('/docs', follow=False)}\")\n    print(f\"[2] /docs        follow    -> {raw('/docs')}\")\n    print(f\"[3] /docs/       follow    -> {raw('/docs/')}\")\n    print(f\"[4] /DOCS/A.TXT             -> {raw('/DOCS/A.TXT')}\")\n    print(f\"[5] /doc/        follow    -> {raw('/doc/')}\")\nfinally:\n    httpd.shutdown()\n    httpd.server_close()\n    shutil.rmtree(root, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "软 404 的唯一破绽在正文和业务语义，状态码不会告诉你；能改服务端就别用 200 兜 404。",
+        "目录链接写全尾斜杠，省掉一次 301 往返，也避免缓存里出现两份同一个页面。",
+        "大小写是否敏感取决于文件系统与路由实现，别在 Windows 开发机上验证链接正确性。"
+      ],
+      "pitfalls": [
+        "用 `curl -s -o /dev/null` 只看退出码判断链接有效：软 404 的退出码和 200 一模一样，实测 `/soft` 返回 200、23 字节。",
+        "把「本机能打开」当成「线上能打开」：实测 `/DOCS/A.TXT` 在 Windows 上 200，换到大小写敏感的容器里就是 404。"
+      ]
+    },
+    {
+      "title": "自定义 404 正文：Content-Type 决定客户端能不能读懂",
+      "body": "默认 404 的正文是服务器生成的 HTML 错误页。实测请求 `/missing` 得到 `text/html;charset=utf-8`、335 字节，内容是一整页 HTML；同一个服务上自定义的 `/api/item/7` 返回 `application/json`、31 字节，正文可以直接 `json.loads`。\n\n差别不在状态码（都是 404），而在**客户端拿到 404 之后能做什么**。前端统一拦截器要根据 error 字段弹提示、根据 code 决定是否跳登录，接口返回一页 HTML 时这些都做不了——只能靠字符串匹配「是不是那个错误页」，一改文案就断。\n\n所以接口的 404 应当由服务端显式构造：状态码仍是 404（不能改成 200，否则退回软 404），正文换成结构化数据，`Content-Type` 写对。顺带一条实测结论：对 404 重试毫无意义——连打三次，服务端命中 3 次、状态码全是 404，耗时 15.2ms 全是白花；要重试的是超时和 5xx，不是 404。",
+      "code": "import http.server, socketserver, threading, urllib.request, urllib.error, tempfile, shutil, os, json, time\n\nroot = tempfile.mkdtemp(prefix=\"s404e_\")\nopen(os.path.join(root, \"a.txt\"), \"w\", encoding=\"utf-8\").write(\"A\")\nhits = {\"n\": 0}\n\n\nclass H(http.server.SimpleHTTPRequestHandler):\n    def __init__(self, *a, **k):\n        super().__init__(*a, directory=root, **k)\n\n    def do_GET(self):\n        hits[\"n\"] += 1\n        if self.path == \"/api/item/7\":\n            body = json.dumps({\"error\": \"not_found\", \"id\": 7}).encode()\n            self.send_response(404)\n            self.send_header(\"Content-Type\", \"application/json\")\n            self.send_header(\"Content-Length\", str(len(body)))\n            self.end_headers()\n            self.wfile.write(body)\n            return\n        super().do_GET()\n\n    def log_message(self, *a):\n        pass\n\n\nhttpd = socketserver.TCPServer((\"127.0.0.1\", 0), H)\nport = httpd.server_address[1]\nthreading.Thread(target=httpd.serve_forever, daemon=True).start()\nbase = f\"http://127.0.0.1:{port}\"\n\ntry:\n    # 1) 默认 404 正文是一页 HTML；接口要的是一段能解析的 JSON\n    for path in (\"/missing\", \"/api/item/7\"):\n        try:\n            urllib.request.urlopen(base + path, timeout=5)\n        except urllib.error.HTTPError as e:\n            raw_body = e.read()\n            print(f\"[1] {path:14s} -> {e.headers.get('Content-Type')} bytes={len(raw_body)}\")\n            print(f\"    looks like json: {raw_body.decode('utf-8', 'replace').startswith('{')}\")\n\n    # 2) 对 404 重试：每次都打到服务端，状态码一模一样\n    hits[\"n\"] = 0\n    t0 = time.perf_counter()\n    codes = []\n    for _ in range(3):\n        try:\n            urllib.request.urlopen(base + \"/missing\", timeout=5)\n        except urllib.error.HTTPError as e:\n            codes.append(e.code)\n    dt = (time.perf_counter() - t0) * 1000\n    print(f\"[2] retry x3 -> codes={codes} server_hits={hits['n']} elapsed_ms={dt:.1f}\")\nfinally:\n    httpd.shutdown()\n    httpd.server_close()\n    shutil.rmtree(root, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "自定义 404 也要保留 404 状态码：正文换结构、状态码不换，软 404 就是从这里开始的。",
+        "`Content-Type` 写对，客户端才能按类型解析；返回 JSON 就写 `application/json`。",
+        "重试策略里把 404 排除：它不会因为重试而改变，只有超时、连接失败、5xx 值得重试。"
+      ],
+      "pitfalls": [
+        "把接口的 404 改成 200 加一段带 code 字段的 JSON：所有中间件、网关、监控的 404 统计立刻归零，问题只能靠人肉发现。",
+        "对所有失败一视同仁地退避重试：实测 404 连打 3 次、3 次命中服务端、状态码全是 404，纯属放大流量。"
+      ]
+    },
+    {
+      "title": "用 curl 一次看清状态码、正文与类型：别只看退出码",
+      "body": "排查 404 的第一件事是分清「谁说的 404」：DNS 没解析、连不上、还是服务器明确回答。`curl` 默认对 4xx **不报错**，退出码仍是 0，只看退出码会把 404 当成成功。用 `-o /dev/null -w` 把状态码、正文长度、类型一次打出来，实测五行就够定性：\n\n- `/ok.txt` -> `code=200 bytes=2 type=text/plain`\n- `/nope` -> `code=404 bytes=335 type=text/html;charset=utf-8`\n- `/docs` -> `code=301 bytes=0`（少了尾斜杠）\n- `/docs/` -> `code=200 bytes=232`\n- `/soft` -> `code=200 bytes=23`（软 404，状态码骗人）\n\n对照关系一眼可见：**301 的正文是 0 字节**，因为它只是一句「去别处」；**404 有 335 字节正文**，那 335 字节就是给人看的错误页；**软 404 的 200 配 23 字节**，长度小得可疑。用 `curl -I` 只看头部更快，但同样拿不到正文——判断「是不是软 404」必须看内容。",
+      "code": "set -u\nD=$(mktemp -d); cd \"$D\"\nmkdir -p docs && printf 'OK' > ok.txt && printf 'A' > docs/a.txt\n# 一个「软 404」：路径不存在，却用 200 返回一页「page not found」\ncat > srv.py <<'PYEOF'\nimport http.server, socketserver\n\n\nclass H(http.server.SimpleHTTPRequestHandler):\n    def do_GET(self):\n        if self.path == \"/soft\":\n            body = b\"<h1>page not found</h1>\"\n            self.send_response(200)\n            self.send_header(\"Content-Length\", str(len(body)))\n            self.end_headers()\n            self.wfile.write(body)\n        else:\n            super().do_GET()\n\n    def log_message(self, *a):\n        pass\n\n\nsocketserver.TCPServer((\"127.0.0.1\", 8731), H).serve_forever()\nPYEOF\npython srv.py >/dev/null 2>&1 &\nSRV=$!\nsleep 2\nfor p in /ok.txt /nope /docs /docs/ /soft; do\n  printf '%-9s ' \"$p\"\n  curl -s -o /dev/null -w 'code=%{http_code} bytes=%{size_download} type=%{content_type}\\n' \"http://127.0.0.1:8731$p\"\ndone\nkill $SRV 2>/dev/null\nwait $SRV 2>/dev/null\nexit 0",
+      "codeLang": "bash",
+      "tips": [
+        "`curl -s -o /dev/null -w '%{http_code}'` 是看状态码的标准姿势，`-I` 只看头、拿不到正文。",
+        "`curl -f` 会让 4xx/5xx 变成非零退出码，脚本里想用退出码判断就加 `-f`。",
+        "正文长度是重要线索：301 常常 0 字节，软 404 往往是「200 + 一页很小的错误文案」。"
+      ],
+      "pitfalls": [
+        "脚本里只判 `curl` 的退出码：不加 `-f` 时 404 的退出码也是 0，实测 `/nope` 完全「成功」。",
+        "用 `curl -I` 排查软 404：头部只有状态码 200，看不出正文是不是一页「找不到」，必须下正文。"
+      ]
+    }
+  ]
+}

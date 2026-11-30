@@ -1,0 +1,83 @@
+{
+  "kp_id": "D3.1.5.001",
+  "sections": [
+    {
+      "title": "一条内存总线分给八个核：带宽墙把 8 核加速比截在 4 核",
+      "body": "先把问题立起来：如果每个核都能独占内存通道，多核之间就没有带宽竞争——但内存控制器与引脚数决定了这做不到，所有核共用同一条内存总线，峰值带宽只能除以核数。DDR5-5600 双通道的峰值是 89.6 GB/s（5600 MT/s × 8 字节 × 2 通道）；一个核每周期要取一个 double（8 字节），3.0 GHz 下就是 24 GB/s。相除得到的「每核可用 / 每核需求」是：1 核 3.73、2 核 1.87、4 核 0.93、8 核 0.47。\n\n**4 核是分水岭**：此时总需求 96 GB/s 已经顶满 89.6 GB/s 的供给，再加核只增加排队延迟。这就是 STREAM 类带宽测试在 4 核饱和、8 核几乎不涨的原因——多出来的核在等内存，而不是在算。\n\n取舍是「加通道还是提频率」：加通道要动主板布线与内存控制器，提频率要付信号完整性代价，两条路都按代计价。反转场景很明确：延迟敏感型负载（指针追逐、随机访存、miss 率高）几乎不吃带宽，多核在这类负载上接近线性加速，带宽墙对它不成立。所以「多核没用」这个结论只在带宽受限的核上成立。",
+      "code": "MT = 5600\nBYTES_PER_TRANSFER = 8\nCHANNELS = 2\npeak = MT * 1e6 * BYTES_PER_TRANSFER * CHANNELS / 1e9\nprint(f\"DDR5-5600 双通道峰值带宽 = {peak:.1f} GB/s\")\nCORES = 8\nCORE_GHZ = 3.0\nBYTES_PER_CYCLE = 8\ndemand = CORE_GHZ * 1e9 * BYTES_PER_CYCLE / 1e9\nprint(f\"单核需求 {demand:.1f} GB/s, {CORES} 核合计 {demand * CORES:.1f} GB/s\")\nprint(f\"每核实际可用 {peak / CORES:.2f} GB/s, 总需求/总供给 = {demand * CORES / peak:.2f}x\")\nfor n in (1, 2, 4, 8):\n    print(f\"  核数={n} 可用/需求 = {peak / n / demand:.2f}\")",
+      "codeLang": "python",
+      "tips": [
+        "算带宽墙只要两个数：峰值带宽（MT/s × 位宽 × 通道）和单核需求（频率 × 每周期字节数），两者相除就知道几个核开始饱和。",
+        "STREAM 这类测试测的是带宽；它饱和不代表程序不能再快，只是不能再从「多取数据」里拿到收益。",
+        "报告性能时写清受限类型：带宽受限、延迟受限、算力受限，三者的扩展曲线完全不同。"
+      ],
+      "pitfalls": [
+        "看到「8 核比 4 核只快 5%」就断定并行没用——先看负载是不是带宽受限，指针追逐类代码照样接近线性。",
+        "把峰值带宽当成可持续带宽：89.6 GB/s 是理论值，实测通常只有 70%~80%，饱和点会比 4 核更早到。"
+      ]
+    },
+    {
+      "title": "GT/s 不等于 GB/s：128b/130b 让 x16 只剩 31.51 GB/s",
+      "body": "PCIe 4.0 x16 的标称是 16 GT/s × 16 lane = 256 Gb/s，直接除 8 得 32 GB/s——这个数错了。链路上传的是符号不是数据：128b/130b 每 130 个符号只有 128 个是数据位，另外 2 位用于块同步；更早的 8b/10b 每 10 个符号只带 8 个数据字节。实跑：PCIe 2.0 x16 是 8.00 GB/s、3.0 x16 是 15.75、4.0 x16 是 31.51、5.0 x16 是 63.02，而 4.0 x4 只有 7.88 GB/s。\n\n代价是可以量化的一条账：如果 4.0 沿用 8b/10b，同样 16 GT/s 只能拿到 25.60 GB/s，白扔 5.91 GB/s（19%）；要靠提频补回来需要 19.69 GT/s，而 +23% 的频率在信号完整性上拿不到。于是业界换编码而不是提频。\n\n这个取舍的本质是「用 20% 带宽换直流平衡与时钟恢复」：交流耦合链路上没有直流分量，接收端只能靠编码里的跳变恢复时钟，这 20% 是过路费。反转出现在链路短到不需要时钟恢复时——die-to-die、封装内互连，此时直流平衡毫无价值，直接换成更窄的编码甚至并行总线。",
+      "code": "def payload(gt, lanes, ratio):\n    return gt * 1e9 * lanes * ratio / 8 / 1e9\n\nfor name, gt, lanes, ratio in [\n    (\"PCIe 2.0 x16\", 5.0, 16, 0.8),\n    (\"PCIe 3.0 x16\", 8.0, 16, 128 / 130),\n    (\"PCIe 4.0 x16\", 16.0, 16, 128 / 130),\n    (\"PCIe 5.0 x16\", 32.0, 16, 128 / 130),\n    (\"PCIe 4.0 x4\", 16.0, 4, 128 / 130),\n]:\n    print(f\"{name:<14} 符号率 {gt * lanes:>6.0f} Gb/s -> 有效 {payload(gt, lanes, ratio):>6.2f} GB/s\")\n\nnew = payload(16.0, 16, 128 / 130)\nold = payload(16.0, 16, 0.8)\nprint(f\"4.0 x16 用 128b/130b: {new:.2f} GB/s, 用 8b/10b: {old:.2f} GB/s, 差 {new - old:.2f} GB/s ({100 * (new - old) / new:.0f}%)\")\nprint(f\"8b/10b 想追上 {new:.2f} GB/s 需要 {new * 8 / (16 * 0.8):.2f} GT/s\")",
+      "codeLang": "python",
+      "tips": [
+        "GB/s = GT/s × lane 数 × 编码效率 ÷ 8；编码效率记住 0.8（8b/10b）和 0.9846（128b/130b）两个值就够估。",
+        "PCIe 每代符号率翻倍，但有效带宽的增幅要按编码效率折算，跨代比较别只乘 2。",
+        "买卡买盘看「顺序读写 GB/s」而不是「GT/s」，后者是电气层指标，不是应用层吞吐。"
+      ],
+      "pitfalls": [
+        "把 GT/s 直接除 8 当 GB/s：x16 上会多报 0.49 GB/s（4.0）到 6.4 GB/s（2.0 的 8b/10b），差 25% 很常见。",
+        "以为编码开销只是「协议啰嗦」：它其实是交流耦合链路恢复时钟的必要成本，去掉就没法同步。",
+        "拿 x4 的 7.88 GB/s 去跑满速 NVMe 的顺序读，然后怪盘不行——先看链路 lane 数。"
+      ]
+    },
+    {
+      "title": "每次中断 1.5 µs：1 Gb/s 的最小帧就吃掉一个核的 223%",
+      "body": "中断看起来是「有事才干活」，但每次中断都有固定成本：保存寄存器、切内核栈、应答中断控制器、再返回，按 1.5 µs 量级算。1 Gb/s 线速、最小帧（64 字节 + 8 字节前导 + 12 字节帧间隔 = 84 字节）下中断率是 1,488,095 次/秒，单核占用 223.2%——**一个核根本不够**，只能承载 44.8% 线速；10 Gb/s 时是 14,880,952 次/秒、2232.1%，每包只剩 202 个周期。\n\n这就是中断与轮询的取舍：0.001 Gb/s 时中断只花 0.2% CPU，轮询纯属空转；但中断开销是按包计的固定成本，速率一高就变成「CPU 全在中断里，没时间搬数据」。反转点能算出来：每 64 个包合并成一次中断，1 Gb/s 下中断率降到 23,251 次/秒、CPU 3.5%；合并 16 个是 14.0%。Linux 的 NAPI 就是把这个翻转做成自适应——低负载走中断，中断一密集就关中断改轮询，用可预期的延迟换回 CPU。",
+      "code": "FRAME = 64 + 8 + 12\nwire_bits = FRAME * 8\nCPU_GHZ = 3.0\ncost_us = 1.5\nfor gbps in (0.001, 0.1, 1, 10):\n    p = gbps * 1e9 / wire_bits\n    print(f\"{gbps:>7} Gb/s: {p:>12,.0f} 中断/秒 CPU={p * cost_us * 1e-6 * 100:>9.1f}% 每包预算={CPU_GHZ * 1e9 / p:>9.0f} 周期\")\np = 1e9 / wire_bits\nfor budget in (1, 16, 64):\n    print(f\"合并 {budget:>3} 包/中断: {p / budget:>11,.0f} 次/秒 CPU={p / budget * cost_us * 1e-6 * 100:>7.1f}%\")",
+      "codeLang": "python",
+      "tips": [
+        "估容量先算中断率：线速 ÷ 每帧线上比特数，再乘单次中断开销，得到的就是 CPU 占用。",
+        "中断合并（coalescing）是拿延迟换 CPU：合并 64 包把 223.2% 压到 3.5%，代价是多等 64 个包的时间。",
+        "高包率场景（小包、DDoS、VoIP）优先考虑轮询或 DPDK 类方案，别在中段速率上硬扛。"
+      ],
+      "pitfalls": [
+        "用平均包长算中断率：64 字节最小帧的中断率是 1500 字节大帧的 23 倍，小包攻击就是这么打满 CPU 的。",
+        "把 223.2% 读成「两个核就够了」：中断处理还会和软中断、协议栈抢同一批核，实际需要预留更多。"
+      ]
+    },
+    {
+      "title": "对齐是拿内存换事务：24 字节的描述符每页少放 86 条",
+      "body": "总线上的每次事务都有固定开销（地址、命令、应答周期），所以硬件按对齐单位切分传输：PCIe 最少 4 字节、DMA 描述符按页对齐、缓存按 64 字节行。写结构体时字段顺序随手一写，就要交填充税。ctypes 实测：`uint8 tag; uint64 addr; uint32 length` 的 sizeof 是 24（有效 13 字节，填充 11 字节，45.83%）；把 `addr` 放最前、`length` 居中、`tag` 垫底，sizeof 降到 16（填充 3 字节，18.75%）。\n\n后果是实的：4 KiB 页只放得下 170 条描述符，对齐版本放 256 条；4096 条的 DMA 环，前者占 96 KiB、后者 64 KiB，白扔 32 KiB。缓存行更直接：64 字节一行只装 2 条，另一版装 4 条，同样多的描述符要多走一倍总线事务。\n\n真实故障形态是**非对齐 DMA 被拆成两条描述符**：从偏移 1 开始搬 4096 字节，必然跨两个页；第二条描述符若落在未映射页上，硬件只完成前半段，表现是偶发的包尾数据错乱。对齐不是风格问题，是事务数与正确性问题。",
+      "code": "import ctypes\n\nclass Loose(ctypes.Structure):\n    _fields_ = [(\"tag\", ctypes.c_uint8), (\"addr\", ctypes.c_uint64), (\"length\", ctypes.c_uint32)]\n\nclass Tight(ctypes.Structure):\n    _fields_ = [(\"addr\", ctypes.c_uint64), (\"length\", ctypes.c_uint32), (\"tag\", ctypes.c_uint8)]\n\nfor cls in (Loose, Tight):\n    size = ctypes.sizeof(cls)\n    useful = sum(ctypes.sizeof(t) for _, t in cls._fields_)\n    print(f\"{cls.__name__:<6} sizeof={size:>3} 有效={useful:>2} 填充={size - useful:>2} ({(size - useful) / size * 100:>5.2f}%) 每 4KiB 页={4096 // size}\")\n\nprint(f\"4096 个描述符: Loose {4096 * ctypes.sizeof(Loose) / 1024:.0f} KiB  Tight {4096 * ctypes.sizeof(Tight) / 1024:.0f} KiB\")\nprint(f\"64 字节缓存行: Loose {64 // ctypes.sizeof(Loose)} 个/行  Tight {64 // ctypes.sizeof(Tight)} 个/行\")\nstart = 1\npages = (start + 4096 + 4095) // 4096\nprint(f\"未对齐 4096 字节 DMA: 起始偏移 {start} -> 跨越 {pages} 个页, 描述符 {pages} 条\")",
+      "codeLang": "python",
+      "tips": [
+        "结构体按字段宽度从大到小排，能把填充从 11 字节压到 3 字节；`sizeof` 一行就能验证。",
+        "DMA 缓冲区按页对齐分配，别用「随便一个 malloc 地址 + 偏移」，否则一次传输变两条描述符。",
+        "描述符环的容量按「每页多少条」算，而不是按字节数算，页内碎片会直接吃掉环容量。"
+      ],
+      "pitfalls": [
+        "以为字段顺序只影响可读性：24 与 16 的差别是 45.83% 与 18.75% 的填充率，4096 条环上就是 32 KiB。",
+        "把 `struct.pack` 的字节数当成 C 的 sizeof：打包格式没有对齐填充，两者本来就不该相等。",
+        "只测「能跑」不测「跨页」：非对齐传输在页边界上才暴露，平时跑一万次都正常。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误",
+      "body": "**错误一：按中断率线性外推容量。** 形态：拿 1 Gb/s 的 223.2% 当基准，认为 10 Gb/s 只是「再涨 10 倍」；实测 10 Gb/s 的中断成本是 2232.1%，单核只够 4.48% 线速，多出来的包直接丢、靠重传补。为什么会发生：中断开销是每包固定成本，而人脑默认「速率涨 10 倍负载涨 10 倍」，忽略了 223.2% 早就越过 100% 的饱和线，越线之后谈倍数没有意义。\n\n**错误二：把 GT/s 当 GB/s 报数。** 形态：x16 链路报 32 GB/s。128b/130b 只有 31.51，8b/10b 只有 25.60，差 5.91 GB/s（19%）。为什么会发生：GT/s 是电气层符号率，与「每秒多少数据字节」之间隔着编码，规格书两个数都印，抄的时候少乘一个系数就是四分之一。\n\n**错误三：描述符字段顺序随手写。** 形态：`tag` 放最前，sizeof 从 16 变 24，每页少 86 条描述符，4096 条环白占 32 KiB。为什么会发生：填充字节不可见、`sizeof` 很少被打印出来，直到 DMA 环满、网卡报描述符不足才发现容量算错。",
+      "code": "import ctypes\n\nFRAME = 64 + 8 + 12\ncost_us = 1.5\n\nfor gbps in (1, 10, 100):\n    p = gbps * 1e9 / (FRAME * 8)\n    cpu = p * cost_us * 1e-6 * 100\n    print(f\"错误一 {gbps:>4} Gb/s: {p:>13,.0f} 中断/秒 单核占用 {cpu:>8.1f}% 可承载线速 {100 / cpu * 100:>6.2f}%\")\n\nfor ratio, name in ((1.0, \"直接乘 1\"), (128 / 130, \"128b/130b\"), (0.8, \"8b/10b\")):\n    print(f\"错误二 16 GT/s x16 按{name:<11}得 {16 * 16 * ratio / 8:>6.2f} GB/s\")\n\nclass Loose(ctypes.Structure):\n    _fields_ = [(\"tag\", ctypes.c_uint8), (\"addr\", ctypes.c_uint64), (\"length\", ctypes.c_uint32)]\n\nclass Tight(ctypes.Structure):\n    _fields_ = [(\"addr\", ctypes.c_uint64), (\"length\", ctypes.c_uint32), (\"tag\", ctypes.c_uint8)]\n\nfor cls in (Loose, Tight):\n    size = ctypes.sizeof(cls)\n    print(f\"错误三 {cls.__name__:<5} sizeof={size:>2} 每 4KiB 页 {4096 // size:>3} 条\")\nprint(f\"错误三 4096 条环: {4096 * ctypes.sizeof(Loose) / 1024:.0f} KiB vs {4096 * ctypes.sizeof(Tight) / 1024:.0f} KiB\")",
+      "codeLang": "python",
+      "tips": [
+        "任何「速率提升 N 倍」的推算，先检查当前占用有没有越过 100%，越线之后的倍数没有物理意义。",
+        "规格书上的 GT/s、Gb/s、GB/s 三个单位并排出现时，逐个写出换算再填表，别在脑子里除。",
+        "描述符、包头、寄存器映像这类结构体，写完先打印 `sizeof` 和每页条数，再谈容量规划。"
+      ],
+      "pitfalls": [
+        "把「1 Gb/s 时 CPU 223%」当成一个可以线性缩放的基准，得出 10 Gb/s 只要 22 个核的结论。",
+        "用标称带宽做验收，忽略编码开销，最后差 19%~25% 却找不到是谁吃掉了。",
+        "描述符环按字节数配够、按条数不够，表现为跑一段时间网卡停摆、重启就好。"
+      ]
+    }
+  ]
+}

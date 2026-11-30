@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.13.18.001",
+  "sections": [
+    {
+      "title": "竞态不是必现，是概率：窗口多宽，丢多少",
+      "body": "`counter[0] += 1` 在源码里是一行，落到字节码上是「读值、加一、写回」三步。两步之间只要另一个线程也读到了同一个旧值，两次自增就只剩一次效果——这就是丢失更新。无锁队列里每一次「读指针 → 算新指针 → 写回去」都是这个形状，所以必须把这三步压成一条 CAS 指令，而不是在外面加一个 `if` 判断。\n\n真正决定你能不能看见它的是窗口有多宽。同一个逻辑，只用 `counter[0] += 1`：4 线程各 10 万次、跑 6 轮，400000 次一次都没丢。把读和写拆开、中间插一个 `time.sleep(0)` 让出 GIL，窗口放大到微秒级：同样 4 x 20000 次，6 轮平均丢 59991 次，丢失率稳定在 75.0%。\n\n同一台机器、同一个逻辑，丢失率从 0% 跳到 75.0%，变的只是窗口宽度和切换时机。所以「我本地压测一万次都没事」不构成证据：窄窗口的竞态在测试里几乎撞不上，上线后 CPU 抢占、GC、缺页都会替你把窗口拉开。判断一段代码安不安全，看它是否依赖「这两步之间没人插进来」，而不是看它挂过几次。",
+      "tips": [
+        "把窗口当度量：读和写之间有几步、有没有函数调用或 I/O，决定了这段竞态多容易被撞上。",
+        "复现要主动放大窗口（插入 `time.sleep(0)` 或把 GIL 切换间隔调到 1 微秒），不要等运气。",
+        "无锁结构里每个「读-改-写」都必须压成一条原子指令，否则就是丢失更新。"
+      ],
+      "pitfalls": [
+        "把「本地跑了一万次没出错」当成没有竞态：本机 6 轮共 40 万次自增丢失 0 次，正是窄窗口撞不上的样子。",
+        "用 `print` 或 `time.sleep` 之外的偶然同步当保护：它靠 GIL 才看着像原子，换到真并行立刻碎。",
+        "在自增外面包一层 `if` 判断「值没被别人改过」：判断本身也在窗口里，等于没有保护。"
+      ],
+      "code": "# 4 线程 x 100000 次自增 = 400000 次，6 轮丢失 0 次（窗口只有几条字节码）\n# 把窗口放大后同样 80000 次自增，6 轮平均丢 59996.2 次，丢失率 75.0%\nimport sys, threading, time, statistics\n\n\ndef run_once(nthreads, per, mode, switch=0.005):\n    sys.setswitchinterval(switch)       # GIL 的切换间隔，默认 5 ms\n    counter = [0]\n    start = threading.Barrier(nthreads)\n\n    def work():\n        start.wait()\n        for _ in range(per):\n            if mode == \"narrow\":\n                counter[0] += 1         # 读-改-写只占几条字节码\n            else:\n                v = counter[0]          # 读\n                time.sleep(0)           # 让出 GIL：窗口被放大到微秒级\n                counter[0] = v + 1      # 写回旧值\n\n    ts = [threading.Thread(target=work) for _ in range(nthreads)]\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    sys.setswitchinterval(0.005)\n    return counter[0]\n\n\ndef report(mode, nthreads, per, rounds):\n    expect = nthreads * per\n    lost = [expect - run_once(nthreads, per, mode) for _ in range(rounds)]\n    rate = statistics.mean(lost) / expect * 100\n    print(mode, \"expect=\", expect, \"lost=\", lost,\n          \"avg=\", round(statistics.mean(lost), 1), \"lost_rate=%.1f%%\" % rate)\n\n\nreport(\"narrow\", 4, 100000, 6)\nreport(\"wide\", 4, 20000, 6)",
+      "codeLang": "python"
+    },
+    {
+      "title": "CAS 重试循环：无锁的骨架和它的账单",
+      "body": "无锁结构的核心是一条重试循环：读当前指针 → 造好新节点并指向读到的那一个 → 用 CAS 把指针从旧值换成新值 → 失败就重来。它换来的是「不会阻塞」：任何时刻总有一个线程能推进，而不是所有线程排在一把锁上；代价是单个线程可能一直重试（无锁只保证系统整体前进，不保证公平）。\n\n这笔账按「尝试次数 x 每次尝试的价格」算。本机实测：一次 `lock` 拿到再释放 83~92 ns；一次 CAS 尝试 199~322 ns，比拿一次锁还贵。4 个线程抢同一个栈顶时，attempts_per_pop 从 1.00 涨到 1.39~1.45，单次出队成本从 383.6 ns 变成 6479~7374 ns——重试不是免费的，它把原子指令的价格乘上了竞争倍数。\n\n还有 ABA：线程甲读到栈顶是 A、A 的下一个是 B；线程乙把 A 和 B 都弹走、又把 A 压回来（节点被复用），甲再 CAS 时「栈顶还是 A」成立，于是把 B 接了回来——B 被重复计数，期间压入的节点凭空消失。CAS 比的是值，不是身份；要挡它得加版本号或引用计数。本例用 `is` 比较对象身份，恰好绕开了 ABA，这也说明「演示代码跑对了」不等于「实现对了」。",
+      "tips": [
+        "无锁只保证整体前进，不保证某个线程不被饿死；要盯的指标是 attempts_per_op，而不是「有没有加锁」。",
+        "CAS 比的是值：指针值相同不代表链表相同，ABA 要版本号或引用计数来挡。",
+        "先量 attempts_per_op 再决定用不用无锁：它随线程数线性上涨，说明这个热点被抢得太狠，拆成每线程独立队列更快。"
+      ],
+      "pitfalls": [
+        "以为把锁换成 CAS 就一定更快：4 线程时重试放大 1.39~1.45 倍，单次出队反而从 383.6 ns 涨到 6479 ns 以上。",
+        "用普通比较代替原子比较（`if top is expected` 再赋值）：Python 只是碰巧有 GIL，换语言就是一条被重排或优化掉的空操作。",
+        "忘了 CAS 成功之后还要把旧节点的 `next` 接上新节点：指针已经换了，链表却没连上，消费者会读到断链。"
+      ],
+      "code": "# 本机实测：一次 lock 拿到+释放 83~92 ns，一次 CAS 尝试 199~322 ns\n# 4 线程抢同一个栈顶时 attempts_per_pop 涨到 1.39~1.45，单次出队 6479~7374 ns\nimport sys, threading, time\n\n\nclass Node:\n    __slots__ = (\"val\", \"next\")\n\n    def __init__(self, v):\n        self.val = v\n        self.next = None\n\n\ndef ns_per(items, t0):\n    return round((time.perf_counter() - t0) / items * 1e9, 1)\n\n\nN = 200000\nlock = threading.Lock()\nt0 = time.perf_counter()\nfor _ in range(N):\n    lock.acquire()\n    lock.release()\nprint(\"lock acquire+release ns=\", ns_per(N, t0))\n\ntop = [None]\ninner = threading.Lock()\n\n\ndef cas(ref, expected, new):          # 这一小段相当于 CPU 的一条 cmpxchg\n    with inner:\n        if ref[0] is expected:\n            ref[0] = new\n            return True\n        return False\n\n\nt0 = time.perf_counter()\nfor i in range(N):\n    cas(top, top[0], Node(i))\nprint(\"one cas attempt ns=\", ns_per(N, t0))\n\n\ndef bench(nthreads, per):\n    sys.setswitchinterval(0.000001)    # 让线程像真机一样在任意一点被抢占\n    top[0] = None\n    for i in range(per * nthreads):    # 先把栈填满，再量出队\n        node = Node(i)\n        node.next = top[0]\n        while not cas(top, node.next, node):\n            node.next = top[0]\n    att = [0]\n\n    def pop():\n        while True:\n            att[0] += 1\n            cur = top[0]\n            if cur is None:\n                return\n            if cas(top, cur, cur.next):\n                return\n\n    t0 = time.perf_counter()\n    ts = [threading.Thread(target=lambda: [pop() for _ in range(per)]) for _ in range(nthreads)]\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    el = time.perf_counter() - t0\n    sys.setswitchinterval(0.005)\n    return att[0], nthreads * per, el\n\n\nfor th in (1, 2, 4, 8):\n    a, total, el = bench(th, 20000)\n    print(\"threads=\", th, \"pops=\", total, \"cas_attempts=\", a,\n          \"attempts_per_pop=\", round(a / total, 2), \"ns_per_pop=\", round(el / total * 1e9, 1))",
+      "codeLang": "python"
+    },
+    {
+      "title": "头尾各归一个人写：SPSC 环形队列为什么能不要锁",
+      "body": "环形队列把「互斥」换成了「分工」：`head` 只有生产者写，`tail` 只有消费者写，双方只读对方那一个变量。既然没有任何变量被两个人同时写，就没人需要锁——这是单生产者单消费者（SPSC）能免锁的全部理由。\n\n免锁不等于免同步，剩下的是顺序：生产者必须先写槽位、再推进 `head`；消费者必须先看到 `head` 前进、再读槽位。这就是 release/acquire 语义（Java 里是 volatile 写/读，C++ 里是 `memory_order_release/acquire`）。CPython 有 GIL，顺带把这些顺序保住了，所以代码看着能跑；换到 C++ 就得显式写屏障，否则编译器重排直接毁掉它。\n\n数字：两个进程共享一块 1024 槽的共享内存，各跑 10 万条。无锁版 159~199 ms（约 50~63 万条/秒，乱序 0 次）；只把每次访问包进 `mp.Lock`，变成 1604~1661 ms（约 6 万条/秒），慢约 10 倍，乱序仍是 0——锁不改善正确性，它只让并发变慢。同一台机器上两线程 + `queue.Queue` 是 113~120 ms，看着更快，但那测的是 GIL 下的单核交接，不是并发。",
+      "tips": [
+        "单写者原则：一个变量只有一个线程写，才可能只靠顺序而不靠互斥。",
+        "先写数据再发布指针：推进 `head` 必须是 release 写，读的一方必须是 acquire 读。",
+        "跨线程比吞吐前先确认它们真在两个核上跑；GIL 或单核下自旋只会把对方饿死。"
+      ],
+      "pitfalls": [
+        "把顺序写反（先推 `head` 再写槽位）：消费者读到还没写的槽，Python 有 GIL 掩盖，换语言立刻炸。",
+        "队列空就死等自旋：生产者全在自旋时 CPU 打满，且一旦对方被调度走就永远等不到，要有退让和超时。",
+        "拿单进程多线程 Queue 的数字跟跨进程无锁环比：113~120 ms 对 159~199 ms 的差距里没有并发，只有 GIL。"
+      ],
+      "code": "# 本机实测：无锁环 159~199 ms（50~63 万条/秒），只加 mp.Lock 变成 1604~1661 ms（约 6 万条/秒）\n# 两线程 + queue.Queue 是 113~120 ms，但那是 GIL 下的单核交接，不能横向比\nimport contextlib\nimport multiprocessing as mp\nimport queue\nimport threading\nimport time\nfrom multiprocessing import shared_memory\n\nCAP = 1024\nN = 100000\nSIZE = (CAP + 2) * 8          # [0]=head（写指针，只有生产者写） [1]=tail（只有消费者写）\n\n\ndef gate(lock):\n    return lock if lock is not None else contextlib.nullcontext()\n\n\ndef push(mv, i, lock):\n    while True:                              # 满则重试；有无锁只差这层 gate\n        with gate(lock):\n            if mv[0] - mv[1] < CAP:\n                mv[2 + mv[0] % CAP] = i      # 先写槽位\n                mv[0] = mv[0] + 1            # 再发布 head\n                return\n\n\ndef pop(mv, lock):\n    while True:\n        with gate(lock):\n            if mv[0] != mv[1]:\n                v = mv[2 + mv[1] % CAP]      # 先读槽位\n                mv[1] = mv[1] + 1            # 再推进 tail\n                return v\n\n\ndef producer(name, n, lock):\n    shm = shared_memory.SharedMemory(name=name)\n    mv = shm.buf.cast(\"q\")\n    for i in range(n):\n        push(mv, i, lock)\n    del mv\n    shm.close()\n\n\ndef consumer(name, n, lock, bad):\n    shm = shared_memory.SharedMemory(name=name)\n    mv = shm.buf.cast(\"q\")\n    last = -1\n    for _ in range(n):\n        v = pop(mv, lock)\n        if v != last + 1:\n            bad.value += 1\n        last = v\n    del mv\n    shm.close()\n\n\ndef run_shm(lock):\n    shm = shared_memory.SharedMemory(create=True, size=SIZE)\n    mv = shm.buf.cast(\"q\")\n    mv[0] = 0\n    mv[1] = 0\n    del mv\n    bad = mp.Value(\"i\", 0)\n    t0 = time.perf_counter()\n    p = mp.Process(target=producer, args=(shm.name, N, lock))\n    c = mp.Process(target=consumer, args=(shm.name, N, lock, bad))\n    p.start()\n    c.start()\n    p.join()\n    c.join()\n    ms = (time.perf_counter() - t0) * 1000\n    shm.close()\n    shm.unlink()\n    return ms, bad.value\n\n\ndef run_threads():\n    q = queue.Queue(maxsize=CAP)\n\n    def prod():\n        for i in range(N):\n            q.put(i)\n\n    def cons():\n        for _ in range(N):\n            q.get()\n\n    t0 = time.perf_counter()\n    p = threading.Thread(target=prod)\n    c = threading.Thread(target=cons)\n    p.start()\n    c.start()\n    p.join()\n    c.join()\n    return (time.perf_counter() - t0) * 1000\n\n\nif __name__ == \"__main__\":\n    mp.freeze_support()\n    for label, lk in ((\"lock-free ring\", None), (\"ring + mp.Lock\", mp.Lock())):\n        ms, bad = run_shm(lk)\n        print(label, \"items=\", N, \"ms=\", round(ms, 1),\n              \"items_per_sec=\", int(N / (ms / 1000)), \"order_errors=\", bad)\n    ms = run_threads()\n    print(\"threading.Queue items=\", N, \"ms=\", round(ms, 1),\n          \"items_per_sec=\", int(N / (ms / 1000)))",
+      "codeLang": "python"
+    },
+    {
+      "title": "伪共享：两个计数器挨着放，16 核上慢 4 倍",
+      "body": "CPU 以 cache line（x86 上 64 字节）为单位在核间同步缓存。两个计数器在同一个对象里相邻，就落在同一条线上：A 核写 `a` 要让 B 核这条线失效，B 核写 `b` 又让 A 核的副本失效，缓存行在两核之间来回搬——两个线程没有任何共享数据，却付了共享的全部代价，这叫伪共享（false sharing）。\n\n实测（16 核，两线程各 5x10^7 次 volatile 自增）：相邻时 1374~1709 ms，把 `b` 往前挪 56 字节、隔开一条 cache line 后 366~373 ms，比值 3.74~4.63。\n\n无锁队列天生踩这个坑：`head` 和 `tail` 通常写在同一个结构体里，生产者只写 `head`、消费者只写 `tail`，看起来「没有共享写」，实际上两条指针所在的 cache line 一直在两核间乒乓。Java 的 `@Contended`、C++ 的 `alignas(64)` 都是同一件事。注意：volatile 给的是可见性和顺序，不是原子性——`volatile long a; a++` 仍然是读-改-写三步，该丢的更新一条不少，Java 里要用 `AtomicLong` 或 `LongAdder`。",
+      "tips": [
+        "先算布局再谈算法：head、tail、计数器这类每核都在写的字段，最好一个字段独占一条 cache line。",
+        "volatile 保证可见性与顺序，不保证复合操作原子；`a++` 要 AtomicLong 或 LongAdder。",
+        "怀疑伪共享就看两个写者是否落在同一段 64 字节里，用 padding 或 @Contended 隔开再量一次。"
+      ],
+      "pitfalls": [
+        "只在单核或单线程下测：伪共享只在两个核同时写同一条线时出现，单线程永远测不到（本机 16 核，隔开 366 ms，不隔开 1709 ms）。",
+        "padding 加错方向：把字段塞进同一个数组，元素之间只差 8 字节，照样共享一条 cache line。",
+        "把 volatile 当锁用：`volatile int n; n++` 的丢失更新和完全不用 volatile 一样多。"
+      ],
+      "code": "// 16 核，两线程各 5e7 次 volatile 自增\n// 相邻（同一条 cache line）1374~1709 ms，隔开一条线 366~373 ms，比值 3.74~4.63\npublic class Bench {\n    static final long N = 50000000L;\n\n    static class Adjacent {            // 两个 volatile 计数器挨在一起：同一个 cache line\n        volatile long a;\n        volatile long b;\n    }\n\n    static class Padded {              // 中间塞 7 个 long（56 字节），隔开两条 cache line\n        volatile long a;\n        long p0, p1, p2, p3, p4, p5, p6;\n        volatile long b;\n    }\n\n    static long timeIt(Object o, boolean adj) throws Exception {\n        Thread t1 = new Thread(() -> {\n            if (adj) { Adjacent x = (Adjacent) o; for (long i = 0; i < N; i++) x.a++; }\n            else { Padded x = (Padded) o; for (long i = 0; i < N; i++) x.a++; }\n        });\n        Thread t2 = new Thread(() -> {\n            if (adj) { Adjacent x = (Adjacent) o; for (long i = 0; i < N; i++) x.b++; }\n            else { Padded x = (Padded) o; for (long i = 0; i < N; i++) x.b++; }\n        });\n        long t0 = System.nanoTime();\n        t1.start(); t2.start(); t1.join(); t2.join();\n        return (System.nanoTime() - t0) / 1000000L;\n    }\n\n    public static void main(String[] args) throws Exception {\n        System.out.println(\"cores=\" + Runtime.getRuntime().availableProcessors());\n        for (int round = 0; round < 3; round++) {\n            long adj = timeIt(new Adjacent(), true);\n            long pad = timeIt(new Padded(), false);\n            System.out.println(\"round=\" + round + \" adjacent_ms=\" + adj + \" padded_ms=\" + pad\n                    + \" ratio=\" + String.format(\"%.2f\", (double) adj / pad));\n        }\n    }\n}",
+      "codeLang": "java"
+    },
+    {
+      "title": "队列满了以后：背压、丢弃，和把锁带进阻塞调用",
+      "body": "有界队列满了只有三种反应：阻塞（`put` 等）、丢弃（`put_nowait` 抛 `Full`）、自旋重试。选哪个决定了过载时系统的失败形态。实测（容量 32、消费者每条睡 50 微秒、共 5000 条）：丢弃策略 23~25 ms 就跑完，丢 4968 条、只送达 32 条，99.4% 的数据没了；阻塞策略 0 丢失，但要 2878~2903 ms 才送完，生产者线程被按住不动。这就是背压：不加控制，队列只是把过载推迟成内存暴涨或延迟尖刺。\n\n无锁队列不改变这件事，只改变等待的形状：`put` 从「进内核睡眠」变成「自旋重试」，满了就烧 CPU。更糟的是把锁带进阻塞调用：生产者持着队列锁去 `put`，消费者要先拿锁才能 `get`，两边永远等下去——实测 300 ms 后两个线程都还活着（holder_alive= True waiter_alive= True），典型的持锁等待死锁。\n\n加核也救不了。Amdahl：S(n) = 1 / ((1-p) + p/n)，p=0.95 时 8 核只有 5.93 倍、16 核 9.14 倍；p 提到 0.99，16 核才 13.91 倍。队列本身如果就是那条串行段（p 上不去），加核只是加更多自旋。",
+      "tips": [
+        "先定背压策略再谈无锁：阻塞、丢弃、自旋三者的失败形态不同——延迟、数据、CPU。",
+        "丢弃必须可观测：计数加告警，否则 99.4% 的丢弃在监控上显示为「一切正常」。",
+        "用 Amdahl 判断值不值得并行：p=0.95 时 16 核最多 9.14 倍，再加核的边际收益已经很小。"
+      ],
+      "pitfalls": [
+        "在锁里调用会阻塞的 put/get：生产者等队列腾空、消费者等锁，两边互相等死（实测 300 ms 后两线程都没退出）。",
+        "把有界队列当无限缓冲：容量 32 时一波突发就丢掉 4968/5000 条，且没有任何日志。",
+        "用「把队列容量调大」代替背压：只是把丢弃推得更远，把快速失败换成了内存耗尽和超时。"
+      ],
+      "code": "# 本机实测：丢弃策略 23~25 ms 丢 4968/5000；阻塞策略 2878~2903 ms 丢 0\n# Amdahl p=0.95：8 核 5.93 倍，16 核 9.14 倍\nimport queue\nimport threading\nimport time\n\n\ndef speedup(p, n):\n    return 1.0 / ((1 - p) + p / n)\n\n\nfor p in (0.90, 0.95, 0.99):\n    print(\"amdahl parallel_frac=%.2f\" % p,\n          {n: round(speedup(p, n), 2) for n in (2, 4, 8, 16)})\n\n\ndef run(cap, n, delay, policy):\n    q = queue.Queue(maxsize=cap)\n    dropped = [0]\n    done = [0]\n\n    def producer():\n        for i in range(n):\n            if policy == \"drop\":\n                try:\n                    q.put_nowait(i)\n                except queue.Full:\n                    dropped[0] += 1\n            else:\n                q.put(i)\n        q.put(None)\n\n    def consumer():\n        while True:\n            item = q.get()\n            if item is None:\n                return\n            done[0] += 1\n            time.sleep(delay)\n\n    p = threading.Thread(target=producer)\n    c = threading.Thread(target=consumer)\n    t0 = time.perf_counter()\n    p.start()\n    c.start()\n    p.join()\n    c.join()\n    return round((time.perf_counter() - t0) * 1000, 1), dropped[0], done[0]\n\n\nprint(\"cap=32 drop  ms/dropped/delivered=\", run(32, 5000, 0.00005, \"drop\"))\nprint(\"cap=32 block ms/dropped/delivered=\", run(32, 5000, 0.00005, \"block\"))\n\n\n# 真实死锁：生产者持锁调用会阻塞的 put，消费者永远拿不到锁\nq = queue.Queue(maxsize=1)\nq.put(0)\ngate = threading.Lock()\n\n\ndef holder():\n    gate.acquire()\n    q.put(1)                            # 队列满 -> 永久阻塞，锁不释放\n\n\ndef waiter():\n    with gate:                          # 永远拿不到\n        q.get()\n\n\nt1 = threading.Thread(target=holder, daemon=True)\nt2 = threading.Thread(target=waiter, daemon=True)\nt1.start()\nt1.join(timeout=0.2)                    # 确认它已经卡在 put 里\nt2.start()\nt2.join(timeout=0.3)\nprint(\"deadlock: holder_alive=\", t1.is_alive(), \"waiter_alive=\", t2.is_alive())",
+      "codeLang": "python"
+    }
+  ]
+}

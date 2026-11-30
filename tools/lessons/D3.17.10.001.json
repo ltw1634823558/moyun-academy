@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.17.10.001",
+  "sections": [
+    {
+      "title": "回调跑几次由位置定，输出却一模一样",
+      "body": "`map` 和 `filter` 都是逐元素跑一趟，但回调跑几次取决于谁在前。`map` 的产物长度等于输入长度，所以排在后面的 `filter` 必须把**每一个映射结果**都检查一遍；反过来先 `filter`，`map` 只处理幸存者。\n\n实测 6 个元素：`map->filter` 一共 12 次回调（6+6），`filter->map` 只有 9 次（6+3），两者的输出 `[8,10,12]` 完全相同。省下的是 3 次回调，元素越多差距越大。\n\n取舍在什么时候反转：只有**筛选条件能在原值上判定**时才能先筛。如果条件依赖映射结果（比如“平方后超过 6”），先筛就得把映射逻辑复制进筛选回调，两份逻辑迟早会改歪。这时要么先 `map`，要么在 `map` 里算一次、把中间量一起带下去。\n\n还有一个前提：映射函数必须是纯函数。若 `map` 回调里发请求、写日志，调换顺序会直接改变副作用次数（下一节就能看到副作用根本不会被跳过）。",
+      "code": "'use strict';\n// 串联顺序决定回调跑几次：map 在前则 map 吃全量，filter 在前则 map 只吃幸存者\n// 实测：map->filter 共 12 次回调，filter->map 共 9 次，两者输出完全相同\nconst nums = [1, 2, 3, 4, 5, 6];\n\nlet m1 = 0, f1 = 0;\nconst mapFirst = nums\n  .map((x) => { m1 += 1; return x * 2; })\n  .filter((x) => { f1 += 1; return x > 6; });\nconsole.log('[map->filter] map_calls=' + m1 + ' filter_calls=' + f1 + ' total=' + (m1 + f1) + ' out=' + JSON.stringify(mapFirst));\n\nlet m2 = 0, f2 = 0;\nconst filterFirst = nums\n  .filter((x) => { f2 += 1; return x > 3; })\n  .map((x) => { m2 += 1; return x * 2; });\nconsole.log('[filter->map] map_calls=' + m2 + ' filter_calls=' + f2 + ' total=' + (m2 + f2) + ' out=' + JSON.stringify(filterFirst));\n\nconsole.log('[same output] ' + (JSON.stringify(mapFirst) === JSON.stringify(filterFirst)));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "先 `filter` 后 `map` 在输出上等价、在回调次数上更少，默认就这么写。",
+        "筛选条件依赖映射结果时，顺序不能随便换，否则会把变换逻辑拆成两份。",
+        "回调里有副作用时，两种顺序不等价：跑几次不一样。"
+      ],
+      "pitfalls": [
+        "看到输出相同就认为两种写法一样，忽略了回调次数差 3 次（实测 12 对 9）。",
+        "在 `map` 回调里 `console.log` 打印调试，换成 `filter` 在前后日志条数变了，误以为数据少了。",
+        "把带计数器的回调两次嵌套使用，计数器被累加两遍，得出“数据量翻倍”的错结论。"
+      ]
+    },
+    {
+      "title": "map 的长度永远等于输入，return undefined 一个都筛不掉",
+      "body": "`map` 对每个元素调一次回调，把返回值放进新数组，**长度恒等于输入长度**。想用 `return undefined` 表示“不要这个”，得到的是长度不变、下标 0 的槽存在但值为 `undefined` 的数组——一个元素都没少。\n\n实测 `[1,2,3,4]` 筛偶数并乘 10：只 `map` 的版本 length=4、`JSON.stringify` 输出 `[null,20,null,40]`（undefined 被序列化成 null）；`filter` 后再 `map` 的版本 length=2、输出 `[20,40]`。\n\n副作用也照跑：4 个元素 4 次回调，一个都跳不过。所以“用 map 顺手筛掉一些”在语义和性能上都不成立。\n\n要清理这种半成品数组只能再补一个 `filter(Boolean)`，但那是另一趟遍历，而且 `Boolean` 会把 0 和空字符串一起丢掉（本文末节有实测）。一开始就用 `filter` 再 `map` 最省事。",
+      "code": "'use strict';\n// map 一定等长、一定跑满；想靠 return undefined 做筛选，长度一个都减不掉\n// 实测：map 版 length=4（槽 0 存在、值为 undefined），filter+map 版 length=2\nconst fmt = (a) => '[' + Array.from(a, (v) => (typeof v === 'number' && Number.isNaN(v) ? 'NaN' : v === undefined ? 'undefined' : JSON.stringify(v))).join(',') + ']';\n\nconst src = [1, 2, 3, 4];\n\nconst viaMap = src.map((x) => (x % 2 === 0 ? x * 10 : undefined));\nconst viaFilterMap = src.filter((x) => x % 2 === 0).map((x) => x * 10);\n\nconsole.log('[map only]   length=' + viaMap.length + ' out=' + fmt(viaMap));\nconsole.log('[filter+map] length=' + viaFilterMap.length + ' out=' + fmt(viaFilterMap));\nconsole.log('[slot 0 in viaMap] ' + (0 in viaMap) + '  viaMap[0]=' + String(viaMap[0]) + '  JSON=' + JSON.stringify(viaMap));\n\nlet sideEffects = 0;\nconst logged = src.map((x) => { sideEffects += 1; return x > 2 ? x : undefined; });\nconsole.log('[side effects] callbacks=' + sideEffects + ' length=' + logged.length);\n\nconst cleaned = logged.filter(Boolean);\nconsole.log('[then filter(Boolean)] length=' + cleaned.length + ' out=' + fmt(cleaned));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "`map` 的契约是“长度不变、逐位映射”，它从不负责删除。",
+        "删除元素只有 `filter` 一条路；嵌套写 `map(...).filter(...)` 比在 `map` 里判空安全得多。",
+        "`undefined` 进入 `JSON.stringify` 会变成 `null`，存盘后两种状态已经分不开。"
+      ],
+      "pitfalls": [
+        "以为 `map` 里 `return undefined` 等于“筛掉”：实测 length 还是 4，只是两个槽的值变成了 undefined。",
+        "用 `map` 的结果直接求和或取最大值，碰到那些 `undefined` 槽位得到 `NaN`。",
+        "在 `map` 里调用下游接口并指望“没返回就不发”：实测 4 个元素调了 4 次。"
+      ]
+    },
+    {
+      "title": "稀疏数组：map 跳过空洞却保住 length，filter 把结果压实",
+      "body": "`map`/`filter` 都先做 HasProperty 检查，空洞**不调用回调**；差别在结果：`map` 起一个同长度数组，空洞位照样留空；`filter` 用 push 逐个追加，空洞被彻底跳过，结果长度收缩且压实。\n\n实测 `[1,2,3]` 把 length 设成 6、再填回下标 4：源 length=6、实际存在 4 个槽。`map` 回调只跑 4 次、结果 length 仍是 6、下标 3 不存在；`filter` 回调也跑 4 次，但结果 length=4、输出 `[1,2,3,5]`。\n\n更极端的是 `new Array(3).map(...)`：3 个槽全是洞，回调 0 次，得到还是 3 个洞——这就是 `Array.from({length:3}, fn)` 存在的理由。\n\n结论：`map` 之后不能假定每个下标都有值，`filter` 之后不能假定下标与源一一对应。要按下标对齐就用 `map` 保位置，要紧凑就用 `filter`。",
+      "code": "'use strict';\n// 稀疏数组：map 跳过空洞但保住 length，filter 跳过空洞并把结果压实\n// 实测：map 后 length=6 且槽 3 不存在；filter 后 length=4\nconst fmt = (a) => '[' + Array.from(a, (v) => (typeof v === 'number' && Number.isNaN(v) ? 'NaN' : v === undefined ? 'undefined' : JSON.stringify(v))).join(',') + ']';\n\nconst a = [1, 2, 3];\na.length = 6;        // 下标 3、4、5 成为空洞\na[4] = 5;            // 填掉 4，剩下 3 和 5 两个洞\n\nconst present = [0, 1, 2, 3, 4, 5].filter((i) => i in a).length;\nconsole.log('[source] length=' + a.length + ' present=' + present + ' holes=' + (a.length - present));\n\nlet mapCalls = 0, filterCalls = 0;\nconst m = a.map((x) => { mapCalls += 1; return x * 2; });\nconst f = a.filter((x) => { filterCalls += 1; return x > 0; });\n\nconsole.log('[map]    length=' + m.length + ' callback_calls=' + mapCalls + ' slot3_exists=' + (3 in m) + ' out=' + fmt(m));\nconsole.log('[filter] length=' + f.length + ' callback_calls=' + filterCalls + ' out=' + fmt(f));\n// new Array(n) 起步全是洞：map 一次回调都不跑\nlet freshCalls = 0;\nconst fresh = new Array(3).map((_, i) => { freshCalls += 1; return i; });\nconsole.log('[new Array(3).map] length=' + fresh.length + ' callback_calls=' + freshCalls + ' slot0_exists=' + (0 in fresh) + ' out=' + fmt(fresh));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "`map` 保位置（下标不变、长度不变），`filter` 只保顺序（下标会重排）。",
+        "判断某一位有没有元素用 `i in a`，不要用 `a[i] === undefined`：空洞和真 undefined 读出来一样。",
+        "需要紧凑数组时先 `Array.from(arr)` 或 `[...arr]` 把洞填成 undefined，再跑 `map` 才能保证每位都跑到。"
+      ],
+      "pitfalls": [
+        "以为 `map` 会像 `for` 循环那样走满 length：实测 6 个位只跑了 4 次回调。",
+        "把 `filter` 的下标当原数组下标用，去另一个平行数组里取值，结果整体错位。",
+        "用 `new Array(n).map(...)` 初始化：实测回调 0 次，得到的还是一个全空的数组。"
+      ]
+    },
+    {
+      "title": "两趟遍历的代价：实测 1.5 倍回调，一趟写法少一半",
+      "body": "`filter(...).map(...)` 是两趟遍历：第一趟判每个元素，第二趟只处理幸存者，回调次数 = n + 幸存数。实测 100 万个元素、保留一半：两趟共 1500000 次回调，一趟的 `reduce` 版本只有 1000000 次，比值 1.50x；耗时分别是约 20ms 和约 10ms。\n\n但不要把这个结论当教条。两趟写法更容易读，且中间数组被 V8 分配得很快；只有在热点路径（数据量上万、频繁调用）上才值得合并。一趟写法的代价是可读性：筛选、变换、累加挤在一个回调里。\n\n一趟写法有个必须守的细节：`reduce` 的初始值不能省。省了之后第一个元素会变成累加器，实测 `[1,2,3].reduce((acc,x) => { acc.push(x); return acc; })` 直接抛 `TypeError: acc.push is not a function`。\n\n另一个常见变体是先 `flatMap` 再筛，或者用 `for...of` + `push` 手写；它们和 `reduce` 版本一样都是一趟，选哪个取决于团队习惯，不取决于性能。",
+      "code": "'use strict';\n// 两趟 vs 一趟：filter+map 每个元素至少碰两次，reduce 只碰一次\n// 实测：两趟 1500000 次回调，一趟 1000000 次，比值 1.50x\nconst N = 1000000;\nconst arr = Array.from({ length: N }, (_, i) => i + 1);\n\nlet visits = 0;\nconst t0 = process.hrtime.bigint();\nconst twoPass = arr.filter((x) => { visits += 1; return x % 2 === 0; }).map((x) => { visits += 1; return x * x; });\nconst t1 = process.hrtime.bigint();\nconst twoPassVisits = visits;\n\nvisits = 0;\nconst t2 = process.hrtime.bigint();\nconst onePass = arr.reduce((acc, x) => { visits += 1; if (x % 2 === 0) acc.push(x * x); return acc; }, []);\nconst t3 = process.hrtime.bigint();\n\nconsole.log('[two pass] visits=' + twoPassVisits + ' out_length=' + twoPass.length + ' ms=' + Number(t1 - t0) / 1e6);\nconsole.log('[one pass] visits=' + visits + ' out_length=' + onePass.length + ' ms=' + Number(t3 - t2) / 1e6);\nconsole.log('[same output] ' + (twoPass.length === onePass.length && twoPass[0] === onePass[0] && twoPass[499999] === onePass[499999]));\nconsole.log('[ratio] visits ' + (twoPassVisits / visits).toFixed(2) + 'x');\n// reduce 省略初值：第一个元素成了累加器，push 直接炸\ntry {\n  [1, 2, 3].reduce((acc, x) => { acc.push(x); return acc; });\n} catch (e) {\n  console.log('[reduce without init] ' + e.constructor.name + ': ' + e.message);\n}\n",
+      "codeLang": "javascript",
+      "tips": [
+        "两趟遍历的回调次数是 n + 幸存数，不是 2n；筛得越很省越多。",
+        "合并前先确认这段代码在热点上：不是热点就保持两趟，可读性更值钱。",
+        "`reduce` 合并时必须给初始值 `[]`，否则第一个元素被当成累加器。"
+      ],
+      "pitfalls": [
+        "把 `reduce` 当万能替代，结果一个回调里塞了三件事，下一个人看不懂。",
+        "在 `reduce` 里用 `acc.push(...)` 但忘了返回 `acc`，第二轮累加器就是 `undefined`。",
+        "看到“两趟比一趟慢 1.5 倍”就把所有 `filter+map` 改成 `reduce`，代码可读性下降换来的只是几毫秒。"
+      ]
+    },
+    {
+      "title": "链末的过滤器：filter(Boolean) 只认假值，NaN 会一路穿到底",
+      "body": "`filter(Boolean)` 看上去像“清掉空值”，实际只保留**真值**。实测 `[0, 1, '', 'a', null, undefined, NaN, false, '0']` 过一遍只剩 `[1,'a','0']`——业务上合法的 0 和空字符串也没了。只想丢 null/undefined 就得写 `filter(x => x !== null && x !== undefined)`，实测剩 7 个。\n\nNaN 是另一个陷阱：它与任何值比较都返回 false，所以 `filter(n => n > 0)` 会把 NaN 顺带丢掉——看上去像修好了，实际是把“计算失败”和“不合格”混为一谈。实测 `['12','x9','30'].map(p => Number(p)*2)` 得 `[24,NaN,60]`，过 `filter(n => n > 0)` 变 `[24,60]`，过 `filter(n => n !== 0)` 仍有 NaN；不加检查直接求和得 `NaN`。\n\n正确做法是把两件事分开：先用 `Number.isNaN` 或 `Number.isFinite` 把解析失败的元素挑出来报错（实测能挑出 1 个），再对合法数据做业务筛选。不要让一个 `> 0` 顺手把数据错误也筛掉。",
+      "code": "'use strict';\n// filter(Boolean) 只认假值，不认\"业务上空\"；map 里的 NaN 会一路穿到下游\n// 实测：filter(Boolean) 后剩 3 个；NaN 只在 filter(n > 0) 后消失，直接求和得 NaN\nconst fmt = (a) => '[' + Array.from(a, (v) => (typeof v === 'number' && Number.isNaN(v) ? 'NaN' : v === undefined ? 'undefined' : JSON.stringify(v))).join(',') + ']';\n\nconst raw = [0, 1, '', 'a', null, undefined, NaN, false, '0'];\nconsole.log('[filter(Boolean)]      ' + fmt(raw.filter(Boolean)));\nconsole.log('[only nullish dropped]  ' + fmt(raw.filter((x) => x !== null && x !== undefined)));\n\nconst prices = ['12', 'x9', '30'];\nconst doubled = prices.map((p) => Number(p) * 2);\nconsole.log('[map Number(p)*2]       ' + fmt(doubled));\nconsole.log('[filter(n => n > 0)]    ' + fmt(doubled.filter((n) => n > 0)));\nconsole.log('[filter(n => n !== 0)]  ' + fmt(doubled.filter((n) => n !== 0)));\nconsole.log('[Number.isNaN survivors] ' + doubled.filter(Number.isNaN).length + ' of ' + doubled.length);\nconsole.log('[sum without check] ' + doubled.reduce((s, n) => s + n, 0));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "`filter(Boolean)` 等于`filter(x => !!x)`，它不知道什么叫“业务空”。",
+        "要丢弃的到底是 null/undefined 还是所有假值，先写清楚再选函数。",
+        "`Number.isNaN` 只对数值型的 NaN 为真，字符串 `'NaN'` 不算，用 `isNaN` 会先做类型转换。"
+      ],
+      "pitfalls": [
+        "用 `filter(Boolean)` 清理价格列表，把真实的 0 元商品一起删了。",
+        "以为`filter(n => n > 0)`能“清理异常值”，实际把 NaN 和负数混在一起丢，错误被掩盖。",
+        "对 `map` 结果直接 `reduce((s,n) => s+n)` 求和：一个 NaN 就让全部结果变成 NaN（实测就是这样）。"
+      ]
+    }
+  ]
+}

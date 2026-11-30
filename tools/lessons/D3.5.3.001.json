@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.5.3.001",
+  "sections": [
+    {
+      "title": "401 与 403 之间隔着一次查库：授权挂在路由上，订单表漏 80%",
+      "body": "认证回答的是「这个请求属于谁」，产出一个 subject；授权回答的是「这个 subject 对这条资源做这个动作，允不允许」。两者的分界线不是状态码，而是**资源本身有没有参与判断**。路由层的 `@login_required` 只看得到 subject，看不到 `order.owner`——它放过的每个请求都还没被问过「这条记录是不是你的」。\n\n1000 条订单、5 个用户、每人 200 条：u0 走资源级校验只看到 200 条；把校验退回路由级，同一个 u0 看到 **1000 条**，多出来的 **800 条（80%）** 就是水平越权的全部产出。删除接口更直接：u0 删 u3 的订单，路由级返回 204（真删了），资源级返回 403。\n\n代价不对称：写的时候省下的是每个接口一行 owner 判断，被利用时付出的是全表数据、一批客服工单和一次通报。这也解释了 401 与 403 为什么不能混：401 是「没认出你」，403 是「认出了但不许」。前端把 403 当登录过期去刷新令牌，会用同一个令牌无限重试。",
+      "code": "ORDERS = [{\"id\": i, \"owner\": f\"u{i % 5}\", \"amount\": 100 + i} for i in range(1000)]\nME = \"u0\"\n\ndef authenticated(user):\n    return user is not None\n\ndef owns(user, order):\n    return order[\"owner\"] == user\n\ndef list_orders(user, guard_on_resource):\n    if not authenticated(user):\n        return 401\n    if not guard_on_resource:\n        return 200, len(ORDERS)\n    return 200, sum(1 for o in ORDERS if owns(user, o))\n\nprint(\"orders in db:\", len(ORDERS))\nprint(\"anonymous        ->\", list_orders(None, True))\nprint(\"logged-in u0     ->\", list_orders(ME, True))\nprint(\"guard only route ->\", list_orders(ME, False))\nleak = list_orders(ME, False)[1] - list_orders(ME, True)[1]\nprint(\"rows leaked to u0:\", leak, f\"({leak / len(ORDERS):.0%} of the table)\")\n\ndef delete(actor, order_id, check):\n    order = ORDERS[order_id]\n    if check == \"route\":\n        return 204, \"deleted\"\n    if check == \"resource\" and not owns(actor, order):\n        return 403, \"not your order\"\n    return 204, \"deleted\"\n\nprint(\"route-level  u0 deletes u3 order ->\", delete(\"u0\", 3, \"route\"))\nprint(\"resource-lvl u0 deletes u3 order ->\", delete(\"u0\", 3, \"resource\"))",
+      "codeLang": "python",
+      "tips": [
+        "授权判断的输入是三元组 (subject, action, resource)；只拿到 subject 的检查是认证，不是授权。",
+        "owner 判断要写进查询条件（WHERE owner = :me），不要取回记录后再 if：少一条分支就少一个漏判点。",
+        "401 让客户端去登录，403 让客户端放弃；两者混用会引出「刷新令牌再重试」的死循环。"
+      ],
+      "pitfalls": [
+        "只在列表接口写 `if o.owner != me: continue`，详情接口忘了写：列表挡住 800 条，`GET /orders/{id}` 照样把别人的记录一条条吐出来。",
+        "用「ID 猜不到」当授权：自增 ID 会出现在分享链接、日志和 Referer 里，猜不到不等于拿不到，u0 删 u3 的订单照样返回 204。",
+        "前端隐藏删除按钮当权限：接口本身没有 owner 检查，改一次请求就能删，服务端日志里是一次正常的 204。"
+      ]
+    },
+    {
+      "title": "口令存储的三件事：盐管桶数、迭代管速度、比较管时间",
+      "body": "盐、慢哈希、常量时间比较解决的是三个不同的问题，缺一个都留下可测的缺口。\n\n盐管**桶数**：1000 个账号用同一个口令 `123456`，裸 sha256 入库只有 **1** 个不同摘要，撞开一个等于撞开 1000 个；每个账号配 16 字节随机盐后变成 **1000** 个。盐不保密，唯一且够长就够。\n\n迭代管**速度**：本机 sha256 **1,625,033~1,791,169 次/秒**，pbkdf2-HMAC-SHA256 跑 60 万次只有 **3.77~4.02 次/秒**，差 **43 万~44.5 万倍**。换成 6 位纯数字（10^6 个候选）：快哈希 **0.56~0.62 秒**出结果，pbkdf2 要 **69.0~73.8 小时**。\n\n比较管**时间**：`==` 在第一个不同字节就返回。纯 Python 版对 32 字节摘要的比较次数是 **1 / 9 / 32**（前缀匹配多长就比多少）；对 1 MB 的 bytes，首字节不同 **17 ns**、末字节不同 **35,659~42,105 ns**，差 **2100~2500 倍**。`hmac.compare_digest` 恒定遍历全长，把这个信号抹掉。",
+      "code": "import hashlib, hmac, secrets, time\n\nPW = b\"123456\"\n\n# 1) 盐管桶数：同一个口令，1000 个账号\nno_salt = {hashlib.sha256(PW).hexdigest() for _ in range(1000)}\nwith_salt = {hashlib.pbkdf2_hmac(\"sha256\", PW, secrets.token_bytes(16), 2).hex() for _ in range(1000)}\nprint(\"1000 accounts, same password -> distinct digests: no-salt =\", len(no_salt),\n      \"| 16B-salt =\", len(with_salt))\n\n# 2) 迭代管速度：每秒能算多少次\ndef rate(fn, n):\n    t0 = time.perf_counter()\n    for _ in range(n):\n        fn()\n    return n / (time.perf_counter() - t0)\n\nr_sha = rate(lambda: hashlib.sha256(PW).digest(), 200_000)\nr_pbk = rate(lambda: hashlib.pbkdf2_hmac(\"sha256\", PW, b\"0123456789abcdef\", 600_000), 4)\nprint(f\"sha256 {r_sha:,.0f}/s | pbkdf2-600k {r_pbk:.2f}/s | ratio {r_sha / r_pbk:,.0f}x\")\nprint(f\"6-digit PIN (10^6): sha256 {10**6 / r_sha:.2f} s | pbkdf2-600k {10**6 / r_pbk / 3600:.1f} h\")\n\n# 3) 比较管时间：== 在第一个不同字节就返回\ndef leaky(a, b):\n    seen = 0\n    for x, y in zip(a, b):\n        seen += 1\n        if x != y:\n            return False, seen\n    return True, seen\n\ndigest = hashlib.sha256(PW).digest()\nfor k in (0, 8, 31):\n    probe = digest[:k] + bytes([digest[k] ^ 1]) + digest[k + 1:]\n    _, seen = leaky(probe, digest)\n    print(f\"first diff at byte {k:>2} -> leaky compared {seen:>2} bytes, compare_digest ok={hmac.compare_digest(probe, digest)}\")\n\n# 4) 1 MB 输入上的同一个早退\nbase = b\"a\" * 1_000_000\nREPS = 200\n\ndef per_op(probe):\n    best = 1e18\n    for _ in range(7):\n        t0 = time.perf_counter()\n        for _ in range(REPS):\n            base == probe\n        best = min(best, (time.perf_counter() - t0) / REPS)\n    return best * 1e9\n\nfor pos in (0, 999_999):\n    p = bytearray(base)\n    p[pos] ^= 1\n    print(f\"1MB, first differing byte {pos:>7}: {per_op(bytes(p)):>10,.0f} ns per compare\")",
+      "codeLang": "python",
+      "tips": [
+        "盐用 `secrets.token_bytes(16)`，不要 `random`：MT19937 的状态可从少量输出反推，能反推就谈不上「唯一」。",
+        "迭代次数是容量规划参数：60 万次在本机是 256.9 ms/次登录，这个毫秒数就是攻击者每次猜测的下限。",
+        "口令比较一律走 `hmac.compare_digest`；它不解决强度，只解决「逐字节泄露前缀」。"
+      ],
+      "pitfalls": [
+        "用 `sha256(pw + salt)` 这种快哈希代替慢哈希：盐让 1000 个账号变成 1000 次计算，但每次只要一百七十万分之一秒，6 位数字 0.6 秒仍然跑完。",
+        "全库共用一个固定盐（`sha256(\"SALT\" + pw)`）：等于无盐，1000 个账号还是 1 个不同摘要。",
+        "自己写 `if stored == calc:` 比较摘要：1 MB 输入下前缀命中越长越慢（17 ns 对 42,105 ns），攻击者按耗时排序就能逐字节试出摘要。"
+      ]
+    },
+    {
+      "title": "令牌的 alg 是攻击者写的字段：alg=none 与 RS256 混淆两次实测",
+      "body": "JWT 的 header 由**客户端**提交，验签方却常把它当配置读。两种塌法都出自同一件事：让攻击者决定「怎么验」。\n\n`alg=none`：合法 HS256 令牌 **116** 字符；把 header 改成 `{\"alg\": \"none\"}`、payload 的 `role` 改成 `admin`、签名段留空，得到 **73** 字符的伪造令牌。信任 header 的验签器返回 `True`，理由写成「alg 是 none，不校验签名」；把算法钉死进白名单的验签器返回 `False`。\n\n算法混淆：服务端按 RS256 部署，验签时把**公钥**当 HMAC 密钥传下去。公钥是公开的，攻击者拿它签一个 HS256 令牌（**117** 字符），同一个验签器返回 `True`。两次攻击都不需要私钥，只需要知道「服务端信了 header」。\n\n代价侧也要算：钉死算法的验签 10 万次 **538 ms**，约 **5.4 µs/次**——比任何一次数据库查询都便宜三个数量级，没有理由为它省掉一个白名单。",
+      "code": "import base64, hashlib, hmac, json, time\n\ndef b64(raw):\n    return base64.urlsafe_b64encode(raw).rstrip(b\"=\").decode()\n\ndef enc(obj):\n    return b64(json.dumps(obj, separators=(\",\", \":\"), sort_keys=True).encode())\n\ndef dec(seg):\n    return json.loads(base64.urlsafe_b64decode(seg + \"=\" * (-len(seg) % 4)))\n\nSECRET = b\"server-secret\"\nPUBKEY = b\"-----BEGIN PUBLIC KEY-----MFwwDQYJKoZIhvcNAQ...-----END PUBLIC KEY-----\"\n\ndef sign_hs256(header, payload, key):\n    body = enc(header) + \".\" + enc(payload)\n    return body + \".\" + b64(hmac.new(key, body.encode(), hashlib.sha256).digest())\n\nlegit = sign_hs256({\"alg\": \"HS256\", \"typ\": \"JWT\"}, {\"sub\": \"u0\", \"role\": \"user\"}, SECRET)\nprint(\"legit HS256 token len:\", len(legit))\n\n# 攻击一：把 alg 改成 none，签名段留空\nforged = enc({\"alg\": \"none\", \"typ\": \"JWT\"}) + \".\" + enc({\"sub\": \"u0\", \"role\": \"admin\"}) + \".\"\nprint(\"forged alg=none token len:\", len(forged))\n\ndef verify_trusting_header(tok, key):\n    h, p, s = tok.split(\".\")\n    if dec(h)[\"alg\"] == \"none\":\n        return True, \"alg=none accepted, signature not checked\"\n    body = h + \".\" + p\n    return hmac.compare_digest(b64(hmac.new(key, body.encode(), hashlib.sha256).digest()), s), \"HS256\"\n\ndef verify_pinned(tok, key):\n    h, p, s = tok.split(\".\")\n    if dec(h)[\"alg\"] != \"HS256\":\n        return False, \"alg not in allow-list\"\n    body = h + \".\" + p\n    return hmac.compare_digest(b64(hmac.new(key, body.encode(), hashlib.sha256).digest()), s), \"HS256\"\n\nprint(\"trusting header  ->\", verify_trusting_header(forged, SECRET))\nprint(\"pinned allowlist ->\", verify_pinned(forged, SECRET))\n\n# 攻击二：RS256 部署，验签时把「公钥」当成 HMAC 密钥\nh = enc({\"alg\": \"HS256\", \"typ\": \"JWT\"})\np = enc({\"sub\": \"u0\", \"role\": \"admin\"})\nconfused = h + \".\" + p + \".\" + b64(hmac.new(PUBKEY, (h + \".\" + p).encode(), hashlib.sha256).digest())\nprint(\"confused token len:\", len(confused))\nprint(\"verifier keyed with PUBLIC KEY ->\", verify_trusting_header(confused, PUBKEY))\n\nt0 = time.perf_counter()\nfor _ in range(100_000):\n    verify_pinned(confused, SECRET)\nprint(f\"100k pinned verifications: {(time.perf_counter() - t0) * 1000:.0f} ms\")",
+      "codeLang": "python",
+      "tips": [
+        "验签前先从白名单取算法、再从白名单取密钥；alg 只允许用来「拒绝」，不允许用来「选择」。",
+        "RS256 与 HS256 的密钥类型不同（非对称对对称），把两者塞进同一个 key 参数，混淆就只是时间问题。",
+        "5.4 µs/次的验签成本说明「校验算法」不是性能问题，是纪律问题。"
+      ],
+      "pitfalls": [
+        "调 `jwt.decode(token, key)` 而不传 `algorithms=[...]`：库按 header 的 alg 决定怎么验，`none` 与公钥混淆两类都从这里进来。",
+        "只挡住 `alg=none` 就以为完了：RS256 被改成 HS256 时 alg 是合法值，白名单里恰好写着 HS256 反而放行。",
+        "把 `role` 放在 payload 里却不在服务端复核：payload 是 base64 不是加密，改完重新编码即可；签名只保证「没被改过」，前提是验签真的跑了。"
+      ]
+    },
+    {
+      "title": "重放：签名完全正确的请求，第 1000 次也是合法的",
+      "body": "签名证明「这条消息由持钥方生成」，不证明「它是第一次出现」。把一笔 1000 元转账原样重发 1000 次：\n\n只验签的服务端 **1000 次全部 200**，余额从 10000 变成 **-990000**——每一笔签名都正确，日志里没有任何异常。加上 300 秒时间窗 + nonce 去重后，同样 1000 次得到 **1 次 200、999 次 409**，余额 **9000**，只扣了一次。\n\n两者不能互相替代：301 秒时重放被 `expired` 挡住，靠的是窗口不是 nonce；窗口内的重放在第 2 次就被 nonce 挡下，靠的是 nonce 不是窗口。它们做乘法——窗口限定「能重放多久」，nonce 限定「能重放几次」。\n\n代价是每个写请求多一次 nonce 的读写：TTL 设成窗口长度（300 秒）即可，过期即删，不需要持久化，也不需要跨机房强一致。",
+      "code": "import hashlib, hmac\n\nKEY = b\"server-secret\"\nWINDOW = 300\nBALANCE = {\"u0\": 10_000}\n\ndef build(amount, nonce, ts):\n    return f\"POST /transfer from=u0 amount={amount} nonce={nonce} ts={ts}\"\n\ndef mac(msg):\n    return hmac.new(KEY, msg.encode(), hashlib.sha256).hexdigest()\n\ndef naive(msg, sig, now):\n    if not hmac.compare_digest(mac(msg), sig):\n        return 401, \"bad signature\"\n    BALANCE[\"u0\"] -= int(msg.split(\"amount=\")[1].split()[0])\n    return 200, \"transferred\"\n\ndef hardened(msg, sig, now, seen):\n    if not hmac.compare_digest(mac(msg), sig):\n        return 401, \"bad signature\"\n    ts = int(msg.split(\"ts=\")[1])\n    nonce = msg.split(\"nonce=\")[1].split()[0]\n    if now - ts > WINDOW:\n        return 401, \"expired\"\n    if nonce in seen:\n        return 409, \"replay\"\n    seen.add(nonce)\n    BALANCE[\"u0\"] -= int(msg.split(\"amount=\")[1].split()[0])\n    return 200, \"transferred\"\n\nprint(\"balance start:\", BALANCE[\"u0\"])\nmsg = build(1000, \"n-8f21\", 1_700_000_000)\nsig = mac(msg)\ncodes = [naive(msg, sig, 1_700_000_001)[0] for _ in range(1000)]\nprint(f\"naive   : 1000 replays -> 200 x{codes.count(200)}  balance={BALANCE['u0']}\")\n\nBALANCE[\"u0\"] = 10_000\nseen = set()\ncodes = [hardened(msg, sig, 1_700_000_001, seen)[0] for _ in range(1000)]\nprint(f\"hardened: 1000 replays -> 200 x{codes.count(200)}  409 x{codes.count(409)}  balance={BALANCE['u0']}\")\nprint(\"replay 301 s later ->\", hardened(msg, sig, 1_700_000_301, set()))\nprint(\"replay 408 s later ->\", hardened(msg, sig, 1_700_000_408, set()))",
+      "codeLang": "python",
+      "tips": [
+        "幂等键（Idempotency-Key）与 nonce 是同一件事的两种叫法：服务端存「已处理的键」，重复请求直接返回首次结果。",
+        "时间窗必须由服务端时钟判断，客户端传的 ts 只用来算差值，不能用来决定「现在几点」。",
+        "nonce 记录的 TTL 等于窗口长度：存久了占空间，存短了窗口失效。"
+      ],
+      "pitfalls": [
+        "只在登录接口做 nonce、支付接口只验签：重放的目标从来是能改状态的写接口，登录重放最多多一个 session。",
+        "用「时间戳单调递增」当去重：原样重发时 ts 也不变，单调检查在窗口内根本不触发，1000 次里 999 次照样扣款。",
+        "把 nonce 存在进程内存里：多实例部署时请求落到另一台，nonce 集合是空的，去重直接失效。"
+      ]
+    },
+    {
+      "title": "强度、延迟、可用性三个数一起动：反转点在登录路径上",
+      "body": "安全不是单参数。把 pbkdf2 的迭代次数往上调，三个数同时动：\n\n- 10 万：**41.1 ms**/次登录，单核 **24.3 QPS**，扛 1000 QPS 要 **42** 核。\n- 60 万：**256.9 ms**，**3.9 QPS**，**257** 核。\n- 120 万：**502.2 ms**，**2.0 QPS**，**503** 核。\n- 500 万：**2531 ms**，**0.4 QPS**，**2531** 核。\n\n反转场景一：内部管理后台只有 20 个运营，500 万迭代完全付得起，那里应该拉满；面向千万用户的登录入口用 500 万，等于把登录页做成最好的 DoS 入口——攻击者不需要口令，发一堆请求就能占满 CPU。\n\n反转场景二：一次性迁移。100 万用户按 60 万重算，4 核要 **20.4 小时**；按 10 万只要 **3.5 小时**。这时正确的做法不是降强度，而是「历史摘要按 10 万保留 + 用户登录时按需升级到 60 万」，把成本摊到真实登录上。\n\n可用性还有第三条：认证失败要故意慢（否则用户名可枚举），授权失败要快（否则每个 403 都在替你放大攻击面）。两者塞进同一个中间件，通常两边都做错。",
+      "code": "import hashlib, math, time\n\nPW, SALT = b\"123456\", b\"0123456789abcdef\"\n\ndef login_cost(iterations, reps=3):\n    best = 1e9\n    for _ in range(reps):\n        t0 = time.perf_counter()\n        hashlib.pbkdf2_hmac(\"sha256\", PW, SALT, iterations)\n        best = min(best, time.perf_counter() - t0)\n    return best\n\nfor it in (100_000, 600_000, 1_200_000, 5_000_000):\n    d = login_cost(it)\n    qps = 1 / d\n    print(f\"iterations {it:>9,}  {d * 1000:>8.1f} ms/login  per-core QPS {qps:>6.1f}  cores for 1000 QPS {math.ceil(1000 / qps):>5}\")\n\nusers, cores = 1_000_000, 4\nprint(f\"migrate {users:,} users at 600k iters on {cores} cores: {users * login_cost(600_000) / cores / 3600:>6.1f} h\")\nprint(f\"migrate {users:,} users at 100k iters on {cores} cores: {users * login_cost(100_000) / cores / 3600:>6.1f} h\")",
+      "codeLang": "python",
+      "tips": [
+        "迭代次数是容量规划参数，不是「越大越安全」的旋钮：60 万时单核 3.9 QPS，1000 QPS 要 257 核，账单会先说话。",
+        "迁移用「低迭代存量 + 登录时升级」，别指望一次性重算：100 万用户 4 核 20.4 小时，这期间还要照常接登录。",
+        "认证失败与授权失败的耗时策略相反，别共用一个中间件。"
+      ],
+      "pitfalls": [
+        "为了「更安全」把迭代调到 500 万：单次 2531 ms，登录先超时，可用性把安全一起带走。",
+        "迁移时直接改参数不标记版本：老摘要按新参数校验会全部失败，等于全员重置口令；库里要存 iterations 或 key id。",
+        "拿「登录接口 RT 变长」当安全指标：慢可能是慢哈希，也可能是被撞库，两者要分开看。"
+      ]
+    }
+  ]
+}

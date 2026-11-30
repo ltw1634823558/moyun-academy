@@ -1,0 +1,84 @@
+{
+  "kp_id": "D3.12.20.001",
+  "sections": [
+    {
+      "title": "环境变量在 spawn 那一刻被整表拷贝，之后父子各改各的副本",
+      "body": "环境变量不存在「共享的那一份」：进程创建那一刻（Windows 的 `CreateProcess`、Linux 的 `execve`）系统把父进程的环境块整块复制给新进程，之后两份再无关联。这条语义决定了它的**生效时刻**——配置写好却不生效，绝大多数是「写」发生在早已启动的进程里。\n\n实测：父进程加了 3 个变量，表从 73 条涨到 76 条；子进程看到 76 条，与父进程一致，三个值都是 `dev`。父进程把 `MOYUN_MODE` 改成 `prod` 之后再起一个子进程，新进程看到 `prod`；已经在跑的那些进程不会跟着变，它们各持启动那一刻的副本。反向也一样：子进程自己写 `MOYUN_X=1`，父进程读出来是 `None`。\n\n最容易耗掉半天的是 `os.putenv`：调完之后 `os.environ.get(\"MOYUN_PUT\")` 返回 `None`，可子进程看到的是 `'1'`，而父进程表仍是 76 条。因为 `putenv` 只动 C 层的 environ，Python 那张字典没被通知——读侧撒谎、写侧生效。\n\n判据：怀疑变量没生效，先确认读它的进程是什么时候启动的，再看写入走的是 `os.environ[k] = v`（字典与 C 层一起改）还是裸 `os.putenv`。",
+      "code": "\"\"\"环境变量是 spawn 那一刻整表复制的快照: 之后父子各改自己那份。\"\"\"\nimport os\nimport subprocess\nimport sys\n\nMARK = (\"MOYUN_MODE\", \"MOYUN_TOKEN\", \"MOYUN_DEBUG\")\n\n\ndef run_child(code):\n    \"\"\"起一个子进程, 让它在自己那张表上看/改, 把结果打印回来。\"\"\"\n    cp = subprocess.run([sys.executable, \"-c\", code], capture_output=True,\n                        text=True, encoding=\"utf-8\")\n    return cp.stdout.strip()\n\n\nbase = len(os.environ)\nfor k in MARK:\n    os.environ[k] = \"dev\"\nprint(\"父进程表: 加 3 个变量 %d -> %d 条\" % (base, len(os.environ)))\n\nseen = run_child(\"import os;print(len(os.environ), [os.environ[k] for k in %r])\" % (MARK,))\nprint(\"子进程表:\", seen, \"| 条目数与父相同:\", seen.split()[0] == str(len(os.environ)))\n\nos.environ[\"MOYUN_MODE\"] = \"prod\"\nprint(\"父进程改成 prod, 新起的子进程看到:\", run_child(\"import os;print(os.environ['MOYUN_MODE'])\"))\nprint(\"子进程自己写 MOYUN_X=1:\", run_child(\"import os;os.environ['MOYUN_X']='1';print(os.environ['MOYUN_X'])\"),\n      \"| 父进程 MOYUN_X =\", os.environ.get(\"MOYUN_X\"))\n\nos.putenv(\"MOYUN_PUT\", \"1\")\nprint(\"os.putenv 之后: os.environ.get =\", repr(os.environ.get(\"MOYUN_PUT\")),\n      \"| 子进程看到 =\", repr(run_child(\"import os;print(os.environ['MOYUN_PUT'])\")))\nprint(\"putenv 之后父进程表还是\", len(os.environ), \"条\")\n",
+      "codeLang": "python",
+      "tips": [
+        "判断「变量没生效」先问一句：读它的那个进程是什么时候启动的？启动在写入之前，读到的就是旧值。",
+        "写环境变量用 `os.environ[k] = v`：它同时改字典和 C 层 environ；裸 `os.putenv` 只改 C 层，Python 侧读不到。",
+        "把配置读取集中在进程入口做一次，别在深层函数里随手 `os.environ.get`，否则同一个键可能在同一个进程里被读出两个值。"
+      ],
+      "pitfalls": [
+        "以为改了 `os.environ` 就能让已经跑着的 worker 换配置：实测新子进程看到 `prod`，老进程仍读启动时的 `dev`，只能重启或加信号重载。",
+        "用 `os.putenv` 之后立刻 `os.environ.get` 断言成功：实测 get 返回 `None` 而子进程看到 `'1'`，同一个键在不同进程里给出相反结论。"
+      ]
+    },
+    {
+      "title": "覆盖顺序就是优先级：后写的层压前面的层，空串也会压掉默认值",
+      "body": "层叠配置的胜负只由「遍历顺序」决定：默认值 → `etc/moyun.ini` → `~/.moyun/env` → 命令行，四层共写 10 次、落在 5 个键上，其中 5 次顶掉了旧值。`MOYUN_LOG` 被顶两次，最终来自 `~/.moyun/env`；`MOYUN_TIMEOUT` 走 `30` → `10` → `5`，最终来自命令行。\n\n顺序错的典型症状是「改了配置文件毫无反应」：`.ini` 里写着 `warn`，可 home 层在它之后又写了一次，读到的是 `debug`——不报错、不告警，只是你改的那一层被人压住了。\n\n空串是另一类：`os.environ[\"MOYUN_TIMEOUT\"] = \"\"` 之后，`get(k, '30')` 返回 `''`（长度 0），`get(k) or '30'` 才返回 `'30'`，而 `'MOYUN_TIMEOUT' in os.environ` 是 `True`。于是 `int('')` 直接抛 `ValueError: invalid literal for int() with base 10: ''`——服务启动后第一分钟就超时，日志里却显示「读到了环境变量」。",
+      "code": "\"\"\"层叠配置: 谁最后写谁生效; 空串会把默认值顶掉。\"\"\"\nimport os\n\nLAYERS = [\n    (\"defaults\", {\"MOYUN_DB\": \"sqlite://mem\", \"MOYUN_TIMEOUT\": \"30\",\n                  \"MOYUN_LOG\": \"info\", \"MOYUN_CACHE\": \"on\", \"MOYUN_REGION\": \"cn\"}),\n    (\"etc/moyun.ini\", {\"MOYUN_TIMEOUT\": \"10\", \"MOYUN_LOG\": \"warn\"}),\n    (\"~/.moyun/env\", {\"MOYUN_LOG\": \"debug\", \"MOYUN_REGION\": \"sg\"}),\n    (\"命令行 env\", {\"MOYUN_TIMEOUT\": \"5\"}),\n]\n\nfinal, winner, overridden = {}, {}, 0\nfor name, kv in LAYERS:\n    for k, v in kv.items():\n        if k in final and final[k] != v:\n            overridden += 1\n        final[k] = v\n        winner[k] = name\nwrites = sum(len(kv) for _, kv in LAYERS)\nprint(\"4 层共写 %d 次, 落在 %d 个键上, 其中 %d 次顶掉了旧值\" % (writes, len(final), overridden))\nfor k in sorted(final):\n    print(\"  %-14s = %-12s <- %s\" % (k, final[k], winner[k]))\n\nos.environ[\"MOYUN_TIMEOUT\"] = \"\"\nprint()\nprint(\"CI 里把占位写成空串, 三种读法结果不同:\")\nprint(\"  get(k, '30')      =\", repr(os.environ.get(\"MOYUN_TIMEOUT\", \"30\")),\n      \"长度\", len(os.environ.get(\"MOYUN_TIMEOUT\", \"30\")))\nprint(\"  get(k) or '30'    =\", repr(os.environ.get(\"MOYUN_TIMEOUT\") or \"30\"))\nprint(\"  'k' in os.environ =\", \"MOYUN_TIMEOUT\" in os.environ)\ntry:\n    int(os.environ.get(\"MOYUN_TIMEOUT\", \"30\"))\nexcept ValueError as e:\n    print(\"  直接 int(值) 炸:\", type(e).__name__, \"|\", e)\n\nos.environ[\"MOYUN_TIMEOUT\"] = \"5\"\nos.environ.setdefault(\"MOYUN_TIMEOUT\", \"30\")\nprint(\"  先写 5 再 setdefault('30') ->\", os.environ[\"MOYUN_TIMEOUT\"])\n",
+      "codeLang": "python",
+      "tips": [
+        "层叠顺序别只写在代码里，先列成一张表（谁读、谁覆盖谁）；顺序错的症状是「改配置没反应」而不是报错。",
+        "「有没有这个键」和「值是不是空」是两件事：`k in os.environ` 为 True 而值是空串时，`get(k, default)` 不会给你默认值。",
+        "默认值写在最前一层；用 `or` 兜底会把空串和「未设置」当成同一件事，只有你确实想合并这两个语义时才用。"
+      ],
+      "pitfalls": [
+        "CI 里把 `MOYUN_TIMEOUT=` 留空当占位：实测 `int('')` 抛 ValueError，启动即失败，而日志显示变量确实存在。",
+        "`os.environ.setdefault` 放在显式赋值之后：实测先写 5 再 setdefault('30') 仍是 5，默认值根本没生效。",
+        "把 ini 当最高优先级：实测 home 层在它之后又写了 `MOYUN_LOG`，改 ini 完全看不到效果。"
+      ]
+    },
+    {
+      "title": "PATH 是顺序查找表：粒度错了，症状是「同名命令跑了哪个版本」",
+      "body": "PATH 不是「命令清单」，是「按顺序试的目录清单」：命令名只在第一个命中的目录里被采用，后面的同名文件永远轮不到。所以「跑的是哪个版本」是表的顺序问题，不是安装问题。\n\n实测一张 10 项的表，两个目录各放一个同名命令（`opt_v1` 里是 1.4.0、`usr_v2` 里是 2.0.1）：v1 在前时命中前只查 1 个目录，跑 `1.4.0`；v2 在前时也只查 1 个，跑 `2.0.1`；把 8 个系统目录排在前面，要查 9 个目录才命中，跑的又回到 `1.4.0`。\n\n粒度错的另一形态是膨胀：每进一层 shell 追加一次 `/opt/moyunctl/bin`，5 层之后 10 项变 15 项、其中 5 项重复，找一条不存在的命令要查 15 个目录（原来 10 个）。失败不再表现为「没装」，而是变慢，以及被更靠前的同名命令顶替。\n\n判据：`where`/`which` 打出的路径不是你以为的那个，先打印 PATH 顺序与重复项；命令找不到或明显变慢，先数表长。",
+      "code": "\"\"\"PATH 是顺序表: 命中位置 = 前面白扫的目录数; 反复追加只让表变长。\"\"\"\nimport os\nimport shutil\nimport tempfile\n\nFILLER = 8\nNAME = \"moyunctl.exe\"\n\nroot = tempfile.mkdtemp(prefix=\"moyun_path_\")\ntry:\n    v1 = os.path.join(root, \"opt_v1\")\n    v2 = os.path.join(root, \"usr_v2\")\n    for d, tag in ((v1, \"1.4.0\"), (v2, \"2.0.1\")):\n        os.makedirs(d)\n        with open(os.path.join(d, NAME), \"w\", encoding=\"utf-8\") as f:\n            f.write(tag + \"\\n\")\n    fillers = []\n    for i in range(FILLER):\n        d = os.path.join(root, \"junk%02d\" % i)\n        os.makedirs(d)\n        fillers.append(d)\n\n    def scan(path, name=NAME):\n        \"\"\"手工走一遍 PATH, 数命中前查了几个目录; 查不到返回 None。\"\"\"\n        stats = 0\n        for d in path.split(os.pathsep):\n            stats += 1\n            p = os.path.join(d, name)\n            if os.path.isfile(p):\n                return stats, p\n        return stats, None\n\n    layouts = [\n        (\"v1 在前\", [v1, v2] + fillers),\n        (\"v2 在前\", [v2, v1] + fillers),\n        (\"系统在前\", fillers + [v1, v2]),\n    ]\n    for label, dirs in layouts:\n        path = os.pathsep.join(dirs)\n        stats, hit = scan(path)\n        with open(hit, encoding=\"utf-8\") as f:\n            ver = f.read().strip()\n        print(\"%-6s 表 %2d 项 | 命中前查 %d 个目录 | 实际跑 %s | which 说 %s\"\n              % (label, len(dirs), stats, ver, shutil.which(\"moyunctl\", path=path)))\n\n    path = os.pathsep.join(fillers + [v1, v2])\n    print()\n    print(\"每进一层 shell 追加一次 /opt/moyunctl/bin:\")\n    for n in range(1, 6):\n        path = path + os.pathsep + v1\n        print(\"  第 %d 层: %2d 项, 字符串 %3d 字符\" % (n, len(path.split(os.pathsep)), len(path)))\n    items = path.split(os.pathsep)\n    print(\"  追加 5 次后: %d 项, 其中重复 %d 项, 找不存在的命令要查 %d 个目录\"\n          % (len(items), len(items) - len(set(items)), scan(path, \"nosuchcmd\")[0]))\nfinally:\n    shutil.rmtree(root, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "同名命令跑错版本，先 `where`/`which` 打出真实路径，再按分隔符拆开数它前面有几个目录——那就是每次调用要付的查找成本。",
+        "项目私有的 bin 要么插到 PATH 最前面，要么直接用绝对路径调用；追加到末尾等于把决定权交给系统目录。",
+        "PATH 的每一项都是「所有进程共用」的粒度：想只让某个项目用某个版本，改 PATH 是最粗的做法，绝对路径或包装脚本才落到需要的粒度上。"
+      ],
+      "pitfalls": [
+        "以为「装了 2.0.1」就会跑 2.0.1：实测 v1 目录在前时只查 1 个目录就跑了 1.4.0。",
+        "在 rc 文件里无条件 `export PATH=$PATH:/opt/x/bin`：每开一层 shell 长一项，找不到命令时要多查一半目录（实测 10 项到 15 项）。",
+        "把 `which` 查不到当成「没装」：也可能是装了但目录不在表里，两种情况的修法完全不同。"
+      ]
+    },
+    {
+      "title": "同一份 .env 两种解析器给出两份配置：export、引号、行内注释、CRLF",
+      "body": "同一份 `.env`，解析器不同，读出来的配置就不同——两边都不报错。原文 6 行，朴素解析（按第一个 `=` 切一刀）得到 6 个键，规范解析也是 6 个键，可两边键名的并集是 7 个、其中 5 个的值对不上。\n\n`export MOYUN_TOKEN=abc123` 这一行，朴素解析产出的键名是 `export MOYUN_TOKEN`，你要找的 `MOYUN_TOKEN` 根本不存在：`'MOYUN_TOKEN' in 配置` 为 False，而带 TOKEN 的键确实在那儿，看起来「文件明明读进去了」。\n\n其余三个是字符级偏差：`MOYUN_REGION=cn` 后面跟 CRLF，朴素解析得到 `'cn\\r'`、长度 3，`== 'cn'` 为 False，于是悄悄走了国际站端点；`\"mo yun\"` 的引号没剥，长度 8 而不是 6；`debug   # 太吵` 把注释吃进值里，长度 17 而不是 5。\n\n第四个键 `MOYUN_TIMEOUT=` 是空值，两种解析器都得到 `''`，接着在 `int()` 上抛 `ValueError`。判据：值比预期长 1 个字符先查 `\\r`，键名找不到先查 `export ` 前缀，长度差 2 先查引号。",
+      "code": "\"\"\"同一个 .env: 朴素解析 vs 规范解析, 差在四个字符级细节上。\"\"\"\nimport os\nimport shutil\nimport tempfile\n\nRAW = (\n    \"MOYUN_DB=sqlite://mem\\n\"\n    \"export MOYUN_TOKEN=abc123\\n\"\n    \"MOYUN_NAME=\\\"mo yun\\\"\\n\"\n    \"MOYUN_LOG=debug   # 太吵, 先关掉\\n\"\n    \"MOYUN_TIMEOUT=\\n\"\n    \"MOYUN_REGION=cn\\r\\n\"\n)\n\n\ndef naive(text):\n    \"\"\"只按 '=' 切一刀: 不认 export / 引号 / 行内注释 / CRLF。\"\"\"\n    out = {}\n    for line in text.rstrip(\"\\n\").split(\"\\n\"):\n        if \"=\" in line:\n            k, v = line.split(\"=\", 1)\n            out[k] = v\n    return out\n\n\ndef strict(text):\n    \"\"\"认 export 前缀、引号、行内注释、CRLF。\"\"\"\n    out = {}\n    for raw in text.splitlines():\n        line = raw.strip()\n        if not line or line.startswith(\"#\"):\n            continue\n        if line.startswith(\"export \"):\n            line = line[7:].lstrip()\n        k, sep, v = line.partition(\"=\")\n        if not sep:\n            continue\n        k, v = k.strip(), v.strip()\n        if len(v) >= 2 and v[0] in \"'\\\"\" and v[-1] == v[0]:\n            v = v[1:-1]\n        else:\n            cut = v.find(\" #\")\n            if cut >= 0:\n                v = v[:cut].rstrip()\n        out[k] = v\n    return out\n\n\nd = tempfile.mkdtemp(prefix=\"moyun_env_\")\ntry:\n    p = os.path.join(d, \".env\")\n    with open(p, \"w\", encoding=\"utf-8\", newline=\"\") as f:\n        f.write(RAW)\n    with open(p, encoding=\"utf-8\", newline=\"\") as f:\n        text = f.read()\n\n    a, b = naive(text), strict(text)\n    print(\"%d 行原文 -> 朴素 %d 键, 规范 %d 键\" % (len(RAW.splitlines()), len(a), len(b)))\n    diff = 0\n    for k in sorted(set(a) | set(b)):\n        va, vb = a.get(k), b.get(k)\n        if va != vb:\n            diff += 1\n        print(\"  %-21s naive=%-22r strict=%-10r %s\"\n              % (k, va, vb, \"\" if va == vb else \"<-- 不一样\"))\n    print(\"值不一致的键: %d / %d 个\" % (diff, len(set(a) | set(b))))\n\n    print()\n    print(\"下游拿朴素结果直接用:\")\n    print(\"  'MOYUN_TOKEN' in naive ->\", \"MOYUN_TOKEN\" in a,\n          \"| 带 TOKEN 的键名:\", [k for k in a if \"TOKEN\" in k])\n    print(\"  region == 'cn' ->\", a.get(\"MOYUN_REGION\") == \"cn\",\n          \"| 长度\", len(a.get(\"MOYUN_REGION\", \"\")), repr(a.get(\"MOYUN_REGION\")))\n    print(\"  name 长度\", len(a.get(\"MOYUN_NAME\", \"\")), \"vs\", len(b.get(\"MOYUN_NAME\", \"\")))\n    print(\"  log 长度\", len(a.get(\"MOYUN_LOG\", \"\")), \"vs\", len(b.get(\"MOYUN_LOG\", \"\")))\n    try:\n        int(a.get(\"MOYUN_TIMEOUT\", \"30\"))\n    except ValueError as e:\n        print(\"  int(MOYUN_TIMEOUT) 炸:\", type(e).__name__, \"|\", e)\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "值比预期长 1 个字符，先怀疑行尾的 `\\r`；键名找不到，先怀疑 `export ` 被当成了键名的一部分。",
+        "行内注释、引号、`export`、CRLF 这四个细节只要出现一个，所有环境就该用同一个解析器；一处 python-dotenv、一处自己 split，等于两份配置。",
+        "解析完立刻断言关键键的字面值和长度，比等到连数据库时才炸省事得多。"
+      ],
+      "pitfalls": [
+        "自制解析器只按第一个 `=` 切：实测 `export MOYUN_TOKEN=abc123` 的键名变成 `export MOYUN_TOKEN`，`MOYUN_TOKEN` 直接不存在。",
+        "只去 `\\n` 不去 `\\r`（Windows 提交的 .env 很常见）：实测值是 `'cn\\r'`、长度 3、`== 'cn'` 为 False，静默走错端点。",
+        "把行内注释当值的一部分：实测长度 17 而不是 5，`debug` 变成一个永远匹配不上的级别。"
+      ]
+    },
+    {
+      "title": "三种注入方式的成本落在谁身上，以及什么时候该反转",
+      "body": "三种注入方式的差别不在「能不能读到」，而在**谁能读到**。按需注入（只把 `env=` 交给这一次调用）时，子进程和孙进程都看到 token，而同一个父进程里起的第三方 `node` 看到 `undefined`、73 条，父进程自己的 environ 里也没有它。改成全局 export 后，`node` 直接拿到 `sk-live-9f3c`、74 条。\n\n字节与耗时：全局 74 条 4536 字节（Windows 单块上限 32767 的 13.8%），按需 3 条 1334 字节，大头是 PATH 本身；耗时 35.8/36.6 ms（另一轮 34.4/35.2），差别在噪声里。用「性能」给注入方式选型是假理由，真实成本只落在暴露面上。\n\n`.env` 是第三种：200 条 5000 字节、解析一次 0.19~0.20 ms，成本一次性，但要额外回答「谁负责加载、加载在 import 之前还是之后」这个顺序问题。\n\n反转条件：配置由容器或 CI 统一注入、进程边界本身就是隔离墙时，全局 export 最省事；同机多项目、多租户共用一个 shell 时，全局就是串味源；密钥要轮换或审计时，只能按需注入或交给密钥服务。",
+      "code": "\"\"\"同一份配置的三种注入方式: 暴露面、环境块字节、加载耗时各是多少。\"\"\"\nimport os\nimport shutil\nimport subprocess\nimport sys\nimport tempfile\nimport time\n\nTOKEN = \"sk-live-9f3c\"\nLEAN = {\"PATH\": os.environ.get(\"PATH\", \"\"), \"MOYUN_MODE\": \"dev\", \"MOYUN_TOKEN\": TOKEN}\n\n\ndef bsize(env):\n    \"\"\"环境块按 k=v 粗算字节数; Windows 单块上限 32767 个字符。\"\"\"\n    return sum(len(k) + len(v) + 2 for k, v in env.items())\n\n\ndef spawn(code, env=None, n=1):\n    \"\"\"跑 n 次子进程, 返回最后一次 stdout 与平均每次耗时(ms)。\"\"\"\n    t0 = time.perf_counter()\n    out = \"\"\n    for _ in range(n):\n        cp = subprocess.run([sys.executable, \"-c\", code], capture_output=True,\n                            text=True, encoding=\"utf-8\", errors=\"replace\", env=env)\n        out = cp.stdout.strip()\n    return out, (time.perf_counter() - t0) / n * 1000.0\n\n\ndef node_sees():\n    \"\"\"让一个跟本程序无关的第三方进程看看自己拿到了什么。\"\"\"\n    cp = subprocess.run([\"node\", \"-e\",\n                         \"console.log(process.env.MOYUN_TOKEN, Object.keys(process.env).length)\"],\n                        capture_output=True, text=True, encoding=\"utf-8\", errors=\"replace\")\n    return cp.stdout.strip()\n\n\nGRAND = \"import os;print('grandchild', os.environ.get('MOYUN_TOKEN'))\"\nCHILD = (\"import sys,os,subprocess;\"\n         \"print('child', os.environ.get('MOYUN_TOKEN'));sys.stdout.flush();\"\n         \"subprocess.run([sys.executable,'-c',%r])\" % GRAND)\n\nprint(\"按需 env: 只交给这一次调用的子进程树\")\nprint(\"  \" + spawn(CHILD, env=LEAN)[0].replace(\"\\n\", \" -> \"))\nprint(\"  同进程的第三方 node:\", node_sees(), \"| 父进程 environ 有 token:\", \"MOYUN_TOKEN\" in os.environ)\n\nos.environ[\"MOYUN_TOKEN\"] = TOKEN\nprint()\nprint(\"全局 export: 之后 spawn 的一切都拿到\")\nprint(\"  \" + spawn(CHILD)[0].replace(\"\\n\", \" -> \"))\nprint(\"  第三方 node:\", node_sees())\n\nFULL = dict(os.environ)\nprint()\nprint(\"环境块: 全局 export %d 条 / %d 字节 = 32767 上限的 %.1f%%\"\n      % (len(FULL), bsize(FULL), 100.0 * bsize(FULL) / 32767.0))\nprint(\"        按需 env   %d 条 / %d 字节\" % (len(LEAN), bsize(LEAN)))\nn1, ms1 = spawn(\"import os;print(len(os.environ))\", n=20)\nn2, ms2 = spawn(\"import os;print(len(os.environ))\", env=LEAN, n=20)\nprint(\"        每次 spawn: %s 条 / %.1f ms  vs  %s 条 / %.1f ms\" % (n1, ms1, n2, ms2))\n\nd = tempfile.mkdtemp(prefix=\"moyun_env_\")\ntry:\n    p = os.path.join(d, \".env\")\n    with open(p, \"w\", encoding=\"utf-8\") as f:\n        for i in range(200):\n            f.write(\"MOYUN_OPT_%03d=value_%03d\\n\" % (i, i))\n    t0 = time.perf_counter()\n    for _ in range(50):\n        loaded = {}\n        with open(p, encoding=\"utf-8\") as f:\n            for line in f:\n                if \"=\" in line:\n                    k, v = line.rstrip(\"\\n\").split(\"=\", 1)\n                    loaded[k] = v\n    ms = (time.perf_counter() - t0) / 50 * 1000.0\n    print(\"        .env 文件: %d 条 / %d 字节, 解析一次 %.2f ms\"\n          % (len(loaded), os.path.getsize(p), ms))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "选注入方式先问「谁能看到」：全局 export 等于把值发给之后 spawn 的每一个进程，包括 node、git、插件。",
+        "按需注入要列全子进程真正需要的变量（PATH、SystemRoot、TEMP），漏一个就换一类玄学错误。",
+        "用耗时给注入方式选型是假理由：实测两轮 35.8/36.6 与 34.4/35.2 ms，差别在噪声内。"
+      ],
+      "pitfalls": [
+        "以为 `subprocess.run(..., env=...)` 只影响那一个进程：实测孙进程同样拿到 token，隔离范围是整棵子树而不是一次调用。",
+        "把密钥写进全局环境变量，然后在日志里看到 node 打印出明文：第三方进程读到它只是时间问题。",
+        "把 4536 字节当成「离 32767 还很远」就随便追加：PATH 每层都在长，这点余量比看上去薄。"
+      ]
+    }
+  ]
+}

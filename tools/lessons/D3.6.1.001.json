@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.6.1.001",
+  "sections": [
+    {
+      "title": "判据一：写完之后，另一个执行体读得到新值吗",
+      "body": "判断两个执行体共享不共享某块资源，不用回忆「线程共享堆、独享栈」，只做一个动作：A 写一次，B 读一次。B 读到新值，就是同一块内存；读到旧值或初始值，就是各有一份副本。\n\n实测：200 个线程各对模块级字典 `G` 与列表 `L` 写一次，主线程读到 `G=200`、`L=200`，而且 `id(L)` 与主线程事先记下的 id 完全相等——是同一个对象，不是两百个等值副本。把同样两行放进 `multiprocessing.Process`：子进程从自己的 0 起步累加到 1000，父进程 join 之后仍是 `G=200`、`L=200`，不是 1200。\n\n这就是「共享」的可观测形态：数值跟着动，就是同一地址空间；数值停在原处，就是两个。进程想把结果带回来，只能走队列、管道、共享内存这些显式通道，因为中间隔着地址空间；线程不需要通道，它压根没有边界。反过来说，凡是要靠「约定」才能共享的东西，一定不是线程级共享。",
+      "code": "import os, threading\nfrom multiprocessing import Process, Queue\n\nG = {\"n\": 0}          # module level: one object, reachable from every thread\nL = [0]\n\ndef bump():\n    G[\"n\"] += 1\n    L[0] += 1\n\ndef child(q):\n    for _ in range(1000):\n        G[\"n\"] += 1\n        L[0] += 1\n    q.put((G[\"n\"], L[0]))\n\nif __name__ == \"__main__\":\n    MAIN_ID = id(L)\n    ts = [threading.Thread(target=bump) for _ in range(200)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    print(\"200 threads x1 write : G=%d L=%d same_object=%s\" % (G[\"n\"], L[0], id(L) == MAIN_ID))\n\n    q = Queue()\n    p = Process(target=child, args=(q,))\n    p.start()\n    got, visits = q.get()\n    p.join()\n    print(\"child +1000 writes   : G=%d L=%d pid=%d\" % (got, visits, p.pid))\n    print(\"parent after join    : G=%d L=%d pid=%d\" % (G[\"n\"], L[0], os.getpid()))\n",
+      "codeLang": "python",
+      "tips": [
+        "判据一句话：写后对方读得到就是共享，读不到就是副本。比背「共享堆、独享栈」的清单可靠。",
+        "`id()` 相等才算同一对象；两边值恰好相等只说明内容一样，不说明共享。",
+        "跨进程默认全隔离；Windows 上 spawn 还让子进程重新导入模块，全局变量从初值重新开始。"
+      ],
+      "pitfalls": [
+        "把 `multiprocessing.Process` 当线程用，指望它改全局计数器：父进程永远读到 0，表现为「任务跑完了但计数没涨」。",
+        "用「值恰好相等」反推共享：两边都停在 200 时看不出任何区别，必须一边先写、另一边后读。",
+        "在子进程里 print 出 10000 就以为父进程拿到了 10000：打印的是子进程自己那份副本。"
+      ]
+    },
+    {
+      "title": "判据二：这是「地址空间里的一块内存」，还是「内核记在进程名下的表」？",
+      "body": "「线程共享堆、独享栈」漏掉了一整类资源：**内核为进程保存的状态**。同一进程里，打开的文件只有一份读写偏移，工作目录只有一份，环境变量、信号处理也只有一份。它们既不在堆上也不在栈上，却天然被所有线程共用。\n\n实测：`open()` 一次，两个线程各 `read(8)`，拿到的不是同样的前 8 字节，而是 `01234567` 与 `89abcdef`——偏移被两个线程轮流推着走。另一个线程调 `os.chdir(tmp)`，主线程的 `os.getcwd()` 立刻跟着变，说明 cwd 不是线程的私有属性。\n\n崩溃边界在同一条线上，但要区分错误有没有 Python 层兜底：线程里抛 `RuntimeError`，`threading` 会接住并打印 traceback，进程 `rc=0`，主线程照常打印 `survived`；线程里触发原生访问违例（`ctypes.c_char.from_address(1)`），没有任何 Python 帧能接，整个进程以 `rc=3221225477`（0xC0000005）结束，stdout 一个字都没留下。判据：这段状态是地址空间里的一块内存，还是内核表里的一项；后者线程永远拿不到独立副本。",
+      "code": "import os, shutil, subprocess, sys, tempfile, threading\n\ntmp = tempfile.mkdtemp(prefix=\"d361_\")\ntry:\n    path = os.path.join(tmp, \"data.txt\")\n    with open(path, \"wb\") as f:\n        f.write(b\"0123456789abcdef\")\n\n    fh = open(path, \"rb\")                    # ONE file object, ONE offset\n    got = []\n    def reader(tag):\n        got.append((tag, fh.read(8).decode()))\n    ts = [threading.Thread(target=reader, args=(\"t%d\" % i,)) for i in (1, 2)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    fh.close()\n    print(\"one open(), two threads x 8B ->\", sorted(got))\n\n    before = os.getcwd()\n    t = threading.Thread(target=os.chdir, args=(tmp,))\n    t.start(); t.join()\n    print(\"cwd moved by another thread  ->\", os.getcwd() != before)\n    os.chdir(before)\n\n    CRASH = (\"import threading, ctypes\\n\"\n             \"def boom():\\n\"\n             \"    ctypes.c_char.from_address(1).value\\n\"\n             \"t = threading.Thread(target=boom)\\n\"\n             \"t.start()\\nt.join()\\n\"\n             \"print('survived')\\n\")\n    RAISE = (\"import threading\\n\"\n             \"def boom():\\n\"\n             \"    raise RuntimeError('bad')\\n\"\n             \"t = threading.Thread(target=boom)\\n\"\n             \"t.start()\\nt.join()\\n\"\n             \"print('survived')\\n\")\n    hard = subprocess.run([sys.executable, \"-c\", CRASH], capture_output=True, text=True)\n    soft = subprocess.run([sys.executable, \"-c\", RAISE], capture_output=True, text=True)\n    print(\"native fault inside thread : rc=%d stdout=%r\" % (hard.returncode, hard.stdout.strip()))\n    print(\"python error inside thread : rc=%d stdout=%r\" % (soft.returncode, soft.stdout.strip()))\n    print(\"parent survived, pid=%d\" % os.getpid())\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "文件偏移、当前目录、环境变量都是进程级状态：线程里 `chdir`、`close`、`dup2` 都会影响所有线程。",
+        "用相对路径读写文件之前，先确认没有别的线程在改 cwd，否则落盘位置随调用顺序漂移。",
+        "服务整个退出时先看退出码：`3221225477`（0xC0000005）是原生访问违例，不是 Python 异常。"
+      ],
+      "pitfalls": [
+        "以为每个线程各自 `open()` 就有各自的偏移：只要拿的是同一个文件对象，偏移就是共享的，读到的是别人啃剩的片段。",
+        "在子线程里 `os.chdir` 之后继续用相对路径写日志，日志文件散落到多个目录，排查时以为丢了。",
+        "把「线程里抛异常」当成会拖垮服务：真正拖垮服务的是原生崩溃这类没有 Python 帧兜底的路径。"
+      ]
+    },
+    {
+      "title": "判据三：临界区里有没有「可能让出 CPU 的调用」",
+      "body": "「Python 有 GIL，所以多线程改共享变量不用加锁」是典型的机制误解。实测 4 线程 × 10 万次 `x = x + 1`，丢失 **0** 次，结果正好 400000。原因可以数出来：这行编译成 6 条字节码（RESUME、LOAD_NAME、LOAD_CONST、BINARY_OP、STORE_NAME、RETURN_CONST），读与写确实是两条独立指令，但 CPython 3.12 只在字节码边界和显式让出点检查切换，紧循环里不会插在 LOAD 与 STORE 之间。\n\n把 `time.sleep(0)` 塞进读-改-写中间——任何阻塞 I/O、锁竞争、队列阻塞都属于这类让出点——三次实测只拿到 100000~100400 之间的值，丢失比例落在 74.9%~75.0%，三次结果的极差两百多到一千出头，每重跑一次都会换个数字；加 `threading.Lock` 之后又精确回到 400000、丢失 0。\n\n判据一句话：这段临界区里有没有可能把 CPU 让出去的调用。有，就必须加锁；没有，也只是「当前实现恰好不在那里切」，不是语言承诺。同一段代码搬到 JVM 或 Go，没有 GIL 兜底，紧循环版本也会立刻开始丢数。",
+      "code": "import dis, threading, time\n\nN, T = 100_000, 4\nx = 0\nraced = 0\nlocked = 0\nlock = threading.Lock()\n\ndef tight():\n    global x\n    for _ in range(N):\n        x = x + 1\n\ndef yield_inside():\n    global raced\n    for _ in range(N):\n        v = raced + 1\n        time.sleep(0)                  # stands in for any blocking I/O call\n        raced = v                      # measured over 6 runs: 74.9%-75.0% lost, spread 254-1111 (never repeats)\n\ndef guarded():\n    global locked\n    for _ in range(N):\n        with lock:\n            locked = locked + 1\n\ndef spawn(fn):\n    ts = [threading.Thread(target=fn) for _ in range(T)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n\nops = [i.opname for i in dis.get_instructions(compile(\"x = x + 1\", \"<s>\", \"exec\"))]\nprint(\"x = x + 1 -> %d bytecode ops: %s\" % (len(ops), \" \".join(ops)))\n\nspawn(tight)\nprint(\"tight loop   : expect %d got %d lost %d\" % (T * N, x, T * N - x))\n\nruns = []\nfor _ in range(3):\n    raced = 0\n    spawn(yield_inside)\n    runs.append(raced)\nfor i, v in enumerate(runs, 1):\n    print(\"yield inside : run%d got %6d lost %6d (%.2f%% lost)\" % (i, v, T * N - v, 100.0 * (T * N - v) / (T * N)))\nprint(\"spread between the three runs: %d\" % (max(runs) - min(runs)))\n\nspawn(guarded)\nprint(\"with Lock    : expect %d got %d lost %d\" % (T * N, locked, T * N - locked))\n",
+      "codeLang": "python",
+      "tips": [
+        "先数让出点：I/O、`sleep`、锁、队列、会释放 GIL 的 C 扩展。有一个就得同步，别指望 GIL。",
+        "`x = x + 1` 是 6 条字节码，读和写分开；所谓「原子」只是切换恰好不落在中间。",
+        "验证竞态要跑多次：单次不丢数说明不了什么，三次都丢 75% 左右、每次数字还不一样，才是它真实的样子。"
+      ],
+      "pitfalls": [
+        "靠 GIL 省锁写计数器：临界区里一旦出现日志落盘、网络请求，丢失率立刻升到 75% 量级，而且每次跑的数字都不一样。",
+        "只在紧循环里测一遍就宣布「无竞态」：把 `sleep(0)` 换成真实 I/O，结论立刻反转。",
+        "用 `+=` 的直觉判断安全：`list.append` 反而原子，`x = x + 1` 一旦跨让出点就不原子，两个都不能凭长相判断。"
+      ]
+    },
+    {
+      "title": "判据四：线程独享的是栈帧，不是栈帧指向的对象",
+      "body": "「线程共享堆、独享栈」本身没错，错的是由它推出「局部变量一定安全」。栈上放的是引用，对象本体在堆上；只要两个栈帧里放着同一个引用，「各自的局部变量」操作的就是同一个对象。\n\n实测三类写法，每类 3 个线程各 append 5 次：默认参数 `def f(acc=[])` 拿到长度 `[5, 10, 15]`，三次的 `id(acc)` 去重后只剩 **1** 个对象；函数体内新建 `acc = []` 得到 `[5, 5, 5]`；`threading.local()` 也是 `[5, 5, 5]`；闭包捕获外层列表则累计成 15。\n\n这一条是**记忆陷阱**，不是机制误解：结论（栈私有）成立，推论（数据私有）不成立，中间被悄悄换成了「对象也私有」。可靠判据是问对象不问变量：这个对象是谁创建的、有几个名字指向它、有没有作为参数或闭包跨线程传过。默认参数、单例、连接池、模块级缓存，都会把「局部变量」变成共享变量的别名。",
+      "code": "import threading\n\nsizes, objects, fresh, per_thread, outer = [], [], [], [], []\ntls = threading.local()\n\ndef default_arg(acc=[]):          # evaluated once, at def time\n    for i in range(5):\n        acc.append(i)\n    sizes.append(len(acc))\n    objects.append(id(acc))\n\ndef own_list():                   # a new list every call\n    acc = []\n    for i in range(5):\n        acc.append(i)\n    fresh.append(len(acc))\n\ndef tls_list():                   # one name per thread\n    tls.acc = []\n    for i in range(5):\n        tls.acc.append(i)\n    per_thread.append(len(tls.acc))\n\ndef closure():                    # closes over the module-level list\n    for i in range(5):\n        outer.append(i)\n\ndef run(fn):\n    ts = [threading.Thread(target=fn) for _ in range(3)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n\nrun(default_arg)\nprint(\"default arg acc=[]       : sizes=%s distinct_objects=%d\" % (sorted(sizes), len(set(objects))))\nrun(own_list)\nprint(\"list built inside a call : sizes=%s\" % (sorted(fresh),))\nrun(tls_list)\nprint(\"threading.local()        : sizes=%s\" % (sorted(per_thread),))\nrun(closure)\nprint(\"closure over outer list  : total=%d\" % len(outer))\n",
+      "codeLang": "python",
+      "tips": [
+        "判据：问「这个对象新建了吗、有几个名字指向它」，别问「变量在第几层函数」。",
+        "默认参数只在 def 时求值一次；要每次新建就写 `None`，再在函数体里 `acc = []`。",
+        "`threading.local()` 给每个线程一份独立命名空间，这才是「我想要一个局部变量」的正确写法。"
+      ],
+      "pitfalls": [
+        "把可变默认参数当「每次调用新建」：三个线程拿到 5、10、15，第一次跑正常，之后越跑越大。",
+        "以为 `threading.local()` 能隔离对象内部的字段：它隔离的是名字，绑进去的共享列表还是共享的。",
+        "把连接池、字典缓存放模块级，然后在多线程里「各用各的」：对象只有一份，状态互相踩。"
+      ]
+    },
+    {
+      "title": "从症状反查判据：三种现场，三句能立刻判的话",
+      "body": "线上不需要先分类，看症状就能反查判据。\n\n- 数字**停在原处**：进程 worker 写了 10000 次，自己的副本是 10000，父进程 join 之后 `hits=0`。判据：写的人和我是不是同一地址空间。\n- 数字**每次都不一样、量级还对得上**：4 线程 × 2 万次、期望 80000 的计数器跑三次得到两万上下（20187~21373 之间，每次都不一样），稳定丢掉约四分之三。判据：临界区里有没有让出点；有就是竞态，不是「机器抖动」，加锁后必然回到 80000。\n- 数字**串到别人身上**：4 个线程各写 500 次自己的标签再读回，2000 次读里有 754~1005 次读到别人的值（37.7%~50.3%）。判据：这个字段是不是全进程只有一份；「当前请求上下文」必须落进 `threading.local()` 或显式传参。\n\n一句话判定表：同进程线程之间看「写后对方读得到吗」；跨进程看「有没有显式通道」；栈上引用看「对象有几个名字」。三条都不用回忆分类，十秒内能判完。误判的代价也很具体：判定成共享其实没共享，会得到永远为 0 的监控；判定成私有其实共享，会得到每次不同的数字和串到别人身上的请求。",
+      "code": "import threading, time\nfrom multiprocessing import Process\n\nhits = {\"n\": 0}\nctx = {}\nmismatch = [0]\n\ndef worker_process():\n    for _ in range(10_000):\n        hits[\"n\"] += 1\n    print(\"  child copy = %d\" % hits[\"n\"])       # measured: 10000 inside the child\n\ndef racy_run(rounds=20_000, workers=4):\n    total = 0\n    def body():\n        nonlocal total\n        for _ in range(rounds):\n            v = total + 1\n            time.sleep(0)\n            total = v\n    ts = [threading.Thread(target=body) for _ in range(workers)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return total\n\ndef shared_ctx(tag):\n    for _ in range(500):\n        ctx[\"current\"] = tag\n        time.sleep(0)\n        if ctx[\"current\"] != tag:\n            mismatch[0] += 1\n\nif __name__ == \"__main__\":\n    p = Process(target=worker_process)\n    p.start(); p.join()\n    print(\"symptom A: parent hits = %d -> frozen at 0, two address spaces\" % hits[\"n\"])\n\n    vals = [racy_run() for _ in range(3)]\n    print(\"symptom B: expect %d, three runs = %s -> differs each run\" % (4 * 20_000, vals))\n\n    ts = [threading.Thread(target=shared_ctx, args=(\"T%d\" % i,)) for i in range(4)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    print(\"symptom C: cross-thread mismatches = %d of %d reads\" % (mismatch[0], 4 * 500))\n",
+      "codeLang": "python",
+      "tips": [
+        "症状比定义好记：数值冻住看地址空间，数字抖动看让出点，数据串号看「全进程只有一份」。",
+        "把竞态计数器改成加锁版本，结果必须精确等于期望值；对不上就说明还有别的共享点。",
+        "请求上下文、事务句柄这类「每线程一份」的东西放 `threading.local()`，不要挂模块级变量。"
+      ],
+      "pitfalls": [
+        "把「跑三次数字不同」当成机器负载：三次只差几百、却都只有期望值的四分之一时，先查共享写，再查 CPU。",
+        "用全局 dict 存当前请求的用户 ID：并发下三到五成的读会拿到别人的 ID，症状是偶发越权或串数据。",
+        "跨进程改全局统计后拿父进程的值出报表：永远是 0，被误判成「任务没执行」。"
+      ]
+    }
+  ]
+}

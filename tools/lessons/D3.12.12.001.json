@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.12.12.001",
+  "sections": [
+    {
+      "title": "索引是键值有序的副本，只有折得出区间才用得上",
+      "body": "索引不是加速开关，而是一份**按键值排好序的副本**。查询要用上它，前提是条件能被折成一个区间——`name = 'name007777'` 折成 `[name007777, name007777]`，`name > 'x'` 折成半开区间，于是可以在有序副本上二分找起点、顺序读下去。折不出区间，就没有起点可找。\n\n检验办法很硬：把列包进一个记账函数，数它被调用几次。20000 行的表上，`name = 'name007777'` 命中 1 行、探针被调用 **0 次**，计划是 `SEARCH t USING INDEX idx_name (name=?)`；把条件改写成 `probe(name) = 'name007777'`，命中行数不变，计划变成 `SCAN t`，探针被调用 **20000 次**——多出来的是逐行回调。\n\n成本还有另一面：`SELECT *` 的计划是 `SEARCH ... USING INDEX`，`SELECT name, id` 变成 `SEARCH ... USING COVERING INDEX`。后者要的列索引里都有，不回表；前者要按 rowid 逐行回表，随机读上千次时可能比顺序全扫更慢。",
+      "code": "\"\"\"索引是键值有序的副本: 条件折不成区间, 就只能逐行算。\"\"\"\nimport sqlite3\n\nROWS = 20000\ncon = sqlite3.connect(\":memory:\")\ncur = con.cursor()\ncur.execute(\"CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, flag INTEGER)\")\ncur.executemany(\"INSERT INTO t VALUES (?,?,?)\",\n                [(i, \"name%06d\" % i, i % 2) for i in range(ROWS)])\ncur.execute(\"CREATE INDEX idx_name ON t(name)\")\n\n\ndef plan(sql):\n    \"\"\"EXPLAIN QUERY PLAN 的 detail 列就是优化器最终的取舍。\"\"\"\n    return \" | \".join(r[3] for r in cur.execute(\"EXPLAIN QUERY PLAN \" + sql))\n\n\ncalls = [0]\n\n\ndef probe(v):\n    \"\"\"计数探针: 被调用一次就 +1, 参数原样返回。\"\"\"\n    calls[0] += 1\n    return v\n\n\ncon.create_function(\"probe\", 1, probe)\nprint(\"表里 %d 行, 已建 idx_name(name)\" % ROWS)\nprint()\n\nprint(\"A 裸列等值  plan:\", plan(\"SELECT * FROM t WHERE name = 'name007777'\"))\ncalls[0] = 0\nn = cur.execute(\"SELECT count(*) FROM t WHERE name = 'name007777'\").fetchone()[0]\nprint(\"   -> 命中 %d 行, probe(name) 调用 %d 次\" % (n, calls[0]))\nprint()\n\nprint(\"B 函数包列  plan:\", plan(\"SELECT * FROM t WHERE probe(name) = 'name007777'\"))\ncalls[0] = 0\nn = cur.execute(\"SELECT count(*) FROM t WHERE probe(name) = 'name007777'\").fetchone()[0]\nprint(\"   -> 命中 %d 行, probe(name) 调用 %d 次\" % (n, calls[0]))\nprint()\n\nprint(\"C select *      plan:\", plan(\"SELECT * FROM t WHERE name = 'name007777'\"))\nprint(\"D select 两列   plan:\", plan(\"SELECT name, id FROM t WHERE name = 'name007777'\"))\nprint(\"E 前缀范围改写  plan:\", plan(\"SELECT * FROM t WHERE name >= 'name0077' AND name < 'name0078'\"))\nprint(\"   -> 命中 %d 行\" % cur.execute(\"SELECT count(*) FROM t WHERE name >= 'name0077' AND name < 'name0078'\").fetchone()[0])",
+      "codeLang": "python",
+      "tips": [
+        "把函数套在列上做探针（每次调用 +1），是判断索引有没有生效最直接的办法：调用 0 次说明靠索引定位，调用次数等于行数说明在逐行全扫。",
+        "`COVERING INDEX` 与 `USING INDEX` 的差别就是回不回表；只有查询要的列全在索引里，才谈得上免回表。",
+        "改写条件时守住一条：比较的两边都得是「列原值」或「常量」，一旦有一边要先算出来，索引就用不上。"
+      ],
+      "pitfalls": [
+        "以为「建了索引就会走索引」：把列包进函数后，实测计划从 `SEARCH ... (name=?)` 掉到 `SCAN t`，探针调用从 0 次涨到 20000 次，结果一样，耗时差一个数量级。",
+        "用 `SELECT *` 验证索引效果：计划里照样写 `USING INDEX`，测试通过，线上却每行都要回表；要看免回表得让查询列落在索引里。",
+        "把索引当「越多越好」：每个索引都要在写入时同步维护，写放大和回表代价一样要算进账。"
+      ]
+    },
+    {
+      "title": "最左前缀的实质是分组顺序：断列之后，后面的列只能当过滤器",
+      "body": "联合索引 `(a, b)` 的排序不是「a 有序、b 也有序」，而是**先按 a 分组，组内再按 b 排序**。a 定了，b 才在组内有序、才能接着二分；a 不定，b 在整棵树上乱序，所以单独查 `b = 5` 只能 `SCAN t`。\n\n更常见的是「断列」：a 用了范围条件后，b 就失去定位能力。四种写法实测：\n\n- `b = 5` → 索引放行 20000 行，命中 207，`SCAN t`\n- `a = 10 AND b = 5` → 放行 200，命中 2，`SEARCH ... (a=? AND b=?)`\n- `a > 10 AND b = 5` → 放行 17800（占总行数 89%），命中 183，计划只写 `(a>?)`\n- `a = 10 AND b > 5` → 放行 200，命中 188，`SEARCH ... (a=? AND b>?)`\n\n差别只在范围条件的**位置**：落在最后一列，它还能当第二段边界；落在前面的列，等值条件就退化成逐行过滤——`(a>?)` 里没有 b，17800 行要逐行判断 b = 5，索引只砍掉 11%。这就是「等值在前、范围在后」的收益：候选从 17800 降到 200。",
+      "code": "\"\"\"(a,b) 联合索引: 前缀决定分组, 断在范围条件后面的列只能逐行过滤。\"\"\"\nimport sqlite3\n\nROWS = 20000\ncon = sqlite3.connect(\":memory:\")\ncur = con.cursor()\ncur.execute(\"CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, pad TEXT)\")\ncur.executemany(\"INSERT INTO t VALUES (?,?,?,?)\",\n                [(i, i % 100, i % 97, \"x\" * 40) for i in range(ROWS)])\ncur.execute(\"CREATE INDEX idx_ab ON t(a, b)\")\n\n\ndef plan(sql):\n    return \" | \".join(r[3] for r in cur.execute(\"EXPLAIN QUERY PLAN \" + sql))\n\n\ndef cnt(where):\n    return cur.execute(\"SELECT count(*) FROM t WHERE \" + where).fetchone()[0]\n\n\nprint(\"表里 %d 行, 索引 idx_ab(a, b); a 有 100 种取值, b 有 97 种\" % ROWS)\nprint(\"%-18s %8s %6s  %s\" % (\"条件\", \"索引放行\", \"命中\", \"计划\"))\nfor label, where, cand in (\n        (\"b = 5\", \"b = 5\", ROWS),\n        (\"a = 10 AND b = 5\", \"a = 10 AND b = 5\", cnt(\"a = 10\")),\n        (\"a > 10 AND b = 5\", \"a > 10 AND b = 5\", cnt(\"a > 10\")),\n        (\"a = 10 AND b > 5\", \"a = 10 AND b > 5\", cnt(\"a = 10\"))):\n    print(\"%-18s %8d %6d  %s\" % (label, cand, cnt(where), plan(\"SELECT * FROM t WHERE \" + where)))\nprint()\nprint(\"回表: SELECT *      ->\", plan(\"SELECT * FROM t WHERE a = 10\"))\nprint(\"覆盖: SELECT a,b,id ->\", plan(\"SELECT a, b, id FROM t WHERE a = 10\"))\nprint(\"a = 10 命中 %d 行, a > 10 命中 %d 行, b = 5 命中 %d 行\"\n      % (cnt(\"a = 10\"), cnt(\"a > 10\"), cnt(\"b = 5\")))",
+      "codeLang": "python",
+      "tips": [
+        "判断某个列能不能定位，看计划括号里有没有它：`(a>?)` 说明只用了 a，`(a=? AND b=?)` 才说明两列都参与了定位。",
+        "联合索引里「范围 + 等值」的次序很值钱：把等值列放前面、范围列放最后，索引能多定位一段；反过来候选行数会从 200 涨到 17800。",
+        "只有单列查询需求时，单独建 `(b)` 索引比硬凑联合索引有效——联合索引的第二列对「只查 b」这类语句等于不存在。"
+      ],
+      "pitfalls": [
+        "背「最左前缀」口诀却写成 `a > 10 AND b = 5` 这种条件：计划确实显示 `SEARCH`，于是以为优化到位，实际 17800 行候选里只筛出 183 行，索引省下的只是 11% 的扫描量。",
+        "以为创建了 `(a, b)` 就等于同时有了 `(a)` 和 `(b)` 两个索引：`b = 5` 实测是 `SCAN t`，20000 行全扫。",
+        "用「命中了多少行」评价索引效果：命中数由数据决定，跟索引无关；要看的是索引放行多少候选行。"
+      ]
+    },
+    {
+      "title": "列上套函数或换了类型，索引键就不再是它自己",
+      "body": "索引里存的是列的**原值**。写 `CAST(code AS INTEGER) = 7777`、`substr(created_at, 1, 7) = '2026-03'` 时，要比较的对象已经变成「算完之后的值」，而它的顺序与原值顺序不是一回事：按文本比 `'90000' > '800000'` 得 1，按数值比 90000 < 800000。二分前提没了，计划只能退回 `SCAN`。\n\nMySQL 里更常见的是**隐式类型转换**：varchar 列与数字字面量比较，列侧被转成数字，索引照样作废。SQLite 不转，反而更阴：`code = 7777` 按类型序比较，整数永远排在文本之前，**计划仍显示走了索引，结果 0 行**；写成 `code = '007777'` 才得 1 行。这类故障不报错、不超时，只会变成「这个单号查不到」。\n\n修法按代价排：字面量与列同类型；把变换改写成半开区间（结果同样 2 行，计划回到 `(created_at>? AND created_at<?)`）；变换绕不开，就给算完的值本身建索引，计划变成 `(<expr>=?)`。",
+      "code": "-- sqlite3 3.49\nCREATE TABLE orders (id INTEGER PRIMARY KEY, code TEXT, created_at TEXT);\nINSERT INTO orders VALUES (1, '007777', '2026-03-01 10:00:00'),\n                          (2, '007778', '2026-03-02 11:00:00'),\n                          (3, '008000', '2026-04-01 09:00:00');\nCREATE INDEX idx_orders_code ON orders (code);\nCREATE INDEX idx_orders_created ON orders (created_at);\n\n-- 0 文本序与数值序不是一回事: 按文本比 '90000' 排在 '800000' 之后, 结果为 1\nSELECT '90000' > '800000';\n\n-- 1 裸列等值: 索引里存的就是列原值, 区间能直接折出来\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE code = '007777';\n--    SEARCH orders USING INDEX idx_orders_code (code=?)\n\n-- 2 列上套 CAST: 比较对象变成算完的值, 有序性对它不成立\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE CAST(code AS INTEGER) = 7777;\n--    SCAN orders\n\n-- 3 TEXT 列撞数字字面量: 计划仍显示走了索引, 却一行都取不到\nSELECT count(*) FROM orders WHERE code = 7777;\n--    0\n\n-- 4 字面量写回同类型, 行就回来了\nSELECT count(*) FROM orders WHERE code = '007777';\n--    1\n\n-- 5 日期上套 substr: 同 2, 全扫 3 行里挑出 2 行\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE substr(created_at, 1, 7) = '2026-03';\n--    SCAN orders\n\n-- 6 改成半开区间: 索引能定位起点与终点, 结果同样是 2 行\nEXPLAIN QUERY PLAN SELECT * FROM orders\n WHERE created_at >= '2026-03-01' AND created_at < '2026-04-01';\n--    SEARCH orders USING INDEX idx_orders_created (created_at>? AND created_at<?)\n\n-- 7 变换绕不开时: 给算完的值本身建索引\nCREATE INDEX idx_orders_month ON orders (substr(created_at, 1, 7));\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE substr(created_at, 1, 7) = '2026-03';\n--    SEARCH orders USING INDEX idx_orders_month (<expr>=?)\n",
+      "codeLang": "sql",
+      "tips": [
+        "看到条件里出现 `CAST(`、`substr(`、`date(`、`* 100` 这类包装，先当成「索引已失效」处理，再用 `EXPLAIN QUERY PLAN` 确认。",
+        "字面量类型要跟列对齐：TEXT 列配字符串、数字列配数字。类型错配在 SQLite 里不报错，只返回 0 行。",
+        "表达式索引是最后手段：它把「算完的值」也维护成有序副本，代价是插入时多算一次函数，且只对这一种表达式有效。"
+      ],
+      "pitfalls": [
+        "把「计划里有 USING INDEX」当成「查对了」：`code = 7777` 实测计划是 `SEARCH ... (code=?)`，却返回 0 行（正确写法 1 行），排查时容易去怀疑数据而不是类型。",
+        "在日期列上用 `substr(created_at, 1, 7) = '2026-03'` 做月度报表：全扫 3 行里挑 2 行，数据量一上来就变成全表扫描加逐行函数调用。",
+        "把 MySQL 的隐式转换经验直接搬到 SQLite：一个会悄悄转类型导致索引失效，一个不转类型导致静默漏行，两种故障现象完全不同。"
+      ]
+    },
+    {
+      "title": "LIKE 的前缀、OR 与否定条件：三个看着该用索引的写法",
+      "body": "LIKE 有优化，但条件比口诀多一条：默认 `case_sensitive_like = OFF` 时，优化器只肯用 **NOCASE** 排序的索引。实测 20000 行、前缀命中 100 行：BINARY 索引下 `LIKE 'name0077%'` 是 `SCAN t`；补一个 `CREATE INDEX ... ON t(name COLLATE NOCASE)` 后变成 `SEARCH ... (name>? AND name<?)`；写成区间 `name >= 'name0077' AND name < 'name0078'` 也能定位。`LIKE '%name0077'` 没有起点，索引救不了。\n\nOR 的机制是每支都要能定位：`a = 10 OR b = 5` 里 b 单独无序，整句退化成 `SCAN t`；`name = 'name007777' OR a = 10` 两支各有索引，计划是 `MULTI-INDEX OR | INDEX 1 ... | INDEX 2 ...`，各查一遍再合并去重，命中 201 行。\n\n否定同理：`flag != 1` → `SCAN t`，`flag = 1` 才走 `SEARCH`；索引回答「在哪里」，回答不了「不在哪里」。",
+      "code": "\"\"\"LIKE 前缀、OR、否定条件: 看着该用索引, 实测全是全扫。\"\"\"\nimport sqlite3\n\nROWS = 20000\ncon = sqlite3.connect(\":memory:\")\ncur = con.cursor()\ncur.execute(\"CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, a INTEGER, b INTEGER, flag INTEGER)\")\ncur.executemany(\"INSERT INTO t VALUES (?,?,?,?,?)\",\n                [(i, \"name%06d\" % i, i % 100, i % 97, i % 2) for i in range(ROWS)])\ncur.execute(\"CREATE INDEX idx_name ON t(name)\")\ncur.execute(\"CREATE INDEX idx_ab ON t(a, b)\")\ncur.execute(\"CREATE INDEX idx_flag ON t(flag)\")\n\n\ndef plan(sql):\n    return \" | \".join(r[3] for r in cur.execute(\"EXPLAIN QUERY PLAN \" + sql))\n\n\nprint(\"表里 %d 行, idx_name(name) 用默认 BINARY 排序\" % ROWS)\nprint(\"LIKE 'name0077%%' 命中 %d 行\"\n      % cur.execute(\"SELECT count(*) FROM t WHERE name LIKE 'name0077%'\").fetchone()[0])\nprint()\nprint(\"默认 case_sensitive_like=OFF 时:\")\nprint(\"  LIKE 'name0077%'      ->\", plan(\"SELECT * FROM t WHERE name LIKE 'name0077%'\"))\nprint(\"  LIKE '%name0077'      ->\", plan(\"SELECT * FROM t WHERE name LIKE '%name0077'\"))\nprint()\ncur.execute(\"CREATE INDEX idx_name_nocase ON t(name COLLATE NOCASE)\")\nprint(\"补一个 NOCASE 索引后:\")\nprint(\"  LIKE 'name0077%'      ->\", plan(\"SELECT * FROM t WHERE name LIKE 'name0077%'\"))\nprint(\"  等价前缀区间           ->\", plan(\"SELECT * FROM t WHERE name >= 'name0077' AND name < 'name0078'\"))\nprint()\nprint(\"OR 与否定:\")\nprint(\"  a = 10 OR b = 5        ->\", plan(\"SELECT * FROM t WHERE a = 10 OR b = 5\"))\nprint(\"  name = .. OR a = 10    ->\", plan(\"SELECT * FROM t WHERE name = 'name007777' OR a = 10\"))\nprint(\"  flag != 1              ->\", plan(\"SELECT * FROM t WHERE flag != 1\"))\nprint(\"  flag = 1               ->\", plan(\"SELECT * FROM t WHERE flag = 1\"))\nprint()\nprint(\"OR 每支都用得上索引时命中 %d 行\"\n      % cur.execute(\"SELECT count(*) FROM t WHERE name = 'name007777' OR a = 10\").fetchone()[0])",
+      "codeLang": "python",
+      "tips": [
+        "LIKE 前缀能不能用索引，取决于索引列的排序规则：默认大小写不敏感时只认 NOCASE 索引；写成 `col >= '前缀' AND col < '前缀' || 后继` 可以绕开这条限制。",
+        "OR 里只要有一支没索引，整个 OR 就退化成全扫；要么给每支都准备索引（计划显示 `MULTI-INDEX OR`），要么改成 `UNION ALL` 分两条走。",
+        "性能回归常常来自「加了一个条件」：`flag = 1` 有索引可用，改成 `flag != 1` 就变全扫，代码评审时这类改动最容易被放过。"
+      ],
+      "pitfalls": [
+        "以为 `LIKE 'abc%'` 天然走索引：BINARY 索引下实测是 `SCAN t`，加了 NOCASE 索引才变 `SEARCH`；前缀命中 100 行，全扫的代价是 20000 行。",
+        "把 `OR` 当成等价改写随便加：`a = 10 OR b = 5` 实测 `SCAN t`，而改写前的 `a = 10` 只放行 200 行。",
+        "用 `!=`、`NOT IN`、`IS NOT NULL` 这类否定条件过滤大表：索引只能给出前缀区间，否定判断仍要逐行做，20000 行全扫。"
+      ]
+    },
+    {
+      "title": "统计信息过期：同一条 SQL，ANALYZE 前后是两个计划",
+      "body": "计划不是语法决定的，是按代价算出来的，代价来自统计信息。SQLite 把统计写进 `sqlite_stat1`，只有 `ANALYZE` 才刷新。实测 20000 行、`flag` 只有 1 种取值的表：`SELECT * FROM t WHERE flag = 0` 在 ANALYZE 前是 `SEARCH t USING INDEX idx_flag (flag=?)`，ANALYZE 后变成 `SCAN t`——stat1 写着 `20000 20000`，平均一个键值对上 20000 行，索引定位等于把整表读一遍，还多绕一层索引树。\n\n读法要会：`idx_ab` 的 stat1 是 `20000 200 3`，即表 20000 行、每个 a 平均 200 行、每个 (a, b) 平均 3 行。实测 a = 10 正好 200 行（估得准），`a = 10 AND b = 5` 实际 2 行（估 3，偏 50%）。估算不必精确，但分布剧变而统计没跟上时，优化器就按旧数字继续选计划：该全扫的还在走索引，该走索引的还在全扫。\n\nANALYZE 要扫表、要写统计，大表上就是一次重 IO：和所有维护动作一样，不排期没人做。",
+      "code": "\"\"\"计划是算出来的: 统计信息换一组数字, 同一条 SQL 就换一个计划。\"\"\"\nimport sqlite3\n\nROWS = 20000\ncon = sqlite3.connect(\":memory:\")\ncur = con.cursor()\ncur.execute(\"CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, flag INTEGER)\")\ncur.executemany(\"INSERT INTO t VALUES (?,?,?,?)\",\n                [(i, i % 100, i % 97, 0) for i in range(ROWS)])\ncur.execute(\"CREATE INDEX idx_flag ON t(flag)\")\ncur.execute(\"CREATE INDEX idx_ab ON t(a, b)\")\n\n\ndef plan(sql):\n    return \" | \".join(r[3] for r in cur.execute(\"EXPLAIN QUERY PLAN \" + sql))\n\n\nprint(\"行数 %d, flag 的不同取值 %d 个\"\n      % (cur.execute(\"SELECT count(*) FROM t\").fetchone()[0],\n         cur.execute(\"SELECT count(DISTINCT flag) FROM t\").fetchone()[0]))\nprint(\"ANALYZE 前 flag = 0 ->\", plan(\"SELECT * FROM t WHERE flag = 0\"))\ncur.execute(\"ANALYZE\")\nprint(\"ANALYZE 后 flag = 0 ->\", plan(\"SELECT * FROM t WHERE flag = 0\"))\nprint(\"sqlite_stat1:\", cur.execute(\"SELECT idx, stat FROM sqlite_stat1\").fetchall())\nprint()\nprint(\"flag = 0 命中 %d 行\" % cur.execute(\"SELECT count(*) FROM t WHERE flag = 0\").fetchone()[0])\nprint(\"a = 10 命中 %d 行, plan:\" % cur.execute(\"SELECT count(*) FROM t WHERE a = 10\").fetchone()[0],\n      plan(\"SELECT * FROM t WHERE a = 10\"))\nprint(\"a = 10 AND b = 5 命中 %d 行, plan:\"\n      % cur.execute(\"SELECT count(*) FROM t WHERE a = 10 AND b = 5\").fetchone()[0],\n      plan(\"SELECT * FROM t WHERE a = 10 AND b = 5\"))",
+      "codeLang": "python",
+      "tips": [
+        "`sqlite_stat1` 的每一行是「表行数 每键平均行数 每前缀平均行数」，看懂它就能预判优化器为什么放弃索引。",
+        "取值多、分布均匀的列适合建索引；整列只有 1 个取值的列，统计一刷新就会被优化器主动绕开（实测 stat1 写成 `20000 20000`）。",
+        "大批导入、大删除之后补一次 `ANALYZE`，等于把「计划回归」从线上事故降级成一次可控的表扫描。"
+      ],
+      "pitfalls": [
+        "以为计划只由 SQL 写法决定：同一条 `SELECT * FROM t WHERE flag = 0`，ANALYZE 前走 `SEARCH ... (flag=?)`，ANALYZE 后走 `SCAN t`，代码一个字没改。",
+        "把 stat1 里的平均行数当精确值：`(a, b)` 平均 3 行，实测 2 行，估算偏差 50% 完全正常；用它估容量可以，用它断言「一定走索引」不行。",
+        "在生产库上直接跑 `ANALYZE` 大表：它会扫表并写统计，赶上业务高峰就是一次可观测的 IO 抖动，应排进维护窗口。"
+      ]
+    }
+  ]
+}

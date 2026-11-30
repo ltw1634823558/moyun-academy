@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.10.12.001",
+  "sections": [
+    {
+      "title": "一次 add 改了哪几位：从请求到置位的时间线",
+      "body": "布隆过滤器不是一个独立服务，它是读链路上串起来的三道判断，三道的**时刻**完全不同。\n\n**时刻 0，写入侧。** 业务把 `user:42` 写进库，同一进程里的过滤对象在事务提交之前算出 k 个位下标并置 1。这时它可能还只是内存里的一段 `bytearray`，没同步到 Redis——「库里写成功了、过滤器没跟上」就发生在这个窗口里。\n\n**时刻 1，查询侧。** 请求进来，用同一套 hash 重算那 k 个下标。\n\n**时刻 2，读位。** 只要有一位是 0，就**一定没人写过**，直接返回 404，缓存和数据库都不用碰；k 位全是 1，才有资格往下走。\n\n**时刻 3，下游结果。** 查得到 → 正常；查不到 → 这一次就是误判（false positive），代价是多一次穿透。\n\n不对称性就在这里：**0 是硬证据，1 只是线索**。0 说明没有任何写入者碰过这一位；1 可能只是别人的 hash 顺手置上的。所以它只能挡「不存在」的流量，不能当缓存读。下面这段把一条记录的置位摊开看，并让程序自己找第一个误判：",
+      "code": "import hashlib, math\n\ndef h(tag, s):\n    return int.from_bytes(hashlib.sha256((tag + s).encode()).digest()[:8], \"big\")\n\nclass Bloom:\n    def __init__(self, n, p):\n        self.m = max(1, round(-n * math.log(p) / (math.log(2) ** 2)))\n        self.k = max(1, round(self.m / n * math.log(2)))\n        self.bits = bytearray(self.m)\n    def pos(self, s):\n        a, b = h(\"a:\", s), h(\"b:\", s) | 1\n        return [(a + i * b) % self.m for i in range(self.k)]\n    def add(self, s):\n        for i in self.pos(s):\n            self.bits[i] = 1\n    def maybe(self, s):\n        return all(self.bits[i] for i in self.pos(s))\n\nbf = Bloom(1000, 0.01)\nprint(\"m=%d bits k=%d bytes=%d\" % (bf.m, bf.k, len(bf.bits)))\nbf.add(\"user:42\")\nprint(\"user:42 ->\", bf.pos(\"user:42\"))\nfor i in range(1000):\n    bf.add(\"user:%d\" % i)\nprint(\"set bits after 1001 adds:\", sum(bf.bits), \"fill=%.3f\" % (sum(bf.bits) / bf.m))\nfor i in range(200000):\n    s = \"nobody:%d\" % i\n    if bf.maybe(s):\n        print(\"first false positive:\", s)\n        print(\"its positions:\", bf.pos(s))\n        break",
+      "codeLang": "python",
+      "tips": [
+        "把过滤器放在缓存之前：命中「一定不存在」时连 Redis 都不查，省掉一次网络往返。",
+        "命中只代表「可能有」，必须回源确认；把它当数据源用，读到的就是脏数据。",
+        "写入侧和查询侧要用同一份 hash 实现、同一个 m、同一个 k，任何一项不同都会退化成随机噪声。"
+      ],
+      "pitfalls": [
+        "把 `maybe()` 返回 true 当成「一定存在」，直接返回缓存里的旧对象，读到已删除的脏数据。",
+        "事务回滚了、位已经置上了：过滤器里留下一条查不到真身的幽灵记录，而且因为不能清位，它会一直占着 k 个位。",
+        "拿它判断「用户是否已注册」这类会变的状态——记录被删，过滤器不会跟着变。"
+      ]
+    },
+    {
+      "title": "m 和 k 不是调出来的，是算出来的",
+      "body": "参数没有第三个自由度：装 n 条、误判率不超过 p，位总数 `m = -n·ln p / (ln2)^2`，hash 个数 `k = (m/n)·ln2`。n 和 p 一定，m 和 k 就唯一确定。\n\n**每多 1 位，误判率乘 0.6185。** 下面的对拍表能直接读出来：9.585 位/元素 → 实测 0.988%，14.378 位/元素 → 实测 0.105%，位多 4.79 位，误判率正好差一个数量级。所以「从 1% 压到 0.1%」的真实代价是内存 +50%，不是 +200%。\n\n**公式和实测在同一量级，但不是同一个数。** n=20000 的四组对拍：target 0.05 时公式 0.0503、实测 0.0507（偏高 0.8%）；target 0.001 时公式 0.0010、实测 0.00105（偏高 5%）。差距来自公式假设「每个位被置 1 相互独立」，而 `a + i*b` 派生出的 k 个位置其实是等差数列，彼此弱相关。所以公式能做容量规划，不能当 SLA 阈值。\n\n**k 也不是越大越好。** 每次查询要做 k 次随机访存，k=10 意味着 10 万 QPS 变成 100 万次 cache miss。最优 k 由 m/n 唯一决定，手工调大反而让误判率回升。",
+      "code": "import hashlib, math\n\ndef h(tag, s):\n    return int.from_bytes(hashlib.sha256((tag + s).encode()).digest()[:8], \"big\")\n\nclass Bloom:\n    def __init__(self, n, p):\n        self.m = max(1, round(-n * math.log(p) / (math.log(2) ** 2)))\n        self.k = max(1, round(self.m / n * math.log(2)))\n        self.bits = bytearray(self.m)\n    def pos(self, s):\n        a, b = h(\"a:\", s), h(\"b:\", s) | 1\n        return [(a + i * b) % self.m for i in range(self.k)]\n    def add(self, s):\n        for i in self.pos(s):\n            self.bits[i] = 1\n    def maybe(self, s):\n        return all(self.bits[i] for i in self.pos(s))\n\ndef measure(n, p, trials=100000):\n    bf = Bloom(n, p)\n    for i in range(n):\n        bf.add(\"k%d\" % i)\n    fp = sum(1 for i in range(trials) if bf.maybe(\"miss%d\" % i))\n    return bf, fp / trials\n\nprint(\"target   formula  bits/elem  k  measured\")\nfor p in (0.1, 0.05, 0.01, 0.001):\n    bf, rate = measure(20000, p)\n    f = (1 - math.exp(-bf.k * 20000 / bf.m)) ** bf.k\n    print(\"%-8.4f %8.4f  %8.3f %2d  %.5f\" % (p, f, bf.m / 20000, bf.k, rate))",
+      "codeLang": "python",
+      "tips": [
+        "先定 n（要装多少条）再定 p，两个数一起决定 m；只给 n 的实现（如 Guava 的 `create(funnel, n)`）默认 p=0.03。",
+        "内存约 = n × (m/n) / 8 字节：实测 100 万条占 1198136 B，放到 1 亿条约 114 MB。",
+        "k 由 m/n 反推，不要手工写死；改了 k 却不改 m，理论误判率和实际就彻底脱节。"
+      ],
+      "pitfalls": [
+        "把公式算出来的 p 当实测值写进告警阈值：本机实测 0.00105 对公式 0.0010，压着 0.1% 配就会天天误报。",
+        "用 `md5(s).hexdigest()` 当 hash：分布没问题，但每个 key 多分配一个 32 字节字符串对象，高频查询时全是 GC 压力。",
+        "为降误判率盲目把 k 调大：超过最优值后误判率不降反升，查询还更慢。"
+      ]
+    },
+    {
+      "title": "long[] 里 64 位怎么摆：JVM 侧的取整与 8 倍内存差",
+      "body": "JVM 没有「位」这个类型，最小可寻址单位是 byte。同一个位数组于是有两种摆法，差 8 倍。\n\n**摆法一，一位一个元素。** `byte[]` 或 `boolean[]`，每位占 1 字节：n=100 万、p=1% 要 9585059 位 → 9585059 B ≈ 9.1 MB。\n\n**摆法二，一位一个 bit。** `long[]` 每个 long 装 64 位：同规模 1198136 B ≈ 1.14 MB，实测倍率 8.0。\n\n**取整一：位总数补齐到 64 的倍数**，因为读位是 `words[pos >>> 6]`，一个 long 覆盖 64 个连续下标。实测多出的 pad：p=1% 时 29 位，p=0.1% 时 12 位，p=10% 时 46 位——最多 46 位，误判率变化在小数点后第五位。小规模时看得见：n=1000、p=1% 的 9586 位补齐成 9600，k 仍是 7，数组 1200 B。\n\n**取整二：k 上取整。** `round(m/n·ln2)` 把 6.65 取成 7，多出的 0.35 个 hash 让填充率比 0.5 略高：实测 100 万条填完 fill=0.5183，理论 0.5182。\n\n**移位。** `1L << pos` 对 long 只看 `pos` 的低 6 位，等于自动 `pos % 64`；写成 `1 << pos`（int 版）时 `pos=64` 会绕回第 0 位，把高位写进低位——这是把 `byte[]` 改成 `long[]` 时最常引入的静默错误。这版实现 20 万次负查询误判 0.987%，对上 1% 的目标。",
+      "code": "public class BloomBits {\n    static long[] words;\n    static int k;\n    static long m;\n\n    static long hash(String s, long seed) {\n        long x = 0xcbf29ce484222325L ^ seed;\n        for (byte b : s.getBytes(java.nio.charset.StandardCharsets.UTF_8)) {\n            x ^= (b & 0xff);\n            x *= 0x100000001b3L;\n            x ^= x >>> 29;\n        }\n        return x;\n    }\n\n    static void init(long n, double p) {\n        long bits = (long) Math.ceil(-n * Math.log(p) / (Math.log(2) * Math.log(2)));\n        m = (bits + 63) / 64 * 64;\n        words = new long[(int) (m / 64)];\n        k = Math.max(1, (int) Math.round((double) m / n * Math.log(2)));\n        System.out.println(\"n=\" + n + \" p=\" + p + \" bits=\" + bits + \" padded=\" + m\n                + \" pad=\" + (m - bits) + \" k=\" + k\n                + \" long[]=\" + words.length * 8L + \"B byte[]=\" + bits + \"B\");\n    }\n\n    static void add(String s) {\n        long a = hash(s, 0), b = hash(s, 1) | 1;\n        for (int i = 0; i < k; i++) {\n            long pos = Math.floorMod(a + i * b, m);\n            words[(int) (pos >>> 6)] |= 1L << pos;\n        }\n    }\n\n    static boolean maybe(String s) {\n        long a = hash(s, 0), b = hash(s, 1) | 1;\n        for (int i = 0; i < k; i++) {\n            long pos = Math.floorMod(a + i * b, m);\n            if ((words[(int) (pos >>> 6)] & (1L << pos)) == 0) return false;\n        }\n        return true;\n    }\n\n    public static void main(String[] args) {\n        long n = 1_000_000L;\n        init(n, 0.01);\n        for (long i = 0; i < n; i++) add(\"user:\" + i);\n        long set = 0;\n        for (long w : words) set += Long.bitCount(w);\n        System.out.printf(\"fill=%.4f theory=%.4f%n\", (double) set / m, 1 - Math.exp(-(double) k * n / m));\n        int fp = 0, trials = 200_000;\n        for (int i = 0; i < trials; i++) if (maybe(\"nobody:\" + i)) fp++;\n        System.out.printf(\"fp_measured=%.5f target=0.01%n\", (double) fp / trials);\n        init(n, 0.001);\n        init(n, 0.1);\n        init(1000, 0.01);\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "单个 `long[]` 上限是 2^31 个 long ≈ 1370 亿位，按 9.585 位/元素折合约 143 亿条；再往上必须分片。",
+        "`a + i*b` 里的 `b` 强制成奇数，派生出来的位置序列才铺得开。",
+        "用 `long[]` 而不是 `boolean[]`，这是整个实现里唯一能省 8 倍内存的地方，也是事后最难改的地方。"
+      ],
+      "pitfalls": [
+        "`1 << pos`（int 移位）在 pos≥32 时自动取模，位被写到错误下标——编译不报错，只表现为误判率莫名偏高。",
+        "用 `Math.abs(hash) % m`：`Integer.MIN_VALUE` 取绝对值仍是负数，下标变负直接 `ArrayIndexOutOfBoundsException`；改用 `Math.floorMod`。",
+        "把位数组转成十六进制字符串存 Redis：9.1 MB 的 `byte[]` 变成 18 MB 字符串，每次读写都是全量。"
+      ]
+    },
+    {
+      "title": "clear 位不是删除：一次误删制造 511 条假阴性",
+      "body": "位是共享的。10000 条记录、m=95851、k=7，全量写完后 70000 次置位摊到 95851 个位上，平均每位被写过 0.73 次，实测置位比例 0.52——一条记录占的 7 个位里，大部分同时是别人的证据。\n\n于是「删除 = 清位」变成连环误杀。清掉 `k123` 那 7 个位，10000 条真实记录里有 3 条被报成不存在（`k123` 自己 + 2 条无辜记录）。删 1% 的数据（100 条）后：611 条被报不存在，其中只有 100 条是真删的，**511 条是无辜的**，占全体 5.11%。\n\n这就是假阴性：数据明明还在库里，接口却说「没有这条」。它比误判严重一个量级——误判只是多查一次库，假阴性会把真实数据从缓存里删掉、把在场用户判成不存在、把主键判成可复用。\n\n工业界三种绕法：**计数器版**每位换成 4 位计数器，内存 ×4（本机 11981 B → 47925 B），代价是计数器会溢出；**定期全量重建**，删除时不动过滤器，隔一段时间用真实数据重建一份；**换数据结构**，Cuckoo Filter 支持真删除，代价是装载率上限约 0.95、极端情况要踢出重插。",
+      "code": "import hashlib, math\n\ndef h(tag, s):\n    return int.from_bytes(hashlib.sha256((tag + s).encode()).digest()[:8], \"big\")\n\nclass Bloom:\n    def __init__(self, n, p):\n        self.m = max(1, round(-n * math.log(p) / (math.log(2) ** 2)))\n        self.k = max(1, round(self.m / n * math.log(2)))\n        self.bits = bytearray(self.m)\n    def pos(self, s):\n        a, b = h(\"a:\", s), h(\"b:\", s) | 1\n        return [(a + i * b) % self.m for i in range(self.k)]\n    def add(self, s):\n        for i in self.pos(s):\n            self.bits[i] = 1\n    def maybe(self, s):\n        return all(self.bits[i] for i in self.pos(s))\n\n    def clear(self, s):\n        for i in self.pos(s):\n            self.bits[i] = 0\n\nn = 10000\nbf = Bloom(n, 0.01)\nfor i in range(n):\n    bf.add(\"k%d\" % i)\nprint(\"m=%d k=%d one_bit_per_byte=%dB\" % (bf.m, bf.k, bf.m))\nprint(\"before clear: missing=%d\" % sum(1 for i in range(n) if not bf.maybe(\"k%d\" % i)))\nbf.clear(\"k123\")\nprint(\"after clear 1 key: missing=%d\" % sum(1 for i in range(n) if not bf.maybe(\"k%d\" % i)))\n\nbf2 = Bloom(n, 0.01)\nfor i in range(n):\n    bf2.add(\"k%d\" % i)\nfor i in range(100):\n    bf2.clear(\"k%d\" % i)\nmiss = [i for i in range(n) if not bf2.maybe(\"k%d\" % i)]\nprint(\"after clear 100 keys: missing=%d deleted=%d innocent=%d\" % (len(miss), 100, len(miss) - 100))\nprint(\"4bit_counter_bytes=%d vs 1bit_bytes=%d\" % (bf.m * 4 // 8, bf.m // 8))",
+      "codeLang": "python",
+      "tips": [
+        "删除一律走「标记 + 定时全量重建」，不要清位。",
+        "计数器版内存 ×4，而且 4 位上限只有 15：热点位饱和后要么停止自增、要么回绕，一回绕又退回假阴性。",
+        "业务上必须精确删除时，别用布隆过滤器——直接查库，或者换 Cuckoo Filter。"
+      ],
+      "pitfalls": [
+        "以为清位只是「顺手维护一下」：一次删除连带 2 条无辜记录被报不存在，删除量越大比例越高（删 1% 污染 5.11%）。",
+        "计数器版用 `byte` 存 4 位计数器却按 4 位算内存，实际占用是设计值的 2 倍。",
+        "在补偿/回滚逻辑里顺手清位，把别人置的位一起清了——这类 bug 只有数据量上来之后才暴露。"
+      ]
+    },
+    {
+      "title": "n 写死与参数变更：两种不报错的崩法",
+      "body": "**崩法一：n 写死，塞满了不报错。** 声明 10000 条、p=1%，实测：装 1 万条误判 1.07%，装 2 万条 16.18%，5 万条 83.52%，10 万条 99.56%——过滤器还在工作、还在返回 true，只是几乎不再拦截任何东西。全程没有异常、没有日志，只有下游 DB 的 QPS 悄悄翻倍。看置位比例更直观：1 倍装载 fill=0.52，2 倍装载 fill=0.77，位已经连成一片。\n\n**崩法二：参数一改，历史位全部作废。** 位下标的含义完全由 (hash, m, k) 三元组决定。把 m 从 95851 改成 50000（省内存，或者分片数变了），同一份位数组用新参数解释：10000 条真实成员里 9912 条被判「不存在」，假阴性 99.12%。改大更直接——`IndexError: bytearray index out of range`，Java 里是 `ArrayIndexOutOfBoundsException`，服务起不来；这一次至少是响的。\n\n**所以过滤器必须带版本号。** 位数组、m、k、hash 实现、版本号要一起持久化；读到版本不匹配就当作没有过滤器（降级成直查），绝不拿新参数解释旧位。升级走「新建 → 双写 → 校验 → 切换 → 删旧」，重建期间两份同时存在，误判率高一点，但不会出现假阴性。容量按未来 12 个月峰值估，1.5~2 倍冗余只多花 50%~100% 内存，比事后重建便宜。",
+      "code": "import hashlib, math\n\ndef h(tag, s):\n    return int.from_bytes(hashlib.sha256((tag + s).encode()).digest()[:8], \"big\")\n\nclass Bloom:\n    def __init__(self, n, p):\n        self.m = max(1, round(-n * math.log(p) / (math.log(2) ** 2)))\n        self.k = max(1, round(self.m / n * math.log(2)))\n        self.bits = bytearray(self.m)\n    def pos(self, s):\n        a, b = h(\"a:\", s), h(\"b:\", s) | 1\n        return [(a + i * b) % self.m for i in range(self.k)]\n    def add(self, s):\n        for i in self.pos(s):\n            self.bits[i] = 1\n    def maybe(self, s):\n        return all(self.bits[i] for i in self.pos(s))\n\ndef fp_rate(declared, actual, trials=100000):\n    bf = Bloom(declared, 0.01)\n    for i in range(actual):\n        bf.add(\"k%d\" % i)\n    fp = sum(1 for i in range(trials) if bf.maybe(\"miss%d\" % i))\n    return bf, fp / trials\n\nprint(\"declared=10000 p=0.01, m and k fixed at build time\")\nfor mult in (1, 2, 5, 10):\n    bf, rate = fp_rate(10000, 10000 * mult)\n    print(\"  actual=%6d ratio=%2dx fp=%.4f fill=%.4f\"\n          % (10000 * mult, mult, rate, sum(bf.bits) / bf.m))\n\nbf, _ = fp_rate(10000, 10000)\nmp, kp = 50000, 7\ndef pos2(s):\n    a, b = h(\"a:\", s), h(\"b:\", s) | 1\n    return [(a + i * b) % mp for i in range(kp)]\nfn = sum(1 for i in range(10000) if not all(bf.bits[x] for x in pos2(\"k%d\" % i)))\nprint(\"reinterpret with m=%d k=%d: false_negative=%d/10000 = %.4f\" % (mp, kp, fn, fn / 10000))\ntry:\n    [bf.bits[x] for x in [(h(\"a:\", \"k1\") + i * (h(\"b:\", \"k1\") | 1)) % 131072 for i in range(kp)]]\nexcept IndexError as e:\n    print(\"reinterpret with m=131072 -> IndexError:\", e)",
+      "codeLang": "python",
+      "tips": [
+        "监控置位比例而不是误判率：0.52 是设计点，0.77 就意味着实际装载已经 2 倍于声明。",
+        "expectedInsertions 按峰值 1.5~2 倍填，多花的 50%~100% 内存远小于重建窗口的代价。",
+        "版本号写进 key 名（`bloom:v3:user`），比在值里比对版本安全——老客户端根本读不到新 key。"
+      ],
+      "pitfalls": [
+        "`create(expectedInsertions)` 只填当前数据量、没有扩容路径：半年后实际装载翻倍，误判率从 1.07% 涨到 16.18%，却没人收到告警。",
+        "改 m 后复用旧的 Redis key，读到的是旧坐标系写入的位 → 99.12% 的假阴性，业务表现就是「数据全丢了」。",
+        "重建时先删后建：中间那段窗口过滤器为空，全部流量穿透到 DB——先建后切，永远别先删。"
+      ]
+    }
+  ]
+}

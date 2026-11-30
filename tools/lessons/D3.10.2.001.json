@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.10.2.001",
+  "sections": [
+    {
+      "title": "forName 与 loadClass 差在最后一步：初始化由谁触发",
+      "body": "类加载分三段。**加载**：`loadClass` 拿到字节流、生成 `Class` 对象；**链接**：验证字节码、给静态字段赋零值（准备）、符号引用换直接引用（解析可延迟）；**初始化**：执行 `<clinit>`，静态字段初始化器和静态块按源码顺序跑完。`loadClass` 只走前两段，`Class.forName(name)` 默认多走最后一段——`forName(name, false, loader)` 就是「只要 Class 对象、不要副作用」的入口。\n\n实测（JDK 21）：读 `static final int CONST = 5` 零输出，编译期常量被内联，运行时根本不引用这个类；`loadClass(\"X$Target\")` 零输出；`Class.forName(\"X$Target\", false, ld)` 返回同一个 Class 对象（`==` 为 true），仍零输出；换成 `Class.forName(\"X$Target\")` 才依次打出 `[init] static field initializer`、`[init] static block`；再 `loadClass` 一次，初始化不重跑。\n\n初始化只由**首次主动使用**触发，`<clinit>` 每个类每个加载器只跑一次——「加载完」不等于「可用」。",
+      "code": "public class X {\n    static class Target {\n        static final int CONST = 5;                  // compile-time constant, inlined by javac\n        static int counter = init();                 // static field initializer\n        static { System.out.println(\"[init] static block\"); }\n        static int init() {\n            System.out.println(\"[init] static field initializer\");\n            return 1;\n        }\n    }\n\n    public static void main(String[] args) throws Exception {\n        ClassLoader ld = X.class.getClassLoader();\n        System.out.println(\"[1] Target.CONST = \" + Target.CONST + \"  (no [init] line before this)\");\n\n        Class<?> a = ld.loadClass(\"X$Target\");\n        System.out.println(\"[2] loadClass -> \" + a.getName() + \"  (still no [init])\");\n\n        Class<?> b = Class.forName(\"X$Target\", false, ld);\n        System.out.println(\"[3] forName(name,false,ld) same object = \" + (a == b) + \"  (still no [init])\");\n\n        Class<?> c = Class.forName(\"X$Target\");\n        System.out.println(\"[4] forName(name) -> the two [init] lines just printed\");\n\n        System.out.println(\"[5] loadClass again same object = \" + (c == a) + \" , no second [init]\");\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "`Class.forName(name, false, loader)` 只加载不初始化，框架取注解、读字节码元数据时优先用它，避免一上来就跑静态块。",
+        "`static final` 基本类型或 String 常量在编译期就内联进调用方，读它既不触发初始化，也拿不到运行时的最新值。",
+        "要确认某个类是否已初始化，别靠反射猜：在 `<clinit>` 里打一行日志，比任何探测都直接。"
+      ],
+      "pitfalls": [
+        "以为 `loadClass` 会把静态块跑完——它不会，静态字段停在准备阶段的零值（0 / null），读出来的「正常值」是假的。",
+        "JDBC 4.0 起驱动靠 SPI 自动注册，`Class.forName(\"com.mysql.cj.jdbc.Driver\")` 已属多余，但很多项目还留着当护身符。",
+        "用 `Class.forName` 触发初始化却不接住 `ExceptionInInitializerError`，异常被吞掉后这个类型就永久不可用了。"
+      ]
+    },
+    {
+      "title": "委派链的尽头是 null：JDK 21 已经没有 ExtClassLoader",
+      "body": "委派是「先问爸爸、爸爸再问爷爷，全都找不到才自己找」：`loadClass` 先查 `findLoadedClass`，命中即返回；否则 `parent.loadClass`；父级抛 `ClassNotFoundException` 才走到 `findClass`（自定义加载器重写的是它）。\n\n实测 JDK 21：`String.class.getClassLoader()` 是 `null`，启动类加载器在 Java 层没有对象；`getSystemClassLoader()` 逐级 `getParent()` 只有 2 层非 null：`AppClassLoader` → `PlatformClassLoader` → `null`。JDK 8 的 `ExtClassLoader` 和 `java.ext.dirs` 在 JDK 9 已删。\n\n资源查找同样走委派：`String.class.getResource(\"String.class\")` 得 `jrt:/java.base/java/lang/String.class`，应用加载器查 `javax/xml/parsers/SAXParser.class` 得 `jrt:/java.xml/...`——文件不在 classpath，是平台加载器从模块里给的。",
+      "code": "public class X {\n    public static void main(String[] args) {\n        System.out.println(\"String.class loader = \" + String.class.getClassLoader());\n        ClassLoader sys = ClassLoader.getSystemClassLoader();\n        int level = 0;\n        for (ClassLoader c = sys; c != null; c = c.getParent()) {\n            level++;\n            System.out.println(\"level\" + level + \" = \" + c.getClass().getName());\n        }\n        System.out.println(\"non-null levels = \" + level);\n        System.out.println(\"String.class resource = \" + String.class.getResource(\"String.class\"));\n        System.out.println(\"app getResource SAXParser = \"\n                + ClassLoader.getSystemClassLoader().getResource(\"javax/xml/parsers/SAXParser.class\"));\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "判断「是不是启动类加载器加载的」只看 `getClassLoader() == null`，别按包名猜。",
+        "想看全链路就 `for (c = sys; c != null; c = c.getParent())` 打到 null 为止，JDK 9 之后的层数和名字跟记忆里的不一样。",
+        "JDK 9+ 查某个类从哪来：`-Xlog:class+load=info`，一个 Hello World 实测打了 2394 行。"
+      ],
+      "pitfalls": [
+        "照着 JDK 8 写 `Class.forName(\"sun.misc.Launcher$ExtClassLoader\")`，JDK 21 上直接 `ClassNotFoundException`。",
+        "用 `getSystemClassLoader().getParent().getParent()` 取「启动加载器对象」——它是 null，后面接 `.getName()` 就 NPE。",
+        "把 jar 放进 `jre/lib/ext` 或依赖 `-Djava.ext.dirs`：这两个东西在 JDK 9 已被移除，依赖根本加载不到。"
+      ]
+    },
+    {
+      "title": "同名类不是同一个类：两个加载器各 defineClass 一次",
+      "body": "委派被打破后，JVM 里会出现两个同名类，而它们**不是**同一个类型：类型身份是二元组（类名, 定义它的 ClassLoader）。所以 `getName()` 一样、`==` 是 false、强转抛 `ClassCastException`。\n\n实测：`javax.tools.JavaCompiler` 在内存里编译 `demo.API` 与 `demo.Plugin`（2 个类，Plugin 字节码 287 字节），两个 `BytesLoader` 各 `defineClass` 一次，输出 `same name=true same Class object=false`；`api1.isInstance(p1)=true`、`api1.isInstance(p2)=false`，`api1.cast(p2)` 抛 `java.lang.ClassCastException`。\n\n事故由此而来：热部署后单例变两份，`synchronized` 用的是两个锁对象、互不互斥，静态计数器各算各的。Tomcat 的 `WebappClassLoader` 对应用类先自己找（parent-last）就是为了让多个应用的同名类共存；SPI 则只是换入口——`ServiceLoader` 用线程上下文加载器找实现。",
+      "code": "import javax.tools.*;\nimport java.io.*;\nimport java.net.URI;\nimport java.util.*;\n\npublic class X {\n    static class Src extends SimpleJavaFileObject {\n        private final String code;\n        Src(String name, String code) {\n            super(URI.create(\"string:///\" + name.replace('.', '/') + Kind.SOURCE.extension), Kind.SOURCE);\n            this.code = code;\n        }\n        @Override public CharSequence getCharContent(boolean ignore) { return code; }\n    }\n    static class Bytes extends SimpleJavaFileObject {\n        final ByteArrayOutputStream out = new ByteArrayOutputStream();\n        Bytes(String name) {\n            super(URI.create(\"bytes:///\" + name.replace('.', '/') + Kind.CLASS.extension), Kind.CLASS);\n        }\n        @Override public OutputStream openOutputStream() { return out; }\n    }\n    static class MemFM extends ForwardingJavaFileManager<JavaFileManager> {\n        final Map<String, Bytes> compiled = new HashMap<>();\n        MemFM(JavaFileManager fm) { super(fm); }\n        @Override public JavaFileObject getJavaFileForOutput(Location loc, String name,\n                JavaFileObject.Kind kind, FileObject sibling) {\n            Bytes b = new Bytes(name);\n            compiled.put(name, b);\n            return b;\n        }\n    }\n    static class BytesLoader extends ClassLoader {\n        private final Map<String, byte[]> defs;\n        BytesLoader(Map<String, byte[]> defs) { super(X.class.getClassLoader()); this.defs = defs; }\n        @Override protected Class<?> findClass(String name) throws ClassNotFoundException {\n            byte[] b = defs.get(name);\n            if (b == null) throw new ClassNotFoundException(name);\n            return defineClass(name, b, 0, b.length);\n        }\n    }\n\n    public static void main(String[] args) throws Exception {\n        JavaCompiler javac = ToolProvider.getSystemJavaCompiler();\n        MemFM fm = new MemFM(javac.getStandardFileManager(null, null, null));\n        List<JavaFileObject> units = Arrays.asList(\n            new Src(\"demo.API\", \"package demo; public interface API { String hello(); }\"),\n            new Src(\"demo.Plugin\", \"package demo; public class Plugin implements API { public String hello() { return \\\"v1\\\"; } }\"));\n        boolean ok = javac.getTask(null, fm, null, Arrays.asList(\"-proc:none\"), null, units).call();\n        Map<String, byte[]> defs = new HashMap<>();\n        for (Map.Entry<String, Bytes> e : fm.compiled.entrySet()) defs.put(e.getKey(), e.getValue().out.toByteArray());\n        System.out.println(\"compiled=\" + ok + \" classes=\" + defs.size() + \" pluginBytes=\" + defs.get(\"demo.Plugin\").length);\n\n        Class<?> c1 = new BytesLoader(defs).loadClass(\"demo.Plugin\");\n        Class<?> c2 = new BytesLoader(defs).loadClass(\"demo.Plugin\");\n        System.out.println(\"same name=\" + c1.getName().equals(c2.getName()) + \" same Class object=\" + (c1 == c2));\n\n        Object p1 = c1.getDeclaredConstructor().newInstance();\n        Object p2 = c2.getDeclaredConstructor().newInstance();\n        Class<?> api1 = c1.getClassLoader().loadClass(\"demo.API\");\n        System.out.println(\"api1.isInstance(p1)=\" + api1.isInstance(p1) + \" api1.isInstance(p2)=\" + api1.isInstance(p2));\n        try {\n            api1.cast(p2);\n            System.out.println(\"cast ok\");\n        } catch (ClassCastException e) {\n            System.out.println(\"cast p2 -> api1 = \" + e.getClass().getName());\n        }\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "跨加载器判类型只能用 `Class.isInstance` / `isAssignableFrom`，且必须配同一个 Class 对象；`instanceof` 在编译期就按声明类型绑死了。",
+        "插件化设计：接口和模型类交给父加载器，实现类留给子加载器，各插件之间就不会互造同名类型。",
+        "排查 `ClassCastException` 第一步打印两个对象的 `getClass().getClassLoader()`，通常一看就明白。"
+      ],
+      "pitfalls": [
+        "接口 jar 既打进插件包又留在宿主 classpath——两个 loader 各有一份，强转 100% 失败，报错信息里两个类名一模一样。",
+        "用 `getClass().getName()` 字符串比较代替类型判断，越过加载器边界，把不同类型当成同一个。",
+        "热部署后集合里还留着旧 loader 的实例，新类强转旧实例直接 CCE；换类必须连同旧 loader 的引用一起清。"
+      ]
+    },
+    {
+      "title": "一把大锁还是每类一把：registerAsParallelCapable 改的是锁粒度",
+      "body": "`loadClass` 里那句 `synchronized (getClassLoadingLock(name))` 的锁对象，取决于加载器有没有注册成 parallel capable。没注册时它返回 `this`：整个加载器一把锁，两个线程加载**不同**的类也得排队。注册后返回按类名分配的锁：不同名并行，同名仍串行——保证同一个类不会执行两次 `<clinit>`。\n\n实测（`findClass` 里 `Thread.sleep(300)`，两线程并发加载两个不存在的类）：未注册 `lock==this=true`、两个类名共用一把锁，耗时 **607ms**；注册后 `REG=true`、`lock==this=false`，不同名 **310ms**，同名两次仍 **609ms**。\n\n注册有前提：所有父类都必须已注册，只在末级子类调用返回 `false` 且不抛异常——实测 `LeafOnly REG=false`，退回一把大锁；所以注册在每层继承上都要写。",
+      "code": "public class X {\n    static class Serial extends ClassLoader {\n        boolean lockIsSelf(String n) { return getClassLoadingLock(n) == this; }\n        boolean shareLock(String a, String b) { return getClassLoadingLock(a) == getClassLoadingLock(b); }\n        protected Class<?> findClass(String name) throws ClassNotFoundException {\n            sleep300();\n            throw new ClassNotFoundException(name);\n        }\n    }\n    static class Par extends ClassLoader {\n        static final boolean REG;\n        static { REG = registerAsParallelCapable(); }\n        boolean lockIsSelf(String n) { return getClassLoadingLock(n) == this; }\n        boolean shareLock(String a, String b) { return getClassLoadingLock(a) == getClassLoadingLock(b); }\n        protected Class<?> findClass(String name) throws ClassNotFoundException {\n            sleep300();\n            throw new ClassNotFoundException(name);\n        }\n    }\n    static class LeafOnly extends Serial {\n        static final boolean REG;\n        static { REG = registerAsParallelCapable(); }   // parent Serial never registered\n    }\n    static void sleep300() {\n        try { Thread.sleep(300); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }\n    }\n    static long two(ClassLoader ld, String a, String b) throws Exception {\n        long t0 = System.nanoTime();\n        Thread t1 = new Thread(() -> { try { ld.loadClass(a); } catch (Throwable ignore) { } });\n        Thread t2 = new Thread(() -> { try { ld.loadClass(b); } catch (Throwable ignore) { } });\n        t1.start(); t2.start(); t1.join(); t2.join();\n        return (System.nanoTime() - t0) / 1_000_000;\n    }\n\n    public static void main(String[] args) throws Exception {\n        Serial s = new Serial();\n        Par p = new Par();\n        System.out.println(\"Serial lock==this=\" + s.lockIsSelf(\"a.X\") + \" twoNamesShareLock=\" + s.shareLock(\"a.X\", \"b.Y\"));\n        System.out.println(\"Par REG=\" + Par.REG + \" lock==this=\" + p.lockIsSelf(\"a.X\")\n                + \" sameNameShareLock=\" + p.shareLock(\"a.X\", \"a.X\") + \" twoNamesShareLock=\" + p.shareLock(\"a.X\", \"b.Y\"));\n        System.out.println(\"LeafOnly REG=\" + LeafOnly.REG + \" (its parent never registered)\");\n        System.out.println(\"Serial 2 different names ms=\" + two(s, \"a.X\", \"b.Y\"));\n        System.out.println(\"Par    2 different names ms=\" + two(p, \"a.X\", \"b.Y\"));\n        System.out.println(\"Par    same name twice   ms=\" + two(p, \"a.X\", \"a.X\"));\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "判断有没有并行能力别看注释：比较 `getClassLoadingLock(name)` 和 `this`，或看 `registerAsParallelCapable()` 的返回值。",
+        "JDK 9+ 的 `BuiltinClassLoader`（应用、平台加载器）已经注册，自己 new 出来的加载器默认没有。",
+        "并行能力的前提是 `findClass` 里没有 `synchronized (this)`；一旦加了，锁粒度又被打回全局。"
+      ],
+      "pitfalls": [
+        "只在末级子类写 `registerAsParallelCapable()`、父类没写，返回 `false` 且不抛异常，等于没注册——实测就是这个结果。",
+        "以为「并行」意味着同一个类能被加载两次：同名仍共用一把锁，并发也只有一次 `defineClass` 生效。",
+        "在 `findClass` 里做远程下载再 `synchronized (this)`，启动时所有线程堵在同一把锁上，并行能力形同虚设。"
+      ]
+    },
+    {
+      "title": "初始化失败会把类钉死：第二次抛的是 NoClassDefFoundError",
+      "body": "静态初始化失败不是一次性异常，是**永久状态**：`<clinit>` 抛异常时 JVM 把它包成 `ExceptionInInitializerError` 抛给第一个调用者，并把这个 Class 标记为 erroneous；此后任何主动使用直接抛 `NoClassDefFoundError`，不再执行 `<clinit>`。\n\n实测（同一个加载器）：第一轮 `ExceptionInInitializerError : null`——原始异常在 `getCause()` 里，顶层 message 是 null，日志只剩一行「null」；第二轮 `NoClassDefFoundError : Could not initialize class X$Boom`。\n\n所以初始化失败不能当瞬时故障重试：连接池、配置校验写在 static 块里，第一次因数据库不可用失败，之后所有重试都命中 NCDE，必须换 ClassLoader 才恢复。",
+      "code": "public class X {\n    static class Boom {\n        static int x = fail();\n        static int fail() { throw new IllegalStateException(\"db url missing\"); }\n    }\n\n    public static void main(String[] args) {\n        ClassLoader ld = X.class.getClassLoader();\n        for (int i = 1; i <= 2; i++) {\n            try {\n                Class.forName(\"X$Boom\");\n                System.out.println(\"round\" + i + \" OK\");\n            } catch (Throwable t) {\n                System.out.println(\"round\" + i + \" \" + t.getClass().getName() + \" : \" + t.getMessage());\n            }\n        }\n        try {\n            Class<?> c = Class.forName(\"X$Boom\", false, ld);\n            System.out.println(\"load-only(initialize=false) still works: \" + c.getName());\n        } catch (Throwable t) {\n            System.out.println(\"load-only failed: \" + t.getClass().getName());\n        }\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "`ExceptionInInitializerError` 的 `getCause()` 才是真正的业务异常；日志框架只打 message，你会看到「null」。",
+        "线上查 NCDE：同一 JVM 生命周期里第一次失败的那条堆栈才是根因，后面的都是复读。",
+        "初始化里做连库、读配置中心这类 IO，等于把「类可用」绑死在外依赖上；能挪到 `init()` 方法就别写在 static 块。"
+      ],
+      "pitfalls": [
+        "catch 住 `ExceptionInInitializerError` 继续跑，之后全是 `NoClassDefFoundError: Could not initialize class`，看着像「类丢了」。",
+        "热部署失败后不换 loader 就重启业务逻辑：旧 loader 里的类一直钉死，表现是「只有重启应用才好」。",
+        "把 NCDE 当 ClassNotFoundException 处理，去查 classpath 和依赖版本，方向完全错——类在，是 `<clinit>` 挂了。"
+      ]
+    }
+  ]
+}

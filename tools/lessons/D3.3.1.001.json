@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.3.1.001",
+  "sections": [
+    {
+      "title": "封装是可以称重的：每层加多少字节，少一个字段会怎样",
+      "body": "封装是可以称重的：以太网头 14 字节、IPv4 头 20 字节、TCP 头 20 字节，一个 TCP 段落在网线上固定先付 40 字节；MTU 1500 减掉这 40 就是 MSS 1460，它决定 TCP 一次最多运多少应用字节。\n\n**载荷越小，头越亏**：1 字节载荷要发 41 字节，头占 97.6%；1460 字节载荷头只占 2.7%。10 Mbps 上每包 1 字节只有 30488 B/s（链路的 2.4%），每包 1460 字节能跑 1216667 B/s（97.3%）。高频小包吃掉链路，现场却常被误判成服务端慢。\n\n**每个字段都在防一件具体的事**：端口——没有它，内核无法把字节分给正确进程，一个 IP 只能对应一个进程；序号与确认号——没有它，丢包后无法定位丢的是哪一段，也无法去重；校验和——没有它，位翻转的包会被当成正确数据交给应用；TTL——没有它，路由环路里的包永远在转。\n\n**字段宽度就是上限**：total_length 16 位，单包最大 65535 字节；data offset 4 位，TCP 头最大 60 字节，选项只剩 40 字节。给 IP 一个 3000 字节的段，会被切成 1480+1480+40（共 3060 字节），丢一片就整段重传。",
+      "code": "import struct\n\ndef tcp_header(src, dst, seq, ack, flags, win):\n    off_flags = (5 << 12) | flags          # 数据偏移 5 个 32 位字 = 20 字节\n    return struct.pack('!HHIIHHHH', src, dst, seq, ack, off_flags, win, 0, 0)\n\nh = tcp_header(49152, 80, 1000, 2000, 0x002, 65535)\nprint('tcp_header_bytes', len(h), 'hex', h.hex())\nsrc, dst, seq, ack, of, win = struct.unpack('!HHIIHH', h[:16])\nprint('src_port %d dst_port %d data_offset_words %d window %d' % (src, dst, of >> 12, win))\n\nmtu, ip_h, tcp_h = 1500, 20, 20\nprint('mtu', mtu, 'mss', mtu - ip_h - tcp_h)\nfor payload in (1, 100, 500, 1460):\n    wire = ip_h + tcp_h + payload\n    print('payload %4d -> wire %4d bytes, header share %.1f%%' % (payload, wire, 40 * 100.0 / wire))\n\nlink = 10_000_000\nfor payload in (1, 1460):\n    pps = link / 8 / (40 + payload)\n    print('10Mbps payload %4d: %8.0f packets/s -> %8.0f B/s (%.1f%% of link)'\n          % (payload, pps, pps * payload, pps * payload / (link / 8) * 100))\n\ndef fragments(seg_len, mtu=1500):\n    room = mtu - 20\n    out, left = [], seg_len\n    while left > room:\n        out.append(room)\n        left -= room\n    out.append(left)\n    return out\n\nplan = fragments(3000)\nprint('tcp_segment 3000 -> frag_payloads', plan, 'wire_bytes', sum(20 + n for n in plan))\nprint('tcp data_offset max', (1 << 4) - 1, 'words -> header cap', ((1 << 4) - 1) * 4, 'bytes')",
+      "codeLang": "python",
+      "tips": [
+        "记住 40 这个数：IPv4 加 TCP 的最小头开销，算任何吞吐之前先减掉它再算 MSS。",
+        "MSS 是 MTU 减去头，不是 MTU 本身；走 PPPoE 或隧道时路径 MTU 变小，MSS 跟着降，这是某些线路大包全丢的常见原因。",
+        "看抓包先看 data offset：不是 5 就说明带选项，头长要按值乘 4 算。"
+      ],
+      "pitfalls": [
+        "把 MSS 当成 1500：算出来的吞吐一律偏大约 3%，千兆链路上单流能差几十兆。",
+        "以为分片是 TCP 干的：TCP 只切段，分片是 IP 层行为，丢一片就整段重传。",
+        "小包高频发送（每次 send 1 字节又立刻 flush）让头开销吃掉 97% 的链路，却常被误判成服务端处理慢。"
+      ]
+    },
+    {
+      "title": "四元组才是连接的身份：内核怎么把字节交给正确的进程",
+      "body": "连接的身份是**四元组**：(源 IP, 源端口, 目的 IP, 目的端口)，不是端口。实测里服务端记录到 local ('127.0.0.1', 58403)、peer ('127.0.0.1', 58405)——同一对地址上方向相反的两条四元组各自定位一个 socket。\n\n**为什么必须是四元组**：只用目的端口分发，两个客户端同时连 80 端口就分不开；只用源 IP，同一 NAT 后面几百台设备会互相串台——NAT 干的活就是改写源端口。\n\n**监听 socket 和连接 socket 是两个对象**：`listen()` 只负责排队，`accept()` 返回的每个连接各有独立缓冲区，一个慢客户端拖不住别人；但 backlog 满了新握手会被丢，客户端看到的是 connect 超时重试。\n\n**应用层也有头**：这次请求共 58 字节，承载路径的 `/ping` 只占 5 字节，其余 53 字节是方法、版本、Host、Connection。少一个 Host，虚拟主机就不知道路由到哪个站点；少 `Connection: close`，对端会以为连接还能复用。",
+      "code": "import socket, threading, time\n\nsrv = socket.socket()\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind(('127.0.0.1', 0))            # 端口 0：让内核挑一个临时端口\nsrv.listen(1)\nlisten_port = srv.getsockname()[1]\nseen = {}\n\ndef serve():\n    conn, addr = srv.accept()\n    raw = b''\n    while b'\\r\\n\\r\\n' not in raw:     # 应用层头部的结束标记，靠它拆包\n        raw += conn.recv(1024)\n    seen['line'] = raw.split(b'\\r\\n')[0].decode()\n    seen['local'] = conn.getsockname()\n    seen['peer'] = addr\n    conn.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nOK')\n    conn.close()\n\nt = threading.Thread(target=serve)\nt.start()\ncli = socket.create_connection(('127.0.0.1', listen_port))\nmy_addr = cli.getsockname()\nreq = b'GET /ping HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n'\nt0 = time.perf_counter()\ncli.sendall(req)\nresp = cli.recv(4096)\nt_us = (time.perf_counter() - t0) * 1e6\ncli.close()\nt.join()\nsrv.close()\n\nprint('client local', my_addr, '-> server port', listen_port)\nprint('server local', seen['local'], 'peer', seen['peer'])\nprint('server request line', seen['line'])\nprint('request_bytes', len(req), 'path_bytes', len('/ping'),\n      'response_bytes', len(resp), 'first_byte_us %.0f' % t_us)",
+      "codeLang": "python",
+      "tips": [
+        "排障先看四元组：本地与远端地址端口要一起看，只看端口会误判。",
+        "测试代码里写端口 0 让内核挑，写死端口在并发跑测试时会互相抢占。",
+        "同一台机器对同一目标的并发上限由源端口决定：16384 个端口就是 16384 条连接。"
+      ],
+      "pitfalls": [
+        "把 bind 的端口当成连接端口：监听端口只有一个，连接用的是 accept 出来的本地端口。",
+        "只抓一侧的包就断定对端没收到：两侧四元组是镜像的，抓错方向会得出相反结论。",
+        "以为 close 之后端口立刻可用：TIME_WAIT 期间该四元组仍被占着，短连接压测先撞这个上限。"
+      ]
+    },
+    {
+      "title": "首字节之前要等几个 RTT：握手成本与慢启动的复算",
+      "body": "第一个字节到达之前，客户端要等的几个 RTT 可以直接相加：DNS 1 个（未命中缓存）、TCP 握手 1 个、TLS 1.2 再 2 个、TLS 1.3 只要 1 个。40 ms 的移动网络下冷启动 HTTPS 要 120~160 ms 才有首字节，200 ms 的跨国链路是 600~800 ms——用户感觉到的迟钝一半在这里。\n\n**握手只是开头，慢启动才是大头**：TCP 从 1 个 MSS 起每 RTT 翻倍，第 n 个 RTT 结束时累计只发出 2^n−1 段。10 MiB 需要 7183 段，慢启动要 13 个 RTT 才刚摸到窗口上限——40 ms RTT 下就是 520 ms，这期间链路远没跑满。短连接永远活在这 13 个 RTT 里，keep-alive 的价值不是省一次握手，而是让连接留在高速窗口里。\n\n**实测参照**：本机环回连 60 次，connect 中位数 0.119 ms、p90 0.201 ms。环回没有传播时延，量到的基本是内核开销，40 ms 的 RTT 里 99% 以上是距离而不是 CPU——本机压测再优化也看不到真实的首字节时间。",
+      "code": "def hops_ms(rtt_ms, hop):\n    return rtt_ms * hop\n\nfor rtt in (1, 40, 200):\n    print('rtt %3d ms -> first byte: tls1.3 %4.0f ms, tls1.2 %4.0f ms'\n          % (rtt, hops_ms(rtt, 1 + 1 + 1), hops_ms(rtt, 1 + 1 + 2)))\n\nfor n in (1, 5, 10, 13):\n    print('after rtt#%2d: cwnd %4d segments, sent total %7d bytes'\n          % (n, 2 ** (n - 1), (2 ** n - 1) * 1460))\n\nneed = 10 * 1024 * 1024\nsegs = -(-need // 1460)\nrtts = 1\nwhile (2 ** rtts - 1) * 1460 < need:\n    rtts += 1\nprint('10 MiB needs %d segments; slow start covers it after %d rtts = %d ms at rtt 40 ms'\n      % (segs, rtts, rtts * 40))",
+      "codeLang": "python",
+      "tips": [
+        "算性能先算 RTT 数：DNS、TCP、TLS 是三个独立往返，任何一项命中缓存都省一个 RTT。",
+        "TLS 1.3 相比 1.2 省的不是加密时间而是一个 RTT，200 ms 链路上就是 200 ms。",
+        "判断是不是网络问题：换更近的入口，若耗时随 RTT 同步下降，就是时延而非算力问题。"
+      ],
+      "pitfalls": [
+        "用本机压测的 QPS 推断线上容量：本机 RTT 0.1 ms、线上 40 ms，慢启动阶段差两个数量级。",
+        "以为加大带宽能降低首字节时间：带宽只影响传输阶段，握手与慢启动由 RTT 决定。",
+        "把 TLS 会话复用当成可选优化：不复用时每次完整握手，移动网络下首字节时间直接翻倍。"
+      ]
+    },
+    {
+      "title": "窗口小于带宽时延积：100 Mbps 也能只跑出 13 Mbps",
+      "body": "吞吐不是带宽决定的，是窗口除以 RTT 决定的：一条连接每个 RTT 最多发出一个接收窗口的数据。100 Mbps、40 ms RTT 时要跑满，窗口必须 ≥ 带宽 × RTT = 500000 字节（488 KiB）。若对端只给 64 KiB 窗口，上限就是 65536×8/0.04 = 13.1 Mbps——链路的 13%。\n\n**RTT 变差，窗口需求线性上涨**：同样 100 Mbps，RTT 200 ms 时 BDP 变成 2441 KiB，64 KiB 窗口只跑得出 2.6 Mbps。1 Gbps、40 ms 需要 4882 KiB 窗口，而不用窗口扩大选项时 TCP 最多 64 KiB——千兆链路上单流只有十几兆，算术上就是这个原因。\n\n**窗口够了还要看丢包**：丢一个包 cwnd 减半，吞吐立刻砍半，窗口开到 1024 KiB 也突破不了。调优顺序是：先量 RTT 和带宽算出 BDP，再看窗口扩大是否协商成功（抓包里看 WS 选项），最后才谈拥塞控制算法。",
+      "code": "def bdp_bytes(mbps, rtt_ms):\n    return mbps * 1e6 / 8 * rtt_ms / 1000\n\ndef throughput_mbps(window_kib, rtt_ms):\n    return window_kib * 1024 * 8 / (rtt_ms / 1000) / 1e6\n\nfor mbps, rtt in ((100, 40), (100, 200), (1000, 40)):\n    b = bdp_bytes(mbps, rtt)\n    print('%4d Mbps x %3d ms -> BDP %9.0f bytes (%7.1f KiB)' % (mbps, rtt, b, b / 1024))\n    for w in (64, 256, 1024):\n        t = throughput_mbps(w, rtt)\n        print('    window %4d KiB -> %7.1f Mbps  (link share %.0f%%)'\n              % (w, t, min(t, mbps) / mbps * 100))",
+      "codeLang": "python",
+      "tips": [
+        "先算 BDP 再看窗口：BDP 大于窗口就一定会被窗口卡住，和买多大带宽无关。",
+        "跨地域链路先查窗口扩大选项是否协商成功，这是老系统跑不满新带宽的头号原因。",
+        "丢包率高的链路上，窗口开大反而更容易触发减半，先解决丢包再谈窗口。"
+      ],
+      "pitfalls": [
+        "只看带宽不看 RTT：同样 100 Mbps，40 ms 与 200 ms 需要的窗口差 5 倍。",
+        "把窗口扩大设成超大值就以为万事大吉：接收端不配合、中间设备改写窗口都会让协商失效。",
+        "把 64 KiB 当成 TCP 窗口的绝对上限：那只是不用扩大选项时的情况，开了可以到 2^30 字节。"
+      ]
+    },
+    {
+      "title": "四类真实故障：队头阻塞、TIME_WAIT、DNS 缓存、证书校验",
+      "body": "**队头阻塞**：一条连接上的字节按序交付。服务端让第一个请求慢 150 ms，客户端把 slow 和 fast 一起发出，实测 fast 要等 0.151 s；换成两条连接，fast 只花 0.000 s。HTTP/1.1 的 pipeline 因此没人用，浏览器改成每域 6 条连接；HTTP/2 让 HTTP 层不再排队，但 TCP 丢一个包仍卡住所有流——这才是 HTTP/3 换 QUIC 的原因。\n\n**TIME_WAIT**：主动关闭的一方继续占着四元组，防最后一个 ACK 丢失，也防迟到报文被当成新连接数据。实测同一端口跑 20 条短连接，TIME_WAIT 从 0 涨到 20，本机每条存活 120 秒；Windows 动态端口共 16384 个，可持续新建速率上限约 137 次/秒。\n\n**DNS 缓存**：改完记录不生效，多半是客户端抱着旧答案。JDK 21 的 java.security 里 networkaddress.cache.ttl 被注释掉了（第 348 行），不设按默认 30 秒；negative.ttl=10 写死在 373 行。\n\n**证书校验失败**：客户端要确认链能走到受信根、名字匹配、未过期。本机 create_default_context() 是 verify_mode=2、check_hostname=True、系统根 41 张；JDK cacerts 却有 105 张——两套库不同步，装进系统的根证书 Java 客户端照样报 PKIX path building failed，Android 上报 Trust anchor for certification path not found。",
+      "code": "import socket, threading, time\n\n# ---- 1) 队头阻塞：一条连接上，慢请求拖住后面的请求 ----\nsrv = socket.socket()\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind(('127.0.0.1', 0))\nsrv.listen(16)\nport = srv.getsockname()[1]\nSLOW = 0.15\n\ndef handle(conn):\n    for line in conn.makefile('rb'):\n        name = line.strip().decode()\n        if name == 'slow':\n            time.sleep(SLOW)\n        conn.sendall(name.encode() + b'\\n')\n    conn.close()\n\ndef serve():\n    while True:\n        try:\n            c, _ = srv.accept()\n        except OSError:\n            return\n        threading.Thread(target=handle, args=(c,), daemon=True).start()\n\nthreading.Thread(target=serve, daemon=True).start()\n\ndef one_conn():\n    s = socket.create_connection(('127.0.0.1', port))\n    f = s.makefile('rb')\n    t0 = time.perf_counter()\n    s.sendall(b'slow\\nfast\\n')        # 两个请求一起发出，服务端串行处理\n    f.readline()\n    t_slow = time.perf_counter() - t0\n    f.readline()                      # fast 排在 slow 后面\n    t_fast = time.perf_counter() - t0\n    s.close()\n    return t_slow, t_fast\n\ndef two_conns():\n    a = socket.create_connection(('127.0.0.1', port)); fa = a.makefile('rb')\n    b = socket.create_connection(('127.0.0.1', port)); fb = b.makefile('rb')\n    t0 = time.perf_counter()\n    a.sendall(b'slow\\n'); b.sendall(b'fast\\n')\n    fb.readline()\n    t_fast = time.perf_counter() - t0\n    fa.readline()\n    t_slow = time.perf_counter() - t0\n    a.close(); b.close()\n    return t_slow, t_fast\n\ns_a, f_a = one_conn()\ns_b, f_b = two_conns()\nprint('one_conn : slow %.3fs, fast waited %.3fs' % (s_a, f_a))\nprint('two_conns: slow %.3fs, fast %.3fs' % (s_b, f_b))\nsrv.close()\n\n# ---- 2) TIME_WAIT：主动关闭的一方继续占着四元组 ----\ntry:\n    import psutil\nexcept ImportError:\n    print('psutil missing, skip TIME_WAIT count')\nelse:\n    def count_tw_on(p):\n        return sum(1 for c in psutil.net_connections(kind='tcp')\n                   if c.status == psutil.CONN_TIME_WAIT and c.laddr and c.laddr.port == p)\n\n    echo = socket.socket()\n    echo.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n    echo.bind(('127.0.0.1', 0))\n    echo.listen(32)\n    echo_port = echo.getsockname()[1]\n    print('tw_before', count_tw_on(echo_port))\n\n    def echo_serve():\n        for _ in range(20):\n            c, _ = echo.accept()\n            c.recv(8)\n            c.close()                 # 服务端主动关闭，由它进 TIME_WAIT\n    threading.Thread(target=echo_serve, daemon=True).start()\n\n    conns = []\n    for _ in range(20):\n        s = socket.create_connection(('127.0.0.1', echo_port))\n        s.sendall(b'x')\n        conns.append(s)\n    for s in conns:\n        s.recv(8)\n        s.close()\n    time.sleep(0.5)\n    print('tw_after', count_tw_on(echo_port))\n    echo.close()",
+      "codeLang": "python",
+      "tips": [
+        "看到短连接压测端口耗尽，先查 TIME_WAIT 数量与存活时间，再决定是调端口范围还是改成长连接。",
+        "多路复用解决的是 HTTP 层排队，TCP 层丢包照样阻塞所有流；对丢包敏感的场景才值得上 HTTP/3。",
+        "证书问题先分清信任库：系统库、JDK cacerts、Android 应用库是三套东西，改错一套等于没改。"
+      ],
+      "pitfalls": [
+        "把 keep-alive 当成万能：长连接会让 TIME_WAIT 从客户端转移到服务端，量级不变只是换了位置。",
+        "改完 DNS 就立刻验证并断定失败：客户端缓存还没过期，至少等过一个 TTL 再加 30 秒。",
+        "用关闭校验的方式绕过证书错误：verify_mode 设成 CERT_NONE 后中间人攻击与合法连接无法区分。"
+      ]
+    }
+  ]
+}

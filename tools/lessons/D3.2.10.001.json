@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.2.10.001",
+  "sections": [
+    {
+      "title": "路径解析靠目录项，inode 才是文件本体",
+      "body": "打开 `tmp/a.txt` 时内核逐段查表：在根目录里找 `tmp` 的目录项，拿到 inode 号，再读该 inode 找到目录数据块，在里面找 `a.txt`。**目录就是一张「名字 → inode 号」的表**，它和普通文件用同一套结构存储，所以目录自己也有 inode 号（本次实测 14636698789575097）。\n\ninode 存 mode、属主、大小、时间戳、链接数、数据块指针，**唯独不存名字**。这个取舍决定三件事：\n\n- 改名只改目录项，inode 不动：实测 `os.rename` 前后 `st_ino` 都是 10414574138915259。\n- 同一份数据可以有多个名字（硬链接），名字之间没有主次。\n- 只要进程还握着 fd，名字全删光数据也还在——它握的是 inode，不是路径。\n\n「谁管什么」在这里划得清楚：目录管命名空间，inode 管元数据与块指针，进程只持有一个 fd 数组。症状也因此分家：`ENOENT` 在名字层，`EACCES` 在 inode 的权限位，`Too many open files` 在进程层。",
+      "code": "import os, tempfile, shutil\n\ntmp = tempfile.mkdtemp(prefix=\"ino_\")\ntry:\n    a = os.path.join(tmp, \"a.txt\")\n    b = os.path.join(tmp, \"b.txt\")\n    for path, text in ((a, \"x\" * 1000), (b, \"y\" * 5)):\n        with open(path, \"w\", encoding=\"utf-8\") as f:\n            f.write(text)\n\n    # 同一个目录里两个名字 -> 两个不同的 inode\n    for name in (\"a.txt\", \"b.txt\"):\n        st = os.stat(os.path.join(tmp, name))\n        print(name, \"ino\", st.st_ino, \"nlink\", st.st_nlink, \"size\", st.st_size)\n\n    # 目录自己也是一个 inode，名字表就存在它指向的数据块里\n    print(\"dir ino\", os.stat(tmp).st_ino)\n\n    # rename 只改目录项里的名字，不动 inode\n    before = os.stat(a).st_ino\n    os.rename(a, os.path.join(tmp, \"c.txt\"))\n    after = os.stat(os.path.join(tmp, \"c.txt\")).st_ino\n    print(\"rename keeps inode:\", before == after, \"ino\", after)\n\n    # DirEntry.stat() 走的是目录扫描结果，Windows 上不填 inode\n    for e in os.scandir(tmp):\n        if e.name == \"c.txt\":\n            print(\"scandir stat ino\", e.stat().st_ino, \"os.stat ino\", os.stat(e.path).st_ino)\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\nprint(\"cleaned\", not os.path.exists(tmp))",
+      "codeLang": "python",
+      "tips": [
+        "`os.stat` 的 `st_ino`、`st_nlink` 在 Linux 和 Windows 上都能拿到，`st_blocks` 只有 POSIX 有——脚本里判断块占用前先 `hasattr` 一下。",
+        "判断两次操作是不是同一个文件，比 `st_dev` + `st_ino` 这一对，不要比路径字符串。",
+        "同一份数据要多个名字用硬链接；要「跟着目标走」用软链接，两者对链接数的作用相反。"
+      ],
+      "pitfalls": [
+        "`os.scandir` 的 `DirEntry.stat()` 走目录扫描缓存，Windows 上实测 `st_ino` 与 `st_nlink` 都是 0，必须用 `os.stat(e.path)` 才拿到真值。",
+        "把 inode 号当全局 ID：它只在单个文件系统内唯一，跨挂载点会重复出现（`st_dev` 不同）。",
+        "`os.rename` 覆盖已存在的目标时，目标原来的 inode 被丢弃——两个路径「对调名字」并不会交换内容。"
+      ]
+    },
+    {
+      "title": "链接数就是 inode 的引用计数",
+      "body": "`st_nlink` 就是「现在有几个目录项指向我」。实测：新建文件 `nlink` 为 1；`os.link(q, h)` 后两个名字的 `nlink` 都变 2、`st_ino` 完全相同；通过 `h` 追加 500 字节，`q` 也从 1000 变成 1500——两个名字背后是同一份数据。删掉 `q` 后 `q` 不存在了，`h` 仍可读、大小仍 1500，`nlink` 回落到 1。**删除不是擦数据，只是把计数减一**，归零才释放 inode 和数据块。\n\n「删了文件空间没回来」的第一种来源就是它：还有名字或 fd 挂着。第二种来源在下一节。\n\n边界必须知道：\n\n- 目录不能硬链接。实测 `os.link` 一个目录返回 `errno 13 / winerror 5`，内核禁止——否则目录树有环，`..` 的语义会崩。\n- 硬链接不能跨文件系统：inode 号只在单卷内唯一。\n- 软链接是另一个 inode，内容是路径字符串，原文件删掉就悬空，它不增加 `nlink`。",
+      "code": "import os, tempfile, shutil\n\ntmp = tempfile.mkdtemp(prefix=\"link_\")\ntry:\n    q = os.path.join(tmp, \"q.txt\")\n    with open(q, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"x\" * 1000)\n    print(\"start nlink\", os.stat(q).st_nlink, \"size\", os.stat(q).st_size)\n\n    h = os.path.join(tmp, \"h.txt\")\n    os.link(q, h)\n    print(\"after link nlink\", os.stat(q).st_nlink,\n          \"same inode:\", os.stat(q).st_ino == os.stat(h).st_ino)\n\n    with open(h, \"a\", encoding=\"utf-8\") as f:      # 从第二个名字写进去\n        f.write(\"Y\" * 500)\n    print(\"size via q\", os.stat(q).st_size, \"via h\", os.stat(h).st_size)\n\n    os.unlink(q)                                   # 只删掉一个名字\n    print(\"after unlink q: exists q\", os.path.exists(q), \"exists h\", os.path.exists(h),\n          \"nlink\", os.stat(h).st_nlink, \"size\", os.stat(h).st_size)\n\n    d = os.path.join(tmp, \"sub\")\n    os.mkdir(d)\n    try:\n        os.link(d, os.path.join(tmp, \"sub_link\"))  # 目录不许做硬链接\n    except OSError as e:\n        print(\"link dir blocked errno\", e.errno, \"winerror\", getattr(e, \"winerror\", None))\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "目录硬链接被内核拒绝（本机实测 errno 13 / winerror 5），不是权限配置问题，改 ACL 也没用。",
+        "备份脚本用硬链接做快照很省空间，但任何一方被原地改写，两边一起变；要冻结内容得复制或 reflink。",
+        "`tar` 默认把硬链接关系存成同一份数据，加 `-h` 会展开成多份，包体积直接翻倍。"
+      ],
+      "pitfalls": [
+        "只看 `ls -l` 的链接数判断「没人用了」：`nlink` 归零但仍被进程打开的文件照样占空间（见下一节）。",
+        "`os.unlink` 对打开中的文件在 Windows 上直接失败（winerror 32），Linux 上却返回成功——同一段清理代码两个平台行为不同，别假设删除即释放。",
+        "把硬链接当备份：源文件被原地改写时链接那边同步变化，等于没有备份。"
+      ]
+    },
+    {
+      "title": "fd 是进程里的下标，offset 属于打开文件描述",
+      "body": "一次 `open` 在内核里产生三层对象：进程的 fd 表（下标 → 指针）、系统级的打开文件描述（offset、打开标志、引用计数）、inode（真正的数据）。**offset 不在 inode 上，而在打开文件描述上**，这解释了两组实测现象：\n\n- 两次独立 `os.open` 同一文件得到 fd 3 和 fd 4，各自都从 `b'01'` 读到位置 2——两套 offset 互不干扰。两个线程各 open 一次追加日志也不会互相跳字节。\n- `os.dup(fd1)` 得到 fd 5，与 fd1 指向**同一个**打开文件描述：先 `lseek(dup, 0, SEEK_SET)`，fd1 的位置立刻变 0。`fork` 的子进程、`subprocess` 继承的 fd 都是这种共享关系，一端读走数据，另一端从新位置接着读。\n\n`os.fstat(fd).st_ino` 与 `os.stat(path).st_ino` 相等（实测 True），说明 fd 最终落到同一 inode；但 fd 是本进程的私有编号，别的进程的 fd 3 可能是别的文件。资源归属记两句：fd 属于进程（退出自动全关），打开文件描述可被多个 fd 共享，inode 属于文件系统。",
+      "code": "import os, tempfile, shutil\n\ntmp = tempfile.mkdtemp(prefix=\"fd_\")\ntry:\n    p = os.path.join(tmp, \"r.txt\")\n    with open(p, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"0123456789\")\n\n    print(\"pid\", os.getpid())\n    fd1 = os.open(p, os.O_RDONLY)\n    fd2 = os.open(p, os.O_RDONLY)\n    print(\"fd1\", fd1, \"fd2\", fd2)\n\n    print(\"read fd1 ->\", os.read(fd1, 2))\n    print(\"read fd2 ->\", os.read(fd2, 2))          # 两次 open 各有自己的 offset\n    print(\"pos fd1\", os.lseek(fd1, 0, os.SEEK_CUR), \"pos fd2\", os.lseek(fd2, 0, os.SEEK_CUR))\n\n    dup = os.dup(fd1)                              # dup 共用同一个打开文件描述\n    print(\"dup\", dup, \"pos\", os.lseek(dup, 0, os.SEEK_CUR))\n    os.lseek(dup, 0, os.SEEK_SET)\n    print(\"after lseek(dup, 0): pos fd1\", os.lseek(fd1, 0, os.SEEK_CUR))\n\n    print(\"fstat(fd1).ino == stat(path).ino:\", os.fstat(fd1).st_ino == os.stat(p).st_ino)\n    for fd in (dup, fd1, fd2):\n        os.close(fd)\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "`os.dup` 共享 offset，再 `os.open` 一次不共享；需要两个独立的读取位置就再 open 一次。",
+        "想确认 fd 落到哪个文件，比 `os.fstat(fd).st_ino`；想确认两个 fd 是否同一个打开文件描述，只能看它们是否由 dup/fork 得来。",
+        "`subprocess` 通过 `pass_fds` 传给子进程的 fd 与父进程共用 offset，子进程读多少，父进程的位置就前进多少。"
+      ],
+      "pitfalls": [
+        "把 `TextIOWrapper` 和 `os.lseek` 混用：缓冲层有自己的位置，外部 lseek 之后 `tell()` 会返回越界值（实测出现 18446744073709551610），因为缓冲区与 fd 位置已经脱节。",
+        "以为 fd 号代表文件身份：fd 3 在某个进程是日志，在另一个进程可能是 socket；fd 号还会被复用。",
+        "`os.close(fd)` 之后继续用这个整数，可能把数据写到别的新文件上——关掉后把变量置 None。"
+      ]
+    },
+    {
+      "title": "删不掉的 report.csv：一次句柄泄漏的现场",
+      "body": "线上表现：导出服务每 5 分钟写一次 `report.csv`，跑两天后磁盘满，删文件报「另一个程序正在使用此文件」，`df` 的空间也对不上。根因是某条导出路径的 `open` 没有配对的 `close`。\n\n实测（本机 Windows，用 `GetProcessHandleCount` 读进程句柄数）：泄漏 200 个 fd，句柄从 162 涨到 362，**一个 fd 恰好占一个句柄**；此时 `os.unlink` 失败 `errno 13 / winerror 32`；fd 全部关掉后句柄精确回到 162，`unlink` 立刻成功。继续开下去必撞上限：实测开满 8189 个 fd 后抛 `errno 24`（EMFILE）——Linux 上是 `ulimit -n` 的 1024 或 65535。\n\n难发现：泄漏的是极小极便宜的整数，不看句柄数曲线注意不到；Python 的引用计数还会在析构时顺手关文件，「看起来」总有人帮你关——一旦列表或缓存持有引用，就永远不关。\n\n定位：Windows 用资源监视器的「关联的句柄」；Linux 用 `lsof -p <pid>` 与 `lsof +L1`（找已删除但仍占空间的 inode）。修法只有一条：`with open(...)`，别靠 GC。",
+      "code": "import os, ctypes, tempfile, shutil\n\nk32 = ctypes.windll.kernel32\nk32.GetCurrentProcess.restype = ctypes.c_void_p\nk32.GetProcessHandleCount.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]\n_buf = ctypes.c_ulong(0)\n\n\ndef handle_count():\n    k32.GetProcessHandleCount(k32.GetCurrentProcess(), ctypes.byref(_buf))\n    return _buf.value\n\n\ntmp = tempfile.mkdtemp(prefix=\"leak_\")\ntry:\n    p = os.path.join(tmp, \"report.csv\")\n    with open(p, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"id,value\\n\")\n    base = handle_count()\n\n    fds = []                                # 泄漏现场：fd 挂在列表里，没人 close\n    for _ in range(200):\n        fds.append(os.open(p, os.O_RDONLY))\n    print(\"handles base\", base, \"after 200 opens\", handle_count(), \"delta\", handle_count() - base)\n\n    try:\n        os.unlink(p)                        # 还有 fd 指着，文件删不掉\n        print(\"unlink OK (unexpected)\")\n    except OSError as e:\n        print(\"unlink blocked errno\", e.errno, \"winerror\", getattr(e, \"winerror\", None))\n\n    for fd in fds:\n        os.close(fd)\n    os.unlink(p)\n    print(\"after close all: handles\", handle_count(), \"unlinked\", not os.path.exists(p))\n\n    q = os.path.join(tmp, \"q.txt\")\n    open(q, \"w\").close()\n    fds = []                                # 一直开下去，撞 fd 上限\n    try:\n        for _ in range(20000):\n            fds.append(os.open(q, os.O_RDONLY))\n    except OSError as e:\n        print(\"stopped at errno\", e.errno, \"opened\", len(fds))\n    for fd in fds:\n        os.close(fd)\n    print(\"closed\", len(fds))\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "长期运行的服务要监控 fd 数：Linux 用 `ls /proc/<pid>/fd | wc -l`，Windows 看进程句柄数曲线，斜率不为 0 就是泄漏。",
+        "`ulimit -n` 调大只是把爆炸时间往后推，不是修复。",
+        "关键不是 `with` 本身，而是异常路径也释放；用 `try/finally` 同样成立。"
+      ],
+      "pitfalls": [
+        "只给正常分支补 `close()`，异常栈一跳过就漏；只有 `with` 能保证异常时也关。",
+        "把 `open()` 的结果塞进全局缓存，进程活多久句柄就挂多久。",
+        "把这类故障误判成磁盘满：Linux 上已删除但仍被打开的文件继续占空间，`du` 找不到，得用 `lsof +L1`。"
+      ]
+    },
+    {
+      "title": "inode 数量在 mkfs 时定死，先耗尽的往往不是空间",
+      "body": "ext4 默认每 16384 字节划一个 inode，inode 结构占 256 字节。于是 2 GiB 分区固定有 131072 个 inode，inode 表先吃掉 32 MiB。下表由代码算出：\n\n| 文件数 | 数据占用 | inode 已用 | inode 剩余 | 卷剩余 | 下一次写入 |\n|---|---|---|---|---|---|\n| 65536 | 256 MiB | 65536 | 65536 | 1792 MiB | OK |\n| 131073 | 512 MiB | 131072 | 0 | 1536 MiB | ENOSPC |\n\n第 131073 个文件时卷上还剩 1536 MiB，inode 却早已归零，`write` 直接报 `No space left on device`——**`df -h` 看不出，要看 `df -i`。**\n\n小文件的开销也不是零：实测本机 NTFS 建 2000 个 1 字节文件，卷已用量涨 1,052,672 字节，平均 526 字节/个（另一次 1,069,056 / 535，随卷状态浮动）。\n\n对策：XFS 动态分配 inode 不易撞墙；ext4 的 `-i`/`-N` 只能在 `mkfs` 时定。写满的卷靠归档小文件腾 inode，删大文件没用。",
+      "code": "import os, tempfile, shutil\n\nBYTES_PER_INODE = 16384        # ext4 默认：每 16 KiB 划一个 inode\nINO_SIZE = 256                 # 一个 inode 结构占 256 字节\nBLOCK = 4096                   # 一个 1 字节的小文件也要占一个块\nVOL_MB = 2048                  # 一个 2 GiB 的分区\n\ntotal_ino = VOL_MB * 1024 * 1024 // BYTES_PER_INODE\nprint(\"volume_MiB\", VOL_MB, \"total_inode\", total_ino,\n      \"inode_table_MiB\", total_ino * INO_SIZE // (1024 * 1024))\nprint(\"files\", \"data_MiB\", \"ino_used\", \"ino_left\", \"free_MiB\", \"next_write\")\nfor n in (1, 65536, 131072, 131073):\n    data_mib = n * BLOCK // (1024 * 1024)\n    print(n, data_mib, min(n, total_ino), max(total_ino - n, 0),\n          VOL_MB - data_mib, \"OK\" if n <= total_ino else \"ENOSPC\")\n\n# 小文件的元数据开销不是 0：量一下 2000 个 1 字节文件占用多少卷空间\ntmp = tempfile.mkdtemp(prefix=\"many_\")\ntry:\n    before = shutil.disk_usage(tmp).used\n    for i in range(2000):\n        with open(os.path.join(tmp, \"f%04d.txt\" % i), \"w\") as f:\n            f.write(\"x\")\n    delta = shutil.disk_usage(tmp).used - before\n    print(\"2000 tiny files: used delta\", delta, \"per file\", round(delta / 2000))\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "排查 `ENOSPC` 先跑 `df -i`，再看 `df -h`；两者都正常才去查配额（`quota -s`）。",
+        "海量小文件场景（缩略图、日志分片）优先用对象存储，或打包成大文件加索引，别指望 ext4 扛。",
+        "`mkfs.ext4 -N` 指定 inode 总数、`-i` 指定 bytes-per-inode，建完就固定，事后只能重建或迁移。"
+      ],
+      "pitfalls": [
+        "把「磁盘还有空间」等同于「能建文件」：inode 耗尽时 `df -h` 仍显示空闲，`write` 直接 `ENOSPC`。",
+        "想在有数据的卷上调 inode 数量：ext4 不支持在线扩容 inode 表，`tune2fs` 也改不了总数。",
+        "删了大文件 `df` 不降就以为系统出错，多半是某个进程还开着它（见第 4 节）。"
+      ]
+    }
+  ]
+}

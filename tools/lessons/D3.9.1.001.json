@@ -1,0 +1,84 @@
+{
+  "kp_id": "D3.9.1.001",
+  "sections": [
+    {
+      "title": "金字塔的高低由时间账决定，不由重要性排序决定",
+      "body": "金字塔的高低不是「重要的东西写上面」，而是跑一次的价格反推出来的。一份 1332 条用例的套件：unit 1200 条、单条 1.7 ms，integration 120 条、单条 260 ms，e2e 12 条、单条 9 s。条数上 unit 占 90.1%，时间上只占 1.4%（2.0 s）；e2e 只占 0.9% 的条数，却吃掉 76.5% 的墙钟——串行合计 141.2 s 里有 108.0 s 花在那 12 条用例上。\n\n于是「一条断言写在哪层」真正决定的是**坏消息多久到**：同一条逻辑，写成 unit 用例 1.7 ms 就有结论；只靠全量套件要等 141.2 s，差 83,082 倍。生产上先进位的指标也是它——不是失败数，而是 CI 的单次墙钟和队列等待；通过率在倒金字塔里往往一直是绿的，直到某天越过 job 的 timeout。\n\n一条 e2e 的 9000 ms 等于 5294 条 unit 用例的执行时间，抖动重跑一次等于把全量 unit 跑 4.4 遍。金字塔下宽上窄，就是不想把 76.5% 的时间预算压在 0.9% 的用例上。",
+      "code": "\"\"\"测试金字塔的时间账: 用例数最少的层吃掉大半墙钟。\"\"\"\n\nLAYERS = [(\"unit\", 1200, 1.7), (\"integration\", 120, 260.0), (\"e2e\", 12, 9000.0)]\n\n\ndef ms(v):\n    return \"%.1f s\" % (v / 1000.0) if v >= 1000 else \"%.1f ms\" % v\n\n\ntotal_n = sum(n for _, n, _ in LAYERS)\ntotal_t = sum(n * d for _, n, d in LAYERS)\n\nfor name, n, d in LAYERS:\n    print(\"%-12s %5d 条 单次 %-8s 合计 %9s  占条数 %5.1f%%  占时间 %5.1f%%\"\n          % (name, n, ms(d), ms(n * d), 100.0 * n / total_n, 100.0 * n * d / total_t))\n\nprint()\nprint(\"合计 %d 条, 串行墙钟 %s\" % (total_n, ms(total_t)))\nprint(\"e2e 单条 %.0f ms = %d 条 unit 用例的执行时间\" % (9000.0, 9000.0 / 1.7))\nprint(\"e2e 抖动重跑 1 次 = 全量 unit 跑 %.1f 遍\" % (9000.0 / 2040.0))\nprint(\"同一条断言的坏消息到达时间: unit 1.7 ms 对 全量 %.1f s, 差 %s 倍\"\n      % (total_t / 1000.0, format(total_t / 1.7, \",.0f\")))\n",
+      "codeLang": "python",
+      "tips": [
+        "算比例先算时间再算条数：1200 条 unit 只占 1.4% 的墙钟，12 条 e2e 占 76.5%，讨论「测试是不是太多」时看时间占比。",
+        "任何「重跑一下」在 e2e 层的价格是 unit 层的五千倍：9000 ms 对 1.7 ms，等于 5294 条 unit。",
+        "一条断言尽量写在「能成立的最低层」，只有必须真实组件时再往上抬——抬一层就多等一个数量级的反馈。"
+      ],
+      "pitfalls": [
+        "用用例条数当健康指标：unit 占 90.1% 的条数看着非常金字塔，但 76.5% 的时间仍压在最上层，再加 5 条 e2e 就崩。",
+        "把 e2e 当回归主力：12 条里抖动一条，串行墙钟就从 108.0 s 多出 9.0 s；unit 抖动一条只多 1.7 ms。"
+      ]
+    },
+    {
+      "title": "一条 e2e 证明的是一条路径，不是一层逻辑",
+      "body": "把「覆盖了什么」换成可数的量：4 个状态、8 条合法迁移的订单状态机。unit 层 8 条用例、每条锁一条迁移，覆盖 8/8，合计 14.4 ms；e2e 层两条主流程走的是 `created -pay-> paid -ship-> shipped -deliver-> closed` 和 `created -pay-> paid -refund-> closed`，只走到 4/8，用时 18.4 s。18.4 s / 14.4 ms = 1,278 倍的时间换来一半的迁移覆盖，而且 `(created,cancel)`、`(paid,cancel)`、`(shipped,return)`、`(shipped,resend)` 这 4 条一条 e2e 都碰不到；想补齐最乐观也还要 4 条互相独立的路径、36.8 s。\n\n更贵的是定位成本：e2e 红了只说明「这条链路上 3 条迁移里有一处不对」，要翻日志才能知道是哪一步；unit 红了当场就知道是哪条迁移。所以 e2e 的产出不是覆盖率，而是「这些真实组件接起来还能跑」这一条事实——它证明的是接线，不是逻辑。",
+      "code": "\"\"\"一条 e2e 只走通一条路径: 数被走到的迁移, 而不是数用例条数。\"\"\"\n\nMACHINE = {\n    (\"created\", \"pay\"): \"paid\",\n    (\"created\", \"cancel\"): \"closed\",\n    (\"paid\", \"ship\"): \"shipped\",\n    (\"paid\", \"refund\"): \"closed\",\n    (\"paid\", \"cancel\"): \"closed\",\n    (\"shipped\", \"deliver\"): \"closed\",\n    (\"shipped\", \"return\"): \"closed\",\n    (\"shipped\", \"resend\"): \"shipped\",\n}\nUNIT_MS = 1.8\nE2E_MS = 9200.0\nFLOWS = {\n    \"A 正常履约\": [(\"created\", \"pay\"), (\"paid\", \"ship\"), (\"shipped\", \"deliver\")],\n    \"B 发货前退款\": [(\"created\", \"pay\"), (\"paid\", \"refund\")],\n}\n\nprint(\"状态机: 4 个状态, %d 条合法迁移\" % len(MACHINE))\n\ncovered_unit = set(MACHINE)\nprint()\nprint(\"unit 层: %d 条用例, 每条锁 1 条迁移\" % len(covered_unit))\nprint(\"  覆盖 %d/%d = %.1f%%, 合计 %.1f ms, 每条 %.2f ms\"\n      % (len(covered_unit), len(MACHINE), 100.0 * len(covered_unit) / len(MACHINE),\n         len(covered_unit) * UNIT_MS, UNIT_MS))\n\ncovered_e2e = set()\nprint()\nprint(\"e2e 层: %d 条主流程\" % len(FLOWS))\nfor name, path in FLOWS.items():\n    trace = path[0][0]\n    fresh = 0\n    for edge in path:\n        trace += \" -%s-> %s\" % (edge[1], MACHINE[edge])\n        fresh += edge not in covered_e2e\n        covered_e2e.add(edge)\n    print(\"  %-12s %s\" % (name, trace))\n    print(\"  %-12s 走 %d 条迁移, 其中 %d 条是新的\" % (\"\", len(path), fresh))\nprint(\"  覆盖 %d/%d = %.1f%%, 合计 %.1f s\"\n      % (len(covered_e2e), len(MACHINE), 100.0 * len(covered_e2e) / len(MACHINE),\n         len(FLOWS) * E2E_MS / 1000.0))\n\nprint()\nprint(\"时间比: %.1f s / %.1f ms = %s 倍, 覆盖率 %.1f%% 对 %.1f%%\"\n      % (len(FLOWS) * E2E_MS / 1000.0, len(covered_unit) * UNIT_MS,\n         format(len(FLOWS) * E2E_MS / (len(covered_unit) * UNIT_MS), \",.0f\"),\n         100.0 * len(covered_e2e) / len(MACHINE),\n         100.0 * len(covered_unit) / len(MACHINE)))\nmiss = sorted(e for e in MACHINE if e not in covered_e2e)\nprint(\"e2e 完全没走到: \" + \" \".join(\"(%s,%s)\" % e for e in miss))\nprint(\"补齐要先有 %d 条互相独立的路径, 最乐观也是 %.1f s\" % (len(miss), len(miss) * E2E_MS / 1000.0))\n",
+      "codeLang": "python",
+      "tips": [
+        "衡量 e2e 覆盖面用「被走到的迁移数 / 分支数」，不要用用例条数：2 条主流程看着很多，只走到 4/8。",
+        "e2e 的职责是验证接线（真实组件、序列化、事务边界）还能跑，逻辑分支交给 unit。",
+        "每条 e2e 失败时必须能定位：日志里要打出最后一条成功的迁移，否则红的只有「这条链路」。"
+      ],
+      "pitfalls": [
+        "以为「两条主流程都过了就覆盖了订单」：取消、退货、重发这 4 条迁移一条 e2e 都没碰。",
+        "靠 e2e 补覆盖率：补 4 条独立路径最乐观 36.8 s，同样 4 条写成 unit 只要 7.2 ms（4 × 1.8 ms）。",
+        "让 e2e 断言内部状态，断言越深越脆；断点放在接口返回值和最终状态上。"
+      ]
+    },
+    {
+      "title": "倒金字塔进 CI，先撞墙的是超时和排队",
+      "body": "把断言全搬到上层，CI 先崩的不是通过率，是墙钟和排队。同一批断言两种形状：pyramid 1332 条、总工作 141.2 s，4 个 worker 并行 35.3 s 收工；ice-cream 640 条、总工作 2767.7 s，4 个 worker 算下来 691.9 s，直接越过 600 s 的 job timeout，进程被 kill、退出码 143。日志很有欺骗性：kill 之前一条失败用例都没有，只有 `[ci] queue: 4/4 runners busy, 第 5 个任务等待 00:03:12` 和 `[ci] ice-cream 691.9 s > 600 s -> kill job`。\n\n三种真实配置错误都在这一段被放大：\n- **超时设错**：600 s 是按 12 条 e2e 的旧形状定的，套件长到 300 条没人改，于是每周的定时任务稳定被 kill。\n- **并行度是幻觉**：4 个 worker 共享一个 schema，集成用例只能串行，pyramid 从 35.3 s 退到 141.2 s、ice-cream 从 691.9 s 退到 2767.7 s，日志里 4 个 worker 只有一个真的在跑。\n- **分片参数写错**：`--shard=1/1` 让 4 个 pod 全跑全量，墙钟不降反升，账单翻 4 倍。",
+      "code": "\"\"\"同一批断言两种形状: 算墙钟, 看谁先撞上 CI 的 600 s 上限。\"\"\"\n\nBUDGET_S = 600.0\nSHAPES = {\n    \"pyramid\": [(\"unit\", 1200, 1.7), (\"integration\", 120, 260.0), (\"e2e\", 12, 9000.0)],\n    \"ice-cream\": [(\"unit\", 80, 1.7), (\"integration\", 260, 260.0), (\"e2e\", 300, 9000.0)],\n}\n\n\ndef work_ms(layers):\n    return sum(n * d for _, n, d in layers)\n\n\nres = {}\nfor name, layers in SHAPES.items():\n    w = work_ms(layers) / 1000.0\n    n = sum(c for _, c, _ in layers)\n    res[name] = w\n    print(\"%-9s %4d 条用例  总工作 %8.1f s\" % (name, n, w))\n    for workers, why in ((4, \"4 个 worker 全并行\"), (1, \"共享一个库, 实际串行\")):\n        wall = w / workers\n        print(\"   %-22s 墙钟 %7.1f s  %s\"\n              % (why, wall, \"超预算\" if wall > BUDGET_S else \"在预算内\"))\n    print(\"   e2e 占工作量的 %.1f%%\" % (100.0 * layers[2][1] * layers[2][2] / work_ms(layers)))\n\nprint()\nprint(\"[ci] job timeout = %.0f s\" % BUDGET_S)\nprint(\"[ci] queue: 4/4 runners busy, 第 5 个任务等待 00:03:12\")\nprint(\"[ci] ice-cream shard 3/4: case 'refund-and-close' 10.4 s\")\nprint(\"[ci] ice-cream shard 1/4: case 'checkout-fulfillment' 11.8 s\")\nprint(\"[ci] ice-cream %.1f s > %.0f s -> kill job, exit 143\"\n      % (res[\"ice-cream\"] / 4, BUDGET_S))\nprint(\"[ci] pyramid   用 %.1f s 收工, 日志里没有一行红色\" % (res[\"pyramid\"] / 4))\nprint(\"[ci] 同一份报告: ice-cream 被 kill 时也没有一行失败用例\")\nprint(\"[ci] 差别只在墙钟 %.1f s 与 「job killed」 这个字符串\" % (res[\"ice-cream\"] / 4))\n",
+      "codeLang": "python",
+      "tips": [
+        "先给 job 定 timeout，再按它反推每层预算：600 s × 4 个 worker / 9 s，纯 e2e 的上限是 266 条。",
+        "盯两个指标：墙钟 p95 与队列等待。通过率在超时发生前一直是绿的，等它变红已经来不及。",
+        "分片数必须等于 worker 数，`--shard=1/4` 写成 `1/1` 时墙钟不降、账单翻倍。"
+      ],
+      "pitfalls": [
+        "timeout 留的是旧形状的余量：600 s 对 141.2 s 很宽松，对 2767.7 s 必然 exit 143。",
+        "共享库/共享账号的集成用例让并行退化成串行：日志里 4 个 worker，实际并发 1，691.9 s 变 2767.7 s。",
+        "把 killed 当 flaky：exit 143 和真失败在报告里都是红的，先搜日志里有没有 kill job 那一行。"
+      ]
+    },
+    {
+      "title": "retry 把间歇缺陷洗成绿灯，顺手把信号也洗掉",
+      "body": "间歇失败的用例不会自己消失，retry 只是把它按下去。一个真实失败率 30% 的用例跑 400 次构建实测：retry=0 红 119 次（29.8%），retry=1 红 39 次（9.8%），retry=2 红 14 次（3.5%），与 0.30^(r+1) 给出的 30.0% / 9.0% / 2.7% 对得上。缺陷一直在代码里，只是红色从三成掉到三个百分点。\n\n代价两头付：平均每次构建要跑 1.39 遍（多付 0.39 遍），摊到 9.2 s 的 e2e 上就是每条 +3.9 s；而必现缺陷 retry 一次都洗不掉——实测 p=1.00 时三档 retry 全是 400/400 红。也就是说 retry 精确地只对「间歇」这一类有效，而间歇恰好是最难查的那类。\n\n更隐蔽的是人的行为：本地只跑一遍，30% 的复现率意味着有 70% 的机会你会得出「本地没问题」。红构建被重跑洗两次、第三次绿了，这个 bug 就再没人修——它已经变成「那个偶发的」。",
+      "code": "\"\"\"retry 把间歇缺陷洗掉: 30% 概率失败的用例, 重试 2 次后只剩 2.7% 的构建是红的。\"\"\"\n\nimport random\n\nBUILDS = 400\nP_CASES = ((\"间歇缺陷 p=0.30\", 0.30), (\"必现缺陷 p=1.00\", 1.00))\n\nprint(\"%-18s %-8s %8s %10s %12s\" % (\"缺陷\", \"retry\", \"红构建\", \"红比例\", \"平均执行遍数\"))\nfor label, p in P_CASES:\n    for r in (0, 1, 2):\n        rng = random.Random(20261130)\n        red = 0\n        runs = 0\n        for _ in range(BUILDS):\n            ok = False\n            for _ in range(r + 1):\n                runs += 1\n                if rng.random() >= p:\n                    ok = True\n                    break\n            if not ok:\n                red += 1\n        print(\"%-18s %-8d %8d %9.1f%% %11.2f\"\n              % (label, r, red, 100.0 * red / BUILDS, runs / BUILDS))\n\nprint()\nprint(\"理论值 p^(r+1): %.1f%% %.1f%% %.1f%%\"\n      % (100 * 0.30, 100 * 0.30 ** 2, 100 * 0.30 ** 3))\nprint(\"缺陷还在, 红构建从 %.0f%% 掉到 %.1f%%, 只剩原来的 %.1f%%\"\n      % (100 * 0.30, 100 * 0.30 ** 3, 100 * 0.30 ** 2))\nprint(\"同一份代码本地只跑 1 遍: 复现概率 %.0f%%, 有 %.0f%% 的机会被判成「本地没问题」\"\n      % (100 * 0.30, 100 * (1 - 0.30)))\nprint(\"retry 每次多付 %.2f 遍执行, 换成 e2e 就是每条 +%.1f s\"\n      % (1 / (1 - 0.30) - 1, (1 / (1 - 0.30) - 1) * 9200 / 1000.0))\n",
+      "codeLang": "python",
+      "tips": [
+        "只看 p^(r+1)：0.30 的用例 retry=2 后 2.7%，它一年红几次，永远不会被排期修。",
+        "本地复现要跑够次数：p=0.30 时单跑只有 30% 复现率，跑 5 遍才到 83%。",
+        "retry 命中的用例要单独记账（谁、命中几次），否则间歇缺陷被静音到生产上放大。"
+      ],
+      "pitfalls": [
+        "用 retry 压红构建：30% 的缺陷被压到 3.5%，代价是每次构建平均多跑 0.39 遍执行。",
+        "把「重跑绿了」当结论：必现缺陷 retry 洗不掉（p=1.00 时 400/400 全红），能洗掉的恰好是要查的那类。",
+        "在 e2e 上开 retry=2：每条 9.2 s 的用例平均多付 3.9 s，一次构建多花几分钟换一个假绿。"
+      ]
+    },
+    {
+      "title": "该不该加厚上层：能长红的层才值得加",
+      "body": "金字塔的反转条件是「这层根本长不出红」，可以用三个探针量出来。同一份断言，换台机器就翻转：\n- **排序口径**：unit 层 `sorted(['a','B','c','A'])` 得 `['A','B','a','c']`，集成层 SQLite `ORDER BY x COLLATE NOCASE` 得 `['a','A','B','c']`，同一句 `rows[0] == 'A'` 在两层分别 True / False。\n- **落盘编码**：`'测试'` 在 utf-8 下 6 字节、gbk 下 4 字节，断言 `len == 6` 只在内存层成立。\n- **时区标记**：naive 的 `2026-11-30T01:00:00` 与库里取回的 `2026-11-30T01:00:00+08:00` 既不相等，直接比大小还抛 `TypeError: can't compare offset-naive and offset-aware datetimes`。\n\nunit 层 3/3 成立、集成层 0/3 成立。差异不是逻辑错误，是机器差异：缺陷集中在跨进程边界（编码、排序、时区、隔离级别）时，加厚集成层才对，斜率按缺陷类别重算；被测物本身是配置或基础设施时，形状直接倒过来也合理。最常翻车的是矩阵遗漏——CI 只在 utf-8 那格跑，gbk 那格从没执行过，直到用户上传生僻字文件。",
+      "code": "\"\"\"层与层的差别是环境不是断言: 同一份断言在 unit 层永远为真。\"\"\"\n\nimport sqlite3\nfrom datetime import datetime\n\ncon = sqlite3.connect(\":memory:\")\ncon.execute(\"CREATE TABLE t (x TEXT)\")\ncon.executemany(\"INSERT INTO t VALUES (?)\", [(\"a\",), (\"B\",), (\"c\",), (\"A\",)])\nrows = sorted([\"a\", \"B\", \"c\", \"A\"])\ndb = [r[0] for r in con.execute(\"SELECT x FROM t ORDER BY x COLLATE NOCASE\")]\nprint(\"A 排序口径\")\nprint(\"  unit 层 sorted()          -> %s\" % rows)\nprint(\"  集成层 ORDER BY NOCASE    -> %s\" % db)\nprint(\"  断言 rows[0] == 'A' : unit %s / 集成 %s\" % (rows[0] == \"A\", db[0] == \"A\"))\n\npayload = \"测试\"\nunit_b = len(payload.encode(\"utf-8\"))\ndisk_b = len(payload.encode(\"gbk\"))\nprint()\nprint(\"B 编码字节数\")\nprint(\"  unit 层 utf-8 内存 -> %d 字节  断言 == 6 : %s\" % (unit_b, unit_b == 6))\nprint(\"  集成层 gbk 落盘   -> %d 字节  断言 == 6 : %s\" % (disk_b, disk_b == 6))\n\ncon.execute(\"CREATE TABLE ts (t TEXT)\")\ncon.execute(\"INSERT INTO ts VALUES ('2026-11-30T01:00:00+08:00')\")\nraw = con.execute(\"SELECT t FROM ts\").fetchone()[0]\nunit_c = datetime(2026, 11, 30, 1, 0)\ndb_c = datetime.fromisoformat(raw)\nprint()\nprint(\"C 时间比较\")\nprint(\"  unit 层 naive     -> %s\" % unit_c.isoformat())\nprint(\"  集成层 带偏移     -> %s\" % db_c.isoformat())\nprint(\"  unit_c == db_c    -> %s\" % (unit_c == db_c))\ntry:\n    print(\"  unit_c <  db_c    -> %s\" % (unit_c < db_c))\nexcept TypeError as e:\n    print(\"  unit_c <  db_c    -> TypeError: %s\" % e)\n\nunit_ok = [rows[0] == \"A\", unit_b == 6, unit_c.replace(tzinfo=None) == unit_c]\ninteg_ok = [db[0] == \"A\", disk_b == 6, unit_c == db_c]\nprint()\nprint(\"unit 层断言成立 %d/3, 集成层成立 %d/3\" % (sum(unit_ok), sum(integ_ok)))\nprint(\"三类差异都不是逻辑, 是机器: 排序口径 / 落盘编码 / 时区标记\")\n",
+      "codeLang": "python",
+      "tips": [
+        "判断一条断言能不能下沉的方法：换环境跑一遍（编码、locale、collation、时区），不翻转才下沉。",
+        "被测物越靠近机器（文件、DB、时钟、序列化），集成层占比就该越高，这是金字塔斜率的可调参数。",
+        "缺陷按「在哪层能复现」打标，按类别占比定形状，而不是照抄 70/20/10。"
+      ],
+      "pitfalls": [
+        "只在 utf-8 + 单 locale 的矩阵上跑全绿：gbk 那格从未执行，6 字节对 4 字节的断言在那边直接翻。",
+        "用 unit 断言跨进程语义：naive 与带偏移的 datetime 比较直接抛 TypeError，unit 层永远碰不到这行。",
+        "把 collation 差异当 bug 修：['A','B','a','c'] 和 ['a','A','B','c'] 都对，错的是同一份断言跨层复用。"
+      ]
+    }
+  ]
+}

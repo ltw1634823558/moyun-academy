@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.17.7.001",
+  "sections": [
+    {
+      "title": "const 锁的是绑定，不是对象",
+      "body": "`const` 的约束只有一条：这个名字不能再指向别的值。它**不冻结值本身**。实测 `const cfg = { retries: 3, hosts: ['a'] }` 之后，`cfg.retries = 5` 和 `cfg.hosts.push('b')` 都成功，对象变成 `{\"retries\":5,\"hosts\":[\"a\",\"b\"]}`；只有重新赋值 `cfg = {...}` 才抛 `TypeError: Assignment to constant variable.`。\n\n这个 TypeError **与严格模式无关**：脚本里不写 `'use strict'` 也照样抛，因为对 const 绑定赋值在规格里排在严格模式检查之前。`n += 1` 抛的是同一条，`++` / `--` 也一样。\n\n记忆锚：const 管的是**箭头指向哪里**，不是箭头那头的东西。判断一行代码会不会被 const 拦住，只问一句「这行有没有给名字重新赋值」——`obj.x = 1`、`arr.push(x)`、`obj.y++` 都没有。",
+      "code": "'use strict';\n// const binds a name to a value; the binding is what cannot change.\nconst cfg = { retries: 3, hosts: ['a'] };\nconsole.log('typeof cfg          ' + typeof cfg);\ncfg.retries = 5;                 // mutation: allowed\ncfg.hosts.push('b');             // mutation of a nested array: allowed\nconsole.log('after mutation      ' + JSON.stringify(cfg));\ntry {\n  cfg = { retries: 0 };          // rebinding: TypeError, even in sloppy mode\n} catch (err) {\n  console.log('rebind              ' + err.name + ': ' + err.message);\n}\nconst n = 1;\ntry { n += 1; } catch (err) { console.log('n += 1              ' + err.name + ': ' + err.message); }\nconsole.log('cfg still there     ' + JSON.stringify(cfg));",
+      "codeLang": "javascript",
+      "tips": [
+        "把 `const` 读成「这个引用不再改指向」，`Object.freeze` 才是「这个对象不再改内容」，两者管的事不重叠。",
+        "对 const 绑定赋值在宽松模式下也抛 TypeError，所以别指望「不加 use strict 就能改」这种老经验。",
+        "`n++`、`n += 1`、`n ||= 1` 都是赋值，对 const 一律抛错；要自增就先改成 `let`。"
+      ],
+      "pitfalls": [
+        "把配置对象写成 `const config = {...}` 就以为它不可变，同事一行 `config.debug = true` 改穿全局，排查时找不到是谁改的。",
+        "看到 `cfg.retries = 5` 没报错，就以为 `const` 失效了：实测报错只发生在 `cfg = {...}` 这一行。",
+        "在循环里写 `const total = 0; total += x;`：第一次累加就抛 TypeError，应该用 `let`。"
+      ]
+    },
+    {
+      "title": "Object.freeze 只冻一层，报错还看模式",
+      "body": "`Object.freeze` 把自有属性变成不可写、不可配置、不可扩展，但**只处理这一层**。实测 `Object.freeze({ n: 1, inner: { n: 2 } })` 之后，`Object.isFrozen(frozen)` 为 true，而 `Object.isFrozen(frozen.inner)` 为 false；执行 `frozen.inner.n = 42` 后对象变成 `{\"n\":1,\"inner\":{\"n\":42}}`——外层纹丝不动，内层照样被改。\n\n第二个反直觉点：冻结后的写入**报不报错取决于模式**。严格模式下 `frozen.n = 99` 抛 `TypeError: Cannot assign to read only property 'n'`；用 `new Function` 造出来的函数体默认是宽松模式，同一句 `o.n = 99` 静默失败，`sloppyWrite(frozen)` 返回的还是 1。\n\n第三个：freeze 会顺带把对象 seal 掉（不可扩展 + 不可配置），所以 `Object.isSealed` 也是 true；但反过来 seal 不保证不可写，两者不是同义词。",
+      "code": "'use strict';\nconst frozen = Object.freeze({ n: 1, inner: { n: 2 } });\nconsole.log('Object.isFrozen     ' + Object.isFrozen(frozen));\nconsole.log('inner isFrozen      ' + Object.isFrozen(frozen.inner));\ntry {\n  frozen.n = 99;                 // strict mode: TypeError\n} catch (err) {\n  console.log('strict write        ' + err.name + ': ' + err.message);\n}\n// A Function body is sloppy unless it declares 'use strict'\nconst sloppyWrite = new Function('o', 'o.n = 99; return o.n;');\nconsole.log('sloppy write        returns ' + sloppyWrite(frozen) + '  (silently ignored)');\nfrozen.inner.n = 42;             // shallow freeze: the nested object is NOT frozen\nconsole.log('inner.n = 42        ' + JSON.stringify(frozen));\nconsole.log('Object.seal check   ' + (Object.isSealed(frozen) ? 'sealed' : 'not sealed'));",
+      "codeLang": "javascript",
+      "tips": [
+        "freeze 是浅的：要连嵌套一起冻，必须自己递归，见下一节。",
+        "冻结后写入是否抛错取决于代码模式：模块和 class 体默认严格模式会抛，`new Function` 与旧脚本默认宽松模式静默失败。",
+        "`Object.isFrozen` 为 true 一定也 `Object.isSealed` 为 true，反过来不成立：seal 只挡增删属性，不挡改值。"
+      ],
+      "pitfalls": [
+        "对嵌套配置调一次 `Object.freeze` 就宣称「配置已不可变」：实测内层 `inner.n` 被改成 42，外层仍显示 isFrozen=true。",
+        "在宽松模式的脚本里靠 freeze 做防护：写入不报错也不生效，返回值仍是旧值，bug 表现为「赋值没反应」。",
+        "把 `Object.seal` 当 `Object.freeze` 用：seal 之后 `obj.n = 99` 照样成功。"
+      ]
+    },
+    {
+      "title": "深度冻结、数组、Map 与 TypedArray：freeze 够不着的地方",
+      "body": "要真正不可变只能递归冻结：实测 `deepFreeze(state)` 之后外层和内层 `Object.isFrozen` 都是 true。递归时必须带 `seen` 集合，否则循环引用直接栈溢出。\n\nfreeze 对不同容器的效果差别很大：\n\n- **数组**：`Object.freeze([1, 2])` 后 `push(3)` 抛 `TypeError: Cannot add property 2, object is not extensible`，length 仍是 2。\n- **Map / Set**：数据在 `[[MapData]]` 里，不是属性。冻结后 `map.set('k', 1)` 照常成功，实测 size=1，而 `Object.isFrozen(map)` 仍是 true。\n- **TypedArray**：有元素时根本冻不了，抛 `TypeError: Cannot freeze array buffer views with elements`，之后 `buf[0] = 7` 照样写入。\n\n所以「用 freeze 保证数据不可变」只对普通对象与数组的**当前层级**成立；容器类要么换成不可变库，要么靠约定。",
+      "code": "'use strict';\nfunction deepFreeze(value, seen = new Set()) {\n  if (value === null || typeof value !== 'object' || seen.has(value)) return value;\n  seen.add(value);\n  for (const key of Object.keys(value)) deepFreeze(value[key], seen);\n  return Object.freeze(value);\n}\nconst state = { a: 1, list: [{ b: 2 }] };\ndeepFreeze(state);\nconsole.log('deep frozen         ' + Object.isFrozen(state) + ' / ' + Object.isFrozen(state.list[0]));\n\nconst arr = Object.freeze([1, 2]);\ntry { arr.push(3); } catch (err) { console.log('frozen array push   ' + err.name + ': ' + err.message); }\nconsole.log('array length        ' + arr.length);\n\nconst map = new Map();\nObject.freeze(map);\nmap.set('k', 1);\nconsole.log('frozen Map.set      size=' + map.size + '  isFrozen=' + Object.isFrozen(map));\n\nconst buf = new Float64Array(2);\ntry { Object.freeze(buf); } catch (err) { console.log('freeze typed array  ' + err.name + ': ' + err.message); }\nconsole.log('typed array write   ' + (buf[0] = 7) + '  (freeze impossible, still mutable)');",
+      "codeLang": "javascript",
+      "tips": [
+        "写 `deepFreeze` 一定带 `seen`：循环引用的对象图不加保护会无限递归。",
+        "Map/Set/Date 这类内部槽容器冻结后照样能改，别把 `isFrozen` 当成「数据安全」的证明。",
+        "有元素的 TypedArray 直接拒绝冻结，要不可变就只能复制一份再约定只读。"
+      ],
+      "pitfalls": [
+        "拿 `Object.freeze(map)` 防缓存被改：实测 `map.set('k', 1)` 成功，size 从 0 变 1，冻结形同虚设。",
+        "在共享状态上只冻外层就交给多个模块：内层数组仍能被 push，问题只在并发跑起来后才出现。",
+        "对 `Float64Array` 调 freeze 想保护缓冲区：抛 TypeError 中断初始化流程，异常还没被捕获。"
+      ]
+    },
+    {
+      "title": "TDZ 与重复声明：const 的另外两条约束在运行前生效",
+      "body": "const 的另两条约束发生在**代码运行之前**。实测在声明之前求 `typeof later` 会抛 `ReferenceError: Cannot access 'later' before initialization`——连 `typeof` 都不放过，这是暂时性死区（TDZ）；而 `var` 的 `typeof` 只给字符串 \"undefined\"，不会抛。\n\n重复声明与缺初始化器在**解析期**就失败：`const a = 1; const a = 2;` 抛 `SyntaxError: Identifier 'a' has already been declared`，`const b;` 抛 `SyntaxError: Missing initializer in const declaration`。这两个是 SyntaxError，整个脚本一行都不执行，`try/catch` 也接不住（示例里用 `new Function` 才把它变成运行时可捕获的异常）。\n\n作用域是块级的：块内 `const scoped` 在外面 `typeof` 得到 \"undefined\"，不是「值是 undefined」，而是这个名字压根不存在。",
+      "code": "'use strict';\ntry {\n  console.log(typeof later);      // TDZ: even typeof throws\n} catch (err) {\n  console.log('typeof in TDZ       ' + err.name + ': ' + err.message);\n}\nconst later = 1;\nconsole.log('after declaration   ' + later);\n\ntry { new Function('const a = 1; const a = 2;'); } catch (err) {\n  console.log('redeclare           ' + err.name + ': ' + err.message);\n}\ntry { new Function('const b;'); } catch (err) {\n  console.log('no initializer      ' + err.name + ': ' + err.message);\n}\n{\n  const scoped = 'inner';\n  console.log('block scope         ' + scoped);\n}\nconsole.log('leaked out          ' + (typeof scoped === 'undefined' ? 'undefined (not visible)' : 'visible'));",
+      "codeLang": "javascript",
+      "tips": [
+        "TDZ 里连 `typeof` 都抛 ReferenceError，所以「先用 typeof 探一下」对 let/const 不成立。",
+        "同一作用域重复 `const` 是 SyntaxError，不是运行时错误：脚本整体不执行，用 `new Function` 才能在运行时看到它。",
+        "`const` 必须带初始化器；确实要后赋值就先写 `let`，别用 `const x = undefined` 糊过去。"
+      ],
+      "pitfalls": [
+        "在模块顶部用 `if (typeof config === 'undefined')` 做兼容判断，而 `config` 是后面才声明的 const：实测直接抛 ReferenceError。",
+        "把 `const` 声明写在 `try` 里想捕获重复声明：SyntaxError 在解析期就抛出，catch 根本不会执行。",
+        "以为 `const` 和 `var` 一样会提升成 undefined：块外 `typeof` 给 \"undefined\" 只是因为名字不存在，块内在声明前访问会抛错。"
+      ]
+    },
+    {
+      "title": "循环里每次迭代一个新绑定，但 const 管不到函数内的修改",
+      "body": "`for` 里的 `let` / `const` 是**每次迭代新建一个绑定**，`var` 是函数级共用一个。实测三组闭包：var 版输出 `[3,3,3]`，let 版输出 `[0,1,2]`，`for (const item of [...])` 版输出 `[\"a\",\"b\",\"c\"]`——闭包捕获的是各自那一次迭代的绑定，不是循环结束后那个值。\n\n另一面：const 对**跨函数边界**的修改毫无办法。`paint(settings)` 里写 `config.theme = 'light'`，调用后 `settings` 变成 `{\"theme\":\"light\"}`，const 一声不响。要防这个只能冻结，或者在约定层解决（只读参数、返回新对象）。\n\n真实踩坑：把全局配置声明成 const 就以为安全，某个工具函数就地改了它，另一个模块读到的是被污染的配置——而报错现场离真正的修改点隔着好几层调用。",
+      "code": "'use strict';\nconst viaVar = [];\nfor (var i = 0; i < 3; i++) viaVar.push(() => i);\nconsole.log('var closures        ' + JSON.stringify(viaVar.map((f) => f())));\n\nconst viaLet = [];\nfor (let j = 0; j < 3; j++) viaLet.push(() => j);\nconsole.log('let closures        ' + JSON.stringify(viaLet.map((f) => f())));\n\nconst viaConst = [];\nfor (const item of ['a', 'b', 'c']) viaConst.push(() => item);\nconsole.log('const-of closures   ' + JSON.stringify(viaConst.map((f) => f())));\n\nconst settings = { theme: 'dark' };\nfunction paint(config) { config.theme = 'light'; }\npaint(settings);\nconsole.log('const after call    ' + JSON.stringify(settings) + '  (const did not protect it)');",
+      "codeLang": "javascript",
+      "tips": [
+        "在循环里创建闭包一律用 `let` / `const`，`var` 会让所有闭包共享同一个变量。",
+        "函数参数传对象时，被调方拿到的是同一个引用：要么文档里写明「会被修改」，要么返回新对象。",
+        "`Object.freeze` + 只读约定一起用才挡得住跨函数修改，单靠 `const` 不行。"
+      ],
+      "pitfalls": [
+        "用 `for (var i = 0; ...)` 给按钮绑回调：实测三个回调都打印 3，而不是 0、1、2。",
+        "以为参数是 const 就不会被改：实测 `settings.theme` 被调用方改成 light，const 只约束了名字。",
+        "把 const 当成「深拷贝保护」：传出去的对象任何一层都能被就地改，读到的配置和启动时不一样。"
+      ]
+    }
+  ]
+}

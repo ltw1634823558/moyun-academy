@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.8.6.001",
+  "sections": [
+    {
+      "title": "六个动作、五条数据边、一条破坏边：720 种排列里只剩 13 种",
+      "body": "一次线上故障，动作其实只有六个：**定界**、**取证**、**止血**、**定位**、**修复**、**验证**。排成一列之前先问一句：谁读谁的产物。真依赖只有五条——止血要用定界的 `affected_set`（不知道谁受影响，就会回滚错对象）；定位要用取证拍下的现场快照；修复要用根因；验证要用**两个**输入：定界时锁定的基线口径，和修复后的产物。\n\n还有一条**不是数据依赖的边**：止血会把进程 kill 掉、把二进制换掉，它销毁的正好是取证要读的东西。这条边不画在任何流程图上，所以它总是被漏掉。\n\n把 6 个动作全排列共 720 种，只保五条数据边剩 **14 种（1.9%）**；再加上那条破坏边，剩 **13 种（1.8%）**。被砍掉的那唯一一种，是「定界 -> 止血 -> 取证 -> 定位 -> 修复 -> 验证」。\n\n这就是本题的机制：真正会害人的顺序不是乱序——乱序连数据依赖都过不去；而是**恰好只有一种顺序既满足全部数据依赖、又把取证的输入提前销毁**，而它正是大多数团队的默认写法。",
+      "code": "import itertools\n\nSTEPS = [\"SCOPE\", \"EVIDENCE\", \"MITIGATE\", \"RCA\", \"FIX\", \"VERIFY\"]\nLABEL = {\"SCOPE\": \"定界\", \"EVIDENCE\": \"取证\", \"MITIGATE\": \"止血\",\n         \"RCA\": \"定位\", \"FIX\": \"修复\", \"VERIFY\": \"验证\"}\n# 数据边：后面的步骤读前面的产物\nDATA = [\n    (\"SCOPE\", \"MITIGATE\"),   # 止血对象 <- 定界的 affected_set\n    (\"EVIDENCE\", \"RCA\"),     # 定位输入 <- 现场快照\n    (\"RCA\", \"FIX\"),          # 修复方案 <- 根因\n    (\"SCOPE\", \"VERIFY\"),     # 验证口径 <- 定界时的基线\n    (\"FIX\", \"VERIFY\"),\n]\n# 破坏边：止血动作本身会销毁取证的输入（kill -9 / 重启 / 回滚换掉二进制）\nDESTRUCT = [(\"EVIDENCE\", \"MITIGATE\")]\n\ndef legal(order, edges):\n    pos = {s: i for i, s in enumerate(order)}\n    return all(pos[a] < pos[b] for a, b in edges)\n\ntotal = n_data = n_both = 0\nfor order in itertools.permutations(STEPS):\n    total += 1\n    n_data += legal(order, DATA)\n    n_both += legal(order, DATA + DESTRUCT)\n\nprint(f\"all permutations of {len(STEPS)} steps   : {total}\")\nprint(f\"respect 5 data edges                 : {n_data} legal ({n_data * 100 / total:.1f}%)\")\nprint(f\"respect data + 1 destroy edge        : {n_both} legal ({n_both * 100 / total:.1f}%)\")\n\nonly_data = [o for o in itertools.permutations(STEPS) if legal(o, DATA) and not legal(o, DATA + DESTRUCT)]\nprint(f\"legal by data but destroys evidence  : {len(only_data)}\")\nfor o in only_data:\n    print(\"   \" + \" -> \".join(LABEL[s] for s in o))\nfor o in [o for o in itertools.permutations(STEPS) if legal(o, DATA + DESTRUCT)][:2]:\n    print(\"kept: \" + \" -> \".join(LABEL[s] for s in o))\n",
+      "codeLang": "python",
+      "tips": [
+        "画顺序图时把边分两类：数据边（后一步读前一步的产物）和破坏边（后一步销毁前一步的输入）。破坏边不产生报错，只在事后让定位无从下手。",
+        "定界与止血之间的边是数据边，取证与止血之间的那条是破坏边；两者叠加后，合法顺序从 720 种收缩到 13 种。",
+        "定位和止血之间**没有**边：它们可以并行，谁先谁后由影响面决定，不由依赖决定。"
+      ],
+      "pitfalls": [
+        "把「先止血再定位」当成铁律：止血确实早于定位，但它必须晚于取证（分钟级动作），否则现场归零。",
+        "只画数据依赖就宣布顺序合法：14 种排列都能跑通流程，其中 1 种会把证据销毁在第一步。",
+        "把 6 个动作当成串行流水线：取证与止血之外的定位、修复可以交叉推进，串行只适用于那条破坏边约束的两步。"
+      ]
+    },
+    {
+      "title": "取证要抢在止血前面：一次重启把 9490 字节现场压成 15 字节",
+      "body": "现场是**进程还活着的时候才存在的字节**：线程栈、堆、连接数、`/proc` 里的计数、还没被新版本覆盖的旧二进制。重启会以 `\"w\"` 重新打开同一个路径，先截断再写。\n\n实测：进程往状态文件写 200 行线程快照，共 **9490 B**；一次重启之后同一个文件剩 **15 B**（一行 `gen=2 boot ok`），留存率 **0.0016**。注意这不是「变少」，是**归零**——剩下那 15 字节里没有一条线程栈，哈希从 `2a8eb15ce86ccaa1` 变成 `29dda4ba36247181`。\n\n反过来，先 `shutil.copy2` 再重启：取证文件 9490 B、200 行一行不少，哈希与重启前完全一致。\n\n这段话有边界，别背成教条：如果日志、指标、链路是集中式、append-only、按时间切片的，证据在重启前一秒就已经离开这台机器，取证的边际成本接近零，可以先止血。判据只有一句：**这份现场是否只存在于将要死掉的那块内存里**。但无论哪种情况，取证（分钟级）都该排在定位（十几分钟级）前面——顺序的约束来自「谁读谁的产物」，不来自「什么更重要」。",
+      "code": "import hashlib, os, shutil, tempfile\n\ndef dump_state(path, gen):\n    \"\"\"进程把现场写进状态文件：200 行线程快照，真实文件 IO\"\"\"\n    with open(path, \"w\", encoding=\"utf-8\") as f:\n        for tid in range(200):\n            f.write(f\"gen={gen} tid={tid} state=RUNNABLE frames=31 locks=2\\n\")\n\ndef restart(path, gen):\n    \"\"\"止血：重启进程，同一个路径被 'w' 重新打开 -> 先截断再写\"\"\"\n    with open(path, \"w\", encoding=\"utf-8\") as f:\n        f.write(f\"gen={gen} boot ok\\n\")\n\ndef sha(path):\n    with open(path, \"rb\") as f:\n        return hashlib.sha256(f.read()).hexdigest()[:16]\n\ntmp = tempfile.mkdtemp(prefix=\"inc_\")\ntry:\n    a = os.path.join(tmp, \"state_a.log\")\n    dump_state(a, 1)\n    live = os.path.getsize(a)\n    restart(a, 2)\n    dead = os.path.getsize(a)\n    shutil.copy2(a, os.path.join(tmp, \"ev_a.txt\"))\n    print(f\"A restart-then-collect : live={live} B  after_restart={dead} B  collected={dead} B\")\n\n    b = os.path.join(tmp, \"state_b.log\")\n    dump_state(b, 1)\n    live_b = os.path.getsize(b)\n    h_before = sha(b)\n    ev = os.path.join(tmp, \"ev_b.txt\")\n    shutil.copy2(b, ev)\n    restart(b, 2)\n    print(f\"B collect-then-restart : live={live_b} B  evidence={os.path.getsize(ev)} B  sha_match={sha(ev) == h_before}\")\n    with open(ev, encoding=\"utf-8\") as f:\n        print(f\"lines kept in evidence : {sum(1 for _ in f)}   live file now: {sha(b)} vs {h_before}\")\n    print(f\"kept ratio A / B       : {dead} / {os.path.getsize(ev)} = {dead / os.path.getsize(ev):.4f}\")\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "把现场按「重启后还在不在」分两堆：在磁盘上的（日志、慢查询、变更记录）随时可取；只在内存里的（线程栈、堆、连接池状态）必须在止血前抓走。",
+        "取证动作本身要可验证：抓完立刻算一次 sha256，重启后再比一次，才知道抓到的是真现场还是空文件。",
+        "取舍反转的判据是「现场在哪」，不是「取证重不重要」：集中式日志齐全时，先止血完全正确。"
+      ],
+      "pitfalls": [
+        "把重启当作「先看看能不能自愈」：自愈了也把现场一起治没了，下次复发时连症状都对不上。",
+        "只备份日志文件不备份内存现场：9490 B 里 200 行线程栈在文件里，堆和连接池不在，重启后仍然查不到死锁和连接泄漏。",
+        "把「已经接入集中式日志」当成免取证的理由，却忘了故障期间的日志可能限流、丢采样、被 sidecar 缓冲没落盘。"
+      ]
+    },
+    {
+      "title": "回滚是弹栈不是排队：唯一被两次发布写过的键决定了顺序敏不敏感",
+      "body": "回滚不是「退回上一版」，是**按发布记录弹栈**。每条发布记录必须存下「自己动过的键的旧值」——这就是回滚的输入；没有它，回滚只能整包重装。\n\n实测三条发布：101 把 `db` 改成 8.0；102 又把 `db` 写一次，并加 `retry`、`pool`；103 打开 `feature_x`。被两次以上发布写过的键只有 **1 个**：`db`（101、102）。\n\nLIFO（103 -> 102 -> 101）：终态与基线完全相同，指纹 `3f185a39a5dc`，中间态违规 0/0/0，`diff={}`。\n\nFIFO（101 -> 102 -> 103）：先弹 101，`db` 退回 5.7，此时 `pool` 还是 16，中间态立刻违规 1 条（`pool=16 needs db 8.0`）；再弹 102，`db` 被写回 **8.0**——已经回滚掉的版本复活了。终态指纹 `5fb30956efd3`，`diff={'db': ('5.7', '8.0')}`，比基线多出一个键。\n\n判据很短：**叠写的键数 > 0，回滚顺序就敏感**。键完全不相交的几笔发布，回滚先后确实无所谓——「回滚顺序不重要」这句经验就是这么来的，它在键不重叠时成立，一重叠就当场失效。",
+      "code": "import hashlib, json\n\nBASE = {\"db\": \"5.7\", \"retry\": 3, \"feature_x\": False, \"pool\": 8}\nDEPLOYS = [\n    {\"id\": \"DEPLOY-101\", \"set\": {\"db\": \"8.0\"}},\n    {\"id\": \"DEPLOY-102\", \"set\": {\"db\": \"8.0\", \"retry\": 5, \"pool\": 16}},\n    {\"id\": \"DEPLOY-103\", \"set\": {\"feature_x\": True}},\n]\n\ndef deploy_all(state):\n    \"\"\"每条发布记录都存下自己动过的键的旧值——这就是回滚的输入\"\"\"\n    recs = []\n    for d in DEPLOYS:\n        rec = {\"id\": d[\"id\"], \"before\": {k: state.get(k) for k in d[\"set\"]}}\n        state.update(d[\"set\"])\n        recs.append(rec)\n    return recs\n\ndef revert(state, rec):\n    for k, old in rec[\"before\"].items():\n        state[k] = old\n\ndef violations(state):\n    v = []\n    if state[\"db\"] != \"8.0\" and state[\"pool\"] > 8:\n        v.append(f\"pool={state['pool']} needs db 8.0, got {state['db']}\")\n    if state[\"feature_x\"] and state[\"pool\"] < 16:\n        v.append(f\"feature_x needs pool 16, got {state['pool']}\")\n    return v\n\ndef fp(state):\n    return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()[:12]\n\nseen = {}\nfor d in DEPLOYS:\n    for k in d[\"set\"]:\n        seen.setdefault(k, []).append(d[\"id\"][-3:])\nprint(\"keys written by more than one deploy:\", {k: v for k, v in seen.items() if len(v) > 1})\n\nfor name, reverse in ((\"LIFO\", True), (\"FIFO\", False)):\n    st = dict(BASE)\n    recs = deploy_all(st)\n    seq = recs[::-1] if reverse else recs\n    mid = []\n    for rec in seq:\n        revert(st, rec)\n        mid.append(f\"{rec['id'][-3:]}:{len(violations(st))}\")\n    diff = {k: (BASE[k], st[k]) for k in BASE if BASE[k] != st[k]}\n    print(f\"{name} revert order {[r['id'][-3:] for r in seq]}\")\n    print(f\"   final={json.dumps(st, sort_keys=True)}\")\n    print(f\"   == BASE {st == BASE}  fp={fp(st)}  base_fp={fp(BASE)}  mid_violations={mid}  diff={diff}\")\n",
+      "codeLang": "python",
+      "tips": [
+        "回滚的输入是发布记录里的 old-value 快照，不是「上一个镜像」：前者能只撤掉一笔变更，后者只能整包倒退。",
+        "LIFO 与 FIFO 的差别只在「有键被重复写过」时才显形；先数一遍重复键，再决定要不要严格弹栈。",
+        "终态用状态指纹（排序后哈希）比较，比逐个字段肉眼看可靠：LIFO 与基线同为 3f185a39a5dc，FIFO 是 5fb30956efd3。"
+      ],
+      "pitfalls": [
+        "按发布单从上到下的顺序依次回滚：中间态会出现「pool=16 配 db 5.7」这种组合，健康检查当场 500。",
+        "回滚到镜像 tag 而不是回滚变更集：同一批里没问题的变更被一起撤掉，症状变了但没消失，排查方向被带偏。",
+        "发布记录只留新值不留旧值：等到要回滚时只能猜每个键原来是什么，回滚本身变成一次新变更。"
+      ]
+    },
+    {
+      "title": "最容易配错的三组两两组合：判据分别是「谁记分母」和「谁在栈顶」",
+      "body": "相邻的两个动作最容易互换位置，因为都是「拒掉一部分流量 / 撤掉一部分变更」。判据是它们各自的输入从哪来：\n\n| 容易配错的一对 | 差在哪 | 现场判据 | 实测 |\n|---|---|---|---|\n| 限流在外 / 熔断在外 | 谁的失败进熔断器的分母 | 熔断器打开的时刻 vs 下游首次失败的时刻 | 熔断器在外 **#13** 就开，窗口 10 个样本里 5 个是限流拒单；限流在外 **#27** 才开，假样本 0 |\n| 回滚到上一版 / 按发布单弹栈 | 回滚目标取自「上一版」还是「栈顶记录」 | 有没有键被两次以上发布写过 | LIFO 终态等于基线；FIFO 终态多出一个 `db=8.0` |\n| 故障前基线 / 恢复后现测 | 验证口径取自哪一侧 | 该口径在故障前有没有留档 | 用恢复后的口径，被限流挡住的流量会让错误率「看起来」正常 |\n\n第二行最值得展开。把限流器放在熔断器**外侧**，熔断器只看得见真正打到下游的请求，攒够 5 个真实失败已经到第 27 个；放到**内侧**、并且顺手把限流拒单记成失败，10 个样本里混进 5 个假失败，第 13 个请求就跳闸——而下游第 15 个请求才开始出错。熔断器被自己人的拒单骗开，比事故提前两拍。修复不是调阈值，是把限流挪到外侧，或者让 `real=False` 的样本不进窗口。",
+      "code": "class Limiter:\n    \"\"\"令牌桶：容量 4，每 3 个请求补 1 个令牌\"\"\"\n    def __init__(self, cap=4, refill_every=3):\n        self.tokens = cap\n        self.every = refill_every\n    def allow(self, i):\n        if i % self.every == 0:\n            self.tokens += 1\n        if self.tokens > 0:\n            self.tokens -= 1\n            return True\n        return False\n\nclass Breaker:\n    \"\"\"滑动窗口 10 个样本，错误率 >= 50% 打开，打开期 5 个请求快速失败\"\"\"\n    def __init__(self):\n        self.win = []          # (ok, real)：real=False 表示限流拒单，不是下游失败\n        self.cool = 0\n        self.open_at = None\n        self.fake_at_open = None\n    def pass_through(self, i):\n        if self.cool > 0:\n            self.cool -= 1\n            return False\n        return True\n    def record(self, i, ok, real=True):\n        self.win.append((ok, real))\n        self.win = self.win[-10:]\n        if len(self.win) == 10 and self.open_at is None:\n            if 1 - sum(1 for ok, _ in self.win if ok) / 10 >= 0.5:\n                self.open_at = i\n                self.fake_at_open = sum(1 for _, r in self.win if not r)\n                self.cool = 5\n\ndef downstream_ok(i):\n    return not (15 <= i < 45)      # 下游只在第 15..44 个请求上坏\n\nN = 60\n\ndef run(limit_first):\n    lim, br = Limiter(), Breaker()\n    c = {\"throttled\": 0, \"downstream\": 0, \"open_rejected\": 0, \"ok\": 0, \"fail\": 0}\n    for i in range(N):\n        if limit_first:\n            if not lim.allow(i):\n                c[\"throttled\"] += 1\n                continue\n            if not br.pass_through(i):\n                c[\"open_rejected\"] += 1\n                continue\n        else:\n            if not br.pass_through(i):\n                c[\"open_rejected\"] += 1\n                continue\n            if not lim.allow(i):\n                c[\"throttled\"] += 1\n                br.record(i, False, real=False)   # 配错：限流拒单记成下游失败\n                continue\n        ok = downstream_ok(i)\n        c[\"downstream\"] += 1\n        br.record(i, ok)\n        c[\"ok\" if ok else \"fail\"] += 1\n    return br, c\n\nfor name, first in ((\"A limiter outside breaker\", True), (\"B breaker outside limiter\", False)):\n    br, c, = run(first)\n    print(f\"{name}:\")\n    print(f\"   opened_at=#{br.open_at}  fake_samples_in_window_at_open={br.fake_at_open}\"\n          f\"  downstream_calls={c['downstream']} ok={c['ok']} fail={c['fail']}\")\n    print(f\"   throttled={c['throttled']} open_rejected={c['open_rejected']}\")\n",
+      "codeLang": "python",
+      "tips": [
+        "熔断器只该统计「真正打到下游的结果」；限流拒单、鉴权失败、参数错误都不是它的分母。",
+        "判断谁在外侧，看打开时刻与下游首次失败的先后：早于下游故障就打开，说明分母被自己人的拒单污染了。",
+        "限流按速率拒、熔断按结果拒，两者的输入不同，所以顺序换来的是「统计口径」，不是「保护强度」。"
+      ],
+      "pitfalls": [
+        "把限流串在熔断器内侧：熔断器看到的样本被限流截断，10 个样本要攒更久，真故障来了也不跳闸。",
+        "两个都调到最严以求稳：实测 60 个请求里只有 14 个真正打到下游，其余 46 个被限流或熔断挡掉。",
+        "拿恢复后的指标验证修复：限流还在生效时错误率天然好看，等流量放开才发现根本没修好。"
+      ]
+    },
+    {
+      "title": "三种真实故障：证据归零、回滚错对象、多烧 15 分钟",
+      "body": "**故障一：先重启后取证。** 形态：重启后服务恢复正常，复盘会上只能说「重启后就好了」。实测现场 **9490 B 变 15 B**，留存率 **0.0016**。为什么会发生：重启是最快的止血动作，也是最彻底的销毁动作，而「取证」常被写在复盘阶段，不在值班手册里。\n\n**故障二：没定界就全量回滚。** 形态：A、B 两笔变更同时上线，只有 B 引起症状，值班的人把整批回滚了。实测四种组合的错误率：不回滚 **8.25%**、只回滚 A **8.20%**（几乎没动，等于白折腾）、只回滚 B **0.25%**、全回滚 **0.20%**。4 种里只有 1 种是正确的，而「全回滚」看起来也治好了——复盘结论于是写成「那次发布有问题」，A 被冤枉，B 的根因没人查。\n\n**故障三：先定位后止血。** 定界 3 分钟 + 取证 2 分钟 + 止血 4 分钟 = 影响 **9 分钟**；把定位的 15 分钟插到止血前面，影响 **24 分钟**，用户多疼 15 分钟，正好等于定位耗时。为什么会发生：把「搞清楚原因」当成了止血的前置条件——但定位的产物是修复的输入，不是止血的输入。",
+      "code": "import itertools, os, shutil, tempfile\n\nprint(\"fault 1: restart before collecting evidence\")\ntmp = tempfile.mkdtemp(prefix=\"inc_\")\ntry:\n    p = os.path.join(tmp, \"state.log\")\n    with open(p, \"w\", encoding=\"utf-8\") as f:\n        for tid in range(200):\n            f.write(f\"gen=1 tid={tid} state=RUNNABLE frames=31 locks=2\\n\")\n    live = os.path.getsize(p)\n    with open(p, \"w\", encoding=\"utf-8\") as f:     # 重启：同路径截断重写\n        f.write(\"gen=2 boot ok\\n\")\n    dead = os.path.getsize(p)\n    print(f\"   live={live} B -> after restart={dead} B, kept {dead / live:.4f}\")\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n\nprint(\"fault 2: no blast-radius check, revert everything\")\nBASE, LIMIT = 0.20, 0.50\nCOST = {\"A\": 0.05, \"B\": 8.00}      # 每个变更把错误率抬高多少个百分点\ncombos = [list(c) for k in (0, 1, 2) for c in itertools.combinations(\"AB\", k)]\nfor combo in combos:\n    err = BASE + sum(COST[c] for c in COST if c not in combo)\n    tag = \",\".join(combo) if combo else \"none\"\n    print(f\"   revert {tag:<6} error_rate={err:5.2f}%  healthy={err < LIMIT}  correct={combo == ['B']}\")\nprint(f\"   combos={len(combos)} correct=1 wrong={len(combos) - 1}\")\n\nprint(\"fault 3: locating before mitigating\")\nSTEP = {\"scope\": 3, \"evidence\": 2, \"mitigate\": 4, \"rca\": 15}\na = sum(STEP[s] for s in [\"scope\", \"evidence\", \"mitigate\"])\nb = sum(STEP[s] for s in [\"scope\", \"rca\", \"evidence\", \"mitigate\"])\nprint(f\"   scope-evidence-mitigate      impact={a} min\")\nprint(f\"   scope-rca-evidence-mitigate  impact={b} min   extra={b - a} min (= rca {STEP['rca']} min)\")\n",
+      "codeLang": "python",
+      "tips": [
+        "复盘写不出时间线，通常不是记性差，是取证那一步没做：没有现场快照，时间线只能靠人回忆。",
+        "回滚前先数「同时上线了几笔变更」：两笔以上就必须先定界，否则只能在 4 种组合里猜对 1 种。",
+        "止血的判据是「用户不再受影响」，不是「我知道原因了」；把定位塞进止血前面，账直接记在影响时长上。"
+      ],
+      "pitfalls": [
+        "把重启当成零成本操作：它顺手把 9490 字节的现场压成 15 字节，第二天同一个 bug 复现时无从对照。",
+        "全量回滚后指标恢复就宣布定位完成：8.20% 与 8.25% 几乎相同，只回滚 A 其实什么都没解决，但看着「做了动作」。",
+        "把「先定位」当严谨：多出来的 15 分钟正好是定位耗时，用户为这份严谨付费，而这 15 分钟本可以完成止血。"
+      ]
+    }
+  ]
+}

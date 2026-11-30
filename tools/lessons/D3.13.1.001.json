@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.13.1.001",
+  "sections": [
+    {
+      "title": "线程共享整个地址空间，私有的只是一个栈",
+      "body": "进程和线程的差别不是「重量级 vs 轻量级」这类形容词，而是**哪本账挂在谁名下**。\n\n- 进程私有：地址空间（堆、全局变量、代码段）、文件描述符表、信号处理方式、当前工作目录、环境变量、用户身份。\n- 线程私有：只有调用栈、寄存器现场、线程本地存储（TLS）、`errno` 这类每线程状态。\n- 线程共享：进程里其余的一切——堆对象、模块级变量、打开的文件、锁对象。\n\n三条后果，每条都是真实故障的来源。\n\n**一、共享即可见。** 一个线程往 `dict` 里写，另一个线程立刻读得到，没有拷贝也没有通知（本节代码 `[1]`：主线程读到了工作线程写的 `n=1`）。所以回调里改全局配置时，别的线程可能看见改了一半的中间状态。\n\n**二、隔离即搬运。** 子进程改的是自己那份副本，改完不回来——`[2]` 里父进程的 `n` 仍然是 0，子进程写的 `from_child` 根本没出现。要拿结果必须用 `Queue` 或 `Pipe` 序列化回传；多进程「感觉慢」主要慢在这里，而不是启动本身。\n\n**三、成本差三个数量级。** 本机实测：起一个线程约 95 us，spawn 一个进程约 78.6 ms，相差 830 倍。这个差距塑造了工程习惯——起线程不心疼，于是随手开池，线程数就失控（第五节）。`stack_size` 默认 0 表示「用系统默认」（Windows 保留 1 MB，Linux 8 MB）；栈是保留不是提交，1000 个线程不等于吃满 8 GB 物理内存，但内核调度与地址空间开销是实的。",
+      "code": "import threading, time, multiprocessing as mp\n\ndef thread_side(shared):\n    shared[\"n\"] += 1\n    shared[\"from_thread\"] = True\n\ndef proc_side(d):\n    d[\"n\"] = 999\n    d[\"from_child\"] = True\n\ndef _noop():\n    pass\n\nif __name__ == '__main__':\n    shared = {\"n\": 0}\n    t = threading.Thread(target=thread_side, args=(shared,))\n    t.start(); t.join()\n    print(\"[1] after thread:\", shared)          # {'n': 1, 'from_thread': True}\n\n    ctx = mp.get_context(\"spawn\")\n    d = {\"n\": 0}\n    p = ctx.Process(target=proc_side, args=(d,))\n    p.start(); p.join()\n    print(\"[2] after child :\", d)               # {'n': 0} -- 子进程改的没回来\n\n    def bench_threads(n):\n        t0 = time.perf_counter()\n        ts = [threading.Thread(target=_noop) for _ in range(n)]\n        for x in ts: x.start()\n        for x in ts: x.join()\n        return (time.perf_counter() - t0) / n\n\n    def bench_procs(n):\n        t0 = time.perf_counter()\n        for _ in range(n):\n            q = ctx.Process(target=_noop)\n            q.start(); q.join()\n        return (time.perf_counter() - t0) / n\n\n    us = bench_threads(200)\n    ms = bench_procs(8)\n    print(f\"[3] thread {us*1e6:.0f} us / process {ms*1e3:.1f} ms / ratio {ms/us:.0f}x\")\n    # 本机实测: thread 95 us / process 78.6 ms / ratio 830x\n    print(\"[4] default stack_size:\", threading.stack_size())\n",
+      "codeLang": "python",
+      "tips": [
+        "`threading.stack_size(N)` 只影响之后新建的线程，已启动的不受影响；传 0 恢复系统默认。",
+        "进程间共享状态优先用 `multiprocessing.Queue`、`Pipe` 或 `Manager`；模块级全局变量对子进程不可见。",
+        "Windows 与 macOS 默认 spawn：子进程会重新 import 主模块，顶层代码必须放进 `if __name__ == '__main__':` 里，否则重复执行甚至递归开进程。"
+      ],
+      "pitfalls": [
+        "把「配置字典」「数据库连接」「随机数生成器」当线程私有：它们全是共享的，`random.random()` 的内部状态也一样。",
+        "spawn 模式下顶层留了 `print` 或 `Thread(...).start()`，子进程会把它再执行一遍——本次实测顶层 print 就被子进程重复打了出来。",
+        "以为线程能隔离错误：一个线程抛未捕获异常会带走整个进程，`try/except` 得写在每个线程的入口函数里。"
+      ]
+    },
+    {
+      "title": "共享堆上的自增是三步，而抢占点藏在调用里",
+      "body": "`box[0] = box[0] + 1` 在字节码层面是三步：读 `box[0]`、加一、写回。两个线程在同一个格子上同时做这三步，就出现丢失更新——A 读到 5，B 也读到 5，两边都写 6，两次自增只留下一次。\n\n**但直接跑，你大概率一次也丢不了。** 本节代码在默认 5 ms 切换间隔下跑 4 线程 × 10 万次 × 6 轮 = 40 万次自增，丢失 0 次；把 `sys.setswitchinterval` 压到 100 us 依然是 0 次。原因在 CPython 3.12 的抢占点位置：GIL 只在函数调用、循环回边这类检查点交出，而 `box[0] = box[0] + 1` 的三步之间恰好一个检查点都没有，调度器把整段当成不可分割的片段。\n\n一旦读和写之间夹了一次函数调用（`with_call`：读 → 调 `_tick()` → 写回），结论立刻反过来：6 轮全部丢失，单轮最多丢 232813 次（上限 40 万，重复跑在 23 到 25 万之间浮动），六轮合计丢 1352601 次。\n\n这就是竞态的真实形态：**不是「有时错」，而是「错的窗口只有几个纳秒，而你的测试恰好没落进去」**。真实业务里读和写之间一定夹着东西——打日志、查库、写缓存——那些调用就是切换点。所以「压测没复现」不能当成没问题的证据；能否复现取决于窗口宽度与调用密度，不取决于你跑了几遍。",
+      "code": "import sys, threading\n\nTHREADS, STEP, ROUNDS = 4, 100000, 6\n\ndef _tick():\n    pass\n\ndef plain(box, step):\n    for _ in range(step):\n        box[0] = box[0] + 1\n\ndef with_call(box, step):\n    for _ in range(step):\n        v = box[0]\n        _tick()\n        box[0] = v + 1\n\ndef measure(fn, step):\n    lossy = worst = total = 0\n    for _ in range(ROUNDS):\n        box = [0]\n        ts = [threading.Thread(target=fn, args=(box, step)) for _ in range(THREADS)]\n        for t in ts: t.start()\n        for t in ts: t.join()\n        lost = THREADS * step - box[0]\n        lossy += 1 if lost else 0\n        total += lost\n        worst = max(worst, lost)\n    return lossy, worst, total\n\nprint(\"each round:\", THREADS * STEP, \"increments,\", ROUNDS, \"rounds -> (lossy, worst, total)\")\nsys.setswitchinterval(0.005)\nprint(\"plain     default 5ms :\", measure(plain, STEP))\nsys.setswitchinterval(0.0001)\nprint(\"plain     100us       :\", measure(plain, STEP))\nprint(\"with_call 100us       :\", measure(with_call, STEP))  # (6, 232813, 1352601)\nsys.setswitchinterval(0.005)\n",
+      "codeLang": "python",
+      "tips": [
+        "判断竞态看的是「共享可变状态 + 读改写」这个组合，而不是看它跑没跑错。",
+        "计数器要么把整段读写包进 `Lock`，要么让每个线程自己算、最后用 `Queue` 归并，别在中间态上做判断。",
+        "`collections.Counter` 的 `+=` 同样不是原子操作，多线程下计数器一样会少。"
+      ],
+      "pitfalls": [
+        "拿 `list.append` 当计数器：追加本身不会丢，但「先读 `len()` 再决定追加」的判断和追加之间照样有窗口。",
+        "`if balance >= price: balance -= price` 是最典型的超卖形态，扣款前插一次查库或一次 `time.sleep(0)` 就能稳定复现。",
+        "以为 GIL 保证了原子性：GIL 只保证同一时刻只有一个线程在执行字节码，不保证多条字节码连起来不被打断。"
+      ]
+    },
+    {
+      "title": "锁、原子、volatile、屏障保护的不是同一件事",
+      "body": "四样东西常被当成「解决并发的四个档位」，其实它们保证的范围完全不同：\n\n- **互斥锁**：一段代码同一时刻只有一个线程进，顺带获得可见性（进出锁相当于内存屏障），能保护多个变量组成的复合不变量。\n- **原子变量（CAS）**：单个变量的读改写不可分割，无阻塞、不会死锁；但两个原子操作加起来仍然不原子。\n- **volatile**：只保证可见性、禁止重排，**不互斥**。Java 里 `volatile int i` 的 `i++` 照样丢更新，它适合做状态标志，不适合做计数器。\n- **屏障**：等齐 N 个线程再一起放行，是阶段同步而不是互斥——本机 3 个线程跨过 Barrier 后，日志里 step=0 的三条一定全部排在 step=1 之前。\n\n代价差一个数量级（本机 CPython 3.12，每线程 20 万次自增）：裸本地 `x += 1` 是 28.0 ns/op；`Lock` 包住的共享自增 168.8 ns/op（单线程）、161.7 ns/op（4 线程）；`list.append` 在 4 线程下只要 36.2 ns/op，而且 80 万次一次不丢。\n\n所以「锁粒度」首先是个成本问题：把 100 行代码塞进锁，等于给这 100 行逐行标价 168 ns。能改用现成的线程安全结构（`append`、`queue.Queue`、`deque`），就别自己拿锁拼。",
+      "code": "import threading, time\n\nN = 200000\nlock = threading.Lock()\nbox = [0]\n\ndef bare():\n    x = 0\n    for _ in range(N):\n        x += 1\n    return x\n\ndef locked():\n    for _ in range(N):\n        with lock:\n            box[0] += 1\n\ndef append_shared(out):\n    for _ in range(N):\n        out.append(1)\n\nt0 = time.perf_counter(); bare(); t1 = time.perf_counter()\nprint(f\"bare local +=        : {(t1-t0)/N*1e9:6.1f} ns/op\")     # 28.0\n\nt0 = time.perf_counter(); locked(); t1 = time.perf_counter()\nprint(f\"Lock, 1 thread       : {(t1-t0)/N*1e9:6.1f} ns/op\")     # 168.8\n\nbox = [0]\nt0 = time.perf_counter()\nts = [threading.Thread(target=locked) for _ in range(4)]\nfor t in ts: t.start()\nfor t in ts: t.join()\nt1 = time.perf_counter()\nprint(f\"Lock, 4 threads      : {(t1-t0)/(N*4)*1e9:6.1f} ns/op  total={box[0]}\")\n\nout = []\nt0 = time.perf_counter()\nts = [threading.Thread(target=append_shared, args=(out,)) for _ in range(4)]\nfor t in ts: t.start()\nfor t in ts: t.join()\nt1 = time.perf_counter()\nprint(f\"list.append, 4 thread: {(t1-t0)/(N*4)*1e9:6.1f} ns/op  total={len(out)}\")  # 36.2 / 800000\n\nbarrier = threading.Barrier(3)\nlog = []\ndef phase(name):\n    for step in range(2):\n        log.append((name, step))\n        barrier.wait()\n\nts = [threading.Thread(target=phase, args=(f\"T{i}\",)) for i in range(3)]\nfor t in ts: t.start()\nfor t in ts: t.join()\nprint(\"barrier parties:\", barrier.parties, \"log:\", log)\n",
+      "codeLang": "python",
+      "tips": [
+        "锁要保护的是**不变量**（比如「两个账户余额之和不变」），不是「这几个方法」；先写下不变量，再决定锁谁。",
+        "Java 双检锁单例的实例字段必须声明 `volatile`，否则可能发布出构造未完成的半成品对象。",
+        "`Barrier` 用于分阶段计算，`Semaphore` 用于限制并发数量，两者都不能当互斥锁用。"
+      ],
+      "pitfalls": [
+        "拿 `volatile` 当计数器：可见性有了，原子性没有，`i++` 照样丢更新。",
+        "锁里做 I/O 或调外部服务：临界区从 168 ns 变成 10 ms 量级，吞吐按这个比例直接崩。",
+        "同一把锁保护多个不变量（慢），或者不同代码路径用不同的锁保护同一个不变量（等于没锁）。"
+      ]
+    },
+    {
+      "title": "可扩展性算例：Amdahl 的天花板与伪共享的 4 倍",
+      "body": "加线程能不能提速，先算 Amdahl：串行占比 (1-p)、可并行占比 p 时，N 路加速比的上限是 `S(N) = 1 / ((1-p) + p/N)`。p=0.95 时 N=2/4/8/16 分别只有 1.9/3.5/5.9/9.1 倍，N 趋于无穷的天花板是 20 倍——留 5% 串行，就等于把 16 核按 9 核算。\n\n同机实测（16 核，同一份纯计算任务切成 4 份）：顺序 0.71 s；4 线程 0.66 s，只有 1.08x（GIL 让 p 近似 0，公式直接给出 1.0x，与实测吻合）；4 进程 0.35 s，2.02x——真并行了，但拿不到 4x，差在进程启动、结果序列化和内存带宽上。\n\n**伪共享**是「看起来各写各的，实际在抢同一条 cache line」。缓存以 64 字节的 cache line 为单位在核间同步：两个线程各自改自己的 volatile 变量，只要这两个变量挨在一起，每一次写都会让对方的缓存行失效。本节 Java 实测（2 线程各 4000 万次自增，取 3 轮最好成绩）：\n\n- 相邻两个 `volatile long`：1162.3 ms，14.53 ns/op\n- 中间填 7 个 `long` 补齐到 128 字节：299.9 ms，3.75 ns/op\n- 慢 3.88 倍（重复跑在 3.9 到 4.3 倍之间）\n\n这个开销在单线程 profile 里完全看不见，而且只和布局有关、和变量类型无关。Java 的 `@Contended`、C 的 `alignas(64)`、`LongAdder` 的内部分段，做的都是同一件事。判断标准：多个线程各写各的字段，且这些字段在结构体或数组里挨着——`counters[tid]` 这种按线程编号取下标最典型，元素之间只隔 8 字节。",
+      "code": "public class X {\n    static final long N = 40_000_000L;\n\n    static class Adjacent { volatile long a; volatile long b; }\n\n    static class Padded {\n        volatile long a;\n        long p1, p2, p3, p4, p5, p6, p7;\n        volatile long b;\n    }\n\n    static long timeTwo(boolean padded) throws Exception {\n        Adjacent adj = padded ? null : new Adjacent();\n        Padded pad = padded ? new Padded() : null;\n        long t0 = System.nanoTime();\n        Thread t1 = new Thread(() -> { for (long i = 0; i < N; i++) { if (padded) pad.a++; else adj.a++; } });\n        Thread t2 = new Thread(() -> { for (long i = 0; i < N; i++) { if (padded) pad.b++; else adj.b++; } });\n        t1.start(); t2.start(); t1.join(); t2.join();\n        return System.nanoTime() - t0;\n    }\n\n    static long best(boolean padded) throws Exception {\n        long b = Long.MAX_VALUE;\n        for (int r = 0; r < 3; r++) b = Math.min(b, timeTwo(padded));\n        return b;\n    }\n\n    public static void main(String[] args) throws Exception {\n        best(false); best(true);\n        long adj = best(false);\n        long pad = best(true);\n        System.out.printf(\"cores=%d  N=%d  (2 threads x N increments)%n\",\n                Runtime.getRuntime().availableProcessors(), N);\n        System.out.printf(\"adjacent fields : %6.1f ms  (%5.2f ns/op)%n\", adj / 1e6, adj / (2.0 * N));\n        System.out.printf(\"padded  fields : %6.1f ms  (%5.2f ns/op)%n\", pad / 1e6, pad / (2.0 * N));\n        System.out.printf(\"slowdown = %.2fx%n\", (double) adj / pad);\n    }\n}\n",
+      "codeLang": "java",
+      "tips": [
+        "先量串行部分再决定加线程：p 从 0.95 提到 0.99，16 路加速比从 9.1x 涨到 13.9x，比加核有效得多。",
+        "多线程计数器数组、计数器结构体字段，一律按 cache line 补齐；Java 用 `@Contended`（需 `-XX:-RestrictContended`）。",
+        "线程数不要按 CPU 核数拍脑袋：I/O 型任务可以远超核数，CPU 型任务超过核数只会增加切换成本——第 5 节的队列与池是更好的控制器。"
+      ],
+      "pitfalls": [
+        "用 `time.time()` 量出的加速比当结论：包含进程启动和 import 时间，进程池要跑够久才看得清真实吞吐。",
+        "以为对象字段「各线程只写自己那个」就安全——伪共享恰恰发生在没有任何逻辑共享的时候。",
+        "把 Amdahl 当成「加机器没用」的借口：它真正的结论是「先砍串行部分」，那部分通常是锁和全局状态。"
+      ]
+    },
+    {
+      "title": "四类真实故障：死锁、池打满、丢更新、限流误伤",
+      "body": "**死锁**：两个线程按相反顺序拿同一对锁。本节代码里 `order_ab` 先 A 后 B、`order_ba` 先 B 后 A，`join(timeout=1.0)` 之后两个线程都还 alive、两把锁都处于 locked——进程不会自己恢复，只能重启。防线不是「小心点」，而是全局锁序，加上 `acquire(timeout=...)` 给失败留出口。\n\n**线程池打满**：`max_workers=2` 时提交 3 个任务，前两个在等第三个放行，而第三个还在队列里排队。实测 200 ms 时队列里仍压着 1 个任务，三个任务的完成时刻都是 1.01 s（各自超时之后）。在池内部提交并同步等待池里的另一个任务，就是自己给自己造死锁；要么拆成两个池，要么改成回调或 `as_completed`。\n\n**丢失更新**：`balance -= price` 的前提是「读到的余额还是刚才那个」。并发下两次扣款都基于旧余额，账就少了；锁只能保护本进程，保护不了另一个实例。真正的防护是条件更新（`UPDATE ... WHERE balance >= price`）或版本号乐观锁。\n\n**限流误伤**：固定窗口在边界上能放行两倍额度——实测两波各 100 个请求，0.2 s 内放行 200 个，而配置写的是 100/s；换成滑动窗口，同样两波只放行 100 个。更隐蔽的是多副本：3 个实例各持自己的计数器，一波 300 个请求全部放行（实测 300/300）。限流必须用共享计数（Redis 原子自增 + 过期），否则每个副本都在「正确地」超发。\n\n再补一个同族问题：无界队列把慢消费者翻译成 OOM——实测 200 个任务，无界队列峰值堆积 200、生产者在 1 ms 内跑完，而 `maxsize=4` 时峰值就是 4、生产者被压到第 210 ms。",
+      "code": "import threading, time\nfrom concurrent.futures import ThreadPoolExecutor\n\nlock_a = threading.Lock()\nlock_b = threading.Lock()\n\ndef order_ab():\n    with lock_a:\n        time.sleep(0.05)\n        with lock_b:\n            pass\n\ndef order_ba():\n    with lock_b:\n        time.sleep(0.05)\n        with lock_a:\n            pass\n\nt1 = threading.Thread(target=order_ab, daemon=True)\nt2 = threading.Thread(target=order_ba, daemon=True)\nt1.start(); t2.start()\nt1.join(timeout=1.0); t2.join(timeout=1.0)\nprint(\"[deadlock] alive:\", t1.is_alive(), t2.is_alive(),\n      \"a.locked:\", lock_a.locked(), \"b.locked:\", lock_b.locked())\n# 本机实测: alive: True True  a.locked: True  b.locked: True\n\ngate = threading.Event()\nt0 = time.perf_counter()\n\ndef wait_for_gate():\n    gate.wait(timeout=1.0)\n    return round(time.perf_counter() - t0, 2)\n\ndef open_gate():\n    gate.set()\n    return round(time.perf_counter() - t0, 2)\n\nwith ThreadPoolExecutor(max_workers=2) as ex:\n    f1 = ex.submit(wait_for_gate)\n    f2 = ex.submit(wait_for_gate)\n    f3 = ex.submit(open_gate)\n    time.sleep(0.2)\n    print(\"[pool] queued behind 2 busy workers:\", ex._work_queue.qsize())\n    print(\"[pool] finished at:\", f1.result(), f2.result(), f3.result())\n\nclass FixedWindow:\n    def __init__(self, limit, window=1.0):\n        self.limit, self.window = limit, window\n        self.start, self.n = 0.0, 0\n\n    def allow(self, now):\n        if now - self.start >= self.window:\n            self.start, self.n = now, 0\n        if self.n < self.limit:\n            self.n += 1\n            return True\n        return False\n\nclass SlidingWindow:\n    def __init__(self, limit, window=1.0):\n        self.limit, self.window = limit, window\n        self.hits = []\n\n    def allow(self, now):\n        self.hits = [t for t in self.hits if now - t < self.window]\n        if len(self.hits) < self.limit:\n            self.hits.append(now)\n            return True\n        return False\n\nburst_a = [0.90 + i * 0.0009 for i in range(100)]\nburst_b = [1.01 + i * 0.0009 for i in range(100)]\nfor cls in (FixedWindow, SlidingWindow):\n    lim = cls(100)\n    a = sum(1 for t in burst_a if lim.allow(t))\n    b = sum(1 for t in burst_b if lim.allow(t))\n    print(f\"{cls.__name__:14s} burstA={a:3d} burstB={b:3d} total_in_0.2s={a + b}\")\n\nburst = [0.90 + i * 0.0009 for i in range(300)]\nreplicas = [FixedWindow(100) for _ in range(3)]\nallowed = sum(1 for i, t in enumerate(burst) if replicas[i % 3].allow(t))\nprint(\"[limiter] 3 replicas, config 100/s, allowed in one burst:\", allowed, \"of\", len(burst))\n",
+      "codeLang": "python",
+      "tips": [
+        "给每把锁定全局顺序（按 id、按表名、按账户号），反序加锁是死锁最常见的一种，不是理论问题。",
+        "线程池里只提交彼此独立的任务；有依赖的任务用两个池或回调，别让工作线程同步等待同一池里的任务。",
+        "限流要共享计数并配合滑动窗口，固定窗口 + 每副本独立计数这两件事单独看都「能用」，合起来是超发。"
+      ],
+      "pitfalls": [
+        "用 `Thread.join()` 不带超时排查死锁：进程就那么挂着，日志里什么都没有；先给 `join` 和 `acquire` 加超时。",
+        "只在本地用 `threading.Lock` 防重复扣款：多实例部署时每个进程各有一把锁，等于没加。",
+        "线程池配无界队列：任务堆积不报错、内存慢慢涨，故障现场离根因很远。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,101 @@
+{
+  "kp_id": "D3.14.1.001",
+  "sections": [
+    {
+      "title": "地址先给，钱后付：三层记账",
+      "body": "同一个 `0x7ff...` 地址，在两个进程里是同一串数字，却指向完全不同的物理页。这不是巧合，而是虚拟内存的第一个目的：**每个进程一份独立地址空间**。越界写只打穿自己，内核也因此能把「地址」当成资源发出去，不必真有那么多物理内存。\n\n记账分三层，混了就全错：**保留**（把一段地址发给你）、**提交**（记账到页文件）、**驻留**（真占物理页，也就是 RSS / 工作集）。本机实测（PSAPI 的 `PageFaultCount` / `WorkingSetSize` / `PagefileUsage`）：匿名映射 1 GiB 之后，缺页只 +1，RSS +0.0 MB，提交只 +2.0 MB —— 地址先给，钱后付。再碰其中 1 MiB（256 个 4 KiB 页），缺页 +258，RSS +1.0 MB。\n\n1 GiB 是 262144 页。没有「页」这个计价单位，就没有「按需」这回事：要么一次给足（小脚本也得预留大地址段），要么自己拼物理地址（无法共享、无法回收、无法隔离）。反过来，一旦按页计价，新的成本项就出现了——缺页本身要钱，那是下一节的事。",
+      "code": "import ctypes, ctypes.wintypes as w, mmap\n\nk32 = ctypes.windll.kernel32\nk32.GetCurrentProcess.restype = w.HANDLE          # HANDLE 是 64 位，不声明会被 ctypes 截断\npsapi = ctypes.WinDLL(\"psapi.dll\")\nS = ctypes.c_size_t\n\n\nclass PMC(ctypes.Structure):                      # PROCESS_MEMORY_COUNTERS，字段顺序不能改\n    _fields_ = [(\"cb\", w.DWORD), (\"PageFaultCount\", w.DWORD),\n                (\"PeakWorkingSetSize\", S), (\"WorkingSetSize\", S),\n                (\"QuotaPeakPagedPoolUsage\", S), (\"QuotaPagedPoolUsage\", S),\n                (\"QuotaPeakNonPagedPoolUsage\", S), (\"QuotaNonPagedPoolUsage\", S),\n                (\"PagefileUsage\", S), (\"PeakPagefileUsage\", S)]\n\n\npsapi.GetProcessMemoryInfo.argtypes = [w.HANDLE, ctypes.POINTER(PMC), w.DWORD]\n\n\ndef mem():\n    c = PMC()\n    c.cb = ctypes.sizeof(PMC)\n    ok = psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(c), c.cb)\n    assert ok, \"GetProcessMemoryInfo failed\"\n    return c.PageFaultCount, c.WorkingSetSize, c.PagefileUsage\n\n\nMB = 1024 * 1024\nf0, r0, p0 = mem()\nm = mmap.mmap(-1, 1024 * MB)                      # 保留 1 GiB 虚拟地址，一页物理内存都没给\nf1, r1, p1 = mem()\nprint(\"reserve 1GiB : faults +%d  rss +%.1f MB  commit +%.1f MB\"   # 本机实测 +1 / +0.0 / +2.0\n      % (f1 - f0, (r1 - r0) / MB, (p1 - p0) / MB))\n\nf2, r2, _ = mem()\nfor off in range(0, 1 * MB, mmap.PAGESIZE):       # 只碰 1 MiB = 256 页\n    m[off] = 1\nf3, r3, _ = mem()\nprint(\"touch 1MiB   : faults +%d  rss +%.1f MB\" % (f3 - f2, (r3 - r2) / MB))   # 实测 +258 / +1.0\nprint(\"pagesize=%d  pages in 1GiB=%d  pages touched=%d\"\n      % (mmap.PAGESIZE, 1024 * MB // mmap.PAGESIZE, 1 * MB // mmap.PAGESIZE))\nm.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "判断一个进程到底占了多少，别看虚拟大小（保留），看提交（commit）与驻留（RSS）两个数怎么变。",
+        "Windows 没有 `/proc`，PSAPI 的 `PagefileUsage` / `WorkingSetSize` 大致对应 Linux 的私有提交与 `VmRSS`；要的是增量，不是绝对值。",
+        "`mmap.mmap(-1, size)` 就是匿名映射（不挂文件），POSIX 上对应 `MAP_ANONYMOUS`。"
+      ],
+      "pitfalls": [
+        "不声明 `GetCurrentProcess.restype = wintypes.HANDLE`：HANDLE 是 64 位值，默认 `c_int` 会把它截成 0xFFFFFFFF，`GetProcessMemoryInfo` / `GetProcessHandleCount` 全部返回 0 而不报错——我第一次跑出「faults +0、rss +0.0 MB」，差点写成「虚拟内存不占内存」。",
+        "只 reserve 就以为占了内存：实测 RSS +0.0 MB、提交 +2.0 MB，按 RSS 做监控会漏掉一个 reserve 了上百 GB 的进程。",
+        "把 mmap 当免内存：碰满 1 GiB 时 RSS 会涨到 1024 MB（512 MiB 的实测是 +512 MB）。"
+      ]
+    },
+    {
+      "title": "缺页是账单的计价单位",
+      "body": "页表把虚拟页号映射到物理页帧号；PTE 没建立之前，那一页在进程眼里「不存在」。第一次读写触发缺页，内核分配页帧、填 PTE，返回用户态重试那条指令。所以**计费按页，不按字节**。\n\n同一块 64 MiB 匿名映射，只改访问步长：步长 4096 B（每页碰一次）→ 触碰 16384 次、缺页 +16417、RSS +64.0 MB；步长 65536 B（每 16 页一次）→ 1024 次、+1057、+4.0 MB；步长 1 MiB（每 256 页一次）→ 64 次、+96、+0.2 MB。内存账单差 300 倍，缺页数只跟「碰过几页」成正比，跟「搬了多少字节」无关。\n\n单价可测：碰满 512 MiB（131072 页）→ 缺页 +131329、耗时 159.8 ms，约 1.2 µs/页。换算下来，1 GiB 的 262144 页光建立映射就要 0.3 秒；4 GiB 数组顺序初始化，光缺页就 1 秒多，这还没算循环体本身。\n\n页表自己也要内存：4 KiB 页 → 一张页表 512 项（9 位索引），1 GiB 连续映射要 512 张末级页表页 = 2 MiB，正好解释上一节「reserve 1 GiB 只提交 2.0 MB」的那 2 MB。取舍会反转：顺序扫缺页多但 TLB 友好；每 1 MiB 蹦一次缺页最少、RSS 只 +0.2 MB，却每次 TLB miss，一个缓存行只用到 1 字节。",
+      "code": "import ctypes, ctypes.wintypes as w, mmap, time\n\nk32 = ctypes.windll.kernel32\nk32.GetCurrentProcess.restype = w.HANDLE\npsapi = ctypes.WinDLL(\"psapi.dll\")\nS = ctypes.c_size_t\n\n\nclass PMC(ctypes.Structure):\n    _fields_ = [(\"cb\", w.DWORD), (\"PageFaultCount\", w.DWORD),\n                (\"PeakWorkingSetSize\", S), (\"WorkingSetSize\", S),\n                (\"QuotaPeakPagedPoolUsage\", S), (\"QuotaPagedPoolUsage\", S),\n                (\"QuotaPeakNonPagedPoolUsage\", S), (\"QuotaNonPagedPoolUsage\", S),\n                (\"PagefileUsage\", S), (\"PeakPagefileUsage\", S)]\n\n\npsapi.GetProcessMemoryInfo.argtypes = [w.HANDLE, ctypes.POINTER(PMC), w.DWORD]\n\n\ndef mem():\n    c = PMC()\n    c.cb = ctypes.sizeof(PMC)\n    psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(c), c.cb)\n    return c.PageFaultCount, c.WorkingSetSize\n\n\nMB = 1024 * 1024\nprint(\"same 64 MiB mapping, only the stride changes\")\nfor pages in (1, 16, 256):\n    stride = mmap.PAGESIZE * pages\n    m = mmap.mmap(-1, 64 * MB)\n    f0, r0 = mem()\n    t0 = time.perf_counter()\n    n = 0\n    for off in range(0, 64 * MB, stride):\n        m[off] = 1\n        n += 1\n    dt = time.perf_counter() - t0\n    f1, r1 = mem()\n    print(\"stride %7d B (%3d pages): touch %5d  faults +%5d  rss +%5.1f MB  %.2f us/fault\"\n          % (stride, pages, n, f1 - f0, (r1 - r0) / MB, dt * 1e6 / max(f1 - f0, 1)))\n    m.close()\n    del m\n\nbig = mmap.mmap(-1, 512 * MB)                     # 512 MiB = 131072 页\nf0, r0 = mem()\nt0 = time.perf_counter()\nfor off in range(0, 512 * MB, mmap.PAGESIZE):\n    big[off] = 1\ndt = time.perf_counter() - t0\nf1, r1 = mem()\nprint(\"touch 512MiB : faults +%d in %.1f ms -> %.2f us/fault  rss +%.0f MB\"   # 实测 +131329 / 159.8 ms\n      % (f1 - f0, dt * 1000, dt * 1e6 / max(f1 - f0, 1), (r1 - r0) / MB))\nbig.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "想知道「这段代码到底碰了几页」，量 `PageFaultCount` 增量比量时间稳：它是整数计数，不受负载影响。",
+        "大数组初始化前先问一句「是不是每个字节都要碰」：只写每页第一个字节，RSS 能从 64.0 MB 降到 0.2 MB。",
+        "缺页成本 ~1.2 µs/页，是「顺序扫大数组」的成本下限；把它当成内存分配的单价来估预算。"
+      ],
+      "pitfalls": [
+        "以为 `mmap` / `bytearray` 申请成功就等于内存可用：真正的钱在第一次触碰时付，4 GiB 数组纯缺页就 1 秒多。",
+        "在 Windows 上找 `/proc/self/stat`：没有，那是 Linux；Windows 用 PSAPI 的 `PageFaultCount`，语义上是同一件事的替代品。",
+        "用 `time.time()` 量百毫秒级开销：它只有约 15 ms 分辨率，读数会在 0.13 s 附近跳；用 `time.perf_counter()`。"
+      ]
+    },
+    {
+      "title": "fd 是索引，inode 才是文件",
+      "body": "`open()` 回来的是个小整数，它只是进程 fd 表里的一个下标。下标指向**打开文件表项**（当前偏移、打开模式、引用计数），表项再指向 **inode**（数据块 + 元数据），**dentry** 负责「名字 → inode」。三层各有生命周期，把共享关系判断错就出 bug。\n\n实测：同一路径 `os.open` 两次拿到 3、4，`st_ino` 相同；再 `os.dup` 得到 5。向 3 写 3 字节后偏移 a=3、b=0、c=3；再通过 c 写 1 字节，a=4、c=4、b=0。共享与否看**表项**，不看 inode。\n\n硬链接让 `nlink` 从 1 变 2、`st_ino` 不变：名字是 dentry，数据是 inode，`rm` 只是减 nlink。`st_dev` + `st_ino` 才是身份，这也是 `rename` 能原子替换配置、轮转日志的原因——只换 dentry，不搬数据。",
+      "code": "import os, shutil, tempfile\n\nd = tempfile.mkdtemp()\ntry:\n    path = os.path.join(d, \"log.txt\")\n    with open(path, \"w\") as f:\n        f.write(\"hello\\n\")                        # 文本模式：\\n 在 Windows 上落盘成 \\r\\n\n    st = os.stat(path)\n    print(\"stat     : ino=%d dev=%d nlink=%d size=%d\"\n          % (st.st_ino, st.st_dev, st.st_nlink, st.st_size))   # 实测 size=7，不是 6\n\n    os.link(path, os.path.join(d, \"log.link\"))     # 硬链接：多一个名字，不多一份数据\n    st2 = os.stat(path)\n    print(\"hardlink : nlink=%d same_ino=%s\" % (st2.st_nlink, st2.st_ino == st.st_ino))\n\n    a = os.open(path, os.O_RDWR)\n    b = os.open(path, os.O_RDWR)\n    c = os.dup(a)                                  # dup 共享同一个打开文件表项\n    print(\"fds      : %d %d %d  same_inode=%s\"\n          % (a, b, c, os.fstat(a).st_ino == os.fstat(b).st_ino))\n\n    os.write(a, b\"ABC\")\n    print(\"offsets  : a=%d b=%d c=%d\" % (os.lseek(a, 0, 1), os.lseek(b, 0, 1), os.lseek(c, 0, 1)))\n\n    os.write(c, b\"D\")                              # 通过 dup 写，动的是同一个偏移\n    print(\"after dup: a=%d c=%d b=%d\" % (os.lseek(a, 0, 1), os.lseek(c, 0, 1), os.lseek(b, 0, 1)))\n    for fd in (a, b, c):\n        os.close(fd)\n    with open(path, \"rb\") as f:\n        print(\"content  :\", f.read())               # 实测 b'ABCDo\\r\\n'\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "判断两个路径是不是同一个文件，用 `(st_dev, st_ino)`，别用路径字符串、size 或 mtime。",
+        "要「共享偏移」用 `os.dup` / `os.dup2`，要「独立读位置」再 `os.open` 一次——同 inode 不等于同偏移。",
+        "Windows 上没有 `os.pread` / `os.pwrite`（POSIX 才有），共享 fd 又不想互相踩偏移，就只能每次 `os.lseek` 再读写，或者干脆各开一个 fd。"
+      ],
+      "pitfalls": [
+        "以为 dup 复制了偏移：实测 dup 后 a=3、c=3，通过 c 写会让 a 一起走到 4。",
+        "用文本模式写 `hello\\n`（字符串长度 6）：Windows 落盘后 `st_size` 是 7，读回来是 `b'ABCDo\\r\\n'`，拿「字符串长度」当文件偏移必然错位。",
+        "rename 之后用旧路径判断「文件没变」：inode 没变但 dentry 换了，基于路径的存在性检查会误判。"
+      ]
+    },
+    {
+      "title": "一次系统调用值两百个函数",
+      "body": "一次系统调用要切特权级、查表、把参数拷进内核。实测 `os.stat` 5.5~6.2 µs/次（20000 次，取 3 轮最小值），空 Python 函数 27~29 ns/次，差约 200 倍。所以「一行一次系统调用」的循环，10 万次就是 0.6 秒纯内核时间。\n\n批量化能把这笔差价赚回来，但块大小有最优值。8 MiB 数据过 pipe（write + read 算一对）：4096 字节一块 2048 次往返 12.3~13.2 ms（3.0 µs/系统调用、637~682 MB/s）；65536 一块 128 次往返 1.8 ms（2711~4642 MB/s），快 7 倍。\n\n但块不是越大越好：1 MiB 一块只 8 次往返，却要 4.6~4.8 ms（1780 MB/s），比 64 KiB 还慢——大块 write 被拆成多次内核搬运，阻塞在管道缓冲上。要算的是「系统调用次数 × 每块搬运成本」，最低点多在几十 KiB。\n\n上下文切换比系统调用更贵：两个线程用 `Event` ping-pong，实测 19.9~22.5 µs/往返，折合每次切换 10~11 µs，是一次 stat 的两倍。为「同时干两件小事」开线程是负收益。",
+      "code": "import os, shutil, tempfile, threading, time\n\nMB = 1024 * 1024\nN = 20000\nd = tempfile.mkdtemp()\ntry:\n    path = os.path.join(d, \"f.txt\")\n    with open(path, \"w\") as f:\n        f.write(\"x\")\n\n    def noop():\n        return 1\n\n    def stat_loop():\n        for _ in range(N):\n            os.stat(path)\n\n    def call_loop():\n        for _ in range(N):\n            noop()\n\n    def best(fn, reps=3):                          # 取 3 轮最小值，压掉负载噪声\n        out = None\n        for _ in range(reps):\n            t0 = time.perf_counter_ns()\n            fn()\n            dt = time.perf_counter_ns() - t0\n            out = dt if out is None else min(out, dt)\n        return out / N                             # ns per call\n\n    s = best(stat_loop)\n    c = best(call_loop)\n    print(\"os.stat : %.2f us/call (%d calls, min of 3)\" % (s / 1000, N))   # 实测 5.5~6.2 us\n    print(\"pycall  : %.0f ns/call -> os.stat costs %.0f x a python call\" % (c, s / c))  # 实测约 200 倍\n\n    total = 8 * MB\n\n    def pipe_best(chunk, reps=3):\n        out = None\n        for _ in range(reps):\n            r, w = os.pipe()\n            n = total // chunk\n            t0 = time.perf_counter_ns()\n            th = threading.Thread(target=lambda: [os.write(w, b\"x\" * chunk) for _ in range(n)], daemon=True)\n            th.start()\n            got = 0\n            while got < total:\n                got += len(os.read(r, chunk))\n            th.join()\n            dt = time.perf_counter_ns() - t0\n            out = dt if out is None else min(out, dt)\n            os.close(r)\n            os.close(w)\n        return out, total // chunk\n\n    for chunk in (4096, 65536, MB):                 # 一块变大，系统调用次数就变少\n        dt, n = pipe_best(chunk)\n        print(\"pipe %7d B: %4d roundtrips %6.2f ms %5.0f MB/s %6.2f us/syscall\"\n              % (chunk, n, dt / 1e6, total / dt * 1000, dt / 1000 / (2 * n)))\n\n    M = 3000\n\n    def pingpong():\n        a, b = threading.Event(), threading.Event()\n\n        def worker():\n            for _ in range(M):\n                a.wait()\n                a.clear()\n                b.set()\n\n        th = threading.Thread(target=worker, daemon=True)\n        th.start()\n        for _ in range(M):\n            a.set()\n            b.wait()\n            b.clear()\n        th.join()\n\n    out = None\n    for _ in range(3):\n        t0 = time.perf_counter_ns()\n        pingpong()\n        dt = time.perf_counter_ns() - t0\n        out = dt if out is None else min(out, dt)\n    print(\"thread ping-pong: %.1f us/RTT -> %.1f us per switch\" % (out / 1000 / M, out / 1000 / (2 * M)))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "量微秒级开销用 `perf_counter_ns()` 并取多轮最小值：同一段代码我第一次 8.8 ms、第二次 17.3 ms，差的是机器负载不是代码。",
+        "缓冲区从 4 KiB 提到 64 KiB 通常有 5~8 倍收益；再往上必须实测，本机 1 MiB 反而慢 2.5 倍。",
+        "管道/套接字上 write 的次数就是系统调用次数：日志、指标上报、Redis pipeline 的优化本质都是合批。"
+      ],
+      "pitfalls": [
+        "循环里每行 `f.write(line)` 不缓冲：2048 次写已经花掉 12 ms 内核时间，日志量一大 CPU 全在内核态。",
+        "无脑把 buffer 调到 1 MiB：实测吞吐从 4.6 GB/s 掉到 1.8 GB/s。",
+        "用 `time.time()` 做基准：分辨率只有约 15 ms，µs 级差异全被吃掉。"
+      ]
+    },
+    {
+      "title": "mmap 省下的是拷贝，不是时间",
+      "body": "同一个 64 MiB 文件，两种读法都做一次 64 MiB 的 CRC（保证两边真扫了全部字节）：`f.read()` + crc 46~51 ms（约 1.3~1.4 GB/s），`mmap` + crc 40~46 ms（约 1.4~1.6 GB/s）——**只快 10~12%**，不是「零拷贝所以飞快」。\n\n差别在内存：`tracemalloc` 峰值 read() +64.0 MB、mmap +0.0 MB（同一跑里碰了 16384 页）。read 在 Python 堆上造了个 64 MB 的 bytes；mmap 只在地址空间挂一段映射，数据留在页缓存，多进程还能共享同一份物理页。\n\n为什么只差 10%：文件已在页缓存，那次 64 MB memcpy 走内存带宽几乎免费，而 mmap 自己还要付 16384 次缺页（1.2 µs/页 ≈ 20 ms）。零拷贝省的是**一次拷贝 + 64 MB 私有内存**。所以它值得用在「随机读大文件的小块」和「文件比内存大」上，而不是「顺序读完一个小文件」。",
+      "code": "import mmap, os, shutil, tempfile, time, tracemalloc, zlib\n\nMB = 1024 * 1024\nd = tempfile.mkdtemp()\ntry:\n    path = os.path.join(d, \"big.bin\")\n    with open(path, \"wb\") as f:\n        for _ in range(64):\n            f.write(b\"y\" * MB)                     # 64 MiB 文件，不一次性构造 64 MiB 对象\n    size = os.path.getsize(path)\n    print(\"file bytes:\", size)\n\n    t0 = time.perf_counter()\n    with open(path, \"rb\") as f:\n        data = f.read()\n    ck_a = zlib.crc32(data)                        # 两边都算一次 64 MiB 的 CRC，差别只在有没有拷贝\n    dt_a = time.perf_counter() - t0\n    print(\"A read()+crc : %6.1f ms  %5.0f MB/s  crc=%d\" % (dt_a * 1000, size / dt_a / MB, ck_a))\n    del data\n\n    fd = os.open(path, os.O_RDONLY)\n    m = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)\n    os.close(fd)                                   # Windows 上 mmap 自己持有句柄副本\n    t0 = time.perf_counter()\n    ck_b = zlib.crc32(m)\n    dt_b = time.perf_counter() - t0\n    print(\"B mmap+crc   : %6.1f ms  %5.0f MB/s  crc=%d  same=%s\"   # 实测 40~46 ms\n          % (dt_b * 1000, size / dt_b / MB, ck_b, ck_a == ck_b))\n    m.close()\n\n    tracemalloc.start()\n    with open(path, \"rb\") as f:\n        data = f.read()\n    peak_a = tracemalloc.get_traced_memory()[1]\n    del data\n    print(\"A python-heap peak: %6.1f MB\" % (peak_a / MB))         # 实测 64.0 MB\n    tracemalloc.reset_peak()\n    fd = os.open(path, os.O_RDONLY)\n    m = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)\n    os.close(fd)\n    s = 0\n    for off in range(0, size, mmap.PAGESIZE):\n        s += m[off]\n    peak_b = tracemalloc.get_traced_memory()[1]\n    print(\"B python-heap peak: %6.1f MB  (touched %d pages)\" % (peak_b / MB, size // mmap.PAGESIZE))\n    m.close()\n    tracemalloc.stop()\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "要数「拷贝了几次」：read 是磁盘→页缓存→用户缓冲两次，mmap 是磁盘→页缓存一次，省的那次靠「把页表指过去」。",
+        "`zlib.crc32(mm)` 能直接吃 mmap 对象，不要先 `bytes(m)` 把它整个拷出来——那一次就把零拷贝还回去了。",
+        "Windows 上 mmap 之后可以立刻 `os.close(fd)`：mmap 持有句柄副本，不关只会白占一个句柄。"
+      ],
+      "pitfalls": [
+        "以为 mmap 一定更快：本机 64 MiB 只快 10~12%，冷缓存时每次缺页都是 major fault，会更慢。",
+        "mmap 没 close 就删文件：Windows 上抛 `PermissionError: [WinError 32] 另一个程序正在使用此文件`（我第一次跑就撞上，`shutil.rmtree` 直接失败）。",
+        "以为 mmap 不占内存：RSS 会涨到「碰过的页数 × 4 KiB」，64 MiB 全碰就是 +64.0 MB，只是这部分是文件页、可回收。"
+      ]
+    },
+    {
+      "title": "句柄泄漏：GC 管不到的那一半",
+      "body": "内核对象不归 Python 的 GC 管：GC 只回收 Python 对象，而 fd 只是个整数，句柄是内核表项。用 `GetProcessHandleCount` 量（Windows 没有 `/proc/self/fd`）：300 个裸 `os.open` → 句柄 +300，`del` + `gc.collect()` 之后仍然是 +300——整数没有析构函数，泄漏是永久的。\n\n换成文件对象就不同：100 个 `open()` → +200 个句柄（一个 file 对象内部占 2 个），`del` + gc 之后回到 -200。同一门语言里两种「文件」，回收行为完全相反，泄漏就发生在这道缝里。\n\n子进程更像僵尸：20 个 `Popen` → +42 个句柄；0.6 秒后子进程早已退出，没人回收，仍是 +42；`wait()` 拿到退出码之后还是 +42；只有把 Popen 对象一起丢掉、gc 收走，才回到 +2。POSIX 上这个状态有名字（僵尸进程），Windows 没有这个说法，但「已退出、句柄与 PID 仍被占着」的现象一模一样。",
+      "code": "import ctypes, ctypes.wintypes as w, gc, os, shutil, subprocess, sys, tempfile, time\n\nk32 = ctypes.windll.kernel32\nk32.GetCurrentProcess.restype = w.HANDLE\nk32.GetProcessHandleCount.argtypes = [w.HANDLE, ctypes.POINTER(w.DWORD)]\n\n\ndef handles():\n    n = w.DWORD(0)\n    ok = k32.GetProcessHandleCount(k32.GetCurrentProcess(), ctypes.byref(n))\n    assert ok, \"GetProcessHandleCount failed\"\n    return n.value\n\n\nd = tempfile.mkdtemp()\ntry:\n    path = os.path.join(d, \"f.txt\")\n    with open(path, \"w\") as f:\n        f.write(\"x\")\n\n    base = handles()\n    fds = [os.open(path, os.O_RDONLY) for _ in range(300)]\n    print(\"300 raw fds      : %+4d  (total %d)\" % (handles() - base, handles()))\n    del fds\n    gc.collect()\n    print(\"  del + gc       : %+4d  <- GC cannot see raw fds, leak is permanent\" % (handles() - base))\n\n    h = handles()\n    keep = [open(path, \"rb\") for _ in range(100)]\n    print(\"100 file objects : %+4d\" % (handles() - h))              # 实测 +200，每个对象 2 个句柄\n    h = handles()\n    del keep\n    gc.collect()\n    print(\"  del + gc       : %+4d  <- closed by refcount\" % (handles() - h))\n\n    h = handles()\n    procs = [subprocess.Popen([sys.executable, \"-c\", \"pass\"]) for _ in range(20)]\n    print(\"20 child procs   : %+4d\" % (handles() - h))              # 实测 +42\n    time.sleep(0.6)\n    print(\"  0.6s later     : %+4d  <- children already exited, nobody reaped them\" % (handles() - h))\n    for pr in procs:\n        pr.wait()\n    print(\"  after wait()   : %+4d  <- exit code taken, handle still open\" % (handles() - h))\n    del pr\n    del procs\n    gc.collect()\n    print(\"  del + gc       : %+4d\" % (handles() - h))              # 实测 +2\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "一切「有 close 的东西」都用 `with open(...)` / `contextlib.closing` 管，异常路径也不会漏。",
+        "能用 `subprocess.run()` 就别裸用 `Popen`：前者会 wait 并清理，后者要自己管生命周期。",
+        "压测时把句柄数打成曲线（Windows `GetProcessHandleCount`，Linux 数 `/proc/<pid>/fd`），斜率不归零就是泄漏。"
+      ],
+      "pitfalls": [
+        "`f = os.open(...)` 之后忘了 `os.close(f)`：实测 300 次就 +300 个句柄，GC 不会帮忙，进程只能重启。",
+        "只 `wait()` 不清理 Popen：实测 wait() 之后句柄仍 +42，进程对象还挂在父进程里，长跑服务会慢慢耗尽。",
+        "`open()` 后在中途 `return` 或抛异常的分支里漏 close：单次 2 个句柄，十万次请求就崩。"
+      ]
+    }
+  ]
+}

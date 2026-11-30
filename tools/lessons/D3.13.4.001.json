@@ -1,0 +1,101 @@
+{
+  "kp_id": "D3.13.4.001",
+  "sections": [
+    {
+      "title": "互斥：唯一不能拆、只能压缩的那条",
+      "body": "互斥是四条件里唯一**拆了就要改业务语义**的那条。把共享计数改成每线程本地累加、改成消息传递，才算真拆；把临界区从十行压到一行，只是缩短等待窗口，条件依然成立。\n\n实测：64 个任务，每个任务 2ms 临界区（必须独占）+ 6ms 并行段。单线程约 570ms，2 线程 285ms，4~8 线程都停在 165ms 一带（3.4~3.5 倍）——**从 4 线程起，加线程不再换吞吐**。按标称值 s=0.25 套 Amdahl：上限 1/(0.25+0.75/8)=2.91x，实测 3.4x。差值不是公式错了，而是真机上 2ms 的 sleep 实际短于标称，真实 s 比 0.25 小：**Amdahl 要用测出来的 s，不能用设计文档上的 s**。\n\n所以加线程之前先量 s。s 不动，线程数翻倍只是把切换开销也翻倍；s 降下来，上限才真的抬高——这就是「分片 / 无锁化」比「多开线程」值钱的原因。",
+      "code": "import threading, time\n\nCRIT_MS, PAR_MS, TASKS = 2, 6, 64\n\ndef run(workers):\n    lock = threading.Lock()\n    start = threading.Barrier(workers)\n    hits = [0]\n    cursor = [0]\n    guard = threading.Lock()\n    def body():\n        start.wait()\n        while True:\n            with guard:                      # 只保护\"领任务\"，不算临界区\n                if cursor[0] >= TASKS:\n                    return\n                cursor[0] += 1\n            with lock:                       # 真正的互斥段：一次只容一个线程\n                time.sleep(CRIT_MS / 1000)\n                hits[0] += 1\n            time.sleep(PAR_MS / 1000)        # 互斥段之外，线程可以同时跑\n    ts = [threading.Thread(target=body) for _ in range(workers)]\n    t0 = time.perf_counter()\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return time.perf_counter() - t0, hits[0]\n\nbase, hits = run(1)\nprint(\"1 thread : %6.1f ms  hits=%d\" % (base * 1000, hits))\nfor w in (2, 4, 8):\n    t, hits = run(w)\n    print(\"%d threads: %6.1f ms  hits=%d  speedup=%.2fx\" % (w, t * 1000, hits, base / t))\ns = TASKS * CRIT_MS / (TASKS * (CRIT_MS + PAR_MS))   # 标称串行段占比\nt8, _ = run(8)\nprint(\"serial share s=%.2f  Amdahl(8)=%.2fx  measured(8)=%.2fx\" % (s, 1 / (s + (1 - s) / 8), base / t8))\n",
+      "codeLang": "python",
+      "tips": [
+        "量 s 的办法：记下临界区内累计耗时与总耗时之比，它就是 Amdahl 的 s。",
+        "4 线程到 8 线程从 161ms 涨到 165ms，是「加线程反而略慢」的最小样本。",
+        "拆互斥的顺序：能分片就分片（按 key 拆成 N 份，每份一把锁），再考虑改协议。"
+      ],
+      "pitfalls": [
+        "把「临界区很短」当成「没有互斥」：锁还在，条件一仍然成立，只是窗口小。",
+        "用 Amdahl 的标称值做容量规划，上生产后扩容不涨吞吐，回头怀疑机器。",
+        "临界区里放 I/O 或日志落盘：s 被悄悄放大，8 线程和 4 线程没区别。"
+      ]
+    },
+    {
+      "title": "持有并等待：20 毫秒的持锁窗口就够成环",
+      "body": "条件二说的是「**已经持有一把锁，同时又去申请第二把**」。它只在两个线程的交错恰好互补时咬人：A 持 L1 要 L2，B 持 L2 要 L1。\n\n实测 10 轮，用 `Barrier` 让两个线程同时起跑：不在持锁期间让出 CPU 时 **0/10 卡死**；在持锁期间 `sleep(20ms)`（等价于持锁查了一次库、写了一次日志）时 **10/10 卡死**，每轮等 0.2s 放弃，累计约 2.05s，存活线程数从 2 涨到 21——卡住的线程不会自己退场，一次线上事故里它们会一直占着线程栈和锁对象。\n\n全部窗口就是那 20ms。真实系统里这个窗口由 GC 停顿、日志落盘、RPC 超时撑开，从微秒到秒不等，所以「线上偶尔卡死」并不神秘：交错概率很低，但每天上百万次调用总会撞上。要破它，要么一次性申请全部资源（把「部分持有」消掉），要么把多把锁合成一把——后者会反过来放大条件一。",
+      "code": "import threading, time\n\nHOLD_MS = 20\n\ndef one_round(gap):\n    la, lb = threading.Lock(), threading.Lock()\n    gate = threading.Barrier(2)\n    done = threading.Event()\n    def worker(first, second):\n        gate.wait()\n        with first:\n            if gap:\n                time.sleep(HOLD_MS / 1000)   # 持锁期间被调度走：条件二成立\n            with second:\n                done.set()\n    t1 = threading.Thread(target=worker, args=(la, lb), daemon=True)\n    t2 = threading.Thread(target=worker, args=(lb, la), daemon=True)\n    t1.start(); t2.start()\n    return done.wait(0.20)                   # 0.2s 还没解开，就记一次卡死\n\nfor gap in (False, True):\n    stuck = 0\n    t0 = time.perf_counter()\n    for _ in range(10):\n        if not one_round(gap):\n            stuck += 1\n    print(\"hold_and_wait=%-5s stuck=%2d/10 cost=%5.2fs alive=%d\"\n          % (gap, stuck, time.perf_counter() - t0, threading.active_count()))\n    time.sleep(0.05)\n",
+      "codeLang": "python",
+      "tips": [
+        "同一时刻只需要一把锁时，就合并成一把：没有「持有一把再要下一把」，条件二不成立。",
+        "必须在临界区里做 I/O 时，先在锁内取数据、出锁再发请求，把窗口挪到锁外。",
+        "测试里用 Barrier 强制交错，比靠 sleep 碰运气更容易稳定复现。"
+      ],
+      "pitfalls": [
+        "「加锁就行」：两把锁各自加对了，合起来照样成环，锁保护的是数据不是顺序。",
+        "用 try/except 包住 acquire 却不释放已持有的那把，异常路径上条件二照样成立。",
+        "只在低并发下测：单线程压测 10 万次全过，两个线程一起跑第一轮就卡住。"
+      ]
+    },
+    {
+      "title": "不可剥夺：超时退让把死锁降级成重试",
+      "body": "条件三说的是「锁只能由持有者自己释放，别人抢不走」。工程上最便宜的破法是给申请加时限：拿不到就**主动放手**，环缺一条边自己就散了。\n\n实测（两把锁，双方各持一把 20ms）：双方都死等 → 0.51s 后两个线程依然存活，`ok=0 abort=0`，永远不动；给其中一方 30ms 超时 → 1 次放弃、1 次成功，约 0.06s 收工；超时压到 1ms → 0.032s 收工。放弃的那次，就是人工制造出来的「可剥夺」。\n\n代价是可算的：每次冲突至少多花一个超时值（30ms 就是 30ms 的额外延迟），而且你必须能回滚——已经改过的状态要能撤销，否则放手等于丢数据。同一条条件在单线程内也成立：对不可重入的 `Lock` 连着 `acquire()` 两次，实测 `False`（永久阻塞），换 `RLock` 才是 `True`。所以「超时 + 重试预算 + 可回滚」是一套，缺一个就会变成活锁或脏数据。",
+      "code": "import threading, time\n\nHOLD = 0.02          # 两边各持一把锁 20ms\n\ndef trial(timeout):\n    la, lb = threading.Lock(), threading.Lock()\n    gate = threading.Barrier(2)\n    res = {\"ok\": 0, \"abort\": 0}\n    def worker(first, second, tmo):\n        gate.wait()\n        first.acquire()\n        time.sleep(HOLD)                    # 已持一把，再去要对方那把\n        if tmo is None:\n            second.acquire()                # 等到底：不可剥夺\n            res[\"ok\"] += 1\n        elif second.acquire(timeout=tmo):\n            res[\"ok\"] += 1\n            second.release()\n        else:\n            res[\"abort\"] += 1               # 拿不到就放手，环被拆开\n        first.release()\n    ts = [threading.Thread(target=worker, args=(la, lb, None), daemon=True),\n          threading.Thread(target=worker, args=(lb, la, timeout), daemon=True)]\n    t0 = time.perf_counter()\n    for t in ts: t.start()\n    for t in ts: t.join(0.25)\n    return res, time.perf_counter() - t0, sum(t.is_alive() for t in ts)\n\nres, cost, alive = trial(None)\nprint(\"both blocking : ok=%d abort=%d cost=%.2fs alive=%d\" % (res[\"ok\"], res[\"abort\"], cost, alive))\nres, cost, alive = trial(0.030)\nprint(\"one side 30ms : ok=%d abort=%d cost=%.3fs alive=%d\" % (res[\"ok\"], res[\"abort\"], cost, alive))\nres, cost, alive = trial(0.001)\nprint(\"one side 1ms  : ok=%d abort=%d cost=%.3fs alive=%d\" % (res[\"ok\"], res[\"abort\"], cost, alive))\n\ndef twice(lock):\n    lock.acquire()\n    got = lock.acquire(timeout=0.05)        # 同一线程再要一次\n    lock.release()\n    return got\nprint(\"same Lock twice=%s  same RLock twice=%s\" % (twice(threading.Lock()), twice(threading.RLock())))\n",
+      "codeLang": "python",
+      "tips": [
+        "超时值要有依据：取 P99 临界区耗时的 2~3 倍，太小会频繁放弃，太大等于不休。",
+        "重试要带抖动和次数上限，否则两个线程会同步重试、同步再撞。",
+        "怀疑自死锁时先看是不是同一线程重入了非可重入锁，`RLock` 一行就能验证。"
+      ],
+      "pitfalls": [
+        "在所有 `acquire()` 上加超时，却没做状态回滚：锁是放掉了，写了一半的数据留下了。",
+        "超时后直接 `continue` 重试，不留退避：CPU 空转，吞吐掉光还查不出原因。",
+        "把 `RLock` 当万能解：可重入只解决同一线程重复加锁，跨线程的环一点没变。"
+      ]
+    },
+    {
+      "title": "循环等待：用 wait-for 图把环画出来",
+      "body": "条件四不是「感觉上互相等」，而是可以用 **wait-for 图**证明的：每个线程记下自己正等哪把锁，再查这把锁归谁持有，就得到一条线程→线程的边；沿边走，回到走过的点就是环。\n\n实测 3 个线程、3 把锁，各持一把再去要下一把：0.3s 后 3 个线程全部存活，wait-for 边是 T0→T1、T1→T2、T2→T0，走出的环是 `T0 -> T1 -> T2 -> T0`；抓栈时三个线程停在同一行（`worker:17`），也就是同一个 `acquire()`。环长 3，三条边缺任意一条，图就通了。\n\n这张图的价值在于把「卡住了」变成「该断哪条边」。破法也直接：给所有锁编全局序号，永远按序号升序申请，边就只能单向走，图不可能成环。它不增加任何运行时开销——序号写在参数里，不在热路径上（下一节给价格对比）。",
+      "code": "import sys, threading, time, traceback\n\nN = 3\nlocks = [threading.Lock() for _ in range(N)]\nowner = {}                      # 锁下标 -> 持锁线程名\nwants = {}                      # 线程名 -> 想拿的锁下标\ngate = threading.Barrier(N)\n\ndef worker(i):\n    me = threading.current_thread().name\n    gate.wait()\n    mine, other = i, (i + 1) % N\n    locks[mine].acquire()\n    owner[mine] = me\n    time.sleep(0.05)             # 保证人人都先占住自己那把\n    wants[me] = other            # 记下\"我正等着谁\"\n    locks[other].acquire()       # 环在这里合上：永久阻塞\n    owner[other] = me\n\nts = [threading.Thread(target=worker, args=(i,), name=\"T%d\" % i, daemon=True) for i in range(N)]\nfor t in ts: t.start()\ntime.sleep(0.30)\n\nprint(\"alive after 0.3s:\", sorted(t.name for t in ts if t.is_alive()))\nedges = {name: owner.get(idx) for name, idx in wants.items()}\nprint(\"wait-for:\", {k: \"%s holds L%d\" % (edges[k], wants[k]) for k in sorted(edges)})\n\npath, cur = [], \"T0\"\nwhile cur not in path:\n    path.append(cur)\n    cur = edges.get(cur)\nprint(\"cycle:\", \" -> \".join(path[path.index(cur):] + [cur]))\n\nframes = sys._current_frames()\nfor t in ts:\n    last = traceback.extract_stack(frames[t.ident])[-1]\n    print(\"%s: %s:%d\" % (t.name, last.name, last.lineno))\n",
+      "codeLang": "python",
+      "tips": [
+        "运维现场：`py-spy dump` / `jstack` 打印的调用栈就是 wait-for 图的原始材料。",
+        "锁的全局序号可以按「业务层级」定（账户 < 订单 < 库存），不必用随机数。",
+        "环长 2 最常见（两把锁互相等待），环长 3 以上通常出现在批量处理链路里。"
+      ],
+      "pitfalls": [
+        "只给一处代码排序：同一个资源在另一条代码路径上被反向申请，环照样成立。",
+        "序号用对象地址或哈希：同一资源在不同进程/不同次启动拿到不同序，排序失效。",
+        "用 `try/except TimeoutError` 掩盖环，日志里只留「偶发超时」，环一直存在。"
+      ]
+    },
+    {
+      "title": "四条都能破，但只有一条是免费的",
+      "body": "四条都能破，价格却差一个量级，所以工程上默认先破循环等待。\n\n实测单线程每次操作：空函数 26.5ns；`Lock` 加解锁 90~110ns（约 4 倍）；`RLock` 90~105ns；`Barrier` 两线程一轮 1.9 万~2.5 万 ns——屏障是**同步点**，比一把锁贵两个数量级，拿它去凑互斥是常见误用。落到吞吐：4 线程累加同一个计数器，无锁 22~24M ops/s，加锁 6.4~6.5M ops/s，只剩 27%~29%。\n\n这就是排序优先的原因：锁序号是**参数**，写在调用点上，运行时零成本；超时重试每次冲突至少多一个超时值（上一节是 30ms）；无锁化 / 分片要重写数据结构和回滚逻辑，收益还得看临界区占比。选型顺序：先排序，再超时，最后才动互斥。反过来说，如果排序解决不了（锁是框架给的、顺序不可控），才值得付互斥改造的价钱。",
+      "code": "import threading, time\n\ndef bench(fn, n=100000):\n    t0 = time.perf_counter_ns()\n    for _ in range(n):\n        fn()\n    return (time.perf_counter_ns() - t0) / n\n\nlk, rlk = threading.Lock(), threading.RLock()\ndef noop(): pass\nprint(\"no lock : %6.1f ns/op\" % bench(noop))\nprint(\"Lock    : %6.1f ns/op\" % bench(lambda: (lk.acquire(), lk.release())))\nprint(\"RLock   : %6.1f ns/op\" % bench(lambda: (rlk.acquire(), rlk.release())))\n\nb = threading.Barrier(2)\ndef peer():\n    for _ in range(2000):\n        b.wait()\nthreading.Thread(target=peer, daemon=True).start()\nt0 = time.perf_counter_ns()\nfor _ in range(2000):\n    b.wait()\nprint(\"Barrier : %6.1f ns/round (2 threads)\" % ((time.perf_counter_ns() - t0) / 2000))\n\nshared = [0]\ndef count_plain(n):\n    for _ in range(n):\n        shared[0] += 1\ndef count_locked(n):\n    for _ in range(n):\n        with lk:\n            shared[0] += 1\ndef throughput(fn, threads, n):\n    shared[0] = 0\n    ts = [threading.Thread(target=fn, args=(n,)) for _ in range(threads)]\n    t0 = time.perf_counter()\n    for t in ts: t.start()\n    for t in ts: t.join()\n    dt = time.perf_counter() - t0\n    return threads * n / dt / 1e6, dt\nops, dt = throughput(count_plain, 4, 200000)\nprint(\"4 threads unlocked: %6.2f M ops/s (%.3fs)\" % (ops, dt))\nops, dt = throughput(count_locked, 4, 200000)\nprint(\"4 threads Locked  : %6.2f M ops/s (%.3fs)\" % (ops, dt))\n",
+      "codeLang": "python",
+      "tips": [
+        "锁的开销量级是百纳秒，临界区里的一次日志落盘是微秒到毫秒——优化临界区比优化锁本身值钱。",
+        "屏障用于「等所有线程到齐」，不是互斥原语；它一轮就要两万纳秒。",
+        "4 线程加锁后只剩不到三成吞吐，说明争用吃掉的是并行度，不只是延迟。"
+      ],
+      "pitfalls": [
+        "用 `Barrier`/`Event` 拼凑互斥：语义不对，开销还高两个数量级。",
+        "以为「换成无锁结构就一定快」：临界区占比小的时候，锁的开销根本不是瓶颈。",
+        "把排序规则写在注释里而不是代码里，新人加锁时按业务直觉写，环又回来了。"
+      ]
+    },
+    {
+      "title": "不是死锁的三种现场：丢更新、池打满、背压",
+      "body": "三个常被叫成「死锁」的现场，用四条件一照就分开了。\n\n**丢更新不是死锁。** 4 线程各 5000 次「读→I/O→写」，10 轮全部丢数，最坏一轮丢 1.49 万/2 万（约 75%）；同一段代码把整段读改写放进锁内，丢 0。它不满足「持有并等待」——没有线程在等，只是两个线程读了同一个旧值。顺带一个反直觉的实测：把窗口去掉，纯 `shared[0] += 1` 跑 4×20 万次丢 0，因为 CPython 3.12 的抢占点落在循环回边，不在读和写之间——**一次跑通不代表线程安全**。\n\n**线程池打满才是真死锁。** 2 个 worker、父任务往同一个池子投子任务再等结果：0/2 完成，2 个父任务在等，队列里还压着 2 个子任务；加到 4 个 worker 立刻 2/2。把「worker 槽位」当资源，四条件全中。\n\n**背压不是死锁。** 有界队列 maxsize=4，连投 100 次有 96 次直接 `Full`：它当场拒绝，不排队干等，所以永远成不了环。",
+      "code": "import queue, threading, time\n\nshared = [0]\nlk = threading.Lock()\n\ndef bump_pure(n):              # 读写之间没有可抢占的点\n    for _ in range(n):\n        shared[0] += 1\n\ndef bump_io(n, lock=None):     # 读 -> I/O -> 写，窗口大得多\n    for _ in range(n):\n        if lock:\n            with lock:\n                v = shared[0]\n                time.sleep(0)\n                shared[0] = v + 1\n        else:\n            v = shared[0]\n            time.sleep(0)      # 真实的日志 / RPC / 落库常落在这个位置\n            shared[0] = v + 1\n\ndef run(fn, threads, n):\n    shared[0] = 0\n    ts = [threading.Thread(target=fn, args=(n,)) for _ in range(threads)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return shared[0]\n\nprint(\"pure += 4x200k: lost=%d/800000\" % (800000 - run(bump_pure, 4, 200000)))\nlost_rounds, worst = 0, 0\nfor _ in range(10):\n    lost = 20000 - run(bump_io, 4, 5000)\n    lost_rounds += 1 if lost else 0\n    worst = max(worst, lost)\nprint(\"read/io/write : rounds_with_lost=%d/10 worst_lost=%d/20000\" % (lost_rounds, worst))\nprint(\"same + Lock   : lost=%d/20000\" % (20000 - run(lambda n: bump_io(n, lk), 4, 5000)))\n\ndef pool_test(workers):\n    q = queue.Queue(maxsize=2)\n    done, waiting = [0], [0, 0]\n    def worker():\n        while True:\n            fn = q.get()\n            if fn is None:\n                return\n            fn()\n    def make(i):\n        ev = threading.Event()\n        def inner():\n            done[0] += 1\n            ev.set()\n        def outer():\n            q.put(inner)              # 任务里再往同一个池子投任务\n            waiting[i] = 1\n            if ev.wait(0.8):\n                waiting[i] = 0\n        return outer\n    for _ in range(workers):\n        threading.Thread(target=worker, daemon=True).start()\n    for i in range(2):\n        q.put(make(i))\n    time.sleep(0.5)\n    print(\"workers=%d: subtasks_done=%d/2 waiting_outer=%d queued=%d\"\n          % (workers, done[0], sum(waiting), q.qsize()))\n\npool_test(2)      # 池子被\"等子任务\"的父任务占满\npool_test(4)      # 多两个 worker 就活过来\n\nbq = queue.Queue(maxsize=4)\nfull = [0]\ndef consumer():\n    while True:\n        item = bq.get()\n        if item is None:\n            return\n        time.sleep(0.01)\nthreading.Thread(target=consumer, daemon=True).start()\nfor i in range(100):\n    try:\n        bq.put_nowait(i)\n    except queue.Full:\n        full[0] += 1\nprint(\"bounded queue(maxsize=4): 100 put_nowait -> Full=%d\" % full[0])\n",
+      "codeLang": "python",
+      "tips": [
+        "判断顺序：先看图有没有环（wait-for），再看有没有等待（丢更新），最后看资源池是否被占满。",
+        "线程池里禁止「父任务等子任务」，要么用独立线程池，要么改成异步回调。",
+        "有界队列的 `Full` 是设计好的拒绝，别把它当 bug 修成正无穷队列。"
+      ],
+      "pitfalls": [
+        "用「跑 10 万次没出错」证明线程安全：没有抢占点时，竞态根本不会显形。",
+        "把 `queue.Queue()` 默认的无界队列当保险：内存涨到 OOM 之前不会有任何信号。",
+        "线程池打满时只调大 `max_workers` 不查调用链，压到下游后换个地方继续死。"
+      ]
+    }
+  ]
+}

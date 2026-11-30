@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.13.23.001",
+  "sections": [
+    {
+      "title": "「多试几次」如何把 100 个请求放大成 400 次下游调用",
+      "body": "熔断和重试常被一起归到「容错」里，但它们对下游做的事**方向相反**：重试是给下游**增加**请求，熔断是替下游**挡掉**请求。判断一段代码该用哪个，先问一句「现在下游是好人还是病人」。\n\n故障期最危险的动作恰恰是重试。下游已经过载，每个请求再乘 4 次尝试，等于把流量放大 4 倍灌过去。下面这段实测设了 100 个请求、每个最多 4 次尝试、下游 100% 失败、每次调用 1 ms：重试版让下游收到 **400 次**调用、总耗时 627 ms；同样的 100 个请求换成「连续失败 10 次就打开」的熔断器，下游只收到 **10 次**调用、总耗时 15 ms，其余 90 个请求在本地立刻失败。两者的差别不是快慢，是**下游还能不能活下来**。\n\n更麻烦的是重试会**分层叠乘**。网关重试 3 次、服务重试 3 次、客户端再重试 3 次，最坏情况下一次用户点击变成 3^3 = 27 次下游查询，再往上多一层就是 81 次。所以重试预算必须按**整条调用链**算，而不是每层各自觉得「多试三次很合理」——每一层都合理，乘起来就是雪崩。看清放大系数再决定要不要加这一层重试，是这类设计里唯一划算的前置工作。",
+      "code": "import time\n\nDOWNSTREAM = [0]        # 下游被真实调用的次数\n\ndef call_downstream():\n    DOWNSTREAM[0] += 1\n    time.sleep(0.001)   # 每次下游调用 1 ms（本机实际约 1.5 ms）\n    return False        # 故障期：一律失败\n\ndef retry_request(attempts=4):\n    for _ in range(attempts):\n        if call_downstream():\n            return True\n    return False\n\nDOWNSTREAM[0] = 0\nt0 = time.perf_counter()\nfor _ in range(100):\n    retry_request()\nprint('[retry  ] downstream_calls=%d elapsed_ms=%d' % (DOWNSTREAM[0], (time.perf_counter() - t0) * 1000))\n\nclass Breaker:\n    def __init__(self, threshold=10):\n        self.threshold, self.fails, self.opened = threshold, 0, False\n    def allow(self):\n        return not self.opened\n    def record(self, ok):\n        if ok:\n            self.fails = 0\n            return\n        self.fails += 1\n        if self.fails >= self.threshold:\n            self.opened = True\n\nbr = Breaker()\n\ndef guarded_request(attempts=4):\n    for _ in range(attempts):\n        if not br.allow():\n            return False        # 本地快速失败，不碰下游\n        if call_downstream():\n            br.record(True)\n            return True\n        br.record(False)\n    return False\n\nDOWNSTREAM[0] = 0\nt0 = time.perf_counter()\nfor _ in range(100):\n    guarded_request()\nprint('[breaker] downstream_calls=%d elapsed_ms=%d opened=%s' % (DOWNSTREAM[0], (time.perf_counter() - t0) * 1000, br.opened))\n\nfor layers in (1, 2, 3, 4):\n    print('[layers ] layers=%d worst_calls_per_request=%d' % (layers, 3 ** layers))",
+      "codeLang": "python",
+      "tips": [
+        "重试只在**幂等**、且**重试总时间远小于上游剩余预算**时成立；没有预算账本的重试就是一个流量放大器。",
+        "先算放大系数：单层最多 attempts 次，L 层叠起来就是 attempts^L。3 层 3 次是 27，4 层是 81，写代码前先把这个数字念一遍。",
+        "熔断器的失败计数要按「一次用户请求」计，而不是按「一次尝试」计，否则本层重试会把自己家的熔断器提前打开。"
+      ],
+      "pitfalls": [
+        "超时设 3 s、重试 3 次，单请求最坏占 9 s；上游早在第 3 秒就断了，重试还在继续烧连接和线程。",
+        "把 400/404 这类「重试一万次也不会变」的错误也拿去重试，只是把错误延迟了 3 倍时间才暴露给用户。",
+        "只在客户端加重试、不给下游加熔断，等于把压力精确地灌到最脆弱的那一层。"
+      ]
+    },
+    {
+      "title": "熔断器把失败留在本地：三态机、阈值与冷却",
+      "body": "熔断器不修复下游，它只是把「陪着下游一起等超时」换成「立刻失败」，把调用线程的时间还给上游。这样做的收益要看状态机怎么走。\n\n- **CLOSED**：正常放行，累计失败数。\n- **OPEN**：全部本地拒绝，同时记下打开的时刻。\n- **HALF_OPEN**：冷却时间到点后，只放**一个**探针过去试；成了回 CLOSED，败了立刻回 OPEN 并重新计时。\n\n代码用注入的虚拟时钟跑了 60 个请求（每 10 ms 一个，阈值 5、冷却 0.2 s，下游在 0.40 s 后恢复）。输出是这条时间线：t=0.04 连续第 5 次失败，`CLOSED->OPEN`；t=0.25 冷却到点，放出一个探针，`probe -> OPEN`（下游还没好，冷却从 0.25 重新算）；t=0.45 第二个探针成功，回到 `CLOSED`。60 个请求里 **39 个被本地拒绝**（65%），只有 21 次真正打到下游，其中 5 次是攒够阈值的失败、2 次是探针、14 次是恢复后的正常请求。\n\n注意探针失败会把 `opened_at` 重置到此刻——忘了这一步，冷却窗口就成了摆设，探针会以错误的节奏一轮轮敲下游。",
+      "code": "class Breaker:\n    def __init__(self, threshold=5, cooldown=0.2):\n        self.threshold = threshold\n        self.cooldown = cooldown\n        self.state = 'CLOSED'\n        self.fails = 0\n        self.opened_at = 0.0\n        self.events = []\n    def allow(self, now):\n        if self.state == 'OPEN':\n            if now - self.opened_at >= self.cooldown:\n                self.state = 'HALF_OPEN'\n                self.events.append((now, 'OPEN->HALF_OPEN'))\n                return True\n            return False\n        if self.state == 'HALF_OPEN':\n            return False        # 半开期只放一个探针\n        return True\n    def record(self, ok, now):\n        if self.state == 'HALF_OPEN':\n            if ok:\n                self.state = 'CLOSED'\n                self.fails = 0\n            else:\n                self.state = 'OPEN'\n                self.opened_at = now\n            self.events.append((now, 'probe -> ' + self.state))\n            return\n        if ok:\n            self.fails = 0\n            return\n        self.fails += 1\n        if self.fails >= self.threshold:\n            self.state = 'OPEN'\n            self.opened_at = now\n            self.events.append((now, 'CLOSED->OPEN'))\n\nbr = Breaker(threshold=5, cooldown=0.2)\n\ndef downstream(now):\n    return now >= 0.40      # 下游在 0.40 s 之后才恢复\n\nallowed = rejected = 0\nfor i in range(60):\n    now = round(i * 0.01, 2)    # 每 10 ms 一个请求\n    if not br.allow(now):\n        rejected += 1\n        continue\n    allowed += 1\n    br.record(downstream(now), now)\n\nfor t, what in br.events:\n    print('[event] t=%.2f %s' % (t, what))\nprint('[stats] passed=%d rejected=%d final=%s' % (allowed, rejected, br.state))",
+      "codeLang": "python",
+      "tips": [
+        "阈值用「滑动窗口内的失败比例」比「连续 N 次失败」稳：低流量依赖上连续 10 次失败可能一整天都凑不齐，熔断永远不开。",
+        "冷却时间要和下游的恢复时间同一量级：太短则探针不停敲，太长则下游好了你还在拒绝流量。",
+        "打开期间要有兜底返回（缓存值、默认值、降级结果），否则只是把一种 500 换成了另一种 500。"
+      ],
+      "pitfalls": [
+        "在 HALF_OPEN 里放行所有请求「看看恢复没」——那不是半开，那是把熔断器关了。",
+        "探针失败后忘记重置冷却起点，下一次探针会在错误的时刻放行，冷却窗口形同虚设。",
+        "阈值配成「失败 1 次就打开」，一次网络抖动就让整个依赖停摆一整个冷却周期。"
+      ]
+    },
+    {
+      "title": "半开探针的竞态：熔断器自己会先被打穿",
+      "body": "三态机写成单线程是对的，接上并发就未必。40 个线程用 `Barrier` 卡在同一起跑线上一起进 `allow()`，跑 30 轮：不加锁的版本 **30 轮全部**同时放进了不止一个探针，最多一轮挤进去 **40 个**——熔断器等于被自己关了；加锁版本 30 轮里 **一次**都没超出，最多 1 个。原因很朴素：`if state == OPEN` 和 `state = HALF_OPEN` 之间只要有一次函数调用（写日志、上报指标、读配置），窗口就从几纳秒拉长到几毫秒，足够所有线程挤过去。\n\n加锁的代价也量了：8 线程各 5 万次自增，不加锁 **46 ns/次**，加锁 **184 ns/次**，约 4 倍，两边的结果都是 400000 没算错。热路径上每次请求都要过熔断器，这个 4 倍要不要付，得看 QPS 和临界区长度。\n\n最反直觉的是第三组：CPython 里裸的 `x += 1` 40 万次**一次没丢**，因为字节码之间的抢占点不在读改写中间；可一旦读和写之间夹一次调用（下面 `bump()` 里的 `time.sleep(0)` 就是那个「上报指标」），8 线程 × 2000 次 5 轮只累加到 2203~3917，**只有期望值 16000 的 14%~24%**。所以「GIL 保证原子」只对最短的那种语句成立，凡是跨函数的读-改-写都必须进锁或用 CAS。",
+      "code": "import threading, time\n\nROUNDS, THREADS = 30, 40\n\nclass NaiveBreaker:\n    def __init__(self, cooldown=0.0):\n        self.state, self.opened_at, self.cooldown, self.probes = 'OPEN', 0.0, cooldown, 0\n    def allow(self, now):\n        if self.state == 'OPEN' and now - self.opened_at >= self.cooldown:\n            time.sleep(0.002)      # 检查与写入之间的窗口：写日志 / 上报指标\n            self.state = 'HALF_OPEN'\n            self.probes += 1\n            return True\n        return False\n\nclass LockedBreaker(NaiveBreaker):\n    def __init__(self, cooldown=0.0):\n        super().__init__(cooldown)\n        self.lock = threading.Lock()\n    def allow(self, now):\n        with self.lock:\n            if self.state == 'OPEN' and now - self.opened_at >= self.cooldown:\n                self.state = 'HALF_OPEN'\n                self.probes += 1\n                return True\n            return False\n\ndef race(cls):\n    bad = worst = 0\n    for _ in range(ROUNDS):\n        br = cls()\n        gate = threading.Barrier(THREADS)\n        def worker():\n            gate.wait()            # 40 个线程到齐后一起冲\n            br.allow(time.monotonic())\n        ts = [threading.Thread(target=worker) for _ in range(THREADS)]\n        for t in ts:\n            t.start()\n        for t in ts:\n            t.join()\n        worst = max(worst, br.probes)\n        if br.probes > 1:\n            bad += 1\n    return bad, worst\n\nfor cls in (NaiveBreaker, LockedBreaker):\n    bad, worst = race(cls)\n    print('[probe ] %-13s rounds_with_over_1_probe=%d/%d max_probes=%d' % (cls.__name__, bad, ROUNDS, worst))\n\ndef run(worker, threads=8, iters=50000):\n    ts = [threading.Thread(target=worker) for _ in range(threads)]\n    t0 = time.perf_counter()\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return (time.perf_counter() - t0) * 1e9 / (threads * iters)\n\nbox_plain, lock = [0], threading.Lock()\ndef plain():\n    for _ in range(50000):\n        box_plain[0] += 1\nprint('[cost  ] no_lock count=%d ns_per_op=%.0f' % (box_plain[0], run(plain)))\n\nbox_lock = [0]\ndef guarded():\n    for _ in range(50000):\n        with lock:\n            box_lock[0] += 1\nprint('[cost  ] with_lock count=%d ns_per_op=%.0f' % (box_lock[0], run(guarded)))\n\ndef bump(box):\n    v = box[0]\n    time.sleep(0)          # 真实实现这里是打日志 / 上报 metrics\n    box[0] = v + 1\n\ndef bump_round(threads=8, iters=2000):\n    box = [0]\n    def worker():\n        for _ in range(iters):\n            bump(box)\n    ts = [threading.Thread(target=worker) for _ in range(threads)]\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return box[0]\n\nresults = [bump_round() for _ in range(5)]\nprint('[update] finals=%s expected=16000 min=%d max=%d' % (results, min(results), max(results)))",
+      "codeLang": "python",
+      "tips": [
+        "把「检查状态 + 改状态」放进同一个临界区，半开期用一个 `probes_in_flight` 计数器限流（通常是 1），而不是靠状态字符串自觉。",
+        "Go 的 `atomic.CompareAndSwap`、Java 的 `AtomicReference.compareAndSet` 语义就是「比较并交换」，用它替换锁可以既正确又不付那 4 倍。",
+        "状态更新时间戳（`opened_at`）也要和状态本身在同一把锁里改，否则冷却判断会读到撕裂的组合。"
+      ],
+      "pitfalls": [
+        "`if self.state == 'OPEN' and 冷却已到: self.state = 'HALF_OPEN'` 直接上多线程，实测 40 个探针能同时通过。",
+        "把日志、监控上报、配置读取写在状态修改之前，等于把临界窗口从纳秒级放大到毫秒级，竞态从「偶发」变成「必现」。",
+        "以为「有 GIL 就不用锁」：`+=` 恰好没丢，但任何跨函数调用的读-改-写实测会丢掉 76%~86% 的更新。"
+      ]
+    },
+    {
+      "title": "不加抖动的重试是一次同步演出，限流器会替下游动手",
+      "body": "重试的时间点是**可以设计**的，大多数人却把它写成了常量。200 个客户端同时失败、都等 50 ms 再重试，它们会在同一个 5 ms 窗口里一起到达：实测峰值 **200 个/窗口**，一个每窗口放 20 个的限流器会直接拒掉 **180 个**——这 180 个不是坏请求，是被重试风暴打成「坏」的健康请求，这就是限流误伤。\n\n把延迟换成 `random() * base`（full jitter），200 个客户端的落点铺开到 0.0~49.7 ms（跨度 49.6 ms），峰值降到 **25 个/窗口**，被拒数从 180 掉到 **16**。同一批请求、同样的失败率，只改了延迟分布。\n\n抖动解决的是**同步**，限流误伤解决的是**计量口径**：限流器数的是「请求数」，重试会把配额吃光，然后正常流量被拒。配额的账要和重试预算一起算——一个失败的用户请求最多消耗 1 份配额，其余重试要么走单独的预算桶，要么在本地就被熔断挡掉。",
+      "code": "import random\n\nCLIENTS, BASE_MS, WINDOW_MS, LIMIT = 200, 50.0, 5.0, 20\n\ndef report(name, delays):\n    counts = {}\n    for d in delays:\n        k = int(d // WINDOW_MS)\n        counts[k] = counts.get(k, 0) + 1\n    peak = max(counts.values())\n    rejected = sum(max(0, v - LIMIT) for v in counts.values())   # 超出限流额度的部分\n    print('[%s] peak_per_window=%d windows=%d limiter_rejected=%d' % (name, peak, len(counts), rejected))\n\nreport('fixed ', [BASE_MS] * CLIENTS)      # 200 个客户端都等同样的 50 ms\n\nrandom.seed(7)\nreport('jitter', [random.random() * BASE_MS for _ in range(CLIENTS)])   # full jitter\n\nrandom.seed(7)\ndelays = [random.random() * BASE_MS for _ in range(CLIENTS)]\nprint('[jitter] earliest=%.1fms latest=%.1fms spread=%.1fms' % (min(delays), max(delays), max(delays) - min(delays)))",
+      "codeLang": "python",
+      "tips": [
+        "用 full jitter：`delay = random() * base`。`base + random() * base` 只是把峰值平移，不降低峰值。",
+        "重试的时间预算要跟着请求走：上游只剩 200 ms 预算，就别安排 3 次 × 150 ms 的重试，那等于必然超时再白打两次。",
+        "限流配额按「用户请求」计，重试不占新额度；否则一次故障会把配额全花在重试上，正常用户被误伤。"
+      ],
+      "pitfalls": [
+        "固定间隔重试 + 大量客户端 = 每个失败窗口都是一次小型 DDoS，监控图上表现为周期性尖刺，很容易被误判成「下游有周期性抖动」。",
+        "只给重试加抖动，不给连接建立和超时加抖动，仍然会在同一秒里堆出一批连接。",
+        "为了让重试能通过而调高限流阈值，等于把保护下游的最后一道闸门拆掉。"
+      ]
+    },
+    {
+      "title": "线程池被打满时，重试和熔断的代价差 25 倍",
+      "body": "前面几节的代价最后都落在一个地方：**线程池**。10 个 worker、100 个请求、每次调用 20 ms 超时、每个请求最多试 3 次，重试版打下游 **300 次**、总耗时 **616 ms**；换成失败 10 次就打开的熔断器，下游只收到 **10 次**调用、总耗时 **24 ms**——差 25 倍。差别在于那 290 次重试里，每个 worker 都在 `sleep` 等一个已经注定失败的超时：连接被占着、线程被占着、队列在后面排着，上游看到的不是「慢」，是「新请求根本进不来」。\n\n所以熔断真正省的不是下游的钱，是**自己的 worker 时间**；重试花的也正是这笔钱。同一笔账在错误分类上还要再算一次：超时、503、429 值得重试，400/401/404/409 重试三次只是把错误延迟三倍时间才告诉用户，还要额外占用三次 worker。判断标准不是「这个错看起来严不严重」，而是「再打一次结果会不会不同」——不会不同就不该重试，该重试但连续不同就该熔断。",
+      "code": "import threading, time\nfrom concurrent.futures import ThreadPoolExecutor\n\nREQUESTS, WORKERS, TIMEOUT = 100, 10, 0.02\nCALLS, LOCK = [0], threading.Lock()\n\ndef slow_downstream():\n    time.sleep(TIMEOUT)     # 每次调用 20 ms 后超时\n    return False\n\ndef retry_task(_):\n    for _ in range(3):\n        with LOCK:\n            CALLS[0] += 1\n        if slow_downstream():\n            return 'ok'\n    return 'fail'\n\nCALLS[0] = 0\nt0 = time.perf_counter()\nwith ThreadPoolExecutor(max_workers=WORKERS) as ex:\n    list(ex.map(retry_task, range(REQUESTS)))\nprint('[retry  ] downstream_calls=%d elapsed_ms=%d' % (CALLS[0], int((time.perf_counter() - t0) * 1000)))\n\nclass Breaker:\n    def __init__(self, open_after=10):\n        self.open_after, self.fails, self.opened = open_after, 0, False\n    def call(self):\n        with LOCK:\n            if self.opened:\n                return None         # 本地失败，不占下游连接和 worker 时间\n            CALLS[0] += 1\n            self.fails += 1\n            if self.fails >= self.open_after:\n                self.opened = True\n        slow_downstream()\n        return 'fail'\n\nbr = Breaker()\n\ndef breaker_task(_):\n    for _ in range(3):\n        if br.call() is None:\n            return 'rejected'\n    return 'fail'\n\nCALLS[0] = 0\nt0 = time.perf_counter()\nwith ThreadPoolExecutor(max_workers=WORKERS) as ex:\n    list(ex.map(breaker_task, range(REQUESTS)))\nprint('[breaker] downstream_calls=%d elapsed_ms=%d opened=%s' % (CALLS[0], int((time.perf_counter() - t0) * 1000), br.opened))",
+      "codeLang": "python",
+      "tips": [
+        "给调用加**总预算**（deadline）而不是每次尝试各自超时；预算耗尽立刻失败，别让最后一个 worker 还在等一个没意义的结果。",
+        "熔断器按「依赖 + 操作」分组，一个下游一个熔断器；全局只做一个会用一个坏接口拖垮所有健康接口。",
+        "重试与熔断要成对出现：重试负责「偶发抖动」，熔断负责「持续故障」，缺一个另一个就会变成故障源。"
+      ],
+      "pitfalls": [
+        "在已经排满的线程池里重试：worker 全在等超时，新请求连排队都排不进，表现是整个应用无响应而下游指标看着正常。",
+        "熔断阈值配得比并发度还大（并发 200、阈值 500），熔断永远打不开，等于没配。",
+        "熔断打开后不做兜底，直接把异常抛给用户，体验和没熔断时一样差，只是快了一点。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,81 @@
+{
+  "kp_id": "D3.12.11.001",
+  "sections": [
+    {
+      "title": "点查的代价从 3221 次页读降到 4 次",
+      "body": "索引不是「给查询装个加速开关」，而是**另外建一份有序、分页的结构，每个叶子项里带着指回表行的位置**。查询时从根页往下走，每一层用页内的键把候选范围缩到约 1/64，走的层数就是树高——读的页数是「树高」，不是「表的页数」。\n\n本机跑上面那段 B+ 树代码：10 万个键、每页最多 64 个键，索引占 3221 页、树高 4；点查 `key=150000` 只读 4 页，全表顺序扫要读 3221 页，相差 805 倍。这就是「索引能加速」的全部来源：把 O(表页数) 的搬运量压成 O(树高)。\n\n树高增长极慢：把键数从 10 万加到 100 万，索引页 3221 → 32224（十倍），树高还是 4，点查仍是 4 页，页读比 805 → 8056——表大十倍，收益也大十倍。代价是页分裂后两页各半满，平均每页只装 31 个键（约 48%），占用约为「键数 / 每页键数」的两倍。\n\n反过来：只有一页的小表建索引没有读收益，全扫本来就只读 1 页；配置表、字典表上那一堆索引只产生写成本。",
+      "code": "\"\"\"索引 = 另建一棵有序树 + 指回行的位置; 点查只读「树高」这么多页。\"\"\"\n\nCAP = 64        # 一个页最多放 64 个键(真实 4KB 页能放 100~300 个)\n\n\nclass Node:\n    __slots__ = (\"leaf\", \"keys\", \"kids\")\n\n    def __init__(self, leaf):\n        self.leaf = leaf\n        self.keys = []\n        self.kids = []\n\n\nclass BPlus:\n    def __init__(self, cap=CAP):\n        self.cap = cap\n        self.root = Node(True)\n        self.pages = 1\n\n    def insert(self, k):\n        split = self._ins(self.root, k)\n        if split is None:\n            return\n        _, sep, right = split\n        root = Node(False)\n        root.keys = [sep]\n        root.kids = [self.root, right]\n        self.root = root\n        self.pages += 1\n\n    def _ins(self, n, k):\n        \"\"\"插进以 n 为根的子树; 分裂了就把 (左半, 上推的分隔键, 右半) 交回去。\"\"\"\n        if n.leaf:\n            pos = 0\n            while pos < len(n.keys) and n.keys[pos] < k:\n                pos += 1\n            n.keys.insert(pos, k)\n            if len(n.keys) <= self.cap:\n                return None\n            mid = len(n.keys) // 2\n            right = Node(True)\n            right.keys = n.keys[mid:]\n            n.keys = n.keys[:mid]\n            self.pages += 1\n            return n, right.keys[0], right\n        pos = 0\n        while pos < len(n.keys) and n.keys[pos] <= k:\n            pos += 1\n        split = self._ins(n.kids[pos], k)\n        if split is None:\n            return None\n        _, sep, right = split\n        n.keys.insert(pos, sep)\n        n.kids.insert(pos + 1, right)\n        if len(n.keys) <= self.cap:\n            return None\n        mid = len(n.keys) // 2\n        up = n.keys[mid]\n        right = Node(False)\n        right.keys = n.keys[mid + 1:]\n        right.kids = n.kids[mid + 1:]\n        n.keys = n.keys[:mid]\n        n.kids = n.kids[:mid + 1]\n        self.pages += 1\n        return n, up, right\n\n    def height(self):\n        h, n = 1, self.root\n        while not n.leaf:\n            n = n.kids[0]\n            h += 1\n        return h\n\n    def search(self, k):\n        \"\"\"返回 (找到没有, 读了几页); 页读次数就是走的层数。\"\"\"\n        n, pages = self.root, 1\n        while not n.leaf:\n            pos = 0\n            while pos < len(n.keys) and n.keys[pos] <= k:\n                pos += 1\n            n = n.kids[pos]\n            pages += 1\n        return (k in n.keys), pages\n\n\nN = 100000\ntree = BPlus()\nfor i in range(N):\n    tree.insert(i * 3)\n\nhit, pages = tree.search(150000)\nprint(\"%d 个键: 索引占 %d 页, 树高 %d, 每页最多 %d 个键\" % (N, tree.pages, tree.height(), CAP))\nprint(\"平均每页装了 %.0f 个键(分裂后两页各半满)\" % (N / tree.pages))\nprint(\"点查 key=150000: %s, 读 %d 页\" % (\"命中\" if hit else \"没命中\", pages))\nprint(\"全表扫: 读 %d 页\" % tree.pages)\nprint(\"页读比 %d 倍\" % (tree.pages // pages))\n",
+      "codeLang": "python",
+      "tips": [
+        "衡量索引收益只量一个字：这次查询读了几页。B+ 树的点查页读次数等于树高（实测 10 万行是 4），和表的大小几乎无关。",
+        "`EXPLAIN QUERY PLAN` 里 `SEARCH ... USING INDEX` 是走了索引定位；`SCAN` 是全表扫；`SEARCH ... USING COVERING INDEX` 是根本没出索引。",
+        "页分裂后两页各半满，索引占用通常是「键数 / 每页键数」的两倍左右（实测平均每页 31/64）。估容量别按满页算。"
+      ],
+      "pitfalls": [
+        "以为「建了索引查询就一定快」：只有一页的小表，或者要返回全表的查询，索引只会多一次页读。",
+        "把索引理解成「排好序的整行副本」——它只存索引列加行位置，缺列就得回表，那是下一节要算的第二段成本。"
+      ]
+    },
+    {
+      "title": "有序数组每次插入挪 5030 个元素，哈希表连顺序都不留",
+      "body": "索引要求「有序 + 能增量维护」，同时满足这两条的结构不多。有序数组能二分定位（2 万个键十几次比较），但**每次插入都要挪位**：本机把 2 万个随机键插进有序数组，累计右移 100,606,733 个元素，平均每次挪 5030 个，正是 n/4 量级；按此估算，10 万行时每次插入要挪 2.5 万个元素。\n\nB+ 树把挪位关在一页之内：页满了就分裂，页内只挪几十个槽位、只写 1~2 页，插入代价从 O(n) 次元素搬动变成 O(树高) 次页写。这就是几乎所有关系库都选它的原因——查找和插入都只是「走树高」。\n\n哈希表插入和点查都是 O(1)，代价是**顺序被彻底打散**：要取一段连续的键，只能把所有桶翻完。实测 2 万个键散在 1000 个桶里，取 100 个连续键要翻 20000 个键才凑出来。所以 `>`、`BETWEEN`、`ORDER BY ... LIMIT`、范围分页这些形状，哈希索引一条都帮不上。\n\n只有「按主键等值取一行」且数据全在内存时，哈希表更省；一旦出现范围或排序，就得退回有序结构。",
+      "code": "\"\"\"同样是「有序」: 有序数组插入要挪位, 哈希表根本不留顺序。\"\"\"\nimport bisect\nimport random\n\nN = 20000\nrnd = random.Random(42)\nkeys = [rnd.randrange(10 ** 9) for _ in range(N)]\n\narr = []\nshifted = 0\nfor k in keys:\n    pos = bisect.bisect_left(arr, k)\n    arr.insert(pos, k)\n    shifted += len(arr) - pos        # 插入点右边的元素全部要右移一格\nprint(\"有序数组: %d 个随机键共右移 %d 个元素, 平均每次挪 %.0f 个\"\n      % (N, shifted, shifted / N))\n\n# 哈希索引: 取值域里一段连续的键, 也得把所有桶翻完\nBUCKETS = 1000\ntable = {}\nfor k in keys:\n    table.setdefault(k % BUCKETS, []).append(k)\narr.sort()\nlo, hi = arr[N // 2], arr[N // 2 + 100]\nvisited = found = 0\nfor bucket in table.values():\n    for k in bucket:\n        visited += 1\n        if lo <= k < hi:\n            found += 1\nprint(\"哈希索引取 100 个连续键: 翻了 %d 个键才凑出 %d 个, 桶数 %d\"\n      % (visited, found, len(table)))\n",
+      "codeLang": "python",
+      "tips": [
+        "选结构看查询形状：纯等值点查可以接受哈希；只要出现范围、排序、前缀匹配，就必须是有序结构。",
+        "页分裂是写放大的起点，但只写 1~2 页；有序数组插入要重写整个数组（实测平均 5030 个元素），这是量级差别。",
+        "用 n/4 估算有序数组的插入成本，判断「内存里维护一个排序列表当索引」能不能扛住万级以上的插入。"
+      ],
+      "pitfalls": [
+        "在内存缓存或配置表里用 `list` + `bisect.insort` 维护「索引」，以为查找是 O(log n) 就没事，实际每次插入都在搬元素，一万条以上肉眼可见地卡。",
+        "给哈希索引写范围条件（`BETWEEN`、`>`、前缀模糊），以为能走索引，结果是把所有桶扫一遍，比全表扫还多一层间接。"
+      ]
+    },
+    {
+      "title": "定位在索引里、取数在表里：覆盖索引省掉的是第二段",
+      "body": "一次走索引的查询分两段：**定位**（在索引页里从根走到叶，页读次数等于树高）和**回表**（拿叶子里的行位置去表页取整行，命中几行就几次随机页读）。索引只省第一段，第二段省不掉，除非要的列本来就在索引里。\n\n本机 SQLite 实测（2 万行，用 `set_progress_handler` 数虚拟机指令）：`where a = 5` 取 `b`，有索引 13 条指令、无索引 60,010 条，差 4,616 倍。但如果查询要 `name` 而索引只有 `(a,b)`，取满 2 万行要 100,009 条指令；改成只取 `(a,b)` 的覆盖索引，同样 2 万行只要 80,009 条——那 25,000 条指令（每行 1.25 条）全是回表的账。\n\n排序是同一件事：`order by a desc limit 5` 有索引 27 条指令（顺着索引走 5 步就停），无索引 180,009 条（先排 2 万行再取 5 行）。所以索引能加速的只有三种情形：缩小扫描范围、免回表、免排序。三条都对不上时，索引只是给优化器多塞一个更差的选择。\n\n「覆盖索引」就是把 `select` 要的列一起放进索引尾部，让第二段消失；代价是索引更大、每次写要同步更多字节。",
+      "code": "\"\"\"同一条 WHERE: 有索引/没索引、能覆盖/要回表, 数 SQLite 的虚拟机指令。\"\"\"\nimport sqlite3\n\nN = 20000\n\n\ndef build(with_index):\n    con = sqlite3.connect(\":memory:\")\n    con.execute(\"create table t(a integer, b integer, name text)\")\n    con.executemany(\"insert into t values(?,?,?)\",\n                    [(i, i % 100, \"user%06d\" % i) for i in range(N)])\n    if with_index:\n        con.execute(\"create index idx_ab on t(a, b)\")\n    return con\n\n\ndef run(con, sql):\n    \"\"\"返回 (虚拟机指令数, 返回行数, 优化器选中的计划)。\"\"\"\n    count = [0]\n\n    def tick():                 # 每执行 1 条指令回调一次\n        count[0] += 1\n        return 0\n\n    con.set_progress_handler(tick, 1)\n    try:\n        rows = len(con.execute(sql).fetchall())\n    finally:\n        con.set_progress_handler(None, 0)\n    plan = con.execute(\"explain query plan \" + sql).fetchone()[3]\n    return count[0], rows, plan\n\n\nwith_idx = build(True)\nno_idx = build(False)\ncases = [\n    (\"点查 有索引\", with_idx, \"select b from t where a = 5\"),\n    (\"点查 无索引\", no_idx, \"select b from t where a = 5\"),\n    (\"全取 覆盖索引\", with_idx, \"select a, b from t where a >= 0\"),\n    (\"全取 要回表\", with_idx, \"select b, name from t where a >= 0\"),\n    (\"排序取5行 有索引\", with_idx, \"select a from t order by a desc limit 5\"),\n    (\"排序取5行 无索引\", no_idx, \"select a from t order by a desc limit 5\"),\n]\nfor tag, con, sql in cases:\n    steps, rows, plan = run(con, sql)\n    print(\"%-16s 指令 %-7d 行 %-6d %s\" % (tag, steps, rows, plan))\n",
+      "codeLang": "python",
+      "tips": [
+        "看计划里的 `COVERING` 字样确认没回表；把高频查询的返回列加到索引末尾，第二段成本直接归零（实测 100,009 → 80,009）。",
+        "`order by ... limit n` 是最该有索引的形状：有索引是走 n 步，没有索引是先把全表排一遍（27 对 180,009）。",
+        "数虚拟机指令比掐表更稳：同样查询、同样数据，指令数可复现，耗时不可复现。"
+      ],
+      "pitfalls": [
+        "建了索引却写 `select *`：每行都要回表，把收益还回去一截（同样 2 万行，覆盖索引 80,009 条指令，回表版 100,009 条）。",
+        "只给 `where` 的列建索引，却让 `order by` 用另一列，计划里出现 `USE TEMP B-TREE FOR ORDER BY`——定位快了，排序成本原封不动。",
+        "拿内存库上 25% 的差距判断回表代价：内存库没有随机页读，磁盘上每命中一行就是一次随机读，回表比索引内顺序读贵一个量级。"
+      ]
+    },
+    {
+      "title": "缺最左列、列上做运算：这两种写法让索引白建",
+      "body": "复合索引 `(a,b)` 的物理顺序是「先按 a、a 相同再按 b」的字典序，只有 a 上有约束才能定位到连续区间。只写 `where b = 5`：第一列没约束，2 万行全扫 60,409 条指令、返回 200 行，而基准 `where a = 5` 是 13 条——4,647 倍；两列都给时 17 条，计划里写着 `(a=? AND b=?)`。\n\n对列做运算或包函数，等于让这一列不再是现成的有序值：`a + 1 = 5` 要 80,012 条指令、`cast(a as text) = '5'` 要 80,011 条，计划都退回 `SCAN t USING COVERING INDEX`——索引还在，却被当成有序表整表扫，等于白建。前缀 LIKE 同理：SQLite 3.49 默认 LIKE 不分大小写，`name like 'user0001%'` 要 80,208 条指令，等值 `name = 'user000123'` 只要 14 条。\n\n方言差异必须自己验：MySQL 里 `varchar_col = 123` 会把列转成数字、索引失效，SQLite 反过来把字面量转成 TEXT，实测 `name = 123` 仍走 `SEARCH ... USING INDEX`。修法是把运算搬到常量侧：`a + 1 = 5` 写成 `a = 4`，`date(created_at) = ?` 写成半开区间。",
+      "code": "\"\"\"计划退化成 SCAN 的三种写法: 缺最左列、对列做运算、给列包函数。\"\"\"\nimport sqlite3\n\nN = 20000\ncon = sqlite3.connect(\":memory:\")\ncon.execute(\"create table t(a integer, b integer, name text)\")\ncon.executemany(\"insert into t values(?,?,?)\",\n                [(i, i % 100, \"user%06d\" % i) for i in range(N)])\ncon.execute(\"create index idx_ab on t(a, b)\")\ncon.execute(\"create index idx_name on t(name)\")\n\n\ndef run(sql):\n    count = [0]\n\n    def tick():\n        count[0] += 1\n        return 0\n\n    con.set_progress_handler(tick, 1)\n    try:\n        rows = len(con.execute(sql).fetchall())\n    finally:\n        con.set_progress_handler(None, 0)\n    plan = con.execute(\"explain query plan \" + sql).fetchone()[3]\n    return count[0], rows, plan\n\n\ncases = [\n    (\"基准 a=5\", \"select b from t where a = 5\"),\n    (\"缺最左列 b=5\", \"select a from t where b = 5\"),\n    (\"两列都给 a=5 且 b=5\", \"select name from t where a = 5 and b = 5\"),\n    (\"列上做加法 a+1=5\", \"select b from t where a + 1 = 5\"),\n    (\"包函数 cast(a as text)\", \"select b from t where cast(a as text) = '5'\"),\n    (\"前缀 LIKE 'user0001%'\", \"select a from t where name like 'user0001%'\"),\n    (\"等值 name='user000123'\", \"select a from t where name = 'user000123'\"),\n]\nfor tag, sql in cases:\n    steps, rows, plan = run(sql)\n    print(\"%-24s 指令 %-7d 行 %-5d %s\" % (tag, steps, rows, plan))\n",
+      "codeLang": "python",
+      "tips": [
+        "复合索引把等值条件放前面、范围条件放最后：`(a,b)` 上 `a=5 AND b>2` 能定位连续区间，`a>5 AND b=2` 只能靠 a 缩小范围。",
+        "要前缀 LIKE 走索引，得让索引和比较用同一套排序规则：建 `COLLATE NOCASE` 的索引，或开 `case_sensitive_like`。",
+        "把「列被函数/运算包住」的条件改写成常量侧的等价形式，是把 SCAN 改回 SEARCH 最省事的一步。"
+      ],
+      "pitfalls": [
+        "以为给 `(a,b)` 建索引等于给 a、b 各建一个，于是 `where b = ?` 也指望它——实测 60,409 条指令、全扫 200 行，和没建索引一样。",
+        "上线前只验 SQL 的业务结果，不看计划：把 `created_at` 包进 `date()` 之后计划从 SEARCH 变成 SCAN，功能测试全绿，慢在线上。"
+      ]
+    },
+    {
+      "title": "每个索引都是插入时的一笔写：页数 111 涨到 328",
+      "body": "索引不是免费的读缓存，它是被同步维护的第二份数据结构：每条 `insert`/`update`/`delete` 都要在**每棵**索引树上定位并写页。读的收益是省下来的页读，写的代价是每次多走一遍树高再改页。\n\n本机实测 2 万行插入：0 个索引 220,003 条指令、111 页（约 444 KB）；1 个索引 360,003 条、179 页（约 716 KB）；3 个索引 560,003 条、328 页（约 1312 KB）。折算到每行，插入指令 11 → 18 → 28 条，文件是原来的 2.95 倍。注意 3 个索引的页数并不是 3 倍关系——索引只存被索引的列，宽表上单棵索引通常远小于表本身。\n\n取舍就落在这条线上：读多写少、写进来几乎不改的表（配置、归档、字典）值得多建；高频写入的表（队列、计数、埋点）索引数要克制，因为每次写的放大是「1 + 索引个数」次页定位。批量导入更划算的做法是先 drop index、灌完数据再 create index：省掉每行一次的页定位和分裂，重建时只是顺序扫一遍再排序。\n\n隐性成本在 update 上：3 个索引的表改一个被全部索引覆盖的列，一次 update 就是 1 次表写 + 3 次索引写，放大倍数和索引数成正比。",
+      "code": "\"\"\"每多一个索引, 插入时就要多写一棵树: 指令数和页数都跟着涨。\"\"\"\nimport sqlite3\n\nN = 20000\nSETS = [\n    (\"0 个索引\", ()),\n    (\"1 个索引\", (\"create index idx_ab on t(a, b)\",)),\n    (\"3 个索引\", (\"create index idx_ab on t(a, b)\",\n                  \"create index idx_b on t(b)\",\n                  \"create index idx_name on t(name)\")),\n]\n\n\ndef steps(con, sql, params=None):\n    count = [0]\n\n    def tick():\n        count[0] += 1\n        return 0\n\n    con.set_progress_handler(tick, 1)\n    try:\n        if params is None:\n            con.execute(sql)\n        else:\n            con.executemany(sql, params)\n    finally:\n        con.set_progress_handler(None, 0)\n    return count[0]\n\n\nrows = [(i, i % 100, \"user%06d\" % i) for i in range(N)]\nfor tag, ddls in SETS:\n    con = sqlite3.connect(\":memory:\")\n    con.execute(\"create table t(a integer, b integer, name text)\")\n    for ddl in ddls:\n        con.execute(ddl)\n    ins = steps(con, \"insert into t values(?,?,?)\", rows)\n    pages = con.execute(\"pragma page_count\").fetchone()[0]\n    print(\"%-8s 插入指令 %-8d 每行 %.0f 条 页数 %-5d 约 %d KB\"\n          % (tag, ins, ins / N, pages, pages * 4))\n    con.close()\n",
+      "codeLang": "python",
+      "tips": [
+        "加索引前先算选择率 `count(distinct col) / count(*)`：低于 1/100 的列做单列索引，收益通常抵不过写放大。",
+        "批量导入先 `drop index` 再 `create index`，比带着索引逐行插入快，因为重建是顺序扫加排序，没有随机页定位。",
+        "数页数（`pragma page_count`）比看文件大小稳：同样数据、同样页大小下页数可复现，能用来说明索引到底占了多少。"
+      ],
+      "pitfalls": [
+        "「反正这张表写得少，多建几个索引没关系」：实测 2 万行加 3 个索引，页数 111 → 328、每行插入指令 11 → 28，备份和迁移时间跟着涨。",
+        "只算 insert 的成本，忘了 update 也会写所有相关索引；在高频更新的表上，索引数量直接变成写放大的倍数。"
+      ]
+    }
+  ]
+}

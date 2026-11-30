@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.9.7.001",
+  "sections": [
+    {
+      "title": "一个 header key 的大小写，把一条链路劈成两段 trace",
+      "body": "traceId 的透传不是「每个服务各生成一个 id」，而是**入口生成一次，之后每一跳只做搬运**：读上游、按原值往下写。搬运的载体是 HTTP header、gRPC metadata、消息属性——任何一跳没搬过去，链路就从那里断开。断开的后果不是变慢，而是**一条请求变成两段互不相关的 trace**。\n\n下面的复现把断点放在第 3 跳：gateway 发出去的 key 是 `X-Trace-Id`，前两跳走 HTTP、header 名不区分大小写，order 与 inventory 都继承到了；payment 改走 gRPC，metadata key 区分大小写，它读 `x-trace-id` 取到 None，就自己造了一个。\n\n1,000 条请求、每请求 5 跳、共 5,000 行日志：断成 2 段的请求 1,000/1,000（100%），入口 traceId 一共只命中 3,000/5,000 行（60.0%），缺口 2,000 行。\n\n这就是生产现场的样子：客诉带回来的 traceId 能查到 gateway/order/inventory 三行，出错那一行（payment）永远搜不到；两段 id 之间没有任何公共键，能反推出入口 id 的段是 **0 段**，只能靠时间戳猜。",
+      "code": "\"\"\"最小复现: header key 大小写不一致, 一条链路被劈成两段 trace。\"\"\"\n\nREQS = 1000\nSERVICES = [\"gateway\", \"order\", \"inventory\", \"payment\", \"notify\"]\n# 前 3 跳走 HTTP, header 名不区分大小写; 后 2 跳走 gRPC metadata, key 区分大小写\nHTTP = [True, True, True, False, False]\nSEQ = [0]\n\n\ndef lookup(carrier, key, case_insensitive):\n    \"\"\"HTTP 侧 header 名不区分大小写; gRPC metadata 侧只认精确 key。\"\"\"\n    if not case_insensitive:\n        return carrier.get(key)\n    low = key.lower()\n    for k, v in carrier.items():\n        if k.lower() == low:\n            return v\n    return None\n\n\ndef run_request():\n    \"\"\"走完 5 跳; 每跳产出 (服务, traceId, 是否新生成)。\"\"\"\n    carrier = {}\n    lines = []\n    for i, svc in enumerate(SERVICES):\n        ci = HTTP[i]\n        key = \"X-Trace-Id\" if ci else \"x-trace-id\"\n        up = lookup(carrier, key, ci)\n        if up is None:\n            tid = \"t%04d\" % SEQ[0]\n            SEQ[0] += 1\n            newborn = True\n        else:\n            tid = up\n            newborn = False\n        carrier[key] = tid\n        lines.append((svc, tid, newborn))\n    return lines\n\n\nLOG = []\nfor r in range(REQS):\n    for row in run_request():\n        LOG.append((r,) + row)\n\nprint(\"请求 %d 条, 每请求 %d 跳, 日志共 %d 行\" % (REQS, len(SERVICES), len(LOG)))\nprint()\nprint(\"请求 0 的日志:\")\nfor req, svc, tid, newborn in LOG[: len(SERVICES)]:\n    print(\"  %-10s trace=%-7s %s\" % (svc, tid, \"新生成\" if newborn else \"继承上游\"))\n\nby_req = {}\nfor req, svc, tid, newborn in LOG:\n    by_req.setdefault(req, []).append((svc, tid))\n\nsegs = [len({tid for _, tid in rows}) for rows in by_req.values()]\ntwo = sum(1 for n in segs if n == 2)\nprint()\nprint(\"每请求的 traceId 段数 %s; 断成 2 段的请求 %d/%d = %.1f%%\"\n      % (sorted(set(segs)), two, REQS, 100.0 * two / REQS))\n\nrows0 = by_req[0]\nentry = rows0[0][1]\nhit = [svc for svc, tid in rows0 if tid == entry]\nmiss = [(svc, tid) for svc, tid in rows0 if tid != entry]\nprint(\"入口 traceId=%s 在 %d 行日志里命中 %d 行: %s\"\n      % (entry, len(rows0), len(hit), \" -> \".join(hit)))\nprint(\"另外 %d 行在别的 traceId 下: %s\"\n      % (len(miss), \" -> \".join(\"%s(%s)\" % (s, t) for s, t in miss)))\n\ngot = 0\nfor rows in by_req.values():\n    e = rows[0][1]\n    got += sum(1 for _, tid in rows if tid == e)\nprint()\nprint(\"全量 %d 条请求: 入口 traceId 共命中 %d/%d 行 = %.1f%%, 缺口 %d 行\"\n      % (REQS, got, REQS * len(SERVICES), 100.0 * got / (REQS * len(SERVICES)),\n         REQS * len(SERVICES) - got))\nprint(\"能用自己的日志反推出入口 traceId 的段: 0 段 (两段 id 无任何公共键)\")\n",
+      "codeLang": "python",
+      "tips": [
+        "traceId 只在最外层入口生成一次，其余每一跳都是「读上游、原值往下写」；任何一跳里出现「取不到就新建」的分支，链路就在那里断。",
+        "跨协议要逐个核对 key：HTTP header 名不区分大小写，gRPC metadata、消息属性、队列参数往往区分，`X-Trace-Id` 与 `x-trace-id` 是两种东西。",
+        "验收口径用「入口 traceId 能命中的日志行数占比」，别用「服务有没有接 SDK」——实测 60% 命中率，接入清单上照样全是勾。"
+      ],
+      "pitfalls": [
+        "只给 HTTP 链路加了拦截器，gRPC 和消息消费没加：100% 的请求在下游断成 2 段，客诉给的 traceId 永远查不到出错那一行。",
+        "在网关写「没带 traceId 就生成」，顺手写成「每次请求都生成新的」：上游传下来的被覆盖，链路从入口就断，而且日志看起来「每行都有 traceId」，毫无异常。",
+        "以为断链能靠时间戳补回来：两段 id 无公共键，1,000 条并发请求挤在同一个 50ms 窗口里，候选有上千条。"
+      ]
+    },
+    {
+      "title": "span 只有 duration 是自己的钟量的：墙钟差算出自耗时 -115ms",
+      "body": "span 上报四个字段，其中只有 `duration` 是服务自己量的（同一台机器上的两次取时），`start` / `end` 是各服务把本地钟换算成绝对时刻的结果。两台机器差 120ms，所有跨服务的减法就都带上这 120ms。\n\n复现里 4 个 span，时钟偏移 0 / +120 / -45 / +380ms。用「子起 - 父起」当父 span 的自耗时：entry 220ms、order **-115ms**、inventory 505ms、payment 500ms，合计 1,110ms；而入口 duration 只有 900ms——虚高 210ms（23.3%），还带一段负数。换成「父 duration - 子 duration」：200+100+100+500 = 900ms，与入口分毫不差。\n\n第二个症状更隐蔽：按墙钟起点排序，时间轴是 entry -> inventory -> order -> payment，子调用跑到父调用前面（1 处倒挂），看起来像「下游比上游先发起」。\n\n结论是分工：**duration 用来算，墙钟只用来排序展示**。要跨机排序就先对时，偏移上到 100ms 级，时间条就开始说谎；而钟差是常数偏移，把采样率调到 100% 也治不了。",
+      "code": "\"\"\"最小复现: span 只有 duration 是自己量的, 起止时刻各服务用自己的钟。\"\"\"\n\n# (服务, 真实开始, 真实耗时, 本机时钟偏移)\nSPANS = [\n    (\"entry\", 0, 900, 0),\n    (\"order\", 100, 700, 120),\n    (\"inventory\", 150, 600, -45),\n    (\"payment\", 230, 500, 380),\n]\nPARENT = {\"order\": \"entry\", \"inventory\": \"order\", \"payment\": \"inventory\"}\nNAMES = [\"entry\", \"order\", \"inventory\", \"payment\"]\n\nspan = {}\nfor name, start, dur, skew in SPANS:\n    span[name] = {\"start\": start, \"dur\": dur,\n                  \"wall_start\": start + skew, \"wall_end\": start + dur + skew}\n\nprint(\"%-10s %7s %6s %8s %8s\" % (\"服务\", \"真实起\", \"耗时\", \"墙钟起\", \"墙钟止\"))\nfor name in NAMES:\n    s = span[name]\n    print(\"%-10s %7d %6d %8d %8d\"\n          % (name, s[\"start\"], s[\"dur\"], s[\"wall_start\"], s[\"wall_end\"]))\n\nprint()\nprint(\"错误算法: 拿 子起 - 父起 当父 span 的自耗时\")\nwall_excl = {}\nwall_excl[\"entry\"] = span[\"order\"][\"wall_start\"] - span[\"entry\"][\"wall_start\"]\nwall_excl[\"order\"] = span[\"inventory\"][\"wall_start\"] - span[\"order\"][\"wall_start\"]\nwall_excl[\"inventory\"] = span[\"payment\"][\"wall_start\"] - span[\"inventory\"][\"wall_start\"]\nwall_excl[\"payment\"] = span[\"payment\"][\"dur\"]\nfor name in NAMES:\n    print(\"  %-10s 自耗时 %5d ms\" % (name, wall_excl[name]))\n\nprint()\nprint(\"正确算法: 父 duration - 子 duration\")\ntrue_excl = {\"payment\": span[\"payment\"][\"dur\"]}\ntrue_excl[\"inventory\"] = span[\"inventory\"][\"dur\"] - span[\"payment\"][\"dur\"]\ntrue_excl[\"order\"] = span[\"order\"][\"dur\"] - span[\"inventory\"][\"dur\"]\ntrue_excl[\"entry\"] = span[\"entry\"][\"dur\"] - span[\"order\"][\"dur\"]\nfor name in NAMES:\n    print(\"  %-10s 自耗时 %5d ms\" % (name, true_excl[name]))\n\nwall_sum = sum(wall_excl.values())\ntrue_sum = sum(true_excl.values())\nneg = sum(1 for v in wall_excl.values() if v < 0)\nprint()\nprint(\"墙钟口径合计 %d ms, duration 口径合计 %d ms, 入口 duration %d ms\"\n      % (wall_sum, true_sum, span[\"entry\"][\"dur\"]))\nprint(\"虚高 %+d ms = %.1f%%, 负数段 %d 段\"\n      % (wall_sum - true_sum, 100.0 * (wall_sum - true_sum) / true_sum, neg))\n\norder_by_wall = sorted(span, key=lambda n: span[n][\"wall_start\"])\ninv = sum(1 for n, p in PARENT.items() if span[n][\"wall_start\"] < span[p][\"wall_start\"])\nprint()\nprint(\"按墙钟起时刻排序: %s\" % \" -> \".join(order_by_wall))\nprint(\"子 span 早于父 span 出现的次数: %d\" % inv)\n",
+      "codeLang": "python",
+      "tips": [
+        "只信 duration：自耗时用「父 duration - 子 duration」算，四段加起来必须等于入口 duration（900 = 200+100+100+500），这是唯一能自检的口径。",
+        "墙钟只用于排序展示；真要跨机排序就先对时（NTP/PTP），几百毫秒的偏移足以让时间条画反。",
+        "拿一次真实请求做验收：各段自耗时求和与入口 duration 差超过 1%，就说明有台机器的钟没对。"
+      ],
+      "pitfalls": [
+        "用「子 span 开始 - 父 span 开始」当父的自耗时：偏移 120/-45/+380ms 时直接算出 -115ms 的负数段，面板上的时间条画反。",
+        "把 span 里的 start 当绝对时间做全局排序：子调用排到父调用前面（实测 1 处倒挂），排障时误以为「下游先发起、上游后到」。",
+        "把时间不准归因于采样或上报延迟，去调采样率：那是常数偏移，不是抖动，调完一点变化都没有。"
+      ]
+    },
+    {
+      "title": "线程池里 thread-local 是空值：800 个任务丢 800 个",
+      "body": "traceId 存在 ThreadLocal / MDC 里，本质是「当前线程的上下文」。线程池把任务交给另一个线程执行，local 不会跟着过去，任务里读到的就是 None。\n\n复现：200 条请求 x 每请求 4 个任务 = 800 个任务，4 个 worker。只在请求线程设 `_local.trace_id`，800 个任务丢 800 个（**100.0%**，一个都没活下来）；提交时把 traceId 当参数传下去，丢 0 个；用装饰器包装任务、但 4 个提交点里漏了 1 个（某个服务自建了 executor），丢 200 个（25.0%）。\n\n第二种形态最难查：25% 的日志行没有 traceId，面板上看起来「少了一个服务」，实际是任务在 worker 里空跑几百毫秒后才写日志。`@Async`、定时任务、消息消费、Netty 回调都是同一个洞——凡是「提交」这个动作，就得配一次上下文搬运，没有第三条路。",
+      "code": "\"\"\"最小复现: thread-local 不会跟着任务进线程池。\"\"\"\nimport threading\nfrom concurrent.futures import ThreadPoolExecutor\n\nREQS = 200\nFANOUT = 4\nWORKERS = 4\n_local = threading.local()\npool = ThreadPoolExecutor(max_workers=WORKERS)\n\n\ndef read_local(_):\n    \"\"\"任务体自己去读 thread-local —— 拷不过去就永远是 None。\"\"\"\n    return getattr(_local, \"trace_id\", None)\n\n\ndef with_arg(tid):\n    return tid\n\n\nlost_a = 0\nlost_b = 0\nlost_c = 0\nfor r in range(REQS):\n    tid = \"t-%04d\" % r\n    _local.trace_id = tid\n    # A: 直接把任务丢进池子, 任务体在 worker 线程里读 local\n    lost_a += sum(1 for f in [pool.submit(read_local, i) for i in range(FANOUT)]\n                  if f.result() != tid)\n    # B: 提交时把 traceId 当参数传下去\n    lost_b += sum(1 for f in [pool.submit(with_arg, tid) for _ in range(FANOUT)]\n                  if f.result() != tid)\n    # C: 4 个提交点里漏包 1 个(那个服务自建 executor, 直接 submit 原始任务)\n    lost_c += sum(1 for f in [pool.submit(with_arg, tid) for _ in range(FANOUT - 1)]\n                  if f.result() != tid)\n    lost_c += sum(1 for f in [pool.submit(read_local, i) for i in range(1)]\n                  if f.result() != tid)\n\npool.shutdown()\ntotal = REQS * FANOUT\nprint(\"请求 %d 条, 每请求 %d 个任务, 线程池 workers=%d\" % (REQS, FANOUT, WORKERS))\nprint(\"任务总数 %d\" % total)\nprint()\nprint(\"A 只设 thread-local     丢失 %4d/%d = %5.1f%%\" % (lost_a, total, 100.0 * lost_a / total))\nprint(\"B 提交时传参            丢失 %4d/%d = %5.1f%%\" % (lost_b, total, 100.0 * lost_b / total))\nprint(\"C 包装但漏 1 个提交点   丢失 %4d/%d = %5.1f%%\" % (lost_c, total, 100.0 * lost_c / total))\nprint()\nprint(\"A 的失败形态: 任务里 trace_id=None, 日志行没有 traceId 字段, 与上一层对不上\")\n",
+      "codeLang": "python",
+      "tips": [
+        "上下文要么显式当参数传，要么在提交点统一包装（装饰器 / TaskDecorator / Agent）；只设 ThreadLocal 不包装，丢失率是 100%。",
+        "验收看「日志行里 traceId 为空的占比」，而不是「代码里有没有 set」：set 了没人读，报表上一片绿。",
+        "把所有提交点列成清单逐个打勾（线程池、定时任务、消息消费、回调），漏一个就漏掉那一路 25% 的日志。"
+      ],
+      "pitfalls": [
+        "以为 MDC 是全局变量：它是 ThreadLocal，换线程就是另一个 MDC，800 个任务里 800 个读到 None。",
+        "只给主线程池加了包装、某服务自建了 executor：25% 的日志行没有 traceId，链路显示少一个服务，却查不出为什么。",
+        "在任务体里 new 一个 traceId 兜底：日志有了 id，但和上游对不上，比空着更难查，因为它骗过了「有没有 traceId」这项检查。"
+      ]
+    },
+    {
+      "title": "头部 1% 采样只留下 1/52 条慢请求：这时候该换尾部采样",
+      "body": "链路追踪的成本随 span 数线性涨，于是默认开 1% 头部采样。问题在于**头部采样按请求进入时的随机位砍，与这条请求最后是不是慢、有没有报错完全无关**。\n\n10,000 条请求、每条 8 个 span：全量 80,000 行；慢请求（>=2,000ms）52 条（0.52%）。头部 1%：留 100 条 trace / 800 行，慢请求只留下 1 条，覆盖 1.9%——用户报障时，51/52 的概率你调不出那条 trace。\n\n尾部采样（先在内存里缓冲，按 duration / 错误 / 染色决定留不留）：留 151 条 trace / 1,208 行，慢请求 52/52（100%），存储只是头部的 1.51 倍。\n\n反转条件要写清楚：单体应用只有一段调用栈，一个 request id 就够，不需要 traceId；QPS 高到尾部缓冲吃内存、或者只想知道「哪个接口变慢了」，就该回到头部采样 + 延迟直方图——出问题时先动的是延迟分位数，trace 只是事后补证。",
+      "code": "\"\"\"头部 1% 采样 vs 尾部采样: 用户报的那条慢请求在不在样本里。\"\"\"\nimport random\n\nN = 10000\nSPANS = 8\nSEED = 7\nSLOW_MS = 2000\n\nrandom.seed(SEED)\nreqs = []\nfor i in range(N):\n    slow = random.random() < 0.005\n    dur = random.randint(SLOW_MS, 9000) if slow else random.randint(20, 400)\n    reqs.append((i, dur, slow))\n\nslow_n = sum(1 for _, _, s in reqs if s)\nprint(\"请求 %d 条, 每条 %d 个 span, 慢请求(>=%dms) %d 条 = %.2f%%\"\n      % (N, SPANS, SLOW_MS, slow_n, 100.0 * slow_n / N))\nprint(\"全量落库: %d span 行\" % (N * SPANS))\n\nhead = [r for r in reqs if r[0] % 100 == 0]\nhead_slow = sum(1 for _, _, s in head if s)\nprint()\nprint(\"头部 1%%: 留 %d 条 trace = %d 行, 其中慢请求 %d/%d = %.1f%%\"\n      % (len(head), len(head) * SPANS, head_slow, slow_n, 100.0 * head_slow / slow_n))\n\ntail = [r for r in reqs if r[2] or r[0] % 100 == 0]\ntail_slow = sum(1 for _, _, s in tail if s)\nprint(\"尾部策略(慢/错必留 + 其余 1%%): 留 %d 条 trace = %d 行, 慢请求 %d/%d = %.1f%%\"\n      % (len(tail), len(tail) * SPANS, tail_slow, slow_n, 100.0 * tail_slow / slow_n))\n\nprint()\nprint(\"存储代价: 尾部 %d 行 / 头部 %d 行 = %.2f 倍\" % (len(tail) * SPANS, len(head) * SPANS,\n                                                 len(tail) / len(head)))\nprint(\"头部采样漏掉的慢请求: %d 条 (用户报障时就落在这 %d 条里)\"\n      % (slow_n - head_slow, slow_n - head_slow))\n",
+      "codeLang": "python",
+      "tips": [
+        "头部采样按随机位砍，与「慢/错」无关：1% 下 52 条慢请求只留 1 条（1.9%），排障基本靠运气。",
+        "尾部采样把「慢于阈值 / 有错误 / 被染色」的 trace 全留、其余按 1%：本例存储 1.51 倍，慢请求覆盖 100%。",
+        "先判断该不该上链路追踪：单体应用一个 request id 就够；只有跨服务、需要还原调用路径时才值得付这份成本。"
+      ],
+      "pitfalls": [
+        "默认 1% 头部采样就上线，然后对外承诺「任何请求都能追」：51/52 的慢请求查不到，被当成「追踪没生效」。",
+        "为了查得到直接开到 100%：一万条请求就是 80,000 行 span，成本随流量线性涨，最后被迫降回来。",
+        "只按 traceId 建索引、不看 duration 分布：日志搜得到，但「哪条慢」还得一条条翻。"
+      ]
+    },
+    {
+      "title": "三个真会犯的错：日志漏字段、超时不收敛、灰度实例没接 SDK",
+      "body": "**错误一：MDC 里有值，日志 pattern 里没字段。** 800 行日志、MDC 有值 800/800 行，pattern 是 `%msg`，带 `trace=` 的行 0 行；改成 `%msg trace=%X{tid}` 才 800 行。表现为「链路追踪已上线」却 grep 一条都搜不到。\n\n**错误二：超时预算不往下收敛。** 网关超时 3,000ms，order 调 inventory 还是默认的 10,000ms、重试 2 次。db 卡住时一次请求跑 3x10,000 = 30,000ms：网关在 3,000ms 就返回超时，后面 27,000ms 没人取消，trace 里多出 3 个孤儿 span（父 span 已结束）。按剩余预算收敛成 900ms x 3 次：2,700ms 结束，孤儿 0 个。\n\n**错误三：灰度实例没接 SDK。** 10 个实例里 2 个灰度没装 agent，每实例 100 条请求：inventory 的 span 覆盖 800/1,000（80.0%），这 200 条 trace 在面板上显示成「请求没到 inventory」，实际是没上报。\n\n三个错误的共同点：配置到底对全链路生效还是只对某个实例生效，没人验过。上线前逐项确认三件事——pattern 里有 traceId 字段、超时逐层收敛、灰度实例也装了 agent。",
+      "code": "\"\"\"三个真会犯的错: 日志 pattern 漏 traceId、超时预算不收敛、灰度实例没接 SDK。\"\"\"\n\n# ---------- 错误一 ----------\nROWS = 800\nmdc_rows = ROWS\n\n\ndef emit(rows, pattern):\n    out = []\n    for i in range(rows):\n        msg = \"order created id=t%04d\" % i\n        out.append(msg + (\" trace=t%04d\" % i if \"trace\" in pattern else \"\"))\n    return out\n\n\nbad = emit(ROWS, \"%msg\")\ngood = emit(ROWS, \"%msg trace=%X{tid}\")\nprint(\"错误一: MDC 有值 %d/%d 行, pattern=%%msg -> 带 trace= 的行 %d 行\"\n      % (mdc_rows, ROWS, sum(1 for l in bad if \"trace=\" in l)))\nprint(\"        改成 %%msg trace=%%X{tid} -> 带 trace= 的行 %d 行\"\n      % sum(1 for l in good if \"trace=\" in l))\n\n# ---------- 错误二 ----------\nENTRY = 3000        # 网关超时\nPER_ATTEMPT = [(10000, 2), (900, 2)]\nprint()\nprint(\"错误二: 网关超时 %d ms, 下游 db 卡死不吃超时以外的预算\" % ENTRY)\nfor timeout, retries in PER_ATTEMPT:\n    attempts = retries + 1\n    spent = timeout * attempts\n    orphan = sum(1 for k in range(1, attempts + 1) if k * timeout > ENTRY)\n    print(\"  单次超时 %5d ms x %d 次 = 总工时 %6d ms, 网关放弃后仍在跑 %5d ms, 孤儿 span %d 个\"\n          % (timeout, attempts, spent, max(0, spent - ENTRY), orphan))\n\n# ---------- 错误三 ----------\nINST = 10\nGRAY = 2\nREQS = 1000\nper_inst = REQS // INST\nmissing = per_inst * GRAY\nprint()\nprint(\"错误三: %d 个实例里 %d 个是灰度(未接 agent), 每实例 %d 条请求\" % (INST, GRAY, per_inst))\nprint(\"  inventory 的 span 覆盖 %d/%d = %.1f%%, 缺 span 的 trace %d 条\"\n      % (REQS - missing, REQS, 100.0 * (REQS - missing) / REQS, missing))\nprint(\"  这 %d 条会被面板显示成「请求没到 inventory」, 实际是没上报\" % missing)\n",
+      "codeLang": "python",
+      "tips": [
+        "上线前逐项验收：日志 pattern 里有 traceId 字段、超时逐层收敛（每层小于父层剩余预算）、灰度实例也装了 agent。",
+        "超时收敛式：单次超时约为父剩余预算 / (重试次数 + 1) 再减去网络余量；3,000ms 预算、2 次重试就给 900ms。",
+        "灰度实例的 span 缺失在面板上和「请求没到下游」长得一模一样，先核对实例清单，再改代码。"
+      ],
+      "pitfalls": [
+        "MDC 设了、pattern 忘了：800 行日志里 0 行带 traceId，上线两周无人发现，因为没人真的 grep 过。",
+        "只改了一个服务的超时、下游还是默认 10,000ms：网关 3,000ms 就断，后面 27,000ms 空转，留下 3 个孤儿 span 和一份没人看的耗时。",
+        "把「面板上没有 inventory」当路由问题查半天：2/10 灰度实例没装 agent，200 条 trace 缺 span，代码一行没错。"
+      ]
+    }
+  ]
+}

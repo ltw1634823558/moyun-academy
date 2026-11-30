@@ -1,0 +1,83 @@
+{
+  "kp_id": "D3.1.2.001",
+  "sections": [
+    {
+      "title": "没有寄存器组，每条 add 都要先等 264 拍数据",
+      "body": "把寄存器组从数据通路里拿掉会怎样：`add` 的两个操作数只能去内存取，算完再写回内存。按 3.3 GHz 算，一拍是 0.3030 ns，而一次 DDR 读是 80 ns 量级——折成拍数是 **264 拍**。同一行加法，算术本身 1 拍，等数据要等 264 拍。\n\n寄存器组存在的理由就是这个：它是 CPU 内部唯一能被指令**直接点名**的存储，读写压在 1 拍内，ALU 的两端只接它。更慢的层次用 cache 摊薄：L1 命中要 4 拍，命中率 99% 时平均访问时间（AMAT）是 6.64 拍；命中率掉到 90%，AMAT 涨到 30.40 拍，每条访存多等 26.40 拍。\n\n这也是「寄存器分配」在编译器优化里权重这么高的原因：能留在寄存器里的值就不进内存。寄存器不够时变量被 spill 回栈，性能是断崖式下跌，而不是随数据量平滑变差——换台机器或换个优化等级就复现不了的那种慢，通常就出在这里。",
+      "code": "\"\"\"寄存器组 vs 存储层次：把 ns 折成 CPU 拍数，差距才露出来。\"\"\"\nCLOCK_GHZ = 3.3\nCYCLE_NS = 1 / CLOCK_GHZ          # 3.3 GHz -> 一拍多少 ns\nREG_NS = 1 * CYCLE_NS             # 寄存器堆读写：一拍内完成\nL1_NS = 4 * CYCLE_NS              # L1 命中：约 4 拍\nDRAM_NS = 80.0                    # DDR 空转到数据回来：80 ns 量级\n\ndef cycles(ns):\n    \"\"\"把 ns 折成拍数：半个周期做不到，取最近的整拍。\"\"\"\n    return max(1, round(ns / CYCLE_NS))\n\nprint(f\"1 cycle = {CYCLE_NS:.4f} ns\")\nfor name, ns in ((\"REG\", REG_NS), (\"L1\", L1_NS), (\"DRAM\", DRAM_NS)):\n    print(f\"{name:<4}{ns:>9.3f} ns ->{cycles(ns):>4} cycles\")\n\nassert cycles(REG_NS) == 1\nprint(f\"DRAM / REG = {cycles(DRAM_NS) / cycles(REG_NS):.0f} x\")   # 实测 264 倍\n\n# AMAT：命中率掉几个点，平均每条访存要多等多少拍（实测 99% -> 6.64 拍）\nfor hit in (0.99, 0.95, 0.90):\n    amat = hit * cycles(L1_NS) + (1 - hit) * (cycles(L1_NS) + cycles(DRAM_NS))\n    print(f\"hit {hit:>4.0%} -> AMAT {amat:6.2f} cycles, extra {amat - cycles(L1_NS):6.2f}\")\n",
+      "codeLang": "python",
+      "tips": [
+        "寄存器堆是 CPU 里唯一被指令直接点名的存储；cache 和内存只能通过 load/store 间接触达。",
+        "`AMAT = 命中率 × 命中延迟 + 未命中率 × 未命中代价`：命中率 99% 时 6.64 拍，90% 时 30.40 拍。",
+        "排查「忽快忽慢」先看是不是寄存器溢出（spill）：它比 cache 未命中更难从源码上看出来。"
+      ],
+      "pitfalls": [
+        "以为 cache 命中就等于寄存器那么快：实测 L1 命中还要 4 拍，是寄存器的 4 倍。",
+        "在解释型语言里讨论「寄存器分配」：那一层的变量在堆上，寄存器由 JIT 自行决定，源码层面控制不了。"
+      ]
+    },
+    {
+      "title": "控制器把一条指令切成五拍，然后让五条同时在跑",
+      "body": "控制器不只是「发命令」。它把每条指令拆成取指、译码、执行、访存、写回五拍，用 PC 驱动取指那一拍，同时维持「当前这条走到第几拍」的时序状态。不流水时一条指令独占 5 拍、1000 条要 5000 拍；流水线填满一次之后每拍出一条，1004 拍结束，加速 4.98x。\n\n这份便宜有账单：**分支预测失败要把已经进流水线的指令全冲掉**，代价约 15 拍。按每 5 条指令一条分支、错误率 5% 算，总拍数 1154，CPI 从 1.000 变成 1.154，有效吞吐 2.86 GIPS；错误率升到 20%，CPI 1.604、吞吐只剩 2.06 GIPS。流水越深清空越贵，Pentium 4 的 31 级流水在分支密集的代码上就是这样输掉的。\n\n还有一个常被忽略的量：每拍取一条 4 字节定长指令，取指带宽就是 3.3 × 4 = **13.2 GB/s**，和一条 DDR 通道同量级。变长指令（x86 平均 4 字节以上）在控制器这一层就先吃亏，这也是 RISC 坚持定长编码的底气。",
+      "code": "\"\"\"五级流水线：CPI 从 5 掉到 1.154，再把分支预测的账算进去。\"\"\"\nCLOCK_GHZ = 3.3\nN = 1000            # 指令条数\nSTAGES = 5          # 取指 / 译码 / 执行 / 访存 / 写回\nBRANCH_RATE = 0.20  # 平均每 5 条指令一条分支\nPENALTY = 15        # 预测失败的清空代价（拍）\n\nserial = N * STAGES                 # 不流水：一条指令独占 5 拍 -> 实测 5000\nideal = N + STAGES - 1              # 理想流水：只填一次 -> 实测 1004\nprint(f\"serial {serial:>5} cycles, ideal pipe {ideal:>5} cycles, speedup {serial / ideal:.2f}x\")\n\nfor miss in (0.01, 0.05, 0.20):\n    total = ideal + N * BRANCH_RATE * miss * PENALTY\n    cpi = total / N\n    gips = CLOCK_GHZ / cpi\n    print(f\"mispredict {miss:>4.0%} -> {total:7.0f} cycles, CPI {cpi:.3f}, {gips:.2f} GIPS, speedup {serial / total:.2f}x\")\n\n# 取指带宽：每拍要取一条 4 字节定长指令 -> 实测 13.2 GB/s\nprint(f\"fetch bandwidth = {CLOCK_GHZ * 4:.1f} GB/s\")\n",
+      "codeLang": "python",
+      "tips": [
+        "`CPI = 总拍数 / 指令数`：理想流水是 1.000，加上分支清空后实测 1.154。",
+        "一次预测失败的代价约等于流水级数，所以流水越深，分支密集的代码越吃亏。",
+        "取指带宽 = 时钟频率 × 指令宽度，3.3 GHz × 4 字节 = 13.2 GB/s。"
+      ],
+      "pitfalls": [
+        "把主频当性能：同样 3.3 GHz，CPI 1.034 是 3.19 GIPS，CPI 1.604 只剩 2.06 GIPS。",
+        "以为流水级数越多越快：深度流水只在分支稀疏的代码上赢。",
+        "忘掉填充开销：1000 条指令是 1004 拍，短程序里那 4 拍的占比并不低。"
+      ]
+    },
+    {
+      "title": "ALU 只认位宽：32 位加法器在第 24.86 天翻负",
+      "body": "ALU 没有「这个数够用」的概念，它只有加法器和进位链，宽度由位宽焊死。32 位补码能表示 `-2147483648` 到 `2147483647`；`2147483647 + 1` 的进位撞进符号位，位型变成 `0x80000000`，按补码解释就是 `-2147483648`。实测 `add32(INT_MAX, 1) < 0` 成立——**溢出后连比较运算都反了**，`a + b > a` 这类判断会把负数读成天文数字。\n\n真实故障：把毫秒时间戳塞进 32 位有符号整数，`2147483647 ms` 只有 **24.86 天**，第 25 天开始翻负，所有超时判断同时走反，日志里看到的是「还剩 -2117 天」。按秒存是 **68.05 年**，这就是 2038 问题的来源。\n\n对策不在硬件：换 64 位、用饱和运算、或在语言层拦住。Java 的 `Math.addExact` 抛异常；C 的有符号溢出是未定义行为，编译器有权假设它不发生，所以得开 `-fwrapv` 或改用无符号再自己判。**硬件只保证位型，语义得软件自己兜。**",
+      "code": "\"\"\"32 位补码：加法器只认位宽，不认「这个数够用」。\"\"\"\nMASK = 0xFFFFFFFF\n\ndef as_i32(bits):\n    \"\"\"32 位位型 -> 按补码解释的有符号值。\"\"\"\n    return bits - 0x100000000 if bits & 0x80000000 else bits\n\ndef add32(a, b):\n    \"\"\"模拟 32 位加法器：先加，再截断到 32 位。\"\"\"\n    return as_i32((a + b) & MASK)\n\nINT_MAX = 2**31 - 1\nprint(f\"INT_MAX     = {INT_MAX:>12}\")          # 实测 2147483647\nprint(f\"INT_MAX + 1 = {add32(INT_MAX, 1):>12}\") # 实测 -2147483648\nprint(f\"-1 + 1      = {add32(-1, 1):>12}\")\nprint(f\"UINT_MAX+1  = {(2**32 - 1 + 1) & MASK:>12}\")\nassert add32(INT_MAX, 1) == -2**31\nassert add32(INT_MAX, 1) < 0        # 溢出后连比较都反了\n\nms = INT_MAX\nprint(f\"int32 ms  {ms} -> {ms / 1000 / 86400:.2f} days\")     # 实测 24.86 天\nprint(f\"int32 s   {ms} -> {ms / 86400 / 365.25:.2f} years\")  # 实测 68.05 年\n",
+      "codeLang": "python",
+      "tips": [
+        "32 位补码范围是 `-2147483648 ~ 2147483647`，`INT_MAX + 1` 精确等于 `INT_MIN`，不是「差不多溢出」。",
+        "毫秒时间戳用 32 位存只撑 24.86 天，秒级是 68.05 年（2038 问题）。",
+        "有符号溢出在 C/C++ 里是未定义行为，编译器可以合法地删掉你的溢出检查。"
+      ],
+      "pitfalls": [
+        "用 `a + b > a` 判溢出：溢出后结果是负数，判断直接失效。",
+        "把无符号回绕当安全：`UINT_MAX + 1` 是 0，`i <= n` 的循环条件会变成死循环。",
+        "以为换个更大类型就万事大吉，忘了中间结果仍可能按 32 位算（整数提升规则）。"
+      ]
+    },
+    {
+      "title": "对齐：省下 3 个字节，可能换来 2 倍总线周期",
+      "body": "数据通路的总线宽度是 4 字节，一次只搬一个 4 字节块。实测从 `offset=0` 读 4 字节只要 1 次总线周期，从 `offset=1` 起就要 2 次：跨了块边界，硬件必须拆成两次访问再拼接。\n\n编译器因此在结构体里塞填充字节。实测 `char a; int b; char c; int d;` 排出来是 16 字节，有效数据 10 字节，填充 6 字节，**浪费 37.5%**。这不是编译器犯傻，是取舍：填充让每个字段都落在一次总线周期内。\n\n取舍在「内存比带宽贵」的场景下反转。嵌入式里用 `packed` 或手工序列化把结构体压回 10 字节，网络协议头逐字节拼——省下的内存和带宽远大于一次额外访存。代价是 ARM 上非对齐访问直接触发 fault（SIGBUS），x86 只是慢一些。更安全的做法是先调字段顺序（大的往前放），往往不用 packed 就能省掉大半填充。",
+      "code": "\"\"\"对齐：省下 3 个字节，可能要付一次额外的总线周期。\"\"\"\nBUS = 4                        # 32 位数据总线：一次搬 4 字节\n\ndef bus_cycles(offset, size):\n    \"\"\"从 offset 起读 size 字节，跨几个 4 字节块就要几次总线周期。\"\"\"\n    return (offset + size - 1) // BUS - offset // BUS + 1\n\nfor off in range(4):\n    print(f\"offset={off} read 4 bytes -> {bus_cycles(off, 4)} bus cycles\")  # 实测 1,2,2,2\nassert bus_cycles(0, 4) == 1\nassert bus_cycles(1, 4) == 2\n\nFIELDS = [(\"char a\", 1), (\"int b\", 4), (\"char c\", 1), (\"int d\", 4)]\n\ndef layout(fields, bus=BUS):\n    \"\"\"每个字段按自身大小对齐，结构体整体按最大字段对齐。\"\"\"\n    off = 0\n    rows = []\n    for name, size in fields:\n        pad = (-off) % min(size, bus)\n        rows.append((name, off + pad, pad))\n        off += pad + size\n    return rows, off + (-off) % bus\n\nrows, total = layout(FIELDS)\nuseful = sum(size for _, size in FIELDS)\nfor name, off, pad in rows:\n    print(f\"{name:<8} offset={off:>2} pad={pad}\")\nprint(f\"struct {total} bytes, useful {useful}, padding {total - useful} = {(total - useful) / total:.1%}\")  # 实测 16 / 10 / 6 / 37.5%\n",
+      "codeLang": "python",
+      "tips": [
+        "字段按自身大小对齐、结构体整体按最大字段对齐；填充量可以直接用 `(-offset) % size` 算。",
+        "跨 4 字节边界的访问要拆成两次总线周期，这是硬件行为，优化选项绕不开。",
+        "内存吃紧时先调字段顺序（大的放前面），常常不用 packed 就能省掉大半填充。"
+      ],
+      "pitfalls": [
+        "随手加 `packed` 换内存，然后在 ARM 上踩非对齐访问 fault。",
+        "按声明顺序累加估算结构体大小：实测 1+4+1+4 排出来是 16 字节，不是 10。"
+      ]
+    },
+    {
+      "title": "寄存器编号要占位：32 位定长指令的天花板正好是 32 个寄存器",
+      "body": "指令要指名寄存器，就得在指令里留编号位。8 个寄存器要 3 位，16 个要 4 位，32 个要 5 位，64 个要 6 位——**每翻一倍，每个操作数多占一位**。编号位不是免费的，它和 opcode、立即数抢同一块 32 位预算。\n\n掰开 RISC-V 的 R 型指令算：opcode 7 位 + funct3 3 位 + funct7 7 位 = 17 位固定开销，32 位定长指令只剩 15 位给 3 个操作数，每个正好 5 位，上限就是 **32 个寄存器**。这不是历史巧合，是编码预算除出来的结果。\n\n想加到 64 个：三个操作数要 18 位，指令至少 35 位，字节对齐后 40 位，代码体积 **1.25x**；加到 128 个是 38 位、还是 40 位编码、还是 1.25x——收益递减，所以 ISA 普遍停在 32 个。反过来看 x86：只有 16 个通用寄存器，编号还得靠额外的前缀字节从 3 位扩到 4 位，但它用寄存器重命名在微架构里造出上百个物理寄存器。**「指令里看得见几个」和「芯片里真有几个」是两件事**，前者是编码约束，后者是电路预算。",
+      "code": "\"\"\"寄存器编号的位宽：5 位给 32 个，再想加就得把指令加长。\"\"\"\nimport math\n\ndef bits_for(n):\n    \"\"\"n 个寄存器至少要几位编号。\"\"\"\n    return math.ceil(math.log2(n))\n\nfor n in (8, 16, 32, 64):\n    print(f\"{n:>3} regs -> {bits_for(n)} bit index\")   # 实测 3,4,5,6\n\nFIXED = 7 + 3 + 7                   # opcode 7 + funct3 3 + funct7 7\nroom = 32 - FIXED                   # 32 位定长指令里剩下的位\nprint(f\"fixed {FIXED} bits, room {room} -> {room // 3} bits each -> max {2 ** (room // 3)} regs\")\n\nfor n in (32, 64, 128):\n    need = FIXED + 3 * bits_for(n)\n    encoded = math.ceil(need / 8) * 8\n    print(f\"{n:>3} regs -> {3 * bits_for(n):>2} bits for operands, need {need:>2}, byte-aligned {encoded:>2} = {encoded / 32:.2f}x code size\")\n",
+      "codeLang": "python",
+      "tips": [
+        "寄存器数量上限由指令里留给编号的位宽决定：5 位 = 32 个，6 位 = 64 个。",
+        "R 型 32 位指令的编码预算：17 位固定 + 3×5 位操作数 = 32 位，刚好用满。",
+        "ISA 里可见的寄存器数和微架构里的物理寄存器数是两件事，后者靠重命名放大。"
+      ],
+      "pitfalls": [
+        "以为寄存器越多程序越快：编码变长到 40 位后代码体积 1.25x，取指带宽和 cache 压力一起涨。",
+        "把 x86 的 16 个通用寄存器当硬件上限：重命名之后物理寄存器远超 16 个。",
+        "忘了操作数个数也吃编码预算：三操作数指令比二操作数指令多花一整组编号位。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.9.12.001",
+  "sections": [
+    {
+      "title": "先动的是未转义字符计数，不是错误率",
+      "body": "出问题时第一个动的指标不是 5xx，是**未转义字符的计数**：审计日志里 `<script` 出现的条数、WAF 的命中数、以及同一段 HTML 在多个用户页面上重复出现。机制在这里——转义不是一个函数，是一张「槽位 × 规则」的表：同一个字节落在文本节点、双引号属性、JS 字符串里，危险字符完全不同。\n\n三串 payload 打三套转义，12 个组合的数字是：不转义 **3/3 逃逸**；`html.escape(quote=False)` 在 3 个上下文里**逃逸 2 个**（属性和 JS 字符串都穿了）；`quote=True` 逃逸 0 但**值失真 1 个**——`&#x27;` 在 `<script>` 里浏览器不解实体，用户看到字面量；按上下文定制才是 0 逃逸、0 失真。\n\n属性那格最像事故：`<input value=\"{{v}}\">` 用 `quote=False` 渲染 `\" onmouseover=\"alert(1)`，得到 `<input value=\"\" onmouseover=\"alert(1)\">`——属性里凭空多出 **2 个**引号，值被提前关掉，后面成了新属性。同一个函数在文本节点里完全正确，这就是「统一在入口转义一遍」必然翻车的原因：入口不知道值最终落在哪个槽位。",
+      "code": "\"\"\"同一串 payload, 三种输出上下文, 四套转义: 数逃逸与值失真。\"\"\"\nimport html\n\nPAYLOADS = [\n    (\"text\", \"<script>alert(1)</script>\"),\n    (\"attr\", '\" onmouseover=\"alert(1)'),\n    (\"js\", \"');alert(1)//\"),\n]\n\n\ndef esc_text(v):\n    \"\"\"文本节点: 只挡 < > &。\"\"\"\n    return html.escape(v, quote=False)\n\n\ndef esc_attr(v):\n    \"\"\"双引号属性: 还要挡两个引号。\"\"\"\n    return html.escape(v, quote=True)\n\n\ndef esc_js(v):\n    \"\"\"JS 单引号字符串: 挡反斜杠与单引号, < 编码成 x3c 躲开 </script>。\"\"\"\n    out = []\n    for ch in v:\n        if ch in \"\\\\'\":\n            out.append(\"\\\\\" + ch)\n        elif ch == \"<\":\n            out.append(\"\\\\x3c\")\n        else:\n            out.append(ch)\n    return \"\".join(out)\n\n\ndef esc_none(v):\n    return v\n\n\nBY_CTX = {\"text\": esc_text, \"attr\": esc_attr, \"js\": esc_js}\nESCAPERS = [(\"不转义\", esc_none), (\"escape(q=False)\", esc_text),\n            (\"escape(q=True)\", esc_attr), (\"按上下文定制\", None)]\n\n\ndef broke_js(rendered):\n    \"\"\"JS 字符串里扫未转义的单引号与 <。\"\"\"\n    i = 0\n    while i < len(rendered):\n        ch = rendered[i]\n        if ch == \"\\\\\":\n            i += 2\n            continue\n        if ch == \"'\" or ch == \"<\":\n            return True\n        i += 1\n    return False\n\n\ndef broke(ctx, rendered):\n    if ctx == \"text\":\n        return \"<\" in rendered\n    if ctx == \"attr\":\n        return '\"' in rendered\n    return broke_js(rendered)\n\n\ndef js_unescape(s):\n    \"\"\"把 esc_js 写下的转义还原, 模拟 JS 引擎读到的字符串值。\"\"\"\n    out = []\n    i = 0\n    while i < len(s):\n        if s[i] == \"\\\\\" and i + 1 < len(s):\n            nxt = s[i + 1]\n            if nxt == \"x\" and len(s[i + 2:i + 4]) == 2:\n                out.append(chr(int(s[i + 2:i + 4], 16)))\n                i += 4\n                continue\n            out.append(nxt)\n            i += 2\n            continue\n        out.append(s[i])\n        i += 1\n    return \"\".join(out)\n\n\ndef intact(ctx, rendered, payload):\n    \"\"\"值还能原样回来吗: 文本/属性上浏览器解实体, script 里不解实体。\"\"\"\n    seen = js_unescape(rendered) if ctx == \"js\" else html.unescape(rendered)\n    return seen == payload\n\n\nprint(\"%-16s %-5s %-5s %-6s %s\" % (\"转义函数\", \"上下文\", \"逃逸\", \"值失真\", \"渲染结果\"))\nstat = {}\nfor ctx, payload in PAYLOADS:\n    for name, fn in ESCAPERS:\n        out = (fn or BY_CTX[ctx])(payload)\n        b = broke(ctx, out)\n        ok = intact(ctx, out, payload)\n        s = stat.setdefault(name, [0, 0])\n        s[0] += b\n        s[1] += (not ok)\n        print(\"%-16s %-5s %-5s %-6s %s\" % (name, ctx, \"YES\" if b else \"no\",\n                                           \"no\" if ok else \"YES\", out))\n\nprint()\nfor name, _ in ESCAPERS:\n    b, d = stat[name]\n    print(\"%s: 3 个上下文里逃逸 %d 个, 值失真 %d 个\" % (name, b, d))\n\nbad = '<input value=\"%s\">' % esc_text('\" onmouseover=\"alert(1)')\ngood = '<input value=\"%s\">' % esc_attr('\" onmouseover=\"alert(1)')\nprint()\nprint(\"属性上下文 quote=False ->\", bad)\nprint(\"属性上下文 quote=True  ->\", good)\nprint(\"属性里多出来的引号: quote=False %d 个, quote=True %d 个\"\n      % (bad.count('\"') - 2, good.count('\"') - 2))",
+      "codeLang": "python",
+      "tips": [
+        "转义发生在**出口**、按槽位选规则：文本节点挡 `< > &`；双引号属性还要挡两个引号；JS 字符串要挡引号和反斜杠，并把 `<` 编码以躲开 `</script>`。",
+        "自检口径写成一对数：逃逸数与值失真数，两个都是 0 才算对。只看「结果里有没有 `&lt;`」会漏掉属性和 JS 两个槽位。",
+        "`html.escape(quote=True)` 塞进 `<script>` 里不算漏洞但算 bug：脚本里不还原实体，值是错的，功能静默坏掉。"
+      ],
+      "pitfalls": [
+        "在入口统一 `html.escape` 一遍，模板里所有变量直接输出：属性上下文里用的其实是 `quote=False`，实测 3 个上下文逃逸 2 个。",
+        "测试用例只有 `alert(1)` 一种：它要靠 `<` 触发，而属性槽位的 payload 是 `\" onmouseover=`、JS 槽位是 `');alert(1)//`，用例里没有就永远测不出来。",
+        "把「没被 XSS」当成「转义对了」：`&#x27;` 这类实体在脚本里不还原，安全上没事、功能上是错的，回归测试才暴露。"
+      ]
+    },
+  {
+    "title": "一次性令牌挡重放，原子核销才挡并发",
+    "body": "令牌挡的是「攻击者的页面拿不到这枚值」，不是「这枚值不能被重复用」。实测：同一枚令牌重放 200 次，从不核销的实现通过 **200 次**——服务端只做了一次字符串比较；一次性核销通过 **1 次**、拒绝 **199 次**。差别全在「核销」这一步，不在令牌多长。\n\n第二步才是并发。8 个请求同时提交同一枚令牌：如果「查」与「标记」是两次独立往返（Redis `GET` 再 `SET`），8 个全部通过、**双花 7 次**；换成 `SET NX` 一次往返的原子核销，通过 **1 次**、双花 **0**。真实系统里 7 次双花就是 7 次重复下单，而日志一条异常都没有——每条都写着「令牌校验通过」。\n\n反过来还要算误杀。一个用户开 3 个标签页、提交 3 次全用第一页那枚令牌：成功 1 次、误杀 **2 次（66.67%）**。所以「每次渲染就轮换令牌」这种写法，后退键加重新提交就是 66.67% 的 403，客服工单当天就上来。",
+    "code": "\"\"\"CSRF 令牌: 可复用 / 一次性 / 原子核销, 数重放、双花与误杀。\"\"\"\nREPLAY = 200\nPARALLEL = 8\nTABS = 3\nTOKEN = \"t-1\"\n\n\ndef replay_none(n):\n    \"\"\"只比字符串相等, 从不核销: 同一枚令牌能用 n 次。\"\"\"\n    valid = {TOKEN}\n    return sum(1 for _ in range(n) if TOKEN in valid)\n\n\ndef replay_once(n):\n    \"\"\"查表 + 标记, 顺序执行。\"\"\"\n    used = set()\n    ok = 0\n    for _ in range(n):\n        if TOKEN in used:\n            continue\n        used.add(TOKEN)\n        ok += 1\n    return ok, n - ok\n\n\ndef claim(store, t):\n    \"\"\"等价 SET t 1 NX: 键不存在才写入, 一次往返完成。\"\"\"\n    if t in store:\n        return False\n    store[t] = \"claimed\"\n    return True\n\n\ndef race(n, atomic):\n    \"\"\"n 个请求同时提交同一枚令牌。atomic=False 时查与标记是两次独立往返。\"\"\"\n    store = {}\n    if not atomic:\n        passed = 0\n        for _ in range(n):\n            if TOKEN not in store:\n                passed += 1\n        for _ in range(passed):\n            store[TOKEN] = \"claimed\"\n        return passed\n    return sum(1 for _ in range(n) if claim(store, TOKEN))\n\n\ndef multi_tab(pages, subs):\n    \"\"\"一个用户开 pages 个标签页各拿独立令牌, 提交 subs 次全用同一枚。\"\"\"\n    used = set()\n    ok = 0\n    for _ in range(subs):\n        if TOKEN in used:\n            continue\n        used.add(TOKEN)\n        ok += 1\n    return ok, subs - ok\n\n\nprint(\"重放 %d 次同一枚令牌:\" % REPLAY)\nprint(\"  从不核销   -> 通过 %d 次\" % replay_none(REPLAY))\nok, rej = replay_once(REPLAY)\nprint(\"  一次性核销 -> 通过 %d 次, 拒绝 %d 次\" % (ok, rej))\nprint()\nprint(\"%d 个请求并发提交同一枚令牌:\" % PARALLEL)\nn1 = race(PARALLEL, False)\nn2 = race(PARALLEL, True)\nprint(\"  查与标记分两次往返 -> 通过 %d / %d, 双花 %d 次\" % (n1, PARALLEL, n1 - 1))\nprint(\"  SET NX 原子核销     -> 通过 %d / %d, 双花 %d 次\" % (n2, PARALLEL, n2 - 1))\nprint()\nok, rej = multi_tab(TABS, TABS)\nprint(\"一个用户 %d 个标签页, 提交 %d 次全用同一枚令牌 -> 成功 %d, 误杀 %d (%.2f%%)\"\n      % (TABS, TABS, ok, rej, 100.0 * rej / TABS))\nprint(\"页面重渲染即轮换令牌: 后退 + 重发手里那枚已是旧的 -> 误杀率同样 %.2f%%\"\n      % (100.0 * rej / TABS))",
+    "codeLang": "python",
+    "tips": [
+      "令牌绑会话、有效期跟会话走；要防重放就接受多标签页的误杀，两个目标不能都白拿。",
+      "核销必须是一次往返的原子写（`SET NX`、唯一约束插入、`DELETE ... RETURNING`），`GET` 完再 `SET` 之间就是双花窗口。",
+      "盯两个数：令牌校验失败率、同一枚令牌的成功次数。后者大于 1 就是双花在发生。"
+    ],
+    "pitfalls": [
+      "只比令牌相等、从不核销：重放 200 次全过，对外宣称「已加 CSRF 防护」，实际只剩「攻击者猜不出值」这一层。",
+      "把「查 Redis 再写 Redis」当原子操作：8 个并发全过、7 次双花，日志里每条都是「校验通过」，排障时完全看不出。",
+      "为了更安全每次渲染都轮换令牌：3 个标签页里 2 次误杀，后退重发同样 66.67%，最后被业务逼着关掉校验。"
+    ]
+  },
+  {
+    "title": "SameSite 判的是方法和顶层导航，不是站点",
+    "body": "SameSite 的判据是**方法 + 是否顶层导航**，不是「请求从哪个站点来」。六条跨站请求压三档配置，实测：`None` 6 条全带上 cookie，其中 **5 条**打在写接口上；`Lax` 只有 **2 条**带上（都是顶层导航的 GET），其中 **1 条**打到写接口；`Strict` 0 条带上，代价是「从站外链接点进来要看订单列表」那条正常入口也丢 cookie，**1 条**正常流量直接掉登录态。\n\n缝在 `Lax`：`<img src=/logout>`、iframe 里的 `form GET /del?id=1`、`fetch` 的跨站 POST 都被挡住，唯独「顶层导航 + GET」放行。所以只要有一个写接口接受 GET（`/transfer?amt=100`），`Lax` 就等于没配——攻击者一段 `window.location` 或一个超链接就够了。\n\n还有一条纯配置错：`SameSite=None` 少了 `Secure`，浏览器把这条 cookie **整条丢弃**，6/6 条请求全都没有登录态。上线后的现象是「一部分用户莫名退出登录」，而不是任何 CSRF 告警——这类故障不会在安全扫描里出现。",
+    "code": "\"\"\"SameSite 三档 x 六种跨站请求: 浏览器带不带 cookie, 写接口暴露几条。\"\"\"\n\nCASES = [\n    (\"<img src=/logout>\", \"GET\", False, True),\n    (\"iframe 里 form GET /del?id=1\", \"GET\", False, True),\n    (\"顶层导航 GET /transfer?amt=100\", \"GET\", True, True),\n    (\"自动提交 POST 表单 /transfer\", \"POST\", True, True),\n    (\"fetch POST 简单请求 /transfer\", \"POST\", False, True),\n    (\"站外链接进入 /orders 列表页\", \"GET\", True, False),\n]\nPOLICIES = [\"SameSite=None\", \"SameSite=Lax\", \"SameSite=Strict\"]\n\n\ndef attach(policy, method, top_level):\n    \"\"\"浏览器是否把 cookie 附加到这条跨站请求上。\"\"\"\n    if policy == \"SameSite=None\":\n        return True\n    if policy == \"SameSite=Lax\":\n        return top_level and method == \"GET\"\n    return False\n\n\nprint(\"%-34s %-5s %-6s %-8s %-8s %-8s\" % (\"跨站请求\", \"方法\", \"顶层\", \"None\", \"Lax\", \"Strict\"))\ntotal = {p: [0, 0] for p in POLICIES}\nfor name, method, top, writes in CASES:\n    cells = []\n    for p in POLICIES:\n        a = attach(p, method, top)\n        total[p][0] += a\n        total[p][1] += (a and writes)\n        cells.append(\"带\" if a else \"不带\")\n    print(\"%-34s %-5s %-6s %-8s %-8s %-8s\"\n          % (name, method, \"是\" if top else \"否\", cells[0], cells[1], cells[2]))\n\nprint()\nfor p in POLICIES:\n    a, w = total[p]\n    print(\"%-14s: %d 条请求带上 cookie, 其中打到写接口 %d 条\" % (p, a, w))\n\nprint()\nlost = sum(1 for n, m, t, w in CASES if (not w) and t)\nprint(\"Strict 的代价: %d 条「从站外进来要看登录态」的正常入口全部丢 cookie\" % lost)\nprint(\"SameSite=None 少了 Secure: 浏览器整条丢弃该 cookie, 受影响请求 %d / %d 条\"\n      % (len(CASES), len(CASES)))",
+    "codeLang": "python",
+    "tips": [
+      "`Lax` 只挡 POST 和子资源请求；写操作一律用 POST 并校验令牌，别指望它挡住 GET 写接口。",
+      "`SameSite=None` 必须配 `Secure`，否则整条 cookie 被丢弃（6/6 条请求丢登录态），现象是掉登录而不是攻击告警。",
+      "`Strict` 的代价是站外入口丢登录态；常见折中是 `Lax` + 令牌校验，只在支付、改密这类接口上要求一次性令牌。"
+    ],
+    "pitfalls": [
+      "以为设了 `Lax` 就安全：顶层导航 GET 照样带 cookie，6 条用例里 1 条写接口被打穿。",
+      "`SameSite=None` 忘了配 `Secure`：cookie 被整条丢弃，用户随机掉登录态，排查时先怀疑会话存储而不是这里。",
+      "`Strict` 直接上线：从邮件、搜索引擎点进来全是未登录页，转化率掉了才回头改回 `Lax`。"
+    ]
+  },
+  {
+    "title": "nonce 覆盖不到事件属性，CSP 是第二道闸",
+    "body": "CSP 常被当成兜底，其实它是一张白名单：`script-src 'nonce-N'` 只放行带对 nonce 的 `<script>` 块。同一套模板上实测三档：`'self' 'unsafe-inline'` 通过 **82** 处、只拦下 **4** 个外部脚本；`'self' 'nonce-N'` 通过 **55**、拦下 **31**（7 个漏 nonce 的内联块 + 18 个 `onclick=` + 2 个 `javascript:` 链接 + 4 个外部脚本）；把 `'unsafe-inline'` 和 nonce 混写，结果与纯 nonce **一模一样**，也是 31——CSP3 规定 `script-src` 里一旦出现 nonce 或 hash，`unsafe-inline` 就被忽略。\n\n所以「先留着 `unsafe-inline` 过渡一下」不成立：它当场让 7 个漏 nonce 的块和 18 处事件属性失效，一次上线挂掉 **31** 处执行点。而事件属性这 18 处，无论 nonce 怎么发都覆盖不到——只能改成 `addEventListener`。\n\n报告模式是另一个坑：`Report-Only` 浏览器拦下 **0** 处，每次首屏产生 **31** 条报告，10 万 PV/天就是 **3,100,000** 条/天。没人看得完，于是三个月后它还在 report-only，等于没有 CSP。",
+    "code": "\"\"\"CSP 三套策略在同一套模板上各拦多少: nonce 覆盖不到的内联事件属性。\"\"\"\n\nINLINE = 62\nINLINE_NONCE_OK = 55\nEVENT_ATTR = 18\nJS_URL = 2\nTHIRD_PARTY = 4\nPV = 100000\n\nITEMS = [\n    (\"<script> 带 nonce\", \"nonce\", INLINE_NONCE_OK),\n    (\"<script> 漏 nonce\", \"inline\", INLINE - INLINE_NONCE_OK),\n    (\"onclick= 事件属性\", \"attr\", EVENT_ATTR),\n    (\"javascript: 链接\", \"url\", JS_URL),\n    (\"外部域 <script src>\", \"remote\", THIRD_PARTY),\n]\n\n\ndef allowed(policy, kind):\n    \"\"\"policy 下这类元素能不能执行。\"\"\"\n    if policy == \"A\":\n        return kind in (\"nonce\", \"inline\", \"attr\", \"url\")\n    return kind == \"nonce\"\n\n\nprint(\"%-22s %-6s %-6s %-6s %-6s\" % (\"元素\", \"数量\", \"A\", \"B\", \"C\"))\ntot = {\"A\": [0, 0], \"B\": [0, 0], \"C\": [0, 0]}\nfor label, kind, n in ITEMS:\n    cells = []\n    for p in (\"A\", \"B\", \"C\"):\n        a = allowed(p, kind)\n        tot[p][0 if a else 1] += n\n        cells.append(\"过\" if a else \"拦\")\n    print(\"%-22s %-6d %-6s %-6s %-6s\" % (label, n, cells[0], cells[1], cells[2]))\n\nprint()\nnames = {\"A\": \"A: 'self' 'unsafe-inline'\", \"B\": \"B: 'self' 'nonce-N'\",\n         \"C\": \"C: unsafe-inline + nonce 混写\"}\nfor p in (\"A\", \"B\", \"C\"):\n    pas, blk = tot[p]\n    print(\"%-32s 通过 %d, 拦下 %d\" % (names[p], pas, blk))\n\nblk = tot[\"B\"][1]\nprint()\nprint(\"B 直接 enforce: 一次上线挂掉 %d 处执行点 (%d 个内联块 + %d 个事件属性 + %d 个 js: 链接 + %d 个外部脚本)\"\n      % (blk, INLINE - INLINE_NONCE_OK, EVENT_ATTR, JS_URL, THIRD_PARTY))\nprint(\"报告模式 report-only: 浏览器拦下 0 处, 每次首屏产生 %d 条报告\" % blk)\nprint(\"%d PV/天 -> %s 条报告/天\" % (PV, \"{:,}\".format(blk * PV)))\nprint(\"事件属性 %d 处无论 nonce 怎么发都覆盖不到, 只能改成 addEventListener\" % EVENT_ATTR)",
+    "codeLang": "python",
+    "tips": [
+      "nonce 只能覆盖 `<script>` 块；`onclick=` 这类事件属性怎么发 nonce 都覆盖不到，必须改成 `addEventListener`。",
+      "`script-src` 里出现 nonce 后 `unsafe-inline` 被忽略，混写等于纯 nonce：上线前按「31 处失效」清点，别指望一档一档过渡。",
+      "report-only 只出报告不拦截，报告量按「被拦元素数 × PV」放大（10 万 PV/天 = 310 万条），先降到可读数再切 enforce。"
+    ],
+    "pitfalls": [
+      "以为留了 `'unsafe-inline'` 还能过渡：与 nonce 混写时它被忽略，7 个内联块加 18 处事件属性直接失效。",
+      "把 report-only 当防护上线：浏览器拦下 0 处，攻击照打，只多出每天 310 万条没人看的报告。",
+      "只给新加的 `<script>` 发 nonce、老模板漏发：31 处执行点里 7 处是漏发的内联块，接口全 200，页面白屏。"
+    ]
+  },
+  {
+    "title": "三个配置级故障：内存态令牌、灰度遗漏、缓存串号",
+    "body": "这三个故障都不在代码逻辑里，全在配置里。\n\n(a) 令牌存在进程内存：3 个实例轮流接流量，900 次提交里 **629 次**落到别的实例，403 率 **69.89%**。单实例灰度时 100% 通过，扩到 3 台才炸——令牌是「本机认识、别机不认」。\n\n(b) 灰度遗漏：只有新模板加了隐藏令牌字段，旧模板仍占 40% 流量，**360 次**提交缺字段、403 **40.00%**。除 403 率从 0 跳到 40% 之外没有别的信号，而且集中在某一批 URL 上。\n\n(c) 缓存串号：带令牌的 HTML 进了 CDN，TTL 120 秒、10 rps，一个缓存周期内 **1,200** 次请求共用同一份 HTML，只有首个会话对得上令牌，403 **99.92%**。同一份 HTML 里的 nonce 也是同一个，CSP 那边表现为内联脚本全被拦、页面白屏。\n\n(a)+(b) 叠加：900 次里 **695 次** 403、**77.22%**——三条单独看都「应该没问题」，合起来是五分之四的请求被拒。",
+    "code": "\"\"\"三个配置级故障: 内存态令牌 x 多实例、灰度遗漏、带令牌的 HTML 被缓存。\"\"\"\nimport random\n\nN = 900\nINST = 3\nrandom.seed(11)\n\nmismatch = 0\nfor i in range(N):\n    form_inst = i % INST\n    submit_inst = random.randrange(INST)\n    if submit_inst != form_inst:\n        mismatch += 1\nprint(\"(a) 令牌存进程内存, %d 个实例轮流接流量:\" % INST)\nprint(\"    %d 次提交里 %d 次落到别的实例 -> 403 %.2f%%\"\n      % (N, mismatch, 100.0 * mismatch / N))\n\nold_ratio = 0.40\nold = int(N * old_ratio)\nprint(\"(b) 只有新模板加了令牌字段, 旧模板仍占 %.0f%% 流量:\" % (100 * old_ratio))\nprint(\"    %d 次提交缺令牌 -> 403 %.2f%%\" % (old, 100.0 * old / N))\n\nRPS = 10\nTTL = 120\nreqs = RPS * TTL\nbad = reqs - 1\nprint(\"(c) 带令牌的 HTML 进了 CDN, TTL %d 秒, %d rps:\" % (TTL, RPS))\nprint(\"    一个缓存周期内 %s 次请求共用同一份 HTML, 只有 1 个会话对得上令牌 -> 403 %.2f%%\"\n      % (\"{:,}\".format(reqs), 100.0 * bad / reqs))\n\nnew = N - old\nok_inst = sum(1 for i in range(new) if i % INST == random.randrange(INST))\noverlap = old + (new - ok_inst)\nprint()\nprint(\"(a)+(b) 叠加: %d 次提交里 %d 次 403, 合计 %.2f%%\" % (N, overlap, 100.0 * overlap / N))",
+    "codeLang": "python",
+    "tips": [
+      "令牌只能放共享存储（Redis/DB）；进程内 map 在单实例灰度时 100% 通过，扩到 3 台立刻 69.89% 的 403。",
+      "灰度看的是「新老模板的字段覆盖率」，不是实例数：旧模板占 40% 流量就够把 403 率变成 40%。",
+      "带令牌或 nonce 的 HTML 必须 `Cache-Control: private, no-store`，上 CDN 就是 99.92% 的 403 加白屏。"
+    ],
+    "pitfalls": [
+      "令牌存进进程内缓存：单实例测试全绿，扩到 3 实例后 403 率 69.89%，日志只写「令牌校验失败」，看不出是实例不一致。",
+      "只给新模板加字段就灰度：旧模板那 40% 流量全部 403，用户看到的是「表单提交失败」，安全告警一条都没有。",
+      "带令牌的页面被 CDN 缓存 120 秒：1,200 次请求共用一份，403 率 99.92%，同时 nonce 失配让内联脚本全挂。"
+    ]
+  }
+  ]
+}

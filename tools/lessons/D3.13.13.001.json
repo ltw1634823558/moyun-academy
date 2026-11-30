@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.13.13.001",
+  "sections": [
+    {
+      "title": "同一段自增，临界区的长短给出两个完全不同的结论",
+      "body": "把共享变量拆成 `v = box[0]`、算、`box[0] = v + 1` 三步之后，问题就变成「读和写之间有没有别人插进来」：插进来一次，两个线程读到同一个旧值，两次写只留下一次增量。\n\n实测 8 线程 × 20000 次（合计 160000 次增量）：临界区只有一条 `box[0] += 1` 时三轮丢 **0 / 0 / 0**；把临界区换成「读、跑一个 50 次的循环、写」，同样三轮丢 **126956 / 100000 / 120000**，六到八成的增量没进最终值；换回 `with lock:` 又是 **0 / 0 / 0**。\n\n前面那个 0 不能当安全证书：CPython 只在循环回边、函数调用、阻塞调用这些位置检查要不要让出 GIL，`LOAD / ADD / STORE` 之间根本没有检查点。而真实代码里占着 `busy()` 那个位置的，往往是一次 Redis 往返或一次 HTTP 调用。\n\n这也划出了屏障的边界：丢更新的根因是**原子性**缺失，单条屏障只约束顺序，救不了它；能修的是互斥区，而锁的 release/acquire 顺带提供了屏障语义。",
+      "code": "import threading\n\nTHREADS, PER, ROUNDS = 8, 20000, 3\n\ndef busy(n):                       # 临界区里那段耗时活：查缓存、写日志、一次 DB 往返\n    s = 0\n    for i in range(n):\n        s += i\n    return s\n\ndef run(cs, lock_it):\n    rounds = []\n    for _ in range(ROUNDS):\n        box = [0]\n        lock = threading.Lock()\n        gate = threading.Barrier(THREADS)\n        def worker():\n            gate.wait()            # 同时起跑，把碰撞概率拉满\n            for _ in range(PER):\n                if lock_it:\n                    with lock:\n                        v = box[0]; busy(cs); box[0] = v + 1\n                elif cs == 0:\n                    box[0] += 1    # LOAD/ADD/STORE 之间没有切换点，所以不丢\n                else:\n                    v = box[0]; busy(cs); box[0] = v + 1\n        ts = [threading.Thread(target=worker) for _ in range(THREADS)]\n        for t in ts:\n            t.start()\n        for t in ts:\n            t.join()\n        rounds.append(THREADS * PER - box[0])   # 丢掉的增量\n    return rounds\n\nprint(\"want\", THREADS * PER, \"per round; value = lost updates\")\nprint(\"cs=0      \", run(0, False))      # [0, 0, 0]\nprint(\"cs=5      \", run(5, False))      # [0, 0, 0]\nprint(\"cs=50     \", run(50, False))     # [126956, 100000, 120000]，重跑会浮动\nprint(\"cs=50+lock\", run(50, True))      # [0, 0, 0]",
+      "codeLang": "python",
+      "tips": [
+        "把共享内存操作一律想成「读、算、写」三段，竞争只发生在中间有没有切换点或别的核插进来。",
+        "复现竞争时用 `threading.Barrier` 让线程同时起跑、连跑三轮；单跑一轮的 0 丢失说明不了问题。",
+        "`sys.setswitchinterval()` 只改切换的密度、不改落点，调它并不能稳定复现临界区内部的竞争。"
+      ],
+      "pitfalls": [
+        "在 CPython 上看到 `x += 1` 跑 160000 次一次不丢就断言不用加锁——同样写法搬到 Java/Go 的真多核上立刻丢。",
+        "把丢更新当成「少了一条屏障」去补 fence：缺的是互斥，补顺序一点用没有。",
+        "为了复现在临界区里加 `time.sleep(0)` 或打日志，把丢失率放大到六到八成，跟线上真实比例差一个数量级。"
+      ]
+    },
+    {
+      "title": "原子性、可见性、有序性：三份保证，别当成一份买",
+      "body": "同步原语卖的是三份**不同**的保证，混着买就买到假货：**原子性**靠互斥锁或 `lock xadd` 这类原子指令；**可见性**靠 release 写 / store barrier，因为写先落进 store buffer，别的核未必看得到；**有序性**靠 full barrier 或 release-acquire 配对，因为编译器和 CPU 会把「先写数据、后置标志」调换。\n\n跑发布模式 5000 轮：写者先写 `payload` 再置 `ready`，读者裸循环等 `ready` 后读 `payload`——脏读 **0/5000**，938.6 ms；加锁版也是 **0/5000**，935.9 ms。两个 0 什么也证明不了：GIL 每次切换都带全屏障语义，本机复现不出「看到 ready 却没看到 payload」；而在 JMM 里 `ready` 若不是 `volatile`，这个重排是允许的。\n\n对照一下：`Lock` 三者全给；`volatile` 只给可见性和顺序，`volatile int i; i++` 照样丢；`atomic` 的 relaxed 只给原子性；`Event` 只给可见性/顺序，不保护数据。",
+      "code": "import threading, time\n\nN = 5000\n\ndef trial(use_lock):\n    bad = 0\n    spent = 0.0\n    lock = threading.Lock()\n    for _ in range(N):\n        box = {\"payload\": None, \"ready\": False}\n        def writer():\n            with lock:\n                box[\"payload\"] = 42     # 先写数据\n                box[\"ready\"] = True     # 后置标志\n        def reader():\n            nonlocal bad\n            while True:\n                with lock:\n                    if box[\"ready\"]:\n                        break\n            if box[\"payload\"] != 42:\n                bad += 1\n        def reader_nolock():\n            nonlocal bad\n            while not box[\"ready\"]:\n                pass\n            if box[\"payload\"] != 42:\n                bad += 1\n        w = threading.Thread(target=writer)\n        r = threading.Thread(target=reader if use_lock else reader_nolock)\n        t0 = time.perf_counter()\n        w.start(); r.start(); w.join(); r.join()\n        spent += time.perf_counter() - t0\n    return bad, spent\n\nfor tag, use_lock in ((\"no lock\", False), (\"lock   \", True)):\n    bad, spent = trial(use_lock)\n    print(f\"{tag} dirty reads={bad}/{N}  total {spent * 1000:.1f} ms\")",
+      "codeLang": "python",
+      "tips": [
+        "选原语前先问它给的是哪一种保证：互斥、可见，还是只保证顺序。",
+        "发布共享对象时，数据和 `ready` 标志必须在同一个锁里改，或用 release/acquire 语义的原子变量配对。",
+        "`volatile` 只解决「看不看得到」，不解决「有没有被拆开」，`i++` 在任何语言里都不是原子操作。"
+      ],
+      "pitfalls": [
+        "「加个 volatile 就线程安全」——`volatile int count` 上的 `count++` 依然丢更新，它只补了可见性。",
+        "在本机用 5000 轮实验测出 0 次脏读，就以为发布逻辑不需要锁：GIL 让本机天生带全屏障语义。",
+        "把 `threading.Barrier` 当内存屏障用：它是线程会合点，一次 9.5 µs，和 CPU 的屏障指令无关。"
+      ]
+    },
+    {
+      "title": "一次同步的真实价格：39 ns 到 9.5 µs",
+      "body": "屏障不是免费的，先量价格再决定放哪。单线程跑 200000 次：裸 `x[0] += 1` **39.1 ns/op**，`with Lock` **164.9 ns/op**（4.2 倍），`RLock` **157.0 ns/op**，`Event.set()+clear()` **706.3 ns/op**（18 倍），`Queue.put` **546.9 ns/op**（14 倍）。\n\n最容易被误用的是 `threading.Barrier`：`Barrier(2).wait()` 实测 **9.5 µs/op**，比一次 `Lock` 贵 58 倍。名字里带 Barrier，但它只是**线程会合点**——把两个线程拉到同一条起跑线重新调度一次，跟 CPU 里那条约束重排的屏障指令没有关系，开销花在线程唤醒上。\n\n这组数字能算出「临界区要多大才值得保护」：只有一条自增时，165 ns 的锁把工作量放大 4 倍，加速比注定小于 1；临界区到 1 µs 量级，锁开销占比才压到 15% 以下。真并行下还要再叠一层排队——16 线程抢同一把锁，吞吐并不比单线程高。",
+      "code": "import queue, threading, time\n\nN = 200000\n\ndef ns_per_op(fn):\n    t0 = time.perf_counter()\n    fn()\n    return (time.perf_counter() - t0) / N * 1e9\n\ndef plain():\n    x = [0]\n    for _ in range(N):\n        x[0] += 1\n\ndef with_lock():\n    x = [0]; lk = threading.Lock()\n    for _ in range(N):\n        with lk:\n            x[0] += 1\n\ndef with_rlock():\n    x = [0]; lk = threading.RLock()\n    for _ in range(N):\n        with lk:\n            x[0] += 1\n\ndef with_event():\n    e = threading.Event()\n    for _ in range(N):\n        e.set(); e.clear()\n\ndef with_queue():\n    q = queue.Queue()\n    for _ in range(N):\n        q.put(1)\n\nprint(\"single thread, N =\", N)\nfor name, fn in ((\"x[0] += 1\", plain), (\"Lock\", with_lock), (\"RLock\", with_rlock),\n                 (\"Event set/clear\", with_event), (\"Queue.put\", with_queue)):\n    print(f\"  {name:16s} {ns_per_op(fn):7.1f} ns/op\")\n\nM = 3000\ndef barrier_wait():\n    bar = threading.Barrier(2)\n    def peer():\n        for _ in range(M):\n            bar.wait()\n    t = threading.Thread(target=peer)\n    t0 = time.perf_counter()\n    t.start()\n    for _ in range(M):\n        bar.wait()\n    t.join()\n    return (time.perf_counter() - t0) / (2 * M) * 1e6\n\nprint(f\"  Barrier(2).wait() {barrier_wait():7.1f} us/op\")",
+      "codeLang": "python",
+      "tips": [
+        "临界区工作量小于几百纳秒时加锁是净亏损：165 ns 的锁保护 39 ns 的工作。",
+        "按量级选原语：Lock 165 ns、Queue.put 547 ns、Event 706 ns、Barrier 9.5 µs，差一个数量级就是不同的场景。",
+        "单线程测到的只是锁的下限，真并行下还要叠加排队开销。"
+      ],
+      "pitfalls": [
+        "「锁粒度越小越好」的教条：细到只包一条自增，锁开销是工作量的 4 倍，越优化越慢。",
+        "以为 `Event` 比锁轻：实测 706 ns，比 Lock 贵 4.3 倍，它适合通知，不适合保护高频数据。",
+        "在循环里用 `Barrier(2).wait()` 做「同步一下」，一次 9.5 µs，几万次就把延迟打上去。"
+      ]
+    },
+    {
+      "title": "可扩展性的三个上限：Amdahl、伪共享、背压",
+      "body": "**Amdahl 先给上限**：`S(P) = 1 / (s + (1-s)/P)`。s=0.05 时 8 核只有 5.93 倍、16 核 9.14 倍，天花板 20 倍；s=0.01 才有 13.91 倍。\n\n**实测对得上**：一把锁保护一个计数器、每线程 200000 次，1/2/4/8/16 线程分别是 6.42 / 6.47 / 5.98 / 6.45 / 6.27 Mops/s，8 线程加速比 **1.01 倍**；用反解式 `s = (1/S - 1/P) / (1 - 1/P)` 得 **0.99**，即 99% 的工作被串行化，Amdahl 在这个 s 下预测的正是 1 倍。\n\n**伪共享**在另一处偷性能：64 字节缓存行装 8 个 int64，16 个计数器挤一行时每次写都要抢整行进自己 L1，100000 次写 × 16 个计数器最坏 **1600000 次行搬运**；各占一行只剩 **16 次**冷启动。\n\n**背压**决定并行段会不会变成内存：有界队列 `maxsize=100` 时生产者放完 2000 个元素花 **1.11 s**（被消费者 0.1 ms/个拖着走），峰值 **100**；无界队列 **0.00 s** 放完，峰值 **2000**——差的 1900 个元素不是消失了，是躺在堆里等 OOM。",
+      "code": "import queue, threading, time\n\ndef contended(threads, per=200000):\n    x = [0]; lk = threading.Lock()\n    gate = threading.Barrier(threads)\n    def worker():\n        gate.wait()\n        for _ in range(per):\n            with lk:\n                x[0] += 1\n    ts = [threading.Thread(target=worker) for _ in range(threads)]\n    t0 = time.perf_counter()\n    for t in ts: t.start()\n    for t in ts: t.join()\n    dt = time.perf_counter() - t0\n    return threads * per / dt / 1e6\n\nres = {t: contended(t) for t in (1, 2, 4, 8, 16)}\nprint(\"one shared counter behind one Lock, Mops/s (200000 increments per thread)\")\nfor t, m in res.items():\n    print(f\"  threads={t:2d} {m:6.2f} Mops/s speedup={m/res[1]:5.2f}x\")\n\ndef amdahl(s, p):\n    return 1 / (s + (1 - s) / p)\n\nprint(\"Amdahl S(P) = 1 / (s + (1-s)/P)\")\nfor s in (0.5, 0.1, 0.05, 0.01):\n    row = \" \".join(f\"P={p}:{amdahl(s, p):5.2f}\" for p in (1, 2, 4, 8, 16))\n    print(f\"  s={s:<5}{row} ceiling={1/s:.0f}x\")\n\nS8 = res[8] / res[1]\nprint(f\"measured 8 threads: {S8:.2f}x -> implied serial fraction {(1/S8 - 1/8) / (1 - 1/8):.2f}\")\n\nCOUNTERS, WRITES = 16, 100000\nprint(\"false sharing model: 64 B line holds 8 int64, 16 counters, 100000 writes each\")\nprint(f\"  packed in one line  -> up to {COUNTERS * WRITES} line transfers\")\nprint(f\"  one line per counter -> {COUNTERS} cold transfers\")\n\ndef drain(maxsize, items=2000, cost=1e-4):\n    q = queue.Queue(maxsize) if maxsize else queue.Queue()\n    peak = 0\n    def consumer():\n        while True:\n            if q.get() is None:\n                return\n            time.sleep(cost)\n    c = threading.Thread(target=consumer)\n    t0 = time.perf_counter()\n    c.start()\n    for i in range(items):\n        q.put(i)\n        peak = max(peak, q.qsize())\n    q.put(None)\n    put_done = time.perf_counter() - t0\n    c.join()\n    return put_done, peak\n\nprint(\"backpressure: 2000 items, consumer 0.1 ms/item\")\nfor ms in (0, 100):\n    put_done, peak = drain(ms)\n    print(f\"  maxsize={'inf' if not ms else ms:>3} producer done {put_done:4.2f} s queue peak {peak:4d}\")",
+      "codeLang": "python",
+      "tips": [
+        "先算 Amdahl 再看实测：s=0.1 时 8 线程理论上限 4.71 倍，实测 1.01 倍，差距就是被串行化的那部分。",
+        "热点计数器按缓存行 padding（64 字节），别让多个核写同一行：160 万次对 16 次的行搬运差距。",
+        "队列必须设 `maxsize` 并显式处理放不下的情况（阻塞或拒绝），否则背压会变成堆内存。"
+      ],
+      "pitfalls": [
+        "「加线程就能提吞吐」：一把锁保护的热点变量，16 线程实测只有 0.98 倍。",
+        "「用无界队列解耦」：生产者 0.00 s 放完 2000 个元素、峰值 2000，内存随时钟涨到 OOM。",
+        "把伪共享当成理论问题：同行 16 个计数器各写 10 万次，最坏 160 万次行搬运，核越多越慢。"
+      ]
+    },
+    {
+      "title": "故障复盘：逆序取锁，以及把等待塞进线程池",
+      "body": "**逆序取锁**：`t1` 先拿 `a` 再拿 `b`，`t2` 反过来。实测 1.01 s 后 **2/2** 线程仍然阻塞在第二把锁上（daemon 线程 + `join(0.5)` 才没把进程挂死）。锁只保证临界区内互斥与顺序，**不保证**你按什么顺序拿锁；修法是全局锁序，或 `acquire(timeout=...)` 失败就回退。\n\n**线程池打满**：4 个 worker 的池，外层任务把子任务 `submit` 回同一个池再等结果——0.20 s 后子任务完成 **0 个**（4 个 worker 全在等），放行后才有 **4 个**跑完。池子的容量上限是「可同时阻塞的任务数」，不是队列长度。线上表现很典型：接口全 5 s 超时，CPU 只有个位数，线程全在 WAITING。\n\n两者共同点是把顺序和容量交给了调度器碰运气。无锁发布是同一类问题的内存版本：先写数据、后置 `ready`，读者可能看到 ready 读不到数据，必须 release 写 + acquire 读配对。能落地的规则是：临界区里不要等待，等待的地方不要共享状态。",
+      "code": "\nimport threading, time\n\na, b = threading.Lock(), threading.Lock()\n\ndef t1():\n    with a:\n        time.sleep(0.05)\n        with b:\n            pass\n\ndef t2():\n    with b:\n        time.sleep(0.05)\n        with a:\n            pass\n\np1 = threading.Thread(target=t1, daemon=True)\np2 = threading.Thread(target=t2, daemon=True)\nt0 = time.perf_counter()\np1.start(); p2.start()\np1.join(0.5); p2.join(0.5)\nalive = sum(t.is_alive() for t in (p1, p2))\nprint(f\"[deadlock] {alive}/2 threads still blocked {time.perf_counter()-t0:.2f} s after start\")\n\nfrom concurrent.futures import ThreadPoolExecutor\n\nW = 4\ndone = []\npool = ThreadPoolExecutor(max_workers=W)\ninside = threading.Barrier(W)\nrelease = threading.Event()\n\ndef inner(n):\n    done.append(n)\n    return n\n\ndef outer(n):\n    fut = pool.submit(inner, n)     # 把子任务丢回同一个池\n    inside.wait()                   # 等 W 个 worker 全部卡在这里：池里 0 个空闲\n    release.wait()\n    return fut\n\nt0 = time.perf_counter()\nouters = [pool.submit(outer, n) for n in range(W)]\ntime.sleep(0.2)\nstarved = len(done)\nwaited = time.perf_counter() - t0\nrelease.set()\nfinished = [f.result(timeout=5) for f in outers]\nfor f in finished:\n    f.result(timeout=5)\nprint(f\"[pool] workers={W}, all busy, {waited:.2f} s later inner finished: {starved}\")\nprint(f\"[pool] after release inner finished: {len(done)}\")\npool.shutdown(wait=True)",
+      "codeLang": "python",
+      "tips": [
+        "多把锁按固定全局顺序获取，或用 `acquire(timeout=...)` 失败回退，把「等」变成「放弃再试」。",
+        "池内任务不要等池内任务；必须等就拆成两个池，或者把等待挪到池外。",
+        "无锁发布用 release 写 + acquire 读配对，或者直接上锁——省下的 165 ns 不值得赌内存序。"
+      ],
+      "pitfalls": [
+        "死锁排查先怀疑屏障/可见性：2/2 线程卡在第二把锁上 1.01 s，原因永远是获取顺序。",
+        "外层任务 `.result()` 等内层任务：4 个 worker 全忙时 0.20 s 内子任务完成 0 个，接口全超时。",
+        "用 `daemon=True` 让死锁进程「能退出」，把服务挂住的问题掩盖成一次正常重启。"
+      ]
+    }
+  ]
+}

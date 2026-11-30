@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.6.6.001",
+  "sections": [
+    {
+      "title": "判据是两个数：库里有没有这一行，以及同一刻失效的不同 key 有几个",
+      "body": "判据只有一句：把一条落库的请求回溯一次，问「库里到底有没有这一行」。答「没有」就是穿透；答「有」，再数同一刻被重载的**不同 key** 有几个——1 个是击穿，成批是雪崩。\n\n三条曲线塞进同一个模型跑（虚拟时钟：同一 tick 到达算并发，重建结果下一个 tick 才可见）：\n\n| 场景 | 请求数 | 落库 | 库里查到行 | 命中 | 重载的不同 key |\n|---|---|---|---|---|---|\n| A 同一个不存在的 key | 1000 | 1000 | 0 | 0 | 0 |\n| B 热点 key，t=300 来 200 并发 | 499 | 200 | 200 | 299 | 1 |\n| C 100 个 key 同时到期，来 200 并发 | 499 | 200 | 200 | 299 | 100 |\n\nB 与 C 的落库、命中、未命中率（都是 40.1%）完全一样，**「落库多不多」分不开击穿和雪崩**；能分开的只有重载 key 的基数（1 对 100）。A 的 `db_rows=0` 又互斥于两者：落库 1000 次、重载 key 恒为 0。\n\n所以「雪崩是击穿更严重的样子」在计数上不成立：两条曲线都是 499 次请求、200 并发，只差 key 基数。",
+      "code": "# 虚拟时钟：同一 tick 到达的请求算并发，重建结果到下一个 tick 才可见\ndef simulate(name, requests, present, first_expire, ttl):\n    db = {k: 1 for k in present}\n    cache = {k: first_expire for k in present}\n    loads = rows = hits = 0\n    reload_keys = set()\n    for t in sorted(requests):\n        batch = requests[t]\n        miss = [k for k in batch if cache.get(k) is None or cache[k] <= t]\n        hits += len(batch) - len(miss)\n        for k in miss:\n            loads += 1\n            if k in db:                      # 库里真有这一行，才可能写回缓存\n                rows += 1\n                reload_keys.add(k)\n                cache[k] = t + ttl\n    n = loads + hits\n    print(f\"{name:<8} req={n:>4} loads={loads:>4} db_rows={rows:>4} hit={hits:>4} \"\n          f\"reload_keys={len(reload_keys):>4} miss_rate={loads / n:>5.1%}\")\n\n# A 穿透：同一个不存在的 key，1..1000 每个 tick 来 1 个\nsimulate(\"A penetration\", {t: [\"user:404\"] for t in range(1, 1001)}, [], 0, 300)\n\n# B 击穿：热点 key 在 t=300 过期，同一 tick 到 200 个请求\nreq_b = {t: [\"hot:1\"] for t in range(1, 300)}\nreq_b[300] = [\"hot:1\"] * 200\nsimulate(\"B breakdown\", req_b, [\"hot:1\"], 300, 300)\n\n# C 雪崩：100 个 key 全在 t=300 过期，同一 tick 到 200 个请求\nreq_c = {t: [f\"sku:{t % 100}\"] for t in range(1, 300)}\nreq_c[300] = [f\"sku:{i}\" for i in range(100) for _ in range(2)]\nsimulate(\"C avalanche\", req_c, [f\"sku:{i}\" for i in range(100)], 300, 300)\n# 实跑：A req=1000 loads=1000 db_rows=0 reload_keys=0 miss_rate=100.0%\n#       B req=499 loads=200 db_rows=200 hit=299 reload_keys=1\n#       C req=499 loads=200 db_rows=200 hit=299 reload_keys=100",
+      "codeLang": "python",
+      "tips": [
+        "判据落在「库里有没有这一行」上，不落在「流量大不大」上：一次恶意单查也可能穿透，一次 200 并发的正常请求也可能只是击穿。",
+        "击穿与雪崩的差别只有一个数字：同一刻失效的不同 key 数（1 对成批）。落库次数、未命中率都分不开它们。",
+        "自己复算最省事的办法是把时钟做成虚拟的：同一 tick 算并发，重建结果下一个 tick 才可见，这样每次跑出来的数字都一样。"
+      ],
+      "pitfalls": [
+        "看到「数据库 QPS 涨了」就往雪崩上归因：实测 200 并发的击穿和 200 并发的雪崩落库都是 200 次、未命中率都是 40.1%，只有 key 基数差 100 倍。",
+        "把「命中率低」当穿透的同义词：击穿瞬间的未命中率也能到 40%，穿透的特征是重载的 key 一个都没能从库里查到行。",
+        "以为并发高就一定落库多：同一个热点 key 的 200 并发和 100 个 key 各 2 并发，落库次数完全一样，区别要到「处置手段能不能压住」时才显出来。"
+      ]
+    },
+    {
+      "title": "不存在的 key 写不进缓存：命中率恒为 0，空值缓存只挡住「重复」",
+      "body": "穿透难治，是因为写回缓存发生在「数据库返回了一行」之后：库里没有这行就没有可写回的值——1000 次请求打同一个不存在的 key，条目始终 0，命中 0 次，落库 1000 次。\n\n空值缓存把「没有」也当成可缓存的结果（哨兵值 + 短 TTL）。同一份流量：落库 1000 → 17，命中 983，条目 1 条——60 秒 TTL 内只重建一次，1000 次请求正好切成 17 段。\n\n换成 1000 个各不相同的假 key，同一对策当场归零：落库仍 1000，命中 0，条目涨到 1000。**空值缓存挡住的是「同一 key 的重复」，不是「key 不存在」**——前者 entries 恒为 1，后者 entries 等于请求数。\n\n判据一句话：看这批假 key 会不会重复。会重复（手工扫某个 id）→ 空值缓存够用；每次不同（脚本遍历 id 段）→ 它只把内存换成垃圾，得上布隆过滤器或入口格式校验。",
+      "code": "NEG_TTL = 60\n\ndef run(name, requests, negative):\n    cache, loads, hits = {}, 0, 0\n    for t in sorted(requests):\n        for k in requests[t]:\n            exp = cache.get(k)\n            if exp is not None and exp > t:\n                hits += 1\n                continue\n            loads += 1\n            if negative:\n                cache[k] = t + NEG_TTL       # 把「没有」也当成一个可缓存的结果\n    n = loads + hits\n    print(f\"{name:<26} req={n:>4} loads={loads:>4} hits={hits:>4} entries={len(cache):>4}\")\n\nsame = {t: [\"user:404\"] for t in range(1, 1001)}          # 同一个不存在的 key 打 1000 次\nrun(\"same key / no negative\", same, False)\nrun(\"same key / negative 60s\", same, True)\nspray = {t: [f\"user:{t}\"] for t in range(1, 1001)}        # 1000 个不同的不存在的 key\nrun(\"new key each time / negative\", spray, True)\n# 实跑：same/no-negative   loads=1000 hits=   0 entries=   0\n#       same/negative 60s  loads=  17 hits= 983 entries=   1\n#       new key/negative   loads=1000 hits=   0 entries=1000",
+      "codeLang": "python",
+      "tips": [
+        "空值缓存的 TTL 要短（几十秒级）：它挡的是重复查询，不是长期真相；数据后来被创建了，短 TTL 才会自然恢复。",
+        "看效果别只看落库数，同时看缓存条目数：条目数从 0 涨到 1000 而落库没降，说明你在用错的工具。",
+        "真实系统里空值要和正常值分开存（或用独立前缀），否则一次误删库再回填时，空值标记会和真值互相覆盖。"
+      ],
+      "pitfalls": [
+        "给空值缓存和正常值设同样的 TTL：热点数据 30 分钟、空值也 30 分钟，等于让一批垃圾条目在缓存里住满半小时，把正常 key 挤出去。",
+        "用空值缓存扛「每次换 key」的扫库脚本：实测落库 1000 → 1000，缓存条目 0 → 1000，症状是内存涨了、库的 QPS 一点没降。",
+        "以为空值缓存能防住布隆过滤器要防的东西：它对「一次性出现、之后再也不来」的 key 完全无效，因为第二次请求根本不存在。"
+      ]
+    },
+    {
+      "title": "布隆过滤器只承诺「一定不存在」：p=0.01 时实测假阳性 1.18%",
+      "body": "布隆过滤器只承诺两句话：「一定不存在」和「可能存在」。这个不对称划定边界——它拦得住穿透（假 key 从不在集合里），拦不住击穿和雪崩（那些 key 本来就在集合里，假阴性为 0）。\n\n按 p=0.01 反算：1000 个合法 key → m=9586 位，9.6 位/key、1198 字节，k=7。实测 1000 个存在的 key 被误拒 0 个，10000 个不存在的漏过 118 个，假阳性 1.18%，与公式 (1-e^(-kn/m))^k 给的 1.00% 同量级。\n\n这 1.18% 就是残余穿透率：每 100 万次恶意查询仍有约 1.18 万次落到库上，它把「全部」压到「百分之一」，不是零。它比空值缓存强在不必提前见过那个 key，只要求**合法 key 全集可枚举**；代价是集合一变就得重建。\n\n判据一句话：假 key 每次都不一样又必须拦住 → 布隆过滤器；key 会重复出现 → 空值缓存更省事，还允许删除过期。反过来用就是拿布隆治击穿：200 → 200。",
+      "code": "import hashlib, math\n\ndef params(n, p):\n    m = math.ceil(-n * math.log(p) / math.log(2) ** 2)\n    return m, max(1, round(m / n * math.log(2)))\n\ndef positions(key, k, m):\n    d = hashlib.sha256(key.encode()).digest()\n    h1 = int.from_bytes(d[:8], \"big\")\n    h2 = int.from_bytes(d[8:16], \"big\") | 1          # 双哈希：h1 + i*h2\n    return [(h1 + i * h2) % m for i in range(k)]\n\nN, P = 1000, 0.01\nM, K = params(N, P)\nbits = bytearray(M)\nfor i in range(N):\n    for b in positions(f\"user:{i}\", K, M):\n        bits[b] = 1\n\ndef maybe(key):\n    return all(bits[b] for b in positions(key, K, M))\n\nfn = sum(1 for i in range(N) if not maybe(f\"user:{i}\"))\nprobe = 10000\nfp = sum(1 for i in range(probe) if maybe(f\"absent:{i}\"))\nprint(f\"n={N} p={P} -> m={M} bits, {M / N:.1f} bit/key, {M // 8} bytes, k={K}\")\nprint(f\"existing keys rejected (false negative) = {fn} / {N}\")\nprint(f\"absent keys passing through (false positive) = {fp} / {probe} = {fp / probe:.2%}\")\nprint(f\"formula (1-e^(-kn/m))^k = {(1 - math.e ** (-K * N / M)) ** K:.2%}\")\n# 实跑：m=9586 bits, 9.6 bit/key, 1198 bytes, k=7\n#       false negative = 0 / 1000\n#       false positive = 118 / 10000 = 1.18%\n#       formula        = 1.00%",
+      "codeLang": "python",
+      "tips": [
+        "假阴性为 0 是设计保证，不是运气：只要位数组里的 1 不被清掉，插入过的 key 一定全过。反过来，假阳性只能调参不能消除。",
+        "m/n 与 k 都能从 p 反算：p=0.01 得 9.6 位/key、k=7；要 p=0.001 就约 14.4 位/key、k=10，内存是明码标价的。",
+        "要支持删除就用计数布隆或定期重建，别直接清位：清一位会把共用那一位的其他 key 一起变成假阴性。"
+      ],
+      "pitfalls": [
+        "拿布隆过滤器治击穿或雪崩：那些 key 全是合法 key，实测落库 200 → 200，命中率 100% 的「过滤器有效」报告纯属自欺。",
+        "不写重启重建逻辑：进程一重启位数组就是空的，此时所有请求都被判「一定不存在」，等于把缓存真命中全打成穿透。",
+        "把假阳性当 0 来设计容量：m=9586、k=7 固定不动，插入的 key 从 1000 涨到 3000，实测假阳性从 1.00% 跳到 43.00%，一次扩容就能让「百分之一的残余穿透」变成「近半穿透」。"
+      ]
+    },
+    {
+      "title": "抖动压的是同时到期的 key 数，互斥锁压的是同 key 并发——两把尺子互不覆盖",
+      "body": "抖动调整的是「到期时刻的分布」，不是并发数。200 个 key 用同一个 TTL 3600 写入，到期只落在 1 个秒桶，峰值 200。放大幅度，200 个随机种子的实测：\n\n| 抖动幅度 | 到期秒桶 | 同秒失效峰值 |\n|---|---|---|\n| 0 秒 | 1 | 200 |\n| 0~10 秒 | 11 | 21~34（均值 24.91） |\n| 0~60 秒 | 55~61 | 6~12（均值 8.03） |\n| 0~600 秒 | 160~182 | 2~5（均值 3.20） |\n\n反直觉的是 0~10 秒那行：峰值只从 200 掉到 21~34，因为桶数只有 11 个，200/11 平均每桶 18 个，躲不开。要真压住，幅度得与 TTL 同量级。\n\n但抖动压不住「同一个 key 的并发」：互斥重建下 1 个 key 的 200 并发只落库 1 次，100 个 key 各 2 并发仍落库 100 次。锁的粒度是 key，key 一多锁就一多，把 200 压到 100 已是上限。\n\n**这是全篇最容易记混的一条**，而且是**机制误解**，不是记忆陷阱。「同一 key → 多 key → 全部 key」的渐变记法没错，但它把人引到「再加把锁就能从治击穿升级到治雪崩」。真实机制是两把互不覆盖的尺子：锁量同 key 并发，抖动量同时到期的 key 数。\n\n判据一句话：失效的 key 是 1 个 → 互斥重建配逻辑过期；成批 → TTL 抖动 + 多级缓存 + 熔断降级。照搬另一边，落库数字会告诉你没动。",
+      "code": "import random\n\nN, TTL = 200, 3600\n\ndef peek(expires):\n    bucket = {}\n    for e in expires:\n        bucket[e] = bucket.get(e, 0) + 1          # 同一秒内到期的 key 数\n    return max(bucket.values()), len(bucket)\n\nfor span in (0, 10, 60, 600):                     # 抖动幅度上限（秒）\n    peaks, buckets = [], []\n    for s in range(200):                          # 200 个随机种子\n        random.seed(s)\n        peak, n_bucket = peek([TTL + random.randint(0, span) for _ in range(N)])\n        peaks.append(peak)\n        buckets.append(n_bucket)\n    print(f\"jitter 0..{span:<4} seconds={min(buckets)}..{max(buckets)} \"\n          f\"peak_in_one_second={min(peaks)}..{max(peaks)} \"\n          f\"mean_peak={sum(peaks) / len(peaks):.2f}\")\n\n# 互斥重建的粒度是 key：每个 key 只放一个请求进库\ndef reloaded(conc):\n    return len(conc)\nprint(\"mutex: 1 key x 200 concurrent -> reload\", reloaded({\"hot:1\": 200}))\nprint(\"mutex: 100 keys x 2 concurrent -> reload\",\n      reloaded({f\"sku:{i}\": 2 for i in range(100)}))\n# 实跑：jitter 0..0    seconds=1..1      peak_in_one_second=200..200 mean_peak=200.00\n#       jitter 0..10   seconds=11..11    peak_in_one_second=21..34   mean_peak=24.91\n#       jitter 0..60   seconds=55..61    peak_in_one_second=6..12    mean_peak=8.03\n#       jitter 0..600  seconds=160..182  peak_in_one_second=2..5     mean_peak=3.20\n#       mutex: 1 key x 200 concurrent -> reload 1\n#       mutex: 100 keys x 2 concurrent -> reload 100",
+      "codeLang": "python",
+      "tips": [
+        "抖动幅度要按 TTL 的数量级定：0~10 秒只换来 11 个秒桶，0~600 秒才换来 160~182 个秒桶、峰值 2~5；代价是最多多留 10 分钟旧数据，用逻辑过期补。",
+        "互斥重建要配逻辑过期一起用，否则重建的那几百毫秒里所有请求都在等锁，等于把缓存问题变成超时问题。",
+        "多级缓存（本地 + Redis）能把「Redis 全挂了」的爆炸半径挡住一层，它治的是雪崩里的「同一时刻」，不是某一个 key。"
+      ],
+      "pitfalls": [
+        "给 TTL 加抖动却只加 0~10 秒：到期仍只有 11 个秒桶，实测峰值 21~34（均值 24.91），只是把「200 个连接」换成「30 个连接」，连接池照样打满。",
+        "在雪崩场景里给每个 key 配互斥锁就以为万事大吉：实测 100 个 key 各 2 并发仍落库 100 次，锁只把每个 key 的重复减到 1。",
+        "抖动写成 `TTL + random()` 却忘了在缓存重建时重新取一次随机数：同一批 key 每次重建后又会重新对齐，几轮之后照样同时到期。"
+      ]
+    },
+    {
+      "title": "四种对策交叉四个场景：每一行只有一格有效",
+      "body": "四种对策与四个场景两两交叉跑一遍（同一模型，只切换对策开关），得到落库次数：\n\n| 场景 | 无防护 | 空值缓存 | 布隆过滤器 | 互斥重建 |\n|---|---|---|---|---|\n| 穿透·同一假 key | 1000 | 17 | 0 | 1000 |\n| 穿透·1000 个不同假 key | 1000 | 1000 | 12 | 1000 |\n| 击穿·1 key 200 并发 | 200 | 200 | 200 | 1 |\n| 雪崩·100 key 各 2 并发 | 200 | 200 | 200 | 100 |\n\n每一行只有一格有效，没有一种对策能同时照顾两行。布隆那格的 12 是 1.2% 的假阳性残余，不是零；互斥重建在雪崩格只降到 100，正好是 key 基数。三个真实误判的症状：\n\n1. **用互斥重建扛穿透**：落库 1000 → 1000，一点没降。攻击者每次换 key，每个 key 各持一把锁，监控上「锁持有率很高」而库里 QPS 纹丝不动。\n2. **用布隆过滤器治雪崩**：200 → 200。雪崩的 key 全是合法 key，假阴性为 0 意味着一个都拦不住，症状是「拦截率 100% 但库被打穿」。\n3. **用空值缓存治换 key 扫库**：落库 1000 → 1000，条目从 0 涨到 1000 条垃圾；症状是「Redis 内存涨了、库 QPS 没降」。\n\n三行判据收口：先问库里有没有这行（没有 → 穿透），再问同时失效的不同 key 有几个（1 → 击穿，成批 → 雪崩）。判完再挑对策，别反过来。",
+      "code": "import hashlib, math\n\nTTL, NEG, EXPIRE = 300, 60, 300\n\nclass Bloom:\n    def __init__(self, keys, p=0.01):\n        n = max(len(keys), 1)\n        self.m = math.ceil(-n * math.log(p) / math.log(2) ** 2)\n        self.k = max(1, round(self.m / n * math.log(2)))\n        self.bits = bytearray(self.m)\n        for key in keys:\n            for b in self._pos(key):\n                self.bits[b] = 1\n\n    def _pos(self, key):\n        d = hashlib.sha256(key.encode()).digest()\n        h1, h2 = int.from_bytes(d[:8], \"big\"), int.from_bytes(d[8:16], \"big\") | 1\n        return [(h1 + i * h2) % self.m for i in range(self.k)]\n\n    def maybe(self, key):\n        return all(self.bits[b] for b in self._pos(key))\n\nUNIVERSE = [f\"user:{i}\" for i in range(1000)] + [\"hot:1\"] + [f\"sku:{i}\" for i in range(100)]\n\ndef run(reqs, present, plan):\n    db, cache, neg = set(present), {}, {}\n    filt = Bloom(UNIVERSE) if \"bloom\" in plan else None\n    for key in present:\n        cache[key] = EXPIRE                      # 预热：这些 key 本来就在缓存里\n    loads = rows = 0\n    reload_keys = set()\n    for t in sorted(reqs):\n        miss = []\n        for key in reqs[t]:\n            if cache.get(key, 0) > t:\n                continue\n            if neg.get(key, 0) > t:\n                continue\n            if filt is not None and not filt.maybe(key):\n                continue                         # 判定「一定不存在」，直接返回空\n            miss.append(key)\n        if \"mutex\" in plan:\n            miss = list(dict.fromkeys(miss))     # 每个 key 只放一个请求进库\n        for key in miss:\n            loads += 1\n            if key in db:\n                rows += 1\n                reload_keys.add(key)\n                cache[key] = t + TTL\n            elif \"negative\" in plan:\n                neg[key] = t + NEG\n    return loads, rows, reload_keys\n\ndef classify(loads, rows, reload_keys):\n    if loads == 0:\n        return \"cache only\"\n    if rows == 0:\n        return \"penetration\"                     # 库里根本没有这一行\n    return \"breakdown\" if len(reload_keys) == 1 else \"avalanche\"\n\nsame = {t: [\"guest:404\"] for t in range(1, 1001)}\nspray = {t: [f\"guest:{t}\"] for t in range(1, 1001)}\nhot = {t: [\"hot:1\"] for t in range(1, 300)}\nhot[300] = [\"hot:1\"] * 200\nmany = {t: [f\"sku:{t % 100}\"] for t in range(1, 300)}\nmany[300] = [f\"sku:{i}\" for i in range(100) for _ in range(2)]\nSKU = [f\"sku:{i}\" for i in range(100)]\n\nPLANS = [\"none\", \"negative\", \"bloom\", \"mutex\"]\nprint(f\"{'scenario':<26}\" + \"\".join(f\"{p:>10}\" for p in PLANS) + \"   label(none)\")\nfor name, reqs, present in [\n    (\"penetration, same key\", same, []),\n    (\"penetration, new key x1000\", spray, []),\n    (\"breakdown, 1 key x200\", hot, [\"hot:1\"]),\n    (\"avalanche, 100 key x2\", many, SKU),\n]:\n    row, label = [], \"\"\n    for p in PLANS:\n        loads, rows, keys = run(reqs, present, set() if p == \"none\" else {p})\n        row.append(loads)\n        if p == \"none\":\n            label = classify(loads, rows, keys)\n    print(f\"{name:<26}\" + \"\".join(f\"{v:>10}\" for v in row) + f\"   {label}\")\n# 实跑（表里是落库次数）：\n# penetration, same key        1000  17    0 1000  penetration\n# penetration, new key x1000   1000 1000  12 1000  penetration\n# breakdown, 1 key x200         200  200 200    1  breakdown\n# avalanche, 100 key x2         200  200 200  100  avalanche",
+      "codeLang": "python",
+      "tips": [
+        "把这张表当查表用：先判场景，再按行挑对策，最后用落库次数验证有没有真的降下来。",
+        "组合是允许的：穿透 + 击穿并存时先上布隆（拦掉不存在的）再上互斥（压住存在的热点），两者的作用域不重叠，可以叠。",
+        "任何对策上线都要先量「原来的落库次数」，否则「拦截率 100%」这种指标可以在一格没降的情况下成立。"
+      ],
+      "pitfalls": [
+        "拿「Redis 命中率」当唯一指标：穿透场景里缓存条目恒为 0，命中率的分母是全部请求，看起来只是「命中率低」，实际是 100% 落库。",
+        "以为熔断降级是兜底就万能：它把落库次数降下来，代价是这些请求直接返回错误或旧值，雪崩时能保住库，穿透时只是把攻击变成 5xx。",
+        "在雪崩恢复后又把抖动关掉（觉得「已经加机器了」）：下一批 key 会在重建时重新对齐到同一个秒桶，同样的峰值会再来一次。"
+      ]
+    }
+  ]
+}

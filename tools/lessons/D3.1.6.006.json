@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.1.6.006",
+  "sections": [
+    {
+      "title": "4 块盘拼出 840 MB/s，代价是年故障率从 0.5% 抬到 1.985%",
+      "body": "一块盘坏掉，16 TB 数据跟着一起消失，只能从备份重建 **29.6 小时**——这就是 RAID0 的代价。它把 4 块 4 TB 盘拼成 16 TB：顺序读从 210 MB/s 涨到 **840 MB/s**，随机读从 180 IOPS 涨到 720 IOPS，可靠性却是相乘而不是相加。单盘年故障率 0.5%，MTTF 是 `8766 / 0.005 = 1,753,200` 小时（200 年）；四块串联后一年内至少坏一块的概率为 `1-(1-0.005)^4 = 1.985%`。\n\n换成 MTTDL 只剩 **50.4 年**，而「平均 50 年」不等于「50 年内大概率没事」：按指数分布 `1-e^(-50/50.4) = 62.9%`，半个世纪里坏一次才是常态，而 RAID0 既没有校验也没有镜像，坏了就救不回来。\n\nRAID1 用一半容量换掉这个风险：两块盘写同一份数据，坏一块另一块照读，读带宽翻倍、写带宽不变；RAID10 先镜像再条带。**RAID0 买带宽和容量，RAID1 买「坏一块不丢数据」，RAID5 用校验换容量效率**——区别不是谁更先进，而是拿什么换什么。",
+      "code": "import math\n\nAFR = 0.005          # 单盘年故障率 0.5%，消费级 4 TB 盘的量级\nHOURS = 8766         # 一年 365.25 天\nDISKS = 4\n\nmttf_h = HOURS / AFR                    # 单盘平均无故障时间（小时）\np_year = 1 - (1 - AFR) ** DISKS         # 4 块串联：一年内至少坏一块\nmttdl_y = 1 / p_year\n\nprint(f\"single disk MTTF   = {mttf_h:.0f} h = {mttf_h / HOURS:.1f} years\")\nprint(f\"RAID0(4) p(fail/yr)= {p_year * 100:.4f}%  -> MTTDL = {mttdl_y:.1f} years\")\nprint(f\"p(fail within 50 y)= {(1 - math.exp(-50 / mttdl_y)) * 100:.1f}%\")\nprint(f\"capacity {DISKS * 4} TB  seq {DISKS * 210} MB/s  rand {DISKS * 180} IOPS\")\nprint(f\"restore {DISKS * 4} TB from backup @150 MB/s = {DISKS * 4e12 / 150e6 / 3600:.1f} h\")\n",
+      "codeLang": "python",
+      "tips": [
+        "RAID0 的容量和带宽线性叠加：4 块 4 TB = 16 TB、840 MB/s，故障率也按块数叠加到 1.985%。",
+        "MTTDL 是平均值不是保质期：50.4 年对应 50 年内 62.9% 的故障概率，`1-e^(-t/MTTDL)` 才是有用的问题。",
+        "RAID1/10 拿一半容量换「坏一块不丢数据」，容量效率比 RAID5 差，但重建只拷一块盘。"
+      ],
+      "pitfalls": [
+        "把 RAID0 当性能优化加到生产库上：一块盘坏就 16 TB 全丢，恢复只能靠备份，实测 29.6 小时的 RTO。",
+        "用 MTTDL 说「这套阵列能用 50 年」——它是统计均值，不是寿命承诺，50 年内坏一次的概率 62.9%。",
+        "以为 RAID1 能防误删或防勒索：镜像同步复制，删一份等于两份都没了。"
+      ]
+    },
+    {
+      "title": "一次 4 KiB 随机写要动 4 次盘：1 万 IOPS 的需求变成 4 万后端 IOPS",
+      "body": "RAID5 的 4 KiB 随机写从来不是「写 4 KiB」。数据被切成 64 KiB 条带散在 3 块数据盘上，第 4 块盘存三者的 XOR。改一个 4 KiB 块，要么 `读旧数据 + 读旧校验 -> 写数据 + 写校验`（RMW），要么读其余两块盘重算校验，都是 **4 次盘 IO**、写放大 **4.00x**：4 KiB 逻辑变成 16 KiB 物理流量。RAID6 有两份校验，同样 RMW，6 次 IO、放大 6x。\n\n单盘能吃多少？7200 rpm 盘平均寻道 8.5 ms、半圈旋转 4.17 ms，一次 4 KiB 随机 IO 服务时间 **12.69 ms**，折合 **79 IOPS**；15k rpm 盘 5.53 ms、181 IOPS。「1 万随机写 IOPS」在 RAID5(3+1) 上是 4 万后端 IOPS，按 180 一块要 **222 块盘**；RAID10 只要 111 块。\n\n取舍的反转点在**写的大小**：一次写满整条带（3×64 KiB = 192 KiB），校验直接由新数据算出、不用回读，放大从 4.00x 掉到 **1.33x**。所以同一个阵列跑 redo log 慢，跑大块顺序写（视频、备份、归档）几乎不吃亏。",
+      "code": "def service_ms(rpm, seek_ms, kb=4, mb_s=150):\n    \"\"\"单次 4 KiB 随机 IO 的服务时间：寻道 + 半圈旋转 + 传输。\"\"\"\n    rot = 60000 / rpm\n    return seek_ms + rot / 2 + kb * 1024 / (mb_s * 1e6) * 1000\n\n\nfor rpm, seek in ((7200, 8.5), (15000, 3.5)):\n    ms = service_ms(rpm, seek)\n    print(f\"{rpm:>5} rpm: {ms:.2f} ms per IO -> {1000 / ms:.0f} IOPS per disk\")\n\nDATA, PARITY, STRIP_KIB = 3, 1, 64\nprint()\nfor kib in (4, 16, 64, 192):\n    if kib < DATA * STRIP_KIB:              # 小于整条带：读-改-写\n        ops = 4                             # 读旧数据 + 读旧校验 + 写数据 + 写校验\n        moved = 4 * kib                     # 每个条带搬 kib KiB\n    else:                                   # 写满整条带：校验可直接由新数据算出\n        ops = DATA + PARITY                 # 3 份数据 + 1 份校验\n        moved = ops * STRIP_KIB\n    print(f\"write {kib:>3} KiB -> ops={ops} moved={moved:>4} KiB amp={moved / kib:.2f}x\")\n\nprint()\nTARGET, PER_DISK = 10000, 180             # 目标 1 万随机写 IOPS，单盘 15k rpm 约 180\nfor name, penalty in ((\"RAID0\", 1), (\"RAID10\", 2), (\"RAID5\", 4), (\"RAID6\", 6)):\n    backend = TARGET * penalty\n    print(f\"{name:<7} penalty={penalty} backend={backend:>6} IOPS -> {backend / PER_DISK:.0f} disks\")\n",
+      "codeLang": "python",
+      "tips": [
+        "估 RAID5 的随机写能力：目标 IOPS x 4（RAID6 是 x 6）才是后端需求，再除以单盘 180。",
+        "小随机写为主的 OLTP 库优先 RAID10：写惩罚 2 比 4 省一半盘。",
+        "把热数据放 RAID10、日志归档放 RAID5，就是按「写 4.00x 还是 1.33x」分流的。"
+      ],
+      "pitfalls": [
+        "按裸盘 IOPS 估 RAID5 写能力：容量算对了，性能差 4 倍，1 万 IOPS 需要 222 块盘而不是 56 块。",
+        "以为 RAID6 只是「更安全」：写惩罚从 4 涨到 6，同样 1 万随机写要多买 50% 的盘（333 块对 222 块）。",
+        "在 RAID5 上跑 4 KiB 随机写为主的库，`iostat` 的 %util 已经 100%，业务吞吐只有标称的四分之一。"
+      ]
+    },
+    {
+      "title": "重建 20 TB 要 37 小时，URE 1e-14 让这次重建有 79.8% 概率失败",
+      "body": "RAID5 只有一份校验，坏一块盘不丢数据——前提是**重建完成之前别再出第二件事**。重建就是把整块新盘写满：20 TB 盘以 150 MB/s 拷回要 **37.04 小时**；和业务抢带宽只剩 60 MB/s 时是 **92.59 小时**。这才是 RAID5 的真实风险窗口；4 TB 盘只需 7.41 小时，老架构上「换盘重建」是小事。\n\n更常见的杀手是**重建时读到不可纠正错误（URE）**：消费级盘标称 1e-14，每读 1e14 bit 平均有一个扇区读不出来。重建 20 TB 要读 `20e12 x 8 = 1.6e14` bit，期望坏位 **1.600**，`1-e^-1.6` 给出 **79.8%** 的重建失败概率。校验只有一份，坏掉的数据盘就永远补不回来——上面的代码真演练了一次：往数据条里翻一个字节，重建出的块就与原文不一致。\n\n换企业级 1e-15，20 TB 只剩 0.160 个期望坏位、14.8%；2010 年的 300 GB 盘是 0.024、**2.4%**。**同一个 RAID5，盘从 300 GB 长到 20 TB，失败概率从 2.4% 跳到 79.8%**，这是 RAID6 在 2015 年后成为默认选项的算术原因。",
+      "code": "import math\nimport os\nimport shutil\nimport tempfile\n\nSTRIP = 64 * 1024\nDATA = 3\n\n\ndef xor_bytes(*chunks):\n    acc = 0\n    for c in chunks:\n        acc ^= int.from_bytes(c, \"big\")\n    return acc.to_bytes(STRIP, \"big\")\n\n\ntmp = tempfile.mkdtemp(prefix=\"raid5_\")\ntry:\n    blocks = [os.urandom(STRIP) for _ in range(DATA)]     # 3 份数据条\n    parity = xor_bytes(*blocks)                          # 第 4 块盘存的校验\n    back = xor_bytes(blocks[1], blocks[2], parity)       # 数据盘 0 报废，现场重建\n    print(\"rebuild from 2 data + 1 parity ok:\", back == blocks[0])\n\n    bad = bytearray(blocks[1])                           # 重建时读到一个坏扇区\n    bad[4096] ^= 0xFF\n    broken = xor_bytes(bytes(bad), blocks[2], parity)\n    print(\"one bad sector -> recovered block correct:\", broken == blocks[0])\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n\nfor cap_tb, rate in ((20, 150), (20, 60), (4, 150)):\n    print(f\"rebuild {cap_tb:>2} TB at {rate:>3} MB/s = {cap_tb * 1e12 / (rate * 1e6) / 3600:6.2f} h\")\n\nprint()\nfor cap_tb, ure in ((20, 1e-14), (20, 1e-15), (0.3, 1e-14)):\n    lam = cap_tb * 1e12 * 8 * ure\n    print(f\"read {cap_tb:>4} TB @URE {ure:.0e}: expected bad bits={lam:.3f} p(fail)={(1 - math.exp(-lam)) * 100:.1f}%\")\n",
+      "codeLang": "python",
+      "tips": [
+        "重建时间 = 容量 / 重建速率：20 TB 在 150 MB/s 下是 37.04 小时，这期间阵列是零冗余的。",
+        "8 TB 以上的盘优先 RAID6 或 RAID10：URE 概率随容量线性涨，一份校验等于赌运气。",
+        "定期 scrub 把潜伏坏道提前翻出来，别等重建时才第一次读到它。"
+      ],
+      "pitfalls": [
+        "只算「能坏几块盘」不看重建窗口长度：RAID5 在大盘上等于 37 小时零冗余，这才是要算的风险。",
+        "重建前不做备份：重建失败时数据已经没法从阵列里救，79.8% 不是小概率。",
+        "以为热备盘能缩短重建时间——它只缩短发现故障到开始重建的延迟，37 小时一分不少。"
+      ]
+    },
+    {
+      "title": "分区偏移 63 扇区：同一笔 4 KiB 写从 16 KiB 变 32 KiB",
+      "body": "条带 64 KiB、物理扇区 4096 B、分区起点偏移 32256 B（63 个 512 B 扇区，DOS 老规矩）。三个数字碰在一起，一笔 4 KiB 写就落不到干净边界上：`32256 / 4096 = 7.875`，起点卡在扇区中间，这一笔覆盖扇区 7 和 8，物理上要读改写 8 KiB。\n\n实测的账：对齐的 4 KiB 写（偏移 262144）是 4 次 IO、16 KiB 物理流量、放大 **4.00x**；同一个写挪到 63 扇区偏移上，变成 32 KiB、**8.00x**，凭空多一倍写。若写压在条带边界（偏移 63488），两侧条带各做一次 RMW，8 次 IO、32 KiB。它不报错，只让 IOPS 掉一半、SSD 寿命提前用完。\n\n修法是把分区起点对齐到 1 MiB（`parted`/`fdisk` 新版默认 2048 扇区起），文件系统块大小取条带大小的约数。取舍在这里反转：**大块顺序写根本不吃对齐的亏**，64 KiB 对齐写只要 2 次 IO、128 KiB 流量、放大 2.00x——同一条阵列为「大块顺序」和「未对齐小随机」服务，字节数能差一倍，而 `iostat` 只告诉你总量变了，不告诉你原因。",
+      "code": "STRIP, SECTOR, PART = 64 * 1024, 4096, 63 * 512\n\n\ndef span_bytes(lo, hi):\n    \"\"\"[lo, hi) 覆盖了几个物理扇区，折算成字节。\"\"\"\n    return ((hi - 1) // SECTOR - lo // SECTOR + 1) * SECTOR\n\n\ndef write_cost(off, size):\n    \"\"\"返回 (触及条带数, 物理 IO 次数, 物理字节数)。没写满的条带只能读-改-写。\"\"\"\n    first, last = off // STRIP, (off + size - 1) // STRIP\n    strips = last - first + 1\n    full = off % STRIP == 0 and size >= STRIP\n    ops_per = 2 if full else 4\n    lo, hi = max(off, first * STRIP), min(off + size, (first + 1) * STRIP)\n    return strips, ops_per * strips, ops_per * strips * span_bytes(lo, hi)\n\n\nBASE = 65536 * 4\ncases = ((\"4 KiB, 64K aligned\", BASE, 4096),\n         (\"4 KiB, part at 63 sectors\", PART + BASE, 4096),\n         (\"4 KiB, straddle a strip\", 63488 + BASE, 4096),\n         (\"64 KiB, 64K aligned\", BASE, 65536))\nref = write_cost(BASE, 4096)[2]\nfor name, off, size in cases:\n    strips, ops, phys = write_cost(off, size)\n    print(f\"{name:<27} strips={strips} ops={ops} phys={phys / 1024:>3.0f} KiB \"\n          f\"amp={phys / size:.2f}x vs_aligned={phys / ref:.2f}x\")\n",
+      "codeLang": "python",
+      "tips": [
+        "分区起点对齐到 1 MiB（2048 扇区），老镜像 dd 过来的分区表要重新检查一遍。",
+        "文件系统块大小取条带大小的约数：4 KiB 块配 64 KiB 条带，避免一次写跨条带。",
+        "对齐问题不报错只有指标：应用层每秒写 4 KiB，`iostat` 的写字节数是它的两倍。"
+      ],
+      "pitfalls": [
+        "把旧盘整盘 dd 到新阵列上，分区表还带着 63 扇区偏移，全阵列写放大从 4.00x 变 8.00x。",
+        "把条带大小设成 4 KiB（等于扇区），每笔大于 4 KiB 的写都要跨条带，8 次 IO、32 KiB。",
+        "只看 `df` 容量不看 `iostat`，把对齐损失当成「RAID 就是这样慢」。"
+      ]
+    },
+    {
+      "title": "4 块 4 TB 组 RAID5 只剩 10.37 TiB：容量账里有两层缩水",
+      "body": "盘厂说的 4 TB 是 `4x10^12` 字节，系统按 2^40 的 TiB 显示：`4e12 / 2^40 = 3.64 TiB`。**光单位就差 9.05%**，这就是「新盘怎么少了 0.36 TB」的答案。RAID5 再拿走一块盘做校验：4×4 TB 可用 12.0 TB，换成 **10.91 TiB**；文件系统默认给 root 留 5%，`df` 最后显示 **10.37 TiB**。\n\n两层缩水叠起来很要命：按标称 12 TB 给客户开配额，实际可写 11.40 TB，**超卖 5.3%**；客户拿 `df` 的 10.37 TiB 去对 12 TB 的合同，账面「少了 15.7%」，看着像被坑——两个百分比都对，参照系不同。RAID6 更狠：4 块盘只剩 8.0 TB / **7.28 TiB**，`df` 6.91 TiB，比 RAID5 少 33%。\n\n热备盘是另一种看不见的成本：5 块盘配 1 块热备，可用容量回到 12 TB，它一分容量都不出，买的是「盘坏了不用等人到机房」；重建照样 37 小时，缩短的只是从故障到开始重建的延迟。",
+      "code": "TB, TiB = 10 ** 12, 2 ** 40\nprint(f\"1 TB = {TB} B, 1 TiB = {TiB} B, shrink = {(1 - TB / TiB) * 100:.2f}%\")\nprint(f\"4 TB drive shows up as {4 * TB / TiB:.2f} TiB\")\n\nfor n, parity in ((4, 1), (4, 2), (5, 1), (8, 2)):\n    usable = (n - parity) * 4 * TB\n    print(f\"{n} x 4 TB, {parity} parity: raw {n * 4} TB usable {usable / TB:.1f} TB \"\n          f\"= {usable / TiB:.2f} TiB, df after 5% reserve = {usable * 0.95 / TiB:.2f} TiB\")\n\nusable = 3 * 4 * TB                       # 4 盘 RAID5 + 1 个热备盘\ndf = usable * 0.95\nprint(f\"5 disks with 1 hot spare -> usable {usable / TB:.0f} TB, df {df / TiB:.2f} TiB\")\nprint(f\"quota 12 TB vs df {df / TB:.2f} TB over by {(12 / (df / TB) - 1) * 100:.1f}%\")\nprint(f\"quota 12 TB vs df {df / TiB:.2f} TiB over by {(12 / (df / TiB) - 1) * 100:.1f}%\")\n",
+      "codeLang": "python",
+      "tips": [
+        "报容量先说单位：4 TB = 3.64 TiB，差 9.05%，这是换算不是厂商偷工减料。",
+        "规划按 `df` 的 TiB 记账：4×4 TB 的 RAID5 给 10.37 TiB，RAID6 给 6.91 TiB。",
+        "「能容忍几块盘坏」和「重建窗口多长」要分开算，热备盘只影响后者的一小段。"
+      ],
+      "pitfalls": [
+        "按标称容量卖配额：12 TB 的配额落在 11.40 TB 可用空间上，超卖 5.3%，写满时全阵列卡死。",
+        "按 RAID5 的 75% 估 RAID6：4 块盘时 RAID6 只有 50% 可用（8/16 TB），差出 4 TB。",
+        "忘了 5% 的 root 保留，`df -h` 和 `lsblk` 算出来的数对不上，误判成盘有问题（差 0.54 TiB）。"
+      ]
+    }
+  ]
+}

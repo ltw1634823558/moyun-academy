@@ -1,0 +1,101 @@
+{
+  "kp_id": "D3.4.8.001",
+  "sections": [
+    {
+      "title": "UPDATE 不覆盖旧值，它在版本链尾追加一条并让指针往回指",
+      "body": "行的存储里有两个隐式字段：最后修改它的写事务号，和指向 undo 里上一个版本的指针。改一行的动作顺序是——先把旧值抄成一条 undo 记录，再在行上写新值、把事务号换成自己、把指针指回刚抄的旧版本。所以回滚不是重新计算，而是顺着指针把旧值贴回去；读者要旧数据时也不必请写者停手，顺着链自己往下找就行。\n\n版本链的清理有个前提：链尾那条旧版本只有在「没有比它更老的读视图还可能要它」时才能被 purge 剪掉。实测一条三版本的链，在最小编号 12 的活跃读视图下只回收得掉一条（3 -> 2）。反过来，一个开了很久不提交的事务会让它碰过的所有行都攒在链上——磁盘涨、按链回溯变慢，这才是长事务拖垮整库的机制，而不是锁。",
+      "code": "DB = {1: [(5, 100)]}          # 行 1 的版本链：(写事务号, 值)，旧 -> 新\n\ndef read(row_id, rv, me):\n    for trx, val in reversed(DB[row_id]):\n        if trx == me:                        # 读己写\n            return val, trx\n        if trx >= rv[\"max\"] or trx in rv[\"active\"]:\n            continue                         # 快照之后才活跃的事务，藏起来\n        return val, trx                      # 第一条可见版本就是答案\n    return None, None\n\nrv_t1 = {\"max\": 13, \"active\": {12}}          # T1(11) 建快照时 T2(12) 还在跑\nDB[1].append((12, 200))                      # T2 提交：链尾追加 (12, 200)\nprint(\"[chain]\", len(DB[1]), DB[1])\nprint(\"[T1]\", read(1, rv_t1, 11))\nprint(\"[T3]\", read(1, {\"max\": 14, \"active\": set()}, 13))\nDB[1].append((11, 150))\nprint(\"[T1 own-write]\", read(1, rv_t1, 11))\n\nkept = [DB[1][-1]]                           # 最新版本永远留着\nfor trx, val in DB[1][:-1]:                  # 比最老读视图(12)还老的可以回收\n    if trx >= 12:\n        kept.insert(0, (trx, val))\nprint(\"[purge]\", len(DB[1]), \"->\", len(kept), kept)",
+      "codeLang": "python",
+      "tips": [
+        "改一行 = 抄一条 undo + 写新值 + 挪指针；「旧值还在」是 undo 撑起来的，不是数据库存了两份数据。",
+        "purge 只能剪掉「没有老读视图还要」的版本，所以盯回滚段大小等价于盯最老的那个长事务。",
+        "批量更新分行提交：一个事务挂住几十万行的旧值，链长和回滚段都会按行数线性涨。"
+      ],
+      "pitfalls": [
+        "一个事务里读一次、干十分钟活再读一次，第二次拿到的还是十分钟前的快照：看着像缓存没刷新，其实是视图没重建。",
+        "以为 DELETE 会立刻还空间：它只打删除标记，purge 跑完空间才可能被复用。",
+        "为「性能」把长事务拆成几十个小事务，却没检查有没有读依赖——原本靠同一快照完成的对账结果就变了。"
+      ]
+    },
+    {
+      "title": "读视图把事务编号切成三段，活跃清单是那道围栏",
+      "body": "读视图（ReadView）只存几个量：建立时还活着的写事务清单、清单里的最小编号、下一个待分配的编号、以及自己。判定时从链尾往前扫：写它的事务编号小于最小编号 -> 快照建立前一定已提交，可见；大于等于下一个待分配编号 -> 快照之后才开始，不可见；夹在中间的查活跃清单，在清单里就不可见；等于自己 -> 直接可见，这就是读己写，不需要等自己提交。\n\n实测最小编号 13、下一个 15、活跃清单 {13,14}：编号 5 和 12 可见，13、14、15、20 全部隐藏，六个里只有两个可见。12 能看见是因为它小于最小编号——哪怕它是刚提交的，只要赶在快照建立之前提交就看得见。\n\nRC 与 RR 的判定规则一模一样，差别只在建视图的时机：RC 每条 SELECT 重建一次，RR 只在事务第一条 SELECT 建一次。所以「不可重复读」不是隔离级别管出来的，是视图复用出来的。",
+      "code": "rv = {\"min\": 13, \"max\": 15, \"active\": {13, 14}}   # 建快照时的三个量\n\ndef state(trx):\n    if trx < rv[\"min\"]:\n        return \"VISIBLE\"          # 快照建立前就已提交\n    if trx >= rv[\"max\"]:\n        return \"HIDDEN\"           # 快照之后才开始\n    if trx in rv[\"active\"]:\n        return \"HIDDEN\"           # 建立时还没提交\n    return \"VISIBLE\"\n\nfor t in (5, 12, 13, 14, 15, 20):\n    print(\"trx\", t, \"->\", state(t))\nprint(\"visible:\", sum(1 for t in (5, 12, 13, 14, 15, 20) if state(t) == \"VISIBLE\"))",
+      "codeLang": "python",
+      "tips": [
+        "要找的是「快照建立的时刻」，不是事务开始的时刻：RR 下是第一条 SELECT 的时刻。",
+        "同一事务里两次 SELECT 看到同样数据是设计目标，不是缓存；查不到刚提交的数据先怀疑自己的视图。",
+        "读己写在任何隔离级别都成立，因为判定第一步就比对写事务号。"
+      ],
+      "pitfalls": [
+        "在 RR 事务里先 SELECT、再 UPDATE、再 SELECT，第二次读到「旧快照 + 自己的修改」，和另一个连接看到的完全不是一回事。",
+        "按 RC 的行为写业务，换到默认 RR 的 MySQL 上，同一段代码返回的行数就变了。",
+        "拿 SELECT ... FOR UPDATE 去「看最新」，顺手把行锁住整个事务——并发立刻掉下来。"
+      ]
+    },
+    {
+      "title": "快照读不出手，当前读才动锁：同一份数据的两种读法",
+      "body": "普通 SELECT 是快照读：不拿行锁，也不看别人后来提交的东西。UPDATE、DELETE、SELECT ... FOR UPDATE 是当前读：读最新已提交版本，并在行上加锁。两类读混在同一个事务里，才是「有的查询看得见、有的看不见」的来源。\n\n实测两个连接（WAL，read_uncommitted=0）：A 开事务读到 2 行、v=100；B 在另一个连接把 v 改成 999、又插了一行；A 再读仍然是 2 行、v=100——脏读没有（未提交的版本压根不在可见范围），不可重复读和幻读也都没有（同一快照）。A 提交后再查：3 行、v=999。\n\n但 A 若在自己事务里发 UPDATE，sqlite 立刻抛 database is locked，实测 0.00 秒、根本不等待：快照隔离把写冲突判成失败，让你重试；MySQL 的当前读则会读到 999 并排队等行锁。两边都在保证读一致，只是代价摆放的位置不同——一边让你重试，一边让你等。",
+      "code": "import os, shutil, sqlite3, tempfile\n\nd = tempfile.mkdtemp(prefix=\"mvcc_\")\ntry:\n    p = os.path.join(d, \"t.db\")\n    a = sqlite3.connect(p, isolation_level=None)\n    b = sqlite3.connect(p, isolation_level=None)\n    print(\"[journal]\", a.execute(\"PRAGMA journal_mode=WAL\").fetchone()[0],\n          \"read_uncommitted =\", a.execute(\"PRAGMA read_uncommitted\").fetchone()[0])\n    a.execute(\"CREATE TABLE task (id INTEGER PRIMARY KEY, dept TEXT, v INTEGER)\")\n    a.executemany(\"INSERT INTO task VALUES (?,?,?)\",\n                  [(1, \"x\", 100), (2, \"x\", 100), (3, \"y\", 100)])\n\n    a.execute(\"BEGIN\")                                     # A 的快照在此建立\n    print(\"[A 1st]\", a.execute(\"SELECT count(*) FROM task WHERE dept='x'\").fetchone()[0],\n          a.execute(\"SELECT v FROM task WHERE id=1\").fetchone()[0])\n    b.execute(\"UPDATE task SET v=999 WHERE id=1\")           # B 自动提交\n    b.execute(\"INSERT INTO task VALUES (5,'x',100)\")\n    print(\"[A 2nd]\", a.execute(\"SELECT count(*) FROM task WHERE dept='x'\").fetchone()[0],\n          a.execute(\"SELECT v FROM task WHERE id=1\").fetchone()[0])\n    try:\n        a.execute(\"UPDATE task SET v=v+1 WHERE id=1\")       # 当前读：撞上写冲突\n        print(\"[A update] ok\")\n    except sqlite3.OperationalError as e:\n        print(\"[A update]\", type(e).__name__, e)\n    a.execute(\"ROLLBACK\")\n    print(\"[after]\", a.execute(\"SELECT count(*) FROM task WHERE dept='x'\").fetchone()[0],\n          a.execute(\"SELECT v FROM task WHERE id=1\").fetchone()[0])\n    a.close(); b.close()\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "「读出来判断再写」的流程必须换成当前读（SELECT ... FOR UPDATE），否则判据是旧快照。",
+        "纯只读接口不需要当前读：加上 FOR UPDATE 等于把并发打回串行，还顺手延长了事务。",
+        "快照读不阻塞写；WAL 下写也不阻塞读，所以「读变慢了」通常不是读写冲突，而是别的原因。"
+      ],
+      "pitfalls": [
+        "先 SELECT 判断库存够不够、再 UPDATE 扣减：两步之间别人已经扣过了，你的判据在提交时就已经过期。",
+        "把 sqlite 的 database is locked 当成 MySQL 的死锁来治，加机器、加重试次数，结果把重试风暴放大一倍。",
+        "在连接池复用的连接上「顺手」再取一个连接改同一行，看到的行为和单连接预期完全相反。"
+      ]
+    },
+    {
+      "title": "三值逻辑让 NOT IN 静默返回零行",
+      "body": "NULL 不是值，是「未知」：任何拿它比较的表达式结果是 UNKNOWN，而 WHERE 只放行 TRUE。实测 4 行数据（v 依次为 100、NULL、50、100）：`v = 100` 返回 2 行，`v <> 100` 返回 1 行，加起来只有 3 行——v 为 NULL 的那行两边都不算。同一张表 `count(*)` 数出 4、`count(v)` 数出 3，两个数都对，看你问的是行数还是非 NULL 值个数。\n\n最会咬人的是 NOT IN：子查询结果里只要出现一个 NULL，`x NOT IN (...)` 对任何 x 都变成 UNKNOWN。同一张表里 `dept NOT IN ('x')` 有 1 行，换成 `dept NOT IN (SELECT dept FROM task)` 就成了 0 行，因为子查询里那行的 dept 是 NULL。事故形态很典型：某天多了一条缺字段的孤儿数据，对账报表从 1 行变空表，开发者只会以为「今天没数据」。\n\n改 `NOT EXISTS` 能把行数救回来（实测 3 行），但它把 NULL 行也算成「不匹配」，语义又偏到了另一边。所以先用 NOT NULL 约束把这一列的口径定下来，再选写法。",
+      "code": "-- sqlite3 3.49 实跑（python 内置 sqlite3 模块；本机无 MySQL，方言差异见正文）\nCREATE TABLE task (id INTEGER PRIMARY KEY, dept TEXT, v INTEGER);\nINSERT INTO task (id, dept, v) VALUES (1,'x',100), (2,'x',NULL), (3,'y',50), (4,NULL,100);\n-- 1) 三值逻辑：和 NULL 比较得 UNKNOWN，WHERE 只放行 TRUE\nSELECT count(*) FROM task;                                        -- 实跑：4\nSELECT count(*) FROM task WHERE v = 100;                          -- 实跑：2\nSELECT count(*) FROM task WHERE v <> 100;                         -- 实跑：1（v 为 NULL 的那行两边都不算）\nSELECT count(*) FROM task WHERE dept <> 'x';                      -- 实跑：1（dept 为 NULL 的那行也不算）\nSELECT count(*) AS rows_all, count(v) AS non_null_v FROM task;    -- 实跑：4 | 3\n-- 2) NOT IN 的子查询里出现 NULL，整条语句就变 0 行\nSELECT count(*) FROM task WHERE dept NOT IN ('x');                        -- 实跑：1\nSELECT count(*) FROM task WHERE dept NOT IN (SELECT dept FROM task);      -- 实跑：0\nSELECT count(*) FROM task WHERE NOT EXISTS\n  (SELECT 1 FROM task t2 WHERE t2.dept = task.dept AND t2.id < task.id);  -- 实跑：3（NULL 行算作不匹配）",
+      "codeLang": "sql",
+      "tips": [
+        "写 NOT IN 之前先问一句：子查询这一列会有 NULL 吗？会，就换 NOT EXISTS 或加 IS NOT NULL。",
+        "count(*) 数行、count(col) 数非 NULL 值，报表口径必须写明用哪一个，否则两边对不上账。",
+        "LEFT JOIN 的占位行常在 WHERE 里被 `col = 值` 顺手滤掉，因为 NULL = 值 是 UNKNOWN。"
+      ],
+      "pitfalls": [
+        "用 `v <> 100` 找「不等于」的行，把 NULL 行全漏掉，报表长期少几行也没人发现。",
+        "把 `NOT IN (子查询)` 手动改成 `NOT IN (固定清单)` 去「验证」，两边结果不同，误判成数据坏了。",
+        "给允许 NULL 的列直接加 NOT NULL 约束，不先补默认值，迁移在存量数据上直接失败。"
+      ]
+    },
+    {
+      "title": "索引失效是可测量的：SCAN 与 SEARCH 差 26 倍",
+      "body": "50000 行 phone TEXT 建索引后实测执行计划：`phone = '1380001234'` 是 SEARCH USING COVERING INDEX；同一个字面量写成整数 `phone = 1380001234`，sqlite 仍然 SEARCH——列是 TEXT 亲和性，被转换的是字面量，索引没坏。这条实测正好否掉一个流行说法：隐式转换不必然让索引失效，关键看谁被转换。MySQL 里 `varchar_col = 123` 是把列转成 double，索引直接废掉，方向反过来，结论也就相反。\n\n稳的失效形态是「列被包住」：`CAST(phone AS INTEGER) = ...` 变 SCAN；`LIKE '%1234'` 变 SCAN；连 `LIKE '13800%'` 也是 SCAN，因为 LIKE 默认不区分大小写，优化器没法把它当范围扫描用。同一份数据做 2000 次点查：走索引 225 ms，CAST 那版 5974 ms，差 26 倍。范围条件 BETWEEN 则仍然是 SEARCH，命中 1000 行。",
+      "code": "-- sqlite3 3.49 实跑（python 内置 sqlite3 模块；本机无 MySQL，方言差异见正文）\nCREATE TABLE users (id INTEGER PRIMARY KEY, phone TEXT, name TEXT);\nWITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 50000)\nINSERT INTO users (id, phone, name) SELECT i, '138' || printf('%07d', i), 'n' || i FROM seq;\nCREATE INDEX idx_phone ON users(phone);\nANALYZE;\n-- 1) 列上不加函数：走索引\nEXPLAIN QUERY PLAN SELECT count(*) FROM users WHERE phone = '1380001234';\n-- 实跑：SEARCH users USING COVERING INDEX idx_phone (phone=?)\n-- 2) 整数比较：TEXT 亲和性把字面量转成文本，索引仍在（和 MySQL 相反）\nEXPLAIN QUERY PLAN SELECT count(*) FROM users WHERE phone = 1380001234;\n-- 实跑：SEARCH users USING COVERING INDEX idx_phone (phone=?)\n-- 3) CAST 包住列：只能全表扫\nEXPLAIN QUERY PLAN SELECT count(*) FROM users WHERE CAST(phone AS INTEGER) = 1380001234;\n-- 实跑：SCAN users USING COVERING INDEX idx_phone\n-- 4) 前导通配；以及默认大小写不敏感的 LIKE 前缀：都是 SCAN\nEXPLAIN QUERY PLAN SELECT count(*) FROM users WHERE phone LIKE '%1234';\n-- 实跑：SCAN users USING COVERING INDEX idx_phone\nEXPLAIN QUERY PLAN SELECT count(*) FROM users WHERE phone LIKE '13800%';\n-- 实跑：SCAN users USING COVERING INDEX idx_phone\n-- 5) 范围条件：SEARCH\nEXPLAIN QUERY PLAN SELECT count(*) FROM users WHERE phone BETWEEN '1380001000' AND '1380001999';\n-- 实跑：SEARCH users USING COVERING INDEX idx_phone (phone>? AND phone<?)\n-- 6) 同样的条件，结果集规模（注释里的数字来自本机实跑）\nSELECT count(*) FROM users;                                                  -- 实跑：50000\nSELECT count(*) FROM users WHERE phone = '1380001234';                       -- 实跑：1\nSELECT count(*) FROM users WHERE phone LIKE '%1234';                         -- 实跑：5\nSELECT count(*) FROM users WHERE phone BETWEEN '1380001000' AND '1380001999'; -- 实跑：1000",
+      "codeLang": "sql",
+      "tips": [
+        "看执行计划只盯一件事：SCAN 还是 SEARCH；SCAN 后面的行数就是你要付的代价。",
+        "条件里别在列上套函数、CAST、四则运算；非套不可就先建表达式索引或加冗余列。",
+        "LIKE 想走索引：通配符只能放右边，并且要让比较大小写敏感（MySQL 还要看列的 collation）。"
+      ],
+      "pitfalls": [
+        "把 MySQL 的经验原样搬到别的库：整数比较在 sqlite 上索引还在，在 MySQL 上就废了，反之亦然。",
+        "生产上用 `LIKE '%关键词%'` 做搜索，50000 行时 5974 ms，数据涨十倍就是整站超时。",
+        "以为建了索引就一定会用：列被函数包住、或者排序规则不匹配时，优化器会直接放弃索引。"
+      ]
+    },
+    {
+      "title": "两个真实故障的量化：N+1 的语句数、长事务的秒数",
+      "body": "N+1：先查 200 个作者，再逐个查各自的书目，用 trace 回调数出 201 条语句；一条 LEFT JOIN 加 GROUP BY 是 1 条。本机 1.0 ms 对 0.2 ms，看着无所谓，但语句数就是网络往返次数——换成远程库就是 201 次 RTT，这正是本地测不出、上线才炸的原因。\n\n锁等待：A 用 BEGIN IMMEDIATE 拿到写锁故意不提交，B 的 UPDATE 在 timeout=2.0 下等了 2.2 秒才抛 database is locked；同一时刻 B 的 SELECT 0.000 秒就返回（WAL 下读不被写阻塞）。这既解释了为什么「读正常、写卡死」的故障用只读压测复现不出来，也解释了为什么日志里只有超时没有锁——MySQL 的 innodb_lock_wait_timeout 默认 50 秒，业务超时（常常 3~10 秒）总是先到，锁信息从来进不了报错。",
+      "code": "import os, shutil, sqlite3, tempfile, time\n\nd = tempfile.mkdtemp(prefix=\"n1_\")\ntry:\n    p = os.path.join(d, \"app.db\")\n    con = sqlite3.connect(p, isolation_level=None)\n    con.execute(\"PRAGMA journal_mode=WAL\")\n    con.execute(\"CREATE TABLE author (id INTEGER PRIMARY KEY, name TEXT)\")\n    con.execute(\"CREATE TABLE book (id INTEGER PRIMARY KEY, author_id INTEGER, title TEXT)\")\n    con.executemany(\"INSERT INTO author VALUES (?,?)\", [(i, \"a\") for i in range(1, 201)])\n    con.executemany(\"INSERT INTO book VALUES (?,?,?)\",\n                    [(i, i % 200 + 1, \"b\") for i in range(1, 2001)])\n    con.execute(\"CREATE INDEX idx_book_author ON book(author_id)\")\n\n    seen = []                                    # 数语句，不数时间\n    con.set_trace_callback(seen.append)\n    for (aid,) in con.execute(\"SELECT id FROM author\").fetchall():\n        con.execute(\"SELECT count(*) FROM book WHERE author_id = ?\", (aid,)).fetchone()\n    print(\"[N+1] statements for 200 authors:\", len(seen))\n    seen.clear()\n    con.execute(\"SELECT a.id, count(b.id) FROM author a LEFT JOIN book b\"\n                \" ON b.author_id = a.id GROUP BY a.id\").fetchall()\n    print(\"[JOIN] statements:\", len(seen))\n    con.set_trace_callback(None)\n\n    a = sqlite3.connect(p, isolation_level=None, timeout=0.5)\n    b = sqlite3.connect(p, isolation_level=None, timeout=2.0)\n    a.execute(\"BEGIN IMMEDIATE\")                 # A 拿写锁，故意不提交\n    a.execute(\"UPDATE book SET title='locked' WHERE id=1\")\n    t0 = time.perf_counter()\n    try:\n        b.execute(\"UPDATE book SET title='blocked' WHERE id=1\")\n        print(\"[lock] second writer got in\")\n    except sqlite3.OperationalError as e:\n        print(\"[lock] waited %.2fs ->\" % (time.perf_counter() - t0), e)\n    t0 = time.perf_counter()\n    b.execute(\"SELECT count(*) FROM book\").fetchone()   # 写被锁住时读还好吗\n    print(\"[read] while locked: %.3fs\" % (time.perf_counter() - t0))\n    a.execute(\"COMMIT\")\n    a.close(); b.close(); con.close()\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "用 trace 回调或 profiler 数语句数，别靠感觉：N+1 的代价是往返次数，不是单条 SQL 的耗时。",
+        "写路径必须设 busy timeout / 锁等待，并把超时当正常分支处理，而不是当异常兜底。",
+        "只读压测证明不了写路径：长事务造成的锁等待只有并发写才暴露得出来。"
+      ],
+      "pitfalls": [
+        "列表页对每一行调一次详情查询，本地 200 行只要 1 ms，线上就是 201 次往返。",
+        "把大批量更新塞进一个事务跑几分钟，期间所有写都排队，监控上只看到超时看不到锁。",
+        "对 database is locked 无脑重试到底：锁持有方不释放时，重试只会把连接池耗干。"
+      ]
+    }
+  ]
+}

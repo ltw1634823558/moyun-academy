@@ -1,0 +1,82 @@
+{
+  "kp_id": "D3.12.3.001",
+  "sections": [
+    {
+      "title": "PR 的 diff 从 merge-base 算起：两点比三点多出一个别人的文件",
+      "body": "PR 页面上那个 diff 不是「分支文件树的快照」，而是**两个提交之间的比较**。`git diff main..feat` 是两点比较：直接拿两个分支的尖端对比，`main` 上这段时间新增的东西会以「被删除」的形式出现。`git diff main...feat`（三个点）先求 `git merge-base main feat`，再从合并基对比到 `feat`，只含这个分支自己的改动。\n\n实测：`feat` 从同一基线分出，提交 2 个（改 `app.txt`、加 `new.txt`）；期间 `main` 前进了 1 个提交（加 `other.txt`）。两点报 3 个文件、4 行增删，其中 `other.txt` 是 `-1`；三点报 2 个文件、3 行增删。多出来的那 1 个文件和 1 行删除，就是别人的提交被算进了你的 PR。\n\n评论锚在 diff 的行号上，左端点一变，同一份代码的评论就落到别的行——所以评审工具的默认口径都是三点，`git diff` 要手写 `...`。",
+      "code": "# PR 的 diff 从哪算起: 两点 .. 与三点 ... 不是一回事\nT=$(mktemp -d); trap 'cd /; rm -rf \"$T\" 2>/dev/null || true' EXIT; cd \"$T\"\ngit init -q -b main .\ngit config user.email t@example.com; git config user.name t\nprintf 'a\\nb\\nc\\n' > app.txt\ngit add app.txt; git commit -qm \"base: 3 行\"\ngit switch -qc feat\nprintf 'a\\nB\\nc\\n' > app.txt\ngit commit -qam \"feat: 改 b\"\nprintf 'x\\n' > new.txt; git add new.txt; git commit -qm \"feat: 加 new.txt\"\ngit switch -q main\nprintf 'y\\n' > other.txt; git add other.txt; git commit -qm \"main: 加 other.txt\"\necho \"merge-base = $(git merge-base main feat | cut -c1-7)\"\necho \"--- 两点 main..feat ---\"\ngit diff --stat main..feat\necho \"--- 三点 main...feat ---\"\ngit diff --stat main...feat\necho \"两点: 文件 $(git diff --name-only main..feat | wc -l) 个, 增删 $(git diff main..feat | grep -c '^[+-][^+-]') 行\"\necho \"三点: 文件 $(git diff --name-only main...feat | wc -l) 个, 增删 $(git diff main...feat | grep -c '^[+-][^+-]') 行\"",
+      "codeLang": "bash",
+      "tips": [
+        "PR 的 diff 一律用三点：`git diff main...feat` 等价于 `git diff $(git merge-base main feat) feat`，合并基是唯一的左端点。",
+        "同一个 `..` 在两个命令里含义不同：`git log main..feat` 是「feat 有而 main 没有的提交」，`git diff main..feat` 却是两个尖端直接比。这是最容易记混的一处。",
+        "历史里有多次交叉合并时合并基不唯一，`git merge-base --all main feat` 能看到全部候选，评审前值得确认一次。"
+      ],
+      "pitfalls": [
+        "用 `git diff main..feat` 做评审：main 上别人的新提交被算成你的删除，实测多 1 个文件、1 行删除，评审者会以为你删了 `other.txt`。",
+        "用 `git diff feat`（省略一端）当 PR diff：那是「工作区 vs feat」，本地未提交的改动会全部混进来。"
+      ]
+    },
+    {
+      "title": "换行符一改，20 行文件 diff 出 40 行：-w 与 .gitattributes 的分工",
+      "body": "Windows 上最典型的一次「PR 改了 40 行、逻辑改动 0 行」：文件还是那份 20 行的 `app.py`，只是换行符从 LF 变成了 CRLF。Git 把 `\\r` 当行内容，20 行全部「删除 + 新增」。\n\n实测：20 行文件转成 CRLF 后共 180 字节，`git diff --stat` 报 `20 insertions(+), 20 deletions(-)`、1 个 hunk；加 `-w` 忽略空白后 hunk 0 个、增删 0 行——40 行「改动」里真正的改动是 0 行。\n\n`-w` 只是评审时的临时手段（GitHub 上叫 Hide whitespace），治不了根：两边换行符不一致，每次提交都会重演。真正的修法是在仓库里放 `.gitattributes` 写 `* text=auto eol=lf`，再 `git add --renormalize .` 一次性归位——实测之后那次「CRLF 改动」在 diff 里彻底消失，暂存区只剩 `.gitattributes` 自己的 1 行新增。\n\n换行符、缩进这类纯格式改动**必须单独成一个提交**：混进功能提交里，评审者要么花 40 行注意力找那 1 行真改动，要么直接跳过整个 PR。",
+      "code": "# 换行符一换, 20 行文件 diff 出 40 行\nT=$(mktemp -d); trap 'cd /; rm -rf \"$T\" 2>/dev/null || true' EXIT; cd \"$T\"\ngit init -q -b main .\ngit config user.email t@example.com; git config user.name t\ngit config core.autocrlf false\npython -c \"open('app.py','w',newline='').write(''.join('x%d = %d\\n' % (i,i) for i in range(20)))\"\ngit add app.py; git commit -qm \"base: LF\"\npython -c \"d=open('app.py','rb').read(); open('app.py','wb').write(d.replace(b'\\n', b'\\r\\n'))\"\necho \"存盘后字节 $(wc -c < app.py), 行数 $(wc -l < app.py)\"\necho \"--- git diff --stat ---\"\ngit diff --stat\necho \"hunk $(git diff | grep -c '^@@') 个, 增删 $(git diff | grep -c '^[+-][^+-]') 行\"\necho \"--- git diff -w --stat ---\"\ngit diff -w --stat\necho \"hunk $(git diff -w | grep -c '^@@') 个, 增删 $(git diff -w | grep -c '^[+-][^+-]') 行\"\necho \"--- 加 .gitattributes 再 renormalize ---\"\nprintf '* text=auto eol=lf\\n' > .gitattributes\ngit add .gitattributes\ngit add --renormalize .\ngit diff --cached --stat",
+      "codeLang": "bash",
+      "tips": [
+        "先 `git diff -w` 判断「这一轮有没有真改动」：hunk 数变 0 就说明全是空白/换行噪音，可以直接让作者重做。",
+        "`.gitattributes` 里 `* text=auto eol=lf` 是「入库归一化成 LF、检出也保持 LF」，比 `core.autocrlf` 可靠，因为它跟着仓库走而不是跟着人走。",
+        "`git add --renormalize .` 会重写索引里所有文件的换行符，必须单独成一个提交，否则会把正在评审的 PR 搅成几百行。"
+      ],
+      "pitfalls": [
+        "靠 `core.autocrlf=true` 兜底：它只影响本地读写的转换，仓库里已经提交进去的 CRLF 不会自己消失，同一个文件在两个人机器上 diff 结果不同。",
+        "把格式化和逻辑改动塞进同一个提交：评审者看到 40 行 diff，真改动 0 行（实测 `-w` 后增删归零）。"
+      ]
+    },
+    {
+      "title": "force-push 之后全量 diff 还是 4 行，range-diff 才答得出这轮改了什么",
+      "body": "第二轮以后，评审者要回答的不是「这个 PR 改了什么」，而是「**这一轮**改了什么」，全量 diff 答不了：`feat` 上有 3 个提交，作者 rebase 到最新 `main` 之后哈希全变，再 amend 掉 tip 的信息，三点 diff 仍然报 2 个文件、4 行增删——和上一轮看起来一模一样。\n\n`git range-diff` 把两个版本的提交序列并排配对：`1:`、`2:` 前是 `=`，说明补丁一字未改、只是 3 个提交的哈希全换了；`3:` 前是 `!`，下面那个 hunk 里真正的增量只有一行 `++raise`。读法要当心：range-diff 的输出本身也是一份 diff，`+` 表示「相对旧补丁新增」，所以 `++raise` 才是这一轮新加的那行，`+log` 只是旧补丁里的上下文。\n\n它唯一的要求是两边 base 对得上：实测拿 `main...$OLD` 当旧范围（`main` 已前进过）会混进 1 条别人的提交、多 1 条 `<` 行，改成 `$OLD_BASE..$OLD` 后归零。判据一句话：**base 相同，比较才有意义**。",
+      "code": "# force-push 之后: 全量 diff 看不出这一轮改了什么\nT=$(mktemp -d); trap 'cd /; rm -rf \"$T\" 2>/dev/null || true' EXIT; cd \"$T\"\ngit init -q -b main .\ngit config user.email t@example.com; git config user.name t\nprintf 'v1\\n' > app.py; git add app.py; git commit -qm \"c0 base\"\ngit switch -qc feat\nprintf 'v1\\nhotfix\\n' > app.py; git commit -qam \"c1 除零保护\"\nprintf 'v2\\n' > util.py; git add util.py; git commit -qm \"c2 抽 util\"\nprintf 'v1\\nhotfix\\nlog\\n' > app.py; git commit -qam \"c3 加日志\"\nOLD_BASE=$(git merge-base main feat); OLD=$(git rev-parse feat)\ngit switch -q main; printf 'm\\n' > m.txt; git add m.txt; git commit -qm \"main 前进\"\ngit switch -q feat; git rebase -q main\nprintf 'v1\\nhotfix\\nlog\\nraise\\n' > app.py\ngit add app.py; git commit -q --amend -m \"c3 加日志 (v2)\"\necho \"全量三点 diff: 文件 $(git diff --name-only main...feat | wc -l) 个, 增删 $(git diff main...feat | grep -c '^[+-][^+-]') 行\"\necho \"base 没钉住时混进别人的提交: $(git range-diff main...$OLD main...feat | grep -c 'main 前进') 条\"\necho \"--- 钉住 base: 只有 ++raise 这一行是新的 ---\"\ngit range-diff $OLD_BASE..$OLD main...feat",
+      "codeLang": "bash",
+      "tips": [
+        "`=` 是补丁一字未改（只换了哈希），`!` 是同一提交改了内容，`<` / `>` 是被删掉和新加的提交——三种符号对应三种评审动作。",
+        "旧 tip 在 rebase 之前先记下来（`git rev-parse feat`）；reflog 里也能查到，但 reflog 会过期，别把它当唯一来源。",
+        "`git range-diff` 不检查 base 是否合理：base 用错它照样输出，只是把别人的提交算进你的评审范围。"
+      ],
+      "pitfalls": [
+        "把「全量 diff 的行数」当成「这一轮的改动量」：前两个提交一字未改，全量 diff 仍报 4 行，评审者会把已经看过两遍的代码再看一遍。",
+        "用 `main...$OLD` 而不是 `$OLD_BASE..$OLD`：实测混进 1 条别人的提交，输出里凭空多出一条 `<` 行。"
+      ]
+    },
+    {
+      "title": "rebase --onto 少一个提交不报错：退出码 0、log.py 从 diff 里消失",
+      "body": "`git rebase --onto <新基> <上游>` 的语义是「把 `(上游, HEAD]` 这段提交重放到新基上」。它不检查你有没有漏掉一个：上游写错一个 `~`，中间那个提交就从分支上消失，而**退出码照样是 0**。\n\n实测：`feat` 上有 `c1`、`c2`、`c3` 三个提交，想把 `c3` 重放到 `c1` 上却写成 `git rebase --onto HEAD~2 HEAD~1`，结果 `main..feat` 从 3 个提交变成 2 个：`c2 加日志` 不见了，`log.py` 也从三点 diff 的文件列表里消失，只剩 `app.py`、`other.txt`。\n\n最坑的是 `git fsck --unreachable` 报 **0** 个不可达提交——reflog 还兜着它。**「提交没丢」和「分支上没它」是两件事**：reflog 默认保留 90 天，`git reflog` 里那条 `c2 加日志` 就是线索，`git cherry-pick <哈希>` 就把它放回来，提交数从 2 回到 3。\n\n但评审视角的损失不可逆：评论挂在旧的 commit 哈希上，rebase 后哈希全变，评论一律变成 outdated，等于把上一轮的结论静默作废——force-push 前要把旧 tip 记进 PR。",
+      "code": "# rebase --onto 少一个提交不会报错\nT=$(mktemp -d); trap 'cd /; rm -rf \"$T\" 2>/dev/null || true' EXIT; cd \"$T\"\ngit init -q -b main .\ngit config user.email t@example.com; git config user.name t\nprintf 'v1\\n' > app.py; git add app.py; git commit -qm \"c0 base\"\ngit switch -qc feat\nprintf 'v1\\nhotfix\\n' > app.py; git commit -qam \"c1 除零保护\"\nprintf 'log\\n' > log.py; git add log.py; git commit -qm \"c2 加日志\"\nprintf 'x\\n' > other.txt; git add other.txt; git commit -qm \"c3 加 other\"\necho \"rebase 前 main..feat: $(git log --oneline main..feat | wc -l) 个提交\"\ngit log --oneline --format='  %h %s' main..feat\nLOST=$(git rev-parse HEAD~1)\ngit rebase -q --onto HEAD~2 HEAD~1; RC=$?\necho \"rebase 退出码 $RC, 之后 main..feat: $(git log --oneline main..feat | wc -l) 个提交\"\ngit log --oneline --format='  %h %s' main..feat\necho \"三点 diff 的文件: $(git diff --name-only main...feat | tr '\\n' ' ')\"\necho \"fsck 不可达提交: $(git fsck --unreachable 2>/dev/null | grep -c commit) 个\"\necho \"reflog 里还能查到 c2: $(git reflog --format='%h %s' | grep -c 'c2 加日志') 条\"\ngit cherry-pick $LOST >/dev/null 2>&1\necho \"找回后: $(git log --oneline main..feat | wc -l) 个提交, 文件 $(ls *.py | tr '\\n' ' ')\"\ngit log --oneline --format='  %h %s' main..feat",
+      "codeLang": "bash",
+      "tips": [
+        "`rebase --onto A B` 的 B 是「不重放的上游」，想连 B 一起重放就要写 `B~1`——差一个 `~` 就少一个提交，而且没有任何提示。",
+        "rebase 之后先 `git log --oneline main..feat | wc -l` 数一遍，和 rebase 前对比；数目对不上就是丢了，越早发现越好。",
+        "`git fsck --unreachable` 只报「没有任何引用可达」的对象，reflog 也算引用，所以它报 0 并不能证明你没丢东西。"
+      ],
+      "pitfalls": [
+        "以为只有报错的 rebase 才会丢提交：成功退出的那次最危险，实测退出码 0、提交数却从 3 变成 2。",
+        "`git fsck --unreachable` 报 0 就当没事：能救回它的线索在 `git reflog` 里，等 reflog 过了 90 天，连这条线索也没有。",
+        "rebase 之后不重看 PR：评论全部变成 outdated，上一轮的评审结论被静默作废，而 PR 看起来「已经有人批过」。"
+      ]
+    },
+    {
+      "title": "评审 + CI 双门禁：89% 还是 56%，取决于两者抓的是不是同一类缺陷",
+      "body": "「评审 + CI 双保险」这句话只在两个门禁**抓的不是同一类缺陷**时才成立。把 4,000 个缺陷分成两类——规则类（空指针、返回值没判、边界）和设计类（分层、命名、隐含契约）——各 2,000 条：\n\n- 只评审：漏 1,211 条（规则 906、设计 305），拦截率 69.72%\n- 只 CI：漏 2,157 条（规则 382、设计 1,775），拦截率 46.08%\n- 评审 + CI：漏 435 条（规则 172、设计 263），拦截率 89.12%\n- 评审 + CI，但评审也只看规则类：漏 1,766 条，拦截率 55.85%\n\n两条漏检谱几乎互补：单评审漏掉 305 条设计类，单 CI 漏掉 1,775 条；单 CI 漏掉 382 条规则类，单评审漏 906 条。按独立假设应剩 9.00% 与 13.50%，实测 8.60%（172/2000）与 13.15%（263/2000），差的这点就是两条谱的重叠。\n\n第四行是反面：评审退化成只看规则类后两个门禁的漏检重合，拦截率从 89.12% 掉到 55.85%，相对单评审的收益从 9.20 倍缩到 2.27 倍。这就是隐性技术债的形状——门禁都在，抓的是同一件事，报表上两道，实际一道。",
+      "code": "\"\"\"评审 + CI 双门禁: 拦截率取决于两者抓的是不是同一类缺陷。\"\"\"\nimport random\n\nRULE, DESIGN = 0, 1\nN_DEF = 4000\nN_PR = N_DEF // 2\n\nrandom.seed(20261130)\nkinds = [RULE] * N_PR + [DESIGN] * N_PR\nrandom.shuffle(kinds)\nu_rev = [random.random() for _ in range(N_DEF)]\nu_ci = [random.random() for _ in range(N_DEF)]\n\nP_REV = {RULE: 0.55, DESIGN: 0.85}       # 人审: 设计类看得见\nP_CI = {RULE: 0.80, DESIGN: 0.10}        # 单测: 规则类看得见\nP_REV_FLAT = {RULE: 0.55, DESIGN: 0.10}  # 评审退化成只看规则类\n\n\ndef run(gates):\n    \"\"\"gates = [(检出率表, 随机数序列)]; 任一门禁抓到就算拦住。\"\"\"\n    miss = 0\n    per = {RULE: 0, DESIGN: 0}\n    for i, k in enumerate(kinds):\n        for p, u in gates:\n            if u[i] < p[k]:\n                break\n        else:\n            miss += 1\n            per[k] += 1\n    return miss, per\n\n\nCASES = [\n    (\"review-only\", [(P_REV, u_rev)]),\n    (\"ci-only\", [(P_CI, u_ci)]),\n    (\"review+ci\", [(P_REV, u_rev), (P_CI, u_ci)]),\n    (\"review+ci+评审退化\", [(P_REV_FLAT, u_rev), (P_CI, u_ci)]),\n]\n\nprint(\"%-20s %6s %9s %7s %7s\" % (\"门禁\", \"漏检\", \"拦截率\", \"漏规则\", \"漏设计\"))\nres = {}\nfor name, gates in CASES:\n    miss, per = run(gates)\n    res[name] = (miss, per)\n    print(\"%-20s %6d %8.2f%% %7d %7d\"\n          % (name, miss, 100.0 * (N_DEF - miss) / N_DEF, per[RULE], per[DESIGN]))\n\nboth, per_both = res[\"review+ci\"]\nflat = res[\"review+ci+评审退化\"][0]\nprint()\nprint(\"单评审漏 %d, 单 CI 漏 %d, 双门禁漏 %d (比单评审少 %d 条, 少 %.1f%%)\"\n      % (res[\"review-only\"][0], res[\"ci-only\"][0], both,\n         res[\"review-only\"][0] - both,\n         100.0 * (res[\"review-only\"][0] - both) / res[\"review-only\"][0]))\nprint(\"独立假设应剩: 规则类 %.2f%%, 设计类 %.2f%%\"\n      % (100 * (1 - 0.55) * (1 - 0.80), 100 * (1 - 0.85) * (1 - 0.10)))\nprint(\"实测: 规则类 %d/%d = %.2f%%, 设计类 %d/%d = %.2f%%\"\n      % (per_both[RULE], N_PR, 100.0 * per_both[RULE] / N_PR,\n         per_both[DESIGN], N_PR, 100.0 * per_both[DESIGN] / N_PR))\nprint(\"评审退化后: 漏 %d, 拦截率 %.2f%%, 收益 %.2f 倍 -> %.2f 倍\"\n      % (flat, 100.0 * (N_DEF - flat) / N_DEF,\n         N_DEF / float(both), N_DEF / float(flat)))",
+      "codeLang": "python",
+      "tips": [
+        "双门禁的收益来自「正交」：评审抓设计、CI 抓规则，漏检才相乘；两者抓同一类，收益立刻从 9.20 倍缩到 2.27 倍。",
+        "`1-(1-p1)(1-p2)` 只在两个检出事件独立时成立，实测 8.60% 与理论 9.00% 的差就是「两条漏检谱有重叠」。",
+        "想让 CI 分担设计类缺陷，得靠契约测试、架构依赖测试这类断言，覆盖率 70% 的普通单测抓不到（实测漏 1,775 条）。"
+      ],
+      "pitfalls": [
+        "把「CI 全绿」当成「有人看过了」：CI 只检查它被写进去的规则，设计类缺陷实测漏 88.75%。",
+        "为了凑覆盖率写没有断言的测试：覆盖率上去了，规则类漏检仍是 382 条，因为测试根本没断言返回值。",
+        "两个门禁都堆在同一个环节（比如都靠人工卡点）：拦截率按第四行算是 55.85%，不是 89.12%。"
+      ]
+    }
+  ]
+}

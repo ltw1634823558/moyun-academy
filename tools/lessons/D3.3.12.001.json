@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.3.12.001",
+  "sections": [
+    {
+      "title": "ARP 请求只能广播，因为目的 MAC 正是它要查的东西",
+      "body": "以太网帧头必须填目的 MAC，而 ARP 要查的正是它，只能广播打破这个循环：目的地址填 `ff:ff:ff:ff:ff:ff`，只有 tpa 对得上的那台回单播应答。\n\n28 字节被五段定长加两对地址占满：htype=1、ptype=0x0800、hlen=6、plen=4 共 8 字节，之后是 sha/spa 与 tha/tpa。实跑解析出的偏移是 sha@8、spa@14、tha@18、tpa@24，合计正好 28，`room for checksum = 0`——ARP **没有校验和字段**。二层 FCS 只保证没传坏、不保证内容是真的，所以它天生可伪造。往别人缓存里塞一条 spa=网关 IP、sha=攻击者 MAC 的应答，出网流量就改道了，DAI 就是在补这个字段。\n\n请求里 tha 必须全零，语义是「我要问的就是这个未知地址」，填别的值会被当成问的不是自己而丢弃；应答把 tha 回填成请求方 sha、oper 从 1 变 2——没有 oper，同一个体既可能是问也可能是答，接收方无从判断该不该回包。\n\n另外 42 字节的帧小于最小帧 60 字节，要补 18 字节 padding（实测 `pad 18 B`），否则裸帧会被当冲突碎片丢掉。",
+      "codeLang": "python",
+      "tips": [
+        "抓包看到 ARP 请求里 tha 全是零是正常的，不是没填——它表达的正是「这个地址我还不知道」。",
+        "ARP 只在本广播域生效：跨网段时主机查的是默认网关的 MAC，所以网关 MAC 一变，整栋楼一起抖。",
+        "免费 ARP 把 spa 与 tpa 填成同一地址、oper=2，用来主动刷别人的缓存，VIP 热切换靠的就是它。"
+      ],
+      "pitfalls": [
+        "把 ARP 缓存当全局映射：它按接口存在每台主机本地，网关换了 MAC 后旧表项要等老化或被免费 ARP 覆盖，于是出现「换完防火墙一半机器不通、ping 网关却正常」。",
+        "在桥接网络里手工配静态 ARP 条目指向宿主 MAC，宿主重启后虚拟网卡 MAC 变了，静态条目不会自己更新，容器整段失联。",
+        "以为 ARP 报文自带校验（被 IP 首部校验和带偏）：28 字节里一个校验字段都没有，写「校验和验证」代码的那一步就已经错了。"
+      ],
+      "code": "import socket, struct\n\n\ndef mac(s):\n    return bytes(int(x, 16) for x in s.split(\":\"))\n\n\ndef ipb(s):\n    return socket.inet_aton(s)\n\n\ndef build_arp(oper, sha, spa, tha, tpa):\n    # htype=1 以太网, ptype=0x0800 IPv4, hlen=6, plen=4, oper: 1=请求 2=应答\n    return struct.pack(\"!HHBBH\", 1, 0x0800, 6, 4, oper) + mac(sha) + ipb(spa) + mac(tha) + ipb(tpa)\n\n\nreq = build_arp(1, \"aa:bb:cc:00:11:22\", \"192.168.1.10\", \"00:00:00:00:00:00\", \"192.168.1.1\")\nprint(\"arp bytes =\", len(req), \"| sum of field widths =\", 8 + 6 + 4 + 6 + 4)\nht, pt, hl, pl, op = struct.unpack(\"!HHBBH\", req[:8])\nprint(\"htype =\", ht, \"ptype =\", hex(pt), \"hlen =\", hl, \"plen =\", pl, \"oper =\", op)\nprint(\"sha @8  =\", req[8:14].hex(\":\"), \"spa @14 =\", socket.inet_ntoa(req[14:18]))\nprint(\"tha @18 =\", req[18:24].hex(\":\"), \"tpa @24 =\", socket.inet_ntoa(req[24:28]))\nframe = mac(\"ff:ff:ff:ff:ff:ff\") + mac(\"aa:bb:cc:00:11:22\") + b\"\\x08\\x06\" + req\nprint(\"frame bytes =\", len(frame), \"-> padded to\", max(60, len(frame)), \"(pad\", max(0, 60 - len(frame)), \"B)\")\n\nrep = build_arp(2, \"11:22:33:44:55:66\", \"192.168.1.1\", \"aa:bb:cc:00:11:22\", \"192.168.1.10\")\nprint(\"reply oper =\", struct.unpack(\"!H\", rep[6:8])[0],\n      \"sender hw =\", rep[8:14].hex(\":\"), \"sender ip =\", socket.inet_ntoa(rep[14:18]))\ngrat = build_arp(2, \"11:22:33:44:55:66\", \"192.168.1.1\", \"00:00:00:00:00:00\", \"192.168.1.1\")\nprint(\"gratuitous spa == tpa ->\", socket.inet_ntoa(grat[14:18]) == socket.inet_ntoa(grat[24:28]))\n\n# ARP 没有校验和字段: 28 字节全部被字段占满, 连 2 字节余量都没有\nprint(\"field bytes =\", 8 + 6 + 4 + 6 + 4, \"== len(req)\", len(req) == 28, \"| room for checksum =\", len(req) - 28)"
+    },
+    {
+      "title": "NAT 至少改两个字段，改完要修两层校验和",
+      "body": "出口网关把 `10.0.0.5:40000` 换成 `203.0.113.7:51000`，实际动了两个校验和。\n\nIP 首部校验和只覆盖 20 字节首部；TCP 校验和覆盖**伪首部 + 整个 TCP 段**，伪首部里就含源 IP、目的 IP，所以改源 IP 时两个都得修。实跑：只换源 IP，`ip valid = False`、`tcp valid = False`；用 RFC 1624 增量法把 0x28ab 补偿到 0xf6a7，与全量重算同值。再改源端口 40000→51000，TCP 校验和要从 0xf5d0 修到 0x98d5；只改端口不动校验和，`valid = False`。\n\n为什么端口非改不可：只改 IP 是 1:1 静态 NAT，一个公网地址只能对应一台内网主机。端口是 16 位，65536 扣掉 1024 个保留，一个公网 IP 就有 64512 个出口端口，「地址复用」变成「五元组复用」，一条表项只有 13 字节（4+4+2+2+1）。\n\n少了会怎样：有的设备为省 CPU 只改 IP 不重算 TCP 校验和，对端内核静默丢掉整个段——握手照样成功，之后带数据的段全石沉大海。",
+      "codeLang": "python",
+      "tips": [
+        "改 IP 必须同时修两个校验和；只改端口时 IP 首部不含端口，只需修 TCP/UDP 那一个。",
+        "增量补偿比全量重算快得多，路由器和网卡都这么干；Linux 的 `nf_nat_mangle_*` 就是在原校验和上做补偿。",
+        "判包好坏要看对端反应，不要看本机发出的校验和字段——checksum offload 让它在抓包里永远是错的。"
+      ],
+      "pitfalls": [
+        "自制 SNAT 只改 IP 不修 TCP 校验和：握手能成、业务请求全部无响应，很容易误判成「服务端超时」。",
+        "把 UDP 校验和当可选直接清零：IPv4 里 0 表示不校验，NAT 之后等于放弃检出被改坏的载荷；IPv6 里 0 是非法值，直接丢。",
+        "五元组表项漏掉协议号：TCP 40000 与 UDP 40000 撞进同一条记录，DNS 应答被投递给 HTTP 连接。"
+      ],
+      "code": "import socket, struct\n\n\ndef ipb(s):\n    return socket.inet_aton(s)\n\n\ndef ones(data):\n    if len(data) % 2:\n        data += b\"\\x00\"\n    s = 0\n    for i in range(0, len(data), 2):\n        s += (data[i] << 8) + data[i + 1]\n    while s >> 16:\n        s = (s & 0xFFFF) + (s >> 16)\n    return s\n\n\ndef csum(data):\n    return ~ones(data) & 0xFFFF\n\n\ndef valid(data):\n    return ones(data) == 0xFFFF\n\n\ndef incr_update(hc, old, new):\n    # RFC 1624: HC' = ~(~HC + ~m + m')\n    s = (~hc & 0xFFFF) + (~old & 0xFFFF) + new\n    while s >> 16:\n        s = (s & 0xFFFF) + (s >> 16)\n    return ~s & 0xFFFF\n\n\nSRC, DST, PUB = \"10.0.0.5\", \"93.184.216.34\", \"203.0.113.7\"\n\n\ndef ip_hdr(src, payload_len):\n    h = struct.pack(\"!BBHHHBBH4s4s\", 0x45, 0, 20 + payload_len, 0x1234, 0, 64, 6, 0, ipb(src), ipb(DST))\n    return h[:10] + struct.pack(\"!H\", csum(h)) + h[12:]\n\n\ndef pseudo(src, seglen):\n    return ipb(src) + ipb(DST) + struct.pack(\"!BBH\", 0, 6, seglen)\n\n\nseg = struct.pack(\"!HHIIBBHHH\", 40000, 80, 1000, 0, 5 << 4, 0x18, 64240, 0, 0) + b\"GET / HTTP/1.1\\r\\n\\r\\n\"\nseg = seg[:16] + struct.pack(\"!H\", csum(pseudo(SRC, len(seg)) + seg)) + seg[18:]\nhdr = ip_hdr(SRC, len(seg))\nip_c0 = struct.unpack(\"!H\", hdr[10:12])[0]\ntcp_c0 = struct.unpack(\"!H\", seg[16:18])[0]\nprint(\"seg bytes =\", len(seg), \"ip hdr bytes =\", len(hdr))\nprint(\"ip csum =\", hex(ip_c0), \"valid =\", valid(hdr))\nprint(\"tcp csum =\", hex(tcp_c0), \"valid =\", valid(pseudo(SRC, len(seg)) + seg))\n\n# 1) only rewrite the source IP, touch neither checksum\nnat_hdr = hdr[:12] + ipb(PUB) + hdr[16:]\nprint(\"src IP rewritten, ip valid =\", valid(nat_hdr), \"| tcp valid =\", valid(pseudo(PUB, len(seg)) + seg))\n\n# 2) incremental update instead of full recompute\nhc, tc = ip_c0, tcp_c0\nfor o, n in zip(struct.unpack(\"!HH\", ipb(SRC)), struct.unpack(\"!HH\", ipb(PUB))):\n    hc = incr_update(hc, o, n)\n    tc = incr_update(tc, o, n)\nfixed_hdr = hdr[:10] + struct.pack(\"!H\", hc) + ipb(PUB) + hdr[16:]\nfull = csum(hdr[:10] + b\"\\x00\\x00\" + ipb(PUB) + hdr[16:])\nprint(\"ip csum\", hex(ip_c0), \"->\", hex(hc), \"| full recompute =\", hex(full), \"| valid =\", valid(fixed_hdr))\n\n# 3) now the source port: 40000 -> 51000\nseg_pub = seg[:16] + struct.pack(\"!H\", tc) + seg[18:]\nport_only = struct.pack(\"!H\", 51000) + seg_pub[2:]\nprint(\"port rewritten, tcp csum untouched, valid =\", valid(pseudo(PUB, len(port_only)) + port_only))\ntc2 = incr_update(tc, 40000, 51000)\nfinal = struct.pack(\"!H\", 51000) + seg_pub[2:16] + struct.pack(\"!H\", tc2) + seg_pub[18:]\nprint(\"port + incr update ->\", hex(tcp_c0), \"->\", hex(tc2), \"| valid =\", valid(pseudo(PUB, len(final)) + final))\nprint(\"raw 5-tuple =\", 4 + 4 + 2 + 2 + 1, \"bytes | ports per public IP =\", 65536 - 1024)"
+    },
+    {
+      "title": "端口池才是 NAT 的真上限，TIME_WAIT 决定它耗多快",
+      "body": "把 NAT 做成一个真跑的小网关：出口端口池 40000~40015 共 16 个，每次映射都由网关这一侧先关出口连接——端口进 TIME_WAIT，期间不能复用。代码连发 20 个请求，第 17 个直接失败（实跑 `pool empty, held = 16/16`）。\n\nTIME_WAIT 必须存在：主动关闭方要等 2MSL，一是最后的 ACK 丢了还能重传，二是让上一个连接迟到的段先消亡，串不到同四元组的新连接上。代价是端口被冻结 2MSL。谁先关谁背账：网关若对上游主动关（长连接空闲回收），TIME_WAIT 就全堆在出口端口上；让上游或客户端先关，状态就转给别人。\n\n余量其实很薄：64512 个端口，200 conn/s、TIME_WAIT 60 s 只要 12000 个，够；2000 conn/s 就要 120000 个，**32.26 秒**耗尽（代码末行）。故障形态很好认：内网上千人同时刷页面，新建连接全部超时、出口带宽利用率却不到 10%——不是带宽不够，是端口不够。\n\n本机实测：绑同一端口成功、connect 同一远端端口才抛 WSAEADDRINUSE(10048)。",
+      "codeLang": "python",
+      "tips": [
+        "查出口端口压力：Windows `netstat -ano | findstr TIME_WAIT`，Linux `ss -s` 看 timewait 计数，要在网关侧看。",
+        "把 TIME_WAIT 从网关挪走最省事的办法是改关闭顺序，让上游或客户端当主动关闭方。",
+        "Windows 的 SO_REUSEADDR 语义更激进，能抢别人在用的端口；服务端无脑打开只会掩盖问题。"
+      ],
+      "pitfalls": [
+        "用升带宽解决「高峰新建连接超时」：64512 个端口在 2000 conn/s、TIME_WAIT 60 s 下 32.26 秒用完，链路再宽也没用。",
+        "为消掉 TIME_WAIT 把 `tcp_tw_reuse`/`TcpTimedWaitDelay` 压到最小：复用窗口变短后迟到的旧连接段更容易污染新连接，表现为偶发 502 与数据错位。",
+        "NAT 表项只拿源地址做键：同一台内网主机开 100 个并发连接打同一目标，出口只给一个端口，第 2 个起全部失败。"
+      ],
+      "code": "import socket, threading, time\n\nPOOL_TOP, POOL_SIZE = 40000, 16      # 出口端口池 40000..40015\nfree = list(range(POOL_TOP, POOL_TOP + POOL_SIZE))\nheld = []                            # 已映射出去、仍在 TIME_WAIT 的出口端口\nlock = threading.Lock()\n\nsrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen(64)\nUPSTREAM = srv.getsockname()[1]\n\n\ndef echo_server():\n    while True:\n        try:\n            c, _ = srv.accept()\n        except OSError:\n            return\n        try:\n            c.sendall(b\"200 OK\")\n        finally:\n            c.close()\n\n\nthreading.Thread(target=echo_server, daemon=True).start()\n\n\ndef nat_translate():\n    with lock:\n        if not free:\n            return None\n        port = free.pop(0)\n    up = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    up.bind((\"127.0.0.1\", port))       # 出口侧源端口 = 映射端口\n    up.connect((\"127.0.0.1\", UPSTREAM))\n    up.settimeout(2)\n    data = up.recv(64)\n    up.close()                         # 出口侧先关：该端口进 TIME_WAIT\n    with lock:\n        held.append(port)              # TIME_WAIT 期间只记账，不归还\n    return port, data\n\n\nt0 = time.perf_counter()\nok = fail = 0\nfor i in range(20):\n    r = nat_translate()\n    if r is None:\n        fail += 1\n        if fail == 1:\n            print(\"conn\", i + 1, \"FAIL: pool empty, held =\", len(held), \"/\", POOL_SIZE)\n    else:\n        ok += 1\n        port, data = r\n        print(\"conn\", i + 1, \"nat out :%d -> :%d reply=%r\" % (port, UPSTREAM, data))\nprint(\"ok =\", ok, \"fail =\", fail, \"held =\", len(held), \"free =\", len(free),\n      \"elapsed_ms =\", round((time.perf_counter() - t0) * 1000, 1))\n\nusable = 65536 - 1024\nfor rate in (200, 2000):\n    for tw in (60, 120):\n        need = rate * tw\n        print(\"rate\", rate, \"conn/s x TIME_WAIT\", tw, \"s -> need\", need, \"ports, spare\", usable,\n              \"|\", \"OK\" if need <= usable else \"EXHAUSTED in %.2f s\" % (usable / rate))"
+    },
+    {
+      "title": "握手要几个 RTT，窗口又能换来多少吞吐",
+      "body": "本机 loopback 握手零点几毫秒、已建连接一次往返 31 µs（实跑中位数）——本机压测看不到时延成本；换到 60 ms 链路，同一交互贵两百倍。\n\n首字节前要付几个 RTT 可以数：DNS 命中 0、未命中 1；TCP 握手 1；TLS 1.3 是 1，TLS 1.2 是 2。于是最少 2 RTT、最多 4 RTT，150 ms 下就是 300 ms 与 600 ms。\n\n吞吐是除出来的：窗口字节 × 8 / RTT。64240 字节的窗口在 60 ms 上只值 8.57 Mbit/s；BDP = 1 Gbit/s × 60 ms = 7.5 MB，窗口要 7.5 MB 才不空转，所以必须靠 Window Scale（shift 7 后 8222720 字节，60 ms 下 1096.36 Mbit/s）。\n\n队头阻塞是同一笔账的另一面：TCP 按字节有序交付，中间丢一个段，接收窗口就不前进，后面已到的段只能躺在缓冲区，应用层看到的是「什么都没有」。初值 RTO 是 1 s（RFC 6298），连丢两次翻到 2 s，后面 5 个请求一起等 10 s（代码末行）。NAT 只是加长路径：多一跳多一次排队，队列满就丢包，换算成 RTO 就是秒级。",
+      "codeLang": "python",
+      "tips": [
+        "调吞吐前先算 BDP；窗口小于 BDP 时换拥塞算法完全没用。",
+        "首字节慢先数 RTT：DNS 未命中 + TLS 1.2 就是 4 个 RTT，改 DNS 缓存比换 CDN 便宜。",
+        "开启 TCP_NODELAY 关掉 Nagle，能消掉小包被延迟 ACK 拖住的那几十毫秒。"
+      ],
+      "pitfalls": [
+        "把 64240 当带宽上限：60 ms RTT 下它只值 8.57 Mbit/s，是千兆链路的 0.86%，多数「带宽够但慢」的工单根因就在这。",
+        "以为丢包只影响丢的那个请求：后面的段全堵在接收缓冲，丢两次就让 5 个请求一起等 10 s。",
+        "在 loopback 上压测完就下结论：往返 31 µs 的路径上永远测不出 RTT 成本，上线到 60 ms 才发现握手就吃掉 3 个 RTT。"
+      ],
+      "code": "import socket, threading, time\n\nsrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen(512)\nPORT = srv.getsockname()[1]\n\n\ndef echo(c):\n    while True:\n        try:\n            c.sendall(c.recv(64))\n        except OSError:\n            return\n\n\ndef acceptor():\n    while True:\n        try:\n            c, _ = srv.accept()\n        except OSError:\n            return\n        threading.Thread(target=echo, args=(c,), daemon=True).start()\n\n\nthreading.Thread(target=acceptor, daemon=True).start()\n\n# 1) 只看握手：连上就留着，不立刻 close，避免 aborted-close 触发 SYN 保护\nhs, held = [], []\nfor _ in range(20):\n    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    s.settimeout(2)\n    t0 = time.perf_counter()\n    s.connect((\"127.0.0.1\", PORT))\n    hs.append(time.perf_counter() - t0)\n    held.append(s)\nhs.sort()\nprint(\"handshake n=20: min = %.0f us, median = %.0f us\" % (hs[0] * 1e6, hs[len(hs) // 2] * 1e6))\n\n# 2) 已建连接上的一次往返\nc = socket.create_connection((\"127.0.0.1\", PORT))\nc.settimeout(2)\nrt = []\nfor _ in range(300):\n    t0 = time.perf_counter()\n    c.sendall(b\"ping\")\n    c.recv(4)\n    rt.append(time.perf_counter() - t0)\nrt.sort()\nprint(\"rtt n=300: min = %.0f us, median = %.0f us\" % (rt[0] * 1e6, rt[len(rt) // 2] * 1e6))\n\nprint(\"first-byte cost:\")\nfor name, dns, tls13 in ((\"DNS hit  + TLS1.3\", 0, True), (\"DNS miss + TLS1.3\", 1, True),\n                         (\"DNS hit  + TLS1.2\", 0, False), (\"DNS miss + TLS1.2\", 1, False)):\n    hops = dns + 1 + (1 if tls13 else 2)\n    print(\"  %s = %d RTT\" % (name, hops),\n          \" \".join(\"%dms->%dms\" % (rtt, hops * rtt) for rtt in (10, 30, 60, 150)))\n\nprint(\"window cap = window * 8 / RTT:\")\nfor win in (16384, 64240, 65535, 8222720):\n    print(\"  win = %-8d %s\" % (win, \" \".join(\"%dms:%.2fMbit/s\" % (rtt, win * 8 / (rtt / 1000) / 1e6)\n                                             for rtt in (10, 30, 60, 150))))\n\nbdp = 1e9 / 8 * 0.06\nprint(\"BDP 1Gbit/s x 60ms = %.1f MB; 64240 B window = %.2f%% of it\" % (bdp / 1e6, 64240 / bdp * 100))\nprint(\"one lost segment -> app stalls 1000 ms (initial RTO, RFC 6298)\")\nprint(\"lose twice -> RTO 2000 ms; 5 requests behind it wait 10000 ms\")\nfor s in held:\n    s.close()\nc.close()"
+    },
+    {
+      "title": "DNS 缓存与证书校验：两个看着不像网络问题的故障",
+      "body": "DNS 应答里的 TTL 不是「多久后失效」，而是「允许你缓存多久」。手写一条带两个 A 记录的应答解析，TTL 是 3600 与 300（实跑）。3600 意味着换 IP 后最长一小时才全局生效，所以正规迁移要提前一天把 TTL 调到 300、等旧记录过期再切；跳过这步，切完的一小时里总有一部分用户还打在旧 IP 上。\n\n比正缓存更阴的是**负缓存**：解析失败（NXDOMAIN）也会被缓存，时长取 SOA 的 MINIMUM（RFC 2308）。上游 DNS 抖动几秒产生的 NXDOMAIN，能让域名在缓存里「死」上几分钟到几小时，服务端正常但用户全白屏。\n\n证书校验失败是另一个伪装者，错误码 `CERTIFICATE_VERIFY_FAILED`。最常被误解的是主机名规则：SAN 里的 `*.example.com` 只覆盖一级，实跑结果 `a.example.com` 通过，`a.b.example.com` 和裸域 `example.com` 都不通过。真实原因按频率排：只发叶子证书没拼中间证书（浏览器能靠 AIA 自取，OkHttp/Java 不会）；客户端系统时间偏差；没发 SNI，服务端回了默认站点证书。",
+      "codeLang": "python",
+      "tips": [
+        "迁移前把 TTL 从 3600 调到 300，并等原 TTL 过期；这是唯一能保证「切完立刻生效」的做法。",
+        "证书链排查看 `openssl s_client -connect host:443 -showcerts`，数返回几张证书；只有一张就是缺中间证书。",
+        "负缓存时长看 SOA MINIMUM，改 DNS 供应商的 SOA 值比催用户清缓存有用。"
+      ],
+      "pitfalls": [
+        "拿 `*.example.com` 的证书去用裸域 `example.com` 或多级子域：代码实跑四条 False，浏览器/客户端一律拒绝。",
+        "只在浏览器里验证过就发布：浏览器信任系统根证书库且会补链，App 里用私有 CA 或自签证书必然 CERTIFICATE_VERIFY_FAILED。",
+        "把 NXDOMAIN 一律当「域名没配」：上游抖动几秒留下的负缓存会让域名继续解析失败几分钟到几小时。"
+      ],
+      "code": "import socket, struct\n\n# ---------- 手写一条 DNS 应答并逐字段读回 ----------\ndef ipb(s):\n    return socket.inet_aton(s)\n\n\ndef build_dns():\n    pkt = struct.pack(\"!HHHHHH\", 0x1234, 0x8180, 1, 2, 0, 0)\n    qname = b\"\".join(bytes([len(l)]) + l.encode() for l in \"www.example.com\".split(\".\")) + b\"\\x00\"\n    pkt += qname + struct.pack(\"!HH\", 1, 1)\n    for ttl, addr in ((3600, \"93.184.216.34\"), (300, \"203.0.113.7\")):\n        pkt += b\"\\xc0\\x0c\" + struct.pack(\"!HHIH\", 1, 1, ttl, 4) + ipb(addr)\n    return pkt\n\n\npkt = build_dns()\ntxid, flags, qd, an, ns, ar = struct.unpack(\"!HHHHHH\", pkt[:12])\nprint(\"pkt bytes =\", len(pkt), \"id =\", hex(txid), \"flags =\", hex(flags), \"qd/an =\", qd, an)\ni = 12\nlabels = []\nwhile pkt[i]:\n    ln = pkt[i]\n    labels.append(pkt[i + 1:i + 1 + ln].decode(\"ascii\"))\n    i += 1 + ln\ni += 5                       # 结束零字节 + qtype + qclass\nprint(\"qname =\", \".\".join(labels), \"| answer starts at offset\", i)\nfor k in range(an):\n    nxt = i + 2 if pkt[i] & 0xC0 else i + 1\n    rtype, rclass, ttl, rdlen = struct.unpack(\"!HHIH\", pkt[nxt:nxt + 10])\n    addr = socket.inet_ntoa(pkt[nxt + 10:nxt + 10 + rdlen])\n    print(\"answer\", k, \"type\", rtype, \"ttl\", ttl, \"s -> ip\", addr, \"| record ends at\", nxt + 10 + rdlen)\n    i = nxt + 10 + rdlen\nprint(\"consumed\", i, \"of\", len(pkt), \"bytes\")\n\n# ---------- 证书主机名匹配：SAN 通配符只覆盖一级 ----------\ndef san_match(pattern, host):\n    pattern, host = pattern.lower(), host.lower()\n    if pattern.startswith(\"*.\"):\n        return host.count(\".\") == pattern.count(\".\") and host.endswith(pattern[1:])\n    return pattern == host\n\n\nfor pat in (\"*.example.com\", \"example.com\"):\n    for host in (\"a.example.com\", \"a.b.example.com\", \"example.com\", \"badexample.com\"):\n        print(\"SAN %-15s vs %-20s ->\" % (pat, host), san_match(pat, host))"
+    }
+  ]
+}

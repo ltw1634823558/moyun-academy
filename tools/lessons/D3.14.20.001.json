@@ -1,0 +1,75 @@
+{
+  "kp_id": "D3.14.20.001",
+  "sections": [
+    {
+      "title": "一次系统调用就是一次模式切换，地板价 21.9 ns",
+      "body": "用户态调 `os.getpid()` 不是函数调用：CPU 执行 `syscall` 指令切到 ring 0，参数从用户寄存器搬到内核栈，跑 `sys_getpid`，再 `ret` 回来。这条路径上不能缺页、不能碰坏指针，所以每次都要付固定成本。\n\n本机（python 3.12.10 / Windows 11 / AMD64）20 万次实测：空循环 11.3 ns/op，`os.getpid()` 33.2 ns/op——扣掉循环基线，一次「glibc 包装 + 真正进内核」约 21.9 ns。这是系统调用的**地板价**：零参数、零拷贝、零竞争。\n\n`time.perf_counter_ns()` 是反例：63.1 ns/op 全落在用户态的几层函数调用上，因为 Windows 的 QPC 读的是共享的 `KUSER_SHARED_DATA` 页，根本不切模式；Linux 上对应的是 vDSO（`clock_gettime` / `gettimeofday`）。\n\n所以判断「这个调用贵不贵」先问一句：**它到底进没进内核**。同一个「读时间」的接口，走 vDSO 和走真 syscall 能差一到两个数量级。",
+      "code": "import os, time\n\ndef bench(label, fn, n):\n    t0 = time.perf_counter()\n    fn(n)\n    t1 = time.perf_counter()\n    per = (t1 - t0) / n * 1e9\n    print(\"%-22s %8d ops -> %8.1f ns/op\" % (label, n, per))\n    return per\n\nN = 200000\n\ndef empty(n):\n    for _ in range(n):\n        pass\n\ndef getpid(n):\n    g = os.getpid\n    for _ in range(n):\n        g()\n\ndef qpc(n):\n    c = time.perf_counter_ns\n    for _ in range(n):\n        c()\n\nbase = bench(\"empty loop\", empty, N)              # 11.3 ns/op\npid = bench(\"os.getpid\", getpid, N)               # 33.2 ns/op\nbench(\"time.perf_counter_ns\", qpc, N)             # 63.1 ns/op\nprint(\"marginal syscall cost: %.1f ns\" % (pid - base))   # 21.9 ns\n",
+      "codeLang": "python",
+      "tips": [
+        "量系统调用成本要减掉空循环基线，否则测到的全是解释器循环开销（本机基线就占 11.3 ns）。",
+        "`vDSO` 那类接口（Linux 的 `clock_gettime`、Windows 的 QPC）名字像系统调用，实际不切模式，不要跟真 syscall 混着算。"
+      ],
+      "pitfalls": [
+        "拿 `time.time()` 当基准去测别的调用，结果被它自己的 60 ns 噪声吞掉——先测基准，再测目标，差值才有意义。",
+        "在虚拟机上测系统调用成本然后写进文档：开启硬件虚拟化后 `syscall` 会被额外拦截，实测值可能比裸机贵好几倍。"
+      ]
+    },
+    {
+      "title": "固定开销决定小 IO 的上限：1 字节 3.9 us，1 MB 295 us",
+      "body": "每次系统调用付两笔钱：固定开销（模式切换 + 参数校验）和变动开销（按字节算的拷贝 / IO）。实测：`lseek`+`read` 读 1 字节 3949.7 ns，读 1 MB 294943.0 ns——相差 74.7 倍，数据量却相差 100 万倍。反推 1 MB 那次吞吐 3.56 GB/s，早就在内存带宽上跑了；1 字节那次几乎 100% 花在两次系统调用的固定成本上（每次约 1.97 us，含 fd 查找和 page cache 命中）。\n\n结论很反直觉：**小 IO 慢不是因为磁盘慢，是因为你在为模式切换付账**。\n\n拿这个数就能算容量：1000 个 1 字节的 `read` 是 3.95 ms，同样数据量一次读完 3.95 us，差 1000 倍。把读缓冲从 4 KB 改成 64 KB，系统调用次数直接降到 1/16，这一项就没了。所以 `read` 的缓冲区大小从来不是「随便给个 4096」，它直接决定 QPS 上限。",
+      "code": "import os, shutil, tempfile, time\n\nd = tempfile.mkdtemp(prefix=\"io_\")\nfd = -1\ntry:\n    p = os.path.join(d, \"big.bin\")\n    with open(p, \"wb\") as f:\n        f.write(b\"x\" * (4 * 1024 * 1024))\n    fd = os.open(p, os.O_RDONLY | os.O_BINARY)\n\n    R = 20000\n    t0 = time.perf_counter()\n    for _ in range(R):\n        os.lseek(fd, 0, 0)\n        os.read(fd, 1)\n    t1 = time.perf_counter()\n    small = (t1 - t0) / R * 1e9\n\n    t0 = time.perf_counter()\n    for _ in range(200):\n        os.lseek(fd, 0, 0)\n        os.read(fd, 1024 * 1024)\n    t1 = time.perf_counter()\n    big = (t1 - t0) / 200 * 1e9\n\n    print(\"lseek+read   1 B -> %9.1f ns/op\" % small)     # 3949.7\n    print(\"lseek+read 1 MB -> %9.1f ns/op\" % big)       # 294943.0\n    print(\"throughput 1 MB -> %9.2f GB/s\" % (1048576 / (big / 1e9) / 1e9))   # 3.56\n    print(\"ratio           -> %9.1f x\" % (big / small))  # 74.7\nfinally:\n    if fd >= 0:\n        os.close(fd)\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "缓冲区的选择是「每个请求的固定成本 / 每次调用的吞吐」之间的除法：延迟敏感选小缓冲，吞吐敏感选大缓冲。",
+        "同一份数据量下，把读次数从 N 降到 N/k，省下的就是 (N - N/k) × 每次固定开销。"
+      ],
+      "pitfalls": [
+        "用 `os.read(fd, 1)` 逐字节读文件：实测 3.9 us/字节，读 1 MB 要 4.1 s，而一次读完只要 0.3 ms。",
+        "反过来把缓冲区开到 100 MB 想省调用：每次 `read` 都要分配并清零那么大一块用户缓冲，缺页开销反而吃掉收益。"
+      ]
+    },
+    {
+      "title": "批量化的收益可以直接算出来：1024 次写贵 13.69 倍",
+      "body": "同一个文件写 1 MB：一次 `f.write(1MB)` 实测 764.71 us（含 open + write + close 三次调用），拆成 1024 次 `os.write(1KB)` 是 10465.24 us——13.69 倍。把差值摊到多出来的 1023 次调用上，每次 9.48 us，这就是本机一次 `WriteFile` 的价。\n\n注意这 9.48 us 比上一节 `getpid` 的 21.9 ns 贵 433 倍：**参数里有缓冲区**。内核要做 `copy_from_user`、检查页是否常驻、必要时分配页、更新 inode 的 `i_size` 和脏页链表——每一项都跟长度挂钩。`getpid` 一个参数都不带，自然便宜。\n\n所以「批量写」「批量读」「批量提交」不是风格问题，是把 N 次固定成本压成 1 次的算术。但也不能无限大：一次写超过管道缓冲（Linux 默认 64 KB）或 socket 发送缓冲，内核会把一次写切成多段，写者还要阻塞等读者取走，实测吞吐会掉下来。",
+      "code": "import os, shutil, tempfile, time\n\nd = tempfile.mkdtemp(prefix=\"w_\")\ntry:\n    data = b\"y\" * (1024 * 1024)\n    p1 = os.path.join(d, \"one.bin\")\n    t0 = time.perf_counter()\n    for _ in range(50):\n        with open(p1, \"wb\") as f:\n            f.write(data)\n    t1 = time.perf_counter()\n    one = (t1 - t0) / 50 * 1e6\n\n    p2 = os.path.join(d, \"many.bin\")\n    t0 = time.perf_counter()\n    for _ in range(50):\n        fd = os.open(p2, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_BINARY, 0o666)\n        for i in range(1024):\n            os.write(fd, data[i * 1024:(i + 1) * 1024])\n        os.close(fd)\n    t1 = time.perf_counter()\n    many = (t1 - t0) / 50 * 1e6\n\n    print(\"1 MB in 1 write      -> %9.2f us\" % one)        # 764.71\n    print(\"1 MB in 1024 writes  -> %9.2f us\" % many)       # 10465.24\n    print(\"ratio                -> %9.2f x\" % (many / one))   # 13.69\n    print(\"marginal per write   -> %9.2f us\" % ((many - one) / 1023))   # 9.48\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "把「每次循环一次 syscall」改成「攒满一块再 syscall」，收益就是 (N-1) × 单次固定成本，可以事先估算。",
+        "`writev` / `sendmsg` 这类向量接口能把多次写合成一次系统调用，省掉的就是上面那个 9.48 us 的整数倍。"
+      ],
+      "pitfalls": [
+        "日志逐行 `flush()`：每行多一次 `WriteFile`，10 万行/秒就是每秒 0.95 s 纯系统调用开销。",
+        "以为 `f.write()` 立刻落盘：它只写进用户态缓冲，真正的系统调用发生在缓冲满或 `flush()` 时——测吞吐时忘了这一点，量到的是内存拷贝速度。"
+      ]
+    },
+    {
+      "title": "上下文切换比系统调用贵一个数量级",
+      "body": "系统调用是「同一进程进内核」；上下文切换是「换一个进程跑」——要保存 / 恢复寄存器组、换页表、刷 TLB、更新调度统计。两件事的价格差一个数量级。\n\n实测：两个线程用 `queue.Queue` 打乒乓 20000 轮，20928.0 ns/轮，每轮两次唤醒加两次切换，折合每次切换 10464.0 ns；而一对 `lseek`+`read` 只要 3949.7 ns。进程级更贵：`subprocess.run([python, \"-c\", \"pass\"])` 35.81 ms/次（含 CPython 解释器启动和装载，真实的生产进程只会更贵）。\n\n这组数直接解释「线程开太多反而更慢」：1 万 QPS、每请求 2 次切换 = 每秒 20 万次 × 10.46 us = 2.09 s/s，一个核全花在切换上，业务代码一行没跑。所以线程池的核心不是「复用线程」，是**把切换次数压到与 CPU 核数同阶**。",
+      "code": "import queue, subprocess, sys, threading, time\n\nq1, q2 = queue.Queue(), queue.Queue()\nROUNDS = 20000\n\ndef worker():\n    while True:\n        v = q1.get()\n        if v is None:\n            return\n        q2.put(v)\n\nt = threading.Thread(target=worker)\nt.start()\nt0 = time.perf_counter()\nfor i in range(ROUNDS):\n    q1.put(i)\n    q2.get()\nt1 = time.perf_counter()\nq1.put(None)\nt.join()\nper_round = (t1 - t0) / ROUNDS * 1e9\nprint(\"thread ping-pong  %6d rounds -> %9.1f ns/round\" % (ROUNDS, per_round))  # 20928.0\nprint(\"per context switch            -> %9.1f ns\" % (per_round / 2))           # 10464.0\n\nt0 = time.perf_counter()\nfor _ in range(20):\n    subprocess.run([sys.executable, \"-c\", \"pass\"], capture_output=True)\nt1 = time.perf_counter()\nprint(\"process spawn + exit          -> %9.2f ms\" % ((t1 - t0) / 20 * 1e3))   # 35.81\n",
+      "codeLang": "python",
+      "tips": [
+        "线程数超过核数以后，每多一个线程都在给调度器交切换税；真正的并发上限由核数和阻塞比例决定。",
+        "`queue.Queue` 的 ping-pong 顺带测了锁和唤醒（futex / 事件对象），比纯 `sched_yield` 更接近真实业务。"
+      ],
+      "pitfalls": [
+        "用「起 1000 个线程」解决 IO 等待：切换成本 10.46 us × 每秒上百万次，CPU 全用在调度上，吞吐反而比单线程低。",
+        "把进程池当线程池用：每次 `spawn` 35.81 ms，短任务全被启动成本吃掉（任务本身 1 ms、开销 36 ms）。"
+      ]
+    },
+    {
+      "title": "真实故障：profiler 看不到的系统调用把 CPU 打满",
+      "body": "把系统调用塞进热循环的后果是：profiler 里看不到它，CPU 却被打满。实测 `os.stat(sys.executable)` 5933.6 ns/次，是 `getpid` 的 178 倍——要解析路径、逐段查 dentry 缓存、可能还要进文件系统；100 万次就是 5.934 s。\n\n真实形态：每行日志都 `flush()` + `fsync()`。实测 5000 行花了 3.200 s；同一个文件换成 1 MB 缓冲、只在关闭时落盘，5000 行 0.003 s——差 1000 倍以上。`fsync` 是少数「必须等磁盘」的系统调用，它把每次写的固定成本换成了毫秒级等待，在请求路径上等于给每个请求加 0.64 ms 延迟（3.200 s / 5000）。\n\n修法有三层，顺序不能反：先去掉请求路径上的 `fsync`；再用 `io.BufferedWriter` / `logging` 的 `MemoryHandler` 把 N 次写合成 1 次；最后才考虑异步写。异步只是把等待挪走，系统调用的固定成本还在。",
+      "code": "import os, shutil, sys, tempfile, time\n\np = sys.executable\nN = 50000\nt0 = time.perf_counter()\nfor _ in range(N):\n    os.stat(p)\nt1 = time.perf_counter()\nper = (t1 - t0) / N * 1e9\nprint(\"os.stat(exe)          -> %8.1f ns/op\" % per)          # 5933.6\nprint(\"1e6 stats would take  -> %8.3f s\" % (per * 1e6 / 1e9))   # 5.934\n\nd = tempfile.mkdtemp(prefix=\"log_\")\ntry:\n    LINES = 5000\n    t0 = time.perf_counter()\n    with open(os.path.join(d, \"raw.log\"), \"w\", encoding=\"utf-8\") as f:\n        for i in range(LINES):\n            f.write(\"line %d\\n\" % i)\n            f.flush()\n            os.fsync(f.fileno())\n    t1 = time.perf_counter()\n    print(\"5000 lines + fsync    -> %8.3f s\" % (t1 - t0))      # 3.200\n\n    t0 = time.perf_counter()\n    with open(os.path.join(d, \"buf.log\"), \"w\", encoding=\"utf-8\", buffering=1 << 20) as f:\n        for i in range(LINES):\n            f.write(\"line %d\\n\" % i)\n    t1 = time.perf_counter()\n    print(\"5000 lines buffered   -> %8.3f s\" % (t1 - t0))      # 0.003\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "性能排查先看 `strace -c` / Process Monitor 的调用次数，再看火焰图——纯用户态 profiler 会把时间算在「库里」而不是系统调用上。",
+        "`fsync` 只该出现在「必须保证持久化」的少数点（事务提交、文件 rename 之后），不要出现在日志的每一行上。"
+      ],
+      "pitfalls": [
+        "给日志加 `fsync` 求「不丢日志」：实测每个请求多 0.64 ms，1 万 QPS 下单这一项就要 6.4 个核。",
+        "用 `os.path.exists()` 做请求级校验：它是一次 `stat`，5.9 us/次，放在热路径上比读一次缓存还贵。"
+      ]
+    }
+  ]
+}

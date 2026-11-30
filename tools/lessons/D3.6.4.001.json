@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.6.4.001",
+  "sections": [
+    {
+      "title": "「脏读」的判据只有一条：这个值有没有被提交过",
+      "body": "判据只有一条：把这次读到的值拿去问「它是否曾经出现在某个已提交的版本里」。答「否」就是脏读；答「是」就不可能是脏读，最多是不可重复读。这条判据不需要回忆级别名，只要知道那一版有没有被提交过。\n\n脏读要成立，两个条件必须同时为真：读方既不取锁也不看快照（相当于直接读对方的写缓冲），并且写方还没提交。少一个都不成。下面这段在 WAL 模式下把这两个条件拆开：写连接 `BEGIN IMMEDIATE` 后把 `bal` 改成 999，它自己读得到 999；另一个连接读同一行只拿到 100，直到 `COMMIT` 之后才变成 999——脏读发生了 0 次。\n\n这也解释了「读已提交能避免脏读」为什么容易被读成「只有它能避免脏读」。真实情况是：MVCC 引擎（PostgreSQL、SQLite、MySQL InnoDB）在能用的最低级别上就已经不给未提交版本，读已提交只是第一个**在标准里写下承诺**的级别。反过来说，凡是你测出来的不一致，读到的值都提交过——那就一定不是脏读，别再往脏读上归因。\n\n所以归因顺序可以固定下来：先查这个值提交过没有（脏读），再查同一行的值变没变（不可重复读），最后才看行数或行集。",
+      "code": "import sqlite3, tempfile, shutil, os\n\nd = tempfile.mkdtemp(prefix=\"iso1_\")\ntry:\n    db = os.path.join(d, \"t.db\")\n    w = sqlite3.connect(db)\n    print(\"journal_mode ->\", w.execute(\"PRAGMA journal_mode=WAL\").fetchone()[0])   # wal\n    w.execute(\"CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER)\")\n    w.execute(\"INSERT INTO acct VALUES (1, 100)\")\n    w.commit()\n    w.isolation_level = None                 # 关掉隐式 BEGIN，事务自己写\n    w.execute(\"BEGIN IMMEDIATE\")\n    w.execute(\"UPDATE acct SET bal = 999 WHERE id = 1\")\n    own = w.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0]\n\n    r = sqlite3.connect(db)                  # 另一个连接 = 另一个会话\n    r.isolation_level = None\n    seen = r.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0]\n    print(\"writer sees (uncommitted) =\", own)               # 999\n    print(\"reader sees               =\", seen)              # 100\n    print(\"reader sees uncommitted   ->\", own == seen)      # False\n    w.execute(\"COMMIT\")\n    print(\"reader after commit       =\",\n          r.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])   # 999\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "脏读的判据是「这个值提交过没有」，不是「这个值新不新」：旧值不一定脏，新值也可能脏。",
+        "自己连接读到未提交的 999 不算脏读——同一事务看见自己的修改是必须的；脏读只看**另一个**会话能不能看到。",
+        "归因顺序固定成三步：提交过没有 -> 同一行变没变 -> 行数变没变。顺序反了就会把不可重复读说成脏读。"
+      ],
+      "pitfalls": [
+        "把「读到了旧数据」当脏读：WAL 下读方拿到的 100 是提交过的旧版本，可重放、可回滚，属于正常快照读。",
+        "在 autocommit 连接上做两步校验（先查余额、再扣款），以为没有脏读就安全：中间那条 UPDATE 一提交，两次查询已经跨快照了。",
+        "把 `sqlite3` 的 `isolation_level=None` 当成「没有事务」：它只关掉隐式 BEGIN，你手写的 BEGIN / COMMIT 照样生效。"
+      ]
+    },
+    {
+      "title": "行变了叫不可重复读，行数变了叫幻读：两者同时由「两次读是否同一个快照」决定",
+      "body": "两个异常的名字由「你重复观测的对象」决定：对象是一行 → 不可重复读；对象是一个条件的结果集（COUNT、SUM、WHERE 命中的行） → 幻读。但**它们是否发生**跟级别名无关，只跟一件事有关：两次观测是不是落在同一个快照上。\n\n同一份数据，两种读法，一次实验跑出两个异常。autocommit 连接连读两次：`(50, 10000)` 变成 `(51, 11099)`，行数 +1，这是幻读的形态；同一行 id=7 从 200 变成 999，这是不可重复读。唯一的差别是中间另一个事务 `COMMIT` 了一次。改成用 `BEGIN` 包住两次读：`(51, 11099)` 两次一模一样，id=7 也是 999→999，`COMMIT` 之后的下一个快照才看到 `(52, 11277)` 和 777。\n\n所以「RR 防不可重复读、SERIALIZABLE 防幻读」这种名字对应会骗人：真正生效的是事务边界。autocommit 下每条 SELECT 各开一个新快照，连接标成 SERIALIZABLE 也照样读到 51 行；反过来只要两次读在一个读事务里，WAL 快照就同时挡住行变化和行集变化。\n\n这一点是本篇最容易记混的，而且它是**机制误解**而不是记忆陷阱：级别不是全局开关，而是「快照粒度 + 锁范围」的组合名。",
+      "code": "import sqlite3, tempfile, shutil, os\n\nd = tempfile.mkdtemp(prefix=\"iso2_\")\ntry:\n    db = os.path.join(d, \"t.db\")\n    c = sqlite3.connect(db); c.isolation_level = None\n    c.execute(\"PRAGMA journal_mode=WAL\")\n    c.execute(\"CREATE TABLE t(id INTEGER PRIMARY KEY, price INTEGER)\")\n    c.executemany(\"INSERT INTO t VALUES (?,?)\", [(i, 200) for i in range(1, 51)])\n    w = sqlite3.connect(db); w.isolation_level = None\n\n    q = \"SELECT COUNT(*), SUM(price) FROM t WHERE price > 100\"\n    one = \"SELECT price FROM t WHERE id = 7\"\n\n    # A) autocommit：每条 SELECT 各自开一个新快照\n    a1, r1 = c.execute(q).fetchone(), c.execute(one).fetchone()[0]\n    w.execute(\"BEGIN\"); w.execute(\"UPDATE t SET price = 999 WHERE id = 7\")\n    w.execute(\"INSERT INTO t VALUES (51, 300)\"); w.execute(\"COMMIT\")\n    a2, r2 = c.execute(q).fetchone(), c.execute(one).fetchone()[0]\n    print(\"A autocommit    count/sum:\", a1, \"->\", a2, \" row7:\", r1, \"->\", r2)\n    # 实跑：(50, 10000) -> (51, 11099)  row7: 200 -> 999\n\n    # B) 一个读事务：两次 SELECT 落在同一快照\n    c.execute(\"BEGIN\")\n    b1, s1 = c.execute(q).fetchone(), c.execute(one).fetchone()[0]\n    w.execute(\"BEGIN\"); w.execute(\"UPDATE t SET price = 777 WHERE id = 7\")\n    w.execute(\"INSERT INTO t VALUES (52, 400)\"); w.execute(\"COMMIT\")\n    b2, s2 = c.execute(q).fetchone(), c.execute(one).fetchone()[0]\n    c.execute(\"COMMIT\")\n    print(\"B same snapshot count/sum:\", b1, \"->\", b2, \" row7:\", s1, \"->\", s2)\n    # 实跑：(51, 11099) -> (51, 11099)  row7: 999 -> 999\n    print(\"B unchanged:\", b1 == b2 and s1 == s2)          # True\n    print(\"B next snapshot count/sum:\", c.execute(q).fetchone(),\n          \" row7:\", c.execute(one).fetchone()[0])         # (52, 11277) 777\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "先看重复观测的对象：重复读一行 = 不可重复读，重复跑一个条件 = 幻读。",
+        "再看会不会发生：两次读之间有没有 COMMIT、在不在同一个 BEGIN 里，这比级别名更决定结果。",
+        "`sqlite3` 的 SELECT 在 autocommit 下不自动开事务；想要快照就显式 `BEGIN`，别指望级别替你开。"
+      ],
+      "pitfalls": [
+        "以为「连上了数据库就自动有事务」：实测同一条件两次查 50 -> 51、同一行 200 -> 999，一次实验两个异常全中。",
+        "开好 `BEGIN` 却又调用 `executescript()` 这类会先隐式提交的接口，快照当场断掉，后半段又回到新快照。",
+        "觉得「只读操作不用开事务」：只读最需要快照，写反而有锁替你兜着。"
+      ]
+    },
+    {
+      "title": "四个级别不是强弱排行，是三种机制的叠加：12 个格子只有 6 个 blocked",
+      "body": "把四个级别当成强弱排行榜，就会在 MySQL 上测出「RR 也防幻读」而怀疑标准错了。正确的分解是三种机制的叠加：RU 不看快照（允许读未提交）；RC 每条语句一个新快照；RR 整个事务一本快照，但锁只锁到**已经存在的行**；SERIALIZABLE 在 RR 之上再加范围锁或谓词锁，要么让读与写互相冲突。\n\n幻读难防的根源就在「锁只能锁已存在的行」：新插入的那行在第一次查询时并不存在，没有行可以锁。要挡住它必须锁住「还不存在的空间」——间隙锁、谓词锁，或者干脆让读也去排队。\n\n矩阵实跑：4 级 × 3 异常 = 12 格，blocked 只有 6 格；分列数是脏读 3 格、不可重复读 2 格、幻读 1 格；三列全 blocked 的级别只有 1 个。换成增量看更清楚：RU→RC 补 1 格，RC→RR 补 1 格，RR→SER 补 1 格，每上一级只多买一格。\n\nMySQL InnoDB 的 RR 用 next-key lock（记录锁 + 间隙锁），把大部分幻读也挡掉了，所以「RR 会幻读」在 InnoDB 上复现不出来。矩阵来自 ANSI 标准对**基于锁的实现**的假设，不是每个引擎的行为——这又是「机制误解」型记混：把标准的假设当成引擎的事实。",
+      "code": "-- sqlite3 3.49\nCREATE TABLE isolation_matrix(\n  lvl_no INTEGER, lvl TEXT, dirty TEXT, nonrep TEXT, phantom TEXT\n);\nINSERT INTO isolation_matrix VALUES\n  (1, 'READ UNCOMMITTED', 'possible', 'possible', 'possible'),\n  (2, 'READ COMMITTED',   'blocked',  'possible', 'possible'),\n  (3, 'REPEATABLE READ',  'blocked',  'blocked',  'possible'),\n  (4, 'SERIALIZABLE',     'blocked',  'blocked',  'blocked');\n\nSELECT lvl_no, lvl, dirty, nonrep, phantom FROM isolation_matrix ORDER BY lvl_no;\n\n-- blocked 一共 6 格：dirty 3 / nonrep 2 / phantom 1\nSELECT SUM(dirty = 'blocked') AS dirty_blocked,\n       SUM(nonrep = 'blocked') AS nonrep_blocked,\n       SUM(phantom = 'blocked') AS phantom_blocked,\n       SUM((dirty = 'blocked') + (nonrep = 'blocked') + (phantom = 'blocked')) AS blocked_of_12\nFROM isolation_matrix;",
+      "codeLang": "sql",
+      "tips": [
+        "别背等级名字，记三种机制：不看快照 / 一本快照 / 锁范围。",
+        "幻读只在「新行」上出现，因为旧行有锁；判据是「这次插进来的那一行，第一次查询时存在吗」。",
+        "在 MySQL 上验证标准矩阵会得到不一致的结论，先确认引擎锁实现（InnoDB 是 next-key lock）。"
+      ],
+      "pitfalls": [
+        "把「级别越高越安全」当结论：每上一级只多挡 1 格，而锁等待的代价是整段持锁时间的排队。",
+        "在 InnoDB 上测不出 RR 的幻读就下结论说标准错了：标准假设的是纯行锁，间隙锁是引擎额外送的。",
+        "把 SERIALIZABLE 当成「没有问题」：它挡的是一致性，不挡死锁和超时，反而更容易撞上。"
+      ]
+    },
+    {
+      "title": "三个经典异常一个都没犯，200 行求和还是差了 100",
+      "body": "真实误判：对账脚本，200 行、每行 100，逐行 `SELECT bal` 累加，连接是 autocommit。第 50 行读完、第 51 行读之前，另一个事务把 100 从 id=50 转到 id=51 并提交。脚本报 20100，真实是 20000，差 100（0.5%）。\n\n三个经典异常一个都没出现：读到的每个值都提交过（不是脏读）；同一行一次也没重复读（谈不上不可重复读）；每次都按主键取一行，没有「同条件两次查」（谈不上幻读）。它照样错了，因为观测跨越了多个快照，而集合在观测过程中移动了——前 50 行是旧状态、后 150 行是新状态，这个拼出来的视图在任何时刻都不存在。这类不一致叫跨语句不一致（读偏斜），不在那三个名字里。\n\n修法两条，实测都回到 20000：用一个 `BEGIN` 包住整个循环（一个快照），或者写成一条 `SELECT SUM(bal)`，让引擎在一次读取里算完。\n\n把「只有 3 个异常」当成「只有 3 种不一致」，是本篇第二个机制误解。行级保证拼不出全局一致的视图——只要观测跨了快照，任何单行承诺都救不了你。",
+      "code": "import sqlite3, tempfile, shutil, os\n\nd = tempfile.mkdtemp(prefix=\"iso4_\")\ntry:\n    db = os.path.join(d, \"t.db\")\n    c = sqlite3.connect(db); c.isolation_level = None\n    c.execute(\"PRAGMA journal_mode=WAL\")\n    c.execute(\"CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER)\")\n    c.executemany(\"INSERT INTO acct VALUES (?,?)\", [(i, 100) for i in range(1, 201)])\n    w = sqlite3.connect(db); w.isolation_level = None\n    print(\"rows=200 each=100, SUM =\", c.execute(\"SELECT SUM(bal) FROM acct\").fetchone()[0])\n\n    # 1) autocommit：每行一条 SELECT，各自一个新快照\n    tot = 0\n    for i in range(1, 201):\n        if i == 51:                       # 读到第 50 行之后，别的事务转账并提交\n            w.execute(\"BEGIN\")\n            w.execute(\"UPDATE acct SET bal = bal - 100 WHERE id = 50\")\n            w.execute(\"UPDATE acct SET bal = bal + 100 WHERE id = 51\")\n            w.execute(\"COMMIT\")\n        tot += c.execute(\"SELECT bal FROM acct WHERE id = ?\", (i,)).fetchone()[0]\n    print(\"A autocommit    sum =\", tot, \" drift =\", tot - 20000)     # 20100  drift = 100\n\n    # 2) 显式读事务：整个循环落在一个快照\n    c.execute(\"BEGIN\")\n    tot2 = sum(c.execute(\"SELECT bal FROM acct WHERE id = ?\", (i,)).fetchone()[0]\n               for i in range(1, 201))\n    c.execute(\"COMMIT\")\n    print(\"B one snapshot  sum =\", tot2, \" drift =\", tot2 - 20000)   # 20000  drift = 0\n\n    # 3) 一条聚合 SQL：引擎在一次读取里算完\n    print(\"C single SELECT sum =\", c.execute(\"SELECT SUM(bal) FROM acct\").fetchone()[0])  # 20000\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "行级保证不等于全局一致：只要观测跨快照，逐行读出来的和就可能不等于真实和。",
+        "对账、报表这类「读一整个集合」的任务，要么一条聚合 SQL，要么一个读事务；别用 for 循环逐行取。",
+        "先估漂移量级再决定修不修：200 行漏 100 是 0.5%，行数越多、写入越频繁，漂移越大。"
+      ],
+      "pitfalls": [
+        "以为没有脏读、不可重复读、幻读就等于一致：实测 20100 对 20000，三个异常一个没犯。",
+        "用 ORM 的 `for row in session.query(...)` 逐行取来求和：多次 fetch 可能各成快照，结果和一条 SUM 对不上。",
+        "把这种差异当成「数据被改坏了」去查库：库是对的，错的是观测方式。"
+      ]
+    },
+    {
+      "title": "反推级别：两个问句定级，价格是被阻塞的 321 毫秒",
+      "body": "选级别可以压成两个问句。第一句：这次读，允不允许看到比事务开始更晚的状态？不允许 → 用读事务把多次读包起来（RR 或快照）；允许 → RC 就够，别再往上加锁。第二句：两次读之间可能插进新行，而且我在意吗？在意 → 需要范围锁（SERIALIZABLE，或把条件实体化成唯一约束/行锁）；不在意 → RR 足够。\n\n价格实测：写锁被一个持锁 300 ms 的事务占住时，`timeout=0` 的连接 0.5 ms 就收到 `database is locked`；`timeout=2` 的连接等 321 ms 才拿到锁。多出来的这 320 ms 就是隔离的账单——你买到的是「读不到中间态」，付出的是排队。\n\n排队时间不是常数：它是并发流量与持锁时长的函数。持锁从 300 ms 压到 30 ms，同一把锁能通过的写事务大约多 10 倍；反过来，为了防一个实际不会发生的幻读把整段循环包进 SERIALIZABLE，换来的常常是一串超时。\n\n所以级别不是「越高越安全」，而是「哪些读必须一致」的取舍：读一致性越强，可并发的窗口越小。先定哪几次读必须在同一个视图里，再选级别；顺序反了，只能靠调大 timeout 硬撑。",
+      "code": "import sqlite3, tempfile, shutil, os, threading, time\n\nd = tempfile.mkdtemp(prefix=\"iso5_\")\ntry:\n    db = os.path.join(d, \"t.db\")\n    init = sqlite3.connect(db)\n    init.execute(\"PRAGMA journal_mode=WAL\")\n    init.execute(\"CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER)\")\n    init.execute(\"INSERT INTO acct VALUES (1, 100)\"); init.commit(); init.close()\n\n    HOLD = 0.30                  # 持锁 300 ms\n    held = threading.Event()\n\n    def holder():\n        h = sqlite3.connect(db, timeout=5); h.isolation_level = None\n        h.execute(\"BEGIN IMMEDIATE\")\n        h.execute(\"UPDATE acct SET bal = bal + 1 WHERE id = 1\")\n        held.set()\n        time.sleep(HOLD)\n        h.execute(\"COMMIT\"); h.close()\n\n    t = threading.Thread(target=holder); t.start(); held.wait(5)\n\n    a = sqlite3.connect(db, timeout=0); a.isolation_level = None\n    t0 = time.perf_counter()\n    try:\n        a.execute(\"BEGIN IMMEDIATE\")\n        print(\"timeout=0  acquired (unexpected)\")\n    except sqlite3.OperationalError as e:\n        print(\"timeout=0  -> %s  after %.1f ms\" % (e, (time.perf_counter() - t0) * 1000))\n        # 实跑：database is locked  after 0.5 ms\n\n    b = sqlite3.connect(db, timeout=2.0); b.isolation_level = None\n    t0 = time.perf_counter()\n    b.execute(\"BEGIN IMMEDIATE\")\n    ms = (time.perf_counter() - t0) * 1000\n    b.execute(\"ROLLBACK\")\n    print(\"timeout=2  -> acquired after %.0f ms (holder slept %.0f ms)\" % (ms, HOLD * 1000))\n    # 实跑：acquired after 321 ms (holder slept 300 ms)\n    t.join()\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "两个问句定级：允不允许看到更晚的状态；在不在意两次读之间插进新行。",
+        "锁等待时间随并发和持锁时长变化，别把某次测到的 321 ms 当常数。",
+        "把条件实体化成唯一约束，常常比升到 SERIALIZABLE 便宜：用索引冲突换范围锁。"
+      ],
+      "pitfalls": [
+        "为了保险把所有事务设成 SERIALIZABLE：持锁 300 ms 时，另一个写连接要么等 321 ms、要么 0.5 ms 直接 `database is locked`。",
+        "用 `timeout=0` 的连接跑后台任务，一碰热点行立刻抛锁错误，还以为是数据库不稳定。",
+        "把长循环（比如逐条更新 200 行）包进一个事务：一致性买到了，持锁时间也线性变长。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,76 @@
+{
+  "kp_id": "D3.14.23.001",
+  "sections": [
+    {
+      "title": "inode 存元数据，dentry 只是一个名字",
+      "body": "文件名根本不在 inode 里。inode 是一块定长的元数据记录：大小、`nlink` 链接计数、数据块指针、三个时间戳。目录则是一张 `(名字, inode 号)` 的表，表里的一行就是 dentry 的磁盘形态。所以「文件有几个名字」这件事由 inode 的 `nlink` 记账，而不是由 inode 里存名字。\n\n**硬链接 = 新增一行指向同一个 inode 号。** 本机（Windows NTFS，python 3.12.10）实测：新建 `report.txt` 后 `nlink=1 size=4096`；`os.link` 出第二个名字后，两个名字的 `st_ino` 都是 `7881299348658734`，`nlink=2`；通过 `report.bak` 追加 100 字节，`report.txt` 的大小同时变成 `4196`；`os.remove` 掉 `report.bak`，`nlink` 回到 `1`，`size` 和内容 `4196` 字节都完好。\n\n这解释了两件日常会踩的事：`cp` 和硬链接**不等价**（`cp` 造新 inode，改副本不影响原件）；`rm` 掉一个还有别的名字的文件**不释放空间**，因为还有 dentry 指向那个 inode。",
+      "code": "import os, shutil, tempfile\n\nd = tempfile.mkdtemp(prefix=\"inode_\")\ntry:\n    a = os.path.join(d, \"report.txt\")\n    with open(a, \"wb\") as f:\n        f.write(b\"x\" * 4096)\n    print(\"create: nlink=%d size=%d\" % (os.stat(a).st_nlink, os.stat(a).st_size))\n\n    b = os.path.join(d, \"report.bak\")          # 第二个名字指向同一个 inode\n    os.link(a, b)\n    sa, sb = os.stat(a), os.stat(b)\n    print(\"after link: ino_a=%d ino_b=%d same=%s nlink=%d\"\n          % (sa.st_ino, sb.st_ino, sa.st_ino == sb.st_ino, sa.st_nlink))\n\n    with open(b, \"ab\") as f:                   # 通过 b 写，a 立刻看到\n        f.write(b\"y\" * 100)\n    print(\"append via b: size_a=%d size_b=%d\"\n          % (os.stat(a).st_size, os.stat(b).st_size))\n\n    os.remove(b)                               # 只摘掉一条目录项\n    s = os.stat(a)\n    with open(a, \"rb\") as f:\n        data = len(f.read())\n    print(\"after unlink b: nlink=%d size=%d data=%d\" % (s.st_nlink, s.st_size, data))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "看一个路径到底指向哪个 inode，比对 `os.stat(p).st_ino` 比肉眼比内容可靠：内容相同的两个文件 inode 不同就是两个文件。",
+        "`st_nlink` 是「还有几个名字」的计数，删名字减一，减到 0 且没有 fd 打开才回收数据块。",
+        "跨文件系统的硬链接必然失败（Linux 是 `EXDEV`），因为 inode 号只在单个文件系统内唯一。"
+      ],
+      "pitfalls": [
+        "把硬链接当备份：改了「备份」等于改了原件。反过来 `rsync --link-dest` / `tar` 存硬链接是有意为之，`nlink>1` 不是磁盘异常。",
+        "以为 `os.remove` 之后空间立刻回来：只要还有另一个硬链接或一个打开的 fd，数据块就一直在，`df` 数字不动。"
+      ]
+    },
+    {
+      "title": "路径解析的成本几乎全在缓存命中，不在分量数",
+      "body": "一次 `stat(\"/a/b/c/f\")` 要先按分隔符切段，再逐段拿名字去 dentry 缓存里做哈希查找，命中就直接拿到 inode，不用碰磁盘。所以「路径很深所以很慢」这个直觉需要验证。\n\n本机实测（每档 2 万次，多轮）：深度 1 的路径 `stat` 是 5666.1 ns，深度 8 是 5782.8 ns，8 层目录只多 116.7 ns；换几轮再测，这个差值在 5.7~294.9 ns 之间漂，折合每层不到 40 ns——而同一行代码重复测的抖动本身就有几百纳秒，**分量数根本不在热点上**。\n\n真正贵的是未命中：`stat` 一个不存在的名字要 6365.9 ns（另一轮 7523.7 ns），比命中贵 1.12~1.19 倍。因为 dentry 缓存里查不到，还得向文件系统发一次目录查找（Windows 上走 `NtQueryAttributesFile`，NTFS 用 B 树按名字找），失败后再插一个 negative dentry 记住「这个名字不存在」。\n\n结论落到优化上：把 8 层目录「打平」只省一两百纳秒/次，而把 3000 次多余的 `stat` 去掉能省 21.9 ms——先数调用次数，再谈路径结构。",
+      "code": "import os, shutil, tempfile, time\n\nd = tempfile.mkdtemp(prefix=\"dcache_\")\ntry:\n    cur, paths = d, {}\n    for depth in range(1, 9):\n        cur = os.path.join(cur, \"d%d\" % depth)\n        os.mkdir(cur)\n        p = os.path.join(cur, \"f.txt\")\n        with open(p, \"wb\") as f:\n            f.write(b\"x\")\n        paths[depth] = p\n\n    def bench(fn, n=20000):\n        t0 = time.perf_counter()\n        for _ in range(n):\n            fn()\n        return (time.perf_counter() - t0) / n * 1e9\n\n    st = os.stat\n    shallow, deep = paths[1], paths[8]\n    hit = bench(lambda: st(shallow))\n    deep_ns = bench(lambda: st(deep))\n    print(\"stat depth=1 -> %8.1f ns\" % hit)\n    print(\"stat depth=8 -> %8.1f ns\" % deep_ns)\n    print(\"delta        -> %8.1f ns\" % (deep_ns - hit))\n\n    miss = os.path.join(d, \"no_such_file.txt\")\n    def stat_miss():\n        try:\n            st(miss)\n        except FileNotFoundError:\n            return\n    miss_ns = bench(stat_miss)\n    print(\"stat miss    -> %8.1f ns\" % miss_ns)\n    print(\"miss/hit     -> %8.2f x\" % (miss_ns / hit))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "判断路径解析是不是瓶颈，就把同一段代码跑两次取抖动范围；差值小于抖动的一律当作「测不出来」。",
+        "negative dentry 也是缓存：反复 `exists()` 一个不存在的名字，第二次起就不会真的去问文件系统。"
+      ],
+      "pitfalls": [
+        "因为「目录太深」去重构目录结构：实测 8 层只多 116.7 ns，重构带来的收益远小于一次多余的 stat。",
+        "在循环里拼绝对路径断言它比相对路径慢：两者都要走完整的名字查找，实测同一个量级（5666.1 ns 对 5782.8 ns）。"
+      ]
+    },
+    {
+      "title": "fd 只是表的索引：dup 共享偏移，open 不共享",
+      "body": "打开一个文件在内核里是三层：进程的 fd 表 → 打开文件描述（偏移、打开模式、引用计数）→ inode。`fd` 只是第一层的下标，所以同一个文件可以有多个 fd 指向**同一个描述**，也可以指向**不同描述**，行为完全不同。\n\n本机实测：`os.dup(a)` 之后拿到 `a=3 b=4`；`lseek(a,3)` 之后 b 的偏移也变成 3；用 b 读 2 字节得到 `b'34'`，a 的偏移跟着变成 5——**偏移是描述里的字段，不是 fd 里的**。另起一次 `os.open` 拿到 `pos_c=0`，因为那是全新的描述。\n\n`os.close(a)` 只删掉一个引用，b 立刻还能读出 `b'56'`；只有最后一个引用关掉，描述才销毁、inode 的打开计数才归零。而 `fstat(b).st_ino == stat(p).st_ino` 为 `True`，说明「fd 这条路径」和「名字这条路径」最终落在同一个 inode 上。\n\n这解释了 `fork` 之后父子进程共享偏移的经典坑，也解释了为什么日志库要自己维护偏移而不敢依赖文件指针。",
+      "code": "import os, shutil, tempfile\n\nd = tempfile.mkdtemp(prefix=\"fdtab_\")\ntry:\n    p = os.path.join(d, \"f.bin\")\n    with open(p, \"wb\") as f:\n        f.write(b\"0123456789\")\n    a = os.open(p, os.O_RDWR | os.O_BINARY)\n    b = os.dup(a)                                  # 新 fd，同一个文件表项\n    print(\"fd a=%d fd b=%d\" % (a, b))\n    os.lseek(a, 3, 0)\n    print(\"lseek(a,3): pos_a=%d pos_b=%d\" % (os.lseek(a, 0, 1), os.lseek(b, 0, 1)))\n    print(\"read(b,2)=%r pos_a=%d\" % (os.read(b, 2), os.lseek(a, 0, 1)))\n    c = os.open(p, os.O_RDWR | os.O_BINARY)        # 新 fd，新文件表项\n    print(\"open again: pos_c=%d\" % os.lseek(c, 0, 1))\n    os.close(a)\n    print(\"close(a) -> read(b,2)=%r\" % os.read(b, 2))\n    print(\"fstat(b).st_ino == stat(p).st_ino -> %s\"\n          % (os.fstat(b).st_ino == os.stat(p).st_ino))\n    os.close(b)\n    os.close(c)\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "并发写同一个文件要么每个线程 `open` 一次，要么用 `os.pwrite` / `os.pread` 显式带偏移，别共享文件指针。",
+        "`os.dup2(a, b)` 能让两个 fd 号指向同一描述，重定向 stdout 就是这么做的；dup 出来的 fd 要各自 `close`，否则计数不归零。"
+      ],
+      "pitfalls": [
+        "多线程共用一个 fd 做「seek 到开头再读」：偏移在描述里，两个线程的 seek 会互相踩，读出的数据错位而程序不报错。",
+        "以为 `close(fd)` 就等于文件关闭：只要还有 dup 出来的 fd 或子进程继承的 fd，inode 的引用就还在，删掉的日志文件依旧占着磁盘。"
+      ]
+    },
+    {
+      "title": "fd 表先满，inode 反而没那么容易死",
+      "body": "「文件打不开」和「磁盘满了」是两件不同的事，报错也长得不一样。fd 泄漏的典型形态是循环里 `open` 忘了 `close`：每次泄漏只是占掉 fd 表里一行，程序照常跑，直到某一次 `open` 抛异常。\n\n本机实测：对一个空文件连续 `open` 且不关，成功 8189 个，第 8190 个抛 `[Errno 24] Too many open files`；把这些句柄全部 `close` 之后立刻能重新打开并读回原内容。注意这时磁盘一点没满、inode 也只有一个——文件没坏，是**进程的描述符表满了**。\n\n`inode` 的消亡要同时满足两个条件：`nlink` 归零（所有名字都被摘掉），并且所有 fd 都关闭。所以「删了日志文件空间却没回来」几乎总是因为还有 fd 或 dup 出来的句柄攥着那个 inode。另一条独立的耗尽路径是 inode 本身用完：Linux 上 `df -h` 还有空余而 `df -i` 显示 `IUse% 100%`，此时 `creat` 返回 `ENOSPC`，磁盘明明有地方也建不出文件。",
+      "code": "import os, shutil, tempfile\n\nd = tempfile.mkdtemp(prefix=\"fdlim_\")\ntry:\n    p = os.path.join(d, \"x.bin\")\n    with open(p, \"wb\") as f:\n        f.write(b\"z\")\n    keep = []\n    try:\n        for _ in range(100000):\n            keep.append(open(p, \"rb\"))     # 只借不还\n    except OSError as e:\n        print(\"opened %d then failed: errno=%s\" % (len(keep), e.errno))\n    finally:\n        for f in keep:\n            f.close()\n        keep = []\n    with open(p, \"rb\") as f:\n        print(\"reopen after close -> %s\" % (f.read() == b\"z\"))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "一看到 `Too many open files` 就先用 `lsof -p <pid>`（Linux）或进程句柄计数确认是不是泄漏，别急着重启服务把证据冲掉。",
+        "所有 `open` 都写成 `with`，或者把句柄登记到 `contextlib.ExitStack`，异常路径才不会漏。"
+      ],
+      "pitfalls": [
+        "`try` 里 `open`、`finally` 里没 `close`：业务异常一多，泄漏速度就是每秒几次，一小时就能把 8192 个 fd 用光。",
+        "靠 CPython 的引用计数「自动关闭」裸 `open()` 返回值：换个解释器（PyPy）或句柄被循环引用拖住，就变成真泄漏。"
+      ]
+    },
+    {
+      "title": "每个条目都 stat，是目录遍历里最贵的那一步",
+      "body": "`os.listdir` 只给你名字——目录表里的键，也就是 dentry 的那一半。要大小、类型、时间戳，就得按名字再查一次 inode。3000 个文件的目录上实测：`listdir` 加逐条 `os.stat` 是 25472.0 us，改用 `os.scandir` 再取 `entry.stat()` 只要 3538.6 us，**快 7.20 倍**；只枚举不 stat 是 2185.0 us（0.73 us/条目）。多轮重测，这个倍数落在 6.66~8.37 倍之间，但「差一大截」这个结论每次都成立。两者差的 21933.4 us（约 22 ms）就是 3000 次多余的按名字查找。\n\n差在哪：`scandir` 复用了目录枚举那一刻已经拿到的属性（Windows 上 `FindFirstFile` 返回的 `WIN32_FIND_DATA` 里就有大小和类型），不必再按名字解析一遍路径。\n\n还有一个容易被忽略的账：3000 个空文件让可用空间少了 1200128 字节，约 400 字节/个——`st_size=0` 不代表零成本，每个文件至少要一条目录项和一条 inode 记录。一个目录塞 100 万个条目，光元数据就接近 400 MB，遍历它时每一次查找又都要走一遍 B 树。",
+      "code": "import os, shutil, tempfile, time\n\nd = tempfile.mkdtemp(prefix=\"scan_\")\ntry:\n    big = os.path.join(d, \"big\")\n    os.mkdir(big)\n    before = shutil.disk_usage(big).free\n    for i in range(3000):\n        with open(os.path.join(big, \"f%04d.txt\" % i), \"wb\"):\n            pass\n    after = shutil.disk_usage(big).free\n    print(\"3000 empty files take %d bytes (%.1f B/file)\"\n          % (before - after, (before - after) / 3000))\n\n    def listdir_stat():\n        for name in os.listdir(big):\n            os.stat(os.path.join(big, name))\n\n    def scandir_stat():\n        with os.scandir(big) as it:\n            for e in it:\n                e.stat()\n\n    def scandir_only():\n        with os.scandir(big) as it:\n            return sum(1 for _ in it)\n\n    def bench(fn, n=10):\n        t0 = time.perf_counter()\n        for _ in range(n):\n            fn()\n        return (time.perf_counter() - t0) / n * 1e6\n\n    a, b, c = bench(listdir_stat), bench(scandir_stat), bench(scandir_only)\n    print(\"listdir+stat -> %9.1f us\" % a)\n    print(\"scandir+stat -> %9.1f us\" % b)\n    print(\"scandir only -> %9.1f us (%.2f us/entry)\" % (c, c / 3000))\n    print(\"ratio        -> %9.2f x\" % (a / b))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "要判断类型优先用 `entry.is_dir()` 而不是 `os.path.isdir(entry.path)`：后者要再拼路径并 stat 一次。",
+        "`entry.stat()` 的结果是缓存的，同一个 entry 上取两次大小不会多一次系统调用；但跨进程后再用就是旧数据。"
+      ],
+      "pitfalls": [
+        "用 `len(os.listdir(d))` 数「目录里有几个文件」：目录里没有「文件数」这个字段，只能枚举全部条目，100 万条目的 `listdir` 会分配 100 万个字符串。",
+        "统计「目录总大小」时对每个条目 `os.path.getsize`，一层目录就变成 N 次路径查找加 N 次 stat；应改用 `scandir` 并且不进子目录就别递归。"
+      ]
+    }
+  ]
+}

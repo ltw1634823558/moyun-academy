@@ -1,0 +1,86 @@
+{
+  "kp_id": "D3.6.5.001",
+  "sections": [
+    {
+      "title": "「失效」的判据只有一条：谓词还能不能给出索引副本上的一段区间",
+      "body": "索引不是表的附属物，而是一份按 `(列值, rowid)` 排好序的独立副本。查询能用它，只因为谓词能翻译成这份副本上的**一段连续区间**：给出左右端点，二分跳位，读几十行就收工。所谓「失效」，就是端点算不出来，优化器只能退回逐行判断——每一行都要把列取出来现算一次。\n\n判据只有一句：**把 WHERE 里那一列剥掉所有包装后，它是否还单独出现在比较符的一侧，且这个比较符能给出边界**（`=`、`<`、`>`、`BETWEEN`，或模式以常量开头的 `LIKE`）。套了 `substr()`、`date()`、`CAST()`，加了 `+1`，拼了 `|| ''`，这一列就不再「光秃秃」，端点随之消失。\n\n下面的 SQL 在一张 2000 行的表上跑了 7 条 `EXPLAIN QUERY PLAN`：只有 3 条给出 `SEARCH`（带 `name=?` 或 `name>? AND name<?` 端点），另外 4 条都是 `SCAN`。最像等值的 `substr(name,1,6) = 'user00'` 反而要扫全表，原因是取 `name` 才能算 `substr`，取 `name` 就是取行。",
+      "code": "-- sqlite3 3.49\nCREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, b INTEGER);\nINSERT INTO t(id, name, b)\nWITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM s WHERE i < 1999)\nSELECT i, printf('user%06d', i), i % 7 FROM s;\nCREATE INDEX idx_name ON t(name);\n\n-- 1) 列裸着出现，比较符给出等值端点 -> SEARCH (name=?)\nEXPLAIN QUERY PLAN SELECT * FROM t WHERE name = 'user000123';\n-- 2) 列被函数包住，端点算不出来 -> SCAN t\nEXPLAIN QUERY PLAN SELECT * FROM t WHERE substr(name,1,6) = 'user00';\n-- 3) 列被拼接包住 -> SCAN t\nEXPLAIN QUERY PLAN SELECT * FROM t WHERE name || '' = 'user000123';\n-- 4) 模式以常量开头，但排序规则是 BINARY -> SCAN t USING COVERING INDEX idx_name\nEXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE name LIKE 'user0001%';\n-- 5) GLOB 区分大小写，和 BINARY 索引对得上 -> SEARCH (name>? AND name<?)\nEXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE name GLOB 'user0001*';\n-- 6) 后缀模式没有左端点 -> SCAN\nEXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE name LIKE '%000123';\n-- 7) 关掉 LIKE 的大小写不敏感，同一条前缀模式立刻变成区间查找\nPRAGMA case_sensitive_like = ON;\nEXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE name LIKE 'user0001%';\nPRAGMA case_sensitive_like = OFF;\n\n-- 7 条计划里 3 条 SEARCH、4 条 SCAN；下面三个计数是真实命中行数 1 / 100 / 1\nSELECT (SELECT count(*) FROM t) AS rows_total,\n       (SELECT count(*) FROM t WHERE name = 'user000123') AS eq_rows,\n       (SELECT count(*) FROM t WHERE name GLOB 'user0001*') AS glob_rows,\n       (SELECT count(*) FROM t WHERE name LIKE '%000123') AS suffix_rows;",
+      "codeLang": "sql",
+      "tips": [
+        "判据只看一件事：谓词能不能给出索引副本上的一段区间端点；给不出就一定是逐行判断，与数据量无关。",
+        "保留索引的最短路径是把条件改写成对列本身的范围比较：`date(t) = '2026-11-30'` 改成 `t >= '2026-11-30' AND t < '2026-12-01'`。",
+        "`EXPLAIN QUERY PLAN` 里带 `(name>? AND name<?)` 这种端点参数的才是区间查找，不带参数的 `SCAN` 是逐行判断。"
+      ],
+      "pitfalls": [
+        "在 WHERE 里给时间列套 `date()` 或 `substr()`：同一张 20 万行表上，等值写法 14 步，函数写法 810013 步，差 5.8 万倍，症状是「数据涨到十万行后突然变慢」。",
+        "用 `name || '' = ?` 这种顺手拼一下的写法：800013 步，与全表扫描同价，索引等于没建。",
+        "以为「建了索引就会用」：索引只对能给出区间的谓词有用，其余写法一律退回扫描，索引只是多写了一份数据。"
+      ]
+    },
+    {
+      "title": "前缀 % 只是必要条件：LIKE 'user0001%' 在这张表上照样扫全表，GLOB 只要 319 步",
+      "body": "上一节的判据只说了一半。`LIKE 'user0001%'` 明明以常量开头、有左端点，在 20 万行的表上仍然是 `SCAN t`——800112 个 VM 步、13.4 ms；换成 `GLOB 'user0001*'`，计划立刻变成 `SEARCH ... (name>? AND name<?)`，只要 319 步、0.13 ms，**差 2500 倍**。\n\n原因不在模式，在**比较规则**：默认的 `LIKE` 对 ASCII 不区分大小写，索引却按 `BINARY` 排序，同一个串在两者眼里落在不同位置——答案集不同，优化器就不敢用，只好逐行调用 `like()`。判据的第二半：**模式首字符不是 `%` 或 `_` 只是必要条件，还必须让比较规则与索引排序规则一致**。\n\n验证也只要一句：`PRAGMA case_sensitive_like = ON` 之后同一条 `LIKE` 变成 `SEARCH`（319 步）；或建一个 `COLLATE NOCASE` 的索引，默认 `LIKE` 也能走区间（420 步）。反过来 `LIKE '%000123'` 与 `LIKE '_ser000123'` 都是 800013 步——没有端点，规则再一致也白搭。",
+      "code": "import sqlite3, tempfile, os, shutil, time\n\nd = tempfile.mkdtemp(prefix=\"like_\")\ntry:\n    con = sqlite3.connect(os.path.join(d, \"t.db\"))\n    con.execute(\"CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)\")\n    con.executemany(\"INSERT INTO t VALUES (?,?)\",\n                    ((i, \"user%06d\" % i) for i in range(200000)))\n    con.execute(\"CREATE INDEX idx_name ON t(name)\")\n    con.commit()\n\n    def plan(q):\n        return \" | \".join(r[3] for r in con.execute(\"EXPLAIN QUERY PLAN \" + q))\n\n    def steps(q):                       # 数虚拟机指令步数：同一份数据上可复算的工作量\n        n = [0]\n        def h():\n            n[0] += 1\n            return 0\n        con.set_progress_handler(h, 1)\n        try:\n            list(con.execute(q))\n        finally:\n            con.set_progress_handler(None, 0)\n        return n[0]\n\n    def ms(q, reps=5):\n        ts = []\n        for _ in range(reps):\n            t0 = time.perf_counter()\n            list(con.execute(q))\n            ts.append(time.perf_counter() - t0)\n        return min(ts) * 1000\n\n    cases = [\n        (\"LIKE 'user0001%'\",  \"SELECT count(*) FROM t WHERE name LIKE 'user0001%'\"),\n        (\"GLOB 'user0001*'\",  \"SELECT count(*) FROM t WHERE name GLOB 'user0001*'\"),\n        (\"LIKE '%000123'\",    \"SELECT count(*) FROM t WHERE name LIKE '%000123'\"),\n        (\"LIKE '_ser000123'\", \"SELECT count(*) FROM t WHERE name LIKE '_ser000123'\"),\n    ]\n    for tag, q in cases:\n        print(\"%-18s steps=%-8d ms=%7.3f  %s\" % (tag, steps(q), ms(q), plan(q)))\n\n    # 关掉 LIKE 的大小写不敏感，比较规则就和 BINARY 索引一致了\n    con.execute(\"PRAGMA case_sensitive_like = ON\")\n    tag, q = cases[0]\n    print(\"%-18s steps=%-8d ms=%7.3f  %s\" % (\"LIKE (cs_like=ON)\", steps(q), ms(q), plan(q)))\n    con.execute(\"PRAGMA case_sensitive_like = OFF\")\n\n    # 另一条路：把索引的排序规则改成 NOCASE，去迎合默认的 LIKE\n    con.execute(\"CREATE INDEX idx_name_nc ON t(name COLLATE NOCASE)\")\n    q2 = \"SELECT count(*) FROM t WHERE name LIKE 'user0001%'\"\n    print(\"%-18s steps=%-8d ms=%7.3f  %s\" % (\"LIKE (NOCASE idx)\", steps(q2), ms(q2), plan(q2)))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "判据有两段：模式首字符不是 `%` / `_`，且比较规则与索引排序规则一致；漏掉第二段就会得出「明明有前缀为什么不走索引」。",
+        "`GLOB` 区分大小写，天然与 BINARY 索引一致，是用来验证第二段判据的最省事手段（319 步 vs 800112 步）。",
+        "`COLLATE NOCASE` 索引能让默认 `LIKE` 走区间（420 步），代价是索引更大、比较更慢——不是免费的。"
+      ],
+      "pitfalls": [
+        "把 MySQL 的「`LIKE 'x%'` 走索引」直接搬到 SQLite：实测 800112 步对 319 步，差 2500 倍，症状是计划里写着 `SCAN` 却没人说得清为什么。",
+        "用 `LIKE '%关键词%'` 做模糊搜索还指望索引：800013 步，与纯后缀匹配同价，索引在这条查询里只占空间。",
+        "只验证了「模式不以 % 开头」就收工，漏掉排序规则那一半；换一台引擎（或换一个 collation）结论就翻转。"
+      ]
+    },
+    {
+      "title": "隐式转换落在常量上还是列上，决定索引死活——这是记忆陷阱，不是机制误解",
+      "body": "「隐式类型转换让索引失效」这句话在 MySQL 上成立，在 SQLite 上不成立。差别只有一句：**转换落在常量身上，还是落在列身上**。落在列上，索引的排序键就不是列的原值，索引作废；落在常量上，列没动，索引照用。\n\n实测 3 张表 × 3 个字面量共 9 次查询：**9 次计划全是 `SEARCH`，索引一次都没失效**，但其中 3 次返回 0 行。`TEXT` 列查 `123` 得 1 行、查 `123.0` 得 0 行（`123.0` 被转成文本 `'123.0'`）；无亲和性列（建表不写类型）查 `123` 得 0 行（两边谁都不转，`'123'` 与 `123` 永远不等）；`INTEGER` 列三个字面量都得 1 行。\n\n**这是本篇最容易记混的一条，性质是「记忆陷阱」而不是「机制误解」**：机制两边都对，转换总要落在某一侧；错的是把 MySQL 的参数当成普适参数。MySQL 会把 `varchar` 列转成数字再比，索引直接不可用（本机无 MySQL，这条只记录方言差异，未实跑）。在 SQLite 上按「隐式转换 = 失效」去找问题永远找不到，因为症状不是慢，是**空结果**。",
+      "code": "import sqlite3, tempfile, os, shutil\n\nd = tempfile.mkdtemp(prefix=\"aff_\")\ntry:\n    con = sqlite3.connect(os.path.join(d, \"t.db\"))\n    # 三张表：显式 TEXT、什么都不写（无亲和性）、显式 INTEGER\n    for tb, typ in ((\"t_text\", \" TEXT\"), (\"t_none\", \"\"), (\"t_int\", \" INTEGER\")):\n        con.execute(\"CREATE TABLE %s(a%s)\" % (tb, typ))\n        con.execute(\"INSERT INTO %s VALUES ('123')\" % tb)\n        con.executemany(\"INSERT INTO %s VALUES (?)\" % tb,\n                        ((str(i),) for i in range(1000, 102000)))\n        con.execute(\"CREATE INDEX ix_%s ON %s(a)\" % (tb, tb))\n    con.commit()\n\n    def plan(q):\n        return \" | \".join(r[3] for r in con.execute(\"EXPLAIN QUERY PLAN \" + q))\n\n    print(\"%-7s %-7s %-5s %s\" % (\"col\", \"literal\", \"hits\", \"plan\"))\n    for tb in (\"t_text\", \"t_none\", \"t_int\"):\n        for lit in (\"123\", \"'123'\", \"123.0\"):\n            q = \"SELECT count(*) FROM %s WHERE a = %s\" % (tb, lit)\n            print(\"%-7s %-7s %-5d %s\" % (tb, lit, con.execute(q).fetchone()[0], plan(q)))\n    for tb in (\"t_text\", \"t_none\", \"t_int\"):\n        print(\"%-7s stored typeof -> %s\" % (tb, con.execute(\n            \"SELECT typeof(a) FROM %s ORDER BY rowid LIMIT 1\" % tb).fetchone()[0]))\n\n    # 真实形态一：手机号存成 TEXT，前端传数字\n    con.execute(\"CREATE TABLE users(id INTEGER PRIMARY KEY, phone TEXT)\")\n    con.executemany(\"INSERT INTO users VALUES (?,?)\",\n                    ((i, \"138%08d\" % i) for i in range(200000)))\n    con.execute(\"CREATE INDEX ix_phone ON users(phone)\")\n    con.commit()\n    for lit in (\"13800000123\", \"'13800000123'\"):\n        q = \"SELECT id FROM users WHERE phone = %s\" % lit\n        print(\"phone = %-14s hits=%d\" % (lit, len(con.execute(q).fetchall())))\n\n    # 真实形态二：手机号存成 INTEGER，用带前导零的字符串查\n    con.execute(\"CREATE TABLE u2(id INTEGER PRIMARY KEY, phone INTEGER)\")\n    con.execute(\"INSERT INTO u2 VALUES (1, 13800000123)\")\n    con.execute(\"CREATE INDEX ix_u2 ON u2(phone)\")\n    for lit in (\"'13800000123'\", \"'013800000123'\", \"'13800000123.0'\"):\n        q = \"SELECT count(*) FROM u2 WHERE phone = %s\" % lit\n        print(\"int col = %-16s hits=%d\" % (lit, con.execute(q).fetchone()[0]))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "判据是「转换落在谁身上」：落在列上索引作废，落在常量上索引还在、坏的是结果。",
+        "SQLite 的亲和性把常量往列的类型上转，所以本机几乎测不出「索引失效」，只能测出「结果为空」或「多命中一行」。",
+        "存号码、编号一律用文本列加文本参数，别让引擎替你决定比较发生在哪一侧。"
+      ],
+      "pitfalls": [
+        "在 MySQL 上用 `varchar` 列比数字字面量（`WHERE phone = 13800000123`）：列被转成数字，索引不可用（方言差异，本机无 MySQL，未实跑）；改成 `'13800000123'` 才对。",
+        "SQLite 里无亲和性列（建表不写类型）用数字查文本值：计划仍是 `SEARCH`，却返回 0 行；排查时看到 `SEARCH` 就排除索引嫌疑，于是往数据里找，越找越远。",
+        "整数列存手机号再用带前导零的字符串查：`'013800000123'` 被转成 13800000123，实测命中 1 行——查出来一条「看起来不是这个人」的记录。"
+      ]
+    },
+    {
+      "title": "OR 是两条路径取并集：判据落在最弱的那一侧",
+      "body": "`OR` 不是一次比较，是**两条路径取并集**。判据：**每一侧都能各自给出一个区间**；只要最弱的那一侧给不出，并集就只能靠全表逐行判断。实测 `b = 3 OR c = 6000`：`c` 没有索引时计划是 `SCAN t`，971445 步、13.1 ms；给 `c` 建索引后变成 `MULTI-INDEX OR`，两条 `SEARCH` 并联，228599 步、1.6 ms——**时间差 7~8 倍**。\n\n由此得出两个反直觉的结论。第一，**拆成 `UNION ALL` 不是万能药**：`c` 没索引时拆完仍是 800023 步、11.5 ms，全表扫描只是从 `OR` 挪进了第二个子查询。第二，**能用 `UNION ALL` 就别用 `UNION`**：去重要建临时 B 树，314317 步、3.9 ms，比 `UNION ALL` 的 200026 步、0.78 ms 多 57% 的步骤和 5 倍时间。\n\n所以顺序是：先补索引让两侧都能给出区间，再考虑要不要拆；拆时坚持 `UNION ALL`，除非业务真的要跨两侧去重。",
+      "code": "import sqlite3, tempfile, os, shutil, time\n\nd = tempfile.mkdtemp(prefix=\"or_\")\ntry:\n    con = sqlite3.connect(os.path.join(d, \"t.db\"))\n    con.execute(\"CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, b INTEGER, c INTEGER)\")\n    con.executemany(\"INSERT INTO t VALUES (?,?,?,?)\",\n                    ((i, \"user%06d\" % i, i % 7, i * 3) for i in range(200000)))\n    con.execute(\"CREATE INDEX idx_name ON t(name)\")\n    con.execute(\"CREATE INDEX idx_b ON t(b)\")\n    con.commit()\n\n    def plan(q):\n        return \" | \".join(r[3] for r in con.execute(\"EXPLAIN QUERY PLAN \" + q))\n\n    def steps(q):\n        n = [0]\n        def h():\n            n[0] += 1\n            return 0\n        con.set_progress_handler(h, 1)\n        try:\n            list(con.execute(q))\n        finally:\n            con.set_progress_handler(None, 0)\n        return n[0]\n\n    def ms(q, reps=5):\n        ts = []\n        for _ in range(reps):\n            t0 = time.perf_counter()\n            list(con.execute(q))\n            ts.append(time.perf_counter() - t0)\n        return min(ts) * 1000\n\n    def show(tag, q):\n        print(\"%-14s steps=%-8d ms=%7.3f  %s\" % (tag, steps(q), ms(q), plan(q)))\n\n    or_q = \"SELECT count(*) FROM t WHERE b = 3 OR c = 6000\"\n    ua_q = (\"SELECT count(*) FROM (SELECT id FROM t WHERE b = 3 \"\n            \"UNION ALL SELECT id FROM t WHERE c = 6000)\")\n    u_q = (\"SELECT count(*) FROM (SELECT id FROM t WHERE b = 3 \"\n            \"UNION SELECT id FROM t WHERE c = 6000)\")\n\n    print(\"-- c 列没有索引 --\")\n    show(\"OR\", or_q)\n    show(\"OR 拆 UNION ALL\", ua_q)\n\n    con.execute(\"CREATE INDEX idx_c ON t(c)\")\n    con.commit()\n    print(\"-- 给 c 补上索引 --\")\n    show(\"OR\", or_q)\n    show(\"OR 拆 UNION ALL\", ua_q)\n    show(\"UNION(去重)\", u_q)\n    print(\"hits: b=3 -> %d ; c=6000 -> %d\" % (\n        con.execute(\"SELECT count(*) FROM t WHERE b = 3\").fetchone()[0],\n        con.execute(\"SELECT count(*) FROM t WHERE c = 6000\").fetchone()[0]))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "OR 的判据是「最弱的那一侧」：任何一侧给不出区间，整体就退回全表，另一侧的索引再完美也没用。",
+        "补索引通常优先于改写：补完 `c` 的索引，`OR` 自己就变成 `MULTI-INDEX OR`（228599 步），不必动 SQL。",
+        "拆并集时用 `UNION ALL`：`UNION` 的去重要多花 57% 的步骤和近 5 倍时间，只为消掉几行重复。"
+      ],
+      "pitfalls": [
+        "一侧是函数或另一列没索引就写 OR：971445 步、13.1 ms，比补索引后的 1.6 ms 慢 7~8 倍，症状是分页接口在数据涨到十万行后超时。",
+        "把 OR 拆成 `UNION ALL` 却没给另一侧建索引：800023 步，白拆，全表扫描只是从 `OR` 换到了第二个子查询里。",
+        "顺手写 `UNION` 代替 `UNION ALL`：314317 步，多出一座临时 B 树，去重去掉的却是 0 行。"
+      ]
+    },
+    {
+      "title": "用了索引也可能更慢：28571 次回表 34 ms，全表扫描只要 10.3 ms",
+      "body": "「用了索引」和「快」是两件事。同一张 20 万行表上：`SELECT * FROM t WHERE b = 3` 走 `SEARCH ... USING INDEX idx_b`，228577 步、34.1 ms；完全没有索引可用的 `SELECT count(*) FROM t WHERE c = 6000` 是 `SCAN t`，600013 步、10.3 ms。**步数只有全表的 38%，时间却是它的 3.2 倍以上**——`b = 3` 命中 28571 行、占全表 14.3%，每行都要按 rowid 回表随机读页。\n\n判据：**会不会用索引**看区间；**该不该用**看「估计命中行数占比」乘「是否必须回表」。同一个索引只取 `count(*)` 时变成 `SEARCH ... USING COVERING INDEX`，85726 步、0.60 ms，比 `SELECT *` 快 57 倍。\n\n还有一条**「机制误解」**：看到 `EXPLAIN` 里出现 `SCAN` 就断定「在读表」。`SCAN t` 是读表，`SCAN t USING COVERING INDEX` 只读索引（第 1 节 SQL 块里 `LIKE 'user0001%'` 的计划就是这一种），后者常常比 `SEARCH` 加回表便宜。",
+      "code": "import sqlite3, tempfile, os, shutil, time\n\nd = tempfile.mkdtemp(prefix=\"cost_\")\ntry:\n    con = sqlite3.connect(os.path.join(d, \"t.db\"))\n    con.execute(\"CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, b INTEGER, c INTEGER)\")\n    con.executemany(\"INSERT INTO t VALUES (?,?,?,?)\",\n                    ((i, \"user%06d\" % i, i % 7, i * 3) for i in range(200000)))\n    con.execute(\"CREATE INDEX idx_name ON t(name)\")\n    con.execute(\"CREATE INDEX idx_b ON t(b)\")\n    con.commit()\n\n    def plan(q):\n        return \" | \".join(r[3] for r in con.execute(\"EXPLAIN QUERY PLAN \" + q))\n\n    def steps(q):\n        n = [0]\n        def h():\n            n[0] += 1\n            return 0\n        con.set_progress_handler(h, 1)\n        try:\n            list(con.execute(q))\n        finally:\n            con.set_progress_handler(None, 0)\n        return n[0]\n\n    def ms(q, reps=5):\n        ts = []\n        for _ in range(reps):\n            t0 = time.perf_counter()\n            list(con.execute(q))\n            ts.append(time.perf_counter() - t0)\n        return min(ts) * 1000\n\n    cases = [\n        (\"scan_c\",    \"SELECT count(*) FROM t WHERE c = 6000\"),\n        (\"idx_star\",  \"SELECT * FROM t WHERE b = 3\"),\n        (\"idx_count\", \"SELECT count(*) FROM t WHERE b = 3\"),\n        (\"eq_star\",   \"SELECT * FROM t WHERE name = 'user000123'\"),\n        (\"two_pred\",  \"SELECT count(*) FROM t WHERE b = 3 AND id = 5000\"),\n    ]\n    got = {}\n    for tag, q in cases:\n        got[tag] = (steps(q), ms(q), plan(q))\n    for tag, q in cases:\n        s, t, p = got[tag]\n        print(\"%-10s steps=%-8d ms=%7.3f  %s\" % (tag, s, t, p))\n\n    rows_b = con.execute(\"SELECT count(*) FROM t WHERE b = 3\").fetchone()[0]\n    total = con.execute(\"SELECT count(*) FROM t\").fetchone()[0]\n    print(\"rows_b3=%d of %d -> %.1f%%\" % (rows_b, total, 100.0 * rows_b / total))\n    print(\"idx_star / scan_c : time x%.2f  steps x%.2f\" % (\n        got[\"idx_star\"][1] / got[\"scan_c\"][1], got[\"idx_star\"][0] / got[\"scan_c\"][0]))\n    print(\"idx_star / idx_count : time x%.1f\" % (\n        got[\"idx_star\"][1] / got[\"idx_count\"][1]))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "「会不会用索引」看区间，「该不该用」看命中行数占比与是否必须回表；两个问题分开问，答案才不会混。",
+        "覆盖索引是本文里最便宜的加速：同一条件下 `count(*)` 85726 步 / 0.60 ms，`SELECT *` 228577 步 / 34.1 ms。",
+        "`SCAN t` 与 `SCAN t USING COVERING INDEX` 是两种不同的事，别把后者也当灾难。",
+        "多个单列索引不等于联合索引：`b = 3 AND id = 5000` 的计划里只出现 rowid 索引（14 步），`idx_b` 白建。"
+      ],
+      "pitfalls": [
+        "给低选择性列建单列索引还 `SELECT *`：34.1 ms，比全表扫描的 10.4 ms 慢 3.2 倍，索引把顺序读变成了随机回表。",
+        "看到 `SCAN` 就重写 SQL：`SCAN ... USING COVERING INDEX` 只要 0.60 ms，改完反而可能更慢，因为改丢了覆盖。",
+        "以为两个单列索引会被同时用上：计划里只出现一个（`SEARCH t USING INTEGER PRIMARY KEY`），另一个只占空间和写入开销。"
+      ]
+    }
+  ]
+}

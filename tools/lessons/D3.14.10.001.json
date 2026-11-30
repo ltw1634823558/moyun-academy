@@ -1,0 +1,82 @@
+{
+  "kp_id": "D3.14.10.001",
+  "sections": [
+    {
+      "title": "父进程先消失，子进程不会被一起带走",
+      "body": "父子之间没有「同生共死」这回事。父子关系只是子进程任务结构里的一个 `parent` 指针，外加一条用于发信号的链表；父进程退出时走的是**它自己**的注销流程：还资源、通知自己的父进程、把 children 逐个改挂到继任者名下。子进程的状态、页表、fd 一个字都没动，它继续跑。\n\n实测（本机，用同构的继承语义）：让 B 进程再启动一个 `sleep 5` 的 C，B 立刻 `sys.exit(0)`。A 等 B 返回后去看 C：`is_running()` 仍是 `True`，`ppid()` 仍是 B 的 pid，但 `psutil.pid_exists(ppid)` 返回 `False`——那个 pid 已经不存在了，C 的父指针**悬空**。\n\n悬空不会让 C 崩：进程不需要父进程活着才能跑，内核也不需要。真正缺的是**善后的人**——C 退出时谁取它的退出码、谁释放它那条记录。这里就是孤儿和僵尸分岔的地方：僵尸是「记录留下了、没人取」，孤儿是「人没了、记录还在写」。",
+      "code": "import os, subprocess, sys, textwrap, time\nimport psutil\n\nSRC = textwrap.dedent(\"\"\"\n    import subprocess, sys\n    c = subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(5)\"])\n    print(c.pid, flush=True)\n    sys.exit(0)\n\"\"\")\n\nb = subprocess.Popen([sys.executable, \"-c\", SRC], stdout=subprocess.PIPE, text=True)\nc_pid = int(b.stdout.readline())\nb_pid = b.pid\nb.wait()                                  # A 只认得 B，认不得 C\ntime.sleep(0.1)\n\npc = psutil.Process(c_pid)\nprint(\"B pid\", b_pid, \"exit\", b.returncode, \"| C pid\", c_pid)\n# 实跑: B pid 13984 exit 0 | C pid 26128\nprint(\"C alive\", pc.is_running(), \"cppid\", pc.ppid())\n# 实跑: C alive True cppid 13984   <- 父 pid 正是刚退出的 B\nprint(\"cppid exists\", psutil.pid_exists(pc.ppid()), \"| A is parent\", pc.ppid() == os.getpid())\n# 实跑: cppid exists False | A is parent False   <- 父记录没了，C 也没判给 A\npc.kill()\npc.wait(timeout=5)\nprint(\"C alive after kill\", pc.is_running())\n# 实跑: C alive after kill False\ndel b\n",
+      "codeLang": "python",
+      "tips": [
+        "孤儿是**活着的**进程，僵尸是**已退出**的进程；前者靠收养解决，后者只能靠取状态解决，两者不能互相替代。",
+        "判断孤儿看 `ppid` 指向的 pid 还在不在进程表里，别只看 `ppid == 1`：有 subreaper 时父 pid 是那个 subreaper。",
+        "守护进程 `daemon(0,0)` 本身就是「故意制造孤儿」的合法手段，判断它是设计还是故障，看的是后续有没有人收尸。"
+      ],
+      "pitfalls": [
+        "以为父进程一死子进程就会被内核杀掉：除非整个进程组收到信号（如终端 `SIGHUP`），否则子进程照跑。",
+        "把 `ppid` 当成稳定属性缓存下来：收养会改它，父进程一换值就变。"
+      ]
+    },
+    {
+      "title": "孤儿的退出码，没人取就会永久消失",
+      "body": "上一节留了个洞：C 的退出码谁拿？A 不是它的父进程，拿不到；B 已经死了。实测：C 活着时 `OpenProcess` 打开它的 pid 还能成功，读到的退出码是 `259`（`STILL_ACTIVE`，表示还在跑、只是记录在）；`kill` 之后再次打开，返回 `None` 并带 `87`（`ERROR_INVALID_PARAMETER`）——记录随最后一个句柄关闭被销毁，退出码**永久消失**，谁也没读到。对照：自己 spawn 的子进程，`wait()` 后稳稳拿到 `7`。\n\nLinux 上这不会发生，因为父进程死掉时内核会调 `find_new_reaper()`，把子进程重新挂到**最近的 subreaper**（用 `PR_SET_CHILD_SUBREAPER` 标记过的祖先进程），没有就挂到 1 号进程。1 号进程的 `waitpid(-1)` 循环永远在跑，所以退出码一定有人取。\n\n这就是 init 的第一个职责，跟「启动系统」无关：它是**终极善后者**。有没有人善后，退出码的可得率是 100% 和 0%，没有中间态。",
+      "code": "import ctypes, subprocess, sys, textwrap, time\nimport psutil\n\nK32 = ctypes.WinDLL(\"kernel32\", use_last_error=True)\nOpenProcess = K32.OpenProcess\nOpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]\nOpenProcess.restype = ctypes.c_void_p\nCloseHandle = K32.CloseHandle\nCloseHandle.argtypes = [ctypes.c_void_p]\nGetExitCodeProcess = K32.GetExitCodeProcess\nGetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]\n\nSRC = textwrap.dedent(\"\"\"\n    import subprocess, sys\n    c = subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(3)\"])\n    print(c.pid, flush=True)\n    sys.exit(0)\n\"\"\")\n\n\ndef open_code(pid):\n    # 拿到退出码的前提是能打开记录\n    h = OpenProcess(0x1000, False, pid)          # PROCESS_QUERY_LIMITED_INFORMATION\n    if not h:\n        return None, ctypes.get_last_error()\n    code = ctypes.c_ulong(0)\n    GetExitCodeProcess(h, ctypes.byref(code))\n    CloseHandle(h)\n    return code.value, 0\n\n\nb = subprocess.Popen([sys.executable, \"-c\", SRC], stdout=subprocess.PIPE, text=True)\norphan = int(b.stdout.readline())\nb.wait()\ntime.sleep(0.1)\n\nprint(\"orphan alive\", psutil.Process(orphan).is_running(), \"open before exit\", open_code(orphan))\n# 实跑: orphan alive True open before exit (259, 0)   <- 259 = STILL_ACTIVE\n\npsutil.Process(orphan).kill()\npsutil.Process(orphan).wait(timeout=5)\ntime.sleep(0.1)\nprint(\"open after exit\", open_code(orphan))\n# 实跑: open after exit (None, 87)   <- 记录没了，退出码永久丢失\n\nd = subprocess.Popen([sys.executable, \"-c\", \"import sys; sys.exit(7)\"])\nd.wait()\nprint(\"own child exit\", d.returncode)\n# 实跑: own child exit 7   <- 有父进程在，退出码一定读得到\ndel d, b\n",
+      "codeLang": "python",
+      "tips": [
+        "`STILL_ACTIVE`（259）不是真实退出码，它只表示「还活着」；拿它当退出码写进日志，是最常见的误判。",
+        "收养发生在父进程退出的那一刻，是内核同步做的，不需要任何用户态程序配合。",
+        "subreaper 只对**后代**生效：`PR_SET_CHILD_SUBREAPER` 设在自己身上，接的是自己子孙链上的孤儿。"
+      ],
+      "pitfalls": [
+        "以为「孤儿被 init 收养」在所有系统上成立：只有 Linux 的 subreaper 语义和 POSIX 的 1 号进程是这样，Windows 上根本没有收养，孤儿的退出码直接丢。",
+        "`waitpid` 返回 `-1` 且 `errno == ECHILD` 时以为没子进程了，其实是「这个 pid 压根不是我的孩子」，两件事要分开看。"
+      ]
+    },
+    {
+      "title": "容器里的 1 号进程就是那个 init，而它可能从没调过 wait",
+      "body": "`docker run` 之后，PID 1 是你 `CMD` 启动的那个程序，不是 systemd，也不是 `tini`——除非你显式加。它不 wait，就直接继承上一节的后果。\n\n实测一个不 wait 的「伪 PID 1」：spawn 24 个短命子进程，0.6 秒后全部退出，但 `returncode is None` 的仍是 **24 个**、可打开的记录 24 条、句柄 `+50`。补一个 `wait` 循环之后未收割数变 0，整个循环只花 **0.033 ms**（每个 0.001 ms）。收尸成本约等于免费，所以「不收」的理由从来不是性能。\n\n换成故障规模算：泄漏速率就是子进程创建速率。`pid_max` 默认 32768，每秒漏 1 个能撑 32768/86400 ≈ 9 小时；每秒漏 100 个只撑 327 秒。报错是 `fork: Resource temporarily unavailable`（`EAGAIN`），跟内存、磁盘毫无关系——这正是它难查的原因。",
+      "code": "import ctypes, gc, subprocess, sys, time\nimport psutil\n\nK32 = ctypes.WinDLL(\"kernel32\", use_last_error=True)\nOpenProcess = K32.OpenProcess\nOpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]\nOpenProcess.restype = ctypes.c_void_p\nCloseHandle = K32.CloseHandle\nCloseHandle.argtypes = [ctypes.c_void_p]\nCloseHandle.restype = ctypes.c_int\n\n\ndef openable(pid):\n    h = OpenProcess(0x1000, False, pid)\n    if not h:\n        return False\n    CloseHandle(h)\n    return True\n\n\nme = psutil.Process()\nh0 = me.num_handles()\nN = 24\nkids = [subprocess.Popen([sys.executable, \"-c\", \"import sys; sys.exit(0)\"]) for _ in range(N)]\ntime.sleep(0.6)                        # 全退出了，只是没人取状态\nprint(\"N\", N, \"unreaped\", sum(k.returncode is None for k in kids),\n      \"openable\", sum(openable(k.pid) for k in kids),\n      \"dhandles\", me.num_handles() - h0)\n# 实跑: N 24 unreaped 24 openable 24 dhandles 50\npids = [k.pid for k in kids]\n\nt = time.perf_counter()\nfor k in kids:                          # PID 1 的全部工作：一个 wait 循环\n    k.wait()\nloop_ms = (time.perf_counter() - t) * 1000\nprint(\"wait loop ms\", round(loop_ms, 3), \"per child ms\", round(loop_ms / N, 3))\n# 实跑: wait loop ms 0.033 per child ms 0.001\nprint(\"unreaped after loop\", sum(k.returncode is None for k in kids))\n# 实跑: unreaped after loop 0\n\ndel kids\nk = None                                # 循环变量也放开，记录才真消失\ngc.collect()\ntime.sleep(0.2)\nprint(\"after cleanup openable\", sum(openable(q) for q in pids), \"dhandles\", me.num_handles() - h0)\n# 实跑: after cleanup openable 0 dhandles 2\n",
+      "codeLang": "python",
+      "tips": [
+        "`docker run --init` 或 `kubectl` 里的 `shareProcessNamespace` 是两种最常见的处置方式，前者塞 tini 当 PID 1。",
+        "判断容器是否在漏，看 PID 1 的子进程数是否单调上涨，比看内存曲线准得多。",
+        "`tini` 只做两件事：转发信号 + 循环 `waitpid`；它不做 supervisor 的活，别指望它重启进程。"
+      ],
+      "pitfalls": [
+        "在容器里写 `CMD service nginx start && tail -f /dev/null`：shell 成了 PID 1 却不 wait，nginx 的退出码没人取。",
+        "以为 `docker stop` 能救：SIGTERM 只发给 PID 1，剩下的子进程要靠它自己转发，僵尸在停止前就已经堆上了。",
+        "把 `/bin/sh -c \"app\"` 当无害写法：sh 会 `fork` 一个 app 再 exec 等它，多一层就多一个收尸责任。"
+      ]
+    },
+    {
+      "title": "孤儿多少是可以随时量的一个数",
+      "body": "「孤儿多不多」不用猜，扫一遍进程表就有数。实测本机：279 个进程里 **17 个**的父 pid 已经不在表里（6.1%），`zombie` 状态 0 个，状态分布 `running 278 / stopped 1`（另一轮扫描是 278 / 16 / 5.8%，同一个量级）。这 17 个不是故障——Windows 没有收养机制，父进程退出后子进程就这么悬着，只要它不再继续生孩子，问题不会放大。\n\nLinux 的读法不同：`/proc/<pid>/status` 的 `PPid:` 字段给父 pid，`/proc/<pid>/stat` 第 3 字段给状态（`Z` 是僵尸；孤儿**没有**专门状态——被收养后从外表看和普通子进程一模一样，只能靠 `PPid` 是否等于 1 或某个 subreaper 判断）。所以孤身在 Linux 上是个**瞬态**，扫出来的比例通常接近 0，正因为收养在微秒级就完成了。\n\n这也说明两个指标不能混着看：孤儿数是「暂时的」，僵尸数是「单调的」。要盯的是后者。",
+      "code": "import collections, os\nimport psutil\n\nprocs = {}\nfor p in psutil.process_iter([\"pid\", \"ppid\", \"status\"]):\n    try:\n        i = p.info\n        procs[i[\"pid\"]] = (i[\"ppid\"], i[\"status\"])\n    except psutil.Error:                # 进程在扫描过程中消失\n        pass\n\norphans = [(pid, pp, st) for pid, (pp, st) in procs.items()\n           if pp not in procs and pp != 0]\nprint(\"total processes\", len(procs))\nprint(\"orphans (ppid not in table)\", len(orphans),\n      \"share pct\", round(len(orphans) / len(procs) * 100, 1))\nprint(\"zombie status\", sum(1 for _, st in procs.values() if st == \"zombie\"))\nprint(\"status counter\", dict(collections.Counter(st for _, st in procs.values())))\nprint(\"my pid\", os.getpid(), \"my ppid\", psutil.Process().ppid())\n# 实跑: total processes 279\n# 实跑: orphans (ppid not in table) 17 share pct 6.1\n# 实跑: zombie status 0\n# 实跑: status counter {'running': 278, 'stopped': 1}\n",
+      "codeLang": "python",
+      "tips": [
+        "扫描时要吞掉 `NoSuchProcess`：进程在你遍历列表的过程中就退出了，这种异常是常态而不是错误。",
+        "要点是 `ppid` 指向的 pid **不在当前进程表**里，而不是 `ppid` 等于某个特定值。",
+        "把孤儿率、僵尸数、进程总数一起打点，单看任何一个都会被正常波动带偏。"
+      ],
+      "pitfalls": [
+        "用 `ps --ppid 1` 数孤儿：systemd 系统上大量正常服务挂在 1 下面，会得到一堆假阳性。",
+        "把 `ppid == 1` 当成孤儿定义：容器里 PID 1 自己就是应用，它下面挂的都不是孤儿。"
+      ]
+    },
+    {
+      "title": "修法：让一个循环替所有人收尸",
+      "body": "三条路，按侵入性排。**一、不改代码**：容器加 `--init`，或把启动命令改成 `exec tini -- your-app`；tini 干的就是上一节那个 0.033 ms 的 wait 循环，外加把信号转发给子进程。**二、改代码**：Linux 上 `prctl(PR_SET_CHILD_SUBREAPER, 1)` 把自己变成 subreaper，整条祖孙链上的孤儿都挂到你名下，再起一个线程跑 `while (waitpid(-1, &st, 0) > 0)`。**三、只调信号**：`signal(SIGCHLD, SIG_IGN)` 让 Linux 内核自动回收（Linux 扩展行为，别在 BSD/macOS 上依赖）。\n\n成本实测：收割本身几乎没有开销——`returncode is None` 检查 **0.41 µs/次**；`wait()` 一次平均 **28.85 ms**，但那 28 ms 全是在等子进程自己跑完 Python 启动，不是收割成本；创建一次是 **9.23 ms**。所以「收尸会拖慢服务」这个担心，量一下就不成立了。\n\n还有一种最省事的做法：让子进程自己 `setsid()` 变成独立会话、把收尸责任交给 PID 1 的循环——但前提是那个 PID 1 真的会 wait。",
+      "code": "import gc, subprocess, sys, time\nimport psutil\n\nme = psutil.Process()\nh0 = me.num_handles()\nM = 32\nspawn = wait = 0.0\nkids = []\nfor _ in range(M):\n    t = time.perf_counter()\n    p = subprocess.Popen([sys.executable, \"-c\", \"import sys; sys.exit(0)\"])\n    spawn += time.perf_counter() - t\n    t = time.perf_counter()\n    p.wait()                        # 收割动作本身\n    wait += time.perf_counter() - t\n    kids.append(p)\n\nprint(\"spawn ms avg\", round(spawn / M * 1000, 2))\nprint(\"wait  ms avg\", round(wait / M * 1000, 3))\nprint(\"wait share pct\", round(wait / (spawn + wait) * 100, 2))\n# 实跑: spawn ms avg 9.23, wait ms avg 28.851, wait share pct 75.77\n\nt = time.perf_counter()\nprint(\"unreaped\", sum(k.returncode is None for k in kids))\nprint(\"check cost us\", round((time.perf_counter() - t) / M * 1e6, 2))\n# 实跑: unreaped 0, check cost us 0.41\n\ndel kids\np = None\ngc.collect()\ntime.sleep(0.2)\nprint(\"dhandles after cleanup\", me.num_handles() - h0)\n# 实跑: dhandles after cleanup 2\n",
+      "codeLang": "python",
+      "tips": [
+        "`waitpid(-1, ...)` 要循环到返回 `-1` 且 `errno == ECHILD`，一次信号可能对应多个已退出的子进程。",
+        "收到 `SIGCHLD` 只说明「有状态变化」，不代表只有一个；按「一次信号一个孩子」写必然漏。",
+        "把 wait 循环放进独立线程或 `signalfd` 里，别在信号处理器中做重活。"
+      ],
+      "pitfalls": [
+        "只创建一个 `tini` 却没有 exec：`CMD tini app` 后面再跟 shell 命令，tini 就不是 PID 1 了，白装。",
+        "`PR_SET_CHILD_SUBREAPER` 设在错误的进程上（比如设在一个短命的 worker 里），它一退出，孤儿又回到没人管的状态。",
+        "以为 `SIG_IGN` 可移植：那是 Linux 行为，在别的系统上子进程照样堆成僵尸。"
+      ]
+    }
+  ]
+}

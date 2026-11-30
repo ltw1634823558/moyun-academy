@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.14.15.001",
+  "sections": [
+    {
+      "title": "fd 是进程里的下标，文件表才是内核对象",
+      "body": "进程里的 fd 只是一个从 0 开始的小整数，是**进程内 fd 数组的下标**；数组里存的指针指向内核的「打开文件描述」（记录偏移、打开模式、引用计数）。fork 时子进程复制的是这张数组，每一项仍指向同一份打开文件描述，所以父子天然共享**读位置**。\n\n再往下一层是 inode：路径解析落到 inode，inode 记大小、权限、块地址、链接数。多个路径可以指向同一个 inode。\n\n实测（Windows 11 / Python 3.12）：`os.open` 返回 fd=3（0/1/2 已被占用），`os.dup` 得到 4；通过 3 写 10 字节后，两个 fd 的偏移都是 10；对 4 做 `lseek(0)`，fd 3 的偏移立刻变成 0——它们是同一份打开文件描述，不是两份。加一个硬链接后 `st_nlink` 从 1 变 2，两次 `os.stat` 的 `st_ino` 相等。进程句柄数 188 -> 190，两个 fd 恰好对应两个句柄。\n\n分不清这三层，就分不清 fork 泄漏的到底是什么：泄漏的是 fd 下标，不是数据页。fd 用满之后连 `open` 一个只读文件都会失败，而内存可能还剩一大半。",
+      "code": "import os, shutil, tempfile\nimport psutil\n\nd = tempfile.mkdtemp()\ntry:\n    path = os.path.join(d, \"a.txt\")\n    proc = psutil.Process()\n    print(\"handles before:\", proc.num_handles())\n    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)\n    fd2 = os.dup(fd)\n    print(\"fd=%d dup_fd=%d handles=%d\" % (fd, fd2, proc.num_handles()))\n    os.write(fd, b\"0123456789\")\n    print(\"offset via fd =\", os.lseek(fd, 0, os.SEEK_CUR))\n    print(\"offset via dup=\", os.lseek(fd2, 0, os.SEEK_CUR))\n    os.lseek(fd2, 0, os.SEEK_SET)\n    print(\"after lseek(fd2, 0) offset via fd =\", os.lseek(fd, 0, os.SEEK_CUR))\n    os.close(fd)\n    os.close(fd2)\n\n    st = os.stat(path)\n    link = os.path.join(d, \"b.txt\")\n    os.link(path, link)\n    st2 = os.stat(link)\n    print(\"size=%d ino=%d nlink=%d\" % (st2.st_size, st2.st_ino, st2.st_nlink))\n    print(\"two paths, one inode:\", st.st_ino == st2.st_ino)\n\n    r, w = os.pipe()\n    os.set_blocking(w, False)\n    total = 0\n    while True:\n        try:\n            total += os.write(w, b\"x\" * 1024)\n        except BlockingIOError:\n            break\n    print(\"pipe capacity =\", total, \"bytes\")\n    os.close(r)\n    os.close(w)\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "`os.dup` 复制的是 fd 下标，不是打开文件描述——所以两个 fd 共享偏移，这正是 `dup2` 能做重定向的原因。",
+        "要让同一个文件有两个独立偏移，就 `open` 两次，各自得到独立的打开文件描述。",
+        "硬链接加的是 inode 的链接数，符号链接是指向路径的另一个 inode，两者 `st_nlink` 表现完全不同。"
+      ],
+      "pitfalls": [
+        "`close(fd)` 不等于文件被关闭：fork 后另一个进程还持有副本，close 只把引用计数减一。",
+        "在循环里 `open` 不 close、指望 GC 回收：CPython 引用计数能救普通路径，异常路径和 PyPy 不能。",
+        "拿 `os.path.samefile()` 判断“同一个文件”前先确认设备相同，跨设备它会直接抛异常。"
+      ]
+    },
+    {
+      "title": "写时复制只省物理页，页表照样得改",
+      "body": "fork 的核心动作不是复制内存，而是**改页表**：内核复制父进程的页表，把父子两边所有可写的私有页标成只读，物理页一份也不复制。谁先写谁触发缺页，内核才复制那 4 KiB 页、把写者的页表项恢复成可写。所以 fork 的代价跟虚拟地址空间成正比，跟内存里真正装了多少数据无关。\n\n本机没有 fork（`hasattr(os, \"fork\")` 为 False），但私有映射走的是同一套机制。实测 32 MiB（8192 页）私有映射：映射刚建好 rss 只从 19.28 涨到 19.30 MiB，几乎为零；private 却从 10.04 跳到 42.10 MiB，因为 Windows 在建映射时就把提交量记账。只写 1 页，rss 只涨 0.02 MiB，缺页 5034 -> 5036；写满 8192 页后 rss 51.30 MiB（+32 MiB），缺页 13243，平均 2.09 us/页。解除映射后 rss 回到 19.30 MiB。\n\n磁盘文件的 `file[0]` 始终是 0：脏页只落在私有副本里。这正是 fork 后父子改内存互不影响的原因，也是“子进程改了变量父进程看不见”的底层解释。",
+      "code": "import mmap, os, shutil, tempfile, time\nimport psutil\n\nSIZE = 32 * 2 ** 20\nPAGE = 4096\nproc = psutil.Process()\n\ndef snap(tag):\n    mi = proc.memory_info()\n    print(\"%-16s rss=%7.2f MiB private=%7.2f MiB faults=%6d\"\n          % (tag, mi.rss / 2 ** 20, mi.private / 2 ** 20, mi.num_page_faults))\n\nd = tempfile.mkdtemp()\ntry:\n    p = os.path.join(d, \"big.bin\")\n    with open(p, \"wb\") as f:\n        f.truncate(SIZE)\n    snap(\"baseline\")\n    f = open(p, \"r+b\")\n    m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY)\n    snap(\"mapped\")\n    m[0] = 66\n    snap(\"wrote 1 page\")\n    t0 = time.perf_counter()\n    for off in range(0, SIZE, PAGE):\n        m[off] = 66\n    dt = time.perf_counter() - t0\n    snap(\"wrote all pages\")\n    print(\"touch %d pages: %.1f ms, %.2f us/page\"\n          % (SIZE // PAGE, dt * 1000, dt / (SIZE // PAGE) * 1e6))\n    print(\"byte0=%d byte4096=%d (only page starts were written)\" % (m[0], m[4096]))\n    m.close()\n    f.close()\n    snap(\"unmapped\")\n    with open(p, \"rb\") as g:\n        head = g.read(8192)\n    print(\"file bytes: byte0=%d byte4096=%d nonzero=%d\"\n          % (head[0], head[4096], sum(1 for b in head if b)))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "fork 的耗时看页表规模，不看数据量；这就是“进程占 40 GiB、fork 要几十毫秒”的来源。",
+        "复制粒度是页（x86-64 为 4 KiB），改一个字节和改满一页的代价一样，所以 COW 的账要按页算。",
+        "RSS 里含共享页，估 fork 开销时看 private / PSS 更准；本机的 private 在建映射时就已翻了三倍多。"
+      ],
+      "pitfalls": [
+        "以为 fork 后子进程的修改“有时”能被父进程看到——私有页永远看不到，能看到说明那段是共享映射。",
+        "把 `ps` 里的 RSS 当作真实占用去估算 fork 成本，共享页会被重复计入多个进程。",
+        "以为私有映射是“只读缓存”不花钱：写入 8192 页就实实在在多占 32 MiB 物理页。"
+      ]
+    },
+    {
+      "title": "共享页和写时复制页是两种页表项",
+      "body": "页表项里除了物理地址还有权限位和共享标记，这决定了写的时候要不要复制。\n\n`MAP_SHARED` 的文件映射永远不复制：两个进程的页表项指向同一批物理页，谁写都直接改，改动互相可见并最终落盘。fork 的写时复制只作用于私有页（匿名内存、私有映射），一写就分家。\n\n实测（8 KiB 文件，子进程把首字节改成 B）：\n- shared 模式：父进程写前看到 A，子进程改完父进程看到 B，磁盘文件也是 B\n- private 模式：子进程自己看到 B，父进程仍是 A，磁盘文件仍是 A\n\n这就是 fork 之后缓存省内存的原理：要么用共享映射（永不复制），要么接受“写一页复制一页”。nginx 的 shared zone、Redis bgsave 的 COW 快照，走的正是这两条路。\n\n代价差得很直接：32 MiB 立即拷贝 18.36 ms，私有映射加写 1 页只有 0.33 ms，差 55 倍。所以 fork 便不便宜，取决于子进程之后改多少页，而不是它继承了多少内存。",
+      "code": "import mmap, os, shutil, subprocess, sys, tempfile\n\nd = tempfile.mkdtemp()\ntry:\n    p = os.path.join(d, \"page.bin\")\n    child = os.path.join(d, \"child.py\")\n    with open(child, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"import mmap, sys\\n\"\n                \"mode = sys.argv[2]\\n\"\n                \"f = open(sys.argv[1], 'r+b')\\n\"\n                \"acc = mmap.ACCESS_WRITE if mode == 'shared' else mmap.ACCESS_COPY\\n\"\n                \"m = mmap.mmap(f.fileno(), 0, access=acc)\\n\"\n                \"m[0] = 66\\n\"\n                \"print('  child sees', chr(m[0]))\\n\"\n                \"m.close(); f.close()\\n\")\n    for mode, acc in ((\"shared\", mmap.ACCESS_WRITE), (\"private\", mmap.ACCESS_COPY)):\n        with open(p, \"wb\") as f:\n            f.write(b\"A\" * 8192)\n        f = open(p, \"r+b\")\n        m = mmap.mmap(f.fileno(), 0, access=acc)\n        print(\"%s mapping: parent sees %s before\" % (mode, chr(m[0])))\n        cp = subprocess.run([sys.executable, child, p, mode], capture_output=True, text=True)\n        sys.stdout.write(cp.stdout)\n        print(\"  parent sees %s after, file has %s\"\n              % (chr(m[0]), chr(open(p, \"rb\").read(1)[0])))\n        m.close()\n        f.close()\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "需要父子共享缓存就别指望 COW，直接用 `ACCESS_WRITE`（Linux 的 `MAP_SHARED`）。",
+        "判断一段内存在 fork 后会不会被复制，看映射标志，不看它是谁分配的。",
+        "共享映射的写入是否立刻落盘取决于 `flush()` / `msync()`，进程崩溃时脏页可能丢。"
+      ],
+      "pitfalls": [
+        "用文件当跨进程通道却忘了 flush：子进程改完父进程读不到，被误判成“COW 生效”。",
+        "以为 `MAP_PRIVATE` 的文件映射能当跨进程只读缓存省内存，结果每次写都多出一份页。",
+        "在共享映射里直接放 Python 对象指针：两个进程地址空间不同，跨进程解引用立刻崩。"
+      ]
+    },
+    {
+      "title": "fork 便宜到什么程度：一份可复算的开销账",
+      "body": "把数量级排一排（本机实测，16 核，Python 3.12，取单次运行值）：\n\n- `os.stat` 5.00 us/次：一次系统调用加路径解析\n- 管道往返 14.92 us：两条单向管道一问一答，四次系统调用加两次上下文切换\n- `open` + `close` 66.60 us/pair：创建并销毁一份打开文件描述\n- 线程创建 0.105 ms\n- 起一个 Python 进程 55.2 ms\n- 32 MiB 立即拷贝 21.09 ms，私有映射加写一页 0.35 ms\n\n可复算的差值：真复制 32 MiB 数据区，单次 fork 要 21.09 ms；COW 下只付 0.35 ms，差约 60 倍。每秒 fork 100 次的服务器，前者每秒烧掉 2.1 s CPU，后者 0.035 s，差两个数量级。以 `os.stat` 的 5.00 us 当尺子：一次管道往返约 3.0 个 `stat`，一次进程创建约 11000 个 `stat`。\n\n反过来看下限：fork 总要复制页表加创建一个进程，虚拟内存到几十 GiB 时页表本身就有几十 MB，一样会卡。这个取舍在“fork 完立刻 exec”的场景直接反转——被复制的页表全部作废，于是有了 vfork 和 posix_spawn。",
+      "code": "import os, shutil, subprocess, sys, tempfile, threading, time, mmap\n\nd = tempfile.mkdtemp()\ntry:\n    p = os.path.join(d, \"t.txt\")\n    with open(p, \"w\") as f:\n        f.write(\"x\" * 4096)\n\n    N = 20000\n    t0 = time.perf_counter()\n    for _ in range(N):\n        os.stat(p)\n    dt = time.perf_counter() - t0\n    print(\"os.stat        %6.2f us/call  (%d calls, %.1f ms)\" % (dt / N * 1e6, N, dt * 1000))\n\n    M = 5000\n    t0 = time.perf_counter()\n    for _ in range(M):\n        fd = os.open(p, os.O_RDONLY)\n        os.close(fd)\n    dt = time.perf_counter() - t0\n    print(\"open+close     %6.2f us/pair  (%d pairs, %.1f ms)\" % (dt / M * 1e6, M, dt * 1000))\n\n    # 两条单向管道做严格一问一答：A 主->线程，B 线程->主，不会互相等死\n    a_r, a_w = os.pipe()\n    b_r, b_w = os.pipe()\n    K = 5000\n\n    def responder():\n        for _ in range(K):\n            os.read(a_r, 1)\n            os.write(b_w, b\"a\")\n\n    th = threading.Thread(target=responder)\n    th.start()\n    t0 = time.perf_counter()\n    for _ in range(K):\n        os.write(a_w, b\"a\")\n        os.read(b_r, 1)\n    dt = time.perf_counter() - t0\n    th.join()\n    for fd in (a_r, a_w, b_r, b_w):\n        os.close(fd)\n    print(\"pipe roundtrip %6.2f us  (%d roundtrips, %.1f ms)\" % (dt / K * 1e6, K, dt * 1000))\n\n    t0 = time.perf_counter()\n    for _ in range(200):\n        threading.Thread(target=lambda: None).start()\n    dt = time.perf_counter() - t0\n    print(\"thread create  %6.3f ms each (200 threads, %.1f ms)\" % (dt / 200 * 1000, dt * 1000))\n\n    big = os.path.join(d, \"big.bin\")\n    with open(big, \"wb\") as f:\n        f.truncate(32 * 2 ** 20)\n    t0 = time.perf_counter()\n    with open(big, \"rb\") as f:\n        buf = bytearray(f.read())\n    buf[0] = 1\n    dt = time.perf_counter() - t0\n    print(\"copy 32 MiB    %6.2f ms\" % (dt * 1000))\n\n    t0 = time.perf_counter()\n    f = open(big, \"r+b\")\n    m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY)\n    m[0] = 1\n    dt = time.perf_counter() - t0\n    m.close()\n    f.close()\n    print(\"COW + 1 page   %6.2f ms\" % (dt * 1000))\n\n    kid = os.path.join(d, \"c.py\")\n    with open(kid, \"w\") as f:\n        f.write(\"pass\\n\")\n    t0 = time.perf_counter()\n    subprocess.run([sys.executable, kid], capture_output=True)\n    dt = time.perf_counter() - t0\n    print(\"spawn python   %6.1f ms\" % (dt * 1000))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",
+      "codeLang": "python",
+      "tips": [
+        "估算任何新开销前先量 `os.stat` 这个基准，所有系统调用都能拿它当尺子。",
+        "进程创建比线程创建贵约 525 倍（55.2 ms 对 0.105 ms），高频短任务该用池化而不是新建。",
+        "管道往返里大半是两次上下文切换，所以“多进程细粒度通信”天然吃亏，要批量发。"
+      ],
+      "pitfalls": [
+        "拿单次测量当结论：这些数字随机器负载抖动 10%~30%，要多次取中位数。",
+        "以为 fork 一定便宜，在几十 GiB 的进程上照样是秒级卡顿（页表复制加缺页风暴）。",
+        "把 COW 当“零成本快照”：子进程写多少页就复制多少页，写满就等于全量拷贝。"
+      ]
+    },
+    {
+      "title": "fork 之后真正会出事的三处",
+      "body": "**一、fd 泄漏。**实测连续 `os.open` 到 8189 个 fd 后失败：`errno=24 Too many open files`，之后连一个只读 open 都开不了；把这 8189 个关掉，下一次 open 立刻回到 fd=3。fork 出的子进程持有父进程全部 fd 的副本，所以父进程 close 了写端，管道也不会 EOF——因为子进程还开着。\n\n**二、僵尸进程。**子进程退出而父进程不 wait，Linux 上会留下占 pid 表项的空壳，堆到上限后 fork 直接报 EAGAIN。Windows 没有僵尸，进程对象由内核回收，同一段代码在两个平台表现完全不同。\n\n**三、COW 写放大与惊群。**复制单位是页：父和子各改同一页里的不同字节，这页会被复制两份；32 MiB 数据被两个进程各碰一遍就是 64 MiB 物理页。而 fork 出来的 fd 共享同一份打开文件描述：多个 worker 监听同一个 epoll fd，LT 模式下一起被唤醒（惊群），ET 模式只报一次、谁抢到谁处理，没抢到事件的连接就永远没数据；多个 worker 从同一管道读，还会互相吃掉对方的数据。",
+      "code": "import os, shutil, tempfile\n\nd = tempfile.mkdtemp()\ntry:\n    p = os.path.join(d, \"x.txt\")\n    with open(p, \"w\") as f:\n        f.write(\"hi\")\n    fds = []\n    try:\n        while True:\n            fds.append(os.open(p, os.O_RDONLY))\n    except OSError as e:\n        print(\"opened %d fds, then errno=%d %s\" % (len(fds), e.errno, e.strerror))\n    try:\n        os.open(p, os.O_RDONLY)\n    except OSError as e:\n        print(\"one more open also fails: errno=%d %s\" % (e.errno, e.strerror))\n    for fd in fds:\n        os.close(fd)\n    fd = os.open(p, os.O_RDONLY)\n    print(\"closed %d fds, next open returns fd=%d\" % (len(fds), fd))\n    os.close(fd)\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "所有 `open` 都配 `with` 或 try/finally，这是唯一可靠的防泄漏写法。",
+        "Linux 上上限由 `ulimit -n` 决定，排查时先数 `/proc/<pid>/fd` 的条目数量。",
+        "多 worker 监听同一端口该用 `SO_REUSEPORT`，共享同一个 epoll fd 是惊群的源头。"
+      ],
+      "pitfalls": [
+        "父进程 close 了管道写端却没有 EOF：子进程还拿着副本，这是“读端永远阻塞”的经典原因。",
+        "只 wait 掉一部分子进程，剩下的变僵尸，最后 fork 报 EAGAIN。",
+        "ET 模式下用阻塞 fd 或只读一次：事件只报一次，剩余数据留在缓冲区里没人取，表现为“偶发丢消息”。"
+      ]
+    }
+  ]
+}

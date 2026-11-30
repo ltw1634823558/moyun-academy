@@ -1,0 +1,81 @@
+{
+  "kp_id": "D3.14.2.001",
+  "sections": [
+    {
+      "title": "缺页返回后重试的是同一条指令",
+      "body": "进程第一次访问某个虚拟地址时，CPU 先拿页表翻译，发现该页的页表项**有效位是 0**，于是抛出缺页异常（x86 上是 `#PF`，出错地址留在 `CR2` 里），控制权交给内核。内核先判断这个地址是否落在进程某段合法的 VMA 内、权限是否匹配：不匹配就是非法访问（SIGSEGV / access violation）；匹配则说明「页还没搬进来」，属于正常流程。\n\n关键在最后一步：**内核返回后重新执行同一条指令**。页表项已经补好，这次翻译成功，指令照常完成，进程察觉不到中间进过内核。实测一个 4 KiB 文件的映射：第一次读偏移 0 缺页 +1，读偏移 4096 再 +1，回头再读偏移 0 却是 +0——每一页只在第一次触碰时缺一次。\n\n由此有两条实践结论：缺页次数约等于「触碰到的不同页数」，与访问次数无关；页越大缺页越少，但每次要搬的数据越多。也因为指令会被重试，缺页处理必须可重入、失败可回退，不能留下写了一半的副作用。",
+      "code": "import ctypes, mmap, os, shutil, tempfile\n\nclass PMC(ctypes.Structure):\n    _fields_ = [(\"cb\", ctypes.c_ulong), (\"PageFaultCount\", ctypes.c_ulong),\n                (\"PeakWorkingSetSize\", ctypes.c_size_t), (\"WorkingSetSize\", ctypes.c_size_t),\n                (\"QuotaPeakPagedPoolUsage\", ctypes.c_size_t), (\"QuotaPagedPoolUsage\", ctypes.c_size_t),\n                (\"QuotaPeakNonPagedPoolUsage\", ctypes.c_size_t), (\"QuotaNonPagedPoolUsage\", ctypes.c_size_t),\n                (\"PagefileUsage\", ctypes.c_size_t), (\"PeakPagefileUsage\", ctypes.c_size_t)]\n\n_psapi = ctypes.WinDLL(\"psapi\")\n_k32 = ctypes.WinDLL(\"kernel32\")\n\ndef faults():\n    p = PMC()\n    p.cb = ctypes.sizeof(PMC)\n    _psapi.GetProcessMemoryInfo(ctypes.c_void_p(_k32.GetCurrentProcess()),\n                                ctypes.byref(p), p.cb)\n    return p.PageFaultCount\n\nfaults(); faults()      # 预热：第一次调用本身会带进几页，别算进测量\n\nprint(\"page size\", mmap.PAGESIZE)                # 4096\ntmp = tempfile.mkdtemp(prefix=\"pf_\")\ntry:\n    path = os.path.join(tmp, \"p4.bin\")\n    with open(path, \"wb\") as f:\n        f.write(b\"P\" * 4 * mmap.PAGESIZE)\n    with open(path, \"r+b\") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:\n        for off in (0, mmap.PAGESIZE, 0):\n            n = faults()\n            b = m[off]\n            print(\"offset\", off, \"->\", bytes([b]), \"faults +\", faults() - n)\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n# 实测：offset 0 -> b'P' faults + 1\n#       offset 4096 -> b'P' faults + 1\n#       offset 0 -> b'P' faults + 0   （同一页第二次访问不再缺页）\n",
+      "codeLang": "python",
+      "tips": [
+        "缺页次数按「触碰的不同页数」估，别按访问次数估：同一页读一万次只缺一次。",
+        "Linux 看 /proc/<pid>/stat 的 minflt、majflt 两列；Windows 对应 GetProcessMemoryInfo 的 PageFaultCount。",
+        "测量前先空调用两次计数器——第一次调用本身会带进几页，否则会把 +1 读成 +2。"
+      ],
+      "pitfalls": [
+        "把缺页当异常处理：缺页是正常路径，用户态看不见；看到 SIGSEGV 说明地址或权限不对，不是「缺页没处理」。",
+        "以为大页一定更快：2 MiB 大页把缺页次数降到 1/512，但一次主缺页要搬 2 MiB，随机小访问反而更慢。"
+      ]
+    },
+    {
+      "title": "页缓存命中，页表项照样是空的",
+      "body": "页缓存（page cache）是内核对象，页表项属于进程的地址空间。同一页数据躺在页缓存里，不代表你的页表项有效：每建一次新映射，第一次触碰还是要再缺一次页。\n\n实测同一个 8 MiB 文件：第一次逐页扫过 2048 页，缺页 2052~2053 次（2048 页 + 少量杂项），约 2.0 ms；在同一映射上再扫一遍，缺页 0 次，约 0.1~0.3 ms。差值除以页数约 0.9 µs/页，这就是一次**软缺页**（只补页表项，不等 I/O）的代价。换成 200 次「新建映射 + 只碰第一页」，又多出 200~400 次缺页——每个新映射至少要重新缺一次页，而页缓存里的数据明明还在。\n\n对照组：一次 `os.stat` 约 5 µs，比一次软缺页还贵。真正贵的是**主缺页**：页缓存里没有，得等磁盘或网络文件系统，那是百微秒到毫秒级，两者差两三个数量级。所以「缺页很贵」这句话只在主缺页时成立；优化方向不是消灭缺页，而是别让缺页去等 I/O——顺序访问、预读、提前触碰热点页。",
+      "code": "import ctypes, mmap, os, shutil, tempfile, time\n\nclass PMC(ctypes.Structure):\n    _fields_ = [(\"cb\", ctypes.c_ulong), (\"PageFaultCount\", ctypes.c_ulong),\n                (\"PeakWorkingSetSize\", ctypes.c_size_t), (\"WorkingSetSize\", ctypes.c_size_t),\n                (\"QuotaPeakPagedPoolUsage\", ctypes.c_size_t), (\"QuotaPagedPoolUsage\", ctypes.c_size_t),\n                (\"QuotaPeakNonPagedPoolUsage\", ctypes.c_size_t), (\"QuotaNonPagedPoolUsage\", ctypes.c_size_t),\n                (\"PagefileUsage\", ctypes.c_size_t), (\"PeakPagefileUsage\", ctypes.c_size_t)]\n\n_psapi = ctypes.WinDLL(\"psapi\")\n_k32 = ctypes.WinDLL(\"kernel32\")\n\ndef faults():\n    p = PMC()\n    p.cb = ctypes.sizeof(PMC)\n    _psapi.GetProcessMemoryInfo(ctypes.c_void_p(_k32.GetCurrentProcess()),\n                                ctypes.byref(p), p.cb)\n    return p.PageFaultCount\n\nfaults(); faults()\n\nsize = 8 * 1024 * 1024\npage = mmap.PAGESIZE\npages = size // page\ntmp = tempfile.mkdtemp(prefix=\"pf_\")\ntry:\n    path = os.path.join(tmp, \"big.bin\")\n    with open(path, \"wb\") as f:\n        f.write(b\"A\" * size)\n\n    with open(path, \"r+b\") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:\n        t0 = time.perf_counter(); n = faults()\n        for off in range(0, size, page):\n            m[off]\n        cold_us = (time.perf_counter() - t0) * 1e6\n        cold_faults = faults() - n\n\n        t0 = time.perf_counter(); n = faults()\n        for off in range(0, size, page):\n            m[off]\n        warm_us = (time.perf_counter() - t0) * 1e6\n        warm_faults = faults() - n\n\n    per_map = []\n    for _ in range(200):        # 每次新建映射，只碰第一页\n        n = faults()\n        with open(path, \"r+b\") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:\n            m[0]\n        per_map.append(faults() - n)\n\n    t0 = time.perf_counter()\n    for _ in range(2000):\n        os.stat(path)\n    stat_us = (time.perf_counter() - t0) / 2000 * 1e6\n\n    print(\"pages\", pages)                                     # 2048\n    print(\"first sweep: faults\", cold_faults, \"us\", round(cold_us))    # 2052~2053 / 约 2000\n    print(\"second sweep: faults\", warm_faults, \"us\", round(warm_us))   # 0 / 约 130~300\n    print(\"delta per page us\", round((cold_us - warm_us) / pages, 2))  # 0.8~1.0\n    print(\"fresh mapping faults: min\", min(per_map), \"max\", max(per_map),\n          \"total\", sum(per_map))       # 每次新映射至少再缺 1 次，页缓存命中也不例外\n    print(\"one os.stat us\", round(stat_us, 2))                # 约 5\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "区分软缺页和主缺页看 minflt 与 majflt 的比例；majflt 高说明页缓存没命中，先怀疑文件太大、访问太随机。",
+        "同一份数据被多个进程共享时，页缓存只有一份，但每个进程的页表项各算各的缺页。",
+        "要压主缺页用顺序访问加预读；要压软缺页才考虑大页、减少映射次数。"
+      ],
+      "pitfalls": [
+        "把「页缓存命中」当成「不会缺页」，于是反复开合 mmap 来省内存：每次重开都要重新缺页，200 次开合至少 200 次缺页。",
+        "用 mmap 遍历远大于内存的文件，把页缓存挤掉，随后热点文件的缺页全变成主缺页。"
+      ]
+    },
+    {
+      "title": "补页表项之前，内核先决定这一页从哪来",
+      "body": "缺页处理不是「读一页」这么简单，它要依次回答四个问题，每个都可能变成性能陷阱。\n\n1. **地址合法吗**：查 VMA（Windows 上是虚拟内存描述），越界或权限不符直接 SIGSEGV；合法访问和非法访问走的是同一个入口，区别只在这张表。\n2. **页框从哪来**：内存充足就从空闲链表取；不足就先换出一个受害者页，脏页还得先写回。这一步是唯一可能阻塞很久的地方。\n3. **页里填什么**：文件映射从页缓存读（缓存没有再走文件系统）；匿名页给一个清零页；写时复制的页复制一份私有副本。\n4. **把页表项写上**：填物理页框号、置有效位、刷 TLB，然后返回用户态重试指令。\n\n实测能看到三种不同的「填法」：稀疏文件的孔洞没有任何磁盘数据，读出来是 `b'\\x00'`（清页零填充，连盘都不用读）；`ACCESS_COPY` 映射里写进 Z，映射内读到 Z，磁盘上仍是 B（缺页时复制了私有副本，页缓存那一页没动）。这也解释了 mmap 写为什么不落盘：脏页留在页缓存，要 `msync` 或 close 才回写。",
+      "code": "import ctypes, mmap, os, shutil, tempfile\n\nclass PMC(ctypes.Structure):\n    _fields_ = [(\"cb\", ctypes.c_ulong), (\"PageFaultCount\", ctypes.c_ulong),\n                (\"PeakWorkingSetSize\", ctypes.c_size_t), (\"WorkingSetSize\", ctypes.c_size_t),\n                (\"QuotaPeakPagedPoolUsage\", ctypes.c_size_t), (\"QuotaPagedPoolUsage\", ctypes.c_size_t),\n                (\"QuotaPeakNonPagedPoolUsage\", ctypes.c_size_t), (\"QuotaNonPagedPoolUsage\", ctypes.c_size_t),\n                (\"PagefileUsage\", ctypes.c_size_t), (\"PeakPagefileUsage\", ctypes.c_size_t)]\n\n_psapi = ctypes.WinDLL(\"psapi\")\n_k32 = ctypes.WinDLL(\"kernel32\")\n\ndef faults():\n    p = PMC()\n    p.cb = ctypes.sizeof(PMC)\n    _psapi.GetProcessMemoryInfo(ctypes.c_void_p(_k32.GetCurrentProcess()),\n                                ctypes.byref(p), p.cb)\n    return p.PageFaultCount\n\nfaults(); faults()\ntmp = tempfile.mkdtemp(prefix=\"pf_\")\ntry:\n    # 1) 空洞：文件中间没有数据，缺页时填的是清零页\n    sp = os.path.join(tmp, \"sparse.bin\")\n    with open(sp, \"wb\") as f:\n        f.write(b\"HEAD\")\n        f.seek(8 * mmap.PAGESIZE)\n        f.write(b\"TAIL\")\n    print(\"file size\", os.path.getsize(sp))      # 32772，中间 32768 字节是空洞\n    with open(sp, \"r+b\") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:\n        n = faults()\n        hole = m[4 * mmap.PAGESIZE]\n        print(\"byte in hole\", bytes([hole]), \"faults +\", faults() - n)   # b'\\x00' / +1\n        print(\"head\", m[:4], \"tail\", m[-4:])    # b'HEAD' b'TAIL'\n\n    # 2) 写时复制：改的是私有副本，页缓存那一页不动\n    cp = os.path.join(tmp, \"cow.bin\")\n    with open(cp, \"wb\") as f:\n        f.write(b\"B\" * mmap.PAGESIZE)\n    with open(cp, \"r+b\") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY) as m:\n        print(\"map read\", bytes([m[0]]))        # b'B'\n        m[0] = ord(\"Z\")\n        print(\"map after write\", bytes([m[0]])) # b'Z'\n    with open(cp, \"rb\") as f:\n        print(\"on disk\", f.read(1))             # b'B'，文件没变\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "稀疏文件读孔洞得到全 0 页，不占磁盘也不读盘，可以拿它预分配大文件而不真的花空间。",
+        "写时复制让 fork 和 ACCESS_COPY 的写入便宜，但第一次写要缺页做复制：刚 fork 完就大量写，缺页会集中爆发。",
+        "怀疑某次访问很慢，先分清它是软缺页（微秒）还是主缺页（毫秒），两者修法完全不同。"
+      ],
+      "pitfalls": [
+        "以为 mmap 写完就落盘了：不 msync 就断电，改动全丢在页缓存里。",
+        "以为 ACCESS_WRITE 的改动别人看不到：同机其它映射看到的就是同一份页缓存。",
+        "以为建映射时数据就被读进来了：建映射不碰数据，第一次访问才缺页。"
+      ]
+    },
+    {
+      "title": "没有空闲页框时，缺页要先把谁换出去",
+      "body": "内存吃紧时，缺页处理的第 2 步变成「先挑一个受害者换出」。挑谁，直接决定缺页率。\n\n实测引用串 [1,2,3,4,1,2,5,1,2,3,4,5]：FIFO 在 3 帧时缺页 9 次，4 帧时反而 10 次——**帧多了更差**，这就是 Belady 异常。同一串上 LRU 是 10 → 8、OPT 是 7 → 6，帧一多就单调变好。差别在于 FIFO 只看进入时间，会把马上还要用的老页踢掉；LRU/OPT 属于**栈式算法**，n 帧的驻留集永远包含在 n+1 帧的驻留集里，所以增加帧不可能增加缺页。\n\n实战含义两条。一是真实内核不用精确 LRU（每次访问都改时间戳太贵），用时钟算法（clock）近似，靠访问位轮转给页「第二次机会」，本质上仍是 FIFO 加一次复核。二是比算法更容易出问题的是访问模式：顺序扫一个比内存大的文件会把驻留集冲干净，热点页反复被换出，形成缺页风暴——这时换算法没用，得改成「一小块反复算」或按需流式处理。",
+      "code": "def fifo(ref, frames):\n    mem, miss = [], 0\n    for p in ref:\n        if p not in mem:\n            miss += 1\n            if len(mem) == frames:\n                mem.pop(0)          # 只看进入时间，最早进来的先走\n            mem.append(p)\n    return miss\n\ndef lru(ref, frames):\n    mem, miss = [], 0\n    for p in ref:\n        if p in mem:\n            mem.remove(p)           # 命中后挪到最新端\n            mem.append(p)\n        else:\n            miss += 1\n            if len(mem) == frames:\n                mem.pop(0)\n            mem.append(p)\n    return miss\n\ndef opt(ref, frames):\n    mem, miss = [], 0\n    for i, p in enumerate(ref):\n        if p in mem:\n            continue\n        miss += 1\n        if len(mem) < frames:\n            mem.append(p)\n            continue\n        victim, far = None, -1\n        for c in mem:               # 换出下一次最晚才用到的页（上帝视角）\n            nxt = ref.index(c, i) if c in ref[i:] else 10 ** 9\n            if nxt > far:\n                far, victim = nxt, c\n        mem[mem.index(victim)] = p\n    return miss\n\nref = [1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5]\nfor frames in (3, 4):\n    print(\"frames\", frames, \"fifo\", fifo(ref, frames),\n          \"lru\", lru(ref, frames), \"opt\", opt(ref, frames))\n# 实测 frames 3: fifo 9 lru 10 opt 7\n#      frames 4: fifo 10 lru 8 opt 6   （FIFO 反而变差 = Belady 异常）\n",
+      "codeLang": "python",
+      "tips": [
+        "判断有没有 Belady 异常，看它是不是栈式算法：LRU/OPT 是，FIFO/CLOCK 不是。",
+        "缺页率突然升高，先确认工作集是否超过物理内存，再看是不是顺序扫描把缓存冲了。",
+        "OPT 只能当理论下界，拿它和 LRU 的差值衡量「还有多少优化空间」。"
+      ],
+      "pitfalls": [
+        "以为加内存一定降低缺页率：FIFO 下 3 帧 9 次、4 帧 10 次，实测会反向。",
+        "把时钟算法当成 LRU：它只给一次「第二次机会」，访问位一轮转，老页照样被踢。"
+      ]
+    },
+    {
+      "title": "映射是内核对象：忘关就漏句柄，开着就删不掉",
+      "body": "一个进程打开文件，涉及的是一串内核对象：进程的 fd 表（一格一个指针）→ 系统级文件表（偏移、打开标志）→ inode/dentry（文件元数据）。`mmap` 又加了第三层：映射对象自己持着文件对象和一段页表。任何一层没释放，下面的全都回收不掉。\n\n本机一次实测的句柄计数（基数随进程不同，看增量）：`os.open` 300 个 fd，句柄数从 162 涨到 462（每个 fd 一个内核句柄）；再在这 300 个 fd 上各建一个映射，涨到 1062——**每个映射多占 2 个句柄**；全部 close 后回到 162。所以「每次请求都 mmap 一次却不关」的服务，句柄数会随请求量线性爬升，到上限后 open 直接失败。\n\n另一半后果更隐蔽：文件对象 `close()` 之后映射仍能读（实测读回 `b'x'`），因为映射还持着它；此时 `unlink` 报 **PermissionError winerror 32**（文件被占用），`m.close()` 之后才删得掉。页表项、映射、文件对象、inode 是一条引用链，这也是「磁盘上 rm 掉了、空间却没释放」那类事故的根源。",
+      "code": "import ctypes, mmap, os, shutil, tempfile\n\n_k32 = ctypes.WinDLL(\"kernel32\", use_last_error=True)\n_k32.GetCurrentProcess.restype = ctypes.c_void_p\n_k32.GetProcessHandleCount.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]\n_me = _k32.GetCurrentProcess()\n\ndef handles():\n    n = ctypes.c_ulong()\n    _k32.GetProcessHandleCount(_me, ctypes.byref(n))\n    return n.value\n\ntmp = tempfile.mkdtemp(prefix=\"pf_\")\ntry:\n    path = os.path.join(tmp, \"f.bin\")\n    with open(path, \"wb\") as f:\n        f.write(b\"x\" * mmap.PAGESIZE)\n\n    base = handles()\n    fds = [os.open(path, os.O_RDONLY) for _ in range(300)]\n    after_fd = handles()\n    maps = [mmap.mmap(fd, 0, access=mmap.ACCESS_READ) for fd in fds]\n    after_map = handles()\n    print(\"handles base\", base, \"300 fd ->\", after_fd, \"300 maps ->\", after_map)\n    print(\"per fd\", round((after_fd - base) / 300, 2),            # 1.0\n          \"per map\", round((after_map - after_fd) / 300, 2))      # 2.0\n\n    for m in maps:\n        m.close()\n    for fd in fds:\n        os.close(fd)\n    print(\"after close all\", handles())     # 回到基数\n\n    f = open(path, \"r+b\")\n    m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)\n    f.close()\n    print(\"readable after f.close()\", bytes([m[0]]))   # b'x'，映射还持着文件对象\n    try:\n        os.unlink(path)\n        print(\"unlink while mapped: OK\")\n    except PermissionError as e:\n        print(\"unlink while mapped: PermissionError\", e.winerror)   # 32\n    m.close()\n    os.unlink(path)\n    print(\"unlink after m.close(): OK\")\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n",
+      "codeLang": "python",
+      "tips": [
+        "fd 泄漏的现场特征：句柄/fd 数随请求量线性上涨，最后 open 报 EMFILE（Linux）或句柄无效（Windows）。",
+        "映射用完就 close()，别指望 GC——with mmap.mmap(...) 才是可靠写法。",
+        "「文件删不掉」先查有没有进程还 mmap 着它：Linux 用 lsof，Windows 用 handle.exe。"
+      ],
+      "pitfalls": [
+        "把 mmap 当零拷贝万能钥匙：建映射不产生缺页（实测 200 次 map+close 是 0 次缺页），但每次触碰仍要缺页，小文件频繁开合比 read 更慢。",
+        "忘了关映射就 unlink：Windows 上直接 PermissionError 32，Linux 上文件变成 deleted 但空间要等映射关掉才释放。"
+      ]
+    }
+  ]
+}

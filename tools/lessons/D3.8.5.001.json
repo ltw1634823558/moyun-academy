@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.8.5.001",
+  "sections": [
+    {
+      "title": "FROM 先造出一张表，后面每一步只吃上一步的产物",
+      "body": "`SELECT` 写在最前面，却是倒数第三个才执行的。真实顺序：FROM/JOIN 造表 -> WHERE 砍行 -> GROUP BY 分组 -> 聚合 -> HAVING 砍组 -> SELECT 算列和别名 -> DISTINCT -> ORDER BY -> LIMIT。每一步只吃上一步的产物：换个位置就是换了输入。\n\n12 行员工表走一遍：FROM 后 12 行、工资合计 230000；`WHERE salary >= 15000` 砍掉 4 行，剩 8 行、合计 189000；`GROUP BY dept_id` 把 8 行压成 3 个组（4 / 1 / 3）；`HAVING count(*) >= 2` 再砍到 2 个组；到 `SELECT` 才第一次算出 `total` 这个别名；`ORDER BY` 排在 SELECT 之后，所以它认得 `total`，而写在 WHERE 里的 `total` 不认得。\n\n这条链是单向的：后面看得见前面造的东西，前面看不见后面造的。凡「这行为什么报错」，九成栽在这条链上。",
+      "code": "-- sqlite3 3.49.1 | 本机无 MySQL，MySQL 方言差异在正文说明\nCREATE TABLE dept(id INTEGER PRIMARY KEY, name TEXT);\nCREATE TABLE emp(id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, salary INTEGER, hire_year INTEGER);\nINSERT INTO dept VALUES (1,'yanfa'),(2,'shichang'),(3,'caiwu'),(4,'xingzheng');\nINSERT INTO emp VALUES (1,'lin',NULL,9000,2019),(2,'zhou',1,31000,2018),\n  (3,'wu',1,28000,2020),(4,'zheng',1,15000,2021),(5,'wang',2,22000,2017),\n  (6,'feng',2,12000,2019),(7,'chen',2,12000,2022),(8,'chu',3,19000,2016),\n  (9,'wei',3,40000,2015),(10,'jiang',NULL,8000,2023),(11,'shen',1,15000,2022),(12,'han',3,19000,2021);\n\n-- 第 1 步 FROM：12 行，工资合计 230000\nSELECT count(*), sum(salary) FROM emp;                             -- => 12 | 230000\n\n-- 第 2 步 WHERE 砍行：剩 8 行，合计 189000\nSELECT count(*), sum(salary) FROM emp WHERE salary >= 15000;       -- => 8 | 189000\n\n-- 第 3 到 4 步 GROUP BY 加聚合：8 行压成 3 个组\nSELECT dept_id, count(*) FROM emp WHERE salary >= 15000 GROUP BY dept_id;\n-- => (1,4)  (2,1)  (3,3)\n\n-- 第 5 步 HAVING 砍组：3 个组剩 2 个\nSELECT dept_id, count(*) FROM emp WHERE salary >= 15000 GROUP BY dept_id\n  HAVING count(*) >= 2;                                            -- => (1,4)  (3,3)\n\n-- 第 6 步 SELECT 才诞生 total，第 8 步 ORDER BY 在后，所以它认得 total\nSELECT dept_id, sum(salary) AS total, count(*) AS n FROM emp\n  WHERE salary >= 15000 GROUP BY dept_id HAVING count(*) >= 2\n  ORDER BY total DESC;                                             -- => (1,89000,4)  (3,78000,3)",
+      "codeLang": "sql",
+      "tips": [
+        "把「输入是谁的产物」当口头禅问一遍：WHERE 拿到的是 FROM 的行，HAVING 拿到的是聚合后的组，不是同一堆东西。",
+        "写复杂查询先在纸上标出每一步剩几行：12 -> 8 -> 3 组 -> 2 组，行数跳变的地方就是 bug 最爱待的地方。",
+        "别名 `total` 能不能用，只看它和当前阶段谁先谁后，跟变量作用域无关。"
+      ],
+      "pitfalls": [
+        "把 WHERE 和 HAVING 当成「两种风格」随便挑：WHERE 拿到 12 行里筛出的 8 行，HAVING 拿到的是 4 个组，喂进去的东西根本不同，结果自然不同。",
+        "以为 `SELECT` 的列顺序决定执行顺序：最先写的最晚算，`total` 在 WHERE 阶段还不存在。",
+        "以为 LIMIT 是「在 12 行里取 3 行」：它排在 ORDER BY 之后，拿的是排完序的最终结果，前面每步的过滤早就生效了。"
+      ]
+    },
+    {
+      "title": "WHERE 里写聚合函数：语句直接失败，而不是「少了几行」",
+      "body": "聚合函数是**组的函数**。WHERE 手里只有 FROM 吐出来的行表，组还不存在，所以 `count(*)`、`sum(salary)` 放进 WHERE 不是「算出来再比较」，而是这个量还没被造出来：sqlite 报 `misuse of aggregate: count()`，整条语句失败。同一个条件挪进 HAVING（聚合之后）立刻成立，返回 (1,4) (2,3) (3,3) 三组。\n\n失败形态要记住：它报错，不是返回空集——报错说明这个位置没有这个量，空集说明有但没命中。\n\n窗口函数排在 HAVING 之后、ORDER BY 之前，`WHERE rk <= 3` 照样过不去，原话是 `misuse of aliased window function rk`；把窗口下到子查询、外层再 `WHERE rk = 1` 筛，得到每个部门工资最高的那行，4 行。别名同样有时限：sqlite 把 WHERE 里的 `total` 内联成聚合表达式，报 `misuse of aggregate: sum()`；纯算术别名（`salary*12 AS annual`）却能过，筛出 6 行——这是 sqlite 的宽容，不是标准：MySQL 报 1054 Unknown column（本机无 MySQL，按手册说明）。",
+      "code": "-- sqlite3 3.49.1 | 本机无 MySQL，方言差异见正文\nCREATE TABLE emp(id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, salary INTEGER, hire_year INTEGER);\nINSERT INTO emp VALUES (1,'lin',NULL,9000,2019),(2,'zhou',1,31000,2018),\n  (3,'wu',1,28000,2020),(4,'zheng',1,15000,2021),(5,'wang',2,22000,2017),\n  (6,'feng',2,12000,2019),(7,'chen',2,12000,2022),(8,'chu',3,19000,2016),\n  (9,'wei',3,40000,2015),(10,'jiang',NULL,8000,2023),(11,'shen',1,15000,2022),(12,'han',3,19000,2021);\n\n-- 聚合写进 WHERE：整条语句失败，不是少几行\nSELECT dept_id, count(*) FROM emp WHERE count(*) > 3 GROUP BY dept_id;\n-- => ERROR: misuse of aggregate: count()\n\n-- 别名指向聚合，在 WHERE 里被内联后同样失败\nSELECT dept_id, sum(salary) AS total FROM emp WHERE total > 50000 GROUP BY dept_id;\n-- => ERROR: misuse of aggregate: sum()\n\n-- 窗口函数排在 HAVING 之后，WHERE 同样看不见它\nSELECT name, rank() OVER (ORDER BY salary DESC) AS rk FROM emp WHERE rk <= 3;\n-- => ERROR: misuse of aliased window function rk\n\n-- 位置对了就成立：HAVING 在聚合之后\nSELECT dept_id, count(*) AS n FROM emp GROUP BY dept_id HAVING count(*) >= 3;\n-- => 3 行 (1,4) (2,3) (3,3)\n\n-- 窗口下到子查询，外层 WHERE 才过滤 rk\nSELECT dept_id, name, salary FROM (\n  SELECT dept_id, name, salary, rank() OVER (PARTITION BY dept_id ORDER BY salary DESC) AS rk FROM emp\n) WHERE rk = 1 ORDER BY dept_id;\n-- => 4 行 (NULL,'lin',9000) (1,'zhou',31000) (2,'wang',22000) (3,'wei',40000)\n\n-- count(*) 数行，count(列) 跳过 NULL\nSELECT count(*), count(dept_id) FROM emp;   -- => 12 | 10",
+      "codeLang": "sql",
+      "tips": [
+        "报错和空集是两种不同的病灶：`misuse of aggregate` 说明阶段错了，改位置；0 行说明条件太严，改数据或条件。",
+        "窗口函数的位置在 HAVING 之后、ORDER BY 之前：想按 `rk` 筛，必须先把带窗口的那层包成子查询。",
+        "sqlite 对别名宽容（WHERE 能内联算术别名），别把 sqlite 上测通的语句直接搬到 MySQL 生产。"
+      ],
+      "pitfalls": [
+        "在 WHERE 里写 `count(*) > 3` 想「先统计再筛」，结果整条报表报错，还去怀疑是不是数据有问题。",
+        "以为 `HAVING` 只是「WHERE 的替代品」：它拿到的是组，所以 `HAVING salary > 15000` 这种写法要么报错要么取值毫无意义。",
+        "在 sqlite 上用 `WHERE annual > 200000` 验证通过，上线到 MySQL 8 报 1054 Unknown column 'annual' in 'where clause'。"
+      ]
+    },
+    {
+      "title": "LEFT JOIN：条件写 ON 和写 WHERE，差的是被补成 NULL 的那半边",
+      "body": "`LEFT JOIN` 两半分的是不同的工。ON 是**配对规则**，在第 1 步：它管「左表这行该跟右表哪些行接上」，一条都接不上，左表这行照样留着，右表列补 NULL。WHERE 是第 2 步的**筛行**，它看到的是已经配完、NULL 已经写进去的表，它不认识「本来就没配上」这件事。\n\n`e.salary > 20000` 换两个落点：写在 ON 里得到 5 行，最后一行 (4,'xingzheng',NULL,NULL)；挪进 WHERE 只剩 4 行，行政部整个消失。原因不是算得早晚，而是 NULL 参与比较——`NULL > 20000` 求值为 UNKNOWN，WHERE 只放行 TRUE，被补成 NULL 的那行被自己的 NULL 判了死刑，LEFT 悄悄退化成 INNER。\n\n更朴素的版本：`WHERE dept_id = NULL` 返回 0 行，`IS NULL` 返回 2 行。判据一秒：WHERE 里有没有引用右表的列。",
+      "code": "-- sqlite3 3.49.1 | ON 是配对规则，WHERE 是筛行\nCREATE TABLE dept(id INTEGER PRIMARY KEY, name TEXT);\nCREATE TABLE emp(id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, salary INTEGER);\nINSERT INTO dept VALUES (1,'yanfa'),(2,'shichang'),(3,'caiwu'),(4,'xingzheng');\nINSERT INTO emp VALUES (1,'lin',NULL,9000),(2,'zhou',1,31000),(3,'wu',1,28000),\n  (4,'zheng',1,15000),(5,'wang',2,22000),(6,'feng',2,12000),(7,'chen',2,12000),\n  (8,'chu',3,19000),(9,'wei',3,40000),(10,'jiang',NULL,8000),(11,'shen',1,15000),(12,'han',3,19000);\n\n-- 附加条件写在 ON：配不上也保留左表行，右表列补 NULL\nSELECT d.id, d.name, e.name, e.salary FROM dept d LEFT JOIN emp e\n  ON e.dept_id = d.id AND e.salary > 20000 ORDER BY d.id, e.salary DESC;\n-- => 5 行，末行 (4,'xingzheng',NULL,NULL)\n\n-- 同一个条件挪进 WHERE：NULL 被判为 UNKNOWN，整行被丢掉\nSELECT d.id, d.name, e.name, e.salary FROM dept d LEFT JOIN emp e\n  ON e.dept_id = d.id WHERE e.salary > 20000 ORDER BY d.id, e.salary DESC;\n-- => 4 行，行政部没了\n\n-- 对照：不加条件的 LEFT JOIN 11 行，内连接 10 行\nSELECT count(*) FROM dept d LEFT JOIN emp e ON e.dept_id = d.id;   -- => 11\nSELECT count(*) FROM dept d JOIN emp e ON e.dept_id = d.id;        -- => 10\n\n-- NULL 的两种比较方式\nSELECT count(*) FROM emp WHERE dept_id = NULL;    -- => 0\nSELECT count(*) FROM emp WHERE dept_id IS NULL;   -- => 2",
+      "codeLang": "sql",
+      "tips": [
+        "口诀：右表的过滤条件想「保留左表那行」就写 ON，想「只留配上的」就写 WHERE——后者等于把 LEFT 改写成 INNER。",
+        "判 NULL 只能用 IS NULL / IS NOT NULL；`= NULL` 永远 0 行，而且不报错，最难查。",
+        "排查 LEFT JOIN「少了数据」，先 count(*) 三个版本：不加条件、条件在 ON、条件在 WHERE，差几行一眼就看出来。"
+      ],
+      "pitfalls": [
+        "把 `WHERE e.salary > 20000` 挂在 LEFT JOIN 后面，行政部这种「没有员工的部门」整行消失，报表少一个部门却不报错。",
+        "用 `WHERE e.dept_id = 4` 去筛「看某个部门」，副表条件进了 WHERE，LEFT 直接失效，空部门永远查不出来。",
+        "以为 ON 里的条件只是「连接效率优化」：它同时决定了哪些行配得上，写错就把配对结果改了。"
+      ]
+    },
+    {
+      "title": "四组最容易写反的搭配：判据只有「它跑在第几步」",
+      "body": "判据永远同一条：**这个动作在第几步**。\n\n| A | B | 各自在第几步 | 怎么判 | 实测 |\n|---|---|---|---|---|\n| WHERE | HAVING | 分组前砍行 / 聚合后砍组 | 有聚合值只能 HAVING | 12 行留 8 行 / 4 组留 2 组 |\n| ON | WHERE | 配对时 / 配对后 | 要留左表那行就写 ON | 5 行 / 4 行 |\n| DISTINCT | GROUP BY | SELECT 之后 / 之前 | 要带聚合列只能 GROUP BY | 4 行 / 4 行，多列 9 / 9 |\n| 别名 | 原表达式 | SELECT 才诞生 | WHERE、GROUP BY 只能写原表达式 | 算术别名过 6 行，聚合别名报错 |\n\n行数一样时区别藏在别处：`SELECT DISTINCT dept_id, salary FROM emp` 与 `GROUP BY dept_id, salary` 都是 9 行，前者按首次出现顺序吐、后者按分组键升序吐。更常见的误判是 `SELECT DISTINCT dept_id, count(*) FROM emp`，只有 1 行 (NULL,12)——没有 GROUP BY，聚合先把整表压成一行，DISTINCT 再去重也还是这一行。",
+      "code": "-- sqlite3 3.49.1 | 行数一样，步骤不一样\nCREATE TABLE emp(id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, salary INTEGER);\nINSERT INTO emp VALUES (1,'lin',NULL,9000),(2,'zhou',1,31000),(3,'wu',1,28000),\n  (4,'zheng',1,15000),(5,'wang',2,22000),(6,'feng',2,12000),(7,'chen',2,12000),\n  (8,'chu',3,19000),(9,'wei',3,40000),(10,'jiang',NULL,8000),(11,'shen',1,15000),(12,'han',3,19000);\n\n-- DISTINCT 与 GROUP BY：单列都是 4 行\nSELECT DISTINCT dept_id FROM emp;           -- => 4 行\nSELECT dept_id FROM emp GROUP BY dept_id;   -- => 4 行\n\n-- 多列：都是 9 行，行序不同（DISTINCT 按首次出现，GROUP BY 按 key 升序）\nSELECT DISTINCT dept_id, salary FROM emp;                   -- => 9 行\nSELECT dept_id, salary FROM emp GROUP BY dept_id, salary;   -- => 9 行\n\n-- 没有 GROUP BY 的聚合：整表一行，DISTINCT 救不回来\nSELECT DISTINCT dept_id, count(*) FROM emp;  -- => 1 行 (NULL,12)",
+      "codeLang": "sql",
+      "tips": [
+        "看到两个写法结果相同，先问「它们在第几步」，再问「换一份数据还相同吗」——同结果不同步，是换数据才炸的那类 bug。",
+        "要把聚合列也带出来，只能 GROUP BY；DISTINCT 只对已经算完的列去重。",
+        "DISTINCT 的行序不值得依赖：本机这次按首次出现顺序返回，标准里没有这条承诺。"
+      ],
+      "pitfalls": [
+        "用 `DISTINCT` 加 `count(*)` 想按部门统计：没有 GROUP BY，结果只有 1 行 (NULL,12)，看着像「只有一个部门」。",
+        "拿 DISTINCT 去重多列来替代 GROUP BY，以为顺序也一样：9 行对上 9 行，行序却完全不同。",
+        "把 `HAVING` 当成晚一步的 WHERE 到处替换：`HAVING` 里写裸列（如 `HAVING salary > 15000`）取值无定义，sqlite 不报错但结果随机。"
+      ]
+    },
+    {
+      "title": "三种失败形态：报错的、少一行的、看着完全对的",
+      "body": "顺序错了有三种表现，见过一遍就知道往哪查。\n\n**报错型**：`WHERE count(*) > 3` 立刻挂，`misuse of aggregate: count()`，伤害最小——它是响的。\n\n**少一行型**：LEFT JOIN 的附加条件进了 WHERE，三个 count 依次 11 / 5 / 4，不报错也不违规，只是少一个部门，往往一个月后才被「这月行政部怎么没数据」发现。\n\n**看着对型**：`SELECT dept_id, sum(salary), name FROM emp GROUP BY dept_id` 返回 4 行，name 是 lin / zhou / wang / chu，像正常输出，其实是每组第一行，跟工资合计无关。更阴的是把 `sum` 换成 `max`：sqlite 对 min/max 有特殊处理，裸列取极值所在那行，name 恰好是最高工资的人——同一条语句从「静悄悄错」变成「碰巧对」。判据：SELECT 里的非聚合列必须在 GROUP BY 里；MySQL 默认 ONLY_FULL_GROUP_BY 直接报 1055（本机无 MySQL，按手册说明）。",
+      "code": "-- sqlite3 3.49.1 | 三种失败形态，前两种见第 3、4 节\nCREATE TABLE dept(id INTEGER PRIMARY KEY, name TEXT);\nCREATE TABLE emp(id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, salary INTEGER);\nINSERT INTO dept VALUES (1,'yanfa'),(2,'shichang'),(3,'caiwu'),(4,'xingzheng');\nINSERT INTO emp VALUES (1,'lin',NULL,9000),(2,'zhou',1,31000),(3,'wu',1,28000),\n  (4,'zheng',1,15000),(5,'wang',2,22000),(6,'feng',2,12000),(7,'chen',2,12000),\n  (8,'chu',3,19000),(9,'wei',3,40000),(10,'jiang',NULL,8000),(11,'shen',1,15000),(12,'han',3,19000);\n\n-- 看着对型：裸列不在 GROUP BY 里，拿到的是每组第一行\nSELECT dept_id, sum(salary), name FROM emp GROUP BY dept_id;\n-- => 4 行 (NULL,17000,'lin') (1,89000,'zhou') (2,46000,'wang') (3,78000,'chu')\n\n-- 换成 max() 裸列恰好取到极值所在行：从静悄悄错变成碰巧对\nSELECT dept_id, max(salary), name FROM emp GROUP BY dept_id;\n-- => 4 行 (NULL,9000,'lin') (1,31000,'zhou') (2,22000,'wang') (3,40000,'wei')\n\n-- 少一行型复核：三个 count 摆一起就定位了\nSELECT count(*) FROM dept d LEFT JOIN emp e ON e.dept_id = d.id;                       -- => 11\nSELECT count(*) FROM dept d LEFT JOIN emp e ON e.dept_id = d.id AND e.salary > 20000;  -- => 5\nSELECT count(*) FROM dept d LEFT JOIN emp e ON e.dept_id = d.id WHERE e.salary > 20000; -- => 4",
+      "codeLang": "sql",
+      "tips": [
+        "自测顺序类写法，准备三份数据：有空部门的、有 NULL 的、有重复键的——前一节那些「碰巧对」的写法在这三份数据上会立刻露馅。",
+        "看到「每组第一行」这种取值，先检查 SELECT 里是不是有不在 GROUP BY 里的裸列。",
+        "报错型错误反而最省事：日志里搜 `misuse of` 就能一次扫完所有位置写错的聚合。"
+      ],
+      "pitfalls": [
+        "以为只有报错才叫 bug：LEFT JOIN 少一行、裸列取到随机值，这两类不响，却能直接让报表数字错一整月。",
+        "用「本地 sqlite 跑通了」当结论：sqlite 允许裸列、允许 min/max 特例，MySQL 的 ONLY_FULL_GROUP_BY 直接报 1055。",
+        "把 `max(salary), name` 当标准写法抄进 MySQL 项目：以前能跑是没有开启 ONLY_FULL_GROUP_BY，升级到 8.0 默认开启后整批报表报 1055。"
+      ]
+    }
+  ]
+}

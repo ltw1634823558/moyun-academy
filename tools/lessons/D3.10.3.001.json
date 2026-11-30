@@ -1,0 +1,78 @@
+{
+  "kp_id": "D3.10.3.001",
+  "sections": [
+    {
+      "title": "一次 Young GC 的六个动作，按发生顺序排",
+      "body": "`new` 出来的对象先落在线程私有的 TLAB（Eden 里切出的一小块），TLAB 用完再向 Eden 申请；Eden 被填满的瞬间才触发一次 Young GC。这一刻 JVM 按固定顺序做六件事：\n\n1. **停在安全点**：所有应用线程停在 safepoint，下面五步都在这次停顿里完成——STW 就是这么来的。\n2. **枚举 GC Roots**：线程栈、静态字段、JNI 引用、常量池；G1 用 SATB 快照维护并发标记的一致性。\n3. **复制存活对象**：把 Eden region 里的活对象复制到 Survivor region，对象头的年龄 +1；年龄到 `MaxTenuringThreshold`（默认 15）就晋升到 Old。\n4. **查记忆集**：Old 指向 Young 的引用不扫全堆，靠卡表与每个 region 的 remembered set 定位。\n5. **整块清空 Eden**：对象搬走后 region 直接标空，不逐个擦除。\n6. **不归还内存**：回收只释放对象，已 committed 的堆留着给下一批对象。\n\n本机实测（默认堆）：分配 96MB 才触发第一次 Young GC，`count` +1、耗时 3ms；回收后 Eden 0M / Survivor 3M / Old 10M，committed 仍是 252M。所以堆占用降不下来不等于泄漏，Old 涨了也可能是正常晋升。",
+      "code": "import java.lang.management.*;\nimport java.util.List;\n\npublic class Demo {\n    static long mb(long b) { return b / 1024 / 1024; }\n\n    static String pool(String key) {\n        for (MemoryPoolMXBean p : ManagementFactory.getMemoryPoolMXBeans()) {\n            if (p.getName().contains(key)) return p.getName() + \"(\" + mb(p.getUsage().getUsed()) + \"M)\";\n        }\n        return \"none\";\n    }\n\n    public static void main(String[] args) {\n        GarbageCollectorMXBean young = null;\n        for (GarbageCollectorMXBean b : ManagementFactory.getGarbageCollectorMXBeans()) {\n            System.out.println(\"[bean] \" + b.getName() + \" count=\" + b.getCollectionCount());\n            if (b.getName().contains(\"Young\")) young = b;\n        }\n        Runtime rt = Runtime.getRuntime();\n        System.out.println(\"[heap] max=\" + mb(rt.maxMemory()) + \"M committed=\" + mb(rt.totalMemory()) + \"M\");\n\n        long c0 = young.getCollectionCount();\n        long t0 = young.getCollectionTime();\n        int allocated = 0;\n        for (int i = 0; i < 2000; i++) {\n            byte[] b = new byte[8 * 1024 * 1024];\n            b[0] = 1;\n            allocated += 8;\n            if (young.getCollectionCount() > c0) break;\n        }\n        System.out.println(\"[alloc] mb_to_first_young_gc=\" + allocated);\n        System.out.println(\"[young] count_delta=\" + (young.getCollectionCount() - c0)\n                + \" time_ms_delta=\" + (young.getCollectionTime() - t0));\n        System.out.println(\"[after] eden=\" + pool(\"Eden\") + \" survivor=\" + pool(\"Survivor\")\n                + \" old=\" + pool(\"Old\") + \" committed=\" + mb(rt.totalMemory()) + \"M\");\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "`G1 Young Generation` 的 `count` 在 `main` 跑起来时已经是 1（启动期类加载与 CDS 也会分配），基线要现取，别假设从 0 开始。",
+        "停顿用 `getCollectionTime()` 的差值读，单位毫秒，比自己在外面掐 `System.nanoTime()` 更接近真实 STW。",
+        "要看单次回收细节就加 `-Xlog:gc`（一次回收一行），`-Xlog:gc*` 是全部标签，量级差几十倍。"
+      ],
+      "pitfalls": [
+        "把 `committed` 当内存泄漏指标：实测回收后 committed 一直是 252M，不会因回收而下降，能比较的只有 GC 后的存活量。",
+        "看到 `old=10M` 就怀疑老年代泄漏——那是这一轮晋升的正常结果，要连续多轮只涨不落才算线索。"
+      ]
+    },
+    {
+      "title": "Region 决定回收粒度：2048 是硬约束",
+      "body": "G1 把堆切成等大的 region（1~32MB 的 2 的幂），大小不是随手定的：**堆体积除以 2048，向下取到 2 的幂，夹在 1MB 与 32MB 之间**。region 个数上限是 2048，小堆反而用不满——256MB 除以 2048 只有 128KB，被下限抬到 1MB，实际只有 256 个 region。\n\n本机 `-XX:+PrintFlagsFinal` 读到的 `G1HeapRegionSize`：`-Xmx256m`/1g → 1MB，4g → 2MB，8g → 4MB，16g → 8MB，32g → 16MB；默认堆（`MaxHeapSize=4028M`）是 2MB。\n\n这个数字决定两件事：一是 humongous 阈值等于 region 的一半，`-Xmx256m` 上超过 512KB 就算大对象，16g 上要超过 4MB；二是回收的**选择粒度**，G1 只能整 region 地挑，堆越大 region 越大，一次搬动的对象越多。同一个应用在 2g 和 32g 上的停顿曲线并不同源，参数不能跨规模照抄。",
+      "code": "# region 大小：heap/2048 取 2 的幂，夹在 1MB..32MB\n# 与本机 -XX:+PrintFlagsFinal 的 G1HeapRegionSize 对拍：\n#   1g -> 1MB   4g -> 2MB   8g -> 4MB   16g -> 8MB   32g -> 16MB\ndef region_size_mb(heap_mb):\n    target = heap_mb / 2048.0\n    size = 1\n    while size * 2 <= target and size < 32:\n        size *= 2\n    return size\n\nprint(\"[rule] heap/2048 -> power of 2, clamped to 1..32 MB\")\nfor heap in (256, 1024, 4096, 8192, 16384, 32768):\n    r = region_size_mb(heap)\n    print(\"[region] heap=%5dMB region=%2dMB humongous_gate=%5dKB regions=%d\"\n          % (heap, r, r * 512, int(heap / r)))\n\n# 256MB 堆上放一个 2MB 的对象：region 只有 1MB，要连续 2 个 region\nobj_kb, heap = 2048, 256\nr = region_size_mb(heap)\nneed = -(-obj_kb // (r * 1024))\nprint(\"[object] %dKB at heap=%dMB (region=%dMB) takes %d region(s), humongous=%s\"\n      % (obj_kb, heap, r, need, obj_kb > r * 512))",
+      "codeLang": "python",
+      "tips": [
+        "region 个数封顶 2048，-Xmx32g 时每 region 16MB：一次 Young GC 挑 20 个 region 就是 320MB 的搬运量。",
+        "`-XX:G1HeapRegionSize` 会连带改掉 humongous 阈值，它不是性能开关，改之前先算清楚。",
+        "不写 `-Xmx` 拿到的是宿主机内存的 1/4（实测 4028M → region 2MB），这就是“默认粒度”。"
+      ],
+      "pitfalls": [
+        "以为堆越大 region 越多：超过 2048 个之后 region 只会变大，个数封顶。",
+        "在 256MB 的小容器里缓存 16MB 大对象：region 1MB，要连续 16 个，碎片化时极易退化成 Full GC。"
+      ]
+    },
+    {
+      "title": "超过 region 一半就走 humongous 通道",
+      "body": "对象大小**超过 region 的一半**，G1 就把它归为 humongous：不放进 Eden 慢慢变老，而是直接占用一段连续 region，并在分配时立刻触发一次 `G1 Humongous Allocation` 的 Young GC，不等 Eden 满。原因是复制算法搬动它需要连续空间。\n\n实测 `-Xmx1g`（region 1MB，阈值 512KB），同样分配 400 个对象：每个 500KB → `pauses=3 humongous_gc=0`；每个 600KB → `pauses=4 humongous_gc=3`。只差 100KB，GC 的触发原因就整个换掉了。\n\n线上症状是“堆还很空，GC 却不停”：一次 600KB 的请求体、一张解码后的大图，都能踩线。更糟的形态是 region 碎片——`-Xmx64m` 上分配 2MB 数组，日志里出现 `Humongous regions: 27->0`，整片 region 被占满后只能等回收，中间的空洞不可复用。",
+      "code": "import java.io.File;\nimport java.nio.charset.StandardCharsets;\nimport java.nio.file.Files;\nimport java.nio.file.Path;\nimport java.util.ArrayList;\nimport java.util.List;\n\npublic class Demo {\n    static final String CHILD = \"public class Child {\"\n            + \" public static void main(String[] a) {\"\n            + \" int size = Integer.parseInt(a[0]);\"\n            + \" for (int i = 0; i < 400; i++) { byte[] b = new byte[size]; b[0] = 1; }\"\n            + \" System.out.println(\\\"done\\\"); } }\";\n\n    public static void main(String[] args) throws Exception {\n        String bin = System.getProperty(\"java.home\") + File.separator + \"bin\" + File.separator\n                + \"java\" + (File.separatorChar == '\\\\' ? \".exe\" : \"\");\n        Path dir = Files.createTempDirectory(\"gc\");\n        try {\n            Path src = dir.resolve(\"Child.java\");\n            Files.writeString(src, CHILD, StandardCharsets.UTF_8);\n            for (int kb : new int[] {500, 600}) {\n                List<String> out = run(bin, dir, src, kb * 1024);\n                int pauses = 0, hum = 0;\n                for (String line : out) {\n                    if (line.contains(\"Pause Young\")) pauses++;\n                    if (line.contains(\"G1 Humongous Allocation\")) hum++;\n                }\n                System.out.println(\"[alloc \" + kb + \"KB x400, -Xmx1g] pauses=\" + pauses\n                        + \" humongous_gc=\" + hum);\n            }\n        } finally {\n            deleteTree(dir.toFile());\n        }\n    }\n\n    static List<String> run(String bin, Path dir, Path src, int bytes) throws Exception {\n        ProcessBuilder pb = new ProcessBuilder(bin, \"-Xmx1g\", \"-Xlog:gc\",\n                src.toString(), String.valueOf(bytes));\n        pb.directory(dir.toFile());\n        pb.redirectErrorStream(true);\n        Process p = pb.start();\n        List<String> lines = new ArrayList<>();\n        try (var rd = new java.io.BufferedReader(\n                new java.io.InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {\n            String line;\n            while ((line = rd.readLine()) != null) lines.add(line);\n        }\n        p.waitFor();\n        return lines;\n    }\n\n    static void deleteTree(File f) {\n        File[] kids = f.listFiles();\n        if (kids != null) for (File k : kids) deleteTree(k);\n        f.delete();\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "判定 humongous 最快的手段就是 `-Xlog:gc`：日志直接写 `G1 Humongous Allocation`，不用猜阈值。",
+        "缓存层按 region/2 定单条上限（region 2MB 时单条目别超 1MB），能规避绝大部分 humongous。"
+      ],
+      "pitfalls": [
+        "按“500KB 以内就安全”设计：region 随 `-Xmx` 变，同一份代码在 4g 上阈值是 1MB，在 256m 上仍是 512KB。",
+        "humongous 只在整条 region 为空时才释放，碎片化后表现为老年代占用涨不上去、Full GC 却频繁。"
+      ]
+    },
+    {
+      "title": "无界队列加默认堆：过载变成了看不见的 GC 压力",
+      "body": "`Executors.newFixedThreadPool(2)` 内部是 `LinkedBlockingQueue`，容量 `Integer.MAX_VALUE`；线程数固定、队列无界、拒绝策略永远轮不到。任务堆积不会被拒绝，只会变成堆里的对象，以及每次 Young GC 都要当存活对象处理的东西。\n\n实测：2 个线程被阻塞后提交 200000 个空任务，队列 200000 个，`System.gc()` 之后这部分仍占 14MB 存活；换成 `ArrayBlockingQueue(100)` 提交同样 200000 次，队列 100、拒绝 199900。\n\n差别不只是 14MB，而是过载的表现形式：有界队列当场拒绝，你立刻知道要限流；无界队列把压力推给 GC，这些任务被老年代的跨代引用钉住。再叠上默认堆是本机内存的 1/4（实测 `MaxHeapSize=4028M`、`InitialHeapSize=252M`），容器里不写 `-Xmx` 等于把堆大小交给宿主机，写死 `-Xmx4g` 又会在 2G 的 Pod 里被 OOMKilled。",
+      "code": "import java.util.concurrent.*;\n\npublic class Demo {\n    static long usedMb() {\n        Runtime rt = Runtime.getRuntime();\n        return (rt.totalMemory() - rt.freeMemory()) / 1024 / 1024;\n    }\n\n    public static void main(String[] args) throws Exception {\n        final Object lock = new Object();\n        Runnable block = () -> { synchronized (lock) {\n            try { lock.wait(); } catch (InterruptedException e) { } } };\n\n        // 无界队列：任务只堆不拒\n        ThreadPoolExecutor pool = (ThreadPoolExecutor) Executors.newFixedThreadPool(2);\n        for (int i = 0; i < 2; i++) pool.submit(block);\n        Thread.sleep(200);\n        System.gc();\n        Thread.sleep(100);\n        long before = usedMb();\n        for (int i = 0; i < 200000; i++) pool.submit(() -> { });\n        System.gc();\n        Thread.sleep(200);\n        System.out.println(\"[unbounded] queue=\" + pool.getQueue().size()\n                + \" retained_mb=\" + (usedMb() - before));\n\n        // 有界队列：当场拒绝\n        ThreadPoolExecutor bounded = new ThreadPoolExecutor(\n                2, 2, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(100));\n        for (int i = 0; i < 2; i++) bounded.submit(block);\n        Thread.sleep(200);\n        int rejected = 0;\n        for (int i = 0; i < 200000; i++) {\n            try { bounded.execute(() -> { }); } catch (RejectedExecutionException e) { rejected++; }\n        }\n        System.out.println(\"[bounded] queue=\" + bounded.getQueue().size()\n                + \" rejected=\" + rejected);\n        System.exit(0);\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "固定线程池配无界队列时，拒绝策略就是装饰品；用 `ThreadPoolExecutor` 显式给出队列容量与拒绝策略。",
+        "`getQueue().size()` 持续上涨比 CPU 更早预警：队列长度是过载最直接的信号。"
+      ],
+      "pitfalls": [
+        "`newFixedThreadPool` / `newSingleThreadExecutor` 的队列容量是 `Integer.MAX_VALUE`：200000 个空任务只占 14MB，看着无害，直到每个任务都攥着一份请求体。",
+        "不设 `-Xmx` 让 JVM 按宿主机内存算 1/4（实测 4028M），容器限额 2G 时会被内核直接 OOMKilled。"
+      ]
+    },
+    {
+      "title": "MaxGCPauseMillis 是预算，不是承诺",
+      "body": "`MaxGCPauseMillis` 默认 200，它不是“最长停顿”，而是 G1 计算年轻代能开多少 region 的**期望值**：凑不出这么短的停顿就缩小年轻代、提高回收频率。压小它通常不会让停顿变短，只让 GC 变多。\n\n实测同一负载（6000 个 64KB 数组，保留 200 个）在 `-Xmx512m` 下：默认 200ms → Young GC 4 次、末次回收后存活 26M、堆 252M、末次停顿 2.7ms；加 `-XX:MaxGCPauseMillis=5` → 21 次、存活 177M、堆扩到 479M、末次停顿 3.0ms。\n\n停顿本来就在 3ms 量级，压到 5ms 没有收益，代价是回收次数 5 倍、晋升垃圾 6 倍、堆膨胀近一倍。生效条件：先定 `-Xmx`；年轻代上下限 `G1NewSizePercent=5`、`G1MaxNewSizePercent=60` 是 experimental flag，`PrintFlagsFinal` 默认不打印，要加 `-XX:+UnlockExperimentalVMOptions` 才看得见；`InitiatingHeapOccupancyPercent=45` 决定何时开始并发标记，JDK21 里 `G1UseAdaptiveIHOP=true`，它会自己学。",
+      "code": "import os\nimport re\nimport shutil\nimport subprocess\nimport tempfile\nfrom pathlib import Path\n\n\ndef find_java():\n    names = (\"java.exe\", \"java\") if os.name == \"nt\" else (\"java\",)\n    cands = []\n    home = os.environ.get(\"JAVA_HOME\")\n    if home:\n        cands += [Path(home) / \"bin\" / n for n in names]\n    which = shutil.which(\"java\")\n    if which:\n        cands.append(Path(which))\n    jdks = Path.home() / \".jdks\"\n    if jdks.is_dir():\n        for n in names:\n            cands += sorted(jdks.glob(\"*/bin/\" + n))\n    for c in cands:\n        if c.is_file():\n            return str(c)\n    raise SystemExit(\"java not found: set JAVA_HOME\")\n\n\nJAVA = find_java()\nWORK = chr(10).join([\n    \"public class Work {\",\n    \"    static Object[] keep = new Object[200];\",\n    \"    public static void main(String[] args) {\",\n    \"        for (int i = 0; i < 6000; i++) {\",\n    \"            byte[] b = new byte[64 * 1024];\",\n    \"            b[0] = 1;\",\n    \"            keep[i % 200] = b;\",\n    \"        }\",\n    \"        System.out.println(\\\"done\\\");\",\n    \"    }\",\n    \"}\",\n])\nPAUSE = re.compile(r\"(\\d+)M->(\\d+)M\\((\\d+)M\\)\\s+([\\d.]+)ms\")\n\n\ndef measure(extra):\n    tmp = tempfile.mkdtemp()\n    try:\n        src = Path(tmp) / \"Work.java\"\n        src.write_text(WORK, encoding=\"utf-8\")\n        cp = subprocess.run([JAVA, \"-Xmx512m\", \"-Xlog:gc\"] + extra + [str(src)],\n                            capture_output=True, text=True, encoding=\"utf-8\",\n                            errors=\"replace\", cwd=tmp, timeout=120)\n        pauses = [l for l in (cp.stdout + cp.stderr).splitlines() if \"Pause Young\" in l]\n        m = PAUSE.search(pauses[-1]) if pauses else None\n        if m is None:\n            return len(pauses), -1, -1, -1.0\n        return len(pauses), int(m.group(2)), int(m.group(3)), float(m.group(4))\n    finally:\n        shutil.rmtree(tmp, ignore_errors=True)\n\n\nfor label, extra in ((\"default 200ms\", []), (\"tuned 5ms\", [\"-XX:MaxGCPauseMillis=5\"])):\n    n, live, heap, ms = measure(extra)\n    print(\"[%s] young_gc=%d live_after_gc=%dM heap=%dM last_pause=%.1fms\"\n          % (label, n, live, heap, ms))",
+      "codeLang": "python",
+      "tips": [
+        "先量后调：停顿只有 3ms 时把目标设成 5ms，只会把 Young GC 从 4 次推到 21 次（实测）。",
+        "`G1NewSizePercent`/`G1MaxNewSizePercent` 是 experimental flag，不加 `-XX:+UnlockExperimentalVMOptions` 既不生效也不出现在 `PrintFlagsFinal` 里。",
+        "IHOP 45 是并发标记的起点，配 `G1UseAdaptiveIHOP=true` 时观测比手改更靠谱。"
+      ],
+      "pitfalls": [
+        "把 200ms 当 SLA 承诺：它只约束年轻代回收，Mixed / Full GC 不受它控制。",
+        "为“降低停顿”把目标压到 5ms：实测 GC 后存活从 26M 涨到 177M，堆从 252M 撑到 479M。"
+      ]
+    }
+  ]
+}

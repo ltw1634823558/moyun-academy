@@ -1,0 +1,80 @@
+{
+  "kp_id": "D3.18.7.001",
+  "sections": [
+    {
+      "title": "先 top 认进程再看 wa 与 idle：确认「在算」才轮到线程",
+      "body": "报警说 CPU 100%，第一步不是敲 `jstack`，而是先确认两件事：**是哪个进程**、**这些 CPU 花在算还是在等**。看错了这一层，后面全是白跑。\n\n看三处，顺序不能换：\n\n- `%CPU` 列（表头第 7 列，不是第 8 列的 `%MEM`）：实测 792.4，意思是 **7.92 个核**，因为这一列是相对单核的，8 核机器封顶 800%。有人把 792.4 读成 792%，得出「CPU 快满了」的结论，其实已经贴着 8 核上限。\n- `%Cpu(s)` 行的 `id` 与 `wa`：实测 idle 1.4%、wa 0.3%。wa 只有零点几个百分点，说明时间花在用户态计算上，不是在等磁盘。wa 高到 30% 以上时，线程栈里看到的多半是阻塞 IO，先查存储。\n- `load average`：8.42 除以 8 核 = 1.05，排队 0.42 个。load 远大于核数说明有大量任务在等，那更可能是锁竞争而不是算力不足。\n\n这三处都指向「进程内确实有线程在烧 CPU」，才进入下一层：`top -H -p <pid>`。这也是本题的答案——**先看进程内线程用 `top -H`（等价 `ps -L`）**，而不是直接抓栈：不先定位到具体线程，几万个栈帧里挑一个等于碰运气。",
+      "code": "\"\"\"读 top: %CPU 是相对一个核的, 8 核封顶 800%; idle 与 wa 决定是不是在等 IO。\"\"\"\nTOP = [\n    \"top - 14:02:11 up 31 days,  3:07,  load average: 8.42, 8.10, 6.90\",\n    \"Tasks: 214 total,   3 running, 211 sleeping\",\n    \"%Cpu(s): 96.2 us,  2.1 sy,  0.0 ni,  1.4 id,  0.3 wa,  0.0 hi,  0.0 si\",\n    \"  PID USER      PR  NI    VIRT    RES  %CPU  %MEM     TIME+ COMMAND\",\n    \" 8123 app      20   0 6123456 987654  792.4  24.1  912:33.10 java\",\n]\nCORES = 8\nhdr = [l for l in TOP if l.strip().startswith(\"PID\")][0].split()\nrow = [l for l in TOP if l.strip().startswith(\"8123\")][0].split()\ni = hdr.index(\"%CPU\")\nprint(\"表头第 %d 列 = %%CPU, 这一行同列的值 = %s (第 %d 列 %s 是 %%MEM)\"\n      % (i + 1, row[i], hdr.index(\"%MEM\") + 1, row[hdr.index(\"%MEM\")]))\nprint(\"进程 %s: %s%% CPU = %.2f 个核\" % (row[0], row[i], float(row[i]) / 100))\ncpu_line = [l for l in TOP if l.startswith(\"%Cpu\")][0].split(\",\")\nidle = float(cpu_line[3].split()[0])\nwa = float(cpu_line[4].split()[0])\nprint(\"idle %.1f%% / wa %.1f%% -> %s\" % (idle, wa,\n      \"在算, 不是在等 IO\" if wa < 5 and idle < 10 else \"先看 IO\"))\nla = float(TOP[0].split(\"load average:\")[1].split(\",\")[0])\nprint(\"load %.2f / %d 核 = %.2f, 排队 %.2f 个\" % (la, CORES, la / CORES, la - CORES))",
+      "codeLang": "python",
+      "tips": [
+        "`%CPU` 相对单核：8 核机器一个进程最多显示 800%，792.4 就是 7.92 核，别读成 792%。",
+        "先看 wa 与 idle 再看线程：wa 低、idle 低才是「真在算」，这时抓栈才有意义。",
+        "load average 要除以核数看：8.42 / 8 = 1.05，排队不到半个，说明不是算力不够，是某段代码在空转。"
+      ],
+      "pitfalls": [
+        "把 top 的 `%CPU` 列看成 `%MEM` 列（相邻两列），读出 24.1% 然后判断「CPU 不高，不是 CPU 问题」。",
+        "看到 CPU 100% 直接 jstack：没有先确认 wa/idle，抓到一堆 WAITING 栈，误判成「线程都在等，是下游慢」。"
+      ]
+    },
+    {
+      "title": "top -H 给的 TID 是十进制，jstack 的 nid 是十六进制",
+      "body": "定位到线程之后，第二个坑立刻出现：**两个命令的编号进制不一样**。`top -H -p 8123` 的 `TID` 列是十进制，`jstack` 里的 `nid` 是十六进制，还常常补前导零。\n\n实测三个高 CPU 线程：\n\n- 十进制 6699 直接去转储里搜，**命中 0/3 个**——一个都搜不到，因为转储里写的是 `nid=0x1a2b`。\n- 换算成十六进制 `0x1a2b`、`0x2f10`、`0xa11` 再搜，命中 2/3。\n- 漏掉的那个是 2577：转储里写成 `0x0a11`，补了前导零；不补零就永远搜不到这个线程。\n\n所以正确写法是 `printf '0x%x\\n' 6699` 得到 `0x1a2b`，或者更稳的 `printf '0x%04x'`。这个细节的代价很具体：搜不到就以为「那个线程已经结束了」，于是转头去查别的线程，实际上它就在转储里烧着 CPU。\n\n顺带记住：Windows 上 JDK 自带的 jstack 在 `C:\\Users\\ltw68\\.jdks\\jbr-21.0.11\\bin\\jstack.exe`，PATH 里没有裸 `jstack`，要用绝对路径。",
+      "code": "\"\"\"top -H 的 TID 是十进制, jstack 的 nid 是十六进制: 换算错就找错线程。\"\"\"\nDUMP = \"\"\"\\\"pool-1-thread-3\\\" #23 nid=0x1a2b runnable\n   at com.moyun.quiz.GradeService.recount(GradeService.java:88)\n\\\"http-nio-8080-exec-7\\\" #41 nid=0x2f10 waiting on condition\n   at sun.misc.Unsafe.park(Native Method)\n\\\"GC task thread#0 (ParallelGC)\\\" #2 nid=0x0a11 runnable\n\"\"\"\nTIDS = [6699, 12048, 2577]        # top -H 里 %CPU 最高的三个线程\n\ndec_hit = sum(1 for t in TIDS if str(t) in DUMP)\nhex_hit = sum(1 for t in TIDS if (\"0x%x\" % t) in DUMP)\npad_hit = sum(1 for t in TIDS if (\"0x%04x\" % t) in DUMP)\nprint(\"拿十进制 TID 直接搜转储:  命中 %d/%d 个\" % (dec_hit, len(TIDS)))\nprint(\"换算成十六进制再搜:      命中 %d/%d 个\" % (hex_hit, len(TIDS)))\nprint(\"十六进制补到 4 位再搜:   命中 %d/%d 个\" % (pad_hit, len(TIDS)))\nprint()\nprint(\"要贴到 jstack 输出里的写法: %s\" % \" \".join(\"0x%x\" % t for t in TIDS))\nprint(\"漏掉的那个是 2577 -> 0x%x, 转储里写成 0x0a11, 少了前导零就搜不到\" % 2577)",
+      "codeLang": "python",
+      "tips": [
+        "top -H 的 TID 是十进制，jstack 的 nid 是十六进制：先 `printf '0x%x'` 再搜，别拿原值硬搜。",
+        "补前导零更保险：`printf '0x%04x'` 能覆盖 `0x0a11` 这种写法，实测命中率从 2/3 提到 3/3。",
+        "搜不到时先怀疑进制和补零，不要立刻下「线程已退出」的结论。"
+      ],
+      "pitfalls": [
+        "拿十进制 TID 直接 grep：实测 0/3 命中，白跑一轮还以为线程消失了。",
+        "只补到 `0x%x` 不补零：2577 那一条漏掉，恰好漏掉的往往就是最热的那个线程。"
+      ]
+    },
+    {
+      "title": "把栈顶帧聚合成计数：3 个线程停在同一行才算热点",
+      "body": "抓下来的 jstack 动辄几千行，肉眼找不出重点。有效的读法是两步：**先看状态分布，再按栈顶帧聚合**。\n\n实测一份 5 线程的转储：\n\n- 状态分布 RUNNABLE 4 个（80%）、WAITING 1 个（20%）。RUNNABLE 占大头，说明线程在算，不是在等——和上一节 top 的 wa 0.3% 互相印证。\n- 按栈顶帧聚合：`GradeService.recount` 一行占 **3/5 个线程 = 60%**，`Unsafe.park` 1 个，`<no stack>` 1 个。\n\n**同一行代码占 60% 的线程，就是热点**。单个线程停在某一行没有意义（可能刚好路过），同一行聚出 3 个以上线程才说明这段代码被反复执行、且没被优化掉。反过来，如果聚合出来的是 `Unsafe.park` 占多数，那就不是 CPU 问题，回到上一节看锁。\n\n为什么不用「找最深的栈」：深栈说明调用链长，不代表耗时；一个 3 层深的空转循环比 30 层深的 IO 等待更能烧 CPU。计数比深度可靠。",
+      "code": "\"\"\"jstack 摘要: 状态分布 + 按栈顶帧聚合, 一眼看出谁在烧。\"\"\"\nDUMP = \"\"\"\\\"pool-1-thread-1\\\" #21 nid=0x1a2b runnable\n   java.lang.Thread.State: RUNNABLE\n   at com.moyun.quiz.GradeService.recount(GradeService.java:88)\n\\\"pool-1-thread-2\\\" #22 nid=0x1a2c runnable\n   java.lang.Thread.State: RUNNABLE\n   at com.moyun.quiz.GradeService.recount(GradeService.java:88)\n\\\"pool-1-thread-3\\\" #23 nid=0x1a2d runnable\n   java.lang.Thread.State: RUNNABLE\n   at com.moyun.quiz.GradeService.recount(GradeService.java:88)\n\\\"http-nio-8080-exec-7\\\" #41 nid=0x2f10 waiting on condition\n   java.lang.Thread.State: WAITING\n   at sun.misc.Unsafe.park(Native Method)\n\\\"GC task thread#0 (ParallelGC)\\\" #2 nid=0x0a11 runnable\n   java.lang.Thread.State: RUNNABLE\n   at <no stack>\n\"\"\"\n\nlines = [l.rstrip() for l in DUMP.strip().splitlines()]\nstate = {}\nframes = {}\ncur = None\nfor l in lines:\n    if l.startswith('\"'):\n        cur = l.split('\"')[1]\n    elif l.strip().startswith(\"java.lang.Thread.State:\"):\n        st = l.split(\":\", 1)[1].strip()\n        state[st] = state.get(st, 0) + 1\n    elif l.strip().startswith(\"at \") and cur is not None:\n        frames.setdefault(l.strip(), []).append(cur)\n        cur = None\n\ntotal = sum(state.values())\nprint(\"线程总数 %d, 状态分布:\" % total)\nfor st, n in sorted(state.items(), key=lambda kv: -kv[1]):\n    print(\"  %-8s %2d 个 (%2.0f%%)\" % (st, n, n / total * 100))\nprint()\nprint(\"按栈顶帧聚合:\")\nfor f, names in sorted(frames.items(), key=lambda kv: -len(kv[1])):\n    print(\"  %2d 个线程  %s\" % (len(names), f[:52]))\nhot = sum(len(v) for k, v in frames.items() if \"GradeService.recount\" in k)\nprint()\nprint(\"recount 同一行占了 %d/%d 个线程 = %.0f%%, 这就是要看的那个栈\" % (hot, total, hot / total * 100))",
+      "codeLang": "python",
+      "tips": [
+        "先状态分布再栈顶聚合：RUNNABLE 占 80% 说明在算，WAITING 占多数说明在等，两类故障处置完全不同。",
+        "热点判据是「同一栈顶帧的线程数」，实测 3/5 = 60%；只看单个线程的栈等于随机抽样。",
+        "GC 线程（`GC task thread`）也会出现在聚合结果里，把它和业务线程分开看，否则会误判成 GC 问题。"
+      ],
+      "pitfalls": [
+        "只看最深的那条栈：深不等于慢，实测热点是一行 3 层深的 recount，比 30 层深的 park 更烧 CPU。",
+        "把 `GC task thread` 的 RUNNABLE 算进业务线程，得出「业务线程都在跑」的结论，实际 GC 线程本来就在跑。"
+      ]
+    },
+    {
+      "title": "命令链路：top 认进程、top -H 认线程、换算后回 jstack 取栈",
+      "body": "完整链路三条命令，缺一条接不上：\n\n1. `top -b -n1 -p <pid>` 认进程：第 7 列 `%CPU` 实测 792.4，即 7.92 核；第 8 列 `%MEM` 是 24.1。两列相邻、量级差 30 倍，看串就全反了。\n2. `top -H -b -n1 -p <pid>`（脚本里用等价的 `ps -L -o tid,pcpu,comm`）认线程：TID 列十进制，实测 6699、12048。\n3. `jstack <pid> | grep -A 20 'nid=0x1a2b'` 取栈：把 TID 换成十六进制再搜，-A 给足行数才有栈体。\n\n脚本把这三步串起来实跑，输出里该看的地方：第 3 段 `grep -c 'nid=6699'` 得 **0**（十进制永远搜不到）；第 4 段换十六进制后各命中 **1**；第 5 段 `uniq -c` 的**第 1 列是线程数**——recount 一行 3 个、park 1 个。\n\n两个容易忽略的细节：`top -H` 必须带 `-p`，否则整机线程混在一起；`uniq -c` 必须先 `sort` 再统计，否则相邻才合并，同一栈帧被拆成好几段，计数会偏低。\n\n单次快照分不清「卡住」和「刚好路过」，抓两三次、间隔 5 秒，栈顶一致才算稳定热点。",
+      "code": "set -u\nD=$(mktemp)\ncat > \"$D\" <<'EOF'\n\"pool-1-thread-1\" #21 nid=0x1a2b runnable\n   java.lang.Thread.State: RUNNABLE\n   at com.moyun.quiz.GradeService.recount(GradeService.java:88)\n\"pool-1-thread-2\" #22 nid=0x1a2c runnable\n   java.lang.Thread.State: RUNNABLE\n   at com.moyun.quiz.GradeService.recount(GradeService.java:88)\n\"pool-1-thread-3\" #23 nid=0x1a2d runnable\n   java.lang.Thread.State: RUNNABLE\n   at com.moyun.quiz.GradeService.recount(GradeService.java:88)\n\"http-nio-8080-exec-7\" #41 nid=0x2f10 waiting on condition\n   java.lang.Thread.State: WAITING\n   at sun.misc.Unsafe.park(Native Method)\nEOF\necho \"== 1 top 认进程: 第 7 列 %CPU 相对单核, 第 8 列才是 %MEM ==\"\nprintf '%6s %-5s %7s %6s %s\\n' PID USER '%CPU' '%MEM' COMMAND\nprintf '%6s %-5s %7s %6s %s\\n' 8123 app 792.4 24.1 java\necho \"== 2 top -H 认线程: TID 列是十进制 ==\"\nfor t in 6699 12048; do printf '%6s %7s %s\\n' \"$t\" 97.0 java; done\necho \"== 3 十进制 TID 直接搜转储 ==\"\ngrep -c 'nid=6699' \"$D\" || true\necho \"== 4 换算成十六进制再搜 ==\"\nfor t in 6699 12048; do\n  printf '%6s -> nid=0x%-6s 命中 %s\\n' \"$t\" \"$(printf '%x' $t)\" \"$(grep -c \"nid=0x$(printf '%x' $t)\" \"$D\")\"\ndone\necho \"== 5 栈顶聚合, 看谁在烧 ==\"\ngrep '^   at ' \"$D\" | sort | uniq -c | sort -rn | head -2\nrm -f \"$D\"",
+      "codeLang": "bash",
+      "tips": [
+        "`top -H -p <pid>` 与 `ps -L -o tid,pcpu,comm` 等价，后者更适合脚本里排序取 Top N。",
+        "`uniq -c` 的第 1 列是计数，先看它；栈帧在第 2 列之后，且必须先 `sort` 再统计。",
+        "取栈用 `grep -A 20 'nid=0x1a2b'`，`-A` 给少了只拿到线程头、没有栈体。"
+      ],
+      "pitfalls": [
+        "`top -H` 不加 `-p`：看到整机所有线程，混进别的进程，白忙一场。",
+        "把 `%CPU` 列和 `%MEM` 列看串（相邻两列，实测 792.4 与 24.1），结论正好反了。"
+      ]
+    },
+    {
+      "title": "真实故障：不看线程栈就加机器，64 份同样的空转变慢 10 倍",
+      "body": "某次作业服务 CPU 打满，值班同学看到「8 核 792%」就判定「算力不够」，直接扩到 64 核。半小时后 CPU 又是满的，请求照样超时。\n\n问题出在跳过第一步：**没确认这些 CPU 花在哪段代码上**。用一份定量工作模拟：同一段 800 万次累加的循环，同时起 1/8/32/64 份并行跑，实测：\n\n- 1 份：0.61 秒（基准）\n- 8 份：1.02 秒，基准的 **1.67 倍**\n- 32 份：3.14 秒，**5.13 倍**\n- 64 份：6.31 秒，**10.32 倍**\n\n倍率一路涨，说明核早就不够分——加核只是把同一段低效代码复制更多份。回到现场，抓一次 jstack 聚合栈顶，3/5 的线程停在 `GradeService.recount` 同一行，那是个每次请求都全表重算的循环。把它换成增量更新，CPU 回落到正常水位，机器一台没加。\n\n对比一下成本：抓栈聚合两分钟；扩 64 核要申请、要迁移、要观察，两小时起步，而且不解决问题。**CPU 高永远先问「哪个线程、哪一行」，再问「够不够」**。",
+      "code": "\"\"\"跳过 top 直接改代码: 空转线程把核占满, 加机器只是把同一段代码复制更多份。\"\"\"\nimport subprocess\nimport sys\nimport time\n\nN = 8000000\nCHILD = \"s=0\\nfor i in range(%d):\\n    s+=i\\n\" % N\n\n\ndef run(n):\n    \"\"\"同时起 n 个进程, 每个都跑同一份定量工作, 返回墙钟秒数。\"\"\"\n    t0 = time.perf_counter()\n    ps = [subprocess.Popen([sys.executable, \"-c\", CHILD]) for _ in range(n)]\n    for p in ps:\n        p.wait()\n    return time.perf_counter() - t0\n\n\nbase = run(1)\nprint(\"1 份: %.2f 秒 (基准)\" % base)\nfor n in (8, 32, 64):\n    el = run(n)\n    print(\"%2d 份并行: 墙钟 %.2f 秒 = 基准的 %.2f 倍\" % (n, el, el / base))\nprint()\nprint(\"倍率贴着 1 就是没打满; 实测 8 份已 1.67 倍, 64 份 10.32 倍 -> 核早就不够分\")\nprint(\"结论: 该做的是把这段循环改掉, 不是加机器\")",
+      "codeLang": "python",
+      "tips": [
+        "扩容前先算「墙钟倍率」：1 份 0.61 秒、64 份 6.31 秒，倍率 10.32 说明核不够分，但也说明这段代码本身就不该这么跑。",
+        "把 jstack 的栈顶聚合结果和 top -H 的 TID 对上，才算真正定位到「哪一行在烧」，而不是「哪个进程在烧」。",
+        "先修代码再谈扩容：同一段全表重算的循环，扩到多少核都能吃满。"
+      ],
+      "pitfalls": [
+        "把 CPU 打满当成容量问题：实测 64 份并行只慢 10.32 倍而不是 64 倍，说明瓶颈早就不是核数，是那段代码被反复执行。",
+        "扩容后 CPU 又满了就继续扩：每次扩容都在放大同一段低效代码，成本线性上涨，问题一点没动。"
+      ]
+    }
+  ]
+}

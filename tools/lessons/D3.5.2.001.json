@@ -1,0 +1,85 @@
+{
+  "kp_id": "D3.5.2.001",
+  "sections": [
+    {
+      "title": "五个账号一份摘要：无盐哈希把一次破解变成批量破解",
+      "body": "把口令存成 `sha256(password)`，比明文好，但它把「每个账号一道题」换成了「一张表通吃」。实测场景：500 个账号里 420 人用的就是 160 条弱口令中的一条，无盐时这 500 条记录只落下 **240 个不同摘要**，同一个摘要最多被 **3** 个账号共用。攻击者花 0.11 ms 建一张 160 行的表，一次遍历命中 **420/500**——84% 的账号同时失守，成本按「建表一次」摊销。\n\n因果链是：口令空间有限、人又复用口令，所以无盐哈希的破解成本是 `O(表大小)` 而不是 `O(账号数)`；表能离线建、能买现成的、能一次撞满整库。\n\n加 16 字节随机盐后 `sha256(salt + password)` 让同一口令得出不同摘要：500 条记录变成 **500 个不同摘要**，原来那张表命中 **0/500**。攻击者要拿回同样的 84%，必须对每个盐重建表——500 张表、80000 行、实测 59.1 ms，是单张表的 **548.3 倍**。盐没有让任何一道题变难，它取消了「买一次打全场」的折扣。",
+      "code": "import hashlib, secrets, time\nfrom collections import Counter\n\ndef sha(pw, salt=b\"\"):\n    return hashlib.sha256(salt + pw.encode()).hexdigest()\n\nweak = [b + str(n) for b in (\"moyun\", \"admin\", \"test\", \"guest\") for n in range(2020, 2060)]\nusers = (weak * 3)[:420] + [secrets.token_hex(6) for _ in range(80)]\n\ndigests = [sha(p) for p in users]\nc = Counter(digests)\nprint(f\"users={len(users)} distinct_unsalted_digests={len(c)} max_same_digest={max(c.values())}\")\n\nt0 = time.perf_counter()\ntable = {sha(p): p for p in weak}\nms = (time.perf_counter() - t0) * 1000\nhit = sum(1 for d in digests if d in table)\nprint(f\"one table rows={len(table)} build={ms:.2f} ms -> cracked {hit}/{len(users)}\")\n\nsalts = [secrets.token_bytes(16) for _ in users]\nsalted = [sha(p, salts[i]) for i, p in enumerate(users)]\nprint(\"salted distinct digests:\", len(set(salted)),\n      \"same table hits:\", sum(1 for d in salted if d in table))\n\nt0 = time.perf_counter()\nrows = 0\nfor i in range(len(users)):\n    rows += len({sha(p, salts[i]) for p in weak})\nms2 = (time.perf_counter() - t0) * 1000\nprint(f\"rebuild per salt: tables={len(users)} rows={rows} time={ms2:.1f} ms cost_x={ms2/ms:.1f}\")",
+      "codeLang": "python",
+      "tips": [
+        "判断一种存储方案够不够，只问一句：拿到数据库的人能不能用同一份计算覆盖所有账号。",
+        "盐要每用户一份，并用 secrets.token_bytes 这类 CSPRNG 生成；用 random 或用户名当盐，等于把盐变成可预测的常量。",
+        "没有盐就连「同一口令不同摘要」这条性质都没有，改口令时也无法判断新口令是否与旧值相同。"
+      ],
+      "pitfalls": [
+        "多个用户共用一行 system 盐：只要盐相同，同口令仍然同摘要，那张 160 行的表照样一次命中。",
+        "把盐当机密藏起来、不入库：备份时漏掉盐，全部账号直接无法校验，而盐本来不需要保密。",
+        "以为加了盐就安全，继续用单次 sha256：盐只把重建成本乘了 548 倍，一个人一道题仍只要 0.5 微秒。"
+      ]
+    },
+    {
+      "title": "盐的边界：它取消的是预计算折扣，不是单目标成本",
+      "body": "盐常被当成万能药，但它只改一件事：预计算能不能复用。单次猜测的单价一分没降。\n\n先量攻击者底速：本机单核 `hashlib.sha256` 循环 **1,882,219 次/秒**（每条 531 ns；另几次运行落在 180 万~196 万之间）。按这个速度，8 位「小写字母 + 数字」空间 36^8 = 2,821,109,907,456，穷尽要 **17.3 核·天**；这还是纯 CPU、在 CPython 调用层测的保守值，GPU/ASIC 只会更快。\n\n盐把账单乘上「泄露行数」：同样 1 万条记录、每人一盐，就是 **474.9 核·年**。但主语要看清——穷尽空间面对的是**一个**目标，仍是 17.3 核·天。所以盐防批量、不防定点：定向攻击者知道你的 (salt, hash) 后，照样用 0.5 微秒/次在猜你一个人的口令。\n\n盐本身也得够长：1 字节盐在 500 个用户上只产生 **219 个不同值**，攻击者建 219 张表就能覆盖全体；4 字节和 16 字节实测都是 500 个不同值，即一人一表。盐可以公开、可以跟哈希存在同一行，它只负责一件事——让复用不划算。",
+      "code": "import hashlib, secrets, time\n\nPW = b\"P@ssw0rd2024\"\n\ndef guesses_per_second(pw=PW, n=300_000):\n    t0 = time.perf_counter()\n    for _ in range(n):\n        hashlib.sha256(pw).digest()\n    dt = time.perf_counter() - t0\n    return n / dt, dt / n\n\nrate, per = guesses_per_second()\nprint(f\"sha256(13B) {rate:,.0f} guesses/s on one core ({per*1e9:.0f} ns each)\")\n\nspace = 36 ** 8\nsec = space / rate\nprint(f\"space 36^8={space:,} -> {sec/86400:,.1f} core-days for the whole space\")\nprint(f\"salted, 10000 stolen rows -> {sec/86400*10000/365.25:,.1f} core-years, one table per row\")\n\nfor n_bytes in (1, 4, 16):\n    s = {secrets.token_bytes(n_bytes) for _ in range(500)}\n    print(f\"salt={n_bytes:>2}B over 500 users -> distinct salts {len(s)}\"\n          + (f\" -> attacker builds {len(s)} tables\" if n_bytes == 1 else \" -> one table per user\"))",
+      "codeLang": "python",
+      "tips": [
+        "算攻击成本用「猜测速率 × 空间 ÷ 并行核心数」，别用形容词；速率拿本机实测，不要背别人的数字。",
+        "盐的目的不是难猜，而是让表复用失效，所以长度 ≥16 字节、全局唯一就够了，不必保密。",
+        "口令空间由用户决定，你能控制的只有每次猜测的单价：先测速率，再决定迭代次数。"
+      ],
+      "pitfalls": [
+        "用 1~2 位盐省空间：1 字节盐在 500 用户上只出 219 个值，攻击者要建的表从 500 张掉到 219 张。",
+        "把盐单独存一张表且不做备份：恢复演练时漏掉盐表，全部账号立刻无法登录。",
+        "以为加盐能挡住定点爆破：盐只让预计算失效，单目标仍是 0.5 微秒一次的裸 sha256。"
+      ]
+    },
+    {
+      "title": "慢哈希：把攻击者的每秒几百万次压到每秒几次，账单记在登录路径上",
+      "body": "盐让每道题独立，题本身还是便宜。要在每道题上收钱只有一条路：把哈希换成慢的，`pbkdf2_hmac` / `scrypt` / `argon2`。同一台机器、同一个口令实测：\n\n- 裸 sha256：0.5 µs/次，1,951,410 次/秒\n- pbkdf2(sha256) 1 万次迭代：3.86 ms/次，258.96 次/秒，慢 7,536 倍\n- pbkdf2 10 万次：39.50 ms/次，25.32 次/秒\n- pbkdf2 60 万次（OWASP 建议区间）：240.18 ms/次，4.16 次/秒，慢 468,687 倍\n\n账很直白：攻击者从 195 万/秒被压到 4.16/秒，你自己的登录也被压到每核 4.16/秒——100 QPS 的登录高峰要 24 个核全在算哈希。安全强度、延迟、成本三者就挤在这一行迭代数上。\n\n两个反转场景。一是离线批处理：导入 1 万条账号，60 万迭代要 2400 秒 CPU，测试夹具必须降到 1 万次以下，否则 CI 直接超时。二是登录口自己成了放大器：一条请求烧 240 ms CPU，几百条/秒的垃圾请求就能把机器按死，所以限流必须排在 KDF 前面。",
+      "code": "import hashlib, secrets, time\n\nPW = b\"P@ssw0rd2024\"\nSALT = secrets.token_bytes(16)\n\ndef bench(fn, n):\n    t0 = time.perf_counter()\n    for _ in range(n):\n        fn()\n    return (time.perf_counter() - t0) / n\n\ndef raw():\n    hashlib.sha256(PW).digest()\n\ndef kdf(iters):\n    return lambda: hashlib.pbkdf2_hmac(\"sha256\", PW, SALT, iters)\n\nbase = bench(raw, 2000)\nprint(f\"raw sha256            {base*1e6:>8.1f} us/guess {1/base:>10,.0f} guesses/s\")\n\nfor it in (1, 10_000, 100_000, 600_000):\n    n = 5 if it >= 100_000 else 20\n    s = bench(kdf(it), n)\n    print(f\"pbkdf2 sha256 iters={it:>7,}  {s*1000:>7.2f} ms/guess {1/s:>7.2f} guesses/s\"\n          f\"  slowdown_x={s/base:>9,.0f}  logins/s/core={1/s:>7.2f}\")",
+      "codeLang": "python",
+      "tips": [
+        "迭代数按单次 100~250 ms 反推，别照抄数字：换机器、换实现，绝对值能差一倍。",
+        "KDF 参数和哈希一起存（形如 pbkdf2_sha256$600000$salt$hash），否则以后调参无法平滑迁移。",
+        "先限流再做 KDF；已验证的会话换成短期令牌，避免每个请求都付 240 ms。"
+      ],
+      "pitfalls": [
+        "把 60 万迭代写进接口压测脚本：实测单核 4.16 次/秒，10 个并发就排到 2.4 秒，压测机自己先跪。",
+        "为兼容 bcrypt 先把口令 sha256 再截断，或把超长口令直接截断到 72 字节，静默丢掉熵。",
+        "以为慢哈希能替代盐：不加盐的 pbkdf2 对同一口令仍得出同一摘要，批量折扣照旧。"
+      ]
+    },
+    {
+      "title": "比较函数本身是接口：== 在 8 MiB 上省下的 0.56 ms 就是前缀长度信号",
+      "body": "签名校验里最容易被忽略的一行是 `if sig == expected:`。`==` 走 memcmp，遇到第一个不同字节就返回，耗时随「匹配前缀长度」变化。8 MiB 数据实测：首字节就不同耗时 **0.000 ms**（低于计时分辨率），最后一个字节才不同 **0.562 ms**，差 600 微秒。换 `hmac.compare_digest`：4.523 ms 与 4.474 ms，与差异位置无关；代价是全量扫描，比 `==` 慢约 8 倍。\n\n把尺子缩到真实的 32 字节摘要：`==` 是 37.1 ns / 41.1 ns，差 4 ns；`compare_digest` 是 69.0 ns / 67.3 ns，约 2 倍开销但恒定。所以在「32 字节、走网络」的场景里，「用 `==` 会被远程计时攻破」基本站不住——需要的采样量远超噪声。\n\n那为什么还是用 `compare_digest`？因为它不依赖输入长度和内容。当比较对象换成攻击者可控的任意长数据（token、上传文件摘要、license 串）时，`==` 立刻退回 0.562 ms 那个坑：攻击者按「响应快慢」二分出前缀，再逐字节拼出合法值。",
+      "code": "import hmac, timeit\n\ndef ms_per_call(fn, number):\n    return min(timeit.repeat(fn, number=number, repeat=3)) / number * 1e3\n\ndef ns_per_call(fn, number):\n    return min(timeit.repeat(fn, number=number, repeat=3)) / number * 1e9\n\nN = 8 * 1024 * 1024\na = bytes(N)\nfirst = b\"\\x01\" + a[1:]\nlast = a[:-1] + b\"\\x01\"\nfor label, b in ((\"differ@byte0\", first), (\"differ@last\", last)):\n    print(f\"8MiB  a == b           {label:>13}  {ms_per_call(lambda bb=b: a == bb, 5):>7.3f} ms\")\nfor label, b in ((\"differ@byte0\", first), (\"differ@last\", last)):\n    print(f\"8MiB  compare_digest   {label:>13}  {ms_per_call(lambda bb=b: hmac.compare_digest(a, bb), 3):>7.3f} ms\")\n\nx = bytes(32)\nf32 = b\"\\x01\" + x[1:]\nl32 = x[:-1] + b\"\\x01\"\nfor label, y in ((\"differ@byte0\", f32), (\"differ@last\", l32)):\n    print(f\"32B   a == b           {label:>13}  {ns_per_call(lambda yy=y: x == yy, 200_000):>7.1f} ns\")\nfor label, y in ((\"differ@byte0\", f32), (\"differ@last\", l32)):\n    print(f\"32B   compare_digest   {label:>13}  {ns_per_call(lambda yy=y: hmac.compare_digest(x, yy), 200_000):>7.1f} ns\")",
+      "codeLang": "python",
+      "tips": [
+        "比较 MAC、token、API key 一律用 hmac.compare_digest，这点开销换掉一整类侧信道。",
+        "先比长度再比内容也会泄露长度：签名统一做定长编码（hex 或定宽 base64），长度才真是常量。",
+        "32 字节摘要上的差异只有 ns 级，既别拿它当借口拒绝 compare_digest，也别夸大它的现实威胁。"
+      ],
+      "pitfalls": [
+        "用 `==` 比较十六进制字符串签名：字符串比较同样是 memcmp，比较对象一变长就泄露前缀。",
+        "为了保险在比较前 strip() 或 lower()：引入新的长度变化和分支，把常量时间又抵消掉。",
+        "以为常量时间比较能防住一切：4.5 ms 的全量比较挂在可无限调用的接口上，时间信号没了，CPU 照样被打满。"
+      ]
+    },
+    {
+      "title": "验证逻辑才是主攻面：alg:none 与重放让最强的 HMAC 也白给",
+      "body": "哈希与 HMAC 的强度是数学问题，校验代码的强度是工程问题，被打穿的几乎总是后者。同一段代码里能复现三个真实故障：\n\n- **`alg:none`**：`verify_naive` 读头里的 `alg` 决定怎么验，而头是攻击者给的。塞进 `{\"alg\":\"none\"}`，函数直接 return True，实测拿到的 claims 是 `{'sub': 'admin'}`——零密钥越权成管理员。\n- **不查过期**：`exp` 已经过去 1 秒的 token，naive 版照样返回 True。\n- **重放**：同一个合法 token 连验 3 次，结果是 `[True, True, True]`。只要不过期，抓包重发就能重复转账。\n\n修法是把「验什么」写成白名单，而不是读头：`alg` 必须等于 HS256、签名用 `compare_digest`、`exp` 必须大于当前时间、`jti` 进一次性集合。改完实测：重放 3 次变成 `[True, False, False]`，伪造的 alg:none 返回 alg not whitelisted，错密钥返回 bad signature，过期返回 expired。\n\n顺序同样要命：签名校验必须在信任 payload 之前完成，而 `alg` 白名单要早于签名计算——否则你已经在替攻击者挑算法了。",
+      "code": "import base64, hashlib, hmac, json, time\n\nKEY = b\"server-secret\"\n\ndef b64e(raw):\n    return base64.urlsafe_b64encode(raw).rstrip(b\"=\").decode()\n\ndef b64d(s):\n    return base64.urlsafe_b64decode(s + \"=\" * (-len(s) % 4))\n\ndef issue(payload, alg=\"HS256\", key=KEY):\n    head = {\"alg\": alg, \"typ\": \"JWT\"}\n    h = b64e(json.dumps(head, separators=(\",\", \":\")).encode())\n    p = b64e(json.dumps(payload, separators=(\",\", \":\")).encode())\n    sig = b64e(hmac.new(key, f\"{h}.{p}\".encode(), hashlib.sha256).digest())\n    return f\"{h}.{p}.{sig}\"\n\ndef verify_naive(token, key=KEY):\n    h, p, s = token.split(\".\")\n    if json.loads(b64d(h)).get(\"alg\") == \"none\":\n        return True, json.loads(b64d(p))\n    sig = b64e(hmac.new(key, f\"{h}.{p}\".encode(), hashlib.sha256).digest())\n    return sig == s, json.loads(b64d(p))\n\ndef verify_strict(token, key=KEY, seen=None):\n    seen = set() if seen is None else seen\n    try:\n        h, p, s = token.split(\".\")\n        head, body = json.loads(b64d(h)), json.loads(b64d(p))\n    except Exception:\n        return False, \"malformed\"\n    if head.get(\"alg\") != \"HS256\":\n        return False, \"alg not whitelisted\"\n    sig = b64e(hmac.new(key, f\"{h}.{p}\".encode(), hashlib.sha256).digest())\n    if not hmac.compare_digest(sig.encode(), s.encode()):\n        return False, \"bad signature\"\n    if body.get(\"exp\", 0) < int(time.time()):\n        return False, \"expired\"\n    if body.get(\"jti\") in seen:\n        return False, \"replayed jti\"\n    seen.add(body.get(\"jti\"))\n    return True, body\n\nnow = int(time.time())\nforged = b64e(b'{\"alg\":\"none\",\"typ\":\"JWT\"}') + \".\" + b64e(b'{\"sub\":\"admin\"}') + \".\"\nalice = issue({\"sub\": \"alice\", \"exp\": now + 60, \"jti\": \"n1\"})\nwrong = issue({\"sub\": \"alice\", \"exp\": now + 60, \"jti\": \"n2\"}, key=b\"guess\")\nexpired = issue({\"sub\": \"alice\", \"exp\": now - 1, \"jti\": \"n3\"})\n\nprint(\"naive  forged alg=none ->\", verify_naive(forged), \"  [FAIL]\")\nprint(\"naive  good HS256      ->\", verify_naive(alice)[0], \"  [OK]\")\nprint(\"naive  wrong key       ->\", verify_naive(wrong)[0])\nprint(\"naive  expired         ->\", verify_naive(expired)[0], \"  [FAIL]\")\n\nseen = set()\nprint(\"naive  replay x3       ->\", [verify_naive(alice)[0] for _ in range(3)], \"  [FAIL]\")\nseen = set()\nprint(\"strict replay x3       ->\", [verify_strict(alice, seen=seen)[0] for _ in range(3)])\nprint(\"strict forged alg=none ->\", verify_strict(forged, seen=set()))\nprint(\"strict wrong key       ->\", verify_strict(wrong, seen=set()))\nprint(\"strict expired         ->\", verify_strict(expired, seen=set()))",
+      "codeLang": "python",
+      "tips": [
+        "alg 白名单写死在服务端（只接受 HS256 或 RS256 之一），绝不读 token 头里的值。",
+        "exp / nbf / iat 三个都查并用服务端时钟；jti 进带 TTL 的一次性集合。",
+        "签名覆盖的必须是 header.payload 原文，别先解析再拼回去，否则字段顺序或空白一变签名就失效。"
+      ],
+      "pitfalls": [
+        "只写 if alg == 'HS256' 而没有 else 分支：其余 alg 走默认路径被放行，实测伪造的 admin 直接通过。",
+        "把 RS256 公钥当 HS256 密钥用（算法混淆）：攻击者用公开的公钥签 HS256，服务端拿自己的公钥验，签名成立。",
+        "验签通过就信任 payload 里的角色字段：sub / role 只能查库，不能采信 token 的自述。"
+      ]
+    }
+  ]
+}
