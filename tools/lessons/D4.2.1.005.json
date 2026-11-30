@@ -1,0 +1,97 @@
+{
+  "kp_id": "D4.2.1.005",
+  "sections": [
+    {
+      "title": "概念：合成层是什么、由哪几部分组成",
+      "body": "合成层（compositing layer）是渲染树里被单独栅格化成一张位图、再交给合成器（compositor）按图层顺序拼进最终帧的图层。它最要紧的性质是「可以独立变换」：层内位图不变时，位移、缩放、旋转只改合成矩阵，不必重绘。它回答的是「这次变化会不会让整页重画」，不是「这一页一定更快」。\n\n① 它解决的问题是给「动画为什么掉帧」一个可判定的说法。没有层的概念，三件事说不清：为什么 `transform` 动画能稳在 60fps，而把同一个位移写在 `left` 上就掉帧（前者只改合成参数，后者每帧重排加重绘）；为什么给一个元素加 `will-change: transform` 之后内存暴涨、低端机更卡（每层都按面积占显存）；为什么明明只动了 `transform`，帧率还是掉了（同一帧里元素的颜色、阴影、`opacity` 中间值也在变，层内内容变脏，照样要重绘）。判据可以导出：给定一帧的样式变化，你能说出它是「只改合成矩阵」、「重绘某一层」还是「整页重排」。模型里视口 800×600、像素比 2 是 1600×1200 的位图，一个 200×200 的盒子升层后是 400×400——层越大，显存与每帧合成成本越高。\n\n② 最小构成四件：\n1. **栅格化**（rasterization）：把绘制指令变成一个固定分辨率的位图。层就是栅格化的边界：层内内容变了，整层重画；层没变，位图可以复用。\n2. **提升条件**（layer promotion）：哪些元素会被升成独立层——3D 变换（`translateZ(0)`、`rotate3d`）、`will-change: transform` / `opacity`、`opacity` 动画、`position: fixed`、`filter` / `backdrop-filter`、`mix-blend-mode`、`mask`，以及处在这些层里的子孙元素。\n3. **每层的固定成本**：显存（约等于层面积 × 分辨率，像素比按平方放大）与每帧的合成时间（层数 × 每层开销）。层是纯支出项，收益只在于「变化时可以跳过重绘」。\n4. **与层叠上下文 / 包含块的关系**：`transform`、`filter`、`opacity < 1`、`will-change` 会同时建立**层叠上下文**（stacking context，决定 `z-index` 的比较范围）与**包含块**（containing block，决定绝对定位元素的参照物、以及 `position: fixed` 是否还跟视口走）。所以建层往往顺手改掉布局语义，不只是性能开关。\n\n③ 边界两条，也是最常踩的。**建层 ≠ 一定更快**：内容静态时多一层只是多一份显存、多一次合成；全屏大层在 3 倍像素比下把纹理内存吃满，低端机反而掉帧甚至白屏。**只改 `transform` ≠ 只走合成**：只有当该元素所在层里没有别的绘制变化时，`transform` 变化才只更新合成参数；同一帧里 `opacity` 在 0 与 1 之间过渡、背景色、`box-shadow`、`filter` 任一在变，层内内容就是脏的，仍要重绘。判据是「这一帧有没有绘制指令级别的变化」，不是「动没动 `transform`」。这也解释了「加了 `will-change` 还是卡」：层建对了，动帧的仍是别的东西。\n\n④ 最小例子：视口 800×600、像素比 2，一个 200×200 的盒子被提升为层。全屏层位图 1600×1200 = 192 万像素，盒子层 400×400 = 16 万像素，合计 208 万像素的显存；只动 `transform` 的 60 帧全部复用位图（0 次栅格化），把同一个位移改写到 `left` 上则 60 帧每帧重排加重绘（60 次栅格化）。同一段位移，成本差在「重画几次」，不在「写哪个属性更像优化」。",
+      "code": "'use strict';\n// Model only: units are backing-store pixels, not readings from a real GPU.\nconst VW = 800, VH = 600, DPR = 2;\nconst BOX = [200, 200];\nconst px = (w, h) => (w * DPR) * (h * DPR);\n\nconsole.log('viewport layer : ' + VW + 'x' + VH + ' @' + DPR + 'x -> ' + px(VW, VH) + ' px');\nconsole.log('promoted layer : ' + BOX[0] + 'x' + BOX[1] + ' @' + DPR + 'x -> ' + px(BOX[0], BOX[1]) + ' px');\nconsole.log('total backing  : ' + (px(VW, VH) + px(BOX[0], BOX[1])) + ' px');\n\n// 60 frames of the same visual move: what is rasterized again depends on what changed.\nconst FRAMES = 60;\nfunction rasterized(kind) {\n  let paint = 0;\n  for (let i = 0; i < FRAMES; i++) {\n    if (kind === 'transform') continue;   // the layer bitmap is reused\n    paint++;                              // layout moved, so the layer is drawn again\n  }\n  return paint;\n}\nconsole.log('');\nconsole.log('transform only : ' + rasterized('transform') + '/' + FRAMES + ' frames rasterized');\nconsole.log('left animation : ' + rasterized('left') + '/' + FRAMES + ' frames rasterized');",
+      "codeLang": "javascript",
+      "tips": [
+        "建层买的是「变化时不重绘」，不是「平时更快」：静态内容建层是纯支出。",
+        "显存按面积算，像素比按平方放大：全屏层在 3 倍像素比下是最贵的那种层。",
+        "will-change 是「马上要变」的提示，用完要撤，否则层永久留在显存里。"
+      ],
+      "pitfalls": [
+        "最常见的误解：以为加了 will-change: transform 就一定进了 GPU——它只是提示可提升，真正建不建层由浏览器决定，而且它顺带建立了层叠上下文与包含块。",
+        "最常见的误解：以为「只动 transform 就一定只走合成」——同一帧里颜色、阴影、opacity 中间值在变，照样重绘。",
+        "最常见的误解：以为「层越多越流畅」——每层都有显存与合成成本，过量建层在低端机上直接掉帧。"
+      ]
+    },
+    {
+      "title": "提升为图层，省下的是布局与重绘这两步",
+      "body": "渲染一帧分四步：样式计算、布局、绘制、合成。前三步的开销和「改动了多少盒子」成正比，跑在主线程；最后一步只和「有多少张已经画好的位图」成正比，跑在合成线程。把元素提升为合成层，等于把它变成一张独立位图：每帧变化时前三步整段跳过，合成器只把位图按新的变换矩阵贴回去。transform / opacity 便宜的真实原因不是算得快，而是它们不触发布局、也不进入重绘范围。\n\n会提层的条件：3D 变换（translateZ、rotate3d）、will-change: transform 或 opacity、opacity 动画、video/canvas、position: fixed、filter 与 mix-blend-mode 非 none。\n\n模型把 10 个元素过一遍判定表，6 个提层、4 个没提。两处最容易误判：will-change 填 auto 等于没声明，浮层看着被「优化」了其实没提层；改 background-color 的按钮，就算外层提了层也照旧重绘。",
+      "tips": [
+        "提层改的是「改动落在哪一步」，不改「改动本身有多贵」：动画改 left/top 每帧仍要布局",
+        "will-change: auto 与不写等价，别拿它当开关",
+        "改 background-color 的元素，提层改变不了它要重绘"
+      ],
+      "pitfalls": [
+        "把「加了 will-change 还是卡」归罪于浏览器，其实动画属性一开始就选错了",
+        "看到 opacity 在动画就默认已提层，忽略了它只在独立图层上才免绘制"
+      ],
+      "code": "// 模型：把「元素属性」映射成「是否提升为合成层」。纯逻辑查表，不含任何浏览器实测耗时。\nconst RULES = [\n  { id: 'transform3d', why: 'translateZ / rotate3d 等 3D 变换', hit: (p) => p.transform3d === true },\n  { id: 'will-change', why: 'will-change 声明了 transform/opacity', hit: (p) => ['transform', 'opacity'].includes(p.willChange) },\n  { id: 'opacity-anim', why: 'opacity 参与动画或过渡', hit: (p) => p.animates === 'opacity' },\n  { id: 'media', why: 'video / canvas 有自己的产出线程', hit: (p) => p.media === true },\n  { id: 'fixed', why: 'position: fixed', hit: (p) => p.position === 'fixed' },\n  { id: 'filter', why: 'filter / mix-blend-mode 非 none', hit: (p) => !!p.filter },\n];\n\nconst ELEMENTS = [\n  { name: 'hero-banner', transform3d: true },\n  { name: 'card-hover', willChange: 'transform' },\n  { name: 'fade-in-panel', animates: 'opacity' },\n  { name: 'hero-video', media: true },\n  { name: 'page-mask', position: 'fixed' },\n  { name: 'blur-backdrop', filter: 'blur(6px)' },\n  { name: 'text-block' },\n  { name: 'list-row' },\n  { name: 'btn-hover', hoverProp: 'background-color' },\n  { name: 'tooltip', willChange: 'auto' },\n];\n\nfunction judge(p) {\n  const hits = RULES.filter((r) => r.hit(p));\n  return { promoted: hits.length > 0, reason: hits.map((r) => r.id).join('+') || 'none' };\n}\n\nconsole.log('element'.padEnd(17) + 'promoted'.padEnd(9) + 'reason');\nfor (const p of ELEMENTS) {\n  const v = judge(p);\n  console.log(p.name.padEnd(17) + (v.promoted ? 'YES' : 'no').padEnd(9) + v.reason);\n}\n\nconst yes = ELEMENTS.filter((p) => judge(p).promoted).length;\nconsole.log('total elements ' + ELEMENTS.length + ', promoted ' + yes + ', plain ' + (ELEMENTS.length - yes));\n\nconsole.log('-- 提层后每帧还剩哪几步 --');\nfor (const p of ELEMENTS) {\n  const v = judge(p);\n  console.log(\n    p.name.padEnd(17) +\n    (v.promoted ? 'composite only, layout+paint skipped' : 'style + layout + paint on main thread')\n  );\n}\nconsole.log('[OK] promotion model done');\n",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "层数乘上每层固定开销，就是这一帧合成的下限",
+      "body": "每张图层要付两份钱：显存和每帧的合成时间。显存按「宽×高×4 字节」算，1440×900 的一层就是 5.18MB；合成时间按「层数 × 每层固定开销」走，模型给 0.08ms/层（量级假设，不是本机浏览器实测），于是 100 层是 8.0ms，占掉 16.67ms 预算的 48%。\n\n拐点很明确：合成单独吃掉半个预算发生在 105 层，吃掉整个预算发生在 209 层。再往上就是纯亏：500 层 40.0ms（240% 预算）、2000 层 160ms、5000 层 400ms。曲线是线性的，不存在「层多了会摊薄」的效应，每层都要单独过一遍定位与混合。\n\n于是「长列表每项一个 will-change」是标准反面：2000 行换来 2000 层、合成 160ms、帧率上限 6.25fps，滚动比不提层更糟。主线程确实省下了绘制，瓶颈整体搬到合成器——这不是优化，是搬家。\n\n判断标准不是「能不能提层」，而是「这层活着的这段时间里，省下的重绘是否大于它每帧的固定开销」：一次性 hover 常常亏本，长期在场、每帧都动的动画才回本。",
+      "tips": [
+        "先量层数再谈优化：Layers 面板里的层数就是这张表的第一列",
+        "一次性动画提层往往亏本，长期动画才回本",
+        "显存按宽×高×4 估，全屏层一层就是 5.18MB"
+      ],
+      "pitfalls": [
+        "给长列表每项加 will-change，把 paint 瓶颈换成 composite 瓶颈，卡顿更均匀也更难查",
+        "以为层数多能并行，实际每层都要过一遍合成器，开销线性叠加"
+      ],
+      "code": "// 模型：合成开销 = 层数 x 每层固定开销。常数是经验量级假设，不是本机浏览器实测值。\nconst PER_LAYER_MS = 0.08;\nconst BUDGET_MS = 1000 / 60;\nconst LAYER = { w: 1440, h: 900 };\n\nconst layerMB = (w, h) => (w * h * 4) / 1000000;\n\nconsole.log('per-layer model cost ' + PER_LAYER_MS + 'ms, frame budget ' + BUDGET_MS.toFixed(2) + 'ms');\nconsole.log('one viewport-sized layer ' + layerMB(LAYER.w, LAYER.h).toFixed(2) + ' MB');\n\nconst counts = [1, 10, 50, 100, 200, 300, 500, 1000, 2000, 5000];\nconst head = 'layers'.padEnd(8) + 'composite_ms'.padEnd(15) + 'budget_pct'.padEnd(13) + 'vram_mb';\nconsole.log(head);\nfor (const n of counts) {\n  const ms = n * PER_LAYER_MS;\n  const pct = (ms / BUDGET_MS) * 100;\n  console.log(\n    String(n).padEnd(8) + ms.toFixed(1).padEnd(15) + (pct.toFixed(1) + '%').padEnd(13) + (n * layerMB(LAYER.w, LAYER.h)).toFixed(0)\n  );\n}\n\nconst fullKnee = Math.ceil(BUDGET_MS / PER_LAYER_MS);\nconst halfKnee = Math.ceil(BUDGET_MS / 2 / PER_LAYER_MS);\nconsole.log('knee: composite alone eats half of budget at ' + halfKnee + ' layers, whole budget at ' + fullKnee + ' layers');\nconsole.log('2000-layer ceiling fps = ' + (1000 / (2000 * PER_LAYER_MS)).toFixed(2));\nconsole.log('[OK] layer-count model done');\n",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "建层的副作用：包含块、裁剪边界和显存一起变了",
+      "body": "提层不是只有收益的开关，它同时改三件事。\n\n- will-change 是长期承诺：浏览器按声明的属性保留位图，动画结束不自动回收。300 张遗留图层常驻 1555MB 显存，每帧仍付 24.0ms 合成——页面早已没有动画，账单还在。\n- transform、filter、backdrop-filter、mix-blend-mode 会让元素成为后代的包含块，fixed 后代从「相对视口」改成「相对这个祖先」。\n- contain: paint 把后代画进祖先的裁剪盒，溢出部分直接消失，对 fixed 后代同样生效。\n\n第二条最阴。同一张写 inset: 0 的遮罩，在 1440×900 视口里本该覆盖 1296000 px²（100%）；祖先带 transform 后包含块变成 720×420 的卡片盒，只剩 302400 px²（23.3%）；卡片自身再 scale(0.5)，可视面积掉到 75600 px² 即 5.8%，剩下 94.2% 的点击穿过遮罩落到下面的卡片上。代码一个字没改，行为全变了。",
+      "tips": [
+        "will-change 必须配一个结束回调去移除，它不会自己过期",
+        "祖先一旦有 transform / filter，fixed 后代的包含块就被改写成祖先的 padding box",
+        "遮罩、弹窗、下拉菜单都别放进带变换动效的卡片里"
+      ],
+      "pitfalls": [
+        "遮罩写 inset:0 却只盖住祖先卡片，点击穿透到下面的列表",
+        "给容器顺手加 contain: paint 做优化，结果下拉菜单和悬浮提示被裁掉"
+      ],
+      "code": "// 模型：fixed 遮罩的包含块随祖先变化，覆盖面积按几何直接算（非浏览器实测）。\nconst VIEW = { w: 1440, h: 900 };\nconst CARD = { w: 720, h: 420 };\nconst SCALE = 0.5;\nconst area = (w, h) => w * h;\nconst viewArea = area(VIEW.w, VIEW.h);\nconst pct = (a) => (a / viewArea) * 100;\n\nconst cases = [\n  { name: 'no ancestor transform', box: [VIEW.w, VIEW.h], note: 'fixed 相对视口' },\n  { name: 'ancestor transform', box: [CARD.w, CARD.h], note: '包含块变成卡片 padding box' },\n  { name: 'transform + scale(0.5)', box: [CARD.w * SCALE, CARD.h * SCALE], note: '还要叠加缩放' },\n  { name: 'ancestor filter blur(6px)', box: [CARD.w, CARD.h], note: 'filter 同样建包含块' },\n  { name: 'transform + contain:paint', box: [CARD.w, CARD.h], note: '裁到 padding box' },\n];\n\nconsole.log('viewport area ' + viewArea + ' px2, card padding box ' + area(CARD.w, CARD.h) + ' px2');\nconsole.log('case'.padEnd(32) + 'area_px2'.padEnd(12) + 'coverage_pct');\nfor (const c of cases) {\n  const a = area(c.box[0], c.box[1]);\n  console.log(c.name.padEnd(32) + String(a).padEnd(12) + pct(a).toFixed(1) + '%');\n}\n\nconst worst = area(CARD.w * SCALE, CARD.h * SCALE);\nconsole.log('worst case covers ' + pct(worst).toFixed(1) + '%, uncovered ' + (100 - pct(worst)).toFixed(1) + '% still clicks through to cards below');\nconsole.log('[OK] containing-block model done');\n",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "只改 transform 不等于只走合成：谁在提层、谁在重绘",
+      "body": "Layers 面板能看层树与每层内存估算，Rendering 面板的 Layer borders 会描出层边界，Performance 的帧拆分里 Composite 与 Paint 是两条不同的条。「已经提层为什么还掉帧」的答案几乎总在这两处。\n\n把属性按每帧要跑的步骤分类：400×300 的卡片改 transform 或 opacity，提层后 0.08ms、纯合成；改 background-color 1.76ms、box-shadow 3.78ms、border-radius 2.10ms、filter: blur(8px) 5.12ms，提了层也照旧重绘；改 width/height 或 left/top 是 2.36ms，还多付 0.60ms 布局。提层只对前两个属性有效。\n\n叠加起来更明显：12 张卡片同时做「transform 位移 + box-shadow 呼吸」，每帧 45.3ms，只有 4 张塞得进 16.67ms 预算——提层不但没救场，还因为多一层合成更贵。\n\n顺序永远是：先确认在动的只有 transform / opacity，再考虑提层。",
+      "tips": [
+        "Layers 看层树与显存，Performance 看帧拆分，两个面板分工不同",
+        "动画里夹一个 paint 属性，提层最多省下布局那部分",
+        "先核对属性表，再决定要不要 will-change"
+      ],
+      "pitfalls": [
+        "transform 动画里顺手动 box-shadow，每帧仍重绘，白提一层",
+        "只看主线程的 bar 不看 Composite 条，把合成瓶颈误判成主线程忙"
+      ],
+      "code": "// 模型：按被动画的属性推导每帧要跑哪几步，再与 16.67ms 预算比。开销常数是假设值，不是本机实测。\nconst BUDGET_MS = 1000 / 60;\nconst CARD = { w: 400, h: 300 };\nconst cardArea = CARD.w * CARD.h;\nconst PAINT_BASE_MS_PER_100K = 1.4;\nconst COMPOSITE_MS = 0.08;\n\n// kind: composited = 只在提层后免绘制；paint = 无论提不提层都要重绘；layout = 还要重新布局\nconst RULES = [\n  { prop: 'transform', kind: 'composited', mult: 1.0 },\n  { prop: 'opacity', kind: 'composited', mult: 1.0 },\n  { prop: 'background-color', kind: 'paint', mult: 1.0 },\n  { prop: 'box-shadow', kind: 'paint', mult: 2.2 },\n  { prop: 'border-radius', kind: 'paint', mult: 1.2 },\n  { prop: 'filter: blur(8px)', kind: 'paint', mult: 3.0 },\n  { prop: 'clip-path', kind: 'paint', mult: 1.1 },\n  { prop: 'width / height', kind: 'layout', mult: 1.0 },\n  { prop: 'left / top', kind: 'layout', mult: 1.0 },\n];\n\nconst paintMs = (mult) => (cardArea / 100000) * PAINT_BASE_MS_PER_100K * mult;\n\nfunction frame(promoted, r) {\n  const layout = r.kind === 'layout' ? 0.6 : 0;\n  const needsPaint = r.kind === 'layout' || r.kind === 'paint' || (r.kind === 'composited' && !promoted);\n  const paint = needsPaint ? paintMs(r.mult) : 0;\n  const composite = promoted ? COMPOSITE_MS : 0;\n  return { layout, paint, composite, total: layout + paint + composite };\n}\n\nconsole.log('card ' + CARD.w + 'x' + CARD.h + ' = ' + cardArea + ' px2, budget ' + BUDGET_MS.toFixed(2) + 'ms, paint base ' + PAINT_BASE_MS_PER_100K + 'ms/100k px2');\nconsole.log('prop'.padEnd(20) + 'promoted'.padEnd(10) + 'layout'.padEnd(8) + 'paint'.padEnd(8) + 'frame_ms'.padEnd(11) + 'verdict');\nfor (const r of RULES) {\n  for (const promoted of [true, false]) {\n    const f = frame(promoted, r);\n    let verdict = 'RISK';\n    if (f.total <= BUDGET_MS) verdict = f.paint === 0 ? 'composite only' : 'still repaints';\n    console.log(\n      r.prop.padEnd(20) + (promoted ? 'yes' : 'no').padEnd(10) +\n      (f.layout ? f.layout.toFixed(2) : '-').padEnd(8) +\n      (f.paint ? f.paint.toFixed(2) : '-').padEnd(8) +\n      f.total.toFixed(2).padEnd(11) + verdict\n    );\n  }\n}\n\nconst transformOnly = frame(true, RULES[0]).total;\nconst plusShadow = transformOnly + paintMs(2.2);\nconst inBudget = Math.floor(BUDGET_MS / plusShadow);\nconsole.log('transform only per frame ' + transformOnly.toFixed(2) + 'ms');\nconsole.log('transform + box-shadow per frame ' + plusShadow.toFixed(2) + 'ms');\nconsole.log('cards that still fit one frame: ' + inBudget + ', twelve of them need ' + (12 * plusShadow).toFixed(1) + 'ms');\nconsole.log('[OK] per-property model done');\n",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "三个真实踩坑：长列表、遗留 will-change、遮罩被祖先困住",
+      "body": "三个在生产里出现过、也能稳定复现的形态，共同点是代码读起来完全正确。\n\n1）长列表逐项提层。给 2000 行的表格每行加 will-change: transform 想「让滚动更顺」，模型结果是 2000 层、合成 160ms、帧率上限 6.25fps。容易发生是因为 will-change 的语义是「提前告知」，看着像零成本提示；账单落在合成器和显存上，主线程指标反而变好看。\n\n2）动画结束不移除 will-change。入场动画的 class 留在 DOM 上，300 张卡片常驻 1555MB 显存，每帧还付 24.0ms。容易发生是因为清理写在组件卸载里，而这些组件根本没卸载——列表复用、弹窗反复开关，状态一直在。\n\n3）遮罩被祖先困住。卡片用 transform 做 hover 动效，卡片内弹窗的 fixed 遮罩只覆盖 5.8% 的视口，94.2% 的区域点不中。容易发生是因为开发时卡片正好铺满屏幕，遮罩看起来就是全屏，换个布局才暴露。",
+      "tips": [
+        "层数先量再优化，别先优化再量",
+        "动画结束的回调里把 will-change 删掉，而不是只在卸载时删",
+        "遮罩层离开带 transform 的祖先，或给遮罩单独挂到 body 上"
+      ],
+      "pitfalls": [
+        "把 will-change 当万能加速开关，长列表逐项都加",
+        "只在组件卸载时清理，动画结束后图层和显存仍在",
+        "把 fixed 遮罩放进带动效的卡片内部，点击穿透到下层列表"
+      ],
+      "code": "// 模型：三个真实形态的代价核算（几何 + 乘法，全部由前面模型常数推导，不是浏览器实测）。\nconst PER_LAYER_MS = 0.08;\nconst BUDGET_MS = 1000 / 60;\nconst LAYER_MB = (1440 * 900 * 4) / 1000000;\n\nconst rows = 2000;\nconst listComposite = rows * PER_LAYER_MS;\nconsole.log('case 1 long list: ' + rows + ' rows x will-change -> composite ' + listComposite.toFixed(0) + 'ms, ceiling ' + (1000 / listComposite).toFixed(2) + ' fps');\n\nconst leftover = 300;\nconsole.log('case 2 leftover layers: ' + leftover + ' layers keep vram ' + (leftover * LAYER_MB).toFixed(0) + ' MB and ' + (leftover * PER_LAYER_MS).toFixed(1) + 'ms of composite every frame');\n\nconst viewArea = 1440 * 900;\nconst maskArea = (720 * 0.5) * (420 * 0.5);\nconsole.log('case 3 trapped mask: covers ' + ((maskArea / viewArea) * 100).toFixed(1) + '% of viewport, ' + (100 - (maskArea / viewArea) * 100).toFixed(1) + '% of clicks land on cards below');\n\nconst shadowFrame = 1.2 * 1.4 * 2.2;\nconsole.log('case 4 shadow in motion: 12 cards need ' + (12 * (shadowFrame + 0.08)).toFixed(1) + 'ms per frame, only ' + Math.floor(BUDGET_MS / (shadowFrame + 0.08)) + ' fit');\nconsole.log('[OK] audit model done');\n",
+      "codeLang": "javascript"
+    }
+  ]
+}

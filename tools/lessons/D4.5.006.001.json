@@ -1,0 +1,80 @@
+{
+  "kp_id": "D4.5.006.001",
+  "sections": [
+    {
+      "title": "概念：地理定位 API 是什么、由哪几部分组成",
+      "body": "「附近门店」按钮点下去，三种结局都能判定：两秒内列出 8 家店（成功）；弹窗被关掉、界面只能让用户手输地址（降级）；转圈十秒后悄悄消失（失败）。判据不是「感觉快不快」，而是「有没有坐标、`coords.accuracy` 够不够用」：门店距离阈值 500m，而 IP 级精度 5000m 是阈值的 10 倍——这时所有门店都落在圈里，排序等于没排。地理定位 API（`navigator.geolocation`）在浏览器里只做三件事：要坐标、报半径、报错误码。\n\n最小构成的第一块是授权模型：权限共 3 态（prompt / granted / denied），首次调用才弹窗，用户随时可拒绝，拒绝后再调不会自动重弹；且只在安全上下文（HTTPS 或 localhost）里可用，http 站点要么没这个对象、要么直接回拒绝。\n\n第二块是获取方式：`getCurrentPosition` 要一次、`watchPosition` 持续订阅并返回一个 `watchId`，后者不清就一直跑。第三块是 3 个精度参数：`enableHighAccuracy`（允许引擎动用更耗电的来源）、`timeout`（等多久就报错）、`maximumAge`（多久以内的缓存可以直接复用）。第四块是来源：GPS、WiFi、基站、IP 四种，精度与耗电差几个量级，换台机器、换栋楼就变。第五块是 3 类错误：拒绝（用户不给）、不可用（给了但拿不到）、超时（等到点还没结果）。\n\n两条边界混了就误判：API 不等于定位技术，它只是把 GPS、WiFi 嗅探、基站、IP 库包成统一入口；也不等于隐私合规的全部，告知、最小化、留存期限、撤回是另一套工程。\n\n实跑这条最小链路：7 步走完（授权 → 定位 → 按精度分流），`coords` 暴露 7 个字段，门店排序只用 3 个（纬度、经度、精度），精度 40m 落在 store-list 分支；降级路径固定 2 条：拒绝走手工输入，超时走缓存列表。",
+      "code": "// Section 1 - one \"nearby stores\" round trip, counted step by step.\nconst IS_SECURE_CONTEXT = true;\nconst PERMISSION_STATES = [\"prompt\", \"granted\", \"denied\"];\nconst PERMISSION = \"granted\";      // prompt -> granted | denied\nconst OPTION_FIELDS = [\"enableHighAccuracy\", \"timeout\", \"maximumAge\"];\nconst COORDS_FIELDS = [\"latitude\", \"longitude\", \"accuracy\", \"altitude\",\n                       \"altitudeAccuracy\", \"heading\", \"speed\"];\nconst SOURCE_ACCURACY_M = { gps: 8, wifi: 40, cell: 300, ip: 5000 };\nconst FIX = { latitude: 31.2304, longitude: 121.4737, accuracy: SOURCE_ACCURACY_M.wifi };\nconst SORT_RADIUS_M = 500;         // store list threshold\nconst FALLBACKS = [\"denied->manual-input\", \"timeout->cached-list\"];\n\nconst steps = [\n  \"secure-context=\" + IS_SECURE_CONTEXT,\n  \"permission=\" + PERMISSION,\n  \"call=getCurrentPosition\",\n  \"options=\" + OPTION_FIELDS.length,\n  \"coords.accuracy=\" + FIX.accuracy + \"m\",\n  \"branch=\" + (FIX.accuracy <= SORT_RADIUS_M ? \"store-list\" : \"city-only\"),\n  \"fallbacks=\" + FALLBACKS.length,\n];\nconst consumed = [\"latitude\", \"longitude\", \"accuracy\"];\nconsole.log(JSON.stringify({\n  steps: steps.length,\n  permissionStates: PERMISSION_STATES.length,\n  optionsFields: OPTION_FIELDS.length,\n  coordsFieldsAvailable: COORDS_FIELDS.length,\n  coordsFieldsConsumed: consumed.length,\n  accuracyM: FIX.accuracy,\n  branch: FIX.accuracy <= SORT_RADIUS_M ? \"store-list\" : \"city-only\",\n  sortRadiusM: SORT_RADIUS_M,\n  ipOverRadius: SOURCE_ACCURACY_M.ip / SORT_RADIUS_M,\n  fallbackPaths: FALLBACKS.length,\n  sources: Object.keys(SOURCE_ACCURACY_M).length,\n  bestSourceM: SOURCE_ACCURACY_M.gps,\n  worstSourceM: SOURCE_ACCURACY_M.ip,\n  errorCodes: 3,\n}));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "先读 `coords.accuracy` 再决定展示粒度：参数只表达意图，精度才是事实",
+        "开发期用 localhost 就是安全上下文，上线必须 HTTPS，否则连错误码都拿不到",
+        "把「拒绝」设计成一条正常路径：手输地址的转化率通常比反复弹窗高"
+      ],
+      "pitfalls": [
+        "把 `watchPosition` 当成「一次调用」用，拿到坐标却不保存 `watchId`，后面想停也停不了",
+        "在 http 站点上调试：浏览器直接回拒绝，被误判成「用户不同意」"
+      ]
+    },
+    {
+      "title": "精度由来源决定：GPS、WiFi、基站、IP 的量级差",
+      "body": "同一段代码，精度由来源决定，不由参数决定。实跑四种来源对照：GPS 8m / 首定位 15000ms、WiFi 40m / 2000ms、基站 300m / 1000ms、IP 5000m / 50ms。最粗比最细粗 625 倍，首次定位耗时反过来差 300 倍，耗电指数差 50 倍。这组数字是反着的：越准越慢越费电，GPS 冷启动要搜星，WiFi 靠周边热点指纹，基站靠小区号，IP 靠运营商出口——等待换来的是精度。\n\n`enableHighAccuracy` 的语义是「允许更准」，不是「保证更准」。关掉时引擎只肯用粗来源，最好也就 300m（IP 与基站里取更准的那个）；打开且设备有 GPS，才可能落到 8m，改善 37.5 倍。可在一台没有 GPS 的机器上，打开它拿到的仍是 5000m，改善系数是 1——参数变不出硬件。\n\n所以决策表只有一行：先看 `coords.accuracy` 落在哪个量级，再决定 UI。8m 可以画「离你 80 米」的箭头；300m 只能说「附近」；5000m 只能给城市，连排序都不该做。同一份阈值代码在三种来源下给三种结果，是正常的，不是 bug。\n\n工程上的取法是两段式：先用粗的来源立刻把地图画出来，同时发一次要高精度的请求，等它到了再平滑收敛，用户不必盯着空白等到 15000ms。代价是要处理两次结果：粗的先用、细的覆盖，并且必须以 accuracy 变小为条件，否则会把定位抖动当成用户移动；量级没变时换来源也不会带来新信息。",
+      "code": "// Section 2 - accuracy and first-fix latency per source.\nconst SOURCES = [\n  { name: \"gps\",  accuracyM: 8,    firstFixMs: 15000, powerIndex: 100 },\n  { name: \"wifi\", accuracyM: 40,   firstFixMs: 2000,  powerIndex: 30  },\n  { name: \"cell\", accuracyM: 300,  firstFixMs: 1000,  powerIndex: 10  },\n  { name: \"ip\",   accuracyM: 5000, firstFixMs: 50,    powerIndex: 2   },\n];\nconst [gps, wifi, cell, ip] = SOURCES;\nconst coarse = [ip, cell];                       // what enableHighAccuracy=false may use\nconst coarseBestM = Math.min(...coarse.map(s => s.accuracyM));\nconst fineBestM = Math.min(...SOURCES.map(s => s.accuracyM));\nconst desktopBestM = ip.accuracyM;               // no GPS chip: high accuracy changes nothing\nconst r = (a, b) => Number((a / b).toFixed(2));\nconsole.log(JSON.stringify({\n  sources: SOURCES.length,\n  gpsM: gps.accuracyM, wifiM: wifi.accuracyM, cellM: cell.accuracyM, ipM: ip.accuracyM,\n  gpsFirstFixMs: gps.firstFixMs, wifiFirstFixMs: wifi.firstFixMs,\n  cellFirstFixMs: cell.firstFixMs, ipFirstFixMs: ip.firstFixMs,\n  ipToGps: r(ip.accuracyM, gps.accuracyM),\n  cellToGps: r(cell.accuracyM, gps.accuracyM),\n  gpsToWifi: r(wifi.accuracyM, gps.accuracyM),\n  latencyToIp: r(gps.firstFixMs, ip.firstFixMs),\n  powerRatio: r(gps.powerIndex, ip.powerIndex),\n  coarseBestM,\n  fineBestM,\n  highAccuracyGain: r(coarseBestM, fineBestM),\n  desktopHighAccuracyM: desktopBestM,\n  desktopGain: r(desktopBestM, desktopBestM),\n}));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "室外步行导航才值得要 GPS 级精度；门店列表用 WiFi 级精度就够",
+        "室内、地铁、地下车库 GPS 拿不到，WiFi 与基站会接管，精度掉一个量级是预期行为",
+        "首定位时间和精度的取舍要写进产品文档：用户能忍 3 秒，还是更在意准？"
+      ],
+      "pitfalls": [
+        "以为 `enableHighAccuracy: true` 就一定有米级精度：在没有 GPS 的机器上实跑仍是 5000m，与不开时完全相等（改善系数 1）；容易犯是因为桌面浏览器照样弹授权、照样回调成功，看不出差别",
+        "把 `coords.accuracy` 当「误差均值的两倍」来画圈：它本身就是半径量级的估计，半径写小了，用户看到的是「门店在马路对面」"
+      ]
+    },
+    {
+      "title": "三条错误分支：拒绝、不可用、超时各自能做什么",
+      "body": "三个错误码是三条不同的路，每条路能做的事不一样。`PERMISSION_DENIED`（code 1）：用户拒绝或直接关掉弹窗，再弹也不会好，正确动作是降级——手工输入地址或落到默认城市。`POSITION_UNAVAILABLE`（code 2）：硬件或系统这一层拿不到（关闭了定位服务、飞行模式、室内没信号），可以重试 1 次，仍失败就降级。`TIMEOUT`（code 3）最容易被误判：它其实有 2 种成因——参数给得太短是「必然超时」，系统慢是「这次超时」。前者调参数就好，后者重试无用，只能降级。\n\n穷举一下：用户动作 4 种（同意/拒绝/忽略/事后撤销）× 错误码 3 个 = 12 个组合，平台真能产生的只有 6 个（拒绝、忽略、撤销都只会落到 code 1，同意之后才可能撞上另外两个）；只处理拒绝的那种实现覆盖了 4 个，剩下 2 个组合没有任何分支——用户看到的就是一直转圈，既没有报错也没有兜底。\n\n超时参数要跟设备能力对齐：冷启动 GPS 的首次定位要 15000ms，把 `timeout` 设成 2000ms，「必然超时」这个判定算出来是 1——不是设备不行，是你把窗口关死了；给到 30000ms 才留出余量。反过来，系统真慢到 45000ms 时判定仍是 1，加参数也没用，只能降级。\n\n把三条分支写成一张表再写代码，是这类需求最省事的做法：每一行都对应一个用户能看见的结果。",
+      "code": "// Section 3 - user action x error code matrix, and the holes an incomplete handler leaves.\nconst ACTIONS = [\"grant\", \"deny\", \"dismiss\", \"revoke-after-grant\"];\nconst CODES = [\"PERMISSION_DENIED\", \"POSITION_UNAVAILABLE\", \"TIMEOUT\"];\nconst REACHABLE = {\n  grant: [\"PERMISSION_DENIED\", \"POSITION_UNAVAILABLE\", \"TIMEOUT\"],\n  deny: [\"PERMISSION_DENIED\"],\n  dismiss: [\"PERMISSION_DENIED\"],\n  \"revoke-after-grant\": [\"PERMISSION_DENIED\"],\n};\nconst TIMEOUT_CAUSES = [\"param-too-short\", \"system-slow\"];\n// the handler under test: only code 1 has a branch\nconst HAS_BRANCH = { PERMISSION_DENIED: true, POSITION_UNAVAILABLE: false, TIMEOUT: false };\nconst matrix = [];\nlet combos = 0, reachable = 0, branched = 0, holes = 0;\nfor (const action of ACTIONS) {\n  for (const code of CODES) {\n    combos += 1;\n    const canHappen = REACHABLE[action].includes(code);\n    const handled = canHappen && HAS_BRANCH[code];\n    if (canHappen) reachable += 1;\n    if (handled) branched += 1;\n    if (canHappen && !handled) holes += 1;\n    matrix.push(action + \"/\" + code + \":\" + (canHappen ? (handled ? \"handled\" : \"open\") : \"n/a\"));\n  }\n}\nconst timeoutParamMs = 2000;\nconst coldGpsFixMs = 15000;\nconst suggestedTimeoutMs = 30000;\nconst slowSystemMs = 45000;\nconst retryPerCode = { PERMISSION_DENIED: 0, POSITION_UNAVAILABLE: 1, TIMEOUT: 0 };\nconsole.log(JSON.stringify({\n  actions: ACTIONS.length, codes: CODES.length, combos, reachable, branched, holes,\n  timeoutCauses: TIMEOUT_CAUSES.length,\n  timeoutParamMs, coldGpsFixMs,\n  timeoutAlwaysFires: coldGpsFixMs > timeoutParamMs ? 1 : 0,\n  suggestedTimeoutMs, slowSystemMs,\n  slowStillFails: slowSystemMs > suggestedTimeoutMs ? 1 : 0,\n  retryForUnavailable: retryPerCode.POSITION_UNAVAILABLE,\n  retryForDenied: retryPerCode.PERMISSION_DENIED,\n  matrix,\n}));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "错误回调的 code 是数字，PERMISSION_DENIED 是 1，别用字符串比较",
+        "拒绝后不要在循环里重试，浏览器会静默失败；给用户一个明确的「手动填地址」入口",
+        "重试只给 POSITION_UNAVAILABLE，且只重试一次，避免把等待时间翻倍"
+      ],
+      "pitfalls": [
+        "只写 success 回调、错误回调里只 `console.log`：实跑矩阵 12 个组合里 6 个可达，其中 2 个没有分支；容易犯是因为开发时永远自己点「允许」，错误路径一次都没走过",
+        "把 `timeout` 设成 2000ms 又开 `enableHighAccuracy`：冷启动 GPS 需要 15000ms，于是每次都是 TIMEOUT，被误判成「用户网络问题」"
+      ]
+    },
+    {
+      "title": "watchPosition 是持续订阅：节流、清理与 maximumAge 复用",
+      "body": "`watchPosition` 不是一次调用，是一次订阅：它返回 `watchId`，回调按引擎的节奏反复触发，不 `clearWatch` 就一直跑。实跑模型：1 秒一更快、跑 60 分钟 = 3600 次回调；节流到 10000ms 一刷，渲染只剩 360 次，耗电单位从 3600 降到 360，少 90%，省 10 倍。节流不是优化，是正确性：地图每帧重排一次，用户看不出差别，风扇和电量看得出。\n\n清理有两处必须做。页面隐藏后不清理，30 分钟白跑 1800 次，等于多烧 50%；按钮连点 2 次就是 2 份订阅，回调翻到 7200 次，而且两份结果互相覆盖，画面会跳。清理点固定三个：组件卸载、路由切换、`visibilitychange` 变 hidden。\n\n`maximumAge` 决定能不能复用缓存：设 60000ms，引擎不必每秒重开机，芯片实际唤醒 60 次，比 3600 次省 60 倍。反过来设成 0，等于每秒强制重新定位，回调一次不落，是耗电上限。\n\n还有一个常被忽略的点：回调频率不由你定，引擎按移动距离和时间自己决定，你能控制的只有「收到之后画不画」，所以节流要放在回调里，而不是订阅参数里。watchId 的唯一性是清理的前提——同一页面第二次 watchPosition 一定先 clearWatch 旧的，否则两份订阅交错，位置会在两个精度之间来回跳。回到前台时也别急着重新订阅：先用缓存画一次旧位置，再开新的，用户看到的是「稍稍过时的点」，不是一片空白。",
+      "code": "// Section 4 - cost of one watch subscription: callbacks, renders, battery units, leaks.\nconst sessionMin = 60;\nconst watchPeriodMs = 1000;\nconst throttleMs = 10000;\nconst callbacks = (sessionMin * 60 * 1000) / watchPeriodMs;\nconst renders = (sessionMin * 60 * 1000) / throttleMs;\nconst unitsNoThrottle = callbacks;      // one acquisition per callback, no cache reuse\nconst unitsThrottle = renders;          // one acquisition per paint\nconst throttlePercent = Number((1 - unitsThrottle / unitsNoThrottle) * 100);\nconst hiddenMin = 30;\nconst leakedFixes = (hiddenMin * 60 * 1000) / watchPeriodMs;\nconst leakPercent = Number((leakedFixes / callbacks * 100).toFixed(1));\nconst maximumAgeMs = 60000;\nconst chipWakes = sessionMin / (maximumAgeMs / 60000);\nconst savingFactor = Number((callbacks / chipWakes).toFixed(1));\nconst clicks = 2;\nconst watchesIfNotCleared = clicks;\nconsole.log(JSON.stringify({\n  sessionMin, watchPeriodMs, throttleMs, callbacks, renders,\n  unitsNoThrottle, unitsThrottle, throttlePercent,\n  hiddenMin, leakedFixes, leakPercent,\n  maximumAgeMs, chipWakes, savingFactor,\n  throttleSaving: Number((unitsNoThrottle / unitsThrottle).toFixed(1)),\n  clicks, stackedCallbacks: callbacks * clicks, watchesIfNotCleared,\n}));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "在 `visibilitychange` 里暂停/恢复订阅，比在业务代码里到处判断更可靠",
+        "watchId 存组件字段，重复点按钮先 clearWatch 再开新的，别让两份订阅并存",
+        "节流用时间戳比较就够，不必引入库：记录上次绘制时间，差值小于阈值就 return"
+      ],
+      "pitfalls": [
+        "订阅写在组件挂载里、卸载时忘了清：实跑模型下页面隐藏 30 分钟就多跑 1800 次回调（+50%）；容易犯是因为回调只更新 UI，页面看不见了也没人报错",
+        "把 `maximumAge` 设成 0 又配 1 秒周期，等于每秒强制重新定位，实跑 3600 次唤醒，是没有缓存复用时的上限"
+      ]
+    },
+    {
+      "title": "隐私与合规：精度最小化、告知、不落原始坐标、可撤回",
+      "body": "隐私问题的第一形态不是泄露，是「多取了」。门店排序需要 2 个字段（经纬度），常规实现带 3 个（多一个精度），过度采集能到 9 个（含海拔、朝向、速度、时间戳、设备号）：比需要多 7 个字段，多 350%。每多一个字段，就多一个可能被日志、埋点、客服后台带走的面。\n\n坐标精度同理：原始 6 位小数约 0.111m，截到 3 位约 111.3m，前者比后者细 1000 倍，而门店场景根本用不到这个粒度。存 30 天的话，按需要的口径是 60 个坐标值，按过度采集的口径是 270 个，能省 77.8%。\n\n合规四件事都要落到代码里，不是写进文档就算。只取需要的精度：拿到就先截断，越界的小数不进内存。明确告知：弹窗前用一句话说清用途，文案里写清「做什么用、存多久、怎么撤回」。不落地原始坐标：服务端只存网格中心点或距离，日志里不打经纬度。可撤回：设置里能关，关掉后 `navigator.permissions.query` 直接回 denied，连弹窗都不该再出现，已存的点降到网格粒度或删除。\n\n拒绝过一次就别连着再弹：等用户主动点「开启定位」再申请，渠道对了才谈得上告知。一个判定标准：如果这段坐标明天被完整贴进工单，用户会不会觉得被冒犯？会，就说明还没做到最小化。",
+      "code": "// Section 5 - field count: what the store list needs vs what gets persisted.\nconst NEED = [\"latitude\", \"longitude\"];\nconst TYPICAL = [\"latitude\", \"longitude\", \"accuracy\"];\nconst OVER = [\"latitude\", \"longitude\", \"accuracy\", \"altitude\", \"altitudeAccuracy\",\n              \"heading\", \"speed\", \"timestamp\", \"deviceId\"];\nconst METERS_PER_DEG = 111320;\nconst rawDecimals = 6, keptDecimals = 3;\nconst rawMeters = Number((METERS_PER_DEG * Math.pow(10, -rawDecimals)).toFixed(3));\nconst keptMeters = Number((METERS_PER_DEG * Math.pow(10, -keptDecimals)).toFixed(1));\nconst precisionRatio = Math.pow(10, rawDecimals - keptDecimals);\nconst retentionDays = 30;\nconst valuesNeeded = NEED.length * retentionDays;\nconst valuesOver = OVER.length * retentionDays;\nconst valuesSavedPercent = Number(((1 - valuesNeeded / valuesOver) * 100).toFixed(1));\nconsole.log(JSON.stringify({\n  needFields: NEED.length, typicalFields: TYPICAL.length, overFields: OVER.length,\n  excessFields: OVER.length - NEED.length,\n  excessPercent: Number(((OVER.length - NEED.length) / NEED.length * 100).toFixed(1)),\n  rawDecimals, keptDecimals, rawMeters, keptMeters, precisionRatio,\n  retentionDays, valuesNeeded, valuesOver, valuesSavedPercent,\n}));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "弹窗前先用一句话说清用途，转化率比弹完再解释高",
+        "服务端存网格中心点而不是圆心坐标，日志里也不要留原始值",
+        "撤回要真的生效：关掉开关后，后续请求不再发生，已存数据降到网格粒度"
+      ],
+      "pitfalls": [
+        "把整个 `position.coords` 序列化进埋点：实跑口径下 9 个字段 × 30 天 = 270 个坐标值，比需要多 350%；容易犯是因为一行 `JSON.stringify` 太顺手，没人会去数字段",
+        "以为「用户点过同意」就等于合规，撤回与留存策略不做，等于把风险留到下一轮审计"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "kp_id": "D4.4.008.001",
+  "sections": [
+    {
+      "title": "概念：静态资源指纹是什么、由哪几部分组成",
+      "body": "**线上最常见的「没生效」不是代码写错，而是版本没换。** 昨天把金额小数位改成两位，今早客服说还是三位；你登录服务器看 `app.js`，确实是新的，用户浏览器里跑的却是上周那份。这类现象可以判定：同一份 HTML 引用的资源，用户拿到的字节与服务端最新构建的字节不一致；或者倒过来——你不敢给资源设长缓存，只能写 `max-age=300`，每次回源都慢一拍。两种后果是同一个原因：**URL 没有随内容变化**。\n\n**最小构成是三件东西，缺一件都不成立。** ① 文件名里的内容哈希：`app.8d052cb2.js` 里的 `8d052cb2` 是从产物字节算出的 sha256 前 8 位（**内容哈希** = 把字节流喂给单向函数得到的定长十六进制串，输入变一位输出全变、无法反推，也很难让两份不同字节撞到同一个串）；② 引用侧 URL 替换：HTML 的 `<script src>`、JS 里的动态 `import()`、CSS 的 `url()` 全都要跟着改名，漏一处就是一个 404 断链；③ 配对的缓存头：入口 HTML 短缓存且可验证（`no-cache`），带指纹的资源 `immutable`（有效期内容器连刷新都不回源验证）长缓存一年。**指纹从哪些字节算**：不是 `.ts` 源码、不是文件名、也不是修改时间，而是最终发给浏览器的产物字节流——同一份产物得到同一个哈希，与压缩与否无关。\n\n**三条边界必须划清。** 指纹 ≠ 版本号：`1.2.3` 是人工递增的标签，没有任何东西能验证「这个名字对应的字节真的是 1.2.3」，写错了没人发现；而哈希对不上字节，构建下一秒就报错。指纹 ≠ ETag：ETag 由服务端在响应时算（或按 inode/mtime 生成），粒度是「这一次响应」，客户端带条件请求仍要回源问一次；指纹把「变没变」提前到构建期，浏览器可以完全不问。指纹 ≠ 缓存本身：它只保证「同一个 URL 永远是同一份字节」，真正让浏览器不回源的是 `Cache-Control`；只改名不配头，浏览器照默认启发式策略自己决定存多久。\n\n**最小例子**（真实算的）：79 字节的源码，sha256 前 8 位 = `8d052cb2`；只改 1 个字节（`add(1,2)` → `add(1,3)`）变成 `d98acf6d`，md5 从 `9ebbd555` 变成 `4cbacf06`；内容一字不改再算一次，仍是 `8d052cb2`。**名字只跟字节走**，这就是全部。\n\n**替换必须可验证，不能靠眼睛。** 发布前在产物目录里搜旧名，命中数必须是 0——HTML、CSS、动态 `import()` 三个位置各搜一遍。**真实会犯的错误**：只给 JS 改名，漏了 CSS 里的 `url()`。形态：图片换成 `logo.<hash>.svg`，CSS 里还是旧名。数据：3 处 `url()` 引用，每页 3 个 404，10000 页次就是 30000 次 404。为什么容易发生：改名由不同构建插件分资源类型各管一段，你在主 HTML 上验证过就以为全好了，CSS 那条链没人搜。",
+      "code": "// 79 字节的同一份源码：改 1 个字节，三个算法的前 8 位全变；内容不变再算仍同名\nconst crypto = require('node:crypto');\nconst hx = (algo, s, n) => crypto.createHash(algo).update(s).digest('hex').slice(0, n);\nconst SRC1 = 'export function add(a,b){return a+b}\\nconst total=add(1,2);\\nconsole.log(total);\\n';\nconst SRC2 = SRC1.replace('add(1,2)', 'add(1,3)');\nconsole.log('bytes=' + Buffer.from(SRC1, 'utf8').length + ' diffBytes=' + (SRC1 === SRC2 ? 0 : 1));\nfor (const algo of ['md5', 'sha1', 'sha256']) {\n  console.log(algo.padEnd(7) + hx(algo, SRC1, 8) + ' -> ' + hx(algo, SRC2, 8));\n}\nconsole.log('sha256_20 ' + hx('sha256', SRC1, 20) + ' -> ' + hx('sha256', SRC2, 20));\nconsole.log('rebuild_same_name=' + (hx('sha256', SRC1, 8) === hx('sha256', SRC1, 8)));",
+      "codeLang": "javascript",
+      "tips": [
+        "判据是「URL 是否由内容决定」，不是「有没有加版本号」",
+        "三件套要么全做：改名、改引用、配头；缺一件就退回原来的问题",
+        "指纹从产物字节算，不从源码、时间戳、分支名算；发布前搜旧名，命中必须为 0"
+      ],
+      "pitfalls": [
+        "只改文件名不改 HTML 里的引用，发布后整站白屏 404",
+        "把 `v=1.2.3` 人工版本号当指纹，改错版本号无法被任何检查发现",
+        "以为改了名就等于缓存生效，HTML 却设了 `max-age=86400`，用户一天后才拿到新引用"
+      ]
+    },
+    {
+      "title": "文件名哈希与查询串：谁把「内容变了」写进了缓存键",
+      "body": "两种做法只差一个位置：`app.8d052cb2.js`（**路径变**）与 `app.js?v=8d052cb2`（**路径不变、参数变**）。差别不在长相，在于**谁把「内容变了」写进了缓存键**。\n\n这里要先精确一件事：**浏览器自己的 HTTP 缓存一定按完整 URL（含查询串）作键**，所以同一个浏览器不会拿错内容。错配只发生在中间层——反向代理、CDN、边缘函数。不少中间层有「静态资源去参数」的规范化规则（图片处理参数剥离、忽略 `?v=` 的重写配置），此时 `?v=1` 和 `?v=2` 是同一个键：代理保留第一次抓到的副本，之后所有请求都返回它。命中率看上去更好，内容却停在第 1 次。\n\n**真实模型**（6 个资源 × 5 次构建 = 30 次取资源，代理按路径作键）：查询串方案命中 24/30 = 80.0%，其中 10 次拿到的是第 1 次构建的内容（错配率 33.3%），「命中且内容对」只有 14/30 = 46.7%；文件名方案命中 19/30 = 63.3%、错配 0，「有效命中」19/30 = 63.3%。**低 16.7 个百分点的命中率，换来 10 次错配归零。**\n\n取舍什么时候反转？只有当你能确认链路每一层（浏览器、反向代理、CDN、边缘函数）都按完整 URL 作键时，查询串才是可接受的降级——它的全部优点只是改动最小（一行正则改引用）。只要有一层忽略参数，它就把「新内容」静默变成「旧内容」，而监控上你看到的是漂亮的命中率。第二个代价更隐蔽：查询串方案里新旧内容同址，回滚时旧资源的 URL 已被覆盖，CDN 上留着的旧资源救不了你；文件名方案里旧名字仍在 CDN 上，回滚就是换回旧 HTML。\n\n**还有一个更差的变体：时间戳**。`app.js?t=1699999` 或 `app.<buildtime>.js` 每次构建都换名，但它不是指纹——名字与内容无关，内容一字没改也天天换。数据：同样 30 次取资源，时间戳方案命中 0/30，每天 6 次发布 × 6 个资源 = 36 次全量回源，长缓存设置形同虚设。判断式：**这个名字能不能从字节重新算出来**，能才是指纹，不能就只是标签。\n\n**真实会犯的错误**：形态是「`?v=1` 人工递增 + CDN 开了忽略查询串的规范化」。数据：30 次请求里 10 次错配（33.3%），有效命中从 80.0% 掉到 46.7%。为什么容易发生：查询规范化在 CDN 控制台的默认配置或运营侧规则里，不在代码里，代码评查看不见；而命中率指标变好，越看越像成功。",
+      "code": "// 6 个资源 x 5 次构建 = 30 次取资源：代理按路径作键时，三种命名各自的命中与错配\nconst RES = ['app.js', 'vendor.js', 'styles.css', 'logo.svg', 'runtime.js', 'i18n.js'];\nconst CHANGED = { 'app.js': [2, 4], 'styles.css': [3], 'logo.svg': [5], 'i18n.js': [4] };\nconst ver = (r, b) => 1 + ((CHANGED[r] || []).filter(x => x <= b).length);   // 内容版本号\nconst T = RES.length * 5;\n\nlet qHit = 0, qWrong = 0, fHit = 0, tsHit = 0;\nconst seen = {};\nfor (const b of [1, 2, 3, 4, 5]) {\n  for (const r of RES) {\n    // A 查询串命名：路径不变，忽略参数的代理只留第 1 次抓到的副本\n    if (b > 1) { qHit++; if (ver(r, b) !== ver(r, 1)) qWrong++; }\n    // B 文件名命名：内容版本进名字，每个版本各自一个缓存条目\n    const url = r.replace('.', '.v' + ver(r, b) + '.');\n    if (url in seen) fHit++; else seen[url] = ver(r, b);\n    // C 时间戳命名：名字与内容无关，每次构建都换\n    if (b > 1 && ('ts' + b + r) in seen) tsHit++;\n  }\n}\nconst pct = x => (100 * x / T).toFixed(1) + '%';\nconsole.log('query     hit=' + qHit + ' ' + pct(qHit) + ' wrong=' + qWrong + ' effective=' + (qHit - qWrong) + ' ' + pct(qHit - qWrong));\nconsole.log('filename  hit=' + fHit + ' ' + pct(fHit) + ' wrong=0 effective=' + fHit + ' ' + pct(fHit));\nconsole.log('timestamp hit=' + tsHit + ' ' + pct(tsHit) + ' wrong=0 effective=0  refetch/day=' + 6 * RES.length);",
+      "codeLang": "javascript",
+      "tips": [
+        "命中率不是目标，「命中且内容正确」才是；查询串方案的命中率会虚高",
+        "浏览器按完整 URL 作键，所以这个坑本地测不出来，只在部分走代理/CDN 的用户身上出现",
+        "文件名方案额外送你一条回滚路径：旧名字的字节还在 CDN 上"
+      ],
+      "pitfalls": [
+        "用 `?v=1` 递增参数，CDN 开了去参数规则，发布后用户一直看到旧样式",
+        "看到 CDN 命中率 98% 就认为发布成功，实际命中全是旧副本",
+        "用构建时间戳当名字，每次发布全部回源，长缓存收益归零"
+      ]
+    },
+    {
+      "title": "哈希必须覆盖影响内容的全部输入：只算自己文件的字节会漏掉依赖",
+      "body": "一个 chunk 的字节 = 自己的源码 + 所有被展开的依赖 + 打包器垫片。**只对自己文件的字节算哈希，就漏掉了「依赖变了、我没变」的那一半。** 而内容寻址的构建缓存（按模块输入哈希作键）恰恰会因此把旧产物还给你。\n\n**真实模型**：11 个源文件的依赖图，只改一个文件。改 `vendor.js` 时它自己的字节变了，下游 `api.js`、`app.js`、`store.js` 的产物字节也必须变——它们自己的源码一个字节都没动，按「只哈希自己文件」作键会直接返回旧产物，产出 3 条「引用未变的旧包」。改 `utils.js` 更糟：`chart.js`、`table.js`、`api.js`、`store.js`、`app.js` 共 5 条旧包。**这 5 条包名字没变、内容该变却没变，浏览器和 CDN 都当它是新版本。**\n\n正确做法只有两条：哈希的输入取**产物字节本身**（对最终 chunk 内容算），或者键 = 自身哈希 ⊕ 所有依赖哈希（递归），任一输入变就重算。前者简单且不会漏，后者省编译时间但要求依赖图完整。CSS 里的 `url()` 也算依赖：图片换了名而 CSS 没重算，CSS 里就留着旧图名。\n\n反面同样成立：把**不影响字节**的东西塞进哈希输入。形态是产物注释里写 `build-time`、哈希里混入绝对路径或 node 版本号。数据：内容不变而名字每次构建都变，30 次取资源命中 0/30，每天 36 次全量回源。为什么容易发生：CI 本来就要往产物里插构建号做展示，插件顺手把同一串也塞进了文件名。\n\n**还有一个只在异步 chunk 上出现的版本**：lazy chunk 的路径表存在 runtime 里（webpack 的 `runtimeChunk`、Vite 的预加载映射）。改 3 个 lazy chunk，runtime 里 3 条路径都要更新；若 runtime 的哈希没覆盖这张表，runtime 名字不变而内容该变，每页就是 3 个动态导入 404，10000 页次 30000 次。这类断链只在用户点进那个入口时才出现，压测首页永远测不出来。\n\n验证手段很便宜：**连续构建两次、比较产物名**，必须完全相同；把这条写成 CI 断言，收两面——漏依赖表现为「改依赖后名字不变」，多输入表现为「什么都没改名字也变」。",
+      "code": "// 11 个源文件的依赖图：只改 1 个文件，多少下游「自己没变但产物必须变」\nconst GRAPH = {\n  'app.js': ['ui.js', 'api.js', 'store.js', 'chart.js'],\n  'chart.js': ['utils.js', 'date.js'],\n  'table.js': ['utils.js', 'icon.js'],\n  'api.js': ['utils.js', 'vendor.js'],\n  'ui.js': ['i18n.js', 'icon.js'],\n  'store.js': ['utils.js', 'api.js'],\n  'vendor.js': [], 'utils.js': [], 'date.js': [], 'icon.js': [], 'i18n.js': []\n};\nconst FILES = Object.keys(GRAPH);\nconst importers = t => FILES.filter(f => GRAPH[f].includes(t));\nfunction stale(changed) {                 // 传递闭包：谁的产物字节被牵连\n  const out = new Set(), done = new Set([changed]), q = [changed];\n  while (q.length) {\n    const cur = q.shift();\n    for (const imp of importers(cur)) if (!done.has(imp)) { done.add(imp); out.add(imp); q.push(imp); }\n  }\n  return [...out];\n}\nfor (const f of ['vendor.js', 'utils.js']) {\n  const s = stale(f);\n  console.log('changed=' + f.padEnd(10) + 'files=' + FILES.length + ' stale=' + s.length + ' [' + s.join(' ') + ']');\n}\n\n// 异步 chunk 的路径表存在 runtime 里：改 3 个 lazy chunk，runtime 必须跟着变\nconst LAZY = ['detail.js', 'editor.js', 'chart.js'];\nconsole.log('lazy_chunks=' + LAZY.length + ' runtime_chunkmap_entries=' + LAZY.length +\n            ' stale_dynamic_imports_per_page=' + LAZY.length);",
+      "codeLang": "javascript",
+      "tips": [
+        "哈希要对产物字节算，或对「自身 + 全部依赖哈希」递归算",
+        "改一个底层库，下游所有 chunk 都该换名；没换就说明输入集合漏了",
+        "构建时间戳、绝对路径这类不影响字节的输入，绝不能进哈希；连跑两次应得同名"
+      ],
+      "pitfalls": [
+        "只哈希自己源文件，更新底层库后 5 个下游 chunk 名字不变、内容却是旧的",
+        "把构建时间写进产物注释，每次构建名字都变，CDN 永远全部回源",
+        "CSS 里被引用的图片改名了但 CSS 没重算哈希，CSS 里仍是旧图名"
+      ]
+    },
+    {
+      "title": "缓存头必须与指纹配对：入口可验证、指纹资源 immutable",
+      "body": "指纹只解决「同名同内容」，浏览器到底回不回源由 `Cache-Control` 决定。**两者必须配对，只做指纹不配头等于白做。**\n\n拿三种头组合 × 两种命名排成 6 格（发布间隔 4 小时、每天 10000 页次、每页 6 个资源引用）：\n\n- A：HTML `no-cache` + 资源 `immutable, max-age=31536000`\n- B：HTML `max-age=300` + 资源 `max-age=3600`（无 immutable）\n- C：HTML `max-age=3600` + 资源 `no-cache`\n\n**真实计算结果**：A+文件名 = 0 页次看旧 HTML、0 错配、0 额外验证 → 有效；B+文件名 = 每次发布仍有 17 页次停留在旧 HTML 上 → 部分有效；C+文件名 = 208 页次看旧 HTML，外加每天 60000 个条件请求（10000 页次 × 6 个资源全部回源验证）→ 判失效，指纹的收益被头配置吃光。任何组合换成查询串命名，再加 10 次错配，一律判失效。\n\n顺带算一个常见值：HTML 若设 `max-age=86400`，按同一模型每次发布平均有 5000 页次仍在旧 HTML 上——这就是「改了 JS 还有人跑旧版」的经典来源，而且它不是缓存问题，是头配置问题。\n\n**`immutable` 不是修辞。** 没有它，用户在有效期内按 F5（浏览器会带 `max-age=0`）仍会发一次条件请求；有它时浏览器在有效期内直接跳过验证。反过来，HTML 必须可验证：`no-cache` 不是「不缓存」，而是「可以存，每次用前问一下」，配上 ETag 时未变化就返回 304，代价是一个极小的请求，换来「发布即生效」。**一长一短，方向不能反。**\n\n**真实会犯的错误**：形态是「一套 `Cache-Control` 全局中间件，对 HTML 和资源一视同仁，都设 `max-age=3600`」。数据：C+文件名这格 = 208 页次看旧 HTML + 每天 60000 次条件请求。为什么容易发生：中间件按路径前缀匹配，`/static/` 与 `/` 很容易配错；而团队从来没人按「这个 URL 可不可验证」给资源分类，只按文件类型分。\n\n最后一点收益账：指纹方案在「每次只改 3 个文件」的日常发布里，未变资源的名字不变、老用户继续命中，唯一的失效面是那 3 个文件——这正是它比「整体换版本号」强的地方。",
+      "code": "// 3 种缓存头 x 2 种命名 = 6 格：发布间隔 4h、10000 页次/天、每页 6 个资源\nconst VIEWS = 10000, PER_RELEASE = VIEWS / 6, INTERVAL = 4 * 3600, ASSETS = 6;\nconst staleViews = ttl => Math.round(PER_RELEASE * (ttl / 2) / INTERVAL);\nconst COMBOS = [\n  { id: 'A', htmlTtl: 0,    assetTtl: 31536000, immutable: true  },\n  { id: 'B', htmlTtl: 300,  assetTtl: 3600,     immutable: false },\n  { id: 'C', htmlTtl: 3600, assetTtl: 0,        immutable: false }\n];\nconst QUERY_WRONG = 10;                       // 第 2 节实测：查询串 + 忽略参数的代理\nfor (const c of COMBOS) {\n  for (const naming of ['filename', 'query']) {\n    const wrong = naming === 'query' ? QUERY_WRONG : 0;\n    const reval = c.assetTtl === 0 ? VIEWS * ASSETS : 0;   // 资源 no-cache：每次使用都验证\n    let v = 'partial';\n    if (c.htmlTtl === 0 && c.immutable && naming === 'filename') v = 'valid';\n    else if (wrong > 0 || c.htmlTtl >= 3600 || reval > 0) v = 'broken';\n    console.log(c.id + '+' + naming.padEnd(8) + ' staleViews=' + String(staleViews(c.htmlTtl)).padStart(4) +\n                ' wrong=' + String(wrong).padStart(2) + ' reval/day=' + String(reval).padStart(5) + ' => ' + v);\n  }\n}\nconsole.log('html max-age=86400 => staleViews=' + staleViews(86400));",
+      "codeLang": "javascript",
+      "tips": [
+        "HTML 短缓存可验证（no-cache），指纹资源 immutable 一年，方向不能反",
+        "缺 immutable 时用户按 F5 会重新验证，「怎么还是旧样式」多半出在这",
+        "按「URL 可不可验证」给资源分类，而不是按文件类型；头要按类下发"
+      ],
+      "pitfalls": [
+        "给 HTML 也设了 `max-age=86400`，每次发布约 5000 页次仍在旧引用上",
+        "只给资源设 `max-age` 不加 `immutable`，用户刷新时回源，还以为缓存失效了",
+        "给指纹资源设 `no-cache`，每天 60000 次条件请求，指纹的收益全被抵消"
+      ]
+    },
+    {
+      "title": "短哈希的碰撞预算、原子发布窗口与回滚可行性",
+      "body": "**长度**：实测 200000 个不同名字（`chunk-<i>.js`）：取 6 位十六进制（24 bit）出现 1182 组碰撞、不同值只剩 198814 个；8 位（32 bit）4 组碰撞、剩 199996 个；12 位（48 bit）0 组碰撞。按生日界，1200 个资源的站点：6 位碰撞概率 4.2%、8 位 0.017%、12 位 0.0000003%。**8 位是常用下限，6 位已经不该用。**\n\n碰撞在指纹里的后果很特殊：**两个不同内容同名，旧缓存会被当成新内容返回**，而且本地构建永远发现不了（往往在别的项目、别的时间才撞上）。所以工程上除了取 8~12 位，还要在构建期加一条断言：同一名字必须对应同一份字节，否则直接让构建失败。\n\n**原子发布**：先传资源、再切 HTML，同批上线。数字：45 秒上传窗口、30 页次/秒、每页 6 个引用里 3 个换了名字。先切 HTML 再传资源 → 30 × 45 × 3 = 4050 个 404；先传资源后切 HTML → 0 个。发布顺序不是风格问题，是 4050 与 0 的差别。滚动发布窗口更长：多实例里新 HTML 与旧 HTML 并存，只要资源先传完，最坏只是版本不一致，不会 404。\n\n**回滚可行性**判定式只有一条：CDN 保留旧资源的天数 ≥ 允许回滚的窗口天数。样例里 CDN 只留 7 天、团队允许 14 天后回滚 → 差 7 天，结论是**回滚不可行**：那时旧 HTML 引用的旧资源名已被清掉。要可行，按版本数算而不是按天数：14 天 ÷ 4 小时 = **84 个历史版本的资源必须留着**，而「留 7 天」只覆盖 42 个。\n\n**回滚要演练一次**：把上一版 HTML 换回去，逐个检查资源返回 200。没演练过的回滚等于没有回滚——真出事那天才发现旧资源已被清理。演练成本是一次点击，收益是「敢发」这件事本身。\n\n**真实会犯的错误**：形态是「取 6 位哈希图文件名短，且构建期没有同名同内容断言」。数据：200000 个名字在 6 位上有 1182 组碰撞，1200 个资源的站点也有 4.2% 概率撞上。为什么容易发生：小项目资源少，本地永远撞不上；跨项目共用 CDN 前缀、或多年历史产物堆在一个桶里时才撞，而那时没人记得有这回事。",
+      "code": "// 短哈希的碰撞预算（真实计数）+ 半发布窗口 + 回滚要留几个版本\nconst crypto = require('node:crypto');\nconst hx = (s, n) => crypto.createHash('sha256').update(s).digest('hex').slice(0, n);\nconst N = 200000;\nfunction groups(len) {\n  const seen = new Map();\n  let g = 0;\n  for (let i = 0; i < N; i++) {\n    const k = hx('chunk-' + i + '.js', len);\n    if (!seen.has(k)) { seen.set(k, 1); continue; }\n    if (seen.get(k) === 1) g++;\n    seen.set(k, seen.get(k) + 1);\n  }\n  return [g, seen.size];\n}\nfor (const len of [6, 8, 12]) {\n  const [g, d] = groups(len);\n  console.log('names=' + N + ' len=' + len + ' bits=' + len * 4 + ' collisionGroups=' + g + ' distinct=' + d);\n}\nconst PPS = 30, REFS = 6, CHANGED = 3, UPLOAD = 45;\nconsole.log('html_first_404=' + PPS * UPLOAD * CHANGED + ' assets_first_404=0 uploadS=' + UPLOAD);\nconsole.log('rollback_days=14 releases_per_day=6 releases_to_retain=' + (14 * 6) +\n            ' cdn_keep_days=7 feasible=' + (7 >= 14));",
+      "codeLang": "javascript",
+      "tips": [
+        "8 位是下限：6 位在 20 万名字上已有 1182 组碰撞，构建期要断言同名同内容",
+        "先传资源后切 HTML，这一步的收益是 4050 个 404 与 0 个之差",
+        "回滚按版本数配：14 天 ÷ 4 小时 = 84 个历史版本；且必须演练一次"
+      ],
+      "pitfalls": [
+        "取 6 位哈希图短，两个不同 chunk 撞名，线上一直返回别人那份缓存",
+        "资源与 HTML 同时上传，切流量瞬间一批用户拿到 404 白屏",
+        "CDN 只保留 7 天旧资源，两周后回滚发现旧 HTML 引用的资源已 404"
+      ]
+    }
+  ]
+}

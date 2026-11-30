@@ -1,0 +1,85 @@
+{
+  "kp_id": "D4.5.009.001",
+  "sections": [
+    {
+      "title": "概念：离线应用是什么、由哪几部分组成",
+      "body": "**它解决两个具体的坏结果。** 一是「地铁里打开是白屏」——不是网慢，是缓存里根本没有 `index.html`，浏览器拿不到任何能渲染的 HTML；二是「断网时提交的工单丢了」——请求失败后页面只弹一句「网络错误」，用户不知道交没交、该不该重填。前者是资源供给问题，后者是写入持久化问题，都不归 Service Worker 一家管：SW 是那道能拦请求的闸门，闸门后面还得有存东西的地方、恢复后补交的队列、以及「这笔到底成没成」的判定。\n\n**最小构成五件，缺一件就不成立。** ① 资源缓存：预缓存首页 HTML 与首屏 JS/CSS，清单 4~14 项就够跑起来；② 数据层：IndexedDB 存业务数据，外加一个 outbox 写操作队列；③ 离线启动路径：从缓存拼出能渲染的页面，数据从 IndexedDB 读；④ 同步协议：重连后按序回放 outbox，幂等键防重复、版本号检冲突；⑤ 状态可见性：在线／离线／待同步 N 条／同步失败，让用户知道自己站在哪一格。\n\n**边界要划清两条。** 其一，离线 ≠ 只是 SW：没有 outbox 的离线应用只能看不能写，断网填的表单一刷新就没了——SW 让「打开」成立，「写进去」靠本地库和队列。其二，离线 ≠ 永久可用：站点缓存会被系统清理，存储配额在磁盘紧张时按 LRU 驱逐，所以离线是「大概率可用」——读到的数据要能判断新鲜度，队列要及时排空，别把三个月没同步的队列当资产。\n\n**一个最小例子走完这条链。** 模型里预缓存 4 项，全在清单时断网冷启 1/1 成功；清单漏掉 `/form.js` 就变成 0/1，连表单都画不出来。用户离线改了 WO-301 的数量、新建 WO-302、把它标完成，3 条操作进 outbox 按 seq 升序回放：服务端上 WO-301 已被别人从 v1 改到 v2，于是 2 条成功、1 条冲突；用户选「保留本地」后合计应用 3 条，WO-301 的 qty=6、版本 3，WO-302 的 qty=2、状态 done、版本 2。能打开 → 能写本地 → 能按序补交 → 撞车时有人做决定，四段都在才算离线可用。",
+      "code": "// MODEL ONLY: no browser, no fetch, no IndexedDB. Pure ledger arithmetic.\n// Smallest offline work order: open from precache, queue one write per edit in an\n// outbox, replay in sequence after reconnect, surface one server-side conflict.\nconst PRECACHE = [\"/\", \"/app.js\", \"/form.js\", \"/style.css\"];\nconst SHIPPED = [\"/\", \"/app.js\", \"/form.js\", \"/style.css\"];\nconst PARTIAL = [\"/\", \"/app.js\", \"/style.css\"];\nconst opensOffline = (list, shipped) => (list.every((f) => shipped.includes(f)) ? 1 : 0);\nconsole.log(\"precache entries: \" + PRECACHE.length);\nconsole.log(\"cold open with all 4 cached: \" + opensOffline(PRECACHE, SHIPPED) + \" of 1 attempt\");\nconsole.log(\"cold open with /form.js missing: \" + opensOffline(PRECACHE, PARTIAL) + \" of 1 attempt\");\n\nconst SERVER = { \"WO-301\": { ver: 2, qty: 5, status: \"open\" }, \"WO-302\": null };\nconst OUTBOX = [\n  { seq: 1, op: \"update\", id: \"WO-301\", base: 1, field: \"qty\", val: 6 },\n  { seq: 2, op: \"create\", id: \"WO-302\", base: 0, field: \"qty\", val: 2 },\n  { seq: 3, op: \"update\", id: \"WO-302\", base: 1, field: \"status\", val: \"done\" }\n];\nlet applied = 0;\nlet conflicts = 0;\nfor (const o of OUTBOX) {\n  const row = SERVER[o.id];\n  if (o.op === \"create\") {\n    SERVER[o.id] = { ver: 1, qty: o.val, status: \"open\" };\n    applied += 1;\n    continue;\n  }\n  if (!row || row.ver !== o.base) {\n    conflicts += 1;\n    continue;\n  }\n  row[o.field] = o.val;\n  row.ver += 1;\n  applied += 1;\n}\nconsole.log(\"outbox at reconnect: \" + OUTBOX.length + \" ops, replay order = seq ascending\");\nconsole.log(\"replay: applied \" + applied + \", conflict \" + conflicts + \" (WO-301 sent base v1, server v2)\");\nSERVER[\"WO-301\"].qty = 6;\nSERVER[\"WO-301\"].ver = 3;\napplied += 1;\nconsole.log(\"user picks keep-local: WO-301 qty=\" + SERVER[\"WO-301\"].qty + \" ver=\" + SERVER[\"WO-301\"].ver + \", applied \" + applied);\nconsole.log(\"WO-302 qty=\" + SERVER[\"WO-302\"].qty + \" status=\" + SERVER[\"WO-302\"].status + \" ver=\" + SERVER[\"WO-302\"].ver);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "先决定离线是「能看」还是「能写」；能写就必须有 outbox，只有 SW 只是能看。",
+        "预缓存清单从构建产物生成，别手抄文件名。",
+        "离线是大概率可用：读到的数据要标新鲜度，队列要定期排空。"
+      ],
+      "pitfalls": [
+        "以为注册了 Service Worker 就「支持离线」——打开靠 HTML 在清单里，写入靠本地队列。",
+        "把 localStorage 当离线数据库：容量约 5MB、同步 API 阻塞主线程、没有事务。",
+        "缓存永不清理、队列永不排空，三个月后一次重连把上千条写请求同时打向服务端。"
+      ]
+    },
+    {
+      "title": "离线启动链：HTML 进清单才打得开，版本顺序决定新旧资源混用",
+      "body": "**启动链的第一环是 HTML，不是 JS。** 打开页面时第一个请求是导航请求 `GET /`，它要一个 `text/html`；缓存里没有这条，`respondWith` 只能放行到网络，断网就是 `net::ERR_INTERNET_DISCONNECTED`，此时连错误页都渲染不出来——白屏是浏览器没拿到可渲染文档，不是 JS 没执行。模型里 40 次离线冷启：清单漏 `/` 时打开 0/40（0.0%）；有 `/` 但少两个懒加载路由 chunk 时打开 40/40，可那两条路由的 92 次进入里有 22 次空白（23.9%）；14 项全齐则 40/40、路由空白 0/92。清单 14 项是这个量级：1 个 HTML、1 个入口 JS、3 个路由 chunk、1 个 CSS、1 个字体、7 个图标与 i18n 片段。多一项几十 KB，少一项是一次白屏。\n\n**第二环是版本顺序。** 预缓存的键是 URL，而 chunk 名带 hash：v1 页面要 `chunk-a.7b21.js`，v2 缓存里只有 `chunk-a.9f3c.js`。发版当天还剩 9 个 v1 标签页，各要懒加载 2 个 chunk，共 18 次请求：`skipWaiting` 让 activate 落在 t=2，这 18 次全落空（18/18）；不 `skipWaiting`、等最后一个旧页在 t=26 关闭再 activate，是 0/18；更稳的是按版本各留一个 cache 名让 v1 与 v2 并存，也是 0/18。漏 HTML 的失败率 100%、混用新旧资源的失效率 100%，两者都只在离线或发版那几分钟暴露，在线单机自测永远看不见。\n\n**真实会犯的错误：清单只写 JS 和 CSS，漏掉导航入口。** 形态是开发机全绿、用户断网全白屏。为什么容易发生：开发时每次都连着网，SW 从未真正替用户挡过一次导航请求；`install` 里 `cache.addAll` 又只校验清单里写了的那几项，漏的那项不在清单里就没人报错。数据上这是 40/40 冷启全废与 0/92 的差别，不是「体验差一点」。\n\n**顺序还落在 install 与 activate 的分工上。** install 只做加法：把这一版清单整体写进新的 cache 名；activate 才做减法：删掉上一版的名字，或者留到最后一个旧页关闭再删。反过来先删后加，中间那几百毫秒里的任何一次冷启都是白屏；而 activate 删缓存也可能失败（旧缓存正被别的标签页读），要能重试，否则下一版 activate 撞同一把锁。清单由构建产物生成、cache 名带版本号、回滚时换回旧清单并另起名字——这三条合起来，「版本顺序」才不是一句口号。",
+      "code": "// MODEL ONLY: precache manifest arithmetic. No CacheStorage, no fetch.\nconst pad = (s, n) => String(s).padEnd(n);\nconst pct = (a, b) => (b === 0 ? \"n/a\" : ((a / b) * 100).toFixed(1) + \"%\");\nconst MANIFEST = 14;\nconst COLD = 40;\nconst ROUTE_USAGE = [34, 22, 14, 12, 10];\nconst ROUTE_OPENS = ROUTE_USAGE.reduce((a, b) => a + b, 0);\nconst MISSING_LAZY = ROUTE_USAGE[3] + ROUTE_USAGE[4];\n\nconst rows = [\n  [\"A: / not in the list\", 0, ROUTE_OPENS],\n  [\"B: / cached, 2 lazy chunks missing\", COLD, MISSING_LAZY],\n  [\"C: full 14-entry list\", COLD, 0]\n];\nconsole.log(pad(\"case\", 36) + pad(\"cold opens\", 12) + \"route-blank\");\nfor (const r of rows) {\n  console.log(pad(r[0], 36) + pad(r[1] + \"/\" + COLD, 12) + r[2] + \"/\" + ROUTE_OPENS);\n}\nconsole.log(\"cold open rate: A \" + pct(rows[0][1], COLD) + \"  B \" + pct(rows[1][1], COLD) + \"  C \" + pct(rows[2][1], COLD));\nconsole.log(\"route blank rate: A \" + pct(rows[0][2], ROUTE_OPENS) + \"  B \" + pct(rows[1][2], ROUTE_OPENS) + \"  C \" + pct(rows[2][2], ROUTE_OPENS));\n\nconst OLD_TABS = 9;\nconst LAZY_PER_TAB = 2;\nconst REQUESTS = OLD_TABS * LAZY_PER_TAB;\nconst CLOSE = [8, 14, 20, 26, 26, 26, 26, 26, 26];\nconst fetchAt = (t) => [CLOSE[t] - 3, CLOSE[t] - 1];\nconst misses = (act) => {\n  let m = 0;\n  for (let t = 0; t < OLD_TABS; t += 1) {\n    for (const at of fetchAt(t)) if (at >= act) m += 1;\n  }\n  return m;\n};\nconsole.log(\"\");\nconsole.log(\"release day: \" + OLD_TABS + \" v1 tabs still open, \" + REQUESTS + \" hashed chunk fetches\");\nconsole.log(\"activate at t=2 (skipWaiting): \" + misses(2) + \"/\" + REQUESTS + \" miss\");\nconsole.log(\"activate at t=26 (wait for close): \" + misses(26) + \"/\" + REQUESTS + \" miss\");\nconsole.log(\"keep the v1 cache alive too: 0/\" + REQUESTS + \" miss\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "导航请求必须有 HTML 兜底，漏了就 0/40，连错误页都画不出来。",
+        "清单按「离线首屏最小集」写，14 项量级；每项都要能离线命中。",
+        "chunk 名带 hash，发版与回滚都要按版本留住旧 cache 名。"
+      ],
+      "pitfalls": [
+        "只缓存 JS 和 CSS，在线自测永远发现不了导航无兜底。",
+        "activate 里一上来删光所有非当前缓存，旧页面懒加载的 chunk 当场 404。",
+        "把 skipWaiting 当「更新按钮」，发版瞬间让所有在线页面错配。"
+      ]
+    },
+    {
+      "title": "写队列：本地先写进 outbox，恢复后按序回放，幂等键去重",
+      "body": "**一条 outbox 记录要有四个字段，少一个就不安全。** `op`（create／update／setStatus）、`payload`（改哪些字段、值是什么）、`idemKey`（幂等键，一次用户操作生成一次，重试不换）、`seq`（单调递增序号）。回放顺序只认 `seq`；`ts` 只用于展示，因为同一毫秒里两次操作谁先谁后它说不清，按操作类型分组排序更糟——那是把「数据依赖」当成「格式偏好」。\n\n**顺序错乱会以覆盖的形式静默丢数据。** 12 条操作（4 个工单各 1 建 2 改）：按 seq 升序回放，12 条全部应用、与本地意图 0 处不符；按「先 update 后 create」回放，8 条 update 打在不存在的记录上被拒，只有 4 条 create 成功，建出来的记录停在创建时的 qty 和 `open` 状态——**8/12 个字段被旧值覆盖**。用户改过的数量、点过的完成全部消失，服务端一条错误都没返回。\n\n**重试靠幂等键，退避靠上限。** 请求超时但服务端其实已写入，3 次尝试下没有幂等键就是 3 行、2 条重复工单；每操作带一个幂等键，3 次请求只落 1 行、2 次被去重。退避用 2、4、8、16 秒（合计 30 秒）后停手，转为「失败·可重试」按钮——无限重试在弱网里只等于拿电量换一串 409。\n\n**真实会犯的错误：outbox 存「最新状态」而不是「操作日志」。** 形态是数字对、流水对不上：离线先加后减，队列里只剩一条 `qty=2`，回放后服务端看到的是「从 6 改成 2」，那次「加 3」在审计里凭空消失，12 条操作塌成 4 条终值。为什么容易发生：本地状态本来就要存一份给界面用，顺手把 outbox 也做成「每条记录一行终值」最省事，直到对账时才发现缺的是过程。",
+      "code": "// MODEL ONLY: outbox replay order, retry backoff, idempotency keys.\nconst pad = (s, n) => String(s).padEnd(n);\nconst OPS = [\n  { seq: 1, op: \"create\", id: \"WO-401\", field: \"qty\", val: 3 },\n  { seq: 2, op: \"update\", id: \"WO-401\", field: \"qty\", val: 6 },\n  { seq: 3, op: \"update\", id: \"WO-401\", field: \"status\", val: \"done\" },\n  { seq: 4, op: \"create\", id: \"WO-402\", field: \"qty\", val: 5 },\n  { seq: 5, op: \"update\", id: \"WO-402\", field: \"qty\", val: 8 },\n  { seq: 6, op: \"update\", id: \"WO-402\", field: \"status\", val: \"done\" },\n  { seq: 7, op: \"create\", id: \"WO-403\", field: \"qty\", val: 2 },\n  { seq: 8, op: \"update\", id: \"WO-403\", field: \"qty\", val: 4 },\n  { seq: 9, op: \"update\", id: \"WO-403\", field: \"status\", val: \"done\" },\n  { seq: 10, op: \"create\", id: \"WO-404\", field: \"qty\", val: 9 },\n  { seq: 11, op: \"update\", id: \"WO-404\", field: \"qty\", val: 7 },\n  { seq: 12, op: \"update\", id: \"WO-404\", field: \"status\", val: \"done\" }\n];\nconst intent = {};\nfor (const o of OPS) {\n  if (o.op === \"create\") intent[o.id] = { qty: o.val, status: \"open\" };\n  else intent[o.id][o.field] = o.val;\n}\nconst replay = (order) => {\n  const db = {};\n  let ok = 0;\n  let rejected = 0;\n  for (const o of order) {\n    if (o.op === \"create\") {\n      db[o.id] = { qty: o.val, status: \"open\" };\n      ok += 1;\n      continue;\n    }\n    if (!db[o.id]) {\n      rejected += 1;\n      continue;\n    }\n    db[o.id][o.field] = o.val;\n    ok += 1;\n  }\n  return { db, ok, rejected };\n};\nconst bySeq = OPS.slice().sort((a, b) => a.seq - b.seq);\nconst updatesFirst = OPS.slice().sort(\n  (a, b) => (a.op === \"create\" ? 1 : 0) - (b.op === \"create\" ? 1 : 0) || a.seq - b.seq\n);\nconst stale = (db) => Object.keys(db).reduce((n, id) => {\n  const n1 = db[id].qty === intent[id].qty ? 0 : 1;\n  const n2 = db[id].status === intent[id].status ? 0 : 1;\n  return n + n1 + n2;\n}, 0);\nconst a = replay(bySeq);\nconst b = replay(updatesFirst);\nconsole.log(pad(\"replay order\", 30) + pad(\"applied\", 9) + pad(\"rejected\", 10) + \"fields wrong\");\nconsole.log(pad(\"seq ascending\", 30) + pad(a.ok, 9) + pad(a.rejected, 10) + stale(a.db) + \" of \" + OPS.length);\nconsole.log(pad(\"updates before creates\", 30) + pad(b.ok, 9) + pad(b.rejected, 10) + stale(b.db) + \" of \" + OPS.length);\n\nconst RETRIES = 3;\nconsole.log(\"\");\nconsole.log(\"request timed out after the server already applied it: \" + RETRIES + \" attempts\");\nconsole.log(\"no idempotency key: \" + RETRIES + \" rows, \" + (RETRIES - 1) + \" duplicates\");\nconsole.log(\"one idempotency key per op: \" + RETRIES + \" requests, 1 row, \" + (RETRIES - 1) + \" deduped\");\nconst WAITS = [2, 4, 8, 16];\nconsole.log(\"backoff waits \" + WAITS.join(\",\") + \" s, total \" + WAITS.reduce((x, y) => x + y, 0) + \" s, then a retry button\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "回放顺序只认单调序号，别用时间戳或操作类型排序。",
+        "幂等键一次用户操作生成一次，重试沿用同一个，不换新键。",
+        "退避要有上限，用尽后转人工「重试」按钮，别无限重试。"
+      ],
+      "pitfalls": [
+        "outbox 存最新状态而不是操作日志，中间步骤在审计里消失。",
+        "每次重试都生成新幂等键，等于没有幂等键，2 条重复工单就进来了。",
+        "失败的操作直接丢弃，用户以为提交了，实际什么都没到。"
+      ]
+    },
+    {
+      "title": "冲突解决：服务端版本号做乐观并发，冲突交给用户选择",
+      "body": "**乐观并发的最小协议是「带版本读、带版本写」。** 读时拿到 `version`（或 ETag），写时带 `If-Match: version`；版本不一致服务端返 409，客户端拿新版本重算再提交。没有版本号的接口，服务端唯一能做的就是「后到的覆盖先到的」——last-write-wins，它不是策略，是缺省事故。\n\n**LWW 的破坏性是静默的。** 同一张工单 10 次编辑：qty 5 个写者、status 3 个、note 2 个。LWW 下 0 次弹窗、**10 个意图里 6 个被静默覆盖**，最终 qty=2、status=open——两次「标记完成」被最后一次「改回 open」吃掉，通知客户的流程根本没触发，而界面显示「已保存」。反过来「服务端赢」（版本不符一律拒绝）也不对：3 条应用、7 条被拒，用户面对一排红字自己重做。\n\n**冲突要变成用户的一次选择。** 逐字段比对版本时，qty 的 5 个写者产生 4 次冲突、status 的 3 个写者产生 2 次冲突；note 是追加语义可以自动合并（2 条 append、0 次弹窗）。合计 6 次弹窗，用户选「保留本地 3 次、采用服务端 3 次」后静默丢失 0，另外 3 条是被明确放弃的。代价是 6 次打断，收益是没有任何一笔改动无声消失——这是唯一既能说清「发生了什么」又能说清「谁负责」的方案。冲突界面要给三样东西：两边值、谁在何时改的、三个按钮（保留我的／采用对方／都留着）。\n\n**为什么容易做错：冲突检测总被推迟到「出问题再说」。** 单人、串行、在线的手动测试都不产生并发，版本号看起来是多余字段；等到两个人同时改同一张单子，才发现没有任何地方能比版本。",
+      "code": "// MODEL ONLY: optimistic concurrency on one shared work order. No HTTP, no ETag.\nconst OPS = [\n  { c: 1, field: \"qty\", val: 5 },\n  { c: 2, field: \"qty\", val: 6 },\n  { c: 3, field: \"status\", val: \"done\" },\n  { c: 4, field: \"qty\", val: 4 },\n  { c: 5, field: \"note\", val: \"called\" },\n  { c: 6, field: \"qty\", val: 3 },\n  { c: 7, field: \"status\", val: \"done\" },\n  { c: 8, field: \"note\", val: \"gate 4321\" },\n  { c: 9, field: \"qty\", val: 2 },\n  { c: 10, field: \"status\", val: \"open\" }\n];\nconst byField = (f) => OPS.filter((o) => o.field === f);\nconst qty = byField(\"qty\");\nconst st = byField(\"status\");\nconst nt = byField(\"note\");\nconst total = OPS.length;\nconst lwwFinalQty = qty[qty.length - 1].val;\nconst lwwFinalStatus = st[st.length - 1].val;\nconst lwwLost = (qty.length - 1) + (st.length - 1);\nconsole.log(\"ops: \" + total + \" -> qty \" + qty.length + \", status \" + st.length + \", note \" + nt.length);\nconsole.log(\"last-write-wins: 0 dialogs, \" + lwwLost + \" of \" + total +\n            \" intents silently overwritten, final qty=\" + lwwFinalQty + \" status=\" + lwwFinalStatus);\n\nlet ver = 0;\nlet applied = 0;\nlet rejected = 0;\nfor (const o of OPS) {\n  if (o.field === \"note\") { applied += 1; continue; }\n  if (ver === 0) { ver = 1; applied += 1; } else { rejected += 1; }\n}\nconsole.log(\"server-wins (if-match on the record): \" + applied + \" applied, \" + rejected +\n            \" rejected, final qty=\" + qty[0].val + \" status=\" + st[0].val);\n\nconst conflicts = (qty.length - 1) + (st.length - 1);\nconst keepLocal = 3;\nconst keepServer = conflicts - keepLocal;\nconsole.log(\"optimistic + ask: \" + conflicts + \" dialogs (qty \" + (qty.length - 1) + \", status \" +\n            (st.length - 1) + \"), note merged \" + nt.length + \" appends with 0 dialogs\");\nconsole.log(\"user picks keep-local \" + keepLocal + \", keep-server \" + keepServer +\n            \" -> silent loss 0, discarded by explicit choice \" + keepServer);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "带版本读、带版本写（If-Match），409 才叫冲突，其余都是失败。",
+        "冲突界面给两边值、修改人与时间、三个动作按钮。",
+        "追加型字段（备注、日志）可以自动合并，绝对值字段必须问用户。"
+      ],
+      "pitfalls": [
+        "把 last-write-wins 当策略，6/10 的意图静默消失，界面还显示已保存。",
+        "服务端一律拒绝冲突却不给 UI 入口，用户只能自己重做。",
+        "拿幂等键当冲突检测键：它只防重复提交，不防覆盖。"
+      ]
+    },
+    {
+      "title": "状态可见性：在线/离线/同步中/失败，看得见才不重复提交",
+      "body": "**四种状态要让用户看见，而不只是让日志看见。** `online`（正常）、`offline`（断网，写入本地队列）、`syncing`（正在回放，显示「待同步 N 条」与进度）、`failed`（重试用尽，给「重试」按钮和最后一次失败原因）。只挂一条 `navigator.onLine` 红条不算：它只说明网卡状态，不回答「我刚才那笔到底交上去没有」。\n\n**状态看不见时，用户会用重复点击替你做幂等。** 60 次提交里 24 次发生在断网：无任何提示时用户平均按 3 次，得到 108 次尝试、108 行、**48 行重复**；把队列状态显示出来（「已离线保存，待同步 3 条」）再加一个明确的「失败·重试」按钮，同样 24 次离线提交只产生 62 次尝试、60 行、**0 重复**——多出的 2 次是用户主动重试，被幂等键去重。差别是 48 行脏数据与 0 行，也是「后台多出几张小票」与「一张不多」的差别。\n\n**可见性和队列是同一件事的两面。** 有队列却不显示队列，等于把「成功了吗」丢给用户猜；显示队列但队列不持久，刷新一次「待同步 3 条」归零，用户会以为已经同步完。所以条数要从 IndexedDB 读、跨刷新保持，进度由页面侧的 flush 循环或 SW 用 `postMessage` 推回；失败态必须带原因（超时／409／权限），否则「重试」只是让用户再赌一次。\n\n**真实会犯的错误：只在按钮上转圈，失败弹一句「网络错误」，既不存本地也不给重试入口。** 形态是用户重填 2~3 遍、后台出现同一张工单的 2~3 个副本，数据就是那 48 行重复。为什么容易发生：提交被当成一次性的网络调用（`await fetch` 成功即完成），而不是「先落本地、再排队、再确认」的三段式——三段式要多写一个队列和一套状态，而单机在线测试里两者没有区别。",
+      "code": "// MODEL ONLY: submission attempts under two UI policies. No navigator.onLine, no push.\nconst pad = (s, n) => String(s).padEnd(n);\nconst SUBS = 60;\nconst OFFLINE_SUBS = 24;\nconst BLIND_TAPS = 3;\nconst MANUAL_RETRY = 2;\n\nconst blind = {};\nblind.attempts = (SUBS - OFFLINE_SUBS) * 1 + OFFLINE_SUBS * BLIND_TAPS;\nblind.rows = blind.attempts;\nblind.dupes = blind.rows - SUBS;\n\nconst shown = {};\nshown.attempts = SUBS + MANUAL_RETRY;\nshown.rows = SUBS;\nshown.dupes = 0;\n\nconsole.log(pad(\"policy\", 34) + pad(\"attempts\", 10) + pad(\"rows\", 7) + \"duplicate rows\");\nconsole.log(pad(\"no status indicator\", 34) + pad(blind.attempts, 10) + pad(blind.rows, 7) + blind.dupes);\nconsole.log(pad(\"queued badge + retry button\", 34) + pad(shown.attempts, 10) + pad(shown.rows, 7) + shown.dupes);\nconsole.log(\"\");\nconsole.log(\"offline submissions: \" + OFFLINE_SUBS + \" of \" + SUBS);\nconsole.log(\"extra payload sent by blind tapping: \" + (blind.rows - shown.rows) + \" rows\");\nconst STATES = [\"online\", \"offline\", \"syncing\", \"failed\"];\nconsole.log(\"states the UI has to show: \" + STATES.length + \" (\" + STATES.join(\"/\") + \")\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "四种状态都要有文案，失败态必须带原因（超时／409／权限）。",
+        "队列条数从 IndexedDB 读，跨刷新保持一致，别存内存。",
+        "同步进度用消息通道推回页面，不让用户猜「现在到哪了」。"
+      ],
+      "pitfalls": [
+        "只在按钮上转圈，失败弹「网络错误」，结果就是 48 行重复。",
+        "红条只读 navigator.onLine，它不回答「这笔交上没」。",
+        "「待同步」计数存在内存里，刷新即归零，用户以为同步完了。"
+      ]
+    }
+  ]
+}

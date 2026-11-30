@@ -1,0 +1,101 @@
+{
+  "kp_id": "D4.2.1.004",
+  "sections": [
+    {
+      "title": "概念：关键渲染路径是什么、由哪几部分组成",
+      "body": "关键渲染路径（critical rendering path）是从 HTML 字节到「第一帧可见内容」的那条最短串行链：链上每一环都必须等前一环完成，链外的一切（图片、异步脚本、首屏用不到的样式）都不在链上。它回答的是「首帧在等第几跳」，不是「这一页一共多少字节」。\n\n① 它解决的问题是让「首屏慢」有一个可数的量。没有这条链，三笔账算不清：同一批资源两种摆法，A 全部同步、发 220 单元字节，可交互 218；B 关键内联加 `defer`、发 108，可交互 80——字节差一倍，时点差 138。把 A 的字节砍一半只省约 90；把三条第三方挪出解析路径，提前的却是 138。判据可以导出：给你一份页面，你能列出首帧必须等的资源清单、数出串行跳数、并指出每一跳还剩多少可压缩的余地。模型里 A（全部同步塞进 head）解析被阻塞 218 单元，其中 180 是下载等待——算上 HTML 自己那一跳共五跳串行，每跳各等一次往返。\n\n② 最小构成四件：\n1. **关键资源**（critical resources）：会挡住这条链的资源，只有两类——阻塞渲染的样式表（缺 CSSOM 就不敢画第一帧）和阻塞解析的同步脚本（解析一停，DOM 后半段不存在，渲染跟着停）。图片、`defer` / `async` 脚本、`display:none` 的图片都不算关键资源。\n2. **串行跳数**（hops）：链上必须依次等待的请求个数。每跳各付一次往返（RTT + 传输 + 执行），并行下载不叠加、串行等待才叠加，所以跳数是这条链上最硬的那笔钱。\n3. **首屏必需集合**（first-screen required set）：为了画出视口内那一块真正需要的样式规则、字体与首屏 DOM 节点。它的用处是判「某资源算不算关键」——不在这个集合里的，再小也不该上链。\n4. **各环节可压缩的余地**：下载（压缩体积、缓存、更近的节点）、解析（内联关键 CSS 少一次往返、脚本移出路径少一跳）、执行（拆分、延后、降优先级）、绘制（减少首屏要光栅化的面积）。四条余地的量级差得很远：减跳通常远大于减字节。\n\n四件之外还要记两条阻塞关系：`CSS 阻塞渲染但不阻塞解析`——解析器照旧建 DOM，只是不敢在样式表到手前画第一帧；`同步脚本阻塞解析`，所以它连首帧一起挡（脚本是靠卡住解析间接卡住渲染的）。\n\n③ 边界三条。**关键路径 ≠ 总字节数**：两者不等价，一个量「一共发出去多少字节」，一个量「首帧前必须依次等几跳」。模型里 A 发 220 单元字节、B 只发 108，A 反而晚 138 单元可交互；把 A 的字节砍一半只省约 90，砍的是一跳里的体量，不是跳数。**关键路径 ≠ 加载时间**：`load` 事件等的是全部资源（含图片、含挂住的第三方），关键路径在首帧就结束；页面完全可以首帧很早而 `load` 很晚——给第三方加 120 单元超时，可交互仍是 80，最晚结束时刻被截在 120，不加超时则拖到 400。**它也不是渲染流程本身**：渲染流程讲的是链上每一步的内部结构（DOM、CSSOM、渲染树、布局、绘制），关键渲染路径讲的是这条链有多长、哪几跳能砍。\n\n④ 最小例子：解析 40 单元、关键内联脚本 8、主包下载 60 执行 20、三个第三方各下载 40 执行 6。A 全同步：解析被阻塞 218（下载等待 180 + 执行 38），字节 220。B 关键内联 + 主包 `preload` + 其余 `defer` / `async`：解析只被内联的 8 单元挡住，第 80 单元可交互，字节 108。同一批资源，链长从 5 跳降到 1 跳，可交互提前 138 单元——省下的不是字节，是等待的次数。",
+      "code": "'use strict';\n// Model only: one main thread, downloads may overlap, units are abstract.\nconst PURE = 40;          // parse work of the document itself\nconst INLINE = 8;         // exec cost of the critical inline script\nconst BUNDLE = [60, 20];  // download, exec\nconst TP = [[40, 6], [40, 6], [40, 6]];   // three third parties\n\n// A: everything sync in head; the html itself, the bundle and the three third\n// parties are five serial fetches, and every download lands on the parse.\nfunction allSync() {\n  const dl = TP.reduce((t, [d]) => t + d, BUNDLE[0]);\n  const exec = TP.reduce((t, [, e]) => t + e, BUNDLE[1]);\n  return { hops: TP.length + 2, blocked: dl + exec, interactive: dl + exec };\n}\n// B: critical inline, bundle preloaded, third parties deferred / async.\nfunction inlinePreload() {\n  const parseEnd = PURE + INLINE;\n  const bundleEnd = Math.max(parseEnd, BUNDLE[0]) + BUNDLE[1];\n  const tpEnd = Math.max(...TP.map(([d, e]) => d + e));\n  return { hops: 1, blocked: INLINE, interactive: Math.max(bundleEnd, tpEnd) };\n}\nconst pad = (s, n) => String(s).padEnd(n);\nconsole.log(pad('combo', 20) + pad('hops', 6) + pad('blocked', 9) + 'interactive');\nfor (const [name, r] of [['A all sync', allSync()], ['B inline+preload', inlinePreload()]]) {\n  console.log(pad(name, 20) + pad(String(r.hops), 6) + pad(String(r.blocked), 9) + r.interactive);\n}",
+      "codeLang": "javascript",
+      "tips": [
+        "先数跳数，再谈字节：preload 把等待的起点提前，defer 省的是一整跳。",
+        "首屏必需集合是判据：不在集合里的资源，无论多大都不该上链。",
+        "load 事件不是首帧指标；关键路径在首帧结束，load 可能晚得多。",
+        "样式表挡首帧不挡解析；同步脚本挡解析，所以它连首帧一起挡。"
+      ],
+      "pitfalls": [
+        "最常见的误解：以为「总字节少 = 首屏快」——字节与跳数是两套账，砍半字节常常只省一跳的一半。",
+        "最常见的误解：以为「所有 CSS 都是关键资源」——首屏不用的规则上了链，等于把首帧卖给非首屏内容。",
+        "最常见的误解：以为图片也在关键渲染路径上——img 不阻塞首帧绘制，它只影响 load。"
+      ]
+    },
+    {
+      "title": "从 HTML 字节到第一帧是一条串行链，链长决定首帧位置",
+      "body": "把这一串摊成时间线，最刺眼的是它们**相加**：DNS 不知道 IP 就没法连，连接没建立就发不出请求，服务端没吐字节就无处解析，CSSOM 没建完就不敢画第一帧。每一段的输入都是上一段的输出，所以链长是各段之和而不是最大值；优化动作只剩两种——**删掉一段**或**把某段变短**，「两件事同时做」在这条链上不成立。\n\n模型量出来的账（1 tick 是抽象单位，不是毫秒，也没有任何浏览器实测）：整条链 **28 tick**，网络段 21 tick（**75.0%**），建树、CSSOM、布局、绘制合计只有 7 tick（**25.0%**）；单段最大是 TCP + TLS 握手 6 tick（21.4%）。\n\n更要紧的是累积数：DNS、握手、服务端思考走完已经 15 tick——**超过一半的链长出现在第一个 HTML 字节到达之前**。那段时间里你把正文压 30%、标签砍一半，一个 tick 也省不下来，因为线上还没有你的字节。\n\n排序因此被链形决定：先删段（内联、延后、预连接），再缩短段（减字节、换字体格式），最后才轮到 CPU 段。反过来做，把布局从 2 tick 压到 1 tick。",
+      "code": "// MODEL ONLY: no browser, no rendering engine, no measured milliseconds here.\n// 1 tick = one abstract unit of latency. Every number below is a model parameter.\nconst LINK = { rtt: 3, kbPerTick: 30 };      // 30 KB of transfer per tick\nconst PAGE = { html: 60, css: 30 };          // KB\nconst t = (kb) => Math.ceil(kb / LINK.kbPerTick);\n\nconst SEG = [\n  [\"DNS lookup\", LINK.rtt],\n  [\"TCP + TLS handshake\", LINK.rtt * 2],\n  [\"server think (TTFB)\", LINK.rtt * 2],\n  [\"download HTML\", t(PAGE.html)],\n  [\"parse to first blocking CSS\", 1],\n  [\"download CSS\", LINK.rtt + t(PAGE.css)],\n  [\"build CSSOM\", 1],\n  [\"render tree\", 1],\n  [\"layout\", 2],\n  [\"paint first frame\", 2],\n];\n\nconst total = SEG.reduce((a, s) => a + s[1], 0);\nconst pad = (s, n) => String(s).padEnd(n);\nconsole.log(pad(\"segment\", 29) + pad(\"ticks\", 7) + pad(\"cum\", 7) + \"share\");\nlet cum = 0;\nfor (const [name, cost] of SEG) {\n  cum += cost;\n  console.log(pad(name, 29) + pad(cost, 7) + pad(cum, 7) + (cost / total * 100).toFixed(1) + \"%\");\n}\nconst wire = SEG[0][1] + SEG[1][1] + SEG[2][1] + SEG[3][1] + SEG[5][1];\nconst cpu = total - wire;\nconst maxSeg = SEG.slice().sort((a, b) => b[1] - a[1])[0];\nconsole.log(\"\");\nconsole.log(\"chain length (html byte -> first frame) -> \" + total + \" ticks\");\nconsole.log(\"network share -> \" + wire + \" ticks (\" + (wire / total * 100).toFixed(1) + \"%)\");\nconsole.log(\"cpu share    -> \" + cpu + \" ticks (\" + (cpu / total * 100).toFixed(1) + \"%)\");\nconsole.log(\"largest segment -> \" + maxSeg[0] + \" = \" + maxSeg[1] + \" ticks (\" + (maxSeg[1] / total * 100).toFixed(1) + \"%)\");\nconsole.log(\"[OK] 10 segments on one page\");",
+      "codeLang": "javascript",
+      "tips": [
+        "链长是加出来的，不是取最大：删掉一个环节省的是它自己的整段。",
+        "28 tick 里有 15 tick 花在第一个字节到达之前，这段靠改页面内容一分钱都省不下。",
+        "先删段再缩短段：网络段占 75%，把 CPU 段压到 0 也只换来四分之一。"
+      ],
+      "pitfalls": [
+        "盯着「布局 2 tick」做优化，却放着 6 tick 的握手和 4 tick 的 CSS 往返不动。",
+        "把串行链当成并行来估：实际首帧等的是最晚汇合的那一段，不是平均值。"
+      ]
+    },
+    {
+      "title": "关键资源的数量是加法项，并行与否决定它加在哪",
+      "body": "会挡住首帧的就几类：**样式表**（没有 CSSOM 不敢画）、**同步脚本**（停在解析器上）、**首屏字体**（文字要么等字形、要么先画备用字形），以及深埋在 body 或由 `@import` 引出、**发现得晚**的关键资源。数量不是问题，问题是它们**能不能重叠**。\n\n模型穷举了「n 个关键资源 × 并行与否」（BASE = 10 tick 是 DNS + 握手 + TTFB + 解析到第一次发现，HOP = 4 tick 是一个关键资源自己的往返）：n = 1 串行 14、并行 14，差 0；n = 2 差 4；n = 3 差 8；n = 6 时串行 **34** 对并行 **14**，差 **20 tick**，正好是 HOP × (n − 1)。所以「每多一个关键资源就多一段串行等待」只在**排不进同一条时间轴**时成立：并行时链长是 max()，恒定 14。\n\n并行也不免费：同源连接数有上限，同步脚本按定义一个跑完再跑下一个，样式表能并行下载但**建 render tree 只有一次汇合点**，最慢的那个决定汇合时刻。三个样式表并行 14 tick、写成链 22 tick，差 8 tick，就是横排与竖排的区别；再加一个同步脚本，20 tick 对 28 tick，差距还是 8。",
+      "code": "// MODEL: same page, only the resource count and the concurrency change.\nconst BASE = 10;   // DNS + TCP/TLS + TTFB + parse up to the first discovery\nconst HOP = 4;     // one critical resource: request + transfer, model ticks\n\nconst pad = (s, n) => String(s).padEnd(n);\nconsole.log(pad(\"critical resources\", 21) + pad(\"serial\", 8) + pad(\"parallel\", 10) + \"gap\");\nfor (let n = 1; n <= 6; n++) {\n  const serial = BASE + n * HOP;\n  const parallel = BASE + HOP;\n  console.log(pad(n, 21) + pad(serial, 8) + pad(parallel, 10) + (serial - parallel));\n}\nconsole.log(\"\");\nconst threeCss = BASE + HOP;                     // three sheets land together\nconsole.log(\"3 css in parallel -> \" + threeCss + \" ticks to have all css\");\nconsole.log(\"3 css as a chain  -> \" + (BASE + 3 * HOP) + \" ticks to have all css\");\nconsole.log(\"plus 1 sync script (2 ticks of execution) -> \" + (threeCss + HOP + 2)\n  + \" vs \" + (BASE + 3 * HOP + HOP + 2));\nconsole.log(\"gap between the two placements -> \" + (BASE + 3 * HOP + HOP + 2 - (threeCss + HOP + 2)));\nconsole.log(\"[OK] 6 resource counts + 1 mixed case\");",
+      "codeLang": "javascript",
+      "tips": [
+        "加一个关键资源的代价分两种算：能并排是 0，排不进同一条时间轴是整整一跳。",
+        "三个样式表并行 14 tick、串成链 22 tick，差别只来自横排还是竖排。",
+        "汇合点只有一个：render tree 等最慢的那个样式表，所以并行省等待、不省字节。"
+      ],
+      "pitfalls": [
+        "把「资源数」当硬指标去砍：5 个并行的小样式表并不比 3 个并行的大样式表更慢。",
+        "以为脚本也能并行：同步脚本按定义一前一后，往 head 里塞两个就多两跳。",
+        "用 @import 拆分样式表：拆出来的每一份都变成串行的一跳。"
+      ]
+    },
+    {
+      "title": "裁掉首屏路径上的每一段：五种手段各自的代价",
+      "body": "每个手段都要回答同一个问题：它删的是链上哪一段，删完之后代价跑到谁身上。基准链 41 tick，五种手段横着摆：\n\n- **内联关键 CSS** 删「发现 → 下载 → 建 CSSOM」一整段，41 → 37，首帧之后不补账；代价是 HTML 变大、样式无法跨页复用（第 4 节会看到它只净赚 3 tick）。\n- **非首屏 CSS 走 `media/onload`** 删一跳（6 tick，41 → 35），但成本被推迟：样式表晚到会让布局重算，账上追 4 tick；逻辑依赖 JS，脚本被禁用时**一张都不生效**。\n- **`font-display: swap`** 删 7 tick（41 → 34），把「等字形」换成「先画备用字形再换一次」，代价是 3 tick 重排，换回首屏文字立刻可读。\n- **首屏图预留宽高** 删 0 段——图片本就不在链上，它取消的是首帧之后那 4 tick 重排。\n- **preconnect** 只删握手 2 tick（41 → 39），前提是比资源被发现更早到达。\n\n只有内联和延后是**真少一段**，另外三个删的是「首帧之后的补账」。三项叠加（内联 + swap + preconnect）是 41 → 28，省 13 tick，可同步脚本 8 tick、首屏图 6 tick 都还在：裁剪是分轮次做的。",
+      "code": "// MODEL: one serial wait per on-path item. Costs are model ticks.\nconst BASE = 10;                      // DNS + TCP/TLS + TTFB + parse\nconst HOP = { discover: 1, handshake: 2, transfer: 3 };\nconst same = HOP.discover + HOP.transfer;                  // 4\nconst cross = HOP.discover + HOP.handshake + HOP.transfer; // 6\n\nconst base = BASE + same + cross + (cross + 2) + (cross + 1) + cross;\nconst p = (v, n) => String(v).padEnd(n);\n\nconst rows = [\n  [\"inline critical css\", same, 0],\n  [\"non-critical css via media/onload\", cross, 4],\n  [\"font-display: swap\", cross + 1, 3],\n  [\"width/height on first-screen img\", 0, 4],\n  [\"preconnect to the 2nd css origin\", HOP.handshake, 0],\n];\nconst combo = base - same - (cross + 1) - HOP.handshake;\nconsole.log(\"baseline chain -> \" + base + \" ticks\");\nconsole.log(p(\"measure\", 34) + p(\"cut\", 5) + p(\"frame\", 8) + \"paid after frame\");\nfor (const [name, cut, later] of rows) {\n  console.log(p(name, 34) + p(cut, 5) + p(base - cut, 8) + later);\n}\nconsole.log(\"\");\nconsole.log(\"inline + swap + preconnect -> \" + combo + \" ticks (saved \" + (base - combo) + \")\");\nconsole.log(\"[OK] 5 measures weighed against one baseline\");",
+      "codeLang": "javascript",
+      "tips": [
+        "先问它删的是哪一段，再问删完之后谁把这个成本接走：内联和延后真少一段，preconnect 与预留尺寸只删补账。",
+        "41 → 28 的三项叠加里仍留着 8 tick 的同步脚本和 6 tick 的首屏图：裁剪是分轮次的。",
+        "看起来最没用的「预留宽高」其实最稳：链长不变，但省掉首帧之后那次 4 tick 重排。"
+      ],
+      "pitfalls": [
+        "把 media/onload 当成纯收益：它追回 4 tick，而缺 noscript 兜底时禁用脚本的用户看到裸 HTML。",
+        "以为换了 font-display 就没有代价：字形换装那一下照样要重排，只是被挪到首帧之后。",
+        "给所有首屏图加 preload：图片不在链上，多一句只多一条抢带宽的请求。"
+      ]
+    },
+    {
+      "title": "减字节与减跳数不等价：优化口径随页面规模反转",
+      "body": "字节只缩短段内的**转移部分**，固定延迟（DNS、握手、TTFB、每个往返）不压缩——所以「减 30% 字节」与「缩短 1 段串行」谁更值钱，取决于这一页是带宽型还是延迟型。\n\n大页面（CSS 60 kB、JS 150 kB、字体 90 kB）基准 49 tick：减 30% 字节到 42（省 7），删一跳只到 46（省 3），字节赢。小页面（12 / 18 / 9 kB）基准 24 tick：减 30% 到 23（省 1），删一跳到 21（省 3），跳数赢。**同一组手段，结论反转**，因为固定延迟在小页占了大头。\n\n「删一跳」也不白拿：内联把字节搬进 HTML，20 kB 变 80 kB、转移从 2 tick 变 8 tick，省下的 9 tick 只有 3 是净赚——压缩能减 30%，搬家一分不减。\n\n位置决定收益：preconnect 落在 tick 0/1 省 4，落在 2~5 省 2，落在 6/7 省 0（连接早建好了，还白占一条）。preload 的收益等于「发现延迟」：JS 在 tick 2 被发现省 1 tick，hero 到 tick 8 才被发现省 7 tick，同一个标签差 7 倍。",
+      "code": "// MODEL: 10 KB per tick of transfer, fixed latency per hop. No browser measurement.\nconst KB = 10;\nconst HOPLAT = 3;      // discover 1 + handshake 2 for a cross-origin hop\nconst HANDSHAKE = 2;\nconst hop = (kb) => HOPLAT + Math.ceil(kb / KB);\nconst HU = 20;         // HTML KB already inside BASE\nconst BASE = 10;       // DNS 2 + TCP/TLS 4 + TTFB 2 + html transfer 2\n\nconst chain = (page, shrink, inlineCss) => {\n  const m = 1 - shrink / 100;\n  const cssKb = inlineCss ? 0 : page.css * m;\n  const htmlKb = inlineCss ? HU + page.css : HU;\n  const base = BASE - 2 + Math.ceil(htmlKb / KB);\n  const css = cssKb === 0 ? 0 : hop(cssKb);\n  return base + css + hop(page.js * m) + hop(page.font * m);\n};\n\nconst big = { css: 60, js: 150, font: 90 };\nconst small = { css: 12, js: 18, font: 9 };\nconst p = (v, n) => String(v).padEnd(n);\n\nfor (const [label, page] of [[\"big page\", big], [\"small page\", small]]) {\n  const b0 = chain(page, 0, false);\n  const b30 = chain(page, 30, false);\n  const one = chain(page, 0, true);\n  console.log(label + \": baseline \" + b0 + \" ticks\");\n  console.log(\"  -30% bytes        -> \" + b30 + \" (saved \" + (b0 - b30) + \")\");\n  console.log(\"  cut 1 serial hop  -> \" + one + \" (saved \" + (b0 - one) + \")\");\n}\nconsole.log(\"\");\nconst hops = [2, 6];   // parse tick at which a cross-origin hop is discovered\nconsole.log(p(\"hint lands at parse tick\", 25) + \"preconnect saved\");\nfor (let pos = 0; pos <= 7; pos++) {\n  let saved = 0;\n  for (const d of hops) if (pos < d) saved += HANDSHAKE;\n  console.log(p(pos, 25) + saved);\n}\nconsole.log(\"\");\nconsole.log(\"preload savings = discovery delay: js found at tick 2 -> \" + (2 - 1)\n  + \", hero found at tick 8 -> \" + (8 - 1));\nconsole.log(\"[OK] two metrics on two page sizes\");",
+      "codeLang": "javascript",
+      "tips": [
+        "先判断这页是延迟型还是带宽型，再决定这一轮砍字节还是砍跳数：大页面 30% 字节值 7 tick，小页面只值 1。",
+        "preconnect 只有比资源被发现更早落地才省：tick 6 之后写它等于零收益，还白占一条连接。",
+        "preload 的收益是「发现延迟」的差值，所以只适合深埋在 body、发现得晚的关键资源。"
+      ],
+      "pitfalls": [
+        "拿「删一跳」当净赚：内联把字节搬进 HTML，20 kB 变 80 kB，省下 9 tick 里 6 tick 又还回去。",
+        "在小页面上做压缩竞赛：基准 24 tick 的页面减 30% 字节只省 1 tick，删一跳省 3。",
+        "在 head 末尾加 preconnect：位置落在发现之后，收益是 0。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错：延后样式、全量内联、抢带宽的预加载",
+      "body": "**错误一：抄来 `media=\"print\" onload=\"this.media='all'\"` 却不写 `<noscript>` 兜底。** 模型里首帧 49 → 44（省 5 tick），样式表落地后又追回 4 tick，净赚 1；禁掉脚本再跑一遍，生效的样式表是 **0 of 1**——用户看到的是裸 HTML。\n\n**错误二：把「内联关键 CSS」做成「内联全部 CSS」。** 120 kB 全塞进 HTML，HTML 从 20 kB 涨到 140 kB，链 49 → 52，**净亏 3 tick**，而且每页重复下载、无法缓存。\n\n**错误三：给首屏之外的大图加 preload。** 400 kB 的 hero 和关键 CSS 抢同一条 10 kB/tick 的链路，CSS 的转移从 6 tick 涨到 46 tick，链 49 → 89（**+40**）。\n\n三种错在开发机上都测不出来：本地缓存命中、带宽充裕、脚本永远开着。",
+      "code": "// MODEL: three mistakes, each measured on the same abstract chain.\nconst KB = 10, HOPLAT = 3, HU = 20, BASE = 10;\nconst hop = (kb) => HOPLAT + Math.ceil(kb / KB);\nconst p = (v, n) => String(v).padEnd(n);\nconst page = { css: 60, js: 150, font: 90, allCss: 120 };\nconst baseline = BASE + hop(page.css) + hop(page.js) + hop(page.font);\n\n// 1) media=\"print\" onload=\"this.media='all'\" with no noscript fallback\nconst deferred = baseline - hop(page.css) + 4;\nconsole.log(p(\"mistake\", 40) + \"value\");\nconsole.log(p(\"media/onload: baseline\", 40) + baseline);\nconsole.log(p(\"media/onload: first frame\", 40) + deferred + \" (saved \" + (baseline - deferred) + \", then +4 later)\");\nconsole.log(p(\"media/onload: styled with js off\", 40) + \"0 of 1 sheets\");\n\n// 2) inlining ALL css instead of only the critical part\nconst htmlKb = HU + page.allCss;\nconst inlined = BASE - 2 + Math.ceil(htmlKb / KB) + hop(page.js) + hop(page.font);\nconsole.log(p(\"inline all css: html KB\", 40) + htmlKb);\nconsole.log(p(\"inline all css: chain\", 40) + inlined + \" (vs \" + baseline + \", +\" + (inlined - baseline) + \")\");\n\n// 3) preloading a 400 KB off-screen hero on a shared 10 KB/tick link\n// model assumption: the two transfers share the link, so ticks add up\nconst hero = 400;\nconst cssAlone = Math.ceil(page.css / KB);\nconst cssShared = Math.ceil((page.css + hero) / KB);\nconst withPreload = baseline - hop(page.css) + (HOPLAT + cssShared);\nconsole.log(p(\"preload 400 KB hero: css transfer\", 40) + cssAlone + \" -> \" + cssShared + \" ticks\");\nconsole.log(p(\"preload: chain\", 40) + withPreload + \" (vs \" + baseline + \", +\" + (withPreload - baseline) + \")\");\nconsole.log(\"[OK] 3 mistakes counted\");",
+      "codeLang": "javascript",
+      "tips": [
+        "任何「延后 CSS」的写法都配一句 noscript 兜底：省下的 5 tick 换不来一张裸 HTML 页面。",
+        "内联只做首屏用到的那部分，其余留在文件里走缓存；全量内联等于用 TTFB 换 CSSOM。",
+        "preload 只给深埋的关键资源，且先确认它不在链外——链外的资源预加载只会抢带宽。"
+      ],
+      "pitfalls": [
+        "复制 media/onload 片段时删掉 noscript 兜底，只测有 JS 的场景就上线。",
+        "把「内联关键 CSS」执行成「内联全部 CSS」，HTML 从 20 kB 涨到 140 kB。",
+        "给首屏之外的大图加 preload，在开发机上看不出问题，上线后首帧被推后 40 tick。"
+      ]
+    }
+  ]
+}

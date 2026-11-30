@@ -1,0 +1,102 @@
+{
+  "kp_id": "D4.1.4.002",
+  "sections": [
+    {
+      "title": "概念：重排与重绘是什么、由哪几部分组成",
+      "body": "重排（reflow，也叫布局 layout）与重绘（repaint，也叫绘制 paint）回答的是同一个问题：改一个属性之后，这一帧浏览器跑了哪几步、动了多少个盒子。两者是渲染流水线上相邻的两步，不是同一件事的两种叫法。判据：给你一条声明，你能不能说出它从哪一步开始失效、影响范围有多大。\n\n① 它解决的问题是给现象一套可判定的说法。没有阶段划分，性能问题只能靠“看起来卡不卡”判断，回归靠猜。有了划分，每条改动都能推出三条后果：这一步产出什么（几何、像素、还是帧）、输入范围有多大（整棵文档树、一块脏区域、一个层）、能否复用上一步的缓存。三条一摆，“hover 列表为什么掉帧”就有答案：改的是 padding，布局的输入是整棵树，输出是几百个盒子的几何，这一路上一格缓存都留不下。\n\n② 最小构成有四个阶段，另加两个决定代价的部件。样式重算（style recalculation）：把选择器匹配、层序和级联解成每个元素的 computed style（计算值），缓存是“元素到计算值表”。布局（layout，即重排）：由计算值算出每个盒子的几何——位置和尺寸，输入是整个文档树，输出是盒子几何表；几何被打脏，这一步与它后面的都要重跑。绘制（paint，即重绘）：把盒子的可见部分翻成绘制指令（填充、边框、阴影、文字），按脏区域（dirty rect，需要重画的最小矩形集合）工作，输出是指令列表与像素。合成（composite）：把已栅格化的层按各自的变换与不透明度拼成一帧，只有元素被提升成独立层（will-change、3D 变换或独立层）时，这一步才拥有自己的输入。两个附加部件：一是受影响范围（改一个节点的 width，该节点与整棵子树要重量，祖先链要重量，同一父级里排在它后面的兄弟要移动；contain: layout、绝对定位、固定尺寸约束可以把这条链截断）；二是脏区域与是否分层（决定重绘面积，也决定能否跳过布局直接走合成）。\n\n③ 边界。重排不等于重绘，重绘也不等于合成：重排产出几何，重绘产出像素，合成产出帧；几何变了必然带动后两步，反过来不成立——改 color 只重绘一块区域，不重排。第二个边界是“改一个属性不等于只跑一步”：四步的缓存逐级依赖，脏掉的那一步之后一律失效，所以改 width 付四步，改 color 付三步，改 transform 在已合层的元素上付两步。常说的“用 transform 就免费”只能省那两步，前提是元素已经在合成层上；没提升层时改 transform 不碰布局但要重绘，实际仍是三步。第三个边界：强制同步布局（forced synchronous layout，读几何信息迫使浏览器把挂起的样式与布局当场结清）不是第五个阶段，而是把布局从“帧末统一算”提前到“你读 offsetWidth、getBoundingClientRect、scrollTop 的那一刻”；读取本身不贵，贵的是写—读—写—读这个交错——同一批 200 个元素，交错写读是 200 次布局，读完再批量写只要 1 次。第四个边界：掉帧是结果而不是步骤，它可能来自重排、可能来自重绘面积过大，也可能来自主线程被别的任务占住；把掉帧都归给重排，会去优化错的那一步。\n\n④ 最小例子：同一条声明清单过一遍同一张表。width 从样式重算起跑，付四步；color 跳过布局，付三步；transform 在已合层的元素上只付两步（样式重算与合成），在没提升层的元素上要付三步（样式重算、绘制、合成）；而 height 从 0 到 auto 的“过渡”一步都不跑——没有中间值，从一开始就只是跳变。下面这段代码按“属性被哪一步消费”推出每条改动的步数与重绘面积，可以直接对照自己手上的属性。",
+      "code": "// A changed property is charged from the FIRST stage that consumes it: style\n// runs for every change, then only the stages the property actually feeds.\n// Reflow (layout) and repaint (paint) are two stages, not two words for slow.\nconst PIPELINE = {\n  layout: [\"style\", \"layout\", \"paint\", \"composite\"],\n  paint: [\"style\", \"paint\", \"composite\"],\n  composite: [\"style\", \"composite\"],\n};\nconst CONSUMED_AT = {\n  width: \"layout\", height: \"layout\", \"font-size\": \"layout\", top: \"layout\", display: \"layout\",\n  color: \"paint\", \"background-color\": \"paint\", \"box-shadow\": \"paint\", \"border-radius\": \"paint\",\n  transform: \"composite\", opacity: \"composite\",\n};\nfor (const prop of [\"width\", \"font-size\", \"color\", \"box-shadow\", \"transform\", \"opacity\"]) {\n  const run = PIPELINE[CONSUMED_AT[prop]];\n  console.log(prop + \" -> \" + run.join(\" > \") + \" (\" + run.length + \" of 4 stages)\");\n}\n// Model numbers: one 320x260 card inside a 1440x2000 viewport.\nconst VIEW_W = 1440, VIEW_H = 2000, DIRTY_W = 320, DIRTY_H = 260;\nconst ratio = (100 * DIRTY_W * DIRTY_H) / (VIEW_W * VIEW_H);\nconsole.log(\"[OK] one dirty rect covers \" + ratio.toFixed(1) + \"% of the viewport\");\nconsole.log(\"[OK] the same change through layout re-measures the whole flow first\");",
+      "codeLang": "javascript",
+      "tips": [
+        "先问这条属性在哪一步被消费：几何进布局，纯像素进绘制，transform 与 opacity 进合成。",
+        "四步的缓存逐级依赖，脏掉那一步之后全部失效：改一个属性从来不只跑一步。",
+        "读 offsetWidth、getBoundingClientRect 会把挂起的布局当场结清，交错的写读等于每个元素一次布局。",
+        "重排的大小由被牵动的盒子数决定，与改了几个属性无关；contain 与绝对定位能截断传播。"
+      ],
+      "pitfalls": [
+        "以为改 color 和改 width 代价差不多：一个付三步，一个付四步，而且后者的输入是整棵树。",
+        "把“掉帧”等同于“发生了重排”：掉帧也可能来自重绘面积太大，或主线程被别的任务占住。",
+        "在循环里逐个读几何再写回，以为只读不写就无害——读本身就会触发结清。"
+      ]
+    },
+    {
+      "title": "改一个属性，流水线只从头跑该跑的那几步",
+      "body": "渲染不是一步，是四步流水线：**样式重算**（style）→ **布局/重排**（layout）→ **绘制/重绘**（paint）→ **合成**（composite）。四步各有缓存：样式缓存每个元素算出的 computed style，布局缓存盒子几何，绘制缓存指令列表，合成缓存层纹理。改属性等于把其中一段缓存打脏，它后面的缓存必然跟着失效——所以「改一个属性」从来不只跑一步，而是从脏掉的那步一直跑到帧末。\n\n把 29 条常见声明按规则分一遍：17 条几何（width、height、margin、padding、top、font-size、line-height、display、position、float 等）从 style 起跑，四段全付；10 条绘制（color、background-color、border-radius、box-shadow、clip-path、filter 等）跳过 layout，付三段；2 条（transform、opacity）在已提升为合成层的元素上只付两段。于是「改一次要付几步」的分布是四步 17 条、三步 10 条、两步 2 条。\n\n注意两段的前提：元素必须已经在合成层上（will-change、3D 位移或独立层）。没提升层时改 transform 依旧不碰布局，但要重绘，实际付三段——「用 transform 就免费」是个半真半假的说法，免费的前提是你把它放上了合成层。\n\n为什么这样设计：布局的输入是整个文档树，代价按盒子数计；绘制只按受影响区域的像素计；合成按层数计。把便宜的属性安排成不碰布局，是让高频交互避开最贵的那一段。也正因为这样，用 top/left 做拖拽等于每帧主动交一份全量布局账单，而同样的位移改用 transform 只付两段——视觉几乎一样，账单差了一整个布局。",
+      "code": "// Model, not measurement: this machine has no DOM. The table encodes the\n// invalidation rules of the pipeline stages, so the numbers are stage counts\n// implied by those rules -- not browser timings.\n// Cheapest stage a changed property can reach; everything after it is paid too.\nconst PROP = {\n  width: \"layout\", height: \"layout\", \"min-width\": \"layout\", \"max-height\": \"layout\",\n  \"margin-left\": \"layout\", \"margin-top\": \"layout\", \"padding-top\": \"layout\",\n  \"border-top-width\": \"layout\", top: \"layout\", left: \"layout\", right: \"layout\",\n  bottom: \"layout\", \"font-size\": \"layout\", \"line-height\": \"layout\",\n  display: \"layout\", position: \"layout\", float: \"layout\",\n  color: \"paint\", \"background-color\": \"paint\", \"background-image\": \"paint\",\n  \"border-radius\": \"paint\", \"box-shadow\": \"paint\", \"outline-color\": \"paint\",\n  \"text-decoration\": \"paint\", visibility: \"paint\", \"clip-path\": \"paint\",\n  filter: \"paint\",\n  transform: \"composite\", opacity: \"composite\",\n};\nconst PIPELINE = {\n  layout:    [\"style\", \"layout\", \"paint\", \"composite\"],\n  paint:     [\"style\", \"paint\", \"composite\"],\n  composite: [\"style\", \"composite\"],\n};\nconst counts = {};\nfor (const stage of Object.values(PROP)) counts[stage] = (counts[stage] || 0) + 1;\nconst dist = {};\nfor (const [stage, n] of Object.entries(counts)) {\n  const steps = PIPELINE[stage].length;\n  dist[steps] = (dist[steps] || 0) + n;\n}\nfor (const stage of [\"layout\", \"paint\", \"composite\"]) {\n  console.log(stage + \" -> \" + counts[stage] + \" props -> \" + PIPELINE[stage].join(\" > \"));\n}\nconsole.log(\"[OK] props in table -> \" + Object.keys(PROP).length);\nconsole.log(\"[OK] stages per single change -> \" + JSON.stringify(dist));\nfor (const p of [\"width\", \"font-size\", \"color\", \"box-shadow\", \"transform\", \"opacity\"]) {\n  console.log(p + \" -> \" + PIPELINE[PROP[p]].length + \" stages\");\n}\n",
+      "codeLang": "javascript",
+      "tips": [
+        "先问这条属性在哪一步被消费：几何进布局，纯像素进绘制，transform/opacity 进合成。",
+        "四步的缓存逐级依赖：布局脏了，绘制与合成必然跟着重做。",
+        "做动画优先挑能落到合成的那两个属性，而不是先挑好写的那两个。"
+      ],
+      "pitfalls": [
+        "每帧改 background-color 做呼吸灯：省了布局，但整块区域每帧重绘，面积大时比 transform 贵。",
+        "以为改 width 只影响一个元素——布局的输入是整棵文档树。",
+        "用 top/left 做拖拽动画，每帧付四段；同一位移改 transform 只付二到三段。"
+      ]
+    },
+    {
+      "title": "读 offsetWidth 不是读一个数，是要求浏览器当场交作业",
+      "body": "浏览器把一帧内的写操作攒在队列里，等真正要画时才统一算。但 JS 一旦读取依赖布局的值（`offsetWidth`、`offsetHeight`、`scrollTop`、`getBoundingClientRect()`），它必须给出准确答案，于是只能把队列里挂起的样式与布局**当场 flush**。这一次 flush 就是一次同步布局，而且发生在 JS 执行中间：主线程被按在原地，先把账结了再往下走。\n\n坑在于 flush 之后树变干净，下一次写又把它弄脏。所以「写-读-写-读」交错，等于每个元素各要一次布局。同一批 200 个元素：交错写读是 200 次布局；先批量读完再批量写只要 1 次；折中按 10 组分批则是 10 次。读数本身并不贵——交错版本一次写两次读仍是 200 次布局、400 次读，第二次读直接命中刚算好的结果——贵的是**交错这个顺序**。\n\n放大源不止一处：读取发生在循环里，每轮读之前都有一次写，整条循环就变成「结算-改-结算」的锯齿。有些读还会触发样式重算而不是布局，比如读 `getComputedStyle()` 拿到尚未结算的值，同样要把挂起的样式先算出来。判断标准只有一条：这次读之前，树上有没有没结算的写。\n\n为什么这样设计：没人能预知你下一步要读什么，浏览器只能保守地把「读」理解为「现在就要」。它也没法替你重排读写顺序，因为读回来的值会改变后续逻辑，重排就改变了语义。这条约束是接口设计者在「正确性优先」下做的取舍，代价交给写代码的人自己承担。",
+      "code": "// Model, not measurement: the \"browser\" is a dirty flag plus a counter.\n// A layout-dependent read flushes pending style/layout work immediately and\n// every flush is one (synchronous) layout pass. Same 200 elements, same\n// writes, same reads -- only the ordering changes.\nclass Pipe {\n  constructor() { this.dirty = false; this.flushes = 0; this.reads = 0; this.writes = 0; }\n  write() { this.writes++; this.dirty = true; }      // schedule only, no flush\n  read() {\n    this.reads++;\n    if (this.dirty) { this.flushes++; this.dirty = false; }   // forced sync layout\n    return 0;                                                  // stand-in metric\n  }\n  frame() { if (this.dirty) { this.flushes++; this.dirty = false; } return this.flushes; }\n}\nconst N = 200;\nconst plans = {\n  \"interleaved w/r\": (p) => { for (let i = 0; i < N; i++) { p.write(); p.read(); } },\n  \"interleaved w/r/r\": (p) => { for (let i = 0; i < N; i++) { p.write(); p.read(); p.read(); } },\n  \"chunked 10 groups of 20\": (p) => {\n    for (let g = 0; g < 10; g++) {\n      for (let i = 0; i < 20; i++) p.read();\n      for (let i = 0; i < 20; i++) p.write();\n    }\n  },\n  \"read-all then write-all\": (p) => {\n    for (let i = 0; i < N; i++) p.read();\n    for (let i = 0; i < N; i++) p.write();\n  },\n  \"write-all then read-all\": (p) => {\n    for (let i = 0; i < N; i++) p.write();\n    for (let i = 0; i < N; i++) p.read();\n  },\n};\nfor (const [name, plan] of Object.entries(plans)) {\n  const p = new Pipe();\n  plan(p);\n  const total = p.frame();\n  console.log(name + \" -> layouts \" + total + \" -> reads \" + p.reads + \" -> writes \" + p.writes);\n}\nconsole.log(\"[OK] same 200-element batch -> worst 200 layouts, best 1\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "把布局读取当成一次交作业：它会把当前挂起的写全部结算掉。",
+        "读之前先问这个值能不能不读：缓存到变量，或挪到帧首统一读。",
+        "代价取决于读前面有没有未结算的写，而不是读了几次。"
+      ],
+      "pitfalls": [
+        "在 for 循环里读 offsetHeight 判断是否溢出或换行：200 个元素的列表就是一帧 200 次强制布局，而不是 1 次。",
+        "在 transitionend 里逐个元素读几何再写回，把 1 次布局放大成 N 次。",
+        "以为只读不写就无害——读本身就会触发结算。"
+      ]
+    },
+    {
+      "title": "重排的大小由被牵动的盒子数决定，不由改了几个属性决定",
+      "body": "重排的账单大小由**被牵动的盒子数**决定，跟改了几个属性无关。flow 布局里改一个深层节点的 width：该节点和它整棵子树要重量，祖先链要重量（它们的宽高可能跟着变），同一父级里排在它后面的兄弟要移动。给一棵 364 个盒子、每层 3 个分支、深 5 层的树，全部只改 1 个属性 width：改在叶子牵动 6 个盒子（1.6%），改在深度 1 牵动 202 个（55.5%），改在根上牵动 364 个（全树）。同一个属性、同一种改法，代价差 61 倍。\n\ntable 是另一种脾气：单元格宽高互相依赖，一列变宽要整表重新分配，8 列 50 行改一格等于 451 个盒子。contain: layout / content 把子树封成独立布局边界，外部改动到边界即停，同一改动缩到 1 个盒子。transform 动画在合成层上跑，0 个盒子被重量。\n\n为什么父级要重量：子元素变宽变高，父级的内容尺寸跟着变，一直传到最近的尺寸约束边界。所以把改动放进受 contain 或固定尺寸约束的子树里，能把传播链截断。还有一类改动天然便宜：position: absolute 的元素脱离 flow，改它不牵动兄弟——同样是改 width，固定定位元素比 flow 里的兄弟少整条兄弟链。\n\n真实场景：卡片列表 hover 时改 padding 让卡片「长高」，看着只动一张，实际整条列表的后续兄弟全部重排；此时改用 box-shadow（绘制层）或 transform: scale（合成层）视觉相近，代价差一到两级。选改动位置和选改动属性，比事后优化更管用。",
+      "code": "// Model, not measurement: cost is the number of boxes the engine must measure\n// again, derived from flow-layout invalidation -- not milliseconds.\nconst BRANCH = 3;\nconst DEPTH = 5;                                  // root at depth 0, leaves at 5\nfunction subtree(d) {                             // boxes from depth d down\n  let n = 0, level = 1;\n  for (let k = d; k <= DEPTH; k++) { n += level; level *= BRANCH; }\n  return n;\n}\nfunction relayoutNodes(d) {                       // one width change at depth d\n  const siblings = d === 0 ? 0 : (BRANCH - 1) * subtree(d + 1);\n  return d + subtree(d) + siblings;               // ancestors + subtree + later siblings\n}\nconst total = subtree(0);\nconsole.log(\"boxes in tree -> \" + total);\nfor (let d = 0; d <= DEPTH; d++) {\n  const n = relayoutNodes(d);\n  console.log(\"depth \" + d + \" -> \" + n + \" boxes -> \" + (100 * n / total).toFixed(1) + \"%\");\n}\nconst cells = 8 * 50;\nconst tableBoxes = cells + 50 + 1;                // cells + row boxes + table box\nconsole.log(\"[OK] table: 1 cell width change -> \" + tableBoxes + \" boxes\");\nconsole.log(\"[OK] same change behind contain: layout -> 1 box\");\nconsole.log(\"[OK] transform animation on a composited layer -> 0 boxes re-laid-out\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "选改动位置先看子树深度：越靠上的节点改动越贵。",
+        "table 的改动永远按整表算，长表格里别用单元格尺寸做交互反馈。",
+        "contain 是给确定不影响外部尺寸的子树装的保险丝。"
+      ],
+      "pitfalls": [
+        "hover 效果写成改 padding 或 height：看着只动一张卡，实际同父级后续兄弟全部重排，364 盒子的树里改在深度 1 就是 202 个盒子。",
+        "给内容尺寸驱动的元素加 contain: layout，它不再向外部报告尺寸变化，外部布局拿到旧值。",
+        "长表格里用单元格宽度做拖拽进度，每帧整表重排。"
+      ]
+    },
+    {
+      "title": "在 Performance 面板里认出这几次布局是谁付的账",
+      "body": "排查第一步不是猜，而是数。Performance 面板录一次交互，按事件看 `Layout` 出现几次：预期每帧 1 次，真出现 50 次就说明每个元素都被迫单独结算了一次。被强制的那次有几个特征：夹在 JS 调用栈中间、名字旁常带警告三角或 Forced reflow 提示、栈能一路追到你那行读操作。样式重算量过大时面板也会提示 recalculating style（例如一次改了上千个元素的 class）。\n\n同一批 50 个元素，两种写法的 trace 长得很不一样：交错写读录到 50 个 Layout 事件、全部是被强制的，一个帧末尾的自然布局都没有；改成批量写之后只剩 1 个事件，是被强制的那次消失、自然布局出现。所以「Layout 事件数」本身就是账本：它数的是结算次数，不是耗时。\n\n第二件武器是 LayoutShift：它把一帧里移动的盒子挑出来，用「影响面积占比 × 位移占比」打分。320×480 的抽屉从 top 120 变到 top 20、视口 1200×800：影响面积 0.193、位移 0.125，得分 0.024，并且分数归因到该盒子及其祖先链——归因结果直接告诉你谁在动布局。同一段位移若用 transform 在合成层里做动画，帧内不进布局，通常不计入 CLS。\n\n两个工具回答两个不同问题：Layout 事件次数回答「重排被放大了没有」，LayoutShift 归因回答「屏幕上谁在跳」。只看总时长会把 50 次小布局当成性能还行；只看 CLS 又会把位移问题误判成重排问题。录制前记得关掉 Paint flashing 之类的辅助开关，它们本身会改变重绘与合成行为。",
+      "code": "// Model, not measurement: no timing is invented. A recorder logs the events\n// the Performance panel would show plus the call site that forced each flush,\n// and a LayoutShift score uses the spec formula impact * distance.\nclass Recorder {\n  constructor() { this.dirty = false; this.events = []; this.sites = {}; }\n  write() { this.dirty = true; }\n  read(metric, site) {\n    if (!this.dirty) return;\n    this.dirty = false;\n    this.events.push(\"Layout(forced)\");\n    this.sites[site] = (this.sites[site] || 0) + 1;\n  }\n  frame() { if (this.dirty) { this.dirty = false; this.events.push(\"Layout(frame)\"); } return this.events; }\n}\nconst r = new Recorder();\nfor (let i = 0; i < 50; i++) { r.write(); r.read(\"offsetWidth\", \"sync() line 14\"); }\nconsole.log(\"interleaved 50 -> events \" + r.events.length + \" -> forced \" + r.events.filter(e => e === \"Layout(forced)\").length);\nconsole.log(\"attribution -> \" + JSON.stringify(r.sites));\nconst r2 = new Recorder();\nfor (let i = 0; i < 50; i++) r2.write();\nr2.frame();\nconsole.log(\"batched 50 -> events \" + r2.events.length + \" -> forced \" + r2.events.filter(e => e === \"Layout(forced)\").length);\nconst viewport = 1200 * 800;\nconst w = 320, h = 480, dy = 100;\nconst impact = (w * (h + dy)) / viewport;\nconst distance = dy / 800;\nconsole.log(\"[OK] shift score -> \" + (impact * distance).toFixed(3) + \" (impact \" + impact.toFixed(3) + \" * distance \" + distance.toFixed(3) + \")\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "先数 Layout 事件次数，再看时长：次数异常是结构问题，时长异常才可能是单次太重。",
+        "强制布局的栈里那一行往往是最无害的代码——读 offsetHeight 的那句判断。",
+        "CLS 高但 Layout 次数正常，说明问题在位移，不在重排。"
+      ],
+      "pitfalls": [
+        "只盯总耗时，把 200 次小布局当成性能还行。",
+        "录制时开着 Paint flashing，忘了它本身会改变重绘与合成行为。",
+        "把 LayoutShift 的分数归到动画本身，实际是动画改了会走布局的属性。"
+      ]
+    },
+    {
+      "title": "三段式提交：批量读、批量写、一帧只交一次账",
+      "body": "三段式的写法是：第一段把所有需要的测量一次做完并缓存进变量；第二段在 `requestAnimationFrame` 里把写操作集中提交；第三段交给浏览器在帧末做唯一一次布局与绘制。同一批 200 个元素：同步交错 200 次布局，批量读写 1 次，三段式 1 次。\n\n但 rAF 不是免死金牌：如果回调里写完又读一次做校验，布局次数从 1 变成 2；如果按 10 组分段写入，仍是 10 次。真正降本的顺序是「读→算→写」一次走完，rAF 只负责把写排到帧前，不让读在写到一半时插进来。\n\n它解决的问题是「交互逻辑本来就需要先量再改」：逻辑上绕不开顺序，物理上却不需要每量一个就改一个。代价是缓存会过期——写完再读必须重新 flush，所以三段式里最危险的一行就是「写完顺手读一下确认」。一个真实形态：拖拽排序时在 pointermove 里读每张卡片的 offsetHeight 算插入位，再改 style.top，150 张卡片一帧就是 150 次布局；把测量提到帧首、写入并进 rAF，同样的拖拽只剩 1 次。\n\n框架不会替你消除这种东西：React、Vue 的批处理合并的是状态更新与 DOM 写入的顺序，读写交错发生在你自己的回调里，框架看不见。三段式得手动分段，分段之后才谈得上虚拟列表、局部刷新这些更大的优化。",
+      "code": "// Model, not measurement: a per-frame flush engine. Reads force a layout only\n// while the tree is dirty; the frame end flushes once more. 200 elements again.\nclass Engine {\n  constructor() { this.dirty = false; this.layouts = 0; this.forced = 0; }\n  write() { this.dirty = true; }\n  read() {\n    if (!this.dirty) return;\n    this.dirty = false; this.layouts++; this.forced++;\n    return 0;\n  }\n  commit() { if (this.dirty) { this.dirty = false; this.layouts++; } }\n}\nfunction run(name, fn) {\n  const e = new Engine();\n  fn(e);\n  e.commit();\n  console.log(name + \" -> layouts \" + e.layouts + \" -> forced inside JS \" + e.forced);\n}\nconst N = 200;\nrun(\"sync interleaved\", (e) => { for (let i = 0; i < N; i++) { e.write(); e.read(); } });\nrun(\"sync batch read then write\", (e) => {\n  for (let i = 0; i < N; i++) e.read();\n  for (let i = 0; i < N; i++) e.write();\n});\nrun(\"three-phase: read now, write in rAF\", (e) => {\n  const cache = [];\n  for (let i = 0; i < N; i++) cache.push(e.read());\n  for (let i = 0; i < N; i++) e.write();          // the rAF callback\n});\nrun(\"rAF but verify after write\", (e) => {\n  for (let i = 0; i < N; i++) e.write();\n  e.read();                                        // one sanity read inside rAF\n  for (let i = 1; i < N; i++) e.write();\n});\nconsole.log(\"[OK] three-phase keeps 1 layout for 200 changed boxes\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "测量集中在 handler 开头，写入集中在 rAF，中间只做纯计算。",
+        "缓存只在写之前有效；写完再读等于放弃批处理。",
+        "rAF 只保证写入排在帧前，不保证不触发强制布局。"
+      ],
+      "pitfalls": [
+        "在 rAF 回调里写完立刻读回校验，批处理收益清零，1 次变 2 次。",
+        "把读写按 10 组分段提交，布局从 1 次变 10 次还以为优化了。",
+        "用 setTimeout(0) 代替 rAF 提交写入，时序与帧不同步，仍会与后续读取交错。"
+      ]
+    }
+  ]
+}
