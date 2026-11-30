@@ -2,6 +2,20 @@
   "kp_id": "D3.9.3.001",
   "sections": [
     {
+      "title": "概念：缓存与数据库一致性是什么、由哪几部分组成",
+      "body": "① 解决什么问题。加了缓存之后，同一份数据存了两个副本（缓存一份、库里一份），写的时候必然存在**一段两边不一样的窗口**。要解决的不是「能不能强一致」——那要读穿透或加锁——而是两件事：这个窗口有多宽，以及它会不会**永久**留下脏值。永久脏读最危险：它没有自愈路径，缓存里的旧值一直供人读，直到 key 被驱逐或过期，而热 key 可能永远不过期。\n\n② 最小构成。四部分：\n- **缓存条目**：key 到 value 的映射，带 TTL（time to live，这条还能活多久）。\n- **回源**：缓存未命中（miss）时去数据库查，查完把结果写回缓存。这一整套叫 Cache-Aside（旁路缓存），读写两遍动作都由应用自己编排。\n- **写路径的两次动作**：写库、失效缓存（删 key 而不是更新 key，让下一次读自己回填）。这两步的顺序决定窗口形状。\n- **失效延迟**：写完多久才删 key，以及删失败后的重试与补偿。\n\n③ 边界。先删缓存再写库，窗口宽度等于写库耗时：删发生在写之前，这段里每个读都会把库里的旧值回填，之后再没有删除来收拾它。先写库再删缓存，窗口是「回源耗时 − 删缓存延时」：回源比删除快，窗口为负才真正关上；冷 key 上回源慢于删延时，照样永久脏。它也管不到：会话一致性（读到自己刚写的值）、删缓存失败后的补偿（双删、订阅 binlog 都算补丁而不是消除）、强一致（那要读穿透到库或分布式锁）。\n\n④ 一个最小例子。事件模拟，每个配置 2000 轮；写库占 8 tick（模拟时间的一格）、写完后隔 8 tick 删缓存、回源 4 tick。先删缓存再写库：永久脏读 375/2000 = 18.75%，把回源拉到 12 tick 仍是 18.75%——窗口由写库耗时决定，与回源快慢无关。先写库再删缓存、热 key：永久脏读 0/2000，只剩 375 次（18.75%）瞬时脏读，下一轮读就自愈。先写库再删缓存、冷 key 且回源 12 tick（慢于 8 tick 的删延时）：永久脏读重新出现，191/2000 = 9.55%；回源 4 tick 时为 0。",
+      "tips": [
+        "删 key 而不是更新 key：更新会把并发写的顺序搅乱，删只是让下一次读回填，窗口更短。",
+        "记录删缓存失败次数与 key 的剩余 TTL，脏条目的过期窗口就是脏读的窗口。",
+        "冷 key 的回源要加单飞（single-flight，同一 key 只允许一个请求去查库），否则慢回源会把窗口拉宽。"
+      ],
+      "pitfalls": [
+        "把「先删缓存再写库」当标准写法：窗口等于写库耗时，18.75% 的读会永久留下旧值。",
+        "以为「先写库再删缓存」零窗口：回源慢于删延时，冷 key 上照样 9.55% 永久脏。",
+        "删缓存失败只打日志，不重试也不缩短 TTL，把脏值全交给自然过期兜底。"
+      ]
+    },
+    {
       "title": "先删缓存再写库，脏窗口就是一次写库的耗时",
       "body": "Cache-Aside 的读路径是 `cache.get` → 未命中 → 查库 → `cache.set`；写路径只有两种顺序，而它们留下的脏窗口完全不同。把两条路径放进同一条时间轴上跑事件模拟：写库占 8 tick、写完之后隔 8 tick 删缓存、读请求到达时刻随机、每个配置 2000 轮，只在缓存里写了旧值且之后再没人清掉时才算永久脏读。\n\n- **先删缓存再写库**：永久脏读 375/2000，也就是 18.75%；把回源耗时从 4 tick 拉到 12 tick，还是 18.75%。窗口宽度等于写库耗时——删发生在写之前，这段里每个读都会把库里的旧值回填进缓存，之后再没有任何一次删除来收拾它。\n- **先写库再删缓存，热 key**：永久脏读 0/2000，只剩 375 次瞬时脏读（18.75%），也就是写提交到删除之间那几毫秒读到旧值，下一轮读就自愈。\n- **先写库再删缓存，冷 key 且回源慢**：回源 12 tick 比删延时 8 tick 慢时，永久脏读重新出现，191/2000（9.55%）；回源 4 tick 时为 0。\n\n所以「先写库再删缓存」不是零窗口，它的窗口是**回源耗时减去删缓存延时**。回源比删除快，窗口才是负数（真正关上）；回源一旦比删缓存慢，冷 key 上照样永久脏。",
       "code": "# 两种更新顺序: 永久脏读的窗口到底有多宽\nimport random\n\nOLD = 'v1'\nNEW = 'v2'\nW = 8            # 写库(含 commit)占用 tick\nD = 8            # 写完之后隔多少 tick 才删缓存\nTRIALS = 2000\nLO, HI = -16.0, 24.0\n\n\ndef simulate(order, read_cost, warm, a):\n    # db 与 cache 的状态; cache 为 None 表示这条 key 不在缓存里\n    db = OLD\n    cache = OLD if warm else None\n    if order == 'del-write':          # 先删缓存, 再写库\n        t_del, t_commit = 0.0, float(W)\n    else:                             # 先写库, 再删缓存\n        t_commit, t_del = 0.0, float(D)\n    evs = [(t_commit, 0, 'commit'), (t_del, 0, 'del'), (a, 1, 'get')]\n    evs.sort()\n    out = None\n    i = 0\n    while i < len(evs):\n        t, pri, kind = evs[i]\n        i += 1\n        if kind == 'commit':\n            db = NEW\n        elif kind == 'del':\n            cache = None\n        elif kind == 'get':\n            if cache is not None:\n                out = cache\n            else:\n                out = db                      # 回源的快照看这一刻的库\n                evs.append((t + read_cost, 2, 'set:' + out))\n                evs.sort()\n        else:\n            cache = kind[4:]\n    return out, cache, t_commit\n\n\ndef run(name, order, read_cost, warm, seed=7):\n    rnd = random.Random(seed)\n    perm = trans = miss = 0\n    for _ in range(TRIALS):\n        a = rnd.uniform(LO, HI)\n        out, cache, t_commit = simulate(order, read_cost, warm, a)\n        if out == OLD and a >= t_commit:\n            trans += 1\n        if cache == OLD:\n            perm += 1\n    print('%-26s 永久脏读 %5d/%d (%5.2f%%)  瞬时脏读 %5d  末态脏率 %.2f%%'\n          % (name, perm, TRIALS, 100.0 * perm / TRIALS, trans,\n             100.0 * perm / TRIALS))\n\n\nprint('写库耗时 W=%d tick, 删缓存延时 D=%d tick, 读请求到达时间窗口 [%d,%d]'\n      % (W, D, LO, HI))\nrun('先删缓存+再写库 R=4 热key', 'del-write', 4, True)\nrun('先删缓存+再写库 R=12 热key', 'del-write', 12, True)\nrun('先写库+再删缓存 R=4 热key', 'write-del', 4, True)\nrun('先写库+再删缓存 R=12 热key', 'write-del', 12, True)\nrun('先写库+再删缓存 R=4 冷key', 'write-del', 4, False)\nrun('先写库+再删缓存 R=12 冷key', 'write-del', 12, False)\n",

@@ -2,6 +2,20 @@
   "kp_id": "D1.11.001.001",
   "sections": [
     {
+      "title": "概念：SQL 基础查询是什么、由哪几部分组成",
+      "body": "问题：想知道「哪些员工的年薪超过 10 万、按金额从高到低取前两个」，交给程序做就要靠 `fetchall()` 把整张表搬进内存、写 for 循环筛、再自己排序——10 万行表就是 10 万次对象构造加一遍 O(n log n) 排序。基础查询把这套动作压成一句声明式语句：你只描述**要哪些列、从哪张表、留哪些行、怎么排、取几条**，「怎么找」交给优化器——它可能走索引、可能顺序扫。这就是它的价值：把「怎么做」从调用点拿走，让同一句 SQL 在数据量涨 100 倍时还能被重新选一次路径。\n\n最小构成，逐个部件说职责：\n- **`SELECT` 列表（投影）**：决定输出有哪些列、每列怎么算（`salary * 12`、`CASE WHEN`）。它只决定列的宽度与内容，不决定行的数量。\n- **`FROM`**：决定候选行的来源，可以是一张表、一个 `JOIN` 组合、或括号里的派生表（派生表必须给别名）。\n- **`WHERE`**：逐行判真假，只放行结果为 TRUE 的行。它用**三值逻辑**：`NULL = 5` 得 UNKNOWN，既不是真也不是假，行被丢掉——这就是「`WHERE` 里的 NULL 不命中」的出处。\n- **`ORDER BY`**：唯一能对输出顺序作出保证的部件。没有它，引擎可以按任意顺序返回。\n- **`LIMIT` / `OFFSET`**：截断输出行数；`OFFSET` 表示先丢掉前 n 行。\n- **逻辑执行顺序**：`FROM → WHERE → SELECT → ORDER BY → LIMIT`。书写顺序把 `SELECT` 摆最前，这个错位决定了别名能不能在 `WHERE` 里用。\n\n边界，说清它管不到的地方：\n- **没有 `ORDER BY` 就没有顺序保证**：加个索引就可能换顺序，翻页会重复或漏行。\n- **`WHERE` 里不能写聚合函数**：分组还没发生，没有 `count(*)` 可筛。\n- **查询语句不改数据**：写走 `INSERT` / `UPDATE` / `DELETE`，别指望读语句带副作用。\n- **`LIMIT` 不带 `ORDER BY`** 是「随便取几条」，不是「前几条」。\n- **`OFFSET` 的成本随页码线性涨**：`OFFSET 100000` 要先数完前 10 万行。\n\n最小例子（具体数字）：5 行的 `emp` 表，salary 分别是 12000、9000、7000、7000、NULL。跑 `SELECT name, salary * 12 AS annual FROM emp WHERE salary > 8000 ORDER BY annual DESC LIMIT 2`：`FROM` 交出 5 行 → `WHERE` 里 7000 的两行得 FALSE、NULL 那行得 UNKNOWN，都丢掉，剩 2 行 → `SELECT` 把 salary 乘 12 得 144000 与 108000 → `ORDER BY` 排成 144000、108000 → `LIMIT 2` 全留。输入 5 行、输出 2 行，被砍掉的 3 行里有 1 行是三值逻辑砍的，不是数值比较砍的。",
+      "tips": [
+        "写查询前先按 `FROM → WHERE → SELECT → ORDER BY → LIMIT` 念一遍，别名能不能用在 `WHERE` 立刻有答案。",
+        "把「要哪些行」写成 `WHERE` 里的三值条件：`col = 'x'` 对 NULL 不成立，想让 NULL 也留下就显式写 `col IS NULL OR col = 'x'`。",
+        "要顺序就写 `ORDER BY`，并且把唯一键带上（`ORDER BY likes DESC, id`），否则并列行的顺序不保证。"
+      ],
+      "pitfalls": [
+        "以为 `SELECT` 里写的别名在 `WHERE` 里能用：标准不允许，sqlite 宽容、MySQL 报 `Unknown column`。",
+        "分页忘了 `ORDER BY` 唯一键，第二页重复第一页的行，看着像缓存问题。",
+        "拿 `LIMIT 10` 当「前 10 条」，顺序由引擎临时决定，索引一变结果就变。"
+      ]
+    },
+    {
       "title": "写的顺序不是执行的顺序",
       "body": "SQL 的逻辑执行顺序是 **FROM/JOIN → WHERE → GROUP BY → HAVING → SELECT（含别名与聚合）→ ORDER BY → LIMIT**，书写顺序却把 `SELECT` 摆在最前面。这个错位解释了一整类「这里为什么不能写」：\n\n- `WHERE` 在 `SELECT` 之前求值，别名还不存在，标准要求这里报错。\n- `ORDER BY` 在 `SELECT` 之后求值，所以别名与原始列名都能用。\n- `HAVING` 在分组之后、`SELECT` 之前，筛的是**组**；`WHERE` 筛的是**行**，跑在分组前，所以 `WHERE` 里不能写聚合函数——分组还没发生，没有 `count(*)` 可筛。\n\n移植陷阱：sqlite 比标准宽松，`WHERE` 里写别名居然能跑通（本节代码块实跑通过），搬到 MySQL 会报 `Unknown column 'annual' in 'where clause'`（本机无 MySQL，未经实跑）。",
       "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept TEXT, salary INTEGER);\nINSERT INTO emp (name, dept, salary) VALUES\n  ('ann','rd',12000), ('bob','rd',9000), ('cid','sales',7000),\n  ('dan','sales',7000), ('eve','sales',NULL);\n\n-- WHERE 在 SELECT 之前求值：这句能跑是 sqlite 的宽容，不是标准允许\nSELECT name, salary * 12 AS annual FROM emp WHERE annual > 100000;\n-- 实跑结果：ann|144000, bob|108000\n-- （MySQL 上同一句报 Unknown column 'annual' in 'where clause'，本机无 MySQL，未经实跑）\n\n-- ORDER BY 在 SELECT 之后求值：同一个别名这里合法，还能按它排序\nSELECT name, salary * 12 AS annual FROM emp ORDER BY annual DESC LIMIT 3;\n-- 实跑结果：ann|144000, bob|108000, cid|84000\n\n-- 先筛行（WHERE）、再分组、最后筛组（HAVING）\nSELECT dept, count(*) AS n, sum(salary) AS total\nFROM emp\nWHERE salary > 6000\nGROUP BY dept\nHAVING count(*) >= 2\nORDER BY dept;\n-- 实跑结果：rd|2|21000, sales|2|14000（eve 的 salary 是 NULL，先被 WHERE 去掉）\n\n-- 反例：HAVING 里写非聚合列，sqlite 拿组里某一行判断，别依赖\nSELECT dept, count(*) AS n FROM emp GROUP BY dept HAVING salary > 6000;\n-- 实跑结果：rd|2, sales|3",

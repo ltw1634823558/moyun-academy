@@ -2,6 +2,20 @@
   "kp_id": "D3.5.2.001",
   "sections": [
     {
+      "title": "概念：哈希与加盐是什么、由哪几部分组成",
+      "body": "① 解决什么问题：把一个任意长的输入压成一份固定长度的短摘要，让「两条数据是不是同一份」变成「两个 32 字节串是不是相等」，同时让这个变换不可逆——从摘要推不回原文。它不解决保密，解决的是**比对**与**校验**：口令怎么存、下载的文件有没有被改、消息有没有被篡改，都是这一件事。\n\n② 最小构成：哈希函数（SHA-256 的输出固定 256 bit = 32 字节，输入变一个字节输出全变）+ 输入的字节编码（同一口令用 UTF-8 和 UTF-16 编出的字节不同，摘要也不同）+ 盐（salt，每个账号一份、随机、16 字节、与摘要同库存储）+ 迭代次数（把一次哈希重复 N 次，人为把单次成本抬高）+ 可选的 pepper（一份不入库的密钥，对摘要再做一次 HMAC）。盐不是秘密，它只保证「同口令得不同摘要」；pepper 是秘密，它保证「只拿到库的人连猜得对不对都验不出来」。\n\n③ 边界：哈希不是加密——没有密钥，也就没有解密这条路，别指望把口令「解回来」。摘要定长意味着信息必然丢失，碰撞（两条不同输入得到同一摘要）在理论上永远存在，工程上只看构造一次碰撞要多少代价：MD5 与 SHA-1 的碰撞已被实际构造，口令与签名都不能再用。盐的边界是它只改桶数、不改单次速度：加盐后攻击者对每个账号各算一次，但每次仍是微秒级，所以还得配慢哈希（PBKDF2、scrypt、Argon2）。还有长度扩展：`H(secret + msg)` 这种拼接构造可以在不知道密钥的情况下续写出合法摘要，要认证必须用 HMAC，而不是裸哈希拼接。\n\n④ 一个最小例子：口令 `123456` 是 6 字节，配 16 字节随机盐，走 PBKDF2-HMAC-SHA256 迭代 600,000 次，得到 32 字节摘要；base64 编码后 44 个字符，和盐一起写进一行用户记录。两个账号用同一个口令，两份摘要没有一个字节相同，库里因此是 2 条互不相干的记录，攻击者的成本从「建一张表打全场」变成「每个账号一张表」。把迭代数从 600,000 降到 10,000，破解成本约降到 1/60，登录耗时也从 240 ms 量级降到 4 ms 量级：这笔账两头一样沉。",
+      "tips": [
+        "三个问题别混成一个：哈希回答「是不是同一份」，加盐回答「能不能一次命中一片」，慢哈希回答「一次算多贵」。",
+        "盐要唯一且够长（16 字节来自密码学随机源）；盐和摘要写进同一张表是正常设计，pepper 才是那个必须离开数据库的东西。",
+        "口令用慢哈希、请求签名用 HMAC：验一个请求的 HMAC 是微秒级，慢哈希是百毫秒级，差 6 万倍以上，别在热路径上放慢哈希。"
+      ],
+      "pitfalls": [
+        "把加盐当「已经安全」：加盐只把 1 张表变成 N 张表，单次仍是快哈希，6 位纯数字 10^6 个候选一秒内跑完。",
+        "用 `H(secret + msg)` 做消息认证：长度扩展攻击可以不做密钥就续写合法摘要，认证一律走 HMAC。",
+        "拿固定盐、用户 ID 或邮箱当盐：固定盐等于无盐，ID 可枚举、与账号一一对应，还挡不住跨库同口令比对。"
+      ]
+    },
+    {
       "title": "五个账号一份摘要：无盐哈希把一次破解变成批量破解",
       "body": "把口令存成 `sha256(password)`，比明文好，但它把「每个账号一道题」换成了「一张表通吃」。实测场景：500 个账号里 420 人用的就是 160 条弱口令中的一条，无盐时这 500 条记录只落下 **240 个不同摘要**，同一个摘要最多被 **3** 个账号共用。攻击者花 0.11 ms 建一张 160 行的表，一次遍历命中 **420/500**——84% 的账号同时失守，成本按「建表一次」摊销。\n\n因果链是：口令空间有限、人又复用口令，所以无盐哈希的破解成本是 `O(表大小)` 而不是 `O(账号数)`；表能离线建、能买现成的、能一次撞满整库。\n\n加 16 字节随机盐后 `sha256(salt + password)` 让同一口令得出不同摘要：500 条记录变成 **500 个不同摘要**，原来那张表命中 **0/500**。攻击者要拿回同样的 84%，必须对每个盐重建表——500 张表、80000 行、实测 59.1 ms，是单张表的 **548.3 倍**。盐没有让任何一道题变难，它取消了「买一次打全场」的折扣。",
       "code": "import hashlib, secrets, time\nfrom collections import Counter\n\ndef sha(pw, salt=b\"\"):\n    return hashlib.sha256(salt + pw.encode()).hexdigest()\n\nweak = [b + str(n) for b in (\"moyun\", \"admin\", \"test\", \"guest\") for n in range(2020, 2060)]\nusers = (weak * 3)[:420] + [secrets.token_hex(6) for _ in range(80)]\n\ndigests = [sha(p) for p in users]\nc = Counter(digests)\nprint(f\"users={len(users)} distinct_unsalted_digests={len(c)} max_same_digest={max(c.values())}\")\n\nt0 = time.perf_counter()\ntable = {sha(p): p for p in weak}\nms = (time.perf_counter() - t0) * 1000\nhit = sum(1 for d in digests if d in table)\nprint(f\"one table rows={len(table)} build={ms:.2f} ms -> cracked {hit}/{len(users)}\")\n\nsalts = [secrets.token_bytes(16) for _ in users]\nsalted = [sha(p, salts[i]) for i, p in enumerate(users)]\nprint(\"salted distinct digests:\", len(set(salted)),\n      \"same table hits:\", sum(1 for d in salted if d in table))\n\nt0 = time.perf_counter()\nrows = 0\nfor i in range(len(users)):\n    rows += len({sha(p, salts[i]) for p in weak})\nms2 = (time.perf_counter() - t0) * 1000\nprint(f\"rebuild per salt: tables={len(users)} rows={rows} time={ms2:.1f} ms cost_x={ms2/ms:.1f}\")",

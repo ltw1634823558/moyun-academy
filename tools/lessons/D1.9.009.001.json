@@ -2,6 +2,20 @@
   "kp_id": "D1.9.009.001",
   "sections": [
     {
+      "title": "概念：Rust Option 与 Result 是什么、由哪几部分组成",
+      "body": "① 解决什么问题。C 的返回值只有一条通道，「没有值」用 NULL、「出错」用 -1 混在一起，调用方不看就漏。Rust 把「有没有值」与「成没成功」收进两个枚举，让缺失和失败成为**类型的一部分**：函数返回 `Option<T>` 或 `Result<T, E>` 时，调用方拿不到 T 就必须显式 `match` 或显式忽略。\n\n② 最小构成。**两个枚举**：`Option<T> = Some(T) | None` 与 `Result<T, E> = Ok(T) | Err(E)`，变体本身携带数据。**组合子分两类**：改值的 `map` / `and_then` 与改失败的 `map_err` / `ok_or`。**所有权形态**：`as_ref` / `as_mut` 借出而不消耗，`take` / `replace` 把值换出来，`copied` / `cloned` 复制一份。**急切与惰性**：`unwrap_or(x)` 先算出 x，`unwrap_or_else(f)` 只在需要时才调用 f；`?` 是「提前返回 + From 转换」的语法糖。\n\n③ 边界。Option 不是错误类型：它没有原因、不能携带上下文；Result 也不是控制流，`?` 只在返回类型兼容的函数里可用。两者都不做日志、重试、超时，`unwrap` / `expect` 在 None / Err 上直接 panic。`Option<&T>` 借用指针表示，与裸指针同大小；`Option<i32>` 反而多 1 个判别字节。\n\n④ 一个最小例子。`\"42\".parse::<i32>()` 得 `Ok(42)`，`\"4x2\".parse::<i32>()` 得 Err；批量解析 1000 条、第 3 条是坏的，用 `collect::<Result<Vec<_>, _>>()` 在第 3 条就返回，结果 Vec 里 0 个元素；换成 `filter_map(|s| s.parse().ok())` 则跳过坏的那条，留下 999 个。",
+      "tips": [
+        "先问「缺值算不算错误」：算错误就用 Result 带上原因，不算就用 Option，别写 `Result<_, ()>` 假装。",
+        "链上多步时 `?` 比嵌套 match 短，但每一步的错误类型要用 `map_err` 或 `From` 对齐。",
+        "默认值昂贵时才用 `unwrap_or_else`，它把计算推迟到真正需要的那一刻。"
+      ],
+      "pitfalls": [
+        "把 Option 当错误类型传出去：调用方只看到 None，永远分不清是没数据还是解析失败。",
+        "以为 `?` 会自动补上下文：它只做类型转换，错误信息要靠 `map_err` 手动加。",
+        "在 `unwrap_or_else` 的闭包里再 unwrap 一次，panic 点从入口挪到了看似安全的兜底分支。"
+      ]
+    },
+    {
       "title": "组合子按两件事分工：改值，还是改失败",
       "body": "同章的「Rust 错误处理」已经把 `?` 与 `From` 的分工讲透，这里补它留下的空位：**不用 `?` 的那条路——组合子链**。\n\n判据只有两条：**这一步会不会失败**、**失败状态会不会换类型**。\n\n- `map` 只改成功值：`Ok(v)` 变 `Ok(f(v))`，`Err(e)` 原样传下去。它**签不出新的失败**，所以不该在里面写可能失败的解析。\n- `and_then` 接一个「返回 `Result` 的函数」：成功之后**还要再试一次**，失败立刻停。它是 `?` 的函数式写法。\n- `or_else` 只处理失败的那一半：`Err(e)` 进来，换一条路继续，返回的还是 `Result`。\n- `map_err` 只换错误：成功值一动不动，变的是失败的类型或文案，通常出现在层与层的边界上。\n\n**链式优于嵌套 `match`**：每个组合子只回答一件事，从上往下读就是数据流的顺序；写成嵌套 `match`，分支数按层相乘，`Err` 那条路要在每一层重写一遍，漏改一处就是静默的行为不一致。反过来，只有两个分支、只想写清「成功做什么、失败做什么」时，`match` 比一串组合子更直白——组合子是给**三步以上**的流水线用的。",
       "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：std::option::Option 的 map / and_then / or_else 文档；std::result::Result 的 map_err 文档\n\nfn parse_port(s: &str) -> Result<u16, String> {\n    s.trim().parse::<u16>().map_err(|e| format!(\"端口非法: {e}\"))\n}\n\nfn half_if_even(n: u16) -> Result<u16, String> {\n    if n % 2 == 0 { Ok(n / 2) } else { Err(format!(\"{n} 不是偶数\")) }\n}\n\nfn from_cache() -> Result<u16, String> {\n    Err(String::from(\"缓存未命中\"))\n}\n\nfn main() {\n    let mut raw = String::from(\" 8080 \");\n\n    let chained = parse_port(&raw)           // Result<u16, String>\n        .and_then(half_if_even)              // 成功之后还要再试一次\n        .map_err(|e| format!(\"配置层: {e}\"))   // 只换错误，值不动\n        .or_else(|_| from_cache())           // 失败换一条路\n        .map(|p| p + 1);                     // 只改成功值\n    println!(\"链式 = {chained:?}\");\n\n    // 同一逻辑写成嵌套 match：Err 分支要在每一层重写\n    let nested = match parse_port(&raw) {\n        Ok(n) => match half_if_even(n) {\n            Ok(h) => Ok(h + 1),\n            Err(e) => match from_cache() {\n                Ok(c) => Ok(c + 1),\n                Err(_) => Err(format!(\"配置层: {e}\")),\n            },\n        },\n        Err(e) => match from_cache() {\n            Ok(c) => Ok(c + 1),\n            Err(_) => Err(format!(\"配置层: {e}\")),\n        },\n    };\n    println!(\"嵌套 = {nested:?}\");\n\n    raw.push_str(\"9\");\n    println!(\"改后 raw = {raw:?}\");\n}\n\n// 预期输出：链式 = Ok(4041) / 嵌套 = Ok(4041) / 改后 raw = \" 8080 9\"\n// 依据：parse_port(\" 8080 \") -> Ok(8080)，half_if_even(8080) -> Ok(4040)，\n//   map_err 与 map 都不触发 or_else，最后一次 map 让 4040 变 4041",

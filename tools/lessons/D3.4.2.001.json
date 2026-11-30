@@ -2,6 +2,20 @@
   "kp_id": "D3.4.2.001",
   "sections": [
     {
+      "title": "概念：事务与 ACID是什么、由哪几部分组成",
+      "body": "一笔业务常常要改多处：从 A 账户扣 100、给 B 账户加 100，这是两条独立的写语句。如果第一条成功、第二条执行前机器掉电，钱就凭空消失；如果两笔转账并发跑，各自读到对方还没写完的中间值，可能把 1000 读成两个「还有 1000」，支出一起超过余额。事务（transaction）就是把多条语句包成一个「全做或全不做」的单位，再用四条性质把中间状态藏起来不被别人看见。\n\n最小构成是五个部件。①边界语句：BEGIN / COMMIT / ROLLBACK，提交之前所有修改只在事务内可见。②原子性 A（atomicity）靠 undo log（回滚日志，每次修改前先把旧值记下来，回滚时按逆序抄回去）。③持久性 D（durability）靠 redo log（重做日志，先把变更顺序写进日志再改数据页，即预写式日志 WAL，崩溃后按日志重放）。④隔离性 I（isolation）靠锁或快照（MVCC，多版本并发控制：给每行留历史版本，读的人拿自己那一版）。⑤一致性 C（consistency）不靠单独的部件，靠约束（主键、外键、CHECK）加上应用自己维护的不变量（比如两边余额之和恒定）。\n\n边界要说清楚。ACID 只覆盖一个数据库内、一个事务内的正确性：跨库、跨消息队列的一次业务需要两阶段提交或最终一致，事务管不到。长事务会让 undo 链越积越长、持有的锁越久，隔离性是用并发度换来的。建表改表这类 DDL 在多数数据库里隐式提交，包不住在事务里。而且四个字母的强度并不对等：A 和 D 是硬要求，I 是可调的档位（隔离级别），C 是业务自己必须守住的那部分。\n\n最小例子：账户 A 1000、B 0，转 100。事务里两条更新：A 减 100（旧值 1000）、B 加 100（旧值 0），undo log 记两条。若第一条执行完就被杀进程，重启回滚，读到 A 仍是 1000、B 仍是 0，两条一起消失。若两条都执行完并提交之后才掉电，redo log 重放两条，读到 A 900、B 100，和原来的 1000 对得上。而在这段时间里，另一个连接读到的永远是旧值 1000 与 0，看不见中间那一步。",
+      "tips": [
+        "把「读一批、算一算、写回去」整体放进一个事务，否则中间别人的提交会让你的写覆盖掉新数据。",
+        "事务里只留必须原子化的写语句，读配置、调外部接口、写日志全挪到 BEGIN 之前，缩短持锁时间。",
+        "验证提交/回滚别只读文档：把进程在提交前后各杀一次，看数据落在哪一边，这是最省事的自检。"
+      ],
+      "pitfalls": [
+        "自动提交模式下「读-算-写」三步各是一个事务，并发时凭空多出一行，测试环境复现不出来。",
+        "把外部 HTTP 调用包在事务里，对方偶发 3 秒超时，写锁就被持 3 秒，所有写请求排队超时。",
+        "以为回滚能把一切复原，却忘了 DDL 已隐式提交、或者已经发出的消息撤不回来。"
+      ]
+    },
+    {
       "title": "未提交的值从哪条缝里漏出来",
       "body": "`BEGIN` 之后别的连接读不到新值，靠的不是约定，是两层同时在挡：改动留在写连接自己手里（对方读到的是文件里的旧页），共享缓存模式下还有一层表级锁。实跑：写连接在事务内读到 `600`，另一连接仍是 `1000`；`ROLLBACK` 后双方都回到 `1000`，改成 `COMMIT` 另一连接才变 `600`。脏读几乎复现不出来——`PRAGMA read_uncommitted` 默认 `0`，置 `1` 普通连接也读不到未提交值，它只在 shared cache 上有意义。换成 `file:...?cache=shared` 之后写事务一开，另一连接连读都不行（`database table is locked`）；再把 `read_uncommitted` 置 `1`，它读到 `999`，回滚后又变回 `1000`。所以隔离性是快照一层、表锁一层，再加官方唯一能拆掉它们的 `read_uncommitted`，代价就是脏读。",
       "code": "import os, sqlite3, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"acid1_\")\ntry:\n    p = os.path.join(d, \"acct.db\")\n    w = sqlite3.connect(p, timeout=0.5, isolation_level=None)\n    r = sqlite3.connect(p, timeout=0.5, isolation_level=None)\n    w.execute(\"CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER)\")\n    w.execute(\"INSERT INTO acct VALUES (1, 1000), (2, 0)\")\n\n    w.execute(\"BEGIN\")\n    w.execute(\"UPDATE acct SET bal = bal - 400 WHERE id = 1\")\n    w.execute(\"UPDATE acct SET bal = bal + 400 WHERE id = 2\")\n    print(\"writer inside txn:\", w.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n    print(\"other conn inside txn:\", r.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n    w.execute(\"ROLLBACK\")\n    print(\"after ROLLBACK:\", r.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n\n    w.execute(\"BEGIN\")\n    w.execute(\"UPDATE acct SET bal = bal - 400 WHERE id = 1\")\n    w.execute(\"COMMIT\")\n    print(\"after COMMIT:\", r.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n\n    # 脏读的缝只在 shared cache 上存在\n    uri = \"file:\" + os.path.join(d, \"shared.db\").replace(os.sep, \"/\") + \"?cache=shared\"\n    a = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=0.5)\n    c = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=0.5)\n    a.execute(\"CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)\")\n    a.execute(\"INSERT INTO t VALUES (1, 1000)\")\n    print(\"read_uncommitted default:\", c.execute(\"PRAGMA read_uncommitted\").fetchone()[0])\n    a.execute(\"BEGIN\")\n    a.execute(\"UPDATE t SET v = 999 WHERE id = 1\")\n    try:\n        print(\"shared cache reader inside txn:\", c.execute(\"SELECT v FROM t WHERE id = 1\").fetchone()[0])\n    except sqlite3.OperationalError as e:\n        print(\"shared cache reader inside txn:\", e)\n    c.execute(\"PRAGMA read_uncommitted = 1\")\n    print(\"with read_uncommitted = 1:\", c.execute(\"SELECT v FROM t WHERE id = 1\").fetchone()[0])\n    a.execute(\"ROLLBACK\")\n    print(\"after ROLLBACK on shared cache:\", c.execute(\"SELECT v FROM t WHERE id = 1\").fetchone()[0])\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",

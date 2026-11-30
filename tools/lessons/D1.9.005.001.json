@@ -2,6 +2,20 @@
   "kp_id": "D1.9.005.001",
   "sections": [
     {
+      "title": "概念：Rust Trait 是什么、由哪几部分组成",
+      "body": "① 解决什么问题。「按名字排序」「打印成一行」「能当错误上抛」这类行为，要能被很多类型共享，又要能被泛型代码调用。没有 trait 只有两条路：给每个类型复制实现，或用运行时接口，前者是重复，后者多一层间接还要装箱。trait（一组方法签名加可选默认实现，多个类型各自实现）要的是「声明一次、多处实现、按需静态分派」。\n\n② 最小构成。四部件：**声明**，`trait Show { fn show(&self) -> String; }`，可带默认方法、关联类型（由实现方指定的类型占位）、关联常量与 supertrait；**实现**，显式写 `impl Show for Student`，没有隐式满足，孤儿规则（orphan rule）要求 trait 或类型至少 1 个属于本地 crate，否则 E0117；**分派方式**，静态靠单态化，`fn dump<T: Show>(x: T)` 对每个实参类型各生成 1 份代码，动态靠 `&dyn Show`，值变成胖指针（fat pointer，2 个机器字：数据指针加 vtable 指针）；**object safety**，方法不能带自己的泛型参数、不能返回 Self，否则 E0038。\n\n③ 边界。trait 不是继承：没有基类、没有字段；dyn 每次调用过 1 次 vtable 间接跳转，热路径更慢，但换来异构集合（同一个 Vec 放不同类型）；单态化放大代码体积，10 个实参类型就是 10 份；孤儿规则也挡住「给别人的类型实现别人的 trait」。\n\n④ 最小例子。`trait Show` 只有 1 个方法，Student 与 Score 各写 1 个 impl，共 2 个实现者。`fn dump_all<T: Show>(xs: &[T])` 被这 2 个类型各调 1 次，编译出 2 份代码、0 次间接；改成 `fn dump_all(xs: &[&dyn Show])` 只剩 1 份代码，但每个元素占 2 个机器字，每次 show 走 1 次 vtable 跳转。",
+      "tips": [
+        "要放进同一容器、不追零成本，用 &dyn Trait；要内联、要零间接，用泛型参数。",
+        "给 trait 加方法等于要求所有实现方都改，先确认它是行为契约而不是顺手的工具函数。",
+        "遇到 E0117 想给外部类型实现 trait，用 newtype 包一层，让类型变成自己的。"
+      ],
+      "pitfalls": [
+        "以为可以给外部类型实现外部 trait：孤儿规则不允许，除非用 newtype 包装。",
+        "把 dyn 放在热路径又抱怨慢：每次调用 1 次 vtable 间接跳转，还挡住了内联。",
+        "默认方法里写泛型参数或返回 Self，trait 立刻不再 object safe，dyn 报 E0038。"
+      ]
+    },
+    {
       "title": "显式声明与显式实现：孤儿规则把 impl 锁在两个 crate 之间",
       "body": "Go 里实现关系是**推出来**的（方法集对上就算），Rust 里是**写出来**的：少了 `impl fmt::Display for Money` 那一块，`Money` 就算有同名方法也不满足 `Display`。好处是可穷举：搜 `impl Display for` 能列出全部实现者；失败点也集中——签名写错，错误报在 impl 那一行。\n\n税收是孤儿规则：`impl` 只能写在 **trait 所在 crate** 或 **类型所在 crate**。给 `Vec<T>` 实现自己的 trait 合法；写 `impl std::fmt::Display for Vec<T>` 报 `error[E0117]`。\n\n它保的是 **coherence**：若两个 crate 都能给 `Vec<T>` 写 `Display`，下游同时依赖二者就有两份互斥实现，`format!` 该选谁无解。Rust 的 impl 是全局唯一字典，没有 Go 那种「谁先满足谁算」的余地。修法是 newtype 包一层，代价是多剥一层 `.0`。",
       "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：《The Rust Programming Language》第 10 章「Traits」；Rust Reference「Implementations」；rustc 错误索引 E0117\n\nstruct Money(i64);\n\ntrait Pretty {\n    fn pretty(&self) -> String;\n}\n\nimpl Pretty for Money {\n    fn pretty(&self) -> String {\n        format!(\"¥{}.{:02}\", self.0 / 100, self.0 % 100)\n    }\n}\n\n// trait 是本地的，所以给外部类型 Vec<Money> 写 impl 也合法\nimpl Pretty for Vec<Money> {\n    fn pretty(&self) -> String {\n        let mut out = String::new();\n        for m in self {\n            out.push_str(&m.pretty());\n            out.push(' ');\n        }\n        out\n    }\n}\n\n// 反例：外部 trait + 外部类型\n// impl std::fmt::Display for Vec<Money> {\n//     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n//         write!(f, \"{}\", self.pretty())\n//     }\n// }\n// error[E0117]: only traits defined in the current crate can be implemented\n//   for types defined outside of the crate\n\n// 修法：newtype 把类型变成本地的\nstruct Ledger(Vec<Money>);\n\nimpl std::fmt::Display for Ledger {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        write!(f, \"[{}]\", self.0.pretty())\n    }\n}\n\nfn main() {\n    let mut ledger = Ledger(vec![Money(1999), Money(5)]);\n    println!(\"{}\", ledger);\n    println!(\"{}\", ledger.0.pretty());\n    let drained = std::mem::take(&mut ledger.0);\n    println!(\"{}\", drained.pretty());\n}",

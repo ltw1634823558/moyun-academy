@@ -2,6 +2,20 @@
   "kp_id": "D3.15.9.001",
   "sections": [
     {
+      "title": "概念：进程状态转换是什么、由哪几部分组成",
+      "body": "① 解决什么问题。就绪、运行、阻塞三个状态之间的箭头很容易被背成「谁都能到谁」。要解决的是给每条边一个可核对的依据：**这一刻进程被哪个容器装着**。背下来的箭头解释不了「阻塞的进程为什么不能被调度器挑走」这类追问，因为它没有坐标；换成容器语言，每条边都变成一次「从哪个容器搬到哪个容器」。\n\n② 最小构成。四样。一、三个容器：runq（就绪队列）、cpu（同一时刻只装一个）、wait（阻塞表，值是它在等哪个事件）；二、调度器，把 runq 队头搬上 cpu；三、事件源（时间片用完、发起 IO、IO 完成）；四、(状态 × 事件) 的合法组合表：3 个状态 × 5 个事件 = 15 个组合，只承认 5 个，剩下 10 个必须拒绝。这 5 条边就是排序题的全部素材，也是「为什么不能乱配」的依据。\n\n③ 边界。三条。一、光看事件会把两个目的地混成一个：把事件粗化成「让出 CPU」，它同时指向 BLOCKED 与 READY——时间片到该回就绪队列，等 IO 该进阻塞表，粗化后两种都合法，判据当场失效。二、反向不成立：阻塞中的进程不在 runq，调度器挑不到它，必须先被「IO 完成」这类中断搬回 runq。三、哪条边都不能删：逐条删掉再穷举，基线 1 条合法顺序；删「创建完成→调度」或「磁盘中断→再调度」各剩 5 条，删中间的「调度→发起 read」或「发起 read→磁盘中断」各剩 10 条。\n\n④ 最小例子。三个进程 t0 创建完：runq=[1,2,3]、wait={}；t1 调度 1 上 cpu，runq=[2,3]；t2 进程 1 发起 read，wait={1:disk}、cpu 空着；t3 磁盘中断，1 回到 runq，runq=[2,3,1]；t4 再调度队头 2。四步账里没有一次「凭空」转换：每一步都对应某个容器少了一个、另一个多了一个。抄近道的版本把 t3 改成「磁盘中断→运行」（跳过就绪队列直抢 CPU），其余参数不动：正确版第 25 tick 全部结束、CPU 空转 1 tick、最长就绪等待 11 tick、抢占 0 次。",
+      "tips": [
+        "每一问都是「它在哪个容器里、在等谁」：答案只能落在 runq、cpu、wait 三者上，箭头自然出来。",
+        "事件要写细（时间片到、发起 IO、IO 完成）；粗成「让出 CPU」就同时指向两个目的地。",
+        "排序题做完用闭包校验：5 个点两两共 10 对，4 条边求闭包正好填满 10 对，才说明是全序。"
+      ],
+      "pitfalls": [
+        "把「阻塞」与「就绪」当成同一件事的两种说法：阻塞在 wait 表里等事件，就绪在 runq 里等 CPU，两者之间没有直接的边。",
+        "让阻塞中的进程直接上 CPU：它不在 runq，调度器根本挑不到；绕过就绪队列的写法会让最长就绪等待翻倍。",
+        "只记 5 条合法边、不记 10 个必须拒绝的组合：事件一粗化，两个目的地就连到一个格子里，配错也看不出来。"
+      ]
+    },
+    {
       "title": "三个状态是三个等待位置：进程此刻被哪个容器装着，决定了它能做什么",
       "body": "状态转换题最常见的做法是背箭头，可箭头本身没有依据。换成能核对的一问：这一刻进程被哪个容器装着？代码里就三个容器——`runq`（就绪队列）、`cpu`（同一时刻只装一个）、`wait`（阻塞表，值是它在等谁）。\n\n跑四步看账：t0 三个进程刚创建，`runq=[1, 2, 3]`、`wait={}`、`cpu=None`；t1 调度器 `popleft` 走 1 号，`runq=[2, 3]`、`cpu=1`；t2 1 号发起 read，被从 `cpu` 搬进 `wait`，`runq` 仍是 `[2, 3]`；t3 磁盘中断把 1 号搬回队尾，`runq=[2, 3, 1]`。四个时刻 `total` 都是 3——状态变化不产生也不消灭进程，只是换容器。\n\n这条不变量立刻判死两个写法：就绪队列里的人没有 CPU，无法发起任何操作，所以「就绪→阻塞」不存在；能进 `cpu` 的唯一入口是 `runq.popleft()`，而 `wait` 里的进程不在 `runq` 里，所以「阻塞→运行」也不存在。合法边是从数据结构读出来的，不是背出来的。",
       "code": "from collections import deque\n\nclass State:\n    def __init__(self, n):\n        self.runq = deque(range(1, n + 1))\n        self.wait = {}\n        self.cpu = None\n\n    def dispatch(self):\n        if self.cpu is None and self.runq:\n            self.cpu = self.runq.popleft()\n\n    def io_request(self, dev):\n        if self.cpu is not None:\n            self.wait[self.cpu] = dev\n            self.cpu = None\n\n    def io_done(self, dev):\n        ready = [p for p, d in self.wait.items() if d == dev]\n        for p in ready:\n            del self.wait[p]\n            self.runq.append(p)\n        return ready\n\n    def account(self):\n        return len(self.runq) + len(self.wait) + (0 if self.cpu is None else 1)\n\ndef dump(tag, s):\n    print(\"[%s] runq=%s wait=%s cpu=%s total=%d\"\n          % (tag, list(s.runq), dict(s.wait), s.cpu, s.account()))\n\ns = State(3)\ndump(\"t0 创建完成\", s)\ns.dispatch()\ndump(\"t1 调度器挑队首\", s)\ns.io_request(\"disk\")\ndump(\"t2 1 号发起 read\", s)\nprint(\"-- 三个状态各归谁管 --\")\nfor name, box, mover in ((\"READY\", \"runq\", \"调度器主动挑\"),\n                         (\"RUNNING\", \"cpu\", \"时钟中断 / 陷入\"),\n                         (\"BLOCKED\", \"wait\", \"设备中断服务程序\")):\n    print(\"%-8s 装在 %-5s 谁搬得动: %s\" % (name, box, mover))\nwoke = s.io_done(\"disk\")\ndump(\"t3 磁盘中断唤醒 %s\" % woke, s)\nprint(\"不变量: total 恒为 3, 换状态只是换了容器\")",

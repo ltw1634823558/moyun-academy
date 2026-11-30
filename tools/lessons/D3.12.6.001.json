@@ -2,6 +2,20 @@
   "kp_id": "D3.12.6.001",
   "sections": [
     {
+      "title": "概念：持续集成是什么、由哪几部分组成",
+      "body": "每个开发者本地都能绿，合并到一起就红——因为「集成」这件事发生得太晚，冲突与不兼容攒成一大坨。集成频率越低，一次要修的东西越多，修复成本随时间快速上升。CI（持续集成）的目标不是「有一条流水线」，而是把「集成后的整体是否可构建、可测试、可发布」变成一个每次提交都自动回答的问题：答案不是某个人说的，而是一次可复现的构建结果。\n\n四部分：① 触发器，什么事件启动一次运行：推送、PR 创建或更新、定时任务、手动；② 构建，在干净环境里从零取代码、装依赖、编译，产出可复现的构建物（同一个提交产出同样的东西）；③ 检查，测试、静态检查、类型检查、迁移校验，每一项独立给出通过或失败状态，而不是笼统一个「构建成功」；④ 门禁，把检查结果绑到合并权限上：必须全绿才能合。还有两个隐含要素：可用性（环境按需拉起、依赖缓存让反馈时间可控）与唯一性（每个提交的结果可被引用，重跑不产生含糊的结论）。\n\n边界有七类。① 被测对象是「合并后的结果」：两个分支各自绿，合起来一 import 就挂，所以 CI 要跑合并结果而不只是分支本身。② 不稳定（flaky）测试：同一个提交重跑三次结果不同，门禁就失去意义，必须隔离、标记、修复，而不是点重试。③ 反馈时间：单次超过 10 分钟，开发者就会绕过它（先合后查）；分层是常见解法，快检查压到 5 分钟以内，全量放到夜间。④ 缓存与污染：依赖缓存命中错版本、跑在上次留下的工作区，都会造出「只在 CI 上绿」的假阳性，干净环境是底线。⑤ 密钥与不可信输入：PR 来自派生仓库时不应拿到敏感密钥，权限要按触发来源分级。⑥ 资源与成本：每个 PR 都拉全量环境，成本可能压过收益，需要并发上限与超时。⑦ 只跑测试不跑构建：缺了「产物能生成」这一项，问题要到部署才暴露。\n\n一个三层的配置：每次推送跑静态检查（40 秒）加单元测试（3 分 20 秒），每个 PR 再加集成测试（11 分钟），每天 02:00 跑含端到端（38 分钟）的全量；门禁要求前两项必须绿才能合。度量数据：一周 60 个 PR，其中 7 个在合并后才发现问题（集成测试漏跑），把集成测试提前到 PR 阶段后降到 1 个；首轮失败率（同一个提交第一次跑就红）18%，修掉 3 个不稳定用例后降到 6%。",
+      "tips": [
+        "CI 的价值在「每次提交都回答同一个问题」，不在流水线有几个阶段。",
+        "反馈时间要压到 10 分钟以内，否则门禁会被「先合后修」绕过。",
+        "跑的是合并后的结果，不是分支本身，否则只测了「我这半边」。"
+      ],
+      "pitfalls": [
+        "只跑单测不跑构建与迁移，环境问题要到部署时才暴露。",
+        "用重试掩盖不稳定用例，通过率变成概率，门禁退化成抽奖。",
+        "让 CI 跑在带残留状态的机器上，得到「本地红、CI 绿」的假信号。"
+      ]
+    },
+    {
       "title": "被测对象是合并后的 tree：两个分支各自绿，合起来 import 就挂",
       "body": "Git 里「同一份代码」不是一个东西：每个提交指向一个 tree 对象，合并提交的 tree 是三方合并**新造**的第三个对象，哈希与两个父 tree 都不同。\n实测 4 提交的仓库：feat-a 把 `util.parse` 改名成 `parse_v2` 并同步改了自己的调用点；main 上新加 `report.py` 调 `parse`。合并前分别跑，两边都绿——feat-a 打印 `a`，main 的 `report.build([' A '])` 得 `['a']`。\n`git merge feat-a` 退出码 0、冲突文件 0：两边改的不是同一批行。可这个新 tree 一跑就是 `ImportError: cannot import name 'parse' from 'util'`，退出码 1，合并前后两个 tree 哈希 `same=no`。\n所以 CI 的目标不是「验证每个分支」，而是「对合并后的那个 tree 再跑一遍」：只测分支 tip，漏掉的正是唯一会进主干的组合状态。",
       "code": "set -u\nd=$(mktemp -d) || exit 1\ntrap 'cd /; rm -rf \"$d\" 2>/dev/null || true' EXIT\ncd \"$d\" || exit 1\ngit init -q -b main repo || exit 1\ncd repo || exit 1\ngit config user.email t@t.t\ngit config user.name t\ngit config core.autocrlf false\nmkdir app\nprintf 'def parse(s):\\n    return s.strip().lower()\\n' > app/util.py\nprintf 'from util import parse\\nprint(parse(\"  A  \"))\\n' > app/main.py\ngit add -A && git commit -q -m c0\n\ngit checkout -q -b feat-a\nprintf 'def parse_v2(s):\\n    return s.strip().lower()\\n' > app/util.py\nprintf 'from util import parse_v2\\nprint(parse_v2(\"  A  \"))\\n' > app/main.py\ngit commit -aq -m a1\n\ngit checkout -q main\nprintf 'from util import parse\\n\\n\\ndef build(rows):\\n    return [parse(r) for r in rows]\\n' > app/report.py\ngit add -A && git commit -q -m m1\n\necho \"[before merge] each branch on its own\"\ngit checkout -q feat-a\necho \"  feat-a: python app/main.py -> $( python app/main.py 2>&1 | tail -1 )\"\ngit checkout -q main\necho \"  main  : report.build    -> $( cd app && python -c \"import report; print(report.build([' A ']))\" 2>&1 | tail -1 )\"\n\nt0=$(git rev-parse main^{tree})\ngit merge feat-a -m merge -q\nmexit=$?\nconf=$(git diff --name-only --diff-filter=U | wc -l | tr -d ' ')\nt1=$(git rev-parse main^{tree})\necho \"[merge] exit=$mexit conflicted_files=$conf merge_parents=$(git cat-file -p HEAD | grep -c '^parent ')\"\necho \"[tree] pre_merge=$t0 merged=$t1 same=$([ \"$t0\" = \"$t1\" ] && echo yes || echo no)\"\n\necho \"[after merge] run the merged tree\"\ncd app\npython -c \"import report; print(report.build([' A ']))\" 2>err.txt\nrex=$?\necho \"  stderr: $( tail -1 err.txt | cut -c1-58 )\"\necho \"  exit=$rex\"\ncd ..\necho \"[graph] commits=$(git rev-list --count HEAD) files_in_head=$(git ls-tree -r --name-only HEAD | wc -l | tr -d ' ')\"\n",

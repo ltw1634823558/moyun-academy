@@ -2,6 +2,19 @@
   "kp_id": "D3.14.10.001",
   "sections": [
     {
+      "title": "概念：孤儿进程与 init 收养是什么、由哪几部分组成",
+      "body": "父进程可能比子进程先结束：短命启动器、守护化时连 fork 两次、父进程崩溃。如果父指针一断就没人给子进程收尸，它的退出码会永久丢失，PID 会被一直占着，系统里可能积累一堆无法回收的记录。收养机制就是给这件事兜底：父进程注销时，内核遍历它的 children 链表，把还活着的子进程改挂到一个一定会调用 wait 的进程名下，通常是 init（PID 1），也可以是最近的 subreaper。这样子进程照常跑，退出时仍有人取状态。\n\n最小构成五件：子进程 task_struct 里的 parent 与 real_parent 指针（父子关系只是指针，不是生死契约）；内核的改挂逻辑（退出路径里把 children 逐个挂到 init 或 subreaper，Linux 上大体是 forget_original_parent 一带）；收养者的 wait 循环（它必须有，否则改挂只是把僵尸挪个地方）；SIGCHLD 通知链（让收养者知道有孩子结束）；以及后代关系链表（children 与 sibling，用于整组遍历和信号投递）。subreaper 用 PR_SET_CHILD_SUBREAPER 注册，systemd --user、容器 init、tmux 都靠它。\n\n边界：孤儿是活着的进程，僵尸是已退出的进程，两者不能互相替代——孤儿要靠收养解决，僵尸只能靠取状态解决；父进程一死子进程不会自动被杀，除非整个进程组收到信号（终端关闭时的 SIGHUP、kill 传负 PID）；ppid 会变，不能缓存；容器里 PID 1 必须实现 wait，否则容器退出时满屏孤儿与僵尸（加 --init 就是干这个的）；Windows 没有 init 收养，改用 Job Object 的「随作业终止」来保证整组清理。\n\n最小例子（本机实测）：B 进程启动 C（一个睡 5 秒的进程）后立刻 sys.exit(0)。A 等 B 返回后再看 C：C 的 is_running() 仍是 True，ppid() 仍写着 B 的 PID（13984），但 pid_exists(13984) 已经是 False——父指针悬空；A 自己也不是 C 的父（ppid() 不等于 A 的 PID）。可见父进程亡故后，善后责任由操作系统层面接手，进程本身不受影响。",
+      "tips": [
+        "孤儿是活着的进程，僵尸是已退出的进程；前者靠收养解决，后者只能靠取状态解决，两者不能互相替代。",
+        "判断孤儿看 ppid 指向的那个 PID 还在不在进程表里，别只看 ppid == 1：有 subreaper 时父 PID 是那个 subreaper。",
+        "守护进程 daemon(0, 0) 本身就是「故意制造孤儿」的合法手段，判断它是设计还是故障，看后续有没有人收尸。"
+      ],
+      "pitfalls": [
+        "以为父进程一死子进程就会被内核杀掉：除非整个进程组收到信号（如终端 SIGHUP），否则子进程照跑。",
+        "把 ppid 当成稳定属性缓存下来：收养会改它，父进程一换值就变。"
+      ]
+    },
+    {
       "title": "父进程先消失，子进程不会被一起带走",
       "body": "父子之间没有「同生共死」这回事。父子关系只是子进程任务结构里的一个 `parent` 指针，外加一条用于发信号的链表；父进程退出时走的是**它自己**的注销流程：还资源、通知自己的父进程、把 children 逐个改挂到继任者名下。子进程的状态、页表、fd 一个字都没动，它继续跑。\n\n实测（本机，用同构的继承语义）：让 B 进程再启动一个 `sleep 5` 的 C，B 立刻 `sys.exit(0)`。A 等 B 返回后去看 C：`is_running()` 仍是 `True`，`ppid()` 仍是 B 的 pid，但 `psutil.pid_exists(ppid)` 返回 `False`——那个 pid 已经不存在了，C 的父指针**悬空**。\n\n悬空不会让 C 崩：进程不需要父进程活着才能跑，内核也不需要。真正缺的是**善后的人**——C 退出时谁取它的退出码、谁释放它那条记录。这里就是孤儿和僵尸分岔的地方：僵尸是「记录留下了、没人取」，孤儿是「人没了、记录还在写」。",
       "code": "import os, subprocess, sys, textwrap, time\nimport psutil\n\nSRC = textwrap.dedent(\"\"\"\n    import subprocess, sys\n    c = subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(5)\"])\n    print(c.pid, flush=True)\n    sys.exit(0)\n\"\"\")\n\nb = subprocess.Popen([sys.executable, \"-c\", SRC], stdout=subprocess.PIPE, text=True)\nc_pid = int(b.stdout.readline())\nb_pid = b.pid\nb.wait()                                  # A 只认得 B，认不得 C\ntime.sleep(0.1)\n\npc = psutil.Process(c_pid)\nprint(\"B pid\", b_pid, \"exit\", b.returncode, \"| C pid\", c_pid)\n# 实跑: B pid 13984 exit 0 | C pid 26128\nprint(\"C alive\", pc.is_running(), \"cppid\", pc.ppid())\n# 实跑: C alive True cppid 13984   <- 父 pid 正是刚退出的 B\nprint(\"cppid exists\", psutil.pid_exists(pc.ppid()), \"| A is parent\", pc.ppid() == os.getpid())\n# 实跑: cppid exists False | A is parent False   <- 父记录没了，C 也没判给 A\npc.kill()\npc.wait(timeout=5)\nprint(\"C alive after kill\", pc.is_running())\n# 实跑: C alive after kill False\ndel b\n",

@@ -2,6 +2,19 @@
   "kp_id": "D3.14.1.001",
   "sections": [
     {
+      "title": "概念：虚拟内存是什么、由哪几部分组成",
+      "body": "虚拟内存要解决的问题是：物理内存有限、又被多个进程共享，而程序不能直接按物理地址写代码。若程序直接用物理地址，三个基本需求全都做不到——隔离（一个进程写坏不该影响别人）、按需（地址可以先发、内存可以后给）、共享（同一份只读代码在多个进程里只占一份物理页）。虚拟内存把「地址」和「存储」解耦：CPU 发出的地址先由硬件翻译成物理帧号，翻译表由内核维护，于是同一串数字在不同进程里可以指向不同的物理页。\n\n最小构成有五件：页（page，固定大小的地址块，本机 mmap.PAGESIZE 实测 4096 字节）、页框（physical frame，同样大小的物理内存块）、页表（page table，把虚拟页号映射到页框号的数组，每一项叫页表项 PTE，含帧号、权限位与有效位）、MMU 与 TLB（MMU 是 CPU 里做翻译的部件，CR3 指向当前进程页表基址；TLB 是翻译结果的缓存）、缺页处理程序（PTE 无效时接管的那段内核代码）。外围还有三样记账：区域表（Linux 的 VMA、Windows 的 VAD，记录每段地址的权限与来源）、页框分配器、页文件（swap / pagefile，磁盘上的后备存储）。\n\n边界要划清：虚拟内存只保证「地址可用」，不保证「数据已在内存里」。三个量必须分开——保留（reserve，只发地址）、提交（commit，记账到页文件）、驻留（RSS 或工作集，真占物理页）。地址空间也有上限：x86-64 用户态常见 47~48 位可用（128~256 TiB 量级），提交受页文件大小约束，驻留受物理内存约束。它也不改善局部性，只提供「按页计价」的机制，命中率由访问模式决定。\n\n最小例子（本机 CPython 3.12 + Windows 11，用 psapi 计缺页）：匿名映射 1 GiB，也就是 262144 个 4 KiB 页，缺页只 +1、RSS +0.0 MB、提交 +2.0 MB——地址先给，钱后付；随后按 4096 字节步长把前 1 MiB 的 256 页各写 1 字节，缺页 +258、RSS +1.0 MB。1 GiB 的地址只花了约 2 MB 的账，这就是按页计价的意义。",
+      "tips": [
+        "判断占用看三个数：虚拟大小（保留）、提交（commit / PagefileUsage）、驻留（RSS / WorkingSetSize），三者可以差好几个数量级。",
+        "先确认页大小：Windows 用 GetSystemInfo 的 dwPageSize，Python 用 mmap.PAGESIZE，本机都是 4096。",
+        "匿名映射（mmap(-1, size)，POSIX 的 MAP_ANONYMOUS）不带文件，最适合观察「只发地址、不占内存」。"
+      ],
+      "pitfalls": [
+        "把虚拟大小当内存占用：任务管理器里「提交大小」与「工作集」是两列，混用会漏掉一个 reserve 了上百 GB 的进程。",
+        "以为 mmap 一定不占内存：碰满 1 GiB 时 RSS 会涨到 1024 MB，它只是推迟付款，不是免单。"
+      ]
+    },
+    {
       "title": "地址先给，钱后付：三层记账",
       "body": "同一个 `0x7ff...` 地址，在两个进程里是同一串数字，却指向完全不同的物理页。这不是巧合，而是虚拟内存的第一个目的：**每个进程一份独立地址空间**。越界写只打穿自己，内核也因此能把「地址」当成资源发出去，不必真有那么多物理内存。\n\n记账分三层，混了就全错：**保留**（把一段地址发给你）、**提交**（记账到页文件）、**驻留**（真占物理页，也就是 RSS / 工作集）。本机实测（PSAPI 的 `PageFaultCount` / `WorkingSetSize` / `PagefileUsage`）：匿名映射 1 GiB 之后，缺页只 +1，RSS +0.0 MB，提交只 +2.0 MB —— 地址先给，钱后付。再碰其中 1 MiB（256 个 4 KiB 页），缺页 +258，RSS +1.0 MB。\n\n1 GiB 是 262144 页。没有「页」这个计价单位，就没有「按需」这回事：要么一次给足（小脚本也得预留大地址段），要么自己拼物理地址（无法共享、无法回收、无法隔离）。反过来，一旦按页计价，新的成本项就出现了——缺页本身要钱，那是下一节的事。",
       "code": "import ctypes, ctypes.wintypes as w, mmap\n\nk32 = ctypes.windll.kernel32\nk32.GetCurrentProcess.restype = w.HANDLE          # HANDLE 是 64 位，不声明会被 ctypes 截断\npsapi = ctypes.WinDLL(\"psapi.dll\")\nS = ctypes.c_size_t\n\n\nclass PMC(ctypes.Structure):                      # PROCESS_MEMORY_COUNTERS，字段顺序不能改\n    _fields_ = [(\"cb\", w.DWORD), (\"PageFaultCount\", w.DWORD),\n                (\"PeakWorkingSetSize\", S), (\"WorkingSetSize\", S),\n                (\"QuotaPeakPagedPoolUsage\", S), (\"QuotaPagedPoolUsage\", S),\n                (\"QuotaPeakNonPagedPoolUsage\", S), (\"QuotaNonPagedPoolUsage\", S),\n                (\"PagefileUsage\", S), (\"PeakPagefileUsage\", S)]\n\n\npsapi.GetProcessMemoryInfo.argtypes = [w.HANDLE, ctypes.POINTER(PMC), w.DWORD]\n\n\ndef mem():\n    c = PMC()\n    c.cb = ctypes.sizeof(PMC)\n    ok = psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(c), c.cb)\n    assert ok, \"GetProcessMemoryInfo failed\"\n    return c.PageFaultCount, c.WorkingSetSize, c.PagefileUsage\n\n\nMB = 1024 * 1024\nf0, r0, p0 = mem()\nm = mmap.mmap(-1, 1024 * MB)                      # 保留 1 GiB 虚拟地址，一页物理内存都没给\nf1, r1, p1 = mem()\nprint(\"reserve 1GiB : faults +%d  rss +%.1f MB  commit +%.1f MB\"   # 本机实测 +1 / +0.0 / +2.0\n      % (f1 - f0, (r1 - r0) / MB, (p1 - p0) / MB))\n\nf2, r2, _ = mem()\nfor off in range(0, 1 * MB, mmap.PAGESIZE):       # 只碰 1 MiB = 256 页\n    m[off] = 1\nf3, r3, _ = mem()\nprint(\"touch 1MiB   : faults +%d  rss +%.1f MB\" % (f3 - f2, (r3 - r2) / MB))   # 实测 +258 / +1.0\nprint(\"pagesize=%d  pages in 1GiB=%d  pages touched=%d\"\n      % (mmap.PAGESIZE, 1024 * MB // mmap.PAGESIZE, 1 * MB // mmap.PAGESIZE))\nm.close()\n",

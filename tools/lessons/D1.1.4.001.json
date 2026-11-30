@@ -2,6 +2,20 @@
   "kp_id": "D1.1.4.001",
   "sections": [
     {
+      "title": "概念：异常体系与传播是什么、由哪几部分组成",
+      "body": "**一、它解决什么问题**\n\n读一个不存在的文件要「报错，并让上层决定怎么办」。不借助异常只有 C 风格：返回 `-1` 或 `None`，调用方每次都得检查返回值；一万行代码里漏检一处，后面就会把 `None` 当成文件对象用，错误在一个完全不相干的地方爆发。判定很具体：`open('no.txt')` 抛 `FileNotFoundError`，没人捕获则进程退出码为 1 并打印 traceback；而「返回 None」的写法进程继续跑下去，退出码仍是 0，错误被推迟到几十行之后。异常把两件事分开：**错误发生点**与**错误处理点**可以不在同一个函数里，并且「没人处理」是显式的（进程崩掉），不会被静默吞掉。\n\n**二、最小构成**\n\n三部分组成。**抛出（raise）**：由 `raise SomeError(...)` 或解释器内部（除零、索引越界等）产生一个异常对象，立刻中断当前函数的正常返回。**异常对象**：携带类型、消息，以及 traceback（异常发生时的调用栈快照，逐帧记录文件名与行号），类型决定谁能捕获它。**传播（propagation）**：解释器沿调用栈**逐层向上回退**，每退一层先执行该层未完成的 `finally`，再看该层有没有类型匹配的 `except`——匹配就执行处理块并停止回退，不匹配就继续往外。此外还有体系这一层：顶层 `BaseException` 分四支，`SystemExit`、`KeyboardInterrupt`、`GeneratorExit` 和 `Exception`；业务代码只该捕获 `Exception` 及其子类。\n\n**三、边界**\n\n算异常机制的：`try/except/else/finally` 四件套、`raise`、`raise NewError() from e`（显式设置 `__cause__`，形成异常链）。不算的：返回错误码不是异常；`assert` 抛的 `AssertionError` 在 `python -O` 下整条消失，不能当业务校验；`with` 的 `__exit__` 返回真值会**吞掉**异常，那是「不抛了」，不是「处理了」。最容易混的两处：一是 `sys.exit()` 抛的 `SystemExit` 继承 `BaseException` 而**不是** `Exception`，所以 `except Exception` 捕不到它，「为什么我的退出没被拦住」多半出在这；二是 `except Exception` 同样捕不到 `KeyboardInterrupt`，Ctrl+C 会一路穿过——这其实是好事，否则 Ctrl+C 就没法用了。\n\n**四、最小例子**\n\n`main()` 调 `load()`，`load()` 里 `open('no.txt')` 抛 `FileNotFoundError`（`errno` 为 2）。`load` 没写 `try`，栈帧弹出；`main` 也没写，继续弹出；到最顶层，Python 打印 3 层 traceback，进程退出码 **1**。若 `load` 里有 `finally: print('cleanup')`，这行在弹出前执行 **1** 次。若 `main` 里改成 `except FileNotFoundError:`，异常在 `main` 层被捕获，回退到此为止，退出码 **0**，后面的语句继续执行。三个数字——3 层调用、1 次 finally、退出码 1 与 0——说的就是同一句话：异常往上走，处理点决定进程还活不活。",
+      "tips": [
+        "业务代码只捕获 `Exception` 及其子类，永远不要 `except BaseException`。",
+        "捕获后要么就地处理、要么空写 `raise` 重抛；`except: pass` 是最贵的省事。",
+        "换异常类型时用 `raise NewError('...') from e`，traceback 里会保留完整的因果链。"
+      ],
+      "pitfalls": [
+        "最常见的误解：以为 `except Exception` 能拦住一切——`SystemExit` 与 `KeyboardInterrupt` 继承 `BaseException`，捕不到。",
+        "最常见的误解：以为 `finally` 只在出错时执行——正常返回、`return`、`break` 都会走它。",
+        "最常见的误解：以为 `raise e` 和空写 `raise` 一样——`raise e` 会把 traceback 的起点改到这一行，原始现场就丢了。"
+      ]
+    },
+    {
       "title": "异常沿调用栈往上找处理者",
       "body": "抛出一个异常后，Python 会沿着调用栈**一层层往上找** `try/except`。谁先接住就由谁处理，没人接就一直传到最外层，最后打印 traceback 并终止程序。\n\n这个「冒泡」机制决定了几个重要行为：\n\n**函数不需要声明自己会抛什么。** 这一点跟 Java 的 checked exception 完全不同。好处是不用写一堆 `throws`，坏处是「这个函数可能抛什么」只能看文档或源码。\n\n**中间层可以选择不处理，让它继续往上。** 这很常见——低层不知道该给用户看什么提示，让上层决定。\n\n**但中间层如果要做资源清理，必须用 `finally` 或 `with`。** 清理逻辑不能写在 except 里，因为异常可能根本不会在那一层被捕获。\n\ntraceback 里的顺序是**从外到内**：最上面是抛出点，往下是调用链。看 traceback 要先看最底部那几行「谁调用了谁」，再看最上面的「在哪里炸的」。",
       "code": "def low():\n    raise ValueError('数据有问题')\n\ndef mid():\n    print('mid 进入')\n    low()                       # 不处理，继续往上\n    print('这行不会执行')\n\ndef top():\n    try:\n        mid()\n    except ValueError as e:\n        print(f'top 捕获：{e}')\n\ntop()\n# mid 进入\n# top 捕获：数据有问题\n\n# 没人接的情况\ndef alone():\n    raise RuntimeError('没人处理')\n# alone()  → 打印 traceback 后程序终止",

@@ -2,6 +2,20 @@
   "kp_id": "D3.12.1.001",
   "sections": [
     {
+      "title": "概念：Git 分支是什么、由哪几部分组成",
+      "body": "多人同时改一个仓库，需要互不干扰的平行工作线，而且切回去要快。若靠复制整个目录来做平行开发，一个 500 MB 的仓库复制 5 份就是 2.5 GB，每次切换还要重拷一遍。Git 的做法是把「平行工作线」实现成一个指向某次提交的名字：所有分支共享同一批历史对象，多一条分支几乎不占额外空间，切换只需改一个指针再更新工作区。所以分支不是副本，它只是一个可移动的引用（reference，即「一个名字对应一个对象哈希」）。\n\n三部分：① 提交对象（commit），一次快照，内容含整棵目录树（tree）、父提交（parent，0 个表示初始提交、1 个表示普通提交、2 个及以上表示合并提交）、作者与提交者信息、说明；它以内容算出的哈希命名（SHA-1 是 40 位十六进制），内容改一位名字就全变，所以历史对象一旦生成就是只读的；② 引用，形如 refs/heads/main 的文件，里面只存一个 40 位哈希，分支就是「可以被移动的指针」；③ HEAD，一个特殊引用，内容通常是「ref: refs/heads/main」，说明当前工作区在哪条分支上；如果 HEAD 里直接存哈希而不是「ref: …」，就是分离头指针（detached HEAD），此刻的提交不属于任何分支。\n\n边界有五类。① 建分支与删分支都是 O(1)：写或删一个 41 字节的文件；删分支不删提交，提交对象仍被 reflog（引用变更日志）引用，要等垃圾回收才消失。② 空仓库：还没有提交时 .git/refs/heads 下没有分支文件，但 HEAD 已存在，写着「将要落在哪条分支」，首次提交才真正生成那条分支。③ 命名规则：不能以「-」开头，不能含空格、~、^、:、?、*、[，不能有连续两个点，不能以点结尾；大小写在不同文件系统上不同——main 与 Main 在 Linux 上是两条分支，在 macOS 与 Windows 默认大小写不敏感的卷上会撞成一条。④ 并发推送：分支移动要求快进（fast-forward，即新提交是旧提交的后代），两人同时推同一分支时后者被拒，这正是「分支只是引用」的直接后果。⑤ 工作区与暂存区不属于分支：切换分支不改它们的内容，脏工作区切换会被拒绝或把改动带过去，这是丢改动的常见现场。\n\n在 main 上已有提交 c1，新建分支 feature：.git/refs/heads/feature 里是一行 40 位哈希加一个换行共 41 字节，与 main 的内容一字不差，磁盘增量只有一个文件。在 feature 上提交 c2：feature 文件里的哈希换成 c2 的哈希，main 仍指向 c1，HEAD 仍是「ref: refs/heads/feature」（21 个字符）。切回 main：Git 只改 HEAD 那 21 个字符，再把工作区换成 c1 的树。所以切换的固定成本是指针操作，变量成本是「需要改动的文件数」；1 GB 与 1 MB 的仓库切换都是毫秒级。",
+      "tips": [
+        "分支 = 41 字节的可移动指针，不是目录副本，建、删、切都是 O(1) 级别。",
+        "判断自己在不在分支上：看 HEAD 的内容是「ref: refs/heads/…」还是一串哈希。",
+        "提交时先更新分支引用、再移动 HEAD；detached HEAD 上的提交不属于任何分支。"
+      ],
+      "pitfalls": [
+        "以为删掉分支就删掉了提交：提交对象通过 reflog 仍然可达，真正回收要等垃圾回收。",
+        "在 detached HEAD 上提交后切走，只用 log 找不到就以为丢了，应该用 reflog 找回。",
+        "在大小写不敏感的机器上建 main 与 Main，本地看着正常，到 Linux 服务器上变成两个不相干的引用。"
+      ]
+    },
+    {
       "title": "打开 .git 看分支：它只是 refs/heads 下 41 字节的文件",
       "body": "仓库里没有「分支对象」这种东西。`git branch` 只做一件事：往 `.git/refs/heads/` 写一个文件，内容是 40 位哈希加一个换行，正好 41 字节。实测一个刚提交过的仓库：`refs/heads/main` 的内容就是那次提交的哈希，`wc -c` 得 41；`HEAD` 的内容是 `ref: refs/heads/main`，它是指向引用的引用，本身不存历史。\n\n于是「切分支」= 改写 HEAD 这一个文件（`git symbolic-ref HEAD` 读回 `refs/heads/main`）；「造 50 个分支」= 写 50 个 41 字节的文件，`git count-objects -v` 的对象数从 3 到 3，一个新对象也没产生。分支便宜到可以随手开，因为它只是入口，重的是入口背后那张对象图。\n\n游离 HEAD 是同一个模型的反面：`git switch --detach` 把 HEAD 文件从 `ref: ...` 换成裸哈希，`git rev-parse --abbrev-ref HEAD` 立刻返回 `HEAD` 而不是分支名。此时你提交的东西没有任何引用指着它，HEAD 一走就只剩 reflog —— 这是「我明明写完也提交了，代码却不见了」最常见的一类事故。",
       "code": "# 分支是什么: 打开 .git 看两个文件\nR=$(mktemp -d); cd \"$R\"\ngit init -q -b main .\ngit config user.email t@e; git config user.name t\necho a > f.txt; git add f.txt; git commit -qm \"c1: init\"\necho \"refs/heads 目录: $(ls .git/refs/heads)\"\necho \"refs/heads/main 内容: $(cat .git/refs/heads/main)\"\necho \"refs/heads/main 字节数: $(wc -c < .git/refs/heads/main)\"\necho \"HEAD 内容: $(cat .git/HEAD)\"\necho \"symbolic-ref HEAD: $(git symbolic-ref HEAD)\"\necho \"--- 再造 50 个分支, 看对象数\"\nB=$(git count-objects -v | sed -n 's/^count: //p')\nfor i in $(seq 1 50); do git branch \"b$i\"; done\nA=$(git count-objects -v | sed -n 's/^count: //p')\necho \"对象数: $B -> $A\"\necho \"refs/heads 文件数: $(ls .git/refs/heads | wc -l)\"\necho \"b1 字节数: $(wc -c < .git/refs/heads/b1)\"\necho \"--- 游离 HEAD\"\ngit switch -q --detach HEAD\necho \"HEAD 内容: $(cat .git/HEAD)\"\necho \"abbrev-ref HEAD: $(git rev-parse --abbrev-ref HEAD)\"\ncd /; rm -rf \"$R\"\n",

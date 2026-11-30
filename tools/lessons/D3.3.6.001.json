@@ -2,6 +2,20 @@
   "kp_id": "D3.3.6.001",
   "sections": [
     {
+      "title": "概念：TCP 三次握手是什么、由哪几部分组成",
+      "body": "两台主机要在不可靠的 IP 网络上建立一条双向、有序、可靠的字节流通道，必须先就三件事达成一致：双方都活着且可达、双方各自的初始序号 ISN（Initial Sequence Number）是多少、双方的选项（MSS、窗口扩大、SACK）是否可用。一个方向的确认只能由对方发出，所以两个方向各需一次确认，合并之后正好三个报文。\n\n最小构成是三个报文和两段队列。报文：SYN（客户端到服务端，seq=x，占 1 个序号但不带数据）、SYN+ACK（服务端到客户端，seq=y、ack=x+1）、ACK（客户端到服务端，seq=x+1、ack=y+1）；此后客户端下一个字节的序号是 x+1，服务端是 y+1。两段队列：半连接队列（SYN 队列，收下 SYN 但还没完成的连接，上限由 tcp_max_syn_backlog 控制）与全连接队列（accept 队列，已完成但应用还没 accept 的连接，上限由 listen 传入的 backlog 决定）。这两段队列都满时，新 SYN 只能被丢弃。\n\n边界：握手只建立连接状态与序号基准，不保证应用可用——服务端进程卡死时内核照样代答 SYN，所以健康检查必须打到应用层。握手不加密，TLS 在它之上再谈一轮；一般也不传数据，SYN 带数据在多数协议栈上被禁用。握手不认证源地址：伪造源 IP 的 SYN flood 会把半连接队列堆满，只能靠 SYN cookie 缓解。握手也不保证后续不丢包，那是重传与拥塞控制的事。\n\n最小例子：一次握手 1 个 RTT，机房内 0.1 ms、同城 1 ms、跨洲 150 ms，建连分别花 0.1、1、150 ms，与后面传多少数据无关。一个 SYN 报文 40 字节（IPv4 头 20 加 TCP 头 20），带 MSS 选项时 44 字节。若 backlog 设 128、每秒来 1000 个新连接而应用 accept 跟不上，全连接队列几秒就满，多出的连接被丢弃，客户端看到的是连接超时而不是被拒绝。",
+      "tips": [
+        "建连慢先分清是 RTT 问题还是队列问题：前者随距离线性变化，后者随并发量阶跃出现。",
+        "backlog 要按「应用每秒 accept 能力 × 1 秒」估，不是越大越好，太大会掩盖应用变慢。",
+        "看抓包里 SYN 重传的间隔（1 秒起翻倍）就能反推是丢在哪一段。"
+      ],
+      "pitfalls": [
+        "用 ping 或端口探测判断服务可用：内核代答握手，进程死了端口照样「通」。",
+        "把连接超时当成服务端拒绝：被拒绝是 RST，超时通常是队列满或中间丢包。",
+        "以为握手可以省掉：任何要复用序号与窗口的连接都必须走完这三步。"
+      ]
+    },
+    {
       "title": "三个报文的字段账：少一个字段会怎样",
       "body": "为什么是三次不是两次，看字段就清楚。客户端发 SYN 时还没有对方的序列号，所以 `ack=0`、`ACK` 位不置、只置 `SYN`，同时交出随机化的初始序号 `seq=ISN`——随机是必须的，否则同四元组的旧连接残留报文会落进新连接的有效窗口被当成正常数据。服务端回 SYN-ACK 时 `SYN` 与 `ACK` 同置：ACK 确认对方 ISN，SYN 公布自己的 ISN，并且 `ack=ISN+1`，因为 SYN 本身占掉一个序号。第三个包只置 `ACK`、带 `seq=ISN+1` 和对端 ack：只有它到位，服务端才敢用发送方向。\n\n字段少一个都会露馅：缺 `MSS` 选项，对端只能按 536 字节的老默认值切片，1460 字节的数据段要拆成三段；窗口字段（示例 `64240` / `65535`）是“我还能收多少”的上限，缺了就没有流量控制；第三个 ACK 丢了，服务端按 1s、3s、7s、15s、31s 退避重传 SYN-ACK，客户端此时已 ESTABLISHED，会补一个 ACK，抓包里看到的就是重复 SYN-ACK。",
       "code": "import struct\n\nSYN, ACK, RST, PSH = 0x02, 0x10, 0x04, 0x08\nMSS_OPT = struct.pack(\"!BBH\", 2, 4, 1460)          # kind=2, len=4, MSS=1460\n\n\ndef build(src, dst, seq, ack, flags, win, opts=b\"\"):\n    offset = (20 + len(opts)) // 4                 # 数据偏移以 4 字节为单位\n    return struct.pack(\"!HHIIBBHHH\", src, dst, seq, ack,\n                       offset << 4, flags, win, 0, 0) + opts\n\n\ndef dissect(tag, seg):\n    src, dst, seq, ack, off_flags, flags, win, csum, urg = struct.unpack(\"!HHIIBBHHH\", seg[:20])\n    print(f\"{tag} {src}->{dst} flags=0x{flags:03x} seq={seq} ack={ack} \"\n          f\"hdr={(off_flags >> 4) * 4}B win={win}\")\n    return flags\n\n\nisn_c, isn_s = 1000, 9000\nsyn = build(51000, 80, isn_c, 0, SYN, 64240, MSS_OPT)\nsynack = build(80, 51000, isn_s, isn_c + 1, SYN | ACK, 65535, MSS_OPT)\nack3 = build(51000, 80, isn_c + 1, isn_s + 1, ACK, 64240)\n\ndissect(\"SYN     \", syn)\ndissect(\"SYN-ACK \", synack)\ndissect(\"ACK     \", ack3)\n\nkind, length, mss = struct.unpack(\"!BBH\", syn[20:24])\nprint(f\"MSS option: kind={kind} len={length} mss={mss} -> 对端每段最多 {mss} 字节\")\nprint(f\"SYN 占 1 个序号, 所以 SYN-ACK 的 ack={isn_c + 1} 而不是 {isn_c}\")\n\nf3 = dissect(\"ACK again\", ack3)\nprint(\"第三个包 SYN 位:\", bool(f3 & SYN), \" ACK 位:\", bool(f3 & ACK))\n\n# 第三次 ACK 丢了会怎样: 服务端按指数退避重传 SYN-ACK\nrto, total = 1.0, 0.0\nfor i in range(5):\n    total += rto\n    print(f\"  第 {i + 1} 次重传 SYN-ACK at {total:>4.0f}s\")\n    rto *= 2\nprint(f\"放弃前共等 {total:.0f}s\")",

@@ -2,6 +2,21 @@
   "kp_id": "D3.9.2.001",
   "sections": [
     {
+      "title": "概念：乐观锁与版本号是什么、由哪几部分组成",
+      "body": "① 解决什么问题。多个写者各自「读快照 → 在内存里算 → 写回」时，后写的会覆盖先写的，这次覆盖叫丢更新（lost update）：两个人都以为自己改成功，最后只剩一个人的改动。悲观锁（写之前先给这一行加排他锁）能挡住，但把并发压成串行，还要对付死锁与锁等待超时。乐观锁换一条路：**写的时候不提前加锁，只在提交那一刻检查「我手上的快照还是不是最新的」**，让不冲突的写全速并发，冲突的写当场失败、交给调用方重读重算。它省下的是锁等待，付出的是重试。\n\n② 最小构成。三件东西加一个信号：\n- **版本列**：一行一个单调递增的整数，每次成功写 +1。它代表「这份数据被写过几次」，不携带内容，只用于比对。\n- **读时带出版本**：读数据时把版本一起读进内存，成为这份快照的编号，后面所有计算都基于「第 7 版」。\n- **条件更新**：`UPDATE ... SET v = v + 1 WHERE id = ? AND v = ?`。比对与写入在同一个语句、同一把行锁里完成，中间没有空隙——这个原子动作叫 CAS（compare-and-swap，比较并交换）。\n- **冲突信号**：语句影响 0 行就是冲突。它不是错误码也不是异常（JdbcTemplate 只返回一个 int，有的 ORM 把它翻成 StaleObjectStateException），必须由调用方显式处理。\n\n③ 边界。它只管「同一行的并发写」，不管：跨行、跨表的不变式（要靠事务或唯一约束）；读一致性（读到的快照仍可能是旧的）；ABA（版本回到原值，单调计数天然规避，时间戳版本不行）；幂等（重复提交是业务问题，要另配幂等键）。冲突率高的行上它反而更慢：20 个写者抢同一行，成功一次要重读重算好几轮，吞吐远低于乐观估计，这种热点该换排队或单写者模型。\n\n④ 一个最小例子。20 个写者、50 轮、共 1000 次「先读快照再写回」。带 version 条件：成功 50 次、拒绝 950 次、真正被覆盖 0 次，version 停在 50。去掉 version 条件：1000 次全部返回「成功」，其中 950 次（95.00%）覆盖掉了别人的写，version 一直是 0，数据库一声不吭。",
+      "tips": [
+        "0 行受影响必须当业务信号往上抛，任何「吞掉 0 行再返回成功」的分支都会把 95% 的覆盖事故藏起来。",
+        "版本列用单调整数，别用时间戳或 mtime：同一毫秒内的两次写、时钟回拨，都会让冲突溜过去。",
+        "重试要设上限并统计重试次数——它比错误率更早暴露热点行。",
+        "冲突后必须重新读快照再计算，把旧快照原样再提交一次永远打不中。"
+      ],
+      "pitfalls": [
+        "只捕异常不看影响行数：把 `if (rows > 0)` 之外的分支一律当成功。",
+        "把 version 换成「最后更新时间」并假定精度够：同毫秒两次写互不可见。",
+        "冲突当 5xx 全量重试且不限次数，热点行上重试风暴把库打满。"
+      ]
+    },
+    {
       "title": "0 行受影响就是冲突信号，别把它当异常吞掉",
       "body": "乐观锁的一切都压在一条 SQL 上：`UPDATE doc SET body=?, version=version+1 WHERE id=? AND version=?`。数据库把「比对 version」和「写这一行」放在同一个语句、同一把行锁里完成，中间没有空隙；客户端读到 version=7 算完再写回，若这期间别人把它推到 8，条件不成立，语句影响 0 行。**这个 0 行就是唯一的冲突信号**——不是异常也不是错误码，有的 ORM 把它翻译成 `StaleObjectStateException`，JdbcTemplate 只返回一个 int，被 `if (rows > 0)` 之外的路径忽略就彻底消失。\n20 个写者、每个都「先读快照再写回」，重复 50 轮共 1000 次写：带 version 条件时成功 50 次、拒绝 950 次、真正被覆盖 0 次，version 停在 50；去掉 version 条件，1000 次全部返回「成功」，其中 950 次（95.00%）是覆盖掉别人的写，version 一直是 0，数据库一声不吭。\n生产上先动的指标不是错误率，而是「写入成功数」和「业务事件数」对不上；日志里 `affected rows=0` 的占比从一个接近 0 的数涨到 95%，而读到的数据看起来总是「最后提交的那个人的」。",
       "code": "\"\"\"20 个写者 x 50 轮「先读快照再写回」: 带 version 条件 vs 裸 UPDATE。\"\"\"\nimport sqlite3\n\nWRITERS = 20\nROUNDS = 50\n\n\ndef run(with_version):\n    \"\"\"一轮 = 20 个写者都先读、再写; 读写之间那段空隙就是丢更新的窗口。\"\"\"\n    con = sqlite3.connect(\":memory:\")\n    con.execute(\"CREATE TABLE doc (id INTEGER PRIMARY KEY, body TEXT, version INTEGER)\")\n    con.execute(\"INSERT INTO doc VALUES (1, 'v0', 0)\")\n    con.commit()\n    ok = 0\n    rejected = 0\n    for _ in range(ROUNDS):\n        snap = []\n        for w in range(WRITERS):          # 阶段一: 20 个写者各读一份快照\n            ver, body = con.execute(\"SELECT version, body FROM doc WHERE id=1\").fetchone()\n            snap.append((ver, body, w))\n        for ver, body, w in snap:         # 阶段二: 按各自读到的快照写回\n            if with_version:\n                cur = con.execute(\n                    \"UPDATE doc SET body=?, version=version+1 WHERE id=1 AND version=?\",\n                    (body + \".%d\" % w, ver))\n            else:\n                cur = con.execute(\"UPDATE doc SET body=? WHERE id=1\", (body + \".%d\" % w,))\n            if cur.rowcount:\n                ok += 1\n            else:\n                rejected += 1\n        con.commit()\n    final = con.execute(\"SELECT body, version FROM doc\").fetchone()\n    return ok, rejected, final\n\n\nfor with_version in (False, True):\n    ok, rejected, final = run(with_version)\n    lost = ok - ROUNDS                    # 每轮只该有 1 次写真正落地, 多出来的都是覆盖\n    print(\"带 version 条件=%s  尝试=%d  成功=%d  拒绝=%d  被覆盖=%d  version 终值=%d\"\n          % (with_version, ok + rejected, ok, rejected, lost, final[1]))",

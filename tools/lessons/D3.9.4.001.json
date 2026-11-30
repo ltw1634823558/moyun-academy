@@ -2,6 +2,21 @@
   "kp_id": "D3.9.4.001",
   "sections": [
     {
+      "title": "概念：消息队列削峰是什么、由哪几部分组成",
+      "body": "① 解决什么问题。上游到达速率短时远超下游消费能力，直接把请求打到下游就会排队、超时，把线程与连接占满，一处变慢扩散成整体不可用。削峰用队列把「到达」与「消费」解耦：超出消费能力的那部分先落盘，下游按自己的速率慢慢消费。它换来的不是请求变少，而是**峰值的面积被摊平到更长的时间里**。\n\n② 最小构成。五部分：\n- **生产者**：把请求写成一条消息发出去，不等下游处理完就返回。\n- **队列（broker）**：持久化消息的中间件（Kafka、RabbitMQ 之类），决定消息能存多久、按什么顺序出队。\n- **消费者组**：一组进程按自己的速率拉取，并发数 × 单条处理速率 = 稳态消费速率。\n- **积压量**（lag / backlog）：队列里还没被消费的条数，等于「最新生产位点 − 最新消费位点」。\n- **容量上限与溢出策略**：队列最多存多少，超了是拒绝、丢最旧、还是降级。\n\n③ 边界。它吸收的是**面积不是高度**：容量 =（峰值速率 − 消费速率）× 峰值持续时长，总工作量不变，只是推迟。lag 涨不等于故障，要看斜率（每秒涨多少）。上限给小会丢消息（丢了就没有第二次），给大要更长的清空时间（峰后仍压着积压）。消息要幂等（同一条被消费两次不能重复扣款），顺序保证受分区数限制，消费者扩容不能超过分区数。\n\n④ 一个最小例子。上游 3000/s 打 40 秒，之后回落到 200/s，消费者稳态 800/s：积压按 2200/s 线性涨，40 秒后堆到 (3000 − 800) × 40 = 88,000 条，那是下游 110 秒的活。容量给足时 lag 第 2 秒摸到 5,000 的报警线，而拒绝要到第 9 秒才出现——中间 7 秒上游成功率 100%、看板全绿。上限给小到 20,000 时积压峰值 19,200，从第 9 秒起拒绝，共丢 68,800 条（50.6%）。",
+      "tips": [
+        "容量按「（峰值速率 − 消费速率）× 峰值时长」算，不是峰值速率乘一次时长。",
+        "报警盯 lag 的斜率（grow/s）而不是 lag 绝对值：绝对值在峰后也还在涨。",
+        "溢出策略必须是显式决策：拒绝并回 429 比静默丢消息好查得多。",
+        "消费者速率按单条 P99 处理耗时算，用均值会把容量估高一倍。"
+      ],
+      "pitfalls": [
+        "把队列当无限缓冲区：上限给小之后丢掉 50.6% 的消息，而且没有第二次机会。",
+        "把『已入队』当『已处理』：下游失败时没有对账与重放路径。",
+        "只扩消费者并发不看分区数：4 个分区配 20 个消费者，多出来的全在空转。"
+      ]
+    },
+    {
       "title": "队列吸收的是面积不是高度：lag 的斜率比错误率早 7 秒动",
       "body": "削峰不是把请求变少，而是把「到达速率」与「消费速率」解耦：队列存的不是峰值的高度，而是超出消费能力那部分**面积**。上游 3000/s 打 40 秒、消费者稳态 800/s，积压按 2200/s 线性涨，40 秒后堆到 88,000 条——那是下游 110 秒的活。容量 =(3000−800)×40 = 88,000。\n\n出问题时第一个动的是 lag 的**斜率**，不是错误率。实测：容量给足时 lag 第 2 秒就摸到 5,000 的报警线，拒绝到第 9 秒才出现；中间 7 秒上游成功率 100%、RT 正常、看板全绿，只有每 5 秒一条日志：`lag=6600 grow=2200/s consumers=4 rate=800/s`。\n\n容量给小了：上限 20,000 时积压峰值 19,200，第 9 秒开始拒绝，共丢 68,800 条（占 50.6%），尾部 32 秒清空；给足 88,000 则零丢失，但峰后要 147 秒才清完，120 秒的观察窗结束时仍压着 40,000 条。",
       "code": "\"\"\"削峰: 队列吸收的是面积(积压量), 不是高度(峰值速率)。\n\n上游 3000/s 打 40 秒, 之后回落到 200/s; 消费者稳态只有 800/s。\n\"\"\"\n\nPEAK_RATE = 3000\nPEAK_LEN = 40\nBASE_RATE = 200\nTOTAL = 120\nCAP = 800\nLIMIT = 20000\nALARM = 5000\n\n\ndef run(limit):\n    depth = 0\n    peak = 0\n    reject = 0\n    alarm_t = None\n    reject_t = None\n    backlog_end = 0\n    curve = []\n    for t in range(TOTAL):\n        rate = PEAK_RATE if t < PEAK_LEN else BASE_RATE\n        depth += rate\n        if limit is not None and depth > limit:\n            reject += depth - limit\n            depth = limit\n        if alarm_t is None and depth >= ALARM:\n            alarm_t = t\n        if reject_t is None and reject > 0:\n            reject_t = t\n        served = min(CAP, depth)\n        depth -= served\n        peak = max(peak, depth)\n        if t == PEAK_LEN - 1:\n            backlog_end = depth\n        if t % 10 == 9:\n            curve.append((t + 1, rate, served, depth))\n    drain = 0\n    d = backlog_end\n    while d > 0:\n        d = max(0, d - (CAP - BASE_RATE))\n        drain += 1\n    return peak, reject, alarm_t, reject_t, backlog_end, drain, depth, curve\n\n\nfor name, limit in ((\"no-limit\", None), (\"limit-20k\", LIMIT)):\n    peak, reject, alarm_t, rej_t, backlog_end, drain, end, curve = run(limit)\n    print(\"[%s]\" % name)\n    print(\"  上游峰值 %d/s, 下游稳态 %d/s, 削掉 %.1f%%\"\n          % (PEAK_RATE, CAP, 100.0 * (PEAK_RATE - CAP) / PEAK_RATE))\n    print(\"  积压峰值 %d 条 = 下游 %.1f 秒的活\" % (peak, peak / CAP))\n    print(\"  第一次摸到 lag 报警线(%d): 第 %d 秒\" % (ALARM, alarm_t + 1))\n    if rej_t is None:\n        print(\"  没有拒绝, 尾部 120 秒结束时仍积压 %d 条\" % end)\n    else:\n        print(\"  第一次出现拒绝(错误率抬升): 第 %d 秒, 共丢 %d 条(占 %.1f%%)\"\n              % (rej_t + 1, reject, 100.0 * reject / (PEAK_RATE * PEAK_LEN + BASE_RATE * (TOTAL - PEAK_LEN))))\n    print(\"  峰值结束时的积压 %d 条, 清空要 %d 秒\" % (backlog_end, drain))\n    print(\"  每 10 秒 (t, 到达, 消费, 余量):\")\n    print(\"   \" + \" \".join(\"(%d,%d,%d,%d)\" % row for row in curve))\n    print()\n",

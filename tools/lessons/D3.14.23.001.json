@@ -2,6 +2,20 @@
   "kp_id": "D3.14.23.001",
   "sections": [
     {
+      "title": "概念：inode 与 dentry 是什么、由哪几部分组成",
+      "body": "inode 与 dentry 要解决的问题是「一个文件要同时支持两种访问：按名字找，和按内容读」。名字可以有很多个（硬链接）、可以改（rename）、可以被删掉而内容还在被打开；内容本身要知道大小、权限、块落在哪。若把名字和内容混成一份记录，改个名字就要动整份元数据，多个名字也没法共享同一份内容。于是文件系统把它们拆成名字层与内容层。\n\n内容层是 inode（index node，索引节点）：一块定长的元数据记录，字段有 st_ino（编号）、st_mode（类型与权限位）、st_nlink（链接计数，即有几个名字指向它）、st_size（字节数）、数据块的定位信息（直接块、间接块，或 extent 区间）、三个时间戳（atime 访问、mtime 修改、ctime 元数据变更）、st_uid 与 st_gid，ext4 上典型 256 字节。名字层是 dentry（directory entry，目录项）：一条 (名字, inode 号) 的记录，目录文件本身就是这张表的存储形态；内核在内存里还有 dcache（目录项缓存），把 /a/b/c.txt 拆成三段逐级命中，避免每次都读目录文件。\n\n边界有三条：名字不在 inode 里，所以 inode 根本不知道自己叫什么；一个 inode 可以有多个名字（硬链接），但链接不能跨文件系统，因为 inode 号只在同一文件系统内唯一，跨设备要靠挂载点；目录不能做硬链接，否则成环。删除一个名字只是把 nlink 减一，nlink 归零且没有进程还打开它，数据块才真正释放；dcache 是缓存不是真相，一致性靠回写与失效；软链接是另一份 inode，内容只是一段路径字符串；NTFS、ext4、XFS 的字段与语义各有出入。\n\n一个最小例子：本机（Windows NTFS，python 3.12.10）实测，新建 report.txt 后 nlink=1、size=4096；os.link 造出第二个名字后，两个名字的 st_ino 都是 7881299348658734、nlink=2；通过 report.bak 追加 100 字节，report.txt 立刻变成 4196 字节，因为它们指的是同一个 inode；os.remove 掉 report.bak，nlink 回到 1，内容 4196 字节完好。增删名字只改一行目录项与一个计数，数据块一个字节都没搬。",
+      "tips": [
+        "判断两个路径是不是同一个文件，比 st_dev 加 st_ino 或直接用 os.path.samefile，别比字符串。",
+        "看剩余空间要同时看容量与 inode 数：inode 用尽时磁盘还空着也建不出文件。",
+        "rename 只改目录项，不动 inode，所以它能原子完成，也不会改变文件内容。"
+      ],
+      "pitfalls": [
+        "以为文件名存在 inode 里：inode 里没有任何名字，名字在目录项和 dcache 里。",
+        "用 cp 代替硬链接：cp 造新 inode，改副本不影响原件；硬链接才是同一个 inode 的第二个名字。",
+        "删了还有别的名字的文件就以为空间回来了：nlink 没归零，块照样占着。"
+      ]
+    },
+    {
       "title": "inode 存元数据，dentry 只是一个名字",
       "body": "文件名根本不在 inode 里。inode 是一块定长的元数据记录：大小、`nlink` 链接计数、数据块指针、三个时间戳。目录则是一张 `(名字, inode 号)` 的表，表里的一行就是 dentry 的磁盘形态。所以「文件有几个名字」这件事由 inode 的 `nlink` 记账，而不是由 inode 里存名字。\n\n**硬链接 = 新增一行指向同一个 inode 号。** 本机（Windows NTFS，python 3.12.10）实测：新建 `report.txt` 后 `nlink=1 size=4096`；`os.link` 出第二个名字后，两个名字的 `st_ino` 都是 `7881299348658734`，`nlink=2`；通过 `report.bak` 追加 100 字节，`report.txt` 的大小同时变成 `4196`；`os.remove` 掉 `report.bak`，`nlink` 回到 `1`，`size` 和内容 `4196` 字节都完好。\n\n这解释了两件日常会踩的事：`cp` 和硬链接**不等价**（`cp` 造新 inode，改副本不影响原件）；`rm` 掉一个还有别的名字的文件**不释放空间**，因为还有 dentry 指向那个 inode。",
       "code": "import os, shutil, tempfile\n\nd = tempfile.mkdtemp(prefix=\"inode_\")\ntry:\n    a = os.path.join(d, \"report.txt\")\n    with open(a, \"wb\") as f:\n        f.write(b\"x\" * 4096)\n    print(\"create: nlink=%d size=%d\" % (os.stat(a).st_nlink, os.stat(a).st_size))\n\n    b = os.path.join(d, \"report.bak\")          # 第二个名字指向同一个 inode\n    os.link(a, b)\n    sa, sb = os.stat(a), os.stat(b)\n    print(\"after link: ino_a=%d ino_b=%d same=%s nlink=%d\"\n          % (sa.st_ino, sb.st_ino, sa.st_ino == sb.st_ino, sa.st_nlink))\n\n    with open(b, \"ab\") as f:                   # 通过 b 写，a 立刻看到\n        f.write(b\"y\" * 100)\n    print(\"append via b: size_a=%d size_b=%d\"\n          % (os.stat(a).st_size, os.stat(b).st_size))\n\n    os.remove(b)                               # 只摘掉一条目录项\n    s = os.stat(a)\n    with open(a, \"rb\") as f:\n        data = len(f.read())\n    print(\"after unlink b: nlink=%d size=%d data=%d\" % (s.st_nlink, s.st_size, data))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",

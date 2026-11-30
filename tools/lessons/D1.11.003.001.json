@@ -2,6 +2,20 @@
   "kp_id": "D1.11.003.001",
   "sections": [
     {
+      "title": "概念：SQL JOIN 类型是什么、由哪几部分组成",
+      "body": "问题：订单和客户分在两张表，要输出「订单号 + 客户名」。程序里最直觉的做法是查 1 万条订单、对每条再查一次客户——1 万次往返，按每次 1 ms 算就是 10 秒，这就是 N+1。连接把这事交给引擎：把两张表的行按关联键配对，在一次扫描里完成。而 `INNER` 与 `LEFT` / `RIGHT` / `FULL` 的区别只有一个——配不上的行，是丢掉，还是留着并给对侧补 NULL。\n\n最小构成，逐个部件说职责：\n- **两个输入**：左表与右表，可以是表，也可以是子查询或另一个连接的结果；自连接时同一张表用两个别名当两个输入。\n- **连接条件 `ON`**：对每一对候选行判真假，只有 TRUE 才配成一对。\n- **连接类型**：`INNER` 只留配上的对；`LEFT` 给左表每一行留一个位置；`RIGHT` 反过来；`FULL` 两侧都留；`CROSS` 的 `ON` 恒真，直接给乘积。\n- **NULL 填充**：外连接的独有部件，跑在「配对判定」之后。被补出来的 NULL 与表里真实的 NULL 无法区分，这是外连接最容易误判的地方。\n- **候选对的数量**：物理起点是笛卡尔积，`ON` 只是在这个集合上做减法。所以连接键没索引时之所以慢，是因为候选量是两表行数之积。\n\n边界，说清它管不到的地方：\n- **`ON` 与 `WHERE` 在 `INNER JOIN` 里等价，在外连接里不等价**：`WHERE` 跑在补 NULL 之后，一句 `dept.name = 'rd'` 会把占位行全判掉，`LEFT JOIN` 静默退化成内连接。\n- **行数会被右表键的重复放大**：左表 5 行配右表 1 行得 5 行，右表键重复 3 次就得 15 行，`sum` 跟着翻 3 倍。\n- **`FULL OUTER JOIN` sqlite 与 MySQL 都不支持**，要用 `LEFT UNION RIGHT` 拼出来。\n- **连接顺序不影响结果，只影响代价**：优化器选的顺序可能和你写的不一样。\n\n最小例子（具体数字）：`emp` 5 行、`dept` 3 行。`SELECT count(*) FROM emp, dept` 给 15，候选对就是 5×3。加上 `ON emp.dept_id = dept.id` 后 `INNER` 给 3 行；`LEFT JOIN` 给 5 行（`dan` 的 dept_id 是 NULL、`eve` 的 9 没有对应部门，两行都被补 NULL 留下）；同一个 `LEFT JOIN` 后面加 `WHERE dept.name = 'rd'` 掉到 2 行（3 个占位行被 `NULL = 'rd'` 判掉）；把这个条件挪进 `ON` 又回到 5 行。同一份数据、同一个条件，三个位置给出 3、5、2、5 四个数字。",
+      "tips": [
+        "连接条件永远放 `ON`：以后改成外连接时不用回头搬条件，也就不会出现「昨天全的行今天少了」。",
+        "`LEFT JOIN` 写完先数行：等于左表行数才正常，多出来是右表键重复，少了是条件跑进了 `WHERE`。",
+        "要保留左表全部行、又只想匹配满足条件的右表行，条件写进 `ON`；结果里要只剩匹配行，才写 `WHERE`。"
+      ],
+      "pitfalls": [
+        "外连接写完顺手在 `WHERE` 里过滤右表列，占位行全被 NULL 判掉，`LEFT JOIN` 变成 `INNER JOIN` 而不报错。",
+        "被补出来的 NULL 与真实 NULL 分不开，用 `WHERE right.col IS NULL` 找「没配上的行」时会把真实 NULL 也捞进来。",
+        "右表连接键不唯一，`LEFT JOIN` 行数大于左表行数，汇总金额被重复计算。"
+      ]
+    },
+    {
       "title": "连接是笛卡尔积加过滤，ON 与 WHERE 在 OUTER JOIN 里分家",
       "body": "`JOIN` 的物理起点是**笛卡尔积**：`FROM emp, dept` 把 5 行和 3 行配成 15 个候选对，`ON` 再对每一对判真假，只放行结果为 TRUE 的 3 对。所以连接是「先连再挑行」——这也解释了连接键没索引时为什么慢：候选量是两表行数之积。\n\n`INNER JOIN` 里条件写 `ON` 还是 `WHERE` **结果等价**（实跑都是 3 行）。`OUTER JOIN` 里**不等价**，因为「保留哪一侧的行」是它的义务：`LEFT JOIN` 必须为左表每一行留位置，配不上就拿 NULL 填右表列，填完才输出。条件写进 `WHERE` 时，判断已发生在 NULL 填好之后，`NULL = 'rd'` 不成立，占位行又被删掉，5 行变 2 行，外连接静默退化成内连接；写进 `ON` 只是让「匹配」更难成立，左表 5 行一个不少。\n\n判据：决定**哪些左表行该留下**的条件放 `ON`，决定**结果里有哪些行**的放 `WHERE`。",
       "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO dept (id, name) VALUES (1,'rd'), (2,'sales'), (3,'hr');\nCREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, mgr_id INTEGER, salary INTEGER);\nINSERT INTO emp (id, name, dept_id, mgr_id, salary) VALUES\n  (1,'ann',1,NULL,12000), (2,'bob',1,1,9000), (3,'cid',2,1,7000),\n  (4,'dan',NULL,1,7000), (5,'eve',9,2,NULL);\n-- 1) 连接的起点是笛卡尔积：5 行 × 3 行 = 15 个候选对\nSELECT count(*) FROM emp, dept;\n-- 实跑：15\n\n-- 2) INNER JOIN 里 ON 与 WHERE 等价\nSELECT count(*) FROM emp JOIN dept ON emp.dept_id = dept.id;\n-- 实跑：3\nSELECT count(*) FROM emp JOIN dept WHERE emp.dept_id = dept.id;\n-- 实跑：3（与上一句一致）\n\n-- 3) LEFT JOIN 里同一个条件换个位置，行数就变了\nSELECT count(*) FROM emp LEFT JOIN dept ON emp.dept_id = dept.id;\n-- 实跑：5（左表 5 行全在；dan 的 dept_id 为 NULL，eve 的 9 没有对应部门）\nSELECT count(*) FROM emp LEFT JOIN dept ON emp.dept_id = dept.id WHERE dept.name = 'rd';\n-- 实跑：2（WHERE 在补 NULL 之后执行，占位行被 NULL = 'rd' 判掉）\nSELECT count(*) FROM emp LEFT JOIN dept ON emp.dept_id = dept.id AND dept.name = 'rd';\n-- 实跑：5（条件进 ON 只是更难配上，左表一行不少）\n",

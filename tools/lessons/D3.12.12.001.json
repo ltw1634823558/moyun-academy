@@ -2,6 +2,21 @@
   "kp_id": "D3.12.12.001",
   "sections": [
     {
+      "title": "概念：索引失效是什么、由哪几部分组成",
+      "body": "问题：索引建了却没用上，查询照样扫 300 万行——这种「看着有索引、实际全表扫」的状态最难排查，因为症状与「没建索引」一模一样。索引失效要解决的就是：搞清楚「有序结构在什么条件下无法被用来定位」，从而知道该改 SQL、该改索引还是该改列类型。\n\n最小构成：根因只有一条——优化器无法用索引的有序性把搜索范围缩小，或者能缩小但预估收益不如全表扫。落到具体成因有六类：①条件被函数或表达式包住（`WHERE DATE(created_at)=...`、`WHERE id+1=100`），顺序被打乱；②最左前缀断裂（复合索引 `(a,b)` 只查 `b`）；③隐式类型转换（字符串列 `WHERE phone=13800000000` 传数字，列被转型）；④前导通配（`LIKE '%abc'`，只有后缀匹配能利用顺序）；⑤`OR` 连接了未索引列（任一支走不了索引，整体可能退化为全扫）；⑥区分度太低或范围太大（预估命中超过阈值，优化器主动放弃）。\n\n边界：三条。第一，「失效」常是优化器的合理选择而不是缺陷：命中 40% 行时回表 40% 次比顺序扫全表贵，放弃索引是对的，此时该改查询而不是加 `FORCE INDEX`。第二，判定要看类型：`Using index condition`（索引下推）说明索引仍在用，只是过滤在存储层做；`Using where` 也不等于没用索引。第三，统计信息过期会制造假失效：`ANALYZE TABLE` 之后同一条 SQL 可能从 `ALL` 变成 `range`。\n\n最小例子：`orders` 表 300 万行，`created_at` 有索引。`WHERE created_at >= '2026-01-01'` 走 `range`、`rows=412000`、耗时 210 ms；改成 `WHERE DATE(created_at) >= '2026-01-01'` 后变成 `type=ALL, rows=3000000`、耗时 1.9 s——同一语义，慢 9 倍。隐式转换对照：`phone` 是 varchar 且有索引，`WHERE phone = '13800000000'` 走 `ref, rows=1`；去掉引号写成数字则变 `ALL`。复合索引 `(user_id, status)`：只查 `status='paid'` 得 `type=index`（全索引扫，约 300 万条），加上 `user_id=7` 立刻变 `ref, rows=12`。",
+      "tips": [
+        "写完 SQL 必看执行计划的 `type`：出现 `ALL` 就先怀疑函数、隐式转换、最左前缀这三件事。",
+        "范围条件放在复合索引的最后一列：`(user_id, created_at)` 能同时用等值和范围，`(created_at, user_id)` 则范围之后的部分基本失效。",
+        "字符串列一律用字符串字面量比较（加引号）；跨表 JOIN 时两边列类型必须一致，否则 JOIN 条件也会隐式转换。",
+        "`LIKE` 只做后缀匹配（`'abc%'`）能走索引；需要前缀模糊就换倒排索引或额外存一列反向串。"
+      ],
+      "pitfalls": [
+        "用 `FORCE INDEX` 掩盖失效：数据分布一变就变成更慢的计划，问题还被藏起来。",
+        "在索引列上套 `COALESCE(col, 0) = 0` 或写成 `col IS NULL OR col = 1`，顺序结构用不上，还以为索引坏了。",
+        "把大范围查询也算成「索引失效」并反复重建索引：真正的修法是改查询粒度（分页、按时间分区）。"
+      ]
+    },
+    {
       "title": "索引是键值有序的副本，只有折得出区间才用得上",
       "body": "索引不是加速开关，而是一份**按键值排好序的副本**。查询要用上它，前提是条件能被折成一个区间——`name = 'name007777'` 折成 `[name007777, name007777]`，`name > 'x'` 折成半开区间，于是可以在有序副本上二分找起点、顺序读下去。折不出区间，就没有起点可找。\n\n检验办法很硬：把列包进一个记账函数，数它被调用几次。20000 行的表上，`name = 'name007777'` 命中 1 行、探针被调用 **0 次**，计划是 `SEARCH t USING INDEX idx_name (name=?)`；把条件改写成 `probe(name) = 'name007777'`，命中行数不变，计划变成 `SCAN t`，探针被调用 **20000 次**——多出来的是逐行回调。\n\n成本还有另一面：`SELECT *` 的计划是 `SEARCH ... USING INDEX`，`SELECT name, id` 变成 `SEARCH ... USING COVERING INDEX`。后者要的列索引里都有，不回表；前者要按 rowid 逐行回表，随机读上千次时可能比顺序全扫更慢。",
       "code": "\"\"\"索引是键值有序的副本: 条件折不成区间, 就只能逐行算。\"\"\"\nimport sqlite3\n\nROWS = 20000\ncon = sqlite3.connect(\":memory:\")\ncur = con.cursor()\ncur.execute(\"CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, flag INTEGER)\")\ncur.executemany(\"INSERT INTO t VALUES (?,?,?)\",\n                [(i, \"name%06d\" % i, i % 2) for i in range(ROWS)])\ncur.execute(\"CREATE INDEX idx_name ON t(name)\")\n\n\ndef plan(sql):\n    \"\"\"EXPLAIN QUERY PLAN 的 detail 列就是优化器最终的取舍。\"\"\"\n    return \" | \".join(r[3] for r in cur.execute(\"EXPLAIN QUERY PLAN \" + sql))\n\n\ncalls = [0]\n\n\ndef probe(v):\n    \"\"\"计数探针: 被调用一次就 +1, 参数原样返回。\"\"\"\n    calls[0] += 1\n    return v\n\n\ncon.create_function(\"probe\", 1, probe)\nprint(\"表里 %d 行, 已建 idx_name(name)\" % ROWS)\nprint()\n\nprint(\"A 裸列等值  plan:\", plan(\"SELECT * FROM t WHERE name = 'name007777'\"))\ncalls[0] = 0\nn = cur.execute(\"SELECT count(*) FROM t WHERE name = 'name007777'\").fetchone()[0]\nprint(\"   -> 命中 %d 行, probe(name) 调用 %d 次\" % (n, calls[0]))\nprint()\n\nprint(\"B 函数包列  plan:\", plan(\"SELECT * FROM t WHERE probe(name) = 'name007777'\"))\ncalls[0] = 0\nn = cur.execute(\"SELECT count(*) FROM t WHERE probe(name) = 'name007777'\").fetchone()[0]\nprint(\"   -> 命中 %d 行, probe(name) 调用 %d 次\" % (n, calls[0]))\nprint()\n\nprint(\"C select *      plan:\", plan(\"SELECT * FROM t WHERE name = 'name007777'\"))\nprint(\"D select 两列   plan:\", plan(\"SELECT name, id FROM t WHERE name = 'name007777'\"))\nprint(\"E 前缀范围改写  plan:\", plan(\"SELECT * FROM t WHERE name >= 'name0077' AND name < 'name0078'\"))\nprint(\"   -> 命中 %d 行\" % cur.execute(\"SELECT count(*) FROM t WHERE name >= 'name0077' AND name < 'name0078'\").fetchone()[0])",

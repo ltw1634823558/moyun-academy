@@ -2,6 +2,21 @@
   "kp_id": "D3.12.18.001",
   "sections": [
     {
+      "title": "概念：容器与虚拟机是什么、由哪几部分组成",
+      "body": "问题：同一台机器上跑多个服务，彼此要看不见对方的进程、文件、网络，否则一个越权就能拖垮全部。虚拟机与容器都在解决「隔离」，但隔离的层次不同：虚拟机隔离的是「一台完整的机器」，容器隔离的是「一个进程看到的系统视图」。选哪个，取决于你要隔离的是「内核」还是「应用」。\n\n最小构成：虚拟机的层次是「物理机 → 宿主机操作系统 → 虚拟机监视器（hypervisor，如 KVM、VMware ESXi，负责 CPU 虚拟化、内存映射、设备模拟）→ 客户机内核（每个 VM 有自己的内核）→ 客户机用户态」。容器的层次是「物理机 → 宿主内核 → 命名空间（namespace，隔离『看得见什么』：PID、mount、network、UTS、IPC、user 六类）加 cgroups（限制『能用多少』：CPU 配额、内存上限、IO 权重）→ 容器内进程直接跑在宿主内核上」。一句话：VM 隔离内核，容器共享内核。\n\n边界：三条。第一，容器不提供内核级安全边界：容器内进程与宿主共享同一个内核，一个内核漏洞就可能穿透；VM 有独立内核，逃逸需要先攻破 hypervisor。第二，启动与开销差异来自层次：容器启动是「起一个进程」（几十毫秒），VM 要「引导一个内核」（几秒到几十秒）；内存上容器是进程级（几 MB 起），VM 每个实例自带一份内核与页缓存（通常 512 MB 到数 GB）。第三，容器不能跑「别的内核」：宿主是 Linux 就只能跑 Linux 容器，要跑 Windows 或不同内核版本还得用 VM。\n\n最小例子：一台 16 核 64 GB 的机器。跑 20 个 VM（每个 2 vCPU、4 GB、启动 25 秒），内存被 80 GB 超额承诺占满，页缓存所剩无几；换成 20 个容器（每个限 2 CPU、1 GB，共享宿主内核与页缓存），启动总耗时从 500 秒降到 2 秒，常驻内存从 80 GB 降到约 22 GB。隔离强度对照：容器内 `ps aux` 只看到自己的 6 个进程（PID 命名空间隔离），`uname -r` 返回的却是宿主内核版本；VM 内 `uname -r` 返回它自己的内核版本——这是最直接的判据。",
+      "tips": [
+        "判据一句话：`uname -r` 与宿主相同就是容器，不同就是 VM。",
+        "容器要限制资源必须显式给 cgroups 参数（`--memory`、`--cpus`）；不写就是「与宿主抢」。",
+        "需要强隔离或多内核时用 VM，需要密度和快速启停时用容器；两者可以叠加（VM 里跑容器）。",
+        "容器的隔离是视图隔离不是权限隔离：`--privileged` 或挂载宿主 `/proc` 等于拆掉边界。"
+      ],
+      "pitfalls": [
+        "把容器当安全边界，给不同租户跑同一宿主上的容器，共享内核的风险被忽略。",
+        "容器里不设内存上限：一个内存泄漏进程引来宿主 OOM killer，被杀掉的可能是别的服务。",
+        "以为容器「更轻所以更快」就能全面替代 VM：冷启动确实快，但内核参数、模块、时钟源仍需宿主配合。"
+      ]
+    },
+    {
       "title": "边界画在内核上：3 微秒的域对象，35 毫秒的新运行时",
       "body": "这套机制在两个不同的时刻替你做决定。容器：`docker run` 时 runtime 用一次 `clone(CLONE_NEWNS|CLONE_NEWPID)` 挂上 namespace、写 cgroup 一行、装 seccomp——此后它**每一次系统调用**都还在宿主内核里跑，内核只是先按 namespace 过滤可见性、按 cgroup 记账。VM：guest 第一次执行特权指令就触发 VM exit 交给 hypervisor，guest 有自己的调度器、页表、驱动，也就是另一颗内核。\n\n判据就是一句 `uname -r`：一百个容器一个答案，一台 VM 一个答案。本机 `docker version` 报 `open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified`，`wsl -l -v` 里 docker-desktop 是 STATE=Stopped——这台机器上没有可共享的 Linux 内核，下面改用 Windows 同层机制（Job Object）。\n\n本机三次实测：建 2000 个域对象 6.2~7.8 ms，合 3.1~3.9 µs 一个；起 20 个必须重新初始化运行时的新进程 695.0~743.3 ms，合 34.8~37.2 ms 一个，比值 9528~11192。域对象便宜是因为它**复制 0 份内核状态**，代价也在这里：内核一次提权，域里所有进程一起完蛋。",
       "code": "# 量两种\"新建隔离域\"的成本: 内核对象 vs 重新初始化一个运行时\nimport ctypes\nimport ctypes.wintypes as w\nimport subprocess\nimport sys\nimport time\n\nk32 = ctypes.WinDLL(\"kernel32\", use_last_error=True)\nk32.CreateJobObjectW.restype = w.HANDLE            # Job Object 是 Windows 上 cgroup 的同层物\nk32.CreateJobObjectW.argtypes = [w.LPVOID, w.LPCWSTR]\nk32.CloseHandle.argtypes = [w.HANDLE]\n\nt0 = time.perf_counter()\nhs = [k32.CreateJobObjectW(None, None) for _ in range(2000)]\nt1 = time.perf_counter()\nfor h in hs:\n    k32.CloseHandle(h)\nt2 = time.perf_counter()\n\nt3 = time.perf_counter()\nfor _ in range(20):\n    subprocess.run([sys.executable, \"-c\", \"pass\"])   # 每次都重新初始化一遍解释器\nt4 = time.perf_counter()\n\n# 本机实测: 2000 个 -> 6.2~7.8 ms, 3.1~3.9 us 一个, valid=2000 (重跑浮动)\nprint(\"create 2000 domain objects: %.1f ms, %.1f us each, valid=%d\"\n      % ((t1 - t0) * 1000, (t1 - t0) * 1e6 / 2000, sum(1 for h in hs if h)))\nprint(\"release 2000 handles:       %.1f ms\" % ((t2 - t1) * 1000))\n# 本机实测: 695.0~743.3 ms 总计, 34.8~37.2 ms 一个\nprint(\"spawn 20 fresh runtimes:    %.1f ms, %.1f ms each\"\n      % ((t4 - t3) * 1000, (t4 - t3) * 1000 / 20))\n# 本机实测: 9528~11192\nprint(\"cost ratio (runtime / domain object): %.0f x\"\n      % (((t4 - t3) / 20) / ((t1 - t0) / 2000)))\n",

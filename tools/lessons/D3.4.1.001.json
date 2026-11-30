@@ -2,6 +2,20 @@
   "kp_id": "D3.4.1.001",
   "sections": [
     {
+      "title": "概念：关系模型与 SQL是什么、由哪几部分组成",
+      "body": "在关系模型出现之前，数据存在文件或内存结构里：格式只靠代码约定，两个程序读同一份文件各按各的解释；要从一堆记录里挑出「城市是杭州、年龄大于 30」的那些，只能自己写循环逐行判断；两个进程同时改写同一份文件，谁后写谁覆盖谁。关系模型把「数据长什么样」从代码里搬进数据库：列名、类型、约束先声明并落库，读写只通过一句声明式的查询语言表达要什么，不用告诉它怎么找。\n\n最小构成只有三样。①表（relation，一张二维表：横着是行、竖着是列，每列有名字和类型）。②键（key）：主键（primary key）在一张表里唯一标识一行、不许重复也不许为空；外键（foreign key）存的是另一张表的主键值，用来维持参照完整性（referential integrity，即「这条订单的 uid 必须真的存在」）。③SQL（Structured Query Language，结构化查询语言），分三块：DDL 定义结构（建表改表）、DML 读写数据（SELECT/INSERT/UPDATE/DELETE）、DCL 授权（谁能读写哪张表）。再加一层容易被忽略的部件：约束（constraint，NOT NULL、UNIQUE、CHECK、PRIMARY KEY），它是列的契约，由数据库在每次写入时检查，而不是靠应用自觉。\n\n边界有四条硬的。每条格子里只能放一个原子值，不能直接塞数组或子表（要这么干就得另开一张表或存 JSON）；行之间没有顺序，不加排序子句的查询结果顺序不保证，翻页要靠显式的 ORDER BY；空值 NULL 的语义是「未知」而不是「空字符串或 0」，它参与比较得到的是 UNKNOWN，既不真也不假；SQL 是声明式的，你只说结果，访问路径（走哪个索引、先连谁）由优化器决定，所以「同样的结果怎么更快」只能在索引和统计信息上下功夫。层级数据和图结构也不是它的主场，得靠递归查询或外部系统。\n\n最小例子：用户表 usr 三列四行（id 1~4、name、city），订单表 ord 两列五行（id、uid 指向 usr.id）。一句把两表连起来按城市计数的查询，结果两行：杭州 3、北京 2，合计 5 正好等于 ord 的 5 行。若把其中一条订单的 uid 改成 99（usr 里没有这个 id），外键约束当场拒绝，那一行写不进去——键的作用不是装饰，它在写入这一刻就把脏数据挡住了。",
+      "tips": [
+        "建表时就把「哪些列不许为空、哪些列唯一、哪列引用谁」写成约束，别把校验只放在应用层——应用层会漏，数据库不会。",
+        "任何要分页、要稳定输出的列表查询都带显式 ORDER BY，因为关系模型不承诺行顺序，今天顺序对不代表明天还对。",
+        "把「一列存多个值」的冲动换成一张关联表，否则聚合和去重只能靠字符串函数硬拆。"
+      ],
+      "pitfalls": [
+        "把外键当成文档里的口头约定而不建约束，最后表里出现一堆指向已删用户的孤儿行。",
+        "以为不写 ORDER BY 结果就按插入顺序返回，翻页时同一页数据重复出现或整页丢失。",
+        "把 NULL 当空字符串用，过滤条件写等于空串，用未知值的那批行永远筛不出来。"
+      ]
+    },
+    {
       "title": "NULL 不是空值而是未知：过滤只放行 TRUE，聚合却跳过他",
       "body": "4 行成绩表里 `bob` 的 `v` 是 NULL：`count(*)` 实跑 **4**，`count(v)` 实跑 **3**；`avg(v)` 实跑 73.33333333333333，而 `avg(COALESCE(v,0))` 只有 55.0。NULL 的语义不是空，是「不知道」——它不参与平均，只在 `count(列)` 里被跳过。\n\n后果是**取反不等于补集**：`v > 65` 实跑 `ann,cid` 两行，`NOT (v > 65)` 实跑只有 `dan` 一行，2 + 1 = 3 行而不是 4 行。`bob` 在两边都不出现，因为 `NULL > 65` 得到的是 UNKNOWN，而 `WHERE` 只放行 TRUE；`v <> 90` 同样实跑 2 行。\n\n最容易炸的是 `NOT IN`：`v NOT IN (90)` 实跑 2 行，`v NOT IN (90, NULL)` 实跑 **0 行**——列表里混进一个 NULL，整个条件变成空集，不报错。反过来 `name IN ('ann', NULL)` 实跑 1 行，`IN` 里的 NULL 只让匹配更难。\n\n判空只能写 `IS NULL`：`v = NULL` 实跑 0 行，`v IS NULL` 实跑 1 行；空集上的 `sum(v)` 实跑是空而不是 0，要 0 得自己 `COALESCE`。",
       "code": "-- sqlite3 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE score (id INTEGER PRIMARY KEY, name TEXT, v INTEGER);\nINSERT INTO score (id, name, v) VALUES (1,'ann',90), (2,'bob',NULL), (3,'cid',70), (4,'dan',60);\n\n-- 1) 计数与聚合：count(col) 跳过 NULL，count(*) 把他算进来\nSELECT count(*) AS all_rows, count(v) AS known FROM score;\n-- 实跑：4 | 3\nSELECT sum(v), avg(v), min(v), max(v) FROM score;\n-- 实跑：220 | 73.33333333333333 | 60 | 90\nSELECT avg(COALESCE(v, 0)) FROM score;\n-- 实跑：55.0（把未知当成 0 之后的平均值）\n\n-- 2) 取反不等于补集\nSELECT group_concat(name) FROM score WHERE v > 65;\n-- 实跑：ann,cid（2 行）\nSELECT group_concat(name) FROM score WHERE NOT (v > 65);\n-- 实跑：dan（1 行）—— 2 + 1 = 3 行，bob 在两边都没有\nSELECT count(*) FROM score WHERE v <> 90;\n-- 实跑：2（不是 3）\n\n-- 3) 判断空值只能用 IS NULL\nSELECT count(*) FROM score WHERE v = NULL;\n-- 实跑：0\nSELECT count(*) FROM score WHERE v IS NULL;\n-- 实跑：1\n\n-- 4) NOT IN 的列表里混进 NULL，整个条件变成空集\nSELECT count(*) FROM score WHERE v NOT IN (90);\n-- 实跑：2\nSELECT count(*) FROM score WHERE v NOT IN (90, NULL);\n-- 实跑：0（不报错，静默变空）\nSELECT count(*) FROM score WHERE name IN ('ann', NULL);\n-- 实跑：1（IN 列表里的 NULL 只让匹配更难，不污染已经匹配上的行）\n\n-- 5) 空集上的聚合返回 NULL 而不是 0\nSELECT sum(v) FROM score WHERE name = 'bob';\n-- 实跑：（空）\nSELECT COALESCE(sum(v), 0) FROM score WHERE name = 'bob';\n-- 实跑：0\n",

@@ -2,6 +2,19 @@
   "kp_id": "D3.14.11.001",
   "sections": [
     {
+      "title": "概念：信号与中断是什么、由哪几部分组成",
+      "body": "程序必须能被外部事件打断：硬件要用中断告诉 CPU「数据到了」，一个进程要用信号告诉另一个进程「该收尾了」。两者共用一套骨架——停下当前控制流、跳到处理代码、处理完再回来——但触发源、执行上下文与可控性完全不同；把信号当成「软件中断」就会写出在 handler 里做业务、加锁、等 IO 的错误代码。所以先把两种机制各自的构成拆开，再逐项对照区别。\n\n中断侧构成：中断源（网卡、时钟、键盘把线路电平拉起来）、中断控制器（APIC，汇总并排序）、中断向量表（IDT，向量号到入口地址）、ISR（中断服务例程，跑在内核栈、处于关中断的上下文）、下半部（softirq、DPC、tasklet，把耗时部分挪出中断上下文）。信号侧构成：信号编号（SIGINT=2、SIGKILL=9、SIGSEGV=11、SIGCHLD=17）、待处理位图（pending set，记着还没投递的信号）、阻塞掩码（blocked mask）、处置表（disposition：默认动作、忽略、用户 handler）、投递路径（kill、tgkill、raise 置位，目标进程下一次从内核返回用户态时调 handler）。\n\n边界逐项对照：中断没有目标、面向 CPU；信号必须指名目标进程。中断由硬件产生、在内核上下文执行、不能阻塞；信号由内核或进程产生、在目标进程的用户态执行、可以阻塞（能 sleep）。中断可以屏蔽但不能忽略；信号可以忽略（SIGCHLD 默认就被丢掉），SIGKILL 与 SIGSTOP 不可捕获也不可忽略。信号的处置是覆盖不是叠加，装一次就一直有效；CPython 只在主线程运行 handler，多线程下也只是串行插在同一个线程上。\n\n最小例子（本机 Windows + CPython 3.12）：主线程装 SIGINT handler，另一线程在 0.05 秒时 raise_signal(2)，主线程正在 while 里累加。handler 进入与退出时读到的 counter 差值是 0——它不是并发执行，是把主线程插了一刀，插点在两条字节码之间；handler 记录的线程 id 正是主线程；handler 里放 time.sleep(0.15) 占住主线程 150 毫秒，同一 0.35 秒窗口的迭代数从 3917325 掉到 2226334，损失 43.2%。",
+      "tips": [
+        "判断一段代码跑在内核中断里还是用户态，看它能不能阻塞：ISR 里不能睡，信号的 handler 能睡，只是睡的时候你自己的主线程跟着停。",
+        "handler 里读到的就是主线程的栈，局部变量与调用栈深度都和被打断的位置共享，别假设自己处在一个干净状态。",
+        "SIGCHLD 默认被忽略：不装 handler 也收不到通知，子进程照样变僵尸，直到有人 wait。"
+      ],
+      "pitfalls": [
+        "把信号当「中断的另一种写法」，在 handler 里直接做业务（写库、打日志、加锁）。实测一个 150 ms 的 handler 就让主循环吞吐掉 43.2%，线上表现是偶发卡顿、trace 里什么也没有。",
+        "以为多个信号会派给多个线程并行处理。CPython 只在主线程跑 handler，再频繁也只是串行插在同一个线程上。"
+      ]
+    },
+    {
       "title": "中断由硬件打进内核，信号只是往进程位图上置一位",
       "body": "中断的触发源在 CPU 之外：网卡、时钟、键盘把线路电平拉起来，CPU 停下当前指令流跳到内核的 ISR，整段执行发生在内核栈上，被中断的进程毫无感知。信号不同：`kill(pid, SIGINT)` 必须指明目标进程，内核只把该进程待处理位图上的某一位设成 1，真正跑代码的是目标进程自己在用户态调用的一个普通函数。\n\n这段差别能量出来。实测（win32 / CPython 3.12）主线程装 SIGINT handler，另一个线程在 0.05 s 时 `raise_signal`，主线程正在 `while` 里累加：handler 进入与退出时读到的 `counter` 差值是 0，handler 记录的线程 id 就是主线程。它不是并发执行，而是把主线程插了一刀，插点在两条字节码之间。\n\n所以这笔开销记在进程头上而不在内核：handler 里放 `time.sleep(0.15)`，同一个 0.35 s 窗口的迭代次数从 3 917 325 掉到 2 226 334，损失 43.2%。ISR 抢占 CPU 也压低吞吐，但那是中断上下文的账；信号的账直接写进你的主循环。也因此「信号是软件中断」只在「打断控制流」这一条上成立——中断没有目标、由硬件产生；信号有目标、默认动作可以是「忽略」，SIGCHLD 默认就被丢掉。",
       "code": "import signal, threading, time, sys\n\ncounter = 0\nrecord = []\nmain_id = threading.get_ident()\n\ndef handler(signum, frame):\n    before = counter\n    t0 = time.perf_counter()\n    time.sleep(0.15)                 # 故意在 handler 里做慢活\n    record.append({\"thread\": threading.get_ident(),\n                   \"advanced\": counter - before,\n                   \"held_ms\": (time.perf_counter() - t0) * 1000})\n\nsignal.signal(signal.SIGINT, handler)\nthreading.Thread(target=lambda: (time.sleep(0.05),\n                                 signal.raise_signal(signal.SIGINT))).start()\n\nt0 = time.perf_counter()\nwhile time.perf_counter() - t0 < 0.35:\n    counter += 1\nwin = time.perf_counter() - t0\n\nclean = 0\nt1 = time.perf_counter()\nwhile time.perf_counter() - t1 < 0.35:\n    clean += 1\nclean_win = time.perf_counter() - t1\n\nprint(\"[1] platform:\", sys.platform)                                      # win32\nprint(\"[2] handler ran on main thread:\", record[0][\"thread\"] == main_id)   # True\nprint(\"[3] loop counter advanced inside handler:\", record[0][\"advanced\"])  # 0\nprint(\"[4] handler held main thread: %.0f ms\" % record[0][\"held_ms\"])      # 150 ms\nprint(\"[5] iterations: %.2fs window=%d, clean %.2fs window=%d\" % (win, counter, clean_win, clean))\nprint(\"[6] throughput loss: %.1f%%\" % ((1 - counter / clean) * 100))       # 43.2%",

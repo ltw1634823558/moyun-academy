@@ -2,6 +2,20 @@
   "kp_id": "D1.10.004.001",
   "sections": [
     {
+      "title": "概念：C++ 类与继承是什么、由哪几部分组成",
+      "body": "① 解决什么问题。C 的结构体只有数据：构造函数、析构函数都得人手工调用，一旦中间 return 或抛异常就漏。C++ 类把「数据 + 不变式 + 生命周期」绑成一体：构造函数建立不变式，析构函数（RAII）保证释放，虚函数让一个接口对多种实现生效，继承则把这些能力沿类型层次传递。\n\n② 最小构成。**对象与成员**：非静态成员按声明顺序布局，成员函数不占对象空间（含虚函数的类多一个虚表指针 vptr，64 位上 8 字节）。**构造与析构**：构造顺序是「基类 → 成员 → 构造函数体」，析构严格反序，异常展开时析构照样会跑，这正是 RAII 的机制底座。**虚表**：虚调用经 vptr 查表间接跳转，只在**指针或引用**上生效。**继承与可见性**：public / protected / private 决定派生类能看到什么，`override` 与虚析构是把正确性从静默失效变成编译错误的两个必备动作。\n\n③ 边界。构造期间虚调用不会落到派生类（此时 vptr 还指向基类的虚表）；基类缺虚析构时多态 delete 是未定义行为；默认拷贝构造是**逐成员浅拷贝**，指针成员会被两个对象共享；按值传参会**切片**（slicing，派生对象被截成基类部分）；多继承会引入指针偏移调整，布局不可假设。\n\n④ 一个最小例子。`class Shape { virtual double area() const; virtual ~Shape(); };` 在 64 位上 `sizeof(Shape) = 8`——只有 vptr、没有数据。把 10 个不同派生对象存进 `vector<Shape>` 会切片成 10 个基类副本，`area()` 全落基类实现；存进 `vector<unique_ptr<Shape>>` 才是 10 个独立对象，各调各的虚函数。",
+      "tips": [
+        "多态要有指针或引用：函数形参写 `Shape &s` 或 `const Shape *`，写 `Shape s` 就已经切片了。",
+        "只要有虚函数就配一个虚析构，缺它的报错往往出现在 delete 那一行，而不是类定义处。",
+        "类里出现裸指针成员时，先把拷贝构造、拷贝赋值、析构三件事写全（三/五法则）。"
+      ],
+      "pitfalls": [
+        "基类析构不写 virtual 却通过基类指针 delete：派生类的析构根本不跑，成员泄漏且是未定义行为。",
+        "把派生对象按值放进容器：编译通过，所有虚调用静默落到基类版本。",
+        "在构造函数里调用虚函数期待派生行为：此时 vptr 还指向基类，虚调用只到基类实现。"
+      ]
+    },
+    {
       "title": "作用域出口与异常展开都会析构：RAII 的机制底座",
       "body": "局部对象活在栈帧里：编译器在**每一条**退出路径上插入析构调用，退出顺序与构造顺序严格相反。异常抛出时同样如此——从抛出点向外逐层展开，凡是已经**完整构造**的对象都会被析构。C 里这件事靠 `goto cleanup` 手写：单出口、逆序释放，写对不难，但每条提前 `return`、每个 `throw`、每次 `longjmp` 都得靠人复查。C++ 把它编进类型：**只要释放写在析构函数里，退出路径就不再需要被记住**——这是 RAII 的机制底座，也是 `std::vector`、`std::unique_ptr` 能把手工 `free` 换成成员析构的前提。\n\n类层次上的顺序是两段镜像。构造时**基类先、成员按声明顺序、最后自己的函数体**；析构时严格反过来：**先自己的函数体，再成员逆序，最后基类**。于是派生类析构函数体执行时，派生成员全都还活着，基类子对象也仍然可用。\n\n还有一处常被漏掉：构造函数抛出异常时，这个对象**自己的析构不会被调用**（[except.ctor] 只保证已完成的基类与成员被析构）。所以构造函数里 `new` 出来、还没交给成员对象拥有的东西，抛出那一刻就没人收尾。",
       "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[except.ctor]（构造抛出时只析构已完成的子对象）、§[class.dtor]（析构顺序）、§[stmt.dcl]\n#include <iostream>\n#include <stdexcept>\n\nstruct Tracer {\n    const char* name;\n    explicit Tracer(const char* n) : name(n) {\n        std::cout << \"构造 \" << name << std::endl;\n    }\n    ~Tracer() { std::cout << \"析构 \" << name << std::endl; }\n};\n\nstruct Base {\n    Base() { std::cout << \"Base()\" << std::endl; }\n    ~Base() { std::cout << \"~Base()\" << std::endl; }\n};\n\nstruct Derived : Base {\n    Tracer member{\"member\"};\n    Derived() { std::cout << \"Derived()\" << std::endl; }\n    ~Derived() { std::cout << \"~Derived()\" << std::endl; }\n};\n\nint main() {\n    try {\n        Tracer a(\"a\");\n        Tracer b(\"b\");\n        Derived d;                  // Base() -> 构造 member -> Derived()\n        throw std::runtime_error(\"boom\");\n        Tracer c(\"c\");              // 永远不会构造\n    } catch (const std::exception& e) {\n        std::cout << \"捕获 \" << e.what() << std::endl;\n    }\n    std::cout << \"main 结束\" << std::endl;\n    return 0;\n}\n\n// 预期输出（顺序由标准强制，不是实现的自由发挥）：\n//   构造 a / 构造 b / Base() / 构造 member / Derived()\n//   ~Derived() / 析构 member / ~Base() / 析构 b / 析构 a\n//   捕获 boom / main 结束\n//   依据：§[class.dtor] 规定成员与基类按构造逆序析构；§[except.ctor] 规定展开时\n//   对每个已完成构造的自动对象调用析构。c 从未构造，因此不出现。\n",

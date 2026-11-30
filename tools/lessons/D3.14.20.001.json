@@ -2,6 +2,20 @@
   "kp_id": "D3.14.20.001",
   "sections": [
     {
+      "title": "概念：系统调用是什么、由哪几部分组成",
+      "body": "系统调用要解决的问题是「用户态代码不能直接碰硬件和内核数据结构，可读文件、建进程、发包又必须碰」。一个野指针就足以毁掉整台机器，所以硬件把特权级分成两档：低档只能跑自己的代码，高档才允许改页表、碰设备。系统调用就是那道唯一的门——一条指令把 CPU 切到高档，让内核用受控代码替用户办事，办完再切回来。\n\n一次系统调用由五段组成：一条陷入指令（x86-64 上是 syscall，旧机制是 int 0x80，ARM 上是 svc）；一个系统调用号，放在约定寄存器（x86-64 是 rax），内核拿它查 sys_call_table 这张函数指针表，选到具体处理函数；参数传递，最多六个参数走寄存器（rdi、rsi、rdx、r10、r8、r9），更多就传指针，内核必须用 copy_from_user 校验并小心地拷进内核；一次特权级与栈切换，内核栈换上、寄存器保存、可能切换地址空间；一条返回路径，结果放 rax，负值表示 errno，再 sysret 回用户态，中途还可能被信号或调度点打断。\n\n边界要记住：固定成本与数据量无关，空调用也要二十纳秒量级；小 IO 的成本几乎全花在这道门上，读 1 字节与读 1 MB 的差距不在磁盘而在门；同机的普通函数调用只要一两纳秒，两者差一个数量级；虚拟机会额外拦截（一次 VM exit 能到几微秒）；vDSO 把 clock_gettime 这类调用做成用户态只读共享页，绕过这道门；批量接口（readv、writev、sendmmsg）与 io_uring 用一次提交搬多段，都是为了摊薄门的成本。\n\n一个最小例子：本机（python 3.12.10 / Windows 11 / AMD64）20 万次实测，空循环 11.3 ns/次，os.getpid() 33.2 ns/次——扣掉循环基线，一次真正的系统调用约 21.9 ns（零参数、零拷贝、零竞争）。同机 lseek+read 读 1 字节要 3949.7 ns，读 1 MB 要 294943 ns：数据量差 100 万倍，时间只差 74.7 倍，1 MB 那次吞吐 3.56 GB/s 已经在内存带宽上跑，1 字节那次两次调用各约 1.97 µs 几乎全是固定成本。所以 1000 次 1 字节读要 3.95 ms，一次读完只要 3.95 µs。",
+      "tips": [
+        "量系统调用要减掉空循环基线，否则测到的全是解释器循环开销。",
+        "小 IO 优化先减调用次数：把 4 KiB 缓冲改成 64 KiB，调用数直接降到 1/16。",
+        "名字像系统调用的接口未必进内核，vDSO 类（clock_gettime）根本不切模式，别混着算。"
+      ],
+      "pitfalls": [
+        "拿 time.time() 自身当基准去测别的调用：它自己有几十纳秒噪声，会把结论吞掉。",
+        "在虚拟机上测出来的成本直接写进文档：硬件虚拟化会额外拦截 syscall，可能贵好几倍。",
+        "以为 read 的耗时就是磁盘速度：小读的时间几乎全在模式切换，跟介质无关。"
+      ]
+    },
+    {
       "title": "一次系统调用就是一次模式切换，地板价 21.9 ns",
       "body": "用户态调 `os.getpid()` 不是函数调用：CPU 执行 `syscall` 指令切到 ring 0，参数从用户寄存器搬到内核栈，跑 `sys_getpid`，再 `ret` 回来。这条路径上不能缺页、不能碰坏指针，所以每次都要付固定成本。\n\n本机（python 3.12.10 / Windows 11 / AMD64）20 万次实测：空循环 11.3 ns/op，`os.getpid()` 33.2 ns/op——扣掉循环基线，一次「glibc 包装 + 真正进内核」约 21.9 ns。这是系统调用的**地板价**：零参数、零拷贝、零竞争。\n\n`time.perf_counter_ns()` 是反例：63.1 ns/op 全落在用户态的几层函数调用上，因为 Windows 的 QPC 读的是共享的 `KUSER_SHARED_DATA` 页，根本不切模式；Linux 上对应的是 vDSO（`clock_gettime` / `gettimeofday`）。\n\n所以判断「这个调用贵不贵」先问一句：**它到底进没进内核**。同一个「读时间」的接口，走 vDSO 和走真 syscall 能差一到两个数量级。",
       "code": "import os, time\n\ndef bench(label, fn, n):\n    t0 = time.perf_counter()\n    fn(n)\n    t1 = time.perf_counter()\n    per = (t1 - t0) / n * 1e9\n    print(\"%-22s %8d ops -> %8.1f ns/op\" % (label, n, per))\n    return per\n\nN = 200000\n\ndef empty(n):\n    for _ in range(n):\n        pass\n\ndef getpid(n):\n    g = os.getpid\n    for _ in range(n):\n        g()\n\ndef qpc(n):\n    c = time.perf_counter_ns\n    for _ in range(n):\n        c()\n\nbase = bench(\"empty loop\", empty, N)              # 11.3 ns/op\npid = bench(\"os.getpid\", getpid, N)               # 33.2 ns/op\nbench(\"time.perf_counter_ns\", qpc, N)             # 63.1 ns/op\nprint(\"marginal syscall cost: %.1f ns\" % (pid - base))   # 21.9 ns\n",

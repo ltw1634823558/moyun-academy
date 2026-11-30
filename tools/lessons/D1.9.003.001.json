@@ -2,6 +2,20 @@
   "kp_id": "D1.9.003.001",
   "sections": [
     {
+      "title": "概念：Rust 错误处理是什么、由哪几部分组成",
+      "body": "① 解决什么问题。失败有两类，混在一起就两头不讨好：文件不存在、输入格式不对，调用方完全可以换路径重试；数组越界、状态机里不可达的分支，说明代码有缺陷，硬撑只会把坏数据传得更远。异常式设计把两类混成一条 throw 通道，调用方看不到「这个函数会不会失败」。Rust 用类型把两类分开：可恢复的走 Result 值，不可恢复的走 panic（一次受控的展开或中止）。\n\n② 最小构成。五部件：**Result<T, E>**，枚举，两个变体 Ok(T) 与 Err(E)，是普通值，可 match、可返回；**`?` 运算符**，Err 时提前返回，展开式是 `return Err(From::from(e))`，From 是一次错误类型转换；**错误类型设计**，库暴露可 match 的枚举并实现 Display 与 std::error::Error，应用侧用 anyhow::Result 这类擦掉类型的盒子；**panic**，用于缺陷，展开（unwind）逐层跑析构、catch_unwind 能截住；**Option<T>**，表示「没有」而非「失败」，用 ok_or 翻成 Result。\n\n③ 边界。`?` 只能用在返回 Result 或 Option 的函数里，否则要显式处理；Result 不带位置与调用栈，要定位得加上下文或 backtrace；unwrap / expect 只适合「逻辑上不可能失败」和测试，放进库的公开 API 就变成别人的 panic；panic 跨 FFI 是未定义行为，必须在边界上 catch。\n\n④ 最小例子。`fs::read_to_string(p)?;` 在返回 io::Error 的函数里是 1 次提前返回；外层返回自定义 MyError 时，`?` 做 1 次 From::from，把 io::Error 变成 MyError::Io(e)。手工等价是 `match p { Ok(s) => s, Err(e) => return Err(MyError::Io(e)) }`——`?` 省的正是这 4 行样板。",
+      "tips": [
+        "库的公开 API 用具体错误枚举，应用的内部逻辑用 anyhow，两套别混在同一层。",
+        "给错误补语境时把原始错误留在 source 里，map_err 或 .context() 之后照样能往下追溯。",
+        "想确认某处不该 panic，就看它是否在库代码里、正常输入能不能触发它。"
+      ],
+      "pitfalls": [
+        "在库代码里 unwrap：调用方失去选择权，只能陪着一起崩。",
+        "把 `?` 用在返回 () 的函数里：编译不过，要么改签名返回 Result，要么当场显式处理。",
+        "把 panic 当控制流（用 panic 表示「参数不合法」）：调用方既不能 catch，也看不出它会失败。"
+      ]
+    },
+    {
       "title": "panic 与 Result 的分工：调用方能不能合理地继续",
       "body": "选 `panic!` 还是 `Result`，判据只有一条：**调用方有没有合理的办法继续**。\n\n- 文件不存在、连接超时、输入格式不对：调用方能重试、能换条路、能报给用户，这类**可预期失败**返回 `Result`。\n- 下标越界、`None` 被当 `Some` 用、本该穷尽的分支漏了：**代码本身写错了**，返回值救不回来，该 `panic!`。\n\n默认 panic 走 **unwinding**：逐层退栈，**每退一层都跑该层局部变量的 `drop`**，直到 `catch_unwind` 接住，或退到 `main` 之外、以退出码 101 结束。`Cargo.toml` 里写 `panic = \"abort\"` 换成另一套语义：**直接 abort，一个 `drop` 都不跑**，代价是 `catch_unwind` 全面失效。\n\n库最该守住这条线：**别把 panic 抛给调用方**——调用方无从知道你会在哪种输入下炸，而 `Result` 把「这一步可能失败」写进了签名。",
       "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：《The Rust Programming Language》第 9 章「To panic! or Not to panic!」与 std::panic 文档\n// Cargo.toml 的 [profile.release] panic = \"abort\" 会换成直接 abort：不展开、不跑 drop、catch_unwind 失效\n\nstruct Conn(&'static str);\n\nimpl Drop for Conn {\n    fn drop(&mut self) {\n        println!(\"关闭连接 {}\", self.0);\n    }\n}\n\nfn read_port(raw: &str) -> Result<u16, String> {\n    raw.parse::<u16>().map_err(|e| format!(\"端口非法: {e}\"))\n}\n\nfn checked_index(v: &[u8], i: usize) -> u8 {\n    assert!(i < v.len(), \"下标 {i} 越界\");\n    v[i]\n}\n\nfn main() {\n    let mut conn = Conn(\"db-1\");\n    conn.0 = \"db-2\";\n\n    match read_port(\"99999\") {\n        Ok(p) => println!(\"port = {p}\"),\n        Err(e) => println!(\"上层自行处理: {e}\"),\n    }\n\n    let data = vec![1u8, 2, 3];\n    println!(\"ok = {}\", checked_index(&data, 1));\n    // checked_index(&data, 9);   // 越界属于代码 bug，这里就该 panic\n}\n\n// 预期输出：上层自行处理: 端口非法: number too large to fit in target type / ok = 2 / 关闭连接 db-2\n// 若放开注释那行：先打印 thread 'main' panicked at src/main.rs:行:列: 下标 9 越界，展开途中 drop 打印「关闭连接 db-2」，退出码 101",

@@ -2,6 +2,20 @@
   "kp_id": "D3.14.16.001",
   "sections": [
     {
+      "title": "概念：exec 是什么、由哪几部分组成",
+      "body": "exec 要解决的问题是「一个进程怎么换成另一个程序跑」。shell 执行命令、Python 载入脚本，本质都是这件事。如果按「新建进程 + 复制环境」做，就得重新分配 pid、重建 fd 表、重设工作目录、信号状态、优先级——这些父进程早就配好了，重复一遍既慢又容易漏。exec 的思路是只换内存，不换身份。\n\n它的最小构成是四件：一个可执行文件（ELF 或 PE 格式，含代码段、数据段和入口地址 entry point）；一套加载动作——内核读文件头、把段映射进新地址空间、建立初始栈、把 argv（参数数组）和 envp（环境变量数组）拷到栈顶；一次地址空间替换——旧的 mm_struct（内核里管页表的结构）被丢掉，新的建起来，这一步不可回退；一份被原样保留的进程属性清单：pid、进程组与会话、未带 CLOEXEC 标志的已打开 fd、cwd、umask、信号屏蔽字、rlimit、优先级。\n\n边界要记三条：exec 不创建进程，所以「exec 之后那行代码永远不会执行」是定义而不是 bug，只有失败时它才返回 -1 并继续跑旧代码；它换不掉身份——Unix 上 pid 不变，Windows 上 os.execv 的实现是起新进程再让旧进程退出，pid 会变；能留下的东西也有代价——非 CLOEXEC 的 fd 会漏给新程序，argv 与 envp 受栈上限约束（Linux 单个参数约 128 KiB、总量约 6 MiB 量级），脚本要靠 shebang 再由内核起解释器，setuid 位在 exec 那一刻被读取，是权限模型的关键点。\n\n一个最小例子：实测驱动进程打印 parent pid = 8460，exec 之后新映像打印 child pid = 14736、argv = ['child.py']、env = kept-by-parent，而 execv 之后那行一次也没输出——参数被换、环境被继承、旧代码不再运行，三件事一次验证。成本上，fork 一个 100 MiB 进程因写时复制只复制约 2 MiB 页表，约零点几毫秒；exec 一次要读文件、映射、装载，约 0.5~2 ms，Python 解释器首次启动还要再花 20~50 ms 加载标准库；所以 fork 之后却忘了 exec，等于白留一份地址空间。",
+      "tips": [
+        "exec 成功不返回，所以别把它包进 try/except 当普通错误处理，写成「调用失败才返回」的分支。",
+        "继承的 fd 用 CLOEXEC（Python 的 os.open 默认带 O_CLOEXEC）显式关掉，别把监听端口漏给子程序。",
+        "要拿子进程退出码就用 fork+exec+wait 或 subprocess，单靠 exec 换不掉 pid，也就拿不到退出码。"
+      ],
+      "pitfalls": [
+        "以为 exec 会返回：成功后旧映像已经消失，返回值没有意义。",
+        "在 Windows 上拿 pid 做日志关联：os.execv 换了 pid（8460 对 14736），前后对不上。",
+        "exec 之前忘了 flush 父进程的 stdio 缓冲：缓冲随着旧映像一起丢失，输出静默消失。"
+      ]
+    },
+    {
       "title": "exec 换的是映像，进程本身不动",
       "body": "exec 不创建新进程：它把当前进程的用户态地址空间（代码段、数据段、堆、栈、映射区）整个换成新程序的映像，然后从新程序的入口开始执行。pid（Unix 上）、进程组、会话、fd 表、环境变量、当前工作目录、优先级都原样保留——被换掉的只有内存。\n\n实测（Python 3.12 / Windows 11）：驱动进程打印 `parent pid = 8460`，exec 之后新映像打印 `child pid = 14736`、`argv = ['child.py']`、`env = kept-by-parent`，而 execv 后面那行 `line after execv` 一次也没有出现。三件事同时被证实：argv 被换掉、环境变量被继承、exec 之后的旧代码永不执行。\n\npid 的差异是平台细节。Unix 上 exec 保持同一个 pid，ps 里看到的是“同一个进程换了程序”；Windows 上 `os.execv` 的实现是启动新进程后让旧进程退出，所以 pid 变了（8460 对 14736），退出码也不再传递。用 pid 做日志关联的代码在 Windows 上会突然对不上。",
       "code": "import os, shutil, subprocess, sys, tempfile\n\nd = tempfile.mkdtemp()\ntry:\n    child = os.path.join(d, \"child.py\")\n    with open(child, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"import os, sys\\n\"\n                \"print('child  pid =', os.getpid())\\n\"\n                \"print('child  argv=', [os.path.basename(a) for a in sys.argv])\\n\"\n                \"print('child  env =', os.environ.get('MYVAR'))\\n\")\n    drv = os.path.join(d, \"drv.py\")\n    with open(drv, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"import os, sys\\n\"\n                \"print('parent pid =', os.getpid())\\n\"\n                \"sys.stdout.flush()\\n\"\n                \"os.environ['MYVAR'] = 'kept-by-parent'\\n\"\n                \"os.execv(sys.executable, [sys.executable, sys.argv[1]])\\n\"\n                \"print('line after execv')\\n\")\n    cp = subprocess.run([sys.executable, drv, child], capture_output=True, text=True)\n    print(cp.stdout.rstrip())\n    print(\"driver exit =\", cp.returncode)\n    print(\"'line after execv' appeared:\", \"line after execv\" in cp.stdout)\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",

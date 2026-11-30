@@ -2,6 +2,20 @@
   "kp_id": "D3.15.10.001",
   "sections": [
     {
+      "title": "概念：系统调用执行过程是什么、由哪几部分组成",
+      "body": "① 解决什么问题。八句动作打乱后要按顺序排，靠语感排不准。要解决的是把「顺序」变成一句可查的话：**这一步要用的东西，上一步给出来了吗**。系统调用的每一步都产出一个具名的东西——req、寄存器内容、syscall 号、handler、retval、errno、result——产物与被消耗的输入一一对应，顺序就唯一了，不用背。\n\n② 最小构成。四样。一、用户态的一层**封装**（算出 fd、buf、n 这些实参）；二、一条**陷入指令**（int 0x80 或 syscall），把 CPU 从用户态切进内核态；三、内核里的**分发表**，按 syscall 号选 handler；四、一套**两次翻译的返回约定**：内核返回 -2，库函数把它翻成 -1 并置 errno=2。八个步骤（call、marshal、trap、dispatch、service、retval、unmarshal、result）就是这四样在时间上的展开，每一个都对应一个可打印的产物。\n\n③ 边界。三条。一、trap 必须在 marshal 之后：先陷入再装寄存器，内核读到的 rdi、rsi 是上一次系统调用的残留值。二、dispatch 与 service 可以合成一步实现，但产物要分开算：handler（按号选出的函数）与 retval（handler 的返回值）是两个东西，排序题把它们合成一个就排不出唯一解。三、跨特权级带来两条硬限制：不能内联、参数只能经寄存器或内存传递；信号会打断它，慢速系统调用被打断后返回 EINTR。\n\n④ 最小例子。打开的是一份不存在的文件：errno=2（ENOENT），内核返回 -2，库函数返回 -1——同一件事的三个视角。把 dispatch 与 service 对调：8 步里只失败 1 步，第 4 步 service 报「需要 handler 而缺 handler」；层顺序串变成 UUUKKKKU，与正确顺序**完全一致**，所以按层检查看不出来，只有按产物检查才露。唯一解这一侧：8 个步骤两两共 C(8,2)=28 对，7 条依赖边求传递闭包正好 28 对、一格不剩，于是合法排列只有 1 种。",
+      "tips": [
+        "每一步写清「产出什么、需要什么」，两列对不上就是顺序错位。",
+        "内核与库函数的返回值分开记：-2 与（-1，errno=2）是同一次失败的两个视角。",
+        "8 步的闭包要填满 28 对；只连边不校验闭包，会把「看起来能排」当成「唯一解」。"
+      ],
+      "pitfalls": [
+        "把 dispatch 与 service 合成一步排：handler 与 retval 混成一个产物，8 步就排不出唯一解。",
+        "只看层顺序检查对错：对调 dispatch 与 service 后层串仍是 UUUKKKKU，完全一样，必须按产物查才能发现。",
+        "把 errno 与返回值当成同一个东西：内核返回 -2、库函数返回 -1 并置 errno=2，两个数写反，现象就解释不了。"
+      ]
+    },
+    {
       "title": "八步链的判据：这一步要用的东西，上一步给出来了吗",
       "body": "题干给的是八个打乱的句子，判据不能靠语感，只能问一句：**这一步要用的东西，上一步给出来了吗**。把一次系统调用写成八条记录，每条四个字段——动作、层、产出物、需要的产物：\n\n- `call` 算出 fd/buf/n，产出 `req`，无前置；`marshal` 装进 rax=1 与 rdi/rsi/rdx，产出 `regs`，要 `req`；\n- `trap` 执行 `syscall` 指令，产出 `ring0`，要 `regs`；`save` 在内核栈上写 trap frame，产出 `frame`，要 `ring0`；\n- `dispatch` 拿 frame 里的 rax 查 `sys_call_table`，产出 `handler`，要 `frame`；`service` 由 handler 真正写文件，产出 `retval`，要 `handler`；\n- `restore` 把 retval 放回 frame 再 `iretq`，产出 `ring3`，要 `retval` 与 `frame`；`unmarshal` 回用户态检查符号，产出 `result`，要 `ring3` 与 `retval`。\n\n实跑打印 8 行、用户层 4 步、内核层 4 步、7 条内部链接 `[(0, 1), …, (6, 7)]`。产物表首尾两格空着：第 0 步不消费任何东西（**入口假设**），第 7 步的 `result` 没人要（**出口产物**）。只有这两格开着，中间每格的「需要」都能在前面找到「产出」——这才叫链。「保存现场」与「陷入内核」这类相邻概念之所以不能换位，就因为前者要的 `ring0` 只有后者能给。",
       "code": "CHAIN = [\n    (\"call\",      \"user\",   \"算出 fd/buf/n\",            \"req\"),\n    (\"marshal\",   \"user\",   \"装进 rax=1 rdi/rsi/rdx\",   \"regs\"),\n    (\"trap\",      \"user\",   \"执行 syscall 指令\",         \"ring0\"),\n    (\"save\",      \"kernel\", \"在栈上写 trap frame\",       \"frame\"),\n    (\"dispatch\",  \"kernel\", \"rax 查 sys_call_table\",    \"handler\"),\n    (\"service\",   \"kernel\", \"handler 真正写文件\",        \"retval\"),\n    (\"restore\",   \"kernel\", \"retval + iretq\",           \"ring3\"),\n    (\"unmarshal\", \"user\",   \"检查 retval 的符号\",        \"result\"),\n]\nprint(\"步骤 层      动作                          产出\")\nfor i, (name, layer, act, out) in enumerate(CHAIN):\n    print(\"%-4d %-7s %-28s %s\" % (i, layer, act, out))\nprint(\"步数=%d 用户层=%d 内核层=%d\" % (len(CHAIN),\n      sum(1 for s in CHAIN if s[1] == \"user\"),\n      sum(1 for s in CHAIN if s[1] == \"kernel\")))\n\nprod = {s[3]: i for i, s in enumerate(CHAIN)}\ncons = {CHAIN[i][3]: i + 1 for i in range(len(CHAIN) - 1)}\nprint(\"产物       生产者 消费者\")\nfor s in CHAIN:\n    print(\"%-10s %-6s %s\" % (s[3], prod[s[3]], cons.get(s[3], \"-\")))\nlinks = [(prod[a], cons[a]) for a in cons]\nprint(\"内部链接 %d 条: %s\" % (len(links), links))\nprint(\"入口假设: 第 0 步不需要任何前置产物; 出口产物 result 没人消费\")\n",

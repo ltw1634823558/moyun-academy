@@ -2,6 +2,19 @@
   "kp_id": "D3.14.2.001",
   "sections": [
     {
+      "title": "概念：缺页中断是什么、由哪几部分组成",
+      "body": "CPU 只认页表：取指或访存时由 MMU 查 PTE，有效位为 0 就无法完成翻译。硬件自己搬不动数据——它不知道文件系统，不知道页在磁盘的哪里，也不会分配页框，所以只能「停下来交给内核、补好再回来」。缺页中断处理要回答的就是这件事：翻译失败时谁负责补齐、补完之后如何继续，并且整个过程不能让用户程序察觉。\n\n最小构成分五层：触发（MMU 发现 PTE 无效或权限不符，抛 #PF 异常，出错线性地址写进 CR2，错误码区分读 / 写 / 取指 / 用户态）；判别（内核查当前进程的区域表 VMA / VAD，判断地址是否落在合法区间、权限是否匹配，不合法就投递 SIGSEGV 或 access violation）；取页（确定页的来源：匿名页给零页或从 swap 换回、文件页命中 page cache 或去读盘、写时复制 COW 现场复制一份）；装填（分配页框、写 PTE（帧号 + 权限位 + 有效位）、flush 对应 TLB 项）；返回（恢复现场，重新执行同一条指令）。\n\n边界有三条。缺页是正常路径而不是错误，用户态看不见，只有非法地址或权限不足才是 SIGSEGV。缺页一次只处理一页：大页（2 MiB 或 1 GiB）把缺页次数按粒度摊薄。处理过程必须可重入——指令会被重试，写了一半的副作用会重放，所以内核路径不能留下不可回退的中间状态。成本还分两级：软缺页（minor，页已在内存或 page cache）与主缺页（major，要读盘）差几个数量级。\n\n最小例子：映射一个恰好 4 KiB 的文件，读偏移 0 缺页 +1，读偏移 4096 再 +1，回头再读偏移 0 却是 +0。每页只在第一次被触碰时缺一次，说明计数单位是「页」不是「字节」，也说明返回后重试的是同一条指令——第二次翻译时 PTE 已经有效。",
+      "tips": [
+        "缺页次数按「触碰的不同页数」估，不按访问次数估：同一页读一万次也只缺一次。",
+        "Linux 看 /proc/<pid>/stat 的 minflt、majflt 两列；Windows 对应 GetProcessMemoryInfo 的 PageFaultCount。",
+        "测量前先空调用两次计数器——第一次调用本身会带进几页，否则会把 +1 读成 +2。"
+      ],
+      "pitfalls": [
+        "把缺页当异常：缺页是正常路径，用户态看不见；看到 SIGSEGV 说明地址或权限不对，不是「缺页没处理」。",
+        "以为大页一定更快：2 MiB 页把缺页次数降到 1/512，但一次主缺页要搬 2 MiB，随机小访问反而更慢。"
+      ]
+    },
+    {
       "title": "缺页返回后重试的是同一条指令",
       "body": "进程第一次访问某个虚拟地址时，CPU 先拿页表翻译，发现该页的页表项**有效位是 0**，于是抛出缺页异常（x86 上是 `#PF`，出错地址留在 `CR2` 里），控制权交给内核。内核先判断这个地址是否落在进程某段合法的 VMA 内、权限是否匹配：不匹配就是非法访问（SIGSEGV / access violation）；匹配则说明「页还没搬进来」，属于正常流程。\n\n关键在最后一步：**内核返回后重新执行同一条指令**。页表项已经补好，这次翻译成功，指令照常完成，进程察觉不到中间进过内核。实测一个 4 KiB 文件的映射：第一次读偏移 0 缺页 +1，读偏移 4096 再 +1，回头再读偏移 0 却是 +0——每一页只在第一次触碰时缺一次。\n\n由此有两条实践结论：缺页次数约等于「触碰到的不同页数」，与访问次数无关；页越大缺页越少，但每次要搬的数据越多。也因为指令会被重试，缺页处理必须可重入、失败可回退，不能留下写了一半的副作用。",
       "code": "import ctypes, mmap, os, shutil, tempfile\n\nclass PMC(ctypes.Structure):\n    _fields_ = [(\"cb\", ctypes.c_ulong), (\"PageFaultCount\", ctypes.c_ulong),\n                (\"PeakWorkingSetSize\", ctypes.c_size_t), (\"WorkingSetSize\", ctypes.c_size_t),\n                (\"QuotaPeakPagedPoolUsage\", ctypes.c_size_t), (\"QuotaPagedPoolUsage\", ctypes.c_size_t),\n                (\"QuotaPeakNonPagedPoolUsage\", ctypes.c_size_t), (\"QuotaNonPagedPoolUsage\", ctypes.c_size_t),\n                (\"PagefileUsage\", ctypes.c_size_t), (\"PeakPagefileUsage\", ctypes.c_size_t)]\n\n_psapi = ctypes.WinDLL(\"psapi\")\n_k32 = ctypes.WinDLL(\"kernel32\")\n\ndef faults():\n    p = PMC()\n    p.cb = ctypes.sizeof(PMC)\n    _psapi.GetProcessMemoryInfo(ctypes.c_void_p(_k32.GetCurrentProcess()),\n                                ctypes.byref(p), p.cb)\n    return p.PageFaultCount\n\nfaults(); faults()      # 预热：第一次调用本身会带进几页，别算进测量\n\nprint(\"page size\", mmap.PAGESIZE)                # 4096\ntmp = tempfile.mkdtemp(prefix=\"pf_\")\ntry:\n    path = os.path.join(tmp, \"p4.bin\")\n    with open(path, \"wb\") as f:\n        f.write(b\"P\" * 4 * mmap.PAGESIZE)\n    with open(path, \"r+b\") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:\n        for off in (0, mmap.PAGESIZE, 0):\n            n = faults()\n            b = m[off]\n            print(\"offset\", off, \"->\", bytes([b]), \"faults +\", faults() - n)\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n# 实测：offset 0 -> b'P' faults + 1\n#       offset 4096 -> b'P' faults + 1\n#       offset 0 -> b'P' faults + 0   （同一页第二次访问不再缺页）\n",

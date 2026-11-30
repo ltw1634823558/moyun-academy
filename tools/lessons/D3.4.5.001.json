@@ -2,6 +2,20 @@
   "kp_id": "D3.4.5.001",
   "sections": [
     {
+      "title": "概念：事务隔离级别是什么、由哪几部分组成",
+      "body": "两个事务同时在跑，会互相看到对方的中间状态，于是出现三种现象：脏读（dirty read，读到了别人还没提交、随后可能被回滚的值）、不可重复读（non-repeatable read，同一事务内两次读同一行拿到不同值）、幻读（phantom read，同一事务内两次同样的范围查询多出或少掉行）。隔离级别就是「这几种现象允许哪些发生」的档位表，代价是并发度：挡得越多，事务之间排队越久。\n\n最小构成两块。①四个档位，从松到紧：READ UNCOMMITTED（连脏读都允许）、READ COMMITTED（只读已提交的版本）、REPEATABLE READ（同一事务内每次读同一个快照）、SERIALIZABLE（等价于串行执行，幻读也挡）。②实现手段：共享锁（S 锁，读时加，别人不能改）与排他锁（X 锁，改时加，别人读写都要等），两段锁协议（2PL：加锁阶段只加不解、解锁阶段只解不加）；快照读（MVCC，多版本并发控制，事务开头拍一张读视图）；间隙锁（gap lock，锁住索引里两值之间的空位，专门用来挡「查的时候还没有、写的时候冒出来」的行）。档位通过一条设置语句切换，也可以按会话或按单个事务设。\n\n边界有三点常被忽略。①级别可以按会话、按事务设，同一个库里两个连接能跑在不同档位，所以「我们库是什么级别」这句话本身不精确。②标准只规定必须挡住哪些现象，不规定怎么挡：MySQL InnoDB 默认 REPEATABLE READ 并用间隙锁补幻读，PostgreSQL 默认 READ COMMITTED，SQLite 默认接近 SERIALIZABLE 并另有读未提交的开关。③级别越高并发越低，最紧一档下大量读会互相阻塞甚至死锁；而它解决不了「逻辑上必须串行」的业务，比如先查余额再扣款，仍要靠行锁、版本号乐观锁或唯一约束。\n\n最小例子：表里初始 3 行。连接 A 开事务读计数得到 3；连接 B 插入 1 行并提交（B 自己读到 4）；A 再读仍是 3，这是 REPEATABLE READ 的快照在起作用；A 提交后再读才变 4。把 A 的开事务语句去掉（自动提交，每条语句一个事务），同样的序列 A 会先后读到 3、4、5 三个值。再看脏读：只有共享缓存模式加上读未提交开关才观测得到——C 在 D 未提交时读到 2 行，D 回滚后 C 又回到 1 行；把开关关掉，C 读同一张表直接报锁冲突。",
+      "tips": [
+        "先想清楚这条业务能容忍哪种现象，再选档位；一律用最严档位换来的只是随机超时与死锁。",
+        "验证隔离级别别读文档，开两个连接把交替序列跑一遍，把每一步读到的行数打出来。",
+        "写后立刻读的关键路径读主库或粘住同一连接，别让快照把刚写的值藏起来。"
+      ],
+      "pitfalls": [
+        "以为换了档位就能防幻读，却没注意实现用的是快照而非间隙锁，范围查询照样多出一行。",
+        "长事务配上较严档位，写请求整段时间排队，表现为随机 500 与超时。",
+        "把某一种数据库的默认档位经验直接搬到另一种数据库，同一条统计语句从一致变不一致。"
+      ]
+    },
+    {
       "title": "隔离级别回答的是「读哪一版」，sqlite 直接发快照",
       "body": "隔离级别这个名词回答的只有两件事：**这个事务读到的行是哪个版本**，以及**它什么时候放锁**。四档标准的差别只用一条序列就能量出来：一个连接改而不提交、另一个连接读（脏读）；提交后再读同一行（不可重复读）；再插一行后数行数（幻读）。\n\n实测（sqlite 3.49.1，WAL）：A 把 bal 改成 0 还没提交时，B 读到 100；B 在 `BEGIN` 里读到 100 之后，A 提交 bal=55 并插入 id=3，B 第二次仍读到 100、`count(*)` 仍是 2；B 提交后才读到 55、count 3。三档异常一个都没出现。\n\n原因在**版本**而不在级别：WAL 下写者往新页里写，读者继续读事务开始时的快照，写不覆盖读，读者也不用等写者。所以 sqlite 实际只有两种形态：显式事务里拿快照（等价快照隔离，强于 READ COMMITTED），或者每条语句一个快照（等于读已提交）。它**不提供 READ UNCOMMITTED**，读不到未提交的行。\n\n代价是：快照挡住读冲突，挡不住写冲突。两个事务从同一份快照各算出新值再写回，后提交的覆盖先提交的——第 4 节会用 1050 而不是 1100 把它量出来。",
       "code": "import os, shutil, sqlite3, tempfile\n\nd = tempfile.mkdtemp()\nsetup = a = b = None\ntry:\n    p = os.path.join(d, \"app.db\")\n    setup = sqlite3.connect(p, isolation_level=None)\n    print(\"journal_mode:\", setup.execute(\"PRAGMA journal_mode=WAL\").fetchone()[0])\n    setup.execute(\"CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER)\")\n    setup.executemany(\"INSERT INTO acct VALUES (?, ?)\", [(1, 100), (2, 100)])\n\n    a = sqlite3.connect(p, isolation_level=None, timeout=0.2)\n    b = sqlite3.connect(p, isolation_level=None, timeout=0.2)\n\n    # 1) 脏读试探：A 改完不提交，B 能不能看见\n    a.execute(\"BEGIN IMMEDIATE\")\n    a.execute(\"UPDATE acct SET bal = 0 WHERE id = 1\")\n    print(\"A 未提交，A 自己读:\", a.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n    print(\"B 读同一行:\", b.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n\n    # 2) 可重复读 / 幻读试探：B 在同一个事务里读两次，中间 A 提交\n    b.execute(\"BEGIN\")\n    print(\"B 事务内第 1 次读:\", b.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n    a.execute(\"ROLLBACK\")\n    a.execute(\"BEGIN IMMEDIATE\")\n    a.execute(\"UPDATE acct SET bal = 55 WHERE id = 1\")\n    a.execute(\"INSERT INTO acct VALUES (3, 7)\")\n    a.execute(\"COMMIT\")\n    print(\"A 提交 bal=55 并插入 id=3\")\n    print(\"B 事务内第 2 次读:\", b.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])\n    print(\"B 事务内 count(*):\", b.execute(\"SELECT count(*) FROM acct\").fetchone()[0])\n    b.execute(\"COMMIT\")\n    print(\"B 提交后再读:\", b.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0],\n          \"count:\", b.execute(\"SELECT count(*) FROM acct\").fetchone()[0])\nfinally:\n    for c in (a, b, setup):\n        if c is not None:\n            c.close()\n    shutil.rmtree(d, ignore_errors=True)",

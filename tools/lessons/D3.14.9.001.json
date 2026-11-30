@@ -2,6 +2,19 @@
   "kp_id": "D3.14.9.001",
   "sections": [
     {
+      "title": "概念：僵尸进程是什么、由哪几部分组成",
+      "body": "子进程退出时会产生一批「只此一次」的信息：退出码、终止信号、资源用量（rusage，含 CPU 时间与缺页数）。父进程随时可能来问，但内核既不能预知它什么时候来问，也不能替它猜结果。于是内核把进程拆成两次注销：第一次把能还的全还掉（内存映射、页表、fd 表、信号队列、共享内存挂接），只留下一个壳；第二次由父进程取状态时触发，把壳也销毁（Linux 上是 release_task）。这个「已退出但未回收」的壳就是僵尸进程（zombie）。\n\n最小构成四件：已退出的子进程的 task_struct（进程控制块，里面存 PID、状态 EXIT_ZOMBIE、退出码、终止信号与 rusage）；父进程尚未执行的回收动作（wait、waitpid、wait4，或 Windows 上关闭最后一个进程句柄）；父子关系链与 SIGCHLD 通知（告诉父进程「有子进程结束了」）；以及 PID 号（回收完成前不得复用，否则新进程会被误认成旧进程）。Windows 的对应物是进程内核对象加句柄引用计数：退出码存在对象里，只要还有人持有句柄就读得到。\n\n边界：僵尸不占 CPU、不占内存页，只占 PID、任务结构与一条退出记录，所以 top 看不出异常，ps 里成片的 defunct 才是信号；僵尸与孤儿不是一回事——僵尸已退出、孤儿还活着；僵尸数量上限就是 PID 上限（Linux 的 pid_max 常见 32768 或 4194304）；父进程先退出时僵尸会被 init 或 subreaper 收养并回收，所以重启父进程能清掉一批；它只发生在「父子之间」，服务自己 wait 掉了就不算。\n\n最小例子（本机 Windows 11 + CPython 3.12）：子进程 sys.exit(3) 之后只轮询退出码、不 wait：用 OpenProcess 打开它的 PID 仍然成功，GetExitCodeProcess 读出 3，本进程句柄数 +4；再调 p.wait() 之后仍能读 3（状态取到了，记录还没销毁）；del p 并 gc.collect() 之后 OpenProcess 返回 0、GetLastError=87（ERROR_INVALID_PARAMETER），句柄数从 +4 回落到 +2。",
+      "tips": [
+        "僵尸不占 CPU、不占内存页，它占的是「PID 号 + 任务结构 + 一条退出记录」，所以看 top 没用，看 ps 里的 defunct 才有用。",
+        "OpenProcess 返回 0 且 GetLastError 是 87（ERROR_INVALID_PARAMETER）说明记录真的没了；返回非 0 就说明还有人拿着引用。",
+        "Linux 上对应的证据是 /proc/<pid>/stat 第 3 个字段（Z 就是僵尸）与 /proc/<pid>/status 的 State 行。"
+      ],
+      "pitfalls": [
+        "以为子进程 exit 了就和它没关系：只要父进程不取状态，这个 PID 号谁都不能复用。",
+        "在任务管理器里看不到子进程就断定「内核已回收」——它只列活进程，退出记录根本不显示。"
+      ]
+    },
+    {
       "title": "退出先把资源交回，只留下一张记录",
       "body": "进程退出不是「消失」，是**分两步注销**。Linux 上 `do_exit()` 先把能还的都还掉：`mm_struct`、页表、fd 表、信号队列、共享内存挂接，然后给进程状态写上 `EXIT_ZOMBIE`——但 `task_struct` 故意不释放。为什么不一起放掉？退出码、终止信号、`rusage`（CPU 时间、缺页数）**只在退出那一刻产生**，父进程随时会来问，内核不能替它猜。真正的销毁是 `release_task()`：由父进程 `wait4()` 触发，任务结构、内核栈、pid 号一起还回去。\n\nWindows 没有 `fork`（实测 `hasattr(os, \"fork\")` 为 `False`），但同一条契约还在，只换了记账方式：进程是内核对象，退出后对象**不会消失**，只要还有句柄引用它，退出码就一直读得到。实测子进程 `sys.exit(3)` 之后，用 `OpenProcess` 打开它的 pid 仍然成功，`GetExitCodeProcess` 读出 `3`——进程早不跑了，记录还挂着。\n\n所以「进程已退出」和「记录已销毁」是两件事，中间那段窗口的产物就是僵尸。后面几节算的就是这段窗口的账。",
       "code": "import ctypes, ctypes.wintypes as wt, gc, os, subprocess, sys, time\nimport psutil\n\nK32 = ctypes.WinDLL(\"kernel32\", use_last_error=True)\nOpenProcess = K32.OpenProcess\nOpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]\nOpenProcess.restype = wt.HANDLE\nGetExitCodeProcess = K32.GetExitCodeProcess\nGetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]\nGetExitCodeProcess.restype = wt.BOOL\nCloseHandle = K32.CloseHandle\nCloseHandle.argtypes = [wt.HANDLE]\nCloseHandle.restype = wt.BOOL\nQUERY = 0x1000          # PROCESS_QUERY_LIMITED_INFORMATION\n\n\ndef peek(pid):\n    # 只读退出记录：能打开就说明这条记录还挂在系统里\n    h = OpenProcess(QUERY, False, pid)\n    if not h:\n        return None, ctypes.get_last_error()\n    code = wt.DWORD(0)\n    GetExitCodeProcess(h, ctypes.byref(code))\n    CloseHandle(h)\n    return code.value, 0\n\n\nme = psutil.Process()\nh0 = me.num_handles()\nprint(\"os.name\", os.name, \"fork\", hasattr(os, \"fork\"))\n\np = subprocess.Popen([sys.executable, \"-c\", \"import sys; sys.exit(3)\"])\npid = p.pid\nwhile p.poll() is None:        # 只要退出码，不做回收\n    time.sleep(0.005)\n\nprint(\"exit code\", p.returncode, \"peek\", peek(pid), \"dhandles\", me.num_handles() - h0)\n# 实跑: exit code 3 peek (3, 0) dhandles 4   <- 进程已退出，记录仍可打开\n\np.wait()\ntime.sleep(0.02)\nprint(\"after wait  peek\", peek(pid), \"dhandles\", me.num_handles() - h0)\n# 实跑: after wait  peek (3, 0) dhandles 4   <- 状态取到了，记录还没销毁\n\ndel p                          # 最后一个引用消失，句柄才关\ngc.collect()\ntime.sleep(0.05)\nprint(\"after del   peek\", peek(pid), \"dhandles\", me.num_handles() - h0)\n# 实跑: after del   peek (None, 87) dhandles 2   <- 87 = ERROR_INVALID_PARAMETER\n",

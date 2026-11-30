@@ -2,6 +2,20 @@
   "kp_id": "D3.4.7.001",
   "sections": [
     {
+      "title": "概念：聚簇索引与非聚簇索引是什么、由哪几部分组成",
+      "body": "索引只回答「这行在树的哪个叶子」，真正的问题是：整行其它列去哪拿？两种答案决定了两种索引。聚簇索引里叶子就是数据本身，拿到键就拿到了整行；非聚簇索引里叶子只有「索引列 + 主键值」，还得再查一次主键索引把整行捞回来——这次额外的查找叫回表（第二棵树上的一次查找）。理解这两者的差别，等于理解了「一次索引查询要读几次页」。\n\n最小构成三个部件。①聚簇索引（clustered index，通常就是主键索引）：叶子节点直接是数据页，表的行按主键顺序物理排列，因此一张表只能有一个。②非聚簇索引（non-clustered index，又叫二级索引 secondary index）：叶子存「索引列值 + 主键值」，主键值只是路标、不是物理地址，所以行被移动也不影响它。③覆盖索引（covering index）：查询要读的列全在二级索引里，不必回表，执行计划会明确写出「覆盖」。\n\n边界有四条。①聚簇索引的「顺序」是物理顺序：自增主键时插入总在尾部，很省；用随机值做主键时每插一行都可能插到中间，触发页分裂与随机写，写入吞吐掉一个档。②二级索引查询要回表，代价是两棵树的两次查找，返回行很多时优化器可能判定不如全表扫。③一张表只有一份聚簇结构，主键选错（比如选了会变的业务列）几乎改不动，只能重建表。④不同数据库形态不同：MySQL InnoDB 一定有聚簇索引（没主键就用隐式行号），PostgreSQL 是堆表、默认没有聚簇索引，一次性重排只是临时动作，SQLite 的行号表本质上就是聚簇的。\n\n最小例子：2000 行表、主键 1~2000 连续。按主键查一行：只走聚簇索引，约 2~3 次页读拿到整行。按一个非主键列查、且需要读到其它列：二级索引约 2~3 次页读拿到主键，再回表约 2~3 次页读，合计 4~6 次。若只要那一列本身、二级索引就能覆盖，又回到 2~3 次。同一行数据，回表让页读翻倍。",
+      "tips": [
+        "主键优先用单调递增值（自增或有序 ID），随机主键的插入代价会体现在页分裂和写延迟上。",
+        "高频只读列表页尽量让查询列落在索引里，用覆盖索引把回表次数降到零。",
+        "选主键之前先想「这列会不会变」，聚簇结构一旦定型，改主键等于重建整张表。"
+      ],
+      "pitfalls": [
+        "拿 UUID 当聚簇主键，随机插入导致大量页分裂，写入延迟随数据量线性变差。",
+        "以为加了二级索引就只读索引，返回列都在索引外，回表两次树查找被忽略。",
+        "把某数据库的「主键即聚簇」经验搬到堆表数据库，页读次数的估算全错。"
+      ]
+    },
+    {
       "title": "聚簇索引的叶子放的是整行，二级索引的叶子只有主键",
       "body": "InnoDB 里一张表就是一棵按主键排序的 B+ 树，叶子页直接放整行，这棵树就是**聚簇索引**：按主键查一行只下降一次就拿到全部列。\n\n二级索引是另一棵树，叶子只存 `(索引列, 主键值)`。按 `org_id` 拿到主键后还要回聚簇索引再走一次才取到 `name`，这叫**回表**。同一条 WHERE、只改 select 列，代价就差一个量级：20 万行表上 `count(org_id)` 是 `USING COVERING INDEX`，`count(name)` 变成 `USING INDEX`（每行回表），实测 5.1 ms 对 42.9 ms。\n\nSQLite 的对应物：rowid 表按 rowid 聚簇，`INTEGER PRIMARY KEY` 是 rowid 别名；`WITHOUT ROWID` 表更接近 InnoDB。\n\n取舍：把查询要用的列都放进索引能省掉回表，代价是索引变宽、写入变贵。",
       "code": "import sqlite3, time\n\ncon = sqlite3.connect(\":memory:\")\ncon.executescript(\"\"\"\nCREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT, org_id INTEGER);\nCREATE INDEX i_org ON u(org_id);\n\"\"\")\ncon.execute(\"WITH RECURSIVE r(v) AS (SELECT 1 UNION ALL SELECT v+1 FROM r WHERE v<200000)\"\n            \" INSERT INTO u(id, name, org_id) SELECT v, 'name-'||v, v%100 FROM r\")\n\n# 同一个 WHERE，只改 select 的列：只查索引列 = 覆盖索引；查别的列 = 回表\nfor sql, tag in [(\"SELECT count(org_id) FROM u WHERE org_id BETWEEN 10 AND 89\", \"covering\"),\n                 (\"SELECT count(name)   FROM u WHERE org_id BETWEEN 10 AND 89\", \"lookup\")]:\n    steps = [row[-1] for row in con.execute(\"EXPLAIN QUERY PLAN \" + sql)]\n    best = 1e9\n    for _ in range(5):\n        t0 = time.perf_counter()\n        n = con.execute(sql).fetchone()[0]\n        best = min(best, (time.perf_counter() - t0) * 1000)\n    print(\"%-8s rows=%-6d %-56s best=%.1f ms\" % (tag, n, steps[0], best))",

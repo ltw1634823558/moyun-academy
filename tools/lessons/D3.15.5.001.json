@@ -2,6 +2,20 @@
   "kp_id": "D3.15.5.001",
   "sections": [
     {
+      "title": "概念：并发原语配对是什么、由哪几部分组成",
+      "body": "① 解决什么问题。Lock、Semaphore(1)、RLock 在「同时能进来几个线程」这个问题上给出的答案完全一样，配对题于是很难只用一列数字分开它们。要解决的是：在这三者给出同一个数字的地方，补一条能把它们分开的判据。实测 8 个线程各持锁 4 毫秒，峰值并发是：无保护 8、Lock 1、Semaphore(3) 3、Semaphore(1) 1、RLock 1——第一列只分得开「有保护」与「没保护」，后三个挤在一起。\n\n② 最小构成。五样。一、**共享状态**：被读写的几个变量；二、**临界区**：不能被打断的多步读改写；三、**互斥装置**：原子指令、锁；四、**等待装置**：条件变量、信号量计数；五、**调度与唤醒**：谁先被叫醒。与这五样配套的判据有三条：释放权归谁（锁要求谁拿谁放，信号量任何线程都能补发）、可重入性（同一线程再进一次会不会自锁）、通知记账不记账（发出去的通知在没有等待者时去了哪里）。\n\n③ 边界。三条。一、原子操作只保一个变量的一次读改写，两个变量之间仍能读出中间态：每个变量各配一把锁、两条临界区紧挨着写时，采样 1.2 到 3.4 万次是 0 次违例，中间插一条别的语句就立刻出现违例。二、条件变量不记事：先置谓词再 notify_all()、消费者随后才 wait()，3 次试验 3 次超时；信号量反过来记账，先 release() 两次再让消费者进来，两次都立刻拿到许可。三、死锁与活锁在进度上一模一样（progress 增量都是 0、日志里没有任何异常），只有 CPU 时间分得开：环路等待的两把锁版本 0.0 毫秒，拿不到就重试的两个线程 187 到 203 毫秒。\n\n④ 最小例子。8 个线程抢同一把锁、每次持锁 4 毫秒：串行化的理论总时长是 32 毫秒，实测 Lock 版峰值并发 1、Semaphore(3) 版峰值 3、无保护版峰值 8。再往里加一层才分得开后三个：同一线程连续进两次，Lock 与 Semaphore(1) 当场挂住（主线程等自己拿的锁），RLock 返回进入计数 2 并正常退出。所以配 RLock 的依据是「能重入」，不是「并发上限为 1」。",
+      "tips": [
+        "两个原语的并发上限相同时，换下一列判：谁能释放、能不能重入、通知记不记账。",
+        "Lock 与 Semaphore(1) 的区别不在强弱而在释放权：线程 A 拿、线程 B 放的场景只有信号量能做。",
+        "调试并发问题先量 CPU 时间：0.0 毫秒是死锁（都在等），几百毫秒是活锁（都在转）。"
+      ],
+      "pitfalls": [
+        "把 Semaphore(1) 当 Lock 用：单线程里看不出差别，一旦「谁等谁放」跨了线程，锁会抛 RuntimeError（释放非本线程持有的锁）。",
+        "把条件变量当「更轻的信号量」：notify 在没人等的时候直接丢掉，3 次试验 3 次超时；条件变量必须配谓词，谓词还要在锁里改。",
+        "把死锁当「跑得慢」：两把锁的版本 progress 增量为 0、CPU 时间 0.0 毫秒，等多久都不会好；监控只看「任务超时」会把它判成性能问题。"
+      ]
+    },
+    {
       "title": "配对的第一列不算数：进入数相同，释放权与重入性才分得开",
       "body": "这一组概念爱出错，是因为 `Lock`、`Semaphore(1)`、`RLock` 在「同时能进来几个线程」上给出的答案完全一样。8 个线程各持锁 4 ms 实测峰值并发：无保护 8、`Lock` 1、`Semaphore(3)` 3、`Semaphore(1)` 1、`RLock` 1——只看这一列，五种配法里有三种无法区分。\n\n分得开它们的是另外两列：**同一线程能不能重复进入**、**释放权归谁**。`Lock` 没有持有者概念，让另一个线程替它 `release()` 实测输出 accepted by non-owner；`RLock` 记 owner，非持有者释放直接 `RuntimeError: cannot release un-acquired lock`；信号量不跟踪持有者，只维护一个计数，于是 `Semaphore(1)` 被多放一次后连做 5 次非阻塞 `acquire`，有 2 次成功进去，互斥当场破掉。\n\n所以判据是数三样东西：进入数上限（常数 1 还是可配置 N）、重入性、释放权。换一对为什么不成立，就落在第三列上：把「互斥锁」换成「计数 1 的信号量」，前两列都对得上，第三列对不上——信号量的许可可以由任何线程补上，而互斥的语义里没有这个动作。",
       "code": "import threading, time\n\n\nclass NoGuard:                      # 对照组：没有任何保护\n    def __enter__(self):\n        return self\n\n    def __exit__(self, *exc):\n        return False\n\n\ndef peak(guard, n=8, hold=0.004):   # 8 个线程，每个持锁 4 ms，量峰值并发\n    cur = [0]\n    top = [0]\n    m = threading.Lock()\n\n    def body():\n        with guard:\n            with m:\n                cur[0] += 1\n                top[0] = max(top[0], cur[0])\n            time.sleep(hold)\n            with m:\n                cur[0] -= 1\n\n    ts = [threading.Thread(target=body) for _ in range(n)]\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return top[0]\n\n\nprint(\"8 threads, each holds the guard 4 ms: peak concurrent entries\")\nfor name, g in ((\"no guard\", NoGuard()), (\"Lock\", threading.Lock()),\n                (\"Semaphore(3)\", threading.Semaphore(3)),\n                (\"Semaphore(1)\", threading.Semaphore(1)),\n                (\"RLock\", threading.RLock())):\n    print(f\"  {name:<13} peak={peak(g)}\")\n\n\ndef probe_release(make, label):     # 释放权归谁：让另一个线程来 release\n    lk = make()\n    lk.acquire()\n    out = []\n\n    def other():\n        try:\n            lk.release()\n            out.append(\"accepted by non-owner (no owner concept)\")\n        except RuntimeError as e:\n            out.append(f\"RuntimeError: {e}\")\n\n    t = threading.Thread(target=other)\n    t.start()\n    t.join()\n    try:\n        lk.release()\n    except RuntimeError:\n        pass\n    print(f\"  {label:<13} release from another thread -> {out[0]}\")\n\n\nprint(\"who may release:\")\nprobe_release(threading.Lock, \"Lock\")\nprobe_release(threading.RLock, \"RLock\")\n\nsem = threading.Semaphore(1)        # 多放一次许可，上限会被抬到 2\nsem.release()\nok = sum(1 for _ in range(5) if sem.acquire(blocking=False))\nprint(f\"  Semaphore(1) + 1 stray release -> non-blocking acquires that got in = {ok}\")\n",

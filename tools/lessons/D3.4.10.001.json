@@ -2,6 +2,20 @@
   "kp_id": "D3.4.10.001",
   "sections": [
     {
+      "title": "概念：主从复制与读写分离是什么、由哪几部分组成",
+      "body": "单库同时干三件事：接收写、服务读、供备份。任何一件出问题都牵连另外两件：机器宕机数据全丢，因为没有副本；报表把 CPU 打满，交易跟着变慢；备份只能在生产库上做，还得挑时间锁表。主从复制（replication）先把数据复制到多台机器，读写分离（read/write splitting）再把读流量分出去，两件事合起来才把「单点」变成「一组」。\n\n最小构成五个部件。①主库（primary，也叫 master）：唯一接受写的地方，写完把变更按顺序写成 binlog（二进制日志，一行变更一条事件并带位点）。②从库（replica，也叫 slave）：只读，两个线程——IO 线程把主库日志拉回来落成 relay log（中继日志），SQL 线程按顺序重放到自己的数据页。③位点：文件名加偏移，或全局事务号 GTID，用来标记「重放到哪了」，断点续传与延迟判断都靠它。④复制模式：异步（主库提交完就返回，不等从库，默认且最快）、半同步（至少一个从库确认收到日志才返回）。⑤路由层：中间件或应用代码把写指向主库、读指向从库，并负责事务内的一致性。\n\n边界有四条。①默认异步意味着主从延迟（lag）：从库落后主库几毫秒到几秒，于是「写完立刻读」可能读到旧值，称为读己之写问题，关键路径必须读主库或把会话粘在主库。②从库通常只读，写请求打到从库直接报错。③主库上一句大 DDL 或大事务会让从库重放很久，延迟雪崩。④复制只保证「同一份数据多一份」，不解决容量与跨片查询，切换时还要选主、要防脑裂，延迟最大时切换会丢最后几条。监控延迟是这条链上唯一能提前发现问题的指标。\n\n最小例子：1 主 2 从，写入 500 次每秒、读 4000 次每秒。主库承担 500 次写、产出两份日志流；两个从库各承担 2000 次读，单机读负载从 4000 降到 2000。设延迟 300 毫秒：主库更新后立刻读主库拿到新值，同一条查询打到从库读到 300 毫秒前的旧值。写后立刻读的接口如果不强制走主库，就会返回旧数据，前端看到的症状是「刚保存又变回去了」。",
+      "tips": [
+        "把复制延迟当一级指标盯着，超过阈值就告警；延迟是这条链上最先坏的东西。",
+        "写后立刻读、事务内的读一律走主库或粘住会话，其余读才分流到从库。",
+        "大 DDL 和大事务放到低峰或分批执行，从库重放跟不上时的雪崩都由此而来。"
+      ],
+      "pitfalls": [
+        "读请求全量分流到从库，秒杀或下单后立刻查询读到旧值，用户以为没成功又下一单。",
+        "把从库当成「也能写」的第二主库，写入打到只读实例直接报错。",
+        "没有任何延迟监控，切换时才发现从库落后几分钟，回滚与补数据无从下手。"
+      ]
+    },
+    {
       "title": "主从复制重放的是语句，从库会自己再算一遍",
       "body": "语句级复制搬的是**SQL 文本**，从库把同一条语句再执行一遍，「算一次」就变成「算两次」。实测：同一条 `INSERT INTO t (id, v) VALUES (600, abs(random()) % 1000)` 分别灌进两个库，5 行里 5 行取值不同，两库 `sum(v)` 对不上（随机值每次不同，差多少看运气）；`strftime('%s','now')` 因为从库晚 1.1 秒回放，两边时间戳差整 1 秒（实测一对 1795966981 与 1795966982，具体数值随运行时刻变）。行级复制只传「哪一行的值从什么变成什么」，同一个值两边必然相同（实测 same = True），所以 MySQL 5.7 起默认 `binlog_format=ROW`：语句级把正确性押在「两边执行环境完全一致」上，而 `NOW()`、`UUID()`、`@@session` 变量、没有 `ORDER BY` 的 `LIMIT` 都不保证这个前提。代价在体积：一句 `UPDATE t SET flag = 1` 改 10 万行，ROW 要写 10 万份行镜像，语句级只写一行 SQL。选型判据不是谁更先进，而是「这条链路能不能容忍一次重算」。",
       "code": "import sqlite3, time\n\nDDL = (\"CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);\"\n       \"INSERT INTO t (id, v) VALUES (1,10),(2,20),(3,30),(4,40),(5,50);\")\n\ndef fresh():\n    con = sqlite3.connect(\":memory:\")\n    con.executescript(DDL)\n    return con\n\n# 语句级复制：两个库各自执行同一段 SQL 文本\nprimary, replica = fresh(), fresh()\nfor i in range(5):\n    sql = \"INSERT INTO t (id, v) VALUES (%d, abs(random()) %% 1000)\" % (100 + i)\n    primary.execute(sql)\n    replica.execute(sql)\nprimary.commit()\nreplica.commit()\ndiff = 0\nfor i in range(5):\n    a = primary.execute(\"SELECT v FROM t WHERE id=?\", (100 + i,)).fetchone()\n    b = replica.execute(\"SELECT v FROM t WHERE id=?\", (100 + i,)).fetchone()\n    diff += a != b\nprint(\"statement mode: diff rows =\", diff, \"of 5\")\nprint(\"statement mode: sum primary =\", primary.execute(\"SELECT sum(v) FROM t\").fetchone()[0],\n      \"replica =\", replica.execute(\"SELECT sum(v) FROM t\").fetchone()[0])\n\n# 行级复制：主库算好这一个值，只把值发过去\nsp, sr = fresh(), fresh()\nval = sp.execute(\"SELECT abs(random()) % 1000\").fetchone()[0]\nfor con in (sp, sr):\n    con.execute(\"INSERT INTO t (id, v) VALUES (600, ?)\", (val,))\nprint(\"row mode: same =\", sp.execute(\"SELECT v FROM t WHERE id=600\").fetchone()\n      == sr.execute(\"SELECT v FROM t WHERE id=600\").fetchone())\n\n# 时间函数：从库晚 1.1 秒回放同一条语句\ntp, tr = fresh(), fresh()\nts = \"INSERT INTO t (id, v) VALUES (700, strftime('%s','now'))\"\ntp.execute(ts)\ntp.commit()\ntime.sleep(1.1)\ntr.execute(ts)\ntr.commit()\nprint(\"time func: primary =\", tp.execute(\"SELECT v FROM t WHERE id=700\").fetchone()[0],\n      \"replica =\", tr.execute(\"SELECT v FROM t WHERE id=700\").fetchone()[0])",

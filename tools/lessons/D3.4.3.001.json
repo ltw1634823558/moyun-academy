@@ -2,6 +2,20 @@
   "kp_id": "D3.4.3.001",
   "sections": [
     {
+      "title": "概念：索引是什么、由哪几部分组成",
+      "body": "没有索引时，按某列等值找行只能顺序读全表：2000 行要比较 2000 次，数据涨到 200 万行，耗时跟着涨 1000 倍，而这条语句一个字都没改。索引（index）就是给某几列另建一份「有序副本 + 位置指针」，把「找到满足条件的行」从逐行判断变成沿树定位，代价从随行数线性增长降到随层数对数增长。\n\n最小构成只有两部分：①排好序的键（把索引列的值按顺序排好，重复值也按顺序叠在一起）；②指向行的位置（在聚簇索引里就是数据页本身，在非聚簇索引里是主键值）。载体通常是 B+ 树（一种多叉平衡查找树，内部节点只放键和子指针，所有数据在叶子层，叶子之间用链表串起来，所以既支持等值也支持范围）。再叠加两个衍生概念：选择性（selectivity，不同值的个数除以总行数，越接近 1 越能筛掉行）、复合索引（把多列拼成一个键，按列序逐级比较，查询必须命中左侧连续的前缀才用得上）。\n\n边界得记住。①索引不改结果，只改访问路径，代价在写侧：每次插入、更新、删除都要多维护一条树路径，页满时还要页分裂（把一页拆成两页、父节点多一个指针）。②它占磁盘，行数没多少但建了三四份索引，索引体积可能比表本身还大。③列上套函数或运算（加个 0、转个类型）会让索引失效，因为树里排的是列的原始值。④只查复合索引的后面几列用不上它，最左前缀是硬规则。⑤要不要用由优化器算代价决定，选择性太差时它宁可全表扫。\n\n最小例子：2000 行日志表、user_id 只有 50 个不同值（选择性 50/2000 = 2.5%）。无索引时按 user_id 查，要读 2000 行；在 (user_id, created) 上建好索引后，同一个条件只命中 40 行，其余 1960 行一次不碰——读的行数从 2000 降到 40，改的只是那句建索引的语句。",
+      "tips": [
+        "改索引前后各看一次执行计划，把两次「扫了多少行、用了哪个索引」并排贴进评审，代价才看得见。",
+        "复合索引按「等值列在前、范围列在后」排，只查后几列的语句要么另建索引、要么把列序改过来。",
+        "选择性差（不同值很少）的列单独建索引收益很小，优先和筛选性强的列组合成复合索引。"
+      ],
+      "pitfalls": [
+        "只按「查询里出现过这一列」建索引，最后几十份索引把写入拖慢一倍，读却没快多少。",
+        "在列上做运算或套函数来「统一格式」，索引直接失效，压测时才看出全表扫。",
+        "以为有了索引就一定走索引，选择性 2% 以下的列常被优化器放弃。"
+      ]
+    },
+    {
       "title": "索引把 20 万行的逐行比较换成 3~4 次页定位",
       "body": "`t` 表 20 万行、每页 4096 字节，表本身 946 页。不建索引时 `WHERE k=123456` 的计划只有一行 `SCAN t`——从第 1 页扫到第 946 页逐行判等，本机两次运行 9.49 ms 与 10.25 ms。建 `idx_k` 后变成 `SEARCH t USING INDEX idx_k (k=?)`，同一条查询 0.106 ms 与 0.118 ms；代价是库从 946 页涨到 1521 页，索引吃掉 575 页（约 2.2 MB）。\n\n这几十倍不是「索引有魔法」，而是 B+ 树把定位从 O(N) 压成 O(log 扇出 N)：一页塞几百个键，20 万行 3 到 4 层就落到叶子页。`SEARCH` 与 `SCAN` 的差别就是「能不能直接跳到那一页」。\n\n代价要一起算：同样插 20 万行，无索引 222 ms、有索引 838 ms（3.8 倍）。所以索引不是越多越好，而是「给哪些 `WHERE`/`ORDER BY` 付这笔写放大」：先看计划是 `SCAN` 还是 `SEARCH`，再看慢日志里的占比。",
       "code": "import sqlite3, tempfile, os, shutil, time\n\ntmp = tempfile.mkdtemp(prefix=\"idx_\")\ntry:\n    con = sqlite3.connect(os.path.join(tmp, \"t.db\"))\n    con.executescript(\"\"\"\n    PRAGMA page_size=4096;\n    CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER NOT NULL, v TEXT);\n    INSERT INTO t(k,v) WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<200000)\n      SELECT x, 'v'||x FROM c;\n    \"\"\")\n    con.commit()\n\n    def plan(sql):\n        return [r[3] for r in con.execute(\"EXPLAIN QUERY PLAN \" + sql)]\n\n    def bench(sql, arg, n=5):\n        best = 1e9\n        for _ in range(n):\n            s = time.perf_counter()\n            con.execute(sql, (arg,)).fetchall()\n            best = min(best, time.perf_counter() - s)\n        return best * 1000\n\n    print(\"rows\", con.execute(\"SELECT count(*) FROM t\").fetchone()[0])\n    print(\"page_size\", con.execute(\"PRAGMA page_size\").fetchone()[0],\n          \"page_count\", con.execute(\"PRAGMA page_count\").fetchone()[0])\n    print(\"plan_no_index\", plan(\"SELECT v FROM t WHERE k=123456\"))\n    t_scan = bench(\"SELECT v FROM t WHERE k=?\", 123456)\n\n    con.execute(\"CREATE INDEX idx_k ON t(k)\")\n    con.commit()\n    print(\"page_count_with_index\", con.execute(\"PRAGMA page_count\").fetchone()[0])\n    print(\"plan_index\", plan(\"SELECT v FROM t WHERE k=123456\"))\n    t_seek = bench(\"SELECT v FROM t WHERE k=?\", 123456)\n    print(\"scan_ms %.2f  seek_ms %.3f  ratio %.0f\" % (t_scan, t_seek, t_scan / t_seek))\n    print(\"range_plan\", plan(\"SELECT v FROM t WHERE k BETWEEN 100 AND 200\"))\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n",

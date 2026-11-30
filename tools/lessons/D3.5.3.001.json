@@ -2,6 +2,20 @@
   "kp_id": "D3.5.3.001",
   "sections": [
     {
+      "title": "概念：认证与授权是什么、由哪几部分组成",
+      "body": "① 解决什么问题：把一个请求拆成两个独立的问题——「这个请求属于谁」（认证，authentication）和「这个身份对这条资源做这个动作，允不允许」（授权，authorization）。两者必须分开，是因为答案的产地不同：认证只看凭证，与资源无关；授权必须让资源参与判断。合成一步的后果是：只要你能登录，你就能访问所有人的数据。\n\n② 最小构成：认证 = 凭证（credential，口令、令牌、证书）+ 校验器（verifier，比对摘要或验签的那段代码）+ 主体（subject，认证成功后得到的一个稳定标识）+ 会话（session 或 token，必须带过期时间）。授权 = 策略（policy，写成「主体 + 资源 + 动作」的三元组）+ 决策点（PDP，算出 allow/deny 的那段逻辑）+ 执行点（PEP，真正拦住请求的中间件）+ 资源侧的归属字段（如 order.owner）。缺了最后一项，策略只能写到「登录用户可以访问 /orders」，写不到「只能访问自己的订单」。\n\n③ 边界：认证成功不等于授权通过——登录了不代表能看别人的订单。401 与 403 的分界线也按这两件事划：401 是「没认出你是谁」（缺凭证或凭证失效），403 是「认出你了但不许」；前端把 403 当登录过期去刷新令牌，会用同一凭证无限重试。授权必须落到资源级：路由级校验只看得到 subject，看不到 order.owner，它放过的每个请求都还没被问过「这条记录是不是你的」，这就是水平越权（同一角色越界访问别人的同权限资源）。另外两条边界：令牌必须有过期与撤销手段，否则一次泄露永久有效；策略判断必须集中在一处，散落在各个 handler 里必然漏掉几个。\n\n④ 一个最小例子：用户 u7 登录拿到一个 32 字节随机令牌，base64url 编码后 43 个字符，有效期 900 秒。请求 `GET /orders/1001`：认证层解码令牌得到 subject=u7，这一步只花 1 次查表；授权层读到 order#1001 的 owner=u3，与 u7 不等，返回 403。把授权那一行删掉，同一请求返回 200 和这条订单的全部字段——一条记录、一个 if，差的就是一次数据泄露。",
+      "tips": [
+        "先问「资源有没有参与判断」：只看到 subject 的校验是认证，看到 owner 的才是授权，这一句能判掉大多数越权写法。",
+        "401 与 403 别混：401 该去刷新凭证，403 刷新一百次也还是 403，前端把 403 当过期处理只会堆日志。",
+        "令牌给三样东西：主体、过期时间、可撤销标识；只给主体的是永久通行证。"
+      ],
+      "pitfalls": [
+        "把 `@login_required` 当权限系统：它只回答「你是谁」，不回答「这条记录是不是你的」，水平越权的缺口全在这里。",
+        "把 403 当「未登录」返回给前端：前端刷新令牌后重试，日志里堆满同一请求的 403，真正的问题被噪声盖住。",
+        "策略散落在各 handler 里手写 if：新增一个接口就多一次遗漏机会，策略要集中一处、以（主体, 资源, 动作）为单位表达。"
+      ]
+    },
+    {
       "title": "401 与 403 之间隔着一次查库：授权挂在路由上，订单表漏 80%",
       "body": "认证回答的是「这个请求属于谁」，产出一个 subject；授权回答的是「这个 subject 对这条资源做这个动作，允不允许」。两者的分界线不是状态码，而是**资源本身有没有参与判断**。路由层的 `@login_required` 只看得到 subject，看不到 `order.owner`——它放过的每个请求都还没被问过「这条记录是不是你的」。\n\n1000 条订单、5 个用户、每人 200 条：u0 走资源级校验只看到 200 条；把校验退回路由级，同一个 u0 看到 **1000 条**，多出来的 **800 条（80%）** 就是水平越权的全部产出。删除接口更直接：u0 删 u3 的订单，路由级返回 204（真删了），资源级返回 403。\n\n代价不对称：写的时候省下的是每个接口一行 owner 判断，被利用时付出的是全表数据、一批客服工单和一次通报。这也解释了 401 与 403 为什么不能混：401 是「没认出你」，403 是「认出了但不许」。前端把 403 当登录过期去刷新令牌，会用同一个令牌无限重试。",
       "code": "ORDERS = [{\"id\": i, \"owner\": f\"u{i % 5}\", \"amount\": 100 + i} for i in range(1000)]\nME = \"u0\"\n\ndef authenticated(user):\n    return user is not None\n\ndef owns(user, order):\n    return order[\"owner\"] == user\n\ndef list_orders(user, guard_on_resource):\n    if not authenticated(user):\n        return 401\n    if not guard_on_resource:\n        return 200, len(ORDERS)\n    return 200, sum(1 for o in ORDERS if owns(user, o))\n\nprint(\"orders in db:\", len(ORDERS))\nprint(\"anonymous        ->\", list_orders(None, True))\nprint(\"logged-in u0     ->\", list_orders(ME, True))\nprint(\"guard only route ->\", list_orders(ME, False))\nleak = list_orders(ME, False)[1] - list_orders(ME, True)[1]\nprint(\"rows leaked to u0:\", leak, f\"({leak / len(ORDERS):.0%} of the table)\")\n\ndef delete(actor, order_id, check):\n    order = ORDERS[order_id]\n    if check == \"route\":\n        return 204, \"deleted\"\n    if check == \"resource\" and not owns(actor, order):\n        return 403, \"not your order\"\n    return 204, \"deleted\"\n\nprint(\"route-level  u0 deletes u3 order ->\", delete(\"u0\", 3, \"route\"))\nprint(\"resource-lvl u0 deletes u3 order ->\", delete(\"u0\", 3, \"resource\"))",

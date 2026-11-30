@@ -2,6 +2,19 @@
   "kp_id": "D3.14.6.001",
   "sections": [
     {
+      "title": "概念：内存映射文件是什么、由哪几部分组成",
+      "body": "read() 的路径是「磁盘、page cache、内核缓冲、用户缓冲」，同一份数据在内存里存在两份，还要多一次拷贝；大文件顺序处理和多进程共享时，这笔拷贝与临时缓冲都是浪费。内存映射文件（memory-mapped file）把文件的一段字节直接接进进程的地址空间：读写变成普通内存访问，内核的页缓存就是数据的唯一副本，不必再拷进用户堆。它还顺带解决了共享——多个进程映射同一个文件时，页表项指向同一批物理页。\n\n最小构成六件：文件描述符 fd（打开的文件的进程侧下标）；page cache（内核里缓存文件内容的物理页，Windows 叫 section object）；地址空间区域（Linux 的 VMA、Windows 的 VAD，记录这段虚拟地址的起止、权限、私有还是共享）；页表项（初始标记为无效，按需指向 page cache 里的页）；映射参数（起始偏移必须页对齐，长度在建映射时就定死）；回写机制（脏页由内核延迟回写，需要立刻落盘就调 msync 或 FlushViewOfFile）。\n\n边界：建映射不等于读数据，数据在第一次访问该页时才由缺页装入；映射长度固定，文件变长后必须重新映射才能看到新内容，越界访问直接报错；私有映射（MAP_PRIVATE）写时复制，共享映射（MAP_SHARED）的修改会回写文件；小文件映射比 read 贵（建映射与缺页的开销摊不开），大文件的随机访问才划算；Windows 的映射对象在创建时就要声明最大长度。\n\n最小例子：一个 64 MiB 的文件，即 67108864 字节、16384 页。os.stat 只翻元数据，缺页 +0；建完 mmap 缺页 +1、工作集 +4 KB（只做了页表记账，没读数据）；读 m[0] 再 +1~2 次缺页，这时才真正把那一页挂进页表；m.size() 恒等于建映射时的 st_size。",
+      "tips": [
+        "fd 只是下标，st_ino 才是内核里那个文件的身份；os.stat 只翻元数据，永远不产生数据页缺页。",
+        "映射长度在建映射时定死，文件变长后需要重新 mmap 才能看到新内容。",
+        "同一个 fd 可以反复映射出多个视图，句柄数不变，映射数照涨——这是两笔账。"
+      ],
+      "pitfalls": [
+        "把 mmap 当成「先把文件读进内存」：建完映射就以为数据已在内存，其实 m[0] 那一下才触发缺页，冷缓存时要等磁盘（毫秒级）。",
+        "以为 m.size() 会随文件增长：实测它恒等于建映射时的 st_size，越界读直接 IndexError: mmap index out of range。"
+      ]
+    },
+    {
       "title": "open 拿到的只是下标，映射才把它接进页表",
       "body": "`open()` 返回的 fd 只是进程里一张表的下标。真正的东西在内核：文件表项（Linux 的 `struct file`，Windows 的文件对象）记着访问模式和读写位置，再往下指向 inode——大小、权限、数据块位置都在那里，dentry 负责把路径翻译成 inode。`os.stat()` 走的就是这条链，一次数据页都不碰，实测 64 MiB 文件 `dfault 0`。\n\n`mmap()` 干的是另一件事：拿这个 fd 找到同一份 page cache（Windows 上叫 section object），在地址空间里划一段区域（Linux 的 VMA、Windows 的 VAD），把页表项建好——但先指向「无效」。所以建映射本身不读数据：实测 `after mmap dfault 1 dws_kb 4`，只多一次记账性的缺页和 4 KiB 工作集。\n\n真正的 IO 发生在第一次访问：`m[0]` 触发缺页，内核把 page cache 里那一页挂进你的页表，指令继续跑，你看不到「读文件」这个动作——实测 `after m[0]` 再 1~2 次缺页。这也解释了 mmap 在多进程里为什么天然共享：两个进程映射同一个文件，页表项指向**同一批物理页**，一个写另一个立刻看见；而 `read()` 是各拷一份到各自的堆。",
       "code": "import ctypes, ctypes.wintypes as wt, mmap, os, shutil, tempfile\n\nK32 = ctypes.WinDLL(\"kernel32\")\nREST = (\"peakws\", \"ws\", \"qpeak\", \"qused\", \"nqpeak\", \"nqused\", \"pagefile\", \"peakpagefile\")\n\n\nclass PMC(ctypes.Structure):\n    # PROCMEMORY_COUNTERS：cb + 缺页次数 + 8 个 SIZE_T，共 72 字节\n    _fields_ = [(\"cb\", wt.DWORD), (\"faults\", wt.DWORD)] + [(n, ctypes.c_size_t) for n in REST]\n\n\nGMEM = K32.K32GetProcessMemoryInfo\nGMEM.argtypes = [wt.HANDLE, ctypes.POINTER(PMC), wt.DWORD]\nGMEM.restype = wt.BOOL\n\n\ndef probe():\n    c = PMC()\n    c.cb = ctypes.sizeof(PMC)\n    GMEM(K32.GetCurrentProcess(), ctypes.byref(c), c.cb)\n    return c.faults, c.ws // 1024          # 累计缺页次数、工作集 KB\n\n\nd = tempfile.mkdtemp(prefix=\"mmap_stat_\")\ntry:\n    p = os.path.join(d, \"data.bin\")\n    with open(p, \"wb\") as f:               # 64 MiB 真字节，不是稀疏洞\n        for _ in range(64):\n            f.write(bytes(range(256)) * 4096)\n\n    st = os.stat(p)                        # 只读元数据，不碰数据页\n    f0, w0 = probe()\n    print(\"stat size\", st.st_size, \"nlink\", st.st_nlink, \"dfault\", probe()[0] - f0)\n\n    f = open(p, \"rb\")\n    m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)   # 建映射，不读内容\n    f1, w1 = probe()\n    print(\"after mmap dfault\", f1 - f0, \"dws_kb\", w1 - w0)  # 1 次缺页，4 KB\n\n    v = m[0]                               # 第一次触碰这一页，缺页发生在这里\n    f2, w2 = probe()\n    print(\"after m[0] dfault\", f2 - f1, \"dws_kb\", w2 - w1, \"byte\", v)\n    print(\"m.size()\", m.size(), \"== st_size\", m.size() == st.st_size)\n\n    m.close()\n    f.close()\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",

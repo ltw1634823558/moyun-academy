@@ -2,6 +2,20 @@
   "kp_id": "D3.4.4.001",
   "sections": [
     {
+      "title": "概念：数据库范式是什么、由哪几部分组成",
+      "body": "一张表把订单、用户、商品三类事实塞在一起时，同一个事实会存很多份：用户的城市在 1000 条订单里重复 1000 次。后果是三类异常。更新异常：改一个用户的地址要更新 1000 行，漏一行就出现两个城市。插入异常：新用户还没下单，表里没有地方存他。删除异常：删掉某人最后一笔订单，连他的地址一起消失。范式（normal form）就是一组「怎么拆表才能消灭这类异常」的规则，判据是函数依赖。\n\n最小构成三个概念加三档规则。①函数依赖（functional dependency，写成 X → Y：X 的每个取值只对应一个 Y，例如 user_id → user_city）；②候选键（candidate key，能唯一决定整行的那组列，从中选一个做主键）；③三档规则：第一范式 1NF 要求每格一个原子值、不存列表；第二范式 2NF 在复合主键下要求每个非键列依赖整个键，不能只依赖其中一列；第三范式 3NF 要求非键列之间不能互相决定，即不允许 user_id → user_city 这种跨越键的传递依赖。再往上一档 BCNF 更严：每个决定因素本身都必须是候选键。\n\n边界要讲明白：范式不是越高越好。①拆表之后一次查询要连回三四张表，报表语句可能从几十毫秒变成几百毫秒；②数仓和报表刻意反范式，维表冗余、宽表预聚合，就是为了少连接；③用 JSON 列、数组列直接违反 1NF，这是明确的工程取舍——省了拆表、省了连接，代价是不能给其中字段建普通索引、也难以做约束校验；④日志和时序表只写不改、不共享同一事实，根本没有更新异常，规范化只带来麻烦。\n\n最小例子：订单宽表 6 列（订单号、用户 id、用户姓名、用户城市、商品 id、商品单价）存 1000 行，其中城市在 1000 行里各存一份。按 3NF 拆成两张：订单表 4 列 1000 行，用户表 3 列 100 行。冗余从 1000 份降到 100 份，改一次地址从更新 1000 行变成更新 1 行，代价是查订单要多连一张只有 100 行的表。",
+      "tips": [
+        "拆表的判据只有一条：这个事实是否在别处重复出现、且会被人改；不会改的重复（比如历史快照）不必拆。",
+        "线上 OLTP 按 3NF 建，报表走视图或宽表；两套结构并存比拼在一张表上妥协更省事。",
+        "拆表前先写下函数依赖清单，依赖没梳理清楚就动手，拆完必然还要连回原表。"
+      ],
+      "pitfalls": [
+        "把用户姓名、城市一起塞进订单表，改地址时漏更新几条历史行，报表出现两个城市。",
+        "为了「少连一张表」把维表整个冗余进大表，写入放大几倍、更新异常一个不少。",
+        "把范式当教条，连日志表也拆成四五张，写入路径变长、查询全要连接。"
+      ]
+    },
+    {
       "title": "一列塞多个值：LIKE 数得出行数，数不出事实",
       "body": "第一范式只要求一件事：每个格子只放一个值。把订单的多个标签拼成 `'sql,sale'` 存进一列，等于把「这张订单有哪些标签」编码进字符串，此后唯一的查法只剩模式匹配。\n\n实跑三行数据：`tags LIKE '%sql%'` 命中 3 行，其中一行是 `'nosql'` —— 子串匹配没有词边界。更麻烦的是聚合：想数「几个订单用了 sql」，`count(DISTINCT order_id)` 报 2，拆成 `item_tag` 后同一个问题报 1，真值是 1。\n\n拆表的收益不止查询：加标签是 `INSERT` 一行、删标签是 `DELETE` 一行，不需要「读出来、拼回去、再写回」这条读改写路径 —— 它在并发下会丢更新。\n\n边界：若这一列只用于展示、永不按值过滤，拼接确实省一次 JOIN；但只要有人写出第一个 `WHERE tags LIKE`，前提就作废了。",
       "code": "-- sqlite3 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE item_bad (order_id TEXT, sku TEXT, product_name TEXT, tags TEXT);\nINSERT INTO item_bad VALUES\n  ('A1','SKU-1','Blue Mug','sql'),\n  ('A2','SKU-1','Blue Mug','nosql'),\n  ('A1','SKU-2','Red Mug','sql,sale');\n-- 一列多值：唯一的查法只剩模式匹配\nSELECT count(*) FROM item_bad WHERE tags LIKE '%sql%';\n-- 实跑：3（'sql'、'nosql'、'sql,sale' 全中，'nosql' 是误命中）\nSELECT count(DISTINCT order_id) FROM item_bad WHERE tags LIKE '%sql%';\n-- 实跑：2（看起来是「两个订单用了 sql」）\n-- 一行一个 tag：同一条事实有了精确入口\nCREATE TABLE item_tag (order_id TEXT, sku TEXT, tag TEXT, PRIMARY KEY (order_id, sku, tag));\nINSERT INTO item_tag VALUES\n  ('A1','SKU-1','sql'), ('A2','SKU-1','nosql'),\n  ('A1','SKU-2','sql'), ('A1','SKU-2','sale');\nSELECT count(*) FROM item_tag WHERE tag = 'sql';\n-- 实跑：2\nSELECT count(DISTINCT order_id) FROM item_tag WHERE tag = 'sql';\n-- 实跑：1（真值是一个订单；上一句的 LIKE 报的是 2）\n",

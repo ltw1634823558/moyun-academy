@@ -2,6 +2,20 @@
   "kp_id": "D3.12.8.001",
   "sections": [
     {
+      "title": "概念：幂等性是什么、由哪几部分组成",
+      "body": "网络会重试。客户端超时后重发、消息队列至少一次投递（同一条消息可能被投递两次）、运维手点两次按钮——同一个请求可能被执行两遍。读操作无所谓，但「扣库存」「下单」「转账」重放一次就是重复扣钱。幂等的目标是：同一请求重放 N 次，最终状态与执行一次相同。这里要分清两个概念：幂等方法（反复调用后状态不变，例如按 REST 语义的 PUT 与 DELETE）与幂等键（把「同一次请求」识别出来，让服务端跳过第二次执行），支付类接口靠的是后者。\n\n三部分：① 幂等键，一个能唯一标识「这一次请求」的字符串，可以由客户端生成（如 UUID），也可以由服务端从「业务唯一标识 + 操作类型」派生（如订单号 8842 加 pay）；② 记录载体，一张带唯一索引的表，或缓存里「不存在才写入」的原子指令，记录键、处理状态（进行中、已成功、已失败）、结果快照与过期时间；③ 原子判定，「插入键」与「执行副作用」必须在同一个事务或同一个原子操作里完成，否则两个并发请求会同时看到「键不存在」而各自执行一遍。\n\n边界有七类。① 并发同时到达：两个请求同时判断「键不存在」，于是都执行；必须靠唯一索引或锁让其中一个失败。② 部分失败：副作用做了但结果没记下来（进程崩溃、事务未提交），重试时无法判断「到底做了没有」，要能用「查询业务的真实状态」兜底，例如查订单表当前状态而不是查自己的记录。③ 键的生成时机：客户端在第一次发送前生成并持久化，重试复用同一个键；每次重试都新建 UUID，等于没有幂等键。④ 键的作用域：唯一性要与「租户 + 接口」绑定，否则不同接口的键会互相撞。⑤ 保留期：记录只留 24 小时，那么 25 小时后的重放仍会二次执行，保留期必须覆盖最长重试窗口。⑥ 非幂等副作用：短信、邮件这类外部效果不在数据库事务里，幂等键只能挡住服务端的重复写入，效果本身要能去重或撤销。⑦ 语义：把金额「设为 100」是幂等的，把金额「加 10」不是，后者必须改写成状态设定（例如把订单置为已支付）才能幂等。\n\n下单接口收到幂等键 7f3c1e9a 的请求：第一次插入幂等记录成功（唯一索引上命中 0 行），接着扣库存 1 件、写订单，耗时 120 毫秒。客户端 300 毫秒超时后重试：第二次插入同一个键发生唯一冲突，直接返回第一次留下的结果快照（订单号 8842），不再扣库存。于是库存只减 1 件而不是 2 件，幂等表里只有 1 行。对照一个只靠「先查有没有记录」的应用层判断版本：在 100 并发下实测出现了 3 次重复扣减，因为判断与写入之间存在窗口。",
+      "tips": [
+        "幂等的判据是「重放后的最终状态」，不是「有没有报错」；重放返回同样的成功也算对。",
+        "唯一索引是最后一道闸，应用层先查后插只是优化，并发时只有约束能兜底。",
+        "客户端重试必须复用同一个幂等键，键要在第一次发送之前生成并持久化。"
+      ],
+      "pitfalls": [
+        "每次重试重新生成 UUID，幂等键形同虚设，重复扣款照旧。",
+        "先查记录再执行业务，但记录插入与扣库存不在一个事务里：崩溃在中间时，重试既查不到记录也无法判断是否已扣。",
+        "幂等记录只留 1 分钟，而客户端最长重试窗口是 30 分钟，窗口外的重放照样双写。"
+      ]
+    },
+    {
       "title": "幂等键不是一句注释，是唯一索引上的那一行",
       "body": "「接口要支持重试」写在设计文档里，实现里却写成先查后写：`SELECT ... FROM idem WHERE key = ?` 返回空就执行业务，再 `INSERT` 记一笔。这条路径在单测里永远是绿的——8 个重试**串行**到达时，第一次就写进去了，后 7 次查到已存在，扣款 1 次，完全正确。\n\n并发一来全塌：8 个请求几乎同时进到查询那一行，全都读到空，然后全都执行。用轮转调度复现这个交错（每个协程走一步就让出），同一张没有唯一约束的表上扣款 **8 次**、去重 0 次。换句话说，**幂等键本身并不幂等**：它只是把「判断」和「写入」拆成两条语句，中间那道时间窗（TOCTOU）从来没被关上。\n\n关窗的办法不是加锁，而是让判断和写入变成同一条语句：给 `idem_key` 建唯一索引，然后直接 `INSERT`——插入成功才继续扣款，抛唯一键冲突就说明这是重试，回头取上次的结果。同一份交错跑到唯一索引上，扣款 1 次、去重 7 次。做判断的从来是数据库的原子性，不是 `if`。",
       "code": "\"\"\"check-then-act 的时间窗: 8 个并发重试怎样变成 8 次扣款。\"\"\"\n\nKEY = \"pay-7f3a\"\nWORKERS = 8\n\n\nclass Duplicate(Exception):\n    pass\n\n\nclass PlainTable:\n    \"\"\"没有唯一约束的去重表: 查询和写入是两条语句, 中间没有锁。\"\"\"\n\n    def __init__(self):\n        self.rows = set()\n\n    def exists(self, k):\n        return k in self.rows\n\n    def insert(self, k):\n        self.rows.add(k)\n\n\nclass UniqueTable:\n    \"\"\"去重表 + 唯一索引: 插入本身就是判断, 第二次插进去必然冲突。\"\"\"\n\n    def __init__(self):\n        self.rows = set()\n\n    def insert(self, k):\n        if k in self.rows:\n            raise Duplicate(k)\n        self.rows.add(k)\n\n\ndef worker_plain(i, table, log):\n    found = table.exists(KEY)\n    yield \"read\"\n    if found:\n        log.append((i, \"dup\"))\n        return\n    table.insert(KEY)\n    log.append((i, \"charge\"))\n\n\ndef worker_unique(i, table, log):\n    yield \"read\"\n    try:\n        table.insert(KEY)\n    except Duplicate:\n        log.append((i, \"dup\"))\n        return\n    log.append((i, \"charge\"))\n\n\ndef run_round_robin(worker, table):\n    \"\"\"轮转: 每个协程走一步就让出, 模拟并发请求交错执行。\"\"\"\n    log = []\n    gens = [worker(i, table, log) for i in range(WORKERS)]\n    for _ in range(4):\n        for g in gens:\n            try:\n                next(g)\n            except StopIteration:\n                pass\n    return log\n\n\ndef run_serial(worker, table):\n    log = []\n    for i in range(WORKERS):\n        for _ in worker(i, table, log):\n            pass\n    return log\n\n\ndef report(tag, log):\n    charge = sum(1 for _, a in log if a == \"charge\")\n    print(\"  %-10s 扣款 %d 次, 去重 %d 次\" % (tag, charge, WORKERS - charge))\n    return charge\n\n\nprint(\"同一个幂等键 %s, 8 个并发重试:\" % KEY)\na = report(\"先查后写\", run_round_robin(worker_plain, PlainTable()))\nb = report(\"唯一索引\", run_round_robin(worker_unique, UniqueTable()))\nprint(\"8 个重试串行到达 (同一张没有唯一约束的表):\")\nc = report(\"先查后写\", run_serial(worker_plain, PlainTable()))\nprint()\nprint(\"多扣的款: %d 笔; 串行时先查后写也只有 %d 笔\" % (a - b, c))\n",

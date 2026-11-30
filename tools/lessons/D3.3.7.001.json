@@ -2,6 +2,20 @@
   "kp_id": "D3.3.7.001",
   "sections": [
     {
+      "title": "概念：TCP 四次挥手与 TIME_WAIT 是什么、由哪几部分组成",
+      "body": "TCP 是全双工的，两个方向的关闭彼此独立；而关闭之后还有两件麻烦事要处理：延迟在网络里的旧报文可能被刚建立的新连接误收，所以要让旧四元组的报文自然消亡；最后那个 ACK 一旦丢失对方会重发 FIN，所以主动关闭方要留有能力重发 ACK。四次挥手加 TIME_WAIT 就是为这两件事设计的收尾。\n\n最小构成是四个报文加一个等待期。主动关闭方发 FIN（seq=u）进入 FIN_WAIT_1；被动方回 ACK（ack=u+1）进入 CLOSE_WAIT，主动方进入 FIN_WAIT_2，此时处于半关闭：被动方仍可继续发数据；被动方数据发完再发自己的 FIN（seq=v）进入 LAST_ACK；主动方回 ACK（ack=v+1）后进入 TIME_WAIT，等 2MSL（Maximum Segment Lifetime，报文在网络里的最大生存时间，Linux 取 MSL 30 秒，所以固定等 60 秒，不可调）才真正释放四元组。内核这一侧的关键数字：每条 TIME_WAIT 连接仍占一个四元组槽，可用源端口范围由 ip_local_port_range 决定，默认 32768 到 60999，约 28232 个。\n\n边界：四次不能无条件合并成三次，因为被动方的 ACK 与其后的 FIN 之间可能还有数据要发；没有数据时内核可以发 FIN+ACK，但状态迁移仍按四步理解。TIME_WAIT 出现在主动关闭的一方，不是服务端的专利：谁先关谁承担。TIME_WAIT 不是 bug，拆掉它换来的是旧报文污染与最后 ACK 丢失后的异常：tcp_tw_reuse 只能用在特定场景，靠 SO_LINGER 发 RST 更会丢数据。它也不保护应用层数据，close 之后到达的数据只能回 RST。\n\n最小例子：一条客户端到服务端的短连接由客户端先关，该四元组在 60 秒内不可复用。可用源端口 28232 个，于是对同一目标每秒最多新建约 28232/60 等于 470 条连接；要压 1000 QPS 的短连接，几秒内就会报 Cannot assign requested address。改成长连接把建连摊薄到百分之一，或者把 ip_local_port_range 放宽到 10240 到 65535，才能撑住这个量。",
+      "tips": [
+        "看到端口耗尽先确认是谁主动关闭：把关闭方换到服务端，客户端的 TIME_WAIT 立刻消失，但压力只是转移。",
+        "限流与长连接比调内核参数更可靠，256 个扩展端口最多也只把上限抬 3 倍多。",
+        "统计 TIME_WAIT 数量用 ss -tan state time-wait 而不是 netstat 全量扫，量大会拖慢排查。"
+      ],
+      "pitfalls": [
+        "以为 TIME_WAIT 是内存泄漏或内核 bug，急着开 tcp_tw_recycle（新内核已删除）去「修」。",
+        "在服务端用短连接 + 主动关闭，把 TIME_WAIT 全堆在自己身上，客户端的量级问题一样出现。",
+        "close 之后还指望收到对端数据：半关闭状态要显式调 shutdown(SHUT_WR) 才能一边发一边收。"
+      ]
+    },
+    {
       "title": "FIN 只关一个方向：四包里的字段逐个变",
       "body": "主动关闭方（先调 `close()` 的一端）第一个包是 **FIN + ACK**，不是单独 FIN。FIN 会占掉一个序号：设客户端 ISN 为 1000（SYN 已用掉），FIN 的 `seq=1001`，服务器回的 `ack` 必须是 `1002`。\n\n用 `struct` 拆开真实的 20 字节固定头（`data offset` = 5），四个包的字段这样变：\n\n- 第 1 包 `seq=1001 ack=7001 flags=0x11(FIN|ACK)`\n- 第 2 包 `seq=7001 ack=1002 flags=0x10(ACK)` —— 纯 ACK 不占序号\n- 第 3 包 `seq=7001 ack=1002 flags=0x11(FIN|ACK)` —— FIN 挂同一序号\n- 第 4 包 `seq=1002 ack=7002 flags=0x10(ACK)` —— 确认 FIN 也 +1\n\n少一个字段就出问题：FIN 不占序号，对端就认为最后那个字节没被确认、反复重传；ACK 忘 +1，被动方会以为 FIN 丢了。\n\n那为什么抓包常只看到 3 个包？被动方若无数据要发，内核可以把 ACK 和 FIN 合进同一个包——**四次是上限，不是定值**。",
       "code": "import struct\n\nBITS = [(0x01, \"FIN\"), (0x02, \"SYN\"), (0x04, \"RST\"), (0x08, \"PSH\"), (0x10, \"ACK\")]\n\ndef flags_str(f):\n    s = \"|\".join(name for bit, name in BITS if f & bit)\n    return s or \"-\"\n\ndef hdr(sp, dp, seq, ack, flags, win=64240):\n    offset = 5                      # 5 * 4 = 20 字节固定头，无选项\n    return struct.pack(\"!HHIIHHHH\", sp, dp, seq, ack, (offset << 12) | flags, win, 0, 0)\n\ndef show(tag, raw):\n    sp, dp, seq, ack, off_flags, win, csum, urg = struct.unpack(\"!HHIIHHHH\", raw)\n    off = (off_flags >> 12) * 4\n    f = off_flags & 0x1FF\n    print(\"%-10s %5d -> %-5d bytes=%d hdr=%d seq=%d ack=%d flags=0x%02x(%s) win=%d\"\n          % (tag, sp, dp, len(raw), off, seq, ack, f, flags_str(f), win))\n\nC, S = 40000, 80                   # 客户端端口、服务器端口\ncisn, sisn = 1000, 7000            # 各自的初始序号（SYN 已各用掉一个）\n\nshow(\"1 close\", hdr(C, S, cisn + 1, sisn + 1, 0x11))   # 主动方 FIN+ACK\nshow(\"2 ack\", hdr(S, C, sisn + 1, cisn + 2, 0x10))     # 被动方 ACK\nshow(\"3 close\", hdr(S, C, sisn + 1, cisn + 2, 0x11))   # 被动方 FIN+ACK\nshow(\"4 ack\", hdr(C, S, cisn + 2, sisn + 2, 0x10))     # 主动方 ACK\n\nprint()\nprint(\"第2包 ack=%d = 对端 seq %d + 1  (FIN 占一个序号)\" % (cisn + 2, cisn + 1))\nprint(\"第3包 seq 仍是 %d  (被动方的 ACK 不占序号, FIN 复用同一序号)\" % (sisn + 1))\nprint(\"flags 低6位: 0x11 = %s\" % format(0x11, \"08b\"))\nprint(\"头部长度字段 5 -> %d 字节\" % (5 * 4))",

@@ -2,6 +2,20 @@
   "kp_id": "D3.6.2.001",
   "sections": [
     {
+      "title": "概念：HTTP 状态码是什么、由哪几部分组成",
+      "body": "① 解决什么问题：让一次请求—响应在客户端、代理、网关、人之间共享同一套「结论归属」语义：这次失败是谁的问题、要不要重试、能不能缓存、要不要重新认证。没有这套约定，每个接口都会自己发明一套错误结构，调用方只能猜，中间件也无从判断该不该重试。\n\n② 最小构成：一个三位十进制数 + 首位决定的类别（1xx 信息、2xx 成功、3xx 重定向、4xx 请求方、5xx 服务端）+ 可读的原因短语（如 Not Found，客户端可以忽略它，只认数字）+ 与码配套的头部（3xx 用 Location 指路、401 用 WWW-Authenticate 说明怎么认证、429 与 503 用 Retry-After 说明多久后再来、Cache-Control 决定能不能存）+ 一份语义定义（现在由 RFC 9110 规定）。状态码只是元数据，响应正文可以是任意结构，其中还可以放业务错误码。\n\n③ 边界：首位只表示类别，不表示精确含义——2xx 里 204 没有正文、206 是部分内容。4xx 与 5xx 的分界不是「谁更严重」，而是「改请求能不能解决」：改路径、参数、头部、凭证、发送节奏能解决的是 4xx；必须改服务端（代码、依赖、超时、容量）才能解决的是 5xx。几个易错点：有两个 4xx 挂在时间窗上（408 请求超时、429 限流），它们重发会变，但说的仍是「请求方该改时机」；3xx 不一定是跳转（304 是「你手上的版本还新」）；502 与 504 是网关替上游报的账，不是上游自己写的。协议还允许扩展码，所以别把「数字不在 RFC 里」当成错，要看语义。\n\n④ 一个最小例子：把 `GET /order/42` 连发 3 次。返回 400 的那条路径三次都是 `[400, 400, 400]`，去重后 1 种结论——重发不会变，理由长在请求上。返回 503 的路径是 `[503, 503, 200]`，去重 2 种——第 3 次服务端恢复了，理由不在请求上。返回 429 的路径是 `[429, 429, 200]`，去重 2 种，两次 429 都带 `Retry-After: 30`，意思是「30 秒后再来」，改的是节奏而不是请求内容。",
+      "tips": [
+        "归类只用一问：改请求能解决的是 4xx，必须改服务端才能解决的是 5xx；重发一次看结论变不变，是这个判据的快速近似。",
+        "配套头部比状态码本身更常被漏：429/503 没带 Retry-After、401 没带 WWW-Authenticate，调用方只能瞎猜退避时间。",
+        "3xx 未必是跳转：304 表示缓存还可用、无正文，把它当重定向跟着 Location 跑会拿到空结果。"
+      ],
+      "pitfalls": [
+        "把 401 与 403 混用：把 403 当登录过期去刷新令牌，重试后仍是 403，日志里堆满同一请求。",
+        "用 200 包住所有失败（正文里塞 code: 500）：代理、监控、重试中间件全部失效，它们只认三位数。",
+        "把 500 用于参数校验失败：这是 4xx 的地盘，报成 5xx 会让告警系统把用户输入错误当服务故障。"
+      ]
+    },
+    {
       "title": "判据：把同一请求重发一次，看结论会不会变",
       "body": "判断状态码属于 4xx 还是 5xx，不用背清单：**把同一个请求逐字节重发，看结论会不会变**。结论封死不动，说明服务端根本没打算处理它，理由长在请求上；结论会变，说明服务端或上游的状态变了，理由不在请求上。\n\n实测：把 `GET /order/42` 连发 3 次，服务器里只有一个计数器在动。返回 400 的路径三次都是 `[400, 400, 400]`，去重 1 种；返回 503 的是 `[503, 503, 200]`，去重 2 种；返回 429 的也是 `[429, 429, 200]`，去重 2 种。\n\n这暴露了判据的边界：**4xx 里有两个挂在时间窗上的例外**——408 与 429，重发同样会变，但说的仍是「请求方该改」，改的是发送时机。所以判据要升级成：**改请求（路径、参数、头部、凭证、节奏）能解决的是 4xx；必须改服务端（代码、依赖、超时、容量）才能解决的是 5xx**。重发测试只是它的快速近似。",
       "code": "import http.client, threading\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n\nSTATE = {\"mode\": \"400\", \"n\": 0}\n\nclass H(BaseHTTPRequestHandler):\n    def log_message(self, *a):\n        pass\n    def do_GET(self):\n        STATE[\"n\"] += 1\n        mode, n = STATE[\"mode\"], STATE[\"n\"]\n        if mode == \"400\":\n            code = 400                    # 请求本身不合格，服务端连解析都不做\n        elif mode == \"503\":\n            code = 503 if n < 3 else 200  # 第 3 次依赖才恢复，与请求无关\n        else:\n            code = 429 if n < 3 else 200  # 4xx 里的时间窗例外：窗口一过就放行\n        body = b\"ok\"\n        self.send_response(code)\n        self.send_header(\"Content-Length\", str(len(body)))\n        if code in (429, 503):\n            self.send_header(\"Retry-After\", \"0\")\n        self.end_headers()\n        self.wfile.write(body)\n\nsrv = ThreadingHTTPServer((\"127.0.0.1\", 0), H)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nport = srv.server_address[1]\n\ndef replay(mode, k=3):\n    STATE[\"mode\"], STATE[\"n\"] = mode, 0\n    seen = []\n    for _ in range(k):\n        c = http.client.HTTPConnection(\"127.0.0.1\", port, timeout=3)\n        c.request(\"GET\", \"/order/42\")     # 每次都逐字节相同的请求\n        r = c.getresponse()\n        seen.append(r.status)\n        r.read()\n        c.close()\n    return seen\n\nprint(\"same GET /order/42, resent 3 times, server state is the only thing that moves\")\nfor mode in (\"400\", \"503\", \"429\"):\n    s = replay(mode)\n    print(f\"  server={mode} -> {s}  distinct_status={len(set(s))}\")\nsrv.shutdown()\n",

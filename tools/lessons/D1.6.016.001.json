@@ -2,6 +2,21 @@
   "kp_id": "D1.6.016.001",
   "sections": [
     {
+      "title": "概念：虚拟环境与依赖是什么、由哪几部分组成",
+      "body": "虚拟环境与依赖管理要解决的是「装的东西不一样」和「找东西的路径不一样」这两类根因——「我机器上能跑」的所有变体最终都能归到这两条。后果可判定：全局 site-packages 里 numpy 从 1.24 被 `-U` 升到 2.0，依赖 1.x 的代码在 import 之后第一次调用 `np.float_` 就抛 `AttributeError`（这个别名在 2.0 被移除）；而这次升级是静默发生的，同一台机器上另一个项目也跟着变，只有运行时才炸。虚拟环境做的事，就是把「装哪些包」和「从哪里找包」同时锁进一个目录。\n\n最小构成四个部件。第一，解释器副本：`.venv/bin/python` 或 `Scripts/python.exe`，多数实现里它是指向基础解释器的链接或轻量复制，用来回答「跑的是哪个 Python」。第二，独立的 site-packages：装包落点，与全局目录隔离，用来回答「包装在哪」。第三，启用机制：`activate` 脚本改写 `PATH` 与 `VIRTUAL_ENV` 环境变量——它并不直接改 `sys.path` 的排序，只是让你敲 `python`、`pip` 时命中的是环境里那一份。第四，依赖的声明与锁定两件套：`pyproject.toml`/`requirements.txt` 声明「允许要什么版本区间」，锁文件（pin 到 `==` 的 requirements、`poetry.lock`、`uv.lock`）记录「这次实际装的是哪个版本、带什么哈希」。职责分配：解释器副本管解释器身份，site-packages 管落点，声明管范围，锁管坐标。\n\n三个易混。其一，虚拟环境与依赖管理工具：venv + pip 只负责「装在哪、装什么」，poetry、uv、hatch 额外承担「声明与锁」，所以「换了工具」不等于「换了环境」。其二，`pip install -e .`（editable，可编辑安装）与普通安装：前者不复制代码，只在 site-packages 落一个指向源码目录的路径文件（`.pth` 或 `__editable__` 钩子），改源码立刻生效；后者复制一份，两份副本并存时 `import` 到哪份完全由 `sys.path` 顺序决定，于是「改了没生效」和「删了还在」两种怪象都能出现。其三，`python -m pip` 与裸 `pip`：前者用当前解释器自带的那份 pip，后者走 `PATH` 上第一个 `pip`，环境激活错了就装进另一个环境，还可能不报错。\n\n用一台机器上两个环境走一遍。`.venv-a` 装 `numpy==1.24.4`、`.venv-b` 装 `numpy==2.0.1`，各自 `python -c 'import numpy; print(numpy.__version__)'` 分别打印 `1.24.4` 与 `2.0.1`，两份包体各占十几到几十 MB，互不干扰。若两个项目共用全局环境，最后一次 `pip install -U numpy` 让两份代码同时看到 `2.0.1`，依赖 1.x 的那一份在调用 `np.float_` 时报 `AttributeError: module 'numpy' has no attribute 'float_'`——从升级到报错之间可能隔好几天，且报错行在业务代码里。有锁文件时，重装这条命令装回来的就是「同一个版本」，差异只剩 0 个未知变量。",
+      "tips": [
+        "判据先问「装在哪、找得到吗」：`python -c 'import sys; print(sys.prefix)'` 一跑，就知道当前解释器属于哪个环境。",
+        "声明管范围、锁管坐标，两件都要有；只 `pip install` 不留锁，等于每次重装都是新的一次实验。",
+        "统一用 `python -m pip`，让 pip 与解释器绑定，避免激活出错时把包装到另一个环境。",
+        "editable 与普通安装别混用：同一包两份副本时，「改了没生效」先查 `包名.__file__`。"
+      ],
+      "pitfalls": [
+        "只在全局环境装包：一次 `-U` 升级同时影响机器上所有项目，回滚代价是逐个重装。",
+        "把 `activate` 当成「改 sys.path」：它改的是 `PATH`，用绝对路径直接调解释器时它完全不起作用。",
+        "锁文件不提交或过期：`poetry.lock` 与 `pyproject.toml` 不一致时工具会重新求解，装出来的未必是上次那套。"
+      ]
+    },
+    {
       "title": "「我机器上能跑」的根因：只锁了直接依赖",
       "body": "`requirements.txt` 里只写一行 `httpx`，看起来声明了依赖，实际只钉住了整个依赖图顶端的**一个节点**。\n\n实测本机一条：`python -m pip show httpx` 输出 `Requires: anyio, certifi, httpcore, idna`。一个直接依赖在手，pip 要连带解析 4 个间接依赖；httpcore 自己还要 h11 和 certifi，anyio 还要 idna 和 sniffio。每一层都用「当前最新可满足版本」做选择。\n\n这就是「在我机器上能跑」的机制：A 机器三个月前解析出的间接依赖是某个版本，B 机器今天解析出的是另一个。参数签名变了、SSL 上下文构造变了，业务代码在 A 上跑得通、在 B 上抛 `TypeError`，而 `httpx` 自己的版本完全一致——盯着 requirements.txt 那一行，看不出任何差异。\n\n关键认知：无锁定的项目里，「能跑」不是可复现的事实，而是**一次时序巧合**。CI 上挂掉不是 CI 环境差，是它第一次在另一个时间点重新解了一遍依赖图。",
       "code": "# 看清一条依赖到底牵出多少东西（只读）\npython -m pip show httpx\n#   Requires: anyio, certifi, httpcore, idna\n#   Required-by: bosshunter, job-copilot\n\n# 本机当前环境装了多少个包（实测：91）\npython -c \"import importlib.metadata as md; print(len(list(md.distributions())))\"\n\n# 判断有没有锁定：安装命令的输入是否唯一确定输出\n#   httpx>=0.27   → 不确定\ngrep -n \">=\" requirements.txt 2>/dev/null && echo \"有区间，未锁定\"",

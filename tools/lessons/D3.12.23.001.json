@@ -2,6 +2,21 @@
   "kp_id": "D3.12.23.001",
   "sections": [
     {
+      "title": "概念：回归测试是什么、由哪几部分组成",
+      "body": "问题：每修一个 bug 都该加一条测试，但套件会越跑越慢：一年后 4000 个用例、跑一次 40 分钟，CI 排队成为发布瓶颈，于是开始有人跳过、标 flaky（不稳定）、或干脆只在合并前跑一遍。回归测试的取舍要解决的是：在「覆盖住曾经的缺陷」与「保持反馈速度」之间划一条可持续的线，而不是等套件烂掉再重写。\n\n最小构成：四要素。①回归用例本身：每条对应一个真实发生过的缺陷或一条明确需求，提交信息里写清「防止什么回归」。②分层：单元测试（毫秒级，覆盖逻辑分支）、集成测试（秒级，覆盖数据库、序列化、接口契约）、端到端测试（十秒到分钟级，覆盖关键用户路径）；金字塔比例常见是 70/20/10，倒金字塔（大量端到端、少量单元）是最常见的失败模式。③执行策略：PR 只跑受影响的子集（按文件变更映射到测试，或按测试依赖图选择），全量套件在合并后或夜间跑。④淘汰机制：长期不稳定（同一提交重跑结果不同）或长期失败的用例，必须修掉或删掉，不能挂着 `skip` 无限期。\n\n边界：三条。第一，回归测试只保证「以前对的东西还对」，不保证「新的东西对」——新功能的正确性靠新用例和探索性测试。第二，覆盖率不是目标：把覆盖率从 78% 提到 92% 常常靠给 getter 和无分支代码补测试，对缺陷发现的边际收益接近 0。第三，删测试是合法操作：一条三年没抓到过缺陷、且与实现细节强耦合的用例，维护成本高于它带来的保障，删掉是对的——但要留记录，不能悄悄删。\n\n最小例子：套件 4000 个用例、40 分钟，其中 38 个用例贡献了 22 分钟（平均每个 35 秒的端到端用例）。按变更影响选择子集后，PR 平均只跑 620 个用例、4 分 10 秒，夜间全量仍跑 40 分钟。删掉 12 个长期 flaky 的用例（每个每周失败 2 次、重跑才过）后，误报从每周 24 次降到 3 次，开发者对红灯的响应时间从 4 小时降到 25 分钟。另一组数字：新增回归用例 140 条、每条平均执行 8 ms，全量只增加 1.1 秒——真正拖慢套件的不是「多写用例」，而是少数慢的端到端用例。",
+      "tips": [
+        "新用例必须能说出「它防止哪个回归」；说不出来的用例多半在测实现细节。",
+        "按变更映射跑子集：改 `payments/` 就跑 payments 相关用例，能让 PR 反馈从 40 分钟降到 4 分钟。",
+        "flaky 用例要么当场修（多数是共享状态或时钟、网络依赖），要么删掉；挂着 skip 等于慢性失效。",
+        "把慢用例（超过 5 秒）单独标记成一组，PR 阶段不跑、合并后跑，兼顾速度与覆盖。"
+      ],
+      "pitfalls": [
+        "为提升覆盖率给无逻辑代码补测试，套件变长而缺陷发现率不变。",
+        "端到端用例写满 500 个、每个 30 秒，套件变成 4 小时，最后没人愿意在本地跑。",
+        "把「重跑一次就绿」当正常现象：flaky 覆盖掉的往往就是真实的竞态缺陷。"
+      ]
+    },
+    {
       "title": "门禁只在合并前那一秒做决定，七成用例对这次改动恒绿",
       "body": "回归测试真正替你做决定的时刻只有一个：PR 合并前 CI 打出红或绿的那一秒。它不回答「代码好不好」，只回答「这批用例里有没有一盏红灯」。所以第一笔取舍不是覆盖多少，而是**为了这一秒的结论，让多少人等多久**。\n\n600 例、8 worker 的实测：全量串行 6647.6 s、并行 831.0 s；改动落在 m17，依赖闭包含它的只有 181 例，能给出信息的就是这 181 例，并行 245.3 s。剩下 419 例对这次改动恒绿，占全量 69.8%、占串行机时 70.5%。\n\n两行相减，831.0 s 降到 245.3 s、少等 585.7 s，就是按变更选测的全部收益。但恒绿不等于没用：它们的价值在发版前的全量回归，不在每次提交的门禁。塞进同一个集合，成本就摊到每个提 PR 的人头上——13.9 分钟换一句「没红」。\n\n所以门禁要拆成提交级快集与夜间全量两段：快的负责决策时刻，慢的负责兜底。",
       "code": "\"\"\"一次改动进来: 全量回归 vs 按影响面选测, 各跑多少例、等多久。\"\"\"\nimport random\n\nM = 60\nT = 600\nW = 8\nrandom.seed(20261130)\n\ndeps = [[] for _ in range(M)]\nfor m in range(1, M):\n    for _ in range(random.randrange(0, 4)):\n        d = random.randrange(0, m)\n        if d not in deps[m]:\n            deps[m].append(d)\n\n\ndef closure(m):\n    seen = set()\n    stack = [m]\n    while stack:\n        u = stack.pop()\n        if u in seen:\n            continue\n        seen.add(u)\n        stack.extend(deps[u])\n    return seen\n\n\nCLO = [closure(m) for m in range(M)]\n\ntests = []\nfor t in range(T):\n    direct = set(random.sample(range(M), random.randrange(1, 4)))\n    reach = set()\n    for m in direct:\n        reach |= CLO[m]\n    tests.append({\"reach\": reach, \"dur\": round(random.uniform(0.4, 22.0), 1)})\n\n\ndef makespan(durs, w):\n    bins = [0.0] * w\n    for d in sorted(durs, reverse=True):\n        i = bins.index(min(bins))\n        bins[i] += d\n    return max(bins)\n\n\nchanged = 17\naffected = [t for t in tests if changed in t[\"reach\"]]\nall_dur = [t[\"dur\"] for t in tests]\naff_dur = [t[\"dur\"] for t in affected]\nfull_par = makespan(all_dur, W)\naff_par = makespan(aff_dur, W)\n\nprint(\"模块 %d, 用例 %d, worker %d\" % (M, T, W))\nprint(\"模块平均依赖闭包 %.1f 个\" % (sum(len(c) for c in CLO) / M))\nprint(\"改 1 个模块 (m%d) 之后: \" % changed)\nprint(\"  全量    %3d 例  串行 %7.1f s  8 并行 %6.1f s\" % (T, sum(all_dur), full_par))\nprint(\"  影响面  %3d 例  串行 %7.1f s  8 并行 %6.1f s\" % (len(affected), sum(aff_dur), aff_par))\nprint(\"  恒绿    %3d 例  占全量 %.1f%%  占串行耗时 %.1f%%\"\n      % (T - len(affected), 100.0 * (T - len(affected)) / T,\n         100.0 * (sum(all_dur) - sum(aff_dur)) / sum(all_dur)))\nprint(\"  并行等待 %.1f s -> %.1f s, 少等 %.1f%%, 少等 %.1f s\"\n      % (full_par, aff_par, 100.0 * (1 - aff_par / full_par), full_par - aff_par))\n",

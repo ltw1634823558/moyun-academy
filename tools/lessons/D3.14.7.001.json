@@ -2,6 +2,20 @@
   "kp_id": "D3.14.7.001",
   "sections": [
     {
+      "title": "概念：文件描述符是什么、由哪几部分组成",
+      "body": "程序想按名字打开文件，但把文件名当句柄不可行：文件可能被 rename 或删除，同一份数据可以有多个名字，socket 与管道根本没有名字，还有大量设备不在文件系统里。于是内核把「这一次打开」抽象成一个对象，只把一个小整数交给进程；read、write、lseek、fstat、dup 这些系统调用全部通过这个整数引用对象。这个整数就是文件描述符（file descriptor，fd）：它让进程在不持有内核指针、不暴露内核地址的前提下引用对象，并把权限检查集中在 open 那一次。\n\n最小构成三层：fd 表（进程私有的一张数组，下标就是 fd 号，0/1/2 预留给 stdin / stdout / stderr，空位优先复用）；打开文件描述（open file description，内核对象，存当前偏移、打开方式（O_RDONLY / O_WRONLY）、状态标志与引用计数）；inode（数据块位置、大小、权限、链接计数，跨进程共享）。两层附加信息：fd 标志（FD_CLOEXEC，close-on-exec，决定 exec 之后是否自动关闭）与引用计数（close 只是减一）。\n\n边界：fd 号是进程私有并且会被复用的——关掉 4 再 open 又拿到 4，所以它没有跨进程、跨启动的语义；fd 有上限（Linux 的 ulimit -n 常见 1024 或 1048576，Windows 受 CRT 的 _setmaxstdio 与原句柄配额约束）；dup 与 fork 复制的是「打开文件描述的引用」，因此共享偏移，独立 open 各有一份偏移；close 只减引用计数，归零才真正释放；同一个 fd 被多线程共用时偏移会互相踩。\n\n最小例子：同一路径 open 两次得到 a=3、b=4，再 dup(a) 得到 c=5。对 a 读 3 字节后，三个偏移分别是 3、0、3——a 与 c 共享偏移，b 独立；a 与 b 的 st_ino 相同（同一个 inode，两份打开文件描述）；close(b) 之后再 open 又拿到 4，说明 fd 号只是表里的空位。",
+      "tips": [
+        "记住三层：fd 数字（进程私有）、打开文件描述（偏移与标志，dup 和 fork 共享）、inode（数据与元数据，跨进程共享）。",
+        "调试时 os.fstat(fd).st_ino 比路径可靠：路径可能已被 rename，或同一 inode 挂了多个名字。",
+        "自己封装 fd 时返回对象并实现 __enter__ / __exit__，比记着手写 close 靠谱。"
+      ],
+      "pitfalls": [
+        "把 fd 数字当稳定标识存进数据库或配置：进程重启后 3 可能是完全不同的文件。",
+        "以为 dup 得到的是「副本」、两边各读各的；实际共享偏移，一边读走 3 字节，另一边就从第 4 字节开始。",
+        "多线程共用一个 fd 却没做偏移保护：两个线程 read 同一 fd 会互相踩偏移。"
+      ]
+    },
+    {
       "title": "fd 是进程表里的下标，文件在内核对象里",
       "body": "`open()` 返回的整数是**本进程 fd 表的下标**，不是文件本身。下标指向内核里的「打开文件描述」（open file description），描述里存着**当前偏移**和打开方式；描述再指向 inode，那里才是数据和元数据。\n\n对号入座三个反直觉的现象：\n\n- 同一路径 `open()` 两次得到两个表项，偏移各走各的——实测 `a`、`b` 读 3 字节后分别是 3 和 0。\n- `os.dup(a)` 复制的是**表项的引用**，不是表项，所以 `c` 与 `a` 共享偏移：实测三者是 3、0、3。\n- `close()` 只是把引用计数减一，归零才真正释放，所以关掉一个 fd 不影响它 `dup` 出来的兄弟。\n\nfd 号永远是**当前最小可用**的：关掉 4 之后紧接着 `open()` 又拿到 4（实测 `True`）。这说明 fd 数值没有业务含义，只反映表里的空位——把它当文件 ID 存进配置或日志，换个进程就指向别的东西了。`fork` 继承的是整张表的引用，父子共享同一批偏移，这就是父进程 `read` 过之后子进程接着往下读的原因。",
       "code": "import os, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"fd_\")\ntry:\n    p = os.path.join(d, \"a.txt\")\n    with open(p, \"w\") as f:\n        f.write(\"0123456789\")\n\n    a = os.open(p, os.O_RDONLY)     # fd 3\n    b = os.open(p, os.O_RDONLY)     # fd 4: second open, own file description\n    c = os.dup(a)                   # fd 5: same description as a\n\n    os.read(a, 3)\n    print(\"fd a,b,c =\", a, b, c)                       # fd a,b,c = 3 4 5\n    print(\"offset a,b,c =\", os.lseek(a, 0, os.SEEK_CUR),\n          os.lseek(b, 0, os.SEEK_CUR), os.lseek(c, 0, os.SEEK_CUR))\n    # offset a,b,c = 3 0 3  -> dup shares the offset, separate open does not\n    print(\"same inode a,b:\", os.fstat(a).st_ino == os.fstat(b).st_ino)\n    # same inode a,b: True  -> two descriptions, one inode\n\n    os.close(b)\n    e = os.open(p, os.O_RDONLY)     # lowest free number wins\n    print(\"lowest free reused:\", e, e == b)            # lowest free reused: 4 True\n    for fd in (a, c, e):\n        os.close(fd)\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",

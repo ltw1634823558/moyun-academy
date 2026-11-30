@@ -2,6 +2,20 @@
   "kp_id": "D3.13.8.001",
   "sections": [
     {
+      "title": "概念：线程池大小选择是什么、由哪几部分组成",
+      "body": "① 解决什么问题：「池子开多大」没有常数答案，只能从三个可测量倒推：到达率 λ（每秒进来多少任务）、单个任务占住线程的平均时长 W、能忍受的排队时间。开小了排队，开大了抢核和切栈，两个方向都变慢——所以这是容量规划问题，不是配置文件里的一个魔数。\n\n② 最小构成：四个量加一条公式。\n- 稳态利用率 ρ（rho）= λ·W / N，N 是 worker 数。它表示「有多少比例的线程在忙」，逼近 1 时排队不是线性变长而是爆炸。\n- 排队估算（M/M/1，即到达服从泊松、服务时长服从指数分布、单个队列）：队列长度 Lq = ρ²/(1-ρ)，平均等待 Wq = Lq/λ；ρ=0.5 时 Wq 约等于 W，ρ=0.9 时 Wq 是 9W。\n- 分位数校验：p95 / p99 等待时间，比平均值更能暴露长尾。\n- 任务类型判据：阻塞型（等 IO、等锁）N 可以远大于核数；CPU 型 N ≈ 核数，且要先确认运行时有没有全局锁（CPython 的 GIL）。\n\n③ 边界：公式只给起点、不给答案。M/M/1 假设到达随机、服务时长无记忆，真实任务有重尾、有优先级、有依赖，公式会低估 p99。Amdahl 定律给另一头上限：串行比例 p 决定天花板，N 再大也只能逼近 1/(p + (1-p)/N)。还有一层：墙钟可能根本不受 N 支配——本机 200/s 负载下五个配置的墙钟全锁在 1.5~1.6 s，那是到达率决定的下界，线程再加也超不过 λ。CPU 型任务上「核数×2」是反模式：16 核跑 8 个纯计算块，1 / 2 / 4 / 8 / 16 线程的墙钟是 491 / 483 / 474 / 484 / 600 ms，16 线程甚至比 476 ms 的单线程基准更慢。\n\n④ 一个最小例子：16 核，λ=200 次/秒，服务时长按均值 10 ms 的指数分布，共 300 个任务。N=2：ρ=1.00，平均等待 40.7 ms、p95 106.3 ms、峰值积压 27 个；N=3：ρ=0.67，p95 掉到 7.1 ms（公式给 6.67 ms）；N=4：ρ=0.50，p95 只有 0.9 ms；N=6 与 N=8：p95 都停在 0.8 ms，只多占一份栈和调度。所以定容姿势是：先算 ρ，取能做到 ρ ≤ 0.6~0.7 的最小 N，再用实测 p95 校验——这台机器 200/s 的负载 3 个线程就够，「核数×2=32」既不会更快，还会把真正的问题盖住。",
+      "tips": [
+        "先量 λ 与 W 再算 ρ；ρ ≤ 0.6~0.7 是留缓冲的经验线，不是定理。",
+        "用 p95 / p99 校验，不看平均值：M/M/1 的长尾全藏在分位数里。",
+        "阻塞型与 CPU 型分开定容；同一个池子混跑快慢任务，N 就无从推导。"
+      ],
+      "pitfalls": [
+        "直接按「核数×2」定 N：CPU 型任务上只会更慢，还掩盖了串行比例。",
+        "用无界队列替小池子擦屁股：ρ 已经大于 1，队列只是把过载记成延迟。",
+        "只算平均值不看积压峰值：N=2 时峰值 27 个，队列内存与超时会先炸。"
+      ]
+    },
+    {
       "title": "池子大小从排队时间倒推，不从核数正推",
       "body": "「线程池开多大」没有常数答案，只能从三个输入倒推：到达率 λ、单个任务占住线程的平均时长 W、你能忍受的排队时间。稳态利用率 ρ = λ·W / N，N 就是线程数。ρ 逼近 1 时排队不是线性变长而是爆炸：M/M/1 的队列长度 Lq = ρ²/(1-ρ)，等待 Wq = Lq/λ。\n\n本机实测（16 核，λ=200 次/秒，服务时长按均值 10ms 的指数分布，共 300 个任务）：N=2 时 ρ=1.00，平均等待 40.7ms、p95 106.3ms、峰值积压 27 个；N=3 时 ρ=0.67，p95 掉到 7.1ms（公式给 6.67ms）；N=4 时 ρ=0.50，p95 只有 0.9ms；N 加到 6 和 8，p95 都停在 0.8ms，再加线程只多占一份栈和调度开销。\n\n所以定容的姿势是：先算 ρ，取能做到 ρ ≤ 0.6~0.7 的最小 N，再用实测 p95 校验。这台机器 200/s 的负载 3 个线程就够，「核数×2=32」既不会更快，还掩盖真正的问题——五个配置的墙钟全锁在 1.5~1.6s，那是由到达率决定的，线程再多也超不过 λ。",
       "code": "import os\nimport random\nimport threading\nimport time\nfrom concurrent.futures import ThreadPoolExecutor\n\nLAMBDA = 200.0   # 到达率：每秒进来 200 个任务\nMEAN = 0.010     # 单个任务占住线程的平均时长：10ms\nTASKS = 300\nrandom.seed(7)\n\n\ndef pct(vals, q):\n    s = sorted(vals)\n    return s[max(0, min(len(s) - 1, int(round(q * (len(s) - 1)))))]\n\n\nprint(\"cpu_count:\", os.cpu_count(), \"lambda/s:\", LAMBDA, \"mean_service_ms:\", MEAN * 1000)\nprint(f\"{'workers':>8}{'rho':>7}{'mean_wait':>11}{'p95_wait':>10}{'max_queue':>10}{'M/M/1_Wq':>10}\")\nfor workers in (2, 3, 4, 6, 8):\n    waits = []\n    lk = threading.Lock()\n\n    def task(arrive):\n        start = time.perf_counter()\n        time.sleep(random.expovariate(1 / MEAN))\n        with lk:\n            waits.append((start - arrive) * 1000)\n\n    maxq = 0\n    t0 = time.perf_counter()\n    with ThreadPoolExecutor(max_workers=workers) as ex:\n        for i in range(TASKS):\n            arrive = t0 + i / LAMBDA\n            now = time.perf_counter()\n            if arrive > now:\n                time.sleep(arrive - now)\n            ex.submit(task, arrive)\n            with lk:\n                maxq = max(maxq, i + 1 - len(waits))\n    wall = time.perf_counter() - t0\n    rho = LAMBDA * MEAN / workers\n    wq = rho * rho / (1 - rho) / LAMBDA * 1000 if rho < 1 else float(\"nan\")\n    # 实测（本机 16 核一次运行）：rho=1.00 -> mean 40.7 / p95 106.3 / 积压 27；\n    # rho=0.67 -> p95 7.1（M/M/1 给 6.67）；rho=0.50 -> p95 0.9（公式 2.50）；\n    # rho<=0.33 之后 p95 停在 0.8，再往上加线程没有收益\n    print(f\"{workers:>8}{rho:>7.2f}{sum(waits) / len(waits):>11.1f}{pct(waits, 0.95):>10.1f}\"\n          f\"{maxq:>10}{wq:>10.2f}   wall={wall:.2f}s\")\n",

@@ -2,6 +2,20 @@
   "kp_id": "D1.9.008.001",
   "sections": [
     {
+      "title": "概念：Rust 闭包是什么、由哪几部分组成",
+      "body": "① 解决什么问题。要把「一段带环境的代码」当值传来传去（回调、线程任务、迭代器适配），函数指针装不下环境；而环境一旦被捕获，就必须回答所有权问题：借、独占借、还是整块搬走。闭包把这两件事一次解决：捕获环境 + 记住怎么用环境。\n\n② 最小构成。**匿名结构体**：每个闭包被编译成一个独有的匿名类型，字段就是被捕获的变量，且**按字段捕获**——只用 `s.x` 就只捕 `x`，同一结构体另外 9 个字段不进闭包；正因类型匿名，「闭包类型写不出来」。**三种 Fn trait**：`FnOnce` 至少能调用一次（会消耗捕获物）、`FnMut` 可重复调用并改环境、`Fn` 只读环境可并发共享，实现关系是 Fn ⊂ FnMut ⊂ FnOnce。**捕获方式**：默认按需借用，`move` 强制按值搬入（Copy 类型复制，其余转移所有权）。**装进类型的三条路**：泛型 `F: Fn(i32) -> i32`（单态化、零开销）、`impl Fn`（同样静态分派）、`Box<dyn Fn>`（动态分派，有堆分配与间接调用成本）。\n\n③ 边界。`move` 只改捕获**方式**不改捕获**范围**，仍按实际用到的字段算；闭包不能跨 `.await` 持有非 Send 的借用；要实现 `Fn` 得捕获物本身可共享，捕了 `&mut` 就只能到 FnMut 或 FnOnce。`dyn Fn` 也不能自动带上 Send，跨线程得写 `Box<dyn Fn() + Send>`。\n\n④ 一个最小例子。`let base = 10; let f = |x: i32| x + base;` 这个闭包只有 1 个字段，`f(5)` 得 15；改成 `move` 后结果不变，但之后再改 `base` 已影响不到 f。把它存进 `Box<dyn Fn(i32) -> i32>` 会多一次堆分配（盒子里放 1 个 i32，另加一次间接调用）。",
+      "tips": [
+        "先看闭包用到了几个字段，再决定要不要 move：捕获粒度按字段算，不用整个结构体都搬。",
+        "要在结构体里存回调又不想泛型化整个类型，用 `Box<dyn Fn ...>`；要零开销就泛型参数 `F: Fn`。",
+        "报错说「expected a closure that implements Fn, but this closure only implements FnMut」，说明闭包里改了被捕获的环境。"
+      ],
+      "pitfalls": [
+        "以为 `move` 就是把整个结构体搬进闭包：实际只搬用到过的字段，剩下的仍在原处。",
+        "把引用 `&mut` 捕进闭包又想跨线程共享：Fn 要求共享借用，`&mut` 连 FnMut 都只能单线程用。",
+        "用 `Box<dyn Fn>` 当默认选择，循环里每轮新建闭包就多一次堆分配，热路径上直接可见。"
+      ]
+    },
+    {
       "title": "三种 Fn trait 就是三种捕获强度",
       "body": "闭包和普通函数的差别只有一件事：**闭包多带了一份捕获的状态**。这份状态怎么进闭包，编译器就据此挑一个 trait——所以三个 `Fn*` 不是你要声明的标注，而是**由闭包体倒推出来的**：\n\n- 只读捕获的变量 → 只需要 `&T`，实现 `Fn`；\n- 要改捕获的变量 → 需要 `&mut T`，实现 `FnMut`；\n- 把捕获值交出去（`drop` 掉、按值返回、移动进别人）→ 实现 `FnOnce`。\n\n三者是**包含关系**，不是并列三档：`std::ops` 里写的是 `pub trait Fn<Args>: FnMut<Args>` 与 `pub trait FnMut<Args>: FnOnce<Args>`，所以实现了 `Fn` 的闭包自动也满足 `FnMut` 与 `FnOnce`。**方向别记反**：要求 `FnMut` 的地方能传 `Fn` 闭包；要求 `Fn` 的地方传只实现 `FnMut` 的闭包，报 `error[E0525]: expected a closure that implements the Fn trait, but this closure only implements FnMut`。\n\n实践含义：签名里把上界收到能满足的**最松**一档（只调用一次就写 `FnOnce`），调用方才有余地传开销更小的闭包，而不是被迫给变量补 `mut` 或白 clone 一份数据。",
       "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：std::ops 中 Fn<Args>: FnMut<Args>、FnMut<Args>: FnOnce<Args> 的祖先约束；rustc 错误索引 E0525\n\nfn call_twice<F: Fn()>(f: F) {\n    f();\n    f();\n}\n\nfn apply<F: FnMut() -> i32>(mut f: F) -> i32 {\n    f() + f()\n}\n\nfn consume_once<F: FnOnce() -> String>(f: F) -> String {\n    f()\n}\n\nfn main() {\n    let base = 10;\n    call_twice(|| println!(\"只读 base = {base}\"));   // 只借用 → Fn，三个 trait 都满足\n\n    let mut count = 0;\n    let total = apply(|| { count += 1; count });    // 改捕获值 → 只能是 FnMut\n    println!(\"total = {total}, count = {count}\");\n\n    let owned = String::from(\"payload\");\n    let taken = consume_once(move || owned);        // 把 owned 交出去 → 只能是 FnOnce\n    println!(\"taken = {taken}\");\n\n    // 反过来不行：FnMut 闭包传不进要求 Fn 的位置\n    // let mut n = 0;\n    // call_twice(|| n += 1);   // error[E0525]: expected a closure that implements the Fn trait, but this closure only implements FnMut\n}\n\n// 预期输出：只读 base = 10 / 只读 base = 10 / total = 3, count = 2 / taken = payload",

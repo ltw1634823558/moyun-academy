@@ -2,6 +2,20 @@
   "kp_id": "D3.4.9.001",
   "sections": [
     {
+      "title": "概念：执行计划与慢查询是什么、由哪几部分组成",
+      "body": "同一句查询有多种跑法：先扫 A 再查 B，还是先查 B 再回 A；走哪个索引；排序在内存里做还是建临时结构。这些组合在 2000 行的表上可能只差两三倍，在 200 万行的表上能差几百倍。SQL 是声明式的，开发者没法指定跑法，于是由数据库自己选——它选出来的方案就是执行计划（execution plan，查询优化器给出的访问路径说明书）。慢查询则是这套选择失败的证据：耗时超过阈值（long_query_time，例如 100 毫秒）的语句被记进慢查询日志。\n\n最小构成五个部件。①解析（parse，把文本变成语法树，校验表名、列名、类型）。②逻辑计划（关系代数的算子树：扫描、连接、过滤、聚合各是一个节点）。③优化器（optimizer，通常按代价比较 CBO：靠统计信息——表行数、列的基数即不同值个数、直方图——估算每种方案要读多少页、比较多少次）。④物理计划（最终算子：全表扫、用索引定位、嵌套循环连接、临时结构排序）。⑤观测手段：看估算的执行计划、看实跑的执行计划（真实行数与耗时）、看慢查询日志与实时统计。\n\n边界要清楚。①估算出来的行数不是实测，统计信息过期（刚灌进 100 万行还没重算统计）就会估错上百倍，进而选错索引。②计划会被缓存、也会因参数化而串味：给大表准备的语句复用了小表的计划。③优化器只看单条语句，跨语句的重复扫描和循环里查一次（一次请求拆成 N 条）它管不了。④它只改访问路径、不改语义，逻辑写错时计划再漂亮结果也是错的。⑤不同数据库的输出格式完全不同，判据只需盯两条：扫了多少行、用了哪个索引。\n\n最小例子：一张 2000 行的日志表。按 user_id 查命中 40 行，走索引；按动作列查命中 667 行（约占三分之一），此时优化器很可能直接选全表扫，因为回表次数抵不过顺序读。两列都带条件时它按代价比较：真实命中只有十几行，但如果它按估算认为动作列能筛掉三分之一，就会选动作列的索引再过滤，耗时从 2 毫秒级涨到 8 毫秒级。把估算行数和实测行数并排看，才能发现它估错了哪个数。",
+      "tips": [
+        "改语句或索引前后各留一份执行计划，把「估算行数 / 实测行数 / 用的索引」三项贴进评审。",
+        "定期重算统计信息，尤其是批量导入之后；估错行数是选错索引最常见的原因。",
+        "循环里查一次（一次请求拆成 N 条语句）用语句计数断言来拦，别等页面变慢才发现。"
+      ],
+      "pitfalls": [
+        "只看估算的执行计划就断定没问题，实测行数差上百倍，慢查询照样在日志里。",
+        "批量导入后不重算统计信息，优化器还按空表估算，索引选择一片混乱。",
+        "把慢查询阈值设得太高或干脆不开，问题只能等用户投诉才暴露。"
+      ]
+    },
+    {
       "title": "EXPLAIN QUERY PLAN 输出的是访问路径，SCAN 与 SEARCH 差三个数量级",
       "body": "`EXPLAIN QUERY PLAN` 打印的是一棵循环树：每个数据源一行，`SCAN` 表示整表过一遍，`SEARCH ... USING INDEX (列=?)` 表示按键定位到一段。20 万行的 `order_item` 里 `WHERE user_id = 7`，走 `SCAN` 要过 20 万行，走 `SEARCH` 只碰命中的 200 行——同一句查询换个访问路径，实测虚拟机指令从 60 万条掉到 613 条，返回行数一样是 200。\n\n`COVERING INDEX` 是「不用回表」：`count(*)` 只要索引键，计划里就带 `COVERING`；换成 `SELECT *` 得拿整行，计划变成 `USING INDEX idx_user (user_id=?)`，每行多一次 rowid 查找。计划里没有时间，只有路径。\n\n连接键更明显：`order_item.user_id` 没索引时内层是 `SCAN o`，5 个用户各扫 20 万行；建完索引内层变成 `SEARCH o USING COVERING INDEX idx_user (user_id<?)`。",
       "code": "-- sqlite3 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE order_item (id INTEGER PRIMARY KEY, user_id INTEGER, sku TEXT, price INTEGER);\nWITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 200000)\nINSERT INTO order_item (id, user_id, sku, price)\n  SELECT n, n % 1000, 'SKU' || (n % 500), n % 10000 FROM seq;\nCREATE TABLE app_user (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO app_user (id, name) VALUES (1,'ann'), (2,'bob'), (3,'cid'), (4,'dan'), (5,'eve');\n\n-- 1) 没有索引：SCAN 表示整表过一遍，20 万行一行不落\nEXPLAIN QUERY PLAN SELECT count(*) FROM order_item WHERE user_id = 7;\n-- 实跑：SCAN order_item\nSELECT count(*) FROM order_item WHERE user_id = 7;\n-- 实跑：200\n\n-- 2) 连接键没有索引：内层是 SCAN，5 个用户各扫 20 万行\nEXPLAIN QUERY PLAN\n  SELECT count(*) FROM app_user u JOIN order_item o ON o.user_id = u.id WHERE u.id <= 5;\n-- 实跑：SCAN o / SEARCH u USING INTEGER PRIMARY KEY (rowid=?)\n\n-- 3) 建索引后：内层从 SCAN 变成 SEARCH（同一个连接，只换了访问路径）\nCREATE INDEX idx_user ON order_item(user_id);\nEXPLAIN QUERY PLAN\n  SELECT count(*) FROM app_user u JOIN order_item o ON o.user_id = u.id WHERE u.id <= 5;\n-- 实跑：SEARCH o USING COVERING INDEX idx_user (user_id<?) / SEARCH u USING INTEGER PRIMARY KEY (rowid=?)\n\n-- 4) count(*) 只碰索引键就够：COVERING INDEX\nEXPLAIN QUERY PLAN SELECT count(*) FROM order_item WHERE user_id = 7;\n-- 实跑：SEARCH order_item USING COVERING INDEX idx_user (user_id=?)\n-- 5) 取整行必须回表：USING INDEX，没有 COVERING\nEXPLAIN QUERY PLAN SELECT * FROM order_item WHERE user_id = 7;\n-- 实跑：SEARCH order_item USING INDEX idx_user (user_id=?)\n",

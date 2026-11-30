@@ -2,6 +2,20 @@
   "kp_id": "D3.14.19.001",
   "sections": [
     {
+      "title": "概念：容器隔离是什么、由哪几部分组成",
+      "body": "容器隔离要解决的问题是「同一台机器上跑多个互不信任的负载，既不能各给一台虚拟机，又不能让它们看见彼此」。一台虚拟机要一份完整内核、启动几十秒、内存翻倍；而多数场景真正需要的只是「每个进程组只看见自己那份视图，并且资源用量有上限」。容器就是把这件事拆成视图隔离与资源记账两半来做。\n\n它的最小构成是三层：一组命名空间（namespace，内核按类型分别实例化的对象）——pid 管进程号视图、mnt 管挂载点、net 管网卡与端口、uts 管主机名、ipc 管共享内存与消息队列、user 管 uid 与 gid 映射，每个进程的 nsproxy 指针指一组实例；一个 cgroup（控制组，一棵按层级记账的树），把 CPU 配额、内存上限、IO 权重记在组上，超限就限流或 OOM 杀掉；一份镜像加运行时——镜像是一层层只读快照（overlayfs 把一个可写层叠在若干只读层上），运行时负责解包、设 namespace、pivot_root 换根目录、装 seccomp 过滤器收窄系统调用面、设 capability，最后 exec 那个 PID 1。\n\n边界在于它隔离的是可见性与用量，不是内核：系统调用表、调度器、页缓存、驱动全是宿主那一份，一次内核 panic 或一个内核漏洞会波及所有容器；namespace 只是视图，看不见别的进程不等于碰不到共享的页缓存、网络栈与时钟；user namespace 没启用时容器内 root 就是宿主 root；cgroup 管用量不管安全；容器也没有独立内核版本，uname -r 永远报宿主的号；它的隔离强度介于 chroot 与虚拟机之间，要靠 seccomp、AppArmor 之类把系统调用面再收窄一截。\n\n一个最小例子：本机（Windows 11 / python 3.12.10）实测，psutil.pids() 数出 283 个进程，os.cpu_count() 是 16，platform.uname() 报 Windows 11 / 10.0.26300 / AMD64；容器里 ps aux 只看到自己那一个 PID 1，但 uname 与 cpu_count 读的是内核全局量，不会跟着变——同一份内核，两套视图。资源侧同理：给某容器设 memory.max = 512 MiB，进程要到第 513 MiB 才被 OOM 杀掉，而宿主还空着几十 GiB。",
+      "tips": [
+        "判断「是不是同一个内核」看 uname -r 与 /proc/version，容器里它永远等于宿主。",
+        "资源上限要写进 cgroup（memory.max、cpu.max），只靠应用自觉迟早超卖。",
+        "隔离要看得到的内核面：/proc、sysfs、设备节点、capability，比进程列表更能说明边界。"
+      ],
+      "pitfalls": [
+        "把容器当轻量虚拟机：内核只有一个，内核级故障与漏洞对所有容器同时生效。",
+        "只设了 namespace 就以为安全，没设 seccomp 与 capability，容器内进程能用的系统调用和宿主一样多。",
+        "用 ps 的进程数当隔离证据：那只是 pid namespace 的视图，不是权限边界。"
+      ]
+    },
+    {
       "title": "容器共享内核，隔离的只是进程能看到的那份视图",
       "body": "跑 `docker run` 进去 `uname -r`，和宿主机一模一样——这不是巧合，是容器的定义：**容器里没有第二个内核**。一个进程在内核里的身份是一组结构体：`task_struct`（调度实体）、`mm_struct`（页表）、`files_struct`（fd 表）、`nsproxy`（指向它所属的各个 namespace 实例），再加上挂着的 cgroup 控制组。「创建容器」就是让一批新进程的 `nsproxy` 指向新建的 namespace 实例、把它们塞进一个 cgroup 记账。系统调用表、调度器、页缓存、驱动，全都还是宿主那一份。\n\n所以隔离的是**可见性**：能看到几个进程、挂载点长什么样、自己的 PID 是几号。它隔离不了内核本身——内核 panic 一次所有容器一起死。\n\n本机（Windows 11 / python 3.12.10）实测：`psutil.pids()` 数出 283 个进程，`os.cpu_count()` 是 16，`platform.uname()` 报 `Windows 11 / 10.0.26300 / AMD64`。容器里的 `ps aux` 只看到自己那一个（PID 1），但 `uname`、`cpu_count` 这类读内核全局量的接口不会跟着变。",
       "code": "import os, platform, psutil\n\nu = platform.uname()\nprint(\"system :\", u.system, u.release)      # Windows 11\nprint(\"version:\", u.version)                # 10.0.26300\nprint(\"machine:\", u.machine)                # AMD64\nprint(\"cpus   :\", os.cpu_count())           # 16\nprint(\"pids   :\", len(psutil.pids()))       # 283\nprint(\"pid    :\", os.getpid())              # 25152\n",

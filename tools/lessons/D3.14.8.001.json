@@ -2,6 +2,20 @@
   "kp_id": "D3.14.8.001",
   "sections": [
     {
+      "title": "概念：硬链接与软链接是什么、由哪几部分组成",
+      "body": "同一份数据常常需要多个名字：备份视图、版本目录、构建产物别名。若每个名字都复制数据，浪费空间且修改不能同步；若名字里直接存另一个文件的路径，又依赖解析顺序，也没法让两个名字完全平等（删哪个都不算删「原件」）。文件系统的答案是两种机制：硬链接让多个目录项指向同一个 inode，软链接（symbolic link，符号链接）造一个内容就是路径的小文件、访问时再解析。前者解决「同一份数据的多个名字」，后者解决「指向一个可能变动的位置」。\n\n最小构成：inode（数据块加元数据——大小、权限、时间、链接计数 nlink）；目录项（dentry，目录里一条「名字 → inode 号」的记录，这才是「名字」的实体）；链接计数（inode 里记着有多少条目录项指向它）。硬链接 = 新增一条目录项 + nlink 加一，三件全都用上。软链接 = 一个独立的 inode，类型位标成符号链接（POSIX 上 lstat 的 st_mode 高 4 位是 0o120000），内容是目标路径字符串，外加解析目标时的一次重定向。\n\n边界：硬链接不能跨文件系统（inode 号只在本卷内唯一），多数系统禁止指向目录（避免成环），Windows 的 NTFS 支持但同样限于同一卷；软链接可以跨卷、可以指向目录、可以指向不存在的目标（悬空链接 dangling），目标删掉后链接本身还在、访问时报告 ENOENT；硬链接没有「原件」概念，删任意一个名字只是 nlink 减一，最后一个名字消失且没有打开的 fd 时才回收数据；软链接的相对路径相对链接自身所在目录解析，不是相对当前工作目录。\n\n最小例子：建成报告文件 report.txt（内容 2 字节），os.link 得到 report-hard.txt：两条路径 st_ino 相同，nlink 从 1 变成 2，st_size 都是 2；从链接侧追加 8 个字节的 -patched 后从原名读，得到 v1-patched（共 10 字节）；删掉原名后链接仍可读，nlink 回落到 1。软链接是另一回事：它的 st_size 等于目标路径字符串的长度，nlink 恒为 1，改动目标内容后通过链接读到的是新内容。",
+      "tips": [
+        "判断两个路径是不是同一个文件，用 os.path.samefile() 或比较 (st_dev, st_ino)；比字符串会被 ..、大小写、软链接骗过。",
+        "nlink > 1 时用 find / -inum <inode 号> 能把所有名字都找出来，清理重复大文件先看这一列。",
+        "软链接用 os.readlink 或 readlink -f 看它到底指向哪，悬空链接用 os.path.lexists 判定存在性。"
+      ],
+      "pitfalls": [
+        "「硬链接不占空间」是错的：数据只有一份，但每个名字都要占目录项，几十万条链接能把目录本身撑大。",
+        "删掉其中一个名字后以为「另一份」还在：它们本来就是同一份数据，删的只是名字。",
+        "把软链接的相对路径按当前工作目录解析：它是相对链接所在目录的，换个目录访问就断链。"
+      ]
+    },
+    {
       "title": "一个 inode、两个名字：os.link 改的只是目录项",
       "body": "文件系统里，**数据 + 元数据** 组成 inode，而**名字**属于目录：目录里存的是「名字 -> inode 号」的条目（dentry）。所以 `os.link(a, b)` 不复制数据，只在新名字所在的目录里加一条指向同一个 inode 的条目，并把链接计数 +1。\n\n实跑里三件事同时成立：两个路径的 `st_ino` 相同，`st_nlink` 从 1 变成 2，`st_size` 都是 2 字节——物理上只有一份内容。通过 `b` 追加后从 `a` 读出 `v1-patched`；把 `a` 删掉，`b` 依然读得到 `v1-patched`，只是 `nlink` 回落到 1。\n\n关键在于**两者地位平等**：没有「原文件 / 快捷方式」之分，删哪个名字都只是把计数减一，`ls -l` 里除 `nlink` 那一列看不出区别。\n\n真正决定数据生死的是**计数归零**：所有名字都消失（`nlink == 0`）时，inode 才和数据块一起被回收。这是后面几节所有现象的根。",
       "code": "import os, shutil, tempfile\n\nd = tempfile.mkdtemp()\ntry:\n    a = os.path.join(d, \"report.txt\")\n    with open(a, \"w\", encoding=\"utf-8\") as f:\n        f.write(\"v1\")\n    b = os.path.join(d, \"report-hard.txt\")\n    os.link(a, b)                        # 只加一个名字，不复制数据\n\n    sa, sb = os.stat(a), os.stat(b)\n    print(\"inode same:\", sa.st_ino == sb.st_ino, sa.st_ino)\n    print(\"nlink a/b:\", sa.st_nlink, sb.st_nlink)\n    print(\"size  a/b:\", sa.st_size, sb.st_size)\n\n    with open(b, \"a\", encoding=\"utf-8\") as f:\n        f.write(\"-patched\")              # 从 b 写进去\n    print(\"read via a:\", open(a, encoding=\"utf-8\").read())\n\n    os.unlink(a)                         # 删掉原名\n    print(\"names left:\", sorted(os.listdir(d)))\n    print(\"nlink after unlink:\", os.stat(b).st_nlink)\n    print(\"read via b:\", open(b, encoding=\"utf-8\").read())\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",

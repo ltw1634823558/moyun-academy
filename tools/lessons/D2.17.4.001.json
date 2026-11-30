@@ -2,6 +2,20 @@
   "kp_id": "D2.17.4.001",
   "sections": [
     {
+      "title": "概念：ORDER BY 排序是什么、由哪几部分组成",
+      "body": "表格里的行按什么顺序返回，SQL 标准不承诺任何默认顺序——**`ORDER BY` 就是显式指定这个顺序的子句**。没有它，数据库可以按索引、按插入顺序、按缓存给你任意顺序，同一句 SQL 今天返回三行、明天换个执行计划就可能换序。要解决的问题是：把「按某个键从小到大或从大到小」写进语言里，并且让并列的行有可预期的落点。\n\n最小构成三件：**① 排序键**，可以是列名、表达式或 `SELECT` 起的别名；**② 方向**，`ASC`（升序，默认）或 `DESC`（降序）；**③ 并列处理**，多列时后面的键只在前面的键相等时才起作用，所有键都相等时行与行之间是**并列（tie）**。执行位置也是构成的一部分：`FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT`，所以排序看到的是算完的、已经起好名字的结果集。\n\n边界有四类。**别名可见性**：别名只在 `ORDER BY` 和 `HAVING` 里可见，`WHERE` 那一刻还没算出来，MySQL 上直接报 `ERROR 1054 Unknown column`；**`NULL` 的位置**标准没写死，MySQL 认为 `NULL` 最小、升序排最前，PostgreSQL 升序默认把 `NULL` 放最后；**并列不保序**，要确定性输出就补一个唯一键做兜底的排序键；**序号 `ORDER BY 2`** 指 `SELECT` 列表第 2 项，插一列就改语义，可读性换来的坑。\n\n三行订单按 `qty × price AS total` 算得 `3 | 99.0`、`2 | 62.5`、`1 | 60.0`：`ORDER BY total DESC` 得到 99.0、62.5、60.0 的降序；把同一个别名挪进 `WHERE total > 50` 就不是排序问题而是解析错误——**别名能不能用由执行顺序决定，不由书写顺序决定**。",
+      "tips": [
+        "先把执行顺序念一遍：`ORDER BY` 在 `SELECT` 之后，所以别名能用、`WHERE` 里不能用。",
+        "默认方向是 `ASC`；`NULL` 排在哪里是实现细节，跨库时显式写 `NULLS FIRST` / `NULLS LAST`。",
+        "要稳定输出就在末尾补唯一键（主键），别指望并列行的物理顺序。"
+      ],
+      "pitfalls": [
+        "以为不加 `ORDER BY` 的行序就是插入序：换执行计划、加索引、改分区都会变。",
+        "把 `ORDER BY 1` 当「按第一列排序」，同时又往 `SELECT` 前面插列，语义静默漂移。",
+        "同一句里混用「升序」与「`NULL` 在最前」两个假设，换库后 `NULL` 从最前跳到最后。"
+      ]
+    },
+    {
       "title": "执行顺序：ORDER BY 在 SELECT 之后，所以别名可用",
       "body": "SQL 的执行顺序不是书写顺序：FROM -> WHERE -> GROUP BY -> HAVING -> SELECT -> ORDER BY -> LIMIT。`ORDER BY` 在 `SELECT` **之后**，拿到的已是算完的结果集，所以 `qty * price AS total` 的别名在 `ORDER BY total` 里直接可用，实跑给出 `3 | 99.0`、`2 | 62.5`、`1 | 60.0`。\n\n`WHERE` 在 `SELECT` **之前**，那一刻别名还不存在。MySQL 上这句报 `ERROR 1054 Unknown column 'total' in 'where clause'`；SQLite 却**网开一面**：实跑 `WHERE total > 70` 照样返回 `3 | 99.0`，与手写表达式逐行相同，它把别名就地展开了——本机能跑，换库就炸。\n\n铁证得让别名指向 SELECT 阶段才存在的东西：`SUM(qty * price) AS total` 进 WHERE 抛 `misuse of aggregate: SUM()`，`ROW_NUMBER()` 的别名抛 `misuse of aliased window function rn`。聚合与窗口别名进得了 ORDER BY、进不了 WHERE——差别在执行阶段，不在写法。",
       "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）；\n-- 1) 别名写进 ORDER BY：SELECT 之后才执行，别名可见\nCREATE TABLE orders (id INTEGER PRIMARY KEY, qty INTEGER, price REAL);\nINSERT INTO orders VALUES (1, 2, 30.0), (2, 5, 12.5), (3, 1, 99.0);\nSELECT id, qty * price AS total FROM orders ORDER BY total DESC;\n-- => 3 | 99.0\n-- => 2 | 62.5\n-- => 1 | 60.0\n-- 2) 同一句 SQL 把别名挪进 WHERE：SQLite 展开别名后照跑，MySQL 报 1054\nSELECT id, qty * price AS total FROM orders WHERE total > 70;\n-- => 3 | 99.0\nSELECT id, qty * price AS total FROM orders WHERE qty * price > 70;\n-- => 3 | 99.0\n-- 3) 聚合别名进 WHERE：WHERE 早于 SELECT，别名还不存在，直接报错\nSELECT SUM(qty * price) AS total FROM orders WHERE total > 100;\n-- => ERROR: misuse of aggregate: SUM()\n-- 4) 同一个聚合别名进 ORDER BY：成功\nSELECT id, SUM(qty * price) AS total FROM orders GROUP BY id ORDER BY total DESC;\n-- => 3 | 99.0\n-- => 2 | 62.5\n-- => 1 | 60.0\n-- 5) 窗口别名进 WHERE：同样是阶段问题，报错\nSELECT id, ROW_NUMBER() OVER (ORDER BY price) AS rn FROM orders WHERE rn = 1;\n-- => ERROR: misuse of aliased window function rn\n-- 6) 同一个窗口别名进 ORDER BY：成功\nSELECT id, ROW_NUMBER() OVER (ORDER BY price) AS rn FROM orders ORDER BY rn DESC;\n-- => 3 | 3\n-- => 1 | 2\n-- => 2 | 1\n-- 7) 给别名加限定名：别名不是表的列，报 no such column\nSELECT id, qty * price AS total FROM orders o WHERE o.total > 70;\n-- => ERROR: no such column: o.total",

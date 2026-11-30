@@ -2,6 +2,20 @@
   "kp_id": "D3.2.11.001",
   "sections": [
     {
+      "title": "概念：互斥与信号量是什么、由哪几部分组成",
+      "body": "① 解决什么问题。两个执行流读写同一份数据时，「读—改—写」三步中间会被切开：A 读到 5，B 也读到 5，两个都写回 6，本该是 7。要解决它需要两件事：**互斥**（同一时刻只允许一个执行流进入临界区，critical section），以及**计数型许可**（最多 N 个同时进入，或者「等某个事件发生」）。前者用互斥锁，后者用信号量（semaphore，一个带原子操作的整数计数器）。\n\n② 最小构成。**互斥**需要三样：一个只有 0/1 两种状态的量；一条原子指令——硬件提供的 test-and-set 或 compare-and-swap（CAS，比较内存里的值和期望值、相等才写入新值，整个过程不可被打断），锁的本质就是「用 CAS 把 0 改成 1」，成功则进入、失败则等待；一个等待队列——等待的线程去哪，futex（Linux 的快速用户态互斥）的做法是无竞争时 CAS 在用户态直接成功、不进内核，有竞争才调 `futex_wait` 排队睡眠。**信号量**需要一个整数计数器 S 加两个原子操作：P（也叫 wait / acquire，S 减 1，结果 ≤ 0 就阻塞）和 V（signal / release，S 加 1，有等待者就唤醒一个）；S 的初始值等于允许同时进入的数量，初值为 1 时它就是互斥锁（二元信号量）。**条件变量**（配合互斥量使用）等的是「某个条件成立」而不是计数。\n\n③ 边界。五个边界最常踩：**锁保护的是范围不是变量**——`with lock:` 里放哪几行决定这段是否原子，把 I/O 放进锁内等于用单线程的速度服务所有请求；**可重入 vs 不可重入**——非可重入锁被同一线程第二次 `acquire` 会自死锁（`threading.Lock` 就是这样，要用 `RLock`）；**二元信号量 ≠ 互斥锁**——互斥锁有「所有者」，只能由加锁的线程解锁，信号量没有所有权，任何线程都能 V，这既是灵活性也是 bug 来源；**条件变量必须配锁**，并且要用 `while` 循环检查谓词，用 `if` 判断会栽在虚假唤醒（spurious wakeup，没被通知也可能醒来）；**原子操作只管单个变量**——`list.append`、`dict[k] = v` 这类单步操作在 CPython 里是原子的，但「先判断再写入」永远不是。\n\n④ 最小例子。8 个线程各做 5000 次 `total += 1`，期望 40000：紧循环（窗口极窄）实测 40000，撞不上；在读写之间插一个 `time.sleep(0)`（代表任何会让出 GIL 的调用，比如查一次 Redis），实测只到 **5162**，丢了约 87%；外面套 `with lock:` 之后回到 **40000**。想限制并发度则用信号量：S 初值 3，8 个线程同时申请，只有 3 个能进，其余 5 个阻塞在 P 上，每有一个 V 就唤醒 1 个，峰值并发稳定在 3。",
+      "tips": [
+        "临界区里只放内存操作；I/O、网络、RPC 一律放到锁外，把持锁时间压到微秒级。",
+        "需要「最多 N 个并发」就用信号量（S=N），别用 N 把锁加计数器拼出来。",
+        "怀疑竞态时先把窗口拉大：在读写之间插 `time.sleep(0)`，能稳定复现的才是真竞态。"
+      ],
+      "pitfalls": [
+        "以为有 GIL 就没有竞态：GIL 只保证一条字节码不被并行执行，不保证「读—改—写」三步不被打断。",
+        "P 成功后异常路径忘了 V：许可泄漏，池子越跑越少，最后全部阻塞。",
+        "用 `if` 等条件变量：虚假唤醒后条件不成立仍然往下执行，数据就错。"
+      ]
+    },
+    {
       "title": "一次自增的窗口有多宽，超卖就有多少",
       "body": "库存扣减写成「先判断 `left > 0`，再 `left -= 1`」时，判断与修改是两条独立指令，中间可以插进另一个线程的判断：两个线程都看到剩 1 件，都扣，库存变成 -1，货卖了两份。互斥保护的从来不是某一行代码，而是**判断到写回之间的这段窗口**。\n\n窗口宽度决定事故概率。4 个线程抢 100 件库存：窗口里什么都不放，实测 `sold = 100`；放一次 0.1 毫秒等待（真实系统这里是查库再写库），立刻 `sold = 103`、`stock_left = -3`，超卖 3 件；把 `with m:` 罩住整个读-改-写，`sold` 回到 100。\n\n所以「压测没复现」不是安全证据：紧循环自增 4 线程 80 万次无锁实测丢失 0，因为窗口只有几条字节码宽；而线上慢查询、GC 停顿、日志刷盘会把窗口拉到毫秒级。",
       "code": "import threading\nimport time\n\n\ndef trial(use_lock, delay, stock=100, rounds=2000):\n    left, sold = [stock], [0]\n    m = threading.Lock()\n\n    def buy():\n        for _ in range(rounds):\n            if use_lock:\n                with m:\n                    if left[0] > 0:\n                        time.sleep(delay)   # 真实系统这里是查库再写库\n                        left[0] -= 1\n                        sold[0] += 1\n            elif left[0] > 0:               # 判断与扣减是两步，中间会被切走\n                time.sleep(delay)\n                left[0] -= 1\n                sold[0] += 1\n\n    ts = [threading.Thread(target=buy, daemon=True) for _ in range(4)]\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return left[0], sold[0]\n\n\nfor delay in (0.0, 0.0001):\n    left, sold = trial(False, delay)\n    print(\"no-lock   delay=\" + str(delay) + \"  stock_left=\" + str(left) + \"  sold=\" + str(sold))\nleft, sold = trial(True, 0.0001)\nprint(\"with-lock delay=0.0001  stock_left=\" + str(left) + \"  sold=\" + str(sold))\nprint(\"expect sold=100, stock_left=0\")\n\n# 窗口只有几条字节码宽时，丢失很难撞上\nn = 0\n\n\ndef inc():\n    global n\n    for _ in range(200000):\n        n += 1\n\n\nts = [threading.Thread(target=inc) for _ in range(4)]\nfor t in ts:\n    t.start()\nfor t in ts:\n    t.join()\nprint(\"tight loop 4 x 200000 -> n =\", n, \" lost =\", 800000 - n)",

@@ -2,6 +2,21 @@
   "kp_id": "D3.9.11.001",
   "sections": [
     {
+      "title": "概念：SQL 注入与预编译是什么、由哪几部分组成",
+      "body": "① 解决什么问题。把用户输入拼进 SQL 文本时，输入里的一个引号就能提前关掉字面量，后面的字节被数据库当成**语法**解析——这就是 SQL 注入。危害不是报错，而是越权：登录条件被改成恒真就一次读到整张表，加一个 `--` 把后半句注释掉，密码校验整个消失。要解决的是「值不能变成语法」这条边界。\n\n② 最小构成。四部分：\n- **语句模板**：先写好固定结构的 SQL，只留占位符。\n- **占位符**：`?`、`$1`、`:name` 这类记号，只出现在**值**的位置。\n- **参数绑定**：`execute(sql, params)` 把模板和参数分两次交给数据库——先编译模板、生成执行计划，再把参数作为值绑进去。参数只能是值，变成不了关键字或运算符。这一整套叫参数化查询（预编译，prepared statement）。\n- **标识符白名单**：表名、列名、`ORDER BY` 的方向不能放占位符（它们是语法位置），只能用枚举白名单校验；这是唯一合法的「拼接」。\n\n③ 边界。占位符只管值位置：动态表名、排序列、ASC/DESC 仍要白名单。预编译防不住业务层越权（直接改 URL 里的 id 查别人的数据，那是授权问题）。ORM 的 raw 接口、字符串拼接 API 照样能拼出注入。日志与慢查询把参数内联，会把脏串带进日志，变成二次注入的入口。还有一类是「结构没变、语义变了」：`LIKE '%' || ? || '%'` 里的 `%` 通配仍然要转义。\n\n④ 一个最小例子。一张 5 个账号的登录表。正常输入 name 为 zhang、pwd 为 123456 命中 **1 行**；换成 `' OR '1'='1`，拼出来是 `WHERE name='' OR '1'='1' AND pwd='x'`，因为 AND 比 OR 结合得紧，密码条件还在拦，命中 **0 行**——这条 payload 单独用是失败的；在同一串末尾追加 `--` 把后半句注释掉，命中立刻变成 **5 行**，密码条件整个消失。改成 `WHERE name=? AND pwd=?` 之后，那串输入只是 11 个字符的字面量，命中 0 行。",
+      "tips": [
+        "只拼模板、永不拼值：值走占位符，标识符走白名单，两条不许混。",
+        "日志与慢查询里保留占位形态，别把参数内联，否则一条模板对上万种文本，指纹聚合不出热点。",
+        "慢查询平台里同一逻辑出现上千种文本，就是拼接的指纹，顺着它去找注入点。",
+        "输入校验只当补充，参数化才是主防线。"
+      ],
+      "pitfalls": [
+        "拿 `' OR '1'='1` 单独测一遍没打通就判定「没有注入」：补个 `--` 就命中 5 行。",
+        "把表名、排序方向也塞进占位符，运行时报语法错误后又退回字符串拼接。",
+        "只在前端做校验，直接打接口的请求照样能把 payload 送进 SQL。"
+      ]
+    },
+    {
       "title": "命中行数先动：拼接把值放进了语法位置",
       "body": "出问题时第一个动的指标是**返回行数**，不是错误率。登录接口的错误率还是 0、P99 也没变，但审计日志里「一个账号一次登录」变成了一口气返回整张表——因为拼进 SQL 的字符串已经越过了「值」的边界。\n\n机制卡在驱动这一层：应用把 `\"SELECT ... WHERE name='\" + name + \"' AND pwd='\" + pwd + \"'\"` 拼好交给数据库时，数据库收到的是一条**完整语句**，里面没有「参数」这种东西。输入里的一个单引号把字面量提前关掉，后面的字节就被当语法解析。\n\n实测一张 5 个账号的表：正常输入 `name='zhang'`、`pwd='123456'` 命中 **1 行**；换成 `' OR '1'='1` 却是 **0 行**——因为 `AND` 比 `OR` 结合得紧，`AND pwd='x'` 依然在拦；在同一串 payload 末尾追加 `--`，把后半句注释掉，命中立刻变成 **5 行**，密码条件整个消失。\n\n日志上的信号比错误率好认：参数被内联成字面量后，同一条查询的文本每次都不一样，慢查询平台按指纹聚合不出热点。代码里只有一条 SQL 模板、日志里却有上万种文本，这就是拼接的指纹。",
       "code": "-- sqlite3 3.49.1 - 本机无 MySQL, 方言差异见正文\n-- account 是登录表: 5 行, 只有 admin 是管理员\nCREATE TABLE account(\n  id   INTEGER PRIMARY KEY,\n  name TEXT NOT NULL,\n  pwd  TEXT NOT NULL,\n  role TEXT NOT NULL\n);\nINSERT INTO account VALUES (1,'admin','S3cret!','admin');\nINSERT INTO account VALUES (2,'zhang','123456','student');\nINSERT INTO account VALUES (3,'li','qwerty','student');\nINSERT INTO account VALUES (4,'wang','pass2024','student');\nINSERT INTO account VALUES (5,'zhao','abc123','student');\n\n-- (a) 正常输入 name=zhang, pwd=123456 -> 应用读到 1 行, 放行\nSELECT COUNT(*) AS hit FROM account WHERE name='zhang' AND pwd='123456';\n\n-- (b) 注入输入 name=\"' OR '1'='1\", pwd=\"x\"\n--     拼出来是 WHERE name='' OR '1'='1' AND pwd='x'\n--     AND 结合更紧, 密码条件还在 -> 命中 0 行, 这条 payload 单独用是失败的\nSELECT COUNT(*) AS hit FROM account WHERE name='' OR '1'='1' AND pwd='x';\n\n-- (c) 同一句, 在 name 末尾加 -- 把后面全注释掉 -> 命中 5 行\n--     注意分号也被注释吃掉了, 所以语句只能靠换行再补一个分号\nSELECT COUNT(*) AS hit FROM account\nWHERE name='' OR '1'='1' --' AND pwd='x'\n;\n\n-- (d) 更短的 payload: name=\"admin' --\", 连密码都不用填\nSELECT id, name, pwd, role FROM account\nWHERE name='admin' --' AND pwd='x'\n;",

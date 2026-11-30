@@ -2,6 +2,20 @@
   "kp_id": "D3.2.6.001",
   "sections": [
     {
+      "title": "概念：上下文切换开销是什么、由哪几部分组成",
+      "body": "① 解决什么问题。CPU 在同一时刻只能跑一个执行流，要「同时」推进 N 个任务就得来回换。换的时候必须把旧任务「换到哪了」完整记下来（否则回来接不上），再把新任务的现场装回寄存器。这件事故意被做得很便宜，但它**不免费**：每次切换要花时间，还会让 CPU 缓存变冷。理解这个成本的量级，才能回答「能开多少线程」「时间片该多长」「加锁为什么比不加锁慢」。\n没有这个概念，会得到两个错误直觉：一是「线程越多越并行」，二是「时间片越小越公平」。实测数据会同时否掉这两条。\n\n② 最小构成。一次切换的动作序列是：保存旧任务的现场——通用寄存器（x86-64 有 16 个 64 位通用寄存器，加起来 128 字节）、程序计数器 PC、栈指针 SP、标志寄存器；把旧任务的 TCB 放回队列；调度器选下一个；载入新任务的 TCB，恢复上述寄存器；跳到新任务的 PC 继续执行。成本来自两处：**直接成本**是这几条保存/恢复指令（裸机 1~5 µs 量级）；**间接成本**更大——换地址空间要换页表基址寄存器，TLB 里的翻译缓存整体失效，之后一段时间每次地址翻译都要走多级页表；L1/L2 缓存里属于旧任务的数据也变冷，新任务刚开始跑的一段几乎全是 cache miss（缓存未命中，只能回到内存取）。\n\n③ 边界。四类「切换」的价格差一个数量级，别混着说：**线程切换**（同一进程内）只换寄存器和栈，不换页表，最便宜；**进程切换**多一步换页表，TLB 全失效，明显更贵；**系统调用**（用户态 → 内核态再返回）是同一个任务的特权级往返，不换地址空间，通常比任务切换便宜，而且它**不算上下文切换**；**协程切换**完全在用户态自己保存/恢复，约 0.1 µs 量级，最便宜，但不能把阻塞的系统调用变成并发。另外别把「切换次数」当唯一指标：一次切换的间接成本与代码的缓存局部性有关，热代码反复被切走再切回，代价比冷代码高得多。\n\n④ 最小例子。设一次切换 3 µs（含直接与间接成本），就绪任务 100 个：时间片 10 ms 时每轮 1 秒里每个任务各上 1 次，即每秒 100 次切换，开销 100 × 3 µs = 300 µs，占 **0.03%**；时间片 100 µs 时每秒 10000 次切换，开销 30 ms，占 **3%**；再把片压到 10 µs，开销率 3/(10+3) ≈ **23%**，近四分之一 CPU 在搬运现场而不是干活。另一端是本机 Python 层实测的数：两个线程用 `Event` 往返 20000 次耗时 0.4~0.7 s，折合每次唤醒 **20~36 µs**（已包含解释器路径与调度器，不是裸机切换的 3 µs）；线程 `create+join` 0.13~0.17 ms、进程 87~104 ms。",
+      "tips": [
+        "估算线程数上限时把切换算进去：单核 1000 个线程、广播式唤醒，切换成本会超过真正的工作量。",
+        "时间片乘切换开销就是 CPU 损耗率；片长定在「多数任务一次跑完」的量级，别再往下压。",
+        "用 `vmstat` 的 `cs`（每秒上下文切换数）或 `pidstat -w` 观察切换数是否异常，比凭感觉猜准。"
+      ],
+      "pitfalls": [
+        "把「协程切换更快」当成「协程能替代线程做阻塞 I/O 并发」：协程遇到阻塞的系统调用时，整个线程一起被挂起。",
+        "把系统调用往返也计成「上下文切换」，误判成切换开销大，其实是频繁 syscall（见 D3.2.7）。",
+        "以为线程数越多吞吐越高：核数固定时，多余的线程只增加切换和排队，吞吐不再上涨。"
+      ]
+    },
+    {
       "title": "一次切换搬三样东西：寄存器、内核栈、页表",
       "body": "切换的动作是：把当前线程的寄存器压进它的内核栈，改掉它在运行队列里的状态，再把下一个线程的寄存器装回 CPU。整个过程在内核态完成，用户代码察觉不到，代价只能靠计数和计时量出来。\n\n**线程切换**只换寄存器与内核栈：同进程的线程共用一套页表，`CR3` 不动，TLB 翻译继续有效。**进程切换**多一步换地址空间：`CR3` 指向新页目录，TLB 里的翻译全部作废，之后每次访存都要重走页表。这是进程切换贵于线程切换的根因。\n\n本机实测（16 核 / Python 3.12）：2000 次 Event 交接 18~23 µs/次，`num_ctx_switches()` 同步涨 +2069~2090；Pipe 做进程往返 68~90 µs/次，3.3~3.8 倍。两数都含系统调用与唤醒，只能同口径互比；Windows 上被动切换恒为 0，该计数器不提供。\n\n按 23 µs 换算：4 ms 时间片占 0.6%，1 ms 占 2.3%，0.1 ms 占 23.4%。时间片越小，切换吃掉的比例越高。",
       "code": "import os, time, threading\nimport multiprocessing as mp\nimport psutil\n\ndef thread_handoff(n):\n    go, back = threading.Event(), threading.Event()\n\n    def peer():\n        for _ in range(n):\n            go.wait(); go.clear(); back.set()\n\n    th = threading.Thread(target=peer)\n    th.start()\n    t0 = time.perf_counter()\n    for _ in range(n):          # 主线程与 peer 一对一交接 n 次\n        go.set(); back.wait(); back.clear()\n    th.join()\n    return (time.perf_counter() - t0) / n * 1e6\n\ndef peer_proc(conn):\n    while True:\n        msg = conn.recv()\n        if msg == \"stop\":\n            return\n        conn.send(msg)\n\ndef proc_handoff(n):\n    mine, theirs = mp.Pipe()\n    pr = mp.Process(target=peer_proc, args=(theirs,))\n    pr.start()\n    t0 = time.perf_counter()\n    for i in range(n):          # 一次 send + recv = 两次进程切换\n        mine.send(i); mine.recv()\n    us = (time.perf_counter() - t0) / n * 1e6\n    mine.send(\"stop\"); pr.join()\n    return us\n\nif __name__ == \"__main__\":\n    me = psutil.Process()\n    v0, i0 = me.num_ctx_switches()\n    tu = thread_handoff(2000)\n    v1, i1 = me.num_ctx_switches()\n    print(\"[thread] 2000 次交接: %.2f us/次, 主动切换 +%d, 被动 +%d\" % (tu, v1 - v0, i1 - i0))\n    pu = proc_handoff(2000)\n    print(\"[process] 2000 次往返: %.2f us/次, %.1f 倍\" % (pu, pu / tu))\n    print(\"cpu=%d, 本进程线程数=%d, pid=%d\" % (os.cpu_count(), me.num_threads(), os.getpid()))\n    for slice_ms in (4, 1, 0.1):\n        print(\"时间片 %.1f ms -> 单次切换 %.3f ms, 占比 %.1f%%\"\n              % (slice_ms, tu / 1000.0, tu / 1000.0 / slice_ms * 100))",

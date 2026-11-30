@@ -2,6 +2,20 @@
   "kp_id": "D1.3.1.003",
   "sections": [
     {
+      "title": "概念：「组合优于继承」是什么、由哪几部分组成",
+      "body": "**① 解决什么问题。** 「组合优于继承」是一条关于耦合方向的判据，不是禁令，也不是「以后一律别写 extends」。它解决的问题是：复用一份已经写好的逻辑时，你要不要连带承诺「被复用方的内部结构从此不许变」。可判定的后果是静默失效——父类改一行私有实现，子类行为跟着变，而测试仍然全绿，因为测试断言的是「用户已创建」，没人断言「审计记录多了一条」。\n\n**② 最小构成。** 继承一侧是四件东西：**父类的完整实现**（包括没写进文档的私有属性名、方法之间的调用顺序）；**子类的覆写点**（override，必须知道父类在什么时机调用它）；**构造链**（`super().__init__` 的参数顺序与初始化时机）；**类型身份**（`isinstance` 通过、占一个继承位）。组合一侧是三件：**被组合对象**（一个满足公开契约的实例）；**委托调用**（外层只调它文档化的公开方法，不碰内部字段）；**装配点**（构造时传入，换实现只改这一处）。两侧的差别不在代码行数，而在依赖边界划在哪里：继承把边界划在父类内部，组合划在公开方法上。\n\n**③ 边界。** 组合不是「在类里 new 一个对象就算」——如果外层开始读被组合对象的 `_cache`、开始依赖它方法的调用顺序，那只是把白盒依赖换了个方向，耦合一点没少。组合也不等于委托：`Proxy` 那种委托是把调用转发给另一个对象并保持自己的接口，组合强调的是「拥有并只通过公开接口使用」。继承也不是总错：模板方法这类「内部调用顺序本身就是契约」的设计，子类依赖它反而是对的，因为那份依赖被写进了文档。还要与依赖注入分开：注入是装配手段（谁来创建这个对象），它既能注入一个组合对象，也能注入一个基类实例，不决定耦合方向。\n\n**④ 最小例子。** `UserService.register()` 之后要写一条审计记录。继承版是 `AuditedUserService(UserService)`，覆写 `register()`，并在里面依赖父类「`register()` 末尾会调 `self._db.commit()`」这个未文档化的时机。某天父类把 commit 从 `register` 移到 `save`，审计记录变成 0 条，失败的测试也是 0 个。组合版是 `UserService(db, auditor)`，`register()` 里显式调 `self.auditor.record(...)`，父类怎么改都不影响那条记录，重构只波及 1 个构造点。0 条记录配 0 个失败测试，比任何「组合更好」的口号都更能说明问题出在哪。",
+      "tips": [
+        "复用之前先问：我准备依赖的这个类，它的内部实现有没有对外承诺稳定？没有承诺就别白盒依赖它。",
+        "组合的装配点越少越好：把 `Store()` 的创建集中到一处（构造或工厂），换实现才是「改一行」。",
+        "两种复用要分开数：复用代码（继承擅长）与复用契约（组合擅长），多数业务需求要的是后者。"
+      ],
+      "pitfalls": [
+        "最常见的误解是把它当风格偏好：团队规定「尽量组合」，于是本该用模板方法的稳定流程也被拆成三层委托。",
+        "以为组合天然安全：外层读被组合对象的私有字段、依赖其调用顺序，只是把白盒耦合换了个方向。",
+        "把「继承」等同于 `class Child(Parent)` 那一行语法，忽略了真正的成本在覆写点与构造链上。"
+      ]
+    },
+    {
       "title": "把「组合优于继承」还原成一个可判定的问题",
       "body": "这句话被当成教条之后就没有可操作性了——「好，那我以后尽量用组合」，然后遇到需要复用代码的地方照样卡住。它其实是一条**关于耦合方向的判据**，不是一个禁令。\n\n继承是**白盒复用**：子类的代码写在父类内部结构之上，它看得见 `self._items`、看得见父类的方法之间怎么互相调用，并且**被允许依赖这些**。组合是**黑盒复用**：外层只持有被组合对象，只调它文档化的公开方法，对它内部有几个字段、方法之间怎么串，一无所知也不该知道。\n\n判据就一句话：**父类的实现细节会不会泄漏成子类的假设？** 会泄漏，继承就已经埋了雷——哪怕现在一切正常。反过来，如果父类的实现是一份**稳定的、被承诺不变的**流程（模板方法、扩展点明确、内部调用顺序是契约的一部分），那子类依赖它反而是对的，因为那份依赖被写进文档了。\n\n所以真正该问的不是「继承还是组合更好」，而是「我要复用的这份东西，它的内部实现是不是我允许别人依赖的」。下面的实跑把这个差异摊开：同一个「计数」需求，继承版在父类升版后**静默**失效，组合版在换掉整个存储实现后一行都不用改。", 
       "code": "# --- 继承：白盒复用。子类依赖了「add_all 内部会走 self.add」这个未写明的细节 ---\nclass BagV1:\n    def __init__(self):\n        self._items = []\n    def add(self, x):\n        self._items.append(x)\n    def add_all(self, xs):\n        for x in xs:\n            self.add(x)              # 内部回调可覆盖方法\n\nclass CountingBag(BagV1):\n    def __init__(self):\n        super().__init__()\n        self.count = 0\n    def add(self, x):                # 子类靠覆盖 add 来计数\n        self.count += 1\n        super().add(x)\n\nb = CountingBag()\nb.add_all([1, 2, 3])\nprint('v1:', b.count, b._items)      # v1: 3 [1, 2, 3]\n\n# 父类升版：改用 dict 去重，add_all 不再逐条调 self.add\nclass BagV2:\n    def __init__(self):\n        self._items = {}\n    def add(self, x):\n        self._items.setdefault(x, True)\n    def add_all(self, xs):\n        for x in xs:\n            self._items.setdefault(x, True)   # 直接操作字段\n\nclass CountingBag2(BagV2):\n    def __init__(self):\n        super().__init__()\n        self.count = 0\n    def add(self, x):\n        self.count += 1\n        super().add(x)\n\nb2 = CountingBag2()\nb2.add_all([1, 2, 3])\nprint('v2:', b2.count, b2._items)    # v2: 0 {1: True, 2: True, 3: True}\n\n# --- 组合：黑盒复用。只依赖 save / load 两个公开方法，换实现外层不动 ---\nclass MemoryStore:\n    def __init__(self):\n        self._rows = {}\n    def save(self, k, v):\n        self._rows[k] = v\n    def load(self, k):\n        return self._rows.get(k)\n\nclass FakeStore:                     # 测试替身，内部结构完全不同\n    def __init__(self):\n        self.log = []\n    def save(self, k, v):\n        self.log.append((k, v))\n    def load(self, k):\n        return None\n\nclass UserService:\n    def __init__(self, store):\n        self._store = store\n    def register(self, name):\n        self._store.save(f'user:{name}', name)\n        return f'ok:{name}'\n\nprint(UserService(MemoryStore()).register('amy'))    # ok:amy\nfake = FakeStore()\nprint(UserService(fake).register('amy'), fake.log)   # ok:amy [('user:amy', 'amy')]",

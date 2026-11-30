@@ -2,6 +2,20 @@
   "kp_id": "D1.8.006.001",
   "sections": [
     {
+      "title": "概念：Go 并发模式是什么、由哪几部分组成",
+      "body": "① 解决什么问题。起 10 个 goroutine（Go 的轻量执行单元，由运行时调度到系统线程上跑）处理 10 个任务，立刻有三个问题：怎么确认都做完再退出，否则主函数先返回、goroutine 被掐断；怎么让改同一张 map 的 10 个不互相踩，否则是数据竞争（data race，两个 goroutine 无同步地读写同一内存，行为未定义）；怎么让昂贵初始化只跑 1 次。手写都能做，但几乎都漏一步：漏解锁、漏唤醒、漏等待。并发模式就是这些协作协议的标准化部件。\n\n② 最小构成。按职责分三类：**计数与等待**，WaitGroup 的 Add(n) 加计数、Done() 减 1、Wait() 阻塞到归零，计数器自身受保护；**互斥**，Mutex 同一时刻只 1 个持有者且不可重入，RWMutex 读共享写独占、写者优先以防读线程饿死写者，Once 靠 1 个 done 标记加 1 个互斥，保证 Do 里的函数只跑 1 次；**传值与限流**，channel 做交接，带缓冲的 channel 顺手当信号量（semaphore，容量 N 表示最多 N 个并发），Pool 复用临时对象以减少分配，但不保证放进去的东西还在。\n\n③ 边界。模式只提供正确的条件：Add 必须写在 go 语句之前，写进 goroutine 就可能 Wait 先返回；Mutex 不可重入，递归加同一把锁是永久阻塞不是 panic；带锁结构体不能随手拷贝，拷完锁一分为二，go vet 的 copylocks 会报；Pool 里的对象可能被 GC 清掉，不能当缓存；RWMutex 读锁不能升级成写锁。\n\n④ 最小例子。10 个任务：每轮 `wg.Add(1)` 再 `go func(){ defer wg.Done() }()`，1 个计数器统计 10 次加、10 次减、1 次 Wait 阻塞到 0。同一张 map 用 1 把 Mutex 保护，任意时刻最多 1 个写者。初始化用 1 个 Once：100 个 goroutine 同时进 Do，1 个真正执行，另外 99 个等它跑完。",
+      "tips": [
+        "WaitGroup 的 Add 写在 go 语句之前，goroutine 第一行写 defer wg.Done()，两处位置都不能挪。",
+        "锁保护哪几行、哪块数据，就写在锁旁边的注释里，否则读代码的人不知道临界区到哪结束。",
+        "怀疑有竞争就跑 go test -race：数据竞争用肉眼看代码看不出来，探测器是唯一可靠判据。"
+      ],
+      "pitfalls": [
+        "把 Add(1) 写进 goroutine 内：Wait 可能在 Add 之前返回，主函数先退出，任务被半路掐掉。",
+        "拷贝带锁的结构体（按值传参、range 出副本、append 进切片），锁一分为二，各锁各的，保护形同虚设。",
+        "以为 Mutex 可重入：同一 goroutine 第二次 Lock 是永久阻塞，程序卡死而不是报错。"
+      ]
+    },
+    {
       "title": "WaitGroup：Add 写在 go 语句之前，而不是 goroutine 里",
       "body": "`sync.WaitGroup` 是计数器：`Add(n)` 加 n，收尾的 goroutine 用 `Done()` 减 1，`Wait()` 在归零时返回。只有一个坑，踩上去却几乎必然出错：**`Add` 必须写在 `go` 语句之前**，不能写进 goroutine 内部。\n\n根源在 `Wait` 的判定：**计数器为 0 时它立刻返回**，不会等一等看有没有人马上要 Add。`go func() { wg.Add(1); defer wg.Done(); work() }()` 之后紧跟 `wg.Wait()`，主 goroutine 走到 `Wait` 时新 goroutine 往往还没被调度，计数器仍是 0，`Wait` 直接放行，`work()` 被掐断在中间——**进程退出时未完成的 goroutine 直接被终止**，没日志、没报错。它难查还因为低负载时会碰巧跑对：`go` 只是排队，何时执行与主 goroutine 后续指令无关。\n\n正确形态：`go` 之前写 `Add(1)`，或循环外一次 `Add(n)`。`Wait` 与最后一次 `Done` 之间的 happens-before 是 `sync` 包给的保证，前提是 `Add` 先于 `Wait`；顺序反了，这份保证连同数据可见性一起失效。",
       "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n    \"fmt\"\n    \"sync\"\n    \"time\"\n)\n\nfunc work() int {\n    time.Sleep(20 * time.Millisecond)\n    return 7 * 7\n}\n\nfunc main() {\n    // 错误写法：Add 在 goroutine 内部，Wait 时计数器还是 0\n    var bad sync.WaitGroup\n    var badOut int\n    go func() {\n        bad.Add(1)\n        defer bad.Done()\n        badOut = work()\n    }()\n    bad.Wait()\n    fmt.Println(\"错误写法 Wait 之后读到 =\", badOut)\n\n    // 正确写法：Add 先于 go，计数器在子 goroutine 启动前就是 1\n    var good sync.WaitGroup\n    var goodOut int\n    good.Add(1)\n    go func() {\n        defer good.Done()\n        goodOut = work()\n    }()\n    good.Wait()\n    fmt.Println(\"正确写法 Wait 之后读到 =\", goodOut)\n}\n\n// 预期输出（依据 sync 包文档：Add/Wait 在计数器为 0 时语义确定）\n//   错误写法 Wait 之后读到 = 0\n//   正确写法 Wait 之后读到 = 49\n// 第一行是概率性的：子 goroutine 若抢先跑完也可能读到 49，两种结果都算\n// 正确；这种不确定本身就是数据竞争的表现，加 -race 会把 bad.Add 与\n// badOut 两处冲突都报出来",

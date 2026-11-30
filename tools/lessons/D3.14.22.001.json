@@ -2,6 +2,20 @@
   "kp_id": "D3.14.22.001",
   "sections": [
     {
+      "title": "概念：零拷贝是什么、由哪几部分组成",
+      "body": "零拷贝要解决的问题是「把文件发到网络时，数据被搬了四趟、CPU 却一趟都没改过内容」。传统路径是：磁盘 DMA 把数据写进页缓存（page cache，内核替文件内容留的内存），页缓存拷到用户缓冲，用户缓冲再拷回内核的 socket 发送队列，发送队列最后 DMA 给网卡。中间两趟是 CPU 亲手搬的，而它本可以什么都不做；而且每 4 KiB 缓冲就要两次系统调用。\n\n它的最小构成是四件：一份已经在页缓存里的数据，缓存命中是前提，冷读仍要从盘上来；一个让数据以页为单位被引用的机制——sendfile 在内核里把页缓存页直接挂到 socket 发送队列，splice 借管道在两个内核缓冲之间搬页引用，mmap 把页映射进用户页表；一套引用计数与生命周期，页被页缓存和发送队列同时持有，谁最后放下引用谁释放；一份偏移与长度的簿记，每轮推进偏移，文件被并发截断时要能返回错误。\n\n边界要看清：零拷贝省的是 CPU 拷贝，不省 DMA，也不省系统调用，sendfile 照样是一次调用；它要求源与目的地都在内核里（文件到 socket、socket 到文件、文件到文件），用户态一旦要改数据（加密、压缩、加协议头）就得回到拷贝路径；小文件省下的拷贝还不如一次调用贵；mmap 的脏页何时写回不确定，splice 依赖管道而管道默认容量只有 64 KiB（Linux），会成瓶颈；发送端零拷贝不等于接收端零拷贝，两端各算各的账。\n\n一个最小例子：同一个 64 MiB 文件复制一份，4 KiB 缓冲要 32768 次系统调用、0.208 s、308 MiB/s；换 64 KiB 缓冲只要 2048 次调用、0.050 s、1286 MiB/s，快 4 倍多而搬运的字节一个不少——省的是 30720 次模式切换；再放大到 1 MiB 只从 1286 微降到 1254 MiB/s，说明调用开销已摊平，剩下全靠内存带宽。sendfile 把四趟里的两趟直接消掉，理论上限就是两趟：64 MiB 在 12 GB/s 内存带宽下约 5.3 ms，而不是拷贝版的 50 ms。",
+      "tips": [
+        "先算清趟数与调用次数，再决定优化哪一项：拷贝次数固定，能调的只有缓冲大小。",
+        "缓冲加到一定大小就不涨了，那个拐点说明开销已经不在调用上，继续加大只是浪费内存。",
+        "验证零拷贝要看 CPU 占用与内存带宽，而不是只看耗时，两者同步下降才算真的少搬了。"
+      ],
+      "pitfalls": [
+        "以为零拷贝等于「一个字节都不动」：DMA 那两趟仍在，省的是 CPU 亲手拷的那两趟。",
+        "在小文件上套 sendfile：省下的拷贝比一次系统调用还便宜。",
+        "用 mmap 却不确定脏页何时落盘，把「已写入」当成「已持久化」。"
+      ]
+    },
+    {
       "title": "read 加 write 的四趟搬运",
       "body": "一次 `read` 加一次 `write`，看起来只碰了一次数据，实际在内存里被搬了**四趟**：磁盘 DMA 写进内核页缓存、页缓存复制到用户缓冲、用户缓冲复制回内核的 socket 发送队列、发送队列再 DMA 给网卡。CPU 亲手做了中间那两趟，而它本可以什么都不做。\n\n更现实的问题是，拷贝次数是固定的，能调的只有缓冲大小。同一个 64 MiB 文件复制一份，4 KiB 缓冲要 32768 次系统调用、0.208 秒、308 MiB/s；换成 64 KiB 缓冲只要 2048 次调用、0.050 秒、1286 MiB/s，快了 4 倍多，**数据一个字节都没少搬**。省掉的是 30720 次用户态与内核态之间的往返：每次往返都要保存寄存器、切换栈、刷 TLB。\n\n继续把缓冲加到 1 MiB，只从 1286 涨到 1254 MiB/s，反而微降。这说明调用开销已经摊平，剩下的时间全是真实的内存带宽在扛。换句话说，**缓冲调优的天花板就是拷贝本身**；想再快，只能去减少那四趟里的某几趟——这正是零拷贝要解决的事。",
       "code": "import os, time, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"zc_\")\ntry:\n    src = os.path.join(d, \"src.bin\")\n    chunk = b\"\\xa5\" * (1 << 20)\n    with open(src, \"wb\") as f:\n        for _ in range(64):\n            f.write(chunk)\n    size = os.path.getsize(src)\n    print(\"size\", size, \"bytes\")\n\n    for bs in (4096, 65536, 1 << 20):\n        dst = os.path.join(d, \"dst.bin\")\n        t = time.perf_counter()\n        with open(src, \"rb\") as fi, open(dst, \"wb\") as fo:\n            while True:\n                buf = fi.read(bs)\n                if not buf:\n                    break\n                fo.write(buf)\n        el = time.perf_counter() - t\n        print(\"bs=%-8d %.3f s  %4.0f MiB/s  syscalls=%d\"\n              % (bs, el, size / el / 2 ** 20, -(-size // bs) * 2))\n        os.remove(dst)\n\n    dst = os.path.join(d, \"dst_shutil.bin\")\n    t = time.perf_counter()\n    shutil.copyfile(src, dst)\n    el = time.perf_counter() - t\n    print(\"shutil.copyfile %.3f s  %4.0f MiB/s\" % (el, size / el / 2 ** 20))\n    os.remove(dst)\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n# 实跑: size 67108864 bytes\n# 实跑: bs=4096   0.208 s   308 MiB/s  syscalls=32768\n# 实跑: bs=65536  0.050 s  1286 MiB/s  syscalls=2048\n# 实跑: bs=1048576 0.051 s 1254 MiB/s  syscalls=128\n# 实跑: shutil.copyfile 0.034 s  1865 MiB/s",

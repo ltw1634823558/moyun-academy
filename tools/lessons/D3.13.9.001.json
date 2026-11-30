@@ -2,6 +2,20 @@
   "kp_id": "D3.13.9.001",
   "sections": [
     {
+      "title": "概念：生产者消费者模型是什么、由哪几部分组成",
+      "body": "① 解决什么问题：生产速度与消费速度不可能相等，也不知道对方底细；直接调用就是互相拖着走——生产者快就把内存塞爆，消费者快就空转干等。生产者-消费者模型在中间放一个有界缓冲区，用阻塞与唤醒把两端解耦：谁快谁慢只体现在队列深度上，不体现为崩溃或空转。\n\n② 最小构成：四件。\n- 一个缓冲区（bounded buffer，有界队列）：容量上限就是背压（back-pressure，队列满了让上游自己慢下来）的物理来源；无界队列等于放弃背压。\n- 生产原语 `put`：满了要等，等的是「有空间」这个条件。\n- 消费原语 `take`：空了要等，等的是「有元素」这个条件。\n- 一对同步机制：锁加条件变量（condition variable，`wait` / `notify`），或信号量（semaphore，计数版的条件变量）。注意 `wait()` 的内部是三步：释放锁 → 挂到条件变量上 → 醒来后重新加锁，所以「醒了」不等于「条件成立」，判断必须用 `while` 重查。\n\n③ 边界：这个模型解决「速度不匹配」，不解决「检查与取出之间的窗口」。把「队列非空」当取数前的守卫是最常见的错法：`if buf:` 走一次 `__len__`，`buf.pop()` 是另一次调用，两次之间解释器完全可以把线程切走——它的出现率高不高只取决于窗口宽度，插一次 `time.sleep(0)` 就能把 0 变成固定次数。第二层：`notify()` 只叫醒一个等待者，用它就必须保证「每个元素配一次通知」，漏一次就是一个超时黑洞；`notify_all()` 会带来惊群（所有等待者醒来又抢同一把锁）。第三层：条件变量的等待要带超时预算，否则通知丢失时线程永久挂住。第四层：队列本身不是背压，只有有界队列才是；无限缓冲只是把问题推迟到 OOM。\n\n④ 一个最小例子：16 核，4 个消费者，每轮 20000 个元素，跑 20 轮。检查与取出之间不插任何调用时，40 万次「检查-取出」一次都没炸（窗口太窄，不是安全）；中间插一次 `time.sleep(0)`（模拟打点或日志），每轮固定 3 次 `IndexError`，20 轮共 60 次，概率 60/400000 = 0.015%。条件变量那组：2 个消费者用 `if` 判断、生产者 `notify_all()`，200 轮 200 次 `IndexError`（100%）；改成 `while`，同样负载 0 次。",
+      "tips": [
+        "判断条件一律写 `while` 不写 `if`：`wait` 先解锁再阻塞，醒来时条件可能已经被别人消费掉。",
+        "有界队列比无界队列贵一点，但它把过载变成可见的等待或拒绝，这正是背压的全部意义。",
+        "优先用 `queue.Queue` 这类现成实现，别手写「检查 + 取出」两段式逻辑。"
+      ],
+      "pitfalls": [
+        "`if buf: buf.pop()`：检查和取出各算一次调用，窗口就夹在中间。",
+        "`notify()` 与元素数量不配对，等待者靠超时兜底，延迟被藏成 50 ms 的黑洞。",
+        "拿无界 `Queue()` 当缓冲：内存涨、延迟涨，队列深度却没人看。"
+      ]
+    },
+    {
       "title": "「检查」和「取出」之间隔着一次可被抢占的窗口",
       "body": "生产者-消费者模型的第一个坑不在队列实现里，在调用方：把「队列非空」当成取数前的守卫，等于把一次原子操作拆成两次加锁。`if buf:` 走的是 `__len__`，`buf.pop()` 是另一次方法调用，两次之间解释器完全可以把线程切走——GIL 每 5 ms 让出一次，任何一次 C 调用都会把窗口撑大。\n\n本机实测（16 核，4 个消费者，每轮 20000 个元素，跑 20 轮）：检查与取出之间不插入任何调用时，40 万次「检查-取出」一次都没炸。这不是正确，是窗口太窄。只要中间打一次点（`time.sleep(0)` 模拟一次函数调用），每轮固定 3 次 `IndexError`，20 轮 60 次，概率 60/400000 = 0.015%。\n\n这就是竞态的真实形态：它不挑「看起来危险」的行，只挑「中间有一次调用」的行。加日志、加监控、加一行 `len()` 统计，都会让 0 变成非 0；而线上恰好会加这些东西。",
       "code": "import threading\nimport time\n\nITEMS = 20000          # 每轮塞进缓冲区的元素个数\nROUNDS = 20            # 跑多少轮\nCONSUMERS = 4          # 消费者线程数\n\ndef run(with_call):\n    buf = []\n    lk = threading.Lock()\n    hits = [0]\n    stop = threading.Event()\n\n    def tick():\n        # 真实代码里这里是打点、日志、指标上报\n        if with_call:\n            time.sleep(0)\n\n    def consumer():\n        while True:\n            if stop.is_set() and not buf:\n                return\n            if buf:                 # 检查：队列非空\n                tick()              # 抢占点：一次普通函数调用\n                try:\n                    buf.pop()       # 取出：另一次调用\n                except IndexError:\n                    with lk:\n                        hits[0] += 1\n\n    cs = [threading.Thread(target=consumer) for _ in range(CONSUMERS)]\n    for c in cs:\n        c.start()\n    for i in range(ITEMS):\n        buf.append(i)\n    stop.set()\n    for c in cs:\n        c.join()\n    return hits[0]\n\nfor with_call in (False, True):\n    total = sum(run(with_call) for _ in range(ROUNDS))\n    ops = ITEMS * ROUNDS\n    print(\"mid-call=%-5s rounds=%d ops=%d IndexError=%d rate=%.4f%%\"\n          % (with_call, ROUNDS, ops, total, total / ops * 100))\n",

@@ -2,6 +2,20 @@
   "kp_id": "D1.11.002.001",
   "sections": [
     {
+      "title": "概念：SQL 聚合与分组是什么、由哪几部分组成",
+      "body": "问题：要回答「每个用户下了几单、一共花了多少」，把 8 行订单搬进程序循环当然算得出来，但数据涨到 800 万行时这一步就是 800 万次对象构造加一张哈希表，而且明细行还得跨网络搬一遍。聚合与分组把「把多行压成一行摘要」这件事留在引擎里：扫描时顺手完成，只把摘要结果交出来。\n\n最小构成，逐个部件说职责：\n- **聚合函数**：`count(*)` 数行（NULL 也算一行），`count(col)` 数**非 NULL** 值；`sum`、`avg`、`min`、`max` 跳过 NULL，`avg` 的分母是非 NULL 行数而不是总行数，`sum` 在全是 NULL 的组上返回 NULL 而不是 0。这些默认值就是三值逻辑在聚合层的落地。\n- **`GROUP BY` 分组键**：决定桶怎么切，`GROUP BY user_id` 就是每个不同的 `user_id` 一个桶。桶内行被压掉后互不可见，所以非聚合列必须**由分组键唯一决定**——这正是 MySQL 的 `ONLY_FULL_GROUP_BY` 在检查的东西。\n- **`HAVING`**：对**桶**判真假，跑在分组之后、`SELECT` 之前，因此里面能写聚合函数。\n- **`SELECT` 列表里的表达式**：桶级属性要自己压成一个值，比如「这桶里有没有退款」写成 `sum(CASE WHEN status = 'refund' THEN 1 ELSE 0 END)`，而不是写裸列 `status` 让引擎替你挑一行。\n- **`DISTINCT`**：一种退化分组，分组键等于全部选中列，只去重不产出摘要。窗口函数是「分组但不压行」的第三条路。\n\n边界，说清它管不到的地方：\n- **`WHERE` 与 `HAVING` 分工**：前者筛行、跑在分组前；后者筛桶、跑在分组后。能放 `WHERE` 的过滤放到 `HAVING`，桶里就多留了无用行，白算一遍。\n- **没有 `GROUP BY` 时整表是一个桶**：语句一定返回 1 行，空表也返回 1 行（`count(*)` 为 0、`sum` 为 NULL）。\n- **`count(col)` 不是总条数**：有 NULL 就少算，拿它算总页数会少一页。\n- **裸列不报错**：sqlite 与关掉 `ONLY_FULL_GROUP_BY` 的 MySQL 都放行，只会静默挑一行，挑中哪行取决于索引与执行计划。\n\n最小例子（具体数字）：8 行 `orders`，`user_id` 从 1 到 4，`amount` 有 3 行为 NULL。`SELECT count(*), count(amount) FROM orders` 给出 8 和 5，差的 3 就是 NULL 行。按 `user_id` 分组得 4 个桶，大小分别是 3、2、2、1；`sum(amount)` 分别是 300、50、100、NULL——用户 4 那桶唯一一行 amount 是 NULL，所以和是 NULL 而不是 0。再加 `HAVING count(*) >= 2` 就只剩 3 个桶。",
+      "tips": [
+        "分组键是「桶的身份证」：它能唯一决定的值才配出现在 `SELECT` 里。",
+        "想让 NULL 参与计数，用 `count(*)` 或 `sum(CASE WHEN col IS NULL THEN 1 ELSE 0 END)`，别指望 `count(col)`。",
+        "`sum` 全 NULL 得 NULL，要 0 就包一层 `coalesce(sum(col), 0)`，两个语义不同，别混着交付。"
+      ],
+      "pitfalls": [
+        "用 `count(col)` 算总页数，NULL 行不计入，最后一页永远翻不到。",
+        "`SELECT` 里写裸列靠引擎挑一行，本地 sqlite 通过、线上 MySQL 报 ERROR 1055。",
+        "为了让报错消失而关掉 `ONLY_FULL_GROUP_BY`，挑中哪一行变成由执行计划决定，结果随索引漂移。"
+      ]
+    },
+    {
       "title": "分组是把行装进桶，每个桶只允许说一句确定的话",
       "body": "`GROUP BY` 把行按分组键装桶，**每桶压成一行**；桶内行被压掉后互相不可见，非聚合列只能**由分组键唯一决定**。`user_id` 合格；`status` 不合格：同一个 `user_id` 桶里既有 `paid` 又有 `refund`，写 `status` 等于让引擎替你挑一行。\n\n实测 `SELECT user_id, status, count(*) … GROUP BY user_id` 输出 `(1,'paid',3)`：桶里第三行是 `refund`，挑中的却是第一行。MySQL 报 `Error 1055: … contains nonaggregated column … not functionally dependent on columns in GROUP BY clause`（MySQL 行为如此，本机无 MySQL，未经实跑）。\n\n危险的是为跑通关掉 `ONLY_FULL_GROUP_BY`：挑中哪行取决于索引与执行计划。「桶里有没有退款」得自己压成一个数：`sum(CASE WHEN status='refund' THEN 1 ELSE 0 END)`。",
       "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders(\n  id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT,\n  amount REAL, coupon TEXT, created_at TEXT\n);\nINSERT INTO orders VALUES\n  (1, 1, 'paid',   100.0, 'A',    '2026-01-05 10:00:00'),\n  (2, 1, 'paid',   200.0, 'A',    '2026-02-11 09:30:00'),\n  (3, 1, 'refund', NULL,  NULL,   '2026-02-20 18:00:00'),\n  (4, 2, 'paid',   50.0,  'B',    '2026-01-09 12:00:00'),\n  (5, 2, 'paid',   NULL,  NULL,   '2026-03-02 08:00:00'),\n  (6, 3, 'refund', 30.0,  NULL,   '2026-03-15 21:10:00'),\n  (7, 3, 'paid',   70.0,  'A',    '2026-01-28 07:45:00'),\n  (8, 4, 'paid',   NULL,  NULL,   '2026-02-02 16:20:00');\n\n-- 1) 裸列代答：status 既不在 GROUP BY 里，也不是聚合\nSELECT user_id, status, count(*) AS n FROM orders GROUP BY user_id;\n-- 实跑输出：(1,'paid',3) (2,'paid',2) (3,'refund',2) (4,'paid',1)\n--    user 1 的桶里有两行 paid、一行 refund，输出只剩任意挑中的一个 'paid'\n\n-- 2) 桶级属性要显式压成一个值，而不是指望引擎挑\nSELECT user_id, count(*) AS n,\n       sum(CASE WHEN status = 'refund' THEN 1 ELSE 0 END) AS refunds\nFROM orders GROUP BY user_id;\n-- 实跑输出：(1,3,1) (2,2,0) (3,2,1) (4,1,0)",

@@ -2,6 +2,20 @@
   "kp_id": "D3.10.10.001",
   "sections": [
     {
+      "title": "概念：字符编码与 Unicode 是什么、由哪几部分组成",
+      "body": "① 解决什么问题。「文本」这个词底下压着三种不同的东西：抽象字符（人眼看到的一个字形）、码位（给它的编号）、编码单元（落到字节或内存字里的存储单位）。把它们混成一个 `char` 或一个 `len()`，就会得到三类错误：乱码（用错编码去解释字节）、长度算错（一个 emoji 被算成两三个字符，截断时越界）、截断出错（按字节数切分，把代理对或 UTF-8 多字节序列劈成两半，得到半个字符）。更麻烦的是每一层都有自己的默认值——数据库的排序规则、HTTP 头里的 `charset`、文件编码、终端代码页——任何一层不一致，同一个问题就在不同环境复现一次。\n\n② 最小构成。Unicode 定义了一个码位空间：0 到 0x10FFFF，共 1,114,112 个位置（其中约 15 万个已分配），写成 `U+4E2D` 这种形式。但「一码位等于一字符」并不成立，中间还有三层：组合字符（带音标的 `é` 可以是单码位 U+00E9，也可以是 `e` 加 U+0301 两个码位）、字形簇（emoji 家庭 👨‍👩‍👧‍👦 由 4 个 emoji 码位被 3 个连字符 ZWJ 串起，但用户只看到一个）、变体选择符（同一码位换字形）。最后才轮到编码形式把码位落到字节：UTF-8 是 1 到 4 字节的变长编码（ASCII 一字节、常用汉字 3 字节、emoji 4 字节），UTF-16 用 1 个或 2 个 16 位单元（超出基本多文种平面 BMP 的码位要拆成代理对 surrogate pair，高代理 D800 到 DBFF、低代理 DC00 到 DFFF），UTF-32 每码位固定 4 字节。规范化（NFC 合成、NFD 分解）负责把同一种拼法统一。\n\n③ 边界。字符集（charset）与编码（encoding）不是一回事，很多 API 混着叫，读文档时要看清它说的是「一组字符」还是「字节怎么排」。UTF-8 是自描述编码：首字节高位决定后面跟几个延续字节，所以截断必须落在码位边界；GBK 这类双字节编码与 Unicode 不是一一对应，来回转换有损。大小写折叠会改变长度（德语 ß 转大写成 SS，一个字符变两个），所以「转换后长度不变」不能当假设。排序要用 collation（区域规则表），直接比码位得不到拼音序或字典序。Java 的 `char` 是 UTF-16 单元：`\"😀\".length()` 返回 2，而码位只有 1 个，要 `codePointCount` 才准；Python 的 `str` 是码位序列，`len(\"😀\")` 返回 1。UTF-16 还存在字节序与 BOM 问题，跨机器传输的网络协议一般避开它。\n\n④ 最小例子。汉字「中」是 U+4E2D：UTF-8 编码 3 个字节 `E4 B8 AD`，UTF-16 编码 2 个字节 `4E 2D`，UTF-32 是 4 个字节。emoji「😀」是 U+1F600：UTF-8 编码 4 个字节 `F0 9F 98 80`，UTF-16 是两个单元 `D83D DE00`，所以 Java 里 `\"😀\".length()` 是 2、`codePointCount` 是 1。合起来看字符串 `\"a中😀\"`：Java 的 `length()` 是 1 加 1 加 2 等于 4，`codePointCount` 是 3，转成 UTF-8 是 1 加 3 加 4 等于 8 个字节。反例：把这个串按「最多 4 个字节」切分，第 4 个字节正好落在「中」的第 3 个字节里面，解码结果就是 `a` 加一个替换字符 U+FFFD——这正是「按字节截断」在日志、字段长度限制里最常见的现场。",
+      "tips": [
+        "长度限制按码位或字形簇算，不要按字节或 UTF-16 单元算；用 `codePointCount` 或 `grapheme_clusters` 一类的接口。",
+        "怀疑乱码时先确定三件事：源字节、源编码、目标编码，再打印原始字节（十六进制）比对，别从显示结果倒推。",
+        "跨系统交付文本统一用 UTF-8 且不带 BOM，能消掉大部分「本地好、线上乱」的差异。"
+      ],
+      "pitfalls": [
+        "以为 `length()` 就是字符数：Java 里 emoji 算 2、ZWJ 家庭序列算 7，用它做长度校验会误判超长。",
+        "把「按字节截断」当成安全操作：它会把多字节序列切成半个字符，产生 U+FFFD 或更糟的非法字节。",
+        "用默认编码读写文件或数据库连接：不写 `charset` 就继承平台默认值，Windows 与 Linux 上跑出两种结果。"
+      ]
+    },
+    {
       "title": "三个都叫默认编码，分属三层",
       "body": "一条字符串从磁盘到屏幕要跨过三个边界，各有一套「默认编码」。实测 `sys.getdefaultencoding()` 是 `utf-8`，`locale.getpreferredencoding(False)` 是 `cp936`，而 `open()` 不给 `encoding` 时用的正是后者。\n\n按时间线走：**解释器启动时**源码按 PEP 263 解码（默认 UTF-8，可用 `# -*- coding: gbk -*-` 覆盖），在你写代码之前已完成；**运行中** `str` 里只有码点，`len(\"编码\")` 是 2，与字节数无关，不可能出现编码错误；**`open()` 与 `write()` 的瞬间**解码器才翻译字节；**`print()` 时** `sys.stdout` 再按控制台代码页翻一次。\n\n所以 `UnicodeDecodeError` 的 traceback 永远指向 `open()` 或 `print()`，不指向处理逻辑——错误不在数据里，在边界的翻译器上。",
       "code": "import io, locale, sys\n\n# 三个都叫\"默认\"的编码，分属三层，值不一样\nprint(\"sys.getdefaultencoding()      =\", sys.getdefaultencoding())           # utf-8\nprint(\"locale.getpreferredencoding() =\", locale.getpreferredencoding(False))  # cp936\nprint(\"io.TextIOWrapper().encoding   =\", io.TextIOWrapper(io.BytesIO()).encoding)  # cp936\n\n# 一次完整往返：str -> 字节 -> str\ns = \"编码\"\nraw = s.encode(\"utf-8\")\nprint(\"str len       =\", len(s))                        # 2 个码点\nprint(\"utf-8 bytes   =\", raw.hex(), len(raw))           # e7bc96e7a081 6\nprint(\"gbk   bytes   =\", s.encode(\"gbk\").hex(), len(s.encode(\"gbk\")))  # b1e0c2eb 4\nprint(\"round trip ok =\", raw.decode(\"utf-8\") == s)      # True\nprint(\"str is bytes? =\", isinstance(s, bytes), \"| bytes is str?\", isinstance(raw, str))  # False | False",

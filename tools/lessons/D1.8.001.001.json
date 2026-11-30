@@ -2,6 +2,20 @@
   "kp_id": "D1.8.001.001",
   "sections": [
     {
+      "title": "概念：Goroutine 是什么、由哪几部分组成",
+      "body": "Goroutine 要解决的是「同时等很多事」的成本问题。一个连接一个线程的模型里，1 万并发连接就是 1 万个内核线程：按每线程 8 MB 栈预留算是 80 GB 虚拟地址空间，还要付内核调度与上下文切换。goroutine 把等待从线程里挪到用户态调度器，让单机承载的并发数提高两三个数量级。\n\n最小构成四件：\n\n1. **`g`（goroutine 结构）**：函数入口、栈指针与状态；栈从 2 KB 起（运行时里的 `_StackMin`），不够时整块拷贝扩容。\n2. **`M`（machine，内核线程）**：真正执行代码的执行体，按需创建，阻塞时换下一个。\n3. **`P`（processor，调度上下文）**：带本地运行队列，数量由 `GOMAXPROCS` 定，默认等于 CPU 核数。\n4. **调度器与协作原语**：用户态切换、工作窃取（空闲的 P 去别人的队列里偷任务）、`channel`（带缓冲或无缓冲的通信管道）、`sync.WaitGroup` 与 `sync.Mutex`。\n\n边界：goroutine 不是线程，是 M 个 goroutine 铺到 N 个线程上的 M:N 映射；它不提高 CPU 并行上限，那由 `GOMAXPROCS` 决定；`main` 返回就是进程结束，没人替你等；共享内存照样要自己加锁，运行期只提供 `-race` 检查而不阻止竞争。\n\n最小例子：`n = 100000` 个 goroutine 全部建出后，`runtime.NumGoroutine()` 约 100001（含 main），线程数始终在 `GOMAXPROCS` 量级（例如 8）；每个 2 KB 栈起步，合计约 200 MB。",
+      "tips": [
+        "用 `runtime.GOMAXPROCS(0)` 确认并行度，容器里常被 CPU 配额限住。",
+        "等一组 goroutine 用 `sync.WaitGroup`，别用 `time.Sleep` 猜时间。",
+        "怀疑泄漏就先打印 `runtime.NumGoroutine()`，再抓 pprof 的 goroutine profile。"
+      ],
+      "pitfalls": [
+        "以为 goroutine 免费，开几十万个去抢同一把锁，内存和文件句柄先爆。",
+        "以为调大 `GOMAXPROCS` 一定更快：IO 密集场景几乎无影响，超过核数只增加切换。",
+        "在 `main` 里启动 goroutine 后直接返回，进程结束，那些 goroutine 一行都没跑。"
+      ]
+    },
+    {
       "title": "goroutine 不是线程：G-M-P 的 M:N 映射",
       "body": "执行 `go f()` 时，Go 运行时**没有向操作系统要新线程**。它只构造一个 `g` 结构（函数入口、栈指针），塞进当前 P 的本地运行队列；真正执行代码的是 M——内核线程（按需创建，阻塞时换下一个继续跑）；`GOMAXPROCS` 控制的是 P 的数量，默认等于 CPU 核数。10 万个 goroutine 背后只有 8 个左右的线程，这就是 M:N 映射，P 是中间那层带本地队列的调度上下文，调度器在用户态决定下一个跑谁。\n\n**后果一：切换发生在用户态。** goroutine 因为 channel 收发、`time.Sleep`、`sync.Mutex` 阻塞时，调度器把它的 `g` 摘下，M 立刻从队列里取下一个继续跑——没有系统调用，开销只是保存恢复几十个寄存器。\n\n**后果二：可以不心疼地创建。** 一个新 goroutine 只占 2KB 栈和几百字节的 `g` 结构，而 pthread 默认预留 8MB 栈、还要走一次 `clone`。所以「每个请求开一个 goroutine」在 Go 里是正常写法，在 C 里是灾难。\n\n**代价：** 调度在运行时内部，除了 `GOMAXPROCS` 几乎无法干预；共享内存照样要自己加锁，运行时不阻止数据竞争，只有 `-race` 会检查。",
       "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\n// 依据：runtime 包文档（GOMAXPROCS / NumGoroutine）、A Tour of Go 的 Goroutines 一节\npackage main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"sync\"\n)\n\nfunc main() {\n\tfmt.Println(\"GOMAXPROCS =\", runtime.GOMAXPROCS(0))\n\tfmt.Println(\"启动前 goroutine 数 =\", runtime.NumGoroutine())\n\n\tconst n = 100000\n\tvar wg sync.WaitGroup\n\twg.Add(n)\n\trelease := make(chan struct{})\n\n\tfor i := 0; i < n; i++ {\n\t\tgo func() { // 只是把 g 塞进 P 的本地队列，不会新建线程\n\t\t\tdefer wg.Done()\n\t\t\t<-release\n\t\t}()\n\t}\n\n\t// 等到所有 goroutine 都建出来，避免依赖固定的 sleep 时长\n\tfor runtime.NumGoroutine() < n {\n\t\truntime.Gosched()\n\t}\n\n\tfmt.Println(\"峰值 goroutine 数 =\", runtime.NumGoroutine())\n\tclose(release)\n\twg.Wait()\n\tfmt.Println(\"全部退出后 goroutine 数 =\", runtime.NumGoroutine())\n}\n\n// 预期输出：峰值约 100001，线程数始终是 GOMAXPROCS 量级",

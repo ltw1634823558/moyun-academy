@@ -2,6 +2,20 @@
   "kp_id": "D3.10.7.001",
   "sections": [
     {
+      "title": "概念：无状态与会话保持是什么、由哪几部分组成",
+      "body": "① 解决什么问题。HTTP 本身是无状态协议：服务端默认不记得上一个请求是谁发来的，每个请求都是一次从零开始的交易。单机时这不算问题，登录态存进程内存就行；一旦横向扩到多台，「这个用户登录过」这件事存在哪台机器上就成了设计问题，因为下一个请求未必还落在那台。两条出路：把状态推给客户端（无状态，令牌自带一切），或者在服务端集中存（会话）并保证同一用户总落同一台（粘性）。选哪条直接决定两件事：能不能弹性扩容，以及某台机器挂掉时会损失多少用户。\n\n② 最小构成。三种载体。**Cookie**：由 `Set-Cookie` 响应头下发，浏览器按 Domain 与 Path 自动回传，几个属性各管一件事——`Max-Age` 管过期时间、`HttpOnly` 让页面脚本读不到（挡住 XSS 偷会话）、`Secure` 只在 HTTPS 上发、`SameSite` 决定跨站请求要不要带上（默认 `Lax` 表示只有顶层导航才带）。**服务端 Session**：一张键值对表，键是随机生成的 session id（通常 32 字节），值装登录状态，落在进程内存或 Redis 里，配一个 TTL 做过期（常见 30 分钟）。**Token**：最常见的是 JWT，由三段 base64url 拼成——头部、载荷、签名；服务端验签通过就认可，完全不查存储。**粘性**（session affinity，也叫会话保持）是负载均衡侧的一条规则：按 Cookie 里的 id 或源 IP 固定选同一台，而不是每次重新算。\n\n③ 边界。无状态不等于无会话：JWT 只是把状态搬到了客户端，服务端确实不用存，代价是无法主动失效——改密码之前签发的 token 在有效期内照样能用，除非再加一张吊销列表，而那又是有状态。粘性会话在扩缩容与节点故障时必然丢：那台机器一挂，落在它上面的用户一起掉线。Cookie 单条上限约 4 KB，超了浏览器静默丢弃；同一域名下的每条 Cookie 会随每个请求上传，堆多了拖慢首包。跨站场景受 `SameSite=Lax` 限制，第三方回调里常常拿不到登录态，必须显式写 `SameSite=None; Secure`。Session 存在进程内存时多实例天然不共享，重启即丢。还有一点要分清：缓存可以丢，会话丢了等于用户被登出，两者不能用同一套过期策略。\n\n④ 最小例子。两台实例 A、B 走轮询，登录请求落 A，A 在内存里写下 `sessionId=8f3a...`；第二个请求被分到 B，B 查不到这个 id，返回 401。2 台的规模下命中率约 50%，也就是一半请求被无故登出。改成粘性、按 Cookie 固定到 A，命中率 100%，但 A 挂掉时这 100% 的用户同时掉线。改成 Redis 共享后，两台读同一个 `sess:8f3a...`，命中率回到 100%，A 挂了也不影响，代价是多一跳网络往返。容量账：100 万在线用户、每会话 2 KB，Redis 约吃 2 GB。换成 JWT：每次请求带 800 字节 token，服务端存储降到 0，但那 15 分钟有效期内的 token 谁都撤不回来。",
+      "tips": [
+        "先分清要的是「不共享状态」还是「不丢会话」：前者用令牌，后者用共享存储，别混着设计。",
+        "把 session id 与业务身份分开存，会话表只放 id 到用户 id 的映射，改权限时不用重建全部会话。",
+        "压测时把粘性打开与关掉各跑一遍，命中率差异会暴露隐藏的本地状态。"
+      ],
+      "pitfalls": [
+        "把「无状态」理解成「不要会话」：JWT 依然有会话，只是把它挪到了客户端，撤销能力换成了无状态。",
+        "以为粘性等于可靠：粘性把故障局部化变成故障集中化，一台机器挂掉就是一批用户被踢出。",
+        "Session 写进进程内存却部署多副本，测试环境单机看不出来，上线后才随机 401。"
+      ]
+    },
+    {
       "title": "请求进门那一刻，谁在哪一层替你记住身份",
       "body": "把带登录态的请求拆成时间线，才看清「无状态」要求谁搬家。\n\n**第 0 毫秒，浏览器**：`SESSID` 随每个请求自动发出，是唯一不依赖进程的副本。\n**第 0.05 毫秒，网关**：查粘性表把 `SESSID` 钉在 `node-B`；表一清、节点一摘就认不出你。\n**随后，应用进程**：本地 map 查 `userId -> cart`，重启全丢。\n**第 0.35 毫秒，共享存储**：一次往返读 `session:42`，写完再刷 TTL。\n**第 0.40 毫秒，Token**：验签即可，不查库。\n\n判据只有一条：**任意实例收到这个请求，能不能自己重建上下文**。时间线前面的层都是本地副本，重启即蒸发；只有让请求自带（cookie / token）或放进共享存储，扩容、发布、故障转移才不用迁移会话。\n\n代价：实测 Token 路径每请求 0.052 ms，共享存储 0.60 ms，2000 QPS 下光等存储就烧 1.20 个核。",
       "code": "# one request, five places that can answer \"who is this\"; each has its own clock\nlayers = [\n    (\"browser\",  \"SESSID cookie, 2 KB header\", \"close tab / clear cookie\",     \"session\"),\n    (\"gateway\",  \"SESSID -> node-B sticky\",    \"node removed / table reset\",    \"3600 s\"),\n    (\"app-heap\", \"userId -> cart\",             \"process restart\",               \"1800 s\"),\n    (\"redis\",    \"session:42\",                 \"TTL expired\",                   \"1800 s\"),\n    (\"token\",    \"sub=42, exp=+7d\",            \"expired / key rotated\",         \"604800 s\"),\n]\nCOST_MS = {\"browser\": 0.0, \"gateway\": 0.05, \"app-heap\": 0.001, \"redis\": 0.300, \"token\": 0.002}\n\nt = 0.0\nfor i, (name, state, forget, ttl) in enumerate(layers, 1):\n    t += COST_MS[name]\n    print(\"%d %-8s %-26s forget=%-26s ttl=%-9s +%.3f ms\" % (i, name, state, forget, ttl, COST_MS[name]))\n\nprint(\"\")\nprint(\"stateless path  : cookie + gateway + token = %.3f ms per request\" % (COST_MS[\"gateway\"] + COST_MS[\"token\"]))\nprint(\"shared-store    : read + refresh TTL      = %.2f ms per request\" % (COST_MS[\"redis\"] * 2))\nprint(\"at 2000 rps the store path burns %.2f core in pure waiting\" % (2000 * COST_MS[\"redis\"] * 2 / 1000))\nprint(\"restart 1 of 3 instances -> %.1f%% of heap sessions gone\" % (100 / 3))\n",

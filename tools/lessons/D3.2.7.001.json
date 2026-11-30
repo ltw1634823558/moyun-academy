@@ -2,6 +2,20 @@
   "kp_id": "D3.2.7.001",
   "sections": [
     {
+      "title": "概念：用户态、内核态与系统调用是什么、由哪几部分组成",
+      "body": "① 解决什么问题。用户程序不应该有能力做这几件事：改写页表把别人的内存映射进来、关掉中断让机器听不见时钟、直接下发磁盘命令、绕过文件权限读任意扇区。但用户程序又必须能读写文件、发网络包。于是需要一套「特权分层 + 受控入口」：平时代码跑在低特权级，需要动硬件时从一个被严格检查的门口进去，做完再回来。\n\n② 最小构成。四样东西：**特权级**——CPU 的 ring（x86 从 ring0 到 ring3），内核在 ring0、用户程序在 ring3；特权指令（改 CR3、关中断 `cli`、停机 `hlt`）只在 ring0 能执行，ring3 执行会触发异常。**一个入口指令**——x86-64 用 `syscall`，执行时 CPU 跳到内核预先登记的入口地址，同时把栈从用户栈切到内核栈。**一张系统调用表**——系统调用号对应内核函数；用户把号放进寄存器（x86-64 是 `rax`），参数放 `rdi`/`rsi`/`rdx` 等，返回值也从 `rax` 取回，失败时返回负数，由 libc 翻成 `errno`（错误码）。**两套栈与两套权限**——内核态先检查参数（指针是否指向用户空间、是否有权访问这个文件），通过才做，做完写回结果并返回用户态。\n\n③ 边界。最容易错的是把库函数当系统调用：`fopen`、`printf` 是 libc 里的普通函数，跑在用户态；`openat`、`write` 才是系统调用。`strace -c` 看的是真实的系统调用次数与耗时，`ltrace` 看的是库函数，两者不是一回事。第二个边界：**一次系统调用 ≠ 一次上下文切换**——它只切特权级，任务没换，所以便宜（裸机 0.2~2 µs 量级，而一次任务切换是几微秒）。第三个边界：不是所有内核服务都要进内核，`clock_gettime`、`gettimeofday` 通过 vDSO（内核映射到用户空间的一小段代码）在用户态直接读内核维护的数据，根本不发生陷入。第四个：中断（外部设备）和异常（除零、缺页）也会进内核，但它们不是用户主动发起的，排查时要分开看。\n\n④ 最小例子。读一个 10 MB 的文件：1 次 `open()` + 1280 次 `read(8 KB)`（每次 `read` 最多把页缓存里的一段拷进用户缓冲，10 MB / 8 KB = 1280）+ 1 次 `close()`，共 **1282 次系统调用**。按每次 1 µs 估算，光是陷入和返回就要 1.3 ms；改成每次 `read(1 MB)` 大约 10 次，同样按 1 µs 只有 10 µs，剩下的时间才是真正的数据拷贝（10 MB 内存拷贝本身是毫秒级）。所以「缓冲区」不是为了省内存，是为了省系统调用次数。",
+      "tips": [
+        "判断一段代码慢在内核还是用户态，先 `strace -c` 看系统调用次数与耗时占比，别先怀疑算法。",
+        "批量 I/O 摊薄系统调用：一次 `send` 发 1 MB 和 1000 次各发 1 KB，后者多 999 次陷入。",
+        "用户态自旋等一个很短的事件（1 µs 以内）比进内核阻塞再唤醒快；但等待时间长就必须阻塞，否则白烧一个核。"
+      ],
+      "pitfalls": [
+        "把 `printf`、`malloc` 当成系统调用：`malloc` 大多在用户态从堆里切一块，只有堆不够时才 `brk` 或 `mmap` 进内核。",
+        "以为「系统调用一定切换任务」：它只切特权级，开销远小于线程切换；混为一谈会高估 syscall、低估线程切换。",
+        "在热路径里频繁调用 `os.stat`、`os.getpid` 这类小系统调用：单次便宜，每秒几十万次时也吃掉可观 CPU。"
+      ]
+    },
+    {
       "title": "资源归内核记账，用户态手里只有编号",
       "body": "进程碰得到的东西没有一样归它自己所有：页表由内核维护，打开的文件与 socket 记在内核的**文件描述符表**里。用户态拿到的只是索引：0/1/2 是标准流，之后每次 `os.open` 领当前最小的空闲号。实测连开四个文件拿到 `[3, 4, 5, 6]`，`os.close(4)` 后再 open 拿回来的还是 `4`：**内核永远发最低空闲下标**，fd 号既不唯一也不单调，只在同一进程内有意义。\n\n- **线程共享**：主线程的 fd 3，工作线程直接 `os.fstat(3)` 成功，读到 `st_size=0`，因为线程与所属进程共用一张表。\n- **进程独占**：同一个 `3` 交给子进程，`os.fstat(3)` 抛 `OSError`，`errno=9`，子进程有自己那张表。\n\n一句话收束：**内核管状态机，用户态管编号**。`close` 不是删号，是把槽位标空，下一次 open 立刻复用——所以「关掉之后继续用这个号」不报错，只会读到别人的文件。",
       "code": "import os, subprocess, sys, threading\n\nprint(\"parent pid=%d ppid=%d\" % (os.getpid(), os.getppid()), flush=True)\n\nfds = [os.open(os.devnull, os.O_RDONLY) for _ in range(4)]\nprint(\"opened fds:\", fds)\nos.close(fds[1])                            # 关掉中间那个 4 号\nreuse = os.open(os.devnull, os.O_RDONLY)\nprint(\"next fd after close(4):\", reuse)     # 4 —— 最低空闲下标被复用\nos.close(reuse)\n\nseen = {}\ndef worker():\n    try:\n        seen[\"fd\"] = fds[0]\n        seen[\"size\"] = os.fstat(fds[0]).st_size\n    except OSError as exc:\n        seen[\"errno\"] = exc.errno\n\nt = threading.Thread(target=worker)\nt.start()\nt.join()\nprint(\"thread on main's fd:\", seen, flush=True)   # 线程共享同一张 fd 表\n\nchild = (\n    \"import os, sys\\n\"\n    \"fd = int(sys.argv[1])\\n\"\n    \"print('child pid=%d' % os.getpid())\\n\"\n    \"try:\\n\"\n    \"    os.fstat(fd)\\n\"\n    \"    print('child used fd', fd)\\n\"\n    \"except OSError as exc:\\n\"\n    \"    print('child errno', exc.errno, 'on fd', fd)\\n\"\n)\nsubprocess.run([sys.executable, \"-c\", child, str(fds[0])])   # 子进程是另一张表\n\nfor fd in fds:\n    try:\n        os.close(fd)\n    except OSError:\n        pass\nprint(\"parent pid still %d\" % os.getpid())\n",

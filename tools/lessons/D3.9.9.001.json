@@ -2,6 +2,21 @@
   "kp_id": "D3.9.9.001",
   "sections": [
     {
+      "title": "概念：内存泄漏与 GC 是什么、由哪几部分组成",
+      "body": "① 解决什么问题。进程内存只涨不还，最后 OOM（out of memory，内存耗尽）或频繁 GC 停顿。真正要判的不是「内存涨了」，而是**这些对象为什么还活着**：是已经没人引用、只是没人回收（垃圾），还是明明有路径能走到它（可达但没用）？这个区分决定要不要改代码。\n\n② 最小构成。五部分：\n- **引用计数**（reference counting）：CPython 的主机制，每个对象数着自己被引用几次，减到 0 当场归还；`del` 掉最后一个引用，对象立刻消失。\n- **循环引用**：A 指着 B、B 指着 A，两边计数都到不了 0，引用计数永远回收不了。\n- **分代 GC**（garbage collection，垃圾回收）：按「活过几轮」分成 gen0/1/2 三代，按阈值触发，专门扫环。它判的是**可达性**：从根集合（roots，模块全局、栈帧、寄存器里的引用）出发走得到的对象才算活。\n- **诊断三件套**：`gc.get_objects()` 数对象、tracemalloc 按行统计分配、RSS（resident set size，进程实际占用内存）看真实占用。\n- **观察点**：每次 GC 前后的 collected 增量与 RSS 差值——要记的不是「跑过 GC」，而是这两个数。\n\n③ 边界。环垃圾在 `gc.collect()` 之后会**回落**，于是「出事就手动 collect」看起来有效，反而掩盖了成因；可达泄漏（模块级缓存、全局注册表、未注销的监听器、单例持有）collect 之后一个字节都不掉。管不到的还有：内存碎片与大对象让 RSS 不降，而对象数已经降了；pymalloc（CPython 的小对象分配器）的归还策略让 RSS 滞后于对象数；GC 停顿本身影响延迟；带 `__del__` 或终结器的对象更难死，甚至会被复活。\n\n④ 一个最小例子。造 20,000 个 Node（用 `__slots__` 定义，两两互指），组成 10,000 个两元环：建完追踪对象数 +20,002；`del objs` 之后仍是 +20,001，一个都没掉；`gc.collect()` 一次收回 20,000、余额归零（差 1 来自 `get_objects()` 自己的临时列表）。同样 20,000 个节点但不结环：`del` 后直接回到 +1，`collect()` 返回 0——引用计数已经清干净了。",
+      "tips": [
+        "判「是不是环」的方法是唯一的：collect 前后对象数掉不掉，掉是环，不掉是可达泄漏。",
+        "长生命周期的容器（缓存、注册表、监听器集合）必须有上限或改弱引用，这是可达泄漏的主要来源。",
+        "生产上做「关掉自动 GC」的对照实验要限时，并同时记录 RSS 与对象数两条曲线。",
+        "`gc.get_objects()` 自己会临时造列表，读数差 1 是正常的，别当泄漏。"
+      ],
+      "pitfalls": [
+        "拿 `gc.collect()` 当修复手段：环垃圾回落了，可达泄漏一点没动，问题被推迟到 OOM。",
+        "用全局 dict 当缓存且永不淘汰，键是用户 id——用户越多内存越涨，collect 也救不了。",
+        "只看 RSS 判断泄漏：碎片与分配器策略让它滞后，要和对象数一起看。"
+      ]
+    },
+    {
       "title": "del 之后对象数不降：环是引用计数管不到的那块",
       "body": "Python 有两套回收：**引用计数**即时生效，`del` 掉最后一个引用，对象当场归还；**循环引用**里每个对象都还被同伴指着，计数到不了 0，只能等分代 GC 来扫。这条分界线决定了内存曲线长什么样。\n\n实测：造 20,000 个 `Node`（`__slots__`，两两互指），组成 10,000 个两元环。建完追踪对象数 +20,002，`del objs` 之后仍是 **+20,001**，一个都没掉；`gc.collect()` 一次收回 **20,000** 个、余额归零（两次读数差 1，来自 `get_objects()` 自己的临时列表）。同样 20,000 个节点但不结环：`del` 后直接回到 +1，`collect()` 返回 0，引用计数已经清干净了。\n\n分辨方法就在这里：环垃圾在 `gc.collect()` 之后**回落**，于是「出事就手动 collect」看着有效，反而掩盖了成因；可达泄漏（模块级缓存、全局注册表、未注销的监听器）`collect()` 之后一个字节都不掉。日志要记的不是「跑过 GC」，而是每次 GC 前后 `collected` 的增量和 RSS 的差值。",
       "code": "\"\"\"环 vs 无环: del 之后对象数掉不掉, 是引用计数与 GC 的分界线。\"\"\"\nimport gc\n\n\nclass Node:\n    __slots__ = (\"nxt\", \"tag\")\n\n    def __init__(self, tag):\n        self.nxt = None\n        self.tag = tag\n\n\ndef make_pairs(n, cyclic):\n    objs = []\n    for i in range(n):\n        a = Node(2 * i)\n        b = Node(2 * i + 1)\n        if cyclic:\n            a.nxt = b\n            b.nxt = a\n        objs.append(a)\n        objs.append(b)\n    return objs\n\n\ngc.collect()\ngc.disable()\nbase = len(gc.get_objects())\nfor label, cyc in ((\"cyclic\", True), (\"acyclic\", False)):\n    objs = make_pairs(10000, cyc)\n    built = len(gc.get_objects()) - base\n    del objs\n    after = len(gc.get_objects()) - base\n    freed = gc.collect()\n    rest = len(gc.get_objects()) - base\n    print(\"[%s] built=+%d after_del=+%d collect()=%d rest=+%d\"\n          % (label, built, after, freed, rest))\ngc.enable()\n",

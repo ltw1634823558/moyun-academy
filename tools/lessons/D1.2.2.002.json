@@ -2,6 +2,20 @@
   "kp_id": "D1.2.2.002",
   "sections": [
     {
+      "title": "概念：Promise 与 async/await 是什么、由哪几部分组成",
+      "body": "`Promise` 是一个**表示「未来某刻会有一次结果」的对象**，它把异步操作从「等你回调我」变成「给你一个可以传递、可以组合的值」。`async/await` 是它的语法层封装：`async` 函数总是返回一个 `Promise`，`await` 把「在 `then` 上注册回调」写成看起来同步的一行。\n\n**① 它解决什么问题。** 三个串行的异步步骤用回调写就是三层嵌套，每层各写一份错误处理，`try/catch` 完全无效；要并行跑三个请求，得自己维护计数器；想让一个函数「等一下再返回」，没有语法能表达。Promise 让错误顺着链一路 `catch` 到末尾，让并行有 `Promise.all`/`allSettled` 这样的原语，让返回值能像普通值一样 `return`、赋值、塞进数组。回调地狱的本质不是「嵌套太深」，是**控制流不可组合**。\n\n**② 最小构成。** 五个部件：\n\n- **状态机**：`pending` → `fulfilled` 或 `rejected`，只迁一次，之后再 `resolve`/`reject` 都无效；状态一变就定型，值不可改。\n- **`executor`**：`new Promise((resolve, reject) => { ... })` 里那个函数，构造时**同步**执行；它抛异常等价于 `reject`。\n- **`then(onFulfilled, onRejected)`**：注册回调并**返回一个新 Promise**。回调返回普通值 → 新 Promise fulfilled；返回 Promise → 采用它的状态；抛异常 → 新 Promise rejected。两个回调都可省略，值或错误自动穿透。\n- **微任务调度**：`then` 的回调永远排在当前任务结束后的微任务队列里，不会同步执行。\n- **`async`/`await`**：`async` 把返回值包进 Promise（`throw` 变成 rejection）；`await` 在 Promise 上注册 `then`、暂停当前函数、把 rejection 翻译成 `throw`，所以能被 `try/catch` 接住。\n\n**③ 边界。** Promise 不是「异步代码的容器」：`executor` 里的同步代码立刻执行，`new Promise` 那一刻的耗时照样阻塞主线程。`then` 只接得住 `executor` 里**同步抛出**的错误，接不住里面 `setTimeout` 抛的。未处理的 rejection 不会消失，它会触发 `unhandledrejection`。`await` 一个普通数字也会让出一次微任务，顺序因而和「直接赋值」不同。`Promise.all` 是快失败：一个 reject 就整体 reject，其余请求仍在跑，只是结果被丢掉；要全部结果用 `allSettled`。Promise 不能取消，也没有「超时」，得自己包一层。\n\n**④ 一个最小例子。** `const p = new Promise((r) => { console.log(1); r(2) }); console.log(3); p.then((v) => console.log(v))` 输出 `1 3 2`：构造同步打印 1，外面同步打印 3，`2` 在微任务里。数量对比更直观：三个各 100 ms 的请求串行 `await`，总耗时约 300 ms；`Promise.all` 并行，总耗时约 100 ms。而 `Promise.all` 里只要有一个在第 50 ms 时 reject，整体就在 50 ms 结束，另两个还要跑满 100 ms——只是没人再等它们了。",
+      "tips": [
+        "`async` 函数里别再套一层 `new Promise`：`async` 本身就已经返回 Promise。",
+        "并行请求一律 `Promise.all`；只要一个失败就整体放弃，正好是它的语义。",
+        "「失败也要拿到全部结果」用 `allSettled`，它永远 fulfilled。"
+      ],
+      "pitfalls": [
+        "最常见的误解：以为 `new Promise` 里的代码是异步执行的。`executor` 是同步的。",
+        "以为 `then` 能捕获整个异步流程里的错误——它只接住同一段同步代码抛出的、以及上一个 Promise 的 rejection。",
+        "在循环里 `await` 并发请求，把并行写成串行，时间随条数线性增长。"
+      ]
+    },
+    {
       "title": "三种状态，而且只走一次",
       "body": "Promise 内部只有一个状态位，取值是 `pending`、`fulfilled`、`rejected` 三者之一。状态从 `pending` 出发，只能转向另外两个中的一个，**转过去就不再变**。之后再调用 `resolve` 或 `reject`，函数照样会被调用、executor 照样继续往下跑，但状态和结果被直接忽略——不报错、不警告。这是最难查的一类 bug：`resolve` 之后又 `reject`，你以为失败了，其实链早就按成功走完，错误信息被完全吞掉。\n\n为什么设计成不可逆？因为 Promise 不是事件源，而是一个**值的时间容器**。它可以被任意多个 `.then` 订阅、被 `await` 多次，每个订阅者必须看到同一个结果。如果状态可变，先订阅的人拿到成功、后订阅的人拿到失败，这个容器就没法缓存、没法共享了。对比 `EventEmitter`：事件是「会发生很多次」，Promise 是「只有一个最终结果」，所以事件能反复触发，Promise 不能。\n\n代价是真实的：**没有内建取消**。Promise 一旦创建就在跑，`AbortController` 是让网络请求自己停，不是让 Promise 停；失败了想重试，只能重新调函数造一个新 Promise，旧的作废。所以「重试」永远写成循环造新 Promise，而不是「重跑旧的那个」。",
       "code": "const p = new Promise((resolve, reject) => {\n  resolve('第一次')\n  reject(new Error('第二次'))   // 静默无效：p 已经是 fulfilled\n  console.log('executor 会继续跑完')\n})\n\np.then(\n  v => console.log('成功', v),\n  e => console.log('失败', e)\n)\n// 输出：\n// executor 会继续跑完\n// 成功 第一次   ← 失败分支永远不会被触发",
@@ -18,8 +32,8 @@
     {
       "title": "async 的返回值为什么一定要包成 Promise",
       "body": "`async function f() { return 1 }` 调用得到的不是 `1`，而是一个 fulfilled 的 Promise。为什么必须包？因为**调用点需要统一协议**。如果一个函数有时候同步返回、有时候异步返回，调用方就得写两套：一套 `if (isPromise(x)) x.then(...) else use(x)`，而且异步分支里的异常发生在另一个调用栈，外层 `try/catch` 根本接不到。包装之后，调用方只需要记住一件事：拿到的一定是 Promise，值从 `.then`/`await` 取，错误从 rejection 通道来。这就是「协议统一」的全部价值。\n\n两个具体行为必须记死：一是**永远是新 Promise**，即使你 `return somePromise`，外层也不会套两层（它会 adopt 内层的状态和值），但外层仍是一个新对象，`f() === somePromise` 是 `false`。二是**函数体内的同步 `throw` 不会同步抛出**，而是被语言层面转成返回那个 Promise 的 rejection——`async` 相当于给整个函数体包了一个隐式 try/catch。\n\n对照 `new Promise(executor => { throw x })`：同样变成 rejection，但机制不同。构造函数是主动捕获 executor 执行期间的抛错，它自己不会同步抛出；async 是语言把整个函数体当异步栈处理。两者都让 `try/catch` 包住调用点失效。\n\n代价是微任务开销。纯计算函数写成 `async` 会白插一次微任务；想加错误边界写 `return await x` 会比 `return x` 多一层，热路径上这是可测的差别。",
-      "code": "async function f() { return 1 }\n\nf()                 // Promise { 1 }，不是 1\nf().then(v => console.log(v))   // 1\n\nasync function g() {\n  throw new Error('boom')       // 不在这里抛\n}\n\ntry {\n  g()                            // 同步返回一个 rejected Promise\n} catch (e) {\n  console.log('抓不到')          // 永远不会执行\n}\ng().catch(e => console.log('异步通道抓到', e.message))  // boom",
-      "codeLang": "javascript",
+      "code": "未经实跑：依赖外部文件/浏览器 API，无法单独运行\nasync function f() { return 1 }\n\nf()                 // Promise { 1 }，不是 1\nf().then(v => console.log(v))   // 1\n\nasync function g() {\n  throw new Error('boom')       // 不在这里抛\n}\n\ntry {\n  g()                            // 同步返回一个 rejected Promise\n} catch (e) {\n  console.log('抓不到')          // 永远不会执行\n}\ng().catch(e => console.log('异步通道抓到', e.message))  // boom",
+      "codeLang": "text",
       "tips": [
         "调用 async 函数永远得不到裸值——想拿结果，只有 `await` 或 `.then`。",
         "`try/catch` 包住 `g()` 这个**调用表达式**无效，要包住的是 `await g()`。"
@@ -46,8 +60,8 @@
     {
       "title": "then 链里返回值怎么往下传",
       "body": "一条链上每个 `.then(onFulfilled, onRejected)` 都返回**一个全新的 Promise**，原 Promise 不受影响。新 Promise 的结果完全由回调的返回值决定，规则只有四条：\n\n- **返回普通值** → 下一环的 `onFulfilled` 收到它。\n- **返回 Promise 或 thenable** → 链停在这一环等它 settle，再把结果穿透给下一环。不会出现「Promise 套 Promise」，嵌套会被自动摊平。\n- **回调里抛错** → 走下一环的 `onRejected`，中间所有 `onFulfilled` 全部跳过。\n- **什么都不返回（隐式 `undefined`）** → 下一环的 `onFulfilled` 收到 `undefined`，链在这里静默失忆——不报错，只是数据没了。\n\n`onRejected` 里的返回值同样决定后续走向：`return` 一个值等于把错误**吃掉**，后续 `onFulfilled` 恢复正常执行；想继续往下传错误，必须 `throw` 或 `return Promise.reject(...)`。这一点让「局部兜底、全局可感知」成为可能，也是 `.catch` 放在链尾与放链中的真正区别。\n\n还要理解「新 Promise」带来的分叉：`p.then(a)` 与 `p.then(b)` 是两个独立分支，都吃 `p` 的同一份结果；而 `p.then(a).then(b)` 里 `b` 拿到的是 `a` 返回值构成的 Promise，与 `p` 无直接关系。链断和「拿到了 undefined」几乎都源于这里。",
-      "code": "Promise.resolve(1)\n  .then(v => v + 1)                      // 返回 2   → 下一环收到 2\n  .then(v => { console.log(v); return Promise.resolve(v * 10) })\n  .then(v => console.log(v))             // 20（自动摊平，不是 Promise）\n  .then(() => { throw new Error('x') })  // 变成 rejection，跳过后续 onFulfilled\n  .then(() => console.log('被跳过'))\n  .catch(e => { console.log('兜住', e.message); return 'recover' })\n  .then(v => console.log('恢复执行，收到', v))   // recover\n\n// 常见的「忘了 return」\nfetch('/api/a')\n  .then(r => { r.json() })     // ✗ 缺 return → 下一环拿 undefined\n  .then(data => console.log(data))   // undefined",
-      "codeLang": "javascript",
+      "code": "未经实跑：依赖外部文件/浏览器 API，无法单独运行\nPromise.resolve(1)\n  .then(v => v + 1)                      // 返回 2   → 下一环收到 2\n  .then(v => { console.log(v); return Promise.resolve(v * 10) })\n  .then(v => console.log(v))             // 20（自动摊平，不是 Promise）\n  .then(() => { throw new Error('x') })  // 变成 rejection，跳过后续 onFulfilled\n  .then(() => console.log('被跳过'))\n  .catch(e => { console.log('兜住', e.message); return 'recover' })\n  .then(v => console.log('恢复执行，收到', v))   // recover\n\n// 常见的「忘了 return」\nfetch('/api/a')\n  .then(r => { r.json() })     // ✗ 缺 return → 下一环拿 undefined\n  .then(data => console.log(data))   // undefined",
+      "codeLang": "text",
       "tips": [
         "记法：`then` 的返回值 = 下一环的输入，`undefined` 也是合法输入，所以漏 `return` 不会报错。",
         "需要中间打日志又要保持数据流动，写成 `.then(v => { log(v); return v })`。"
@@ -60,8 +74,8 @@
     {
       "title": "四个真实踩过的坑",
       "body": "**一、忘了 `return` 导致链断**。`load(id) { fetch(url).then(r => r.json()) }` 少一个 `return`，调用方拿到 `undefined`，`await load(1)` 立刻返回，后面的代码在数据到之前就跑了。现象常常是「本机很快时正常，线上偶发 undefined」——因为它本质是竞态。纪律：`.then` 回调一旦用花括号，第一件事写 `return`。\n\n**二、`forEach` 里用 `async` 不会等待**。`await list.forEach(async id => { await handle(id) })` 中，`forEach` 不关心回调返回什么，同步遍历完就返回 `undefined`，`await undefined` 立即继续，所有任务并行发出且没人等。`map` 同样不等，区别是 `map` 能把 Promise 收集成数组，所以正解是 `for...of` 串行、或 `await Promise.all(list.map(...))` 并行（注意 `Promise.all` 是快速失败，一个失败就整体 reject，需要全部结果时用 `allSettled`）。\n\n**三、指望 `try/catch` 接住未来某刻的抛错**。`new Promise(resolve => { setTimeout(() => { throw new Error('x') }) })` 里的 throw 发生在构造函数早已返回之后，它既不是 executor 的同步抛错（所以不会 reject），也不会被外层 `try/catch` 捕获，结果是这个 Promise **永远 pending**，同时冒出一个未捕获异常。真正能转为 rejection 的，只有 executor 执行期间同步抛的错。\n\n**四、只管成功不管失败**。`fetch('/api').then(r => r.json())` 没有 `.catch`，网络失败时控制台只留一条红色 `Unhandled Rejection`，业务里没有任何提示，界面一直转圈。`await` 写法同理：不包 `try/catch` 的 `await fetch(...)` 失败时 rejection 直接冒到调用方顶层。浏览器里可挂 `window.addEventListener('unhandledrejection', ...)` 做兜底上报，Node 里对应的默认行为是打印警告（新版运行时可能直接终止进程）。",
-      "code": "// ✗ 坑 2：forEach + async\nawait ids.forEach(async id => { await handle(id) })   // 一秒都不等\n\n// ✓ 串行\nfor (const id of ids) { await handle(id) }\n\n// ✓ 并行且全部完成再继续\nawait Promise.all(ids.map(id => handle(id)))\n\n// ✗ 坑 3：throw 落在 executor 之外\nnew Promise(resolve => {\n  setTimeout(() => { throw new Error('x') }, 0)   // 不会 reject，Promise 永远 pending\n})\n\n// ✓ 用 reject 显式传递\nnew Promise((resolve, reject) => {\n  setTimeout(() => reject(new Error('x')), 0)\n})\n\n// ✗ 坑 4：兜底缺失\nfetch('/api').then(r => r.json())\n\n// ✓ 链路有终点的 catch\nfetch('/api')\n  .then(r => r.json())\n  .catch(e => { reportError(e); return fallback })",
-      "codeLang": "javascript",
+      "code": "未经实跑：依赖外部文件/浏览器 API，无法单独运行\n// ✗ 坑 2：forEach + async\nawait ids.forEach(async id => { await handle(id) })   // 一秒都不等\n\n// ✓ 串行\nfor (const id of ids) { await handle(id) }\n\n// ✓ 并行且全部完成再继续\nawait Promise.all(ids.map(id => handle(id)))\n\n// ✗ 坑 3：throw 落在 executor 之外\nnew Promise(resolve => {\n  setTimeout(() => { throw new Error('x') }, 0)   // 不会 reject，Promise 永远 pending\n})\n\n// ✓ 用 reject 显式传递\nnew Promise((resolve, reject) => {\n  setTimeout(() => reject(new Error('x')), 0)\n})\n\n// ✗ 坑 4：兜底缺失\nfetch('/api').then(r => r.json())\n\n// ✓ 链路有终点的 catch\nfetch('/api')\n  .then(r => r.json())\n  .catch(e => { reportError(e); return fallback })",
+      "codeLang": "text",
       "tips": [
         "`forEach` 的返回值是 `undefined`，与回调是否 async 无关——`await` 它等于什么也没等。",
         "`Promise.all` 出错时其余任务不会停止，只是结果被丢弃；要全部结果用 `allSettled`。"

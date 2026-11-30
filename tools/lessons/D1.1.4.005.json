@@ -2,6 +2,21 @@
   "kp_id": "D1.1.4.005",
   "sections": [
     {
+      "title": "概念：协程与事件循环是什么、由哪几部分组成",
+      "body": "协程与事件循环要解决的是「等待」的价格问题。1 万个并发 HTTP 请求，每个在服务端等 0.5 秒：用线程，就是 1 万条原生线程，每条都保留一块独立栈（1 到 8 MB 量级），光栈预留就能吃掉几十 GB 虚拟地址空间，实际内存也上到 GB 级，还要每秒上万次线程切换；用协程，就是 1 万个协程对象，每个几百字节到几 KB，总内存几十 MB 量级，一个线程轮转。没有事件循环这层，「等待」必然绑定在一条线程上，并发数就被线程数上限卡死。反过来，不知道协程只在 `await` 处让出，就会把 `time.sleep(0.5)` 写进协程——100 个请求仍然 50 秒，和同步一模一样，且这段时间 CPU 占用接近 0，因为整个循环被卡住了。\n\n最小构成是六部分：\n\n1. **协程函数与协程对象**：`async def` 定义的函数，调用它不执行函数体，返回一个协程对象；这个对象只有被 `await` 或被包装成 Task 才会推进，被丢弃时解释器给出 `RuntimeWarning: coroutine ... was never awaited`。\n2. **可暂停的栈帧**：协程执行到 `await` 时把当前栈帧挂起、控制权交回调用者（通常是事件循环），恢复时从那一行继续。挂起不占线程，这就是它便宜的全部原因。\n3. **事件循环**（event loop）：一个单线程的调度器，手里有三份结构——就绪队列（立刻可推进的回调）、定时器堆（按到期时间排序，`call_later` 用）、I/O 注册表（把 fd 交给 selector）。它一轮一轮地「取就绪、跑一小段、等 I/O 或等下一个定时器」。\n4. **selector**（I/O 多路复用）：Linux 上是 epoll，macOS 上是 kqueue，Windows 上默认的 `ProactorEventLoop` 走 IOCP（完成端口），`SelectorEventLoop` 则退化成 select、有 512 个 fd 上限。它负责「同时盯几千个 fd，谁可读可写就报告」，这是单线程能管住上万连接的底层前提。\n5. **Future 与 Task**：Future 是「未来会有的结果」的占位对象（`set_result`、`add_done_callback`）；Task 是「把协程交给循环去跑」之后拿到的句柄，它包着协程并驱动它，`await task` 等的是结果。\n6. **awaitable 协议**：`await` 后面必须是 awaitable——协程、Task、Future，或实现了 `__await__` 的对象；`await None` 直接 `TypeError`。\n\n边界先说清楚「协程并发」是什么形态：单线程、**协作式**（cooperative），只在显式 `await` 处切换，没有抢占，所以一段不带 await 的死循环会永久占住循环。不算的三件事：不是并行（一个事件循环只用一个核）；不能加速 CPU 密集（要么 `run_in_executor` 丢到线程或进程池，要么换多进程）；不是「没有 GIL」（GIL 照样在，只是线程只有一条，争用少）。最易混的第一对是 `async def f()` 与 `def f()`：前者调用得到协程对象、不执行函数体，后者直接执行；少写一个 `await`，结果就是「什么都没发生」加一条 RuntimeWarning。第二对是 `asyncio.sleep` 与 `time.sleep`：前者挂起协程并把控制权还给循环，后者阻塞整条线程、等于阻塞整个循环；`requests.get`、`open().read()`、数据库游标的 `execute()` 同理，都是同步阻塞。第三对是 `gather` 与顺序 await：`await a(); await b()` 是串行（0.5 加 0.5 等于 1 秒），`await gather(a(), b())` 是并发（约 0.5 秒）；但 gather 不会替你加并发上限，1 万个一起发就是 1 万个同时在飞。\n\n最小例子：抓 100 个 URL，每个服务端耗时 0.5 秒。串行 `for u in urls: await fetch(u)` 约 50 秒；`asyncio.gather(*[fetch(u) for u in urls])` 约 0.55 秒（0.5 秒是服务端延迟，其余是循环调度与建连开销），内存里同时存在 100 个 Task。把内部的 `await asyncio.sleep(0.5)` 误写成 `time.sleep(0.5)`：总耗时回到 50 秒，这 50 秒里事件循环一次都没转，任何超时、心跳任务全部停摆——从「并发 100」退回「串行 100」。再加一层 `asyncio.Semaphore(10)` 限流：并发上限 10，总耗时变成 10 批各约 0.5 秒、合计约 5 秒，这就是限流的代价与用法。",
+      "tips": [
+        "判据：有没有 `await` 点决定它能不能被并发；不带 await 的长循环会阻塞整个循环。",
+        "协程里只调 async 版依赖（`aiohttp`、`httpx.AsyncClient`、`asyncpg`），同步库一律经 `asyncio.to_thread()` 或 `run_in_executor`。",
+        "并发要限流：`Semaphore(N)` 或分批，1 万个同时在飞通常先打挂对端再打挂自己。",
+        "`asyncio.run(main())` 每个进程只调一次；已在循环里（如 Jupyter）就用 `await main()`。"
+      ],
+      "pitfalls": [
+        "以为 `async def` 就是并发：函数体要 await 才会让出，`await a(); await b()` 是串行。",
+        "以为协程能加速计算：单线程不并行，CPU 密集只会更慢，还多出调度开销。",
+        "以为协程里能用同步库：`time.sleep`、`requests`、`open()` 一进来就把循环锁死，其他协程全部停摆。"
+      ]
+    },
+    {
       "title": "async/await 的实质：可暂停的函数",
       "body": "协程函数用 `async def` 定义，调用它**不会执行函数体**，而是返回一个协程对象——这点跟生成器一样。\n\n真正执行要在事件循环里 `await` 它。`await` 的语义是：「如果这个操作需要等，就把控制权交回事件循环，让它去跑别的任务」。\n\n这就是协程高效的原因：**等待期间不占线程**。一个线程能同时「挂着」几万个等待中的协程，而线程模型下每个连接要占一个线程（几万个线程光栈内存就几 GB）。\n\n关键限制：**`await` 只能用在 `async def` 里**，而且 `async` 函数里的代码**不能有阻塞调用**。一旦调用 `time.sleep` 或 `requests.get` 这种同步阻塞函数，整个事件循环就卡住，所有协程都停了。",
       "code": "import asyncio\n\nasync def fetch(name, delay):\n    print(f'{name} 开始')\n    await asyncio.sleep(delay)      # 非阻塞等待，让出控制权\n    print(f'{name} 完成')\n    return name\n\nasync def main():\n    # 并发执行三个任务\n    results = await asyncio.gather(\n        fetch('A', 2),\n        fetch('B', 1),\n        fetch('C', 3),\n    )\n    print(results)\n\nasyncio.run(main())\n# A开始 B开始 C开始 → B完成(1s) → A完成(2s) → C完成(3s)\n# 总耗时约 3s，不是 6s",

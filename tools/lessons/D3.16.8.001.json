@@ -2,6 +2,20 @@
   "kp_id": "D3.16.8.001",
   "sections": [
     {
+      "title": "概念：Dockerfile（构建镜像的清单）是什么、由哪几部分组成",
+      "body": "镜像必须能被复现：从哪个基础文件系统开始、往里放哪些文件、构建时跑什么命令、容器起来时执行什么。手工 run 加 commit 得到的镜像不可复现、不可评审、也没有差异可比。Dockerfile 把这件事写成一份纯文本清单，交给构建器逐条执行，每次都得到同一串层——清单本身就是镜像的可读说明书。\n\n最小构成是一串按行书写的指令，加上以井号开头的注释。顺序有硬约束：`FROM` 必须是第一条有效指令，它决定后面每条指令在哪个根文件系统上执行；多个 `FROM` 可以做多阶段构建，配合 AS 加别名给阶段起名。其余指令分三类：元数据与环境类（LABEL、ENV、ARG、WORKDIR、USER、EXPOSE、VOLUME、HEALTHCHECK），构建期执行类（RUN、COPY、ADD），运行期配置类（CMD、ENTRYPOINT），后两者只有最后一条生效。解析规则：指令名大小写不敏感（惯例大写）、一行一条指令、行尾反斜杠续行、构建上下文由 docker build 的那个目录决定。\n\n边界主要是指令影响的范围与解析期和构建期的区别。`RUN cd /app` 只在那一条 shell 里生效，进程退出目录状态就没了，要延续目录必须用 `WORKDIR` 写进镜像配置。每条 `RUN` 单独成层，三条 `RUN` 就是三层，用 && 串成一条只增一层，但层数少不等于体积小。指令名拼错会死在解析期，一行都不执行；而大小写拼成小写的 run 或 from 反而是合法的。`ADD` 会解包本地 tar 并支持远程 URL，`COPY` 只搬运；`CMD` 会被 docker run 后面的参数整体替换，`ENTRYPOINT` 不会。\n\n最小例子（Docker 27.4.0 实测）：基线镜像的层数是 4；三条 `RUN` 各写一个文件后变成 7 层，把三件事用 && 串进一条 `RUN` 则是 5 层——差 2 层，体积差 0。只写一行 `RUN echo hi` 而没有 `FROM`，构建在解析阶段就失败，一个阶段都建不起来。",
+      "tips": [
+        "把 `FROM` 当可选行是常见误会：它是整份清单的地基，缺了它构建器连第一个阶段都建不起来。",
+        "需要目录状态延续就用 `WORKDIR`，需要一次性命令就用 `RUN`，两者混用会出现只在那一行生效的怪现象。",
+        "层数只统计 `RUN`、`COPY`、`ADD` 这类会改文件系统的指令，元数据指令不增层，所以层数与文件行数本来就不等。"
+      ],
+      "pitfalls": [
+        "在 `RUN` 里 `cd` 之后继续写下一条 `RUN`，以为目录会留下：下一条指令又从 `WORKDIR` 指定的目录开始。",
+        "把指令名拼错：解析期直接报错，构建一行都没跑，报错位置只看一次就能定位是哪一条。",
+        "用 `ADD` 搬本地 tar 却发现文件被自动解包：要原样搬运只能用 `COPY`。"
+      ]
+    },
+    {
       "title": "FROM 是清单的第一行：缺了它，构建器连 stage 都建不起来",
       "body": "`docker build` 拿到 Dockerfile 后先做的是**解析**，不是执行：整份文件被读成一张指令表，而 `FROM` 是这张表里唯一不可省的条目——它决定后面每条指令落在哪个根文件系统上。Docker 27.4.0 实测，只写一行 `RUN echo hi` 去构建，得到的不是「找不到基础镜像」这种温和提示，而是 `ERROR: failed to solve: no build stage in current context`：构建器连第一个 stage 都没建起来，`RUN` 里的内容根本没被检查。\n\n为什么不让它默认取 scratch 或某个「默认镜像」：`FROM` 定的是**基线**，基线一换，`RUN` 能用的 shell、`COPY` 的默认属主、`apt` 与 `apk` 是否可用全都变，猜一个默认值等于把不可复现写进构建。多阶段构建里每个 `FROM` 各起一个 stage，`--target` 才有东西可选；没有 `FROM` 就没有 stage，`--target` 也无从谈起。\n\n基线自己也占层：`python:3.12-slim` 实测 4 层、119442998 字节，你的镜像从第 5 层开始往上加。",
       "code": "# Docker 27.4.0 + BuildKit，实测于 Docker Desktop（linux 容器）\nmkdir -p nofrom && printf 'RUN echo hi\\n' > nofrom/Dockerfile\ndocker build -t demo-nofrom nofrom 2>&1 | tail -1\n# => ERROR: failed to solve: no build stage in current context\n\n# 有 FROM 才谈得上「从第几层开始」：基线自己就占 4 层\ndocker image inspect --format 'layers={{len .RootFS.Layers}} size={{.Size}}' python:3.12-slim\n# => layers=4 size=119442998",

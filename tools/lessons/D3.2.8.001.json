@@ -2,6 +2,20 @@
   "kp_id": "D3.2.8.001",
   "sections": [
     {
+      "title": "概念：页面置换算法是什么、由哪几部分组成",
+      "body": "① 解决什么问题。物理内存有限，可用页框就那么多（16 GB 内存 / 4 KB 页 = 约 400 万页框），而活跃进程的常驻集合随时可能超过它。当要访问的页不在内存（缺页，page fault），内核必须选一个现有页腾地方。选哪个，决定了两件事：**缺页率**，以及**脏页要不要写回磁盘**。选错的表现是抖动（thrashing）：刚换出去的页 10 µs 后又被访问，于是换出、读回、换出……CPU 大量时间在等磁盘，利用率掉到个位数。\n\n② 最小构成。四样东西：一组**页框**（固定数量的物理槽位）；每个页表项里的两位标记——**访问位**（reference bit，被读过或写过就置 1）和**脏位**（dirty bit，被改过就置 1，换出前必须写回磁盘）；一个**置换策略**（缺页时按什么规则挑牺牲页）；一条**缺页处理路径**（查页表 → 无效则陷入内核 → 选牺牲页 → 脏则写回 → 读入新页 → 改页表 → 重启那条指令）。\n\n③ 边界。四个算法各自的边界完全不同：**OPT**（最佳置换）换出「未来最久不会被访问」的页，缺页次数理论最少，但需要预知未来，不可实现，只作评测基准；**FIFO** 实现最简单（一个队列），但会出现 Belady 异常——页框变多、缺页反而变多；**LRU**（最近最久未使用）用「过去」预测「未来」，效果好，但精确实现要求每次访问都更新时间戳，硬件不支持，工程上用**时钟算法**（clock / 二次机会）近似：扫一圈，访问位为 1 就清零放过，遇到 0 就换出；**LFU**（最不经常使用）按访问计数淘汰，对「曾经很热但现在不用」的页判断错，而且计数不会衰减。Linux 的做法是 active/inactive 两条链表加二次机会，本质是 LRU 的近似。另外两个边界：置换算法只在**缺页**时起作用，命中时它什么都不做；抖动是「工作集大于物理内存」的症状，换算法救不了，只能加内存或降并发。\n\n④ 最小例子。页框 3 个，访问序列 1,2,3,4,1,2,5,1,2,3,4,5（数字是页号）：FIFO 的缺页发生在第 1,2,3,4,5,6,7,10,11 次访问，共 **9 次**，第 8、9、12 次命中（1、2、5）。同样的序列给 **4 个页框**，FIFO 缺页反而变成 **10 次**——这就是 Belady 异常：资源变多，性能变差。同一序列用 OPT、3 个页框只需要 **7 次**缺页（1、2、3、4 各一次，5 换掉 4，3 换掉 1，4 换掉 2），比 FIFO 少 2 次。",
+      "tips": [
+        "判断抖动看缺页率，不看内存占用：缺页率从 0.1% 涨到 10%，该加内存或降并发，别急着调算法。",
+        "顺序扫描大文件会污染页缓存：热数据被挤出去之后，真正的业务访问才开始缺页。",
+        "时钟算法只需一个访问位，实现成本远低于精确 LRU，多数负载下效果接近。"
+      ],
+      "pitfalls": [
+        "用 FIFO 还指望「内存越多越快」：Belady 异常下加页框可能让缺页变多。",
+        "把 LRU 当成可实现的方案：每次访问都更新时间戳意味着每个内存访问都要写一次链表，开销不可接受。",
+        "抖动时先去调置换算法：根因是工作集超过了物理内存，换算法只改变抖动的方式，不能消除它。"
+      ]
+    },
+    {
       "title": "页框归内核，页表项归进程：缺页时谁做决定",
       "body": "物理页框是**全局资源**，虚拟地址是**进程私有的**——这条所有权分界线决定了缺页时谁做决定。进程手里只有虚拟页号，它在页表里对应的表项（PTE）才指向真正的页框。PTE 至少带三个状态位：`present`（此刻在不在内存）、`referenced`（最近被访问过）、`dirty`（被改过，置换前必须先回写）。\n\n缺页异常由 MMU 在地址翻译失败时抛出，内核的缺页处理程序负责分配页框、读入内容、更新 PTE；**换掉哪一页的决策权也在内核**，进程只能用 `madvise` / `mmap` 提建议。进程退出时页表被销毁，页框由内核收回再分配。\n\n文件描述符是另一套账。实测同一进程 `status=running`、4 个线程、句柄 188；连续 `os.open` 50 个文件后句柄 188→238、这期间缺页只涨 1 次，关掉又回到 188——fd 表和页框池互不影响。但 `mmap` 进来的文件页和匿名页**共用同一个帧池**，置换时两者直接竞争。\n\n本机页大小 4096 字节、物理 16109MB，折算 **4,124,030 个页框**；一段只碰内存、不读写任何文件的代码触碰 96MB（24576 页），缺页增加 24626 次，约 **1.002 次/页**。缺页的大头是「第一次碰这一页」的软故障，**硬缺页（major fault）**才是真去读盘——把缺页次数直接当性能指标会看错方向。",
       "code": "import mmap, os, shutil, tempfile\nimport psutil\n\np = psutil.Process()\nprint(\"pid\", os.getpid())                          # 每次运行不同\nprint(\"status\", p.status())                        # running\nprint(\"threads\", p.num_threads())                  # 4\nprint(\"page_size\", mmap.PAGESIZE)                  # 4096\n\ntmp = tempfile.mkdtemp(prefix=\"pgfault_\")\ntry:\n    h0 = p.num_handles()\n    f0 = p.memory_info().num_page_faults\n    fds = [os.open(os.path.join(tmp, \"f%d.txt\" % i), os.O_CREAT | os.O_WRONLY)\n           for i in range(50)]\n    print(\"handles\", h0, \"->\", p.num_handles())     # 188 -> 238\n    print(\"faults_while_open\", p.memory_info().num_page_faults - f0)   # 1\n    for fd in fds:\n        os.close(fd)\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\n\nvm = psutil.virtual_memory()\nprint(\"total_MB\", vm.total // 2**20)                     # 16109\nprint(\"page_frames\", vm.total // mmap.PAGESIZE)          # 4124030\n\nf0 = p.memory_info().num_page_faults\nblob = bytearray(96 * 2**20)                             # 96 MiB = 24576 页\nfor off in range(0, len(blob), mmap.PAGESIZE):\n    blob[off] = 1                                        # 每页只摸第一个字节\ndelta = p.memory_info().num_page_faults - f0\npages = len(blob) // mmap.PAGESIZE\nprint(\"pages_touched\", pages)                            # 24576\nprint(\"faults\", delta)                                   # 24626~24628\nprint(\"faults_per_page\", round(delta / pages, 3))        # 1.002",

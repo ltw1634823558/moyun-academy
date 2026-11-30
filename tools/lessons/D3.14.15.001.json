@@ -2,6 +2,20 @@
   "kp_id": "D3.14.15.001",
   "sections": [
     {
+      "title": "概念：写时复制是什么、由哪几部分组成",
+      "body": "写时复制要解决的问题是「fork 要造一个几乎一模一样的子进程，但整份复制太贵」。一个占 200 MiB 的进程 fork 一次就要搬 200 MiB，几毫秒；而绝大多数 fork 的下一步就是 exec，子进程立刻把这份内存整个丢掉，复制纯属浪费。写时复制的思路是：先只复制「目录」（页表），内容等真有人写的时候再分家。\n\n它的最小构成是四样：一是把父进程每一页在页表里标成只读（清零 PTE 的写位），父子两张页表的对应项指向同一个物理页框；二是一个引用计数（struct page 的 _refcount 与 mapcount），记下这页被几个页表引用，决定何时才真正回收；三是一条写保护异常的处理路径——谁写这页就触发缺页（page fault，访问一个当前不可用的页时由 CPU 抛给内核的异常），内核看引用计数，独占时直接把 PTE 改回可写，共享时分配新页框、把旧内容复制过去、再改写当前进程的 PTE；四是 fork 时被真正复制的那批元数据：页表本身、fd 表、信号处理表、task_struct（内核里代表进程的那个调度实体）。\n\n边界要分清「省复制」和「省内存」：fork 之后父子仍共享同一份物理内存，但只要两边都写，就会各拿一页，物理占用回到翻倍；只读共享对 mmap 的文件页、大页（huge page，2 MiB 或 1 GiB 一页）另有规则；引用计数只有 16 或 32 位，极端多进程共享会溢出；Windows 没有 fork，等价物是 CreateProcess 加内存映射，语义并不相同；写时复制也跨不过 exec——exec 直接把旧地址空间扔掉，省下的复制在那一刻兑现。\n\n一个最小例子：一个占 100 MiB（26214 个 4 KiB 页）的进程 fork 一次，只需复制页表：每 512 个页表项占一个页表页，约 512 个页表页、约 2 MiB，比 100 MiB 少两个数量级；子进程随即 exec，这 2 MiB 也白花。若父子都遍历并改写全部 100 MiB，就会触发 26214 次写保护缺页，每次约 1~2 µs，合计约 26~52 ms 才追平复制版，最终物理占用 200 MiB——写时复制只是把成本从「立刻」挪到「真的写」，并没有取消它。",
+      "tips": [
+        "fork 之后父子各自的 fd 偏移是共享的（同一个打开文件描述），读数会串，先 dup 再操作。",
+        "要看真实内存占用用 USS/PSS 这类按页归属的指标，RSS 会把共享页在两边各算一次。",
+        "想验证写时复制，就在 fork 前后各读一次进程的私有脏页数，父子都不写时它几乎不涨。"
+      ],
+      "pitfalls": [
+        "以为 fork 便宜就等于可以随便 fork：页表复制、引用计数、以及之后每一次写缺页都要钱。",
+        "在子进程里不 exec 就直接干活却不关闭继承的 fd，句柄泄漏到子进程里。",
+        "把写时复制当成「父子隔离」：在父子任一方写之前，它们看到的就是同一份物理内存。"
+      ]
+    },
+    {
       "title": "fd 是进程里的下标，文件表才是内核对象",
       "body": "进程里的 fd 只是一个从 0 开始的小整数，是**进程内 fd 数组的下标**；数组里存的指针指向内核的「打开文件描述」（记录偏移、打开模式、引用计数）。fork 时子进程复制的是这张数组，每一项仍指向同一份打开文件描述，所以父子天然共享**读位置**。\n\n再往下一层是 inode：路径解析落到 inode，inode 记大小、权限、块地址、链接数。多个路径可以指向同一个 inode。\n\n实测（Windows 11 / Python 3.12）：`os.open` 返回 fd=3（0/1/2 已被占用），`os.dup` 得到 4；通过 3 写 10 字节后，两个 fd 的偏移都是 10；对 4 做 `lseek(0)`，fd 3 的偏移立刻变成 0——它们是同一份打开文件描述，不是两份。加一个硬链接后 `st_nlink` 从 1 变 2，两次 `os.stat` 的 `st_ino` 相等。进程句柄数 188 -> 190，两个 fd 恰好对应两个句柄。\n\n分不清这三层，就分不清 fork 泄漏的到底是什么：泄漏的是 fd 下标，不是数据页。fd 用满之后连 `open` 一个只读文件都会失败，而内存可能还剩一大半。",
       "code": "import os, shutil, tempfile\nimport psutil\n\nd = tempfile.mkdtemp()\ntry:\n    path = os.path.join(d, \"a.txt\")\n    proc = psutil.Process()\n    print(\"handles before:\", proc.num_handles())\n    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)\n    fd2 = os.dup(fd)\n    print(\"fd=%d dup_fd=%d handles=%d\" % (fd, fd2, proc.num_handles()))\n    os.write(fd, b\"0123456789\")\n    print(\"offset via fd =\", os.lseek(fd, 0, os.SEEK_CUR))\n    print(\"offset via dup=\", os.lseek(fd2, 0, os.SEEK_CUR))\n    os.lseek(fd2, 0, os.SEEK_SET)\n    print(\"after lseek(fd2, 0) offset via fd =\", os.lseek(fd, 0, os.SEEK_CUR))\n    os.close(fd)\n    os.close(fd2)\n\n    st = os.stat(path)\n    link = os.path.join(d, \"b.txt\")\n    os.link(path, link)\n    st2 = os.stat(link)\n    print(\"size=%d ino=%d nlink=%d\" % (st2.st_size, st2.st_ino, st2.st_nlink))\n    print(\"two paths, one inode:\", st.st_ino == st2.st_ino)\n\n    r, w = os.pipe()\n    os.set_blocking(w, False)\n    total = 0\n    while True:\n        try:\n            total += os.write(w, b\"x\" * 1024)\n        except BlockingIOError:\n            break\n    print(\"pipe capacity =\", total, \"bytes\")\n    os.close(r)\n    os.close(w)\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",

@@ -2,6 +2,21 @@
   "kp_id": "D3.18.9.001",
   "sections": [
     {
+      "title": "概念：分布式链路追踪是什么、由哪几部分组成",
+      "body": "① 解决什么问题。一次请求经过网关、鉴权、订单、库存、缓存、数据库 7 个环节，端到端 800ms，日志散落在 7 台机器上，靠人按时间戳逐条对齐几乎不可能：1000 行日志两两组合就有 3.2e11 种配对方式。分布式链路追踪（distributed tracing）把一次请求在各服务、各中间件里的耗时按调用树拼成一条 trace，树上每个节点叫一个 span，于是「哪一段慢」从一个形容词变成一个可以排序的数字。它要解决的核心问题很单一：把端到端的耗时，可加地分解到具体的某一段调用上。\n\n② 最小构成。五部分。第一是 trace_id：请求进入系统时生成，随 HTTP header 或 RPC 上下文透传，跨线程池、异步回调、消息队列都要显式传递，缺失时由 SDK 新建——一旦断链，后面全部无法归并，这是整套机制的地基。第二是 span：一段有名字的耗时区间，带开始时间、耗时和 parent_id，由此构成调用树。第三是采样：全量采集会带来 20%~30% 的性能与存储开销，通常头部采样 1%~10%，或「错误请求全采」；采样率必须和指标一并看，否则算出来的 P95 只是采样后的 P95。第四是上报与存储：异步批量上报，可以丢采样，但不能丢错误。第五是归并视图：按 trace_id 看单条瀑布图，按 span 名聚合看 P95 与错误率。缺第一项，其余四项都无从谈起。\n\n③ 边界。追踪回答「哪一段慢」，不回答「为什么慢」——那一段的数据库执行计划、下游限流阈值、连接池配置仍然要单独看。采样会让长尾消失：1% 采样下 P99 的样本只有全量的百分之一，误差很大，所以尾延迟应当用指标而不是 trace 来判。trace 通常不保存完整参数（体积与隐私），排障时要拿 trace_id 去关联日志。另外机器时钟不同步会算出负耗时或相互重叠的 span，跨机比较前先确认 NTP 偏差在毫秒级以内；异步与批处理会把因果链拉平，这类要显式标注「异步 span」，不能硬套父子关系。\n\n④ 一个最小例子。网关侧 P95 为 1200ms 的请求，瀑布图拆成 5 个 span：网关自身 20ms、鉴权 15ms、订单服务 90ms、库存服务 1010ms，其中数据库 60ms（包含在库存服务内）。库存服务那 1010ms 里，它调用下游 RPC 占 950ms，本地 CPU 只有 40ms——结论是「库存→下游」这一段，不是库存的代码。再看那一段的 QPS：下游限流 200 QPS，实际到达 900 QPS，排队约 700ms。调用方加本地缓存并削峰之后，排队归零，端到端 P95 从 1200ms 落到 250ms。",
+      "tips": [
+        "先在入口生成并透传 trace_id，跨线程和异步显式传递；断链的 trace 等于没有 trace。",
+        "看瀑布图先找「最长的一段」再看它内部，而不是从头往下逐个怀疑。",
+        "采样率写进图表标题，否则你算出的 P95 只是采样后的 P95，和指标对不上。",
+        "把 trace 和指标一起用：trace 定位哪一段，指标确认那一段的 QPS、超时与限流值。"
+      ],
+      "pitfalls": [
+        "以为有了 trace 就能定位根因：它只给「哪一段慢」，不给「为什么慢」。",
+        "用 1% 采样算 P99：样本太少，尾延迟的结论基本不可信。",
+        "跨机器时间戳不做校准就对差值，算出的负耗时其实只是 NTP 偏差。"
+      ]
+    },
+    {
       "title": "先有 trace_id 才能归并：1000 行日志靠人拼是 3.2e11 种组合",
       "body": "「调用链上某一段变慢」这句描述里藏着最关键的缺失：**哪一段**。五个服务各打日志，每条请求产生 5 行、共 1000 行；没有 trace_id 时要把它们拼回 200 条链，可能的组合是 200^5 = 3.2e11 量级，人力拼不出来。\n\n能定位到具体哪一段的机制只有一个：**分布式追踪**——入口生成 trace_id，沿途每次跨进程调用都带下去，每个服务上报自己的 span（服务名、parent_id、开始时间、耗时）。有了 trace_id，归并就是一次分组。\n\n实测 200 条请求：日志 1000 行，归并出 200 个不同 trace_id，每条恰好 5 个 span。归并完先看两件事：**每条 trace 的 span 数是否一致**，以及**总耗时的分布**。实测 7 条超过 500 毫秒（3.5%），其余都在 85 毫秒上下。\n\n按 service 汇总 self 时间：payment 11000 ms 占 47.3%，inventory 7265 ms 占 31.2%。这是**总耗时占比**，它回答「谁最费资源」，不回答「谁让请求变慢」——两者不是一回事。",
       "code": "\"\"\"200 条请求的调用链: 先按 trace_id 归并, 才能算出每段的 self 时间。\"\"\"\nimport random\n\nrandom.seed(7)\nN = 200\nBASE = {\"gateway\": 5, \"auth\": 8, \"order\": 12, \"payment\": 55}\nSLOW_EVERY, SLOW_MS, FAST_MS = 33, 900, 5\n\n# 每条请求产生 5 条 span 日志, 共 1000 行\nspans = []\nfor i in range(N):\n    self_ms = dict(BASE)\n    self_ms[\"inventory\"] = SLOW_MS if i % SLOW_EVERY == 0 else FAST_MS\n    for svc, ms in self_ms.items():\n        spans.append({\"trace_id\": \"t%03d\" % i, \"service\": svc, \"self_ms\": ms})\n\nprint(\"log lines = %d, distinct trace_id = %d\"\n      % (len(spans), len({s[\"trace_id\"] for s in spans})))\n\ntraces = {}\nfor s in spans:\n    traces.setdefault(s[\"trace_id\"], []).append(s)\nsizes = sorted({len(v) for v in traces.values()})\nprint(\"spans per trace = %s\" % sizes)\n\ntotals = {t: sum(s[\"self_ms\"] for s in v) for t, v in traces.items()}\nslow = [t for t, v in totals.items() if v > 500]\nprint(\"slow traces = %d / %d = %.1f%%\" % (len(slow), N, 100.0 * len(slow) / N))\n\nprint()\nprint(\"%-10s %10s %8s\" % (\"service\", \"total(ms)\", \"share\"))\nby_svc = {}\nfor s in spans:\n    by_svc[s[\"service\"]] = by_svc.get(s[\"service\"], 0) + s[\"self_ms\"]\ngrand = sum(by_svc.values())\nfor k in sorted(by_svc, key=lambda x: -by_svc[x]):\n    print(\"%-10s %10d %7.1f%%\" % (k, by_svc[k], 100.0 * by_svc[k] / grand))\n\nprint()\nprint(\"without trace_id: %d lines, %d^5 = %.3e possible groupings\"\n      % (len(spans), N, float(N) ** 5))",

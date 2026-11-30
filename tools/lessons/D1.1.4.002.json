@@ -2,6 +2,21 @@
   "kp_id": "D1.1.4.002",
   "sections": [
     {
+      "title": "概念：异常处理是什么、由哪几部分组成",
+      "body": "`try/except/finally` 要处理的是一个具体的落差：函数执行到一半出错时，栈上已经做完的事（打开的文件、拿到的锁、写了一半的行）不会有人替你收尾。没有它，一次错误就是一次进程终止——后果可数：解释器把**回溯**（traceback，从出错的那一行一路往上列出每一层调用）打到 stderr，然后以非零码退出（未捕获异常的退出码固定是 1），循环剩下的迭代一条都不执行，已经打开的文件句柄要等进程销毁才归还。\n\n量级举例：一个处理 100 条记录的循环，第 37 条触发 `ValueError`。没有 try，第 38 到第 100 共 63 条不会处理，前 36 条已写入的结果留在原地，没有任何标记说明这份数据是残缺的；同一进程里先前 `open()` 的 3 个文件在 Windows 上要到进程退出才可删除、可重命名。\n\n最小构成是五部分，各自只负责一段：\n\n1. **`try` 子句**：划出保护范围。只有写在它里面的语句抛出的异常才归这个 try 处理，写在前面的、写在后面的都不算。\n2. **`except` 子句**：类型过滤器加处理器。解释器按书写顺序逐个比对异常类型（`except ValueError` 匹配 `ValueError` 及其子类），第一个匹配的生效，后面的跳过；`except ... as e` 把异常对象绑到名字 `e`。一个都不匹配，异常继续往上一层传播。\n3. **`else` 子句**：只在 try 块「正常走完」时执行——没抛异常，也没有 `return`/`break`/`continue` 提前跳出。它的用处是把「成功之后的后续动作」挪出 try，避免这些动作自己抛的异常被同一个 except 当成业务错误吞掉。\n4. **`finally` 子句**：无论以何种方式离开 try 语句都执行一次，包括抛出异常、`return`、`break`、`continue`，也包括 except 处理器自己又抛了新异常。\n5. **异常对象本身**：`raise` 抛的是对象，携带 `args`（构造参数）与 `__traceback__`（回溯链）；`raise 新异常 from e` 用 `__cause__` 记下因果，在 except 里直接 raise 则用 `__context__` 自动串联。\n\n边界由「谁负责处理」划定：能被本 try 处理的，只有 try 块内**正在向外传播**的异常。三种不算——try 块之前的语句；try 块里被 `return` 正常跳过的部分（根本没产生异常）；except 或 else 块里新抛的异常（由外层 try 处理，本层不会回头抓自己）。最易混的第一对是 `try/finally` 与 `try/except`：前者一句话都不捕获，只保证清理，异常照旧往上走；后者捕获但可以完全不清理，异常就停在本层。第二对是 `finally` 与 `with`：`with` 的清理绑定在具体对象（`__exit__`）上，只覆盖那一个资源；`finally` 是语句级的，覆盖块内所有资源。第三对是 `except Exception` 与 `except BaseException`：前者漏掉 `KeyboardInterrupt`（Ctrl+C）、`SystemExit`（`sys.exit`）、`GeneratorExit`，后者连用户想中断都吃掉。\n\n最小例子：一个循环处理 `data/0.txt` 到 `data/9.txt`，每次 `f = open(p)` 再 `f.read()`。跑到第 4 个（`data/3.txt`）时 `open` 抛 `FileNotFoundError`。有 `except FileNotFoundError` 就打印一行 `skip 3` 然后继续，日志共 10 行（9 行 ok、1 行 skip），若同时在 finally 里 `f.close()` 则悬着的句柄是 0 个。把 `except` 误写成 `finally`：异常不被捕获，进程退出码 1，日志只有 3 行，剩下 7 个没跑。把 `except` 挪到 `else` 的位置：else 只在成功时进，异常直接冒泡，同样退出码 1。再在 finally 里补一句 `return None`：异常被吞掉，函数返回 None 同时整个循环当场结束，调用方看到的是 None 而不是回溯——错误彻底消失，这是最难查的一类故障。",
+      "tips": [
+        "判据：捕获之后你有确定的后续动作吗？有才 `except`，没有就让异常往上走。",
+        "用最小 try 划边界：try 里只放可能失败的那一两行，成功后的处理放 `else`。",
+        "`finally` 只做清理（关文件、放锁、回滚事务），不改返回值、不写 `return`、不抛新异常。",
+        "兜底至少留痕：`except Exception as e: logger.exception(e)`，别让异常无声消失。"
+      ],
+      "pitfalls": [
+        "以为 `finally` 里的 `return` 只影响返回值：它同时吞掉正在传播的异常，让调用方拿到 None 而不是回溯。",
+        "以为 `except Exception` 能兜住一切：`KeyboardInterrupt`、`SystemExit` 属于 `BaseException`，不在 `Exception` 之下。",
+        "以为捕获了就安全：`except` 里 `pass` 掉的是错误证据，线上只能看到数据残缺而找不到原因。"
+      ]
+    },
+    {
       "title": "四个关键字各自管什么",
       "body": "`try/except/else/finally` 四个关键字各司其职，位置不能乱：\n\n**`try`** 包住「可能出错」的代码。\n\n**`except`** 处理匹配的异常。可以有多个，按类型匹配。\n\n**`else`** 在 try 块**没有抛异常**时执行。它的价值是把「正常流程」和「异常处理」分开，避免误捕 try 块之外代码抛出的异常。\n\n**`finally`** 无论如何都执行——包括 try 里 `return`、`break`、`continue`、甚至抛异常。\n\n顺序固定：`try` → `except` → `else` → `finally`。\n\n`else` 常被忽略，但它有个实际用途：把「只在成功时才做的事」从 try 里挪出来，这样 except 就不会误捕它抛的异常。\n\n`finally` 里如果写了 `return`，会**覆盖** try 里的 return——这是臭名昭著的坑。",
       "code": "def example(x):\n    try:\n        result = 10 / x\n    except ZeroDivisionError:\n        print('除零')\n        return None\n    else:\n        # 只有没抛异常才执行\n        print(f'成功，结果 {result}')\n        return result\n    finally:\n        print('无论如何都执行')\n\nexample(2)      # 成功 / 无论...\nexample(0)      # 除零 / 无论...\n\n# finally 里的 return 会吞掉一切\ndef bad():\n    try:\n        return 'try'\n    finally:\n        return 'finally'      # 覆盖上面的 return\n\nprint(bad())    # finally",
@@ -32,7 +47,7 @@
     {
       "title": "哪些异常不该吞",
       "body": "不是所有异常都该被捕获。有几类**必须往上抛**：\n\n**`KeyboardInterrupt`**（Ctrl+C）——用户想中断，吞掉会让人以为程序卡死。这也是为什么不该捕 `BaseException`。\n\n**`SystemExit`**（`sys.exit`）——这是正常退出的信号，不是错误。\n\n**`MemoryError`**——内存不够了，通常没有恢复手段，硬处理往往更糟。\n\n**编程错误类**（`AttributeError`、`TypeError`、`NameError`）——这些说明代码有 bug，捕获后继续跑只会让问题延后爆发。该让它崩，然后修代码。\n\n那什么该捕？**可预期的外部失败**：网络超时、文件不存在、用户输入格式错、第三方服务返回异常。这些是「环境问题」而不是「代码问题」，处理它们有明确意义。\n\n判断标准：**捕获后你有办法让程序继续做正确的事吗？** 有就捕，没有就让它抛。",
-      "code": "# 该捕：外部环境问题\ntry:\n    with open('config.json') as f:\n        data = json.load(f)\nexcept FileNotFoundError:\n    data = {}                       # 有明确的降级方案\nexcept json.JSONDecodeError:\n    data = {}                       # 同样可以降级\n\n# 不该捕：编程错误\ntry:\n    result = obj.missing_attr       # AttributeError 说明代码写错了\nexcept AttributeError:\n    pass                            # 吞掉只会让 bug 消失，问题延后\n\n# 不该捕：用户中断\ntry:\n    long_running()\nexcept BaseException:               # 连 Ctrl+C 都吃掉了\n    pass",
+      "code": "# => ERROR 教学演示：这一段必然抛出异常\n# 该捕：外部环境问题\ntry:\n    with open('config.json') as f:\n        data = json.load(f)\nexcept FileNotFoundError:\n    data = {}                       # 有明确的降级方案\nexcept json.JSONDecodeError:\n    data = {}                       # 同样可以降级\n\n# 不该捕：编程错误\ntry:\n    result = obj.missing_attr       # AttributeError 说明代码写错了\nexcept AttributeError:\n    pass                            # 吞掉只会让 bug 消失，问题延后\n\n# 不该捕：用户中断\ntry:\n    long_running()\nexcept BaseException:               # 连 Ctrl+C 都吃掉了\n    pass",
       "codeLang": "python",
       "tips": [
         "写库时不要滥捕异常——让调用方决定怎么处理，比你自己吞掉更有用。",

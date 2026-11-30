@@ -2,6 +2,20 @@
   "kp_id": "D1.11.006.001",
   "sections": [
     {
+      "title": "概念：MySQL 存储引擎是什么、由哪几部分组成",
+      "body": "问题：同样是「写一行数据」，有的表需要「写错了能反悔」「断电后能自动恢复到一致点」「写一行不挡别人读全表」，有的表只要能尽快把字节落到文件里、坏了能整表重建。把这些能力做成全局强制，代价会压在所有表上；做成可选的实现层，才能按表挑取舍。存储引擎就是这层**可替换的存取实现**：服务器层负责解析、优化、执行，引擎层负责真正怎么读怎么写。\n\n最小构成，逐个部件说职责：\n- **表上的 `ENGINE` 元数据**：建表时写定，`SHOW CREATE TABLE` 能查到，`information_schema.TABLES` 能筛。它决定这张表交给哪个引擎的代码读写。\n- **服务器层**：SQL 解析器、优化器、执行器，位于引擎之上。所以同一句 SQL 换引擎，语义大体不变，代价与并发形态会变。\n- **事务子系统**：undo（回滚）+ redo（重放），只有 InnoDB 有。这是「写下去还能不能反悔」的物理基础。\n- **锁粒度**：MyISAM 只有表锁，InnoDB 有行锁。锁的粒度直接决定并发形态，不是性能参数。\n- **崩溃恢复**：InnoDB 用 redo 与 undo 自动恢复到一致点；MyISAM 只能 `REPAIR TABLE`，能修回多少算多少。\n- **数据与索引文件的组织方式**：决定备份怎么备、能不能直接拷文件。\n\n边界，说清它管不到的地方：\n- **引擎在建表时定，改引擎是全表重建**：`ALTER TABLE ... ENGINE=InnoDB` 要把数据整份重写，大表上是分钟级操作加双倍空间。\n- **不同引擎支持的特性不同**：MyISAM 没有事务、没有外键，写完就不改的表可以接受，会改的表不能。\n- **备份方式不同**：MyISAM 可以拷文件，InnoDB 需要一致性快照，否则拷出来的文件内部不一致。\n- **混合引擎的连接会退化**：一张 MyISAM 表参与连接，表锁就跟着进来，行锁的并发优势消失。\n- **`ROLLBACK` 在 MyISAM 上不报错也不撤销**：静默无效比报错更危险，代码走查看不出来。\n\n最小例子（具体数字）：同一份建表语句，只把 `ENGINE=MyISAM` 换成 `InnoDB`。在 MyISAM 表上 `BEGIN; UPDATE ... WHERE id = 1; ROLLBACK;` 之后那一行仍是新值——撤销了 0 行。崩溃后典型收场是 `Table ... is marked as crashed and should be repaired`，`REPAIR TABLE` 修回一部分，缺的行不会回来。并发上，一个 100 ms 的写会让 MyISAM 上同期所有读排队，100 个并发读就排 100 个 100 ms；InnoDB 的行锁下这些读互不相干。这笔钱买的是恢复语义与并发度，代价是每次提交至少一次 redo 刷盘。",
+      "tips": [
+        "选引擎的第一个问题不是「哪个快」，是「这张表的写错一半能不能容忍」；答案是不能就只剩 InnoDB。",
+        "`ENGINE` 写在建表语句里，迁移脚本会把它一起带走：换库之后先 `SHOW CREATE TABLE` 核对一遍。",
+        "备份策略跟着引擎走：InnoDB 要一致性快照，直接拷文件的方式不成立。"
+      ],
+      "pitfalls": [
+        "在 MyISAM 表上写 `BEGIN ... ROLLBACK` 以为能撤销，实际一行都没退，测试还全绿。",
+        "以为 `ALTER TABLE ... ENGINE=InnoDB` 是改个元数据，实际整表重建，运维窗口里把磁盘写满。",
+        "混合引擎的表做连接，以为行锁在生效，实际表锁把并发读一起挡住。"
+      ]
+    },
+    {
       "title": "先问有没有事务，再问快不快",
       "body": "拿「哪个快」开场最容易选错：两者的分界是**写下去之后还能不能反悔**。MyISAM 的写直接落进数据文件与索引文件，改完就算数；InnoDB 的写先记 redo、旧值留一份 undo，`COMMIT` 才作数（手册 15.4 InnoDB 架构）。\n\n差别在这三处：\n\n- **回滚是空操作**：MyISAM 不支持事务，`ROLLBACK` 撤不掉任何东西——语句执行那一刻就已生效。\n- **崩溃要人工修表**：写到一半断电，数据文件与索引文件对不齐，只能跑 `REPAIR TABLE`，能修回多少算多少，因为没有 undo 可反向重放（手册 16.2 MyISAM）；InnoDB 则由 redo 与 undo 自动恢复到一致点。\n- **并发形态不同**：MyISAM 只有表锁，一个 100 ms 的写会让同期所有读排队；InnoDB 的行锁下它们互不相干。\n\n代价也要算清：InnoDB 每次提交至少一次 redo 刷盘，还有 doublewrite 与 change buffer 的额外写，单行小事务吞吐可能不如 MyISAM；这笔钱买的是恢复语义与并发度。**写完就不改、坏了能整表重建**的表——静态报表快照、归档日志——才是 MyISAM 还站得住的地方。",
       "code": "# 本机无 MySQL，以下为规范推导（依据 MySQL 8.0 官方手册），未经实跑\n-- 同一份建表语句，只换引擎，语义就换了一套（手册 15.4 InnoDB / 16.2 MyISAM）\nCREATE TABLE evt_innodb (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  payload VARCHAR(200) NOT NULL,\n  created_at DATETIME NOT NULL\n) ENGINE=InnoDB;\n\nCREATE TABLE evt_myisam (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  payload VARCHAR(200) NOT NULL,\n  created_at DATETIME NOT NULL\n) ENGINE=MyISAM;\n\n-- 规范推导：在 evt_myisam 上执行下面三句\nBEGIN;\nUPDATE evt_myisam SET payload = 'x' WHERE id = 1;   -- 已生效，没有 undo 可退\nROLLBACK;                                           -- 引擎不支持事务，什么都没撤销\n-- 崩溃后的典型收场（手册 16.2 MyISAM）：\n--   Table 'evt_myisam' is marked as crashed and should be repaired\n--   REPAIR TABLE evt_myisam;   -- 能修回多少算多少，缺的行不会回来\n\n-- 确认一张表实际用的引擎，别靠记忆（规范推导，未实跑）\nSHOW CREATE TABLE evt_myisam;\nSELECT TABLE_NAME, ENGINE FROM information_schema.TABLES\n WHERE TABLE_SCHEMA = DATABASE() AND ENGINE = 'MyISAM';",

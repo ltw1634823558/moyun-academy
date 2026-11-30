@@ -2,6 +2,20 @@
   "kp_id": "D1.9.001.001",
   "sections": [
     {
+      "title": "概念：Rust 所有权是什么、由哪几部分组成",
+      "body": "① 解决什么问题。堆（heap，运行时分配、大小不固定的内存）上的值总得有人释放。路只有两条：垃圾回收（GC，运行时追踪谁还在用、过一阵清扫），或手工释放。手工释放的经典事故是 double free 与 use-after-free——两个变量指向同一块内存，一个先释放，另一个还以为它在。所有权（每个值有且只有一个所有者，所有者离开作用域时值被释放）把这条约定交给编译器验证：不需要 GC，也不需要谁记得 free。\n\n② 最小构成。五部件：**所有者**，一个变量，任一时刻一块堆内存只有 1 个所有者；**移动 move**，赋值、传参、返回默认都是 move，所有权转移，原绑定立刻失效，不是空值而是不可再使用；**作用域结束即 drop**，所有者离开作用域时编译器插入释放代码，释放点静态可知，运行时不扫描不查表；**借用 borrow**，不转移所有权地临时取用，`&T` 共享、`&mut T` 独占；**Copy 例外**，整数、bool、`&T` 这类按位复制就安全的类型，赋值是复制而非 move。\n\n③ 边界。所有权不解决共享：共享用 Rc（单线程引用计数）或 Arc（原子引用计数，可跨线程），代价是运行时计数；Rc/Arc 造环就泄漏，得用 Weak 打断；move 后使用旧变量是编译错误 E0382；检查全在编译期，运行时零成本；跨线程还要满足 Send 与 Sync（trait 即一组能力）。\n\n④ 最小例子。`let s = String::from(\"hi\"); let t = s;` 堆上 1 块缓冲，move 前所有者是 s，move 后是 t，s 失效——再用 1 次就是 E0382。`fn take(x: String)` 接收实参是 1 次 move，返回后调用方的变量同样失效；改成 `fn peek(x: &String)` 则所有者仍是 1 个，只多 1 个借用，调用方之后照样能用。",
+      "tips": [
+        "看到 E0382（借用已移动的值），先回答「这个值该由谁拥有」，再考虑 clone。",
+        "只读参数写 &T、要改写 &mut T、要存起来就拿所有权：三种签名对应三种意图。",
+        "整数、bool、引用这类 Copy 类型不参与 move，别把规则套到它们头上。"
+      ],
+      "pitfalls": [
+        "以为 `let t = s` 是复制：String 的赋值是 move，s 立刻失效，后面再用是编译错误而不是空值。",
+        "用 Rc/Arc 造环（父子互相引用），引用计数永不归零，内存泄漏且没有任何报错。",
+        "以为 move 很贵：整个过程没搬动任何字节，只是所有者换了，「move 有搬运成本」这个直觉是错的。"
+      ]
+    },
+    {
       "title": "赋值、传参、返回默认都是 move",
       "body": "Rust 的所有权规则本身很短：每个值有**恰好一个**所有者；同一时刻只有一个所有者；所有者离开作用域，值就被 `drop`。值得琢磨的是推论——`let b = a`、`f(a)`、`return a` 默认都是 **move**，不是浅拷贝。\n\n以 `String` 为例。`s1` 在栈上放指针、长度、容量三个字段，UTF-8 字节在堆上。`let s2 = s1` 之后，**三个字段按位复制给 `s2`，堆缓冲只有一份，所有者变成 `s2`**，`s1` 编译期作废；此时写 `println!(\"{s1}\")` 得到 `error[E0382]: borrow of moved value: s1`。两个名字都算有效的话，作用域结束就是 double free。\n\n例外是实现 `Copy` 的类型：整数、`bool`、`char`、浮点、`&T` 共享引用。它们没有要释放的堆资源，赋值就是**按位复制**，走完 move 的语法后原变量照样可用；`String`、`Vec<T>`、`Box<T>` 自己管堆内存，永远不能 `Copy`——`Copy` 与 `Drop` 互斥，这条互斥画的正是「谁负责释放」的分界线。",
       "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：《The Rust Programming Language》第 4 章「Ways Variables and Data Interact: Move」；rustc 错误索引 E0382\n\nfn make_greeting() -> String {\n    String::from(\"hello\")   // 返回即 move：所有权交给调用方\n}\n\nfn consume(s: String) -> usize {\n    s.len()                 // 形参在函数末尾离开作用域，堆缓冲在这里释放\n}\n\nfn main() {\n    let s1 = String::from(\"moyun\");\n    let s2 = s1;                       // move：所有权转给 s2，s1 编译期失效\n    println!(\"s2 = {s2}\");\n    // println!(\"{s1}\");               // error[E0382]: borrow of moved value: s1\n\n    let mut n = 1;                     // i32 实现了 Copy\n    let m = n;                         // 走按位复制，n 之后仍然可用\n    n += 1;\n    println!(\"n = {n}, m = {m}\");\n\n    let len = consume(s2);             // 传参即 move\n    // println!(\"{s2}\");               // error[E0382]: borrow of moved value: s2\n    println!(\"len = {len}\");\n\n    let g = make_greeting();           // 返回值 move 给 g\n    let h = g.clone();                 // 显式深拷贝：两份独立的堆缓冲\n    println!(\"{g} / {h}\");\n}\n\n// 预期输出：s2 = moyun / n = 2, m = 1 / len = 5 / hello / hello",

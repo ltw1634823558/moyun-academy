@@ -2,6 +2,20 @@
   "kp_id": "D3.8.6.001",
   "sections": [
     {
+      "title": "概念：线上故障处理顺序是什么、由哪几部分组成",
+      "body": "要解决的是「故障现场只有一次，动作顺序错了就补不回来」。难点不是不会操作，而是几个动作互相抢：最快的止血（重启、回滚）往往也是最彻底的销毁（现场没了）。所以顺序本身就是方法，而不是流程表演。\n\n最小构成三件：① 动作集（定界、取证、止血、定位、修复、验证六个动作）；② 数据边（每个动作吃谁的产物：止血要用定界算出的 `affected_set`，定位要用取证拍下的现场快照，修复要用根因，验证要同时用定界范围与修复结果）；③ 时间预算（先花多少秒定界、多少秒取证，再谈止血与恢复）。\n\n边界：真依赖只有五条，六个动作排成 720 种排列后只剩 13 种合法；其中一条是破坏边——会毁掉别的动作输入的那条，它决定两个动作不能反序。取证必须在止血之前：重启会以写模式重新打开同一个路径，先截断再写。回滚也不是「退回上一版」，而是按发布记录弹栈，每条记录得存下自己动过的键的旧值；同一个键被两次发布写过，回滚就变成顺序敏感的。\n\n最小例子：进程往状态文件写 200 行线程快照共 9490 B，一次重启后同一个文件只剩 15 B，留存率 0.0016；三条发布里 101 改 `db`、102 又写一次 `db` 并加 `retry`/`pool`、103 打开 `feature_x`，被两次以上发布写过的键只有 `db`，回滚敏不敏感就由它决定。",
+      "tips": [
+        "先画五条数据边再排动作：谁读谁的产物定死了顺序，剩下的才是可以并行或交换的部分。",
+        "值班手册里把取证写在止血之前：重启最快也最彻底，9490 B 的现场一次重启只剩 15 B。",
+        "回滚要有发布记录（每条存自己动过的键的旧值），否则只能整包重装，等于再发一次版。"
+      ],
+      "pitfalls": [
+        "先重启再取证：服务恢复了，复盘时只能说「重启后就好了」，证据归零。",
+        "没定界就全量回滚：不知道 `affected_set` 就撤全部变更，把无关服务也一起停掉。",
+        "把回滚当弹栈却只记版本号：同一个键被两次发布写过时，谁在栈顶决定回滚后它是旧值还是更旧的值。"
+      ]
+    },
+    {
       "title": "六个动作、五条数据边、一条破坏边：720 种排列里只剩 13 种",
       "body": "一次线上故障，动作其实只有六个：**定界**、**取证**、**止血**、**定位**、**修复**、**验证**。排成一列之前先问一句：谁读谁的产物。真依赖只有五条——止血要用定界的 `affected_set`（不知道谁受影响，就会回滚错对象）；定位要用取证拍下的现场快照；修复要用根因；验证要用**两个**输入：定界时锁定的基线口径，和修复后的产物。\n\n还有一条**不是数据依赖的边**：止血会把进程 kill 掉、把二进制换掉，它销毁的正好是取证要读的东西。这条边不画在任何流程图上，所以它总是被漏掉。\n\n把 6 个动作全排列共 720 种，只保五条数据边剩 **14 种（1.9%）**；再加上那条破坏边，剩 **13 种（1.8%）**。被砍掉的那唯一一种，是「定界 -> 止血 -> 取证 -> 定位 -> 修复 -> 验证」。\n\n这就是本题的机制：真正会害人的顺序不是乱序——乱序连数据依赖都过不去；而是**恰好只有一种顺序既满足全部数据依赖、又把取证的输入提前销毁**，而它正是大多数团队的默认写法。",
       "code": "import itertools\n\nSTEPS = [\"SCOPE\", \"EVIDENCE\", \"MITIGATE\", \"RCA\", \"FIX\", \"VERIFY\"]\nLABEL = {\"SCOPE\": \"定界\", \"EVIDENCE\": \"取证\", \"MITIGATE\": \"止血\",\n         \"RCA\": \"定位\", \"FIX\": \"修复\", \"VERIFY\": \"验证\"}\n# 数据边：后面的步骤读前面的产物\nDATA = [\n    (\"SCOPE\", \"MITIGATE\"),   # 止血对象 <- 定界的 affected_set\n    (\"EVIDENCE\", \"RCA\"),     # 定位输入 <- 现场快照\n    (\"RCA\", \"FIX\"),          # 修复方案 <- 根因\n    (\"SCOPE\", \"VERIFY\"),     # 验证口径 <- 定界时的基线\n    (\"FIX\", \"VERIFY\"),\n]\n# 破坏边：止血动作本身会销毁取证的输入（kill -9 / 重启 / 回滚换掉二进制）\nDESTRUCT = [(\"EVIDENCE\", \"MITIGATE\")]\n\ndef legal(order, edges):\n    pos = {s: i for i, s in enumerate(order)}\n    return all(pos[a] < pos[b] for a, b in edges)\n\ntotal = n_data = n_both = 0\nfor order in itertools.permutations(STEPS):\n    total += 1\n    n_data += legal(order, DATA)\n    n_both += legal(order, DATA + DESTRUCT)\n\nprint(f\"all permutations of {len(STEPS)} steps   : {total}\")\nprint(f\"respect 5 data edges                 : {n_data} legal ({n_data * 100 / total:.1f}%)\")\nprint(f\"respect data + 1 destroy edge        : {n_both} legal ({n_both * 100 / total:.1f}%)\")\n\nonly_data = [o for o in itertools.permutations(STEPS) if legal(o, DATA) and not legal(o, DATA + DESTRUCT)]\nprint(f\"legal by data but destroys evidence  : {len(only_data)}\")\nfor o in only_data:\n    print(\"   \" + \" -> \".join(LABEL[s] for s in o))\nfor o in [o for o in itertools.permutations(STEPS) if legal(o, DATA + DESTRUCT)][:2]:\n    print(\"kept: \" + \" -> \".join(LABEL[s] for s in o))\n",

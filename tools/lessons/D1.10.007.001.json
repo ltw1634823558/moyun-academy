@@ -2,6 +2,20 @@
   "kp_id": "D1.10.007.001",
   "sections": [
     {
+      "title": "概念：C++ 智能指针是什么、由哪几部分组成",
+      "body": "① 解决什么问题。`new` 之后每条 return、每个异常出口都要配对 `delete`：漏一条就泄漏，多删一次就崩，删早一次就成了悬垂指针。三件事都没法在编译期发现，只在运行时以随机形态出现。智能指针把「谁拥有这个对象」写进类型：所有权随对象销毁自动释放，并明确区分独占与共享。\n\n② 最小构成。**unique_ptr**：独占所有权，可 move 不可拷贝，默认删除器就是 delete，大小与裸指针相同（64 位上 8 字节），零运行时开销。**shared_ptr**：共享所有权，由「对象指针 + 控制块指针」两半组成（16 字节），控制块里放强计数、弱计数与删除器，计数用原子操作更新，最后一个持有者销毁对象。**weak_ptr**：只观察不持有，不增加强计数，用 `lock()` 尝试提升成 shared_ptr，拿不到就得到空——专门用来打断循环引用。**控制块**：默认与对象分开分配，`make_shared` 能把两者合成一次分配。\n\n③ 边界。shared_ptr 的**计数**是原子的，但**被管理的对象**不是线程安全的，多线程改同一对象仍要自己加锁；用同一个裸指针构造两个 shared_ptr 会得到两个控制块，最终双删；shared_ptr 不管数组（`unique_ptr<T[]>` 才行）；环形引用不主动打断，对象就永不释放；`get()` 拿到的裸指针不延长生命周期。\n\n④ 一个最小例子。`unique_ptr<int>` 占 8 字节，`make_shared<int>` 的对象占 16 字节（两个指针），控制块里强计数从 1 开始；复制一份 shared_ptr 后 `use_count()` 变 2，其中一个 reset 后回到 1，两者都销毁时计数到 0 才 delete。环形引用（A 持有 B、B 持有 A）在程序结束时两边强计数各停在 1，两个析构函数都不被调用。",
+      "tips": [
+        "默认先写 `unique_ptr`：只有确实需要多处共享所有权时才升级到 shared_ptr，计数原子操作也是成本。",
+        "工厂函数直接返回 `make_shared<T>` 或 `make_unique<T>`，比先 new 再包一层少一次分配、也免掉裸指针外泄。",
+        "对象之间有环时，其中一个方向改用 `weak_ptr`，并在使用时 `lock()` 判空。"
+      ],
+      "pitfalls": [
+        "同一裸指针包两次 shared_ptr：两个控制块、各自计数到 0，第二次 delete 就是重复释放。",
+        "用 shared_ptr 管数组：默认删除器只 delete 一个元素，其余全泄漏。",
+        "把 shared_ptr 里的对象地址传给别的线程长期持有：计数不跟着走，对象可能在半路被释放。"
+      ]
+    },
+    {
       "title": "unique_ptr：独占所有权，运行时零开销",
       "body": "`std::unique_ptr<T>` 里只有一个 `T*`：默认删除器 `std::default_delete<T>` 是空类，靠**空基类优化**压掉，libstdc++ 与 MSVC 上 `sizeof(std::unique_ptr<T>) == sizeof(T*)`。拷贝构造与拷贝赋值是**删除的**，「两个对象同时拥有同一块资源」在类型层面构造不出来；转移只能显式 `std::move`，源指针被置空。\n\n差别体现在**失败方式**上：裸指针漏写 `delete` 是泄漏、多写一次是 double free，都得等运行时才暴露；而 `auto b = a;`、按值传参、进容器的拷贝分支在 `unique_ptr` 下全都**编译不过**，报错就指向出错那一行。D1.10.004.001 说过「手写析构就得补齐拷贝」；拿 `unique_ptr` 当成员，隐式拷贝自动被删除，rule of zero 免费成立，误拷贝从运行时崩溃变成编译错误。\n\n`std::make_unique<T>(args...)`（C++14 起）是默认写法：分配与接管在同一个表达式里完成，没有「裸指针已存在、还没人负责」的窗口。它不可共享，删除器也不做类型擦除，跨模块转移时删除器类型必须一致。",
       "code": "// 本机无 C++ 工具链，以下为规范推导，未经实跑\n// 依据：ISO C++17 §[util.smartptr.unique]（拷贝构造/拷贝赋值被删除，移动后源为空）、\n//   §[expr.delete]（默认删除器执行 delete p）、§[class.mem]（空基类不占空间）\n#include <iostream>\n#include <memory>\n#include <utility>\n\nstruct Widget {\n    explicit Widget(int i) : id(i) {}\n    ~Widget() { std::cout << \"析构 Widget(\" << id << \")\" << std::endl; }\n    int id;\n};\n\nvoid consume(std::unique_ptr<Widget> p) {      // 按值接：签名就是「交出来」\n    std::cout << \"接管 id=\" << p->id << std::endl;\n}                                              // p 在这里析构\n\nvoid observe(const Widget& w) {                // 引用：只是借用\n    std::cout << \"只看 id=\" << w.id << std::endl;\n}\n\nint main() {\n    std::cout << \"sizeof(Widget*)=\" << sizeof(Widget*)\n              << \" sizeof(unique_ptr<Widget>)=\" << sizeof(std::unique_ptr<Widget>)\n              << std::endl;\n\n    std::unique_ptr<Widget> a = std::make_unique<Widget>(1);\n    // std::unique_ptr<Widget> bad = a;            // 编译错误：拷贝构造被删除\n    std::unique_ptr<Widget> b = std::move(a);      // 转移所有权，a 被置空\n    std::cout << \"转移后 a \" << (a ? \"非空\" : \"为空\")\n              << \"，b->id=\" << b->id << std::endl;\n\n    observe(*b);                                   // 计数、所有权都不变\n    consume(std::move(b));                         // 之后 b 为空\n    std::cout << \"consume 之后 b \" << (b ? \"非空\" : \"为空\") << std::endl;\n    return 0;\n}\n\n// 预期输出（依据 §[util.smartptr.unique] 的移动语义与 §[expr.delete] 的删除方式）：\n//   sizeof(Widget*)=8 sizeof(unique_ptr<Widget>)=8   <- 64 位；空删除器被空基类优化压掉，\n//                                                       具体字节数标准不规定，随 ABI 变化\n//   转移后 a 为空，b->id=1\n//   只看 id=1\n//   接管 id=1\n//   析构 Widget(1)\n//   consume 之后 b 为空\n//   注意「析构 Widget(1)」的位置：发生在 consume 返回时，不在 main 末尾。\n",

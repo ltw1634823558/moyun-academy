@@ -2,6 +2,21 @@
   "kp_id": "D3.12.20.001",
   "sections": [
     {
+      "title": "概念：环境变量是什么、由哪几部分组成",
+      "body": "问题：同一份代码要跑在开发、测试、生产三套环境里，差异只有「连哪个数据库、用哪个密钥、开不开调试」。写进代码就会泄密且不可移植，为此各维护一份配置文件又会随时间漂移。环境变量（environment variable，进程启动时由操作系统传入的一组 `KEY=VALUE` 字符串，并被其子进程继承）要解决的就是：把「随环境变化的值」从代码里剥离，让同一份构建产物在不同环境里运行。\n\n最小构成：四部分。①变量本身：进程环境块里的 `KEY=VALUE`，读取侧在 Python 里是 `os.environ[\"KEY\"]`，在容器里是 `docker run -e` 或 compose 的 `environment`。②分层来源：默认值（代码里的兜底）→ 环境文件（如 `.env`，本地开发用）→ 部署平台的注入（Kubernetes 的 ConfigMap/Secret、CI 的 variables）→ 运行时覆盖；优先级必须固定且只有一条。③校验：启动时把必需变量一次性检查，缺失就立即失败（fail fast），而不是等到第一个请求才发现没配。④密钥分级：普通配置（端口、日志级别）放明文，凭据（数据库密码、API key）走 Secret 管理，绝不进 Git。\n\n边界：三条。第一，环境变量的值永远是字符串：`PORT=8080` 读出来是 `\"8080\"` 而不是数字，`\"false\"` 在 Python 里是真值——类型转换必须在读取处显式做。第二，它不是配置管理的全部：复杂结构化配置（嵌套列表、路由表）塞进一个变量会变成难读的长串，此时该用配置文件，变量只给「文件在哪」。第三，环境变量对子进程是继承的、对日志和 `ps` 是可见的：把密钥放进环境变量，任何能执行 `docker inspect` 或读 `/proc/<pid>/environ` 的人都能看到，敏感度高的要走文件挂载或密钥服务。\n\n最小例子：一个服务需要 6 个配置项。写成代码常量：三套环境各改一次、每次发版都要重新构建，一年里发生过 4 次「测试环境连了生产库」。改成环境变量：同一镜像 357 MB 只打一次，三套环境只有 `DB_HOST`、`DB_PASSWORD`、`LOG_LEVEL` 三个值不同；启动校验把 6 个必需项一次性检查，缺失时 0.3 秒内退出并打印缺哪一项，而不是跑起来后在第一个请求抛 `KeyError`。误连生产的次数降到 0，因为连接串不再随代码分支变化。",
+      "tips": [
+        "启动时一次性校验所有必需变量并打印「已加载的键名（不含值）」，能省掉大量「本地能跑、线上不行」。",
+        "`.env` 只用于本地开发且必须进 `.gitignore`；线上用平台注入，不要靠把 `.env` 传到服务器。",
+        "布尔值显式解析（只接受 `true/false/1/0`），别用 `bool(os.environ[...])`——非空字符串一律为真，`false` 也会被当成开启。",
+        "密钥优先用 Secret 挂成文件或从密钥服务取，环境变量只放非敏感配置；`docker inspect` 能直接看到 `-e` 传的值。"
+      ],
+      "pitfalls": [
+        "把生产密钥提交进仓库，以为「删掉那次提交就没事」，历史里还在，必须轮换密钥。",
+        "不同环境用不同变量名（`DB_URL` 与 `DATABASE_URL`），代码里写两套分支，最后两边都跑错。",
+        "改了容器环境变量却重启了使用缓存的旧配置（进程不继承新值），排查半天发现读的是旧配置。"
+      ]
+    },
+    {
       "title": "环境变量在 spawn 那一刻被整表拷贝，之后父子各改各的副本",
       "body": "环境变量不存在「共享的那一份」：进程创建那一刻（Windows 的 `CreateProcess`、Linux 的 `execve`）系统把父进程的环境块整块复制给新进程，之后两份再无关联。这条语义决定了它的**生效时刻**——配置写好却不生效，绝大多数是「写」发生在早已启动的进程里。\n\n实测：父进程加了 3 个变量，表从 73 条涨到 76 条；子进程看到 76 条，与父进程一致，三个值都是 `dev`。父进程把 `MOYUN_MODE` 改成 `prod` 之后再起一个子进程，新进程看到 `prod`；已经在跑的那些进程不会跟着变，它们各持启动那一刻的副本。反向也一样：子进程自己写 `MOYUN_X=1`，父进程读出来是 `None`。\n\n最容易耗掉半天的是 `os.putenv`：调完之后 `os.environ.get(\"MOYUN_PUT\")` 返回 `None`，可子进程看到的是 `'1'`，而父进程表仍是 76 条。因为 `putenv` 只动 C 层的 environ，Python 那张字典没被通知——读侧撒谎、写侧生效。\n\n判据：怀疑变量没生效，先确认读它的进程是什么时候启动的，再看写入走的是 `os.environ[k] = v`（字典与 C 层一起改）还是裸 `os.putenv`。",
       "code": "\"\"\"环境变量是 spawn 那一刻整表复制的快照: 之后父子各改自己那份。\"\"\"\nimport os\nimport subprocess\nimport sys\n\nMARK = (\"MOYUN_MODE\", \"MOYUN_TOKEN\", \"MOYUN_DEBUG\")\n\n\ndef run_child(code):\n    \"\"\"起一个子进程, 让它在自己那张表上看/改, 把结果打印回来。\"\"\"\n    cp = subprocess.run([sys.executable, \"-c\", code], capture_output=True,\n                        text=True, encoding=\"utf-8\")\n    return cp.stdout.strip()\n\n\nbase = len(os.environ)\nfor k in MARK:\n    os.environ[k] = \"dev\"\nprint(\"父进程表: 加 3 个变量 %d -> %d 条\" % (base, len(os.environ)))\n\nseen = run_child(\"import os;print(len(os.environ), [os.environ[k] for k in %r])\" % (MARK,))\nprint(\"子进程表:\", seen, \"| 条目数与父相同:\", seen.split()[0] == str(len(os.environ)))\n\nos.environ[\"MOYUN_MODE\"] = \"prod\"\nprint(\"父进程改成 prod, 新起的子进程看到:\", run_child(\"import os;print(os.environ['MOYUN_MODE'])\"))\nprint(\"子进程自己写 MOYUN_X=1:\", run_child(\"import os;os.environ['MOYUN_X']='1';print(os.environ['MOYUN_X'])\"),\n      \"| 父进程 MOYUN_X =\", os.environ.get(\"MOYUN_X\"))\n\nos.putenv(\"MOYUN_PUT\", \"1\")\nprint(\"os.putenv 之后: os.environ.get =\", repr(os.environ.get(\"MOYUN_PUT\")),\n      \"| 子进程看到 =\", repr(run_child(\"import os;print(os.environ['MOYUN_PUT'])\")))\nprint(\"putenv 之后父进程表还是\", len(os.environ), \"条\")\n",

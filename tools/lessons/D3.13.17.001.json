@@ -2,6 +2,20 @@
   "kp_id": "D3.13.17.001",
   "sections": [
     {
+      "title": "概念：锁粒度与并发度是什么、由哪几部分组成",
+      "body": "① 解决什么问题。数据要一致就得互斥，但互斥会把并行变成串行。**锁粒度**（lock granularity，一把锁保护的范围大小，从整个对象、整张表到一个字段、一条记录）决定**并发度**（concurrency，能同时进入临界区的线程数）。粒度太粗：一把大锁保护全部状态，等于自己造了一个 GIL，16 线程实测只有 0.98 倍；粒度太细：锁的数量上去，加解锁固定成本（`with lock` 包住的空临界区约 177 纳秒，裸自增只要 43 纳秒）、锁对象本身的内存与管理开销、以及死锁概率一起上涨。术语：**临界区**（critical section，被锁包住、必须互斥执行的那段代码）；**不变量**（invariant，临界区内必须始终成立的约束，比如「两个账户余额之和不变」）。\n\n② 最小构成。四部分：\n\n- **临界区边界**：边界划在哪里，粒度就落在哪里；它由「哪些操作必须一起完成」决定。\n\n- **被保护的不变量**：粒度不能小于不变量，否则约束被拆到两把锁上，各自都对、整体已错。\n\n- **锁对象与归属**：一个对象一把锁（细，但锁多），还是一组对象共享一把（粗，但简单）；还要有全局锁序约定来防死锁。\n\n- **分解手段**：按数据分片（sharding，按 key 取模分到 N 个桶，每桶一把锁）、读写分离（read-write lock，读共享写独占）、无锁化（原子操作或不可变快照）替代。\n\n③ 边界。粒度**不能小于不变量**：转账要同时改两个账户，就不能一个账户一把锁。临界区里不能做慢操作：一次 `time.sleep` 或一次网络调用会把持锁时长从纳秒拉到毫秒，粒度再细也救不回来。锁也不是唯一手段：只读共享用不可变快照，单变量用原子操作，分阶段汇总用屏障。并发度不是越高越好，超过核数之后争用与缓存行搬运会让吞吐反向下降（见伪共享）。还有，分段数量要够大且分布均匀，热点 key 会把分段退回成单锁。\n\n④ 一个最小例子。同一份 16 个计数器的状态，16 个线程各写 10 万次。方案 A：一把全局锁，16 线程只有 0.98 倍，比单线程还慢 2%。方案 B：拆成 16 把锁各管一个计数器，3.1 倍。方案 C：锁拆细了但 16 个计数器仍挤在同一条 64 字节缓存行里，掉回 0.7 倍（伪共享，行搬运 160 万次）。再加一笔账：加解锁 177 纳秒、裸自增 43 纳秒，每个临界区只做 1 次自增时锁成本占 75%；把 100 次自增攒成一次临界区，就是 4300 纳秒加 177 纳秒，摊到每次 44.8 纳秒——这就是批量合并临界区能回本的原因。",
+      "tips": [
+        "先定不变量，再划临界区；粒度永远不小于不变量能承受的边界。",
+        "临界区里只做内存操作，任何 I/O、`sleep`、日志落盘都要搬出去。",
+        "分段数按并发线程数与热点分布来定，热点 key 先用哈希分散，再考虑读写锁。"
+      ],
+      "pitfalls": [
+        "一个账户一把锁做转账：两把锁各自都正确，整体不变量已被破坏，余额对不上。",
+        "为了「更细」把 `with lock` 换成手写 `acquire`/`release`，异常路径漏掉 release，锁永久泄漏。",
+        "在临界区里写日志或发 HTTP：持锁从 200 纳秒变 3 毫秒，吞吐掉四个数量级，还怪锁太慢。"
+      ]
+    },
+    {
       "title": "锁的个数不等于粒度，临界区进出次数才是",
       "body": "同一份计数逻辑，4 线程各做 5 万次自增，本机实测四种写法（每轮取 3 次最好成绩）：一把全局锁 156.6~160.6 ns/op；改成 8 把分片锁、按键 `k % 8` 取锁 178.7~185.4 ns/op——比全局锁还慢 12%~16%。锁多了 8 倍反而退步：每个操作仍要进出一次临界区（20 万次一次没少），多出来的是取锁和下标开销，而每个线程照样走遍全部 8 把锁，争用没被摊开。\n\n真正的杠杆在另一层：同样是那 8 把锁，改成每次持锁做 200 次自增，实测 39.0~42.4 ns/op，约快 4 倍，临界区进出次数从 20 万降到 1000。可见「锁粒度」是两件事——锁保护的数据范围，以及每次持锁做多少工作。想让吞吐上去，第二层的收益比第一层大一个量级；第一层主要决定争用概率和正确性边界。\n\n还有一个反常数字：每线程只写自己那一格、不加锁，实测 52.3~54.8 ns/op，仍慢于批量加锁版——4 个线程写同一 list 的相邻元素，落在同一条 64 字节缓存行上，行所有权在核间来回搬（第 4 节算这笔账）。分片必须分到不同缓存行，否则等于没分。",
       "code": "import threading, time\n\nTHREADS, PER = 4, 50000          # 4 线程，每线程 5 万次自增\nSTRIPES, BATCH = 8, 200\n\ndef timed(fn):\n    t0 = time.perf_counter()\n    ts = [threading.Thread(target=fn, args=(i,)) for i in range(THREADS)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return time.perf_counter() - t0\n\nbig = threading.Lock()\ntotal = [0]\nstripes = [threading.Lock() for _ in range(STRIPES)]\ncounts = [0] * (THREADS + STRIPES)\n\ndef one_big(i):\n    for _ in range(PER):\n        with big:                 # 每次自增都进出一次临界区\n            total[0] += 1\n\ndef striped(i):\n    for k in range(PER):\n        s = k % STRIPES           # 8 把锁轮着用，但每个线程仍走遍全部 8 把\n        with stripes[s]:\n            counts[s] += 1\n\ndef batched(i):\n    for base in range(0, PER, BATCH):\n        s = (base // BATCH) % STRIPES\n        with stripes[s]:          # 一次持锁做 200 次：临界区进出从 20 万降到 1000\n            for _ in range(BATCH):\n                counts[s] += 1\n\ndef per_thread(i):\n    for _ in range(PER):\n        counts[STRIPES + i] += 1  # 零锁，但 4 个线程写同一 list 的相邻格\n\nmodes = ((\"1 global lock\", one_big), (\"8 stripes per op\", striped),\n         (\"8 stripes batch 200\", batched), (\"1 slot per thread\", per_thread))\nfor name, fn in modes:\n    total[0] = 0\n    for k in range(len(counts)):\n        counts[k] = 0\n    best = min(timed(fn) for _ in range(3))\n    print(\"%-20s %7.1f ns/op  %6.2f ms  sum=%d\"\n          % (name, best / (THREADS * PER) * 1e9, best * 1e3, total[0] + sum(counts)))\n# 实测：1 global lock 156.6~160.6 / 8 stripes per op 178.7~185.4\n#       8 stripes batch 200 39.0~42.4 / 1 slot per thread 52.3~54.8 ns/op\n#       sum 一律 600000",

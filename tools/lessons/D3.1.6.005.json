@@ -2,6 +2,20 @@
   "kp_id": "D3.1.6.005",
   "sections": [
     {
+      "title": "概念：磁盘与 SSD 特性是什么、由哪几部分组成",
+      "body": "① 解决什么问题：持久存储比内存慢五个数量级，而且两种介质的失效方式完全不同。机械盘把所有时间花在「等盘片转到扇区」（寻道 + 旋转）；SSD 把代价花在「擦除块必须整块改写」（写放大）。不认这两个物理约束，写出来的 I/O 模式就会把顺序吞吐换成随机等待，把寿命换成垃圾回收。\n\n② 最小构成：HDD 侧——盘片与磁头、磁道与扇区（512 B 或 4 KiB 两种扇区规格）、主轴转速（7200 rpm 一圈 8.33 ms）、寻道机构（约 9 ms）、控制器缓存；访问时间 = 排队 + 寻道 + 旋转 + 传输。SSD 侧——闪存页（读写单位 4–16 KiB）、擦除块（128–1024 页，常见 4 MiB）、FTL（闪存转换层，维护逻辑地址到物理页的映射表，是盘内的「地址翻译」）、GC（垃圾回收：搬走有效页再擦整块）、TRIM（告诉盘哪些页作废）、OP（预留空间）、磨损均衡（把擦写摊到所有块）、写放大 WA、TBW/DWPD 寿命指标、SLC 缓存（拿 TLC 当 SLC 用，快了但一写满就掉速）。\n\n③ 边界：HDD 的顺序与随机差 100 倍以上，SSD 只差约 10 倍——SSD 的随机仍有 4 KiB 粒度与通道并行的限制，不是「没有随机惩罚」。覆盖写同一页要整块读改写，写放大能把 600 TBW 折成 200 TB 量级。分区不对齐（偏 3584 B）会让一次 4 KiB 写变成两次读加两次写。盘上缓存与 RAID 卡缓存掉电即丢，只有 fsync 之后才谈得上持久。SMR 盘还有叠瓦写放大。容量账还有十进制与二进制两层：4 TB 标称 ≠ 4 TiB 实际。\n\n④ 一个最小例子：HDD 7200 rpm。一圈 8.33 ms，平均旋转延迟 4.17 ms；寻道 9 ms；4 KiB 传输在 200 MB/s 下 0.0205 ms。合计 13.19 ms，单队列 4 KiB 随机读约 75.8 IOPS，吞吐 4 KiB × 75.8 ≈ 0.30 MB/s。这 13.19 ms 里真正传数据的只有 20.5 µs，占 0.16%，其余 99.8% 都在等盘片。同样一次 4 KiB 随机读，NVMe SSD 约 100 µs（= 0.10 ms），单队列 10,000 IOPS；32 个队列 × 4 深度并行可到 128,000 IOPS、吞吐约 500 MB/s，比 HDD 快 130 倍——顺序读写两者只差 5 倍左右，「随机」才是那个 100 倍的差距来源。",
+      "tips": [
+        "先算等待占比：13.19 ms 里 20.5 µs 是传输，优化方向只能是减少随机、合并 IO。",
+        "SSD 的寿命按写放大折：TBW 600 TB 在 WA = 3 时只剩 200 TB，DWPD 要按这个算。",
+        "对齐到 4 KiB（或擦除块）：一个偏移量能把一次写变成两次读两次写。"
+      ],
+      "pitfalls": [
+        "用 SSD 的随机性能当无限：队列深度一降，4 KiB 随机读仍只有一万多 IOPS。",
+        "把 SSD 缓存当容量：SLC 缓存一满，3000 MB/s 会掉到 863 MB/s 量级。",
+        "忘了 TRIM 与 OP：不做 TRIM 的盘，GC 要搬更多有效页，写放大成倍上涨。"
+      ]
+    },
+    {
       "title": "12.667 ms 里只有 20.5 µs 在传数据：4 KiB 随机读只剩 0.32 MB/s",
       "body": "如果 4 KiB 只付传输时间，随机读就该和顺序读一样快：200 MB/s 的盘读 4 KiB 只要 20.5 µs。真实代价全在定位：每读一次都得把磁头挪到目标磁道，再等盘片转到那个扇区。\n\n7200 rpm 是物理门槛：一圈 `60_000 / 7200 = 8.333 ms`，平均旋转延迟是半圈 4.167 ms，加上桌面板 8.5 ms 的平均寻道，一次 4 KiB 随机读要 12.667 ms。换算过来 78.9 IOPS、0.32 MB/s，定位占 99.84%——200 MB/s 的盘，随机 4 KiB 只有顺序读的 1/618。\n\n队列救不回来：追上 200 MB/s 需要 618 条 4 KiB 请求排队，而 SATA 的 NCQ 最多 32 条。两个 618 不是巧合，是同一个商：`200 MB/s ÷ 4 KiB ÷ 78.9 IOPS`。量级阶梯：NVMe 4K 随机读约 20 µs（2×10⁴ ns），SATA SSD 约 100 µs，机械盘 12.667 ms。\n\n取舍在顺序大文件上反转：备份、视频素材这类一直线读的活，HDD 的 200 MB/s 与 SATA SSD 的 550 MB/s 差不到 3 倍，每 TB 价格却差几倍，这时挑 SSD 是白花钱。",
       "code": "RPM = 7200\nrev_ms = 60_000 / RPM                     # 一圈 8.333 ms\navg_rot = rev_ms / 2                      # 平均旋转延迟 = 半圈\nseek_ms = 8.5                             # 7200 rpm 桌面板的平均寻道量级\nservice = seek_ms + avg_rot               # 一次 4 KiB 随机读的定位时间\niops = 1000 / service\nbw = iops * 4096 / 1_000_000              # IOPS x 4 KiB -> MB/s（10^6 字节）\ntrack_mb = 200 * rev_ms / 1000            # 200 MB/s 顺序读，一圈能搬多少\ntransfer_ms = rev_ms * 4096 / (track_mb * 1_000_000)\n\nprint(f\"rev {rev_ms:.3f} ms, avg rotate {avg_rot:.3f} ms, seek {seek_ms} ms\")\nprint(f\"service {service:.3f} ms -> {iops:.1f} IOPS -> {bw:.2f} MB/s\")\nprint(f\"one rev = {track_mb:.3f} MB, 4 KiB transfer = {transfer_ms * 1000:.1f} us\")\nprint(f\"positioning share = {service / (service + transfer_ms):.4%}\")\nprint(f\"sequential 200 MB/s is {200 / bw:.0f}x the random 4 KiB rate\")\nprint(f\"queue depth needed for 200 MB/s = {(200 * 1_000_000 / 4096) / iops:.0f}\")\n",

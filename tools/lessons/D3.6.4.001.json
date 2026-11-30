@@ -2,6 +2,20 @@
   "kp_id": "D3.6.4.001",
   "sections": [
     {
+      "title": "概念：隔离级别与并发异常是什么、由哪几部分组成",
+      "body": "① 解决什么问题：多个事务同时读写同一批数据时，「彼此看不见对方未完成的中间状态」与「读到一个从未存在过的历史」之间必须取舍。隔离级别就是把这份取舍写成四档开关，让「并发异常」这套命名有了可测的边界。没有它，每起并发问题都只能用「数据好像不对」来描述。\n\n② 最小构成：事务（一组读写 + 一个提交点，提交之前它写下的都是候选版本）+ 并发控制机制（锁：读要共享锁、写要排他锁；或 MVCC 多版本：每次写生成带时间戳的新版本，读按快照挑一个可见版本）+ 四个级别（READ UNCOMMITTED、READ COMMITTED、REPEATABLE READ、SERIALIZABLE）+ 三类经典异常（脏读：读到未提交的值；不可重复读：同一行两次读到不同的已提交值；幻读：两次查询的行集不同）。\n\n③ 边界：级别是**下限**而不是承诺——标准只规定「至少要挡掉哪些异常」，实现可以更强：PostgreSQL 的 READ COMMITTED 已经不给未提交版本，MySQL InnoDB 的 REPEATABLE READ 用快照把幻读也挡了大部分。反过来说，级别高也不等于全对：快照隔离（SI）下仍有写偏斜（write skew，两个事务各读同一组数据、各写自己那一部分，合起来违反约束），要挡住它必须上 SERIALIZABLE（通常靠 SSI，序列化快照隔离，跟踪读写依赖并回滚其中一方）。还有两笔代价：级别越高，冲突与回滚重试越多；长事务持有快照越久，版本清理越吃力。隔离性也只是 ACID 里的一项，它不负责原子性与持久性。\n\n④ 一个最小例子：账户余额 `bal=100`。事务 T1 用 `BEGIN IMMEDIATE` 把 bal 改成 999 但未提交，它自己读得到 999；另一个连接读同一行只拿到 100，直到 T1 提交之后才变成 999——脏读发生 0 次。再看写偏斜：两个值班医生各查「当前值班人数 = 2」，都决定请假，各把自己那条改成离岗，最终离岗 2 人、值班 0 人，而约束要求至少 1 人在岗；两个事务都只读已提交数据、都成功提交，谁也没看见对方。",
+      "tips": [
+        "先定异常再选级别：把事故归到「读到未提交」「同一行变了」「行集变了」哪一类，级别才有意义。",
+        "级别是下限：MVCC 引擎在 READ COMMITTED 就不给未提交版本，别把它读成「只有 REPEATABLE READ 才安全」。",
+        "写偏斜是分水岭：两个事务各读各写、互不冲突却共同违反约束，只有 SERIALIZABLE 会回滚其中一方。"
+      ],
+      "pitfalls": [
+        "把任何不一致都叫脏读：先问那个值提交过没有，只要它在某个已提交版本里出现过，就不可能是脏读。",
+        "以为 REPEATABLE READ 万能：它挡住同一行的重复读，挡不住跨行的写偏斜。",
+        "为了「安全」把所有事务设成 SERIALIZABLE：冲突回滚率与重试成本一起上来，热点的吞吐会明显掉下去。"
+      ]
+    },
+    {
       "title": "「脏读」的判据只有一条：这个值有没有被提交过",
       "body": "判据只有一条：把这次读到的值拿去问「它是否曾经出现在某个已提交的版本里」。答「否」就是脏读；答「是」就不可能是脏读，最多是不可重复读。这条判据不需要回忆级别名，只要知道那一版有没有被提交过。\n\n脏读要成立，两个条件必须同时为真：读方既不取锁也不看快照（相当于直接读对方的写缓冲），并且写方还没提交。少一个都不成。下面这段在 WAL 模式下把这两个条件拆开：写连接 `BEGIN IMMEDIATE` 后把 `bal` 改成 999，它自己读得到 999；另一个连接读同一行只拿到 100，直到 `COMMIT` 之后才变成 999——脏读发生了 0 次。\n\n这也解释了「读已提交能避免脏读」为什么容易被读成「只有它能避免脏读」。真实情况是：MVCC 引擎（PostgreSQL、SQLite、MySQL InnoDB）在能用的最低级别上就已经不给未提交版本，读已提交只是第一个**在标准里写下承诺**的级别。反过来说，凡是你测出来的不一致，读到的值都提交过——那就一定不是脏读，别再往脏读上归因。\n\n所以归因顺序可以固定下来：先查这个值提交过没有（脏读），再查同一行的值变没变（不可重复读），最后才看行数或行集。",
       "code": "import sqlite3, tempfile, shutil, os\n\nd = tempfile.mkdtemp(prefix=\"iso1_\")\ntry:\n    db = os.path.join(d, \"t.db\")\n    w = sqlite3.connect(db)\n    print(\"journal_mode ->\", w.execute(\"PRAGMA journal_mode=WAL\").fetchone()[0])   # wal\n    w.execute(\"CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER)\")\n    w.execute(\"INSERT INTO acct VALUES (1, 100)\")\n    w.commit()\n    w.isolation_level = None                 # 关掉隐式 BEGIN，事务自己写\n    w.execute(\"BEGIN IMMEDIATE\")\n    w.execute(\"UPDATE acct SET bal = 999 WHERE id = 1\")\n    own = w.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0]\n\n    r = sqlite3.connect(db)                  # 另一个连接 = 另一个会话\n    r.isolation_level = None\n    seen = r.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0]\n    print(\"writer sees (uncommitted) =\", own)               # 999\n    print(\"reader sees               =\", seen)              # 100\n    print(\"reader sees uncommitted   ->\", own == seen)      # False\n    w.execute(\"COMMIT\")\n    print(\"reader after commit       =\",\n          r.execute(\"SELECT bal FROM acct WHERE id = 1\").fetchone()[0])   # 999\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",

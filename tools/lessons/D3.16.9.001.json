@@ -2,6 +2,20 @@
   "kp_id": "D3.16.9.001",
   "sections": [
     {
+      "title": "概念：HTTP 404（资源未找到）是什么、由哪几部分组成",
+      "body": "客户端发来一个地址，服务端必须能区分三种情况：服务器自己出问题了、请求本身不合法、以及语法没问题但这个地址上没有东西。没有明确状态码，客户端只能靠正文猜，监控也无法统计，爬虫会把错误页当成内容收录。404 就是第三种情况的专门答复：它说的是这个 URI 上没有资源，而不是服务器坏了。\n\n最小构成是三部分：状态行里的状态码 404（三位数字，4 表示客户端侧错误，04 是 Not Found 这个原因短语，短语可以自定义而码不可改）、响应头（Content-Type 决定正文能不能被读懂，Content-Length 给出字节数）、以及可选的响应正文（给人看的错误页或给程序用的 JSON）。它属于 4xx 类，语义上还带着一条常被忽略的属性：404 的响应默认可以被缓存。触发场景有四类：地址拼错、资源已删除、路由没注册，以及为了不泄露存在性而故意用 404 代替 403。\n\n边界靠几个近邻划清：500 是服务端内部错误、400 是请求语法本身不合法、403 是资源存在但拒绝访问、410 是曾经存在且已永久删除（可缓存、可被搜索引擎移除）。软 404 是最常见的假象：状态码 200、正文写着找不到，客户端与监控都看不出异常。斜杠重定向也很会骗人：带斜杠与不带斜杠是两个不同的 URI，缺斜杠常被 301 到带斜杠的版本，脚本跟随重定向后其实命中了 200，看上去 404 被修好了。此外 404 不影响连接，同一个长连接上的后续请求照常；正文类型若写成 text/html 而客户端按 JSON 解析，会先得到一个解析错误，才轮到状态码。\n\n最小例子（本机 Python 3.12.10 的 http.server 实跑）：存在的 /ok.txt 返回 200、正文 2 字节；不存在的 /nope 返回 404。用 curl 只取码看，-w 的输出是 404 三个字符；用 requests 请求同一个地址，状态码属性是 404，而 raise_for_status 会直接抛异常——所以客户端里 404 是异常而不是返回值这件事，要先想清楚再写容错。",
+      "tips": [
+        "排查看不到内容时，先看状态码再看正文：200 加一句找不到，就是软 404，问题在业务逻辑不在路由。",
+        "把 410 与 404 分开用：永久删除的资源用 410 能让搜索引擎更快移除，临时缺失才用 404。",
+        "客户端库的默认行为各不相同，先确认它把 4xx 当返回值还是当异常，再决定容错写在哪一层。"
+      ],
+      "pitfalls": [
+        "把 404 与 500 混为一谈：前者说地址上没有资源，后者说服务器自己崩了，排错方向完全相反。",
+        "接受状态码 200、正文写着找不到的错误页：监控看不出异常，客户端也会当成成功去解析一个不存在的结构。",
+        "以为缺斜杠时客户端拿到的是 404：跟随 301 重定向之后，实际命中的往往是 200。"
+      ]
+    },
+    {
       "title": "404 说的是「这个 URI 上没有资源」，不是「服务器坏了」",
       "body": "404 属于 4xx：**请求方给的地址找不到东西**。它和三个近邻的分界线，用本机 Python 3.12.10 的 `http.server` 实测最清楚：存在的文件 `/ok.txt` 返回 200、正文 2 字节；不存在的 `/nope` 返回 **404**、正文 335 字节（默认那页 HTML）；被拒绝的 `/priv/secret.txt` 返回 **403**、349 字节；主动标记为已消失的 `/gone` 返回 **410**、12 字节；服务端自己炸了返回 **500**、8 字节。\n\n为什么不是 403：403 的含义是「资源可能存在，但你没资格看」。把权限问题写成 404 是安全上的常见取舍（不泄露路径是否存在），但反过来把 404 写成 403 就是错的——它会让客户端以为「登录一下就能拿到」，于是无限重试。为什么不是 410：410 明确宣告「曾经有、永远没了」，可以被缓存和爬虫永久删除；404 只表示此刻查不到，资源随时可能回来，所以 404 是可缓存的、410 是不可逆的。\n\n一句话：404 是**地址层面的否定**，把「找不到」和「没权限」「已删除」「服务出错」混用，客户端就再也做不出正确决策。",
       "code": "import http.server, socketserver, threading, urllib.request, urllib.error, tempfile, shutil, os\n\nroot = tempfile.mkdtemp(prefix=\"s404_\")\nopen(os.path.join(root, \"ok.txt\"), \"w\", encoding=\"utf-8\").write(\"OK\")\nos.makedirs(os.path.join(root, \"priv\"), exist_ok=True)\nopen(os.path.join(root, \"priv\", \"secret.txt\"), \"w\", encoding=\"utf-8\").write(\"S\")\n\n\nclass H(http.server.SimpleHTTPRequestHandler):\n    def __init__(self, *a, **k):\n        super().__init__(*a, directory=root, **k)\n\n    def do_GET(self):\n        special = {\"/gone\": (410, b\"gone forever\"),\n                   \"/boom\": (500, b\"internal\"),\n                   \"/soft\": (200, b\"<h1>page not found</h1>\")}\n        if self.path in special:\n            code, body = special[self.path]\n            self.send_response(code)\n            self.send_header(\"Content-Type\", \"text/html; charset=utf-8\")\n            self.send_header(\"Content-Length\", str(len(body)))\n            self.end_headers()\n            self.wfile.write(body)\n            return\n        if self.path.startswith(\"/priv/\"):\n            self.send_error(403, \"Forbidden\")\n            return\n        super().do_GET()\n\n    def log_message(self, *a):\n        pass\n\n\nhttpd = socketserver.TCPServer((\"127.0.0.1\", 0), H)\nport = httpd.server_address[1]\nthreading.Thread(target=httpd.serve_forever, daemon=True).start()\n\n\ndef probe(path):\n    try:\n        with urllib.request.urlopen(f\"http://127.0.0.1:{port}{path}\", timeout=5) as r:\n            return r.status, len(r.read())\n    except urllib.error.HTTPError as e:\n        return e.code, len(e.read())\n\n\ntry:\n    for p in (\"/ok.txt\", \"/nope\", \"/priv/secret.txt\", \"/gone\", \"/boom\", \"/soft\"):\n        status, size = probe(p)\n        print(f\"[1] {p:18s} -> status={status} body_bytes={size}\")\nfinally:\n    httpd.shutdown()\n    httpd.server_close()\n    shutil.rmtree(root, ignore_errors=True)",

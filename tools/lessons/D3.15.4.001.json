@@ -2,6 +2,20 @@
   "kp_id": "D3.15.4.001",
   "sections": [
     {
+      "title": "概念：文件系统概念配对是什么、由哪几部分组成",
+      "body": "① 解决什么问题。inode、dentry（目录项）、硬链接、软链接、rename 这几样在「一个名字对应一份文件」这一层上长得一模一样，配对时很容易把「名字」与「元数据」互换位置：以为硬链接复制了文件、以为 rename 重写了数据、以为软链接共享了目标的 inode。要解决的是把「名字住在哪、元数据住在哪」这两层分开，让每个词落进唯一的一层，于是配对不再是记忆而是定位。\n\n② 最小构成。两层加两类派生。底层是 **inode**：一块不含名字的元数据，记大小、时间戳、数据块位置、链接计数（Unix 里叫 nlink）；上层是目录里的 **dentry**：一条「名字 → inode 号」的记录。派生一：第二条 dentry 指向同一个 inode，叫**硬链接**；派生二：新建一个 inode，内容是目标路径字符串，再给一条 dentry 指过去，叫**软链接**。rename 只改 dentry 这一层的一条记录。四样东西里只有 inode 带大小，dentry 没有大小，硬链接没有自己的 inode 号。\n\n③ 边界。三条。一、硬链接不能跨卷：inode 号只在同一个文件系统内唯一，比较时要同时看 st_dev 与 st_ino 两个字段。二、硬链接不能给目录建，否则目录图成环；软链接可以跨卷也可以指目录，但目标被删后留下悬空链接，打开时报 ENOENT。三、Windows 建软链接要 SeCreateSymbolicLinkPrivilege（本机实测 OSError errno=22、winerror=1314），而建硬链接不需要任何特权——这个不对称本身就是判据：硬链接只是往目录里加一条记录。\n\n④ 最小例子。一个 65536 字节的文件加一个跨目录的硬链接别名：两个名字 size 都是 65536、多花 0 字节，st_ino 与 st_dev 完全相同，nlink 从 1 变 2；从别名写入 4 个字节 MARK，原名开头立刻读出 MARK；删掉原名，nlink 回到 1，别名仍能读全 65536 字节。改名这一侧：1、8、64 MiB 三个文件的 rename 分别是 550.8、768.6、727.8 微秒，大小涨 64 倍而耗时没动；同一批 copy 是 1.9、3.8、20.9 毫秒，涨了 11 倍，64 MiB 时 copy 是 rename 的 29 倍。",
+      "tips": [
+        "判断一个名字是不是硬链接：打 st_ino 与 st_dev，与另一个名字相同就是；nlink 是这些名字共享的计数器。",
+        "rename 的代价与文件大小无关，只动 dentry；copy 的代价与大小成正比，要搬数据块。这两件事常被混成一件。",
+        "软链接自己也是一个文件，有自己的 inode 与 size（等于目标路径字符串的长度）；读它能读到内容，是内核顺着路径跳转的结果。"
+      ],
+      "pitfalls": [
+        "把硬链接当「复制一份」：以为改一个名字不影响另一个。实测两个名字 ino 相同、磁盘上总共 5 字节（真复制要 10 字节），从 b.txt 写 5 字节 HELLO 后 a.txt 立刻读到 HELLO。",
+        "把 rename 与 copy 配成同一类：以为 rename 一个 64 MiB 文件要 20 毫秒，实测 727.8 微秒，与 1 MiB 时的 550.8 微秒几乎一样。",
+        "把软链接的 inode 当成目标的 inode：软链接有自己的 st_ino、自己的大小，共享只发生在「内容指向路径」这一层。"
+      ]
+    },
+    {
       "title": "配对的判据：名字住在目录项里，元数据住在 inode 里",
       "body": "把四个词放到两层结构上就分得开：**inode** 是一个不含名字的元数据块（大小、时间戳、数据块位置），**dentry** 是目录里的一条「名字 → inode 号」记录，**硬链接**是第二条指向同一 inode 的 dentry，**软链接**是一条 dentry 指向一个新 inode，而那个 inode 的内容就是一段路径字符串。判据可以压成两个可观测的问题：这个名字消失时，inode 的引用计数会不会掉到 0？这个对象自己占不占数据块？\n\n拿真实文件走一遍：建 5 字节的 a.txt（nlink=1、size=5），给它添一个名字 b.txt，两个名字的 ino 完全相同、nlink 变 2、size 仍是 5，多花 0 字节；从 b.txt 写入一个 ! 之后，a.txt 读到 hello!、size 变 6；把 a.txt 改名成 c.txt，ino 不变、nlink 仍是 2；删掉 b.txt，nlink 回到 1，内容原样还在。四步里 ino 只在「最后一个名字消失」时才失去引用——这就是文件名不进 inode 的直接证据，也是硬链接与「复制一份」的分界线。",
       "code": "import os, tempfile, shutil\n\nd = tempfile.mkdtemp(prefix=\"ino_\")\ntry:\n    a = os.path.join(d, \"a.txt\")\n    with open(a, \"w\", encoding=\"utf-8\") as fh:\n        fh.write(\"hello\")                        # 5 个字节\n\n    s = os.stat(a)\n    print(\"1 create   ino=%d nlink=%d size=%d\" % (s.st_ino, s.st_nlink, s.st_size))\n\n    b = os.path.join(d, \"b.txt\")\n    os.link(a, b)                                # 第二个名字，不是第二份数据\n    sa, sb = os.stat(a), os.stat(b)\n    print(\"2 link     ino equal=%s nlink=%d size=%d extra_bytes=%d\"\n          % (sa.st_ino == sb.st_ino, sb.st_nlink, sb.st_size, sb.st_size - sa.st_size))\n\n    with open(b, \"a\", encoding=\"utf-8\") as fh:\n        fh.write(\"!\")                            # 从第二个名字写进去\n    print(\"3 write    via b.txt -> a.txt = %r size=%d\"\n          % (open(a, encoding=\"utf-8\").read(), os.stat(a).st_size))\n\n    c = os.path.join(d, \"c.txt\")\n    os.rename(a, c)                              # 只改目录项里的名字\n    print(\"4 rename   a.txt -> c.txt ino kept=%s nlink=%d\"\n          % (os.stat(c).st_ino == sa.st_ino, os.stat(c).st_nlink))\n\n    os.unlink(b)                                 # 删掉一个名字\n    sc = os.stat(c)\n    print(\"5 unlink   b.txt gone, nlink=%d content=%r\"\n          % (sc.st_nlink, open(c, encoding=\"utf-8\").read()))\n\n    os.unlink(c)                                 # 最后一个名字也没了\n    print(\"6 unlink   last name gone, exists=%s\" % os.path.exists(c))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)\n",

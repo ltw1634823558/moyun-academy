@@ -2,6 +2,20 @@
   "kp_id": "D3.13.23.001",
   "sections": [
     {
+      "title": "概念：熔断与重试是什么、由哪几部分组成",
+      "body": "① 解决什么问题。远程依赖出问题时，调用方有两种相反的本能：马上再试一次（说不定只是瞬时抖动），以及干脆别再打了（省得雪崩）。两者解决的是不同问题：**重试**（retry，对瞬时故障再发一次同样的请求，赌失败是暂时的）处理偶发失败；**熔断**（circuit breaker，把失败率超过阈值的下游调用在本地短路一段时间、直接快速失败）处理持续失败。没有重试，一次抖动就变成一次报错；没有熔断，重试会变成对已经倒下的下游持续锤击，也就是**重试风暴**（retry storm，失败把请求量放大 N 倍）。术语：**幂等**（idempotent，同一请求重复执行与执行一次效果相同）；**退避**（backoff，两次重试之间等待逐渐变长）；**抖动**（jitter，在退避里加随机量，避免所有客户端同时重试）。\n\n② 最小构成。重试三部分，熔断三部分：\n\n- **重试**：① 可重试判定（只对幂等且属于瞬时类的错误重试：超时、429、503；400、401、参数错误不重试）；② 退避策略（指数退避，基数 100 毫秒、上限 2 秒，加抖动）；③ 次数与总时限（3 次、总预算 1 秒，且不得超过上游给的时间）。\n\n- **熔断**：① 统计窗口（最近 10 秒或最近 20 次调用的失败率）；② 状态机（闭合 closed 正常放行 → 打开 open 直接失败 → 半开 half-open 放少量试探探活）；③ 恢复条件（半开连续成功 K 次回闭合，失败就回打开）。\n\n共同底座是幂等与超时预算（deadline，重试累计耗时不能超过上游允许的时间）。\n\n③ 边界。**不幂等就不该重试**：下单、转账这类写操作重试会重复扣款，除非带**幂等键**（idempotency key，服务端据此识别重复请求）。**熔断不该在每个调用点各写一份**：它需要跨请求共享状态，放在客户端库（如 Resilience4j）或网关更合适。两者**不是二选一**，正确顺序是先熔断判断：打开就直接快速失败、根本不重试，闭合才允许有限次重试加退避。**重试次数要乘上并发**：100 QPS 乘 3 次重试就是 300 QPS 砸向病中的下游。阈值依赖基线：固定 50% 在低流量下两次失败就打开。半开阶段必须限量，否则恢复瞬间就是第二次雪崩。\n\n④ 一个最小例子。下游正常时 P99 是 20 毫秒；故障开始后每次调用等 500 毫秒超时。不重试：每秒 100 个请求全部等 500 毫秒，占住 100 × 0.5 = 50 个并发，线程池 50 打满、全站排队。无熔断的重试（3 次 + 100 毫秒退避）：单请求最坏 3 × 500 + 100 + 200 = 1.8 秒，下游承受 300 QPS，失败率从 0 涨到 100% 只用 1 秒。有熔断（10 秒窗口失败率超 50% 就打开）：第 0.8 秒触发，此后 95% 的请求 1 毫秒内快速失败，下游压力从 300 QPS 掉回 0；30 秒后半开每 10 秒放 4 个试探，连续 3 次成功才恢复。对照下来，熔断把「等 1.8 秒」换成「1 毫秒失败」，把 300 QPS 的锤击降到 0。",
+      "tips": [
+        "先判幂等再判可重试：只有幂等且属于瞬时错误类才重试，其余直接失败。",
+        "重试必须带退避、抖动与总时限；固定间隔重试等于给下游定时锤击。",
+        "熔断的计数放在共享状态的客户端或网关里，不要在每个调用点各写一份。"
+      ],
+      "pitfalls": [
+        "对下单接口重试 3 次：一次超时后重试成功，用户被扣了两次钱。",
+        "只加重试不做熔断：100 QPS 放大成 300 QPS，下游本来就病，越重试越起不来。",
+        "熔断打开后没有半开探测，靠定时全量恢复：恢复瞬间 300 个请求一起打过去，二次雪崩。"
+      ]
+    },
+    {
       "title": "「多试几次」如何把 100 个请求放大成 400 次下游调用",
       "body": "熔断和重试常被一起归到「容错」里，但它们对下游做的事**方向相反**：重试是给下游**增加**请求，熔断是替下游**挡掉**请求。判断一段代码该用哪个，先问一句「现在下游是好人还是病人」。\n\n故障期最危险的动作恰恰是重试。下游已经过载，每个请求再乘 4 次尝试，等于把流量放大 4 倍灌过去。下面这段实测设了 100 个请求、每个最多 4 次尝试、下游 100% 失败、每次调用 1 ms：重试版让下游收到 **400 次**调用、总耗时 627 ms；同样的 100 个请求换成「连续失败 10 次就打开」的熔断器，下游只收到 **10 次**调用、总耗时 15 ms，其余 90 个请求在本地立刻失败。两者的差别不是快慢，是**下游还能不能活下来**。\n\n更麻烦的是重试会**分层叠乘**。网关重试 3 次、服务重试 3 次、客户端再重试 3 次，最坏情况下一次用户点击变成 3^3 = 27 次下游查询，再往上多一层就是 81 次。所以重试预算必须按**整条调用链**算，而不是每层各自觉得「多试三次很合理」——每一层都合理，乘起来就是雪崩。看清放大系数再决定要不要加这一层重试，是这类设计里唯一划算的前置工作。",
       "code": "import time\n\nDOWNSTREAM = [0]        # 下游被真实调用的次数\n\ndef call_downstream():\n    DOWNSTREAM[0] += 1\n    time.sleep(0.001)   # 每次下游调用 1 ms（本机实际约 1.5 ms）\n    return False        # 故障期：一律失败\n\ndef retry_request(attempts=4):\n    for _ in range(attempts):\n        if call_downstream():\n            return True\n    return False\n\nDOWNSTREAM[0] = 0\nt0 = time.perf_counter()\nfor _ in range(100):\n    retry_request()\nprint('[retry  ] downstream_calls=%d elapsed_ms=%d' % (DOWNSTREAM[0], (time.perf_counter() - t0) * 1000))\n\nclass Breaker:\n    def __init__(self, threshold=10):\n        self.threshold, self.fails, self.opened = threshold, 0, False\n    def allow(self):\n        return not self.opened\n    def record(self, ok):\n        if ok:\n            self.fails = 0\n            return\n        self.fails += 1\n        if self.fails >= self.threshold:\n            self.opened = True\n\nbr = Breaker()\n\ndef guarded_request(attempts=4):\n    for _ in range(attempts):\n        if not br.allow():\n            return False        # 本地快速失败，不碰下游\n        if call_downstream():\n            br.record(True)\n            return True\n        br.record(False)\n    return False\n\nDOWNSTREAM[0] = 0\nt0 = time.perf_counter()\nfor _ in range(100):\n    guarded_request()\nprint('[breaker] downstream_calls=%d elapsed_ms=%d opened=%s' % (DOWNSTREAM[0], (time.perf_counter() - t0) * 1000, br.opened))\n\nfor layers in (1, 2, 3, 4):\n    print('[layers ] layers=%d worst_calls_per_request=%d' % (layers, 3 ** layers))",

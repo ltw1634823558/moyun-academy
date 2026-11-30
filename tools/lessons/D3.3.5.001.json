@@ -2,6 +2,20 @@
   "kp_id": "D3.3.5.001",
   "sections": [
     {
+      "title": "概念：DNS 解析是什么、由哪几部分组成",
+      "body": "人要记 www.example.com 这样的名字，路由器只认 93.184.216.34 这样的 IP 地址。把地址硬编码进每台机器，就没法换机房、扩缩容、就近接入。DNS 是一个分布式、带缓存的映射系统，把「改地址」集中到一处，靠 TTL（Time To Live，记录允许被缓存的秒数）让全球使用者自动跟上变更。\n\n最小构成是一棵倒挂的域名树加四类角色。四类角色：根服务器（13 个逻辑根，a 到 m 的 root-servers.net）、顶级域服务器（.com、.cn 这些）、权威服务器（持有 example.com 真正记录的 NS）、递归解析器（本地、运营商或 8.8.8.8，代客户端跑完全程）。记录类型的最小集合：A（IPv4 地址）、AAAA（IPv6 地址）、CNAME（别名）、NS（委派）、MX（邮件接收）、TXT（文本）。默认走 UDP 53 端口，应答超过 512 字节（启用 EDNS0 后可到约 1232 字节）或置了截断标志 TC 时改用 TCP 重查。\n\n边界：DNS 只做名字到记录的映射，不测速、不判断哪台服务器更快——返回哪个 IP 是 CDN 与 GSLB 的调度策略写进解析结果里的，DNS 本身只是搬运。它不保证记录立刻生效：客户端、操作系统、浏览器、解析器各有一层缓存，任何改动都要等 TTL 走完。DNS 也不保证安全：明文 UDP 可被投毒与劫持，DNSSEC 只保证记录没被篡改，不保证内容保密。解析成功更不代表服务可用，拿到 IP 与连得上中间还隔着路由、防火墙与负载。\n\n最小例子：dig example.com 做一次冷查询，TTL 3600 秒。客户端到本地解析器 1 个 RTT，解析器依次问根、问 .com、问权威共 3 个 RTT，机房内 RTT 1 ms 时总耗时约 4 ms；公网 RTT 40 ms 时约 160 ms。命中解析器缓存后只剩 1 个 RTT，约 1 ms。把 A 记录改掉之后，最坏要等 3600 秒才全网可见，提前一天把 TTL 降到 60 秒，就能把生效窗口压缩到 1 分钟。",
+      "tips": [
+        "变更前先降 TTL：60 秒的窗口比事后解释「为什么还有用户访问旧 IP」便宜得多。",
+        "排障先问「缓存在哪一层」：本机 hosts、系统解析器、路由器、运营商递归，逐层验证才找得到。",
+        "权威应答与递归应答分开看：dig 加 +trace 能看到委派链，才能判断是权威配错还是缓存没刷。"
+      ],
+      "pitfalls": [
+        "以为改完解析就立即生效，改完马上验证并断定失败：TTL 还没走完。",
+        "用 CNAME 指到另一个域名后忘记目标也会被解析，多一跳就多一个失效点与一个 RTT。",
+        "把 DNS 当负载均衡：它不做健康探测以外的流量感知，短 TTL 高频查询还会抬高解析成本。"
+      ]
+    },
+    {
       "title": "报文里每个字段都在替你做决定",
       "body": "一次查询 29 字节：12 字节首部 + `example.com` 的 13 字节 QNAME + 4 字节 QTYPE/QCLASS。首部里几个字段决定了后面一切。\n\n**ID（16 位）** 是并发查询唯一的配对凭据：同一 socket 上挂 5 个查询，解析器只靠它把应答和问题对上，ID 撞了就「答非所问」。实测把应答 ID 从 0x1234 改成 0xBEEF，桩解析器必须丢掉这条报文继续等——不丢，调用方就拿 10.0.0.1 当 `example.com`。\n\n**RD / RA** 是双向能力声明：RD=1 表示「替我递归查完」，权威服务器永远回 RA=0。RD=0 只查本地缓存，解析器没答案时你什么都拿不到。\n\n**rcode** 把三种「没有」分开：rcode=0 且 ANCOUNT=0 是 NODATA（名字在、类型不在，可负缓存）；rcode=3 是 NXDOMAIN；rcode=2 是 SERVFAIL（解析器自己坏了）。混成一句「解析失败」，排障只剩猜。",
       "code": "import struct\n\ndef encode_name(name):\n    out = b\"\"\n    for label in name.split(\".\"):\n        out += bytes([len(label)]) + label.encode(\"ascii\")\n    return out + b\"\\x00\"\n\ndef parse_name(msg, off):\n    labels = []\n    while True:\n        n = msg[off]\n        if n == 0:\n            return \".\".join(labels), off + 1\n        labels.append(msg[off + 1:off + 1 + n].decode(\"ascii\"))\n        off += 1 + n\n\ndef build_query(qid, name, qtype=1, rd=True):\n    flags = 0x0100 if rd else 0x0000\n    return (struct.pack(\"!HHHHHH\", qid, flags, 1, 0, 0, 0)\n            + encode_name(name) + struct.pack(\"!HH\", qtype, 1))\n\nq = build_query(0x1234, \"example.com\")\nprint(\"query bytes\", len(q))\nprint(\"qname bytes\", len(encode_name(\"example.com\")))\nqid, flags, qd, an, ns, ar = struct.unpack(\"!HHHHHH\", q[:12])\nprint(\"id\", hex(qid), \"flags\", hex(flags), \"counts\", qd, an, ns, ar)\nprint(\"QR\", bool(flags & 0x8000), \"RD\", bool(flags & 0x0100), \"rcode\", flags & 0x000F)\nname, off = parse_name(q, 12)\nprint(\"qname\", name, \"qtype\", struct.unpack(\"!H\", q[off:off + 2])[0], \"tail bytes\", len(q) - off)\n\nrr = b\"\\xc0\\x0c\" + struct.pack(\"!HHIH\", 1, 1, 300, 4) + bytes([93, 184, 216, 34])\nresp = (struct.pack(\"!HHHHHH\", 0x1234, 0x8180, 1, 1, 0, 0)\n        + encode_name(\"example.com\") + struct.pack(\"!HH\", 1, 1) + rr)\nprint(\"response bytes\", len(resp), \"answer rr bytes\", len(rr))\nfl = 0x8180\nprint(\"flags\", hex(fl), \"QR\", bool(fl & 0x8000), \"RD\", bool(fl & 0x0100),\n      \"RA\", bool(fl & 0x0080), \"rcode\", fl & 0x000F)\na_off = 12 + len(encode_name(\"example.com\")) + 4\nprint(\"answer offset\", a_off, \"first byte\", hex(resp[a_off]),\n      \"pointer ->\", resp[a_off + 1], \"ttl\", struct.unpack(\"!I\", resp[a_off + 6:a_off + 10])[0])\nprint(\"rdata\", \".\".join(str(b) for b in resp[a_off + 12:a_off + 16]))\n",

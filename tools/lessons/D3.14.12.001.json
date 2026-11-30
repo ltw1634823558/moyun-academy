@@ -2,6 +2,20 @@
   "kp_id": "D3.14.12.001",
   "sections": [
     {
+      "title": "概念：管道是什么、由哪几部分组成",
+      "body": "两个进程要传一串字节，用临时文件要落盘、要清理、还会持久化；用共享内存要自己做同步与生命周期管理。管道（pipe）提供另一条路：内核里一块缓冲加一对 fd，写端进、读端出，内核顺带做阻塞与唤醒——写满就把写者挡住，读空就把读者挡住，进程退出时对象自动回收。它解决的问题是「进程之间单向传数据流，并且自带背压」。\n\n最小构成五件：内核 pipe 对象（一块带读写指针的环形缓冲，加上真正搬字节的内存页）；两个 fd（读端、写端），各自指向一个打开文件描述；缓冲容量（本机实测 4096 字节，Linux 默认 65536 字节，可用 fcntl 的 F_SETPIPE_SZ 调到上限 1 MB）；等待队列与阻塞语义（默认阻塞，设 O_NONBLOCK 之后写满变成 EAGAIN 或 BlockingIOError）；关闭语义（所有写端关闭后，读端读到 0 字节即 EOF）。\n\n边界：方向是单向的——pipe 对象本身没有「读方向 / 写方向」字段，方向完全由两个 fd 的打开方式强制，所以它是半双工，要双向就得用两条 pipe 或 socketpair；缓冲只有一份、容量很小，写者很快被节流，这既是背压也是吞吐天花板；不可 seek、读不出历史，没被读走的字节只活到 fd 关闭；Windows 上匿名管道的 st_dev / st_ino / st_nlink 全是 0，不能用 inode 判断「两个 fd 是否同一条管道」（那是 Linux 才有的信息）；管道只在本机，不跨机器。\n\n最小例子：os.pipe() 拿到 fd 3 与 4；fstat(r) 的 st_mode 是 0o10000，即 S_ISFIFO 为 True、S_ISREG 为 False（它确实不是普通文件）；把写端设成非阻塞后连续写 4096 字节的块，第 1 次成功（累计 4096 字节），第 2 次立刻抛 BlockingIOError，随后读回正好 4096 字节；dup(r) 得到 fd 5，close(5) 之后原 fd 照样把剩下的数据读出来。",
+      "tips": [
+        "管道容量不是越大越好：4 KB 意味着写者很快被读者节流，这既是背压也是性能天花板，吞吐要靠更大的写入块而不是更大的缓冲。",
+        "st_ino 在 Windows 上恒为 0，判断两个 fd 是否同一对象要用「关闭 dup 后原 fd 是否仍可用」这类行为验证，别只看 fstat。",
+        "管道读不出历史：没读走的数据只活到进程关闭 fd 为止，日志类需求必须自己落盘。"
+      ],
+      "pitfalls": [
+        "以为管道是文件，于是用 lseek 回退或重复读——管道不可 seek，第二次读只会读到后面新来的字节。",
+        "在 Windows 上靠 st_ino 去重连接（「同一个 inode 就是同一路数据」），结果所有管道 ino 都是 0，全部被当成同一条。",
+        "把 r 和 w 当成「两个方向」传给下游函数，调用方先传错一次就直接 OSError errno 9，报错文本只有 Bad file descriptor，看不出是参数顺序问题。"
+      ]
+    },
+    {
       "title": "一个 pipe 是 4096 字节内核缓冲加一对 fd",
       "body": "`os.pipe()` 返回 `(r, w)`，两个 fd 指向内核里同一个 pipe 对象（file 结构 + 一个缓冲）。实测 `fstat(r)` 的 mode 是 0o10000：`S_ISFIFO=True`、`S_ISREG=False`，它不是普通文件，读不到「历史内容」，只有此刻还在缓冲里的字节。\n\n容量实测 4096 字节：把写端设成非阻塞，连续写 4096 字节的块，第 1 次成功、第 2 次抛 `BlockingIOError`，随后读回正好 4096 字节。也就是说任何时刻管道里只装得下 4 KB，而这份缓冲只有一份——这是半双工的物理基础，不是接口层的礼貌约定。\n\n`dup(r)` 拿到 fd 5，close 掉 dup 不影响原 fd，数据照样读得出来。可见 fd 只是进程 fd 表里的下标：删一个下标不等于销毁对象，内核对象的生命周期跟着「还剩几个打开者」走。顺带一个坑：Windows 上 `st_dev/st_ino/st_nlink` 全是 0，别用 inode 判断「两个 fd 是不是同一个管道」，那是 Linux 才有的信息。\n\n这个对象本身没有方向字段，方向完全由两个 fd 的打开方式强制：r 只能 read，w 只能 write。写错端的结果是 `OSError` errno 9（EBADF，实测 write 读端、read 写端都是 9），不是数据流反了——半双工在这里是硬约束。",
       "code": "import os, stat\n\nr, w = os.pipe()\nst = os.fstat(r)\nprint(\"[1] fds=%d,%d mode=%o FIFO=%s REG=%s\"\n      % (r, w, st.st_mode, stat.S_ISFIFO(st.st_mode), stat.S_ISREG(st.st_mode)))\n# [1] fds=3,4 mode=10000 FIFO=True REG=False\nprint(\"[2] st_dev=%d st_ino=%d st_nlink=%d\" % (st.st_dev, st.st_ino, st.st_nlink))\n# [2] st_dev=0 st_ino=0 st_nlink=0        (win32 没有 inode 号)\n\nd = os.dup(r)\nprint(\"[3] dup fd=%d same file object=%s\" % (d, os.fstat(d).st_ino == st.st_ino))\nos.close(d)                                # 关掉 dup，原 fd 不受影响\n\nos.set_blocking(w, False)\ntotal = blocks = 0\ntry:\n    while True:\n        total += os.write(w, b\"x\" * 4096)\n        blocks += 1\nexcept BlockingIOError:\n    pass\nprint(\"[4] capacity=%d bytes, full 4096-byte writes=%d, blocked on write #%d\"\n      % (total, blocks, blocks + 1))       # capacity=4096, writes=1, blocked on #2\n\nos.set_blocking(w, True)\nos.set_blocking(r, False)\nback = 0\ntry:\n    while True:\n        b = os.read(r, 65536)\n        if not b:\n            break\n        back += len(b)\nexcept BlockingIOError:\n    pass\nprint(\"[5] read back=%d\" % back)           # 4096\nos.close(r); os.close(w)",

@@ -2,6 +2,20 @@
   "kp_id": "D3.5.4.001",
   "sections": [
     {
+      "title": "概念：重试与幂等设计是什么、由哪几部分组成",
+      "body": "① 解决什么问题：网络把「到底执行了几次」变得不可观测。客户端看到超时，只证明响应没回来，不证明请求没到；「请求已提交」与「响应在路上丢了」之间隔着一个已经落库的副作用。幂等设计就是把这个缺口填上：让同一个请求重发任意多次，与只执行一次的最终效果完全相同。\n\n② 最小构成：幂等键（idempotency key，客户端为「这一次业务意图」生成的唯一串，所有重试复用同一个）+ 去重存储（带唯一索引的表，或 Redis 的 SET NX）+ 结果快照（第一次执行的结果要存下来，重放时原样返回）+ 有效期（TTL，必须覆盖客户端最大重试窗口）+ 状态机（pending / done，处理「第一次还在跑、第二次就来了」的并发重放）。再往外一层是重试策略本身：超时时间、指数退避、抖动、最大次数、只对可重试的错误重试。\n\n③ 边界：幂等只对同一个键生效——两个不同键的同内容请求，在业务上就是两笔；只读接口天然幂等，写接口不天然；「至少一次」投递无法在网络层取消，只能在应用层用幂等收敛成「恰好一次的效果」；幂等键的登记必须与业务写入同库（最好同事务），否则「业务写了、键没记」照样重复。TTL 短于重试窗口时，过期之后的重放会被当成新请求，第二次扣款就出现在第 25 小时。反过来，不能重试的错误（参数非法、余额不足这类 4xx）重试只会放大问题，还把重试预算用光。\n\n④ 一个最小例子：一次 100 元转账，客户端生成键 `ord-7`，请求超时后重试 1 次。带键时：第 1 次写入账本 1 条 100，响应丢失；第 2 次带同一个 `ord-7` 到达，去重表命中，返回第 1 次的结果快照，账本仍是 1 条，total=100。不带键时：两条记录，total=200，而用户只点了一次。代价是每次写请求多一次去重查询和一行会过期的记录；TTL 设 86,400 秒（24 小时），客户端最大重试窗口 300 秒，留了 288 倍余量。",
+      "tips": [
+        "重试的前置条件是幂等，不是「更健壮的习惯」：先有键和去重表，再谈退避与次数。",
+        "键的来源必须稳定：由客户端为「一次业务意图」生成并在所有重试里复用；服务端每次重试新生成一个键，等于没做。",
+        "TTL 必须大于客户端最大重试窗口（本例 86,400 秒对 300 秒，288 倍余量），过期早于重试就前功尽弃。"
+      ],
+      "pitfalls": [
+        "把「重试 3 次」当可靠性方案：不带幂等键的重试是把一次失败变成三次副作用，转账场景就是重复扣款。",
+        "去重表与业务表不同库、不同事务：业务提交成功而去重登记失败，下一次重放照样执行，账上出现两笔。",
+        "对 4xx 参数类错误也重试：请求本身没改，重试只是把同一个错误重复 N 次，还把重试预算耗光。"
+      ]
+    },
+    {
       "title": "超时只是个未知数：重试之前先数清服务端执行了几次",
       "body": "客户端看到的超时只证明**响应没回来**，不证明请求没到；这两件事之间隔着一个已经提交的副作用。\n\n下面这段把一次转账拆成「服务端已写账」和「响应在路上丢了」两半。实测 `[A]`：第 1 次请求已经写进 ledger，客户端只收到 TimeoutError 然后重试，第 2 次拿到 `200 OK`——客户端认为成功，服务端账上是 `[100, 100]`，`total=200`，而用户只点了一次。加上幂等键 `ord-7` 走同一条时间线 `[B]`，第 2 次被认成重放，返回 `200 OK (replay, no side effect)`，ledger 只剩 `[100]`。\n\n所以幂等不是「更健壮的编程习惯」，而是重试的**前置条件**：网络的不确定性和重试的再执行乘在一起就是重复扣款。代价也具体——每次写请求多一次去重表查询，以及一张必须过期的表；TTL 要覆盖客户端最大重试窗口，过期早于重试，第 25 小时的重放照样扣第二次。",
       "code": "LEDGER = []\n\ndef server(amount, attempt, key=None, seen=None):\n    if key is not None:\n        if key in seen:\n            return \"200 OK (replay, no side effect)\"\n        seen.add(key)\n    LEDGER.append(amount)                       # side effect already committed\n    if attempt == 1:\n        raise TimeoutError(\"response lost\")      # the client only sees a timeout\n    return \"200 OK\"\n\ndef client(amount, use_key):\n    seen = set()\n    for attempt in range(1, 4):\n        key = \"ord-7\" if use_key else None\n        try:\n            return server(amount, attempt, key, seen), attempt\n        except TimeoutError:\n            print(f\"  attempt {attempt}: timeout -> retry\")\n    return \"gave up\", 3\n\nprint(\"intent: transfer 100 exactly once\")\nprint(\"[A] no idempotency key\")\nres, n = client(100, False)\nprint(f\"  client saw {res} at attempt {n}\")\nprint(f\"  server ledger {LEDGER} total={sum(LEDGER)}\")\n\nLEDGER.clear()\nprint(\"[B] with idempotency key ord-7\")\nres, n = client(100, True)\nprint(f\"  client saw {res} at attempt {n}\")\nprint(f\"  server ledger {LEDGER} total={sum(LEDGER)}\")",

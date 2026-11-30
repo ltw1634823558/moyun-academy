@@ -2,6 +2,20 @@
   "kp_id": "D1.12.006.001",
   "sections": [
     {
+      "title": "概念：状态管理是什么、由哪几部分组成",
+      "body": "① 解决什么问题。组件的 `state` 是私有的。跨组件共享一份数据，土办法有三条：props 一路往下传、事件一路往上抛、或者挂到模块级变量上。前两条在层级一深就变形：中间 5 层组件全变成搬运工，加一个字段要改 6 处签名；第三条没有生命周期，测试与请求之间互相污染。三条都缺同一样东西——**唯一的源**：购物车在两个组件各存一份，谁真谁假说不清，调试时也看不到「现在全局是什么」。状态管理把数据本体、修改规则、取用入口收进一个单例访问的盒子，让「有几份」这件事从约定变成结构。\n\n② 最小构成。四件东西：\n- **`state`**：数据本体，响应式，全应用只有这一份。\n- **`getters`**：由 `state` 派生的只读值，等价于 store 里的 `computed`，带缓存。\n- **`actions`**：唯一允许改 `state` 的函数，可以异步，也是埋点、日志、错误上报的落点。\n- **容器**：`defineStore(id, ...)` 定义一张图纸，`useStore()` 在任意位置拿到同一个实例（惰性创建，只建一次）。\n职责：`state` 存，`getters` 算，`actions` 改，容器保证「只有这一份」。调试器能按动作回放，靠的是改动都经过 `action`；服务端渲染能按请求隔离，靠的是容器可以重建。\n\n③ 边界。store 是应用级、不是组件级：只在一个组件里用的临时状态塞进去，等于给全局加了一份没人清理的脏数据，还会被别的页面意外读走。`getters` 不能有副作用（同 `computed`）。`action` 可以调别的 store，但两个 store 互写对方 `state` 就成环，一次改动来回触发。多请求环境（服务端渲染）必须每个请求 `createPinia()` 一次：模块级单例会被多个请求共享，A 用户的数据会漏进 B 用户的响应。它也不是数据库：刷新即丢，要持久化得自己写。\n\n④ 最小例子。`cart` store 里 `items` 2 条，单价 100 与 250、数量 2 与 1，`getter total` 算出 450。两个组件各调 1 次 `useStore()`，拿到同一个对象（引用相等）。组件 A 调 1 次 `addItem`（新增条目单价 20、数量 1），`items` 变 3 条、`total` 变 470；组件 B 一行代码没改，下一轮渲染就读到 470，两个组件各重渲染 1 次。若退回「各存一份本地数组」，A 的数字是 470、B 还是 450，差值 20，而且永远不会自己收敛。",
+      "tips": [
+        "只在一个组件用的状态别进 store：store 是应用级的，放进去就默认全应用可见、可改。",
+        "改状态一律走 `action`，调试器才有动作可回放；直接改 `state` 也能生效，但时间线里只剩一团匿名变更。",
+        "服务端渲染时每个请求 `createPinia()` 一次，模块级单例会跨请求共享，用户数据会串。"
+      ],
+      "pitfalls": [
+        "把 `getters` 写成有副作用：算几次由读取方决定，请求数会随界面的读法漂移。",
+        "两个 store 互相写对方 `state`：成环之后轻则重复渲染，重则无限循环。",
+        "把 store 当数据库：刷新即丢，误以为存在里面的东西会持久化。"
+      ]
+    },
+    {
       "title": "defineStore 只造工厂，useStore() 才造实例",
       "body": "`defineStore('cart', setup)` 返回的是**工厂**，不是 store。真正创建发生在第一次 `useCartStore()`：它在当时的 pinia 容器里按 id 查，没有就执行 setup 并存下来，有就直接返回。所以创建时机由「谁先用到」决定，而不是由「谁 import 了」决定——这两者差别很大：模块被 import 十次也只建一个 store，SSR 里也不会因为模块级单例把上一个请求的数据带进下一个请求。\n\n这条规则有个直接后果：**不同组件、不同页面调用 `useXxxStore()` 拿到的是同一个对象**，于是 Header 里改的购物车 Sidebar 立刻能读到，不需要 props 一层层往下传。代价同样来自这里——人人拿到的是同一份，谁都能改，写坏一处就是全站坏；所以约定比工具管用：状态尽量只由 action 改，组件只读。\n\n想确认到底共享没有，别猜，比较两次调用的返回值是否 `===`。",
       "code": "// 本机无 Vue 运行时，以下为纯 JS 机制演示（node 实跑）\n// 极简 pinia：defineStore 只登记定义并返回工厂，useXxxStore() 才真正创建实例\n\nconst definitions = new Map();      // id -> setup 函数：只有定义，没有状态\nconst registry = new Map();         // 一个 app 容器内：id -> 唯一实例\nlet createdCount = 0;\n\nfunction defineStore(id, setup) {\n  definitions.set(id, setup);\n  return function useStore() {      // 返回的是工厂，不是 store 本身\n    if (!registry.has(id)) {        // 第一次调用才创建，并挂进容器\n      registry.set(id, { $id: id, ...setup() });\n      createdCount++;\n    }\n    return registry.get(id);        // 之后每次都拿同一个对象\n  };\n}\n\nconst useCartStore = defineStore('cart', () => ({\n  items: [],\n  add(item) { this.items.push(item); },   // action 就是普通方法\n}));\n\n// 两个组件，互相没有父子关系，都没接 props\nconst headerRender = () => 'Header 看到 ' + useCartStore().items.length + ' 件';\nconst sidebarRender = () => 'Sidebar 看到 ' + useCartStore().items.length + ' 件';\n\nconsole.log('1) 定义完但没人调用：创建次数 =', createdCount, '，容器大小 =', registry.size);\nconsole.log('2)', headerRender());\nconsole.log('3)', sidebarRender());\nconsole.log('4) 创建次数 =', createdCount, '，两次 useStore 是同一对象 =', useCartStore() === useCartStore());\n\nuseCartStore().add('键盘');          // 只在一个地方改\nconsole.log('5)', headerRender(), '|', sidebarRender());\n\n// 实跑输出：\n// 1) 定义完但没人调用：创建次数 = 0 ，容器大小 = 0\n// 2) Header 看到 0 件\n// 3) Sidebar 看到 0 件\n// 4) 创建次数 = 1 ，两次 useStore 是同一对象 = true\n// 5) Header 看到 1 件 | Sidebar 看到 1 件",

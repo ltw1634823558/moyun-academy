@@ -2,6 +2,20 @@
   "kp_id": "D1.8.008.001",
   "sections": [
     {
+      "title": "概念：Go 上下文（context）是什么、由哪几部分组成",
+      "body": "① 解决什么问题。一个请求进来，穿过 5 层调用、分叉到 3 个 goroutine 去查库调下游。同时有三个需求：用户 200 毫秒后点取消，3 个 goroutine 得一起停下，不能继续写半成品；下游只给 3 秒预算，超时要统一返回；日志要带同一个 trace id。三件事都得「沿调用树下传」并「一起生效」。自己在参数里塞 bool 加 map，很快会长出两套互不兼容的取消协议，也没人负责把取消传到子 goroutine。\n\n② 最小构成。Context 是接口，4 个方法：Deadline() 报有无截止时间、Done() 返回取消即关闭的通道、Err() 报为什么结束、Value(key) 取请求域元数据。落地是三类节点：**取消节点**，cancelCtx 记着 done channel 与 children 表，cancel() 只关自己的 done、再遍历 children 逐个取消，所以取消沿树递归；**超时节点**，timerCtx 在它之上挂 1 个定时器，到点自动 cancel；**值节点**，valueCtx 是单链表，一个 key 一层，查值沿链回溯。\n\n③ 边界。Value 只装请求域元数据（trace id、租户、认证主体），业务参数走显式形参；创建子 ctx 就欠一次 cancel()，不调用就一直挂在父的 children 表里；ctx 必须第一个参数显式传；传 nil 不等于「不需要取消」；Deadline 只发信号，不 select Done 就等于没设。\n\n④ 最小例子。`ctx, cancel := context.WithTimeout(parent, 3*time.Second)` 给这次请求 3 秒预算，多 1 个定时器与 1 条父子关系。3 秒内返回就 defer cancel()，定时器与子节点当场释放。若第 2 秒父 ctx 被取消，Err() 返回 context.Canceled；撑到第 3 秒则是 DeadlineExceeded——同一次结束，2 个不同原因。",
+      "tips": [
+        "ctx 永远第一个参数、名字就叫 ctx；需要取消就在创建它的那一层 defer cancel()。",
+        "判「已经结束了吗」看 ctx.Err()；判「要不要马上停」用 select 里的 <-ctx.Done()。",
+        "存 trace id 这类值用未导出类型当 key：`type ctxKey struct{}`，避免和别的包撞 key。"
+      ],
+      "pitfalls": [
+        "WithCancel/WithTimeout 之后不调 cancel：子 ctx 一直挂在父的 children 表上，泄漏就是这样攒出来的。",
+        "把 ctx 塞进 struct 字段，或用 nil 表示「不需要取消」：前者断掉取消链，后者取 Done 时 panic。",
+        "以为设了 WithTimeout 就会被中断：不 select Done、不查 Err，超时只是一封没人读的信。"
+      ]
+    },
+    {
       "title": "取消树：cancel 关掉自己这一支，再往后代递归",
       "body": "**`context` 的取消关系是一棵树，不是一个开关。** `WithCancel(parent)` 新建一个只属于这次派生的节点，登记进 `parent` 的子集合，返回 `(ctx, cancel)`。`cancel()` 关闭**这个节点自己的** `Done()` channel，再对每个子节点递归做同样的事。\n\n规则因此是单向的：**父取消 → 全部后代取消；子取消 → 父和兄弟毫无察觉**——被取消的节点 `Err()` 返回 `context.Canceled`，它的父仍是 `nil`。\n\n`Done()` 返回的 channel **只被 close、从不被写入**，所以 `<-ctx.Done()` 等到的是「关闭事件」而不是值，这正好给出广播语义；代价是 `Err()` **只说「为什么结束」，不说「谁结束的」**。",
       "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"time\"\n)\n\nfunc waitDone(label string, ctx context.Context) {\n\t<-ctx.Done() // 阻塞到本节点或任一祖先被取消\n\tfmt.Printf(\"%s 的 Done 已关闭，err=%v\n\", label, ctx.Err())\n}\n\nfunc main() {\n\troot, cancelRoot := context.WithCancel(context.Background())\n\ta, cancelA := context.WithCancel(root)\n\tb, cancelB := context.WithCancel(root)\n\tdefer cancelB()\n\n\tgo waitDone(\"a\", a)\n\tgo waitDone(\"b\", b)\n\ttime.Sleep(20 * time.Millisecond)\n\n\tcancelA() // 只取消 a 这一支\n\ttime.Sleep(20 * time.Millisecond)\n\tfmt.Println(\"a.Err() =\", a.Err())\n\tfmt.Println(\"b.Err() =\", b.Err())       // 兄弟节点不受影响\n\tfmt.Println(\"root.Err() =\", root.Err()) // 父节点不受影响\n\n\tcancelRoot() // 取消根节点，后代全部结束\n\ttime.Sleep(20 * time.Millisecond)\n\tfmt.Println(\"b.Err() =\", b.Err())\n}\n\n// 预期输出（依据 context 包文档：取消自父向子单向传播，Err 返回 Canceled）\n//   a 的 Done 已关闭，err=context canceled\n//   a.Err() = context canceled\n//   b.Err() = <nil>\n//   root.Err() = <nil>\n//   b 的 Done 已关闭，err=context canceled\n//   b.Err() = context canceled",

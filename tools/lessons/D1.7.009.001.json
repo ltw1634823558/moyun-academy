@@ -2,6 +2,19 @@
   "kp_id": "D1.7.009.001",
   "sections": [
     {
+      "title": "概念：注解与反射是什么、由哪几部分组成",
+      "body": "注解与反射合起来解决的是「代码之外还要有结构化信息，而且这些信息要在编译期或运行期被读到」。没有注解，路由、校验、序列化规则只能写成字符串约定或配置文件，与代码各走各的；没有反射，框架就无法按名字创建对象、调用方法，每个类都得手写一份适配代码。\n\n最小构成四件：\n\n1. **注解类型** `@interface`：一组可带默认值的元素，本质是一个接口，`@Foo(x = 1)` 产生的是一个代理对象。\n2. **元注解**：`@Retention` 定它活到哪一层（`SOURCE` 只给编译器、`CLASS` 进 class 文件但运行期读不到、`RUNTIME` 才进得了 `getAnnotations()`）、`@Target` 定能贴在哪、`@Inherited` 定能否被继承。\n3. **处理器**：编译期注解处理器（APT，生成代码或直接报错）与运行期扫描器，注解本身从不执行。\n4. **反射入口**：`Class<T>` 拿到类，`getDeclaredMethods()` 与 `getDeclaredField()` 拿成员，`Method.invoke()` 调用，`Field.setAccessible(true)` 撬开 private。\n\n边界：注解是元数据，不配处理器就什么也不发生；`CLASS` 保留策略的注解在运行期完全读不到，这是「加了注解没生效」最常见的原因；JDK 17 起模块系统会拒绝打开未导出的包，`setAccessible(true)` 直接抛 `InaccessibleObjectException`。\n\n最小例子：1000 万次调用，直接调用约 1.4 至 2.1 纳秒一次，`Method.invoke` 约 18 至 21 纳秒一次，差十倍以上；读 private 字段要先 `setAccessible(true)`，对 JDK 内部类则直接失败。",
+      "tips": [
+        "写注解先定 `@Retention(RUNTIME)`，再写处理器；否则一切都是空转。",
+        "把反射调用放进热路径前先测量：每次 `invoke` 都有参数装箱、访问检查与栈帧适配的开销。",
+        "能上 `MethodHandle` 或 `LambdaMetafactory` 就别裸用 `Method.invoke`。"
+      ],
+      "pitfalls": [
+        "以为贴上 `@NotNull` 就等于校验：字段一路跑到 `toString` 打出 `name=null`，一次异常都没有。",
+        "把 `@Override` 当成行为开关：它只让编译器在你写错签名时报错，运行期不存在。"
+      ]
+    },
+    {
       "title": "保留策略决定注解活到哪一层：SOURCE / CLASS / RUNTIME",
       "body": "自定义注解不写 `@Retention` 时，编译器给你的是 `CLASS`。这不是保守设定，是默认值——`RetentionPolicy` 这个枚举全域只有三个常量：实跑 `Arrays.toString(RetentionPolicy.values())` 打出 `[SOURCE, CLASS, RUNTIME]`，想写 `RETAIN` 会得到 `IllegalArgumentException: No enum constant java.lang.annotation.RetentionPolicy.RETAIN`。常见记忆错误是把它和 `RUNTIME` 记混，或者以为 `RETAIN` 也是合法值。\n\n三档的差别不是「记不记得住」，而是注解在哪一层被丢掉：`SOURCE` 编完就没，`CLASS` 写进 .class 文件但 JVM 加载时不读，只有 `RUNTIME` 能被反射看到。实测最能说明问题：同一份代码把四个注解同时挂在一个类上——`@TagSource`、`@TagClass`、一个不写 Retention 的 `@TagDefault`、还有 `@TagRuntime`。`Service.class.getAnnotations()` 返回的数组长度是 **1**，里面只有 `@Main.TagRuntime(\"r\")`；另外三个 `getAnnotation(...)` 全部返回 `null`。\n\n注意是**静默 null**，不是抛异常。这就是「注解加了却没生效」最常见的形态：扫描器遍历一遍，一个都不匹配，日志干干净净，功能就是不工作。\n\n用 `javap -v` 看字节码能把这层丢弃过程看得一清二楚：RUNTIME 的注解落在 `RuntimeVisibleAnnotations` 段里；CLASS 的（包括上面那个不写 Retention 的 `TagDefault`）落在 `RuntimeInvisibleAnnotations` 段——它确实存进了文件，但运行期不可见；SOURCE 的那个连常量池都没进，整个 class 文件里 grep `TagSource` 的匹配次数是 0。\n\n所以给自定义注解补上 `@Retention(RetentionPolicy.RUNTIME)` 不是仪式感，它是「反射能读到它」的唯一前提。反过来说，纯编译期用的注解（比如给 APT 读的）就该主动标 `SOURCE`，省掉字节码体积和运行期噪音。",
       "code": "import java.lang.annotation.*;\nimport java.lang.reflect.*;\nimport java.util.Arrays;\n\npublic class Main {\n    @Retention(RetentionPolicy.SOURCE)  @interface TagSource  { String value(); }\n    @Retention(RetentionPolicy.CLASS)   @interface TagClass   { String value(); }\n    @interface TagDefault { String value(); }                       // 不写 = 默认 CLASS\n    @Retention(RetentionPolicy.RUNTIME) @interface TagRuntime { String value(); }\n\n    @TagSource(\"s\") @TagClass(\"c\") @TagDefault(\"d\") @TagRuntime(\"r\")\n    static class Service {}\n\n    public static void main(String[] a) {\n        System.out.println(\"反射读到的注解个数: \" + Service.class.getAnnotations().length);\n        for (Annotation an : Service.class.getAnnotations()) System.out.println(\"  -> \" + an);\n        System.out.println(\"TagRuntime -> \" + Service.class.getAnnotation(TagRuntime.class));\n        System.out.println(\"TagClass   -> \" + Service.class.getAnnotation(TagClass.class));\n        System.out.println(\"TagDefault -> \" + Service.class.getAnnotation(TagDefault.class));\n        System.out.println(\"TagSource  -> \" + Service.class.getAnnotation(TagSource.class));\n        System.out.println(\"RetentionPolicy 只有: \" + Arrays.toString(RetentionPolicy.values()));\n        try { RetentionPolicy.valueOf(\"RETAIN\"); }\n        catch (IllegalArgumentException e) { System.out.println(\"valueOf(\\\"RETAIN\\\") -> \" + e.getMessage()); }\n    }\n}",

@@ -2,6 +2,20 @@
   "kp_id": "D3.8.4.001",
   "sections": [
     {
+      "title": "概念：TCP 三次握手的报文顺序是什么、由哪几部分组成",
+      "body": "要解决的是「两端互不信任、又都不知道对方初始序号时，怎么确认双向都通」。三次握手不是礼仪，而是一条依赖链：每条报文要先读到上一条的字段，才能填自己的字段；顺序错了不是「慢一点」，是有字段没处来。\n\n最小构成三件：① 序号（ISN，initial sequence number，双方的初始序号，`SYN` 会占掉一个序号，所以后续要 +1）；② 标志位（flags，`SYN`=0x02、`ACK`=0x10，组合成 `SYN+ACK`=0x12）；③ 状态机（客户端与服务端各自的 CLOSED/SYN_SENT/SYN_RCVD/ESTABLISHED，报文一条条喂进去才转态）。三条报文真正产出的只有两个数：`x` 和 `y`。\n\n边界：依赖是硬的——SYN 新建 `x`、无输入；SYN+ACK 要填 `ack=x+1`，必须先读到 `x`，同时新建 `y`；第三步 ACK 要写出 `seq=x+1`、`ack=y+1`，必须同时读到 `x` 与 `y`。6 种排列里只有 1 种成立。三步也是下界：它只要 1 个往返（RTT，round-trip time）就能发数据，四步方案要 2 个。判别只能靠 flag 位与「SYN 占一个序号」的 +1，少一位、差一个 1 都是另一条路径。\n\n最小例子：给每个方向加 30 ms 单程时延，三次握手时客户端 61.0 ms 就能发数据（1 个 RTT）、服务端 91.1 ms 建立（1.5 个 RTT）；换成四步（第二步只回 SYN、两边各补一条），客户端要 121.8 ms（2 个 RTT），服务端仍是 91.1 ms。",
+      "tips": [
+        "把三条报文写成三个函数：每条只声明自己新建哪些字段、必须读到哪些字段，顺序就唯一了。",
+        "判别只看两处：flag 位（0x02 / 0x12 / 0x10）与 SYN 占位带来的 +1，`ack=x+1` 里的 +1 不是笔误。",
+        "`connect()` 返回时第三次 ACK 已由内核发出：本机环回实测 189~363 µs 返回，此时服务端连 `accept()` 都还没调用。"
+      ],
+      "pitfalls": [
+        "以为「握手完成」等于应用可读写：`accept()` 返回时连接早就是 ESTABLISHED，四元组也已固定。",
+        "把第二步的 ACK 位漏掉：报文条数变了但最终两端仍能建立，看起来「没问题」，其实走的是另一条路径。",
+        "以为第三步丢失两端都会回退：客户端发完 ACK 就转态，只有服务端停在 SYN_RCVD 干等。"
+      ]
+    },
+    {
       "title": "每一步吃的是上一步吐出来的那个字段：6 种排列只有 1 种成立",
       "body": "把三条报文当成三个函数：每条只声明自己**新建哪些字段**、**必须读到哪些字段**。SYN 新建客户端 ISN（x），无输入；SYN+ACK 要填 `ack=x+1`，必须先读到 x，同时新建服务端 ISN（y）；第三步 ACK 要写出 `seq=x+1`、`ack=y+1`，必须同时读到 x 和 y。\n\n这个依赖是可数的：三条报文的全排列共 6 种，只有 `SYN -> SYN+ACK -> ACK` 能做到「每次要读的字段都已在前面的报文里出现过」，其余 5 种都在某一跳卡死。\n\n更值得记的是「漏第三步」那一行：三个字段全齐，字段检查器放行，可服务端永远停在 SYN_RCVD——第三步**不生产任何新字段**，它唯一的作用是让服务端的 `snd_una` 从 y 前进到 y+1。所以字段依赖只证明了 1->2，2->3 靠的是状态推进。这正是线上「客户端说连上了、服务端说没有连接」的根源。",
       "code": "import itertools\n\n# 每条报文只声明两件事：produce = 这条报文新造出来的字段；consume = 必须先拿到的字段\nMSG = {\n    \"SYN\":     {\"produce\": {\"isn_c\"},          \"consume\": set()},\n    \"SYN+ACK\": {\"produce\": {\"isn_s\", \"ack_c\"}, \"consume\": {\"isn_c\"}},\n    \"ACK\":     {\"produce\": set(),              \"consume\": {\"isn_c\", \"isn_s\"}},\n}\nORDER = (\"SYN\", \"SYN+ACK\", \"ACK\")\n\ndef dry_run(order):\n    have, lack = set(), []\n    for name in order:\n        miss = sorted(MSG[name][\"consume\"] - have)\n        if miss:\n            lack.append((name, miss))\n        have |= MSG[name][\"produce\"]\n    return lack\n\nprint(\"--- all 6 permutations of the 3 messages ---\")\nvalid = 0\nfor perm in itertools.permutations(ORDER):\n    lack = dry_run(perm)\n    if lack:\n        detail = \" ; \".join(\"%s needs %s\" % (n, \",\".join(f)) for n, f in lack)\n        print(\"[FAIL] %-22s %s\" % (\" -> \".join(perm), detail))\n    else:\n        valid += 1\n        print(\"[OK]   %-22s every consume is already produced\" % (\" -> \".join(perm),))\nprint(\"permutations=%d  valid=%d\" % (len(list(itertools.permutations(ORDER))), valid))\n\nprint(\"--- drop one message, keep field closure ---\")\nfor drop in ORDER:\n    keep = [m for m in ORDER if m != drop]\n    lack = dry_run(keep)\n    have = set().union(*(MSG[m][\"produce\"] for m in keep))\n    state = \"missing_field\" if lack else \"fields_ok_but_protocol_stuck\"\n    print(\"drop %-8s %-16s %-28s have=%s\" % (drop, \" -> \".join(keep), state, \",\".join(sorted(have))))\n\nprint(\"--- ack arithmetic: SYN occupies one sequence number ---\")\nx, y = 1000, 2000\nprint(\"step1 SYN     seq=%d\" % x)\nprint(\"step2 SYN+ACK seq=%d ack=%d  (ack = x+1, confirms the SYN byte)\" % (y, x + 1))\nprint(\"step3 ACK     seq=%d ack=%d  (seq = x+1, ack = y+1)\" % (x + 1, y + 1))\nfor wrong in (x, x + 1):\n    print(\"if step2 ack written as %d: confirmed bytes=%d  (should be %d)\" % (wrong, wrong - x, 1))",

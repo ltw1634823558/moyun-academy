@@ -2,6 +2,20 @@
   "kp_id": "D3.14.14.001",
   "sections": [
     {
+      "title": "概念：同步原语是什么、由哪几部分组成",
+      "body": "同步原语要解决的是两个问题：互斥与顺序。多个执行流要改同一份数据，得保证同一时刻只有一个能进临界区；一个执行流要等另一个完成某件事，得有一条可靠的等待/唤醒路径。线程之间共享地址空间，进程之间不共享（各自一套页表），这点差别直接决定了两者开销的数量级。\n\n一把锁的最小构成是三部分：一个可被原子改写的状态字（用户态的一个 32 位/64 位整数，靠 CAS 或 cmpxchg 这类原子指令改，全程不进内核）；一条等待队列（内核里的等待链表，Windows 上是 keyed event 或命名信号量对象）；一条唤醒路径（释放时若队列非空，要陷入内核把等待者标成可运行）。线程锁的这三样都躺在同一块进程内存里，fast path 一条原子指令就结束；进程锁则把状态放进内核对象，每次 acquire 都要经一次系统调用把「内核里的计数」减一。\n\n边界在于竞争程度：无竞争时线程锁根本不进内核，一旦有人等上来，它也要走 slow path——睡进等待队列、被调度器换出、唤醒后再抢，成本立刻从几十纳秒跳到微秒级。所以「线程同步比进程同步便宜」的前提永远是「无竞争」。进程锁不是「更慢的线程锁」，而是结构上必须经内核，因为两边地址空间互不相认，共享不了那把原子字。此外它不跨机器；自旋只在临界区比一次调度还短时划算，否则是白烧 CPU；死锁、优先级反转、加锁顺序都随这套结构一起上门。\n\n一个最小例子：本机 Python 3.12 / Windows 11 实测，空循环 0.012 µs/次；threading.Lock 的 acquire+release 0.078 µs，with 语句 0.127 µs；multiprocessing.Lock 0.383 µs。扣掉循环基线，进程锁每次多付 0.370 µs，10 万次就是 37 ms——这就是一次内核调用的价钱。反过来说，若 10 个线程真在同一把锁上排队，每次都要进出内核，单次成本会从 0.078 µs 涨到 1~2 µs 量级（一次上下文切换本身约 2~5 µs），那时两者的差距就基本消失了。",
+      "tips": [
+        "测锁先测空循环：解释器循环本身就有 0.012 µs，不减掉基线会把差距算错一个数量级。",
+        "看「有没有进内核」比看「线程还是进程」更能预测开销：跨进程同步天生带一次系统调用。",
+        "临界区里不要放 IO 或长计算，锁的价值只在于保护那几行内存操作。"
+      ],
+      "pitfalls": [
+        "在无竞争场景测得线程锁便宜，就断言高竞争下也便宜——第二个线程一等到，差距立刻消失甚至反转。",
+        "用 multiprocessing.Lock 保护高频小操作（比如每写一个计数就加锁），37 ms/10 万次的开销全是内核调用。",
+        "以为进程锁能跨机器：它只在同一内核里有效，跨主机必须换网络协议与分布式锁。"
+      ]
+    },
+    {
       "title": "线程锁是用户态的一段代码，进程锁是一次系统调用",
       "body": "无竞争时 `threading.Lock` 根本不进内核：CPython 的锁走的是原子操作 fast path，抢到了就直接返回，代价只是几条指令。`multiprocessing.Lock` 不一样——它在 Windows 上创建的是命名信号量，`acquire` 必须 `WaitForSingleObject`，`release` 必须 `ReleaseSemaphore`，每一次都是一次内核调用。\n\n实测（本机 python 3.12 / Windows 11）：空循环 0.012 us/op；`threading.Lock` 的 acquire+release 0.078 us/op，只比空循环贵 6.5 倍；`with lock:` 版本 0.127 us/op；`multiprocessing.Lock` 0.383 us/op，是线程版的 4.9 倍，扣掉循环基线每次多花 0.370 us——这就是一次系统调用的价。\n\n所以「线程同步比进程同步便宜」不是玄学，是**有没有进内核**。但要注意前提是「无竞争」：一旦第二个线程真的等上来，线程锁也会走 slow path 阻塞、交给调度器，那时两者的差距会迅速缩小。",
       "code": "import threading, time\nfrom multiprocessing import Lock as ProcessLock\n\ndef bench(label, fn, n):\n    t0 = time.perf_counter()\n    fn(n)\n    t1 = time.perf_counter()\n    per = (t1 - t0) / n * 1e6\n    print(\"%-24s %6d ops -> %.3f us/op\" % (label, n, per))\n    return per\n\nN = 200000\ntl = threading.Lock()\n\ndef empty(n):\n    for _ in range(n):\n        pass\n\ndef thread_lock(n):\n    a, r = tl.acquire, tl.release\n    for _ in range(n):\n        a()\n        r()\n\ndef thread_with(n):\n    for _ in range(n):\n        with tl:\n            pass\n\npl = ProcessLock()\n\ndef proc_lock(n):\n    a, r = pl.acquire, pl.release\n    for _ in range(n):\n        a()\n        r()\n\nbase = bench(\"empty loop\", empty, N)\nt_cost = bench(\"threading.Lock\", thread_lock, N)\nbench(\"threading.Lock + with\", thread_with, N)\np_cost = bench(\"multiprocessing.Lock\", proc_lock, 20000)\nprint(\"process/thread %.1fx ; process minus baseline %.3f us\"\n      % (p_cost / t_cost, p_cost - base))",

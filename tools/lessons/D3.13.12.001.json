@@ -2,6 +2,20 @@
   "kp_id": "D3.13.12.001",
   "sections": [
     {
+      "title": "概念：异步 IO 的作用是什么、由哪几部分组成",
+      "body": "① 解决什么问题：网络与磁盘的响应是毫秒到秒级，CPU 干活是纳秒级，差六个数量级。同步调用在等数据时会把整条线程挂住：CPU 占用是 0，可栈、寄存器现场、调度实体全被占着，不能拿去服务下一个连接——并发数就被线程数钉死。异步 IO 把「等」从线程里抽出来交给内核的就绪通知，让一条线程照看成千上万个「还没好」的连接。\n\n② 最小构成：四件。\n- 非阻塞 fd 加就绪通知机制：epoll（Linux）、kqueue（BSD/macOS）、IOCP（Windows 完成端口）。语义是「先登记我关心哪个事件，有动静再叫我」，而不是「反复问我好了没」。\n- 一个事件循环：把 fd 注册进去、取就绪列表、调度对应的回调或协程。\n- 可等待对象加回调队列：`await` 把控制权交回循环，结果到达时回调把协程重新排进就绪队列。\n- 状态机或续体：一次 IO 拆成「发起 → 挂起 → 就绪 → 恢复」，中间状态必须由框架保存（协程帧或回调闭包）。\n\n③ 边界：异步省的是**等待**，不是**计算**。它不加快单次请求——单连接延迟一点没变，收益只在并发连接数上：1 万个连接各等 100 ms，同步要 1 万个线程（默认 8 MB 栈，虚拟地址 80 GB 起），异步只要 1 条循环线程加 1 万个 socket 对象（几 MB）。三条硬边界：一是循环里只要出现一次阻塞调用（`time.sleep`、同步驱动、CPU 大循环），所有连接一起停；二是 CPU 型任务在异步里没有并行度，多核要靠多进程或线程池；三是异步不增加下游容量——下游只有 4 个连接，上游开 1 万并发只是把排队搬到了连接池门口。\n\n④ 一个最小例子：本机 20 个请求，服务端每个请求 `sleep(50 ms)` 再回。同步版每个请求独占一条线程等满 50 ms，20 个排队走完，总耗时 1.03 s；异步版把「等」交给循环，同样 20 个请求 0.06 s 全部完成，而且全程只有 1 条线程（用 `threading.get_ident()` 收集过，只有一个 id）。再叠一层：把 4 个协程里的 `asyncio.sleep` 换成 `time.sleep(0.2)`，本该 0.20 s 收工的任务实测 0.80 s，正好 4×200 ms——阻塞调用把并发就地打回串行。",
+      "tips": [
+        "异步的收益按「连接数 × 等待时长」算，不按「单次延迟」算：单连接延迟一点没变。",
+        "事件循环里只放非阻塞调用，阻塞的一律丢给 `asyncio.to_thread()`。",
+        "写 `asyncio.sleep` 而不是 `time.sleep`：前者让出循环，后者卡住整条线程。"
+      ],
+      "pitfalls": [
+        "在 async 函数里调同步 IO 驱动：一条 200 ms 的查询把排队的每个请求都推后 200 ms，监控上只看到「接口变慢」。",
+        "认为异步能加速 CPU 密集任务：它只搬走等待，计算还得靠进程。",
+        "只加并发不限流：下游连接池只有 4 个，上游 1 万并发只是把排队搬到池子门口。"
+      ]
+    },
+    {
       "title": "阻塞等待的那 50 毫秒，线程是被占死的",
       "body": "同步 `recv()` 在数据没到时不会返回，内核把这个线程挂进等待队列并交出 CPU，所以 CPU 占用看起来是 0——但**线程被占住了**：栈、寄存器现场都在，不能拿去服务下一个连接。20 个请求排队走完花了 **1.03 s**，因为每个请求都要独占一个线程等满 50 ms，谁也没法插队。\n\n异步把\"等\"从线程里抽了出来：事件循环先把 fd 注册进 epoll/IOCP，`await` 一执行就把控制权交回循环，线程立刻去处理别的连接，数据到达时内核用就绪事件唤醒它。同样 20 个请求，**0.06 s** 全部完成，而且整个过程只用了 **1 个线程**（代码里用 `threading.get_ident()` 收集过，只有一个 id）。\n\n这里能看出异步 IO 的边界：它省的是**等待**，省不了计算。收益在并发连接数上——1 万个连接各等 100 ms，同步要 1 万个线程（默认 8 MB 栈，虚拟内存 80 GB 起），异步只要 1 个循环线程加 1 万个 socket 对象（几 MB）。省下的是内存和上下文切换。",
       "code": "import asyncio, socket, socketserver, threading, time\n\nDELAY = 0.05\nN = 20\n\nclass Handler(socketserver.BaseRequestHandler):\n    def handle(self):\n        self.request.recv(16)\n        time.sleep(DELAY)\n        self.request.sendall(b\"ok\")\n\nserver = socketserver.ThreadingTCPServer((\"127.0.0.1\", 0), Handler)\nserver.daemon_threads = True\nport = server.server_address[1]\nthreading.Thread(target=server.serve_forever, daemon=True).start()\n\ndef blocking_get():\n    s = socket.create_connection((\"127.0.0.1\", port))\n    s.sendall(b\"ping\")\n    s.recv(16)\n    s.close()\n\nt0 = time.perf_counter()\nfor _ in range(N):\n    blocking_get()\nt_sync = time.perf_counter() - t0\n\nids = set()\n\nasync def async_get():\n    ids.add(threading.get_ident())\n    r, w = await asyncio.open_connection(\"127.0.0.1\", port)\n    w.write(b\"ping\")\n    await w.drain()\n    await r.readexactly(2)\n    w.close()\n    await w.wait_closed()\n\nasync def main():\n    await asyncio.gather(*(async_get() for _ in range(N)))\n\nt0 = time.perf_counter()\nasyncio.run(main())\nt_async = time.perf_counter() - t0\n\nprint(\"N=%d  delay=%.2f s\" % (N, DELAY))\nprint(\"blocking client %.2f s   (1 thread, one request at a time)\" % t_sync)\nprint(\"asyncio  client %.2f s   (%d thread, %d in flight)\" % (t_async, len(ids), N))\nprint(\"speedup         %.1fx\" % (t_sync / t_async))\nserver.shutdown()",

@@ -2,6 +2,20 @@
   "kp_id": "D1.13.003.001",
   "sections": [
     {
+      "title": "概念：表单处理是什么、由哪几部分组成",
+      "body": "① 解决什么问题。浏览器提交表单时，把用户填的东西编码成一段文本随请求发出，PHP 在请求开始时解析成 `$_GET` 与 `$_POST` 两个超全局。这段文本完全由客户端生成：字段可以多、可以少、可以重复、可以是数组、可以夹带文件。于是「拿到值」和「信任值」是两件不同的事，把两者混成一件就是表单类漏洞的起点——直接拿 `$_POST['age']` 入库，得到的可能是字符串 `\"17\"`，可能是键根本不存在时的 `null`，也可能是攻击者塞进来的千万字符。表单处理要管的是一条链路：编码 → 解析 → 校验 → 使用 → 回显。\n\n② 最小构成。五件东西：\n- **`method`**：`GET` 把字段放进 URL（可分享、有长度上限、非幂等操作不能用），`POST` 放进请求体。\n- **`enctype`**：默认 `application/x-www-form-urlencoded`；上传文件必须是 `multipart/form-data`，否则 `$_FILES` 是空数组。\n- **解析结果**：`$_POST` 是按字段名索引的数组；同名多值以最后一个为准，写成 `tags[]` 才得到数组。\n- **校验层**：存在性（`isset` 与 `array_key_exists`，后者能区分「没传」与「传了 null」）、类型（`filter_var`）、范围与枚举、CSRF 令牌。\n- **回显与重定向**：校验失败带着错误回填；成功后 303 跳转，避免刷新重复提交。\n职责：`method` 决定字段去哪，`enctype` 决定怎么编码，超全局只提供**原始输入**，校验决定能不能用，回显决定用户看到什么。\n\n③ 边界。`$_POST` 里的值永远是字符串或数组，没有任何一个是 `int`；单选框没选就不出现键；`$_POST` 与 `php://input` 互斥——读了一次 `php://input`，`$_POST` 可能变空。校验不是转义的替代品：CSRF 令牌证明请求来自本站，XSS 是输出侧转义，两者都不在「校验层」里。金额与 ID 一律在入口层转换并判错，别指望弱模式的类型声明兜底，它会把 `\"abc\"` 变成 0。它也不管「该不该显示」：表单字段名、枚举值属于产品约定，不是安全边界。\n\n④ 最小例子。4 个字段 `name`、`email`、`age`、`tags[]`。提交后 `$_POST` 有 4 个键；`age` 是字符串 `\"17\"`（不是 17），校验通过后强转成 17；`name` 传了空串，`isset` 为 `true` 但 `trim` 后长度为 0，判定失败 1 处、回显 1 条错误，其余 3 个字段不用重填；`tags` 一个没勾时该键不存在，`count($_POST['tags'] ?? [])` 得 0。全部通过后 303 跳转 1 次，入库时 `age + 1` 得 18。",
+      "tips": [
+        "`$_POST` 里没有数字：`age` 是 `\"17\"`，在入口层转换并判错，别把字符串一路往里传。",
+        "失败回填、成功 303 跳转；成功页直接渲染 `$_POST` 会让刷新重复提交一次。",
+        "上传必须 `enctype=\"multipart/form-data\"`，否则 `$_FILES` 是空数组，而且不会有任何报错。"
+      ],
+      "pitfalls": [
+        "直接拿 `$_POST['age']` 入库：没校验时可能是 `\"abc\"`、可能是 `null`、可能是 100 万字符。",
+        "用 `isset` 判断复选框：没勾选时键根本不存在，把「没传」与「值为空」混成一件事。",
+        "先读 `php://input` 再读 `$_POST`：两者互斥，`$_POST` 可能整个变空。"
+      ]
+    },
+    {
       "title": "$_POST 里没有数字，只有字符串",
       "body": "用户在 `<input type=\"number\" name=\"qty\">` 里填 3，提交后 `$_POST['qty']` 拿到的是**字符串** `\"3\"`。前端 min、required 只管体验，攻击者一条 curl 就能发任意内容，包括 `qty[]=1` 把值变成**数组**——期待字符串的地方收到 array，PHP 8 的 strlen() 抛 TypeError。\n\n所以第一步不是「过滤有害字符」，而是**按格式接受**：`is_string()` 拦住数组，`filter_var()` 配 `FILTER_VALIDATE_INT` 加 min_range，判断只写 `=== false`——`0` 和 `\"0\"` 都合法，写成 `if (!$qty)` 会把 0 当错误吞掉。\n\n黑名单永远漏：strip_tags、addslashes 挡不住编码变形和新标签，还会弄脏合法数据。枚举用 `in_array(..., true)`，标识符用全锚定正则——能穷举的穷举，不能穷举的定格式。",
       "code": "// 本机无 PHP 工具链，以下为规范推导，未经实跑\n<?php\ndeclare(strict_types=1);\n\n$raw = $_POST['qty'] ?? null;\nif (!is_string($raw)) {                  // qty[]=1 会变成数组，先拦结构\n    exit('参数结构非法');\n}\n\n$qty = filter_var($raw, FILTER_VALIDATE_INT, [\n    'options' => ['min_range' => 1, 'max_range' => 99],\n]);\nif ($qty === false) {                    // 0 合法，绝不能写 if (!$qty)\n    exit('数量必须是 1~99 的整数');\n}\n\n$sort = $_POST['sort'] ?? '';\n$allowed = ['price_asc', 'price_desc', 'newest'];\nif (!in_array($sort, $allowed, true)) {  // 严格比较，白名单枚举\n    $sort = 'newest';\n}\n\n$sku = $_POST['sku'] ?? '';\nif (!preg_match('/^[A-Za-z0-9_-]{1,32}$/D', $sku)) {   // 全锚定，D 拒尾随换行\n    exit('SKU 格式非法');\n}\n\nvar_dump($qty);                          // int(3)，已经是整数",

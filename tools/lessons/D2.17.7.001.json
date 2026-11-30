@@ -2,6 +2,20 @@
   "kp_id": "D2.17.7.001",
   "sections": [
     {
+      "title": "概念：元组解包赋值是什么、由哪几部分组成",
+      "body": "交换两个变量的值，看起来需要一个临时变量：不先存一份，第一句赋值就把另一份旧值覆盖了。**`a, b = b, a` 把这件事压成一句**，靠的是两个机制：右边的 `b, a` 先求值成一个**元组（tuple，定长、不可变的有序序列）**，左边再按位置**解包（unpacking，把一个可迭代对象的元素按位置分给多个目标）**。要解决的问题就是：不引入临时变量、也不靠异或技巧，让赋值不发生覆盖。\n\n最小构成三件：**① 右侧表达式**，先整体求值，得到一个可迭代对象；**② 左侧目标序列**，可以是名字、下标 `arr[i]`、属性 `obj.x`，个数必须与右侧元素个数相等（或用 `*rest` 星号目标吸收多余）；**③ 顺序**，取值全部完成之后才开始绑定。`dis` 让这个顺序看得见：`a, b = b, a` 的字节码是两条 `LOAD_FAST`（取值）全排在两条 `STORE_FAST`（赋值）之前，实测 2 取 + 2 存。\n\n边界三类。**个数不等**抛 `ValueError: not enough values to unpack`；**右侧只迭代一次**，所以右边放生成器也合法，但不能指望它被遍历两遍；**目标是下标或属性**时，左侧容器的引用先取好，`arr[i], arr[j] = arr[j], arr[i]` 与变量交换同理成立。对照 C / Java 必须写临时变量；异或法虽然省一格变量，却要求两个值类型相同，且 `a == b` 时会把两者一起清零。\n\n`a = 1`、`b = 2`，执行 `a, b = b, a` 后 `a = 2`、`b = 1`；三变量轮转 `a, b, c = b, c, a` 把 `1,2,3` 变成 `2,3,1`，64 组输入全对，而顺次写 `a = b; b = c; c = a` 只对 4 组；两变量上「顺次赋值」在 25 组输入里只有 5 组看起来是对的（`a == b` 的那些），其余全部把两个名字写成同一个值。",
+      "tips": [
+        "右边先整体求值：`a, b = b, a` 是「取两个旧值 → 再绑两个名字」，不是两条赋值。",
+        "个数必须对上；不确定就用星号目标 `a, *rest = seq`。",
+        "异或交换在 `a == b` 时把两个变量都清零，别当通用技巧。"
+      ],
+      "pitfalls": [
+        "把 `a, b = b, a` 背成「语言特判的交换」，于是以为 `a, b = f(a), f(b)` 里求值顺序无关紧要——实际按左到右求值。",
+        "解开包个数不等（`a, b = [1,2,3]`）抛 `ValueError`，被外层 `except` 吞掉后误判成别的问题。",
+        "用 `a = b; b = a` 当交换，两个名字最后指向同一个值。"
+      ]
+    },
+    {
       "title": "两件事，不是一件事：先求值成元组，再解包赋值",
       "body": "`a, b = b, a` 常被当成一个「交换动作」，实际是两件事：**右边先求值**（`b, a` 先取出两个当前值组成元组 `(b, a)`），**左边再解包赋值**（第一项绑 `a`，第二项绑 `b`）。两步之间没有赋值，所以覆盖 `a` 不影响准备给 `b` 的值 —— 这是它不需要临时变量的全部原因。\n\n`dis` 让这件事可数：`a, b = b, a` 的字节码里两条 `LOAD_FAST`（取值）全排在两条 `STORE_FAST`（赋值）之前，实测 2 取 + 2 存；3.12 编译器还消掉了中间元组（没有 `BUILD_TUPLE`）。换成显式变量 `t = (b, a)` 再解包，`BUILD_TUPLE 2` 与 `UNPACK_SEQUENCE 2` 就露出来了。\n\n对照 `a = b; b = a`：指令是 `LOAD b, STORE a, LOAD a, STORE b`，第一个 STORE 在第二个 LOAD 之前。**差别不在长短，而在「所有取值是否都在第一次赋值之前」。**",
       "code": "import dis\n\ndef swap_unpack(a, b):\n    a, b = b, a\n    return a, b\n\ndef swap_explicit(a, b):\n    t = (b, a)          # 显式建元组：编译器消不掉\n    a, b = t\n    return a, b\n\ndef swap_seq(a, b):\n    a = b\n    b = a\n    return a, b\n\ndef ops(fn):\n    \"\"\"只保留与「取值 / 建元组 / 赋值」相关的指令名。\"\"\"\n    keep = {\"LOAD_FAST\", \"STORE_FAST\", \"BUILD_TUPLE\", \"UNPACK_SEQUENCE\"}\n    return [i.opname for i in dis.get_instructions(fn) if i.opname in keep]\n\nfor fn in (swap_unpack, swap_explicit, swap_seq):\n    print(fn.__name__, ops(fn))\n\n# 1) 解包版：两条 LOAD 全部排在两条 STORE 之前 —— 先取完值，再赋值\nseq = ops(swap_unpack)[:4]          # 去掉结尾 return a, b 的那组指令\nassert seq == [\"LOAD_FAST\", \"LOAD_FAST\", \"STORE_FAST\", \"STORE_FAST\"], seq\nassert \"BUILD_TUPLE\" not in seq      # 3.12 的编译器把中间元组优化掉了\n\n# 2) 显式元组：机制暴露出来\nseq2 = ops(swap_explicit)\nassert \"BUILD_TUPLE\" in seq2 and \"UNPACK_SEQUENCE\" in seq2, seq2\n\n# 3) 顺次赋值：第一个 STORE 出现在第二个 LOAD 之前\nseq3 = ops(swap_seq)[:3]\nassert seq3 == [\"LOAD_FAST\", \"STORE_FAST\", \"LOAD_FAST\"], seq3\n\nprint(\"unpack  : 取值 %d 次，赋值 %d 次，取值全在赋值之前\"\n      % (seq.count(\"LOAD_FAST\"), seq.count(\"STORE_FAST\")))\nprint(\"seq-assn: 第一个 STORE 紧跟第一个 LOAD，b 的旧值在被读之前就被覆盖\")\n",

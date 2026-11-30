@@ -2,6 +2,20 @@
   "kp_id": "D3.14.13.001",
   "sections": [
     {
+      "title": "概念：共享内存是什么、由哪几部分组成",
+      "body": "共享内存要解决的问题是「两个进程怎么把大量字节交给对方」。默认路径（管道、socket、普通文件）都要求内核当中间人：数据先被拷进内核缓冲，再从内核缓冲拷出来，而且每送一块就要进一次内核（系统调用，即用户态代码请求内核代替它执行特权操作的那道门）。数据越大、消息越碎，这两笔账越贵。共享内存把「内核替你搬」换成「两边各拿一个指针指着同一块物理内存」，拷贝次数从两次降到零，只剩写入方对自己那页的一次写。\n\n它的最小构成是四件东西：一是物理页框（page frame，内存按 4 KiB 一页管理，内核用 struct page 记账）；二是每个参与者页表里的一项页表项（PTE，Page Table Entry，负责把虚拟地址翻译成物理页框号，并带读写与共享标志位）；三是一个能找到这段内存的名字——POSIX 的 shm_open 会在 /dev/shm 下造一个文件当招牌，System V 用 shmget 的键值，匿名共享则用 fork 之前 mmap 出来的 fd；四是一个同步原语（信号量、futex 或管道），因为页表共享只保证「看得见」，不保证「看见的是已经写完的」。\n\n边界也很硬：只在同一台机器、同一个内核里成立，页表项跨不过网络；共享的是页而不是变量，所以必须传偏移（offset）而不是指针，因为同一物理页在两个进程里映射到的虚拟地址往往不同；它不带自动同步，也不带自动回收——POSIX 命名段要 shm_unlink，System V 段要 ipcrm，忘了就永久留在 /dev/shm 里；匿名映射活不过进程退出；另一方的进程崩溃时留在共享内存里的锁需要 robust mutex 之类机制兜底。\n\n一个最小例子：128 MiB 缓冲，管道一端写一端读耗时 0.0443 s，折合 3.03 GB/s；同机一次纯 memcpy 0.0111 s，折合 12.09 GB/s——把两次拷贝换成一次就快 4 倍。共享内存连中间那一趟都省了：这 128 MiB 是 32768 个 4 KiB 页，写者只写自己的页，读者按偏移直接读，传递 8 字节的一条消息只需一次内存写加一次同步，没有任何拷贝。反过来，若共有 100 万条 8 字节消息，省下的拷贝微不足道，真正的成本是 100 万次同步（每次 0.1~1 µs 就是 0.1~1 s），这正是共享内存在「小消息高频」场景下反而不如批量走管道的理由。",
+      "tips": [
+        "先量 memcpy 做基线，再看别的路子是它的几倍；倍数才是要解释的东西，绝对值会被机器主频骗。",
+        "共享内存的读写在两个进程里必须用同一套偏移和布局，把布局写死成显式结构（字段、偏移、长度），别指望两边各自算。",
+        "同步原语（信号量/互斥量）的开销可能远超拷贝本身：消息小于一两百字节时，先怀疑同步次数，而不是拷贝。"
+      ],
+      "pitfalls": [
+        "以为共享内存「零成本」：页表建立、缺页、以及每次同步都要钱，小消息场景下它可能比管道更慢。",
+        "把本地指针直接写进共享结构：同一物理页在另一进程里是另一个虚拟地址，指针过去就是野地址。",
+        "忘记 shm_unlink / ipcrm，段名泄漏在 /dev/shm，重启也不会自动清理，跑久了连新段都建不出来。"
+      ]
+    },
+    {
       "title": "pipe 把同一份数据搬了两趟",
       "body": "`read` / `write` 的开销不在函数调用，而在数据被搬几趟：`write` 把用户缓冲拷进内核（page cache 或管道缓冲），`read` 再从内核拷出来。一次「发送」= 两次拷贝 + 两次系统调用。实测 128 MB：pipe 一端写、一端读，用时 0.0443 s（3.03 GB/s）；同一台机上一次纯 memcpy 128 MB 只要 0.0111 s（12.09 GB/s）。比值 3.99——管道跑一趟等于四次纯拷贝的时间，比「两次拷贝」的理论下限还多一倍。\n\n多出来的那一倍来自两处：每发一块就要进一次内核（参数检查、权限检查、碰内核数据结构），以及一次 1 MB 的 `write` 在管道里塞不下，被内核切成多段、写者还得等读者取走。\n\n把这条账记住：**任何经过内核缓冲区的 IPC，成本 = 2 × 拷贝 + 系统调用次数**。共享内存要回答的正是最后那个问题——能不能一次都不拷。",
       "code": "import os, shutil, tempfile, threading, time\n\nMB = 1024 * 1024\nSIZE = 128 * MB\nd = tempfile.mkdtemp(prefix=\"cp_\")\ntry:\n    src = bytearray(SIZE)\n    dst = bytearray(SIZE)\n    dst[:] = src                       # 预热：先把页建好，别把缺页算进来\n    t0 = time.perf_counter()\n    dst[:] = src                       # 一次纯内存拷贝\n    t1 = time.perf_counter()\n    one_copy = t1 - t0\n\n    r, w = os.pipe()\n    chunk = b\"x\" * MB\n    def pump():\n        for _ in range(SIZE // MB):\n            os.write(w, chunk)\n        os.close(w)\n    t0 = time.perf_counter()\n    t = threading.Thread(target=pump)\n    t.start()\n    got = 0\n    while True:\n        b = os.read(r, MB)\n        if not b:\n            break\n        got += len(b)\n    t.join()\n    t1 = time.perf_counter()\n    os.close(r)\n    pipe_s = t1 - t0\n\n    print(\"one 128MB copy     : %.4f s -> %.2f GB/s\" % (one_copy, SIZE / one_copy / 1e9))\n    print(\"pipe 128MB through : %.4f s -> %.2f GB/s (recv %d bytes)\" % (pipe_s, got / pipe_s / 1e9, got))\n    print(\"pipe / one copy    : %.2f\" % (pipe_s / one_copy))\nfinally:\n    shutil.rmtree(d, ignore_errors=True)",

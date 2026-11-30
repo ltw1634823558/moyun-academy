@@ -2,6 +2,20 @@
   "kp_id": "D3.3.1.001",
   "sections": [
     {
+      "title": "概念：TCP/IP 分层模型是什么、由哪几部分组成",
+      "body": "不同厂商的网卡、不同介质的链路、不同的寻址方式要能在同一个互联网上互通，通信软件就不能把自己和某一种硬件绑死。分层给出的办法是：把「比特怎么送到隔壁设备」「包怎么跨网段找到目的地」「字节怎么可靠有序地交给进程」「业务语义谁来定义」这四件互相独立的事切开，每一层只依赖下一层提供的接口。于是换网卡、换路由策略、换传输算法，都不必重写上面的应用。\n\n最小构成是四层。网络接口层（链路层）负责同一网段内一跳的交付，用 MAC 地址（网卡出厂固化的 48 位硬件地址）寻址，以太网帧头 14 字节；网际层（IP 层）负责跨网段寻址与逐跳转发，IPv4 头 20 字节，只承诺「尽力而为」，丢了不管、乱了不管；传输层（TCP/UDP）负责端到端，用 16 位端口号区分进程，TCP 头 20 字节；应用层（HTTP、DNS、SSH）负责业务语义。层与层之间只有封装与解封装两个动作：发的时候逐层加头，收的时候逐层剥头，同层才互相对话。\n\n边界要划清楚。分层是职责模型，不是进程结构：一次 socket 调用里四层都跑在同一个进程里，没有四个线程可找。它也不保证层间互不窥探——NAT（网络地址转换）要改写端口、防火墙要看传输层头、负载均衡要看到应用层头，这叫层渗透，是工程现实而非违规。分层也不解释真实收发路径上的全部环节：一个 HTTP 请求还要靠 ARP（把 IP 地址问成 MAC 地址的解析协议）找到下一跳的硬件地址、靠路由表选出口、可能还要过 NAT 改写地址，这些属于模型之外的装配细节。分层同样不负责性能与安全，它只规定谁该承担什么。\n\n最小例子：浏览器发出一个 GET /a 请求，请求头约 300 字节、请求体 0 字节，网线上出现的是 14 + 20 + 20 + 300 = 354 字节的数据帧。链路 MTU（最大传输单元）取常见的 1500 字节，减掉 IP 头 20 与 TCP 头 20，MSS（最大段长度）就是 1460 字节，也就是一个 TCP 段最多运 1460 字节应用数据，超了必须切成多段。",
+      "tips": [
+        "算任何开销之前先记住 40：IPv4 头 20 加 TCP 头 20，这是每个段固定要付的成本。",
+        "排障按层向上走：先看 ARP 与 MAC、再看路由与分片、再看端口与重传、最后才看报文内容，能少走很多弯路。",
+        "看到层渗透不要惊讶：NAT、防火墙、反向代理都在跨层读字段，这正是它们会破坏端到端语义的根源。"
+      ],
+      "pitfalls": [
+        "把分层当成物理隔离，以为 TCP 完全不知道 IP 地址：TCP 的伪首部校验和就必须算上源与目的 IP。",
+        "以为四层对应四个线程或四个进程，排障时去找不存在的线程栈。",
+        "拿 MSS 当 MTU 用：分片判断与吞吐估算会同时算错。"
+      ]
+    },
+    {
       "title": "封装是可以称重的：每层加多少字节，少一个字段会怎样",
       "body": "封装是可以称重的：以太网头 14 字节、IPv4 头 20 字节、TCP 头 20 字节，一个 TCP 段落在网线上固定先付 40 字节；MTU 1500 减掉这 40 就是 MSS 1460，它决定 TCP 一次最多运多少应用字节。\n\n**载荷越小，头越亏**：1 字节载荷要发 41 字节，头占 97.6%；1460 字节载荷头只占 2.7%。10 Mbps 上每包 1 字节只有 30488 B/s（链路的 2.4%），每包 1460 字节能跑 1216667 B/s（97.3%）。高频小包吃掉链路，现场却常被误判成服务端慢。\n\n**每个字段都在防一件具体的事**：端口——没有它，内核无法把字节分给正确进程，一个 IP 只能对应一个进程；序号与确认号——没有它，丢包后无法定位丢的是哪一段，也无法去重；校验和——没有它，位翻转的包会被当成正确数据交给应用；TTL——没有它，路由环路里的包永远在转。\n\n**字段宽度就是上限**：total_length 16 位，单包最大 65535 字节；data offset 4 位，TCP 头最大 60 字节，选项只剩 40 字节。给 IP 一个 3000 字节的段，会被切成 1480+1480+40（共 3060 字节），丢一片就整段重传。",
       "code": "import struct\n\ndef tcp_header(src, dst, seq, ack, flags, win):\n    off_flags = (5 << 12) | flags          # 数据偏移 5 个 32 位字 = 20 字节\n    return struct.pack('!HHIIHHHH', src, dst, seq, ack, off_flags, win, 0, 0)\n\nh = tcp_header(49152, 80, 1000, 2000, 0x002, 65535)\nprint('tcp_header_bytes', len(h), 'hex', h.hex())\nsrc, dst, seq, ack, of, win = struct.unpack('!HHIIHH', h[:16])\nprint('src_port %d dst_port %d data_offset_words %d window %d' % (src, dst, of >> 12, win))\n\nmtu, ip_h, tcp_h = 1500, 20, 20\nprint('mtu', mtu, 'mss', mtu - ip_h - tcp_h)\nfor payload in (1, 100, 500, 1460):\n    wire = ip_h + tcp_h + payload\n    print('payload %4d -> wire %4d bytes, header share %.1f%%' % (payload, wire, 40 * 100.0 / wire))\n\nlink = 10_000_000\nfor payload in (1, 1460):\n    pps = link / 8 / (40 + payload)\n    print('10Mbps payload %4d: %8.0f packets/s -> %8.0f B/s (%.1f%% of link)'\n          % (payload, pps, pps * payload, pps * payload / (link / 8) * 100))\n\ndef fragments(seg_len, mtu=1500):\n    room = mtu - 20\n    out, left = [], seg_len\n    while left > room:\n        out.append(room)\n        left -= room\n    out.append(left)\n    return out\n\nplan = fragments(3000)\nprint('tcp_segment 3000 -> frag_payloads', plan, 'wire_bytes', sum(20 + n for n in plan))\nprint('tcp data_offset max', (1 << 4) - 1, 'words -> header cap', ((1 << 4) - 1) * 4, 'bytes')",

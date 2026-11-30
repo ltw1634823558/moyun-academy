@@ -2,6 +2,20 @@
   "kp_id": "D3.3.9.001",
   "sections": [
     {
+      "title": "概念：拥塞控制算法是什么、由哪几部分组成",
+      "body": "发送方看不到网络中间有多堵，只能靠信号推断。若不加节制地发，瓶颈路由器的队列一溢出，丢包率就飙升，共享这条链路的连接一起退化，这就是拥塞崩溃。拥塞控制让每条流试探性地加速、在拥堵信号出现时后退，用「加性增、乘性减」的方式逼近可用带宽，并让同一瓶颈上的多条流大致分摊容量。\n\n最小构成是一个状态变量、两条规则、一个信号源。变量是 cwnd，即拥塞窗口，单位是字节或 MSS 数。经典 Reno 的增长规则：慢启动阶段每收到一个 ACK 加 1 MSS，等价于每 RTT 翻倍；cwnd 到达 ssthresh（慢启动阈值）后转入拥塞避免，每 RTT 只加 1 MSS。回退规则：三个重复 ACK 触发快速重传并进入快速恢复，cwnd 减半；重传超时则 cwnd 归 1 个 MSS 从头再来。信号源决定算法的代际：Reno 与 CUBIC 把丢包当拥塞信号，BBR 改用实测带宽与最小 RTT 建模，DCTCP 与 ECN 靠路由器打标记而不靠丢包。\n\n边界：拥塞控制只管「发多快」，不管「发给谁、值不值得发」，也不解决接收端慢，那是流量控制。它分不清丢包原因：随机误码、无线链路丢包与真拥塞在 Reno 眼里一样，一律减半，这正是 BBR 在有损链路与长肥管道上流行的原因。它也不保证公平：RTT 不同、算法不同的多条流混跑时，抢占比例会明显不均，这也是多租户环境里要按连接限速的原因。\n\n最小例子：100 Mbps、RTT 40 ms 的链路，带宽时延积 BDP 等于 100 Mbps 乘 0.04 秒等于 500 KB，MSS 1460 时约 342 个 MSS。慢启动从 10 个 MSS 起每 RTT 翻倍：10、20、40、80、160、320，用 5 个 RTT 走到 320 个 MSS；紧接着一次丢包让 cwnd 减半到 171 个 MSS，约 250 KB，吞吐从约 100 Mbps 掉到约 50 Mbps，之后靠拥塞避免每 RTT 加 1 个 MSS 慢慢爬回来。",
+      "tips": [
+        "先量 BDP 再判断是不是拥塞控制的问题：BDP 大而窗口小，问题在流量控制而不在算法。",
+        "长肥管道与无线链路上优先试 BBR，别在 Reno 的减半逻辑上反复调参。",
+        "看 ss -ti 里的 cwnd、ssthresh、rtt 与 retrans 计数，比看平均带宽更快定位阶段。"
+      ],
+      "pitfalls": [
+        "把丢包一律当拥塞：链路误码导致的丢包用减半处理，吞吐会被无谓砍掉一半。",
+        "以为调大初始 cwnd 就能提速：只在短连接上有收益，长连接的主要成本在慢启动与恢复。",
+        "多条不同算法的流混跑时按单流经验估容量：BBR 与 CUBIC 共存会互相抢占。"
+      ]
+    },
+    {
       "title": "cwnd 藏在发送端内存里，报文上只剩一个 16 位窗口",
       "body": "拥塞控制的全部输出，最后都落到 TCP 首部的一个字段上：**16 位窗口（window）**。接收方在每个 ACK 里回填自己还能收多少字节（rwnd），发送方把在途字节数压在 `min(cwnd, rwnd)` 之内。注意谁发什么：**cwnd 是发送方自己算的，报文里没有这个字段**，接收方发 rwnd，发送方拿它和自己的 cwnd 取小，抓包只能看到 cwnd 生效后的在途字节数。\n\n为什么必须补一个 Window Scale 选项：16 位封顶 65535。套上吞吐 = 窗口 / RTT，RTT 100 ms 时 64240 字节的窗口只值 5.14 Mbit/s（代码末行实测打印），千兆链路大半带宽用不上。于是 SYN 里双方各带一个 Window Scale 选项约定左移位数；代码里 shift=7，同一个 64240 被解释成 8222720 字节（7.84 MiB），100 ms 下上限变成 657.8 Mbit/s。少了这个选项，窗口就永远卡在 64 KB。\n\n其余选项同理，缺一个都有代价：没有 MSS 选项，对端按默认 536 字节切段，一个 1460 字节的段被拆成三份；没有 SACK permitted，丢一个段只能整窗重传。而选项本身还要 `doff` 配合——8 字节选项把首部从 20 撑到 28 字节，doff 必须写 7，写错对端就把选项字节当载荷解析。",
       "code": "import struct\n\nMSS_OPT = struct.pack(\"!BBH\", 2, 4, 1460)\nWS_OPT = struct.pack(\"!BBBB\", 3, 3, 7, 0)\n\ndef build(sport, dport, seq, ack, flags, window, options=b\"\"):\n    doff = 5 + len(options) // 4\n    hdr = struct.pack(\"!HHIIHHHH\", sport, dport, seq, ack, (doff << 12) | flags, window, 0, 0)\n    return hdr + options\n\npkt = build(50000, 443, 1001, 2002, 0x02, 64240, MSS_OPT + WS_OPT)\nsport, dport, seq, ack, dofflags, win, csum, urg = struct.unpack(\"!HHIIHHHH\", pkt[:20])\ndoff = dofflags >> 12\nprint(\"len(pkt) =\", len(pkt), \"doff =\", doff, \"header =\", doff * 4, \"bytes\")\nprint(\"sport =\", sport, \"dport =\", dport, \"flags =\", hex(dofflags & 0x1ff))\nprint(\"window field =\", win, \"scale 1<<7 =\", 1 << 7)\neff = win << 7\nprint(\"effective window =\", eff, \"bytes =\", round(eff / 1048576, 2), \"MiB\")\nfor rtt_ms in (20, 100, 200):\n    print(\"RTT\", rtt_ms, \"ms -> cap\", round(eff * 8 / (rtt_ms / 1000) / 1e6, 1), \"Mbit/s\")\nprint(\"no scale:\", win, \"at 100 ms ->\", round(win * 8 / 0.1 / 1e6, 2), \"Mbit/s\")\nprint(\"IW10 =\", 10 * 1460, \"bytes\")",

@@ -2,6 +2,20 @@
   "kp_id": "D3.2.5.001",
   "sections": [
     {
+      "title": "概念：死锁条件是什么、由哪几部分组成",
+      "body": "① 解决什么问题。多个任务各自持有一部分资源，又都在等别人手里那一部分，谁也不放，于是一起永远停在那里。麻烦在于它**不报错**：没有异常、没有日志、CPU 接近 0、接口全超时，从外面看系统「活着但不动」。要能判断、能预防、能定位，就得把一个模糊的「卡住了」压缩成几条可检查的条件。\n\n② 最小构成。死锁的四个必要条件（Coffman 条件），必须**同时**成立才可能死锁：**互斥**——资源一次只能被一个任务占用（打印机、一把锁、一行数据库记录）；**占有且等待**（hold and wait）——已经持有一个资源，同时还在申请另一个，且不释放手里的；**不可剥夺**（no preemption）——资源只能由持有者主动释放，别人不能强行抢走；**循环等待**（circular wait）——存在一个等待环，p1 等 p2 的资源、p2 等 p3 的……pn 又等 p1 的，每个都在等下一个手里的东西。\n这四条的价值是反向的：破掉任意一条，死锁就不可能发生。工程上最容易破的是第四条（给锁编号、统一获取顺序），其次是第二条（一次性申请全部资源，拿不齐就一个都不拿）。\n\n③ 边界。几个容易混的现象要分开：**单线程自死锁**——同一个线程对一把非可重入锁连续 `acquire()` 两次，第二次等的是自己，这同样是循环等待，环长为 1；**活锁**（livelock）——两个线程都在「退让重试」，谁也没卡住，CPU 一直在转，业务就是不前进；**饥饿**（starvation）——某个线程长期抢不到锁，但它不是死锁，别人一释放它就能进。还有**资源分配图**（RAG）：节点是任务和资源，边表示「持有」和「申请」；每类资源只有 1 个实例时，图里有环 ⇔ 死锁，有多个实例时，有环只说明「可能死锁」，还要再判定。线程死锁与进程死锁机制完全相同（同一个等待环），区别只在善后：进程死锁能 `kill -9` 清场，线程死锁会把整个进程一起拖住。\n\n④ 最小例子。两把锁 A、B，两个线程：t1 先拿 A 再等 B，t2 先拿 B 再等 A。t=0.0 t1 拿到 A，t=0.2 t2 拿到 B；随后 t1 申请 B（被 t2 持有）、t2 申请 A（被 t1 持有）——环 A → t1 → B → t2 → A 形成，两个线程永远停在 `acquire` 上。本机实测等 3 秒：完成 0/2，两个线程都还活着，CPU 接近 0。改成两个线程都「先 A 后 B」，同一个 3 秒窗口内 2/2 全部完成（约 0.2 s）——环被破坏，死锁消失。",
+      "tips": [
+        "多把锁的场景先写死一个全局获取顺序（按地址、按层级、按编号），review 时专门看有没有反序。",
+        "拿不到锁时用 `acquire(timeout=1)`：把「永远卡住」变成「1 秒后抛可观测的异常」，日志里留下现场。",
+        "卡死时用 `faulthandler.dump_traceback_later(2.0)` 或 `py-spy dump --pid` 把每个线程的栈打出来，环在哪里一眼可见。"
+      ],
+      "pitfalls": [
+        "以为「反序获取只是理论问题」：它只在双方都拿到第一把时才触发，压测几千次可能一次都不出现，上线高并发后才爆。",
+        "用 `daemon=True` 让卡死的线程随主线程退出：看起来问题消失，实际上那步业务从未执行。",
+        "把「图里有环」直接当成死锁结论：多实例资源下环只是必要条件，会误判。"
+      ]
+    },
+    {
       "title": "四个条件是一条因果链，只有最后一环能靠代码断开",
       "body": "互斥、占有并等待、不可剥夺、循环等待，这四个条件不是并列的四条定义，而是一条因果链的四段：资源本身不可共享（互斥），于是线程只能一份一份地拿（占有并等待），操作系统又不肯从持有者手里强行收回（不可剥夺），最后两个线程互相等着对方手上那份，环就闭合了。\n\n工程上真正能动的是最后一环。互斥由资源性质决定——一段文件写入不能让两个线程同时做。不可剥夺是内核的设计选择——抢占式回收锁会直接破坏临界区的不变量。所以操作点只剩一个：把“谁先拿哪把锁”固定下来。\n\n同一段代码只改获取顺序，实测差距是这样的：两线程分别按 A->B 和 B->A 获取，10 次试验 10 次卡死，耗时 2.05 秒（每次都靠 0.2 秒的 acquire 超时才脱身）；两边都改成 A->B，500 次试验 0 次卡死，1.59 秒跑完。这不是“概率降低”，是结构性消失：顺序一致时，环在拓扑上不可能形成。",
       "code": "# 两个线程两把锁：只改获取顺序，死锁率从 100% 变成 0%\nimport threading\nimport time\n\n\ndef run(n_trials, fixed, timeout=0.2):\n    stuck = 0\n    for _ in range(n_trials):\n        A, B = threading.Lock(), threading.Lock()\n        done = []\n\n        def worker(first, second, tag):\n            first.acquire()\n            time.sleep(0.001)                 # 让对手有时间拿到另一把锁\n            if second.acquire(timeout=timeout):\n                second.release()\n                done.append(tag)\n            else:\n                done.append(\"TIMEOUT:\" + tag)\n            first.release()\n\n        if fixed:                             # 全局锁序：都先 A 后 B\n            t1 = threading.Thread(target=worker, args=(A, B, \"T1\"))\n            t2 = threading.Thread(target=worker, args=(A, B, \"T2\"))\n        else:                                 # 各自按业务需要的顺序\n            t1 = threading.Thread(target=worker, args=(A, B, \"T1\"))\n            t2 = threading.Thread(target=worker, args=(B, A, \"T2\"))\n        t1.start(); t2.start(); t1.join(); t2.join()\n        stuck += any(d.startswith(\"TIMEOUT\") for d in done)\n    return stuck\n\n\nt0 = time.perf_counter()\nbad = run(10, fixed=False)\nprint(\"reversed order: %d / 10 trials deadlocked, %.2fs\" % (bad, time.perf_counter() - t0))\n\nt0 = time.perf_counter()\nbad = run(500, fixed=True)\nprint(\"fixed order   : %d / 500 trials deadlocked, %.2fs\" % (bad, time.perf_counter() - t0))",

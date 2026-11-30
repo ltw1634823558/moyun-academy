@@ -2,6 +2,20 @@
   "kp_id": "D3.14.17.001",
   "sections": [
     {
+      "title": "概念：IO 多路复用是什么、由哪几部分组成",
+      "body": "IO 多路复用要解决的问题是「单线程怎么同时等很多个连接」。阻塞读一次只能盯一个 fd（文件描述符，进程表里代表一个已打开文件的整数下标）；给每个连接开一个线程，空闲时线程照样占着栈、句柄和调度表项，连接数是 N，成本就是 N 份实体。可真正要做的只是在「谁有数据」这件事上等一次。多路复用把「等」从 N 个执行流收成一个。\n\n它的最小构成是三部分：一份被监视的 fd 集合——用户态交一个数组或位图（select 用 fd_set，被 FD_SETSIZE 卡在 1024；poll 用 pollfd 数组；epoll 用内核里的一棵红黑树加一条就绪链表），每一项带关心的事件位（可读、可写、对端关闭）；一个内核侧的登记结构，数据到达时内核把它标成就绪并塞进就绪队列，epoll 因此不必每次重扫全部 fd；一个阻塞点——调用本身睡在等待队列上，直到至少一个 fd 就绪或超时，返回就绪个数与列表。\n\n边界在于它不加速传输：多路复用只省「等待」的实体成本，真正的读仍是一次系统调用，搬数据的字节一个不少；每轮都要在用户态与内核态之间取回一次就绪列表，代价是 O(就绪) 而不是 O(注册)，但 select 与 poll 每次都 O(N) 重扫；fd 数量受 rlimit(RLIMIT_NOFILE，常见 1024 或 1048576）限制；就绪通知要求你自己维持「每个连接读到哪」的状态机，否则水平触发会不停唤醒、边缘触发会漏数据；一个慢处理函数会阻塞所有连接，这正是多线程 reactor 与 io_uring 出现的理由。\n\n一个最小例子：实测 200 条已就绪连接，起 200 个线程各阻塞在 recv 再 join 共 24.5 ms，平均每条 122.6 µs，进程句柄涨 200 个；同一批连接改用单线程 select，一次 select 229.9 µs，随后 200 次 recv 共 244.2 µs，句柄增量为 0。两条路搬的都是 200 字节。折算下来线程模型每条连接多付约 122 µs 的建设成本；1 万条空闲连接就是 1 万个线程，仅按 16 KiB 内核栈算就要 160 MiB，而 select 侧只是 fd 数组里的 1 万个整数。",
+      "tips": [
+        "fd 就绪不等于读到完整一条消息，非阻塞读要处理 EAGAIN 并自己攒半个包。",
+        "select 的 fd_set 有 1024 上限且每次要重建，连接数上千就换 poll 或 epoll。",
+        "测量多路复用别只看一次 select 的耗时，要把后续 recv 的次数与成本一起算进每字节成本。"
+      ],
+      "pitfalls": [
+        "以为用了 epoll 就自然快：处理函数里一次阻塞读就把整个事件循环卡住。",
+        "把监听 fd 的可读事件当成「有新数据」，accept 之后忘了继续 accept 到 EAGAIN，会漏连接。",
+        "忽略就绪列表还要复制回用户态：每次唤醒都有一次数组拷贝，回调注册得越多越贵。"
+      ]
+    },
+    {
       "title": "空闲连接要占一个线程，这才是复用要省的成本",
       "body": "每连接一线程的模型里，「等待」是线程的属性：连接空闲时线程阻塞在 recv 上，但它照样占着栈、句柄和调度表项。实测（Python 3.12 / Windows）200 条已就绪连接：起 200 个线程并 join 共花 24.5 ms，平均每个 122.6 µs；进程句柄涨了 200 个，正好每线程 1 个。同样这 200 条连接改用单线程 select：一次 select 229.9 µs，随后 200 次 recv 共 244.2 µs，句柄增量为 0。两条路搬走的都是 200 字节，差别在于线程模型把一个「无事可做」的连接变成了一个不可回收的调度实体——栈要留住、内核对象要留住、调度器每轮扫描都要看它一眼。复用的价值因此在空闲量大时才显现：1 万个空闲长连接在线程模型下是 1 万个线程，在 select 下只是 fd 数组里的 1 万个整数。线程池能缓解创建开销，但缓解不了「阻塞的线程不能借给别人用」这件事。",
       "code": "import socket, select, threading, time, ctypes\n\nk32 = ctypes.windll.kernel32\nk32.GetProcessHandleCount.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]\n\ndef handles():\n    n = ctypes.c_ulong(0)\n    k32.GetProcessHandleCount(k32.GetCurrentProcess(), ctypes.byref(n))\n    return n.value\n\nN = 200\nh0 = handles()\npairs = [socket.socketpair() for _ in range(N)]\nh1 = handles()\nprint(\"handles: +\", h1 - h0, \"for\", N, \"socketpairs ->\", (h1 - h0) // N, \"each\")\n\nfor a, b in pairs:\n    b.send(b\"x\")\n\ndef worker(sock):\n    sock.recv(64)\n\nt = time.perf_counter()\nths = [threading.Thread(target=worker, args=(a,)) for a, b in pairs]\nfor th in ths:\n    th.start()\nfor th in ths:\n    th.join()\nt_threads = time.perf_counter() - t\nh2 = handles()\nprint(\"threads\", N, \"start+join ms\", round(t_threads * 1000, 1), \"per thread us\", round(t_threads / N * 1e6, 1))\nprint(\"handles: +\", h2 - h1, \"for\", N, \"threads ->\", (h2 - h1) // N, \"each\")\n\nfds = [a for a, b in pairs]\nfor a, b in pairs:\n    b.send(b\"y\")\nt = time.perf_counter()\nready, _, _ = select.select(fds, [], [], 1.0)\nt_select = time.perf_counter() - t\nt = time.perf_counter()\ngot = sum(len(s.recv(64)) for s in ready)\nt_recv = time.perf_counter() - t\nprint(\"ready\", len(ready), \"select us\", round(t_select * 1e6, 1), \"drain us\", round(t_recv * 1e6, 1), \"bytes\", got)\nprint(\"handles: +\", handles() - h2, \"for one select over\", N, \"fds\")\n\nfor a, b in pairs:\n    a.close()\n    b.close()\n",

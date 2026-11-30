@@ -2,6 +2,20 @@
   "kp_id": "D1.11.007.001",
   "sections": [
     {
+      "title": "概念：SQL 子查询是什么、由哪几部分组成",
+      "body": "问题：先查一遍拿到一组 ID，再拼成 `IN (1,2,3,...)` 发第二遍——两次往返、一条可能几千字符的 SQL，还有列表长度的隐患；而「每行的部门名」这种逐行补一个值，在程序里就是 N+1。子查询把中间结果留在引擎里：内层算出一个结果，外层直接消费，不必搬到应用层再搬回来。代价是**形状必须对**——形状错了 sqlite 常常不报错，只是悄悄取走错的值。\n\n最小构成，逐个部件说职责：\n- **内层查询**：一个完整的 `SELECT`，可以有自己的 `FROM` / `WHERE` / `GROUP BY` / `LIMIT`。\n- **返回形状**：最重要的部件。**标量**是一行一列；**集合**是一列多行；**有无**是「有行就行，列表值不被使用」。形状决定外层能怎么用它。\n- **外层消费位置**：`SELECT` 列表（配标量）、比较运算 `=` / `>`（配标量）、`IN` / `NOT IN`（配集合）、`EXISTS`（配有无）、`FROM` 里的派生表（配任意形状但必须给别名）。\n- **相关性**：内层引用外层的列就是相关子查询，对外层每一行各跑一次；不引用外层的非相关子查询只跑一次、可以物化。\n- **优化器改写**：`IN` 常被改写成半连接，标量相关子查询常被改成外连接，`EXISTS` 可以被短路——形状决定了哪些改写能用。\n\n边界，说清它管不到的地方：\n- **标量位置塞多行**：sqlite 3.49 静默取第一行，MySQL 报 ERROR 1242。同一句 SQL 两种行为。\n- **空结果在标量位置是 NULL，不报错**：配不上时得到 NULL，而 `WHERE col = NULL` 又不成立，行被静默丢掉。\n- **`NOT IN` 的集合里混进 NULL 就全空**：`x NOT IN ('a', NULL)` 对任何 x 都得 UNKNOWN，从「排掉几条」变成「排掉全部」。\n- **`EXISTS` 不看列表值**：`EXISTS (SELECT 1/0 ...)` 照样成立，列表写 `1` 是在声明「值不会被用到」。\n- **相关子查询的代价是乘法**：外层 1 万行、内层每次 1 ms，就是 10 秒，这种形状要改成连接。\n\n最小例子（具体数字）：`dept` 3 行、`emp` 5 行。标量位置 `(SELECT d.name FROM dept d WHERE d.id = e.dept_id)` 给出 rd、rd、sales，另外 2 行（dept_id 为 NULL 和 9）得 NULL。`dept_id IN (SELECT id FROM dept)` 数出 3 行；`NOT IN` 数出 1 行（`dan` 的 NULL 比较得 UNKNOWN，不算 TRUE）。`EXISTS (SELECT 1/0 FROM dept d WHERE d.id = e.dept_id)` 仍是 3 行——列表里的 `1/0` 求值是 NULL，但 `EXISTS` 只问有没有行。三种形状、同一份数据，得到 2 个 NULL、3、1、3 四个数字。",
+      "tips": [
+        "写子查询前先问「它返回一行还是一列多行」，形状决定它能配 `=` 还是只能配 `IN`。",
+        "标量位置后面接聚合（`max`、`count`）最安全：聚合天然只返回一行。",
+        "`EXISTS` 的列表统一写 `1`，等于对自己声明：里面的值不会被用到。"
+      ],
+      "pitfalls": [
+        "标量位置塞了多行，sqlite 静默取第一行、MySQL 报 1242，本地测试完全看不出问题。",
+        "`NOT IN` 的列表来自另一张查询，混进一个 NULL 后过滤从「排掉几条」变成「排掉全部」。",
+        "相关子查询写进 `SELECT` 列表，外层 1 万行就跑 1 万次，性能问题被误判成数据库慢。"
+      ]
+    },
+    {
       "title": "三种返回形状：一个值、一袋值、一行都没有",
       "body": "括号里的 `SELECT` 先算出结果再交给外层，**能站在哪里由形状决定**；形状错了 sqlite 常常不报错，只是悄悄取走错的值。\n\n- **标量**（一行一列）：配 `=`、`>`、`SELECT` 列表。`(SELECT d.name FROM dept d WHERE d.id = e.dept_id)` 对 `dan`、`eve` 实跑给 NULL——空结果是 NULL，不报错。\n- **集合**（一列多行）：只能配 `IN`/`NOT IN`，`dept_id IN (SELECT id FROM dept)` 实跑 3 行。\n- **有无**：`EXISTS` 只看有没有行，不看列表值，`EXISTS (SELECT 1/0 FROM dept d WHERE d.id = e.dept_id)` 实跑仍 3 行。\n\n两个方言坑：sqlite 没有 `ANY`/`ALL`（`= ANY (...)` 实跑 `near \"SELECT\": syntax error`，MySQL 支持但未实跑）；标量位置塞多行时 sqlite 3.49 **静默取第一行**，`SELECT (SELECT name FROM emp WHERE dept_id = 1)` 实跑 `ann`，MySQL 则报 ERROR 1242（未实跑）。",
       "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT);\nINSERT INTO dept (id, name) VALUES (1,'rd'), (2,'sales'), (3,'hr');\nCREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, mgr_id INTEGER, salary INTEGER);\nINSERT INTO emp (id, name, dept_id, mgr_id, salary) VALUES\n  (1,'ann',1,NULL,12000), (2,'bob',1,1,9000), (3,'cid',2,1,7000),\n  (4,'dan',NULL,1,7000), (5,'eve',9,2,NULL);\n\n-- 1) 标量：一行一列，空结果变 NULL\nSELECT e.name, (SELECT d.name FROM dept d WHERE d.id = e.dept_id) AS dept\nFROM emp e ORDER BY e.id;\n-- 实跑：ann|rd, bob|rd, cid|sales, dan|(空), eve|(空)\nSELECT 1/0;\n-- 实跑：NULL\n\n-- 2) 集合：IN 只判断成员\nSELECT count(*) FROM emp WHERE dept_id IN (SELECT id FROM dept);\n-- 实跑：3\nSELECT count(*) FROM emp WHERE dept_id NOT IN (SELECT id FROM dept);\n-- 实跑：1（只剩 eve 的 9；dan 的 NULL 比较得 unknown，不算 TRUE）\n\n-- 3) 有无：EXISTS 不看 SELECT 列表里的值\nSELECT count(*) FROM emp e WHERE EXISTS (SELECT 1/0 FROM dept d WHERE d.id = e.dept_id);\n-- 实跑：3（1/0 求值是 NULL，EXISTS 只问有没有行）\n",

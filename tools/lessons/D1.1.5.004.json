@@ -2,6 +2,21 @@
   "kp_id": "D1.1.5.004",
   "sections": [
     {
+      "title": "概念：类型注解是什么、由哪几部分组成",
+      "body": "动态类型的代价是「类型错误在运行到那一行时才暴露」。具体：`def add(a, b): return a + b`，传 `add(1, \"2\")` 得到 `TypeError: unsupported operand type(s) for +: 'int' and 'str'`，而这行可能在批处理跑到第 400001 条数据时才执行；`add(1, 2.0)` 则安静返回 `3.0`，下游拿它当整数做 `divmod` 就错位。注解要解决的是把这类失败从「运行时某一条数据」提前到「写代码或 CI 阶段」，同时明确不改运行时行为——不理解这后半句，你就会以为写了 `x: int` 就能拦住 `\"abc\"`。\n\n最小构成是六部分：\n\n1. **注解语法**：参数注解 `def f(x: int) -> str:`、变量注解 `count: int = 0`、类体里的属性注解；以及 `typing` 里的构造——`Optional[int]` 或 3.10+ 的 `int | None`、`list[int]`（3.9+）、`dict[str, int]`、`Callable[[int], str]`、`Literal[\"a\", \"b\"]`、`Protocol`、`TypeVar`。\n2. **存放处**：函数对象上的 `__annotations__` 字典，形如 `{'x': int, 'return': str}`，返回值用键 `\"return\"`；`typing.get_type_hints(f)` 会顺带解析字符串形式与前向引用。\n3. **求值时机**：3.12（本仓库的版本）在 `def` 执行那一刻就求值注解表达式，所以 `def f(x: Undefined)` 会在定义处抛 `NameError`；加一行 `from __future__ import annotations`（PEP 563）后所有注解变成字符串、推迟到 `get_type_hints()` 才解析。\n4. **静态检查器**：mypy、pyright，读注解做推导并在 CI 里报错。它们不在运行时里，结论随版本与配置（`strict` 与否）变化。\n5. **运行时会读注解的消费者**：`dataclasses`（据注解生成 `__init__`）、pydantic 与 FastAPI（据注解做校验与序列化）、`typing.get_type_hints`。注解只有在这些地方才产生运行时代价与收益。\n6. **`TYPE_CHECKING` 常量与字符串注解**：为循环引用、以及「只在类型检查时才需要」的导入准备的两条通道（`if TYPE_CHECKING: import ...`）。\n\n边界定在「效力」上：注解是给工具看的元数据，加上可选的运行时消费者。不算的三件事——不做转换（`x: int` 不会把 `\"1\"` 变成 `1`，也不会把 `1.0` 变成 `1`）；不做校验（传 `\"abc\"` 不报错）；不等于 `assert isinstance(x, int)`（后者真在运行时检查）。易混第一对，是同一行注解写在不同位置的三种命运：模块层或类体的 `x: int = 0` 会进 `__annotations__`；**函数体内**的 `y: int = \"abc\"`，注解表达式根本不求值（PEP 526 的明确规定），既不进 `__annotations__` 也不做任何检查，纯粹是给人看的。第二对：`list[int]`（3.9+ 内置泛型）与 `typing.List[int]`（3.8 及以前必需），运行时都能被 `get_type_hints` 解析，但 3.9+ 已不建议用后者。第三对：`bool` 与 `int`——`bool` 是 `int` 的子类（`isinstance(True, int)` 为真），注解 `int` 接受 `True`；注解 `float` 也接受 `int`（PEP 484 的数值塔），所以 `amount: float` 传 `100` 检查器全绿，运行时值仍是 `int`。第四对：注解与文档字符串——注解能表达结构（`dict[str, int]`），表达不了约束（「必须是正数」），约束要么写进 docstring，要么用 pydantic 的 `Field(gt=0)`。\n\n最小例子：`def transfer(src: int, dst: int, amount: float) -> float: return src - amount`（把 `src` 当余额）。写 `transfer(\"6222001\", 1002, 100)`：检查器报 `Argument 1 to \"transfer\" has incompatible type \"str\"; expected \"int\"`；运行时一路跑到 `\"6222001\" - 100` 才抛 `TypeError: unsupported operand type(s) for -: 'str' and 'int'`，从写下这行到炸中间隔着整条部署链。写 `transfer(1000, 1002, 100)`：检查器全绿（`int` 可以传给 `float`），返回的却是 `int` 900，与 `-> float` 的约定不符——`json.dumps` 输出 `900` 而不是 `900.0`，下游按小数解析的 schema 首次就报错。再加模块顶层一行 `note: int = \"abc\"`：运行时 `note` 就是 `\"abc\"`，`__annotations__` 记着 `{'note': int}`，一行错都不报，只有 mypy 标红；把同一行挪进函数体，注解连 `__annotations__` 都不进，`get_type_hints` 也看不到它——检查器、`__annotations__`、运行时校验这三层效力，在这里一次说清。",
+      "tips": [
+        "判据可量：在 CI 里跑一次 `mypy`，它报出的每一条就是注解替你挡掉的一类运行时失败。",
+        "公共函数、数据结构、跨模块边界写注解；一两行的局部变量不必写。",
+        "用 `from __future__ import annotations` 或字符串注解打断循环引用，别为注解在运行时导入重模块。",
+        "要真校验就显式引入消费者（pydantic 的 `Field`、`dataclasses` + `get_type_hints`、或 `typeguard`），别指望注解自己生效。"
+      ],
+      "pitfalls": [
+        "以为注解会检查类型：`x: int = 'abc'` 运行时一行错都不报，值就是 `'abc'`。",
+        "以为注解会转换类型：`x: int` 既不把 `'1'` 变成 `1`，也不把 `1.0` 变成 `1`。",
+        "以为函数体内的局部注解也算注解：PEP 526 规定它不求值、不入 `__annotations__`，除检查器外没有工具读得到。"
+      ]
+    },
+    {
       "title": "注解不改变运行时行为",
       "body": "这是最容易被误解的一点：**Python 的类型注解在运行时几乎不起作用**。\n\n`def f(x: int) -> str:` 这行注解，Python 解释器执行时只是把 `int`、`str` 存进函数的 `__annotations__` 字典，**不会检查你传的是不是 int，也不会转换**。传字符串进去照样跑，不会报错。\n\n为什么这样设计？因为 Python 要保持动态类型的灵活性，注解的定位是「给工具看的元信息」，不是运行时约束。\n\n真正干活的是**静态检查器**（mypy、pyright）和**IDE**：它们在写代码/CI 阶段读注解，发现类型不一致就报错。运行时完全不管。\n\n所以类型注解的价值是：IDE 补全和跳转、CI 阶段发现低级错误、作为文档说明接口契约。它不替代运行时校验。\n\n要看注解可以用 `typing.get_type_hints(f)` 或 `f.__annotations__`。框架（FastAPI、pydantic）正是靠读取注解来做参数校验和序列化的。",
       "code": "def add(x: int, y: int) -> int:\n    return x + y\n\nprint(add('a', 'b'))       # 'ab' —— 不报错！运行时不管注解\nprint(add.__annotations__) # {'x': <class 'int'>, 'y': <class 'int'>, 'return': <class 'int'>}\n\nimport typing\nprint(typing.get_type_hints(add))   # 解析字符串注解为真实类型",

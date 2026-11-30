@@ -2,6 +2,20 @@
   "kp_id": "D3.8.3.001",
   "sections": [
     {
+      "title": "概念：Git 命令是什么、由哪几部分组成",
+      "body": "Git 命令要解决的是「历史怎么被记录、又怎么被改写」。它之所以常被用错，是因为大多数命令看起来都在「保存一下」，实际作用在三块完全不同的存储上：同一句 `reset`，动的可能只是一个指针。\n\n最小构成三件：① 工作区（worktree，你正在编辑的那个目录）；② 索引（index，一棵预备好的树，`git add` 往里写「路径 -> blob」的映射）；③ 对象库（object store，按内容哈希寻址的 blob/tree/commit 集合；提交对象 = tree + parent + author + committer + message 一起哈希）。后两块只读前一块写好的东西，所以「先 add 再 commit」不是习惯，是依赖。\n\n边界：每条命令动的是三块里的哪一块、还是只挪指针，决定了它能不能被撤销。`commit` 读索引不读工作区，漏 `add` 的文件从头到尾没进过对象库；`rebase` 把区间内每个提交重算一遍，hash 全变而 patch-id（只看补丁内容的等价标识）全不变；`cherry-pick` 搬的是一个提交的 diff；`revert` 是在当前 HEAD 上追加一条反向补丁提交，历史长度 +1；`reset` 只移动分支指针，不动对象库里的对象。\n\n最小例子：3 个提交的仓库 revert 中间那个改配置的提交，rc=0，提交数从 3 变 4；把 feature 的 c1 摘到已走两步的分支上，rc=0，新提交的 parent 是当前 HEAD 而不是 c1 的 parent。漏 `add` 那次 `commit -a` 也是 rc=0，但树里只有 1 个文件，新建的那个从未进过对象库。",
+      "tips": [
+        "先定位命令的作用面：动工作区（checkout/restore）、动索引（add/rm --cached）、动对象库（commit/rebase/cherry-pick）、只挪指针（reset/branch）。",
+        "判据是「谁的产物」：`commit` 的输入是索引，`rebase` 的输入是区间上的补丁，`revert` 的输入是一个提交的 diff，`reset` 的输入只是目标位置。",
+        "改写历史前先看 hash：rebase 后 hash 全变、patch-id 全不变，靠 hash 判断「有没有变」会误判。"
+      ],
+      "pitfalls": [
+        "以为 `commit -a` 会把新文件带上：它只处理已跟踪文件，新建文件必须 `add`（此时 rc=0 也不代表树里有它）。",
+        "拿 `reset --hard` 当撤销：它只挪指针并覆盖工作区，对象库里的提交还在，真正丢的是未跟踪与未提交内容。",
+        "以为 `revert` 是把历史退回去：它是往前追加一条反向补丁，提交数 +1，历史长度不会变短。"
+      ]
+    },
+    {
       "title": "commit 的输入是索引树，不是工作区：漏掉 add，那个文件从头到尾没进过对象库",
       "body": "把 git 拆成三层：工作区、索引（index，一棵预备好的树）、对象库。`git add` 的产物是索引里一条「路径 -> blob」的映射；`git commit` 的输入**只有索引**——它把索引序列化成 tree 对象，挂上 parent 指针与作者信息，再哈希出提交对象。后一步只读前一步写好的东西，顺序是依赖，不是习惯。\n\n实测：a.txt 提交成 A 之后，把 a.txt 改成 v2、同时新建 b.txt，执行 `git commit -a`：rc=0，但 `git ls-tree -r HEAD --name-only` 只有 1 个文件（a.txt），`git status --short` 是 `?? b.txt`，`git cat-file -e HEAD:b.txt` 返回 **128**——对象库里没有这个 blob。补一次 `git add b.txt` 再提交，树里才有 2 个文件，提交数 3。\n\n`-a` 只把**已跟踪**文件的修改写进索引。文件没进历史不是「提交失败」，而是从未被写进索引，之后的 `checkout`、`revert`、`bisect` 都查不到它。",
       "code": "import os, subprocess, tempfile, shutil\n\ndef git(repo, *args):\n    p = subprocess.run([\"git\", *args], cwd=repo, capture_output=True, text=True,\n                       encoding=\"utf-8\", errors=\"replace\")\n    return (p.stdout or \"\").strip(), p.returncode\n\nwork = tempfile.mkdtemp(prefix=\"d383s1_\")\ntry:\n    git(work, \"init\", \"-q\", \"-b\", \"main\")\n    git(work, \"config\", \"user.name\", \"demo\")\n    git(work, \"config\", \"user.email\", \"demo@example.com\")\n    put = lambda n, t: open(os.path.join(work, n), \"w\").write(t)\n\n    put(\"a.txt\", \"v1\\n\")\n    git(work, \"add\", \"a.txt\")                 # 产物 1：索引里多一条 path -> blob\n    git(work, \"commit\", \"-q\", \"-m\", \"A\")\n\n    put(\"a.txt\", \"v2\\n\")                      # 改已跟踪文件\n    put(\"b.txt\", \"brand new\\n\")               # 新建文件，故意不 add\n    _, rc = git(work, \"commit\", \"-a\", \"-m\", \"B\")\n    tree, _ = git(work, \"ls-tree\", \"-r\", \"HEAD\", \"--name-only\")\n    print(\"commit -a rc=%d tree_files=%d %r\" % (rc, len(tree.splitlines()), tree))\n    print(\"status --short:\", repr(git(work, \"status\", \"--short\")[0]))\n    print(\"cat-file -e HEAD:b.txt rc=%d\" % git(work, \"cat-file\", \"-e\", \"HEAD:b.txt\")[1])\n    print(\"show HEAD:a.txt ->\", repr(git(work, \"show\", \"HEAD:a.txt\")[0]))\n\n    git(work, \"add\", \"b.txt\")                 # 补上漏掉的那一步\n    git(work, \"commit\", \"-q\", \"-m\", \"C\")\n    tree2, _ = git(work, \"ls-tree\", \"-r\", \"HEAD\", \"--name-only\")\n    print(\"after add: tree_files=%d %r\" % (len(tree2.splitlines()), tree2))\n    print(\"rev-list --count HEAD =\", git(work, \"rev-list\", \"--count\", \"HEAD\")[0])\nfinally:\n    shutil.rmtree(work, ignore_errors=True)",

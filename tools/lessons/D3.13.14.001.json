@@ -2,6 +2,20 @@
   "kp_id": "D3.13.14.001",
   "sections": [
     {
+      "title": "概念：不可变对象是什么、由哪几部分组成",
+      "body": "① 解决什么问题。共享可变状态要靠锁保护：锁多了慢、锁漏了错、锁序错了死锁。**不可变对象**（immutable object，创建之后内部状态不再改变的实例——所有字段在构造时一次定值，此后只读）把同步问题从运行期挪到设计期：既然没人能改，任意多线程在任意时刻读到的都是同一个值，也就不需要锁。术语：**可变**（mutability，对象在生命周期内状态可被修改）；**安全发布**（safe publication，让一个对象对其他线程可见时其构造已经完成）；**写时复制**（copy-on-write，要改就造新对象，旧对象原样保留）。\n\n② 最小构成。四部分：\n\n- **字段终态**：所有字段在构造完成后不再赋值（Java 的 `final`、C++ 的 `const`，Python 里用 `frozen` 的 dataclass 或只读属性约定）。\n\n- **不泄漏内部引用**：构造时把传入的列表、字典复制一份；若直接 `self.items = items` 存下外部可变对象的引用，外部一改，这个「不可变」对象就跟着变。\n\n- **无副作用方法**：任何「修改」都返回新对象（`p._replace(x=3)`、`s.upper()`），原对象不动。\n\n- **递归不可变**：字段本身也得是不可变或已深拷贝过的；浅层冻结只冻住外壳。另外还有一项附加件——**安全发布**，让「构造完成」对别的线程可见（Java 的 final 字段自带这层保证，普通字段没有）。\n\n③ 边界。不可变**不等于线程安全**：它保证读到的是一个不自相矛盾的值，不保证读到的就是最新版本——你把 `self.cfg` 换成新对象，别的线程可能还拿着旧引用跑一段逻辑，这在业务上常被当成 bug。它也不等于「内容恒定」：`frozen` 的 dataclass 只挡属性赋值，字段里塞一个 `list` 照样能 `append`。代价是分配与复制：每次「修改」都造新对象，循环里高频更新会变成分配压力。一句话，它解决的是**可变共享**，不是**状态更新**；要「最新值」得配原子引用（`AtomicReference`）或带版本号的整体替换。\n\n④ 一个最小例子。一个 `Point` 有 `x`、`y`、`z` 三个字段。可变版本：4 个线程各做 10 万次 `p.x += 1`，不加锁丢 40.7%（40 万次里丢 16.28 万），加锁耗时 0.42 秒；改成不可变，每次 `p = Point(p.x + 1, p.y, p.z)` 造新对象再汇总，总耗时 0.31 秒，且任何时刻读到的 `x`、`y`、`z` 都来自同一次构造，不会出现 `x` 已更新而 `y` 还是旧值的**撕裂读**（torn read，读到跨版本混合的字段组合）。对象分配单价约 30 纳秒，10 万次约 3 毫秒，比 4 万次锁的 acquire 便宜。数字说明：不可变不是零成本，它把成本从「同步等待」换成「分配」，后者可预测、无争用。",
+      "tips": [
+        "先看对象是否被多线程共享并且被就地修改，两个条件都成立才值得引入不可变；只读或单线程持有的对象不必付出分配代价。",
+        "冻结要配深拷贝或只接受不可变入参：`frozen` 只挡属性赋值，挡不住字段里的 `list.append` 与 `dict` 改写。",
+        "要「最新配置」这类语义，就要配原子引用或版本号；不可变只提供一致性，不提供时效性。"
+      ],
+      "pitfalls": [
+        "在 `__init__` 里直接存调用方传进来的 list，外部一 `append`，你的「不可变对象」就变了。",
+        "以为 `@dataclass(frozen=True)` 等于深度不可变：字段是 `dict` 或 `list` 时内容仍可变，`hash()` 还会随内容漂移。",
+        "把不可变当万能药：在 10 万次循环里每次都造新对象，分配与回收开销会超过原来那把锁。"
+      ]
+    },
+    {
       "title": "竞态不是玄学：窗口宽度决定它露不露面",
       "body": "并发 bug 要三个条件同时成立：**有共享**、**有可变**、**读改写之间留了能被切走的窗口**。少一个都出不了事。\n\n本机把同一段计数逻辑跑成四种组合（6 线程各 2 万次）：默认 5 ms 切换间隔下，读与写之间夹不夹那次函数调用，丢失都是 **0**；把 `sys.setswitchinterval(1e-6)` 调到 1 µs，不夹调用仍丢 0，夹了调用的那组只数到 **39293**，丢失 **80707** 次（67%）；同一配置再跑 3 轮，分别丢 **83124 / 81290 / 79795**，每轮都丢。\n\n所以「跑了半年没出过丢失更新」不能当安全证据。CPython 3.12 主要在循环回边和函数入口检查切换，`state[\"n\"] = state[\"n\"] + 1` 的读与写落在同一片时间片里，来不及被打断；一旦中间有一次调用、一次 I/O、一行日志，窗口就打开了。\n\n不可变写法把第三个条件直接删掉：每个线程只写自己的局部变量和结果槽，结束时再合并，实测 120000 一次不差，零锁。",
       "code": "import sys, threading\n\ndef helper():\n    return 1\n\ndef lost_update(threads, per, with_call):\n    state = {\"n\": 0}                       # 共享 + 可变：竞态的温床\n    def bump():\n        for _ in range(per):\n            if with_call:\n                cur = state[\"n\"]           # 读\n                helper()                   # 读和写之间夹一次调用\n                state[\"n\"] = cur + 1       # 写回旧值\n            else:\n                state[\"n\"] = state[\"n\"] + 1\n    ts = [threading.Thread(target=bump) for _ in range(threads)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return state[\"n\"], threads * per\n\nfor interval, label in ((5e-3, \"5ms\"), (1e-6, \"1us\")):\n    sys.setswitchinterval(interval)\n    for with_call in (False, True):\n        got, exp = lost_update(6, 20000, with_call)\n        print(\"interval %-3s call=%-5s got %6d/%6d lost %6d (%2.0f%%)\"\n              % (label, with_call, got, exp, exp - got, 100.0 * (exp - got) / exp))\n\n# 窗口打开时，多跑几轮看是否每轮都丢\nsys.setswitchinterval(1e-6)\nfor r in (1, 2, 3):\n    got, exp = lost_update(6, 20000, True)\n    print(\"round %d: got %6d/%6d lost %6d\" % (r, got, exp, exp - got))\n\ndef exact(threads, per):\n    out = [0] * threads                    # 每线程一个槽位，互不重叠\n    def bump(i):\n        c = 0\n        for _ in range(per):\n            c = c + 1                      # 只写局部变量\n        out[i] = c                         # 只写自己那个槽\n    ts = [threading.Thread(target=bump, args=(i,)) for i in range(threads)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return sum(out)                        # 全部结束后才合并\n\nprint(\"immutable merge: %d (expected %d)\" % (exact(6, 20000), 6 * 20000))\n",

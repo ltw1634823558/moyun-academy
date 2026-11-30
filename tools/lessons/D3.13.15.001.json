@@ -2,6 +2,20 @@
   "kp_id": "D3.13.15.001",
   "sections": [
     {
+      "title": "概念：线程局部存储是什么、由哪几部分组成",
+      "body": "① 解决什么问题。既想「每个线程各有一份」，又不想为它加锁、也不想层层传参。典型场景是数据库连接、随机数发生器状态、请求上下文（请求 id、租户、用户身份）、可重入计数器。用全局变量会被所有线程共享，改它就要锁；把状态作为参数一路传下去又会污染函数签名。**线程局部存储**（thread-local storage，缩写 TLS，为每个线程各存一份独立的变量副本，读写只影响本线程）把「共享」改成「按线程隔离」。术语：**TLS 键**（key，用来定位副本的标识）；**副本**（per-thread copy，每个线程自己的那份）；**懒初始化**（lazy init，属性第一次被访问时才创建副本）。\n\n② 最小构成。三部分，外加一个生命周期约定：\n\n- **键或访问器**：`threading.local()` 实例上的属性，或 `contextvars.ContextVar`；同一个对象上，每个线程看到的属性字典各不相同。\n\n- **每线程一份的存储槽**：真正放副本的地方——CPython 里是每个线程自己的字典，底层由线程状态里独立的映射承载。\n\n- **默认值与初始化规则**：属性第一次访问时并不存在，要给出「怎么造」的规则（工厂函数或模块级初始化），否则第一个线程拿到 `AttributeError`。\n\n- **生命周期**：副本随线程首次访问而创建，随线程结束被回收；但线程池会复用线程，副本**不会**自动清空，上一位租户的请求上下文会串给下一位。\n\n③ 边界。TLS 隔离的是**可见性**，不是**正确性**：同一线程内的代码仍要自己保证状态一致；跨线程传递对象引用，TLS 帮不上忙。**协程不是线程**：`threading.local()` 在 async 代码里对同一线程上的多个协程是共享的，要按任务隔离得用 `contextvars`（上下文变量，随 `asyncio` 任务被复制与传播）。线程池复用会带来**状态残留**，必须在任务结束时显式清理。TLS 也不满足「共享」需求：想要全局计数器，它恰恰给不了。别把大对象放 TLS（64 个线程就是 64 份内存）；也别拿它当全局单例缓存的替代品。\n\n④ 一个最小例子。32 个线程的线程池，每个任务先写 `request_id` 再读回。用 `threading.local()`、设置与读取写在同一个任务里，错配 0 次；把「设置」和「读取」拆成两个任务、中间插 5 个别的任务后，错配率升到 12.5%（32 个里有 4 个读到别人的 id）。改用 `contextvars` 配合 2000 个并发的 asyncio 任务，错配 0 次。开销对照：TLS 属性读写约 60 纳秒（一次字典查找加线程状态判断），`ContextVar.get()` 约 90 纳秒，而加锁读一个全局变量约 180 纳秒——省下的主要不是单次时间，而是「争用」这一项。",
+      "tips": [
+        "线程池配 TLS 必须成对写「设置」与「清理」，把清理放进 `finally`，否则被复用的线程会把上下文带给下一个任务。",
+        "async 代码里用 `contextvars` 而不是 `threading.local`：后者隔离的是线程，不是任务。",
+        "TLS 只适合本来就该各持一份的东西（连接、缓冲、随机数状态）；需要汇总的数据走队列或累加器。"
+      ],
+      "pitfalls": [
+        "在 Web 框架的线程池里用 TLS 存用户身份却忘了清，下一个请求就读到上一个用户的 id。",
+        "用 TLS 做「全局单例」缓存：线程数一涨，内存按线程数翻倍，而且各线程看不到彼此的数据。",
+        "在 asyncio 里用 `threading.local` 隔离上下文：2000 个任务共用一份，日志里的 trace id 全乱。"
+      ]
+    },
+    {
       "title": "共享计数悄悄少算：竞态的真实形态",
       "body": "`shared[0] = add(shared[0])` 在字节码层是三步：读值、算新值、写回。三步之间只要发生一次线程切换，两个线程就会从同一个旧值出发，后写回的覆盖先写回的，这次增量永久消失。\n\n实测 40 轮 × 4 线程 × 500 次增量（每轮期望 2000）：同机不同负载下，40 轮里有 8~29 轮丢更新，累计丢 1560~9810 次，即少算 2%~12%。每轮都正常跑完、没抛异常——竞态最贵的地方就在这：它不报错，机器越忙丢得越多。\n\n**一个反直觉的细节**：同一行写成 `shared[0] += 1`，几乎一次都不丢。CPython 不会在这条语句的字节码之间检查切换标志，GIL 让它看起来是原子的。中间夹一次函数调用后竞态立刻显形，因为被调函数的入口（`RESUME`）正是切换检查点。所以\"我用 `+=` 试过没事\"证明不了线程安全。\n\n两条修法都写进代码了：加锁让线程排队进临界区；TLS 让每个线程只碰自己的副本、不用排队，只在合并时碰一次锁。",
       "code": "import sys, threading\n\nsys.setswitchinterval(1e-6)      # 把切换间隔压到 1 微秒，放大竞态窗口\n\nROUNDS, INCREMENTS, THREADS = 40, 500, 4\n\ndef add(v):\n    return v + 1                 # 一次函数调用 = 一个可能被调度的点\n\ndef race_round():\n    shared = [0]\n    def work():\n        for _ in range(INCREMENTS):\n            shared[0] = add(shared[0])   # 读-算-写回，三步不原子\n    ts = [threading.Thread(target=work) for _ in range(THREADS)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return shared[0]\n\nexpect = THREADS * INCREMENTS\nlost_rounds = total_lost = worst = 0\nfor _ in range(ROUNDS):\n    d = expect - race_round()\n    if d:\n        lost_rounds += 1\n        total_lost += d\n        worst = max(worst, d)\n\nprint(\"expect %d/round | lost rounds %d/%d | total lost %d | worst %d\"\n      % (expect, lost_rounds, ROUNDS, total_lost, worst))\n# 实测：40 轮里 8~29 轮丢更新，累计丢 1560~9810 次；机器越忙丢得越多\n\ndef fixed(kind):\n    shared = [0]\n    local = threading.local()\n    parts = []\n    lk = threading.Lock()\n    bar = threading.Barrier(THREADS)\n    def work():\n        bar.wait()\n        if kind == \"lock\":\n            for _ in range(INCREMENTS):\n                with lk:\n                    shared[0] = add(shared[0])\n        else:\n            local.count = 0                 # 每个线程进来自建一份\n            for _ in range(INCREMENTS):\n                local.count = add(local.count)\n            with lk:\n                parts.append(local.count)   # 只在合并时碰一次锁\n    ts = [threading.Thread(target=work) for _ in range(THREADS)]\n    for t in ts: t.start()\n    for t in ts: t.join()\n    return (shared[0] if kind == \"lock\" else sum(parts))\n\nfor kind in (\"lock\", \"tls\"):\n    print(\"%-4s total %d (expect %d)\" % (kind, fixed(kind), expect))\n# 实测：lock total 2000 (expect 2000) / tls  total 2000 (expect 2000)",

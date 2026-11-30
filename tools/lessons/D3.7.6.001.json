@@ -2,6 +2,20 @@
   "kp_id": "D3.7.6.001",
   "sections": [
     {
+      "title": "概念：联合索引与排序是什么、由哪几部分组成",
+      "body": "要解决的是「等值过滤加排序同时出现时，数据库还要不要额外排一次」。索引（index，按某个列组合排好序的 B-tree）本身有序；联合索引（composite index，多列拼成一个键）把「哪几列」和「列序」一起写死，问题于是变成：这份顺序能不能同时满足过滤与排序，一次扫描就按顺序吐行。排序落不到索引上，就会多出一个 TEMP B-TREE（临时排序结构）：把结果整段写进去再排，行数越多越贵。\n\n最小构成三件：① 索引列序，从左到右就是键的排序优先级；② 查询形状，拆成等值列（`WHERE` 里给了具体值的列）、范围列（`>`、`<`、`BETWEEN`，一出现就切断后面列的有序性）、排序列（`ORDER BY` 引用的列）；③ 执行计划，`EXPLAIN` 输出里的 `SEARCH ... USING INDEX` 与 `USE TEMP B-TREE FOR ORDER BY` 两种标记直接告诉你排序有没有被吃掉。\n\n边界：等值列之间可以随便换序，只影响索引体积；范围列之后的列不再免排序；整条索引可以整条反向扫描（`ORDER BY` 全 DESC 依然免排序），但不能只反中间一段，ASC/DESC 混排会回落成 TEMP B-TREE；带 `LIMIT` 时这笔账一次结清——列序对了「扫够就停」，列序错了要先把全部候选排完再取前几行。\n\n最小例子：200000 行的表，`st` 10 个取值、`rg` 10 个取值，查 `WHERE st=5 ORDER BY ts LIMIT 10`；列序 `(st,ts,rg)` 的计划是 `SEARCH ... USING INDEX (st=?)`，扫够 10 行就停，0.007 ms；换成 `(st,rg,ts)` 计划多出 `USE TEMP B-TREE`，1.33 ms，差近 190 倍。",
+      "tips": [
+        "建索引前先把查询拆成三列：哪些是等值、哪些是范围、按什么排，列序照这个形状定。",
+        "计划里出现 `USE TEMP B-TREE FOR ORDER BY` 就是排序没被索引吃掉：先看列序，再谈加索引。",
+        "带 `LIMIT` 的查询里列序价值最大：实测 0.007 ms 对 1.33 ms，差近两个数量级。"
+      ],
+      "pitfalls": [
+        "以为等值列的顺序很重要：两列都被等值钉死时可换序（实测 1.96 ms 对 1.88 ms），换序只是在浪费。",
+        "把排序列放到范围列右边：范围列一出现顺序就断，TEMP B-TREE 又回来了。",
+        "混排 ASC/DESC 还期望免排序：只能整条反向，半段反向不行。"
+      ]
+    },
+    {
       "title": "同一句 WHERE，两种索引列序：先读计划里的 TEMP B-TREE",
       "body": "场景先落地：200000 行的表，`st`（状态，10 个取值）、`rg`（地区，10 个取值）、`ts`（时间，散列分布），高频查询是「某状态某地区，按时间升序」。为 `WHERE st=? AND rg=? ORDER BY ts` 建 `(st,rg,ts)`，计划是 `SEARCH t USING INDEX idx (st=? AND rg=?)`，没有 `USE TEMP B-TREE FOR ORDER BY`，本例 2.6 ms。\n\n列序换成 `(st,ts,rg)`，同一条查询变成 `SEARCH t USING INDEX idx (st=?)`：只有第一列被用上，`rg` 逐行筛，扫的是 20000 行而不是 2000 行，3.0 ms。\n\n判据只有一句：**索引的读取顺序就是键的书写顺序**。等值条件把前缀钉死之后，紧接着的那一列才拥有全局有序。所以判断「这条索引能不能免排序」，不是看 WHERE 里出现了哪些列，而是看 ORDER BY 的第一列是不是等值列之后的下一列。",
       "code": "\"\"\"同一张表、同一句 ORDER BY: 索引键的顺序决定要不要建临时 B 树。\"\"\"\n\nimport sqlite3\nimport time\n\nROWS = 200000\nDDL = \"\"\"\nCREATE TABLE t (id INTEGER PRIMARY KEY, st INT, rg INT, ts INT, pad TEXT);\nWITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM s WHERE i < 199999)\nINSERT INTO t SELECT i, i%10, (i/10)%10, (i*7919)%100003, printf('pad-%08d', i) FROM s;\n\"\"\"\n\n\ndef bench(index_sql, query, times=20):\n    con = sqlite3.connect(\":memory:\")\n    con.executescript(DDL)\n    con.execute(index_sql)\n    plan = \" ;; \".join(r[-1] for r in con.execute(\"EXPLAIN QUERY PLAN \" + query))\n    rows = len(con.execute(query).fetchall())\n    t0 = time.perf_counter()\n    for _ in range(times):\n        con.execute(query).fetchall()\n    ms = (time.perf_counter() - t0) * 1000 / times\n    con.close()\n    return plan, rows, ms\n\n\nQ_AND = \"SELECT id, pad FROM t WHERE st=5 AND rg=3 ORDER BY ts\"\nQ_ST = \"SELECT id, pad FROM t WHERE st=5 ORDER BY ts\"\n\nprint(\"表 %d 行, 内存库, 每句 20 次取平均\" % ROWS)\nfor label, idx in ((\"idx(st,rg,ts)\", \"CREATE INDEX idx ON t(st,rg,ts)\"),\n                   (\"idx(st,ts,rg)\", \"CREATE INDEX idx ON t(st,ts,rg)\")):\n    print()\n    print(label)\n    for name, q in ((\"AND+ORDER BY\", Q_AND), (\"st+ORDER BY\", Q_ST)):\n        plan, rows, ms = bench(idx, q)\n        mark = \"TEMP B-TREE\" if \"TEMP B-TREE\" in plan else \"no-sort\"\n        print(\"  %-13s rows=%-6d %6.2f ms  [%s]\" % (name, rows, ms, mark))\n        print(\"    %s\" % plan)\n",

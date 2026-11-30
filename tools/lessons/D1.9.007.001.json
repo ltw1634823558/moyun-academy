@@ -2,6 +2,20 @@
   "kp_id": "D1.9.007.001",
   "sections": [
     {
+      "title": "概念：Rust 并发安全是什么、由哪几部分组成",
+      "body": "① 解决什么问题。多线程共享数据只有两类事故：**数据竞争**（data race，两个线程同时访问同一内存、至少一方写、且没有同步）与**悬垂**（一个线程还握着指针，另一个已经释放）。C 里靠人记，出错就是随机崩溃。Rust 把「能不能搬到别的线程」「能不能被多个线程同时借」变成类型上的两个标记，编译期结算，运行时**零开销**。\n\n② 最小构成。**两个自动 trait**（auto trait：编译器按字段自动填充）：`Send` 表示所有权可安全转移给其他线程，`Sync` 表示 `&T` 可被多个线程同时持有；含裸指针、`Rc`、`Cell` 的类型自动不满足。**组合规则**：`Arc<T>` 要 Send + Sync 必须 `T: Send + Sync`；`Mutex<T>` 只要 `T: Send` 就是 Sync，锁把并发访问串行化了。**逃生口**：`unsafe impl Send / Sync` 是人向编译器的承诺，验证责任转到写它的人；`PhantomData<T>` 让字段里没存 T 的结构也带上 T 的属性。**校验口**：`thread::spawn` 要求闭包 Send + 'static，违反即编译错误。\n\n③ 边界。两者是**类型级**结论，不是运行时检查，所以不替你发现逻辑竞态（如「先查后改」）；`unsafe impl` 之后没有任何东西再验证你；async 里 future 横跨 `.await` 持有的临时值也进约束，报错常指向 await 那一行；两个 trait 无法通过配置关掉，`dyn Trait` 也不自动带上，要显式写 `+ Send`。\n\n④ 一个最小例子。`struct Job { id: u32 }` 是 Send + Sync；字段换成 `Rc<u32>` 后 `Arc<Job>` 立刻编不过，报 Rc cannot be sent between threads safely；改用 `Arc<Mutex<u32>>` 共享一个计数器、4 个线程各加 250000 次，终值正好 1000000。",
+      "tips": [
+        "判断一个类型能不能进线程，先看它是否持有 `Rc`、`Cell`、裸指针这类组件，再看外层容器怎么组合。",
+        "报错指向 await 时，往上看那段跨 await 存活的值，通常是临时借用而不是你显式存下的变量。",
+        "共享可变状态优先 `Arc<Mutex<T>>`：它只要求 `T: Send`，而要求 Sync 的容器会多一层约束。"
+      ],
+      "pitfalls": [
+        "用 `unsafe impl Send` 让 `Rc` 包一层就跑起来：编译过了，两个线程改同一份计数，结果是随机的。",
+        "以为 Send + Sync 自动排除竞态：它只排除「未同步的共享」，复合操作仍要锁或原子。",
+        "async 里跨 await 借用局部变量，future 失去 Send，`tokio::spawn` 直接拒绝。"
+      ]
+    },
+    {
       "title": "Send / Sync 落在类型上：编译期结算，运行时零开销",
       "body": "Go 把数据竞争留给 `-race` **事后抓**：跑干净只说明没抓到。Rust 把「能不能跨线程」记在**类型**上：`Send` 是值可以整体 move 到别的线程，`Sync` 是 `&T` 可被多线程持有。\n\n两者都是 **auto trait**：没有方法、不占空间，字段全是 `Send` 就自动 `Send`。失败因此来源明确：\n- `Rc<T>` 非 `Send`：计数是普通整数，两线程各 clone 一次就丢计数，最后一个所有者释放后有人拿着悬空指针；\n- `RefCell<T>` 非 `Send`：借用标记是普通 `Cell<isize>`，两线程同时 `borrow_mut()` 各自拿到 `&mut`；\n- `Cell<T>` 非 `Sync`：`set()` 是无同步读改写，共享着改就互相覆盖。\n\n这些限制**一分钱运行时不花**：检查全在类型检查阶段，机器码与手写复制粘贴没区别。",
       "code": "// 本机无 Rust 工具链，以下为规范推导，未经实跑\n// 依据：std::marker 文档（Send/Sync 的 auto trait 与实现条件）；The Rust Programming Language 第 16 章\nuse std::cell::{Cell, RefCell};\nuse std::rc::Rc;\n\nfn require_send<T: Send>(_: &T) {}\nfn require_sync<T: Sync>(_: &T) {}\n\nfn main() {\n    let mut n = 1u32;\n    require_send(&n);        // u32: Send\n    require_sync(&n);        // u32: Sync\n\n    let rc = Rc::new(5u32);\n    // require_send(&rc);    // error[E0277]: Rc<u32> cannot be sent between threads safely\n    //                       // help 行说明 Send 没有为 Rc<u32> 实现\n\n    let cell = Cell::new(0u32);\n    require_send(&cell);     // 整体搬走是安全的，所以 Cell 是 Send\n    // require_sync(&cell);  // error[E0277]: Cell<u32> cannot be shared between threads safely\n\n    let shared = RefCell::new(vec![1, 2]);\n    // require_send(&shared);  // error[E0277]: RefCell<Vec<i32>> cannot be sent between threads safely\n\n    n += 1;\n    println!(\"n = {n}, rc 计数 = {}\", Rc::strong_count(&rc));\n}\n\n// 预期输出：n = 2, rc 计数 = 1\n",

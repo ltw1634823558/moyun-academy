@@ -2,6 +2,21 @@
   "kp_id": "D1.6.019.001",
   "sections": [
     {
+      "title": "概念：作用域 LEGB 是什么、由哪几部分组成",
+      "body": "作用域 LEGB 要回答的是：函数体里写下一个名字 `x` 时，解释器去哪儿找它；以及为什么「先 `print(x)` 再 `x = 2`」会抛错。后果可判定：函数体内只要有一处对 `x` 赋值，`x` 在整个函数体（包括赋值之前那几行）都被登记成局部名，于是第一行 `print(x)` 抛 `UnboundLocalError: cannot access local variable 'x' where it is not associated with a value`——报错行落在 `print` 上，但那一行没有错，错在编译期的名字登记。\n\n最小构成是四层加两个机制。四层按查找顺序排：L（Local，函数或 lambda 调用期间的局部命名空间）、E（Enclosing，外层函数的局部作用域，只有嵌套函数才用得上）、G（Global，模块级命名空间，即模块的 `__dict__`）、B（Built-in，`builtins` 模块里的名字，`len`、`print`、`range` 都在其中）。职责分配：查找固定 L→E→G→B，先命中先返回、命中即停；而赋值永远只落在当前层，不会「就近修改外层」。两个决定边界的机制：编译期的名字登记表（决定某个名字在本层算局部变量还是自由变量，这发生在运行之前），以及 `global` / `nonlocal` 声明——它们的真实作用不是「声明作用域」，而是「这个名字别在本层登记」，从而让赋值穿透到全局或外层。\n\n三个易混。其一，类作用域不在 LEGB 链上：类体能读到全局名，但类属性对类体内定义的方法体不可见（方法体的外层是它被定义时所在的函数或模块，不是类），所以 `class C: x = 1` 里写 `def m(self): return x` 会抛 `NameError`。其二，类体里的推导式有独立作用域：`class C: x = 1; y = [x for _ in range(3)]` 实测抛 `NameError: name 'x' is not defined`，因为推导式既不沿类作用域继续向上找，也跳过了类体这一层。其三，遮蔽内置层不报错：`def f(): len = 3` 只影响本层，代价会跑到很远的地方变成 `TypeError: 'int' object is not callable`。\n\n用四层同名变量走一遍。全局 `x = 'global'`；`def outer(): x = 'enclosing'; def inner(): print(x)`，调用 `inner()` 打印 `enclosing`——命中第 2 层（E），没到第 3 层。若 `inner` 里加一行 `x = 'local'` 再 `print(x)`，打印 `local`，外层的 `'enclosing'` 与全局的 `'global'` 双双保持原值（2 个原值都没变）。若把 `print(x)` 挪到 `x = 'local'` 之前，就抛 `UnboundLocalError`：`x` 在这一层已被登记为局部，但还没有绑定值。四层各 1 个同名 `x` 时，函数体读到的是第 2 层，`globals()['x']` 读到的是第 3 层，`builtins` 里那个 `x` 一次都没被用到。",
+      "tips": [
+        "排查先看「本层有没有赋值」：只要函数体内有 `x = ...`，整个函数体的 `x` 都是局部名，与行号无关。",
+        "要改外层用 `nonlocal`、要改模块级用 `global`；它们是把名字从本层登记表里摘掉的开关，而不是作用域声明。",
+        "方法体里读不到类属性：要读就写 `self.x` 或 `C.x`，类体本身不是一层可搜索的作用域。",
+        "类体里别用推导式读类属性：推导式的独立作用域跳过类体，实测直接 `NameError`。"
+      ],
+      "pitfalls": [
+        "先读后赋值：`print(x)` 再 `x = 2`，报 `UnboundLocalError` 且报错行指向没有任何问题的 `print`。",
+        "把 `global` 当「声明一个全局变量」用：模块级本来就有该名字时它只是允许赋值穿透，没赋值时 `global` 不创建任何东西。",
+        "遮蔽内置名：`list = [...]`、`len = 3` 在本层不报错，代价在很远的地方变成 `TypeError`。"
+      ]
+    },
+    {
       "title": "名字归哪一层是编译期定死的，跟运行到哪一行无关",
       "body": "打开 `dis` 看一眼就明白：一个名字属于哪一层，是编译器扫一遍函数体就定下来的，跟运行时走到第几行毫无关系。同一个模块级 `x = 1`，函数 `f` 里既有 `print(x)` 又有 `x = 2`，实测 `f.__code__.co_varnames` 是 `('x',)`；而只读不写的 `g`，`co_varnames` 是空元组 `()`。字节码层面差别更直白：`f` 里那次读取编译成 `LOAD_FAST_CHECK 0 (x)`——按下标 0 从局部槽位取值；`g` 里编译成 `LOAD_GLOBAL 2 (x)`——去全局字典里查。两条指令毫无重叠，编译器在函数定义那一刻就已经替这个模块做了唯一选择。\n\n设计理由只有一个字：快。局部名不查字典，用数组下标直接访问，这是 CPython 最核心的优化之一。代价可以测出来：20 万次累加、五轮取最小值，全程局部变量 **22.5 ms**，把累加器换成 `global` 声明过的模块变量 **31.6 ms**，慢 **1.41 倍**。差异不在算术，全在每次读写名字的那一步。\n\n代价的另一面是编译器必须提前确定每个名字的归属，于是它采用一条极简规则：函数体内的任何**绑定动作**都算声明，与位置无关。赋值 `=`、增量 `+=`、`for` 的目标、`with … as`、`except … as`、`import`、`del`、`def`、形参——出现一次，这个名字整体归本层。规则简单到一遍扫描就能执行，也简单到会吞掉你写在上面十行的读取。",
       "code": "import dis\n\nx = 1\n\ndef f():\n    print(x)      # 运行时抛 UnboundLocalError，这一行不执行\n    x = 2         # 把 x 抢进局部槽位的是这一行\n\ndef g():\n    print(x)      # 只有读取，没有绑定\n\nprint(f.__code__.co_varnames)   # ('x',)  —— 编译期已登记\nprint(g.__code__.co_varnames)   # ()      —— 只读不登记\n\ndis.dis(f)\n#   LOAD_GLOBAL     1 (NULL + print)\n#   LOAD_FAST_CHECK 0 (x)      <- 按下标 0 取局部，根本没打算看全局\n#   LOAD_CONST      1 (2)\n#   STORE_FAST      0 (x)\n\ndis.dis(g)\n#   LOAD_GLOBAL     2 (x)      <- 走全局字典查找\n\nimport timeit\n\ndef local_loop(n=200_000):\n    acc = 0\n    for _ in range(n):\n        acc += 1\n    return acc\n\ngacc = 0\ndef global_loop(n=200_000):\n    global gacc\n    for _ in range(n):\n        gacc += 1\n    return gacc\n\ntl = min(timeit.repeat(local_loop, number=5, repeat=5))\ntg = min(timeit.repeat(global_loop, number=5, repeat=5))\nprint(f'local {tl*1000:.1f} ms | global {tg*1000:.1f} ms | {tg/tl:.2f}x')\n# local 22.5 ms | global 31.6 ms | 1.41x",

@@ -2,6 +2,20 @@
   "kp_id": "D3.3.2.001",
   "sections": [
     {
+      "title": "概念：TCP 与 UDP 是什么、由哪几部分组成",
+      "body": "IP 层只负责把包尽力送到对面那台主机，它不保证送达、不保证顺序、不保证不重复，也不知道该交给哪个程序。传输层要补齐两件事：在同一台主机的成百上千个进程之间做复用与分用；并按应用的偏好，在「可靠有序」和「低开销、即发即走」之间做取舍。TCP 承担前者，UDP 承担后者。\n\n两者的共同最小构成是端口号与四元组。端口号 16 位，取值 0 到 65535，其中 1024 以下是知名端口（HTTP 80、HTTPS 443、DNS 53）；四元组是源 IP、源端口、目的 IP、目的端口，内核靠它把收到的字节交给正确的套接字。TCP 头最小 20 字节：源端口 2、目的端口 2、序号 4、确认号 4、数据偏移 4 位、标志位（SYN、ACK、FIN、RST、PSH、URG）、窗口 2、校验和 2、紧急指针 2；它还有连接状态机、发送缓冲、重传队列与四个定时器。UDP 头固定 8 字节：源端口 2、目的端口 2、长度 2、校验和 2；没有状态，一个数据报就是一次发送单位。\n\n边界：TCP 的「可靠」只保证字节流按序到达，不保证消息边界——一次 write 1000 字节，对面可能两次 read 才收全；也不保证对方业务处理成功，应用层要自己确认。UDP 不保证送达、不保证顺序、不保证不重复，也不做拥塞控制，QUIC 就是在用户态自己把重传与拥塞控制补上。两者都不负责加密，TLS 是它们之上的独立一层；也不负责跨网段寻址，那是 IP 的事。选型因此不是「可靠就好」，而是看应用能否承受一次重发的延迟。\n\n最小例子：发 1000 字节，TCP 加 IP 头共 40 字节，开销 4%。发 100 条 20 字节的小消息，UDP 每条 8 字节头加 20 字节 IP 头共 28 字节，开销 8/28 约等于 28.6%；若用 TCP 且每条单独成段，开销就升到 40 里的 20，即 50%。延迟上，机房内 RTT 0.1 ms 时 TCP 要多花 1 个 RTT 建连，UDP 首包直接发出；换成 200 ms 的跨洲链路，这 1 个 RTT 就是 200 ms。",
+      "tips": [
+        "先问「能承受一次重发的延迟吗」：能就用 UDP 自己做重传（DNS、QUIC、实时音视频），不能就交给 TCP。",
+        "TCP 上层必须自己定义消息边界，长度前缀或分隔符要选一个，别指望一次 read 就是一条消息。",
+        "小包高频场景算一遍头开销：UDP 的 28 字节里有 20 字节是 IP 头，批量合并比调参有效。"
+      ],
+      "pitfalls": [
+        "以为用了 TCP 就不会丢数据：进程崩溃、机器断电、磁盘写失败都会让「已确认」的数据丢失。",
+        "把 UDP 当成「不可靠所以不能用」：DNS、QUIC 大量跑在 UDP 上，可靠性由上层自己实现。",
+        "忘记 UDP 没有拥塞控制：自研协议不限速，会把同一条链路上的其他流挤死。"
+      ]
+    },
+    {
       "title": "12 字节的差额买的是状态",
       "body": "TCP 首部固定 20 字节（带选项最长 60），UDP 只有 8 字节。这 12 字节不是「写得更啰嗦」，而是 TCP 要在两个端点各存一份连接状态，必须靠报文字段不停对齐：seq 让对方知道「我发到第几字节」，ack 让回程知道「我下一个想收第几字节」，丢了靠它重传、重复靠它丢弃；window 告诉对方「我还能收多少」，少了它发送方只能靠丢包去猜对方缓存满没满；flags 承载 SYN / FIN / RST 这类控制语义，UDP 没有对应字段，所以它既不会「挥手」也不会「拒绝」。\n\n字段直接影响解析：「数据偏移|标志」那 16 位里，高 4 位是首部长度、单位是 4 字节，所以 5<<12 表示 20 字节。真实网络里带时间戳选项的段是 32 字节，按 20 字节死切就会把载荷前 12 字节当成首部读。\n\n开销可以复算：MTU 1500 时 TCP 的 MSS 是 1460、UDP 单报文载荷上限 1472；只发 1 字节业务数据，IP 层看到的是 41 字节对 29 字节，多 41.4%（12/29）。游戏帧、心跳这种小包高频业务里，这 12 字节是纯税——UDP 省带宽省的是首部，不是「协议更先进」。",
       "code": "import struct\n\nTCP = struct.Struct(\"!HHIIHHHH\")   # 源端口 目标端口 seq ack 偏移|标志 窗口 校验和 紧急指针\nUDP = struct.Struct(\"!HHHH\")       # 源端口 目标端口 长度 校验和\nSYN = 0x02\n\ndef build_tcp(sport, dport, seq, ack, flags, win=64240):\n    off = 5 << 12                  # 数据偏移 5，单位 4 字节 -> 首部 20 字节\n    return TCP.pack(sport, dport, seq, ack, off | flags, win, 0, 0)\n\ndef build_udp(sport, dport, payload):\n    return UDP.pack(sport, dport, UDP.size + payload, 0)   # length 含首部在内\n\nseg = build_tcp(49152, 80, 1000, 0, SYN)\nprint(\"tcp header\", len(seg), \"bytes\")                     # 20\nprint(\"udp header\", len(build_udp(49152, 53, 1)), \"bytes\")  # 8\n\nsport, dport, seq, ack, off_flags, win, csum, urg = TCP.unpack(seg)\nprint(\"seq\", seq, \"hdr_len\", (off_flags >> 12) * 4, \"window\", win,\n      \"SYN\", bool(off_flags & SYN))\n\nfor payload in (1, 100, 1460):\n    print(\"payload\", payload, \"tcp total\", 20 + TCP.size + payload,\n          \"udp total\", 20 + UDP.size + payload)\nprint(\"mtu 1500: tcp mss\", 1500 - 20 - TCP.size, \"udp max\", 1500 - 20 - UDP.size)\n\n\ndef inet_aton(ip):\n    return bytes(int(x) for x in ip.split(\".\"))\n\n\ndef checksum(data):\n    if len(data) % 2:\n        data += b\"\\x00\"\n    s = sum(struct.unpack(\"!%dH\" % (len(data) // 2), data))\n    while s >> 16:\n        s = (s & 0xFFFF) + (s >> 16)\n    return ~s & 0xFFFF\n\n\npseudo = struct.pack(\"!4s4sBBH\", inet_aton(\"10.0.0.1\"), inet_aton(\"10.0.0.2\"),\n                     0, 6, len(seg))\nprint(\"pseudo header\", len(pseudo), \"bytes\")               # 12\nc = checksum(pseudo + seg)\nprint(\"checksum\", hex(c))\nprint(\"verify\", hex(checksum(pseudo + seg[:16] + struct.pack(\"!H\", c) + seg[18:])))  # 0x0",

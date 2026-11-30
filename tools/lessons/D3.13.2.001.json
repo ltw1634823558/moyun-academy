@@ -2,6 +2,20 @@
   "kp_id": "D3.13.2.001",
   "sections": [
     {
+      "title": "概念：线程不安全的根源是什么、由哪几部分组成",
+      "body": "① 解决什么问题：并发程序里最贵的 bug 不是崩溃，而是**静默丢数据**——两次更新只留下一次，计数少了几万、库存卖超了、限流算错了。要定位它，得先回答「不安全从哪儿来」：不是「用了多线程」这件事本身，而是几个条件同时成立。把这个条件清单记住，才能判断一段代码在什么条件下安全，而不是靠「跑一遍没坏」下结论。\n\n② 最小构成：三条同时成立才出问题，缺一条都不出。\n- 共享可变状态：至少两条执行流能碰到同一份数据，且其中至少一条在写。只读共享永远安全；不可变对象（immutable，创建后不能改，改就生成新对象）从根上消掉这条。\n- 非原子的复合操作：原子（atomic）指「对外看一次做完、不可分割」；真实的危险操作却都是多步——「读—改—写」三步，或「检查—动手」两次调用。\n- 可抢占的调度点：这几步之间必须存在「别人能插进来」的位置——时间片用尽、阻塞调用返回、函数调用处检查切换标志（CPython 的 eval breaker，即解释器定期检查要不要让出 GIL 的钩子）、编译器或 CPU 的重排序（把后面的写提到读之前执行）。窗口越窄越难复现，但窄不等于没有。\n第四条是可见性：写先落在寄存器或写缓冲（store buffer）里，别的核看到的仍是缓存里的旧值，所以即使操作本身原子，也可能读到过期数据——这就是为什么除了互斥，还需要内存屏障（memory barrier，用来禁止重排、强制刷出的指令）。\n\n③ 边界：GIL 不是线程安全的保证。它只保证「同一瞬间一段字节码在跑」，不保证「你的多段字节码是一个整体」；更麻烦的是，当几段字节码之间恰好没有检查点时，它还会制造「碰巧原子」的假象（`box[0] = box[0] + 1` 在 CPython 3.12 上就跑不丢）。所以「压测没复现」不能当证据：能否复现取决于窗口宽度与调用密度，不取决于你跑了几遍。反过来也别把「碰巧」当「保证」：换成 free-threading 构建、换成 JVM、或在中间插一次函数调用，结论立刻反转。真正能消除这条的是「不共享」——线程本地状态、消息传递、不可变对象；其余只能靠互斥或原子操作把窗口关掉。\n\n④ 一个最小例子：本机 8 线程 × 20000 次 = 160000 次自增。窗口里没有等待时，三轮全部丢失 0 次；把读和写之间插一次 `time.sleep(0)`（真实代码里这地方是查缓存、建连接、打日志），三轮分别丢 139816 / 139787 / 139785 次，丢失率 87.4%，几乎正好等于 1 - 1/8——每次交棒后另外 7 条线程都停在同一个窗口里，最后只剩最后写回的那个人算数，实测终值只有 20184~20215。换个规模把切换间隔压到 1 µs，40 万次只活下来约 10.6 万。",
+      "tips": [
+        "判安全性用三问过一遍：共享吗？复合操作吗？中间有调用吗？三条全 yes 就是竞态，不用跑。",
+        "数「窗口里有几次调用」比数「有几条线程」准：日志、指标、`len()` 统计都会把窗口撑大。",
+        "最便宜的修法先看线程本地状态（`threading.local()`）与不可变对象，再考虑加锁。"
+      ],
+      "pitfalls": [
+        "把「跑一次全绿」当作线程安全的证明。",
+        "把 GIL 当互斥锁使，得出「Python 不用加锁」。",
+        "以为只有写才危险：读—改—写里的「读」被别人打断，同样致命。"
+      ]
+    },
+    {
       "title": "窗口里插进一次等待，160000 次自增丢掉 139785 次",
       "body": "`x += 1` 在源码里一行，在字节码里是 LOAD_GLOBAL / LOAD_CONST / BINARY_OP / STORE_GLOBAL 四段。线程只在特定指令处交棒，所以问题不在「用了多线程」，而在**这几段之间有没有让出 GIL 的地方**。\n\n实测（8 线程 × 20000 次，共 160000 次自增）：窗口里没有等待时三轮全部 lost=0，看着像线程安全；把读和写之间插一次 `time.sleep(0)`（真实代码里这次等是查缓存、建连接、RPC），三轮分别丢 139816 / 139787 / 139785 次，丢失率 87.4%，几乎正好是 1 - 1/8——每次交棒后另外 7 个线程都停在同一个窗口里，最后只剩「最后一个写回的人」算数，实际值只有 20184~20215 条。\n\n同一个根源换个皮就是 TOCTOU：连接池上限 4，8 个请求先查 `len(pool) < 4` 再建连，实测池子变成 8 个，超限 100%。检查和动手之间被插了一次建连耗时，检查结果当场作废。",
       "code": "\"\"\"同一份增量逻辑: 增量窗口里有没有\"等\", 决定丢不丢更新。\"\"\"\nimport sys, threading, time\n\nTHREADS, PER = 8, 20000          # 8 x 20000 = 160000 次自增\nTOTAL = THREADS * PER\n\n\ndef run(step, interval=0.001):\n    sys.setswitchinterval(interval)   # 交棒间隔; 默认 0.005\n    c = {\"v\": 0}\n\n    def work():\n        for _ in range(PER):\n            step(c)\n\n    ts = [threading.Thread(target=work) for _ in range(THREADS)]\n    t0 = time.perf_counter()\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    lost = TOTAL - c[\"v\"]\n    return TOTAL, c[\"v\"], lost, time.perf_counter() - t0\n\n\ndef busy(c):                     # 读和写之间没有任何让出 GIL 的操作\n    tmp = c[\"v\"]\n    c[\"v\"] = tmp + 1\n\n\ndef with_wait(c):                # 读和写之间插一次等待\n    tmp = c[\"v\"]\n    time.sleep(0)                # 真实代码里这次等是查缓存/建连接/RPC\n    c[\"v\"] = tmp + 1\n\n\nfor name, step in ((\"no-wait  \", busy), (\"with-wait\", with_wait)):\n    for r in range(3):\n        exp, got, lost, el = run(step)\n        # 实测: no-wait 三轮 lost=0; with-wait 三轮 87.3%~87.4% (接近 1 - 1/8)\n        print(\"%s round%d expected=%d actual=%d lost=%d (%.1f%%) wall=%.2fs\"\n              % (name, r + 1, exp, got, lost, 100.0 * lost / exp, el))\n\nLIMIT, pool = 4, []              # 池子上限 4\n\n\ndef checkout():\n    if len(pool) < LIMIT:        # 检查\n        time.sleep(0.002)        # 建连\n        pool.append(1)           # 动手\n\n\nts = [threading.Thread(target=checkout) for _ in range(8)]\nfor t in ts:\n    t.start()\nfor t in ts:\n    t.join()\n# 实测: 8 个请求全部通过检查, 池子变成 8 个, 超限 4 个\nprint(\"pool: limit=%d requests=8 actual_size=%d overflow=%d\"\n      % (LIMIT, len(pool), len(pool) - LIMIT))\n",

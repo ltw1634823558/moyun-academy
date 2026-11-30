@@ -2,6 +2,20 @@
   "kp_id": "D3.2.10.001",
   "sections": [
     {
+      "title": "概念：文件系统与 inode 是什么、由哪几部分组成",
+      "body": "① 解决什么问题。磁盘是一堆固定大小的块，没有「文件」这个概念。要在上面提供「名字 → 一串字节」的映射，并同时满足四件事：名字和数据的分离（同一份数据可以有多个名字，改名不影响正在打开它的人）、随机读写（seek 到任意偏移）、目录层级、崩溃后还能修复（写到一半断电不能毁掉整个目录树）。inode（索引节点）就是这四件事里最关键的一层：它把「文件的内容和元数据」与「文件的名字」彻底分开。\n\n② 最小构成。一个典型的类 Unix 文件系统（ext4）由五样东西构成：**inode**——一个文件的所有元数据，包括类型（普通文件 / 目录 / 符号链接）、权限位、所有者、大小、三个时间戳（atime 访问时间、mtime 修改时间、ctime 状态变更时间）、**数据块指针**（指向真正存内容的磁盘块，ext4 用 extent 描述一段连续区间）、以及**链接计数**（有多少个目录项指向它）；inode 里没有文件名。**目录项**（dentry）——目录本身也是一类特殊文件，它的内容就是一张表：名字 → inode 号。**数据块**——固定 4 KB（可配），文件内容按块存放。**超级块**——整个卷的参数（块大小、inode 总数、位图位置）。**位图**——inode 位图和块位图，记录哪些在用。\n所以「打开一个文件」的真实动作是：按路径逐级查目录项拿到 inode 号 → 读 inode → 得到数据块位置 → 建一个内存里的打开文件对象（fd 指向它）。\n\n③ 边界。几个高频误解都源自「inode 不含名字」这一条：**硬链接**——两个目录项指向同一个 inode，链接计数为 2，删掉其中一个只是把计数减到 1，数据还在；**符号链接**——自己是一个独立 inode，内容是「另一个路径的字符串」，能跨文件系统，源删了它就悬空；**`rm` 不等于删数据**——它删的是目录项并把链接计数减 1，计数归零**并且**没有进程还打开着这个文件，数据块才被回收，所以删掉一个正在被 `tail -f` 的大文件，磁盘空间不会立刻释放；**inode 会被用尽**——小文件多的时候（每个空文件也占 1 个 inode），会出现 `df` 显示还有空间、创建文件却报 No space left on device，这时要看 `df -i`；ext4 的 inode 数量在格式化时就定了（默认按每 16 KB 一个估算）；**崩溃一致性**靠日志（journal）——先写日志再写数据，重启后重放。\n\n④ 最小例子。写一个 1 KB 的文件：占 **1 个 inode** + **1 个 4 KB 数据块**，磁盘实际消耗 4 KB，剩下 3 KB 是块内部碎片。若块大小 4 KB，1 亿个 1 KB 小文件就要 1 亿个 inode 加 **400 GB** 块空间，而真正的内容只有 100 GB。再看随机读写：文件偏移 5000 落在第 1 号块（5000 / 4096 = 1，块号从 0 起，偏移 904），所以 `seek(5000); read(100)` 只需要读这一个块的 904~1003 字节——**一次块读取**，与文件总大小无关，这正是「文件支持随机访问」而「管道只支持流」的区别。",
+      "tips": [
+        "排查「磁盘满」把 `df -h` 和 `df -i` 一起看：后者显示 0% 可用就是 inode 用尽，删小文件才有效。",
+        "删大文件后空间没释放，先 `lsof | grep deleted` 找还打开着它的进程。",
+        "目录里文件数超过几千时遍历会变慢（目录项是线性表），按前缀分目录能显著改善。"
+      ],
+      "pitfalls": [
+        "把 `rm` 当成立刻释放空间：有进程还开着就不会释放，写日志时反复删日志却不见空间下降就是这个原因。",
+        "以为硬链接能跨设备：软链接可以，硬链接不行，跨文件系统会直接报错。",
+        "以为 inode 号就是文件名：重命名文件 inode 号不变（`mv` 只改目录项），但拷到另一个盘再拷回来就换了。"
+      ]
+    },
+    {
       "title": "路径解析靠目录项，inode 才是文件本体",
       "body": "打开 `tmp/a.txt` 时内核逐段查表：在根目录里找 `tmp` 的目录项，拿到 inode 号，再读该 inode 找到目录数据块，在里面找 `a.txt`。**目录就是一张「名字 → inode 号」的表**，它和普通文件用同一套结构存储，所以目录自己也有 inode 号（本次实测 14636698789575097）。\n\ninode 存 mode、属主、大小、时间戳、链接数、数据块指针，**唯独不存名字**。这个取舍决定三件事：\n\n- 改名只改目录项，inode 不动：实测 `os.rename` 前后 `st_ino` 都是 10414574138915259。\n- 同一份数据可以有多个名字（硬链接），名字之间没有主次。\n- 只要进程还握着 fd，名字全删光数据也还在——它握的是 inode，不是路径。\n\n「谁管什么」在这里划得清楚：目录管命名空间，inode 管元数据与块指针，进程只持有一个 fd 数组。症状也因此分家：`ENOENT` 在名字层，`EACCES` 在 inode 的权限位，`Too many open files` 在进程层。",
       "code": "import os, tempfile, shutil\n\ntmp = tempfile.mkdtemp(prefix=\"ino_\")\ntry:\n    a = os.path.join(tmp, \"a.txt\")\n    b = os.path.join(tmp, \"b.txt\")\n    for path, text in ((a, \"x\" * 1000), (b, \"y\" * 5)):\n        with open(path, \"w\", encoding=\"utf-8\") as f:\n            f.write(text)\n\n    # 同一个目录里两个名字 -> 两个不同的 inode\n    for name in (\"a.txt\", \"b.txt\"):\n        st = os.stat(os.path.join(tmp, name))\n        print(name, \"ino\", st.st_ino, \"nlink\", st.st_nlink, \"size\", st.st_size)\n\n    # 目录自己也是一个 inode，名字表就存在它指向的数据块里\n    print(\"dir ino\", os.stat(tmp).st_ino)\n\n    # rename 只改目录项里的名字，不动 inode\n    before = os.stat(a).st_ino\n    os.rename(a, os.path.join(tmp, \"c.txt\"))\n    after = os.stat(os.path.join(tmp, \"c.txt\")).st_ino\n    print(\"rename keeps inode:\", before == after, \"ino\", after)\n\n    # DirEntry.stat() 走的是目录扫描结果，Windows 上不填 inode\n    for e in os.scandir(tmp):\n        if e.name == \"c.txt\":\n            print(\"scandir stat ino\", e.stat().st_ino, \"os.stat ino\", os.stat(e.path).st_ino)\nfinally:\n    shutil.rmtree(tmp, ignore_errors=True)\nprint(\"cleaned\", not os.path.exists(tmp))",

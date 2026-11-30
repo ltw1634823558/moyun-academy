@@ -2,6 +2,20 @@
   "kp_id": "D3.8.2.001",
   "sections": [
     {
+      "title": "概念：HTTP 状态码是什么、由哪几部分组成",
+      "body": "状态码要解决的是「这次请求的失败出在哪一站」。它不是给人看的提示语，而是流水线上的回执：客户端只看三位数字就能判断该重发、该跳转、还是该放弃。最大的误解是以为所有 5xx 都是应用自己写出来的。\n\n最小构成三件：① 码段（1xx 信息、2xx 成功、3xx 重定向、4xx 客户端侧问题、5xx 服务端侧问题，区间本身只表示「谁的责任」）；② 配套头部（`Location` 给下一跳 URL，`WWW-Authenticate` 告诉客户端该用哪种方式证明身份，`Retry-After` 给出可重试的时间）；③ 生成者（谁写出这个码：应用自己、网关/反向代理、浏览器）。少了第二件，码的含义就残缺——401 没有 `WWW-Authenticate`，客户端根本不知道该带什么凭证重发。\n\n边界：502 与 504 只能由站在上游前面的那一层生成，判据是「网关有没有从上游收到过状态行」——连上了却没收到状态行是 502，连上了但等超时是 504；301/308 永久、302/307 临时，差别要到第二跳才显形（永久会把映射写进客户端缓存）；401 与 403 的分界就是响应里有没有 `WWW-Authenticate`，不是「有没有登录」；405 与 404 的分界是路径在不在。\n\n最小例子：`/loop` 302 到自己时，urllib 在第 5 次请求后抛 `HTTPError 302 ... would lead to an infinite loop`（5 = 1 次原始请求 + `max_repeats` 的 4 次）；浏览器更宽容，要跳到 20 次上下才报错。同一次失败里，网关连上游没收到状态行是 502，收到状态行但超时是 504。",
+      "tips": [
+        "先问「这个码是谁写的」：500 是应用，502/504 是网关，3xx 可能来自任何一层，判据决定你去查哪台机器。",
+        "读 404/405 时先看路径在不在：路径在、方法不对是 405；路径不在才是 404，两者的修法完全不同。",
+        "配重定向时问第二跳：301 会进客户端缓存、之后一个字节都不发，302 才是「每次都发」。"
+      ],
+      "pitfalls": [
+        "把 502/504 当应用报错去查业务代码：上游根本没回状态行，改业务逻辑不会让码变化。",
+        "以为 401 与 403 的区别是「登录没登录」：真正的分界是响应里有没有 `WWW-Authenticate`。",
+        "把 301 写进临时活动地址：映射进了浏览器缓存，几个月后用户仍被送去旧地址。"
+      ]
+    },
+    {
       "title": "502 和 504 不是你的代码写的：状态码记的是流水线上哪一站出的问题",
       "body": "一次请求的 5xx 里，只有 500 是应用自己「正常地」回出来的。502 和 504 只能由**站在上游前面的那一层**（网关、反向代理、负载均衡）生成：它去连上游，连上了却一个字节都没收到，就回 502；连上了却等不到响应、超时了，就回 504。两个码是同一次失败的两个阶段，判据是「网关有没有从上游收到过状态行」，跟耗时的绝对值无关——慢但最终回了 200 的上游不会变成 504，快但断连的上游也不会变成 502。\n\n实测：让网关分别打「接受连接后立刻关闭」和「2 秒后才回」两个上游（超时设 0.5 秒），前者 22.8 ms 回 502，后者 512.8 ms 回 504。\n\n这两次失败里，应用侧一行日志都不会有：请求根本没到应用手上。所以看到 502 先查网关到上游的连通性（端口、容器名、健康检查、TLS 版本），看到 504 先查上游自己的处理时间；去翻应用日志是白翻。反过来说，应用要是自己回了 502，说明它正在当别人的网关——这时候该看的还是它下游的那一层。",
       "code": "import http.client, http.server, socket, threading, time\n\nclass Slow(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        time.sleep(2.0)                      # 上游要 2 秒才回\n        try:\n            self.send_response(200)\n            self.send_header(\"Content-Length\", \"2\")\n            self.end_headers()\n            self.wfile.write(b\"ok\")\n        except OSError:                      # 客户端已经超时走了\n            pass\n    def log_message(self, *a):\n        pass\n\nslow = http.server.HTTPServer((\"127.0.0.1\", 0), Slow)\nthreading.Thread(target=slow.serve_forever, daemon=True).start()\n\ndrop = socket.socket()\ndrop.bind((\"127.0.0.1\", 0))\ndrop.listen(5)\n\ndef accept_and_close():\n    while True:\n        try:\n            conn, _ = drop.accept()\n        except OSError:\n            return\n        conn.close()                         # 收到连接，一个字节都不回\n\nthreading.Thread(target=accept_and_close, daemon=True).start()\n\ndef gateway(port, timeout):\n    t0 = time.perf_counter()\n    try:\n        c = http.client.HTTPConnection(\"127.0.0.1\", port, timeout=timeout)\n        c.request(\"GET\", \"/\")\n        r = c.getresponse()\n        r.read()\n        c.close()\n        return r.status, \"upstream answered\", (time.perf_counter() - t0) * 1000\n    except TimeoutError:\n        return 504, \"connected, never answered\", (time.perf_counter() - t0) * 1000\n    except OSError:\n        return 502, \"closed, zero bytes back\", (time.perf_counter() - t0) * 1000\n\nprint(\"upstream          code  what the gateway saw     elapsed\")\nfor label, port, to in ((\"accept+close\", drop.getsockname()[1], 1.0),\n                         (\"slow (2 s)\", slow.server_address[1], 0.5)):\n    code, why, ms = gateway(port, to)\n    print(f\"{label:<18}{code}  {why:<24}{ms:7.1f} ms\")\nslow.shutdown()\ndrop.close()\n",

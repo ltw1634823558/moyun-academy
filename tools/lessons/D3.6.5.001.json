@@ -2,6 +2,20 @@
   "kp_id": "D3.6.5.001",
   "sections": [
     {
+      "title": "概念：索引失效是什么、由哪几部分组成",
+      "body": "① 解决什么问题：让「按值定位几十行」不要退化成「把整表逐行取出来现算一遍」。索引（index）是一份按 (列值, 行标识) 排好序的独立副本；它能不能用，取决于查询条件（谓词）能不能翻译成这份副本上的一段连续区间。所谓「失效」不是索引坏了或者不存在，而是端点算不出来，优化器只能退回全表扫描（SCAN）。\n\n② 最小构成：一棵有序结构（B+ 树，叶子层按键排好序并指向行）+ 一个可翻译的谓词（`=`、`<`、`>`、`BETWEEN`，或以常量开头的 `LIKE 'abc%'`）+ 统计信息（表有多少行、某列的基数有多大）+ 成本模型（优化器按「预计要读多少行」在两套方案里挑一个）。四件里少任何一件都可能走向 SCAN：谓词算不出区间，或者统计信息说「这个条件筛不掉多少行」，优化器都会主动放弃索引。\n\n③ 边界：判断只需要一句话——把 WHERE 里那一列剥掉所有包装后，它是否还单独出现在比较符的一侧。套了 `substr()`、`date()`、`CAST()`，加了 `+1`，拼了 `|| ''`，这一列就不再「光秃秃」，端点随之消失；`LIKE '%abc'` 的问题在通配符跑到前面，没有已知前缀。联合索引（多列合成一个索引）还要守最左前缀，从第二列开始的条件单独用不上；隐式类型转换（字符串列跟数字比）会把列包上一层转换函数，效果与套函数一样。反过来也要记住两个「看起来像失效」的正常现象：选择性太低（比如状态只有 3 种取值）时优化器主动不选索引；小表直接扫 10 行可能比走索引再回表更便宜。\n\n④ 一个最小例子：一张 2,000 行的用户表，行标识从 `user0000` 排到 `user1999`。`WHERE name LIKE 'user00%'` 的前缀已知，能给出 user00 到 user01 之前的区间，实际只读约 100 行（user0000–user0099），是 2,000 行的 1/20。改成 `WHERE substr(name,1,6) = 'user00'`，语义完全相同，但 name 被包在函数里，端点算不出来，只能 SCAN 2,000 行，而且每行都先取 name 再算 substr——20 倍的读放大，而 SQL 只差了一层调用。",
+      "tips": [
+        "判据一句话：列被包装了就没有端点；`LIKE 'abc%'` 有端点，`LIKE '%abc'` 没有。",
+        "联合索引守最左前缀：(a, b) 能服务 a、a+b，服务不了只用 b 的查询。",
+        "先用 `EXPLAIN` 看清是 SEARCH 还是 SCAN 再下结论，而不是靠「我加了索引」的信念。"
+      ],
+      "pitfalls": [
+        "以为「加了索引就快了」：索引存在但谓词算不出区间，执行计划照样是 SCAN，还多付一份写入维护成本。",
+        "在索引列上用函数或运算图方便（`date(created_at) = ...`、`price + 1 > 100`）：把可搜索的区间变成每行现算。",
+        "把低基数列（状态、性别）单独建索引当优化：优化器多半不用，写了还要维护，收益接近 0。"
+      ]
+    },
+    {
       "title": "「失效」的判据只有一条：谓词还能不能给出索引副本上的一段区间",
       "body": "索引不是表的附属物，而是一份按 `(列值, rowid)` 排好序的独立副本。查询能用它，只因为谓词能翻译成这份副本上的**一段连续区间**：给出左右端点，二分跳位，读几十行就收工。所谓「失效」，就是端点算不出来，优化器只能退回逐行判断——每一行都要把列取出来现算一次。\n\n判据只有一句：**把 WHERE 里那一列剥掉所有包装后，它是否还单独出现在比较符的一侧，且这个比较符能给出边界**（`=`、`<`、`>`、`BETWEEN`，或模式以常量开头的 `LIKE`）。套了 `substr()`、`date()`、`CAST()`，加了 `+1`，拼了 `|| ''`，这一列就不再「光秃秃」，端点随之消失。\n\n下面的 SQL 在一张 2000 行的表上跑了 7 条 `EXPLAIN QUERY PLAN`：只有 3 条给出 `SEARCH`（带 `name=?` 或 `name>? AND name<?` 端点），另外 4 条都是 `SCAN`。最像等值的 `substr(name,1,6) = 'user00'` 反而要扫全表，原因是取 `name` 才能算 `substr`，取 `name` 就是取行。",
       "code": "-- sqlite3 3.49\nCREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, b INTEGER);\nINSERT INTO t(id, name, b)\nWITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM s WHERE i < 1999)\nSELECT i, printf('user%06d', i), i % 7 FROM s;\nCREATE INDEX idx_name ON t(name);\n\n-- 1) 列裸着出现，比较符给出等值端点 -> SEARCH (name=?)\nEXPLAIN QUERY PLAN SELECT * FROM t WHERE name = 'user000123';\n-- 2) 列被函数包住，端点算不出来 -> SCAN t\nEXPLAIN QUERY PLAN SELECT * FROM t WHERE substr(name,1,6) = 'user00';\n-- 3) 列被拼接包住 -> SCAN t\nEXPLAIN QUERY PLAN SELECT * FROM t WHERE name || '' = 'user000123';\n-- 4) 模式以常量开头，但排序规则是 BINARY -> SCAN t USING COVERING INDEX idx_name\nEXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE name LIKE 'user0001%';\n-- 5) GLOB 区分大小写，和 BINARY 索引对得上 -> SEARCH (name>? AND name<?)\nEXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE name GLOB 'user0001*';\n-- 6) 后缀模式没有左端点 -> SCAN\nEXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE name LIKE '%000123';\n-- 7) 关掉 LIKE 的大小写不敏感，同一条前缀模式立刻变成区间查找\nPRAGMA case_sensitive_like = ON;\nEXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE name LIKE 'user0001%';\nPRAGMA case_sensitive_like = OFF;\n\n-- 7 条计划里 3 条 SEARCH、4 条 SCAN；下面三个计数是真实命中行数 1 / 100 / 1\nSELECT (SELECT count(*) FROM t) AS rows_total,\n       (SELECT count(*) FROM t WHERE name = 'user000123') AS eq_rows,\n       (SELECT count(*) FROM t WHERE name GLOB 'user0001*') AS glob_rows,\n       (SELECT count(*) FROM t WHERE name LIKE '%000123') AS suffix_rows;",

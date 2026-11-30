@@ -2,6 +2,20 @@
   "kp_id": "D1.8.004.001",
   "sections": [
     {
+      "title": "概念：Go 接口是什么、由哪几部分组成",
+      "body": "① 解决什么问题。同一件事常有多实现：存储可能是本地文件、内存 map、对象存储，调用方只关心「能按 key 读写」。若按具体类型写参数，换实现就要改所有调用点，测试也没法塞假的进去。接口（interface，方法签名的集合）把「需要会做什么」抽成契约：实现方按契约给方法，使用方按契约编程，两边解耦，同时保留运行时的多态（同一个调用点在不同动态类型上跑不同代码）。\n\n② 最小构成。四部件：**方法集**，若干条「名字 + 参数 + 返回值」的签名，只有签名没有实现，方法名首字母大写才能被别的包调用；**实现关系**，隐式，无 implements 关键字，类型的方法集包含要求的那几条即算实现；**方法集的两个版本**，值接收者 `func (t T) M()` 让 T 与 *T 都含 M，指针接收者 `func (t *T) M()` 只让 *T 含 M，因为改的是被指向的数据；**接口值**，两个机器字，一个存动态类型（带方法表的 itab），一个存数据指针，所以可比较，也可能是「类型非空、数据为 nil」的半空状态。\n\n③ 边界。接口没有字段，也表达不了「相等」「有序」，那得靠方法实现；方法越多实现成本越高，小接口优先，1 到 3 个方法是常见尺寸；接口值是值拷贝，塞大结构体会复制，共享要放指针；any 接受一切也放弃一切检查；接口分派多一次间接跳转，热路径可能被内联，冷路径不必在意。\n\n④ 最小例子。`io.Writer` 只有 1 个方法 `Write(p []byte) (n int, err error)`，对上这 1 条签名就算实现；`*os.File` 与 `*bytes.Buffer` 各算 1 个实现者，同一个 `fmt.Fprintf(w, ...)` 因此能往 2 种目的地写。接口里再加 3 个方法，每个实现者就得多写 3 个函数。",
+      "tips": [
+        "接口定在使用方：先看调用点到底要哪几个方法，再写接口，别按实现方的全貌定。",
+        "静态确认某类型实现了接口，编译期赋值一次就够：`var _ io.Writer = (*os.File)(nil)`。",
+        "从接口值取回具体类型用 v, ok := iface.(T)；多种情况用 type switch，带 ok 的写法不会 panic。"
+      ],
+      "pitfalls": [
+        "typed-nil 陷阱：接口里装着 nil 指针时接口本身非 nil，`if err != nil` 判真是经典的「成功却报错」。",
+        "方法集错配：给 T 定义了指针接收者方法，T 就不满足接口，只有 *T 满足。",
+        "把接口当万能抽象层：方法一多，实现成本暴涨，还挡不住装箱与 nil 问题。"
+      ]
+    },
+    {
       "title": "隐式实现：判定标准是方法集，接口由使用方定义",
       "body": "Go 没有 `implements`。类型 T 是否满足接口 I，只看一件事：**I 的方法集合里每个方法，是否都以完全相同的签名出现在 T 的方法集里**——方法名、参数类型、返回类型缺一不可。判定在**编译期**完成，产物里既没有类型注册表，也没有运行时的实现查找。\n\n自由就在这里：**接口不必由实现方提供**。`sort.Interface` 由 `sort` 包定义，任何包里的类型只要写了 `Len/Less/Swap` 就能用 `sort.Sort`；定义接口的包不必 import 实现者，实现者也不必 import 接口。\n\n于是惯例反过来：**接口定义在使用方，而且尽量小**。业务包需要一个「能接一行日志」的东西，就写三行的 `type sink interface { Write([]byte) (int, error) }`；同一个 `*os.File` 能同时满足许多互不知情的这种接口。\n\n代价是**可发现性差**：搜不到「谁实现了它」，方法改名后编译错误报在远处的赋值处而非定义处。把关系固化成 `var _ I = (*T)(nil)`，失败点就落在维护者看得见的那一行。",
       "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\npackage main\n\nimport \"fmt\"\n\n// 一个普通类型，没有 import 任何接口所在的包\ntype logSink struct {\n\tlines []string\n}\n\nfunc (s *logSink) Write(p []byte) (int, error) {\n\ts.lines = append(s.lines, string(p))\n\treturn len(p), nil\n}\n\nfunc (s *logSink) Count() int { return len(s.lines) }\n\n// 调用方 A：只要「能写」\ntype writer interface {\n\tWrite(p []byte) (int, error)\n}\n\n// 调用方 B：只要「能数」\ntype counter interface {\n\tCount() int\n}\n\n// 调用方 C：两样都要，用接口组合，而不是重抄两个方法\ntype writeCounter interface {\n\twriter\n\tcounter\n}\n\nfunc emit(w writer, msg string) {\n\t_, _ = w.Write([]byte(msg))\n}\n\nfunc report(c counter) { fmt.Println(\"条数:\", c.Count()) }\n\nfunc main() {\n\ts := &logSink{}\n\temit(s, \"hello \")\n\temit(s, \"world\")\n\treport(s)\n\n\tvar wc writeCounter = s // 组合接口同样被隐式满足\n\tfmt.Println(\"组合接口条数:\", wc.Count())\n\n\t// 把满足关系固化成编译期断言：不满足时错误就报在这一行\n\tvar _ writer = (*logSink)(nil)\n}",

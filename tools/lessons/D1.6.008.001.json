@@ -2,6 +2,21 @@
   "kp_id": "D1.6.008.001",
   "sections": [
     {
+      "title": "概念：异常处理的粒度是什么、由哪几部分组成",
+      "body": "异常处理的粒度回答一个问题：**一个失败应该在哪一层被接住，接住之后要不要继续往上抛**。粒度太粗会吞掉本该让进程结束的信号，粒度太细会让同一类失败散落在十几处 `try` 里。可判定的后果有四条，全从外部看得见：实测 `issubclass(KeyboardInterrupt, Exception)` 为 `False`，所以 `except Exception` 拦不住 Ctrl-C，而裸 `except:` 等价于 `except BaseException:` 两支都拦，进程停不下来只剩 `kill -9`，`-9` 又不执行任何清理；接住 `SystemExit` 之后脚本退出码从 `1` 变成 `0`，CI 读 0 就判成功放行；把 5 种异常塞进一个 `except` 块，日志里只剩一句「失败了」，定位时间按小时计。\n\n最小构成有六个部件，职责各占一块。**try 块**划定唯一受保护的范围——只有它里面的语句受这个 `try` 管，`except` 块里再抛的异常不会回到同一个 `try`；**raise** 构造异常对象并沿调用栈向上抛，可以带 `from cause` 显式声明因果；**except 子句**按书写顺序逐个匹配，第一个匹配的胜出就停，所以子类必须写在父类前面，否则父类会把子类遮住；**else** 只在 `try` 完全没有异常时执行，职责是「正常路径」，把它塞进 `try` 会让它自己的异常被下面的 `except` 误接；**finally** 无论正常、异常、`return` 都执行，职责是释放资源；**异常对象**自带 `type`、`args`、`__traceback__`、`__cause__`、`__context__`，后两个正好是「显式链」与「隐式链」。层级上还有一层部件关系：`BaseException` 是根，直接子类只有 `Exception`、`KeyboardInterrupt`、`SystemExit`、`GeneratorExit` 四个。\n\n边界要跟四样东西分清。与 `if` 判断的差别是**控制流是否可分离**：`if` 只能处理当前函数能预判的错误，异常把「检测点」与「处理点」拆到不同栈帧，代价是错误可能跨过不该跨的边界。与 `finally` 的差别是**语义位置**：`else` 描述正常路径、`finally` 描述收尾，执行顺序是先 `else` 后 `finally`。与 `except Exception` 的差别是**是否包含系统信号**：那三个非 `Exception` 子类本来就该一路往上冒，拦它们不是「容错」，是「让进程无法被正常终止」。与 `assert` 的差别是**谁有权失败**：`assert` 表达内部不变量，`python -O` 会把它整句删掉，输入校验必须用 `raise`。\n\n最小例子（本机 3.12 实跑）：`int('12a')` 抛 `ValueError: invalid literal for int() with base 10: '12a'`，`int(None)` 抛 `TypeError: int() argument must be a string, a bytes-like object or a real number, not 'NoneType'`——同一行代码、两种完全不同的失败，`except ValueError` 只接第一种，第二种一路冒到顶层。要两条落在一个分支写 `except (ValueError, TypeError) as e`；要区分对待就写两个子句，把 `ValueError`（数据格式错）与 `TypeError`（调用方式错）分成两条日志——这就是「粒度」的具体含义：一个 `except` 块里的异常，必须能用同一段话向用户解释。",
+      "tips": [
+        "写 `except` 就写 `except Exception`，把 `BaseException` 留给「确知自己在拦什么、并且拦完会 `raise` 回去」的场合。",
+        "粒度按「同一个处理动作」划：一个 `except` 块里的异常要能用同一段话解释，解释不了就该拆开。",
+        "`raise NewError(...) from e` 保留原因链，裸 `raise` 只重抛不改类型；两者都对，唯独 `raise NewError(...)` 裸抛会把原异常藏进 `__context__`。",
+        "`finally` 里不要 `return`：它会吞掉正在冒泡的异常，把一次失败变成一次正常返回。"
+      ],
+      "pitfalls": [
+        "在 `while True` 主循环外套裸 `except:` 做容错：Ctrl-C 停不下来，被 `kill -9` 时正在写的文件留下半个对象，下次启动解析失败。",
+        "用 `except Exception` 包住整个 `main()`：任何真 bug 都被记成一条 warning，退出码恒为 0，坏数据照样写进库。",
+        "把 `except ValueError` 写在 `except Exception` 后面：父类先匹配，`ValueError` 分支永远走不到，看着分了类其实只有一个分支在工作。"
+      ]
+    },
+    {
       "title": "裸 except 吞掉的是 Ctrl-C，不是某个异常",
       "body": "`issubclass(KeyboardInterrupt, Exception)` 实跑结果是 `False`，`SystemExit` 同样是 `False`——它们挂在 `BaseException` 下，和 `Exception` 是兄弟而不是子孙。`except Exception` 只拦兄弟这一支，裸 `except:`（等价于 `except BaseException:`）两支都拦。这个差别不落在风格判断上，它落在「这行代码决定进程能不能被停掉」上。\n\n实跑第一段：`swallow_all` 里裸 `except:` 接住 `KeyboardInterrupt`，函数照常 `return` 一个字符串。真实场景比这长——你的采集任务跑了四十分钟，用户按 Ctrl-C，屏幕上多打几行日志，进程继续跑。现场能用的手段只剩 `kill -9`，而 `-9` 不执行任何清理：临时文件留着、数据库连接半开、正在写一半的文件被撕成两半。这是数据事故的形状，不是命名争议。\n\n第二段更隐蔽：`run_job(False)` 里任务失败本该 `sys.exit(1)`，裸 `except:` 把它接住再 `return 0`，实跑打印的返回码就是 `0`。CI 读到 0 判成功，坏构建被放行上线；systemd 看到 0 不重启，服务就那么死着。`SystemExit` 被吞掉时的特征是**没有任何报错**，只有退出码悄悄变了，排查的时候连线索都没有。\n\n把 `except:` 改成 `except Exception:` 同时消灭这两类事故，因为 `BaseException` 里除 `Exception` 之外那几个——`KeyboardInterrupt`、`SystemExit`、`GeneratorExit`——本来就都该一路往上冒。真要兜住全部，写 `except BaseException:` 并在块里 `raise` 回去，让「我知道自己在拦什么」显式写在代码里。",
       "code": "print('KeyboardInterrupt 是 Exception 子类:', issubclass(KeyboardInterrupt, Exception))\nprint('SystemExit 是 Exception 子类:', issubclass(SystemExit, Exception))\n\ndef swallow_all():\n    try:\n        raise KeyboardInterrupt\n    except:                        # 裸 except = except BaseException\n        return 'Ctrl-C 被吞，函数正常返回'\n\nprint('裸 except:', swallow_all())\n\ndef narrow():\n    try:\n        raise KeyboardInterrupt\n    except Exception:              # 拦不住 KeyboardInterrupt\n        return '永远到不了这里'\n\ntry:\n    narrow()\nexcept KeyboardInterrupt:\n    print('except Exception 不拦 KeyboardInterrupt，一路冒到最外层')\n\ndef run_job(ok):\n    try:\n        if not ok:\n            raise SystemExit(1)    # 本该让退出码变成 1\n        return 0\n    except:\n        return 0                   # 退出码被改写成 0\n\nprint('job 失败时的返回码:', run_job(False))",

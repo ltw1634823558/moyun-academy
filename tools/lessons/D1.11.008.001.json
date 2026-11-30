@@ -2,6 +2,20 @@
   "kp_id": "D1.11.008.001",
   "sections": [
     {
+      "title": "概念：SQL 优化是什么、由哪几部分组成",
+      "body": "问题：「这条 SQL 慢」不是可执行的说法——它没告诉你扫了多少行、用了哪个索引、慢在哪一段。拿这句话去改代码只能靠猜，猜对了也无法证明是改动起了作用。优化要做的第一件事是把抱怨换成可测量的事实：这条查询全表扫描了 10 万行、执行了 310,012 步、耗时 3.6 ms。有了数字才谈得上定位瓶颈、验证改动、判断值不值得付写侧代价。\n\n最小构成，逐个部件说职责：\n- **观测层**：sqlite 的 `EXPLAIN QUERY PLAN`（看 `SCAN` 还是 `SEARCH`）、MySQL 的 `EXPLAIN`（看 `type` / `key` / `rows` / `Extra`）、慢查询日志、以及真实步数（sqlite 用 `set_progress_handler` 数 VM 指令）。\n- **诊断判据**：`SCAN` 是逐行读完整张表；`SEARCH ... USING INDEX` 是跳到起点再顺着读；`Using filesort` 表示无法靠索引顺序满足 `ORDER BY`、要额外排一遍；`Using temporary` 表示中间要建临时表。\n- **可动的手段**：加索引、把列上的函数改写成对列的半开区间、用覆盖索引省掉回表、用键集分页替代 `OFFSET`、把 `HAVING` 里的行级过滤挪到 `WHERE`。\n- **验证回路**：改动前后各取一次计划与数字，两次不同才算改动生效；只改 SQL 不看计划，等于没验证。\n- **代价侧**：每个手段都有成本——索引让写变慢、空间变贵；覆盖索引让索引变宽；键集分页要求客户端回传上次的键。\n\n边界，说清它管不到的地方：\n- **计划是「打算怎么读」，不是耗时**：`rows` 是统计信息估出来的，可能过时；真实数字要靠步数或耗时。\n- **索引不是越多越好**：7 倍插入代价换来的可能是一个根本不会被选中的索引。\n- **优化不能替代正确性**：把 `OFFSET` 换成键集分页首先是为了顺序稳定，不只是为了快。\n- **小数据集上看不到问题**：1 千行表上 `SCAN` 与 `SEARCH` 都是零点几毫秒，10 万行才拉开差距。\n\n最小例子（具体数字）：10 万行的 `orders`。`SELECT count(*) FROM orders WHERE status = 'paid'` 的计划是 `SCAN orders`，实测 310,012 步 / 约 3.6 ms；同一个表改成 `WHERE created = '2024-01-05'`，计划 `SEARCH orders USING COVERING INDEX idx_orders_created (created=?)`，10,730 步 / 约 0.1 ms。步数差约 29 倍、时间差约 36 倍，这两个数字就是「优化生效」的证据；而建 `idx_orders_created` 的代价是每次插入多维护一棵索引树。",
+      "tips": [
+        "先写 `EXPLAIN QUERY PLAN` 再动手改 SQL，改完再写一遍，两次计划不同才算改动生效。",
+        "把「慢」换算成步数或行数再汇报：310,012 步比「有点慢」能推动决策。",
+        "`rows` 一类的预估行数是估计值，有争议时用真实步数或慢查询日志对账。"
+      ],
+      "pitfalls": [
+        "以为是网络慢或缓存没命中，实际是 `SCAN` 了 10 万行，改完才发现瓶颈在谓词上。",
+        "加完索引就宣布优化完成，没再看一次计划——优化器可能压根没选它。",
+        "在 1 千行的测试库上验证性能，两条路径都是毫秒级，线上 10 万行才暴露。"
+      ]
+    },
+    {
       "title": "「慢」不是可执行的说法，计划才是",
       "body": "「这条 SQL 慢」是抱怨不是线索：它没告诉你扫了多少行、用了哪个索引。**优化只能从计划开始**：把抱怨换成「这条查询全表扫描了 10 万行，执行了 31 万步」。\n\n- sqlite 用 `EXPLAIN QUERY PLAN`：`SCAN orders` 是逐行读完整张表；`SEARCH ... INDEX ... (created=?)` 是跳到起点再顺着读。\n- MySQL 用 `EXPLAIN`，看 `type`（`ALL` 即全表）、`key`（用上的索引）、`rows`（预估行数）、`Extra`（`Using filesort` / `Using temporary` / `Using index`）；这四列本机无 MySQL，未实跑。\n- 计划只说「打算怎么读」。数字用 `set_progress_handler` 数 VM 指令：同样 10 万行，`SCAN` 310,012 步 / 约 3.6ms，`SEARCH` 10,730 步 / 约 0.1ms。",
       "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT, created TEXT, amount INTEGER, memo TEXT);\nINSERT INTO orders (user_id, status, created, amount, memo)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)\nSELECT i % 500, CASE WHEN i % 10 = 0 THEN 'paid' ELSE 'new' END,\n       '2024-01-' || printf('%02d', (i % 28) + 1), i % 1000, 'memo-' || i\nFROM n;\nCREATE INDEX idx_orders_created ON orders(created);\nCREATE INDEX idx_orders_user_created ON orders(user_id, created);\n\n-- 条件列上没有索引：整表逐行读\nEXPLAIN QUERY PLAN SELECT count(*) FROM orders WHERE status = 'paid';\n-- 实跑：SCAN orders\n-- 实跑：310,012 步 / 约 3.6ms\n\n-- 同一个表，条件落在有索引的列上：跳到起点再顺着读\nEXPLAIN QUERY PLAN SELECT count(*) FROM orders WHERE created = '2024-01-05';\n-- 实跑：SEARCH orders USING COVERING INDEX idx_orders_created (created=?)\n-- 实跑：10,730 步 / 约 0.1ms\n",

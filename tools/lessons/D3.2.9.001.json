@@ -2,6 +2,20 @@
   "kp_id": "D3.2.9.001",
   "sections": [
     {
+      "title": "概念：进程间通信方式是什么、由哪几部分组成",
+      "body": "① 解决什么问题。进程有独立地址空间（各自的页表），A 里的列表变量 B 根本看不见——这是隔离的直接后果，也是它的代价。可业务上两个进程必须交换数据（父进程派任务给子进程、web 进程交给日志进程、同机器上两个服务通信），还得协调「谁先写、写完通知谁」。进程间通信（IPC，inter-process communication）就是这两件事的成套机制。\n\n② 最小构成。任何 IPC 都包含两半，缺一半就是错的：**数据通道**——字节或消息从 A 到 B 怎么走（内核缓冲区、共享内存、socket）；**同步与通知**——B 怎么知道有数据了（阻塞读、信号、事件、条件变量），以及「满了/空了」如何等待。具体形式有：**匿名管道** pipe，单向、只能父子或有亲缘关系的进程用（靠继承 fd），内核里有固定缓冲（Linux 默认 64 KB），写满则写端阻塞、读空则读端阻塞；**命名管道** FIFO，有文件系统路径，任意两个进程都能打开；**消息队列**，内核维护的消息链表，一条一个边界，可以按类型取；**共享内存** mmap，两个进程映射同一块物理页，**零拷贝**，最快，但它只给通道不给同步，必须自己配锁或信号量；**信号** signal，只能传一个编号（如 SIGUSR1），没有任何数据载荷，只适合通知；**socket**，本机可用 Unix domain socket，跨机用 TCP/UDP，有协议栈成本，换来跨机器和成熟的多路复用。\n\n③ 边界。四条要划清：第一，**fd 是继承来的**，`fork()` 之后父子共享同一组 fd，管道两端各自关掉自己不需要的那一头，否则永远等不到 EOF（读到文件末尾的标志）；第二，**管道有方向**，半双工，双向要开两条；第三，**共享内存不保证顺序**，两个进程同时写同一块内存就是竞态，必须外部同步，这点和线程共享内存一模一样（见 D3.2.11）；第四，**序列化成本**，通过 pipe 或 socket 传 10 MB 结构体要真的把这 10 MB 拷进内核再拷出来，而共享内存只传一个偏移量，代价是双方必须对内存布局有共识（同一个结构体定义），跨语言、跨机器时不好用。\n\n④ 最小例子。传 10 MB 数据：管道缓冲 64 KB，写端一次最多塞 64 KB 就阻塞等读端取走，10 MB 至少要 160 次「写满—读空」的往返，按每次往返 20 µs 计算约 **3.2 ms**，而且这 10 MB 被完整拷贝 **2 次**（用户 → 内核、内核 → 用户）。换成共享内存，两个进程各 `mmap` 一次同一块共享内存，数据**拷贝 0 次**，同步只发生在开头和结尾两次（每次约 20 µs），总成本约 **40 µs**。差两个数量级，代价是共享内存版本要自己保证「写完再读」的顺序。",
+      "tips": [
+        "选型先看数据量和方向：几 KB 的通知用信号或管道；几十 MB 以上的批量数据用共享内存，并自己配同步。",
+        "管道写完要关写端，读端才会收到 EOF；忘了关就是「read 一直阻塞」的经典 bug。",
+        "跨机器的需求一出现就直接上 socket，别用管道绕。"
+      ],
+      "pitfalls": [
+        "用共享内存却忘了同步：两个进程同时写同一个计数器，丢更新，且不可复现。",
+        "以为管道能双向：它是单向的，双向要两条 pipe 或一个 socketpair。",
+        "用信号传数据：信号只有编号，想带信息得靠共享内存或文件配合，否则会丢（同类信号不排队，连发只算一次）。"
+      ]
+    },
+    {
       "title": "一个管道对象，两个句柄引用",
       "body": "管道本身不是进程的东西。内核里有**一个管道对象**（POSIX 是 pipe inode，Windows 是管道对象），它持有那 4096 字节的缓冲区；进程手里只有**句柄**——Windows 的 HANDLE 存进 CRT 的 fd 表，`os.pipe()` 交给你的 `3`、`4` 就是这张表的下标，`0/1/2` 已经被 stdin/stdout/stderr 占了。\n\n所以「谁负责释放」要按层数：\n\n| 对象 | 谁持有 | 什么时候消失 |\n|---|---|---|\n| 管道缓冲区 | 内核 | 最后一个句柄被关闭 |\n| fd（整数下标） | 进程自己的 fd 表 | `os.close()` |\n| 子进程继承的那份 | 子进程 | 子进程退出 |\n\n`close` 只是把本进程表里的**一个引用**去掉，不是杀掉管道。`os.dup()` 会把同一个写端变成两个引用：我只关掉其中一个，读者线程照样阻塞在 `read` 上；关掉最后一个，`read` 才返回 `b''`，也就是 EOF。把 stdout 交给子进程的写法同理——父进程必须关掉自己那份写端，否则子进程退出后一样等不到 EOF。",
       "code": "import os, subprocess, sys, threading, time\n\nr, w = os.pipe()\nprint(\"pipe fds:\", r, w)\nprint(\"inheritable:\", os.get_inheritable(r), os.get_inheritable(w))\n\nchild = \"import os; os.write(1, ('child pid %d' % os.getpid()).encode())\"\np = subprocess.Popen([sys.executable, \"-c\", child], stdout=w)\nos.close(w)\nprint(\"child pid:\", p.pid)\nprint(\"read:\", os.read(r, 100))\np.wait()\nprint(\"read after child exit:\", os.read(r, 100))\nos.close(r)\n\nr, w = os.pipe()\nw2 = os.dup(w)\nseen = []\n\ndef reader():\n    while True:\n        chunk = os.read(r, 100)\n        if not chunk:\n            return\n        seen.append(chunk)\n\nt = threading.Thread(target=reader, daemon=True)\nt.start()\ntime.sleep(0.2)\nos.write(w, b\"a\")\nos.close(w)\ntime.sleep(0.3)\nprint(\"closed 1 of 2 writers -> reader still blocked:\", t.is_alive(), \"seen:\", seen)\nos.close(w2)\nt.join(2.0)\nprint(\"closed last writer -> reader done:\", not t.is_alive(), \"seen:\", seen)\nos.close(r)\n\npairs = [os.pipe() for _ in range(3)]\nprint(\"three pipes:\", pairs)\nfor a, b in pairs:\n    os.close(a); os.close(b)\nr, w = os.pipe()\nprint(\"fd reused after close:\", r, w)\nos.close(r); os.close(w)",

@@ -2,6 +2,20 @@
   "kp_id": "D1.11.004.001",
   "sections": [
     {
+      "title": "概念：SQL 索引是什么、由哪几部分组成",
+      "body": "问题：`WHERE amount = 500` 在没有索引的列上只能逐行比对——20 万行就是 20 万次比较；`WHERE id = 500` 却只要几次比较就能定位到那一行。差别不在 SQL 写得对不对，而在数据**有没有一份可跳读的、按被查列排好序的副本**。索引就是这份副本：它以 O(log n) 次节点跳转找到区间起点，再顺着叶节点读区间。它只优化「按某个区间或前缀找行」这一种动作，别的什么都管不了。\n\n最小构成，逐个部件说职责：\n- **索引键**：被索引的一列或多列。它的顺序决定索引能支持哪些查询——联合索引 `(user_id, created)` 先按 user_id 再按 created 排。\n- **有序结构**：sqlite 用 B-tree，InnoDB 用 B+ 树。非叶节点只存分隔键，叶节点存键与行定位；树高由行数决定（20 万行通常 3~4 层，具体取决于页大小），树高就是一次定位要跳的次数。\n- **行定位**：sqlite 是 rowid，InnoDB 是主键。二级索引的叶子上存的是主键值，所以非覆盖查询要「回表」再按主键查一次。\n- **覆盖索引**：查询需要的列全在索引里，就不用回表，计划里会写 `USING COVERING INDEX` 或 `Using index`。\n- **唯一索引**：顺带承担唯一性约束，写冲突时由它拦下，不必再查一遍。\n- **聚簇索引**：InnoDB 主键索引的叶节点直接是整行，表数据按主键物理有序，所以按主键范围读是顺序 IO。\n\n边界，说清它管不到的地方：\n- **写侧成本**：每多一个索引，每插一行就多维护一棵树。同一份 20 万行，0 / 1 / 4 个索引的插入耗时 0.24 / 0.65 / 1.78 秒，约 7 倍，还多占磁盘与内存页。\n- **选择性低的列建了几乎无用**：只有 2 个取值的列，等值查询平均命中一半行，优化器会干脆不用它。\n- **列上套函数或隐式转换让索引失效**：`substr(day, 1, 7) = '2024-01'` 每行都要先算函数，索引里的原值定位不到起点。\n- **最左前缀**：联合索引 `(user_id, created)` 能支持 `user_id = ?` 和 `user_id = ? AND created = ?`，不支持只按 `created`。\n- **索引不是加速开关**：优化器可能出于代价考虑选择整表扫，`EXPLAIN` 里看到 `SCAN` 才是事实。\n\n最小例子（具体数字）：20 万行 `orders`。`WHERE id = 500` 的计划是 `SEARCH orders USING INTEGER PRIMARY KEY (rowid=?)`；同一个等值条件换成没索引的 `amount`，计划是 `SCAN orders`，要逐行读 20 万次；建上 `idx_orders_amount` 之后才变成 `SEARCH orders USING INDEX idx_orders_amount (amount=?)`。索引把「按 amount 找行」从 20 万次比较降到约 4 次节点跳转加区间内几次读，代价是每次插入多维护一棵 B-tree 的节点写入。",
+      "tips": [
+        "看到计划里的 `SEARCH ... USING INDEX` 才算真用上索引；`SCAN` 就是整表读。加索引前后各跑一次 `EXPLAIN QUERY PLAN` 再下结论。",
+        "建索引前先问一句：这张表的写入量有多大？写多读少的表，每加一个索引都在给每次写入加税。",
+        "把 `WHERE` 和 `ORDER BY` 里真正出现的列抄出来再设计索引，别照「可能有用」建一堆。"
+      ],
+      "pitfalls": [
+        "以为索引越多越快，实测 4 个索引把插入从 0.24 秒拖到 1.78 秒，读的那点收益抵不上。",
+        "在条件里对列套 `lower()` / `substr()`，索引直接失效，数据量一大查询就超时。",
+        "联合索引按 `(a, b)` 建，却只用 b 查，最左前缀不满足，等于没建。"
+      ]
+    },
+    {
       "title": "索引是一份排好序的副本，不是加速开关",
       "body": "索引不是「加速开关」，它是按索引列排好序的**另一份副本**，表里的行一行都没挪。它换来的只有一件事：把「找到某个区间」从 `SCAN`（逐行看完全表）变成 `SEARCH`（在有序结构里跳到起点，再顺着读）。\n\n- 实跑：主键找一行是 `SEARCH orders USING INTEGER PRIMARY KEY (rowid=?)`；同样条件换成没索引的 `amount` 就是 `SCAN orders`，建上索引后才变成 `SEARCH ... USING INDEX idx_orders_amount (amount=?)`。下面的计划文本都是 sqlite 3.49.1 的 `EXPLAIN QUERY PLAN` 输出；MySQL 的 `EXPLAIN` 是另一套列（type / key / rows / Extra），本机无 MySQL，MySQL 侧未实跑。\n- 代价在写侧：每多一个索引，每插一行就多维护一棵有序结构。同一份 20 万行实测插入：0 个索引 0.24 秒、1 个 0.65 秒、4 个 1.78 秒，约 **7 倍**，还多占磁盘与内存页。\n\n所以「索引越多越好」恰好是反的：读快、写慢、空间贵。索引只该给**真会被 `WHERE` / `ORDER BY` 用到、且选择性够高**的列。",
       "code": "-- sqlite 3.49.1 实跑（本机无 MySQL，方言差异见正文）\nCREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT, created TEXT, amount INTEGER);\nINSERT INTO orders (user_id, status, created, amount)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 20000)\nSELECT i % 500, CASE WHEN i % 10 = 0 THEN 'paid' ELSE 'new' END,\n       '2024-01-' || printf('%02d', (i % 28) + 1), i % 1000 FROM n;\n\n-- 走 rowid 主键：直接定位一行\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE id = 500;\n-- 实跑：SEARCH orders USING INTEGER PRIMARY KEY (rowid=?)\n\n-- 同一个等值条件，列上没有索引：整表扫\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE amount = 500;\n-- 实跑：SCAN orders\n\n-- 建上索引，同一句才变成定位\nCREATE INDEX idx_orders_amount ON orders(amount);\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE amount = 500;\n-- 实跑：SEARCH orders USING INDEX idx_orders_amount (amount=?)\n\n-- 说明：另一次实跑，同一份 20 万行，0 / 1 / 4 个索引的插入耗时 0.24 / 0.65 / 1.78 秒\n",

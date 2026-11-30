@@ -2,6 +2,20 @@
   "kp_id": "D1.13.004.001",
   "sections": [
     {
+      "title": "概念：文件包含是什么、由哪几部分组成",
+      "body": "① 解决什么问题。一个请求往往要复用同一段页头、同一份数据库连接、同一批工具函数。复制粘贴的代价是可预测的：改一处漏三处，而漏掉的那三处不会有任何报错。包含机制让一个 PHP 文件在执行时把另一个文件的代码就地展开——复用的单位从「文本」变成「执行」，改一次就处处生效。它同时带进三个新问题：展开发生在哪个作用域、失败要不要停、路径由谁决定。这三件事答错，包含就从复用手段变成漏洞入口。\n\n② 最小构成。四件东西：\n- **被包含文件**：一段独立的 PHP 源码，通常只定义函数、类、配置，自己不做输出。\n- **包含语句**：`include` 失败只发 Warning 继续执行，`require` 失败直接 Fatal 停下；`include_once` / `require_once` 用已加载文件表去重，同一路径第二次直接跳过。\n- **路径解析**：相对路径按 `include_path` 与当前工作目录找；`__DIR__` 给出当前文件所在目录的绝对路径，用它拼路径最不会出错。\n- **作用域**：被包含文件继承包含处的变量作用域（能读到调用方的局部变量），函数与类的定义则是全局的。\n附加一件：被包含文件 `return` 一个数组，包含处就拿到这个值，用来传配置最省事。\n\n③ 边界。包含是文本展开，不是模块导入：同名函数包含两次直接 Fatal（`Cannot redeclare`）。用用户输入拼路径就是本地文件包含：`$_GET['page']` 拼进 `include` 能读任意文件，若目标可上传还能执行代码；白名单是唯一可靠的防线，`basename` 与剥掉 `../` 只是补丁。被包含文件的变量会污染调用方的作用域，反向也成立；它不做封装，只做拼接。`return` 只在被包含文件里有效。`require_once` 按真实路径去重，符号链接与大小写在不同文件系统上结果不一致。\n\n④ 最小例子。三个文件：`header.php` 定义 `$title` 并输出 1 行页头；`db.php` `return` 一个 3 键的配置数组；`index.php` 先 `require header.php`、再 `$cfg = require db.php`。执行后 `index.php` 的作用域多出 2 个名字（`$title`、`$cfg`），`$cfg` 有 3 个键。把 `header.php` 包含 2 次，第 2 次在函数重名处 Fatal、脚本停下；换成 `require` 一个不存在的路径，立刻 Fatal，后面的 3 行代码一行没跑；同一路径改用 `include`，只多 1 条 Warning，后面 3 行照常执行。",
+      "tips": [
+        "路径用 `__DIR__` 拼：相对路径按 `include_path` 与工作目录找，换个入口文件就找不到。",
+        "库文件与必需依赖用 `require_once`：重复包含同名函数是 Fatal，不是可以忽略的警告。",
+        "被包含文件只定义、不输出，`return` 数组传配置，调用方作用域才不会被输出和变量污染得莫名其妙。"
+      ],
+      "pitfalls": [
+        "把 `$_GET['page']` 直接拼进 `include`：本地文件包含，能读任意文件，配合上传还能执行代码，只认白名单。",
+        "以为被包含文件是独立作用域：它继承包含处的变量，函数与类却是全局的，同名冲突直接 Fatal。",
+        "用 `include` 引必需依赖：路径写错只发一条 Warning，脚本继续跑并在一半处崩，报错位置离真正原因很远。"
+      ]
+    },
+    {
       "title": "四个名字，两处差别",
       "body": "`include`、`require`、`include_once`、`require_once` 名字像四种能力，差别只在两处：**文件找不到时怎么办**、**同一文件第二次出现时怎么办**。\n\n- **找不到文件**：`include` 抛一条 `E_WARNING`，脚本继续跑——真正致命的是后面那句 `Call to undefined function greet()`，错误位置被推到几百行外。\n- **`require` 找不到文件**：升级成 `E_COMPILE_ERROR` 级致命错误，脚本当场停止。\n\n`_once` 不改错误级别，只在已包含文件表里按**解析后的绝对路径**查重，命中就跳过：`./a.php` 与 `../inc/a.php` 只要 realpath 相同就算一次。\n\n真正的事故是**不写 `_once` 的重复包含**：同一文件被 `include` 两次就执行两遍，里面是 `function greet() {}` 时第二次直接 `Fatal error: Cannot redeclare greet()`。",
       "code": "<?php\n// 本机无 PHP 工具链，以下为规范推导，未经实跑\n// 依据：PHP 8.3 手册「include」「require」；错误级别 E_WARNING / E_COMPILE_ERROR\n// ①②③④ 请各自单独运行，不要放在同一个请求里\n\n// ① include 找不到文件：警告 + 继续\nvar_dump(include __DIR__ . '/missing.php');   // 预期：Warning: include(...): Failed to open stream，随后 bool(false)，脚本继续\n\n// ② require 找不到文件：致命错误 + 停止\nrequire __DIR__ . '/missing.php';             // 预期：Fatal error: Failed opening required ...，后续代码不执行\n\n// ③ 同一文件 include 两次：函数被重定义\ninclude __DIR__ . '/helpers.php';             // helpers.php 里写着 function greet() {}\ninclude __DIR__ . '/helpers.php';             // 预期：Fatal error: Cannot redeclare greet()\n\n// ④ 换成 *_once：按已包含的绝对路径去重\ninclude_once __DIR__ . '/helpers.php';\ninclude_once __DIR__ . '/helpers.php';        // 预期：无输出、无报错，第二次直接跳过",

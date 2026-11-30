@@ -2,6 +2,20 @@
   "kp_id": "D1.8.003.001",
   "sections": [
     {
+      "title": "概念：Go 错误处理是什么、由哪几部分组成",
+      "body": "① 解决什么问题。一次调用可能成功，也可能因为文件不存在、权限不足、连接断开而失败。失败要让调用方看见，并由它决定：重试、换默认值、补语境上抛，还是终止。Go 没有异常（exception，那种会悄悄穿过中间调用栈、在某一层被 catch 截住的机制），于是把「可能失败」写进返回值：error 通常是最后一个返回值，每个调用点都显式判断一次。这样「哪些调用会失败」在代码里可见，不依赖一份没人维护的抛错清单。\n\n② 最小构成。error 是一个接口（interface，一组方法签名的契约），值只要有 `Error() string` 就是错误。四部件：**错误值**，可以是哨兵错误（sentinel error，包级导出的固定变量，如 io.EOF，靠相等比较识别），也可以是带字段的自定义类型；**包裹链**，`fmt.Errorf(\"打开配置: %w\", err)` 里的 %w 造新错误、藏住原错误并实现 `Unwrap() error`，层层包成链；**判定函数**，errors.Is 沿链比「是不是同一个值」，errors.As 沿链做类型断言找「是不是我要的类型」；**处理动作**，返回、包裹、就地兜底三选一。\n\n③ 边界。error 只是值，不带调用栈；装了 nil 指针的接口值不等于 nil 接口，`if err != nil` 可能在你以为成功时成立；%w 建链，%v 只把文字拼进字符串，链在这里断掉；panic 不算错误处理，它只用于「程序没法继续」的缺陷，recover 也只在同 goroutine 的 defer 里生效。\n\n④ 最小例子。最内层 `os.Open` 返回 permission denied，包成 `打开 /etc/app.toml: permission denied` 上抛，最外层 errors.Is(err, fs.ErrPermission) 判真——1 条 3 层的链，1 次判定命中。中间那层若写 %v，链断在这 1 处，同一次 Is 变假，权限问题就被报成配置格式错误。",
+      "tips": [
+        "判断「是不是某个原因」一律用 errors.Is / errors.As，不要写 err == io.EOF 或比较错误字符串。",
+        "包裹时保留原文用 %w；需要补语境就 fmt.Errorf(\"...: %w\", err)，别用 %v。",
+        "函数可能失败就把 error 显式返回，别用 panic 代偿——panic 让调用方失去选择权。"
+      ],
+      "pitfalls": [
+        "返回装了 nil 指针的接口值（`var p *MyErr; return p`），调用方 err != nil 成立，成功却走失败分支。",
+        "用 %v 包裹导致上层 errors.Is 失效：错误信息看着对，判定全错。",
+        "用 `:=` 在 if 块里重新声明 err，遮蔽了外层变量，上抛的错误永远是 nil。"
+      ]
+    },
+    {
       "title": "error 是接口值，失败是返回值而不是控制流",
       "body": "`error` 是内建接口，只声明一个方法 `Error() string`，实现了它的类型就满足 `error`。所以 error 变量是**接口值**：一对（动态类型, 数据指针），两者都为 nil 时 `err != nil` 才为 false。\n\n因为错误走返回值通道，函数**不会**因为出错而改变控制流：`v, err := f()` 之后 `v` 可能是零值或半成品，下一行照样执行。没有栈展开，也没有“最近的 handler”接管，每一层都得自己写 `if err != nil` 并当场决定：上抛、加语境后上抛、还是就地处理。**漏写这一行的后果不是报错，而是把无效结果当有效结果接着用**——最典型的事故是 `resp` 已是 nil 却继续读 `resp.Body`。\n\n代价是样板多，换回来的是签名自带文档：`func Open(name string) (*File, error)` 明说这一步会失败，调用方不用猜。\n\n由“接口值”还能直接推出一个坑：把 `(*MyError)(nil)` 赋给 `error` 后类型字非空，`err != nil` 返回 **true**。\n\n跟异常机制对比一下就看出取舍：异常可以穿过一整条调用链，中间层毫不知情也能编译通过；Go 的 error 必须由每一层显式接住再交出去。多写几行，换来的是“谁忽略了失败”能在代码里一眼看出来。",
       "code": "// 本机无 Go 工具链，以下为规范推导，未经实跑\n// 依据：Go 语言规范「Errors」一节与 errors 包文档；输出为依据规范推导的预期值\npackage main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n)\n\n// 任何实现了 Error() string 的类型都能当 error\ntype ValidationError struct{ Field string }\n\nfunc (e *ValidationError) Error() string { return \"字段非法: \" + e.Field }\n\nfunc parseAge(s string) (int, error) {\n\tif s == \"\" {\n\t\treturn 0, errors.New(\"age 不能为空\")\n\t}\n\tif s == \"0\" {\n\t\treturn 0, &ValidationError{Field: \"age\"}\n\t}\n\treturn 18, nil\n}\n\nfunc main() {\n\t// 1. 错误是普通返回值：下一行照常执行，返回值是零值\n\tage, err := parseAge(\"\")\n\tfmt.Println(\"age =\", age) // 预期输出: age = 0\n\tfmt.Println(\"err =\", err) // 预期输出: err = age 不能为空\n\n\t// 2. 显式判断：访问结果前先看 err\n\tif _, err := parseAge(\"0\"); err != nil {\n\t\tfmt.Println(\"拒绝:\", err) // 预期输出: 拒绝: 字段非法: age\n\t}\n\n\t// 3. typed nil：接口里装着 nil 指针，err != nil 为 true\n\tvar ve *ValidationError\n\tvar e error = ve\n\tfmt.Println(\"e == nil ?\", e == nil) // 预期输出: e == nil ? false\n}\n",

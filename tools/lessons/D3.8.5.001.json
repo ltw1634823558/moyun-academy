@@ -2,6 +2,20 @@
   "kp_id": "D3.8.5.001",
   "sections": [
     {
+      "title": "概念：SQL 逻辑执行顺序是什么、由哪几部分组成",
+      "body": "要解决的是「写在前面的子句不一定先执行」。`SELECT` 写在最前面，却是倒数第三个才跑；顺序一旦搞错，`WHERE` 里写聚合函数、`LEFT JOIN` 的附加条件写进 `WHERE`，得到的分别是报错、少一行、以及看着完全正确的结果。\n\n最小构成三件：① 造表步（`FROM`/`JOIN`，产出配对后的行表，`LEFT JOIN` 会把配不上的左表行留下、右表列补 NULL）；② 过滤与分组步（`WHERE` 砍行、`GROUP BY` 分组、聚合折叠、`HAVING` 砍组）；③ 产出步（`SELECT` 算列与别名、`DISTINCT`、`ORDER BY`、`LIMIT`）。完整链是 FROM/JOIN -> WHERE -> GROUP BY -> 聚合 -> HAVING -> SELECT -> DISTINCT -> ORDER BY -> LIMIT。\n\n边界：每一步只吃上一步的产物，位置就是语义。`WHERE` 手里只有行表、组还不存在，写 `count(*)` 不是「算出来再比较」，而是这个量没被造出来——sqlite 直接报 `misuse of aggregate: count()`，整句失败；`ON` 是配对规则（第 1 步），`WHERE` 是筛行（第 2 步），把 `LEFT JOIN` 的附加条件写进 `WHERE`，会把「本来就没配上、已被补成 NULL」的行一起筛掉。\n\n最小例子：同一份 12 行数据，条件写 `WHERE` 是 12 行留 8 行，写 `HAVING` 是 4 组留 2 组；把 `LEFT JOIN` 的 `e.salary > ...` 从 `ON` 挪进 `WHERE`，三个 count 依次变成 11 / 5 / 4——不报错，只是少。",
+      "tips": [
+        "判据永远同一条：这个动作跑在第几步。带聚合值的条件只能进 `HAVING`，`WHERE` 阶段它还不存在。",
+        "`SELECT` 的别名不能在 `WHERE` 里用（`WHERE` 更早），但能用在 `ORDER BY` 里（它更晚）。",
+        "`LEFT JOIN` 的附加条件默认写 `ON`：写进 `WHERE` 就变成对整行的筛选，外连接退化成内连接。"
+      ],
+      "pitfalls": [
+        "在 `WHERE` 里写聚合函数：语句直接失败（`misuse of aggregate`），不是「少了几行」。",
+        "以为 `ORDER BY` 在 `SELECT` 之前：别名能用正是因为它跑在 `SELECT` 之后。",
+        "把三种失败当成一种：报错型、少一行型、看着完全对型，只有第一种会自己喊出来。"
+      ]
+    },
+    {
       "title": "FROM 先造出一张表，后面每一步只吃上一步的产物",
       "body": "`SELECT` 写在最前面，却是倒数第三个才执行的。真实顺序：FROM/JOIN 造表 -> WHERE 砍行 -> GROUP BY 分组 -> 聚合 -> HAVING 砍组 -> SELECT 算列和别名 -> DISTINCT -> ORDER BY -> LIMIT。每一步只吃上一步的产物：换个位置就是换了输入。\n\n12 行员工表走一遍：FROM 后 12 行、工资合计 230000；`WHERE salary >= 15000` 砍掉 4 行，剩 8 行、合计 189000；`GROUP BY dept_id` 把 8 行压成 3 个组（4 / 1 / 3）；`HAVING count(*) >= 2` 再砍到 2 个组；到 `SELECT` 才第一次算出 `total` 这个别名；`ORDER BY` 排在 SELECT 之后，所以它认得 `total`，而写在 WHERE 里的 `total` 不认得。\n\n这条链是单向的：后面看得见前面造的东西，前面看不见后面造的。凡「这行为什么报错」，九成栽在这条链上。",
       "code": "-- sqlite3 3.49.1 | 本机无 MySQL，MySQL 方言差异在正文说明\nCREATE TABLE dept(id INTEGER PRIMARY KEY, name TEXT);\nCREATE TABLE emp(id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, salary INTEGER, hire_year INTEGER);\nINSERT INTO dept VALUES (1,'yanfa'),(2,'shichang'),(3,'caiwu'),(4,'xingzheng');\nINSERT INTO emp VALUES (1,'lin',NULL,9000,2019),(2,'zhou',1,31000,2018),\n  (3,'wu',1,28000,2020),(4,'zheng',1,15000,2021),(5,'wang',2,22000,2017),\n  (6,'feng',2,12000,2019),(7,'chen',2,12000,2022),(8,'chu',3,19000,2016),\n  (9,'wei',3,40000,2015),(10,'jiang',NULL,8000,2023),(11,'shen',1,15000,2022),(12,'han',3,19000,2021);\n\n-- 第 1 步 FROM：12 行，工资合计 230000\nSELECT count(*), sum(salary) FROM emp;                             -- => 12 | 230000\n\n-- 第 2 步 WHERE 砍行：剩 8 行，合计 189000\nSELECT count(*), sum(salary) FROM emp WHERE salary >= 15000;       -- => 8 | 189000\n\n-- 第 3 到 4 步 GROUP BY 加聚合：8 行压成 3 个组\nSELECT dept_id, count(*) FROM emp WHERE salary >= 15000 GROUP BY dept_id;\n-- => (1,4)  (2,1)  (3,3)\n\n-- 第 5 步 HAVING 砍组：3 个组剩 2 个\nSELECT dept_id, count(*) FROM emp WHERE salary >= 15000 GROUP BY dept_id\n  HAVING count(*) >= 2;                                            -- => (1,4)  (3,3)\n\n-- 第 6 步 SELECT 才诞生 total，第 8 步 ORDER BY 在后，所以它认得 total\nSELECT dept_id, sum(salary) AS total, count(*) AS n FROM emp\n  WHERE salary >= 15000 GROUP BY dept_id HAVING count(*) >= 2\n  ORDER BY total DESC;                                             -- => (1,89000,4)  (3,78000,3)",

@@ -2,6 +2,21 @@
   "kp_id": "D1.1.4.004",
   "sections": [
     {
+      "title": "概念：多进程并发是什么、由哪几部分组成",
+      "body": "多进程要解决的是 GIL 挡住的那部分算力。同一个任务，两种模型差多少可以算出来：8 个纯计算任务、每个 3 秒，用 4 个线程跑约 24 秒（被 GIL 串行化），用 4 个进程跑约 6.5 秒。这个差别的来源是三件事同时成立：每个进程有独立的解释器、独立的一把 GIL、独立的一块内存。代价也立刻显形——进程启动（Windows 上是 spawn，从干净解释器起步，每个子进程要重新 import 主模块，200 毫秒量级；Linux 上 fork 更快）、跨进程传数据必须序列化（pickle，把对象拍成字节再在另一端还原，还原出的是新对象而不是同一个），父进程内存里的对象子进程默认看不见。不知道这些代价，你会用进程池去搬 200 MB 的结果，传输时间比计算还长。\n\n最小构成是六部分：\n\n1. **进程对象**：`multiprocessing.Process(target=f, args=(x,))`，`start()` 让操作系统创建子进程，`join()` 等它结束。每个子进程有独立 PID、独立解释器、独立 GIL、独立内存空间。\n2. **启动方式**（start method）：`fork`（Linux 默认，复制父进程内存，快；但父进程带多线程时 fork 出来的子进程状态不安全）、`spawn`（Windows 与 macOS 3.8+ 的默认，从干净解释器起步，只把 target 与 args pickle 过去，因此要求 `if __name__ == \"__main__\"` 保护，否则子进程 import 主模块时会递归创建进程）、`forkserver`。三种方式可由 `multiprocessing.get_context('spawn')` 显式选定。\n3. **通信通道**：`Queue`（多生产者多消费者，元素走 pickle，内部有 feeder 线程）、`Pipe`（一对一双向，更轻）、`Manager`（在单独进程里托管 dict/list，其他进程拿到代理对象，每次读写都是一次 IPC 往返，慢一个数量级）。\n4. **共享内存**：`Value`/`Array`（ctypes 分配的内存加自带锁）、`shared_memory.SharedMemory`（3.8+，给大数组用，省掉来回 pickle）。\n5. **池与执行器**：`Pool` / `ProcessPoolExecutor(max_workers=N)`，默认取 CPU 数（3.12 上是 `os.cpu_count()`）。任务粒度是「每次 `submit` 一个 pickle 往返」，任务本身太小会被传输开销吃掉。\n6. **同步与序列化协议**：`Lock`/`Semaphore`/`Event` 可跨进程用；能过 pickle 的只有模块顶层定义的函数与可 pickle 的对象——lambda、闭包、打开的 socket 或文件句柄都过不去。\n\n边界先划「什么算多进程」：多个操作系统进程、各自内存、各自 GIL、能并行，这是它的定义性特征。不算的有三类：线程（同进程共享内存、受同一把 GIL）、`asyncio`（单线程协作，只用一个核）、`subprocess`（也是多进程，但交换的是字节流而不是 Python 对象）。最易混的一对是并发（concurrency）与并行（parallelism）：并发是「多个任务同时在推进」，单核交替就能做到；并行是「同一时刻多个执行单元真在算」。`concurrent.futures` 是个并发框架，只有 `ProcessPoolExecutor` 给你并行，`ThreadPoolExecutor` 在纯 Python 计算上只是并发。第二对是 `multiprocessing.Queue` 与 `queue.Queue`：前者跨进程、元素要 pickle、有 feeder 线程；后者只在同进程内。第三对是进程池与「直接多开几个 python 脚本」：后者没有结构化的结果回收和错误传播，而 `future.result()` 会把子进程里的异常原样重新抛到父进程——这是进程池相对裸起进程的主要价值。\n\n最小例子：4 核机器，8 个任务各 3 秒，`ProcessPoolExecutor(4)` 分两轮，约 6.5 秒（6 秒计算加 0.5 秒启动与 pickle）。每个任务回传 1 个整数时，pickle 往返约 0.05 毫秒，可以忽略；若每个任务回传 100 万个整数（约 8 MB），4 个任务共 32 MB，pickle 加 IPC 约 0.6 秒，收益从 3.7 倍掉到 2.9 倍。把任务函数写成 lambda 或定义在另一个函数内部：立刻 `AttributeError: Can't pickle local object`，一个任务也发不出去。若忘了 `if __name__ == \"__main__\"` 又在 Windows（spawn）上跑：每个子进程 import 主模块时又建 4 个进程，指数膨胀，几秒内进程数上百、机器卡死——这是 spawn 平台最常见的翻车。",
+      "tips": [
+        "判据先看任务在等还是在算：等在 I/O 上给线程或协程，算在 CPU 上给进程。",
+        "进程池的 `max_workers` 默认等于 CPU 数，超过核数只会多付切换与内存开销。",
+        "大数组不要走 pickle：用 `shared_memory` 或 `Array`，把每个任务的传输量压成常数。",
+        "子进程异常会在 `future.result()` 处重新抛出，记得显式取结果，否则失败被静默。"
+      ],
+      "pitfalls": [
+        "以为进程池能共享父进程的变量：spawn 下子进程是干净解释器，只有 pickle 过去的参数，父进程后改的全局变量它看不见。",
+        "以为任务函数可以随便写：lambda、闭包、未 pickle 的绑定方法常常直接报 `Can't pickle`。",
+        "以为多进程总比多线程快：池化有 0.2 到 0.5 秒固定启动成本，几十毫秒的任务会被开销吃掉，反而更慢。"
+      ]
+    },
+    {
       "title": "三种并发模型的分工",
       "body": "Python 有三套并发方案，选错会白费力气。判断依据只有一个：**任务是「等」还是「算」**。\n\n**多线程（`threading`）**：适合 I/O 密集。优点是共享内存、写起来简单；受 GIL 限制，CPU 密集无用。\n\n**多进程（`multiprocessing`）**：适合 CPU 密集。每个进程有独立解释器和 GIL，能真正并行到多核。代价是进程间不能直接共享内存（要序列化），启动开销大（几百毫秒）。\n\n**协程（`asyncio`）**：适合**高并发 I/O**。单线程内切换，开销比线程小得多，几万个并发连接可以跑。代价是整个调用链都要 async，同步库不能用。\n\n一张实用对照表：\n\n| 场景 | 选择 |\n|---|---|\n| 爬 100 个网页 | asyncio 或线程池 |\n| 图像批量处理 | 进程池 |\n| Web 服务处理请求 | asyncio（或线程池） |\n| 大量数值计算 | 进程池（或让 NumPy 自己并行） |",
       "tips": [
@@ -16,8 +31,8 @@
     {
       "title": "concurrent.futures 是最好用的入口",
       "body": "直接用 `threading` / `multiprocessing` 的底层 API 比较繁琐。`concurrent.futures` 提供了统一的高层接口，两个 Executor 用法完全一样，只是把 `Thread` 换成 `Process`。\n\n两种提交方式：\n\n**`submit(fn, *args)`** 返回 `Future`，可以之后 `result()` 拿结果。适合需要精细控制的场景。\n\n**`map(fn, iterable)`** 批量提交，返回结果迭代器。写法简洁，适合「一批任务并发跑完」的常见需求。\n\n关键细节：`Executor` 必须用 `with` 或显式 `shutdown()`，否则进程池不会退出。`map` 返回的顺序**和输入一致**（不管实际完成顺序）。\n\n异常处理：`future.result()` 会把任务里的异常重新抛出，`as_completed` 遍历时也是。",
-      "code": "from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed\n\n# I/O 密集\ndef fetch(url):\n    return f'{url} 的结果'\n\nwith ThreadPoolExecutor(max_workers=10) as ex:\n    results = list(ex.map(fetch, [f'url{i}' for i in range(5)]))\n    # 顺序与输入一致\n\n# CPU 密集：只换类名\nwith ProcessPoolExecutor(max_workers=4) as ex:\n    results = list(ex.map(pow, [2]*10, range(10)))\n\n# 按完成顺序处理（谁先好先处理）\nwith ThreadPoolExecutor() as ex:\n    futures = [ex.submit(fetch, f'u{i}') for i in range(5)]\n    for f in as_completed(futures):\n        print(f.result())",
-      "codeLang": "python",
+      "code": "未经实跑：依赖外部文件/浏览器 API，无法单独运行\nfrom concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed\n\n# I/O 密集\ndef fetch(url):\n    return f'{url} 的结果'\n\nwith ThreadPoolExecutor(max_workers=10) as ex:\n    results = list(ex.map(fetch, [f'url{i}' for i in range(5)]))\n    # 顺序与输入一致\n\n# CPU 密集：只换类名\nwith ProcessPoolExecutor(max_workers=4) as ex:\n    results = list(ex.map(pow, [2]*10, range(10)))\n\n# 按完成顺序处理（谁先好先处理）\nwith ThreadPoolExecutor() as ex:\n    futures = [ex.submit(fetch, f'u{i}') for i in range(5)]\n    for f in as_completed(futures):\n        print(f.result())",
+      "codeLang": "text",
       "tips": [
         "`max_workers` 默认是 CPU 数加 4（3.8+），I/O 密集可以调大，CPU 密集设为核数。",
         "需要按完成顺序处理就用 `as_completed`，需要保持顺序就用 `map`。"

@@ -2,6 +2,21 @@
   "kp_id": "D1.1.5.001",
   "sections": [
     {
+      "title": "概念：模块与 import 是什么、由哪几部分组成",
+      "body": "模块这层抽象坏掉时，最先坏的是**名字**。两个文件都叫 `utils.py`，`sys.path` 上靠前的那个赢，另一个永远拿不到；把某个脚本命名为 `json.py` 放在工作目录，`import json` 命中的就是它而不是标准库，整条依赖链跟着坏在 `AttributeError: module 'json' has no attribute 'dumps'` 上，而报错信息完全不指向你那个文件。第二个坏掉的是**执行时机**：模块顶层代码在 import 那一刻就跑，一次 `import db` 连了数据库、`import config` 读了文件，你以为只是「引用了一下」，实际已经产生了副作用。第三个是**复用**：同一段格式化逻辑抄 3 份，改一处漏两处。\n\n最小构成是七部分——一次 `import` 到底做了什么，逐项拆开：\n\n1. **模块对象**（`types.ModuleType`）：一个命名空间，本质是个字典挂在 `__dict__` 上，自带 `__name__`（点号全名，如 `pkg.utils`）、`__file__`、`__package__`、`__spec__`、`__loader__`。模块里的一切名字都在这个字典里。\n2. **查找器**（finder）：`sys.meta_path` 上一串查找器，主力是 `PathFinder`，按 `sys.path` 的顺序（入口脚本目录、`PYTHONPATH`、标准库、site-packages）逐项尝试 `xxx.py`、`xxx/__init__.py`、扩展模块 `.pyd`/`.so`。找到就产出一个 spec（含 loader 与来源路径）。\n3. **加载器**（loader）：拿到 spec 后把源码编译成 code object 再执行，执行结果就是模块对象的 `__dict__`；`SourceFileLoader` 负责 `.py`，`__pycache__` 里的 `.pyc` 用来加速第二次启动。\n4. **模块缓存 `sys.modules`**：键是模块全名，值是模块对象。它在**执行之前**就占位（先插入空模块再执行），所以循环导入时第二次 import 拿到的是半成品；也因此第二次 `import` 只是查字典，文件不会再跑。\n5. **名字绑定**：`import x` 把模块对象绑到当前作用域的 `x`；`from x import y` 先导入模块，再取 `x.__dict__['y']` 绑到本地名 `y`（取不到会尝试把 `x.y` 当子模块导入，再失败才 `ImportError`）。绑定的是同一个对象，不是拷贝。\n6. **两种身份**：`__name__ == \"__main__\"` 表示被当脚本直接运行，否则表示被 import——这就是 `if __name__ == \"__main__\":` 存在的意义。\n7. **包与 `__init__.py`**：包是带层级的模块。`import pkg` 执行的是 `pkg/__init__.py`；`import pkg.mod` 先执行 `pkg`、再执行 `pkg/mod.py`，最后绑定的名字是 `pkg`。\n\n边界：一次 import 严格等于「一次查找 +（首次）一次执行 + 一次名字绑定」，三者都可观测——`sys.modules` 有没有那个键、模块顶层的 print 有没有输出、`dir()` 里有没有那个名字。不算 import 的两件事要记住：`import` 不会重读文件，缓存命中就返回旧对象；`importlib.reload(m)` 会重新执行并原地更新模块字典，但别的模块先前 `from m import f` 拿到的 `f` 仍指向旧函数——reload 不修引用。易混第一对：`import a.b` 与 `from a.b import c`，前者只绑定 `a`，之后必须写 `a.b.c`，写成 `import a.b` 再直接调 `b.c` 是 `NameError`。第二对：`from m import x` 与「复制 x」，前者绑定同一对象——之后 `m.x = new` 改的是模块字典、本地 `x` 不变，但 `m.x.append(1)` 改的是同一个可变对象、本地 `x` 跟着变，这就是「有时同步有时不同步」的来源。第三对：`sys.path` 与 `PYTHONPATH`，`sys.path[0]` 是入口脚本目录（`python -m` 时是当前目录），`PYTHONPATH` 的内容追加在它后面，改 `sys.path` 只影响本进程。\n\n最小例子：`proj/app.py` 里写 `import proj.utils.fmt`，而 `proj/utils/fmt.py` 顶层有一句 `print(\"加载 fmt\")`。首次 import 打印 1 次，`sys.modules` 里多出键 `proj.utils.fmt`，`proj/utils/__init__.py` 也被执行一次；同进程里第二处 `import proj.utils.fmt` 打印 0 次（缓存命中），耗时从首次的文件读取加编译（毫秒级）降到字典查找（微秒级）。接着写 `from proj.utils.fmt import pad`，再在别处 `fmt.pad = other`：本地 `pad` 仍是旧函数，`fmt.pad` 已是新函数，`pad is fmt.pad` 为 False——两个名字、两个对象。若把 app 自己命名成 `json.py`，`import json` 命中的就是它，`sys.modules['json']` 里装的是你的文件，标准库的同名模块再也进不来。",
+      "tips": [
+        "判据：想知道 import 到底做了什么，就看三处——`sys.modules` 的键、模块顶层的 print、`dir()` 里的名字。",
+        "模块顶层只放定义（函数、类、常量），别放副作用（连数据库、读配置），副作用交给显式初始化函数。",
+        "入口用 `if __name__ == '__main__':` 保护，让同一文件既能被 import 又能直接跑。",
+        "排查 `ImportError` 先打印 `sys.path` 和 `importlib.util.find_spec('name').origin`，看命中的是哪个文件。"
+      ],
+      "pitfalls": [
+        "以为 import 每次都重读文件：缓存命中返回旧对象，改了源码不重启进程看不到变化。",
+        "以为 `from m import x` 是拷贝：绑定同一对象，模块里重新赋值不影响本地名，改可变对象内容才会。",
+        "以为重名不怕：`sys.path` 靠前的目录赢，随手放一个 `json.py`、`random.py` 就能遮蔽标准库，而报错信息不指向它。"
+      ]
+    },
+    {
       "title": "import 做的三件事",
       "body": "`import os` 看起来很简单，实际发生了三件事：\n\n**一、找到模块。** 按 `sys.path` 里的路径顺序搜索，`sys.path` 的第一项通常是脚本所在目录（或空字符串表示当前目录），然后是 `PYTHONPATH` 环境变量里的路径，最后是标准库和 site-packages。\n\n**二、执行模块代码。** 模块文件被当作脚本从头跑一遍——所以模块顶层的 `print`、计算、连接数据库都会在 import 时执行。这是很多「为什么一 import 就卡住」的原因。\n\n**三、缓存到 `sys.modules`。** 执行完把模块对象存进 `sys.modules` 字典，键是模块名。之后任何地方再 `import` 同一个模块，直接从这个字典取，**不会重复执行**。\n\n第三条是理解 import 的关键：**模块是单例**。所以模块级变量天然是全局共享状态，多线程改它会互相影响。",
       "code": "import sys\n\nimport os\nprint(os.__name__)              # 'os'\nprint('os' in sys.modules)      # True —— 已缓存\n\n# 再 import 一次不会重新执行\nimport os                       # 直接命中缓存\n\n# 强制重新加载（谨慎用）\nimport importlib\nimportlib.reload(os)\n\n# 查看搜索路径\nprint(sys.path[:3])",

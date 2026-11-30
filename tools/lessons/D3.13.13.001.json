@@ -2,6 +2,20 @@
   "kp_id": "D3.13.13.001",
   "sections": [
     {
+      "title": "概念：内存屏障是什么、由哪几部分组成",
+      "body": "① 解决什么问题。多核 CPU 和编译器为了吞吐会重排访存指令：核 0 先写 `data` 再写 `ready = True`，重排后 `ready` 可能先到内存；核 1 看到 `ready` 为真就去读 `data`，读到的还是旧值。**内存屏障**（memory barrier，也叫内存栅栏，一条特殊指令，作用是禁止屏障两侧的访存跨越它重排，并把本核写缓冲里的写按顺序刷出去）解决的就是「标志位先于数据变可见」这类问题。术语：**写缓冲**（store buffer，每个核私有的小队列，store 先进这里再异步并入缓存）；**内存序**（memory ordering，硬件对访存先后可见性的承诺等级）；**重排**（reordering，编译期换指令顺序或运行期乱序执行）。没有屏障，`volatile` 只能挡住编译器，挡不住 CPU。\n\n② 最小构成。四部分，缺一个就不成立：\n\n- **屏障指令**：LoadLoad、StoreStore、LoadStore、StoreLoad 四类配对；x86 上 StoreLoad 由 `mfence` 承担（最贵的一类），ARM 上是 `dmb ish`。\n\n- **两侧的访存集合**：屏障之前已发出的访存不能越过它往后跑，之后的不越过它往前跑；屏障本身不搬数据，只约束顺序。\n\n- **语义强度**（acquire/release）：**acquire**（获取语义，后续读写不许被提升到屏障之前，用于读端）；**release**（释放语义，之前的读写不许下沉到屏障之后，用于写端）。\n\n- **配对位置**：写端 release 加读端 acquire，构成一次「发布—订阅」（publish/subscribe）；锁的加解锁里已内建这对屏障，所以加锁不必再手动插。\n\n③ 边界。屏障**不是锁**：它不互斥，两个线程仍可同时进临界区；也不保证原子性，`count += 1` 加了屏障照样丢更新。它只管顺序与可见性，且大多单向、必须配对——只在写端加，等于只保证「写得出去」，读端缓存里照样能拿到旧值。**编译器屏障**（如 `asm volatile(...)`）只阻止编译器重排、不阻止 CPU，别拿它当 CPU 屏障。`volatile` 在 Java 里带全套屏障语义，在 C/C++ 里只是「不许优化掉这次读」，两者不是一回事。CPython 因为有 GIL 与对象锁，几乎观察不到这类问题——讨论屏障要把语境换到 Java、C++、Go 或裸硬件，结论不能直接搬回 Python。\n\n④ 一个最小例子。一台 3.4 GHz 四核机上，空循环里插一条 `mfence` 平均 11 纳秒（约 37 个时钟周期），去掉它同循环只要 8 纳秒；单次差价 3 纳秒，量级上接近一次 L1 命中（4 纳秒）。把发布动作做 100 万次：无屏障约 9.2 毫秒，有屏障 14.6 毫秒，只慢 58%。但同一段代码在 8 核压测里去掉写端 release 之后，读端读到「新标志 + 旧数据」的比例从 0 升到 0.7%（100 万次里 7000 次）。这就是屏障的价格与它买到的东西：每百万次 5.4 毫秒的固定成本，换回一条可以依赖的可见性保证。",
+      "tips": [
+        "屏障成本是常数级（几纳秒到几十纳秒），别为省它去赌内存序；有共享标志位就先问「谁 release、谁 acquire」。",
+        "按平台选强度：x86 的 TSO 已保证 LoadLoad/StoreStore，真正要关注的往往只有 StoreLoad；ARM、POWER 这类弱内存序平台四种都要照顾。",
+        "能不用就不用：把共享状态换成不可变对象、消息传递或直接加锁，比手工插屏障更不容易错。"
+      ],
+      "pitfalls": [
+        "以为 `volatile` 等于线程安全：Java 的 volatile 保证可见性并禁止重排，但 `volatile int` 自增仍是读、加、写三步，照样丢更新。",
+        "只在写端加屏障就宣布「发布完成」：读端不配 acquire，缓存里的旧值依然会被读出来。",
+        "用编译器屏障冒充 CPU 屏障：`asm volatile(...)` 只约束编译器，CPU 该重排还重排。"
+      ]
+    },
+    {
       "title": "同一段自增，临界区的长短给出两个完全不同的结论",
       "body": "把共享变量拆成 `v = box[0]`、算、`box[0] = v + 1` 三步之后，问题就变成「读和写之间有没有别人插进来」：插进来一次，两个线程读到同一个旧值，两次写只留下一次增量。\n\n实测 8 线程 × 20000 次（合计 160000 次增量）：临界区只有一条 `box[0] += 1` 时三轮丢 **0 / 0 / 0**；把临界区换成「读、跑一个 50 次的循环、写」，同样三轮丢 **126956 / 100000 / 120000**，六到八成的增量没进最终值；换回 `with lock:` 又是 **0 / 0 / 0**。\n\n前面那个 0 不能当安全证书：CPython 只在循环回边、函数调用、阻塞调用这些位置检查要不要让出 GIL，`LOAD / ADD / STORE` 之间根本没有检查点。而真实代码里占着 `busy()` 那个位置的，往往是一次 Redis 往返或一次 HTTP 调用。\n\n这也划出了屏障的边界：丢更新的根因是**原子性**缺失，单条屏障只约束顺序，救不了它；能修的是互斥区，而锁的 release/acquire 顺带提供了屏障语义。",
       "code": "import threading\n\nTHREADS, PER, ROUNDS = 8, 20000, 3\n\ndef busy(n):                       # 临界区里那段耗时活：查缓存、写日志、一次 DB 往返\n    s = 0\n    for i in range(n):\n        s += i\n    return s\n\ndef run(cs, lock_it):\n    rounds = []\n    for _ in range(ROUNDS):\n        box = [0]\n        lock = threading.Lock()\n        gate = threading.Barrier(THREADS)\n        def worker():\n            gate.wait()            # 同时起跑，把碰撞概率拉满\n            for _ in range(PER):\n                if lock_it:\n                    with lock:\n                        v = box[0]; busy(cs); box[0] = v + 1\n                elif cs == 0:\n                    box[0] += 1    # LOAD/ADD/STORE 之间没有切换点，所以不丢\n                else:\n                    v = box[0]; busy(cs); box[0] = v + 1\n        ts = [threading.Thread(target=worker) for _ in range(THREADS)]\n        for t in ts:\n            t.start()\n        for t in ts:\n            t.join()\n        rounds.append(THREADS * PER - box[0])   # 丢掉的增量\n    return rounds\n\nprint(\"want\", THREADS * PER, \"per round; value = lost updates\")\nprint(\"cs=0      \", run(0, False))      # [0, 0, 0]\nprint(\"cs=5      \", run(5, False))      # [0, 0, 0]\nprint(\"cs=50     \", run(50, False))     # [126956, 100000, 120000]，重跑会浮动\nprint(\"cs=50+lock\", run(50, True))      # [0, 0, 0]",

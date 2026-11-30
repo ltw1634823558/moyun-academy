@@ -2,6 +2,20 @@
   "kp_id": "D3.10.9.001",
   "sections": [
     {
+      "title": "概念：时间与时区是什么、由哪几部分组成",
+      "body": "① 解决什么问题。「这件事发生在什么时候」这句话底下其实压着三层东西：**时刻**（时间轴上绝对的一个点）、**墙上时间**（某个地区的人看日历和钟表得到的读数）、**时区规则**（哪段墙上时间对应哪个时刻，而且规则会被政府改）。把 `2026-03-10 02:30` 这种不带时区的字符串直接存库，遇到夏令时就出两种错：这个读数根本不存在（春季被跳过的那一小时），或者同一个读数对应两个不同的时刻（秋季被回拨的那一小时）。此外还有跨机器比较、排序、算间隔、按天分组统计，全都跟着一起错。\n\n② 最小构成。四层，自底向上。**时刻**（Instant，UTC 上的一个点，用自 1970-01-01T00:00:00Z 起的秒或毫秒数表示，本身不带时区）；**时区**（ZoneId，例如 `Asia/Shanghai`，是一组来自 IANA 时区数据库 tzdata 的规则，含基准偏移与夏令时切换）；**带时区的时刻**（`ZonedDateTime` 带规则、`OffsetDateTime` 带固定偏移 `+08:00`）；**格式化串**（`DateTimeFormatter` 或 ISO-8601，只是把人能读的字符渲染出来）。设计上一次性定死：存储层用 UTC 时刻（或带偏移的 ISO-8601 字符串），展示层才换成用户所在时区，中间层绝不存墙上时间。\n\n③ 边界。偏移（offset，一个固定值如 `+08:00`）不等于时区（zone，一套规则）：同一个时区一年内偏移会变，`Europe/London` 冬令时 `+00:00`、夏令时 `+01:00`。夏令时造成两类怪事：春季向前拨的那一小时不存在，`America/New_York` 的 2026-03-08 02:30 被跳过，java.time 会顺延成 03:30；秋季回拨的那一小时出现两次，2026-11-01 的 01:30 有 `-04:00` 与 `-05:00` 两个版本，相差 3600 秒，默认解析取较早的那次。只存 LocalDateTime 等于把时区信息彻底丢掉，事后无法还原。服务器时区不能当业务时区：容器默认 UTC、开发机默认 Asia/Shanghai，同一段代码两处跑出不同结果。tzdata 会更新，解释历史数据要按「当时生效的规则」，别拿今天的规则硬算去年。\n\n④ 最小例子。北京时间 2026-01-15 09:00（`Asia/Shanghai`，偏移 `+08:00`）对应 Instant `2026-01-15T01:00:00Z`，两者相差 28800 秒即 8 小时；同一时刻在 `Europe/London`（冬令时 `+00:00`）显示为 01:00，在 `America/New_York`（`-05:00`）显示为前一天 20:00。夏令时那天：把 `2026-03-08 02:30` 塞进 `America/New_York`，得到的是 03:30，那一小时被补齐；把 `2026-11-01 01:30` 塞进去，解析取较早一次、偏移 `-04:00`，若显式写明 `-05:00` 则同一读数落到 3600 秒之后。所以库里存成 `2026-01-15T01:00:00Z` 这种带 `Z` 的时刻，永远只有一个正确答案。",
+      "tips": [
+        "存库一律存 UTC 时刻或带偏移的 ISO-8601 字符串，展示时再转；这条规则能消掉九成的时区事故。",
+        "跨时区排查先打印三样东西：Instant、ZoneId、偏移，光看格式化后的字符串永远看不出差在哪。",
+        "定时任务要写清按哪个时区触发：容器时区改了，cron 会在另一个时刻跑起来。"
+      ],
+      "pitfalls": [
+        "以为 `+08:00` 就是「北京时间」：偏移是固定值，时区是会变的规则，两者在夏令时地区会分家。",
+        "用 `Date.getYear()` 一类按本机时区取字段的旧 API：同一毫秒在不同机器上能解出不同日期，跨年跨月时尤其致命。",
+        "把时间戳当字符串比大小或直接截断到「天」：夏令时那天一天有 23 或 25 小时，按 24 小时切分会漏算或重复。"
+      ]
+    },
+    {
       "title": "一条时间戳走过的四层：时钟、Instant、时区规则、格式串",
       "body": "同一个时刻在两台机器间走动只经过四层，每层的负责方和发生时刻都不同。\n\n**时钟**给出 epoch 毫秒（`long`），语义只有「距离 1970-01-01T00:00:00Z 过了多久」，不含时区。**`Instant`** 只是这个 long 的包装，相等即同一时刻：`1719806400000` 在 UTC 是 `2024-07-01T04:00Z`，在上海是 `12:00+08:00`，在纽约是 `00:00-04:00`。**`ZoneId`** 在渲染或解析那一刻才出场，拿 tzdb 反查偏移：JDK 21 自带 604 个时区，Android 换成系统 tzdata 靠 OTA 更新。**格式串**决定输出 `12:00` 还是 `12:00+08:00`。\n\n能存储、能比较、能跨设备传的只有前两层的毫秒值。宽度也得管：必须 64 位，`(int) 1730568600000L` 得到 `-303220288`，日期掉回 1970 年。",
       "code": "import java.time.Instant;\nimport java.time.ZoneId;\nimport java.time.ZoneOffset;\nimport java.time.format.DateTimeFormatter;\n\npublic class X {\n    public static void main(String[] args) {\n        long ms = 1719806400000L;                       // 2024-07-01T04:00:00Z\n        Instant t = Instant.ofEpochMilli(ms);           // 只有绝对值，不带时区\n        System.out.println(\"instant=\" + t);\n        System.out.println(\"utc=\" + t.atZone(ZoneOffset.UTC));\n        System.out.println(\"shanghai=\" + t.atZone(ZoneId.of(\"Asia/Shanghai\")));\n        System.out.println(\"newyork=\" + t.atZone(ZoneId.of(\"America/New_York\")));\n        System.out.println(\"round_trip_ms=\" + t.atZone(ZoneId.of(\"America/New_York\")).toInstant().toEpochMilli());\n        System.out.println(\"zones=\" + ZoneId.getAvailableZoneIds().size());\n        // 宽度不够：long 降到 int 会翻符号，日期直接掉回 1970\n        int narrow = (int) 1730568600000L;\n        System.out.println(\"int_cast=\" + narrow);\n        System.out.println(\"as_time=\" + Instant.ofEpochMilli(narrow & 0xFFFFFFFFL)\n                .atZone(ZoneId.of(\"Asia/Shanghai\"))\n                .format(DateTimeFormatter.ofPattern(\"yyyy-MM-dd HH:mm:ss\")));\n    }\n}",

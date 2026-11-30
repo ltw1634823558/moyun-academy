@@ -2,6 +2,21 @@
   "kp_id": "D3.13.1.001",
   "sections": [
     {
+      "title": "概念：进程与线程的资源划分是什么、由哪几部分组成",
+      "body": "① 解决什么问题：多任务同时要满足两个相反的要求——**共享**（两条执行流要读写同一份数据，拷贝太贵、同步更难）和**隔离**（一个任务崩了、写飞了、配额用爆了，不能连累别人）。资源划分就是回答「哪些资源挂在进程名下、哪些挂在进程内每一条线程名下」：挂进程名下的天然被所有线程共享，挂线程名下的天然私有，隔离的边界就是进程边界。所以它不是性能话题而是**故障域**话题——划分定下来，谁能弄坏谁、谁崩了会带走谁，也就定下来了。\n\n② 最小构成：三条清单加两个内核结构（内核为每个进程/线程维护的记账对象）。\n- 进程私有（隔离项）：地址空间（代码段、数据段、堆，即整块虚拟内存）、页表与 MMU 映射（页表把虚拟地址翻译成物理地址，MMU 是做这次翻译的硬件）、文件描述符表、信号处理方式（signal handler 表）、当前工作目录与环境变量、用户身份。内核里这些大体落在 `mm_struct`、`files_struct` 这类结构上。\n- 线程私有（每条线程一份）：调用栈（局部变量与返回地址）、寄存器现场（程序计数器 PC、栈指针 SP、通用寄存器——切换时保存与恢复的就是这一套）、线程本地存储 TLS（thread local storage，每个线程看到自己那份）、`errno`、调度状态（线程 id、优先级、时间片）。内核里对应 `task_struct` 加一份独立的栈。\n- 共享（进程内所有线程共用）：堆上的对象、模块级全局变量、打开的文件与 socket、锁对象。它们没有副本，所以一个线程的写另一个线程立刻看得见。\n\n③ 边界：私有不是「物理上复制一份」。`fork()` 之后父子进程各有页表，但物理页仍共享，靠写时复制撑住——copy-on-write，写那一刻才真复制那一页，所以 fork 一个 1 GB 的进程不等于立刻占 2 GB 内存；反过来，进程间真要交换数据就必须序列化过 `Pipe`/`Queue`，隔离的代价就是这次搬运。共享也不等于同步：共享只给「看得见」，不给「不打架」，底层仍要有锁或原子操作。线程栈是**保留**不是提交——Windows 默认每条保留 1 MB 地址空间、Linux 8 MB，1000 条线程要 1 GB 虚拟地址，但物理内存按真正碰过的页算。还有一层运行时边界：CPython 有 GIL（全局解释器锁），同一瞬间只有一条线程执行字节码，所以线程划分出了独立的栈，却没划分出计算并行度——要真并行只能上多进程。\n\n④ 一个最小例子：本机（16 核，Windows，Python 3.12）实测——起一条空线程 95 µs，spawn 一个空进程（重新启动一个解释器）78.6 ms，差 830 倍；线程的私有成本就是这一份栈加一份寄存器现场，进程还要多付一整份地址空间与页表。共享侧验证：主线程与工作线程共用同一个 dict，工作线程写 `n=1`、`from_thread=True`，join 之后主线程两个字段都读到；换成子进程，子进程把自己的副本改成 `n=999`，join 之后父进程打印仍是 `{'n': 0}`——隔离把这次写拦在了进程边界上，要拿回来必须走 `Queue` 序列化回传。",
+      "tips": [
+        "判断某个状态归谁，只问一句「它挂在 `mm_struct` 上还是挂在 `task_struct` 上」：挂 mm 的共享，挂 task 的私有。",
+        "算内存账时先看 `threading.stack_size()`（0 表示用系统默认），别把「1000 线程 × 8 MB」直接当物理内存——栈是保留，不是提交。",
+        "跨进程传数据前先用 `multiprocessing.Queue` 推一遍序列化成本，再决定要不要拆进程。",
+        "线程数上限与核数无关，只与每条线程要占多少私有资源有关。"
+      ],
+      "pitfalls": [
+        "把「线程私有」当成「线程安全」：私有只挡住别人直接读写你的栈，堆上的对象照样共享。",
+        "以为 fork 是深拷贝：写时复制下只有被写的那页才真复制，父子进程的全局变量在写之前仍指向同一物理页。",
+        "spawn 模式下把顶层代码写在模块作用域：子进程重新 import 主模块会把顶层代码再跑一遍，本机实测顶层 print 被重复打出。"
+      ]
+    },
+    {
       "title": "线程共享整个地址空间，私有的只是一个栈",
       "body": "进程和线程的差别不是「重量级 vs 轻量级」这类形容词，而是**哪本账挂在谁名下**。\n\n- 进程私有：地址空间（堆、全局变量、代码段）、文件描述符表、信号处理方式、当前工作目录、环境变量、用户身份。\n- 线程私有：只有调用栈、寄存器现场、线程本地存储（TLS）、`errno` 这类每线程状态。\n- 线程共享：进程里其余的一切——堆对象、模块级变量、打开的文件、锁对象。\n\n三条后果，每条都是真实故障的来源。\n\n**一、共享即可见。** 一个线程往 `dict` 里写，另一个线程立刻读得到，没有拷贝也没有通知（本节代码 `[1]`：主线程读到了工作线程写的 `n=1`）。所以回调里改全局配置时，别的线程可能看见改了一半的中间状态。\n\n**二、隔离即搬运。** 子进程改的是自己那份副本，改完不回来——`[2]` 里父进程的 `n` 仍然是 0，子进程写的 `from_child` 根本没出现。要拿结果必须用 `Queue` 或 `Pipe` 序列化回传；多进程「感觉慢」主要慢在这里，而不是启动本身。\n\n**三、成本差三个数量级。** 本机实测：起一个线程约 95 us，spawn 一个进程约 78.6 ms，相差 830 倍。这个差距塑造了工程习惯——起线程不心疼，于是随手开池，线程数就失控（第五节）。`stack_size` 默认 0 表示「用系统默认」（Windows 保留 1 MB，Linux 8 MB）；栈是保留不是提交，1000 个线程不等于吃满 8 GB 物理内存，但内核调度与地址空间开销是实的。",
       "code": "import threading, time, multiprocessing as mp\n\ndef thread_side(shared):\n    shared[\"n\"] += 1\n    shared[\"from_thread\"] = True\n\ndef proc_side(d):\n    d[\"n\"] = 999\n    d[\"from_child\"] = True\n\ndef _noop():\n    pass\n\nif __name__ == '__main__':\n    shared = {\"n\": 0}\n    t = threading.Thread(target=thread_side, args=(shared,))\n    t.start(); t.join()\n    print(\"[1] after thread:\", shared)          # {'n': 1, 'from_thread': True}\n\n    ctx = mp.get_context(\"spawn\")\n    d = {\"n\": 0}\n    p = ctx.Process(target=proc_side, args=(d,))\n    p.start(); p.join()\n    print(\"[2] after child :\", d)               # {'n': 0} -- 子进程改的没回来\n\n    def bench_threads(n):\n        t0 = time.perf_counter()\n        ts = [threading.Thread(target=_noop) for _ in range(n)]\n        for x in ts: x.start()\n        for x in ts: x.join()\n        return (time.perf_counter() - t0) / n\n\n    def bench_procs(n):\n        t0 = time.perf_counter()\n        for _ in range(n):\n            q = ctx.Process(target=_noop)\n            q.start(); q.join()\n        return (time.perf_counter() - t0) / n\n\n    us = bench_threads(200)\n    ms = bench_procs(8)\n    print(f\"[3] thread {us*1e6:.0f} us / process {ms*1e3:.1f} ms / ratio {ms/us:.0f}x\")\n    # 本机实测: thread 95 us / process 78.6 ms / ratio 830x\n    print(\"[4] default stack_size:\", threading.stack_size())\n",

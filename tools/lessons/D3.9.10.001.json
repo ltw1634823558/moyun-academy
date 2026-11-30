@@ -2,6 +2,21 @@
   "kp_id": "D3.9.10.001",
   "sections": [
     {
+      "title": "概念：连接池与超时是什么、由哪几部分组成",
+      "body": "① 解决什么问题。每次请求都新建连接，要付 TCP 握手加认证（再加 TLS）的成本，几十毫秒起步；高并发下端口、内存、库端线程都会被瞬间打满。连接池把这份一次性成本换成一次内存里的借还；代价是池容量固定之后，超过容量的请求只能**排队**。超时决定排队能排多久、等不到时多快失败——不设超时，线程就一直挂在等上，容量先塌，然后才是错误率。\n\n② 最小构成。六个部件：\n- **容量**：池里同时能借出的最大连接数。\n- **借还**（borrow / return）：借出时占一条，用完放回 idle（空闲）队列；借不到就排队，排队时长记作 wait_ms。\n- **空闲回收与最大存活**：idle 连接会被回收，超过 maxLifetime 的连接被替换，防止库端单方面断开后留下死连接。\n- **三类超时**：borrow timeout（排队上限）、connect timeout（建连上限）、read timeout（单次操作上限）。三者叠加才是请求的最坏耗时。\n- **探活校验**：借出或归还前测一下连接是否还活着。\n- **池指标**：active（借出中）、idle（空闲）、wait（排队数）。\n\n③ 边界。池不省总时间，它把成本换成排队：容量要按「并发 = 到达率 × 单次耗时」估（Little 定律），20 条连接配 40 ms 单次只有 500/s 的账面容量。平均响应会骗人——排队比例先动、p99 先破线，平均值涨得很慢。超时设太长，线程全卡在等响应、容量先塌；设太短，又把本来能成功的慢请求打成误报。池连接数超过库的 max_connections 会直接失败；池满时上层重试会放大压力。\n\n④ 一个最小例子。池固定 20 条、单次查询均值 40 ms、账面容量 500/s，只抬到达率：利用率 0.30 时一次都不排队；0.80 时 26.8% 的请求要排队，平均只等 3.8 ms，而 p99 等待已是 42 ms；0.94 时平均等 24.5 ms、p99 117 ms，平均响应从空载的 39.8 ms 涨到 64.3 ms；0.98 时 61.9 / 159 ms、响应 101.7 ms；越过容量（1.02）时平均等 158.3 ms、p99 354 ms、响应 198.1 ms，是空载的 5.0 倍。",
+      "tips": [
+        "容量按「到达率 × 单次 P99 耗时」估，用均值估出来的池必然偏小。",
+        "三类超时要一起设，borrow timeout 必须小于上游请求超时，否则排队会吃掉上游预算。",
+        "池报警看 active / idle / wait 三个数：active 顶满、idle 归零不回，才是池的问题。",
+        "归还前探活，防止拿到被库端超时踢掉的死连接。"
+      ],
+      "pitfalls": [
+        "只调大池容量不看库端上限：池 100 对 max_connections 50，一半连接建不起来。",
+        "不设超时或设成 30 秒：线程全挂在等上，池满之后整个服务不可用，日志里只剩 timeout。",
+        "盯着平均响应时间放行，p99 与排队比例早就先破线了。"
+      ]
+    },
+    {
       "title": "池打满时先动的是排队比例，不是平均响应时间",
       "body": "池化不省时间，它把「建连 + 握手 + 认证」的一次性成本换成一次内存里的借还，同时把成本换成了**排队**。20 条连接、单次查询均值 40ms，账面容量 500/s。同一份流量只抬到达率：利用率 0.30 时一次都不排队；0.80 时 26.8% 的请求要排队，平均只等 3.8ms，p99 等待却已 42ms——**平均值骗人，尾部先动**。0.94 时平均等 24.5ms、p99 117ms，平均响应从空载的 39.8ms 涨到 64.3ms；0.98 时 61.9ms / 159ms、响应 101.7ms；越过容量（1.02）时平均等 158.3ms、p99 354ms、响应 198.1ms，是空载的 5.0 倍。\n\n更麻烦的是尾延迟会被服务时间自身的长尾淹掉：空载的 p99 响应就是 183ms（40ms 均值、指数分布，p99 是均值的 4.60 倍）。400/s 时 p99 响应 186ms，200ms 的 SLO 照样绿，池里已有 1/4 的请求在排队；470/s 才 223ms 越线，此时 69.2% 的请求在排队。**先动的是池等待队列**，日志形态是 `borrow wait_ms=42 pool=20 active=20 idle=0`：active 顶在 20、idle 归零不回，才是池的问题。",
       "code": "\"\"\"池固定 20 条, 只抬到达率: 平均等待和尾部等待在哪里分叉。\"\"\"\nimport heapq\nimport random\n\n\ndef pct(xs, q):\n    s = sorted(xs)\n    return s[int(q * (len(s) - 1))]\n\n\ndef sim(rate, pool, mean_svc, n, seed):\n    rng = random.Random(seed)\n    t = 0.0\n    arrivals = []\n    for _ in range(n):\n        t += rng.expovariate(rate)\n        arrivals.append(t)\n    free = [0.0] * pool\n    heapq.heapify(free)\n    waits = []\n    rts = []\n    for a in arrivals:\n        ready = heapq.heappop(free)\n        borrow = ready if ready > a else a\n        waits.append(borrow - a)\n        done = borrow + rng.expovariate(1.0 / mean_svc)\n        rts.append(done - a)\n        heapq.heappush(free, done)\n    return waits, rts\n\n\nPOOL = 20\nSVC = 0.040\nN = 4000\nprint(\"pool=%d service_mean=%.0fms capacity=%.0f/s requests=%d\" % (POOL, SVC * 1000, POOL / SVC, N))\nprint(\"%6s %6s %11s %10s %10s %9s %8s\" % (\"rate\", \"util\", \"mean_wait\", \"p99_wait\", \"mean_rt\", \"p99_rt\", \"queued\"))\nfor rate in (150, 400, 470, 490, 510):\n    w, r = sim(rate, POOL, SVC, N, 11)\n    util = rate * SVC / POOL\n    queued = sum(1 for x in w if x > 0.0005) / float(len(w))\n    print(\"%6d %6.2f %9.1fms %8.0fms %8.1fms %7.0fms %7.1f%%\" % (\n        rate, util, 1000.0 * sum(w) / len(w), 1000.0 * pct(w, 0.99),\n        1000.0 * sum(r) / len(r), 1000.0 * pct(r, 0.99), 100.0 * queued))\n",

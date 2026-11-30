@@ -2,6 +2,20 @@
   "kp_id": "D3.4.6.001",
   "sections": [
     {
+      "title": "概念：B+ 树索引是什么、由哪几部分组成",
+      "body": "磁盘一次随机读要几毫秒，内存里一次比较只要纳秒，差着好几个数量级。二叉树查 100 万行要 20 层，就是 20 次随机读；二分查找要求数据在内存里连续排布，而数据是持续增删的，没法一直保持连续。B+ 树（B plus tree）正是为「把层数压到 3 层以内、每一层都能按页整块读进内存」而设计的多叉平衡查找树，也是绝大多数数据库索引的载体。\n\n最小构成四个部件。①内部节点（internal node，非叶子节点）：只存「键 + 指向子页的指针」，不放行数据，所以一页能塞下上千个指针。②叶子节点（leaf node）：存键与行数据或行指针，所有数据只出现在这一层。③叶子链表：叶子之间用双向指针串起来，范围查询沿链表顺序滑，不用回到根。④页（page，磁盘与内存交换的最小单位，常见 4KB / 8KB / 16KB）与阶（order，一个节点最多的子节点数，由页大小和键长度决定）。再加一个工程参数：填充因子（fill factor，每页预留多少空位，留得多则插入少分裂，但树会更高）。\n\n边界同样明确。①它只擅长有序前缀能覆盖的查询：等值、范围、排序、前缀匹配；中缀和后缀模糊匹配、全文检索它做不到。②哈希索引点查是常数时间，更快，但不支持范围和排序。③写多读少的场景（日志、消息队列）里，每次插入都要维护路径、随机写页、还会页分裂，写优化的 LSM 树（把随机写攒成顺序写）反而更合适。④键太长会让每页能放的指针数骤降、扇出（fanout，一个节点分出的子节点数）变小、层数变多，所以长字符串一般只存前缀或哈希值。\n\n最小例子：页 16KB，键 8 字节、子指针 6 字节，共 14 字节一个槽位，一个内部页约放 1170 个指针；100 万行的叶子层约 1000 页，于是 1 个根页加约 1000 个叶子页，两层就到（2 次页读）。涨到 10 亿行才是 3 层。同样 100 万行，二叉查找树要 20 次页读——2 次对 20 次，差距全来自「一页装 1170 个指针还是 2 个子指针」。",
+      "tips": [
+        "按「一次页读能装多少指针」理解索引收益：键越短、扇出越大、层数越少，等值查询越快。",
+        "范围查询多的列才值得用树结构，纯点查且不排序的场景可以把哈希索引也纳入比较。",
+        "写入密集的表控制索引数量与填充因子，页分裂在压测里比读慢更难发现。"
+      ],
+      "pitfalls": [
+        "用很长的字符串做索引键，扇出从上千掉到几十，层数一涨，查询多了好几次页读。",
+        "以为树形索引能加速任意模糊匹配，中缀查询照样全表扫。",
+        "给写多读少的表堆了七八个索引，写入吞吐掉一半，读却几乎没有提升。"
+      ]
+    },
+    {
       "title": "索引有没有生效只看一个词：SEARCH 还是 SCAN",
       "body": "`EXPLAIN QUERY PLAN` 只吐一行，但这一行决定语句是十万次比较还是几次页搜索。同一张 10 万行的 `logs`、同一条等值查询，建 `idx_uid` 前计划是 `SCAN logs`（顺着叶子链把每行过一遍），建完变成 `SEARCH logs USING COVERING INDEX idx_uid (uid=?)`（从根二分到叶子，只读命中的几页）。两次都返回 2 行，代价差两个数量级：用 `set_progress_handler` 数虚拟机指令，整表扫 400016 条，索引定位 17 条。\n\nB+ 树的卖点：节点塞几百个键、扇出极大，百万行也只有 3~4 层，定位成本由**树高**决定而不是**行数**；叶子按顺序串成链表，范围查询拿到起点就能顺链扫。\n\n判断索引有没有用，只看计划里那个词：`SCAN` 就是没用上。`WHERE uid + 0 = 12345` 的计划是 `SCAN logs USING COVERING INDEX idx_uid`——索引被用了，但只是被当成更小的表整扫，指令数还是四十万级。",
       "code": "import sqlite3\n\ncon = sqlite3.connect(\":memory:\")\ncon.executescript(\n    \"\"\"\n    CREATE TABLE logs(id INTEGER PRIMARY KEY, uid INTEGER, action TEXT, ts INTEGER);\n    INSERT INTO logs(uid, action, ts)\n      SELECT (x * 7919) % 50000, 'act' || (x % 7), 1700000000 + x\n        FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000)\n              SELECT x FROM c);\n    \"\"\"\n)\nprint(\"rows\", con.execute(\"SELECT count(*) FROM logs\").fetchone()[0])\n\n\ndef plan(sql):\n    \"\"\"SCAN 是整表扫，SEARCH 才是按索引定位。\"\"\"\n    print([r[3] for r in con.execute(\"EXPLAIN QUERY PLAN \" + sql)])\n\n\ndef vm_steps(sql):\n    \"\"\"数这条语句跑过多少条虚拟机指令，把访问代价变成可比较的数字。\"\"\"\n    n = [0]\n\n    def tick():\n        n[0] += 1\n        return 0\n\n    con.set_progress_handler(tick, 1)\n    con.execute(sql).fetchall()\n    con.set_progress_handler(None, 0)\n    return n[0]\n\n\nplan(\"SELECT count(*) FROM logs WHERE uid = 12345\")\ncon.execute(\"CREATE INDEX idx_uid ON logs(uid)\")\ncon.execute(\"ANALYZE\")\nplan(\"SELECT count(*) FROM logs WHERE uid = 12345\")\nprint(\"rows_match\", con.execute(\"SELECT count(*) FROM logs WHERE uid = 12345\").fetchone()[0])\nprint(\"steps_scan\", vm_steps(\"SELECT count(*) FROM logs WHERE uid + 0 = 12345\"))\nprint(\"steps_index\", vm_steps(\"SELECT count(*) FROM logs WHERE uid = 12345\"))\nprint(\"steps_count_all\", vm_steps(\"SELECT count(*) FROM logs\"))",

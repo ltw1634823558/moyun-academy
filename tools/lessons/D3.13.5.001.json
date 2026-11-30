@@ -2,6 +2,20 @@
   "kp_id": "D3.13.5.001",
   "sections": [
     {
+      "title": "概念：原子操作与 CAS 是什么、由哪几部分组成",
+      "body": "① 解决什么问题：需要「比较 + 写入」这件小事对外不可分割，但又不想付锁的排队、挂起、唤醒成本。CAS（compare-and-swap，比较并交换）把「当前值仍等于期望值时才写入」变成一条硬件指令，于是无锁（lock-free）更新成为可能：冲突就重试，没有线程被换下 CPU，也没有内核参与。\n\n② 最小构成：三件。\n- 一条不可分割的硬件指令：x86 上是 `CMPXCHG`（通常配 `lock` 前缀），ARM 上是 `LL/SC`（load-linked / store-conditional，读时挂个记号、写时验证记号还在）。它真正做的事是「读到的值仍是期望值 → 写入新值并返回成功；否则一个字节不改，返回当前值」。\n- 一个重试循环：读当前值 → 算新值 → CAS；失败就重读重来。循环里不能有副作用，否则重试会把副作用重复执行。\n- 一个版本号或引用计数：用来堵 ABA——值从 A 变成 B 又变回 A，CAS 只看值会以为「没动过」，把版本号和值打包一起比就堵住了。\n\n③ 边界：CAS 只保证「这一次比较 + 写入」原子，不保证整段循环原子；冲突高时重试次数随线程数上涨，吞吐反而下降——它把等待从「阻塞」换成了「占着 CPU 空转」，冲突越密越亏。它也不解决 ABA、不解决多字段一致性（CAS 适合指针、int 这类单字，两个字段要一起变还得靠锁或事务内存）。还有一条实现边界：CPython 的 `int` 不可变、`+=` 是三步、解释器层没有硬件 CAS，只能用一把锁去模拟，于是「CAS 循环」在 CPython 里比锁还慢；真正无锁的收益只在 JVM 的 `AtomicInteger`、C++ 的 `std::atomic` 这类原生实现上成立。\n\n④ 一个最小例子：8 线程 × 5 万次 = 40 万次自增。用 CAS 循环实现，终值精确等于 400000，但尝试次数 52 万~62 万，24%~35% 是白干的重试。对照普通互斥锁：同样工作量 8 线程抢要 1.1~1.2 s，CAS 循环 3~4 s，慢 2~4 倍——这不是 CAS 的性质，是「用一把锁加解释器层忙等模拟一条硬件指令」的代价。换到原生 `AtomicInteger` 自增约 5 ns 一条。",
+      "tips": [
+        "CAS 的账记在重试率上：先量「尝试次数 / 成功次数」，再决定要不要改回锁。",
+        "把「值 + 版本号」打包进一次 CAS，是消 ABA 最省事的办法。",
+        "重试循环里别放 IO、日志、内存分配：失败重来会把它们重复执行。"
+      ],
+      "pitfalls": [
+        "把 CAS 当锁用：整个临界区塞进 CAS 循环，冲突时把 CPU 烧在重试上，比锁更糟。",
+        "只比较值、不比较版本或身份，ABA 让「引用被换过又换回来」的情况通过检查。",
+        "在 CPython 里指望 CAS 提速：解释器层没有硬件 CAS，模拟版慢 2~4 倍。"
+      ]
+    },
+    {
       "title": "竞态的真实形态：40 万次自增，只活下来 10.6 万",
       "body": "`box[0] = inc(box[0])` 看着是一次自增，实际是三步：读 `box[0]`、调 `inc()` 算新值、写回。CPython 只在函数入口、循环回跳这类位置检查切换标志，`inc()` 的入口正好卡在「读」和「写」之间——别的线程插进来，读到的还是旧值，两次自增只剩一次。\n\n8 线程各 5 万次、把 `sys.setswitchinterval` 压到 1 微秒，多轮实测只拿到 9.4 万~11.6 万，40 万次里丢掉 **71%~76%**。丢得这么稳定才是关键：不是偶发，是**每次切换都在丢**。\n\n对照组：换成 `box[0] += 1`，同样 8 线程 40 万次，两轮都是精确的 400000，**一次没丢**。不是它原子，是读-算-写落在同一段字节码里、中间没有检查点，碰巧没被打断。把「碰巧」当「保证」就是这类 bug 的起点：中间插一个函数调用，立刻回到 73%。\n\n要解决的不是「这行代码长不长」，而是**谁能保证「读-算-写」三段之间不被打断**。",
       "code": "import sys\nimport threading\nimport time\n\n# 把线程切换间隔压到 1 微秒（默认 5 毫秒），人为放大切换窗口\nsys.setswitchinterval(1e-6)\n\nTHREADS, PER = 8, 50000\nEXPECT = THREADS * PER\n\n\ndef inc(v):\n    return v + 1\n\n\ndef race(work):\n    ts = [threading.Thread(target=work) for _ in range(THREADS)]\n    t0 = time.perf_counter()\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return time.perf_counter() - t0\n\n\n# 形态一：读在函数调用外面，写在调用之后 —— inc() 的入口就是切换点\nfor r in range(2):\n    box = [0]\n\n    def via_call():\n        for _ in range(PER):\n            box[0] = inc(box[0])\n\n    wall = race(via_call)\n    lost = EXPECT - box[0]\n    # 实测多轮 got 9.4 万~11.6 万，lost_pct 71~76\n    print(\"via_call round\", r, \"got\", box[0], \"lost\", lost,\n          \"lost_pct %.1f\" % (lost * 100 / EXPECT), \"wall %.2fs\" % wall)\n\n# 形态二：读-算-写落在同一段字节码里，碰巧没有检查点\nfor r in range(2):\n    box = [0]\n\n    def via_iadd():\n        for _ in range(PER):\n            box[0] += 1\n\n    wall = race(via_iadd)\n    lost = EXPECT - box[0]\n    # 实测两轮都是 got 400000，lost 0\n    print(\"via_iadd round\", r, \"got\", box[0], \"lost\", lost,\n          \"lost_pct %.1f\" % (lost * 100 / EXPECT), \"wall %.2fs\" % wall)",

@@ -2,6 +2,21 @@
   "kp_id": "D3.18.11.001",
   "sections": [
     {
+      "title": "概念：日活与去重计数是什么、由哪几部分组成",
+      "body": "① 解决什么问题。日活（DAU，daily active users）指一天之内去重后的活跃用户数，难点全在「去重」这两个字上：用 SELECT COUNT(DISTINCT uid) 每天扫一遍全量明细，1 亿行每次都要做哈希与去重；而业务要的是今天、昨天、最近 7 天、同比上周的曲线，查询次数远多于写入次数。选型的本质是在四个约束之间取舍：精确度、内存、查询延迟、可合并性。没有任何一种结构能同时拿到 100% 精确、固定小内存和毫秒级查询，所以顺序永远是先写清口径，再挑结构，而不是反过来。\n\n② 最小构成。三部分就足够上线。第一是事件流：每次活跃写一条 (user_id, 日期) 记录，落到日志、Kafka 或明细表，它是唯一的事实来源，后续所有结构都由它派生。第二是当日去重结构，三种常见选择：精确集合（Redis SET，或 Bitmap——uid 是稠密整型时每人只需 1 bit）；近似结构 HyperLogLog（固定 12KB，标准误差约 0.81%）；或预先聚合的明细表加索引。第三是结果落库与查询：按日期分区存一份算好的结果，7 天曲线与同比直接读结果表，而不是每次重算明细。如果还要做分片合并、或者「最近 30 天去重」这种跨天并集，就必须选支持并集的结构（Bitmap、HLL），因为合并分片是这类统计的常态操作。\n\n③ 边界。HyperLogLog 不能回答「谁来过」——它不支持成员判断，只能估基数；也不能精确求交集，交集要靠容斥公式从并集推，误差还会被放大。Bitmap 要求 uid 是稠密整型：若 10 万用户散布在 10 亿的 id 空间里，1 bit/人也要 1.25 亿字节（约 125MB），而实际只用到 1%，这种情况应改用带日期分片的稀疏结构，或者直接上 HLL。精确 COUNT(DISTINCT) 在 10 亿行上代价是分钟级，做不到分钟刷新。另有一层比技术选型更容易出错的口径边界：登录才算活跃还是打开就算、跨天按哪个时区切、机器人与内部账号是否剔除、同一个人多端登录算一个还是多个——这些答不清楚，再好的结构也算不出可比的数字。\n\n④ 一个最小例子。1200 万 DAU、每天 1.1 亿行活跃明细。方案 A 精确去重：每天一次 COUNT(DISTINCT)，扫 1.1 亿行约 6 分钟、占 8 个核，另存 30 天明细约 4.2GB。方案 B Bitmap：uid 上限 4.2 亿，1 bit/人即 52MB/天，SETBIT 1.1 亿次约 90 秒，BITCOUNT 毫秒级，30 天约 1.56GB，且结果精确。方案 C HyperLogLog：每分片 12KB，100 个分片合计 1.2MB/天，误差 ±0.81%，1200 万 DAU 的读数会落在约 1190 万~1210 万之间。报表只用于趋势与同比时，C 足够且最省；要做按人头结算的运营分账，必须用 B。",
+      "tips": [
+        "先定口径再选结构：登录才算活跃还是打开就算、跨天按哪个时区，这些不写清，任何结构都算不出可比的数。",
+        "把「精确度」换算成业务后果：±0.81% 在 1200 万 DAU 上就是约 10 万人的误差，趋势够用、分账不够。",
+        "分片或跨天合并是常态，选型时优先支持并集的结构（Bitmap、HLL）。",
+        "算一下内存：Bitmap 按最大 uid 付钱，HLL 按分片数付钱，两者差距能到两个数量级。"
+      ],
+      "pitfalls": [
+        "用 HyperLogLog 去回答「昨天来过的用户里有多少今天也来了」：交集不精确，误差会放大。",
+        "uid 是随机 64 位串却硬上 Bitmap，结果按最大 id 分配了 125MB 只装下 1% 的用户。",
+        "每天现算 COUNT(DISTINCT) 明细表，报表刷新 6 分钟，业务方以为数据「坏了」。"
+      ]
+    },
+    {
       "title": "先把「活跃」写成一行能跑的聚合，再谈数据量大",
       "body": "「每天活跃用户数」不是指标，是一个**待定义的口径**。同一份 12 万行的当日明细，四种数法给出四个数字：明细行数 120000、去重 `device_id` 38029、去重 `user_id` 且排掉匿名与爬虫 36372、当天有 `answer_submit` 行为的用户 26627。最小口径只有最大口径的 **0.700**，也就是说口径没定死之前，「日活掉了 30%」这句话无法判断是真跌还是换了算法。\n\n所以拿到需求的第一件事，是把口径写成一行能跑的聚合（`count(distinct user_id) where ...`），在样本上先跑通、人工核对两三个用户，再去谈数据量大怎么办。顺序反了，会得到一个跑得很快但数错的管道——而且错得很安静。\n\n顺带一个必须当场问清的点：爬虫。实测 1148 个账号占去重设备的 3.0%，它们有 `device_id`、没有真实登录行为；这 3% 是剔除、单列还是留着，直接决定口径，也决定后面所有优化在优化什么。",
       "code": "\"\"\"一天的事件日志按三种口径各数一遍, 看数字差在哪一层掉队。\"\"\"\nimport random\n\nrandom.seed(7)\n\nEVENTS_PER_DAY = 120_000\nUSERS = 40_000\nBOT_RATIO = 0.03          # 3% 的\"用户\"是爬虫, 有 device_id 但没有真实登录\nANON_RATIO = 0.08         # 8% 的请求没登录, user_id 为空\n\nrows = []\nfor i in range(EVENTS_PER_DAY):\n    uid = random.randrange(USERS)\n    is_bot = uid < int(USERS * BOT_RATIO)\n    is_anon = (not is_bot) and random.random() < ANON_RATIO\n    ev = \"answer_submit\" if random.random() < 0.42 else \"page_view\"\n    rows.append((uid, is_bot, is_anon, ev))\n\ntotal_rows = len(rows)\ndevices = len({r[0] for r in rows})\nlogin_users = len({r[0] for r in rows if not r[2] and not r[1]})\nsubmit_users = len({r[0] for r in rows if r[3] == \"answer_submit\" and not r[2] and not r[1]})\nbot_users = len({r[0] for r in rows if r[1]})\n\nprint(\"%-26s %10s %8s\" % (\"口径\", \"人数\", \"相对明细行\"))\nfor name, v in ((\"原始明细行数\", total_rows),\n                (\"去重 device_id\", devices),\n                (\"去重 user_id(排匿名/爬虫)\", login_users),\n                (\"有 answer_submit 的用户\", submit_users)):\n    print(\"%-26s %10d %8.2fx\" % (name, v, v / float(total_rows)))\nprint()\nprint(\"爬虫账号 %d 个, 占去重设备 %.1f%%\" % (bot_users, bot_users * 100.0 / devices))\nprint(\"最小口径 / 最大口径 = %.3f\" % (submit_users / float(devices)))\nprint(\"按 120000 行/天 估算: 一年明细 %s 行\" % format(total_rows * 365, \",\"))",

@@ -2,6 +2,20 @@
   "kp_id": "D3.13.6.001",
   "sections": [
     {
+      "title": "概念：volatile 的语义是什么、由哪几部分组成",
+      "body": "① 解决什么问题：编译器与 CPU 都在为速度做手脚——把变量缓存进寄存器、把不相关的写提前或推后。于是 A 线程置了标志位，B 线程可能一直读寄存器里的旧值，或者读到「标志已置、配套数据还没写好」的半成品。`volatile` 就是给这个变量贴的标签：每次读写都直接走内存，且前后指令不许被挪过它——用它换掉那部分优化的自由。\n\n② 最小构成：两层语义，各自对应一组机器行为。\n- 可见性：读必须从内存（或一致性域内的最新副本）取，写必须立刻对其它核可见，不许把值长期留在寄存器或写缓冲里。\n- 顺序性：读侧等价于 Acquire（后面的读写不能被提到它前面），写侧等价于 Release（前面的读写不能被压到它后面）；x86 上 Release 写会带 `lock` 前缀，等于一次部分屏障。\n- 实现层：Java 的 `volatile` 由 JMM（Java 内存模型，规定线程间可见性与重排规则的规范）保证；C/C++ 的 `volatile` 只管「别优化掉这次访问」，**不带**线程间同步语义，要同步得用 `std::atomic`；CPython 没有 `volatile`，GIL 的 acquire/release 就是那道屏障，一次往返实测 171 ns。\n\n③ 边界：volatile 只承诺单次读、单次写各自的可见与有序，不承诺任何复合操作原子。`n++` 展开是 load / add / store 三步，volatile 只作用于最后那个 store：让新值马上可见、不被前移；中间「旧值 + 1」这段照样能被插进来，两条写都基于同一个旧值，一次更新照样消失。所以「用了 volatile 就不用锁」在所有语言里都错。它也不管多字段一致性（两个相关的变量各贴一个 volatile，读者仍可能看见一新一旧），不保证公平或排他，只是把「看得见」和「不重排」这两件事做到位。\n\n④ 一个最小例子：8 线程 × 20000 次 = 160000 次自增。`c.n += one()` 编译出来是 `LOAD_GLOBAL c`、`LOAD_ATTR n`、`LOAD_GLOBAL one`、`CALL`、`BINARY_OP +=`、`STORE_ATTR n` 六步，实测三轮丢 116341 / 117753 / 120489 次（最高 75.3%）；同一条路径套上全局锁，丢失 0 次；改成线程本地累加再汇总也是 0 次。同一份代码把切换间隔从 1 µs 调回默认 5 ms，带调用的版本三轮又全是 0 次——测试全绿不代表没有竞态。",
+      "tips": [
+        "把 volatile 记成「可见性 + 顺序」，绝不是「互斥」：它一个字节码都不会让 `n++` 变整体。",
+        "只有「一条线程写、其它线程读」的开关或标志位，volatile 够用；只要有人读—改—写，就必须上锁或原子类。",
+        "跨语言别串味：C/C++ 的 `volatile` 不提供线程间同步，等价语义要找 `std::atomic` 或显式内存序。"
+      ],
+      "pitfalls": [
+        "用 volatile 修饰计数器：可见性到位了，丢更新一点没少。",
+        "以为「volatile 变量被改了一定会被看到」就连配套数据的一致性也省掉。",
+        "在 CPython 里找 volatile 关键字，拿 GIL 当替代，再把「碰巧原子」当结论。"
+      ]
+    },
+    {
       "title": "竞态的窗口落在抢占点上",
       "body": "多线程下 `n += 1` 会丢更新——这句话对，但**丢不丢取决于调度器能不能插进这条语句中间**，而能不能插进去是实现细节，不是语言承诺。\n\n8 个线程各做 20000 次自增（合计 160000 次），跑三轮：`c.n += 1` 在 CPython 3.12 上丢失 **0** 次；同一份代码把 `1` 换成函数调用 `one()`，三轮分别丢 116341 / 117753 / 120489 次，丢更新率最高 **75.3%**。\n\n原因在切换点上：CPython 只在函数调用和循环回边处检查要不要让出 GIL。`c.n += 1` 的几个字节码整体落在两个检查点之间，于是「碰巧原子」；中间夹了 `CALL` 之后，让出点正好落进「读到旧值」和「写回」之间，别的线程读到同一份旧值，后写的覆盖先写的。\n\n更阴的是第二组数字：把 `sys.setswitchinterval` 从 1µs 调回默认 5ms，带调用的版本三轮又全是 0 次丢失——同一段有竞态的代码，测试里全绿。竞态不能用「跑一遍没出错」排除，只能用不共享或互斥排除。",
       "code": "import sys\nimport threading\n\n\nclass Counter:\n    __slots__ = (\"n\",)\n\n    def __init__(self):\n        self.n = 0\n\n\ndef one():\n    return 1\n\n\nN, PER = 8, 20000\nTOTAL = N * PER\n\n\ndef run_round(kind, interval):\n    sys.setswitchinterval(interval)\n    c = Counter()\n\n    def work():\n        if kind == \"plain\":\n            for _ in range(PER):\n                c.n += 1\n        else:\n            for _ in range(PER):\n                c.n += one()\n\n    ts = [threading.Thread(target=work) for _ in range(N)]\n    for t in ts:\n        t.start()\n    for t in ts:\n        t.join()\n    return TOTAL - c.n\n\n\nprint(\"expected total:\", TOTAL)\n# 实测（本机一次运行）：switch=1us 时 plain 三轮 [0, 0, 0]，\n# with call 三轮 [116341, 117753, 120489]；switch=5ms 时两种写法都是 [0, 0, 0]\nfor interval in (1e-6, 0.005):\n    plain = [run_round(\"plain\", interval) for _ in range(3)]\n    call = [run_round(\"call\", interval) for _ in range(3)]\n    print(f\"switch={interval * 1000:.3f}ms  lost(plain)={plain}  lost(with call)={call}\")\n    print(f\"    max loss rate: plain {max(plain) / TOTAL * 100:.1f}%   \"\n          f\"with call {max(call) / TOTAL * 100:.1f}%\")\n",

@@ -2,6 +2,20 @@
   "kp_id": "D3.16.7.001",
   "sections": [
     {
+      "title": "概念：tail -f（持续跟随文件新增内容）是什么、由哪几部分组成",
+      "body": "日志文件的价值在于正在被写的那一刻：进程还在跑，新行不断追加，你想看着它们出现。一次性的 `cat` 读完就退出；不带选项的 `tail` 打印末尾若干行也立刻退出。要持续观察，就需要一个不主动结束、周期性检查文件有没有变长的进程——`-f` 就是这个开关，它把 tail 从取末尾变成跟住末尾。\n\n最小构成：命令 `tail` + 选项 `-f`（follow，跟随）+ 可选的行数选项 `-n N` + 文件路径。行为分两段：先按 `-n` 打印末尾 N 行（缺省 10 行），然后不退出，约每 1 秒检查一次文件是否变长，变长就把新增的字节打印出来。三个常用变体值得记住：`-F` 等于按名字跟并且在文件暂缺时重试，能扛住日志轮转的改名；`--pid=进程号` 让它在那个进程结束时自行收尾；`-s 秒数` 改轮询间隔。\n\n边界藏在跟谁和屏幕为什么不动两处。`-f` 跟的是打开时的那个文件句柄：文件被改名后它仍盯着旧文件，新文件里的内容自然看不到，要 `-F`；文件被截断（轮转时先复制再清空的那种做法）时输出可能停住。显示不动还有一种与 tail 无关的原因：下游管道里的 grep、sed 有自己的块缓冲，读满一块才往下游吐，于是 tail 明明跟到了、屏幕却一片安静，要加 --line-buffered 或套一层 stdbuf。此外它不会自己退出，Ctrl-C 或 --pid 才是收尾手段。\n\n最小例子：一个只有 5 行的日志，`tail -f log` 先把这 5 行全打出来（不足缺省的 10 行就按实际行数给），追加 2 行新内容后屏幕再多 2 行，累计 7 行；`tail -n 0 -f log` 初始一行不打，只等新内容；不带 `-f` 的 `tail log` 打印 5 行后以退出码 0 结束。",
+      "tips": [
+        "要跟持续追加的日志用 `tail -f`，要跟按名字新建的文件用 `tail -F`，后者会重试也不会跟错句柄。",
+        "屏幕不动时先分清是 tail 没跟到还是下游缓冲，把管道拆掉单独看 tail 的输出就能立刻定位。",
+        "用 `-n 0` 加上 `-f` 就只看新内容，调试时常需要这个组合来避开历史刷屏。"
+      ],
+      "pitfalls": [
+        "用 `tail -f` 跟一个会被轮转改名的文件：改名之后它盯的还是旧句柄，新文件里的内容永远不出现。",
+        "把 `tail -f` 接给 grep 却抱怨没有实时输出：那是下游的块缓冲，不是 tail 没跟到。",
+        "以为 `tail -f` 会自动在日志写完时退出：它不会，得靠 Ctrl-C 或 --pid 指定一个进程来收尾。"
+      ]
+    },
+    {
       "title": "不带 -f 的 tail 打完末尾 10 行就退出",
       "body": "先看清默认值，否则 `-f` 加得莫名其妙。实测 15 行的文件，`tail app.log` 退出码 0、只吐 10 行，首行 `line 06`、末行 `line 15`——默认 `-n 10` 是硬编码的，跟文件多大无关。\n\n`-n` 的两种写法方向相反，最容易记反：`tail -n 5` 实测 5 行、首行 `line 11`（末尾 5 行）；`tail -n +6` 实测 10 行、首行 `line 06`（从第 6 行往后直到结尾）。带加号是「起点行号」，不带是「倒数行数」，写反了照样打印，只是内容全错，比报错更难发现。\n\n真正把 `tail` 变成「持续输出」的是 `-f`。不加它，命令读完当前内容就关文件退出；脚本里用 `while true; do tail file; sleep 1; done` 兜，只能反复重打同样 10 行，两次调用之间写入的行还必然漏掉。加了 `-f`，进程保持文件描述符打开，靠轮询拿后续追加的字节。本机 `tail --version` 是 `tail (WinuxCmd) 1.2.1`。",
       "code": "import os, shutil, subprocess, tempfile\n\nroot = tempfile.mkdtemp(prefix=\"d3167_\")\ntry:\n    log = os.path.join(root, \"app.log\")\n    with open(log, \"w\", encoding=\"utf-8\") as f:\n        for i in range(1, 16):\n            f.write(\"line %02d\\n\" % i)\n\n    # 1) 不带 -f：打印末尾 10 行就退出，进程不驻留\n    p = subprocess.run([\"tail\", log], capture_output=True, text=True, encoding=\"utf-8\")\n    out = p.stdout.splitlines()\n    print(\"tail        exit=%d lines=%d first=%r last=%r\" % (p.returncode, len(out), out[0], out[-1]))\n\n    # 2) -n 5 只是换行数，仍然会退出\n    p = subprocess.run([\"tail\", \"-n\", \"5\", log], capture_output=True, text=True, encoding=\"utf-8\")\n    out = p.stdout.splitlines()\n    print(\"tail -n 5   exit=%d lines=%d first=%r\" % (p.returncode, len(out), out[0]))\n\n    # 3) -n +6 是「从第 6 行开始」，方向和 -n 5 相反\n    p = subprocess.run([\"tail\", \"-n\", \"+6\", log], capture_output=True, text=True, encoding=\"utf-8\")\n    out = p.stdout.splitlines()\n    print(\"tail -n +6  exit=%d lines=%d first=%r\" % (p.returncode, len(out), out[0]))\nfinally:\n    shutil.rmtree(root, ignore_errors=True)\n",

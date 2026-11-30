@@ -2,6 +2,20 @@
   "kp_id": "D3.3.3.001",
   "sections": [
     {
+      "title": "概念：HTTP 状态码是什么、由哪几部分组成",
+      "body": "客户端拿到一个响应，需要立刻判断三件事：这件事成功了没有、失败该算谁的责任、还能不能再试一次。只看响应体做不到这三件事，因为响应体的格式由各家自己定。状态码就是服务端给出的、机器可判的三位分类结论，让浏览器、SDK、CDN、监控与告警系统用同一套规则分支，而不必去猜业务字段。\n\n最小构成是状态行：HTTP 版本、空格、三位数字、空格、原因短语。原因短语（reason phrase，如 OK、Not Found）只给人看，客户端不应依赖它，HTTP/2 起干脆不再传输。第一位数字定义类别：1xx 信息（100 Continue、101 Switching Protocols）、2xx 成功（200 OK、201 Created、204 No Content）、3xx 重定向（301 永久、302 临时、304 Not Modified）、4xx 客户端错误（400、401、403、404、405、409、429）、5xx 服务端错误（500、502、503、504）。具体含义还要靠配套响应头补全：Location 指新地址、Retry-After 指多久之后再来、WWW-Authenticate 指该怎么认证。\n\n边界：状态码说的是「这一次请求的结果」，不保证资源真的不存在——404 可能是被策略伪装出来的，403 与 404 也可能故意混用以防探测。它不表达业务失败：很多系统对业务错误返回 200，把错误码塞进响应体，于是网关与监控看到的是全部成功。3xx 是否被自动跟随由客户端决定，301 还会被浏览器长期缓存，改起来代价很大。5xx 也不告诉你后端到底执行没执行，502 与 504 之后盲目重试可能重复下单。\n\n最小例子：GET 一个不存在的路径返回 404，响应头约 200 字节；POST 创建资源返回 201 并带 Location: /users/42；GET 带上 If-None-Match 且内容没变返回 304，响应头约 100 字节、没有响应体，比返回一份 20 KB 的页面省 99.5% 流量。反过来，1% 的 503 在 1 万 QPS 下就是每秒 100 个失败请求，足以压垮一个没有重试预算的客户端。",
+      "tips": [
+        "给客户端看的分支只认类别与少数关键码，别把原因短语当协议的一部分解析。",
+        "重试策略按码分档：429 看 Retry-After，503 可退避重试，502/504 只对幂等请求重试。",
+        "监控按 4xx 与 5xx 分开告警，4xx 涨往往是客户端或鉴权变更，5xx 涨才是自身故障。"
+      ],
+      "pitfalls": [
+        "业务失败一律返回 200 只在响应体里写错误：网关、CDN、监控全被欺骗，重试逻辑也没法自动生效。",
+        "把 301 当临时跳转用：浏览器缓存很久，想改回来只能换 URL。",
+        "对 POST 的 502 自动重试：后端可能已经执行成功，重试就是重复下单。"
+      ]
+    },
+    {
       "title": "状态行是唯一带着三位数字的那一行",
       "body": "响应报文第一行是状态行，三段之间**必须**各有一个空格：`HTTP/1.1 404 Not Found`。程序只认中间那位三位数字；`Not Found` 这段 reason phrase 在 RFC 9110 里已降级成「给人看着舒服的装饰」，客户端不允许拿它判断结果——网关改写成中文也不影响任何正常客户端，但少了状态码后面那个空格，状态行就从三段变两段，数字字段直接消失。\n\n这一行由谁写：应用框架（Flask 的 `abort(404)`）、反向代理（nginx 连不上 upstream 时自己发 502）、CDN 边缘节点，三处都能生成或改写它。所以「用户看到 502」和「应用日志里没有 502」可以同时成立，排查第一步是确认这一行出自哪一跳。\n\n下面在 127.0.0.1 上手写一份 59 字节的响应，把原始字节、状态行长度、拆出的三个字段都打出来，再演示漏掉空格时会发生什么。",
       "code": "import socket, threading\n\n# 手写一份最小响应：状态行 + 两个头 + 空行，共 59 字节\nRESP = (b\"HTTP/1.1 404 Not Found\\r\\n\"\n        b\"Server: demo\\r\\n\"\n        b\"Content-Length: 0\\r\\n\"\n        b\"\\r\\n\")\n\nsrv = socket.socket()\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind((\"127.0.0.1\", 0))          # 端口 0：让系统分配，不占固定端口\nsrv.listen(1)\nport = srv.getsockname()[1]\n\ndef once():\n    c, _ = srv.accept()\n    c.recv(4096)                    # 先读掉请求；不读就关，对端可能只收到 RST\n    c.sendall(RESP)\n    c.close()\n\nt = threading.Thread(target=once)\nt.start()\n\ns = socket.create_connection((\"127.0.0.1\", port), timeout=5)\ns.sendall(b\"GET /missing HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\")\nraw = b\"\"\nwhile True:\n    chunk = s.recv(4096)\n    if not chunk:\n        break\n    raw += chunk\ns.close(); t.join(); srv.close()\n\nline = raw.split(b\"\\r\\n\")[0]\nfields = line.split(b\" \")\nprint(\"total bytes  :\", len(raw))          # 59\nprint(\"first line   :\", line)              # b'HTTP/1.1 404 Not Found'\nprint(\"line length  :\", len(line))         # 22\nprint(\"three fields :\", fields[0], fields[1], b\" \".join(fields[2:]))\nprint(\"code as int  :\", int(fields[1]))    # 404\nprint(\"header count :\", len([x for x in raw.split(b\"\\r\\n\")[1:] if x]))   # 2\n\n# 少一个 SP：三段变两段，\"数字字段\" 落到 b'Not' 上\nbad = b\"HTTP/1.1404 Not Found\"\ntry:\n    int(bad.split(b\" \")[1])\nexcept ValueError as e:\n    print(\"missing SP   :\", type(e).__name__, \"->\", e)",

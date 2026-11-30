@@ -2,6 +2,20 @@
   "kp_id": "D3.10.8.001",
   "sections": [
     {
+      "title": "概念：消息幂等消费是什么、由哪几部分组成",
+      "body": "① 解决什么问题。主流消息队列给的是 at-least-once（至少一次）投递语义：同一条消息可能被投递两次以上，客观上没有任何办法保证「恰好一次」。重复来自三个位置：生产者发送超时后重试，而第一次其实已经落盘了；broker 重发，因为消费方处理完了但 ack（确认）丢了、位点没提交；rebalance（分区再分配）让新实例从上一个提交位点重读一小段。如果消费逻辑不幂等，一次扣款就变成两次——用户投诉，对账不平，补偿脚本还得再写一遍。\n\n② 最小构成。四样东西。**幂等键**：一次业务动作的唯一标识，通常直接用业务单号（`orderId`），或者在消息头里带 messageId 加分区号。**去重存储**：Redis 的 `SET key NX EX`（键不存在才写、同时设过期）、数据库唯一索引、或一张专门的消费记录表。**状态机**：处理前查、处理中占位、完成后标记，三步要能区分「别人正在处理」和「已经处理完」。**事务边界**：本地业务写库与位点提交（offset commit 或 ack）必须凑成一对，常见做法是先落消费记录再提交位点，宁可重投一次也不能「业务写了、位点没提交」之外的另一种坏序。术语三个：ack 是消费方告诉 broker「这条我处理完了」；位点 offset 是消费进度；DLQ 死信队列是反复失败的消息最后被扔进去的筐。\n\n③ 边界。幂等的定义是「重复执行的结果与执行一次相同」，不是「不重复执行」。天然幂等的操作：覆盖写 `SET status = \"PAID\"`、按主键删除、绝对赋值；天然不幂等：`INSERT`、`UPDATE balance = balance - 100` 这类累加，以及任何带副作用的远程调用（发短信、扣库存）。幂等键必须跨重试稳定，不能用消息体里的随机 UUID 或当前时间戳，那样每次重投都是新键，等于没做。用唯一索引时要把冲突异常识别成「已处理」并正常返回，否则会陷入无限重试。去重存储有 TTL，只有比重投窗口更长才有效；超过 TTL 之后从很早的位点重放，键已过期就拦不住。跨服务调用要用「业务单号加幂等表」，别依赖上游的 messageId，不同主题的 id 空间可能重号。\n\n④ 最小例子。订单 42 的扣款消息 `(orderId=42, seq=1)` 因为 ack 丢失被重投 2 次，一共到达 3 次。不做幂等：余额 1000 元被扣 3 次，剩 700。加唯一索引 `uk_order(order_id)` 的消费记录表：第 1 次插入成功、扣款，余额 1000 变 900；第 2、3 次插入抛 DuplicateKey 异常，捕获后直接返回成功、不再扣款，余额仍是 900。换成 Redis `SET pay:42 NX EX 86400`：第 1 次拿到键就处理，第 2、3 次拿不到直接跳过；86400 秒即 24 小时内有效，超过 24 小时才重放的消息就拦不住，所以这个 TTL 必须比队列的最大重投延迟更长——很多队列的重试窗口按天计，配 24 小时是不够的。",
+      "tips": [
+        "幂等键优先取业务单号，而不是消息 id：业务单号天然跨系统、跨重投稳定。",
+        "把「重复」当正常路径设计：捕获唯一键冲突后返回成功，别让它升级成告警。",
+        "定期核对「消费记录表的行数」与「业务表被扣款的笔数」，两边对不齐就是幂等漏了。"
+      ],
+      "pitfalls": [
+        "用 `UPDATE ... SET balance = balance - 100` 当幂等写：它每次执行都真的减一次，重投几次就减几次。",
+        "幂等键里放时间戳或随机 UUID：每次重投都是新键，去重表永远不命中，只是白存。",
+        "先提交位点再写业务库：中间崩一次，这条消息就永久丢失，且没有任何补偿入口。"
+      ]
+    },
+    {
       "title": "重复从哪来：三个组件在三个时刻各自制造一次",
       "body": "重复消费不是一处 bug，是三个组件在三个不同时刻各自制造的结果。按时间线：\n\n- **生产端**：`send()` 之后 Broker 已经追加成功，但 ack 在回程丢了，客户端只能重发。重发次数实际无上限（`retries` 默认 2147483647），真正的约束是 `delivery.timeout.ms=120000` 这个总预算：每次重发要等 `request.timeout.ms=30000` 超时再加退避，实跑算下来 120 秒内只够重发 **3 次**，累计用掉 90700 ms，剩 29300 ms 不够再等一次 30 秒。\n\n- **Broker**：Kafka 的位点不是「消息级」而是「消费组 offset」级。消费者把 100 条处理完、offset 还没提交就被杀，重启后从上次提交的位置重投，一次回放一整段连续区间。\n\n- **消费端**：处理完成到 offset 提交之间那段时间。`auto.commit.interval.ms=5000` 时，200 条/秒的流量一次崩溃最多回放 1000 条。\n\n三类重复粒度不同：同分区同 key 两条、一段连续区间、整批。`enable.idempotence=true`（3.0 起默认）只压住第一类，而且只在单个 producer 会话内有效（PID 换了就失效），对 rebalance 回放一点办法没有。所以幂等只能做在消费端。",
       "code": "# Kafka 3.x 生产者默认值：delivery.timeout.ms 是重试的总预算\nDELIVERY_TIMEOUT_MS = 120_000   # delivery.timeout.ms\nREQUEST_TIMEOUT_MS = 30_000     # request.timeout.ms\nBACKOFF_MS = 100                # retry.backoff.ms\nBACKOFF_MAX_MS = 1_000          # retry.backoff.max.ms\n\nelapsed = 0\nbackoff = BACKOFF_MS\nattempt = 0\nwhile elapsed + REQUEST_TIMEOUT_MS + backoff <= DELIVERY_TIMEOUT_MS:\n    elapsed += REQUEST_TIMEOUT_MS + backoff\n    attempt += 1\n    print(f\"第 {attempt} 次重发: 累计已耗 {elapsed} ms, 下次退避 {min(backoff * 2, BACKOFF_MAX_MS)} ms\")\n    backoff = min(backoff * 2, BACKOFF_MAX_MS)\n\nprint(f\"120s 预算内最多重发 {attempt} 次, 用掉 {elapsed} ms\")\nprint(f\"剩余 {DELIVERY_TIMEOUT_MS - elapsed} ms, 不够再等一次 {REQUEST_TIMEOUT_MS} ms 超时\")\n",

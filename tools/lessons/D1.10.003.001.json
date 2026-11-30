@@ -2,6 +2,20 @@
   "kp_id": "D1.10.003.001",
   "sections": [
     {
+      "title": "概念：C 结构体与联合是什么、由哪几部分组成",
+      "body": "① 解决什么问题。把相关字段绑成一个对象（struct），或者让几个字段共享同一块内存以省空间（union）。难点不在语法而在**布局**：成员之间要按对齐补空，赋值是整块拷贝，union 读错成员就是类型双关——这三件事都不报错，只在对齐、性能或实测数据上暴露。\n\n② 最小构成。**struct 的布局规则**：成员按声明顺序排列，每个成员放在自身对齐的整数倍地址上，结构体总大小取「最大对齐」的整数倍。**union 的共享**：所有成员从偏移 0 开始，大小等于最大成员，最后写入哪个成员就决定当前有效值。**对齐与填充**：`char c; int i;` 之间补 3 字节，总 8 字节；`offsetof` 查偏移、`_Alignof` 查对齐。**特殊成员**：灵活数组成员（`int n; char data[];`）必须放最后并靠 n 决定长度；位域（`unsigned flag : 1`）按位打包，位序与宽度由实现定义。\n\n③ 边界。struct 是**值语义**：赋值、传参、返回都是整块 memcpy，一个大结构体按值传就是在复制。union 没有标签，读非当前成员在标准意义上是未定义行为（要双关就用 memcpy 或用带 tag 的 struct 包起来）。位域不能取地址，跨字节的位序各编译器不一致；灵活数组成员的结构体不能靠 sizeof 算出全部数据的大小。\n\n④ 一个最小例子。`struct { char c; int i; }` 得 `sizeof = 8`（1 字节数据 + 3 字节填充 + 4 字节 int），`offsetof(i) = 4`；`union { int i; float f; }` 得 4 字节，写 `i = 0x3f800000` 后按 float 读出来是 1.0——同一块内存，两个名字。",
+      "tips": [
+        "怀疑布局问题时打印 sizeof 与 offsetof：两个数一比，填充和声明顺序的影响立刻可见。",
+        "把大结构体按 const 指针传（`const T *`），按值传等于每次调用都 memcpy 一遍。",
+        "要省空间又怕 union 读错，就在外面套一个 enum 标签，先判标签再取成员。"
+      ],
+      "pitfalls": [
+        "按成员大小相加估 sizeof：`char + int` 估 5，实际 8，数组一乘就整片错位。",
+        "union 写完 int 直接读 float 当类型双关用：标准上是未定义行为，换编译器或换优化级别结果会变。",
+        "把灵活数组成员放在结构体中间，或对该结构体 sizeof 期待包含数据，两者都拿不到你想要的大小。"
+      ]
+    },
+    {
       "title": "布局与对齐：sizeof 为什么大于成员之和",
       "body": "`sizeof(struct S)` 几乎总比成员大小之和要大，差额来自两处：成员之间的**填充字节**，以及结尾补到最大对齐的**尾填充**。\n\n规则只有一条：**每个成员的起始偏移必须是它自身对齐要求的整数倍**；整个结构体再向上取整到「成员中最大的对齐要求」，这样结构体数组里每个元素都自动对齐。在 64 位 x86-64 + 常见 ABI 下，`char` 对齐 1、`int` 对齐 4、`double` 与指针对齐 8，于是 `struct { char c; int i; char d; }` 占 12 字节（1 + 3 填充 + 4 + 1 + 3 尾填充），把顺序换成 `struct { int i; char c; char d; }` 只占 8 字节。**同一批成员换个顺序，体积就少三分之一**——这就是「大对齐成员尽量放前面」能省内存的全部原因。\n\n对齐也不是编译器自作主张：ARM 上不少配置对非对齐访问直接触发 fault，SSE 指令要求 16 字节对齐的地址，跨缓存行的非对齐写还会失去原子性。填充是拿空间换「任何成员都落在硬件允许的地址上」。",
       "code": "// 本机无 C 工具链，以下为规范推导，未经实跑\n// 依据：ISO C11 §6.7.2.1（结构与联合说明符）、§6.2.8（对象的对齐要求）\n// 数值前提：64 位 x86-64 + 常见 ABI（char 1 字节 / int 4 字节 / double 8 字节）\n#include <stdio.h>\n#include <stddef.h>\n\nstruct Packed {          /* 大成员在前：几乎没有内部填充 */\n    double d;\n    int    i;\n    char   c;\n};\n\nstruct Sparse {          /* 小成员在前：char 后面得先补到 4 */\n    char   c;\n    int    i;\n    double d;\n    char   tail;\n};\n\nint main(void) {\n    printf(\"Packed: %zu 字节 | offsetof d=%zu i=%zu c=%zu\\n\",\n           sizeof(struct Packed), offsetof(struct Packed, d),\n           offsetof(struct Packed, i), offsetof(struct Packed, c));\n    printf(\"Sparse: %zu 字节 | offsetof c=%zu i=%zu d=%zu tail=%zu\\n\",\n           sizeof(struct Sparse), offsetof(struct Sparse, c),\n           offsetof(struct Sparse, i), offsetof(struct Sparse, d),\n           offsetof(struct Sparse, tail));\n    return 0;\n}\n\n// 预期输出（按上述前提推导，未经实跑）：\n//   Packed: 16 字节 | offsetof d=0 i=8 c=12\n//   Sparse: 24 字节 | offsetof c=0 i=4 d=8 tail=16\n// 说明：Sparse 的成员只用到 17 字节，仍被补到 24；Packed 只需 13 字节，补到 16\n",

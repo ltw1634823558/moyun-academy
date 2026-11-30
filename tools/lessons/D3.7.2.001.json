@@ -2,99 +2,113 @@
   "kp_id": "D3.7.2.001",
   "sections": [
     {
-      "title": "FROM ��Ψһ�ĸ���λ��д��������ÿ��ָ���д",
+      "title": "概念：Dockerfile 是什么、由哪几部分组成",
+      "body": "`Dockerfile` 要解决的是「镜像怎么可复现地造出来」。镜像（image，一份只读的分层文件系统快照加一份配置 JSON）靠手敲命令提交只能得到「这台机器上碰巧发生过什么」，既不可复现也不可审查；Dockerfile 把这些步骤写成一行一条的文本，`docker build` 每次照同一份脚本重放，产物才可比对、可回滚。\n\n最小构成是三件：① 指令集（instruction，一行一条：`FROM` 选基础镜像、`COPY`/`ADD` 往镜像里放文件、`RUN` 在构建期执行命令、`CMD`/`ENTRYPOINT` 定启动命令、`EXPOSE`/`ENV`/`ARG` 写元数据）；② 构建上下文（build context，执行 `docker build` 时被打包送给守护进程的那个目录，`COPY` 只能读它里面的文件，读不到就失败）；③ 层（layer，每条会改动文件系统的指令产出一层，缓存键由父层摘要、指令文本、复制进来的文件内容摘要三样共同决定）。配置 JSON 里另存 `Env`、`ExposedPorts`、`Cmd`、`Entrypoint`。\n\n边界：Dockerfile 只描述构建期，不描述运行期。`EXPOSE` 只往配置的 `ExposedPorts` 写一条记录，既不监听也不建 iptables 规则；`ARG` 只活在构建期，`ENV` 才进镜像；`CMD` 不带方括号会被包成 `[\"/bin/sh\",\"-c\", 原文]`，PID 1 因此变成 sh，`SIGTERM` 到不了业务进程。缓存键的组成还决定了「改一行会不会全量重建」。\n\n最小例子：同一份 6~7 层的 Node 镜像只改 1 个源文件。先 `COPY . .` 再 `RUN npm ci` 的写法实测 6 层里重建 4 层、`npm ci` 整段重跑；改成先 `COPY package*.json` 跑 `npm ci`、最后再 `COPY . .`，只有最后 1 层重建，`npm ci` 直接命中缓存。",
+      "tips": [
+        "先问这条指令改的是文件系统还是配置：只有改文件系统的才产层、才有缓存键，`ENV`/`EXPOSE` 这类只写配置。",
+        "缓存键三要素是父层摘要 + 指令文本 + 复制进来的文件摘要：想让 `npm ci` 命中，就把依赖清单单独 `COPY` 一次。",
+        "`ARG` 与 `ENV` 分两界：前者只活在构建期（想在 stage 里用要在该 stage 再 `ARG` 一次），后者写进镜像配置、容器起来还在。"
+      ],
+      "pitfalls": [
+        "以为 `EXPOSE` 会开端口：它只写一条记录，宿主要 `docker run -p 8080:8080` 才真通。",
+        "把 `COPY . .` 放在 `RUN npm ci` 之前：只改 1 个源文件就整段重建（实测 6 层重建 4 层）。",
+        "用 shell 形式写 `CMD`：PID 1 变成 `/bin/sh`，信号被 sh 吞掉，容器停得慢或停不掉。"
+      ]
+    },
+    {
+      "title": "FROM 一个开一个 stage，头部只容注释与全局 ARG",
       "body": "从 `FROM openjdk:8-jdk` 起手时，Maven、JDK 都留在运行镜像里；正解是两个 stage：构建 `FROM maven:3.9-eclipse-temurin-21 AS build`，运行 `FROM eclipse-temurin:21-jre`，中间只有 `COPY --from=build /src/target/app.jar /app.jar` 一条通道。\n\n错法是第一行写 `ENV LANG=C.UTF-8` 想设全局默认值：头部只允许空行、注释、`# syntax=` 和全局 `ARG`，别的指令在前构建直接被拒。扫描器跑 6 个变体，4 OK、2 REJECT，`ENV`、`COPY` 都卡在第 1 行。\n\n行尾更隐蔽：换 CRLF 后仍判 OK，只记下 3 处 CRLF 断行——多出的 `\\r` 挂在 `RUN` 最后一个参数上，症状是包找不到、脚本报 no such file or directory。",
       "code": "\"\"\"FROM locator: header rules + stage count + CRLF check.\"\"\"\n\nA = \"FROM eclipse-temurin:21-jre\\nWORKDIR /app\\nCOPY target/app.jar /app/app.jar\\nENTRYPOINT [\\\"java\\\",\\\"-jar\\\",\\\"/app/app.jar\\\"]\"\nD = \"$\"\n\nCASES = [\n    (\"single\", A),\n    (\"argfirst\", \"# syntax=docker/dockerfile:1\\n\\nARG BASE=eclipse-temurin:21-jre\\nFROM \" + D + \"{BASE}\\nRUN java -version\"),\n    (\"envfirst\", \"ENV LANG=C.UTF-8\\nFROM openjdk:8-jdk\\nCMD [\\\"java\\\",\\\"-version\\\"]\"),\n    (\"twostage\", \"FROM maven:3.9-eclipse-temurin-21 AS build\\nWORKDIR /src\\nRUN mvn -q -DskipTests package\\n\\nFROM eclipse-temurin:21-jre\\nCOPY --from=build /src/target/app.jar /app.jar\\nENTRYPOINT [\\\"java\\\",\\\"-jar\\\",\\\"/app.jar\\\"]\"),\n    (\"crlf\", A.replace(\"\\n\", \"\\r\\n\")),\n    (\"copyfirst\", \"COPY app.jar /app.jar\\nFROM alpine:3.20\"),\n]\n\n\ndef scan(text):\n    \"\"\"Skip blank/comment lines; ARG before FROM is legal; every FROM opens a stage.\"\"\"\n    crlf = text.count(\"\\r\\n\")\n    stages = 0\n    first = None\n    for no, raw in enumerate(text.split(\"\\n\"), 1):\n        line = raw.rstrip(\"\\r\").strip()\n        if not line or line.startswith(\"#\"):\n            continue\n        word = line.split()[0].upper()\n        if word == \"FROM\":\n            stages += 1\n            if first is None:\n                first = \"FROM@\" + str(no)\n            continue\n        if first is None:\n            if word == \"ARG\":\n                continue\n            return \"REJECT\", word + \"@\" + str(no), stages, crlf\n    if stages == 0:\n        return \"REJECT\", \"-\", stages, crlf\n    return \"OK\", first, stages, crlf\n\n\nok = bad = 0\nprint(\"%-10s %-7s %-9s %-6s %s\" % (\"case\", \"verdict\", \"first\", \"stages\", \"crlf_breaks\"))\nfor name, text in CASES:\n    verdict, first, stages, crlf = scan(text)\n    if verdict == \"OK\":\n        ok += 1\n    else:\n        bad += 1\n    print(\"%-10s %-7s %-9s %-6d %d\" % (name, verdict, first, stages, crlf))\nprint()\nprint(\"variants=%d ok=%d reject=%d\" % (len(CASES), ok, bad))\nprint(\"crlf variant keeps %d CRLF breaks and still scans as OK: the parser sees no syntax error\"\n      % scan(CASES[4][1])[3])\n",
       "codeLang": "python",
       "tips": [
-        "FROM �����ǵ�һ����Чָ��Ϸ�����ֻ�п��С�ע�͡�parser directive��`# syntax=...`����ȫ�� `ARG`��",
-        "ÿ�� FROM ��һ���� stage��stage ֮��Ψһ��ͨ���� `COPY --from=<stage>`��",
-        "���н׶��� jre/base ��ڶ��� stage����������Դ�롢����������Ҫ������ղ㡣"
+        "`FROM` 之前的合法行只有空行、`#` 注释、`# syntax=` parser directive 和全局 `ARG`；写 `ENV`/`COPY` 会被判 REJECT，报 `ENV@1` 这种行号定位。",
+        "每个 `FROM` 开一个新 stage，stage 之间的唯一通道是 `COPY --from=<stage>`；数 `FROM` 的条数就是数 stage 的个数。",
+        "换行符进不了语法判决：CRLF 版照样判 OK，多出的 `\\r` 挂在 `RUN` 最后一段上，症状是包找不到、脚本 no such file or directory。"
       ],
       "pitfalls": [
-        "�� FROM ǰд `ENV`/`WORKDIR` ���衸ȫ��Ĭ��ֵ����ɨ������ ENV@1 �;ܣ�������������ȥ��",
-        "Windows ��� CRLF����������������`RUN` ����β��һ�� `\\r`������Ϊ���Ҳ������ű� no such file or directory��",
-        "��������д���� tag��`:latest`����ͬһ�� Dockerfile ��ͬ�칹������ͬ����Ҫ���־Ͷ� digest��"
+        "最常见的误解：在 `FROM` 前写 `ENV LANG=C.UTF-8` 能设全局默认值——头部第一行就被拒，扫描器给出 4 OK / 2 REJECT。",
+        "把 `COPY --from=build` 里的 `build` 当目录：它是 `FROM ... AS build` 的 stage 别名，写错的 stage 名会在构建时直接 failed to solve。",
+        "以为换行符错了会被语法检查拦下：CRLF 样本判 OK、断行数记 3，坏字节藏在 `RUN` 的参数里，构建过、运行才炸。"
       ]
     },
     {
-      "title": "EXPOSE ֻ��Ԫ���ݣ�������������κζ˿�",
+      "title": "EXPOSE 只往 ExposedPorts 写一条记录，可达要发布规则和监听同时对上",
       "body": "`EXPOSE` 在构建期只往镜像 config 的 `ExposedPorts` 写一条记录：不监听、不建 iptables 规则。让宿主连上的是运行期 `docker run -p 8080:8080`；`EXPOSE` 只被 `-P` 的候选端口和 `docker port` 的展示消费。\n\n5 个场景实跑：可达 3、不可达 2。没有 `EXPOSE` 但写 `-p 8080:8080` 照样可达；有 `EXPOSE 8080` 却没 `-p` 可达 0；`-P` 时它才当候选，宿主端口随机。\n\n最坑的是端口写错还「看起来映射上了」：`EXPOSE 80`、进程听 8080、`-p 80:80`，模型里发布规则数 1、可达数 0。排查要反过来：先 `docker port <容器>` 看映射，再 `docker exec <容器> ss -ltn` 看进程听哪个口；只凭 `-p` 写对就怀疑防火墙，是最常见的误判。",
       "code": "\"\"\"EXPOSE is metadata only: host reachability needs a publish rule AND a listener.\"\"\"\n\n\ndef parse_expose(text):\n    out = []\n    for line in text.splitlines():\n        s = line.strip()\n        if s.upper().startswith(\"EXPOSE \"):\n            for tok in s.split()[1:]:\n                port, _, proto = tok.partition(\"/\")\n                out.append((int(port), proto or \"tcp\"))\n    return out\n\n\ndef parse_publish(specs):\n    out = []\n    for s in specs:\n        body, _, proto = s.partition(\"/\")\n        host, _, cont = body.partition(\":\")\n        out.append((int(host), int(cont), proto or \"tcp\"))\n    return out\n\n\ndef reach(expose, listen, publish, publish_all):\n    \"\"\"Return (published count, reachable host ports, note).\"\"\"\n    if publish_all:\n        pubs = [(p, p, proto) for p, proto in expose[:1]]\n        note = \"host port random, ask docker port\"\n    else:\n        pubs = publish\n        note = \"\"\n    hit = [(host, proto) for host, cont, proto in pubs if (cont, proto) in listen]\n    return len(pubs), hit, note\n\n\nCASES = [\n    (\"expose+map\", \"FROM x\\nEXPOSE 8080\\n\", [(8080, \"tcp\")], [\"8080:8080\"], False),\n    (\"map_only\", \"FROM x\\nEXPOSE 8080\\n\", [(8080, \"tcp\")], [], False),\n    (\"no_expose\", \"FROM x\\n\", [(8080, \"tcp\")], [\"8080:8080\"], False),\n    (\"dash_P\", \"FROM x\\nEXPOSE 8080\\n\", [(8080, \"tcp\")], [], True),\n    (\"wrong_port\", \"FROM x\\nEXPOSE 80\\n\", [(8080, \"tcp\")], [\"80:80\"], False),\n]\n\ntotal = hitn = 0\nprint(\"%-12s %-8s %-11s %-5s %-6s %s\" % (\"case\", \"expose\", \"publish\", \"pubd\", \"reach\", \"note\"))\nfor name, text, listen, pubspec, all_p in CASES:\n    exp = parse_expose(text)\n    pubd, hit, note = reach(exp, listen, parse_publish(pubspec), all_p)\n    total += 1\n    hitn += 1 if hit else 0\n    print(\"%-12s %-8s %-11s %-5d %-6d %s\"\n          % (name, \",\".join(str(p) for p, _ in exp) or \"-\",\n             \",\".join(pubspec) or (\"-P\" if all_p else \"-\"), pubd, len(hit), note))\nprint()\nprint(\"cases=%d reachable=%d unreachable=%d\" % (total, hitn, total - hitn))\nprint(\"wrong_port: iptables rule for 80 exists, nothing listens there -> connection refused\")\n",
       "codeLang": "python",
       "tips": [
-        "`EXPOSE` ֻдԪ���ݡ��������˿ڣ������ܲ���������û�� `-p`��compose �� `ports:`����",
-        "`-P` �� `EXPOSE` ����ѡ���ϡ������˿��������ʵ��ӳ���� `docker port <����>`��",
-        "��Э��Ҫдȫ��`EXPOSE 53/udp` �� `-p 53:53/udp`��"
+        "构建期 `EXPOSE` 只产一条 config 记录：不 listen、不建 iptables 规则；真正开洞的是运行期 `docker run -p 8080:8080`。",
+        "没有 `EXPOSE` 也能用 `-p 8080:8080` 连上（no_expose 样本可达数 1），`EXPOSE` 缺席从来不是不可达的原因。",
+        "`-P` 只把 `EXPOSE` 当候选端口，宿主侧端口随机；事后只有 `docker port <容器>` 说得出实际映射。"
       ],
       "pitfalls": [
-        "���� `EXPOSE` ����Ϊ����ͨ�ˣ�û�� `-p` ʱ�ɴ�˿��� 0��",
-        "`EXPOSE` �����ʵ�ʼ�����һ�£�д 80���� 8080����ӳ����ڵ����ӱ��ܣ��������гɷ���ǽ��",
-        "�� `EXPOSE` ����ȫ�߽磺���������κη��ʣ�ͬһ bridge ������������������������"
+        "最常见的误解：以为 `-p` 写对就通了——`EXPOSE 80`、进程听 8080、`-p 80:80`，模型里发布规则数 1、可达数 0。",
+        "排查顺序反着来：先怀疑防火墙，而不是先 `docker port <容器>` 看映射、再 `docker exec <容器> ss -ltn` 看进程到底听哪个口。",
+        "拿 `docker port` 有输出当「端口通了」的证据：它只讲映射，wrong_port 样本里映射数与可达数正好一个 1 一个 0。"
       ]
     },
     {
-      "title": "����� = ���� + ָ���ı� + �ļ�ժҪ��COPY ���ľ�����һ��Ҫ�ؽ�����",
+      "title": "层缓存键 = 父层摘要 + 指令文本 + 复制文件摘要，某层 miss 后面全 miss",
       "body": "层的缓存键由三样决定：父层摘要、指令文本、`COPY`/`ADD` 复制进来的文件内容摘要。命中要整条链都对上，某层 miss 后面必然全 miss。\n\n同一份 6~7 层的 Node 镜像只改 1 个源文件：A（`COPY . .` 打头再 `RUN npm ci`）6 层重建 4 层、`npm ci` 重跑；B（先拷清单装依赖，最后 `COPY . .`）7 层只重建 3 层、`npm ci` 命中；C（只拷 `package.json`，漏 lock）同样只重建 3 层、`npm ci` 也命中。\n\n换成动 `package-lock.json`：A 重建 4 层，B 重建 5 层，C 只重建 3 层、`npm ci` 没重跑，表里标 STALE——装进去的还是旧依赖，构建却 exit 0。判据是按改动频率从低到高排：基础镜像 → 系统依赖 → 依赖清单 → 源码。",
       "code": "\"\"\"Layer cache: key = parent + instruction text + digest of the copied files.\"\"\"\nimport hashlib\n\nALL = [\"package.json\", \"package-lock.json\", \"src/app.js\", \"src/util.js\"]\n\n\ndef dig(s):\n    return hashlib.sha256(s.encode(\"utf-8\")).hexdigest()[:10]\n\n\ndef steps(kind):\n    if kind == \"A\":\n        return [(\"FROM node:20-alpine\", []), (\"WORKDIR /app\", []), (\"COPY . .\", ALL),\n                (\"RUN npm ci\", []), (\"RUN npm run build\", []), (\"CMD node dist/app.js\", [])]\n    if kind == \"B\":\n        return [(\"FROM node:20-alpine\", []), (\"WORKDIR /app\", []),\n                (\"COPY package.json package-lock.json ./\", [\"package.json\", \"package-lock.json\"]),\n                (\"RUN npm ci\", []), (\"COPY . .\", ALL), (\"RUN npm run build\", []),\n                (\"CMD node dist/app.js\", [])]\n    return [(\"FROM node:20-alpine\", []), (\"WORKDIR /app\", []),\n            (\"COPY package.json ./\", [\"package.json\"]), (\"RUN npm ci\", []),\n            (\"COPY . .\", ALL), (\"RUN npm run build\", []), (\"CMD node dist/app.js\", [])]\n\n\ndef build(kind, files, cache, locked):\n    parent = \"root\"\n    reuse = rebuilt = 0\n    ran = \"no\"\n    installed = None\n    for ins, deps in steps(kind):\n        key = dig(parent + \"|\" + ins + \"|\" + \"|\".join(dig(files[d]) for d in deps))\n        hit = key in cache\n        cache.add(key)\n        if hit:\n            reuse += 1\n        else:\n            rebuilt += 1\n            if ins == \"RUN npm ci\":\n                locked[key] = dig(files[\"package-lock.json\"])\n        if ins == \"RUN npm ci\":\n            installed = locked.get(key)\n            ran = \"no\" if hit else \"yes\"\n        parent = key\n    return reuse, rebuilt, len(steps(kind)), ran, installed\n\n\ndef fresh():\n    return {\"package.json\": \"pkg:1\", \"package-lock.json\": \"lock:1\",\n            \"src/app.js\": \"app:1\", \"src/util.js\": \"util:1\"}\n\n\ndef run(label, mut):\n    print(label)\n    print(\"  %-2s %-7s %-6s %-8s %-7s %s\" % (\"k\", \"layers\", \"reuse\", \"rebuild\", \"npm_ci\", \"lock\"))\n    for kind in (\"A\", \"B\", \"C\"):\n        files = fresh()\n        cache, locked = set(), {}\n        build(kind, files, cache, locked)\n        mut(files)\n        reuse, rebuilt, total, ran, installed = build(kind, files, cache, locked)\n        stale = \"STALE\" if installed != dig(files[\"package-lock.json\"]) else \"ok\"\n        print(\"  %-2s %-7d %-6d %-8d %-7s %s\" % (kind, total, reuse, rebuilt, ran, stale))\n    print()\n\n\ndef touch_src(f):\n    f[\"src/app.js\"] = \"app:2\"\n\n\ndef touch_lock(f):\n    f[\"package-lock.json\"] = \"lock:2\"\n\n\nrun(\"scenario 1: edit one source file\", touch_src)\nrun(\"scenario 2: edit package-lock.json\", touch_lock)\n",
       "codeLang": "python",
       "tips": [
-        "����� = ���� + ָ���ı� + �� COPY �ļ�ժҪ��ĳ�� miss��������ȫ�� miss��",
-        "`COPY` �����嵥ʱ�� lock һ��д�ϣ�������� lock �����������С�װ��ȥ���Ǿ�������",
-        "�Ų黺���� `--no-cache`��ֻ����ĳ�� stage �� `--no-cache-filter <stage>`��"
+        "缓存键三样：父层摘要、指令文本、`COPY`/`ADD` 复制进来的文件内容摘要；三样全对上才命中。",
+        "想让 `RUN npm ci` 命中就把清单单独 `COPY` 一次（`COPY package.json package-lock.json ./`），源码改动才不会连坐装依赖那层。",
+        "排层顺序的判据是按改动频率从低到高：基础镜像 → 系统依赖 → 依赖清单 → 源码。"
       ],
       "pitfalls": [
-        "ֻ `COPY package.json`��© `package-lock.json`������ exit 0��������ȴ���Ǿ�������ģ�ͱ� STALE����",
-        "Ϊ����һ�㡹�� `RUN npm ci && npm run build` �ϳ�һ������Դ��ʱ������װ�������ܡ�",
-        "`COPY . .` ֮ǰ��д `.dockerignore`��`node_modules`��`.git` ���˹��������ģ�ժҪһ��ȫʧЧ��"
+        "最常见的误解：以为只拷 `package.json` 就够——C 变体漏了 lock，改 lock 时 `npm ci` 没重跑，装进去的还是旧依赖，构建却 exit 0（表里标 STALE）。",
+        "把 `COPY . .` 放最前面：A 变体只改 1 个源文件就重建 4 层、`npm ci` 重跑；B 变体 7 层只重建 3 层。",
+        "以为命中是「逐层独立判断」：父层摘要一变，后面每层的键都跟着变，miss 是链式的。"
       ]
     },
     {
-      "title": "CMD/ENTRYPOINT ����д����argv ��ôƴ����������չ��չ���źŴ��˭",
+      "title": "shell form 被包成 /bin/sh -c，exec form 的每个元素原样成为 argv",
       "body": "不带方括号是 shell form，Docker 把它包成 `[\"/bin/sh\",\"-c\", 原文]`；带方括号是 exec form，元素原样成为 argv。四个后果：变量展不展、PID 1 是谁、`SIGTERM` 到不到业务进程、ENTRYPOINT 与 CMD 怎么拼（shell 形式 ENTRYPOINT 丢弃 CMD）。\n\n4 个组合实测：`argv[0]` 是 `/bin/sh` 的有 2 个；带变量的 2 个里 1 个被 `sh -c` 展开、1 个保持字面 `$JAVA_OPTS`。`ENTRYPOINT [\"/app/start.sh\"]` 配 shell 形式 CMD 拼出 4 个元素 `/app/start.sh | /bin/sh | -c | --profile prod`。\n\n真实故障：PID 1 是 `sh` 时 `docker stop` 的 `SIGTERM` 落在 sh 上，JVM 收不到，只能等 `--time` 默认 10 秒后被 `SIGKILL`。",
       "code": "\"\"\"CMD/ENTRYPOINT: shell form becomes /bin/sh -c, exec form stays literal.\"\"\"\nimport json\n\nD = \"$\"\n\n\ndef parse(text):\n    t = (text or \"\").strip()\n    if not t:\n        return \"none\", \"\"\n    if t.startswith(\"[\"):\n        return \"exec\", json.loads(t)\n    return \"shell\", t\n\n\ndef argv_of(ep, cmd):\n    \"\"\"Merge rule: exec ENTRYPOINT + exec CMD concatenates; shell ENTRYPOINT drops CMD.\"\"\"\n    ef, ev = parse(ep)\n    cf, cv = parse(cmd)\n    if ef == \"none\":\n        return (cv if cf == \"exec\" else [\"/bin/sh\", \"-c\", cv]), \"CMD only\"\n    if ef == \"shell\":\n        return [\"/bin/sh\", \"-c\", ev], \"ENTRYPOINT(shell), CMD dropped\"\n    if cf == \"none\":\n        return ev, \"ENTRYPOINT(exec) only\"\n    if cf == \"exec\":\n        return ev + cv, \"ENTRYPOINT(exec)+CMD(exec)\"\n    return ev + [\"/bin/sh\", \"-c\", cv], \"ENTRYPOINT(exec)+CMD(shell)\"\n\n\nCASES = [\n    (\"java+port\", '[\"java\",\"-jar\",\"/app.jar\"]', '[\"--server.port=8080\",\"' + D + 'JAVA_OPTS\"]'),\n    (\"cmd shell\", None, \"java \" + D + \"JAVA_OPTS -jar /app.jar\"),\n    (\"ep shell\", \"java -jar /app.jar\", '[\"--server.port=8080\"]'),\n    (\"ep exec+cmd shell\", '[\"/app/start.sh\"]', \"--profile prod\"),\n]\n\nprint(\"%-18s %-4s %-8s %-8s %-8s %s\" % (\"case\", \"n\", \"sh_chain\", \"pid1\", \"graceful\", \"argv\"))\nfor name, ep, cmd in CASES:\n    argv, how = argv_of(ep or \"\", cmd or \"\")\n    sh = \"yes\" if any(a == \"/bin/sh\" for a in argv) else \"no\"\n    pid1 = argv[0].split(\"/\")[-1]\n    grace = \"no\" if pid1 == \"sh\" else \"yes\"\n    print(\"%-18s %-4d %-8s %-8s %-8s %s\"\n          % (name, len(argv), sh, pid1, grace, \" | \".join(argv)))\n\nvar_cases = [(n, argv_of(e or \"\", c or \"\")[0]) for n, e, c in CASES]\nvar_cases = [(n, a) for n, a in var_cases if any(D in x for x in a)]\nprint()\nprint(\"combos=%d sh_as_pid1=%d var_cases=%d\"\n      % (len(CASES), sum(1 for _, e, c in CASES if argv_of(e or \"\", c or \"\")[0][0] == \"/bin/sh\"),\n         len(var_cases)))\nfor name, argv in var_cases:\n    inside = argv[:2] == [\"/bin/sh\", \"-c\"]\n    print(\"  %-18s -> %s\" % (name, \"expanded by sh -c\" if inside else \"left literal in argv\"))\n",
       "codeLang": "python",
       "tips": [
-        "Ӧ�þ���ͳһ exec form��`ENTRYPOINT [\"java\",\"-jar\",\"/app.jar\"]` + `CMD [\"--server.port=8080\"]`��",
-        "`docker stop` �� `SIGTERM` ֻ���� PID 1��PID 1 �� sh ʱҵ������ղ�����10 ��� SIGKILL��",
-        "exec form ��չ��������Ҫչ������ʽ `ENTRYPOINT [\"sh\",\"-c\",\"exec java $JAVA_OPTS -jar /app.jar\"]`��"
+        "带方括号才是 exec form：元素原样进 argv；不带方括号 Docker 会包成 `[\"/bin/sh\",\"-c\", 原文]`，凭空多一层 shell。",
+        "PID 1 定生死：PID 1 是 `sh` 时 `docker stop` 的 `SIGTERM` 落在 sh 上，JVM 收不到，只能等默认 10 秒后被 `SIGKILL`。",
+        "既要变量展开又不想让 sh 当 PID 1：写 `ENTRYPOINT [\"sh\",\"-c\",\"exec java $JAVA_OPTS -jar /app.jar\"]`，`exec` 把 java 换成 PID 1。"
       ],
       "pitfalls": [
-        "д�� `CMD java -jar app.jar`��shell form����`ps -p 1` �������� sh������ͣ����δ��Ч��",
-        "ENTRYPOINT �� shell form ���� CMD��CMD �����ζ�����ʵ�� argv ֻʣ 3 ��Ԫ�ء�",
-        "��Ϊ exec form ��չ�� `$JAVA_OPTS`��argv �������������java ���Ƿ����������˳���"
+        "最常见的误解：`CMD java -jar app.jar` 算「短写法」——它是 shell form，`ps -p 1` 看到的是 sh，信号到不了业务进程。",
+        "以为 shell form 的 ENTRYPOINT 还能拼上 CMD：它直接丢弃 CMD，后面再配 `CMD [\"--server.port=8080\"]` 等于白写。",
+        "在 exec form 里写 `$JAVA_OPTS` 以为会被展开：argv 逐字面保留，java 收到的是一个名叫 $JAVA_OPTS 的实参。"
       ]
     },
     {
-      "title": "ARG �� ENV �������򣺹������ܶ����ģ�Ϊʲô������û��",
+      "title": "ARG 只活到构建结束，ENV 写进镜像 config 才跟到容器",
       "body": "`ARG` 只活在构建期，`ENV` 写进镜像 config 的 `Env`，容器起来还在。两道门最容易踩：FROM 之前的 `ARG` 只在 FROM 行可用，stage 里要再 `ARG` 一次；`--build-arg` 只喂已声明的 `ARG`，没声明的静默忽略。\n\n6 个名字、12 个格子：构建期可见 4 个，容器 env 只剩 2 个（`APP_HOME`、`APP_VERSION`）。`BASE` 两处都读不到；`EXTRA` 用 `--build-arg` 传了但没声明，也读不到；`VERSION` 拿到覆盖后的 1.2.3，构建完就消失。\n\n要把值带进运行期得显式复制一次：`ENV APP_VERSION=${VERSION}`（模型里它是唯一两处都可见的）。`ARG` 传密码等于写进构建历史，传密钥用 `RUN --mount=type=secret`；判据是跑起来还要用的用 `ENV`。",
       "code": "\"\"\"ARG vs ENV: what a RUN sees at build time, what survives into the container env.\"\"\"\nD = \"$\"\n\nLINES = [\n    \"# global ARG: usable in the FROM line only\",\n    \"ARG BASE=eclipse-temurin:21-jre\",\n    \"FROM \" + D + \"{BASE}\",\n    \"ARG VERSION=0.0.1\",\n    \"ENV APP_HOME=/app\",\n    \"ENV APP_VERSION=\" + D + \"{VERSION}\",\n    \"ARG HTTP_PROXY\",\n    \"RUN echo \" + D + \"{APP_VERSION} \" + D + \"{HTTP_PROXY} \" + D + \"{BASE}\",\n]\n\n# --build-arg passed on the CLI; EXTRA is never declared in the Dockerfile\nBUILD_ARG = {\"VERSION\": \"1.2.3\", \"HTTP_PROXY\": \"http://proxy:3128\", \"EXTRA\": \"x\"}\nNAMES = [\"BASE\", \"VERSION\", \"HTTP_PROXY\", \"APP_HOME\", \"APP_VERSION\", \"EXTRA\"]\n\n\ndef parse(lines):\n    glob, stage, env = {}, {}, {}\n    in_stage = False\n    for line in lines:\n        s = line.strip()\n        if not s or s.startswith(\"#\"):\n            continue\n        parts = s.split(None, 1)\n        ins = parts[0].upper()\n        rest = parts[1] if len(parts) > 1 else \"\"\n        if ins == \"FROM\":\n            in_stage = True\n        elif ins == \"ARG\":\n            name, _, val = rest.partition(\"=\")\n            (stage if in_stage else glob)[name.strip()] = val\n        elif ins == \"ENV\":\n            name, _, val = rest.partition(\"=\")\n            env[name.strip()] = val\n    return glob, stage, env\n\n\nGLOB, STAGE, ENV = parse(LINES)\n\n\ndef build_time(name):\n    \"\"\"After FROM the global ARG scope is gone; --build-arg only feeds declared ARGs.\"\"\"\n    if name in STAGE:\n        return BUILD_ARG.get(name, STAGE[name])\n    if name in ENV:\n        return resolve(ENV[name])\n    return None\n\n\ndef resolve(val):\n    \"\"\"ENV values are expanded at build time from the stage ARG scope.\"\"\"\n    out = val\n    for name in NAMES:\n        token = D + \"{\" + name + \"}\"\n        if token in out:\n            sub = BUILD_ARG.get(name, STAGE.get(name, GLOB.get(name)))\n            if sub:\n                out = out.replace(token, sub)\n    return out\n\n\ndef runtime(name):\n    return build_time(name) if name in ENV else None\n\n\nrows = seen_build = seen_run = 0\nprint(\"%-12s %-11s %-20s %s\" % (\"name\", \"declared\", \"build_visible\", \"container_env\"))\nfor name in NAMES:\n    if name in GLOB:\n        where = \"ARG(global)\"\n    elif name in STAGE:\n        where = \"ARG(stage)\"\n    elif name in ENV:\n        where = \"ENV\"\n    else:\n        where = \"none\"\n    b, r = build_time(name), runtime(name)\n    rows += 1\n    seen_build += 1 if b else 0\n    seen_run += 1 if r else 0\n    print(\"%-12s %-11s %-20s %s\" % (name, where, b or \"-\", r or \"-\"))\n\nprint()\nprint(\"names=%d table_cells=%d build_visible=%d container_env=%d\"\n      % (rows, rows * 2, seen_build, seen_run))\nprint(\"only the ENV-pinned copy reaches docker run: ARG values die with the build\")\n",
       "codeLang": "python",
       "tips": [
-        "FROM ǰ�� ARG ��ȫ��������ֻ�� FROM �п��ã�stage ��Ҫ�ñ����� `ARG` һ�Ρ�",
-        "`--build-arg` ֻι�������� ARG��δ�����ľ�Ĭ���ԣ�BuildKit ֻ��һ�� warning����",
-        "�����ڻ�Ҫ��ֵ���� `ENV X=${ARG}` �̻�һ�Ρ�"
+        "`FROM` 之前的 `ARG` 只在 `FROM` 行可用；stage 里要用得在该 stage 再 `ARG` 一次。",
+        "`--build-arg` 只喂已声明的 `ARG`：`EXTRA` 传了却没声明，构建期和运行期都读不到，BuildKit 只给一句 warning。",
+        "要把值带进运行期就显式复制一次：`ENV APP_VERSION=${VERSION}` 是模型里唯一两处都可见的写法。"
       ],
       "pitfalls": [
-        "��Ϊ ARG ������� env��ģ���� 6 ������ֻ�� 2 ���� `docker run` ���ڡ�",
-        "�� ARG ������/���ƣ�ֵ���ڹ�����ʷ�`docker history` �ɼ���",
-        "ENV ���� FROM ֮ǰ������ȫ�� ARG��չ���ɿմ������Ǳ�����"
+        "最常见的误解：以为 `ARG` 会进容器 env——6 个名字、12 个格子，构建期可见 4 个，`docker run` 之后只剩 2 个（`APP_HOME`、`APP_VERSION`）。",
+        "拿 `ARG` 传密码或密钥：值写进构建历史，`docker history` 能翻出来；密钥改用 `RUN --mount=type=secret`。",
+        "以为全局 `ARG BASE` 在 stage 里还能读：它只在 `FROM` 行可见，`RUN` 里读到的是空。"
       ]
     },
     {
-      "title": "�Ų�˳����֤���ͻ������������棬�ٻ��� Dockerfile",
+      "title": "退出码 1 先证明客户端碰得到引擎，再去读 Dockerfile",
       "body": "`docker build` 退出码 1，第一行 `ERROR: error during connect ... _ping ...`，第一反应常是去改 Dockerfile。实测三个样本：正常 Dockerfile、`-f` 指向不存在的文件、写了不存在的指令 `BOGUS`——三条命令输出同一条消息，退出码都是 1，说明失败发生在读 Dockerfile 之前。\n\n原因：Docker 27.4.0 里 `docker build` 已是 buildx 的别名，构建变成一次 API 调用，客户端先 ping 引擎；引擎没起，Dockerfile 一个字节都不会被解析。\n\n顺序：1）`docker version --format '{{.Server.Version}}'`，报错就到此为止；2）`docker build --check`（`--call` 取 `check`，本机 buildx v0.19.2-desktop.1）只做静态检查；3）`--progress=plain` 看真实步骤；4）才改 Dockerfile。",
       "code": "\"\"\"Triage order: prove the client can reach the engine before reading the Dockerfile.\"\"\"\n\nMSG = ('ERROR: error during connect: Head \"http://%2F%2F.%2Fpipe%2F'\n       'dockerDesktopLinuxEngine/_ping\": open //./pipe/dockerDesktopLinuxEngine: '\n       'The system cannot find the file specified.')\n\nSAMPLES = [\n    (\"ok Dockerfile\", \"docker build -t probe:1 .\", MSG, 1),\n    (\"-f no such file\", \"docker build -f Nope.Dockerfile -t probe:2 .\", MSG, 1),\n    (\"unknown instruction\", \"docker build -f Bad.Dockerfile -t probe:3 .\", MSG, 1),\n]\n\nHELP = ('      --call string                   Set method for evaluating build\\n'\n        '                                      (\"check\", \"outline\", \"targets\")\\n'\n        '                                      (default \"build\")')\n\nBUILDX = \"github.com/docker/buildx v0.19.2-desktop.1 412cbb151f1be3f8a94dc4eb03cd1b67f261dec5\"\n\n\ndef layer(msg):\n    if \"error during connect\" in msg or \"pipe\" in msg:\n        return \"L1 engine unreachable\"\n    if \"parse error\" in msg or \"unknown instruction\" in msg:\n        return \"L2 Dockerfile syntax\"\n    if \"failed to solve\" in msg:\n        return \"L3 build step failed\"\n    return \"L4 other\"\n\n\nprint(\"%-22s %-4s %-20s %s\" % (\"sample\", \"exit\", \"layer\", \"message head\"))\nfor name, cmd, out, code in SAMPLES:\n    print(\"%-22s %-4d %-20s %s\" % (name, code, layer(out), out[:44]))\n\nprint()\nuniq = set(out for _, _, out, _ in SAMPLES)\nprint(\"samples=%d unique_messages=%d exits_all_1=%s\"\n      % (len(SAMPLES), len(uniq), all(c == 1 for _, _, _, c in SAMPLES)))\nprint(\"same message for an ok file, a missing file and a broken file -> failure happens before the Dockerfile is read\")\nprint(\"--call/check available in docker build --help: %s\" % (\"--call\" in HELP and \"check\" in HELP))\nprint(\"client is buildx: %s\" % BUILDX.split()[1])\n",
       "codeLang": "python",
       "tips": [
-        "�� `docker version --format '{{.Server.Version}}'` ֤������ɴ��̸ Dockerfile��",
-        "`docker build --check` ֻ����̬��顢��������`--progress=plain` ��ÿһ����ʵ�����",
-        "���滳���� `--no-cache` / `--no-cache-filter <stage>`����������Ư���� `--pull`��"
+        "Docker 27.4.0 里 `docker build` 已是 buildx 的别名：构建变成一次 API 调用，客户端先 ping 引擎，引擎没起 Dockerfile 一个字节都不会被解析。",
+        "顺序：`docker version --format '{{.Server.Version}}'` → `docker build --check`（`--call` 取 check，本机 buildx v0.19.2-desktop.1）→ `--progress=plain` → 才改 Dockerfile。",
+        "正常文件、`-f Nope.Dockerfile`、`BOGUS` 指令三个样本输出同一条 error during connect ... _ping、退出码都是 1：消息相同就说明失败在读文件之前。"
       ],
       "pitfalls": [
-        "���� `error during connect` �͸� Dockerfile��ʵ�����ֲ�ͬ������ͬһ��������û������",
-        "ֻ�����һ���˳��롢�������� `ERROR:` �ķ��࣬���������⵱�﷨���⡣",
-        "��Ϊ `docker build` ���������27.x ������ buildx �����������������ʲô����������"
+        "最常见的误解：看到 `ERROR: error during connect` 先去改 Dockerfile——三条不同命令同一句话、退出码都 1，说明引擎根本没起。",
+        "把 `docker build --check` 当实跑：它只做静态检查，构建步骤一条都不执行，证明不了镜像造得出来。",
+        "只看退出码 1 就判定「Dockerfile 有语法错」：语法错在 L2，引擎不可达在 L1，分层的判据是消息不是退出码。"
       ]
     }
   ]

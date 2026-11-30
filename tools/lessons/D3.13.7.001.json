@@ -2,6 +2,20 @@
   "kp_id": "D3.13.7.001",
   "sections": [
     {
+      "title": "概念：线程池的价值是什么、由哪几部分组成",
+      "body": "① 解决什么问题：任务又碎又密时，「每个任务新建一条线程」会把大量时间花在线程的出生与死亡上——这些成本与计算量无关，任务越碎越亏。线程池（thread pool）把线程的生命周期从「每任务一次」改成「每进程一次」：先起 N 条 worker（工作线程）常驻，任务退化成一个队列节点，worker 取出来执行完再取下一个。\n\n② 最小构成：四件。\n- 一组 worker 线程（数量可调）：`max_workers` 只是上限，池子按需补人，不是一开始就起满。\n- 一个任务队列（有界或无界）：`submit()` 只负责入队，worker 从队列里阻塞取任务（队列空就挂起睡觉）。\n- 一套取任务循环加关闭协议：`shutdown()` 投毒丸或置标志，worker 退出并被回收，线程数回到进程启动时的水平。\n- 一份结果回传与异常捕获：`Future` 承载返回值、异常、取消；worker 里抛的异常必须被收住，否则一条线程的未捕获异常会带走整个进程。\n\n③ 边界：池子省的是**创建开销**，不是任务本身体积，也不会凭空多出并行度。CPU 型任务在 CPython 里受 GIL 限制，线程池换不来多核算力——16 个 CPU 型任务从 1 个 worker 加到 8 个，耗时一直贴在 39 ms 附近（speedup 1.05 / 1.00 / 1.02）；能真正并行的是等待，32 个 `sleep(0.01)` 的任务用 8 个 worker 把 334.8 ms 压到 45 ms（7.44x）。第二层边界：复用的线程会复用共享变量，「每条任务一条新线程、不共享」这个隐性安全条件被破坏了，丢更新的概率随之上升。第三层：无界队列把过载藏成延迟，直到内存或延迟崩掉；有界队列把过载变成拒绝，需要配拒绝策略。第四层：任务里再往同一个池子提交任务并等结果时，worker 会互相等，池子把自己饿死（thread pool starvation，工作线程全在等排队的活）。\n\n④ 一个最小例子：同一批 2000 个空任务、同一台机器、同一个进程。每个任务新建一条线程 295.5 ms（0.148 ms/任务）；丢进 4 个 worker 的池子 18.2 ms（0.0091 ms/任务），差 16 倍。差价全在创建与销毁：一个 0.01 ms 的任务配一条 0.15 ms 的线程，九成时间在造线程。再看一眼按需补人——500 个瞬间返回的任务只见到 2 个不同的 worker 名，换成带 `sleep` 的任务才涨到 4 个，池子关闭后 `active_count()` 回到 1。",
+      "tips": [
+        "池子只解决「线程建得太勤」，不解决「任务太慢」：先分清是创建开销还是任务体积。",
+        "`max_workers` 是天花板不是预创建，验证真实并发要看「出现过几个不同的 worker id」。",
+        "提交任务用 `submit` 加 `Future` 收异常；裸 `Thread` 会把 worker 里的异常悄悄漏掉。"
+      ],
+      "pitfalls": [
+        "用线程池跑 CPU 型任务来「提速」：GIL 下加 worker 只是加切换。",
+        "池内任务再提交到同一个池并 `.result()` 等待：worker 全被占满互相等，池子饿死。",
+        "无界队列加无限提交：延迟与内存一起涨，队列深度却没人看。"
+      ]
+    },
+    {
       "title": "池子省下的是线程创建开销，不是任务本身",
       "body": "同一批 2000 个空任务，在同一台机器同一个进程里跑，两种写法差 16 倍：每个任务新建一条线程 295.5 ms（0.148 ms/任务），丢进 4 线程的池子只要 18.2 ms（0.0091 ms/任务）。差价的来源不是任务变快了，而是**线程的生命周期从「每任务一次」变成「每进程一次」**：池子先起线程，任务退化成一个队列节点，worker 取出来执行完再取下一个。\n\n创建线程要进内核分配栈、建调度实体、登记句柄；销毁要等回收。这些成本与任务本身的计算量无关，任务越碎越亏——一个 0.01 ms 的任务配一条 0.15 ms 的线程，九成时间花在造线程上。\n\n`max_workers=4` 也**不是**预创建 4 条线程。500 个瞬间返回的任务只见到 2 个不同的 worker 名，换成带 `sleep` 的任务才涨到 4：池子按需补人，上限只是天花板。池子关闭后 `active_count()` 回到 1，线程确实被回收。",
       "code": "import threading, time\nfrom concurrent.futures import ThreadPoolExecutor\n\ndef noop():\n    return 1\n\nN = 2000\nt0 = time.perf_counter()\nfor _ in range(N):\n    t = threading.Thread(target=noop)\n    t.start(); t.join()                 # 每个任务一条新线程，用完即死\nper_task = time.perf_counter() - t0\n\nt0 = time.perf_counter()\nwith ThreadPoolExecutor(max_workers=4) as ex:\n    list(ex.map(lambda _: noop(), range(N)))\npool_task = time.perf_counter() - t0\n\nprint(\"one thread per task : %.1f ms total, %.3f ms/task\" % (per_task * 1000, per_task / N * 1000))\nprint(\"pool of 4 reuses    : %.1f ms total, %.4f ms/task\" % (pool_task * 1000, pool_task / N * 1000))\nprint(\"cost ratio          : %.1fx\" % (per_task / pool_task))\n\n# max_workers 只是上限，不是预创建的线程数\nseen = set()\nwith ThreadPoolExecutor(max_workers=4) as ex:\n    for f in [ex.submit(lambda: threading.current_thread().name) for _ in range(500)]:\n        seen.add(f.result())\nprint(\"fast tasks -> distinct workers:\", len(seen))\n\n# 任务一旦让出 GIL（sleep / IO），池子才会补线程到上限\nseen = set()\nwith ThreadPoolExecutor(max_workers=4) as ex:\n    futs = [ex.submit(lambda: (time.sleep(0.002), threading.current_thread().name)[1]) for _ in range(200)]\n    for f in futs:\n        seen.add(f.result())\nprint(\"tasks yielding GIL -> distinct workers:\", len(seen))\nprint(\"alive threads after pool closed:\", threading.active_count())\n",
