@@ -173,7 +173,10 @@ def check_one(path: Path, allow_fail: bool) -> list[str]:
                     probs.append(f"第 {i} 节 lang={lang} 首行未标注「未经实跑」")
                 if "实跑输出" in code:
                     probs.append(f"第 {i} 节出现「实跑输出」字样（无运行器不得编造）")
-            ok, msg = run_code(lang, code, allow_fail)
+            # 教学演示的「故意报错」：块内声明 => ERROR 时按预期失败放行
+            # （与 SQL 的约定一致，2026-11-30 扩展到 python / js / java）
+            declared_err = ("=> ERROR" in code) or ("=>ERROR" in code) or ("=> 报错" in code)
+            ok, msg = run_code(lang, code, allow_fail or declared_err)
             if not ok:
                 probs.append(f"第 {i} 节实跑失败：{msg}")
     if total < 900:
