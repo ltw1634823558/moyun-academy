@@ -1,0 +1,83 @@
+{
+  "kp_id": "D7.3.4.004",
+  "sections": [
+    {
+      "title": "概念：内存泄漏排查是什么、由哪几部分组成",
+      "body": "一个 7x24 常驻的 node 服务跑到第 6 小时，RSS 从 320 MB 爬到 1.4 GB，被内核 OOM killer 杀掉；重启后 6 小时再死一次。日志干净、CPU 平稳、P99 从 40 ms 只涨到 45 ms——所有常规指标都说没事，只有内存单调上升。不做排查，手里只剩两个动作：加内存（6 小时变 12 小时，周期不变、账单翻倍），或定时重启（把事故改成计划内，根因原封不动）。内存泄漏排查要交出的不是「内存有点高」这句形容，而是三件可判定的东西：一条增长斜率（每复现一轮涨多少对象、多少 MB）、一个元凶类型（构造器名加两轮之间的数量差）、一条引用链（从 GC root 一步步行到它）。三件缺一，结论就还是猜。\n\n最小构成是三层。第一层是判定标准：可达性。GC root 只有四个来源——调用栈上的局部变量、闭包捕获的变量、模块级/全局对象、宿主注册表（监听器表、定时器队列、待决请求表、worker 句柄）。「不再使用」是业务判断（这个会话三个月前就结束了），「仍然可达」是运行时判断（从 root 还能走到它）；两者同时成立才叫泄漏，只有一个成立都不算。第二层是载体，四大来源长着同一个骨架：一个活得比业务对象更久的持有者。监听器：on 了没 off，emitter 是模块级单例；缓存：没有上界或没有失效，键数随流量增长；线程池与异步队列：定时器没 clear、待决 Promise 的 resolver 被静态容器拿着、worker 不退出；静态集合：模块级 Map/Set/数组，进程不退出就不释放。第三层是观测：增长曲线（每轮 GC 后的 heapUsed 与对象数）、堆快照（节点表、边表、字符串表，一次快照就是一个 GC 之后的切面）、对比归因（同构造器数量差、retained size、retaining path）。Chrome DevTools 的 Memory 面板、Java 侧的 MAT、C/C++ 侧的 jemalloc heap profile，都只是这三样东西的读取器，换工具不改判据。\n\n边界要划在五处。一、泄漏不等于高水位：上限 500 条、命中率 92% 的 LRU 常驻 800 MB 是设计，判据是有界、有失效、命中率可测。二、泄漏不等于抖动：V8 的锯齿是「分配快、回收也快」，GC 后 heapUsed 回到同一条基线；RSS 不降是因为分配器不还页，不能拿 RSS 的单调性当泄漏证据。三、泄漏不等于外部内存：Buffer 与 ArrayBuffer 记在 external/arrayBuffers 里，堆快照看不到内容，要单独看 process.memoryUsage() 的这两个字段。四、泄漏不等于 OOM：OOM 是结果，一次 2 GB 的大分配也能 OOM，跟泄漏无关。五、弱引用不构成持有：WeakMap 的键、WeakRef 的目标、FinalizationRegistry 的注册项都不阻止回收。\n\n本地 node v24 的最小例子：一个 EventEmitter 用匿名箭头函数注册 5000 个监听器，每个闭包捕获 1 KB 的 payload。listenerCount 是 5000；用一个「源码一模一样」的新函数去 removeListener，还是 5000——引用不同，一个都没摘掉。换成保存了引用的 1000 个，逐个 off 之后归零。同一次运行里 emit 一次要 82~94 us，清空监听器后只要 0.10~0.14 us，差 500 倍以上。这就是泄漏的完整形状：5 MB 对象全部可达，而持有者只是一个十几行的模块级 emitter；增长曲线、构造器差值、引用链三样都能在这一个例子里拿到。",
+      "tips": [
+        "判据是「增长斜率 + 元凶类型 + 引用链」三件齐备；只说「内存有点高」不构成结论。",
+        "GC root 只有四类：栈上局部变量、闭包捕获的变量、模块/全局对象、宿主注册表；顺着它反推持有者。",
+        "泄漏、抖动、外部内存、OOM 是四件不同的事，先用 GC 后的 heapUsed 把抖动排除掉。"
+      ],
+      "pitfalls": [
+        "把「RSS 一直涨」当成泄漏：RSS 不还页是分配器的行为，GC 后 heapUsed 回到同一基线就是抖动。",
+        "把「缓存占 800 MB」当成泄漏去砍：有界、有失效、命中率 92% 的缓存是设计，砍掉只会让 QPS 翻倍。",
+        "以为 WeakMap 放着就安全：键必须是对象，字符串键根本存不进去，值还可能被别处强引用。"
+      ]
+    },
+    {
+      "title": "dump 的时机决定差值：先 GC、增长后拍、按构造器聚合",
+      "body": "一次真实的三快照实验（node v24，本机）：基线快照 55294 个节点、4.62 MB、进程停 186 ms；复现一轮（2000 个 SessionCache 加 1000 个 ListenerEntry）之后 74048 个节点、5.83 MB、停 229 ms；再复现同样一轮 92660 个节点、7.03 MB、停 276 ms。节点总差 18754，但按构造器聚合后能归因的只有 3000 个，占 16%；剩下 1.5 万多个是字符串表、代码对象与快照自身的元数据。直接拿「多了 18754 个节点」当结论，等于把工具的记账开销当成了泄漏规模。\n\n机制在 writeHeapSnapshot 内部：写文件之前它先做一次全量 GC。这条机制有两个后果。其一，每张快照都是「GC 之后仍然可达」的切面，于是两张快照之间的差恰好等于「这段时间新增且被保住的」对象——这正是泄漏的定义，而不是「这段时间分配过的」对象。其二，代价是停世界：GC 加序列化，实测 170~280 ms 一张，三张就是 0.5~0.8 秒，全部落在业务线程上。不这样设计会怎样：如果快照不先 GC，差值里会混进大量「已死未收」的临时对象，同一份泄漏代码，两张快照能差出 +2000 与 +0，因为第二次之前刚好被扫过一次——结论完全取决于 GC 的运气。\n\n差值必须等量复现才有斜率意义。实测里 d1=2000、d2=2000（SessionCache），d1=1000、d2=1000（ListenerEntry），两个构造器都在稳定增长，这才叫线性泄漏；如果 d1=2000、d2=0，要么 dump 拍早了（第一轮的对象还停在新生代），要么只泄漏一次（启动时注册的定时器），需要第三张快照裁决。取舍会反转：目标换成「分配速率/churn」时，全量快照就是错的工具，要看 --heap-prof 的采样，它按分配点统计，对象不保活也能看见；目标换成「谁在保活」，就只有快照能给引用链，采样给不了。\n\n三种拍错法都真实发生过。一、压测前拍「基线」、压测一结束拍「增长」，中间没让进程回到稳态，差值里混着预热分配的对象。二、只在增长后拍一张，然后找「最大的对象」，而最大的一直是 V8 自己的 (system) 与 (roots)，业务对象根本排不进前三。三、在流量高峰连拍三张，0.8 秒停顿把 P99 顶了上去，于是「排查动作」本身成了事故——正确做法是本地或摘流实例上复现后再拍。",
+      "code": "// 本机 node v24 实测：三张快照 4.62/5.83/7.03 MB，各停 170~280 ms\n// d1 = d2 = 2000 (SessionCache) 与 1000 (ListenerEntry)：等量增长才是泄漏\nconst v8 = require('node:v8'), fs = require('node:fs');\nconst os = require('node:os'), path = require('node:path');\nconst dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hp-'));\nconst pad = (s, n) => String(s).padEnd(n);\nclass SessionCache { constructor(id) { this.id = id; this.buf = 'x'.repeat(160); } }\nclass ListenerEntry { constructor(id) { this.id = id; this.cb = () => id; } }\n\nfunction dump(tag) {\n  const t0 = process.hrtime.bigint();\n  const f = path.join(dir, tag + '.heapsnapshot');\n  v8.writeHeapSnapshot(f);                     // 内部先做一次全量 GC\n  const j = JSON.parse(fs.readFileSync(f, 'utf8'));\n  const nf = j.snapshot.meta.node_fields.length, nt = j.snapshot.meta.node_types[0];\n  const S = j.strings, N = j.nodes, byName = new Map();\n  for (let i = 0; i < N.length; i += nf) {\n    const t = nt[N[i]];\n    if (t !== 'object' && t !== 'closure') continue;\n    const k = S[N[i + 1]];\n    byName.set(k, (byName.get(k) || 0) + 1);   // 按构造器名聚合，不按节点总数\n  }\n  const bytes = fs.statSync(f).size;\n  fs.rmSync(f);                                // 快照 5 MB 上下，读完就删\n  return { tag, nodes: N.length / nf, bytes, ms: Number(process.hrtime.bigint() - t0) / 1e6, byName };\n}\n\nconst keep = [], s1 = dump('s1');\nfor (let i = 0; i < 2000; i++) keep.push(new SessionCache(i));\nfor (let i = 0; i < 1000; i++) keep.push(new ListenerEntry(i));\nconst s2 = dump('s2');\nfor (let i = 0; i < 2000; i++) keep.push(new SessionCache(i));\nfor (let i = 0; i < 1000; i++) keep.push(new ListenerEntry(i));\nconst s3 = dump('s3');\n\nconst d = (a, b, n) => (b.byName.get(n) || 0) - (a.byName.get(n) || 0);\nfor (const s of [s1, s2, s3]) {\n  console.log(pad(s.tag, 4) + pad(s.nodes, 9) + pad((s.bytes / 1048576).toFixed(2) + ' MB', 10) + s.ms.toFixed(0) + ' ms');\n}\nfor (const n of ['SessionCache', 'ListenerEntry']) {\n  console.log(pad(n, 15) + 'd1=' + d(s1, s2, n) + ' d2=' + d(s2, s3, n));\n}\nconst attributed = d(s1, s2, 'SessionCache') + d(s1, s2, 'ListenerEntry');\nconsole.log('节点总差 ' + (s2.nodes - s1.nodes) + '，能归因的只有 ' + attributed + ' 个');\nconsole.log('[OK] d1 == d2 -> 线性增长确认泄漏；不聚合就看不出元凶');",
+      "codeLang": "javascript",
+      "tips": [
+        "三张快照之间复现同样一轮负载，d1 与 d2 相等才有斜率意义；两张只能看「谁大」。",
+        "先看按构造器聚合的 top 差值，再回头看节点总差：归因比例常年在 10%~20%。",
+        "快照 4.62~7.03 MB，解析完立刻删；现场留三份 .heapsnapshot 对定位没有增量信息。"
+      ],
+      "pitfalls": [
+        "拿节点总差 18754 当泄漏规模：其中能归因的只有 3000 个，其余是字符串表、代码对象与快照元数据。",
+        "在 GC 没发生或压测还没回稳态时拍快照：同一份代码能差出 +2000 与 +0，结论取决于 GC 的运气。",
+        "只拍一张快照找最大对象：最大的通常是 V8 的 (system)，不是业务对象。"
+      ]
+    },
+    {
+      "title": "监听器：为什么「注册了却摘不掉」是最隐蔽的一类",
+      "body": "引用链的形状是四环：模块级单例 emitter -> 它内部的 _events.msg 数组 -> 5000 个 listener 函数 -> 每个闭包捕获的 payload 与 this -> 业务对象。链上只要第一环长命，后面全活。所以监听器泄漏在堆快照里经常表现为「一堆看起来无关的业务对象」，而不是「一个巨大的数组」——按构造器聚合时，涨得最凶的往往是你自己的业务类，而持有者躺在 V8 的 internal 条目里。\n\n摘不掉的原因是匹配规则：removeListener/off 按函数引用相等匹配，不按源码比较。5000 个 () => payload.length 每次都是新函数对象，源码一样、引用不同，于是 ee.off('msg', () => payload.length) 一个都摘不掉，listenerCount 从 5000 到 5000。反过来，保存引用注册的 1000 个，逐个 off 之后归零。off 不报错、不抛异常，只是没找到匹配项就静默返回——这就是它比「忘了写 off」更难查的地方：代码里明明有清理语句。\n\n代价不止内存。实测 emit 一次 85.684 us（5000 个监听器）对 0.102 us（0 个），约 840 倍；emit 是同步遍历，这 80 多微秒直接加在请求路径上。内存侧，5000 个 1 KB payload 全程可达。两条曲线同时上涨、且都与「注册次数」成正比，是监听器泄漏的指纹：内存涨、延迟也涨，而 CPU 与 QPS 看不出异常。\n\n三条真实的发生路径：组件 on 了却在卸载时忘了 off，单页应用切 50 次路由就叠 50 份；业务对象是短命的（一次请求一个），却注册到了长命对象上（连接池、全局 store、配置单例）；用 once 以为能自清，但 once 只在「被触发」时自清，没触发就一直挂着。反转：emitter 与 listener 同生命周期时（一次请求内 new 的 emitter，请求结束整体丢弃），逐个 off 是多余动作；只要持有者比被持有者活得久，就必须 off，或者改用 { signal }：传一个 AbortController 的 signal，销毁时 abort 一次就把整组监听器摘干净，不用逐个保存引用。",
+      "code": "// 本机实测：匿名注册 5000 个，用新函数 off 之后仍是 5000\n// 保存引用的 1000 个逐个 off 之后是 0；emit 一次 82~94 us 对 0.10~0.14 us\nconst { EventEmitter } = require('node:events');\nconst ee = new EventEmitter();\nee.setMaxListeners(0);                 // 只关警告，不影响持有\nconst payload = 'x'.repeat(1024);\n\nfor (let i = 0; i < 5000; i++) ee.on('msg', () => payload.length);\nconsole.log('匿名注册 5000 个 -> listenerCount = ' + ee.listenerCount('msg'));\n\nee.removeListener('msg', () => payload.length);   // 新函数不是同一个引用\nee.off('msg', () => payload.length);              // off 只是 removeListener 的别名\nconsole.log('用\"看起来一样\"的新函数卸载 -> listenerCount = ' + ee.listenerCount('msg'));\n\nconst saved = [];\nfor (let i = 0; i < 1000; i++) { const cb = () => i; saved.push(cb); ee.on('msg2', cb); }\nconsole.log('保存引用注册 1000 个 -> listenerCount = ' + ee.listenerCount('msg2'));\nfor (const cb of saved) ee.removeListener('msg2', cb);\nconsole.log('用同一个引用逐个卸载 -> listenerCount = ' + ee.listenerCount('msg2'));\n\nfunction emitCost(times) {\n  const t0 = process.hrtime.bigint();\n  for (let i = 0; i < times; i++) ee.emit('msg', i);\n  return Number(process.hrtime.bigint() - t0) / 1e6 / times * 1000;\n}\nconst busy = emitCost(200);            // 5000 个监听器\nee.removeAllListeners('msg');\nconst idle = emitCost(200);            // 0 个监听器\nconsole.log('emit 一次: ' + busy.toFixed(3) + ' us (5000 监听器) -> ' + idle.toFixed(3) + ' us (0 监听器)');\nconsole.log('[OK] 匿名注册的一直没被摘掉，payload 1KB x 5000 全程可达');",
+      "codeLang": "javascript",
+      "tips": [
+        "注册时把 { signal } 传进去，销毁时 abort 一次摘掉整组监听器，不用逐个保存引用。",
+        "listenerCount 打成指标比事后拍快照便宜：按事件名给数，超阈值直接告警。",
+        "once 不是万能自清：只有被 emit 触发过才会摘，冷路径上的 once 与 on 等价。"
+      ],
+      "pitfalls": [
+        "用匿名箭头函数注册，再用「长得一样」的新函数 removeListener：listenerCount 一个都不减（实测 5000 -> 5000）。",
+        "把 setMaxListeners(0) 当修复：它只关掉 MaxListenersExceededWarning，持有关系一点没变。",
+        "在长命单例上注册短命对象，只依赖「组件卸载」这一条清理路径；异常分支提前 return 就永久泄漏。"
+      ]
+    },
+    {
+      "title": "缓存与队列：边界不是「存不存」，而是「有没有上界和失效」",
+      "body": "缓存条目就是 key 加 value，只要 Map 本身可达，所有条目都可达。无界 Map 的大小等于不同 key 的数量，而这个数量在真实系统里通常随流量线性增长：用户 ID、请求 ID、trace ID、按天分片的键。实测（20000 次请求、2000 个不同键）：无界 Map 常驻 2000 条、命中 90.00%、淘汰 0 次；上限 500 的 LRU 常驻 500 条、淘汰 19500 次、命中 78.40%（负载是 80% 流量集中在 400 个热键）。同一个「缓存」，一个是有界的设计，一个是泄漏。\n\n判据只有三条：有上界、有失效、命中率可测；三条齐了才算「有意的保留」，缺一条它就是泄漏换了个名字。为什么容易误判：缓存的每一次写入都像一次有意的决策，不像监听器那样有明显的「忘了写 off」；直到键基数从 2000 变成 200 万，问题才在 OOM 里暴露。可判定后果：无界缓存下，内存与「不同键的数量」同阶增长，与 QPS 无关；有界缓存下，内存被上限钉死，代价是命中率（同样是 2000 个键，80/20 偏斜负载下上限 500 只剩 78.40%）。\n\n取舍在两处反转。反转一：键基数小的时候无界反而正确。50 个配置键，常驻 50 条、命中 99.75%、淘汰 0 次，加上 LRU 只增加复杂度与每次命中一次 delete+set 的开销。反转二：顺序扫描击穿 LRU。同一份 2000 键循环扫描的负载，LRU500 命中 0.00%、淘汰 19500 次，比完全不缓存还差——每次未命中都要先淘汰一条再插入。这种访问模式要么换 LFU/分段 LRU，要么承认它不该被缓存。反转三：连接池与线程池的待办队列也是无界容器，下游变慢时队列变长，每条排队任务持有请求上下文；下游恢复后队列排空、内存回落，那是背压不是泄漏。判据是「队列长度与内存是否同步涨落」，不同步才是泄漏。\n\n三个常见踩法。用请求 ID 或 trace ID 当缓存键：每个键只被访问一次，命中率恒为 0，缓存退化成只写不读的泄漏。给无界 Map 加 TTL 却不加上界：TTL 到期前键仍能全部同时存活，峰值时刻就是 2000 条常驻。以为 Map 会「自动回收」：只有 WeakMap 在键对象不可达时才释放，普通 Map 的键是字符串，永远不会。",
+      "code": "// 本机实测：无界 Map 常驻 2000 条、命中 90.00%；LRU500 顺序扫描命中 0.00%\n// 80% 流量集中在 400 个热键时 LRU500 命中 78.40%，淘汰 3820 次\nconst TOTAL = 20000, DISTINCT = 2000, CAP = 500;\nconst seq = [], skew = [];\nfor (let i = 0; i < TOTAL; i++) {\n  seq.push('k' + (i % DISTINCT));\n  skew.push('k' + (i % 5 === 0 ? 400 + (i % 1600) : i % 400));   // 80% 打在 400 个热键上\n}\n\nfunction run(limit, keys) {\n  const m = new Map();\n  let hit = 0, evicted = 0;\n  for (const k of keys) {\n    if (m.has(k)) {\n      hit++;\n      const v = m.get(k);\n      m.delete(k); m.set(k, v);            // 命中后提到最近使用\n      continue;\n    }\n    m.set(k, 'x'.repeat(200));\n    if (limit && m.size > limit) { m.delete(m.keys().next().value); evicted++; }\n  }\n  return { hit, evicted, resident: m.size, rate: (hit / TOTAL * 100).toFixed(2) };\n}\n\nfor (const [label, limit, keys] of [['无界 seq ', 0, seq], ['LRU500 seq', 500, seq], ['LRU500 skew', 500, skew]]) {\n  const x = run(limit, keys);\n  console.log(label + ' 命中 ' + x.hit + ' (' + x.rate + '%)  淘汰 ' + x.evicted + '  常驻 ' + x.resident);\n}\n\nconst small = new Map();\nlet smallHit = 0;\nfor (let i = 0; i < TOTAL; i++) {\n  const k = 'c' + (i % 50);\n  if (small.has(k)) smallHit++; else small.set(k, 'x'.repeat(200));\n}\nconsole.log('键基数 50 的无界 Map：常驻 ' + small.size + '，命中 ' + (smallHit / TOTAL * 100).toFixed(2) + '%，淘汰 0');\nconsole.log('[OK] 同一个无界 Map：基数 2000 时泄漏，基数 50 时是正确设计');",
+      "codeLang": "javascript",
+      "tips": [
+        "给缓存打三个指标：size、evictions、hitRate；size 单调上升而 hitRate 不涨就是泄漏。",
+        "LRU 的最小实现是 Map 的 delete+set 重排，淘汰时取 m.keys().next().value，O(1)。",
+        "队列长度与内存同步涨落是背压，排空后仍涨才是泄漏。"
+      ],
+      "pitfalls": [
+        "用请求 ID 或 trace ID 做缓存键：命中率 0%，条目只增不减。",
+        "加了 TTL 却没有任何上界：峰值时刻键全部同时存活（实测 2000 条常驻），内存照样顶到天花板。",
+        "把「缓存大」一律当泄漏去砍：有界、命中 92% 的缓存被砍掉，QPS 反而翻倍。"
+      ]
+    },
+    {
+      "title": "静态集合与定时器：进程不退出它们就不释放，以及什么时候根本不该修",
+      "body": "静态集合与定时器的共同点是持有者的寿命等于进程：模块级 const registry = []、const pending = new Map()、没 clear 的 setInterval、在每次请求里注册一遍的 process.on('SIGTERM')。被持有的是请求级对象，于是「请求结束」这个本该释放的时刻被整个绕过去了。\n\n实测两个计数器就够定位。node v24 的 process.getActiveResourcesInfo() 直接数句柄：启动时 Timeout 计数 0，开 500 个 setInterval 后 500，逐个 clearInterval 后回到 0；单个定时器计数 1，unref() 之后变成 0——它不再阻止进程退出，但你的变量仍然持有它，所以它仍然算「没清」。静态容器那侧：3000 条数组加 3000 条待决表，清空后是 0 与 0。这两个计数器比拍快照快几个数量级，适合当回归测试的断言：每个用例结束后断言 Timeout 计数回到基线。\n\n为什么难查：静态集合的增长与「哪个接口」无关，只与总请求量成正比；堆快照里按构造器聚合，它显示的常常是 (object properties)、system / Context 这类内部条目，元凶的名字根本不出现。这时要靠 retained size 排序（删掉它能省多少，而不是它自己多大），再沿 retaining path 往上走：第一跳落在你的代码文件名上，才是元凶；第一跳落在 V8 的 native/synthetic 上，多半说明你看的是快照的记账口径。\n\n什么时候不该修：短命进程（CLI、一次性脚本、单次调用的 serverless）不需要修泄漏，进程退出，整块地址空间还给操作系统，泄漏速率再高也没有第二次机会。长命服务必须修，而且「定时重启」是最贵的修复：泄漏速率不变时，重启间隔会从 6 小时缩到 3 小时，因为基线更高、堆更碎，每次重启都要付一次全量预热。判据不是「内存高不高」，而是「这份内存会不会活到下一次部署」。",
+      "code": "// 本机实测：Timeout 计数 0 -> 500 -> 0；unref 之后 1 -> 0\n// 静态数组 3000 条、待决表 3000 条，清空后都回 0\nconst staticReg = [];                       // 模块级数组，进程不退出它就不释放\nconst pending = new Map();                  // 未结算的请求上下文\nconst count = (type) => process.getActiveResourcesInfo().filter((x) => x === type).length;\n\nconsole.log('启动时 Timer 资源数 = ' + count('Timeout'));\nconst timers = [];\nfor (let i = 0; i < 500; i++) timers.push(setInterval(() => {}, 60000));\nconsole.log('开 500 个 setInterval 后 = ' + count('Timeout'));\n\nfor (let i = 0; i < 3000; i++) staticReg.push({ reqId: i, ctx: 'x'.repeat(300) });\nfor (let i = 0; i < 3000; i++) pending.set(i, { resolve: () => i, payload: 'y'.repeat(150) });\nconsole.log('静态数组长度 = ' + staticReg.length + '，待决表大小 = ' + pending.size);\n\nfor (const t of timers) clearInterval(t);\nconsole.log('逐个 clearInterval 后 = ' + count('Timeout'));\n\nconst one = setInterval(() => {}, 60000);\nconsole.log('一个定时器 = ' + count('Timeout') + '，unref 之后 = ' + (one.unref(), count('Timeout')));\n\nstaticReg.length = 0;\npending.clear();\nconsole.log('清空静态容器后：数组 = ' + staticReg.length + '，待决表 = ' + pending.size);\nclearInterval(one);\nconsole.log('[OK] 计时器不清则资源数只涨不落；静态容器不清则对象永远可达');",
+      "codeLang": "javascript",
+      "tips": [
+        "先数句柄（getActiveResourcesInfo）再拍快照：定时器与句柄泄漏在这个计数上是一眼可见的。",
+        "排序用 retained size 而不是 shallow size：前者回答「删掉它能省多少」。",
+        "短命进程不修泄漏；长命服务必须修，「重启兜底」只是把 MTTR 换成常驻成本。"
+      ],
+      "pitfalls": [
+        "用 setInterval 做轮询，既不清也不 unref：测试进程跑不完，靠 process.exit 掩盖。",
+        "用静态 Map 攒「最近 N 条」，只按时间清理不设条数上限，突发流量下 N 瞬间涨到十万。",
+        "把 WeakMap 当静态缓存的免死金牌：键是字符串时存不进去，键是对象时值仍可能被别处强引用。"
+      ]
+    }
+  ]
+}

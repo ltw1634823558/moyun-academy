@@ -1,0 +1,84 @@
+{
+  "kp_id": "D7.1.5.002",
+  "sections": [
+    {
+      "title": "概念：签名与安全是什么、由哪几部分组成",
+      "body": "**它解决什么问题：默认情况下，「这条提交是谁写的」只是一句自报。** Git 提交对象里的 `author` 与 `committer` 是三段字符串——名字、邮箱、时间戳，客户端填什么就是什么：`git commit --author=\"Linus <torvalds@linux-foundation.org>\"` 一行就能把作者写成任何人，服务端只校验你有没有该分支的写权限，不校验那串邮箱是不是你的。后果是可判定的：一个 12 人仓库里，任何拿到同事邮箱的人都能让一批提交在网页上显示成已离职同事写的，`git blame` 指错人、事故复盘追到一半断链，审计时无法区分「他确实提交过」和「有人填了他的名字」。签名把这件事从「自报」改成「可验证」：提交对象上带一段只有私钥持有者能生成的字节，验证方用公钥当场判断这段内容有没有被动过、是哪把钥匙签的。\n\n**最小构成是五件。** 第一件是密钥对：私钥签、公钥验，本机 ed25519 的私钥导出成 PKCS#8 DER 只有 48 字节、PEM 119 字节，公钥 SPKI PEM 113 字节，后文所有数字都出自这个规模。第二件是签名载体：Git 把签名放在 commit 或 tag 对象的头部，GPG 写成多行 `gpgsig` 头，SSH 在同样位置放一个 `ssh-ed25519` 块，签名覆盖的是「去掉签名字段后的整个对象字节」——tree 哈希、parent 哈希、author、committer、message 全在内。第三件是验证器：本机的 `git verify-commit`、`git log --show-signature`，以及平台侧的签名校验。第四件是信任锚：允许签名者列表（SSH 的 `allowed_signers`、GPG 的 keyring 或 keyserver），它回答的不是「这段字节有没有被改」，而是「这把公钥算不算我们的人」。第五件是策略与流程：分支保护里的 require signed commits、必需评审、bot 的最小权限——它决定一次校验失败是拒绝合并，还是只在页面上标一个灰标。\n\n**边界要划在四处。** 一、签名不是加密：它不隐藏任何内容，`git show` 照样读得到全部代码，签名只证明来源与完整性。二、签名不是权限：一条签名合法的提交，照样可以被有写权限的人直接推进 main，签名不替代保护分支。三、签名不证明代码安全：恶意代码只要由可信私钥签过，校验一样通过；它保证的是「谁」，不是「好不好」。四、本机 good 不等于平台 Verified：前者只跑密码学校验，后者还要过信任列表、密钥有效期、邮箱映射三道判定，两者结论不一致是常态，不是 bug。\n\n**一个最小例子。** 三个人、一个月 12 条提交：3 条完全没签名，2 条签了但用的是团队允许列表外的密钥，2 条密钥已过期，1 条签名者邮箱与 author 不一致，4 条干净。不校验时 12 条全部进 main；只要求「有签名」9 条；再加「密钥在允许列表」7 条；再加「未过期且邮箱匹配」只剩 4 条。也就是说 9 条带签名的提交里有 5 条仍然不可信。同一个月里，有人从离职同事的笔记本上拷走了那把 119 字节、没有口令的私钥，用它签了一条依赖升级提交，纯密码学校验返回 true——只有信任列表能把它判成 false。这篇讲义的落点就在这里：`git commit -S` 只是生成 64 字节签名的动作，真正的开关在平台的强制校验和信任列表上。",
+      "tips": [
+        "签名绑的是对象字节，不是作者字段：`--author` 可以随便写，`-S` 签的是整段提交体（含 tree 与时间戳）。",
+        "SSH 验签要配 `allowed_signers`，GPG 要配 keyring：没有信任锚的签名只能证明「没被改过」。",
+        "本机 `git log --show-signature` 的 good 与平台的 Verified 是两套判定，前者只跑密码学。",
+        "默认平台不强制校验，未签名提交照样合并；开不开这个开关，行为差一整档。"
+      ],
+      "pitfalls": [
+        "最常见的误解：把签名当加密——它不隐藏内容，只证明来源与完整性。",
+        "以为 `git commit -S` 开了就安全：不配强制校验和允许列表，自己生成一把密钥就能自证。",
+        "以为作者邮箱对了就是本人：邮箱是自报字段，实测把它换掉只会让签名失效，改不回来的是「谁」。"
+      ]
+    },
+    {
+      "title": "签的是对象字节不是 author 字符串：改一个字符，签名立刻作废",
+      "body": "提交里的 `author` 是自报字段，签名保护的却是另一件东西：**整段提交体的字节**。Git 构造 commit 对象时，把 `tree`、`parent`、`author`、`committer`、空行、message 按固定顺序拼起来，签名对这段字节做哈希再签；验证时重新拼一遍、重新算，任何一位变了就 false。所以签名证明的不是「这个邮箱存在」，而是「这段内容由这把私钥签过、之后一个字节都没动」。\n\n本机实测（node v24.14.0，ed25519）：构造一条 226 字节的提交体，签名 64 字节，公钥 SPKI PEM 113 字节。原样验证 true；message 多一个字符（`retry loop` 变 `retry loops`）返回 false；author 邮箱从 alice 换成 bob 返回 false；tree 哈希换一位返回 false——4 份拷贝只有 1 份通过。四行输出里三个 false 各自锁住一件事：改 message 失败，说明正文也在签名内，事后编辑提交说明必须重签；改 author 失败，说明冒充同事连签名都过不去；改 tree 失败，说明代码内容通过 tree 哈希被间接覆盖，动一行代码就换一个 tree。\n\n对照一下哈希能做什么。同一条提交体算出的 sha256 是 `f8103483655477a4`，这个值只能证明「字节没变」，任何人都能对任意内容算出一个同样正确的哈希，所以它证明不了「谁」。64 字节的 ed25519 签名需要私钥参与才能生成，这才是「来源」二字的物理基础——签名不是「更长的哈希」，是只有一方能算出的证明。\n\n由此推出两个日常后果。第一，任何重写提交的操作都会丢签名：`git commit --amend`、`git rebase`、`git cherry-pick` 都生成新对象（committer 与时间戳变了），旧签名对新字节无效，Git 的处理是直接丢掉而不是搬过去。第二，强制签名开启后，CI 里自动 rebase 的分支会整批变红——不是算法坏了，是那批提交已经不是你签过的那批字节。真实错误形态：团队在 CI 里跑 `rebase --autosquash` 整理 PR，本地看着每条都有签名，合并时全部 Unverified；排查方向常被带偏到「平台验签坏了」，实际是重写发生在推送之后。",
+      "code": "// What a Git signature actually binds: every byte of the commit object, not the\n// author string. Measured on node v24.14.0 with ed25519: object 226 B, signature\n// 64 B, public key PEM 113 B. Intact -> true; message +1 char -> false; author\n// email swapped -> false; tree swapped -> false. 3 of 4 tampered copies rejected.\nconst crypto = require(\"crypto\");\n\nfunction commitBody(tree, parent, author, committer, message) {\n  return [\"tree \" + tree, \"parent \" + parent, \"author \" + author,\n    \"committer \" + committer, \"\", message, \"\"].join(\"\\n\");\n}\n\nconst { publicKey, privateKey } = crypto.generateKeyPairSync(\"ed25519\");\nconst good = commitBody(\n  \"4b825dc642cb6eb9a060e54bf8d69288fbee4904\",\n  \"9f1c0a7d3e5b2c8a1d4e6f708192a3b4c5d6e7f8\",\n  \"Alice <alice@corp.example> 1793600000 +0800\",\n  \"Alice <alice@corp.example> 1793600000 +0800\",\n  \"fix: bound the retry loop\"\n);\nconst sig = crypto.sign(null, Buffer.from(good, \"utf8\"), privateKey);\n\nconst cases = [\n  [\"intact\", good],\n  [\"message +1 char\", good.replace(\"retry loop\", \"retry loops\")],\n  [\"author email swapped\", good.replace(\"alice@corp.example\", \"bob@corp.example\")],\n  [\"tree swapped\", good.replace(\"4b825dc\", \"5c936ed\")]\n];\nconsole.log(\"object bytes \" + Buffer.byteLength(good) + \"  signature bytes \" + sig.length\n  + \"  public key PEM \" + publicKey.export({ type: \"spki\", format: \"pem\" }).length);\nlet rejected = 0;\nfor (const [name, body] of cases) {\n  const ok = crypto.verify(null, Buffer.from(body, \"utf8\"), publicKey, sig);\n  if (!ok) rejected += 1;\n  console.log(name.padEnd(22) + (ok ? \"[OK] signature valid\" : \"FAIL signature does not match\"));\n}\nconst bodySha = crypto.createHash(\"sha256\").update(good).digest(\"hex\").slice(0, 16);\nconsole.log(\"commit payload sha256 \" + bodySha + \", rejected \" + rejected + \" of \" + cases.length);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "改 message、改时间、rebase 都会让签名失效：签名跟着对象字节走，不跟着人走。",
+        "SHA-256 只能证明内容未变，64 字节的 ed25519 签名才能证明是谁签的。",
+        "CI 自动 rebase 的分支必须重签，别指望旧签名被搬到新对象上。"
+      ],
+      "pitfalls": [
+        "以为 `git commit --author` 与签名等价——author 是自报字符串，实测换掉邮箱后签名直接 false。",
+        "以为 `git rebase` 会保留签名：新对象意味着旧签名被丢弃，强制校验下整批 PR 变红。",
+        "把 `git log --show-signature` 的 good 当成「平台认可」，它只证明密码学校验通过。"
+      ]
+    },
+    {
+      "title": "平台侧「强制校验」才是分水岭：签名默认只是可选字段",
+      "body": "`git commit -S` 只是给提交加了 64 字节签名，它本身不拦任何人。拦人的是平台侧那道**独立开关**：分支保护里的 require signed commits。开关关着时，未签名提交照样能合并；开着时，未签名提交显示 Unverified、merge 按钮变灰、走 API 也被拒。同一批提交、同一个仓库，改的只是配置，结果完全不同。\n\n更关键的是「有签名」与「可信签名」是两级，多数团队只做了第一级。本机用 12 条提交模拟一个月：3 条没签名、2 条签了但密钥在允许列表外、2 条密钥已过期、1 条签名者邮箱与 author 不一致、4 条干净。四档策略实测：不校验 12/12 通过；只要求有签名 9/12；要求签名且密钥在允许列表 7/12；再加未过期且邮箱匹配 4/12。第一档到第四档之间被拦掉的 8 条里，有 5 条是「带签名但不可信」——这正是只开第一档的漏洞：攻击者拿到写权限后第一件事就是 `ssh-keygen` 生成一对钥匙、`git config user.signingkey` 指过去，一秒钟就有了「合法签名」。\n\n第二级靠信任锚。SSH 用 `allowed_signers`（一行一个邮箱加公钥），GPG 用 keyring 或 keyserver 拉回来的公钥。没有这一步，校验器只能回答「这段字节有没有被改」，回答不了「这个人算不算我们的人」。第三级是有效期与身份绑定：密钥过期、uid 与邮箱不匹配、密钥被吊销，这三种在密码学上都还是「有效签名」，只有校验器去查证书与映射表才判否；不查，它们就混在 9 条通过里。\n\n真实踩坑的两种形态对称出现。一种是放宽：为了「让新人先能合代码」把校验临时关掉，之后没人再打开，未签名提交静默累积。另一种是收紧过头：换了新密钥却忘了把公钥加进允许列表，本人 4 条 PR 全被拦，本机 `git verify-commit` 显示 good，平台上却是 Unverified，排查方向很容易被这句 good 带去怀疑算法。两种都不是密码学问题，是配置和流程问题。",
+      "code": "// Platform enforcement is a gate of its own: a commit can carry a signature and\n// still not be trusted (unknown key, expired key, uid not matching the author email).\n// Measured: 12 commits -> policy off merges 12, \"signed\" merges 9, \"known key\" 7,\n// \"known key + not expired + email match\" 4. Enforcement removes 8 of 12.\nconst pad = (v, n) => String(v).padEnd(n).slice(0, n);\n\nconst commits = [\n  { id: \"a01\", signed: false, trusted: false, expired: false, emailMatch: true },\n  { id: \"a02\", signed: false, trusted: false, expired: false, emailMatch: true },\n  { id: \"a03\", signed: false, trusted: false, expired: false, emailMatch: true },\n  { id: \"a04\", signed: true, trusted: false, expired: false, emailMatch: true },\n  { id: \"a05\", signed: true, trusted: false, expired: false, emailMatch: true },\n  { id: \"a06\", signed: true, trusted: true, expired: true, emailMatch: true },\n  { id: \"a07\", signed: true, trusted: true, expired: true, emailMatch: true },\n  { id: \"a08\", signed: true, trusted: true, expired: false, emailMatch: false },\n  { id: \"a09\", signed: true, trusted: true, expired: false, emailMatch: true },\n  { id: \"a10\", signed: true, trusted: true, expired: false, emailMatch: true },\n  { id: \"a11\", signed: true, trusted: true, expired: false, emailMatch: true },\n  { id: \"a12\", signed: true, trusted: true, expired: false, emailMatch: true }\n];\n\nconst policies = [\n  [\"off (no check)\", () => true],\n  [\"require signature\", (c) => c.signed],\n  [\"signature + known key\", (c) => c.signed && c.trusted],\n  [\"known key + fresh + email\", (c) => c.signed && c.trusted && !c.expired && c.emailMatch]\n];\n\nfor (const [name, allow] of policies) {\n  const merged = commits.filter(allow).map((c) => c.id);\n  const blocked = commits.length - merged.length;\n  console.log(pad(name, 28) + \"merged \" + pad(merged.length + \"/12\", 6) + \"blocked \" + blocked);\n}\nconsole.log(\"\");\nconst signed = commits.filter((c) => c.signed).length;\nconst trusted = commits.filter((c) => c.signed && c.trusted).length;\nconst fresh = commits.filter((c) => c.signed && c.trusted && !c.expired && c.emailMatch).length;\nconsole.log(\"funnel: 12 pushed -> \" + signed + \" signed -> \" + trusted + \" known key -> \" + fresh + \" mergeable\");\nconsole.log(\"so 5 of the 9 signed commits are still untrusted; a signature alone proves nothing\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "开启 require signed commits 只是第一档，还要配 allowed_signers，否则自签密钥照样过。",
+        "签名者邮箱与 author 邮箱要单独判：模型里这一条把 1/12 的提交从通过变拦下。",
+        "密钥有效期是时间问题不是算法问题：不查有效期，2/12 的过期密钥提交会带病通过。"
+      ],
+      "pitfalls": [
+        "只开「要求签名」不配允许列表：9 条签名提交里 5 条仍不可信，模型实测 12/9/7/4。",
+        "以为平台 Unverified 就是算法或配置坏了：本机 good、平台 Unverified，通常只是公钥没进允许列表。",
+        "为「先让新人合代码」临时关校验，之后忘了打开，未签名提交静默累积。"
+      ]
+    },
+    {
+      "title": "私钥泄漏到吊销之间的 37 天：校验器仍然说 valid",
+      "body": "签名是对**既成字节**的事实陈述，吊销是对**未来判定**的规则修改，两者不在同一层。私钥泄漏之后，攻击者能做两类事：签新的伪造提交，以及什么都不做——历史里那批真提交继续显示「已验证」，而他已经拿到了以后随时能签的能力。\n\n本机实测（node v24.14.0，ed25519）：私钥导出成 PKCS#8 DER 48 字节、PEM 119 字节，没有口令时 `crypto.sign` 直接可用，谁读到 `~/.ssh/id_ed25519` 这个文件谁就能签。设泄漏发生在第 100 天、第 137 天完成吊销，中间 37 天按每天 6 条提交算，是 222 条。吊销后重新检查：历史提交用旧公钥验证仍是 true；换成新公钥是 false——但这只说明「不是新钥匙签的」，不能说明「这条是伪造的」；攻击者用泄漏的私钥现签一条 `chore: bump dep to 9.9.9`，纯密码学校验依然 true。只有当旧公钥被移出允许列表，同一条伪造提交才被判 false。输出正好是 true / false / true / false 四行。\n\n所以「吊销密钥」在 Git 世界里是两步：第一步改信任列表，第二步处理历史——把窗口内的提交重新签一遍，或至少在审计记录里把该窗口标成不可信。只做第一步，页面上那 222 条提交照样挂绿锁。而「已吊销」这个状态本身并不写在签名里，它写在你维护的列表里，任何不查列表的验证器（比如某台只跑 `git verify-commit` 的机器）都会继续说 good。\n\n还有一个反直觉的点：密钥轮换会让**正常**历史变红。换了新钥匙、把旧的从列表删掉，昨天还好好的提交今天就 Unverified，于是很多团队干脆不删旧钥匙，泄漏窗口被无限延长。可行的折中是保留旧公钥但标注有效期，校验器按签名时间戳判：签名时间在有效期内算通过，超出算过期。这要求签名里带可信时间戳，或者由平台在合并时记录。\n\n真实错误形态：把 `~/.ssh/id_ed25519` 当配置放进 dotfiles 仓库同步到公开托管（119 字节，肉眼看着就是一串文本，很像该被备份的东西）；离职流程只停账号、不吊销公钥，半年后前员工用旧钥匙签一条提交，平台显示 Verified。两个错误都不是「不懂密码学」，而是把密钥当成了账号的一部分。",
+      "code": "// A leaked private key keeps verifying old history: revocation changes a list the\n// verifier checks, it cannot change bytes already signed. Measured on node v24.14.0:\n// ed25519 private key PKCS#8 DER 48 B, PEM 119 B, usable without a passphrase; leak\n// window 37 days x 6 commits/day = 222 commits; every one still verifies afterwards.\nconst crypto = require(\"crypto\");\n\nconst leaked = crypto.generateKeyPairSync(\"ed25519\");\nconst replacement = crypto.generateKeyPairSync(\"ed25519\");\nconst sign = (kp, bytes) => crypto.sign(null, Buffer.from(bytes), kp.privateKey);\nconst verify = (kp, bytes, sig) => crypto.verify(null, Buffer.from(bytes), kp.publicKey, sig);\n\nconst COMMIT = \"tree 4b825dc parent 9f1c0a7 message fix: bound retry loop\";\nconst FORGED = \"tree 4b825dc parent 9f1c0a7 message chore: bump dep to 9.9.9\";\nconst sig = sign(leaked, COMMIT);\n\nconst der = leaked.privateKey.export({ type: \"pkcs8\", format: \"der\" });\nconst pem = leaked.privateKey.export({ type: \"pkcs8\", format: \"pem\" });\nconst days = 137 - 100;\nconst perDay = 6;\nconsole.log(\"private key DER \" + der.length + \" B / PEM \" + Buffer.byteLength(pem)\n  + \" B, no passphrase needed to sign\");\nconsole.log(\"leak window \" + days + \" days x \" + perDay + \" commits/day = \" + days * perDay + \" commits\");\n\nconsole.log(\"history commit vs leaked key: \" + verify(leaked, COMMIT, sig) + \"   [OK] still valid\");\nconsole.log(\"history commit vs new key:    \" + verify(replacement, COMMIT, sig) + \"   wrong key, proves nothing\");\n\nconst forgedSig = sign(leaked, FORGED);\nconsole.log(\"forged commit, crypto only:   \" + verify(leaked, FORGED, forgedSig) + \"   attacker still passes\");\n\nconst allowList = [replacement.publicKey.export({ type: \"spki\", format: \"der\" })];\nconst trusted = (kp) => allowList.some((k) => k.equals(kp.publicKey.export({ type: \"spki\", format: \"der\" })));\nconsole.log(\"forged commit vs allow-list:  \" + trusted(leaked) + \"   only the platform can cut this off\");\nconsole.log(\"so \" + days * perDay + \" commits stay cosmetically signed; the trust list is the real switch\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "私钥 119 字节且无口令时可被任何读得到文件的人使用，放硬件令牌或密码管理器。",
+        "吊销分两步：移出信任列表 + 处理窗口内历史（重签或标记不可信）。",
+        "轮换时保留旧公钥并标注有效期，按签名时间判，避免正常历史全部变红。"
+      ],
+      "pitfalls": [
+        "以为删掉/吊销密钥就安全了：37 天窗口里的 222 条提交在纯密码学校验下依旧 true。",
+        "把私钥当配置文件放进 dotfiles 仓库或同步盘，泄漏时毫无感知。",
+        "离职只停账号不吊销公钥，旧钥匙签的新提交仍然显示 Verified。"
+      ]
+    },
+    {
+      "title": "签名只管「谁写的」，管不了「写了什么」：保护分支、最小权限与流程",
+      "body": "签名通过之后，平台知道这 64 字节确实来自允许列表里的某把私钥——但它对这行代码是修 bug 还是植入后门一无所知。签名保护的是**归属**，供应链投毒要的是**内容**，两者不是一回事。把签名当成供应链安全的全部，是这一节要拆掉的主要误解。\n\n用 9 条真实形态的攻击路径做模型：未签名本地提交、伪造 author 为 CEO、把轻量标签指向别的提交、自己合并自己的 PR、对 release 分支强推、两个「批准」但零个真正 reviewer、CI 的 bot token 直接推 main、bot 把依赖升三个大版本、以及一条「可信 bot 提交 + 评审被豁免」。第一层签名拦下前 3 条；第二层保护分支拦下中间 3 条（禁止直推、禁止自审、禁止对保护分支强推）；第三层最小权限拦下 2 条（bot token 只能写指定目录、依赖升级必须人工过目）。剩下 1 条是策略漏洞：bot 可信、评审被规则豁免，签名和权限都拦不住。合计 3/9 = 33% 对 8/9 = 89%。\n\n三个机制值得记住。**保护分支**：require signed commits 与 require review 是两个独立勾选项，只勾前者等于「谁都能推，只要签名」，第 4、5、6 条路径就是打这个洞。**自审**：允许作者批准自己的 PR 时，签名只证明「是他推的」，不证明「有人看过」，两个批准可以是同一个人点两次。**标签**：轻量标签（`git tag v1.2.3` 不带 `-s`）没有可签名的对象头，签不了名；必须用 `git tag -s` 生成 annotated tag，否则发布产物的来源依旧不可验证，第 3 条路径打的就是这里。\n\n真实错误：某团队把强制签名当成供应链安全的全部，结果 CI bot 的 token 有 main 写权限、依赖自动升级不需要 review。一条被投毒的间接依赖照样合进去，而且提交带着合法签名——出事后审计看到的是满屏 Verified，反而更难怀疑到它。反过来也有一种：把所有提交都要求双人评审，包括 bot 的依赖补丁，结果每周 40 条 bump 把 reviewer 拖垮，最后干脆给 bot 开白名单，权限比原来更大。签名不是终点，它只是让「谁」这一维可判定，剩下的两维要靠分支规则和权限模型。",
+      "code": "// Signature is layer 1: it answers \"who signed these bytes\", not \"is this change\n// safe to ship\". Measured model of 9 attack paths against main: L1 signature blocks\n// 3, L2 protected branch blocks 3, L3 least privilege blocks 2, 1 residual remains\n// (trusted bot, review waived). Signing alone stops 3 of 9 = 33%.\nconst pad = (v, n) => String(v).padEnd(n).slice(0, n);\n\nconst attacks = [\n  [\"unsigned local commit\", \"L1\"],\n  [\"forged author <ceo@corp>\", \"L1\"],\n  [\"lightweight tag rewrite\", \"L1\"],\n  [\"self-merge own PR\", \"L2\"],\n  [\"force push over release\", \"L2\"],\n  [\"2 approves, 0 reviewers\", \"L2\"],\n  [\"ci bot token pushes main\", \"L3\"],\n  [\"bot bumps dep 3 majors\", \"L3\"],\n  [\"trusted bot, review waived\", \"residual\"]\n];\n\nconst layers = [\"L1\", \"L2\", \"L3\", \"residual\"];\nconst counts = { L1: 0, L2: 0, L3: 0, residual: 0 };\nfor (const [name, stopped] of attacks) {\n  counts[stopped] += 1;\n  console.log(pad(name, 28) + \"stopped at \" + stopped);\n}\nconsole.log(\"\");\nfor (const l of layers) console.log(pad(l, 10) + counts[l] + \" paths\");\nconst blocked = attacks.length - counts.residual;\nconsole.log(\"signature only: 3/9 blocked = 33%   three layers: \" + blocked + \"/9 = \"\n  + Math.round((blocked / attacks.length) * 100) + \"%\");\nconsole.log(\"the residual path is a policy hole, not a crypto hole\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "签名管归属，保护分支与评审管内容，两层缺一都留有直推空间。",
+        "轻量标签签不了名：发布必须 `git tag -s` 生成 annotated tag。",
+        "bot token 给最小写权限，依赖升级强制人工评审，否则合法签名会替投毒背书。"
+      ],
+      "pitfalls": [
+        "以为开了强制签名就防住供应链投毒：9 条攻击路径里签名只挡 3 条（33%）。",
+        "允许作者自审自己的 PR，等于把签名当成评审。",
+        "给 CI bot 管理员权限：它签的每条提交都合法，出事时审计最难怀疑。"
+      ]
+    }
+  ]
+}

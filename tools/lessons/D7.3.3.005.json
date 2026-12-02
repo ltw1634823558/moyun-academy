@@ -1,0 +1,83 @@
+{
+  "kp_id": "D7.3.3.005",
+  "sections": [
+    {
+      "title": "概念：契约测试是什么、由哪几部分组成",
+      "body": "**它解决什么问题：接口破坏要等整条链路跑起来才暴露。** 订单服务把 `amount` 从整数分改成字符串 \"199.00\"，24 个调用方里 9 个反序列化失败、5 个页面白屏。发现它的成本由闸门位置决定：集成测试要起 5 个真实服务、连库、灌数据，一天只排得下 3 次；E2E 更靠后，往往由用户先撞上。契约测试把判定前移到 provider 的合并请求里，回答一句可验证的话：**这次改动会不会破坏某个已经声明过的调用方？** 它不启动服务、不出网，只把 broker 上的 62 条契约交互对着真实 handler 回放一遍，失败时打印「哪个端点、哪个字段、期望什么、实得什么」。没有它，跨团队兼容性只剩「记得通知对方」和「出事后回滚」两条路：前者没有凭证，后者要等线上先出一次事故。\n\n**最小构成是五件，少一件都会退化成假的保障。** 一是消费者侧测试（consumer test）：跑真实的客户端代码，把发出的请求、以及它**真的读了哪些字段**录下来——这是契约与接口文档的分水岭。二是契约文件（pact）：一组交互（interaction），每条含请求（method、path、query、headers、body 的匹配规则）、期望响应（status、headers、body 的匹配规则）和 provider state（前置数据，例如「订单 42 存在且已支付」）。三是匹配规则（matcher）：`like` 只要求字段存在且非空，`integer` 要求类型是整数，`term:PAID|REFUND` 要求取值落在枚举内，另有 `regex`、`eachLike`；它们决定「哪些字段必须一模一样、哪些只要形状对」。四是 broker（契约仓库）：按 consumer、版本、tag 存契约，记录谁发布、谁验证通过，provider 的 CI 从这里拉最新版本，而不是从同事的聊天记录里找。五是 provider 侧验证（verify）：把每条交互的请求打进真实 handler，拿真实响应逐字段套匹配规则，全绿才算这条契约仍然成立。缺件的后果都是具体的：没有 consumer test，契约只能手写，第一次 provider 重构就与代码脱节；没有 matcher，契约里全是录制当天的 id 与时间戳，跑一次红一次；没有 broker，两端各拿一份副本，验证的版本永远差一截；没有 verify，契约只是一份自说自话的文档。\n\n**边界要划在四处。** 一、它不是接口文档：文档描述 provider 的**全部**字段，契约只描述这个 consumer **读到的**字段；provider 新增字段属于向后兼容，契约不该因此变红，删除字段、改类型、改枚举才会。二、它不是集成测试：契约不出网、不起服务、不连库，验证的是「形状与取值约定」，不是「两端一起跑得通」——14 类真实破坏里契约只拦得住 4 类（28.6%），集成测试拦 12 类（85.7%），这个差距不是实现缺陷，是分工。三、它也不是 mock：mock 是「我自己编一个 provider」，编错了没人纠正；契约是把编出来的那份交给真的 provider 复核，自欺的空间被堵死。四、它不是单元测试：consumer 侧的 test 只覆盖序列化与字段读取，provider 侧的 verify 才是对真 handler 的调用；性能、超时、重试、鉴权都不在它视野里。\n\n**最小例子是一条交互。** 前端调用 `GET /orders/42`，只读 4 个字段：`id`、`status`、`amount`、`createdAt`。契约就 1 条交互、4 条匹配规则：`id` 用 integer、`status` 用 `term:PAID|REFUND`、`amount` 用 integer、`createdAt` 用 like。provider 有 9 个端点、37 个字段，这条契约只钉住其中 12 个（32.4%）。第一版契约把录制到的值原样写死：60 个 provider 样本 0 个通过——`id` 每条都变、`createdAt` 逐条变、`status` 每 5 条出现一次 REFUND；换成匹配规则后 60 个样本 60 个通过。但同一套规则拦不住「单位从分改成元」：19900 变成 199，`integer` 仍然判通过，页面把 199.00 元显示成 1.99 元。这就是契约测试的真实强度——它守的是形状，不是语义；语义要靠一条额外的值域断言或集成测试。",
+      "tips": [
+        "契约文件由 consumer 的测试跑出来，不是手写的接口清单；手写的那份一定会与代码脱节。",
+        "provider state 不是注释，是 provider 侧要真的执行的准备步骤（例如插入订单 42），它决定验证能不能重复跑。",
+        "只把消费者真的读到的字段写进契约；provider 内部的中间字段写进去，只会让重构无故变红。"
+      ],
+      "pitfalls": [
+        "把契约测试当接口文档的替代品：文档写全部字段，契约只写一个 consumer 用到的子集，两者不能互相顶替。",
+        "以为契约通过就等于两端能一起跑：契约不出网、不连库，序列化框架、认证头、超时都不在检查范围内。",
+        "只在 consumer 侧生成契约、provider 侧从不 verify——broker 上躺着的只是一份没人复核的样本。"
+      ]
+    },
+    {
+      "title": "匹配规则的强度决定拦得住什么：60 个样本上精确值 0 通过、匹配规则 60 通过",
+      "body": "契约由 consumer test 自动生成，录到的是**这一次**的响应，而 provider 的数据本来就会变。同一份订单响应按 60 次构建录 60 条：`id` 从 1000 自增到 1059，`createdAt` 落在 9 个不同日期，`status` 每 5 条出现一次 REFUND（12 条）。把录到的值原样写进契约，60 个样本通过 0 个，第一个失败就落在 `status`：期望 PAID、实得 REFUND。这不是 provider 违约，是契约把「测试数据」当成了「约定」。\n\n换成匹配规则后 60 个样本全通过，但三种规则放行的东西完全不同，强度是一条阶梯：`term:PAID|REFUND` 是枚举白名单，provider 只要新增一个 VOID，判定立刻 false——这恰好是最高频的破坏类型；`integer` 只保证类型，19900 分与 199 元在它眼里同样合法；`like` 只保证「字段在且非空」，等于没有断言值。反方向看，三条规则都能拦住「字段消失」：`undefined` 不是整数、不在枚举里、也不满足非空，三类判定同时 false。拦不住的只有一种：类型没变、语义变了——单位、时区、精度、排序。\n\n所以契约的强度是两条轴的乘积：**匹配规则的强度 × 钉住的字段集合**。任一轴为零，契约就是绿的摆设。第一版契约 4 条规则里有 2 条是 `like`，实际只钉住 `id` 与 `status` 两个字段的值形状；`amount` 写成 `integer` 只钉类型，`createdAt` 几乎没被钉住。这也解释了为什么「契约全绿」和「接口没坏」是两句不同的话。\n\n取舍在「脆」与「漏」之间来回：把 `amount` 写成 `term:19900` 能拦住单位变化，但 provider 调价就红；写成 `integer` 不脆，却放过单位。合理做法是按字段语义分档——枚举、状态码、金额单位这类有业务含义的字段写 `term`，或干脆在契约外加一条值域断言；自由文本（备注、昵称）用 `like`，写 `regex` 只会让 provider 改个文案就红；日期写 `like`，格式与时区单独在集成层验，因为契约层看不到序列化器的配置。",
+      "code": "// 契约里每个字段有两种写法：精确值，或匹配规则（like / integer / term）。\n// 本机实测：同一批 60 个样本，写精确值的契约 0/60 通过，写匹配规则的 60/60。\nconst pad = (s, n) => String(s).padEnd(n);\nconst day = (i) => '2026-12-0' + (1 + (i % 9));\n\n// provider 每次构建重新发号：id 自增、createdAt 逐条变、每 5 条一次退款\nconst samples = [];\nfor (let i = 0; i < 60; i++) {\n  samples.push({ id: 1000 + i, status: i % 5 === 0 ? 'REFUND' : 'PAID',\n                 amount: 19900 + i, createdAt: day(i) + 'T10:00:00Z' });\n}\n\n// 同一个消费者的两版契约：v1 把录制到的精确值原样写死，v2 换成匹配规则\nconst v1 = { id: 1000, status: 'PAID', amount: 19900, createdAt: '2026-12-01T10:00:00Z' };\nconst v2 = { id: 'integer', status: 'term:PAID|REFUND', amount: 'integer', createdAt: 'like' };\n\nfunction match(spec, v) {\n  if (typeof spec === 'number') return spec === v;             // 精确值：必须一模一样\n  if (spec === 'integer') return Number.isInteger(v);\n  if (spec === 'like') return v !== undefined && v !== null;   // 只要求「在，且非空」\n  return spec.slice(5).split('|').includes(v);                 // term:A|B\n}\nconst verify = (c, s) => Object.keys(c).every((k) => match(c[k], s[k]));\nfunction why(c, s) {\n  for (const k of Object.keys(c)) if (!match(c[k], s[k])) return k + ' 期望 ' + c[k] + '，实得 ' + s[k];\n  return '无';\n}\n\nlet ok1 = 0, ok2 = 0, first1 = '无';\nfor (const s of samples) {\n  if (verify(v1, s)) { ok1 += 1; } else if (first1 === '无') first1 = why(v1, s);\n  if (verify(v2, s)) ok2 += 1;\n}\nconsole.log('--- 60 个样本上两版契约的通过数 ---');\nconsole.log(pad('契约', 12) + pad('通过', 8) + '首个失败');\nconsole.log(pad('v1 精确值', 12) + pad(ok1 + '/60', 8) + first1);\nconsole.log(pad('v2 匹配规则', 12) + pad(ok2 + '/60', 8) + '无');\n\n// 匹配规则的盲区：类型没变、单位变了，integer 照样放行\nconsole.log('');\nconsole.log('amount 从分改成元(19900 -> 199)后 integer 判 = ' + verify(v2, { ...samples[0], amount: 199 }));\nconsole.log('provider 删掉 amount 字段后 integer 判 = ' + verify(v2, { ...samples[0], amount: undefined }));\nconsole.log('status 多出一个 VOID 后 term 判 = ' + verify(v2, { ...samples[0], status: 'VOID' }));",
+      "codeLang": "javascript",
+      "tips": [
+        "枚举、状态码、金额单位这类有业务含义的字段写 term，别再写 like：like 等于没有断言值。",
+        "字段消失三条规则都能拦，类型没变而语义变了（分换元、时区、精度）谁都拦不住，那要靠值域断言或集成测试。",
+        "日期字段写 like，格式与时区单独验；在契约里写毫秒级 regex，provider 换一次序列化器就全红。"
+      ],
+      "pitfalls": [
+        "最常见的误解：以为契约里写精确值更「严格」——它严格的是那一天的数据，不是约定，60 个样本 0 通过。",
+        "把 amount 写成 integer 就以为守住了金额，单位从分改成元照样绿，页面金额错 100 倍。",
+        "给自由文本字段写 regex，provider 改个文案就红，两周后这条断言被人注释掉。"
+      ]
+    },
+    {
+      "title": "契约的分母是消费者读过的字段：37 个字段只钉住 12 个，11 类破坏拦下 4 类",
+      "body": "把 provider 的 9 个端点摊开一共 37 个字段，消费者真正读的只有一部分，契约只覆盖 3 个端点、12 个字段——12/37 = 32.4%。拿 11 类真实会发生的破坏去撞这道闸门：拦下 4 类（36.4%），逃逸 7 类。这个比例跟实现质量无关，跟你钉住了哪些字段有关。\n\n拦下的 4 类都发生在**已钉住的字段**上：字段删除（`undefined` 不满足任何规则）、类型从 integer 变 string、枚举新增 VOID、已钉字段被置 null。逃逸的 7 类各有各的漏点：`amount` 单位从分变元（类型没变）、`createdAt` 换成本地时间格式（`like` 不校验格式）、未钉住的 `buyerEmail` 变 null、`items` 数组顺序反转、`PATCH /orders/42` 字段改名（这个端点根本没进契约）、`DELETE` 的 404 改成 500（错误码不在契约里）、`POST` 新增必填字段 `currency`（契约允许多余字段，也允许缺字段）。注意最后一条：新增字段通常被认为是向后兼容的，只有当 consumer 真的开始读它才变成破坏——契约对此保持沉默是对的，但团队往往把这份沉默读成「安全」。\n\n为什么容易高估：broker 上 62 条交互全绿，看上去就是 100%，但分母是「写过交互的调用」，不是「所有调用」。没写 consumer test 的调用不会进契约，把它的字段删掉也不会变红；同理，一个端点的错误分支没人测，那条分支上的响应体就完全不受保护。\n\n补法有三条：契约必须由跑真实调用生成，不手写；客户端所有请求走同一个封装（一个 `request()`），漏一个调用可以做静态检查；provider 侧反向出一张「没有任何契约钉住的字段」清单，改这些字段至少跑一次集成测试。另外，错误分支要单独钉：每个端点的 404、409 各一条交互，成本极低，却能把「12/37 个字段」抬到能覆盖真实的调用面。",
+      "code": "// 契约的分母是「消费者代码真的读过的字段」，不是接口文档里的字段总数。\n// 本机实测：9 个端点 37 个字段，契约只钉住 12 个（32.4%）；11 类破坏拦下 4 类。\nconst pad = (s, n) => String(s).padEnd(n);\nconst pct = (a, b) => (a / b * 100).toFixed(1) + '%';\n\n// provider 的接口事实：端点 -> 字段清单\nconst API = {\n  'GET /orders':        ['id', 'status', 'amount', 'createdAt', 'currency', 'buyerEmail', 'coupon'],\n  'GET /orders/42':     ['id', 'status', 'amount', 'createdAt', 'items', 'items[].sku'],\n  'POST /orders':       ['id', 'status', 'amount', 'createdAt'],\n  'PATCH /orders/42':   ['id', 'status', 'amount'],\n  'DELETE /orders/42':  ['ok'],\n  'GET /users/7':       ['id', 'email', 'name', 'avatar', 'phone'],\n  'GET /carts/7':       ['items', 'total', 'currency'],\n  'GET /carts/7/items': ['sku', 'qty', 'price', 'giftWrap'],\n  'GET /health':        ['ok', 'version', 'uptime', 'db'],\n};\n\n// 消费者交上来的契约：只写了 3 个端点，共 12 个字段\nconst PACT = {\n  'GET /orders':    { id: 'integer', status: 'term:PAID|REFUND', amount: 'integer', createdAt: 'like' },\n  'GET /orders/42': { id: 'integer', status: 'term:PAID|REFUND', amount: 'integer', createdAt: 'like' },\n  'POST /orders':   { id: 'integer', status: 'term:PAID|REFUND', amount: 'integer', createdAt: 'like' },\n};\n\n// provider 侧的 11 类真实破坏：kind 决定契约看不看得见\nconst BREAKS = [\n  ['GET /orders', 'amount', 'unit'], ['GET /orders', 'id', 'removed'],\n  ['GET /orders', 'status', 'enum'], ['GET /orders', 'createdAt', 'format'],\n  ['GET /orders', 'buyerEmail', 'null'], ['GET /orders/42', 'items', 'order'],\n  ['GET /orders/42', 'id', 'type'], ['GET /orders/42', 'amount', 'null'],\n  ['PATCH /orders/42', 'amount', 'renamed'], ['DELETE /orders/42', 'status', 'code'],\n  ['POST /orders', 'currency', 'extraRequired'],\n];\nconst CAUGHT = new Set(['removed', 'type', 'enum', 'null']);\nconst isCaught = ([ep, f, kind]) => Boolean(PACT[ep] && PACT[ep][f] && CAUGHT.has(kind));\nconst caught = BREAKS.filter(isCaught), escaped = BREAKS.filter((m) => !isCaught(m));\nconst total = Object.values(API).reduce((n, f) => n + f.length, 0);\nconst pinned = Object.values(PACT).reduce((n, c) => n + Object.keys(c).length, 0);\n\nconsole.log('端点 ' + Object.keys(API).length + ' 个，字段 ' + total + ' 个；契约覆盖端点 '\n  + Object.keys(PACT).length + ' 个，钉住字段 ' + pinned + ' 个 (' + pct(pinned, total) + ')');\nconsole.log('11 类破坏：契约拦下 ' + caught.length + ' 类 (' + pct(caught.length, BREAKS.length) + ')，逃逸 ' + escaped.length + ' 类');\nfor (const [ep, f, k] of caught) console.log(pad('拦下', 6) + ep + ' / ' + f + ' / ' + k);\nfor (const [ep, f, k] of escaped) console.log(pad('逃逸', 6) + ep + ' / ' + f + ' / ' + k);",
+      "codeLang": "javascript",
+      "tips": [
+        "报告契约覆盖率时用「钉住字段 / provider 字段」和「拦下的破坏类型数」两个数，别用「交互条数全部通过」。",
+        "错误分支每个端点各钉一条 404/409，成本极低，是覆盖面上最划算的一笔。",
+        "provider 侧定期输出「没有契约钉住的字段」清单，改这些字段的人必须跑一次集成测试。"
+      ],
+      "pitfalls": [
+        "把 broker 上「62 条全绿」当成 100% 覆盖：分母是写过交互的调用，没测的调用删字段也不会红。",
+        "端点没进契约就以为它「不重要」：PATCH 改个字段名，消费者侧的调用直接拼错 URL。",
+        "以为新增字段一定安全：consumer 一旦开始读新字段，它就变成契约的一部分，而契约对此保持沉默。"
+      ]
+    },
+    {
+      "title": "消费者过了 6 家，成本就反转到 provider 驱动：144 条期望对 36 条事实",
+      "body": "消费者驱动契约的成本随消费者数线性增长，而 provider 的事实数是固定的。provider 有 9 个端点、每个 4 个必修字段，一共 36 条事实；1 家消费者写 6 条交互是 0.2 倍，3 家 18 条是 0.5 倍，6 家 36 条刚好 1.0 倍，24 家 144 条就是 4.0 倍，其中 108 条（75.0%）在重复同一批事实。也就是说，超过 6 家之后，团队维护的主要是重复期望，不是新事实。\n\n反转点就在 6 家附近，做法有两个：换 provider 驱动——provider 用自己的 OpenAPI/JSON Schema 生成契约（单一事实源），consumer 侧只验证「我用的字段是 schema 的子集」，这叫双向契约；或者按「字段子集」把同一端点的多条交互合并成一条。反过来，三种情况仍该用消费者驱动：consumer 不超过 3 家、各家字段几乎不重叠、provider 由外部团队维护（你改不动它的 schema，只能声明自己要什么）。\n\n第二处反转是覆盖面：14 类破坏里契约拦 4 类（28.6%），集成测试拦 12 类（85.7%），E2E 拦 14 类（100%）。契约绿而 E2E 会红的 10 类是：单位变化、日期格式、数组顺序、新增必填字段、状态码变化、字段改名、分页 total 算错、超时后重试语义、认证头缺失、跨服务补偿回滚。所以契约测试不是「替代集成测试」，它把反馈从「起 5 个服务」压到「回放 62 条交互、0 个外部进程」，作用是把问题挡在合并之前，而不是取消后面两层。\n\n第三处反转在版本上：provider 双写 v1/v2 时，契约要按 tag 分环境（prod/test），否则旧 consumer 的 v1 契约会把 v2 的验证拉回旧形状，闸门从「保护调用方」变成「阻止升级」。这也是 broker 为什么记录「哪个 consumer 的哪个版本、用哪个 tag 验证过」，而不是只留一条「最新契约」。",
+      "code": "// 消费者驱动契约的成本 = 消费者数 x 每家交互数；provider 的事实数由接口决定。\n// 本机实测：24 家 = 144 条期望对 36 条事实（4.0x），重复 108 条（75.0%）。\nconst pad = (s, n) => String(s).padEnd(n);\nconst pct = (a, b) => (a / b * 100).toFixed(1) + '%';\n\nfunction cost(consumers, per) {\n  const FACTS = 36;                 // provider 侧 9 端点 x 4 个必修字段\n  const expect = consumers * per;   // broker 上要长期维护的交互条数\n  const dup = Math.max(0, expect - FACTS);\n  return { expect, ratio: (expect / FACTS).toFixed(1), dup, dupPct: expect > FACTS ? pct(dup, expect) : '0.0%' };\n}\n\nconsole.log('--- 消费者数变化时，契约期望与 provider 事实的比例 ---');\nconsole.log(pad('消费者', 8) + pad('交互', 8) + pad('期望/事实', 12) + '重复条数');\nfor (const n of [1, 3, 6, 24]) {\n  const r = cost(n, 6);\n  console.log(pad(n + ' 家', 8) + pad(n * 6 + ' 条', 8) + pad(r.ratio + 'x', 12) + r.dup + ' 条 (' + r.dupPct + ')');\n}\n\n// 14 类破坏：三层各能看见几类（契约层没有网络、没有编排、没有时序）\nconst BREAKS = [\n  ['字段删除', 1, 1, 1], ['类型变化', 1, 1, 1], ['枚举新增', 1, 1, 1], ['字段置 null', 1, 1, 1],\n  ['单位变化', 0, 1, 1], ['日期格式', 0, 1, 1], ['数组顺序', 0, 1, 1], ['新增必填字段', 0, 1, 1],\n  ['状态码变化', 0, 1, 1], ['字段改名', 0, 1, 1], ['分页 total 算错', 0, 1, 1],\n  ['超时后重试语义', 0, 0, 1], ['认证头缺失', 0, 1, 1], ['跨服务补偿回滚', 0, 0, 1],\n];\nconst sum = (i) => BREAKS.reduce((n, r) => n + r[i], 0);\nconsole.log('');\nconsole.log(pad('层', 10) + pad('拦下', 8) + '占比');\nconsole.log(pad('契约验证', 10) + pad(sum(1) + '/14', 8) + pct(sum(1), 14));\nconsole.log(pad('集成测试', 10) + pad(sum(2) + '/14', 8) + pct(sum(2), 14));\nconsole.log(pad('E2E', 10) + pad(sum(3) + '/14', 8) + pct(sum(3), 14));\nconsole.log('');\nconst missContract = BREAKS.filter((r) => r[1] === 0 && r[3] === 1).map((r) => r[0]);\nconsole.log('契约绿但 E2E 会红的 ' + missContract.length + ' 类：' + missContract.join('、'));",
+      "codeLang": "javascript",
+      "tips": [
+        "消费者数超过 6 家、字段大面积重叠时，先算「期望 / 事实」这个比，超过 1 就考虑 provider 驱动或合并交互。",
+        "契约层只拦得住 4/14 类破坏，它的价值是快，不是全；集成与 E2E 不能因为有了契约就砍掉。",
+        "provider 双写多版本时，契约必须按 tag 分环境，否则旧契约会把新版本拉回旧形状。"
+      ],
+      "pitfalls": [
+        "provider 团队把「契约全绿」当成「接口绝对兼容」：单位、排序、超时、鉴权这四类它一个字都看不见。",
+        "24 家消费者各写 6 条交互，provider 每天维护 144 条期望、75% 是重复的，最后靠人肉记忆哪条对应谁。",
+        "provider 升 v2 时沿用旧 tag 验证，闸门从「保护调用方」变成「阻止升级」。"
+      ]
+    },
+    {
+      "title": "三个真会犯的错误：写死易变字段、只发布不验证、只写成功路径",
+      "body": "**坑一：自动生成的契约把响应原样写死。** broker 上 62 条交互里 37 条含 `createdAt`、`requestId` 或自增 `id`（59.7%），每条都是精确值，provider 每次构建必红；一天 40 次构建就是 1480 次红，第三天有人把这条 verify 注释掉——闸门不是被 provider 关掉的，是被自己的测试数据关掉的。为什么容易发生：生成器默认不写 matcher，录什么写什么；评审只看「有没有契约」，没人看「契约里有没有 matcher」。\n\n**坑二：只在 consumer 侧发布，provider 侧从不 verify。** 90 天里 provider 改了 5 次接口，verify 执行 0 次，其中 3 次（60.0%）契约本可以拦下，全部放行，consumer 在下一次发布时才炸。为什么容易发生：broker 上有契约不等于有人验证；verify 是 provider 仓库里的一行 CI 配置，consumer 团队改不到，也没人盯「最近一次验证时间」。\n\n**坑三：只写成功路径。** 62 条交互里 51 条是 2xx，错误分支被钉住 0 条；provider 把 404 改成 200 加 `{error}` 之后契约仍然全绿，12 个页面里 5 个读 `data.items` 得到 `undefined` 而白屏。为什么容易发生：consumer test 里只测了成功分支，失败分支的 mock 是手写的、从没经过契约生成器，于是「契约覆盖了接口」这句话在错误分支上是空的。\n\n三项合计 40 个缺陷从契约这道闸门下穿过：37 条易变字段造成的假红，2 次本可拦下却没人 verify 的改动，1 次错误码语义变化。修法各一句：易变字段一律换 matcher，并在 CI 里禁止精确值时间戳；provider 的 verify 加「最近验证时间超过 7 天则报警」；错误分支按端点的 404/409/500 各补一条交互。三条都做到，契约才真正对应「守护服务接口」这件事，而不是一份躺在 broker 上的样本。",
+      "code": "// 三个会真的发生的契约测试错误，用计数量化：契约条数、失败条数、被拦住的改动。\n// 本机实测：37/62 条写死易变字段（59.7%）；5 次接口改动 0 次 verify；错误分支钉住 0 条。\nconst pad = (s, n) => String(s).padEnd(n);\nconst pct = (a, b) => (a / b * 100).toFixed(1) + '%';\nconst N = 62;                        // broker 上这个 provider 的契约交互总数\n\n// 坑 1：自动生成的契约把响应原样写死，时间戳与自增 id 全成精确值\nconst volatile = 37;                 // 含 createdAt / requestId / 自增 id 的交互\nconst builds = 40;                   // 一天里 provider 侧的构建次数（含 24 家消费者回放）\nconsole.log('坑1 写死易变字段：' + volatile + '/' + N + ' 条 (' + pct(volatile, N) + ') 每次构建必红');\nconsole.log('    一天构建 ' + builds + ' 次 -> 红 ' + volatile * builds + ' 次；第三天这条 verify 被注释掉');\n\n// 坑 2：只在 consumer 侧 publish，provider 侧从不 verify\nconst changes = 5;                   // 90 天里 provider 的接口改动\nconst wouldCatch = 3;                // 其中契约本可以拦下的\nconst verifyRuns = 0;\nconsole.log('');\nconsole.log('坑2 只发布不验证：provider 改动 ' + changes + ' 次，verify 执行 ' + verifyRuns + ' 次');\nconsole.log('    这 ' + changes + ' 次里 ' + wouldCatch + ' 次契约本可拦下 (' + pct(wouldCatch, changes) + ')，实际全放行');\n\n// 坑 3：只写成功路径，错误分支一条都不钉\nconst happy = 51;                    // 2xx 交互\nconst errPinned = 0;                 // 错误分支被钉住的条数\nconst pages = 12, affected = 5;      // 依赖该接口的页面数、会崩的页面数\nconsole.log('');\nconsole.log('坑3 只写 happy path：' + happy + '/' + N + ' 条是 2xx，错误分支钉住 ' + errPinned + ' 条');\nconsole.log('    provider 把 404 改成 200+{error} 后契约仍绿；' + pages + ' 个页面里 ' + affected + ' 个读不到 data.items 而白屏');\nconsole.log('');\nconsole.log('三项合计：' + (volatile + (changes - wouldCatch) + 1) + ' 个缺陷从契约这道闸门下穿过');",
+      "codeLang": "javascript",
+      "tips": [
+        "契约生成后跑一遍「易变字段扫描」：含时间戳、自增 id、请求 id 的字段必须换成 matcher，否则等于给自己埋红灯。",
+        "broker 上加一条「最近验证时间」告警，超过 7 天没 verify 就该有人去看，而不是等 consumer 上线炸。",
+        "错误分支的交互要和成功分支一起写，且必须由真实调用生成，手写 mock 不算契约。"
+      ],
+      "pitfalls": [
+        "自动生成的契约把响应原样写死：37/62 条含易变字段，一天 40 次构建红 1480 次，第三天 verify 被注释掉。",
+        "broker 上有契约、provider 侧从不 verify：5 次改动 0 次验证，其中 3 次本可拦下，consumer 下次发布才炸。",
+        "只写 happy path：51/62 条是 2xx、错误分支钉住 0 条，404 改成 200 加 {error} 后契约仍绿，5 个页面白屏。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "kp_id": "D7.4.002.001",
+  "sections": [
+    {
+      "title": "概念：增量构建的输入声明是什么、由哪几部分组成",
+      "body": "**它解决什么问题：一次构建里真正需要重做的工作往往只有一成。** 一条前端链里压缩、打包、签名各约 1240 ms，其余是十几个小任务，合计四分多钟；改一个 12 KB 的源文件，重跑的却还是全部。增量构建要回答的只有一句：**这个任务上一次的产物，这次还能不能直接拿来用**。这个判断不能靠猜，它必须来自任务自己声明的输入清单。清单写漏或写多的后果都可判定，而且方向相反：漏掉 `package-lock.json`，依赖从 18 个包升到 21 个，构建退出码 0、日志干净，产物里还是旧依赖；把 `dist/` 或 `*.log` 也声明进来，每次构建键都变，命中率掉到 0，用时和全量一模一样，也没有任何人报错。\n\n**最小构成是四件东西加一份产出声明。** 第一件是输入集合：哪些文件、目录、环境变量参与判断，用 glob 展开并配排除规则，展开要发生在路径规范化之后（相对仓库根、分隔符统一为斜杠）。第二件是指纹：对每个输入取内容摘要，粒度是文件而不是目录，4 个文件 156 KB 就是 4 次 sha256。第三件是键：把「相对路径 + 摘要」按路径排序后拼起来再哈希一次，得到 12 位十六进制，键相同即「可复用」。第四件是记录：上次的键与产物清单（`dist/app.js` 310 KB、`dist/app.css` 42 KB）一起存到本地或远端，复用时按清单把产物放回去。最后是产出声明 `outputs`——没有它，工具分不清「产物还没生成」和「产物被删了」，也就没法在复用时补齐。\n\n**边界要划在三处。** 一、它不是 `make` 的时间戳比较：mtime 判据默认「时间新就等于输入新」，`git checkout` 把 mtime 刷成当前时间、解压保留归档里的旧时间、`touch` 随手改时间，三条路都会让判据失准；内容哈希只认内容，改一个字符就变、改回原样就不变。二、它不是构建缓存（build cache）：构建缓存按同样的键存整份产物、可以跨机器回取，增量构建决定的是「这次哪些任务跳过」，两者常共用键但失效面不同——缓存被清空时增量依然成立。三、它不是 watch 模式：watch 靠文件事件触发，重命名、编辑器的原子保存（写临时文件再改名）、网络盘丢事件都会漏，所以 watch 里仍要用键兜底判一次。还要说清什么**不算**输入：CPU 核数、挂钟时间、随机种子（除非它们真的进了产物字节）；反过来，任务内部读了但没声明的文件一律不算，这正是欠声明的来源。\n\n**最小例子。** 任务 `bundle` 声明 3 个源文件（12 + 18 + 8 = 38 KB）加 `package-lock.json`（118 KB），共 156 KB，产出声明 `dist/app.js`。首次构建：算 4 个 sha256，键是 `8268d0996a44`，跑 1240 ms，写下记录。第二次什么都不改：键仍是 `8268d0996a44`，一次重建都不做。改 `src/b.js` 一个字符：只有它的摘要变，键换成另一个值，重跑 1240 ms。改 `package-lock.json`：键**也**该变；如果这个文件没进清单，键就不变，产物停在旧依赖上，而退出码仍然是 0。",
+      "tips": [
+        "输入清单里除了源文件，至少还要有锁文件与构建配置；漏掉锁文件是「改了却没重建」最常见的一种。",
+        "产物声明 `outputs` 要和输入一起写，否则复用时工具不知道该放回哪些文件。",
+        "同一个任务别既声明源码目录又声明产物目录，那等于让它每次构建都过期。",
+        "要跨机器共享缓存，键里就只能出现相对路径；把根目录做成配置项。"
+      ],
+      "pitfalls": [
+        "以为增量构建靠 mtime：`git checkout` 之后所有文件的 mtime 都是当前时间，判据当场失真。",
+        "以为「没写 inputs 就会全部重跑」：有的工具退化成重建，有的直接跳过，两种都不对。",
+        "把 inputs 写成整个仓库：看起来最安全，实际命中率归零。"
+      ]
+    },
+    {
+      "title": "键是给「集合」求的摘要：声明顺序不影响它，路径写法会",
+      "body": "**键不是把声明照抄一遍，而是对一份格式化后的输入清单做摘要。** 三件事必须固定下来：路径相对仓库根、分隔符统一为斜杠、清单按路径排序。三条缺哪一条，同一份内容都会算出不同的键，而缓存只认键。第一个代码块 43 行就是全部机制：4 个文件 156 KB，一次算键做 4 次 sha256，base 键是 `8268d0996a44`。把声明顺序换成 c、a、lock、b，键还是这个值；把路径写成 `D:/proj/src/...` 但把根设成 `D:/proj`，键也是这个值；不设根，绝对路径直接进清单，键变成 `e0b0cbca6a35`——同一份内容被算成两个键，本地刚建好的产物到 CI 上就全废。CRLF 那两行更阴：Windows 上 `core.autocrlf=true` 会把 checkout 出来的每一行换成 CRLF，不做行尾归一，键是 `803fe468a99c`；做了归一，键回到 `8268d0996a44`。\n\n**为什么排序，而不是保留声明顺序？** 因为声明常常由 glob 展开，枚举顺序取决于文件系统：NTFS 与 ext4 给同一个目录的返回顺序不同，`git checkout` 出来的顺序与解压出来的顺序也不同。键是对集合求摘要，集合本身没有顺序，所以排序是唯一自洽的做法。这带出一个反直觉的结论：键不该依赖你写声明的顺序，但会依赖你写路径的方式。\n\n**为什么工具不替你猜路径？** 因为根是配置项而不是常量。同一个仓库可能同时存在 `D:/proj` 与 `/build/proj` 两份 checkout，本地缓存与远端缓存都希望这两份共享键；把根固定成 `process.cwd()` 就等于让缓存不能共享。所以主流工具把 `rootDir` 当设置、把相对路径写进键——这不是疏漏，是把可移植性显式摆到配置里。\n\n**取舍在哪？** 12 位十六进制只有 48 bit，100 万个键时按生日问题估算撞键概率约 0.18%；撞键的后果是「跳过，但产物是别人的」，比不命中危险得多，所以真实工具用 64~128 bit。行尾归一同理有成本：每读一个 CRLF 文件要多解一次码，4 个文件里只有 1 个是 CRLF 时可以忽略，把整个依赖目录纳入输入时就会压过收益。\n\n**边界：mtime 与 size 也是「输入指纹」的一种，但不是内容摘要。** `git checkout` 会把 mtime 刷成当前时间（内容没变、指纹变了，等于无谓重建）；把文件改成同样大小再改回来（内容变了又变回，指纹却不变，等于漏建）。内容哈希把这两个方向都堵住，代价是每次都要读全文。",
+      "code": "// MODEL ONLY: 输入指纹键的最小实现，不跑真实构建。\n// 实测（node v24.14.0）：4 个文件 156 KB、一次算键 4 次 sha256，base = 8268d0996a44；\n// 换声明顺序、把根设成 D:/proj 仍是同一个键；不设根、或 CRLF 不归一，\n// 同样的内容算出 e0b0cbca6a35 与 803fe468a99c —— 两个新键就是两次无谓重建。\nconst crypto = require(\"node:crypto\");\nconst h = (b) => crypto.createHash(\"sha256\").update(b).digest(\"hex\");\n\nfunction mk(name, kb) {                       // 造一个约 kb 大小的文本输入\n  let s = \"\";\n  while (s.length < kb * 1024) s += \"export const v_\" + name.replace(/\\W/g, \"_\") + \" = 1;\\n\";\n  return { path: \"src/\" + name, content: Buffer.from(s, \"utf8\") };\n}\nconst files = [mk(\"a.js\", 12), mk(\"b.js\", 18), mk(\"c.js\", 8), mk(\"lock.json\", 118)];\nconst kb = Math.round(files.reduce((s, f) => s + f.content.length, 0) / 1024);\n\nfunction keyOf(inputs, opt) {\n  const { root = \"\", eol = false } = opt || {};\n  const rows = inputs.map((f) => {\n    let p = root && f.path.startsWith(root) ? f.path.slice(root.length) : f.path;\n    p = p.replace(/\\\\/g, \"/\").replace(/^\\/+/, \"\");   // 分隔符与绝对前缀都归掉\n    const body = eol ? Buffer.from(f.content.toString(\"utf8\").replace(/\\r?\\n/g, \"\\n\")) : f.content;\n    return p + \":\" + h(body).slice(0, 12);\n  });\n  rows.sort();                                // 对「集合」求摘要，声明顺序不该进键\n  return h(Buffer.from(rows.join(\"\\n\"))).slice(0, 12);\n}\n\nconst base = keyOf(files);\nconst abs = files.map((f) => ({ ...f, path: \"D:/proj/\" + f.path }));\nconst crlf = files.map((f) => ({ ...f, content: Buffer.from(f.content.toString(\"utf8\").replace(/\\n/g, \"\\r\\n\")) }));\nconst table = [\n  [\"顺序换成 c,a,lock,b\", keyOf([files[2], files[0], files[3], files[1]]), base],\n  [\"绝对路径 + root\", keyOf(abs, { root: \"D:/proj/\" }), base],\n  [\"绝对路径无 root\", keyOf(abs), null],\n  [\"CRLF + 行尾归一\", keyOf(crlf, { eol: true }), base],\n  [\"CRLF 不归一\", keyOf(crlf), null],\n];\nconsole.log(\"输入 \" + files.length + \" 个文件 \" + kb + \" KB，一次算键 \" + files.length + \" 次 sha256\");\nconsole.log(\"base = \" + base + \"\\n\");\nfor (const [name, k, want] of table) {\n  const mark = want === null ? \"[diff]\" : k === want ? \"[SAME]\" : \"[DIFF]\";\n  console.log(mark.padEnd(8) + name.padEnd(20) + k);\n}\n",
+      "codeLang": "javascript",
+      "tips": [
+        "键要能跨机器复用：只写相对路径，分隔符统一为斜杠。",
+        "顺序无关是设计目标，不是巧合：glob 的枚举顺序在两个文件系统上本来就不一样。",
+        "行尾差异交给 `.gitattributes` 统一，别指望构建工具每次都替你归一。"
+      ],
+      "pitfalls": [
+        "把 `process.cwd()` 或绝对路径带进键：本地全命中，CI 全 miss。",
+        "以为 12 位十六进制够用：100 万个键时按生日问题估约 0.18% 会撞，撞了就是「跳过但产物是别人的」。",
+        "拿 mtime 当指纹：同内容换个时间会重建，同大小改回原样会漏建。"
+      ]
+    },
+    {
+      "title": "欠声明与过声明是两向失败：一个错在产物，一个错在时间",
+      "body": "**欠声明和过声明错的方向相反，代价也完全不对称。** 欠声明是：任务实际读了的文件没进清单。构建系统认为输入没变，跳过，产物陈旧，但退出码 0、日志干净、CI 是绿的——只有运行时才炸，通常是在线上。过声明是：清单里塞了不参与产物的东西，构建每次都判「变了」，于是白白重跑——正确但慢。第二个代码块用 9 次事件把两种代价都算出来：改 `src/a.js`、无改动、改测试、改 `src/b.js`、无改动、改锁文件、改 `src/c.js`、无改动、再改 `src/a.js`，其中真的改了输入的只有 5 次。全声明版本重建 5 次、跳过 4 次、陈旧 0 次；漏掉锁文件与 `src/c.js` 的版本重建 3 次，省下的 2 次全部来自「该重跑却没重跑」，而它 6 次命中里有 3 次交出的是旧产物；把产物 `dist/app.js` 也声明进来的版本重建 8 次、只跳过 1 次，退化成全量，成本从 6200 ms 涨到 9920 ms（按每次重建 1240 ms 折算）。\n\n**为什么欠声明更容易发生？** 因为任务读文件的方式不总是字面量：`fs.readFileSync(path.join(__dirname, \"../config.json\"))`、动态 `import()`、`process.env` 里藏的路径、生成器读模板目录，静态扫描全都抓不到。工具能替你做的只有两条路：要么在沙箱里跑、读到未声明的文件直接报错（Bazel 的做法，欠声明变硬错误），要么只做静态分析、把欠声明留成静默失败（npm 生态里多数工具的做法）。这就是 JS 项目里欠声明特别多的原因：它不报错。\n\n**两种失败怎么被发现？** 欠声明只能靠产物对比：同一份输入全量构建两次，产物 sha256 必须一致；或者把本次产物与上次比对，不同却没有任何任务重跑过，就是漏了。过声明靠命中率就能发现：连续两次无改动构建，第二次应当 100% 命中，没中说明清单里有东西在变。所以工程上的默认策略是**先多声明、再逐项收敛**：先保证正确，再拿命中率换时间；每删一项的依据是「删掉之后全量构建的产物 sha256 不变」，而不是「看起来没用」。\n\n**为什么不能自动全声明？** 那需要 strace 级别的运行时追踪，成本、可移植性、跨机器缓存三样都不划算。于是形成分工：工具负责算键和存记录，清单由人写；正确性靠产物对比兜底，性能靠命中率监控。这顺带解释了一个现象：多声明一个从不改变的输入几乎无害——键里只是多一项常量，命中次数不变；而多声明一个会变的输入，代价立刻兑现。",
+      "code": "// MODEL ONLY: 一个任务的增量判定器，不跑真实构建。\n// 任务真实读 4 个文件、写 dist/app.js；9 次事件里真的改了输入的只有 5 次。\n// 实测：full 重建 5 / 跳过 4 / 陈旧 0；under（漏 lock.json 与 src/c.js）重建 3，\n// 6 次命中里 3 次交的是旧产物；over-dist（连自己的产物也声明）重建 8，退化成全量。\nconst crypto = require(\"node:crypto\");\nconst h = (s) => crypto.createHash(\"sha256\").update(s).digest(\"hex\").slice(0, 12);\nconst pad = (s, n) => String(s).padEnd(n);\n\nconst TRUE_DEPS = [\"src/a.js\", \"src/b.js\", \"src/c.js\", \"package-lock.json\"];\nconst DECL = {\n  full: TRUE_DEPS,\n  under: [\"src/a.js\", \"src/b.js\"],\n  \"over-dist\": [...TRUE_DEPS, \"dist/app.js\", \"README.md\"],\n};\nconst EVENTS = [\"src/a.js\", null, \"tests/t.js\", \"src/b.js\", null, \"package-lock.json\", \"src/c.js\", null, \"src/a.js\"];\nconst disk = {};\nconst reset = () => Object.assign(disk, { \"src/a.js\": \"a1\", \"src/b.js\": \"b1\", \"src/c.js\": \"c1\",\n  \"package-lock.json\": \"lock1\", \"tests/t.js\": \"t1\", \"README.md\": \"r1\", \"dist/app.js\": \"\" });\nconst build = () => h(TRUE_DEPS.map((p) => disk[p]).join(\"|\"));   // 产物只取决于真实依赖\n\nfunction runWith(decl) {\n  reset();\n  let key = null, out = null, b = 0, s = 0, stale = 0;\n  for (const file of EVENTS) {\n    if (file) disk[file] += \"+\";\n    const k = h(decl.map((p) => p + \"=\" + h(disk[p])).sort().join(\"|\"));\n    if (k === key) { s += 1; if (out !== build()) stale += 1; continue; }\n    key = k; out = build(); disk[\"dist/app.js\"] = out; b += 1;\n  }\n  return { b, s, stale };\n}\n\nconst MS = 1240;   // 假设一次重建 1240 ms，只用来换算成本\nfor (const [name, decl] of Object.entries(DECL)) {\n  const r = runWith(decl);\n  console.log(pad(name, 11) + \"重建 \" + r.b + \" 跳过 \" + r.s + \" 陈旧 \" + r.stale + \" 成本 \" + r.b * MS + \" ms\");\n}\nconsole.log(\"\");\nconsole.log(\"full 的 5 次 = 事件里真的改了输入的 5 次；under 省下 2 次，代价是落后之后再也追不上\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "先多声明再收敛：删一项的依据是产物 sha256 不变，而不是「看起来无关」。",
+        "欠声明只能靠产物对比抓：同输入跑两次全量，产物必须逐字节一致。",
+        "过声明靠命中率抓：连续两次无改动构建，第二次必须 100% 命中。"
+      ],
+      "pitfalls": [
+        "把测试文件、README、CI 配置全塞进 inputs，以为「多声明没坏处」——只要它们会变，每次构建都要重跑。",
+        "以为动态 `import()` 读到的文件会被自动识别：静态扫描抓不到变量路径。",
+        "用「构建成功」证明增量是对的：陈旧产物的构建同样退出 0。"
+      ]
+    },
+    {
+      "title": "输入里混进易变目录：命中率归零，而且工具一声不响",
+      "body": "**易变目录的问题不是「判定错了」，恰恰是「判定对了」。** 第三个代码块里，任务 t4 声明 `src/` 与 `dist/` 两个 glob，而 `dist/` 里放的是各任务刚写出的产物。每次构建它都把上一轮的产物当成新输入读进来，键每次都变，命中率 0/6；同一批任务里只声明自己源文件的 t1、t3、t5、t7 各命中 5/6，t2、t6 因为源文件被改各命中 4/6。全员命中 28/42 对 31/42 看起来差别不大，但 t4 的 6 次构建 6 次白跑，按每次 1240 ms 算是 7440 ms——它和全量构建没有任何区别，而工具一声不响，因为它算出来的键确实变了。\n\n**为什么会自触发？** 产物的写者就是任务自己：这次写出去的 `dist/t4.js` 下次读回来，内容里带着上一轮键派生的值，于是「输入变了」永远成立。同类形态还有几种：`.git/index` 在 `git status` 时就变；`node_modules/.cache` 被别的工具写；日志文件每次构建追加一行；版本号文件在构建时被写入时间戳；最隐蔽的是产物里带构建时间，产物字节每次都不同，于是所有下游全部 miss。\n\n**代价还在判定这一侧。** t4 的 glob 展开出 17 条输入，其中 7 条是 dist 产物；只声明 `src/` 时是 10 条。多出来的 7 条不只要哈希，还要枚举目录、读文件头算摘要——判定本身变贵了，而省下的重建是 0。收益是负的：命中率收益 0，判定成本上升，缓存里还多出一堆永远命不中的条目。\n\n**取舍什么时候反转？** glob 本身没有错，错的是覆盖范围。它真正该覆盖的是「未来会新增的源文件」：今天只有 3 个 `src/*.js`，明天加了第 4 个，逐文件声明会漏、glob 不会。所以规矩是：glob 只指向只读的源码目录，并用排除规则挡住生成目录（`!dist/**`、`!**/*.log`、`!.git/**`）；需要上游产物时，声明上游任务声明的**那一个输出文件**，而不是它的目录。少数情况下目录里确实只有产物（比如 `gen/api/` 由代码生成器产出、再无他物），这时可以声明该目录，但要接受一个前提：任何新增文件都必须由上游先产出；前提不成立时，宁可用单文件声明加一份显式的清单文件。",
+      "code": "// MODEL ONLY: 7 个任务 × 6 次构建，比较 t4 声明「src/ + dist/」与只声明「src/」。\n// 实测：t4 命中 0/6 vs 3/6，全员命中 28/42 vs 31/42；t4 每次展开 17 条输入，\n// 其中 7 条是 dist 里自己刚写出的产物 —— 6 次构建 6 次白跑。\nconst crypto = require(\"node:crypto\");\nconst h = (s) => crypto.createHash(\"sha256\").update(s).digest(\"hex\").slice(0, 12);\nconst pad = (s, n) => String(s).padEnd(n);\nfunction experiment(declT4) {\n  const src = {}, dist = {};\n  for (let i = 1; i <= 7; i++) src[\"src/t\" + i + \".js\"] = \"task\" + i + \" v1\";\n  for (let i = 1; i <= 3; i++) src[\"src/shared\" + i + \".js\"] = \"shared\" + i + \" v1\";\n  const fs = () => ({ ...src, ...dist });\n  const keyOf = (decl) => {\n    const all = fs();\n    const entries = decl.flatMap((r) => Object.keys(all).filter((p) => p.startsWith(r)).sort());\n    return { k: h(entries.map((p) => p + \"=\" + h(all[p])).join(\"|\")), n: entries.length,\n      distN: entries.filter((p) => p.startsWith(\"dist/\")).length };\n  };\n  const task = (i, decl) => {\n    let rec = null;\n    return () => {\n      const r = decl ? keyOf(decl) : keyOf([\"src/t\" + i + \".js\"]);\n      if (r.k === rec) return { hit: true, ...r };\n      rec = r.k;\n      dist[\"dist/t\" + i + \".js\"] = \"task\" + i + \" out \" + h(r.k);\n      return { hit: false, ...r };\n    };\n  };\n  const tasks = [];\n  for (let i = 1; i <= 7; i++) tasks.push(task(i, i === 4 ? declT4 : null));\n  const hits = tasks.map(() => 0);\n  let last = null;\n  for (let b = 1; b <= 6; b++) {\n    if (b === 3) src[\"src/t2.js\"] += \" // edited\";\n    if (b === 5) src[\"src/t6.js\"] += \" // edited\";\n    tasks.forEach((run, i) => { const r = run(); if (r.hit) hits[i] += 1; if (i === 3) last = r; });\n  }\n  return { hits, last, total: hits.reduce((x, y) => x + y, 0) };\n}\nconst bad = experiment([\"src/\", \"dist/\"]);\nconst good = experiment([\"src/\"]);\nconsole.log(pad(\"t4 声明\", 16) + pad(\"t4 命中\", 10) + pad(\"全员命中\", 10) + \"t4 展开 / 其中 dist\");\nconsole.log(pad(\"src/ + dist/\", 16) + pad(bad.hits[3] + \"/6\", 10) + pad(bad.total + \"/42\", 10) + bad.last.n + \" / \" + bad.last.distN);\nconsole.log(pad(\"src/\", 16) + pad(good.hits[3] + \"/6\", 10) + pad(good.total + \"/42\", 10) + good.last.n + \" / \" + good.last.distN);\nconsole.log(\"\");\nconsole.log(\"t4 的 6 次构建 6 次白跑：省 0 ms，判定还要多哈希 \" + (bad.last.n - good.last.n) + \" 条输入\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "glob 只指向只读源码目录，用 `!dist/**` 这类排除规则挡住生成目录。",
+        "连续两次无改动构建必须 100% 命中，不是就说明清单里有东西在自触发。",
+        "产物里不要写构建时间戳，它会让所有下游每次都 miss。"
+      ],
+      "pitfalls": [
+        "把 `dist/`、`.git/`、`*.log` 纳入 inputs：判定没错，输入确实每次都变，于是增量收益归零。",
+        "以为命中率低是缓存坏了：先看清单里有没有目录在自触发。",
+        "用 glob 覆盖上游产物目录，代替「声明上游那一个输出文件」。"
+      ]
+    },
+    {
+      "title": "声明得沿任务图传：A 的产物和 A 的源文件不是一回事",
+      "body": "**任务图上的输入声明有两种写法，差别只在上游真的改了字节时才暴露。** 链是 A 压缩 → B 打包 → C 签名。B 可以声明 A 的产物 `dist/a.min.js`，也可以声明 A 的源文件 `src/a.js`；后者看起来「更根本」，其实是错的：A 的压缩级别从 6 改成 9 后，A 的产物字节变了，但 `src/a.js` 一个字符没动，B 的键不变，B 跳过，C 也跳过，签名继续覆盖旧包。第四个代码块的实测是：写产物的版本「首次 3 次 / 改级别 3 次 / 改注释开关 1 次」，累计重跑 7 次，末态漂移 0；写源文件的版本「首次 3 次 / 改级别 1 次 / 改注释开关 1 次」，累计重跑 5 次，末态漂移 1——漂移就是产物和「按当前 A 产物重算一遍」对不上。\n\n**为什么这个错法特别难抓？** 因为同一段代码的第二个实验里它完全正确：只翻转一个被压缩器丢掉的注释开关，A 重跑，但产物字节不变，两种写法的结果一模一样（都是 1 次重跑，漂移 0）。也就是说，只有当上游的产物字节真的变了，声明错误才会兑现；而「上游改动但产物不变」的情形在真实项目里占多数（改注释、改格式化、改不影响输出的配置），所以这套错误常常跑上几个月才在发版时炸。\n\n**传递还有另一个方向：什么时候应该允许它截断。** 内容哈希的好处正是「上游跑了但产物没变，下游可以不跑」——声明产物的写法天然具备这个能力，声明源文件的写法不具备。所以正确的组合是：B 声明 A 的产物（内容），并在 `dependsOn` 里声明「先跑 A」；B 不声明 A 的源文件，因为 A 的源文件已经通过 A 的键反映到 A 的产物里了。工具差异正在这里：涡轮类工具用 `dependsOn: [\"^build\"]` 只保证顺序，键仍要你写；Bazel 把 action 的 inputs 显式连到上游产物，漏声明直接构建失败。\n\n**工具链版本是最容易被忘掉的一项。** node 20 换到 22，`??=` 与 `Array.prototype.at` 的转译结果不同，而清单里只有 `src/**` 时键不变，产物不重建——它和上面的漂移是同一个机制：**输入的定义是「所有能改变产物字节的东西」，不是「我觉得重要的文件」**。把 `package-lock.json`（118 KB）纳入键是正收益，一次哈希的成本远小于一次重建；把整个依赖目录纳入键是负收益，依赖树的任何抖动都会让键变。所以正确做法是锁文件进键、目录不进键。\n\n**最后是性能上的反转。** 判定的开销也要算进去：10 个任务、判定 60 ms/个、重建 1240 ms/个时，全量 12400 ms，增量全命中 600 ms，增量赢一个数量级；但如果每个任务重建只要 40 ms，全量就变成 400 ms，反而比增量的 600 ms 快。所以小任务应该合并成一个任务再声明输入，而不是给每个 40 ms 的步骤都配一套键——声明的粒度本身就是取舍。",
+      "code": "// MODEL ONLY: A 压缩 -> B 打包 -> C 签名，比较 B 的两种声明写法。\n// 「漂移」= 产物与「按现在的 A 产物重算一遍」不一致：缓存说它还新，其实已经旧了。\n// 实测：output 3/3/1 累计 7 漂移 0；source 3/1/1 累计 5 漂移 1（三段 = 首次/改级别/改开关）。\nconst crypto = require(\"node:crypto\");\nconst h = (s) => crypto.createHash(\"sha256\").update(s).digest(\"hex\").slice(0, 12);\nfunction make(style) {\n  const src = { a: \"function alpha(){return 1}\", b: \"const beta = 2;\" };\n  const st = { keyA: \"\", keyB: \"\", keyC: \"\", outA: \"\", outB: \"\", runs: 0 };\n  const runA = (level, cfg) => {\n    const k = h(src.a + \"|L\" + level + \"|cfg\" + cfg);      // 配置进键：改配置 A 就得重跑\n    if (k === st.keyA) return false;\n    st.keyA = k;\n    st.outA = src.a.replace(/ /g, \"\") + \"|L\" + level;      // 但 cfg 只影响注释，被压掉了\n    st.runs += 1;\n    return true;\n  };\n  const runB = () => {\n    const decl = style === \"output\" ? st.outA : src.a;     // 两种写法的唯一差别\n    const k = h(decl + \"|\" + src.b);\n    if (k === st.keyB) return false;\n    st.keyB = k; st.outB = h(decl) + \"+\" + h(src.b); st.runs += 1;\n    return true;\n  };\n  const runC = () => {\n    const k = h(st.outB);\n    if (k === st.keyC) return false;\n    st.keyC = k; st.runs += 1;\n    return true;\n  };\n  const build = (level, cfg) => {\n    const before = st.runs;\n    runA(level, cfg); runB(); runC();\n    return st.runs - before;\n  };\n  const first = build(6, false), level = build(9, false), cfg = build(9, true);\n  const drift = st.outB === h(st.outA) + \"+\" + h(src.b) ? 0 : 1;\n  return { style, first, level, cfg, total: st.runs, drift };\n}\nfor (const style of [\"output\", \"source\"]) {\n  const r = make(style);\n  console.log(r.style.padEnd(7) + \"首次 \" + r.first + \" 改级别 \" + r.level + \" 改注释开关 \" + r.cfg\n    + \" 累计重跑 \" + r.total + \" 末态漂移 \" + r.drift);\n}\nconsole.log(\"只翻被压掉的注释开关时两种写法都是 1 次 —— 声明写错偏偏最不容易在这时暴露\");\nconsole.log(\"10 个任务：重建 1240 ms 时全量 12400 ms vs 增量 600 ms；重建 40 ms 时 400 ms vs 600 ms\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "下游声明上游的产物（内容），顺序交给 `dependsOn`；不要声明上游的源文件。",
+        "锁文件进键、依赖目录不进键：前者是常量级成本，后者会被依赖树抖动拖垮。",
+        "工具链版本（node、编译器）要么进键，要么写进文档，别默认它不变。",
+        "单个任务重建只要几十毫秒时，先合并任务再谈增量：判定开销可能比重建还大。"
+      ],
+      "pitfalls": [
+        "以为「上游跑了下游自然跟着跑」：`dependsOn` 只管顺序，键不会因此改变。",
+        "用源文件代替上游产物当输入：改上游配置时下游不重建，而且多数情况下不暴露。",
+        "把小任务切得极细：键的数量翻倍，判定开销压过省下的重建。"
+      ]
+    }
+  ]
+}

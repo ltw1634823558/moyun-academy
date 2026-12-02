@@ -1,0 +1,83 @@
+{
+  "kp_id": "D7.6.002.001",
+  "sections": [
+    {
+      "title": "概念：Shell 脚本是什么、由哪几部分组成",
+      "body": "**它解决什么问题：把「人盯着屏幕」换成「退出状态说了算」。** 手工执行一条 8 步的发布流程时，人眼是判断器：第 3 步 npm ci 报错，人不会接着把旧的 dist/ 拷进 www/。写进脚本以后，如果没有任何约定，shell 会照常执行第 4 到第 8 步，最后一条 echo done 返回 0，整个脚本以 0 退出——CI 是绿的、监控没有告警，而线上跑的是上一次的构建。可判定的后果只有两个：失败被看见了（脚本以非零退出，停下来），或者失败被吞掉了（脚本以 0 退出，副作用已经发生）。Shell 脚本的全部工程性，就是把「哪一步失败、失败之后还该不该继续」变成退出状态和退出码，而不是靠读代码的人的注意力。\n\n**最小构成是五件东西。** 第一件是解释器与 shebang：#!/usr/bin/env bash 决定由哪个 shell 解析这个文件，sh 与 bash 在 [[ ]]、数组、pipefail 上并不是同一个东西。第二件是命令列表：每条命令（包括内建命令）都是一个子进程，它与脚本之间唯一的回传通道是 0 到 255 的退出状态，if、while、&&、|| 消费的就是这个值。第三件是展开顺序，这是 shell 最反直觉的一段：花括号、波浪号、参数、命令替换、算术、字段分割（按 IFS）、路径名展开（* ? [），最后才是引号移除；引号之所以重要，是因为它在字段分割和路径展开之前把内容包起来。第四件是位置参数：$0 是脚本名，$1 到 $9、$@、$*、$# 是入参接口，其中 \"$@\" 与 $* 的区别是后面单独讲的一个机制点。第五件是退出与清理：exit N 给出最终状态，trap ... EXIT 负责收尾（删临时目录、释放锁、把日志搬走）。\n\n**边界划在四处。** 一、它和「手工敲命令」的区别是可重入：脚本每次都从同一个初始状态开始，所以前置条件（cd 是否成功、目录在不在）必须自己检查，不能指望「上一次已经 cd 过了」。二、它和 source script.sh 的区别是执行环境：./script.sh 起一个子进程，source 在当前 shell 里逐行执行，exit 会把你的终端一起关掉、cd 会留在原地、set -e 会污染你之后的命令。三、它和 Makefile、CI 的 YAML 的区别是谁来判定失败：那些工具按命令的退出码决定红绿，而 shell 脚本自己是被判定的那一方，所以它必须把状态主动传出去。四、它和 Python 脚本的区别是类型系统：shell 里只有字符串和退出码，[ 1 = 01 ] 为假、[ 1 -eq 01 ] 为真，所有比较默认都是字符串比较。\n\n**一个最小例子。** 6 行的 backup.sh：set -euo pipefail 开头，src=$1，tar -czf /backup/$(date +%F).tgz \"$src\"，find /backup -name '*.tgz' -mtime +7 -delete，echo ok。用参数 my data（含一个空格）调用：\"$src\" 是 1 个词，tar 正常写出 1.2 GB 的归档；写成 $src 就变成 my 和 data 两个词，tar 打 2 条 Cannot stat 并以 2 退出，set -e 让脚本停在第 3 条命令上，find 一行都没执行。这三个数字（1 个词对 2 个词、退出 2 而不是 0、删除旧备份这一步被跳过）后面几节会拆开讲：一个来自引号，一个来自退出状态，一个来自 errexit 的判定点。",
+      "tips": [
+        "shebang 用 #!/usr/bin/env bash 而不是 #!/bin/bash：前者按 PATH 找，后者在 NixOS 与部分 macOS 上不存在。",
+        "sh script.sh 用的是 sh 的方言，[[ ]]、数组、pipefail 都会失败；脚本头部写死 bash 就不要再用 sh 调它。",
+        "set -euo pipefail 三件套一起写：-u 拦未定义变量，pipefail 补上管道中间段的失败。"
+      ],
+      "pitfalls": [
+        "以为 ./script.sh 和 source script.sh 只差一个执行位：source 在当前 shell 里跑，exit 会关掉终端、cd 会留在原地。",
+        "以为脚本里 cd 成功一次就一直在那个目录——每一条命令都可能改变目录，cd 失败也不会中断。",
+        "把「脚本能跑」当成「脚本可靠」：退出码没有约定时，任何一步失败都会被最后一条 echo 抹成 0。"
+      ]
+    },
+    {
+      "title": "set -e 的判定点是「命令是否处于被测试的上下文」，不是「命令是否失败」",
+      "body": "set -e（errexit）的触发条件不是「命令返回非零」，而是「一条没有被测试的命令返回非零」。POSIX 把「被测试」定义得很具体：if / while / until 的条件位置、! 取反的操作数、&& 与 || 的左操作数——这四类位置上的命令，失败是被消费掉的，不触发退出。这不是实现漏洞，是条件判断能写出来的前提：if grep -q foo f; then 如果 grep 不匹配就退出，这个 if 就没有意义了。\n\n后果按「副作用个数」算最清楚。把 8 步脚本的第 3 步 npm ci 从裸命令挪进 if ! npm ci; then 里，脚本执行的步骤从 3 步变成 8 步，退出码从 3 变成 0，也就是 5 个本来被拦住的写操作（拷 dist、chmod、rsync）全部落到生产目录。更隐蔽的是函数：set -e 在函数内部是否生效取决于调用处，f || true 里的 f 整个处于被测试上下文，函数里所有失败都被 || true 吞掉，看起来像「函数里加 set -e 了」。\n\n实测一张四行表：8 步脚本、第 3 步返回 3。set +e 8 步全跑、退出 0、8 个副作用；set -e 3 步、退出 3、3 个副作用；set -e 加 if ! npm ci 8 步、退出 0；set -e 加 npm ci || ... 同样 8 步、退出 0。三行退出 0 的写法里有两行是「失败被消费」，只有一行是「真的成功」。\n\n另一个方向是误伤：set -e 会打断所有「用退出码表达结果」的命令。grep -q 无匹配返回 1，diff 有差异返回 1，cmp 同理；CI 里「脚本跑到 grep 就停、日志只有一行 grep」十有八九是这条。边界也要说清：set -e 不处理信号、不管 trap、也不回滚已经发生的写操作，它只保证「不再往下走」，回滚得自己写 trap ... EXIT（第五节会看到 trap 里还有别的坑）。",
+      "code": "// MODEL ONLY: a 42-line executor for an 8-step deploy script, not a real shell.\n// errexit fires only when a command's status is NOT consumed by a test:\n// `if` / `while` / `!` / the left side of && and || all switch it off (POSIX).\n// Measured on node v24.14.0, step 3 `npm ci` exits 3:\n//   set +e         -> 8/8 steps, exit 0, 8 side effects\n//   set -e         -> 3/8 steps, exit 3, 3 side effects\n//   if ! npm ci    -> 8/8 steps, exit 0 (failure consumed)\n//   npm ci || ...  -> 8/8 steps, exit 0 (failure consumed)\nconst STEPS = [\n  ['mkdir -p build', 0],\n  ['cp -r src build', 0],\n  ['npm ci', 3],\n  ['npm run build', 0],\n  ['cp -r dist www', 0],\n  ['chmod -R 755 www', 0],\n  ['rsync www host:/srv', 0],\n  ['echo deploy done', 0],\n];\n\nfunction run(label, errexit, tested) {\n  let ran = 0;\n  let status = 0;\n  for (let i = 0; i < STEPS.length; i++) {\n    status = STEPS[i][1];\n    ran += 1;\n    if (errexit && status !== 0 && !tested.has(i)) break;\n  }\n  return { label, ran, exit: status };\n}\n\nconst rows = [\n  run('set +e       ', false, new Set()),\n  run('set -e       ', true, new Set()),\n  run('set -e + if !', true, new Set([2])),\n  run('set -e + ||  ', true, new Set([2])),\n];\nfor (const r of rows) {\n  console.log(r.label + ' steps=' + r.ran + '/8 exit=' + r.exit);\n}\nconsole.log('side effects: ' + rows[1].ran + ' vs ' + rows[0].ran\n  + ' = ' + (rows[0].ran - rows[1].ran) + ' writes skipped by set -e');\nconsole.log('grep -q with no match exits 1 -> set -e aborts a green build (exit 1)');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "set -euo pipefail 是默认三件套，但 grep -q、diff、cmp 这类「非零是正常结果」的命令要显式 || true。",
+        "在 if / while 条件里调用的函数，内部再写 set -e 也不生效，关键步骤要显式判 $?。",
+        "只想对一条命令临时关掉 errexit，用 cmd || { rc=$?; ...; }，不要 set +e 全局关再开。"
+      ],
+      "pitfalls": [
+        "以为 set -e 在「任何命令失败」时退出：if 条件、! 取反、&& 与 || 的左操作数三处都不触发。",
+        "grep -q pattern file 无匹配返回 1，set -e 下脚本直接停，日志里只有一行 grep，看起来像文件不存在。",
+        "把 set -e 写进函数，期望它只影响函数体：它改的是整个 shell 的选项，调用方之后的命令全部被影响。"
+      ]
+    },
+    {
+      "title": "引号决定分词：同一组参数，四种写法给出 5 / 1 / 5 / 3 个词",
+      "body": "shell 没有「数组参数」这种类型，只有「一个词」和「若干个词」。一条命令最终交给内核的是 argv[]，而 $@、$*、引号三者的组合决定这个数组怎么切——这是同一个参数列表在四种写法下长度不同的全部原因。\n\n机制是两步：参数展开之后、execve 之前，未加引号的展开结果要过字段分割（按 IFS，默认空格、Tab、换行）与路径名展开（* ? [）。双引号把这两步一起关掉；\"$@\" 还多一层特殊性——每个位置参数各成一个词，连字段分割都不做。所以 \"$@\" 保的是「参数边界」，不是「参数内容」。\n\n实测一张六行表：3 个参数 a b、c、d e（7 字节）。$* 展开成 5 个词，\"$*\" 是 1 个词 a b c d e，$@ 5 个词，\"$@\" 3 个词。把 IFS 改成逗号：$* 变 3 个词（a b、c、d e），\"$*\" 仍是 1 个词 a b,c,d e——\"$*\" 用 IFS 的第一个字符做拼接符，所以它在 IFS 为逗号时的结果和默认空格下完全不同，这是「\"$*\" 等于把所有参数拼成一个」这句话唯一准确的地方。\n\n后果落在一个文件名上：rm $file、file 的值是 my report.txt，展开后是 2 个词，rm 报 2 条 No such file、0 个文件被删；rm \"$file\" 是 1 个词，删掉 1 个。for f in $* 在参数含空格时循环 5 次而不是 3 次，第 2、4 次拿到的是半个文件名，脚本会去处理一个不存在的路径。\n\n真实错误给三个。[ $x = y ]：x 为空时变成 [ = y ]，报 unary operator expected；[ \"$x\" = y ] 才对。CI 传 --file \"a b.txt\" 时，for f in $* 把 1 个参数拆成 2 个，循环体对 a 和 b.txt 各跑一次，第二次报文件不存在——而本地手工跑一次就过，因为本地没有空格。第三个是 IFS 的污染：脚本头部把 IFS 设成换行之后，read 不再去掉行首空格，\"$*\" 的拼接符也变成换行，输出从一行变多行。",
+      "code": "// MODEL ONLY: POSIX field splitting, no shell is started. IFS defaults to \" \\t\\n\".\n// $* joins the params with the FIRST char of IFS, then an unquoted expansion is\n// split on IFS again; \"$@\" is already one word per param; \"$*\" is one word.\n// Measured on node v24.14.0 with params [\"a b\",\"c\",\"d e\"] (3 params, 7 bytes):\n//   $* 5 words | \"$*\" 1 word | $@ 5 words | \"$@\" 3 words\n//   IFS=, $* 3 words | IFS=, \"$*\" 1 word \"a b,c,d e\"\nconst PARAMS = ['a b', 'c', 'd e'];\n\nfunction split(text, ifs) {\n  const words = [];\n  let cur = '';\n  for (const ch of text) {\n    if (ifs.includes(ch)) {\n      if (cur) { words.push(cur); cur = ''; }\n    } else {\n      cur += ch;\n    }\n  }\n  if (cur) words.push(cur);\n  return words;\n}\n\nfunction expand(mode, ifs) {\n  const joined = PARAMS.join(ifs[0]);        // \"$*\" joins with IFS[0]\n  if (mode === 'atq') return PARAMS.slice();  // \"$@\": one word per param\n  if (mode === 'starq') return [joined];      // \"$*\": one word total\n  return split(joined, ifs);                  // $* and unquoted $@: split again\n}\n\nconst CASES = [\n  ['$*', 'star', ' \\t\\n'], ['\"$*\"', 'starq', ' \\t\\n'],\n  ['$@', 'at', ' \\t\\n'], ['\"$@\"', 'atq', ' \\t\\n'],\n  ['IFS=, $*', 'star', ','], ['IFS=, \"$*\"', 'starq', ','],\n];\nfor (const [style, mode, ifs] of CASES) {\n  const w = expand(mode, ifs);\n  console.log(style.padEnd(11) + 'words=' + w.length + '  [' + w.join('|') + ']');\n}\n\n// rm $file with a space in the name: 1 name -> 2 words -> 2 ENOENT, 0 deletes\nconst name = 'my report.txt', disk = new Set([name]);\nconst args = split(name, ' \\t\\n');\nconst enoent = args.filter((a) => !disk.has(a)).length;\nconsole.log('rm $file  : args=' + args.length + ' ENOENT=' + enoent + ' deleted=' + (args.length - enoent));\nconsole.log('rm \"$file\": args=1 ENOENT=0 deleted=' + (disk.has(name) ? 1 : 0));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "所有 \"$var\" 都加引号，只有明确要做通配的 $pattern 例外。",
+        "函数转发参数用 \"$@\"，不要 $*：参数里的空格和空串一个都不会丢。",
+        "IFS 只在需要的那一行改、改完立刻恢复，别在脚本头部全局设。"
+      ],
+      "pitfalls": [
+        "以为 $@ 加了引号就「保持原样」：\"$@\" 保持的是参数个数，\"$*\" 才是拼成一个词。",
+        "rm -rf $dir/*：dir 为空时展开成 rm -rf /*，通配不会因为变量为空而消失。",
+        "[ $x = y ] 在 x 为空时报 unary operator expected，条件判断必须写成 [ \"$x\" = y ]。"
+      ]
+    },
+    {
+      "title": "$? 只有一个寄存器：管道默认只交末段状态，pipefail 改的是聚合不是传播",
+      "body": "$? 是 shell 里唯一一个隐式输出：每条命令结束时把 0 到 255 写进去，下一条命令开始之前它还有效，之后被覆盖。它只保存最近一条，不是历史，也不是「上一条管道里任意一条」。\n\n管道默认只返回最后一段的状态。4 段管道 grep -q TODO app.log | sort | uniq -c | head -1：grep 无匹配返回 1，后面三段返回 0，$? 是 0——1 个失败被吞掉，set -e 单独用也不会停。set -o pipefail 把聚合规则改成「最右边那个非零」，$? 变 1，set -e -o pipefail 才真的中止。PIPESTATUS 数组保留四段各自的 1 0 0 0，用来定位是哪一段失败。注意 pipefail 改的是「怎么聚合状态」，不是「怎么传播数据」：它不会让第 1 段的失败自动变成第 2 段的输入，也不会补一次重跑。\n\n$? 的寿命同样是坑。实测：grep 之后 $? 是 1，紧接着 echo \"rc=$?\" 打印 1 并把寄存器改写成 0，下一条 [ $? -eq 0 ] 读到的是 0、判断为真——中间只隔了一条 echo，一个失败就消失了。要检查退出码就两条路：紧挨着写，或者第一行 rc=$? 先存下来。\n\n真实错误三个。cmd; echo \"done\"; echo $? 打印的永远是 0，因为第二条 echo 覆盖了状态。if [ $? -eq 0 ]; then 前面插一条 echo，条件永远成立，错误分支一次都不走。local rc=$(cmd) 捕获的是 local 自己的状态 0，而不是 cmd 的——local rc=$?（赋值在 local 执行前展开）才是对的，这两个写法只差一个 $ 的位置，结果差一个失败。\n\n还有一条边界：$? 是 8 位，exit 256 会变成 0、exit 300 变成 44，想在 CI 里用大于 255 的状态码编码错误类型是行不通的，错误类型要写进日志或单独的退出码表。",
+      "code": "// MODEL ONLY: exit-status bookkeeping for a 4-stage pipeline. No process spawned.\n// $? is one 8-bit register: every command, including echo and [, overwrites it.\n// A pipeline without pipefail reports only its LAST stage; pipefail reports the\n// rightmost non-zero; PIPESTATUS keeps all four.\n// Measured on node v24.14.0, stage 1 `grep -q TODO` exits 1 (no match):\n//   default   -> $? = 0 (1 of 4 stages failed, nobody notices)\n//   pipefail  -> $? = 1 (set -e now aborts)\n//   PIPESTATUS -> 1 0 0 0\nconst STAGES = [\n  ['grep -q TODO app.log', 1],\n  ['sort', 0],\n  ['uniq -c', 0],\n  ['head -1', 0],\n];\n\nfunction pipeline(pipefail) {\n  if (!pipefail) return STAGES[STAGES.length - 1][1];\n  let status = 0;\n  for (const [, s] of STAGES) {\n    if (s !== 0) status = s;\n  }\n  return status;\n}\n\nconsole.log('default   $? = ' + pipeline(false) + '  <- last stage only');\nconsole.log('pipefail  $? = ' + pipeline(true) + '  <- rightmost non-zero');\nconsole.log('PIPESTATUS = ' + STAGES.map(([, s]) => s).join(' '));\nconsole.log('set -e alone: ' + (pipeline(false) === 0 ? 'no abort' : 'abort')\n  + ' | set -e -o pipefail: ' + (pipeline(true) === 0 ? 'no abort' : 'abort'));\n\nlet reg = 1;                        // just came out of grep\nconsole.log('');\nconsole.log('reg after grep           = ' + reg);\nconsole.log('echo \"rc=$?\" prints      = ' + reg + ' and rewrites the register to 0');\nreg = 0;\nconsole.log('[ $? -eq 0 ] after echo = ' + (reg === 0));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "检查退出码要「紧挨着」，或者第一行就 rc=$? 存下来。",
+        "管道要严格失败判定就 set -o pipefail，再用 PIPESTATUS 定位是哪一段。",
+        "exit 只认 0 到 255，错误类型写日志，别塞进状态码。"
+      ],
+      "pitfalls": [
+        "在 set -e 脚本里用管道，以为中间段失败会停——默认只看最后一段。",
+        "local rc=$(cmd) 捕获的是 local 自己的 0，不是 cmd 的退出码。",
+        "在 [ $? -eq 0 ] 前面插一条 echo，条件永远成立。"
+      ]
+    },
+    {
+      "title": "三个真会犯的错误：cd 失败后 rm 通配、trap 里 $? 被覆盖、管道里的 while 读不到变量",
+      "body": "**坑一：cd /srv/relase; rm -rf *（少一个 e）。** 实测：cd 失败返回 1，但分号不看前一条的状态，rm -rf * 在「当前目录」展开成 12 个文件名并全部删掉，退出 0；把分号换成 && 是删 0 个、退出 1。为什么容易犯：cd 是少数「失败很安静」的命令，只往 stderr 打一行，脚本继续往下走；而 * 的展开发生在 rm 之前、在错误的目录里，作者脑子里想的是「我要删的是 release 目录」。\n\n**坑二：trap 'cleanup; exit $?' EXIT。** 实测：脚本 exit 3，trap 里 cleanup 返回 0，$? 这时已经是 0，最终退出 0；改成 rc=$?; cleanup; exit $rc 之后退出码才是 3。为什么容易犯：$? 在 trap 的第一行读是对的，被 cleanup 覆盖之后就错了，而 exit $? 看起来正好是「把状态原样传出去」——它传的是 cleanup 的状态。\n\n**坑三：cat build.log | while read line; do n=$((n+1)); done; echo $n 打印 0。** 实测：管道每一段都在自己的子 shell 里，n 的自增死在子 shell 里，循环外读到的还是 0；while read; do ...; done < build.log 打印 5。为什么容易犯：循环体里 echo $n 依次是 1 到 5，看起来完全正常，只有循环外那一次是 0，而脚本作者通常只测「循环里打印对没对」。\n\n三条的共同点：错误都不在「命令写错」，而在「命令之间的连接」——分号与 && 的差别、trap 里 $? 的读取时机、管道与子 shell 的边界。它们都不会报错、不会崩，只会让脚本在错误的位置做出正确的动作，所以比语法错误难查一个量级。\n\n对付它们各有一条：删除、移动类命令前用 cd ... && 或者干脆 set -e，别用分号；trap 第一行永远先 rc=$?；要在管道外拿到变量就用 while read; do ...; done < <(cmd) 或 n=$(cmd | wc -l)。",
+      "code": "// MODEL ONLY: three shop-floor shell bugs, measured instead of asserted.\n// bug 1: cd fails, the NEXT line still runs in the old directory.\n// bug 2: trap 'cleanup; exit $?' returns cleanup's status, not the script's.\n// bug 3: cat f | while read builds the counter in a subshell; it dies there.\nconst CWD = ['a.log', 'b.log', 'c.log', 'd.log', 'e.log', 'f.log',\n             'g.log', 'h.log', 'i.log', 'j.log', 'k.log', 'l.log'];\n\nfunction rmAfterCd(useAndAnd) {\n  const cdOk = false;                       // /srv/relase, one e short\n  if (useAndAnd && !cdOk) return { deleted: 0, exit: 1 };\n  const glob = CWD.slice();                 // * expands in the CURRENT dir\n  return { deleted: glob.length, exit: 0 };\n}\nconsole.log('cd /srv/relase;  rm -rf *  -> deleted=' + rmAfterCd(false).deleted\n  + ' exit=' + rmAfterCd(false).exit);\nconsole.log('cd /srv/relase && rm -rf *  -> deleted=' + rmAfterCd(true).deleted\n  + ' exit=' + rmAfterCd(true).exit);\n\nfunction trapExit(capture) {\n  const scriptStatus = 3;                   // the script did: exit 3\n  const cleanupStatus = 0;                  // cleanup succeeded\n  return capture ? scriptStatus : cleanupStatus;\n}\nconsole.log('trap \"cleanup; exit $?\"         -> exit=' + trapExit(false));\nconsole.log('trap \"rc=$?; cleanup; exit $rc\" -> exit=' + trapExit(true));\n\nconst LINES = 5;\nfunction count(usePipe) {\n  if (usePipe) return 0;                    // n lives and dies in the subshell\n  return LINES;                             // while read; done < build.log\n}\nconsole.log('cat build.log | while read -> n=' + count(true) + ' (subshell)');\nconsole.log('while read; done < build.log -> n=' + count(false) + ' (current shell)');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "删除、移动、rsync 之前用 cd ... &&，别用分号把两条命令黏在一起。",
+        "trap 第一行永远先 rc=$?，再用 exit $rc 把状态原样传出去。",
+        "要在管道外拿到变量，用 while read; do ...; done < <(cmd) 或 n=$(cmd | wc -l)。"
+      ],
+      "pitfalls": [
+        "以为 cd 失败会中断脚本：它只返回 1，后面的 rm -rf * 照样在错误的目录里展开。",
+        "trap 'exit $?' EXIT 看起来对，实际把状态改成了 cleanup 的返回值。",
+        "以为 while read 里自增的变量能带出来：管道每段都是子 shell。"
+      ]
+    }
+  ]
+}

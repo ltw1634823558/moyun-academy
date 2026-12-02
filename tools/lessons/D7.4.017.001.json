@@ -1,0 +1,84 @@
+{
+  "kp_id": "D7.4.017.001",
+  "sections": [
+    {
+      "title": "概念：渐进式交付是什么、由哪几部分组成",
+      "body": "**它解决什么问题：把「一次上线」拆成两个可以分开操作的动作。** 没有它，代码从合并到全量可见只有一个整版回滚可以用来止损，而这个止损点有三个可判定的后果：一、回滚的最小单位是**一次部署**，同一次发布里 12 个提交只要有 1 个出问题，另外 11 个无关改动跟着一起下；二、回滚有不可逆的部分——已经执行的 `DROP COLUMN`、已经覆写的回填数据，把旧版本部署回去也读不回来，只能前滚修复；三、回滚要重启容器，96 个容器各断 30 秒，在途请求直接变成错误。渐进式交付只做一件事：**部署与发布解耦**——制品先上机器（deploy），此时全部用户仍是旧行为；再用一条开关决定哪些请求走新路径（release/enable）。开关在运行时可改，于是止损从「重新铺一遍 16.78 GB 的镜像」变成「改一条 96 字节的记录」。\n\n**最小构成是四件，缺一件就不叫渐进式交付。** 一、**制品与部署管道**：把同一份不可变制品（immutable artifact，内容哈希命名的镜像）铺到全部实例，此刻新旧代码同时在同一批机器上，新代码还没有任何请求入口。二、**开关存储与求值器**：一个 flag key、一组目标规则（targeting，按 uid 分桶，或按租户、地域、内部账号白名单）、一个百分比、一个**默认值**，以及本地求值缓存（TTL）。求值器必须是**纯函数**——同样的 (uid, flag, 版本) 给出同样的答案，且不查网络。三、**发布编排器**：把百分比从 1% 推到 5%、25%、100%，每一档停留一个**观察窗**，按错误率、p95、业务指标决定继续、暂停还是关掉。四、**观测与自动回退**：每档的 SLI 与阈值，越界就把开关打回 off。第四件最常被漏掉，可它才是「渐进」成立的原因——没有观察窗，阶梯只是慢一点的整版发布，事故率一点没降。\n\n**边界要划在四处。** 一、渐进式交付**不是蓝绿部署**：蓝绿是两套完整环境加一次路由或 DNS 切换，粒度就是 100%，回退等于把流量切回去；渐进式交付的粒度是「一条判定」，可以只影响 1% 的用户，而且新老两条路径在同一批实例上并存。二、**不是金丝雀发布**：金丝雀按实例或流量比例切，同一个用户可能这一请求落新侧、下一请求落老侧；开关按 uid 分桶，能保证一个用户一侧到底。三、**不是 A/B 实验**：实验要有对照组、样本量与统计功效，回答的是「哪个版本更好」；开关只回答「现在要不要给所有人」。四、最容易混的是三个词：**部署**是制品在机器上，**发布**是代码对用户可见，**启用**是这条判定为真；三者可以相隔几天。还有一条常被认错：**开关不是配置中心**——配置改的是参数值（超时、限额），开关改的是「走哪一条代码路径」，前者不需要删分支，后者必须删。\n\n**最小例子。** 一个 480 QPS 的服务，周三 14:00 把新路径开到 25%（按 uid 分桶，10000 个用户里 2495 个在内），观察窗里错误率从 0.2% 爬到 1.9%，越过 1% 的阈值。值班同学把 flag 置为 off：96 字节的记录推到 96 个实例，重启容器 0 个，正在处理的请求不受影响，下一次求值起那 2495 个用户回到旧路径。同一时刻若改走整版回滚：重拉 16.78 GB 镜像、重启 96 个容器、193 步操作，其中 2 条迁移不可逆——一次 20 秒内的止损，对上一次以十分钟计、还可能修不干净的止损。这个对比里代码一行没改，变的只是「要移动多少状态」。",
+      "tips": [
+        "部署、发布、启用是三件事：制品上了机器不等于用户看得见，用户看得见不等于这条判定为真。",
+        "开关求值写成本地纯函数，远程状态只负责异步刷新；任何「每个请求查一次配置中心」的实现都会把配置故障放大成业务故障。",
+        "默认值永远指向旧路径；运维型 kill switch 是反向的，它默认就关掉被保护的功能，两类不要共用一张表。",
+        "观察窗没有阈值和 SLI，阶梯就只是慢一点的整版发布，事故率一点没降。"
+      ],
+      "pitfalls": [
+        "把渐进式交付当成蓝绿部署：粒度是 100%，回退还是切流量，1% 用户的隔离能力一点没有。",
+        "以为开关是配置项：配置改参数值，开关改代码路径，前者不需要删分支，后者全量后必须删。",
+        "只做「先部署不启用」，却没有任何观察窗与自动回退，等于把一次事故变成一次延迟发生的事故。"
+      ]
+    },
+    {
+      "title": "关开关比回滚快，是因为要移动的状态量差 1955157 倍",
+      "body": "「止损快」不是口号，是可以算的量：**恢复时间约等于需要改写的状态量除以系统并行改写它的速度**。回滚整版把「全部实例上的制品」当作状态：96 个容器、三个镜像合计 16.78 GB 要重新拉取，每个容器还要过一遍 readiness probe（就绪探针），期间 30 秒不接新请求，合计 2880 个容器秒的容量从池子里消失，193 步操作。关一个开关把状态缩到「一条布尔」：96 字节的 JSON 记录扇出到 96 个实例（9216 字节），容器重启 0 次，在途请求完全不受影响——状态量差 1955157 倍。\n\n为什么差这么多，值得拆开看。镜像拉取受带宽约束，96 个容器同时拉会把 registry 打满；容器重启要经历进程冷启动、连接池重建、JIT 预热，这三件事都不是「平均分摊」的；而开关的生效点在**求值点**上，只影响下一次判定，已经在执行的请求跑完就完了。所以「关开关比回滚快」不是运维习惯问题，是两者的状态集合大小不同。\n\n三处反转，踩过才知道。一、**已经产生的副作用开关管不了**：那 2 条不可逆迁移（删列、覆写回填）已经把数据改了，关开关只是让新代码不再走，旧代码读到的数据仍然是坏的——这种事故只能前滚修复，开关只能止血、不能复原。二、**变更在初始化路径上时开关来不及**：连接池参数、序列化器注册、全局中间件顺序，这些在进程启动时执行一次，开关求值发生在它们之后，此时唯一的办法是重启或回滚。三、**资源型故障关开关没用**：线程泄漏、fd 泄漏、内存持续增长，把流量切回旧路径也不释放已经泄漏的资源。判据收敛成一句话：**变更的副作用可撤销、且生效点在单次请求内**，才轮得到开关；否则老老实实回滚或前滚。\n\n还有一个反直觉的代价：回滚是「整版」的，一次发布里 12 个提交会一起被撤回，另外 11 个已经验证过的改动跟着下——这正是团队宁可关开关也不愿回滚的真实原因之一。所以「快」有两层：一层是字节数和容器重启数，一层是爆炸半径，两层都指向同一个设计：把可见性做成一个可以单独翻转的开关，而不是一次性的版本切换。",
+      "code": "// 两条恢复路径的「状态改动量」：回滚整版 vs 关一个开关\n// 输入是声明常量，输出是从它们算出来的计数，不靠计时、不靠估\n// 实跑(node v24)：96 容器 / 16.78 GB / 9216 B / 2880 容器秒 / 1955157 倍\nconst MB = 1024 * 1024;\n\nconst SVC = [\n  { name: 'api',    replicas: 40, imageMB: 180 },\n  { name: 'worker', replicas: 32, imageMB: 240 },\n  { name: 'web',    replicas: 24, imageMB: 96  },\n];\nconst FLAG_RECORD = 96;              // 一条开关记录的 JSON 字节数\nconst DRAIN_S = 30;                  // 容器重启期间不接新请求的秒数\nconst MIGRATIONS = [\n  { id: 'add orders.status',      reversible: true  },\n  { id: 'drop orders.legacy_id',  reversible: false },  // 列已删，回滚版本也读不回来\n  { id: 'backfill orders.region', reversible: false },  // 数据被覆写，回不去旧值\n];\n\nconst containers = SVC.reduce((n, s) => n + s.replicas, 0);                 // 96\nconst pullBytes  = SVC.reduce((n, s) => n + s.replicas * s.imageMB * MB, 0);\nconst reversible = MIGRATIONS.filter((m) => m.reversible).length;           // 1\nconst blocked    = MIGRATIONS.length - reversible;                          // 2\n\nconst rollSteps  = containers * 2 + reversible;   // 停机 + 启动 + 可逆迁移 = 193\nconst deadCap    = containers * DRAIN_S;          // 回滚期间丢掉的容器秒 = 2880\nconst flagFanout = containers * FLAG_RECORD;      // 每实例收到同一条记录 = 9216 B\nconst killSteps  = containers;                    // 只重读配置，不重启 = 96\n\nconsole.log('rollback: push ' + (pullBytes / MB / 1024).toFixed(2) + ' GB, restart ' + containers + ' containers');\nconsole.log('rollback: ' + rollSteps + ' steps, ' + deadCap + ' container-seconds off the pool');\nconsole.log('rollback: ' + blocked + ' migration(s) cannot go back -> roll forward instead');\nconsole.log('kill    : fanout ' + flagFanout + ' B (' + FLAG_RECORD + ' B x ' + containers + '), restarts 0');\nconsole.log('kill    : ' + killSteps + ' config rereads, in-flight requests untouched');\nconsole.log('state moved: ' + (pullBytes / flagFanout).toFixed(0) + 'x less on the switch path');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "把「要改写的状态量」写进复盘：镜像字节数、容器重启数、容器秒、不可逆迁移条数，这四个数决定止损上限。",
+        "判定顺序是先看副作用能不能撤销、生效点是否在单次请求内，再决定关开关还是回滚，不要凭感觉。",
+        "一次发布装 12 个提交时，回滚的代价里还有 11 个已经验证过的改动，这笔账要在发布规范里写清。"
+      ],
+      "pitfalls": [
+        "以为关掉开关就撤销了事故：删列、覆写回填这类迁移已经改了数据，开关只能止血，修不了数据。",
+        "在初始化路径上做灰度（连接池、序列化注册、中间件顺序），开关求值发生在它们之后，根本来不及。",
+        "资源型故障（线程、fd、内存泄漏）先想着关开关，切回旧路径也不释放已经泄漏的资源。"
+      ]
+    },
+    {
+      "title": "谁受影响必须是纯函数：随机采样让 1676 人次在档位之间回退",
+      "body": "渐进式交付里「谁受影响」必须是一个**纯函数**：`bucket(uid, salt) < pct`。一旦在请求路径上写 `Math.random() < pct`，档位就从「集合」退化成「概率」，后面所有结论都不再成立。\n\n实测两组对照（10000 个用户，阶梯 1% → 5% → 25% → 50% → 100%）：确定性哈希下各档人数是 94 / 497 / 2495 / 5022 / 10000，跨 4 个档位「先开后关」的回退人次是 **0**；同样的阶梯换成每请求随机采样，回退人次是 **1676**。这 1676 人次不是体验瑕疵，是数据一致性问题：新路径往往写新表或新字段，回退之后同一个用户的一半请求写新表、一半写旧表，事后对账对不出来。\n\n同一档位内的抖动更隐蔽：5% 档、同一用户连发 10 个请求，随机采样下有 **40.13%** 的概率「两条路径都走过」（1 减 0.05 的 10 次方再减 0.95 的 10 次方）。这就是「用户说功能一会儿有一会儿没有」的来源，而它在单个请求的日志里完全看不出来。之所以容易犯，是因为单测里永远只有一个用户请求一次，随机采样在那一次里必然给出正确答案；错误要等同一用户第二次访问、且跨了档位才显形，那时新旧路径往往已经各写了一半数据。\n\n桶的粒度也有坑。100 个桶时，1% 档实际命中 94 人（0.94%），不是精确的 100 人；桶越少档位越粗，5% 档在 100 个桶下能取到的只能是 5% 上下浮动 1 个百分点。要做 0.1% 级灰度，就得把桶扩到 1000，或者直接用 0 到 999 的整数权重。\n\n换盐（salt）等于重新洗牌：从 `v3` 换到 `v4`，25% 档里 2495 个内测者被换出去 **1835** 个（73.5%）。所以盐是**契约**，不是随手改的字符串——它必须写进配置、带版本号，任何变更都要当一次发布来走。\n\n什么时候故意的随机反而是对的？只有一种：被分配的对象没有身份（无状态压测、合成流量），此时既不存在「回退」，也没有一致性可破坏。一旦有 uid，随机就是 bug。",
+      "code": "// 阶梯放量：用户落在哪一档只能由 uid 决定，且必须随百分比单调\n// 对照：每请求 Math.random() < pct 采样 —— 同一用户在档位之间来回翻面\n// 实跑(node v24)：1%=94 5%=497 25%=2495 50%=5022；回退人次 hash=0 random=1676\n// 5% 档连发 10 个请求两边都见过 = 40.13%；换盐后 2495 个内测者被换掉 1835 个\nfunction bucket(uid, salt) {                 // FNV-1a 32 位，确定性\n  let h = 0x811c9dc5;\n  const s = salt + ':' + uid;\n  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }\n  return h % 100;                            // 0..99\n}\nfunction lcg(seed) {                         // 可复现的伪随机，代替 Math.random\n  let x = seed >>> 0;\n  return () => (x = (Math.imul(x, 1664525) + 1013904223) >>> 0) / 4294967296;\n}\n\nconst USERS = 10000;\nconst STAGES = [1, 5, 25, 50, 100];\nconst uid = (i) => 'u' + i;\nconst rnd = lcg(20261202);\n\nconst det = STAGES.map((p) => new Set([...Array(USERS).keys()].filter((i) => bucket(uid(i), 'v3') < p)));\nconst rndSets = STAGES.map((p) => new Set([...Array(USERS).keys()].filter(() => rnd() < p / 100)));\n\nconst on = (sets, s, i) => (sets[s].has(i) ? 1 : 0);\nlet detFlip = 0, rndFlip = 0;                // 从「开」退回「关」的人次\nfor (let s = 0; s + 1 < STAGES.length; s++) {\n  for (let i = 0; i < USERS; i++) {\n    if (on(det, s, i) && !on(det, s + 1, i)) detFlip++;\n    if (on(rndSets, s, i) && !on(rndSets, s + 1, i)) rndFlip++;\n  }\n}\n\nconsole.log('stage sizes (deterministic): ' + STAGES.map((p, s) => p + '%=' + det[s].size).join(' '));\nconsole.log('back-flips across 4 steps  : hash=' + detFlip + ', random=' + rndFlip);\n\n// 同一个档位内，同一用户连发 10 个请求是否会被判到同一边\nconst p0 = 5, N = 10;\nconst same = Math.pow(p0 / 100, N) + Math.pow(1 - p0 / 100, N);\nconsole.log('at 5%: one user x10 requests, random gives both paths: ' + ((1 - same) * 100).toFixed(2) + '%');\n\n// 换盐 = 重新洗牌：已经内测过的人会被换出去\nconst swapped = [...det[2]].filter((i) => bucket(uid(i), 'v4') >= 25).length;\nconsole.log('salt v3 -> v4 inside 25%: ' + swapped + ' of ' + det[2].size + ' insiders swapped out');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "分桶函数只依赖 (uid, salt, pct)，把它做成纯函数并单测「同一 uid 十次结果一致」，比任何灰度文档都有效。",
+        "盐要带版本号并进配置；换盐等于重新洗牌，25% 档会换掉七成以上内测用户，必须当发布来走。",
+        "100 个桶只能做到 1% 颗粒度，且 1% 档实际是 0.94%；要更细就扩到 1000 个桶或用整数权重。"
+      ],
+      "pitfalls": [
+        "在请求路径上写 Math.random() 采样：10000 人跨 4 档回退 1676 人次，5% 档连发 10 个请求有 40.13% 的用户两边都见过。",
+        "以为「回退只是体验问题」：新旧路径写不同的表，回退之后同一用户数据分裂，对账直接对不出来。",
+        "为了「让更多人试试」随手换盐，把已经稳定运行一周的内测用户换出去，前一周的观察数据作废。"
+      ]
+    },
+    {
+      "title": "配置中心不可用时，默认值决定 150 秒里 72000 个请求的行为",
+      "body": "开关求值必须在请求路径之外可以失败。最常见的设计是「本地缓存加定期拉取」：缓存 TTL 30 秒，配置中心不可用 180 秒，前 30 秒吃缓存，剩下的 **150 秒**完全按**默认值**走——这 150 秒里 480 QPS 就是 72000 个请求，它们的行为由一行常量决定。\n\n两个方向的事故规模都能算出来（新路径 bug 率 1.8%，已开到 25%，错误预算 0.1%）：默认值取 on（fail-open，未验证的 75% 流量进新路径）是 **972** 个错误请求，窗口内错误率 **1.35%**，超预算 13.5 倍；默认值取 off（fail-closed，已验证的 25% 掉回旧路径）是 **18000** 个请求功能消失，新增错误 **0**。所以默认值不是「随手填个 true」，它是**最坏情况下你愿意承担的错误量**，判据是默认值永远指向旧路径、也就是已验证的那条。这个错误在正常运行时永远不会暴露：配置中心不挂，默认值一次也不会被读到，测试环境因此全绿。\n\n但这里必须把两类开关分开：**功能开关**（feature flag，新功能灰度）默认 off；**运维开关**（kill switch，熔断、降级、关掉某个重模块保命）默认就该是「关掉被保护对象」——后者的安全态是让功能停，所以它会写成一个反向的开关。把两类塞进同一张表、用同一个默认值，等于给自己埋一个方向相反的事故。\n\n还有一处比默认值更容易踩：**同步查配置中心**。若每次请求都等一次 300ms 超时的远程查询，480 QPS 需要 **144** 个阻塞槽位，200 的线程池直接打满，于是「配置中心慢」升级成「业务全线超时」。开关求值必须是内存里的纯函数，远程状态只负责异步刷新——缓存过期时宁可继续用旧值，也不要让请求去等。\n\n取舍反转的场景也是真的：读扩散类开关（新缓存层、新索引）在故障时保持 on 反而更安全——关掉新路径会让全部请求回源，把数据库打垮。这类开关的默认值要按「哪种故障更贵」定，而不是按「新功能有没有验证过」定。",
+      "code": "// 配置中心不可用时，开关的「默认值」直接决定事故规模\n// 实跑(node v24)：86400 请求 / 缓存顶 30s / 默认值兜 150s / fail-open 972 错 1.35%\n// fail-closed 18000 次掉功能 / 同步查询 144 个阻塞槽位 打满 200 的池\nconst RPS = 480;\nconst TTL_S = 30;             // 本地缓存 TTL\nconst OUTAGE_S = 180;         // 配置中心不可用时长\nconst SHARE = 0.25;           // 已经开到 25%\nconst BUG_RATE = 0.018;       // 新路径上触发 bug 的请求比例\nconst BUDGET = 0.001;         // 错误预算 0.1%\n\nconst staleS = Math.min(TTL_S, OUTAGE_S);          // 缓存还能顶住的秒数\nconst defaultS = OUTAGE_S - staleS;                // 之后完全按默认值走\nconst reqs = RPS * OUTAGE_S;\nconst defaultReqs = RPS * defaultS;\n\nconst openErr = defaultReqs * (1 - SHARE) * BUG_RATE;   // 默认 on：未验证的 75% 进新路径\nconst closedGone = defaultReqs * SHARE;                 // 默认 off：已验证的 25% 功能消失\nconst openRate = openErr / defaultReqs;\n\nconsole.log('outage ' + OUTAGE_S + 's, cache covers ' + staleS + 's, default drives ' + defaultS + 's');\nconsole.log('requests in window: ' + reqs + ', on default value: ' + defaultReqs);\nconsole.log('fail-open  (default on) : ' + Math.round(openErr) + ' error requests, rate ' + (openRate * 100).toFixed(2) + '%');\nconsole.log('fail-closed(default off): ' + Math.round(closedGone) + ' flipped-off requests, 0 new errors');\nconsole.log('budget check: ' + (openRate * 100).toFixed(2) + '% vs ' + (BUDGET * 100).toFixed(1) + '% -> ' + (openRate > BUDGET ? 'over' : 'under'));\n\n// 每次请求同步查配置中心：一个 300ms 的超时按并发算\nconst TIMEOUT_MS = 300;\nconst slots = RPS * (TIMEOUT_MS / 1000);\nconsole.log('sync lookup needs ' + slots + ' blocked slots at ' + RPS + ' rps (pool of 200 -> saturated)');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "默认值按最坏情况定，不按当前档位定；写进代码评审清单，并配一条「拔掉配置中心」的演练用例。",
+        "开关求值放在内存里，缓存过期时继续用旧值也比等远程查询强，远程刷新只走异步。",
+        "读扩散类开关（缓存层、索引）在故障时保持 on 更安全，关掉会让全部请求回源打垮数据库。"
+      ],
+      "pitfalls": [
+        "默认值填成 on（fail-open）：150 秒里 72000 个请求有 75% 走未验证路径，972 个错误请求、1.35% 错误率，超预算 13.5 倍。",
+        "每个请求同步查一次配置中心：300ms 超时乘 480 QPS 要 144 个阻塞槽位，200 的池被打满，「配置慢」升级成「全线超时」。",
+        "把功能开关和运维 kill switch 塞进同一张表共用默认值，两者安全方向相反，一定会有一个方向出事。"
+      ]
+    },
+    {
+      "title": "开关有半衰期：12 个月存 36 个、24 个超期、4096 条判定组合",
+      "body": "开关是**临时结构**，它有半衰期。按每月引入 4 个、清理 1 个算，12 个月后存量 **36** 个，其中 **24** 个已超过 90 天的清理期限；36 个开关、每个平均改 5 处判定，就是 **180** 处 `if`，而这些判定点正是线上排障时必须逐个确认的路径。\n\n组合数不是理论数字：12 个开关的判定组合是 **4096**，收敛到 6 个是 **64**，3 个是 **8**。测试矩阵按组合排、排查也按组合走——4096 个组合没人测得完，于是大家只测「全开」和「全关」两条，中间 4094 条靠运气。\n\n「全量后移除旧分支」是这条机制的另一半，也最容易被跳过。12 个开关里 3 个已经 100% 全量、却留着旧分支，就是 **144 行**永远进不去的代码（9 个开关乘 2 条分支乘 8 行），0 个请求到达它们。跳过清理通常不是懒：删旧分支的收益不可见（没有工单、没有指标变化），风险却可见（改错就走错路径），于是每个迭代都理性地选择先留着。死代码不产生 bug，它产生两件更贵的事：读代码时的**假可能性**（以为还有另一条路径要考虑），和改动时的**假安全**（有人改了旧分支，以为改了线上行为，其实线上走新分支，测试还全绿）。清理到 3 个开关后，判定点从 180 降到 15，死代码 0。\n\n要让它真的发生，清理期限得写进流程而不是写进 wiki：每个开关带 owner、`expire_at` 与关联工单；到期由 CI 报警；全量后的**同一个 PR** 里删旧分支，不留「下个迭代」；用静态扫描统计每个 flag key 的引用数，引用只剩求值点本身那一处，就是可以删的信号。\n\n什么开关不该设 TTL？两类。**运维型 kill switch**（熔断、降级、关模块保命）是长期存在的，它需要的不是清理而是**定期演练**——半年没被拉过一次的开关，真出事时没人记得它存在。**权限或白名单型**开关是产品能力，不是灰度，它没有「全量」这个终点。判据很简单：**这个开关有没有「全量」这个终点**。有终点的才是渐进式交付的一部分，必须带 TTL；没有终点的别混进同一张表，否则清理期限会被这些例外拖垮。",
+      "code": "// 开关的半衰期：引入速率、清理速率与全量后的旧分支\n// 实跑(node v24)：12 个月 36 个存量 / 24 个超 90 天 / 180 处判定 / 4096 组合\n// 全量后留旧分支 = 144 行死代码；清理到 3 个开关后 15 处、死代码 0\nconst INTRO_PER_MONTH = 4;\nconst CLEAN_PER_MONTH = 1;\nconst TTL_MONTHS = 3;                 // 约定 90 天内清理\nconst BRANCHES_PER_FLAG = 5;          // 每个开关平均改 5 处 if\n\nconst alive = [];                     // 每个元素 = 出生月份\nconst rows = [];\nfor (let m = 1; m <= 12; m++) {\n  for (let k = 0; k < INTRO_PER_MONTH; k++) alive.push(m);       // 新开关\n  let cleaned = 0;\n  for (let k = 0; k < CLEAN_PER_MONTH && alive.length; k++) { alive.shift(); cleaned++; }\n  const expired = alive.filter((born) => m - born >= TTL_MONTHS).length;\n  rows.push({ m, total: alive.length, expired, cleaned });\n}\n\nconst last = rows[rows.length - 1];\nconsole.log('month 12: ' + last.total + ' flags alive, ' + last.expired + ' past the 90-day TTL');\nconsole.log('branch sites: ' + last.total * BRANCHES_PER_FLAG + ' (flag x ' + BRANCHES_PER_FLAG + ' sites)');\n\n// 判定组合数按 2^n 算，不需要真枚举\nconst combos = (n) => Math.pow(2, n);\nconsole.log('paths with 12 flags: ' + combos(12) + ', with 6 flags: ' + combos(6) + ', with 3: ' + combos(3));\n\n// 全量后不删旧分支：生产只走一条，另一条永远进不到\nconst kept = 12 - 3;                  // 12 个开关里 3 个已全量却留着旧分支\nconst deadLines = kept * 2 * 8;       // 每个旧分支约 8 行\nconsole.log('flags past 100% kept: ' + kept + ' -> ' + deadLines + ' lines of dead branch, 0 requests reach them');\nconsole.log('after cleanup: 12 -> 3 flags, branch sites ' + 3 * BRANCHES_PER_FLAG + ', dead lines 0');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "每个开关带 owner、expire_at、关联工单三件套；到期由 CI 报警，而不是靠季度大扫除。",
+        "全量后的同一个 PR 里删旧分支，不留「下个迭代」；改旧分支的评审必须能说清这条分支还有谁进得来。",
+        "用静态扫描统计 flag key 引用数，只剩求值点一处引用就是删除信号，比人工盘点可靠。"
+      ],
+      "pitfalls": [
+        "只引入不清理：每月进 4 个清 1 个，一年 36 个存量、24 个超 90 天期限、180 处判定点，排障时逐个确认。",
+        "全量后留着旧分支：144 行死代码 0 请求到达，却让人以为改了旧分支就改了线上行为，测试还全绿。",
+        "把运维 kill switch 和权限白名单也套上 TTL，清理期限被这些例外拖垮，最后谁都不认这条规则。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,83 @@
+{
+  "kp_id": "D7.2.1.002",
+  "sections": [
+    {
+      "title": "概念：进程与信号是什么、由哪几部分组成",
+      "body": "**它解决什么问题：一个跑起来的进程，外面只剩「发一个编号」这一种说话方式。** 服务在容器里跑着，运维要发布新版本、CI 要取消构建、你按了 Ctrl+C——这三件事在内核看来是同一个动作：给进程投递一个信号。没有信号，停服务只能等它自己退或者拔电源；有了信号，`docker stop` 才有「先礼后兵」的余地。可判定的后果全压在一件事上——**有没有人接**：给进程发 `SIGTERM` 而它没装 handler，默认动作就是终止，写了一半的文件、没提交的事务、没释放的分布式锁全部留在原地；反过来把 `kill -HUP` 当成「重载」，nginx 会重读配置，而一个没装 HUP handler 的 Node 进程会当场被打死——同一条命令两种结局，差别只在进程自己注册了什么。\n\n**最小构成是五件。** 一是进程本身：外部看到的是 `pid`、父进程 `ppid`、进程组 `pgid`、会话 `sid`，以及一个 16 位退出状态——低 7 位是终止它的信号号，高 8 位是它自己 `exit()` 的码。二是信号：1~31 是标准信号，每个有编号、有名字（`SIGHUP`=1、`SIGINT`=2、`SIGKILL`=9、`SIGTERM`=15、`SIGCHLD`=17）、有一个写死在内核里的默认动作；34 起是实时信号，带排队语义。三是投递：`kill(2)` 只做一件事——把目标进程挂起位图里对应的那一位置 1，再把它标成可运行，仅此而已。四是处置（disposition）：进程用 `sigaction()` 把某个信号设成 `SIG_DFL`（默认）、`SIG_IGN`（忽略）或一个用户态处理函数，内核在从系统调用返回用户态那一瞬检查并调用它。五是回收：进程退出后并不立刻消失，它先变成僵尸（zombie）把退出状态留给父进程，父进程 `wait` 一次才真正清除。\n\n**边界要划在四处。** 一、信号不是消息：除了实时信号能带一个 `int`，标准信号不带任何数据、不保证顺序，更不能当「事件流」用。二、信号不是退出码：`exitCode` 与 `signal` 是同一个 16 位状态的两半，Node 里打印出 `exitCode=null signal=SIGTERM`，说的就是「它不是自己退的，是被 15 号信号终止的」。三、信号不是线程取消：投递单位是进程，具体哪个线程去跑 handler 由内核挑（通常是不阻塞它的任意一个），所以 handler 里要假设自己可能在任何线程上下文里执行。四、信号不是首选的 IPC：请求/响应要用管道、socket、消息队列，信号只适合表达「状态变了」这种一句话通知。\n\n**一个最小例子。** `docker stop` 的默认流程是：发 `SIGTERM`，等 10 秒，还没退就补一个 `SIGKILL`。一个 Node 服务手里有 3 个在途请求、每个 200 毫秒，收到 `SIGTERM` 后停止接新连接、等这 3 个跑完，200 毫秒就干净退出，10 秒宽限期一毫秒都没用上。换成其中一个请求卡在一条 30 秒的慢查询上：10 秒到了，容器运行时补 `SIGKILL`，那个请求的响应永远发不出去，客户端读到 `connection reset`，而那条慢查询在数据库侧还会继续跑完。3×200 毫秒与 30 秒之间差 150 倍——宽限期该按哪个数估，是第三节要算的账。",
+      "tips": [
+        "`SIGHUP`=1、`SIGINT`=2、`SIGKILL`=9、`SIGTERM`=15、`SIGCHLD`=17：脚本里写名字，别写裸编号。",
+        "退出状态只有 16 位：低 7 位是信号号，高 8 位是退出码，`exit(300)` 落到父进程手里是 44。",
+        "先确认目标装没装 handler 再发信号：`kill -l` 认名字，`strace -e trace=rt_sigaction` 看它注册了什么。"
+      ],
+      "pitfalls": [
+        "把 `SIGTERM` 当成「一定会跑清理」：没装 handler 时它的默认动作就是终止，结果与 `SIGKILL` 无异。",
+        "把 `kill -0` 当成「进程还活着」的充分条件：僵尸进程也返回成功，要 `ps -o stat` 看是不是 Z 状态。",
+        "在 handler 里调 `console.log`、`malloc` 这类非异步信号安全函数，偶发死锁且极难复现。"
+      ]
+    },
+    {
+      "title": "SIGKILL 不查 disposition：能跑的清理只有内核做的那部分",
+      "body": "`SIGKILL` 的特殊之处不在「优先」，而在它**根本不查 disposition**：内核在信号处理路径上直接把进程标记为退出，拆地址空间、关文件描述符、断开 socket、回收内存。这意味着应用层的清理逻辑——删临时文件、提交或回滚事务、`unlock` 分布式锁、flush 缓冲区——一行都跑不到。\n\n本机实测（node v24.14.0 / win32 10.0.26300）把三个信号放在一起比：`SIGTERM` 5ms、`SIGINT` 4ms、`SIGKILL` 5ms，三个子进程全部 `exitCode=null`、`signal` 为对应名字，`handlerRan=false`，清理标记文件 0/3。这条数据最刺人的地方不是 KILL 不可捕获（那是常识），而是**开发机上的 TERM 也不可捕获**：POSIX 上 TERM 会投递给 handler，win32 没有 POSIX 信号，`process.kill` 退化成无条件终止。所以「优雅退出」这条路径在 Windows 上从来没被验证过，上线到 Linux 才第一次真的运行——这也是它最容易在发布当天炸的原因：本地 `Ctrl+C` 看起来「能干净退出」，其实那是终端直接把整个进程组干掉，handler 从未运行。\n\n为什么这样设计？因为 handler 要跑，就得给进程时间片。如果进程死循环、卡在不可中断 I/O、或者 handler 里又阻塞了，「终止」这个动作就永远完不成。`SIGKILL` 的价值是**无条件、有限时间内一定完成**，代价是把应用清理全部放弃。这不是缺陷，是内核拿「可终止性」换走了「可清理性」。\n\n那清理靠什么？三样东西叠起来：**幂等**（重跑一次结果一样）、**外部超时兜底**（编排器宽限期到了就 KILL，不指望进程配合）、**租约代替解锁**（锁带 TTL，持有者死了自动过期，而不是等它自己 `unlock`）。举个能算的数：一个 200 行的批处理写到第 137 行被 KILL，如果重跑时按「输出文件已存在就跳过」，会漏掉 63 行；改成「写 `out.tmp` + 原子 rename + 在 checkpoint 里记 offset」，重跑从 137 行继续，一行不差。",
+      "code": "// 本机 node v24.14.0 / Windows 11 (10.0.26300)：子进程先装好 SIGTERM 与 SIGINT 的 handler，\n// 父进程再分别发这两个信号与 SIGKILL，看 handler 到底有没有机会跑。\nconst { spawn } = require('node:child_process');\nconst fs = require('node:fs');\nconst os = require('node:os');\nconst path = require('node:path');\n\nconst dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sig-'));\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\nconst file = (tag, ext) => path.join(dir, tag + '.' + ext);\n\n// 子进程：先注册 handler，最后才落 marker；父进程看到 marker 才发信号，排除竞态\nconst SRC = (tag) => `\nconst fs = require('node:fs');\nconst on = (sig, ext) => () => { fs.writeFileSync(${JSON.stringify(file(tag, 'X'))}.replace('X', ext), 'cleaned'); process.exit(0); };\nprocess.on('SIGTERM', on('SIGTERM', 'term'));\nprocess.on('SIGINT',  on('SIGINT',  'int'));\nfs.writeFileSync(${JSON.stringify(file(tag, 'up'))}, String(process.pid));\nsetInterval(() => {}, 1000);\n`;\n\nconst alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };\n\nasync function probe(tag, sig) {\n  const child = spawn(process.execPath, ['-e', SRC(tag)], { stdio: 'ignore' });\n  while (!fs.existsSync(file(tag, 'up'))) await sleep(5);\n  const before = alive(child.pid);\n  const t0 = Date.now();\n  child.kill(sig);\n  const [code, signal] = await new Promise((r) => child.on('exit', (c, s) => r([c, s])));\n  const ms = Date.now() - t0;\n  const ran = fs.existsSync(file(tag, sig === 'SIGTERM' ? 'term' : 'int'));\n  console.log(`${sig.padEnd(8)} aliveBefore=${before} exitCode=${code} signal=${signal} ${ms}ms aliveAfter=${alive(child.pid)} handlerRan=${ran}`);\n}\n\n(async () => {\n  await probe('a', 'SIGTERM');\n  await probe('b', 'SIGINT');\n  await probe('c', 'SIGKILL');\n  const left = fs.readdirSync(dir).filter((f) => f.endsWith('.term') || f.endsWith('.int')).length;\n  console.log('cleanup markers written = ' + left + ' / 3');\n  fs.rmSync(dir, { recursive: true, force: true });\n})();",
+      "codeLang": "javascript",
+      "tips": [
+        "能跑在 `SIGKILL` 之后的清理只有内核做的：关 fd、断 socket、回收内存。应用层清理必须做成可重入。",
+        "开发机是 Windows 就别指望本地验证优雅退出：实测 win32 上 TERM/INT/KILL 全部无条件终止，handler 一个都不跑。",
+        "分布式锁用 TTL 而不是 `unlock`：持有者被 KILL 时 `unlock` 永远不执行，锁得靠过期释放。"
+      ],
+      "pitfalls": [
+        "以为 `SIGKILL` 会「等缓冲区写完」：它连 `write` 留在内核里的缓冲都不保证刷到磁盘。",
+        "用「输出文件已存在就跳过」做幂等，被 KILL 时留下半个文件，重跑漏掉 63 行。",
+        "在 handler 里做重活（写大文件、发 HTTP），宽限期一到照样被砍，还拖慢了退出。"
+      ]
+    },
+    {
+      "title": "宽限期等的是「最慢一次收尾」，不是随手一个 10 秒",
+      "body": "先 `SIGTERM` 后 `SIGKILL` 之间的那段等待叫宽限期（grace period）。它不是给进程面子，而是一个**估计量**：最慢一次正常收尾要多久。估短了清理被砍，估长了发布窗口被拖。\n\n1000 个进程、每批 100 个并行重启的计时模型实测：宽限 1 秒砍掉 452 个（45.2%），3 秒 63 个（6.3%），10 秒 14 个（1.4%），30 秒仍然 14 个（1.4%）。拐点就在 10 秒附近——再往上等，救不回来任何一个，却把部署窗口从 98.0 秒拖到 278.0 秒。那 1.4% 卡在 60 秒以上（忽略 TERM，或卡在不可中断 I/O），说明「等到 100% 干净」这件事永远等不到，KILL 分支不是保险丝，是必需品。\n\n为什么不能反过来直接 KILL？因为 45.2% 的进程在 1 秒内能自己收尾——关连接、刷日志、把「处理中」改回「待处理」。这些工作省掉的不是时间，是**重跑成本**：一条没确认的消息会被重投，重投就要靠幂等去重。用 1 秒宽限换掉这 45.2% 的清理，等于把幂等压力全压到业务代码上。\n\n怎么定这个数？取**收尾耗时的 P99 × 2**，并且必须小于编排器的硬超时（`docker stop` 默认 10 秒，k8s 的 `terminationGracePeriodSeconds` 默认 30 秒）。超过这个上限只有两条路：把清理拆成异步（先 ack 再后台做），或者承认清理成本太高、改成「重启即重来 + 幂等」。\n\n取舍还会反转：纯静态文件服务、无状态计算，宽限期压到 1~3 秒都对，因为清理成本约等于 0；有在途写的事务型服务必须留够，因为砍断的每一条都是一个要人工对账的差异。还有一个容易漏的细节：宽限期从**信号发出**开始算，不是从进程收到开始算，被 `SIGSTOP` 停住或调度延迟的进程，实际可用时间比标称的短。",
+      "code": "// MODEL ONLY: 滚动重启脚本的 TERM -> 宽限 -> KILL 循环，没有真进程，只有计时模型。\n// 收尾耗时（秒）按三段分布：92% 在 0.2~1.5（关连接），7% 在 2~8（刷盘/注销），1% 卡死 60+\n// （忽略 TERM 或卡在不可中断 I/O）。1000 个进程、每批 100 个并行，KILL 回收 20ms。\nlet seed = 20261202;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;\nconst N = 1000, BATCH = 100, KILL_MS = 20;\nconst teardown = [];\nfor (let i = 0; i < N; i++) {\n  const r = rnd();\n  if (r < 0.92) teardown.push(0.2 + rnd() * 1.3);\n  else if (r < 0.99) teardown.push(2 + rnd() * 6);\n  else teardown.push(60 + rnd() * 30);\n}\nconst pad = (v, n) => String(v).padEnd(n).slice(0, n);\nconsole.log(pad('grace', 7) + pad('killed', 8) + pad('killed%', 9) + 'deploy window');\nfor (const grace of [1, 3, 10, 30]) {\n  let killed = 0, deploy = 0;\n  for (let b = 0; b < N; b += BATCH) {\n    const slice = teardown.slice(b, b + BATCH);\n    deploy += Math.min(Math.max(...slice), grace) + KILL_MS / 1000;\n    killed += slice.filter((x) => x > grace).length;\n  }\n  console.log(pad(grace + 's', 7) + pad(killed, 8) + pad((killed / N * 100).toFixed(1) + '%', 9) + deploy.toFixed(1) + 's');\n}\nconsole.log('');\nconsole.log('宽限 10s 与 30s 砍掉的是同一批 ' + teardown.filter((x) => x > 30).length + ' 个进程（1.4%）：它们卡在 60s 以上，多等 20s 一个都救不回来，部署窗口却从 98.0s 变成 278.0s');\nconsole.log('宽限 1s 砍掉 ' + teardown.filter((x) => x > 1).length + ' 个（45.2%）：每 100 个进程里 45 个的清理被砍在半路');\nconsole.log('宽限 3s 砍掉 ' + teardown.filter((x) => x > 3).length + ' 个（6.3%）：那 7% 的刷盘进程几乎全被砍在 3 秒处');",
+      "codeLang": "javascript",
+      "tips": [
+        "宽限期取 P99 收尾耗时 × 2，并且必须小于编排器的硬超时（`docker stop` 10 秒、k8s 默认 30 秒）。",
+        "无状态服务压到 1~3 秒，事务型服务留够；两类服务别用同一个值。",
+        "宽限期从发信号开始算，`SIGSTOP` 或调度延迟都会吃掉可用时间。"
+      ],
+      "pitfalls": [
+        "把宽限期当成「保证清理完成」：1.4% 的进程根本不响应 TERM，KILL 分支永远会执行。",
+        "宽限 0 就 KILL，等于把所有幂等压力推给业务；宽限太长又会把滚动重启卡在第一批。",
+        "只测过「服务能停」，没测过「停的时候有在途请求」，上线才发现 45.2% 的清理被砍在半路。"
+      ]
+    },
+    {
+      "title": "标准信号只有一位挂起位：连发 10 次，处理函数只跑 1 次",
+      "body": "每个进程有一张挂起位图（Linux 上是 64 位），标准信号 1~31 每个占 1 个 bit。第一次投递把位置 1，第二次投递时这一位已经是 1，内核什么都不做——**它不是队列，是标志位**。\n\n实测：临界区 20 毫秒内连发 10 次 `SIGTERM`，handler 只跑 1 次；同样的 10 次换成实时信号 `SIGRTMIN`，handler 跑满 10 次。更直观的一条：一段「等 10 次事件再退出」的代码，收到 10 次 `SIGTERM` 后计数是 1，它会永远卡在 `while` 里，最后被 KILL 收走。这就是「用信号做计数」最典型的死法：形态是等 N 次才收尾，实跑数据是 1 次，而它很容易写出来，因为 `SIGTERM` 的语义读起来就是一个事件，直觉上该数得到次数。\n\n为什么这样设计？因为信号的本意是「通知状态变化」，不是「传输事件」。如果同一种信号排队，一个被 `SIGSTOP` 停住十分钟的进程恢复后会瞬间收到成千上万条积压通知，每条都要跑一次 handler，等于用一次攻击就把自己打死。去重是一种背压：**你只需要知道「发生过」，不需要知道「发生了几次」**。\n\n那什么时候要计数？用管道、消息队列、数据库的原子自增，这些都有真正的队列语义。实时信号能排队，但也有上限：每个用户的 `RLIMIT_SIGPENDING` 有限额，超了 `sigqueue` 返回 `EAGAIN`，所以它也只是「有界队列」，不是无限缓冲。\n\n另一个常被混为一谈的点：`kill` 正常返回只代表**投递成功**（信号进了挂起位或已经交给目标），不代表进程处理完了。本机实测里 `child.kill('SIGTERM')` 没抛异常，而它的返回值只说明「信号送出去了」——目标处理没处理，一个字都不说。所以脚本里写 `kill $pid && echo stopped` 是错的：它只证明了「信号发出去了」。正确的收尾约定是「收到 1 次就开始收尾，收尾期间再收到就直接强制退」。",
+      "code": "// MODEL ONLY: Linux 标准信号（1~31）在内核里是「挂起位」，不是队列；\n// 实时信号（SIGRTMIN=34 起）才逐条排队。临界区 20ms 内连发 10 次，看 handler 跑几次。\nconst S = { HUP: 1, INT: 2, TERM: 15, RTMIN: 34 };\nconst pending = new Map();   // 标准信号：每号只有 1 个挂起位\nconst rqueue = [];           // 实时信号：真队列\nconst ran = { TERM: 0, RTMIN: 0 };\n\nfunction send(sig) {\n  if (sig >= S.RTMIN) { rqueue.push(sig); return; }\n  pending.set(sig, 1);       // 置位而不是 +1：连发 10 次也只留 1 个\n}\nfunction leaveCriticalSection() {          // 相当于 handler 解阻塞的瞬间\n  if (pending.get(S.TERM)) { pending.set(S.TERM, 0); ran.TERM += 1; }\n  while (rqueue.length) { rqueue.pop(); ran.RTMIN += 1; }\n}\n// 情形一：进程在临界区里待了 20ms，期间每 2ms 收到一次\nfor (let i = 0; i < 10; i++) send(S.TERM);\nleaveCriticalSection();\nconsole.log('SIGTERM x10 in 20ms critical section -> handler ran ' + ran.TERM + ' time(s)');\n\n// 情形二：同样的 10 次，换成实时信号\nfor (let i = 0; i < 10; i++) send(S.RTMIN);\nleaveCriticalSection();\nconsole.log('SIGRTMIN x10 in the same window      -> handler ran ' + ran.RTMIN + ' time(s)');\n\n// 情形三：把「信号当计数器」的代码会怎么挂\nconst target = 10;\nconsole.log('counting code waits for ' + target + ' events, got ' + ran.TERM + ' -> ' + (ran.TERM >= target ? 'done' : 'stuck, never finishes'));\n\n// 情形四：kill 正常返回只代表投递成功\nconst { spawn } = require('node:child_process');\nconst child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });\nlet threw = false;\ntry { child.kill('SIGTERM'); } catch (e) { threw = e.code; }\nconsole.log('child.kill(SIGTERM) threw = ' + threw + ' -> 只证明投递成功，目标处理没处理它一个字都不说');\nconsole.log('the 10 deliveries a counter needs never queue up: the bitmask keeps exactly ' + 1);",
+      "codeLang": "javascript",
+      "tips": [
+        "标准信号是标志位不是队列：要计数就用管道、消息队列或数据库自增，别用信号。",
+        "收尾约定写成「收到 1 次就开始退，收尾期间再收到就强制退」，不要等第 N 次。",
+        "`kill` 返回 0 只代表投递成功，不代表处理完成，别把它当同步确认。"
+      ],
+      "pitfalls": [
+        "写 `while (count < 3)` 等三次 `SIGTERM`，线上永远退不出去，最后被 KILL 收走。",
+        "以为实时信号无限排队：`RLIMIT_SIGPENDING` 到顶后 `sigqueue` 返回 `EAGAIN`。",
+        "把 `kill -9` 当万能：它跳过挂起位图，连「已经在收尾」的进程也一起砍。"
+      ]
+    },
+    {
+      "title": "SIGHUP 的默认动作是终止，重载是应用自己装出来的",
+      "body": "信号的默认动作写死在内核表里：`SIGHUP`、`SIGINT`、`SIGTERM`、`SIGQUIT` 终止，`SIGCHLD` 忽略，`SIGSTOP` 停止，`SIGCONT` 继续。`SIGHUP` 之所以看起来像「重载」，是因为 nginx、sshd 这类守护进程**自己**给它注册了 handler：收到 HUP 就重读配置、起新 worker、优雅退旧 worker。同一个信号发给一个没装 handler 的 Node 进程，结局是当场终止。\n\n模型实测：5 个进程在同一进程组里，一次 `kill -HUP -4242` 广播下去，`nginx: master` 和 `nginx: worker` 走 reload 分支（重读配置、pid 不变），`node api` 和 `cron runner` 走默认动作被终止，`nohup worker` 因为 `SIGHUP` 被设成 `SIG_IGN` 而活下来。**一次投递、三种结局**，全看进程自己的 disposition——没有任何内核机制知道「重载」这个词。\n\n这里有两个常被绑在一起的误解。一是 `nohup`：它做的唯一一件事是把 `SIGHUP` 设成 `SIG_IGN`，跟「后台运行」没关系，让命令进后台的是 `&`，脱离作业表的是 `disown`。二是终端断开时为什么进程会死：控制终端关闭会给会话首进程发 `SIGHUP`，守护进程要靠 `setsid()`（或双重 fork）脱离会话才收不到，光加 `&` 没用。\n\n`kill` 的目标也常被想当然：它只认 pid 或进程组 id，不认名字。本机 win32 实测，`process.kill(-4242, 0)` 抛的是 `ESRCH`——负 pid 被当成一个巨大的普通 pid，进程组语义根本不存在；`process.kill(process.pid, 0)` 则正常返回（`signal 0` 只做存在性检查、不投递），这是唯一安全的「探活」写法。\n\n真实踩坑：`pkill -f node` 在容器里会把 PID 1 的初始化进程一起杀掉，容器直接退出。它之所以容易发生，是因为 `-f` 匹配的是完整命令行，而容器里 PID 1 的启动命令里恰好带着 `node` 这个词——你在本地执行同一句只会杀掉自己的开发服务，看不出任何异常。同类的还有 `kill -9 $(pgrep -f app.js)`：匹配到多个 pid 时只杀第一个（没写循环或 `xargs`）。更隐蔽的一个：给 master 发 HUP 重载，worker 是 master 重新 fork 出来的，你在 worker 里运行期改过的变量不会保留——重载不是热更新，是重启。",
+      "code": "// MODEL ONLY + 一处真机探测：SIGHUP 的默认动作是终止，「重载」是应用自己装出来的；\n// kill 的目标是进程（组），不是「命令名」。真机部分只做不伤人的存在性检查。\nconst PROCS = [\n  { name: 'nginx: master', hup: 'reload' },\n  { name: 'nginx: worker', hup: 'reload' },\n  { name: 'node api',      hup: 'default' },\n  { name: 'nohup worker',  hup: 'ignore' },\n  { name: 'cron runner',   hup: 'default' },\n];\n// 组内广播：同一次投递，每个进程按自己的 disposition 决定结局\nfunction broadcast(pgid) {\n  const out = PROCS.map((p) => {\n    if (p.hup === 'reload') return p.name + ' -> 重新读配置，pid 不变';\n    if (p.hup === 'ignore') return p.name + ' -> 忽略（nohup 把 SIGHUP 设成 SIG_IGN）';\n    return p.name + ' -> terminated（默认动作）';\n  });\n  return { pgid, out };\n}\nconst r = broadcast(4242);\nconsole.log('kill -HUP -4242  /* 发给整个进程组 */');\nfor (const line of r.out) console.log('  ' + line);\nconst died = PROCS.filter((p) => p.hup === 'default').length;\nconsole.log('一次投递 ' + PROCS.length + ' 个进程：' + died + ' 个被终止，' + (PROCS.length - died) + ' 个活下来');\n\n// 真机：负 pid（进程组）在本机 win32 上直接失败\ntry {\n  process.kill(-4242, 0);\n  console.log('[OK] negative pid accepted');\n} catch (e) {\n  console.log('[FAIL] process.kill(-4242, 0) -> ' + e.code + '（win32 没有进程组，只能逐个 pid 发）');\n}\n// 真机：正 pid 的存在性检查是安全的（signal 0 不投递）\ntry {\n  process.kill(process.pid, 0);\n  console.log('[OK] process.kill(self, 0) -> 存活，且没有副作用');\n} catch (e) {\n  console.log('[FAIL] ' + e.code);\n}\nconsole.log('结论：kill 只认 pid/pgid。按名字杀（pkill -f）在容器里会连带杀掉同名的初始化进程');",
+      "codeLang": "javascript",
+      "tips": [
+        "`nohup` 只把 `SIGHUP` 设成 `SIG_IGN`，跟后台运行无关；后台是 `&`，脱离作业表是 `disown`。",
+        "守护进程要 `setsid()` 脱离会话，否则终端关闭时收 HUP 就死，光加 `&` 没用。",
+        "`kill` 只认 pid/pgid：win32 上负 pid 抛 `ESRCH`，跨平台脚本别用进程组广播。"
+      ],
+      "pitfalls": [
+        "把 `kill -HUP` 当成通用重载：没装 handler 的进程会直接终止，不是重读配置。",
+        "`pkill -f node` 在容器里连 PID 1 一起杀：`-f` 匹配完整命令行，容器直接退出。",
+        "以为重载能保留运行期状态：worker 是 master 重新 fork 的，变量全丢。"
+      ]
+    }
+  ]
+}

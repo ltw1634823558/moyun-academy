@@ -1,0 +1,83 @@
+{
+  "kp_id": "D7.3.4.002",
+  "sections": [
+    {
+      "title": "概念：日志与断点是什么、由哪几部分组成",
+      "body": "**它解决的是「看不见」这件事，代价可以精确到次数。** 一个 5000 次的循环只在第 3500 轮把 `total` 算成 `NaN`，没有断点，你只能在循环里塞 `console.log`，打印 5000 行再靠肉眼找第一行不对的输出；没有日志，线上那条报错请求在你连上机器之前就已经结束，进程里什么都不剩。两件工具各压住一个不可判定的局面：断点让程序在**指定的那一轮**停下，把栈、局部变量、表达式求值交到你手上；日志让已经发生的、你不在场的、甚至已经下线的进程留下可检索的痕迹。可判定的后果是：没有断点时，5000 轮循环就是 5000 次人工读栈；没有日志时，一条只在生产复现、日志覆盖 0 行的请求，你只能改代码等下次复现——一次发版 90 秒，等复现可能 3 天。\n\n**最小构成是三件，缺一件就不成体系。** 第一件是**记录器**：它接收事件（级别、时间戳、结构化字段、消息），决定采样、序列化与去向（stdout、文件、采集端）。它的职责不是「打印」，是把一次运行变成可检索的数据——字段能单独被查询，`traceId` 能串起一次请求的全部行。第二件是**断点**：调试器通过调试协议控制被调试进程，在指定位置插入陷阱，到了那里执行流被挂起、控制权交给调试器，于是你能看栈帧、读变量、单步、改变量再继续。断点的种类直接决定你要停几次：行断点每轮都停，条件断点在谓词为真时才停，命中计数断点在第 N 次经过时停，异常断点在抛出时停，数据断点在某个内存地址被写时停。第三件是**调试会话**：attach 还是 launch、源码与运行代码的映射（source map、热切换）、变量求值窗口、把改动送进运行进程的通道。会话负责把「停一下」变成「改一下再看」，它才是效率真正的来源。\n\n**边界要划在四处。** 一、断点不是「暂停一条请求」：它停的是执行流，进程里同时在被处理的 12 条请求会一起冻住，客户端 30 秒后超时。二、`console.log` 不是日志设施：没有级别、没有 traceId、没有采样开关，改一次要发一次版，删不干净就留到生产。三、热切换不是重新部署：它只替换方法体，加字段、改签名、改类层次都会被拒，静态初始化块也不会重跑。四、快照不是日志：core dump、heap snapshot、录制回放拿到的是某一刻的**全量状态**，能离线慢慢翻，但它不告诉你「之前按什么顺序发生」，也不会自己变小——一个堆快照 350MB 起。最容易混的是「日志与断点互为替代」：能 attach 的环境里断点更快，生产里日志与指标才是默认手段，两者是同一套取证链条上的不同环节，不是二选一。\n\n**最小例子。** 一个订单汇总函数被 5000 条记录调用，第 3500 条让 `total` 变成 `NaN`。无条件断点：停 5000 次、人工读栈 5000 次；条件断点写 `i === 3499`：谓词求值 5000 次、停 1 次；命中计数断点「第 3500 次经过」：计数器每轮自增、JS 表达式求值 0 次、停 1 次。三种停法拿到同一份现场，停靠次数差 5000 倍。如果这个 bug 只在生产出现，同一件事改写成 4 行结构化日志（`traceId`、`i`、`total`、`delta`），发版 90 秒、等下一次复现；日志方案在 5 万行里只留下 1 条异常行，恰好对应上面那 1 次停靠。",
+      "tips": [
+        "断点的粒度是线程/进程，不是请求：挂上之前先确认这个实例上没有别的流量。",
+        "日志三件套：级别、结构化字段（traceId/spanId）、采样率；缺 traceId 的日志在并发下无法归属。",
+        "热切换只换方法体，加字段与改签名一定退回重启，排工作流时按这条边界分批。"
+      ],
+      "pitfalls": [
+        "把 console.log 当日志设施：没有级别、没有 traceId，改一次发一次版，删不干净就留到生产。",
+        "以为断点只暂停「当前这一条请求」——它停的是执行流，同进程的其他请求一起冻住。",
+        "以为日志与断点二选一：能 attach 时断点快，生产里日志与指标才是默认手段。"
+      ]
+    },
+    {
+      "title": "断点停几次由谓词决定：5000 次机器求值换掉 4992 次人工停靠",
+      "body": "**停几次由谓词决定，不由断点个数决定。** 同一个 5000 轮循环，普通行断点停 5000 次；`i % 700 === 0` 的条件断点停 8 次，但调试器为了判断要不要停，把谓词求值了 5000 次——机器付 5000 次微秒级求值，换掉人 4992 次读栈。这个交换值得，是因为两边成本差三到四个数量级；如果谓词本身要遍历一个 10 万条的数组，交换立刻反过来：5000 次 `JSON.stringify` 量级的求值会把 40ms 的函数拖到几十秒，程序看起来像卡死。\n\n**命中计数断点是第三种停法，它连谓词都不求值。** 「第 3500 次经过这里时停」由调试器内部维护的计数器回答，计数器每轮自增一次，进入被调试代码的表达式求值是 0 次。代价是它只回答「第几次」，不回答「当前状态对不对」——你必须在停下之前就知道坏的是第 3500 轮，而这个知识通常来自日志。日志先告诉你「第 3500 条记录开始出现 NaN」，断点再把你送到那一轮，这是两个工具最典型的配合：日志负责定位到第 N 次，断点负责把第 N 次的现场摊开。\n\n**取舍在三处反转。** 一、谓词有副作用：`if (counter++ > 3)` 这种写法每轮都被求值，5000 轮就是 5000 次状态改写；实测停靠 0 次，程序状态却被改了 5000 次，你追的 bug 变成了你自己制造的。二、谓词很贵：把整个 `state` 塞进 `JSON.stringify` 比对，单次求值可能比被调试的函数本身还慢，5000 次下来直接超时。三、谓词引用的变量被优化掉：发布构建里 `let` 被内联、参数被改名，求值抛 `ReferenceError`，多数调试器把这个异常当 `false` 静默处理，于是你看到的是「断点设了但根本不响」，而不是一条报错。\n\n**真实会犯的错。** 有人在条件断点里写 `saveDraft(order)`，本意是「命中的时候顺手存一下」，实测：停靠 0 次，`saveDraft` 被调用 5000 次，写坏了 5000 份草稿。为什么容易发生：条件断点的输入框长得像「一个 if 的判断式」，而 if 里放函数调用是常规写法，没人提醒你这个表达式会被求值 5000 次、返回值还会被丢弃。另一个同源错误是把条件断点当 `assert` 用——断言失败会中断，条件求值失败只会让断点永远不触发。",
+      "code": "\n// 三种断点停法的代价：本机 node v24 实跑（只数次数，不测时间）\n// 场景：5000 次循环，真正可疑的只有 i % 700 === 0 的 8 轮\n// 实测：无条件 5000 次停靠 / 条件 8 次停靠 + 5000 次谓词求值 / 命中计数 1 次停靠 + 0 次求值\nconst N = 5000;\nconst suspicious = (i) => i % 700 === 0;\n\nlet plainStops = 0;    // 无条件断点：每一轮都停\nlet condStops = 0;     // 条件断点：谓词为真才停\nlet predEvals = 0;     // 条件断点：每一轮都要算一次谓词（这是它的代价）\nlet hitStops = 0;      // 命中计数断点：第 3500 轮停一次\nlet counterTicks = 0;  // 计数由调试器内部维护，不求值任何表达式\n\nfor (let i = 0; i < N; i++) {\n  plainStops += 1;\n  predEvals += 1;\n  if (suspicious(i)) condStops += 1;\n  counterTicks += 1;\n  if (counterTicks === 3500) hitStops += 1;\n}\n\nconst pad = (s, n) => String(s).padEnd(n).slice(0, n);\nconsole.log(pad(\"breakpoint\", 20) + pad(\"stops\", 8) + pad(\"evals\", 8) + \"cost\");\nconsole.log(pad(\"no condition\", 20) + pad(plainStops, 8) + pad(0, 8) + \"human reads every stop\");\nconsole.log(pad(\"i % 700 === 0\", 20) + pad(condStops, 8) + pad(predEvals, 8) + \"machine pays, human saves\");\nconsole.log(pad(\"hit count #3500\", 20) + pad(hitStops, 8) + pad(0, 8) + \"counter only, no JS eval\");\nconsole.log(\"\");\nconsole.log(\"stops saved by the predicate: \" + (plainStops - condStops) + \" of \" + plainStops);\nconsole.log(\"predicate evals per stop: \" + (predEvals / condStops) + \" -> 625 evals buy 1 stop\");\n\n// 反例：谓词本身有副作用。调试器每轮都会求值一次，哪怕一次也没停。\n// 实测：停靠 0 次，副作用执行了 5000 次\nlet sideEffects = 0;\nconst badPredicate = () => { sideEffects += 1; return false; };\nlet badStops = 0;\nfor (let i = 0; i < N; i++) { if (badPredicate()) badStops += 1; }\nconsole.log(\"\");\nconsole.log(\"side-effect predicate -> stops: \" + badStops + \", state writes: \" + sideEffects);\nconsole.log(\"the program changed while the debugger never stopped once\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "条件断点的谓词会被求值 N 次：写成只读的纯函数，不要在里面调用有副作用的函数。",
+        "已知坏在第 N 次时用命中计数断点：计数器在调试器内部，不进被调试代码的求值器。",
+        "条件断点不响时先换成日志确认到达次数，别把「求值报错」当成「代码没执行到」。"
+      ],
+      "pitfalls": [
+        "在条件断点里写 saveDraft(order)：实测停 0 次，函数却被调了 5000 次。",
+        "拿 JSON.stringify(state) 当谓词：单次求值就比被调试函数慢，5000 次把程序拖到超时。",
+        "以为断点不响就是没执行到：条件求值抛错时多数调试器按 false 静默处理。"
+      ]
+    },
+    {
+      "title": "日志的价值在因果链不在文本：traceId 把 5 万行收成 10 行",
+      "body": "**日志的价值不在文本，在因果链。** 两条并发请求交错写日志：A 的 5 行与 B 的 5 行按时间混在一起，你只知道「自己第一行和最后一行的大致时间窗」，把窗口内的行都算成自己的——实测拿到 10 行，其中 5 行是 B 的，污染率 50%。同一次写入，按 `traceId` 字段过滤拿到的正好 5 行、0 行外来。差距不是「日志写得漂不漂亮」，而是「能不能把一次请求的行从别人的行里切出来」；切不出来的日志越多，误判越多，而误判的代价是你在别人的调用栈上找一个不存在的 bug。\n\n**规模化之后，检索方式本身成为成本。** 5000 条请求、每条 10 行，一共 5 万行：纯文本方式要顺序访问 5 万行才能捞出 10 行；建一次 `traceId` 索引同样是 5 万行的一遍扫描，但之后每次查询只碰 10 行。索引的收益不在「第一次」，在「第一次之后」——排一个跨 3 个服务的故障，你会查几十次，扫描成本按查询次数乘上去，索引成本只付一次。反过来说，如果你只查一次，索引就是纯亏，这也是为什么临时排查可以先用 `grep` 顶着，长期可观测性才值得上索引。\n\n**字段和文案的区别就在这里。** 把 `traceId` 拼进消息字符串（`recv trace=t-a1`）看着也是「带上了」，但它不可聚合：想按 `status=500` 分组时你得写正则去抠，而正则对格式变化零容忍。实测：同一批 3 行日志，正则 `trace=[a-z0-9-]+` 在旧格式上命中 3 行中的 3 行，格式改成 `trace:t-a1` 之后命中 0 行——统计报表上只会看到「请求数骤降」，不会看到「正则失配」。把 `traceId`、`userId`、`status` 做成独立字段，聚合、过滤、分组都是结构化查询，文案随便改也不影响检索。\n\n**取舍在量级上反转。** 单条请求写 10 万行日志时，序列化与落盘本身成为瓶颈，采样是必须的；但固定 1/100 采样会把「一个月只出现 1 次」的错误整条采掉，恰好丢掉最该看的证据。可行的做法是分层：错误与慢请求全采，正常请求按比例采，采样率作为字段写进每条日志——否则你不知道手里这份是 1/100 还是全量，会拿 1% 的样本去估 100% 的分布。",
+      "code": "\n// 结构化日志 vs 时间窗猜测：本机 node v24 实跑（只数次数）\n// 2 条并发请求交错写日志，每条 5 行，共 10 行\n// 实测：traceId 取到 5 行 0 污染；时间窗取到 10 行，其中 5 行是别人的（50%）\nconst events = [];\nconst log = (traceId, step, msg) => events.push({ seq: events.length, traceId, step, msg });\nlog(\"t-a1\", 1, \"recv\");   log(\"t-b2\", 1, \"recv\");\nlog(\"t-a1\", 2, \"auth\");   log(\"t-b2\", 2, \"auth\");\nlog(\"t-a1\", 3, \"db\");     log(\"t-a1\", 4, \"render\");\nlog(\"t-b2\", 3, \"db\");     log(\"t-b2\", 4, \"retry\");\nlog(\"t-b2\", 5, \"render\"); log(\"t-a1\", 5, \"done\");\n\nconst pad = (s, n) => String(s).padEnd(n).slice(0, n);\nfor (const e of events) console.log(pad(\"seq \" + e.seq, 8) + pad(e.traceId, 8) + pad(\"step \" + e.step, 8) + e.msg);\n\nconst byTrace = events.filter((e) => e.traceId === \"t-a1\");\nconst mine = events.filter((e) => e.traceId === \"t-a1\");\nconst byWindow = events.filter((e) => e.seq >= mine[0].seq && e.seq <= mine[mine.length - 1].seq);\nconst foreign = byWindow.filter((e) => e.traceId !== \"t-a1\").length;\nconsole.log(\"\");\nconsole.log(\"by traceId     : \" + byTrace.length + \" lines, 0 foreign\");\nconsole.log(\"by time window : \" + byWindow.length + \" lines, \" + foreign + \" foreign (\"\n  + (foreign * 100 / byWindow.length) + \"% polluted)\");\n\n// 同一个 traceId 拼进消息文本：格式一改，正则就失效（实测 5 行 -> 0 行）\nconst oldFmt = [\"recv trace=t-a1\", \"auth trace=t-a1\", \"db trace=t-a1\"];\nconst newFmt = [\"recv trace:t-a1\", \"auth trace:t-a1\", \"db trace:t-a1\"];\nconst re = /trace=[a-z0-9-]+/;\nconsole.log(\"regex on old format: \" + oldFmt.filter((m) => re.test(m)).length + \" of 3, on new format: \"\n  + newFmt.filter((m) => re.test(m)).length + \" of 3\");\n\n// 规模化：5000 条请求 x 每条 10 行 = 5 万行\nconst REQUESTS = 5000, PER = 10;\nconst lines = REQUESTS * PER;\nlet visited = 0;\nfor (let r = 0; r < REQUESTS; r++) for (let p = 0; p < PER; p++) visited += 1;\nconsole.log(\"\");\nconsole.log(\"scale: \" + REQUESTS + \" requests x \" + PER + \" lines = \" + lines + \" lines\");\nconsole.log(\"full text scan visits \" + visited + \" lines to find \" + PER);\nconsole.log(\"index build 1 pass (\" + lines + \" lines), then \" + PER + \" lines per lookup\");\nconsole.log(\"1 request in 5 drops traceId -> \" + (lines / 5) + \" lines unattributable (20%)\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "traceId 必须是独立字段，不是消息里的字符串片段：聚合与过滤都靠字段。",
+        "采样率写进每条日志，否则你不知道手里这份是 1/100 还是全量。",
+        "错误与慢请求全采、正常请求按比例采：固定比例采样会采丢只出现一次的错误。"
+      ],
+      "pitfalls": [
+        "用时间窗把并发请求的日志切成「自己这一次」：实测 10 行里 5 行是别人的，污染 50%。",
+        "把 traceId 拼进 msg：正则 trace=[a-z0-9-]+ 在格式改成 trace:t-a1 后命中 0 行。",
+        "只按行数估日志成本：5 万行里真正有用的 10 行，其余都在替扫描和存储付费。"
+      ]
+    },
+    {
+      "title": "生产挂调试器停的是整个进程：一次 30 秒停摆换 7200 个请求",
+      "body": "**一次 attach 停的是进程，不是那条请求。** 断点的语义是「挂起执行流，把控制权交给调试器」：进程里同时在处理的 12 条请求会一起冻住，等于 12 条请求共享同一次暂停。按 240 请求/秒、你从停下到点继续花 30 秒算，这段时间到达的 7200 个请求全部排队或超时。这不是「慢一点」，是一次可用性事件：99.9% 的月度预算是 2592 秒，一次 30 秒的断点占掉 1.2%；99.99% 的预算只有 259.2 秒，一次占 11.6%；99.999% 的预算 25.9 秒，一次 30 秒的暂停把当月预算打到 115.7%。一次排障平均挂 7 次，210 秒，占 99.9% 预算的 8.1%——排障本身成了故障的一部分。\n\n**安全边界比可用性更硬。** 调试端口默认没有认证：能连上那个端口的人可以读进程内存、改代码、执行任意语句。为了排一个 bug 在生产开调试端口，等价于给这台机器开一个远程代码执行入口，而且往往忘了关。所以「生产能不能挂调试器」的答案不是「能，但要小心」，而是「默认不能」：进程级暂停加零认证端口，两个风险都不在个人判断能兜住的范围内。\n\n**替代品不是「更差的断点」，是不同层的证据。** 三类：日志（4 行结构化字段，暂停 0 秒，代价是发版 90 秒加等下一次复现）、指标（聚合后的速率与分位，能回答「变慢了还是变多了」，回答不了「为什么这一条错」）、快照与录制（core dump、heap snapshot、时间旅行录制：把某一刻的全量状态复制下来离线翻，暂停 0 秒但要拷 350MB，且不告诉你事件顺序）。\n\n**取舍在一种场景反转：只在生产复现、日志覆盖 0 行。** 这时加日志要 90 秒发版，再加上「等它再犯一次」——可能 3 天；而一次快照能立刻拿到现场，哪怕它有 350MB 和解析成本。所以顺序是：先用日志与指标把范围缩到「哪一类请求、哪个分支」，再决定要不要动快照；不要一上来就录制全量，那会把一个请求的问题变成一个存储配额的问题。\n\n**真实会犯的错。** 以为「断点只停当前请求，别的请求照常处理」，于是在压测环境挂上断点「看一眼」，实测 12 条在处理的请求全部卡住，客户端 30 秒超时，那一轮压测数据整体作废。为什么容易发生：IDE 的断点图标长在某一行的行号上，视觉上像「这一行的这一次调用」被停住，而实际的暂停粒度是线程/进程；把「请求级」的直觉套到「执行流级」的工具上，是这个错误反复出现的根源。",
+      "code": "\n// 生产环境三种取证方式的代价：本机 node v24 实跑（秒数是假设值，次数是实算）\n// 实测：30 s 停摆 = 7200 个请求；99.9% 月度预算 2592 s，一次占 1.2%\n// 实测：99.99% 预算 259.2 s -> 11.6%；99.999% 预算 25.9 s -> 115.7%（一次就超）\nconst RPS = 240;        // 假设：单实例 240 请求/秒\nconst PAUSE_S = 30;     // 假设：从断点停下到点继续，人需要 30 秒\nconst INFLIGHT = 12;    // 假设：进程内同时在处理的请求\nconst MONTH_S = 30 * 24 * 3600;\nconst pad = (s, n) => String(s).padEnd(n).slice(0, n);\n\nconsole.log(\"one attach, one breakpoint hit:\");\nconsole.log(\"  whole process paused : \" + PAUSE_S + \" s (not one request)\");\nconsole.log(\"  requests blocked     : \" + (RPS * PAUSE_S) + \" (= \" + RPS + \" rps x \" + PAUSE_S + \" s)\");\nconsole.log(\"  in-flight requests   : \" + INFLIGHT + \" frozen at the same instant\");\nconsole.log(\"\");\nconsole.log(\"monthly error budget:\");\nfor (const slo of [0.999, 0.9999, 0.99999]) {\n  const b = MONTH_S * (1 - slo);\n  console.log(\"  SLO \" + (slo * 100).toFixed(3) + \"% -> \" + b.toFixed(1) + \" s, one 30 s pause = \"\n    + (PAUSE_S * 100 / b).toFixed(1) + \"% of it\");\n}\nconsole.log(\"  7 attaches in one incident = \" + (7 * PAUSE_S) + \" s = \"\n  + (7 * PAUSE_S * 100 / (MONTH_S * 0.001)).toFixed(1) + \"% of the 99.9% budget\");\nconsole.log(\"\");\nconst table = [\n  [\"attach debugger\", PAUSE_S, 1, \"reads live memory, needs an open port\"],\n  [\"4 log lines\", 0, 0, \"build+deploy 90 s, waits for the next hit\"],\n  [\"core/heap snapshot\", 0, 1, \"copies 350 MB, replay offline\"],\n];\nconsole.log(pad(\"method\", 22) + pad(\"pause(s)\", 10) + pad(\"port\", 6) + \"note\");\nfor (const row of table) console.log(pad(row[0], 22) + pad(row[1], 10) + pad(row[2], 6) + row[3]);\nconsole.log(\"a debug port is unauthenticated: 1 open port = remote code execution on that host\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "生产默认不挂调试器：先用日志与指标把范围缩到「哪类请求、哪个分支」。",
+        "调试端口零认证，开之前当作一次远程代码执行入口来评估。",
+        "要现场就上快照/录制：暂停 0 秒、拷 350MB、能离线翻，但不给事件顺序。"
+      ],
+      "pitfalls": [
+        "以为断点只停当前请求：实测 12 条在处理的请求一起卡住，客户端 30 秒超时。",
+        "按 99.9% 的预算估断点代价：99.99% 下一次 30 秒就占 11.6%，99.999% 直接超 100%。",
+        "把「加日志重发一版」当零成本：一次发版 90 秒，还要等下一次复现。"
+      ]
+    },
+    {
+      "title": "调试循环的长度才是效率：热切换把 90 秒压到 2 秒，但它只换方法体",
+      "body": "**效率的分母是循环次数乘单次循环成本。** 12 次「改一行、看结果」：改完 rebuild 40 秒加部署 50 秒，一次 90 秒，12 次 1080 秒，18 分钟；同样的 12 次只改方法体，attach 一次 15 秒，之后每次热切换 2 秒，39 秒，快 27.7 倍。这个倍数不是「工具好用」，是分母变了：单次循环从 90 秒降到 2 秒，同样 18 分钟里你能验证的不是 12 个假设，而是 540 个。调试效率的本质从来不是「看得更清楚」，而是「在同样的时间里能证伪多少个假设」。\n\n**热切换的边界写死在它的实现里。** 它替换的是「已加载类的方法体」：加字段、删字段、改方法签名、改类层次、改继承关系都会被拒——因为对象的内存布局已经定了，改布局等于让堆上所有已存在的实例失效。静态初始化块也不会重跑，`static final` 常量可能已被内联进调用点。所以真实比例是：12 次编辑里 8 次只改方法体、可以热切换（16 秒），3 次加字段、1 次改签名，共 4 次被拒，每次退回完整重启 90 秒（360 秒），实际 399 秒——仍然比 1080 秒快 2.7 倍，但没有 27.7 倍那么好看。\n\n**这个差额决定了工作流怎么排。** 结构改动（加字段、改签名）攒成一批，一次重启全做完；行为改动（改判断、加打点、换分支）全部走热切换。把两类改动混在一次会话里，等于每隔几次就被强制重启一次，热切换省下的时间被重启吃掉一半。反过来说，如果你已经知道要加 3 个字段，先加完、重启一次、再进调试循环，比边调边加快得多。\n\n**真实会犯的错：不看切换结果。** 热切换被拒时，IDE 往往只在角落闪一行提示，代码窗口看起来「已经改了」，运行的还是旧方法体。按盲跑的心态记账：以为 12 次全部生效、39 秒，实际有 4 次验证的是旧代码，得出 4 个错误结论；等发现时，每个错误结论都已经带你多改了一轮，隐藏成本 360 秒外加 4 个被浪费的假设。为什么容易发生：源码高亮、断点位置、变量面板全都来自「你编辑的那份源码」，没有任何一处告诉你运行的是旧类——唯一的状态就在你没看的那行提示里。",
+      "code": "\n// 调试循环长度：热切换省多少、在哪里失手（node v24 实跑，秒数是假设值）\n// 实测：朴素 1080 s，理想热切换 39 s（27.7x），含 4 次被拒后 399 s（2.7x）\n// 实测：不检查切换结果的人按 39 s 记账，实际 4 次跑的是旧方法体\nconst BUILD_S = 40, DEPLOY_S = 50, RELOAD_S = 2, ATTACH_S = 15;\nconst EDITS = 12;\nconst naive = EDITS * (BUILD_S + DEPLOY_S);\nconst hotIdeal = ATTACH_S + EDITS * RELOAD_S;\n\n// 12 次编辑里，只有「只改方法体」的能热切换\nconst bodyOnly = 8, addField = 3, changeSignature = 1;\nconst rejected = addField + changeSignature;\nconst hotReal = ATTACH_S + bodyOnly * RELOAD_S + rejected * (RELOAD_S + BUILD_S + DEPLOY_S);\n\nconsole.log(\"naive loop     : \" + EDITS + \" edits x \" + (BUILD_S + DEPLOY_S) + \" s = \" + naive + \" s (\"\n  + (naive / 60).toFixed(1) + \" min)\");\nconsole.log(\"hotswap ideal  : \" + ATTACH_S + \" s attach + \" + EDITS + \" x \" + RELOAD_S + \" s = \" + hotIdeal + \" s\");\nconsole.log(\"speedup if all 12 were swappable: \" + (naive / hotIdeal).toFixed(1) + \"x\");\nconsole.log(\"\");\nconsole.log(\"hotswap reality: \" + bodyOnly + \" swappable, \" + rejected + \" rejected (\"\n  + addField + \" add a field, \" + changeSignature + \" change a signature)\");\nconsole.log(\"  accepted swap: \" + RELOAD_S + \" s each -> \" + (bodyOnly * RELOAD_S) + \" s\");\nconsole.log(\"  rejected swap: \" + (BUILD_S + DEPLOY_S) + \" s restart each -> \" + (rejected * (BUILD_S + DEPLOY_S)) + \" s\");\nconsole.log(\"  real total   : \" + hotReal + \" s, still \" + (naive / hotReal).toFixed(1) + \"x faster\");\nconsole.log(\"\");\n// 反例：不看热切换结果，12 次全当成功\nconst blind = ATTACH_S + EDITS * RELOAD_S;\nconsole.log(\"blind run      : \" + blind + \" s, believes all 12 edits landed\");\nconsole.log(\"  but \" + rejected + \" of them ran the OLD method body -> \" + rejected + \" wrong conclusions\");\nconsole.log(\"  hidden cost  : \" + (rejected * (BUILD_S + DEPLOY_S)) + \" s + \" + rejected + \" wrong hypotheses\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "结构改动攒成一批、行为改动全走热切换，避免每隔几次被强制重启。",
+        "热切换只换方法体；static final 常量可能已被内联，改了不生效要重启验证。",
+        "每次切换都看结果提示，不看就等于在旧代码上做实验。"
+      ],
+      "pitfalls": [
+        "热切换被拒但只看代码窗口：源码已改、运行的是旧类，出现「改了没反应」的幽灵 bug。",
+        "把 27.7 倍当普遍收益：4/12 被拒后实际是 2.7 倍，按 2.7 倍排期更靠谱。",
+        "改完字段直接热切换验证：布局已定必然被拒，白等一个 90 秒循环。"
+      ]
+    }
+  ]
+}

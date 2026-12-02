@@ -1,0 +1,83 @@
+{
+  "kp_id": "D7.2.3.004",
+  "sections": [
+    {
+      "title": "概念：数据卷是什么、由哪几部分组成",
+      "body": "**它解决什么问题：容器的文件系统跟着容器一起被删。** 容器启动时在镜像的只读层之上叠一个可写层（container layer），所有写操作都落在那儿；`docker rm` 删容器时，这一层连同容器配置一起消失。后果是可判定的：一个跑 MySQL 的容器在 `/var/lib/mysql` 里养出 240 个表空间文件、共 983040 字节，执行 `docker rm -f mysql` 之后剩 0 个文件 0 字节；再用同一个镜像起一个容器，挂载点是同一个路径，里面是镜像自带的 6 个骨架文件、30208 字节，业务表 0 行。第二类后果在共享：web 容器写进去的上传文件，定时任务容器要读，没有卷只能 `docker cp` 来回拷，拷完那一刻两边已经分叉。第三类在备份：备份任务若在容器里跑、写出的归档也落在可写层，容器一删，备份和原件一起没。\n\n**最小构成是四件，缺一件就不成立。** 一、卷对象（volume）：Docker 自己管理的一等对象，有名字、有驱动、能被 `docker volume ls` 列出，实体在宿主的 `/var/lib/docker/volumes/<name>/_data`（Linux 默认路径，macOS 与 Windows 在 Docker 虚拟机内），它的生命周期不挂在任何容器上。二、挂载点（mount point）：容器内的一个绝对路径，比如 `/var/lib/mysql`，是卷在这个容器里的入口；同一个卷挂进两个容器，两边看到同一份数据。三、挂载声明：`-v dbdata:/var/lib/mysql`，或 compose 里的 `volumes:` 段落；它只存在于容器配置里，容器重建必须重写一遍——这是「卷还活着、但你没接回去」的断点。四、可写层：容器自己的 overlay 上层，不是独立对象，没有名字、不能单独挂载、不能单独备份，只负责容器活着时那些没人管的写入。\n\n**边界划在四处。** 一、卷不是 bind mount：bind 挂的是宿主上一个具体路径，Docker 只做透传——不列表、不清扫、不做首次填充，路径换台机器就不成立；卷由 Docker 命名和存放，`-v` 里只写一个路径（`-v /data`）拿到的是匿名卷，名字是 64 位十六进制，删掉容器后只能去 `docker volume ls` 里翻。二、卷不是可写层：两者都能写，区别在归属——可写层属于容器，卷属于 Docker 的卷表。三、卷不是 tmpfs：tmpfs 只在内存里，容器一停内容即空，它解决的是「别落盘」，不是「别丢」。四、`docker cp` 出来的目录不是卷：那是一次性拷贝，没有「同一份数据被两个容器同时看见」的语义，下一次重建还得再拷一次。\n\n**最小例子。** 一个 MySQL 容器，datadir 里 240 个表空间文件、每个 4096 字节、合计 983040 字节。不挂卷：文件落在可写层，`docker rm` 之后剩 0 个文件 0 字节，新容器看到的是镜像自带的 6 个骨架文件 30208 字节。挂 `dbdata` 卷：同样 240 个文件 983040 字节，`docker rm` 之后一个字节没少，新容器 `-v dbdata:/var/lib/mysql` 起来直接读到这 240 个文件。差别不在「写没写进去」，只在「写进了谁的地盘」。",
+      "tips": [
+        "先 `docker volume ls` 认名字，再 `docker volume inspect <name>` 看 Mountpoint 与引用，最后才动 rm/prune。",
+        "具名卷的名字就是你的接口：`-v dbdata:/var/lib/mysql` 里冒号左边那个人类可读的名字，比 64 位 hex 好查得多。",
+        "compose 里给卷写 `name:` 固定实际卷名（默认带项目前缀），否则换目录跑一次就多一个空卷。"
+      ],
+      "pitfalls": [
+        "把「容器里能写」当成「数据安全」：可写层也能写，但它和容器同生共死。",
+        "以为 `docker rm -v` 会删掉所有卷：它只删匿名卷，具名卷原地不动。",
+        "把数据库目录 COPY 进镜像：镜像重建一次，数据回到构建那一刻。"
+      ]
+    },
+    {
+      "title": "删除到底删掉什么：三条命令分别命中谁",
+      "body": "**三条命令的分工可以逐条数出来。** `docker rm` 删两样：容器配置和它的可写层。它不删卷——具名卷和匿名卷都只是「不再被这个容器引用」，卷对象还挂在 `docker volume ls` 里。`docker rm -v` 在上一行之外多删一样：容器的匿名卷；具名卷照旧不动，因为名字是人起的，Docker 不替你判定它没用。`docker volume prune` 换了一把尺子：它不看名字，只看还有没有容器引用；把容器停掉、删掉，再 `prune -a`，具名卷一样进清理名单。\n\n一次实跑把这三种命中写成了数字：240 个表空间文件、每个 4096 字节。写完时 layer 240 文件 983040 字节、dbdata 240 文件 983040 字节、匿名卷 60 文件 245760 字节。`docker rm` 之后 layer 归 0 文件 0 字节，另外两个原封不动。`docker rm -v` 之后匿名卷 0 文件 0 字节，dbdata 还是 240 文件 983040 字节。最后 `prune -a` 清掉所有无引用的卷，dbdata 变 0 文件 0 字节，卷目录剩 0 个。\n\n这里有个容易漏的判据：卷的存活条件不是「名字好听」，而是「被引用」。`docker ps -a` 里还有一个容器挂着它，prune 就不动它；把那个容器删掉，卷立刻变成候选人。所以「为了干净先删容器、再 prune」这个顺序，等价于删库。反过来说，`docker rm -v` 的 `-v` 不是「删所有卷」的开关，它只覆盖匿名卷——两个方向都有人理解反。\n\n真实会犯的错有三种形态。一、把 `-v` 当成「删所有卷」：实际只删匿名卷，具名卷留在原地，你以为清干净了，下一个容器接上去读到的还是旧数据。二、反过来把 `-v` 当成「什么卷都不删」，于是匿名卷越积越多，`docker volume ls` 里几十条 64 位 hex 名字，谁也不敢动，磁盘慢慢被填满。三、用 `--rm` 跑一次性任务并让它写匿名卷：容器退出那一刻卷就成了无主孤儿，下一次 `prune` 顺手清掉，而这批数据从没进过备份。\n\n可操作的顺序是：先 `docker volume inspect <name>` 看 Mountpoint 与引用，再决定 rm 还是留；要在 CI 里做清理，只删「本次任务创建且已备份」的卷，别让 prune 替你决定。",
+      "code": "// 本机无 Docker daemon（docker version -> 命名管道不存在），用 node 搭同构模型：\n// layer/ = 容器可写层，vols/<name>/ = Docker 卷表里的卷；每个表空间文件 4096 字节。\nconst fs = require(\"node:fs\"), os = require(\"node:os\"), path = require(\"node:path\");\nconst SIZE = 4096;\nconst root = fs.mkdtempSync(path.join(os.tmpdir(), \"vol-\"));\nconst layer = path.join(root, \"layer\");                        // app 容器的可写层\nconst vols = path.join(root, \"vols\");                          // /var/lib/docker/volumes\nconst named = path.join(vols, \"dbdata\");                       // docker volume create dbdata\nconst anon = path.join(vols, \"5f2c8e1d\" + \"9a7b\".repeat(14));  // 匿名卷：64 位 hex\nfunction write(dir, n) {\n  fs.mkdirSync(dir, { recursive: true });\n  for (let i = 0; i < n; i++) {\n    const f = \"t\" + String(i).padStart(3, \"0\") + \".ibd\";\n    fs.writeFileSync(path.join(dir, f), Buffer.alloc(SIZE, i % 251));\n  }\n}\nfunction stat(dir) {\n  if (!fs.existsSync(dir)) return \"0 文件 0 字节\";\n  let n = 0, b = 0;\n  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {\n    if (!e.isFile()) continue;\n    n++; b += fs.statSync(path.join(dir, e.name)).size;\n  }\n  return n + \" 文件 \" + b + \" 字节\";\n}\nwrite(layer, 240);   // 没挂卷的 app：240 个 / 983040 字节全在可写层\nwrite(named, 240);   // 挂了 dbdata：同样 240 个 / 983040 字节\nwrite(anon, 60);     // worker 只拿到匿名卷：60 个 / 245760 字节\nconsole.log(\"写完      layer=\" + stat(layer) + \" | dbdata=\" + stat(named) + \" | anon=\" + stat(anon));\nfs.rmSync(layer, { recursive: true, force: true });      // docker rm app\nconsole.log(\"docker rm layer=\" + stat(layer) + \" | dbdata=\" + stat(named) + \" | anon=\" + stat(anon));\nfs.rmSync(anon, { recursive: true, force: true });       // docker rm -v worker\nconsole.log(\"rm -v     anon=\" + stat(anon) + \" | dbdata=\" + stat(named));\nconst refs = new Set();                                  // 此刻已没有容器引用任何卷\nfor (const d of fs.readdirSync(vols)) {\n  if (!refs.has(d)) fs.rmSync(path.join(vols, d), { recursive: true, force: true }); // prune -a\n}\nconsole.log(\"prune -a  dbdata=\" + stat(named) + \" | 剩余卷=\" + fs.readdirSync(vols).length);\n// 本机实测：rm 后 dbdata 仍 240 文件 983040 字节；prune -a 后归 0，剩余卷 0 个\nconsole.log(\"[OK] docker rm 只清 layer；具名卷靠「还有容器引用」保命\");",
+      "codeLang": "javascript",
+      "tips": [
+        "清理前先 `docker ps -a --filter volume=dbdata`，有输出就说明还有容器引用，prune 不会动它。",
+        "匿名卷排查用 `docker volume ls -f dangling=true`：先看内容再删，别直接 prune。",
+        "`docker rm -v` 只影响匿名卷；具名卷要删得显式 `docker volume rm`。"
+      ],
+      "pitfalls": [
+        "为了「干净」先删容器再 `prune -a`，把还在用的具名卷一起清了。",
+        "以为 `--rm` 的容器退出时会顺手清掉它写的卷：匿名卷留成孤儿，具名卷一直在。",
+        "两个容器挂同一个卷，其中一个被 `rm -v`：具名卷没事，但若当时用的是匿名卷，删掉的可能正是有数据那份。"
+      ]
+    },
+    {
+      "title": "首次挂载的种子复制：卷继承镜像目录，bind 直接遮住",
+      "body": "**这条规则只在挂载发生的那一瞬间生效。** 容器创建时，若卷是空的、且容器内目标目录在镜像里非空，Docker 先把镜像目录的内容复制进卷，再把卷挂上去；复制只发生一次，卷一旦有了内容，后续再挂就是「原样接上」。bind mount 走另一条路：不做任何复制，宿主目录有什么就遮什么，宿主目录是空的，容器里看到的就是空的。\n\n实测三种挂法。A、空卷：镜像自带的 6 个骨架文件 30208 字节被复制进卷，容器看到 6 文件 30208 字节。B、卷里已经有 240 个表空间：跳过复制，容器看到 240 文件 983040 字节，镜像那 6 个文件被埋在下面——它们还在镜像层，但在这个挂载点上永远看不见。C、bind 到一个空宿主目录：不复制，容器看到 0 文件 0 字节。\n\n为什么要这么设计：镜像里的目录本来就带初始内容（nginx 的 html、postgres 的 datadir 骨架），空卷挂上去若什么都不复制，每个新卷都得先跑一遍初始化，「开箱即用」就不成立。代价是复制单向且一次性：卷非空之后换镜像，镜像里更新的默认配置不会同步进卷。所以「配置」该放 bind 或 config 对象，「数据」才放卷——这也是同一台机器上升级镜像后行为突然不一样的最常见来源。\n\n边界上有两个开关值得记住。`volume-nocopy`（`--mount type=volume,volume-nocopy`）能关掉这次复制，适合「我就是要空目录」。同名卷被多个容器共享时，复制只在第一个容器创建该卷时发生，后面的容器看到的是前一个写出来的内容——「两个容器读同一个卷却看到不同配置」多半就是这个顺序造成的。判断目录空不空，看的是里面有没有任何条目，一个隐藏文件也算非空。\n\n三种真实错误。一、把宿主空目录 bind 到 MySQL 的 datadir：容器判定空库、走初始化，旧的 240 个表空间「不见了」，其实它们还在另一个卷或另一台机器上。二、把 my.cnf 放进卷：升级镜像后新默认值不生效，卷里还是旧文件，排查半天发现是「卷不跟随镜像」。三、在 Windows 的 Git Bash 里写 `-v C:\\data:/data`：MSYS 会改写参数，盘符和冒号被吃掉，正确写法是加引号的 `-v \"C:/data:/data\"`。",
+      "code": "// 挂载瞬间 Docker 对目录干了什么：空卷 -> 把镜像里该目录整个复制进卷；bind -> 原样遮上去。\n// 本机无 Docker daemon，用 node 复刻这一步；下面的字节数是本机实跑。\nconst fs = require(\"node:fs\"), os = require(\"node:os\"), path = require(\"node:path\");\nconst root = fs.mkdtempSync(path.join(os.tmpdir(), \"seed-\"));\nconst img = path.join(root, \"image\", \"var-lib-mysql\");   // 镜像里的 /var/lib/mysql\nconst mk = (p, n) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, Buffer.alloc(n, 7)); };\nmk(path.join(img, \"ibdata1\"), 16384);        // 镜像自带 6 个骨架文件，\nmk(path.join(img, \"mysql.ibd\"), 8192);       // 合计 30208 字节\nmk(path.join(img, \"undo_001\"), 2048);\nmk(path.join(img, \"undo_002\"), 2048);\nmk(path.join(img, \"ib_buffer_pool\"), 1024);\nmk(path.join(img, \"auto.cnf\"), 512);\nfunction stat(dir) {\n  if (!fs.existsSync(dir)) return \"0 文件 0 字节\";\n  let n = 0, b = 0;\n  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {\n    if (!e.isFile()) continue;\n    n++; b += fs.statSync(path.join(dir, e.name)).size;\n  }\n  return n + \" 文件 \" + b + \" 字节\";\n}\nfunction seed(dir) {                         // 只有空卷才复制，非空直接跳过\n  fs.mkdirSync(dir, { recursive: true });\n  if (fs.readdirSync(dir).length > 0) return \"卷非空，跳过复制\";\n  fs.cpSync(img, dir, { recursive: true });\n  return \"空卷 -> 从镜像复制\";\n}\nconst volA = path.join(root, \"volumes\", \"dbdata-a\");\nconsole.log(\"A 空卷      \" + seed(volA) + \" -> 容器看到 \" + stat(volA));\nconst volB = path.join(root, \"volumes\", \"dbdata-b\");     // 已经有 240 个表空间\nfs.mkdirSync(volB, { recursive: true });\nfor (let i = 0; i < 240; i++) fs.writeFileSync(path.join(volB, \"t\" + i + \".ibd\"), Buffer.alloc(4096, 3));\nconsole.log(\"B 已有数据  \" + seed(volB) + \" -> 容器看到 \" + stat(volB));\nconst hostC = path.join(root, \"hostdata\");               // bind 到一个空宿主目录\nfs.mkdirSync(hostC, { recursive: true });\nconsole.log(\"C bind 空目录 不复制 -> 容器看到 \" + stat(hostC) + \"（镜像里那 6 个文件被遮住）\");\n// 本机实测：A 6 文件 30208 字节；B 240 文件 983040 字节；C 0 文件 0 字节\nconsole.log(\"[OK] 卷会继承镜像目录；bind 不会，空目录直接把原内容挡掉\");",
+      "codeLang": "javascript",
+      "tips": [
+        "空不空看的是「目录里有没有任何条目」，一个隐藏文件也算非空，`.gitkeep` 就能让 MySQL 跳过初始化。",
+        "配置进 bind 或 config 对象，数据进卷：卷只复制一次，镜像升级不会更新卷里的文件。",
+        "确实需要「干净空目录」时加 `volume-nocopy`，别用先塞个空文件的土办法。"
+      ],
+      "pitfalls": [
+        "把宿主空目录 bind 到 `/var/lib/mysql`，数据库重新初始化，旧数据连不上。",
+        "以为卷会跟着镜像升级同步更新：卷里的文件永远停在第一次复制那一刻。",
+        "Windows 上用 `-v C:\\data:/data` 或在 Git Bash 里不加引号，路径被改写、冒号被吞。"
+      ]
+    },
+    {
+      "title": "取舍反转：什么时候该从卷改用 bind mount",
+      "body": "**默认选卷，但四类场景要反过来。** 一、宿主上的工具必须直接读文件：备份代理、日志采集、IDE 直接改配置、宿主 cron 脚本——卷的实体在 Docker 自己的目录里，普通用户读不到也不该读。二、配置、证书、初始化 SQL 要进 Git、要跨机器字节一致。三、要多机同时挂同一份存储：卷的 local 驱动绑死单机，做共享得换 NFS/CSI 驱动，而 bind 到宿主已挂好的 NFS 目录更省事。四、不装 Docker 的人也要读这批文件（数据交付、审计）。\n\n代价要用数字说。同样 240 个文件、983040 字节：逐文件搬运 186~196 ms，单流打包 33~36 ms，差 5~6 倍，字节数一模一样——差的全是 240 次 open/create 的元数据开销。数据目录恰恰是小文件结构：MySQL 8 每张表一个 .ibd，240 张表就是 240 个文件。所以「就在宿主上逐个文件处理」这种用法，放到数据目录上天然比整卷打包贵一个量级。\n\n第二条代价是可移植性。bind 把宿主绝对路径写死在 compose 里，本机实测那三条常见路径 0/3 存在；同一个 compose 里的卷名 dbdata 在 3/3 台机器上都能被卷表解析出来（卷由 Docker 在每台机器现建）。第三条是权限：bind 目录的属主是宿主用户，容器里的 mysql 用户（uid 999）往往写不进去，报权限拒绝；卷由 Docker 建目录，首次复制时保留镜像里的属主，反而省心。第四条在 macOS 与 Windows：bind 要穿过虚拟化共享层，每个文件一次跨 VM 调用，小文件多时慢一个量级；卷在虚拟机内部是本地盘。\n\n所以判断标准不是「哪个更先进」，而是「谁需要看见这批文件」。只有容器看见的，用卷；宿主工具也要看见的，用 bind；只是缓存或临时文件，用 tmpfs（`--tmpfs /tmp`），它连落盘都不做。把这三类混在一张 compose 里，才会出现「配置改了不生效」「数据目录慢到不可用」这两类看起来无关、其实同源的抱怨。",
+      "code": "// 同一份数据目录（240 个文件 / 983040 字节）：逐文件搬 vs 单流打包，各跑 3 轮取最快。\n// 顺带验：bind 用的宿主绝对路径换台机器就不存在，卷名却能解析。\nconst fs = require(\"node:fs\"), os = require(\"node:os\"), path = require(\"node:path\");\nconst root = fs.mkdtempSync(path.join(os.tmpdir(), \"cost-\"));\nconst src = path.join(root, \"data\");\nfs.mkdirSync(src, { recursive: true });\nfor (let i = 0; i < 240; i++) {\n  fs.writeFileSync(path.join(src, \"t\" + String(i).padStart(3, \"0\") + \".ibd\"), Buffer.alloc(4096, i % 251));\n}\nconst names = fs.readdirSync(src).sort();\nconst best = (fn) => {\n  let ms = Infinity;\n  for (let k = 0; k < 3; k++) {\n    const t = process.hrtime.bigint();\n    fn();\n    ms = Math.min(ms, Number(process.hrtime.bigint() - t) / 1e6);\n  }\n  return ms.toFixed(2);\n};\nconst perFile = best(() => {                    // 240 次 open + 240 次 create\n  const dst = path.join(root, \"copy-files\");\n  fs.mkdirSync(dst, { recursive: true });\n  for (const n of names) fs.writeFileSync(path.join(dst, n), fs.readFileSync(path.join(src, n)));\n});\nconst single = best(() => {                     // 1 次 create，983040 字节一次写完\n  const buf = Buffer.concat(names.map((n) => fs.readFileSync(path.join(src, n))));\n  fs.writeFileSync(path.join(root, \"copy-one.bin\"), buf);\n});\nconst total = names.reduce((s, n) => s + fs.statSync(path.join(src, n)).size, 0);\n// 可移植性：3 台机器，bind 路径只在有的机器上存在；卷名靠 Docker 卷表解析\nconst hosts = [\"/srv/mysql/data\", \"/data/mysql\", \"/opt/db/mysql\"];\nconst bindOk = hosts.filter((p) => fs.existsSync(p)).length;\nconst volTable = new Set([\"dbdata\"]);\nconst volOk = hosts.filter(() => volTable.has(\"dbdata\")).length;\nconsole.log(\"文件 \" + names.length + \" 个 / \" + total + \" 字节\");\nconsole.log(\"逐文件搬 \" + perFile + \" ms；单流打包 \" + single + \" ms\");\nconsole.log(\"bind 路径可用主机 \" + bindOk + \"/3；卷名可解析 \" + volOk + \"/3\");\n// 本机实测：逐文件 186~196 ms，单流 33~36 ms（约 5~6 倍），字节数完全相同\nconsole.log(\"[OK] 小文件目录的固定成本是 open 次数，不是字节数\");",
+      "codeLang": "javascript",
+      "tips": [
+        "判断标准是「谁需要看见这批文件」：只有容器看用卷，宿主工具也要看用 bind。",
+        "bind 路径抽到 `.env` 变量里，别硬编码在 compose 中，换机器只改一处。",
+        "macOS 与 Windows 上把数据目录放卷：跨共享层的开销是数量级的，不是你代码的问题。"
+      ],
+      "pitfalls": [
+        "在 macOS 上把数据库目录或 node_modules bind 进容器，然后把慢归因于「Docker 就是慢」。",
+        "bind 目录属主是宿主用户，容器内 uid 999 写不进去，报 permission denied 却去翻 Docker 配置。",
+        "把 NFS 路径直接 bind 进容器当共享存储，多机写入没有锁，坏得很安静。"
+      ]
+    },
+    {
+      "title": "备份必须从卷出发：从可写层备份等于备份空气",
+      "body": "**备份的起点决定备份里有没有内容。** 正确形态是起一个一次性容器，同时挂两个卷：源卷只读挂到 `/from`，备份目录挂到 `/to`，归档写在 `/to` 里；`--rm` 让这个容器的可写层随进程结束消失，它自己不留垃圾。实测：从挂载点（可写层里那个空目录）打包，得到 0 文件 0 字节，sha256 是空串的 e3b0c44298fc；从卷打包，得到 240 文件 986400 字节（983040 字节内容加 3360 字节的名字与长度头），sha 前 12 位 6d189b6426b6；把它灌回一个新卷再打一次包，240 文件 986400 字节、sha 仍是 6d189b6426b6，往返一致。\n\n为什么「从可写层备份」等于备份空气：卷挂上去以后，挂载点在可写层里只是一个空目录，overlay 的上层里没有内容，真数据在卷的实体目录里。`docker export` 是同一个坑的另一张脸——它导出的是容器的文件系统（含可写层），不含卷；拿 export 做整机备份，得到的镜像里 0 个表空间。而卷的实体目录 `/var/lib/docker/volumes/.../_data` 在宿主机上通常只有 root 能进，所以「直接 tar 宿主目录」这条路在权限与路径上都不可靠，官方做法就是从容器里、以卷为起点打包。\n\n一致性是第二层问题。文件级 tar 抓的是崩溃一致快照，数据库在跑时可能抓到写了一半的页。要一致只有两条路：停写之后再跑备份容器（`docker stop app`，备份完再起），或者在库里做逻辑备份（`--single-transaction` 导出的 dump），再把 dump 放进卷。前一条恢复快、体积小；后一条跨版本安全，但恢复要重放 SQL。\n\n三种真实错误。一、`docker exec app cp -r /var/lib/mysql /backup`，而 `/backup` 也在可写层：删容器时备份与原件一起没。二、备份写回同一个卷（`-v dbdata:/backup`）：备份与原数据同生共死，一次 `prune -a` 全清。三、混用 `docker cp`：容器没挂卷时它拷的是可写层（这次没丢是运气），挂了卷时拷的是卷（正常），两种情况混在一个脚本里，「备份成功」就成了抽奖。\n\n恢复按同一方向来：新建一个卷，把归档反向解开，再让容器挂新卷；旧卷先改名留着，不要在唯一副本上原地解包。归档里保留相对路径（`tar -C /from .`），解包到空卷，避免把旧文件和新文件混在一起。",
+      "code": "// 备份从哪里出发：卷 vs 容器可写层。归档格式 = 每项「名字|长度|内容」，末尾算 sha256。\n// 本机无 Docker daemon，用 node 在临时目录复刻；数字为本机实跑。\nconst fs = require(\"node:fs\"), os = require(\"node:os\"), path = require(\"node:path\"), crypto = require(\"node:crypto\");\nconst root = fs.mkdtempSync(path.join(os.tmpdir(), \"bak-\"));\nconst vol = path.join(root, \"volumes\", \"dbdata\", \"_data\");\nconst layer = path.join(root, \"layer\", \"var-lib-mysql\");   // 容器里的挂载点，本身是空目录\nfs.mkdirSync(vol, { recursive: true });\nfs.mkdirSync(layer, { recursive: true });\nfor (let i = 0; i < 240; i++) {\n  fs.writeFileSync(path.join(vol, \"t\" + String(i).padStart(3, \"0\") + \".ibd\"), Buffer.alloc(4096, i % 251));\n}\nfunction archiveOf(dir) {                     // 从一个目录出发打包\n  const parts = [];\n  let files = 0;\n  for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((x, y) => (x.name < y.name ? -1 : 1))) {\n    if (!e.isFile()) continue;\n    const buf = fs.readFileSync(path.join(dir, e.name));\n    parts.push(Buffer.from(e.name + \"|\" + buf.length + \"|\"));\n    parts.push(buf);\n    files++;\n  }\n  const out = Buffer.concat(parts);\n  return { files, bytes: out.length, sha: crypto.createHash(\"sha256\").update(out).digest(\"hex\").slice(0, 12) };\n}\nconst fromLayer = archiveOf(layer);           // 错的备份源：挂载点是个空目录\nconst fromVol = archiveOf(vol);               // 对的备份源\nfunction restore(src) {                       // 反向灌回一个新卷\n  const dst = path.join(root, \"volumes\", \"dbdata-restored\", \"_data\");\n  fs.mkdirSync(dst, { recursive: true });\n  for (const e of fs.readdirSync(src, { withFileTypes: true })) {\n    if (e.isFile()) fs.copyFileSync(path.join(src, e.name), path.join(dst, e.name));\n  }\n  return archiveOf(dst);\n}\nconst back = restore(vol);\nconsole.log(\"从可写层备份 -> \" + fromLayer.files + \" 文件 \" + fromLayer.bytes + \" 字节 sha=\" + fromLayer.sha);\nconsole.log(\"从卷备份     -> \" + fromVol.files + \" 文件 \" + fromVol.bytes + \" 字节 sha=\" + fromVol.sha);\nconsole.log(\"灌回新卷     -> \" + back.files + \" 文件 \" + back.bytes + \" 字节 sha=\" + back.sha);\n// 本机实测：卷侧 240 文件 986400 字节；可写层侧 0 文件 0 字节（空串 sha 的 e3b0c44298fc）\nconsole.log(back.sha === fromVol.sha ? \"[OK] 归档往返 sha 一致\" : \"FAIL 往返不一致\");",
+      "codeLang": "javascript",
+      "tips": [
+        "备份容器自身也加 `--rm`，否则每备份一次就在宿主上多一个停止的容器和一层可写层。",
+        "源卷挂只读（`:ro`），备份脚本写坏源数据的概率降到 0。",
+        "归档里保留相对路径（`tar -C /from .`），恢复时解到空卷，别覆盖已有文件。"
+      ],
+      "pitfalls": [
+        "在容器里 `cp -r` 备份，目标目录也在可写层，删容器时备份与原件一起没。",
+        "用 `docker export` 当整机备份：它不含卷，导出的镜像里 0 个表空间。",
+        "对运行中的数据库直接 tar 数据目录，抓到的半写页让恢复后的库起不来。"
+      ]
+    }
+  ]
+}

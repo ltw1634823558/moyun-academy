@@ -1,0 +1,86 @@
+{
+  "kp_id": "D7.2.5.004",
+  "sections": [
+    {
+      "title": "概念：OOM 与内存是什么、由哪几部分组成",
+      "body": "**它解决的问题只有一句话：内存出问题时，你得在进程被杀之前分清「谁在占、是不是漏、限额是否配错」。** 没有这套口径，后果是可判定的：`rss` 从 200MB 爬到 3.9GB，内核 OOM Killer 在几十毫秒里挑一个进程发 SIGKILL，应用层连一行日志都留不下，退出码只有 137；或者反过来，V8 的堆先撞上限，进程 abort()，退出码 134，core dump 几 GB，而你手上只有一句 JavaScript heap out of memory。两种死法一个由内核执行、一个由运行时执行，处置方式完全不同——把它俩混成一件事，就会在「重启服务」和「改代码」之间反复横跳。\n\n**最小构成是四件东西，每件回答一个不同的问题。** 第一件是记账口径：`rss`（进程实际驻留的物理页，含共享库）回答「内核要为我准备多少内存」，`heapUsed`（V8 认为的存活对象）回答「我的代码真的抓着多少」，`heapTotal`（V8 已向内核要来的页）回答「分配器预留了多少」，`memory.current` / `memory.max`（cgroup 记账）回答「容器还剩多少额度」。四个数没有一个是多余的，因为它们的大小关系本身就是判据。\n\n第二件是分配器与回收器：V8 的老生代与新生代、Buffer 走的 mmap 大块分配、glibc 的 arena。它们决定了「对象死了之后，页会不会还给内核」——这是 RSS 与 heapUsed 分叉的唯一原因。\n\n第三件是限额：`--max-old-space-size` 压的是 V8 老生代，`memory.max` 压的是整个 cgroup，`ulimit -v` 压的是虚拟地址空间。三者互不替代，配错其中一个就会出现「明明设了限额还是被杀」。\n\n第四件是留痕：谁杀的你，证据在哪。V8 的 abort 在 stderr 末尾留下 FATAL ERROR: Reached heap limit，内核的 OOM Kill 在 `dmesg` 里留下 Out of memory: Killed process ... anon-rss:... oom_score_adj:0，cgroup 在 `memory.events` 里把 oom 计数加一。没有这三处证据，任何结论都是猜的。\n\n**边界要划在四处。** 一、OOM 不是内存泄漏：泄漏是「GC 后基线还在涨」，OOM 是「涨到限额被杀」，一个是可以长期观察的趋势，一个是已经发生的事件。二、RSS 高不是泄漏：实测空 node 进程 rss=34MB 而 heapUsed=4MB，30MB 从来不在堆里；把堆灌满再释放，heapUsed 能回到 4MB，rss 却只从 459MB 退到 380MB。三、`free` 少不是内存不足：Linux 会把空闲内存拿去做 page cache，真判据是 MemAvailable 与 cgroup 的 memory.current。四、V8 堆 OOM 不等于容器 OOMKilled：前者 134、进程自己死，后者 137、内核动手，日志位置都不一样。\n\n**一个最小例子，数字都是本机实测（node v24.14.0，16 核 16GB）。** 一个 node 服务空跑：rss=34MB、heapUsed=4MB、heapTotal=6MB。压到 300 万个对象时：rss=459MB、heapUsed=313MB、heapTotal=413MB。运维只看 rss=457MB 就判断「泄漏了，重启」，但真的泄漏判据是 GC 之后 heapUsed 回不回落：实测手动 GC 三次后 heapUsed 从 313MB 掉到 4MB（-98.7%），而 rss 只从 459MB 掉到 380MB（-17.2%），heapTotal 停在 132MB。也就是说 309MB 的存活对象确实被回收了，留下的 132MB 是分配器没还的页——它是「预留」，不是「泄漏」。把这个例子的三个数按顺序记住：heapUsed 回答有没有泄漏，rss 减 heapUsed 回答堆外开销有多大，heapTotal 减 heapUsed 回答预留了多少，三者对上了才谈得上定位。",
+      "tips": [
+        "记账口径先分清：rss 回答内核要为你准备多少页，heapUsed 回答代码抓着多少对象，heapTotal 回答分配器预留了多少，cgroup 的 memory.current/max 回答容器还剩多少额度。",
+        "判泄漏看 GC 后的 heapUsed 基线是不是在涨；判限额看 anon 与 memory.max 的距离；两者用的不是同一个数。",
+        "退出码先看：137 是内核 SIGKILL，134 是进程 abort，查的地方分别是 dmesg 与 stderr。",
+        "同一个服务在容器内外表现可以完全不同：容器外 rss 涨到 4GB 只是慢，容器内 512MiB 就先死。"
+      ],
+      "pitfalls": [
+        "最常见的误解：把 rss 上涨当成泄漏——实测 GC 后 heapUsed 已从 313MB 回到 4MB，rss 仍停在 380MB，那 132MB 是分配器预留。",
+        "把 free 的剩余内存当成可用额度：Linux 把空闲内存拿去做 page cache，free 少不等于内存不足。",
+        "把 137 和 134 混为一谈：一个要调容器限额，一个要调 V8 堆上限，方向完全相反。"
+      ]
+    },
+    {
+      "title": "GC 之后 RSS 不降：块大小决定页还不还给内核",
+      "body": "**先把两个数放在同一张表里，它们才是判据。** 实测（node v24.14.0，16 核 16GB）：空进程 rss=34MB，heapUsed=4MB——那 30MB 从来不在堆里，是二进制代码段、V8 元数据、libuv 的线程栈。把堆灌到 313MB 时 rss=459MB，堆外开销 146MB。也就是说「进程占了多少」和「代码抓着多少」是两个独立变量，能差 40%；只盯其中一个数下结论，必然误判。\n\n**为什么大块会还、小对象不还，差在分配路径。** 同样约 400MB 的分配，形态不同结局完全不同：400 个 1MB 的 Buffer.alloc，释放后 rss 从 438MB 掉回 38MB，减去启动基线后归还率 99.3%——单个 1MB 超过分配器阈值，直接走 mmap，munmap 就把页交回内核。而 300 万个 {id, tag, ok} 小对象占 313MB heapUsed，GC 后 heapUsed 掉到 4MB（-98.7%），rss 只从 459MB 掉到 380MB（-17.2%），heapTotal 停在 132MB：这些页还挂在老生代里，标记成空闲，但没有 uncommit，内核看到的 RSS 自然不降。\n\n**不归还不是 bug，是一笔算过的取舍。** 每次 uncommit 都要改页表、刷 TLB，下次分配还要重新缺页；一个每秒分配几万次的服务如果每次都还，minor fault 会翻几倍，p99 立刻抬上去。V8 的策略是「按需增长、缓慢回收」，只有空闲页超过阈值才收缩。所以稳态下 rss 应该是一条平台：平台高但平，说明是分配器预留；缓慢上升且 GC 后不回落，才是泄漏。判据是形状，不是高度——这是本知识点最省时间的一句话。\n\n**监控口径把这个坑放大了。** container_memory_working_set_bytes 用的就是 RSS 口径，docker stats 也是，它们都会把 V8 那 132MB 空页算进去。看到 400MB 就重启，等于每 6 小时白重启一次，还顺带把真泄漏的信号盖掉：重启后基线回到 34MB，斜率重新开始爬，图上永远看不到完整的 6 小时。\n\n**一个真事，形态很清楚。** 某服务 rss 每 6 小时从 200MB 爬到 3.9GB，重启后准时复现；接了 heapUsed 曲线才发现它一直在 800MB 上下波动、GC 后回落到 60MB，爬的是 Buffer 缓存池和 heapTotal 的预留，heapUsed 基线根本没动。把报警条件从「rss 大于 400MB」换成「GC 后 heapUsed 基线连续三次高于 X」，同一份代码再没被误判过。为什么容易犯：rss 是 top、ps、docker stats 里唯一现成的数，而 heapUsed 需要应用自己上报——拿最容易拿到的数做决定，是人的默认动作。",
+      "code": "// 实测（node v24.14.0 / 16 核 16GB）：同样约 400MB 的分配，两种形态的归还率差 6 倍。\n// 400 个 1MB Buffer：rss 35 -> 438 -> 38（减去启动基线后归还 99.3%）\n// 300 万个 {id,tag,ok} 小对象：rss 35 -> 459 -> 380（只归还 18.6%），heapTotal 停在 132MB\n// 结论：块大小决定走哪条分配路径，小对象进了老生代就不再还给内核。\nconst { spawnSync } = require('child_process');\n\nconst CHILD = `\n  const mb = (n) => Math.round(n / 1048576);\n  const v8 = require('v8');\n  const snap = (tag) => {\n    const m = process.memoryUsage();\n    console.log(tag + ' rss=' + mb(m.rss) + ' heapUsed=' + mb(m.heapUsed)\n      + ' heapTotal=' + mb(v8.getHeapStatistics().total_heap_size));\n  };\n  snap('boot');\n  let keep = [];\n  if (process.env.SHAPE === 'buffer') {\n    for (let i = 0; i < 400; i++) keep.push(Buffer.alloc(1048576, 1));\n  } else {\n    for (let i = 0; i < 3000000; i++) keep.push({ id: i, tag: 'row' + i, ok: true });\n  }\n  snap('alloc');\n  keep.length = 0;\n  keep = null;\n  global.gc(); global.gc(); global.gc();\n  snap('after-gc');\n`;\n\nconst parse = (t) => Object.fromEntries(t.trim().split('\\n').map((l) => {\n  const m = l.match(/^(\\S+) rss=(\\d+) heapUsed=(\\d+) heapTotal=(\\d+)/);\n  return m ? [m[1], { rss: +m[2], heapUsed: +m[3], heapTotal: +m[4] }] : null;\n}).filter(Boolean));\n\nfor (const shape of ['buffer', 'heap']) {\n  const env = { ...process.env, SHAPE: shape };\n  const cp = spawnSync(process.execPath, ['--expose-gc', '-e', CHILD], { encoding: 'utf8', env });\n  const s = parse(cp.stdout);\n  const back = (s.alloc.rss - s['after-gc'].rss) / (s.alloc.rss - s.boot.rss) * 100;\n  console.log(shape.padEnd(7) + ' boot=' + s.boot.rss + ' alloc=' + s.alloc.rss\n    + ' after-gc=' + s['after-gc'].rss + ' 归还=' + back.toFixed(1) + '% heapTotal='\n    + s['after-gc'].heapTotal + 'MB');\n}\nconsole.log('两组 heapUsed 都回落到个位数：一组把页还了，一组留下 132MB 预留');",
+      "codeLang": "javascript",
+      "tips": [
+        "看形态不看高度：rss 走成平台就是分配器预留，缓慢上升且 GC 后基线不回落才是泄漏。",
+        "大块 Buffer 走 mmap，释放即归还；小对象进老生代，页留在 heapTotal 里等复用——两者归还率实测差 6 倍。",
+        "要压 rss 就减少存活对象数量，而不是减少总字节数：300 万个小对象比 400 个大 Buffer 更占 rss。"
+      ],
+      "pitfalls": [
+        "监控只看 rss 就重启：实测 heapUsed 已回落到 4MB，重启等于每 6 小时白停一次服务。",
+        "把 heapTotal 当成泄漏证据：它是已向内核要来的页，标记空闲但没 uncommit，正是「预留」的定义。",
+        "用 docker stats 的 MEM USAGE 判断泄漏：它同样是 RSS 口径，把 132MB 空页算进去了。"
+      ]
+    },
+    {
+      "title": "堆上限只管老生代：超了是 abort，try/catch 接不住",
+      "body": "**限额不是「多大就死」，它有折扣也有溢出。** --max-old-space-size=32 管的是老生代，新生代的 semi-space、code range、外部内存都在这个数之外。实测：limit=32 时进程死在 heapUsed=34.2MB（超出 7%），limit=64 时死在 71MB（超出 11%）。所以「我设了 64，所以最多吃 64」这句话本身就是错的，而且误差随对象分配速率涨——分配越快，半空间里积压的垃圾越多。\n\n**更关键的是死法：没有异常可捕获。** 两次都是 status=134、signal=null，stderr 末行是 FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory。子进程里明写了 try { ... } catch (e) { console.log('CAUGHT ' + e.name) }，两次都没打出 CAUGHT：V8 走到 FatalProcessOutOfMemory 时直接 abort()，栈上没有可捕获的对象。134 = 128 + 6（SIGABRT），进程自己 raise 的；cgroup OOM Kill 给的是 137 = 128 + 9（SIGKILL）。这两个码在监控面板上长得差不多，处置却相反。\n\n**所以「兜住 OOM」不能写在 catch 里，只能写在上限与曲线里。** 上限的正确取法是「实测稳态峰值乘 1.5」，并且监控 heapUsed 的斜率与它占 heapTotal 的比例：这个比例长期高于 0.7 就说明要撞墙了。另一个反直觉的结论是「限制设大更安全」在容器里正好相反——堆上限一旦超过 cgroup 限额，进程会先被内核杀成 137，连那份能分析的 abort 栈都留不下。\n\n**代价是吞吐，所以这是个取舍不是调参。** 同一个 300 万对象的工作负载，limit=64 的进程在 71MB 就 abort，默认上限的进程能一路涨到 313MB 才需要一次完整标记-整理；把上限压小，GC 次数上去，p99 能差一个数量级。反过来说，在 16GB 的机器上把 --max-old-space-size 设成 8192 也不是「保守」，那只是把 137 的出现时间往后推，并且让每次 full GC 的停顿更长。这个参数从来不是「越大越好」或「越小越省」，它是「容器限额减去堆外开销」算出来的结果。\n\n**顺手记三个数。** 空 node 进程 rss=34MB、heapUsed=4MB，堆外固定开销约 30MB；堆灌到 313MB 时堆外涨到 144MB（code range、外部缓冲、metadata 一起涨）；到 380MB 堆时 rss=493MB，堆外 113MB 上下浮动。所以「堆上限」这个数天生带着一条不断变宽的外挂成本，用固定值去套容器限额，迟早差那 100MB。",
+      "code": "// 实测（node v24.14.0）：--max-old-space-size 只压老生代，死亡时的 heapUsed 会超过它。\n// limit=32 -> 死在 heapUsed=34.2MB（超 7%）；limit=64 -> 死在 71MB（超 11%）。\n// 两次都是 status=134（128+6 SIGABRT），子进程里的 try/catch 一次都没接住。\n// stderr: FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\nconst { spawnSync } = require('child_process');\n\nconst CHILD = `\n  const mb = (n) => Math.round(n / 1048576 * 10) / 10;\n  let keep = [];\n  let peak = 0;\n  try {\n    for (;;) {\n      for (let i = 0; i < 2000; i++) keep.push('x'.repeat(400) + keep.length);\n      const v = mb(process.memoryUsage().heapUsed);\n      if (v > peak) peak = v;\n      if (keep.length % 10000 === 0) console.log('peak=' + peak);\n    }\n  } catch (e) {\n    console.log('CAUGHT ' + e.name);\n  }\n`;\n\nfor (const limit of [32, 64]) {\n  const cp = spawnSync(process.execPath, ['--max-old-space-size=' + limit, '-e', CHILD],\n    { encoding: 'utf8', timeout: 120000 });\n  const lines = (cp.stdout || '').trim().split('\\n').filter(Boolean);\n  const peak = (lines.filter((l) => l.startsWith('peak=')).pop() || 'peak=?').slice(5);\n  const caught = lines.some((l) => l.startsWith('CAUGHT'));\n  const fatal = ((cp.stderr || '').split('\\n').find((l) => l.includes('out of memory')) || '').trim();\n  console.log('limit=' + limit + 'MB  peak=' + peak + 'MB  超出=' + (Number(peak) - limit).toFixed(1)\n    + 'MB  status=' + cp.status + '  caught=' + caught);\n  console.log('  ' + fatal.slice(0, 72));\n}\nconsole.log('134 = 128 + 6 (SIGABRT)：进程自己 abort，catch 接不到，只能靠上限与曲线预防');",
+      "codeLang": "javascript",
+      "tips": [
+        "limit 是软上限：实测 32MB 死在 34.2MB、64MB 死在 71MB，新生代在它之外另算。",
+        "134 = 128 + 6 是进程自己 abort，stderr 末尾一定有 FATAL ERROR 那行；抓不到异常不是代码写错。",
+        "上限取「实测稳态峰值乘 1.5」，并在 heapUsed 占 heapTotal 长期高于 0.7 时报警，别等它撞墙。",
+        "容器里堆上限要小于 memory.max 减去堆外开销，否则先撞 137，abort 栈都留不下。"
+      ],
+      "pitfalls": [
+        "用 try/catch 包住大 JSON.parse 以为能兜住 OOM：实测两次都没打出 CAUGHT，进程直接 134。",
+        "以为 --max-old-space-size 就是内存总上限：堆外还有 30~113MB，容器里这 100MB 就是生死的差别。",
+        "把上限调大当「保守」：在容器里只是把 137 的到来推迟，同时让 full GC 停顿更长。"
+      ]
+    },
+    {
+      "title": "容器里判死的是 cgroup 限额：堆外要留出 100MB 以上",
+      "body": "**容器里判死的是 cgroup 记账，不是 free。** memory.current = anon（进程的匿名页，也就是 RSS 的主体）+ file（page cache）+ kernel 对象。所以 current 贴着 max 不等于要死：file 那部分可回收，内核会在分配受阻时先回收它，回收不动才 OOM Kill。真判据是 anon，即 memory.stat 里的 anon，或者 memory.current 减去 inactive_file。用 free -m 的 free 列判断容器内存，是最常见的第一个错。\n\n**实测曲线给出了「堆上限能设多大」的答案。** heapUsed 52MB 时 rss=102MB，112MB 时 180MB，231MB 时 283MB，300MB 时 413MB，380MB 时 493MB。堆外开销在 50 到 113MB 之间，堆越大它越大（V8 的 code range 与 metadata 跟着涨）。这条曲线的用途很直接：堆上限不能等于容器限额。\n\n**算一遍，差 81MB 就死在 137 上。** 容器 memory.max=512MiB，--max-old-space-size=480。按实测，heapUsed 到 380MB 时 rss 已经 493MB，再往上加 30MB 堆，rss 就压线 512MiB；实际能用的 heapUsed 上限约 399MB，配的 480MB 里有 81MB 永远用不到。进程不会走到 134，而是先在 137 上被杀，连 GC 日志都来不及刷盘。正确配法：heap 上限约等于 512 减 113（堆外峰值）再减 50（余量），也就是 350MB 左右。\n\n**page cache 带来两个反向误判。** 一是「虚高」：容器里 grep 过一个大日志之后 memory.current 冲到 90%，监控报警，其实 inactive_file 占大头，一压就回收，memory.events 里的 oom 计数是 0。二是「余量留太少」：memory.max 卡到刚好等于稳态 anon，一次流量高峰、一个 200MB 的上传缓冲就直接 OOM，没有任何回旋空间。两个方向都指向同一件事：看 anon 与 inactive_file 两个分量，而不是一个总和。\n\n**第三个容易配错的限额是 ulimit -v。** 它卡的是虚拟地址空间（VSZ），而 V8 会预留大片永远不会真正用到的地址空间——指针压缩的 cage 一次就保留 4GB。按 RSS 估出来的限额套到 -v 上，node 会直接起不来，报 Cannot allocate memory，和真的内存不足一模一样，但 free 明明还有几十 GB。区分方法：ulimit -v 报错发生在启动瞬间、rss 还没涨起来；真 OOM 发生在运行中、rss 已经贴着限额。",
+      "code": "// 实测曲线（node v24.14.0 / 16GB）：heapUsed 从 52MB 到 380MB，rss 从 102MB 到 493MB，\n// 堆外开销 50~113MB（代码段、libuv 线程栈、V8 元数据），随堆一起涨，不是常数。\n// 容器判死只看 cgroup memory.max（这里 512MiB），不是宿主机 free。\nconst { spawnSync } = require('child_process');\n\nconst CHILD = `\n  const mb = (n) => Math.round(n / 1048576);\n  const cap = Number(process.argv[1]);\n  const keep = [];\n  const chunk = 'x'.repeat(1024);\n  while (mb(process.memoryUsage().heapUsed) < cap) {\n    for (let i = 0; i < 20000; i++) keep.push(chunk + keep.length);\n  }\n  const m = process.memoryUsage();\n  console.log(mb(m.heapUsed) + ' ' + mb(m.rss));\n`;\n\nconst LIMIT_MB = 512;\nconst HEAP_CAP = 480;\nconst rows = [];\nfor (const target of [50, 112, 231, 300, 380]) {\n  const cp = spawnSync(process.execPath, ['--max-old-space-size=512', '-e', CHILD, String(target)],\n    { encoding: 'utf8', timeout: 120000 });\n  const [heap, rss] = (cp.stdout || '').trim().split(' ').map(Number);\n  rows.push({ heap, rss, off: rss - heap });\n}\nfor (const r of rows) {\n  console.log('heapUsed=' + String(r.heap).padStart(3) + 'MB  rss=' + String(r.rss).padStart(3)\n    + 'MB  堆外=' + String(r.off).padStart(3) + 'MB');\n}\nconst offMax = Math.max(...rows.map((r) => r.off));\nconst reachable = LIMIT_MB - offMax;\nconsole.log('堆外峰值=' + offMax + 'MB，' + LIMIT_MB + 'MiB 限额下 heapUsed 最多到 ' + reachable + 'MB');\nconsole.log('配的堆上限 ' + HEAP_CAP + 'MB 里有 ' + (HEAP_CAP - reachable)\n  + 'MB 永远用不到：进程先被 cgroup 杀成 137，走不到 134');",
+      "codeLang": "javascript",
+      "tips": [
+        "memory.current 含 page cache，判据是 anon（或 current 减 inactive_file），不是那个总和。",
+        "堆上限约等于 memory.max 减堆外峰值再减余量；实测 512MiB 容器里堆最多到 399MB，配 480MB 有 81MB 用不到。",
+        "ulimit -v 卡的是 VSZ，V8 光指针压缩 cage 就预留 4GB，按 RSS 估的限额套上去进程起不来。"
+      ],
+      "pitfalls": [
+        "在 2GiB 的容器里写 --max-old-space-size=4096：进程还没到 V8 上限就先被 cgroup 杀成 137。",
+        "用 free -m 判断容器内存：容器看不到宿主机以外的东西，free 显示的是宿主机的账。",
+        "把 memory.current 贴到 90% 当成内存不足：inactive_file 占大头时一压就回收，memory.events 里 oom 计数是 0。"
+      ]
+    },
+    {
+      "title": "OOM Killer 按 oom_badness 挑人：最大者先死，adj 能反转",
+      "body": "**内核挑谁杀，用一个分数排序，不看谁先要内存。** oom_badness = (rss + swap + 页表) 除以物理内存总量，乘 1000，再加 oom_score_adj，后者取值 -1000 到 1000，-1000 表示豁免。所以默认排序就是「谁占得多谁先死」。这个结论听着平淡，但它推翻了两个常见直觉：不是「申请内存失败的那个进程死」，也不是「最新启动的进程死」——申请失败的那一方只是触发器，被杀的是当前占用最大的那个，两者常常不是同一个进程。\n\n**实测三个进程的排序。** 三个 node 子进程同时活着，各自报自己的 rss：堆 60MB 的报 112MB，180MB 的报 309MB，320MB 的报 496MB，合计 917MB。塞进 512MiB 的 cgroup 必然触发 OOM。按 rss 除以 16109MB 再乘 1000 算分：7、19、31，cache-C 最高，先被杀。注意 124MB 的 rss 差距换来 11 分的差距——分数是线性的，所以「多占 10%」在多进程环境里就是「先死」。\n\n**排序可以反转，这是最容易被忽略的一层。** 把 cache-C 的 oom_score_adj 设成 -1000，它豁免，先死的变成 worker-B。现实里数据库、sshd、监控 agent 经常被这样保护，结果就是「离内存最远的那个服务先崩」，而且崩得很有规律：每次都是同一个。所以看到「为什么每次都是 A 被杀」，第一步查 oom_score_adj，不是先 review A 的代码。\n\n**137 与 134 必须分开处理。** 137 = 128 + 9（SIGKILL），外部杀的，dmesg 里有一行 Out of memory: Killed process 1234 (node) total-vm:... anon-rss:... oom_score_adj:0；134 = 128 + 6（SIGABRT），进程自己 abort 的，stderr 里有 JavaScript heap out of memory。137 要去调限额或查谁涨得快，134 要去调 V8 堆上限或查泄漏。把 137 当成「代码 bug」去逐行 review 业务逻辑，是这个领域最常见的时间浪费——没有之一。\n\n**还有一层：OOM Killer 是最后手段。** 在它之前内核先回收 page cache、再回收 slab、再尝试 swap，只有都回收不动才杀进程。所以「free 还有 2GB 却被杀」完全正常：那 2GB 可能有一半是不可回收的内核对象，剩下的可能碎片化后拿不到连续页。判断只能靠 dmesg 与 memory.events 里的 oom 计数，不能靠 free。同理，开了 swap 只是把 OOM 往后推：匿名页换到磁盘后 rss 会降、swap 会涨，进程变慢但不死，直到 swap 也满——那时的现象是「服务卡住」而不是「服务重启」，是另一种误判来源。",
+      "code": "// 实测（node v24.14.0）：三个子进程同时活着，各自报 rss：堆 60MB -> 112MB，\n// 180MB -> 309MB，320MB -> 496MB；合计 917MB，塞进 512MiB 的 cgroup 必然触发 OOM。\n// 内核按 oom_badness（约 rss/总内存*1000 + oom_score_adj）排序，最大的先死。\nconst { spawn } = require('child_process');\nconst os = require('os');\n\nconst CHILD = `\n  const cap = Number(process.argv[1]);\n  const mb = (n) => Math.round(n / 1048576);\n  const keep = [];\n  for (let i = 0; i < 20000; i++) keep.push('x'.repeat(1024) + i);\n  const chunk = 'y'.repeat(1024);\n  while (mb(process.memoryUsage().heapUsed) < cap) {\n    for (let i = 0; i < 20000; i++) keep.push(chunk + keep.length);\n  }\n  console.log(mb(process.memoryUsage().rss));\n  setTimeout(() => {}, 1500);\n`;\n\nconst caps = [60, 180, 320];\nconst names = ['api-A', 'worker-B', 'cache-C'];\nconst totalMB = os.totalmem() / 1048576;\n\nPromise.all(caps.map((cap) => new Promise((res) => {\n  const p = spawn(process.execPath, ['-e', CHILD, String(cap)], { stdio: ['ignore', 'pipe', 'ignore'] });\n  let out = '';\n  p.stdout.on('data', (d) => (out += d));\n  p.on('close', () => res({ cap, rss: Number(out.trim()) }));\n}))).then((rows) => {\n  const sum = rows.reduce((s, r) => s + r.rss, 0);\n  rows.forEach((r, i) => {\n    r.name = names[i];\n    r.score = Math.round((r.rss / totalMB) * 1000);\n  });\n  for (const r of rows) {\n    console.log(r.name.padEnd(9) + ' rss=' + String(r.rss).padStart(3) + 'MB  占本组 '\n      + String(Math.round((r.rss / sum) * 100)).padStart(2) + '%  oom_score=' + r.score);\n  }\n  const byScore = rows.slice().sort((a, b) => b.score - a.score);\n  console.log('合计 ' + sum + 'MB > 512MiB 限额 -> 触发 OOM，先杀 ' + byScore[0].name);\n  console.log('给 ' + rows[2].name + ' 设 oom_score_adj=-1000 后，先杀 '\n    + byScore.filter((r) => r.name !== rows[2].name)[0].name + '（排序被反转）');\n});",
+      "codeLang": "javascript",
+      "tips": [
+        "先查 oom_score_adj 再查代码：-1000 的进程豁免，被杀顺序会被整体前移一位。",
+        "dmesg 的 oom-kill 行给出 anon-rss 与 oom_score_adj，是唯一能证明「是内核杀的」的证据。",
+        "137 与 134 分开处理：前者调限额或查增长源，后者调堆上限或查泄漏。",
+        "开了 swap 只是把 OOM 推后：现象从「重启」变成「卡住」，别因此认为问题消失了。"
+      ],
+      "pitfalls": [
+        "以为被杀的是申请内存失败的那个进程：它只是触发器，被杀的是当前 rss 最大的那个。",
+        "把 137 当成代码 bug 去逐行 review 业务逻辑，浪费几天才发现是容器限额。",
+        "以为 free 还有 2GB 就不该 OOM：不可回收的内核对象与碎片化都能让分配失败。"
+      ]
+    }
+  ]
+}

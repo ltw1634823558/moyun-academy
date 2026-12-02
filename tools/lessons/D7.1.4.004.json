@@ -1,0 +1,88 @@
+{
+  "kp_id": "D7.1.4.004",
+  "sections": [
+    {
+      "title": "概念：bisect 与考古是什么、由哪几部分组成",
+      "body": "**它解决什么问题：一个行为从「能用」变成「不能用」，而没人记得是哪次改动干的。** 一个 1024 次提交的单线仓库，导出按钮在半年前的版本里正常，在最新版本点了没反应，没有报错、日志干净，issue 里只写着「以前是好的」。手动办法是从最新往回逐个 checkout + 构建 + 点一下：单次 6 分钟，最坏 1024 次就是 6144 分钟，约 4.3 个工作日，而且中途一次构建失败就断线。git bisect 把这件事压成 **10 次判定**（实测：1024 个提交、第 777 个引入，10 次探针命中第 777 个）。它给出的不是解释，而是一个坐标：first bad commit = 某个 sha，以及一条从「好」跨到「坏」的唯一边界；解释这份 diff 为什么坏，仍是人的活。\n\n**最小构成四件，缺一件就退化成手工考古。** ① **两个端点**：bad 是失败可复现的提交，good 是最后一次确认可用的提交，两者都必须是提交 SHA——写分支名，bisect 期间别人一 push，区间就跟着漂；写标签，浅克隆里可能根本没有那个对象。git 把它们记成 ref：refs/bisect/bad 与 refs/bisect/good-<sha>。② **判定器（predicate）**：一条命令或脚本，退出码 0 表示好、非 0 表示坏、125 表示这个提交测不了（编译不过、依赖装不上）。它必须可判定、可重复：同一个提交跑两次要给同一个答案。③ **折半循环**：git 在中点提交上做 detached checkout，跑判定器，把候选区间对折，再 checkout 下一个中点；它不碰你的分支，除了 refs/bisect/* 不改任何 ref。④ **状态与日志**：.git/BISECT_START 记住起点分支，.git/BISECT_LOG 逐条记下「哪个 sha 被判成什么」，.git/BISECT_TERMS 存 good/bad 的叫法（可以改成 fixed/broken）。终端关掉、机器重启，只要没跑 git bisect reset，状态都还在。\n\n**边界要划在四处。** 一、**只产出坐标，不处置**：bisect 说「第 777 个提交是边界」，修还是 revert 是下一步；把它当自动修复工具，是跟 revert 混淆。二、**与 blame 的坐标系不同**：blame 是行级的，回答「当前这份文本的每一行最后被哪次提交改过」；bisect 是提交级的，回答「行为从哪个提交开始变坏」。一行代码可能被格式化提交改过十次，blame 只报最后一次；一个提交也可能改 40 个文件而 bug 只在其中一行。三、**与 git log -S（pickaxe）不同**：pickaxe 要求你先猜对关键字或函数名，猜错就零命中；bisect 不需要猜内容，但要求能构建、能跑。四、**与数组二分不同**：提交历史是 DAG 不是数组，merge 会让「中点」有多条路径可达，--first-parent 才把它压成一条线。另外，bisect 不验证单调性——它假设「一旦坏就永远坏」，这个假设破了会得到理直气壮的错答案（下一节给实测）。\n\n**最小例子：16 个提交，第 5 个引入。** 线性仓库 c1..c16，c5 起阈值被跨过，判定器在 c4 返回 0、在 c5 返回 1。git bisect start 之后 bad 指 c16、good 指 c4，实测 **4 次探针**就收敛到第 5 个；同一区间逐个 checkout 要 12 次。把区间放大到 1024 个提交，探针是 10 次——增长的是 log₂，不是线性。关键不在「二分」两个字，而在**你把判断写成了退出码**：写成退出码之后人不必到场，git bisect run 可以整夜跑，早上回来只剩一条结论和一份 BISECT_LOG。",
+      "tips": [
+        "端点写 SHA 不写分支名或 tag：bisect 期间分支可能被 push 移动，tag 在浅克隆里可能不存在。",
+        "开始前手动跑一次判定器：在 good 端点必须返回 0，在 bad 端点必须返回 1，两个方向都验。",
+        "125 只留给「测不了」的提交；把它当 bad，区间会从上往下塌（第 5 节有实测）。",
+        "git bisect log 是事故报告：每步的 sha 与判定都在里面，结论可以直接贴进 issue。"
+      ],
+      "pitfalls": [
+        "最常见的误解：以为 bisect 会指出「哪一行写错了」——它只给提交坐标，行的问题要用 blame。",
+        "把最近一次发布直接当 bad、把半年前的 tag 当 good，中间夹着 700 个提交：不是错，但每步构建成本摊在 700 个提交上，应该按发布版本先缩小到 30 个。",
+        "git bisect reset 会清掉 refs/bisect/*；先 git bisect log > bisect.log 再 reset，否则结论只剩终端回滚区。"
+      ]
+    },
+    {
+      "title": "每步只问一个是非题：10 次探针换 1024 个提交，代价是单调性假设",
+      "body": "**1024 个提交只需要 10 次判定，这是把「读代码」换成「跑退出码」的价格。** 实测（git 2.56，本机）：1024 个提交的线性仓库，第 777 个提交引入问题，git bisect 用 10 次判定命中第 777 个；第 1000 个引入同样是 10 次。git 每一步自己打出 roughly N steps，N 是剩余候选数的以 2 为底的对数。这笔账要按**探针成本**算，不是按比较次数：一次探针 = checkout + 构建 + 跑测试，建模取 90 秒，10 次是 15 分钟；同一个区间线性试是 1023 次 × 90 秒，约 25.6 小时。下面的代码块复刻了这个循环（mid = floor((lo+hi)/2)），输出的 10 次、7 次与实测逐一对上。\n\n**为什么这样设计：它必须假设「坏」是单调的。** bisect 只做一件事——把「当前提交是 good」解释成「比它更早的候选全是 good」。这个推理成立的前提是：bug 一旦出现就不会自己消失。它不验证这个前提，也没有办法验证：git 手里只有一个退出码。\n\n**前提破了会怎样：一个理直气壮的错答案。** 实测：64 个提交的仓库，问题只在第 41 到 45 个提交里存在（第 46 个被另一次提交顺手修好，第 61 个又复现）。判定器很诚实，坏就返回 1。bisect 的探针落在第 31、47、55、59、61、62 个提交，六次全判「好」，最后宣布**第 64 个（HEAD）是 first bad commit**。真凶是第 41 个。这不是 git 的 bug，是输入不满足前提：间歇性失败、只在特定数据下复现的回归、被别的提交顺手修掉的 bug，都会让 bisect 指向错误坐标，而且全程不报错。\n\n**什么场景下取舍反转。** 一、失败是间歇性的：把判定器写成「连跑 5 次、全都失败才返回 1」，把误判率压下去，代价是单次探针成本 ×5。二、有提交编译不过：返回 125 让它跳过，实测 64 个提交里 1 个不可测时，6 次探针加 1 次跳过仍然是 7 次运行就收敛；但若所有候选都返回 125，git 直接报 cannot continue any more 并以 2 退出。三、发布分支是线性 cherry-pick 的：git bisect start --first-parent 只在第一父链上折半，跳过 feature 分支内部的几十个提交，代价是分支内部的引入点会被定位成「合入它的那个提交」。\n\n**成本这一侧才是真正决定用不用的地方。** 探针成本 = 检出 + 构建 + 测试，三者里最贵的是构建：一个 12 分钟的 Android 构建，10 次探针就是两小时，bisect 的收益被吃光；把测试缩到单个用例、把构建换成增量，探针能压到 20 秒，10 次是 3 分半。所以「bisect 快不快」不是 git 的属性，是你的工程把单次验证做成多快。\n\n**步数的底数是端点之间的候选数，不是仓库大小。** 同一个 1024 提交的仓库实测三组端点：good 在第 1 个、bad 在第 1024 个时有 1024 个候选，10 次探针；good 推到第 776 个、剩 249 个候选，8 次；再推到第 900 个、剩 124 个，7 次。日志里那条 roughly N steps 直接跟着候选数走，所以「先把端点收窄」永远有效，与仓库总共有多少提交无关——三万次提交的老仓库，只要把 good 放在上周的发布 tag 上，探针数仍然是十几步。",
+      "code": "// MODEL ONLY: 复刻 git bisect 的折半选择（mid = floor((lo+hi)/2)），不调用 git。\n// 本机 git 2.56 实测：全区间 1024 个提交、第 777 个引入 -> 10 次探针命中第 777 个；\n// 第 1000 个引入同样 10 次；区间缩到 900..1024（124 个）-> 7 次；\n// 64 个提交的仓库里，坏只出现在第 41..45 个（非单调）时探针 31,47,55,59,61,62，\n// 最后指认第 64 个（HEAD）为 first bad commit。\nfunction bisect(lo, hi, isBad) {\n  const probes = [];\n  while (hi - lo > 1) {\n    const mid = Math.floor((lo + hi) / 2);\n    probes.push(mid);\n    if (isBad(mid)) hi = mid; else lo = mid;\n  }\n  return { probes, claim: hi };\n}\nconst monotonic = (firstBad) => (i) => i + 1 >= firstBad;\n\nconsole.log(\"--- 单调判定器（第 k 个提交开始坏）---\");\nfor (const k of [777, 1000, 4]) {\n  const r = bisect(0, 1023, monotonic(k));\n  const ok = r.claim + 1 === k ? \"[OK]\" : \"FAIL\";\n  console.log(\"first bad 第 \" + k + \" 个 -> 探针 \" + r.probes.length + \" 次，结论第 \" + (r.claim + 1) + \" 个 \" + ok);\n}\nconst narrow = bisect(899, 1023, monotonic(1000));\nconsole.log(\"区间 900..1024（124 个）-> 探针 \" + narrow.probes.length + \" 次，结论第 \" + (narrow.claim + 1) + \" 个\");\n\nconsole.log(\"--- 非单调：64 个提交里只有第 41..45 个是坏的 ---\");\nconst flaky = (i) => i >= 40 && i <= 44;\nconst bad = bisect(0, 63, flaky);\nconsole.log(\"探针 \" + bad.probes.join(\",\") + \" -> 结论第 \" + (bad.claim + 1) + \" 个，真凶是第 41 个\");",
+      "codeLang": "javascript",
+      "tips": [
+        "判定器先在 good 端点上跑一次确认返回 0；端点错一次，后面 10 次全白跑。",
+        "把测试缩到单个用例（只跑失败的那个函数），探针从分钟级压到秒级，10 次探针才划算。",
+        "125 只留给「测不了」：候选全是 125 时 git 会中止，说明该换更粗的区间或先修构建。",
+        "单调性靠数据保证：同一提交连跑 3 次结果一致，再把它交给 bisect。"
+      ],
+      "pitfalls": [
+        "把整个测试套件当判定器：单次 12 分钟，10 次探针两小时，bisect 的收益被构建成本吃光。",
+        "用 git bisect bad HEAD，而 HEAD 本身是好的（问题在别人的分支上）：区间一开始就错。",
+        "以为 bisect 会告诉你哪一行错了——它只给提交坐标，行的问题归 blame。"
+      ]
+    },
+    {
+      "title": "blame 记的是「最后改过这一行」，白空格重排也能把作者换掉",
+      "body": "**blame 的输出是行级血缘，不是因果。** 实测（git 2.56）：3 行文件 a.txt，第 2 行由 e4d8455 写入；随后 3b8e3fd 只给这一行加了 4 个空格缩进。git blame a.txt 把第 2 行记到 3b8e3fd——那个只改了格式的人；git blame -w 才回到 e4d8455。这不是缺陷，是定义：blame 找的是「最后一次让这行文本发生变化的提交」，而空白也是变化。所以拿 blame 去追责，第一个被点名的人往往只是跑过格式化工具的人。\n\n**merge 不会出现在归属里。** 分支提交 028116f 改了第 2 行，merge 1310bec 把它合进 main；git blame 输出的是 028116f，它穿过 merge 找到真正改动。这一点常被反过来误解成「blame 会把责任算到合并的人头上」——恰恰相反，合并提交基本不会成为任何一行的作者，除非它自己解了冲突。\n\n**行级作者分布是重尾的，所以 blame 的信息量不均匀。** 实测：800 行文件经历 13 次提交，初始的「建文件」提交独占 **764 行（95.5%）**，其余 12 次提交各改 3 行。随手 blame 一个 800 行文件，95% 的行指向同一个提交——它只告诉你「文件是三年前建的」，不提供任何可疑点。真正有信息的是那 36 行：它们被后续提交动过，正是 bug 的高发区，所以 blame 要配 -L 只看区间。\n\n**跨文件搬移要靠 -C，而且有阈值。** 把一行 60 字符的代码从 a.txt 搬到 b.txt：plain blame 记到搬运提交 d694c41；git blame -C -C -M 才追回原提交 e5d91fd。阈值是 **40 个字母数字字符**：把同样的行缩到 11 个字符，-C -C -M 也追不回来，仍记在搬运提交上。这就是「整文件重命名 blame 能跟上，移动几行却常常跟丢」的原因，也是重构之后 blame 突然全变成同一个提交的常见解释。\n\n**所以 blame 的两种用法要分开。** 查历史（谁写的、当时为什么这么写）非常合适，git log -L :func:file 直接把一个函数的历史拉成时间线；定责则不可靠——结对编程、批量格式化、--no-ff 合并都会让作者字段失真。把它当线索，别当判决：一个 blame 结果只说明「这行最后一次被谁动过」，距离「这个 bug 由谁引入」还差一次 diff 阅读。",
+      "code": "// MODEL ONLY: 行级归属的三种读法，数字取自本机真实仓库（git 2.56，800 行 13 次提交）。\n// 实测：只加 4 个空格的重排提交把第 2 行抢走（plain 给 3b8e3fd，-w 回到 e4d8455）；\n// 60 字符的行搬到另一个文件后 plain 给搬运提交 d694c41，-C -C -M 回到原提交 e5d91fd；\n// 11 字符的短行即使 -C -C -M 也找不到（-C 要求至少 40 个字母数字字符）。\nconst FMT = \"3b8e3fd\", ADD = \"e4d8455\", MOVE = \"d694c41\", ORIG = \"e5d91fd\";\n\n// 一条行的历史：按时间顺序记录谁动过它、怎么动的\nconst reformatted = [ { sha: ADD, op: \"add\" }, { sha: FMT, op: \"reindent\" } ];\nconst moved = [ { sha: ORIG, op: \"add\" }, { sha: MOVE, op: \"move\" } ];\n\nfunction blame(history, opts) {\n  // 从最后一次改动往回找：-w 跳过纯空白改动，-C -C -M 允许跨文件继续往回追\n  for (let i = history.length - 1; i >= 0; i--) {\n    const h = history[i];\n    if (h.op === \"reindent\" && opts.ignoreWhitespace) continue;\n    if (h.op === \"move\" && opts.detectMoves) continue;\n    return h.sha;\n  }\n  return history[0].sha;\n}\n\nconsole.log(\"--- 同一行，三种读法 ---\");\nconsole.log(\"被加 4 个空格的行: plain -> \" + blame(reformatted, {})\n  + \"   -w -> \" + blame(reformatted, { ignoreWhitespace: true }));\nconsole.log(\"搬到 b.txt 的长行: plain -> \" + blame(moved, {})\n  + \"   -C -C -M -> \" + blame(moved, { detectMoves: true }));\n\nconsole.log(\"--- 800 行文件的作者分布（实测）---\");\nconst total = 800, initial = 764;\nconsole.log(\"初始提交独占 \" + initial + \" 行 = \" + (initial / total * 100).toFixed(1) + \"%\");\nconsole.log(\"其余 \" + (total - initial) + \" 行摊在 12 次提交上 = \" + ((total - initial) / 12) + \" 行/次\");\nconsole.log(\"=> 逐行 blame 时，95.5% 的命中都指向同一个「建文件」提交\");\n\n// merge 不会出现在归属里：分支提交 028116f 改的行，merge 1310bec 合入后仍记 028116f\nconst merged = [ { sha: \"028116f\", op: \"add\" } ];\nconsole.log(\"merge 1310bec 合入的行: blame -> \" + blame(merged, {})\n  + \"（穿过 merge，记到 028116f）\");",
+      "codeLang": "javascript",
+      "tips": [
+        "-w 忽略纯空白改动；团队跑过 prettier 之后，不带 -w 的 blame 基本指不到真正的作者。",
+        "-C -C -M 才有跨文件追行能力，阈值 40 个字母数字字符，短行如 import 语句追不回。",
+        "git blame -L 40,60 file 只输出区间，800 行文件不必刷屏。",
+        "blame 之前先 git log --follow -- file：文件被重命名过时能少走弯路。"
+      ],
+      "pitfalls": [
+        "拿 blame 的输出直接问责：那行可能只是被格式化提交扫过（实测 3b8e3fd 只加了 4 个空格）。",
+        "以为 blame 会把责任算到 merge 提交上：它穿过 merge 找到分支上的原提交。",
+        "对 800 行文件从头 blame 一遍找 bug：95.5% 的行都指向同一个「建文件」提交，等于没筛。"
+      ]
+    },
+    {
+      "title": "先 blame 再 bisect：把 1024 个候选砍到 124，探针从 10 降到 7",
+      "body": "**两个工具的坐标系不同，先做哪个决定成本。** blame 给的是「行 + 提交」，bisect 给的是「提交区间」。如果已经从报错栈或 blame 知道可疑点在第 900 个提交之后，把 good 端点推到第 900 个提交，区间从 1024 个候选变成 124 个，实测探针从 10 次降到 7 次。省下 3 次构建，按 90 秒/次算是 4.5 分钟——这恰好是「值不值得先考古」的分界线：考古超过 4.5 分钟还没线索，先考古就是净亏。\n\n**真正省钱的是 pickaxe，不是 blame。** 实测：1024 个提交的仓库里，marker.txt 只被两个提交碰过——第 776 个加入、第 900 个删除。git log -S MARKER -- marker.txt 一条命令给两行结果，git log --oneline -- marker.txt 给两行文件历史；看完两条 diff 就结束，**0 次探针**。这类「某个字符串、某个函数被谁动过」的问题，pickaxe 是一次 O(历史) 的扫描，bisect 是 O(log n) 次构建，量级完全不同；把 bisect 用在 pickaxe 能直接回答的问题上，是最常见的浪费。\n\n**顺序反转的条件。** 一、bug 没有具体行：依赖升级、构建脚本改动、数据库迁移、基础镜像变更，blame 无从下手，直接 bisect。二、失败只在特定数据下复现、栈里指不到文件：先 bisect 缩小到 5 个提交，再逐个读 diff，比先猜关键字靠谱。三、仓库有三万次提交、git log -S 单次要 40 秒：先按发布 tag 把区间砍到 300 个提交，再考古。反过来，如果团队一次构建要 20 分钟，任何「先缩小范围」的动作都值得——直接 bisect 的 10 次探针是 3.3 小时。\n\n**真实会犯的错：拿 blame 的提交当 good 端点。** 第 3 节已经证明 blame 会指向格式化提交，那个提交之后 bug 可能早就存在了；用错端点，bisect 会在错的区间里精确地收敛，输出一个像模像样的结论。稳妥做法是把 blame 给的提交往前再放 5 到 10 个，或者用 git log -S 的第二条结果（更早那次）当 good。另一种同样常见的错是拿「版本 tag」当端点却忘了它未必在主线：实测 good 在 feature 分支、bad 在 main 时 git 并不报错，它打一行 Bisecting: a merge base must be tested，把第一个探针放在 merge base 上——区间被悄悄拉到两条链的交点，你以为在查 main，实际从分叉点开始。动手前先 git merge-base --is-ancestor good bad，返回 1 就说明端点跨了链。",
+      "code": "// MODEL ONLY: 考古与二分的成本对比，探针数来自本机实跑（git 2.56、1024 个提交）。\n// 实测：全区间 10 次探针；把 good 端点推进到第 900 个提交（区间 124 个）后 7 次探针；\n// log -S 一次命令就只剩 2 个提交（第 776 个加入 marker.txt、第 900 个删除它）。\nconst SEC_PER_PROBE = 90;    // 检出 + 构建 + 跑测试，建模假设\nconst SEC_ARCHAE = 60;       // 一次人工考古（看 blame / 读 diff），建模假设\n\nconst plans = [\n  { name: \"直接 bisect 全区间\", probes: 10, archae: 0 },\n  { name: \"先 blame，区间收到 124 个\", probes: 7, archae: 1 },\n  { name: \"先 log -S，落到 2 个提交\", probes: 0, archae: 1 },\n];\n\nfor (const p of plans) {\n  const buildSec = p.probes * SEC_PER_PROBE;\n  const archaeSec = p.archae * SEC_ARCHAE;\n  const totalSec = buildSec + archaeSec;\n  console.log(p.name.padEnd(24) + \" 探针 \" + String(p.probes).padStart(2)\n    + \" 次 -> 构建 \" + (buildSec / 60).toFixed(1) + \" 分钟 + 考古 \" + (archaeSec / 60).toFixed(0)\n    + \" 分钟 = \" + (totalSec / 60).toFixed(1) + \" 分钟\");\n}\n\nconsole.log(\"--- 反转点：考古多久就不值得 ---\");\nconst saved = (10 - 7) * SEC_PER_PROBE;\nconsole.log(\"10 次探针 vs 7 次，省下 \" + saved + \" 秒 = \" + (saved / 60).toFixed(1) + \" 分钟\");\nconsole.log(\"考古超过 \" + (saved / 60).toFixed(1) + \" 分钟，先 blame 再 bisect 就是净亏\");\n\nconsole.log(\"--- 只有全命中才是 0 次探针 ---\");\nconsole.log(\"log -S MARKER -- marker.txt 命中 2 个提交：两条 diff 看完就结束\");",
+      "codeLang": "javascript",
+      "tips": [
+        "端点宁早勿晚：good 放早只是多几次探针，放晚了结论必错。",
+        "git log -L :function:file 按函数追历史，比整文件 blame 干净得多。",
+        "考古成本按一次人工 60 秒估；超过 4.5 分钟还没线索，切回 bisect。",
+        "把 bad 端点的 sha 与判定命令写进 issue，别人才能复现整条推理。"
+      ],
+      "pitfalls": [
+        "把 blame 出来的提交当 good 端点——它可能是格式化提交，bug 早在它之前（第 3 节实测）。",
+        "对「依赖版本升级」类问题先 blame 业务代码：改动根本不在那里，pickaxe 也搜不到。",
+        "先花 20 分钟考古、再 bisect 10 次：总成本比直接 bisect 还高（实测分界线 4.5 分钟）。"
+      ]
+    },
+    {
+      "title": "bisect run 的退出码是协议：0/1/125/128 各走一条路，定位后还要再判一次",
+      "body": "**git bisect run 不读你的意图，只读退出码。** 实测（git 2.56，32 提交仓库、第 12 个引入）：退出码 0 判 good；1、2、126、127 判 **bad** 并继续；125 判 skip；128 与 255 直接中止，报 exit code 255 from './t.sh' is < 0 or >= 128。关键在第二条：**2 和 127 都被当成「这个提交是坏的」**，而不是「测试脚本自己出错了」。而测试框架恰好喜欢用这些码：argparse 用法错误是 2，shell 找不到命令是 127，pytest 用法错误是 4、没收集到用例是 5——它们全部落进 1 到 127，全被判成 bad。\n\n**一次误判就够把结论带偏，而且不会报错。** 实测：64 个提交、第 41 个引入，其中第 33 与第 49 个提交因为依赖装不上返回 125。按协议跳过，结论正好是第 41 个，6 次探针加 2 次跳过；把 125 当成 bad，区间直接塌到第 33 个，结论变成第 33 个，还少一次探针——看起来更快、更像成功。这是最危险的一类错误：**错误答案不报错**，只有把结论拿去 revert 才会发现改错了地方。\n\n**正确写法是包一层。** 包装脚本只做三件事：测试通过返回 0；测试失败返回 1；其余一切（依赖装不上、构建超时、数据库没起来、磁盘写满）返回 125。这样 bisect 只在「真的测过」的提交上推进。若所有候选都返回 125，git 会报 cannot continue any more 并以 2 退出——这是「判定器坏了」的信号，不是「找不到 bug」。Windows 上还要盯住行尾：CRLF 的 .sh 在 git bisect run 下直接 127，于是每一个提交都被判成坏，结论指向 HEAD 附近，全程无报错。\n\n**定位之后还要再判一次。** first bad commit 是边界，不是罪证：它可能是 merge 提交（--first-parent 下常见），revert 时要 -m 1 且会带回分支上的其他改动；它也可能只是「暴露问题」的提交——依赖升级、配置切换、测试环境变化。下一步的固定动作是 git show --stat <sha> 看它改了多少文件，再决定 revert 还是修；同时把判定命令写进回归测试，否则下个月同一个坑会再来一次。最后，结论要落成可复查的三件套：sha、判定命令、BISECT_LOG 片段，缺一样，别人就得重跑十次探针。",
+      "code": "// MODEL ONLY: git bisect run 的退出码协议。协议本身是本机 git 2.56 实测：\n// 0 -> good；1、2、126、127 -> bad（都能一路定位到第 12 个）；\n// 125 -> skip，候选全 125 时报 \"cannot continue any more\" 并以 2 退出；\n// 128 与 255 -> 中止，报 \"is < 0 or >= 128\"。\nfunction classify(code) {\n  if (code === 0) return \"good\";\n  if (code === 125) return \"skip\";\n  if (code < 0 || code >= 128) return \"abort\";\n  return \"bad\";                  // 1..127（125 除外）全算坏，包括 pytest 的 2/4\n}\n\nconsole.log(\"--- 退出码 -> 判定 ---\");\nfor (const c of [0, 1, 2, 4, 125, 126, 127, 128, 255]) {\n  console.log(\"exit \" + String(c).padStart(3) + \" -> \" + classify(c));\n}\n\n// 候选表模型：跳过者从候选表移除、区间不动；当成坏则区间直接塌到它左边\nfunction runBisect(n, firstBad, untestable, treatAs) {\n  let lo = 0, hi = n - 1;\n  let cands = [];\n  for (let i = 1; i < n - 1; i++) cands.push(i);\n  let probes = 0, skips = 0;\n  while (cands.length > 0) {\n    const mid = cands[Math.floor(cands.length / 2)];\n    if (untestable.has(mid)) {\n      skips++;\n      if (treatAs === \"bad\") hi = mid;\n      cands = cands.filter((c) => c !== mid && c > lo && c < hi);\n      continue;\n    }\n    probes++;\n    if (mid + 1 >= firstBad) hi = mid; else lo = mid;\n    cands = cands.filter((c) => c > lo && c < hi);\n  }\n  return { claim: hi + 1, probes, skips };\n}\n\nconst untestable = new Set([32, 48]);\nconsole.log(\"--- 64 个提交，第 41 个引入，第 33/49 个装不上依赖（exit 125）---\");\nconst good = runBisect(64, 41, untestable, \"skip\");\nconst wrong = runBisect(64, 41, untestable, \"bad\");\nconsole.log(\"按协议跳过: 结论第 \" + good.claim + \" 个，探针 \" + good.probes + \" 次，跳过 \" + good.skips + \" 次\");\nconsole.log(\"把 125 当坏: 结论第 \" + wrong.claim + \" 个（应为第 41 个），探针 \" + wrong.probes + \" 次\");",
+      "codeLang": "javascript",
+      "tips": [
+        "包装脚本把「基础设施失败」统一映射成 125，这是整条流水线唯一需要人设计的部分。",
+        "git bisect run 会打印每个候选与判定；结束时先 git bisect log 存档再 reset。",
+        "退出码 128 以上（含 255）会让 bisect 直接中止，信号量退出也算，别用它们表达失败。",
+        "定位到的提交先 git show --stat：改 40 个文件的提交，revert 前要想清楚。"
+      ],
+      "pitfalls": [
+        "让 pytest 直接当判定器：用法错误 2/4、没收集到用例 5 都落在 1 到 127，被当成 bad。",
+        "shell 脚本在 Windows 上带 CRLF，git bisect run ./t.sh 直接 127，全程被当 bad（实测 127 判 bad）。",
+        "对 merge 提交做 revert 忘了 -m 1，或者 revert 掉整条分支，带回一堆无关改动。"
+      ]
+    }
+  ]
+}

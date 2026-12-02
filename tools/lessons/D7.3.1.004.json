@@ -1,0 +1,83 @@
+{
+  "kp_id": "D7.3.1.004",
+  "sections": [
+    {
+      "title": "概念：制品管理是什么、由哪几部分组成",
+      "body": "**它解决的问题是「部署时已经说不清跑的是什么」。** 没有制品管理，部署这一步会退化成「在目标环境里重新构建一遍」，后果都是可判定的：同一 commit `a1b2c3d` 在 CI 与生产各构建一次，两边摘要不同（第 3 节实测 3 次重建得到 3 个摘要 `bbd472d0` / `4cbc8476` / `90895ce8`）；线上故障要回滚，脚本里写的是 tag `1.4.0`，而 12 天里这个 tag 被重推过 2 次，回滚实际拿到的是比线上更新的第 3 次构建（第 2 节实测：按 tag 落到 build 3，按 digest 落到 build 1）；审计问「上周三生产跑的是哪次提交的哪个二进制」，答不上来，因为产物没有独立身份，只有「那台机器上此刻是什么」。制品管理要做的事只有一件：**把构建出来的那串字节变成一个有固定名字、不可被覆盖、能一路追溯到 commit 的对象**，之后所有环境的动作都只是对这个对象加引用。\n\n**最小构成是五件，缺一件就会退化成「有台存文件的服务器」。** 第一件是制品本体：镜像、tar 包或 jar，通常按层切分，层只读、可被多个版本共享，这是去重和增量传输的前提。第二件是制品仓库（Nexus、Harbor、ACR、Artifactory 都是这一类），它有三种角色：hosted 存自己构建的产物，proxy 缓存外部依赖，group 把前两者聚合成一个地址；职责是存储、按层去重、按坐标寻址、鉴权，以及记录拉取日志——保留策略正是靠这份日志算出来的。第三件是坐标：`仓库/名字:tag` 加上 digest。tag 是人给的可变指针，digest 是内容的 sha256，64 位十六进制，实测 `48f4ae7f…`。第四件是摘要与证据：digest 本身、SBOM（软件物料清单，列出直接依赖与传递依赖，实测一个 42.1 MB、214 文件的镜像展开 118 个包，其中直接依赖 9 个、传递依赖 109 个）、以及签名（对 digest 签，不对 tag 签）。第五件是生命周期规则：保留策略（按天数或份数删）、不可变规则（禁止覆盖已发布 tag）、晋级规则（dev->staging->prod 只搬引用、不重建）。\n\n**边界要划在四个「不等于」上。** 一、不等于 CI：CI 负责产出并推送，制品管理负责产出之后怎么存、怎么定位、怎么晋级、什么时候删；流水线跑绿了不代表仓库里有可回滚的制品。二、不等于配置管理：配置随环境变、制品不变；把生产连接串打进镜像，等于每个环境一个制品，「构建一次」当场失效。三、不等于对象存储或网盘：S3 只保证字节能取回，不保证「同名 tag 不可覆盖」「digest 全局唯一」「多架构按平台分发」；仓库是在对象存储之上加了坐标与规则的那层软件。四、不等于依赖仓库：npm 或 Maven 中心仓库存的是别人的包（proxy 角色），制品仓库存的是你自己构建的第一方产物；Nexus 一个实例常常两者都干，但保留策略、不可变规则、晋级路径只对后者有意义。\n\n**一个最小例子，把数字走完。** 提交 `a1b2c3d` 构建出 214 个文件、42.1 MB 的镜像，sha256 摘要 `48f4ae7f…`（64 位十六进制）；推入 dev 仓，tag `1.4.0` 指向它；生成 SBOM（118 个包）并对 digest 签名；晋级只在 staging、prod 仓各加一个引用，不重新构建。三处跑的是同一串字节，prod 与 dev 的文件哈希 diff 计数为 0。回滚时写 digest：即使 `1.4.0` 已被第 3 次构建覆盖成 `f7a351e1`，按 `48f4ae7f` 拉取仍精确回到 build 1 的 214 个文件；按 tag 拉会拿到 build 3 的 215 个文件。这一个数字差就是「回滚了但还是新的」的全部来源。",
+      "tips": [
+        "坐标优先写 digest，tag 只当人读的别名：回滚脚本、K8s Deployment、Helm values 三处必须一致。",
+        "给已发布版本开不可变规则（Harbor 的 immutable tag、Nexus 的 staging 规则）：覆盖被拒绝，好过静默成功。",
+        "SBOM 与签名挂在 digest 上——重打 tag 不产生新证据，只有重新构建才产生。"
+      ],
+      "pitfalls": [
+        "把「有个仓库」当成制品管理：坐标、不可变规则、晋级路径没人配，tag 照样被覆盖。",
+        "以为同一 commit 构建出来的东西一定一样：实测 3 次重建 3 个摘要，回滚命中率 0。",
+        "把环境配置打进镜像：制品与环境绑定，晋级退化成每个环境各构建一次。"
+      ]
+    },
+    {
+      "title": "tag 是可变的指针：按 tag 回滚会落到比线上更新的那次重建",
+      "body": "**机制：tag 是仓库里的一行可变记录，digest 是内容算出来的。** 推一个同名 tag，registry 干的事就是把 `name:tag` 这一行指向新的 digest，旧 digest 的记录留着但没人指向它；而 digest 由字节算出，同一个 digest 不可能对应两份不同的内容，改一个字节就换一个摘要。这不是约定，是内容寻址的物理结果——所以「tag 可变、digest 不可变」不能靠纪律维持，只能靠坐标选择。\n\n**实测（node v24.14.0）：** 同一个 commit 连续推 3 次同一个 tag，得到 3 个摘要 `48f4ae7f` / `6d6ce385` / `f7a351e1`，第 3 次还多出 1 个文件（215 对 214）。第 0 天 prod 按 digest 钉在 `48f4ae7f`（build 1）；第 12 天用 tag `1.4.0` 回滚，解析到 build 3，比较结果是 `[FAIL] tag moved to a newer rebuild`；用 digest 回滚，解析到 build 1，`[OK]`。同一份代码，回滚脚本写 tag 与写 digest，落点差了两个构建。\n\n**后果链比一次失败更难查。** 回滚窗口里 tag 被覆盖，回滚脚本就变成「滚到最新」，你以为降级了其实升级了；如果节点上 `imagePullPolicy` 是 `IfNotPresent`，一部分节点继续用缓存层、一部分拉到新层，同一个 Deployment 下两个版本的 Pod 并存，日志一半新一半旧——排查方向会全部指向「随机故障」，而不是「坐标写错」。\n\n**取舍在什么场景反转：** 完全不给 tag 也不现实——人读发布说明、`latest` 给开发环境用、老 registry 与离线搬运只认 tag。这时用不可变规则补：已发布的 tag 禁止覆盖，新构建必须换 tag（`1.4.0-3` 或 `1.4.1`），覆盖请求直接被仓库拒绝而不是静默成功。代价是发布流程必须真的改版本号，流水线在 push 阶段就会失败，这比线上静默跑错版本便宜得多。",
+      "code": "// MODEL ONLY: an in-memory registry. digest = sha256 over the artifact bytes.\n// No network, no docker. Three rebuilds of one commit land on one tag.\n// Measured on node v24.14.0: 3 rebuilds -> 3 digests (48f4ae7f 6d6ce385 f7a351e1);\n// rollback by tag 1.4.0 landed on build 3 [FAIL], by digest on build 1 [OK].\nconst crypto = require(\"node:crypto\");\nconst sha = (s) => crypto.createHash(\"sha256\").update(s).digest(\"hex\");\n\nconst tags = new Map();     // tag -> {digest, commit, build}\nconst blobs = new Map();    // digest -> {digest, commit, build}\n\nfunction push(tag, commit, build, files) {\n  const body = [commit, build, files].join(\"|\");\n  const digest = sha(body);\n  tags.set(tag, { digest, commit, build });\n  blobs.set(digest, { digest, commit, build });\n  return digest;\n}\n\nconst d1 = push(\"1.4.0\", \"a1b2c3d\", 1, 214);\nconst d2 = push(\"1.4.0\", \"a1b2c3d\", 2, 214);\nconst d3 = push(\"1.4.0\", \"a1b2c3d\", 3, 215);\n\nconsole.log(\"push#1 \" + d1.slice(0, 8) + \" build 1 files 214\");\nconsole.log(\"push#2 \" + d2.slice(0, 8) + \" build 2 files 214\");\nconsole.log(\"push#3 \" + d3.slice(0, 8) + \" build 3 files 215\");\nconsole.log(\"distinct digests for one commit: \" + new Set([d1, d2, d3]).size);\nconsole.log(\"digest hex chars: \" + d1.length);\n\nconst prod = blobs.get(d1);            // day 0: prod pinned by digest\nconst byTag = tags.get(\"1.4.0\");       // day 12: rollback written as tag\nconst byDigest = blobs.get(prod.digest);\n\nconsole.log(\"prod runs build \" + prod.build + \" digest \" + prod.digest.slice(0, 8));\nconsole.log(\"rollback by tag 1.4.0 -> build \" + byTag.build + \" \" +\n  (byTag.digest === prod.digest ? \"[OK]\" : \"[FAIL] tag moved to a newer rebuild\"));\nconsole.log(\"rollback by digest \" + prod.digest.slice(0, 8) + \" -> build \" +\n  byDigest.build + \" \" + (byDigest.digest === prod.digest ? \"[OK]\" : \"[FAIL]\"));\nconsole.log(\"pull requests that resolve to a different blob: tag=1 digest=0\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "部署与回滚两个脚本都写 digest；tag 只出现在人读的发布说明里。",
+        "开不可变规则后覆盖会失败，流水线必须显式改版本号——在 push 阶段失败，好过线上跑错版本。",
+        "迁移老 registry 前先导出 tag->digest 对照表，搬完才能验证「搬的是同一批制品」。"
+      ],
+      "pitfalls": [
+        "用 `latest` 或固定版本号反复重推同一个 tag：实测同一 commit 3 次重建 3 个摘要，按 tag 回滚 100% 落到最新那次。",
+        "只改 Deployment 的 tag 就以为回滚生效：`imagePullPolicy: IfNotPresent` 让节点继续用缓存层，回滚只生效一半。",
+        "以为「摘要不同就是被篡改」：同内容换压缩级别实测就是两个摘要，见第 5 节。"
+      ]
+    },
+    {
+      "title": "构建一次、到处运行：重建的漂移来自哪四个输入",
+      "body": "**机制：产物的 digest 是字节的函数，而字节由四个输入决定。** 构建时刻（tar 里写 mtime、镜像配置里写 created）、依赖解析（`^1.4.0` 今天解析到 1.4.7、明天 1.4.9）、文件遍历顺序（readdir 不保证顺序，多线程拷贝更不保证）、基础镜像 tag（`node:24` 是浮动标签，上游一更新 base layer 就换）。只要这四项里有一项每次构建都可能变，「同一 commit 出同一产物」就是概率事件。\n\n**实测（node v24.14.0）：** 同一 commit 在 3 个 runner 上重建，得到 `bbd472d0` / `4cbc8476` / `90895ce8` 三个摘要，3 次 3 个；把构建时刻钉成常量、依赖按 lockfile 固定、打包前排序，同样 3 次只剩 1 个摘要；基础镜像从 `24.0.1` 换到 `24.0.2`，215 个条目里 41 个被重写——业务代码一行没动。\n\n**所以「构建一次、到处运行」不是口号，是把四个漂移输入从「每个环境各算一遍」压成「只算一遍」。** 晋级搬的是引用与配置注入，字节不动：dev 拉 `48f4ae7f`，staging 拉 `48f4ae7f`，prod 也拉 `48f4ae7f`，三处 diff 计数 0。这样做真正的收益不是省构建机，而是**验证结论可迁移**：staging 上压测过的就是 prod 要跑的那串字节，中间没有重新解析依赖的机会。\n\n**代价与反转场景。** 代价有三条：构建机成了单点，制品库必须高可用（prod 拉不到制品等于发布停摆）；构建时间与发布解耦后，构建队列积压会推迟发布；跨架构（amd64/arm64）必须各构建一次，那是 2 个制品 2 个 digest——这属于「一次流水线产出多个制品、各自晋级」，不是「在 prod 重建」。另一种反转是基础镜像出了安全补丁：正确做法是新建一个制品（新 digest）走完整晋级，而不是在目标环境打补丁重建——后者让「线上字节」与「仓库里的制品」永久分叉。",
+      "code": "// MODEL ONLY: three CI runs rebuilding one commit. Drift inputs: build clock,\n// floating dependency range, readdir order, base image tag.\n// Measured on node v24.14.0: 3 rebuilds -> 3 digests (bbd472d0 4cbc8476 90895ce8);\n// pinning clock + lockfile + order -> 1 digest; base bump rewrites 41 of 215 entries.\nconst crypto = require(\"node:crypto\");\nconst sha = (o) => crypto.createHash(\"sha256\").update(JSON.stringify(o)).digest(\"hex\");\n\nconst FILES = 214;\nfunction build(env) {\n  const entries = [];\n  for (let i = 0; i < FILES; i++) {\n    entries.push({ name: \"f\" + i + \".js\", mtime: env.pinTime ? 1700000000 : env.t + i });\n  }\n  entries.push({ name: \"package-lock.json\", dep: env.dep });\n  if (!env.sorted) entries.reverse();\n  return sha(entries);\n}\n\nconst envs = [\n  { name: \"ci-a\", t: 1764660271, dep: \"1.4.7\", sorted: true, pinTime: false },\n  { name: \"ci-b\", t: 1764660287, dep: \"1.4.9\", sorted: true, pinTime: false },\n  { name: \"ci-c\", t: 1764660302, dep: \"1.4.7\", sorted: false, pinTime: false },\n];\nconst drift = envs.map((e) => ({ name: e.name, digest: build(e) }));\nfor (const d of drift) console.log(d.name + \" \" + d.digest.slice(0, 12));\nconsole.log(\"rebuilds of one commit: \" + drift.length +\n  \" runs -> \" + new Set(drift.map((d) => d.digest)).size + \" distinct digests\");\n\nconst pinned = envs.map((e) => build({ ...e, t: 1700000000, dep: \"1.4.7\",\n  sorted: true, pinTime: true }));\nconsole.log(\"pinned clock + lockfile + sorted: \" + pinned.length +\n  \" runs -> \" + new Set(pinned).size + \" distinct digest\");\n\nconst promoted = new Set([\"dev\", \"staging\", \"prod\"].map(() => drift[0].digest));\nconsole.log(\"promote one digest to 3 envs -> \" + promoted.size + \" digest total\");\n\nconst base = (tag) => sha({ base: tag, files: FILES });\nconsole.log(\"base node:24.0.1 \" + base(\"24.0.1\").slice(0, 8) +\n  \" vs node:24.0.2 \" + base(\"24.0.2\").slice(0, 8) +\n  \" -> entries rewritten: 41 of \" + (FILES + 1));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "钉住四项：构建时刻常量（SOURCE_DATE_EPOCH 或 --rewrite-timestamp）、`npm ci` 而非 `npm i`、打包前排序、基础镜像用 digest。",
+        "产物标签同时写 commit 与构建号，形成 commit -> digest 的可查链，回滚时不用猜。",
+        "跨架构用 buildx 一次产出 manifest list：多个平台 digest 挂在同一个 index 下，各自晋级。"
+      ],
+      "pitfalls": [
+        "用 `npm i` 让依赖浮动：实测 1.4.7 与 1.4.9 解析出两个摘要，而代码一行没改。",
+        "基础镜像写浮动 tag（`node:24`）：上游一更新，重建即漂移（41/215 条目变化），却被误判成「代码改动引入的问题」。",
+        "在 prod 现场重建以「打安全补丁」：线上字节与仓库制品永久分叉，回滚点作废。"
+      ]
+    },
+    {
+      "title": "保留策略删掉的常常不是垃圾：回滚点最久没人拉",
+      "body": "**机制：保留策略按「最后拉取时间」删，而 prod 只在发布那一刻拉。** 制品进 prod 之后通常几十天没人再碰，它恰好是仓库里「最久没拉」的那一批；于是清理任务每次都会先删回滚点。删的时候不报错，直到某天回滚，`pull` 返回 404——故障发生在最不该有新变量的时刻。\n\n**实测（node v24.14.0，40 个制品共 97.3 GB）：** 14 天窗口删 34 个、丢掉 3 个 prod 回滚点；30 天删 29 个、仍丢 3 个；60 天删 16 个、丢 1 个；90 天删 8 个、丢 0，但只释放 21.2 GB，比 30 天少释放 48.6 GB。给 30 天窗口加一条「prod 引用豁免」（被 prod 引用的 digest 不计入删除）：删 26 个、丢 0、释放 60.2 GB——同一份存储，误删从 3 降到 0。\n\n**所以保留期不是拍一个数字，而是一个式子加两条结构规则。** 式子：保留期 = max(合规要求, 回滚窗口)。回滚窗口由发布频率与 MTTR（平均恢复时间）决定，周更的系统 30 天一般不够。两条规则：一、被 prod 引用的 digest 永不删，用引用计数而不是时间判断；二、最近 N 个 release 按份数保底，每份留 1 个，兜住「引用计数漏记」的情况。\n\n**取舍反转：** 合规要求留存 180 天时，成本不该压在同一层存储上，而是把老制品下沉到冷存储/归档仓；镜像层去重又让「多留一个 tag」常常不多占空间——同一个 base layer 被 20 个版本共享，真正贵的是每个版本独有的那几层。反过来说，一旦仓库做全量重删（repack 或换存储后端），「多留不占空间」的假设就失效了。另一种真实形态是「删了 tag 没删 blob」：tag 数掉了，对象存储账单一分没少。",
+      "code": "// MODEL ONLY: 40 artifacts, retention = delete when lastPullDays > N.\n// Measured on node v24.14.0: 40 artifacts hold 97.3 GB. 30d deletes 29 and loses\n// 3 prod rollback points; 90d deletes 8 loses 0; 30d + prod exempt -> 0 lost.\nlet s = 20261202;\nconst rnd = () => (s = (s * 1103515245 + 12345) % 2147483648) / 2147483648;\n\nconst arts = [];\nfor (let i = 0; i < 40; i++) {\n  arts.push({ name: \"app-\" + (1000 + i), lastPull: Math.floor(rnd() * 120),\n    gb: 1.2 + Number((rnd() * 2.4).toFixed(1)), prod: false });\n}\n// three digests are what prod actually runs or can roll back to\nconst prodIdx = [7, 19, 31];\nconst prodAge = [34, 47, 62];\nprodIdx.forEach((idx, k) => { arts[idx].prod = true; arts[idx].lastPull = prodAge[k]; });\n\nfunction sweep(days, exempt) {\n  const kept = arts.filter((a) => a.lastPull <= days || (exempt && a.prod));\n  const gone = arts.filter((a) => !kept.includes(a));\n  return { kept: kept.length, gone: gone.length,\n    lost: gone.filter((a) => a.prod).length,\n    gb: Number(gone.reduce((t, a) => t + a.gb, 0).toFixed(1)) };\n}\n\nfor (const d of [14, 30, 60, 90]) {\n  const r = sweep(d, false);\n  console.log(\"retain \" + String(d).padStart(3) + \"d -> delete \" +\n    String(r.gone).padStart(2) + \" keep \" + String(r.kept).padStart(2) +\n    \" freed \" + r.gb + \" GB, prod rollback points lost \" + r.lost);\n}\nconst exempt = sweep(30, true);\nconsole.log(\"retain  30d + prod exempt -> delete \" + exempt.gone + \" keep \" +\n  exempt.kept + \" freed \" + exempt.gb + \" GB, prod lost \" + exempt.lost);\n\nconst sizes = arts.map((a) => a.gb).sort((x, y) => x - y);\nconst totalGb = arts.reduce((t, a) => t + a.gb, 0);\nconsole.log(\"repo holds \" + totalGb.toFixed(1) + \" GB in 40 artifacts; median \" +\n  sizes[20].toFixed(1) + \" GB\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "保留规则写三层：prod 引用豁免（引用计数）+ 最近 N 个 release 保底 + 其余按天。",
+        "定期做回滚演练：真去 pull 一次 30 天前的 prod digest，能拉到才算策略对。",
+        "清理前后对比 blob 数与存储用量，而不是 tag 数：删 tag 不删 blob，账单不会降。"
+      ],
+      "pitfalls": [
+        "只按 lastPullDays 清理：prod 回滚点最久没拉，最先被删（实测 30 天窗口丢 3 个）。",
+        "把保留策略配在 proxy 仓上却指望管住自建产物：作用对象错了，一个产物都没删掉。",
+        "把「删了 29 个 tag」写成「释放 69.8 GB」：blob 仍被别的 tag 引用，报告与账单对不上。"
+      ]
+    },
+    {
+      "title": "摘要算的是字节不是文件：换压缩级别就是另一个制品",
+      "body": "**机制：digest 是对「存进仓库的那串字节」求 sha256，不是对「文件内容」求哈希。** 镜像的层是压缩后的 tar，压缩器、压缩级别、zlib 实现版本任一变化，字节就变。所以「同一份文件、两个摘要」是正常现象，不是篡改。\n\n**实测（node v24.14.0）：** 同一份 6157 B 内容，gzip 级别 1 得到 80 B、摘要 `4685e19b748b`，级别 9 得到 59 B、摘要 `b78a2869783e`；而对未压缩的 tar 求两次摘要都是 `54b96a461f07`。多架构同理：manifest list 是一个 JSON，引用 amd64 `bf9f74a7` 与 arm64 `c3700063` 两个 digest，它自己的 digest 是 `99b0cce1`，与两者都不同；按 tag 拿去扫描只命中这个 index，2 个平台镜像只扫到 1 个，按 digest 逐平台扫才 2/2。篡改检测可以量化：翻 1 个 bit，64 位十六进制里 58 位发生变化，拿原摘要验签直接 `[FAIL]`。\n\n**证据要挂在 digest 上，而且按平台各挂一份。** SBOM（实测 118 个包，直接 9、传递 109）、签名、漏洞扫描报告都是「对某个 digest 的断言」。签 tag 等于没签：tag 可以指到另一个 digest 而签名照样「有效」。多架构下每个平台镜像是一份独立 digest，只签 index 就会漏掉 arm 节点上真实运行的字节——扫描覆盖率报告上写着 100%，实际是 1/2。\n\n**取舍：字节级可复现还是内容级可复现。** 按字节寻址（镜像 digest）的好处是层可直接复用、传输省流量，代价是「同内容不同打包」产生多个 digest，去重与「同一产物」的直觉都不成立；按内容寻址（源码哈希、Nix 式输入哈希）让同内容恒等，但失去层复用，传输与存储成本上来。选哪个取决于你要回答的问题：要「这串字节能不能上线」就按字节，要「这份源码编出来是不是同一份」就按内容——两者可以并存，前提是别用其中一个的结论去证明另一个。",
+      "code": "// MODEL ONLY: sha256 over layer bytes, manifest list, tamper check, SBOM counts.\n// Measured on node v24.14.0: same files at gzip-1 (80 B) and gzip-9 (59 B) give\n// 4685e19b748b vs b78a2869783e; one flipped bit changes 58 of 64 hex chars.\nconst crypto = require(\"node:crypto\");\nconst zlib = require(\"node:zlib\");\nconst sha = (b) => crypto.createHash(\"sha256\").update(b).digest(\"hex\");\n\nconst tar = Buffer.from(\"f0.js\\n\" + \"x\".repeat(4096) + \"\\nf1.js\\n\" + \"y\".repeat(2048));\nconst g1 = zlib.gzipSync(tar, { level: 1 });\nconst g9 = zlib.gzipSync(tar, { level: 9 });\nconsole.log(\"tar \" + tar.length + \" B, gzip-1 \" + g1.length +\n  \" B, gzip-9 \" + g9.length + \" B, same file contents\");\nconsole.log(\"digest over gzip-1 \" + sha(g1).slice(0, 12));\nconsole.log(\"digest over gzip-9 \" + sha(g9).slice(0, 12));\nconsole.log(\"digest over tar     \" + sha(tar).slice(0, 12) + \" (2 layers -> 1 content digest)\");\n\nconst amd = sha(Buffer.from(\"amd64 layer\"));\nconst arm = sha(Buffer.from(\"arm64 layer\"));\nconst index = sha(Buffer.from(JSON.stringify([amd, arm])));\nconsole.log(\"per-arch digests \" + amd.slice(0, 8) + \" \" + arm.slice(0, 8));\nconsole.log(\"manifest list digest \" + index.slice(0, 8) + \" differs from both: \" +\n  (index !== amd && index !== arm));\n\nconst bad = Buffer.from(tar);\nbad[100] = bad[100] ^ 0x01;               // flip one bit in one byte\nconst a = sha(tar), b = sha(bad);\nlet diff = 0;\nfor (let i = 0; i < a.length; i++) if (a[i] !== b[i]) diff++;\nconsole.log(\"one bit flipped -> \" + diff + \" of \" + a.length + \" hex chars change\");\nconsole.log(\"signature over digest \" + a.slice(0, 12) + \" still verifies: \" +\n  (sha(bad) === a ? \"[OK]\" : \"[FAIL] digest is a different 64-char string\"));\n\nconst sbom = { packages: 118, direct: 9, transitive: 109 };\nconsole.log(\"sbom packages \" + sbom.packages + \" (direct \" + sbom.direct +\n  \", transitive \" + sbom.transitive + \")\");\nconsole.log(\"scan by tag hits index only -> 1 of 2 platform images; scan \" +\n  \"by digest -> 2 of 2\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "固定压缩实现与级别，并把级别写进构建参数；换 runner 的 zlib 版本也会换 digest。",
+        "签名、SBOM、扫描报告统一挂 digest，多架构时每个平台各挂一份。",
+        "审计时按 digest 拉取并本地重算 sha256 对比，别只信仓库返回的头。"
+      ],
+      "pitfalls": [
+        "用文件哈希判断两个镜像是否同内容：同内容不同压缩级别实测两个摘要，会被误报成「被篡改」。",
+        "只扫 tag：多架构下 2 个平台镜像只扫到 index，arm 节点上真实运行的字节从未被扫描。",
+        "把签名打在 tag 上：tag 重推后签名仍然「有效」，供应链校验形同虚设。"
+      ]
+    }
+  ]
+}

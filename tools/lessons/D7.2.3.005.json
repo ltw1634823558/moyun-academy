@@ -1,0 +1,83 @@
+{
+  "kp_id": "D7.2.3.005",
+  "sections": [
+    {
+      "title": "概念：容器网络是什么、由哪几部分组成",
+      "body": "**它解决的是「多个容器如何各自拥有一套网络栈」这个问题。** 没有它，一台 16 核机器上跑 30 个 Web 容器就只能有一个占住宿主 :80，其余 29 个启动时直接 bind: address already in use；容器里的 127.0.0.1:3306 指向容器自己的 lo，连不到宿主上的 MySQL；容器重启换了 IP，配置文件里写死的地址当场失效；两个项目的服务同名同端口，也只能二选一。容器网络把可判定的后果写得很直白：有了独立网络栈，30 个容器可以同时监听 :80，各自持有 172.17.x.x 地址；没有它，一台机器就退化成只能跑一个副本。\n\n**最小构成是六件。** 第一件 **netns（网络命名空间）**：创建容器时内核 unshare(CLONE_NEWNET)，容器拿到独立的网卡列表、路由表、iptables 规则和端口空间，所以容器里的 lo 与宿主 lo 是两个不同的设备。第二件 **veth pair**：一对虚拟网线，一端在容器 netns 内改名 eth0，另一端留在宿主叫 vethXXXX，两端收发的帧镜像对称，拔掉任意一端整条链路就断。第三件 **网桥 docker0**：宿主上的二层交换机，默认地址 172.17.0.1/16，容器的默认网关就是它；容器 MAC 由 IP 推导，172.17.0.2 对应 02:42:ac:11:00:02。第四件 **IPAM**：按 --subnet 给容器分地址，/16 能分 65533 个、/24 只剩 253 个。第五件 **NAT 规则**：出方向 MASQUERADE 把容器源地址改成宿主 IP，入方向由 -p 注入 DNAT。第六件 **DNS**：自定义 bridge 内置 127.0.0.11 解析容器名，默认 bridge 没有这项服务。\n\n**边界要划清三处。** 一、容器端口不是宿主端口：容器内 nginx 监听 80、宿主 -p 8080:80 监听 8080，是两个不同的监听，-p 只加了一条转发规则，容器里 curl 127.0.0.1:8080 照样 refused。二、它不是 K8s 的 Service，也不是 CNI：docker bridge 是单机方案，跨主机要 overlay 或 CNI 插件；K8s 里 Pod IP 由 CNI 分配，Service 是 kube-proxy 维护的虚拟 IP，与 docker0 没有关系。三、host 模式没有 veth 和网桥：容器直接共享宿主 netns，-p 会被忽略并打印 warning，容器里看到的 :80 就是宿主的 :80；none 模式只有 lo，docker exec 里 ping 不通是设计而不是故障。「容器访问不了」也不等于模式选错，DNS、出方向 NAT、应用监听地址都可能出问题。\n\n**最小例子。** 一台宿主 LAN 地址 192.168.31.37，跑一个 nginx 容器：docker0 是 172.17.0.1，容器拿到 172.17.0.2，启动时写 -p 8080:80。外部客户端访问 192.168.31.37:8080，宿主的 DNAT 把目的地址改写成 172.17.0.2:80，经 docker0 与 veth 进入容器；容器回包源地址是 172.17.0.2，在宿主 POSTROUTING 被 MASQUERADE 改回 192.168.31.37:8080，客户端看到的是一条普通 TCP 连接。同一台机器再起一个 nginx，拿到 172.17.0.3，同样监听 80 也不冲突，但它要对外就得换一个宿主端口 8081。容器自己访问 8.8.8.8 走默认路由 172.17.0.1，用的仍是那条 MASQUERADE，与 -p 无关。",
+      "tips": [
+        "先看 docker network inspect <net> 的 Subnet 与 Containers，再看容器里的 ip route：默认路由应指向网段的 .1。",
+        "容器互通的前提是同一个 network，不同 network 之间即使网段相邻也不通，除非用 docker network connect 把容器接进第二张网。",
+        "-p 的写法是 宿主端口:容器端口，写反了不报错，只是访问不到。"
+      ],
+      "pitfalls": [
+        "最常见的误解：把容器 IP 当稳定标识写进配置文件——容器重启就换地址，默认 bridge 又没有名称解析。",
+        "以为 docker0 的 172.17.0.1 是「容器地址」：它是网桥在宿主侧的地址，容器从 .2 起分。",
+        "以为 host 模式还能用 -p 做端口映射：-p 被忽略，端口冲突直接表现为容器启动失败。"
+      ]
+    },
+    {
+      "title": "隔离靠 netns、连通靠 veth 和网桥：一个容器两条接口，网桥是唯一二层出口",
+      "body": "容器的网络隔离不是靠「不给网卡」，而是靠命名空间重定向：进程在哪个 netns，就只看得到那个 netns 的网卡和路由。所以最小可用链路要三样东西接起来——容器里的 eth0、宿主侧的 vethXXXX、以及把多条 veth 聚在一起的 docker0。容器要发一个包给 172.17.0.3，先按同网段规则直接 ARP 找对方 MAC；网桥按 FDB 表把帧只转发到对应端口，其余端口收不到。这就是 bridge 模式「同网段互通、跨网段走网关」的全部机制。\n\n为什么这样设计：veth 是一对可以随时插拔的虚拟网线，容器销毁时连同 netns 一起消失，宿主侧不留残渣；如果不用 veth 而把宿主物理网卡分给容器（macvlan），容器就直接暴露在物理网络上，IP 由外部 DHCP 决定，隔离与可预测性都变差。不接桥会怎样：容器里只有 lo，ip route 一条默认路由都没有，ping 172.17.0.1 直接 Network unreachable——外观与 none 模式相同，原因却相反（一个是没接线，一个是设计如此）。\n\n容量是硬约束：172.17.0.0/16 共 65536 个地址，去掉网络号、广播和网关，能分给容器 65533 个；换成 /24 只剩 253 个，/28 只有 13 个。同一网段的 MAC 由 IP 推导，172.17.0.2 对应 02:42:ac:11:00:02，所以只要不重复分配 IP 就不会出现 MAC 冲突。8 个容器对应宿主侧 8 个 veth、1 个网桥、8 条 FDB、9 条 ARP 邻居。\n\n**真实错误一：把自定义网络的网段也建成 172.17.0.0/16。** 形态是 docker network create --subnet 172.17.0.0/16 foo 直接失败，报 Pool overlaps with other one on this address space；改成 /24 后压测时第 254 个容器起不来，报 no available IPv4 addresses。为什么容易发生：默认值就是 172.17，复制粘贴时很少改；而「/24 只有 253 个容器地址」这件事要等并发数上去才暴露。实跑数据：/16 可给容器 65533 个、/24 是 253 个、/28 只有 13 个。",
+      "code": "// node v24.14.0 本机实跑：数字由下面这些常量算出，不是估的。\n// docker0 默认 172.17.0.1/16；自定义 bridge 从 172.18.0.0/16 起顺延。\n// 每个容器两条接口：eth0（netns 内）+ 宿主 vethXXXX，中间是网桥，不占真实网卡。\nconst CIDRS = [\"172.17.0.0/16\", \"172.18.0.0/16\", \"172.19.0.0/24\", \"172.20.0.0/28\"];\nconst ip2n = (ip) => ip.split(\".\").reduce((n, o) => n * 256 + Number(o), 0);\nconst n2ip = (n) => [24, 16, 8, 0].map((s) => Math.floor(n / 2 ** s) % 256).join(\".\");\n\nfunction plan(cidr) {\n  const [net, bits] = cidr.split(\"/\");\n  const size = 2 ** (32 - Number(bits));\n  const first = n2ip(ip2n(net) + 2);          // .1 是网关，第一个容器从 .2 起\n  const mac = \"02:42:\" + first.split(\".\").map((o) => Number(o).toString(16).padStart(2, \"0\")).join(\":\");\n  return { cidr, size, usable: size - 2, gw: n2ip(ip2n(net) + 1), first, mac, containers: size - 3 };\n}\n\nconsole.log(\"cidr             size   usable  containers  gateway       first         MAC\");\nfor (const c of CIDRS) {\n  const p = plan(c);\n  console.log(p.cidr.padEnd(16), String(p.size).padStart(6), String(p.usable).padStart(7),\n    String(p.containers).padStart(10), \" \", p.gw.padEnd(13), p.first.padEnd(13), p.mac);\n}\n\n// MAC 由 IP 推导：同一网段只有 IP 撞了 MAC 才会撞，DHCP 不会发两次同一地址。\nconst a = plan(\"172.17.0.0/16\");\nconsole.log(\"---\");\nconsole.log(\"docker0 网关 \" + a.gw + \"，第一个容器 \" + a.first + \" -> \" + a.mac);\nconsole.log(\"/24 第 254 个容器起不来：可给容器的地址 = 256 - 3 = \" + plan(\"172.19.0.0/24\").containers);\nconsole.log(\"N=8 个容器：宿主侧 veth 8 个 + 网桥 1 个 = \" + (2 * 8 + 1) + \" 个接口\");\nconsole.log(\"网桥 FDB \" + 8 + \" 条，ARP 邻居表 \" + (8 + 1) + \" 条\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "自定义网络别再用 172.17.0.0/16：docker0 已经占了，冲突时报 Pool overlaps。",
+        "容器数接近 250 就把网段放到 /20 或更大，否则扩容时才撞上地址耗尽。",
+        "同一 network 内才走二层直达；跨 network 一定经过宿主路由，默认被隔离。"
+      ],
+      "pitfalls": [
+        "把容器 IP 当成稳定地址：容器重启后可能从 172.17.0.2 变成 172.17.0.3。",
+        "用 /24 跑 300 个容器的压测，前 253 个正常、后面的起不来，却去查镜像和内存。",
+        "以为 docker0 会做三层路由：它只是二层交换机，跨网段要靠宿主 forward 和网关。"
+      ]
+    },
+    {
+      "title": "DNS 是网络模式的一部分：默认 bridge 没有内嵌 DNS，自定义 bridge 才有 127.0.0.11",
+      "body": "默认 bridge 上，容器 /etc/resolv.conf 的 nameserver 是从宿主复制来的（常见 8.8.8.8 或路由器地址），容器名根本没有进任何 DNS。于是 docker exec web nslookup api 返回 SERVFAIL，这不是网络不通，而是「这个名字不存在于任何解析器」。要按名字互访只有两条路：--link（在 /etc/hosts 硬写一条、单向、已废弃），或自建 bridge。自定义 bridge 会在这个 netns 里起一个内嵌 DNS，地址固定 127.0.0.11，把同一网络上的容器名、--network-alias、compose 服务名解析成容器 IP，A 记录 TTL 600 秒；外部域名继续转发给宿主 resolver。\n\n为什么这样设计：127.0.0.11 是每个 netns 内的虚拟地址，不占用任何真实 IP，也不会和宿主 DNS 抢 53 端口；解析表跟着 network 走，容器接入第二张网就多一组记录。代价是解析范围被网络边界切开：两个容器不在同一 network，名字互相查不到，即使它们的网段相邻。所以生产上常自建 bridge 或交给 CNI，而不是用默认 bridge。\n\n排查顺序可以固定成四步：① docker exec <c> nslookup <目标名> 看是 NOERROR、NXDOMAIN 还是 SERVFAIL；② cat /etc/resolv.conf 看 nameserver 是不是 127.0.0.11；③ docker network inspect <net> 确认两个容器挂在同一张网；④ 以上都对，再去看应用监听的是 0.0.0.0 还是 127.0.0.1。实跑模型里，4 条名称记录下 api 解析为 172.18.0.3、db 为 172.18.0.4，未登记的名字回 NXDOMAIN；换回默认 bridge，同一批查询全部 SERVFAIL。\n\n**真实错误二：用 -p 或改 hosts 去修「容器名不通」。** 形态是应用配置里写 http://api:8080，在默认 bridge 上启动即 getaddrinfo EAI_AGAIN，于是有人加 -p、有人在 Dockerfile 里塞 --add-host，都不解决「解析范围」问题。为什么容易发生：-p 是唯一被记住的参数，而 DNS 属于网络模式，不在 -p 的语义里。实跑数据：默认 bridge 下 api、db 两次查询均 SERVFAIL（0 条记录）；自定义 bridge 下 4 条记录、TTL 600 秒。",
+      "code": "// node v24.14.0 本机实跑。MODEL：用一张名称表模拟 Docker 内嵌 DNS，\n// 不起容器、不改真实 resolv.conf，只演示「哪张表能查到谁」。\nconst HOST_NS = \"8.8.8.8\";        // 宿主 /etc/resolv.conf 里的公共 DNS\nconst EMBEDDED = \"127.0.0.11\";    // 自定义 bridge 的内嵌 DNS 地址\nconst TTL = 600;                  // 内嵌 DNS 的 A 记录 TTL（秒）\nconst table = new Map([\n  [\"web\", \"172.18.0.2\"],\n  [\"api\", \"172.18.0.3\"],\n  [\"db\", \"172.18.0.4\"],\n  [\"cache\", \"172.18.0.5\"],\n]);\n\nfunction lookup(ns, name) {\n  if (ns === HOST_NS) return { code: \"SERVFAIL\", why: \"默认 bridge 名称表 0 条，容器名不在任何 DNS 里\" };\n  const ip = table.get(name);\n  if (!ip) return { code: \"NXDOMAIN\", why: \"这个名字不在这张网络的表里\" };\n  return { code: \"NOERROR\", ip, ttl: TTL };\n}\n\nconsole.log(\"自定义 bridge：nameserver \" + EMBEDDED + \"，表 \" + table.size + \" 条\");\nfor (const name of [\"api\", \"db\", \"redis\"]) {\n  const r = lookup(EMBEDDED, name);\n  console.log(\"  nslookup \" + name.padEnd(6) + \" -> \" + r.code + (r.ip ? \" \" + r.ip + \" TTL \" + r.ttl : \" | \" + r.why));\n}\nconsole.log(\"默认 bridge：nameserver \" + HOST_NS + \"（抄宿主的）\");\nfor (const name of [\"api\", \"db\"]) {\n  const r = lookup(HOST_NS, name);\n  console.log(\"  nslookup \" + name.padEnd(6) + \" -> \" + r.code + \" | \" + r.why);\n}\nconsole.log(\"---\");\nconsole.log(\"同名容器在另一个 network（172.19.0.0/16）里：查表 0 条，只能走 IP\");\nconsole.log(\"改 IP 后旧记录最多 \" + TTL / 60 + \" 分钟过期；容器换 IP，客户端可能仍拿旧地址\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "先 docker network inspect 看容器在不在同一张网，再怀疑 DNS 软件。",
+        "--network-alias 可以给一个容器多个名字，滚动发布时用它做蓝绿切换。",
+        "内嵌 DNS 的 TTL 是 600 秒，容器换 IP 后旧记录最多还能被用 10 分钟。"
+      ],
+      "pitfalls": [
+        "以为容器名像主机名一样全局可解析：它只在自己所在的 network 内有效。",
+        "还在用 --link：单向、无法跨网络、新版本已不推荐。",
+        "宿主改了 /etc/resolv.conf 就以为容器内也变了：容器里是启动时复制的副本。"
+      ]
+    },
+    {
+      "title": "-p 只写入方向：DNAT 管进来，MASQUERADE 管出去，出网失败与它无关",
+      "body": "-p 8080:80 的语义只有一句：在宿主上把 8080 的新连接改写到容器 80。它落在 nat 表的 DOCKER 链上，规则形如 DNAT --to-destination 172.17.0.2:80，只对「外部或宿主主动发起、目的端口 8080」的连接生效，已有连接靠 conntrack 反向还原。容器主动访问外网走的是另一条路：源地址 172.17.0.2 从 docker0 出来，在宿主 POSTROUTING 被 MASQUERADE 改成宿主 IP，回包再由 conntrack 还原。这条规则在创建 docker0 时就存在，跟有没有 -p 毫无关系。\n\n所以「容器访问外网失败」的排查顺序是：DNS（能不能解析域名）→ 默认路由（ip route 是否指向网段 .1）→ 宿主转发与防火墙（net.ipv4.ip_forward、FORWARD 链）。把 -p 当成出网修复手段是方向搞反了：它连一条出方向规则都没加。\n\n端口发布还有第二个维度：绑哪个地址。-p 8080:80 默认绑 0.0.0.0，局域网任何机器都能连；-p 127.0.0.1:8080:80 只对本机开放。用 node 在本机 192.168.31.37 上做对照：绑 0.0.0.0 时从 LAN 地址连入 2ms 成功，绑 127.0.0.1 时从同一个 LAN 地址连入 805ms 超时（不可达），同端口再绑一次直接 EADDRINUSE。这解释了为什么「只在宿主本机能访问」和「整个办公室都能访问」常常只差一个 -p 前缀。\n\n**真实错误三：发布端口时把顺序写反或重复发布。** 形态一：-p 80:8080，本意是宿主 8080 转容器 80，结果宿主 80 转到容器 8080，访问 8080 毫无反应；命令不报错，docker port 输出的 80/tcp -> 0.0.0.0:8080 才是判据。形态二：两个容器都 -p 8080:80，第二个启动即 bind: address already in use（本机实测 EADDRINUSE）。为什么容易发生：宿主:容器 这个顺序没有语法提示，而宿主端口是全局资源。",
+      "code": "// node v24.14.0 本机实跑：真实 bind + connect，不是模拟。\n// 本机 LAN 192.168.31.37。docker -p 默认绑 0.0.0.0，写 -p 127.0.0.1:8080:80 才只对本机开。\nconst net = require(\"node:net\");\nconst LAN = \"192.168.31.37\";\n\nfunction listen(host, port) {\n  return new Promise((res, rej) => {\n    const s = net.createServer((c) => c.on(\"error\", () => {}));\n    s.once(\"error\", rej);\n    s.listen(port, host, () => res(s));\n  });\n}\nfunction probe(host, port, ms = 800) {\n  return new Promise((res) => {\n    const t0 = Date.now();\n    const c = net.connect({ host, port });\n    let done = false;\n    const fin = (r) => { if (done) return; done = true; c.destroy(); res(r + \" \" + (Date.now() - t0) + \"ms\"); };\n    c.once(\"connect\", () => fin(\"OK\"));\n    c.once(\"error\", (e) => fin(e.code));\n    c.on(\"error\", () => {});\n    setTimeout(() => fin(\"TIMEOUT\"), ms);\n  });\n}\n\n(async () => {\n  const any = await listen(\"0.0.0.0\", 0);   // 等价于 -p 8080:80\n  const p1 = any.address().port;\n  console.log(\"bind 0.0.0.0:\" + p1 + \"  probe 127.0.0.1 -> \" + await probe(\"127.0.0.1\", p1));\n  console.log(\"bind 0.0.0.0:\" + p1 + \"  probe LAN       -> \" + await probe(LAN, p1));\n  const lo = await listen(\"127.0.0.1\", 0);  // 等价于 -p 127.0.0.1:8080:80\n  const p2 = lo.address().port;\n  console.log(\"bind 127.0.0.1:\" + p2 + \"  probe 127.0.0.1 -> \" + await probe(\"127.0.0.1\", p2));\n  console.log(\"bind 127.0.0.1:\" + p2 + \"  probe LAN       -> \" + await probe(LAN, p2));\n  try { await listen(\"0.0.0.0\", p1); } catch (e) { console.log(\"同端口再 bind 一次 -> \" + e.code); }\n  any.close(); lo.close();\n  setTimeout(() => process.exit(0), 100);\n})();\n",
+      "codeLang": "javascript",
+      "tips": [
+        "先 docker port <c> 看实际映射，再判断是转发没生效还是应用没监听。",
+        "数据库、调试端口一律写 -p 127.0.0.1:5432:5432，别默认暴露到 0.0.0.0。",
+        "host 模式下 -p 会被忽略并给出 warning，端口冲突以启动失败的形式出现。"
+      ],
+      "pitfalls": [
+        "把 -p 当出网修复：出方向靠 MASQUERADE，加多少条 -p 都不影响。",
+        "以为 -p 8080:80 后容器里也能访问 8080：容器内 80 才是应用端口。",
+        "发布到 0.0.0.0 却不设防火墙，局域网扫描器几分钟内就能发现 5432。"
+      ]
+    },
+    {
+      "title": "模式取舍会反转：host 省三跳，overlay 少 50 字节，none 只剩 lo",
+      "body": "四种模式回答的是同一个问题：这个容器和宿主、和其他容器共享到哪一层。bridge（默认）给独立 netns、NAT 出网，容器有 172.17.x.x 地址，宿主 -p 才能进来；host 直接复用宿主 netns，没有 veth、没有网桥、没有 NAT，容器里 ip addr 看到的就是宿主网卡，-p 被忽略；none 只建一个空 netns，里面只有 lo，连默认路由都没有；overlay/CNI 在 bridge 之上再套一层隧道，让不同主机的容器同网段互通。\n\n取舍在什么场景下反转：host 少了「容器 eth0 → veth → docker0 → 宿主 eth0」三跳和两次 NAT，小包高频路径（DNS、Redis 代理、监控 agent）延迟与 CPU 都更低；但端口空间与宿主共享——3 个容器都要 :80，host 模式下 1 个成功、2 个 EADDRINUSE，bridge 模式下 3 个都在各自的 172.17.0.x:80 上跑，宿主分别 -p 8081/8082/8083。需要多副本同端口、需要按容器隔离防火墙时，bridge 多出的三跳换来了隔离，这笔账就反过来划算。\n\noverlay 的代价是一个固定数字：VXLAN 外层封装 = 以太 14 + IP 20 + UDP 8 + VXLAN 8 = 50 字节，物理 MTU 1500 的链路上能过的最大包变成 1450，TCP MSS 从 1460 降到 1410；1 MB 正文从 685 段变成 710 段。真正的问题不是多 25 个段，而是容器 MTU 仍是 1500 时，带 DF 的 1500 字节包在隧道里被丢，PMTUD 的 ICMP 又被防火墙吞掉，表现就是「小请求正常、大响应卡死」——TLS 握手、大 JSON、镜像拉取都可能是触发点。none 模式则相反：它不提供任何外部连通，docker exec 里 ping 不通是设计，纯计算、离线批处理、自带网络栈的场景才用它。\n\n最常见的现场形态是 overlay 上线后只调了节点 MTU，没调容器 MTU：集群里 curl 小接口 200ms 正常，下载 2MB 文件或做 TLS 双向认证时挂住；ping -M do -s 1472 能复现丢包，而 ping -s 1200 正常。为什么容易发生：MTU 是链路参数，容器看到的却是虚拟网卡，两边默认值都是 1500，没人会主动去改。",
+      "code": "// node v24.14.0 本机实跑。VXLAN 外层开销 = 以太 14 + IP 20 + UDP 8 + VXLAN 8 = 50 B。\n// 物理 MTU 1500 的链路上，overlay 里能过的最大包是 1450；容器默认 MTU 仍是 1500。\nconst PHYS = 1500;\nconst VXLAN = 14 + 20 + 8 + 8;\nconst OV = PHYS - VXLAN;\nconst mss = (mtu) => mtu - 20 - 20;\nconst MB = 1000 * 1000;\n\nconsole.log(\"VXLAN 封装开销 = \" + VXLAN + \" B，overlay MTU = \" + PHYS + \" - \" + VXLAN + \" = \" + OV);\nconsole.log(\"TCP MSS：MTU \" + PHYS + \" -> \" + mss(PHYS) + \"，MTU \" + OV + \" -> \" + mss(OV));\nfor (const m of [OV, PHYS]) {\n  const seg = Math.ceil(MB / mss(m));\n  console.log(\"1 MB 正文 / MSS \" + mss(m) + \"：\" + seg + \" 个满段，最后一包 \" + (MB % mss(m)) + \" B\");\n}\nconsole.log(\"容器发 1500 B DF 包过 1450 链路：被丢，PMTUD 的 ICMP 若被吞就卡死\");\nconsole.log(\"host 模式：容器直接用宿主 eth0，0 跳、无 veth、无 NAT\");\nconsole.log(\"bridge 模式：容器 eth0 -> veth -> docker0 -> 宿主 eth0，3 跳\");\nconsole.log(\"端口空间：host 模式 3 个容器都要 :80 -> 1 个成功、2 个 EADDRINUSE\");\nconsole.log(\"bridge 模式：3 个容器各自 172.17.0.2:80 起，宿主分别 -p 8081/8082/8083\");\nconsole.log(\"none 模式：只有 lo，0 条外部路由，适合纯计算批次\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "host 模式先查端口冲突：同一个宿主端口只能有一个监听者。",
+        "overlay 里把容器 MTU 设成 1450（或让 CNI 自动下发），比事后抓包便宜得多。",
+        "none 模式适合只算不联的批处理；需要回环之外的通信就别选它。"
+      ],
+      "pitfalls": [
+        "以为 host 模式还能 -p：-p 被忽略，端口冲突表现为启动失败。",
+        "overlay 下容器 MTU 保持 1500，大包被丢却去查应用超时。",
+        "把 none 当成「网络故障」去修：它本来就只有 lo。"
+      ]
+    }
+  ]
+}

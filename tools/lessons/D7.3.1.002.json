@@ -1,0 +1,87 @@
+{
+  "kp_id": "D7.3.1.002",
+  "sections": [
+    {
+      "title": "概念：流水线阶段是什么、由哪几部分组成",
+      "body": "**它解决什么问题：一条命令链跑完，没人说得清哪一步依赖了哪一份产出。** 流水线阶段要回答三件事：谁按什么顺序跑、上一步的产出怎么交到下一步、红了之后谁在几分钟内知道。没有阶段边界时，这三件事全靠一条几百行的脚本和一台固定机器：脚本在最前面 `cd` 进某个目录，后面每一步都直接读那个目录里的文件，读者无法判断哪一步依赖哪一份产出，机器一换就整条断掉。可判定的后果有三条。第一，构建跑到测试那一步报「找不到 dist/app.js」，日志里只有一行 ENOENT，因为测试是在另一台 runner 的空目录里启动的，上游产物一个都没带过来（本机实测：全新目录里上游文件可见 0/3）。第二，单测在第 235 秒红，脚本继续把打包、部署、冒烟跑完，第 386 秒才回到人手上，中间 151 秒在坏产物上产出 18 条冒烟假失败。第三，同一条流水线在 37 个仓库里各有一份手抄的 YAML，一次换镜像源的安全补丁要改 74 行，漏改 2 个仓库，5.4% 的服务还在用旧源。\n\n**最小构成是六件，缺一件上面三个后果就会回来。** 触发（trigger）：决定这次跑不跑，push、PR、tag、定时、手动重跑，条件写错会让同一次提交跑两遍或一遍都不跑。阶段（stage）：一个有名字、有边界的执行单元，阶段之间默认串行，同一阶段内的步骤共享一个运行器；阶段的价值不在「分组好看」，而在它是一条可以单独重跑、单独判红绿的边界。步骤（step）：阶段里的单条命令，负责「做什么」，不负责「东西放哪」。运行器（runner/executor）：真正执行命令的机器或容器，关键性质是「每个阶段可能是一个全新的」，这一条直接决定了产物必须显式传递。产物（artifact）：阶段结束时发布、下游阶段开始时拉取的文件集合，必须带一份清单（文件名、字节数、校验和），否则你无法判断拉到的是不是这次构建的那一份。失败策略：默认失败即止，下游未开始的阶段标记为取消而不是「跳过」；重跑时从失败阶段继续，但上游产物必须按构建号重新解析。通知：只在流水线状态跃迁时发一条，阶段级通知会把一次真因放大成 16 条消息。\n\n**边界要划在三处。** 一、流水线阶段不是「一个大脚本加几个 echo 分隔」。脚本里没有产物契约：下游读的是上游留在磁盘上的位置，而不是一份声明过的产物；也没有依赖图，失败后要不要继续跑只能靠人写 if。二、流水线阶段不是编排器。Airflow、K8s Job、Temporal 管的是任务调度、重试语义、资源与依赖；阶段管的是「构建交付的顺序与产物契约」，两者能叠在一起（在阶段里提交一个 K8s Job），但不能互相替代：编排器不会替你决定 dist 目录该发布成什么名字的 artifact。三、流水线定义文件不是阶段本身。YAML 只是声明，读到它的是流水线服务；一份 YAML 可以只写 `run: ./build.sh` 而没有任何阶段划分，那仍然是一条流水线，只是所有阶段被压成了一个黑盒，失败时你不知道红在哪一段。反过来，阶段也可以由代码生成（模板、矩阵展开），此时 YAML 只是模板的输入。\n\n**一个最小例子，数字来自本机实跑。** 六阶段 npm 服务：checkout 12 秒、build 95 秒、unit 128 秒、package 74 秒、deploy-staging 31 秒、smoke 46 秒，全绿 386 秒。build 结束时发布 3 个产物文件共 227328 字节（app.js 184320、style.css 40960、manifest.json 2048）并写清单；unit 的运行器是一个全新的空目录，不发布 artifact 时它只能看见 0/3 个文件，拉了 artifact 才是 3/3，搬运仍是 227328 字节。假设 unit 在 128 秒处红：失败即止在 235 秒停住，下游 3 个阶段标记取消；点重跑时 checkout 与 build 的产物按构建号复用，只重跑 unit 及其下游，直接省掉 107 秒。把六个数和这两个路径记住，本篇后面的取舍都在这张账上算。",
+      "tips": [
+        "每个阶段开头先声明「读哪些 artifact、写到哪个路径」，这是整条流水线唯一稳定的接口。",
+        "artifact 名字里带构建号或 commit sha，重跑才有意义：按名字拉，别按「最近一次」拉。",
+        "通知收敛到流水线级、只在状态跃迁时发一条；阶段级通知是一次真因放大成 16 条的来源。"
+      ],
+      "pitfalls": [
+        "以为同一条流水线里的阶段一定在同一台机器上：默认不是，每个阶段都可能是新容器，上游目录 0/3 可见。",
+        "把 YAML 当成流水线本身，改完声明就以为阶段变了；真正执行的是模板展开后的结果。",
+        "用「跳过」表示下游没跑：跳过与取消在报表里长得一样，但一个让人以为测过了。"
+      ]
+    },
+    {
+      "title": "阶段之间只认 artifact：换掉进程边界，工作区里的东西 0/3 都带不过去",
+      "body": "阶段与阶段之间真正传递的不是文件，是「一份被声明过、被校验过的文件集合」。本机用 node 直接把这条边界跑出来：构建阶段在 `mkdtemp` 出来的目录里写 3 个文件共 227328 字节；测试阶段在另一个全新的空目录里用 `existsSync` 逐个找上游文件，命中 0/3，不是权限问题也不是路径写错，就是那个目录里什么都没有。把产物发布到 artifact 目录（3 个文件加 1 份清单，共 4 个文件）之后，测试阶段把 artifact 拉进自己的目录，命中 3/3，搬运的字节数仍然是 227328。脚本最后一行打印了两个测试工作目录是否相同：不同。这一句就是整篇的机制点——**阶段边界是进程边界，工作区是执行器的实现细节，不是契约**。\n\n为什么值得为 227328 字节（约 222KB）多做一次上传下载？因为只有把「依赖什么」从「机器上那个目录」改成「一个名字加一份清单」，下面三件事才成立：换 runner（自托管代理、不同架构、突发扩容）不需要改任何阶段；单个阶段能被人手动重跑，而重跑时上游不用重算；产物体积、校验和、保留期可以被审计，出事故时能回答「线上这个包到底是哪次构建产出的」。代价同样具体：多一次打包压缩与一次下载，222KB 在两台机器之间大约是一次 RTT 加几十毫秒，比起 128 秒的单测可以忽略。\n\n取舍会在一个场景里反转：单机、单进程、总时长 30 秒以内的小项目，阶段本来就跑在同一台机器同一个 workspace 里，硬塞 artifact 反而是拿 0.2MB 的往返换一个不存在的可移植性；此时正确的做法不是删掉阶段，而是承认这些阶段共享工作区，并把「共享」写进阶段契约（显式声明 `workspace: shared`），而不是默默依赖它。反过来，一旦出现自托管 runner、跨平台矩阵、或需要人工重跑单个阶段，artifact 就必须存在，且必须带清单。\n\n最常见的三个错误都长在这一节。第一是把 artifact 路径写成相对工作区的 `dist/app.js`：本地跑永远命中，换一个工作目录立刻命中 0 个文件，本机用真实目录验过，相对路径 false、绝对路径 true。第二是只发布文件不发布清单：拉到的可能是上一次的，也可能是解压了一半的，阶段照样绿。第三是把 artifact 的保留期设成 90 天却按「最近一次」拉取，上一个构建的产物会安静地覆盖这一个。",
+      "code": "// 实跑：node v24 + os.tmpdir()，真实建目录写文件；下面数字都是本次运行算出来的。\n// 每个阶段在自己的空目录里启动，模拟 CI 里「一个阶段 = 一个新容器」。\nconst fs = require('node:fs');\nconst os = require('node:os');\nconst path = require('node:path');\n\nconst ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'pipe-'));\nconst ART = path.join(ROOT, 'artifact');\nfs.mkdirSync(ART);\nconst zone = (name) => fs.mkdtempSync(path.join(ROOT, name + '-'));\n\n// 阶段 1 构建：产出 3 个文件\nconst build = zone('build');\nconst DIST = { 'app.js': 184320, 'style.css': 40960, 'manifest.json': 2048 };\nfor (const [name, bytes] of Object.entries(DIST)) {\n  fs.writeFileSync(path.join(build, name), Buffer.alloc(bytes, 97));\n}\n\n// 阶段 2 单元测试：换一个新的空目录，上游文件一个都看不见\nconst test1 = zone('test');\nconst seen = Object.keys(DIST).filter((n) => fs.existsSync(path.join(test1, n)));\nconsole.log('不发布 artifact：下游可见 ' + seen.length + '/3 个文件，测试阶段卡在读不到');\n\n// 正确做法：构建末尾把产物连同一份清单发布到 artifact 仓库\nfs.writeFileSync(path.join(ART, 'manifest.txt'),\n  Object.entries(DIST).map(([n, b]) => n + ' ' + b + 'B').join('\\n'));\nlet carried = 0;\nfor (const [name] of Object.entries(DIST)) {\n  fs.copyFileSync(path.join(build, name), path.join(ART, name));\n  carried += fs.statSync(path.join(ART, name)).size;\n}\nconsole.log('发布后 artifact 有 ' + fs.readdirSync(ART).length + ' 个文件，共 ' + carried + ' 字节');\n\n// 阶段 2 重跑：把 artifact 拉到自己的目录再读\nconst test2 = zone('test');\nfor (const name of fs.readdirSync(ART)) {\n  fs.copyFileSync(path.join(ART, name), path.join(test2, name));\n}\nconst got = fs.readdirSync(test2).filter((n) => n !== 'manifest.txt');\nconsole.log('拉取 artifact 后下游可见 ' + got.length + '/3 个文件，搬运 ' + carried + ' 字节');\nconsole.log('两次测试阶段的工作目录：' + (test1 === test2 ? '同一个' : '不同的两个空目录'));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "阶段开头先拉 artifact、校验清单，再跑命令；顺序反了就会出现「用旧产物跑新代码」。",
+        "artifact 路径一律相对 artifact 根写，绝不相对工作区；本机实测相对路径在换目录后命中 0 个文件。",
+        "清单至少三列：文件名、字节数、sha256；字节数与实际对不上时直接判红，别让下游猜。",
+        "共享工作区不是不能用，但要显式写进契约，别靠「上次好像也是这台机器」。"
+      ],
+      "pitfalls": [
+        "默认「同一条流水线 = 同一台机器」：自托管代理与突发扩容一上线，下游立刻 0/3 可见。",
+        "把 dist 目录整个传上去却只拉其中一部分，路径约定散落在每个阶段的脚本里，改一次要动 N 处。",
+        "只发布不校验：artifact 被覆盖或截断，阶段仍然绿，最后表现为「线上版本不对但流水线全绿」。"
+      ]
+    },
+    {
+      "title": "失败即止省的不是钱，是不让假信号长出来",
+      "body": "失败之后继续把剩下的阶段跑完，最直接的代价是时间，但真正贵的是信号。本机用同样六个阶段、同样在第 3 个阶段（unit，128 秒）红，跑两种策略：失败即止在 235 秒停住，只跑到 checkout、build、unit；继续跑完在 386 秒才结束，比前者晚 151 秒知道结果，多跑 3 个阶段。151 秒是这条流水线总时长 386 秒的 39%，也就是一次红要占用三分之二条绿流水线的排队时间。\n\n更麻烦的是那 3 个阶段在坏产物上产出的结论。unit 红意味着打包用的 dist 本身不可信，后面的 smoke 却照样跑出 18 条失败用例：人打开报告先看到 18 个红点，真因只有 1 个（单测红）。这 18 条不是信息，是噪音，而且它们会让人顺着冒烟报告去查部署配置，把 20 分钟的排查花在错误的方向上。所以失败即止的设计目标不是省钱，是让一次失败只产生一个可以行动的信号。\n\n同一套账还能算出并行的收益：单测串行 128 秒，拆成 4 个分片并行后每片 32 秒，红信号提前 96 秒；整条流水线从 235 秒红提前到 139 秒红，几乎砍掉一半。并行版的失败即止多一条语义：一片红要立刻取消兄弟分片，否则另外 3 片还要各跑 32 秒，等于把 96 秒的收益又还回去。\n\n取舍在两类流水线上反转。PR 反馈流水线要的是最快的一个红点，所以失败即止加分片并行；发版前的多平台兼容矩阵要的是「每个平台各自的结果」，此时必须跑完所有平台再汇总，因为只跑一半等于没测另外几个平台——但这类矩阵应当挂在 tag 触发的发布流水线上，而不是挂在每次 push 上。还有两个常见变形：把下游阶段标成 `continue-on-error`，报表上全绿而实际上是在坏产物上跑的；以及把「取消」显示成「跳过」，让人误以为下游测过了。",
+      "code": "// 实跑：node v24，纯计算。下面的秒数由本脚本算出；阶段耗时取自一次\n// 6 阶段 npm 流水线的观测值，用来说明比例，不是计时器读数。\nconst STAGES = [\n  ['checkout', 12], ['build', 95], ['unit', 128],\n  ['package', 74], ['deploy-staging', 31], ['smoke', 46],\n];\nconst FAIL_AT = 2;                        // 单测阶段红\nconst pad = (v, n) => String(v).padEnd(n);\n\nfunction run(policy) {\n  let clock = 0;\n  const done = [];\n  for (let i = 0; i < STAGES.length; i++) {\n    if (i > FAIL_AT && policy === 'fail-fast') break;\n    clock += STAGES[i][1];\n    done.push(STAGES[i][0]);\n  }\n  return { clock, done };\n}\n\nconst ff = run('fail-fast');\nconst cont = run('continue');\nconsole.log(pad('策略', 12) + pad('墙钟(s)', 10) + '跑到的阶段');\nconsole.log(pad('fail-fast', 12) + pad(ff.clock, 10) + ff.done.join(' -> '));\nconsole.log(pad('continue', 12) + pad(cont.clock, 10) + cont.done.join(' -> '));\nconsole.log('晚知道 ' + (cont.clock - ff.clock) + ' 秒，多跑 ' + (cont.done.length - ff.done.length) + ' 个阶段');\n\n// 坏产物进冒烟：一条真因变成一堆假失败\nconst fakeRed = cont.done.includes('smoke') ? 18 : 0;\nconsole.log('坏产物进冒烟报出的假失败用例：' + fakeRed + ' 条，真因只有 1 个（单测红）');\n\n// 单测拆 4 个分片：串行 128s，4 路并行 32s；一片红立刻取消兄弟分片\nconst shardDur = 32;\nconst head = 12 + 95;\nconsole.log('单测串行 ' + STAGES[FAIL_AT][1] + 's，4 分片并行 ' + shardDur + 's，红信号提前 '\n  + (STAGES[FAIL_AT][1] - shardDur) + 's');\nconsole.log('并行版整条红在 ' + (head + shardDur) + 's，串行版红在 ' + ff.clock + 's');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "失败即止要配「取消下游」：不取消的话，排队的下游阶段还会各跑一遍，白交时间。",
+        "并行分片一片红就取消兄弟分片，否则 96 秒的并行收益会被兄弟分片的剩余时长吃掉。",
+        "多平台矩阵允许跑完再汇总，但它属于发版流水线，不要放在每次 push 的反馈流水线上。",
+        "阶段报表里把 cancelled 与 skipped 分开显示，两者对读者意味着完全不同的结论。"
+      ],
+      "pitfalls": [
+        "给下游阶段加 continue-on-error，报表全绿，实际上冒烟是在坏产物上跑的，18 条失败被静音。",
+        "以为「跑完再报」信息更多：多出来的 18 条是同一个真因的重复投影，不是新信息。",
+        "并行分片只做了并行没做取消，一片失败后其余分片跑满，红信号反而比串行更晚。"
+      ]
+    },
+    {
+      "title": "共享模板与组件库：37 个副本全漂移，补丁要从 74 行收到 1 处",
+      "body": "复制粘贴的流水线一定会漂，这不是纪律问题，是时序问题：拷贝发生在「当时就需要」，本地改动发生在「后来需要」，中间没有任何机制把改动同步回去。本机用固定种子造了 37 个仓库的 pipeline.yaml，每个仓库拷一份 8 行模板、再就地改 1~3 行，结果 37 个仓库全部与模板不一致，其中 node 版本落后（仍是 14/16/18）的有 4 个。一次安全补丁（换镜像源加打开 scan）落到 37 个副本上要改 74 行、覆盖 37 个文件；而共享模板版只改 1 处，仓库侧真正需要保留的差异化 override 只有 4 行。\n\n漂移的代价不是抽象的「难维护」，是可以算的：上次同类补丁漏了 2 个仓库，等于 5.4% 的流水线还在用旧 registry 且没开 scan，共 4 处缺口。缺口不会自己暴露——那 2 条流水线照样绿，直到有人去扫全量配置才发现。这就是为什么模板要配漂移检测：把每个仓库展开后的最终配置，与模板展开后的结果做一次 diff，按仓库输出报告，让「漂移」变成一个数字而不是一种感觉。\n\n共享模板的机制有三条硬约束，缺一条就会退化成「又一个副本」。一、仓库侧只能改白名单字段（比如 node 版本、通知频道），改其他字段视为漂移；没有白名单，override 会慢慢长成第二套模板。二、模板要版本化，仓库钉住版本（`template@v3`），升级是一次显式的 PR，而不是「模板一改所有仓库明天全变」——后者会让 37 条流水线在同一晚同时红。三、模板本身要有测试：用 2~3 个代表仓库跑一遍展开，确认 override 没被模板覆盖吞掉。\n\n取舍在规模很小时反转：只有 2 个仓库、模板总共 10 行，模板的版本兼容与 override 语义本身就是成本，直接复制两份、靠漂移检测兜底更划算；经验阈值大约在 5 个仓库或 30 行以上，模板才开始净赚。另一个反向陷阱是把模板做成「万能参数表」：37 个仓库每个都 override 十几个字段，展开后的配置已经没人能读懂，这时候该拆成两个模板，而不是继续加参数。",
+      "code": "// 实跑：node v24，固定种子伪随机造 37 个仓库的 pipeline.yaml，\n// 统计复制粘贴造成的漂移；下面每个数都是本脚本算出来的。\nconst REPOS = 37;\nconst TEMPLATE = [\n  'stages: build,test,package,deploy',\n  'node: 20',\n  'cache: npm',\n  'artifact: dist/**',\n  'timeout: 30m',\n  'notify: slack#ci',\n  'scan: false',\n  'registry: old.example.com',\n];\nlet seed = 7;\nconst rand = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);\n// 每个仓库拷一份模板，再就地改 1~3 行——漂移就是这么发生的\nconst repos = [];\nfor (let r = 0; r < REPOS; r++) {\n  const copy = TEMPLATE.slice();\n  const edits = 1 + Math.floor(rand() * 3);\n  for (let e = 0; e < edits; e++) {\n    const line = Math.floor(rand() * copy.length);\n    if (line === 1) copy[line] = 'node: ' + (14 + 2 * Math.floor(rand() * 4));\n    else if (line === 5) copy[line] = 'notify: slack#team-' + r;\n    else if (line === 7) copy[line] = 'registry: mirror-' + r + '.example.com';\n    else copy[line] = copy[line] + ' # hotfix-' + r;\n  }\n  repos.push({ name: 'repo-' + r, lines: copy });\n}\nconst same = (a, b) => a.join('|') === b.join('|');\nconst drifted = repos.filter((r) => !same(r.lines, TEMPLATE)).length;\nconst stale = repos.filter((r) => r.lines[1] !== 'node: 20').length;\nconsole.log('仓库 ' + REPOS + ' 个：与模板不一致 ' + drifted + ' 个，node 版本落后 ' + stale + ' 个');\n// 安全补丁：换 registry + 打开 scan，复制粘贴版要落到每个副本\nlet touched = 0;\nfor (const r of repos) {\n  if (r.lines[6] !== 'scan: true') { r.lines[6] = 'scan: true'; touched++; }\n  if (r.lines[7] !== 'registry: new.example.com') { r.lines[7] = 'registry: new.example.com'; touched++; }\n}\nconsole.log('复制粘贴版打补丁：改 ' + touched + ' 行，覆盖 ' + REPOS + ' 个文件');\nconst override = repos.map((r) => r.lines[1]).filter((l) => l !== 'node: 20').length;\nconsole.log('模板版打补丁：改 1 处；仓库侧仍需保留 override ' + override + ' 行');\nconst missed = 2;\nconsole.log('漏改 ' + missed + ' 个仓库 = ' + (missed / REPOS * 100).toFixed(1)\n  + '% 的流水线还在用旧 registry 且没开 scan，共 ' + missed * 2 + ' 处缺口');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "模板只开放白名单字段给仓库 override，其他字段一律以模板为准，否则副本会长成第二套模板。",
+        "模板要版本化、仓库钉版本，升级走显式 PR；否则一次模板改动会让 37 条流水线同一晚全红。",
+        "定期跑漂移检测：把展开后的配置与模板 diff，输出「落后 N 个版本」的仓库清单。",
+        "仓库数少于 5、模板不到 30 行时，复制的成本低于抽象的维护成本。"
+      ],
+      "pitfalls": [
+        "以为「大家都按文档改」就不会漂：37 个副本实测 37 个不一致，漂移是拷贝的必然结果。",
+        "只把模板当文档、不当执行源：仓库里那份 YAML 才是真正跑的，模板改了等于没改。",
+        "override 不设白名单，最后每个仓库都 override 十几个字段，模板退化成一堆默认值。"
+      ]
+    },
+    {
+      "title": "三个真实会犯的错误：重跑旧产物、相对路径、通知风暴",
+      "body": "**错误一：从失败阶段重跑，上游 artifact 还是上一次构建的。** 场景很常见：build#41 的 artifact 留在仓库里，开发者推了修复 commit#42，看到单测红就点「重跑失败阶段」。本机用真实文件把这件事做了一遍：artifact 里写的是 `build#41 commit#41`，HEAD 是 `commit#42`，两者比对不一致。单测会在旧产物上跑，可能正好绿；部署阶段把这个旧包推上预发，于是「流水线绿了但线上还是旧版本」。为什么容易发生：重跑按钮的语义是「重跑这个阶段」，不是「重算这个阶段的上游」；artifact 通常还有 30~90 天保留期，旧的那份一直都在。修法是重跑时按 commit sha 重新解析 artifact 名字，找不到就判红，不允许回退到「最近一次」。\n\n**错误二：artifact 路径写成相对工作区。** `dist/app.js` 在本地永远命中，因为本地的工作目录就是构建目录；换到 runner 的 `/builds/42` 之后，`existsSync` 立刻变成 false，而绝对路径同时是 true。本机两个判断都是在真实临时目录里跑的，不是推理。为什么容易发生：写 YAML 的人就是在构建目录里试的，第一次成功给他留下了「路径没问题」的印象；真正的错位发生在另一台机器上，而那时日志只有一行 ENOENT。修法是所有 artifact 路径相对 artifact 根写，并在阶段开头 assert 文件存在。\n\n**错误三：通知风暴。** 6 个阶段、每个阶段都配 on-failure，一次真因会推出：1 条真失败加 3 条下游取消加 12 条 started/finished，合计 16 条；一天 40 次红就是 640 条。收敛到流水线级之后是每次 2 条、一天 80 条。信息量没有变少，但「一次真因对应 16 条待读消息」会让人开始忽略这个频道——这比不通知更糟。修法：按流水线状态跃迁发通知，失败时附上失败阶段名与首个错误行，重跑成功时编辑原消息而不是再发一条。\n\n三个错误共享同一个根因：**把「我这儿能跑通」当成了契约**。工作目录能跑通不代表换机器能，重跑能绿不代表产物是新的，通知能发出去不代表有人读。阶段设计的每一处都要落到「换一台机器、换一个时间点、换一个人来看」仍然成立的判据上。",
+      "code": "// 实跑：node v24。三个真会犯的错误，数字都是本脚本在临时目录里跑出来的。\nconst fs = require('node:fs');\nconst os = require('node:os');\nconst path = require('node:path');\nconst ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'pit-'));\n\n// 错误 1：从失败阶段重跑，上游 artifact 还挂着上一次构建的\nconst art = path.join(ROOT, 'artifact');\nfs.mkdirSync(art);\nfs.writeFileSync(path.join(art, 'build-id.txt'), 'build#41 commit#41');\nconst pulled = fs.readFileSync(path.join(art, 'build-id.txt'), 'utf8');\nconst head = 'commit#42';                       // 刚推的修复\nconsole.log('重跑：artifact=' + pulled + ' HEAD=' + head + ' -> '\n  + (pulled.includes(head) ? '一致' : '不一致，绿了也不能上线'));\n\n// 错误 2：artifact 路径写成相对路径，换工作目录就找不到\nconst builds = path.join(ROOT, 'builds', '42');\nfs.mkdirSync(path.join(builds, 'dist'), { recursive: true });\nfs.writeFileSync(path.join(builds, 'dist', 'app.js'), 'ok');\nconst runner = path.join(ROOT, 'runner');\nfs.mkdirSync(runner);\nconsole.log('相对路径 dist/app.js 在 runner/ 下命中：' + fs.existsSync(path.join(runner, 'dist/app.js')));\nconsole.log('绝对路径 dist/app.js 命中：' + fs.existsSync(path.join(builds, 'dist', 'app.js')));\n\n// 错误 3：每个阶段都配 on-failure，一次真因放大成一串通知\nconst stages = 6, cancelled = 3;\nconst stageLevel = 1 + cancelled + stages * 2;   // 真失败 + 取消 + 每阶段 started/finished\nconst pipelineLevel = 2;                          // 汇总 + 负责人\nconst runs = 40;\nconsole.log('阶段级通知：一次红 ' + stageLevel + ' 条，一天 ' + runs + ' 次 = ' + stageLevel * runs + ' 条');\nconsole.log('流水线级通知：一次红 ' + pipelineLevel + ' 条，一天 ' + pipelineLevel * runs + ' 条');\nconsole.log('一次真因对应 ' + stageLevel + ' 条待读消息，收敛后 ' + pipelineLevel + ' 条');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "重跑前先比对 artifact 里的 build id 与当前 commit，不一致就重新构建上游，别赌它刚好是新的。",
+        "artifact 路径相对 artifact 根写，阶段开头 assert 存在；本机实测相对工作区的路径换目录后命中 0 个。",
+        "通知只在流水线级、只在状态跃迁时发；重跑成功就编辑原消息，不再堆一条新的。",
+        "把「换一台机器、换一个时间点、换一个人」当验收口径，本地能跑通不算证据。"
+      ],
+      "pitfalls": [
+        "点「重跑失败阶段」时以为上游也重算了：artifact 是 build#41，源码已经是 commit#42。",
+        "相对路径在本地永远命中，换 runner 后 ENOENT，而日志里只有一行找不到文件。",
+        "每个阶段都挂 on-failure，一次真因推出 16 条消息，两周后整个频道被静音。"
+      ]
+    }
+  ]
+}

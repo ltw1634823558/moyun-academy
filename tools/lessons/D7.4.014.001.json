@@ -1,0 +1,84 @@
+{
+  "kp_id": "D7.4.014.001",
+  "sections": [
+    {
+      "title": "概念：热修复流程是什么、由哪几部分组成",
+      "body": "**它解决的问题：版本上线之后，到下一个发布窗口之前，线上缺陷没有第三条路可走。** v2.4.1 已经全量在线，`main` 上又合进了 17 个还没验收的提交——其中 2 个带库表迁移、5 个带默认关闭的功能开关。此时线上错误率从 0.2% 涨到 1.8%，是必现缺陷。没有热修复流程，团队只剩两条路：一是把 `main` 整个发出去，等于让那 17 个未验收提交跳过验收直接见用户，本机按提交图复算过这一包的体积——18 个提交、29 个文件、+546/−214 行，而真正的修复只有 1 个提交、3 个文件、+18/−4 行；二是登录服务器直接改产物，线上跑的代码从此与仓库里任何一个提交都对不上。两条路的后果都能判定：前者让「改三行的修复」变成「带两个迁移的功能发布」，出事时回滚的是 546 行；后者让发布基线丢失，下一次谁也不知道该保留哪几行。\n\n**最小构成是五件，少一件流程就断在某一环。** 一、**发布基线**：一个能唯一定位「线上正在跑的那份代码」的提交，通常是 tag（`v2.4.1`），并且要能跟部署记录或镜像 digest 对上；只写「大概两周前那个版本」不算基线，因为分支点必须落在它上面。二、**修复分支**：从基线切出来的短命分支，唯一职责是承载最小修复集，名字带版本号以便和发布记录对齐。三、**最小修复集**：只含修复路径上的改动；一个正常热修的规模是 3 个文件 18 行，顺手带上的无关改动会把包撑到 8 个文件 322 行。四、**独立发布通道**：不进发布列车、单独编号（patch 号 +1，`2.4.1` → `2.4.2`）、单独留发布记录，这样它能被单独回滚。五、**双线回合并加收尾**：修复必须同时进 `main`（下次发布的来源）和 `v2.4.x` 维护分支（还在老版本上的用户），合完删分支、补一条能钉住该缺陷的回归用例。缺前四件，热修做不出来；缺第五件，热修会在下一次发布时原样回归。\n\n**边界要划在三处。** 一、热修**不是回滚**：回滚是把流量切回上一个已知良好的产物，产物和提交都不变，分钟级止血；热修是造一个新产物。判断依据是「缺陷在上一版里有没有」——上一版没有、这一版才有，先回滚再查因；上一版本来就有、今天才爆，回滚没用，才轮到热修。二、热修**不是发布列车的一小批**：列车按计划窗口发，热修按事故时钟发，共用同一条 CI 但绝不共用一次发布；把热修塞进下一次计划发布，等于让缺陷多活一个窗口。三、热修**不是「在分支上改完」**：分支上的提交只是半成品，`main` 上没有它，下次从 `main` 出的版本必定重新引入——这是热修复最常见的事故，不是收尾细节。另外，热修也不等于 `cherry-pick` 一次：`cherry-pick` 只是把补丁搬过去的手段，搬完是否等价、有没有丢行，仍要单独验证。\n\n**最小例子（数字全部来自本机实跑）。** `v2.4.1` 已发布、`main` 领先 17 个提交，线上错误率 1.8%。从 `v2.4.1` 切 `hotfix/2.4.2`，只改 3 个文件 18 行；这 18 行落在 120 行的 review 预算里被逐行读完，覆盖率 100%，未读 0 行。发布 `2.4.2`，发布记录写清基线 `v2.4.1`、修复提交、影响面 3 个接口。合回两条线：`main`（修复路径 diff 为空 + 回归用例通过）与 `v2.4.x`。整场事故里 `main` 上那 17 个未发布提交一行没动，回滚 `2.4.2` 只需回滚 18 行而不是 546 行——这就是热修复流程买到的东西。",
+      "tips": [
+        "基线必须可验证：tag 加部署记录（或镜像 digest）能对上，才算「线上正在跑的那份代码」。",
+        "热修只回答一个问题：让线上回到可接受状态；待验收的功能、顺手的清理，一律留在下一个窗口。",
+        "判断先回滚还是先热修，看缺陷在上一版是否存在：上一版没有就先回滚。",
+        "收尾三件事固定成清单：合回 main、合回维护分支、补回归用例。少一件都算没关单。"
+      ],
+      "pitfalls": [
+        "最常见的误解：以为「在 hotfix 分支上改完并发布」就算修完——`main` 上没有这个提交，下次发布必然重新引入。",
+        "把热修当成小批量发布，把两三个不相关修复捆进一次发布：回滚一个就得回滚全部，版本号也失去含义。",
+        "以为回滚能解决一切：如果缺陷在上一版就存在，回滚只是把问题留在原地，还多了一次停机。"
+      ]
+    },
+    {
+      "title": "分支点钉在已发布的那个提交上：从 main 顶拉分支会偷渡多少东西",
+      "body": "**分支点必须钉在「线上正在跑的那个提交」上，这不是洁癖，是一道能算出来的差值。** 把 `v2.4.1` 之后的 17 个提交看成一个包：从 `main` 顶端切分支再修，发布包是 18 个提交、29 个文件、+546/−214 行，其中 2 个提交带库表迁移、5 个提交带默认关闭的开关；从 tag 切分支，发布包是 1 个提交、3 个文件、+18/−4 行。两者相差 17 个提交、26 个文件、+528 行——这就是偷渡量。它不会因为「只改了三行」而变小，因为发布出去的是整棵树的快照，不是那次提交的 diff。\n\n**偷渡的代价不对称。** 那 17 个提交本来就该在下一个窗口随版本一起验收；把它们塞进一次事故发布，等于让它们跳过验收直接见用户，同时把回滚粒度从 3 个文件放大到 29 个。最不能回滚的是迁移：2 个迁移里只要有一个 `DROP COLUMN`，回滚发布能把代码换回去，schema 换不回来。功能开关看着安全（默认关闭），但它只挡住用户可见路径，挡不住新代码分支被执行——发布后跑的不再是测试过的那份二进制，覆盖率曲线第一次被真实流量走。\n\n**先测再拉，一条命令就够。** `git rev-list --count v2.4.1..main` 输出 17；非 0 就只许从 tag 拉分支。这条判据同时给出反转条件：数字是 0 时两个基线重合，从 `main` 顶拉和从 tag 拉得到同样的包（实测两行都是 1 个提交、3 个文件、+18/−4），此时省一步没有风险——前提是实测 0，而不是「我记得刚才没合什么」。发布后四分钟就发现缺陷、`main` 还停在 tag 上，正是这种情形。\n\n**最容易犯的形态是「默认分支就是 main」。** IDE 新建分支默认基于当前检出的 `main`，工单模板又常写「从最新代码拉个分支修一下」，两句话叠起来就是 17 个提交的偷渡；本机实测的代价是 26 个额外文件、+528 行、2 个库表迁移。它们不会在评审里显眼，因为 diff 里它们看起来「本来就在那儿」。稳的做法是把分支点写死进流程：热修分支只能由「tag → 分支」这一步生成，PR 模板里必须贴出 `rev-list --count` 的输出。",
+      "code": "// 分支点实验：同一个修复，从发布 tag 拉 vs 从 main 顶拉，发布包里多带什么。\n// MODEL ONLY：不调 git，用提交图（parent 链 + 碰过的文件）复算 rev-list 与 diff。\n// 实测：tag 拉 1 提交 3 文件 +18/-4；main 顶拉 18 提交 29 文件 +546/-214（含 2 个迁移）\nconst pad = (v, n) => String(v).padEnd(n);\nconst rnd = (seed) => () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;\nconst rand = rnd(20240201);\nconst FILES = Array.from({ length: 46 }, (_, i) => 'src/m' + String(i).padStart(2, '0') + '.js');\nconst CHAIN = [{ id: 'c100', parent: null, files: ['src/m01.js'], add: 14, del: 2, mig: 0, off: 0 }];\nfor (let i = 1; i <= 17; i++) {\n  const files = [];\n  while (files.length < 1 + Math.floor(rand() * 4)) {\n    const f = FILES[Math.floor(rand() * FILES.length)];\n    if (!files.includes(f)) files.push(f);\n  }\n  CHAIN.push({ id: 'c' + (100 + i), parent: 'c' + (99 + i), files,\n    add: 5 + Math.floor(rand() * 60), del: Math.floor(rand() * 20),\n    mig: i === 4 || i === 11 ? 1 : 0, off: i >= 13 ? 1 : 0 });\n}\nconst byId = new Map(CHAIN.map((x) => [x.id, x]));\nconst FIX = { id: 'h1', files: ['src/m07.js', 'src/m08.js', 'src/m22.js'], add: 18, del: 4, mig: 0, off: 0 };\n// 从 head 往回走到 base（不含 base）：这一段就是两个基线之间的提交\nfunction pkg(headId, baseId) {\n  const cs = [FIX];\n  for (let cur = byId.get(headId); cur && cur.id !== baseId; cur = byId.get(cur.parent)) cs.push(cur);\n  const files = new Set();\n  const t = { commits: cs.length, add: 0, del: 0, mig: 0, off: 0 };\n  for (const c of cs) { c.files.forEach((f) => files.add(f)); t.add += c.add; t.del += c.del; t.mig += c.mig; t.off += c.off; }\n  return { ...t, files: files.size };\n}\nconst rows = [['tag v2.4.1 拉', pkg('c100', 'c100')], ['main 顶拉', pkg('c117', 'c100')], ['main 顶拉(已追平)', pkg('c117', 'c117')]];\nconsole.log(pad('分支点', 20) + pad('提交', 6) + pad('文件', 6) + pad('+行', 6) + pad('-行', 6) + pad('迁移', 6) + '开关关');\nfor (const [k, r] of rows) console.log(pad(k, 20) + pad(r.commits, 6) + pad(r.files, 6) + pad(r.add, 6) + pad(r.del, 6) + pad(r.mig, 6) + r.off);\nconst [tagRow, mainRow, flatRow] = rows.map((r) => r[1]);\nconsole.log('');\nconsole.log('rev-list --count v2.4.1..main = ' + (mainRow.commits - 1) + ' -> 非 0 只许从 tag 拉');\nconsole.log('偷渡量 = ' + (mainRow.commits - tagRow.commits) + ' 提交 / ' + (mainRow.files - tagRow.files) + ' 文件 / +' + (mainRow.add - tagRow.add) + ' 行 / ' + mainRow.mig + ' 个迁移');\nconsole.log('追平后两路一致 ' + (flatRow.commits === tagRow.commits && flatRow.files === tagRow.files ? '[OK]' : 'FAIL'));",
+      "codeLang": "javascript",
+      "tips": [
+        "把 `rev-list --count <tag>..main` 的输出贴进热修 PR：评审第一眼看到的是基线，而不是修复。",
+        "tag 要能和线上产物对上（部署记录或镜像 digest）；只打 tag 不记录映射，基线照样漂。",
+        "追平时（count=0）从 main 拉可以，但合回后仍要让 main 快进，否则下一次又是分叉。"
+      ],
+      "pitfalls": [
+        "从 `main` 顶拉 hotfix 分支：发布包 18 个提交、29 个文件，真正的修复只占 3 个文件。",
+        "以为 tag 就是基线：tag 打错提交或被移动过，分支点仍然错，要对着 tag 的真实 commit 查。",
+        "把「功能开关默认关闭」当安全垫：它保证用户看不到，不保证新代码路径没被走到。"
+      ]
+    },
+    {
+      "title": "合回要合两条线，而且「合上了没有」只能用内容证明",
+      "body": "**回合并是两条线，判定必须用内容。** 修复提交只活在 hotfix 分支上时，`main` 里没有它；下一次版本从 `main` 出，缺陷原样回归——这不是「可能」，是必然。所以热修的完成条件里必须同时包含 `main` 与维护分支 `v2.4.x`：前者决定下次发布带不带修复，后者决定还在老版本上的用户拿不拿得到。两条线都合完，热修才算关闭；只合一条，等于给自己留了一个定时回归。\n\n**「合上了没有」有四种查法，实测只有一种全对。** 5 种合回结果 × 4 种查法：`hash` 存在性（等价于 `git branch --contains`）判错 2 次，全在 `squash` 与 `cherry-pick` 上——它们必然生成新提交对象，原 hash 不可达，于是「已合」被读成「未合」，人再 `cherry-pick` 一遍，冲突里再丢一行。`patch-id` 判错 1 次：`squash` 把 3 个提交压成 1 个，单个提交的 patch-id 与合成提交都不相等，`git cherry -v` 会把 3 个修复全标成未应用。`标记行` 判错 1 次，方向相反：只合了 3 个提交里的 1 个时，那行关键标记正好在，于是「漏合 2/3」被读成「已合」。只有「修复路径的 diff 为空」0 次判错：`git diff main hotfix/2.4.2 -- <修复文件>` 无输出，才算内容等价。\n\n**为什么 hash 判据特别容易骗人。** 它便宜、直观、还是平台默认——PR 页面上那个「已合并」背后往往就是这一层。团队一大，合并策略从 merge 换成 squash，判据没变，结论就全反：3 个修复提交 3 次「未包含」，有人在周五下午把它们逐个 `cherry-pick` 回主分支，冲突解错一行，缺陷换一种形式留了下来，而且这次连 diff 都不为空了。\n\n**判据要有第二条腿。** 范围 diff 为空只证明「补丁的行都在」，不证明「行为正确」：解冲突时可能把 `throw` 挪进不可达分支，diff 照样为空。所以要配一条回归用例，把缺陷的触发条件钉住，两件事一起过才算合回完成。反转场景：如果主线已经把这段代码整体重写，范围 diff 永远不为空，此时判据换成「在 `main` 上跑回归用例通过且语义等价」，不能硬等 diff 为空。",
+      "code": "// 回合并判定：5 种「合回结果」× 4 种「合了没有」的查法，谁在骗人。\n// MODEL ONLY：不调 git；主线收到的补丁由合并手法直接构造，patch = 修复行集合。\n// 实测：hash 判错 2/5、patch-id 判错 1/5、范围 diff 判错 0/5、标记行判错 1/5\nconst pad = (v, n) => String(v).padEnd(n);\nconst HOTFIX = [\n  { id: 'h1', patch: ['lock.acquire()', 'if (!lock.held) throw new Error(\"E_LOCK\")', 'lock.release()'] },\n  { id: 'h2', patch: ['retry = 3', 'if (attempt > retry) throw new Error(\"E_RETRY\")'] },\n  { id: 'h3', patch: ['timeout = 800'] },\n];\nconst MARK = 'if (!lock.held) throw new Error(\"E_LOCK\")';\nconst ALL = [...new Set(HOTFIX.flatMap((h) => h.patch))];\n// 每种合回结果 -> 主线收到的提交（每个提交是一组补丁行）+ 原提交对象是否还在\nconst RUNS = [\n  { name: 'merge-commit', main: HOTFIX.map((h) => h.patch), hash: true, truth: true },\n  { name: 'squash', main: [ALL], hash: false, truth: true },\n  { name: 'squash-drop', main: [ALL.filter((l) => l !== MARK)], hash: false, truth: false },\n  { name: 'cherry-pick', main: HOTFIX.map((h) => h.patch), hash: false, truth: true },\n  { name: '只合了 h1', main: [HOTFIX[0].patch], hash: false, truth: false },\n];\nfunction verdicts(run) {\n  const flat = run.main.flat();\n  const patchOk = HOTFIX.every((h) => run.main.some((c) => c.length === h.patch.length && h.patch.every((l) => c.includes(l))));\n  const scopeOk = HOTFIX.every((h) => h.patch.every((l) => flat.includes(l)));\n  return [run.hash, patchOk, scopeOk, flat.includes(MARK)];\n}\nconst W = [8, 10, 10, 8];\nconsole.log(pad('合回结果', 14) + pad('hash看', W[0]) + pad('patch-id', W[1]) + pad('范围diff', W[2]) + pad('标记行', W[3]) + '真值');\nconst err = [0, 0, 0, 0];\nfor (const run of RUNS) {\n  const v = verdicts(run);\n  v.forEach((x, i) => { if (x !== run.truth) err[i]++; });\n  console.log(pad(run.name, 14) + v.map((x, i) => pad(x ? 'T' : 'F', W[i])).join('') + (run.truth ? 'T' : 'F'));\n}\nconst FN = RUNS.filter((r) => verdicts(r)[0] === false && r.truth).length;\nconsole.log('');\nconsole.log('判错次数（共 ' + RUNS.length + ' 种结果）: hash=' + err[0] + ' patch-id=' + err[1] + ' 范围diff=' + err[2] + ' 标记行=' + err[3]);\nconsole.log('hash 判错 ' + err[0] + ' 次，全是「已合判成未合」: ' + FN + ' 次 (squash / cherry-pick 必换 hash)');\nconsole.log('只合 1/3 时: 范围diff=' + (verdicts(RUNS[4])[2] ? 'T' : 'F') + ' 标记行=' + (verdicts(RUNS[4])[3] ? 'T' : 'F') + ' -> 标记行单独用会漏合');\nconsole.log('结论: 只有「修复路径 diff 为空」0/5 判错，且必须配一条回归用例');",
+      "codeLang": "javascript",
+      "tips": [
+        "完成条件写成两句：两条线都合、修复路径 diff 为空且回归用例在 main 上通过。",
+        "合并策略换成 squash 的那一刻，把「是否合回」的判据从 hash 换成内容。",
+        "回归用例要能在缺陷重现时失败；只断言接口返回 200 的用例不算。"
+      ],
+      "pitfalls": [
+        "看到 PR 显示 merged 就关单：squash 之后 hash 全变，`branch --contains` 一律报未合。",
+        "只合了第一个提交就以为合完：关键标记行在，另外两个修复没进来。",
+        "在 squash 仓库里用 `git cherry -v` 判断：3 个修复全显示未应用，越查越乱。"
+      ]
+    },
+    {
+      "title": "热修包必须最小：顺手带的改动可以把风险算出来",
+      "body": "**热修包的大小可以换算成风险。** 两个包对比：只含修复——3 个文件 12 行，120 行的 review 预算够逐行读完，覆盖率 100%，未读 0 行；修复再顺手带上 5 处无关改动——8 个文件 322 行，覆盖率掉到 37.3%，202 行没人逐行看过，回滚面从 3 个文件涨到 8 个。行数放大 26.8 倍、覆盖率掉 62.7 个百分点，是同一次决定造成的，不是两次。\n\n**顺手的代价不止 review。** 回滚 `2.4.2` 时那 5 处无关改动会被一起回滚——它们可能已经有人在依赖，重新上线要重新验证 5 处改动，而它们本来排在下一个窗口。冲突面也随包变大：分支活 1 天（上游 6 个提交）时，修复的 3 个文件里平均 0.84 个会被上游改到，带顺手时 8 个文件里 2.21 个；活到 9 天（上游 57 个提交），这两个数变成 2.87/3 与 7.65/8。热修分支活得越久、包越大，冲突越是必然。\n\n**取舍什么时候反转。** 如果第二处改动与缺陷是同一个缺陷单元——同一把锁的两个获取点、同一个超时值的两处读取——那必须一起修，否则第一次热修只是把事故推迟几天，第二次热修成本更高：同一段代码改两次，回归用例也要写两条。判据是「同一根因」，不是「同一个文件」；同一个文件里另一处无关逻辑，仍然属于顺手，仍然该留下一个窗口。\n\n**最容易犯的形态是格式化。** 保存时自动格式化、顺手升个依赖、把 `console.log` 清一清，每条单看都无害，合起来把 12 行的包变成 322 行。可判定的后果是回滚面 8 个文件、202 行没被逐行看过。为什么容易发生：热修窗口人人紧张，没人愿意为「3 行修复」单开一个 PR，顺手的东西就跟着走了；评审的人看到 322 行只会抽样看修复那几行，其余自动放行——覆盖率 37.3% 不是估的，是算出来的。",
+      "code": "// 热修包里装多少东西：只装修复 vs 顺手带 5 处，review 覆盖、回滚面、冲突面怎么变。\n// MODEL ONLY：改动规模与「120 行 review 预算」是假设，其余都是计数与模拟。\n// 实测：只含修复 3 文件 12 行；带顺手 8 文件 322 行，review 覆盖 100.0% -> 37.3%\nconst pad = (v, n) => String(v).padEnd(n);\nconst rnd = (seed) => () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;\nconst rand = rnd(20241207);\nconst POOL = Array.from({ length: 46 }, (_, i) => 'src/m' + String(i).padStart(2, '0') + '.js');\nconst FIX = { files: ['src/m07.js', 'src/m08.js', 'src/m22.js'], lines: 12 };\nconst sideFiles = [];\nwhile (sideFiles.length < 5) { const f = POOL[Math.floor(rand() * POOL.length)]; if (!sideFiles.includes(f) && !FIX.files.includes(f)) sideFiles.push(f); }\nconst SIDE = sideFiles.map((f) => ({ file: f, lines: 40 + Math.floor(rand() * 61) }));\nconst BUDGET = 120; // 一次热修窗口内能逐行读完的行数（假设）\nconst packs = [\n  { name: '只含修复', files: FIX.files, lines: FIX.lines, side: 0 },\n  { name: '修复+顺手5处', files: FIX.files.concat(sideFiles), lines: FIX.lines + SIDE.reduce((s, x) => s + x.lines, 0), side: SIDE.length },\n];\n// 上游每天 6.3 个提交、每个改 1~4 个文件；分支活 N 天，上游就有 6.3N 个提交\nfunction conflicts(pack, days, trials = 20000) {\n  const r = rnd(900 + days);\n  const n = Math.round(6.3 * days);\n  let hit = 0;\n  for (let t = 0; t < trials; t++) {\n    const touched = new Set();\n    for (let i = 0; i < n; i++) {\n      const k = 1 + Math.floor(r() * 4);\n      for (let j = 0; j < k; j++) touched.add(POOL[Math.floor(r() * POOL.length)]);\n    }\n    hit += pack.files.filter((f) => touched.has(f)).length;\n  }\n  return hit / trials;\n}\nconsole.log(pad('热修包', 16) + pad('文件', 6) + pad('行', 6) + pad('review覆盖', 12) + pad('未读行', 8) + pad('无关改动', 10) + '回滚文件');\nfor (const p of packs) {\n  const cov = Math.min(1, BUDGET / p.lines);\n  console.log(pad(p.name, 16) + pad(p.files.length, 6) + pad(p.lines, 6) + pad((cov * 100).toFixed(1) + '%', 12) +\n    pad(Math.max(0, p.lines - BUDGET), 8) + pad(p.side, 10) + p.files.length);\n}\nfor (const d of [1, 3, 9]) {\n  const g = Math.round(6.3 * d);\n  console.log('分支活 ' + d + ' 天（上游 ' + g + ' 提交）: 只含修复 ' + conflicts(packs[0], d).toFixed(2) + '/3 个文件会被上游改到，' +\n    '带顺手 ' + conflicts(packs[1], d).toFixed(2) + '/8');\n}\nconsole.log('行数放大 ' + (packs[1].lines / packs[0].lines).toFixed(1) + ' 倍，review 覆盖掉 ' + (100 - (BUDGET / packs[1].lines) * 100).toFixed(1) + ' 个百分点，回滚面从 3 个文件涨到 8 个');",
+      "codeLang": "javascript",
+      "tips": [
+        "热修 PR 只允许两类改动：修复路径上的改动，以及让它能上线的配套（版本号、配置）。",
+        "热修分支活过 3 天就要重估：上游已改 19 个提交，修复文件里平均 1.94 个被碰过。",
+        "同一个根因的多处必须一起修；同一文件里的无关改动不算。"
+      ],
+      "pitfalls": [
+        "在热修分支上顺手跑格式化：12 行变 322 行，review 覆盖从 100% 掉到 37.3%。",
+        "拿「反正开关是关的」当理由带上大改动：回滚时它跟着一起回滚，影响面不可控。",
+        "热修分支放一周再发：冲突面从 0.84/3 涨到 2.87/3，解冲突又引入新风险。"
+      ]
+    },
+    {
+      "title": "热修要单独发、单独编号：并发热修时号在发布前才分配",
+      "body": "**热修必须单独发、单独编号，因为版本号是单向的。** 客户端与发布通道只认「升」不认「降」：装了 `2.4.4` 的用户不会被告知「请装 `2.4.2`」。3 个并发热修（A 支付回调、B 导出超时、C 验证码）都从 `2.4.1` 起，如果按开分支顺序定号（A=2.4.2、B=2.4.3、C=2.4.4），6 种发布顺序里有 5 种出现版本倒流，累计 7 个修复对已升级用户不可达；改成发布前才分配号码（每次取已发布最大号 +1），6 种顺序 0 次倒流。差别不在人的细心程度，在号码是在「谁知道什么时候发」之前定的，还是在发布那一刻定的。\n\n**「单独发」是三条具体约束。** 一、不进发布列车：列车按窗口发、热修按事故时钟发，把热修塞进下一个计划窗口，等于让缺陷多活一个窗口。二、一次发布只装一个热修：两个不相关热修捆在一起发，回滚一个就得回滚另一个，版本号也失去「这次改了什么」的含义。三、发布记录写明基线 tag、修复提交、影响面，否则几天后没人能回答「`2.4.2` 到底比 `2.4.1` 多了什么」，回滚时只能靠猜。\n\n**取舍反转：什么时候该合并成一次发布。** 两个热修改同一批文件、同一个函数，且都要在一小时内上线——分开发会让第二个在合并时撞上第一个刚发布的代码，冲突面变成 8 个文件里 7.65 个；此时合并成 `2.4.2` 一次发、一次回滚更安全。判据是「文件集相交且窗口重叠」，两条都成立才合并，缺一条就还是分开。\n\n**最容易犯的形态是「分支套分支」。** 从 `hotfix/2.4.2` 再切 `hotfix/2.4.3`，第二次数出来的号可能写着 `2.4.3`，内容里却带着 `2.4.2` 还没发布的部分——发布顺序一乱，号就再也对不上内容，回滚时没法判断该退到哪。为什么容易发生：第一个热修还没合回 `main`，第二个事故已经来了，而手边唯一「干净」的分支就是那个 hotfix 分支；正确做法是从 tag 重新切，或者先把第一个合回 `main` 再切。",
+      "code": "// 3 个并发热修：开分支时定号 vs 发布时定号，谁的版本序列会倒流。\n// MODEL ONLY：版本号规则与发布顺序枚举；「客户端只升不降」是发布通道的硬约束。\n// 实测：开分支定号 5/6 种顺序倒流、7 个修复不可达；发布时定号 0/6\nconst pad = (v, n) => String(v).padEnd(n);\nconst parse = (v) => v.split('.').map(Number);\nconst cmp = (a, b) => {\n  const A = parse(a), B = parse(b);\n  for (let i = 0; i < 3; i++) if (A[i] !== B[i]) return A[i] - B[i];\n  return 0;\n};\nconst perms = (xs) => (xs.length <= 1 ? [xs] : xs.flatMap((x, i) => perms(xs.filter((_, j) => j !== i)).map((p) => [x, ...p])));\nconst OPEN_ORDER = { 0: '2.4.2', 1: '2.4.3', 2: '2.4.4' }; // A/B/C 开分支时占的号\nconst ORDERS = perms([0, 1, 2]);\nfunction run(order, fixed) {\n  let last = '2.4.1';\n  const seq = [];\n  for (const i of order) {\n    const v = fixed ? OPEN_ORDER[i] : '2.4.' + (parse(last)[2] + 1);\n    seq.push(v);\n    last = v;\n  }\n  return seq;\n}\nfunction violations(seq) {\n  let hi = '', bad = 0;\n  for (const v of seq) { if (hi && cmp(v, hi) < 0) bad++; if (!hi || cmp(v, hi) > 0) hi = v; }\n  return bad;\n}\nconsole.log(pad('发布顺序', 12) + pad('开分支定号', 22) + pad('倒流', 6) + pad('发布时定号', 22) + '倒流');\nlet badFixed = 0, badLive = 0, stranded = 0;\nfor (const order of ORDERS) {\n  const f = run(order, true), l = run(order, false);\n  const vf = violations(f), vl = violations(l);\n  if (vf) badFixed++;\n  if (vl) badLive++;\n  stranded += vf;\n  console.log(pad(order.map((i) => 'ABC'[i]).join('->'), 12) + pad(f.join(' '), 22) + pad(vf, 6) + pad(l.join(' '), 22) + vl);\n}\nconsole.log('');\nconsole.log('开分支定号: ' + badFixed + '/6 种发布顺序会倒流，累计 ' + stranded + ' 个修复对已升级用户不可达');\nconsole.log('发布时定号: ' + badLive + '/6 种发布顺序会倒流（每次取已发布最大号 +1）');\nconsole.log('规则: 分支只占「意图」不占号，号在发布前 1 分钟分配');",
+      "codeLang": "javascript",
+      "tips": [
+        "号码在发布前分配：开分支时只登记意图，发布时取「已发布最大号 +1」。",
+        "一次发布只装一个热修，除非两个热修的文件集相交且窗口重叠。",
+        "发布记录要能回答三个问题：基线是谁、改了什么、影响哪些接口。"
+      ],
+      "pitfalls": [
+        "按开分支顺序预分配版本号：6 种发布顺序里 5 种倒流，7 个修复对已升级用户不可达。",
+        "从 hotfix 分支再切 hotfix：号与内容错位，回滚时找不到该退到哪。",
+        "把热修塞进下一个计划发布窗口：缺陷多活一个窗口，还和列车里其它改动捆在一起。"
+      ]
+    }
+  ]
+}

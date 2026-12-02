@@ -1,0 +1,83 @@
+{
+  "kp_id": "D7.3.1.003",
+  "sections": [
+    {
+      "title": "概念：构建缓存是什么、由哪几部分组成",
+      "body": "**没有它，每次 CI 都要重新付一遍「装依赖 + 编译」的账。** 一个前端 monorepo 的 `npm ci` 冷装 95 秒、构建 120 秒，一天 720 次 run，光装依赖就是 19 小时纯等待；而这 720 次里有 680 次的依赖树与上一次完全相同，lockfile 一个字节都没变——重复计算的部分占了 94.4%。构建缓存要回答的只有一句：**输入完全相同的产物，能不能跨 run、跨机器直接搬过来用，而不是重算一遍**。它的可判定后果压在两个数字上：一次命中省下多少秒，以及命中时拿到的产物到底是不是这次输入算出来的。省时但拿错的那类更贵：用一份旧的 `node_modules` 跑测试，CI 绿、产物却来自上一版依赖，回滚都复现不出来。\n\n**最小构成是四件，外加一个观测面。** 第一件是**键**：一串由输入算出来的摘要，线上常见的是 runner 操作系统 + 运行时大版本 + lockfile 内容哈希；它唯一决定「这份缓存配不配这次输入」。第二件是**载荷**：真正被搬运的那个目录——包管理器缓存（`~/.npm`、`~/.m2`、`~/.gradle/caches`）或构建产物（`dist/`、`.next/cache`、Gradle 的 build cache），体积从 140MB 到 620MB 不等，直接决定第三件放得下几条。第三件是**作用域**：默认分支可写、PR 只读，或者自建对象存储时自己加 ref 维度；作用域错了的表现不是慢，是串版本。第四件是**生命周期**：10GB 配额、7 天未访问清理、LRU 淘汰，三者共同决定「昨天还在的缓存今天还在不在」。最后是观测面：命中率与命中类型（精确命中 / 部分命中 / 脏命中）。没有它，键悄悄退化成 run id 也没人发现——720 次 run 全冷装，账单上只多出一行时间。\n\n**边界要划在四处。** 一、构建缓存不是 artifact：artifact 是同一次 run 里上游 job 交给下游 job 的东西，run 结束就散，键是 job 名而不是内容哈希；构建缓存跨 run 存活、键由输入决定。二、不是 Docker layer cache：后者按 Dockerfile 指令逐层复用，改一行 `COPY . .` 就把后面的层全废掉，粒度是层，不是依赖树。三、不是本地那份 `node_modules`：它在你机器上、跨机器不成立、也不知道 lockfile 变没变；CI 缓存必须假设「换一台干净的机器」。四、不是「构建加速的一切」：拆测例并行、把 webpack 换成 swc 缩短的是单次计算，缓存缩短的是重复计算——输入一变，它一分钱都省不下，这就是它的天花板。\n\n**最小例子：40 个键、一条 620MB、10GB 配额。** 一个仓库 30 天跑 180 次，lockfile 有 12 个版本，缓存目录选 620MB 的 `node_modules`。10GB 除以 620MB 等于 16 条，12 个键全住得下：180 次里 168 次命中、0 次淘汰。把键换成 17 个（多一维分支），同样 620MB：一次也命中不了——16 个位置被 17 个键轮流挤掉，164 次淘汰、0 命中，缓存等于没开。同一份配额换成 140MB 的包管理器缓存，能放 73 条，40 个键还有 140 次命中。后面四节就是把这个例子里埋的四个问题拆开：键怎么定、命中率的天花板在哪、容量怎么被键数吃掉、以及三个真会犯的错。",
+      "tips": [
+        "键里只放影响产物的输入：runner 操作系统、运行时大版本、lockfile 内容哈希。",
+        "载荷选包管理器缓存（140MB 级）而不是 node_modules（620MB 级）：同样配额能多留几十条。",
+        "作用域、配额、TTL 是缓存的另一半：决定它明天还在不在，而不只是今天快不快。"
+      ],
+      "pitfalls": [
+        "以为「命中率高就是缓存好」：按分支名定键命中 44/48，其中 32 次拿到的是旧依赖。",
+        "把构建缓存和 artifact 当成一回事：artifact 随 run 结束就散，缓存要跨 run 才算数。",
+        "只算省下的秒数，不算拿错产物的代价：脏缓存不会报错，只会让 CI 绿着给出旧产物。"
+      ]
+    },
+    {
+      "title": "缓存键是输入指纹：按分支名定键，44 次命中里 32 次是脏的",
+      "body": "48 次 run、4 个分支各 12 个槽位、窗口里一共 4 个依赖版本（v1 / v4 / v7 / v9）。四种键跑同一份数据：用分支名做键，4 条缓存、44 次命中——其中 32 次拿到的不是这次 lockfile 对应的依赖；用 lockfile 内容哈希做键，同样 4 条、同样 44 次命中，脏命中 0 次。两者的 CI 时间都是 1260 秒，一个完全正确，一个错了 32 次。**同样的秒数，不同的正确性——这就是键设计唯一要衡量的事。**下面这段就是那张表。\n\n为什么分支名会错得这么彻底：键的职责只有一个，把「一组输入」映射到「一份输出」。分支名描述的是「谁在跑」，与「输入是什么」没有必然关系；同一分支上依赖从 v1 换到 v4 再到 v9，键却一直是 `b0`更糟的是缓存键通常**不可覆盖**（先写者胜，命中就跳过保存）：第一次写进去的 v1 会一直粘着，后面 11 次同分支的 run 全部拿它，32 次脏命中就是这么来的。脏命中不会报错，只会让 CI 用旧依赖跑出绿色的结果。\n\n往键里加维度要按「这项输入是否真的影响产物」逐项判断。加平台：4 条变 8 条，命中从 44 掉到 40，CI 时间 1260 秒涨到 1656 秒，多付 396 秒——这是买「macOS runner 不会拿到 linux 的二进制」这份保险，值。加 run id：48 条、0 命中、5616 秒，比 lockfile 方案多 4356 秒（72.6 分钟 / 48 次 run），纯浪费。判据很干脆：**两个 run 的输入完全相同时键必须相同，输入有一个字节不同时键必须不同**。分支名违反前半句（同输入、不同键）；run id 违反得更彻底，它让任何两个 run 都不同键，于是永不命中。\n\n实操上键就三样拼起来：`runner.os`、运行时大版本、`hashFiles('**/package-lock.json')` 这类 lockfile 摘要。前两样是环境，第三样是内容；三者都不含时间、分支名、提交 SHA。提交 SHA 看着「精确」，但它每次都要变，效果与 run id 一样。真要强制刷新，正确做法是换一个键前缀（`npm-v2-...`）或删条目，而不是往键里塞随机量。",
+      "code": "// MODEL ONLY: one shared CI cache store, four key designs. No network, no runner.\n// Store follows GitHub Actions rules: a key is immutable, the first writer wins,\n// a hit hands back whatever was stored, stale or not, and costs 18 s of download.\n// Model inputs: 48 runs, 4 branches x 12 slots, 4 dependency sets in that window.\n// Run on node v24.14.0 with: node blockA.js\nconst crypto = require('node:crypto');\nconst pad = (v, n) => String(v).padEnd(n).slice(0, n);\nconst hash = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 12);\n\nconst RUNS = 48, PER = 12;\nconst LOCK = [1, 1, 1, 4, 4, 4, 7, 7, 9, 9, 9, 9];   // dependency set of each slot\nconst COST = { restore: 18, install: 95, save: 22 };\n\nfunction simulate(keyOf) {\n  const store = new Map();\n  let hit = 0, miss = 0, stale = 0, sec = 0;\n  for (let i = 0; i < RUNS; i++) {\n    const branch = 'b' + (i % 4);\n    const deps = 'deps-v' + LOCK[i % PER];\n    const key = keyOf(branch, deps, i);\n    if (store.has(key)) {\n      hit += 1; sec += COST.restore;\n      if (store.get(key) !== deps) stale += 1;        // hit, but the wrong deps\n    } else {\n      miss += 1; sec += COST.install + COST.save;\n      store.set(key, deps);                            // immutable: no overwrite\n    }\n  }\n  return { hit, miss, stale, entries: store.size, sec };\n}\n\nconst PLANS = {\n  'branch name':         (b) => b,\n  'lockfile hash':       (b, deps) => 'deps-' + hash(deps),\n  'lock hash+platform':  (b, deps, i) => 'deps-' + hash(deps) + '-' + (i % 2 ? 'mac' : 'linux'),\n  'lock hash+run id':    (b, deps, i) => 'deps-' + hash(deps) + '-' + i,\n};\nconsole.log(pad('key design', 20) + pad('entries', 9) + pad('hit', 5) + pad('miss', 6) + pad('stale', 7) + 'CI s');\nfor (const [name, keyOf] of Object.entries(PLANS)) {\n  const r = simulate(keyOf);\n  console.log(pad(name, 20) + pad(r.entries, 9) + pad(r.hit, 5) + pad(r.miss, 6) + pad(r.stale, 7) + r.sec);\n}\n// observed here: branch 44 hit / 32 stale / 1260 s, lock hash 44 / 0 / 1260,\n// +platform 40 / 0 / 1656, +run id 0 hit / 5616 s. Same seconds, 32 wrong answers.",
+      "codeLang": "javascript",
+      "tips": [
+        "分支名、提交 SHA、run id 都不是「输入」：它们描述谁在跑，不描述产物由什么算出来。",
+        "缓存键不可覆盖，第一次写进去什么就一直是什么；脏缓存不会自愈，只能换键或删条目。",
+        "加维度前先算账：加平台多付 396 秒换正确性值得，加 run id 多付 4356 秒换 0 命中。"
+      ],
+      "pitfalls": [
+        "按分支名定键：44 次命中里 32 次是脏的，CI 用旧依赖跑出绿色。",
+        "用提交 SHA 或 run id 做键后缀当「精确」：每次 run 都是新键，等于关掉缓存。",
+        "忘了 runner 平台：linux 与 macOS 的二进制不同，同一把键跨平台搬运会直接崩。"
+      ]
+    },
+    {
+      "title": "命中率有天花板：60 次 run 里 12 次改了 lockfile，天花板就是 80%",
+      "body": "60 次 run，lockfile 变了 12 次（每 5 次一版）。三个策略：只用精确键——48 次精确命中、12 次冷装，2268 秒，命中率 80.0%；精确键加 `restore-keys` 前缀回退——48 次精确加 11 次部分命中、只剩 1 次冷装，1531 秒，命中率 98.3%；只用一个粗键——59 次命中、其中 55 次是脏的，1179 秒，命中率也是 98.3%。**三个数字排在一起就是这一节的全部：命中率最高的两个，一个是错的，一个只省了 32.5%。**\n\n先看天花板。命中率的分子是「键对上了」，分母是「所有 run」，上限由变更频率决定：12 / 60 的 run 改了 lockfile，这批 run 的精确命中在物理上不可能发生，所以可命中率的上限是 80.0%。团队看到仪表盘上 62% 就断定缓存坏了，其实离天花板只差 18 个点；反过来，把 100% 当目标会逼着人往键里删维度——去掉平台、去掉运行时版本，命中率上去了，脏命中跟着上去。正确的指标是三件一起看：精确命中占可命中的比例、部分命中比例、脏命中必须为 0。\n\n`restore-keys` 是退而求其次的恢复策略：精确键没中时，按前缀找回最近的一条旧缓存，装的时候只补差异。它改的不是命中率的分子，是**未命中的代价**：冷装 95 秒变成增量装 28 秒，12 次冷装里 11 次被降级，总时间从 2268 秒压到 1531 秒，省 737 秒，等于 32.5%。它有代价：部分命中拿到的是旧依赖，安装命令必须真的把树收敛到新 lockfile（`npm ci` 会，`npm install` 不保证），否则旧包会留在树里，部分命中就变成永久漂移。\n\n粗键为什么最快却最错：一个键意味着永远命中，59 次命中里 55 次解析出的依赖版本与当次 lockfile 不符。它的 1179 秒比正确方案还少 352 秒——如果你只监控时长，它就是最优解。这就是构建缓存最容易走偏的地方：**优化目标写成「快」，指标就会奖励脏缓存。**所以命中率必须和脏命中一起上报，光看一个数，缓存越差看起来越好。",
+      "code": "// MODEL ONLY: 60 runs, the lockfile changes 12 times (a new set every 5 runs).\n// Costs are the ones this model charges: exact restore 18 s, cold install 95 s,\n// incremental install over a restored but stale cache 28 s, save 22 s.\n// Run on node v24.14.0 with: node blockB.js\nconst pad = (v, n) => String(v).padEnd(n).slice(0, n);\nconst RUNS = 60, PER = 5;                    // 12 lockfile versions x 5 runs each\n\nfunction runPolicy(name) {\n  const store = new Map();                   // key -> dependency set it holds\n  let exact = 0, partial = 0, cold = 0, stale = 0, sec = 0;\n  for (let i = 0; i < RUNS; i++) {\n    const deps = 'v' + Math.floor(i / PER);\n    const key = name === 'one coarse key' ? 'deps' : 'deps-' + deps;\n    if (store.has(key)) {\n      if (store.get(key) !== deps) { stale += 1; }\n      exact += 1; sec += 18;                 // a hit costs the restore either way\n      continue;\n    }\n    if (name === 'exact + restore-keys' && store.size > 0) {\n      partial += 1; sec += 28 + 22;          // stale deps + incremental install\n      store.set(key, deps);\n      continue;\n    }\n    cold += 1; sec += 95 + 22;               // nothing to restore, full install\n    store.set(key, deps);\n  }\n  const hitpct = ((exact + partial) / RUNS) * 100;\n  return { exact, partial, cold, stale, sec, hitpct, entries: store.size };\n}\n\nconsole.log(pad('policy', 22) + pad('exact', 7) + pad('partial', 9) + pad('cold', 6)\n  + pad('stale', 7) + pad('hit %', 8) + 'CI s');\nfor (const name of ['exact only', 'exact + restore-keys', 'one coarse key']) {\n  const r = runPolicy(name);\n  console.log(pad(name, 22) + pad(r.exact, 7) + pad(r.partial, 9) + pad(r.cold, 6)\n    + pad(r.stale, 7) + pad(r.hitpct.toFixed(1), 8) + r.sec);\n}\nconsole.log('');\nconsole.log('lockfile changes ' + 12 + ' times in ' + RUNS + ' runs -> exact-hit ceiling '\n  + (100 - (12 / RUNS) * 100).toFixed(1) + '%');\n// observed here: exact only 48 / 12 cold / 2268 s; +restore-keys 48 + 11 partial\n// / 1531 s; coarse 59 hit but 55 stale / 1179 s. Ceiling printed: 80.0%.",
+      "codeLang": "javascript",
+      "tips": [
+        "先算可命中上限：改 lockfile 的 run 占比就是天花板，20% 的变更对应 80% 命中上限。",
+        "restore-keys 压低的是未命中的代价（95 秒变 28 秒），不改变是否命中。",
+        "部分命中之后必须用严格对齐 lockfile 的安装命令，否则旧包留在树里，漂移是永久的。"
+      ],
+      "pitfalls": [
+        "把 62% 的命中率当故障去查，其实天花板是 80%，真正该查的是脏命中。",
+        "开了 restore-keys 却用 npm install 收尾：旧版本不会被移除，部分命中变成永久漂移。",
+        "只监控时长：粗键方案 1179 秒最快，55 次脏命中，等线上暴露才知道。"
+      ]
+    },
+    {
+      "title": "缓存是有容量的：一条 620MB，10GB 只放得下 16 条",
+      "body": "10GB 配额、180 次 run、键循环使用。条目 620MB 时：12 个键，168 次命中、0 次淘汰；16 个键，164 次命中、0 次淘汰；17 个键——命中 0 次、淘汰 164 次。**从 16 到 17 不是一个渐变，是断崖：命中率从 91.1% 直接掉到 0。**同一份配额换成 140MB 的包管理器缓存，能放 73 条，40 个键仍有 140 次命中、0 次淘汰。\n\n机制很朴素：配额除以条目大小等于能同时驻留的条数，键数超过它，LRU 就开始互踢，而且踢掉的正是「下一轮马上要用」的那条。16 个键刚好住满时，每次 run 都能找到自己的条目；17 个键时，每个新键都要踢掉最久未用的那条，而它恰好是 17 步之后要用的——于是每一次 run 都是未命中，缓存从「几乎全中」变成「完全无用」，中间没有过渡。这不是缓存坏了，是把工作集放在了装不下的容器里。\n\n作用域是同一个容量问题的另一面。键里不加 ref 维度：12 条缓存、168 次命中，其中 150 次来自别的分支——主分支跑的是 PR 写进去的依赖。加上 ref 维度：条目涨到 72 条、命中降到 108 次、跨分支 0 次。**用 60 次命中换掉 150 次串版本，这笔账得自己算清楚再决定**；PR 只读、默认分支可写是最省事的折中，它隔离了写入者，又不把读侧切成六份。\n\n所以键的维度不是「越多越精确」，而是容量预算：每加一维，条目数乘上该维的取值个数，可驻留条数一点没变。设计顺序应该反过来——先算配额容纳几条，再决定要不要加平台、要不要加 ref，最后才去调 `restore-keys`。缓存不是开得越大越好，是键数与条目大小的乘积要装得进配额。",
+      "code": "// MODEL ONLY: one 10 GB shared cache, 180 runs cycling through N lockfile keys.\n// Entry sizes: node_modules 620 MB vs package-manager store 140 MB. Strict LRU\n// on bytes, no TTL, no network. Run on node v24.14.0 with: node blockC.js\nconst pad = (v, n) => String(v).padEnd(n).slice(0, n);\nconst QUOTA = 10 * 1024;                 // MB\nconst RUNS = 180;\nfunction simulate(keyCount, sizeMB) {    // strict LRU on bytes\n  const lru = new Map();                 // insertion order = recency\n  let hit = 0, evict = 0;\n  for (let t = 0; t < RUNS; t++) {\n    const key = 'lock-' + (t % keyCount);\n    if (lru.has(key)) { hit += 1; lru.delete(key); lru.set(key, 1); continue; }\n    while (lru.size && (lru.size + 1) * sizeMB > QUOTA) {\n      lru.delete(lru.keys().next().value); evict += 1;\n    }\n    lru.set(key, 1);\n  }\n  return { hit, evict };\n}\n\nconsole.log(pad('keys', 6) + pad('620MB hit', 12) + pad('620MB evict', 13)\n  + pad('140MB hit', 12) + '140MB evict');\nfor (const n of [12, 16, 17, 24, 40]) {\n  const big = simulate(n, 620), small = simulate(n, 140);\n  console.log(pad(n, 6) + pad(big.hit, 12) + pad(big.evict, 13)\n    + pad(small.hit, 12) + small.evict);\n}\n// the same store with no ref dimension: 6 refs x 30 runs each\nfunction scope(refInKey) {\n  const store = new Map();\n  let hit = 0, cross = 0;\n  for (let t = 0; t < RUNS; t++) {\n    const ref = 'ref-' + Math.floor(t / 30);\n    const key = (refInKey ? ref + '/' : '') + 'lock-' + (t % 12);\n    if (store.has(key)) { hit += 1; if (store.get(key) !== ref) cross += 1; }\n    else store.set(key, ref);\n  }\n  return { hit, cross, entries: store.size };\n}\nconst noRef = scope(false), withRef = scope(true);\nconsole.log('');\nconsole.log('no ref:   hit ' + noRef.hit + ', cross-branch ' + noRef.cross + ', entries ' + noRef.entries);\nconsole.log('with ref: hit ' + withRef.hit + ', cross-branch ' + withRef.cross + ', entries ' + withRef.entries);\n// observed here: 620 MB holds 16 entries -> 17 keys give 0 hit and 164 evictions;\n// 140 MB holds 73 -> 40 keys still give 140 hits. Scope: 168 hit, 150 cross-branch.",
+      "codeLang": "javascript",
+      "tips": [
+        "先算 配额除以条目大小，再决定键有几个维度；16 到 17 的断崖在本地测不出来。",
+        "包管理器缓存比 node_modules 小 4.4 倍，同一份配额下能多留 57 条。",
+        "加 ref 维度会摊薄命中次数，但能挡住跨分支串版本；PR 只读是更便宜的等价物。"
+      ],
+      "pitfalls": [
+        "在 10GB 配额里塞 40 个 620MB 的 node_modules 键：一条都留不住，命中率 0。",
+        "以为加维度只是「更精确」：每加一维都在乘条目数，键一多缓存就等于没开。",
+        "自建对象存储不带 ref 维度：168 次命中里 150 次拿的是别的分支写的依赖。"
+      ]
+    },
+    {
+      "title": "三个真会犯的错误：装完还装、键里塞 run id、save 放错位置",
+      "body": "**坑一：恢复了 `node_modules`，后面还是照跑 `npm ci`。** 680 次命中、每次搬 620MB、34 秒，而 install 一次都没跳过：720 次 run 合计 91520 秒；正确做法是缓存包管理器存储（140MB、12 秒）加热安装（28 秒），合计 31000 秒。差额 1009 分钟每月，全是白搬。为什么容易犯：restore 的步骤和 install 的步骤常常是两个人加的，模板里两个都在；`npm ci` 不会告诉你「你没用上缓存」，它只会安安静静把恢复出来的目录删掉重装。\n\n**坑二：键里塞了 run_id 或构建时间戳。** 0 命中（720 次 run 一次都没有），84240 秒，比正确配置多 887 分钟。为什么容易犯：模板里常有人为了「强制刷新缓存」加一个 `${{ github.run_id }}`，加完确实每次都新——因为每次都是新键，缓存彻底失效，而流水线依然是绿的。这类错误最隐蔽的一点是：它把代码里那张表的 hit 列打成 0，但没有任何一步会失败。\n\n**坑三：save 步骤放在 install 之前（或 restore 之后立刻 save）。** 命中率 94.4%（680 / 720），实际省下 0 秒：键里存进去的是空目录或半截目录，而键不可覆盖，所以它永远不会自愈——8160 秒花在下载空缓存上。为什么容易犯：`actions/cache` 的 restore 与 save 在配置里是同一个 step，内部是「job 开始时恢复、job 结束时保存」，有人把它拆成两个显式步骤时，很容易把 save 挪到 install 前面，而那次 job 依然是绿的。\n\n三个坑的共同点：**它们都不会让 CI 变红。** 坑一变慢、坑二变慢、坑三看起来命中率很高——只有命中率曲线和「这个 key 存的到底是什么」能发现它们。所以构建缓存的验收不是「缓存开了」，而是「命中率对得上可命中上限、脏命中为 0、每条 cache 的内容与它的键一致」，三条同时成立才算数。",
+      "code": "// MODEL ONLY: three shop-floor cache mistakes in one 30-day window, no network.\n// Inputs: 24 runs/day = 720 runs, 40 lockfile keys, 10 GB quota, node_modules\n// 620 MB restore 34 s, package store 140 MB restore 12 s, cold install 95 s,\n// warm install 28 s, save 22 s. Run on node v24.14.0 with: node blockD.js\nconst RUNS = 720, HITS = 680;               // 680 of 720 runs find a cache entry\n\n// bug 1: restore node_modules, then run npm ci in the same job anyway\nconst BUG1 = RUNS * 95 + HITS * 34;         // install never skipped, 34 s added\nconst OK = HITS * 12 + HITS * 28 + (RUNS - HITS) * 95;   // store + warm install\nconsole.log('--- bug 1: restore node_modules, then npm ci anyway ---');\nconsole.log('restores ' + HITS + ' x 620 MB x 34 s; install still 95 s every run');\nconsole.log('CI seconds: ' + BUG1 + ' vs ' + OK + ', lost '\n  + ((BUG1 - OK) / 60).toFixed(0) + ' min');\n\n// bug 2: the run id (or a build timestamp) inside the key\nconst BUG2 = RUNS * (95 + 22);\nconsole.log('');\nconsole.log('--- bug 2: run id inside the key ---');\nconsole.log('hits 0 of ' + RUNS + ': every run installs cold and saves a new key');\nconsole.log('CI seconds: ' + BUG2 + ' vs ' + OK + ', lost '\n  + ((BUG2 - OK) / 60).toFixed(0) + ' min');\n\n// bug 3: the save step sits before install, so the key holds an empty directory\nconst EMPTY = HITS * 12;\nconsole.log('');\nconsole.log('--- bug 3: cache step before install ---');\nconsole.log('hit rate 94.4% (' + HITS + ' of ' + RUNS + '), seconds actually saved: 0');\nconsole.log('paid ' + EMPTY + ' s for empty restores; the key is immutable, it never heals');\n// observed here: bug 1 91520 vs 31000 s (1009 min), bug 2 84240 s (887 min),\n// bug 3 8160 s paid for nothing while the hit rate stays at 94.4%.",
+      "codeLang": "javascript",
+      "tips": [
+        "缓存包管理器存储而不是 node_modules，并确认 install 命令真的会复用恢复出来的那部分。",
+        "键里不要出现 run_id、时间戳、提交 SHA；要强制刷新就换键前缀。",
+        "确认 save 发生在 install 之后：键不可覆盖，写错一次就永久存了错的内容。"
+      ],
+      "pitfalls": [
+        "恢复 node_modules 之后仍跑 npm ci：命中率 94.4%，节省 0 秒，一个月白搬 1009 分钟。",
+        "用 run_id 强制刷新缓存：命中率归零，且没有任何一步会失败。",
+        "save 放在 install 之前，缓存里是空目录，键不可覆盖，永远不会自愈。"
+      ]
+    }
+  ]
+}

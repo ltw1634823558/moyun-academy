@@ -1,0 +1,83 @@
+{
+  "kp_id": "D7.4.004.001",
+  "sections": [
+    {
+      "title": "概念：制品不可变是什么、由哪几部分组成",
+      "body": "没有制品不可变这条约束时，「回滚到 1.4.2 之前那一版」这句话是无法执行的。运维在发布记录里写的是 `order-api@1.4.2`，仓库里 `1.4.2` 指向的却是一坨可被改写的字节：昨天有人为了修一个字段临时重推了一次同号制品。事故复盘要求回答「线上跑的二进制对应哪个 commit」，答案卡在第一环——你手里只有名字，没有身份。可判定的后果是三条：回滚目标不确定（同一指令在不同时间落到不同内容）、构建不可复现（同一把锁文件装出两种结果）、审计不可回答（补丁到底有没有进入线上，无法从记录判定）。\n\n最小构成只有三件东西，缺一件约束就失效。第一件是**坐标**，即「仓库 + 包名 + 版本号」这样的名字，例如 `registry.internal/order-api:1.4.2`；它负责被人类引用、被写进部署清单、被写进故障工单。第二件是**身份**，通常是对制品字节算出的摘要 digest（sha256 前 12 位就够人眼区分），例如 `a25a57d933a9`；它负责回答「这坨字节到底是哪一坨」，且只由内容决定，与谁上传、什么时候上传无关。第三件是**写入策略**，由仓库服务端在接收到第二次同坐标写入时返回 `409 ARTIFACT_IMMUTABLE` 并拒绝——这一件必须落在服务端，客户端的「我们约定不覆盖」不算构成要件，因为约定拦不住一个着急修 bug 的人。\n\n边界要划清：不可变约束的是**坐标到字节的映射函数必须是单射且只写一次**，它不管版本号怎么起名，也不管构建是否可复现。最容易混淆的有三个。其一，把 semver 规范当成不可变——semver 只规定「什么时候该加主版本号」，是人与人之间的约定，仓库不会因为它拒绝你。其二，把 tag 保护 / 分支保护当成不可变——那保护的是 git 引用，制品仓库里同号重推照样成功。其三，把「构建可复现」当成不可变——可复现说的是同一份源码两次构建出相同字节（本机实测：清单两次重跑都是 `a25a57d933a9`，改掉 `buildId` 就变成 `3b05cbeac734`），不可变说的是「发布之后不再变」。两者互补但不互相替代：构建不可复现的团队更需要不可变，因为每次构建的字节本来就不同，覆盖几乎必然发生。\n\n一个最小例子，读者可以在脑中跑完。`order-api` 的发布清单是 127 字节的 JSON，含 `version`、`buildId`、`deps` 三个字段。第一次发布写入 `1.4.2`，digest 为 `a25a57d933a9`；CI 因为重跑把 `buildId` 从 90112 改成 90113，清单 digest 变成 `3b05cbeac734`。如果仓库允许覆盖，`1.4.2` 这个名字背后就同时存在两坨字节：一台昨晚拉过镜像的机器手里是 `a25a57d933a9`，一台今早拉的是 `3b05cbeac734`，而两台机器的部署记录、监控面板、故障工单上写的都是 `1.4.2`。127 字节的差别里只有一个数字不同，排查时却要花掉一整个下午——这就是这条约束要消灭的东西。",
+      "tips": [
+        "坐标是给人看的名字，digest 是给机器验的身份；部署记录里两者都要写，只写名字等于放弃追溯。",
+        "判断一个仓库是不是真不可变，做个 30 秒实验：往已存在的版本号重推一次，看返回 201 还是 409。",
+        "构建不可复现不是不搞不可变的理由，恰恰相反——字节每次都不同，覆盖就必然发生。"
+      ],
+      "pitfalls": [
+        "把 tag 保护、分支保护当成制品不可变：那保护的是 git 引用，与制品仓库的写入策略无关。",
+        "把 semver 当成强制约束：仓库不校验语义，`1.4.2` 之后直接发 `1.10.0` 也没人拦。",
+        "只在客户端脚本里做「已存在就跳过」的检查，直连仓库的人可以完全绕开。"
+      ]
+    },
+    {
+      "title": "为什么坐标是名字、digest 才是身份：覆盖把身份从名字里抽走",
+      "body": "追溯链是一条四环的链：线上进程 -> 镜像 digest -> 构建记录（哪次 CI、哪个 commit）-> 源码。这条链上唯一不会说谎的环节是 digest，因为它是从字节算出来的（本机实测：127 字节清单算出 `a25a57d933a9`），改一个字段就变成 `3b05cbeac734`，不存在「悄悄相同」。版本号相反：它由人填写，写错了没人拦，写对了也可能被下一次上传改指向。\n\n覆盖动作真正摧毁的是第一环。日志、告警、工单里通常只写版本号（因为它短、好读、能背），很少有人写 digest。链条第一环一旦退化成「名字 -> 未知的某一坨字节」，后面三环全部作废：你无法把线上二进制对回 commit，也就无法把 bug 定位到某次改动。这不是「少了一份文档」，而是**当你需要它的时候它已经不存在了**：覆盖是破坏性的，旧字节没有留底，事后补不回来。\n\n不这样设计会怎样？反例是「靠人自觉」的私有仓库：允许覆盖，靠 code review 和群公告约束。它在团队 5 个人时能撑住，在 50 个人、每天 200 次发布时必然破。原因不是纪律差，而是覆盖这个动作**在操作者眼里是成功的**：上传返回 201，进度条走完，没有任何警告，成本被推迟到几周后的一次排查里，而那时没人会把两件事联系起来。\n\n那为什么不是「一律不删」？因为不可变的成本是存储线性增长，必须配保留策略。但要注意删除与覆盖不是一回事：删除会让回滚目标 404，这是个显式的、当场能发现的失败；覆盖会让回滚目标指向错误内容，这是个隐式的、几周后才发现的失败。工程上宁可要前者，因为显式失败会立刻触发修流程，隐式失败只会被当成玄学。代码块演示这条链的第一环怎么断：同一个 version 重跑构建，digest 前 12 位从 `a25a57d933a9` 变成 `3b05cbeac734`。",
+      "code": "// 制品的身份 = 字节的 sha256；版本号只是指向那坨字节的名字。\n// 本机实测（node v24 / win32）：同一个 version 重新构建一次，digest 前 12 位全变。\nconst crypto = require('node:crypto');\n\nconst sha = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 12);\n\n// 一次构建的产物清单：version 不变，buildId / builtAt 变了（CI 又跑了一遍）\nconst manifest = (buildId, builtAt) => JSON.stringify({\n  name: 'order-api',\n  version: '1.4.2',\n  buildId,\n  builtAt,\n  deps: { pg: '8.11.3', redis: '4.6.13' },\n});\n\nconst round1 = manifest(90112, '2026-11-30T02:10:44Z');\nconst round2 = manifest(90112, '2026-11-30T02:10:44Z');\nconst round3 = manifest(90113, '2026-11-30T09:31:02Z');\n\nconst rows = [\n  ['round1 CI first', round1],\n  ['round2 CI rerun', round2],\n  ['round3 buildId +1', round3],\n];\n\nconsole.log('bytes per manifest =', Buffer.byteLength(round1), 'chars =', round1.length);\nfor (const [label, body] of rows) {\n  console.log(label.padEnd(20), '-> digest', sha(body));\n}\nconsole.log('round1 === round2 :', round1 === round2 ? '[OK] same bytes' : 'FAIL');\nconsole.log('round1 === round3 :', round1 === round3 ? '[OK] same bytes' : 'FAIL differ');\nconsole.log('tag 相同、digest 不同 ->', sha(round1) !== sha(round3)\n  ? '[FAIL] one tag now maps to two contents'\n  : '[OK] stable');",
+      "codeLang": "javascript",
+      "tips": [
+        "部署清单和工单里写 `order-api@1.4.2#a25a57d933a9`，一个字符串同时钉住名字和身份。",
+        "抄 digest 只抄前 12 位够人眼比对；完整 64 位交给机器校验，别指望人读。",
+        "追溯链最脆弱的一环是「日志里只记版本号」，改这个习惯比改仓库策略更便宜也更有效。"
+      ],
+      "pitfalls": [
+        "以为「提交信息写得很规范」就等于可追溯：记录再全，名字指向的字节变了也对不上。",
+        "把 digest 当成构建号之类的辅助信息，可有可无地记在备注里。",
+        "以为删除和覆盖是两件事：删除后重发同号，效果与覆盖等价。"
+      ]
+    },
+    {
+      "title": "不这样会怎样：两个使用方在不同时间拿到不同内容，却都记成同一版本",
+      "body": "场景非常具体。一位使用方在 09:00 拉 `order-api@1.4.2`，得到 digest `990322bac583`、47 字节；14:00 有人「顺手修了个字段」重推同号，第二位使用方拉到 `36a61e82e4ec`、48 字节。两边记录的坐标完全一样，字节只差 1 个。这类分裂有几个可判定的症状：CI 在 A 机器绿、在 B 机器红；「我本地是好的」；重装依赖不能修复（因为按坐标取，取到的还是「当前那个」）；以及最糟的一种——补丁到底生效没有，无法判定，因为打过补丁的和没打补丁的都报 1.4.2。\n\n对依赖解析来说问题会放大。锁文件钉的是坐标加内容摘要，但不少生态的锁文件只钉坐标（钉了摘要的又常因镜像不同而校验失败）。前者在两个时间点解析出不同依赖树，后者直接报 integrity 校验失败——两种都是「同一份锁文件装不出同一套东西」。这类故障还有一个恶劣性质：它在单人机器上几乎永远复现不出来，只在换机器、换时间、换网络时才出现。\n\nCDN 与多级镜像让分裂更隐蔽。制品被缓存到多个边缘节点，覆盖之后有的节点缓存失效拿到新字节，有的还在发旧字节，于是同一个版本号在同一个机房里同时存在两种行为。复现条件变成「命中了同一个缓存节点」，而命中本身又是随机的，于是这个 bug 看起来像间歇性抽风。正确做法不是「覆盖后清一次所有缓存」，而是根本不覆盖：发 `1.4.3`，两个坐标各自对应一坨永久字节，缓存分裂也就无从发生。\n\n还有一层后果在信任层面：一旦团队知道「同名可能是新内容」，所有基于版本号的结论都要打折扣——性能对比不再可信（两次压测可能跑的不是同一份二进制）、安全公告不再可信（「1.4.2 已修复」盖不住所有 1.4.2）、A/B 实验不再可信（两组流量可能拿到不同实现）。修复这些信任的成本，远高于当初省下的那一次改版本号。",
+      "code": "// 可变仓库 = 一张能被改写的字典；使用方拿到的是「拉取那一刻」的字节。\nconst crypto = require('node:crypto');\nconst sha = (s) => crypto.createHash('sha256').update(s).digest('hex');\n\nconst registry = new Map();          // 坐标 -> 字节，允许覆盖\nconst writes = [];\nfunction publish(coord, body, note) {\n  const existed = registry.has(coord);\n  registry.set(coord, body);\n  writes.push({ coord, note, existed, digest: sha(body).slice(0, 12) });\n  return existed;\n}\nfunction pull(coord, who) {\n  const body = registry.get(coord) ?? '';\n  return { who, coord, digest: sha(body).slice(0, 12), bytes: body.length };\n}\n\nconst v1 = JSON.stringify({ version: '1.4.2', bug: 'OPEN', payload: 1024 });\nconst v1hot = JSON.stringify({ version: '1.4.2', bug: 'FIXED', payload: 1024 });\n\npublish('order-api@1.4.2', v1, 'first publish');\nconst a = pull('order-api@1.4.2', 'consumer-A 09:00');\npublish('order-api@1.4.2', v1hot, 're-publish hotfix');\nconst b = pull('order-api@1.4.2', 'consumer-B 14:00');\n\nfor (const r of [a, b]) {\n  console.log(r.who.padEnd(18), r.coord, '-> digest', r.digest, 'bytes', r.bytes);\n}\nconsole.log('两位使用方记录的版本号相同 :', a.coord === b.coord ? '[OK] same coord' : 'FAIL');\nconsole.log('两位使用方拿到的字节相同 :', a.digest === b.digest ? '[OK]' : '[FAIL] same version, different bytes');\nconsole.log('该坐标被写入次数:', writes.length, '其中覆盖:', writes.filter(w => w.existed).length);\nconsole.log('锁文件只能钉住一个 digest, 另一个从此没有坐标:', a.digest, 'vs', b.digest);",
+      "codeLang": "javascript",
+      "tips": [
+        "出现「同样版本、两台机器行为不同」时，第一步比 digest，而不是重装依赖或清缓存。",
+        "锁文件要同时记坐标和内容摘要，并在安装时校验；只记坐标等于把可变性引进构建。",
+        "镜像仓库、代理仓库也要设成拒绝覆盖，否则上游的不可变会被下游一层抹掉。"
+      ],
+      "pitfalls": [
+        "以为清一次 CDN 缓存就能修好，实际只修好了当前命中的那个节点。",
+        "用「删掉 node_modules 重装」排查，把真正的字节差异掩盖成环境问题。",
+        "把补丁重推到同号上然后汇报已修复，而一半机器还跑着旧字节。"
+      ]
+    },
+    {
+      "title": "什么时候「可移动」是刚需：别名与实体分离，而不是允许覆盖",
+      "body": "确实存在需要「名字不变、内容要变」的场景：`latest` / `stable` / `nightly` 通道、灰度发布、本地开发指向最新快照。把这些需求当成「所以要允许覆盖」是错的推理；正确解法是把**名字**与**实体**分成两层：实体（digest -> 字节）只写一次、永远只增；别名（`stable` -> digest）可以自由移动。\n\n本机实测：推 3 个版本进只增存储，得到 3 个 digest（`3d62405f6f0f`、`8fddac9c0060`、`d08f3ae87ac7`），`stable` 别名移动 3 次，从 null 一路指到 `d08f3ae87ac7`；移动过程中 3 个旧 digest 一个都没丢，任何时刻都能按 digest 取回。这就是「可移动」与「不可变」同时成立：别名负责方便，digest 负责追溯。两者职责不能互换——让别名承担追溯，历史就没了；让 digest 承担方便，人就得背 64 位十六进制。\n\n代价是纪律：部署清单里必须写 digest，不能只写 `stable`。只写别名的机器无法回答「我当时跑的是哪一版」，实测这一条判为 `[FAIL] alias 无历史`——这不是仓库的缺陷，是使用者主动放弃了追溯能力。同理，别名移动本身要留记录（谁、何时、从哪个 digest 到哪个），它是唯一的审计线索。\n\n另一个取舍反转点是「有没有第二个使用方」。单人内部脚本、生命周期只有几小时的临时快照，覆盖的收益（省事、省空间）大于风险；一旦有第二个团队或第二个 CI 拉它，判据立刻反转，必须转成不可变加新版本号。判断标准不是「这个仓库重要不重要」，而是「除我之外还有没有人按这个坐标取东西」。这也解释了为什么很多团队规模变大后突然开始痛：不是制品变重要了，是使用方从 1 个变成了 N 个。",
+      "code": "// 需要「可移动」的场合（latest / stable / nightly），让可变名字指向不可变实体。\nconst crypto = require('node:crypto');\nconst sha = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 12);\n\nconst blobs = new Map();    // digest -> 字节，只增不改\nconst aliases = new Map();  // 名字 -> digest，可移动\nconst moves = [];\n\nfunction push(body) {\n  const digest = sha(body);\n  blobs.set(digest, body);\n  return digest;\n}\nfunction point(alias, digest) {\n  const prev = aliases.get(alias);\n  aliases.set(alias, digest);\n  moves.push({ alias, from: prev ?? null, to: digest });\n  return prev;\n}\n\nconst d142 = push('{\"version\":\"1.4.2\",\"bug\":\"OPEN\"}');\nconst d143 = push('{\"version\":\"1.4.3\",\"bug\":\"FIXED\"}');\nconst d144 = push('{\"version\":\"1.4.4\",\"bug\":\"FIXED+perf\"}');\n\npoint('stable', d142);\npoint('stable', d143);\npoint('stable', d144);\n\nconsole.log('blobs 存档数:', blobs.size, '别名移动次数:', moves.length);\nfor (const m of moves) {\n  console.log('stable:', String(m.from).padEnd(13), '->', m.to);\n}\nconsole.log('stable 现在指向:', aliases.get('stable'), '内容', blobs.get(aliases.get('stable')));\nconsole.log('老版本仍可按 digest 取回:', blobs.has(d142) && blobs.has(d143) ? '[OK] ' + blobs.size + ' 个都可取' : 'FAIL');\nconsole.log('只靠 stable 部署的机器无法回答「当时跑的是哪版」:', aliases.get('stable') === d144 ? '[FAIL] alias 无历史' : '[OK]');",
+      "codeLang": "javascript",
+      "tips": [
+        "部署用 digest，别名只做默认值和人读展示；两者混用是回滚失效的最常见原因。",
+        "别名每次移动都记一条（谁、何时、从哪个 digest 到哪个），这是唯一的审计线索。",
+        "内部快照仓库可以宽松，但要显式写保留期，例如 7 天后自动清理，而不是靠人记得删。"
+      ],
+      "pitfalls": [
+        "把 `latest` 当版本号用，出事故时说「我们跑的一直是 latest」，等于承认没有版本概念。",
+        "以为给别名加了变更记录就等于不可变，底层实体仍然可被覆盖。",
+        "为省空间删旧版本再重发同号——回滚目标从「内容不对」变成「404 不存在」。"
+      ]
+    },
+    {
+      "title": "真实踩坑：三次都发生在「上传成功、没有报错」之后",
+      "body": "第一个错误：用可移动别名部署。流水线写 `deploy order-api:stable`，两次部署之间别名被移动过，两台机器的 digest 不同，而发布记录里两次都写着 `stable`。事后想回滚到「上一版」，你根本没有那个版本的坐标——别名已经指走了，剩下的只有一句「大概三天前那版」。\n\n第二个错误：hotfix 覆盖同版本号。理由通常是「就改一个字段，不值得发新版本」。实测后果：47 字节变 48 字节，digest 从 `990322bac583` 变成 `36a61e82e4ec`；已经缓存过的机器不会重下（缓存按坐标），于是「修好了」和「没修」在线上同时存在，而且两边都报 1.4.2。这个错误之所以高频，是因为修复动作本身完全成功，没有任何反馈提示你正在毁掉一个回滚点。\n\n第三个错误：为了省磁盘删掉旧版本，再发同号。仓库层面看是「删除 + 新建」，效果与覆盖等价：回滚目标从「内容不对」升级成「404 不存在」。这类操作常出现在季度清理、磁盘告警、仓库迁移之后，动机完全正当，破坏性却一样。\n\n不可变仓库的行为可以实测：同一坐标提交两次，第一次 201、第二次 `409 ARTIFACT_IMMUTABLE` 并回显已有 digest；5 次提交里接受 3 次、拒绝 2 次；而回滚 `1.4.2` 永远拿到 `79b9d2d2e8d7` 那 10 个字节。设计上的关键点在拒绝时**回显已有 digest**——它让上传者立刻看到「你要推的内容和已有内容不是一回事」，从而自己判断这是重复上传还是真冲突。只返回一个 409 而不带信息，人就会以为是网络问题然后反复重试。\n\n为什么这三种错误容易发生：共同点是**破坏发生在成功的路径上**。上传成功、部署成功、清理成功，每一步都绿，代价全部推迟到下一次需要追溯的时刻。而需要追溯的时刻，恰好是整个团队最没有余力的时候。",
+      "code": "// 不可变仓库：同一坐标只收第一次写入，之后一律 409；要换内容就发新版本号。\nconst crypto = require('node:crypto');\nconst sha = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 12);\n\nconst store = new Map();   // coord -> { digest, body }\nconst rejects = [];\n\nfunction publish(coord, body) {\n  if (store.has(coord)) {\n    const cur = store.get(coord);\n    rejects.push({ coord, want: sha(body), have: cur.digest, same: sha(body) === cur.digest });\n    return { status: 409, code: 'ARTIFACT_IMMUTABLE', coord, have: cur.digest };\n  }\n  store.set(coord, { digest: sha(body), body });\n  return { status: 201, coord, digest: sha(body) };\n}\n\nconst plan = [\n  ['order-api@1.4.1', 'body-141'],\n  ['order-api@1.4.2', 'body-142-a'],\n  ['order-api@1.4.2', 'body-142-b'],   // 想偷偷换掉同一个版本号\n  ['order-api@1.4.3', 'body-143'],\n  ['order-api@1.4.3', 'body-143-x'],   // 第二次覆盖尝试\n];\nfor (const [coord, body] of plan) {\n  const r = publish(coord, body);\n  console.log(String(r.status).padEnd(4), coord.padEnd(18), '->',\n    r.code ? r.code + ' (have ' + r.have + ')' : 'stored ' + r.digest);\n}\nconsole.log('[OK] 提交', plan.length, '次, 接受', store.size, '次, 拒绝', rejects.length, '次');\nconsole.log('被拒的都是「同坐标换内容」:', rejects.every(r => !r.same) ? '[OK]' : 'FAIL');\nconst back = store.get('order-api@1.4.2');\nconsole.log('回滚 order-api@1.4.2 ->', back.digest, 'bytes', back.body.length, '(永远是第一次那坨字节)');",
+      "codeLang": "javascript",
+      "tips": [
+        "拒绝覆盖的报错里必须回显已有 digest，否则上传者会以为是网络问题然后反复重试。",
+        "发布流水线在推送前后各取一次 digest，不一致就判失败并阻断后续步骤。",
+        "保留策略按「最近 N 个版本 + 所有被部署过的版本」来定，不要按时间一刀切。"
+      ],
+      "pitfalls": [
+        "把「重新构建并覆盖上去」当成回滚失败后的兜底手段，等于把事故变成两个。",
+        "用 --force、--allow-overwrite 之类开关临时绕过策略，且不留任何记录。",
+        "只在发布系统里做检查，仓库本身仍可写，任何直连仓库的人都能绕过去。"
+      ]
+    }
+  ]
+}

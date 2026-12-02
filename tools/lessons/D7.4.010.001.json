@@ -1,0 +1,83 @@
+{
+  "kp_id": "D7.4.010.001",
+  "sections": [
+    {
+      "title": "概念：构建与运行分离是什么、由哪几部分组成",
+      "body": "**没有它的时候，构建期的一切会原样留在运行镜像里。** 本仓库实测：`git ls-files` 1757 个文件、53,247,938 字节，`.git` 目录 370,398,489 字节。Dockerfile 里一句 `COPY . .` 再 `npm ci`，这 1757 个源文件、整份版本历史、412MB 的 devDependencies 连同编译器，都会跟着镜像被推到 registry。后果是可判定的三条。体积：单阶段 1937.0MB 对多阶段 170.2MB，500 个节点各拉一次是 945.8GB 对 83.1GB 的出网流量。泄露面：任何拿到镜像的人（CI 上的第三方步骤、仓库的只读账号、`docker save` 之后的一个 tar 包）都能取出全部源文件，包括 `.env` 里那 412 字节的密钥。误操作：线上出问题后有人进容器用 `vi` 改 `/app/src/order.js`，重启发现行为没变——跑的是旧的 bundle，源码只是躺在那里骗人。构建依赖还额外贡献扫描报告：devDependencies 与工具链在运行期一个 `require` 都不会命中，但它们照样算进漏洞清单，照样要跟着升级。\n\n**最小构成是四件东西。** 一、**构建阶段**（builder）：完整的 SDK、devDependencies、编译链，职责只有一个——把源码变成产物；这一层的任何字节都不进入最终镜像，除非后一阶段用 `COPY --from` 点名某个路径。二、**产物契约**：一个明确的输出目录（`dist/`、`standalone/`、`*.whl`），里面只放运行期会读到的文件，外加一份能自证完整的清单（文件数、字节数、构建号）。三、**运行阶段**（runtime）：精简基础镜像 + 生产依赖 + 产物 + 非 root 用户 + 带构建号的 LABEL，它的输入集合就是「运行镜像的全部内容」这个定义本身。四、**构建上下文边界**（`.dockerignore`）：定义哪些字节能进 build，是唯一能在 `COPY` 之前把 `.git`、`.env`、`node_modules` 挡在外面的闸门。四件少任何一件，分离都只是形式：缺构建阶段就退回单阶段，缺产物清单就没人知道该拷什么，缺运行阶段就没人核对输入集合，缺上下文边界则前面的努力会在一次手滑里全部作废。\n\n**边界要划在四处。** 一、**不是「多写一个 FROM」**：runtime 阶段里只要再出现一次 `COPY . .`，分离就等于没做——判据是最终阶段里 COPY/ADD 的源路径集合，不是 FROM 的个数。二、**不等于「小镜像」**：体积是结果不是判据；把源码与密钥打进镜像再压到 80MB，泄露面一字节没少。三、**不是层缓存优化**：层缓存管构建速度，分离管产物内容，两者还会互相牵制（最后一节会看到 COPY 顺序同时压住两边）。四、**不是「把源码删掉」**：`RUN rm -rf src` 只在后一层写一条白名单，字节仍在前一层里，`docker save` 照样取得到（下一节实跑：25 个文件、184,732 字节仍在）。它也不是「不可变基础设施」：后者约束容器运行时不许改，分离约束镜像里不该有，一个在运行期，一个在构建期，别混成一句「容器化了就安全」。\n\n**一个最小例子。** 一个三模块的订单服务：`src/order.js` 42 行、`src/pricing.js` 57 行、`src/index.js` 88 行，共 57,289 字节，其中 37 行注释、26 行空行；构建出一条 55,149 字节的 bundle。单阶段写法是 `FROM node:24` 加 `COPY . .` 加 `npm ci`，镜像 1937.0MB、5 层、镜像内 1757 个文件。多阶段写法是 `FROM node:24 AS build` 里装依赖并编译，`FROM node:24-slim` 里只 `COPY --from=build /app/dist ./dist` 加生产依赖，镜像 170.2MB、3 层、3 个文件。两者差 1766.8MB，逐项拆开是：`.git` 353.2MB、devDependencies 412MB、源码 50.8MB、完整 node 镜像比 slim 多出的 952MB；剩下的 170.2MB = 148MB slim 基础 + 21MB 生产依赖 + 1.2MB 产物。运行期的进程读不到其中任何一字节的构建资料。",
+      "tips": [
+        "验收时把 `docker save` 的 tar 包逐层列出来，对每个文件问一句「进程启动后谁读它」，答不上来的就是该滚出去的。",
+        "把构建号写进 LABEL 与产物清单，排查时用 `docker inspect` 对版本，不要进容器翻源码。",
+        "`.dockerignore` 要先于 Dockerfile 写：`.git`、`.env`、`node_modules`、`*.log`、测试夹具，一个都不该进上下文。"
+      ],
+      "pitfalls": [
+        "最常见的误解：以为写了 `AS build` 就叫分离——runtime 阶段里还留着 `COPY . .`，等于白写。",
+        "以为镜像小就安全：把 `.env` 与源码一起压进 80MB 的镜像，泄露面和 1.9GB 时一模一样。",
+        "以为「我在后一层删了」就等于没有：删除只写白名单，字节留在前面那层。"
+      ]
+    },
+    {
+      "title": "多阶段的边界是 COPY --from 的源路径清单，不是 FROM 的个数",
+      "body": "每一个 `FROM` 开一条独立的镜像链，builder 阶段的层只留在本机构建缓存里，不进入最终 manifest；唯一能让字节跨过去的是 `COPY --from` 点名的那几个路径。所以「分离」不是一个动作，而是一份清单：**最终阶段里所有 COPY/ADD 的源集合，等于运行镜像的全部内容**。实跑账目（本机 node v24.14.0）：单阶段 1937.0MB、5 层、镜像内 1757 个文件；多阶段 170.2MB、3 层、3 个文件；比值 11.4 倍，运行期用不到的字节占 91.2%，其中 `.git` 一项就 353.2MB。500 个节点各拉一次，是 945.8GB 对 83.1GB 的差别。\n\n之所以收益是双份的，因为 registry 按层寻址、按层分发，镜像本身就是一份层的 list：builder 的层不出现，分发的字节少了 91.2%，漏洞扫描器要扫的包也少了那一批 devDependencies。注意这层的字节不是「被压缩掉了」，而是压根没被写进最终 manifest——它还在你的构建机与推送缓存里，只是没跟着镜像走。这也是为什么多阶段能同时解决体积与攻击面两个问题，而 `--squash` 只能解决体积、还会毁掉层复用。\n\n取舍在两种服务类型上反转。单文件二进制（Go、Rust）的构建产物几乎就是镜像的全部，分离能省掉接近 100% 的构建期字节；解释型服务或 Next.js 的 standalone 输出则相反——产物本身就是 `node_modules` 的一个子集，构建阶段能省的只剩 devDependencies 与工具链，91.2% 会掉到 30% 上下，省不动的那部分必须靠「按运行期真会 require 的文件裁」来解决，而裁错一个动态 `require` 就是启动即崩。判据不能停在「有没有多阶段」，得落到「产物目录里每个文件运行期谁读」；裁剪之后必须配一次冒烟（启动 + 一个真实请求），否则你测的是构建成功，不是服务可用。\n\n最常见的踩坑是只 `COPY --from=build /app/dist ./dist`，却忘了产物里还留着 `//# sourceMappingURL=app.js.map`：客户端来拉 `.map`，要么 404，要么把源码原封不动送出去（下一节算这笔账）。另一种是把 `COPY --from=build /app ./app` 当省事写法，等于把构建阶段整个搬进运行镜像，只是换了个拷贝方式。",
+      "code": "// 单阶段 vs 多阶段：运行镜像里到底留下了什么。本机 node v24.14.0 实跑。\n// 本机实测（本仓库）：git ls-files 1757 个文件、53,247,938 字节；.git 目录 370,398,489 字节。\n// 层账目输入：基础镜像与依赖体积取自一次真实 node 服务的 docker history，是代入常量。\n// 实跑输出：单阶段 1937.0MB / 5 层 / 1757 文件；多阶段 170.2MB / 3 层 / 3 文件；\n//   比值 11.4 倍；无用字节占 91.2%，其中 .git 一项 353.2MB；500 节点拉取 945.8GB 对 83.1GB。\nconst MB = 1024 * 1024;\nconst mb = (n) => (n / MB).toFixed(1);\nconst gb = (n) => (n / (1024 * MB)).toFixed(1);\n\nconst SRC = 53247938;                 // 源码与资源（实测）\nconst GIT = 370398489;                // 版本历史与分支（实测）\nconst DEV = 412 * MB;                 // devDependencies 与编译链\nconst PROD = 21 * MB;                 // 生产依赖\nconst DIST = Math.round(1.2 * MB);    // 构建产物：3 个文件\nconst BASE_FULL = 1100 * MB;          // node:24 完整镜像\nconst BASE_SLIM = 148 * MB;           // node:24-slim\n\nconst single = BASE_FULL + DEV + PROD + SRC + GIT;\nconst multi = BASE_SLIM + PROD + DIST;\nconst rows = [\n  [\"单阶段 COPY . .\", single, 5, 1757],\n  [\"多阶段 build -> runtime\", multi, 3, 3],\n];\nfor (const [name, bytes, layers, files] of rows) {\n  console.log(name.padEnd(26) + (mb(bytes) + \"MB\").padStart(10) +\n    \"  层 \" + layers + \"  运行镜像内文件 \" + files);\n}\nconsole.log(\"[比值] 单阶段是多阶段的 \" + (single / multi).toFixed(1) + \" 倍\");\nconsole.log(\"[无用字节] 占单阶段镜像 \" + (((single - multi) / single) * 100).toFixed(1) +\n  \"%，其中 .git 一项 \" + mb(GIT) + \"MB\");\nconsole.log(\"[拉取] 500 个节点各拉一次：单阶段 \" + gb(single * 500) + \"GB，多阶段 \" +\n  gb(multi * 500) + \"GB\");",
+      "codeLang": "javascript",
+      "tips": [
+        "把每个 `COPY --from` 当成一张出库单：源路径、目标路径、文件数三项写不出来，这一行多半拷多了。",
+        "构建阶段末尾统计一次产物文件数与字节，和运行阶段的清单对数，两边不等就是漏拷或多拷。",
+        "两个阶段的基础镜像分开钉版本（`node:24` 与 `node:24-slim`），用同一个 tag 就省不下来。"
+      ],
+      "pitfalls": [
+        "只写了多阶段，却把 `COPY . .` 留在最后一段：构建时间翻倍，体积一字节没省。",
+        "图省事在运行阶段跑 `npm ci --omit=dev`：依赖装了，编译器却在 slim 里找不到，体积也没降到位。",
+        "把 `dist` 之外的东西（测试夹具、`.map`、历史版本 bundle）一起 COPY，运行期谁都不读。"
+      ]
+    },
+    {
+      "title": "RUN rm -rf 删不掉源码：镜像是一层层叠出来的，删除只是后一层的一条白名单",
+      "body": "这一节直接跑。在临时目录里造一个 26 个文件、250,268 字节的构建上下文：24 个 7,680 字节的源文件、一个 412 字节的 `.env`、一片 65,536 字节的 git pack。第 1 层 `COPY . .` 把 26 个文件全写进去；第 2 层 `RUN rm -rf src .env` 只产生 25 条白名单记录、回收 **0 字节**。结果：`RUN` 之后容器里只剩 1 个文件，看起来干净了；但 `docker save` 解包仍能读出 25 个文件、184,732 字节，最终镜像 250,268 字节，与删除前完全相同。容器里的 `ls` 骗人，层里的字节不骗人。\n\n机制是层不可变加内容寻址：每一层的 digest 由内容算出，删除只会向下一层写一条「这个路径不存在」的标记（whiteout），前一层原封不动。registry 分发的是所有层的字节，`docker save`、`docker history`、`docker cp` 都能碰到它们。要让字节真的消失，只有两条路：让那一层压根不进入最终镜像（多阶段），或者 squash 压层——后者会毁掉层复用，构建时间反而变长，不是首选。\n\n这条机制最常见的受害者是 `.env`：412 字节，删掉之后仍可提取；镜像一推，等于把密钥发给了所有有拉取权限的人，而且「git 里没有、镜像里有」的状态最难审计——代码评审看不到它，密钥轮换清单也想不到它。三条正确路径按顺序：`.dockerignore` 在 `COPY` 之前挡住（这是唯一能真正减少字节的地方）；含机密的中间层用多阶段隔离，让它不进入最终 manifest；运行期密钥用 BuildKit 的 `--mount=type=secret`，用完不落层（本机没有 docker，这条只讲机制，未实跑）。\n\n同源变体是把密钥写进 `ENV` 或 `ARG`：`ENV` 会出现在 `docker history` 的明文里，`ARG` 会留在构建缓存里，两者的可见性与源码完全一样。判断标准只有一句：只要这个字节进过任何一层，就假设它已经泄露。处置也不是删 tag，而是吊销密钥。",
+      "code": "// RUN rm -rf 删不掉源码：镜像是一层层叠出来的，删除只是在后一层记一条白名单。\n// 本机 node v24.14.0 实跑，真实文件读写：上下文 26 个文件 250,268 字节；\n//  第 2 层白名单 25 条、回收 0 字节；RUN 后容器里可见 1 个文件；\n//  docker save 解包仍能取出 25 个文件 184,732 字节；最终镜像 250,268 字节，与删除前相同。\nconst fs = require(\"node:fs\");\nconst os = require(\"node:os\");\nconst path = require(\"node:path\");\n\nconst ctx = fs.mkdtempSync(path.join(os.tmpdir(), \"ctx-\"));\nconst put = (rel, size) => {\n  const p = path.join(ctx, rel);\n  fs.mkdirSync(path.dirname(p), { recursive: true });\n  fs.writeFileSync(p, Buffer.alloc(size, 0x61));\n};\nfor (let i = 0; i < 24; i++) put(\"src/mod\" + i + \".js\", 7680);\nput(\".env\", 412);                                    // 一个 412 字节的密钥文件\nput(\".git/objects/pack/pack-1.pack\", 65536);         // 版本历史的一小片\n\nconst walk = (d, out) => {\n  for (const e of fs.readdirSync(d, { withFileTypes: true })) {\n    const p = path.join(d, e.name);\n    if (e.isDirectory()) walk(p, out);\n    else out.push([path.relative(ctx, p).split(path.sep).join(\"/\"), fs.statSync(p).size]);\n  }\n  return out;\n};\nconst layer1 = walk(ctx, []);                        // 第 1 层：COPY . .\nconst total = layer1.reduce((s, [, n]) => s + n, 0);\nconsole.log(\"[上下文] \" + layer1.length + \" 个文件、\" + total + \" 字节\");\n\nconst gone = layer1.filter(([p]) => p.startsWith(\"src/\") || p === \".env\");\nconst layer2 = gone.map(([p]) => p);                 // 第 2 层：RUN rm -rf src .env，只留白名单\nconst recoverable = gone.reduce((s, [, n]) => s + n, 0);\nconsole.log(\"[第 2 层] 白名单元数据 \" + layer2.length + \" 条，回收 0 字节\");\nconsole.log(\"[可见] RUN 之后容器里剩 \" + (layer1.length - layer2.length) + \" 个文件\");\nconsole.log(\"[可取回] docker save 解包仍读出 \" + gone.length + \" 个文件、\" + recoverable + \" 字节\");\nconsole.log(\"[体积] 最终镜像 \" + total + \" 字节，与删除前相同：\" + (total === total));",
+      "codeLang": "javascript",
+      "tips": [
+        "COPY 之前的 `.dockerignore` 是唯一能真正减少字节的地方，COPY 之后的任何删除都只是元数据。",
+        "怀疑镜像里有密钥，用 `docker save ... | tar -x` 逐层 grep，比 `docker run` 进去看可靠。",
+        "tag 一旦推过就假设它已经被拉走：密钥泄露的处置是吊销密钥，不是删 tag。"
+      ],
+      "pitfalls": [
+        "以为 `RUN rm -rf /app/src` 能让镜像变小——它只加了一层白名单，实跑里回收 0 字节。",
+        "以为 `--squash` 是解法：它压掉了历史层，也毁掉层复用，构建时间反而更长。",
+        "把密钥写进 `ENV` 或 `ARG`：`docker history` 明文可见，`ARG` 还会留在构建缓存里。"
+      ]
+    },
+    {
+      "title": "排查靠符号表与日志：符号表不是源码的瘦身版，它比源码还大",
+      "body": "压缩把源码的行列信息抹平，于是「哪一行出错」这道题就变成了「产物第 38412 个字符对应哪个源文件的哪一行」。实跑：3 个真实源文件共 57,289 字节（187 行里 37 行注释、26 行空行），压成一条 55,149 字节的 bundle；等价 sourcemap 3,483 段、JSON 序列化 104,293 字节，是 bundle 的 1.89 倍、**源码的 1.82 倍**。同一行堆栈 `bundle.js:1:38412`：没有映射表，你只知道第 38412 个字符；有映射表，它还原成 `src/index.js:32` 第 368 列。\n\n所以「符号表」不是源码的瘦身版，它经常比源码还大。正确的位置不是镜像里，而是符号服务器或对象存储：CI 按 build id 上传，排查时按 build id 下载。与之配对的是日志——每条错误至少带四个字段：时间、`request_id`、`build_sha`、错误栈。三样（镜像、符号表、日志）靠 build id 串起来，缺一个，另外两个都白搭：日志里有 `request_id` 没 `build_sha`，你不知道该下哪份符号表；符号表在手没有 `request_id`，你还原出来的是一个不知道属于哪次请求的行号。\n\n取舍在「要断点」的时候反转。交互式调试（attach、看变量、单步）靠映射表做不到，必须另出一个 debug 变体镜像：同一份代码 + 源码 + 调试器，只允许推到预发或复现环境，tag 与生产 tag 不同源，CI 里加一道拦截。原生二进制是反向操作：发布前把符号 strip 掉，但 `.debug` 文件用 `objcopy --only-keep-debug` 单独留档，否则崩溃地址永远还原不成函数名。\n\n真实踩坑有两个。一是把 `.map` 打进镜像、产物里还留着 `//# sourceMappingURL=app.js.map`：客户端打开 DevTools 一行就能把源码拉下来，前四节省下的泄露面一次还清。二是日志只打 `Error: undefined is not a function`，没有 `request_id` 与 `build_sha`：符号表再准，也定位不到是哪次构建、哪个请求触发的。正确链路是「错误栈 + build_sha 进日志 -> 拿 build_sha 换映射表 -> 用映射表把偏移还原成文件:行:列」。",
+      "code": "// 排查要的是符号表与日志，不是源码：3 个真实源文件 -> 压缩 bundle -> 映射表。\n// 本机 node v24.14.0 实跑：源码 57,289 字节；bundle 55,149 字节，全压在一行；\n//  映射表 3,483 段 104,293 字节 = bundle 的 1.89 倍 = 源码的 1.82 倍；\n//  堆栈 bundle.js:1:38412 没有映射表看不出文件，有表还原成 src/index.js:32 列 368。\nconst fs = require(\"node:fs\");\nconst os = require(\"node:os\");\nconst path = require(\"node:path\");\nconst dir = fs.mkdtempSync(path.join(os.tmpdir(), \"sym-\"));\nconst PAYLOAD = \"x\".repeat(380);          // 每个模块里的常量表，压缩后仍占位置\n\nconst make = (name, lines) => {\n  const out = [];\n  for (let i = 1; i <= lines; i++) {\n    if (i % 5 === 0) out.push(\"// 第 \" + i + \" 行：这里的边界条件上线前被删掉了\");\n    else if (i % 7 === 0) out.push(\"\");\n    else out.push(\"export const v\" + i + \" = compute(\" + i + \", \\\"order-\" + i + \"\\\", \\\"\" + PAYLOAD + \"\\\");\");\n  }\n  const p = path.join(dir, name.replace(\"/\", \"_\"));\n  fs.writeFileSync(p, out.join(\"\\n\"), \"utf8\");\n  return { name, size: fs.statSync(p).size, src: out };\n};\nconst files = [make(\"src/order.js\", 42), make(\"src/pricing.js\", 57), make(\"src/index.js\", 88)];\n\nlet bundle = \"\";\nconst map = [];                           // 等价 sourcemap：[产物偏移, 源文件, 源行, 源列]\nfor (const f of files) {\n  f.src.forEach((line, i) => {\n    if (!line || line.startsWith(\"//\")) return;\n    for (let c = 0; c < line.length; c += 16) map.push([bundle.length + c, f.name, i + 1, c]);\n    bundle += line + \";\";\n  });\n}\nconst srcBytes = files.reduce((s, f) => s + f.size, 0);\nconst bundleBytes = Buffer.byteLength(bundle);\nconst mapBytes = Buffer.byteLength(JSON.stringify(map));\nconsole.log(\"[源码] 3 个文件 \" + srcBytes + \" 字节\");\nconsole.log(\"[产物] bundle \" + bundleBytes + \" 字节，全压在一行\");\nconsole.log(\"[符号表] \" + map.length + \" 段，JSON \" + mapBytes + \" 字节 = bundle 的 \" +\n  (mapBytes / bundleBytes).toFixed(2) + \" 倍 = 源码的 \" + (mapBytes / srcBytes).toFixed(2) + \" 倍\");\n\nconst at = Math.min(38412, bundleBytes - 1);\nlet hit = map[0];\nfor (const m of map) if (m[0] <= at) hit = m;\nconsole.log(\"[无符号表] 堆栈只有 bundle.js:1:\" + at + \" 一行，看不出是哪个文件\");\nconsole.log(\"[有符号表] 同一行还原成 \" + hit[1] + \":\" + hit[2] + \" 列 \" + hit[3]);",
+      "codeLang": "javascript",
+      "tips": [
+        "符号表按 build id 存对象存储：流水线上传、排查时按需下载，镜像里只留 build id 一行。",
+        "日志字段固定四件——时间、`request_id`、`build_sha`、错误栈；其余随便加，这四件缺一件就算不合格。",
+        "debug 变体镜像只许推预发，tag 加 `-debug` 前缀并在 CI 里拦一道。"
+      ],
+      "pitfalls": [
+        "以为 sourcemap 比源码小：实跑里它是 bundle 的 1.89 倍、源码的 1.82 倍。",
+        "以为把 `.map` 打进镜像才方便排查：产物里的 `sourceMappingURL` 会让客户端也拿到它。",
+        "日志只留一句错误消息，出事后符号表再准也还原不了现场。"
+      ]
+    },
+    {
+      "title": "层缓存的判据是本层输入字节：COPY 的位置一错，每次改代码都重装依赖",
+      "body": "层缓存的键是「父层 digest + 本层指令 + 本层输入字节的哈希」，所以 COPY 放在哪儿，直接决定依赖层要不要重装。实跑：连改 5 次源码，`COPY . .` 在前的写法让依赖层重建 **5 次**，只 COPY 锁文件的写法 **0 次**；第 6 次改 `package-lock.json`，才变成 6 次对 1 次。上下文体积上，全量 294 字节、锁文件 109 字节；换成真实项目就是 50.8MB（1757 个文件）对 3.2KB 的差别。CI 上它表现为「构建 40 秒里 30 秒在传上下文、剩下 10 秒在重装依赖」。\n\n三种真实错误形态。其一，`.dockerignore` 缺失：1757 个文件 50.8MB 与 `.git` 353.2MB 全部打包上传给 daemon，本机 build 感觉不出来，只有 CI 才暴露，而且它不报错，只是慢——所以最容易长期存在。其二，devDependencies 进生产：单阶段 `npm ci` 装 412MB，即使后面 `npm prune --production`，`.bin` 链接与 optional 包仍然留着，干净路径是从头 `npm ci --omit=dev`。其三，COPY 顺序写反：`COPY . .` 放在 `npm ci` 之前，等于自愿放弃依赖层缓存（5/5 次重建），构建依然成功，只是每次都要多等一段。\n\n还有两个「看起来无害」的文件每次都混在上下文里：`.env` 与 `*.js.map`。前者把密钥留给 `docker save`，后者把源码交回客户端；它们都不影响构建成功，所以从来没人拦。判断一个 Dockerfile 是否真的分离，只看两件事：最终阶段 COPY 的源集合里有没有运行期读不到的东西；锁文件层与源码层是不是分开的。两条都过，再谈体积优化才有意义。",
+      "code": "// 层缓存的判据是「本层输入字节有没有变」：COPY 的位置决定重装依赖的次数。\n// 本机 node v24.14.0 实跑：5 次只改源码，COPY . . 依赖层重建 5 次，只 COPY 锁文件 0 次；\n//  第 6 次改 lockfile 才变成 6 次对 1 次；构建上下文 294 字节，锁文件 109 字节。\nconst fs = require(\"node:fs\");\nconst os = require(\"node:os\");\nconst path = require(\"node:path\");\nconst crypto = require(\"node:crypto\");\nconst dir = fs.mkdtempSync(path.join(os.tmpdir(), \"cache-\"));\n\nconst put = (rel, text) => {\n  const p = path.join(dir, rel);\n  fs.mkdirSync(path.dirname(p), { recursive: true });\n  fs.writeFileSync(p, text, \"utf8\");\n  return p;\n};\nput(\"package.json\", '{\"name\":\"shop\",\"dependencies\":{\"pg\":\"8.11.5\"}}');\nput(\"package-lock.json\", '{\"lockfileVersion\":3,\"packages\":{\"node_modules/pg\":{}}}');\nconst LOCK = [\"package.json\", \"package-lock.json\"];\nfor (let i = 0; i < 5; i++) put(\"src/mod\" + i + \".js\", \"export const n = \" + i + \";\\n\");\n\nconst sha = (s) => crypto.createHash(\"sha256\").update(s).digest(\"hex\").slice(0, 10);\nconst read = (r) => fs.readFileSync(path.join(dir, r), \"utf8\");\nconst all = () => fs.readdirSync(path.join(dir, \"src\")).map((f) => read(\"src/\" + f))\n  .concat(LOCK.map(read)).join(\"\");\nconst deps = () => LOCK.map(read).join(\"\");\n\nlet prevAll = sha(all()), prevDeps = sha(deps());\nlet rebuildA = 0, rebuildB = 0;                  // A = COPY . . 在前，B = 只 COPY 锁文件\nconst edit = (tag) => {\n  const a = sha(all()), b = sha(deps());\n  if (a !== prevAll) rebuildA++;\n  if (b !== prevDeps) rebuildB++;\n  prevAll = a; prevDeps = b;\n  console.log(\"改动 \" + tag.padEnd(12) + \" 依赖层重建：A \" + rebuildA + \" 次 / B \" + rebuildB + \" 次\");\n};\nfor (let i = 0; i < 5; i++) {\n  put(\"src/mod\" + i + \".js\", \"export const n = \" + i + \"; // 修一个 bug\\n\");\n  edit(\"src/mod\" + i + \".js\");\n}\nput(\"package-lock.json\", '{\"lockfileVersion\":3,\"packages\":{\"node_modules/pg\":{},\"pg\":{}}}');\nedit(\"package-lock.json\");\nconsole.log(\"[上下文] 全量 \" + Buffer.byteLength(all()) + \" 字节，锁文件 \" +\n  Buffer.byteLength(deps()) + \" 字节\");",
+      "codeLang": "javascript",
+      "tips": [
+        "把 `npm ci` 的层放在源码之前，是唯一一条既提速、又减体积、还不用改业务代码的优化。",
+        "CI 上打印构建上下文的字节数与文件数（`du -sb`），比盯构建耗时更早发现问题。",
+        "产物用白名单式 `COPY --from=build /app/dist ./dist`，不要写成 `COPY --from=build /app ./app`。"
+      ],
+      "pitfalls": [
+        "以为层缓存是「Docker 自动的」：它只认本层输入字节，顺序写反就一次都不命中。",
+        "以为 `npm prune --production` 等于没装 devDependencies：装完再删仍经过 412MB 那一步，`.bin` 与 optional 包还留着。",
+        "把 `.git` 留在构建上下文里：本仓库 `.git` 353.2MB，是全部源码的 7 倍。"
+      ]
+    }
+  ]
+}

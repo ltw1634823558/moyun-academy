@@ -1,0 +1,82 @@
+{
+  "kp_id": "D7.4.001.001",
+  "sections": [
+    {
+      "title": "概念：构建可复现性是什么、由哪几部分组成",
+      "body": "**它解决什么问题：两次构建对不上，问题就只能靠猜。** 团队发了 v1.4.2，用户报偶发崩溃，开发者拿同一份 tag 在本地重新构建，跑一万次都复现不出来。这时手上其实没有可用的动作：你没法说「产物 A 与产物 B 的差别只来自那次提交」，因为两次构建之间还夹着时钟、目录路径、依赖解析三样不写进源码的东西。可判定后果是三条：其一，对两份产物做 diff，差异行数不为 0，而这些差异与提交无关，二分定位的第一步就断了；其二，产物的 sha256 不能当发布指纹——同一个 tag 两次发布得到两个哈希，回滚时不知道该退回哪一份；其三，内容寻址缓存与签名体系失效，缓存键每次都不同、命中率归零，签名也只能证明「这是某台机器构建的」，证明不了「这等于那份源码」。可复现性把这三条恢复成可判定：同一份源码、同一组锁定依赖、同一套构建参数，两次构建的产物逐字节相等；只要不相等，差异必然落在输入清单里某个可命名的项上。\n\n**最小构成是四件，缺一件判据就塌。** 一、**输入清单**：源码树的每个文件（内容加相对路径）、依赖的确切版本（锁文件，不是 ^1.2.3 这样的范围）、构建参数（编译器与运行时版本、优化级别、NODE_ENV）。它必须是可枚举的字符串集合——「当前目录下有什么」不算清单，因为那本身就是环境。二、**归一化**：把与语义无关的字节抹平，时间戳、绝对路径、uid/gid、locale、目录枚举顺序。它同时决定「哪些差异允许忽略」和「哪些真实差异会被一起掩盖」，所以每抹一处都要能说出理由，抹多了比不抹更危险。三、**确定性构建过程**：同样的输入不得引入新的随机源，并行任务的产出要按固定键排序后再写出，临时目录名、Math.random、Date.now 都不能进产物字节。四、**比对与记录**：两次构建各算一次哈希并逐字节比较，同时把「谁构建、用什么输入、什么时候」记在产物之外的归属清单里，供事后审计。前三件保证「同输入同产物」，第四件把这件事变成可执行的检查，而不是口号。\n\n**边界要划在三处。** 一、**可复现不等于确定性**：确定性只说「同一台机器、同一个进程，同样的输入给同样的输出」，可复现说的是「跨机器、跨用户、跨时间也成立」——后者把环境也当成输入，要求更严。二、**可复现不等于幂等**：幂等讲重复执行不改变状态，而构建每次都要写产物，本来就在改变状态，拿幂等描述构建只会把讨论带偏。三、**可复现不等于依赖可重复安装**：npm ci 只保证装出来的树与锁文件一致；锁文件没提交、postinstall 里下载平台相关的二进制、registry 上被覆盖的旧版本，都会让「装」这一步先分叉，装都装不一样，构建更不可能一样。依赖可重复只是可复现的前置条件，不是可复现本身。\n\n**最小例子。** 三个源文件（a.js、b.js、c.css），一个产出 151 字节产物的最小打包器：把文件名、时间、正文按目录枚举顺序拼成字节流，取 sha256 前 8 位当指纹。同一组参数构建两次，指纹都是 8861e321；把时钟加 1 秒，指纹变成 8332ac72；时区从 UTC 换成 Asia/Shanghai，ca546a3d；只把目录枚举顺序反过来，14d2134d。5 次构建出现 4 种指纹——只有前两次能比对，后三次各自成了一份「新产物」。而这三次改动里，源码一个字节都没变。",
+      "tips": [
+        "先问「要比的是什么」：产物字节、依赖树、构建脚本，三者判据不同，混在一起谈永远谈不清。",
+        "把归一化写进构建脚本本身，不要写在 CI 的 shell 里；写在 shell 里等于只有 CI 可复现，本地照样分叉。",
+        "复现失败时先算「差异落在哪个字段」：时钟、路径、顺序三选一，比盲改脚本快得多。"
+      ],
+      "pitfalls": [
+        "把「同一台机器跑两次一样」当成可复现——这只是确定性，换台机器第一次就翻车。",
+        "把 docker build 当作可复现的保证：镜像层里同样有时间戳、apt 源快照与 latest 标签。"
+      ]
+    },
+    {
+      "title": "151 字节的产物里只有 35 字节来自源码：三个可变源逐个盘点",
+      "body": "**指纹只对字节敏感，而字节流里坐着三样不写在源码里的东西。** 上面的打包器把「时间、时区、枚举顺序」直接拼进了产物头部，于是 151 字节的产物里真正来自源码的只有 35 字节，另外 116 字节是元数据，占 76.8%。sha256 的雪崩性意味着改动任何一位，输出 256 位里约一半会翻转——不是「稍微不同」，而是再也对不上。实测：同参构建两次都是 8861e321；时钟只加 1 秒，8332ac72；时区从 UTC 换成 Asia/Shanghai，ca546a3d；只把 a.js、b.js、c.css 的枚举顺序反过来，14d2134d。5 次构建 4 种指纹，源码一个字节没动。三类源各自难在哪：时钟类（Date.now()、文件 mtime、toISOString）在本地连跑两次常常落在同一秒内，看不出来；环境类（绝对路径 /build/runner-7 与 /home/ci/work、uid 1000 与 1001、locale 影响排序、NODE_ENV）在开发机恒定，只有换机器才暴露；顺序类（readdir 返回顺序、Object.keys 插入顺序、并行任务完成顺序）在同一文件系统上稳定，换到容器层就变。取舍上有一条分界：只对「源文件内容」做哈希（内容寻址）能让缓存键稳定，但它丢掉了文件模式、符号链接、换行符规范化这些同样影响产物语义的信息；反过来把整棵目录树按字节归档最保真，却把 mtime 与路径一起卷了进去。工程上的做法是两者都要——内容寻址算缓存键，规范化归档算发布指纹，别拿一个值当两种用途。",
+      "code": "// 一个最小打包器：3 个源文件按目录顺序拼成一份产物，取 sha256 前 8 位当指纹。\n// 本机 node v24.14.0 实测（下文数字皆来自本次运行）。\nconst crypto = require(\"node:crypto\");\n\nconst FILES = { \"a.js\": \"let x = 1;\\n\", \"b.js\": \"let y = 2;\\n\", \"c.css\": \"a{color:red}\\n\" };\nconst NAMES = Object.keys(FILES);          // 插入顺序 = 目录读到的顺序\n\nfunction pack(cfg) {\n  const head = \"MTIME=\" + cfg.mtime + \";TZ=\" + cfg.tz + \";ORDER=\" + cfg.order.join(\",\") + \"\\n\";\n  const body = cfg.order.map(function (n) {\n    return \"== \" + n + \" @\" + cfg.mtime + \" ==\\n\" + FILES[n];\n  }).join(\"\");\n  return head + body;\n}\nconst fp = (s) => crypto.createHash(\"sha256\").update(s).digest(\"hex\").slice(0, 8);\n\nconst base = { order: NAMES, mtime: 1700000000, tz: \"UTC\" };\nconst builds = [\n  [\"第 1 次 同参\", base],\n  [\"第 2 次 同参\", base],\n  [\"时钟 +1 秒\", Object.assign({}, base, { mtime: 1700000001 })],\n  [\"TZ 换上海\", Object.assign({}, base, { tz: \"Asia/Shanghai\" })],\n  [\"目录只读逆序\", Object.assign({}, base, { order: NAMES.slice().reverse() })],\n];\nconst seen = new Map();\nfor (const item of builds) {\n  const h = fp(pack(item[1]));\n  const first = seen.get(h);\n  console.log(item[0].padEnd(12, \" \") + \" \" + h + (first ? \" [SAME] <- \" + first : \" [NEW]\"));\n  if (!first) seen.set(h, item[0]);\n}\nconst srcBytes = NAMES.reduce((n, k) => n + Buffer.byteLength(FILES[k]), 0);\nconsole.log(\"源码 \" + srcBytes + \" 字节占 \" + (srcBytes / Buffer.byteLength(pack(base)) * 100).toFixed(1) +\n  \"%，元数据 \" + (Buffer.byteLength(pack(base)) - srcBytes) + \" 字节占 \" +\n  ((1 - srcBytes / Buffer.byteLength(pack(base))) * 100).toFixed(1) + \"%\");\nconsole.log(\"产物 \" + Buffer.byteLength(pack(base)) + \" 字节 / 源 \" + NAMES.length +\n  \" 个 / 5 次构建里指纹取值 \" + seen.size + \" 种\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "把可变源列成清单贴在构建脚本顶部：clock、cwd、uid、locale、order、env，逐条标注怎么抹掉。",
+        "本地看不出问题时，把项目换到一个绝对路径长度不同的目录再构建一次，路径类差异立刻显形。",
+        "内容哈希适合当缓存键，规范化归档适合当发布指纹，两者别用同一个值。"
+      ],
+      "pitfalls": [
+        "以为「代码没改，产物就不会变」——实测 151 字节里 116 字节是元数据，占 76.8%。",
+        "把 NODE_ENV 只当运行期变量：多数打包器在构建期就把它折进产物，两个值两个产物。",
+        "用 Date.now() 生成构建号写进 banner——banner 也是产物字节。"
+      ]
+    },
+    {
+      "title": "丢三个字段就把两份 114 字节产物并成一份：归一化是投影，判据画在字节上",
+      "body": "**归一化是一次有损投影，判据必须画在投影之后的字节上。** 同一份内容，机器 A 与机器 B 各构建一次：A 的工作目录是 /build/runner-7（15 字符），uid 1000，mtime 1700000000；B 是 /home/ci/work（13 字符），uid 1001，mtime 差 2 秒。按原始写法归档，两份产物各 114 字节，哈希 4d827815 与 bcdb42e2，不等；把 cwd、uid、mtime 三个字段丢掉、按文件名排序后重新拼，两份都变成 51 字节、哈希都是 62a49c0d，相等。这三个字段没有一个是「构建的结果」，它们只记录「构建发生在哪里、什么时候」——这正是归一化的判据：只抹掉不承载语义的字段。投影有损，所以边界要清楚：抹掉 mtime 是对的，抹掉文件权限位就错了（可执行位改变产物行为）；抹掉路径前缀是对的，抹掉路径里的包名就错了；按平台把大小写归一（macOS 与 Windows 不区分）会掩盖「两个文件只差大小写」这种真实 bug。判定线也只有一条：两次构建的产物逐字节相等，不是文件数相等、不是总字节数相等、不是 diff 只差时间戳行。跨机判定的成本要算清：至少两台不同 runner，一次构建 90 秒，那么「先证明确实可复现」的最小代价是两次构建加一次归档传输；把矩阵扩到 3 个平台成本乘 3，收益是从此能声明「这个 tag 的产物等于这份源码」。反转发生在调试现场：线上崩溃要还原构建现场时，原始归档（含 cwd、uid、时间）反而是证据，不能丢——正确做法是原始归档留档、规范化产物发版，两者用同一个 commit 关联。",
+      "code": "// 同一份内容，两种归档写法：原始写法带工作目录、uid、mtime；规范化只留\n// 名字排序 + 正文 + 固定 0 时间。本机 node v24.14.0 实测。\nconst crypto = require(\"node:crypto\");\n\nconst SRC = [\n  { name: \"b.js\", body: \"let y = 2;\\n\" },\n  { name: \"a.js\", body: \"let x = 1;\\n\" },\n  { name: \"c.css\", body: \"a{color:red}\\n\" },\n];\nconst sha = (s) => crypto.createHash(\"sha256\").update(s).digest(\"hex\").slice(0, 8);\n\nfunction rawArchive(entries, ctx) {\n  let out = \"PATH=\" + ctx.cwd + \";UID=\" + ctx.uid + \"\\n\";\n  for (const e of entries) out += e.name + \"|\" + e.mtime + \"|\" + e.body;\n  return out;\n}\nfunction canonical(entries) {\n  const sorted = entries.slice().sort((x, y) => (x.name < y.name ? -1 : 1));\n  return sorted.map((e) => e.name + \"|\" + e.body).join(\"\");\n}\nconst ctxA = { cwd: \"/build/runner-7\", uid: 1000 };\nconst ctxB = { cwd: \"/home/ci/work\", uid: 1001 };\nconst buildA = SRC.map((e) => ({ name: e.name, body: e.body, mtime: 1700000000 }));\nconst buildB = SRC.map((e) => ({ name: e.name, body: e.body, mtime: 1700000002 }));\n\nconst raw = [sha(rawArchive(buildA, ctxA)), sha(rawArchive(buildB, ctxB))];\nconst can = [sha(canonical(buildA)), sha(canonical(buildB))];\nconsole.log(\"原始写法  \" + raw.join(\" \") + (raw[0] === raw[1] ? \" [SAME]\" : \" [DIFF]\"));\nconsole.log(\"规范化    \" + can.join(\" \") + (can[0] === can[1] ? \" [SAME]\" : \" [DIFF]\"));\nconsole.log(\"原始产物 \" + Buffer.byteLength(rawArchive(buildA, ctxA)) +\n  \" 字节，规范化 \" + Buffer.byteLength(canonical(buildA)) + \" 字节\");\nconsole.log(\"两次构建的差别：cwd \" + ctxA.cwd.length + \"->\" + ctxB.cwd.length + \" 字符、uid \" +\n  ctxA.uid + \"->\" + ctxB.uid + \"、mtime 差 2 秒\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "归一化函数与产出函数分开写：一个负责生成字节，一个负责抹字段，测试只需断言「同一输入两次投影相等」。",
+        "先跑同机两次，再跑跨机两次：同机不等说明过程里有随机源，跨机不等才是归一化不全。",
+        "被抹掉的字段另存一份原始归档，出事时它才是证据。"
+      ],
+      "pitfalls": [
+        "为了「更干净」把文件权限位也归一成 644，可执行脚本上线就 permission denied。",
+        "拿 diff -r 的退出码当判据：它只比内容，权限、时间、排列这些差异它看不见。",
+        "只比总字节数：两份内容完全不同的产物可以字节数一模一样。"
+      ]
+    },
+    {
+      "title": "可追溯与可复现不是二选一：把时间从产物里挪到产物旁边",
+      "body": "**时间必须进清单，但不能进产物字节。** 把 build info（commit、构建时刻、node 版本）直接拼在产物尾部，同一个 commit 构建两次相隔 42 秒，哈希从 b77ad376 变成 eb5da4fc——可追溯性拿到了，可复现性没了；把它拆成旁边的 buildinfo.json，产物 29 字节两次都是 a94468f1，两份 info 各 59 字节、只差 builtAt 一个字段，体积比 1:2.0。这不是「二选一」，而是「放在哪一层」：产物字节回答「这是什么」，归属清单回答「谁在哪构建的」。两者用产物哈希串起来——清单里记 artifact: a94468f1，审计时先验产物哈希，再读清单。反转发生在合规要求上：SLSA、in-toto 这类供应链规范要求 provenance 与产物绑定且可验证，做法是对「产物哈希 + 构建图」签名，而不是把时间戳塞回产物；一旦有人图省事把时间写进产物，签名照样能过，可复现性判据却永久失效。另一个反转是开发期的增量构建：本地要快，缓存键带时间戳能强制失效，这没问题，但这类产物绝不能当发布物——所以「哪种构建产物允许带时间」必须在流水线里用阶段区分，不能靠人记。还有一处细节：commit 短哈希进产物看似无害，工作区脏（dirty）时同一个 commit 会产出不同字节，清单里必须把 dirty 标记一起记下。",
+      "code": "// build info 塞进产物 vs 单独产出：同一个 commit 构建两次，看哈希等不等。\n// 本机 node v24.14.0 实测。\nconst crypto = require(\"node:crypto\");\nconst sha = (s) => crypto.createHash(\"sha256\").update(s).digest(\"hex\").slice(0, 8);\nconst CODE = \"export const add=(a,b)=>a+b;\\n\";\nconst commit = \"9f3c1a2\";\nconst times = [1700000000, 1700000042];         // 两次构建相隔 42 秒\n\nconst inlineArtifact = (t) => CODE + \"// build \" + commit + \" @\" + t + \"\\n\";\nconst plainArtifact = () => CODE;\nconst infoFile = (t) => JSON.stringify({ commit: commit, builtAt: t, node: \"v24.14.0\" });\n\nconst inlineHashes = times.map((t) => sha(inlineArtifact(t)));\nconst plainHashes = times.map(() => sha(plainArtifact()));\nconsole.log(\"塞进产物   \" + inlineHashes.join(\" \") + (inlineHashes[0] === inlineHashes[1] ? \" [SAME]\" : \" [DIFF]\"));\nconsole.log(\"单独 info  \" + plainHashes.join(\" \") + (plainHashes[0] === plainHashes[1] ? \" [SAME]\" : \" [DIFF]\"));\nconsole.log(\"产物 \" + Buffer.byteLength(plainArtifact()) + \" 字节；buildinfo \" +\n  Buffer.byteLength(infoFile(times[0])) + \" 字节；两者体积比 1:\" +\n  (Buffer.byteLength(infoFile(times[0])) / Buffer.byteLength(plainArtifact())).toFixed(1));\nconsole.log(\"归属比对 \" + (infoFile(times[0]) === infoFile(times[1]) ? \"一致\" : \"不同\" ) +\n  \"：commit 相同，builtAt 相差 \" + (times[1] - times[0]) + \" 秒\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "产物里只放确定性字节，buildinfo 里放 commit、时间、runner 与依赖树哈希。",
+        "清单里记产物哈希而不是产物路径：路径随 runner 变，哈希不变。",
+        "合规要求 provenance 时，签「产物哈希 + 构建图」，不要签含时间戳的产物本体。"
+      ],
+      "pitfalls": [
+        "把构建时间写进 version.json 再打进包，然后声称产物可复现。",
+        "把签名通过当成可复现：签名只证明来源，不证明字节能由源码重建。",
+        "commit 短哈希进产物却不记 dirty 标记，工作区脏时同一 commit 两个产物。"
+      ]
+    },
+    {
+      "title": "三个真会踩的坑：目录顺序、归档头时间、^ 版本范围",
+      "body": "**三个真错，都能在 500 字节以内复现。** 一、目录枚举顺序：两个目录的文件集合完全相同（a.js b.js c.css），只是一个返回 a.js,b.js,c.css、另一个返回 b.js,a.js,c.css，拼接后的哈希 247fba8c 与 583ab1d6。为什么容易犯：readdir 的顺序由目录项与哈希决定，本地开发机与容器的 overlayfs 层序不同，同一个人在本地跑一百次都看不出问题，第一次上 CI 就翻车。二、归档头的时间字段：512 字节的 tar 头里只有 mtime 那几位不同，实测 3 个字节、占比 0.59%，哈希照样全变。为什么容易犯：tar 与 zip 默认写当前时间，只有显式 --mtime 与 -X 才关掉；多数人以为「内容没变就不会变」。三、版本范围：^1.2.3 在没有锁文件时按安装时刻解析，今天装到 1.2.11，三周后 registry 多了 1.2.13 就装到 1.2.13，依赖树哈希 88421863 与 5a3f0821。为什么容易犯：本地 node_modules 一直在，不重装就不报错；锁文件被 .gitignore 或者被一次 npm install 覆盖，仓库里的「同一份代码」从来不是同一棵依赖树。三次判据全部不等（3/3）——这就是「同一 tag 两次发布两个哈希」的实际来源。三个坑的共同点是「本地稳定、换环境才炸」，所以复现检查必须跑在第二台机器上，跑在本机不算数。",
+      "code": "// 三个真会踩的坑，同一份内容构造两次构建对比。本机 node v24.14.0 实测。\nconst crypto = require(\"node:crypto\");\nconst sha = (s) => crypto.createHash(\"sha256\").update(s).digest(\"hex\").slice(0, 8);\n\n// 坑一：readdir 顺序。两个目录文件集合完全相同，只有返回顺序不同。\nconst a = [{ n: \"a.js\", b: \"A\" }, { n: \"b.js\", b: \"B\" }, { n: \"c.js\", b: \"C\" }];\nconst b = [{ n: \"b.js\", b: \"B\" }, { n: \"a.js\", b: \"A\" }, { n: \"c.js\", b: \"C\" }];\nconst names = (xs) => xs.map((e) => e.n).join(\",\");\nconst sortedNames = (xs) => xs.map((e) => e.n).sort().join(\",\");\nconst concat = (xs) => xs.map((e) => e.n + \":\" + e.b).join(\"|\");\nconst h1 = sha(concat(a)), h2 = sha(concat(b));\nconsole.log(\"坑一 文件集合同=\" + (sortedNames(a) === sortedNames(b)) + \" 顺序 \" + names(a) +\n  \" / \" + names(b) + \" 指纹 \" + h1 + \" / \" + h2 + (h1 === h2 ? \" [SAME]\" : \" [DIFF]\"));\n\n// 坑二：归档头里的 mtime 字段。头 512 字节，只有时间那几位不同。\nfunction header(mtime) {\n  return (\"a.js\" + \" \".repeat(16)).slice(0, 20) + \"0000644\" +\n    String(mtime).padStart(12, \"0\") + \"0\".repeat(473);\n}\nconst t1 = 1700000000, t2 = 1700042600;\nconst g1 = header(t1), g2 = header(t2);\nlet diff = 0;\nfor (let i = 0; i < g1.length; i++) if (g1[i] !== g2[i]) diff++;\nconsole.log(\"坑二 头 \" + g1.length + \" 字节，不同 \" + diff + \" 字节，占比 \" +\n  (diff / g1.length * 100).toFixed(2) + \"%，指纹 \" + (sha(g1) === sha(g2) ? \"[SAME]\" : \"[DIFF]\"));\n\n// 坑三：没 lockfile 时 ^1.2.3 在两次安装之间解析到不同版本。\nconst known = [\"1.2.3\", \"1.2.7\", \"1.2.11\"];\nconst pick = (list) => list[list.length - 1];\nconst today = pick(known), later = pick(known.concat([\"1.2.13\"]));\nconst t3a = sha(\"dep@\" + today), t3b = sha(\"dep@\" + later);\nconsole.log(\"坑三 ^1.2.3 今天=\" + today + \" 三周后=\" + later + \" 树指纹 \" + t3a +\n  \" / \" + t3b + (t3a === t3b ? \" [SAME]\" : \" [DIFF]\"));\nconsole.log(\"三次判据全部不等： \" + [h1 === h2, sha(g1) === sha(g2), t3a === t3b]\n  .filter((x) => !x).length + \" / 3\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "CI 里做的第一件事是把 readdir 的结果排序，第二件是给归档加 --mtime 与 -X。",
+        "锁文件必须进仓库，还原用 npm ci 而不是 npm install。",
+        "复现检查放在构建后置步骤：两次构建、两个 runner、比哈希，不等就阻断发布。"
+      ],
+      "pitfalls": [
+        "以为构建脚本里没有 Date.now() 就安全：依赖包自己的 postinstall 也会写时间。",
+        "相信 tar 的 --mtime 就够了：gzip 头里还有 MTIME 字段，还要加 -n。",
+        "只在 Linux runner 之间验证可复现，Windows 的 CRLF 与路径大小写一进来就分叉。"
+      ]
+    }
+  ]
+}

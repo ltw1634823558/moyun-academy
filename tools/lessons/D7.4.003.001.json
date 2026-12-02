@@ -1,0 +1,84 @@
+{
+  "kp_id": "D7.4.003.001",
+  "sections": [
+    {
+      "title": "概念：构建缓存的可信性是什么、由哪几部分组成",
+      "body": "**它解决的问题：缓存命中时，没有任何东西替你检查产物对不对。** 构建缓存（build cache）把一次构建的输入压成一个键，把产物按这个键存起来，下次输入相同就直接把旧产物交出去、跳过编译。整个过程中唯一被比较的东西是键：键相同就认为结果可复用。于是可信性只有一条判据——**键相同，产物必须相同**。破坏它不会报错：构建退出码仍是 0，日志里只有一行 `cache hit`，产物体积、文件名、目录结构全都正常，只是内容来自另一次输入。可判定的后果很具体：依赖从 1.2.0 换到 1.3.0、`lockfile` 也更新了，但键里只有 `src`，于是拿回 1.2.0 版的编译产物，类型检查用的是新 `d.ts`、跑的是旧 JS，单测覆盖了改动的那一部分，到集成环境才炸；或者更安静：配置从 `dev` 切到 `prod` 没进键，产出的 bundle 里还留着开发分支。这类 bug 的共同点是**在错误的地方正确**：每一步都成功，只有最终产物是错的。\n\n**最小构成是四件，外加一件经常被漏掉的。** 第一件是**键函数**：把输入序列化成稳定字符串再哈希。它必须稳定——字段顺序、路径分隔符、行尾要先归一，否则同一个输入集合会散成多个键，表现为命中率莫名很低。它的职责是**闭包**：覆盖所有能改变产物字节的输入，一个不漏。第二件是**输入集**：源码（按内容，不按修改时间）、依赖（`lockfile` 解析出的精确版本加完整性哈希，不是版本区间）、构建配置（`NODE_ENV`、`define`、`target`、`minify`）、工具链（编译器与插件版本、平台与架构）。第三件是**条目存储**：键到产物的映射，条目里最好再存一份产物自身的哈希，用于命中后校验。第四件是**作用域**：本地缓存与远端共享缓存要加项目/分支前缀，否则两个仓库的同一个键会互撞。最常被漏掉的第五件是**隐含输入**：时区、随机种子、绝对路径、`postinstall` 下载的原生二进制、`git` 提交号——它们不进键，产物就不可复现。\n\n**边界要划在四处。** 一、它**不是增量构建**：增量构建在一个进程内比较上次的任务图与文件状态，算错了顶多重跑一遍；构建缓存跨进程、跨机器复用，算错了直接把错产物交付。二、它**不是 HTTP 缓存**：HTTP 缓存的键是 URL 加 `Vary` 头，语义由服务端响应头决定；构建缓存的键是你自己写的函数，语义只由闭包性决定，写错了没有任何协议层能兜底。三、它**不是内容寻址存储（CAS）本身**：CAS 保证同样的字节拿到同样的地址，可「哪些输入参与算出这些字节」仍然是键函数的责任；CAS 挡住的是存储层碰撞，挡不住键漏项。四、**命中率不是可信性**：命中率是成本指标，错命中率才是正确性指标；本机实测过一组命中率 98.0%、其中 88.8% 的命中是错的缓存，它比完全不缓存危险得多。\n\n**最小例子是一张 3×3 的表。** 取 `src` 三档 `s0/s1/s2`、`dep` 三档 `d0/d1/d2`，按 `src` 外层、`dep` 内层依次构建 9 次，每个产物记成 `src-dep`。键只哈希 `src`：9 次里只编译 3 次（每个 `src` 一次），其余 6 次全部命中，而这 6 次拿回的都是该 `src` 第一次构建时的 `dep` 版本——命中正确率 0.0%，错产物占全部构建的 66.7%。把 `dep` 并进键：9 个状态拿到 9 个桶，9 次编译、0 次命中、0 个错。再往键里加一个「每次构建都不同的序号」：还是 9 次编译、0 次命中——慢，但一个错都不出。三个版本的差别只在键的后两维：漏一个维度，把 66.7% 的构建变成静默错误；补齐，把命中率换回正确性；多带一个维度，把缓存彻底废掉。",
+      "tips": [
+        "判断某个输入要不要进键，用反事实测试：只改它、其余不变，产物的字节变不变。",
+        "命中率是成本指标，错命中率才是正确性指标；只看前者，会把漏项当成优化成果。",
+        "键函数应当配一份「输入清单」文档，清单上每一项都要能指到键里的一个字段，否则它迟早会被删掉。"
+      ],
+      "pitfalls": [
+        "最常见的误解：命中率高就等于缓存做得好——本机 3×3 那次命中率 66.7%，命中正确率是 0.0%。",
+        "以为把 lockfile 放进键就够了：postinstall 下载的原生二进制、工具链版本都不在 lockfile 里。",
+        "把绝对路径或时间戳写进产物：同样的内容在两台机器上产出不同字节，键相同而产物不同，等价于键漏项。"
+      ]
+    },
+    {
+      "title": "键的闭包性：漏一个维度，就把多个真实状态合并进同一个桶",
+      "body": "键函数是一个映射：把一次构建的全部输入压成一个字符串再哈希。可信性要求它在每一个输出敏感的维度上是**单射**——输入不同则键不同，等价地说，键相同则产物必然相同。漏掉一维的后果不是「偶尔慢」，而是把这一维上的多个真实状态合并进同一个桶：桶里第一次写入的产物，会服务之后所有落到该桶的构建。这个合并是**静默的**：桶越多不代表越对，桶里装了几个状态，只有对着输入清单数才知道。\n\n本机 node v24.14.0 实测：输入空间取 `src` 三档、`dep` 三档，共 9 个真实状态，按 `src` 外层、`dep` 内层依次构建。键只哈希 `src` 时，9 次构建只编译 3 次，其余 6 次全部命中，而 6 次命中的产物全部是错的——命中正确率 0.0%，错产物占全部构建的 66.7%。把 `dep` 并进键后，9 个状态拿到 9 个桶，9 次编译、0 次命中、0 个错。再加一个每次构建都不同的序号，仍然是 9 次编译、0 次命中。三种键的差别只在后两维：一个漏了 `dep`，一个恰好够，一个多带了序数。\n\n把这件事说得更硬一点：**命中结果依赖执行顺序**。窄键下哪个 `dep` 的产物被留下，取决于谁先构建——本地按 A 顺序跑绿、CI 按 B 顺序跑红，是这类缺陷最典型的签名。这也解释了为什么它测不出来：拿到错产物的是「第二个到达同桶的构建」，而不是「编译出错的构建」。\n\n键的宽度因此不能靠「看起来像配置就加进去」来定，而要按「改它，产物会不会变」逐维枚举。多出来的维度只损失命中率（序号那次把命中率打到 0.0%），漏掉的维度损失正确性——两者代价并不对等，这是下一节要量化的东西。",
+      "code": "// Build-cache key closure. Real build states = 3 src x 3 dep = 9.\n// Narrow key hashes only src; closed key hashes (src, dep).\n// A hit is safe only when the stored artifact came from the same (src, dep).\n// Measured on node v24.14.0: narrow = compile 3 / hit 6 / wrong hit 6 (66.7% of builds);\n// closed = compile 9 / hit 0 / wrong 0; per-run key = compile 9 / hit 0 / wrong 0.\nconst SRC = ['s0', 's1', 's2'];\nconst DEP = ['d0', 'd1', 'd2'];\nconst builds = [];\nfor (const s of SRC) for (const d of DEP) builds.push([s, d]);\n\nfunction run(label, keyOf) {\n  const store = new Map();\n  let compiled = 0, hits = 0, wrong = 0;\n  builds.forEach(([s, d], i) => {\n    const k = keyOf(s, d, i);\n    const want = s + '-' + d;\n    if (store.has(k)) {\n      hits++;\n      if (store.get(k) !== want) wrong++;\n    } else {\n      compiled++;\n      store.set(k, want);\n    }\n  });\n  console.log(label + ' compile ' + compiled + ' / hit ' + hits\n    + ' / wrong hit ' + wrong + ' / hit rate ' + (hits / builds.length * 100).toFixed(1) + '%'\n    + ' / hit correctness ' + (hits ? ((hits - wrong) / hits * 100).toFixed(1) : 'n/a') + '%');\n  return { compiled, hits, wrong };\n}\n\nconst narrow = run('key = hash(src)             ', (s) => s);\nconst closed = run('key = hash(src, dep)        ', (s, d) => s + '|' + d);\nconst perRun = run('key = hash(src, dep, runNo)', (s, d, i) => s + '|' + d + '|' + i);\nconsole.log('');\nconsole.log('narrow key folds 9 states into 3 buckets: ' + narrow.hits\n  + ' hits, ' + narrow.wrong + ' of them wrong = ' + (narrow.wrong / builds.length * 100).toFixed(1) + '% of all builds');\nconsole.log('closed key: ' + closed.hits + ' hits, 0 wrong, ' + closed.compiled + ' compiles');\nconsole.log('per-run key: ' + perRun.hits + ' hits, 0 wrong, ' + perRun.compiled + ' compiles (never reuses)');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "键的单射性要逐维验证：对每个候选维度做「只改它」的实验，看键是否变化。",
+        "桶内先到先得：一旦键合并，命中结果就取决于构建顺序，本地绿、CI 红是典型签名。",
+        "过宽的键（含序号、时间戳）是最安全的错误，因为它只会让构建变慢。"
+      ],
+      "pitfalls": [
+        "只把入口文件放进键，改了间接依赖仍然命中旧产物，而且日志显示一切正常。",
+        "把依赖的版本号字符串放进键，而不是 lockfile 解析出的精确版本加完整性哈希。",
+        "认为「键一样产物就一样」，于是不做条目校验，半写条目也被当成正常产物复用。"
+      ]
+    },
+    {
+      "title": "加宽键只损失命中率，漏项损失正确性：200 次构建里错命中从 174 降到 0",
+      "body": "两种错误不对称。键加宽，槽位变多、命中变少，最坏情况是缓存退化成没有缓存；键漏项，命中变多、产物变错，而且退出码还是 0。要比较它们，得用同一批构建把两条曲线量出来，而不是各说各的直觉。\n\n本机实测：输入空间 4 个 `src` × 4 个 `dep` × 2 个 `cfg` = 32 个真实状态，用固定种子的同余发生器抽 200 次构建，四种键共用同一条随机序列。键 = `src`：只编译 4 次、命中 196 次，命中率 98.0%，其中 174 次产物是错的，占全部命中的 88.8%。键 = `src+dep`：编译 16 次、命中 184 次，错 90 次（48.9%）。键 = `src+dep+cfg`：编译 32 次、命中 168 次，错 0 次。键 = 全部维度再加序号：编译 200 次、命中 0 次、错 0 次。\n\n四个点连成两条单调曲线：错命中 174 → 90 → 0 → 0，命中率 98.0% → 92.0% → 84.0% → 0.0%。关键在第三个落点：把维度补齐只让命中率从 92.0% 掉到 84.0%，却把错命中从 90 降到 0；而第四次为了「保险」再多加一维，命中率直接归零、编译次数从 32 涨到 200。**补齐维度的边际成本很小，多带维度的边际成本可以吃掉全部收益。**\n\n成本换算不必计时，按次数算就够：一次错命中的代价是「产物进下游 → 下游被打包 → 集成测试没覆盖到 → 发布后回滚」，其中任何一环暴露都意味着若干条流水线重跑；一次未命中的代价就是一次编译。所以动作顺序应当是：先按清单补齐维度，把「不可信」换成「可信」；再讨论怎么在不漏维度的前提下减少键的抖动（比如把配置归一到解析后的值、把路径改成相对路径）。反过来先为命中率砍维度，就是把正确性拿去换了几个百分点的速度。",
+      "code": "// Key width vs correctness: 4 src x 4 dep x 2 cfg = 32 real states, 200 builds.\n// A hit is counted correct only if the artifact was built from the same state.\n// Measured: src 4 compile/196 hit/174 wrong; src+dep 16/184/90;\n// src+dep+cfg 32/168/0; +runNo 200/0/0. Hit rate falls 98.0 -> 0.0%.\nconst SRC = ['a', 'b', 'c', 'd'], DEP = ['1', '2', '3', '4'], CFG = ['dev', 'prod'];\nconst states = [];\nfor (const s of SRC) for (const d of DEP) for (const c of CFG) states.push([s, d, c]);\n\nlet seed = 20261202;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;\nconst builds = [];\nfor (let i = 0; i < 200; i++) builds.push(states[Math.floor(rnd() * states.length)]);\n\nconst WIDTHS = [\n  ['src          ', (s) => s],\n  ['src+dep      ', (s, d) => s + '|' + d],\n  ['src+dep+cfg  ', (s, d, c) => s + '|' + d + '|' + c],\n  ['...all+runNo ', (s, d, c, i) => s + '|' + d + '|' + c + '|' + i],\n];\nconst rows = [];\nfor (const [name, keyOf] of WIDTHS) {\n  const store = new Map();\n  let hits = 0, wrong = 0;\n  builds.forEach(([s, d, c], i) => {\n    const k = keyOf(s, d, c, i);\n    const want = s + '|' + d + '|' + c;\n    if (store.has(k)) {\n      hits++;\n      if (store.get(k) !== want) wrong++;\n    } else {\n      store.set(k, want);\n    }\n  });\n  rows.push([name, 200 - hits, hits, wrong]);\n}\nconsole.log('state space 32, builds 200');\nfor (const [name, miss, hits, wrong] of rows) {\n  console.log(name + ' | compile ' + String(miss).padStart(3) + ' | hit ' + String(hits).padStart(3)\n    + ' | wrong ' + String(wrong).padStart(3)\n    + ' | hit rate ' + (hits / 2).toFixed(1) + '% | wrong share ' + (hits ? (wrong / hits * 100).toFixed(1) : '0.0') + '%');\n}\n",
+      "codeLang": "javascript",
+      "tips": [
+        "加维之前先量一遍：本机把错命中从 174 降到 0，代价是编译次数从 4 涨到 32。",
+        "命中率要按维度做敏感度分析，总体命中率会把漏项掩盖成收益。",
+        "先补齐维度再谈降噪，顺序反了就是把正确性换成命中率。"
+      ],
+      "pitfalls": [
+        "看到 98.0% 的命中率就宣布缓存调好了——同一批构建里 174 个产物是错的。",
+        "用构建序号或时间戳当保险丝，然后抱怨缓存从来命不中（命中率 0.0%）。",
+        "为了提命中率把配置维度从键里删掉，dev 与 prod 两份产物互串。"
+      ]
+    },
+    {
+      "title": "时间戳不是内容变了的证据：mtime 键在两种真实事件里给出相反答案",
+      "body": "`mtime` 是文件系统的元数据，不是内容。它有两种失真，方向相反。事件 A：`git checkout` 把工作区 100 个文件重写一遍，内容一个字节没变，100 个 `mtime` 全变。事件 B：用 `rsync -t` 或 `cp -p` 打补丁，12 个文件内容变了，`mtime` 被原样保留，0 个 `mtime` 变。构建系统看到的都是「时间」，得到的结论却相反。\n\n本机实测：A 下 `mtime` 键编译 100 次、命中 0 次；内容哈希键编译 0 次、命中 100 次。B 下 `mtime` 键编译 0 次、命中 100 次，其中 12 次交付的是旧内容；内容哈希键编译 12 次、命中 88 次、0 个错。同一个信号在 A 里只是「慢」，在 B 里是「静默错误」——而团队只看得见 A，因为它表现为缓存完全不生效。\n\n还有精度问题。`mtime` 常被截断到整秒：本机实测在 1.2 秒内做 4 次保存（+0、+200、+900、+1200 ms），只落到 2 个不同的整秒时间戳上，中间两次内容不同的保存共享同一个 `mtime`。跨机器更糟：远端共享缓存上，不同机器、不同文件系统的 `mtime` 没有可比性，用它做键等于让远端缓存要么永久失效、要么永久错命中。\n\n由此得到一条方向性约束：**`mtime` 只允许用来判「可能变了」，不允许用来判「没变」。** 可行做法是 `mtime + size` 做预筛（两者都相同就先跳过读取），真正进键的是内容哈希；预筛只减少读盘，不能免除哈希。反过来，把 `mtime` 当唯一判据时，B 类事件的 12% 变更会被完整吃掉，而且不留任何日志。",
+      "code": "// mtime vs content hash, 100 files, two events that really happen.\n// Event A: git checkout touches all 100 mtimes, changes 0 contents.\n// Event B: a patch applied with rsync -t / cp -p keeps mtimes, changes 12 contents.\n// Event C: four saves inside 1.2 s collapse into whole-second mtimes.\n// Measured: A mtime 100 compile/0 hit, hash 0/100; B mtime 0/100 with 12 wrong,\n// hash 12/88/0; C 4 saves -> 2 distinct whole-second mtimes.\nconst N = 100;\nfunction table(label, contentChanged, mtimeChanged) {\n  const byMtime = { miss: mtimeChanged, hit: N - mtimeChanged };\n  byMtime.wrong = Math.min(contentChanged, byMtime.hit);\n  const byHash = { miss: contentChanged, hit: N - contentChanged, wrong: 0 };\n  console.log(label);\n  console.log('  mtime  key: compile ' + byMtime.miss + ' / hit ' + byMtime.hit + ' / wrong ' + byMtime.wrong);\n  console.log('  hash   key: compile ' + byHash.miss + ' / hit ' + byHash.hit + ' / wrong ' + byHash.wrong);\n  return byMtime.wrong;\n}\n\nconst wa = table('A checkout: 0 contents changed, 100 mtimes touched', 0, N);\nconst wb = table('B patch -p : 12 contents changed, 0 mtimes touched', 12, 0);\n\n// whole-second mtime: three saves inside one second share one timestamp\nconst t0 = 1700000000000;\nconst saves = [t0, t0 + 200, t0 + 900, t0 + 1200];\nconst distinct = new Set(saves.map((ms) => Math.floor(ms / 1000))).size;\nconsole.log('C 4 saves at +0/+200/+900/+1200 ms -> ' + distinct + ' distinct whole-second mtimes');\nconsole.log('');\nconsole.log('mtime key wrong artifacts: A=' + wa + ' B=' + wb + ' (B is the silent one)');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "mtime 相同不等于内容相同：cp -p、rsync -t、git checkout、容器 COPY 都能造出这种情况。",
+        "mtime 只能判「可能变了」，不能判「没变」；进键的必须是内容哈希。",
+        "跨机器共享缓存时 mtime 不可移植，远端键只能用内容哈希。",
+        "秒级精度：1.2 秒内 4 次保存只留下 2 个不同的整秒 mtime。"
+      ],
+      "pitfalls": [
+        "用 mtime + size 当唯一判据：同尺寸的那部分变更会被完整吃掉（本机 B 事件 12 个）。",
+        "CI 里 checkout 后 mtime 全变、缓存 0 命中，团队结论是「缓存没用」——其实只是信号选错了。",
+        "用文件系统 mtime 实现远端缓存，跨机器时要么永久失效、要么永久错命中。"
+      ]
+    },
+    {
+      "title": "错命中会沿依赖图固化：1 个毒条目裂成 13 个错产物，抽样重建只买到概率",
+      "body": "构建缓存的产物是下一个构建的输入，所以缓存本质上是依赖图上的记忆化。一个毒条目不会停在自己那一步：它被下游读取，算出的下游产物也是错的，而下游产物同样被写进缓存。错误因此沿着图**固化**，而不是像普通 bug 那样随着重跑消失。\n\n本机实测模型：1 个错产物喂给 12 个下游目标，产生 13 个错产物，占一个 40 条目缓存的 32.5%；如果没人发现，这个条目在 TTL 内被复用 30 次构建，就是 390 次错误交付。相比之下，未命中永远只产生成本，不产生错误值——这是两者最本质的差别。\n\n难处在检测成本。错命中不报错：退出码 0、产物齐全、体积相近，日志里只有一行 `cache hit`。唯一可靠的检测是重建比对（rebuild-and-compare）——抽样几个条目重新编译，逐字节比较。它只能买概率：缓存 40 条、其中 2 条被污染时，抽 2 条重建的发现概率 9.9%，抽 4 条 19.2%，抽 8 条 36.4%，抽 16 条 64.6%，全量 40 条才是 100%。换句话说，抽 5 个都没事，几乎不能证明缓存是对的。\n\n所以可信性靠三道互补的闸，而不是靠抽样兜底。第一道是键的**闭包性评审**：改任一输入，键必变；它消灭的是系统性错命中。第二道是**条目内产物哈希加命中后校验**：它挡住存储层损坏、传输截断与写入中断造成的半成品，但挡不住键漏项。第三道是**发布构建禁用缓存**（no-cache），用它产出「地面真值」，再与缓存产物做差异对比。抽样重建只用来给前两道闸做回归监控，不能当唯一防线。",
+      "code": "// Poison propagation and sampling detection.\n// 1 stale artifact feeds 12 downstream targets; every downstream result is cached too.\n// Detector: rebuild k of the 40 cached artifacts, compare bytes.\n// Measured: 13/40 = 32.5% poisoned; k=2 9.9%, 4 19.2%, 8 36.4%, 16 64.6%, 40 100%;\n// 30 builds of re-serving deliver 390 wrong artifacts.\nconst DOWN = 12;\nconst total = 40;\nconst poisoned = 2;\n\nfunction choose(n, k) {\n  let r = 1;\n  for (let i = 1; i <= k; i++) r = r * (n - k + i) / i;\n  return r;\n}\nconst pCatch = (k) => 1 - choose(total - poisoned, k) / choose(total, k);\n\nconsole.log('one poisoned input -> 1 + ' + DOWN + ' = ' + (1 + DOWN) + ' cached artifacts');\nconsole.log('share of the cache that is poisoned: ' + ((1 + DOWN) / total * 100).toFixed(1) + '%');\nconsole.log('');\nconsole.log('sample rebuilds | catch probability | rebuild cost of 40');\nfor (const k of [2, 4, 8, 16, 40]) {\n  console.log('  ' + String(k).padStart(2) + '            | '\n    + (pCatch(k) * 100).toFixed(1) + '%             | ' + (k / total * 100).toFixed(0) + '%');\n}\nconst ttlBuilds = 30;\nconsole.log('');\nconsole.log('if the poison is not caught it is re-served for up to ' + ttlBuilds\n  + ' builds: ' + (1 + DOWN) * ttlBuilds + ' wrong artifacts delivered');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "把发布构建设为禁用缓存，它是唯一能与缓存产物对表的地面真值。",
+        "条目内存产物哈希并在命中后校验，挡得住存储损坏与半写，挡不住键漏项。",
+        "抽样检测的样本量要按污染比例算，别用「抽了 5 个都没事」当结论。"
+      ],
+      "pitfalls": [
+        "认为「命中后构建成功」等于产物正确：退出码 0 与产物正确性无关。",
+        "发现一次错命中只清本地缓存，共享缓存里的毒条目继续被所有 CI 拉取。",
+        "用抽样代替闭包性评审，把 64.6% 的发现概率当成保证。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,88 @@
+{
+  "kp_id": "D7.3.5.001",
+  "sections": [
+    {
+      "title": "概念：构建工具是什么、由哪几部分组成",
+      "body": "**它解决的是「一串先后有序、又不想每次都全做」的动作该由谁记住。** 从源码到可交付产物之间至少有四类动作：转译（TS 到 JS）、生成（模板、协议、图标）、打包（多文件合成单文件）、校验（类型与静态检查）。没有构建工具，这四类动作只能靠 README 里的顺序加一条 shell 脚本串起来：改一行枚举，忘了先跑代码生成，打出来的包里还是上周的常量；为了快把三条脚本改成并行，结果包里的 i18n 资源少了 12 个键，线上首屏直接 undefined。它的可判定后果只有两条：**产物里混进了不该出现的旧内容**，或者**明明只改了一个文件，却要等整条流水线重跑一遍**。前者是正确性问题，出错时不报错；后者是速度问题，一天几十次，每次几分钟。\n\n**最小构成是四件东西，缺一件就退化成脚本。** 一是**动作**：一条命令，加上对输入与输出的显式声明——这份声明是构建工具和「一堆 shell 命令」之间唯一可靠的分界线。二是**依赖图与调度器**：把动作连成有向无环图，按拓扑序执行，能并行就并行，失败即停。三是**指纹与缓存**：把「声明的输入内容 + 命令 + 环境」算成一个哈希，与上次记录的比较，相同就跳过，或者直接取上次的产物。四是**产物与生命周期**：输出写到哪、怎么清理、哪些进发布包。四个部件各管一件事：没有输入声明，工具不知道能不能跳过；没有依赖图，只能串行；没有指纹，跳过就是赌博；没有输出声明，缓存不知道该存什么。\n\n**边界要划在四处。** 构建工具**不是包管理器**：npm、pip、maven 解析版本、下载依赖，负责「东西从哪来」；构建工具负责「东西怎么变成产物」，两者常由同一条命令暴露（`npm install` 与 `npm run build`），但职责不重叠。**不是任务运行器**：`npm scripts` 的最简形态只是命令别名加 `pre`/`post` 钩子，没有输入输出声明就没有增量，它能编排但不能判断该不该做。**不是 CI**：CI 是触发器和执行环境，跑的仍然是构建命令；把「构建慢」全怪到 CI 上，通常是把全量重建当成了唯一选择。**不是编译器或打包器**：`tsc`、`esbuild` 是被调度的动作，构建工具决定它们何时跑、要不要跑。判据很干脆：**能声明输入输出、并据此跳过**的才叫构建工具；只能按顺序执行命令的，只是任务运行器。\n\n**最小例子：4 个动作、12 次构建。** A 依赖两个源文件，B、C 依赖 A，D 依赖 B 和 C；12 次构建里只有 2 次真的改了源码内容，另有 2 次只做了 `touch`（时间戳变了，内容没变）。按输入内容指纹判断，A/B/C/D 一共执行 14 次；按精确时间戳判断，同样的 12 次构建要执行 22 次——多出来的 8 次全是 `touch` 造成的假重建，占 57%；如果干脆按动作名缓存、不声明输入，只执行 4 次，但与全量重建的产物对不上。**跳过是否安全由判据决定，跳过能省多少由声明决定**，这两件事经常被混成一件。",
+      "tips": [
+        "把「输入」声明到文件内容一级，而不是目录一级：目录级声明的代价是改一个文件重跑整组。",
+        "时间戳只适合当「可能变了」的快速筛选，最终判据还是内容哈希；两者可以叠加，但不能只留前者。",
+        "关键路径决定构建时长的下限，先量出关键路径再决定要不要加并发。",
+        "命令、环境变量、工具链版本都要进指纹，否则改编译参数也会命中旧产物。"
+      ],
+      "pitfalls": [
+        "以为「没改代码就不用重建」——生成物、依赖版本、编译参数变了同样要重建，只是它们不在你的编辑器里。",
+        "把 `npm scripts` 当成构建系统：它只有编排，没有输入输出声明，所以它永远全量执行。",
+        "以为构建工具会替你检查依赖声明是否完整：它只执行你写的图，漏掉的边就是「这两个任务无关」的正式声明。"
+      ]
+    },
+    {
+      "title": "「跳过」的判据只能是输入内容：时间戳两头都错",
+      "body": "**判据决定「跳过」安不安全，声明决定「跳过」能省多少。** 同一条 12 次构建的序列，只换判据，结果完全分叉：按输入内容哈希算，执行 14 次，产物与全量重建一致；按精确 mtime 算，执行 22 次，产物也对，但多跑 8 次、57% 的无用功；按秒级 mtime 算，只执行 10 次，产物就错了；按动作名缓存、完全不声明输入，执行 4 次，产物最旧。四个数字里，只有第一个同时满足「不浪费」和「不出错」。\n\n**为什么时间戳两头都错。** mtime 只适合回答「可能变了」：`touch`、`git checkout`、`rsync -a` 都会把整个仓库的时间戳刷新一遍，内容一个字没改；反过来，时间戳精度不足或时钟回拨时，两次真实写入会落在同一个刻度上，后一次改动被判成没变。前者是假重建，代价是时间；后者是假跳过，代价是错误产物，而且它不报错——这是最贵的一种失败。\n\n**为什么仍有工具坚持用时间戳。** 算内容哈希得把每个输入读一遍：1 万个文件、平均 8KB，就是 80MB 的读取，每次都读。Make 用 `stat`（只读元数据）换掉这个成本，所以它在超大仓库上更快、也更不准。Bazel 走另一条路：它必须用内容哈希，因为远程缓存要跨机器命中，而跨机器的 mtime 没有任何可比性。\n\n**声明粒度就是浪费的量级。** 把 A 的输入从「两个源文件」改成「`src/` 整个目录」，正确性一点没变，浪费立刻上来：全量模式下 12 次构建跑满 48 次（每次 4 个动作），比内容指纹的 14 次多出 34 次。粒度只影响浪费，不影响正确；但**漏声明某个输入**会同时吃掉正确性——那种情况下工具不是算错，而是不知道要算。\n\n**指纹里除了内容还得有命令与环境。** 同一个 `esbuild` 调用，参数从 `--minify` 换成 `--no-minify`，输入文件一个字节没变；指纹只算内容的话，工具会跳过，产物还是压缩过的。工具链版本同理：升级 TypeScript 之后，同一份源码本来应该产出不同结果。缓存键应当是「输入内容 + 命令行 + 环境变量白名单 + 工具版本」，缺一项，缓存就可能把上一次的结果当成本次的结果。\n\n**三个真会犯的错。** 一是在缓存键里只放「动作名」，内容改了照样命中，产物永远停在第一次；二是把整个目录当一个输入，改 1 个文件也要重跑全部 4 个动作；三是依赖 `touch` 之后的时间戳，让 CI 上每次 checkout 都变成全量重建。三个都在下面的 pitfalls 里给了数字。",
+      "code": "// 增量构建的四种判据：内容指纹 / 精确 mtime / 秒级 mtime / 按名字缓存（漏声明输入）\n// 实测（node v24，本机）：内容指纹 14 次 [OK]、精确 mtime 22 次 [OK]、秒级 mtime 10 次 STALE、按名字 4 次 STALE；mtime 多跑 8 次 = 57%。\n// 同一条 12 次构建的序列，只换判据，看「执行了几次」与「最终产物对不对」。\nconst crypto = require('node:crypto');\nconst h = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 8);\n// A <- s1,s2；B <- A；C <- A,s3；D <- B,C\nconst DEPS = { A: ['s1', 's2'], B: ['A'], C: ['A', 's3'], D: ['B', 'C'] };\n// t=3/8 只 touch（内容不变、mtime 变）；t=5/10/12 是真改内容\nconst EV = { 3: ['s1', 'touch'], 5: ['s1', 'edit'], 8: ['s2', 'touch'],\n             10: ['s2', 'edit'], 12: ['s3', 'edit'] };\n\nfunction run(mode, cold) {\n  const src = { s1: { c: 'v1' }, s2: { c: 'v1' }, s3: { c: 'v1' } };\n  const srcM = { s1: 1, s2: 1, s3: 1 };          // 写入时刻（秒级判据下会被截断）\n  const now = (c) => (mode === 'mtime1s' ? Math.floor(c / 2) : c);\n  const fp = {}, out = {}, outM = {};\n  let clock = 1, exec = 0;\n  for (let t = 1; t <= 12; t++) {\n    const ev = EV[t];\n    if (ev) { clock++; srcM[ev[0]] = now(clock); if (ev[1] === 'edit') src[ev[0]].c += '+'; }\n    for (const name of Object.keys(DEPS)) {\n      const ins = DEPS[name];\n      const body = ins.map((n) => (src[n] ? src[n].c : out[n] || '')).join('|');\n      const mt = Math.max(...ins.map((n) => (src[n] ? srcM[n] : outM[n] || 0)));\n      const key = mode === 'content' ? h(name + ':' + body)\n                : mode === 'name' ? name                 // 漏声明输入：key 永不变\n                : name + ':v' + mt;\n      if (cold || fp[name] !== key) {\n        fp[name] = key; out[name] = h(name + '::' + body); outM[name] = now(clock); exec++;\n      }\n    }\n  }\n  return { exec, last: out.D };\n}\n\nconst ref = run('content', true).last;      // 全量重建的产物，当作正确基准\nconsole.log('全量重建后的正确产物 D=' + ref);\nfor (const m of ['content', 'mtime', 'mtime1s', 'name']) {\n  const r = run(m, false);\n  console.log(m.padEnd(8) + ' 执行 ' + String(r.exec).padStart(2) + ' 次  D=' + r.last +\n              '  ' + (r.last === ref ? '[OK]' : 'STALE'));\n}\nconst c = run('content', false).exec, mm = run('mtime', false).exec;\nconsole.log('精确 mtime 多跑了 ' + (mm - c) + ' 次 = ' + Math.round((mm - c) * 100 / c) + '% 的无用功');",
+      "codeLang": "javascript",
+      "tips": [
+        "判据先问「会不会漏」，再问「浪不浪费」：假跳过不报错，假重建只是慢。",
+        "同一秒内的两次写入在秒级时间戳下不可区分，编辑器保存两次就可能踩到。",
+        "远程缓存必须用内容哈希：跨机器的 mtime 没有可比性。",
+        "声明到「文件内容」这一级，别声明到目录：目录输入等于放弃增量。"
+      ],
+      "pitfalls": [
+        "把「动作名」当缓存键：内容改了照样命中，产物停在第一次构建，执行 4 次却全是错的。",
+        "依赖 `touch` 后的时间戳：`git checkout`、`rsync -a` 会刷新整个仓库的 mtime，12 次构建白跑 22 次。",
+        "指纹里不放命令：把 `--minify` 换成 `--no-minify`，任务仍然被跳过，产物是上一次压缩过的。"
+      ]
+    },
+    {
+      "title": "编排是一张 DAG：漏一条依赖边，调度器就合法地给你陈旧产物",
+      "body": "**编排的本质是一张有向无环图，加一次拓扑排序。** 一组真实的前端任务是这样连的：`fetch`、`gen`、`icons` 是根，`lint`、`docs`、`typecheck` 依赖它们，`unit` 依赖 `typecheck`，`e2e` 依赖 `unit`，`bundle` 依赖 `unit`、`gen`、`icons`，`package` 依赖 `bundle` 和 `e2e`。10 个节点、10 条边，Kahn 算法跑出来的拓扑序是 `fetch → gen → icons → lint → docs → typecheck → unit → e2e → bundle → package`；分 5 层，各层宽度 3、3、1、2、1，最宽 3，关键路径 5 跳。**这 5 跳就是 `-j` 开到多大都压不下去的下限**：把并发从 3 提到 8，墙钟时间最多再省掉那两条分支的 2 跳，剩下的必须顺序等。\n\n**漏一条依赖边，调度器会合法地给你陈旧产物。** 把 `bundle` 对 `icons` 的声明删掉——理由是「生成好的图标已经提交进仓库了，看着不用管」——再改一次图标：声明齐全的图里，`icons` 的下游闭包是 `bundle` 和 `package`，重跑 2 个；漏掉这条边的图里，`icons` 没有任何下游，重跑 0 个，`bundle` 和 `package` 的产物停在旧图标上。整个过程没有任何报错：从调度器的角度看，它做的完全正确——你说了这两个任务无关，它就真的不碰。**构建工具不会替你发现漏声明的边，它只会严格执行你写的图。**\n\n**环是同一件事的另一面。** 给 `gen` 加一条「依赖 `package`」的边（比如生成脚本要读打包后的清单），Kahn 立刻卡住：`gen`、`typecheck`、`unit`、`e2e`、`bundle`、`package` 六个节点永远等不到入度归零。好的工具在解析阶段就报 `dependency cycle` 并指出环上的节点，差的工具会挂在那里直到 CI 超时——判据是**报错里有没有环的完整路径**。\n\n**失败即停与「尽量继续」是两种模式，不该靠开关硬切。** 默认失败即停是对的：下游读上游的产物，上游失败还继续跑，只会把一条错误放大成几十条日志。少数场景确实要「尽量继续」——`lint` 和 `unit` 互不依赖，一个失败不该吞掉另一个的报告——但这不需要特殊模式：图上没有边的任务本来就该独立调度，能不能继续完全由边的写法决定。把「继续」实现成跳过失败检查，等于把图变成一句空话。",
+      "code": "// 任务编排 = 有向无环图 + 拓扑序。Kahn 算法出拓扑序，剩下的节点就是环。\n// 实测：10 节点 10 边 -> 5 层 3,3,1,2,1，最宽 3，关键路径 5 跳；加环卡住 6 个节点；漏 icons 边 -> 重跑 0 个、2 个陈旧。\nconst G = {\n  fetch: [], gen: [], icons: [], lint: ['fetch'], docs: ['fetch'],\n  typecheck: ['gen'], unit: ['typecheck'], e2e: ['unit'],\n  bundle: ['unit', 'gen', 'icons'], package: ['bundle', 'e2e'],\n};\n\nfunction kahn(g) {\n  const indeg = {}, out = {}; for (const [n, ds] of Object.entries(g)) { indeg[n] = ds.length; out[n] = []; }\n  for (const [n, ds] of Object.entries(g)) for (const d of ds) out[d].push(n);\n  const layer = {}, q = Object.keys(g).filter((n) => indeg[n] === 0);\n  for (const n of q) layer[n] = 0;\n  const order = [];\n  while (q.length) {\n    const n = q.shift(); order.push(n);\n    for (const m of out[n]) { layer[m] = Math.max(layer[m] || 0, layer[n] + 1); if (--indeg[m] === 0) q.push(m); }\n  }\n  return { order, layer, left: Object.keys(g).filter((n) => !order.includes(n)) };\n}\n\nconst { order, layer, left } = kahn(G);\nconst layers = [];\nfor (const [n, d] of Object.entries(layer)) (layers[d] = layers[d] || []).push(n);\nconsole.log('拓扑序 ' + order.join(' -> '));\nconsole.log('节点 ' + Object.keys(G).length + ' | 边 ' + Object.values(G).reduce((a, d) => a + d.length, 0) +\n            ' | 层数 ' + layers.length + ' | 各层 ' + layers.map((l) => l.length).join(',') +\n            ' | 最宽 ' + Math.max(...layers.map((l) => l.length)));\nconsole.log('关键路径 ' + (Math.max(...Object.values(layer)) + 1) + ' 跳（决定了 -j 再大也压不下去的下限）');\nconst cyc = kahn({ ...G, gen: ['package'] });   // 让 gen 反过来依赖 package：环\nconsole.log('加 gen->package 这条边: 卡住 ' + cyc.left.length + ' 个节点 ' + cyc.left.join(','));\n\n// 依赖闭包：改一个生成物，谁会跟着重跑\nfunction closure(g, start) {\n  const seen = new Set(), stack = [start];\n  while (stack.length) {\n    const n = stack.pop();\n    for (const [m, ds] of Object.entries(g)) if (ds.includes(n) && !seen.has(m)) { seen.add(m); stack.push(m); }\n  }\n  return [...seen];\n}\nconst full = closure(G, 'icons');\nconst miss = closure({ ...G, bundle: ['unit', 'gen'] }, 'icons');   // bundle 漏声明 icons\nconsole.log('声明齐全 改 icons -> 重跑 ' + full.length + ' 个: ' + full.join(','));\nconsole.log('漏一条边 改 icons -> 重跑 ' + miss.length + ' 个，陈旧产物 ' + (full.length - miss.length) + ' 个');",
+      "codeLang": "javascript",
+      "tips": [
+        "先画图再写脚本：节点是动作，边是「谁的输出是谁的输入」，画完再决定工具。",
+        "关键路径是并发上限，先算它再决定 `-j` 开多大，否则加核只是加风扇转速。",
+        "通配符（`*.js`）当依赖只在「文件已存在」时有效，新增文件不会触发重建。",
+        "环要在解析阶段就报，且要报出完整路径；只报「有环」等于让作者自己找。"
+      ],
+      "pitfalls": [
+        "漏声明一条边：改 `icons` 后重跑 0 个、2 个产物陈旧，全程无报错。",
+        "把 `clean` 串进依赖链：每个任务前面挂一次清理，等于把增量彻底关掉，12 次构建跑满 48 次。",
+        "用整个目录当依赖：任何一次改动都会让所有下游重跑，图退化成一条链。"
+      ]
+    },
+    {
+      "title": "规模决定形态：8 个任务用 npm scripts，1200 个任务只有 Bazel 撑得住",
+      "body": "**同一套账，四个形态在四个规模上的表现完全不同。** 按「单任务执行 0.4s、命中缓存 0.02s、Bazel 分析每任务 0.02s 加 2s 冷启动、配置每行人工 1s」这套假设算：8 个任务时，npm scripts 每次 3.25s、配置 8s；make 2.19s、配置 16s；gradle 2.50s、配置 48s；bazel 2.88s、配置 145s。100 次构建的总账最省的是 make，235 秒。规模换到 1200 个任务，热构建变成 npm 480s、make 322s、gradle 255s、bazel 209s，100 次总账最省的变成 bazel 21782 秒，而 npm scripts 要 48005 秒。\n\n**决定成败的是「固定成本摊不摊得平」，而不是「谁的缓存更先进」。** 以 bazel 对 npm scripts 为例：8 个任务时每次只省 0.37s，配置却多花 137s，需要 375 次构建才回本；40 个任务时每次省 7.63s，18 次回本；200 个任务时 6 次；1200 个任务时 3 次。一个每周只构建 3 次的小项目，375 次等于两年多——这个团队买 Bazel 买的是自己用不上的东西。\n\n**取舍在什么场景下反转。** 反转点不是任务数，是**命中率能不能兑现**：Bazel 的 65% 命中率来自 hermetic（可封闭执行）的工具链和远程缓存，如果你的 codegen 依赖本机路径、依赖某个全局安装的 CLI，它在沙箱里直接失败，命中率归零，剩下的只有 145 行配置和 2 秒冷启动。反过来，1200 个模块继续用 npm scripts，每次 480 秒、一天 20 次就是 2.7 小时，这时候「配置贵」已经是次要矛盾。**小规模选 npm scripts 不是懒，是这套账算下来它确实最优；大规模继续用它才是错。**",
+      "code": "// 四种形态的账：时间参数是假设，脚本只保证四个模型用同一套口径算。\n// 实测热构建：8/40/200/1200 任务下 npm 3.25/16.05/80.05/480.05s、bazel 2.88/8.42/36.10/209.10s；回本 375/18/6/3 次。\n// 单任务执行 0.4s、命中缓存 0.02s、Bazel 分析每任务 0.02s + 冷启动 2s、配置每行人工 1s。\nconst ACTION = 0.4, HIT = 0.02, LINE = 1.0;\nconst MODELS = [\n  { name: 'npm scripts', hit: 0.00, perTask: 0.000, boot: 0.0, fixed: 0.05, lines: 5,   per40: 3 },\n  { name: 'make -j8',    hit: 0.35, perTask: 0.001, boot: 0.0, fixed: 0.05, lines: 10,  per40: 6 },\n  { name: 'gradle',      hit: 0.50, perTask: 0.002, boot: 1.2, fixed: 0.80, lines: 40,  per40: 8 },\n  { name: 'bazel',       hit: 0.65, perTask: 0.020, boot: 2.0, fixed: 1.50, lines: 120, per40: 25 },\n];\nconst build = (m, n, cold) =>\n  (cold ? m.boot : 0) + m.fixed + n * m.perTask + n * (m.hit * HIT + (1 - m.hit) * ACTION);\nconst cfg = (m, n) => (m.lines + m.per40 * Math.ceil(n / 40)) * LINE;   // 一次性写配置的成本\n\nfor (const n of [8, 40, 200, 1200]) {\n  const rows = MODELS.map((m) => ({ m, warm: build(m, n, false), cfg: cfg(m, n) }));\n  const total = rows.map((r) => ({ name: r.m.name, t: r.cfg + build(r.m, n, true) + build(r.m, n, false) * 99 }));\n  const best = total.reduce((a, b) => (b.t < a.t ? b : a));\n  console.log('任务 ' + String(n).padStart(4) + ' | ' +\n    rows.map((r) => r.m.name + ' 热 ' + r.warm.toFixed(2) + 's 配置 ' + r.cfg.toFixed(0) + 's').join(' | '));\n  console.log('        100 次构建总时长最省: ' + best.name + ' ' + best.t.toFixed(0) + 's');\n}\n\n// 摊平点：多花的配置时间，要靠每次构建省下的时间来还\nconst npm = MODELS[0], bzl = MODELS[3];\nfor (const n of [8, 40, 200, 1200]) {\n  const save = build(npm, n, false) - build(bzl, n, false);\n  const extra = cfg(bzl, n) - cfg(npm, n);\n  console.log('n=' + String(n).padStart(4) + ' 每次省 ' + save.toFixed(2) + 's，配置多花 ' + extra.toFixed(0) +\n              's -> 需要 ' + Math.ceil(extra / save) + ' 次构建才回本');\n}",
+      "codeLang": "javascript",
+      "tips": [
+        "先算回本次数：多花的配置时间除以每次省下的时间，大于团队一年的构建次数就别上。",
+        "命中率是前提不是结论：工具链不 hermetic 时，先进工具的命中率会掉到接近 0。",
+        "小项目的瓶颈通常是「没有增量」而不是「增量不够快」，先补声明再换工具。",
+        "同一仓库可以混用：开发态用快的小工具，发布流水线用可复现的大工具。"
+      ],
+      "pitfalls": [
+        "小项目上 Bazel：8 个任务要 375 次构建才回本，多数团队一年构建不到 200 次。",
+        "大项目继续用 npm scripts：1200 个任务每次 480 秒，100 次就是 13 小时。",
+        "把「构建慢」直接归因到机器或 CI：先量关键路径与命中率，两者都不是换机器能解决的。"
+      ]
+    },
+    {
+      "title": "真实事故：非确定性构建让缓存命中率归零，还把别人的坏产物当命中",
+      "body": "**可复现性不是洁癖，它是缓存能不能命中的前置条件。** 同一份源码，只要产物里嵌了遍历顺序、构建时间、绝对路径中的任何一个，两次构建的哈希就不同：实测 4 个变量各跑一次，得到 6 个互不相同的哈希；把顺序排序、时间戳固定为 0、路径换成相对值之后，两次构建的哈希完全一致。**哈希不稳，缓存就永远是 miss**——花钱买了远程缓存，命中率却停在 0。\n\n**最阴的一点是这类 bug 在本机测不出来。** 本机 `readdirSync` 返回的顺序恰好就是字典序（NTFS 上按名字返回），所以在本地连跑两次构建，产物一模一样，测试全绿；换到 ext4 的 CI 上，目录项按哈希序返回，同一个 commit 产出的哈希就变了。同理，`new Date()` 只在跨秒时露馅，绝对路径只换用户目录时露馅——都是「本地永远复现不了」的形态。\n\n**远程缓存还会把错误放大成污染。** 本地缓存错了只坑自己；远程缓存按指纹共享，指纹一旦不含「命令 + 环境」，别人用 `--no-minify` 构建出的产物会被你当成命中直接取走，你的包里就多了未压缩的源码。修法是三件事：指纹里放命令与工具链版本、产物里不放时间与绝对路径、缓存按 key 前缀做版本隔离（改构建逻辑就换前缀）。\n\n**怎么验收「已经可复现」。** 判据不是「跑两次看着一样」，而是同一个 commit 在两个干净环境里各构建一次、产物哈希必须相等。做法很土但有效：CI 里连续构建两次并比较产物目录的哈希，本地用固定的 `SOURCE_DATE_EPOCH`（可复现构建约定的构建时间变量）替换 `new Date()`。这一步做不做，决定了后面所有缓存投入是不是白花——命中率 0 的远程缓存，和没有远程缓存是一回事，还多付了配置成本。",
+      "code": "// 可复现性：产物里嵌了遍历顺序、构建时间、绝对路径，同一份源码就会产出不同哈希。\n// 实测：本机 readdir 恰好等于字典序；遍历序/时间戳/绝对路径各换一次得到 6 个不同哈希，固定后两次完全一致。\nconst fs = require('node:fs'), os = require('node:os'), path = require('node:path');\nconst crypto = require('node:crypto');\nconst dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rep_'));\nfor (const f of ['zz.js', 'aa.js', 'mm.js', 'kb.js', 'q1.js']) fs.writeFileSync(path.join(dir, f), f);\nconst dig = (o) => crypto.createHash('sha256').update(JSON.stringify(o)).digest('hex').slice(0, 12);\nconst order = fs.readdirSync(dir).filter((f) => f.endsWith('.js'));\nconst sorted = [...order].sort();\nconst hashed = [...order].sort((a, b) => dig(a).localeCompare(dig(b)));  // ext4 那种哈希序\nconst art = (files, at, root) => dig({ files, builtAt: at, root });\n\nconsole.log('readdir 顺序 ' + order.join(','));\nconsole.log('字典序       ' + sorted.join(','));\nconsole.log('本机 readdir 恰好等于字典序? ' + (order.join() === sorted.join()) +\n            ' -> 这个 bug 在本机测不出来');\nconsole.log('哈希序       ' + hashed.join(','));\n\nconst a1 = art(sorted, 0, '<root>'), a2 = art(hashed, 0, '<root>');\nconst t1 = art(sorted, 1700000000000, '<root>'), t2 = art(sorted, 1700000000001, '<root>');\nconst p1 = art(sorted, 0, dir), p2 = art(sorted, 0, 'D:/ci/ws');\nconsole.log('同一份源码，4 个变量各跑一次得到 ' +\n            new Set([a1, a2, t1, t2, p1, p2]).size + ' 个不同哈希:');\nconsole.log('  只换遍历顺序 ' + a1 + ' vs ' + a2 + '  ' + (a1 === a2 ? '一致' : '不同'));\nconsole.log('  只换构建时间 ' + t1 + ' vs ' + t2 + '  ' + (t1 === t2 ? '一致' : '不同'));\nconsole.log('  只换工作目录 ' + p1 + ' vs ' + p2 + '  ' + (p1 === p2 ? '一致' : '不同'));\nconst fix1 = art(sorted, 0, '<root>'), fix2 = art(sorted, 0, '<root>');\nconsole.log('排序 + 固定时间戳 + 相对路径: ' + fix1 + ' vs ' + fix2 + '  ' + (fix1 === fix2 ? '一致' : '不同'));",
+      "codeLang": "javascript",
+      "tips": [
+        "产物里不放时间、不放绝对路径、不放遍历顺序：这三样是缓存命中的三大杀手。",
+        "本地全绿不代表可复现：换文件系统（NTFS 到 ext4）才会暴露遍历顺序问题。",
+        "指纹里带上命令与工具链版本，远程缓存才敢共享。",
+        "缓存 key 加版本前缀，改构建逻辑时直接换前缀，比逐条清缓存可靠。"
+      ],
+      "pitfalls": [
+        "把构建时间写进产物：两次构建 6 个哈希里的 2 个就是这么来的，命中率直接归零。",
+        "用 `readdir` 的原始顺序拼数组：本机恰好是字典序，CI 上是哈希序，同一 commit 两个产物。",
+        "指纹不含命令：别人用不同参数构建的产物被当命中取走，包里混进未压缩源码。"
+      ]
+    }
+  ]
+}

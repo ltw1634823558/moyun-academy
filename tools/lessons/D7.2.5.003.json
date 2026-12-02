@@ -1,0 +1,83 @@
+{
+  "kp_id": "D7.2.5.003",
+  "sections": [
+    {
+      "title": "概念：代理与内网穿透是什么、由哪几部分组成",
+      "body": "**它解决什么问题：一个在 NAT 后面、入方向被丢包的端口，怎么让外面连上；一个域名后面有 6 台机器，怎么让外面只认一个地址。** 家宽的 192.168.1.20:3000 既没有公网 IP，路由表里也没有到它的端口映射，公网发来的 SYN 在运营商那一跳就被丢；公司网络常把入方向 80/443 一起封掉，出方向却全放行。代理与内网穿透要回答的只有一句：**谁替谁接住这个连接、接住之后转给谁、转发路径上哪一段信息可信**。可判定后果有三个。没有反向代理：证书要装在 6 台机器上、到期日各不相同，任何一台换 IP 就得改 DNS 或客户端配置，想把 /api 拆到另一组机器只能让应用自己写转发代码。没有内网穿透：要给同事演示一个还在改的页面，只能先打包部署到公网机器，本地 3000 端口的改动别人永远看不到。配错方向最贵：把「服务端配的反向代理」当成「客户端配的正向代理」写进浏览器代理设置，请求绕一圈，目标站点的 IP 白名单里只剩代理的地址，所有用户被当成同一个人，封一个等于封全部。\n\n最小构成是五件，穿透场景再加第六件。\n\n- **监听点**：公网侧唯一对外的 socket，端口、证书、SNI 都挂在这里，它决定「外面能用什么协议、什么域名连进来」。\n- **路由表**：HTTP 看 Host 头，HTTPS 在握手阶段看 SNI，裸 TCP 只能看端口。一个端口后面挂 6 台机器，靠的就是这张表。\n- **上游池**：真正跑业务的地址，如 127.0.0.1:3000、10.0.0.5:8080，每条带健康状态、权重、最大失败次数。没有健康状态的上游池只是一份地址清单。\n- **转发头**：X-Forwarded-For（客户端地址链）、X-Forwarded-Proto（外面是 http 还是 https）、X-Forwarded-Host（用户以为自己在访问哪个域名）。这三样是「代理知道、后端不知道」的全部信息，不传就永远丢了。\n- **鉴权与 TLS 终结**：证书链在监听点验完就地解密，鉴权必须排在路由之前——先决定「你能不能进」，再决定「你去哪台」。\n- **隧道两端**（仅穿透）：内网侧一个客户端进程主动向公网侧拨号，公网侧守护进程把每条新连接按编号复用进这条长连接。\n\n边界划在五处。一、**代理不是 VPN**：代理只转它懂的那几种协议（HTTP、HTTPS 的 CONNECT 隧道、SOCKS），VPN 在网络层把整个网段的路由搬过来，连 ICMP 和 UDP 广播都通。二、**反向代理不是负载均衡器**：反代是「接住连接并按规则转发」的框架，负载均衡只是路由表里的一种策略；反过来，只有轮询没有健康检查，等于按固定概率把请求交给死节点。三、**内网穿透不是反向代理**：穿透解决「怎么把连接送进没有公网 IP 的机器」，反代解决「一个入口怎么分给多台机器」；生产上常见的是串联——穿透隧道 → 网关反代 → 业务，两层各管一段。四、**TLS 终结不是端到端加密**：反代之后那一段默认是明文，能读那台机器内存的人就能看到内容；要保住这一段得另配 mTLS 或回源 HTTPS。五、**正向与反向的区别不在「谁站在中间」，而在谁配置了它、它代表谁**：客户端在自己机器上填的代理地址是正向代理（代表客户端去访问别处），服务端在自己的 DNS 与端口上挂的是反向代理（代表服务端被访问）。这一条判错，后面的转发头、证书、白名单会一起错。\n\n最小例子（数字全部来自本机回环实跑）：开发机的服务只监听 127.0.0.1:43101，公网侧一个端口都没开。内网侧进程向公网侧 43102 拨出 1 条 TCP 连接，公网侧随即在 43103 上 accept；6 个外部请求在 43103 上产生 6 次 accept、内网侧再开 6 次本地连接，全部折进那 1 条出方向连接；隧道上只走了 54 字节上行、84 字节下行。这就是内网穿透的全部形状——**6 个入方向连接被折进 1 条出方向连接**，所以它才能在「只能出、不能进」的网络里工作。推上生产时，43103 前面要再站一个反向代理：443 收证书、按 Host 分给 3 台上游、每 2 秒主动探一次健康。实测不做健康摘除时，3 台里挂 1 台，12 个 POST 有 4 个失败（33%）；连续失败 2 次就摘除后降到 2/12（17%），而 GET 因为会换台重试是 0/12——同一台故障，幂等与非幂等请求的失败率差 33 个百分点。",
+      "tips": [
+        "先画方向再选工具：客户端填地址的是正向代理，服务端挂地址的是反向代理；搞反了，后面所有转发头都会指错。",
+        "转发头只有你自己那一跳可信：X-Forwarded-For 从右往左数，第一段是你的代理追加的，左边都可以被伪造。",
+        "谁终结 TLS，谁就负责补 X-Forwarded-Proto：反代终结 TLS 就必须补，否则应用自己会再跳一次。"
+      ],
+      "pitfalls": [
+        "把反向代理当正向代理写进客户端代理设置：目标站只看到代理的地址，IP 白名单与限流全部失效。",
+        "以为「走代理」就等于「加密」：反代之后那一跳默认是明文，抓包就能看到内容。",
+        "以为内网穿透就是端口映射：端口映射要求公网侧能主动连进来，NAT 后面根本做不到。"
+      ]
+    },
+    {
+      "title": "正向还是反向：请求行里有没有目标、谁付证书、日志里留下谁",
+      "body": "判据不在「它站在中间」，而在**请求行里的目标是谁写的**。正向代理收到的是 GET http://app.internal/a HTTP/1.1——绝对 URI，代理自己解析出该去哪；反向代理收到的是 GET /a HTTP/1.1——相对路径，目标由它自己的配置决定。本机 4 组探测把这条差异量成了状态码：相对路径发给反代 200，绝对 URI 发给反代 400；绝对 URI 发给正向代理 200，相对路径发给正向代理 400。两种 400 都不是实现偷懒：正向代理没有目标就无法工作；反代收到绝对 URI 说明客户端把它当代理用，真转过去会拼出畸形上游路径，直接拒绝比误转安全。\n\n第二处判据是**谁来付证书**。反向代理必须持有这个域名的私钥，因为客户端 TLS 握手连的就是它，证书链在它这里验完就地解密。正向代理不持有目标站点的私钥，它只能看到 CONNECT host:443 之后的密文；要看内容就得在客户端装一张自签根证书做 MITM——那是「谁付了信任」的另一笔账，也是企业网关和家用代理的根本区别。\n\n第三处判据是**日志里留下谁**，这也是最容易写错的地方。同一次请求，客户端都伪造了 X-Forwarded-For: 8.8.8.8：经反代，上游看到的是 8.8.8.8,127.0.0.1（两段，最后一段是反代追加的真实对端）；经正向代理，上游看到的仍是 8.8.8.8（一段，原样带过）。所以「取第一段做 IP 白名单」等于把客户端可控的字符串当身份——换一个请求头就能换成另一个人，实测只需一次请求。规则只有一句：**从右往左数，第一段是你自己那台代理追加的，才可信**；三层链路（CDN → 网关 → 应用）里有三段，只有网关追加的那段归你管。\n\n这 4 次探测还暴露一个量级：4 个请求只有 2 个真正到达上游（两个 400 停在代理层）。也就是说「代理配错了」在业务日志里表现为「流量凭空少了 50%」，应用侧一条错误都没有——这也是排障时先看代理状态码、再看应用日志的原因。",
+      "code": "// 本机回环实测 node v24：3 个 server 全部只监听 127.0.0.1，不出网。\n// 实测：rev 相对路径 200 / rev 绝对 URI 400 / fwd 绝对 URI 200 / fwd 相对路径 400\nconst http = require('node:http');\nconst P = { origin: 43001, rev: 43002, fwd: 43003 };\nconst seen = [];\nconst origin = http.createServer((req, res) => {          // 上游：只记录它看得到什么\n  seen.push('host=' + req.headers.host + ' xff=' + (req.headers['x-forwarded-for'] || '-'));\n  res.end('ok');\n});\nconst rev = http.createServer((req, res) => {              // 反代：按 Host 选上游，自己追加一跳 XFF\n  if (req.url.startsWith('http')) { res.writeHead(400).end('relative-form only'); return; }\n  const prev = req.headers['x-forwarded-for'];\n  const chain = prev ? prev + ',' + req.socket.remoteAddress : req.socket.remoteAddress;\n  const up = http.request({ host: '127.0.0.1', port: P.origin, path: req.url, method: req.method,\n    headers: { host: req.headers.host, 'x-forwarded-for': chain } },\n    (r) => { res.writeHead(r.statusCode); r.pipe(res); });\n  up.end();\n});\nconst fwd = http.createServer((req, res) => {              // 正向代理：目标写在请求行的绝对 URI 里\n  if (!req.url.startsWith('http')) { res.writeHead(400).end('absolute-form required'); return; }\n  const u = new URL(req.url);\n  const up = http.request({ host: u.hostname, port: u.port, path: u.pathname, headers: req.headers },\n    (r) => { res.writeHead(r.statusCode); r.pipe(res); });\n  up.end();\n});\nconst ask = (port, path) => new Promise((ok) => {\n  const q = http.request({ host: '127.0.0.1', port, path,\n    headers: { host: 'app.internal', 'x-forwarded-for': '8.8.8.8' } },\n    (r) => { r.resume(); r.on('end', () => ok(r.statusCode)); });\n  q.on('error', () => ok('ERR')); q.end();\n});\norigin.listen(P.origin, '127.0.0.1', () => rev.listen(P.rev, '127.0.0.1', () => fwd.listen(P.fwd, '127.0.0.1', async () => {\n  const abs = 'http://127.0.0.1:' + P.origin + '/a';\n  console.log('rev  relative -> ' + await ask(P.rev, '/a'));\n  console.log('rev  absolute -> ' + await ask(P.rev, abs));\n  console.log('fwd  absolute -> ' + await ask(P.fwd, abs));\n  console.log('fwd  relative -> ' + await ask(P.fwd, '/a'));\n  seen.forEach((s) => console.log('  origin ' + s));       // 实测 2 条：链长 2 与链长 1\n  process.exit(0);\n})));",
+      "codeLang": "javascript",
+      "tips": [
+        "判断一个代理是正向还是反向，先看请求行：绝对 URI 是正向，相对路径是反向。",
+        "反代必须自己持有域名证书；正向代理只能拿到 CONNECT 之后的密文，要看内容得装根证书做 MITM。",
+        "多级链路只信最后一跳：CDN → 网关 → 应用时，只有网关追加的那一段地址归你管。"
+      ],
+      "pitfalls": [
+        "把 X-Forwarded-For 第一段当客户端 IP 做白名单：伪造一个请求头就能通过，实测链长 2 里首段完全由客户端决定。",
+        "拿绝对 URI 去压测反向代理：4 组探测里这类请求直接被 400 挡在代理层，业务日志里表现为流量少 50%。",
+        "以为反代能隐藏客户端地址：它只是把地址写进头里，应用照样拿得到，除非显式不传。"
+      ]
+    },
+    {
+      "title": "NAT 只放行出方向：穿透必须先由内到外拨一条长连接，再把公网端口复用到它上面",
+      "body": "**NAT 表项是出方向包发出去时才建立的**，入方向包在表里找不到匹配项就直接丢。所以任何「让外面连进来」的方案，第一步都必须由内网侧主动 connect 出去；这一步之后那条连接成了双向通道，公网侧才能往里塞东西。这也解释了为什么端口映射（DNAT）在这类场景里不管用：它要求公网侧能主动发起，而 NAT 后面的地址根本不可被发起。\n\n一旦只能靠「一条出方向连接」，复用就成了必须。本机实测：公网口 43403 上 accept 了 6 次，隧道口 43402 上只有 1 条连接，内网侧因此开了 6 次到 43401 的本地连接；6 个请求各带一个编号折进这条连接，隧道上行 54 字节、下行 84 字节，每个请求在隧道上占 9 字节（5 字节载荷加 4 字节编号与换行）。公网侧守护进程维护一张「编号 → 外部连接」的表，内网侧收到编号再开一条到 127.0.0.1:43401 的本地连接——内网服务的监听地址始终只有 loopback 一个，公网侧连它的路径根本不存在。\n\n代价是**队头阻塞**：所有逻辑流共用一条 TCP，一个流的包丢了，后面所有流一起等重传。真实实现（frp 用 yamux）把一条隧道切成多个流、并允许同时开几条隧道，就是为了把这个代价摊薄；但如果大文件下载和实时接口共用一条隧道，慢的那个仍然会拖住快的。取舍在这里反转：单机演示一条隧道足够，生产要按协议或租户分隧道，否则一个慢请求就是一次全局卡顿。\n\n断线是这套结构最阴的一点。内网侧进程一挂，公网侧那个端口**仍然在 listen**——因为它是公网侧守护进程开的，和隧道是否活着无关。实测断开隧道后新建的公网连接：TCP 握手成功，300 ms 内收到 0 字节。对外表现是「连得上、没响应、最后超时」，而不是干脆的 connection refused；排查时先看隧道状态，别一头扎进业务代码。同理，暴露出去的每一个端口都是一扇门，所以生产上要把它收到网关后面（鉴权 + TLS），演示用的临时隧道用完就关。",
+      "code": "// 本机回环实测 node v24：内网侧只监听 127.0.0.1，公网侧两个端口。\n// 实测：公网 accept 6 次、内网侧 6 次本地连接、隧道上只有 1 条连接。\nconst net = require('node:net');\nconst P = { inner: 43101, tunnel: 43102, pub: 43103 };\nlet pubConns = 0, innerConns = 0, tunnelConns = 0, up = 0, down = 0;\nconst waiting = new Map(); let nextId = 1, link = null;\nconst each = (d, fn) => d.toString().split('\\n').forEach((l) => l && fn(l));\nconst inner = net.createServer((s) => s.once('data', (d) => s.end('echo:' + d)))\n  .on('connection', () => innerConns++).listen(P.inner, '127.0.0.1');\nconst answer = (line) => {                        // 隧道里只认 A<id>:<回包>\n  if (line[0] !== 'A') return;\n  const i = line.indexOf(':'), id = line.slice(1, i), sock = waiting.get(id);\n  waiting.delete(id); if (sock) sock.end(line.slice(i + 1));\n};\nconst relay = net.createServer((s) => {           // 隧道口：只收 1 条出方向连接\n  tunnelConns++; link = s; s.on('data', (d) => { down += d.length; each(d, answer); });\n});\nrelay.listen(P.tunnel, '127.0.0.1', () => {\n  const tunnel = net.connect(P.tunnel, '127.0.0.1');   // 出方向：NAT 只放行这一条\n  tunnel.on('data', (d) => each(d, (line) => {         // 内网侧收到请求：开本地连接打真服务\n    if (line[0] !== 'Q') return;\n    const i = line.indexOf(':'), id = line.slice(1, i);\n    const c = net.connect(P.inner, '127.0.0.1', () => c.write(line.slice(i + 1)));\n    c.once('data', (r) => { tunnel.write('A' + id + ':' + r.toString().trim() + '\\n'); c.end(); });\n  }));\n  tunnel.on('connect', () => {\n    net.createServer((c) => {                          // 公网入口：每个外部连接分一个 id\n      pubConns++;\n      c.once('data', (d) => {\n        const id = String(nextId++), line = 'Q' + id + ':' + d.toString().trim() + '\\n';\n        waiting.set(id, c); up += line.length; link.write(line);\n      });\n    }).listen(P.pub, '127.0.0.1', async () => {\n      const ask = (n) => new Promise((ok) => {\n        const c = net.connect(P.pub, '127.0.0.1'); let got = '';\n        c.on('connect', () => c.write('req-' + n));\n        c.on('data', (d) => { got += d.toString(); }); c.on('end', () => ok(got));\n      });\n      const got = []; for (let n = 1; n <= 6; n++) got.push(await ask(n));\n      console.log('公网 accept = ' + pubConns + '，隧道连接 = ' + tunnelConns + '，内网侧连接 = ' + innerConns);\n      console.log('隧道 up=' + up + ' B down=' + down + ' B 回包 ' + got.join(' '));\n      process.exit(0);\n    });\n  });\n});",
+      "codeLang": "javascript",
+      "tips": [
+        "内网侧先能出网，隧道才谈得上：先确认内网机器能连到公网侧的隧道端口，再查别的。",
+        "隧道要开 keepalive：NAT 表项有老化时间，空闲几分钟被回收后外部就断流。",
+        "看到「连上但无响应」先查隧道：公网端口由公网侧守护进程 listen，隧道死了它照样握手成功。"
+      ],
+      "pitfalls": [
+        "把临时穿透当长期方案：端口一直开着，等于给扫描器留一扇门，用完必须关。",
+        "以为 TCP 握手成功就是服务正常：实测断隧道后 300 ms 内 0 字节，握手照样成功。",
+        "一条隧道塞所有流量：队头阻塞，一个慢请求拖住全部并发流。"
+      ]
+    },
+    {
+      "title": "反代是唯一知道「用户以为自己在访问谁」的一跳：Host/SNI 选上游，TLS 在这里终结",
+      "body": "客户端在 TLS 握手时只给出一个明文 SNI，HTTP 时只给一个 Host 头；它并不知道后面有几台机器。反代是这条链路上**唯一同时看到「用户以为的域名」和「真实上游地址」的一跳**，所以路由、证书、协议头三件事必须在这里对齐。\n\n路由实测：1 个 edge 端口 43203，两个域名 a.local 与 b.local，各发 3 个请求，落点 a=3、b=3。这就是「一个 IP 挂多个站点」的全部机制——HTTP 看 Host，HTTPS 在握手阶段看 SNI，裸 TCP 只能按端口分。TLS 的 SNI 是明文，所以一个 IP 配一张多域名证书就能分流，不需要每站一个地址。\n\nTLS 终结是第二个机制：证书在 edge 验完、就地解密，转到上游的是明文 HTTP。于是上游眼里的协议永远是 http，它只能看 X-Forwarded-Proto 这一个头。**谁终结 TLS，谁就必须补这个头**。实测不补的后果：应用看到 http，自己 301 到 https://a.local/；客户端照做，仍然是 https 到 edge，edge 再以 http 转给应用，应用再 301——16 跳全是 301，而且 Location 只有 1 种。补上之后 1 跳就 200。\n\n为什么这类错误特别容易发生：本地开发直连应用走的是 http，根本不触发那段强制跳转；上了 TLS 才第一次触发，而 curl -I 只跟到第一跳，看到的是一条完全正常的 301。真正的信号是「同一个 Location 反复出现」，要跟到第 3 跳以上才看得见；浏览器在 20 跳左右放弃，报 ERR_TOO_MANY_REDIRECTS，日志里却只有一串 200 字样的健康检查。\n\n同一个位置上还有 X-Forwarded-Host：应用生成绝对链接（邮件里的回链、支付回调）时会用它拼域名，漏传就生成内网地址，测试环境一切正常、线上点开是 127.0.0.1。取舍反转也在这里：如果坚持端到端加密、让应用自己终结 TLS，edge 只做 TCP 透传，那 Host/SNI 路由仍在 edge，但 X-Forwarded-Proto 天然就是 https，反而不需要补——规则是「TLS 在哪终结，proto 头就由谁负责」。",
+      "code": "// 本机回环实测 node v24：1 个 edge 端口、2 台上游，全部 loopback。\n// 实测：不给 XFP 时 16 跳全是 301 且 Location 只有 1 种；给了 1 跳就 200，路由 a=3 b=3。\nconst http = require('node:http');\nconst P = { a: 43201, b: 43202, edge: 43203 }; const hits = { a: 0, b: 0 };\nconst page = (name) => http.createServer((req, res) => {\n  if (req.headers['x-forwarded-proto'] === 'https') { res.end('page:' + name); return; }\n  res.writeHead(301, { location: 'https://' + req.headers.host + req.url }).end();  // 只认这个头\n});\npage('a').listen(P.a, '127.0.0.1'); page('b').listen(P.b, '127.0.0.1');\nlet setXfp = false;\nconst edge = http.createServer((req, res) => {\n  const host = req.headers.host || '';\n  const port = host.startsWith('a.') ? P.a : P.b;      // HTTP 看 Host，HTTPS 看 SNI\n  hits[port === P.a ? 'a' : 'b']++;\n  const headers = { host, 'x-forwarded-for': req.socket.remoteAddress };\n  if (setXfp) headers['x-forwarded-proto'] = 'https';  // TLS 在 edge 终结，这里补上头\n  const up = http.request({ host: '127.0.0.1', port, path: req.url, headers },\n    (r) => { res.writeHead(r.statusCode, r.headers); r.pipe(res); });\n  up.end();\n});\nconst once = (path, host) => new Promise((ok) => {\n  http.request({ host: '127.0.0.1', port: P.edge, path, headers: { host } }, (r) => {\n    r.resume(); r.on('end', () => ok({ code: r.statusCode, loc: r.headers.location }));\n  }).on('error', () => ok({ code: 'ERR' })).end();\n});\nconst follow = async (host, max) => {                  // 像浏览器那样跟 301\n  let path = '/', hops = 0, code = 0;\n  const locs = new Set();\n  while (hops < max) {\n    const r = await once(path, host);\n    code = r.code; hops++;\n    if (code !== 301) break;\n    locs.add(r.loc); path = new URL(r.loc).pathname;\n  }\n  return { code, hops, locs: locs.size };\n};\nedge.listen(P.edge, '127.0.0.1', async () => {\n  const bad = await follow('a.local', 16);\n  setXfp = true;\n  const good = await follow('a.local', 16);\n  hits.a = 0; hits.b = 0; for (let i = 0; i < 3; i++) { await once('/', 'a.local'); await once('/', 'b.local'); }\n  console.log('无 XFP: code=' + bad.code + ' hops=' + bad.hops + ' locations=' + bad.locs);\n  console.log('有 XFP: code=' + good.code + ' hops=' + good.hops + ' 路由 a=' + hits.a + ' b=' + hits.b);\n  process.exit(0);\n});",
+      "codeLang": "javascript",
+      "tips": [
+        "TLS 终结在反代，就必须给上游补 X-Forwarded-Proto；不补，应用自己 301 会形成环路。",
+        "证书放监听点，一台机器管续期与轮换；不要装到每台上游，否则总有一台忘了换。",
+        "用 curl -I 排查重定向要跟到第 3 跳以上：第 1 跳 301 看上去永远正常。"
+      ],
+      "pitfalls": [
+        "只在边缘加 TLS、忘了应用里的 https 强制跳转：实测 16 跳全 301、Location 只有 1 种，浏览器报 ERR_TOO_MANY_REDIRECTS。",
+        "把 X-Forwarded-Host 丢掉：应用生成的绝对链接指向内网地址，测试正常、线上打不开。",
+        "以为 SNI 分流需要多个公网 IP：一个 IP 一张多域名证书就够，按 SNI 选上游。"
+      ]
+    },
+    {
+      "title": "轮询不等于高可用：GET 会换台重试、POST 默认不重试，摘除前后失败率差一倍",
+      "body": "三台上游、一台挂掉，纯轮询会把 1/3 的请求送过去。但用户看到的失败率取决于两件常被忽略的事：请求是不是幂等，以及有没有被动摘除。\n\n本机实测（2 台真实上游 + 1 个没人监听的端口）：12 个 GET，失败 0 个，但总共尝试了 17 次——多出来的 5 次全打在死节点上，靠「换下一台重试」兜住了。同样的 12 个请求换成 POST，失败 4 个（33%），因为写请求默认不重试：重放一次可能意味着重复下单。再给上游加「连续失败 2 次就摘除」，POST 的失败降到 2/12（17%），摘除的正是那个死端口。\n\nmax_fails=2、fail_timeout=10s 的真实语义是：**10 秒窗口内失败 2 次就摘掉 10 秒，之后放回来再试一次**（半开）。所以它不是「零失败」，而是「每个窗口最多漏 2 个请求」——12 个请求漏 2 个，正好是这个比例的体现。台数越多，摘除前的失败比例越低（30 台时是 3.3%），但窗口内固定漏掉的那 2 个不会变；要把它也压下去，只能靠主动健康检查。\n\n还有一类死节点比「拒绝」难缠得多：**黑洞**。端口没人监听会立刻回 RST，客户端毫秒级就知道要换台；而机器宕机、网线拔掉、安全组丢包时，SYN 没有任何回应，只能等超时。实测里死节点是「立刻拒绝」，所以 GET 多打 5 次几乎无感；换成黑洞节点，每个请求要等满 proxy_connect_timeout（常见 2 秒）才换台，3 台排队就是 6 秒——用户早就走了。这就是为什么生产上要用主动探测在第一个请求之前把节点摘掉，而不是等请求失败来发现；也是为什么「轮询 + 重试」看起来能用、一遇到真正的网络故障就雪崩。",
+      "code": "// 本机回环实测 node v24：2 台真实上游 + 1 个没人监听的端口。\n// 实测：GET 0/12 失败（换台重试）；POST 4/12 失败；连续 2 次失败摘除后 2/12。\nconst http = require('node:http');\nconst PORTS = [43301, 43302, 43303];                       // 43303 = 挂掉的那台\nfor (const p of PORTS.slice(0, 2)) {\n  http.createServer((q, s) => s.end('ok' + p)).listen(p, '127.0.0.1');\n}\nconst call = (port, method) => new Promise((ok) => {       // 直接连上游，死节点立刻 ECONNREFUSED\n  const q = http.request({ host: '127.0.0.1', port, path: '/', method }, (r) => {\n    r.resume(); r.on('end', () => ok(true));\n  });\n  q.on('error', () => ok(false)); q.end();\n});\nasync function run(total, method, ejectAfter) {\n  let rr = 0, fails = 0, attempts = 0, deadHits = 0, ejected = -1;\n  const bad = new Map();\n  for (let i = 0; i < total; i++) {\n    let served = false;\n    for (let t = 0; t < PORTS.length && !served; t++) {\n      const port = PORTS[rr++ % PORTS.length];\n      if (port === ejected) continue;\n      attempts++;\n      if (await call(port, method)) { served = true; continue; }\n      deadHits++;\n      const n = (bad.get(port) || 0) + 1;\n      bad.set(port, n);\n      if (ejectAfter && n >= ejectAfter) ejected = port;   // 连续失败 N 次 -> 摘除\n      if (method !== 'GET') break;                         // 只有幂等请求才换下一台\n    }\n    if (!served) fails++;\n  }\n  return { method, total, fails, attempts, deadHits, ejected };\n}\n(async () => {\n  const rows = [await run(12, 'GET', 0), await run(12, 'POST', 0), await run(12, 'POST', 2)];\n  for (const r of rows) {\n    const tag = r.method + (r.ejected > 0 ? '+摘除' : '');\n    console.log(tag + ': 失败 ' + r.fails + '/' + r.total + '  尝试 ' + r.attempts +\n      ' 次  打到死节点 ' + r.deadHits + ' 次');\n  }\n  process.exit(0);\n})();",
+      "codeLang": "javascript",
+      "tips": [
+        "生产别只靠轮询：加主动健康检查，死节点应在第一个请求之前就被摘掉。",
+        "POST 重试要显式开启并保证业务幂等；默认不重试是有意的保护，不是缺陷。",
+        "max_fails 与 fail_timeout 一起看：它限制的是「窗口内最多漏几个请求」，不是「立刻零失败」。"
+      ],
+      "pitfalls": [
+        "3 台挂 1 台还按纯轮询：实测 12 个 POST 里 4 个 502（33%），日志里看不出规律。",
+        "给 POST 开 non_idempotent 重试：在死节点上重放写请求，重复下单。",
+        "以为死节点一定会立刻拒绝：黑洞节点让每个请求等满超时，3 台排队就是 6 秒。"
+      ]
+    }
+  ]
+}

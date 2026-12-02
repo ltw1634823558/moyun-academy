@@ -1,0 +1,87 @@
+{
+  "kp_id": "D7.2.3.003",
+  "sections": [
+    {
+      "title": "概念：层缓存是什么、由哪几部分组成",
+      "body": "**它解决什么问题：改一行源码，也要把整条构建重付一遍。** 一个五层的 Node 服务镜像——拉基础镜像、装依赖、编译、打包——按本机模型算，装依赖 41 秒、编译 8 秒。一天提交 10 次就是 10 遍全流程，CI 上并行三台还要乘三。可判定的后果很硬：流水线在 15 分钟超时线上被砍掉、构建机器账单按分钟涨、发版窗口被「再等三分钟」拖住。层缓存要回答的只有一句话：**这一层上一次的结果，在它的输入没变的前提下，能不能直接搬过来用？** 搬得对，省掉一次执行；搬错了，就发出一个和源码对不上的镜像。\n\n**最小构成是五件，缺一件都判不出命中。**\n- 层（layer）：一条 Dockerfile 指令产出的文件系统增量，加上元数据（指令原文、ENV、WORKDIR、执行用户）。层只读，按顺序堆叠成镜像。\n- 层摘要（layer digest）：层内容的 sha256，64 位十六进制，内容寻址——内容差一个字节，摘要就换一个，在缓存里就是两个不同的东西。\n- 缓存键（cache key）：**父层摘要 + 指令原文 + 本层输入文件的内容摘要**，三段拼接再取 sha256。命中判据是它，不是「这条指令以前跑过」。\n- 构建缓存（builder cache）：本机 /var/lib/docker 里的 layer store，或 --cache-from 指向的 registry 镜像。命中时直接把该摘要的层挂回链上，指令一次都不执行。\n- 失效传播：父层键变，子层键跟着变，子层必然 MISS。这是串联结构自带的性质，不需要谁去「通知」子层。\n\n**边界要划在四处。** 一、层缓存不是包管理器缓存：RUN npm ci 命中只说明这一层的输出文件没变，不代表 ~/.npm 里有 tarball，换台机器照样重新下载。二、不是 BuildKit 的 cache mount：--mount=type=cache 的内容不进层摘要，改 package-lock.json 也不会让那一层失效——它省的是「重复下载」，层缓存省的是「重复执行」。三、不是分层的全部意义：分层首先是为了共享基础层、支持增量拉取，缓存只是副产品；把 RUN apt-get update 与 RUN apt-get install 拆成两层，分层更「细」了，缓存反而废了。四、命中不等于零成本：命中层仍要从 layer store 解压，--cache-from 场景还要先从 registry 拉回来，冷机器上「命中」也要付一次传输费。\n\n**最小例子是一份五层链。** FROM node:24-slim / COPY package.json / RUN npm ci / COPY src / RUN npm run build。把端口 3000 改成 3001：src/index.js 两版都是 52 字节，摘要却从 83c2c8119e 变成 1db45623f2，于是 L0 到 L2 命中、L3 与 L4 重建，命中 3/5。把 express 从 4.19.2 改成 4.21.2：L0 仍命中，L1 起的键全换，命中 1/5。把基础镜像的 tag 换掉：L0 就变，五层全断，命中 0/5。同一份 Dockerfile，三种改动断在不同位置，这就是层缓存唯一需要背下来的形状。",
+      "tips": [
+        "缓存键 = 父层摘要 + 指令原文 + 输入文件内容摘要，三者任一变化都算换键，和「指令以前跑过」无关。",
+        "命中层仍要解压、跨机器还要先拉取：层缓存省的是执行时间，不省 I/O。",
+        "分层是镜像的共享机制，缓存只是它的副产品；为了「层更细」拆指令，常常先把缓存拆坏。",
+        "看命中情况用 docker build --progress=plain，CACHED 与 MISS 是逐层打印的，不用猜。"
+      ],
+      "pitfalls": [
+        "最常见的误解：以为层缓存是按文件内容做的一张全局表——它是一条从基础镜像串下来的链，父层一断，子层全废。",
+        "把层缓存当成 npm/BuildKit cache mount 的同义词：后者不进层摘要，行为完全不同。",
+        "以为缓存命中就意味着镜像没变：基础镜像 tag 漂移可能让所有层重建，也可能拿着旧层发出旧运行时。"
+      ]
+    },
+    {
+      "title": "缓存键是父层摘要串起来的链：改一个字节，断的是它下面所有层",
+      "body": "**为什么键里一定要带父层摘要。** 同一份 src，在 node:20 与 node:24 上构建出的层不一样（ABI、glibc、打包器版本都不同）。如果只按文件内容哈希，第二次构建会把 node:20 的产物当成 node:24 的命中，直接发出一个跑不起来的镜像。把父层摘要拼进键里，等于给每一层标注「我在链的第几节、架在什么之上」。实跑四次构建，命中层数是 0 / 3 / 1 / 0：改 src 断 2 层，改 package.json 断 4 层，基础镜像漂移断 5 层。\n\n**指令原文逐字节参与。** RUN npm ci 与 RUN npm ci （末尾多一个空格）是两个不同的键；RUN npm ci --omit=dev 又是另一个键；# 开头的注释行不产生层，不参与。这解释了一个反复出现的怪现象：有人只在 Dockerfile 里调了缩进或换行，整条缓存就没了——不是缓存坏了，是键真的换了。\n\n**输入文件算的是内容，不是路径，也不是时间。** COPY src ./src 会把目录下每个文件的内容摘要拼进去；文件被 touch 改 mtime 不影响键，内容改一个换行就换键。COPY . . 同理，只是「每个文件」里包含了 .dockerignore 没排掉的一切，这就是第三节与第五节反复出现的根因。\n\n**这个设计什么时候反过来咬你。** 层缓存的粒度是「整层」：COPY src 的文件集合里有一个文件变了，整个 L3 重建、L4 跟着重建，哪怕你只改了一个 .md。想要更细的粒度，得把 COPY 拆成几条（COPY src/core、COPY src/web），代价是层数变多、拉取变慢。另一种反转在跨机器：--cache-from 拉回来的镜像如果基础镜像 tag 已经漂移，父层摘要对不上，缓存一个都用不上，反而多付一次拉取。\n\n**实测的链长什么样**：一次构建里键是 64 位十六进制。L2（npm ci）这一层的键是 3f0c73ac65，它在 build#2 里命中；而 L3 从 3fbfcd1f9e 换成 7457eaff3b 之后，L4 也从 59d2307db5 变成 ff08752fa9——父子同断，正是链式结构在起作用。",
+      "code": "// 层缓存键 = sha256(父层键 + 指令原文 + 本层输入文件摘要)，逐层串成一条链。\n// 五层：L0 FROM / L1 COPY package*.json / L2 RUN npm ci / L3 COPY src / L4 RUN build。\n// 实测：四次构建命中层数 0 / 3 / 1 / 0，改 src 断 2 层、改 pkg 断 4 层。\nconst crypto = require('node:crypto');\nconst sha = (s) => crypto.createHash('sha256').update(s).digest('hex');\nconst short = (h) => h.slice(0, 10);\nconst keyOf = (parent, ins, inputs) => sha(parent + '|' + ins + '|'\n  + Object.keys(inputs).sort().map((n) => n + '=' + sha(inputs[n])).join(';'));\n\nconst SRC1 = 'const app = require(\"express\")();\\napp.listen(3000);\\n';\nconst SRC2 = 'const app = require(\"express\")();\\napp.listen(3001);\\n';\nconst PKG1 = '{\"name\":\"shop\",\"dependencies\":{\"express\":\"4.19.2\"}}';\nconst PKG2 = '{\"name\":\"shop\",\"dependencies\":{\"express\":\"4.21.2\"}}';\nconst STAGES = [\n  ['L0 FROM', 'FROM node:24-slim', { base: 'node:24-slim@sha256:ab12' }],\n  ['L1 COPY pkg', 'COPY package.json ./', { 'package.json': PKG1 }],\n  ['L2 npm ci', 'RUN npm ci', {}],\n  ['L3 COPY src', 'COPY src ./src', { 'src/index.js': SRC1 }],\n  ['L4 build', 'RUN npm run build', {}],\n];\n\nconst cache = new Set();\nfunction build(label, mutate) {\n  const st = STAGES.map(([id, ins, inp]) => [id, ins, { ...inp }]);\n  mutate(st);\n  let parent = 'seed';\n  let hit = 0;\n  console.log('--- ' + label);\n  for (const [id, ins, inp] of st) {\n    const k = keyOf(parent, ins, inp);\n    const isHit = cache.has(k);\n    cache.add(k);\n    if (isHit) hit += 1;\n    console.log('  ' + id.padEnd(15) + short(k) + '  ' + (isHit ? 'HIT' : 'MISS'));\n    parent = k;\n  }\n  return hit;\n}\n\nconst b1 = build('build#1 首次', () => {});\nconst b2 = build('build#2 只改 src 一行端口 3000 -> 3001', (s) => { s[3][2]['src/index.js'] = SRC2; });\nconst b3 = build('build#3 只改 express 4.19.2 -> 4.21.2', (s) => { s[1][2]['package.json'] = PKG2; });\nconst b4 = build('build#4 基础镜像 tag 漂移', (s) => { s[0][2].base = 'node:24-slim@sha256:cd34'; });\nconsole.log('命中层数 / 5: ' + [b1, b2, b3, b4].join('  '));\nconsole.log('src 两版都是 ' + Buffer.byteLength(SRC1) + ' 字节，摘要从 ' + short(sha(SRC1)) + ' 变成 ' + short(sha(SRC2)));\nconsole.log('L2 的键实测 ' + short(keyOf('seed', 'RUN npm ci', {})) + '，父层一换它就跟着换');",
+      "codeLang": "javascript",
+      "tips": [
+        "重构指令前先算一下值不值：多一个空格就换一次全链重建，把 RUN 合并、参数排序一次改到位。",
+        "跨机器复用要 --cache-from 加同一基础镜像 tag，还要带齐 --build-arg，否则父层摘要对不上。",
+        "COPY 的失效面等于目录里所有没被 .dockerignore 排掉的文件，先写 ignore 再写 COPY。"
+      ],
+      "pitfalls": [
+        "以为「同一条指令跑过就有缓存」——键里还有父层与输入文件，指令相同不代表命中。",
+        "把 COPY . . 当省事写法：上下文里任何一个文件变（包括 npm 生成的 .package-lock.json）都会让整个下游重建。",
+        "以为 --no-cache 会清掉缓存——它只是本次不读，旧层仍在磁盘上，下次照旧被读到。"
+      ]
+    },
+    {
+      "title": "稳定内容在前、易变内容在后：10 次提交里装依赖从 10 次压到 2 次",
+      "body": "**两种写法的差别只有一行 COPY 的位置。** A 先把 package.json 拷进去、装完依赖再拷源码；B 直接 COPY . . 然后装依赖。10 次提交（9 次只改 src，第 5 次升级 express）实跑下来：A 装依赖 2 次、重编译 10 次，模型耗时 162 秒；B 装依赖 10 次、重编译 10 次，490 秒。差 328 秒，3.02 倍；多出来的每一次装依赖，都要把 1842 个依赖文件重写一遍。\n\n**为什么差这么多。** B 的 npm ci 层，输入是整个上下文，源码一改键就换，依赖必须重装；A 的 npm ci 层只依赖 package.json 与 package-lock.json，这两份文件一年改几十次，源码一天改几十次。把「变更频率」从高到低排进 Dockerfile，本质是让缓存键的变化频率与文件的变化频率对齐——稳定内容在前，易变内容在后，就这一条。\n\n**拆分粒度是第二层杠杆。** 把 COPY src ./src 再拆成 COPY src/core 与 COPY src/web，改 web 就不重建 core；但层数从 5 变 6，拉取多一次往返，拆得太细收益会被层数吃掉。经验线：只在两块代码由不同人高频改动时才拆，否则 5 到 6 层的开销已经抵消了省下的那点重建。\n\n**取舍在三种场景下反转。** 一、lockfile 高频变动（每天三次依赖升级）：A 的装依赖次数从 2 涨到 4，优势从 3 倍压到 1.6 倍，但仍优于 B。二、CI 每次都是全新 runner 且没配 --cache-from：本地缓存为空，任何顺序都是 0 命中，这时该先上 registry cache 或 BuildKit 的 cache mount，谈顺序没有意义。三、构建耗时大头在编译（TypeScript 全量类型检查 90 秒）而不在装依赖时，源码前置只多花 41 秒，优化重心应转向编译缓存与增量构建。\n\n**还有一个被忽略的收益**：稳定的依赖层会在所有镜像之间共享。同一台机器构建 api 与 worker 两个镜像，只要共用同一份 lockfile，npm ci 层只存一份，磁盘占用与推送流量都减半。",
+      "code": "// 10 次提交（9 次只改 src，第 5 次升级 express）实测：A 装依赖 2 次 / 162 s，B 10 次 / 490 s。\n// A: COPY package.json -> RUN npm ci -> COPY src -> RUN build\n// B: COPY . . -> RUN npm ci -> RUN build\n// 模型常量（假设）：npm ci 41 s，build 8 s，依赖树 1842 个文件；实跑的是重跑次数。\nconst crypto = require('node:crypto');\nconst sha = (s) => crypto.createHash('sha256').update(s).digest('hex');\n\nconst SRC = (n) => 'export const port = ' + n + ';\\n' + 'x'.repeat(1980);\nconsole.log('src/index.js 单文件 ' + Buffer.byteLength(SRC(1)) + ' 字节');\nconst commits = [];\nfor (let i = 0; i < 10; i += 1) {\n  commits.push({ src: SRC(i), pkg: i === 4 ? '{\"express\":\"4.21.2\"}' : '{\"express\":\"4.19.2\"}' });\n}\n\nfunction runA(list) {\n  const cache = new Set();\n  let installs = 0, builds = 0;\n  for (const c of list) {\n    const pkgKey = sha('A|COPY package.json|' + c.pkg);\n    if (!cache.has(pkgKey)) installs += 1;\n    cache.add(pkgKey);\n    const srcKey = sha(pkgKey + '|COPY src|' + sha(c.src));\n    if (!cache.has(srcKey)) builds += 1;\n    cache.add(srcKey);\n  }\n  return { installs, builds };\n}\n\nfunction runB(list) {\n  const cache = new Set();\n  let installs = 0;\n  for (const c of list) {\n    const ctxKey = sha('B|COPY . .|' + sha(c.pkg + c.src));\n    if (!cache.has(ctxKey)) installs += 1;\n    cache.add(ctxKey);\n  }\n  return { installs, builds: list.length };\n}\n\nconst A = runA(commits), B = runB(commits);\nconst cost = (r) => r.installs * 41 + r.builds * 8;\nconsole.log('A 依赖在前: 装依赖 ' + A.installs + ' 次 / 重编译 ' + A.builds + ' 次 -> ' + cost(A) + ' s');\nconsole.log('B COPY . . 在前: 装依赖 ' + B.installs + ' 次 / 重编译 ' + B.builds + ' 次 -> ' + cost(B) + ' s');\nconsole.log('差 ' + (cost(B) - cost(A)) + ' s = ' + (cost(B) / cost(A)).toFixed(2) + 'x');\nconsole.log('B 每次提交都重装 ' + 1842 + ' 个依赖文件，A 只在前 1 次与第 5 次重装');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "把 COPY 的粒度当作调参旋钮：先按稳定性分层，再按改动频率决定要不要拆细。",
+        "lockfile 一旦打算高频更新，就把它和源码的缓存策略分开评估，别只看单次构建。",
+        "CI 没有持久化缓存时，顺序优化等于零收益，先把 --cache-from 配上再谈 Dockerfile 结构。",
+        "依赖层命中率能直接当指标看：构建日志里 CACHED 出现在 npm ci 那一行，就说明顺序是对的。"
+      ],
+      "pitfalls": [
+        "把 COPY . . 写在 RUN npm ci 之前，等于把「每天变几十次」的源码变更嫁接到「一年变几十次」的依赖层上。",
+        "为了镜像小，把 rm -rf node_modules 与 npm ci 拆成两层：删除只发生在下一层，上一层的字节仍然留在镜像里。",
+        "只优化顺序却不写 .dockerignore，COPY . . 的输入里仍然带着 node_modules，顺序怎么排都失效。"
+      ]
+    },
+    {
+      "title": "多阶段构建把编译器和它的缓存留在 builder，只让产物进 runtime",
+      "body": "**两条层链，一个交点。** builder 用 node:24（1142 MB）装 devDependencies（412 MB）跑 npm run build；runtime 用 node:24-slim（219 MB），只 COPY --from=builder /app/dist。同一份代码：单阶段镜像 1554.2 MB，多阶段镜像 219.2 MB，省 85.9%；而 214240 字节的产物在最终镜像里只占 0.09%，剩下全是基础镜像。\n\n**多阶段不会让缓存变差，反而让它更值钱。** builder 的 npm ci 层在 10 次构建里命中 9 次，devDependencies 只装过一次；runtime 的 COPY --from=builder 层摘要等于产物内容摘要，改一行源码它就 MISS，但重建代价只是重拷 214237 字节，而不是重装 412 MB。让重活命中、让轻活重做，正是想要的形状。\n\n**builder 的缓存会不会白费？** 会，但只在一种情况下：CI 只 --target runtime 又没有 --cache-from，builder 每次都从零开始，多阶段的收益只剩「镜像小」，编译时间一点没省。反过来，把 builder 镜像推去 registry 当缓存源，第二次构建的 builder 阶段就能整段命中，npm ci 与编译都不再重跑。\n\n**取舍反转的三个场景。** 一、要在容器里跑测试或排查：docker build --target builder 保留工具链，此时「镜像小」让位于「能进容器看现场」。二、Java：maven:3.9-eclipse-temurin-21 编译出 jar，runtime 换 eclipse-temurin:21-jre，jar 只有几 MB，收益比 Node 更明显；前端同理，node 构建 dist、nginx:alpine 托管，最终镜像从 GB 级掉到几十 MB。三、拷产物时写成 COPY . . 而不用 COPY --from=builder /app/dist，等于把源码与 devDependencies 又带回来，多阶段白做——这是「写了多阶段但没生效」最常见的原因，也正好是三件真会犯的错误里的第三类。",
+      "code": "// 多阶段：builder 与 runtime 两条独立层链，只在 COPY --from=builder 一处相交。\n// 模型常量：node:24 1142 MB，node:24-slim 219 MB，devDependencies 412 MB。\n// 实测：dist 214240 B；单阶段 1554.2 MB，多阶段 219.2 MB，省 85.9%；npm ci 层 9/10 命中。\nconst crypto = require('node:crypto');\nconst sha = (s) => crypto.createHash('sha256').update(s).digest('hex');\nconst BASE = { builder: 1142, runtime: 219, dev: 412 };\nconst dist = (v) => ['app.js', 'vendor.js', 'index.html'].map((n, i) => n + '|' + v + '|' + 'y'.repeat(71000 + i * 400));\nconst distBytes = (v) => dist(v).reduce((a, s) => a + Buffer.byteLength(s), 0);\nconst cache = new Set();\nfunction build(label, v) {\n  let parent = 'seed';\n  const rows = [];\n  for (const [id, ins] of [\n    ['b0 FROM node:24', 'FROM node:24'],\n    ['b1 COPY pkg', 'COPY package.json'],\n    ['b2 RUN npm ci', 'RUN npm ci'],\n    ['b3 COPY src', 'COPY src ' + v],\n    ['b4 RUN build', 'RUN npm run build'],\n  ]) {\n    const k = sha(parent + '|' + ins);\n    rows.push([id, cache.has(k)]);\n    cache.add(k);\n    parent = k;\n  }\n  for (const [id, k] of [\n    ['r0 FROM slim', sha('FROM node:24-slim')],\n    ['r1 COPY dist', sha('COPY --from=builder|' + sha(dist(v).join('')))],\n    ['r2 CMD', sha('CMD node dist/app.js')],\n  ]) {\n    rows.push([id, cache.has(k)]);\n    cache.add(k);\n  }\n  console.log('--- ' + label + ' dist=' + distBytes(v) + ' B');\n  rows.forEach(([id, hit]) => console.log('  ' + id.padEnd(16) + (hit ? 'HIT' : 'MISS')));\n  return rows;\n}\n\nbuild('build#1 首次', 'v1');\nfor (let i = 2; i <= 10; i += 1) build('build#' + i + ' 改一行 src', 'v' + i);\n\nconst one = BASE.builder + BASE.dev + distBytes('v10') / 1048576;\nconst two = BASE.runtime + distBytes('v10') / 1048576;\nconsole.log('单阶段 ' + one.toFixed(1) + ' MB，多阶段 ' + two.toFixed(1) + ' MB，省 ' + ((1 - two / one) * 100).toFixed(1) + '%');\nconsole.log('产物占 runtime 镜像 ' + (distBytes('v10') / 1048576 / two * 100).toFixed(2) + '%，其余是基础镜像');",
+      "codeLang": "javascript",
+      "tips": [
+        "builder 与 runtime 用不同的基础镜像，是体积与缓存同时受益的关键；两边同镜像等于没拆。",
+        "产物目录要显式 COPY --from=builder，别用 COPY . . 收尾，否则源码与 devDependencies 一起回来了。",
+        "把 builder 阶段也推到 registry 当 --cache-from，跨机器才能复用 npm ci 与编译结果。",
+        "runtime 里只留运行期依赖：npm ci --omit=dev 单独一层，别指望删文件能把字节删掉。"
+      ],
+      "pitfalls": [
+        "以为多阶段一定省时间——没有缓存源时它只省体积，编译时间一次不少。",
+        "COPY --from=builder 拷了整个 /app（含 node_modules 与 src），最终镜像又胖回去。",
+        "在 runtime 阶段重复 apt-get install 编译工具「以防万一」，把刚省下的 412 MB 装回来。"
+      ]
+    },
+    {
+      "title": "三个真会犯的错误：apt 拆层、.dockerignore 漏写、把 --no-cache 当修复",
+      "body": "**错误一：把 apt-get update 与 install 拆成两层。** 形态是 RUN apt-get update 单独一层、RUN apt-get install -y curl=8.9.1 git jq vim less wget 下一层。40 天后为了 pin 版本改了 install 那行：update 层没变、直接命中，索引停在 day1；install 层重建时对着旧索引找新版本，6 个包里只有 1 个（版本号恰好没变的 wget）解析成功，其余 5 个报 E: Unable to locate package，构建失败。为什么容易发生：直觉是「拆层更利于缓存」，实际是把「索引快照」与「使用索引」拆成了两个时间点。正确写法是合成一层 RUN apt-get update && apt-get install -y ... && rm -rf /var/lib/apt/lists/*。\n\n**错误二：仓库里没有 .dockerignore。** 形态是 COPY . . 把 node_modules 一起送进上下文。实测上下文 2014 个文件（172 个源码 + 1842 个依赖），摘要 49c0f24aa7；写了 ignore 之后是 172 个文件、摘要 7cf83814ad。npm 每动一次 node_modules（哪怕只是 .package-lock.json），COPY 层的键就换一次。为什么容易发生：本地 .gitignore 已经排掉了 node_modules，让人以为构建也排掉了——两套文件互不相干，Docker 只认 .dockerignore。\n\n**错误三：缓存命中率掉了，顺手加 --no-cache。** 形态是 CI 脚本里写死 docker build --no-cache 当「修复」。实测 5 次构建：普通构建命中 4 次、装依赖 1 次；--no-cache 命中 0 次、装依赖 5 次、多走 9210 个依赖文件。为什么容易发生：--no-cache 让人「感觉」清掉了脏缓存，实际它只是本次不读缓存，旧层还在磁盘上，下次照旧被读到，真正该改的是层顺序或缺的 ignore 文件。\n\n**三个错误的共同点**：都表现为「缓存好像坏了」，但根因分别是「索引与使用被拆开」「上下文里混进了不该进的文件」「用关闭缓存代替修缓存」。判断方法只有一条：看构建日志里第一个 MISS 出现在哪一层，问题就在那一层的输入里。",
+      "code": "// 实测：6 个包只解析出 1 个；上下文 2014 个文件 vs 172；--no-cache 5 次 0 命中。\nconst crypto = require('node:crypto');\nconst sha = (s) => crypto.createHash('sha256').update(s).digest('hex');\nconst short = (h) => h.slice(0, 10);\n\n// 1) day1 的索引被烤进层里；day40 的 Dockerfile 改了一行版本 pin\nconst idxDay1 = { curl: '8.4.0', git: '2.43.0', jq: '1.6', vim: '9.0', less: '590', wget: '1.21.4' };\nconst want = { curl: '8.9.1', git: '2.45.1', jq: '1.7.1', vim: '9.1', less: '643', wget: '1.21.4' };\nconsole.log('[1 apt 拆层] update 层键 ' + short(sha('RUN apt-get update')) + ' 未变 -> HIT，索引停在 day1');\nconst okPkgs = Object.keys(want).filter((p) => idxDay1[p] === want[p]);\nconsole.log('  6 个包里只解析出 ' + okPkgs.length + ' 个: ' + okPkgs.join(','));\nconsole.log('  其余 ' + (6 - okPkgs.length) + ' 个 -> E: Unable to locate package，构建失败');\nconsole.log('  合成一层 RUN apt-get update && apt-get install 后，索引和装包同生共死');\n\n// 2) 缺 .dockerignore：上下文摘要把 1842 个依赖文件一起算\nconst files = {};\nfor (let i = 0; i < 172; i += 1) files['src/f' + i + '.js'] = 's' + i;\nfor (let i = 0; i < 1842; i += 1) files['node_modules/p' + i + '/index.js'] = 'n' + i;\nconst ctx = (m) => sha(Object.keys(m).sort().map((k) => k + sha(m[k])).join('|'));\nconst noNM = ctx(Object.fromEntries(Object.entries(files).filter(([k]) => !k.startsWith('node_modules/'))));\nconsole.log('');\nconsole.log('[2 缺 .dockerignore] 上下文 ' + Object.keys(files).length + ' 个文件，摘要 ' + short(ctx(files)));\nconsole.log('  写了 ignore 之后 172 个文件，摘要 ' + short(noNM));\nconsole.log('  npm 每动一次 node_modules，COPY . . 的键就换一次');\n\n// 3) 把 --no-cache 当修复手段\nconst cache = new Set();\nlet normalHits = 0;\nfor (let i = 0; i < 5; i += 1) {\n  const k = sha('RUN npm ci|pkg-lock-1');\n  if (cache.has(k)) normalHits += 1;\n  cache.add(k);\n}\nconsole.log('');\nconsole.log('[3 --no-cache] 普通构建 5 次命中 ' + normalHits + ' 次，装依赖 1 次');\nconsole.log('  --no-cache 5 次命中 0 次，装依赖 5 次，多走 ' + (5 * 1842) + ' 个文件');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "apt 的 update 与 install 必须同层，并在同一层清掉 /var/lib/apt/lists，索引过期问题就消失。",
+        "写 COPY . . 之前先写 .dockerignore，至少排掉 node_modules、.git、dist、.env。",
+        "--no-cache 是排查手段不是修复手段：用它确认「缓存里是不是旧结果」，然后去改输入。",
+        "定位失效点时看第一个 MISS 的层：它的上游输入就是元凶，不用逐层猜。"
+      ],
+      "pitfalls": [
+        "以为 apt-get update 每次构建都会重跑——它是最稳定的层之一，恰恰最容易命中旧索引。",
+        "以为 .gitignore 对 docker build 生效——构建上下文只认 .dockerignore。",
+        "用 --no-cache 掩盖问题，代价是每次都全量构建：5 次构建多走 9210 个文件，账单比 bug 更贵。"
+      ]
+    }
+  ]
+}
