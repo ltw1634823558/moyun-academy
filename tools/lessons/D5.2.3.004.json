@@ -1,0 +1,100 @@
+{
+  "kp_id": "D5.2.3.004",
+  "title": "消费组与分区",
+  "sections": [
+    {
+      "title": "概念：消费组与分区是什么、由哪几部分组成",
+      "body": "学完本节你能做出这些可判定结论：一条消息在同一时刻只会被同一消费组里的一个成员处理，因为一个分区在同一代分配里只发给一个成员；组内每个成员拿到几个分区，由分区总数、成员数与分配策略共同决定，和机器快慢无关；消费进度按（组，主题，分区）三元组记录，集中存放在 broker 的内部主题 __consumer_offsets 里；成员加入、主动离开、心跳超时三者任一发生都会触发再均衡，而再均衡期间整个组暂停消费——不是变慢，是停下。反过来还有一条反直觉的判定：组内成员数超过分区总数时，多余成员一条分区也分不到，处于空转状态——白付机器钱，还拖慢每一次再均衡。\n\n最小构成五件套，缺一件系统就不完整。一是消费组：由 group.id 标识，组内成员共享同一份订阅并竞争消息——group.id 相同即同组，它是订阅身份而不是机器身份。二是分区：主题的并行单元，也是分配与顺序保证的最小粒度，同一分区内的消息严格有序，跨分区不保证。三是分配策略：range（按分区序号连续切块）、roundRobin（轮转发牌）、sticky（均衡且迁移最少），决定分区如何落到成员头上，3.8 起还有逐批移交的 cooperative-sticky 变体。四是位移 offset：记录该组在该分区读到哪条，含义是「下一条要读的位置」，持久化在内部主题 __consumer_offsets（默认 50 个分区、3 副本——用消息存消息的进度）。五是组协调者 GroupCoordinator：broker 侧角色，负责成员登记、心跳检查、代次（generation）管理与再均衡调度，是全组的户口本加调度台。\n\n两组边界最容易混，混了架构就歪。第一组：消费组内是竞争消费，组内不是发布订阅——组内成员把分区分光，每条消息只被组内一个人处理；只有不同 group.id 之间才彼此独立、各自维护各自位移、各自全量消费，即跨组广播。想要广播语义，加组名；想扩吞吐，加成员——往组里加成员永远得不到广播。第二组：分区不是副本。分区解决并行度与分区内顺序，副本解决容灾冗余；一个分区的多副本只有 leader 对外服务，副本数从 1 调到 3 不增加任何消费并行度，只增加安全性与存储成本。顺带一条：消费并行度上限等于分区数，与消费者代码写得多高效无关，分区数封顶一切。\n\n最小例子，8 分区 3 消费者的一次再均衡时间线（数字全部来自本篇实跑模拟）：t=0s 组稳定，range 分配为 C1:[P0,P1,P2]、C2:[P3,P4,P5]、C3:[P6,P7]，到达 500 条/秒、消费能力恰好 500 条/秒，积压 0；t=100s C3 进程崩溃，它的 P6、P7 无人拉取；t=145s（session.timeout.ms=45s 到期）协调者判定 C3 死亡、开启再均衡，C1、C2 交还手中分区，全组停止消费；t=157s 新一代分配落定，C1、C2 各拿 4 个分区恢复拉取——全组停摆 12 秒，期间积压净增约 6000 条（2 个空窗分区 x 57 秒无人消费的产物），随后以净 300 条/秒回排，t=169s 回到零积压。这条时间线是本篇所有机制的缩影：分配表决定谁干活，再均衡决定什么时候全员停下，位移决定从哪继续。",
+      "tips": [
+        "组名即订阅身份：同 group.id 即同组竞争，不同组各自全量消费——要广播先改组名，不是加成员。",
+        "判并行度先数分区：消费并行度上限等于分区数，成员再多也只有分区数个在干活。",
+        "看到重复消费或消息丢失，先查位移提交与重置策略，再查业务代码。"
+      ],
+      "pitfalls": [
+        "把组内竞争当成发布订阅：改组名才会广播，往组里加成员只会分摊。",
+        "把分区当副本调容灾：副本数加到 3 不增加任何消费并行度。",
+        "以为 Kafka 全局有序：只有分区内有序，跨分区无序。"
+      ]
+    },
+    {
+      "title": "机制：分配策略——8 个分区怎么落到 3 个消费者头上",
+      "body": "分配策略决定 8 个分区怎么落到 3 个成员头上——同样三个消费者，三种策略给出三张不同的分配表，成员变更时的代价也完全不同。先看初始分配（实跑）：range 按分区序号连续切块，8/3 商 2 余 2，前 2 名各拿 3 个、末位拿 2 个，得 C1:[P0,P1,P2]、C2:[P3,P4,P5]、C3:[P6,P7]——均匀，但 10 个分区 3 人时会切出 4/3/3，序号越靠前拿得越多；roundRobin 逐个轮转发牌，C1:[P0,P3,P6]、C2:[P1,P4,P7]、C3:[P2,P5]，初始就精确均匀。真正的分水岭在成员变更后的再均衡：C3 崩溃，8 个分区要在幸存的 C1、C2 之间重新分配，实跑测得换手分区数——range 3 个（边界 P3 从 C2 移到 C1，加上 C3 的 P6/P7 换主），roundRobin 4 个（不止 C3 的 2 个分区换主，幸存者之间 P3、P4 也互换了主人——轮转对齐变了，没坏的人也要重新对表），sticky 2 个（C3 的 P6、P7 被平分给邻居，其余 6 个分区原地不动）。\n\n迁移量就是停摆的账面：cooperative-sticky 之外的策略都是急切的（eager）——一进再均衡，所有人先交还全部分区、停止拉取，直到新分配同步完成才恢复。迁移 4 个分区意味着 4 个分区的消费在停摆期完全中断；迁移 2 个意味着其余 6 个分区理论上本可以不停——sticky 配合增量协作式再均衡（cooperative-sticky）正是这么做的，分批移交、未移交的分区照常消费。所以成员常变的组（滚动发布、自动扩缩）优先 sticky 系；range 在多主题订阅下还有第二重坑：它对每个主题分别切块再叠加到成员头上，主题一多，序号靠前的成员拿到的分区总数明显超过均值——5 个主题各 5 分区 3 成员，首位成员 10 个、末位 5 个；roundRobin 全局轮转虽均匀，但成员变更时几乎全员重新对表。\n\n并行度的账还有一条上限规则：分区是并行度的最小单位，分不到分区的成员就是空转。8 分区 12 成员时实跑：C1..C8 各拿 1 个，C9..C12 拿到空集，4 人整场只发心跳不拉消息——集群照付 12 份资源，干活的是 8 份。成员数超过分区数不但浪费，还拖慢每次再均衡：join 阶段要等每个成员上报自己的订阅与分配方案，人越多这一步越慢（本篇真实错误 2 实测 3 人 9.5s、12 人 23s）。",
+      "code": "// 实跑模拟: 消费组分区分配 -- range / roundRobin / sticky\n// A: 8 分区 3 消费者初始分配; B: C3 离开后再均衡的迁移量; C: 8 分区 12 消费者的空转\nconst P8 = [\"P0\", \"P1\", \"P2\", \"P3\", \"P4\", \"P5\", \"P6\", \"P7\"];\nconst M3 = [\"C1\", \"C2\", \"C3\"];\nfunction rangeAssign(parts, members) {              // 按分区序号连续切块\n  const assign = {}; members.forEach(m => assign[m] = []);\n  let p = 0;\n  for (let i = 0; i < members.length; i++) {\n    const take = Math.floor(parts.length / members.length) +\n      (i < parts.length % members.length ? 1 : 0);\n    for (let j = 0; j < take; j++) assign[members[i]].push(parts[p++]);\n  }\n  return assign;\n}\nfunction roundRobinAssign(parts, members) {         // 逐个轮转发牌\n  const assign = {}; members.forEach(m => assign[m] = []);\n  parts.forEach((pt, i) => assign[members[i % members.length]].push(pt));\n  return assign;\n}\nfunction stickyAssign(parts, prev, members) {       // 保留原持有; 空闲分区给持有最少的成员\n  const assign = {}; const free = [];\n  members.forEach(m => assign[m] = []);\n  for (const pt of parts) {\n    const owner = members.find(m => (prev[m] || []).includes(pt));\n    if (owner) assign[owner].push(pt); else free.push(pt);\n  }\n  while (free.length) {\n    const pt = free.shift();\n    assign[members.reduce((a, b) => assign[a].length <= assign[b].length ? a : b)].push(pt);\n  }\n  return assign;\n}\nconst show = a => Object.entries(a).map(([m, pts]) =>\n  m + \"[\" + (pts.length ? pts.join(\",\") : \"IDLE\") + \"]\").join(\" \");\nfunction moves(before, after, parts) {              // 再均衡时换了主人的分区数\n  return parts.filter(pt => {\n    const o1 = Object.keys(before).find(m => before[m].includes(pt));\n    const o2 = Object.keys(after).find(m => after[m].includes(pt));\n    return o1 !== o2;\n  }).length;\n}\nconsole.log(\"== A: 8 分区 3 消费者, 初始分配 ==\");\nconst r0 = rangeAssign(P8, M3), rr0 = roundRobinAssign(P8, M3);\nconsole.log(\"range      -> \" + show(r0));\nconsole.log(\"roundRobin -> \" + show(rr0));\nconsole.log(\"== B: C3 离开, 8 分区重新分配给 C1/C2 ==\");\nconst m2 = [\"C1\", \"C2\"];\nconst r1 = rangeAssign(P8, m2), rr1 = roundRobinAssign(P8, m2), st1 = stickyAssign(P8, r0, m2);\nconsole.log(\"range      -> \" + show(r1) + \"  迁移 \" + moves(r0, r1, P8) + \" 个分区\");\nconsole.log(\"roundRobin -> \" + show(rr1) + \"  迁移 \" + moves(rr0, rr1, P8) + \" 个分区\");\nconsole.log(\"sticky     -> \" + show(st1) + \"  迁移 \" + moves(r0, st1, P8) + \" 个分区\");\nconsole.log(\"== C: 8 分区 12 消费者 ==\");\nconst M12 = Array.from({ length: 12 }, (_, i) => \"C\" + (i + 1));\nconst r12 = rangeAssign(P8, M12);\nconst idle = M12.filter(m => r12[m].length === 0);\nconsole.log(\"range -> C1..C8 各拿 1 个, idle: \" + idle.join(\",\") + \" (共 \" + idle.length + \" 人空转\");",
+      "codeLang": "javascript",
+      "tips": [
+        "成员数不要超过分区数：超出的成员只贡献心跳与再均衡成本，不贡献吞吐。",
+        "多主题订阅优先 sticky 或 cooperative-sticky：range 按主题分别切块，序号靠前的成员拿得明显多。",
+        "看迁移量选策略：成员常变（滚动发布、自动扩缩）的组，sticky 的原地保留价值最大。"
+      ],
+      "pitfalls": [
+        "把 range 当默认万金油：多主题下首个成员可能拿走近一半分区，热点集中在少数实例上。",
+        "以为加消费者必然线性扩吞吐：分区数封顶后，多出来的人 idle 且每次再均衡都更慢。",
+        "混淆分配策略与消费语义：换策略只改谁拿哪个分区，组内竞争、跨组广播的语义不变。"
+      ]
+    },
+    {
+      "title": "机制：再均衡的代价——stop-the-world 与两组超时参数的账",
+      "body": "再均衡由三类事件触发：新成员加入（扩容上线）、成员主动离开（优雅关闭会先发离组请求，几乎立刻触发）、成员失联被心跳超时判死（崩溃、网络分区、长时间 GC）。代价是 stop-the-world：协调者进入 PREPARING_REBALANCE 状态，组内所有成员交还分区、停止拉取，等新一代 generation 号下发、分配表同步完成才恢复——期间到达的消息不丢、也不被处理，只是积压在 broker 里。实跑模拟一次成员崩溃的完整账（8 分区 3 成员、到达 500 条/秒、单成员 500 条/秒）：session.timeout.ms=45s 时，C3 的 2 个分区有 57 秒无人消费（45s 判死等待 + 12s 再同步），其中再均衡停摆 12 秒全组归零，积压峰值 6000 条，距崩溃 69 秒才回到零积压；把 session.timeout.ms 收到 10s，判死快了，无人消费窗口缩到 22 秒，但停摆仍是 12 秒——判死等待和再同步是两段独立开销，调参只能压缩第一段。\n\n参数账有两道门，守的是两种不同的死法。第一道 session.timeout.ms（默认 45s）守进程死活：心跳线程每 3 秒报一次到（heartbeat.interval.ms 默认取 session.timeout 的 1/3），broker 超时没等到就判死亡——GC 停顿 5 秒不会误杀（有 15 秒容忍），但把它调到 10s 以下要小心，一次 8 秒的 STW 就足以被误判，一次误判就是一次全组停摆。第二道 max.poll.interval.ms（默认 300s，应用侧参数）守处理速度：两次 poll() 的最大允许间隔，超了说明「进程活着但处理不动」，消费者主动离组触发再均衡。单批 500 条 x 单条 0.5s = 250 秒，对 300 秒上限只剩 50 秒余量——下游稍一抖动（单条涨到 0.72 秒）就越线，这正是本篇真实错误 1 的复现入口。两道门分属两个线程两层判活：进程死用 session.timeout 判，处理慢用 max.poll.interval 判，混着调必然误伤。\n\n死循环的机理要单独说透，因为它是再均衡最危险的形态：处理超过 max.poll.interval -> 被请出组 -> 再均衡把全组停下来 -> 慢消息原封不动还在头上 -> 重入组的成员再读同一批 -> 再次超时 -> 再被请出组。每一轮全组停摆、位移纹丝不动、积压线性上涨，循环不会自己停。生产上它的伪装是「偶发下游抖动」：白天一两次看不出异常，下游一慢整组停摆；日志里 joined/left the group 高频成对出现就是它。出口只有一个——把慢处理移出 poll 线程或给单条处理设上限，调大 max.poll.interval 只是把引爆点后移。",
+      "code": "// 实跑模拟: 再均衡 stop-the-world 的积压代价 + 两组超时参数的账\n// 场景: 8 分区 3 成员, 到达 500 条/s, 单成员消费 500 条/s; C3 在 t=100s 崩溃, 重新同步需 12s\nfunction simulate(sessionTimeoutSec) {\n  const ARRIVE = 500, RATE = 500, CRASH = 100, SYNC = 12, HORIZON = 220;\n  let backlog = 0, peak = 0, detect = CRASH + sessionTimeoutSec, resume = detect + SYNC, caughtUp = -1;\n  for (let t = 1; t <= HORIZON; t++) {\n    backlog += ARRIVE;\n    const consumers = t <= CRASH ? 3 : (t > detect && t <= resume ? 0 : 2); // 停摆期全组 0\n    backlog = Math.max(0, backlog - consumers * RATE);\n    if (backlog > peak) peak = backlog;\n    if (caughtUp < 0 && t > resume && backlog <= 0) caughtUp = t;\n  }\n  return { detect: detect, resume: resume, peak: peak, caughtUp: caughtUp };\n}\nfor (const st of [45, 10]) {\n  const r = simulate(st);\n  console.log(\"session.timeout=\" + st + \"s -> C3 分区无人消费 \" + (r.resume - 100) +\n    \"s, 全组停摆 \" + (r.resume - r.detect) + \"s, 积压峰值 \" + r.peak +\n    \" 条, t=\" + r.caughtUp + \"s 零积压(距崩溃 \" + (r.caughtUp - 100) + \"s)\");\n}\n// 参数账: session.timeout 守心跳(进程死活), max.poll.interval 守处理(业务慢)\nconst HB = 3, ST = 45, RECORDS = 500, MS = 0.5, MPI = 300;\nconsole.log(\"心跳门: heartbeat.interval \" + HB + \"s <= session.timeout \" + ST + \"s / 3 [OK] GC 停 5s 不误杀\");\nconsole.log(\"poll门: 单批 \" + RECORDS + \" 条 x \" + MS + \"s = \" + (RECORDS * MS) + \"s < max.poll.interval \" + MPI + \"s, 余量 \" + (MPI - RECORDS * MS) + \"s [OK]\");\nconsole.log(\"下游抖动单条涨到 0.72s -> \" + Math.round(RECORDS * 0.72) + \"s > \" + MPI + \"s -> 被请出组 FAIL -> 见真实错误1\");",
+      "codeLang": "javascript",
+      "tips": [
+        "max.poll.interval.ms 按最慢批 x 2 留余量：250s 的批配 300s 上限就是事故配方。",
+        "再均衡期间消息不丢只是积压：恢复后先看积压深度，再评估要不要限流保护下游。",
+        "心跳与 poll 分属两层判活：进程死用 session.timeout 判，处理慢用 max.poll.interval 判，别混着调。"
+      ],
+      "pitfalls": [
+        "把 session.timeout.ms 调小当快速容错：GC 抖动被误判死亡，一次停顿引发一次再均衡风暴。",
+        "在 poll 线程里做同步长调用（HTTP、大事务、慢 SQL）：处理时间悄悄越过 max.poll.interval，被踢后同一批消息再来一遍。",
+        "只盯单次停摆时长不看触发频率：每月一次的 12s 停摆无所谓，每分钟一次就是事故。"
+      ]
+    },
+    {
+      "title": "机制：分区数=并行度上限——吞吐曲线与分区规划",
+      "body": "分区是并行度的基本单位：一个分区同一时刻只被组内一个成员拉取，所以消费吞吐上限 = min(分区数 x 单分区吞吐, 成员数 x 单消费者吞吐)——两条约束谁低谁说了算。实跑曲线把这件事画得很直白（单分区读吞吐 1000 条/秒、单消费者处理上限 2000 条/秒）：C=4 人时，分区数 1->8 吞吐一路 1000->2000->4000->8000 条/秒线性上涨，全部标 [P]（被分区数封顶）；继续加分区到 16、32，吞吐停在 8000——切换成 [C]，消费者处理能力封顶了。C=8 人时同一条曲线把封顶点推迟到 P=16。结论一句话：吞吐停止增长的那一格，就是短板从分区数换成消费者数的切换点，加什么才有效取决于当前卡在哪一侧。\n\n规划公式由此而来：分区数 >= 目标吞吐 / 单分区吞吐，成员数 >= 目标吞吐 / 单消费者吞吐，且成员数 <= 分区数（超过了就是空转）。目标 12000 条/秒、单分区 1000 条/秒、单消费者 2000 条/秒 -> 至少 12 个分区、6 个消费者，且永远不要配到第 13 个人。分区数要在建主题时一次给足并留 20%~50% 余量：事后加分区会破坏按键路由的分区局部性——同键的消息会落到新分区，按键聚合的窗口计算被打乱；而缩分区在 Kafka 里做不到，只能重建主题。\n\n为什么分区不是越多越好——三笔成本随分区数只涨不降。文件句柄与内存：每个分区一组段文件加索引再乘副本数，256 分区 x 3 副本 = 1536 个文件句柄，8 分区只要 48 个，broker 资源按分区数线性走。故障转移时间：broker 宕机，控制器要为该机上的所有分区重选 leader，分区越多这一步越久，整个集群在这段时间处于降级状态。端到端延迟：固定到达速率被更多分区摊薄后，生产者 linger 窗口内每个分区只凑到一点点消息——到达 8000 条/秒、linger 10ms，P=8 时每批 10 条批量还能用；P=256 时每批 0.3 条，批量机制名存实亡，每秒 25600 次请求把 broker 打成请求风暴，单条端到端延迟反而上升。分区数是按目标吞吐算出来的数，不是越多越保险的数。",
+      "code": "// 实跑模拟: 分区数 = 消费并行度上限 -- 吞吐曲线与分区规划\n// 单分区读吞吐上限 1000 条/s, 单消费者处理上限 2000 条/s\nconst PER_PART = 1000, PER_CONS = 2000;\nconst cap = (P, C) => Math.min(P * PER_PART, C * PER_CONS);\nconsole.log(\"[P]=被分区数封顶 [C]=被消费者数封顶\");\nfor (const C of [4, 8]) {\n  const row = [];\n  for (const P of [1, 2, 4, 8, 16, 32])\n    row.push(\"P\" + P + \"=\" + cap(P, C) + (P * PER_PART <= C * PER_CONS ? \"[P]\" : \"[C]\"));\n  console.log(\"C=\" + C + \": \" + row.join(\"  \"));\n}\nconsole.log(\"规划: 目标 12000 条/s -> 分区 >= 12000/\" + PER_PART + \"=12 个, 消费者 >= 12000/\" + PER_CONS + \"=6 人\");\nconsole.log(\"分区不是越多越好 (到达 8000 条/s, linger 10ms, 批量被分区数摊薄):\");\nfor (const P of [8, 64, 256]) {\n  const perBatch = 8000 * 0.01 / P;\n  console.log(\"P=\" + String(P).padStart(3) + \" -> 每批 \" + perBatch.toFixed(1) + \" 条, 请求 ~\" +\n    (P * 100) + \" 次/s\" + (P >= 64 ? \" FAIL 批量碎成请求风暴\" : \" [OK]\"));\n}\nconsole.log(\"句柄: P x 副本3 x 2 文件: P=256 要 \" + (256 * 3 * 2) + \" 个 vs P=8 要 \" + (8 * 3 * 2) + \" 个; 故障转移重选主同样乘 P\");",
+      "codeLang": "javascript",
+      "tips": [
+        "建主题时按公式一次算足分区并留余量：事后加分区破坏按键局部性，缩分区做不到。",
+        "扩容前先看吞吐卡在 [P] 还是 [C]：卡分区数就加分区，卡消费者就加机器，加错方向白花钱。",
+        "压测出自己真实的单分区吞吐与单消费者吞吐：本篇 1000/2000 是模拟参数，你自己的数要用真流量量。"
+      ],
+      "pitfalls": [
+        "以为分区越多吞吐越高：过了消费者封顶点之后，加分区只增加句柄、选举时间与批量碎片。",
+        "低速率主题配超大分区数：每批凑不满消息，请求次数暴涨，端到端延迟不降反升。",
+        "用统一分区数套所有主题：1 条/秒的配置主题和 1 万条/秒的订单主题需要的分区数差三个数量级。"
+      ]
+    },
+    {
+      "title": "机制：offset 与位移提交语义——__consumer_offsets、组隔离与重置",
+      "body": "位移提交回答「读到哪了」：消费端定期把（组，主题，分区）-> 下一条要读的位移，写入 broker 的内部主题 __consumer_offsets，协调者按组名定位到其中 50 个分区之一，从那里读出全组的进度。committed offset 的语义是「下一条要读的位置，不是最后处理完的位置」——这个错位就是重复消费的根源：崩溃后从已提交位移重读，重读窗口内处理过但没来得及提交的那段会被再处理一遍。实跑给出重复上界的账（处理 100 条/秒，t=12.7s 崩溃，已处理 1270 条）：auto-commit 5 秒间隔，最后一次提交在 t=10s，重启后重复 270 条；手动 1 秒一提交，最后提交在 t=12s，重复 70 条。提交越勤重复窗口越小，代价是提交请求越多——两万条/秒的组按 1 秒提交并不贵，按 50ms 提交就是请求风暴。\n\n位移按（组，主题，分区）三元组隔离，这条设计直接给出广播语义：order-service 与 analytics 两个组订同一个 orders 主题，各自维护各自的位移表，互不可见——实跑里 order-service 的 P0 已提交到 400、P1 到 620，而 analytics 作为新组没有任何提交记录。两个组都能消费这个主题的全量消息，这就是发布订阅（广播）在 Kafka 里的实现方式：不是加成员，是加组名。同一个组内部则相反：分配表把分区分光，每条消息只被一个人处理，这是竞争消费。一条消息「被处理几次」由组结构决定：组内一次，组间每组一次。\n\nauto.offset.reset 决定新组或无有效位移时的起点，两种默认的差异就是回放语义的全部：实跑（存量 1000 条 + 增量 100 条）显示 earliest 从 0 回放，共消费 1100 条；latest 从 1000 开始，只消费 100 条，存量全部跳过。判据只有一条——这组对上线前已存在的历史消息有没有义务：对账、数仓回填、审计类组必须 earliest；只关心实时事件的组用 latest，别把三年的历史灌给下游。重置 offset 是同一语义的运行时版本：把已有组的位移重置到 earliest 或时间戳，等于让全组按新语义重新回放——重置之前先确认下游幂等，否则回放风暴直接打穿下游。",
+      "code": "// 实跑模拟: offset 位移提交 -- __consumer_offsets 按 (组, 主题, 分区) 存进度\n// 跨组隔离 = 广播; 组内分配 = 竞争; auto.offset.reset 决定新组起点\nconst committed = new Map();                        // key = 组|主题|分区 -> 下一条要读的 offset\nconst key = (g, t, p) => g + \"|\" + t + \"|\" + p;\nconst commit = (g, t, p, next) => committed.set(key(g, t, p), next);\nconst resumeAt = (g, t, p) => committed.has(key(g, t, p)) ? committed.get(key(g, t, p)) : -1;\nconst TOPIC = \"orders\", EXISTING = 1000, INCOMING = 100;   // 存量 1000 条 + 增量 100 条\ncommit(\"order-service\", TOPIC, 0, 400);             // 老组在 P0 消费到 400 后停过\ncommit(\"order-service\", TOPIC, 1, 620);\nconsole.log(\"== 同一 topic, 两个组各自独立 (跨组广播, 组内竞争) ==\");\nconsole.log(\"order-service P0 从已提交位移 \" + resumeAt(\"order-service\", TOPIC, 0) + \" 继续 (P1 已到 \" + resumeAt(\"order-service\", TOPIC, 1) + \")\");\nconsole.log(\"analytics(新组) 无任何提交记录 -> 起点由 auto.offset.reset 决定\");\nconsole.log(\"== 新组两种默认的回溯差异 ==\");\nconsole.log(\"earliest -> 从 0 回放, 共消费 \" + (EXISTING + INCOMING) + \" 条 (存量 \" + EXISTING + \" + 增量 \" + INCOMING + \")\");\nconsole.log(\"latest   -> 从 \" + EXISTING + \" 开始, 只消费 \" + INCOMING + \" 条, 存量全部跳过 -> 想补数据却静默丢数据 FAIL\");\nconsole.log(\"== 提交方式: 崩溃后重复消费上界 (处理 100 条/s, t=12.7s 崩溃, 已处理 1270 条) ==\");\nfor (const pair of [[\"auto-commit 5s\", 5], [\"manual 1s\", 1]]) {\n  const last = Math.floor(12.7 / pair[1]) * pair[1];\n  const dup = 1270 - last * 100;\n  console.log(pair[0] + \": 最后提交 @\" + last + \"s -> 重启后重复 \" + dup + \" 条\" +\n    (pair[1] === 5 ? \" (丢一整个提交间隔的进度)\" : \" [OK] 上界 1s x 100 条\"));\n}\nconsole.log(\"committed = 下一条要读的, 不是最后处理完的 -> 重复消费是常态, 下游幂等是必修课\");",
+      "codeLang": "javascript",
+      "tips": [
+        "新组上线前明确 auto.offset.reset 与业务义务的匹配：有回溯义务 earliest，只看增量 latest，写进配置评审。",
+        "处理完一批先提交再继续（手动同步提交）：重复窗口缩到批间隔，代价可控。",
+        "位移监控按（组，主题，分区）盯 lag 与提交停滞：提交时间戳长时间不动就是死循环的第一信号。"
+      ],
+      "pitfalls": [
+        "把 committed 当「最后处理完的」：崩溃重读的那段被再处理一遍，下游不幂等就是重复扣款。",
+        "auto-commit 间隔设得比处理周期还长：崩溃时丢掉一整个间隔的进度，重复消费量随间隔线性涨。",
+        "给只看增量的组默认 latest，事后才发现需要历史：存量已被跳过，能否回放取决于保留期是否还兜得住那段时间。"
+      ]
+    },
+    {
+      "title": "真实错误：慢消息踢出循环、扩容白付钱、连环再均衡停摆",
+      "body": "三个真实错误按「形态、实跑数据、为什么容易发生」复盘，分别打在分配、再均衡、并行度三条机制线上。\n\n错误一：单条消息处理 6 分钟 > max.poll.interval 5 分钟，实例被踢出组反复再均衡、全组停摆。形态：某条消息触发超慢路径（上游字段缺失导致每次都走重试兜底，累计 360 秒），消费循环处理这一批时两次 poll 间隔越过 300 秒，协调者把该成员请出组。实跑复现时间线：每一轮都是同一个剧本——处理到 300s 被判失联，再均衡全组停摆 30s（积压净增 500 条/秒 x 30s = 15000 条），磨完这批共 360s 但 generation 已变、位移提交失败、进度归零；三轮下来全组停摆 90s、组积压 +45000 条、慢分区消费进度 0 条。为什么容易发生：单条 6 分钟在灰度期被当成偶发慢忽略，max.poll.interval 保持库默认 300s；更隐蔽的是再均衡把全组拖下水，故障看起来像整个集群变慢，日志里却只有一对不起眼的 left the group。\n\n错误二：扩容消费者从 3 个到 8 个（分区恰好 8 个），再扩到 12 个——吞吐不变、再均衡变慢、4 人白付钱。实跑：members=3 吞吐 6000 条/秒、再均衡约 9.5s；members=8 吞吐 8000、再均衡约 17s；members=12 吞吐仍是 8000、idle 4 人、再均衡约 23s。从 8 到 12 的四次扩容动作净产出：吞吐 0 提升、每次再均衡多花 6 秒、每月多付 4 台机器的钱。为什么容易发生：容量规划按「人越多越快」的直觉走，没先算分区数这道并行度上限；扩容指令在高峰期发出，再均衡 stop-the-world 的 23 秒恰好叠在流量最高点上，等于自己制造一次全组停顿。\n\n错误三：慢批成员把全组拖进连环再均衡死循环。形态：成员 A 卡一条 360s 的慢消息，再均衡要等它重新入组（它处理完才回来），等待 365s 远超其余成员的 300s 间隔，其余 5 人被陆续踢出、重入，再触发下一轮再均衡。实跑对比：未修复时 2 轮下来耗时 1330s，其中全组停摆 730s、占 55%，被踢 10 人次；把慢处理移出 poll 线程（异步化）后，A 3 秒即可重入，一轮停摆 8s 收敛，被踢 0 人次。为什么容易发生：max.poll.interval 是组级连锁反应的引信——一个人的慢批不是一个人的事，等它入组的 365s 会把健康成员也拖过超时线；修复方向不是调大超时参数（那只是把引爆点后移），而是把慢处理移出 poll 线程、给单条处理时间设上限（超限直接走死信重试路径）。三个错误的共同形态：参数默认值在流量结构变化时没有跟着重估——慢消息从 0.5s 涨到 360s、成员从 3 涨到 12，参数账没人重算。上线自检三问：最慢单条处理多久、对 max.poll.interval 留了几倍余量？成员数是否超过分区数？再均衡触发频率有没有监控？",
+      "code": "// 实跑复现三个真实错误: 慢消息踢出循环 / 扩容白付钱 / 连环 rebalance\n// ---- 错误1: 单条消息 360s > max.poll.interval 300s -> 被踢 -> 重读同一批 -> 循环 ----\nfunction slowKick(cycles) {\n  const MPI = 300, SLOW = 360, SYNC = 30, ARRIVE = 500;\n  let t = 0, stop = 0, backlog = 0;\n  for (let c = 1; c <= cycles; c++) {\n    t += MPI;                                        // 处理到 300s: 两次 poll 间隔超限, 协调者判失联\n    stop += SYNC; backlog += ARRIVE * SYNC;          // 再均衡, 全组停摆, 积压净增\n    t += SLOW - MPI;                                 // 磨完这批共 360s, 但 generation 已变 -> 提交失败\n    console.log(\"cycle\" + c + \": t=\" + t + \"s, 停摆+\" + SYNC + \"s, 积压+\" + (ARRIVE * SYNC) + \" 条, 本批进度 0\");\n  }\n  console.log(\"error1 \" + cycles + \" 轮: 全组停摆 \" + stop + \"s, 慢分区消费进度 0 条, 组积压 +\" + backlog + \" 条 FAIL\");\n}\nslowKick(3);\n// ---- 错误2: 8 分区, 消费者 3 -> 8 -> 12: 吞吐不变 / 再均衡变慢 / 出现 idle ----\nconst PER_PART = 1000, PER_CONS = 2000;\nconst cap = (P, C) => Math.min(P * PER_PART, C * PER_CONS);\nconst syncCost = C => 5 + 1.5 * C;                   // join+sync 随成员数线性变慢 (模拟模型)\nfor (const C of [3, 8, 12])\n  console.log(\"members=\" + String(C).padStart(2) + \" P=8 -> 吞吐 \" + cap(8, C) + \"/s, idle \" +\n    Math.max(0, C - 8) + \" 人, 再均衡 ~\" + syncCost(C).toFixed(1) + \"s\");\n// ---- 错误3: 成员 A 卡慢批 -> 再均衡等它 365s -> 其余成员 300s 超时被踢 -> 连环 rebalance ----\nfunction cascade(fixed) {\n  const MPI = 300, SLOW = 360, N = 6, SYNC = 5;\n  let t = 0, stw = 0, rounds = 0, kicked = 0;\n  while (rounds < 2) {\n    rounds++;\n    const aRejoin = fixed ? 3 : SLOW;                // 修复: 慢处理移出 poll 线程, 3s 即可重入组\n    const gen = aRejoin + SYNC;\n    t += gen; stw += gen;\n    if (!fixed) kicked += N - 1;                     // 停摆 365s > 300s: 其余 5 人等待中被踢重入\n    console.log(\"round\" + rounds + \": 全组停 \" + gen + \"s (等 A \" + aRejoin + \"s + sync \" + SYNC + \"s)\" +\n      (fixed ? \" [OK]\" : \", 其余 \" + (N - 1) + \" 人被踢重入\"));\n    if (fixed) break;\n    t += MPI;                                        // 新一代里 A 又卡同一批, 300s 后再次触发再均衡\n  }\n  console.log((fixed ? \"[fixed ] \" : \"[broken] \") + \"rounds=\" + rounds + \", elapsed=\" + t + \"s, 全组停摆 \" +\n    stw + \"s (占比 \" + Math.round(stw / t * 100) + \"%)\" + \", 被踢 \" + kicked + \" 人次\");\n}\ncascade(false);\ncascade(true);",
+      "codeLang": "javascript",
+      "tips": [
+        "日志里 rebalance joined/left 频次是死循环的第一信号：按小时统计次数，突增即告警。",
+        "慢处理移出 poll 线程（异步化 + 完成后手动提交）：poll 间隔恒短，max.poll.interval 不再是引信。",
+        "扩容前先算并行度账：分区数封顶时，扩容动作本身（停摆 + 参数重估）是唯一产出。"
+      ],
+      "pitfalls": [
+        "把死循环当容量不足加机器：加人只会让再均衡更慢，慢消息与超时参数的账没变。",
+        "调大 max.poll.interval 掩盖慢消息：慢分区无人消费窗口被拉长到半小时量级，问题只是延后爆发。",
+        "高峰期执行扩容或滚动发布：再均衡 stop-the-world 叠在流量峰值上，等于自己制造一次全组停顿。"
+      ]
+    }
+  ]
+}

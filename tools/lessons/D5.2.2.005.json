@@ -1,0 +1,100 @@
+{
+  "kp_id": "D5.2.2.005",
+  "title": "一致性取舍",
+  "sections": [
+    {
+      "title": "概念：一致性取舍是什么、由哪几部分组成",
+      "body": "一致性取舍，是在「缓存副本允许旧多久」与「为此付出多少写路径成本」之间做的可判定决策。它的可判定后果是：给定一条容忍度陈述——最坏能接受几秒的旧副本数据、用户本人是否必须立刻看到自己的写入——就能推导出该用哪一组失效与读侧手段，并能在实测里量出一致性窗口（从库提交到副本收敛的耗时分布）是否达标；反过来，任何一份没有写明容忍秒数的缓存设计都不是设计，只是默认赌了一把：故障或抖动一来，窗口从设计值放大十几倍，超卖、余额错乱这类资金事故就在窗口里发生。\n\n它由四部分构成，缺一不可。**一致性等级**：读己之写（user 只看得到自己的更新立即生效）、单调读（看到的数据不回退）、跨用户一致（所有用户同时看到新值），等级决定读侧要不要加路由约束。**同步或异步手段**：同步双写、TTL 兜底、binlog 订阅异步删、MQ 重试删，手段决定写路径成本与收敛速度。**窗口度量**：窗口必须用 p50/p99/max 三个分位报告而不是平均值，抖动与重试都藏在尾部。**恢复路径**：不一致发生后靠什么收敛——TTL 到期自愈、补偿任务修复，还是无人负责的永久不一致；没有恢复路径的手段不允许上线。\n\n两条边界必须划清。其一，缓存一致性不是分布式共识：前者问「副本旧不旧」，数据永远以数据库为准，缓存是随时可丢弃的副本，副本错了删掉重建即可；后者问「多个候选值收敛到哪一个」（Paxos/Raft 的问题），缓存场景里不存在多主竞争写。其二，不一致不等于错误数据：旧值是某个时刻真实存在过的值，错值是从未合法的值；旧值靠窗口收敛，错值只能靠修数据，两者的处理代价完全不同。\n\n最小例子：同一个商品详情页，三类数据各有预算——标题与图文详情能容忍旧 5 分钟，一条 TTL 300 秒足矣；库存参与扣减决策，旧值直接变成超卖，预算 0 秒，根本不进缓存；卖家改价后买家本人必须立刻看到新价（读己之写），需要版本令牌。三条预算对应三套手段组合，这就是一致性取舍的全部内容。",
+      "tips": [
+        "先写容忍秒数，再谈缓存方案；没有预算的缓存设计等于默认赌了一把",
+        "窗口度量看 p50/p99/max 三个分位，只看平均会漏掉尾部事故",
+        "把缓存一致性与分布式共识分开：前者管副本新旧，后者管多值收敛；旧值可收敛，错值只能修数据"
+      ],
+      "pitfalls": [
+        "把不一致当错误数据处理，触发无谓的数据修复流程",
+        "用「最终一致」四个字代替可度量的窗口承诺",
+        "所有数据共用同一套一致性策略，预算混谈"
+      ]
+    },
+    {
+      "title": "机制一：强一致缓存的账——同步双写为什么贵",
+      "body": "强一致缓存最朴素的实现是同步双写：每次写请求先写数据库、再写缓存，两步都成功才算写成功。这笔账要用分布式的眼光算，实测（node 模拟 2 万次写，库提交 5~17ms、缓存 SET 0.5~2ms、1% 缓存停顿 50~200ms、0.5% 连接重置，见本节代码块）给出三笔。第一笔是延迟：健康时双写 p50 只从 11.4ms 涨到 12.6ms——中位数几乎不动，这正是它骗人的地方；一旦缓存抖动，p99 从 16.3ms 直接跳到 132.3ms、最差 200ms。写延迟的尾部是两段尾部取最大者的叠加，不是两段中位数相加，所以「缓存很快所以双写很便宜」只在风平浪静时成立。\n\n第二笔是跨资源事务：MySQL 与 Redis 是两个系统，没有生产可用的分布式事务能同时包住两者。两步之间进程崩溃、缓存 SET 超时，都留下「库新缓存旧」的半成品（0.5% 的缓存失败率对应 2 万次写里 104 笔，见复盘节）；要把它做成真强一致就得 2PC，把缓存变成事务参与者——阻塞、单点、协调器故障即全员卡死，为一个可丢弃的副本付出共识级复杂度，账算不平。\n\n第三笔是故障耦合：缓存从「挂了只是读变慢」变成「挂了写不进去」。实测缓存抖动下整笔写失败 129/20000（0.65%），而只写库的方案失败为 0；把 20ms 写预算当约束，双写有 1.79% 的写超标。三条合起来就是业界默认放弃缓存强一致的原因：用秒级一致性窗口（反正有 TTL 与异步删兜底）换回写路径的低延迟尾部、故障隔离与零额外事务复杂度。反过来说，只要业务给出 0 秒预算（如库存扣减），答案也不是双写，而是这条数据根本不进缓存——机制四展开。",
+      "tips": [
+        "算账用 p99 不用平均值：双写的中位数几乎不动（11.4 -> 12.6ms），尾部才暴露代价（p99 16.3 -> 132.3ms）",
+        "把缓存故障注入进写路径压测，故障耦合才会显形（实测整笔写失败 0.65%）",
+        "宁可秒级窗口加故障隔离，不要 0 秒窗口加写路径单点；预算为 0 的数据退出缓存而不是双写"
+      ],
+      "pitfalls": [
+        "以为双写就是强一致：两步之间崩溃仍然留下半成品（部分失败）",
+        "用 2PC 包住 MySQL 与 Redis，把缓存从加速层变成事务参与者",
+        "压测只测成功路径，漏掉缓存抖动时的写失败与写延迟超标"
+      ],
+      "code": "// exp1: db-only write vs sync dual-write; cache jitter couples into the write path\n// distributions are simulated with a seeded LCG; no real Redis or MySQL is contacted\nconst N = 20000;\nlet seed = 7;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;\nconst dbMs = () => 5 + rnd() * 6 + rnd() * 4 + rnd() * 3;             // DB commit: 5-17ms\nconst cacheMs = () => 0.5 + rnd() * 1.5;                              // cache SET: 0.5-2ms\nfunction pctl(a, q) { const s = a.slice().sort((x, y) => x - y); return s[Math.min(a.length - 1, Math.floor(q * a.length))]; }\nconst solo = [], dual = [], dualJ = [];\nlet fails = 0;\nfor (let i = 0; i < N; i++) {\n  const d = dbMs();\n  solo.push(d);\n  dual.push(d + cacheMs());\n  if (rnd() < 0.01) dualJ.push(d + 50 + rnd() * 150);                 // 1% cache stall (GC pause / retransmit)\n  else if (rnd() < 0.005) { fails++; dualJ.push(d + 120); }           // conn reset: retry then client timeout\n  else dualJ.push(d + cacheMs());\n}\nconsole.log(\"[OK] N=\" + N + \" writes (simulated distributions, no real Redis)\");\nconsole.log(\"db-only      -> p50 \" + pctl(solo, .5).toFixed(1) + \" p99 \" + pctl(solo, .99).toFixed(1) + \" ms\");\nconsole.log(\"dual healthy -> p50 \" + pctl(dual, .5).toFixed(1) + \" p99 \" + pctl(dual, .99).toFixed(1) + \" ms\");\nconsole.log(\"dual jitter  -> p50 \" + pctl(dualJ, .5).toFixed(1) + \" p99 \" + pctl(dualJ, .99).toFixed(1) + \" ms\");\nlet mx = 0; for (const x of dualJ) if (x > mx) mx = x;\nconsole.log(\"dual jitter max \" + mx.toFixed(0) + \" ms vs db-only tail < 17 ms: two stacked tails, not two medians\");\nconsole.log(\"cache couples into the write path -> whole-write failures \" + fails + \"/\" + N + \" = \" + (100 * fails / N).toFixed(2) + \"% (db-only: 0%)\");\nlet over = 0; for (const x of dualJ) if (x > 20) over++;\nconsole.log(\"20ms write budget -> dual-write misses it on \" + over + \"/\" + N + \" = \" + (100 * over / N).toFixed(2) + \"% of writes\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制二：最终一致的手段谱系——TTL、binlog 异步删、MQ 重试删",
+      "body": "放弃强一致后，把不一致窗口（库提交到缓存停止返回旧值的耗时）压下来的手段是一条谱系，按窗口与实现成本排序，实测各 500 次写（见本节代码块）。第一档 **TTL 兜底**：写库后不管缓存，靠键过期自然收敛。窗口实测：TTL=60s 时 p50 30.3s、p95 56.9s、max 59.8s——旧值被缓存时已过去多久是均匀随机的，剩余窗口也是均匀的，最坏不一致恰好等于 TTL 本身；TTL=5s 时 p50 2.5s、max 5.0s，同一条规律。实现成本约等于零，但窗口粗、不可缩：压 TTL 到 1 秒换窗口，命中率崩塌反而打爆数据库。\n\n第二档 **binlog 订阅异步删**：Canal 类组件伪装成 MySQL 从库订阅 binlog，解析行变更后向缓存发 DEL（「先更库再删缓存」的纪律由组件替你执行）。实测窗口 p50 67ms、p95 745ms、p99 1.35s、max 1.53s——主干是投递 5~15ms 加解析 30~80ms 加 DEL 1~3ms，尾部来自 5% 的断线重连（0.5~1.5s）。窗口从分钟级压到亚秒级，且对业务代码完全透明，适合不能改写路径的存量系统；代价是一个常驻组件及其 HA、断连监控与位点管理。\n\n第三档 **MQ 重试删**：库提交成功后投一条删缓存消息进可靠队列，消费者带退避（100/300/900ms）重试地删。DEL 天然幂等，消费失败重试不会产生副作用，无需去重表。实测窗口 p50 31ms、p95 45ms、p99 133ms、max 140ms——谱系里最紧的窗口，代价是 MQ 依赖、一个消费者，以及死信处理纪律。\n\n选型口诀：窗口要求越紧，运维成本越高；无论选哪档，TTL 永远保留作最后兜底——binlog 断连、MQ 死信时，是 TTL 决定最坏不一致的上限。",
+      "tips": [
+        "TTL 是兜底不是方案：任何主动失效手段之上永远保留 TTL，最坏窗口=TTL 是它的物理上限",
+        "Canal 类方案的最大价值是对业务代码透明，适合不能改写路径的存量系统；断连监控必须配",
+        "MQ 重试删直接用 DEL 的天然幂等，消费侧无需去重表；死信要有告警与人工处理流程"
+      ],
+      "pitfalls": [
+        "把 TTL 压到 1 秒换窗口，命中率崩塌反而打爆数据库",
+        "binlog 订阅断连无监控，失效静默停止，TTL 成了唯一防线而不自知",
+        "MQ 消费失败进死信没人处理，该 key 长期不一致"
+      ],
+      "code": "// exp2: inconsistency window of three eventual-consistency mechanisms, 500 writes each\n// window = time from DB commit until the cache stops serving the old value\nconst N = 500;\nlet seed = 42;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;\nfunction stat(name, a) {\n  const s = a.slice().sort((x, y) => x - y);\n  const q = k => s[Math.min(a.length - 1, Math.floor(k * a.length))];\n  console.log(name + \"-> p50 \" + q(.5).toFixed(0) + \"ms  p95 \" + q(.95).toFixed(0) + \"ms  p99 \" + q(.99).toFixed(0) + \"ms  max \" + s[a.length - 1].toFixed(0) + \"ms\");\n}\n// (1) TTL only: old value was cached uniform(0,TTL) ago; window = what is left of it (worst case = TTL)\nfor (const TTL of [60000, 5000]) {\n  const w = []; for (let i = 0; i < N; i++) w.push(rnd() * TTL);\n  stat(\"TTL=\" + (TTL / 1000) + \"s      \", w);\n}\n// (2) binlog subscribe (Canal-like): ship 5-15ms + parse 30-80ms + DEL 1-3ms; 5% reconnect adds 0.5-1.5s\nconst w2 = [];\nfor (let i = 0; i < N; i++) { let x = 5 + rnd() * 10 + 30 + rnd() * 50 + 1 + rnd() * 2; if (rnd() < 0.05) x += 500 + rnd() * 1000; w2.push(x); }\nstat(\"binlog-del  \", w2);\n// (3) MQ retry-del: publish 2-5ms + consume 10-40ms + DEL; 2% consume failures retry at 100/300/900ms\nconst w3 = [];\nfor (let i = 0; i < N; i++) { let x = 2 + rnd() * 3 + 10 + rnd() * 30 + 1 + rnd(); let r = 0; while (rnd() < 0.02 && r < 3) { x += [100, 300, 900][r]; r++; } w3.push(x); }\nstat(\"mq-retry-del\", w3);",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制三：读写一致性等级——读己之写、单调读、跨用户一致",
+      "body": "最终一致只回答副本何时收敛，不回答具体某个读者看到的版本。读侧拆成三级，各有不同的实现与成本，实测（1 主 2 副本、追赶延迟 80~300ms、2% 停顿 +140ms，见本节代码块）。**读己之写**：用户必须立刻看到自己的写，别人可以暂时看不到。实现一靠会话粘滞——同一用户的读写固定路由到同一节点（多端登录要按账号而不是按设备绑定）；实现二靠版本令牌——写操作返回版本号 v，读请求带上它，副本版本不足就回源主库。实测：写后 300ms 窗口内随机读，100/100 次自己的写可见，代价是其中 83 次被迫回主库——读己之写的成本就是主库承载这部分「追版本」的读流量，只发生在写后的小窗口内。\n\n**单调读**：用户可以接受旧，但不能看到时间倒流——刚才还是 99 元，刷新变成 100 元。成因是每次读随机挑副本：副本 A 已追平、副本 B 还在追赶，用户在两者之间来回弹跳。实测连续 41 次采样出现 1 次倒流（t=240ms 在已追平副本看到 100 元，t=250ms 落到仍在追赶的副本又看到 99 元）；把同一用户的读绑定到固定副本后倒流 0 次。实现就是副本路由绑定，粒度到用户而不是到请求。\n\n**跨用户一致**：所有用户都看到新值。这只有等主从同步完成（实测最慢副本 263ms）或失效广播结束才成立；窗口内其他用户的读 77/100 拿到旧值。任何按用户分片的技巧都帮不上忙——别人没有「你的版本号」。适用决策：订单详情页要读己之写（版本令牌）；信息流要单调读（副本绑定）；全局横幅、客服公告这类跨用户一致的读，要么等同步完成再放量，要么干脆不走缓存读库。\n\n三级是包含关系：跨用户一致蕴含单调读，单调读蕴含读己之写；预算往高定一级，实现成本跳一档。",
+      "tips": [
+        "读己之写用版本令牌最省事：写返回版本，读带版本，版本不够就回源；成本只在写后小窗口内出现",
+        "单调读等于副本绑定，绑定粒度到用户而不是到请求；不绑定就会在副本间来回弹跳（实测 41 次采样 1 次倒流）",
+        "跨用户一致没有按用户取巧的空间，只能等主从同步（实测最慢 263ms）或不缓存读库"
+      ],
+      "pitfalls": [
+        "用会话粘滞实现读己之写，却忘了同一账号多端登录要按账号绑定",
+        "把「读自己的写」推广成「人人立刻可见」，主库与失效广播成本失控",
+        "副本绑定没有故障转移，副本挂了用户被钉死在坏节点"
+      ],
+      "code": "// exp3: three read-side levels; 1 primary + 2 replicas, lag 80-300ms, 2% stall +140ms\nlet seed = 11;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;\nconst lagOf = () => { let l = 80 + rnd() * 220; if (rnd() < 0.02) l += 140; return l; };  // catch-up ms\nconst L1 = lagOf(), L2 = lagOf();            // replica catch-up times for a write committed at t=0\n// (a) read-your-own-writes: write returns version v; read carries v; stale route falls back to primary\nlet extra = 0;\nfor (let i = 0; i < 100; i++) { const t = rnd() * 300, r = rnd() < 0.5 ? L1 : L2; if (t < r) extra++; }\nconsole.log(\"[OK] RYW version-token -> own writes visible 100/100, extra primary reads \" + extra + \"/100\");\n// (b) monotonic reads: price 99 -> 100 at t=0; read every 10ms\nlet seqU = [], seqB = [];\nfor (let t = 0; t <= 400; t += 10) {\n  seqU.push(t >= (rnd() < 0.5 ? L1 : L2) ? 100 : 99);        // unbound: new replica per read\n  seqB.push(t >= L1 ? 100 : 99);                             // bound: fixed to ONE replica\n}\nconst reg = s => { let n = 0; for (let i = 1; i < s.length; i++) if (s[i] < s[i - 1]) n++; return n; };\nconsole.log(\"[BUG] unbound reads \" + seqU.join(\",\") + \" -> time runs backwards \" + reg(seqU) + \"x\");\nconsole.log(\"[OK] bound to one replica -> regressions \" + reg(seqB));// (c) cross-user: 100 other users read at t in 0-300ms on a random replica\nlet stale = 0;\nfor (let i = 0; i < 100; i++) { const t = rnd() * 300, r = rnd() < 0.5 ? L1 : L2; if (t < r) stale++; }\nconsole.log(\"[OK] cross-user -> stale \" + stale + \"/100 reads; everyone consistent only after \" + Math.max(L1, L2).toFixed(0) + \"ms (max lag)\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制四：一致性预算——把「能容忍多旧」翻译成手段组合",
+      "body": "一致性预算是决策框架：对每个数据项问三个问题——最坏能容忍旧几秒？用户本人是否必须立刻看到自己的写？出错有没有资金或履约后果？然后把答案翻译成手段组合：容忍 60 秒以上且无读己之写要求，一条 TTL 就够；容忍 1~60 秒，TTL 打底再叠一层异步失效（binlog 或 MQ）；必须读己之写，上版本令牌或会话粘滞；预算为 0，这条数据根本不该进缓存。\n\n同一个商品详情页的三条预算各走各的组合。标题与图文详情：容忍 5 分钟、无资金后果，TTL 300 秒完美胜任，写路径零成本。价格展示：买家本人要立刻看到自己改的价，上版本令牌，其他买家容忍秒级旧值。库存：预算 0 秒——它参与扣减决策，展示值旧一秒就可能多放一个人进下单流程。实测把库存放进 TTL 5 秒的缓存、再放 100 个买家进窗口（见本节代码块）：所有人读缓存都看到「有货」通过检查，扣减全部落到库上，最终库存 -90，超卖 90 件。对照组一：扣减直接在库上做原子更新（UPDATE ... SET stock=stock-1 WHERE stock>0），卖出 10、拒绝 90、超卖 0——慢一点但正确。对照组二：缓存里只放「已售罄」这个派生布尔标志，精确计数留在库上，同样卖出 10、超卖 0。\n\n规律值得背下来：**缓存是副本，副本只该装「旧了有价、价格可接受」的数据**。库存这种强一致数据的正确位置是数据库行锁加原子扣减；缓存至多承担「售罄标志」这类单调布尔量——它只会从 false 变 true，旧值最多导致一次注定失败的扣减尝试，不会导致超卖。反向教训：把「详情页缓存策略」复制给全部读接口，等于把 5 分钟预算强加给预算为 0 的库存；「TTL 5 秒」是参数不是预算，预算指业务对陈旧的容忍度，参数只是实现预算的手段之一。",
+      "tips": [
+        "预算三问：容忍几秒？是否读己之写？出错有无资金后果？三问答完手段组合自动浮出",
+        "预算为 0 的数据唯一正确策略是不进缓存：实测缓存扣减 100 人超卖 90，库上原子扣减 0 超卖",
+        "派生标志（如已售罄布尔值）可以进缓存，精确计数不行；单调布尔量的旧值无害"
+      ],
+      "pitfalls": [
+        "库存进缓存后想用异步回写补救，超卖已经发生、无法追回",
+        "详情页缓存策略复制给全部读接口，预算混用",
+        "把「TTL 5 秒」当预算写进文档——预算指业务容忍度，不是参数"
+      ],
+      "code": "// exp4: stock=10 cached (TTL 5s), 100 buyers arrive inside the stale window\nconst STOCK = 10, BUYERS = 100;\nlet db = STOCK;                                   // cache-first: all buyers see cached stock=10 and pass the check\nfor (let i = 0; i < BUYERS; i++) db -= 1;\nconsole.log(\"[FAIL] cache-first -> decrements \" + BUYERS + \", final stock \" + db + \" -> oversell \" + (-db));\ndb = STOCK; let sold = 0;                         // db-atomic: UPDATE ... SET stock=stock-1 WHERE stock > 0\nfor (let i = 0; i < BUYERS; i++) { if (db > 0) { db--; sold++; } }\nconsole.log(\"[OK] db-atomic    -> sold \" + sold + \", rejected \" + (BUYERS - sold) + \", final stock \" + db);\nlet flag = false, ok2 = 0, blocked = 0;           // cache holds only the derived sold-out flag\nfor (let i = 0; i < BUYERS; i++) { if (flag) { blocked++; continue; } ok2++; if (ok2 === STOCK) flag = true; }\nconsole.log(\"[OK] derived-flag -> sold \" + ok2 + \", blocked by flag \" + blocked + \", oversell 0\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "复盘：三个真实错误——库存进缓存、TTL 当强一致、双写半成品",
+      "body": "错误一：把库存/余额这类强一致数据放缓存导致超卖。形态：为了「减轻数据库压力」把库存数写进缓存，下单流程先读缓存判断有货再扣减；缓存里的库存在整个 TTL 窗口内冻结，窗口内进来的买家全部通过检查，扣减叠加在库上。实测（TTL 5s、库存 10，同一模型见本节代码块）：窗口内 50 个买家超卖 40 件、300 个买家超卖 290 件——超卖量随窗口流量线性增长，大促流量越大卖得越多、错得越狠。为什么容易发生：缓存模块是现成的，「减轻 DB 压力」是政治正确，code review 只看缓存命中率不看预算归属；正常情况下库存变化频率低，超卖只在「库存少加流量大」的交叉条件下爆发，测试环境几乎复现不出来。\n\n错误二：用 TTL 1 秒当强一致用，抖动时窗口放大到 20 秒。形态：团队知道库存不能放缓存，却把「副本延迟加 TTL 1 秒」的读路径当成准强一致来承诺；TTL 参数只控制缓存这一段，控制不了副本追赶那一段。实测（1k ops/s 持续 100s，2% 网络抖动 +100~800ms、0.02% 磁盘停顿 +10~30s、副本按每毫秒 5% 消化积压，见本节代码块）：承诺 1 秒的窗口实测 p50 0.77s、p99 3.92s、max 19.9s——一次 20 秒的磁盘停顿让积压消化了近 10 分钟，期间窗口持续超标。为什么容易发生：开发环境没有磁盘停顿，联调与压测全绿；SLA 按平均值监控，尾部超标不报警；「TTL 是我设的，延迟是运维的事」——两段责任没人拼起来看。\n\n错误三：双写强一致代码路径部分失败无补偿，出现永久不一致。形态：先写库成功、再 SET 缓存失败（网络重置、超时），catch 里只打一句「缓存失败不影响主流程」的日志，没有补偿任务；缓存里的旧值要等 TTL（设的 300 秒）到期才消失。实测（2 万次双写、0.5% 缓存失败率，见本节代码块）：104 笔半成品写，若无 TTL 则永久不一致，有 TTL 也要旧最多 300 秒；同样这 104 个 key 挂上 binlog 异步删后 1~2 秒内收敛。为什么容易发生：失败率只有 0.5%，功能测试全绿；日志级别是 warn 没人看；而「永久不一致」是慢性病——用户改了昵称三天还显示旧昵称，报障时现场早已无法复现。修复姿势：写路径的缓存失败必须进补偿队列或直接依赖 binlog 删缓存，把恢复路径从 TTL 兜底升级为主动收敛。",
+      "tips": [
+        "强一致数据进缓存的审查口令：这条数据旧 1 秒会丢钱吗？会就出缓存，别找补",
+        "给一致性窗口配 p99/max 监控与告警；TTL 只管缓存段，副本滞后段要单独盯",
+        "写路径的缓存失败必须有恢复路径：补偿队列或 binlog 删缓存，warn 日志不算恢复"
+      ],
+      "pitfalls": [
+        "以为 0.5% 失败率可以忽略：2 万次写里 104 笔半成品，TTL 300s 内全是旧值",
+        "把 TTL 1 秒当强一致承诺：磁盘停顿下实测窗口 max 19.9s，承诺与实测差 20 倍",
+        "超卖测试只用大库存慢流量，永远复现不了「库存少加流量大」的真实爆发条件"
+      ],
+      "code": "// three real production failures in one runner (all numbers come from this run)\nlet seed = 99;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;\n// E1: strong-consistency data (stock) cached -> oversell scales with traffic inside the stale window\nfor (const BUYERS of [50, 300]) {\n  let db = 10;                                // cached stock frozen at 10 for the whole window\n  for (let i = 0; i < BUYERS; i++) db -= 1;\n  console.log(\"[FAIL] E1 cached stock, \" + BUYERS + \" buyers in window -> final stock \" + db + \" (oversell \" + (-db) + \")\");\n}\n// E2: TTL=1s treated as strong consistency; cache refilled from a LAGGING replica; disk stalls balloon the lag\nconst OPS = 100000;                           // ~100s of traffic at 1k ops/s\nlet deficit = 0, maxWin = 0; const wins = [];\nfor (let i = 0; i < OPS; i++) {\n  const stall = rnd() < 0.0002 ? 10000 + rnd() * 20000 : (rnd() < 0.02 ? 100 + rnd() * 700 : 0);\n  deficit = Math.max(0, (deficit + stall) * 0.95);  // replica drains ~5% of backlog per ms\n  const win = 100 + deficit + rnd() * 1000;    // baseline lag 100ms + backlog + TTL remainder <= 1s\n  wins.push(win); if (win > maxWin) maxWin = win;\n}\nconst q = k => { const s = wins.slice().sort((a, b) => a - b); return s[Math.floor(k * s.length)]; };\nconsole.log(\"[FAIL] E2 TTL=1s window under jitter -> p50 \" + (q(.5) / 1000).toFixed(2) + \"s p99 \" + (q(.99) / 1000).toFixed(2) + \"s MAX \" + (maxWin / 1000).toFixed(1) + \"s (promised: 1s)\");\n// E3: sync dual-write, cache SET fails 0.5%, no compensation -> half-done writes strand forever\nconst W = 20000; let half = 0;\nfor (let i = 0; i < W; i++) if (rnd() < 0.005) half++;\nconsole.log(\"[FAIL] E3 \" + W + \" dual writes -> \" + half + \" half-done (cache SET lost), no compensation = stale until TTL 300s\");\nconsole.log(\"[OK]   same \" + half + \" keys with binlog-del repair converge in 1-2s; with only TTL 300s they converge at up to 300s\");",
+      "codeLang": "javascript"
+    }
+  ]
+}

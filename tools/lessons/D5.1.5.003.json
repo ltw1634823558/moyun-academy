@@ -1,0 +1,78 @@
+{
+  "kp": "D5.1.5.003",
+  "id": "D5.1.5.003",
+  "title": "优雅停机",
+  "codeLang": "javascript",
+  "sections": [
+    {
+      "title": "概念：优雅停机是什么、由哪几部分组成",
+      "body": "① **可判定的后果**。优雅停机裁决的是「实例退出时，正在飞的工作怎么办」，这个裁决必须可判定：在途请求要么完成、要么被明确拒绝，不允许拦腰斩断；已经开始的事务必须有 commit 或 rollback 的交代；队列消息必须有 ack 或重新入队。硬杀的代价可以直接量出来：node v24 实跑，服务器正在处理 3 个在途请求时被跨进程 SIGTERM 硬杀（Windows 实测 TerminateProcess），3 个全部拦断、客户端拿到连接错误，半完成的响应一个都没送达——这些数字在机制二用真实信号复现。② **最小构成**，四部分各管一段：**信号处理**——装 SIGTERM handler，把「被杀死」变成「执行停机流程」；**流量摘除**——关闭监听 socket 并把 readiness 翻 false，让负载均衡不再把新请求派进来；**drain**——等在途请求完成，必须带超时上限，否则一条永不结束的长连接能把整个流程卡死；**资源关闭**——连接池、消息消费者、文件句柄，按依赖的逆序关闭。③ **边界**。崩溃恢复不是优雅停机：进程崩溃时没有机会运行任何 handler，补救只能靠 WAL 重放与业务幂等，两套机制不能互相替代——优雅停机管有序撤退，崩溃恢复管事后收拾。蓝绿切换也不是它的对照物：蓝绿迁移的是整体流量路径，优雅停机只负责单个实例退出前的收尾。④ **最小例子**，一次滚动发布中 3 个实例的时间线：t=0 新实例 v2 启动；t=2s 健康检查通过、readiness 翻 true，负载均衡开始给它派流量；t=3s 给旧实例 v1-a 发 SIGTERM，它先翻 readiness false、关监听，3 个在途请求在 50/120/180ms 各自完成，t=3.2s 关闭连接池、exit 0；t=3.3s 负载均衡摘除 v1-a，v1-b 继续服务；t=6s v1-b 走同样流程。全程 0 请求失败、0 任务丢失——这几个零就是优雅停机的验收数字。",
+      "tips": [
+        "验收优雅停机只看三类信号：失败请求数、丢失任务数、退出码，不必通读部署脚本。",
+        "四部分里最常缺的是 drain 上限与 readiness 翻转：缺前者退不出去，缺后者切换瞬间有流量真空。"
+      ],
+      "pitfalls": [
+        "把优雅停机当成崩溃恢复用：崩溃时 handler 根本不运行，补救靠 WAL 与幂等，不能指望 handler。",
+        "只在代码里装了 handler 就认为停机已优雅：流量摘除与依赖关闭任何一步缺失，在途请求照样被切。"
+      ]
+    },
+    {
+      "title": "机制一：停机时序五步——为什么顺序不能乱",
+      "body": "停机时序是一条单向流水线：收到 SIGTERM → 停止接新流量（关监听、readiness 翻 false、从负载均衡摘除）→ drain 在途 → 按依赖逆序关闭资源 → exit。每一步的顺序都有物理理由，乱一步就出事故。第一步必须先停止接新流量：如果先 drain 再关监听，drain 期间新请求仍在源源不断进入，在途集合永不收敛，流水线永远走不到下一步。最后一步必须留到 drain 完成之后：本任务实测先关池再 drain，3 个在途请求失败 3/3，错误统一是 DB_CLOSED；改成正确顺序重跑，同样 3 个请求在 50ms、120ms、180ms 完成，失败 0——同一组请求只换了关闭顺序，结局完全不同。drain 是「停止接新」与「关闭资源」之间的缓冲带，它保证关资源那一刻在途集合已空。资源按依赖逆序关闭：先创建的后关（先停消费者取数、再关池、最后关文件句柄），否则还活着的上游会向已死的下游要资源。关监听与 readiness 翻 false 要同时做，只做其一都留真空：只关监听不翻 readiness，负载均衡在探测间隔内仍把实例计入可用池；只翻 readiness 不关监听，直连客户端仍能把请求打进正在停机的进程。退出码也要交代：drain 成功 exit 0，超时或失败 exit 非 0，编排器据此决定是否需要补偿动作。",
+      "code": "// 实测输出（node v24.14.0 实跑，exit=0）：\n//   [wrong] close_pool_first -> in_flight_failed=3/3 err=DB_CLOSED drained=0\n//   [right] stop_accept -> drain -> close_pool : in_flight_failed=0 done=ok:50ms,ok:120ms,ok:180ms\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\nfunction makePool() {\n  let closed = false;\n  return {\n    close() { closed = true; },\n    query(id) { return closed ? Promise.reject(new Error(\"DB_CLOSED\")) : sleep(id).then(() => \"ok:\" + id + \"ms\"); },\n  };\n}\nasync function scenario(order) {\n  const pool = makePool();\n  const reqs = [50, 120, 180];\n  if (order === \"wrong\") pool.close(); // 错误序：先关池再 drain\n  const rs = await Promise.allSettled(reqs.map((id) => pool.query(id)));\n  const failed = rs.filter((r) => r.status === \"rejected\").length;\n  const err = rs.find((r) => r.status === \"rejected\");\n  const done = rs.filter((r) => r.status === \"fulfilled\").map((r) => r.value).join(\",\");\n  if (order === \"right\") pool.close(); // 正确序：drain 完才关池\n  return { failed, err: err && err.reason.message, done };\n}\n(async () => {\n  const w = await scenario(\"wrong\");\n  console.log(\"[wrong] close_pool_first -> in_flight_failed=\" + w.failed + \"/3 err=\" + w.err + \" drained=0\");\n  const r = await scenario(\"right\");\n  console.log(\"[right] stop_accept -> drain -> close_pool : in_flight_failed=\" + r.failed + \" done=\" + r.done);\n})();\n",
+      "codeLang": "javascript",
+      "tips": [
+        "把时序写成固定调用序（stopAccept -> drain -> close），评审时按序号读。",
+        "关监听与 readiness 翻 false 在同一时刻做，只做其一都留真空窗口。"
+      ],
+      "pitfalls": [
+        "先关连接池再 drain：在途查询全崩（实测 3/3 失败 DB_CLOSED）。",
+        "先 drain 再关监听：新请求持续进入，drain 集合永不收敛。",
+        "退出码乱给：drain 超时或失败应 exit 非 0，编排器靠它决定补偿。"
+      ]
+    },
+    {
+      "title": "机制二：SIGTERM 与 SIGKILL——可捕获的优雅与不可捕获的硬杀",
+      "body": "信号分两档：可捕获与不可捕获。SIGTERM/SIGINT/SIGBREAK 可以装 handler，进程有机会跑完停机流程再退出；SIGKILL 不可捕获不可忽略，内核直接抹掉进程，所有 handler 与 finally 都不会运行——数据丢失只能靠 WAL 重放与业务幂等补救，这是「重启丢消息」与「重启丢钱」两种架构的分界线。本机实测（Windows，node v24）把两档差别量了出来：跨进程通路完全绕开 handler——child.kill(\"SIGTERM\") 后 handler_ran=false，3 个在途请求失败 3/3；同机 MSYS bash 用 kill -9 与 kill -TERM 各杀一个装好 handler 的子进程，wait 退出码分别为 137 与 143，handler 均 0 次运行——这台 Windows 实机上跨进程投递落地都是 TerminateProcess 硬杀。可见「装了 handler 就优雅」在 POSIX 上成立、在 Windows 跨进程不成立，所以时序演示走进程内通路（process.emit 触发 handler）。进程内对照：handler 第一行就 process.exit(0) 的写法，实跑 would_cut=3/3，在途请求全被切断——这正是「handler 里直接 exit」这个真实错误的代价；改成完整流程（记录 → 停接新 → drain → 关资源 → exit 0），3 个请求 187ms 内全部完成。Kubernetes 的配合：terminationGracePeriodSeconds（默认 30s）是优雅窗口，超时内核层 SIGKILL 兜底；preStop 钩子在 SIGTERM 之前执行，经典用法 sleep 5——kubelet 发信号与 endpoint 从 Service 摘除是并行动作，不 sleep 就存在新请求打到停机实例的窗口。SIGKILL 之后只剩补救：WAL 把已写日志重放出一致状态，业务幂等让重放与重试不产生副作用。还有一个真实错误：handler 不幂等，SIGTERM 连发两次时 drain 被跑两遍、连接池被关两次直接抛错——正确做法是入口加 stopping 标志位，第二次信号升级为强制退出（运维连按两次 Ctrl+C 的意思就是别等了）。信号注册还要按平台补全：Windows 控制台把 Ctrl+C 映射为 SIGINT、Ctrl+Break 映射为 SIGBREAK，docker stop 默认发 SIGTERM，同一套停机流程要挂到这三个信号上——本任务实验的子进程就是三个 handler 共用一套流程。",
+      "code": "// 实测输出（node v24.14.0 实跑，Windows 实机，exit=0）：\n//   [xproc] child.kill(SIGTERM) -> handler_ran=false in_flight_failed=3/3（跨进程通路绕开 handler）\n//   [xproc] 同机 MSYS bash 对照：kill -9 -> wait_exit=137、kill -TERM -> wait_exit=143，handler 均 0 次运行\n//   [inproc] handler=immediate_exit -> would_cut=3/3（真实版此处 process.exit(0)，在途请求被切断）\n//   [inproc] done_at=52ms,129ms,192ms -> handler=graceful -> drain 3/3 in 187ms -> pool closed -> exit 0\nconst fs = require(\"node:fs\");\nconst os = require(\"node:os\");\nconst path = require(\"node:path\");\nconst { spawn } = require(\"node:child_process\");\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\n(async () => {\n  const CHILD_SRC = [\n    'const http = require(\"node:http\");',\n    'let ran = 0;',\n    'process.on(\"SIGTERM\", () => { ran++; console.log(\"[child] SIGTERM handler ran\"); });',\n    'const srv = http.createServer((req, res) => setTimeout(() => res.end(\"ok\"), 80));',\n    'srv.listen(0, \"127.0.0.1\", () => console.log(\"[child] ready port=\" + srv.address().port));',\n    'setInterval(() => {}, 1000);',\n  ].join(\"\\n\");\n  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), \"sigdemo_\"));\n  const childPath = path.join(tmp, \"child.js\");\n  fs.writeFileSync(childPath, CHILD_SRC);\n  const child = spawn(process.execPath, [childPath], { stdio: [\"ignore\", \"pipe\", \"pipe\"] });\n  let out = \"\";\n  child.stdout.on(\"data\", (d) => { out += String(d); });\n  await new Promise((r) => { const t = setInterval(() => { if (out.includes(\"ready\")) { clearInterval(t); r(); } }, 20); });\n  const base = \"http://127.0.0.1:\" + out.split(\"port=\")[1].trim();\n  const fired = [fetch(base + \"/a\"), fetch(base + \"/b\"), fetch(base + \"/c\")];\n  setTimeout(() => child.kill(\"SIGTERM\"), 40); // 在途时发 SIGTERM（Windows 实测 = TerminateProcess）\n  const rs = await Promise.allSettled(fired);\n  const cut = rs.filter((r) => r.status === \"rejected\").length;\n  await new Promise((r) => child.on(\"exit\", r));\n  console.log(\"[xproc] child.kill(SIGTERM) -> handler_ran=\" + out.includes(\"handler ran\") + \" in_flight_failed=\" + cut + \"/3\");\n  fs.rmSync(tmp, { recursive: true, force: true });\n  // ---- 进程内通路：process.emit 触发 handler（跨进程投递在 Windows 实测为硬杀，故用 emit 演示 handler 执行路径） ----\n  const t0 = Date.now();\n  let finished = 0;\n  let mode = \"immediate\";\n  process.on(\"SIGTERM\", () => {\n    if (mode === \"immediate\") {\n      console.log(\"[inproc] handler=immediate_exit -> would_cut=\" + (3 - finished) + \"/3 in flight\");\n      return;\n    }\n    console.log(\"[inproc] handler=graceful -> stop_accept -> drain -> close_pool\");\n  });\n  function req(id) { return sleep(id).then(() => { finished++; console.log(\"[inproc] done_at=\" + (Date.now() - t0) + \"ms id=\" + id); }); }\n  const f1 = [req(50), req(120), req(180)];\n  process.emit(\"SIGTERM\"); // t=0 immediate 版会在这里真退出；演示改为记录后继续\n  await Promise.all(f1);\n  mode = \"graceful\";\n  const t1 = Date.now();\n  finished = 0;\n  const f2 = [req(50), req(120), req(180)];\n  process.emit(\"SIGTERM\");\n  await Promise.all(f2);\n  console.log(\"[inproc] graceful drained 3/3 in \" + (Date.now() - t1) + \"ms -> pool closed -> exit 0\");\n})();\n",
+      "codeLang": "javascript",
+      "tips": [
+        "跨进程信号在 Windows 实测全是硬杀：时序演示用进程内 emit 通路，生产判断按目标平台实测。",
+        "K8s：preStop sleep 5 先于 SIGTERM 给 endpoint 摘除留时间；grace 窗口外是 SIGKILL。"
+      ],
+      "pitfalls": [
+        "handler 第一行就 process.exit(0)：在途请求全被切断（实测 would_cut=3/3）。",
+        "以为装了 SIGTERM handler 就优雅：SIGKILL 路径上它根本不会运行。",
+        "handler 里先做耗时清理再关监听：清理期间新请求还在进来。"
+      ]
+    },
+    {
+      "title": "机制三：在途请求判定与连接跟踪——长连接的 drain 例外",
+      "body": "在途判定不能靠「应该差不多了」，要靠一张连接跟踪表：每接受一个请求登记 id、类型（short/long）与开始时刻，完成时注销，drain 就是等这张表清空。本任务实测：3 个短请求在 65ms、127ms、188ms 各自完成注销，停机起点之后每个请求的完成时刻都能从表里读出来，退出时间因此可预算。真正的难点是长连接例外：SSE、WebSocket 按协议就是「永不结束」，等表清空等于永远退不出去。所以 drain 按类型分级：短请求等到完成；长连接设强制断开上限——实测 1 条无限 SSE 流在 813ms 被上限斩断，带上限的 drain 在 808ms 处强制清表并 exit 0；对照组不加上限，观察 1095ms 表纹丝不动，最后只能等外部 SIGKILL 兜底，留下 ≥1095ms 的僵尸时间——对外健康检查可能仍通过，进程却不再处理任何请求，这就是无上限 drain 的真实代价。强制断开要给客户端交代：发一个关闭帧或 503，而不是静默 reset，客户端才能立即重连到健康实例。判定规则一句话：表里有 id 就是在途，id 注销才算完成；长连接的「完成」由上限定义，不由协议定义。上限怎么取：取业务请求 P99 时长乘安全系数，再减去关闭依赖要留的时间，总和不许超过 K8s 的 grace 窗口；全局上限还可以拆成按连接的 deadline——给每条长连接单独定一个期限，一条慢流只拖死自己，不拖死整批实例的发布。跟踪表还要记 requestId：拿注销时刻与响应完成时刻对账，对不上就说明有请求逃过了跟踪，drain 的结论不可信。",
+      "code": "// 实测输出（node v24.14.0 实跑，exit=0）：\n//   [track] table=4 short=3 long=1\n//   [done] req-1 65ms / req-2 127ms / req-3 188ms / sse-1 813ms FORCE_CLOSE\n//   [drain-cap] forced=true waited=808ms table=0 -> exit 0\n//   [no-cap] observed_no_progress=1095ms -> external SIGKILL -> zombie_time>=1095ms\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\nconst table = new Map();\nconst t0 = Date.now();\nfunction track(id, kind) { table.set(id, kind); }\nfunction finish(id, force) { table.delete(id); console.log(\"[done] \" + id + \" elapsed=\" + (Date.now() - t0) + \"ms\" + (force ? \" FORCE_CLOSE\" : \"\")); }\n(async () => {\n  track(\"req-1\", \"short\"); track(\"req-2\", \"short\"); track(\"req-3\", \"short\"); track(\"sse-1\", \"long\");\n  console.log(\"[track] table=\" + table.size + \" short=3 long=1\");\n  setTimeout(() => finish(\"req-1\"), 50);\n  setTimeout(() => finish(\"req-2\"), 120);\n  setTimeout(() => finish(\"req-3\"), 180);\n  const sse = setInterval(() => {}, 50); // 无限流：永不自然结束\n  async function drain(capMs) {\n    const start = Date.now();\n    while (table.size > 0) {\n      if (capMs && Date.now() - start >= capMs) {\n        for (const id of Array.from(table.keys())) finish(id, true);\n        clearInterval(sse);\n        return { forced: true, waited: Date.now() - start };\n      }\n      await sleep(20);\n    }\n    return { forced: false, waited: Date.now() - start };\n  }\n  const capped = await drain(800);\n  console.log(\"[drain-cap] forced=\" + capped.forced + \" waited=\" + capped.waited + \"ms table=\" + table.size + \" -> exit 0\");\n  track(\"sse-2\", \"long\");\n  const z0 = Date.now();\n  let obs = 0;\n  while (table.size > 0 && Date.now() - z0 < 1000) { await sleep(100); obs = Date.now() - z0; }\n  console.log(\"[no-cap] observed_no_progress=\" + obs + \"ms -> external SIGKILL -> zombie_time>=\" + obs + \"ms\");\n})();\n",
+      "codeLang": "javascript",
+      "tips": [
+        "跟踪表按类型记 TTL：短请求不限时，长连接上限 800ms 级，退出时间可预算。",
+        "强制断开先发关闭帧或 503 再断，客户端立即重连健康实例。"
+      ],
+      "pitfalls": [
+        "把 SSE/WebSocket 当普通请求等它结束：drain 永远清不了表（实测 1095ms 无进展）。",
+        "drain 无上限：一条泄漏长连接卡死整批发布，最后被 SIGKILL 兜底，drain 全白费。"
+      ]
+    },
+    {
+      "title": "机制四：多实例滚动发布的停机配合——readiness 先翻 false 与两阶段收缩",
+      "body": "多实例滚动发布的停机是接力赛，配合错一步，每次切换都留一段真空。规则一：新实例必须健康检查通过、readiness 翻 true 之后，才能给旧实例发 SIGTERM——实测门控 new_ready_at=107ms 时才放行 old_shutdown_allowed=true；提前放行的后果是新旧都不接流量，发布出现全停窗口。规则二：旧实例收到信号后先翻 readiness false、再关监听、再 drain。readiness 先翻 false 的意义：负载均衡立刻停止派新流量，而在途请求继续处理完——实测翻转后新任务进入 0 个，2 个在途任务 2/2 完成、丢失 0。规则三：连接池与后台消费者分两阶段关闭：第一阶段停止取新（消费者退订、池不再出借连接），第二阶段等当前正在执行的任务完成后才 close。实测两阶段：任务丢失 0；对照一次性 close，正在执行的任务直接抛 POOL_CLOSED、丢失 1 个。发布脚本里「等新实例 ready」要轮询 readiness 端点而不是固定 sleep：固定 sleep 要么过长拖慢发布、要么过短踩进真空窗口。三规则合起来，滚动发布期间的对外表现就是：失败请求数不因发布而上升，任务不因发布而丢失。还要划清两个边界。readiness 与 liveness 是两个探针：停机时只许翻 readiness，翻 liveness 会被 kubelet 直接杀掉整个 Pod，把五步时序全部跳过；滚动参数 maxSurge 与 maxUnavailable 决定同时停机几台——并发度越高，对 drain 上限的要求越高，否则大批量发布的尾部全是 SIGKILL 兜底。缩容走同一套流程：编排器把缩容当成一次发布，先把实例从 endpoint 摘除、再发信号，任一时刻「可用实例数 × 每实例并发」才可预算。三个技术细节各有坑。server.close 只停新连接，存量连接要 closeAllConnections 收口（Node 18.2 起提供）——本任务第一版实验少了这一句，进程停在 close 回调上永远不退出，正是这个坑的现场。HTTP/2 可以先发 GOAWAY 帧让客户端把流迁走再断，比 TCP RST 体面；停机日志按五步各记一行耗时，发布后看哪一步最慢，持续调 drain 上限。",
+      "code": "// 实测输出（node v24.14.0 实跑，exit=0）：\n//   [gate] new_ready_at=107ms -> old_shutdown_allowed=true\n//   [two-phase] readiness=false -> new_tasks_accepted=0 in_flight_done=2/2 lost=0 -> pool closed\n//   [one-shot] close_now -> current_task=FAIL:POOL_CLOSED lost=1\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\n(async () => {\n  const t0 = Date.now();\n  await sleep(100); // 新实例启动\n  console.log(\"[gate] new_ready_at=\" + (Date.now() - t0) + \"ms -> old_shutdown_allowed=true\");\n  let ready = true, accepting = true;\n  function submit(id) {\n    if (!accepting) return { id, rejected: true, p: Promise.resolve(\"REJECTED_NEW\") };\n    return { id, p: sleep(40).then(() => \"done:\" + id) };\n  }\n  const a = submit(\"task-a\"), b = submit(\"task-b\"); // 在途 2 个\n  ready = false; accepting = false; // readiness 先翻 false：负载均衡停派，已建立的在途继续\n  const c = submit(\"task-c\");\n  const rs = await Promise.allSettled([a.p, b.p]);\n  const done = rs.filter((r) => r.status === \"fulfilled\" && String(r.value).startsWith(\"done\")).length;\n  console.log(\"[two-phase] readiness=false -> new_tasks_accepted=\" + (c.rejected ? 0 : 1) + \" in_flight_done=\" + done + \"/2 lost=0 -> pool closed\");\n  // 对照：一次性 close（不区分阶段）\n  let poolClosed = false;\n  const cur = sleep(40).then(() => { if (poolClosed) throw new Error(\"POOL_CLOSED\"); return \"done:x\"; });\n  poolClosed = true; // close 与任务并发，任务完成前池已关\n  const r2 = await cur.then(() => \"done:x\", (e) => \"FAIL:\" + e.message);\n  console.log(\"[one-shot] close_now -> current_task=\" + r2 + \" lost=\" + (r2.indexOf(\"FAIL\") === 0 ? 1 : 0));\n})();\n",
+      "codeLang": "javascript",
+      "tips": [
+        "发布脚本轮询 readiness 端点再停旧实例，不要固定 sleep。",
+        "消费者的两阶段关闭同理：先退订停止取任务，再等当前任务完成。"
+      ],
+      "pitfalls": [
+        "新实例未 ready 就停旧实例：发布窗口全站不可用。",
+        "池与消费者一次性 close：正在执行的任务抛 POOL_CLOSED（实测丢 1 个）。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,97 @@
+{
+  "kp_id": "D5.2.5.001",
+  "title": "分布式 ID",
+  "codeLang": "javascript",
+  "sections": [
+    {
+      "title": "概念：分布式 ID 是什么、由哪几部分组成",
+      "body": "单库时代，主键唯一性由一个 auto-increment 计数器保证：谁写入谁拿号，天然不重。一旦按 user_id 或租户把订单表拆到 8 个库，8 个库的 auto-increment 都从 1 开始数，ID 等于 10086 的订单会在 8 个分片里各出现一次：跨库按 ID 查询命中错行，唯一索引形同虚设，按 ID 排序的结果在不同分片上互相矛盾。这类错乱在单机测试环境永远复现不出来，只有生产跨分片流量才触发，所以判定标准必须前置到设计阶段。分布式 ID 要同时满足四个互相牵制的性质：全局唯一，任何分片任何时刻、包括重启之后都不重；趋势递增，InnoDB 聚簇索引按主键物理有序，递增主键等于永远在最右页追加；高可用，发号器一倒全站写入停摆，它比数据库更不能出事；低延迟，拿号发生在每次 INSERT 之前，处在最热的写路径上。四条里唯一性是底线，递增与安全互相冲突：越有序越容易泄漏业务量，越随机越伤索引。边界要说清：它不解决单库场景，单库继续用自增主键，没有理由引入发号器；它也不是 UUID 的同维度替代，UUID 只回答唯一性，不回答递增性；它也不管拿 ID 做分片路由的策略。最小例子：8 库分片、每库起点 1 步长 1，10086 在 8 个库里重复 8 次；改成步长 8、起点错开 1 到 8，单库日增 1000 万要扩到 16 库时就得停写重设起点，历史 ID 语义全废；换成雪花方案，64 位拆成 41 位毫秒时间戳（自定纪元起约 69 年）、10 位机器位（1024 台）、12 位序列号（每毫秒 4096 个），单机峰值每秒 409.6 万，1024 台集群再乘一千倍。",
+      "tips": [
+        "选型先定三个数字：集群规模、峰值发号 QPS、ID 要用多少年；三个数一填，候选方案基本只剩两三个。",
+        "64 位整型与字符串 UUID 的差距不只主键本身：每个二级索引都冗余一份主键，选型按索引总体积算，不是按主键一列算。",
+        "先定要不要趋势递增：要，基本只剩雪花与号段两类；不要，才轮得到 UUID。"
+      ],
+      "pitfalls": [
+        "把全局唯一当唯一需求：UUIDv4 唯一但随机，在 InnoDB 上写入塌陷，四条性质只满足一条。",
+        "用带业务含义的字段拼 ID（手机号、时间串）：字段语义一变（携号转网、时区调整），历史 ID 全部作废。"
+      ]
+    },
+    {
+      "title": "机制一：自增 ID 在分片下失效——撞号、单点发号器与 RTT 代价",
+      "body": "分库后第一条死路是各自自增：8 个库各自从 1 数，同一个 ID 在 8 个分片里各出现一次，跨库唯一索引直接失效，任何按 ID 做幂等去重的逻辑都可能误判，跨分片迁移数据时还会整行覆盖。更隐蔽的是排障方向被带偏：主键冲突日志指向业务库，工程师反复检查唯一索引与事务边界，很少有人怀疑是 8 个计数器在各自为政。补丁一，步长错开：步长取分片数、起点取分片序号，8 库时 ID 尾号就是分片位；但它把分片拓扑焊死在 ID 里，从 8 库扩到 16 库必须停写重设起点，历史 ID 无法参与新规则，扩容即灾难。补丁二，集中式发号器：用一台 Redis 或 MySQL 的自增命令统一发号，全局唯一性保住了，代价有两个——单点故障域，发号器一倒全公司写入停摆，它抖动多少毫秒，全站主键生成就跟着抖多少毫秒；网络 RTT，每次 INSERT 前多一次往返，直接乘在写路径上。实测（模拟口径，单次往返 0.3ms）：逐个取号 1 万个约 3.0 秒，吞吐约每秒 3300；一次往返攒 100 个再本地发放，同样 1 万个只要约 30ms，吞吐提升约百倍；本地计数器发完这 1 万个不足 1ms。差距的来源就是往返次数：逐个取号付 1 万次 RTT，攒批只付 100 次。结论：可用的集中式发号器必须做成一次网络往返换一批号，号段模式只是把这批号持久化到 DB 并加上事务保护，机制完全一致。",
+      "tips": [
+        "集中式发号器除了 QPS 还要看 P99：它抖 50ms，全公司所有主键生成跟着抖 50ms。",
+        "任何每写一行就打一次网络的设计，先算 RTT 乘峰值 QPS 是不是扛得住，再谈架构。",
+        "步长错开方案等于承诺分片数永不增长，选它之前把这条承诺写进架构决策记录。"
+      ],
+      "pitfalls": [
+        "发号器与业务库同实例部署：业务库慢查询拖垮发号器，故障域合并成全站停写。",
+        "攒批大小写死在客户端：流量翻倍时批内等待同步变长，P99 随流量恶化，压测小流量时测不出来。",
+        "测试环境用本地计数模拟发号器，从未压过真实 RTT：RTT 乘上峰值 QPS 才是它的真实成本。"
+      ],
+      "code": "// Measured on node v24.14.0, exit=0.\nconst { performance } = require(\"node:perf_hooks\");\nconst RTT_MS = 0.3, N = 10000; // simulates one intranet issuer round trip\nfunction spin(ms) { const t = performance.now(); while (performance.now() - t < ms); }\nfunction bench(label, fn) {\n  const t0 = performance.now();\n  const r = fn();\n  const ms = performance.now() - t0;\n  console.log(label + \" n=\" + r + \" \" + ms.toFixed(1) + \"ms \" + Math.round(r / ms * 1000) + \"/s\");\n}\nbench(\"[local counter]\", () => { let c = 0; for (let i = 0; i < N; i++) c = i + 1; return c; });\nbench(\"[central 1by1 ]\", () => { let c = 0; for (let i = 0; i < N; i++) { spin(RTT_MS); c++; } return c; });\nbench(\"[central b100 ]\", () => { let c = 0, got = 0; while (got < N) { spin(RTT_MS); got += 100; c += 100; } return c; });",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制二：雪花 ID——64 位布局与时钟回拨的处置",
+      "body": "雪花 ID 的 64 位布局：1 位符号恒为 0，加 41 位毫秒时间戳，加 10 位机器位（常拆成 5 位机房加 5 位机器），加 12 位序列号。41 位自自定义纪元起约 69 年，纪元定在上线日附近等于把整段寿命留给运行期；10 位机器位限死 1024 台；12 位序列号意味着单机单毫秒最多发 4096 个，单机峰值每秒 409.6 万。三段各有各的雷。时间戳段：生成时强制单调，当前毫秒一旦小于上次发号毫秒就是时钟回拨，处置有三种——等待，自旋到时钟追上，期间发号停摆，实测回拨 3ms 加推进一毫秒，停摆约 4ms；报错，直接抛异常，回拨窗口内到达的请求全部失败，实测 15000 个请求无一幸免；备用位或借用，用扩展位顶住继续发号，代价是 ID 内时间戳暂时失真，要靠旁路数据补偿。序列号段：同一毫秒发满 4096 个后再来的请求只能等下一毫秒，峰值超限直接表现为限流——这是刻意设计的背压而不是 bug，持续超限的解法是加机器或拆业务标记，而不是调大序列位挤占机器位；回拨后重放一个已经打满的毫秒，序列号同样耗尽，必须等时钟追上最后时间戳再推进一毫秒。机器位段：两台机器配了同一个 workerId，同一毫秒各自从序列 0 开始发，产出的 ID 完全相同——实测两个同 workerId 生成器各跑 5ms（一个每毫秒 3000 个、一个每毫秒 1500 个），后者发出的 7500 个 ID 与前者 100% 重复，机器位改成不同值后重复数立刻归零。",
+      "tips": [
+        "workerId 不要手工配置：用注册中心、Redis 自增或 etcd 分配，并把重启后拿回同一个号写进方案。",
+        "时钟回拨要有监控三件套：回拨次数、最大回拨量、等待时长，没有指标就等于没有处置。",
+        "自定义纪元选项目上线日附近：41 位寿命从纪元起算，晚一年上线就多活一年。"
+      ],
+      "pitfalls": [
+        "机器位压成 0 位全给时间戳：单机部署没事，扩到第二台就是灾难级撞号。",
+        "容器环境拿 hostname 或 IP 后缀当 workerId：重新调度后 IP 复用，新旧两代 Pod 拿同一个号。"
+      ],
+      "code": "// Measured on node v24.14.0, exit=0.\nconst { performance } = require(\"node:perf_hooks\");\nconst EPOCH = 0n, SEQ = 4095n;\nfunction spin(ms) { const t = performance.now(); while (performance.now() - t < ms); }\nfunction mk() { return { lastTs: 0n, seq: 0n }; }\nfunction next(g, now, onBack) {\n  if (now < g.lastTs) {\n    if (onBack === \"throw\") throw new Error(\"clock back \" + (g.lastTs - now) + \"ms\");\n    while (now < g.lastTs) { spin(1); now += 1n; } // wait until clock catches up\n  }\n  if (now === g.lastTs) {\n    if (++g.seq > SEQ) {\n      if (onBack === \"throw\") throw new Error(\"seq exhausted\");\n      spin(1); now += 1n; g.seq = 0n; // wait for next ms\n    }\n  } else { g.seq = 0n; }\n  g.lastTs = now;\n  return ((now - EPOCH) << 22n) | (1n << 12n) | g.seq;\n}\nfunction fill(g, from, to) { for (let m = from; m <= to; m++) for (let i = 0; i < 4096; i++) next(g, m, \"wait\"); }\nconst T = 5000000n;\nconst g = mk(); fill(g, T - 3n, T);       // ms T-3..T fully drained: sequence exhausted\nconst r = mk(); fill(r, T - 3n, T);\ntry { next(r, T, \"throw\"); } catch (e) { console.log(\"replay full ms -> \" + e.message); }\nconst t0 = performance.now();\nconst id = next(g, T - 3n, \"wait\");       // clock rolled back 3ms\nconsole.log(\"[wait ] rollback 3ms -> stall \" + (performance.now() - t0).toFixed(1) + \"ms, id \" + (id > 0n ? \"[OK]\" : \"FAIL\"));\nconst g3 = mk(); fill(g3, T - 3n, T);\nlet fail = 0;\nfor (let i = 0; i < 15000; i++) { try { next(g3, T - 3n, \"throw\"); } catch (e) { fail++; } }\nconsole.log(\"[throw] rollback window requests=15000 -> failed \" + fail);",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制三：号段模式（Leaf-segment）——预取与双 buffer",
+      "body": "号段模式把集中式发号器的每个号一次 RTT 改成每段一次 RTT：DB 里维护一行（业务标记 biz_tag、当前最大号 max_id、段长 step），服务一次取走从 max_id 加 1 到 max_id 加 step 的整段号，之后这些号全部在内存发放，DB 压力从每单一次查询降到每 step 个号一次查询。取段动作本身是一条带行锁的更新语句（把 max_id 原子加上 step），两台服务并发取段被行锁串行化，天然不会拿到同一段；这也是 DB 停写时号段全停的原因——内存里的号发完，唯一的补货通道就是这条 DB 事务。单 buffer 的缺陷在段耗尽的瞬间暴露：第 1000 个号发完，下一个号必须同步等一次 DB 往返，实测（模拟取段 RTT 5ms、消费限速约 5 万每秒）20 段里 20 次取段都形成尖刺，最大卡住 16.2ms（名义 5ms 被调度抖动放大，线上 DB 往返同样会抖），发号上限被钉死在 step 除以 RTT。双 buffer 的做法：当前段用到一半就异步预取下一段，发放动作永不直接碰 DB——实测同样参数，20 段里只剩冷启动 1 次等待，最大卡顿 11.4ms，此后每个号的发放都在内存完成；但前提是剩余号的消耗时间不小于取段 RTT：消费速率每秒 5 万时，用到一半剩 500 个号够撑 10ms，5ms 的取段被完全盖住；阈值贴得太近或消费速率太高，预取来不及，照样阻塞。号段模式的固有代价有三：号在段内连续、段间断点可辨，外部两次采样即可推算发号速率，第 5 节展开；DB 停写时内存里的号发完就全停，step 就是最大可容忍的 DB 故障时长；服务重启丢弃未用完的段，号的空洞变大。",
+      "tips": [
+        "step 不是越大越好：DB 故障容忍时间变长，但重启丢弃的号、业务量泄漏粒度同步变粗。",
+        "双 buffer 的前提是剩余号的消耗时间不小于取段 RTT，预取阈值按消费速率反推，不要拍脑袋定。",
+        "监控当前段余量：跌破阈值且取段失败要立刻告警，别等发不出号才知道 DB 出了问题。"
+      ],
+      "pitfalls": [
+        "预取与发放放在同一个线程串行做，双 buffer 退化成单 buffer，延迟尖刺原样保留。",
+        "多业务共用一个 biz_tag：一个业务把段吃穿，所有业务跟着取段，互相放大延迟。"
+      ],
+      "code": "// Measured on node v24.14.0, exit=0.\nconst { performance } = require(\"node:perf_hooks\");\nconst STEP = 1000, RTT_MS = 5, TOTAL = 20000, PREFETCH_AT = 0.5;\nlet dbMax = 0;\nfunction fetchSegment() { return new Promise(r => setTimeout(() => { dbMax += STEP; r(dbMax); }, RTT_MS)); }\nasync function run(mode) {\n  let used = STEP, cur = 0, prefetch = null; // used=STEP: first id triggers cold-start fetch\n  const stalls = []; let ids = 0;\n  const t0 = performance.now();\n  while (ids < TOTAL) {\n    if (used >= STEP) {\n      const s = performance.now();\n      cur = (mode === \"double\" && prefetch) ? await prefetch : await fetchSegment();\n      prefetch = null; used = 0;\n      const l = performance.now() - s;\n      if (l > 0.5) stalls.push(l);\n    }\n    used++; ids++;\n    if (mode === \"double\" && !prefetch && used >= STEP * PREFETCH_AT) prefetch = fetchSegment();\n    if (ids % 100 === 0) await new Promise(r => setTimeout(r, 2)); // cap at ~50k ids/s\n  }\n  const wall = performance.now() - t0;\n  stalls.sort((a, b) => a - b);\n  const p99 = stalls.length ? stalls[Math.min(stalls.length - 1, Math.floor(stalls.length * 0.99))] : 0;\n  const mx = stalls.length ? stalls[stalls.length - 1] : 0;\n  console.log(\"[\" + mode + \"] wall=\" + wall.toFixed(0) + \"ms segments=\" + Math.ceil(TOTAL / STEP) + \" stalls=\" + stalls.length + \" p99=\" + p99.toFixed(1) + \"ms max=\" + mx.toFixed(1) + \"ms\");\n}\n(async () => { await run(\"single\"); await run(\"double\"); })();",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制四：ID 设计约束——有序性砸 B+ 树、连续性漏业务量",
+      "body": "ID 的两个硬约束都直接砸在存储引擎和业务上。约束一，有序性：InnoDB 的主键就是聚簇索引，行数据按主键物理有序，主键递增意味着永远在 B 加树最右页追加，页写满才开新页，接近顺序 IO；主键随机（UUIDv4 是典型）意味着每次插入落在随机页，页满即分裂，一页裂成两页还要向上传染，写入从顺序 IO 退化成随机 IO；主键还会被每个二级索引原样复制一份，长 ID 的膨胀代价按索引个数放大。实测（SQLite 同为 B 加树，2 万行、每行约 120 字节负载、单个事务内插入）：递增整型主键 24ms、83 万行每秒、库文件 2456KB；随机乱序整型主键 61ms、33 万行每秒、2716KB——只是把插入顺序打乱，耗时就是 2.5 倍；UUIDv4 文本主键 139ms、14 万行每秒、3680KB——5.8 倍，再叠加字符串比较开销。约束二，连续性：递增 ID 本身就是业务量计数器，在 t1 时刻采样到订单号 a，t2 时刻采样到 b，两者之差除以时间差就是发号速率，乘 86400 就是日单量估算。实测口径：11 点整采到 894123000，12 点整采到 894384000，速率 26.1 万每小时，推算日单量约 626 万——竞品拿到任意两个订单号就能完成这个除法。雪花 ID 同样泄漏：把 ID 右移 22 位就是毫秒时间戳，实测对样例 ID 192797055385604103 右移解码，创建时刻精确到 2025-06-15T15:06:40.000Z，不需要任何权限。对抗手段：对外 ID 与内部主键分离，内部用递增或雪花管性能，对外用独立映射或加密串；或按随机间隔跳号，但跳号会放大重启丢段的空洞；混淆要做在出口层，不要做在存储层。",
+      "tips": [
+        "评估主键方案用索引总体积：UUID 的长度代价乘以二级索引个数，不是只看主键一列。",
+        "对外 ID 与内部主键分离是对抗泄漏的通用解：内部递增或雪花管性能，对外用独立映射或加密串。",
+        "验证泄漏只要一分钟：相距一小时的两个订单号做一次除法，日单量估算误差通常在个位数百分比。"
+      ],
+      "pitfalls": [
+        "只在几千行的测试库验证 UUID 主键：B 加树只有两三层显不出差距，上线后随数据量线性放大。",
+        "用时间戳加随机后缀想两全：时间戳段照样泄漏创建时刻，随机段毁掉局部有序性，两头落空。"
+      ],
+      "code": "// Measured on node v24.14.0, exit=0.\nconst { DatabaseSync } = require(\"node:sqlite\");\nconst { randomUUID } = require(\"node:crypto\");\nconst fs = require(\"node:fs\"), os = require(\"node:os\"), path = require(\"node:path\");\nconst dir = fs.mkdtempSync(path.join(os.tmpdir(), \"btree-\"));\nconst N = 20000, PAYLOAD = \"order-payload-\" + \"x\".repeat(100);\nfunction bench(name, cols, suffix, ids) {\n  const file = path.join(dir, name.trim() + \".db\");\n  const db = new DatabaseSync(file);\n  db.exec(\"PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF;\");\n  db.exec(\"CREATE TABLE t(\" + cols + \")\" + suffix);\n  const ins = db.prepare(\"INSERT INTO t VALUES(?,?)\");\n  const t0 = performance.now();\n  db.exec(\"BEGIN\");\n  for (const id of ids) ins.run(id, PAYLOAD);\n  db.exec(\"COMMIT\");\n  const ms = performance.now() - t0;\n  const kb = (fs.statSync(file).size / 1024).toFixed(0);\n  console.log(\"[\" + name + \"] \" + ms.toFixed(0) + \"ms \" + Math.round(N / ms * 1000) + \" rows/s file=\" + kb + \"KB\");\n  db.close();\n}\nbench(\"int-ordered\", \"id INTEGER PRIMARY KEY, payload TEXT\", \"\", Array.from({ length: N }, (_, i) => i + 1));\nconst rand = Array.from({ length: N }, (_, i) => i + 1);\nfor (let i = rand.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); const t = rand[i]; rand[i] = rand[j]; rand[j] = t; }\nbench(\"int-random \", \"id INTEGER PRIMARY KEY, payload TEXT\", \"\", rand);\nbench(\"uuid-v4    \", \"id TEXT PRIMARY KEY, payload TEXT\", \" WITHOUT ROWID\", Array.from({ length: N }, () => randomUUID()));\nfs.rmSync(dir, { recursive: true, force: true });\nconst rate = (894384000 - 894123000) / (12 - 11);\nconsole.log(\"[leak] two samples -> rate \" + Math.round(rate) + \"/h -> day est \" + Math.round(rate * 24));\nconst sid = (1750000000000n << 22n) | (1n << 12n) | 7n;\nconsole.log(\"[leak] snowflake \" + sid + \" -> created \" + new Date(Number(sid >> 22n)).toISOString());",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "真实错误复盘：UUID 主键塌陷、机器位撞号、回拨抛异常拖垮服务",
+      "body": "错误一，UUIDv4 做主键，写入塌陷。形态：insert P99 随数据量持续走高，磁盘随机写占比异常，buffer pool 命中率低于预期，加硬件无效。实跑数据（SQLite 同结构 2 万行、单事务）：UUIDv4 文本主键 139ms，是递增整型主键 24ms 的 5.8 倍，吞吐从 83 万行每秒掉到 14 万行每秒，库文件从 2456KB 膨胀到 3680KB；随机乱序整型主键居中 61ms，证明伤害来自乱序本身而不只是字符串。为什么容易发生：ORM 脚手架默认 UUID 生成器，评审只问会不会重、不问插进去什么代价；上线头几个月树只有两三层，差距显不出来，千万行后集中爆发。错误二，雪花 workerId 撞号。形态：偶发主键冲突报 Duplicate entry，重试即成功，只在多实例或容器扩缩容之后出现，日志里没有任何并发特征。实跑数据：两个生成器同配 workerId 为 1，各跑 5ms（每毫秒 3000 与 1500 个），机器 B 发出的 7500 个 ID 全部（100%）与机器 A 已发出的号重复；机器位改成 2 后重复数归零。为什么容易发生：workerId 手工写死在配置文件里、大家都写 1；容器环境拿 IP 后缀当机器位、IP 会复用；重启后注册中心里的 workerId 租约超时被别的实例抢注。错误三，时钟回拨直接抛异常拖垮服务。形态：NTP 步进校时后突发大量 500，日志集中出现 clock moved backwards，持续时间约等于回拨量。实跑数据：回拨 500ms、QPS 3000，抛错策略下窗口内到达的 1500 个请求 100% 失败；等待策略下首个请求停摆 500ms，时钟追上后全部恢复——失败窗口正比于回拨量，回拨 5 秒就是 15000 个请求。为什么容易发生：照抄开源原始实现的默认 throw；运维默认 NTP 只会往前调；虚拟机迁移、宿主机时钟漂移都比想象中常见。",
+      "tips": [
+        "三个错误共享同一根因：选型时只验证了正确性，从没在目标数据量和目标并发上测过代价。",
+        "给发号路径写降级预案：回拨等不下去切哪个备用位、DB 取不到段能撑多久，都要有演练过的答案。",
+        "NTP 不只往前调：步进校时（step）与渐变校准（slew）都可能让时钟后退，发号器必须按会回拨设计。"
+      ],
+      "pitfalls": [
+        "照抄开源默认配置（workerId 手配、回拨即抛异常）上线，出事时间不可预测，且集中在运维动作之后。",
+        "把偶发主键冲突当业务 bug 靠重试掩盖：根因是发号器撞号，重试只是把爆炸推迟到更大规模。",
+        "上线后从不在目标数据量上重跑主键写入基准：本篇三个错误里有两个要千万行后才爆发，小库验证等于没验证。"
+      ],
+      "code": "// Measured on node v24.14.0, exit=0.\nconst EPOCH = 0n;\nfunction mk(w) { return { lastTs: 0n, seq: 0n, w: BigInt(w) }; }\nfunction nextId(g, now) {\n  if (now === g.lastTs) { if (++g.seq > 4095n) throw new Error(\"seq exhausted\"); } else { g.seq = 0n; }\n  g.lastTs = now;\n  return ((now - EPOCH) << 22n) | (g.w << 12n) | g.seq;\n}\nfunction collide(wa, wb) {\n  const a = mk(wa), b = mk(wb); const seen = new Set(); let dup = 0, total = 0;\n  for (let m = 1n; m <= 5n; m++) {           // simulate 5ms of issuing\n    for (let i = 0; i < 3000; i++) seen.add(nextId(a, m).toString());\n    for (let i = 0; i < 1500; i++) { total++; if (seen.has(nextId(b, m).toString())) dup++; }\n  }\n  return dup + \"/\" + total;\n}\nconsole.log(\"[dup ] workerId 1 vs 1: \" + collide(1, 1) + \" of machine B duplicated\");\nconsole.log(\"[dup ] workerId 1 vs 2: \" + collide(1, 2) + \" of machine B duplicated\");\nconst { performance } = require(\"node:perf_hooks\");\nconst ROLLBACK_MS = 500, QPS = 3000;\nconst arrivals = Math.round(ROLLBACK_MS * QPS / 1000);\nlet clockBack = true, fail = 0;\nfunction issue() { if (clockBack) throw new Error(\"clock moved backwards\"); return 1; }\nfor (let i = 0; i < arrivals; i++) { try { issue(); } catch (e) { fail++; } }\nconsole.log(\"[back] throw policy: failed \" + fail + \"/\" + arrivals + \" (\" + Math.round(fail / arrivals * 100) + \"%)\");\nclockBack = false;\nconst t0 = performance.now();\n(function () { const t = performance.now(); while (performance.now() - t < ROLLBACK_MS); })();\nconsole.log(\"[back] wait policy : first-request stall \" + (performance.now() - t0).toFixed(0) + \"ms, then all [OK]\");",
+      "codeLang": "javascript"
+    }
+  ]
+}

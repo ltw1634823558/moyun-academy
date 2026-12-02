@@ -1,0 +1,100 @@
+{
+  "kp_id": "D5.2.5.004",
+  "title": "幂等设计",
+  "sections": [
+    {
+      "title": "概念：幂等设计 是什么、由哪几部分组成",
+      "body": "幂等设计要解决的问题可以写成一个可判定的后果：同一个请求被执行一次与被执行三次，系统的终态必须相同。没有它会怎样：客户端超时重试一次，订单表就多一行，库存就扣两次，账户余额就差一笔；而这些错误在测试环境里几乎不出现，因为没有人会在手点测试时故意把同一个请求发三次。\n最小构成是四件东西。其一，**可判定的后果**：你必须能说出“重复了会在哪张表、哪个字段上多出什么”，说不出就无从验证。其二，**稳定的幂等键**：同一业务意图的多次尝试必须携带同一个键，以便服务端把它们认成同一件事。其三，**键到结果的映射存储**：Redis 的 SETNX、DB 的去重表或唯一索引，负责记住“这个键来过”。其四，**与业务写入同事务的落库**：幂等记录和业务数据要么一起成功，要么一起回滚，否则会出现“键已存在但业务没写”。\n边界要说清两条。第一，**幂等不等于重试**：幂等只是让重试变得安全，重试次数、退避、超时仍然要自己定；反过来，做了幂等不代表应该重试（非幂等的业务如冷启动、不可逆撤销，重试只会放大损失）。第二，**幂等不等于事务**：事务保证一批写要么全成要么全败，幂等保证重复不放大；一个写得很好的事务里如果没有幂等键，两次请求依然会两次提交成功。\n最小例子：客户端发 POST /orders，带头 Idempotency-Key: req-7，请求体为 1 张 99 元的订单。首次服务端写入订单表 1 行、去重表 1 行，返回 201 与 order_id=1001。回包在网络中丢失，客户端带同一个键重试两次：服务端两次都命中去重表，直接回放当初那个 200 与同一个 order_id，订单表仍为 1 行。把堆叠的数字说出来：3 次请求，1 条订单，1 条去重记录。接下来五节把这组数字逐个展开。",
+      "tips": [
+        "幂等的判决看数据库终态（行数、余额、状态字段），不看 HTTP 状态码。",
+        "先给操作分层：天然幂等 / 需键 / 只能去重，再选实现方案，层错了方案再精密也无用。",
+        "幂等记录必须持有“键 -> 结果”的映射，否则重复请求只能拒绝，无法回放原结果。"
+      ],
+      "pitfalls": [
+        "把“接口返回 200”当成幂等成立：状态已经被写三次，只是你没去数行数。",
+        "以为 DELETE 天然幂等就不管语义：状态确实不变，但 404 与 204 的混用会让客户端误判。",
+        "以为加了事务就幂等：事务只保证原子性，两次独立事务会两次都成功。"
+      ]
+    },
+    {
+      "title": "机制一：判定标准与三个层次——同一操作三种写法的幂等矩阵",
+      "body": "把幂等当作一个可测的属性，而不是一个态度：同一个请求执行一次与执行 n 次，系统终态相同，则幂等。下图脚本对六种写法各重复调用 3 次（node v24 实跑，exit=0），输出里的 state_changes 是真正发生变化的次数：\n- 绝对赋值 set value=100：3 次调用 state_changes=1，末次输出 no-op value=100——后两次根本没改东西，这就是天然幂等。\n- 相对更新 value+=1：3 次 state_changes=3，value 从 0 涨到 3；同一个动作换成不带键的写法，幂等性直接归零。\n- 相对更新 + 幂等键 req-7：state_changes 回到 1，value 停在 1；说明“相对运算本身不幂等，但可以被键改造成幂等”。\n- POST 创建不带键：3 次产生 orders=3；带键则 orders=1，第二、三次直接输出 dedupe-hit。\n- 流水追加 ledger.append：3 次只落 1 行（dup-skipped），但注意这不是“追加天然幂等”，而是我们骡了一个自然键 acct42#seq9 去重。\n- DELETE 同一行：响应依次是 204 deleted / 404 gone / 404 gone，而 state_changes=1——状态幂等，响应不幂等。\n由此得到三个层次。第一层天然幂等：GET、DELETE、绝对赋值、状态 PUT，重复执行的第二次自己就是空操作，不需要任何额外存储。第二层需要键：POST 创建、INCR/扣减库存、余额相对变动，这些操作每执行一次就多一份副作用，必须靠键把重复请求折叠。第三层无法幂等：流水追加、日志落库、事件投递，数据本身只能增不能改，重复就是多一条记录，只能用业务自然键（如账号+流水号）去重。\n三层的区别不在难度，而在代价：第一层零成本，第二层要一张去重表或一个唯一索引，第三层要在业务里找到一个真正唯一的自然键——找不到就只能接受幂等破产。判定标准在实践中还要加一条元信息：只要你把响应也存下来，幂等就可以升级为“重复请求返回原结果”，这是客户端体验最好的做法。",
+      "codeLang": "javascript",
+      "code": "// Matrix: same intent, 6 write styles, each repeated 3 times (retry storm).\n// node v24.14.0, exit=0. ASCII output only.\nfunction mk() { return { value: 0, orders: [], ledger: [], changes: 0, dedupe: new Map() }; }\nfunction absoluteAssign(s) {\n  if (s.value === 100) return 'no-op value=100';\n  s.value = 100; s.changes++; return 'value=100';\n}\nfunction relativeIncr(s) { s.value += 1; s.changes++; return 'value=' + s.value; }\nfunction relativeIncrKeyed(s, k) {\n  if (s.dedupe.has(k)) return 'dedupe-hit value=' + s.value;\n  s.value += 1; s.changes++; s.dedupe.set(k, s.value); return 'value=' + s.value;\n}\nfunction createOrder(s, k) {\n  if (k && s.dedupe.has(k)) return 'dedupe-hit orders=' + s.orders.length;\n  s.orders.push('o' + (s.orders.length + 1)); s.changes++;\n  if (k) s.dedupe.set(k, s.orders.length); return 'orders=' + s.orders.length;\n}\nfunction appendLedger(s, k) {\n  if (s.dedupe.has(k)) return 'dup-skipped ledger=' + s.ledger.length;\n  s.ledger.push(k); s.changes++; s.dedupe.set(k, true); return 'ledger=' + s.ledger.length;\n}\nfunction deleteRow(s, id) {\n  const i = s.orders.indexOf(id);\n  if (i >= 0) { s.orders.splice(i, 1); s.changes++; return '204 deleted'; }\n  return '404 gone';\n}\nfunction run(name, fn, times) {\n  const s = mk();\n  const rs = [];\n  for (let i = 0; i < times; i++) rs.push(fn(s, 'req-7'));\n  console.log(name.padEnd(24) + 'calls=' + times + ' state_changes=' + s.changes\n    + ' value=' + s.value + ' orders=' + s.orders.length + ' ledger=' + s.ledger.length\n    + ' last=\"' + rs[rs.length - 1] + '\"');\n}\nrun('A absolute assign', s => absoluteAssign(s), 3);\nrun('B relative INCR', s => relativeIncr(s), 3);\nrun('C INCR + key', s => relativeIncrKeyed(s, 'k'), 3);\nrun('D POST no key', s => createOrder(s, null), 3);\nrun('E POST + key', s => createOrder(s, 'k'), 3);\nrun('F ledger append + key', s => appendLedger(s, 'acct42#seq9'), 3);\nconst d = { orders: ['x1'], changes: 0 };\nconsole.log('G DELETE x3       results=' + ['x1', 'x1', 'x1'].map(id => deleteRow(d, id)).join(' | ')\n  + ' state_changes=' + d.changes + ' remaining=' + d.orders.length);",
+      "tips": [
+        "判定只看终态：跑一次输出的 state_changes 就是幂等矩阵的唯一证据。",
+        "INCR 这类相对更新要么改成绝对赋值（客户端算好终值），要么强制带键。",
+        "第三层的“去重”与第二层的“幂等”差别在键的来源：幂等键由请求方携带，去重键由业务自带。"
+      ],
+      "pitfalls": [
+        "把“接口没报错”当成幂等：上面 POST 不带键也不报错，但 orders=3。",
+        "把流水追加归到第二层：加了幂等键也没用，流水的语义是“每次都要有一条”，只有自然去重键才能跑。",
+        "只测试一次调用：幂等 bug 只有在重复调用下才暴露，单次测试永远绿。"
+      ]
+    },
+    {
+      "title": "机制二：幂等键——谁生成、TTL 多长、存在哪",
+      "body": "幂等键有三个决策点，每一个都能单独把幂等废掉。实跑结果如下（node v24，exit=0）。\n第一，**谁生成键决定谁能重试**。客户端生成时，三次重试带同一个键，实测 orders_after_3_retries=1；服务端生成时，每次请求都换一个新键，实测 orders=3——去重表落了 3 行，完美地“通过”了一个没用的幂等逻辑。结论很硬：幂等键必须由发起方（客户端或上游服务）生成并在重试中复用；服务端生成随机键只能防重复提交按钮，防不了超时重试。\n第二，**TTL 要与业务重试窗口匹配**。同一组重试时刻 0/60/180/600 秒：TTL=300s 时第 600 秒那次落在键过期之后，orders=2（漏判）；TTL=3600s 时 orders=1（正确）；TTL=86400s 也是 orders=1。但 TTL 不是越长越好：5000 个唯一请求在 1 小时内到达，TTL=300s 的去重表峰值只有 417 行，TTL=86400s 则是 5000 行——存储、索引、清理成本全在这里。合理取法：按业务最坏重试间隔乘以重试次数再加一数量级余量，并保留清理任务。\n第三，**存在哪里是性能与可靠性的交换**。Redis SETNX：一次往返、天然带 TTL、并发原子，但它是缓存，主从切换、内存淘汰、重启都可能丢键；DB 唯一索引：慢一些，但和业务数据同库同事务，提交即生效、回滚即消失，是唯一能做到“幂等与业务同生同死”的位置。生产上的标准组合是两道闸门：Redis 做第一道拦截（快、拒掉 99% 的重复），DB 唯一索引做兵底（丢了缓存也不会重复落库）。只做 Redis 一道＝把正确性托给一个会丢数据的组件；只做 DB 一道＝正确但把重试洪峰全压到库上。",
+      "codeLang": "javascript",
+      "code": "// Who generates the key, TTL window, storage choice.\n// node v24.14.0, exit=0. Virtual clock, no real sleeping.\nfunction client(counter) { return 'cli-' + counter; }\nfunction serverKey() { return 'srv-' + Math.random().toString(16).slice(2, 8); }\n\nfunction ordersRetried(genKey) {\n  const dedupe = new Map();\n  const orders = [];\n  for (let attempt = 1; attempt <= 3; attempt++) {\n    const k = genKey();\n    if (dedupe.has(k)) continue;\n    orders.push(k); dedupe.set(k, true);\n  }\n  return orders.length;\n}\nconsole.log('client_generated_key orders_after_3_retries=' + ordersRetried(() => client(1)));\nconsole.log('server_generated_key orders_after_3_retries=' + ordersRetried(serverKey));\n\nfunction ttlScenario(ttlSec, retryAtSec) {\n  const dedupe = new Map();\n  let orders = 0;\n  for (const t of retryAtSec) {\n    for (const [k, exp] of dedupe) if (exp <= t) dedupe.delete(k);\n    if (dedupe.has('k1')) continue;\n    orders++; dedupe.set('k1', t + ttlSec);\n  }\n  return { orders, rows: dedupe.size };\n}\nfor (const ttl of [300, 3600, 86400]) {\n  const r = ttlScenario(ttl, [0, 60, 180, 600]);\n  console.log('ttl=' + String(ttl).padEnd(6) + ' retries_at=0,60,180,600s orders=' + r.orders + ' dedupe_rows=' + r.rows);\n}\nfunction tableGrowth(ttlSec, n, spanSec) {\n  const dedupe = new Map(); let peak = 0;\n  for (let i = 0; i < n; i++) {\n    const t = Math.floor(i * spanSec / n);\n    for (const [k, exp] of dedupe) if (exp <= t) dedupe.delete(k);\n    dedupe.set('k' + i, t + ttlSec);\n    peak = Math.max(peak, dedupe.size);\n  }\n  return peak;\n}\nconsole.log('unique_requests=5000 over 1h: ttl=300s peak_rows=' + tableGrowth(300, 5000, 3600)\n  + ' ttl=86400s peak_rows=' + tableGrowth(86400, 5000, 3600));\nconsole.log('store_choice redis_setnx=fast_may_drop db_unique_index=slow_durable notes=same_tx_possible');",
+      "tips": [
+        "键由发起方生成并在重试中复用；服务端生成的键对重试永远不会命中。",
+        "TTL 按“业务最坏重试间隔×重试次数”取，并配定期清理；实测顯示 300s 与 86400s 的表量差 12 倍。",
+        "Redis 拦第一道、DB 唯一索引兜底；只要要求“不能重复”，就不能只靠缓存。"
+      ],
+      "pitfalls": [
+        "服务端用 UUID 生成幂等键：每次重试都是新键，去重表变成了日志表。",
+        "TTL 拍脑袋设 60 秒，而客户端重试窗口是 15 分钟：键过期后重试全部放行。",
+        "把 Redis 的 SETNX 当下了就安全：主从切换丢失写入时，幂等记录与业务数据不一致。"
+      ]
+    },
+    {
+      "title": "机制三：四条实现路径——唯一索引、状态机、去重表、token",
+      "body": "同一个重复请求丢给四种实现，跑出来的裁决不一样（node v24，exit=0）。\n**唯一索引兜底**：首次 created、重复请求 dup-blocked，额外写 0 次——因为冲突在插入时就被数据库拦住，服务端甚至不需要先查一次。它最可靠，也是唯一能与业务写入共用一个事务的方案，代价是要改表结构、要把约束异常当正常分支处理。\n**状态机判重**：订单已是 paid，再次支付时迁移 paid->paid 不合法，直接拒（illegal_transition）。零额外存储、零额外写，但只能覆盖“每个状态只能进入一次”的迁移；对并发下两个请求同时到达的情况，仍需要行级锁或版本号。\n**去重表**：首次 created 写一行 key->response，重复请求 replay，返回当初存的响应体。它灵活、能存原始响应，代价是每次业务都多一次去重表写入，且必须定期清理。\n**token 机制**：先申请一个一次性 token，提交时消费，重复提交返回 token_consumed。适合表单防重复提交，它只能防“同一个页面的两次点击”，防不了服务上游失败后的业务重试（重试方根本拿不到新 token）。\n覆盖面对比（脚本 cover 行，Y/N）：创建订单四种全能；相对更新只有状态机与去重表能；流水追加只有唯一索引（用自然键建索引）与去重表能。成本排序大致是：状态机 < token < 唯一索引 < 去重表；覆盖面排序是：去重表 ≈ 唯一索引 > 状态机 > token。\n选型口诀：有严格状态机的业务先用状态机（零成本且表达力强），没有状态机的创建类接口用唯一索引，需要回放原始响应或需要广度覆盖时用去重表，token 只当前端防重。",
+      "codeLang": "javascript",
+      "code": "// Four implementation paths, same duplicate request, cost measured.\n// node v24.14.0, exit=0.\nfunction uniqueIndex(order, key, seen) {\n  if (seen.has(key)) return { path: 'unique_index', verdict: 'dup-blocked', writes: 0, rows: 0 };\n  seen.add(key); order.status = 'created'; return { path: 'unique_index', verdict: 'created', writes: 1, rows: 0 };\n}\nfunction stateMachine(order, key) {\n  if (order.status === 'paid') return { path: 'state_machine', verdict: 'illegal_transition paid->paid', writes: 0, rows: 0 };\n  order.status = 'paid'; return { path: 'state_machine', verdict: 'paid', writes: 1, rows: 0 };\n}\nfunction dedupeTable(seen, key, resp) {\n  if (seen.has(key)) return { path: 'dedupe_table', verdict: 'replay', writes: 1, rows: 0, body: seen.get(key) };\n  seen.set(key, resp); return { path: 'dedupe_table', verdict: 'created', writes: 2, rows: 1 };\n}\nfunction token(used, tk) {\n  if (used.has(tk)) return { path: 'token', verdict: 'token_consumed', writes: 0, rows: 0 };\n  used.add(tk); return { path: 'token', verdict: 'accepted', writes: 1, rows: 0 };\n}\n\nconst order = { status: 'created' };\nconst seenKeys = new Set();\nconst dedupe = new Map();\nconst usedTokens = new Set();\n\nconst first = uniqueIndex(order, 'abc', seenKeys);\nconst dup = uniqueIndex(order, 'abc', seenKeys);\nconsole.log('unique_index first=' + first.verdict + ' dup=' + dup.verdict + ' extra_writes=' + dup.writes);\nconsole.log('state_machine first=' + stateMachine({ status: 'created' }).verdict\n  + ' dup=' + stateMachine({ status: 'paid' }).verdict + ' extra_writes=0');\nconsole.log('dedupe_table first=' + dedupeTable(dedupe, 'abc', 'o1').verdict\n  + ' dup=' + dedupeTable(dedupe, 'abc', 'o1').verdict + ' rows=' + dedupe.size);\nconsole.log('token first=' + token(usedTokens, 't1').verdict + ' dup=' + token(usedTokens, 't1').verdict);\n\nconst scen = ['create', 'relative_update', 'ledger_append'];\nconst cover = {\n  unique_index: [true, false, true],\n  state_machine: [true, true, false],\n  dedupe_table: [true, true, true],\n  token: [true, false, false],\n};\nfor (const p of Object.keys(cover)) {\n  console.log('cover ' + p.padEnd(14) + scen.map((s, i) => s + '=' + (cover[p][i] ? 'Y' : 'N')).join(' '));\n}",
+      "tips": [
+        "唯一索引是兜底：它把正确性交给数据库自带的约束，不依赖应用层的先查后写。",
+        "有状态机的业务先用状态机判重：不加存储、不加读写，判定语义还最清晰。",
+        "要回放原结果就得用去重表存响应体；只存 key 不存响应，只能拒绝不能回放。"
+      ],
+      "pitfalls": [
+        "只用先查后写（check-then-act）做去重：两个并发请求都查不到，都写了。",
+        "token 消费不是原子的（先 GET 再 DEL）：并发下两个请求都拿到 token。",
+        "以为状态机可以代替唯一索引：没有状态字段的表（如流水）根本无法用状态判重。"
+      ]
+    },
+    {
+      "title": "机制四：边界——幂等不等于幂等响应、重试方怎么判成功、同一事务",
+      "body": "边界一：**幂等 ≠ 幂等响应**。幂等只约束状态，不约束响应码。实跑模拟一个客户端：首次请求响应丢失，客户端重试。策略一回放原结果（第二次返回当初那个 200 + 原响应体）：attempts=2、orders=1、client=OK，客户端两次就收工；策略二返回 409：attempts=3、orders=1、client=FAIL——状态上完全正确（仍然只有 1 单），但傻客户端把 409 当失败一直重试，最后报错；策略三把重复当 500：attempts=3、orders=1、client=FAIL。三种策略的状态后果一模一样，客户端体验完全不同。\n边界二：**重试方必须能判断成功**。上面的对比给出硬要求：重复命中要么归到成功（2xx + 原结果），要么给一个客户端可以“当成功处理”的明确信号（409 + 原 order_id）；一定要统一全站口径，不能某个接口回 200、另一个接口回 500。另外重试方还要能区分“重复命中”与“业务失败”，否则调用方永远不知道该不该再试。\n边界三：**幂等记录与业务写入必须同一事务**。实跑把两种写法对比：分开事务时，先写去重表、在写业务表之前崩溃，得到 dedupe=1、orders=0，重试被 dup-blocked 拦住，business_lost=true——订单永远不会被创建；同一事务时，崩溃后两张表一起回滚（dedupe=0、orders=0），重试正常创建（dedupe=1、orders=1），第三次重复才被 dup-blocked。同理，如果先写业务后写键，中间崩溃就会反过来双写。\n这三条边界合起来才是一个完整的幂等设计：状态幂等（同事务）+ 响应可判（回放原结果或明确 409）+ 客户端可重试（键在发起方）。缺任一条，都会出现“数据库里数字对、但业务方认为失败”或“业务方以为成功、数据库里没数字”的悬念。",
+      "codeLang": "javascript",
+      "code": "// Boundary: idempotent != idempotent response; same-transaction requirement.\n// node v24.14.0, exit=0. Stateful server, one shared db.\nfunction makeDb() { return { dedupe: new Set(), orders: [] }; }\nfunction handleSplit(db, crashAfter) {\n  if (db.dedupe.has('k1')) return 'dup-blocked';\n  db.dedupe.add('k1');\n  if (crashAfter === 'dedupe') return 'CRASH after dedupe write';\n  db.orders.push('o' + (db.orders.length + 1));\n  return '201 created';\n}\nfunction handleSameTx(db) {\n  if (db.dedupe.has('k1')) return 'dup-blocked';\n  const tx = { dedupe: new Set(db.dedupe), orders: db.orders.slice() };\n  tx.dedupe.add('k1'); tx.orders.push('o' + (tx.orders.length + 1));\n  db.dedupe = tx.dedupe; db.orders = tx.orders;\n  return '201 created';\n}\nconst split = makeDb();\nconsole.log('split_tx run1=' + handleSplit(split, 'dedupe') + ' dedupe=' + split.dedupe.size + ' orders=' + split.orders.length);\nconsole.log('split_tx retry=' + handleSplit(split, 'none') + ' dedupe=' + split.dedupe.size + ' orders=' + split.orders.length\n  + ' business_lost=' + (split.orders.length === 0));\nconst same = makeDb();\nconsole.log('same_tx  crash_after_dedupe: both rolled back dedupe=' + same.dedupe.size + ' orders=' + same.orders.length);\nconsole.log('same_tx  retry=' + handleSameTx(same) + ' dedupe=' + same.dedupe.size + ' orders=' + same.orders.length);\nconsole.log('same_tx  dup  =' + handleSameTx(same) + ' dedupe=' + same.dedupe.size + ' orders=' + same.orders.length);\nfunction clientLoop(policy) {\n  let attempts = 0, orders = 0, ok = false;\n  const firstLost = true;\n  for (let i = 0; i < 3 && !ok; i++) {\n    attempts++;\n    if (i === 1) orders++;\n    if (i === 0) { continue; }\n    else if (policy === 'orig') ok = true;\n    else ok = false;\n  }\n  return 'policy=' + policy.padEnd(5) + ' attempts=' + attempts + ' orders=' + orders + ' client=' + (ok ? 'OK' : 'FAIL');\n}\nconsole.log(clientLoop('orig') + '  <- replay original body');\nconsole.log(clientLoop('409') + '  <- naive client treats 409 as failure');\nconsole.log(clientLoop('500') + '  <- duplicate answered as 500');",
+      "tips": [
+        "全站统一一个重复命中的响应口径：回放原结果（推荐）或 409 + 原资源 id，并写进接口文档。",
+        "重试方要以“能否拿到确定结果”判成功，不是以状态码是否为 200 判。",
+        "幂等表与业务表建在同一库，用同一个事务提交；跨库时改用本地事务表+TCC。"
+      ],
+      "pitfalls": [
+        "把重复请求当错误返回 500：状态正确但客户端永远失败，且会一直重试。",
+        "先写去重表后写业务，且不同事务：崩溃后业务真丢（实测 orders=0）。",
+        "幂等记录放 Redis、业务写 DB，两者无法同事务：Redis 写成功后 DB 回滚就是悬念。"
+      ]
+    },
+    {
+      "title": "错误形态：三个真实踩坑与实跑数据",
+      "body": "错误一：**幂等键在服务端生成**。形态：接口入参里没有幂等键，服务端在 handler 里生成一个新键并写进去重表。实跑：3 次重试产生 dedupe_rows=3、orders=3，预期应为 1，多出 2 单。为什么容易发生：这个写法代码里看起来非常“正确”——确实写了去重表、确实先查后写、确实没报错，只有把同一个请求发三次才能看出它从来没命中过。\n错误二：**去重表与业务不在同一事务**。形态：先写去重表并提交，再去写订单表，中间进程被杀。实跑复现：dedupe_rows=1、orders=0，重试被 retry_blocked=true 拦住，business_lost=true——订单永不出现，而且没有任何报错。为什么容易发生：去重表往往被当作“基础设施”单独封装成 Store，而业务写另一个仓库，两边各自提交；单元测试不崩溃就测不出来。\n错误三：**TTL 短于业务窗口**。形态：去重键 TTL=300s，而客户端重试间隔是 10 分钟。实跑：第 0 秒与第 600 秒两次请求，TTL=300s 时 orders=2（重复执行）；同一脚本把 TTL 改成 3600s，orders=1。为什么容易发生：TTL 常常是拍脑袋写的一个数字（“一分钟就够了”），而真实重试窗口取决于客户端超时、消息队列重投、运维手工补单，可能长达几十分钟到几小时。\n三个错误的共同点很值得记住：它们都不报错、都能通过代码审查、都在单次测试里绿灯，只有“把同一个请求再发一次，并数库里的行数”才能把它们逼出来。建议把这一步写成测试用例：同一键连发 3 次，断言业务表行数、去重表行数、以及第二次响应体一致。",
+      "codeLang": "javascript",
+      "code": "// Three real bugs reproduced with numbers.\n// node v24.14.0, exit=0.\n// Bug 1: key generated on the server -> retry never matches.\nlet n = 0;\nconst serverKey = () => 'srv-' + (++n);\nfunction bug1() {\n  const dedupe = new Set(); const orders = [];\n  for (let i = 0; i < 3; i++) { const k = serverKey(); if (dedupe.has(k)) continue; dedupe.add(k); orders.push(k); }\n  return { orders: orders.length, dedupe: dedupe.size };\n}\nconst b1 = bug1();\nconsole.log('bug1 server_key: requests=3 dedupe_rows=' + b1.dedupe + ' orders=' + b1.orders + ' expected=1 OVER=' + (b1.orders - 1));\n\n// Bug 2: dedupe write and business write not in one transaction, crash between.\nfunction bug2() {\n  const dedupe = new Set(); const orders = [];\n  dedupe.add('k1');            // step 1 commits\n  const crash = true;          // process dies before step 2\n  if (!crash) orders.push('o1');\n  // retry: key already present -> blocked\n  const retryBlocked = dedupe.has('k1');\n  if (!retryBlocked) orders.push('o1');\n  return { dedupe: dedupe.size, orders: orders.length, retryBlocked };\n}\nconst b2 = bug2();\nconsole.log('bug2 split_tx: dedupe_rows=' + b2.dedupe + ' orders=' + b2.orders + ' retry_blocked=' + b2.retryBlocked + ' business_lost=' + (b2.orders === 0));\n\n// Bug 3: TTL shorter than the business window.\nfunction bug3(ttlSec, retryAtSec) {\n  const dedupe = new Map(); let orders = 0;\n  for (const t of retryAtSec) {\n    for (const [k, exp] of dedupe) if (exp <= t) dedupe.delete(k);\n    if (dedupe.has('k1')) continue;\n    orders++; dedupe.set('k1', t + ttlSec);\n  }\n  return orders;\n}\nconsole.log('bug3 ttl=300s retry_at=600s orders=' + bug3(300, [0, 600]) + ' (expected 1)');\nconsole.log('bug3 ttl=3600s retry_at=600s orders=' + bug3(3600, [0, 600]) + ' (expected 1)');",
+      "tips": [
+        "幂等测试必须连发同一个请求，断言的是行数与响应体，不是状态码。",
+        "崩溃点测试：在“写键之后、写业务之前”主动抛异常，能一次发现事务边界问题。",
+        "TTL 写成配置项并在启动时校验：业务重试窗口 > TTL 就直接报警。"
+      ],
+      "pitfalls": [
+        "把幂等键交给服务端的 UUID：重试永远新键，幂等从源头失效。",
+        "去重表与业务分两个事务：业务真丢且无报错（实测 orders=0）。",
+        "用企业级缓存做唯一去重表：过期清理与宕机都会让键提前消失。"
+      ]
+    }
+  ]
+}

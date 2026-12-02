@@ -1,0 +1,97 @@
+{
+  "title": "分布式锁",
+  "codeLang": "javascript",
+  "sections": [
+    {
+      "title": "概念：分布式锁 是什么、由哪几部分组成",
+      "body": "①可判定后果：同一份共享资源在同一时刻至多允许一个执行流进入临界区修改它。判定标准很具体：两个进程同时执行「检查库存够不够、够就扣减」，库存只允许被扣一次；谁先谁后不确定，但两条流绝不允许同时完成扣减；拿不到锁的一方要么阻塞等待、要么立刻失败返回「稍后重试」，绝不允许绕过锁直接改数据。②最小构成：一把可用的分布式锁至少由三部分组成——其一，一个所有进程都能访问的共享存储（Redis、ZooKeeper、etcd 或数据库），它是互斥的物理载体；其二，一条原子的占坑操作，例如 Redis 的 SET key uuid NX EX 30，多个进程并发执行时只有一条能成功；其三，一条带归属校验的原子释放，通常用 Lua 脚本比对持有者标识再删除。可选的第四部分是续期看门狗，防止任务活得比租约久。③边界：互斥边界等于存储介质的边界。synchronized 只保护单个 JVM 进程内的线程，两台机器各自加锁彼此不可见；Redis 主从异步复制下，主从切换瞬间存在互斥空窗。锁不解决幂等、不解决顺序、不替代事务，只保证同一时刻至多一个执行流进入临界区。④最小例子：三个实例同时扣 sku=1001 的库存，余量 10 要扣到 7。若都直接读出 10、算出 9、写回 9，最终余量可能是 8 甚至 9，丢失 2 到 3 次扣减；改用 SET sku:1001:lock uuid NX EX 30 抢锁，抢到的先读后扣再释放，其余两个实例等锁或失败重试，余量精确等于 7。",
+      "codeLang": "javascript",
+      "tips": [
+        "判断是否需要分布式锁，先问互斥边界：临界区数据一旦会被多个进程访问，单机锁就已失效，与代码写法无关。",
+        "锁的 value 永远写随机 uuid，释放与续期都要比对它——这是 Lua 释放、看门狗、fencing 三个机制的公共前提。",
+        "锁只保证「同一时刻至多一个执行流进入临界区」这一件事，幂等与事务要由唯一键和数据库另行保证。"
+      ],
+      "pitfalls": [
+        "以为 synchronized/ReentrantLock 加上就安全——扩到第二个实例的当天就开始丢扣减。",
+        "把锁当幂等手段用——锁失效或客户端重试时重复请求照样重复扣款，幂等必须独立实现。"
+      ]
+    },
+    {
+      "title": "机制：单机锁为什么失效——互斥边界等于存储介质的边界",
+      "body": "机制：单机锁为什么失效——互斥边界等于存储介质的边界。把 synchronized 或互斥量想成房间门上的锁：它只锁得住共用同一间房间的线程。两个 JVM 进程就是两间房间，各自的锁彼此完全不可见，A 进程锁得再严，B 进程的线程照样往同一行库存上写——单机锁保护的是「进程」这个边界，而不是「数据」这个边界。本节复现无锁并发双扣：两个独立执行流模拟两台机器，并发执行「读余量、判断、写回」，在读和写之间让出执行权制造交错窗口。实测（node 模拟，库存 10、两个流各扣 1）：两个流都读到 10、都写回 9，最终余量 9，期望 8，两次扣减只生效一次，丢失 1 次——具体数字见下方代码块输出。为什么容易发生：从 1 个实例扩到 2 个实例时代码一行不改，单实例压测全绿，编译器与单机测试都发现不了；问题只在双实例并发下偶发，而偶发意味着难复现、难归因。工程结论：要让互斥跨进程，锁状态必须放进跨进程都能访问的介质（Redis、ZooKeeper、etcd、数据库），并且对该介质上锁记录的每一次读写都必须原子——这就是「锁的互斥边界 = 存储介质的边界」的确切含义。",
+      "code": "// exp1 无锁并发双扣：两个\"实例\"并发执行\"检查再扣减\"，单机锁只保护单进程\nlet stock = 10;\nconst log = [];\nfunction deduct(who) {\n  const cur = stock;                 // 第 1 步: 读\n  log.push(who + \" read=\" + cur);    // 第 2 步: 判断(此处让出执行权, 制造两台机器的交错窗口)\n  return new Promise(function (resolve) {\n    setTimeout(function () {         // 两台机器在这里交错执行\n      if (cur > 0) { stock = cur - 1; log.push(who + \" write=\" + stock); }\n      else { log.push(who + \" skip stock=0\"); }\n      resolve();\n    }, 5);\n  });\n}\n(async function () {\n  await Promise.all([deduct(\"A\"), deduct(\"B\")]);   // 两个实例同时收到扣 1 的请求\n  const expected = 8;                // 10 - 1 - 1\n  console.log(\"trace -> \" + log.join(\" | \"));\n  console.log(\"expected=\" + expected + \" got=\" + stock);\n  const applied = 10 - stock, lost = 2 - applied;\n  console.log(\"appliedDeduction=\" + applied + \" lostDeduction=\" + lost);\n  console.log(stock !== expected\n    ? \"[OK] no-lock double-run reproduced: lost update\"\n    : \"FAIL mutex unexpectedly held\");\n})();",
+      "codeLang": "javascript",
+      "tips": [
+        "复现双跑的最小并发单元是「读-判断-写」之间让出执行权，任何 await、IO、GC 都可能成为交错点。",
+        "评审扩容相关改动时专查进程内共享状态：内存缓存、本地文件、进程内计数器，多实例下全是各自的房间。",
+        "把「锁的互斥边界 = 存储介质的边界」当口诀：换介质（进程内换 Redis、Redis 换 ZK）就要重估互斥强度。"
+      ],
+      "pitfalls": [
+        "单实例压测通过就扩容上线——单机锁失效只在第二个实例接入后出现。",
+        "把互斥寄托在「并发概率小不会撞上」——双扣恰恰发生在流量高峰。"
+      ]
+    },
+    {
+      "title": "机制：Redis 锁的原子性演进——SET NX EX、Lua 释放与看门狗续期",
+      "body": "机制：Redis 锁的原子性演进——SETNX 与 EXPIRE 分离的死锁、SET NX EX 一条命令、Lua 释放与看门狗续期。第一代写法 SETNX lock 1 加 EXPIRE lock 30 是两条命令：进程 A 执行完 SETNX 后、还没来得及 EXPIRE 就崩溃，锁变成没有过期时间的永久死锁，所有进程再也进不来。第二代 SET key uuid NX EX 30 把占坑与设租约压成一条原子命令，崩溃只会留下一个 30 秒后自动消失的坑。释放同样有演进：A 拿锁后执行慢，30 秒租约到期，B 抢到锁，A 回来一句裸 DEL 把 B 的锁删掉，C 再进来，互斥瞬间裂成三条流；正确做法是用 Lua 脚本在服务端原子地「比对 value 是自己的 uuid 才删除」，实测见代码块：裸 DEL 时临界区先后进入 3 个流，Lua 比对后删除被拒、只有 2 个流。第三个坑是租约与任务时长不等长：任务 40 秒、锁 30 秒，第 30 秒锁已过期而任务还在跑，B 进来形成双持。看门狗的机制：持锁成功后启动后台定时器，每三分之一 TTL 把租约续回满值，任务结束取消续期；续期本身也要 Lua 比对持有者，防止给别人的锁续命。实测按 1:100 缩放（任务 400ms、TTL 300ms、每 100ms 续期）：无看门狗时第 315ms 第二个流成功抢锁，双持窗口 85ms（任务还剩 85ms 时两流同时持锁）；有看门狗时抢锁被拒、窗口为 0。",
+      "code": "// exp2 Redis 锁的原子性: 两步 SETNX+EXPIRE 的死锁窗口; 裸 DEL 删别人的锁 vs Lua 比对释放\nconst sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };\nlet store = null;                    // 模拟 Redis key: { value, expireAt }\nconst alive = function () { return !!store && store.expireAt > Date.now(); };\nfunction setnxOnly(v) {              // 旧写法第 1 步: SETNX, 无过期\n  if (alive()) return false;\n  store = { value: v, expireAt: Infinity };\n  return true;\n}\nfunction setNxEx(v, ttl) {           // 新写法: SET key uuid NX EX ttl 一条原子命令\n  if (alive()) return false;\n  store = { value: v, expireAt: Date.now() + ttl };\n  return true;\n}\nfunction plainDel() { store = null; return true; }   // 错误写法: 不比对 value 直接 DEL\nfunction luaDel(v) {                 // Lua: 比对 value 是自己才删(服务端原子)\n  if (store && store.value === v && alive()) { store = null; return true; }\n  return false;\n}\n(async function () {\n  setnxOnly(\"A\");                    // 场景1: A 在 SETNX 与 EXPIRE 之间崩溃\n  console.log(\"scenario1 crash between SETNX/EXPIRE -> expireAt=Infinity, everyone blocked forever\");\n  store = null;\n  const h1 = [];\n  setNxEx(\"A\", 100); h1.push(\"A\");   // 场景2: TTL 100ms, A 的任务要跑 150ms\n  await sleep(110);                  // 锁已过期, A 仍在执行\n  if (setNxEx(\"B\", 100)) h1.push(\"B\");\n  plainDel();                        // A 回来释放, 不比对 value\n  await sleep(5);\n  if (setNxEx(\"C\", 100)) h1.push(\"C\");\n  console.log(\"plain-DEL holders -> \" + h1.join(\",\") + \" count=\" + h1.length);\n  console.log(h1.length === 3 ? \"[OK] A deleted B's lock, 3 streams entered\" : \"FAIL\");\n  const h2 = [];\n  setNxEx(\"A\", 100); h2.push(\"A\");   // 场景3: 相同时序, 改用 Lua 比对释放\n  await sleep(110);\n  if (setNxEx(\"B\", 100)) h2.push(\"B\");\n  const deleted = luaDel(\"A\");\n  await sleep(5);\n  if (setNxEx(\"C\", 100)) h2.push(\"C\");\n  console.log(\"lua-DEL deleted=\" + deleted + \" holders -> \" + h2.join(\",\") + \" count=\" + h2.length);\n  console.log(!deleted && h2.length === 2 ? \"[OK] owner check keeps mutex, C rejected\" : \"FAIL\");\n})();",
+      "codeLang": "javascript",
+      "tips": [
+        "占坑永远用 SET key uuid NX EX ttl 一条命令，占坑与租约原子生效，不留两步窗口。",
+        "释放与续期都走 Lua 在服务端原子完成，脚本第一步比对 value 等于自己的 uuid。",
+        "看门狗续期间隔取 TTL 的三分之一，既留重试余量又控 Redis 压力；任务结束必须显式取消定时器。"
+      ],
+      "pitfalls": [
+        "SETNX 与 EXPIRE 拆两条命令——中间崩溃就是无过期死锁，整个业务卡死。",
+        "释放直接 DEL 不比对 value——删掉别人的锁，互斥裂成多条并发流。",
+        "TTL 拍脑袋设「任务大概用时」——任务抖动超过 TTL 就是双持，必须续期或把临界区压进事务内。"
+      ]
+    },
+    {
+      "title": "机制：Redlock 多数派投票与 Kleppmann 的 fencing token 质疑",
+      "body": "机制：Redlock 的多数派投票与 Martin Kleppmann 的 fencing token 质疑。单实例 Redis 锁的命门是主从异步复制：客户端在主上 SET NX 成功后，锁记录尚未复制到从，主宕机，从晋升为新主，锁记录消失，另一个客户端在新主上再次抢到同一把锁——双持在毫秒级窗口内发生。Redlock 的答案是把锁放到 N 个（典型 5 个）相互独立的主节点上：客户端依次向 5 个节点 SET NX EX，当多数派（至少 3 个）成功且总耗时小于租约时才算持锁，失败则向全部节点解锁后重试；它防的是单点失效与主从切换丢锁。Kleppmann 的质疑指向更底层的时序：客户端 A 拿到锁后发生长 GC 停顿（或时钟漂移让 TTL 提前到期），醒来时租约其实已过期而它并不自知，继续写共享存储；此时 B 已合法持锁并在写同一数据，两个流的写入重叠。他的处方是 fencing token：锁服务发放单调递增的令牌（33、34、35），存储端记住见过的最大令牌并拒绝更小的写入——停顿过的客户端拿着旧令牌，写请求被存储层直接拒绝，不需要它自己发现停顿。实测见代码块：A 停顿 150ms（TTL 100ms）后携带旧 token 33 写入，B 已用 token 34 先写，存储端对 33 返回拒绝；无 fencing 的对照下两次写入都会被接受。",
+      "code": "// exp3 Kleppmann 质疑复现: GC 停顿超过 TTL 后旧 token 写入; fencing token 在存储端拒绝旧令牌\nconst sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };\nconst TTL = 100;\nlet lock = null;                     // { owner, expireAt, token }\nlet tokenSeq = 32;                   // 锁服务发放的单调递增令牌序列\nlet maxSeen = 0;                     // 存储端记住的已见最大令牌\nfunction acquire(owner) {\n  if (lock && lock.expireAt > Date.now()) return null;\n  const token = ++tokenSeq;\n  lock = { owner: owner, expireAt: Date.now() + TTL, token: token };\n  return token;\n}\nfunction fencedWrite(token) {\n  if (token < maxSeen) return \"REJECT\";\n  maxSeen = token;\n  return \"ACCEPT\";\n}\n(async function () {\n  const tA = acquire(\"A\");           // A 拿到 token 33\n  await sleep(150);                  // A 遭遇 GC 停顿 150ms > TTL 100ms\n  const tB = acquire(\"B\");           // B 在停顿期间合法持锁, 拿到 token 34\n  const wB = fencedWrite(tB);        // B 先写: 34 >= 0, 接受\n  const wA = fencedWrite(tA);        // A 醒来写: 33 < 34, 存储端拒绝\n  console.log(\"A token=\" + tA + \" paused=150ms TTL=\" + TTL + \"ms ; B token=\" + tB);\n  console.log(\"B write -> \" + wB + \" ; A write with stale token -> \" + wA);\n  console.log(wA === \"REJECT\"\n    ? \"[OK] stale token rejected by storage, no double write\"\n    : \"FAIL stale write accepted, data corrupted\");\n  console.log(\"counterfactual: storage without fencing accepts both -> B and A write overlap\");\n})();",
+      "codeLang": "javascript",
+      "tips": [
+        "记住 Redlock 的持锁口径：多数派节点 SET 成功且总耗时小于 TTL 才算持锁，失败要向全部节点解锁。",
+        "给资金类写入上 fencing token：令牌由锁服务单调递增发放，存储端拒绝旧令牌，客户端停顿与否不影响正确性。",
+        "评估 Redlock 前先问存储端能不能校验 token——能就上 fencing 兜底，不能就换 CP 存储。"
+      ],
+      "pitfalls": [
+        "主从异步复制下的单实例 Redis 锁被当强一致用——切换瞬间锁记录丢失，毫秒级窗口内双持。",
+        "把 Redlock 当绝对正确的银弹——GC 停顿与时钟漂移质疑表明它仍需存储端配合，不是替代品。"
+      ]
+    },
+    {
+      "title": "机制：ZooKeeper/etcd 的临时顺序节点与 CP 选型边界",
+      "body": "机制：ZooKeeper/etcd 的临时顺序节点、会话失效与 CP 选型边界。ZooKeeper 的锁是另一个物种：客户端在锁节点 /lock 下创建临时顺序节点，序号最小者持锁，其余各自只 watch 自己的前驱节点，前驱删除时被唤醒抢锁，避免惊群；临时节点绑定会话，客户端崩溃或网络断开、会话超时后节点被服务端自动删除，锁自动释放——不需要用 TTL 去猜任务时长，这是它与 Redis 锁最本质的差异。实测见代码块：C1 完成业务删除节点后只有 C2 被唤醒（只唤醒 watch 前驱的那一个排队者，其余节点不被惊动），C2 崩溃后节点保留到会话超时被服务端删除，C3 自动接管。代价是 CP：每次加锁、释放都要过半数节点确认，延迟与吞吐都不如 Redis；而且会话超时误判同样会双持——GC 停顿超过会话超时，ZK 判定客户端已死并删节点，B 进来，A 醒来还自以为持锁，所以严格的资金场景在 ZK 锁之上同样要加 fencing 或版本校验。etcd 用 lease 加全局单调 revision，revision 天然就是 fencing token。选型判据要落到业务可容忍度：去重、防重复提交、调度任务防双跑这类可补偿场景，互斥极小概率失效可以接受，Redis 锁够用且简单、快、易运维；资金类临界区（扣款、账户余额、退款）必须 CP——用 ZooKeeper/etcd，或者干脆不用应用层锁，用数据库事务加乐观锁、唯一约束把强一致交给存储层，存储层的保证永远比应用层锁可信。",
+      "code": "// exp4 ZooKeeper 风格锁: 临时顺序节点 + watch 前驱; 崩溃靠会话过期自动释放, 不需要猜任务时长\nlet clock = 0;                       // 模拟时钟(ms)\nconst nodes = [];                    // /lock/seq-000N 节点\nfunction create(owner, sessionMs) {\n  const n = { idx: nodes.length + 1, owner: owner, sessionEnd: clock + sessionMs, alive: true };\n  nodes.push(n);\n  return \"seq-\" + String(n.idx).padStart(4, \"0\");\n}\nfunction holder() {\n  let m = null;\n  for (const n of nodes) { if (n.alive && (m === null || n.idx < m.idx)) m = n.idx; }\n  return m === null ? \"none\" : \"seq-\" + String(m).padStart(4, \"0\");\n}\nfunction release(idx) { const n = nodes[idx - 1]; if (n) n.alive = false; }\nfunction tick(ms) {\n  clock += ms;\n  for (const n of nodes) { if (n.alive && clock >= n.sessionEnd) n.alive = false; }  // 会话过期, 临时节点自动删除\n}\n(function main() {\n  create(\"C1\", 500); create(\"C2\", 500);\n  console.log(\"t=0   holder=\" + holder() + \" (C2 watches seq-0001 only, no herd)\");\n  clock = 200; release(1); create(\"C3\", 500);\n  console.log(\"t=200 C1 finished, C3 joins queue -> holder=\" + holder());\n  tick(100);                         // t=300: C2 进程崩溃, 没来得及删节点\n  console.log(\"t=300 C2 crashed without release, node kept (bound to session)\");\n  tick(200);                         // t=500: C2 会话到期, 节点被服务端自动删除\n  console.log(\"t=500 C2 session expired -> holder=\" + holder() + \" auto-released by server\");\n  console.log(holder() === \"seq-0003\"\n    ? \"[OK] ephemeral seq node: crash-safe transfer, no TTL guessing\"\n    : \"FAIL\");\n})();",
+      "codeLang": "javascript",
+      "tips": [
+        "ZK 锁用临时顺序节点加 watch 前驱：释放由会话生死决定，不用 TTL 猜任务时长，唤醒只到后继一个节点。",
+        "选型先分级：可补偿互斥用 Redis；资金级强一致用 ZK/etcd，或数据库事务加唯一约束直接交给存储层。",
+        "etcd 的全局单调 revision 天然是 fencing token，资金场景可以 lease 加 revision 校验组合使用。"
+      ],
+      "pitfalls": [
+        "以为上了 ZooKeeper 就绝对安全——会话超时误判照样双持，资金临界区仍需 fencing 或版本校验。",
+        "把 watch 写在锁节点本身而不是前驱上——惊群打爆集群，且破坏顺序语义。"
+      ]
+    },
+    {
+      "title": "错误：三个真实翻车场景——删错锁、超时双持、主从切换双扣",
+      "body": "错误：三个真实翻车场景——形态、实跑数据、为什么容易发生。错误一，释放锁不比对持有者：A 的任务慢导致租约过期，B 抢到锁，A 回来一句裸 DEL 把 B 的锁删掉，C 趁机进入，互斥裂成三条流。实测（TTL 100ms、A 任务 150ms）：裸 DEL 时临界区先后进入 3 个流；Lua 比对释放时 A 的删除被拒、C 进不来、只有 2 个流（见机制②节代码块）。错误二，没有看门狗续期：任务 40 秒、锁 30 秒，按 1:100 缩放实测任务 400ms、TTL 300ms，第二个流在第 315ms 成功抢锁，双持窗口 85ms，窗口内两个流同时认为自己是持锁者，两次扣减都生效。错误三，把 Redis 锁当强一致用于资金操作，主从切换瞬间锁丢失双扣：锁记录需要 60ms 才能复制到从，主在 20ms 时宕机，从晋升后没有锁记录，第二个实例在新主上拿到同一把锁。实测（余额 100、各扣 30）：期望 70，实际 40，同一笔业务被扣两次——见下方代码块。为什么容易发生：裸 DEL 与缺续期在代码评审里只是「少写几行」，看不出错；主从拓扑在单机开发环境根本不存在，测试全绿；三类问题只在生产双实例加故障切换的瞬间出现，而后果直接落到钱上。",
+      "code": "// exp5 把 Redis 锁当强一致用于资金操作: 主从切换瞬间锁记录未复制, 第二个实例在新主上再次持锁双扣\nlet redisMaster = { lock: null };    // 旧主: 锁记录在这里\nlet redisReplica = { lock: null };   // 从: 异步复制滞后 60ms, 但主 20ms 就宕机了\nlet db = { balance: 100 };           // 共享数据库: 账户余额\nconst DEDUCT = 30;\nfunction tryLock(node, owner, ttl) {\n  if (node.lock && node.lock.expireAt > Date.now()) return false;\n  node.lock = { owner: owner, expireAt: Date.now() + ttl };\n  return true;\n}\n(async function () {\n  const aGot = tryLock(redisMaster, \"A\", 1000);   // A 在旧主上抢锁成功\n  console.log(\"A lock on old master -> \" + aGot + \" (replication lag 60ms)\");\n  await new Promise(function (r) { setTimeout(r, 20); });   // 20ms 后主宕机(< 复制延迟)\n  redisMaster = null;                              // 锁记录随主消失, 从上没有\n  const aDeduct = db.balance -= DEDUCT;            // A 不知情, 继续扣款\n  console.log(\"A deducted -> balance=\" + aDeduct);\n  const bGot = tryLock(redisReplica, \"B\", 1000);   // 从晋升新主, 锁记录缺失, B 抢锁成功\n  const bDeduct = db.balance -= DEDUCT;            // B 执行同一笔业务\n  console.log(\"B lock on new master -> \" + bGot + \", deducted -> balance=\" + bDeduct);\n  const expected = 70;\n  console.log(\"expected=\" + expected + \" got=\" + db.balance);\n  console.log(aGot && bGot && db.balance === 40\n    ? \"[OK] failover lock-loss reproduced: same order deducted twice\"\n    : \"FAIL\");\n})();",
+      "codeLang": "javascript",
+      "tips": [
+        "复现实验统一按 1:100 缩放时间（40s/30s 变 400ms/300ms），现象等价、数字可量化、回归可重复。",
+        "把「临界区进入流数」「最终余额」做成断言输出，而不是肉眼比对日志，才能进 CI 持续拦截。",
+        "三类错误共享一个根因视角：锁的状态机（占坑-续期-释放-易主）任何一步漏了归属校验或原子性，互斥就裂开。"
+      ],
+      "pitfalls": [
+        "裸 DEL、缺续期这类「少写几行」在评审里不可见，必须靠故障注入用例兜住。",
+        "资金操作只加 Redis 锁不给存储端兜底——唯一约束、乐观锁、fencing 至少上一个，否则切换瞬间双扣落账。"
+      ]
+    }
+  ],
+  "kp_id": "D5.2.5.002"
+}

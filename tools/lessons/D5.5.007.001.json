@@ -1,0 +1,101 @@
+{
+  "kp_id": "D5.5.007.001",
+  "title": "Node.js 环境变量",
+  "codeLang": "javascript",
+  "sections": [
+    {
+      "title": "概念：Node.js 环境变量 是什么、由哪几部分组成",
+      "body": "① 可判定后果：环境变量决定同一份代码在不同机器上跑出什么行为，而且这种差异是可判定、可复现的：同样一行 server.listen(port)，开发机读到的 PORT 是字符串 \"3000\"，生产机是 \"8080\"；同样一行 db.connect(url)，本地连 localhost 空库，测试环境连共享实例。配置写错或漏配，后果不是抽象的「不好」，而是三类具体事故：类型误判导致逻辑走错分支、缺配置导致进程晚崩、密钥进库导致永久泄漏。这一节的目标就是把三类事故各自实测复现一次，并给出能在启动阶段挡住它们的写法。② 最小构成：Node.js 的环境变量由三部分组成。第一是进程级键值容器 process.env：一个由操作系统在创建进程时注入的纯字符串对象，Node 启动后原样暴露给 JS；第二是键名约定：PORT、NODE_ENV、DATABASE_URL 这类全大写加下划线的命名是跨语言、跨运维工具的公共协议，Docker、K8s、systemd、PM2 都按这个名字注入；第三是值的来源链：shell 里 export 的值、命令行前缀（PORT=3000 node app.js）、部署平台的注入面板、从 .env 文件加载后合并进 process.env 的那一步，四条来源按合并规则覆盖，最终每个键在 process.env 里只有一个胜出值。③ 边界：环境变量不是配置文件，也不是命令行参数。它只有字符串，没有数字、布尔和 null；它随进程生、随进程死，进程启动后修改 .env 文件或系统设置，正在运行的进程不会自动重读；它会被子进程默认完整继承，既方便也可能把密钥无意放大传播出去；它通常以明文形式存在于环境块里，因此不适合放大体积、频繁变更的业务配置，只适合放「每个环境一定不同、且启动时就应定死」的那一小撮值。④ 最小例子：以 PORT=3000、NODE_ENV=production、RETRY_LIMIT=3 启动 node app.js。在 app.js 里打印 process.env.PORT 得到字符串 \"3000\" 而不是数字 3000；对 process.env.RETRY_LIMIT 做 +1 得到字符串拼接结果 \"31\" 而不是 4；打印从未设置过的 process.env.TIMEOUT 得到 undefined。三个具体结果勾出全部要点：值在、类型是字符串、缺了就是 undefined；第二节到第六节的所有实测事故，都从这三个结果出发。",
+      "tips": [
+        "把 process.env 当「只读字符串字典」用，启动后写它的收益接近零，只会掩盖配置错误。",
+        "键名全大写加下划线，与 shell、Docker、K8s 的注入约定对齐，换平台不改名。",
+        "记住值来源链与覆盖规则：命令行前缀、shell 导出、部署面板、.env 合并，同一键只有一个胜出值。"
+      ],
+      "pitfalls": [
+        "期望环境变量自带类型——它只有字符串，数字、布尔全要自己显式转换。",
+        "把业务级大配置塞进环境变量，超出「每环境不同的小集合」边界，改一次要动三套环境。",
+        "以为改 .env 后运行中的进程会自动重读——它不会，只有重启才生效。"
+      ]
+    },
+    {
+      "title": "机制：process.env 的类型真相——一切皆字符串",
+      "body": "process.env 的每个值在进入 JS 世界之前就已经是字符串：操作系统环境块本身只存文本，Node 不替你做任何解析，所以 Boolean(process.env.DEBUG) 对 \"false\"、\"0\"、单个空格都返回 true——字符串里只有空串是假值，undefined 也是假值。第一类事故由此而来：运维把 DEBUG 配成 false 本意是关调试，if (process.env.DEBUG) 却把调试打开，生产磁盘被日志写满。第二类事故是隐式转换：RETRY_LIMIT=\"3\" 参与算术时 \"3\" + 1 得到 \"31\"，是拼接不是加法；RETRY_LIMIT === 3 恒为 false，是拿字符串和数字做严格相等；只有 Number(\"3\") 才是数字 3；连数组排序都按字符串语义把 [\"10\",\"9\"] 排成 10 在前。第三类事故最隐蔽也最真实：PORT=\"0\"。字符串 \"0\" 是真值，但只要代码写成 Number(process.env.PORT) || 3000，Number(\"0\") 等于数字 0，被 || 判为假，端口静默回退到 3000——「被 if 判为假」的不是字符串本身，而是它被隐式转成数字之后的影子 0。实测数据：buggy 分支得到端口 3000，先判 undefined 再转数字的修正写法得到端口 0。这类错误容易发生，因为审查者看到 if (port) 时脑内默认在判断「有没有配」，实际判断的是「转成数字后是否非零」；而端口 0 在系统语义上又是合法的随机端口，两重语义叠加，静默回退就发生了。修法只有一句：判断「配没配」和判断「值对不对」分开做，前者用 === undefined，后者用 Number(...) 加 Number.isFinite，转换只做一次、且显式写出来。",
+      "code": "// env-types.mjs - process.env values are strings: truthy traps + implicit casts (measured)\nconst show = (label, v) => console.log(label, '->', typeof v, String(v));\nprocess.env.DEBUG = 'false';\nprocess.env.PORT = '0';\nprocess.env.RETRY = '3';\nshow('Boolean(\"false\")', Boolean(process.env.DEBUG));\nshow('Boolean(\"0\")', Boolean(process.env.PORT));\nshow('Boolean(\"\")', Boolean(''));\nshow('Boolean(undefined)', Boolean(process.env.NOT_SET));\nshow('\"3\" + 1', process.env.RETRY + 1);\nshow('\"3\" === 3', process.env.RETRY === 3);\nshow('Number(\"3\") + 1', Number(process.env.RETRY) + 1);\nshow('[\"10\",\"9\"].sort()', ['10', '9'].sort().join(','));\nconst buggy = Number(process.env.PORT) || 3000;\nconst fixed = process.env.PORT === undefined ? 3000 : Number(process.env.PORT);\nshow('buggy port (Number||3000)', buggy);\nshow('fixed port (undefined check first)', fixed);\nconst ok = buggy === 3000 && fixed === 0\n  && (process.env.RETRY + 1) === '31'\n  && Boolean(process.env.DEBUG) === true;\nconsole.log(ok ? '[OK] string-only traps reproduced' : 'FAIL: unexpected result');\nif (!ok) process.exit(1);",
+      "codeLang": "javascript",
+      "tips": [
+        "判断「配没配」用 process.env.PORT === undefined；判断「是不是合法数字」用 Number.isFinite(Number(...))，两件事分开做。",
+        "布尔开关约定只认 \"true\"/\"1\" 这类显式值，其余一律按关，避开 \"false\" 为真的陷阱。",
+        "需要数字的地方先显式 Number(...) 再做算术、比较和排序，不依赖隐式转换。"
+      ],
+      "pitfalls": [
+        "Number(x) || 默认值：会把合法的 0 判为假，端口 0、重试 0 都会静默回退。",
+        "if (process.env.DEBUG)：对 \"false\" 求值为真，开关语义直接反了。",
+        "用 === 拿环境变量和数字比：'3' === 3 恒为 false，分支永远走不进去。"
+      ]
+    },
+    {
+      "title": "机制：配置分层与启动校验——默认值、环境变量与 fail-fast",
+      "body": "配置读入应当分三层，顺序不可乱：第一层是代码内默认值，作为没有注入任何环境时的安全底座；第二层是环境变量，部署时注入，按覆盖规则压过默认值；第三层是启动校验，把「缺配置」挡在进程做第一件事之前。第三层的关键词是 fail-fast（启动即失败）：必需变量缺失就立刻退出并点名缺了哪个，而不是等第一次请求处理到一半才发现 DATABASE_URL 是 undefined——那时连接池已经初始化、事务可能开了半截，报错栈指向使用处而不是缺失处，回滚和排查成本翻倍。实跑对比两种写法的失效时刻：惰性式「用到才取」，模拟进程先完成 init-pool、open-transaction 两步，到第 3 步 sign-token 才因缺 JWT_SECRET 崩溃；守门式「启动即校验」，第 0 步就退出，报错名单直接写出 JWT_SECRET。两者都会失败，差别是失败发生在花掉多少工作之后、以及报错能否直接指到根因。可选变量走默认值兜底，推荐 Number(process.env.TIMEOUT_MS ?? 5000) 这种先空值合并再转数字的写法；用 || 的问题是把合法的 0 和空串也一起吞掉。晚崩容易发生的原因很日常：新变量只加进了开发机的 .env、没进部署清单；代码合并时有人删掉了校验行；或者测试环境被人手动 export 过一次，掩盖了清单缺失，测试全绿、上线必炸。",
+      "code": "// env-failfast.mjs - missing required var: late crash vs fail-fast (measured)\nconst deployEnv = { DATABASE_URL: 'postgres://x' };  // simulated deploy env: JWT_SECRET absent\nconst REQUIRED = ['DATABASE_URL', 'JWT_SECRET'];\nfunction lazyRun() {              // pattern 1: fetch at use site\n  const done = [];\n  try {\n    done.push('init-pool');\n    done.push('open-transaction');\n    const secret = deployEnv.JWT_SECRET;\n    if (!secret) throw new Error('secret is undefined at use site');\n    done.push('sign-token');\n    return { crashed: false, afterSteps: done.length, steps: done };\n  } catch (e) {\n    return { crashed: true, afterSteps: done.length, steps: done };\n  }\n}\nfunction guardRun() {             // pattern 2: validate at startup\n  const missing = REQUIRED.filter(k => deployEnv[k] === undefined);\n  if (missing.length) return { crashed: true, afterSteps: 0, missing };\n  return { crashed: false, afterSteps: 0, missing: [] };\n}\nconst lazy = lazyRun();\nconst guard = guardRun();\nconsole.log('lazy  -> crashed:', lazy.crashed, '| steps done before crash:', lazy.afterSteps, '| steps:', lazy.steps.join(','));\nconsole.log('guard -> crashed:', guard.crashed, '| steps done:', guard.afterSteps, '| missing:', guard.missing.join(','));\nconst ok = lazy.crashed && lazy.afterSteps === 2\n  && guard.crashed && guard.afterSteps === 0\n  && guard.missing.join(',') === 'JWT_SECRET';\nconsole.log(ok ? '[OK] fail-fast exits at step 0 and names JWT_SECRET' : 'FAIL: unexpected result');\nif (!ok) process.exit(1);",
+      "codeLang": "javascript",
+      "tips": [
+        "必需变量在入口文件顶部集中校验，缺失名单一次报全，进程以非零码退出。",
+        "可选变量用 ?? 提供默认值再显式转数字，别用 || 吞掉 0 和空串。",
+        "校验规则与部署清单放同一处维护：加变量先改清单和校验，再改业务代码。"
+      ],
+      "pitfalls": [
+        "惰性取值：崩溃发生在初始化之后，报错栈指向使用处而不是缺失处，排查成本翻倍。",
+        "测试机有人手动 export 过一次，掩盖清单缺失，测试全绿、上线必炸。",
+        "校验只查存在性不查格式，\"abc\" 这样的端口照样被送进 listen。"
+      ]
+    },
+    {
+      "title": "机制：敏感信息管理——.env 不进 git、运行时注入与泄漏面",
+      "body": "敏感信息——数据库口令、第三方 API key、JWT 签名私钥——的正确位置只有一处：运行时注入的进程环境。.env 是本机开发的便利载体，里面写的应该是将来要注入的值，它本身绝不能进版本库：.gitignore 加一行 .env，仓库里只放 .env.example，键名齐全、值全空。泄漏面（secret 能被哪些副本读到）可以量化对比：把密钥硬编码进源码再构建，泄漏面等于源文件、构建产物以及每一次克隆、备份、镜像分发的副本之和，任何拿到仓库或镜像的人都能直接读出明文；改成运行时注入后，密钥只存在于部署平台的环境块和运行中进程的 process.env 里，仓库、构建产物、日志里都不出现。实跑演示两层证据：第一层伪造一次误提交——把含 API_KEY 的 .env 内容写进模拟提交历史，再用文本扫描搜历史，密钥被直接搜到，证明「进了历史就等于永久泄漏」，哪怕后续提交删掉了文件，历史对象仍然完整保留；第二层对比两种交付方式的泄漏面——同一场景里放打包内置版和注入版两份产物，扫描统计含密钥文件数，内置版命中 2 个文件，注入版 0 个，而注入版在子进程运行时仍能正常读到密钥。误提交容易发生的原因是惯性：.env 常常先于 .gitignore 存在；同事复制模板时忘了删真实值；或者把文件改名成 .env.local、塞进子目录，绕过了单行忽略规则——所以忽略规则要按模式写，轮换要按「曾经进过历史」来假设。",
+      "code": "// env-secret.mjs - committed .env key stays searchable in history; injection shrinks leak surface\nimport fs from 'node:fs';\nimport path from 'node:path';\nimport { spawnSync } from 'node:child_process';\nconst SECRET = 'AKIA-demo-7f3c9b';\nconst dir = fs.mkdtempSync(path.join(process.env.TEMP || '/tmp', 'envsec-'));\n// layer 1: simulate one bad commit followed by a removal commit; objects persist\nconst history = [\n  { n: 1, msg: 'add config', files: { '.env': 'API_KEY=' + SECRET } },\n  { n: 2, msg: 'remove .env', files: {} },\n];\nfs.writeFileSync(path.join(dir, 'history.json'), JSON.stringify(history));\nconst inHistory = fs.readFileSync(path.join(dir, 'history.json'), 'utf8').includes(SECRET);\nconsole.log('secret found in simulated commit history ->', inHistory);\n// layer 2: leak surface, bundled vs runtime-injected\nfs.mkdirSync(path.join(dir, 'bundle'));\nfs.mkdirSync(path.join(dir, 'inject'));\nfs.writeFileSync(path.join(dir, 'bundle', 'app.js'), 'const k = \"' + SECRET + '\";');\nfs.writeFileSync(path.join(dir, 'bundle', 'app.min.js'), 'var k=\"' + SECRET + '\";');\nfs.writeFileSync(path.join(dir, 'inject', 'app.js'), 'const k = process.env.API_KEY;');\nconst scan = d => fs.readdirSync(d).filter(f => fs.readFileSync(path.join(d, f), 'utf8').includes(SECRET)).length;\nconst bundleHits = scan(path.join(dir, 'bundle'));\nconst injectHits = scan(path.join(dir, 'inject'));\nconsole.log('bundle files containing secret ->', bundleHits);\nconsole.log('inject files containing secret ->', injectHits);\nconst child = spawnSync(process.execPath, ['-e',\n  'console.log(\"child sees API_KEY:\", process.env.API_KEY ? \"[OK] present\" : \"FAIL absent\")'],\n  { env: { ...process.env, API_KEY: SECRET } });\nconsole.log('runtime injection ->', child.stdout.toString().trim());\nfs.rmSync(dir, { recursive: true, force: true });\nconst ok = inHistory && bundleHits === 2 && injectHits === 0 && child.status === 0;\nconsole.log(ok ? '[OK] history leak + leak surface 2 vs 0 measured' : 'FAIL: unexpected result');\nif (!ok) process.exit(1);",
+      "codeLang": "javascript",
+      "tips": [
+        "仓库只存 .env.example（键名全、值空），真实 .env 写进 .gitignore，并按模式覆盖 .env.local 等变体。",
+        "密钥只在运行时注入；需要共享给子进程时用显式 env 选项传最小集合，缩小继承面。",
+        "曾进过提交历史的密钥一律视为已泄漏，先轮换再排查使用点。"
+      ],
+      "pitfalls": [
+        "硬编码进源码或构建产物：泄漏面随每一次克隆、备份、镜像分发线性扩大。",
+        ".env 先于 .gitignore 存在，或改名 .env.local、挪进子目录绕过单行忽略规则。",
+        "把密钥打进日志或错误信息：构建产物干净了，日志文件又成了新的泄漏面。"
+      ]
+    },
+    {
+      "title": "机制：环境差异处理——覆盖顺序、生效时机与子进程继承",
+      "body": "同一份代码要跑在开发、测试、生产三套环境，差异靠三件事表达。第一是覆盖顺序：常见链条是「代码内默认值 → .env 文件 → 真实环境变量」，主流加载器 dotenv 合并时默认不覆盖已存在的键，因此命令行前缀 PORT=3000 node app.js 总能压过 .env 里的 4000；顺序写反，本地调试会莫名连上测试库。实测合并结果：.env 提供 PORT=4000，真实 env 已有 PORT=3000，合并后读到 3000。第二是生效时机：环境变量在进程启动那一刻由操作系统灌入，之后无论改 .env 还是改系统设置，运行中的进程毫无感知；配置对象如果在模块加载时捕获了旧值，热改 process.env 也不会让它重读——实测先捕获 config.port 为 \"3000\"，再把 process.env.PORT 改成 \"5100\"，config.port 仍是 \"3000\"，只有重启进程才能拿到新值。第三是子进程继承：spawn 出的子进程默认拿到父进程当时的完整环境块，实测父进程设置 TOKEN 后子进程读到 parent-set；用 env 选项显式传入删掉 TOKEN 的环境，子进程就读到 absent——继承的是「启动那一刻」的快照，父进程之后再改值，不影响已经启动的子进程，这也解释了为什么「热改配置」永远传不进任何已在运行的进程。容易出错的点：以为改了配置文件就等于热更新；以为子进程会同步拿到父进程的最新值；以及在默认整块继承链上，把本机密钥无意带进子命令与第三方工具。",
+      "code": "// env-diff.mjs - override order, restart-only timing, child process inheritance\nimport { spawnSync } from 'node:child_process';\n// 1) override order: real env wins over .env merged value (dotenv never overrides existing keys)\nconst dotEnv = { PORT: '4000', LOG_LEVEL: 'debug' };\nprocess.env.PORT = '3000';\nconst envOverrides = {};\nif (process.env.PORT !== undefined) envOverrides.PORT = process.env.PORT;\nconst merged = { ...dotEnv, ...envOverrides };\nconsole.log('merged.PORT ->', merged.PORT, '(env 3000 wins over .env 4000)');\n// 2) effective timing: value captured at module load; rewriting process.env does not re-read it\nconst config = { port: process.env.PORT };\nprocess.env.PORT = '5100';\nconsole.log('captured config.port ->', config.port, '| env.PORT now ->', process.env.PORT);\n// 3) child inheritance: full block by default; explicit env gives a clean one\nprocess.env.TOKEN = 'parent-set';\nconst child = spawnSync(process.execPath, ['-e',\n  'console.log(\"child TOKEN ->\", process.env.TOKEN)']);\nconsole.log('inherit ->', child.stdout.toString().trim());\nconst cleanEnv = { ...process.env };\ndelete cleanEnv.TOKEN;\nconst childClean = spawnSync(process.execPath, ['-e',\n  'console.log(\"child TOKEN ->\", process.env.TOKEN === undefined ? \"absent\" : process.env.TOKEN)'],\n  { env: cleanEnv });\nconsole.log('clean   ->', childClean.stdout.toString().trim());\nconst ok = merged.PORT === '3000' && config.port === '3000' && process.env.PORT === '5100'\n  && child.status === 0 && childClean.status === 0\n  && childClean.stdout.toString().includes('absent');\nconsole.log(ok ? '[OK] override order, restart-only timing, inheritance verified' : 'FAIL: unexpected result');\nif (!ok) process.exit(1);",
+      "codeLang": "javascript",
+      "tips": [
+        "合并顺序固定为「默认值 → .env → 真实 env」，真实环境优先，命令行前缀做临时覆盖。",
+        "改配置后必须重启进程再验证，把「重启生效」写进运维手册而不是口头约定。",
+        "启动子命令时用显式 env 选项传最小集合，避免整块继承带上本机密钥。"
+      ],
+      "pitfalls": [
+        "以为改了 .env 或系统设置就是热更新——运行中的进程不会重读环境块。",
+        "父进程后改的值不会传给已启动的子进程，误以为子进程总能拿到最新值。",
+        "默认整块继承环境，把开发机密钥带进子命令和第三方工具。"
+      ]
+    },
+    {
+      "title": "实战排错：三个真实错误与分层加载器",
+      "body": "把前四节实测过的事故收进一张排错卡，每条都是「形态 + 实测数据 + 为什么容易发生 + 修法」。错误一：PORT='0' 静默回退。形态：Number(process.env.PORT) || 3000；实测 buggy 分支得到 3000，先判 undefined 的修正版得到 0；为什么容易发生：字符串 \"0\" 是真值、数字 0 是假值，判断发生在隐式转换之后，代码审查看不见这一步；修法：先判 undefined 再转数字，或用 Number.isFinite 校验。错误二：缺必需变量运行到一半才崩。形态：用到才取、无启动校验；实测惰性式完成 init-pool、open-transaction 两步后在第 3 步崩，守门式第 0 步退出并点名 JWT_SECRET；为什么容易发生：测试环境有人手动 export 过一次，掩盖了部署清单缺失；修法：启动时集中校验，缺失名单一次报全。错误三：.env 误提交。形态：密钥进入提交历史；实测历史扫描命中密钥，泄漏面扫描内置版命中 2 个文件、注入版 0 个；为什么容易发生：.env 先于 .gitignore 存在，改名或挪目录即可绕过单行忽略；修法：仓库只存 .env.example，所有进过历史的密钥一律按已泄漏处理并轮换。本节代码把这套规则压成一个分层加载器：schema 声明类型、范围和必填，缺必需变量启动即抛、一次报全，\"0\" 作为合法端口被正确接受，PORT=\"abc\" 和缺 DATABASE_URL 在同一次校验里一起被拦下。",
+      "code": "// env-config.mjs - layered loader: defaults -> env -> startup validation + type cast\nconst SCHEMA = {\n  PORT:         { type: 'int',    default: 8080, min: 0, max: 65535 },\n  TIMEOUT_MS:   { type: 'int',    default: 5000, min: 0 },\n  DEBUG:        { type: 'bool',   default: false },\n  DATABASE_URL: { type: 'string', required: true },\n};\nfunction loadConfig(env) {\n  const cfg = {}, errors = [];\n  for (const [k, s] of Object.entries(SCHEMA)) {\n    const raw = env[k];\n    if (raw === undefined) {\n      if (s.required) { errors.push('missing required: ' + k); continue; }\n      cfg[k] = s.default;\n      continue;\n    }\n    if (s.type === 'int') {\n      const n = Number(raw);\n      if (!Number.isInteger(n) || n < s.min || n > (s.max ?? Infinity)) {\n        errors.push('bad int ' + k + '=' + raw);\n        continue;\n      }\n      cfg[k] = n;\n    } else if (s.type === 'bool') {\n      if (raw !== 'true' && raw !== 'false') { errors.push('bad bool ' + k + '=' + raw); continue; }\n      cfg[k] = raw === 'true';\n    } else {\n      cfg[k] = raw;\n    }\n  }\n  if (errors.length) throw new Error('config invalid:\\n  ' + errors.join('\\n  '));\n  return cfg;\n}\nconst good = loadConfig({ DATABASE_URL: 'pg://x', PORT: '0', DEBUG: 'true' });\nconsole.log('case1 ->', JSON.stringify(good));\ntry {\n  loadConfig({ PORT: 'abc' });\n  console.log('case2 -> FAIL not thrown');\n} catch (e) {\n  console.log('case2 -> FAIL fast, all errors at once:');\n  console.log(e.message);\n}\nconst ok = good.PORT === 0 && good.DEBUG === true && good.TIMEOUT_MS === 5000\n  && good.DATABASE_URL === 'pg://x';\nconsole.log(ok ? '[OK] layered loader: 0 kept, defaults filled, fail-fast reports all' : 'FAIL: unexpected result');\nif (!ok) process.exit(1);",
+      "codeLang": "javascript",
+      "tips": [
+        "三条修法一句话：先判 undefined 再转数字、启动集中校验报全缺失名单、密钥只注入不落盘。",
+        "分层加载器用 schema 声明类型、范围和必填，校验失败一次报全再退出，而不是遇错即停。",
+        "新增变量走同一流程：部署清单加键 → .env.example 加键 → 启动校验加规则。"
+      ],
+      "pitfalls": [
+        "修完一处忘了同型写法：全仓库搜一遍 Number(process.env 和 || 默认值模式再收工。",
+        "只轮换代码里的密钥，忘了提交历史里的旧值仍可被搜索到。",
+        "自检脚本自己吞掉非零退出码，实验「绿了」但事故其实没有复现。"
+      ]
+    }
+  ]
+}

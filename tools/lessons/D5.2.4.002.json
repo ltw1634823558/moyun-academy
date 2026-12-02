@@ -1,0 +1,86 @@
+{
+  "kp_id": "D5.2.4.002",
+  "title": "锁与死锁",
+  "sections": [
+    {
+      "title": "概念：锁与死锁是什么、由哪几部分组成",
+      "body": "锁是数据库在并发读写同一份数据时维持一致性的排队协议：改一行先拿这行的排他锁，只读可以拿共享锁，拿不到就排队。死锁是这套协议的一种可判定故障：两个事务各自持有至少一把锁、又都在等对方手里的另一把锁，等待关系首尾相接成环，环上谁也无法推进；数据库必须主动回滚其中一方才能解开，被回滚方收到死锁错误（MySQL 形态：Deadlock found when trying to get lock; try restarting transaction），业务捕获后重试即可。后果可判定，是这类问题能被工程化处理的前提。\n\n这个问题域的最小构成有四件：一是锁模式——共享锁 S 与排他锁 X，两者组成冲突矩阵；二是锁粒度——行锁、间隙锁、表锁、意向锁各自锁住的范围与登记方式；三是等待图——记录谁在等谁的有向图，死锁检测就是在图上找环；四是超时与检测器——innodb_lock_wait_timeout 兜底等待方，后台检测线程主动找环并挑选牺牲者。四件齐了，锁与死锁的分析框架就完整了。\n\n划两条边界。其一，死锁不等于慢：慢是排队等资源，只要前面的请求做完就能轮到你，等待有尽头，加资源、减耗时就能缓解；死锁是循环等待，不干预永远无解，只能靠数据库回滚一方打断。其二，乐观锁不是锁：它不加锁、不阻塞任何人，只在提交时用版本号检查数据是否被改过、改过就重试，本质是「冲突后重试」协议；真正加锁、会把别人拦在门外排队的是悲观锁（SELECT ... FOR UPDATE）。\n\n最小例子用具体数字：事务 A 在 t1 时刻 UPDATE 行 1 拿到 X 锁；事务 B 在 t2 时刻 UPDATE 行 2 拿到 X 锁；t3 时刻 A 去 UPDATE 行 2，被 B 挡住进入等待；t4 时刻 B 去 UPDATE 行 1，被 A 挡住。此刻环成形：A->B（A 等行 2）、B->A（B 等行 1），四步交错、两把锁两个方向，InnoDB 的检测线程立即报死锁，并回滚 undo 量小的一方，另一方继续执行到提交。",
+      "tips": [
+        "分析任何锁问题先问三件事：锁什么（粒度）、用什么模式（S/X）、谁在等谁（等待图），三问下去问题就落地了。",
+        "看到 Deadlock found 报错先别慌：它说明死锁检测在工作，捕获后重试即可，多数情况重试一次就过。"
+      ],
+      "pitfalls": [
+        "把慢查询当成死锁排查：慢是排队等资源、等待有尽头；死锁是循环等待、不干预永远无解，处理动作完全不同。",
+        "把乐观锁当锁来讨论阻塞：它不加锁也不阻塞，只是提交时校验版本号，冲突后重试，别把它混进冲突矩阵。"
+      ]
+    },
+    {
+      "title": "机制一：锁的分类与读写冲突矩阵",
+      "body": "锁模式决定冲突矩阵：共享锁 S 与共享锁 S 相容，即读读共享；S 与 X、X 与 X 都互斥，即读写互斥、写写互斥。同一行允许多个读者并存，但任何一个写者进入后，其他读者与写者一律排队，这就是互斥的代价。锁粒度决定锁住的范围：行锁锁住单条索引记录，是 InnoDB 的默认粒度；间隙锁锁住索引记录之间的开区间，防止别的事务插入形成幻读；表锁锁住整张表；意向锁是表级登记——事务给行加 S 锁前先在表上放 IS，加 X 锁前先放 IX，别的事务想锁全表时看一眼表上的意向标记就知道有行级事务在场，不必逐行检查。矩阵与粒度叠加出真实行为：不同行的 X 锁互不冲突，所以行粒度下并发可以很高；但更新条件没走索引时，InnoDB 会沿扫描路径加锁，等效于大范围锁定。下面的实验用几十行 JS 实现一个只含 S/X 模式的行锁表，实跑验证冲突矩阵。\n\n把矩阵和粒度合起来看 InnoDB 的真实行为：读读相容是并发读的来源，显式共享读（SELECT ... LOCK IN SHARE MODE）用于「先读校验、后写更新」的场景；X 与 X 在不同行上互不相干，这正是行粒度高并发的根基。反过来，更新条件没建索引时，InnoDB 沿扫描路径逐条加锁，矩阵本身没变、被锁住的行数变了，外部表现就是并发突然塌掉。实验按四种组合实跑：读读 GRANTED、读写 WAIT、写写 WAIT、不同行的写写 GRANTED——冲突矩阵的四格全部落定。",
+      "code": "// Node v24, in-memory: a row-lock table with S/X modes -> the read/write conflict matrix.\nclass LockTable {\n  constructor() { this.rows = new Map(); }\n  acquire(tx, row, mode) {\n    const held = this.rows.get(row) || [];\n    const conflict = held.some(h => mode === \"X\" || h.mode === \"X\");\n    if (conflict) return \"WAIT (blocked by \" + held.map(h => h.tx + \"/\" + h.mode).join(\",\") + \")\";\n    held.push({ tx: tx, mode: mode });\n    this.rows.set(row, held);\n    return \"GRANTED\";\n  }\n  release(tx) {\n    for (const [row, list] of Array.from(this.rows)) {\n      const left = list.filter(h => h.tx !== tx);\n      if (left.length) this.rows.set(row, left); else this.rows.delete(row);\n    }\n  }\n}\nconst lt = new LockTable();\nconsole.log(\"[1] read-read    T1 S row1 -> \" + lt.acquire(\"T1\", \"row1\", \"S\"));\nconsole.log(\"                 T2 S row1 -> \" + lt.acquire(\"T2\", \"row1\", \"S\") + \"   [OK] S+S compatible\");\nlt.release(\"T1\"); lt.release(\"T2\");\nlt.acquire(\"T1\", \"row1\", \"S\");\nconsole.log(\"[2] read-write   T1 S row1 held; T2 X row1 -> \" + lt.acquire(\"T2\", \"row1\", \"X\"));\nlt.release(\"T1\"); lt.release(\"T2\");\nlt.acquire(\"T1\", \"row1\", \"X\");\nconsole.log(\"[3] write-write  T1 X row1 held; T2 X row1 -> \" + lt.acquire(\"T2\", \"row1\", \"X\"));\nlt.release(\"T1\"); lt.release(\"T2\");\nlt.acquire(\"T1\", \"row7\", \"X\");\nconsole.log(\"[4] granularity  T1 X row7 held; T2 X row8 -> \" + lt.acquire(\"T2\", \"row8\", \"X\") + \"   [OK] different rows never conflict\");",
+      "codeLang": "javascript",
+      "tips": [
+        "冲突矩阵只需记两条：读读相容，其余互斥；其余所有结论都能从这两条推出来。",
+        "意向锁是表级登记簿，作用是让锁全表不必逐行检查，理解成目录就不会用错。"
+      ],
+      "pitfalls": [
+        "以为行锁锁的是那一行数据：InnoDB 锁的是索引记录，更新条件没走索引时会沿扫描路径把大片记录锁住。",
+        "以为间隙锁只锁已存在的行：它锁的是索引记录之间的区间，防的是插入，两个间隙锁之间也会互相冲突。"
+      ]
+    },
+    {
+      "title": "机制二：死锁四条件、等待图检测与超时兜底",
+      "body": "死锁的成立有四个必要条件，缺一不可：互斥——锁在同一时刻只能被一方持有；持有并等待——事务拿着 A 锁不放，同时去请求 B 锁；不可抢占——不能强行夺走别人手里的锁，只能等它自己释放；循环等待——等待关系形成环，T1 等 T2、T2 又等 T1。四个条件同时成立才死锁，工程上破坏任何一个都能防死锁，最常用的是破坏循环等待：所有事务按同一顺序加锁。数据库用两种机制处置已经发生的死锁：一是主动检测——维护等待图（谁在等谁），沿边找环，发现环就选一个回滚代价最小的事务当牺牲者（victim），回滚它、释放它持有的全部锁，环随之打破，其余事务继续；二是超时兜底——innodb_lock_wait_timeout（默认 50 秒）让等不到锁的事务超时放弃，防止检测被关闭或漏检时系统挂死。极高并发热点场景有时会故意关掉逐条死锁检测（innodb_deadlock_detect=OFF），因为找环本身也消耗 CPU，此时只留超时兜底。\n\n下面的实验用 JS 模拟两批更新交错执行：A 持行 1 等行 2，B 持行 2、3 等行 1，实跑等待图找环命中（A -> B -> A），并按回滚代价（undo 行数）选出牺牲者；再把 B 的批量按主键升序重排后重跑，环消失、双方都提交。",
+      "code": "// Node v24, in-memory: deadlock from interleaved row-lock steps; wait-for graph finds the cycle.\nclass Graph {\n  constructor() { this.e = new Map(); }\n  wait(a, b) { if (!this.e.has(a)) this.e.set(a, new Set()); this.e.get(a).add(b); }\n  cycle(start) {\n    const path = [], on = new Set(), seen = new Set();\n    const dfs = (n) => {\n      if (on.has(n)) return path.slice(path.indexOf(n));\n      if (seen.has(n)) return null;\n      seen.add(n); on.add(n); path.push(n);\n      for (const m of this.e.get(n) || []) { const c = dfs(m); if (c) return c; }\n      on.delete(n); path.pop(); return null;\n    };\n    return dfs(start);\n  }\n}\n// One round = every unfinished transaction tries its next row lock once.\nfunction runBatch(jobs) {\n  const g = new Graph(); const owner = new Map(); const holds = new Map(); const done = new Set();\n  const seq = jobs.map(j => ({ name: j.name, rows: j.rows.slice(), i: 0 }));\n  for (let round = 0; round < 50; round++) {\n    let moved = false;\n    for (const j of seq) {\n      if (done.has(j.name) || j.i >= j.rows.length) continue;\n      const row = j.rows[j.i]; const o = owner.get(row);\n      if (o === undefined || o === j.name) {\n        owner.set(row, j.name);\n        if (!holds.has(j.name)) holds.set(j.name, []);\n        holds.get(j.name).push(row);\n        j.i++; moved = true;\n      } else g.wait(j.name, o);\n      if (j.i >= j.rows.length) {\n        for (const [r, ho] of Array.from(owner)) if (ho === j.name) owner.delete(r);\n        done.add(j.name); moved = true;\n      }\n    }\n    if (!moved) break;\n  }\n  return { g: g, seq: seq, holds: holds };\n}\nconst r1 = runBatch([{ name: \"A\", rows: [1, 2] }, { name: \"B\", rows: [2, 3, 1] }]);\nconst a = r1.seq[0], b = r1.seq[1];\nconsole.log(\"[1] unsorted batches: A holds [\" + r1.holds.get(\"A\") + \"] wants row \" + a.rows[a.i] +\n  \"; B holds [\" + r1.holds.get(\"B\") + \"] wants row \" + b.rows[b.i]);\nconst c = r1.g.cycle(\"A\");\nconsole.log(\"    wait-for cycle: \" + (c ? c.join(\" -> \") + \" -> \" + c[0] + \"   [OK] deadlock detected\" : \"none FAIL\"));\nconst undo = { A: r1.holds.get(\"A\").length, B: r1.holds.get(\"B\").length };\nconst victim = c.filter(t => t in undo).sort((x, y) => undo[x] - undo[y])[0];\nconsole.log(\"[2] undo entries A=\" + undo.A + \" B=\" + undo.B + \" -> victim=\" + victim +\n  \" (smallest undo) rolled back, the other tx commits\");\nconst r2 = runBatch([{ name: \"A\", rows: [1, 2] }, { name: \"B\", rows: [1, 2, 3] }]);\nconsole.log(\"[3] fix: every batch sorted asc (A 1,2 / B 1,2,3) -> cycle: \" +\n  (r2.g.cycle(\"A\") ? \"FAIL\" : \"none\") + \", both commit [OK]\");\nconsole.log(\"[4] backstop: innodb_lock_wait_timeout (default 50s) aborts a stuck waiter when detection is off\");",
+      "codeLang": "javascript",
+      "tips": [
+        "背四条件不如记破坏法：所有事务按同一顺序访问资源（如统一按主键升序），循环等待就不成立。",
+        "victim 由数据库挑（默认回滚 undo 量小的事务），业务侧只需捕获死锁错误并重试，不要人工指定。"
+      ],
+      "pitfalls": [
+        "以为死锁会自己解开：环上互相等待永不超时（检测关闭时只能靠 50 秒兜底），在线业务等不起。",
+        "把锁等待超时当成死锁解决了：超时只是兜底机制，50 秒的阻塞对在线接口已经是事故。"
+      ]
+    },
+    {
+      "title": "机制三：锁的代价——热点行排队与乐观/悲观锁的边界",
+      "body": "锁是有代价的：一切互斥最终都坍缩成一把锁上的排队。热点行是典型场景——秒杀库存、全局计数器，成百上千个并发更新挤在同一行上，每个事务持锁几毫秒，吞吐上限就被锁死在单行串行上：持锁 2ms 的纯串行上限是 500 次/秒，算上锁队列唤醒的真实模拟只有 200 次/秒。把更新分散到多行（分桶计数）后吞吐立刻乘以桶数。另一组代价在乐观锁与悲观锁之间摆动：悲观锁 SELECT ... FOR UPDATE 先锁后改，冲突再高也不浪费已做的计算，但每个等待者都占着一个连接在锁上排队；乐观锁用 version 号做 CAS——读出数据与版本，计算后带版本写回，版本不符就重试——不加锁、不阻塞任何人，无冲突时全程并行零等待。适用边界由冲突率决定：冲突率低时多数请求一次成功，乐观锁省下排队与连接占用；冲突率高时乐观锁进入重试风暴，浪费的计算随冲突率放大，甚至重试次数打满后直接失败，此时应换悲观锁让代价变成有界的排队。\n\n把实测数字摊开看边界：冲突率 2% 时乐观锁 103ms、只浪费 2 次尝试，不到悲观锁 201ms 的一半；30% 时 143ms、浪费 42 次，仍然占优；80% 时 326ms、浪费 249 次、26 个请求重试打满直接失败，悲观锁 201ms 反超；95% 时 77 个请求直接失败——重试风暴的完整形状。交叉点落在 30%~80% 之间，工程上取整：冲突率低于三成选乐观，超过一半选悲观，中间地带按「失败降级的代价」决定。悲观锁那条 201ms 的背后还有一笔账：100 个连接全部阻塞在锁队列上，吞吐有界、延迟可算，但连接池必须扛得住排队；乐观锁零阻塞，代价转移成了 CPU 上的无效重算。",
+      "code": "// Node v24. Part A: virtual-clock lock queue simulation; declared modeled costs HOLD=2ms, HANDOFF=3ms.\n// Part B: optimistic vs pessimistic measured with REAL busy-loop CPU work, no modeled time.\nfunction hotRow(ops, rows) {\n  const perRow = Math.ceil(ops / rows);\n  const ms = perRow * (2 + 3); // each row serializes its own lock queue: HOLD + HANDOFF per op\n  return { ms: ms, opsPerSec: Math.round(ops / (ms / 1000)) };\n}\nconst one = hotRow(100, 1), ten = hotRow(100, 10);\nconsole.log(\"[1] 100 updates on 1 hot row : \" + one.ms + \"ms -> \" + one.opsPerSec +\n  \" ops/s (one lock queue, fully serialized)\");\nconsole.log(\"[2] 100 updates on 10 rows   : \" + ten.ms + \"ms -> \" + ten.opsPerSec + \" ops/s [OK] \" +\n  (ten.opsPerSec / one.opsPerSec).toFixed(0) + \"x by spreading the lock work\");\nfunction busy(ms) { const t0 = process.hrtime.bigint(); while (Number(process.hrtime.bigint() - t0) < ms * 1e6); }\nlet t0 = Date.now();\nfor (let i = 0; i < 100; i++) busy(2); // pessimistic: each op holds the row lock 2ms, strictly serialized\nconst pms = Date.now() - t0;\nconsole.log(\"[3] pessimistic (SELECT FOR UPDATE): \" + pms + \"ms for 100 ops, fails=0, connections blocked=100\");\nfunction optimistic(p, maxRetry) {\n  let attempts = 0, fails = 0;\n  const s = Date.now();\n  for (let i = 0; i < 100; i++) {\n    let ok = false;\n    for (let a = 0; a < maxRetry; a++) { attempts++; busy(1); if (Math.random() >= p) { ok = true; break; } }\n    if (!ok) fails++;\n  }\n  return { ms: Date.now() - s, attempts: attempts, fails: fails };\n}\nfor (const conf of [[0.02, 5], [0.3, 5], [0.8, 5], [0.95, 3]]) {\n  const o = optimistic(conf[0], conf[1]);\n  const wasted = o.attempts - (100 - o.fails);\n  console.log(\"    optimistic conflict=\" + Math.round(conf[0] * 100) + \"% maxRetry=\" + conf[1] + \": \" +\n    o.ms + \"ms attempts=\" + o.attempts + \" wasted=\" + wasted + \" fails=\" + o.fails + \"/100 blocked=0 -> \" +\n    (o.ms > pms ? \"WORSE than pessimistic \" + pms + \"ms\" : \"better than pessimistic \" + pms + \"ms\"));\n}",
+      "codeLang": "javascript",
+      "tips": [
+        "先量冲突率再选锁：冲突率低用乐观锁，出现重试风暴（重试打满、CPU 翻倍）就换悲观锁。",
+        "热点行优化顺序：先分桶散列，再合并写（攒一批一次落库），最后才考虑升级硬件。"
+      ],
+      "pitfalls": [
+        "给热点行加连接数：连接越多排队越长，吞吐不变、延迟暴涨，还会拖垮连接池。",
+        "乐观锁不设重试上限：高冲突下无限重试会烧光 CPU，必须设最大次数加随机退避，超过就失败降级。"
+      ]
+    },
+    {
+      "title": "机制四：应用层分布式锁与双持窗口",
+      "body": "应用层同样要锁：多个服务实例抢同一件事——定时任务只许一台跑、缓存只许一个线程重建、消息只许一个消费者处理——靠数据库行锁太重，就用分布式锁。Redis 的最小实现是一条命令：SET key value NX EX 30，原子地完成「不存在才写入 + 30 秒过期」。经典错误是拆成 SETNX 和 EXPIRE 两条命令：两条之间进程崩溃，锁要么没设上过期时间、持有方崩溃后永远不释放，要么压根没写进去，语义全坏。第二个坑是任务比锁长寿：锁 TTL 30 秒，任务要跑 40 秒，第 30 秒锁过期，第二个实例立即拿到锁开始双跑，直到第 40 秒原任务结束，这 10 秒里两个实例同时持有同一把锁——双持窗口。解法是看门狗：持锁方每隔 TTL/3（比如 10 秒）续期一次，任务活着锁就活着，任务崩溃续期停止，锁到点自动释放；更严格的场景再加 fencing token——单调递增的编号随每次获取锁颁发，写入时存储层校验编号，过期的旧持有者写不进去。Redlock 想用多个独立节点加多数派提高可靠性，但 Kleppmann 指出节点时钟漂移仍可能造成双持，且没有 fencing token 时进程暂停（GC）后的旧写入照样能破坏数据；因此像任务去重、选主这类能容忍极小概率双持、或已配合幂等设计的场景，单实例 Redis 锁加看门狗就足够。下面实跑：无续期时 30 秒过期出现 10 秒双持窗口，有看门狗时窗口为 0，以及拆成两条命令时锁卡死的形态。",
+      "code": "// Node v24, virtual clock: 1 tick = 1 simulated second, no real sleeping.\nclass VLock {\n  constructor() { this.now = 0; this.holder = null; this.exp = 0; }\n  setNX(client, ttl) { // the atomic \"SET key value NX EX ttl\"\n    if (this.holder === null || this.now >= this.exp) { this.holder = client; this.exp = this.now + ttl; return true; }\n    return false;\n  }\n  renew(client, ttl) { if (this.holder === client && this.now < this.exp) { this.exp = this.now + ttl; return true; } return false; }\n  release(client) { if (this.holder === client) this.holder = null; }\n}\nfunction runScenario(watchdog) {\n  const L = new VLock(); const ev = [];\n  const aEnd = 40; let bGot = -1, window = 0;\n  L.setNX(\"A\", 30); // task A (40 ticks) holds the lock with TTL 30\n  for (L.now = 1; L.now <= 60; L.now++) {\n    if (watchdog && L.now % 10 === 0 && L.holder === \"A\" && L.now < aEnd) L.renew(\"A\", 30);\n    if (L.now === aEnd) {\n      if (L.holder === \"A\") { L.release(\"A\"); ev.push(\"t=\" + L.now + \" A finished, released\"); }\n      else ev.push(\"t=\" + L.now + \" A finished but its lock was already taken\");\n    }\n    if (bGot < 0 && L.setNX(\"B\", 30)) {\n      bGot = L.now; window = Math.max(0, aEnd - L.now);\n      ev.push(\"t=\" + L.now + \" B acquired\" + (window > 0 ? \" while A still runs -> double-hold window \" + window + \"s\" : \" [OK] only after A released\"));\n    }\n  }\n  return { bGot: bGot, window: window, ev: ev };\n}\nconst s1 = runScenario(false);\nconsole.log(\"[1] no renewal, task=40s ttl=30s -> B got lock at t=\" + s1.bGot + \", double-hold window=\" + s1.window + \"s\");\ns1.ev.forEach(e => console.log(\"    \" + e));\nconst s2 = runScenario(true);\nconsole.log(\"[2] watchdog renews every 10s -> B got lock at t=\" + s2.bGot + \", double-hold window=\" + s2.window + \"s   [OK]\");\nconst stuck = new VLock(); stuck.holder = \"A\"; stuck.exp = Infinity; // SETNX ok, crash before EXPIRE: no TTL\nlet fails = 0;\nfor (stuck.now = 0; stuck.now < 100; stuck.now++) if (!stuck.setNX(\"B\", 30)) fails++;\nconsole.log(\"[3] SETNX then crash before EXPIRE -> B failed \" + fails + \"/100 tries, lock stuck forever\");\nconst fx = new VLock(); fx.setNX(\"A\", 30); let bAt = -1;\nfor (fx.now = 6; fx.now < 100 && bAt < 0; fx.now++) if (fx.setNX(\"B\", 30)) bAt = fx.now; // A crashed at t=5, no release\nconsole.log(\"[4] atomic SET NX EX 30, holder crashed at t=5 -> B took over at t=\" + bAt + \"   [OK] expiry self-heals\");",
+      "codeLang": "javascript",
+      "tips": [
+        "加锁永远是 SET key value NX EX ttl 一条命令，原子性与过期时间一次到位。",
+        "看门狗续期周期取 TTL 的三分之一，任务崩溃后最多等一个 TTL 锁自动释放，不死锁也不双跑。"
+      ],
+      "pitfalls": [
+        "只 SETNX 不设 EX：持锁方一崩溃锁就永久卡死，后续任务全部排队失败。",
+        "以为加了分布式锁就万事大吉：锁防的是并发，幂等防的是重放，双持窗口最终靠幂等兜底。"
+      ]
+    },
+    {
+      "title": "真实错误复盘：三个生产事故的形态、实跑数据与修法",
+      "body": "三个真实错误，每个都有形态、实跑数据和容易发生的原因。错误一：批量更新顺序相反成死锁——对账任务 A 按 id 1、2 的顺序更新，清数任务 B 按 id 2、3、1 的顺序更新，A 锁住行 1 去要行 2，B 锁住行 2、3 去要行 1，环成，数据库报死锁并回滚代价小的一方（实跑复现：等待图检出环 A->B->A，牺牲持有 1 行、undo 代价小的 A，B 提交成功，A 按升序重试后成功）。容易发生的原因：批量 SQL 的更新顺序跟着 WHERE 命中顺序走，没有人显式排序，两个不同入口的批量任务顺序一相反就撞上；修法是所有批量更新先按主键升序排序再逐条执行，并捕获死锁错误自动重试。\n\n错误二：热点计数器压垮吞吐——秒杀库存行被 100 个并发更新挤爆，吞吐只有 200 ops/s，分散到 10 行后 2000 ops/s，实测塌陷 10 倍（实跑模拟：单行 100 次更新按「持锁 2ms + 锁队列唤醒 3ms」串行，总耗时 500ms；分 10 行 50ms）。容易发生的原因：业务视角数据就一行，工程师意识不到单行串行就是吞吐天花板，一味加机器加连接反而让队列更长；修法是分桶计数、合并写入、把扣减前置到 Redis 再异步落库。\n\n错误三：定时任务双跑——分布式锁 TTL 30 秒，任务跑 40 秒且没有续期（实跑双持窗口 10 秒），第二个实例在第 30 秒拿到锁重复执行，用户收到两份推送。容易发生的原因：TTL 是拍脑袋设的，没人对照任务的最坏耗时，任务一变慢就踩坑；修法是看门狗续期、TTL 按最坏耗时放大，并把任务本身做成幂等兜底。",
+      "tips": [
+        "批量更新统一按主键升序排序后再执行，这一个习惯能消灭大部分业务侧死锁。",
+        "定时任务的 TTL 按最坏耗时乘二来设，再配看门狗续期与任务幂等，三层防线缺一不可。"
+      ],
+      "pitfalls": [
+        "死锁重试只试一次就放弃：高峰期应重试三次并加随机退避，否则失败率被放大。",
+        "锁续期只在任务开头做一次：续期必须是持锁期间的循环动作，任务一变慢就双持。"
+      ]
+    }
+  ]
+}

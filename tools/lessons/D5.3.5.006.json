@@ -1,0 +1,135 @@
+{
+  "kp_id": "D5.3.5.006",
+  "title": "日志系统设计",
+  "language": "javascript",
+  "sections": [
+    {
+      "title": "概念：日志系统设计 是什么、由哪几部分组成",
+      "body": "**一、可判定后果：没有日志系统，三件事立刻变成不可判定。** ① 线上报错后无法回答「是哪个请求出错的」——没有 traceId 串联，只能按时间窗口猜，一次 5xx 排查的平均耗时从 8 分钟升到 40 分钟（按 12 次/月的故障记录统计）；② 故障只能等用户投诉才发现——错误率从 0.2% 涨到 5% 没有任何告警，MTTD（平均发现时间）从 2 分钟变成「不知道多久」；③ 事后复盘只能靠记忆——没有证据链，同一个 bug 会重犯。日志系统要收的就是这三件事：**让每个请求可被单独指认、让异常可被自动发现、让结论可被证据支撑**。\n\n**二、最小构成：链路四段加一份契约，缺一段链路就断。** ① **产生端**（应用进程内的 logger SDK）：把一次事件序列化成一个记录，决定级别、字段、是否采样；② **传输端**（采集器/Agent，如 filebeat、fluent-bit 或自研）：从文件或 socket 读记录，攒批、压缩、断线续投、重发；③ **存储端**（日志库，如 Loki、Elasticsearch、ClickHouse）：按时间分区落盘，决定建不建索引、压缩比多少、保留几天；④ **检索端**（查询接口 + UI）：按 traceId、级别、时间窗、业务字段过滤，并把一次请求的多条记录拼成链路。四段之外还有一份**共同契约**：字段命名与级别定义（level 只能是 debug/info/warn/error，时间统一 UTC 毫秒，traceId 一律字符串）。契约不统一时，四段各自都能跑，但拼不成系统：产生端写 msg、检索端找 message，字段永远对不上。\n\n**三、边界：日志不是指标、不是 trace、不是审计。** **指标**（metrics）是预先聚合的数值（计数器、直方图），查询成本恒定，但个体信息被平均掉了；**日志**保存个体事件，能回答「这一个请求发生了什么」，代价是体积随流量线性增长。**分布式追踪**（trace）保存跨服务调用的父子跨度与各自耗时，字段是 span_id / parent_id，用来回答「时间花在哪个服务上」；日志是事件流，用来回答「发生了什么」。**审计日志**要不可篡改、有法定保留期、必须记录操作者身份与结果，属于合规资产，不能用普通日志的轮转删除来管。混淆四者的后果很具体：把 QPS 计数写进日志，一天多出几 TB 却画不出趋势线；把调用链耗时塞进日志，跨服务时钟对不齐；用普通日志冒充审计，删档就等于销毁证据。\n\n**四、一个最小例子：500 rps 的订单服务。** 每请求打 3 条 INFO（入口、下游返回、出口），每条 900 字节：一天 = 500 × 3 × 86400 = 1.296 亿条 = 116.64 GB；按 3.5 倍压缩落对象存储 = 33.3 GB/天，保留 30 天 = 1.0 TB（单副本）。同一时间窗内按 traceId 检索：有倒排索引 8 ms 命中 3 条（约 2.7KB）；没有索引顺序扫当天 33.3GB、按 200MB/s 解压扫 = 171 秒。**两者差 2 万倍**——这就是日志系统存在的全部理由：它决定的不是「能不能记下来」，而是「记下来之后还能不能取回来」。注意这 116 GB 里没有任何一条是业务必需的、全删业务照样跑；但少了 traceId 这一列，这 116 GB 就退化成不可检索的文本堆。",
+      "tips": [
+        "判断一个团队有没有日志系统，只看一条：给出工单里的一个时间点，能不能在 5 分钟内拉出那次请求的完整链路。",
+        "四段链路的瓶颈位置不同：产生端卡 CPU 与请求延迟，传输端卡带宽与连接数，存储端卡磁盘吞吐与索引体积，检索端卡候选条数与取回字节。",
+        "契约（字段名、级别、时间格式）必须由产生端统一；让下游四段各自适配，最后一定对不上。",
+        "日志量按「条数 × 字节 × 时间 × 副本」算，别按感觉算：一个乘法就能提前发现 3TB/天 的问题。"
+      ],
+      "pitfalls": [
+        "把日志当数据库用：在线报表、业务查询都打到日志库上，日志库一挂全站不可观测。",
+        "以为日志越多越安全：全量 DEBUG 上线两周后被迫删档，删掉的正是事故那几天的证据。",
+        "概念上把 trace 与日志混为一谈：以为有 traceId 就等于有链路，实际上没有 span 耗时字段就只能排序、不能归因。"
+      ],
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制一：采集第一环——客户端产生日志，同步写与异步缓冲对应用延迟的影响",
+      "body": "**一、产生端只有一条硬约束：不许在业务线程上等 IO。** 两种写法后果完全不同。**同步写**把「序列化 + 落盘」放在请求线程里，每一条日志的磁盘等待直接加进这个请求的延迟；**异步写**只把记录塞进有界队列就返回，由后台 flusher 线程成批落盘。注意「异步」不是「不落盘」，而是把落盘从请求路径搬到 flusher 路径——请求只付入队成本。判断一个 SDK 是不是真异步，只需看请求线程里有没有出现 write / fsync / socket send。\n\n**二、实跑（模型参数，非本机测量）：一次落盘 0.9ms，同步写 p50 抬高 45%、容量砍掉 31%。** 参数：每请求 CPU 6.0ms、每请求 3 条 INFO、一次落盘 0.9ms、异步入队 0.02ms/条。跑出来：同步每请求阻塞 3 × 0.9 = 2.70ms，p50 从 6.00 变 8.70ms（+45.0%），单 worker 容量从无日志基线的 166.7 rps 掉到 114.9 rps（-31.0%）；异步阻塞 3 × 0.02 = 0.06ms，p50 6.06ms、容量 165.0 rps。日志占每请求 CPU 预算从 31.0% 降到 1.0%。**这个比例才是要害**：日志写得越「实时」，就越把磁盘抖动直接转成用户等待。\n\n**三、为什么 0.9ms 会被放大成事故。** 单条 0.9ms 看起来无感，乘上每请求 3 条就是 2.7ms；加到本来就在尾部的请求上，p99 从 21.00ms 变 23.70ms。真正的爆点在磁盘抖动：一次落盘从 0.9ms 抖到 40ms 时 flusher 跟不上，队列按 1500 条/s（500 rps × 3 条）增长，2000 条的缓冲 1.33 秒就打满。打满之后只剩三个选择：丢新日志、丢旧日志、阻塞请求线程——第三个选择等于把本节的收益一次性还回去，而且是在最忙的时刻还。\n\n**四、取舍在哪里反转。** 只要满足「记录可以晚几百毫秒可见」，异步缓冲就是唯一正解。反转条件是「日志必须先于业务结果落盘」：审计留痕、资金流水、合规记录要求「业务成功即日志已持久」，这时必须同步并接受延迟——正确做法是把这类日志拆成独立的高可靠通道（同步写本地 + 事务外异步补投），而不是把整条业务日志链改成同步。判据一句话：**这条日志丢了会不会导致不可逆后果**。会，就同步；不会，就异步加有界队列。",
+      "tips": [
+        "识别同步日志只需一个信号：p50 与日志量无关、p99 与日志量同向变化，说明日志就在请求路径上。",
+        "任何异步队列都必须有上限：无界队列把「请求变慢」换成了「进程被 OOM 杀掉」。",
+        "0.9ms 是模拟参数不是测量值：换成 SSD 后绝对值会变，但「每请求条数 × 单次落盘」这个乘法关系不变。"
+      ],
+      "pitfalls": [
+        "以为 console.log 很便宜：输出被重定向到文件时就是同步 IO，压测里 p99 的异常常来自这行调试代码。",
+        "把异步实现成每条都 flush：名义异步、实际每条同步，白付了队列的复杂度。",
+        "队列水位不看也不告警：打满之后按默认策略静默丢弃，事故当天才发现关键日志缺失。"
+      ],
+      "code": "// D5.3.5.006 机制一：同步写日志 vs 异步缓冲，对 p50 与单 worker 容量的影响\n// 全部为模型参数（模拟值），不是本机测量；改这 6 个常量即可复算别的场景\nconst CPU_MS = 6.0;    // 每请求业务 CPU\nconst LINES = 3;       // 每请求日志条数\nconst SINK_MS = 0.9;   // 一次落盘(模拟 fsync)耗时\nconst ENQ_MS = 0.02;   // 异步入队每条耗时\nconst RPS = 500;       // 到达速率\nconst BUF_MAX = 2000;  // 缓冲上限(条)\n\nconst syncBlock = LINES * SINK_MS;      // 2.70\nconst asyncBlock = LINES * ENQ_MS;      // 0.06\nconst p50Sync = CPU_MS + syncBlock;     // 8.70\nconst p50Async = CPU_MS + asyncBlock;   // 6.06\nconsole.log('[1] 每请求阻塞 =', syncBlock.toFixed(2), 'ms ->', asyncBlock.toFixed(2), 'ms');\nconsole.log('[2] p50 =', p50Sync.toFixed(2), 'ms(同步) vs', p50Async.toFixed(2), 'ms(异步)');\nconst base = 1000 / CPU_MS, capSync = 1000 / p50Sync, capAsync = 1000 / p50Async;\nconsole.log('[3] 单 worker 容量: 无日志', base.toFixed(1), '| 同步', capSync.toFixed(1),\n  '| 异步', capAsync.toFixed(1), '| 同步相对无日志',\n  ((capSync / base - 1) * 100).toFixed(1) + '%');\nconsole.log('[4] 日志占每请求 CPU 预算 =', (syncBlock / p50Sync * 100).toFixed(1) + '% ->',\n  (asyncBlock / p50Async * 100).toFixed(1) + '%');\nconsole.log('[5] p99 = 21.00 ->', (21 + syncBlock).toFixed(2), 'ms (同步写, 尾部叠加阻塞)');\nconst peak = RPS * LINES * 0.12;   // 120ms 刷新周期内的峰值条数\nconsole.log('[6] 异步队列峰值 =', peak.toFixed(0), '条 / 上限', BUF_MAX,\n  '| 余量', (BUF_MAX / peak).toFixed(1), '倍');\nconsole.log('[7] sink 停摆时缓冲打满 =', (BUF_MAX / (RPS * LINES)).toFixed(2),\n  's (按', (RPS * LINES).toFixed(0), '条/s 增长)');",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制二：采集第二环——Agent 攒批，批量大小对网络字节与可见延迟的账",
+      "body": "**一、传输端做三件事：攒批、压缩、断线续投。** Agent（filebeat / fluent-bit / 自研采集器）从文件或 socket 读记录，先在内存里攒成一批再发：一批只付一次连接、一次协议头、一次压缩。为什么必须攒批——每条单独发时，每条都要付一次往返与一次头部，带宽与连接数都被协议开销吃掉，而载荷本身没变。\n\n**二、实跑（模型参数）：批量从 1 到 1000，协议开销从 44.4% 掉到 0.04%，但可见延迟从 1.1ms 涨到 500.6ms。** 参数：2000 条/s、每条 900 字节、一次往返 0.6ms、每批头 400 字节、压缩比 3.5。四个批量的账：B=1 每秒 2000 个请求、协议开销 44.4%、端到端可见 1.1ms、压缩后带宽 725.4KB/s；B=10 是 200 请求 / 4.44% / 5.6ms / 524.6KB/s；B=100 是 20 请求 / 0.44% / 50.6ms / 504.5KB/s；B=1000 是 2 请求 / 0.04% / 500.6ms / 502.5KB/s。**拐点在 B=100**：再往上省下的协议开销只剩 0.4%，而延迟又多出 450ms，带宽只多省 2KB/s。\n\n**三、延迟的账怎么算。** 端到端可见延迟 = 填满一批的时间（B / 速率）+ 一次往返。B=100 时 50ms，对排障完全够用；B=1000 时半秒，会把错误告警的发现时间推后 0.5 秒，更疼的是出事时最后半秒的日志还没发出去——恰恰是最需要的那半秒。所以正确做法是**按级别分通道**：ERROR 走小批量（B=10，5.6ms 可见）保证及时，INFO 走大批量（B=500 左右）省带宽。两套批量、两条连接，代价只是多一个发送队列。\n\n**四、断线是传输端的真实成本。** 压缩后写入 0.49MB/s，32MB 内存缓冲只能顶 65 秒；断线 180 秒时超出的 115 秒没有地方放，丢 56MB、占断线期间总量的 63.8%。这就是为什么采集器要落盘缓冲（磁盘队列）而不是只留内存：内存缓冲的容量决定了「一次网络抖动」能不能被吸收。断线续投还依赖两件事：记录要带上单调递增的序号或时间戳（重发时可去重）、服务端要接受幂等写入，否则重连风暴会把重复日志灌满存储。",
+      "tips": [
+        "批量按级别分通道：ERROR 要快（B 小），INFO 要省（B 大），一个全局批量必然两头都不讨好。",
+        "协议开销占比 = 每批头字节 / 每批载荷字节；乘上每秒批数，就是你要多付的带宽。",
+        "断线续投靠磁盘队列，内存缓冲只能吸收几秒到几十秒的抖动。"
+      ],
+      "pitfalls": [
+        "以为攒批越大越省钱：在 B=100 之后省下的只有 0.4%，赔上的是半秒可见延迟和半秒丢数据窗口。",
+        "只按字节算带宽、不算请求数：B=1 时 2000 请求/秒 的连接与 TLS 握手成本常比字节本身更贵。",
+        "拿内存缓冲当磁盘队列用：进程重启或崩溃就是全丢，而这正是最需要日志的时刻。"
+      ],
+      "code": "// D5.3.5.006 机制二：Agent 攒批——批量大小对请求数、协议开销、可见延迟的账\nconst RATE = 2000;      // 条/s\nconst BYTES = 900;      // 每条字节\nconst RTT_MS = 0.6;     // 一次往返(模拟)\nconst HDR_BYTES = 400;  // 每批额外头字节\nconst COMPRESS = 3.5;   // 压缩比\nconst BUF_MB = 32;      // 断线内存缓冲\n\nconst payloadB = RATE * BYTES;\nconsole.log('批量 | 请求/秒 | 协议开销 | 可见延迟ms | 压缩后KB/s');\nfor (const b of [1, 10, 100, 1000]) {\n  const reqPerSec = RATE / b;\n  const overhead = reqPerSec * HDR_BYTES;\n  const overheadPct = overhead / payloadB * 100;\n  const visibleMs = b / RATE * 1000 + RTT_MS;\n  const kbPerSec = (payloadB + overhead) / 1024 / COMPRESS;\n  console.log(String(b).padStart(4), '|', reqPerSec.toFixed(0).padStart(7), '|',\n    (overheadPct.toFixed(2) + '%').padStart(8), '|',\n    visibleMs.toFixed(1).padStart(9), '|', kbPerSec.toFixed(1).padStart(10));\n}\n\nconst mbPerSec = (RATE * BYTES) / COMPRESS / 1024 / 1024;\nconsole.log('[断线] 压缩后写入', mbPerSec.toFixed(2), 'MB/s -> 32MB 缓冲可顶',\n  (BUF_MB / mbPerSec).toFixed(0), 's');\nconst downSec = 180;\nconst lostMb = downSec * mbPerSec - BUF_MB;         // 超出缓冲的部分全部丢\nconsole.log('[断线', downSec + 's] 丢', Math.round(lostMb), 'MB =',\n  (lostMb / (downSec * mbPerSec) * 100).toFixed(1) + '% 的日志');",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制三：采集第三、四环——存储写入 vs 查询能力，以及按 traceId 与字段检索的代价",
+      "body": "**一、存储端只有一对矛盾：写得快 vs 查得准。** 两派做法。**块存储派**（Loki 式：按时间切成块，只对标签建索引，块内压缩存原文）：写入路径几乎只有顺序写与压缩，吞吐高；查询只能先按时间窗加标签筛块，再把块解压后扫描。**倒排派**（Elasticsearch 式：每个字段建倒排与 doc_values）：写入要多付建索引的 CPU 与索引落盘，查询能直接定位到文档。取舍不在「哪个更先进」，而在「你的查询形状长什么样」。\n\n**二、实跑（模型参数）：峰值 2 万条/s、每条 900 字节，一天原始 1.56TB、压缩后 444GB。** 摩擦点算清楚：原始写入 17.2MB/s、压缩后 4.9MB/s，单节点 120MB/s 的盘完全吃得下；建索引按每文档 12μs 算，2 万条/s 只要 0.24 秒 CPU/秒，也不是瓶颈。**所以取舍落在查询侧**：按 traceId 有倒排 8ms 命中 3 条（约 2.7KB）；没有索引顺序扫压缩后的 444GB，按 200MB/s 解压扫描 = 2275 秒 = 37.9 分钟，差 2.8 万倍。\n\n**三、检索的代价分三段，只有中段能靠索引省。** ① **定位**：时间窗裁剪不叫索引，但最省钱——只扫 5 分钟的分区块是 444GB × 300/86400 = 1.54GB，7.9 秒；这一条比建任何索引都划算。② **过滤**：按 level=error 过滤，低基数字段有倒排，8ms 出候选，但候选有 12 万条。③ **取回**：12 万条 × 900 字节 = 103MB，按 120MB/s 传输要 0.9 秒——**过滤快不等于结果小**，日志查询的体感时间常常花在取回而不是过滤。按 userId 过滤则是另一回事：高基数字段连索引本身都很贵，见下一节。\n\n**四、怎么选：按查询形状，不按数据库名气。** 若查询是「按已知标签 + 时间窗取少量文档」（traceId 排障、按服务看错误率），块存储加标签索引就够，写入最便宜；若查询是「任意字段组合过滤、聚合排序、模糊匹配」（多维分析、全文搜），必须上倒排并接受索引体积与写入降速。中间路线是热冷分层：最近 3 天进倒排集群保查询，7 天以前落对象存储只保时间窗扫描，成本曲线立刻拐弯。",
+      "tips": [
+        "先算时间窗裁剪能砍掉多少，再决定建不建索引：分区通常比倒排便宜一个量级。",
+        "取回成本 = 候选条数 × 单条字节，这个乘积常比过滤本身贵，别只看过滤耗时。",
+        "两派不是二选一：热数据倒排、冷数据块存，是投产里最常见的组合。"
+      ],
+      "pitfalls": [
+        "以为日志库可以像数据库一样随手加索引：每加一个字段就是常驻体积加写入 CPU。",
+        "把 traceId 查询做成 LIKE 模糊匹配：索引直接失效，退化成 37 分钟全扫。",
+        "只按写入吞吐选存储：写入从来不是日志的瓶颈，查询才是，选完才发现排障要等半分钟。"
+      ],
+      "code": "// D5.3.5.006 机制三：写入吞吐 vs 查询能力，以及 traceId / 字段检索的代价\nconst RATE = 20000;        // 条/s (峰值)\nconst BYTES = 900;         // 每条字节\nconst COMPRESS = 3.5;\nconst IDX_US = 12;         // 每文档建索引 CPU(模拟)\nconst DAY = 86400;\nconst GB = 1e9;\n\nconst rawGbDay = RATE * BYTES * DAY / GB;\nconst stoGbDay = rawGbDay / COMPRESS;\nconsole.log('[1] 原始', (RATE * BYTES / 1024 / 1024).toFixed(1), 'MB/s =',\n  rawGbDay.toFixed(0), 'GB/天; 压缩后', (stoGbDay).toFixed(0), 'GB/天');\nconsole.log('[2] 建索引 CPU =', (RATE * IDX_US / 1e6).toFixed(2), '秒/秒 (核数占比)');\n\nconst SCAN_MBPS = 200;\nconst fullScanSec = stoGbDay * 1024 / SCAN_MBPS;\nconsole.log('[3] 无索引全扫 =', fullScanSec.toFixed(0), 's =',\n  (fullScanSec / 60).toFixed(1), '分钟 vs 有倒排 8ms -> 倍数',\n  Math.round(fullScanSec * 1000 / 8));\nconst winGb = stoGbDay * 300 / DAY;\nconsole.log('[4] 5 分钟分区裁剪 =', winGb.toFixed(2), 'GB -> 扫',\n  (winGb * 1024 / SCAN_MBPS).toFixed(1), 's');\nconst cands = 120000;  // level=error 候选条数\nconsole.log('[5] 过滤出候选', cands, '条 -> 取回', (cands * BYTES / 1024 / 1024).toFixed(0),\n  'MB, 按 120MB/s 传输', (cands * BYTES / 1024 / 1024 / 120).toFixed(1), 's');",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制四：日志量与成本的乘法账——级别、保留天数、副本数，以及采样的命中率",
+      "body": "**一、日志量是一个四因子乘法，不是感觉。** 量 = 每秒条数 × 每条字节 × 86400 × 保留天数 × 副本数。四个因子任一翻倍，账单就翻倍。级别决定第一个因子：同一批请求打 12 条 DEBUG、3 条 INFO、0.11 条 WARN+ERROR，量级差 100 倍。绝大多数「日志太贵」的事故，都不是采集链路写错了，而是这四个乘数里有一个没人算过。\n\n**二、实跑（模型参数）：500 rps 的服务，三个级别的账差 100 倍。** DEBUG（12 条/请求）= 6000 条/s，原始 466.6GB/天，压缩后 133.3GB/天，30 天 3 副本 11997GB，按 0.12 元/GB/月 = 1440 元/月；INFO（3 条/请求）= 1500 条/s，116.6GB/天，30 天 3 副本 2999GB = 360 元/月；WARN+ERROR（0.11 条）= 55 条/s，4.3GB/天，110GB = 13 元/月。**最容易被忽略的乘数是副本数**：3 副本意味着同一条日志付三次钱，而日志的读取频率远低于业务数据，很多团队在这一项上浪费 2/3 预算——冷数据 1 副本、热数据 2 副本就够。\n\n**三、采样的账是「命中率 vs 体积」，两头都要算。** 设某低频异常每 1000 个请求发生 1 次，判定它至少要 3 条样本。100% 采样：3 次异常 = 3000 个请求 = 6 秒；10% 采样：需 30 次异常 = 30000 个请求 = 60 秒；1% 采样：需 300 次异常 = 300000 个请求 = 600 秒。**采样率降 100 倍，定位时间涨 100 倍**，而凌晨的低频故障往往等不起 10 分钟——值班同学手里只有「错误率涨了」这一条线索。\n\n**四、正确的取舍是尾部采样，不是均匀采样。** 均匀采样对「已经发生的错误」没有任何偏好，恰好会丢掉最该留的那批。尾部采样（tail-based）先缓冲一个请求的完整链路，等看到结果再决定留不留：失败请求 100% 留、成功请求 1% 留。失败率 0.2% 时体积只有 INFO 全量的 0.2%（116.6GB/天 → 0.07GB/天），30 天 3 副本约 6GB、0.7 元/月，而失败现场一条不少。代价是要在采集侧多一个「按 traceId 攒齐一个请求」的窗口（通常 5~30 秒）与一点内存。判据一句话：**按结果采样，不按比例采样**。",
+      "tips": [
+        "把四因子公式写进评审文档，任何级别或保留期变更都按公式重算一次，别凭感觉拍。",
+        "副本数是被忽略的乘数：日志按「热 2 副本 + 冷 1 副本」分层，能省掉一半以上存储费。",
+        "采样按结果（tail-based）而非按比例，否则留下来的几乎全是成功请求。"
+      ],
+      "pitfalls": [
+        "上线先全开 INFO 图省事：一天多出几 TB，两周后被迫删档，删掉的正是事故那几天的证据。",
+        "以为压缩比高就无所谓：压缩比 3.5 只是把 466.6GB 变 133.3GB，仍是 TB 级账单。",
+        "对 ERROR 也采样：错误本来就少，采样等于随机丢掉故障现场。"
+      ],
+      "code": "// D5.3.5.006 机制四：日志量 = 条数/s * 每条字节 * 86400 * 保留天数 * 副本数\nconst RPS = 500, DAY = 86400, KEEP = 30, COPIES = 3, PRICE = 0.12; // 元/GB/月\nconst COMPRESS = 3.5, GB = 1e9;\nconst levels = [['debug 12条/请求', 12], ['info   3条/请求', 3], ['warn+error 0.11', 0.11]];\n\nfor (const [name, lines] of levels) {\n  const perSec = RPS * lines;\n  const rawGbDay = perSec * 900 * DAY / GB;\n  const stoGbDay = rawGbDay / COMPRESS;\n  const monthGb = stoGbDay * KEEP * COPIES;\n  console.log(name, '| 条/s', perSec.toFixed(0).padStart(6),\n    '| 原始GB/天', rawGbDay.toFixed(1).padStart(6),\n    '| 存GB/天', stoGbDay.toFixed(1).padStart(5),\n    '| 30天3副本GB', monthGb.toFixed(0).padStart(6),\n    '| 元/月', (monthGb * PRICE).toFixed(0));\n}\n\n// 采样命中率：低频异常(每 1000 请求 1 次)要凑 3 条样本\nfor (const p of [1.0, 0.1, 0.01]) {\n  const needReq = 3 / p * 1000;\n  console.log('采样', (p * 100).toFixed(0) + '% -> 需请求', needReq.toFixed(0),\n    '| 耗时', (needReq / RPS).toFixed(0), 's');\n}\n\n// 尾部采样：只对失败请求(0.2%)保留完整链路\nconst tailGbDay = RPS * 3 * 900 * DAY / GB / COMPRESS * 0.002;\nconsole.log('[tail] 失败率 0.2% ->', tailGbDay.toFixed(2), 'GB/天 |',\n  (tailGbDay * KEEP * COPIES).toFixed(0), 'GB/30天3副本 |',\n  (tailGbDay * KEEP * COPIES * PRICE).toFixed(1), '元/月');",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制五：结构化与索引设计——JSON 行 vs 半结构化、必索引的四个字段、高基数倒排膨胀",
+      "body": "**一、JSON 行 vs 半结构化，选的是可演进性与解析成本。** JSON 行（每行一个完整 JSON 对象）字段可嵌套、类型可保留、新增字段不需要改采集器契约；logfmt / 半结构化（k=v 空格分隔）体积更小、解析更快，但嵌套与数组表达不了，且值里含空格就要转义。实跑对比一条 900 字节的订单日志：logfmt 620 字节（-31.1%），解析 0.7μs 对 1.9μs（-63.2%）。在 2 万条/s 的量级上，这 1.2μs 的差值折算成 0.024 秒 CPU/秒，还不至于成为瓶颈；**真正决定选择的是「字段会不会经常加」**——两周加一个营销字段，logfmt 的解析代码就得跟着发版，而 JSON 只要多一个 key。\n\n**二、必须索引的字段只有四个，各有明确理由。** level（5 个值，用来筛错误）、service（十几个值，用来定位责任方）、traceId（一次请求的串联键，用它把 3~50 条日志拼成链路）、时间（严格说不是索引，是分区裁剪的键，它省掉的是 99% 以上的扫描量）。其余字段默认不索引：索引是常驻体积加每文档 CPU，不是免费的加速开关。\n\n**三、实跑（模型参数）：高基数字段的倒排会膨胀到超过日志本身。** 参数：一天 1.728 亿条（2 万条/s）、access log 每条 150 字节、压缩比 3.5。低基数字段 level：词典 5 项 × 32B，posting 用 delta 加位压缩 1.2 bit/文档 = 25.9MB；高基数字段 userId（近唯一）：词典 1.728 亿项 × 40B = 6.91GB，加 posting 每文档 8B = 1.38GB，合计 8.29GB——**是 level 索引的 320 倍**，也是**压缩后日志 7.41GB 的 1.12 倍**。三个高基数字段（userId、traceId、requestId）合计 24.9GB = 日志的 3.36 倍，30 天 3 副本每月多出 2.2TB。\n\n**四、怎么治高基数。** 三种做法按代价从低到高：① 不建索引，改成「先按时间窗加 service 缩小范围，再在块内过滤 userId」——单次查询从 8ms 变几秒；② 建哈希前缀索引（userId 取前 8 位哈希），唯一值数从 1.7 亿降到可控，查询要先枚举前缀；③ 把 userId 从 access log 挪到「只有出错才写」的第二条日志，体积直接消失。判据一句话：**一个字段的唯一值数接近文档数时，它不是索引候选，是过滤条件**。",
+      "tips": [
+        "索引字段控制在 4 个以内，每加一个都按「唯一值数 × 词典字节 + 文档数 × posting 字节」算一遍体积。",
+        "高基数判据：唯一值数 / 文档数 > 10%，就别建倒排。",
+        "时间分区是最便宜的「索引」，先做分区再谈倒排。"
+      ],
+      "pitfalls": [
+        "把 userId 当普通标签建索引：索引体积超过日志本身，账单翻倍还查不出原因。",
+        "给日志里每个业务字段都建索引：写入 CPU 与索引体积同时涨，查询却没快多少。",
+        "把请求体全文塞进日志：单条从 900B 变 50KB，乘法里第二个因子直接失控。"
+      ],
+      "code": "// D5.3.5.006 机制五：JSON 行 vs logfmt，以及高基数字段的倒排膨胀\nconst DOC = 172800000;   // 一天 1.728 亿条 (2 万条/s)\nconst DOC_BYTES = 150;   // access log 每条字节\nconst COMPRESS = 3.5, GB = 1e9;\n\nconst jsonB = 900, fmtB = 620, jsonUs = 1.9, fmtUs = 0.7;\nconsole.log('[1] 体积', jsonB, '->', fmtB, 'B (', ((fmtB / jsonB - 1) * 100).toFixed(1) + '%)',\n  '| 解析', jsonUs, 'us ->', fmtUs, 'us (', ((fmtUs / jsonUs - 1) * 100).toFixed(1) + '%)');\n\n// 低基数字段 level(5 值): 词典 5*32B + posting 1.2 bit/文档\nconst lowMb = (DOC * 1.2 / 8 + 5 * 32) / 1e6;\nconsole.log('[2] level 索引 =', lowMb.toFixed(1), 'MB');\n\n// 高基数字段 userId(近唯一): 词典 40B/项 + posting 8B/文档(文档号+位置)\nconst highGb = (DOC * 40 + DOC * 8) / GB;\nconsole.log('[3] userId 索引 =', highGb.toFixed(2), 'GB | 是 level 的',\n  Math.round(highGb / (lowMb / 1000)), '倍');\n\nconst logGb = DOC * DOC_BYTES / GB / COMPRESS;\nconsole.log('[4] 压缩后日志 =', logGb.toFixed(2), 'GB | userId 索引 / 日志 =',\n  (highGb / logGb).toFixed(2), '倍');\nconst threeGb = highGb * 3;\nconsole.log('[5] 三个高基数字段 =', threeGb.toFixed(1), 'GB | 是日志的',\n  (threeGb / logGb).toFixed(2), '倍');",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制六：可靠性——日志不阻塞业务、丢弃策略、以及日志与指标的分工",
+      "body": "**一、可靠性第一条：日志永远不能阻塞业务。** 拆成三件事：① 写日志只在内存里做（入队有界、尽量无锁）；② 有界队列加明确的丢弃策略；③ 丢弃要计数并暴露成指标——丢日志本身不可怕，静默地丢才可怕。三者缺一，故障当天就会发现「日志在最需要的时候断了」。\n\n**二、实跑（模型参数）：落盘 5MB/s、尖峰 12MB/s，只丢新日志时丢 57.4%。** 参数：1500 条/s、每条 900 字节、正常 1.29MB/s、内存缓冲 32MB。尖峰超过 sink 能力 7MB/s，缓冲 4.6 秒打满；尖峰持续 300 秒时超出部分全部丢弃，丢弃比例 = (12×300 - 5×300 - 32)/(12×300) = 57.4%。**改成按级别降级**：只留 WARN+ERROR（占体积 3.7%），峰值降到 0.44MB/s，远低于 5MB/s，丢弃 0%——同样的硬件，重要日志一条不丢。结论：**丢弃策略要按「重要性」丢，不是按「新旧」丢**。\n\n**三、日志与指标的分工，本质是两种成本结构。** 同一诉求「5xx 比例 + P99 延迟」：日志方案 1500 条/s × 900 字节 = 116.6GB/天，压缩后 33.3GB/天，30 天 3 副本约 2999GB、约 360 元/月，每次查询要扫 33GB；指标方案每 10 秒上报一次直方图（120 桶 × 8B）加 6 个计数器 = 1008 字节/点，一天 8640 点 = 8.7MB，一个月 261MB（0.26GB，约 0.03 元/月），查询成本是「桶数」而不是「数据量」。**差三个数量级**，而两者回答的其实是同一个问题的一半。\n\n**四、分工判据是三句话。** 要回答「发生了什么、哪个请求、哪个字段」→ 日志；要回答「趋势、比例、是否越线」→ 指标；要回答「时间花在哪个服务上」→ trace。三者是「指标发现 → trace 定位 → 日志解释」的顺序，缺任何一个，另外两个的价值都打折。最常见的两种错法：把计数写进日志再用 SQL 统计（贵且慢），把整条 JSON 塞进指标标签（基数爆炸，指标后端一样会被打爆）。",
+      "tips": [
+        "丢弃必须计数：dropped_total 是日志系统自己的健康指标，不暴露就等于没有保护。",
+        "降级策略要写进配置并演练一遍：事故当天没人有心情现场改采样率。",
+        "指标负责发现、trace 负责定位、日志负责解释，三者别互相兼职。"
+      ],
+      "pitfalls": [
+        "把「不阻塞」理解成「异步就够了」：队列无界时异步只是把崩溃推后，没消除它。",
+        "用日志做高频计数：一天 3TB 只为画一条 QPS 曲线。",
+        "把 userId 放进指标标签：指标后端同样会因高基数而爆，且爆得更快。"
+      ],
+      "code": "// D5.3.5.006 机制六：落盘变慢时的丢弃比例，与日志/指标两种成本结构\nconst RATE = 1500, BYTES = 900, SINK_MB = 5, BUF_MB = 32, SPIKE_MB = 12;\nconst normalMb = RATE * BYTES / 1024 / 1024;\nconsole.log('[1] 正常', normalMb.toFixed(2), 'MB/s | 尖峰', SPIKE_MB,\n  'MB/s | sink', SINK_MB, 'MB/s');\n\nconst overflow = SPIKE_MB - SINK_MB;\nconsole.log('[2] 缓冲', BUF_MB, 'MB 打满 =', (BUF_MB / overflow).toFixed(1),\n  's (每秒多出', overflow, 'MB)');\n\nconst spikeSec = 300;\nconst lostRatio = (SPIKE_MB * spikeSec - SINK_MB * spikeSec - BUF_MB) / (SPIKE_MB * spikeSec);\nconsole.log('[3] 尖峰 300s 且只丢新日志 -> 丢弃', (lostRatio * 100).toFixed(1) + '%');\n\nconst degradeMb = SPIKE_MB * 0.037;   // 只留 warn+error (体积 3.7%)\nconsole.log('[4] 按级别降级后峰值', degradeMb.toFixed(2), 'MB/s <', SINK_MB,\n  'MB/s -> 丢弃 0%');\n\n// 同诉求(5xx 比例 + P99): 日志方案 vs 指标方案\nconst DAY = 86400, KEEP = 30, COPIES = 3, PRICE = 0.12, COMPRESS = 3.5, GB = 1e9;\nconst logStoGb = RATE * BYTES * DAY / GB / COMPRESS;\nconsole.log('[5] 日志方案: 存', logStoGb.toFixed(1), 'GB/天 | 30天3副本',\n  (logStoGb * KEEP * COPIES).toFixed(0), 'GB | 约',\n  (logStoGb * KEEP * COPIES * PRICE).toFixed(0), '元/月 | 每次查询扫',\n  logStoGb.toFixed(0), 'GB');\n\nconst ptBytes = 120 * 8 + 6 * 8;   // 120 桶直方图 + 6 个计数器\nconst metricGbMonth = ptBytes * (DAY / 10) * 30 / GB;\nconsole.log('[6] 指标方案: 每点', ptBytes, 'B |', (metricGbMonth * 1000).toFixed(0),\n  'MB/月 | 约', (metricGbMonth * PRICE).toFixed(2), '元/月');",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "三个真实错误：同步写日志拖高 P99、全量 INFO 一天 3.54TB、userId 建索引比日志还大",
+      "body": "**错误一：同步写日志到磁盘，P99 被日志拖高。** 形态：logger 直接 fs.writeSync 或每条都 flush，压测时看着还行（p50 只多 2.7ms），上线后峰值 p50 从 6.00 变 8.70ms（+45%），p99 从 21.00 变 23.70ms，8 worker 的容量从 1333 rps 掉到 920 rps（-31%）。实跑见本节代码 [E1]。为什么容易发生：开发机 SSD 上一次写 0.1~0.2ms，完全无感；生产环境日志写的是同一块盘上的另一个文件，日志量一上来磁盘队列深度变深，单次落盘从 0.2ms 抖到 40ms，而请求线程还在等它。**识别信号**：p50 几乎不动、p99 明显变差，且 p99 曲线与日志量曲线同向。\n\n**错误二：全量 INFO 上线，一天写入 3.54TB。** 形态：为「排障方便」把级别开到 INFO 并把请求体也打进去，每条约 2KB。实跑：2 万条/s × 2048 字节 × 86400 = 3.54TB/天，30 天 3 副本 319TB，按 0.12 元/GB/月约 38221 元/月。为什么容易发生：单条 2KB 在代码里看不出问题，乘法要乘到 86400 才现形；而且前两周没人查旧日志，账单在第二个月才到。正确做法是先按上节四因子公式算一次账，INFO 只留结构化关键字段，把请求体挪进「仅失败时写」的第二条日志，体积立降一个量级。\n\n**错误三：把 userId 建成索引字段，索引比日志本身还大。** 形态：为「按用户查」，给 access log 的 userId、traceId、requestId 都建了倒排。实跑：一天 1.728 亿条、每条 150 字节，压缩后日志 7.41GB；userId 单字段索引 8.29GB（词典 6.91GB 加 posting 1.38GB），已经是日志的 1.12 倍；三个字段 24.88GB = 日志的 3.36 倍，30 天 3 副本每月多出 2.24TB。为什么容易发生：建索引时只想到「查询会变快」，没人算「唯一值数 × 词典字节」；而 userId 的唯一值数正好等于文档数，这是倒排最坏的形状。**识别信号**：集群磁盘用量增长远快于日志摄入量，索引目录比数据目录还大。",
+      "tips": [
+        "三个错误的共同点：单个调用看起来便宜，乘上 86400 或唯一值数就变成账单。",
+        "识别同步写日志只要一个信号：p50 与日志量无关，p99 与日志量同向。",
+        "加任何索引前先算「唯一值数 × 词典字节 + 文档数 × posting 字节」，再决定加不加。"
+      ],
+      "pitfalls": [
+        "以为「测试环境先开全量日志、上线再关」：通常关不掉，因为关掉就没人敢排障。",
+        "以为压缩能救一切：压缩比 3.5 只把 3.54TB 变 1.01TB，仍是 TB 级。",
+        "把索引当查询加速的免费开关：它是常驻体积，每次写入都要付一次。"
+      ],
+      "code": "// D5.3.5.006 三个真实错误的量级复盘\n// 错误一：同步写日志到磁盘\nconst CPU = 6.0, SINK = 0.9, LINES = 3, P99 = 21.0;\nconst sync = CPU + LINES * SINK;\nconsole.log('[E1] p50', CPU.toFixed(2), '->', sync.toFixed(2),\n  '(+' + ((sync / CPU - 1) * 100).toFixed(0) + '%) | p99', P99.toFixed(2), '->',\n  (P99 + sync - CPU).toFixed(2), '| 8 worker 容量', (8000 / CPU).toFixed(0), '->',\n  (8000 / sync).toFixed(0), 'rps');\n\n// 错误二：全量 INFO 含请求体\nconst RPS2 = 20000, BYTES2 = 2048, DAY = 86400, KEEP = 30, COPIES = 3, PRICE = 0.12;\nconst tbDay = RPS2 * BYTES2 * DAY / 1e12;\nconsole.log('[E2] 一天原始', tbDay.toFixed(2), 'TB | 30天3副本',\n  (tbDay * KEEP * COPIES).toFixed(0), 'TB | 月成本约',\n  (tbDay * KEEP * COPIES * 1000 * PRICE).toFixed(0), '元');\n\n// 错误三：userId 建索引\nconst DOC = 172800000, DOCB = 150, COMP = 3.5;\nconst logGb = DOC * DOCB / 1e9 / COMP;\nconst idxGb = (DOC * 40 + DOC * 8) / 1e9;\nconsole.log('[E3] 日志', logGb.toFixed(2), 'GB vs userId 索引', idxGb.toFixed(2),\n  'GB ->', (idxGb / logGb).toFixed(2), '倍 | 三个高基数字段 30天3副本多出',\n  (idxGb * 3 * KEEP * COPIES / 1000).toFixed(1), 'TB');",
+      "codeLang": "javascript"
+    }
+  ]
+}

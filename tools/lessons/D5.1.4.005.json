@@ -1,0 +1,76 @@
+{
+  "kp": "D5.1.4.005",
+  "id": "D5.1.4.005",
+  "title": "异常处理",
+  "codeLang": "javascript",
+  "sections": [
+    {
+      "title": "概念：异常处理 是什么、由哪几部分组成",
+      "body": "① **可判定的后果**。异常处理裁决的是失败发生之后，程序把它表达成什么、传给谁、停在哪个状态，这个裁决必须机器可判定，只有四种合法出口：请求被拒（稳定的状态码加错误码）、请求被降级（返回兜底数据）、失败被记录（带堆栈与上下文的日志行）、进程停机（非零退出码）。四类信号缺一个，运维就只能靠猜。没有这套机制的后果可以直接量出来：node v24 实跑，一个未接住的 Promise rejection 让进程以 exit 1 退出，排在后面的定时任务一次都没执行；反过来，接不住又记不住的服务，客户端看到的是连接挂起直到超时，服务端没有一条日志可查。② **最小构成**，四部分各管一段。**抛出点**：throw 或 Promise.reject，把失败连同上下文打包成 Error 对象——术语里的「异常」就是运行期被抛出的这个失败对象，它自带 message 与 stack，业务字段要自己挂（实跑里给 AppError 挂了 kind 与 code）。**捕获点**：try-catch、.catch、框架错误中间件，决定接住之后是转译还是继续上抛。**转译层**：把内部错误映射成对外稳定契约，实跑中 USER_NOT_FOUND 映射 404、DB_POOL_EXHAUSTED 映射 503，全部由一张表唯一决定。**进程级兜底**：unhandledRejection 与 uncaughtException 的记录、资源清理与退出决定，实跑中兜底处理器把漏网的 ASYNC_THROW 与 ASYNC_REJECT 各记一条后 exit 1。③ **边界**。参数校验不归它管：校验在入口当场返回 400，不走异常路径，否则每一笔业务拒绝都会制造一次异常与一条日志，异常机制被降级成控制流。重试与熔断不归它管：那是调用方按错误类型决定的另一套策略，异常处理只负责把错误分类到能让策略生效的形态。掩盖失败更不归它管：catch 后 return null 是把故障藏进正常返回值，不是处理。它只改三件事：失败的表达形式、传播路径、进程的存亡；与它最容易混淆的「错误码」只是它的产出之一，错误码体系没有捕获与兜底同样不完整。④ **最小例子**，全部来自实跑数字。5 次捕获尝试接住 3 次，漏掉的 2 次都是未加 await 的异步失败；1000 笔请求里若每个 catch 都打 ERROR，产生 1000 条告警，按错误类型分流后 ERROR 只有 10 条；同一个业务错误，映射表路径返回 404 加 USER_NOT_FOUND，裸 Error 路径返回 500 加一整段驱动原文。读者把这四个数字摆在一起，就能判断任何一个服务的异常处理做没做到位。",
+      "tips": [
+        "四层里最先补转译层与进程级兜底：代码量最小，兜住的事故最大。",
+        "验收一套异常处理只看四个信号：响应状态码、错误码、日志条数、退出码。"
+      ],
+      "pitfalls": [
+        "把参数校验写成 throw：异常机制被当控制流用，业务拒绝把日志刷满。",
+        "catch 后 return null 或默认值：失败被藏进正常返回值，故障延后爆发且现场全丢。"
+      ]
+    },
+    {
+      "title": "机制一：错误处理的三层结构——catch 转译、兜底处理器、进程级兜底",
+      "body": "三层各管一段传播路径，缺一层就有一类错误漏到不该到的地方。**第一层 catch 住转译**：在离失败最近的边界（controller 或 handler）把领域错误翻成 HTTP 响应，调用方拿到稳定结构而不是一段堆栈，转译层在这一层工作。**第二层兜底处理器**：框架级错误中间件接住所有故意上抛与漏网的错误，保证单个请求的失败不击穿进程；它的存在让业务代码可以放心 throw，不必每处都拼装响应。**第三层进程级兜底**：uncaughtException 与 unhandledRejection 负责记录完整堆栈、清理资源、exit 1 交给进程管理器重启——它是死前留证，不是继续运行的许可。同步与异步的捕获差异是最容易漏的点：try-catch 只接得住同步 throw。实跑（node v24）5 次尝试接住 3 次，漏掉的 2 次恰好是 async 函数与 Promise.reject() 未加 await 的调用——错误没有进入任何 catch，直达进程级，靠 unhandledRejection 处理器才各留下一行记录；对照实验删掉这个处理器再跑，Node 默认打印 ERR_UNHANDLED_REJECTION 并立即退出（实跑 exit=1），排在后面的 setTimeout 回调一次都没执行。await 是把异步失败拉回 try-catch 的唯一开关：第 4、5 次尝试加上 await 后接住，caught 从 3 变 5。Express 4 的 async handler 还有第二重坑：框架不转发 rejected promise，异常既不进错误中间件也不进进程级，请求悬挂直到超时——必须 handler 内 try-catch 后 next(err)，或统一包一层高阶函数。",
+      "code": "// 实测输出（node v24.14.0 实跑，exit=0）：\n//   [L3] unhandledRejection recorded: ASYNC_THROW\n//   [L3] unhandledRejection recorded: ASYNC_REJECT\n//   caught = 3 / 5 attempts\n//   try_catch_missed = 2 -> ASYNC_THROW,ASYNC_REJECT\n// 对照实验：删掉 process.on(...) 再跑 -> Node 打印 ERR_UNHANDLED_REJECTION 并退出（实跑 exit=1）\nlet caught = 0;\nconst missed = [];\nprocess.on(\"unhandledRejection\", (e) => {   // 第三层兜底：记录 -> 清理 -> exit 1\n  missed.push(e.message);\n  console.log(\"[L3] unhandledRejection recorded:\", e.message);\n  console.log(\"[L3] cleanup -> would process.exit(1)\");\n});\nfunction boomSync() { throw new Error(\"SYNC_THROW\"); }\nasync function boomAsync() { throw new Error(\"ASYNC_THROW\"); }\nfunction boomReject() { return Promise.reject(new Error(\"ASYNC_REJECT\")); }\n(async () => {\n  try { boomSync(); } catch (e) { caught++; }         // 1 同步 throw：接得住\n  try { boomAsync(); } catch (e) { caught++; }        // 2 async 未 await：接不住\n  try { boomReject(); } catch (e) { caught++; }       // 3 rejection 未 await：接不住\n  try { await boomAsync(); } catch (e) { caught++; }  // 4 加 await：接得住\n  try { await boomReject(); } catch (e) { caught++; } // 5 加 await：接得住\n})();\nsetTimeout(() => {\n  console.log(\"caught =\", caught, \"/ 5 attempts\");\n  console.log(\"try_catch_missed =\", missed.length, \"->\", missed.join(\",\"));\n}, 50);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "await 是把异步失败拉回 try-catch 的唯一开关；async 调用必须有人 await 或 .catch。",
+        "Express 4 不转发 async handler 的异常：handler 内自行 try-catch 后 next(err)，或统一包一层高阶函数。"
+      ],
+      "pitfalls": [
+        "对未 await 的 Promise 用 try-catch：实跑接住 0 次，错误直达进程级。",
+        "uncaughtException 处理器里试图继续服务：状态已不可信，正确动作是记录、清理、exit 1。"
+      ]
+    },
+    {
+      "title": "机制二：错误类型设计——业务错误与系统错误分家",
+      "body": "业务错误与系统错误必须分家，因为它们对四个问题的答案完全不同：能不能把 message 回给客户端、映射 4xx 还是 5xx、记 WARN 还是 ERROR、客户端要不要按它做交互。业务错误可预期、带稳定 code（USER_NOT_FOUND、PARAM_INVALID、BALANCE_INSUFFICIENT），判断标准是「能写出触发条件」：用户不存在、参数越界、余额不足都能复现，客户端按 code 分支提示。系统错误是意外（连接池耗尽、ECONNRESET、代码 bug），message 只进日志，对外统一替换成一句不带内部信息的文案。为什么不能一个 Error 类走天下：裸 Error 说不出该映射什么状态码、能不能回原文、要不要告警，于是每处 catch 只能拿 e.message 做字符串匹配去猜，猜错一次就多一个 500。实跑对照：AppError(kind, code) 加一张映射表，USER_NOT_FOUND 到 404、PARAM_INVALID 到 400、DB_POOL_EXHAUSTED 到 503 一次到位；同一批错误走裸 Error 旧路径，三条业务错误全被压成 500 ERROR，客户端分不清是自己的参数错还是服务端坏了，重试策略也无处安放，驱动原文还整条回给了客户端。映射表集中在一张表里：code 用稳定大写常量，状态码、日志级别、对外文案三件事一次登记完；新增 code 只改表，不改散落各处的 if。kind 建议用普通属性而非 instanceof：JSON 序列化往返后原型链丢失，instanceof 判不中，普通属性能活下来。",
+      "code": "// 实测输出（node v24.14.0 实跑，exit=0）：\n//   USER_NOT_FOUND   | app    -> 404 USER_NOT_FOUND safe\n//   PARAM_INVALID    | app    -> 400 PARAM_INVALID safe\n//   DB_POOL_EXHAUST  | app    -> 503 DB_POOL_EXHAUSTED safe\n//   bare DriverError | app    -> 500 INTERNAL_ERROR safe\n//   bare DriverError | legacy -> 500 ERROR LEAK\n// （legacy = 裸 Error 一个类走天下的旧写法：三条业务错误全压成 500，驱动原文整条外泄）\nconst TABLE = { USER_NOT_FOUND: 404, PARAM_INVALID: 400, BALANCE_INSUFFICIENT: 409, DB_POOL_EXHAUSTED: 503 };\nclass AppError extends Error {\n  constructor(kind, code, message) { super(message); this.name = \"AppError\"; this.kind = kind; this.code = code; }\n}\nfunction toHttp(e) {\n  if (e instanceof AppError && e.kind === \"business\")\n    return { status: TABLE[e.code] || 400, body: { code: e.code, message: e.message } };\n  if (e instanceof AppError && e.kind === \"system\")\n    return { status: TABLE[e.code] || 503, body: { code: e.code, message: \"服务暂时不可用，请稍后重试\" } };\n  return { status: 500, body: { code: \"INTERNAL_ERROR\", message: \"服务暂时不可用，请稍后重试\" } };\n}\nfunction legacy(e) { return { status: 500, body: { code: \"ERROR\", message: String(e.message || e) } }; }\nconst bare = new Error('SQLITE_ERROR: near \"\": syntax error in [SELECT * FROM users] at D:/data/db/users.db:42');\nconst cases = [\n  [\"USER_NOT_FOUND  \", new AppError(\"business\", \"USER_NOT_FOUND\", \"用户不存在\")],\n  [\"PARAM_INVALID   \", new AppError(\"business\", \"PARAM_INVALID\", \"参数 age 必须是 1-120 的整数\")],\n  [\"DB_POOL_EXHAUST \", new AppError(\"system\", \"DB_POOL_EXHAUSTED\", \"connection pool exhausted\")],\n  [\"bare DriverError\", bare],\n];\nfor (const [label, e] of cases) {\n  const a = toHttp(e), l = legacy(e);\n  const leak = (s) => (s.includes(\"SELECT\") || s.includes(\"D:/\") ? \"LEAK\" : \"safe\");\n  console.log(label, \"| app    ->\", a.status, a.body.code, leak(a.body.message));\n  console.log(label, \"| legacy ->\", l.status, l.body.code, leak(l.body.message));\n}\n",
+      "codeLang": "javascript",
+      "tips": [
+        "kind 字段比 instanceof 耐用：JSON 序列化往返后原型链丢失，普通属性能活下来。",
+        "新增 code 时同时登记映射表、日志级别、对外文案三处，只改表不改 if。"
+      ],
+      "pitfalls": [
+        "用中文 message 当错误码：客户端无法程序化分支，日志无法聚合。",
+        "系统错误原文回给客户端：实跑 legacy 路径把 SQLITE_ERROR 与 D:/ 路径整条外泄（LEAK）。"
+      ]
+    },
+    {
+      "title": "机制三：错误响应的一致性——统一 JSON、日志分级与告警噪声账",
+      "body": "对外契约只有一种形状：code、message、requestId 三个字段，HTTP 状态码由 code 的映射表唯一决定，客户端只写一次错误处理。requestId 是排障的钥匙：响应体里带它，日志行里也带它，用户报障时拿响应里的 id 直查日志，不用靠时间戳对表。日志跟着错误类型走分级：系统错误必记 ERROR（完整堆栈加 requestId 加上下文），业务错误默认不记或按采样记 WARN。「每个 catch 都打 ERROR」的噪声账可以实测：1000 笔请求（10 笔真系统错误加 990 笔业务错误），噪声策略产生 ERROR 1000 条、告警 1000 次；分级策略 ERROR 10 条、告警 10 次，业务错误按十分之一采样只记 90 条 WARN，比值 100 比 1。噪声的真实代价不是烦：值班人对 ERROR 脱敏之后，第 51 号那种真故障（连接池耗尽）被 990 条业务噪声淹没，告警疲劳比没有监控更危险。另一个真实错误是把内部异常原文回给客户端：实跑泄漏路径返回的 body 是 SQLITE_ERROR 加一整句 SQL 加 D:/data/db/users.db:42——表结构、查询语句、服务器路径一次泄光（leaks_sql 与 leaks_path 均为 true）；安全路径只回 INTERNAL_ERROR 加「服务暂时不可用」加 requestId，两项泄漏均为 false 且 requestId 保留。它容易发生，因为 catch 里回 e.message 是开发期最方便的调试捷径，忘了收口就一直带进生产。还要指出：分级不是把日志删掉——业务错误同样进日志体系，只是降到 WARN 并采样；实跑里 990 条业务日志若不采样会占满整个日志面板，采样后只留 90 条，而按分钟聚合条数的视图自己会说话：某个业务 code 突然翻倍，说明上游发版或客户端 bug，这是另一路告警，与系统错误的 ERROR 告警分开值班。",
+      "code": "// 实测输出（node v24.14.0 实跑，exit=0）：\n//   requests = 1000 | system = 10 | business = 990\n//   policy_noisy  -> ERROR = 1000 WARN = 0\n//   policy_tiered -> ERROR = 10 WARN(sampled) = 90\n//   alert_count: noisy = 1000 | tiered = 10\nconst N = 1000;\nlet noisyERROR = 0, tierERROR = 0, tierWARN = 0;\nfor (let i = 0; i < N; i++) {\n  const isSystem = i % 100 === 50;      // 每 100 笔请求里 1 笔真系统错误\n  noisyERROR++;                          // 策略 A：每个 catch 都打 ERROR\n  if (isSystem) tierERROR++;             // 策略 B：只有系统错误记 ERROR\n  else if (i % 10 === 0) tierWARN++;     //          业务错误按 1/10 采样记 WARN\n}\nconsole.log(\"requests =\", N, \"| system =\", N / 100, \"| business =\", N - N / 100);\nconsole.log(\"policy_noisy  -> ERROR =\", noisyERROR, \"WARN = 0\");\nconsole.log(\"policy_tiered -> ERROR =\", tierERROR, \"WARN(sampled) =\", tierWARN);\nconsole.log(\"alert_count: noisy =\", noisyERROR, \"| tiered =\", tierERROR);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "requestId 贯穿响应体与日志行，排障时拿响应里的 id 直查日志。",
+        "业务错误按十分之一采样或按分钟聚合记 WARN：实测 990 笔只产生 90 条 WARN，留痕不刷屏。"
+      ],
+      "pitfalls": [
+        "每个 catch 都打 ERROR：实跑 1000 笔产生 1000 条告警，10 条真故障被淹没。",
+        "错误响应形状混用 error、message、msg 多套字段：客户端处理变考古。"
+      ]
+    },
+    {
+      "title": "机制四：优雅降级——吞错、转译、上抛与 finally、进程去留",
+      "body": "catch 之后只有三种出路，代价各不相同。**吞错**：return null 或默认值，调用方拿到假成功，故障延后放大且现场全丢——实跑 pSwallow 返回 null，调用方无从分辨这是空结果还是炸了。**转译**：换成领域错误再抛，契约稳定、上下文保留，是对外边界的正确姿势。**上抛**：不 catch 或 rethrow 交给兜底层，裸抛最好补上下文（用 cause 保留原因链，Node 16.9 起支持）。finally 的可靠性可以实测：正常返回、吞错、上抛三条路径 finally 全部执行，计数器 3 比 3；但两个反例同样在实跑里复现——finally 里再抛错，调用方只看到 CLEANUP_BOOM，原始错误 ORIG_BOOM 丢失（orig_lost 为 true）；finally 里 return，正在传播的异常被静默吞掉，调用方只拿到 cleanup-result。所以 finally 里只做清理，不做决策。进程去留的判据是状态可否恢复：连接池耗尽可以等待恢复，降级响应加告警即可；uncaughtException 之后对象状态已坏，继续跑更危险。真实错误是半死进程：catch(e) 后只 console.log，不回复、不上抛、不退出——实跑一个坏请求把共享状态打坏后，该请求挂起直到客户端 300ms 主动 abort，随后 3 个正常请求全部 HTTP 500：进程活着、端口在听、状态已坏，它持续把流量变成 500 还占着连接。它容易发生，因为 console.log 看起来就像「已经处理了」。正确动作是记录完整堆栈、关掉资源、exit 1，交给进程管理器重启出干净进程。",
+      "code": "// 实测输出（node v24.14.0 实跑，exit=0）：\n//   pNormal   -> ok\n//   pSwallow  -> null\n//   pRethrow -> caller sees BOOM\n//   finally_runs = 3 / 3 paths\n//   finally_throw -> caller sees = CLEANUP_BOOM | orig_lost = true\n//   finally_return -> caller sees = \"cleanup-result\" (exception swallowed)\n//   [swallowed] catch(e) -> console.log only: Expected property name o\n//   request /bug  -> HANG (client aborts at 300ms)\n//   request /good -> HTTP 500   （连续 3 次）\nlet finallyRuns = 0;\nfunction pNormal() { try { return \"ok\"; } finally { finallyRuns++; } }\nfunction pSwallow() { try { throw new Error(\"BOOM\"); } catch (e) { return null; } finally { finallyRuns++; } }\nfunction pRethrow() { try { throw new Error(\"BOOM\"); } catch (e) { throw e; } finally { finallyRuns++; } }\nconsole.log(\"pNormal   ->\", pNormal());\nconsole.log(\"pSwallow  ->\", pSwallow());\ntry { pRethrow(); } catch (e) { console.log(\"pRethrow -> caller sees\", e.message); }\nconsole.log(\"finally_runs =\", finallyRuns, \"/ 3 paths\");\nfunction finThrows() { try { throw new Error(\"ORIG_BOOM\"); } finally { throw new Error(\"CLEANUP_BOOM\"); } }\ntry { finThrows(); } catch (e) { console.log(\"finally_throw -> caller sees =\", e.message, \"| orig_lost =\", e.message !== \"ORIG_BOOM\"); }\nfunction finReturns() { try { throw new Error(\"ORIG_BOOM\"); } finally { return \"cleanup-result\"; } }\nconsole.log(\"finally_return -> caller sees =\", JSON.stringify(finReturns()), \"(exception swallowed)\");\n\n// ---- 半死进程：catch 后只 console.log，不回复、不退出、不转译 ----\nconst http = require(\"node:http\");\nlet poisoned = false;\nconst srv = http.createServer((req, res) => {\n  if (poisoned) {\n    res.writeHead(500, { \"content-type\": \"application/json\" });\n    res.end(JSON.stringify({ code: \"INTERNAL_ERROR\" }));\n    return;\n  }\n  try {\n    if (req.url === \"/bug\") JSON.parse(\"{oops\");\n    res.writeHead(200, { \"content-type\": \"application/json\" });\n    res.end(JSON.stringify({ ok: true }));\n  } catch (e) {\n    console.log(\"[swallowed] catch(e) -> console.log only:\", e.message.slice(0, 24));\n    poisoned = true; // 共享状态已坏，但进程照常接流量\n  }\n});\nsrv.listen(0, \"127.0.0.1\", async () => {\n  const base = \"http://127.0.0.1:\" + srv.address().port;\n  const r1 = await fetch(base + \"/bug\", { signal: AbortSignal.timeout(300) }).then((r) => \"HTTP \" + r.status, (e) => e.name);\n  console.log(\"request /bug  ->\", r1 === \"TimeoutError\" ? \"HANG (client aborts at 300ms)\" : r1);\n  for (const p of [\"/good\", \"/good\", \"/good\"]) {\n    const r = await fetch(base + p).then((r) => \"HTTP \" + r.status, (e) => e.name);\n    console.log(\"request\", p, \"->\", r);\n  }\n  srv.closeAllConnections();\n  await new Promise((r) => srv.close(r));\n});\n",
+      "codeLang": "javascript",
+      "tips": [
+        "finally 用计数器实测覆盖率（实跑 3/3），别只信文档。",
+        "上抛时用 cause 保留原因链：throw new Error(\"下单失败\", { cause: e })，Node 16.9 起支持。"
+      ],
+      "pitfalls": [
+        "finally 里 return：正在传播的异常被静默吞掉（实跑 caller 只拿到 cleanup-result）。",
+        "catch 里只 console.log 就继续：实跑一个坏请求后 3 个正常请求全 500，半死进程接着收流量。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,101 @@
+{
+  "kp_id": "D5.1.5.001",
+  "title": "连接池",
+  "sections": [
+    {
+      "title": "概念：连接池 是什么、由哪几部分组成",
+      "body": "没有连接池时，每个请求都要从零建一条数据库连接：TCP 三次握手（1 个 RTT）、TLS 握手（TLS 1.2 约 2 个 RTT）、数据库认证（1~2 个 RTT），再在数据库侧为会话分配内存与状态。可判定的后果有两个：一是每个请求平白多付 15~25ms（跨机房 RTT=5ms 时），单线程 QPS 被封在几十；二是并发建连峰值会把数据库 max_connections 打爆，第 331 条连接开始直接收到 Too many connections——不是变慢，是成批报错。\n\n最小构成五件：**空闲连接队列**（存放已建好、待借用的连接）、**借出登记表**（记录哪条连接被哪个请求占用）、**等待队列**（池空时请求排队的地方）、**参数系统**（minIdle/maxSize/idleTimeout/acquireTimeout）、**归还机制**（release 把连接放回空闲队列，池的一切复用都建立在它之上）。判断一个实现是不是池，就看这五件是否齐全：只有「建好后反复用」而没有等待队列的，高峰期会直接抛错而不是排队。\n\n边界：连接池复用的是「连接」，不缓存查询结果——结果缓存是 Redis/查询缓存那一层的事；它也不负责重试与限流。线程池管理的是执行单元，连接池管理的是 IO 会话，Node 单线程 + 连接池的组合里两者经常被混为一谈。ORM 内置池（Sequelize 的 pool）与独立池（pg-pool、mysql2 createPool）参数名不同，机制相同。\n\n最小例子：maxSize=10 的池，第 1~10 个并发请求各借一条连接立即执行；第 11 个请求进等待队列，等最早那条连接被 release 后借出。同一场景没有池，就要当场建 11 条连接、付 11 次握手认证账，并向数据库申请 11 个会话名额——上限 330 时看起来没事，但 3 个实例各配 100 就只剩 30 条余量，一个批处理就能顶爆。",
+      "tips": [
+        "连接是进程级的贵资源：建连慢、数量有上限、每个占数据库内存，所以有资格进池",
+        "「池」的通用三件套是空闲队列、借出登记、等待队列——线程池/对象池同构",
+        "判断要不要池：获取成本高（建连）且数量受限（max_connections）同时成立"
+      ],
+      "pitfalls": [
+        "以为池缓存查询结果：池只复用连接，不缓存 SQL 结果，缓存是另一层",
+        "把连接池与线程池混为一谈：线程池管 CPU 执行单元，连接池管 IO 会话",
+        "以为用了 ORM 自带池就不用看参数：默认 maxSize 常只有 5~10，一压测就排队"
+      ]
+    },
+    {
+      "title": "没有池的账：每请求建连的耗时与 max_connections 如何被打爆",
+      "body": "没有连接池时，每个请求都要从零付三笔固定成本：TCP 三次握手（1 个 RTT）、TLS 握手（TLS 1.2 约 2 个 RTT）、数据库认证（1~2 个 RTT），查询本身只占其中一小段。本机回环实跑（node v24，100 次串行，认证+TLS 用 8ms 固定等待模拟、查询 2ms）：**每请求新建连接平均 8.99ms、QPS 111**；**复用一条热连接平均 2.11ms、QPS 474，提速 4.3 倍**——其中 TCP 建连本身实测只要 0.54ms，贵的是每条新连接都要重付的认证等待。把链路换成跨机房（RTT 5ms），建连的三段握手再加 15~25ms，单线程每秒建连数被压到 40~60，QPS 封死在几十。这是第一笔账：耗时与 QPS 双输。\n\n第二笔账在数据库侧。每条连接是一个服务端会话：数据库要分配会话内存、维护状态；max_connections 是硬上限。回环实跑一个 max_connections=330 的模拟服务、400 个并发建连突刺（分批 25 个、连接保持不释放）：**granted 330、rejected 70**，被拒客户端收到的报错载荷就是 ERR Too many connections——第 331 条起不是变慢，是直接失败。打爆上限的不是「连接多」，而是「并发建连峰值」：高峰期几百个请求同时建连，上限之后的全部成批报错。\n\n两笔账互相放大：建连越慢，同一时刻处于建连中的连接越多，越容易顶到上限。连接池把两笔账一次解决：连接建好后放回池里反复用，数据库侧会话数量被 maxSize 钉死在可控值。注意复用省的不只是握手时间，还有数据库侧的会话建立成本——所以池化后 QPS 提升远大于「省掉几百微秒 RTT」的直觉。",
+      "code": "// E1: 每请求建连 vs 池化复用 —— 真实 TCP（回环）+ spin 计时\n// AUTH=8ms 用 spin 模拟 TLS+认证的固定等待；QUERY=2ms 是一次查询\nconst net = require(\"net\");\nconst spin = ms => { const t = performance.now(); while (performance.now() - t < ms); };\nconst AUTH = 8, QUERY = 2, N = 100;\nconst server = net.createServer(sock => {\n  let first = true;\n  sock.setNoDelay(true);\n  sock.on(\"data\", d => {\n    for (const line of d.toString().split(\"\\n\")) {\n      if (!line.startsWith(\"Q\")) continue;\n      spin(first ? AUTH : QUERY); first = false;\n      sock.write(\"R\" + line.slice(1) + \"\\n\");\n    }\n  });\n});\nserver.listen(0, \"127.0.0.1\", () => {\n  const port = server.address().port;\n  (async () => {\n    const connect1 = () => new Promise((res, rej) => {\n      const s = net.connect(port, \"127.0.0.1\");\n      s.setNoDelay(true);\n      s.on(\"error\", rej);            // 每个套接字只挂一次错误监听\n      s.once(\"connect\", () => res(s));\n    });\n    const talk = (s, id) => new Promise((res, rej) => {\n      const onD = d => { if (d.toString().includes(\"R\" + id)) { s.off(\"data\", onD); res(); } };\n      s.on(\"data\", onD);\n      s.write(\"Q\" + id + \"\\n\");\n    });\n    let t0 = performance.now();\n    for (let i = 0; i < N; i++) { const s = await connect1(); await talk(s, i); s.destroy(); }\n    const noPool = performance.now() - t0;\n    const s = await connect1();\n    await talk(s, \"warm\");           // 预热付一次 AUTH，等价于池里的热连接\n    t0 = performance.now();\n    for (let i = 0; i < N; i++) await talk(s, i);\n    const reuse = performance.now() - t0;\n    s.destroy(); server.close();\n    console.log(\"[OK] noPool perOp \" + (noPool / N).toFixed(2) + \"ms qps \" + Math.round(N * 1000 / noPool));\n    console.log(\"[OK] reuse  perOp \" + (reuse / N).toFixed(2) + \"ms qps \" + Math.round(N * 1000 / reuse));\n    console.log(\"[OK] speedup x\" + (noPool / reuse).toFixed(1));\n    process.exit(0);\n  })();\n});",
+      "codeLang": "javascript",
+      "tips": [
+        "回环实测：TCP 建连约 0.54ms，贵的是每条新连接重付的认证/TLS 等待——复用后 QPS 从 111 到 474，提速 4.3 倍",
+        "跨机房按 RTT 放大：5ms RTT 时单次建连加 15~25ms，单线程建连上限每秒 40~60 条",
+        "打爆 max_connections 的是并发建连峰值：400 突刺实跑 granted 330、rejected 70，第 331 条起直接 Too many connections",
+        "复用还省数据库侧会话建立成本，QPS 提升大于省 RTT 的直觉"
+      ],
+      "pitfalls": [
+        "把「每请求建连」当成连接配置写法：等价于没有池，QPS 封死在几十，高峰先把数据库连接打爆",
+        "只测平均不测峰值：高峰的并发建连才是顶爆 max_connections 的时刻，均值看不出来",
+        "把 Too many connections 当负载高去扩容：建连策略问题，加实例只会让乘法账更糟"
+      ]
+    },
+    {
+      "title": "池参数的机制：minIdle/maxSize/idleTimeout/acquireTimeout 与 3x100 的乘法账",
+      "body": "四个旋钮各管一段。minIdle 是预热保底：启动就建好 N 条，第一波请求不用集体付建连账。maxSize 是池的天花板，也是打爆数据库的乘法因子：**3 个应用实例各配 maxSize=100，总计 300 条**，数据库 max_connections=330 只剩 30 条余量——迁移工具要 40 条，账面就是 granted 30、rejected 10，批处理被拒、DBA 连不上，正常流量跟着遭殃。总账公式：**所有实例的 maxSize 之和 ≤ 数据库 max_connections 的 70~80%**。这个参数必须按「实例数 × maxSize」审，单实例压测通过不代表多实例安全——3×100=300 的乘法账没算，是上线后最常见的爆雷方式。回环实跑（分批 25 个、保持连接）：400 个建连突刺里 **granted 330、rejected 70**，第 331 条起的报错就是 Too many connections。\n\nidleTimeout 管空闲回收：太短会把池退化回「每请求建连」，上一节省下的账全吐回去；太长则连接占着数据库会话名额不放，白吃 max_connections。常见取值 60~300s，并配 minIdle 保底。\n\nacquireTimeout 管等待：它必须大于「池满后的最长排队时间」，不是越小越快。实跑一个池=2、查询 100ms、30 并发的模拟：**acquireTimeout=25ms 时 served 2、FAIL 28**——28 个请求在 109ms 内成批失败，而它们本可在 1.4s 内全部拿到连接（at=1500ms 时 served 28、FAIL 2、最大等待 1430ms）。这就是错误风暴：不是负载扛不住，是超时参数比正常排队时间还短，池稍一紧张就把等待中的请求成批杀掉。",
+      "code": "// E2: maxSize 乘法账 + 400 并发建连打爆 max_connections=330\nconst net = require(\"net\");\nconst MAXC = 330, TOTAL = 400, BATCH = 25;\nconsole.log(\"[OK] 3 instances x maxSize100 = 300, dbMax \" + MAXC + \", headroom \" + (MAXC - 300));\nconsole.log(\"[OK] migration needs 40 -> granted 30 rejected 10\");\nlet cur = 0, granted = 0, rejected = 0;\nconst held = [];\nconst server = net.createServer(sock => {\n  if (cur >= MAXC) { rejected++; sock.write(\"ERR Too many connections\\n\"); sock.destroy(); return; }\n  cur++; granted++; held.push(sock); sock.write(\"WELCOME\\n\");\n  sock.on(\"error\", () => {});\n});\nserver.listen(0, \"127.0.0.1\", () => {\n  const port = server.address().port;\n  const attempt = tries => new Promise(res => {\n    const s = net.connect(port, \"127.0.0.1\");\n    s.setNoDelay(true);\n    s.once(\"data\", d => {\n      if (d.toString().startsWith(\"WELCOME\")) { held.push(s); res(true); }\n      else { s.destroy(); res(false); }\n    });\n    s.once(\"error\", () => {\n      if (tries > 0) setTimeout(() => attempt(tries - 1).then(res), 10);\n      else res(false);\n    });\n  });\n  let i = 0;\n  const step = () => {\n    if (i >= TOTAL) {\n      console.log(\"[OK] burst \" + TOTAL + \" vs max \" + MAXC + \" -> granted \" + granted + \" rejected \" + rejected);\n      for (const s of held) s.destroy();\n      server.close(); process.exit(0);\n    }\n    const b = [];\n    for (let k = 0; k < BATCH && i < TOTAL; k++, i++) b.push(attempt(3));\n    Promise.all(b).then(() => setTimeout(step, 3));\n  };\n  step();\n});",
+      "codeLang": "javascript",
+      "tips": [
+        "总账公式：所有实例的 maxSize 之和不超过 max_connections 的 70~80%，3×100=300 对 330 只剩 30 条余量",
+        "acquireTimeout 必须大于池满后的最长排队时间：实跑 25ms 时 28/30 失败，1500ms 时 28/30 成功",
+        "idleTimeout 常取 60~300s 并留 minIdle 保底，太短退化回每请求建连"
+      ],
+      "pitfalls": [
+        "单实例压测通过就上线多实例：3 实例 × maxSize100 = 300 的乘法账没算，迁移工具一来全站排队",
+        "acquireTimeout 配成 1~5ms 求快速失败：池稍忙就成批报错，这是错误风暴不是背压",
+        "忘了迁移工具/批处理/DBA 也占连接：300+40 顶满 330，正常流量跟着遭殃"
+      ]
+    },
+    {
+      "title": "等待队列与背压：fail-fast 还是 block、队列长度与内存/延迟的账",
+      "body": "池耗尽时只有两种策略：block（请求进等待队列排队）和 fail-fast（acquireTimeout 到点立刻失败退回上游）。两种模式的账要分开算。block 的账：队列长度 L、单请求耗时 T、池大小 P，**队尾延迟 ≈ L×T/P**——队列 100 个、每查询 100ms、池 2 条，队尾要多等 100×100/2 = **+5000ms**；实跑（池=2、查询 100ms、30 并发）block 模式 **served 30、FAIL 0、最大等待 1528ms、总时长 1637ms**。队列无界时内存跟着涨：1000 个挂起请求各带 300KB 请求体与事务上下文，就是约 **293MB 堆内存**——Node 默认堆被吃穿就是 OOM。\n\nfail-fast 的账：实跑同场景 **acquireTimeout=25ms 时 served 2、FAIL 28、最大等待 0ms、总时长 104ms**——放行的 2 个很快完成，其余 28 个立刻拿到错误，上游可以限流、降级、重试，系统保住处理能力。对比一目了然：同样 30 并发，block 全部成功但队尾等 1.5s；fail-fast 100ms 内结束但 28 个失败。\n\n选型不是二选一：面向用户的读接口偏向 fail-fast + 上游重试（短峰被吸收，长峰明确报错）；内部批处理偏向 block + 大 acquireTimeout（任务可以慢，不能丢）；折中是**有界等待队列 + acquireTimeout**——短峰排队、长峰快速失败，队列长度上限就是内存上界。监控上，等待队列长度是雪崩前最敏感的指标：它先于超时、先于错误增长。",
+      "code": "// E3: 池耗尽时 block（排队） vs fail-fast（acquireTimeout 到点即败）\n// POOL=2, QUERY=100ms, 30 并发；waiters 是等待队列\nconst wait = ms => new Promise(r => setTimeout(r, ms));\nconst POOL = 2, QUERY = 100, REQ = 30;\nlet idle = POOL;\nconst waiters = [];\nfunction acquire(at) {\n  if (idle > 0) { idle--; return Promise.resolve(true); }\n  return new Promise(res => {\n    const timer = setTimeout(() => {\n      const k = waiters.indexOf(w); if (k >= 0) waiters.splice(k, 1);\n      res(false);                    // acquireTimeout 到点：快速失败\n    }, at);\n    const w = () => { clearTimeout(timer); res(true); };\n    waiters.push(w);\n  });\n}\nfunction release() { const w = waiters.shift(); if (w) w(); else idle++; }\nasync function mode(at, label) {\n  idle = POOL; waiters.length = 0;\n  let fail = 0; const waits = [];\n  const t0 = Date.now();\n  await Promise.all(Array.from({ length: REQ }, async () => {\n    const s = Date.now();\n    const ok = await acquire(at);\n    if (!ok) { fail++; return; }\n    waits.push(Date.now() - s);\n    await wait(QUERY);\n    release();\n  }));\n  waits.sort((a, b) => a - b);\n  console.log(label + \" at=\" + at + \"ms served \" + (REQ - fail) + \" FAIL \" + fail +\n    \" maxWait \" + (waits.length ? waits[waits.length - 1] : 0) + \"ms makespan \" + (Date.now() - t0) + \"ms\");\n}\n(async () => {\n  await mode(60000, \"block   \");\n  await mode(25, \"failfast\");\n  console.log(\"[OK] queue math: 100 queued x 100ms / pool 2 -> tail +5000ms\");\n  process.exit(0);\n})();",
+      "codeLang": "javascript",
+      "tips": [
+        "队尾延迟 ≈ 队列长度 × 单请求耗时 / maxSize：100×100ms/2 = +5000ms，先算这笔账再定队列上限",
+        "fail-fast 必须配上游重试与限流才有意义，否则只是把错误甩给用户",
+        "等待队列长度是雪崩前最敏感的指标：它先于超时和错误增长，要单独监控",
+        "折中方案是有界等待队列 + acquireTimeout：短峰排队、长峰快速失败"
+      ],
+      "pitfalls": [
+        "用无界队列兜底高峰：1000 个挂起请求 × 300KB ≈ 293MB 堆内存，Node 默认堆直接 OOM",
+        "把 fail-fast 的 503 直接透给用户而不重试：短峰被放大成用户可见故障",
+        "以为把 maxSize 调大就不用排队：瓶颈在查询本身时，加连接只加争锁不加吞吐"
+      ]
+    },
+    {
+      "title": "连接泄漏：忘记 release 后池如何慢慢耗尽、为什么必须 finally",
+      "body": "泄漏的机制是借出登记「只进不出」：连接被借走后没有归还路径，可用连接单调减少，池缓慢死掉。最常见的触发点不是漏写 release，而是**查询抛错的那条路径跳过了归还**——正常请求归还、失败请求直接 return。回环实跑（maxSize=10、acquireTimeout=50ms、20 个请求，其中前 10 个必然业务失败如唯一键冲突）：BUGGY 版（错误路径不归还）**ok=0、fast500=10、timeout500=10、idleLeft=0、stuckOut=10，第 11 个请求起全部超时**；FIXED 版（finally 归还）面对同样的业务失败 **ok=10、timeout500=0、idleLeft=10、stuckOut=0**。注意信号特征：BUGGY 版数据库侧连接其实全在（只是登记在「借出」里没回来），空闲 0、等待队列只增不减、重启进程立刻恢复——这三条是线上判泄漏的标准指纹。\n\n为什么容易发生：代码评审只看「正常路径有没有归还」，而 release 写在 try 末尾时，任何一条 throw / 提前 return 都绕过它；每来一个必败业务（唯一键冲突、超时、反序列化失败），池就永久少一条，泄漏速度与业务失败率成正比——所以「偶发报错几天后整站 500」是它的典型时间线。\n\n根治只有一个：**release 放进 finally**，成功、失败、超时三条路径都必经归还。再加两道兜底：借出超过 N 秒强制回收并告警（把泄漏从静默变成日志），归还时探活（防数据库重启后把死连接放回池里，那会变成另一种全量报错）。",
+      "code": "// E4: 错误路径忘记 release -> 池耗尽；finally 归还后同样流量全量恢复\nconst wait = ms => new Promise(r => setTimeout(r, ms));\nconst MAX = 10, ACQ = 50, QUERY = 2, BIZ_FAIL = 10;\nasync function run(buggy, label) {\n  let idle = MAX, out = 0, okN = 0, fast500 = 0, timeout500 = 0, firstTO = -1;\n  for (let i = 1; i <= 20; i++) {\n    const t0 = Date.now();\n    while (idle === 0 && Date.now() - t0 < ACQ) await wait(1);   // acquireTimeout=50ms\n    if (idle === 0) { timeout500++; if (firstTO < 0) firstTO = i; continue; }\n    idle--; out++;                                               // 借出\n    try {\n      await wait(QUERY);\n      if (i <= BIZ_FAIL) throw new Error(\"dup-key\");             // 前 10 个必然业务失败\n      okN++;\n    } catch (e) {\n      fast500++;\n      if (buggy) continue;                                       // BUGGY：错误路径不归还\n    }\n    idle++; out--;                                               // 归还（FIXED 走这里）\n  }\n  console.log(label + \" ok=\" + okN + \" fast500=\" + fast500 + \" timeout500=\" + timeout500 +\n    \" idleLeft=\" + idle + \" stuckOut=\" + out + \" firstTimeoutAt=\" + (firstTO < 0 ? \"-\" : firstTO));\n}\n(async () => {\n  await run(true, \"BUGGY\");\n  await run(false, \"FIXED\");\n  process.exit(0);\n})();",
+      "codeLang": "javascript",
+      "tips": [
+        "泄漏指纹三条：borrowed 只增不减、空闲连接单调降到 0、重启进程立刻恢复",
+        "release 放 finally 是唯一根治：成功/失败/超时三条路径都必经归还",
+        "兜底两件套：借出超时强制回收并告警 + 归还前探活，防死连接回池"
+      ],
+      "pitfalls": [
+        "release 写在 try 末尾：任何 throw/提前 return 都绕过它，每来一个必败业务池就永久少一条",
+        "把「连接还在数据库侧」当成没泄漏：连接活着但登记在借出里没回来，等于泄漏",
+        "归还前对连接再做异步操作：归还后连接被下一个请求借走，会话状态串线"
+      ]
+    },
+    {
+      "title": "参数协同与容量观：maxSize 的上限来自数据库而不是应用并发",
+      "body": "这四个参数不是并列的调优项，而是同一条生命线上的四道闸门，错一个的后果形态完全不同。minIdle/maxSize 决定「池里有多少」：minIdle 保证低谷不空（第一波请求不付建连账），maxSize 决定峰值能借多少、也决定数据库侧被占多少——它是唯一向外打的参数，必须与实例数一起审。idleTimeout 决定「闲置连接活多久」：它的反面是每请求建连的退化——实跑里复用把 QPS 从 111 拉到 474，idleTimeout 配成 1s 的低谷期等于把这笔收益按秒吐回去；但它也不能无限长，连接白占数据库会话内存。acquireTimeout 决定「拿不到时等多久」：它定义系统的失败语义——配 25ms 时 30 并发里 28 个失败（错误风暴），配 1500ms 时 28 个成功（排队但存活），参数差 60 倍，结局差 28 个请求。\n\n参数之间的耦合比单项取值更重要：maxSize 上调会同时抬高数据库占用与峰值吞吐，但也会拉长池满时的等待（等 100 条连接轮转比等 10 条慢），acquireTimeout 必须跟着重估；minIdle 常配成 maxSize 的 1/4~1/2，让「借光」成为压力信号而不是常态。\n\n反直觉的一条：池不是越大越好。maxSize 超过数据库的处理能力后，多出来的连接只会互相争锁与 CPU——30 并发、池 2 的 block 模式总时长 1637ms，把池加到 30 并不会变成 100ms，因为瓶颈在查询本身。maxSize 的正确上限来自数据库的容量（CPU、锁、内存），不是应用的并发数。",
+      "tips": [
+        "maxSize 是唯一向外打的参数：它同时决定峰值吞吐、池满等待时长与数据库占用，三者必须一起审",
+        "参数要成组估：maxSize 上调后 acquireTimeout 要跟着重估，minIdle 常配 maxSize 的 1/4~1/2",
+        "maxSize 的正确上限来自数据库容量（CPU/锁/内存），不是应用并发数",
+        "idleTimeout 配得过短等于退化回每请求建连：复用带来的 4.3 倍 QPS 会按秒吐回去"
+      ],
+      "pitfalls": [
+        "把四个参数当独立旋钮各调各的：改 maxSize 不重估 acquireTimeout，错误风暴换了个参数名重来",
+        "以为池越大越快：maxSize 超过数据库处理能力后只加争锁不加吞吐",
+        "低谷期 idleTimeout 太长：连接白占数据库会话名额，挤占真正需要的连接"
+      ]
+    }
+  ]
+}

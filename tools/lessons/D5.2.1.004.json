@@ -1,0 +1,97 @@
+{
+  "kp_id": "D5.2.1.004",
+  "title": "主从与哨兵",
+  "sections": [
+    {
+      "title": "概念：主从与哨兵是什么、由哪几部分组成",
+      "body": "先看可判定的后果：主库挂掉不是等运维救火，而是等一个可计算的时间窗——恢复时间约等于 down-after-milliseconds（判定下线）加哨兵选举（秒级）加提升从库（秒级）再加客户端感知（百毫秒级），down-after=5s 的典型配置全程约 6.2 秒；丢多少数据由复制延迟决定，异步复制下主库宕机瞬间尚未同步给从库的最后几十毫秒写入会丢，写速越高窗口内丢的条数越多。最小构成五件套：一台主库（唯一接受写）、N 台从库（只读加复制）、复制流（PSYNC 握手、offset、repl-backlog 积压缓冲区）、至少 3 个哨兵（监控、SDOWN/ODOWN 判定、选 leader、提新主）、通知通道（pub/sub 的 +switch-master 事件加客户端重连逻辑）。哨兵选 3 或 5 个奇数的原因：判定与选举都要多数派，偶数个在平票时多花一轮；哨兵是独立进程，与主库同机部署时机器一挂哨兵跟着挂，所以生产上哨兵要分散在不同机器甚至不同可用区。两条边界要先钉死：复制不等于备份——DELETE 误删会照样同步到每台从库，救数据只能靠 RDB/AOF 快照；哨兵不等于集群——它只解决高可用，不分片不扩容，写容量仍是单主上限。通知通道如果不通，客户端最多等下一个轮询周期才知道换主了——这段盲区就是后文错误现场一的来源。最小例子用具体数字走一遍：T+0 主进程被杀、T+5.0s 主观下线、T+5.1s 客观下线并选出 leader、T+5.5s 挑出 offset 最大的从库、T+6.0s 新主可写、T+6.2s 客户端收到 +switch-master 重连恢复——全程 6.2 秒，宕机前最后约 30ms 的写入丢失。",
+      "tips": [
+        "把恢复时间与丢失窗口当成两个可计算参数：恢复约等于 down-after 加选举加提升，丢失约等于复制延迟乘写速",
+        "哨兵至少 3 个且分散部署，quorum 才凑得出多数派；偶数个平票要多花一轮",
+        "复制流与通知通道的核心都是状态：offset 数字与 +switch-master 事件，客户端逻辑要围绕它们写"
+      ],
+      "pitfalls": [
+        "把复制当备份：误删会同步到每台从库，救数据只能靠快照",
+        "把哨兵当集群：不分片，写容量与吞吐仍是单主上限"
+      ],
+      "code": null,
+      "codeLang": "text"
+    },
+    {
+      "title": "主从复制的机制闭环：全量同步、增量同步与积压缓冲区",
+      "body": "主从复制是一条闭环，分全量与增量两种模式，走哪条由一个条件决定：从库手里的 offset 还能不能对上主库的账。全量同步发生在两种时刻——从库第一次连主（发 PSYNC ? -1），或断线重连后 offset 已滑出主库的 repl-backlog 环形缓冲区：主库执行 bgsave 生成 RDB 发过去，期间新写入命令先进复制缓冲区，从库加载完 RDB 再回放这段缓冲，闭环是「快照 + 快照期间的增量」。增量同步发生在断线重连且 offset 仍在积压区窗口内：从库带着 replid 和 offset 发 PSYNC，主库回 +CONTINUE，只补发断线期间的命令，毫秒级恢复。积压区是固定内存的环形缓冲区，写满就从头覆盖最老的命令——这就是「断线越久越要全量」的物理原因。实跑模拟（node 计算模型，写速 200KB/s、数据集 2GB）：backlog=1MB 时临界断线时长约 5.1 秒——断线 3 秒漂移 600KB 走增量、约 14.6ms 恢复；断线 8 秒漂移 1.6MB 已出窗，退全量，按 2GB 数据集算 bgsave 10.2s + 传输 20.5s + 加载 20.5s 约等于 51.2 秒；backlog 改 32MB 后同样的 8 秒闪断仍走增量，只补 1.6MB、39ms 恢复。还有一层容易漏：每个主库有自己的 replid，主库重启后 replid 变化，从库即使 offset 对得上也走全量；哨兵切换后新主会继承旧主的 replid2，其余从库重连新主时才可能部分重同步。结论：能不能续传完全由 offset 是否落在积压区决定，积压区大小就是断线容错的预算。",
+      "tips": [
+        "续传与否只看一个条件：offset 是否落在 repl-backlog 窗口内，窗口等于 backlog 除以写速率",
+        "积压区按「写速率乘最长可容忍断线」来估，默认 1MB 在写密集场景远不够",
+        "主库重启后 replid 变化，所有从库必走全量，滚动重启要一台一台来"
+      ],
+      "pitfalls": [
+        "断线稍长就退全量：bgsave 加 RDB 传输瞬间吃满主库 CPU 与带宽",
+        "只盯着从库断线，忘了主库重启同样触发全量风暴"
+      ],
+      "code": "// 实跑模拟：主从复制闭环（PSYNC/offset/repl-backlog），模型计算，未连接真实 Redis\n// 模型：主库写速 200KB/s；backlog 默认 1MB / 调优 32MB；数据集 2GB\n// 全量同步成本 = bgsave(200MB/s) + RDB 传输(100MB/s) + 从库加载(100MB/s)；增量回放 40MB/s\nconst KB = 1024, MB = KB * 1024;\nconst RATE = 200 * KB, DATASET = 2 * 1024 * MB;\nconst REPLAY = 40 * MB, BGSAVE = 200 * MB, XFER = 100 * MB, LOAD = 100 * MB;\n\nfunction fullSyncSec() {\n  return DATASET / BGSAVE + DATASET / XFER + DATASET / LOAD;\n}\n// 断线 d 秒后重连能否续传：offset 漂移 = 写速 x 断线时长，漂移塞得进 backlog 就增量回放\nfunction reconnect(dsec, backlog) {\n  const drift = Math.round(RATE * dsec);\n  if (drift <= backlog) {\n    return { mode: \"PSYNC +CONTINUE (增量)\", drift, recovery: (drift / REPLAY * 1000).toFixed(1) + \"ms\" };\n  }\n  return { mode: \"FULLSYNC (全量)\", drift, recovery: fullSyncSec().toFixed(1) + \"s\" };\n}\n\nconsole.log(\"[OK] 全量同步成本 = bgsave \" + (DATASET / BGSAVE).toFixed(1) + \"s + 传输 \" + (DATASET / XFER).toFixed(1) + \"s + 加载 \" + (DATASET / LOAD).toFixed(1) + \"s = \" + fullSyncSec().toFixed(1) + \"s\");\nfor (const [bl, name] of [[1 * MB, \"backlog=1MB (默认)\"], [32 * MB, \"backlog=32MB (调优)\"]]) {\n  console.log(\"-- \" + name);\n  for (const d of [1, 3, 5.2, 8, 15]) {\n    const r = reconnect(d, bl);\n    console.log(\"   断线 \" + d + \"s 漂移 \" + (r.drift / KB).toFixed(0) + \"KB -> \" + r.mode + \" 恢复 \" + r.recovery);\n  }\n}\nconsole.log(\"[OK] backlog=1MB 临界断线 = \" + (MB / RATE).toFixed(1) + \"s（200KB/s 下 1MB 就是全部窗口）\");\nconsole.log(\"[OK] 3 台从库各断线 8s：全量共传 RDB 3x2048MB=\" + (3 * DATASET / 1073741824).toFixed(1) + \"GB；增量只补 3x1600KB\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "复制延迟的账：写后立即读为什么会读到旧值",
+      "body": "主写从读的架构下，写入发生在主库，复制到从库要过两道工序：网络传输加从库单线程回放。这段窗口内读从库拿到的都是旧值——这就是最终一致窗口，典型 1~50ms，从库回放大 key 或机器抖动时会拉长到秒级。为什么窗口难以消灭：复制是异步的，主库执行完写命令不等从库确认就返回客户端——这是性能与一致性的交换，把复制改成同步等价于每次写加一次跨机往返；而且从库回放是单线程的，主库 10 秒的写洪峰从库可能要 15 秒才能回放完，延迟不是均匀分布，而是在洪峰之后集中出现。复现路径很直白：T0 写主库版本 v2，T0+10ms 读从库——从库才回放到 v1，拿到旧值，业务表现就是「下单成功但查不到订单」。实跑模拟（node 计算模型，复制延迟 30ms、1000 次写）：写后 5ms 读从库，1000 次全部读到旧值；把读放宽到 35ms 则 0 次旧值——窗口边界清晰可见。规避两条路：一是读己之写，用户刚写完立刻读自己数据的场景强制读主库，模拟里 1000 次全部命中新值；二是 consistency token，写入时主库返回一个版本号（复制 offset），读从库时带上 token，从库进度没追上就转读主库——模拟里 5ms 读时 1000 次全部转读主库、0 次旧值，35ms 读时 0 次转读、0 次旧值：门控只在窗口内花主库流量。窗口大小可以用 INFO replication 里 master_repl_offset 与从库 offset 的差值实时观测。",
+      "tips": [
+        "最终一致窗口用 INFO replication 的 master_repl_offset 与从库 offset 差值实时观测",
+        "读己之写两条路：短窗口强制读主，或写入返回 offset 做 consistency token 门控",
+        "从库回放大 key 时延迟秒级飙升，窗口跟着拉长，压测要用真实负载"
+      ],
+      "pitfalls": [
+        "写后立即读从库判存在性，读到旧值引发重复下单",
+        "以为「最终一致」很快生效，把毫秒级窗口当成零"
+      ],
+      "code": "// 实跑模拟：主写从读下的读己之写（模型计算，未连接真实 Redis）\n// 模型：每次写的复制延迟 = 网络+回放 = 30ms；客户端写完 r 毫秒后读从库\n// 从库进度：r < 30ms 时该写还没回放 -> 读到旧值；consistency token = 主库写完返回的复制 offset\nconst LAG = 30, N = 1000;\n\nfunction run(mode, readDelayMs) {\n  let stale = 0, routed = 0;\n  for (let i = 1; i <= N; i++) {\n    const token = i;                          // 第 i 次写返回的 offset（token）\n    const replApplied = readDelayMs >= LAG ? i : i - 1;  // 从库回放进度\n    if (mode === \"replica\") {\n      if (replApplied < token) stale++;       // 从库滞后 -> 读到旧值\n    } else if (mode === \"token\") {\n      if (replApplied < token) routed++;      // token 未追上 -> 转读主库\n    }                                          // mode=master: 永远读最新\n  }\n  return { stale, routed };\n}\n\nconsole.log(\"[OK] 模型: 复制延迟 30ms, \" + N + \" 次写, 每次写后立即读\");\nconsole.log(\"读从库延迟 5ms  -> 旧值 \" + run(\"replica\", 5).stale + \"/\" + N + \"（全旧值）\");\nconsole.log(\"读从库延迟 35ms -> 旧值 \" + run(\"replica\", 35).stale + \"/\" + N + \"（出窗，全新值）\");\nconsole.log(\"token 门控 5ms  -> 转读主库 \" + run(\"token\", 5).routed + \" 次, 旧值 \" + run(\"token\", 5).stale);\nconsole.log(\"直接读主库 0ms  -> 旧值 \" + run(\"master\", 0).stale);\nconsole.log(\"[OK] 窗口边界 = 复制延迟 30ms: 窗口内全旧值，窗外全新值；token 把「赌窗口」变成「查进度」\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "哨兵的故障转移时序：从 SDOWN 到客户端恢复",
+      "body": "故障转移是一条固定时序链，每一步都挂着超时参数。第一步主观下线（SDOWN）：单个哨兵 ping 主库超过 down-after-milliseconds 没回应，自己先标记「我觉得挂了」。第二步客观下线（ODOWN）：它去问其他哨兵，达到 quorum 多数派也认为下线，升级为「大家都觉得挂了」——这一步是防误判的关键：网络分区里哨兵 ping 不通主库不代表主库真挂，多数派确认把「个别哨兵的网络抖动」挡在门外；注意 quorum 只是宣布 ODOWN 的门槛，真正的 leader 选举仍要拿到多数哨兵的选票——哨兵 3 个、quorum=2 时挂掉 1 个仍能切换，挂掉 2 个才瘫痪。第三步选 leader：哨兵之间走 Raft 式投票（term 递增、先到先得），拿到多数票的哨兵主持切换。第四步挑新主：按从库优先级、复制 offset、runid 依次比较——优先级 replica-priority 相同才看 offset，数据最全的从库上位，设为 0 表示永不参与提升。第五步通知：改写配置、pub/sub 发布 +switch-master，客户端收到后重连新主。实跑模拟 down-after=5000ms 的一次完整时间线：T+5.00s SDOWN、T+5.10s ODOWN、T+5.40s leader 选出、T+5.50s 挑中 offset 最大的从库、T+6.00s 新主可写、T+6.20s 通知送达客户端——全程约 6.20 秒；把 down-after 改成 15000ms，时间线整体右移 10 秒，全程 16.20s，检测占掉大头。failover-timeout（默认 180s）是整场切换的兜底上限，超时后允许重试或放弃；down-after 调小发现快但网络抖动时容易误切，要按真实抖动留裕量。",
+      "tips": [
+        "down-after 是第一道阀门：调小发现快但易误切，按真实网络抖动留裕量",
+        "挑新主顺序是优先级、offset、runid 依次比较，replica-priority=0 永不提升",
+        "failover-timeout 是整场切换兜底上限，超时后允许重试或放弃"
+      ],
+      "pitfalls": [
+        "两节点哨兵加 quorum=2，一台挂了就凑不齐多数派，切换永远做不完",
+        "客户端不订阅 +switch-master，切换后仍连旧主"
+      ],
+      "code": "// 实跑模拟：哨兵故障转移完整时间线（模型计算，未连接真实 Redis）\n// 参数：哨兵每 1s 独立 ping 一次主库；ODOWN/选举/提升/通知各步耗时取典型固定值\nfunction timeline(downAfter) {\n  const ev = [], ping = 1000;\n  // 主观下线：最早可发现时间 = downAfter 向上取整到 ping 周期\n  const sdown = Math.ceil(downAfter / ping) * ping;\n  ev.push([sdown, \"SDOWN sentinel-1 主观判定主库下线 (down-after=\" + downAfter + \"ms)\"]);\n  ev.push([sdown + 100, \"ODOWN 询问 2 个同伴, quorum=2 全部同意 -> 客观下线\"]);\n  ev.push([sdown + 400, \"leader 选举 term+1, 先到先得拿到 2/3 票\"]);\n  ev.push([sdown + 500, \"挑新主: 从库0(pri=95,off=900) 从库1(pri=100,off=1200) -> 从库1 胜出\"]);\n  ev.push([sdown + 1000, \"从库1 回放至 offset 1200, 提升为新主, 可写\"]);\n  ev.push([sdown + 1200, \"+switch-master 发布, 客户端重连, 服务恢复\"]);\n  return { ev, total: sdown + 1200 };\n}\nfor (const da of [5000, 15000]) {\n  const t = timeline(da);\n  console.log(\"-- down-after=\" + da + \"ms\");\n  for (const [ms, msg] of t.ev) console.log(\"   T+\" + (ms / 1000).toFixed(2) + \"s  \" + msg);\n  console.log(\"   全程恢复 \" + (t.total / 1000).toFixed(2) + \"s\");\n}\nconsole.log(\"[OK] down-after 5s->15s 整条时间线右移 10s: 检测占掉恢复时间的大头\");\nconsole.log(\"[OK] failover-timeout(默认 180s) 是整场切换兜底；超时后允许重试或放弃\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "脑裂的机制与防护：分区期间的写入与恢复后的丢失",
+      "body": "主从之间网络分区时会出现脑裂：旧主还活着，客户端到旧主的链路正常，但旧主连不上从库和哨兵。哨兵从自己那侧看主库——ping 得通就不判下线；一旦判死并提升某台从库为新主，客户端仍在往旧主写的那些数据就危险了：分区恢复后旧主尝试与新主握手，发现自己的 replid 对不上新主的账，以从库身份对新主做全量同步，本地数据被新主的 RDB 覆盖——分区期间接受的写入全部丢弃。防护配置是 min-slaves-to-write 与 min-slaves-max-lag（新版更名为 min-replicas-to-write / min-replicas-max-lag）：主库必须至少有 N 个从库且延迟小于 M 秒才接受写，否则拒绝写入并报错。实跑模拟 10 秒分区、写速 10 条/秒：无防护时旧主接受全部 101 条写入、恢复后 101 条全丢；开 min-slaves-to-write=1、max-lag=5s 时，最后一次从库确认停在 T+0，T+5s 起旧主拒绝写入——接受 51 条（从库从没收到，恢复后仍丢）、拒绝 50 条（客户端拿到显式报错，转连新主重试成功）；max-lag 改 1s 则接受 11 条、拒绝 90 条。这笔账的本质是可用性换一致性：丢失窗口从「整个分区时长」压到「max-lag 秒」，代价是分区期间旧主不可写。最常见的坑是以为开了防护就零丢失——分区头几秒的写入照样丢，只是窗口有界、失败从静默变成显式。",
+      "tips": [
+        "min-slaves-to-write 与 max-lag 把丢失窗口压到 max-lag 秒内，代价是分区期间旧主拒写",
+        "写失败显式报错好过静默丢数：报错可重试可补偿，静默丢不可逆",
+        "给客户端配「写失败转新主重试」，防护期被拒的写才有落点"
+      ],
+      "pitfalls": [
+        "以为开了 min-slaves 就零丢失：分区头几秒的写入仍会丢，只是窗口有界",
+        "客户端不处理写失败，被拒的写没有落到新主"
+      ],
+      "code": "// 实跑模拟：脑裂分区期间两种配置的写入数与丢失数（模型计算，未连接真实 Redis）\n// 模型：分区持续 10s，客户端持续以 10 条/s 写旧主；从库最后一次 ACK 停在分区开始 T=0\n// min-slaves-to-write=1 + min-slaves-max-lag=M: 超过 M 秒没有从库 ACK, 旧主拒绝写入\nfunction splitbrain(protect, maxLagSec) {\n  const dur = 10, rate = 10, lastAck = 0;\n  let accepted = 0, rejected = 0;\n  for (let s = 0; s < dur; s += 0.1) {\n    const allow = !protect || (s - lastAck) <= maxLagSec;\n    if (allow) accepted += rate * 0.1; else rejected += rate * 0.1;\n  }\n  accepted = Math.round(accepted); rejected = Math.round(rejected);\n  return { accepted, rejected, lost: accepted };  // 和好降级后全量同步，接受过的写全部丢弃\n}\nconsole.log(\"[OK] 分区 10s, 10 条/s, 客户端不换主不处理写错误\");\nfor (const [p, m, name] of [\n  [false, 0, \"无防护\"],\n  [true, 5, \"min-slaves-to-write=1 max-lag=5s\"],\n  [true, 1, \"min-slaves-to-write=1 max-lag=1s\"],\n]) {\n  const r = splitbrain(p, m);\n  console.log(\"-- \" + name + \" -> 接受 \" + r.accepted + \"（和好全丢 \" + r.lost + \"）拒绝 \" + r.rejected + \"（显式报错，可对新主重试）\");\n}\nconsole.log(\"[OK] 防护把丢失窗口从「整个 10s」压到「max-lag 秒」；代价是分区期间写入被拒（可用性换一致性）\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "三个真实错误现场：连旧主、小积压区、强一致读从",
+      "body": "错误一：主从切换后客户端还连旧主写入。形态：通知未到达或客户端连接池缓存了旧主地址，写操作继续打到旧主。实跑模拟（写速 10 条/秒，旧主在 T+1s 被降级为只读从库）：订阅 +switch-master 的客户端 0.5s 内学到新地址，丢 5 条、0 报错；每 3s 轮询配置的客户端丢 10 条、另有 20 条撞上 READONLY 报错；连接池缓存 30s 的客户端丢 10 条、报错 290 条。为什么容易发生：多数客户端 SDK 默认不订阅哨兵事件，连接池又以「不重建连接」为优化目标，两个默认叠起来就是切换后的静默写丢失。规避：订阅 +switch-master、写失败换主重试、连接池不长缓存主地址。错误二：repl-backlog 太小，断线几秒就全量同步，流量洪峰压垮主库。形态：默认积压区 1MB，写速 200KB/s 时断线超过约 5.1 秒 offset 出窗，重连即全量。实跑模拟 3 台从库各断线 8 秒（网络闪断）：全量同步要传 3 乘 2GB 约 6.0GB RDB，主库 bgsave 与传输叠加，CPU 和带宽被打满，断线风暴时连环全量直接雪崩；积压区改 32MB 后同样的闪断走增量，每台只补 1.6MB、3 台合计约 4.7MB。为什么容易发生：默认值太小，而闪断时长不可预测，没人给「断线多少秒会退全量」算过账。规避：积压区按「写速率乘最长可容忍断线」估算，并给全量同步做带宽预算。错误三：读从库做强一致判断。形态：写后立刻读从库判「记录是否存在」，读到旧值导致重复下单、重复注册。实跑模拟复制延迟 30ms、写后 5ms 判存在：1000 次全部误判「不存在」，用户重试引发重复提交；改读主库或用 offset token 门控后 0 次误判。为什么容易发生：「从库读减轻主库压力」被教条化，没人区分「可容忍旧值的读」和「强一致判断的读」。",
+      "tips": [
+        "客户端订阅 +switch-master 且写失败换主重试，把旧主写入窗口压到亚秒",
+        "backlog 按写速乘最长断线估算，全量同步要预留带宽与 CPU 预算",
+        "强一致判断读主库；从库只服务可容忍旧值的读"
+      ],
+      "pitfalls": [
+        "连接池长缓存主地址，切换后写报错成串出现",
+        "断线风暴加小积压区等于连环全量同步雪崩",
+        "拿从库做强一致判断，业务错乱在毫秒窗口内随机出现"
+      ],
+      "code": "// 实跑模拟：三个真实错误现场（模型计算，未连接真实 Redis）\n// 现场一 切换后还写旧主 / 现场二 小 backlog 全量风暴 / 现场三 从库做强一致判断\nfunction err1(learnMs) {\n  const rate = 10, demote = 1000;   // 旧主在 T+1s 被降级为从库、变只读\n  let lost = 0, err = 0;\n  for (let t = 0; t < learnMs; t += 100) {\n    if (t < demote) lost += rate * 0.1; else err += rate * 0.1;\n  }\n  return { lost: Math.round(lost), err: Math.round(err) };\n}\nconsole.log(\"-- 现场一 切换后客户端还连旧主写入 (10 条/s)\");\nconst a1 = err1(500), a2 = err1(3000), a3 = err1(30000);\nconsole.log(\"   订阅 +switch-master 0.5s 学到新地址 -> 丢 \" + a1.lost + \" 条写, 报错 \" + a1.err);\nconsole.log(\"   每 3s 轮询配置                        -> 丢 \" + a2.lost + \" 条写, 报错 \" + a2.err);\nconsole.log(\"   连接池缓存地址 30s                    -> 丢 \" + a3.lost + \" 条写, 报错 \" + a3.err);\n\nconst KB = 1024, MB = KB * 1024;\nfunction err2(backlogMB) {\n  const drift = 8 * 200 * KB, n = 3, rdb = 2048 * MB;   // 3 台从库各断线 8s, 写速 200KB/s\n  const full = drift > backlogMB * MB;\n  return { mode: full ? \"FULLSYNC\" : \"PSYNC\", bytes: full ? n * rdb : n * drift };\n}\nconst b1 = err2(1), b2 = err2(32);\nconsole.log(\"-- 现场二 backlog 太小, 网络闪断触发全量风暴 (3 台从库断线 8s)\");\nconsole.log(\"   backlog=1MB  -> \" + b1.mode + \" RDB 共传 \" + (b1.bytes / 1073741824).toFixed(1) + \"GB, 主库 CPU 与带宽被打满\");\nconsole.log(\"   backlog=32MB -> \" + b2.mode + \" 增量共补 \" + (b2.bytes / MB).toFixed(1) + \"MB, 无感\");\n\nconsole.log(\"-- 现场三 从库做强一致判断: 写后判存在, 复制延迟 30ms, 5ms 后读\");\nconst LAG = 30, RD = 5, N = 1000;\nlet falseNeg = 0;\nfor (let i = 0; i < N; i++) if (RD < LAG) falseNeg++;\nconsole.log(\"   读从库: \" + falseNeg + \"/\" + N + \" 误判不存在 -> 用户重试 -> 重复提交\");\nconsole.log(\"   读主库/token 门控: 0/\" + N + \" 误判（代价是主库多扛读流量）\");",
+      "codeLang": "javascript"
+    }
+  ]
+}

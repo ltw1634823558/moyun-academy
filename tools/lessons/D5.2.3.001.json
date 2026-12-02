@@ -1,0 +1,100 @@
+{
+  "kp_id": "D5.2.3.001",
+  "title": "队列语义",
+  "sections": [
+    {
+      "title": "概念：队列语义是什么、由哪几部分组成",
+      "body": "① 可判定后果：队列语义回答的不是“消息快不快”，而是一个计数问题——在宕机、超时、重启这些故障发生时，一条消息最终被业务执行了几次：0 次、1 次，还是多次。0 次就是丢消息：下单请求进了队列、用户页面提示成功，后台却永远没有这条订单，而且没有任何报错日志指出它丢在哪一步；多次就是重复消息：同一条扣款指令被执行两遍，账户被扣两笔钱。两种后果都能换算成对账指标（缺失订单数、重复扣款笔数），所以语义档位是可以测试、可以验收的工程属性，而不是一句“大概率不会丢”的口头保证。\n\n② 最小构成，五个部件缺一不可：生产者，把业务事件写成消息发出，决定消息内容与分区键；broker，接收并持久化消息的中间层（Kafka、RabbitMQ 都在这一层），它只保证“存下来、按顺序给”，不保证业务只执行一次；offset/ack，消费进度的记账凭证——pull 模型下消费者主动提交 offset，push 模型下消费者处理完回 ack，记账与执行的先后决定丢还是重；消费者，真正执行业务逻辑的一端，幂等能力只能建在这一端；语义档位，至多一次、至少一次、精确一次，由提交顺序与幂等包装共同决定。\n\n③ 边界要划清。其一，队列不等于发布订阅：点对点队列里一条消息只被竞争消费者中的一个处理（user-service 的三个实例抢同一批订单消息），发布订阅里同一条消息广播给每个订阅者各处理一次（风控、积分、短信各自都要这条订单事件）；Kafka 用 consumer group 统一两种形态，RabbitMQ 用 exchange 类型区分。其二，异步不等于削峰：把同步调用改成发消息只是把等待搬进队列，如果消费速率上不去、又没有背压与限流，队列不会消化洪峰，只会把“立刻失败”换成“延迟持续增大、最终堆积压垮 broker”。\n\n④ 最小例子用三个数字。生产者发 100 条订单消息，消费者处理完第 57 条时进程被 kill 一次，重启后继续消费——至多一次丢 43 条（第 58 到 100 条没有任何人处理，且无任何报错）；至少一次丢 0 条、重 1 条（第 58 条重做一次）；精确一次丢 0 条、重 0 条，代价是每条消息多一次幂等键检查或一笔事务开销。后面五节逐层拆解这三个数字是怎么被提交顺序（机制一）、幂等键（机制二）、确认模型（机制三）、分区策略（机制四）逐个决定出来的。",
+      "tips": [
+        "判断语义档位只看一件事：提交 offset 与执行业务谁在前——先提交偏向丢，先执行偏向重。",
+        "把语义写成可验收的指标（宕机一次丢几条、重几条），而不是口头保证；丢消息的监控靠对账任务。",
+        "先分清点对点竞争消费与发布订阅广播，再谈语义——两种形态下“一条消息被执行几次”的答案完全不同。"
+      ],
+      "pitfalls": [
+        "把“用了 Kafka”当成“消息不会丢”——语义由提交顺序和幂等代码决定，与选型无关。",
+        "把异步当削峰——没有背压与限流，队列只是把立刻失败换成延迟爆炸与堆积。",
+        "语义配置全用默认值（auto-commit 开、无幂等键），实际跑的是至多一次却当成至少一次。"
+      ]
+    },
+    {
+      "title": "机制一：投递语义三档——提交 offset 与执行业务的先后，决定丢还是重",
+      "body": "三档语义不是中间件上买来的开关，而是“提交 offset 与执行业务逻辑谁先谁后”的两种排列，再叠加一层幂等或事务包装。至多一次：先提交后处理——宕机时进度已前进、业务没执行，结果只丢不重，适合丢几条无所谓的埋点、日志、指标类数据。至少一次：先处理再提交——宕机时业务已执行、进度没前进，重启后从旧位置重做，结果不丢但重复，这是绝大多数业务的真实落点。精确一次：在至少一次的地基上再加消费幂等（或 Kafka 事务），把“重”也消掉。三档之间没有第四个组合：提交与执行只有先后两种顺序，幂等有或没有两种状态。\n\n中间件自带的 EOS 为什么仍然要求消费端幂等？Kafka 的事务把“消费-处理-生产”打包成一个事务、幂等生产者用 (PID, 序列号) 让 broker 去重，但这两件事的边界都止于 broker 内部的读写：消费位移的提交、下游 topic 的写入。你的业务落库——写 MySQL、扣 Redis 余额——不在任何中间件事务里；broker 侧提交成功、业务侧落库失败时，两边之间没有任何中间件替你保证原子性，“broker 记账成功而业务没执行”的窗口照样存在。所以即使开了 EOS，消费端幂等仍是最后防线；反过来说，普通提交加消费幂等也能在业务侧拼出精确一次的效果——EOS 是省事的路径，不是唯一的路径。\n\n实跑口径说明：下方代码用 Node 纯内存模拟三种语义下的 100 条消息——不连任何 Kafka/RabbitMQ 服务，只把提交位置、执行位置、宕机点三个变量摆进计数模型，宕机点固定在第 58 条消息的处理窗口。输出即概念节的三个数字：批提交的至多一次丢 43 条；逐条提交的至多一次丢 1 条——说明至多一次的丢失量取决于提交粒度；至少一次丢 0 条、重 1 条；精确一次（至少一次加去重）丢 0 重 0，broker 重投的 1 条被幂等吞掉。",
+      "tips": [
+        "九成业务的落点是至少一次加消费幂等，而不是直接上事务。",
+        "矩阵实验要固定宕机点（第几条），不同宕机点的丢/重数量不可比。",
+        "幂等生产者与事务解决的是 broker 内部读写；消费端落库的原子性只能靠消费端自己。"
+      ],
+      "pitfalls": [
+        "用至多一次跑订单扣款类业务——丢的消息没有任何报错，只有对账能发现。",
+        "以为开了 Kafka transactions 就不需要消费端幂等——业务落库不在事务里。",
+        "重试不设上限与退避，把至少一次放大成无限重。"
+      ],
+      "code": "// Node v24, pure in-memory: no Kafka/RabbitMQ involved. Delivery-semantics matrix.\n// 100 messages, the process dies once inside message 58's processing window.\nfunction runDelivery(mode) {\n  const N = 100;\n  let committed = 1;                 // broker view: next offset to read\n  const exec = [];                   // business view: executed attempts\n  const dedup = new Set();           // consumer-side idempotency store\n  if (mode === 'amo-batch') {        // at-most-once: commit the whole batch first, then process\n    committed = N + 1;\n    for (let m = 1; m <= N; m++) { if (m === 58) break; exec.push(m); }\n  } else if (mode === 'amo-msg') {   // at-most-once: commit per message, then process\n    for (let m = 1; m <= N; m++) { committed = m + 1; if (m === 58) break; exec.push(m); }\n  } else if (mode === 'alo') {       // at-least-once: process first, commit after\n    for (let m = 1; m <= N; m++) { exec.push(m); if (m === 58) break; committed = m + 1; }\n  } else {                           // exactly-once: at-least-once + consumer-side dedup\n    for (let m = 1; m <= N; m++) {\n      if (!dedup.has(m)) { dedup.add(m); exec.push(m); }\n      if (m === 58) break;\n      committed = m + 1;\n    }\n  }\n  for (let m = committed; m <= N; m++) {   // restart: broker redelivers from committed\n    if (mode === 'eo') { if (!dedup.has(m)) { dedup.add(m); exec.push(m); } }\n    else exec.push(m);\n  }\n  const c = {}; for (const m of exec) c[m] = (c[m] || 0) + 1;\n  let lost = 0, dup = 0;\n  for (let m = 1; m <= N; m++) { if (!c[m]) lost++; else if (c[m] > 1) dup++; }\n  return { lost, dup };\n}\nconst b = runDelivery('amo-batch'), s = runDelivery('amo-msg');\nconst a = runDelivery('alo'),       e = runDelivery('eo');\nconsole.log('at-most-once  batch-commit-first : lost=' + b.lost + ' dup=' + b.dup);\nconsole.log('at-most-once  commit-per-msg     : lost=' + s.lost + ' dup=' + s.dup);\nconsole.log('at-least-once process-then-commit: lost=' + a.lost + ' dup=' + a.dup);\nconsole.log('exactly-once  alo+dedup          : lost=' + e.lost + ' dup=' + e.dup);\nif (!(b.lost === 43 && a.lost === 0 && a.dup === 1 && e.lost === 0 && e.dup === 0)) {\n  console.log('matrix FAIL'); process.exit(1);\n}\nconsole.log('matrix [OK]');",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制二：重复不可免时，幂等是唯一防线",
+      "body": "既然至少一次必然带来重复——网络超时重试、rebalance、消费重试队列都会把同一条消息投递多次——而重复又不可消除，防线只剩一个：消费端幂等，即同一条消息执行一次和执行多次，业务结果完全相同。工程上有两种实现。一是消息 ID 去重表：处理前先把消息 ID 插入带唯一索引的去重表，插入成功才执行业务，唯一索引冲突说明处理过，直接跳过。二是状态机判重：业务实体带状态字段，消息只允许合法的状态迁移（订单从 CREATED 到 PAID），重复消息因为状态已经迁移而被拒绝。状态机判重省掉一张去重表，还能防住“不同消息 ID、同一个业务动作”的重复——这类重复对消息 ID 去重表是盲的：重试方往往重造一条新消息 ID，去重表放行，扣款照跑第二次。实测：同一条扣款投递 3 次，无幂等扣款 3 次；消息 ID 表挡住同 ID，但对 3 个新 ID 全放行（扣 3 次）；状态机 3 种投法都只扣 1 次。\n\n幂等键的存储与清理窗口：去重数据必须有 TTL 或按天分区清理，窗口长度要盖住最大重复投递跨度——重试次数乘退避间隔，再加 rebalance 最坏耗时，一般取 24 到 72 小时。窗口太短，晚到的重复消息在键被清理后才到达，判重失效；窗口太长，存储白白膨胀。实测账：每天 50 万条消息、每键 120 字节，无 TTL 一年长到 21.9 GB（每天 60 MB）；72 小时 TTL 稳态只有 180 MB。清理窗口不是“以后再说”的运维细节，是幂等设计的一部分——第 6 节错误二给出把它配错之后的静默失效形态。\n\n写入顺序也要较真：必须先写幂等键、判重通过，再执行业务。顺序反了（先业务后写键），宕机窗口里“业务已执行、键还没写入”，重启后这条消息照样重做——幂等在最重要的时刻缺席。存储选型（MySQL 去重表加唯一索引、Redis SETNX 加 TTL）都一样：判重必须在业务事务之内或之前完成，幂等键只存进程内存则重启即失效。",
+      "tips": [
+        "幂等键用消息 ID 加唯一索引兜底，插入成功才执行业务；冲突即跳过。",
+        "状态机判重还能防“不同消息 ID、同一业务动作”的重复——这是消息 ID 去重表的盲区。",
+        "TTL 取 24 到 72 小时，盖住重试次数乘退避间隔再加 rebalance 的最坏耗时。"
+      ],
+      "pitfalls": [
+        "去重表不设 TTL 无限膨胀；用调小内存上限当“修复”，保留窗口缩进重复投递跨度以内，幂等静默失效（见第 6 节错误二）。",
+        "先执行业务再写幂等键——顺序反了，宕机窗口里幂等缺席。",
+        "幂等键只存进程内存，重启即失效；判重存储必须与业务持久层同级。"
+      ],
+      "code": "// Node v24, pure in-memory: idempotency strategies + dedup-key storage window.\nfunction ok(n, c) { console.log((c ? '[OK] ' : 'FAIL ') + n); if (!c) process.exit(1); }\n\n// the same business action delivered 3 times: once with the same msgId, twice with new ids\nfunction charge(ds) { let n = 0; for (const d of ds) n++; return n; }              // no idempotency\nfunction chargeMsgId(ds) { const s = new Set(); let n = 0;                         // msgId dedup table\n  for (const d of ds) { if (s.has(d.msgId)) continue; s.add(d.msgId); n++; } return n; }\nfunction chargeState(ds) { const st = {}; let n = 0;                               // state machine\n  for (const d of ds) { if (st[d.biz] === 'PAID') continue; st[d.biz] = 'PAID'; n++; } return n; }\n\nconst same = [1, 2, 3].map(i => ({ msgId: 'pay-001', biz: 'order-8848' }));\nconst fresh = [['pay-001'], ['pay-002'], ['pay-003']].map(a => ({ msgId: a[0], biz: 'order-8848' }));\nconsole.log('no idempotency, same msgId x3       -> charged ' + charge(same) + ' times');\nconsole.log('msgId dedup table, same msgId x3    -> charged ' + chargeMsgId(same) + ' times');\nconsole.log('msgId dedup table, NEW id same biz  -> charged ' + chargeMsgId(fresh) + ' times (blind spot)');\nconsole.log('state machine, new ids same biz     -> charged ' + chargeState(fresh) + ' times');\nok('dedup table blocks same id', chargeMsgId(same) === 1);\nok('state machine blocks new-id-same-biz', chargeState(fresh) === 1 && chargeMsgId(fresh) === 3);\n\n// storage: 500k msgs/day x 120 B per key; TTL 72h keeps 3 days of keys\nconst PERDAY = 500000, B = 120;\nlet noTtl = 0, ttl = 0; const win = [];\nfor (let d = 1; d <= 365; d++) {\n  noTtl += PERDAY * B; win.push(PERDAY * B);\n  if (win.length > 3) ttl -= win.shift();\n  ttl += PERDAY * B;\n}\nconsole.log('no TTL after 365d: ' + (noTtl / 1e9).toFixed(1) + ' GB (' + (noTtl / 1e6 / 365).toFixed(0) + ' MB/day, decimal units)');\nconsole.log('TTL 72h steady   : ' + (ttl / 1e6).toFixed(0) + ' MB (decimal units)');\nok('no-TTL 21.9GB vs 72h 180MB', Math.abs(noTtl / 1e9 - 21.9) < 0.2 && Math.abs(ttl / 1e6 - 180) < 1);",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制三：消息确认模型——pull 加 offset 提交 对 push 加 ack",
+      "body": "Kafka 选 pull 而不是 push，有三个理由。一是消费速率自控：消费者按自己的处理能力拉取，不会被 broker 按推送节奏压垮；push 模型里 broker 推快了直接打爆消费者缓冲区，RabbitMQ 只能靠 prefetch（QoS）手工加装一个背压阀门。二是批量拉取效率高：一次 fetch 拉一批，摊薄网络往返，吞吐远高于逐条推送，pull 还天然兼容批处理消费者（一次 poll 处理一批再统一提交）。三是位置在客户端手里：回溯重放、按时间戳重消费、不同消费组以不同速率追同一个 log，都是 pull 的自然产物。RabbitMQ 用 push 加 ack：broker 主动推，消费者处理完显式 ack，没有 ack 的消息 requeue 或转投别的消费者——ack 就是“这条我处理完了，你可以删了”的记账凭证，未 ack 数达到 prefetch 上限时 broker 停止投递，这是 push 模型的自限速。\n\n真正决定语义的是确认粒度。auto-commit（Kafka 默认 enable.auto.commit=true，每 5 秒一次）提交的是 poll 到手的位置，不是处理完的位置。时间线实测：poll 到手 100 条，处理速率 12 条每秒，5 秒时 auto-commit 把整个批次位置记成已消费，实际才处理 60 条——这一刻宕机，40 条永久丢失，且 offset 正常前进、无任何报错。同一场景改为处理完一批再手动提交：丢 0 条，重启后从提交位置重做 60 条——丢失被转换成重复，交给幂等解决。丢与重可以互相转换，转换开关就是提交时机，而幂等是兜住“重”的唯一手段，这就是三档语义在确认模型上的落点。\n\n为什么这种错误容易发生：auto-commit 默认开启、示例代码抄自 quickstart，5 秒间隔看起来无害，直到某天处理逻辑变慢、超过间隔。生产环境的固定动作：enable.auto.commit=false，处理完一批再 commitSync（同步、必达），或 commitAsync 加失败补偿（吞吐更高）；rebalance 监听器里先同步提交再让出分区，否则切换瞬间丢一截进度。反方向的极端也要避免：逐条 commitSync 吞吐掉一个数量级，按批提交才是常态。",
+      "tips": [
+        "生产环境关闭 auto-commit，处理完一批再手动提交；rebalance 监听器里先同步提交。",
+        "pull 的回溯与重放能力来自“位置在客户端手里”；push 模型用 prefetch 做背压。",
+        "按批 commitSync 平衡吞吐与语义；逐条提交吞吐掉一个数量级。"
+      ],
+      "pitfalls": [
+        "auto-commit 提交的是 poll 到手的位置，不是处理完的位置；处理时间超过间隔就丢消息或整批重复（见第 6 节错误三）。",
+        "commitAsync 失败不补偿，提交静默丢失，重启后进度倒退或重复。",
+        "为了吞吐把 auto-commit 间隔调大，丢失窗口随之变大。"
+      ],
+      "code": "// Node v24, pure in-memory: commit timeline around a 100-message batch fetched at t0.\nfunction ok(n, c) { console.log((c ? '[OK] ' : 'FAIL ') + n); if (!c) process.exit(1); }\nfunction commitSim(o) {\n  const dt = 0.05; let t = 0, committed = 1, processed = 0, nextCommit = o.interval;\n  const batchDone = o.batch / o.rate;\n  while (t < o.crashAt) {\n    t += dt;\n    processed = Math.min(o.batch, Math.floor(t * o.rate));\n    const canCommit = o.mode === 'tick' ? t >= nextCommit : (o.mode === 'seq' ? t >= batchDone : false);\n    if (canCommit) { committed = 1 + o.batch; if (o.mode === 'tick') nextCommit += o.interval; }\n  }\n  const ahead  = committed - 1 - processed;    // committed past unprocessed -> lost\n  const behind = processed - (committed - 1);  // processed but uncommitted -> dup\n  const lost = Math.max(0, ahead), dup = Math.min(processed, Math.max(0, behind));\n  const redone = Math.min(o.batch, o.batch - (committed - 1));\n  return { lost, dup, redone, processed };\n}\nconst a = commitSim({ mode: 'tick',   interval: 5,   rate: 12,   batch: 100, crashAt: 5.01 });\nconsole.log('async + auto-commit 5s, crash t=5.01: processed=' + a.processed + ' -> lost=' + a.lost + ' dup=' + a.dup);\nconst b = commitSim({ mode: 'manual', interval: 1e9, rate: 12,   batch: 100, crashAt: 5.01 });\nconsole.log('manual commit after batch           : lost=' + b.lost + ' dup=' + b.dup + ' redone=' + b.redone);\nconst c = commitSim({ mode: 'seq',    interval: 5,   rate: 12.5, batch: 100, crashAt: 6 });\nconsole.log('seq loop, batch takes 8s, auto-commit at next poll, crash t=6: processed=' + c.processed + ' -> dup=' + c.dup + ' whole-batch redone=' + c.redone);\nok('auto-commit tick loses 40', a.lost === 40 && a.dup === 0);\nok('manual commit: 0 lost, redo as dup', b.lost === 0 && b.dup === 60);\nok('slow batch + auto-commit: whole batch redone', c.dup === 75 && c.redone === 100 && c.lost === 0);",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制四：顺序性与分区的矛盾——同 key 同分区，用无序换并行",
+      "body": "Kafka 只保证单分区内有序，跨分区无序；并行消费的每个消费者各管几个分区，分区之间没有顺序契约。要把“同一用户的事件序列”保序，唯一办法是把同一业务键 hash 到同一分区：key 相同则分区相同，单分区内先进先出，序列自然保序。代价是三组取舍。其一，并行度上限等于分区数：消费组里的消费者数量一旦超过分区数，多出来的只能空转。其二，热点 key 把某个分区变成瓶颈：大客户的事件全挤在一个分区，其他分区空闲，总吞吐被最热的分区卡死，只能拆二级 key（用户加子订单）把热点打散，打散之后子实体之间的顺序由业务自己兜底。其三，分区数定大之后，扩容、迁移、重新 hash 会瞬间打破“同 key 同分区”，切换窗口内消费端要按 key 判序兜底。\n\n实跑口径说明：下方代码用 Node 纯内存模拟 4 分区、680 条消息（1 个热点用户 300 个事件、19 个普通用户各 20 个）——不连任何 broker，分区函数用确定性字符串哈希模拟生产者端 hash，各分区逐事件乘随机处理耗时模拟消费速率不均，比较两种投递方案的完成顺序。轮询投递下同一用户相邻事件出现 174 对逆序（乱序率 26.4%）；按 userId hash 后逆序 0 对，但最热分区承担 55.9% 的流量（380/680）——顺序是拿并行度换的。key 基数还卡并行度上限：只剩 3 个活跃 key 时，4 个分区只用到 3 个，1 个分区空转。\n\n设计结论：先按“是否需要保序、key 基数、热点分布”定分区数与 key 策略，再定消费组规模（不超过分区数）；顺序需求极强的序列直接单分区写入换绝对顺序，吞吐不够就拆二级 key 并接受业务层判序；分区数按终局容量一次定够，事后改要全量迁移。",
+      "tips": [
+        "要保序的业务键（用户、订单）必须 hash 进分区；key 是顺序性的唯一载体。",
+        "热点 key 拆二级 key 打散，打散后的子实体顺序由业务兜底。",
+        "分区数按终局容量一次定够；扩容迁移会打破同 key 同分区，切换窗口内消费端按 key 判序。"
+      ],
+      "pitfalls": [
+        "以为集群整体有序——只有分区内有序，跨分区没有任何顺序契约。",
+        "为了并行度盲目加分区，破坏既有的 key 到分区映射，切换期出现乱序。",
+        "消费组规模超过分区数，多出的消费者空转还占资源。"
+      ],
+      "code": "// Node v24, pure in-memory: 4 partitions, 1 hot user (300 events) + 19 users x 20 events.\nfunction mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0;\n  let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;\n  return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }\nconst R = mulberry32(20260401);\nconst P = 4;\nfunction h32(s) { let h = 0; for (const ch of s) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return h; }\n// every user's sequence interleaved on one global timeline\nconst evs = []; const seq = {};\nconst users = ['U0', 'U1', 'U2', 'U3', 'U4', 'U5', 'U6', 'U7', 'U8', 'U9',\n               'U10', 'U11', 'U12', 'U13', 'U14', 'U15', 'U16', 'U17', 'U18', 'U19'];\nfor (let r = 0; r < 300; r++) for (const u of users) {\n  seq[u] = seq[u] || 0;\n  if (seq[u] < (u === 'U0' ? 300 : 20)) { evs.push({ u, s: seq[u] }); seq[u]++; }\n}\nfunction assign(scheme) {\n  for (const e of evs) e.p = scheme === 'hash' ? h32(e.u) % P : Math.floor(R() * P);\n  const done = new Map();\n  for (let p = 0; p < P; p++) { let t = 0;\n    for (const e of evs.filter(x => x.p === p)) { t += 0.5 + R() * 9.5; done.set(e, t); } } // per-partition FIFO, uneven speed\n  const order = [...evs].sort((x, y) => done.get(x) - done.get(y));\n  const pos = new Map(); order.forEach((e, i) => pos.set(e.u + '#' + e.s, i));\n  let pairs = 0, inv = 0;\n  const per = {}; for (const e of evs) (per[e.u] = per[e.u] || []).push(e);\n  for (const u in per) { const arr = per[u];\n    for (let i = 0; i < arr.length - 1; i++) { pairs++; if (pos.get(u + '#' + (i + 1)) < pos.get(u + '#' + i)) inv++; } }\n  const load = Array(P).fill(0); for (const e of evs) load[e.p]++;\n  return { inv, pairs, rate: inv / pairs, load };\n}\nconst rnd = assign('random'), hsh = assign('hash');\nconsole.log('random partition  : inversions ' + rnd.inv + '/' + rnd.pairs + ' = ' + (rnd.rate * 100).toFixed(1) + '% ; load ' + rnd.load.join('/'));\nconsole.log('key-hash partition: inversions ' + hsh.inv + '/' + hsh.pairs + ' = ' + (hsh.rate * 100).toFixed(1) + '% ; load ' + hsh.load.join('/') + ' ; hottest ' + (Math.max(...hsh.load) / 680 * 100).toFixed(1) + '%');\nif (!(hsh.inv === 0 && rnd.rate > 0.2 && rnd.rate < 0.5)) { console.log('FAIL'); process.exit(1); }\nconsole.log('ordering [OK]: same key -> same partition -> zero inversions');\n// key cardinality caps parallelism: only 3 active keys over 4 partitions\nconst used = new Set(['U0', 'U1', 'U2'].map(u => h32(u) % P));\nconsole.log('3 active keys -> partitions used: ' + [...used].sort().join(',') + ' (idle ' + (P - used.size) + ')');\nif (used.size > P - 1) { console.log('FAIL'); process.exit(1); }",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "实战复盘：三个真实错误与选型决策树",
+      "body": "错误一：先提交 offset 后处理，宕机丢 12 条且无任何告警。形态：对账时发现零星订单缺失，而监控面板上 offset 正常前进、消费者无报错、无重试日志。实测：预取窗口 12 条、先整批提交再逐条处理，进程在第一条业务步骤执行前被 kill——broker 视角 offset 已提交到 13、lag=0、一切健康；业务视角 processed=0、静默丢 12 条。为什么容易发生：enable.auto.commit 默认开启、示例代码抄自 quickstart；丢失只发生在宕机窗口里，测试环境撞不上；监控只看得到“进度在动”，对账要等数周后才发现。\n\n错误二：消费幂等键存 Redis 无 TTL，去重表无限膨胀；应急“修复”又把幂等打穿。实测两段：每天 50 万条消息、每键 120 字节，无 TTL 一年 21.9 GB（每天 60 MB）；内存告警后把上限压到 100 MB 加 allkeys-lru 当“修复”，去重窗口被压缩到 1.67 天，而真实重复投递跨度里有 2 天后才到的重试——模拟流里 19 万个当天重复全部命中 [OK]，19 万个两天后的晚到重复全部漏判（190000/190000），重复扣款静默发生。为什么容易发生：SETNX 一行就“能跑”，TTL 恰好是那个想不起来的参数；容量告警响了就调小内存上限，没人算过“保留窗口必须盖住最大重复投递跨度”。\n\n错误三：auto-commit 5 秒间隔 + 单批处理 8 秒，宕机重复消费一整批。实测：一批 100 条要处理 8 秒，auto-commit 间隔 5 秒，但提交发生在下一次 poll——批没处理完就不会 poll，宕机时 offset 仍停在批首，已处理的 75 条全部重做（重复 75），整批 100 条重新投递。为什么容易发生：auto-commit 的语义是“提交 poll 的位置”而不是“处理完的位置”，处理时间一超过间隔，重复粒度就从几条放大到一整批；平时看不出问题，处理逻辑一变慢就爆。\n\n收尾用一个三问决策树定档：这条消息丢了业务会怎样？重了会怎样？吞吐要求多少？——丢不起且能幂等：至少一次加幂等键，这是九成业务的落点；完全不能重：精确一次（事务，或幂等键加事务性 inbox）；丢了无所谓：至多一次换吞吐。最后用 kill -9 的混沌测试验收语义，而不是靠 code review 的自信。",
+      "tips": [
+        "丢消息的监控靠对账任务，不靠报错日志——丢的消息不会自己报错。",
+        "幂等键必须有 TTL 与容量告警；保留窗口必须盖住最大重复投递跨度。",
+        "上线前用 kill -9 的混沌测试验收语义，而不是靠 code review 自信。"
+      ],
+      "pitfalls": [
+        "示例代码抄自 quickstart，auto-commit 默认开启没人关。",
+        "只测 happy path，宕机窗口在测试环境永远撞不上。",
+        "容量告警响了就调小内存上限，把幂等键逐出当“修复”。"
+      ],
+      "code": "// Node v24, pure in-memory: error-case simulations.\nfunction ok(n, c) { console.log((c ? '[OK] ' : 'FAIL ') + n); if (!c) process.exit(1); }\n\nconsole.log('== error-1: commit window(12) then process, crash before the first business step');\nconst W = 12;\nconst committedTo = 1 + W;    // all 12 offsets committed before any processing\nconst processed = 0;          // crash lands before the first business side effect\nconsole.log('broker view: committed offset -> ' + committedTo + ', lag=0, consumer errors=0, alarms=0');\nconsole.log('business view: processed ' + processed + ', silently lost ' + (W - processed));\nok('12 lost with zero alarms', W - processed === 12);\n\nconsole.log('== error-2: dedup keys without TTL, then the mis-fix with a memory quota');\nconst PERDAY = 500000, KB = 120;   // 60 MB/day, decimal units\nconsole.log('A) no TTL at all: ' + (PERDAY * KB * 365 / 1e9).toFixed(1) + ' GB after 365d');\nconst CAP = 100e6;\nconsole.log('B) quota 100 MB + LRU -> dedup window shrinks to ' + (CAP / (PERDAY * KB)).toFixed(2) + ' days; real dup delay spread includes 2-day-late retries');\nconst store = new Map(); const queue = []; let head = 0, used = 0, evictDay = -1, day = 1;\nfunction admit(id) {\n  store.set(id, true); queue.push(id); used += KB;\n  if (used > CAP) {\n    if (evictDay < 0) evictDay = day;\n    const drop = Math.ceil((used - CAP) / KB);\n    for (let i = 0; i < drop; i++) { const old = queue[head++]; store.delete(old); used -= KB; }\n  }\n}\nlet sameTotal = 0, sameMiss = 0, lateTotal = 0, lateMiss = 0;\nfor (day = 1; day <= 40; day++) {\n  for (let i = 0; i < PERDAY; i++) admit(day * 1000000 + i);\n  if (day >= 3) {\n    for (let i = 0; i < 5000; i++) { sameTotal++; if (!store.has(day * 1000000 + i)) sameMiss++; }\n    for (let i = 0; i < 5000; i++) { lateTotal++; if (!store.has((day - 2) * 1000000 + i)) lateMiss++; }\n  }\n}\nconsole.log('same-day dups missed  : ' + sameMiss + '/' + sameTotal + ' (window still covers them)');\nconsole.log('2-day-late dups missed: ' + lateMiss + '/' + lateTotal + ' after eviction starts on day ' + evictDay + ' -> silent double-charge');\nok('eviction starts day 2', evictDay === 2);\nok('same-day dups still safe', sameMiss === 0);\nok('2-day-late dups all missed', lateMiss === lateTotal && lateMiss > 0);",
+      "codeLang": "javascript"
+    }
+  ]
+}

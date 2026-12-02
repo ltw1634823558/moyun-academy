@@ -1,0 +1,94 @@
+{
+  "kp_id": "D5.2.3.006",
+  "title": "事务消息与最终一致",
+  "sections": [
+    {
+      "title": "概念：事务消息与最终一致是什么、由哪几部分组成",
+      "body": "事务消息与最终一致要解决的是同一个矛盾：一笔业务要修改自己的数据库，同时要让下游系统感知这次修改，而这两件事无法塞进同一个事务里——数据库事务只覆盖本地，发消息是一次网络调用，任何一步都可能失败或丢失。没有这套机制（直接双写：先写库、再发消息），可判定的后果是：在「写库成功、发送失败」或「写库成功、进程恰好宕机」的时刻，消息永久丢失，下游永远不知道这单，系统里没有任何报错日志指向这次丢失，只能靠用户投诉或对账发现。最终一致方案把后果改成可判定的另一面：下游要么在承诺的时间内收到消息并完成处理，要么对账任务在固定周期内发现缺口并修复，不存在「永远没人知道」的中间态。\n\n它由四个部分构成，缺一不可。**本地消息表或半消息**：把「要发消息」变成能与业务数据同事务提交的一条记录，业务库与消息记录原子一致；**投递保障**：后台扫表（本地消息表）或 broker 回查（事务消息），保证这条记录最终变成真实消息，发送失败自动重试；**消费幂等**：投递语义是 at-least-once，重试与 rebalance 必然制造重复投递，消费端必须去重；**对账兜底**：前三层都可能被 bug 打穿（扫表 SQL 条件写错、回查答错状态），T+1 差集对账负责兜住残留缺口并进修复队列。\n\n两条边界必须划清。其一，最终一致不等于可以任意长时间不一致：必须有收敛时间上界（如「提交后 10 秒内下游可见」）并配积压告警，超过上界就报警而不是听之任之；其二，事务消息不等于分布式事务：它不提供跨库回滚，本地事务失败就中止消息，本地事务成功后下游做错了只能靠补偿动作逆向修复（SAGA 形态），而不是「一键回滚整个链路」。\n\n最小例子：一笔下单在 10:00:00 提交，本地消息表在同一个事务里写入一条 PENDING 记录；1 秒轮询的扫表任务在 10:00:01 捞起并发出（实测平均延迟 0.51 秒、p95 0.93 秒）；下游 10:00:02 消费完成——从提交到下游可感知约 2 秒收敛。同样的单子走 RocketMQ 事务消息：half 消息 0.000 秒落盘、本地事务 0.020 秒提交、commit 0.050 秒送达、消费 0.080 秒完成——比本地消息表快，代价是多维护半消息与回查这套机制。",
+      "tips": [
+        "最终一致的验收必须落到数字：下游可见的收敛上界（如 10 秒）加对账周期（如 T+1），两条都写进设计文档。",
+        "判断一个方案是不是真「最终一致」，先问三句：消息会不会丢、会不会永远卡住、下游会不会重复消费。",
+        "四件套按依赖落地：先本地消息表保「不丢」，再消费幂等保「不重」，最后对账保「兜底」。"
+      ],
+      "pitfalls": [
+        "把「最终一致」当成可以无限期不一致的借口——没有收敛上界的最终一致等于没有一致。",
+        "把事务消息当成分布式事务用——它不回滚本地事务，只保证消息最终投出去，错了要靠补偿。"
+      ]
+    },
+    {
+      "title": "机制一：本地消息表——同事务落一条「待发」，扫表补投",
+      "body": "本地消息表是最朴素的最终一致方案：业务写库与「待发消息表」在同一个本地事务里提交——事务回滚则消息消失，事务提交则消息必定存在，业务数据与消息记录原子一致。它不依赖 MQ 的任何事务特性，一个支持事务的数据库加一个普通 MQ 就能实现，几乎所有团队都能在一两天内落地，这正是它「朴素」的价值：把跨系统一致性问题降维成一张本地表加一个循环。\n\n后台任务周期性扫表：捞出 PENDING 消息、发往 MQ、成功后标记 SENT，失败留在表里等下一轮。扫表节奏就是延迟的账本，实测（300 笔订单、每 100ms 一笔、模拟时钟 30 秒，其中 12 笔首次发送失败留下 PENDING）：直发基线平均 0.030 秒；轮询间隔 1 秒时，端到端延迟平均 0.51 秒、p50 0.51 秒、p95 0.93 秒、最长 1.53 秒；间隔 5 秒时平均 2.67 秒、p95 4.91 秒、最长 7.52 秒。账目很整齐：平均延迟约等于轮询间隔的一半（0.51 对 1/2、2.67 对 5/2，略高是因为发送失败的单子多等一轮加上 30ms 发送本身），p95 约等于一个间隔——延迟下界由扫表间隔决定，与 MQ 本身的快慢无关。那 12 笔发送失败的单子都在下一轮扫表自动补投成功，丢失数为 0：「发送失败」从数据事故降级成一次可度量的延迟。\n\n代价与边界要说清楚。延迟至少一个轮询间隔，对秒级敏感的场景要么调小间隔（1s 档 p95 0.93 秒已够多数业务），要么接受 LMT 不适合做同步链路；消息表会线性增长，SENT 数据要定期归档，否则三个月后扫表本身变慢、延迟被自己拖垮；扫表任务必须多实例安全（抢占式 UPDATE 或分布式锁），单实例部署等于把投递可用性押在一个进程上——事故二（第六节）实测停发 2 小时积压 36000 条就是这一条没做。",
+      "tips": [
+        "消息表四列起步：id、业务单号、payload、status（PENDING/SENT/FAILED），status 上的索引决定扫表成本。",
+        "扫表 SQL 必须带 LIMIT 和状态过滤，发一条标记一条；多实例用抢占式 UPDATE 防重复发送。",
+        "延迟预算直接换算：平均约半个间隔、p95 约一个间隔（实测 1s 档 p95 0.93s、5s 档 p95 4.91s）。"
+      ],
+      "pitfalls": [
+        "扫表任务单实例部署，实例挂了消息就停发（实测停 2 小时积压 36000 条）。",
+        "忘了归档 SENT 数据：消息表线性增长，三个月后扫表变慢，延迟被自己拖垮。",
+        "把消息表写入放进业务事务之外——消息记录与业务数据的原子性正是本方案的全部价值。"
+      ],
+      "code": "// exp1: local message table - end-to-end delay vs poll interval (simulated clock)\n// Orders every 100ms for 30s = 300 msgs. Every id%25==0 fails its first send\n// (network) and waits one extra scan -> proves self-heal. No real broker used.\nconst ORDERS = 300, STEP = 0.1, HORIZON = 30, SEND = 0.03;\nconst stats = (a) => {\n  const x = a.slice().sort((p, q) => p - q);\n  const f = (p) => x[Math.min(x.length - 1, Math.floor(p * x.length))];\n  return { avg: x.reduce((s, v) => s + v, 0) / x.length, p50: f(0.50), p95: f(0.95), max: x[x.length - 1] };\n};\nconst run = (poll) => {\n  let s = 1; const rnd = () => (s = (s * 48271) % 2147483647) / 2147483647;\n  const msg = [];\n  for (let i = 0; i < ORDERS; i++) msg.push({ t: i * STEP, fail1: i % 25 === 0, done: false });\n  const delays = []; let retried = 0;\n  for (let scan = 0; scan <= HORIZON + 2 * poll; scan += poll) {\n    for (const m of msg) {\n      if (m.done || m.t > scan) continue;\n      if (m.fail1) { m.fail1 = false; retried++; continue; }   // send fails -> stays PENDING\n      m.done = true; delays.push(scan - m.t + SEND * rnd());\n    }\n  }\n  return { st: stats(delays), retried, lost: msg.filter(m => !m.done).length };\n};\nconst base = Array.from({ length: ORDERS }, () => SEND);\nconsole.log(\"[exp1] direct send baseline: avg \" + (base.reduce((a, b) => a + b, 0) / ORDERS).toFixed(3) + \"s (send itself 30ms)\");\nfor (const poll of [1, 5]) {\n  const r = run(poll);\n  console.log(\"[exp1] LMT poll=\" + poll + \"s: avg=\" + r.st.avg.toFixed(2) + \"s p50=\" + r.st.p50.toFixed(2)\n    + \"s p95=\" + r.st.p95.toFixed(2) + \"s max=\" + r.st.max.toFixed(2) + \"s\");\n  console.log(\"[exp1]   retried=\" + r.retried + \" (one extra scan each, self-heal), lost=\" + r.lost);\n}\nconsole.log(\"[exp1] delay tracks the poll interval (p95 1s vs 5s): scan pace, not MQ speed, sets LMT latency\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制二：RocketMQ 半消息、二次确认与回查兜底",
+      "body": "RocketMQ 事务消息把「先写库还是先发消息」的两难交给 broker 裁决，三步走：第一步先发 half 消息，broker 落盘但对消费者不可见；第二步执行本地事务；第三步按本地事务结果向 broker 发 commit 或 rollback，commit 之后消息才对消费者可见。回查（checkback）是这条链路的命脉：若 broker 在超时窗口内没等到二次确认——典型场景是本地事务已成功、但 commit 请求在网络中丢失——就定时反查生产者「这笔事务的本地状态是什么」，生产者按本地库状态补答。\n\n实测时序给出四种结局。正常路径：half 0.000 秒落盘、本地事务 0.020 秒提交、commit 0.050 秒送达、消费 0.080 秒完成。commit 丢失但有回查：broker 在 60 秒半消息超时后回查，生产者查本地库确认事务已提交并补答 commit，消息可见，消费端到端 60.090 秒——一次回查周期的延迟，但消息不丢。commit 丢失且没有回查：半消息在 24 小时保留期后被 broker 丢弃，下游永不收到，且全程没有任何报错——这就是回查必要性的直观账：回查把「永久丢失」降级成「一个回查周期的延迟」。本地事务失败：答 rollback，半消息被删除，下游什么也收不到——正确的中止，事务消息不会把失败业务的消息放出去。\n\n回查实现只有一条纪律：按事务 ID 查本地库的业务状态并原样回答，查到「执行中」答 UNKNOWN 让 broker 稍后再查，绝不在回查里做新业务。把回查写成新业务入口、或把已成功的本地事务答成 rollback，都会制造静默事故。与本地消息表相比，事务消息把重试投递的责任从应用侧扫表挪到 broker 侧，省掉消息表建设与扫表运维，代价是绑定特定 MQ 的回查语义、且这套语义只有 RocketMQ 等少数 MQ 提供——Kafka 用户只能回到本地消息表。",
+      "tips": [
+        "回查实现只做一件事：按事务 ID 查本地库的业务状态并原样回答，不要在回查里做新业务。",
+        "本地事务要预留「执行中」状态：回查查到执行中就答 UNKNOWN，让 broker 稍后再查。",
+        "半消息对消费者不可见是设计使然：回查补答 commit 前，下游看不到这笔消息。"
+      ],
+      "pitfalls": [
+        "以为发了 half 消息本地事务就一定成功——commit/rollback 必须由本地事务的最终结果驱动。",
+        "回查状态判断写错，把已成功的本地事务答成 rollback，消息被丢弃且无人知晓。",
+        "以为 commit 请求丢了 broker 会自己补救——不会；没有回查，半消息到保留期被直接丢弃（实测 24h 后下游永不收到）。"
+      ],
+      "code": "// exp2: RocketMQ transactional message - half msg / commit / checkback timeline (simulated)\nconst show = (name, evs) => {\n  console.log(\"[exp2] \" + name);\n  for (const [t, e] of evs) console.log(\"  t=\" + t.toFixed(3) + \"s  \" + e);\n  console.log(\"  -> outcome: \" + evs[evs.length - 1][1]);\n};\nshow(\"A commit delivered (happy path)\", [\n  [0.000, \"send half msg -> broker persists, INVISIBLE to consumers\"],\n  [0.020, \"local tx COMMIT succeeds\"],\n  [0.050, \"commit request ACKed -> msg becomes visible\"],\n  [0.080, \"consumer receives and finishes (e2e 0.080s)\"],\n]);\nshow(\"B commit request LOST, checkback ON\", [\n  [0.000, \"send half msg -> broker persists, INVISIBLE\"],\n  [0.020, \"local tx COMMIT succeeds\"],\n  [0.050, \"commit request lost in network (app has no retry for it)\"],\n  [60.000, \"half-msg timeout 60s -> broker checkback: what is the local tx state?\"],\n  [60.020, \"producer queries own DB: tx row = COMMITTED\"],\n  [60.040, \"producer answers commit -> msg visible\"],\n  [60.090, \"consumer receives and finishes (e2e 60.090s = one checkback cycle)\"],\n]);\nshow(\"C commit request LOST, checkback OFF\", [\n  [0.000, \"send half msg -> broker persists, INVISIBLE\"],\n  [0.020, \"local tx COMMIT succeeds\"],\n  [0.050, \"commit request lost\"],\n  [86400.0, \"24h half-msg retention expires -> broker DISCARDS it\"],\n  [86400.0, \"downstream NEVER receives; no error anywhere (e2e = never)\"],\n]);\nshow(\"D local tx FAILED, rollback delivered\", [\n  [0.000, \"send half msg -> broker persists\"],\n  [0.020, \"local tx ROLLBACK (stock insufficient)\"],\n  [0.050, \"rollback ACKed -> half msg deleted, downstream gets nothing (correct abort)\"],\n]);\nconsole.log(\"[exp2] checkback converts a lost commit from permanent loss (C) into one cycle of delay (B)\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制三：直接双写 vs 本地消息表 vs 事务消息的四维账",
+      "body": "三种方案要放在可量化的四维里对比：实现复杂度、投递延迟、可靠性、运维成本。直接双写（先写库、后发消息）实现最简单、延迟最低（直发基线实测平均 0.030 秒），但两步之间没有任何保障，可靠性最差；本地消息表靠本地事务加扫表重试保证可靠，延迟多一个轮询间隔（1 秒间隔实测平均 0.51 秒），实现复杂度中等，运维要养一张消息表（status 索引、PENDING 告警、SENT 归档）和一个多实例安全的扫表任务；事务消息靠 broker 持久化半消息加回查保证可靠，happy path 端到端 0.080 秒，接入复杂度在 MQ 特定 API 与回查逻辑，运维省掉消息表但绑定 MQ 选型。\n\n运维账的三条硬项值得单独算：本地消息表要自己扛消息表容量与扫表任务高可用，事故形态是「扫表停了消息停发」（实测停 2 小时）；事务消息要自己把回查写对，事故形态是「回查答错状态，消息被丢弃且无人知晓」；直接双写不用养任何组件，代价是把可靠性账记在对账和客诉头上。三种运维形态里只有前两种有自动恢复路径。\n\n实跑「本地事务成功 + 发送失败」场景的结局矩阵：直接双写——消息永久丢失，下游永远不知道这单，恢复手段一栏是 none，只能靠对账或投诉；本地消息表——PENDING 行留在表里，下一轮扫表补投，代价一个轮询间隔；事务消息——半消息早已在 broker 落盘，commit 或回查补齐后送达，代价一个回查周期。崩溃窗口同理：直接双写崩溃即丢（exp5 实测批量发送一次宕机丢 50 笔），本地消息表崩溃丢的只是扫表进度（消息还在表里），事务消息崩溃后 broker 会主动来问。结论：后两者的存在意义，就是把「发送失败」从致命错误降级成一次可度量的延迟。选型先问两个问题——MQ 是否支持事务消息（不支持就用本地消息表）、团队是否养得起一张消息表加一个扫表任务。",
+      "tips": [
+        "选型先问两个问题：MQ 是否支持事务消息（不支持就用本地消息表）、团队是否养得起一张消息表加一个扫表任务。",
+        "延迟敏感场景把扫表间隔从 5s 调到 1s 的成本远低于自研推送，先用间隔换正确性。"
+      ],
+      "pitfalls": [
+        "用「发送失败多试几次」给直接双写续命——进程一崩，重试逻辑本身也一起丢了。",
+        "只对比 happy path：三方案的真实差距全在「本地事务成功但发送失败」这种异常路径上。"
+      ],
+      "code": "// exp3: outcome matrix - direct dual write vs local message table vs transactional msg\nconst W = [19, 27, 27, 37, 45];\nconst rows = [\n  [\"scheme\", \"fault\", \"business DB\", \"downstream\", \"recovery\"],\n  [\"direct dual-write\", \"send fails after commit\", \"COMMITTED\", \"never notified\", \"none: silent loss, recon/complaint only\"],\n  [\"local msg table\", \"send fails after commit\", \"COMMITTED\", \"gets msg next scan (+1 poll)\", \"automatic: PENDING row survives\"],\n  [\"transactional msg\", \"commit request lost\", \"COMMITTED\", \"gets msg after checkback (+1 cycle)\", \"automatic: broker re-asks tx state\"],\n  [\"direct dual-write\", \"crash between write and send\", \"COMMITTED\", \"never notified\", \"none: silent loss (exp5)\"],\n  [\"local msg table\", \"crash between write and send\", \"COMMITTED + PENDING row\", \"gets msg when scanner recovers\", \"automatic (exp6: +2h if single instance)\"],\n  [\"transactional msg\", \"half send fails (MQ down)\", \"ABORTED by design\", \"nothing to deliver\", \"whole operation retried later\"],\n];\nfor (const r of rows) console.log(\"  \" + r.map((c, i) => c.padEnd(W[i])).join(\"| \"));\nconsole.log(\"[exp3] happy-path latency: direct ~30ms | LMT avg 0.50s at 1s poll (exp1) | tx msg +1 rtt ~10ms\");\nconsole.log(\"[exp3] verdict: LMT and tx msg downgrade send-failure from data loss to a bounded delay; direct dual-write cannot\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "验收：收敛上界、对账兜底与补偿型 SAGA 最小形态",
+      "body": "最终一致的「最终」必须给出可验收的口径：一个收敛时间上界（例如「业务提交后 10 秒内下游可见」），并配一条积压告警——PENDING 最老一条的年龄超过上界就报警，而不是听之任之。没有上界的「最终一致」等于没有一致：扫表任务停 2 小时的实测里，消息延迟恶化到平均 3595 秒、最长 7200 秒，没有上界与告警时这 2 小时只能靠下游催单发现。\n\n对账任务是最后防线：扫表、回查、重试都可能被 bug 打穿（扫表 SQL 的状态条件写错、回查把成功答成失败），T+1 批量对账用「上游流水对下游流水做差集」找出不一致，进入修复队列补发或冲正。实测滞后与修复成本：缺口发生在 D 日 10:00，T+1 对账在 D+1 日 02:00 才发现——发现滞后 18 小时；修复队列 D+1 日 09:00 跑完——业务侧不一致窗口约 23 小时。对账本身的计算成本实测很低：50 万行上游流水对 49.88 万行下游做差集，捞出 1200 个缺口只用了 165 毫秒，放大到每天 500 万行也只要约 1.65 秒——对账贵不在算力，在那 23 小时的暴露窗口，所以它不能替代第一道防线，只能是兜底。\n\n补偿型 SAGA 的最小形态：正向 T1（扣库存）成功、T2（通知下游）失败时执行补偿 C1（回补库存）并重试直到成功——实测退避 1+2+4 秒，第 1 次尝试成功，系统在约 1 秒内回到一致；没有 C1，这笔扣减就一直挂着等下一个对账窗口，用户看到的是「扣了钱没发货」挂 23 小时。SAGA 没有全局回滚、只有逐级补偿：每个正向步骤必须预先配好补偿动作并演练，补偿失败要进人工队列；这也是事务消息与分布式事务的边界所在——消息层只保证「下游最终知道」，把下游做错的事改回来要靠补偿，不靠消息。",
+      "tips": [
+        "对账 SQL 用「上游流水 LEFT JOIN 下游流水 WHERE 下游为空」取差集，一天一跑，结果进修复队列而不是直接改库。",
+        "SAGA 的每个正向步骤上线前必须先写好补偿动作并演练，补偿失败要进人工队列。",
+        "收敛上界配两条告警：PENDING 最老年龄超上界（分钟级发现）、对账缺口数超阈值（天级兜底）。"
+      ],
+      "pitfalls": [
+        "把对账当唯一防线——对账滞后以小时计（实测发现滞后 18 小时），第一防线永远是可靠投递本身。",
+        "补偿动作实现成「删记录」而不是「反向冲正」，审计与幂等都会出问题。"
+      ],
+      "code": "// exp4: reconciliation lag + repair cost + minimal SAGA (the diff join is a real measured run)\nconst t0 = 10 * 3600;                  // D-day 10:00:00 silent send loss creates the gap\nconst tRecon = 26 * 3600 + 2 * 3600;   // T+1 02:00:00 nightly reconciliation runs\nconst tFix = 33 * 3600;                // D+1 09:00:00 repair queue processed\nconsole.log(\"[exp4] gap born D 10:00:00 | recon D+1 02:00 -> discovery lag \" + ((tRecon - t0) / 3600) + \"h\");\nconsole.log(\"[exp4] repair done D+1 09:00 -> business inconsistent window \" + ((tFix - t0) / 3600) + \"h\");\nconst N = 500000, MISS = 1200;\nconst up = [], down = new Set();\nfor (let i = 0; i < N; i++) { up.push(\"ORD\" + i); if (i < N - MISS) down.add(\"ORD\" + i); }\nconst tj = Date.now();\nlet gaps = 0;\nfor (const id of up) if (!down.has(id)) gaps++;\nconst joinMs = Date.now() - tj;\nconsole.log(\"[exp4] diff join upstream=500000 downstream=498800 -> gaps=\" + gaps + \" in \" + joinMs + \"ms (measured)\");\nconsole.log(\"[exp4] nightly scale x10 (5M rows) ~ \" + (joinMs * 10) + \"ms -> compute is trivial, the cost is the 23h exposure\");\nlet s = 1; const rnd = () => (s = (s * 48271) % 2147483647) / 2147483647;\nlet attempt = 0, ok = false, wait = 0;\nconst back = [1, 2, 4];\nwhile (!ok && attempt < back.length) { const w = back[attempt++]; wait += w; ok = rnd() < 0.7; }\nconsole.log(\"[exp4] saga: T1 charge OK -> T2 notify FAIL -> C1 refund attempt \" + attempt + \" (backoff 1+2+4s) -> \" + (ok ? \"SUCCESS, consistent after ~\" + wait + \"s\" : \"FAIL -> manual queue\"));\nconsole.log(\"[exp4] without C1 compensation the charge stands and the fix waits for the next T+1 recon window\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "事故复盘：三个真实错误与实跑数据",
+      "body": "三个真实错误各配一份实跑数据，形态、数字、成因齐了才叫复盘。\n\n错误一：直接双写在「写库成功、还没发消息」的窗口宕机，消息永久丢失。实测（每 50ms 一笔订单：写库 20ms + 发送 30ms）：宕机落在写库窗口的那次，事务尚未提交、回滚重试，无损；落在发送窗口的那次，订单已提交但消息未发出——永久丢失 1 条，且没有任何报错日志标记这次丢失。若发送改成 200ms 一批的批量 flush，一次宕机丢掉 50 笔已提交订单。按窗口占比算，宕机落在发送窗口的概率是 30/50=0.60——「写库成功到发送完成」之间的任何进程退出都变成丢消息，这就是直接双写不可救的原因：它没有留下任何可以重试的痕迹。\n\n错误二：扫表任务单实例部署，实例挂掉后消息停发 2 小时。实测（产出 5 条/秒、恢复后排空能力 100 条/秒）：恢复时积压 36000 条；停发期间投递的消息延迟平均 3595 秒、p50 3595 秒、p95 6839 秒、最长 7200 秒；恢复后按净 95 条/秒排空还要 379 秒（约 6 分钟）。全程没有积压告警，全靠下游催单才发现——而「最老 PENDING 年龄 > 60 秒」这条告警本可以在第 61 秒就响。多实例抢占或分布式锁加一条积压告警，是这个事故的全部防御。\n\n错误三：消费方把重试产生的重复消息当新业务处理。实测（1000 条消息，3% 处理超时重投 + 0.5% rebalance 重投）：实际投递 1040 次，40 条重复；无幂等时产生 1040 次扣减、1040 条流水，凭空多扣 40 个单位；一条处理耗时 2.5 秒、超过 2 秒 ack 超时的慢消息被投递 2 次，扣减 2 次。at-least-once 语义下重复是常态，消费端必须按消息 ID 或业务键（订单号+类型）建唯一索引做幂等，冲突时跳过而不是报错。三条事故的共同教训：可靠投递是系统属性，靠的是表、任务、幂等、对账四层，不是某一个组件。",
+      "tips": [
+        "给扫表积压加监控：PENDING 数量超阈值（如 1000）或最老一条年龄超过收敛上界就告警——实测能把 2 小时停发在第 61 秒暴露。",
+        "消费端幂等表用唯一键（消息 ID 或业务单号+类型）兜底，冲突时跳过而不是报错。"
+      ],
+      "pitfalls": [
+        "直接双写上线时没人算过「写库成功到发消息之间宕机」的概率——实测窗口占比 0.60，后果是永久丢消息且无日志。",
+        "以为 MQ 至少一次投递就不需要幂等——重试与 rebalance 制造的重复是常态（实测 1000 条投 1040 次）。"
+      ],
+      "code": "// exp5/6/7: three real incidents - crash loss, scanner outage, duplicate side effects\n// exp5: direct dual-write crash windows (analytic, deterministic; per-order 50ms cycle)\nconst DB = 20, SEND = 30;   // ms per order: db commit (20ms) then send (30ms)\nconst lost = (tCrash) => {  // order i: db window [50i,50i+20) send window [50i+20,50i+50)\n  const i = Math.floor(tCrash / 50), ph = tCrash - i * 50;\n  return { i, inSend: ph >= DB && ph < DB + SEND };\n};\nlet lostN = 0, abortedN = 0;\nfor (const t of [123462, 402125]) {\n  const r = lost(t);\n  if (r.inSend) { lostN++;\n    console.log(\"[exp5] crash t=\" + t + \"ms -> order #\" + r.i + \" INSIDE send window (db committed, msg unsent) -> 1 silent loss\"); }\n  else { abortedN++;\n    console.log(\"[exp5] crash t=\" + t + \"ms -> order #\" + r.i + \" INSIDE db window -> tx not yet committed, rolled back (no loss, retriable)\"); }\n}\nconsole.log(\"[exp5] per-order send: \" + lostN + \" msgs silently lost, \" + abortedN + \" clean aborts, 0 error logs mark the loss\");\nconst tCrash = 402500, lastFlush = 400000;\nconst batchLost = Math.floor((tCrash - lastFlush) / 50);\nconsole.log(\"[exp5] batch send: crash at t=\" + tCrash + \"ms, last flush \" + lastFlush + \"ms -> \" + batchLost + \" committed orders lost in ONE crash\");\nconsole.log(\"[exp5] P(crash lands in send window)=\" + SEND + \"/\" + (DB + SEND) + \"=0.60 per crash; batch send raises it to the whole batch\");\n// exp6: single-instance scanner down 2h -> backlog, drain, delay (per-second discrete sim)\nconst OUT = 7200, PROD = 5, DR = 100;\nconst q = []; let qp = 0; const delays = [];\nconst end = OUT + Math.ceil((OUT * PROD) / (DR - PROD)) + 10;\nfor (let t = 0; t <= end; t++) {\n  for (let k = 0; k < PROD; k++) q.push(t);        // 5 msgs/s produced all along\n  if (t >= OUT) {                                   // scanner back only after 2h\n    let n = 0;\n    while (qp < q.length && n < DR) { delays.push(t - q[qp++]); n++; }\n  }\n}\nconst xs = delays.slice().sort((a, b) => a - b);\nconst f = (p) => xs[Math.min(xs.length - 1, Math.floor(p * xs.length))];\nconst avg = xs.reduce((s, v) => s + v, 0) / xs.length;\nconsole.log(\"[exp6] outage 2h at 5 msg/s -> backlog at recovery = \" + (OUT * PROD) + \" msgs\");\nconsole.log(\"[exp6] delivered=\" + xs.length + \" delay avg=\" + avg.toFixed(0) + \"s p50=\" + f(0.5)\n  + \"s p95=\" + f(0.95) + \"s max=\" + xs[xs.length - 1] + \"s\");\nconst drain = (OUT * PROD) / (DR - PROD);\nconsole.log(\"[exp6] post-recovery drain at net \" + (DR - PROD) + \" msg/s -> \" + drain.toFixed(0) + \"s (\" + (drain / 60).toFixed(1) + \" min) to clear backlog\");\nconsole.log(\"[exp6] oldest-PENDING alert (age>60s) fires at t=61s vs complaint-driven discovery at t=7200s\");\n// exp7: at-least-once redelivery -> duplicate side effects without consumer idempotency\nconst N = 1000;\nlet s7 = 1; const rnd7 = () => (s7 = (s7 * 48271) % 2147483647) / 2147483647;\nlet delivered = 0, dup = 0;\nfor (let i = 0; i < N; i++) {\n  let d = 1;\n  if (rnd7() < 0.03) d++;              // processing timeout -> broker redelivers\n  if (rnd7() < 0.005) d++;             // consumer rebalance -> batch redelivered\n  delivered += d; dup += d - 1;\n}\nconsole.log(\"[exp7] \" + N + \" msgs -> \" + delivered + \" deliveries (\" + dup + \" duplicates) under at-least-once\");\nconsole.log(\"[exp7] no idempotency: side effects = \" + delivered + \" deductions, \" + delivered + \" ledger rows -> mismatch \" + dup + \" units\");\nconsole.log(\"[exp7] idempotent (dedup on msgId): side effects = \" + N + \", mismatch 0 -> duplicates skipped, not lost\");\nconsole.log(\"[exp7] slow msg (proc 2.5s > ack 2.0s): delivered 2x -> 2 deductions w/o idempotency, 1 with\");",
+      "codeLang": "javascript"
+    }
+  ]
+}

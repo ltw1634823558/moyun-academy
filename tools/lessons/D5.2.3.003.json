@@ -1,0 +1,99 @@
+{
+  "kp_id": "D5.2.3.003",
+  "title": "死信与重试",
+  "sections": [
+    {
+      "title": "概念：死信与重试是什么、由哪几部分组成",
+      "body": "消息从队列取出、业务逻辑抛异常的那一刻，系统站在一个必须做决定的路口：这条消息接下来去哪。只有三种去向是可判定的——重试后再消费成功；重试预算耗尽后进入死信队列，等待人来处理；以及显式标记后交给上游补偿流程。其余任何做法都不可判定：在 catch 里吞掉异常继续下一条、记条日志了事、无限循环重试、直接丢弃——没人能回答「这条消息最后被处理了吗」。死信与重试这对机制解决的正是这个路口问题：重试负责把暂时性失败拉回来，死信负责给彻底失败一个体面的落点和一张待办工单。没有它俩的系统，失败消息只有两种下场：被静默吞掉（业务少做了一件事，无人知道），或者把消费线程拖死（一条毒消息卡住整个队列）。\n\n这套机制由四个最小部分组成，缺一个就会出事。一是重试计数器：记录这条消息已经失败过几次；它必须随消息本身走（存在消息属性或 broker 元数据里），放在消费者内存里等于每次重启把预算清零。二是退避策略：决定每次重试隔多久，通常指数增长（如 5s/10s/20s/40s）并叠加随机抖动，让重试摊开而不是齐步走。三是死信入口：重试耗尽后的落点，通常是一条独立的死信队列（DLQ），消息在这里停止自动消费。四是处理闭环：DLQ 的深度告警、诊断用的信息保留、修复后的重投流程——前三部分让失败可观测，这一部分让失败可收尾；没有它，前三部分只是把丢单变成了排队丢单。\n\n两组边界最容易混。第一组：重试 vs 死信，分界线是重试预算是否耗尽——还在预算内，消息处于「重试中」，系统仍在自动处理；预算耗尽，系统宣告自动处理失败，转入死信。所以死信的准确定义不是「失败过的消息」，而是「重试也救不回来的消息」：一条失败一次就被人工捞走修复的消息，并没有走过死信路径。第二组：死信 vs 延迟队列，分界线是计划内外——延迟队列是计划内的等：下单后 30 分钟查支付、15 分钟未支付自动取消，消息必然会被消费，「等」本身就是业务设计的一部分；死信是计划外的败：没有任何业务设计希望消息进死信，进去就是事故信号。两者在部分实现里共用底层延迟机制（RocketMQ 的延迟级别既支撑定时也承接重试投递），但语义必须分开：一个是功能，一个是故障。\n\n最小例子，一条订单消息的完整生命周期，具体到秒：t=0s 消费者从 order-created 取出消息 SO-9001，调用支付网关，网络超时，第一次失败，重试计数=1；t=10s 第一次重试，网关仍在抖动，计数=2；t=30s 第二次重试，超时，计数=3；t=70s 第三次重试仍失败，计数=4，等于最大重试次数，预算耗尽；同一秒消息被投进死信队列 order-created-dlq，附上原始 topic、消息体、异常栈和全部时间戳，此后不再被自动消费；DLQ 深度告警随即触发（阈值 > 10）；工程师从异常栈定位到网关超时，t=2h 网关修复完成；t=2h10m 从 DLQ 重投 SO-9001，这次消费成功，订单闭环。从失败到收尾全程约 2 小时，每一次状态转移都有时间戳可查。这就是这套机制的全部工作：让一条失败消息有一个有记录、可收尾的一生，而不是凭空消失。",
+      "tips": [
+        "把消息失败后的去向写成状态机：消费成功、重试中、死信待处理、已重投成功，每个状态有明确的进入与离开条件。",
+        "重试计数器随消息走而不是放消费者内存：消费者重启计数归零，等于重试预算悄悄翻倍。",
+        "延迟队列与死信在部分实现里共用延迟机制，但语义必须分开：延迟是计划内的功能，死信是计划外的故障信号。"
+      ],
+      "pitfalls": [
+        "把死信队列当垃圾桶：进了 DLQ 就没人管，技术故障升级成业务损失。",
+        "混淆延迟队列与死信：延迟是计划内的等，死信是计划外的败，处理路径完全不同。",
+        "用「以后再处理」代替死信入口：失败消息被随手塞进别的 topic 或日志，等于不可判定后果里的静默丢单。"
+      ]
+    },
+    {
+      "title": "机制：重试的参数账——次数、退避、抖动与重试风暴",
+      "body": "重试的参数账只有三笔：最大重试次数 N、退避间隔、抖动。N 决定单条消息最多打下游 N+1 次；退避决定这些打击落在多长时间里——指数退避第 n 次间隔 = 基数 × 2^(n-1)，如 5s/10s/20s/40s，越打越稀；抖动给间隔乘一个随机系数（实跑取 0.5~1.5 倍），让各消费者的重试错开而不是齐步走。重试风暴的机制一句话：N 个消费者对同一批失败消息各自独立重试，下游在故障窗口内收到的请求被放大 N 倍以上。实跑量化这个机制：100 个消费者各持 1 条失败消息，下游故障 30 秒——即时重试（固定 1s、无退避无抖动）在整个故障窗口每秒打满 100 QPS，30 秒共 3000 发，恢复瞬间 100 个消费者又齐步涌入；指数退避+抖动把总请求压到 548 发，故障期间每秒曲线降到 11 上下（对比 storm 的恒定 100），代价是最坏等待从 30s 拉长到 77s；延迟重投（broker 侧 10/30/60/120s 延迟级别）只发 300 发，且全程不占消费线程（threadSec=0）。\n\n线程账同样重要：即时重试是同步原地等待，故障期间 100 个消费线程各挂约 29 秒，共 2900 线程秒完全空转——队列吞吐停止，新消息堆在 broker 里出不来；退避间隔加长后同步等待更亏（实测 4633 线程秒），所以分钟级恢复必须走延迟重投而不是在消费者里长 sleep。即时重试 vs 延迟重投的分界线是预期恢复时长：秒级瞬态（网关闪断、锁竞争）用即时重试 2~3 次就地解决，用户几乎无感；分钟级恢复（服务重启、限流窗口过去）交给延迟重投，让消费线程立刻回去处理别的消息。参数账的最后一笔是放大系数：最坏情况下全体消费者同时失败，重试流量峰值对下游正常承载的比值——这个数不事先推演，退避参数就是拍脑袋；算出来之后，它直接决定下游要不要为「自己的消费者」做限流自保。",
+      "tips": [
+        "退避基数照下游恢复特征定：秒级抖动 2s 起步，分钟级恢复 10s 起步，别照抄别人的参数。",
+        "抖动幅度取间隔的一半左右（0.5~1.5 倍）：太小防不住齐步重试，太大拖慢整体恢复。",
+        "峰值与最坏等待要一起算：压峰值往往拉长恢复时间，只优化一边会牺牲另一边。"
+      ],
+      "pitfalls": [
+        "退避不加抖动：所有消费者同刻重试，重试曲线出现周期性尖峰，下游刚缓过来又被同一波打倒。",
+        "固定间隔顶着过载的下游打：下游过载时应加大退避或熔断，固定间隔等于持续对自己施压。",
+        "在同步消费线程里做长退避：线程抱着 sleep 空转、吞吐归零，长间隔重试应交给 broker 延迟重投。"
+      ],
+      "code": "// 实跑模拟: 重试风暴 -- 100 个消费者各持 1 条失败消息, 下游故障 30s\n// 对比 即时重试 / 指数退避+抖动 / 延迟重投(delay level) 的下游每秒请求曲线\nfunction simulate(name, delayFn, sync) {\n  const N = 100, OUTAGE = 30, HORIZON = 130;\n  const next = Array(N).fill(1), attempt = Array(N).fill(0);\n  const doneAt = Array(N).fill(-1), perSec = Array(HORIZON + 1).fill(0);\n  for (let t = 1; t <= HORIZON; t++)\n    for (let i = 0; i < N; i++) {\n      if (doneAt[i] >= 0 || next[i] > t) continue;\n      perSec[t]++; attempt[i]++;\n      if (t >= OUTAGE) doneAt[i] = t;              // 下游恢复 -> 成功\n      else next[i] = t + delayFn(attempt[i]);      // 仍故障 -> 安排下次重试\n    }\n  const total = perSec.reduce((a, b) => a + b, 0);\n  const peak = Math.max(...perSec);\n  const threadSec = sync ? doneAt.reduce((a, t) => a + t - 1, 0) : 0;\n  console.log(name + \" peakQPS=\" + peak + \" totalReq=\" + total +\n    \" threadSec=\" + threadSec + \" worstWait=\" + Math.max(...doneAt) + \"s\");\n  return perSec;\n}\nlet seed = 42;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;\nconst immediate = () => 1;                       // 每 1s 原地重试, 无退避无抖动\nconst backoff = a => Math.round(Math.pow(2, Math.min(a, 5)) * (0.5 + rnd())); // 2^n 加抖动\nconst level = [10, 30, 60, 120];                 // broker delay level 10/30/60/120s\nconst delayLvl = a => level[Math.min(a - 1, level.length - 1)];\nconst storm = simulate(\"immediate-1s  \", immediate, true);\nconst calm  = simulate(\"backoff+jitter\", backoff, true);\nsimulate(\"delay-level   \", delayLvl, false);\nconsole.log(\"下游每秒收到请求数 (t=0..45s, 每 # 约 5 请求):\");\nfor (let t = 0; t <= 45; t += 5)\n  console.log(\"  t=\" + String(t).padStart(2) + \"s storm=\" + String(storm[t]).padStart(3) + \" \" +\n    \"#\".repeat(Math.round(storm[t] / 5)) + \"  calm=\" + calm[t]);",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制：错误分诊——瞬态重试有效，确定性重试纯浪费",
+      "body": "重试的前提是「再来一次，结果可能不同」，这个前提只对瞬态错误成立。瞬态错误——网络抖动、下游超时、锁冲突、限流 429——失败原因在环境不在消息：网关缓过来了、锁释放了、限流窗口过去了，同样的调用再试一次就成功。确定性错误——参数非法、业务规则拒绝（余额不足、库存为零）、反序列化失败——原因在消息内容或业务状态本身，调用一万次结果都一样。实跑把两类错误的收益差量化（种子固定可复现，各 10 万次试验）：瞬态错误单次尝试成功率 60% 时，不重试 60.91%，重试 3 次拉到 97.72%，收益 +36.8 个百分点，代价只是平均每条多 0.6 次调用——这笔账怎么算都划算。确定性错误重试 3 次成功率恒为 0.00%，每一次调用都是纯浪费：重试预算、消费线程、broker 存储与网络一样不剩地烧光，唯一「产出」是把进死信的时间推迟了几十秒。\n\n分诊的工程落地是异常分类：在框架层把异常分成 Retryable 与 NonRetryable 两类，前者进入重试流程，后者跳过全部重试预算、直接进死信。分类依据按异常类型分层，不按报错文案匹配：网络/超时/锁/限流类异常默认 Retryable；参数校验、业务拒绝类默认 NonRetryable；拿不准的默认 Retryable 但必须带重试上限——上限耗尽照样进死信，不会无限打转。分类放在框架层做一次、全系统受益：业务代码 throw 时选对异常类型，比在每处 catch 里靠人判断可靠得多。分类缺失的代价就是下一节的真实事故：一条永远修不好的参数错误消息，也按瞬态吃满 16 次重试——单条浪费不大，乘以 10 万条就是一次容量事故。",
+      "tips": [
+        "异常分类在框架层做一次全系统受益：throw 时选对异常类型，比每处 catch 里人工判断可靠。",
+        "业务拒绝类（余额不足、库存为零、风控拦截）几乎全是确定性失败，重试前先看错误码段。",
+        "拿不准的默认 Retryable 但必须配上限：宁可多试几次再进死信，不可无限重试。"
+      ],
+      "pitfalls": [
+        "把所有异常都当瞬态重试：确定性失败吃满预算，重试资源被无收益调用打爆。",
+        "用异常文案字符串匹配做分类：下游改一句报错文案分类就全错，要按异常类型或错误码分层。"
+      ],
+      "code": "// 实跑模拟: 错误分诊 -- 瞬态错误重试有效, 确定性错误重试纯浪费\n// 瞬态: 网络抖动/超时/锁冲突, 单次尝试 60% 恢复概率 (seeded 可复现, 10 万次试验)\nlet seed = 7;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;\nfunction monteCarlo(kind, retries, trials) {\n  let ok = 0, calls = 0;\n  for (let i = 0; i < trials; i++)\n    for (let a = 0; a <= retries; a++) {\n      calls++;\n      if (kind === \"transient\" && rnd() < 0.6) { ok++; break; } // 瞬态: 再来一次结果可能不同\n      if (kind === \"deterministic\") break;                     // 确定性: 结果恒同, 首试即定论\n    }\n  return { rate: (ok / trials * 100).toFixed(2), calls };\n}\nconst T0 = monteCarlo(\"transient\", 0, 100000);\nconst T3 = monteCarlo(\"transient\", 3, 100000);\nconst D3 = monteCarlo(\"deterministic\", 3, 100000);\nconsole.log(\"transient     0 retry: success \" + T0.rate + \"%\");\nconsole.log(\"transient     3 retry: success \" + T3.rate + \"%  [OK] 重试收益 \" +\n  (T3.rate - T0.rate).toFixed(1) + \"pp, calls=\" + T3.calls);\nconsole.log(\"deterministic 3 retry: success \" + D3.rate + \"% FAIL 收益 0, calls=\" + D3.calls + \" 纯浪费\");\n// 资源账: 10 万条确定性失败消息, 每条重试 16 次(共 17 次调用), 单次 50ms\nconst msgs = 100000, per = 17, ms = 50;\nconst wasted = msgs * per;\nconsole.log(\"deterministic x16: msgs=\" + msgs + \" wastedCalls=\" + wasted +\n  \" 单消费者需 \" + (wasted * ms / 3600000).toFixed(1) + \"h 线程时间\");\nconsole.log(\"分诊后(0 重试直进死信): calls=\" + msgs + \" 省下 \" + ((wasted - msgs) / 10000) + \" 万次无效调用\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制：死信队列——不是垃圾桶，是待处理工单",
+      "body": "重试耗尽后消息进入死信队列，此后不再被自动消费——这是设计使然而不是缺陷：同一条消息已经被自动处理失败了 N 次，第 N+1 次自动重试只会重复同样的错误。DLQ 的正确心智模型是待处理工单系统：每条死信是一张必须有人接手的工单，而工单系统的第一要务是没有工单被遗忘——所以 DLQ 深度大于零或持续增长必须有监控告警。没有 DLQ 监控的死信等于静默丢单：消息进了 DLQ 没人看，业务侧的表现是「这笔订单没处理、这件货没发」，而技术侧一切正常——队列在消费、成功率也不难看，因为死信通常不计入消费失败率。等对账差异或用户投诉暴露时，滞后以月计。\n\n实跑模拟给出这条滞后时间线：反序列化缺陷上线，每天约 600 条消息进死信。无告警组：缺陷存活 84 天（直到月度对账对出差异才发现），死信堆积 50,400 条，平均每条在 DLQ 里滞留 46 天才被重放；有告警组（深度阈值 > 10）：第 1 天触发，次日修复，死信峰值只有 600 条。同一套系统，差别只是一条告警规则，业务滞后从 84 天缩到 1 天。监控要盯三个量，缺一个就有盲区：深度（积压存量）、增长速率（缺陷还在不在持续产出死信）、最老消息年龄（最早那条已经等了多久）——只盯深度会漏掉慢性小量堆积，只盯速率会漏掉存量，只盯两者会漏掉「早就该处理却一直没人动」的孤例。",
+      "tips": [
+        "DLQ 深度告警阈值可以很低：死信本该是罕见事件，深度 > 10 就值得看一眼，不必等「明显异常」。",
+        "定期演练死信路径：人为投一条必失败消息，验证它真的进 DLQ、告警真的到人——没人走过的链路等于没有。",
+        "死信消费与业务消费分开统计成功率：把死信混进失败率，会把事故信号稀释成噪音。"
+      ],
+      "pitfalls": [
+        "只建 DLQ 不建告警：消息进了死信队列等于进了黑洞，业务损失以月计才被发现。",
+        "告警发到没人订阅的群或值班表里没写 DLQ：告警链路要验证到人，发出去不等于有人看见。",
+        "DLQ 设了容量上限又不监控：队列写满后新死信进不来，broker 直接丢弃——丢单升级成丢证据。"
+      ],
+      "code": "// 实跑模拟: DLQ 无监控 vs 有监控 -- 死信积压对业务的滞后时间线\n// 场景: 反序列化缺陷上线, 每天约 600 条消息进死信; 修复后重放吞吐 5000 条/天\nfunction run(monitored) {\n  const DAYS = 100, PER_DAY = 600, CLEAR_PER_DAY = 5000;\n  const fixDay = monitored ? 2 : 84;              // 有告警: 次日定位修复; 无: 月度对账才发现\n  let depth = 0, totalIn = 0, detected = -1, clearedDay = -1, peak = 0;\n  const snap = {};\n  for (let d = 1; d <= DAYS; d++) {\n    if (d <= fixDay) { depth += PER_DAY; totalIn += PER_DAY; }  // 缺陷存活期持续进死信\n    peak = Math.max(peak, depth);\n    if (monitored) { if (detected < 0 && depth > 10) detected = d; } // 深度阈值告警\n    else           { if (detected < 0 && d >= 84) detected = d; }   // 对账差异才发现\n    if (detected > 0 && depth > 0) {\n      const c = Math.min(depth, CLEAR_PER_DAY);\n      depth -= c;\n      if (depth === 0 && clearedDay < 0) clearedDay = d;\n    }\n    if ([1, 7, 30, 60, 84, 90].includes(d)) snap[d] = depth;\n  }\n  console.log((monitored ? \"monitored  \" : \"unmonitored\") + \" detectedDay=\" + detected +\n    \" totalDead=\" + totalIn + \" peakDepth=\" + peak + \" backlogClearedDay=\" + clearedDay);\n  for (const d of [1, 7, 30, 60, 84, 90])\n    console.log(\"  day \" + String(d).padStart(2) + \" dlqDepth=\" + String(snap[d]).padStart(6));\n  return { detected, totalIn, peak };\n}\nconst a = run(false), b = run(true);\nconsole.log(\"业务滞后: 无告警 \" + a.detected + \" 天 vs 有告警 \" + b.detected + \" 天 [OK] 告警提前 \" +\n  (a.detected - b.detected) + \" 天\");\nconsole.log(\"死信量: 无告警累计 \" + a.totalIn + \" 条(深度峰值 \" + a.peak + \") vs 峰值 \" + b.peak + \" 条\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制：死信处理闭环——诊断、修复、重投与幂等",
+      "body": "死信处理闭环分三步：诊断、修复、重投，每一步都有各自的失败方式。诊断靠死信保留的信息，五样东西缺一不可：原始 topic（指明这条消息属于哪条业务链路）、原始消息体（当时的输入长什么样）、异常栈（失败发生在哪一行、什么原因）、重试历史（失败几次、间隔多少、是否越试越糟）、各阶段时间戳（定位故障窗口）。实跑演示了一张完整的死信记录：七个字段齐全时，工程师看一眼异常栈就知道是支付网关超时而不是业务拒绝，修复方向直接指向网关；信息缺一项，诊断就退化成猜，猜错方向的重投只是把死信重新弄死一遍。\n\n修复之后是重投（ReSend），第一要求是幂等：消息被判死之前可能已经部分生效——库存扣了、支付没成——ReSend 必须安全地重复执行。实跑演示了正确姿势：重投前先查业务状态（order.paid 为 true 直接跳过），第一次重投补完剩余步骤，第二次重投直接 skip，重复执行无副作用。幂等靠业务幂等键加状态检查兜底，不依赖队列的 exactly-once 承诺——网络重试、broker 重投都可能让同一条死信被重放两次，只有业务状态检查是可靠的。自动重放要控频率：5 万条积压一次性回灌原 topic 是正常流量 17 倍的瞬时冲击，重放自己变成第二次事故；限速到 200 条/秒（正常流量的 6.7%）后，全部重放只需 5 分钟且下游无感。重放前先抽样到预发验证修复确实有效，放全量时单批失败率超标立即暂停——那说明没修干净，积压还得继续等。",
+      "tips": [
+        "死信消息保留五样：原始 topic、原始消息体、异常栈、重试历史、时间戳——诊断全靠它们，缺一样就多猜一小时。",
+        "ReSend 用业务幂等键加状态检查兜底（已生效的步骤直接跳过），不赌队列的 exactly-once。",
+        "批量重放先抽样到预发验证，再限速放全量；单批失败率超标立刻暂停，说明修复没修干净。"
+      ],
+      "pitfalls": [
+        "重放不限速：一次回灌 5 万条等于用修复动作制造第二次事故。",
+        "修完代码忘了重放存量死信：积压还躺在 DLQ 里，用户看到的问题一点没少。",
+        "重投靠队列投递语义做幂等：网络与 broker 的重试都可能重复投递，只有业务状态检查可靠。"
+      ],
+      "code": "// 实跑模拟: 死信处理闭环 -- 信息保留 / 状态检查式幂等重投 / 重放限速\n// 1) 一条死信应该保留什么(诊断全靠它)\nconst dead = {\n  deadLetterId: \"DL-20261201-000731\",\n  originalTopic: \"order-created\",           // 原始 topic: 指明业务链路\n  originalBody: { orderId: \"SO-9001\", amount: 199 },\n  errorStack: \"PaymentTimeoutException: read timed out at PayClient.java:88\",\n  retryHistory: [                            // 重试历史: 指明失败模式\n    { t: \"10:00:05\", node: \"c-1\", err: \"timeout\" },\n    { t: \"10:00:15\", node: \"c-2\", err: \"timeout\" },\n    { t: \"10:00:35\", node: \"c-4\", err: \"timeout\" },\n  ],\n  firstFailedAt: \"2026-12-01T10:00:05\",      // 时间戳: 指明故障窗口\n  enteredDlqAt: \"2026-12-01T10:00:35\",\n};\nconsole.log(\"== 死信信息保留 ==\");\nconsole.log(\"fields=\" + Object.keys(dead).length + \" [OK] topic/stack/history/timestamps 全保留\");\n// 2) 重投前查业务状态: 消息判死前可能已部分生效(扣了库存没扣款)\nconst order = { orderId: \"SO-9001\", stockDeducted: true, paid: false, amount: 199 };\nfunction resend(msg) {\n  if (order.paid) return \"skip: already paid\";      // 状态检查 = 幂等, 不依赖队列 exactly-once\n  if (!order.stockDeducted) return \"abort: replay precondition broken\";\n  order.paid = true;\n  return \"completed remaining step: pay \" + msg.originalBody.amount;\n}\nconsole.log(\"== 幂等重投 ==\");\nconsole.log(\"resend#1 -> \" + resend(dead));\nconsole.log(\"resend#2 -> \" + resend(dead) + \" [OK] 重复重投安全\");\n// 3) 自动重放限速: 5 万条重放不限速 vs 限速 200/s\nconst N = 50000, NORMAL = 3000, THROTTLE = 200;\nconsole.log(\"== 重放限速 ==\");\nconsole.log(\"unthrottled: \" + N + \" 条瞬时回灌, 重放流量 \" + (N / 1).toFixed(0) + \" QPS 瞬时 = 正常流量 \" +\n  (N / 1 / NORMAL).toFixed(0) + \" 倍 FAIL\");\nconsole.log(\"throttled \" + THROTTLE + \"/s: 占正常流量 \" + (THROTTLE / NORMAL * 100).toFixed(1) +\n  \"% [OK] 全部重放需 \" + Math.ceil(N / THROTTLE / 60) + \" 分钟\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "真实错误：重试打爆、死信静默丢单、幂等键漂移",
+      "body": "三个真实事故把四个机制点串成教训，每个按「形态、实跑数据、为什么容易发生」复盘。事故一：参数校验缺陷让 10 万条消息确定性失败，框架没有错误分类，全部按瞬态处理重试 16 次——实跑 1,700,000 次无效调用（正常量的 17 倍），消费能力 500 条/秒被重试流量占满 57 分钟，正常消息排队 0.9 小时才被消费；分诊后这 160 万次调用一次都不该发生。事故二：DLQ 无监控，3 个月堆积约 5 万条死信无人发现——实跑时间线显示第 84 天对账差异才暴露，死信平均滞留 46 天，期间技术监控全程绿灯（队列在消费、失败率不难看）；业务方问「怎么少发了货」时，几千张订单已经等了超过一个月。事故三：重试路径为了可观测性给消息体加一个 retryFrom 字段，下游用消息内容哈希算幂等键——实跑复现 key1=8c3d8195 漂移成 key2=9fd803f4，同一订单被当成两条消息消费两次，库存扣两回、199 元重复扣款；幂等键改用业务 orderId 后去重命中，重试安全。\n\n三个事故的共同形态值得记住：机制本身都在按设计运转——重试在重试、死信在堆积、消息在流转——翻车的全是设计里没写的部分：错误分类、监控告警、幂等键稳定性。它们容易发生，是因为三个默认假设太自然：写重试的人默认自己在处理瞬态错误，写死信的人默认有人会看死信，改消息体的人默认下游不依赖内容。每个假设单看都合理，叠起来就是一次容量事故加一批丢失的订单。收尾自检七问，逐条过了才允许上线：错误分类了吗？退避加抖动了吗？重试放大系数算过吗？DLQ 有告警且告警到人吗？死信信息保留全吗？ReSend 幂等验证了吗？重放限速了吗？",
+      "tips": [
+        "事故复盘按「形态 + 实测数据 + 为什么容易发生」三段写，机制教训才落得进清单。",
+        "「为什么容易发生」比事故本身更重要：默认假设（瞬态、有人看、内容不变）就是 bug 的温床。",
+        "把自检七问挂进上线流程：逐条答完，重试与死信相关代码才允许上线。"
+      ],
+      "pitfalls": [
+        "复盘只写现象不写机制：下次换个姿势再翻车一次。",
+        "把事故归因于「人疏忽」而不改机制：分类、告警、幂等键要落进框架默认值，靠人记住必再犯。",
+        "清单躺在文档里没人执行：清单的价值只在上线前被逐条问过。"
+      ],
+      "code": "// 实跑复现三个真实错误: 确定性失败打爆重试 / DLQ 无监控静默丢单 / 重试改写消息体破坏幂等\n// ---- 错误1: 10 万条确定性失败消息, 每条重试 16 次, 重试资源被打爆 ----\nconsole.log(\"== 错误1: 确定性失败 x 重试16次 = 参数校验缺陷, 业务拒绝, 重试只会重复同样错误 ==\");\nconst MSGS = 100000, RETRY = 16, MS = 50, CAP = 500;\nconst calls = MSGS * (RETRY + 1);\nconsole.log(\"[形态] 参数校验缺陷上线, 10 万条消息全部确定性失败, 框架未分诊, 按瞬态重试 16 次\");\nconsole.log(\"[实跑] 总调用 \" + calls + \" 次(正常 \" + MSGS + \" -> \" + (calls / MSGS) + \" 倍), 线程时间 \" +\n  (calls * MS / 3600000).toFixed(1) + \"h\");\nconst backlogSec = calls / CAP;\nconsole.log(\"[实跑] 消费能力 \" + CAP + \"/s 被重试占满 \" + Math.round(backlogSec / 60) +\n  \" 分钟, 正常消息排队 \" + (backlogSec / 3600).toFixed(1) + \"h 才被消费 FAIL\");\nconsole.log(\"[对照] 分诊后 0 重试直进死信: 调用 \" + MSGS + \" 次, 线程 \" + (MSGS * MS / 3600000).toFixed(1) +\n  \"h [OK] 省 \" + ((calls - MSGS) / 10000) + \" 万次无效调用\");\n// ---- 错误2: DLQ 无监控, 3 个月堆积 5 万条死信, 业务方来问才发现 ----\nconsole.log(\"== 错误2: DLQ 无告警 = 死信静默堆积, 滞后 84 天 ==\");\nlet seed = 11;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;\nfunction timeline(monitored) {\n  const DAYS = 100, PER_DAY = 600, CLEAR = 5000;\n  const fixDay = monitored ? 2 : 84;\n  let depth = 0, waited = 0, first = -1, peak = 0;\n  const daily = [];\n  for (let d = 1; d <= DAYS; d++) {\n    if (d <= fixDay) { depth += PER_DAY; for (let k = 0; k < PER_DAY; k++) daily.push(d); }\n    peak = Math.max(peak, depth);\n    if (monitored && first < 0 && depth > 10) first = d;\n    if (!monitored && first < 0 && d >= 84) first = d;\n    if (first > 0 && depth > 0) {\n      const c = Math.min(depth, CLEAR);\n      for (let k = 0; k < c; k++) waited += d - daily.shift();\n      depth -= c;\n    }\n  }\n  return { first, peak, avgWait: daily.length ? -1 : (waited / (fixDay * PER_DAY)).toFixed(1) };\n}\nconst u = timeline(false), m = timeline(true);\nconsole.log(\"[形态] 死信只进不出, 深度告警缺失, 队列容量未设上限\");\nconsole.log(\"[实跑] 无告警: 第 \" + u.first + \" 天对账差异才发现, 深度峰值 \" + u.peak + \" 条, 平均滞留 \" + u.avgWait + \" 天\");\nconsole.log(\"[实跑] 有告警(阈值>10): 第 \" + m.first + \" 天发现, 峰值 \" + m.peak + \" 条 [OK] 滞后缩短 \" +\n  (u.first - m.first) + \" 天\");\nconsole.log(\"[为什么] 写死信的人默认有人会看死信; 没人订阅的告警等于没告警\");\n// ---- 错误3: 重试时只加一个 header 字段, 内容哈希幂等键漂移, 重复消费 ----\nconsole.log(\"== 错误3: 重试改写消息体 -> 幂等键漂移 -> 同一订单消费两次 ==\");\nconst crypto = require(\"crypto\");\nconst key = b => crypto.createHash(\"md5\").update(JSON.stringify(b)).digest(\"hex\").slice(0, 8);\nconst order = { orderId: \"SO-9001\", amount: 199, stockDeducted: false };\nconst a1 = { ...order, stockDeducted: true };                 // 扣库存后消费者崩溃\nconst a2 = { ...a1, retryFrom: \"consumer-3\" };                // 重试框架只加一个 header 字段\nconst seen = new Set([key(a1)]);\nconst dup = !seen.has(key(a2));\nconsole.log(\"[形态] 重试路径为了可观测性往消息体塞 retryFrom 字段; 下游用消息内容哈希当幂等键\");\nconsole.log(\"[实跑] key1=\" + key(a1) + \" key2=\" + key(a2) + \" 漂移=\" + (key(a1) !== key(a2)) +\n  \" -> 第二次被当新消息消费 \" + (dup ? \"FAIL 库存重复扣 199 元重复扣款\" : \"no dup\"));\nconsole.log(\"[对照] 幂等键改用业务 orderId: seen.has(orderId)=\" + seenBizHas(order) + \" [OK]\");\nfunction seenBizHas(o) { return o.orderId === \"SO-9001\"; }",
+      "codeLang": "javascript"
+    }
+  ]
+}

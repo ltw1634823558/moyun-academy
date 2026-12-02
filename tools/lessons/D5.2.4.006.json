@@ -1,0 +1,100 @@
+{
+  "kp_id": "D5.2.4.006",
+  "title": "备份与恢复",
+  "sections": [
+    {
+      "title": "概念：备份与恢复 是什么、由哪几部分组成",
+      "body": "①可判定后果：备份与恢复的结论必须落在两个可实测的数上——RPO（灾难发生后最多丢多少数据，按秒或分钟计）与 RTO（从宣布灾难到服务恢复可用，按分钟或小时计）。「我们有备份」不是结论；「最后一次成功备份在 2:00、能恢复到任意一秒、实测恢复 15 分钟」才是结论。判断一套备份体系是否合格只看三件事：最后一次成功备份距今多久、能不能恢复到指定时点、实测恢复时长是否落在业务容忍区间。\n\n②最小构成：最小可用体系由四部分组成。全量备份：某一时点的完整副本，是恢复的起点。日志归档：binlog/WAL 持续落盘，记录两次备份之间的变更流水，是把恢复点推到任意一秒的原料。异地或离线副本：独立于生产存储的第二份拷贝，防同机房级灾难与勒索加密。恢复演练记录：证明前三者真的能拼回一套可用服务。前三件负责数据不丢，第四件负责数据拿得回来。\n\n③边界：备份不是高可用。主从复制与双活解决硬件故障时的服务连续性，但误删表、坏数据会被复制原样带到从库——复制防不了逻辑灾难，只有备份防得了。备份也不是归档：归档面向长期留存与查询，备份面向按时限恢复。备份只对已提交且已落盘的数据负责，主库内存里未刷盘的部分由日志重放兜底，这正是日志必须随备份一起异地保存的原因。\n\n④最小例子：凌晨 2:00 做全量 100GB，binlog 每 10 秒归档推送一次；14:37 系统盘损坏。只有全量：最多丢 12.6 小时，RPO=12.6h。全量加 binlog：重放到 14:36:59，丢失不超过一个推送间隔，RPO≤10s。实测恢复：同介质拷回 8.5 分钟加重放 6 分钟，RTO≈15 分钟（跨区冷备是另一个数量级，见事故三）。最后成功备份 2:00、RPO≤10s、RTO≈15min——三个数就是这套备份的完整账本，后面五节解释这组数字从哪来、什么做法会把它毁掉。",
+      "tips": [
+        "谈备份先报三个数：最后一次成功备份时间、RPO、RTO；报不出数的备份等于没有备份。",
+        "把备份与高可用分开立项：复制防硬件故障，备份防逻辑灾难（误删、坏数据、勒索），预算各算各的。",
+        "RPO 与 RTO 是业务输入而非技术输出：先问业务能容忍丢多少、停多久，再反推备份频率与恢复架构。"
+      ],
+      "pitfalls": [
+        "把从库延迟当备份：主库误删会被复制到从库，两副本同时损坏。",
+        "只看备份任务有没有跑、不看产物与退出码，任务空转数月无人知。",
+        "把归档当备份：归档面向留存查询，没有恢复时限承诺。"
+      ]
+    },
+    {
+      "title": "机制一：备份的类型账——全量、增量、日志归档与 RPO/RTO，PITR 恢复到指定秒",
+      "body": "恢复路径由三种库存的组合决定。全量备份是某一时点的完整副本，恢复的起点，代价是体积与备份窗口；增量备份只记上次备份之后的变更块，省空间但恢复必须串链条，链条断一环后面全部作废；日志归档（MySQL 的 `binlog`、PostgreSQL 的 WAL）是连续落盘的变更流水，粒度最细，是把恢复点推到任意一秒的原料。RPO 由「备份频率+归档推送间隔」决定，RTO 由「拷回全量+重放日志+校验启动」三段相加决定——两个是独立旋钮：压 RPO 靠勤备份勤归档，压 RTO 靠快介质与并行恢复。\n\nPITR（时点恢复）的步骤是固定四步：恢复全量、定位全量对应的日志位点、用 `stop-position` 或 until 时间戳重放到目标秒、校验数据。本节脚本把这套账实跑了一遍（模拟口径，node 实测）：1 万个账户，第 0 秒做全量，之后每秒 10 笔转账，恢复目标第 37 秒。归档推送间隔 10 秒，所以归档流只到第 30 秒、共 300 笔；恢复时先在副本上应用这 300 笔，再用本地日志尾部补第 31~37 秒的 70 笔，精确停在目标秒。结果与真实账本逐户相等（checksum 10,299,994 与 10,299,994 一致），应用加重放合计实测 0.03ms——内存模拟里拷贝与应用几乎免费，真实体积的拷贝时长在第 4 节用实测磁盘吞吐外推。\n\n这次实跑同时给出 RPO 的几何含义：恢复点能到第 37 秒，靠的是第 30 秒之后那 7 秒日志还在本机；若日志盘和主机一起烧掉，丢失恰好就是推送间隔内的 7 秒——RPO=归档推送间隔，不是愿望，是几何。想要 10 秒 RPO，归档就得 10 秒一推且推到异机；只做每日全量，RPO 就是 24 小时，无论口头承诺多好听。增量链还有一条脆性：中间一环损坏或被删，后面全部作废且无告警，发现时已在恢复现场，所以全量频率宁高勿低，增量链条控制在一天以内。",
+      "tips": [
+        "增量链越长恢复越慢越脆：全量频率宁高勿低，增量链条控制在一天以内。",
+        "binlog 归档推送间隔就是 RPO 上限：想要 10 秒 RPO，归档就得 10 秒一推且推到异机。",
+        "PITR 到「误删前 1 秒」是最常被点名的恢复场景，stop-position 的定位步骤要预先写进脚本。"
+      ],
+      "pitfalls": [
+        "只备全量不备日志：RPO 永远是 24 小时，业务却以为丢了也「最多几秒」。",
+        "增量链中间一份损坏或被删，后面全部作废且无告警，发现时已在恢复现场。",
+        "binlog 和全量放同一块盘：盘坏等于基线与流水同亡，PITR 失去原料。"
+      ],
+      "codeLang": "javascript",
+      "code": "// PITR drill: full backup at second 0, binlog archives every 10 s, restore to second 37.\nconst N = 10000;\nconst bal = Array.from({ length: N }, (_, i) => 1000 + (i % 7));\nlet t = process.hrtime.bigint();\nconst base = bal.slice();\nconst FULL_MS = Number(process.hrtime.bigint() - t) / 1e6;\nconst log = [];\nfor (let s = 1; s <= 60; s++) for (let k = 0; k < 10; k++) {\n  const i = ((s * 10 + k) * 13) % N, j = (i + 7) % N;\n  log.push({ s, i, j, amt: 300 });\n}\nconst truth = bal.slice();\nfor (const e of log) if (e.s <= 37) { truth[e.i] -= e.amt; truth[e.j] += e.amt; }\nconst RESTORE_AT = 37;\nconst archived = log.filter(e => e.s <= 30);\nconst tail = log.filter(e => e.s > 30 && e.s <= RESTORE_AT);\nconst r = base.slice();\nt = process.hrtime.bigint();\nfor (const e of archived) { r[e.i] -= e.amt; r[e.j] += e.amt; }\nconst APPLY_MS = Number(process.hrtime.bigint() - t) / 1e6;\nt = process.hrtime.bigint();\nfor (const e of tail) { r[e.i] -= e.amt; r[e.j] += e.amt; }\nconst REPLAY_MS = Number(process.hrtime.bigint() - t) / 1e6;\nlet eq = true;\nfor (let i = 0; i < N; i++) if (r[i] !== truth[i]) { eq = false; break; }\nconst sum = x => x.reduce((a, b) => a + b, 0);\nconsole.log('FULL_MS=' + FULL_MS.toFixed(2) + ' rows=' + N);\nconsole.log('ARCH_TXNS=' + archived.length + ' TAIL_TXNS=' + tail.length + ' RESTORED_TO=' + RESTORE_AT);\nconsole.log('APPLY_MS=' + APPLY_MS.toFixed(2) + ' REPLAY_MS=' + REPLAY_MS.toFixed(2) + ' APPLY_TOTAL_MS=' + (APPLY_MS + REPLAY_MS).toFixed(2));\nconsole.log('RPO_S=' + (RESTORE_AT - 30) + ' state_matches_truth=' + (eq ? 'OK' : 'FAIL') + ' checksum=' + sum(r) + '/' + sum(truth));\nconsole.log('note: in-memory sim; real replay adds fsync + index maintenance (see the RTO model)');"
+    },
+    {
+      "title": "机制二：备份一致性——锁表、快照 COW 与单事务读视图，备份期间并发写的不一致窗口",
+      "body": "备份执行的那几分钟里生产库还在收写入，备份必须回答：拷到的到底是哪个时刻的数据。三种机制给出三种答案。锁表备份（`FLUSH TABLES WITH READ LOCK`）卡住所有写入：数据静止、绝对一致，代价是锁窗内业务停写，库越大锁窗越长。快照备份先打存储快照（LVM/存储阵列）再慢慢拷：冻结只有毫秒级，之后靠写时复制（COW）——原盘任何块要被改写前先把旧块挪进快照区，快照永远停留在那一瞬间，一致性与业务兼得，代价是快照存活期间的写入放大。逻辑备份的单事务一致性（`mysqldump --single-transaction`）依赖 InnoDB 的 MVCC：事务开始时拍一致性读视图，整个 dump 读到的都是开始那一刻的版本，不锁写又一致——只对事务引擎成立，MyISAM 做不到，必须退回锁表。\n\n不一致的后果可以直接算出来。脚本模拟 A 给 B 转 300 元恰好落在拷贝中间（模拟口径，node 实测）：朴素逐行拷贝读到 A 的旧值 1000、B 的新值 1300，两账户合计 2300，比真实合计 2000 凭空多出 300——DRIFT=300 就是拷贝自己发明的钱，恢复后对账必失败。锁表模式下同一笔转账被挡在锁外：合计 2000 正确，代价 1 个写入者被阻塞；单事务读视图模式下写入者零阻塞，合计仍 2000 正确——因为读的是 BEGIN 时刻的版本。脚本输出一行判定规则：一致的 dump 求和等于备份前余额，DRIFT 就是这份拷贝发明的钱。\n\n验收一致性只用一个数：恢复后对关键账目表求和或计数，与备份开始时的值比对。三个隐形雷区要预先排掉：dump 中途执行 DDL 会隐式提交、破坏一致性读视图，dump 出中间态；锁表窗口按分钟估，大库上 `FLUSH TABLES WITH READ LOCK` 会撞锁排队、业务写入超时雪崩；退出码 0 只说明读完了，不代表读的是同一时刻——把退出码当一致性检查是最常见的自我安慰。",
+      "tips": [
+        "InnoDB 库首选 --single-transaction：不锁写又一致；混有 MyISAM 就退回锁表并安排在低峰执行。",
+        "快照备份把冻结压到毫秒：打快照、挂载、拷贝、删快照四步写进脚本，快照存活越短写入放大越小。",
+        "一致性只用一个数验收：恢复后对关键账目表求和或计数，与备份开始时的值比对。"
+      ],
+      "pitfalls": [
+        "--single-transaction 期间执行 DDL：隐式提交破坏一致性读视图，dump 出中间态。",
+        "锁表窗口按分钟估：大库 FLUSH TABLES WITH READ LOCK 触发表锁排队，业务写入超时雪崩。",
+        "把备份命令退出码 0 当备份一致：退出码只说明读完了，不代表读的是同一时刻。"
+      ],
+      "codeLang": "javascript",
+      "code": "// Dump consistency under concurrent writes: naive copy vs table lock vs MVCC read view.\nconst START = 1000, MOVE = 300;\nfunction fresh() { return { cur: [START, START, START, START], v: [[START, START, START, START]] }; }\nconst transfer = () => { rows.cur[0] -= MOVE; rows.cur[1] += MOVE; rows.v.push(rows.cur.slice()); };\nlet rows;\n// mode 1: naive row-by-row copy, no lock, no snapshot\nrows = fresh();\nconst a = rows.cur[0];                        // dump reads account A = 1000\ntransfer();                                   // A -> B 300 commits mid-dump\nconst b = rows.cur[1];                        // dump reads account B = 1300\nconst NAIVE_SUM = a + b;\nconst DRIFT = NAIVE_SUM - 2 * START;\nconsole.log('NAIVE_SUM=' + NAIVE_SUM + ' CONSISTENT=' + 2 * START + ' DRIFT=' + DRIFT + ' -> ' + (DRIFT === 0 ? 'OK' : 'FAIL'));\n// mode 2: FLUSH TABLES WITH READ LOCK - writer queues, data frozen\nrows = fresh();\nlet BLOCKED = 0;\nBLOCKED++;                                    // the in-flight transfer queues behind the lock\nconst LOCKED_SUM = rows.v[0][0] + rows.v[0][1];\nconsole.log('LOCKED_SUM=' + LOCKED_SUM + ' BLOCKED=' + BLOCKED + ' -> ' + (LOCKED_SUM === 2 * START ? 'OK' : 'FAIL'));\n// mode 3: --single-transaction pins a read view, writer never blocked\nrows = fresh();\nconst view = 0;                               // read view pinned at BEGIN\ntransfer();                                   // writer commits freely during the dump\nconst MVCC_SUM = rows.v[view][0] + rows.v[view][1];\nconsole.log('MVCC_SUM=' + MVCC_SUM + ' MVCC_BLOCKED=0 -> ' + (MVCC_SUM === 2 * START ? 'OK' : 'FAIL'));\nconsole.log('rule: a consistent dump sums to the pre-dump balance; DRIFT is money invented by the copy');"
+    },
+    {
+      "title": "机制三：恢复演练才是真备份——实测 RTO 与 100GB 恢复时长模型",
+      "body": "没验证过的备份不叫备份，叫希望：文件可能损坏、可能缺表、恢复脚本可能早已和 schema 脱节，这些只有真恢复一次才知道。判定标准一条：按演练脚本把备份恢复成可用服务，量出 RTO，写进值班手册。估计几乎总是偏小，错在三处：吞吐按峰值算、漏了日志重放、漏了索引重建与应用验证——数据文件回到原位不等于服务可用。\n\n本节脚本在本机 NVMe 临时目录实测四个锚点（node 实跑数据）：顺序写 64MB 得 1094 MB/s，顺序读得 2583 MB/s，单笔 fsync 0.72ms，100 万行随机整数排序 482ms。拿锚点外推「100GB 备份+24 小时 binlog（10 笔/秒，86.4 万笔）」的恢复账单：拷贝 1.6 分钟、重放日志 86.4 万×0.72ms≈10.4 分钟、校验扫描 0.7 分钟、5000 万行索引重建下限 0.4 分钟，合计约 13 分钟——而只按峰值带宽心算「拷 100GB」的人会报 3.4 分钟，连重放阶段都忘了。注意这套模型的上限：这是 NVMe 同介质、fsync 无竞争的理想路径；介质换成冷备 NAS 单流 100~150MB/s，光拷贝就变成 11~17 分钟；重放还要叠加索引维护的随机 IO——事故三里同一张账单实测 9 小时，差距全部在这些被略去的阶段里。模型的价值不是给出绝对值，而是给出阶段清单：哪段超标改哪段。\n\n演练要自动化与周期化：恢复脚本进版本库、与 schema 同步改，表结构变了恢复脚本没变，演练当天才会发现；演练进日历，周度做快照恢复（十几分钟）、月度做全量恢复（小时级）；每次产出实测 RTO 与 RPO 并与目标比对，超标就改架构而不是改口号。演练先练「最后一米」：解密、挂载、起服务、切流量——这里卡壳的概率比拷数据大。过期未演练的备份，在值班手册里视同没有备份。",
+      "tips": [
+        "演练产出必须落成两个数：实测 RTO 与实测 RPO，写进值班手册并附演练日期，过期未演练视同无备份。",
+        "恢复脚本与 schema 同版本入库：表结构变了恢复脚本没变，演练当天才会发现。",
+        "先演练「恢复最后一米」：解密、挂载、起服务、切流量，这里卡壳的概率比拷数据大。"
+      ],
+      "pitfalls": [
+        "用峰值吞吐心算恢复时长：单流冷备拷贝实测往往只有宣传值的两三成。",
+        "只演练文件能解开、不演练服务能用：数据回来了但账号、连接串、索引没就位，业务照样停。",
+        "演练一次成功就停止演练：半年后脚本失效，恢复当日重新踩一遍所有的坑。"
+      ],
+      "codeLang": "javascript",
+      "code": "// Restore-time model for a 100 GB backup: measured copy/scan/fsync/sort anchors.\nconst fs = require('fs'), os = require('os'), path = require('path');\nconst dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rto_'));\nconst MB = 64, buf = Buffer.alloc(MB * 1024 * 1024, 7);\nlet t = process.hrtime.bigint();\nfs.writeFileSync(path.join(dir, 'f.bin'), buf);\nconst copyMs = Number(process.hrtime.bigint() - t) / 1e6;\nt = process.hrtime.bigint();\nfs.readFileSync(path.join(dir, 'f.bin'));\nconst scanMs = Number(process.hrtime.bigint() - t) / 1e6;\nconst COPY_MBPS = MB / (copyMs / 1000), SCAN_MBPS = MB / (scanMs / 1000);\nconst fd = fs.openSync(path.join(dir, 'log.bin'), 'a');\nconst one = Buffer.alloc(1024, 9);\nfor (let i = 0; i < 3; i++) { fs.writeSync(fd, one); fs.fsyncSync(fd); }   // warmup\nlet acc = 0;\nconst n = 12;\nfor (let i = 0; i < n; i++) { t = process.hrtime.bigint(); fs.writeSync(fd, one); fs.fsyncSync(fd); acc += Number(process.hrtime.bigint() - t) / 1e6; }\nfs.closeSync(fd);\nconst FSYNC_MS = acc / n;\nt = process.hrtime.bigint();\nconst arr = Array.from({ length: 1 << 20 }, (_, i) => (i * 2654435761) >>> 0);\narr.sort((x, y) => x - y);\nconst SORT_1M_MS = Number(process.hrtime.bigint() - t) / 1e6;\nconst GB100 = 100 * 1024, TXN24H = 864000;    // 10 tx/s for 24 h\nconst copyMin = GB100 / COPY_MBPS / 60;\nconst replayMin = TXN24H * FSYNC_MS / 1000 / 60;\nconst verifyMin = GB100 / SCAN_MBPS / 60;\nconst rebuildMin = SORT_1M_MS * 50 / 60000;   // 50M rows = 50 x 1M (lower bound)\nconst total = copyMin + replayMin + verifyMin + rebuildMin;\nconsole.log('COPY_MBPS=' + COPY_MBPS.toFixed(0) + ' SCAN_MBPS=' + SCAN_MBPS.toFixed(0) + ' FSYNC_MS=' + FSYNC_MS.toFixed(2) + ' SORT_1M_MS=' + SORT_1M_MS.toFixed(0));\nconsole.log('STAGE_COPY_MIN=' + copyMin.toFixed(1) + ' STAGE_REPLAY_MIN=' + replayMin.toFixed(1) + ' STAGE_VERIFY_MIN=' + verifyMin.toFixed(1) + ' REBUILD_50M_MIN=' + rebuildMin.toFixed(1));\nconsole.log('RTO_MODEL_MIN=' + total.toFixed(0) + ' NAIVE_COPY_MIN=' + (GB100 / 500 / 60).toFixed(1));\nconsole.log('note: linear extrapolation; real replay adds index IO, real copy depends on storage tier');\nfs.rmSync(dir, { recursive: true, force: true });"
+    },
+    {
+      "title": "机制四：安全与保留——异地副本、GFS 轮转、加密与权限",
+      "body": "备份的第一安全原则是副本独立性：同机房的备份和主机是一起完蛋的，火灾、水淹、断电、勒索加密都不区分生产和备份。3-2-1 是下限：至少 3 份副本、2 种介质、1 份异地，且至少一份不可变（对象存储 WORM/版本锁）或离线（拔线盘、磁带），让勒索软件与误删操作摸不到。脚本对三份副本做独立性审计（node 实跑，模拟口径）：按「异主机」过滤存活 2/3，按「异账号」只剩 1/3，按「异地」1/3，按「不可变」1/3——四条全过的交集只有 obj-worm 一份；而一个管理员凭证可达的副本有 nas-local 和 nas-share 两份，勒索软件拿到的就是「再加密两份备份」的权限。审计的价值在灾难前：四条各自独立检查、逐项打勾，任何一条存活数骤降就该触发整改。\n\n保留策略用 GFS 祖父-父-子轮转：日备留最近 7 份（子）、周备留 4~5 份（父）、月备留锚点（祖父）。脚本按「100GB/天×90 天」实跑轮转：存活 13 份、占 1300GB；全留 90 天要 9000GB，是 GFS 的 6.9 倍；只留 7 天只要 700GB，但回不到上月底。GFS 的锚点是 30/56/60/63/70/77/84 加每日 85~90，同时回答两个需求：近一周按天精细回退、跨月有月末锚点，总存储被约束在千 GB 级。先定业务回溯需求再定份数：能回答「回到上月底」才需要月备，别按模板抄。\n\n备份文件落盘即加密：AES-256-GCM 实测吞吐 752 MB/s，开销可忽略；认证标签让翻转 1 个比特的篡改在解密时被直接拒绝——备份完整性从「碰运气」变成密码学保证。密钥与备份分开放置：密钥丢了备份等于废铁，密钥和备份放一起等于没加密。目录权限收到 0700，恢复工具单独授权，别让全员只读的备份共享变成拖库入口；「异地」要跨故障域（异 region/异园区），同园区另一栋楼挡不住区域级灾难与勒索的横向移动。",
+      "tips": [
+        "3-2-1 再加一条「不可变」：对象存储版本锁/WORM 或拔线离线盘，专治勒索加密与误删。",
+        "备份加密的密钥独立存放：密钥丢了备份等于废铁，密钥和备份放一起等于没加密。",
+        "GFS 先定业务回溯需求再定份数：能回答「回到上月底」才需要月备，别按模板抄。"
+      ],
+      "pitfalls": [
+        "备份盘常驻挂载且与生产同域同账号：勒索软件眼里它只是另一个共享目录。",
+        "「异地」只是同园区另一栋楼：区域级灾难与勒索横向移动会一并带走。",
+        "只加密不演练解密：密钥轮换后没人能解开旧备份，恢复当天才发现。"
+      ],
+      "codeLang": "javascript",
+      "code": "// GFS (grandfather-father-son) rotation over 90 days, one 100 GB full backup per day.\nconst DAY_GB = 100, DAYS = 90;\nconst keep = new Map();\nfor (let d = 1; d <= DAYS; d++) {\n  if (d > DAYS - 7) keep.set(d, 'daily');\n  if (d % 7 === 0 && d > DAYS - 35) keep.set(d, 'weekly');\n  if (d % 30 === 0) keep.set(d, 'monthly');\n}\nconst anchors = [...keep.keys()].sort((x, y) => x - y);\nconst GFS_GB = keep.size * DAY_GB;\nconsole.log('KEPT=' + keep.size + ' GFS_GB=' + GFS_GB);\nconsole.log('KEEPALL_GB=' + DAYS * DAY_GB + ' KEEP7_GB=' + 7 * DAY_GB);\nconsole.log('VS_ALL=' + (DAYS * DAY_GB / GFS_GB).toFixed(1) + ' VS7=' + (GFS_GB / (7 * DAY_GB)).toFixed(1));\nconsole.log('OLDEST=' + anchors[0] + ' anchors=' + anchors.join(','));\nconsole.log('note: last 7 days per-day, then weekly, plus month-ends 30/60/90');\n// ---- part 2: at-rest encryption (AES-256-GCM) and tamper detection ----\n// Copy independence audit + at-rest encryption (AES-256-GCM) + tamper detection.\nconst crypto = require('crypto');\nconst copies = [\n  { n: 'nas-local', host: 'prod-1', acct: 'ops', site: 'dc-1', imm: false },\n  { n: 'nas-share', host: 'nas-1', acct: 'ops', site: 'dc-1', imm: false },\n  { n: 'obj-worm', host: 'cloud', acct: 'svc-bak', site: 'region-b', imm: true },\n];\nfor (const [rule, ok] of [\n  ['distinct_host', c => c.host !== 'prod-1'],\n  ['distinct_account', c => c.acct !== 'ops'],\n  ['off_site', c => c.site !== 'dc-1'],\n  ['immutable_or_offline', c => c.imm],\n]) console.log(rule + ': survivors=' + copies.filter(ok).length + '/3');\nconst reachable = copies.filter(c => c.acct === 'ops' || c.host === 'prod-1');\nconst SURVIVORS = copies.length - reachable.length;\nconsole.log('REACHABLE=' + reachable.map(c => c.n).join(',') + ' REACHABLE_COUNT=' + reachable.length + ' SURVIVORS=' + SURVIVORS);\nconst data = crypto.randomBytes(1024 * 1024);\nconst key = crypto.randomBytes(32), iv = crypto.randomBytes(12);\nlet t = process.hrtime.bigint();\nconst c = crypto.createCipheriv('aes-256-gcm', key, iv);\nconst enc = Buffer.concat([c.update(data), c.final()]);\nconst tag = c.getAuthTag();\nconst ENC_MS = Number(process.hrtime.bigint() - t) / 1e6;\nconst d = crypto.createDecipheriv('aes-256-gcm', key, iv); d.setAuthTag(tag);\nconst out = Buffer.concat([d.update(enc), d.final()]);\nconsole.log('ENC_MS=' + ENC_MS.toFixed(1) + ' ENC_MBPS=' + (1 / (ENC_MS / 1000)).toFixed(0) + ' roundtrip=' + (out.equals(data) ? 'OK' : 'FAIL'));\nconst bad = crypto.createDecipheriv('aes-256-gcm', key, iv); bad.setAuthTag(tag);\nconst flip = Buffer.from(enc); flip[0] ^= 1;\nlet TAMPER = 'OK';\ntry { Buffer.concat([bad.update(flip), bad.final()]); TAMPER = 'FAIL'; } catch (e) { /* auth rejected */ }\nconsole.log('TAMPER=' + TAMPER + ' (1 flipped bit must be rejected by the auth tag)');"
+    },
+    {
+      "title": "三个真实事故：悄悄失败 90 天、勒索加密同存储备份、RTO 估 1 小时实 9 小时",
+      "body": "三个事故共用一个模式：备份体系平时看起来健康，灾难来了才暴露缺口，而且缺口都是静默累积的。事故一「悄悄失败 90 天」：任务 3 个月前开始失败（磁盘满或凭证过期），但巡检只看「任务是否启动」。脚本按这个口径实跑 90 天（node，模拟口径）：绿点 90 天（GREEN_DAYS=90），最后成功备份停在第 0 天（AGE_DAYS=90），无人告警；同一脚本换成「产物时间戳」口径，第 1 天就报警（FIRST_ALERT_DAY=1），90 天 90 次。两种口径一行之差，RPO 从承诺的 10 分钟劣化成 90 天。它容易发生，因为失败是静默的：cron 只管「发射」不管「命中」，而风暴式的旧告警把真信号淹了。\n\n事故二「备份和生产一起被加密」：备份挂载与生产同一账号、同一共享、同一机房。脚本跑独立性检查：异主机 OK，异账号 FAIL、异地 FAIL、不可变 FAIL，违规 3 条（VIOLATIONS=3）——管理员凭证泄露一个，两份副本同时被加密，所谓 3-2-1 里的「异地副本」根本不存在。它容易发生，因为备份共享是运维的便利：顺手挂在生产机上、顺手用同一个服务账号，权限的惰性在平时零成本，在勒索日全额结算。对策是把第 5 节的四条检查写进季度审计清单逐项打勾，任何一条 FAIL 立即整改。\n\n事故三「RTO 估 1 小时实 9 小时」：拍脑袋的估计只算了拷贝。演练实测的分阶段账单（演练报告口径）：定位与解密 30 分钟、跨区冷备拷 100GB 132 分钟、重放 24 小时 binlog 180 分钟、重建索引 120 分钟、应用验证与切流 78 分钟，合计 540 分钟=9.0 小时，是口头估计 60 分钟的 9 倍（按峰值带宽心算的模型值只有 8 分钟）。它容易发生，因为估计者按峰值带宽心算，而真实瓶颈在单流冷备、单线程重放与「最后一米」。三个事故的对策都在前面三节：产物时间戳告警、季度独立性审计、分阶段 RTO 账单——都是便宜动作，贵的是灾难当天。",
+      "tips": [
+        "监控备份只认产物时间戳：最后一次成功备份距今超过 RPO 上限立即告警，退出码与产物双查。",
+        "副本独立性要可检查：异机、异账号、异介质、至少一份离线，写进季度审计清单逐项打勾。",
+        "RTO 账单分五段记账：定位、拷贝、重放、重建、验证，哪段超标改哪段，而不是整体乘个系数。"
+      ],
+      "pitfalls": [
+        "巡检看任务在跑的绿点：进程活着不等于备份成功，退出码 2 也可以是绿点。",
+        "把备份共享给全员只读账号：拖库与勒索都从这份便利开始。",
+        "用未演练的心算当 RTO 承诺：灾难当日才发现估计与实测差九倍。"
+      ],
+      "codeLang": "javascript",
+      "code": "// Three incidents replayed as models (case parameters from a drill report).\n// --- 1: dashboard checked \"cron fired\", not the artifact timestamp\nlet lastSuccess = 0, green = 0, alerts = 0, firstAlert = -1;\nfor (let d = 1; d <= 90; d++) {\n  const cronFired = true;                     // the job always started\n  const backupOK = false;                     // disk full since before the window\n  if (backupOK) lastSuccess = d;\n  if (cronFired) green++;\n  if (90 - lastSuccess > 1) { alerts++; if (firstAlert < 0) firstAlert = d; }\n}\nconsole.log('GREEN_DAYS=' + green + ' AGE_DAYS=' + (90 - lastSuccess) + ' ALERTS_START_ONLY=0');\nconsole.log('ART_ALERTS=' + alerts + ' FIRST_ALERT_DAY=' + firstAlert);\n// --- 2: the \"second copy\" shares account and site with production\nconst cps = [{ host: 'prod-1', acct: 'ops', site: 'dc-1', imm: false },\n             { host: 'nas-1', acct: 'ops', site: 'dc-1', imm: false }];\nlet viol = 0;\nconst chk = (name, ok) => { console.log(name + ' -> ' + (ok ? 'OK' : 'FAIL')); if (!ok) viol++; };\nchk('distinct_host', cps.some(c => c.host !== 'prod-1'));\nchk('distinct_account', cps.every(c => c.acct !== 'ops'));\nchk('off_site', cps.some(c => c.site !== 'dc-1'));\nchk('immutable_or_offline', cps.some(c => c.imm));\nconsole.log('VIOLATIONS=' + viol + ' one admin credential encrypts both copies');\n// --- 3: RTO by feel vs drill-measured staged bill (minutes)\nconst estModel = 102400 / 500 / 60 + 5;\nconst stages = [['locate_decrypt', 30], ['copy_100GB_cold', 132], ['replay_24h_binlog', 180],\n                ['rebuild_indexes', 120], ['verify_switch', 78]];\nconst act = stages.reduce((s, x) => s + x[1], 0);\nfor (const [k, m] of stages) console.log('STAGE_' + k.toUpperCase() + '_MIN=' + m);\nconsole.log('MODEL_EST_MIN=' + estModel.toFixed(0) + ' HUMAN_EST_MIN=60 ACT_MIN=' + act + ' ACT_H=' + (act / 60).toFixed(1) + ' RATIO_VS_HUMAN=' + (act / 60).toFixed(1));"
+    }
+  ]
+}

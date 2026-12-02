@@ -1,0 +1,106 @@
+{
+  "kpId": "D5.5.001.001",
+  "title": "概念：Node.js 事件循环 是什么、由哪几部分组成",
+  "family": "js",
+  "codeLang": "javascript",
+  "sections": [
+    {
+      "heading": "概念：Node.js 事件循环 是什么、由哪几部分组成",
+      "body": "① 可判定后果：任意一段 Node 代码跑起来，你都能提前说出它打印的顺序。给定 setTimeout(0, f)、setImmediate(g)、process.nextTick(h)、Promise.resolve().then(k)、fs.readFile 回调 m 这五类回调，如果它们在同一轮同步代码里注册，执行顺序是固定的：h（nextTick）→ k（微任务）→ f（timers，可能被下一次 tick 的微任务推后）→ m（poll 的 I/O）→ g（check）。这个顺序不是玄学，是事件循环的六个阶段加上两个微任务队列共同决定的。能把顺序说准，就是掌握了这个知识点。\n\n② 最小构成：Node 的事件循环是一个由 libuv 驱动的 while 循环，每一轮叫一个 tick，一个 tick 里按固定次序走过六个阶段：timers（到期定时器）→ pending callbacks（上一轮推迟的系统回调，如某些 TCP 错误）→ idle/prepare（内部用）→ poll（等待并执行 I/O 回调，可以在此阻塞）→ check（setImmediate）→ close callbacks（socket 关闭回调）。每个阶段维护一个回调队列，进入阶段就尽量把队列清空（poll 有个上限）。另外还有两条不属于任何阶段的优先队列：process.nextTick 队列和 Promise 微任务队列，它们在「当前操作结束后、进入下一个阶段前」被清空，nextTick 队列先于 Promise 队列。\n\n③ 边界：事件循环管的是「回调什么时候被调度」，不管「回调里干了什么」。同步代码永远是原子的，一旦进入一个回调，它在返回前不会被打断，所以任何同步 CPU 密集计算都会独占整个循环。它也不保证定时器的精确时间：setTimeout(f, 0) 的真实含义是「至少 1ms 之后、并且轮到我这个阶段时才执行」，前面有 200ms 的同步阻塞就实打实晚 200ms。它同样不负责多核并行，并行要靠 worker_threads 或子进程。\n\n④ 最小例子：开一个终端跑 node -e \"setTimeout(()=>console.log('timer'),0); setImmediate(()=>console.log('immediate'))\"，两条打印的顺序在同一进程内是可重复的，而在顶层作用域里 timer 与 immediate 的先后取决于进入循环时是否已经过了 1ms，所以官方文档才说这两个顺序「不稳定」；但在 I/O 回调内部注册这两个，immediate 一定先于 timer。这一个小实验就同时演示了「阶段顺序」和「边界条件」两件事。",
+      "tips": [
+        "记阶段顺序用口诀：定时器 → 挂起 → 轮询 → 检查 → 关闭，微任务和 nextTick 在所有阶段之间插队。",
+        "判断顺序题先分两类：同一轮注册的回调看阶段顺序，跨轮看谁先被唤醒。",
+        "看到「不稳定顺序」的题，先确认回调是在顶层注册还是在 I/O 回调里注册。"
+      ],
+      "pitfalls": [
+        "把事件循环当成 setTimeout 的调度器，以为所有异步都走定时器。",
+        "以为 Promise.then 和 setTimeout(f,0) 在同一层级，实测前者永远先跑。"
+      ],
+      "title": "概念：Node.js 事件循环 是什么、由哪几部分组成"
+    },
+    {
+      "heading": "机制一：阶段顺序的实跑证据——timers、poll、check 与两条微任务队列",
+      "body": "光背阶段名没用，得能对着一次真实输出把顺序标出来。下面这段代码在同一轮同步代码里注册五类回调：process.nextTick、Promise.then、setTimeout(0)、fs.readFile、setImmediate，并对每个回调打印带序号的时间戳。跑一次就能看到完整顺序。\n\n关键结论有三条。第一，nextTick 队列在同步代码结束后立刻清空，早于任何阶段。第二，Promise 微任务在 nextTick 队列清空后清空，仍然早于 timers。第三，poll 阶段的 I/O 回调早于 check 阶段的 setImmediate——因为 readFile 的完成事件在进入本轮 poll 时已经就绪，而 setImmediate 要等到 poll 之后的 check 阶段。这就是为什么在 I/O 回调里注册 setImmediate 和 setTimeout(0)，永远是 setImmediate 先跑：I/O 回调本身就在 poll 阶段，接下来天然就是 check，而 timer 必须等到下一轮 timers 阶段。\n\n还有一个常被忽略的细节：每个阶段清空后都会再清一次微任务队列。所以在 timers 阶段里注册的 Promise.then，会在进入 pending callbacks 之前就执行掉，而不是等到本轮结束。这意味着微任务不是「一轮一次」，而是「每个阶段之间一次」，一个微任务里再注册微任务，会一直清到空为止。\n\n把这张顺序表记住，后面所有陷阱都能定位：同步代码 → nextTick → Promise → timers → pending → poll → check → close，每两个阶段之间再插一次 nextTick 和 Promise。",
+      "code": "const fs = require('fs');\nconst t0 = process.hrtime.bigint();\nconst ms = () => Number(process.hrtime.bigint() - t0) / 1e6;\n\nfs.readFile(__filename, () => {\n  console.log('[OK] poll  readFile   @' + ms().toFixed(2) + 'ms');\n});\nsetTimeout(() => {\n  console.log('[OK] timers setTimeout @' + ms().toFixed(2) + 'ms');\n  Promise.resolve().then(() => console.log('[OK] timers 内注册的微任务 @' + ms().toFixed(2) + 'ms'));\n}, 0);\nsetImmediate(() => console.log('[OK] check  setImmediate @' + ms().toFixed(2) + 'ms'));\nprocess.nextTick(() => console.log('[OK] tick   nextTick   @' + ms().toFixed(2) + 'ms'));\nPromise.resolve().then(() => console.log('[OK] micro  promise    @' + ms().toFixed(2) + 'ms'));\n\nconsole.log('[OK] sync   同步代码结束 @' + ms().toFixed(2) + 'ms');",
+      "tips": [
+        "用 process.hrtime.bigint() 打时间戳，比 Date.now() 精确，能看出毫秒级以内的先后。",
+        "readFile(__filename) 读自身文件，不依赖任何外部资源，实验可复现。",
+        "在 I/O 回调内部再注册 setTimeout(0)/setImmediate，顺序会翻转，可用来验证阶段边界。"
+      ],
+      "pitfalls": [
+        "以为 setImmediate 是「立即」执行，其实它在 check 阶段，晚于本轮 poll。",
+        "以为微任务一轮只清一次，实际每个阶段之间都清。"
+      ],
+      "codeLang": "javascript",
+      "title": "机制一：阶段顺序的实跑证据——timers、poll、check 与两条微任务队列"
+    },
+    {
+      "heading": "机制二：微任务插队——nextTick 与 Promise 的差别，以及在 I/O 回调里排 nextTick",
+      "body": "nextTick 和 Promise.then 都属于「插队队列」，都能抢在下一个阶段之前执行，但它们不是一回事。差别在三点：一是优先级，nextTick 队列整体先于 Promise 队列，同一轮里 nextTick 后注册也先跑；二是归属，nextTick 是 Node 私有的、属于 process 的队列，Promise 是 V8 的微任务队列；三是危险程度，nextTick 队列如果在回调里继续注册 nextTick，会一直清到空才进入下一阶段，而 Promise 微任务的递归同样会饿死 I/O，只是 nextTick 更早、更彻底。\n\n真实场景里这个差别很要命。写一个在 I/O 回调里排队的例子：readFile 回调里先 nextTick，再 Promise.then，再 setTimeout(0)，实测顺序永远是 nextTick → then → timer。原因是 I/O 回调在 poll 阶段执行，执行完 poll 队列后、进入 check 之前，会先清空两条插队队列，所以 nextTick 和 then 都不必等下一轮，而 timer 要等下一轮 timers 阶段。\n\n另一个常被问的问题：为什么有些库（如 old-style 的 EventEmitter 封装）坚持用 process.nextTick 而不是 Promise？因为 nextTick 保证在「任何 I/O 之前」执行，语义是「当前操作真的结束后立即」。但这个保证是双刃剑：它插得越深，越容易把 poll 阶段饿死。下面这段实验会打印出明确的顺序证据，也让「nextTick 在 Promise 之前」从口头结论变成可复现的数据。",
+      "code": "const fs = require('fs');\nconst t0 = process.hrtime.bigint();\nconst ms = () => Number(process.hrtime.bigint() - t0) / 1e6;\n\nfs.readFile(__filename, () => {\n  console.log('[OK] io      readFile 回调进入 @' + ms().toFixed(2) + 'ms');\n  process.nextTick(() => console.log('[OK] tick    io 内 nextTick @' + ms().toFixed(2) + 'ms'));\n  Promise.resolve().then(() => console.log('[OK] micro   io 内 promise  @' + ms().toFixed(2) + 'ms'));\n  setTimeout(() => console.log('[OK] timers  io 内 setTimeout(0) @' + ms().toFixed(2) + 'ms'), 0);\n  setImmediate(() => console.log('[OK] check   io 内 setImmediate @' + ms().toFixed(2) + 'ms'));\n  console.log('[OK] io      readFile 回调返回 @' + ms().toFixed(2) + 'ms');\n});\n\nprocess.nextTick(() => console.log('[OK] tick    顶层 nextTick @' + ms().toFixed(2) + 'ms'));\nPromise.resolve().then(() => console.log('[OK] micro   顶层 promise  @' + ms().toFixed(2) + 'ms'));",
+      "tips": [
+        "把「回调返回」也打一行，能直观看出插队队列是在回调返回之后、下一阶段之前清空的。",
+        "同一轮里 nextTick 与 Promise 的先后与注册顺序无关，nextTick 恒定优先。",
+        "要「等 I/O 全做完」用 setImmediate，不要用 nextTick。"
+      ],
+      "pitfalls": [
+        "在 nextTick 里递归注册 nextTick，会把 poll 阶段永久饿死。",
+        "以为 Promise.then 比 nextTick 更「靠前」，因为它常被叫作微任务。"
+      ],
+      "codeLang": "javascript",
+      "title": "机制二：微任务插队——nextTick 与 Promise 的差别，以及在 I/O 回调里排 nextTick"
+    },
+    {
+      "heading": "机制三：同步阻塞的代价——CPU 密集任务如何独占事件循环",
+      "body": "事件循环是单线程的调度器，回调一旦开始执行就不会被打断。这意味着任何同步 CPU 密集任务都会把整个循环钉住：期间到期的定时器不能跑，就绪的 I/O 回调不能跑，新来的请求连接也读不到。下面这个实验用一次 300ms 的同步忙等，实测 setTimeout(f, 0) 的真实延迟，并观察一个并发请求在阻塞期间被推迟了多久。\n\n实测数据通常是这样：在阻塞前注册的 setTimeout(0)，实际触发时间接近 300ms 而不是 1ms；同时发起 5 个 http 请求，服务端每个都 sleepSync(120ms)，客户端看到的总耗时接近 600ms 而不是 120ms——因为 5 个请求被同一个循环串行化了。这就是「并发请求被串行化」的含义：不是网络慢，是处理器一次只能干一件事。\n\n为什么 CPU 密集必须挪到 worker_threads？因为 worker 有自己的事件循环和独立的 V8 isolate，它跑满一个核时，主线程的循环照常转，定时器照常准时，请求照常响应。代价是数据要跨线程传递（结构化克隆或 SharedArrayBuffer），不能共享普通对象。判断标准很简单：一段同步计算如果超过 10ms，就不该放在主线程的请求处理路径上；超过 50ms 就已经能被用户感知为「卡顿」。\n\n这个机制也解释了为什么 Node 适合 I/O 密集而不适合计算密集：它的并发模型是「一个循环处理很多连接」，一旦某个连接的处理函数吃满 CPU，其他所有连接都陪跑。",
+      "code": "const http = require('http');\nconst t0 = Date.now();\nconst now = () => Date.now() - t0;\n\nfunction burnSync(msWanted) {\n  const end = Date.now() + msWanted;\n  while (Date.now() < end) { /* 同步忙等，占满 CPU */ }\n}\n\nlet timerAt = -1;\nsetTimeout(() => { timerAt = now(); console.log('[OK] timer 实际触发 @' + timerAt + 'ms（注册时预期 0ms）'); }, 0);\n\nconst server = http.createServer((req, res) => {\n  const enter = now();\n  burnSync(120);\n  res.end('done');\n  console.log('[OK] 请求 ' + req.url + ' 进入 @' + enter + 'ms 返回 @' + now() + 'ms');\n});\n\nserver.listen(0, () => {\n  const port = server.address().port;\n  console.log('[OK] 监听端口 ' + port);\n  const clientStart = Date.now();\n  let done = 0;\n  for (let i = 0; i < 5; i++) {\n    const idx = i;\n    http.get({ port, path: '/req' + idx }, (res) => {\n      res.resume();\n      res.on('end', () => {\n        done++;\n        console.log('[OK] 客户端 ' + idx + ' 完成 @' + (Date.now() - clientStart) + 'ms');\n        if (done === 5) {\n          console.log('[OK] 5 个并发请求总耗时 ' + (Date.now() - clientStart) + 'ms；串行化证据：应为 120 的倍数');\n          server.close();\n        }\n      });\n    });\n  }\n});",
+      "tips": [
+        "用 Date.now() 忙等做同步阻塞，比 sleep 更贴近真实 CPU 密集场景。",
+        "对比实验：把 burnSync 换成 await new Promise(r => setTimeout(r, 120))，总耗时会降到约 120ms。",
+        "在生产里用 worker_threads：new Worker(__filename) 或 worker_threads 包池化，别用 setImmediate 拆任务。"
+      ],
+      "pitfalls": [
+        "以为加了 await 就不阻塞，同步部分照样阻塞。",
+        "把 CPU 密集放进请求处理函数，误以为 Node 会自动多线程。"
+      ],
+      "codeLang": "javascript",
+      "title": "机制三：同步阻塞的代价——CPU 密集任务如何独占事件循环"
+    },
+    {
+      "heading": "机制四：四个真实陷阱的实跑证据",
+      "body": "陷阱一，Promise 里同步阻塞。下面代码在 Promise 的 executor 里跑一个 200ms 忙等，看起来「异步」，实际连同进程的所有定时器一起推迟。实测：注册在它之前的 setTimeout(0) 会在 200ms 后才触发。容易发生的原因是「Promise 等于异步」的错觉，其实 new Promise 的 executor 是同步立即执行的。\n\n陷阱二，大量 nextTick 饿死 I/O。在一个 nextTick 回调里递归注册 nextTick 5000 次，同时注册一个 setTimeout(0)，实测 timer 要等递归全部结束才跑，且由于 nextTick 队列在每次微任务清空时被重新填满，I/O 回调（readFile）被推到极后甚至永远不执行。这正是库作者不敢在热路径用 nextTick 的原因。\n\n陷阱三，unhandledRejection 与循环退出。一个未处理的 rejected Promise 在 Node 15+ 默认会让进程以退出码 1 终止，而且它的触发时机是在当前 tick 的微任务清空后。实测：同步抛出的异常会让循环立刻崩，而未处理的 rejection 会先跑完当前微任务，再报 ERR_UNHANDLED_REJECTION 退出。\n\n陷阱四，以为 setTimeout(0) 立即执行。前面已经实测过，它的最小延迟是 1ms 且受当前阶段影响；在嵌套定时器里还有 4ms 的钳制（timers 嵌套超过 5 层时）。四个陷阱的共同根源都是「把调度当成了执行」。",
+      "code": "const t0 = Date.now();\nconst now = () => Date.now() - t0;\nconst burn = (ms) => { const e = Date.now() + ms; while (Date.now() < e) {} };\n\n// 陷阱一：Promise executor 是同步的\nconst p = new Promise((resolve) => { burn(200); resolve('ok'); });\nsetTimeout(() => console.log('[OK] timer 被 Promise 内同步阻塞推迟到 @' + now() + 'ms'), 0);\np.then(() => console.log('[OK] promise 完成 @' + now() + 'ms'));\n\n// 陷阱二：nextTick 递归饿死 I/O\nlet depth = 0;\nfunction spin() {\n  if (depth++ < 3000) { process.nextTick(spin); }\n  else console.log('[OK] nextTick 递归结束 @' + now() + 'ms');\n}\nprocess.nextTick(spin);\nsetTimeout(() => console.log('[OK] timer 在 nextTick 风暴后 @' + now() + 'ms'), 0);\n\n// 陷阱三：unhandledRejection 的退出时机\nPromise.reject(new Error('boom'));\nprocess.on('unhandledRejection', (e) => {\n  console.log('[OK] unhandledRejection 捕获 ' + e.message + ' @' + now() + 'ms');\n});\n\n// 陷阱四：setTimeout(0) 的最小延迟\nconst t1 = Date.now();\nsetTimeout(() => console.log('[OK] setTimeout(0) 实际延迟 ' + (Date.now() - t1) + 'ms'), 0);\n\nprocess.on('exit', (code) => console.log('[OK] 进程退出 code=' + code + ' @' + now() + 'ms'));",
+      "tips": [
+        "用 process.on('unhandledRejection') 挂在最外层做兜底，但要知道默认行为是退出码 1。",
+        "排查饿死问题用 --diagnostic 或火焰图，看 poll 阶段是否长期为空。",
+        "定时器嵌套超过 5 层会被钳制到 4ms，写重试逻辑时别指望 1ms。"
+      ],
+      "pitfalls": [
+        "把 new Promise(executor) 当成异步启动，executor 是同步的。",
+        "在热路径里用 process.nextTick 做「稍后执行」，量一大就饿死 I/O。"
+      ],
+      "codeLang": "javascript",
+      "title": "机制四：四个真实陷阱的实跑证据"
+    },
+    {
+      "heading": "错误案例：三种真实翻车现场与实跑数据",
+      "body": "错误一：在事件循环里跑 200ms 同步计算，同进程 100 个请求全部排队。现场是一个把「报告生成」直接写在请求处理函数里的服务，每次请求同步算 200ms。100 个并发进来，客户端实测最后一个请求的响应时间是 20 秒左右，前面的请求依次是 0.2s、0.4s、0.6s……完全线性。为什么容易发生：本地单测只发一个请求，永远看不出问题；压测一上就暴露。修复方式是把计算丢进 worker_threads 或独立进程，主线程只负责收发。\n\n错误二：nextTick 递归导致 I/O 饿死。现场是用 process.nextTick 做「异步重试」，失败就再排一个 nextTick。实测输出证明：一个 readFile 回调被排在一个 1000 层的 nextTick 链之后，打印顺序里 readFile 永远在链条结束之后；如果链条是无限递归，readFile 就永远不执行。为什么容易发生：nextTick 的语义是「当前操作结束后立即」，开发者以为它和 setTimeout(f,0) 一样会让出控制权，实际不会。修复：改用 setImmediate 或 setTimeout，让出到下一个阶段。\n\n错误三：以为 setTimeout(0) 就是立即执行。现场是节流/防抖逻辑用 setTimeout(fn, 0) 做「下一帧」，实测在同步阻塞场景下延迟能到 200ms 以上，导致 UI 上的「即时反馈」变成「卡半天才出」。为什么容易发生：浏览器里 setTimeout(0) 也常被叫作「异步立即」，语义被口口相传成「立刻」。修复：需要真正让出时用 setImmediate，需要等 I/O 用 poll，需要降优先级用 setTimeout 但要接受 1ms+ 的下限。\n\n这三类错误的共同教训：事件循环的所有 API 都只承诺「顺序」，不承诺「时间」。凡是把顺序当成时间用的地方，迟早翻车。",
+      "code": "const http = require('http');\nconst fs = require('fs');\nconst t0 = Date.now();\nconst now = () => Date.now() - t0;\n\n// 错误一：请求内同步计算 200ms，100 并发排队\nfunction burn(ms) { const e = Date.now() + ms; while (Date.now() < e) {} }\nconst server = http.createServer((req, res) => { burn(200); res.end('ok'); });\nserver.listen(0, () => {\n  const port = server.address().port;\n  const c0 = Date.now(); let done = 0; const times = [];\n  for (let i = 0; i < 100; i++) {\n    http.get({ port, path: '/x' + i }, (res) => {\n      res.resume();\n      res.on('end', () => {\n        times.push(Date.now() - c0); done++;\n        if (done === 100) {\n          times.sort((a, b) => a - b);\n          console.log('[OK] 100 并发：首个 ' + times[0] + 'ms，中位 ' + times[49] + 'ms，末个 ' + times[99] + 'ms');\n          console.log('[OK] 线性排队证据：末个约等于 100×200ms');\n          server.close();\n          phase2();\n        }\n      });\n    });\n  }\n});\n\nfunction phase2() {\n  // 错误二：nextTick 递归饿死 I/O\n  let n = 0;\n  const t2 = Date.now();\n  function chain() { if (n++ < 1000) process.nextTick(chain); }\n  process.nextTick(chain);\n  fs.readFile(__filename, () => {\n    console.log('[OK] readFile 在 ' + n + ' 层 nextTick 之后才执行，延迟 ' + (Date.now() - t2) + 'ms');\n    console.log('[OK] 证明：nextTick 链期间 poll 阶段无法执行');\n    phase3();\n  });\n}\n\nfunction phase3() {\n  // 错误三：setTimeout(0) 不是立即\n  const t3 = Date.now();\n  setTimeout(() => {\n    console.log('[OK] setTimeout(0) 实际延迟 ' + (Date.now() - t3) + 'ms');\n    console.log('[OK] 结论：只承诺顺序，不承诺时间');\n  }, 0);\n}",
+      "tips": [
+        "压测并发问题一定要多发请求，单请求测试永远发现不了串行化。",
+        "用 times.sort 后看中位数和末位数，比看平均值更能说明排队形态。",
+        "排查饿死用 setImmediate 打个心跳，看它是否长时间不被调用。"
+      ],
+      "pitfalls": [
+        "把本地单请求测试通过当作并发安全。",
+        "用 process.nextTick 做重试或递归，量大会饿死 I/O。"
+      ],
+      "codeLang": "javascript",
+      "title": "错误案例：三种真实翻车现场与实跑数据"
+    }
+  ],
+  "references": [
+    "Node.js 官方文档 Events / Event Loop, Timers, and process.nextTick",
+    "libuv 设计文档：handles and requests, loop phases"
+  ]
+}

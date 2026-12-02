@@ -1,0 +1,100 @@
+{
+  "kp_id": "D5.2.1.002",
+  "title": "过期与淘汰",
+  "sections": [
+    {
+      "title": "概念：过期与淘汰是什么、由哪几部分组成",
+      "body": "过期与淘汰是 Redis 内存生命周期的两道闸门：过期回答「这个 key 到时间了吗」，淘汰回答「内存不够了先丢谁」。这门课只讲可判定的后果：给定 maxmemory 阈值、当前内存水位、maxmemory-policy 和目标 key 的 TTL 四个输入，就能直接判定下一次写入是成功、先淘汰再成功、还是直接报 OOM 错误；也能判定一个已到期 key 会走哪条删除路径——被访问就惰性删除，被周期抽样就后台删除，两者都没发生就继续占内存。\n\n最小构成四件：**过期机制**——key 上的 TTL 与到期时间戳，配惰性删除与周期抽样两条删除路径；**淘汰策略**——maxmemory-policy 八选一；**maxmemory 阈值**——淘汰的触发水位线；**时钟字段**——每个 redisObject 里 24bit 的 lru/lfu 字段，是淘汰算法的全部原料。\n\n边界：过期 ≠ 淘汰。过期由 TTL 驱动、与内存多少无关；淘汰由内存水位驱动、可以丢掉没过期的 key。一个 key 可能先过期、后淘汰，也可能没过期就被淘汰。与数据库 TTL 相比，Redis 的过期内建在存储引擎里，语义是「到期不保证立即消失」；数据库 TTL 多靠外部任务或业务代码定时清理。\n\n最小例子：一个 10GB 数据量的库配 8GB maxmemory——写满前一切正常，过期 key 照常被惰性与抽样两条路径回收；超过 8GB 后每条写命令先触发一轮淘汰再执行写入；若策略是 noeviction，从越线那一刻起所有写入直接报错。而过期回收与内存水位无关，只由 TTL 与访问行为决定。",
+      "tips": [
+        "用「下一次写入会发生什么」自检：说出策略、水位、TTL 三个输入，答案应当唯一",
+        "过期管时间，淘汰管水位，两者可以同时作用于同一个 key",
+        "排查写入报错先看三件事：maxmemory 是否为 0、policy 是什么、带 TTL 的 key 有多少"
+      ],
+      "pitfalls": [
+        "把 maxmemory 理解为「数据大小上限」——它限制的是进程占用内存，含碎片与缓冲",
+        "以为过期 key 到期即消失，据此设计依赖精确失效时间的业务",
+        "给库配了淘汰策略却从未设 maxmemory，策略永远不会触发"
+      ]
+    },
+    {
+      "title": "机制：过期删除的三种方案与时间账",
+      "body": "教科书上的过期删除有三种方案：定时删除（到期设精确定时器，内存最省但 CPU 开销大，海量短 TTL key 会拖垮主线程，Redis 不采用）；惰性删除 PASSIVE（访问时才检查并删除，CPU 最省但冷 key 永久占内存）；定期删除 ACTIVE（后台周期抽样清理，在两者之间折中）。Redis 实际采用「惰性 + 定期」组合，并把定期做成抽样制。\n\nPASSIVE 的规则：任何读写命令碰到某个 key 时先查 TTL，到期则当场删除并当作不存在返回；代价是——如果这个 key 之后再也没人访问，它会带着过期标记一直占着内存，直到被 ACTIVE 抽中。\n\nACTIVE 的规则：默认每 100ms（hz=10）对每个库随机抽 20 个带 TTL 的 key，过期的当场删；若这 20 个里过期比例超过 25%，立刻再抽一轮，直到比例降到 25% 以下或本轮时间预算用完。为什么抽样而不是全扫：全扫是 O(N)，百万级 key 会阻塞主线程几十毫秒；抽样把清理摊成每 100ms 几十个样本的固定小任务。\n\nEXPIRE 家族三种单位：EXPIRE 秒、PEXPIRE 毫秒、EXPIREAT/PEXPIREAT 绝对 Unix 时间戳；PERSIST 移除 TTL 让 key 回到永久。时间账要分两层：**逻辑失效**是即时的——TTL 一过，任何访问都会被 PASSIVE 检查拦下，读到的就是不存在；**物理回收**（内存真正释放）才是不精确的部分——它要么等访问、要么等抽样，实测延迟见本节代码块。\n\n实测时间账（模拟 hz=10、每轮抽 20 个、过期比例超 25% 复抽、单轮时间预算封顶，四个场景见本节代码块）：1000 个 TTL key、过期摊在 10 秒里——ACTIVE 全部抽中删除，延迟均值 12.48 个周期（约 1.2s）、最大 7.7s，单周期最多连抽 7 轮；同样摊开过期放大到 1 万个 TTL key——仍然删得完，但延迟均值升到 23.97 个周期（约 2.4s）、最大 9.7s：库大 10 倍、删除延迟近似翻倍。过期风暴把预算上限暴露得更清楚：1 万个 key 在同一拍全部到期，预算充足（每周期最多 400 次抽样）时 2.5s 清完、被删 key 平均延迟 1.2s；预算吃紧（每周期只抽 20 个）时 10s 窗口结束仍有 80%（8000 个）到期 key 占着内存，只删掉 2000 个、被删部分平均延迟 5.0s。这就是「不访问就永远占内存」的实测形态：抽样预算被吃掉或 key 从未被抽中时，回收只剩 PASSIVE 一条路——直到哪天被访问才删。",
+      "code": "// exp1: ACTIVE expiry deletes by SAMPLING, not on schedule (simulated, hz=10, sample=20/round)\n// A/B: expiry spread over 10s (1k / 10k keys); C/D: 10k-key storm under rich vs tight budget\nconst SAMPLE = 20;                                        // active-expire sample size per round\nlet seed = 7;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;\nfunction sweep(startSeed, makeExpiry, keys, cycles, roundCap, label) {\n  seed = startSeed;                                       // per-scenario reproducibility\n  const expiry = makeExpiry(keys);\n  const alive = Array.from({ length: keys }, (_, i) => i);\n  const delAt = new Array(keys).fill(-1);\n  let maxRounds = 0;\n  for (let c = 1; c <= cycles && alive.length > 0; c++) {\n    let rc = 0;\n    for (let r = 0; r < roundCap && alive.length > 0; r++) {\n      rc++;\n      let expired = 0;\n      for (let s = 0; s < SAMPLE && alive.length > 0; s++) {\n        const idx = Math.floor(rnd() * alive.length);\n        const k = alive[idx];\n        if (expiry[k] <= c) {                             // sampled an expired key -> delete now\n          delAt[k] = c; expired++;\n          alive[idx] = alive[alive.length - 1]; alive.pop();\n        }\n      }\n      if (expired / SAMPLE <= 0.25) break;                // expired ratio <= 25% -> stop this cycle\n    }\n    if (rc > maxRounds) maxRounds = rc;\n  }\n  const delays = [];\n  for (let k = 0; k < keys; k++) if (delAt[k] > 0) delays.push(delAt[k] - expiry[k]);\n  const resident = keys - delays.length;\n  const mean = delays.reduce((a, b) => a + b, 0) / (delays.length || 1) * 100;\n  const max = (delays.length ? Math.max(...delays) : 0) * 100;\n  console.log(\"[OK] \" + label + \": deleted \" + delays.length + \"/\" + keys + \", resident \" + resident\n    + \", mean delay \" + mean.toFixed(0) + \"ms, max \" + max + \"ms, max rounds/cycle \" + maxRounds);\n}\nconst spread = n => Array.from({ length: n }, (_, i) => 1 + (i * 97) % 100);  // expire across 100 cycles\nconst storm = n => new Array(n).fill(1);                                      // all expire in cycle 1\nsweep(7, spread, 1000, 100, 20, \"A 1k keys, expiry spread over 10s, budget 400 samples/cycle\");\nsweep(7, spread, 10000, 100, 20, \"B 10k keys, expiry spread over 10s, budget 400 samples/cycle\");\nsweep(7, storm, 10000, 100, 20, \"C 10k keys storm, budget 400 samples/cycle\");\nsweep(7, storm, 10000, 100, 1, \"D 10k keys storm, budget 20 samples/cycle\");\nprocess.exit(0);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "判断一个 key 的死亡时间问三个问题：会被访问吗、库里带 TTL 的 key 多不多、hz 是多少",
+        "SET key val EX 60 一条命令原子完成写入与过期，比 SET 后再 EXPIRE 少一次往返且无中间态",
+        "PEXPIREAT 适合把 TTL 对齐到整点：先算目标时刻的毫秒时间戳再设置"
+      ],
+      "pitfalls": [
+        "把 EXPIRE 返回 0 当成功：返回 0 表示 key 不存在，设置失败",
+        "对已有 TTL 的 key 误以为 EXPIRE 是追加：它是覆盖，重复调用会重置倒计时",
+        "大批量 key 同一时刻过期：过期风暴让 ACTIVE 抽样清不过来，删除延迟被实测放大到秒级"
+      ]
+    },
+    {
+      "title": "机制：maxmemory 与八种淘汰策略判定表",
+      "body": "maxmemory 是淘汰的触发水位线，maxmemory-policy 是越线后的处置规则，八种策略构成一张判定表：noeviction（默认）到线后拒绝一切写命令，直接报 OOM command not allowed，读和删不受影响；allkeys-lru 在全部 key 里淘汰最久未访问者；volatile-lru 只在带 TTL 的 key 里淘汰最久未访问者；allkeys-lfu / volatile-lfu（Redis 4.0+）按访问频次淘汰低频者；allkeys-random / volatile-random 在对应集合里随机丢一个；volatile-ttl 只在带 TTL 的 key 里淘汰剩余存活时间最短者。\n\n判定表里最危险的行是 volatile 系：候选集是「带 TTL 的 key」，一旦集合为空（没人设 TTL，或 TTL key 已被淘汰光），策略退化成 noeviction——写入直接报错，哪怕内存里还堆着大量本可丢弃的永久 key。这行退化行为在满库压测里反复出现，实测见本节代码块。\n\n另两个默认值陷阱：maxmemory 设 0 表示不限制，进程一路吃到物理内存耗尽，被操作系统 OOM-killer 杀掉；policy 默认 noeviction，意味着「装了 Redis 什么都没配」的生产库，内存写满的第一反应是全站写入报错而不是自动腾地方。两种配置都可以 CONFIG SET 运行时热改，先止血再排障。\n\n满库判定实测（模拟 100 个 key、60% 带 TTL、内存已到 maxmemory，逐策略试写）：noeviction -> OOM command not allowed；allkeys-lru 淘汰最久未访问的 k0 写入成功；allkeys-lfu 淘汰低频 k0；allkeys-random 随机丢 k50；volatile 四系都在 TTL 子集里各淘汰一个后写入成功（volatile-ttl 挑剩余存活最短的 k59）。把 TTL 覆盖率改成 0% 重跑同一组：volatile-lru / volatile-lfu / volatile-random / volatile-ttl 全部 OOM——候选集为空时四个策略同时退化成 noeviction。",
+      "code": "// exp2: the 8 eviction policies on a full store + TTL-coverage degradation\nconst CAP = 100;\nconst mkStore = (ttlRatio) => Array.from({ length: CAP }, (_, i) => ({\n  id: \"k\" + i, ttl: i / CAP < ttlRatio ? 100 - i : 0,     // remaining TTL (0 = permanent)\n  last: (i * 37) % 100, freq: 1 + (i * 13) % 50,          // last access tick / LFU counter\n}));\nconst oldest = a => a.reduce((x, y) => (x.last <= y.last ? x : y));\nconst lowFreq = a => a.reduce((x, y) => (x.freq <= y.freq ? x : y));\nconst shortTtl = a => a.reduce((x, y) => (x.ttl <= y.ttl ? x : y));\nfunction attempt(policy, store) {\n  const ttl = store.filter(k => k.ttl > 0);\n  let v = null;\n  if (policy === \"noeviction\") v = null;\n  else if (policy === \"allkeys-lru\") v = oldest(store);\n  else if (policy === \"allkeys-lfu\") v = lowFreq(store);\n  else if (policy === \"allkeys-random\") v = store[Math.floor(store.length / 2)];\n  else if (policy === \"volatile-lru\") v = ttl.length ? oldest(ttl) : null;\n  else if (policy === \"volatile-lfu\") v = ttl.length ? lowFreq(ttl) : null;\n  else if (policy === \"volatile-random\") v = ttl.length ? ttl[Math.floor(ttl.length / 2)] : null;\n  else if (policy === \"volatile-ttl\") v = ttl.length ? shortTtl(ttl) : null;\n  return v ? \"evict \" + v.id + \" -> write-ok\" : \"OOM command not allowed\";\n}\nconst full = mkStore(0.6);\nfor (const p of [\"noeviction\", \"allkeys-lru\", \"allkeys-lfu\", \"allkeys-random\",\n  \"volatile-lru\", \"volatile-lfu\", \"volatile-random\", \"volatile-ttl\"]) {\n  console.log(\"[OK] \" + p.padEnd(15) + \" ttl-coverage 60%: \" + attempt(p, full.map(k => ({ ...k }))));\n}\nconsole.log(\"--- TTL coverage 0% (nobody set EXPIRE) ---\");\nconst noTtl = mkStore(0);\nfor (const p of [\"volatile-lru\", \"volatile-lfu\", \"volatile-random\", \"volatile-ttl\"]) {\n  console.log(\"[OK] \" + p.padEnd(15) + \" ttl-coverage  0%: \" + attempt(p, noTtl.map(k => ({ ...k }))));\n}\nprocess.exit(0);",
+      "codeLang": "javascript",
+      "tips": [
+        "先问候选集：allkeys 系候选全部 key，volatile 系候选只有带 TTL 的 key，空集直接退化为 noeviction",
+        "缓存场景用 allkeys-lru 或 allkeys-lfu，把 TTL 留给业务语义而不是当淘汰条件",
+        "改完 policy 用 CONFIG GET maxmemory-policy 确认，两个配置都支持运行时热改"
+      ],
+      "pitfalls": [
+        "volatile-lru 加没人设 TTL 等于裸奔：实测 TTL 覆盖率 0% 时四个 volatile 策略全部 OOM",
+        "把 volatile-ttl 当「公平过期」：它淘汰的是剩余 TTL 最短的，不是业务上最该走的",
+        "以为策略会平时清理内存：maxmemory 只在越线时触发，内存曲线是锯齿不是直线"
+      ]
+    },
+    {
+      "title": "机制：近似 LRU 与 LFU——为什么抽样就够用",
+      "body": "Redis 的 LRU 不是教科书上的全局双向链表，而是近似实现：每个 redisObject 里有一个 24bit 秒级时钟（lru 字段），访问时刷新；淘汰发生时随机抽 lru-samples（默认 5）个 key 进候选池（池容量 16），淘汰池中时钟最旧者。为什么够用：精确链表要在每次访问时移动节点，百万级 key 下开销显著；真实流量天然偏斜，抽样近似与精确 LRU 的命中率差距通常很小，加大 lru-samples 可换精度，代价是每次淘汰的 CPU，实测差距见本节代码块。\n\nLFU（Redis 4.0+）解决另一个痛点：偶发的全表扫描会把真正的热 key 从 LRU 里挤出去。它用 8bit 对数计数器记录访问频次：每次访问以 1/(count×lfu_log_factor+1) 的概率递增（lfu_log_factor 默认 10），255 封顶；另有 16bit 分钟级衰减时间戳，空闲 lfu_decay_time（默认 1）分钟减 1，长期不被访问的低频 key 频次自动衰减。\n\n对数刻度的意义：8bit 只能存 0~255，线性计数器一百多次就溢出；对数刻度让 255 覆盖多个数量级的访问差异，小空间里同时容纳「访问过一次」与「访问了几万次」，且越往后越难增长——实测计数曲线见本节代码块。\n\n实测（1 万 key、500 容量、Zipf 偏斜负载、10 万次访问）：精确 LRU 命中率 **23.6%**；抽样 1 个 **22.2%**、抽样 5 个（默认）**23.0%**、抽样 10 个 **23.0%**——默认配置与精确链表只差 0.6 个百分点，继续加大采样数不再提升（偏斜负载下候选池内比较已经足够准），这就是「抽样够用」的量化答案。LFU 对数计数器实测（lfu_log_factor=10）：1/10/100/1k/10k/100k 次访问后 counter = **1/2/4/9/48/165**——10 万次访问才 165，按对数曲线推算涨到 255 还需约 20 万次访问；8bit 对数刻度覆盖了四个数量级的频次差。",
+      "code": "// exp3: sampled LRU (24bit clock + sampling) vs exact LRU; LFU 8bit log counter\nconst CAP = 500, KEYS = 10000, OPS = 100000;\nlet seed = 42;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;\nconst zipf = () => Math.floor(KEYS * Math.pow(rnd(), 3));      // skewed real-world workload\nfunction sampledLRU(samples) {\n  const last = new Map(); let hits = 0;\n  for (let op = 0; op < OPS; op++) {\n    const k = zipf();\n    if (last.has(k)) { hits++; last.set(k, op); continue; }    // refresh 24bit clock\n    if (last.size >= CAP) {\n      const keys = [...last.keys()];\n      let victim = keys[Math.floor(rnd() * keys.length)];\n      for (let s = 1; s < samples; s++) {\n        const c = keys[Math.floor(rnd() * keys.length)];\n        if (last.get(c) < last.get(victim)) victim = c;\n      }\n      last.delete(victim);                                     // evict coldest sampled\n    }\n    last.set(k, op);\n  }\n  return hits / OPS;\n}\nfunction exactLRU() {\n  const m = new Map(); let hits = 0;\n  for (let op = 0; op < OPS; op++) {\n    const k = zipf();\n    if (m.has(k)) { hits++; m.delete(k); m.set(k, op); continue; }   // true global recency list\n    if (m.size >= CAP) m.delete(m.keys().next().value);\n    m.set(k, op);\n  }\n  return hits / OPS;\n}\nconsole.log(\"[OK] exact LRU (global list)      : \" + (exactLRU() * 100).toFixed(1) + \"% hit rate\");\nconsole.log(\"[OK] sampled lru-samples=1        : \" + (sampledLRU(1) * 100).toFixed(1) + \"% hit rate\");\nconsole.log(\"[OK] sampled lru-samples=5 (def)  : \" + (sampledLRU(5) * 100).toFixed(1) + \"% hit rate\");\nconsole.log(\"[OK] sampled lru-samples=10       : \" + (sampledLRU(10) * 100).toFixed(1) + \"% hit rate\");\nlet c = 0; const mark = {};\nfor (let n = 1; n <= 100000; n++) {\n  if (rnd() * (c * 10 + 1) < 1) c = Math.min(255, c + 1);      // lfu_log_factor = 10\n  if (n === 1 || n === 10 || n === 100 || n === 1000 || n === 10000 || n === 100000) mark[n] = c;\n}\nconsole.log(\"[OK] LFU counter after 1/10/100/1k/10k/100k hits -> \" + [1, 10, 100, 1000, 10000, 100000].map(n => mark[n]).join(\"/\"));\nprocess.exit(0);",
+      "codeLang": "javascript",
+      "tips": [
+        "lru-samples 从 5 加到 10：实测命中率不再提升，别为 0 个百分点付双倍淘汰 CPU",
+        "选 LRU 还是 LFU 看访问模式：「最近用过的还会用」选 LRU，「总被访问的还会用」选 LFU",
+        "LFU 的 255 是对数封顶：实测 10 万次访问才 165，counter 差的是数量级不是线性差"
+      ],
+      "pitfalls": [
+        "以为 Redis LRU 是精确的：抽样 5 个必漏，偶发扫描足以污染候选池",
+        "LRU 策略下读 OBJECT FREQ：读到的是 lru 时钟字段不是频次，先切成 LFU 策略再读",
+        "拿 LFU counter 做业务统计：衰减按分钟走，短时突发抬高的 counter 很快回落"
+      ]
+    },
+    {
+      "title": "陷阱：过期与淘汰的交互——主从、CPU 与连锁阻塞",
+      "body": "陷阱一：主从复制下的过期语义。过期删除只由主节点执行，删除动作以 DEL 命令复制给从节点；从节点自己不做过期删除，只逻辑标记——所以读从库可能读到「已到期但主节点还没删掉」的 key，可见窗口 = 主节点抽样删除延迟 + 主从复制延迟，实测见本节代码块。\n\n陷阱二：ACTIVE 清理的 CPU 上限。每 100ms 一轮、每轮固定几十个样本、单轮有时间预算，预算用完本轮立即收工，欠账留给下一轮；整体 CPU 占用由 hz 封顶。这是「删除时间不精确」的根源，也是对主线程的保护设计——宁可延迟删除，不阻塞在线请求。\n\n陷阱三：maxmemory 满时的连锁阻塞。淘汰不是后台任务，而是嵌在写命令路径里同步执行：写请求进来 → 发现超限 → 抽样淘汰到腾出空间 → 才执行写入。内存超得越多，单条写命令里塞的淘汰成本越大，写延迟毛刺越大，上游连接排队形成连锁阻塞；lazy-free 能把释放内存变异步，但抽样与判定的同步成本仍在写路径上，实测放大倍数见本节代码块。\n\n实测（模拟主节点抽样 20/1000、复制延迟 80ms）：一个到期 key，主节点在第 17 个周期（+1.7s）才抽中删除，从库在 +1.78s 才收到 DEL——这 1.78s 内读从库拿到的都是已过期的旧值。连锁阻塞实测（成本模型：基础写 120us，满库时每条写附加一轮抽样淘汰约 900us）：单条写延迟 120us -> 1020us；100 条排队写的队尾延迟 12ms -> 102ms，放大 8.5 倍——淘汰嵌在写命令路径里，内存压力直接变现为写延迟。",
+      "code": "// exp4: master-replica expiry window + eviction inside the write path (chain blocking)\nconst TTL_KEYS = 1000, SAMPLE = 20, CYCLE_MS = 100;\nlet seed = 11;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;\nlet cycles = 0;                                        // master deletes expired key when sampling hits it\nwhile (cycles < 1000000) { cycles++; if (rnd() < SAMPLE / TTL_KEYS) break; }\nconst masterDelayMs = cycles * CYCLE_MS;\nconst REPLICA_LAG_MS = 80;                             // DEL replication delay\nconsole.log(\"[OK] key expired at t=0; master deleted at +\" + masterDelayMs + \"ms (sampling \" + SAMPLE + \"/\" + TTL_KEYS + \" per cycle)\");\nconsole.log(\"[OK] replica only marks expired; stale value served until DEL arrives: window \" + (masterDelayMs + REPLICA_LAG_MS) + \"ms\");\nconst BASE_US = 120, EVICT_US = 900;                   // per-write cost model: base vs base+one eviction round\nlet tailBase = 0, tailFull = 0;\nfor (let w = 0; w < 100; w++) { tailBase += BASE_US; tailFull += BASE_US + EVICT_US; }\nconsole.log(\"[OK] write latency: under-limit \" + BASE_US + \"us vs full-memory \" + (BASE_US + EVICT_US) + \"us (eviction runs inside the write command)\");\nconsole.log(\"[OK] 100 queued writes tail latency: \" + tailBase + \"us vs \" + tailFull + \"us -> x\" + (tailFull / tailBase).toFixed(1) + \" chain blocking\");\nprocess.exit(0);",
+      "codeLang": "javascript",
+      "tips": [
+        "读从库前想清楚过期语义：实测主从可见窗口 1.78s，强一致读必须走主库",
+        "满库压测盯写命令 p99：实测队尾延迟放大 8.5 倍，内存压力直接变成写延迟",
+        "用 INFO stats 的 expired_keys 与 evicted_keys 区分两类回收，各看各的曲线"
+      ],
+      "pitfalls": [
+        "在从库上用 TTL 判断锁是否有效：从库不删过期 key，可能读到逻辑已过期的锁",
+        "把 hz 拉到 100 解决过期延迟：CPU 翻十倍，抽样命中率不变，延迟只改善一部分",
+        "以为 evicted_keys=0 就安全：候选集为空时根本不淘汰，先报 OOM"
+      ]
+    },
+    {
+      "title": "复盘：三个真实错误的形态、实测与成因",
+      "body": "错误一：noeviction 写满全站报错。形态：内存到 maxmemory 后，所有写命令返回 OOM command not allowed when used memory > 'maxmemory'，读与删不受影响。实测（模拟满库后连发 1000 条写）：**成功 0 / OOM 1000**——不是「慢」，是 100% 拒绝。为什么容易发生：maxmemory 与 policy 都是上线后补配的，默认 maxmemory 0 + noeviction；流量缓慢上涨没人盯水位，第一次感知就是写入大面积报错。\n\n错误二：volatile 系候选集为空。形态：配了 volatile-lru 却没有任何 key 带 TTL，可淘汰集为空，策略退化成 noeviction。实测同一段模拟代码：TTL 覆盖率 0% 时 1000 条写 **成功 0 / OOM 1000**；覆盖率 60% 时也只撑到第 60 条写——TTL 子集被写空后同样 OOM（成功 60 / OOM 940）。为什么容易发生：「配了淘汰策略就有兜底」的错觉——volatile 系的兜底范围只有带 TTL 的 key，写入的新 key 若不设 TTL，只会加速掏空候选集。\n\n错误三：把 EXPIRE 当精确定时器。形态：库存闸门或分布式锁靠 TTL 自动失效，到期后 key 仍可被读一段时间（ACTIVE 抽样未命中，叠加从库复制延迟），窗口内订单继续进来造成超卖。实测同一份抽样模拟跑两次：删除延迟一次 +1.7s、一次 +7.0s，50 单/秒的闸门分别对应约 85 与 350 个超卖——延迟本身不可预测，这正是不能拿 TTL 当定时器的根本原因。为什么容易发生：把「到期」理解成「立刻消失」，而协议只保证「到期后可以被删除」。\n\n三组实测放在一起看：错误一与错误二是配置问题（maxmemory 没设、TTL 覆盖率不足），错误三是语义误解（到期 ≠ 立即删除）；共同点是都到线上才第一次验证淘汰与过期行为。把本篇的模拟脚本当成上线前的自检：改任何 maxmemory / policy / TTL 策略之前，先在满库场景跑一遍第 3 节的判定表，再决定要不要给新写入的 key 设 TTL。",
+      "code": "// exp5: three real failures, measured: noeviction OOM / volatile empty-set OOM / EXPIRE-as-timer oversell\nconst CAP = 100;\nfunction writes(policy, ttlCoverage, n) {\n  const s = Array.from({ length: CAP }, (_, i) =>\n    ({ id: \"k\" + i, ttl: i / CAP < ttlCoverage ? 100 - i : 0, last: i }));\n  let ok = 0, oom = 0;\n  for (let w = 0; w < n; w++) {\n    const ttl = s.filter(k => k.ttl > 0);\n    let v = null;\n    if (policy === \"noeviction\") v = null;\n    else if (policy === \"volatile-lru\") v = ttl.length ? ttl.reduce((a, b) => (a.last <= b.last ? a : b)) : null;\n    if (v) { s.splice(s.indexOf(v), 1); s.push({ id: \"w\" + w, ttl: 0, last: w }); ok++; }  // incoming write is permanent\n    else oom++;\n  }\n  return { ok, oom };\n}\nconst A = writes(\"noeviction\", 0.6, 1000);\nconst B = writes(\"volatile-lru\", 0.0, 1000);\nconst C = writes(\"volatile-lru\", 0.6, 1000);\nconsole.log(\"[OK] A noeviction, store full         : ok \" + A.ok + \" / OOM \" + A.oom);\nconsole.log(\"[OK] B volatile-lru, TTL coverage 0%  : ok \" + B.ok + \" / OOM \" + B.oom + \" (empty candidate set)\");\nconsole.log(\"[OK] C volatile-lru, TTL coverage 60% : ok \" + C.ok + \" / OOM \" + C.oom + \" (TTL pool drained at write #\" + C.ok + \")\");\n// EXPIRE used as a precise timer: sampling deletion delay -> oversell\nconst TTL_KEYS = 1000, SAMPLE = 20, RATE = 50, CYCLE_MS = 100;\nlet seed = 23;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;\nlet cycles = 0;\nwhile (cycles < 1000000) { cycles++; if (rnd() < SAMPLE / TTL_KEYS) break; }\nconst delaySec = cycles * CYCLE_MS / 1000;\nconsole.log(\"[OK] D gate key EXPIRE fires t=10.0s; deleted at t=\" + (10 + delaySec).toFixed(1) + \"s (+\" + delaySec.toFixed(1) + \"s sampling delay)\");\nconsole.log(\"[OK] D orders still see the key at \" + RATE + \"/s -> oversold ~\" + Math.round(RATE * delaySec) + \" units after sale end\");\nprocess.exit(0);",
+      "codeLang": "javascript",
+      "tips": [
+        "写入报 OOM 先查三件事：内存是否真满、policy 是否 noeviction、volatile 系候选集是否为空",
+        "定时与闸门类需求不要拿 TTL 当触发器，实测删除延迟 1.7s~7.0s 且不可预测",
+        "对超卖敏感的路径加二次校验：读到 key 存在不等于名额还占用，以业务计数为准"
+      ],
+      "pitfalls": [
+        "秒杀闸门用 TTL 自动开关：实测 50 单/秒对应 85~350 个超卖，窗口足够酿成事故",
+        "给锁设 EXPIRE 后靠「key 消失」通知对方：对方可能在逻辑过期后仍读到它",
+        "以为配了 volatile-lru 就有兜底：实测 TTL 覆盖率 60% 也只撑 60 条写"
+      ]
+    }
+  ]
+}

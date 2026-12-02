@@ -1,0 +1,100 @@
+{
+  "kp_id": "D5.2.3.005",
+  "title": "消息设计",
+  "sections": [
+    {
+      "title": "概念：消息设计是什么、由哪几部分组成",
+      "body": "一条消息发出去就收不回来：它被持久化、被复制、被一批互不相识的消费者读到，还可能在故障重投时被读第二遍。消息设计回答的是两个可判定问题。其一，格式能否演进——老消费者读到新字段是跳过还是崩溃，决定了生产端是被历史格式绑架、每次发版都要拉齐所有消费方，还是可以独立迭代；其二，能否去重——没有全局唯一的消息 ID，重投造成的重复消费无法识别，扣款重复执行、库存重复扣减，往往对账时才发现。本篇实测：4 个分库各发 25000 个自增序号，10 万条消息只剩 2.5 万个不同 ID，7.5 万条在去重表里互相顶替——这就是「无法去重」的具体形状。\n\n最小构成四件：**信封**，header 承载治理信息（messageId、type、version、timestamp、traceId），payload 承载业务数据，两者职责不得混；**schema 约定**，字段名、类型与演进规则，没有它，消费方只能靠猜字段解析；**大小与批量策略**，单条多大、一批多少条、攒批等待多久，这组参数直接决定吞吐与延迟曲线；**风格选择**，发「发生了什么」的事件还是发「现在长什么样」的快照，决定消费方拿到的是历史还是终态。\n\n边界两条。**消息不是 RPC**：发出去不期待同步回复，失败不抛回调用方，靠重试、死信队列与对账兜底；把它当 RPC 用，超时重试就会造成双重执行。**事件不是命令**：OrderPaid 是已经发生的事实，消费方自行决定做什么；RefundOrder 才是要求对方去做的事，命令需要应答与重试语义，事件不需要。\n\n最小例子给个数字感：同样 20MB 业务数据，按 1KB 一条是 20764 条，按 100KB 一条只有 205 条；实测单条序列化 1KB 为 0.6 微秒、100KB 为 48.5 微秒，相差 84 倍。条数决定固定开销被乘多少次，字节数决定每次开销有多大——这两个数字怎么组合，就是机制三要算的账。",
+      "tips": [
+        "用两条判定自查：新消息旧消费者不崩且行为正确；同一消息投递两次，业务结果不变。",
+        "先定 header 字段集，再定 payload schema：header 是契约中的契约，改动代价最大。",
+        "把消息设计评审提到与 API 评审同级：格式一旦有消费者，就是公开契约。"
+      ],
+      "pitfalls": [
+        "把消息当 RPC 用：发送后阻塞等回复，超时重试造成双重执行。",
+        "payload 里塞「以后可能有用」的字段：没人消费的字段是纯演进负担。",
+        "以「现在没人会改」为设计依据：消息的生命周期比这次发版长得多。"
+      ]
+    },
+    {
+      "title": "机制一：信封结构——header 四件套与消息 ID 的唯一性",
+      "body": "信封结构把投递治理与业务数据分开：header 至少四件套——messageId、type、version、timestamp，外加 traceId 把 HTTP 入口到消息消费串成一条链路。实测一条 OrderPaid 消息：信封全序列化 186 字节，payload 只有 31 字节，header 开销 155 字节——这 155 字节买的不是体积，是幂等去重、路由分发、兼容分支与全链路追踪的全部依据；删掉任何一项，省下的字节都会在别处加倍偿还。\n\nmessageId 是幂等消费的基石：消费端按 ID 维护去重表（内存 Set、Redis 或数据库唯一键），同一 ID 只处理一次。生成侧必须全局唯一，去重表才有意义。两条主流路线：UUIDv4 无中心依赖，实测连发 100000 个、集合去重后仍是 100000 个，碰撞概率可忽略；时间戳+机器号+序列号可读且有序，但要防时钟回拨与序列回绕。反面实测：拿分库自增序号当消息 ID，4 个分库各发 25000 条，10 万条消息只剩 2.5 万个不同 ID、7.5 万条互相顶替，去重表直接失效——这就是「自增 ID 撞号」的具体形状。\n\ntype 字段决定路由与反序列化依据，这里藏着「一个 topic 承载多类消息」与「拆分 topic」的取舍：实测一个混合 topic 的 3 万条消息里找 OrderPaid，全量扫描 0.92 毫秒才命中 1 万条；拆分后消费方直接收到自己的消息，不需要扫描。单 topic 省资源，但 schema 演进互相牵连、消费方要读全量再过滤；拆分则隔离清晰、积压与扩容互不影响，代价是 topic 数量与配置管理成本。经验法则：同一业务域、同一类消费方合一个 topic；SLA 不同或流量特征不同就拆。version 供消费方做兼容分支，timestamp 供乱序防护与对账排序。",
+      "tips": [
+        "messageId 首选 UUIDv4 或时间戳+机器号+序列号，生成侧保证全局唯一，去重表才有意义。",
+        "type 用受控字符串常量并登记注册表，禁止自由文本。",
+        "traceId 从 HTTP 入口透传进消息头，全链路排查才有抓手。"
+      ],
+      "pitfalls": [
+        "拿数据库自增 ID 当 messageId：分库分表后撞号，实测 10 万条只剩 2.5 万个不同 ID，去重失效。",
+        "一个 topic 混装不同 SLA 的消息：一条慢消息拖垮同队所有业务。",
+        "header 只写时间不写 version：消费方失去兼容分支依据，只能整体停机升级。"
+      ],
+      "code": "// Node v24, in-memory only: no Kafka involved. Envelope header design.\nconst crypto = require(\"node:crypto\");\n// measured in this run: UUIDv4 uniqueness\nconst uuids = new Set();\nfor (let i = 0; i < 100000; i++) uuids.add(crypto.randomUUID());\nconsole.log(\"[1] UUIDv4 issued=100000 unique=\" + uuids.size + (uuids.size === 100000 ? \" [OK]\" : \" FAIL\"));\n// anti-pattern: DB autoincrement id issued per shard (every shard starts from 1)\nconst ids = new Set(); const SHARDS = 4, PER = 25000;\nfor (let s = 0; s < SHARDS; s++) for (let i = 1; i <= PER; i++) ids.add(\"seq-\" + i);\nconsole.log(\"[2] shard-autoincrement issued=\" + (SHARDS * PER) + \" distinct=\" + ids.size +\n  \" collisions=\" + (SHARDS * PER - ids.size) + \" -> dedup table is useless\");\n// envelope: header carries governance fields, payload carries business data\nfunction envelope(type, payload) {\n  return { header: { messageId: crypto.randomUUID(), type: type, version: 1,\n    timestamp: Date.now(), traceId: \"tr-\" + crypto.randomUUID().slice(0, 8) }, payload: payload };\n}\nconst m = envelope(\"OrderPaid\", { orderId: \"O-1\", amount: 9900 });\nconst all = JSON.stringify(m).length, pay = JSON.stringify(m.payload).length;\nconsole.log(\"[3] envelope bytes=\" + all + \" payload bytes=\" + pay +\n  \" header overhead=\" + (all - pay) + \" bytes/msg\");\n// one mixed topic vs per-type topics: consumer scan cost\nconst types = [\"OrderCreated\", \"OrderPaid\", \"OrderRefunded\"];\nconst stream = [];\nfor (let i = 0; i < 30000; i++) stream.push({ header: { type: types[i % 3] }, payload: {} });\nlet hits = 0;\nconst t0 = process.hrtime.bigint();\nfor (const x of stream) if (x.header.type === \"OrderPaid\") hits++;\nconst t1 = process.hrtime.bigint();\nconsole.log(\"[4] mixed topic: scanned=30000 hits=\" + hits +\n  \" scan=\" + (Number(t1 - t0) / 1e6).toFixed(2) + \"ms; per-type topic needs no scan\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制二：schema 演进与兼容性——旧消费者还活着是硬约束",
+      "body": "schema 演进的硬约束是：你今天发的新消息，会被还没升级的老代码读到。所以兼容的前提是**消费端忽略未知字段**——不认识的新字段直接跳过，而不是校验报错。实跑兼容矩阵给出三种结果：v1 消息给 v2 消费者读，缺失的 couponId 用默认值 null 补齐，解析成功；v2 消息给宽松的 v1 消费者读，忽略未知字段 couponId，成功；同样的 v2 消息给严格校验的 v1 消费者读，抛 unknown field: couponId，全量消费失败。三条演进规则由此而来：新增字段必须带默认值，新消费者读旧消息用默认值兜底；删字段要走过渡期，先停止写入、观察一个完整消费周期、再物理删除，因为旧消费者可能还在读；枚举只加值不改名，改名对旧消费者等于删旧值加新值。\n\n为什么消息体不要深度嵌套大对象，实测最能说明问题：同一份 5000 条明细的订单，扁平结构 5002 个对象、204KB；每条明细外面各包 12 层「通用包装」后，对象数涨到 65002 个（13 倍）、字节涨到 744KB（3.6 倍），序列化从 0.6 毫秒涨到 3.4 毫秒（5.7 倍），解析从 1.9 毫秒涨到 8.2 毫秒（4.3 倍），而消费方只想取每条明细的 price 求和，访问耗时从 0.2 毫秒涨到 1.1 毫秒。嵌套越深，取一个字段要拆整棵树；这 12 层是谁加的越说不清，越没人敢删——演进成本比序列化成本更贵。经验：嵌套不超过 3 层，一条消息聚焦一件事；「通用包装层」在消息体里是反模式，不是扩展点。",
+      "tips": [
+        "新字段必带默认值；消费端两件事：未知字段忽略、缺失字段兜底。",
+        "删字段三步走：停写、观察一个完整消费周期、再物理删除。",
+        "枚举加值先在消费端补 default 分支，再上线生产端新值。"
+      ],
+      "pitfalls": [
+        "用严格 JSON Schema 校验未知字段即拒绝：新字段一上线就全量消费失败。",
+        "把枚举改名当普通重构：IDE 一键替换，历史消息读出来就是 unknown value。",
+        "为复用领域模型把消息体嵌十几层：实测对象数 13 倍、解析 4.3 倍，演进成本双输。"
+      ],
+      "code": "// Node v24, in-memory. Schema evolution matrix + the real cost of deep nesting.\nfunction strictV1(msg) {\n  for (const k of Object.keys(msg)) if (k !== \"orderId\" && k !== \"amount\") throw new Error(\"unknown field: \" + k);\n  return { orderId: msg.orderId, amount: msg.amount };\n}\nfunction tolerantV1(msg) { return { orderId: msg.orderId, amount: msg.amount }; }\nfunction tolerantV2(msg) {\n  return { orderId: msg.orderId, amount: msg.amount,\n    couponId: msg.couponId === undefined ? null : msg.couponId }; // missing field -> default\n}\nconst v1Msg = { orderId: \"O-1\", amount: 100 };\nconst v2Msg = { orderId: \"O-2\", amount: 200, couponId: \"C-9\" };\nfunction tryRun(label, fn) {\n  try { console.log(label + \" -> [OK] \" + JSON.stringify(fn())); }\n  catch (e) { console.log(label + \" -> FAIL \" + e.message); }\n}\nconsole.log(\"[matrix]\");\ntryRun(\"  v1 msg -> v2 consumer (missing couponId -> default null)\", () => tolerantV2(v1Msg));\ntryRun(\"  v2 msg -> v1 tolerant (ignore unknown field)\", () => tolerantV1(v2Msg));\ntryRun(\"  v2 msg -> v1 strict (unknown field -> throw)\", () => strictV1(v2Msg));\nfunction items(n, wrap) {\n  const out = [];\n  for (let i = 0; i < n; i++) {\n    let it = { id: i, name: \"widget\", price: 1999 };\n    if (wrap) for (let d = 0; d < 12; d++) it = { data: it }; // generic wrapper stacked 12 deep, per item\n    out.push(it);\n  }\n  return { orderId: \"O-1\", items: out };\n}\nfunction countObjects(o) {\n  if (o === null || typeof o !== \"object\") return 0;\n  let c = 1;\n  for (const k in o) c += countObjects(o[k]);\n  return c;\n}\nfor (const [name, o] of [[\"flat\", items(5000, false)], [\"deep12\", items(5000, true)]]) {\n  const t0 = process.hrtime.bigint(); const s = JSON.stringify(o); const t1 = process.hrtime.bigint();\n  const p0 = process.hrtime.bigint(); const back = JSON.parse(s); const p1 = process.hrtime.bigint();\n  const a0 = process.hrtime.bigint();\n  let total = 0;\n  for (const it of back.items) { let x = it; while (x.data) x = x.data; total += x.price; }\n  const a1 = process.hrtime.bigint();\n  console.log(name + \": objects=\" + countObjects(o) + \" bytes=\" + s.length +\n    \" stringify=\" + (Number(t1 - t0) / 1e6).toFixed(1) + \"ms parse=\" + (Number(p1 - p0) / 1e6).toFixed(1) +\n    \"ms sumPrice=\" + (Number(a1 - a0) / 1e6).toFixed(1) + \"ms\");\n}",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制三：消息大小与批量的账——每条消息都有固定开销",
+      "body": "每条消息都有与字节数无关的固定开销：帧头、校验、索引项、一次网络往返、一次刷盘摊销。所以小消息的吞吐上限被**条数**卡住，而不是被字节数卡住。先看序列化本身：实测 1KB 消息单条序列化 0.6 微秒，100KB 消息 48.5 微秒，84 倍——字节多了 100 倍，成本只多 84 倍，因为 JSON 的键名等结构开销不随填充字段增长；但同样 20MB 业务数据，1KB 装成 20764 条、100KB 只装 205 条，条数差 100 倍，条数才是固定开销的乘数。\n\n批量是把固定开销摊薄的杠杆，实测曲线（broker 单条交互成本取典型提交值 SEND=15 微秒、每批开销 30 微秒，脚本内显式声明这是建模常数）：2048 条 1KB 消息逐条发，broker 交互 2048 次、吞吐 21942 条/秒；攒 10 条批发，交互降到 205 次、吞吐 196856 条/秒，涨 9 倍；攒 100 条批，交互 21 次、吞吐 964426 条/秒，再涨 5 倍；攒 1000 条后边际递减（1559143 条/秒），因为序列化成本开始占主导。代价是攒批等待：延迟敏感链路要按条数与字节数双阈值触发，先到先发，并给攒批时间设上限防止延迟尖刺。\n\n大 payload 一律**引用化**：图片、文件不进消息体，消息只带对象存储 key 加元数据（大小、类型、校验和），消费方按需拉取、可缓存、可走 CDN。理由很实际：一条 5MB 的 base64 图片进 topic，会把整个分区的页缓存和所有消费者拖下水，而对象存储自带生命周期管理——消息系统不是文件系统。",
+      "tips": [
+        "攒批用条数与字节数双阈值触发，先到先发，并设攒批等待上限。",
+        "大文件一律引用化：消息带对象存储 key、大小与校验和。",
+        "监控每条平均字节与 p99 延迟，两个指标一起看才定位得了劣化。"
+      ],
+      "pitfalls": [
+        "把 base64 图片直接塞进消息体：页缓存与复制带宽被一条消息拖垮。",
+        "只设条数阈值不设字节上限：一条大消息把整批撑爆。",
+        "压测只看平均吞吐不看延迟分布：攒批的尾延迟被平均掩盖。"
+      ],
+      "code": "// Node v24, in-memory. Message size & batching: what the fixed per-send overhead buys.\n// Serialization cost is measured live below; the per-broker-send cost is a MODELED constant\n// (SEND=15us, BATCH_OVH=30us, typical single-message commit figures), stated openly.\nfunction payloadOf(kb) { return { orderId: \"O-1\", pad: \"x\".repeat(kb * 1024 - 40) }; }\nfunction measure(kb, n) {\n  const p = payloadOf(kb); const bytes = JSON.stringify(p).length;\n  const t0 = process.hrtime.bigint();\n  for (let i = 0; i < n; i++) JSON.stringify(p);\n  const t1 = process.hrtime.bigint();\n  return { bytes: bytes, ser: Number(t1 - t0) / 1e9 / n };\n}\nconst one = measure(1, 20000), big = measure(100, 512);\nconsole.log(\"[size] 1KB msg: bytes=\" + one.bytes + \" serialize=\" + (one.ser * 1e6).toFixed(1) + \"us\");\nconsole.log(\"[size] 100KB msg: bytes=\" + big.bytes + \" serialize=\" + (big.ser * 1e6).toFixed(1) +\n  \"us (\" + (big.ser / one.ser).toFixed(0) + \"x of 1KB)\");\nconsole.log(\"[count] 20MB payload = \" + Math.ceil(20 * 1024 * 1024 / one.bytes) + \" x 1KB msgs, or \" +\n  Math.ceil(20 * 1024 * 1024 / big.bytes) + \" x 100KB msgs\");\n// batching curve: total = N*serialize + batches*(SEND + BATCH_OVH)\nconst N = 2048, SEND = 15e-6, BOVH = 30e-6;\nconsole.log(\"[batch curve] \" + N + \" x 1KB msgs:\");\nfor (const b of [1, 10, 100, 1000]) {\n  const batches = Math.ceil(N / b);\n  const total = N * one.ser + batches * (SEND + BOVH);\n  console.log(\"  batch=\" + b + \" -> broker sends=\" + batches +\n    \" total=\" + (total * 1000).toFixed(1) + \"ms rate=\" + Math.round(N / total) + \" msg/s\");\n}\nconst batchesBig = Math.ceil(N / 100);\nconst totalBig = N * big.ser + batchesBig * (SEND + BOVH);\nconsole.log(\"  100KB msgs batch=100 -> total=\" + (totalBig * 1000).toFixed(1) +\n  \"ms rate=\" + Math.round(N / totalBig) + \" msg/s (larger messages, same batching)\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制四：事件风格 vs 快照风格——发事实还是发状态",
+      "body": "事件风格发「发生了什么」：OrderCreated、OrderItemAdded、OrderPaid，过去时命名，消费方自己把事件流折叠成状态。它的核心能力是**可重放**：实测同一事件流 fold 两次，终态完全一致（status=PAID、paidTotal=4000）——本地状态丢了或算错了，从头重放就能重建。重复消费的语义要分两种看：赋值型处理器（set status=PAID）天然幂等，重复投递结果不变；加法型处理器（total 累加 price）重复投递会翻倍，实测不去重时 paidTotal 变成 8000，按 messageId 去重后回到 4000——所以加法型必须先过消息 ID 去重表，这正是 header 里 messageId 存在的第二个理由。\n\n快照风格发「现在长什么样」：OrderState 带 status 与 version，消费方直接覆盖本地状态，重复投递无害（覆盖是幂等的），但**乱序有害**——实测 version=1 的 CREATED 快照晚到，无版本守卫时把 version=3 的 PAID 盖回 CREATED，终态回退；加上版本守卫（谁新用谁）后终态正确。快照还丢失了「为什么」：无法统计中间态迁移、无法回放历史、无法做漏斗分析。\n\n消费方适配因此不同：事件消费方要实现折叠逻辑与幂等，快照消费方只要覆盖加版本比较。取舍：审计、对账、分析走事件；纯缓存同步、只要最新态走快照；两者都要就「事件流加定期快照」——快照起步、事件追赶，这是支付与电商系统的常见组合。",
+      "tips": [
+        "事件名用过去时（OrderPaid），快照必须带 version 或时间戳。",
+        "加法型事件处理器先过 messageId 去重表，再动金额与库存。",
+        "既要最新态又要历史：事件流加定期快照，快照起步、事件追赶。"
+      ],
+      "pitfalls": [
+        "快照消费不比版本号：乱序投递实测把终态从 version=3 PAID 回退成 version=1 CREATED。",
+        "声称加法处理天然幂等：实测重复投递一次，paidTotal 从 4000 翻倍到 8000。",
+        "同一 topic 混发事件与快照：消费方语义错乱，去重逻辑无从谈起。"
+      ],
+      "code": "// Node v24, in-memory. Event-style vs snapshot-style: replay, redelivery, late snapshot.\nconst events = [\n  { header: { messageId: \"m1\", type: \"OrderCreated\" }, payload: { orderId: \"O-1\" } },\n  { header: { messageId: \"m2\", type: \"OrderItemAdded\" }, payload: { orderId: \"O-1\", price: 4000 } },\n  { header: { messageId: \"m3\", type: \"OrderPaid\" }, payload: { orderId: \"O-1\" } },\n];\nfunction fold(list) {\n  const st = { status: \"CREATED\", paidTotal: 0 };\n  for (const e of list) {\n    if (e.header.type === \"OrderItemAdded\") st.paidTotal += e.payload.price; // add-type handler\n    if (e.header.type === \"OrderPaid\") st.status = \"PAID\";                  // assign-type handler\n  }\n  return st;\n}\nconst r1 = fold(events), r2 = fold(events);\nconsole.log(\"[replay] fold twice identical: \" + (JSON.stringify(r1) === JSON.stringify(r2) ? \"[OK] \" : \"FAIL \") +\n  JSON.stringify(r1) + \" -> event stream is replayable, state is rebuildable\");\n// redelivery: the same ItemAdded event arrives twice\nconst redelivered = events.concat([events[1]]);\nlet bal = 0;\nfor (const e of redelivered) if (e.header.type === \"OrderItemAdded\") bal += e.payload.price;\nconsole.log(\"[redeliver] add-handler without dedup: paidTotal=\" + bal + \" (expected 4000) -> doubled\");\nconst seen = new Set(); let bal2 = 0;\nfor (const e of redelivered) {\n  if (seen.has(e.header.messageId)) continue;\n  seen.add(e.header.messageId);\n  if (e.header.type === \"OrderItemAdded\") bal2 += e.payload.price;\n}\nconsole.log(\"[redeliver] add-handler with messageId dedup: paidTotal=\" + bal2 + \" [OK]\");\n// snapshot style: a late v1 snapshot overwrites a v3 state\nconst snaps = [{ version: 3, status: \"PAID\" }, { version: 1, status: \"CREATED\" }]; // v1 arrives late\nlet local = null;\nfor (const s of snaps) local = s;\nconsole.log(\"[snapshot] apply without version guard: final=\" + JSON.stringify(local) + \" -> regressed\");\nlocal = null;\nfor (const s of snaps) if (local === null || s.version > local.version) local = s;\nconsole.log(\"[snapshot] apply with version guard:   final=\" + JSON.stringify(local) + \" [OK]\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "实战复盘：三个真实错误与设计自检清单",
+      "body": "**错误一：把整个 ORM 对象塞进消息体。**形态：序列化领域模型而非 DTO，内部字段 _state、_loadedRelations 一起泄漏，更致命的是对象图里的循环引用——实测 JSON.stringify 直接抛 Converting circular structure to JSON，消息根本发不出去；把环断掉后能发了，但 ORM 形态 2039 字节，等价业务信息的 DTO 只有 496 字节，膨胀 4.1 倍，且 _state/_loadedRelations 全网可见。为什么容易发生：领域模型就在手边，DTO 要另写一行映射，「先直接发对象、后面再改」的临时方案能跑三个月，直到某个新消费者按内部字段写出了逻辑。\n\n**错误二：消息没写 ID 和类型，消费方靠猜字段判断。**形态：v1 时代 1000 条消息靠 orderId 字段猜，实测全对；v2 上线后 500 条营销消息同时带 orderId 和 userId 字段，实测 500/500 全被误路由给订单消费者。同时没有 messageId，消费超时后 broker 重投，同一笔 5 元被扣两次，实测扣了 10。为什么容易发生：v1 只有单一消息类型时，猜字段永远是对的，没人觉得需要 header；升级那天隐式契约断掉，而 header 本来只要 155 字节。\n\n**错误三：枚举值改名当重构。**形态：PAID 改名 SETTLED，生产端先上线，旧消费者还在跑——实测旧消费者读 PAID 正常，读 SETTLED 抛 unknown status: SETTLED，从改名那一刻起每条新消息都是消费失败。为什么容易发生：IDE 一键重构全绿、测试全过，因为测试环境里没有旧消费者在跑；兼容矩阵只在生产里补测，而生产的报错方式是静默堆积死信。\n\n设计自检清单（五条全过才谈优化吞吐）：新消息旧消费者不崩且行为正确；同一消息投两次结果不变；消息体不超过 3 层嵌套且无 ORM 泄漏；大文件引用化；快照带版本、加法带去重。",
+      "tips": [
+        "上 DTO 映射层：消息体只放业务字段，循环引用与内部字段泄漏在源头被拦住。",
+        "header 字段集冻结成常量与注册表，新增字段走评审。",
+        "消费端对未知字段与未知枚举值都走显式分支：记日志、进死信，而不是崩。"
+      ],
+      "pitfalls": [
+        "用序列化框架直接吐 ORM 对象：循环引用当场抛异常，断环后泄漏 _state 内部字段且体积 4.1 倍。",
+        "「先猜字段跑着，升级时再说」：实测升级日 500/500 误路由，隐式契约断得毫无预警。",
+        "枚举改名先改生产端：旧消费者从那一刻起对每条新消息抛 unknown value。"
+      ],
+      "code": "// Node v24, in-memory. Three real production mistakes, each reproduced with data.\n// --- mistake 1: the whole ORM entity goes into the message body ---\nfunction ormLike() {\n  const o = { id: 7, table: \"orders\", _state: \"dirty\", _loadedRelations: [\"items\", \"owner\"],\n    createdAt: \"2026-12-01T12:00:00Z\", updatedAt: \"2026-12-01T12:05:00Z\", orderId: \"O-1\", amount: 9900 };\n  o.items = [];\n  for (let i = 0; i < 20; i++) o.items.push({ id: i, name: \"w\" + i,\n    _meta: { lazy: true, loadedAt: 1764576000000, entity: \"OrderItem\" } });\n  o.owner = o; // circular reference, exactly what real ORM graphs grow\n  return o;\n}\nlet msg1;\ntry { JSON.stringify(ormLike()); msg1 = \"serialized [unexpected]\"; }\ncatch (e) { msg1 = \"FAIL \" + e.message; }\nconsole.log(\"[err1] circular ORM entity -> JSON.stringify: \" + msg1);\nfunction ormLikeNoCycle() { const o = ormLike(); o.owner = { id: 3, table: \"users\", _state: \"clean\" }; return o; }\nconst orm = ormLikeNoCycle();\nconst dto = { orderId: orm.orderId, amount: orm.amount, itemCount: orm.items.length,\n  items: orm.items.map((x) => ({ id: x.id, name: x.name })) };\nconst a = JSON.stringify(dto).length, b = JSON.stringify(orm).length;\nconsole.log(\"[err1] DTO bytes=\" + a + \" ORM-ish bytes=\" + b + \" -> \" + (b / a).toFixed(1) +\n  \"x bloat; internal fields leak: \" + Object.keys(orm).filter((k) => k.startsWith(\"_\")).join(\"/\"));\n// --- mistake 2: no type, no messageId: consumers guess fields ---\nfunction guess(msg) {\n  if (\"orderId\" in msg) return \"order-consumer\";\n  if (\"userId\" in msg) return \"user-consumer\";\n  return \"dropped\";\n}\nconst v1Stream = [];\nfor (let i = 0; i < 1000; i++) v1Stream.push({ orderId: \"O-\" + i, amount: 1 });\nlet ok1 = 0;\nfor (const m of v1Stream) if (guess(m) === \"order-consumer\") ok1++;\nconst v2Stream = v1Stream.slice();\nfor (let i = 0; i < 500; i++) v2Stream.push({ userId: \"U-\" + i, orderId: \"ATTR-\" + i, campaign: \"xmas\" });\nlet mis = 0;\nfor (const m of v2Stream) if (m.campaign && guess(m) === \"order-consumer\") mis++;\nconst noId = { orderId: \"O-9\", amount: 5 }; // no messageId anywhere -> dedup impossible\nlet charged = 0;\nfor (const d of [noId, noId]) charged += d.amount; // broker redelivers after consumer timeout\nconsole.log(\"[err2] v1 guessed right: \" + ok1 + \"/1000; after v2 upgrade misrouted: \" + mis + \"/500\" +\n  \"; no-messageId redelivery charged \" + charged + \" instead of 5\");\n// --- mistake 3: enum value renamed PAID -> SETTLED, old consumer still running ---\nfunction oldConsumer(status) {\n  if (status === \"CREATED\") return \"ok\";\n  if (status === \"PAID\") return \"ok\";\n  throw new Error(\"unknown status: \" + status);\n}\nfor (const [label, v] of [[\"PAID (old value)\", \"PAID\"], [\"SETTLED (renamed)\", \"SETTLED\"]]) {\n  try { oldConsumer(v); console.log(\"[err3] old consumer on \" + label + \" -> [OK]\"); }\n  catch (e) { console.log(\"[err3] old consumer on \" + label + \" -> FAIL \" + e.message); }\n}",
+      "codeLang": "javascript"
+    }
+  ]
+}

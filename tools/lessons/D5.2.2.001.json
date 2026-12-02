@@ -1,0 +1,99 @@
+{
+  "kp_id": "D5.2.2.001",
+  "title": "Cache-Aside 模式",
+  "sections": [
+    {
+      "title": "概念：Cache-Aside 模式是什么、由哪几部分组成",
+      "body": "先看可判定的后果：没有一套约定的读写协议，读流量全部压到数据库——1000 rps 就是 1000 次 DB 查询；写之后缓存里是旧是新没有规则，并发写时缓存甚至可能长期停留在旧值上，而且没有任何机制去修它。Cache-Aside（旁路缓存）把这两件事变成两条固定路径：读路径永远是先查缓存，命中直接返回（微秒到毫秒级）；miss 才查库，并把结果回填缓存。写路径永远是先更新数据库，再删除缓存。判定一段代码是不是 Cache-Aside 只看一点：库与缓存的全部交互都写在应用代码里，缓存组件不知道数据库的存在——这也是它叫「旁路」的原因：缓存站在数据库旁边，由应用代码两边跑。\n\n最小构成四件套，缺一不可。读路径：先查缓存，命中返回；miss 查库后必须回填再返回，不回填的 miss 等于每次都直连数据库，缓存命中率归零。写路径：先更新数据库，再对缓存执行删除（DEL）——注意是删除而不是把新值写进缓存，为什么删而不改第二节用实跑数据回答。失效策略：写操作主动失效对应 key，数据库始终是唯一事实源，缓存只是库的加速镜像。TTL 兜底：每个 key 必须带过期时间，任何一次漏删留下的脏数据，最迟在 TTL 到期时被淘汰——TTL 决定最坏不一致时长，TTL=60s 意味着所有补偿机制全部失灵时，旧值最多活 60 秒。\n\n两条边界。与 Read-Through / Write-Through 的区别在交互责任方：Cache-Aside 由应用代码自己查缓存、查库、回填、删缓存；Through 模式把这套逻辑下沉进缓存组件，应用只面对缓存接口，miss 时由缓存自己去读库，写时由缓存同步写库。与 Write-Behind 的区别在写是否先落库：Cache-Aside 每次写都先落库再失效缓存，缓存故障不丢数据；Write-Behind 先写缓存、异步批量刷库，缓存故障时未刷盘的写入会丢，换来的是写延迟与写放大大幅下降。\n\n最小例子用具体数字：库与缓存初始都是 v1。写请求 t=0ms 开始更新库，t=15ms 提交 v2，t=20ms 删除缓存完成；t=15ms 到 20ms 之间到达的读命中旧缓存拿到 v1，脏窗口约 5ms。若这次 DEL 因网络抖动失败且无人补偿，脏数据一直活到 TTL——60s TTL 时最坏不一致 60 秒。反过来把写路径改成先删缓存再更库：删除后到提交前的 miss 读会把旧值回填进缓存，之后没有任何操作再去删它，第六节实跑里观测窗内 100% 的读拿到旧值。",
+      "tips": [
+        "判定口诀：库与缓存的交互全写在应用代码里就是 Cache-Aside；交给缓存组件做就是 Through 系",
+        "四件套缺一不可：没有 TTL 兜底，一次删缓存失败就是无限期不一致",
+        "回填是读路径的义务：miss 后不回填，缓存命中率归零，等于没有缓存"
+      ],
+      "pitfalls": [
+        "只实现先查缓存再查库、没有回填与失效策略——那不是 Cache-Aside，只是带内存副本的查询",
+        "与 Write-Behind 混为一谈：写先落缓存异步刷库，缓存故障时丢写"
+      ],
+      "code": null,
+      "codeLang": "text"
+    },
+    {
+      "title": "机制：读写路径与失效——为什么删缓存而不是改缓存",
+      "body": "读路径四步：查缓存、命中返回；miss 查库、回填、返回，回填的值以读库那一刻的库值为准。写路径两步：更新数据库、删除缓存。核心抉择是删而不是改，原因藏在并发交错里：库有行锁，两个写者的提交顺序被强制串行成 v1 先 v2 后；缓存操作却各自独立，谁后完成谁留下终态。实跑（node 模型，固定随机种子，10000 次两写者交错）：SET 策略下 38.1% 的试验终态是旧值 v1——W2 把库提交为 v2 并把缓存 SET 成 v2 之后，W1 才完成自己的 SET，把缓存改回 v1，新值被旧值覆盖；只要没有 TTL，这条脏数据永久存在，之后所有读都拿到 v1，而且没有任何机制会去修它。DEL 策略下两个写者都只是删除，缓存终态是空，下一个读从库取当前值 v2 回填——无论删除以什么顺序交错，终态恒收敛到库值，旧值没有胜出的通道。删除还有两个附带好处：删除是幂等操作，失败重试无副作用；而 SET 重试可能把更旧的值再写回去。这就是删而不改的全部理由：把一致性收敛的责任交给下一次读，而不是赌两个写者的调度顺序。代价是删后必有一次 miss 回填，属于用一次额外读换正确性，热点 key 的回填风暴用第四节singleflight（并发回填合并）摊平。",
+      "tips": [
+        "删除幂等：重试多少次都安全；SET 不幂等，重试可能写入更旧的值",
+        "回填永远以读库那一刻的库值为准，不要复用请求参数里的值"
+      ],
+      "pitfalls": [
+        "更库后顺手 SET 新值——两写者交错下 38.1% 概率旧值胜出（本节实跑）",
+        "以为先更库再改缓存就没有竞态：改缓存的完成顺序仍可能与库提交顺序颠倒"
+      ],
+      "code": "// 实跑模拟：写路径「改缓存(SET) vs 删缓存(DEL)」的并发交错（模型计算，未连接真实 Redis）\n// 时序：两个写者把库从 v0 串行提交为 v1、v2（库有行锁，提交顺序固定）；缓存操作各自延迟随机\nconst TRIALS = 10000;\nlet seed = 42;\nfunction rnd() { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; }\nfunction uni(a, b) { return a + rnd() * (b - a); }\n\nfunction trial(strategy) {\n  const t1 = uni(0, 1);                    // W1 库提交时刻 ms\n  const t2 = t1 + uni(0.2, 2);             // W2 库提交时刻（串行，晚于 W1）\n  const c1 = t1 + uni(0.1, 8);             // W1 缓存操作完成时刻\n  const c2 = t2 + uni(0.1, 8);             // W2 缓存操作完成时刻\n  if (strategy === \"SET\") return c1 > c2 ? \"v1\" : \"v2\";   // 缓存终值 = 后完成的那个 SET\n  return \"MISS\";                           // DEL: 两个删除都会生效, 缓存为空\n}\nlet staleSet = 0;\nfor (let i = 0; i < TRIALS; i++) if (trial(\"SET\") === \"v1\") staleSet++;\nconsole.log(\"[OK] 模型: 2 个写者, 库串行提交 v1 -> v2, 缓存操作随机交错, \" + TRIALS + \" 次试验\");\nconsole.log(\"[SET 改缓存] 终态=旧值 v1 的比例 \" + (staleSet / TRIALS * 100).toFixed(1) + \"% -> 覆盖了新值 v2, 无 TTL 时永久脏\");\nconsole.log(\"[DEL 删缓存] 终态=缓存为空, 下一个读以库当前值 v2 回填 -> 终态恒收敛到库值, 旧值无法胜出\");\nconsole.log(\"[OK] DEL 的正确性不依赖操作顺序, SET 的终态由调度决定 —— 这就是删而不改的原因\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制：一致性窗口与修复——删除失败、TTL 兜底与两种写序",
+      "body": "写库成功而删缓存失败不是罕见异常而是常态故障：进程在两步之间崩溃、Redis 瞬断、网络超时都会留下旧值。修复分三层。第一层同步重试：删除失败立刻再试一两次，覆盖瞬时抖动。第二层重试队列：把 key 塞进队列异步补偿，指数退避直到删除成功；消息只带 key，消费时执行删除而不是写值——写值会把消费那一刻的库值固化进缓存。第三层订阅 binlog：把数据库已变更当作事实源触发删缓存，进程崩溃造成的漏删也能补上，因为 binlog 是库自己写下的变更流水。最后 TTL 兜底决定最坏不一致时长：三层全部失灵，脏数据也会在 TTL 到期时被淘汰，不一致被钉死在有限时长内。\n\n写序对比同样关键。先更库再删缓存（A）：脏窗口只有提交后到删除完成前这一段，实跑模型（库提交 15ms、删缓存 5ms、观测窗 100ms 内 2000 个读）里脏窗口 20ms、脏读 400/2000；删除失败走重试队列 50ms 补偿时脏窗口 65ms；完全无补偿才退化到 TTL=60s。先删缓存再更库（B）：删除后到提交前的 miss 读把旧值回填进缓存，之后没有任何操作再去删它——实跑观测窗内 2000/2000 全部脏读，脏窗口等于整个 TTL。两点诚实说明：模型把查库与回填视为同一时刻，真实系统里回填晚于查库，A 也存在「删除后被滞后的旧读回填」的经典竞态，同样靠 TTL 与补偿删除兜底；B 的理论好处是删除时库里还是旧值，miss 回填的值在当时也对，但库提交后没人再删，收益远小于代价。结论：A 的脏窗口毫秒级且自愈，B 的脏窗口是整个 TTL，生产一律用 A。",
+      "tips": [
+        "重试队列消息只带 key，消费时执行删除而不是写值",
+        "TTL 加随机抖动，防止大批 key 同时过期造成周期性 miss 峰",
+        "订阅 binlog 的补偿对进程崩溃漏删同样有效，因为它是库自己写下的流水"
+      ],
+      "pitfalls": [
+        "吞掉删缓存的异常：写库成功就认为完事，旧值活到 TTL",
+        "先删缓存再更库且不补删：脏窗口等于整个 TTL（本节实跑 2000/2000 脏读）",
+        "把 TTL 当新鲜度旋钮调小：新鲜度应靠删除保证，TTL 只做兜底"
+      ],
+      "code": "// 实跑模拟：先更库再删缓存(A) vs 先删缓存再更库(B) 的脏窗口 + 删除失败的修复（模型计算，未连接真实 Redis）\n// 参数：库提交 15ms、删缓存 5ms、重试队列补偿 50ms、TTL=60s；2000 个读均匀落在写操作开始后 0~100ms\nconst READERS = 2000, DB_MS = 15, DEL_MS = 5, RETRY_MS = 50, TTL_MS = 60000;\nfunction dirtyMs(order, mode) {\n  if (order === \"A\") {\n    // A: 更库[0,15) 缓存未动 -> [15,20) 删除未完成 -> 删除成功后 miss 回填新值\n    if (mode === \"ok\") return DB_MS + DEL_MS;\n    if (mode === \"retry\") return DB_MS + RETRY_MS;       // 15ms 时删除失败, 50ms 后队列补删成功\n    return TTL_MS;                                       // 无重试无 binlog: 只能等 TTL 到期\n  }\n  // B: 删缓存[0,5) -> (0,5) 内的读 miss, 从库读到旧值回填; 更库[5,20) 完成后无人再删\n  return TTL_MS;                                         // 回填进缓存的旧值一直活到 TTL\n}\nfunction dirtyReads(dirtyWindowMs) {\n  let cnt = 0;\n  for (let i = 0; i < READERS; i++) {\n    const t = (i + 0.5) * 100 / READERS;                 // 读请求均匀分布在 0~100ms\n    if (t < Math.min(dirtyWindowMs, 100)) cnt++;\n  }\n  return cnt;\n}\nconsole.log(\"[OK] 一次写: 库提交 15ms + 删缓存 5ms; 观测窗 100ms 内到达 \" + READERS + \" 个读\");\nconsole.log(\"[A] 先更库再删缓存, 删除成功     -> 脏读 \" + dirtyReads(dirtyMs(\"A\", \"ok\")) + \"/\" + READERS + \", 脏窗口 \" + dirtyMs(\"A\", \"ok\") + \"ms\");\nconsole.log(\"[A] 删除失败, 重试队列 50ms 补偿 -> 脏窗口 \" + dirtyMs(\"A\", \"retry\") + \"ms\");\nconsole.log(\"[A] 删除失败且无任何补偿         -> 脏窗口 \" + (TTL_MS / 1000) + \"s (TTL 兜底决定最坏不一致时长)\");\nconsole.log(\"[B] 先删缓存再更库               -> 脏读 \" + dirtyReads(dirtyMs(\"B\", \"x\")) + \"/\" + READERS + \", 旧值回填后无人再删, 脏到 TTL \" + (TTL_MS / 1000) + \"s\");\nconsole.log(\"[OK] 结论: A 的脏窗口毫秒级且自愈; B 的脏窗口 = 整个 TTL; 修复三板斧 = 同步重试 + 重试队列 + 订阅 binlog\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制：并发 miss 与回填风暴——singleflight 只放一个回填",
+      "body": "同一个 key 的 N 个并发 miss，在没有合并机制时会全部打到数据库：每个请求独立执行 miss 查库回填，数据库承受 N 次相同查询。这就是缓存击穿，通常发生在热点 key 失效的瞬间。实跑（node 真并发，100 个并发请求同时 miss 同一个 key，单次回填 20ms）：无合并时 DB 被查 100 次，瞬时 DB QPS 约 5000，墙钟 22ms；有 singleflight 时 DB 只被查 1 次，瞬时 QPS 约 50，墙钟 30ms——数据库压力从 100 次降到 1 次，多出的 8ms 是 99 个请求排队等第一个回填完成的代价，用一点延迟换数据库的命。\n\nsingleflight 的实现核心是一张 inflight 表：第一个 miss 的请求发起回填，把返回的 Promise 按 key 挂进表；其余请求发现表里已有同 key 的 Promise，直接 await 同一个——它们拿到相同的值，DB 只查一次。两个实现细节决定成败。其一，回填完成后必须在 finally 里把表项删掉，否则下一个 miss 永远 await 那个已完成的旧 Promise，拿到旧值且不再触发回填。其二，多进程部署时 singleflight 只在进程内合并，跨进程要靠分布式锁：SETNX 抢锁，抢到的唯一请求回填，其余等待或暂时返回旧值；锁必须带过期时间并校验锁值再删，防止持锁进程崩溃后 key 被锁死，或等待者误删别人的锁。锁等待超时后放行去查库只是兜底，惊群被推迟但没有消除，热点场景还要配合逻辑过期或预热。",
+      "tips": [
+        "inflight 表以 key 为粒度，回填完成后必须 delete，否则后续请求永远等旧 Promise",
+        "分布式锁 SETNX 必须带过期时间并校验锁值再删，防锁死与误删",
+        "合并只省 DB 不省延迟：等第一个回填完成的排队时间就是多付的成本"
+      ],
+      "pitfalls": [
+        "忘记删除 inflight 表项，第二次 miss 开始全部拿到首次的旧值",
+        "锁等待超时后集体放行查库，惊群只是被推迟",
+        "以为进程内 singleflight 能跨实例合并：多实例仍要分布式锁"
+      ],
+      "code": "// 实跑模拟：同一 key 100 个并发 miss，有无 singleflight 的 DB 压力（node 真并发实跑，未连接真实 Redis）\nconst CONC = 100, BACKFILL_MS = 20;\nlet dbQueries = 0;\n\nasync function dbQuery() {\n  dbQueries++;\n  await new Promise((r) => setTimeout(r, BACKFILL_MS));  // 模拟一次 DB 查询 + 回填耗时\n  return \"value\";\n}\n\nasync function withoutSingleflight() {\n  dbQueries = 0;\n  const t0 = Date.now();\n  await Promise.all(Array.from({ length: CONC }, async () => {\n    const cacheHit = false;                              // 热点 key 刚失效, 全部 miss\n    if (!cacheHit) await dbQuery();                      // 每个请求各自查库回填\n  }));\n  return { q: dbQueries, ms: Date.now() - t0 };\n}\n\nasync function withSingleflight() {\n  dbQueries = 0;\n  const inflight = new Map();                            // key -> Promise\n  const t0 = Date.now();\n  await Promise.all(Array.from({ length: CONC }, async () => {\n    const cacheHit = false;\n    if (!cacheHit) {\n      if (!inflight.has(\"hot:key\")) {\n        inflight.set(\"hot:key\", dbQuery().finally(() => inflight.delete(\"hot:key\")));\n      }\n      await inflight.get(\"hot:key\");                     // 其余 99 个请求等同一个回填\n    }\n  }));\n  return { q: dbQueries, ms: Date.now() - t0 };\n}\n\n(async () => {\n  const a = await withoutSingleflight();\n  const b = await withSingleflight();\n  console.log(\"[OK] \" + CONC + \" 个并发请求同时 miss 同一个 key, 单次回填 \" + BACKFILL_MS + \"ms\");\n  console.log(\"[无合并] DB 查询 \" + a.q + \" 次, 瞬时 DB QPS 约 \" + (a.q / (BACKFILL_MS / 1000)).toFixed(0) + \", 墙钟 \" + a.ms + \"ms\");\n  console.log(\"[有合并] DB 查询 \" + b.q + \" 次, 瞬时 DB QPS 约 \" + (b.q / (BACKFILL_MS / 1000)).toFixed(0) + \", 墙钟 \" + b.ms + \"ms\");\n  console.log(\"[OK] 回填完成后必须 inflight.delete(key): 否则后续请求永远 await 已完成的旧 Promise\");\n})();",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制：命中率与容量的账——LRU 工作集、TTL 与回源 QPS",
+      "body": "命中率直接换算成数据库负载：回源 QPS = 总 QPS × miss 率，负载倍数等于新旧 miss 率之比。1000 rps 下命中率 99% 时 DB 只有 10 QPS；掉到 98%，miss 从 10 涨到 20，后端负载翻倍；掉到 95% 就是 50 QPS、5 倍——命中率的小幅下滑在 DB 侧是乘法放大。命中率由两笔账决定。\n\n第一笔是容量：LRU 容量小于工作集时 key 互相驱逐，命中率随容量下滑。实跑（Zipf s=1.0 热点分布，1000 个 key、20 万次请求）：容量 5 命中率仅 13.6%（DB 承接 864 QPS）；容量 100 到 58.1%；容量 500 到 86.6%；容量等于工作集 1000 时 99.5%，DB 只剩 5 QPS。Zipf 头部极陡，容量过半之后命中率才进入高位——容量要按活跃工作集（热点 key 数）估，按全量 key 数拍容量会严重低估。\n\n第二笔是 TTL：TTL 小于 key 的平均访问间隔时条目在下次访问前就过期，命中率坍塌。实跑（key 平均 3 秒被访问一次）：TTL=1s 命中率约 28.3%、1000 rps 回源 717 QPS；TTL=3s 约 63.2%；TTL=10s 约 96.4%、只剩 36 QPS；TTL=30s 时回源归零。运营盯三个数：用当前 DB QPS 与目标命中率反推容量缺口；命中率掉 1 个点要立刻当事故查，因为它可能意味着 DB 负载翻倍；大批 key 同时过期造成的瞬时 miss 峰用 TTL 随机抖动抹平，否则每个 TTL 周期数据库被周期性打一次。",
+      "tips": [
+        "回源 QPS = 总 QPS × miss 率：99% 到 98% 是 DB 负载乘 2，99% 到 95% 是乘 5",
+        "容量按活跃工作集估，不是全量 key 数；Zipf 下头部少数 key 承载大半命中",
+        "TTL 加随机抖动抹平同时过期的 miss 峰"
+      ],
+      "pitfalls": [
+        "按全量 key 数拍容量，高位 key 互相驱逐，命中率上不去",
+        "只看平均命中率，忽略周期性过期峰：平均 95% 不代表 DB 峰值安全",
+        "TTL 当新鲜度旋钮调到秒级，缓存形同虚设"
+      ],
+      "code": "// 实跑模拟：LRU 容量 / TTL 与命中率、回源 QPS（模型计算，未连接真实 Redis）\n// 工作集 1000 个 key, Zipf(s=1.0) 热点分布, 20 万次请求; 请求总量按 1000 rps 折算 DB 回源 QPS\nconst KEYS = 1000, REQ = 200000, S = 1.0;\nlet seed = 7;\nfunction rnd() { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; }\nconst cum = [];\nlet acc = 0;\nfor (let i = 1; i <= KEYS; i++) { acc += 1 / Math.pow(i, S); cum.push(acc); }\nfunction zipf() {\n  const r = rnd() * acc;\n  let lo = 0, hi = KEYS - 1;\n  while (lo < hi) { const m = (lo + hi) >> 1; if (cum[m] < r) lo = m + 1; else hi = m; }\n  return lo;\n}\nfunction hitRate(capacity) {\n  const lru = new Map();                                 // Map 迭代序 = 插入序, 头部最旧\n  let hit = 0;\n  for (let i = 0; i < REQ; i++) {\n    const k = zipf();\n    if (lru.has(k)) { hit++; lru.delete(k); lru.set(k, 1); }\n    else { lru.set(k, 1); if (lru.size > capacity) lru.delete(lru.keys().next().value); }\n  }\n  return hit / REQ;\n}\nconsole.log(\"[OK] Zipf 工作集 \" + KEYS + \" keys, \" + REQ + \" 次请求; 容量 -> 命中率 -> 1000rps 下 DB 回源 QPS\");\nfor (const cap of [5, 10, 25, 50, 100, 200, 500, 1000]) {\n  const h = hitRate(cap);\n  console.log(\"   cap=\" + String(cap).padEnd(4) + \" 命中率 \" + (h * 100).toFixed(1) + \"%  DB QPS \" + (1000 * (1 - h)).toFixed(0));\n}\nconsole.log(\"-- TTL 的账: 每个 key 平均 3s 被访问一次(指数间隔), 条目在下次访问前过期即 miss\");\nfor (const ttl of [1, 3, 10, 30]) {\n  const missP = Math.exp(-ttl / 3);\n  console.log(\"   TTL=\" + String(ttl).padEnd(3) + \"s 命中率约 \" + ((1 - missP) * 100).toFixed(1) + \"%  1000rps 回源 \" + (1000 * missP).toFixed(0) + \" QPS\");\n}\nconsole.log(\"[OK] 命中率 99% -> 98%: 回源 10 -> 20 QPS 后端负载 x2; 99% -> 95%: 10 -> 50 QPS 即 x5\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "错误现场：改缓存脏终态、TTL 过短打爆库、key 未归一化漏失效",
+      "body": "错误一：写路径「改缓存」，并发交错后缓存长期脏。形态：更库后顺手 SET 新值而不是 DEL，自以为读写两头都加速。实跑（10000 次两写者交错）：36.8% 的试验终态是旧值 v1 胜出——库已经是 v2，缓存停在 v1，没有 TTL 时永久脏，所有读持续拿到旧值。为什么容易发生：单线程顺序思维里先改库再改缓存天经地义，意识不到缓存操作与库提交是两条独立时序，完成顺序无法约束。规避：写路径一律删除，除非能证明该 key 同一时刻只有一个写者。\n\n错误二：TTL 设太短，命中率坍塌打爆数据库。形态：为了「数据新鲜」把 TTL 设成 1~3 秒。实跑（key 平均 3 秒被访问一次）：TTL=1s 命中率 28.3%、1000 rps 回源 717 QPS，是 TTL=10s（36 QPS）的约 20 倍，数据库容量预算直接被击穿。为什么容易发生：把 TTL 当成新鲜度旋钮，忘了它同时是命中率的下限与最坏不一致时长的上限——新鲜度靠删缓存保证，TTL 只做兜底，常规取 5~30 分钟。\n\n错误三：缓存 key 拼接用户输入未归一化，同一资源多份缓存、失效逻辑漏删。形态：key 用 `user:` 前缀直接拼原始输入，`Alice`、带首尾空格的 alice、`ALICE` 生成三个 key、三份缓存；更新时只失效了规范写法那一份，其余两份继续供旧值。实跑：1000 次读 662 次拿到更新前的旧值；改成 trim 加 lowercase 归一化后缓存只有 1 份、旧值 0 次。为什么容易发生：回填与失效发生在不同代码路径，各自的 key 生成逻辑一旦不一致就漏删；而且这种 bug 只在特定大小写或空格输入时出现，常规测试难以覆盖。",
+      "tips": [
+        "key 生成收敛成唯一函数，回填与失效都调它，不各自拼字符串",
+        "写路径默认删除；SET 只允许出现在能证明单写者的场景",
+        "TTL 常规 5~30 分钟做兜底，新鲜度靠写路径删除保证"
+      ],
+      "pitfalls": [
+        "更库后 SET 缓存：并发下 36.8% 概率旧值胜出且永久脏（实跑）",
+        "TTL 秒级：命中率 28.3%，回源 717 QPS 打爆 DB（实跑）",
+        "key 未归一化：同一资源 3 份缓存，漏删后 662/1000 读旧值（实跑）"
+      ],
+      "code": "// 实跑模拟：三个真实错误现场（模型计算，未连接真实 Redis）\n// 错误一 写路径改缓存并发交错旧值胜出 / 错误二 TTL 太短命中率坍塌打爆 DB / 错误三 key 未归一化漏失效\nlet seed = 99;\nfunction rnd() { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; }\nfunction uni(a, b) { return a + rnd() * (b - a); }\n\nlet stale = 0;\nfor (let t = 0; t < 10000; t++) {\n  const t1 = uni(0, 1), t2 = t1 + uni(0.2, 2);           // 库串行提交 v1 -> v2\n  const c1 = t1 + uni(0.1, 8), c2 = t2 + uni(0.1, 8);    // 两个写者的 SET 完成时刻\n  if (c1 > c2) stale++;                                  // W1 的 SET 晚于 W2 -> 旧值覆盖新值\n}\nconsole.log(\"[错误一] 写路径=改缓存(SET): 10000 次交错中 \" + stale + \" 次旧值 v1 胜出(\" + (stale / 100).toFixed(1) + \"%), 无 TTL 时缓存长期脏\");\n\nfor (const ttl of [1, 3, 10]) {\n  const miss = Math.exp(-ttl / 3);                       // key 平均 3s 被访问一次\n  console.log(\"[错误二] TTL=\" + ttl + \"s -> 命中率 \" + ((1 - miss) * 100).toFixed(1) + \"%, 1000rps 回源 \" + (1000 * miss).toFixed(0) + \" QPS\");\n}\n\nconst db = { name: \"Alice\" };\nfunction rawKey(raw) { return \"user:\" + raw; }           // 错误写法: 用户输入直接拼 key\nfunction normKey(raw) { return \"user:\" + raw.trim().toLowerCase(); }\nfunction scenario(keyFn) {\n  const cache = new Map();\n  let staleReads = 0;\n  const inputs = [\"Alice\", \" alice \", \"ALICE\"];          // 同一个用户的 3 种写法\n  for (const r of inputs) cache.set(keyFn(r), \"Alice\");  // 三种写法各回填一份\n  db.name = \"Alicia\";                                    // 资源更新\n  cache.delete(keyFn(inputs[0]));                        // 失效逻辑只删规范写法这一份\n  for (let i = 0; i < 1000; i++) {\n    const k = keyFn(inputs[Math.floor(rnd() * 3)]);\n    const v = cache.has(k) ? cache.get(k) : (cache.set(k, db.name), db.name);\n    if (v !== db.name) staleReads++;                     // 读到更新前的旧值\n  }\n  return { copies: cache.size, staleReads };\n}\nconst bad = scenario(rawKey), good = scenario(normKey);\nconsole.log(\"[错误三] key 未归一化: 同一资源 \" + bad.copies + \" 份缓存, 1000 次读 \" + bad.staleReads + \" 次旧值\");\nconsole.log(\"[错误三] 归一化(trim+lower)后: 缓存副本 \" + good.copies + \" 份, 1000 次读 \" + good.staleReads + \" 次旧值\");",
+      "codeLang": "javascript"
+    }
+  ]
+}

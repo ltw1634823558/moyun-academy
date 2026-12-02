@@ -1,0 +1,103 @@
+{
+  "kpId": "D5.4.006.001",
+  "title": "分布式追踪的采样",
+  "lang": "javascript",
+  "sections": [
+    {
+      "title": "概念：分布式追踪的采样 是什么、由哪几部分组成",
+      "body": "① 可判定后果：如果不采样，1 万 QPS 的集群按每条 trace 10 个 span、每个 span 1KB 算，写入速率是 10000 × 10 × 1KB = 97.66 MiB/s，一天 8239.75 GiB（约 8.05 TiB）。这意味着一天就写满一块 8T 盘，30 天 240 TiB。付不起这个账单的团队通常做两件更糟的事：把保留期从 3 天砍到 1 天，于是周五晚上的故障在周一已经查无此据；或者只在\"重要服务\"上开追踪，于是链路恰好断在最需要的那一段。所以不采样不是\"省钱\"，而是\"在存储和证据之间被迫二选一\"。可判定的后果是：全量 trace 的成本随 QPS 线性上涨，而排障能力的价值集中在异常链路上，两者天然不匹配。\n\n② 最小构成：一套采样要能工作，需要四件东西。第一是判定点——在哪个位置、以什么键做\"采不采\"的决定，通常是入口网关或边车（sidecar）。第二是策略——固定比例、按流量自适应、按错误优先、或尾部按条件保留。第三是一致性载体——让整条链路共用一个决定的字段，实践中就是 trace-id 或 traceparent 里的 sampled 标志位。第四是传播约定——下游必须\"读\"这个标志而不是\"重新掷骰子\"，且中间件（MQ、异步任务、定时重放）要把上下文带过去。四件里最容易缺的是第三和第四，缺了它们，采样就退化成\"随机删 span\"。\n\n③ 边界：采样不等于丢弃。丢弃是\"先全量收上来、事后按规则删\"，采样是\"在产生的源头就不产生\"，前者的成本峰值仍然存在。采样也不等于聚合（rollup）：聚合丢掉维度只留统计量，能把\"每个路由的 p99\"算出来，但拼不出任何一条具体调用链；采样保留个体、丢掉整体比例。此外，头部采样和尾部采样的差别只在\"决定的时刻\"，不在\"采样率\"——两者的 1% 是完全不同的东西：前者是\"按条数随机取 1%\"，后者是\"按条件保留，保留比例随流量浮动\"，后者不能当作固定容量参数写进容量规划。\n\n④ 最小例子：1 万 QPS、10 span/条、1KB/span。全量 97.66 MiB/s。头部固定 1% → 0.98 MiB/s、82.40 GiB/天；当天 864 万条 trace 里留 8.64 万条，每条 10 个 span 都在一起，随时能拼出完整链路。把同一组数字换成\"10 个服务各按 1% 独立决定\"，当天能拼出的完整链路期望值是 864 万 × 1e-20 ≈ 8.6×10^-12 条，也就是一条都拼不出来；但库里仍有 9.56% 的 trace 留着零散 span，看监控\"有数据\"，点进去却全是半截链路。同一个 1%，两种实现，结果差 20 个数量级——这就是这一节要讲的全部内容。",
+      "code": "",
+      "codeLang": "javascript",
+      "tips": [
+        "判断一条采样方案是否合格，只看一件事：随便挑一条被采到的 trace，能不能看到它全部的 span。能，才叫采样；不能，那是随机删 span。",
+        "算成本只需要三个量：QPS、每 trace 的 span 数、每 span 字节数。三者相乘再除以 1024 就是 MiB/s，乘 86400/1024 就是 GiB/天。",
+        "采样率不是越小越省，判据是最关心的那类异常每小时还能留 30 条以上；低于这条线，省下的存储换不回排障能力。"
+      ],
+      "pitfalls": [
+        "把采样理解成采完再删：真正的采样是在源头就不产生 span，先收后删的成本峰值一分不少。",
+        "以为 trace 和日志一样可以重放：trace 只写一次，链路断了就永久断了，补不回来。",
+        "把尾部采样的保留比例当成固定配置写进容量规划：它是流量与错误率的函数，会随故障自动上涨。"
+      ]
+    },
+    {
+      "title": "机制一：全量 trace 存不下——采样率与成本的线性关系",
+      "body": "先把成本算成可判定的数字，而不是\"trace 有点贵\"这种感觉。一条 trace 的字节数 = span 数 × 每 span 字节数，每秒字节数 = QPS × span 数 × 每 span 字节数。按 1 万 QPS、10 span、1KB/span 实跑：10000 × 10 × 1024 B = 97.66 MiB/s，乘 86400 秒得 8239.75 GiB/天，约 8.05 TiB。这个量级的关键不在\"大\"，而在于它的读取模式：trace 是按 trace-id 或时间范围随机点查的，几乎不能像日志那样顺序扫，所以压缩收益有限（span 里重复的 service 名与标签能压 3~5 倍，仍要 1.6~2.7 TiB/天）。\n\n采样率与成本的关系是严格线性的，没有拐点、没有规模效应：50% → 48.83 MiB/s（4119.87 GiB/天）；10% → 9.77 MiB/s（823.97 GiB/天）；1% → 0.98 MiB/s（82.40 GiB/天）；0.1% → 0.10 MiB/s（8.24 GiB/天）。这条直线就是采样成为第一手段的原因：每降一个数量级，账单降一个数量级，而代码路径一行不用改，改的只是一个配置值。\n\n真正需要判断的是\"采多少才够排障\"，它的判据不是省了多少存储，而是\"异常链路被采到的绝对条数够不够形成样本\"。设慢请求（>400ms）占 0.4%、报错占 0.05%，1 万 QPS 下就是 40 条慢/秒、5 条错/秒。实跑四档：100% → 2400 条慢/分钟、18000 条错/小时；10% → 240 条/分钟、1800 条/小时；1% → 24 条/分钟、180 条/小时；0.1% → 2.4 条/分钟、18 条/小时。1% 这一档是分水岭：每小时 180 条错误链路足够你在一次故障里拿到几十个同类样本做对比，24 条慢/分钟也够看清慢请求的形态分布。0.1% 则不行：一个\"每十分钟爆一次、每次持续 20 秒\"的故障，你在那一档只能拿到个位数样本，很可能连一条完整的都没有；而且慢请求是重尾的，采样越稀，留下的越偏向\"不那么慢\"的那批，样本本身有偏。\n\n由此可以写出一条可执行的规则：采样率 × 异常率 × QPS × 3600 ≥ 30，即\"最关心的那类异常每小时至少留 30 条\"。代入错误率 0.05%、QPS 1 万：0.01 × 0.0005 × 10000 × 3600 = 180，刚好达标；再降到 0.1% 就只剩 18 条，跌破下限。反过来，如果错误率只有 0.001%（万分之一），同样的 1% 采样只有 3.6 条/小时，这时候必须改用\"错误优先\"或尾部采样，而不是继续加采样率。\n\n还有一个容易忽略的维度：延迟分位数不能靠采样数据算。想从 1% 样本里估 p99，等价于在原分布的第 99.99 百分位上取样，样本需求涨两个数量级，误差也随之放大。这也是行业惯例把延迟指标放在指标系统（全量直方图、可合并的 sketch）、把 trace 只用于\"个案复盘\"的原因——两者解决的不是同一个问题，采样只对后者成立。",
+      "code": "// run: node sampling_cost.js\n// dims: qps (req/s), spans (span/trace), spanKB (KB/span), rate (ratio), MiB/s, GiB/day\nconst QPS = 10000, SPANS = 10, SPAN_KB = 1;\nconst rawMiBs = QPS * SPANS * SPAN_KB / 1024;\nconst gibDay = rawMiBs * 86400 / 1024;\nconsole.log('[RAW] ' + QPS + ' qps * ' + SPANS + ' span * ' + SPAN_KB + 'KB = ' +\n  rawMiBs.toFixed(2) + ' MiB/s = ' + gibDay.toFixed(2) + ' GiB/day');\n\n// 采样率与成本严格线性：每降一个数量级，账单降一个数量级\nfor (const rate of [1, 0.5, 0.1, 0.01, 0.001]) {\n  console.log('  rate=' + (rate * 100).toFixed(1) + '%' +\n    ' storage=' + (rawMiBs * rate).toFixed(2) + ' MiB/s' +\n    ' daily=' + (gibDay * rate).toFixed(2) + ' GiB/day');\n}\n\n// 够不够排障：看得见的异常条数 = 异常率 * QPS * 采样率 * 时间\nconst slowPerS = QPS * 0.004, errPerS = QPS * 0.0005;\nconsole.log('[BAD] slow=' + slowPerS + '/s error=' + errPerS + '/s');\nfor (const rate of [1, 0.1, 0.01, 0.001]) {\n  console.log('  rate=' + (rate * 100).toFixed(1) + '%' +\n    ' slow/min=' + (slowPerS * 60 * rate).toFixed(2) +\n    ' error/hour=' + (errPerS * 3600 * rate).toFixed(2));\n}\n",
+      "codeLang": "javascript",
+      "tips": [
+        "把 97.66 MiB/s 记住当一个锚点：1 万 QPS 的集群全量 trace 一天约 8.05 TiB，任何先全量存着的方案都要先解释这 8 TiB 从哪来。",
+        "算够不够排障用乘法：异常率 × QPS × 采样率 × 时间，得到的是每小时能看到的异常条数。",
+        "延迟分位数不要从采样 trace 里算，那等于在原分布的第 99.99 百分位上取样，误差会被放大两个数量级。"
+      ],
+      "pitfalls": [
+        "只按存储预算反推采样率（有 100GB 就配 1%），从没算过每小时能看到几条错误链路。",
+        "以为 trace 能像日志一样高倍压缩：按 trace-id 随机点查的读取模式让压缩收益停在 3~5 倍。",
+        "把 0.1% 这种看起来很省的比例用在错误率 0.05% 的流量上：一小时只剩 18 条样本，等于没有。"
+      ]
+    },
+    {
+      "title": "机制二：头部一致采样——入口决定，整条链路跟随",
+      "body": "头部采样（head-based）只有一条规则：决定在入口做一次，整条链路跟随这一个决定。载体通常是 trace-id 的采样位，或者 W3C traceparent 里的 flags（最低位为 1 表示 sampled）。入口算出 sampled=true/false 后把 trace-id 原样传给下游；下游只读这个位，不再重新掷骰子。于是\"采不采\"在整条链路上是一个常量，而不是每个服务各发生一次的独立事件。\n\n为什么不能让每个服务自己决定？把采样看成概率乘法就很清楚：10 个服务、每个 1% 独立决定，一条 trace 要被完整保留，需要 10 次独立事件同时命中，概率 = 0.01^10 = 1e-20。1 万 QPS 下一天 864 万条 trace，实跑得到期望完整链路 8.6×10^-12 条——一天也凑不出一条。更迷惑的是库里并不是空的：至少留下一个 span 的概率是 1 - 0.99^10 = 0.0956，也就是 9.56% 的 trace 都有零星几段，但 100% 是孤儿。你点开一条，看到 10 个服务里的 1 个，缺的那 9 段永远补不回来——trace 只写一次，事后无法重建，这跟日志可以重放完全不是一回事。\n\n层数越深，崩塌越快：3 个服务 1e-6、5 个 1e-10、10 个 1e-20、20 个 1e-40。这串数字说明独立采样不是\"效果差一点\"，而是在第 5 个服务之后就已经指数级失效。换句话说，\"每个服务自己按比例采\"在结构上不是采样，是\"随机删掉一些 span\"——它把完整性这个 trace 唯一的立身之本给删掉了。\n\n头部一致采样的实现要点有三条。第一，传播必须可靠：span 上下文要跨 HTTP header、gRPC metadata、消息队列的消息属性、线程池与异步回调传播，任何一处漏传，下游就会\"看不到决定\"，然后退回本地默认策略——这就是最常见的\"半条链路\"来源。第二，决定要可覆盖但不能被重算：允许上游显式指定（比如调试时强制 sampled=1），但禁止下游因为\"本地觉得这条该采\"而翻转 false → true，否则同一条 trace 会一半在一半不在。第三，判定位置要统一：如果一个系统里有的入口是网关、有的是前端埋点、有的是定时任务，必须约定\"链路的第一个 span 所在的服务\"做决定，否则同一条业务链路会有多个判定点。\n\n代价也很明确：它在时间上是盲的。入口不知道这条请求最后会不会变慢、会不会报错，所以 1% 对慢请求和错误链路同样是 1%——它保住了完整性，却保不住异常样本的密度。实跑对照：1% 头部采样下慢请求只留 0.40 条/秒、错误链路 180 条/小时，而真实量是 40 条/秒与 18000 条/小时。要同时拿到\"完整\"和\"异常密集\"，只能把决定往后推，这就是下一节的尾部采样。",
+      "code": "// run: node head_based.js\n// dims: services (count), rate (ratio), traces/day (count), p (probability)\nconst QPS = 10000, DAY = 86400, SVCS = 10, RATE = 0.01;\nconst tracesDay = QPS * DAY;\n\n// 反例：每个服务独立决定，完整链路要求 10 次独立命中同时发生\nlet pAll = 1;\nfor (let i = 0; i < SVCS; i++) pAll *= RATE;\nconst pAny = 1 - Math.pow(1 - RATE, SVCS);\nconsole.log('[INDEPENDENT] rate=' + (RATE * 100) + '% per service, svc=' + SVCS);\nconsole.log('  p(complete trace)=' + pAll.toExponential(2) +\n  '  complete/day=' + (tracesDay * pAll).toExponential(1));\nconsole.log('  p(at least 1 span kept)=' + pAny.toFixed(4));\n\n// 正例：入口决定一次，整条链路跟随，采样率只乘一次\nconsole.log('[HEAD-BASED] rate=' + (RATE * 100) + '% decided at entry');\nconsole.log('  complete/day=' + (tracesDay * RATE).toFixed(0) +\n  ' (100.00%)  cost=' + (RATE * 100).toFixed(0) + '% of raw');\n\n// 链路越深，独立采样崩塌越快\nfor (const svc of [3, 5, 10, 20]) {\n  let p = 1;\n  for (let i = 0; i < svc; i++) p *= RATE;\n  console.log('  svc=' + svc + ' independent -> p(complete)=' + p.toExponential(2));\n}\n",
+      "codeLang": "javascript",
+      "tips": [
+        "一致性载体就是 trace-id 或 traceparent 的 sampled 标志位；下游必须读它，不能重新计算。",
+        "允许上游强制 sampled=1（调试用），但禁止下游把 false 翻成 true，否则同一条链路会一半在一半不在。",
+        "异步边界（消息队列、线程池、定时任务）是最容易漏传上下文的地方，漏一处就产生半截链路。"
+      ],
+      "pitfalls": [
+        "每个服务各自配 1% 采样率：10 个服务后完整链路概率 1e-20，一天也拼不出一条，但库里有 9.56% 的孤儿 span。",
+        "在网关和前端埋点各做一次决定，同一条业务链路出现两个判定点，两个决定还不一致。",
+        "把采样率当成本地性能开关，每加一个服务就改一次，最后没人知道线上真实采样率是多少。"
+      ]
+    },
+    {
+      "title": "机制三：尾部采样——先收全再按条件决定",
+      "body": "尾部采样（tail-based）把决定推迟到链路结束之后：先收集这条 trace 的全部 span，等窗口关闭或判定条件满足，再决定留还是删。判定条件必须是可计算的谓词，常见四类：整条 trace 时长超过阈值；任一 span 带 error 标记；命中某个业务属性（tenant=大客户、route=/pay、env=prod-canary）；父子 span 的耗时差超过阈值（下游慢，父 span 只是被动等待）。\n\n收益用实跑数字最直观。慢请求 0.4% + 报错 0.05%，尾部采样把两类全留，保留比例 0.45%，存储 0.44 MiB/s，慢/错召回都是 100%。同样场景下头部固定 1% 留 0.98 MiB/s，慢请求召回 1%、错误召回 1%。也就是说尾部采样用不到一半的存储，换来了 100 倍的异常召回：慢请求从 0.40 条/秒变成 40 条/秒，错误链路从 180 条/小时变成 18000 条/小时。这个对比里最值得记住的一点是：尾部采样的\"采样率\"不是配置项，而是流量的函数——错误率涨到 5% 时，保留比例自动从 0.45% 涨到 5%，账单跟着涨，这是它和固定采样的根本区别。\n\n代价是缓冲，而且缓冲不是\"多留一会儿\"这么轻松。判定要等到\"最后一个 span 到达\"，在此之前所有 span 都必须在内存或本地盘里等着，一个都不能丢。按同一量纲实跑常驻内存：10 秒窗口 0.95 GiB、30 秒窗口 2.86 GiB、60 秒窗口 5.72 GiB。窗口长度的下限由链路时长决定：必须大于链路 p999，否则一条 4 秒的长链路会在判定前被窗口切掉，判定条件看不全，等于随机决定。上限由内存决定：故障期间 span 洪峰会先把缓冲打满，打满之后要么丢 span（退回随机采样）、要么阻塞上报（把业务拖慢），这两条都是事故放大器。\n\n尾部采样还有两个结构性约束，跟采样率无关。其一，判定是延迟的：故障发生后头几十秒，收集器里全是\"未判定\"的 span，你看到的最新数据是滞后的，缓冲窗口就是这套方案的可观测性最小延迟——30 秒窗口意味着你在 SRE 面板上永远慢 30 秒。其二，判定必须\"看全\"：只要有一个 span 落在别的收集器上，条件就可能判错（例如 error 恰恰在缺失的那个 span 上），链路也拼不出来。这条约束直接推出下一节的实现要点——同一 trace 的所有 span 必须路由到同一个收集器。\n\n所以尾部采样不是\"更好的采样\"，而是\"用内存和延迟换召回率\"。它的适用边界是：可判定的异常占少数（低于 10%）、链路时长有界（p999 可控）、能接受 N 秒观测延迟。不适合的是高错误率故障期（几乎全留，缓冲直接爆）和超长链路（窗口切不全）。",
+      "code": "// run: node tail_based.js\n// dims: qps, spans, spanKB (KB), windowS (s), GiB, rate (ratio), recall (ratio)\nconst QPS = 10000, SPANS = 10, SPAN_KB = 1;\nconst rawMiBs = QPS * SPANS * SPAN_KB / 1024;\nconst SLOW = 0.004, ERR = 0.0005, HEAD = 0.01;\n\n// 缓冲成本：判定前所有 span 都必须留着，窗口内全量常驻\nfor (const win of [10, 30, 60]) {\n  console.log('[BUFFER] window=' + win + 's -> ' +\n    (rawMiBs * win / 1024).toFixed(2) + ' GiB resident');\n}\n\n// 保留量 vs 召回率\nconst tailKeep = SLOW + ERR;\nconsole.log('[TAIL] keep=' + (tailKeep * 100).toFixed(2) + '%' +\n  ' storage=' + (rawMiBs * tailKeep).toFixed(2) + ' MiB/s' +\n  ' slowRecall=100% errRecall=100%');\nconsole.log('[HEAD] keep=' + (HEAD * 100).toFixed(0) + '%' +\n  ' storage=' + (rawMiBs * HEAD).toFixed(2) + ' MiB/s' +\n  ' slowRecall=' + (HEAD * 100).toFixed(0) + '% errRecall=' + (HEAD * 100).toFixed(0) + '%');\nconsole.log('  slow traced/s: tail=' + (QPS * SLOW).toFixed(2) +\n  ' head=' + (QPS * SLOW * HEAD).toFixed(2));\nconsole.log('  error traced/hour: tail=' + (QPS * ERR * 3600).toFixed(0) +\n  ' head=' + (QPS * ERR * 3600 * HEAD).toFixed(0));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "尾部采样的保留比例是流量与错误率的函数：错误率涨，保留比例和账单一起涨，不能写死。",
+        "缓冲窗口必须大于链路 p999，否则长链路会被窗口切掉、判定条件看不全。",
+        "把 30 秒窗口当成可观测性最小延迟写进 SLO：面板上的最新数据永远比现实晚一个窗口。"
+      ],
+      "pitfalls": [
+        "只算存储成本不算内存成本：30 秒窗口按 1 万 QPS 要 2.86 GiB 常驻，故障洪峰第一个打满的就是它。",
+        "判定条件只看总时长超过阈值，漏掉下游慢、父 span 被动等待这一类，而那正是最常见的慢因。",
+        "把尾部采样当成更好的采样全量替换头部采样：高错误率期间几乎全留，缓冲直接爆。"
+      ]
+    },
+    {
+      "title": "机制四：策略选择与实现要点——固定、自适应、错误优先、同 trace 路由",
+      "body": "三种策略解决三个不同的问题，选错的代价都能用数字看出来。\n\n固定采样：配置一个常数比例。实跑对比里 fixed-1% 保留 1.00%、0.98 MiB/s、慢/错召回各 1%；fixed-10% 保留 10.00%、9.77 MiB/s、召回各 10%。优点是可预测——成本和保留量都是常数，容量规划好做；缺点是两头都不对：低峰期浪费（凌晨 QPS 只有白天的五分之一，仍按同一比例烧钱），高峰期不够（错误密集时你只拿到 1% 的样本，正是在最需要证据的时候证据最少）。\n\n自适应采样：按当前流量反算比例，让\"每秒保留的 trace 条数\"恒定，而不是让比例恒定。目标 300 条/秒时实跑三档：负载 20%（2000 QPS）→ 15.00%；100%（1 万 QPS）→ 3.00%；300%（3 万 QPS）→ 1.00%。三种负载下保留条数都是 300 条/秒，存储 2.93 MiB/s 也是常数。这就是它的全部意义：排障需要的是样本\"条数\"，账单需要的是\"字节数\"，在恒定条数下两者同时稳定。注意 300% 负载时比例触到 1% 的下限，再高的流量只能靠丢弃或降级——所以自适应采样必须配一条\"下限保护 + 显式降级日志\"，否则比例会静默跌到 0.3%、0.1%，而没人知道。\n\n按错误优先：错误链路 100%、正常链路 1%。实跑保留 1.05%、1.02 MiB/s，错误召回 100%、慢请求召回 1%。它便宜得几乎免费——相比 fixed-1% 只多 0.05 个百分点，却把错误链路从 180 条/小时抬到 18000 条/小时。这是\"用条件代替比例\"的最小可行版本。但要提醒一个实现陷阱：在头部做错误优先时，入口根本不知道结果，只能靠\"入口路由是否高风险（/pay、/order）\"来近似，这不是真正的错误优先；真正的错误优先必须放在尾部，或者依赖 span 属性回填后二次筛选。\n\n尾部采样的实现要点是三条硬约束，跟比例无关：\n\n- 同一 trace 的所有 span 必须路由到同一收集器。常用做法 hash(traceId) % N。实跑 20 万条 trace × 10 span × 8 收集器：随机放置下完整 trace 为 0 条，概率 7.45×10^-9（理论 8×(1/8)^10），按 1 万 QPS 折算一天也才 6.4 条；换成 hash(traceId) 后 100% 完整，且 8 个收集器的分布是 25012/25007/24998/24993/24992/24993/24998/25007，max/min = 1.00，没有倾斜。\n- 决策点要有\"该 trace 已结束\"的信号。只靠窗口超时会在长链路上判错，正确做法是 root span 结束时触发判定、窗口超时兜底。\n- 决策结果必须幂等且可回放：同一条 trace 被判定两次（重试、重复上报、收集器重启）不能产出两份数据，否则\"保留比例\"和\"错误召回\"两个指标同时失真。\n\n选策略的顺序建议反过来推：先按\"每小时至少 30 条异常样本\"定\"每秒多少条 trace 够排障\"，再选固定或自适应去满足这个条数，最后用错误优先或尾部采样补上\"异常必须全留\"。反过来做——先随手配 1% 再看够不够——几乎一定会在第一次大故障时后悔，因为那时你已经没有证据了。",
+      "code": "// run: node strategy_and_routing.js\n// dims: qps, rate (ratio), traces kept (count), collectors (count), complete (count)\nconst QPS = 10000, SPANS = 10, SPAN_KB = 1, COL = 8;\nconst RAW = QPS * SPANS * SPAN_KB / 1024;\nconst SLOW = 0.004, ERR = 0.0005;\n\n// 一、策略：固定比例 / 自适应（锁条数）/ 错误优先\nconst plans = [\n  { name: 'fixed-1%', rate: 0.01, errAll: false },\n  { name: 'fixed-10%', rate: 0.10, errAll: false },\n  { name: 'adaptive', rate: 300 / QPS, errAll: false },      // 目标 300 trace/s\n  { name: 'err-priority', rate: 0.01, errAll: true },        // 错误 100% + 正常 1%\n];\nfor (const p of plans) {\n  const keep = p.errAll ? ERR + (1 - ERR) * p.rate : p.rate;\n  const errRecall = p.errAll ? 1 : p.rate;\n  console.log('  ' + p.name.padEnd(13) + ' keep=' + (keep * 100).toFixed(2) + '%' +\n    ' storage=' + (RAW * keep).toFixed(2) + ' MiB/s' +\n    ' slowRecall=' + (p.rate * 100).toFixed(0) + '%' +\n    ' errRecall=' + (errRecall * 100).toFixed(0) + '%');\n}\nconsole.log('[ADAPTIVE] target 300 trace/s');\nfor (const load of [0.2, 1, 3]) {\n  const r = Math.min(1, 300 / (QPS * load));\n  console.log('  load=' + (load * 100) + '% rate=' + (r * 100).toFixed(2) + '% kept=' +\n    (QPS * load * r).toFixed(0) + ' trace/s');\n}\n\n// 二、路由：同一 trace 的所有 span 必须落到同一收集器\nlet seed = 12345;\nfunction rnd() { seed = (seed * 1103515245 + 12345) >>> 0; return seed / 4294967296; }\nfunction h(s) { let x = 0; for (const c of s) x = (x * 31 + c.charCodeAt(0)) >>> 0; return x; }\nconst N = 200000;\nlet okRandom = 0, okHash = 0;\nconst skew = new Array(COL).fill(0);\nfor (let t = 0; t < N; t++) {\n  const tid = 'trace-' + t, home = h(tid) % COL;\n  skew[home]++;\n  let same = true;\n  for (let s = 1; s < SPANS; s++) if (Math.floor(rnd() * COL) !== Math.floor(rnd() * COL)) { same = false; break; }\n  if (same) okRandom++;\n  let same2 = true;\n  for (let s = 1; s < SPANS; s++) if (h(tid) % COL !== home) { same2 = false; break; }\n  if (same2) okHash++;\n}\nconsole.log('[ROUTE] traces=' + N + ' spans=' + SPANS + ' collectors=' + COL);\nconsole.log('  random complete=' + okRandom + ' p=' + (okRandom / N).toExponential(2) +\n  ' theory=8*(1/8)^10=' + (COL * Math.pow(1 / COL, SPANS)).toExponential(2));\nconsole.log('  hash(traceId) complete=' + okHash + ' p=' + (okHash / N).toFixed(3));\nconsole.log('  skew=' + skew.join(',') + ' max/min=' + (Math.max(...skew) / Math.min(...skew)).toFixed(2));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "自适应采样锁的是每秒 300 条这个条数，不是比例；比例随流量浮动是设计意图，不是故障。",
+        "错误优先只需在固定 1% 上多 0.05 个百分点，就把错误召回从 1% 抬到 100%，性价比最高的一档。",
+        "路由键必须是 traceId（或 traceId 的哈希），不能是 spanId、请求 id 或随机会话 id。"
+      ],
+      "pitfalls": [
+        "在头部实现错误优先：入口不知道结果，只能按高风险路由近似，真正的错误优先必须放到尾部。",
+        "自适应采样没配下限保护：流量一冲高，比例静默跌到 0.3%，没人发现，故障时才发现没数据。",
+        "只改路由键、不改收集器的聚合缓冲：span 到了同一个收集器，但按 span 直接落盘，仍然聚不成一条 trace。"
+      ]
+    },
+    {
+      "title": "三个真实错误：独立采样、固定 1%、尾部采样漏路由",
+      "body": "错误一：每个服务各自按 1% 采样。形态：每个服务的 SDK 初始化时都写了 sampling-rate=0.01，各自在本地掷骰子，没有任何一处代码报错。实跑数据：10 个服务各自 1% → 完整链路概率 1e-20，一天 864 万条 trace 的期望完整条数 8.6×10^-12（等于零），而库里仍有 9.56% 的 trace 留有零散 span。为什么容易发生：这是默认配置的形状——服务独立部署、独立配置，\"1% 采样\"听起来像个无害的性能参数，评审时没人会拦；而且它是慢性的，上线当天看不出问题，直到第一次需要拼链路时才暴露，那时 trace 已经写死、无法重建。\n\n错误二：固定 1%，线上慢请求全被漏掉。形态：为了压存储把采样率钉在 1%，复盘时按\"最慢 20 条\"排序，发现样本里最慢只有 380ms，而用户投诉的是 4 秒超时——不是监控坏了，是那条 4 秒的 trace 从来没被采到。实跑数据：慢 40 条/秒、错误 5 条/秒的流量下，1% 只给出 0.40 条慢/秒、180 条错误/小时；0.1% 更差，2.4 条/分钟、18 条/小时。为什么容易发生：固定比例通常是按\"存储预算\"反推的（\"我们有 100GB，那就 1%\"），而不是按\"异常样本条数\"正推；更糟的是慢请求重尾，1% 采样更容易丢掉最慢的那批，留下的样本系统性偏快，于是你会得出\"其实没那么慢\"的错误结论。\n\n错误三：尾部采样没做同 trace 路由。形态：部署了 8 个收集器做尾部采样，前面用了一致性哈希，但键选了 spanId；或者压根用了默认的轮询负载均衡。实跑数据：10 span、8 收集器，随机放置下 2 万条 trace 里完整 0 条，理论概率 7.45×10^-9；改成 hash(traceId) 后 20000 条全部完整、分布 max/min=1.00。为什么容易发生：负载均衡器默认按请求轮询，而 span 上报是\"每个 span 一次独立请求\"，天然被打散；而且系统不会报错——每个收集器都能收到 span，上报量指标一切正常，只有你查某条具体 trace 时才发现只剩一半。修复通常要改两处（路由键改成 traceId、收集器侧按 trace 聚合缓冲），只改一处仍会漏；如果收集器是按 span 直接写存储的、没有聚合层，那这条几乎必然踩中。\n\n三个错误的共同点值得单独说：它们都不会报错，都表现为\"指标正常、数据变少\"，而且都不可事后修复（trace 只写一次）。所以采样这件事必须在设计期就写清三件事：谁做决定、决定怎么传、异常怎么保。",
+      "code": "// run: node three_mistakes.js\n// dims: qps, svc (count), rate (ratio), collectors (count), complete (count)\nconst QPS = 10000, DAY = 86400, SPANS = 10, COL = 8;\nconst SLOW = 0.004, ERR = 0.0005;\n\n// 错误 1：10 个服务各自按 1% 采样\nlet p = 1;\nfor (let i = 0; i < 10; i++) p *= 0.01;\nconsole.log('[E1] per-service 1% x 10 svc: p(complete)=' + p.toExponential(2) +\n  ' expected/day=' + (QPS * DAY * p).toExponential(1) +\n  ' p(at least one span)=' + (1 - Math.pow(0.99, 10)).toFixed(4));\n\n// 错误 2：固定 1%，慢请求与错误链路的召回\nconst slowPerS = QPS * SLOW, errPerS = QPS * ERR;\nconsole.log('[E2] slow=' + slowPerS + '/s error=' + errPerS + '/s');\nfor (const rate of [1, 0.01]) {\n  console.log('  rate=' + (rate * 100).toFixed(0) + '%' +\n    ' slowTraced/s=' + (slowPerS * rate).toFixed(2) +\n    ' errorTraced/hour=' + (errPerS * 3600 * rate).toFixed(1));\n}\n\n// 错误 3：尾部采样没做同 trace 路由\nlet seed = 7;\nfunction rnd() { seed = (seed * 1103515245 + 12345) >>> 0; return seed / 4294967296; }\nfunction h(s) { let x = 0; for (const c of s) x = (x * 31 + c.charCodeAt(0)) & 0xffff; return x; }\nconst N = 20000;\nlet completeRandom = 0, completeHash = 0;\nfor (let t = 0; t < N; t++) {\n  const first = Math.floor(rnd() * COL);\n  let ok = true;\n  for (let s = 1; s < SPANS; s++) if (Math.floor(rnd() * COL) !== first) { ok = false; break; }\n  if (ok) completeRandom++;\n  const c = h('trace-' + t) % COL;\n  let ok2 = true;\n  for (let s = 1; s < SPANS; s++) if (h('trace-' + t) % COL !== c) { ok2 = false; break; }\n  if (ok2) completeHash++;\n}\nconsole.log('[E3] traces=' + N + ' spans=' + SPANS + ' collectors=' + COL);\nconsole.log('  random placement complete=' + completeRandom +\n  '  p=' + (completeRandom / N).toExponential(2));\nconsole.log('  hash(traceId) complete=' + completeHash + '  p=' + (completeHash / N).toFixed(3));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "三个错误的共同症状是不报错、指标正常、数据变少，所以要靠设计评审而不是靠监控告警来拦。",
+        "上线前做一次冒烟：随便取一条 trace-id，看存储里它的 span 数是否等于该链路应有的服务数。",
+        "把采样率和完整率当成两个独立指标同时监控，只盯前者永远发现不了孤儿 span。"
+      ],
+      "pitfalls": [
+        "以为配置了同一个 1% 就等于同一条链路：每个服务独立掷骰子，概率是乘起来的。",
+        "复盘时按最慢 N 条排序却用 1% 固定采样，样本系统性偏快，得出其实没那么慢的错误结论。",
+        "尾部采样按请求轮询做负载均衡，2 万条 trace 里完整 0 条，而每个收集器的上报量指标都正常。"
+      ]
+    }
+  ]
+}

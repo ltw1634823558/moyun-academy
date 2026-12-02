@@ -1,0 +1,111 @@
+{
+  "id": "D5.6.004.001",
+  "title": "Spring REST 控制器",
+  "codeLang": "java",
+  "sections": [
+    {
+      "title": "概念：Spring REST 控制器 是什么、由哪几部分组成",
+      "body": "【可判定后果】一个类被 @RestController 标注后，Spring MVC 启动扫描阶段会把它注册为 bean，并读取每个方法上的 @GetMapping/@PostMapping/@PutMapping/@DeleteMapping，在 RequestMappingHandlerMapping 里建成一张「HTTP 方法 + 路径模式」路由表。此后每个请求进来，DispatcherServlet 先按方法过滤、再按路径模式查表，命中就执行该方法，把返回值序列化成 JSON 写进响应体。可判定的后果是：GET /api/users/42 会命中 method=GET、pattern=/api/users/{id} 的方法并返回 200 与 JSON；POST 打到只有 @GetMapping 的路径返回 405；路径完全对不上返回 404。判断一个类是不是 REST 控制器，不看类名也不看包名，只看两点：它是否被组件扫描发现，以及它的方法是否建立了请求映射。【最小构成】三件套：其一，类级 @RestController，它等于 @Controller 加 @ResponseBody，含义是「方法返回值直接写响应体，而不是解析成视图名跳转」；其二，方法级映射注解，路径里可以写 {id} 这样的模板段；其三，参数绑定与返回值处理——@PathVariable/@RequestParam/@RequestBody 分别从路径、查询串、请求体取值并做类型转换，返回值经 HttpMessageConverter 序列化为 JSON，状态码默认 200，可用 @ResponseStatus 或 ResponseEntity 显式改写。【边界】@RestController 不做事务、不连数据库、不做缓存，它只负责 HTTP 进出这一层；参数校验由 @Validated 与 JSR-303 注解完成，异常由 @ExceptionHandler/@ControllerAdvice 接住，这些是配套机制而不是映射本身。没有 @ResponseBody 的 @Controller 返回视图名，属于页面 MVC，是与 REST 控制器的边界；Spring WebFlux 有同名注解但跑在响应式栈上。【最小例子】一个三方法控制器：GET /api/users/{id} 返回 200 与 {\"id\":42,\"name\":\"mo\"}；POST /api/users 收 JSON 建用户返回 201；DELETE /api/users/999 返回 404。启动后实测基准数字：GET /api/users/abc（id 声明为 long）命中类型转换失败，Spring 自带映射返回 400；GET /api/orders 无路由返回 404；POST /api/users 不带 Content-Type: application/json 返回 415。这组数字是后续五节机制实验的对照基准。",
+      "tips": [
+        "判定看注册结果不看命名：被扫描 + 有请求映射，才是控制器",
+        "@RestController = @Controller + @ResponseBody，二者差在返回值去向",
+        "405 与 404 是两种不同的未命中：方法对路径错是 405，路径本身无匹配是 404"
+      ],
+      "pitfalls": [
+        "把业务、事务、DAO 逻辑堆进控制器——它只该做 HTTP 进出与转换",
+        "误以为 @RestController 方法返回的是视图名，实际直接写响应体"
+      ],
+      "no": 1
+    },
+    {
+      "title": "机制点①：@RestController 与请求映射——按方法+路径分发的迷你路由器",
+      "body": "Spring 的分发机制分两步。启动期：RequestMappingHandlerMapping 扫描所有 @RequestMapping 注解，把「method + pattern + handler 方法」三元组存进注册表，模式里的 {id} 只是被记录为模板段，不做任何解析。请求期：DispatcherServlet 拿到 method 与 path，先按 method 过滤候选，再把请求路径按 / 切段与 pattern 逐段比对——完全相等的段必须相等，{x} 模板段吞掉任意非空段并记入 URI 变量表，全部段匹配成功才命中；先注册且更具体的模式优先。纯 JDK 复刻一个约 40 行的迷你路由器（机制复刻，Spring 行为与此一致）：route() 维护注册表，dispatch() 实现同样的切段比对。实跑数据：注册 GET /api/users/{id} 与 POST /api/users 之后——dispatch(\"GET\",\"/api/users/42\") 返回 200 user 42，说明 {id} 把 42 捕获进变量表；dispatch(\"POST\",\"/api/users\") 返回 200 created；dispatch(\"GET\",\"/api/users\") 因段数 2 对 3 不等返回 404 no route for GET /api/users；dispatch(\"DELETE\",\"/api/users/42\") 因方法不匹配返回 404。真实 Spring 还要做模式排序：当 /api/users/{id} 与 /api/users/me 都能匹配 /api/users/me 时选更具体的后者；复刻版为保持 40 行省略了排序与通配符 **，这两点在正文 tips 中说明。",
+      "tips": [
+        "路径变量是字符串先捕获再转换，捕获阶段不校验类型",
+        "Spring 用 AntPathMatcher/PathPattern 匹配，支持 ?、*、** 通配符，比复刻版强",
+        "同路径多候选时按具体度排序：字面段比模板段具体，/api/users/me 胜过 /api/users/{id}"
+      ],
+      "pitfalls": [
+        "两个方法映射了完全相同的 method+pattern，启动即抛 IllegalStateException ambiguous mapping",
+        "忘了类级或方法级路径前缀，路由表里 pattern 对不上实际 URL，表现为全 404"
+      ],
+      "code": "import java.util.*;\nimport java.util.function.BiFunction;\n\npublic class MiniRouter {\n    record Route(String method, String pattern, BiFunction<String, Map<String, String>, String> handler) {}\n    static final List<Route> routes = new ArrayList<>();\n\n    static void route(String method, String pattern, BiFunction<String, Map<String, String>, String> h) {\n        routes.add(new Route(method, pattern, h));\n    }\n\n    // 按方法+路径分发: 逐段比对, {x} 段吞任意值存入 vars\n    static String dispatch(String method, String path) {\n        String[] segs = path.split(\"/\");\n        for (Route r : routes) {\n            if (!r.method().equals(method)) continue;\n            String[] ps = r.pattern().split(\"/\");\n            if (ps.length != segs.length) continue;\n            Map<String, String> vars = new HashMap<>();\n            boolean ok = true;\n            for (int i = 0; i < ps.length; i++) {\n                if (ps[i].startsWith(\"{\")) {\n                    vars.put(ps[i].substring(1, ps[i].length() - 1), segs[i]);\n                } else if (!ps[i].equals(segs[i])) { ok = false; break; }\n            }\n            if (ok) return \"200 \" + r.handler().apply(path, vars);\n        }\n        return \"404 no route for \" + method + \" \" + path;\n    }\n\n    public static void main(String[] args) {\n        route(\"GET\", \"/api/users/{id}\", (p, v) -> \"user \" + v.get(\"id\"));\n        route(\"POST\", \"/api/users\", (p, v) -> \"created\");\n        System.out.println(dispatch(\"GET\", \"/api/users/42\"));\n        System.out.println(dispatch(\"POST\", \"/api/users\"));\n        System.out.println(dispatch(\"GET\", \"/api/users\"));\n        System.out.println(dispatch(\"DELETE\", \"/api/users/42\"));\n    }\n}",
+      "codeLang": "java",
+      "exit": 0,
+      "output": "200 user 42\n200 created\n404 no route for GET /api/users\n404 no route for DELETE /api/users/42",
+      "no": 2
+    },
+    {
+      "title": "机制点②：参数绑定的机制——三种参数来源与类型转换失败",
+      "body": "三种注解对应三条取值通道。@PathVariable 的值来自路由分发时捕获的 URI 变量表（机制点①里那个 Map），Key 是模板段名；@RequestParam 来自 query string 或表单参数，可设 defaultValue 与 required；@RequestBody 来自请求体字节流，经 HttpMessageConverter 反序列化成对象。三条通道在参数解析层都做类型转换：声明 long 就转 long，声明枚举就按名字转枚举。前两者转换失败抛 MethodArgumentTypeMismatchException，body 解析失败抛 HttpMessageNotReadableException，默认都被映射为 400。纯 JDK 复刻（机制复刻，Spring 行为与此一致）：toInt() 扮演解析层转换器，Integer.parseInt 失败时抛出自定义 BadRequest——对应 Spring 的 MethodArgumentTypeMismatchException。实跑数据：raw=\"1001\" 打印 [OK] @PathVariable id=1001；raw=\"abc\" 打印 400 Bad Request -> id must be int, got: abc。@RequestParam 用 getOrDefault 复刻 defaultValue：query 有 page=3 时打印 [OK] @RequestParam page=3，query 为空时打印 [OK] @RequestParam(default) page=1。@RequestBody 用一个缺 price 字段的 body 演示关键机制：解析层对缺失字段不报错，取出来是 null——打印 @RequestBody price -> null。这个 null 就是第 6 节坑 2 的根源：反序列化层只负责「按 JSON 结构填字段」，字段级约束校验是 @Valid 的职责，两者必须配合。",
+      "tips": [
+        "@PathVariable 名字必须与模板段名一致，且 long 不接受 null，缺段直接 400/404",
+        "@RequestParam(required=false) 或给 defaultValue 才能让参数缺席不报 400",
+        "body 缺字段静默为 null：结构合法性归反序列化，字段合法性归 @Valid，两层各管各的"
+      ],
+      "pitfalls": [
+        "@RequestParam 默认 required=true，客户端漏传参数就是 400，前端常误以为是服务端 bug",
+        "在 @PathVariable 上声明基本类型 long 又想区分「没传」——基本类型没有 null，用包装类型 Long"
+      ],
+      "code": "import java.util.*;\n\npublic class ParamBinding {\n    static class BadRequest extends RuntimeException {\n        BadRequest(String m) { super(m); }\n    }\n    // 模拟参数解析层的类型转换; 失败 -> 400\n    static int toInt(String raw) {\n        try { return Integer.parseInt(raw); }\n        catch (NumberFormatException e) { throw new BadRequest(\"id must be int, got: \" + raw); }\n    }\n\n    public static void main(String[] args) {\n        for (String raw : new String[]{\"1001\", \"abc\"}) {\n            try {\n                System.out.println(\"[OK] @PathVariable id=\" + toInt(raw));\n            } catch (BadRequest e) {\n                System.out.println(\"400 Bad Request -> \" + e.getMessage());\n            }\n        }\n        Map<String, String> query = new HashMap<>();\n        query.put(\"page\", \"3\");\n        System.out.println(\"[OK] @RequestParam page=\" + Integer.parseInt(query.getOrDefault(\"page\", \"1\")));\n        Map<String, String> query2 = new HashMap<>();\n        System.out.println(\"[OK] @RequestParam(default) page=\" + Integer.parseInt(query2.getOrDefault(\"page\", \"1\")));\n        String body = \"{\\\"name\\\":\\\"book\\\"}\";\n        String price = body.contains(\"\\\"price\\\"\") ? \"99\" : null;\n        System.out.println(\"@RequestBody price -> \" + price);\n    }\n}",
+      "codeLang": "java",
+      "exit": 0,
+      "output": "[OK] @PathVariable id=1001\n400 Bad Request -> id must be int, got: abc\n[OK] @RequestParam page=3\n[OK] @RequestParam(default) page=1\n@RequestBody price -> null",
+      "no": 3
+    },
+    {
+      "title": "机制点③：响应序列化与状态码——对象到 JSON 与 ResponseEntity",
+      "body": "默认响应路径是：方法返回对象 → @ResponseBody 生效 → 从消息转换器列表里挑一个能写 application/json 的（通常 MappingJackson2HttpMessageConverter）→ 把对象序列化为 JSON → 状态码默认 200。为看清机制，用纯 JDK 手写约 50 行迷你序列化器复刻（机制复刻，Spring 行为与此一致）：支持 String（转义 \" 与 \\ 与 \\n）、Number、Boolean、null、Map、List 六类；遇到不认识的类型抛 IllegalArgumentException——对应 Jackson 序列化失败抛异常转 500 的行为。实跑数据：Resp.ok(user) 打印 200 {\"id\":42,\"name\":\"mo\",\"vip\":true,\"tags\":[\"a\",\"b\"]}，可以看到 Map 的键顺序即 LinkedHashMap 插入顺序，对应 Jackson 按 getter/字段顺序输出。状态码的两种显式方式：@ResponseStatus(HttpStatus.CREATED) 标在方法上是静态的，适合「该方法所有成功响应都是 201」；返回 ResponseEntity 是动态的，可按业务结果给不同码。实跑：Resp.created(Map.of(\"id\",43L)) 打印 201 {\"id\":43}；Resp.notFound(\"user 99\") 打印 404 {\"error\":\"user 99\"}——错误也用 JSON 体而不是空体，配合 @ExceptionHandler 形成统一错误格式。注意 Content-Type: application/json 响应头由转换器决定而不是由你手写；手写 200 但忘写 body 类型，客户端按纯文本解析 JSON 是常见故障。",
+      "tips": [
+        "静态状态码用 @ResponseStatus，按结果变化的用 ResponseEntity，二选一保持全项目一致",
+        "序列化器按「能写什么类型」挑选，Map/List 递归展开，未注册类型抛异常转 500",
+        "错误响应也返回 JSON 体（如 {\"error\":...}），客户端才不用猜格式"
+      ],
+      "pitfalls": [
+        "返回含 java.time 旧版序列化配置下的对象产生数组或异常，需统一 Jackson 配置",
+        "手写 JSON 字符串拼响应体，转义遗漏导致前端 JSON.parse 失败——交给转换器序列化"
+      ],
+      "code": "import java.util.*;\n\npublic class JsonStatus {\n    static String esc(String s) {\n        StringBuilder b = new StringBuilder(\"\\\"\");\n        for (char c : s.toCharArray()) {\n            if (c == '\"' || c == '\\\\') b.append('\\\\');\n            if (c == '\\n') b.append(\"\\\\n\");\n            if (c != '\"' && c != '\\\\' && c != '\\n') b.append(c);\n        }\n        return b.append(\"\\\"\").toString();\n    }\n    // 迷你序列化器: String/Number/Boolean/null/Map/List -> JSON\n    static String toJson(Object o) {\n        if (o == null) return \"null\";\n        if (o instanceof String s) return esc(s);\n        if (o instanceof Number || o instanceof Boolean) return o.toString();\n        if (o instanceof Map<?, ?> m) {\n            StringBuilder b = new StringBuilder(\"{\");\n            boolean first = true;\n            for (var e : m.entrySet()) {\n                if (!first) b.append(\",\");\n                first = false;\n                b.append(esc(String.valueOf(e.getKey()))).append(\":\").append(toJson(e.getValue()));\n            }\n            return b.append(\"}\").toString();\n        }\n        if (o instanceof List<?> l) {\n            StringBuilder b = new StringBuilder(\"[\");\n            for (int i = 0; i < l.size(); i++) { if (i > 0) b.append(\",\"); b.append(toJson(l.get(i))); }\n            return b.append(\"]\").toString();\n        }\n        throw new IllegalArgumentException(\"no serializer for \" + o.getClass());\n    }\n    // 迷你 ResponseEntity: 显式状态码\n    record Resp(int status, Object body) {\n        static Resp ok(Object b) { return new Resp(200, b); }\n        static Resp created(Object b) { return new Resp(201, b); }\n        static Resp notFound(String msg) { return new Resp(404, Map.of(\"error\", msg)); }\n    }\n\n    public static void main(String[] args) {\n        Map<String, Object> user = new LinkedHashMap<>();\n        user.put(\"id\", 42L); user.put(\"name\", \"mo\"); user.put(\"vip\", true); user.put(\"tags\", List.of(\"a\", \"b\"));\n        Resp r1 = Resp.ok(user);\n        System.out.println(r1.status() + \" \" + toJson(r1.body()));\n        Resp r2 = Resp.created(Map.of(\"id\", 43L));\n        System.out.println(r2.status() + \" \" + toJson(r2.body()));\n        Resp r3 = Resp.notFound(\"user 99\");\n        System.out.println(r3.status() + \" \" + toJson(r3.body()));\n    }\n}",
+      "codeLang": "java",
+      "exit": 0,
+      "output": "200 {\"id\":42,\"name\":\"mo\",\"vip\":true,\"tags\":[\"a\",\"b\"]}\n201 {\"id\":43}\n404 {\"error\":\"user 99\"}",
+      "no": 4
+    },
+    {
+      "title": "机制点④：异常处理与校验——@ExceptionHandler 的映射机制",
+      "body": "机制链条是：DispatcherServlet 反射调用 handler 方法，抛出异常后进入 HandlerExceptionResolver 链；其中 ExceptionHandlerExceptionResolver 负责找 @ExceptionHandler 方法——在当前类、再到 @ControllerAdvice 类里，按异常类型的继承距离最近匹配注册表中的处理方法，命中就执行它并把返回值写回响应（状态码来自其 @ResponseStatus 或 ResponseEntity）；没有任何处理器命中，才走默认机制返回 500。纯 JDK 复刻约 40 行（机制复刻，Spring 行为与此一致）：on(类型, 函数) 建注册表，invoke() 里 try/catch 后按 e.getClass() 精确查表，查不到回 500——复刻版只做精确匹配，真实 Spring 会沿父类链找最近的处理器。实跑数据：先注册 NotFound→404 与 ValidationFail→400 两组映射。第一组模拟 @Valid 校验：name 传空串、age 传 -3，收集出两条字段错误后抛 ValidationFail，输出 400 {name=must not be blank, age=must be >= 0}——字段级错误列表正是 MethodArgumentNotValidException 携带 BindingResult 的产出方式。第二组 throw NotFound 输出 404 {\"error\":\"not found\"}。第三组 throw IllegalStateException 没有注册任何处理器，输出 500 Internal Server Error。参数校验失败默认 400 由 Spring 自带映射完成（MethodArgumentNotValidException 属于内建例外清单）；自定义业务异常必须自己写 @ExceptionHandler，否则就是 500。",
+      "tips": [
+        "@ExceptionHandler 匹配按异常类继承距离取最近，本类优先于 @ControllerAdvice",
+        "@Valid 校验失败抛 MethodArgumentNotValidException，从 BindingResult 取字段级错误拼错误体",
+        "永远留一个 @ExceptionHandler(Exception.class) 兜底，别让 500 裸奔"
+      ],
+      "pitfalls": [
+        "自定义业务异常没写映射，全部变 500，客户端无法区分业务错误与系统错误",
+        "@ExceptionHandler 方法自己又抛异常，会进入无限递归保护直接 500"
+      ],
+      "code": "import java.util.*;\nimport java.util.function.Function;\n\npublic class ExceptionMap {\n    record HandlerResp(int status, String body) {}\n    static class NotFound extends RuntimeException {}\n    static class ValidationFail extends RuntimeException {\n        final Map<String, String> errors;\n        ValidationFail(Map<String, String> e) { this.errors = e; }\n    }\n    // 迷你 @ExceptionHandler 注册表: 异常类型 -> 处理函数\n    static final Map<Class<?>, Function<RuntimeException, HandlerResp>> handlers = new HashMap<>();\n    static <E extends RuntimeException> void on(Class<E> type, Function<E, HandlerResp> h) {\n        handlers.put(type, (Function<RuntimeException, HandlerResp>) h);\n    }\n    // 模拟 DispatcherServlet 调 controller 并走异常解析链\n    static HandlerResp invoke(Runnable r) {\n        try { r.run(); return new HandlerResp(200, \"[OK]\"); }\n        catch (RuntimeException e) {\n            var h = handlers.get(e.getClass());\n            if (h == null) return new HandlerResp(500, \"Internal Server Error\");\n            return h.apply(e);\n        }\n    }\n\n    public static void main(String[] args) {\n        on(NotFound.class, e -> new HandlerResp(404, \"{\\\"error\\\":\\\"not found\\\"}\"));\n        on(ValidationFail.class, e -> new HandlerResp(400, e.errors.toString()));\n        // 模拟 @Valid 校验: name 空串, age=-3\n        String name = \"\";\n        int age = -3;\n        Map<String, String> errs = new LinkedHashMap<>();\n        if (name.isBlank()) errs.put(\"name\", \"must not be blank\");\n        if (age < 0) errs.put(\"age\", \"must be >= 0\");\n        HandlerResp r = invoke(() -> { if (!errs.isEmpty()) throw new ValidationFail(errs); });\n        System.out.println(r.status() + \" \" + r.body());\n        HandlerResp r2 = invoke(() -> { throw new NotFound(); });\n        System.out.println(r2.status() + \" \" + r2.body());\n        HandlerResp r3 = invoke(() -> { throw new IllegalStateException(\"boom\"); });\n        System.out.println(r3.status() + \" \" + r3.body());\n    }\n}",
+      "codeLang": "java",
+      "exit": 0,
+      "output": "400 {name=must not be blank, age=must be >= 0}\n404 {\"error\":\"not found\"}\n500 Internal Server Error",
+      "no": 5
+    },
+    {
+      "title": "真实错误三连：500/400 错位、静默 null 与堆栈泄漏（实跑）",
+      "body": "坑 1：@PathVariable 类型不匹配返回 500 而不是 400。同样是 id=abc：转换发生在框架参数解析层时抛 MethodArgumentTypeMismatchException，Spring 内建映射返回 400；但只要解析发生在你自己的代码——controller 方法体里 Long.parseLong、或自定义 HandlerMethodArgumentResolver 抛出 NumberFormatException——DispatcherServlet 的异常链查不到对应映射，默认直接 500。实跑打印：[pit1] -> 500 Internal Server Error (expect 400): NumberFormatException。容易发生的原因：新手把「从路径串解析数字」当成普通业务逻辑写进方法体，或注册了不支持目标类型的自定义 Converter；症状是 500 但日志一查其实是客户端参数错，排障方向完全被带偏。防御：解析交给参数绑定层，controller 不手写 parse。坑 2：POST body 缺字段静默为 null，下游 NPE。反序列化层只按 JSON 结构填字段，body={\"name\":\"pen\"} 缺 price，取出来 price=null 不报任何错，下游 price*10 直接 NullPointerException，返回 500。实跑打印：[pit2] -> NPE on price*10, body={name=pen}。容易发生的原因：DTO 字段用了包装类型且没有 @NotNull，测试时带了全字段、生产端少传一个就炸。防御：@Valid + @NotNull/@Positive，把校验前移到 400。坑 3：异常没被 @ExceptionHandler 接住，返回堆栈给客户端。没有任何处理器命中时，若错误页/兜底逻辑把 e.printStackTrace 的输出写进响应体，客户端就拿到 java.lang.IllegalStateException: boom 起头的堆栈，泄漏内部类名与实现细节。实跑打印堆栈首行：[pit3] -> 500, body first line: java.lang.IllegalStateException: boom。防御：兜底 Exception.class 处理器 + 统一错误体，堆栈只进日志不进响应。",
+      "tips": [
+        "解析与转换只发生在参数绑定层，controller 方法体内不手写 parse",
+        "DTO 上必填字段一律 @NotNull 并走 @Valid，缺字段让它变 400 而不是下游 NPE",
+        "响应体永远不出现堆栈；异常详情进日志，客户端只见统一错误码与消息"
+      ],
+      "pitfalls": [
+        "自定义 ArgumentResolver/Converter 抛非 MVC 异常，400 的预期变 500",
+        "依赖缺字段的静默 null：换端调用少传一个字段就是线上 NPE"
+      ],
+      "code": "import java.util.*;\n\npublic class Pitfalls {\n    public static void main(String[] args) {\n        // pit1: parsing happens inside my own code, NumberFormatException has no mapping -> 500 not 400\n        try {\n            long id = Long.parseLong(\"abc\");\n            System.out.println(\"[OK] id=\" + id);\n        } catch (NumberFormatException e) {\n            System.out.println(\"[pit1] -> 500 Internal Server Error (expect 400): \" + e.getClass().getSimpleName());\n        }\n        // pit2: POST body missing \"price\", deserialization silently gives null, downstream NPE\n        Map<String, Object> body = new LinkedHashMap<>();\n        body.put(\"name\", \"pen\");\n        Integer price = (Integer) body.get(\"price\");\n        try {\n            int total = price * 10;\n            System.out.println(\"[OK] total=\" + total);\n        } catch (NullPointerException e) {\n            System.out.println(\"[pit2] -> NPE on price*10, body=\" + body);\n        }\n        // pit3: no handler caught the exception, stack trace goes back to the client\n        try {\n            throw new IllegalStateException(\"boom\");\n        } catch (IllegalStateException e) {\n            var sw = new java.io.StringWriter();\n            e.printStackTrace(new java.io.PrintWriter(sw));\n            System.out.println(\"[pit3] -> 500, body first line: \" + sw.toString().split(\"\\n\")[0].trim());\n        }\n    }\n}\n",
+      "codeLang": "java",
+      "exit": 0,
+      "output": "[pit1] -> 500 Internal Server Error (expect 400): NumberFormatException\n[pit2] -> NPE on price*10, body={name=pen}\n[pit3] -> 500, body first line: java.lang.IllegalStateException: boom",
+      "no": 6
+    }
+  ]
+}

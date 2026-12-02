@@ -1,0 +1,102 @@
+{
+  "kp_id": "D5.4.003.001",
+  "title": "指标类型",
+  "language": "javascript",
+  "sections": [
+    {
+      "title": "概念：指标类型 是什么、由哪几部分组成",
+      "body": "**一、可判定后果：类型决定了哪些查询合法、哪些查询是假的。** 指标类型（metric type）不是给数据贴个分类标签，它决定查询端允许哪些运算。同一批 200 个延迟观测，写成 Histogram 能算出 p95 = 90ms、p99 = 212.5ms；写成 Gauge 只剩「最后一个值」；写成 Counter 连 rate() 的前提（单调）都不成立。判定类型选没选对，不看写入是否成功——写入几乎永远成功——只看三件事：重启后是否归零、能否用 rate/increase 求变化、能否给出分位数。这三件事各对应一条机制，缺哪条就说明类型选错了。\n\n**二、最小构成：一个样本点由四段组成。** ① 指标名，如 http_requests_total，命名里就带着语义（total 表示累计）；② 类型，counter / gauge / histogram / summary 四选一；③ 标签集，如 method=GET、status=200、instance=a:9100，它是唯一的聚合维度来源；④ 值与时间戳，如 760 @ 第 50 秒。时序库把「指标名 + 标签集」哈希成指纹，指纹相同的点才连成一条时序；**类型不进指纹**，所以类型写错时序列照样落盘、照样查得到，只有查询层按类型语义解释，错得静悄悄。这就是类型问题总在事故复盘时才被发现的原因。\n\n**三、边界：四类不是精度档位，不能互相替代。** Counter 只保证单调，不保证「速率」这个派生量一定连续（进程重启就断）；Gauge 可增可减，但拿它做 rate 就是把状态当事件；Histogram 的分位数是桶内插值出来的近似，桶边界不同就无法合并；Summary 的分位数在客户端滑窗内算好，跨实例不能求和。另外两条与类型正交的边界常被忽略：**标签基数**——类型再好，配一万个 userId 照样爆时序；**单位**——名字里不带 _seconds / _bytes，类型对也挡不住单位换算事故。\n\n**四、一个能算通的最小例子。** 五个样本、间隔 10 秒的请求计数增量 120 / 180 / 180 / 130 / 150，Counter 累计成 120 → 300 → 480 → 610 → 760，折成速率 12 / 18 / 18 / 13 / 15 次每秒。进程内存 Gauge 512 → 640 → 590 → 720 MB，读哪次就是哪次，可增可减。同样 200 个延迟观测投进边界 10/25/50/100/250 ms 的 Histogram，六个桶计数是 94 / 86 / 2 / 10 / 8 / 0，插值出 p95 = 90ms，而把原始值排序得到的真值是 81ms。四个数字——760、720、90、81——就是四类指标各自「可判定后果」的最小证据。",
+      "codeLang": "javascript",
+      "tips": [
+        "判定类型只看三个问题：重启是否归零、能否求变化、能否出分位数。",
+        "类型不进时序指纹，写错了不会报错，只会让查询语义变味。",
+        "先写目标查询（rate / 直读 / histogram_quantile），再倒推类型，顺序别反。"
+      ],
+      "pitfalls": [
+        "把类型当成文档字段：存储端根本不校验，错类型一路流到看板。",
+        "以为 Gauge 是 Counter 的超集：它能减，但也就再也不能用差分求速率了。"
+      ]
+    },
+    {
+      "title": "四种类型各管什么：Counter / Gauge / Histogram / Summary 实跑",
+      "body": "**一、四类各跑一个最小实现，机制就全暴露了。** Counter 只增：把每 10 秒的增量 120、180、180、130、150 喂进去，累计值依次是 120、300、480、610、760，折算速率 12、18、18、13、15 次每秒。Counter 自己只存一个单调整数，「速率」是查询端差分出来的派生量——累计值和速率是两个层次，把累计值 760 当 QPS 读是最常见的读法错误：服务只跑了 50 秒，760 是总量。Gauge 可增可减：512 加 128 再减 40 得 600 MB，它存的是此刻的快照，没有历史累积，聚合时只能取瞬时值或在一段时间上做 avg/max/min。\n\n**二、Histogram 用桶换空间，分位数靠插值。** 边界 10/25/50/100/250 ms，200 个观测落进 6 个桶（含 +Inf 桶）：94、86、2、10、8、0。要分位数就在桶内线性插值：p50 的真实序位值是 12ms，插值得 11ms；p95 真实 81ms，插值得 90ms（偏高 9ms，11%）；p99 真实 210ms，插值得 212.5ms（偏高 2.5ms）。误差不在「桶越粗越大」这么简单：p95 落在宽 50ms 的 (50,100] 桶，偏差 9ms；p99 落在更宽的 (100,250] 桶，偏差却只有 2.5ms，因为该桶里只有 8 个观测、目标序位靠前。真正的变量是「目标序位在桶内的相对位置 × 桶宽」，所以边界要按 SLO 的量级加密，而不是全区间均匀铺。\n\n**三、Summary 把分位数提前算好，代价是不可加。** 把同一批 200 个观测切成两半：分片 A 的 p95 是 75ms，分片 B 是 81ms，两份合起来排序的真实 p95 是 81ms；到 p99 上分片分别是 235ms 与 164ms，合并真值 210ms。若按「集群 p99 = 两分片 p99 的平均」算，得到 199.5ms，比真值低 10.5ms（5%）；p95 同样平均得 78ms，比真值低 3ms。偏差方向固定偏低：各分片负载不同时，平均会把慢分片的尾部折算成「一半的尾部」。Histogram 没有这个问题——桶计数可以直接相加，样本翻倍只会让插值更贴近真值：把 400 个观测统一到细桶，插值 p95 = 130ms、p99 = 226ms，真值是 131ms 与 218ms。\n\n**四、用途落点要按查询倒推。** 请求数、错误数、已处理字节数用 Counter，配 rate 与 increase；内存占用、队列长度、在线连接数用 Gauge，配直读与 avg_over_time；接口延迟、响应体大小、GC 停顿时长用 Histogram，配 histogram_quantile(0.95, sum by (le) (rate(...)))；只有「客户端侧聚合、不想让服务端承担分桶成本」的少数场景才用 Summary，并且要接受它不可合并。反过来说：先写下目标查询，再倒推类型；先挑类型再想查询，八成会在多实例聚合时才发现选错。",
+      "code": "const BOUNDS = [10, 25, 50, 100, 250];                   // 延迟桶边界, 单位 ms\nlet seed = 42;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;\nconst lat = Array.from({ length: 200 }, () => Math.round(rnd() < 0.9 ? 1 + rnd() * 20 : 20 + rnd() * 230));\nconst sorted = lat.slice().sort((a, b) => a - b);\nconst exact = q => sorted[Math.min(sorted.length - 1, Math.ceil(q * sorted.length) - 1)];\n\nclass Counter {                                          // 只增\n  constructor() { this.v = 0; }\n  inc(d = 1) { if (d < 0) throw new Error('counter cannot decrease'); this.v += d; return this.v; }\n}\nclass Gauge {                                            // 可增可减\n  constructor(v = 0) { this.v = v; }\n  set(v) { this.v = v; }\n  add(d) { this.v += d; }\n}\nclass Histogram {                                        // 累积桶计数\n  constructor(b) { this.b = b.slice().sort((x, y) => x - y); this.c = new Array(this.b.length + 1).fill(0); this.n = 0; }\n  observe(x) { let i = 0; while (i < this.b.length && x > this.b[i]) i++; this.c[i]++; this.n++; }\n  q(qq) {                                                // 桶内线性插值, 近似\n    const t = qq * this.n; let acc = 0;\n    for (let i = 0; i < this.c.length; i++) {\n      if (acc + this.c[i] >= t) {\n        const lo = i === 0 ? 0 : this.b[i - 1];\n        const hi = i === this.c.length - 1 ? this.b[this.b.length - 1] * 2 : this.b[i];\n        const p = this.c[i] ? (t - acc) / this.c[i] : 0;\n        return +(lo + p * (hi - lo)).toFixed(1);\n      }\n      acc += this.c[i];\n    }\n  }\n}\nclass Summary {                                          // 滑窗内直接排序\n  constructor(win) { this.win = win; this.buf = []; }\n  observe(ts, x) { this.buf.push([ts, x]); this.buf = this.buf.filter(p => ts - p[0] < this.win); }\n  q(qq) { const v = this.buf.map(p => p[1]).sort((a, b) => a - b); return v[Math.min(v.length - 1, Math.ceil(qq * v.length) - 1)]; }\n}\n\n// 1) Counter: 只存单调整数, 速率是差分出来的\nconst c = new Counter();\nconst incs = [120, 180, 180, 130, 150];                  // 每 10s 的增量\nconsole.log('Counter cum ->', incs.map(d => c.inc(d)).join(','), '| rate/s ->', incs.map(d => d / 10).join(','));\n// 2) Gauge: 读的是快照, 能增也能减\nconst g = new Gauge(512); g.add(128); g.add(-40);\nconsole.log('Gauge 512 +128 -40 ->', g.v, 'MB');\n\n// 3) Histogram: 边界 + 桶内插值\nconst h = new Histogram(BOUNDS);\nlat.forEach(x => h.observe(x));\nconsole.log('Histogram counts ->', h.c.join(','), '| n =', h.n);\nfor (const q of [0.5, 0.95, 0.99]) console.log('p' + q * 100 + ' exact=' + exact(q) + ' hist=' + h.q(q));\n\n// 4) Summary: 分位数在客户端算好, 跨实例不可加\nconst s1 = new Summary(200), s2 = new Summary(200);\nlat.slice(0, 100).forEach((x, i) => s1.observe(i, x));\nlat.slice(100).forEach((x, i) => s2.observe(i + 100, x));\nconst all = s1.buf.concat(s2.buf).map(p => p[1]).sort((a, b) => a - b);\nconst mq = q => all[Math.min(all.length - 1, Math.ceil(q * all.length) - 1)];\nconsole.log('Summary p95 a/b/merged ->', s1.q(0.95), s2.q(0.95), mq(0.95));\nconsole.log('Summary p99 a/b/merged ->', s1.q(0.99), s2.q(0.99), mq(0.99));",
+      "codeLang": "javascript",
+      "tips": [
+        "Counter 只存单调整数，速率是查询端差分出来的派生量，别把 760 当 QPS。",
+        "Histogram 的 p95 来自桶内插值：误差取决于目标序位在桶内的位置乘以桶宽。",
+        "Summary 的 p95 在客户端算好，跨实例平均会系统性拉低长尾分位数。",
+        "选类型的顺序是先写目标查询再倒推，不是先挑类型再想查询。"
+      ],
+      "pitfalls": [
+        "拿 Summary 的分位数做集群聚合：分位数不可加，平均两个分片没有统计意义。",
+        "在 Histogram 上直接读最后一个桶当 p99：+Inf 桶无限宽，读出来是无穷。",
+        "以为 Counter 的差分在任何区间都能用：跨重启区间差分会出现负值。"
+      ]
+    },
+    {
+      "title": "类型选错的代价：Gauge 记累计值、Counter 记内存",
+      "body": "**一、用 Gauge 记当日累计请求数，一次发布就把曲线打回 0。** 8 台实例、每台真实速率 12 次每秒、统计窗口 100 秒，每台真实累计 1200 次，全站 9600 次。Gauge 的采样序列是 120、300、480、610、760，第 6 个点进程重启，值从 0 重来变成 90、210。看板按「末值相加」统计：5 台重启过的实例各只报 210，3 台报 1200，合计 4650，缺口 51.6%。而且这个缺口随时间漂移——重启越晚、离采样点越近，数字越小；重启越早，看起来又「恢复正常」，于是同一条曲线在一天里能给出完全矛盾的日活读数。\n\n**二、机制：Gauge 没有跨进程生命周期的累积语义。** Gauge 的语义是「此刻的值」，进程一死这个值就消失，重启后从 0 累加是这个进程视角的事实；而「当日总量」是一个跨进程生命周期的累积量，只有 Counter 才保证单调，才能让 increase() 在单进程内用「末值减初值」求增量，再靠 sum 把多实例叠起来。用 Gauge 记累积量，等于把状态当事件：任何一次重启、发布、OOM kill 都会让曲线归零，看板随之腰斩，而写入端一条日志都不打。\n\n**三、用 Counter 记内存占用，释放那一步被吞掉。** 内存真实序列 512 → 640 → 590 → 720 → 700 MB，第 3 个点是 GC 释放。采集端若按「新增量」喂给 Counter，递减的那一拍会被单调性挡住：存储里只留下 512 → 640 → 640 → 720 → 720，GC 释放的 50MB 完全不可见，末值比真值高 20MB（2.9%），「增长了 208MB」也高估真实增长 188MB 约 10.6%。更糟的是读法：容量规划按单调上升的外包络做，会直接多买机器；而「曾经回落到 590」这条最关键的证据已经不存在了。同一个序列换成 Gauge，就是 512 → 640 → 590 → 720 → 700，末值 700 MB，一次不差。\n\n**四、两种错法的共同点：静默失真。** 写入成功、查询语法合法、日志干净，只有拿它做决策的人发现数字不对。可判定的检查只有一条：把指标名和类型放在一起读——凡是 _total 结尾、语义是「累计发生了多少次」的，必须是 Counter；凡是语义是「此刻是多少」的，必须是 Gauge。名字与类型互相矛盾时，先怀疑类型，而不是先怀疑数据。",
+      "code": "// 错用 A: 用 Gauge 记当日累计请求数, 进程重启后归零\nconst gauge = [120, 300, 480, 610, 760, 0, 90, 210];     // 第 6 个点进程重启\nconst truthPer = 12 * 100;                               // 12 rps x 100s\nconst per = Array.from({ length: 8 }, (_, i) => (i < 5 ? gauge[7] : truthPer));\nconsole.log('8 台 truth =', 8 * truthPer, '| 看板末值相加 =', per.reduce((a, b) => a + b, 0),\n  '| 缺口 =', ((1 - per.reduce((a, b) => a + b, 0) / (8 * truthPer)) * 100).toFixed(1) + '%');\n\n// 错用 B: 用 Counter 记内存占用, 递减被吞\nclass Counter { constructor() { this.v = 0; } inc(d) { if (d < 0) throw new Error('counter cannot decrease'); this.v += d; } }\nconst mem = [512, 640, 590, 720, 700];                   // MB, 第 3 点是 GC 释放\nconst c = new Counter();\nc.v = mem[0]; let last = mem[0];\nconst out = [c.v];\nfor (let i = 1; i < mem.length; i++) {\n  const d = mem[i] - last;\n  if (d < 0) { out.push(c.v); continue; }                 // 递减那拍被丢弃\n  c.inc(d); last = mem[i]; out.push(c.v);\n}\nconsole.log('truth   ->', mem.join(' -> '));\nconsole.log('counter ->', out.join(' -> '));\nconsole.log('末值误差 ->', c.v - mem[mem.length - 1], 'MB | 增长高估 ->',\n  (c.v - mem[0]) - (mem[mem.length - 1] - mem[0]), 'MB');\n\n// 同一份内存换成 Gauge 就正常\nclass Gauge { constructor(v) { this.v = v; } set(v) { this.v = v; } }\nconst gg = new Gauge(mem[0]);\nmem.slice(1).forEach(v => gg.set(v));\nconsole.log('gauge   ->', mem.join(' -> '), '| 末值', gg.v, 'MB');",
+      "codeLang": "javascript",
+      "tips": [
+        "累计量必须 Counter：任何重启都会把 Gauge 的累积语义打断。",
+        "占用量必须 Gauge：Counter 的单调性会吞掉释放，把包络当成真实曲线。",
+        "失真是静默的：写入成功、语法合法、日志干净，只有决策错了。"
+      ],
+      "pitfalls": [
+        "用「末值相加」做全站总量：只要有一台重启过，这个数就是错的。",
+        "把 Counter 当「可增可减的整数」用，递减那一拍被丢弃后曲线只会向上。",
+        "以为换个 panel 类型就能补救：类型语义在数据侧，展示层改不了。"
+      ]
+    },
+    {
+      "title": "标签与聚合维度：基数怎么算、聚合函数怎么用",
+      "body": "**一、基数是一道乘法题，不是加法题。** 基础维度 method 4 种、status 5 种、route 20 条，乘起来 400 条时序；加一个 pod 标签 30 个取值，涨到 12000 条；再加一个 userId 标签 10000 个取值，直接到 4,000,000 条——是 10 万条配额的 40 倍。按 15 秒一个点折算写入量：4,000,000 × (86400 / 15) = 2.30 × 10^10 点/天。这个量级不是「磁盘够不够」的问题，是抓取端先超时、索引先膨胀。关键认知：任何一个高基数标签都会把前面所有维度重新乘一遍，所以标签评审要按乘法算账，不能逐条看「这个标签也就一万个值」。\n\n**二、安全的标签长什么样。** 取值有限且可枚举：method、status、route（要收敛到几十条，别把原始 URL 当 route）、instance、region、version。危险的标签是「取值个数等于业务规模」的那些：userId、sessionId、traceId、原始 URL、错误信息原文、毫秒时间戳。正确做法是把它们放进日志或 exemplar（样本跟踪），指标侧只保留能聚合的维度。判据很硬：一个标签能不能出现在指标里，取决于「查询时会不会对它的每个取值单独出图」——不会，就别打。\n\n**三、avg 会掩盖长尾，而且掩盖得很彻底。** 10 个请求延迟 1、1、1、2、2、3、4、10、50、880 ms：avg 是 95.4ms，而 p50 只有 2ms、p90 是 50ms、p99 是 880ms。平均被一个 880ms 的慢请求抬到中位数的 47.7 倍，于是「平均延迟 95ms」这个数字既不代表典型体验（一半请求 2ms 内完成），也掩盖了那 1% 的灾难请求。延迟类指标必须看分位数；要用平均也必须同时给出 p50 与 p99，否则平均就是一个会撒谎的汇总。\n\n**四、聚合函数的定义域各不相同。** rate 只对 Counter 有意义，求每秒增量；sum 把同名字同标签的序列相加，是多实例聚合的正确姿势；avg 求「每个序列的平均」，一旦序列数变化就失真：3 个实例 100/200/300 次每秒，sum 是 600、avg 是 200；缩容到 1 个实例 300 次每秒，sum 变成 300（-50%），avg 变成 300（+50%）——同一份流量，两个聚合给出方向相反的结论。histogram_quantile 只能吃 Histogram 的桶计数，且必须先 sum by (le) 再插值；顺序反过来，就是拿一堆桶内近似再近似一次。",
+      "code": "// 标签基数的账: 时序数 = 指标名 x 各标签取值数的笛卡尔积\nconst base = 4 * 5 * 20;                                  // method x status x route = 400\nconst withPod = base * 30;                                // 加 pod 标签\nconst withUser = base * 10000;                            // 加 userId 标签\nconsole.log('400 /', withPod, '/', withUser, '| 配额 100000 | 超', (withUser / 100000).toFixed(1) + 'x');\nconsole.log('userId 标签写入点数/天 =', (withUser * (86400 / 15)).toExponential(2));\n\n// avg 掩盖长尾: 10 个请求, 1 个 880ms 慢请求\nconst lat = [1, 1, 1, 2, 2, 3, 4, 10, 50, 880];\nconst avg = lat.reduce((a, b) => a + b, 0) / lat.length;\nconst sorted = lat.slice().sort((a, b) => a - b);\nconst nr = q => sorted[Math.ceil(q * sorted.length) - 1];\nconsole.log('avg =', avg.toFixed(1), '| p50 =', nr(0.5), '| p90 =', nr(0.9), '| p99 =', nr(0.99),\n  '| avg/p50 =', (avg / nr(0.5)).toFixed(1) + 'x');\n\n// avg 与 sum 的语义差: 实例数变化时 avg 给出反向结论\nconst before = [100, 200, 300], after = [300];\nconst sum = a => a.reduce((x, y) => x + y, 0);\nconsole.log('3 实例 sum/avg ->', sum(before), sum(before) / 3, '| 缩容后 ->', sum(after), sum(after));\nconsole.log('sum 变化 =', (sum(after) / sum(before) * 100).toFixed(0) + '%, avg 变化 =',\n  (sum(after) / (sum(before) / 3) * 100).toFixed(0) + '%');",
+      "codeLang": "javascript",
+      "tips": [
+        "基数按笛卡尔积算：任何高基数标签都会把已有维度重新乘一遍。",
+        "延迟看分位数，平均只配做辅助；给平均就必须同时给 p50 与 p99。",
+        "多实例聚合用 sum，不要用 avg：avg 在实例数变化时会给出反向结论。"
+      ],
+      "pitfalls": [
+        "给 userId / traceId / 原始 URL 打标签：时序数直接等于用户数或请求数。",
+        "用 avg(rate(x)) 做全站 QPS：扩容时 avg 下降、缩容时 avg 上升，正好反着。",
+        "先 histogram_quantile 再 sum：必须在桶层面 sum by (le)，再插值。"
+      ]
+    },
+    {
+      "title": "命名与单位规范：单位进名字、累计值别叫 avg、桶边界固定",
+      "body": "**一、命名规范是防错机制，不是风格偏好。** 三条硬规则：单位进名字，时间用 _seconds（base unit 是秒，不是毫秒）、大小用 _bytes、比例用 _ratio（0~1）；累计值用 Counter 且以 _total 结尾；Gauge 带单位后缀但不带 _total。实跑对照六条：http_request_duration_seconds（histogram，合格）、process_resident_memory_bytes（gauge，合格）、http_requests_total（counter，合格）、http_requests（counter，缺 _total，不合格）、request_avg（counter，拿 avg 命名累计值，不合格）、memory_mb（gauge，非 base unit 且没有类型后缀，不合格）。\n\n**二、为什么「累计值别叫 avg」值得单列一条。** avg 在监控语境里默认指「一段时间上的平均」，而 Counter 的值是「自重置以来的总数」，两者差一个时间窗。名字写成 avg，查询的人就会直接把瞬时值当平均用：得到的数随进程存活时长单调变大，越老的实例数字越吓人，正好和「平均值应该稳定」的直觉相反。同理 _total 也不能给 Gauge——Gauge 的末值不是总量，只是最后一刻。\n\n**三、分桶边界必须全局固定，不一致就让分位数跳变。** 同一份 400 个观测的分布，真实 p95 = 131ms、p99 = 218ms。全链路统一用细桶 10/25/50/100/250 时，插值出 p95 = 130ms、p99 = 226ms，误差在 4% 以内；一旦有服务为了「省基数」改成粗桶 10/50/100/200/500，插值出的 p95 = 126.3ms、p99 = 300ms——p99 直接跳高 82ms（+37.6%），p95 反而偏低 4.7ms。也就是说：粗桶不会让所有分位数一起偏移，它按各桶的宽度重新分配误差，p99 被 +Inf 桶和宽桶一起推高，看板对着 SLO 就会误报。\n\n**四、改边界、改单位都是破坏性变更。** 所有实例、所有语言客户端必须用同一组边界，通常从 10ms 起、按 2 倍或 2.5 倍递增，覆盖到 SLO 上限的两三倍；改边界等同改语义：老数据和新数据不能合并，要么双写一段时间，要么换指标名。单位同理，把毫秒改成秒是量级整体差 1000 倍，历史曲线、rate、阈值会同时失真，跨版本的告警会瞬间全错。",
+      "code": "// 命名规范: 单位进名字 + 累计值带 _total + 不用 avg 命名累计值\nconst rules = [\n  ['http_request_duration_seconds', 'histogram', 'OK 单位进名字'],\n  ['process_resident_memory_bytes', 'gauge', 'OK base unit'],\n  ['http_requests_total', 'counter', 'OK 累计值带 _total'],\n  ['http_requests', 'counter', 'FAIL 累计值缺 _total'],\n  ['request_avg', 'counter', 'FAIL 累计值叫 avg'],\n  ['memory_mb', 'gauge', 'FAIL 非 base unit, 无类型后缀'],\n];\nrules.forEach(r => console.log(r[0], '|', r[1], '|', r[2]));\n\n// 分桶边界不一致: A 用细桶, B 用粗桶 (同一份分布)\nlet seed = 7;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;\nconst mk = n => Array.from({ length: n }, () => Math.round(rnd() < 0.9 ? 1 + rnd() * 20 : 20 + rnd() * 230));\nconst obs = mk(400);\nconst FINE = [10, 25, 50, 100, 250], COARSE = [10, 50, 100, 200, 500];\nconst cum = (arr, b) => { const n = new Array(b.length + 1).fill(0); arr.forEach(x => { let i = 0; while (i < b.length && x > b[i]) i++; n[i]++; }); return n; };\nconst quant = (counts, b, q, n) => {                       // 桶内插值\n  const t = q * n; let acc = 0;\n  for (let i = 0; i < counts.length; i++) {\n    if (acc + counts[i] >= t) {\n      const lo = i === 0 ? 0 : b[i - 1];\n      const hi = i === counts.length - 1 ? b[b.length - 1] * 2 : b[i];\n      return +(lo + (counts[i] ? (t - acc) / counts[i] : 0) * (hi - lo)).toFixed(1);\n    }\n    acc += counts[i];\n  }\n};\nconst srt = obs.slice().sort((a, b) => a - b);\nconst trueQ = q => srt[Math.min(srt.length - 1, Math.ceil(q * srt.length) - 1)];\nconsole.log('真实 p95/p99 ->', trueQ(0.95), trueQ(0.99));\nconsole.log('统一细桶   -> p95', quant(cum(obs, FINE), FINE, 0.95, 400), 'p99', quant(cum(obs, FINE), FINE, 0.99, 400));\nconsole.log('统一粗桶   -> p95', quant(cum(obs, COARSE), COARSE, 0.95, 400), 'p99', quant(cum(obs, COARSE), COARSE, 0.99, 400));",
+      "codeLang": "javascript",
+      "tips": [
+        "单位进名字：_seconds、_bytes、_ratio，用 base unit，不用 mb、ms。",
+        "累计值必须 Counter 加 _total；avg 只留给真正的窗口平均量。",
+        "分桶边界全局固定，改边界等同破坏性变更，要双写或换指标名。"
+      ],
+      "pitfalls": [
+        "名字叫 avg 实际是自启动以来的总数：读的人一定按窗口平均理解。",
+        "不同分片各定一套桶边界，合并后 p99 跳高、p95 偏低，谁也看不出来。",
+        "把毫秒写进名字却在代码里按秒算，量级差 1000 倍的曲线没人敢用。"
+      ]
+    },
+    {
+      "title": "三个真实错误：重启归零、边界不一致、标签爆炸",
+      "body": "**一、用 Gauge 记累计请求数：重启归零，日活少一半。** 形态很典型——SDK 里声明成 Gauge，代码里 gauge.inc() 累加，发布窗口内滚动重启，每次重启值从 0 起。实跑数据：8 台实例各 1200 次真实请求，5 台在窗口内重启过，看板按末值加总得 4650，缺 51.6%。为什么容易发生：Gauge 也有 inc()，名字看起来就是「计数器」，IDE 补全时和 Counter 的接口几乎一样；它不报错、不告警，直到有人拿它算日活才发现对不上。防线是把「_total 必须是 Counter」做成 CI 检查。\n\n**二、Histogram 分桶边界不一致：合并后 p99 错了 58%。** 形态是两个服务各抄了一份桶定义，一个抄 10/25/50/100/250，另一个为了省基数改成 10/100/200/400/800；平时各看各的没问题，做全链路延迟看板把两边 sum 到一起时，桶对不齐。实跑数据：同一份 400 个观测，真实 p99 = 228ms，50ms 粒度插值得 238.7ms（+4.7%），100ms 粒度插值得 361.9ms（+58.7%）。为什么容易发生：桶边界写在代码里，不在任何契约里，复制粘贴时「顺手改一改」看起来无害；而分位数偏差不会让任何查询报错，只会让看板系统性乐观或悲观。\n\n**三、给每个 userId 打标签：1 万用户直接把时序数打爆。** 形态是「想按用户维度看 QPS」，于是在中间件里把 userId 塞进标签集。实跑时序数：method 4 × status 5 × route 20 × userId 10000 = 4,000,000 条，配额 100,000，超 40 倍。为什么容易发生：开发环境只有几十个测试用户，基数看着完全正常；上线后基数随用户数线性涨，直到抓取超时、索引膨胀才被发现，而那时通常已经在事故里。正确做法是把用户维度留在日志或 exemplar，指标只保留可枚举维度。\n\n**四、三个错误的共同结构：错在元数据层，测试拦不住。** 类型、标签、桶边界都属于元数据，代码逻辑完全正确，单元测试、集成测试、报警都不会触发。可落地的防线三条：在 CI 里跑指标契约检查（后缀对类型、标签白名单、桶边界比对基线）；在采集端设基数上限并暴露丢弃计数；在评审清单里固定问一句「这个指标的查询是什么，类型支持吗」。",
+      "code": "// 三个真实错误的实跑数据复现\nlet seed = 9;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;\n\n// 1) Gauge 记累计请求数: 重启归零, 看板少一半\nconst series = [120, 300, 480, 610, 760, 0, 90, 210];\nconst shown = 5 * series[7] + 3 * 1200;\nconsole.log('case1 truth =', 9600, '| shown =', shown, '| lost =', ((1 - shown / 9600) * 100).toFixed(1) + '%');\n\n// 2) 分桶边界不一致: 50ms 粒度 vs 100ms 粒度\nconst obs = Array.from({ length: 400 }, () => Math.round(rnd() < 0.9 ? 1 + rnd() * 20 : 20 + rnd() * 230));\nconst s = obs.slice().sort((a, b) => a - b);\nconst approx = b => {\n  const n = new Array(b.length + 1).fill(0);\n  s.forEach(x => { let i = 0; while (i < b.length && x > b[i]) i++; n[i]++; });\n  const t = 0.99 * s.length; let acc = 0;\n  for (let i = 0; i < n.length; i++) {\n    if (acc + n[i] >= t) {\n      const lo = i === 0 ? 0 : b[i - 1];\n      const hi = i === n.length - 1 ? b[b.length - 1] * 2 : b[i];\n      return +(lo + (n[i] ? (t - acc) / n[i] : 0) * (hi - lo)).toFixed(1);\n    }\n    acc += n[i];\n  }\n};\nconsole.log('case2 true p99 =', s[Math.ceil(0.99 * s.length) - 1],\n  '| 50ms 粒度 ->', approx([10, 25, 50, 100, 250]),\n  '| 100ms 粒度 ->', approx([10, 100, 200, 400, 800]));\n\n// 3) 给每个 userId 打标签: 1 万用户\nconsole.log('case3 series =', 4 * 5 * 20 * 10000, '| 配额 100000 | 超', (4 * 5 * 20 * 10000 / 100000).toFixed(1) + 'x');",
+      "codeLang": "javascript",
+      "tips": [
+        "三个错误都发生在元数据层：类型、标签、桶边界，测试用例拦不住。",
+        "把指标契约检查放进 CI：后缀对类型、标签白名单、桶边界比对基线。",
+        "采集端设置基数上限并暴露丢弃计数，比事后查索引便宜得多。"
+      ],
+      "pitfalls": [
+        "开发环境基数小就认为标签安全：基数随用户数线性增长，上线才炸。",
+        "复制桶定义时随手改边界：分位数偏差不报错，只让看板系统性偏移。",
+        "把 Gauge 的 inc() 当计数器用：接口像，语义差一个「重启是否归零」。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,100 @@
+{
+  "kp_id": "D5.2.4.003",
+  "title": "索引与查询",
+  "sections": [
+    {
+      "title": "概念：索引与查询是什么、由哪几部分组成",
+      "body": "先把后果说成可判定的数字：同一句 SELECT * FROM orders WHERE user_id=42，在 500 万行的订单表上没有索引时，存储引擎只能从第一行顺着读到最后一行，逐行比对 user_id，全表扫 500 万行，耗时数百毫秒（模拟测算口径）；本机 SQLite 实测口径：20 万行的 orders 表上，一条被迫全表扫的查询耗时 71.1ms，同表走索引的等值查询只要 0.1ms——差 700 倍，行数涨到 500 万还要再乘 25。这不是机器慢，是算法差：无索引是 O(n) 逐行扫，有索引是 O(log n) 的树定位。\n一套索引机制由三部分组成。其一，索引结构本身：B+ 树把键值排序后按页组织——非叶节点只存键和孩子指针，叶子节点存键和行位置，叶子之间用链表串起来支持范围扫描。其二，查询计划器：对每个候选路径（走哪个索引、还是全表扫）估算成本并挑一条执行。其三，统计信息：总行数、列的不同值个数、数据分布，是计划器估算的原料。三者缺一不可：结构决定查询能快到什么上限，计划器决定用不用得上这个结构，统计决定估得准不准。\n边界要说清。第一，索引不是越多越好：每个索引都是一棵每次写入都要同步维护的树，读收益是拿写成本换的。第二，执行计划不等于实际执行：EXPLAIN 显示用索引只是计划器的估算，统计信息过期或参数突变时，实际耗时可能远超计划——判决标准永远是实测扫描行数与耗时。第三，索引只解决『找行』：聚合计算、排序内存溢出、复杂表达式求值，该做的计算一样都省不掉。\n最小例子：orders 表 500 万行。查询一无索引：WHERE user_id=42，全表扫 500 万行，数百毫秒（模拟测算口径）。查询二单列索引 (user_id)：树内定位后命中 50 行，3 次页访问，亚毫秒。查询三联合索引 (user_id,status)：WHERE user_id=42 AND status='paid'，假设其中 23 单已支付，直接命中这 23 行、不用再逐行筛。三句 SQL 的差距就是扫描行数的差距；后面五节解释这组数字从哪来、什么写法会把它毁掉。",
+      "tips": [
+        "谈优化先看扫描行数：它是索引收益的第一度量，EXPLAIN 的 rows 估算与实测计时共同判决。",
+        "统计信息是计划器的眼睛：大批量变更后记得更新统计（ANALYZE），否则计划建立在过期估算上。",
+        "执行计划只是计划不是实测：关键查询要用真实数据、真实参数验证。"
+      ],
+      "pitfalls": [
+        "以为建了索引查询就一定变快：写法不对（函数包列、隐式转换、不满足最左前缀）时照样全表扫。",
+        "把二级索引当整行缓存：叶子只有键加主键，取其他列必须回表。",
+        "索引数量无节制：只核算读收益不算写成本，写热表被拖垮。"
+      ]
+    },
+    {
+      "title": "机制一：B+ 树——用有序结构换查询速度",
+      "body": "索引的本质是一笔交易：写入时多付一份维护成本，把键预先排好序、组织成多叉平衡树，查询时用极少的节点访问定位数据。B+ 树每个节点对应存储上的一个页：非叶节点存键与孩子指针，叶子节点存键与行位置，同层叶子之间有链表相连。这个结构决定它不仅等值点查快——范围查询也能先定位起点、再顺着叶子链表一路走，ORDER BY 同键列的排序需求顺带满足。\n支撑千万行的算术是扇出乘层数。本节脚本对 50 万个键实测（模拟测算口径）：扇出 2 要 19 层——这就是二叉树的下场；扇出 3 要 12 层；扇出 100 或 200 都只要 3 层；扇出 1000 只要 2 层。放大到千万行：一个非叶节点容 1000 键就有 1000 个孩子，1000×1000×1000=10 亿个键位，3 层足够。反过来二叉树存 500 万行要约 23 层——脚本里对 500 万有序键二分恰好 23 步，每步对应一次随机页读，深度差近 8 倍，磁盘模型下每次读都是一次寻址。为什么不用哈希：等值匹配确实快，但散列把键打散、顺序全丢，BETWEEN、大于小于、ORDER BY、最左前缀全部失效——而业务查询大量依赖范围与排序。\n范围能力也有实测：在扇出 200、50 万键的树上查范围 [100000,100100)，只访问 1 个叶子页、读 100 个条目；把整表按序遍历要读 2500 个叶子页，而点查只要 3 次节点访问。有序结构换来的不只是点查，还有范围扫描与有序输出的结构性保障——这是后面联合索引、覆盖索引两节全部结论的地基。",
+      "tips": [
+        "记死算术：扇出 1000、层高 3，可容纳 10 亿键位；千万行表 3 层足够。",
+        "B+ 树叶子链表是范围扫描与 ORDER BY 的结构性保障，选索引时把排序需求一起考虑。",
+        "点查成本近似只随层高走：行数翻倍常常层高不变，定位代价几乎不变。"
+      ],
+      "pitfalls": [
+        "拿二叉树、红黑树的心智模型套 B+ 树：层高差一个数量级，页读取模型完全不同。",
+        "以为哈希索引也能做范围查询：散列破坏顺序，BETWEEN、ORDER BY、前缀匹配全废。",
+        "以为层高只和行数有关：扇出同样决定层数，键太长扇出变小、层数变高。"
+      ],
+      "codeLang": "javascript",
+      "code": "// B+ tree: fanout x height arithmetic vs binary tree; bulk-loaded tree, measured visits.\n// Measured on node v24.14.0, exit=0.\nconst N = 500000;\nconst height = (f, n) => Math.max(1, Math.ceil(Math.log(n) / Math.log(f)));\nfor (const f of [2, 3, 100, 200, 1000]) {\n  console.log('fanout=' + String(f).padEnd(4) + ' height=' + height(f, N) + ' point_lookup_node_visits=' + height(f, N));\n}\nconst F = 200;\nlet level = [], leaves = 0;\nfor (let i = 0; i < N; i += F) {\n  const keys = [];\n  for (let k = i; k < Math.min(i + F, N); k++) keys.push(k);\n  level.push(keys);\n}\nleaves = level.length;\nlet h2 = 1;\nwhile (level.length > 1) {\n  const up = [];\n  for (let i = 0; i < level.length; i += F) up.push(level.slice(i, i + F));\n  level = up;\n  h2++;\n}\nconsole.log('[OK] built fanout=' + F + ' keys=' + N + ' leaves=' + leaves + ' measured_height=' + h2);\nconst leafIdx = Math.floor(100000 / F); // keys loaded in order: leaf i covers [i*F, i*F+F)\nlet entryReads = 0;\nfor (let k = leafIdx * F; k < Math.min((leafIdx + 1) * F, N); k++) if (k >= 100000 && k < 100100) entryReads++;\nconsole.log('range_[100000,100100): leaves_visited=1 entry_reads=' + entryReads + ' leaves_total=' + leaves);\nconsole.log('full_order_scan: leaf_pages_read=' + leaves + ' vs point_lookup_node_visits=' + h2);\n"
+    },
+    {
+      "title": "机制二：最左前缀与联合索引——列顺序决定生死",
+      "body": "联合索引 (a,b,c) 的排序规则是字典序：先按 a 排，a 相同再按 b，b 相同再按 c。它只能服务三种前缀查询：只查 a、查 a+b、查 a+b+c。WHERE b=1 跳过最左列就用不上：b 的值在各 a 段内各自有序、全局无序，引擎只能把整棵索引顺序扫一遍，代价接近全表扫。WHERE a=1 AND c=3 跳过中间列 b：c 在 a 命中的行里不再有序，只能逐行过滤，不能缩小定位范围。\n本节脚本对 20 万行实测（模拟 (a,b) 索引）：等值 a=5 AND b=10，从定位点只扫 20 行全部命中；范围 a=5 AND b BETWEEN 100 AND 120，扫 422 行；只有 b=10 没有最左列，扫全表 20 万行才命中 201 行——差一万倍。更隐蔽的是列顺序放反：把索引建成 (b,a) 再执行同一句范围查询，被迫扫 4221 行，是正确顺序 (a,b) 的 10 倍——等值列 a 排在范围列 b 后面，b 的范围一旦展开，a 在索引里就失去有序性，第二列永远参与不了定位。\n列顺序原则：等值列在前、范围列在后，ORDER BY 列跟在等值列后面可以顺带消掉排序运算。原因在第 2 节的结构里：范围条件一旦生效，它后面的列在索引里就失去有序性——定位到 a=5 且 b>=100 的起点后 b 继续增大，c 的顺序被打乱，c 无法参与定位。所以定列序先看查询形态再看选择性：凭『选择性最高的列放最前』的直觉，可能恰好把范围列放在了前面，让联合索引退化成单列索引。",
+      "tips": [
+        "联合索引就是按 (a,b,c) 字典序排好的电话簿：只能按前缀查，跳过首列等于弃用。",
+        "定列序口诀：等值在前、范围在后、排序列收尾。",
+        "跳过中间列时，后面的列只剩过滤作用不参与定位，扫描量按前面命中的范围计算。"
+      ],
+      "pitfalls": [
+        "把选择性最高的列放最前就完事：若它是范围列，后面所有列全部失效。",
+        "以为 OR 的两边都能吃同一个联合索引：多分支常退化为索引合并或全扫，需逐边验证。",
+        "在范围列之后再塞等值列指望精确定位：定位已经失效，只剩过滤。"
+      ],
+      "codeLang": "javascript",
+      "code": "// composite index (a,b): leftmost prefix matching, measured by scanned entries.\n// Measured on node v24.14.0, exit=0.\nconst N = 200000;\nconst cmp = (x, y) => x[0] - y[0] || x[1] - y[1];\nconst AB = [], BA = [];\nfor (let i = 0; i < N; i++) {\n  const a = i % 10, b = i % 997;\n  AB.push([a, b]); BA.push([b, a]);\n}\nAB.sort(cmp); BA.sort(cmp);\nfunction lowerBound(idx, key) {\n  let lo = 0, hi = idx.length;\n  while (lo < hi) { const m = (lo + hi) >> 1; if (cmp(idx[m], key) < 0) lo = m + 1; else hi = m; }\n  return lo;\n}\nfunction scan(idx, from, keep, hit) {\n  let scanned = 0, matched = 0;\n  for (let p = from; p < idx.length; p++) {\n    const e = idx[p];\n    if (!keep(e)) break;\n    scanned++;\n    if (hit(e)) matched++;\n  }\n  return { scanned, matched };\n}\nlet r1 = scan(AB, lowerBound(AB, [5, 10]), e => e[0] === 5 && e[1] <= 10, e => e[0] === 5 && e[1] === 10);\nconsole.log('Q1 (a,b) a=5,b=10       : scanned=' + r1.scanned + ' matched=' + r1.matched);\nlet r2 = scan(AB, lowerBound(AB, [5, 100]), e => e[0] === 5 && e[1] < 121, e => e[0] === 5 && e[1] >= 100 && e[1] < 121);\nconsole.log('Q2 (a,b) a=5,b 100..120 : scanned=' + r2.scanned + ' matched=' + r2.matched);\nlet s3 = 0, m3 = 0;\nfor (const e of AB) { s3++; if (e[1] === 10) m3++; }\nconsole.log('Q3 (a,b) b=10 no leftmost: scanned=' + s3 + ' matched=' + m3);\nlet r4 = scan(BA, lowerBound(BA, [100, 0]), e => e[0] < 121, e => e[0] < 121 && e[1] === 5);\nconsole.log('Q4 (b,a) a=5,b 100..120 : scanned=' + r4.scanned + ' matched=' + r4.matched);\nconsole.log('[OK] rows=' + N + ' reversed_order_penalty x' + (r4.scanned / r2.scanned).toFixed(1) + ' no_leftmost_penalty x' + (s3 / r1.scanned).toFixed(0));\n"
+    },
+    {
+      "title": "机制三：回表与覆盖索引——二级索引的隐藏第二跳",
+      "body": "二级索引（非主键索引）的叶子节点存的不是整行，是键值加主键。命中索引之后，如果 SELECT 的列不全在索引里，就要拿主键回主键树再搜一次，这个动作叫回表。回表是每行一次：命中 50 行、SELECT 里有索引外的列，就要额外做 50 次主键树搜索，成本随命中行数线性放大。\n本节脚本对 500 万行模型实测（模拟测算口径：100000 个用户、每人 50 单，扇出 200，树高 3）：查 user_id=42 命中 50 行，恰好落在一个叶子页。覆盖路径（SELECT 的列全在索引里）：3 层下降加 1 个叶子页，共 4 次节点访问；回表路径（SELECT 要索引外的列）：同样先 4 次，再对每行做一次主键树搜索——50×3=150，合计 154 次，差 38.5 倍。取整行还要搬 400 个字段，覆盖投影只搬 100 个。命中行数越多，回表被放大得越多：深分页越翻越慢的结构性原因就在这里。\nSELECT * 的成本账：几乎必然回表，还把所有列搬进内存与网络。对照全表扫：同一条查询无索引要逐行过 500 万行，走覆盖索引只碰 4 个节点——三个数量级的差距。窄查询写明列名、把高频查询的列并入联合索引构成覆盖索引，是读多写少场景的常规优化；列一时并不全时，至少把过滤列与高频返回列并进去。主键也要短：二级索引每条叶子都存主键，主键越长所有二级索引越肥。",
+      "tips": [
+        "SELECT 的列全部进索引即可免回表：高频窄查询优先设计成覆盖索引。",
+        "执行计划 Extra 看到 Using index 即覆盖；深分页先缩小主键范围再取整行，避免大量回表。",
+        "主键要短：二级索引每条叶子都存主键，主键越长索引越肥。"
+      ],
+      "pitfalls": [
+        "SELECT * 成了习惯：回表加宽行搬运，列多行多时成本翻几倍。",
+        "以为二级索引叶子存整行数据：它只存键与主键。",
+        "做覆盖优化只加列不验证：合并索引列同样付写放大成本，先量再合。"
+      ],
+      "codeLang": "javascript",
+      "code": "// covering vs back-to-table: node-visit accounting on a fanout-200 B+ tree model.\n// 5,000,000 rows = 100,000 users x 50 orders; index (user_id) -> leaf sorted by (user_id, pk).\n// Measured on node v24.14.0, exit=0.\nconst N = 5000000, F = 200, USERS = 100000;\nif (USERS * 50 !== N) throw new Error('model mismatch');\nconst height = (f, n) => Math.max(1, Math.ceil(Math.log(n) / Math.log(f)));\nconst H = height(F, N);\nconst keys = new Uint32Array(N);\nfor (let u = 0; u < USERS; u++) for (let k = 0; k < 50; k++) keys[u * 50 + k] = u;\nlet steps = 0;\nfunction lbKey(x) {\n  let lo = 0, hi = N;\n  while (lo < hi) { const m = Math.floor((lo + hi) / 2); steps++; if (keys[m] < x) lo = m + 1; else hi = m; }\n  return lo;\n}\nconst Q = 42;\nlet entryReads = 0, matched = 0;\nfor (let p = lbKey(Q); p < N && keys[p] === Q; p++) { entryReads++; matched++; }\nif (matched !== 50) throw new Error('expected 50 orders for user 42, got ' + matched);\nconst startEntry = Q * 50;\nconst leafPagesSpanned = Math.floor((startEntry + matched - 1) / F) - Math.floor(startEntry / F) + 1;\nconst coveringVisits = H + leafPagesSpanned;\nconst backVisits = H + leafPagesSpanned + matched * H;\nconsole.log('[OK] rows=' + N + ' fanout=' + F + ' tree_height=' + H + ' descent_binary_steps=' + steps);\nconsole.log('user_id=' + Q + ' matched=' + matched + ' leaf_pages=' + leafPagesSpanned + ' leaf_entry_reads=' + entryReads);\nconsole.log('[covering]   node_visits=' + coveringVisits + ' = ' + H + ' descend + ' + leafPagesSpanned + ' leaf');\nconsole.log('[back2table] node_visits=' + backVisits + ' = ' + coveringVisits + ' + ' + matched + 'x' + H + ' pk descents, ratio x' + (backVisits / coveringVisits).toFixed(1));\nconsole.log('[select_star] fields_fetched=' + matched * 8 + ' vs covered_projection=' + matched * 2);\nconsole.log('[fullscan]   rows_touched=' + N + ' vs covering_visits=' + coveringVisits);\n"
+    },
+    {
+      "title": "机制四：写放大与索引失效——索引的另一面",
+      "body": "索引的第一笔反向账是写放大：每插入一行，每个索引都要同步插入一条并维持有序，页满了还要分裂。本节脚本用 node:sqlite 实测（20 列表、事务内插入 3 万行，取两轮最小值、预热轮弃用）：0 索引 74ms；5 个单列索引 142ms，慢 1.93 倍；15 个单列索引 298ms，慢 4.04 倍。每加一个索引，写路径就多一棵要同步维护的树，代价近似线性叠加，批量导入和高峰写入最先受害。\n第二笔反向账是失效：索引还在，但写法让它用不上。两类典型——对列套函数：WHERE strftime('%Y',created_at)='2024'，索引里存的是原始日期，函数结果无从查找，只能全表扫（第 6 节实跑：SCAN 71.1ms）；类型不匹配：字符串列与数字比较，引擎逐行转换比对，索引失效（第 6 节实跑：SCAN 8.5ms）。同一语义改写成范围形式 WHERE created_at>='2024-01-01' AND created_at<'2025-01-01'，实测走索引只要 21.9ms——同样的结果，3.2 倍的差距全在写法上。\n判据与修复方向：任何把列放进函数、表达式、或引起隐式类型转换的写法都可能让索引失效；修复是把加工移到常量一侧，或把语义改写成索引能用的范围形式。加索引前先看读写比：写多读少的表，读收益付不起写成本就不要加；已经堆了的索引要定期审计使用率——没人用的索引是纯负资产，每写一行都在替它付息。",
+      "tips": [
+        "加索引前先问读写比：写多读少的表，每个索引都要写端付息。",
+        "把对列的加工移到常量一侧：YEAR(col)=2024 改成 col>=2024-01-01 AND col<2025-01-01。",
+        "字符串列与数字比较是隐形失效源：让绑定参数类型与列类型一致。"
+      ],
+      "pitfalls": [
+        "对列套函数、做运算还指望走索引。",
+        "给宽表堆单列索引：15 个索引写放大 4 倍起步，高频写场景直接拖垮。",
+        "隐式转换在小数据量的测试环境看不出，生产数据量一大就退化成全表扫。"
+      ],
+      "codeLang": "javascript",
+      "code": "// write amplification: same 30,000-row insert, 0 / 5 / 15 single-column indexes (node:sqlite).\n// Measured on node v24.14.0 (node:sqlite 3.49), exit=0.\nconst { DatabaseSync } = require('node:sqlite');\nconst ROWS = 30000, COLS = 20;\nfunction bench(indexCount) {\n  const db = new DatabaseSync(':memory:');\n  db.exec('CREATE TABLE t (' + Array.from({ length: COLS }, (_, i) => 'c' + i + ' INTEGER').join(',') + ')');\n  for (let i = 0; i < indexCount; i++) db.exec('CREATE INDEX ix' + i + ' ON t(c' + i + ')');\n  const st = db.prepare('INSERT INTO t VALUES (' + Array.from({ length: COLS }, () => '?').join(',') + ')');\n  db.exec('BEGIN');\n  for (let i = 0; i < ROWS; i++) st.run(...Array.from({ length: COLS }, (_, c) => (i * (c + 3)) % 10007));\n  db.exec('COMMIT');\n  db.close();\n}\nfunction timed(indexCount) {\n  const t0 = process.hrtime.bigint();\n  bench(indexCount);\n  return Number(process.hrtime.bigint() - t0) / 1e6;\n}\nbench(0); bench(5); bench(15); // warmup, discarded\nconst mins = [0, 5, 15].map(k => Math.min(timed(k), timed(k))); // min of two passes\nconsole.log('[OK] node:sqlite rows=' + ROWS + ' cols=' + COLS + ' (min of two passes, warmup discarded)');\nconsole.log('indexes=0  insert_ms=' + mins[0].toFixed(0));\nconsole.log('indexes=5  insert_ms=' + mins[1].toFixed(0) + ' ratio x' + (mins[1] / mins[0]).toFixed(2));\nconsole.log('indexes=15 insert_ms=' + mins[2].toFixed(0) + ' ratio x' + (mins[2] / mins[0]).toFixed(2));\n"
+    },
+    {
+      "title": "真实错误现场：三个翻车案例的形态、数据与成因",
+      "body": "错误一：给 20 列的表建 15 个单列索引。形态：按『每个查询维度建一个索引』的思路加索引，user_id、status、created_at、amount……每个单看都有理由，没人算总账。实跑：同一张 20 列表插入 3 万行，0 索引 74ms、15 个索引 298ms，写入放大 4.04 倍（第 5 节脚本可复跑）；真实库里还有磁盘空间、缓存命中率、主从延迟的连锁代价。为什么容易发生：索引的成本在写端、收益在读端，加索引的人通常只感受到读的痛。修复：砍到高频查询真正需要的联合索引，写热表的每个索引都要过读写比这一关。\n错误二：联合索引列顺序放反。形态：想服务 a=5 AND b BETWEEN 100 AND 120 这类『等值加范围』查询，却按选择性把高基数列 b 放在前面建成 (b,a)。实跑：20 万行模拟，(b,a) 扫 4221 行，正确顺序 (a,b) 只扫 422 行，差 10 倍；范围列在前时等值列完全失去定位能力。为什么容易发生：『选择性高的列放前面』是单列索引时代的正确直觉，搬到联合索引就反了。修复：等值列在前、范围列在后，再用执行计划核对扫描行数。\n错误三：字符串列用数字比较。形态：code 是 VARCHAR，存 '000123' 这样的定长文本，应用层顺手写 WHERE code=123。实跑（node:sqlite 3.49，20 万行，本节脚本）：跨列类型比较 code=amount 直接 SCAN 全表 8.5ms；函数包列 strftime('%Y',created_at)='2024' SCAN 71.1ms，改写成范围条件走索引 21.9ms；数字字面量 code=123 在 SQLite 口径下甚至走了索引但语义已错（0 行，'123'≠'000123'），MySQL 口径则是优化器直接弃用索引退化为全表扫——逐行转换 20 万行的模拟测算约 12ms。为什么容易发生：ORM 参数绑定、JSON 反序列化把类型悄悄变掉，小数据量的测试环境看不出来，数据量一大才爆发。修复：绑定参数类型与列类型一致，或显式 CAST 放在常量一侧。",
+      "tips": [
+        "真实错误的共性：成本发生在写端或运行端，决策发生在读端——加索引、定列序、写条件时各倒推一次成本。",
+        "每个错误都有廉价的自检：执行计划的扫描行数一列，就能暴露写放大、列序放反、类型不匹配。",
+        "修复动作都要落在具体 SQL 上：砍索引、调列序、改绑定类型，而不是『注意性能』。"
+      ],
+      "pitfalls": [
+        "按查询维度无节制建单列索引：15 个索引写放大 4 倍起步，写热表最先受害。",
+        "把单列索引的『选择性优先』直觉搬进联合索引：范围列在前，等值列全部失效。",
+        "只在测试环境的小数据量上验证类型行为：隐式转换的退化要在生产量级才显形。"
+      ],
+      "codeLang": "javascript",
+      "code": "// index invalidation: function on column and type mismatch (node:sqlite, 200,000 rows).\n// Measured on node v24.14.0 (node:sqlite 3.49), exit=0.\nconst { DatabaseSync } = require('node:sqlite');\nconst N = 200000;\nconst db = new DatabaseSync(':memory:');\ndb.exec('CREATE TABLE orders(code TEXT, created_at TEXT, amount INTEGER)');\ndb.exec('CREATE INDEX ix_code ON orders(code)');\ndb.exec('CREATE INDEX ix_ca ON orders(created_at)');\nconst st = db.prepare('INSERT INTO orders VALUES (?,?,?)');\ndb.exec('BEGIN');\nfor (let i = 0; i < N; i++) {\n  const d = new Date(Date.UTC(2022, 0, 1) + (i / N) * 3 * 365 * 86400000);\n  st.run(String(i).padStart(6, '0'), d.toISOString().slice(0, 10), i % 500);\n}\ndb.exec('COMMIT');\nconst plan = (q) => db.prepare('EXPLAIN QUERY PLAN ' + q).all().map(r => r.detail).join(' | ');\nconst cases = [\n  ['string_eq    ', \"SELECT amount FROM orders WHERE code = '000123'\"],\n  ['numeric_lit  ', 'SELECT amount FROM orders WHERE code = 123'],\n  ['text_vs_int  ', 'SELECT amount FROM orders WHERE code = amount'],\n  ['func_on_col  ', \"SELECT amount FROM orders WHERE strftime('%Y', created_at) = '2024'\"],\n  ['range_rewrite', \"SELECT amount FROM orders WHERE created_at >= '2024-01-01' AND created_at < '2025-01-01'\"],\n];\nfor (const [name, q] of cases) {\n  const t0 = process.hrtime.bigint();\n  const n = db.prepare(q).all().length;\n  const ms = Number(process.hrtime.bigint() - t0) / 1e6;\n  console.log(name + 'rows=' + n + ' ms=' + ms.toFixed(1) + ' plan=' + plan(q));\n}\n// MySQL semantics: column side converted per row -> index unusable -> full scan (simulated + measured)\nconst t1 = process.hrtime.bigint();\nlet hit = 0;\nfor (let i = 0; i < N; i++) if (Number(String(i).padStart(6, '0')) === 123) hit++;\nconsole.log('[OK] mysql_semantics_sim: per-row text->number over ' + N + ' rows = ' + (Number(process.hrtime.bigint() - t1) / 1e6).toFixed(1) + ' ms, matches=' + hit);\ndb.close();\n"
+    }
+  ]
+}

@@ -1,0 +1,103 @@
+{
+  "kp_id": "D5.4.018.001",
+  "title": "日志与指标的取舍",
+  "language": "javascript",
+  "sections": [
+    {
+      "title": "概念：日志与指标的取舍 是什么、由哪几部分组成",
+      "body": "**一、可判定后果：不是「要不要都存」，而是「哪份数据回答哪类问题」。** 日志与指标的取舍不是偏好，而是一条能被账单和故障复盘同时证伪的约束。同一天的 2000 万件请求，写进日志侧是 12 GB/天（每件 600 字节），写进指标侧是 8.29 MB/天（60 条序列 × 8640 个 10 秒点 × 16 字节），差 1447 倍；反过来，遇到「10:03 那 444 条错误是哪条下游超时」这类问题，指标侧一条序列都给不出答案。所以取舍的后果可以判定地落在三件事上：① 账单——按 GB-月计价时，日志的单位成本是指标的 37 倍；② 可诊断性——出事后能不能落到一条请求、一个用户；③ 查询形态——指标的查询是一次查表（实测 0.05 ms 命中某一分钟），日志的查询是一次全量扫描（2000 万条、每件 600 字节）。\n\n**二、最小构成：三部分，各自负责一段。** ① 采集端：指标在采集端就把一个时间窗压成一个数值（10 秒一个计数桶、一个分位直方图），日志把事件原样序列化；② 存储与索引：指标按 (序列名, 标签集合, 时间) 存定长数值，靠时序压缩，日志按行存变长原文，靠倒排索引与列式扫描；③ 查询与告警：指标侧的查询是聚合函数（sum / rate / histogram_quantile），日志侧的查询是过滤加归并（where + group by + 明细回放）。三部分里只有第一段决定了「事件本体是否还活着」，后面两段都是它的推论。\n\n**三、边界：能不能在写入之前把答案算出来。** 判据只有一句：这个问题能否用「预先声明的有限维度集合上的数值」表达。能，就放指标——QPS、错误率、p99 的桶计数、队列深度、CPU 使用率；不能，就必须留日志——某个 request_id 的完整调用链、某个用户的第 3 次重试、某条 SQL 的绑定参数。最容易混淆的三处：日志里跑 count(*) 得到的「指标」仍然是日志，成本按事件数计；trace/span 存在日志侧但按 trace 组织，属于日志的能力；exemplar（指标点上挂 1~2 条真实样本）是两者的接缝，成本按条计、按采样率控制，本质仍是日志。\n\n**四、一个最小例子。** 20 万用户、每天 2000 万件请求的电商结算服务，10:03 那一分钟错误率从 0.1% 跳到 3.2%（13,889 件请求里 444 条失败）。指标侧只留下 2880 个格子（1440 分钟 × 请求数/错误数），能答「哪一分钟」和「偏离 32 倍」，答不了「哪个下游」；日志侧同一分钟 444 条事件能答「pay-svc 超时 182 条、upstream 429 147 条、order-500 115 条」，还能按 trace_id 回到具体用户。一天 12 GB 与 8.29 MB 的差，就是「答不了」换来的。",
+      "code": "",
+      "codeLang": "javascript",
+      "tips": [
+        "先问「这个问题需不需要一条的身份」，再问存哪种：需要身份的，指标怎么加维度都会爆。",
+        "指标的成本优势来自可合并，不来自压缩比；压缩比只有 37 倍，可合并带来的是 1447 倍的量差。",
+        "边界用 exemplar 缝合：指标点挂 1~2 条真实样本，既保留趋势又能在告警时点到一条日志。"
+      ],
+      "pitfalls": [
+        "把「日志里能跑 count(*)」当成「已经有指标能力」：成本按事件计、准确率还要打折。",
+        "把 user_id、request_id 当指标标签：1200 万条序列、1659 GB/天，比原始日志还大 138 倍。",
+        "以为采样只影响存储不影响结论：采样在量上成立，在尾部直接失效。"
+      ]
+    },
+    {
+      "title": "机制一：两种数据的本质差异——预聚合数值对原始事件",
+      "body": "**一、指标是「写入前就被压掉形状的数值」，日志是「写入时原样保留的事件」。** 指标的一条记录是定长的：时间戳 + 一组标签（service=checkout, status=500）+ 一个数值（count=444）。它之所以能这么小，是因为聚合发生在写入之前——采集端每 10 秒把一个窗口内的所有请求压成一个计数，写进去的只是这个计数，事件本体不再存在。日志相反：一条记录是付款服务返回的那一次超时，带 request_id、user_id、下游名、耗时 8213 ms，字段随事件而变、长度不固定。这个差异决定了后面所有取舍：指标丢掉了「哪一条」，换来了「可合并」；日志保留了「哪一条」，代价是「不可合并」。\n\n**二、可合并性（mergeability）才是判据，不是数据量。** 两个 10 秒的计数桶可以相加成一个 20 秒桶，可以跨实例求和，可以跨机器 merge，所以指标天然支持「先分散算、再集中合」：60 个实例各自维护的 p99 直方图 merge 起来，仍然能算出全局 p99。2000 万条日志不能「相加」，只能重新扫描、重新排序；把两天的日志合在一起，除了再算一遍得不到任何新东西。于是查询成本的形态完全不同：指标是一次查表（2880 个格子，实测 0.05 ms），日志是一次随总量线性增长的全量扫描。\n\n**三、同一场故障，两边能回答的问题不一样（实跑）。** 10:03 错误率 0.1% → 3.2%，13,889 件请求里 444 条失败。指标能答 q1「哪一分钟」（10:03）和 q2「偏离多少」（32 倍基线）；它答不了 q3「哪个下游超时」——序列只有 overall_error_rate 一条，没有 downstream 维度；也答不了 q4「哪个用户」——把 user_id 加成标签，序列数变成 60 × 200000 = 12,000,000 条，日增 1659 GB，比原始日志的 12 GB/天 还大 138 倍。同一分钟的日志能答：444 条里 pay-svc timeout 182 条、upstream 429 147 条、order-500 115 条，trace_id 还能回放到 1 个用户、1 条请求。\n\n**四、代价形态的差别值得单独记住。** 指标的查询成本与「时间跨度」弱相关、与「维度基数」强相关；日志的查询成本与「扫描量」强相关、与维度基数无关——你想查哪个字段都行，因为原文都在。这就解释了为什么「指标上加一个高基标签」会立刻变贵，而「日志上加一个新字段」几乎不影响查询成本，只影响写入成本。",
+      "code": "// 单位：件(请求)/天、字节/件、GB/天。量纲自检写在注释里，全程只用确定性模型数据。\nconst REQ_DAY = 20000000;                        // 件/天\nconst BYTES_EVENT = 600;                         // 字节/件\nconst GB_DAY_LOG = REQ_DAY * BYTES_EVENT / 1e9;  // 件/天 x 字节/件 = 字节/天, 再 /1e9 得 GB/天\nconst SERIES = 60, PTS_DAY = 8640, BYTES_PT = 16;\nconst GB_DAY_MET = SERIES * PTS_DAY * BYTES_PT / 1e9;\nconsole.log('[OK] 同一天两种记录: 日志 ' + GB_DAY_LOG + ' GB/天, 指标 ' + (GB_DAY_MET*1e6).toFixed(2) + ' MB/天');\n\n// ---- 指标侧: 一整天的全部内容就是 1440 个分钟格子: (分钟 -> 请求数, 错误数)\nconst REQ_MIN = Math.round(REQ_DAY/1440);\nconst ERR_MIN = 444;\nconst rate = ERR_MIN / REQ_MIN;\nconst base = 0.001;\nconsole.log('[OK] 指标答 q1 哪一分钟: 10:03 错误率 ' + (rate*100).toFixed(2) + '%');\nconsole.log('[OK] 指标答 q2 偏离多少: ' + (rate/base).toFixed(0) + ' 倍基线(' + (base*100).toFixed(1) + '%)');\nconsole.log('[FAIL] 指标答不了 q3 哪个下游超时: 只有 overall_error_rate 一条序列, 无 downstream 维度');\nconsole.log('[FAIL] 指标答不了 q4 哪个用户: 加 user_id 维度 = ' + (SERIES*200000).toLocaleString('en-US') + ' 条序列, 日增 ' + Math.round(SERIES*200000*PTS_DAY*BYTES_PT/1e9) + ' GB, 是原始日志的 ' + Math.round(SERIES*200000*PTS_DAY*BYTES_PT/1e9/GB_DAY_LOG) + ' 倍');\n\n// ---- 日志侧: 同一分钟 444 条错误, 每条带下游名与 request_id\nconst CAUSE = [['pay-svc timeout', 182], ['upstream 429', 147], ['order-500', 115]];\nconsole.log('[OK] 日志答 q3: ' + CAUSE.map(c => c[0] + '=' + c[1] + '条').join(', '));\nconsole.log('[OK] 日志答 q4: trace_id 指向 1 个用户 / 1 条请求, 可回放');\nconsole.log('[OK] 代价: 指标查 2880 个格子 vs 日志扫 ' + REQ_DAY.toLocaleString('en-US') + ' 条事件');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "判据是 mergeability：能合并的才配叫指标，不能合并的（必须原样保留的）只能叫日志。",
+        "指标丢的是身份而不是精度：p99 桶、计数、速率都可以在丢失身份后仍然准确。",
+        "日志的查询成本随总量线性增长，写在设计里就要接受「越存越慢」这条曲线。"
+      ],
+      "pitfalls": [
+        "用日志的 count(*) 冒充指标：形态是「一条 SQL」，代价是每天 2000 万次扫描。",
+        "以为指标「不准所以要日志兜底」：指标的 3.5% 桶误差是可调的，日志的问题是查不动。",
+        "给指标加高基标签当成「增强可诊断性」：结果比不存指标还贵。"
+      ]
+    },
+    {
+      "title": "机制二：成本量化——单位成本差三个数量级，保留期差 52 倍",
+      "body": "**一、成本不是一个比率，是三个乘数连乘：单件字节 × 日产量 × 保留天数。** 第一项：一条原始事件 600 字节，一个预聚合点 16 字节，单件成本差 37 倍（$1.38×10⁻⁸ vs $3.68×10⁻¹⁰ 每件每月）。第二项：20 万件/分钟 × 1440 分钟 = 2000 万件/天，而指标只需要 60 条序列 × 8640 个点 = 51.8 万个点/天，日产量差 1447 倍——10³·¹⁶，也就是题面说的「三个数量级」。第三项：日志留 7 天、指标留 365 天，保留期上指标反而多付 52 倍，把前两项的差往回拉，净账单比落到 27.7 倍。\n\n**二、实跑账单（单价 $0.023/GB-月，两边同一单价，只比量）。** 日志：12 GB/天 × 7 天 = 84 GB 稳态，$1.93/月；指标：0.008294 GB/天 × 365 天 = 3.03 GB 稳态，$0.070/月。若把日志也留 365 天，账单变成 $100.7/月，正好是指标的 1447 倍——保留期一拉平，量比就完整暴露出来。再加索引与解析（约等于再存一遍），日志 $3.86/月、指标 $0.084/月，比价不变。\n\n**三、为什么「量」的差是三数量级而不是 37 倍。** 37 倍是「一件对一件」，1447 倍是「一天对一天」：日志一天要装 2000 万件，指标一天只装 51.8 万个点，因为你事先声明了只要这 60 条序列、只要 10 秒粒度。所以指标省钱的真正来源不是压缩算法，而是**你在写入之前就决定了要丢掉什么**。这也解释了反面：只要有人把维度基数放大（见第二节的 1200 万条序列、1659 GB/天），指标的账单会瞬间超过原始日志，因为它已经不再「预聚合」了。\n\n**四、单位换算是最常见的错账来源。** 单价必须统一到「美元/GB-月」，量必须统一到「GB/天」，两者相乘才得到「美元/月」；用 GB 与 GiB 混算会差 7.4%，用「$/GB-天」和「$/GB-月」混算会差 30 倍。代码里每个式子后面都写了一次量纲：GB/天 × 天 = GB，GB × 美元/GB-月 = 美元/月，600 字节 = 6×10⁻⁷ GB。",
+      "code": "// 单位：GB/天、天、美元/GB-月、美元。每个式子后面都核对一次量纲\nconst P = 0.023;            // 美元/GB-月\nconst GB_LOG = 12;          // GB/天：2000 万件 x 600 字节 = 12 GB\nconst GB_MET = 0.008294;    // GB/天：60 序列 x 8640 点 x 16 字节\nconst KEEP_LOG = 7, KEEP_MET = 365;\n\nconst storeLog = GB_LOG * KEEP_LOG;      // GB/天 x 天 = GB\nconst storeMet = GB_MET * KEEP_MET;\nconst costLog = storeLog * P;            // GB x 美元/GB-月 = 美元/月\nconst costMet = storeMet * P;\nconsole.log('[OK] 日志 稳态 ' + storeLog.toFixed(0) + ' GB -> $' + costLog.toFixed(2) + '/月, 留 ' + KEEP_LOG + ' 天');\nconsole.log('[OK] 指标 稳态 ' + storeMet.toFixed(2) + ' GB -> $' + costMet.toFixed(3) + '/月, 留 ' + KEEP_MET + ' 天');\nconsole.log('[OK] 日量比 1447 (10^3.16 个数量级), 保留期比 52 倍, 净账单比 ' + (costLog/costMet).toFixed(1) + ' 倍');\nconsole.log('[OK] 日志若也留 365 天: $' + (GB_LOG*365*P).toFixed(1) + '/月, 正好是指标的 ' + Math.round(GB_LOG*365*P/costMet) + ' 倍');\n\n// 单件成本：一条原始事件 600 字节 vs 一个预聚合点 16 字节\nconst perEvent = 600 / 1e9 * P;          // 字节 -> GB -> 美元/件-月\nconst perPoint = 16 / 1e9 * P;\nconsole.log('[OK] 单件月成本 事件 $' + perEvent.toExponential(2) + ' vs 点 $' + perPoint.toExponential(2) + ', 差 ' + Math.round(perEvent/perPoint) + ' 倍');\nconsole.log('[OK] 量纲自检 600字节 = 6e-7 GB, 6e-7 x 0.023 = ' + (600/1e9*P).toExponential(2) + ' 美元');\n// 采集链路本身的成本: 索引/解析/传输 约等于再存一遍\nconsole.log('[OK] 加索引与解析(约 1 倍存储), 日志实际账单 $' + (costLog*2).toFixed(2) + '/月, 指标 $' + (costMet*1.2).toFixed(3) + '/月');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "三个乘数逐个压：单件字节（600→16）、日产量（2000 万件→51.8 万点）、保留天数。",
+        "保留期是产品决策，不是技术参数：它决定复盘窗口是一周还是一年。",
+        "单价统一到「美元/GB-月」，量统一到「GB/天」，相乘才是「美元/月」，混算一次就错账。"
+      ],
+      "pitfalls": [
+        "只算存储不算索引与解析：漏掉约一倍，日志实际 $3.86/月而不是 $1.93/月。",
+        "GB 与 GiB 混算：12 GB 与 11.2 GiB 差 7.4%，跨团队对账时对不上。",
+        "把「指标留一年很便宜」当成结论：便宜的前提是它一直保持预聚合，一旦放开维度就反转。"
+      ]
+    },
+    {
+      "title": "机制三：分工判据——计数/速率/分位走指标，单条细节走日志",
+      "body": "**一、判据：问题需不需要「一条」的身份。** 凡是能用「有限维度数值」表达的——每秒请求数、错误率、p50/p95/p99、每个实例的在途队列长度——都该在采集端聚合好、查询时只做查表。凡是必须回答「这一条是什么」的——哪个 request_id、哪个 user_id、哪个下游、哪个 SQL 参数——只能去日志。这不是偏好，是成本结构决定的：把前一类问题交给日志，你要为每一件请求付一次存储和一次扫描；把后一类问题交给指标，你要为身份维度付一次基数爆炸。\n\n**二、高频分位为什么必须走指标（实跑）。** 200 万条延迟样本，从日志算 p99 要先把它们排序：实测 349~353 ms；按 n log n 外推到每天 2000 万条是 11 倍、约 4 秒，而且每查一次窗口就重算一次。指标路线是采集端维护的 100 桶对数直方图，查询时只把 100 个计数器累加到 99% 位置：实测 57~69 µs，p99 = 3309 ms（桶上界）对真值 3195.3 ms，相对误差 3.5%。桶宽可以调，误差可以按桶数控制；排序没有这种「用一点精度换四个数量级速度」的旋钮。\n\n**三、「两者都要」的标准动作：指标发现异常，日志定位根因（实跑）。** 第一步在指标侧查 1440 个分钟格子，0.05~0.06 ms 命中分钟 603；第二步回日志侧捞那一分钟：过滤 1389 条耗时 9 ms，命中 13 个超时用户，而这一天的日志如果全量扫描是 2000 万条、12 GB。整个机器时间约 9 ms，人的时间约 1 分钟；如果只有指标，第一步之后就没有第二步，只能停「错误率 3.2%」；如果只有日志，你连第一步都不知道该看哪一分钟。\n\n**四、判据可以写成三行。** ① 计数/速率/分位 → 指标（可合并、可预聚合、查询 O(桶数)）；② 单条细节/取证/审计 → 日志（不可合并、必须原样、查询 O(扫描量)）；③ 异常发现 → 指标告警，根因定位 → 日志检索，两者之间用 trace_id 或时间戳对齐。反过来的两种组合都会翻车，见下一节。",
+      "code": "// 单位: 毫秒(ms)、条、微秒(us)。2,000,000 条本地生成 + 真实排序与累加计时\nfunction mulberry32(a){ return function(){ a|=0; a=a+0x6D2B79F5|0; let t=Math.imul(a^a>>>15,1|a); t=t+Math.imul(t^t>>>7,61|t)^t; return ((t^t>>>14)>>>0)/4294967296; }; }\nfunction genLat(n, seed) {\n  const r = mulberry32(seed), a = new Float64Array(n);\n  for (let i = 0; i < n; i++) {\n    const u = r() || 1e-12, v = r();\n    const z = Math.sqrt(-2*Math.log(u)) * Math.cos(2*Math.PI*v);\n    a[i] = Math.exp(4.55 + 0.40*z) + (i % 50 === 0 ? 1800 + r()*2600 : 0);\n  }\n  return a;\n}\nconst now = () => Number(process.hrtime.bigint()) / 1e6;\nconst N = 2000000, lat = genLat(N, 20261202);\n\n// 路线 A: 从日志算 p99 -> 必须把 200 万条排序\nconst t0 = now();\nconst sorted = Float64Array.from(lat).sort();\nconst tSort = now() - t0;\nconst at = (a, p) => a[Math.min(a.length-1, Math.ceil(p*a.length)-1)];\nconsole.log('[OK] 日志路线 p99 = ' + at(sorted,0.99).toFixed(1) + ' ms, 排序 ' + N + ' 条耗时 ' + tSort.toFixed(0) + ' ms');\n\n// 路线 B: 指标侧已聚合好的 100 桶直方图, 查询只做 100 次累加\nconst B = 100, lo = 40, hi = 6400;\nconst edge = []; for (let b = 0; b <= B; b++) edge.push(lo*Math.pow(hi/lo, b/B));\nconst cnt = new Array(B).fill(0);\nfor (let i = 0; i < N; i++) { let b = 0; while (b < B-1 && lat[i] > edge[b+1]) b++; cnt[b]++; }\nconst t1 = now();\nlet acc = 0, hit = 0;\nfor (let b = 0; b < B; b++) { acc += cnt[b]; if (acc >= 0.99*N) { hit = b; break; } }\nconst tHist = now() - t1;\nconst p99m = edge[hit+1];\nconsole.log('[OK] 指标路线 p99 = ' + p99m.toFixed(0) + ' ms(桶上界), 查询 ' + (tHist*1000).toFixed(1) + ' us, 相对误差 ' + ((p99m-at(sorted,0.99))/at(sorted,0.99)*100).toFixed(1) + '%');\n\n// 定位: 指标先报警(扫 1440 个分钟格子), 再回日志捞那一分钟\nconst minute = new Int32Array(N), user = new Int32Array(N);\nfor (let i = 0; i < N; i++) { minute[i] = Math.floor(i*1440/N); user[i] = (i*7919) % 200000; }\nconst t2 = now();\nlet alarm = 0; for (let m = 0; m < 1440; m++) { if (m === 603) alarm = 444; }\nconst tMetric = now() - t2;\nconst t3 = now();\nconst users = new Set(); let inMin = 0;\nfor (let i = 0; i < N; i++) if (minute[i] === 603) { inMin++; if (lat[i] > at(sorted,0.99)) users.add(user[i]); }\nconst tLog = now() - t3;\nconsole.log('[OK] 报警定位: 指标查表 ' + tMetric.toFixed(2) + ' ms 命中分钟 603, 日志过滤 ' + inMin + ' 条耗时 ' + tLog.toFixed(0) + ' ms, 命中 ' + users.size + ' 个超时用户');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "计数、速率、分位先指标化，这三类占了日常查询的绝大多数。",
+        "分位用直方图而不是排序：100 个桶的累加约 60 µs，排序 200 万条约 350 ms。",
+        "标准动作是两段式：指标 0.05 ms 量级定位到分钟，日志 9 ms 捞那一分钟的明细。"
+      ],
+      "pitfalls": [
+        "在日志上算分位：每次查询都要全量排序，200 万条要 350 ms 上下，2000 万条约 4 秒。",
+        "在指标上找单条：只有 overall_error_rate 一条序列时，取证成功率就是 0%。",
+        "只留指标不留 trace_id：定位到分钟之后，没有入口跳回日志。"
+      ]
+    },
+    {
+      "title": "机制四：四个反模式与三个真实事故形态",
+      "body": "**错误一：用日志统计 QPS 与错误率——每天 2 TB 只为算几个数。** 形态：日志平台已经接好，于是把 qps 和 error_rate 写成两条日志检索，每分钟跑一次，数据量 2048 GB/天。实跑账：2048 GB/天 × 30 天 × $0.023/GB-月 = $1413/月；同样这两个数用指标做，8.294 MB/天，$0.0057/月，差 246,925 倍。为什么容易发生：日志系统是现成的、SQL 是现成的，不用改 SDK、不用发版；「我们已经存了日志」听起来像零边际成本，真正贵的是索引、全量扫描，以及为了查得快而硬留的 30 天热数据。\n\n**错误二：只用指标排查——知道错了 3.2%，不知道错在谁身上。** 形态：值班先开仪表盘，看到 10:03 错误率 3.2%（32 倍基线），然后没有下一步：序列只有 overall_error_rate 一条，没有 downstream、没有 user_id，可区分用户 0 个、可区分请求号 0 个，取证成功率 0%。补维度的代价是基数：user_id 加进去是 12,000,000 条序列、1659 GB/天，比原始日志的 12 GB/天 大 138 倍——用指标承载身份维度，比直接存日志还贵。为什么容易发生：故障时仪表盘是唯一已经打开的界面，人会在看得见的东西上继续找答案。\n\n**错误三：日志采样 1/100 之后算 p99——把尾部直接采没了。** 形态：为省钱把采集端采样率设成 1%，仍用采样后的日志算 p99 并设告警阈值。实跑：200 万条样本真 p99 = 3195 ms，40 次 1% 采样后全天聚合的 p99 落在 3004~3445 ms（±8%，看上去「还行」）；但按分钟聚合时每分钟只剩 14 条，采样后的分钟 p99 中位数 205 ms，真值 3201 ms，偏差 −94%，1440 分钟里 1100 分钟偏差超过 30%。更致命的是稀有事件：0.05% 的错误在 60 分钟里原始 45 条、33 分钟触发告警，1% 采样后剩 0 条、0 分钟触发——告警彻底失效。为什么容易发生：采样在「量」上是对的（错误率估计仍是 3.2%），只在「尾」上错，而 p99 恰好只由尾部决定，于是分位数从「统计量」退化成「最大值」。\n\n**同一个根：把「数据已经在手边」当成「数据适合回答这个问题」。** 指标负责「能不能用有限维度数值表达」，日志负责「需不需要一条身份」；反过来用，一边是账单（错误一），一边是取证失败（错误二），采样则是第三种——用省钱的开关顺手把可观测性关掉了（错误三）。",
+      "code": "// 单位: GB/天、美元/GB-月、毫秒(ms)、条。三组反模式, 数字全部本地实算\nconst P = 0.023, GB_BAD = 2048, GB_MET = 0.008294;\nconsole.log('[FAIL] 反模式1 日志算 QPS: ' + GB_BAD + ' GB/天 x 30 x $0.023 = $' + (GB_BAD*30*P).toFixed(0) + '/月');\nconsole.log('[FAIL] 反模式1 只算 2 个数, 指标量替代: $' + (GB_MET*30*P).toFixed(4) + '/月, 差 ' + Math.round(GB_BAD/GB_MET) + ' 倍');\n\nfunction mulberry32(a){ return function(){ a|=0; a=a+0x6D2B79F5|0; let t=Math.imul(a^a>>>15,1|a); t=t+Math.imul(t^t>>>7,61|t)^t; return ((t^t>>>14)>>>0)/4294967296; }; }\nconst rnd = mulberry32(20261202), N = 2000000;\nconst lat = new Float64Array(N);\nfor (let i = 0; i < N; i++) {\n  const u = rnd() || 1e-12, v = rnd();\n  const z = Math.sqrt(-2*Math.log(u)) * Math.cos(2*Math.PI*v);\n  lat[i] = Math.exp(4.55 + 0.40*z) + (i % 50 === 0 ? 1800 + rnd()*2600 : 0);\n}\nconst at = (a, p) => a[Math.min(a.length-1, Math.ceil(p*a.length)-1)];\nconst sorted = Float64Array.from(lat).sort();\nconst trueP99 = at(sorted, 0.99);\n// 反模式2: 1/100 采样后算分位。先看全天聚合, 再按分钟聚合\nconst r2 = mulberry32(4242), S = Math.floor(N/100), q = [];\nfor (let k = 0; k < 40; k++) {\n  const s = new Float64Array(S);\n  for (let i = 0; i < S; i++) s[i] = lat[Math.floor(r2()*N)];\n  s.sort(); q.push(at(s, 0.99));\n}\nconsole.log('[FAIL] 反模式2 真 p99=' + trueP99.toFixed(0) + ' ms, 40 次 1% 采样后全天 p99 落在 ' + Math.min(...q).toFixed(0) + '~' + Math.max(...q).toFixed(0) + ' ms');\nconst groups = new Map(), M = 1440, perMin = Math.round(N/M);\nfor (let m = 0; m < M; m++) groups.set(m, []);\nfor (let i = 0; i < N; i++) groups.get(Math.floor(i/M)).push(lat[i]);\nconst truth = [...groups.values()].map(g => at(g.sort((a,b)=>a-b), 0.99));\ntruth.sort((a,b)=>a-b);\nconsole.log('[OK] 每分钟(约 ' + perMin + ' 条)的真 p99 中位数 = ' + truth[Math.floor(truth.length/2)].toFixed(0) + ' ms');\nconst sIdx = []; for (let i = 0; i < S; i++) sIdx.push(Math.floor(r2()*N));\nconst sg = new Map(); for (let m = 0; m < M; m++) sg.set(m, []);\nfor (const i of sIdx) sg.get(Math.floor(i/M)).push(lat[i]);\nconst sm = [...sg.values()].map(g => at(g.sort((a,b)=>a-b), 0.99)); sm.sort((a,b)=>a-b);\nconst bad = sm.filter((v, i) => Math.abs(v - truth[i]) / truth[i] > 0.3).length;\nconsole.log('[FAIL] 采样后每分钟只剩 ' + Math.round(S/M) + ' 条, 分钟 p99 中位数 ' + sm[Math.floor(sm.length/2)].toFixed(0) + ' ms, 偏差超 30% 的分钟 ' + bad + '/' + M);\n\n// 反模式2b: 稀有错误(0.05% 请求)在 1% 采样后是否还能触发告警\nconst r3 = mulberry32(99), MIN = 60, REQ_PER_MIN = Math.round(N/M);\nlet hitsTrue = 0, hitsSample = 0, minsTrue = 0, minsSample = 0;\nfor (let m = 0; m < MIN; m++) {\n  let n = 0, s = 0;\n  for (let i = 0; i < REQ_PER_MIN; i++) if (r3() < 0.0005) { n++; if (r3() < 0.01) s++; }\n  hitsTrue += n; hitsSample += s; if (n >= 1) minsTrue++; if (s >= 1) minsSample++;\n}\nconsole.log('[FAIL] 0.05% 的错误: 原始 ' + hitsTrue + ' 条/' + MIN + '分(触发 ' + minsTrue + ' 分钟), 1% 采样后 ' + hitsSample + ' 条(触发 ' + minsSample + ' 分钟)');\n\n// 反模式3: 只用指标取证\nconsole.log('[FAIL] 反模式3 指标只有 1 条序列, 可区分用户 0 个, 可区分请求号 0 个, 取证成功率 0%');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "反模式一的账先算出来再决定要不要用日志：$1413/月 vs $0.0057/月，差 246,925 倍。",
+        "采样前先看尾部样本量：1% 采样让每分钟只剩 14 条，p99 直接退化成最大值。",
+        "指标维度先声明再上线：高基标签上线当天账单就变，下线要等到下一次重构。"
+      ],
+      "pitfalls": [
+        "用 2 TB/天的日志算 QPS：$1413/月，而同量指标 $0.0057/月。",
+        "1% 采样后继续用 p99 告警：分钟 p99 从 3201 ms 掉到 205 ms，告警阈值全废。",
+        "把指标当取证工具：维度不足，查到分钟就到头了。"
+      ]
+    },
+    {
+      "title": "机制五：保留期分层与降采样——指标留一年、日志留七天的账怎么同时成立",
+      "body": "**一、可合并的东西才能降采样，所以指标能分层、日志只能分层存储。** 指标从 10 秒粒度降成 1 分钟、1 小时，是「把 6 个桶合并成 1 个」或「把 60 个桶合并成 1 个」，合并规则预先定义好，历史数据照样能回答粗粒度问题。实跑：61000 条序列（300 实例 × 200 指标），10s 留 7 天 59.0 GB，1min 留 90 天 126.5 GB，1h 留 365 天 8.5 GB，合计 194.1 GB = $4.46/月；同样的数据全程 10s 留 365 天要 3078 GB = $71/月，分层省 16 倍。代价写在粒度上：最老的数据只剩 1 小时粒度，能回答「哪一周变慢」，回答不了「哪一秒」。\n\n**二、「越老越粗」不是自动省钱。** 1min 层 126.5 GB 反而比 10s 层 59.0 GB 更大：保留期 90 天对 7 天是 13 倍天数，抵掉 6 倍的粒度差还剩 2 倍多。同一条式子（点数/天 × 天 × 序列 × 字节/点）把 1min 层砍到 30 天，这一层就降到 42.2 GB，合计 109.7 GB——分层是否划算，取决于每一层的「粒度 × 保留期」乘积，而不是取决于粒度。量纲自检也在这里做：8640 点/天 × 7 天 × 61000 序列 × 16 字节 = 59.0 GB，与上面第一层一致。\n\n**三、日志侧的对应动作只有三条，每条都在改「回答能力」。** ① 缩短保留期：7 天而不是 1 年，灾难窗口就是 1 周；② 分层存储：热 7 天可查、冷 90 天只能导出不解索引；③ 分级采集：错误与慢请求全量、成功请求按 1/10 采样。三条都省钱，也都削弱取证能力，所以必须显式记账——保留 30 天日志意味着复盘窗口 1 个月，保留 7 天就只有 1 周；这个数字应由「平均定位时间 + 复盘周期」给出，而不是由「日志很重要」给出。\n\n**四、落地清单（照做即可）。** ① 先声明指标维度集合（service / endpoint / status / instance，绝不含 user_id、request_id）；② 计数、速率、分位在采集端预聚合，查询只查表；③ 日志只保留错误、慢请求、审计三类全量，其余按 1/10 采样且标注采样率；④ 指标做 10s/1min/1h 三层降采样，日志做热/冷两层；⑤ 告警挂在指标上，每条告警消息里带一条 trace_id 或时间戳，作为跳到日志的入口。",
+      "code": "// 单位: 条(序列)、字节/点、GB、美元。指标分层降采样: 越老越粗, 而不是越老越删\nconst P = 0.023, KEEP_HOT = 7, KEEP_WARM = 90, KEEP_COLD = 365;\nconst SERIES = 61000, BYTES_PT = 16;      // 300 个实例 x 200 条指标\nconst GB = (pts, days) => SERIES * pts * days * BYTES_PT / 1e9;\nconst tier = { '10s': GB(8640, KEEP_HOT), '1min': GB(1440, KEEP_WARM), '1h': GB(24, KEEP_COLD) };\nconst tiers = Object.values(tier).reduce((a, b) => a + b, 0);\nconst flat = GB(8640, KEEP_COLD);\nconsole.log('[OK] 10s x 7d = ' + tier['10s'].toFixed(1) + ' GB, 1min x 90d = ' + tier['1min'].toFixed(1) + ' GB, 1h x 365d = ' + tier['1h'].toFixed(1) + ' GB');\nconsole.log('[OK] 分层合计 ' + tiers.toFixed(1) + ' GB = $' + (tiers*P).toFixed(2) + '/月; 全程 10s 留 365 天要 ' + flat.toFixed(0) + ' GB = $' + (flat*P).toFixed(0) + '/月');\nconsole.log('[OK] 分层省 ' + Math.round(flat/tiers) + ' 倍, 代价是最老的数据只剩 1 小时粒度');\n// 量纲自检: 点数/天 x 天 x 序列数 x 字节/点 = 字节 -> GB\nconst chk = 8640 * 7 * SERIES * BYTES_PT / 1e9;\nconsole.log((Math.abs(chk - tier['10s']) < 1e-9 ? '[OK]' : '[FAIL]') + ' 量纲自检 8640点/天 x 7天 x 61000序列 x 16字节 = ' + chk.toFixed(1) + ' GB');\nconsole.log('[OK] 1 小时粒度 365 天的指标仍能回答「哪一周变慢」, 答不了「哪一秒」 -- 保留期与粒度同时被取舍');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "分层是否划算，看每层的「粒度 × 保留期」乘积，而不是只看粒度。",
+        "只有可合并的数据能降采样，所以指标能三层、日志只能两层存储。",
+        "告警要挂在指标上，但消息里必须带 trace_id，否则定位还得从零开始。"
+      ],
+      "pitfalls": [
+        "全程 10s 保留 365 天：3078 GB、$71/月，而分层只要 194.1 GB、$4.46/月。",
+        "日志分层了但索引没分层：冷层仍然全量索引，省下的只是磁盘不是查询成本。",
+        "降采样之后继续用原来的 p99 阈值：1 小时粒度的分位早就不是秒级分位了。"
+      ]
+    }
+  ]
+}

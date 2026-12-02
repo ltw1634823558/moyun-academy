@@ -1,0 +1,83 @@
+{
+  "kp_id": "D5.1.3.006",
+  "sections": [
+    {
+      "title": "概念：接口限流 是什么、由哪几部分组成",
+      "body": "接口限流解决的问题是：单位时间内到达的请求量超过系统安全容量时，主动拒绝多余的部分，把过载后果从『所有人一起崩溃』变成『超额的人被拒绝、其余人正常』。不限流的后果是可判定的：一个每秒 50 个请求的接口被促销流量打到 5000，数据库连接池几秒内耗尽，随后所有接口 5xx，只能靠重启恢复；爬虫整夜抓商品页，出口带宽和下游调用账单翻倍；某个客户用脚本高频刷积分接口，把共享容量吃光，同机器上其他客户全部变慢。注意限流不会让系统更快，它只是把『集体崩溃』换成『一部分人被拒』，容量不足仍要扩容。\n\n最小构成四个部件：一、配额规则，写清维度（按 IP、按用户 ID、按 API key）、阈值和窗口，例如每用户每分钟 100 次；二、计数器，按维度记录当前窗口已消耗的数量；三、决策器，用固定窗口、滑动窗口日志、令牌桶、漏桶四种算法之一判断当前请求放行还是拒绝；四、拒绝语义，超限时返回 429 状态码和 Retry-After 头，并配 X-RateLimit-Limit/Remaining/Reset 让客户端自适应。四个部件分别对应第 2~5 节的机制与实跑。\n\n与最易混淆概念的边界：负载均衡把请求摊到多个实例，总量并不减少；限流是主动削减进入系统的总量。熔断是发现下游已经坏了、主动停止调用止损；限流是下游还没坏、提前挡住超额部分。鉴权决定『你是谁、能不能进』；限流决定『你能进多快』——401/403 与 429 的语义差异在第 5 节展开。\n\n一个最小例子：规则定为每用户每分钟 100 次；用户 A 本窗口已发 100 个，第 101 个到达时计数器读到 100、超过阈值，服务端返回 429 并带 Retry-After: 37，意思是 37 秒后新窗口开始可以重试；同一窗口的用户 B 只发了 3 个，完全不受 A 被限的影响。这四步——读计数、比对阈值、放行或拒绝、返回语义——就是任何限流实现的最小闭环，后面每一节只是把其中一步做对、做分布、做原子。",
+      "tips": [
+        "排查接口被打挂时先看监控里 QPS 与错误类型：QPS 远超日常且超时/5xx 集中，先上临时限流止血，再查容量。",
+        "设计配额先算账：接口 P99 耗时 × 峰值 QPS 等于同时占用的资源量，阈值要显著低于连接池/线程池上限。",
+        "限流维度的选择比算法更重要：维度选错（IP 撞上共享出口），算法再精确也救不了误伤。"
+      ],
+      "pitfalls": [
+        "把限流当性能优化：它不让系统更快，只是把过载代价从全体崩溃变成部分拒绝；容量不够还是要扩容。",
+        "只限写不限读：列表、导出类查询接口往往比写入更耗资源，漏了读接口的限流等于没限。",
+        "429 和 403 混用：403 表示无权限、重试也没用，429 表示稍后重试有意义；混用让客户端重试逻辑失效。"
+      ]
+    },
+    {
+      "title": "限流主体与位置：按 IP / 用户 / API key 的误伤与绕过，网关粗防刷 + 应用细配额",
+      "body": "限流先回答『按谁限』，三种主体各有误伤和绕过。按 IP：登录前也能生效、实现零成本；误伤共享出口后面的人群——公司 NAT、校园网、运营商 CGNAT 后面几百个真人共享一个公网 IP，阈值 100 次/分钟一上线，整个办公室集体 429（实跑见代码：100 人各发 5 个共 500 个请求，同一 IP 计数只放行 100 个、拒 400 个，80% 的正常用户吃到 429；同样的流量改按用户 ID 计数，放行 500、误伤 0）。绕过成本低：代理池每发一次换一个 IP，IPv6 用户换个前缀就是新身份。\n\n按用户 ID：配额跟着账号走、公平稳定，能做阶梯套餐；但未登录流量没有 ID 可挂，必须先过鉴权；羊毛党批量注册小号，每个号都守配额，总量照样打爆。按 API key：粒度到应用或租户，适合开放平台分档（免费 key 每天 1 万次、付费 key 每天 100 万次）；key 一旦泄露配额就被白嫖，而且 key 背后是程序，单个终端用户的行为它看不见。三者常组合使用：网关按 IP、业务按用户、开放平台按 key。\n\n位置上分两层。网关层限流看得到全站流量，用 IP 维度加大阈值做粗防刷——挡爬虫、挡 CC 攻击、挡低级脚本，入口一处配置全局生效、性能好；缺点是没有业务上下文，分不清『免费用户跑批任务』和『付费用户正常使用』。应用层限流知道用户等级和接口成本（一次报表导出抵得上一百次查询），能按『用户+接口』做细配额、按套餐差异化；缺点是每个服务都要接入，漏一个接口就没防住。真实系统两层叠加：网关挡粗的、应用管细的，两层阈值差一个数量级，比如网关 600 次/分、应用 100 次/分——网关那层兜住的是应用层根本看不见的入口洪水。",
+      "code": "// Per-IP limiting vs per-user limiting: 100 real users behind one NAT egress IP.\n// 实测输出（node v24 实跑，exit=0）：\n//   NAT shared IP: passed=100 rejected=400 -> users hit by 429: 80/100 (80%)\n//   per-user counter: passed=500 rejected=0 -> innocent users affected: 0\n\nconst IP_LIMIT = 100;                      // 100 requests / minute shared by the whole IP\nconst USERS = 100, REQ_PER_USER = 5;       // normal users: 5 requests each, far below quota\n\n// --- one shared IP counter (NAT / CGNAT): everyone behind the egress shares it ---\nlet ipCnt = 0, passed = 0, rejected = 0;\nfor (let u = 0; u < USERS; u++) {\n  for (let r = 0; r < REQ_PER_USER; r++) {\n    if (ipCnt < IP_LIMIT) { ipCnt++; passed++; } else { rejected++; }\n  }\n}\nconst hit = Math.ceil(rejected / REQ_PER_USER);   // users with at least one 429\nconsole.log(\"NAT shared IP: passed=\" + passed + \" rejected=\" + rejected\n  + \" -> users hit by 429: \" + hit + \"/\" + USERS\n  + \" (\" + Math.round(100 * hit / USERS) + \"%)\");\n\n// --- same traffic, counter keyed by user id: each user consumes only their own quota ---\nlet passed2 = 0, rejected2 = 0;\nfor (let u = 0; u < USERS; u++) {\n  let userCnt = 0;\n  for (let r = 0; r < REQ_PER_USER; r++) {\n    if (userCnt < IP_LIMIT) { userCnt++; passed2++; } else { rejected2++; }\n  }\n}\nconsole.log(\"per-user counter: passed=\" + passed2 + \" rejected=\" + rejected2\n  + \" -> innocent users affected: 0\");",
+      "codeLang": "javascript",
+      "tips": [
+        "公网入口先按 IP 粗限，业务内部再按 user/key 细限，两层阈值差一个数量级（如网关 600/分、应用 100/分）。",
+        "登录、注册、短信验证码这类未登录高危接口，按 IP+手机号+设备指纹组合限，别只用单一维度。",
+        "API key 配额做用量告警：用到 80% 通知，比撞 429 后用户来投诉体验好得多。"
+      ],
+      "pitfalls": [
+        "按 IP 限直接给 100 次/分上线：NAT、CGNAT 后面几百人共享 IP，实跑 80% 的正常用户吃到 429。",
+        "相信 IP 维度能防刷：代理池一次一换 IP、IPv6 换前缀零成本，IP 只能挡最低级的脚本。",
+        "应用层限流靠开发自觉手写接入：漏接的接口等于裸奔，应该用中间件/AOP 统一挂载。"
+      ]
+    },
+    {
+      "title": "四种算法机制：固定窗口边界突刺、滑动窗口日志、令牌桶突发、漏桶整形",
+      "body": "固定窗口：把时间切成 1 分钟一段，每段一个计数器，段开始清零。实现最简单、内存 O(1)，但边界突刺是机制性缺陷：限额 100/分钟，上一窗口最后一秒打满 100 个，下一窗口第一秒又来 100 个，两个窗口各自都不超限，但交界处 60 秒跨度内实际放行 200 个，瞬时速率达到名义值的 2 倍（实跑见代码：tail=100、head=100，跨界跨度内放行 200 = 2.0x 名义限额）。下游按 1 倍容量设计时，这个突刺足以打挂它。滑动窗口日志：每个请求记一条时间戳，判断时先清掉窗口外的旧记录再数剩下的条数。任意时刻都精确、没有边界突刺（实跑同一批 200 个请求：tail=100、head=0）；代价是内存 O(n)——10k QPS 配 60 秒窗口就是 60 万条时间戳要维护和清理，实跑占用 19.1 MB 堆内存，而固定窗口整个状态就是一个整数，只适合低频高价值接口。折中是滑动窗口计数：把窗口切成若干小格加权估算，内存 O(格子数)，用少量精度换内存。\n\n令牌桶：系统以速率 r 持续往桶里放令牌，桶容量 b；请求到达取一个令牌，没令牌就拒绝。桶里攒下的空闲令牌允许突发——空闲 60 秒后桶里攒满 b=100 个令牌，下一瞬 110 个请求放行 100 个，而长期平均速率仍被 r 压住（实跑见代码）。它对『平时低频、偶尔批量』的客户端最友好，是网关和主流限流组件的默认选择；调参直觉是 r 定长期平均、b 定允许的突发量。漏桶：请求先进桶排队，以恒定速率流出被处理，桶满则拒绝。它不提供突发，把抖动的输入整形成平滑输出，专门保护扛不住突刺的脆弱下游——实跑见代码：200 个请求同时到达，恒速 100/分钟流出，10 秒只处理 16.7 个、183.3 个还在排队；排队意味着延迟变大，这是用延迟换平稳。\n\n选型口诀：粗防刷用固定窗口，精确审计用日志，通用默认令牌桶，保护下游整形用漏桶。四者不互斥，同一网关常见『外层令牌桶 + 内层漏桶』的组合。",
+      "code": "// Same 100/min budget through four algorithms.\n// 实测输出（node v24 实跑，exit=0）：\n//   fixed window: tail=100 head=100 -> 200 admissions in one 60s span crossing the\n//     boundary = 2.0x the nominal limit\n//   sliding log: same 200 requests -> tail=100 head=0 (exact, no boundary burst)\n//   sliding log @10k QPS x 60s: 600000 timestamps = 19.1 MB heap; fixed window = one number\n//   token bucket r=100/min b=100: after 60s idle, instant burst admitted=100 (of 110)\n//   leaky bucket outflow=100/min: 200 arrive at once -> 10s output=16.7 queued=183.3\n\nconst LIMIT = 100, WIN = 60000;\n\n// fixed window: one counter per [0,60s) [60s,120s) segment, reset at each boundary\nlet win = -1, cnt = 0;\nconst allowFixed = (t) => {\n  const w = Math.floor(t / WIN);\n  if (w !== win) { win = w; cnt = 0; }\n  if (cnt < LIMIT) { cnt++; return true; }\n  return false;\n};\nlet tail = 0; for (let i = 0; i < LIMIT; i++) if (allowFixed(59999)) tail++;\nlet head = 0; for (let i = 0; i < LIMIT; i++) if (allowFixed(60000)) head++;\nconsole.log(\"fixed window: tail=\" + tail + \" head=\" + head + \" -> \"\n  + ((tail + head) / LIMIT).toFixed(1) + \"x nominal inside one boundary span\");\n\n// sliding window log: exact — one timestamp per request, expired ones shifted out\nconst log = [];\nconst allowLog = (t) => {\n  while (log.length && log[0] <= t - WIN) log.shift();\n  if (log.length < LIMIT) { log.push(t); return true; }\n  return false;\n};\nlet tailL = 0; for (let i = 0; i < LIMIT; i++) if (allowLog(59999)) tailL++;\nlet headL = 0; for (let i = 0; i < LIMIT; i++) if (allowLog(60000)) headL++;\nconsole.log(\"sliding log: tail=\" + tailL + \" head=\" + headL + \" (exact)\");\n\n// memory cost of exactness: 10k QPS x 60s window = 600k live timestamps\nconst before = process.memoryUsage().heapUsed;\nconst big = [];\nfor (let i = 0; i < 600000; i++) big.push(1796083200000 + i);\nconst after = process.memoryUsage().heapUsed;\nconsole.log(\"sliding log memory: 600000 timestamps = \"\n  + ((after - before) / 1048576).toFixed(1) + \" MB heap\");\n\n// token bucket: idle time refills up to b, then one instant burst; long-run average r\nconst rate = LIMIT / 60, cap = LIMIT;\nlet tokens = 0, last = 0;\nconst allowTB = (t) => {\n  tokens = Math.min(cap, tokens + (t - last) / 1000 * rate); last = t;\n  if (tokens >= 1) { tokens -= 1; return true; }\n  return false;\n};\nlet burst = 0; for (let i = 0; i < LIMIT + 10; i++) if (allowTB(60000 + i)) burst++;\nconsole.log(\"token bucket: instant burst admitted=\" + burst + \" after 60s idle\");\n\n// leaky bucket: constant outflow shapes the output, the queue absorbs bursts\nconst outRate = LIMIT / 60;\nlet queued = 200, out = 0;\nfor (let s = 1; s <= 10; s++) { const d = Math.min(queued, outRate); queued -= d; out += d; }\nconsole.log(\"leaky bucket: 10s output=\" + out.toFixed(1) + \" still queued=\" + queued.toFixed(1));",
+      "codeLang": "javascript",
+      "tips": [
+        "网关层默认选令牌桶：参数直观（r=平均速率，b=允许的突发量），OpenResty/Sentinel/Envoy 默认都是它。",
+        "用固定窗口时把阈值压到名义值的 60~70% 给边界突刺留余量，或者切成多格做近似滑动。",
+        "滑动窗口日志只用于低频高价值接口（如支付下单），高频接口上 60 万条时间戳 19.1 MB 只是单维度单窗口的成本。"
+      ],
+      "pitfalls": [
+        "固定窗口阈值当真实容量用：边界 2 倍突刺直接打到下游（实跑 tail=100+head=100），下游按 1 倍容量设计就挂。",
+        "令牌桶参数照抄别人的配置：r 和 b 要按自己下游容量算，b 过大等于变相放行瞬时洪水。",
+        "漏桶与令牌桶混为一谈：漏桶输出恒速、无突发、有排队延迟（实跑 200 个排队 183 个）；要保护脆弱下游用漏桶，要对用户友好用令牌桶。"
+      ]
+    },
+    {
+      "title": "分布式账本：本地计数扩容失效、Redis 中央计数往返成本、读-判-写必须原子",
+      "body": "单机写法把计数器放在应用内存（一个 Map 或静态变量），多实例部署立刻失效：3 个实例各自数各自的，每实例配额 100 次/分钟，全局实际通过 300 次/分钟——扩容自动放大配额，缩容反而误伤（实跑见代码：350 个请求经负载均衡打到 3 个本地计数器，放行 300、配额 ×3.0，每实例账面恰好 100/100/100）。正确做法是中央账本，最常用 Redis：所有实例对同一个 key（如 ratelimit:user:123，TTL 设为窗口长度）计数——实跑同样的 350 个请求，中央计数只放行 100，无论多少实例配额都不变。\n\n代价有两个：一、每个请求多一次 Redis 网络往返，内网 RTT 约 0.5~1 毫秒，1 万 QPS 时 Redis 自身成为热点，需要连接池、本地短缓存或批量接口缓解；二、Redis 故障时限流失效，必须提前决定 fail-open（放行保可用，打告警）还是 fail-close（拒绝保下游），多数系统选 fail-open 加告警。key 设计要点：必须与实例无关（按用户、按 IP、按 key），任何实例算出来的都是同一本账。\n\n最大的坑是『读-判-写』三步不原子：先 GET 计数，再判断是否超限，再写回加一。并发时多个请求 GET 到同一个旧值、都判未超、都放行——超发（实跑见代码：起始计数 99、限 100，20 个并发请求在读写间隙交错，全部放行，账面却只写到 100——真实超发被账本掩盖）。修法是改成『先 INCR 再比较』：INCR 本身原子，没有读和写之间的缝隙，实跑同样的 20 并发只放行 1 个；但计数器被推到 119——被拒的 19 个请求也各自加了一次计数，这是原子方案的附带代价，拒绝分支可以补一次 DECR 回滚，或直接接受轻微多计。复杂规则（多维度、滑动窗口计数）就把读-判-写包进一个 Lua 脚本，Redis 单线程执行脚本期间不插入其他命令，天然原子；脚本只该做计数判断，塞业务逻辑会拖长单线程阻塞。",
+      "code": "// Distributed accounting: local counters, central counter, and the read-check-write race.\n// 实测输出（node v24 实跑，exit=0）：\n//   3 local instances x limit 100: passed=300/350 -> global quota x3.0 (per-instance 100/100/100)\n//   central counter: passed=100/350 -> quota stays 100 no matter how many instances\n//   non-atomic GET-check-SET: admitted=20/20 concurrent, counter ends at 100\n//   atomic INCR first: admitted=1/20 concurrent, counter ends at 119\n\nconst LIMIT = 100;\n\n// --- 3 instances, each an in-memory counter, round-robin load balancer ---\nconst inst = [0, 0, 0];\nlet passed = 0, rejected = 0;\nfor (let req = 0, k = 0; req < 350; req++) {\n  if (inst[k % 3] < LIMIT) { inst[k % 3]++; passed++; } else { rejected++; }\n  k++;\n}\nconsole.log(\"3 local instances: passed=\" + passed + \"/350 -> quota x\"\n  + (passed / LIMIT).toFixed(1) + \" (per-instance \" + inst.join(\"/\") + \")\");\n\n// --- one central counter: every instance draws on the same budget ---\nlet central = 0; passed = 0;\nfor (let req = 0; req < 350; req++) { if (central < LIMIT) { central++; passed++; } }\nconsole.log(\"central counter: passed=\" + passed + \"/350 (quota stays \" + LIMIT + \")\");\n\n(async () => {\n  // --- non-atomic GET -> check -> SET: 20 concurrent, one slot left (counter=99) ---\n  let store = LIMIT - 1;\n  const nonAtomic = async () => {\n    const cur = store;                                  // GET: everyone reads the same 99\n    await new Promise(r => setTimeout(r, 1));           // <- the race window\n    if (cur < LIMIT) { store = cur + 1; return true; }  // SET: overwrite, not increment\n    return false;\n  };\n  const na = await Promise.all(Array.from({ length: 20 }, nonAtomic));\n  console.log(\"non-atomic: admitted=\" + na.filter(Boolean).length\n    + \"/20, counter ends at \" + store);\n\n  // --- atomic: INCR first, then compare (what Redis INCR / one Lua script guarantees) ---\n  let counter = LIMIT - 1;\n  const atomic = async () => {\n    const v = ++counter;                                // INCR: no gap between read and write\n    await new Promise(r => setTimeout(r, 1));\n    return v <= LIMIT;                                  // rejected requests bump it too\n  };\n  const at = await Promise.all(Array.from({ length: 20 }, atomic));\n  console.log(\"atomic INCR: admitted=\" + at.filter(Boolean).length\n    + \"/20, counter ends at \" + counter);\n})();",
+      "codeLang": "javascript",
+      "tips": [
+        "固定窗口可用 SETEX 初始化 + INCR 的流水线实现，天然原子，多数场景不必写 Lua。",
+        "提前写死 Redis 挂掉时的行为：fail-open 放行并打告警，还是 fail-close 拒绝；没决定的团队事故时现场吵架。",
+        "本地计数器只用于单机部署或『每实例独立配额』语义明确的场景，并在代码注释里写明，防止后人误当全局配额。"
+      ],
+      "pitfalls": [
+        "计数器放应用内存 Map：扩到 3 实例配额变 3 倍（实跑 300/350、×3.0），缩容又误伤；根因是单机时代顺手写法没人迁移。",
+        "拿 GET-判断-SET 三条命令当原子用：并发下都读到旧值一起放行，实跑 20 并发 20 个全放、账面只写到 100。",
+        "Lua 脚本里塞复杂业务逻辑：脚本越长 Redis 单线程阻塞越久，脚本只该做计数判断。"
+      ]
+    },
+    {
+      "title": "超限语义：429 + Retry-After、客户端退避与重试风暴",
+      "body": "超限不是拒绝掉就完事，返回什么决定客户端下一步做什么，做错会被放大成重试风暴。标准做法：HTTP 429 Too Many Requests，带 Retry-After 头（秒数或 HTTP 日期），告诉客户端多少秒后可以重试；同时返回 X-RateLimit-Limit / Remaining / Reset 三件套，让客户端能提前降速而不是撞墙才知道。客户端侧配合退避：收到 429 按 Retry-After 等待再重试；没有这个头时用指数退避（1s、2s、4s，封顶 30s）加随机抖动，避免所有客户端在同一瞬间一起重试；重试设上限（如 3 次），超限进死信或人工。\n\n反例是不带 Retry-After 的 429：客户端不知道等多久，多数 HTTP 框架默认立刻重试，重试又被拒又立刻重试——请求量被放大数十倍，而且重试也被计入同一个限流计数器，越重试越限、越限越重试（实跑见代码：400 个客户端、限额 200/窗口，无 Retry-After 时按 10ms 间隔立即重试，1 秒窗口内发出 20400 个请求、放大 51.0 倍；带 Retry-After 的客户端每轮等 1 秒、只重试一轮，总共 600 个、放大 1.5 倍）。放大的流量还打在已经被打挂的系统上，这就是雪崩的第二波。\n\n服务端还有两个常犯的形态错误：429 的 body 返回 HTML 错误页，程序客户端解析不出重试时机，用户端只看到『未知错误』；对批处理客户端（数据同步、导出任务）不提前文档化配额，用户写完脚本撞限才发现——正确做法是文档写明配额并提供批量接口。最后区分两种拒绝：429 表示『用量超了，稍后重试有意义』；401/403 表示『没资格，重试也没用』。语义混用会让客户端的自动重试做出错误决策，把鉴权问题刷成重试风暴。",
+      "code": "// 429 semantics: what the client does after a 429 decides whether a storm forms.\n// 实测输出（node v24 实跑，exit=0）：\n//   clients=400 limit=200/window(1000ms)\n//   no Retry-After   -> 20400 requests in the window (x51.0 amplification)\n//   with Retry-After -> 600 requests in the window (x1.5 amplification)\n\nconst LIMIT = 200, CLIENTS = 400, WINDOW_MS = 1000, RETRY_EVERY_MS = 10;\n\nfunction burst(withRetryAfter) {\n  let sent = 0, admitted = 0;\n  for (let c = 0; c < CLIENTS; c++) {                    // initial burst from every client\n    sent++;\n    if (admitted < LIMIT) admitted++;                    // the limiter counts every attempt\n  }\n  const rejected = CLIENTS - admitted;                   // clients now holding a 429\n  if (withRetryAfter) {\n    sent += rejected;                                    // each waits, retries once next window\n  } else {\n    sent += rejected * (WINDOW_MS / RETRY_EVERY_MS);     // no header -> immediate retry loop\n  }\n  return { sent, admitted };\n}\nconst no = burst(false), yes = burst(true);\nconsole.log(\"clients=\" + CLIENTS + \" limit=\" + LIMIT + \"/window(\" + WINDOW_MS + \"ms)\");\nconsole.log(\"no Retry-After   -> requests=\" + no.sent\n  + \" (x\" + (no.sent / CLIENTS).toFixed(1) + \")\");\nconsole.log(\"with Retry-After -> requests=\" + yes.sent\n  + \" (x\" + (yes.sent / CLIENTS).toFixed(1) + \")\");\nconsole.log(\"retries are counted by the same limiter: the window stays closed while retries burn CPU\");",
+      "codeLang": "javascript",
+      "tips": [
+        "429 必带 Retry-After，再配 X-RateLimit-Remaining/Reset，客户端 SDK 就能实现自适应降速。",
+        "客户端退避公式：等待 = Retry-After + 随机抖动；无头时 1s 起步指数退避封顶 30s，最多重试 3 次。",
+        "给批处理用户单独的批量接口和更高配额，把『跑批』从被打 429 变成被引导。"
+      ],
+      "pitfalls": [
+        "429 返回 HTML 错误页：程序客户端解析不出重试时机只会更快重试，用户端只看到『未知错误』。",
+        "限流被触发不计数不打告警：坏客户端持续撞限没人知道，429 必须进监控大盘。",
+        "客户端重试逻辑写成立即重试：无退避的重试实跑放大 51 倍（20400 个请求），放大本身就是雪崩的第二波。"
+      ]
+    }
+  ]
+}

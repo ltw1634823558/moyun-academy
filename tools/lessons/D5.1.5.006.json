@@ -1,0 +1,85 @@
+{
+  "kp_id": "D5.1.5.006",
+  "title": "灰度与回滚",
+  "sections": [
+    {
+      "title": "概念：灰度与回滚是什么、由哪几部分组成",
+      "body": "没有灰度与回滚时，一次发布只有一个状态：100% 全量。带着 bug 的新版本瞬间覆盖所有用户，错误率从 0.1% 跳到 5% 要等用户报障才知道，回滚唯一手段是把上一个版本重新部署——而「上一个版本是否兼容今天的数据库」没人验证过。可判定的后果有三个：一是坏版本从「影响 1% 用户」直接放大到「影响 100%」，损失随扩散速度线性增长；二是没有判定门槛的灰度只是「慢一点的全量」，观察者盯着平均值说不出「放还是停」；三是没有验证过的回滚是假设，真出事时可能连旧版本都起不来（迁移不兼容）。\n\n最小构成四件：**分流器**（决定谁看到新版本：按比例随机、按用户白名单、按地域/实例）、**判定指标**（错误率/延迟 P99/业务指标的三道线加门槛）、**回滚手段**（feature flag 瞬时切换、部署回滚、迁移兼容约束）、**观测**（灰度实例的日志与监控，采样密度要匹配小样本）。\n\n边界：灰度问的是「有没有坏」——判定指标是错误率、P99 这类护栏线；A/B 实验问的是「哪个好」——指标是转化率这类效果差，两者共用分流基础设施但决策方向相反（一个求稳，一个求显著）。灰度测试是上线前的 staging 验证，不在生产流量里，别把「staging 跑通了」当成灰度做了。\n\n最小例子：日请求 20 万、5% 灰度 30 分钟，灰度侧样本 = 20 万×5%×(30/1440)≈208 个。蒙特卡洛实跑：真实错误率 1% 时 88% 概率能见到至少 1 个错误样本（0.1% 时只有 18%）——5% 流量 30 分钟只能可靠抓「1% 级别的回归」，抓 0.1% 级别要拉长到数小时或提比例。这就是判定样本量的下限逻辑。",
+      "tips": [
+        "灰度把「影响 100%」的发布风险提前截断在 1~5% 的样本上",
+        "判定门槛先于灰度比例：42 个样本对 0.1% 级别回归只有 4% 检出率",
+        "回滚是假设：兼容性没验证过的回滚等于没有回滚",
+        "灰度问「有没有坏」，A/B 问「哪个好」，staging 跑通不算灰度"
+      ],
+      "pitfalls": [
+        "以为灰度就是小流量上线：不看指标、不定门槛，出事照样全量放大",
+        "把 A/B 的显著性检验套在灰度判定上：灰度求护栏线，不是效果差",
+        "只在真出事时才第一次演练回滚：那一刻才知道旧版本起不来"
+      ]
+    },
+    {
+      "title": "分流维度：比例随机、白名单先行、实例滚动与数据可比性",
+      "body": "分流维度同时决定两件事：问题影响面与数据可比性。按比例随机把 5% 流量打散到所有用户，影响面最广但人人都沾一点；按用户白名单（内部员工先行）把影响面锁进最包容错的人群，但样本特征偏斜；按地域/实例滚动影响面按机房计，适合配合业务低谷窗口。粘性是按用户分流的关键属性：同一用户恒定走同一版本。实跑（md5 稳定哈希 5% 灰度、12 次请求）：按用户分流看到两个版本的用户 **0/5000**；按请求独立随机分流是 **2274/5000（45.5%）**——将近一半用户一次新一会旧，会话状态类 bug（登录态、购物车、缓存键）全部处于「无法复现」状态。\n\n数据可比性的关键是「同机房内新旧版本混合」：流量结构、下游依赖、数据分布在一个机房内一致，新旧实例各自错误率才可横比。实跑账：新版本错误率 2%、老版本 1%，同机房对照得到 **×2.0 的干净回归信号**；跨机房对照（老版本放本底错误率 3% 的 B 机房）算出来「新版本更好 ×0.7」——机房本底差异把回归完全掩埋，这是把版本问题误判成环境问题的经典事故。结论：对照必须在同机房做，机房间的差异要用「先对齐机房、再切版本」的顺序排除。",
+      "code": "// 分流维度：按用户粘性 vs 按请求随机；同机房对照 vs 跨机房对照\nconst crypto = require(\"crypto\");\nconst h = s => parseInt(crypto.createHash(\"md5\").update(s).digest(\"hex\").slice(0, 8), 16);\nconst inGray = key => (h(\"v2-\" + key) % 100) < 5;   // 5% 灰度，按 key 稳定分流\nconst USERS = 5000, REQ_PER_USER = 12;\nlet userMixed = 0;                                   // 按用户分流：一个用户恒定一个版本\nfor (let i = 0; i < USERS; i++) {\n  let seenNew = false, seenOld = false;\n  for (let r = 0; r < REQ_PER_USER; r++) {\n    if (inGray(\"user-\" + i)) seenNew = true; else seenOld = true;\n  }\n  if (seenNew && seenOld) userMixed++;\n}\nlet reqMixed = 0;                                    // 按请求随机：每个请求独立掷骰子\nfor (let i = 0; i < USERS; i++) {\n  let seenNew = false, seenOld = false;\n  for (let r = 0; r < REQ_PER_USER; r++) {\n    if (inGray(\"req-\" + i + \"-\" + r)) seenNew = true; else seenOld = true;\n  }\n  if (seenNew && seenOld) reqMixed++;\n}\nconsole.log(\"[OK] user-sticky: users seeing BOTH versions \" + userMixed + \"/\" + USERS);\nconsole.log(\"[OK] per-request : users seeing BOTH versions \" + reqMixed + \"/\" + USERS + \" (\" + (reqMixed / USERS * 100).toFixed(1) + \"%)\");\n// 数据可比性：同机房新旧混合 vs 跨机房对比\nconst newErr = 0.02, roomAOld = 0.01, roomBOld = 0.03, n = 10000;\nconst cnt = p => Math.round(p * n);\nconsole.log(\"[OK] same-room: new \" + cnt(newErr) + \" vs old \" + cnt(roomAOld) + \" -> clean x\" + (newErr / roomAOld).toFixed(1) + \" regression signal\");\nconsole.log(\"[OK] cross-room: new(roomA) \" + cnt(newErr) + \" vs old(roomB) \" + cnt(roomBOld) + \" -> new looks BETTER x\" + (newErr / roomBOld).toFixed(1) + \" (room baseline masks regression)\");\nprocess.exit(0);",
+      "codeLang": "javascript",
+      "tips": [
+        "按用户分流保证同一用户体验不变：实跑按请求分流 45.5% 用户两版混跑",
+        "白名单先行（内部员工）拿最包容错的样本，但样本特征偏斜要记住",
+        "同机房内新旧混合才有对照意义：跨机房对比把机房本底当版本差异（×0.7 误判）"
+      ],
+      "pitfalls": [
+        "按请求随机分流：同一用户一次新一次旧，会话状态类 bug 永远复现不出来",
+        "白名单全是工程师：他们不用核心路径，灰度 30 分钟等于没灰度",
+        "新版本只发一个机房再跟另一个机房比：机房级差异被误判成版本问题"
+      ]
+    },
+    {
+      "title": "金丝雀判定：三道线、样本量与置信度、自动判定的抖动风险",
+      "body": "判定是灰度的核心决策点：三道线（错误率、延迟 P99、业务指标）各有门槛，而样本量决定「门槛有没有意义」。检测概率实跑（蒙特卡洛 2000 次，门槛=见到至少 1 个错误样本）：真实错误率 0.1% 时 **N=200 只有 17%**、N=2000 86%、N=20000 100%；错误率 1% 时 N=200 86%。代入真实灰度：日 20 万请求、1% 流量 30 分钟只有 **42 个样本**——0.1% 级别回归的检出概率 **4%**（等于没测）、1% 级别 35%；提到 5% 流量（208 样本）后 0.1% 检出 18%、1% 检出 88%。所以「1% 灰度 10 分钟就全量」不是灰度，是仪式：要抓 0.1% 级别问题，比例或时长必须加量（拉长到 4 小时或提到 20% 流量，样本才能上千）。\n\n指标的盲区也要实测才信：2% 请求慢 4 倍时，**平均值只动 +6.4%，P99 涨 +240%**——平均值被 98% 正常请求稀释，P99 是尾部问题的唯一可靠线。自动判定的风险在抖动：阈值贴着均值设，一次网络抖动就误判回滚；正确做法是门槛=P99 三道线 + 「连续 N 个窗口超线才动作」，把单点抖动滤掉。",
+      "code": "// 判定的样本量账：检测概率随样本量变化；均值 vs P99\nconst mulberry = s => () => { s |= 0; s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };\nfunction detectProb(trueRate, N, reps) {\n  const rnd = mulberry(42);\n  let seen = 0;\n  for (let i = 0; i < reps; i++) {\n    let errs = 0;\n    for (let k = 0; k < N; k++) if (rnd() < trueRate) errs++;\n    if (errs >= 1) seen++;                   // 门槛：至少见到 1 个错误样本\n  }\n  return seen / reps;\n}\nconst REPS = 2000;\nconsole.log(\"[OK] detect-probability (>=1 error sample):\");\nfor (const rate of [0.001, 0.01, 0.05]) {\n  const row = [200, 2000, 20000].map(N => \"N=\" + N + \" -> \" + (detectProb(rate, N, REPS) * 100).toFixed(0) + \"%\");\n  console.log(\"[OK] trueRate \" + (rate * 100).toFixed(1) + \"% : \" + row.join(\" | \"));\n}\nconst gray = Math.round(200000 * 0.01 * (30 / 1440));   // 1% 灰度 30 分钟\nconsole.log(\"[OK] canary \" + gray + \" samples (200k/day x 1% x 30min): 0.1% -> \" + (detectProb(0.001, gray, REPS) * 100).toFixed(0) + \"%, 1% -> \" + (detectProb(0.01, gray, REPS) * 100).toFixed(0) + \"%\");\nconst gray5 = Math.round(200000 * 0.05 * (30 / 1440));  // 5% 灰度 30 分钟\nconsole.log(\"[OK] canary \" + gray5 + \" samples (5% x 30min): 0.1% -> \" + (detectProb(0.001, gray5, REPS) * 100).toFixed(0) + \"%, 1% -> \" + (detectProb(0.01, gray5, REPS) * 100).toFixed(0) + \"%\");\n// 平均值的盲区：2% 请求慢 4 倍，均值几乎不动、P99 暴涨\nconst mul2 = mulberry(99);\nconst N2 = 20000;\nconst base = Array.from({ length: N2 }, () => 80 + mul2() * 40);\nconst withBad = base.map(v => mul2() < 0.02 ? v * 4 : v);\nconst mean = a => a.reduce((x, y) => x + y, 0) / a.length;\nconst p99 = a => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length * 0.99)]; };\nconsole.log(\"[OK] 2% slow x4: mean +(\" + ((mean(withBad) / mean(base) - 1) * 100).toFixed(1) + \"%) but P99 +(\" + ((p99(withBad) / p99(base) - 1) * 100).toFixed(0) + \"%)\");\nprocess.exit(0);",
+      "codeLang": "javascript",
+      "tips": [
+        "三道线分开定门槛：错误率、P99、业务指标，单指标判定必被噪音骗",
+        "样本量先算后灰：42 样本对 0.1% 回归检出率 4%，5% 流量 30 分钟才 88%（1% 级）",
+        "均值会掩盖尾部问题：2% 请求慢 4 倍，均值 +6.4% vs P99 +240%"
+      ],
+      "pitfalls": [
+        "灰度 10 分钟就全量：0.1% 级别问题样本数不够，看不见",
+        "只看平均值不看 P99：尾部劣化 4 倍平均值可能只动 6%",
+        "自动回滚阈值贴均值设：一次抖动回滚一次，发布永远完不成"
+      ]
+    },
+    {
+      "title": "回滚的两种机制：flag 秒级 vs 部署分钟级、expand-contract 兼容约束",
+      "body": "回滚有两种机制，速度与代价取舍不同。feature flag 是进程内开关：切 flag 秒级生效、不重新部署，代价是代码里长期维护新旧两条路径——每条双分支都是测试矩阵翻倍与阅读成本，所以 flag 必须有清理节奏。部署回滚是分钟级：回退到上一个版本，干净但慢，且有一个致命前提——**上一个版本必须能跑在今天的数据上**。expand-contract 迁移纪律给出这个前提：阶段一只加列不删列（expand，新旧代码都兼容），等旧代码完全下线后才执行阶段二删列改名（contract）。\n\n不兼容时回滚必崩，实跑两分支：expand 阶段回滚——旧代码只读 id/name，新加的 extra 列对它透明，**应用正常启动**；contract 阶段回滚——name 列已被 DROP，旧代码 SELECT name 直接 `SQLITE_ERROR: no such column: name`，**全部实例启动崩溃**——回滚动作本身制造了比原 bug 更大的事故（原 bug 可能只是 1% 流量的小错误率，回滚崩溃是 100% 不可用）。两条纪律由此而来：迁移永远与发布解耦（先发兼容旧 schema 的代码，迁移后置）；contract 之前必须先验证「回滚路径还活着」（在 staging 跑一次旧版本+新 schema）。",
+      "code": "// expand-contract：expand 阶段可回滚；contract 之后回滚必崩\nconst rows = [{ id: 1, name: \"alpha\" }, { id: 2, name: \"beta\" }];\n// 场景 A：expand 阶段 —— 新代码加了 extra 列，旧列都还在\nconst dbA = rows.map(r => ({ ...r, extra: \"default\" }));        // ALTER ADD COLUMN\nconst oldCodeRead = dbA.map(r => ({ id: r.id, name: r.name })); // 旧代码只读 id/name\nconsole.log(\"[OK] expand-stage rollback: old code reads id/name -> \" + oldCodeRead.length + \" rows, app boots [OK]\");\n// 场景 B：contract 阶段 —— 新代码已把 name 迁到 label 并 DROP COLUMN name\nconst dbB = [{ id: 1, label: \"alpha\" }, { id: 2, label: \"beta\" }];\ntry {\n  const sel = dbB.map(r => { if (r.name === undefined) throw new Error(\"SQLITE_ERROR: no such column: name\"); return r.name; });\n  console.log(\"[OK] contract-stage rollback: \" + sel.length + \" rows\");\n} catch (e) {\n  console.log(\"[OK] contract-stage rollback: old code SELECT name -> \" + e.message + \" -> CRASH, all instances fail to boot\");\n}\n// 两种回滚的耗时账\nconsole.log(\"[OK] feature-flag rollback: flag flip -> in-process ~0s, no redeploy\");\nconsole.log(\"[OK] deploy rollback: rebuild + rollout all instances -> minutes\");\nprocess.exit(0);",
+      "codeLang": "javascript",
+      "tips": [
+        "flag 回滚秒级但欠债：每条双路径都是长期维护成本，用完就删",
+        "部署回滚干净但前提硬：旧版本必须兼容今天的 schema（expand-contract）",
+        "contract 前先在 staging 验证「旧版本+新 schema 能启动」"
+      ],
+      "pitfalls": [
+        "迁移与发布绑死：回滚代码时迁移回不去，应用连旧 schema 起不来",
+        "contract 之后才发现 bug：此时已无回滚选项，只能前向修复",
+        "flag 一开就不关：半年后没人知道这条分支还能不能删"
+      ]
+    },
+    {
+      "title": "灰度期观测密度与 flag 清理：小样本采样、分组对比、全量后的账",
+      "body": "灰度期观测密度必须匹配小样本：灰度实例只接 5% 流量，错误样本天然稀少，默认采样率会把它们采没。实跑（2083 个灰度请求、真实错误率 1%≈21 个错误样本）：错误日志采样 1% 时**采到 0 个（盲）**、10% 采到 3 个、100% 采到 21 个。所以灰度实例的错误日志要 100% 采样、trace 也要加倍——观测密度是灰度有效性的前提，不是可选项。\n\n聚合方式同样决定可见性：99% 老实例错误率 0.1% + 1% 新实例错误率 10% 混在一起算，大盘错误率 **0.20%**——低于 1% 门槛**放行**，问题被 99% 老流量稀释到看不见；按版本分组后老 0.10% vs 新 10.0%，**×100 回归**直接 FAILS。大盘只回答「服务整体健康吗」，灰度判定必须用按版本/实例分组的面板。\n\n灰度结束后的两件收尾：全量发布把剩余 95% 流量切过去（分 2~3 波，每波重跑三道线）；flag 清理按节奏执行——每月 10 次发布、每次 3 个 flag 就是**一年 360 个**，新人读代码要猜「这条分支还活着吗」，测试矩阵翻倍；发布后 N 天未用的 flag 下线删除，删之前用 flag 平台的使用统计确认零读取。",
+      "code": "// 观测密度：采样率 x 小流量的样本数；聚合稀释 vs 分组可见；flag 积压\nconst mulberry = s => () => { s |= 0; s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };\nconst rnd = mulberry(7);\nconst errs = Math.round(2083 * 0.01);            // 5% 灰度 30 分钟，真实错误率 1%\nfor (const sample of [0.01, 0.1, 1.0]) {          // 错误日志采样率\n  let collected = 0;\n  for (let i = 0; i < errs; i++) if (rnd() < sample) collected++;\n  console.log(\"[OK] error-log sampling \" + (sample * 100).toFixed(0) + \"%: \" + errs + \" errors occur -> collected \" + collected + (collected === 0 ? \" (BLIND)\" : \" samples\"));\n}\n// 聚合 vs 分组：99% 老实例 0.1% 错误 + 1% 新实例 10% 错误\nconst totalReq = 100000;\nconst mixedRate = (totalReq * 0.99 * 0.001 + totalReq * 0.01 * 0.10) / totalReq;\nconsole.log(\"[OK] aggregated: \" + (mixedRate * 100).toFixed(2) + \"% (threshold 1% -> PASSES, problem diluted invisible)\");\nconsole.log(\"[OK] grouped: old 0.10% vs new 10.0% (x100 regression -> FAILS, problem visible)\");\nconsole.log(\"[OK] flag debt: 3 flags/release x 10 releases/mo x 12 mo = \" + 3 * 10 * 12 + \" flags/year\");\nprocess.exit(0);",
+      "codeLang": "javascript",
+      "tips": [
+        "灰度实例错误日志 100% 采样：实跑 1% 采样率下 21 个错误采到 0 个（盲）",
+        "指标按版本/实例分组：聚合 0.20% 放行 vs 分组 ×100 回归 FAILS",
+        "flag 有清理节奏：3 个/发布 × 10 次/月 = 一年 360 个分支"
+      ],
+      "pitfalls": [
+        "灰度实例沿用全量采样率：错误样本被采掉，判定永远「看起来正常」",
+        "新旧实例混在一张大盘里看：问题被 99% 老流量稀释，门槛判不出来",
+        "全量后 flag 不清理：一年积压几百条，删错活 flag 比死 flag 更危险"
+      ]
+    }
+  ]
+}

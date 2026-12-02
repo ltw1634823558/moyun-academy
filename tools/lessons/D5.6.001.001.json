@@ -1,0 +1,96 @@
+{
+  "id": "D5.6.001.001",
+  "title": "Spring IoC 与 DI",
+  "sections": [
+    {
+      "no": 1,
+      "title": "概念：Spring IoC 与 DI 是什么、由哪几部分组成",
+      "body": "① 可判定后果。学完本节能对任意一个类做出三个可检查的判定。判定一：依赖是容器给的还是自己 new 的——看构造器，构造参数里出现其他业务类型就是构造注入，构造器为空而字段上标 @Autowired 就是字段注入，两种写法一眼可辨。判定二：这个类在单元测试里能否不碰真实依赖——依赖从构造参数进来就能传假实现，写死在字段初始化或构造器里就不能，第 5 节有实测对照。判定三：给一段报错能反推是哪一环——启动第一毫秒抛 BeanCurrentlyInCreationException，是构造注入的环撞在创建链上；启动全绿而第一次请求 NPE，多半是字段注入叠加懒加载把问题推迟到了请求线程，第 3 节实测复现。三个判定合起来意味着：能在写代码当天预判写测试那天的结算结果，而不是到结算日才发现欠债。\n\n② 最小构成。IoC 容器拆到最小是三块：登记表，记下每个类型怎么建，Spring 里对应 BeanDefinition 注册表；创建与装配流程，实例化、给字段补依赖、初始化、进缓存，对应 AbstractBeanFactory 的 doGetBean 主干；取用入口 getBean。第 2 节会用不到 50 行纯 JDK 代码把这三块全部实现并实跑通过。DI 不是与 IoC 并列的另一个机制，而是第二块里给字段补依赖那一步的手段：容器建 A 时发现 A 需要 B，先把 B 备好再塞进 A。分界一句话：IoC 是把创建与装配权从业务代码移交给容器的决定，DI 是移交之后容器执行装配的具体动作。\n\n③ 边界。容器的权力止于它自己创建的对象：凡是手动 new 出来的实例，字段注入、AOP 增强、作用域缓存、生命周期回调全部不生效，第 2 节实测第 3 行与第 5 节实测第 1 行都是证据。由此推出容器不负责的事：你 new 出来的子树的装配、MVC 路由匹配、配置加解密。另一条常被混淆的边界：IoC 容器不等于依赖倒置原则。DIP 要求依赖抽象而非实现，是设计层面的约束；构造注入加接口参数能同时满足两者，字段注入只满足了 IoC 这一层，依赖照样可以指向具体实现类。记牢这两条边界，就不会出现用了 Spring 就以为万事大吉的误判。\n\n④ 最小例子（具体数字）。三个类：OrderController、OrderService、OrderDao，依赖链 Controller 指向 Service、Service 指向 Dao。手写装配要在 Controller 里写 new OrderService(new OrderDao())，装配代码散落在调用方，Dao 构造签名一改牵连 1 处调用点；容器版三个类标 @Component，装配代码 0 行，同样的签名修改牵连 0 处调用点。四个实跑数字贯穿全篇：单例 OrderService 两次 getBean 是同一实例，== 为 true（第 4 节）；prototype 购物车两次 getBean 是不同实例，== 为 false（第 4 节）；手动 new 的 OrderService 调用即 NPE（第 2 节）；构造注入的环启动即 FAIL，字段注入的环可以拖到第一次请求才 NPE（第 3 节）。这四个数字就是本知识点的全部骨架。",
+      "tips": [
+        "判定注入方式只看构造器：参数里有依赖就是构造注入，空构造器加字段 @Autowired 就是字段注入，没有第三种肉眼判据。",
+        "用数字验收理解：手写装配改签名牵连 1 处调用点、容器装配牵连 0 处；单例两次获取 ==true、原型两次获取 ==false。",
+        "IoC 与 DI 的关系记一句话：IoC 是移交创建与装配权的决定，DI 是移交后容器执行装配的动作。"
+      ],
+      "pitfalls": [
+        "给类标了 @Component 却仍手动 new 它：容器那份被注入，你手里这份字段全为 null，两个对象状态从此不同步（第 2 节实测）。",
+        "把容器理解成对象仓库而丢掉装配职责：没有递归注入步骤的 Map 缓存不是容器，只是注册表。",
+        "以为引入 Spring 就自动获得依赖倒置：字段注入具体实现类型照样违反 DIP，容器只解决谁创建，不解决依赖谁。"
+      ]
+    },
+    {
+      "no": 2,
+      "title": "机制一：50 行手写最小 IoC 容器——登记、反射实例化、字段注入实跑",
+      "body": "容器没有魔法，骨架是两个 Map 加一段递归。第一个 Map 是登记表 suppliers：类型到创建策略的映射，默认策略就是反射 type.getDeclaredConstructor().newInstance()，Spring 里这一层叫 BeanDefinition。第二个 Map 是缓存 cache：类型到建好的成品，Spring 里对应 singletonObjects。getBean 流程固定四步：查缓存、未命中就按登记表反射实例化、扫描本类字段见到 @Autowired 就递归 getBean 拿到依赖再 setAccessible 赋值、把成品放进缓存。Spring 的 doGetBean 就是这个骨架的工业版，多出来的是三级缓存、BeanPostProcessor 扩展点与生命周期回调，主干完全一致。\n\n下面是实跑结果（JDK21 单文件直跑，完整代码 50 行附在本节末尾，容器核心就是 register 与 getBean 两个方法约 20 行）：\n\n```text\n[1] 装配结果 -> order-7\n[2] 两次获取同一实例 -> true\n[3] 手动 new 未走容器 -> FAIL NullPointerException\n```\n\n三行输出对应三个结论。第 1 行：容器反射建出 OrderService、把 OrderDao 注入 dao 字段之后，name(7) 沿依赖链打通返回 order-7，装配这个词落到实处就是那次 f.set(bean, getBean(字段类型))。第 2 行：第二次 getBean 命中缓存返回同一对象，这就是 singleton 作用域的本质，第 4 节展开。第 3 行最关键：手动 new 出来的 OrderService 调用 name(7) 直接 NPE，因为 @Autowired 字段的赋值只发生在容器创建流程里，绕过容器就没人替你赋值。工程里大量启动正常、一调用就 NPE 的事故，根因都是这一行：对象是自己 new 的，注入从未发生。\n\n看穿骨架还有两个直接收益。其一，注入发生在实例化之后、初始化之前，所以构造器里读 @Autowired 字段必为 null，这个结论不用背，是四步流程顺序的必然推论。其二，getBean 是递归的，依赖的依赖也归容器管，把对象图交给容器是字面意义；反过来，从任何一环开始你手动 new，那一环往下的子树就整体脱离容器语义。\n\n```java\nimport java.lang.annotation.Retention;\nimport java.lang.annotation.RetentionPolicy;\nimport java.lang.reflect.Field;\nimport java.util.HashMap;\nimport java.util.Map;\nimport java.util.function.Supplier;\n\npublic class MiniContainer {\n    @Retention(RetentionPolicy.RUNTIME)\n    @interface Autowired {}\n\n    static class OrderDao { String find(int id) { return \"order-\" + id; } }\n    static class OrderService { @Autowired OrderDao dao; String name(int id) { return dao.find(id); } }\n\n    final Map<Class<?>, Supplier<Object>> suppliers = new HashMap<>();   // 登记表: 类型 -> 创建策略\n    final Map<Class<?>, Object> cache = new HashMap<>();                 // 缓存: 类型 -> 成品单例\n\n    <T> void register(Class<T> type) {                                   // 默认创建策略 = 反射实例化\n        suppliers.put(type, () -> {\n            try { return type.getDeclaredConstructor().newInstance(); }\n            catch (Exception e) { throw new RuntimeException(e); }\n        });\n    }\n\n    @SuppressWarnings(\"unchecked\")\n    <T> T getBean(Class<T> type) {\n        if (cache.containsKey(type)) return (T) cache.get(type);        // 1. 查缓存\n        T bean = (T) suppliers.get(type).get();                          // 2. 反射实例化\n        for (Field f : type.getDeclaredFields()) {                       // 3. 递归注入\n            if (f.isAnnotationPresent(Autowired.class)) {\n                f.setAccessible(true);\n                try { f.set(bean, getBean(f.getType())); }\n                catch (IllegalAccessException e) { throw new RuntimeException(e); }\n            }\n        }\n        cache.put(type, bean);                                           // 4. 进缓存\n        return bean;\n    }\n\n    public static void main(String[] args) {\n        MiniContainer c = new MiniContainer();\n        c.register(OrderService.class);\n        c.register(OrderDao.class);\n        OrderService s = c.getBean(OrderService.class);\n        System.out.println(\"[1] 装配结果 -> \" + s.name(7));\n        System.out.println(\"[2] 两次获取同一实例 -> \" + (c.getBean(OrderService.class) == s));\n        try { new OrderService().name(7); System.out.println(\"[3] 手动 new -> [OK] ?!\"); }\n        catch (NullPointerException e) { System.out.println(\"[3] 手动 new 未走容器 -> FAIL NullPointerException\"); }\n    }\n}\n```",
+      "tips": [
+        "四步流程背下来：查缓存、反射实例化、递归注入、进缓存；Spring 报错先往四步上套，先定位到步，再定位到 Bean。",
+        "反射注入私有字段必须先 setAccessible(true)，否则直接 IllegalAccessException，这是手写容器的第一个坑。",
+        "读 Spring 源码按图索骥：getSingleton 对应查缓存，createBeanInstance 对应反射实例化，populateBean 对应注入，addSingleton 对应进缓存。"
+      ],
+      "pitfalls": [
+        "手动 new 带 @Autowired 字段的类，字段必为 null，第一次调用 NPE（本节实测第 3 行），与 Spring 版本无关。",
+        "在字段注入类的构造器里使用该字段：构造先于注入，必 NPE；初始化逻辑应放 @PostConstruct 或改用构造注入。",
+        "别把 50 行最小容器当生产方案：它没有循环检测、生命周期与代理增强，只用于看穿原理。"
+      ]
+    },
+    {
+      "no": 3,
+      "title": "机制二：三种注入方式与循环依赖——报错时机就是鉴别证据",
+      "body": "三种注入方式各一句话定位。构造注入：依赖是构造参数，对象出生那一刻依赖全部就位，字段可以 final，测试直接传假实现，代价是参数多时构造器显长。字段注入：对象先出生、依赖后补，代码最短，代价是缺依赖这件事在构造期完全不可见，测试只能靠反射塞值。setter 注入：适合可重配的可选依赖，平时用得最少，对象长期处于依赖可被换掉的可变状态。\n\n循环依赖的报错时机由一个事实决定：依赖在构造之前到位，还是构造之后补上。构造注入的环，建 A 必须先有 B，建 B 必须先有 A，创建链在构造阶段闭合，容器靠正在创建集合发现重复进入，启动 refresh 第一毫秒就抛 BeanCurrentlyInCreationException。字段注入的环，两个构造器早已正常结束，赋值发生在注入阶段，容器可以先把半成品引用递过去，这就是 Spring 三级缓存做的事，所以在旧默认 allow-circular-references=true 下启动不报错。危险组合是字段注入的环再叠加懒加载：生产为提速常配 spring.main.lazy-initialization=true，启动期一个 Bean 都不实例化，环检查彻底失去触发条件，启动全绿；第一次请求才触发创建链，取依赖动作落在拿不到就返回 null 的入口上，下一行就是 NPE。\n\n下面实跑同一对环 Order 与 Inventory 的两种注入方式（JDK21 单文件直跑，约 50 行复刻 Spring 的三个语义：正在创建集合、懒加载启动期零实例化、getIfAvailable 拿不到返回 null）：\n\n```text\n[1] 构造注入环 -> 启动阶段 FAIL: BeanCurrentlyInCreationException: order\n[2] 启动 refresh 完成, 已实例化 bean = 0\n[2] 请求1 GET /orders/7 -> FAIL NullPointerException\n[2] 请求2 GET /orders/7 -> FAIL NullPointerException\n```\n\n第 1 组：环在启动阶段 FAIL，问题死在部署流水线里，修复成本最低——这正是 Spring Boot 2.6+ 把 allow-circular-references 默认改为 false、官方推荐构造注入的机制性理由：让环在启动即死，而不是潜伏。第 2 组就是本节立此存照的真实错误（第 6 节复盘）：启动 0 个 Bean、全绿，两次请求全部 NPE；而且 NPE 栈顶在取依赖那一行，离配环的类隔了一层，第一直觉是查空指针笔误，实际要查的是 Bean 关系图。鉴别口诀：环在构造参数里，启动必炸；环在字段上，要么被三级缓存悄悄接住，要么被懒加载拖到第一次请求。\n\n```java\nimport java.util.*;\nimport java.util.function.Function;\n\npublic class CycleTiming {\n    static final Set<String> building = new HashSet<>();   // 复刻 Spring 的\"正在创建\"集合\n\n    static Object ctorBean(String name, Function<String, Object> make) {   // 构造注入语义\n        if (!building.add(name))                                           // 重复进入 -> 环\n            throw new IllegalStateException(\"BeanCurrentlyInCreationException: \" + name);\n        try { return make.apply(name); } finally { building.remove(name); }\n    }\n\n    static final Map<String, Object> cache = new HashMap<>();              // 懒加载: 启动期为空\n    static final Set<String> creating = new HashSet<>();\n\n    static Object getIfAvailable(String name) {                            // 拿不到就返回 null 的入口\n        return creating.contains(name) ? null : getBean(name);\n    }\n\n    static Object getBean(String name) {\n        if (cache.containsKey(name)) return cache.get(name);\n        creating.add(name);\n        try {\n            Object bean = \"order\".equals(name) ? new Order() : new Inventory();\n            if (bean instanceof Order o) o.init();\n            if (bean instanceof Inventory i) i.init();\n            cache.put(name, bean);\n        } finally { creating.remove(name); }\n        return cache.get(name);\n    }\n\n    static class Order {\n        Inventory inv;                                                     // 字段注入: 构造之后才赋值\n        String get(int id) { return \"order-\" + id; }\n        void init() { inv = (Inventory) getBean(\"inventory\"); inv.check(7); }   // 初始化就要用对方\n    }\n\n    static class Inventory {\n        String check(int id) { return \"check:\" + ((Order) getIfAvailable(\"order\")).get(id); }\n        void init() { }\n    }\n\n    public static void main(String[] args) {\n        try {\n            ctorBean(\"order\", n -> ctorBean(\"inventory\", m -> ctorBean(\"order\", x -> new Object())));\n            System.out.println(\"[1] 构造注入环 -> [OK] ?!\");\n        } catch (IllegalStateException e) {\n            System.out.println(\"[1] 构造注入环 -> 启动阶段 FAIL: \" + e.getMessage());\n        }\n        System.out.println(\"[2] 启动 refresh 完成, 已实例化 bean = \" + cache.size());\n        for (int req = 1; req <= 2; req++) {\n            try {\n                System.out.println(\"[2] 请求\" + req + \" GET /orders/7 -> \" + ((Order) getBean(\"order\")).get(7));\n            } catch (NullPointerException e) {\n                System.out.println(\"[2] 请求\" + req + \" GET /orders/7 -> FAIL NullPointerException\");\n            }\n        }\n    }\n}\n```",
+      "tips": [
+        "鉴别环的暴露时机只看一处：依赖是否出现在构造参数里。在，启动必炸；不在，要么被缓存接住，要么被懒加载推迟到请求。",
+        "团队开了 lazy-initialization 的，排查循环依赖别盯启动日志，去第一次请求的错误日志里找。",
+        "测试成本排序：构造注入零反射直接传 mock；字段注入要反射塞字段，字段一改名测试就静默失联。"
+      ],
+      "pitfalls": [
+        "字段注入的环被 allow-circular-references=true 接住不等于安全：递过去的是未完成注入的半成品引用，AOP 代理与 @PostConstruct 的时序变成隐式契约。",
+        "构造注入遇环不要条件反射加 @Lazy：代理只是把报错推迟到第一次调用，根因是职责划分，先考虑拆出第三个类。",
+        "用 setter 承载必选依赖：对象存在依赖尚未注完就被调用的窗口，并发下会读到半初始化状态。"
+      ]
+    },
+    {
+      "no": 4,
+      "title": "机制三：作用域实测——singleton 同一实例、prototype 每次新建、错配即串号",
+      "body": "作用域只决定一件事：getBean 要不要查缓存。singleton 是默认值：查缓存，命中即返回同一实例，无状态服务类用它最安全；prototype：跳过缓存，每次走创建策略拿新实例，适合持有每请求、每用户可变状态的对象。实测数字（第 4 节实验）：singleton 两次获取 == 为 true，prototype 两次获取 == 为 false，一真一假就是两种作用域的全部行为差异。\n\n事故出在组合方向上。singleton 的 CartService 在创建那一刻被注入一个 prototype 的 Cart：注入动作只发生这一次，之后所有请求拿到的都是同一个 Cart。实测：用户 1001 加购 iphone、用户 2002 加购 pad，两次各自的加购落进同一个 List，size 为 2，串号实锤。这就是真实错误二（第 6 节复盘）：prototype 的语义只在从容器获取那一刻成立，字段注入把获取一次伪装成了拥有一个。修复三选一并可用数字验证：给 CartService 注入 ObjectProvider，每次 getObject 拿新的，修复后两次获取 Cart == 为 false 且两份 List 互不可见；或用 @Lookup 让容器重写抽象方法；或 Web 场景把 Cart 改为 request 作用域加代理。反方向 prototype 依赖 singleton 没有问题：每个新 Cart 拿到的都是同一个共享 Service，方向不要记反。\n\n下面实跑（JDK21 单文件直跑）：\n\n```text\n[1] singleton 两次获取同一实例 -> true\n[2] prototype 两次获取新实例 -> true\n[3] singleton 引用 prototype -> 车内商品数=2 -> FAIL 串号(1001 与 2002 同车)\n```\n\n```java\nimport java.util.*;\nimport java.util.function.Supplier;\n\npublic class ScopeDemo {\n    static class Cart { final List<String> items = new ArrayList<>(); }    // prototype 语义: 每用户一份\n    static class CartService { Cart cart; }                                // singleton\n\n    static final Map<String, Supplier<Object>> defs = new HashMap<>();     // 登记表\n    static final Map<String, Object> singletonCache = new HashMap<>();     // 只对 singleton 生效\n\n    static Object getBean(String name) {\n        if (\"cartService\".equals(name) && singletonCache.containsKey(name))\n            return singletonCache.get(name);                               // singleton: 查缓存\n        Object bean = defs.get(name).get();                                // prototype: 每次新建\n        if (\"cartService\".equals(name)) singletonCache.put(name, bean);\n        return bean;\n    }\n\n    public static void main(String[] args) {\n        defs.put(\"cart\", Cart::new);\n        defs.put(\"cartService\", CartService::new);\n\n        Object s1 = getBean(\"cartService\"), s2 = getBean(\"cartService\");\n        System.out.println(\"[1] singleton 两次获取同一实例 -> \" + (s1 == s2));\n\n        Object p1 = getBean(\"cart\"), p2 = getBean(\"cart\");\n        System.out.println(\"[2] prototype 两次获取新实例 -> \" + (p1 != p2));\n\n        CartService svc = (CartService) getBean(\"cartService\");\n        svc.cart = (Cart) getBean(\"cart\");                                 // 创建时注入一次, 之后不再变\n        svc.cart.items.add(\"user1001-iphone\");                             // 用户1001 加购\n        ((CartService) getBean(\"cartService\")).cart.items.add(\"user2002-pad\");   // 用户2002 加购\n        Cart same = ((CartService) getBean(\"cartService\")).cart;\n        System.out.println(\"[3] singleton 引用 prototype -> 车内商品数=\" + same.items.size()\n                + \" -> \" + (same.items.size() == 2 ? \"FAIL 串号(1001 与 2002 同车)\" : \"[OK] 隔离\"));\n    }\n}\n```",
+      "tips": [
+        "选型判据一句话：对象有每请求或每用户的可变状态就用 prototype 且每次显式获取；无状态就用 singleton。",
+        "singleton 引用 prototype 的标准修法是 ObjectProvider：把获取推迟到每次使用，而不是在创建时固定一个实例。",
+        "串号类 bug 的指纹：与并发量无强相关、单测复现不了（单测只造一个用户）、偶发出现——先查作用域方向，再查锁。"
+      ],
+      "pitfalls": [
+        "方向别记反：prototype 依赖 singleton 安全，singleton 依赖 prototype 串号；字段注入让错误方向毫无编译期提示。",
+        "prototype 的销毁回调容器不负责：@PreDestroy 不随请求结束触发，持有连接或文件句柄的 prototype 会泄漏。",
+        "给带状态的类沿用默认 singleton 是串号事故第一大来源：这个默认值是为无状态服务类设计的。"
+      ]
+    },
+    {
+      "no": 5,
+      "title": "机制四：手动 new 与容器管理的测试差异——一行 new 决定 mock 有没有入口",
+      "body": "从测试视角看容器，它的核心价值是把创建从使用里剥离：依赖从构造参数进来，测试时把假实现塞进去就完成全部替换，不需要 Spring、不需要数据库。手动 new 的类把创建焊死在构造器里：this.repo = new DbPriceRepo()，测试想换内存实现，唯一入口是改生产代码。实测对照（第 5 节实验，JDK21 直跑）：手动 new 版调用 total 即 FAIL，因为真实现连不上数据库，且没有任何替换入口；接口注入版构造传一个 lambda 假实现，固定单价 100，total 返回 200 全部通过——全程没起 Spring 上下文、没碰真实现，单测毫秒级完成。\n\n```text\n[1] 手动 new 版 -> FAIL 连接数据库失败(替换依赖无入口)\n[2] 接口注入 + lambda mock -> total=200 -> [OK](未启动 Spring, 未连真库)\n```\n\n判定标准一句话：业务类里出现 new 具体实现，测试不可替换；依赖从构造参数进来，测试可替换。这也是真实错误三（第 6 节复盘）：它不在写代码当天报错，只在写测试或换数据源那天结算，距离案发往往隔着几十个提交。与第 2 节呼应：容器管理的类在单测里同样不依赖容器——构造注入的类测试时直接 new 并传 mock，这正是容器负责装配、测试负责替换的分工。反过来说，一个类如果只有起完整 Spring 上下文才能测，即字段注入加 @SpringBootTest，说明依赖没有被真正解耦：测试慢只是症状，不可替换才是病根。\n\n```java\npublic class MockDemo {\n    interface PriceRepo { int price(String sku); }\n\n    static class DbPriceRepo implements PriceRepo {                        // 真实现: 单测环境连不上库\n        public int price(String sku) { throw new RuntimeException(\"连接数据库失败\"); }\n    }\n\n    static class PriceServiceBad {                                         // 构造器里自己 new 依赖\n        private final PriceRepo repo = new DbPriceRepo();\n        int total(String sku, int n) { return repo.price(sku) * n; }\n    }\n\n    static class PriceServiceGood {                                        // 依赖从构造参数进来\n        private final PriceRepo repo;\n        PriceServiceGood(PriceRepo repo) { this.repo = repo; }\n        int total(String sku, int n) { return repo.price(sku) * n; }\n    }\n\n    public static void main(String[] args) {\n        try {\n            new PriceServiceBad().total(\"iphone\", 2);\n            System.out.println(\"[1] 手动 new 版 -> [OK] ?!\");\n        } catch (RuntimeException e) {\n            System.out.println(\"[1] 手动 new 版 -> FAIL \" + e.getMessage() + \"(替换依赖无入口)\");\n        }\n        PriceRepo fake = sku -> 100;                                       // mock: 不碰真实现\n        int total = new PriceServiceGood(fake).total(\"iphone\", 2);\n        System.out.println(\"[2] 接口注入 + lambda mock -> total=\" + total\n                + \" -> \" + (total == 200 ? \"[OK](未启动 Spring, 未连真库)\" : \"FAIL\"));\n    }\n}\n```",
+      "tips": [
+        "业务类构造器只收接口或抽象类型，实现类的选择权交给容器扫描注册，或交给测试传假实现。",
+        "mock 通过的验收标准：测试类没有 @SpringBootTest、不起上下文、毫秒级跑完；起了上下文说明解耦是假的。",
+        "字段注入的类要 mock 只能反射塞字段：能用但脆，字段改名后测试从编译错误退化为运行时静默失败。"
+      ],
+      "pitfalls": [
+        "先 new 用着以后再改注入基本不会发生：new 会沿调用链繁殖，最后每一层的测试都要还债。",
+        "在 @Bean 方法里 new 出的业务对象，其内部依赖仍是手写的：容器只接管返回值本身，注入与代理对它的内部子树全部失效。",
+        "用 new 绕开循环依赖：环消失了，但对象图分裂成容器一份、手写一份，两边状态从此不同步。"
+      ]
+    },
+    {
+      "no": 6,
+      "title": "错误复盘：三个高频真实错误的形态、实跑数据与成灾原因",
+      "body": "错误一：字段注入的循环依赖，启动不报错，请求时才 NPE。形态：为提速开启懒加载，两个 Service 互相注入，或一方用 ObjectProvider 取对方；启动 refresh 完成、已实例化 bean 为 0，本地与 CI 全绿；上线后第一个请求 NPE，栈顶在取依赖那一行而不是配环的类。实跑数据（第 3 节实验第 2 组）：启动 0 个 Bean，请求 1 与请求 2 均 FAIL NullPointerException。为什么容易发生：启动期没有对象创建，环检查没有触发条件，所以本地与 CI 全部绿灯；字段注入让编译器与 IDE 都无法提示这个依赖可能拿不到；NPE 栈顶离根因隔一层，第一直觉是修空指针那一行，而不是查 Bean 关系图。防法：依赖走构造注入，配合 Spring Boot 2.6+ 默认 allow-circular-references=false，让环在启动第一毫秒就 FAIL，即第 3 节实验第 1 组的实测行为。\n\n错误二：singleton 持有 prototype Bean，所有请求共用同一实例。形态：CartService 是 singleton，字段注入 prototype 的 Cart，注入只在 Service 创建时发生一次；用户 1001 与用户 2002 的商品落进同一个 List。实跑数据（第 4 节实验第 3 组）：车内商品数为 2，FAIL 串号。为什么容易发生：prototype 的语义只在从容器获取那一刻成立，而注入天然只发生一次；字段注入把获取一次伪装成拥有一个，全程无编译期提示；串号现象与并发量无强相关，常被误判成并发问题去加锁，越修越偏。防法：注入 ObjectProvider 或用 @Lookup，每次显式获取，修复后两次获取 Cart 是不同实例、两份购物车互不可见。\n\n错误三：构造函数里 new 依赖，测试无法替换。形态：PriceService 构造器里 this.repo = new DbPriceRepo()，写单测想换内存实现时没有任何入口。实跑数据（第 5 节实验）：第 1 组调用即 FAIL 连接数据库失败，替换无门；第 2 组对照，接口注入加 lambda mock，total 为 200 全部通过，未起 Spring、未连真库。为什么容易发生：写的时候最快，连 @Autowired 都不用；报错不在当天，结算日在写测试或换数据源那天，距离案发已隔几十个提交，没人记得当时为什么 new。防法：依赖一律从构造参数进来，实现类的选择权交给容器扫描，测试用假实现替换。\n\n三个错误共享同一根因：依赖的到位时机与问题的暴露时机错位。错误一里依赖在构造之后补、问题在第一次请求暴露；错误二里注入在创建时一次到位、错配在每一次使用暴露；错误三里依赖在构造时焊死、问题在写测试那天暴露。构造注入把两者对齐在对象出生那一刻，报错最早、暴露最真，这就是它值得作为默认选择的机制性理由，而不是风格偏好。把第 2 节的四步容器骨架与这个时机视角合起来看：Spring 的绝大多数装配问题，都能落到哪一步、谁先谁后这两个问题上。",
+      "tips": [
+        "复盘口诀：暴露时机晚于到位时机是设计债；暴露时机早于你的理解，是容器语义没吃透。",
+        "体检三动作：全局搜 new 加 Service 或 Dao 的组合、统计字段 @Autowired 的数量、核对启动配置里 lazy-initialization 与 allow-circular-references 的值。",
+        "code review 固定问题：这个类的依赖，测试里怎么替换掉？答不出具体替换动作就是错误三的前身。"
+      ],
+      "pitfalls": [
+        "只背不要字段注入而不懂时机机制：遇到第三方 starter 的字段注入 Bean 照样踩环，而且说不出理由。",
+        "把错误二当并发问题加锁：锁治不了串号，两次请求读到的仍是同一个对象。",
+        "修完错误一后留下 getIfAvailable 的 null 兜底分支：永不触发的兜底比没有兜底更误导排查。"
+      ]
+    }
+  ]
+}

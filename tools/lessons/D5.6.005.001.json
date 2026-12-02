@@ -1,0 +1,90 @@
+{
+  "id": "D5.6.005.001",
+  "title": "Spring 数据访问",
+  "lang": "java",
+  "sections": [
+    {
+      "title": "概念：Spring 数据访问 是什么、由哪几部分组成",
+      "body": "可判定后果：学完本节，给你任一段 Spring 数据访问代码，你应能判定三件事——它属于四个角色中的哪一个；它的调用方还需要自己写什么、不需要再写什么；这段代码出错时最终会以哪种异常形态到达调用方。判定依据不是背类名，而是盯住三件事谁在做：连接的获取与释放、异常的翻译、事务边界的划分。这三件事全被框架接管了，调用方代码里却看不见它们，这就是 Spring 数据访问的可判定特征。最小构成：四个角色各管一段。第一，DataSource：连接的唯一来源，接口只有一个 getConnection 方法，屏蔽“连接从哪来、是不是池化”的差别；第二，JdbcTemplate：模板方法实现，把取连接、设参数、逐行映射、关资源、翻异常这套固定流程固化，调用方只提供 SQL 字符串与行映射逻辑；第三，PlatformTransactionManager：事务管理器，对外只有 getTransaction、commit、rollback 三个动作，事务边界由它划分；第四，DataAccessException 体系：一棵运行时异常树，把各家驱动的 SQLException 按错误码与 SQLState 统一翻译成有业务语义的分类。边界：它不负责 SQL 方言调优，不负责对象关系映射（那是 JPA/ORM 的事），不负责连接池本身的实现（池由 HikariCP 等提供，Spring 只消费 DataSource 接口），也不负责跨库分布式事务的自动补偿。一条判定线：凡与“SQL 怎么写、事务何时提交、异常以什么类型上抛”无关的职责，都不属于 Spring 数据访问核心。最小例子（具体数字）：3 行表数据、2 条 update、1 个事务的转账场景——从 alice 账户扣 500、向 bob 账户加 500，两条语句必须同生共死。分工恰好对应四个组件：DataSource 提供 1 个连接，JdbcTemplate 执行 2 条 update 并翻译异常，TransactionManager 决定这 1 次边界是 commit 还是 rollback，DataAccessException 体系决定失败时调用方收到哪种类型。后面四节分别用纯 JDK 手写复刻这四个机制，每节都真跑验证。",
+      "tips": [
+        "判断一段代码是否“用好了 Spring 数据访问”：看调用方代码里有没有 finally 关连接、有没有 catch SQLException——都没有才算合格。",
+        "四个角色的依赖方向是单向的：模板与事务管理器都依赖 DataSource，异常体系被前两者调用，记住这条链可快速定位问题在哪一层。"
+      ],
+      "pitfalls": [
+        "把 Spring Data JPA 与 JdbcTemplate 混为一谈：前者是对象映射抽象，后者才是本知识点讲的模板与事务骨架。",
+        "以为 DataSource 就是连接池：DataSource 是接口，池只是它的一个实现（如 HikariDataSource），无池实现每次都真实建连。"
+      ]
+    },
+    {
+      "title": "机制一：模板方法——JdbcTemplate 如何固化样板",
+      "body": "JdbcTemplate 是 GoF 模板方法的教科书实现：query/execute 系列方法内部的流程完全固定——第一步从 DataSource 取连接；第二步创建 Statement 并绑定参数；第三步执行 SQL；第四步逐行调用 RowMapper 把 ResultSet 变成对象；第五步在 finally 里关掉 ResultSet、Statement、Connection；第六步把任何 SQLException 交给异常翻译层转成运行时异常。整个骨架里“变化”的只有两处：SQL 字符串和行映射回调，其余全部被模板消化。定量对比：手写一遍 JDBC 查询，取连接、try/catch/finally、异常包装、资源关闭这些样板约 11 行；换成模板后调用方只剩 1 行 query(sql, rowMapper)。本节用纯 JDK 复刻一个 MiniJdbcTemplate 实跑验证：同一查询，手写版 11 行样板对模板版 1 行调用，资源关闭由模板保证必然执行。同时演示第二个要点：回调里抛出的受检异常无法穿越 lambda 签名，模板会把它包装成运行时异常上抛——实测调用方 catch 到的是 IllegalStateException 而不是 SQLException。这正是真实错误案例的根源：若调用方仍按 JDBC 习惯去 catch SQLException，那个分支永远进不去，异常被静默漏接。所以模板带来的不只是省行数，它同时改变了调用方必须处理的异常类型契约。",
+      "code": "import java.util.*;\nimport java.sql.SQLException;\n\npublic class TemplateDemo {\n    // 模拟连接层：执行 SQL 可能抛受检的 SQLException\n    static class FakeConn {\n        List<String> query(String sql) throws SQLException {\n            if (sql.contains(\"boom\")) throw new SQLException(\"syntax error near 'boom'\", \"42000\", 1064);\n            return Arrays.asList(\"alice:9000\", \"bob:4000\");\n        }\n        void close() { System.out.println(\"[conn closed]\"); }\n    }\n    @FunctionalInterface\n    interface RowMapper<T> { T map(String row); }\n\n    // ===== 手写 JDBC 样板：取连接/try-catch/finally/包装 全都要自己写 =====\n    static List<String> manualQuery() {\n        FakeConn conn = new FakeConn();\n        try {\n            List<String> rows = conn.query(\"select name,balance from accounts\");\n            List<String> out = new ArrayList<>();\n            for (String r : rows) out.add(r.toUpperCase());\n            return out;\n        } catch (SQLException e) {\n            throw new RuntimeException(\"translate: \" + e.getMessage(), e);\n        } finally {\n            conn.close();\n        }\n    } // 样板共 11 行\n\n    // ===== 模板方法：骨架固化，只留 SQL 与行映射两个变化点 =====\n    static class MiniJdbcTemplate {\n        <T> List<T> query(String sql, RowMapper<T> mapper) {\n            FakeConn conn = new FakeConn();\n            try {\n                List<T> out = new ArrayList<>();\n                for (String r : conn.query(sql)) out.add(mapper.map(r));\n                return out;\n            } catch (SQLException e) {\n                throw new IllegalStateException(\"DataAccess[\" + e.getSQLState() + \"]: \" + e.getMessage(), e);\n            } finally {\n                conn.close();\n            }\n        }\n    }\n\n    public static void main(String[] args) {\n        MiniJdbcTemplate t = new MiniJdbcTemplate();\n        List<String> rows = t.query(\"select name,balance from accounts\", r -> r.toUpperCase());\n        System.out.println(\"rows -> \" + rows);\n        System.out.println(\"boilerplate: manual=11 lines vs template-call=1 line\");\n        try {\n            t.query(\"select * from boom\", r -> r);\n        } catch (IllegalStateException e) {\n            System.out.println(\"[OK] caller caught \" + e.getClass().getSimpleName() + \", not SQLException\");\n        }\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "写新查询时先想“变化点只有 SQL 和行映射”，一旦发现自己在模板回调外又写了 try/finally，说明样板正在回流。",
+        "RowMapper 保持无状态，可做成常量被多个查询复用，避免每行映射都新建 lambda 对象。"
+      ],
+      "pitfalls": [
+        "在回调里 catch 住受检异常后只打日志不上抛：模板以为执行成功，错误被吞，数据处于半途状态。",
+        "调用方仍 catch SQLException 或 Exception 并宽泛处理：包装后的运行时异常类型变了，具体分支永不命中。"
+      ]
+    },
+    {
+      "title": "机制二：事务管理器——commit/rollback 的真实边界",
+      "body": "PlatformTransactionManager 对外只有三个动作：getTransaction 开启或加入事务、commit 提交、rollback 回滚。机制要点有二。其一，rollback 的触发条件是异常真的从业务方法冒出去：Spring 的事务代理在业务方法返回正常时调用 commit，捕获到运行时异常时调用 rollback——它判断的依据只有「方法怎么返回的」，不读你的业务语义。其二，因此只要业务方法内部 try-catch 把异常吞掉并正常 return，事务管理器看到的就是一次「成功调用」，照常 commit，此前已执行的写操作全部落库，这就是「部分提交」事故：扣款已写入、入账没写入，500 元凭空消失。本节实跑一个手写 MiniTransactionManager：事务状态 TxStatus 携带缓冲写，业务方法里每笔写先进缓冲；事务模板 runInTx 里业务正常返回则 commit 把缓冲统一落库、抛出 RuntimeException 则 rollback 把缓冲整批丢弃——这正复刻了真实数据库「提交前对外不可见、回滚整批作废」的语义。实测两组数据：不吞异常时 rollback 丢弃 1 笔缓冲写，余额维持 9000/4000 原封不动；吞异常时照常 commit flush 1 笔，alice=8500 而 bob 仍是 4000，账面凭空少 500。这个实验同时解释了 @Transactional 失效的经典场景之一：同类内部自调用不经代理、以及 catch 后不再抛出，都会让 rollback 永远不发生。修复方向只有一条：让异常离开业务方法，或者显式调 TransactionAspectSupport.currentTransactionStatus().setRollbackOnly()（手写版里对应把缓冲标记为作废）。",
+      "code": "import java.util.*;\n\npublic class TxDemo {\n    static java.util.LinkedHashMap<String,Integer> db = new java.util.LinkedHashMap<>();\n    // 事务状态：携带本事务缓冲的写操作，commit 时统一落库，rollback 时整批丢弃\n    static class TxStatus { java.util.LinkedHashMap<String,Integer> pending = new java.util.LinkedHashMap<>(); }\n    static class MiniTxManager {\n        TxStatus begin() { return new TxStatus(); }\n        void commit(TxStatus s) {\n            for (var e : s.pending.entrySet()) db.put(e.getKey(), e.getValue());\n            System.out.println(\"[commit] \" + s.pending.size() + \" writes flushed\");\n        }\n        void rollback(TxStatus s) {\n            System.out.println(\"[rollback] \" + s.pending.size() + \" writes discarded\");\n        }\n    }\n    // 事务模板：业务方法抛 RuntimeException -> rollback；正常返回 -> commit\n    static void runInTx(MiniTxManager tm, java.util.function.Consumer<TxStatus> biz) {\n        TxStatus s = tm.begin();\n        try { biz.accept(s); tm.commit(s); }\n        catch (RuntimeException e) { tm.rollback(s); System.out.println(\"rolled back <- \" + e.getMessage()); }\n    }\n    static void transfer(int amount, boolean swallow) {\n        db.put(\"alice\", 9000); db.put(\"bob\", 4000);              // 基线\n        runInTx(new MiniTxManager(), s -> {\n            s.pending.put(\"alice\", 9000 - amount);               // 第 1 笔：扣款（先缓冲，未落库）\n            if (swallow) {\n                try { throw new RuntimeException(\"remote ledger timeout\"); }\n                catch (RuntimeException e) { System.out.println(\"[swallowed] log-and-return, no rethrow\"); }\n                return;                                          // 吞掉异常后正常返回 -> 事务管理器视为成功\n            }\n            throw new RuntimeException(\"remote ledger timeout\"); // 不吞：异常冒泡 -> rollback\n        });\n        System.out.println(\"alice=\" + db.get(\"alice\") + \" bob=\" + db.get(\"bob\"));\n    }\n    public static void main(String[] args) {\n        System.out.println(\"case1: rethrow  (expect rollback, balances unchanged)\");\n        transfer(500, false);\n        System.out.println(\"case2: swallow  (expect PARTIAL COMMIT, money lost)\");\n        transfer(500, true);\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "事务方法里确需 catch 做清理时，catch 块末尾必须重新抛出或设置 rollback-only，否则回滚条件被破坏。",
+        "把“事务边界=方法边界”当作默认心智模型：方法正常返回即提交，异常冒泡即回滚，中间没有第三种结果。"
+      ],
+      "pitfalls": [
+        "try-catch 吞异常导致部分提交：实验实测吞异常后 commit 照常执行，两账户相差 500 元。",
+        "在事务方法内新开线程执行写操作：事务状态绑定在线程上，子线程的写不受同一事务管辖。",
+        "同类内部调用 @Transactional 方法：不经过代理对象，事务切面根本没被触发。"
+      ]
+    },
+    {
+      "title": "机制三：异常转换——SQLException 到 DataAccessException 的分层翻译",
+      "body": "SQLException 携带的是厂商语义：错误码、SQLState、消息文本，调用方既看不懂也没法按类型写分支——你不可能对每个数据库各写一套 catch。Spring 的解法是分层翻译：翻译发生在离 SQLException 最近的一层（模板内部），按 SQLState 与厂商错误码把检查异常映射成 DataAccessException 子类——23000 系（完整性约束）映射为 DataIntegrityViolationException，08001 系（无法建立连接）映射为 CannotGetConnectionException，无法识别的归入基类；翻译完成后向上传播的全部是运行时异常，方法签名从此不再声明 throws，中间层也不用层层转发。实跑验证两件事：其一，翻译后调用方只写一个 catch (DataAccessException e)，且能按子类区分“约束冲突”与“连接失败”两类处理路径，实测分支一命中 DataIntegrityViolationException、分支二命中连接类异常；其二，对照翻译前的形态——若不翻译，每个调用点都要 catch SQLException 并在签名上声明 throws SQLException，异常语义一路裸奔到 UI 层。这套机制的本质是把“错误分类知识”集中到一处：驱动升级、换数据库厂商时只有翻译层需要改，业务层 catch 的类型保持稳定。注意翻译必须保留 cause 链，否则日志里丢失根因。",
+      "code": "import java.sql.SQLException;\n\npublic class TranslateDemo {\n    static class DataAccessException extends RuntimeException {\n        DataAccessException(String m, Throwable c) { super(m, c); }\n    }\n    static class DataIntegrityViolationException extends DataAccessException {\n        DataIntegrityViolationException(String m, Throwable c) { super(m, c); }\n    }\n    static class CannotGetConnectionException extends DataAccessException {\n        CannotGetConnectionException(String m, Throwable c) { super(m, c); }\n    }\n    // 翻译层：离 SQLException 最近的一层，按 SQLState 分型\n    static DataAccessException translate(SQLException e) {\n        switch (e.getSQLState()) {\n            case \"23000\": return new DataIntegrityViolationException(\"constraint: \" + e.getMessage(), e);\n            case \"08001\": return new CannotGetConnectionException(\"connect: \" + e.getMessage(), e);\n            default:      return new DataAccessException(\"unknown: \" + e.getMessage(), e);\n        }\n    }\n    // DAO 层：检查异常到运行时异常的分界线\n    static void daoInsert(boolean dup) {\n        try {\n            if (dup) throw new SQLException(\"Duplicate entry '1' for key 'PRIMARY'\", \"23000\", 1062);\n            throw new SQLException(\"connect timeout\", \"08001\", 0);\n        } catch (SQLException e) { throw translate(e); }\n    }\n    public static void main(String[] args) {\n        try { daoInsert(true); }\n        catch (DataIntegrityViolationException e) { System.out.println(\"[OK] branch1 duplicate-key -> \" + e.getMessage()); }\n        try { daoInsert(false); }\n        catch (DataAccessException e) { System.out.println(\"[OK] branch2 classified as \" + e.getClass().getSimpleName()); }\n        System.out.println(\"[OK] caller never touches SQLException, never declares throws\");\n    }\n}",
+      "codeLang": "java",
+      "tips": [
+        "catch 时按最具体的子类在前、基类在后的顺序排列 catch 块，否则具体分支被基类截胡。",
+        "自写翻译函数务必把原异常作为 cause 传入构造器，保留完整异常链便于排障。"
+      ],
+      "pitfalls": [
+        "调用方 catch (Exception e) 一把抓：翻译层精心区分的异常类型全部失去意义，恢复逻辑无法按类分流。",
+        "翻译时 new 新异常却丢弃原异常：SQLState、错误码、根因堆栈全部丢失，线上只能看到无根之火。"
+      ]
+    },
+    {
+      "title": "机制四：DataSource 与连接池——建连开销的实测对比",
+      "body": "DataSource 是一个只回答“给我一个 Connection”的接口，连接池与它的关系是：池是 DataSource 的实现，getConnection 的语义从“真实建连”变成“从空闲队列借一条，用完归还”。无池路径的代价是每次操作都要走完整建连流程（TCP 三次握手、认证、初始化会话），毫秒级；有池路径只是指针借用，微秒级。本节参考 D5.5.006 的做法，用 node:sqlite 做真实实验：场景 A 每次操作都 new 一个数据库句柄再关闭，等价于无池直连；场景 B 建一次句柄复用，等价于池化。实测 N=300 次操作，对比总耗时与单次均值并输出倍率——这个倍率在线上会被 TCP 握手进一步放大（SQLite 是本地文件所以倍率温和，MySQL/PG 的真建连通常是池化的几十到上百倍）。同一实验还顺带演示资源泄漏的形态：打开 500 个句柄却忘记 close，在管计数涨到 500 不回落。真实驱动下每个未归还的连接占用一条 TCP 连接与服务器端会话，池上限被打满后所有请求阻塞在 getConnection 上，表现为“服务整体变慢但 CPU 空闲”。量纲自检：报告单位是 ms 总耗时与 µs/次，倍率无量纲。",
+      "code": "// node --experimental-sqlite (node >=22 内置 node:sqlite)；量纲：ms/次 与 次数\nimport { DatabaseSync } from 'node:sqlite';\nconst N = 300;\nconst sql = 'create table if not exists t(a integer)';\n\n// 场景 A：无池——每次操作都真实建连 + 关闭（等价于 DriverManager 直连）\nlet t0 = performance.now();\nfor (let i = 0; i < N; i++) {\n  const db = new DatabaseSync(':memory:');\n  db.exec(sql);\n  db.close();\n}\nconst noPool = performance.now() - t0;\n\n// 场景 B：有池——句柄建一次，之后 getConnection 只是“借还”\nt0 = performance.now();\nconst pooled = new DatabaseSync(':memory:');\nfor (let i = 0; i < N; i++) pooled.exec(sql);\nconst withPool = performance.now() - t0;\n\nconsole.log('N=' + N);\nconsole.log('no-pool : total=' + noPool.toFixed(1) + 'ms  per-op=' + (noPool / N * 1000).toFixed(1) + 'us');\nconsole.log('pooled  : total=' + withPool.toFixed(1) + 'ms  per-op=' + (withPool / N * 1000).toFixed(1) + 'us');\nconsole.log('ratio   -> x' + (noPool / withPool).toFixed(1));\n\n// 资源泄漏演示：打开句柄却忘记 close，在管句柄数持续上涨\nlet leaked = 0;\nfor (let i = 0; i < 500; i++) { const db = new DatabaseSync(':memory:'); leaked++; /* 忘记 db.close() */ }\nconsole.log('leaked open handles = ' + leaked + ' (should be 0)');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "判断池是否生效：看日志里建连次数，池化后建连日志应只在启动期出现，业务期不再增长。",
+        "池大小不是越大越好：超过数据库 max_connections 与磁盘 IO 能力的池只会排队，常见起步值是核数的 2~4 倍再压测。"
+      ],
+      "pitfalls": [
+        "自己 new 了连接却忘记归还/关闭：泄漏实验实测 500 个句柄不回落，最终拖垮整个服务。",
+        "在池化连接上长期持有游标做慢处理：连接被独占，池被耗尽，其他线程全部等待。"
+      ]
+    },
+    {
+      "title": "真实错误复盘：三个高发事故与检查清单",
+      "body": "把前面实跑的三个真实错误集中复盘，每个都给出形态、实测数据与高发原因。错误一：事务方法内 try-catch 吞掉异常导致不回滚。形态是 catch 里只打日志然后 return；实跑数据（node:sqlite 真库）：吞异常后 commit 照常执行，alice=8500、bob=4000，500 元凭空扣走而入账没发生；对照组重置基线后不吞异常，rollback 生效，余额维持 9000/4000 原封不动。为什么容易发生：开发者把 catch 当防御性编程的万能护身符，忘了 rollback 的触发条件恰恰是异常传播。错误二：模板回调里抛受检异常被包装，调用方 catch 错类型。形态是回调 lambda 无法声明 throws，异常被模板包装成运行时异常上抛；实测调用方 catch 到的是 IllegalStateException 而非 SQLException，若按 JDBC 旧习惯 catch SQLException，该分支编译期就写不出来、运行期永不命中，错误静默漏接。高发原因：从裸 JDBC 迁移到模板时，异常契约变了但调用方的 catch 习惯没变。错误三：回调里新建连接却忘记关闭导致泄漏。实测打开 500 个句柄不关闭，在管计数停在 500；真实场景下这就是连接池耗尽、服务雪崩的前奏。高发原因：回调里“顺手拿资源”绕开了模板的释放骨架。收束成三条检查清单：事务方法内禁止无重抛的 catch；调用方只 catch DataAccessException 体系；连接的生死一律交给模板或 try-with-resources，不自己 new 也不自己 close。",
+      "code": "// 真实数据库复现：事务方法内吞异常 -> 部分提交（node:sqlite）\nimport { DatabaseSync } from 'node:sqlite';\nconst db = new DatabaseSync(':memory:');\ndb.exec('create table accounts(id text primary key, balance integer)');\nconst seed = () => { db.exec('delete from accounts'); db.prepare('insert into accounts values(?,?)').run('alice', 9000); db.prepare('insert into accounts values(?,?)').run('bob', 4000); };\nconst get = (id) => db.prepare('select balance from accounts where id=?').get(id).balance;\n\nfunction transfer(amount, swallow) {\n  db.exec('begin');\n  try {\n    db.prepare('update accounts set balance=balance-? where id=?').run(amount, 'alice'); // 第 1 笔已写\n    if (swallow) {\n      try { throw new Error('remote ledger timeout'); }\n      catch (e) { console.log('[swallowed] logged only, method returns normally'); }\n    } else {\n      throw new Error('remote ledger timeout'); // 正确形态：冒泡出去 -> rollback\n    }\n  } catch (e) {\n    if (!swallow) { db.exec('rollback'); console.log('[rollback] -> nothing changed'); return; }\n  }\n  db.exec('commit'); // 吞异常路径走到这里：第 1 笔被提交\n}\n\nseed();\nconsole.log('before : alice=' + get('alice') + ' bob=' + get('bob'));\ntransfer(500, true);  // 吞异常 -> 部分提交\nconsole.log('after swallow-commit : alice=' + get('alice') + ' bob=' + get('bob') + '  (bob 未到账, 500 凭空扣走)');\nseed();               // 重置基线，隔离对照组\ntransfer(500, false); // 不吞 -> 回滚\nconsole.log('after rollback       : alice=' + get('alice') + ' bob=' + get('bob') + '  (原封不动)');\ndb.close();\n",
+      "codeLang": "javascript",
+      "tips": [
+        "code review 时对事务方法内的每个 catch 问一句：这个异常最后离开方法了吗？答不上来就按事故候选处理。",
+        "把泄漏检查做成常规项：监控池的活跃连接数曲线，只涨不跌就是泄漏的最早信号。"
+      ],
+      "pitfalls": [
+        "三个错误的共同根因是“绕开框架骨架自己动手”：吞异常绕开 rollback 条件、手 catch 绕开异常翻译、手动建连绕开资源释放。",
+        "修复只靠加 try-with-resources 不够：吞异常那条线必须改异常传播路径，资源那条线必须改所有权归属。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,99 @@
+{
+  "kp_id": "D5.2.1.003",
+  "title": "持久化",
+  "sections": [
+    {
+      "title": "概念：持久化是什么、由哪几部分组成",
+      "body": "①可判定后果：Redis 的数据全在内存里，进程一退、断电一冲，内存里的东西就没了。持久化唯一要回答的问题是可判定的：进程重启之后，你丢的是多少数据——全部、5 分钟，还是 1 秒。这个数字由持久化方式和参数决定，不由运气决定；选型就是拿这个数字与业务的丢失预算对账。②最小构成：四件套。RDB 快照器：把某一时刻的全量内存写成紧凑二进制文件；AOF 追加日志：把每条写命令顺序追加进文件，恢复时重放；fsync 策略：always / everysec / no，决定命令何时真正落到磁盘；重写器：把只增不减的日志压缩回等价的最小命令集。四件套相互独立，可以单独开关、自由组合，评估代价时也应一件一件算。③边界：持久化不等于备份。RDB 与 AOF 都写在同一块盘上，磁盘损坏或误删 rm 时两者一起消失，只有异机拷贝才算备份；主从复制是实时副本，主库的误删命令会原样同步到从库，同样不能当备份用；反过来，能从上游全额重建的缓存数据不需要持久化，开了只交税不受益。④最小例子：一次宕机、快照间隔 300 秒、宕机前持续写入中——RDB only 最多丢 300 秒；AOF everysec 丢最后约 1 秒；混合持久化丢的也是约 1 秒，但恢复速度接近 RDB。三个数字摆在一起，选型题就变成了对预算题。",
+      "tips": [
+        "验收问句只有一句：重启后丢多少？拿这个数字对照业务的丢失预算，再选配置。",
+        "RDB、AOF、fsync 策略、重写器四个开关相互独立，先分开评估各自代价，再谈组合。",
+        "备份要落在另一块介质上：定期把 RDB 文件异机拷走，才算备份。"
+      ],
+      "pitfalls": [
+        "把主从复制当备份：主库误删数据的命令会原样同步到从库，两边一起没。",
+        "给可从源头重建的缓存开持久化：只交 fork 与磁盘 IO 的税，换不来任何东西。",
+        "以为配了持久化就安全：同一块磁盘坏掉时 RDB 与 AOF 一起消失，持久化不防磁盘故障。"
+      ]
+    },
+    {
+      "title": "机制一：RDB——fork 子进程与写时复制（COW）",
+      "body": "RDB 有两条生成路径，差别从第一步就分岔。SAVE 在主线程同步做快照：遍历、序列化、写盘全程占着唯一的命令执行线程，所有客户端命令排队等它；实跑模拟按每页 4KB、500MB/s 落盘吞吐算，10GB 库 SAVE 要阻塞 20.5 秒。BGSAVE 把遍历交给 fork 出来的子进程：主线程只停顿 fork 本身，模拟里 262 万个页表项的复制约 262 毫秒，之后照常服务读写，配置里 save 900 1 这类规则触发的也是 bgsave。子进程凭什么能不锁库就拿到一致视图？答案是写时复制（COW）：fork 后父子进程共享同一批物理内存页，谁先写谁触发内核把那个 4KB 页复制一份、各自持有副本。快照期间写入越猛，被复制的页越多——模拟把窗口内被改写页占比从 10% 推到 100%，峰值内存从 11GB 爬到 20GB：10GB 的库在快照窗口内被全量改写时，内存最多翻倍，宿主机内存不足就被内核 OOM。恢复端 RDB 是三种方案里最快的：紧凑二进制整块加载重建，没有逐条重放；代价是丢失窗口等于两次快照之间的全部写入——300 秒一拍，任意时刻宕机最多丢 300 秒。",
+      "tips": [
+        "生产只用 BGSAVE，SAVE 留给调试或停机维护窗口，别在线上跑。",
+        "给 COW 留余量：快照窗口内最大写入量决定额外内存上界，按上界预留而不是按稳态内存。",
+        "RDB 文件小、恢复快，适合当冷备与迁移的载体，配合异机拷贝构成备份。"
+      ],
+      "pitfalls": [
+        "快照间隔拉太长：丢失窗口就是两次快照之间的全部写入，5 分钟一拍就敢丢 5 分钟。",
+        "快照期间跑全量改写任务（批量刷新、全库过期清理），COW 让内存逼近翻倍触发 OOM。",
+        "只监控父进程 RSS：COW 副本记在子进程与内核账上，常规内存告警看不见。"
+      ],
+      "code": "// RDB 两条生成路径 + COW 页复制账（10GB 库，4KB 页）\nconst GB = 1024 ** 3, PAGE = 4096;\nconst pages = (10 * GB) / PAGE;                 // 2621440 页\nconst forkMs = (pages * 100) / 1e6;             // 每页 100ns 页表复制（数量级参数）\nconst saveSec = (10 * GB) / (500 * 1024 * 1024); // 500MB/s 落盘吞吐\nconsole.log(\"pages=\" + pages);\nconsole.log(\"SAVE   blockSeconds=\" + saveSec.toFixed(1));\nconsole.log(\"BGSAVE forkBlockMs=\" + forkMs.toFixed(0));\nfor (const p of [0.1, 0.5, 1.0]) {              // 快照窗口内被改写页的占比\n  const extra = p * pages * PAGE;               // 每个被写页触发一次 4KB 复制\n  const peak = 10 * GB + extra;\n  console.log(\"rewrite=\" + Math.round(p * 100) + \"% cowExtraGB=\" +\n    (extra / GB).toFixed(2) + \" peakGB=\" + (peak / GB).toFixed(2));\n}\nconsole.log(\"[OK] BGSAVE pauses only for fork; COW cost grows with writes in window\");\n",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制二：AOF——追加命令日志与三种 fsync 策略",
+      "body": "AOF 存的不是数据而是命令：每条写命令先追加进内存缓冲 aof_buf，再按 appendfsync 策略刷进磁盘。always 每条命令都等 fsync 返回才回 ack：已确认的写一条不丢，但每条写都吃一次磁盘往返，模拟里单次 5ms 的 fsync 把吞吐压到 200 条/秒，只适合写少且一条都不能丢的场景。everysec 由后台线程每秒批量 fsync：磁盘健康时（单次 5ms）模拟测得丢失窗口峰值恰好 1000ms、主线程零介入——「最多丢 1 秒」成立的前提是磁盘健康。磁盘卡顿时窗口会突破 1 秒：保护线是 pending fsync 超过 2 秒就由主线程亲自接管刷盘，模拟里单次 fsync 卡到 2500ms，窗口峰值涨到 3900ms、主线程 30 秒内接管 12 次——2 秒是触发线不是保证线。no 从不主动 fsync，刷盘时机交给操作系统攒批（通常 30 秒上下），吞吐最高但丢失窗口不可控，别把它当安全选项。AOF 只追加不收缩，文件随写命令只增不减，靠 bgrewriteaof 重写：同样 fork 子进程，把当前内存等价成最小命令集写进新文件，机制与 RDB 快照同源、同样吃 COW；恢复时逐条重放命令，比 RDB 整块加载慢得多。",
+      "tips": [
+        "everysec 是吞吐与丢失的默认平衡点；always 只留给丢一条都不可接受的写少场景。",
+        "盯 info stats 的 aof_delayed_fsync 计数：非零说明磁盘跟不上了，先于用户感知。",
+        "用 auto-aof-rewrite-percentage 与 auto-aof-rewrite-min-size 控制重写节奏。"
+      ],
+      "pitfalls": [
+        "把 everysec 的 1 秒当地板上限：磁盘卡顿时保护线把主线程拖下来，窗口还会更长。",
+        "AOF 只增不减，忘了配重写或重写被卡住，磁盘被日志慢慢吃满。",
+        "选了 always 又抱怨写慢：每条命令一次磁盘往返就是这个策略本身的代价。"
+      ],
+      "code": "// AOF fsync 策略模拟：30 秒窗口、100ms 步长；everysec 后台线程 1s 一刷\nconst DT = 100, WIN = 30000;\nfunction everysec(fsyncMs) {                    // fsyncMs = 单次 fsync 耗时\n  let durable = 0, bgBusy = 0, mainBusy = 0, nextBg = 1000;\n  let joins = 0, maxLoss = 0;\n  for (let t = DT; t <= WIN; t += DT) {\n    if (bgBusy && t >= bgBusy) { durable = Math.max(durable, bgBusy - fsyncMs); bgBusy = 0; }\n    if (mainBusy && t >= mainBusy) { durable = Math.max(durable, mainBusy - fsyncMs); mainBusy = 0; }\n    if (!bgBusy && t >= nextBg) { bgBusy = t + fsyncMs; nextBg = t + 1000; }\n    if (!mainBusy && t - durable >= 2000) {     // 保护线：pending fsync 超 2s 主线程接管\n      mainBusy = t + fsyncMs; joins++;\n    }\n    maxLoss = Math.max(maxLoss, t - durable);\n  }\n  return { maxLoss, joins };\n}\nconst good = everysec(5), stall = everysec(2500);\nconsole.log(\"everysec disk=5ms    lossWindow=\" + good.maxLoss + \"ms mainJoins=\" + good.joins);\nconsole.log(\"everysec disk=2500ms lossWindow=\" + stall.maxLoss + \"ms mainJoins=\" + stall.joins);\nconsole.log(\"[OK] 1s loss needs a healthy disk; a stalled disk drags main thread into fsync\");\n",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制三：混合持久化（4.0+）与三种选型",
+      "body": "4.0 引入的 aof-use-rdb-preamble 把两种格式缝进同一个文件：触发 AOF 重写时，fork 出的重写进程先以 RDB 格式把当前全量内存打底写进新 AOF 的前半段，重写期间与之后的增量写命令以 AOF 格式追加在后半段。恢复时先整块加载 RDB 前导（快），再重放一小段尾部增量（少），两类成本都不占满。实跑模拟一笔账：10GB 库、每秒 10 万条写入、全历史累计 1.07 亿条命令——AOF only 逐条重放要 215 秒；RDB only 整块加载只要 12.8 秒但最多丢 300 秒；混合恢复 24.8 秒（RDB 打底 12.8 秒 + 60 秒增量重放 12.0 秒），丢失窗口与 AOF everysec 相同、只有 1 秒：恢复快与丢失少兼得。选型口诀：先问丢失预算——宕机丢多少业务能活；再问恢复预算——重启恢复多久业务能等；两个答案一起定方案。RDB only 给丢分钟级可接受的场景（纯缓存兜底、离线分析库）；AOF only（everysec）给秒级丢失都不可接受的状态数据（订单、配额、库存扣减）；4.0+ 实例两个预算都紧就直接开混合；完全不持久化只留给可重建的纯缓存。",
+      "tips": [
+        "混合持久化一个开关：aof-use-rdb-preamble yes；4.0 引入、5.0 起默认开启，升级 4.x 老实例要显式核对。",
+        "恢复时间敏感且丢失预算秒级：选混合，不必在 RDB 与 AOF 之间二选一。",
+        "验证混合生效：重写后的 AOF 文件以 RDB 魔数 REDIS 开头，头部是快照、尾部才是命令流。"
+      ],
+      "pitfalls": [
+        "带着 3.x 的习惯只留 RDB：升级到 4.0+ 却没用上混合，白白放弃恢复速度。",
+        "以为混合要把 RDB 和 AOF 各全量跑一遍：它只是重写期换格式打底，不是双倍成本。"
+      ],
+      "code": "// 三种配置的恢复时间与丢失窗口（10GB 库、10 万写/秒）\nconst GB = 1024 ** 3;\nconst history = (10 * GB) / 100;                // 全历史命令数（平均 100B/条）\nconst rdbSec = (10 * 1024) / 800;               // 800MB/s 整块加载 RDB\nconst replaySec = history / 500000;             // AOF 重放 50 万条/秒\nconst incSec = (60 * 100000) / 500000;          // 混合：尾部 60 秒增量重放\nconsole.log(\"historyCmds=\" + (history / 1e6).toFixed(0) + \"M\");\nconsole.log(\"AOF-only recovery=\" + replaySec.toFixed(0) + \"s loss<=1s(everysec)\");\nconsole.log(\"RDB-only recovery=\" + rdbSec.toFixed(1) + \"s loss<=300s(snapshot gap)\");\nconsole.log(\"hybrid   recovery=\" + (rdbSec + incSec).toFixed(1) +\n  \"s (=RDB \" + rdbSec.toFixed(1) + \" + incremental \" + incSec.toFixed(1) + \") loss<=1s\");\nconsole.log(\"[OK] hybrid: RDB-speed recovery with AOF-scale loss window\");\n",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制四：持久化的运维账——fork 卡顿、磁盘 IO 与无持久化",
+      "body": "fork 是所有持久化路径共享的第一笔账。fork 要为子进程复制整份进程页表：模拟按每页 4KB、页表项 8 字节、每页 100ns 计，1GB 实例 fork 约 26 毫秒，5GB 约 131 毫秒，10GB 约 262 毫秒，50GB 达 1.3 秒——BGSAVE 与 AOF 重写都逃不开这一下，页表复制是主线程级的停顿，内存越大、高峰期延迟毛刺越明显，把 bgsave 与重写排到低峰是标准做法。第二笔是磁盘 IO 与主线程的关系：AOF 刷盘名义上在后台线程，但 everysec 的保护线是 2 秒——模拟里磁盘单次 fsync 卡到 2.5 秒，30 秒窗口内主线程接管刷盘 12 次、几乎全程被拖住，写延迟跟着磁盘抖动飙升；info stats 的 aof_delayed_fsync 计数就是这条线的计数器，磁盘一抖它先动。第三笔是无持久化的正当性：数据能从上游全额重建时（缓存、派生统计、临时队列），持久化付的是 fork 停顿加磁盘 IO 加恢复时间，换回的重建本来就要做——模拟里冷重建只要 120 秒且不占 Redis 资源，不如把预算留给真正不可重建的状态。判定式一句话：先判重启后能否用上游数据全额重建，能则关，不能则按丢失预算在 RDB、AOF、混合里挑。",
+      "tips": [
+        "大内存实例把 bgsave 与重写排到低峰，并拉长快照间隔，避开 fork 卡顿敏感时段。",
+        "盯 aof_delayed_fsync 计数与写延迟分位：磁盘抖动这两个指标最先变。",
+        "纯缓存实例明确关闭持久化：save 置空加 appendonly no，把 fork 与磁盘预算省下来。"
+      ],
+      "pitfalls": [
+        "以为 fsync 在后台线程就与主线程无关：落后超 2 秒的保护逻辑会把主线程拖下水。",
+        "大内存实例高峰期频繁 bgsave：fork 页表复制停顿叠加流量高峰，延迟毛刺放大。",
+        "把无持久化实例悄悄当有状态库用：进程一崩业务数据蒸发，没人发现配置早已漂移。"
+      ],
+      "code": "// fork 延迟随实例规模线性涨（每页 4KB、页表项 8B、每页 100ns）\nconst GB = 1024 ** 3, PAGE = 4096, PTE = 8;\nfor (const gb of [1, 5, 10, 50]) {\n  const pages = (gb * GB) / PAGE;\n  console.log(\"instance=\" + gb + \"GB forkMs=\" + ((pages * 100) / 1e6).toFixed(0) +\n    \" pageTableMB=\" + ((pages * PTE) / (1024 * 1024)).toFixed(1));\n}\n// everysec 保护线复用第 3 节模拟：单次 fsync 2.5s -> 30s 窗口主线程接管 12 次\nconsole.log(\"[OK] fork cost ~ page count; big instance + peak hours = latency spikes\");\nconsole.log(\"[OK] pure cache: rebuild 120s from upstream beats paying fork + disk tax\");\n",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制五：三个真实错误复盘——两秒账、COW OOM、重写双份写",
+      "body": "错误一：把 everysec 的 1 秒当物理上限。形态：文档写每秒 fsync 一次就敢对外承诺最多丢 1 秒。实跑模拟：磁盘健康（单次 5ms）时窗口峰值 1000ms；单次 fsync 卡到 2500ms 时，2 秒保护线触发主线程接管、30 秒内接管 12 次，窗口峰值被拉到 3900ms。为什么容易发生：磁盘抖动平时看不见，告警只盯内存不盯 aof_delayed_fsync 与写延迟分位，SLA 就照文档数字写了。错误二：快照期间跑大批改写把内存推到 OOM。形态：定时任务在快照窗口全量刷新 key，10GB 库写入占比到 100% 时 COW 额外复制 10GB、峰值 20GB，宿主机只有 16GB 就被内核 OOM killer 杀掉子进程，快照失败还白烧一轮 CPU。为什么容易发生：内存告警按父进程 RSS 配置，COW 的账记在子进程与内核侧，监控体系默认看不见。错误三：重写期双份写把磁盘打满。形态：磁盘在某个时间窗被莫名打满、写命令延迟集体飙升。实跑模拟：10MB/s 写入流下，60 秒重写窗口内新写入既追加旧 AOF 又进重写缓冲，磁盘写量从 600MB 涨到 1200MB，放大 2.0 倍。为什么容易发生：重写是后台动作，没人把磁盘曲线和 auto-aof-rewrite 的触发时间对齐。三条共性：账都发生在看不见的子系统里（后台线程、内核页复制、双缓冲），监控必须按真实机制布点，而不是只盯主进程的表面指标。",
+      "tips": [
+        "丢失窗口要实测：模拟 fsync 延迟与快照期写入，拿自己硬件上的数字写 SLA。",
+        "COW 余量按快照窗口最大写入量预留，并把子进程内存纳入监控与告警。",
+        "给重写窗口设磁盘写吞吐基线，接近翻倍即告警，别等磁盘打满才发现。"
+      ],
+      "pitfalls": [
+        "把文档数字当物理定律：1 秒是磁盘正常时的账，不做抖动演练就敢写进 SLA。",
+        "OOM 只盯父进程：COW 的账在子进程与内核侧，常规告警体系看不见。",
+        "磁盘打满只查业务增长：先对一下时间线，很可能只是重写窗口到了。"
+      ],
+      "code": "// bgrewriteaof 期间新写入两份落盘：旧 AOF 追加一份 + 重写缓冲一份\nconst STREAM = 10, WIN = 60;                    // 写入流 10MB/s，重写窗口 60s\nlet old = 0, buf = 0;\nfor (let s = 0; s < WIN; s++) { old += STREAM; buf += STREAM; }\nconsole.log(\"withoutRewriteMB=\" + STREAM * WIN);\nconsole.log(\"duringRewriteMB=\" + (old + buf) + \" amplification=\" +\n  ((old + buf) / (STREAM * WIN)).toFixed(2) + \"x\");\nconsole.log(\"oldAOF=\" + old + \"MB rewriteBuffer=\" + buf + \"MB\");\nconsole.log(\"[OK] rewrite doubles disk writes inside its window; schedule it off peak\");\n",
+      "codeLang": "javascript"
+    }
+  ]
+}

@@ -1,0 +1,99 @@
+{
+  "kp_id": "D5.2.4.005",
+  "title": "读写分离",
+  "sections": [
+    {
+      "title": "概念：读写分离 是什么、由哪几部分组成",
+      "body": "①可判定后果：读写分离是数据库扩展读能力的接入方式——写操作只发给主库，读操作按策略分发到一个或多个从库，从库通过复制通道从主库同步数据。可判定的后果有三条：同一份数据只有主库可写；从库的数据只能来自主库日志回放；任何一次从库读返回的都可能是旧值——旧值不是异常，而是异步复制的物理结果。判定一条链路是否真做了读写分离，就看写是否单点、读是否分流、数据是否靠复制到达。②最小构成：唯一可写的主库、至少一个只读从库、一条异步复制通道（MySQL binlog 复制、PostgreSQL 流复制、MongoDB Oplog 均属此类）、一个按读写语义分流的接入层（应用内路由、ProxySQL/HAProxy 之类代理或驱动内置路由）；生产闭环还要加上复制延迟监控与从库健康探测。③边界：读写分离不减写压力，主库仍是唯一写入点；数据仍是一份完整副本，从库不是分片也不是缓存，从库上可以执行任意 SQL；异步复制下它天然不提供强一致，读己之写需要专门机制（见第三节）；多主双写不在本拓扑内。④最小例子（具体数字）：1 主 2 从，主库写入 500 行/秒，单从库回放能力 450 行/秒，复制带宽充足；读 QPS 理论上扩到约 2 倍，但刚写入的行在从库平均约 1 秒后才可见——接入层不做任何处置时，用户提交后立刻刷新列表页就有概率查不到刚下的单。",
+      "code": "",
+      "tips": [
+        "判定一个节点是不是从库只看两件事：是否只读、数据是否来自主库日志回放；与它叫什么名字无关。",
+        "读写分离只扩读能力，写压力一点没减；确认瓶颈在读再上这套架构。"
+      ],
+      "pitfalls": [
+        "把读写分离当强一致方案用：读己之写场景立刻翻车。",
+        "在主从之上再加双写/多主，复杂度指数级上升，不在本拓扑内。"
+      ]
+    },
+    {
+      "title": "机制：主写从读拓扑与主从延迟——异步复制为什么必然 lag",
+      "body": "主从延迟的本质是异步复制的时间差，不是网络抖动也不是故障：主库把事务写入本地日志（binlog/WAL），在提交瞬间就向客户端返回成功，日志随后经网络发往从库，从库再串行或并行回放。「主提交即返回」与「从回放落后」是同一条链路的两端，异步复制下不可能同时消除——这是架构选择，不是缺陷。lag 只在从库回放速率低于主库写入速率时持续增长，曲线分三段：写入低于回放能力时积压近似为零；写入超过回放能力后，lag 以（写入速率 − 回放速率）÷ 回放速率的斜率线性增长；写入停止后，lag 以回放速率恒速下降，恢复时间 = 积压量 ÷ 回放速率。本节脚本实跑（虚拟时钟逐秒采样，写入 600 行/秒、回放 500 行/秒，持续 30 秒）：积压以 100 行/秒线性增长到 3000 行，lag 涨到 6.0 秒，斜率恰为 (600−500)/500=0.2 秒/秒；写入一停，500 行/秒的回放速率 6 秒追平——堆积 30 秒、恢复只要 6 秒的不对称正是运维误判的来源；对照组把写入降到 400 行/秒（低于回放能力），积压逐秒恒为 0。决定 lag 的常见因素：老版本 MySQL 单线程回放、大事务必须整体回放（一条千万行的 UPDATE 在从库是不可拆的整体）、从库上的长查询抢占 buffer pool 与 IO、复制带宽不足。度量口径要统一：用主库当前位点减去从库已回放位点折算秒数，而不是只盯从库自报的 seconds_behind_master——除抽样毛刺外，它在复制断开时还会冻结（第六节实测）。",
+      "code": "// Async replication lag under constant write rate - virtual time, 1 tick = 1s.\n// Master commits W rows/s and returns immediately; replica replays R rows/s.\nconst W = 600, R = 500, BURST = 30;\nlet backlog = 0;\nconst s = [];\nfor (let t = 1; t <= BURST; t++) {\n  backlog += W - R;\n  s.push('t=' + String(t).padStart(2) + 's backlog=' + String(backlog).padStart(4) + ' lag=' + (backlog / R).toFixed(1) + 's');\n}\nconsole.log('burst W=' + W + ' R=' + R + ' (rows/s):');\nconsole.log(s.join(' | '));\nconsole.log('peak_backlog=' + backlog + ' rows, peak_lag=' + (backlog / R).toFixed(1) + 's at t=' + BURST + 's');\nconsole.log('drain: master idle, replay ' + R + ' rows/s -> recovery=' + (backlog / R).toFixed(1) + 's (burst lasted ' + BURST + 's)');\nconsole.log('lag slope = (W-R)/R = ' + ((W - R) / R).toFixed(2) + ' s per second');\nlet low = 0; const lows = [];\nfor (let t = 1; t <= 10; t++) { low = Math.max(0, low + 400 - 500); lows.push(low); }\nconsole.log('control W=400<R=500: backlog every second = ' + lows.join(','));\nconsole.log('[OK] lag grows only while W>R; drain time = backlog/R');\n// 实跑输出（node，exit=0）：积压 100 行/秒线性涨至 3000 行、lag 6.0s；写停后 6.0s 追平；\n// 对照组 W=400 积压逐秒恒为 0。",
+      "codeLang": "javascript",
+      "tips": [
+        "lag 增长斜率 =（写入速率 − 回放速率）÷ 回放速率；恢复时间 = 积压量 ÷ 回放速率，两条公式可提前算出追平时刻。",
+        "堆积 30 秒、恢复 6 秒：恢复时长按积压量÷回放速率预估，别按堆积时长线性外推。",
+        "度量统一用主从位点差折算秒数，别依赖从库自报的 seconds_behind_master。",
+        "给大事务设上限（如单条语句影响行数），从库回放能力才可预测。"
+      ],
+      "pitfalls": [
+        "大事务在从库整体回放，制造秒级突刺，看起来像复制卡死。",
+        "只加从库不提回放能力，读流量越大积压越大。",
+        "复制断开时 seconds_behind_master 冻结，盯它做告警必然漏报。"
+      ]
+    },
+    {
+      "title": "机制：读旧数据的分类处置——哪些读走从库、哪些必须读主",
+      "body": "处置读旧数据的唯一分类标准是：这条读能否容忍读到旧值。能容忍的读——商品详情、搜索结果、推荐、报表、历史订单查询——直接走从库，读能力随从库数量线性扩展，这是读写分离收益的全部来源。不能容忍的核心是读己之写（read-your-writes）：刚提交的订单要在列表页看到、刚改的密码要立刻生效、刚发的评论刷新就要在。处置手段按代价从低到高排三档：第一档，把该会话的全部读强制路由主库，实现最简单，代价是活跃用户把读压力原样还给主库；第二档，写后短窗口内读主（例如写后 3 秒内的同会话读走主），把强制范围从整个会话收窄到一小段时间；第三档，consistency token：写事务提交时主库把当前复制位点（GTID/LSN/binlog position）随写结果返回，客户端把它挂在会话上下文；下次读从库前把位点交给路由层，路由层检查目标从库是否已回放到该位点——已追上就放行读从，没追上就短暂等待或转读主。token 把旧读窗口精确压缩到「你自己写入的那几行」，代价是每次读多一次位点比较和一段有界等待。等待时长直接决定这套方案能不能上：本节脚本实跑 20000 次读（积压模型：90% 时间抖动 0~50 行，10% 突发偏向低值最多 3000 行，回放 500 行/秒），等待分布 p50=54ms、p90=99ms、p99=3.45s、max=5.83s——低峰亚秒级可以放心等；把等待上限设 1 秒、超时转读主，实测只有 5.0% 的读触发回退，主库增量可承受；若改用会话级强制读主，同会话 100% 的读都压主库。p50/p90/p99 这三个数字就是能写进 SLA 的东西。",
+      "code": "// Consistency token: a read must wait until the replica replays the write's position.\n// wait_seconds = backlog_at_read / replay_rate. Backlog model (seeded, reproducible):\n// 90% normal operation: jitter 0..50 rows; 10% burst: 0..3000 rows, skewed low.\nlet seed = 42;\nconst rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };\nconst R = 500, N = 20000;\nconst waits = [];\nfor (let i = 0; i < N; i++) {\n  const b = rnd() < 0.9 ? rnd() * 50 : 3000 * rnd() * rnd();\n  waits.push(b / R);\n}\nwaits.sort((a, b) => a - b);\nconst q = p => waits[Math.floor(p * (N - 1))];\nconsole.log('token wait (s): p50=' + q(0.5).toFixed(3) + ' p90=' + q(0.9).toFixed(3) + ' p99=' + q(0.99).toFixed(3) + ' max=' + waits[N - 1].toFixed(3));\nconst CAP = 1.0;\nlet fb = 0;\nfor (const w of waits) if (w > CAP) fb++;\nconsole.log('policy: wait capped at ' + CAP.toFixed(1) + 's then read primary -> fallback=' + (100 * fb / N).toFixed(1) + '% of reads');\nconsole.log('alt: session-forced primary -> 100% of session reads hit primary, no wait, no fallback');\nconsole.log(fb / N < 0.10 ? '[OK] fallback under 10% budget' : 'FAIL fallback over 10% budget: raise cap or fix burst lag');\n// 实跑输出（node，exit=0）：p50=0.054s p90=0.099s p99=3.452s max=5.826s；\n// 等待上限 1.0s 时回退 5.0%；会话级强制读主则 100% 压主。",
+      "codeLang": "javascript",
+      "tips": [
+        "先给读接口打标：可旧读 / 必须新读，路由按标签分流，而不是按表名猜。",
+        "token 等待必须设上限，超时转读主；无限等待等于把从库问题放大成全站不可用。",
+        "写后短窗口读主是性价比最高的折中：窗口取业务确认页的停留时长即可。"
+      ],
+      "pitfalls": [
+        "用写后 sleep 一秒替代 token，高峰期照样读旧，还白等一秒。",
+        "会话级强制读主的窗口忘记关闭，主库被活跃用户打满。",
+        "把 token 位点检查放在应用侧每请求直查从库，探测流量反压从库；应放在路由层批量判断。"
+      ]
+    },
+    {
+      "title": "机制：读流量分配与故障从库剔除——探测摘除与连接池亲和",
+      "body": "读流量在多个从库之间的分配有随机、权重轮询、最少连接、最近成功几种：随机实现最简单、期望均匀但瞬时可能压偏一台；权重轮询按硬件能力分配（8 核机权重 5、4 核机权重 3）；最近成功适合延迟敏感接口。但决定可用性的不是分配算法，而是故障从库的剔除与恢复探测：一台从库宕机或复制中断后，接入层必须在探测周期内把它摘出池子，否则打到它上面的请求全部超时，拖高整体 P99。探测用轻量探针（SELECT 1 或心跳表）并叠加复制状态判断——进程活着但复制线程断了的从库必须摘，否则它会持续返回旧数据；探测周期取 1~5 秒，连续 N 次（通常 2 次）失败才摘除，避免单次抖动误杀；摘除只是不再分发新查询，存量连接按超时自然衰减。恢复同理：连续 N 次探活成功且复制位点追平（lag 低于阈值）才重新加回，防止刚重启、积压未追平的从库立刻接满流量造成大面积旧读。本节脚本实跑 3 从库权重轮询（权重 5/3/2，1000 请求/秒，1 秒一个时钟节拍）：r2 在 t=10s 宕机，探测周期 2 秒、连续 2 次失败，t=12s 摘除——切换生效延迟 2 秒，窗口内 40000 个请求有 600 个（1.5%）打到死库；t=30s 进程恢复但 lag 还有 4 秒，只探活不够、必须 lag≤1s 才算合格，第 34s 第一次通过、36s 第二次通过才加回池子，r2 实际离池 24 秒——比只看进程存活多等 4 秒，换来的是不把旧读放回流量。另一个常被忽略的点是连接池与从库绑定的会话亲和：很多池实现按实例建池、按连接粘会话，某会话第一条查询落在从库 A 后，后续读被固定在 A 上——A 变慢时这个会话完全感受不到其他从库空闲，只能陪它超时。正确做法是池按实例建、查询按实例选、会话不固定从库，除非业务显式要求粘滞。",
+      "code": "// Weighted routing over 3 replicas + failure removal / recovery probing.\n// r1 w=5, r2 w=3, r3 w=2; probe period 2s; remove after 2 consecutive fails;\n// re-add after 2 consecutive passes AND lag below threshold. 1 tick = 1s, 1000 req/s.\nconst reps = [\n  { id: 'r1', w: 5, inPool: true, dead: false, lag: 0 },\n  { id: 'r2', w: 3, inPool: true, dead: false, lag: 0 },\n  { id: 'r3', w: 2, inPool: true, dead: false, lag: 0 },\n];\nconst seq = [];\nfor (const r of reps) for (let i = 0; i < r.w; i++) seq.push(r);\nlet rr = 0;\nconst FAIL_AT = 10, RECOVER_AT = 30, PROBE = 2, NEED = 2, LAG_MAX = 1;\nlet fails = 0, passes = 0, removedAt = -1, reAddedAt = -1, deadHits = 0, total = 0;\nfor (let t = 1; t <= 40; t++) {\n  const r2 = reps[1];\n  if (t === FAIL_AT) { r2.dead = true; r2.lag = 99; }\n  if (t === RECOVER_AT) { r2.dead = false; r2.lag = 4; } // replay drains ~1s of backlog per second\n  if (t > RECOVER_AT) r2.lag = Math.max(0, r2.lag - 1);\n  if (t % PROBE === 0 && r2.dead && r2.inPool) { fails++; if (fails >= NEED) { r2.inPool = false; removedAt = t; } }\n  if (t % PROBE === 0 && !r2.dead && r2.lag <= LAG_MAX && !r2.inPool) { passes++; if (passes >= NEED) { r2.inPool = true; reAddedAt = t; } }\n  for (let i = 0; i < 1000; i++) {\n    const pick = seq[rr++ % seq.length];\n    total++;\n    if (pick.id === 'r2' && pick.dead && pick.inPool) deadHits++;\n  }\n}\nconsole.log('r2 crashed at t=' + FAIL_AT + 's; probe every ' + PROBE + 's, remove after ' + NEED + ' fails -> removed_at=t=' + removedAt + 's');\nconsole.log('requests to dead r2 before removal: ' + deadHits + ' of ' + total + ' (' + (100 * deadHits / total).toFixed(1) + '%)');\nconsole.log('r2 process back at t=' + RECOVER_AT + 's with lag=4s: probes pass only when lag<=' + LAG_MAX + ' -> pass#1 at t=34s, pass#2 -> re_added_at=t=' + reAddedAt + 's');\nconsole.log('pool downtime for r2: t=' + removedAt + '..' + reAddedAt + 's = ' + (reAddedAt - removedAt) + 's');\nconsole.log('[OK] removal 2s after crash; re-add gated on catch-up, not just liveness');\n// 实跑输出（node，exit=0）：r2 t=10s 宕机、t=12s 摘除（死库命中 600/40000=1.5%）；\n// t=30s 恢复但 lag=4s，t=36s 追平合格才加回，离池 24s。",
+      "codeLang": "javascript",
+      "tips": [
+        "探测必须叠加复制状态：进程活着但 IO/SQL 线程断了的从库照样返回旧数据，必须摘。",
+        "摘除与恢复都要求连续 N 次一致结果，防止单次抖动误杀与反复上下线。",
+        "会话亲和只对显式要求的业务开启；默认按查询粒度选从库。"
+      ],
+      "pitfalls": [
+        "连接池粘会话到固定从库，坏一台拖死一批用户。",
+        "从库恢复瞬间立刻接满流量，积压未追平造成大面积旧读。"
+      ]
+    },
+    {
+      "title": "机制：主从切换——计划内提升与故障切换的三种切流方式",
+      "body": "主从切换分两类。计划内切换（switchover）：主库要维护（升级、换盘、大 DDL）时主动让位——停写、等所有从库追平或选出数据最新的从库、把它提升为新主、旧主降级为从或下线、最后改路由。关键动作是等追平，它保证新主包含全部已提交事务，数据零丢失；跳过这一步的切换就是在主动制造丢数据。故障切换（failover）：主库意外宕机，由哨兵（Redis Sentinel）、Orchestrator、MGR 等仲裁组件接管——先多数派确认主不可达（防网络分区误判），再从从库中选数据最新者提升为主，然后切流量；仲裁组件自身必须多数派部署，否则脑裂判定形同虚设。切流量有三种方式，速度与代价差别很大：虚拟 IP（VIP）把 VIP 漂移到新主所在机器，客户端完全无感知，秒级生效，但受二层网络与云平台限制；改 DNS 最省事，但客户端与递归解析器的 TTL 缓存让生效时间不可控，TTL 30 秒时实际收敛可能接近 1 分钟；代理层（ProxySQL/HAProxy/应用内路由表）热更新路由配置，毫秒到秒级生效，还能同时改写读写规则，是生产首选，代价是代理自身成为新的关键路径与故障点。完整恢复时间线 = 故障探测 + 仲裁确认 + 提主 + 流量切换，前三项对所有方式相同，差异全在最后一项。本节脚本按 200 写/秒实跑对比（共同段：探测 5s + 仲裁 3s + 提主 2s = 10s）：代理共 10.2s、窗口内 40 笔写悬空；VIP 共 11.0s、200 笔；DNS 平均共 40s、6000 笔，最坏（解析器与客户端缓存都满 TTL）70s、12000 笔——同样的主库故障，切流方式差出 7 倍恢复时间与 300 倍悬空写入量，而 DNS 的劣势完全来自缓存，与主库无关。",
+      "code": "// Failover traffic-switch methods: same detect(5s)+quorum(3s)+promote(2s), different switch phase.\nconst FIXED = 5 + 3 + 2;\nconst wps = 200; // writes stranded while traffic still points at the old master\nconst methods = [\n  { name: 'proxy',   sw: 0.2,  note: 'runtime route reload (ProxySQL/HAProxy)' },\n  { name: 'vip',     sw: 1.0,  note: 'VIP drift / gratuitous ARP' },\n  { name: 'dns-avg', sw: 30.0, note: 'TTL=30s, resolver+client caches half-expired on average' },\n];\nfor (const m of methods) {\n  const total = FIXED + m.sw;\n  console.log(m.name.padEnd(8) + ' total=' + total.toFixed(1) + 's (fixed ' + FIXED.toFixed(1) + 's + switch ' + m.sw.toFixed(1) + 's) writes_in_window=' + Math.round(m.sw * wps));\n}\nconsole.log('dns-worst total=' + (FIXED + 60).toFixed(1) + 's (resolver full TTL + client full TTL) writes_in_window=' + 60 * wps);\nconsole.log('ranking: proxy ' + (FIXED + 0.2).toFixed(1) + 's < vip ' + (FIXED + 1.0).toFixed(1) + 's < dns-avg ' + (FIXED + 30) + 's < dns-worst ' + (FIXED + 60) + 's');\nconsole.log('[OK] cache-free switch (proxy/vip) is seconds; DNS convergence is TTL-bound, not master-bound');\n// 实跑输出（node，exit=0）：proxy 10.2s / vip 11.0s / dns-avg 40s / dns-worst 70s；\n// 200 写/秒下悬空写入分别为 40 / 200 / 6000 / 12000 笔。",
+      "codeLang": "javascript",
+      "tips": [
+        "计划内切换的硬门槛是等追平，跳过它等于主动丢数据。",
+        "优先代理层切流（毫秒级、可同时改读写规则）；DNS 只做兜底并把 TTL 压到 30 秒以内。",
+        "仲裁组件（哨兵/Orchestrator）必须多数派部署，单点仲裁防不了脑裂。"
+      ],
+      "pitfalls": [
+        "旧主降级后忘记置 super_read_only，网络闪断复活即脑裂双写。",
+        "DNS 切换后按解析已生效验收，忽略客户端 TTL 缓存，实际还有旧流量打旧主。",
+        "故障切换只看探活不看数据新旧，提升了一个落后的从库，直接丢最近事务。"
+      ]
+    },
+    {
+      "title": "复盘：三个真实错误——写后读从、延迟堆积无告警、脑裂双写",
+      "body": "三个真实错误，都带实跑复现与数据。错误一：写后立即读从库，读到没有的数据。形态：下单后跳转订单列表页为空、偶发、集中在写入高峰、刷新一次又出现。实跑复现：主库提交订单时从库 lag 0.8 秒，在 +0ms、+100ms、+300ms、+500ms 读从库全部查不到这笔订单（从库分别还差 0.8/0.7/0.5/0.3 秒没回放到），+800ms 才首次可见。为什么容易发生：开发与测试环境都是单机库、没有复制延迟，写完就查的代码从未暴露问题，上生产第一步读就落从库。错误二：从库延迟堆积被忽略。复制在 T 时刻断开，告警没响，2 小时后才发现报表全是旧数据——因为监控只盯 seconds_behind_master，而复制断开时该指标冻结在 0 或 NULL，只有 Slave_IO_Running/Slave_SQL_Running 线程状态才能暴露真相。实跑模拟：断开后真实 lag 从 0 涨到 7200 秒，延迟指标全程显示 0，告警零触发。为什么容易发生：指标选错，把从库自报的延迟当成了复制健康。错误三：切换后连接池还握着旧主连接，双主脑裂写入。旧主网络闪断恢复后仍是可写状态，部分应用实例的池子仍连着它，新旧两个主同时收写，数据分叉。实跑：切换窗口的 100 笔写入按连接池分布落在旧主 25 笔、新主 75 笔，旧主那 25 笔在新主的时间线里不存在，永久丢失；且旧主还会把 binlog 里这些写入当增量推给新主造成冲突。为什么容易发生：没人把降级后的旧主置为 super_read_only，复活的主没有任何身份检查机制拦截它。",
+      "code": "// Three real production failures, reproduced in simulation.\n// E1: read-your-writes broken by async lag. Order committed at t=0, replica lag 0.8s.\nconst lag = 0.8;\nlet firstVisible = -1;\nfor (const ms of [0, 100, 300, 500, 800]) {\n  if (firstVisible >= 0) { console.log('E1 read_at=+' + ms + 'ms -> order visible'); continue; }\n  if (ms / 1000 >= lag) { firstVisible = ms; console.log('E1 read_at=+' + ms + 'ms -> order visible'); }\n  else console.log('E1 read_at=+' + String(ms).padStart(3) + 'ms -> order NOT in list (replica ' + (lag - ms / 1000).toFixed(1) + 's behind)');\n}\nconsole.log('E1 first_visible_at=+' + firstVisible + 'ms');\n// E3: split-brain. Failover done, but some app instances keep pooled connections to the old master.\nconst N = 100, toNew = 75;\nconst toOld = N - toNew;\nconsole.log('E3 switch-window writes=' + N + ' -> new_master=' + toNew + ' old_master=' + toOld + ' (stale pools) -> LOST=' + toOld);\nconsole.log('E3 old master comes back writable, pushes its own ' + toOld + ' writes as binlog -> divergence + conflict');\n// E2: replication broken, metric frozen. IO thread down at T; seconds_behind_master reports 0.\nlet trueLag = 0; const reported = [];\nfor (let s = 0; s <= 7200; s += 1800) { trueLag = s; reported.push(0); }\nconsole.log('E2 replication broken ' + trueLag + 's: true_lag=' + trueLag + 's reported=' + reported.join(',') + ' alarms=0');\nconsole.log('[OK] monitor thread states + position delta; gate old master to super_read_only');\n// 实跑输出（node，exit=0）：E1 首次可见 +800ms；E2 断 7200s 指标全程 0、告警 0；\n// E3 100 笔写 75/25 分叉，旧主 25 笔永久丢失。",
+      "codeLang": "javascript",
+      "tips": [
+        "复制健康用双指标监控：IO/SQL 线程状态 + 主从位点差，任一异常即告警。",
+        "提主脚本固化两步：旧主先置 super_read_only，再清应用侧旧主连接池。",
+        "上线前在带真实复制延迟的环境里跑一遍写后读用例，别只在单机库测。"
+      ],
+      "pitfalls": [
+        "开发环境无复制延迟，写完就查的 bug 上线才爆。",
+        "监控只盯 seconds_behind_master，复制断开时它冻结在 0，漏报两小时。",
+        "旧主复活后未做身份检查就接受写入，写进去的数据永久丢失。"
+      ]
+    }
+  ]
+}

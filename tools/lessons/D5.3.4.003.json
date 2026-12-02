@@ -1,0 +1,106 @@
+{
+  "kp_id": "D5.3.4.003",
+  "title": "数据模型设计",
+  "language": "javascript",
+  "sections": [
+    {
+      "title": "概念：数据模型设计 是什么、由哪几部分组成",
+      "body": "**一、没有数据模型设计，后果是可判定的。** 一个 20 万订单的库，表按“实体”画完再回头想查询，最常见的三条主查询要 join 5 张表：一次“按用户查近 30 天订单”的扫描行数到 100 万级别（20 万行 orders 全表扫 + 80 万次逐行回表），一个列表页并发 40 次这样的查询就是 4000 万行；同一份数据如果按访问模式建（orders 自带 user_id，加一条 (user_id, created_at) 复合索引），同一条查询只扫 50 行。差别不是“优雅”与“不优雅”，而是 1000000 与 50 两个数。还有两个可判定的后果：冗余字段没有同步机制时，2000 个商品每天改 25 个价，90 天后 500000 行订单明细里有 345000 行与商品表对不上；软删除字段忘了加进查询条件，已删的 20000 行照样被列表接口返回、被营收报表加总，报表虚高 11.1%。\n\n**二、最小构成是五部分，缺一件这套东西就不成立。** ① **访问模式清单**：Top 查询 + 频次 + 每条的过滤条件与排序键。它不是一份文档，而是后面所有决定的分母——没有它，任何“加不加索引”的讨论都只能靠猜。② **主键与数据分布**：主键形态（自增 / 雪花 / UUID）和分片键，它决定一行数据落在哪、一条查询能不能单点命中。③ **索引集合**：为每条 Top 查询配一条能把候选集缩到最小的索引，而不是给每个 where 列各建一个。④ **字段分组与表宽**：热字段留主表、冷字段（JSON / 长文本 / 图片 URL）外置到扩展表，它决定一次列表查询要读几个页。⑤ **演进约束**：加字段与改类型的迁移路径（expand-contract）、软删除与状态字段的语义、以及“分片键必须是模型的一部分”这条硬约束。\n\n**三、边界：它和四个近亲各差在哪。** **数据模型设计不是 ER 图**：ER 图只画实体与关系，不含频次、选择性、排序键，所以照着 ER 图直接建表，正好会掉进“join 5 张表”的坑。**不是表设计（DDL）**：DDL 是它的输出之一，输出错了说明前面四部分没做。**不是索引优化**：索引优化发生在查询已经写死之后，模型设计发生在查询写死之前；前者能把 8 秒优化到 80 毫秒，后者能把它变成不需要优化。**不是领域模型**：领域模型为业务语义服务，可以为一致性牺牲查询代价；数据模型必须为查询代价负责。判据只有一句：能不能说出“这条查询扫多少行、读几个页、加一个字段要几次发布”。说不出来，就还停在 ER 图阶段。\n\n**四、一个最小例子，能在脑子里跑通。** 4000 用户、20 万订单、30 天流水，日均 6667 单，每用户 50 单。三条主查询：A 按用户查订单（命中 50 单）、B 取最近 20 条流水、C 7 天对账（46667 行）。**模型甲**（先画实体）：orders 只挂 account_id，时间在 order_snapshot、状态在 order_state，A 要 join 5 张表、单次扫 1000000 行。**模型乙**（先列查询）：orders 带 user_id + (user_id, created_at) 复合索引 + (created_at) 单列索引，A 扫 50 行、B 扫 20 行、C 扫 46667 行。同一份数据、同样的业务，乙在 A 上少扫 20000 倍，代价是 orders 多两列、加一个约 4.6MB 的索引（200000 × 24 字节）。",
+      "tips": [
+        "先写 Top 查询清单（含频次、过滤列、排序列），再画表。清单写不出来时画出来的表，大概率要 join 5 张。",
+        "判断一次模型改动值不值，只看三个数：扫描行数、读页数、加字段要几次发布。",
+        "软删除、状态字段、分片键必须在建表当天一起定；它们后期改动的成本是搬全量数据。",
+        "模型设计的产物不是 ER 图，而是表结构 + 索引集合 + 迁移路径这三样能直接交付给代码的东西。"
+      ],
+      "pitfalls": [
+        "把 ER 图画得漂亮当成模型设计做完了。ER 图不含频次与选择性，照着建表就会得到过滤条件落在链条末端的模型。",
+        "把模型设计当成索引优化。索引优化只能在查询写死之后做，能把 8 秒变 80 毫秒；模型设计能让它根本不需要优化。",
+        "以为多建几个索引总没坏处。每个索引都是写入时的一次页修改，6 个单列索引在 1000 行/秒下就是每秒 6000 次额外写。"
+      ]
+    },
+    {
+      "title": "机制一：从访问模式倒推模型——先列 Top 查询，再定主键、索引与字段位置",
+      "body": "**索引的收益不来自“有没有索引”，而来自“过滤条件能排除多少行”。** 20 万订单、4000 用户、每用户 50 单。同一个“按用户取最近 20 单”的查询：没有索引时数据库必须把 200000 行整行读出来（整行还可能很宽），再排序取前 20；有 (user_id, created_at) 复合索引时，它先在这条只有 24 字节宽的索引上等值定位到 50 条，再按 created_at 倒序走 20 条就停——LIMIT 让它在第 20 条提前终止，回表 20 次。扫描行数 200000 降到 50，回表 200000 降到 20，这是 4000 倍，不是“快一点”。\n\n**同一张表，不同查询的收益能差三个数量级，这决定了索引建在哪。** 7 天对账要 46667 行（占全表 23%），用 created_at 索引只把扫描行数从 200000 降到 46667，4.3 倍——因为要读的行本来就多，索引只把它变成一段连续区间，真正省下的是“不读那 77% 无关行”和“不用排序”。想让对账再快，唯一的路是把对账要的 4 个列都放进覆盖索引，连回表都省掉。这就是“给对账单独建一条覆盖索引”的理由，而不是“给每个 where 列都建一个单列索引”。\n\n**先建实体再想查询的模型，问题不在 join 本身，而在过滤条件落在了链条末端。** 模型甲把时间放 order_snapshot、状态放 order_state、归属放 user_account，于是“查某用户近 30 天已支付订单”必须先 join 完再过滤：orders 全扫 200000 行，每行再去 4 张表各回表一次 = 800000 次行读，单次查询 1000000 行。它和模型乙的差别不是“要不要 join”，而是“能不能先用一个索引把候选集缩到 50 行再 join”——乙把 user_id 放在 orders 上，join 只发生在 50 行上，50 × 4 = 200 次回表，差 4000 倍。\n\n**代价的另一面是写放大：每个索引都要在写入时维护。** 200000 行表、1000 行/秒写入，多一个二级索引就多一次索引页写；若是 6 个单列索引，等于每秒 6000 次额外的索引页修改，而且这些写是随机的，会导致页分裂（填充因子从 100% 掉到 70%，表体积涨 40%）。所以“按访问模式建索引”的真实含义是：**每条 Top 查询配一条复合索引，索引总数控制在 5 条以内，其余单列索引删掉**——用一条 4.6MB 的复合索引替掉 6 条单列索引，读路径不变，写路径更短。索引不是免费的正确性，它是有价格的正确性。",
+      "code": "// 同一份数据: 先画实体的模型(甲) vs 先列查询的模型(乙), 比扫描行数\nconst USERS = 4000, ORDERS = 200000, DAYS = 30;\nconst PER_USER = ORDERS / USERS;      // 50 单/用户\nconst PER_DAY = ORDERS / DAYS;        // 6667 单/天\nconsole.log(\"数据: users=\" + USERS + \" orders=\" + ORDERS +\n            \" 每用户 \" + PER_USER + \" 单, 每天 \" + PER_DAY.toFixed(0) + \" 单\");\n\n// 模型乙: orders 自带 user_id, 复合索引 (user_id, created_at), 另有 (created_at)\nconst byUser   = PER_USER;                  // 等值命中 50 行, 索引上倒序走 20 条即停\nconst latest20 = 20;                        // ORDER BY created_at DESC LIMIT 20\nconst range7d  = Math.round(PER_DAY * 7);   // 7 天区间: 46667 行\n// 模型甲: 过滤条件散在 4 张关联表上, 必须先 join 再过滤\nconst legacyByUser = ORDERS + ORDERS * 4;   // 200000 全扫 + 800000 次回表\nconst legacyLatest = ORDERS + 20;           // 全表扫 + 排序\nconst legacyRange  = ORDERS;\n\nconst cases = [\n  [\"按用户查订单   \", byUser,   legacyByUser],\n  [\"最近 20 条流水 \", latest20, legacyLatest],\n  [\"7 天对账       \", range7d,  legacyRange],\n];\nconsole.log(\"--- 单次查询扫描行数 ---\");\nfor (const [name, b, a] of cases) {\n  console.log(name + \" 乙 \" + String(b).padStart(6) + \" 行 | 甲 \" +\n              String(a).padStart(7) + \" 行 | 倍数 \" + (a / b).toFixed(1));\n}\nconsole.log(\"--- 索引收益 = 表行数 / 命中行数 ---\");\nfor (const hit of [byUser, range7d, ORDERS]) {\n  console.log(\"命中 \" + String(hit).padStart(6) + \" 行(占 \" +\n              (hit / ORDERS * 100).toFixed(3) + \"%) -> 收益 \" + (ORDERS / hit).toFixed(1) + \" 倍\");\n}\nconst idxBytes = ORDERS * 24;   // user_id 8B + created_at 8B + 行指针 8B\nconsole.log(\"复合索引体积: \" + ORDERS + \" 条 * 24B = \" + (idxBytes / 1048576).toFixed(1) + \" MB\");\n\n// 写放大: 每条二级索引在插入时多一次索引页修改\nconst WRITE_QPS = 1000;\nfor (const n of [1, 6]) {\n  console.log(n + \" 条二级索引 -> 每秒额外索引页写 \" + (WRITE_QPS * n) + \" 次\");\n}",
+      "codeLang": "javascript",
+      "tips": [
+        "Top 查询清单要写到过滤列 + 排序键 + 频次三个字段，否则它无法判断索引列顺序。",
+        "复合索引按等值列在前、范围与排序列在后；(user_id, created_at) 和 (created_at, user_id) 是两条不同的索引。",
+        "索引总数控制在 5 条以内。每条额外索引都在 1000 行/秒下增加 1000 次随机页写。",
+        "收益用表行数除以命中行数估：命中 23% 的区间查询只有 4 倍收益，别指望它救慢查询，改用覆盖索引。"
+      ],
+      "pitfalls": [
+        "给每个 where 列各建一个单列索引。数据库通常只能用一条，其余全是写入负担。",
+        "以为 join 是性能问题的根源。根因是过滤条件落在链条末端，导致 join 发生在全表而不是 50 行上。",
+        "把 LIMIT 当万能药。没有匹配排序键的索引时，LIMIT 20 仍要把全表扫完再排序。"
+      ]
+    },
+    {
+      "title": "机制二：范式化与反范式的取舍——join 的代价与冗余字段的不一致条数",
+      "body": "**第三范式把“一处事实”只存一份，代价是每次读都要把它拼回来。** 20 万订单、50 万明细、2000 商品、4000 用户，列表页取 20 单：3NF 下要读 orders 20 行、order_items 50 行、products 50 行、users 20 行，共 140 行、80 次随机回表；按 0.1ms 一次随机页算 8.0ms。反范式的 order_summary 把这 4 张表拍平成一行（user_name、product_names、total_amount、item_count），同一页只读 20 行、一个连续页区间，0.1ms。读路径差 80 倍，写路径差 1 次 vs 4 次——这就是取舍的全部，没有第三种答案。\n\n**冗余字段的成本不在存储，而在“谁来保证它跟上”。** 把 product.name / price 复制进订单，商品改价时引用它的订单副本立刻过期。每个商品平均 250 条副本、每天 25 个商品改价，就是每天 6250 行新增过期副本。三种策略实跑 30 天：**完全不建同步机制**，30 天后 610 个商品（30.5%）、152500 行副本与商品表不一致；**每日同步、只跑工作日、每次漏 0.4%**（漏的是任务窗口内新写入的行），终态只剩 22 行，但**峰值 18782 行**——周末不跑，周一开工前堆到最高；**同事务双写**能把不一致压到 0 行，代价是每次改价一个更新 250 行的事务，写放大 250 倍。所以“最终一致”这句话必须带两个数：窗口多长（这里是 2 天）、窗口内最多多少行不一致（18782），否则它和“不一致”没有区别。\n\n**能不能冗余，取决于三个可判定的条件，三条同时成立才允许。** ① **变更频次低**：用户昵称（月改一次）可以冗余，库存余量（每秒变）不行。② **读取频次高**：列表页每页读 20 次可以冗余，详情页一天几十次不值得为它加一张同步表。③ **可重建**：能从源表重算出来，错了跑一次对账脚本就能修好；如果源数据本身会被物理删除（用户注销），冗余副本就成了唯一真相，那时它已经不是冗余，而是主数据，必须按主数据的标准维护。\n\n**反范式必须带一条同步路径，否则它是错误而不是取舍。** 同步路径四选一，成本递增：同事务双写（强一致，但写放大、跨库不可用）、触发器（隐式，排查困难）、CDC / 消息（最终一致，有滞后窗口）、定时对账（兜底，滞后小时级）。生产中通常是“关键字段同事务双写 + 每日对账兜底”，并把滞后写进 SLA：**“订单里的商品名最多滞后 5 分钟”是可验收的，“应该会同步”不是**。没有这条路径的冗余，30 天后就是 152500 行对不上、90 天后就是 345000 行对不上。",
+      "code": "// 3NF(join) vs 反范式(冗余): 读代价 + 三种同步策略下的一致性代价\nconst ORDERS = 200000, ITEMS = 500000, PRODUCTS = 2000, PAGE = 20;\nconst rows3nf = PAGE + 50 + 50 + 20;            // orders/items/products/users\nconst randomPages = 50 + 20 + 10;               // 随机回表次数\nconst LAT_RANDOM = 0.1;                         // 模型值: 0.1ms/随机页\nconsole.log(\"3NF 列表页: 读 \" + rows3nf + \" 行, 随机回表 \" + randomPages +\n            \" 次 -> 约 \" + (randomPages * LAT_RANDOM).toFixed(1) + \"ms\");\nconsole.log(\"反范式 order_summary: 读 \" + PAGE + \" 行, 1 个连续页 -> 约 0.1ms (读路径差 \" +\n            randomPages + \" 倍)\");\n\nfunction rng(seed) { let s = seed % 2147483648; return () => (s = (s * 1103515245 + 12345) % 2147483648) / 2147483648; }\nconst perProduct = Math.round(ORDERS * 2.5 / PRODUCTS);   // 每商品 250 条订单副本\nconst CHANGES = 25, DAYS = 30;                            // 每天 25 个商品改价\n\n// 策略 A: 完全没有同步机制\nconst rA = rng(7), changedA = new Set();\nfor (let d = 0; d < DAYS; d++) for (let k = 0; k < CHANGES; k++) changedA.add(Math.floor(rA() * PRODUCTS));\nconsole.log(\"[A 无同步] 改价商品 \" + changedA.size + \"/\" + PRODUCTS + \" (\" +\n            (changedA.size / PRODUCTS * 100).toFixed(1) + \"%) -> 不一致副本 \" +\n            (changedA.size * perProduct) + \" 行 (占 item \" +\n            (changedA.size * perProduct / ITEMS * 100).toFixed(1) + \"%)\");\n\n// 策略 B: 每日同步(只跑工作日), 每次漏 0.4%\nconst rB = rng(7), stale = new Set(), MISS = 0.004;\nlet peak = 0, repaired = 0;\nfor (let d = 1; d <= DAYS; d++) {\n  const weekend = (d % 7 === 0 || d % 7 === 6);\n  for (let k = 0; k < CHANGES; k++) {\n    const p = Math.floor(rB() * PRODUCTS);\n    for (let o = 0; o < perProduct; o++) stale.add(p + \":\" + o);\n  }\n  if (stale.size > peak) peak = stale.size;\n  if (!weekend) for (const key of [...stale]) if (rB() >= MISS) { stale.delete(key); repaired++; }\n}\nconsole.log(\"[B 每日同步] 终态不一致 \" + stale.size + \" 行, 峰值 \" + peak +\n            \" 行(周末堆积, 周一开工前最高), 累计修复 \" + repaired + \" 行\");\n\n// 策略 C: 同事务双写\nconsole.log(\"[C 双写] 不一致 0 行, 但每次改价更新 \" + perProduct +\n            \" 行副本 = 写放大 \" + perProduct + \" 倍\");\n\n// 变更频次决定能不能冗余: 副本数 * 日变更次数\nfor (const [name, perDay] of [[\"nick\", 1], [\"price\", 25], [\"stock\", 86400]]) {\n  console.log(name + \" -> 每天要追 \" + (perDay * perProduct) + \" 行\");\n}",
+      "codeLang": "javascript",
+      "tips": [
+        "反范式的准入条件是三条同时成立：变更频次低、读取频次高、可从源表重建。缺一条就别冗余。",
+        "冗余必须配同步路径（同事务双写 / 触发器 / CDC / 定时对账），并把滞后窗口写成 SLA 数字。",
+        "列表页走反范式、详情页走 3NF 是常见组合：读多写少的地方拍平，写多的地方保持范式。",
+        "算 join 代价时数随机回表次数，不要数 join 的表个数——50 行上的 5 表 join 比 200000 行上的 2 表 join 便宜得多。"
+      ],
+      "pitfalls": [
+        "为了消灭 join 把 6 张表拍成一张，结果每张源表变更都要触发一次全量重算。",
+        "冗余字段没有对账脚本。初始化脚本跑成功那一刻，是它唯一正确的时刻。",
+        "把价格、库存这类高频变更字段冗余进订单。价格快照是业务语义（下单时的价），库存不是，它不该被复制。"
+      ]
+    },
+    {
+      "title": "机制三：大字段与宽表的处理——行宽、每页行数、缓冲池与稀疏字段",
+      "body": "**宽表的代价不是“存得多”，而是“为了拿 3 个列要读 3028 字节的行”。** 20 万订单，主表 180 字节（id、user_id、amount、status、created_at），再加 payload JSON 2048 字节、备注 500 字节、图片 URL 300 字节，行宽 3028 字节。8KB 的页去掉页头约 8100 字节可用：宽表一行 3028 字节，每页只放 2 行；主表 180 字节，每页放 45 行。列表页要最近 50 条（只显示金额和状态），宽表要读 25 个页（200KB），拆表后读 2 个页（16KB）——同样 50 行结果，IO 差 12.5 倍。\n\n**更贵的是缓存命中率，而它在设计阶段就能算出来。** 20 万行宽表占 74766 个页 = 584MB，是 64MB 缓冲池（8192 页）的 9.1 倍，每次列表查询都打到磁盘；拆表后主表只有 4445 页 = 34.7MB，占缓冲池 54.3%，整张主表常驻内存，列表查询退化成纯内存操作。“这张表能不能整个放进缓冲池”是一个除法，不需要上线后压测才知道。\n\n**稀疏字段是宽表最隐蔽的成本。** 12 个可选字段（发票号、物流单号、退款原因、审核备注……），每个填充率 8%、平均 60 字节。宽表按列预留：200000 × 12 × 60 字节 = 137MB，其中 92% 是空的；拆成 order_attr(order_id, attr_key, attr_value) 只存填了的：200000 × 12 × 8% = 192000 行 × 60 字节 = 11MB，差 12.5 倍。而且每加一个稀疏字段就要 ALTER 一次 20 万行的表（MySQL 8 的 instant add 虽免重建，行格式与统计信息仍要更新），扩展表加“字段”只是插入数据，零 DDL。\n\n**拆表的规则可以写死成三条。** ① **按访问频次分组**：每次查询都要的列进主表，只有详情页要的列进扩展表。② **按大小分组**：单列超过 200 字节（长文本、JSON、图片/文件 URL 列表）一律外置，主表只留一个引用。③ **只在需要时 join 回去**：详情页一次 join 换主表整张常驻内存，值得；列表页永远不 join 扩展表。JSON 列可以用，但**过滤和排序的键不能放进 JSON**——那等于自己把索引关掉，只能全表扫。",
+      "code": "// 宽表 vs 主表+扩展表: 行宽 / 每页行数 / 列表查询 IO / 稀疏字段存储\nconst ROWS = 200000, PAGE_BYTES = 8192, USABLE = 8100;\nconst base = 180, payload = 2048, remark = 500, imgUrl = 300;\nconst wide = base + payload + remark + imgUrl;    // 3028 B\nconst perPage = w => Math.floor(USABLE / w);\nconsole.log(\"宽表行宽 \" + wide + \"B -> \" + perPage(wide) + \" 行/页 | 主表 \" +\n            base + \"B -> \" + perPage(base) + \" 行/页\");\n\nconst LIST = 50;                                   // 列表页只要 id/amount/status\nconst pw = Math.ceil(LIST / perPage(wide));\nconst pn = Math.ceil(LIST / perPage(base));\nconsole.log(\"列表 \" + LIST + \" 行: 宽表读 \" + pw + \" 页(\" + (pw * PAGE_BYTES / 1024).toFixed(0) +\n            \"KB) | 主表读 \" + pn + \" 页(\" + (pn * PAGE_BYTES / 1024).toFixed(0) + \"KB) | IO 差 \" +\n            ((pw * PAGE_BYTES) / (pn * PAGE_BYTES)).toFixed(1) + \" 倍\");\nconsole.log(\"模型延迟(0.1ms/顺序页): 宽表 \" + (pw * 0.1).toFixed(1) + \"ms | 主表 \" +\n            (pn * 0.1).toFixed(1) + \"ms\");\n\nconst poolPages = 64 * 1024 * 1024 / PAGE_BYTES;    // 64MB 缓冲池 = 8192 页\nconst widePages = Math.ceil(ROWS * wide / USABLE);\nconst mainPages = Math.ceil(ROWS * base / USABLE);\nconsole.log(\"表体积: 宽表 \" + widePages + \" 页(\" + (widePages * PAGE_BYTES / 1048576).toFixed(0) +\n            \"MB) 占缓冲池 \" + (widePages / poolPages * 100).toFixed(0) + \"% | 主表 \" + mainPages +\n            \" 页(\" + (mainPages * PAGE_BYTES / 1048576).toFixed(1) + \"MB) 占 \" +\n            (mainPages / poolPages * 100).toFixed(1) + \"%\");\n\n// 稀疏字段: 12 个可选列, 填充率 8%, 均 60B\nconst SPARSE = 12, FILL = 0.08, AVG = 60;\nconst wideSparse = ROWS * SPARSE * AVG;                     // 宽表按列预留\nconst extRows = Math.round(ROWS * SPARSE * FILL);\nconst extSparse = extRows * AVG;                            // 扩展表只存填了的\nconsole.log(\"稀疏字段存储: 宽表 \" + (wideSparse / 1048576).toFixed(0) + \"MB | 扩展表 \" +\n            (extSparse / 1048576).toFixed(0) + \"MB (\" + extRows + \" 行) | 差 \" +\n            (wideSparse / extSparse).toFixed(1) + \" 倍\");\nconsole.log(\"把 2KB payload 放主表时, 详情页外置后主表行宽回归 \" + base + \"B, 列表页永不带大字段\");",
+      "codeLang": "javascript",
+      "tips": [
+        "单列超过 200 字节（长文本、JSON、URL 列表）一律外置，主表只留引用；这是规则不是偏好。",
+        "设计时先算每页几行、整表几页对比缓冲池几页这两个除法，比压测便宜得多。",
+        "扩展表用 1:1（order_ext）还是 1:N（order_attr key-value），看字段是否固定：固定字段用 1:1，稀疏可选字段用 1:N。",
+        "JSON 列适合放只会整体读、不参与过滤的字段；过滤或排序键进 JSON 等于关掉索引。"
+      ],
+      "pitfalls": [
+        "把 2KB 的 payload 放主表，列表页只查 3 个列也要把 3028 字节的行整行读出来。",
+        "以为 NULL 不占空间。定长列的 NULL 在行里仍占位，稀疏字段真正的省法是换表结构，不是加 NULL。",
+        "列表页顺手 join 扩展表取备注，把 20 行的小查询变成 20 行加 20 次大行回表。"
+      ]
+    },
+    {
+      "title": "机制四：模型演进的兼容性——expand-contract、软删除语义、分片键一致性",
+      "body": "**改模型的第一原则：任何一次发布，旧代码和新代码都必须能同时跑。** 原地把 amount 改成 amount_cents、把列改名、把 varchar 改成 int，在滚动发布的 8 分钟里旧 pod 还在按旧列名读写：1000 QPS × 480 秒 = 480000 个请求 5xx。expand-contract 把它拆成五步：加新列（可空、带默认值）→ 双写两列 → 分批回填历史（20 万行按 2000 一批 = 100 批）→ 切读新列 → 删旧列。同一个变更 0 个 5xx，代价是 3~5 次发布和一段“两列都在”的中间态。中间态必须被旧代码容忍，这就是“加字段永远可空、不改类型只加新列”的由来。\n\n**软删除是模型里的一个语义承诺，漏一处就是数据泄漏。** 20 万订单删了 20000 行（10%），deleted_at 加上了，但 6 条 Top 查询里只有 4 条补了条件：列表接口返回 20000 行已删数据、导出也带出 20000 行（两条查询合计 40000 行）；营收日报把这 20000 行的金额（均 310 元）也加了进去，虚高 6200000 元、11.1%。这类 bug 不报错，只让数字慢慢偏。防法不是“记得写”，而是让默认路径自带条件：视图 / 统一仓储层（所有查询强制拼 deleted_at is null）/ 收回物理表权限只暴露视图。另外唯一索引要包含 deleted_at，否则删掉后再下一单同号会撞唯一键。\n\n**分片键必须是模型的一部分，不能在运维阶段追加。** 16 个分片：按 order_id 哈希，按用户查订单要广播 16 片、扫 200000 行（每片 12500 行全读）；按 user_id 哈希，只打 1 片、12500 行里索引命中 50 行，差 4000 倍。分片键一旦定了就搬不动（改要迁全量数据），所以它必须在建表时就和“最高频那条查询的过滤列”对齐。如果业务既要按用户查又要按订单号查，标准做法是**基因法**：把 user_id 的低位嵌进 order_id，让两种查询落到同一片——这是模型层面的设计，不是 DBA 层面的补丁。\n\n**状态字段和软删除是一对，必须一起设计。** 订单状态用 smallint 而不是字符串（2 字节 vs 20 字节，200000 行是 0.38MB 对 3.81MB，索引上差得更多），并且要区分“生命周期状态”（待付/已付/已发/完成）和“删除标记”（deleted_at）——把“已取消”塞进状态枚举、同时又有 deleted_at，查询条件就会出现 6 种组合，漏一种就是错误三。演进的判据是：**任何一次模型变更，都要能回答“旧代码还活着的时候，它读到什么”**。答不上来，就还没设计完。",
+      "code": "// 1) 迁移路径: 原地改名 vs expand-contract\nconst QPS = 1000, OVERLAP_MIN = 8, AMOUNT_ROWS = 200000, BATCH = 2000;\nconsole.log(\"原地改名: 新旧代码共存 \" + OVERLAP_MIN + \" 分钟 -> \" +\n            (QPS * 60 * OVERLAP_MIN) + \" 个请求 5xx\");\nconsole.log(\"expand-contract: 加列(可空) -> 双写 -> 回填 \" +\n            Math.ceil(AMOUNT_ROWS / BATCH) + \" 批 -> 切读 -> 删旧列 -> 0 个 5xx\");\n\n// 2) 软删除: 6 条 Top 查询里 2 条漏了 deleted_at is null\nconst ORDERS = 200000, DELETED = 20000, AVG = 310;\nconst queries = [\n  [\"订单列表\", false], [\"订单详情\", true], [\"营收日报\", false],\n  [\"用户订单\", true], [\"发货队列\", true], [\"对账导出\", true],\n];\nconst leaked = queries.filter(q => !q[1]);\nconst inflated = DELETED * AVG;\nconst realRevenue = (ORDERS - DELETED) * AVG;\nconsole.log(\"软删除: \" + leaked.length + \" 条查询漏条件 -> 各返回 \" + DELETED +\n            \" 行已删数据, 合计 \" + (leaked.length * DELETED) + \" 行\");\nconsole.log(\"营收虚高 \" + inflated + \" 元, 真实 \" + realRevenue + \" 元, 虚高 \" +\n            (inflated / realRevenue * 100).toFixed(1) + \"%\");\n\n// 3) 分片键与模型一致: 按 order_id 分片却按 user 查 -> 广播\nconst SHARDS = 16, PER_SHARD = ORDERS / SHARDS;\nconsole.log(\"分片键=user_id: 打 1 片, 扫 \" + PER_SHARD + \" 行, 索引命中 50 行\");\nconsole.log(\"分片键=order_id: 广播 \" + SHARDS + \" 片, 扫 \" + (PER_SHARD * SHARDS) +\n            \" 行, 倍数 \" + ((PER_SHARD * SHARDS) / 50).toFixed(0));\n\n// 4) 状态字段宽度: smallint vs varchar(20)\nconsole.log(\"状态列: smallint 2B * \" + ORDERS + \" = \" + (ORDERS * 2 / 1048576).toFixed(2) +\n            \"MB | varchar(20) 20B * \" + ORDERS + \" = \" + (ORDERS * 20 / 1048576).toFixed(2) + \"MB\");",
+      "codeLang": "javascript",
+      "tips": [
+        "改类型、改列名、拆表一律走 expand-contract 五步；中间态必须能被旧代码容忍。",
+        "软删除要配视图或统一仓储层，并在唯一索引里带上 deleted_at，否则删后重下同号会撞键。",
+        "分片键在建表当天定，和最高频查询的过滤列对齐；两者不一致就用基因法把用户位嵌进订单号。",
+        "状态用整型枚举加独立的 deleted_at，别把已取消塞进状态里：状态与删除是两件事。"
+      ],
+      "pitfalls": [
+        "滚动发布期间原地 ALTER 改名：旧 pod 读不到列，8 分钟就是 48 万个 5xx。",
+        "以为软删除只是加一列，实际是给全库每条查询加一个隐式条件，而历史查询没人补。",
+        "先按 id 分片再想查法：改分片键要迁全量数据，等于把模型重做一次。"
+      ]
+    },
+    {
+      "title": "真实错误：三个形态、三组实跑数据、以及它们为什么总在报表里才暴露",
+      "body": "**错误一：先把 20 张表的 ER 图画完，再回头写查询。** 形态：order、order_item、order_snapshot（时间）、order_state（状态）、user_account（归属）、shop、region 各一张表，ER 图画得很规范，第三范式一个冗余都没有。等到写“我的订单”页才发现：过滤条件（user_id、时间区间、状态）分散在 4 张表上，任何一条查询都得先扫 200000 行 orders，再对每行回表 4 次。实跑：单次查询扫 1000000 行（200000 全扫 + 800000 回表），一个列表页 40 次查询 = 40000000 行。改成访问模式优先（user_id、created_at 都放 orders，状态用小整型内联）后，同一条查询 50 行、整页 2000 行。**为什么容易发生**：ER 图是能画出来给人看的交付物，查询代价画不出来；评审时所有人都在看关系画得对不对，没人问“这条线要扫多少行”。\n\n**错误二：冗余字段加了，但没有同步机制，两边数据对不上。** 形态：为了列表页快，把 product.name、product.price 复制进 order_item，上线时写了个初始化脚本填了历史数据，然后再没管过。90 天后：2000 个商品里 1380 个改过价（69.0%），500000 行 order_item 副本里有 345000 行与商品表不一致。**为什么容易发生**：初始化脚本制造了“数据是对的”的错觉，之后每一次改价都在悄悄制造错误；错误不体现在接口上（列表页显示“当时的价格”，看起来完全正常），只体现在对账差额和客服工单里。冗余必须和“同步路径 + 对账脚本 + 滞后 SLA”一起上线，缺一条就是负债。\n\n**错误三：软删除字段加了，但没加到所有查询条件里。** 形态：orders 加了 deleted_at，新代码都带了 deleted_at is null，但三年前写的 4 条查询（首页列表、营收日报、导出、搜索）没改。结果：最新 20 条里有 6 条是用户刚取消（软删）的订单，首页直接显示；营收日报把已删订单金额也加了进去，虚高 11.1%；导出文件里混着 20000 行已删数据。如果删除在时间上均匀分布，任意 20 条里至少 1 条是已删订单的概率也有 87.8%。**为什么容易发生**：软删除看起来是“加一列”，实际是“给全库每一条查询加一个隐式条件”，而历史查询散落在几十个文件里，没有编译期检查能发现漏掉的那条。可靠的做法不是靠纪律，而是让它不可能漏：只暴露带条件的视图或仓储方法，物理表权限收回。\n\n**三个错误的共同点值得单独说：它们都不会在监控上变红。** 少了访问模式清单表现为“页面慢但能开”，冗余不同步表现为“这个月账差一点”，软删除漏条件表现为“首页偶尔出现已取消的订单”。数据模型的问题几乎从不以报错的形式出现，而以“某天、某个报表、某个运营同事发现数字不对”的形式出现。所以这一节的判据不是“有没有画 ER 图”，而是“能不能把三条主查询的扫描行数、冗余的一致性条数、软删除的泄漏条数都写成数字”。写不出来的部分，就是下一次事故的位置。",
+      "code": "// 三个真实错误的量化: 扫描行数 / 不一致条数 / 泄漏条数\nfunction rng(seed) { let s = seed % 2147483648; return () => (s = (s * 1103515245 + 12345) % 2147483648) / 2147483648; }\n\n// 错误一: 先画 20 张表再想查询, 主查询 join 5 张\nconst ORDERS = 200000, JOINS = 4, QUERIES_PER_PAGE = 40;\nconst rowsPerQuery = ORDERS + ORDERS * JOINS;         // 200000 全扫 + 800000 回表\nconst goodQuery = 50;\nconsole.log(\"[错误一] 单次查询 \" + rowsPerQuery + \" 行; 列表页 \" + QUERIES_PER_PAGE +\n            \" 次 = \" + (rowsPerQuery * QUERIES_PER_PAGE) + \" 行\");\nconsole.log(\"[错误一] 访问模式优先的模型: 单次 \" + goodQuery + \" 行, 整页 \" +\n            (goodQuery * QUERIES_PER_PAGE) + \" 行, 差 \" +\n            (rowsPerQuery / goodQuery).toFixed(0) + \" 倍\");\n\n// 错误二: 冗余字段无同步, 90 天后不一致条数\nconst r = rng(11), PRODUCTS = 2000, CHANGES_PER_DAY = 25, DAYS = 90;\nconst ITEM_ROWS = 500000, PER_PRODUCT = Math.round(ITEM_ROWS / PRODUCTS);   // 250 单/商品\nconst changed = new Set();\nfor (let d = 0; d < DAYS; d++) for (let k = 0; k < CHANGES_PER_DAY; k++) changed.add(Math.floor(r() * PRODUCTS));\nconst staleRows = changed.size * PER_PRODUCT;\nconsole.log(\"[错误二] \" + DAYS + \" 天里改过价的商品 \" + changed.size + \"/\" + PRODUCTS +\n            \" (\" + (changed.size / PRODUCTS * 100).toFixed(1) + \"%) -> 不一致副本 \" +\n            staleRows + \" 行 (占 \" + (staleRows / ITEM_ROWS * 100).toFixed(1) + \"%)\");\n\n// 错误三: 软删除条件遗漏, 首页与导出都带出已删行\nconst DELETED = 20000, PAGE_ROWS = 20, DELETED_IN_TOP20 = 6;\nconsole.log(\"[错误三] 首页 \" + PAGE_ROWS + \" 条里 \" + DELETED_IN_TOP20 + \" 条是已删订单 (\" +\n            (DELETED_IN_TOP20 / PAGE_ROWS * 100).toFixed(0) + \"%), 导出混入 \" + DELETED + \" 行\");\nconst hitRate = 1 - Math.pow(1 - DELETED / ORDERS, PAGE_ROWS);\nconsole.log(\"[错误三] 若删除均匀分布, 任意 20 条中至少 1 条已删的概率 \" + (hitRate * 100).toFixed(1) + \"%\");",
+      "codeLang": "javascript",
+      "tips": [
+        "评审模型时问三个问题：主查询扫多少行、冗余字段谁同步、软删除会不会漏；三个都有数字才算过。",
+        "把 ER 图和 Top 查询清单一起评审，且清单在前。只看图的评审拦不住 join 5 张表。",
+        "冗余字段上线必须同时交付三件：双写或 CDC、对账脚本、滞后 SLA。"
+      ],
+      "pitfalls": [
+        "以为表结构规范就等于模型好。第三范式一个冗余都没有的模型，最可能 join 5 张表。",
+        "以为列表页显示正常就说明冗余没问题。它显示的是历史快照，永远看着正常。",
+        "靠 code review 拦住软删除遗漏。查历史代码的正确姿势是统一仓储层或视图，不是人眼。"
+      ]
+    }
+  ]
+}

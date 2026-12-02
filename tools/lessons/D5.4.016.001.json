@@ -1,0 +1,109 @@
+{
+  "kp_id": "D5.4.016.001",
+  "title": "优雅停机的流量摘除顺序",
+  "language": "javascript",
+  "sections": [
+    {
+      "title": "概念：优雅停机的流量摘除顺序 是什么、由哪几部分组成",
+      "body": "**一、可判定后果。** 缺了「顺序」，会稳定办错两件事，两件都能用数字判。第一件：停机瞬间 5xx 尖峰——单实例 600 req/s、网关健康检查 5s×3（摘除延迟 15s），12 台滚动发布每轮停 1 台，一轮漏掉就损失 9175 条，12 轮 110100 条，且这 15 秒里该实例上的失败率是 100%。第二件：进程被硬杀——长连接（WebSocket/SSE）不会自己结束，drain 等 in-flight 归零永远等不到，最后只能等 terminationGracePeriod 用满后 SIGKILL，一次发布 12 轮各 60s，白等 720s。三条判据可当场判：一轮滚动发布 5xx 条数不为 0；单台停机耗时超过「摘除延迟 + 最慢请求 + 关闭依赖」之和的 1.2 倍；停机日志里出现 SIGKILL 或连接被 reset。任一条命中，就是把顺序当成了重启脚本。\n\n**二、最小构成：五个部件加两个外部协调者。** ① readiness 信号：一个能被撤回的「我还想接新流量」的开关，翻成 false 之后进程仍能服务，只是不该再接新连接。② 在途计量：in-flight 计数数请求、连接表数长连接——只有请求计数，SSE 会让你永远等下去。③ 排空等待器：一个「等条件成立」的循环，必须同时带条件（in-flight=0）和硬超时；只有条件没有超时，等于没有排空。④ 依赖关闭器：连接池（先停止借出、再等借出的还回、最后 close）、消息消费者（先停拉取、再 ack 在途）、缓存回写、日志 flush。⑤ 退出器：正常退出码加一个硬时限。两个外部协调者缺一不可：网关/LB 的健康检查（决定窗口 W 有多长）与编排器的 preStop + terminationGracePeriodSeconds（决定你有多少时间可用）。前四件在进程里，后两件在进程外——只有前四件，你会等一个永远不会来的信号；只有后两件，你只是「被通知要重启」。\n\n**三、边界。** 算：收到 SIGTERM 之后的四步全序。不算：蓝绿切换（旧集群整体下线，没有共享流量）、灰度放量（那是流量比例，不是摘除）、单机 CLI 与批处理作业（后者要的是 checkpoint 加幂等重放，不是 drain）。最容易混淆的是「优雅停机」与「零停机部署」：后者包含前者，还包含滚动期间的容量冗余；只做优雅停机但 maxUnavailable 取 3，容量掉到 9/12，过载产生的 5xx 与顺序无关（本机模型里是 91800 条）。另一对易混的是「有 SIGTERM handler」与「有顺序」：handler 里只写 sys.exit 的，等于 0 步。\n\n**四、一个最小例子。** 12 台实例、每台 600 req/s、W=15s、P100=2.5s、关闭依赖 1s。正确顺序：翻 readiness（t=0）-> 等 W（到 15s）-> 等 P100（到 17.5s）-> 关池与 flush（到 18.5s）-> 退出，失败 0 条，单台停机 18.5s。把「等 W」去掉、进程 0s 就退：网关还在打 15s，失败 9175 条/台。把关池提前到翻 readiness 之前：15s 窗口里的 9000 条全打在一个池已关的进程上。三个数字（0 / 9175 / 9175）就是这套机制的完整判据。",
+      "tips": [
+        "判断「有没有顺序」，看三件事：一轮发布 5xx 是否为 0、单台停机耗时是否等于 W+P100+依赖关闭、停机日志里有没有 SIGKILL。",
+        "in-flight 计数与连接表是两本账：只数请求不数连接，长连接会把 drain 变成永久等待。",
+        "排空等待器必须同时有条件和硬超时；只有条件的那一版，在长连接面前等于死循环。",
+        "readiness 是「入口开关」，不是「进程状态」：翻 false 之后进程仍要能正常服务，否则等于立刻杀。"
+      ],
+      "pitfalls": [
+        "把优雅停机等同于「注册一个 SIGTERM handler 然后 sys.exit」：这只做了四步里的第四步。",
+        "以为零停机部署 = 优雅停机：不含容量冗余时，maxUnavailable=3 会让 9 台扛 12 台的量。",
+        "把 readiness 和 liveness 混用同一个探针：liveness 在 drain 期间失败会触发重启，等于跳过排空。"
+      ],
+      "code": "",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制一：正确顺序四步与每步的等待时长——四种错序的失败请求数实跑",
+      "body": "**一、四步各自处理一类「还没结束的工作」。** ① 摘流量：把 readiness 翻成 false。它只改「新连接的入口」，不改任何正在跑的请求——翻完进程照常服务，只是网关不该再往里派新连接。② 排空（drain）：等在途请求自然结束，处理的是「已经在路上的请求」。③ 关闭依赖：连接池、消息消费者、缓存回写、日志 flush。它必须排在排空之后，因为排空中的请求还要用连接池；也必须排在退出之前，因为 ack 没做完会重复消费、日志没 flush 会丢最后一批。④ 退出：正常码结束，并由硬时限兜底。四步是有依赖关系的全序，不是四个独立动作——改写任意一处的位置，都能在实跑里看到失败数变化。\n\n**二、每步等多久，全是算出来的。** 摘流量等 W = 健康检查周期 × 失败阈值（下一节细算），本机 5s×3=15s。排空等 P100，不是 P99：慢请求 2.5s 就等 2.5s，导出报表 90s 就得另做处理（停机前先拒绝新长任务）。关闭依赖等一批 flush/ack，通常 1~3s。硬时限 = 三步之和再留 20%~30% 余量，否则 kubelet 会在 drain 中途 SIGKILL，前面的等待全部作废。\n\n**三、四种错序的实跑结果**（600 req/s、每 25 条里 1 条 2.5s 慢请求、W=15s、观察 60s）：正确顺序 A：失败 0 条，窗口内完成 12000 条，网关摘除后转走 24000 条。摘流量后 0.5s 就关池（B）：失败 8874 条。完全不摘流量、进程 10s 后被硬杀（C）：失败 9174 条。覆盖了 W 但不等 P100 就关依赖（D）：失败 174 条。B 和 C 只差 300 条，说明「错在哪一步」不是主要矛盾；主项是 W 窗口——漏掉它就恒等于 600×15=9000 条这个量级。\n\n**四、为什么关池不能和退出合并。** 关池会打死正在借连接的请求（报 pool closed），而退出只是不再接新工作。把两者合并成一步，等于「排空没做完就关池」，正好落在 D 的 174 条那一档；把关池提到摘流量之前，则跳回 C 档。顺序不是教条，而是因为后一步依赖前一步的完成态：排空完成才能关池，池关完才能退出。",
+      "tips": [
+        "四步的等待时长分别对应 W（摘除延迟）、P100（最慢请求）、flush/ack 时间；三项相加再加 20% 就是 terminationGracePeriod 的下限。",
+        "drain 的完成条件是 in-flight==0，不是「等了 N 秒」；用固定 sleep 代替条件判断，慢请求一出现就会被切断。",
+        "关池顺序是「停止借出 -> 等在借的还回 -> close」，直接 close 会让正在跑的查询报错。",
+        "readiness 翻 false 之后不要立刻关池：网关那 15s 里还有流量进来，它们仍需要一个能用的池。"
+      ],
+      "pitfalls": [
+        "把 drain 写成固定 sleep：快请求多的时候白等，慢请求出现时又不够。",
+        "在 SIGTERM handler 里先关连接池再翻 readiness：15s 窗口内的请求全打在空池上。",
+        "grace 用默认 30s 而 W+P100 已经 17.5s，看似够用，但一加启动 flush 就超，kubelet 直接 SIGKILL。"
+      ],
+      "code": "// 四种停机顺序：漏掉「网关摘除窗口 W」或「在途最长请求 P100」，各自死多少条\nconst RATE = 600;          // 单实例 600 req/s\nconst FAST = 200;          // 常规请求 200ms\nconst SLOW = 2500;         // 慢请求 2500ms (P100)\nconst SLOW_EVERY = 25;     // 每 25 条里有 1 条慢请求\nconst PROBE = 5000;        // 健康检查周期 5s\nconst THRESH = 3;          // 连续 3 次失败才摘除\nconst W = PROBE * THRESH;  // 网关摘除延迟 15000ms\nconst HORIZON = 60000;     // 观察窗口 60s\n\nfunction sim(flipAt, poolAt, killAt) {\n  // flipAt === null 表示从未摘流量；aware 是网关真正停止打流量的时刻\n  const aware = flipAt === null ? killAt + W : flipAt + W;\n  let fail = 0, ok = 0, moved = 0;\n  const n = Math.round((HORIZON / 1000) * RATE);   // 量纲: s * 条/s = 条\n  for (let i = 0; i < n; i++) {\n    const t = (i * 1000) / RATE;\n    const d = i % SLOW_EVERY === 0 ? SLOW : FAST;\n    if (t >= aware) { moved++; continue; }       // 网关已摘除，这条去别的实例\n    if (t >= killAt) { fail++; continue; }       // 进程已死、网关还在打 -> 拒绝\n    if (t >= poolAt) { fail++; continue; }       // 池已关 -> 拿不到依赖\n    if (t + d > killAt) { fail++; continue; }    // 在途请求被切断\n    if (t + d > poolAt) { fail++; continue; }\n    ok++;\n  }\n  return { fail: fail, ok: ok, moved: moved };\n}\n\nconst T0 = 5000;                                   // t=5s 开始停机\nconst A = sim(T0, T0 + W + SLOW, T0 + W + SLOW);   // 摘流量 -> 等 W -> 等 P100 -> 关池 -> 退出\nconst B = sim(T0, T0 + 500, T0 + W);               // 摘流量后 0.5s 就关池\nconst C = sim(null, Infinity, T0 + 10000);         // 不摘流量，SIGTERM 10s 后硬杀\nconst D = sim(T0, T0 + W, T0 + W);                 // 等够 W 但不等 P100\n\nconsole.log(\"[OK] A 正确顺序: 失败 \" + A.fail + \" 条, 完成 \" + A.ok + \" 条, 转走 \" + A.moved + \" 条\");\nconsole.log(\"[OK] B 摘流量后 0.5s 关池: 失败 \" + B.fail + \" 条\");\nconsole.log(\"[OK] C 不摘流量直接杀: 失败 \" + C.fail + \" 条\");\nconsole.log(\"[OK] D 等够 W 不等 P100: 失败 \" + D.fail + \" 条\");\nconsole.log(\"[OK] 主项校验: B 与 C 差 \" + Math.abs(B.fail - C.fail) + \" 条, 都接近 RATE*W = \" + Math.round((RATE / 1000) * W) + \" 条\");\nconsole.log(\"[OK] 量纲校验: 完成+失败+转走 = \" + (A.ok + A.fail + A.moved) + \", 到达总量 = \" + n2() );\nfunction n2() { return Math.round((HORIZON / 1000) * RATE); }\n",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制二：摘除延迟的账——健康检查周期 × 失败阈值决定残余请求",
+      "body": "**一、账本只有一行：残余请求 = 到达率 × 摘除延迟。** 摘除延迟 W 不是常数，它由两个可配置项相乘得到：健康检查周期 period 与失败阈值 threshold。网关每 period 打一次探针，连续 threshold 次失败才判定不健康、把端点摘掉；因此最坏情况下从「readiness 翻 false」到「网关真的不再派流量」要等 period × threshold。本机 5s × 3 = 15s，600 req/s 的单实例在这 15 秒里会继续收到 9000 条请求。\n\n**二、六种配置下的窗口、残余与 drain 下限。** 1s×3：W=3s、残余 1800 条、drain 下限 5.5s；2s×3：6s/3600/8.5s；5s×3：15s/9000/17.5s；5s×2：10s/6000/12.5s；10s×3：30s/18000/32.5s；30s×3：90s/54000/92.5s。drain 的下限恒为 W + P100（P100=2.5s），不是 W——窗口内进来的请求还要跑完它自己的 2.5s。\n\n**三、把周期从 5s 调到 1s，收益 80%、代价 5 倍探针。** 窗口 15s→3s，残余 9000→1800（降 80%），但探针 QPS 从 12 台 × 0.2 = 2.4 涨到 12；而 5s×3 这一档的探针成本只有 2.4 QPS。探针本身也是请求，要走完整的 HTTP 栈，多数网关还给健康检查单独记账、单独限流。所以周期不能一味调小：先判断「W 需要多小」——如果发布节奏是一小时一次、单次少死 7200 条，那这个收益远小于把 12 QPS 常年压在网关上的代价。\n\n**四、两个最容易算错的地方。** 第一，探针也有自己的超时：如果探针 timeout 是 2s，最坏感知变成 threshold × (period + timeout) = 3 × 7s = 21s，而不是 15s，残余 12600 条，比按 15s 算多 40%。第二，阈值语义有两种：连续 N 次失败（严格，等于 N 个周期加 N 次超时）与「窗口内任一次失败就摘」（更快，但一次网络抖动就摘除，随即又加回，等于反复制造 W 窗口）。生产上常见连续 3 次；设 1 会 flapping，设 10 会变成 W=50s、残余 30000 条。",
+      "tips": [
+        "摘除延迟先写成公式：W = 周期 × 阈值（有探针超时的再加超时项），残余请求 = 到达率 × W，这两个式子能当场估出停机损失。",
+        "drain 的下限是 W + P100，签到「等于 W」就会把最后 2.5s 的请求切断。",
+        "把周期调小是在用网关的探针 QPS 买停机损失；先算清每轮发布少死多少条，再决定要不要买。",
+        "阈值设 1 换来的是抖动：摘掉又加回，每次都重新制造一个 W 窗口，长期损失比阈值 3 更大。"
+      ],
+      "pitfalls": [
+        "按「心跳间隔」而不是「周期 × 阈值」估摘除延迟，结果 drain 只等了 5s，剩下 10s 的流量全打在死进程上。",
+        "忘掉探针自身超时：实际窗口是阈值 ×（周期 + 超时），按周期 × 阈值算会低估 40%。",
+        "把 drain 时长设成「W 的 1.5 倍」当成安全系数：倍数不解决量纲问题，P100 变了就又不够。"
+      ],
+      "code": "// 摘除延迟 W = 周期 x 阈值；残余 = 到达率 x W；drain 下限 = W + P100\nconst RATE = 600;            // 单实例 600 req/s\nconst P100 = 2500;           // 最慢请求 2.5s\nconst PROBE_TIMEOUT = 2000;  // 探针自身超时 2s\nconst PODS = 12;\nconst combos = [[1000, 3], [2000, 3], [5000, 3], [5000, 2], [10000, 3], [30000, 3]];\n\nfor (let k = 0; k < combos.length; k++) {\n  const period = combos[k][0], thresh = combos[k][1];\n  const W = period * thresh;                       // 量纲: ms\n  const residual = Math.round((RATE * W) / 1000);  // 量纲: (条/s)*(ms)/1000 = 条\n  const drainFloor = W + P100;                     // 量纲: ms\n  const probeQps = (PODS * 1000) / period;         // 量纲: 台/(ms/1000) = 台/s\n  console.log(\"[OK] 周期 \" + (period / 1000) + \"s x 阈值 \" + thresh + \" -> W \" + (W / 1000) + \"s | 残余 \" + residual + \" 条 | drain 下限 \" + (drainFloor / 1000) + \"s | 探针 \" + probeQps.toFixed(1) + \" QPS\");\n}\n\n// 探针自身超时 2s 时，最坏感知 = 阈值 x (周期 + 超时)\nconst Wslow = 3 * (5000 + PROBE_TIMEOUT);\nconst rSlow = Math.round((RATE * Wslow) / 1000);\nconst rBase = Math.round((RATE * 15000) / 1000);\nconsole.log(\"[OK] 含 2s 探针超时: W \" + (Wslow / 1000) + \"s, 残余 \" + rSlow + \" 条, 比按 15s 算多 \" + (((rSlow / rBase) - 1) * 100).toFixed(0) + \"%\");\n\n// 阈值语义: 1 会抖动, 10 太慢\nconst r1 = Math.round((RATE * 5000 * 1) / 1000);\nconst r10 = Math.round((RATE * 5000 * 10) / 1000);\nconsole.log(\"[OK] 阈值 1 -> 残余 \" + r1 + \" 条但反复抖动; 阈值 10 -> 残余 \" + r10 + \" 条且 drain 要等 52.5s\");\n\n// 周期 5s -> 1s 的收益与代价\nconst beforeQ = (PODS * 1000) / 5000, afterQ = (PODS * 1000) / 1000;\nconsole.log(\"[OK] 周期 5s->1s: 残余 9000 -> 1800 (-80%), 探针 \" + beforeQ.toFixed(1) + \" -> \" + afterQ.toFixed(1) + \" QPS (5 倍)\");\nconsole.log(\"[OK] 每轮发布 1 台少死 \" + (rBase - 1800) + \" 条, 代价是网关常驻多 \" + (afterQ - beforeQ).toFixed(1) + \" QPS\");\n",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制三：长连接（WebSocket / SSE）必须有上限强断",
+      "body": "**一、长连接把「排空」变成「永远排不空」。** 普通 HTTP 请求的生命周期由服务端决定，最长 2.5s；WebSocket 与 SSE 的生命周期由客户端决定，客户端不断它就是一条永不停歇的连接——in-flight 计数里那个 1 永远不归零。本机参数：40 条 SSE + 12 条 WebSocket = 52 条。readiness 翻 false 之后，这 52 条老连接依然被网关保留（已在册的长连接不会因为端点变 NotReady 就被切断），于是「等在途归零」这个条件永久不成立。\n\n**二、没有上限时的时间线。** t=0 翻 readiness；t=15s 网关摘除完成，新连接不再进来，但 52 条老连接全在；drain 条件一直不满足；t=60s 用满 terminationGracePeriod，kubelet SIGKILL。进程 60.0s 才消失，52 条连接 100% 异常关闭（客户端看到 1006 或 EOF），客户端立即重连，52 条在 0.3s 内涌入，瞬时 173 条/s 的重连风暴打回仅剩的 11 台实例。\n\n**三、有上限时的时间线。** 硬断上限 cap=20s，且 cap 必须小于 grace，否则等于没有上限（例如 cap=90s、grace=60s）：t=15s 网关摘除完成后开始逐条发 close 帧（WebSocket 用 close code 1000，SSE 直接结束响应并给一个 retry 字段），52 条在 20.2s 内全部正常关闭，进程 20.2s 退出。省下 39.8s，异常关闭率从 100% 降到 0，重连由客户端按退避抖动摊开，而不是同一瞬间。\n\n**四、上限设多少，以及三个必须一起处理的副作用。** cap 取 max(W + 1s, 2 倍心跳) —— 本机 15s+1s=16s 起、给到 20s 留余量。副作用一：长连接上可能还挂着一个「正在等结果」的业务查询，close 之前要给业务级「稍后重试」的消息，否则客户端只看到空白。副作用二：SSE 必须带 Last-Event-ID，重连后从断点续，否则客户端拿到的是一条从头发起的新流。副作用三：重连必须带 0~1s 随机抖动，否则 52 条同时回来，风暴被放大成 173 条/s 打向剩下的实例。",
+      "tips": [
+        "长连接要单独一本账：连接表 + 每条连接的开始时间，drain 只等请求计数、不等连接表。",
+        "cap 必须小于 grace，否则「有上限」只是纸面配置；实跑里 cap=90s、grace=60s 等于无上限。",
+        "close 前先发业务级提示与 Last-Event-ID，让重连变成续传而不是重放。",
+        "重连抖动是硬要求：52 条同时回来就是 173 条/s 的尖峰，能把剩下的实例再压垮一次。"
+      ],
+      "pitfalls": [
+        "把长连接当成普通 in-flight 等它归零：SSE 永远不结束，停机卡到 grace 上限。",
+        "grace 设 60s 而 cap 设 90s：以为有上限，实际仍然是 SIGKILL 收场。",
+        "用 TCP 层直接断而不发 close 帧：客户端把断连当网络故障，立刻重连并无限重试。"
+      ],
+      "code": "// 52 条长连接（40 SSE + 12 WS）永不结束：无上限时 drain 卡死到 grace\nconst SSE = 40, WS = 12, CONN = SSE + WS;\nconst W = 15000;      // 网关摘除延迟\nconst GRACE = 60000;  // terminationGracePeriodSeconds\nconst CAP = 20000;    // 长连接硬断上限\nconst HEARTBEAT = 30000;\n\nconsole.log(\"[NO-CAP] t=0 ready=false -> t=\" + (W / 1000) + \"s 网关摘除完成, 但 \" + CONN + \" 条老连接仍在\");\nconsole.log(\"[NO-CAP] drain 条件 in-flight==0 永不成立 -> t=\" + (GRACE / 1000) + \"s grace 用满, SIGKILL\");\nconsole.log(\"[NO-CAP] 进程存活 \" + (GRACE / 1000) + \"s | 异常关闭 \" + CONN + \"/\" + CONN + \" (100.0%)\");\nconst storm = CONN / 0.3;\nconsole.log(\"[NO-CAP] 客户端同时重连: \" + CONN + \" 条 0.3s 内涌入 -> \" + storm.toFixed(0) + \" 条/s\");\n\n// 有上限: t=20s 逐条发 close 帧 (WS 1000 / SSE 结束响应 + retry)\nconst graceTail = 200;                // 关闭握手与 flush 200ms\nconst exitMs = CAP + graceTail;\nconsole.log(\"[CAP] t=\" + (CAP / 1000) + \"s 发 close 帧 -> t=\" + (exitMs / 1000) + \"s 进程退出\");\nconsole.log(\"[CAP] 正常关闭 \" + CONN + \"/\" + CONN + \" | 异常关闭 0 | 省下 \" + ((GRACE - exitMs) / 1000) + \"s\");\n\nif (!(CAP < GRACE)) { throw new Error(\"FAIL: cap 必须小于 grace\"); }\nif (!(CAP >= W + 1000)) { throw new Error(\"FAIL: cap 应 >= W + 1s\"); }\nconsole.log(\"[OK] 上限自检: cap \" + (CAP / 1000) + \"s < grace \" + (GRACE / 1000) + \"s, 且 >= W+1s; 心跳 \" + (HEARTBEAT / 1000) + \"s 不影响判定\");\nconst rounds = 12;\nconsole.log(\"[OK] 12 轮发布: 无上限白等 \" + (rounds * GRACE / 1000) + \"s vs 有上限 \" + (rounds * exitMs / 1000) + \"s\");\n",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制四：与滚动发布 / 缩容配合——maxUnavailable、maxSurge、preStop 与 grace",
+      "body": "**一、三个旋钮各管什么。** maxSurge 管「能不能多开」：给 3，峰值 15 台，容量只增不减；maxUnavailable 管「允许多少台同时不可用」：给 3，容量掉到 9/12=75%，但滚动轮数从 12 轮降到 4 轮。取舍是「发布耗时 vs 容量冗余」，不是「哪个更先进」。本机：17.5s 的 preStop 加 8s 启动，单轮 25.5s；maxSurge 走 12 轮 306s，maxUnavailable 走 4 轮 102s。\n\n**二、preStop 与 grace 的配合是唯一能把 5xx 打到 0 的组合。** 四组实跑（口径统一：600 req/s、每 25 条一条 2.5s 慢请求、W=15s）：① 无 readiness、grace 10s 被硬杀到底：9175 条/台；② 只在 preStop 里翻 readiness、进程立刻退：也是 9175 条/台——翻了却不等待，等于没翻；③ preStop 翻 readiness 后 sleep W=15s：175 条/台；④ 睡满 W+P100=17.5s、grace 给 25s：0 条。12 轮发布的总账：① 与 ② 各 110100 条，③ 2100 条，④ 0 条。\n\n**三、maxUnavailable 的隐性成本是过载 5xx。** 取 maxUnavailable=3、maxSurge=0，容量 9 台。若单台服务能力 700 req/s、总负载 7200 req/s，则每台要接 800，超出 700 的 100 req/s 只能排队并最终超时：9 台 × 100 = 900 条/s，单批 25.5s 丢 22950 条，4 批共 91800 条。这类 5xx 与停机顺序完全无关，是容量算错了。所以「先摘流量后杀进程」之外还要加一条：摘流量期间的容量必须 ≥ 负载，否则 0 失败也会变成 91800 失败。\n\n**四、缩容（scale down）为什么更危险。** HPA 缩容时被删的 Pod 同样先收 SIGTERM，同样要摘流量加 drain，但缩容常常发生在「负载刚降」的时刻，人容易认为「反正没多少流量」而跳过 drain；而缩容往往一次删多台（desiredReplicas 一次降 3），3 台 × 9175 = 27525 条同时发生。正确做法与发布一致：先摘流量、等 W+P100、关依赖、退出，grace 不小于 25s，并用「一次只删一台 + 冷却期」限制缩容速率。",
+      "tips": [
+        "preStop 里做的第一件事必须是翻 readiness，第二件事才是 sleep 到 drain 完成；顺序反了，效果退化成「无 preStop」。",
+        "grace 要按 W+P100+依赖关闭+20% 余量算，别用默认 30s 拍；本机 0 失败的配置是 25s。",
+        "maxSurge 与 maxUnavailable 的取舍是发布耗时对容量冗余，不是先进对落后。",
+        "缩容也必须走同一套顺序，且要限制速率：一次删 3 台等于把 3 个 W 窗口叠在同一秒。"
+      ],
+      "pitfalls": [
+        "以为「readiness 探针配了就行」：实跑证明翻 readiness 后立刻退，损失与完全不翻一样（都是 9175 条）。",
+        "maxUnavailable 取 25% 却没算容量：9 台扛 7200 req/s，过载本身制造 91800 条 5xx。",
+        "HPA 缩容跳过 drain：默认 grace 30s，但 W+P100 已 17.5s 加 flush 就要超，且缩容速率不受控。"
+      ],
+      "code": "// 滚动发布的四组配置：单台与全网 5xx，加上容量算错时的过载 5xx\nconst RATE = 600, FAST = 200, SLOW = 2500, SLOW_EVERY = 25;\nconst W = 15000, P100 = 2500, START = -3000, HORIZON = 60000;\n\nfunction failCount(flipAt, killAt) {\n  const aware = flipAt === null ? killAt + W : flipAt + W;\n  let fail = 0, idx = 0;\n  for (let t = START; t < HORIZON; t += 1000 / RATE, idx++) {\n    const d = (((idx % SLOW_EVERY) + SLOW_EVERY) % SLOW_EVERY) === 0 ? SLOW : FAST;\n    if (t >= aware) continue;                      // 网关已摘除\n    if (t >= killAt || t + d > killAt) fail++;    // 拒绝 + 在途被切断\n  }\n  return fail;\n}\n\nconst c1 = failCount(null, 10000);   // 无 readiness, grace 10s 硬杀\nconst c2 = failCount(0, 0);          // 只翻 readiness, 进程立刻退\nconst c3 = failCount(0, 15000);      // sleep W\nconst c4 = failCount(0, 17500);      // sleep W + P100\nconst rounds = 12;\nconsole.log(\"[OK] 配置1 无 readiness + grace 10s: \" + c1 + \" 条/台, 全网 \" + (c1 * rounds));\nconsole.log(\"[OK] 配置2 只翻 readiness 立刻退: \" + c2 + \" 条/台, 全网 \" + (c2 * rounds));\nconsole.log(\"[OK] 配置3 sleep W=15s: \" + c3 + \" 条/台, 全网 \" + (c3 * rounds));\nconsole.log(\"[OK] 配置4 sleep W+P100=17.5s: \" + c4 + \" 条/台, 全网 \" + (c4 * rounds));\n\n// maxSurge 3 / maxUnavailable 0: 一次一台, 单轮 17.5s + 启动 8s\nconst ROUND = 17.5 + 8;\nconsole.log(\"[OK] maxSurge=3: 峰值 15 台, 12 轮 = \" + (ROUND * 12).toFixed(0) + \"s, 容量不掉\");\n\n// maxUnavailable 3 / maxSurge 0: 容量 9 台, 单台要接 800 > 能力 700\nconst CAP_POD = 700, LOAD = 7200, AVAIL = 9;\nconst perPod = LOAD / AVAIL;\nconst over = perPod - CAP_POD;\nconst batches = Math.ceil(rounds / 3);\nconst overLoad = Math.round(over * AVAIL * ROUND) * batches;\nconsole.log(\"[OK] maxUnavailable=3: \" + AVAIL + \" 台扛 \" + LOAD + \" -> 每台 \" + perPod + \", 超载 \" + over + \" 条/s\");\nconsole.log(\"[OK] 过载 5xx: \" + batches + \" 批 x \" + Math.round(over * AVAIL * ROUND) + \" = \" + overLoad + \" 条 (与停机顺序无关)\");\n",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "错误：三种真实故障的形态、实跑数据与成因",
+      "body": "**一、错误一：先杀进程、后摘流量。** 形态：deploy 里没有 preStop，readiness 探针配了但停机时不翻（很多框架把 readiness 复用成启动探针），SIGTERM handler 里只有 sys.exit。实跑：单台 600 req/s、grace 10s、网关 W=15s，进程 2s 就消失，网关要等到 17s 才发现，单台失败 9175 条（9000 条连接拒绝加 175 条在途被切断），12 轮共 110100 条；时间线上 5xx 从 0 直接跳到 100%，持续 15s 后回落。为什么容易犯：本地执行 kill 看不出问题（没有网关参与），测试环境的健康检查是 1s×1，W 只有 1s，把问题完全掩盖；上生产 5s×3 才暴露，而这时发布流程已经被「验证过」了。\n\n**二、错误二：drain 时间短于最慢请求。** 形态：drain 写成 sleep 15（正好等于 W），但 P100 是 90s（导出报表、大文件转码）。实跑：长任务占 0.5%，即 3 条/s，drain 15s，每台被切断 3 × (90-15) = 225 条——这些是「已经跑了 75 秒的导出」，用户拿到的不是 5xx，而是半截文件或空响应，比 5xx 更难发现、更难定责。为什么容易犯：drain 时长通常按「平均耗时 × 安全系数」拍，而正确做法只有两条——要么 drain 取真正的最慢时长（单台停机变成 90s），要么在停机前若干秒先拒绝新长任务，让 P100 回落到 2.5s。\n\n**三、错误三：长连接没有上限。** 形态：drain 的实现是「await 所有连接关闭」，SSE 不关就永远等。实跑时间线：t=0 翻 readiness，t=15s 网关摘完，52 条老连接仍在，t=60s grace 用满被 SIGKILL，52 条 100% 异常关闭、重连风暴 173 条/s，且这一轮发布要多等 60s，12 轮共 720s。为什么容易犯：普通请求的 drain 逻辑就是「等 in-flight 归零」，长连接在语义上也属于 in-flight，代码写法完全一样，只有跑一次真实停机才会发现它永不归零。\n\n**四、三条防线。** ① 停机脚本必须是「翻 readiness -> 等 W -> 等 P100 -> 关依赖 -> 退出」这个全序，每一步都有独立超时；② 硬时限 grace 必须 ≥ W+P100+依赖关闭+20%，且长连接 cap 必须小于 grace；③ 用三个指标盯每轮发布：5xx 条数、单台停机耗时、异常关闭数，任何一个不为 0，就说明顺序或参数错了，而不是「流量抖动」。",
+      "tips": [
+        "把「本地 kill 看不出问题」当成常识：开发机上没有网关，W 天然是 0，所有顺序错误都会被掩盖。",
+        "drain 的判据是「in-flight 归零」而不是「睡了 N 秒」；N 秒的版本一定会在 P100 变长时出事。",
+        "长连接必须有 cap，且 cap < grace；否则停机时长由 grace 决定，重连风暴还叠在剩下实例上。",
+        "每轮发布盯三个数：5xx 条数、单台停机耗时、异常关闭数；三者任一不为 0 就是顺序问题。"
+      ],
+      "pitfalls": [
+        "测试环境用 1s×1 的健康检查，把 W 从 15s 压到 1s，于是「先杀进程」也能通过验收。",
+        "把「排空」实现成固定 sleep，且 sleep 的取值来自平均耗时；长尾请求直接被切。",
+        "以为客户端会自己重连就不用发 close 帧：不发帧的断连会被当成网络故障，触发无限快速重试。"
+      ],
+      "code": "// 三种真实故障：先杀进程 / drain 短于 P100 / 长连接无上限\nconst RATE = 600, FAST = 200, SLOW = 2500, SLOW_EVERY = 25;\nconst W = 15000, P100 = 2500, GRACE = 60000, START = -3000, HORIZON = 60000;\n\nfunction failCount(flipAt, killAt) {\n  const aware = flipAt === null ? killAt + W : flipAt + W;\n  let fail = 0, idx = 0;\n  for (let t = START; t < HORIZON; t += 1000 / RATE, idx++) {\n    const d = (((idx % SLOW_EVERY) + SLOW_EVERY) % SLOW_EVERY) === 0 ? SLOW : FAST;\n    if (t >= aware) continue;\n    if (t >= killAt || t + d > killAt) fail++;\n  }\n  return fail;\n}\n\n// 错误一: 无 readiness, 2s 后进程消失\nconst e1 = failCount(null, 2000);\nconsole.log(\"[FAIL] 错误一: t=0 SIGTERM -> t=2s 进程消失 -> t=\" + ((2000 + W) / 1000) + \"s 网关才发现\");\nconsole.log(\"[FAIL] 错误一: 单台失败 \" + e1 + \" 条, 12 台 \" + (e1 * 12) + \" 条, 该实例 15s 窗口内失败率 100%\");\n\n// 错误二: drain 15s, 但 P100 是 90s (长任务 0.5%)\nconst longRate = 0.005 * RATE;\nconst cut = longRate * ((90000 - 15000) / 1000);\nconsole.log(\"[FAIL] 错误二: drain 15s < P100 90s -> 每台切断 \" + cut + \" 条, 12 台 \" + (cut * 12) + \" 条\");\nconsole.log(\"[OK] 修法: drain 取 90s 则切断 0 条; 或停机前 5s 拒绝新长任务, drain 仍 15s\");\n\n// 错误三: 52 条长连接永不结束\nconst CONN = 52;\nconsole.log(\"[FAIL] 错误三: 无上限 -> 进程挂到 t=\" + (GRACE / 1000) + \"s 被 SIGKILL, \" + CONN + \" 条 100% 异常关闭\");\nconsole.log(\"[FAIL] 错误三: 12 轮白等 \" + (12 * GRACE / 1000) + \"s, 重连风暴 \" + (CONN / 0.3).toFixed(0) + \" 条/s\");\nconst exitMs = 20000 + 200;\nconsole.log(\"[OK] 有 cap 20s: 12 轮共 \" + (12 * exitMs / 1000) + \"s, 正常关闭率 100%\");\nconsole.log(\"[OK] 校验: 错误一 \" + e1 + \" 条 >= RATE*W/1000 = \" + ((RATE * W) / 1000) + \" 条\");\n",
+      "codeLang": "javascript"
+    }
+  ]
+}

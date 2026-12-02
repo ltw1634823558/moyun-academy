@@ -1,0 +1,89 @@
+{
+  "kp_id": "D5.2.2.002",
+  "title": "穿透与击穿雪崩",
+  "sections": [
+    {
+      "title": "概念：穿透与击穿雪崩是什么、由哪几部分组成",
+      "body": "穿透、击穿、雪崩是缓存层三类保护失效的故障，共同的可判定后果是：本该由缓存挡住的流量在某个时间窗口内全部落到数据库。判定不看「响应变慢」这类模糊感受，而看一个可数的指标——DB QPS 相对正常回源基线的放大倍数。穿透的放大倍数等于无效请求自身的速率：攻击者以 5000 次/秒枚举不存在的 key，数据库就实打实承受 5000 次/秒；击穿的放大倍数等于同一热点 key 的瞬时并发读数：实测 1000 个并发请求撞上同一毫秒过期的热点 key，数据库瞬间收到 1000 次同一 key 的查询（互斥锁防护下降到 1 次）；雪崩的放大倍数等于同时失效的 key 数量与访问速率的乘积：实测 1 万个同批 key 用相同 TTL，到期后单个 100ms 窗口内数据库收到全部 1 万次回源，瞬时等效 10 万 QPS。三个数字全部来自本文实跑，后文逐一复现。\n\n最小构成是「三类故障 + 三种防护件」。三类故障：**穿透**——请求的数据在缓存和数据库里都不存在，每次都 miss 并打到库；**击穿**——单个热点 key 到期失效的毫秒级窗口内，全部并发请求直击数据库；**雪崩**——大量 key 同一时刻集中失效或缓存实例整体宕机，保护层成片消失。三种防护件：**布隆过滤器**——用位数组前置拦截「肯定不存在」的请求，对付穿透；**互斥锁**——保证同一 key 只有一个请求回源回填，对付击穿；**TTL 策略**——随机化抖动摊开过期时间、多级缓存分担回源压力，对付雪崩。故障类型与防护件一一对应，先判型再选件。\n\n边界：三者的成因差异是判定依据——穿透的 key **从来不存在**；击穿是**一个**热点 key 恰好过期；雪崩是**一批** key 同时过期或实例不可用。与降级的区别：降级是主动预案，用关闭部分功能换取核心链路可用；穿透、击穿、雪崩的防护是被动工事，目标是让无效请求或可合并的请求根本不落到数据库。另一个易混边界：击穿与过期风暴不同——击穿看的是**读请求并发**，过期风暴（如 Redis 过期删除积压）看的是**回收侧**，两者可以在同一次事故里同时出现，处置手段完全不同。\n\n最小例子把三个数字摆在一起读：同一时刻、同一个数据库——穿透注入 5000 QPS 无效请求，DB 负载加 5000 QPS 且持续整个攻击窗口；一个 1000 并发的热点 key 过期，DB 瞬时多收 1000 次查询，不防护时尾延迟实测 500ms、互斥锁下降到 6ms；1 万个同批 TTL key 到期，DB 单窗口多收 1 万次回源（瞬时 10 万 QPS）。给 TTL 加正负 5% 抖动后，第三类实测降到每 100ms 峰值 3 次。三类故障的防护投入产出比不同，先量化放大倍数再决定先修哪个。",
+      "tips": [
+        "判定三类故障用 DB QPS 放大倍数：穿透看无效请求速率、击穿看热点瞬时并发、雪崩看同时失效的 key 数，先量化再选方案。",
+        "三种防护件各管一类故障：布隆过滤器挡穿透、互斥锁挡击穿、TTL 随机化与多级缓存挡雪崩，不要指望一件通吃。"
+      ],
+      "pitfalls": [
+        "把降级当防护：降级是主动关功能换核心可用，防不住穿透这类无效请求，也挡不住击穿的瞬时尖峰。",
+        "只看到「过期」就归因雪崩：单个热点过期是击穿，批量同时过期才是雪崩，两者的处置手段完全不同。"
+      ]
+    },
+    {
+      "title": "机制一：缓存穿透与布隆过滤器",
+      "body": "缓存穿透指请求的数据在缓存与数据库里都不存在，每次请求都穿过缓存直击数据库。两类成因：**恶意枚举**——攻击者用随机 UUID、负数、超范围编号等伪造 key 高频请求，这些 key 在库里永远查不到；**业务空结果**——正常查询天然无结果（查询从未下单用户的订单、已下架商品的详情页），访问频率却不低。共同危害：这类请求完全绕过「缓存命中」这条最快路径，数据库承受的 QPS 等于请求 QPS，缓存预热与命中率优化对它全部无效——没有 key 可预热，命中率统计里全是 miss。\n\n布隆过滤器是前置拦截件：一条 m 位的位数组加 k 个独立哈希函数。写入元素时计算 k 个哈希、把对应 k 个位置 1；查询时同样计算 k 个哈希——**只要有一位是 0，即可断定该 key 一定不存在**（这一侧绝无误判）；**全部为 1 则只是「可能存在」**，因为这些位可能是别的元素置的位，存在误判。参数由两个公式给出：m 约等于 -n·ln(p)/(ln2)^2，k 约等于 (m/n)·ln2。以 1 万条 key、目标误判率 1% 计算：m = 95851 位（约 11.7KB 内存，单机查询微秒级），k = 7。对 1 万恶意 QPS 的穿透，布隆过滤器在缓存层之前就拦下全部请求，数据库增量归零。\n\n实跑验证（固定 m=95851、k=7，条数从 2500 灌到 2 万，每档用 1 万个从未插入的 ghost key 测误判，见本节代码块）：漏判恒为 0——插进去的 key 全部判「存在」，绝不误判不存在；误判率随条数超线性上升：2500 条 0.00%、5000 条 0.00%、7500 条 0.27%、10000 条 0.93%（理论值 1.00%）、15000 条 5.72%、20000 条 15.91%。设计点 1% 在满配时精确兑现；条数翻倍（1 万到 2 万），误判率 0.93% 涨到 15.91%，放大约 17 倍。这条曲线就是「容量必须留余量」的实测依据，也是本篇错误复盘第一例的数据来源。\n\n使用边界：布隆过滤器只做「肯定不存在就直接返回」的拦截，「可能存在」照常走缓存到数据库的正常路径。它不支持删除：数据删除后仍判「可能存在」，后果只是多一次回源、不是错误结果，所以可以容忍到下次全量重建——常见做法是夜间重建加双缓冲切换，重建完成前旧过滤器继续服务。",
+      "tips": [
+        "「有 0 必不存在」这一侧零误判，放心用于拦截；「全 1 可能存在」永远要留给正常回源路径。",
+        "参数用公式算：m 约等于 -n·ln(p)/(ln2)^2，k 约等于 (m/n)·ln2；1 万条 1% 目标对应 95851 位（约 11.7KB）、k=7。"
+      ],
+      "pitfalls": [
+        "把误判方向搞反：布隆过滤器说「可能存在」不代表一定存在，把判定结果用于鉴权或唯一性校验会出错。",
+        "标准布隆过滤器不支持删除：数据删除后仍判「可能存在」，只能夜间重建加双缓冲切换，或改用计数变体。",
+        "容量按当前量配满：条数超过设计值后误判率超线性飙升（实测 2 倍超配到 15.91%），必须预留增长余量。"
+      ],
+      "code": "// exp1: bloom filter - measured FP curve at fixed m while n grows (2x overfill included)\nconst M = 95851;                                     // bits: ceil(-10000*ln(0.01)/ln(2)^2), target FPR 1% @ 10k\nconst K = 7;                                         // round((M/10000)*ln(2)) = 7\nconst BITS = new Uint8Array(Math.ceil(M / 8));       // 11982 bytes = 11.7KB\nconst h1 = s => { let h = 2166136261; for (const c of s) { h = ((h ^ c.charCodeAt(0)) * 16777619) >>> 0; } return h >>> 0; };\nconst h2 = s => { let h = 5381; for (const c of s) { h = ((h * 33) + c.charCodeAt(0)) >>> 0; } return (h | 1) >>> 0; };\nconst add = s => { const a = h1(s), b = h2(s); for (let i = 0; i < K; i++) { const p = (a + i * b) % M; BITS[p >>> 3] |= 1 << (p & 7); } };\nconst has = s => { const a = h1(s), b = h2(s); for (let i = 0; i < K; i++) { const p = (a + i * b) % M; if (!(BITS[p >>> 3] & (1 << (p & 7)))) return false; } return true; };\nconst key = i => \"key-\" + String(i).padStart(6, \"0\");\nconst ghost = i => \"ghost-\" + String(i).padStart(6, \"0\");\nconsole.log(\"[OK] m=\" + M + \" bits (\" + (BITS.length / 1024).toFixed(1) + \"KB), k=\" + K);\nfor (const f of [0.25, 0.5, 0.75, 1.0, 1.5, 2.0]) {\n  const n = Math.round(10000 * f);\n  BITS.fill(0);\n  for (let i = 0; i < n; i++) add(key(i));\n  let fn = 0;                                        // inserted keys must never be reported absent\n  for (let i = 0; i < n; i++) if (!has(key(i))) fn++;\n  let fp = 0;                                        // ghosts were never inserted -> any maybe is a FP\n  for (let i = 0; i < 10000; i++) if (has(ghost(i))) fp++;\n  const th = Math.pow(1 - Math.exp(-K * n / M), K);\n  console.log(\"fill \" + (f * 100).toFixed(0) + \"% (\" + n + \" keys) -> FN \" + fn + \"/\" + n + \", FP \" + (fp / 100).toFixed(2) + \"% (theory \" + (th * 100).toFixed(2) + \"%)\");\n}",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制二：缓存击穿与互斥锁、逻辑过期",
+      "body": "缓存击穿指单个热点 key 到期失效的一瞬间，全部并发请求同时发现缓存 miss，在同一毫秒级窗口内直击数据库。它和穿透的区别在于 key 真实存在、平时被缓存挡得好好的，问题只出在「过期」这个事件上：过期前 1ms 一切正常，过期后 1ms 内 1000 个并发同时 miss。每个请求各自查库、各自回填，数据库收到的是同一 key 的 1000 次重复查询。\n\n实跑（1000 并发、DB 单次查询 5ms、连接池 10，互斥锁方案下等待方每 2ms 轮询一次缓存，见本节代码块）：无防护——数据库收到 1000 次查询、发生 1000 次重复回填、最后一个请求 500ms 才拿到结果；互斥锁——第一个请求用 SETNX 抢到锁并回源，数据库只收到 1 次查询、1 次回填，全部请求 6ms 内拿到结果。DB 负载 1000 降到 1，尾延迟 500ms 降到 6ms。放大倍数从「热点瞬时并发数」压到 1，这就是互斥锁的全部价值。\n\n互斥锁方案的工程细节与代价：锁必须带持有超时（如 SET NX EX 10），防止持锁进程崩溃后死锁；等待方轮询要有次数与时长上限，超限降级走库或返回默认值；分布式环境还要处理锁误删——值校验加 Lua 原子释放。代价是引入等待延迟：等待方的耗时从「各自 5ms 查库」变成「等持锁者 5ms 加轮询间隔」，峰值时排队深度等于并发数减一。\n\n逻辑过期是另一条路线：value 物理上永不过期，内部嵌一个过期时间戳；读请求发现逻辑过期后**立即返回旧值**，同时异步触发刷新任务重建缓存。读路径零阻塞、无等待，代价是返回旧值，且刷新任务在热点高峰可能堆积——实测消费能力 100 任务/秒时，2000 个过期热点要 20 秒才刷完，期间 10500 次读拿到旧值（错误复盘第二例）。取舍一句话：互斥锁保一致性、牺牲等待延迟；逻辑过期保延迟、牺牲一致性。一致性敏感选前者，秒级陈旧可接受、延迟敏感的爆款数据选后者。",
+      "tips": [
+        "互斥锁要带持有超时（如 SET NX EX 10），持锁进程崩溃后锁能自动释放，等待方按上限降级。",
+        "能容忍秒级旧值的爆款数据选逻辑过期：读路径零阻塞，一致性靠异步刷新追平。"
+      ],
+      "pitfalls": [
+        "等待方无休止自旋：轮询要有次数与时长上限，超限直接走库或返回默认值，别把 DB 压力变成应用线程堆积。",
+        "逻辑过期的刷新任务不去重：同一 key 高峰期被重复提交几十次，刷新队列被同 key 任务灌满。"
+      ],
+      "code": "// exp2: hot key expires in one ms - 1000 concurrent requests, no guard vs mutex backfill\nconst N = 1000, DB_MS = 5, POOL = 10, POLL = 2, HORIZON = 700;\nfunction sim(mode) {\n  let run = [], pending = 0, dbQ = 0, backfills = 0, served = 0, cacheAt = Infinity;\n  for (let t = 0; t <= HORIZON; t++) {\n    run = run.filter(f => f > t);\n    if (t === 0) {\n      if (mode === \"none\") { pending = N; backfills = N; }              // every request goes straight to DB\n      else { dbQ = 1; backfills = 1; run.push(DB_MS); cacheAt = DB_MS; } // one SETNX winner queries\n    }\n    while (pending > 0 && run.length < POOL) { run.push(t + DB_MS); pending--; dbQ++; }\n    if (mode === \"none\") { if (pending === 0 && run.length === 0 && dbQ > 0) served = N; }\n    else if (t >= cacheAt && t % POLL === 0) served = N;               // waiters poll the cache every 2ms\n    if (served === N) return { dbQ, backfills, wall: t };\n  }\n  return { dbQ, backfills, wall: HORIZON };\n}\nconst a = sim(\"none\"), b = sim(\"mutex\");\nconsole.log(\"[OK] \" + N + \" requests hit the same-ms expiry, DB pool \" + POOL + \" x \" + DB_MS + \"ms\");\nconsole.log(\"no guard : DB queries \" + a.dbQ + \", duplicate backfills \" + a.backfills + \", last served t=\" + a.wall + \"ms\");\nconsole.log(\"mutex    : DB queries \" + b.dbQ + \", duplicate backfills \" + b.backfills + \", last served t=\" + b.wall + \"ms\");\nconsole.log(\"mutex -> DB load \" + a.dbQ + \" -> \" + b.dbQ + \" queries, tail \" + a.wall + \"ms -> \" + b.wall + \"ms\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制三：缓存雪崩与 TTL 随机化、多级缓存",
+      "body": "缓存雪崩指大量 key 在同一时刻集中失效，或缓存实例整体宕机，数据库瞬间承受全部本应由缓存挡掉的流量。最典型的成因是同一批次导入的 key 用完全相同的 TTL：例如凌晨批量灌入 1 万条商品缓存、统一 EXPIRE 86400 秒，它们在第二天同一秒集体到期。与击穿的区别是规模：击穿是一个热点、雪崩是一整批；与穿透的区别是 key 真实存在、过期前一直被正常缓存。\n\n实跑（1 万个同批 key，按 100ms 分桶统计到期时刻，见本节代码块）：相同 TTL——全部 1 万次回源落在同一个 100ms 桶里，瞬时等效 10 万 QPS；TTL 加正负 5% 随机抖动（86400 正负 4320 秒）——峰值降到每桶 3 次（30 QPS），失效摊开成约 144 分钟的缓坡，削峰 3333 倍。抖动的实现只需一行：EXPIRE key (base + rand(-j, j))，把「同一秒集体到期」摊成「按 key 各自到期」。数据库要的不是「没有回源」，而是「回源不集中在同一瞬间」。\n\n多级缓存是第二道分压件：本地 L1（进程内哈希表，微秒级、容量小、只放真热点）加 Redis L2（毫秒级、全量）。请求路径 L1、L2、DB，L1 命中则 L2 与数据库完全不感知这次请求。分压价值在故障时最明显：L2 宕机或网络抖动时，L1 仍挡得住它的命中份额——实测按 L1 命中率 80% 计，L2 失效期间数据库回源从 1 万次降到 2000 次，5 倍减压，给限流与恢复争取窗口。代价是一致性复杂化：L1 的失效顺序必须明确定义（写路径先失效 L1 再失效 L2，或用短 TTL 加版本号），否则会出现 L1 比 L2 更旧的读序。\n\n雪崩还有一段常被忽略的后半场：恢复期。缓存实例重启完成不等于恢复完成——回源尖峰在恢复瞬间集中到达（本篇错误复盘第三例实测：不限流恢复 1.2 秒打满 DB 队列、2.6 秒出现首个超时）。防护件的完整清单因此是三件：TTL 随机化（防集中过期）、多级缓存（防单点失效）、入口限流（防恢复尖峰），缺一件就有一个时间窗口裸奔。",
+      "tips": [
+        "抖动幅度按摊开窗口反推：要把失效摊开数小时就给正负 5% 一级的抖动（86400 秒正负 5% 实测摊开 144 分钟）。",
+        "L1 只放真正热的小集合（几千条量级），并定义 L1 与 L2 的失效顺序，避免 L1 比 L2 更旧。"
+      ],
+      "pitfalls": [
+        "以为随机化解决一切：实例宕机时保护层整体消失，还要靠限流、熔断与多级缓存的 L1 兜底。",
+        "批量任务里顺手统一 EXPIRE：导入脚本一条循环设置相同 TTL，就是雪崩的种子。"
+      ],
+      "code": "// exp3: same-batch keys, identical TTL vs +/-5% jitter - DB load per 100ms bucket\nconst N = 10000, BASE = 86400, MS = 100;             // keys, base TTL (s), bucket width (ms)\nlet seed = 99;\nconst rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;\nfunction buckets(jitter) {\n  const b = new Map();\n  let lo = Infinity, hi = -Infinity;\n  for (let i = 0; i < N; i++) {\n    const e = BASE + (jitter ? (rnd() * 2 - 1) * jitter * BASE : 0);\n    const k = Math.floor((e * 1000) / MS);\n    b.set(k, (b.get(k) || 0) + 1);\n    if (k < lo) lo = k;\n    if (k > hi) hi = k;\n  }\n  return { b, lo, hi };\n}\nconst A = buckets(0), B = buckets(0.05);\nconst peak = x => { let m = 0; for (const v of x.b.values()) if (v > m) m = v; return m; };\nconsole.log(\"[OK] N=\" + N + \" same-batch keys, bucket=\" + MS + \"ms\");\nconsole.log(\"same TTL     -> peak \" + peak(A) + \" queries in ONE bucket = \" + (peak(A) * 10) + \" QPS instant\");\nconsole.log(\"+/-5% jitter -> peak \" + peak(B) + \" queries/bucket = \" + (peak(B) * 10) + \" QPS, spread \" + (((B.hi - B.lo) * MS / 60000)).toFixed(0) + \" min\");\nconst L1 = 0.8;\nconsole.log(\"L2 down, L1 hit \" + (L1 * 100).toFixed(0) + \"% -> DB backfills \" + Math.round(N * (1 - L1)) + \" instead of \" + N + \" (5x less)\");",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制四：空值缓存的正确用法与成本账",
+      "body": "空值缓存指把「查无此数据」这个事实本身也缓存起来：查询数据库确认不存在后，写入一个占位值（如空字符串或专用标记），并设置短 TTL（30 到 60 秒）。此后同样的穿透请求在缓存层直接命中占位值并返回空结果，不再落到数据库。它与布隆过滤器是互补关系：布隆过滤器挡「肯定不存在」的大面（拦截发生在缓存之前），空值缓存兜两类漏网——布隆误判「可能存在」的请求、以及数据创建前那段「查询合法但暂无结果」的业务空窗。\n\n竞态是它最隐蔽的风险，实跑时间线（空值 TTL 30 秒、每 100ms 一次读，见本节代码块）：t=0ms 请求 A 未命中，发起 DB 查询（20ms）；t=20ms A 的 NOT FOUND 回复落地，空值缓存写入 30 秒——而 B 的 INSERT 恰好也在这一毫秒提交，但 A 的旧回复先到；t=100ms 到 30000ms 的 320 次读里有 300 次命中空值缓存返回「不存在」，直到 t=30100ms 空值过期后才有一次读真正到库、确认行早已存在并建立正缓存。修复版在创建处理器里删除空值缓存：t=20ms INSERT 提交即删，t=100ms 的下一次读就建立正缓存，错误回答 0/320。\n\n成本账第一笔是内存：空值 key 的数量由攻击强度决定——30 秒 TTL 下攻击者以 5000 QPS 枚举随机 key，稳态空值缓存约 5000 乘 30 等于 15 万条占位值，可能远超正常 key 规模。防线三件：空值 key 加统一前缀便于一键清理；容量上限或独立的小 LRU；监控空值命中率，异常升高即视为枚举攻击信号并报警。\n\n成本账第二笔是误缓存窗口：TTL 只是兜底不是修复——30 秒窗口内业务持续「查无」，用户刚创建的资源读不到，靠缩短 TTL 只能缓解、治标不治本；治本落在写侧：资源创建、更新、删除的钩子里主动删除对应空值缓存，与缓存更新的「先更库再删缓存」是同一条纪律。两笔账合起来：空值缓存是成本最低的防穿透件，但必须「短 TTL 加写侧失效加容量上限」三件配齐才敢上线。",
+      "tips": [
+        "空值缓存与布隆过滤器互补：布隆挡「肯定不存在」的大面，空值缓存兜漏网请求与新增数据前的空窗。",
+        "给空值 key 加统一前缀并设独立容量上限（或小 LRU），便于一键清理，防止恶意枚举灌爆内存。"
+      ],
+      "pitfalls": [
+        "只设短 TTL 不管竞态：30 秒窗口内业务持续返回「查无」（实测 300/320 次读出错），用户刚创建的资源读不到。",
+        "创建、更新处忘了删空值缓存：写路径与读路径脱节，修复必须落在写侧钩子里。"
+      ],
+      "code": "// exp4: null-cache race - not-found cached while the row is being created\nconst NULL_TTL = 30000, TICK = 20, DB_MS = 20;       // null TTL (ms), tick, DB query time\nfunction run(fix) {\n  let nullUntil = -1, posCache = false, row = false, reads = 0, wrong = 0, dbReads = 0;\n  const ev = [];\n  for (let t = 0; t <= 32000; t += TICK) {\n    if (t === 0) ev.push(\"t=0ms    A reads -> cache miss -> DB query starts\");\n    if (t === DB_MS && !row) {                         // DB replies NOT FOUND at t=20ms\n      row = true;\n      if (!fix) { nullUntil = t + NULL_TTL; ev.push(\"t=20ms   NOT FOUND reply lands -> null cached for 30s\"); }\n      else {\n        ev.push(\"t=20ms   NOT FOUND reply lands -> null cached\");\n        nullUntil = -1;\n        ev.push(\"t=20ms   B commits INSERT; create handler deletes the null cache (fix)\");\n      }\n    }\n    if (t > DB_MS && t % 100 === 0) {                  // a read every 100ms\n      reads++;\n      if (nullUntil > 0 && t <= nullUntil) { wrong++; continue; }   // served by the stale null cache\n      if (posCache) continue;\n      dbReads++;\n      posCache = true;\n      ev.push(\"t=\" + t + \"ms  read reaches DB: row found, positive cache set\");\n    }\n  }\n  ev.push(\"result: wrong not-found answers \" + wrong + \"/\" + reads + \" reads, DB reached \" + dbReads + \"x after the race\");\n  return ev;\n}\nfor (const l of run(false)) console.log(\"[BUG] \" + l);\nfor (const l of run(true)) console.log(\"[FIX] \" + l);",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "复盘：三个真实错误——容量超配、刷新堆积、恢复连锁",
+      "body": "错误一：布隆过滤器容量按预期量配满后无法扩容。形态：建表时位数组大小与哈希个数固定（由预期条数与目标误判率算出），实际元素数超过预期后误判率急速上升，被误判「可能存在」的恶意请求重新穿透到数据库。实跑数据（m=95851、k=7，按 1 万条 1% 设计）：1.5 倍超配误判率 5.72%，2 倍超配 15.91%——每 6 个攻击 key 就有 1 个穿透。为什么容易发生：容量评估只看当前量、不留增长余量；而位数组不能原地扩容（扩容后所有哈希位置错位，必须全量重建），重建要双缓冲切换、有成本，团队往往拖着不做，直到误判率报警。\n\n错误二：逻辑过期方案的异步刷新任务堆积，热点 key 长时间返回旧值。形态：读请求发现逻辑过期后把刷新任务丢进队列就返回旧值，队列消费能力不足时积压拉长，旧值窗口从毫秒级变成秒级甚至分钟级。实跑数据（2000 个热点 key、每秒 1000 次读）：刷新消费 100 任务/秒——20 秒才刷完，最大陈旧 20.0 秒，期间 10500 次读拿到旧值；消费 1000 任务/秒——2 秒刷完，陈旧读降到 1500 次。为什么容易发生：压测只测读路径的延迟与 QPS，刷新队列的长度、消费速率、最大陈旧时长通常没有监控，直到业务方反馈「改了配置怎么还是旧的」才被发现。\n\n错误三：雪崩恢复瞬间的连锁故障。形态：缓存重启后大量 miss 同时回源，数据库查询队列积压、连接池被占满，后续请求排队超过客户端超时，超时又触发上层重试放大流量，形成「恢复即宕机」。实跑时间线（流量 5000 QPS、DB 上限 1000 QPS 即连接池 20 乘 20ms、等待上限 2 秒）：t=0 缓存恢复、全量 miss；t=1200ms 队列涨满 5000；t=2600ms 出现第一个等待超 2 秒的超时；5 秒窗口内服务 5100、超时 4400、拒绝 11000。对照组在入口限流 800 QPS（低于 DB 上限）：队列恒空、0 超时、0 拒绝、5 秒稳定服务 4080。为什么容易发生：把「缓存进程起来了」当成恢复完成，忘了回源尖峰与连接池上限这两个硬约束；恢复期入口必须限流，让回源速率低于 DB 承载力，多余流量在门口拒绝而不是在 DB 队列里等死。",
+      "tips": [
+        "布隆过滤器容量按预期峰值 2 到 4 倍规划，或选支持扩容的分片、计数变体方案。",
+        "给刷新队列加上限与去重，并监控「最大陈旧时长」这个指标，而不是只看读延迟。"
+      ],
+      "pitfalls": [
+        "恢复瞬间不限流：缓存重启不等于恢复完成，回源尖峰会把连接池打满（实测 1.2s 队列满、2.6s 首超时）。",
+        "压测只测读路径：刷新消费不足、陈旧窗口拉长这类问题在只压读的压测里永远不出现。"
+      ],
+      "code": "// exp5: logic-expiry refresh backlog - hot keys keep returning stale values\nconst KEYS = 2000, READS = 1000;                     // hot keys, reads per second\nfor (const W of [100, 1000]) {                       // refresh tasks completed per second\n  let done = 0, sec = 0, stale = 0;\n  while (done < KEYS) {\n    sec++;\n    stale += Math.round(READS * (KEYS - done) / KEYS);   // reads on not-yet-refreshed keys\n    done = Math.min(KEYS, done + W);\n  }\n  console.log(\"[OK] refresh worker \" + W + \"/s -> drain \" + sec + \"s, max staleness \" + (KEYS / W).toFixed(1) + \"s, stale reads \" + stale);\n}\n// exp6: cache restart under full traffic - recovery chain without vs with rate limit\nconst QPS = 5000, POOL = 20, DB_MS = 20, QUEUE = 5000, WAIT_MAX = 2000;\nfunction recovery(limitQps) {\n  const cap = POOL * Math.round(100 / DB_MS);        // DB queries per 100ms tick (pool 20 x 5)\n  let q = [], done = 0, timeouts = 0, rejected = 0, maxQ = 0, qFullAt = -1, toAt = -1;\n  const perTick = limitQps > 0 ? limitQps / 10 : QPS / 10;\n  for (let t = 0; t <= 5000; t += 100) {\n    const serve = Math.min(q.length, cap);\n    q.splice(0, serve); done += serve;\n    q = q.map(a => a + 100);\n    timeouts += q.filter(a => a > WAIT_MAX).length;\n    q = q.filter(a => a <= WAIT_MAX);\n    let arrive = perTick;\n    const direct = Math.min(arrive, cap - serve);\n    done += direct; arrive -= direct;\n    const toQ = Math.min(arrive, QUEUE - q.length);\n    for (let i = 0; i < toQ; i++) q.push(0);\n    arrive -= toQ; rejected += arrive;\n    if (qFullAt < 0 && q.length === QUEUE) qFullAt = t;\n    if (toAt < 0 && timeouts > 0) toAt = t;\n    if (q.length > maxQ) maxQ = q.length;\n  }\n  return { done, timeouts, rejected, maxQ, qFullAt, toAt };\n}\nconst raw = recovery(0), lim = recovery(800);\nconsole.log(\"[OK] cache restart under \" + QPS + \" QPS, DB cap \" + (POOL * 1000 / DB_MS) + \" QPS (pool \" + POOL + \" x \" + DB_MS + \"ms)\");\nconsole.log(\"no limit  -> served \" + raw.done + \", timeouts \" + raw.timeouts + \", rejected \" + raw.rejected + \", queue peak \" + raw.maxQ + \", queue full t=\" + raw.qFullAt + \"ms, first timeout t=\" + raw.toAt + \"ms\");\nconsole.log(\"admit 800 -> served \" + lim.done + \", timeouts \" + lim.timeouts + \", rejected \" + lim.rejected + \", queue peak \" + lim.maxQ);",
+      "codeLang": "javascript"
+    }
+  ]
+}

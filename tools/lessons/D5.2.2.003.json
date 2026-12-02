@@ -1,0 +1,93 @@
+{
+  "kp_id": "D5.2.2.003",
+  "title": "热 key 与大 key",
+  "sections": [
+    {
+      "title": "概念：热 key 与大 key 是什么、由哪几部分组成",
+      "body": "① 可判定后果：热 key 的后果是分片失衡——集群把每个 key 按 hash 固定映射到某一个分片，这个 key 的全部读写都由同一个节点承担，于是出现总流量不高、单个分片 CPU 却被打满的局面，命令排队、客户端超时都从那一个分片开始；大 key 的后果是单次操作变贵——一次 GET 要在网卡上搬几十 MB，一次 DEL 要同步释放几十 MB 内存，主线程被拖住几百毫秒，排在后面的所有命令一起超时。两类后果都能用命令直接判定：前者看各分片的 QPS、CPU 与慢查询分布，后者看 MEMORY USAGE、STRLEN 与集合元素个数。\n\n② 最小构成，四个部件缺一不可：一是分布失衡，流量在分片之间是否倾斜，用各分片 QPS 与 CPU 占比衡量；二是单对象体积，string 的字节数、集合类型的元素个数与总字节数，用 MEMORY USAGE 与 HLEN、LLEN 衡量；三是发现手段，客户端埋点、redis-cli --bigkeys、redis-cli --hotkeys、proxy 层统计、离线 RDB 全量分析；四是治理手段，本地缓存、key 加随机后缀复制、拆分分桶、压缩 value、冷数据下沉、UNLINK 异步删除。发现手段回答问题在哪，治理手段回答怎么拆，两者一一配对。\n\n③ 边界要划清：热 key 是流量问题，单位时间里对同一个 key 的请求太多；大 key 是体积问题，单个 value 或集合对象太大。两者相互独立又经常伴生，同一个 key 可以两者都是：一个 10MB 的大促商品详情缓存，既可能被 5 万 QPS 反复读（热），也可能一次 GET 或 DEL 就拖住主线程几百毫秒（大）。反过来也成立：一个 3 万 QPS 的 200 字节小 string 是热 key 但不是大 key，一个无人访问的 100MB 集合是大 key 但不是热 key。判断热看时间维度上的请求密度，判断大看空间维度上的对象体积。\n\n④ 最小例子给两个具体数字。大促商品 key product:detail:8848，峰值 5 万 QPS，10 分片集群里 hash 固定落在某一个分片：该分片独扛 5.5 万 QPS（含普通流量），按单命令 16 微秒估算需要约 0.88 个核，CPU 约 88%，其余分片只有 8%；这不是所有节点的问题，是那一个节点的问题，扩容节点数不解决 hash 归属。另一个 10MB 的缓存 value：1Gbps 内网线速传输约 80ms，同步 DEL 阻塞主线程数百毫秒，期间到达的命令全部排队。后面五节的所有机制、账目与治理手段，都从这两个数字出发。",
+      "tips": [
+        "先分诊再治理：用各分片 QPS 与 CPU 占比判断热，用 MEMORY USAGE 与元素个数判断大，两个指标对应两套完全不同的处置路径。",
+        "热、大常伴生但不等价：同一个 key 可以两者都是，方案要分别给——热的对策是分流（本地缓存、后缀复制），大的对策是瘦身（拆分、压缩、异步删除、下沉）。"
+      ],
+      "pitfalls": [
+        "把 Redis 变慢笼统归因后盲目扩容：加节点不改变单 key 的 hash 归属，热 key 还是在原来那个分片上打满。",
+        "只看实例总内存和总 QPS 做巡检：总量均衡掩盖了单分片失衡与单对象体积，必须下钻到 key 维度。"
+      ]
+    },
+    {
+      "title": "机制一：热 key——单分片 QPS 失衡与两级削峰",
+      "body": "热 key 的根源是分片规则对单个 key 不敏感。Redis Cluster 先对 key 算 CRC16 再对 16384 个 slot 取模，slot 再映射到节点；一个 key 永远只有一个归属节点，集群既不会把它拆开，也不会替应用缓存结果，所以失衡是结构性的。把 5 万 QPS 的明星 key 和 5 万 QPS 的普通流量放进 10 分片集群：普通流量均匀摊开每片约 5 千 QPS，明星 key 的 5 万 QPS 全部压在它 hash 到的那一片，该分片合计 5.5 万 QPS，其余各约 5 千。Redis 处理命令是单线程的，按每命令 16 微秒估算，5.5 万 QPS 要吃掉约 0.88 个核，CPU 约 88%，接近饱和：慢查询、排队、客户端超时都从这里开始，而其他分片 CPU 只有 8%，扩容加节点也救不了它。\n\n削峰有两级。第一级本地缓存 L1：在应用进程内存里前置一层短 TTL 缓存，命中率 90% 时热点只剩 5 千 QPS 回源，该分片合计约 1 万 QPS（残余热点加普通流量各 5 千），CPU 约 16%，代价是可容忍的秒级不一致窗口。第二级 key 加随机后缀复制：把同一个热点写成 hotkey:8848:1 到 hotkey:8848:10 十个副本，读时随机挑一个，写时十份全写或广播失效，读压力摊到多个分片，但分摊是概率性的：10 个副本按期望只占约 6.5 个不同分片（10 个球进 10 个桶的占位问题），通常六到八个，个别副本会同片相撞，最热的副本分片仍会多扛一份，所以副本数要留裕量并用分片 QPS 复核。注意副本名绝不能带 {8848} 这种 hash tag，否则十个副本仍然映射到同一个 slot，分摊彻底失效。\n\n实跑口径说明：下方代码用 Node 纯内存模拟——不连任何 Redis 服务，只把分片映射、到达速率、单命令服务耗时三个参数摆进队列模型测算：key 到分片用确定性字符串哈希（模拟 CRC16 对 slot 取模的效果），服务端按每命令 16 微秒折算速率，排队延迟用 M/M/1 近似公式估算。模拟值用于比较相对量（分摊前后差多少倍），不当作绝对延迟承诺：真实到达有突发、Redis 4.0 起部分操作多线程、pipeline 会改变每命令成本，这些都会让绝对值偏移，但相对关系与代码输出一致。",
+      "tips": [
+        "L1 本地缓存的 TTL 取业务能容忍的不一致窗口：大促商品详情秒级即可；库存类不要进 L1，或只缓存是否有货这种粗粒度结果。",
+        "后缀副本的写路径要设计好：写时十份全写（读扩散换写成本）或写主副本加广播失效；副本数 N 取能把 CPU 降到安全线的最小值，通常 8 到 16。"
+      ],
+      "pitfalls": [
+        "副本名带 {xxx} 形式的 hash tag：Redis Cluster 把花括号内相同的内容算同一个 slot，十个副本全落一个分片，分摊彻底失效（下方模拟可复现）。",
+        "只分摊读、忘了副本间的数据一致性：随机后缀读到的可能是旧副本，秒级业务要接受，强一致业务不能用这招。",
+        "用 slot 迁移救热点：迁移只搬归属不搬流量，目标节点立刻同样打满，还附加迁移期抖动。"
+      ],
+      "code": "// Node v24, pure in-memory simulation: no Redis server involved.\nconst SHARDS = 10, MU = 62500;            // 62500 cmd/s == 16us per command, single thread\nconst HOT = 'product:detail:8848', HOTQPS = 50000, BASE = 50000;\nfunction hashShard(k) {                   // key->shard, mimics CRC16 mod slots incl. hash-tag rule\n  const m = k.match(/\\{([^}]*)\\}/); if (m) k = m[1];   // Redis Cluster hashes only the {...} tag when present\n  let h = 0; for (const c of k) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h % SHARDS;\n}\nconst hotShard = hashShard(HOT);\nconst before = Array(SHARDS).fill(BASE / SHARDS); before[hotShard] += HOTQPS;\nfunction mm1(lambda) { const rho = lambda / MU; return { rho, waitMs: (rho / (MU - lambda)) * 1000 }; }\nconst b = mm1(before[hotShard]);\nconsole.log('before: hot shard ' + hotShard + ' takes ' + before[hotShard].toFixed(0) + ' qps, util ' + (b.rho * 100).toFixed(1) + '%, queue ' + b.waitMs.toFixed(3) + 'ms');\nconst l1 = mm1(HOTQPS * 0.1 + BASE / SHARDS);   // L1 local cache absorbs 90%\nconsole.log('L1 90% hit: redis-side ' + (HOTQPS * 0.1 + BASE / SHARDS) + ' qps, util ' + (l1.rho * 100).toFixed(1) + '%');\nconst reps = Array.from({length: 10}, (_, i) => HOT + ':r' + i);   // random-suffix replicas\nconst load = Array(SHARDS).fill(0);\nfor (const r of reps) load[hashShard(r)] += HOTQPS / 10;\nconst distinct = load.filter(x => x > 0).length;\nconst maxRep = Math.max(...load);\nif (distinct < 2 || maxRep >= HOTQPS) { console.log('replica spread FAIL'); process.exit(1); }\nconsole.log('replica spread [OK]: 10 replicas -> ' + distinct + ' distinct shards, hottest replica shard ' + maxRep.toFixed(0) + ' qps (same-shard collisions keep a share)');\nconst a = mm1(BASE / SHARDS + maxRep);\nconsole.log('after : hottest shard ' + (BASE / SHARDS + maxRep).toFixed(0) + ' qps, util ' + (a.rho * 100).toFixed(1) + '%, queue ' + a.waitMs.toFixed(4) + 'ms');\nconst tagged = Array.from({length: 10}, (_, i) => HOT + ':{8848}:r' + i);   // anti-pattern: hash tag\nconst taggedShards = new Set(tagged.map(hashShard)).size;\nif (taggedShards !== 1) { console.log('hash-tag demo FAIL'); process.exit(1); }\nconsole.log('hash-tag demo: 10 tagged replicas -> ' + taggedShards + ' shard only (expected, anti-pattern)');",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制二（上）：大 key 的体积账——传输、序列化与 DEL 到 UNLINK",
+      "body": "大 key 的每笔操作都要按体积付时间账。GET 一侧：服务端要把整个 value 序列化、拷进响应缓冲区，网卡按线速发送，客户端再反序列化，三段成本都和体积成正比。1Gbps 内网按 125MB/s 算：1MB 约 8ms，10MB 约 80ms，100MB 约 800ms，这只是线速时间；序列化与内存拷贝在同一量级，一条 10MB 的 GET 实际代价是百毫秒级，一条 100MB 的 GET 是秒级。DEL 一侧更危险：很多人以为 DEL 只是删引用，实际 Redis 对大对象是同步逐块释放内存，主线程阻塞时长与体积成正比。\n\n按 800ms 阻塞口径测算传播：期间以 5 万 QPS 进入的命令全部排队，0.8 秒积压 4 万条；按客户端 500ms 超时，这批请求直接 FAIL，恢复后积压命令又被瞬间放出，形成二次冲击。解法分两侧：删一侧一律用 UNLINK（Redis 4.0 以上），主线程只做 O(1) 摘链，内存释放交给后台线程异步完成；读一侧没有 UNLINK 可用，只能靠写入端限尺寸（应用层对 value 设上限，超限改存对象存储加引用）与读路径分页来兜底。\n\n为什么 DEL 慢而 UNLINK 不慢：DEL 在命令执行路径上同步调用释放逻辑，对 100MB 的 string 要把上万个内存页逐页交还分配器，页越多越慢；UNLINK 只在主线程把 key 从字典摘除并登记进异步队列，真正的逐块释放由 bio 后台线程完成，主线程代价从与体积成正比降到近乎常数。下方代码把释放 100MB 模拟成逐 4KB 页触碰的纯内存循环给出实测下界，再按 100、300、800ms 三档阻塞算出积压与超时规模——真实分配器开销远高于纯内存触碰，所以线上口径取三档中的高档。",
+      "tips": [
+        "先把体积换算成时间账再决策：1Gbps 线速 125MB/s，10MB value 光传输就约 80ms，加上序列化与拷贝是百毫秒级——任何一条这样的命令都不该出现在在线路径上。",
+        "删除一律 UNLINK（Redis 4.0 以上）：主线程 O(1) 摘链，释放交给后台线程；批量清理任务也要 UNLINK 化、限速化。",
+        "写入端设尺寸红线：应用层对 value 上限（例如 100KB），超限改对象存储加 Redis 存引用，从源头杜绝新大 key。"
+      ],
+      "pitfalls": [
+        "把 DEL 当引用删除：实际是同步释放，阻塞时长与体积成正比，100MB 级可到数百毫秒，期间全部命令排队超时。",
+        "主从切换或重启恢复时才暴露大 key：全量同步把大 key 一次拉完，直接拖垮恢复路径；平时要靠扫描发现，别等故障。",
+        "只在从库或低峰期做大批量 DEL：主从都会传播这条写命令，低峰集中 DEL 照样把主线程拖住，必须 UNLINK 加分批。"
+      ],
+      "code": "// Node v24, pure in-memory: size->time table + DEL/UNLINK release simulation.\nconst WIRE_MBPS = 125;   // 1Gbps == 125 MB/s\nfor (const mb of [1, 10, 100]) {\n  const net = (mb / WIRE_MBPS) * 1000, ser = mb * 0.05, app = mb * 0.15;   // ms; ser/app per-MB factors\n  console.log('value ' + mb + 'MB -> wire ' + net.toFixed(0) + 'ms + serialize ' + ser.toFixed(1) + 'ms + client ' + app.toFixed(1) + 'ms = ' + (net + ser + app).toFixed(0) + 'ms');\n}\nconst PAGES = (100 * 1024 * 1024) / 4096;\nconst pages = []; for (let i = 0; i < PAGES; i++) pages.push(Buffer.alloc(4096, 1));\nlet t0 = process.hrtime.bigint();\nlet sum = 0; for (const p of pages) sum += p[0] + p[4095];   // touch every 4KB page, like freeing\nlet t1 = process.hrtime.bigint();\nconst delMs = Number(t1 - t0) / 1e6;\nif (!(sum > 0 && delMs >= 0)) { console.log('release sim FAIL'); process.exit(1); }\nconsole.log('DEL sim: sync release 100MB (' + PAGES + ' pages) main-thread ' + delMs.toFixed(1) + 'ms (lower bound, real allocator is slower)');\nt0 = process.hrtime.bigint();\nconst asyncQueue = [PAGES];   // UNLINK: O(1) unlink + enqueue, release off critical path\nt1 = process.hrtime.bigint();\nconsole.log('UNLINK sim: enqueue-only main-thread ' + (Number(t1 - t0) / 1e6).toFixed(3) + 'ms, release runs on bio thread');\nfor (const ms of [100, 300, 800]) {\n  const arrivals = Math.round((ms / 1000) * 50000);   // 50k qps arriving during the block\n  const drain = (arrivals * 16) / 1000;               // drain backlog at 16us/cmd\n  console.log('blocking ' + ms + 'ms -> arrivals ' + arrivals + ' queued, timeouts ' + arrivals + ' (client 500ms), drain after resume ' + drain.toFixed(0) + 'ms');\n}",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制二（下）：大集合的读放大——HGETALL 全量拉取与 HSCAN 分页",
+      "body": "集合型大 key 的读放大比 string 更隐蔽。一个 50 万字段、约 50MB 的 hash，一条 HGETALL 是三重代价：服务端 O(N) 遍历并一次性构建 50MB 响应，构建期间主线程不能服务其他命令；网卡瞬时打满，1Gbps 下约 400ms 线速占用，同分片其他流量全部排队；客户端要一次性反序列化 50 万条数据，内存峰值是整个 hash 的几倍（对象头开销），低配客户端直接 OOM。正确姿势是 HSCAN 渐进遍历：cursor 由服务端维护，每次 COUNT 1000，客户端处理完一页释放一页；再用 pipeline 把多页打包发送（例如每 10 页一拍），500 次往返摊平成 50 次，RTT 0.5ms 时额外延迟约 25ms，远好于一次 400ms 的突发阻塞。\n\n为什么客户端内存峰值是几倍而不是一倍：SDK 会把响应先整体收进接收缓冲区、再解析成对象数组，原始字节与解析后对象同时驻留，50 万条小对象的对象头与引用开销通常让解析后内存达到原始字节的 2 到 3 倍；HSCAN 分页把这条曲线切成 N 段，每段用完即弃，峰值由整个 hash 降为一页加消费速度。分页还有第二个收益是失败半径：全量拉取失败要重来 50MB，分页拉到第 37 页断了只需从该页重试。\n\n阈值上建议元素数超过 1 万或估算体积超过 1MB 就默认走分页路径，把 HGETALL 只留给小集合与人工排查。下方代码用 50 万字段做全量与分页的对照实测：总传输量完全相同，差别只在峰值——单页字节数、单次构建耗时与瞬时带宽占用都降到全量的几百分之一。",
+      "tips": [
+        "集合读一律分页：HSCAN cursor 渐进遍历，每页 1000 左右，客户端处理一页释放一页，内存峰值从整个 hash 降到一页。",
+        "分页配 pipeline：每 10 页一拍发送，把 500 次往返摊成 50 次，RTT 0.5ms 时额外约 25ms，远好于一次 400ms 的突发。",
+        "给集合设准入阈值：元素数超过 1 万或估算体积超过 1MB 默认走分页路径，HGETALL 只留给小集合与人工排查。"
+      ],
+      "pitfalls": [
+        "把 HGETALL 当调试命令带进生产路径：50 万字段的 hash 一次拉 50MB，网卡打满加客户端 OOM，还会阻塞同分片其他命令。",
+        "只分页不加 pipeline：0.5ms RTT 下 500 次往返就是 250ms 纯等待，比全量的传输时间还长，反而更慢。",
+        "把 HSCAN 的 cursor 当页码保存或跳页：cursor 是服务端迭代位置，必须原样传回；中断就从头再来，别自己造分页语义。"
+      ],
+      "code": "// Node v24, pure in-memory: HGETALL full fetch vs HSCAN paging, 500k-field hash.\nconst FIELDS = 500000, VLEN = 100, PAGE = 1000;\nconst keys = [], vals = [];\nfor (let i = 0; i < FIELDS; i++) { keys.push('f' + i); vals.push('v'.repeat(VLEN)); }\nconst bytes = (s) => Buffer.byteLength(s);\nlet t0 = process.hrtime.bigint();\nconst full = JSON.stringify([keys, vals]);\nlet t1 = process.hrtime.bigint();\nconst fullMs = Number(t1 - t0) / 1e6, fullBytes = bytes(full);\nconst wireMs = (fullBytes / (125 * 1024 * 1024)) * 1000;   // 1Gbps == 125MB/s\nconsole.log('HGETALL: payload ' + (fullBytes / 1048576).toFixed(1) + 'MB, build ' + fullMs.toFixed(0) + 'ms, wire ' + wireMs.toFixed(0) + 'ms');\nt0 = process.hrtime.bigint();\nconst parsed = JSON.parse(full);\nt1 = process.hrtime.bigint();\nconsole.log('HGETALL: client parse ' + (Number(t1 - t0) / 1e6).toFixed(0) + 'ms for ' + parsed[0].length + ' fields, all resident at once');\nlet pageBytes = 0, maxPage = 0, pagedMs = 0, rounds = 0;\nfor (let i = 0; i < FIELDS; i += PAGE) {\n  t0 = process.hrtime.bigint();\n  const s = JSON.stringify([keys.slice(i, i + PAGE), vals.slice(i, i + PAGE)]);\n  JSON.parse(s);   // consume then discard the page\n  t1 = process.hrtime.bigint();\n  pagedMs += Number(t1 - t0) / 1e6;\n  const b = bytes(s); pageBytes += b; if (b > maxPage) maxPage = b;\n  rounds++;\n}\nconsole.log('HSCAN: pages ' + rounds + ', total ' + (pageBytes / 1048576).toFixed(1) + 'MB (same as full), maxPage ' + (maxPage / 1024).toFixed(0) + 'KB, build+parse ' + pagedMs.toFixed(0) + 'ms');\nconst trips = Math.ceil(rounds / 10);\nconsole.log('pipeline 10 pages/batch: ' + rounds + ' pages -> ' + trips + ' round trips, RTT 0.5ms extra ' + (trips * 0.5).toFixed(1) + 'ms');\nif (maxPage * 100 >= fullBytes) { console.log('peak reduction FAIL'); process.exit(1); }\nconsole.log('peak reduction [OK]: maxPage is < 1% of full payload');",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制三：大 key 的发现与治理——离线扫描、bigkeys、拆分、压缩、下沉",
+      "body": "大 key 的发现分线上、离线两条路。线上是 redis-cli --bigkeys：它对全库做 SCAN，边扫边对每个 key 按类型调 STRLEN、HLEN、LLEN 等取体积，最终只报告每种类型体积最大的那个 key——负载轻、能给出最值，但给不出分布和 Top-N，扫描期间的额外命令压力要用 SCAN COUNT 限速控制。要完整分布就走离线：对 RDB 或备份做全量内存分析，输出体积直方图、Top-N、按前缀聚合的报表，对线上零影响，代价是数据滞后与备份链路建设。还有一个反直觉的账：纯随机抽样几乎必然漏掉极端大 key——100 万个 key 里藏 1 个 100MB 的对象，抽 1% 命中它的概率只有约 1%。\n\n治理三板斧按顺序上：先拆分桶，大 hash 按 field hash 拆成 N 个小桶（例如 user:1234:profile:v0 到 v15），读写按桶路由；再压缩 value，10MB 的 JSON 用 zstd 通常能压到 2 到 3MB，注意压缩费 CPU，要压测取平衡点；最后冷数据下沉，把访问率低的字段或对象挪到对象存储，Redis 只留热数据与引用。治理完成后补 TTL、限制写入尺寸、删除改 UNLINK，否则大 key 还会重新长回来。\n\n为什么离线分析能拿到线上工具拿不到的分布：RDB 文件本身就是全量 key 的序列化快照，分析器顺序读完文件就能对每个 key 记一笔类型、字节数、元素个数与前缀，天然是全量普查，不存在抽样命中问题；代价是快照时点的滞后，刚长出来的大 key 要等下一次快照才出现。所以离线普查定周期（天级），线上 --bigkeys 定频率（小时级），两者互补而非二选一。",
+      "tips": [
+        "线上离线两条腿走路：--bigkeys（全量 SCAN、限速、只给每类最大值）日常跑，离线 RDB 分析出完整分布与 Top-N、按前缀聚合，定期对比。",
+        "治理三板斧按序上：先拆分桶（按 field hash 拆 N 桶、路由读写），再压缩 value（zstd 通常 3 到 5 倍，压测取平衡点），最后冷数据下沉（对象存储加引用）。",
+        "治理要闭环：补 TTL、限制写入尺寸、删除改 UNLINK，否则拆完的桶过几个月又长回大 key。"
+      ],
+      "pitfalls": [
+        "只靠随机抽样找大 key：100 万 key 里 1 个 100MB 对象，抽 1% 命中概率约 1%，几乎必然漏报。",
+        "拆桶用写死的 hash(key) 取模 N：扩桶要全量迁移，先留 N 可配置或用一致性哈希。",
+        "只治理读路径：大 key 的写入（HSET 批量灌入）不限制，删完再长，治理变成周期性劳动。"
+      ]
+    },
+    {
+      "title": "机制四：热 key 的发现——埋点、hotkeys、proxy 抽样与误报取舍",
+      "body": "热 key 的发现有三条路，发现延迟与误报率各不相同。客户端埋点：在 SDK 或应用层按 key 做窗口计数（例如 10 秒窗口取 Top-N），统计的是真实读流量，准确、零 Redis 负载，缺点是要发版与聚合链路，发现延迟约一个统计窗口。redis-cli --hotkeys：基于 LFU 计数器取热度最高的 key，要求 maxmemory-policy 配置成 lfu 系列，否则拿不到访问频次；计数会衰减、会饱和，读出来的是近似热度，突发尖峰可能被平滑掉，也可能被放大成虚高。proxy 层抽样统计：网关按 1% 采样按 key 聚合再还原总量，5 万 QPS 的 key 单秒估计误差约 4% 到 5%（约等于 1 除以采样数的平方根），优点是不用发版、覆盖所有客户端，缺点是短窗口噪声大、有误报。\n\n误报控制的标准做法：短窗口高阈值只出候选，要求跨窗口持续命中、且对应分片的 CPU 同步升高才升级为告警；三条路交叉验证（埋点对账 proxy、proxy 对账分片 CPU）再定位。发现延迟的账也要算清：埋点窗口 10 秒意味着流量突变到人看到至少 10 秒加展示链路延迟；proxy 采样按秒聚合但要跨窗口确认，实际 1 到 2 分钟；--hotkeys 依赖 LFU 衰减周期，分钟级。对 800ms 级阻塞事故，这些延迟都远大于事故本身，所以热 key 防护的另一半是限流与熔断——发现手段负责定位根因，防护手段负责当场兜底，两者不能互相替代。\n\n本知识点配套的三个真实事故——排行榜无本地缓存 CPU 90%、DEL 100MB 阻塞 800ms 全站超时、HGETALL 拉 50 万字段打爆网卡——共同点是平时监控看不出异常，压测或大促才暴露，所以发现手段必须平时就在跑：埋点常驻、proxy 采样常开、bigkeys 定时巡检，告警阈值按大促容量预演校准。",
+      "tips": [
+        "客户端埋点是真相源：按 key 的 10 秒窗口 Top-N 计数，准确、零 Redis 负载；来不及发版时先用 proxy 或网关的 1% 采样统计兜底。",
+        "误报控制两道闸：短窗口高阈值只出候选，跨窗口持续命中且对应分片 CPU 同步升高才升级告警；三条路径交叉验证再定位。",
+        "--hotkeys 前先确认 LFU 已启用（maxmemory-policy 为 lfu 系），否则拿不到频次；把它当近似值用，不当精确排行用。"
+      ],
+      "pitfalls": [
+        "生产开 MONITOR 兜热点：MONITOR 是全量命令流，输出开销能拖垮实例，用它找热 key 等于制造第二个事故。",
+        "只看全局 QPS 不看分片：占比 2% 的 key 落在已繁忙的分片上照样出事，告警维度应是 key 乘以分片。",
+        "把突发尖峰当长期问题治理：秒杀开抢的 10 秒尖峰用 L1 扛过即可，尖峰期做拆分、迁移会把小事故放大成大事故。"
+      ]
+    }
+  ]
+}

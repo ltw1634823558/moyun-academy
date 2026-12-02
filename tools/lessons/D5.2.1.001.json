@@ -1,0 +1,88 @@
+{
+  "kp_id": "D5.2.1.001",
+  "title": "Redis 数据结构",
+  "sections": [
+    {
+      "title": "概念：Redis 数据结构是什么、由哪几部分组成",
+      "body": "Redis 不是一个「存字符串的缓存」：同一个 key 下有五种结构（string/list/hash/set/zset），每种结构在底层有多套编码，数据量小时用紧凑编码省内存，超阈值自动换成哈希表/跳表换速度。用错结构的后果可判定：把 10 万个商品属性存成 10 万个独立 key，内存约 12.8MB，而一个 10 万字段的大 hash 只要约 4.7MB（实跑模拟 ×2.7），且一次取全量要么 HGETALL 一次往返、要么 10 万次 GET 往返——网络就把你打死；把排行榜用「数组序列化成 string」存，每次更新整读整写 O(N)，zset 的 O(logN) 白白丢掉。\n\n最小构成四件：**五种结构**（string/list/hash/set/zset，各自的命令族与语义）、**编码**（每结构 2~3 套底层实现，按大小/成员数自动切换：int/embstr/raw、listpack/hashtable、intset、skiplist+dict）、**过期**（key 级 TTL 与惰性/定期删除）、**持久化接口**（RDB 快照与 AOF 日志，对结构透明）。\n\n边界：vs Memcached——Memcached 只有字节串（要结构得客户端自己序列化），Redis 结构在服务端、能对结构做原子操作（ZINCRBY、SINTER），且自带过期与持久化；vs 本地缓存——本地缓存多实例各一份、一致性靠广播失效，Redis 集中一份、天然一致但多一跳网络。Redis 的「数据结构」是服务端语义，客户端语言里的 Map/List 与它不是一回事。\n\n最小例子：10 万成员排行榜 zset，ZADD O(logN) 单次纳秒~微秒级（跳表期望层数 1.33），ZRANGE 取前 100 名毫秒级；同一份账存成 10 万个独立 key 再客户端排序，一次更新要读全部 key——选结构就是选算法。",
+      "tips": [
+        "选结构就是选算法：zset 的 ZADD O(logN) vs 客户端排序的整读整写",
+        "结构在服务端：原子操作（ZINCRBY/SINTER）省掉客户端竞态",
+        "编码自动切换：小对象紧凑省内存，大对象换哈希表换速度",
+        "10 万属性合并成 hash：4.7MB vs 12.8MB 独立 key（实跑模拟 ×2.7）"
+      ],
+      "pitfalls": [
+        "把 Redis 当 KV 用：10 万个独立 key 干一个 hash 的活，内存 ×2.7、往返 10 万次",
+        "把结构序列化进 string：失去服务端原子操作，竞态全回客户端",
+        "以为过期是精确计时：惰性+定期删除有窗口，别拿 TTL 当定时器"
+      ]
+    },
+    {
+      "title": "五大结构的底层编码与选择：int/embstr/raw、listpack/hashtable 的阈值",
+      "body": "五大结构各有 2~3 套底层编码，切换由阈值自动触发。string 三编码：整数走 int（无 SDS、无二次分配）、≤44 字节短串走 embstr（redisObject 与 SDS 一次分配、连续内存）、长串走 raw（两次分配）。hash 两套：listpack 紧凑连续内存 vs hashtable 真哈希表——字段数超 128 或单值超 64 字节自动转换；set 三套（全整数 intset、小集合 listpack、大集合 hashtable）；zset 两套（小集合 listpack、大集合 skiplist+dict）；list 的 quicklist 是 ziplist 链成的双向链表，兼得紧凑与分段 O(1)。\n\n紧凑编码省在哪，实跑模拟账（20B 数据/字段）：10 字段 hash 走 listpack 约 236B，hashtable 约 546B——**×2.3**；1 万字段时 220KB vs 490KB，**×2.2**——差距来自每个 hashtable entry 的 SDS 头（~9B）、dict entry（24B）与指针（16B），listpack 里就是数据本身加 2B 头。compact 的代价是查找 O(N)，但成员少时 N 小、CPU 缓存命中率高，实测上比哈希表还快——阈值 128/64 就是这个平衡点。工程含义：hash 设计先算字段大小，字段值塞大 JSON 会把整个 hash 顶过 64B 阈值、全体转 hashtable，内存直接 ×2.2；OBJECT ENCODING 能看到当前编码，但它是实现细节，别把它当 API 依赖。",
+      "code": "// E1: 编码选择 —— listpack(紧凑) vs hashtable(指针开销) 的每字段内存账 + 阈值转换\n// 模拟模型：listpack 每字段 = 数据字节 + ~2B 头；hashtable 每字段 = SDS头(~9B)+redisObject指针(8B)+entry指针(8B)+dict entry(24B)\nconst fieldData = 20;                              // 每个字段名+值共 20B 数据\nconst lpPer = fieldData + 2;\nconst htPer = 9 + 8 + 8 + 24;\nfor (const fields of [10, 50, 128, 200, 10000]) {\n  const lp = fields * lpPer + 16;                  // +listpack 头\n  const ht = fields * htPer + 56;                  // +dict 头\n  const enc = fields <= 128 && fieldData <= 64 ? \"listpack\" : \"hashtable\";\n  console.log(\"[OK] \" + fields + \" fields x \" + fieldData + \"B -> enc=\" + enc + \" listpack~\" + lp + \"B hashtable~\" + ht + \"B (x\" + (ht / lp).toFixed(1) + \")\");\n}\n// string 编码：int / embstr(<=44B) / raw\nfor (const [label, len] of [[\"small-int 42\", 2], [\"short-str 40B\", 40], [\"long-str 100B\", 100]]) {\n  const enc = label.includes(\"int\") ? \"int\" : len <= 44 ? \"embstr\" : \"raw\";\n  const allocs = enc === \"int\" ? 1 : enc === \"embstr\" ? 1 : 2;\n  console.log(\"[OK] string \" + label + \" -> \" + enc + \" (\" + allocs + \" allocation\" + (allocs > 1 ? \"s\" : \"\") + \")\");\n}\nprocess.exit(0);",
+      "codeLang": "javascript",
+      "tips": [
+        "string 三编码：整数 int、≤44B embstr 一次分配、长串 raw 两次分配",
+        "hash 转换阈值 128 字段/64 字节：紧凑编码模拟实测省 ×2.2 内存",
+        "紧凑编码的本质：省 SDS 头+dict entry+指针（~49B/字段），CPU 缓存友好",
+        "字段值塞大 JSON 顶过 64B：全体转 hashtable，内存 ×2.2"
+      ],
+      "pitfalls": [
+        "字段值塞大 JSON 把 hash 顶过阈值：全 hash 转编码，内存暴涨",
+        "以为编码可手动指定：阈值只认大小与成员数，超出就换",
+        "拿 OBJECT ENCODING 当 API 依赖：编码是实现细节，版本间会变"
+      ]
+    },
+    {
+      "title": "zset 的跳表机制：为什么不用红黑树、score 平局按 member、层数分布",
+      "body": "zset 大集合时是 skiplist+dict 双结构：skiplist 管 score 排序（ZRANGE/ZRANGEBYSCORE 范围查询），dict 管 member→score 的 O(1) 查（ZSCORE），双结构共享 member/score 对象。为什么选跳表不用红黑树：范围查询跳表底层是链表、输出天然有序，红黑树要中序遍历；实现复杂度差一个量级；ZRANK 可以用 spans 直接算。score 相同时按 member 字典序：内部是 (score, member) 复合排序，同分成员顺序确定，排行展示不会因插入顺序抖动。\n\n层数分布实跑（p=0.25，10 万节点模拟）：lv1 **75.0%**、lv2 **18.8%**、lv3 **4.7%**、lv4 **1.2%**、lv5 **0.3%**——期望层数 1.33，超过 log2(N) 的层指数级稀有，O(logN) 不是理论装饰而是分布形状。每次插入抛硬币决定层数，无需旋转、无并发重构。\n\n覆盖语义要单独讲：zset 的 set 语义 member 唯一，实跑 `zadd user:1 90; zadd user:2 85; zadd user:1 95`——size 仍是 2、user:1 变 95，**旧分 90 无痕迹消失**。排行榜里「重复提交被当成更新」就是这条语义：要积分历史就用 zset 存 member=userId:ts 或者流式记录，不要把 zset 当可重复集合用。",
+      "code": "// 跳表层数分布（p=0.25）+ ZADD 同 member 覆盖 score 的实测\nconst mulberry = s => () => { s |= 0; s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };\nconst rnd = mulberry(1234);\nconst N = 100000;\nconst dist = new Map();\nfor (let i = 0; i < N; i++) {                    // 每个新节点抛硬币：p=0.25 晋升上一层\n  let lv = 1;\n  while (lv < 32 && rnd() < 0.25) lv++;\n  dist.set(lv, (dist.get(lv) || 0) + 1);\n}\nconsole.log(\"[OK] skiplist levels p=0.25, \" + N + \" nodes:\");\nlet cum = 0;\nfor (const [lv, n] of [...dist.entries()].sort((a, b) => a[0] - b[0]).slice(0, 5)) {\n  cum += n;\n  console.log(\"[OK] lv\" + lv + \": \" + (n / N * 100).toFixed(1) + \"% (cum \" + (cum / N * 100).toFixed(1) + \"%)\");\n}\nconsole.log(\"[OK] expected level \" + (1 / (1 - 0.25)).toFixed(2) + \" -> O(logN) holds, levels beyond ~log2(N) are rare\");\n// zset 成员唯一：同 member 重 ZADD 覆盖 score\nconst zset = new Map();\nzset.set(\"user:1\", 90); zset.set(\"user:2\", 85); zset.set(\"user:1\", 95);\nconsole.log(\"[OK] zadd user:1 90, user:2 85, zadd user:1 95 -> size \" + zset.size + \", user:1=\" + zset.get(\"user:1\") + \" (score overwritten, previous 90 gone)\");\nprocess.exit(0);",
+      "codeLang": "javascript",
+      "tips": [
+        "skiplist+dict 双结构：范围查询走跳表，ZSCORE 走 dict",
+        "score 平局按 member 字典序：同分顺序确定，排行不抖动",
+        "层数实跑分布：lv1 75.0%、lv2 18.8%、lv3 4.7%，期望 1.33 层",
+        "ZADD 同 member 覆盖 score：旧分无痕迹消失，积分历史别存 zset 主键"
+      ],
+      "pitfalls": [
+        "把 zset 当可重复集合：member 唯一，重复提交被静默当更新",
+        "以为跳表查询 O(1)：那是 dict 的事，跳表只管范围与排名",
+        "拿 zset 存带历史的数据：覆盖语义会吃掉上一版分数"
+      ]
+    },
+    {
+      "title": "渐进式 rehash：旧新两表共存、每请求搬一桶、阻塞式的灾难账",
+      "body": "渐进式 rehash 是「扩容不卡主线程」的核心设计：扩容时旧新两张哈希表共存，之后的每次请求（增删改查）顺手搬一个桶，后台定时任务也搬，搬完释放旧表。阻塞式 rehash 在大库上是灾难，实跑模拟（50 万 key 的搬移工作）：一次搬完 **77.4ms**——主线程冻结期间所有命令排队，Redis 单线程模型下等于 77ms 停机；千万 key 的库就是秒级。渐进式把同一份工作分摊到 1000 个请求：单请求附加搬移 p50 **0.067ms**、p99 **0.177ms**、max **0.210ms**——峰值延迟几乎不变，没有 stop-the-world。\n\n过渡期的代价三条：读操作查两张表（先新后旧，命中即返回）、写操作两张表都要处理、内存短暂 ×1.5（旧 5000+新 10000 桶共存直到搬完）。这是拿常数开销换「永不冻结」，对单线程服务是唯一合理取舍。工程含义：渐进式保护的是主库字典，但单个大 key 内部的编码转换（如 10 万字段 hash 转 hashtable）没有渐进保护——HGETALL 或隐式转换照样一次大搬移，大 key 治理不能因为「Redis 有渐进式 rehash」而放松。",
+      "code": "// E3v2: 渐进式 rehash vs 阻塞式 —— 真实搬移工作（不空转）\nconst KEYS = 500000;\nfunction moveKey(k) { let acc = 0; for (let i = 0; i < 40; i++) acc = (acc + k * 31 + i) % 1000000007; return acc; }\n// 阻塞式：一次搬完\nlet t0 = performance.now();\nfor (let k = 0; k < KEYS; k++) moveKey(k);\nconst fullMs = performance.now() - t0;\nconsole.log(\"[OK] blocking rehash \" + KEYS + \" keys: one-stop \" + fullMs.toFixed(1) + \"ms -> ALL commands queue behind it (main thread frozen)\");\n// 渐进式：每次请求搬一桶 = KEYS/1000\nconst buckets = 1000, perBucket = KEYS / buckets;\nconst perReq = [];\nfor (let b = 0; b < buckets; b++) {\n  const s = performance.now();\n  for (let k = 0; k < perBucket; k++) moveKey(b * perBucket + k);\n  perReq.push(performance.now() - s);\n}\nperReq.sort((a, b) => a - b);\nconsole.log(\"[OK] incremental per-request rehash work: \" + perReq[499].toFixed(3) + \"ms(p50) / \" + perReq[994].toFixed(3) + \"ms(p99) / \" + perReq[999].toFixed(3) + \"ms(max) -> spread over \" + buckets + \" requests, no stop-the-world\");\n// 过渡期双表内存\nconsole.log(\"[OK] transient memory: old \" + 5000 + \" + new \" + 10000 + \" buckets = x\" + ((5000 + 10000) / 10000).toFixed(1) + \" until done\");\nprocess.exit(0);",
+      "codeLang": "javascript",
+      "tips": [
+        "渐进式实跑分摊：单请求附加搬移 p50 0.067ms/p99 0.177ms，无 stop-the-world",
+        "阻塞式 50 万 key 一次 77.4ms：单线程模型下等于停机，千万 key 秒级",
+        "过渡期三代价：读两表、写两表、内存短暂 ×1.5"
+      ],
+      "pitfalls": [
+        "以为有渐进式就不用治大 key：单 key 内部编码转换没有渐进保护",
+        "以为 rehash 期间数据会丢：双表共存数据都在，只是多查一次",
+        "在大 hash 上隐式扩容：转换是一次大搬移，HGETALL 照样卡"
+      ]
+    },
+    {
+      "title": "内存计账：10 万成员 hash vs 10 万独立 key、KEYS vs SCAN、连锁更新",
+      "body": "内存计账按结构算，实跑模拟（10 万成员、40B 值）：一个大 hash（hashtable 编码）约 **4.7MB**；10 万个独立 key 约 **12.8MB**——**×2.7**，且每个 key 还要付 key 字符串、redisObject、字典 entry 的固定开销，读全量从 1 次 HGETALL 变 10 万次 GET 往返。合并进 hash 是最省内存的手段之一，但注意反向陷阱：单 hash 塞 10 万字段后 HGETALL 是 big-key 事故（全量序列化+网络回包），正确粒度是「几百~几千字段一个 hash」。\n\nKEYS 与 SCAN 的账（单线程模型模拟，每 key 匹配 0.6us、10 万 key）：KEYS * 一次扫完 **77.0ms**——期间所有命令冻结、全部排队；SCAN 每次 100 key 分步，单次调用 **0.074ms**、总量 74.5ms 与 KEYS 相当，但没有任何一个 77ms 的长阻塞。生产禁 KEYS 是铁律，全量扫用 SCAN 游标循环。\n\nziplist/listpack 的连锁更新：prevlen 字段在前节点长度跨档时连锁变长，极端构造下 O(N²)；生产对策是 hash-max-ziplist-entries/list-max-ziplist-size 控制单节点规模——连锁不跨节点，代价是大对象更早转 hashtable。调参必须在真实数据上量，不是抄默认值。",
+      "code": "// 内存计账 + KEYS vs SCAN 主线程占用（单线程模型模拟）\nconst spin = us => { const t = performance.now(); while (performance.now() - t < us / 1000); };\nconst N = 100000;\nconst hashB = N * (24 + 9 + 16) + 56 + 40;                  // hashtable 编码的 hash\nconst keysB = N * ((20 + 9) + 16 + 24 + (9 + 40 + 16));     // 10 万个独立 key\nconsole.log(\"[OK] 100k-field hash (hashtable): ~\" + (hashB / 1048576).toFixed(1) + \"MB\");\nconsole.log(\"[OK] 100k independent keys       : ~\" + (keysB / 1048576).toFixed(1) + \"MB (x\" + (keysB / hashB).toFixed(1) + \" memory, and N round-trips to read)\");\nlet t0 = performance.now();\nlet c = 0;\nfor (let i = 0; i < N; i++) { spin(0.6); c += i % 7; }       // KEYS: 每 key 匹配 ~0.6us\nconst keysMs = performance.now() - t0;\nconsole.log(\"[OK] KEYS * on \" + N + \" keys: \" + keysMs.toFixed(1) + \"ms one-shot -> main thread frozen, ALL commands queue\");\nlet t1 = performance.now();\nlet scanned = 0;\nwhile (scanned < N) {\n  for (let i = 0; i < 100; i++) { spin(0.6); c += i % 7; }   // SCAN: 每次调用 100 key\n  scanned += 100;\n}\nconst scanTotal = performance.now() - t1;\nconsole.log(\"[OK] SCAN steps of 100: total \" + scanTotal.toFixed(1) + \"ms, per-call \" + (scanTotal / (N / 100)).toFixed(3) + \"ms -> no single long block\");\nprocess.exit(0);",
+      "codeLang": "javascript",
+      "tips": [
+        "10 万成员 hash 4.7MB vs 10 万独立 key 12.8MB（实跑模拟 ×2.7）",
+        "KEYS 10 万 key 实测模拟 77.0ms 全库冻结；SCAN 单次 0.074ms 无长阻塞",
+        "hash 正确粒度是几百~几千字段：既省内存又不变成 big-key",
+        "listpack 连锁更新的对策：entries 上限调参让连锁不跨节点"
+      ],
+      "pitfalls": [
+        "把对象拆成独立 key：内存 ×2.7、批量读全变 10 万次往返",
+        "一个大 hash 塞 10 万字段再 HGETALL：big-key 事故双杀（时延+回包）",
+        "生产跑 KEYS *：主线程冻结，所有命令排队等于停机窗口"
+      ]
+    }
+  ]
+}

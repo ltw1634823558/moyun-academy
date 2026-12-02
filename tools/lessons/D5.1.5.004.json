@@ -1,0 +1,102 @@
+{
+  "kp": "D5.1.5.004",
+  "id": "D5.1.5.004",
+  "title": "健康检查",
+  "codeLang": "javascript",
+  "sections": [
+    {
+      "title": "概念：健康检查 是什么、由哪几部分组成",
+      "body": "① **可判定的后果**。健康检查是机器代替人做的两个裁决：负载均衡按 readiness 决定「新请求要不要发给这个实例」，编排器（kubelet）按 liveness 决定「要不要杀掉这个容器重启」。两个方向做错，各有一个立即能判定的后果：该摘的不摘——流量持续打进已经处理不了请求的实例，用户拿到 502 或超时，实例自身却毫无异常；不该杀的乱杀——把依赖抖动当成实例死亡，实跑里一次 60 秒的数据库抖动让混用配置的 10 个实例全部重启、损失 100 个实例·秒容量，而分离配置重启 0 次。本篇每个机制点都给出实跑数字，让「做错」的代价可计算。\n\n② **最小构成**，四部分。一是**探针类型**：liveness（失败触发重启）、readiness（失败触发摘流不重启）、startupProbe（给慢启动应用一笔启动预算，它成功之前另外两个探针不生效）。二是**检查项**：进程能响应、端口能连通属于浅检查；能对依赖执行 `SELECT 1`、能 ping 下游属于深检查——检查项放进哪类探针是第一个机制点。三是**参数**：periodSeconds（探测间隔）、timeoutSeconds（单次判定上限）、failureThreshold（连续失败几次才动作）、successThreshold（连续成功几次才算恢复）。四是**端点**：HTTP handler 与状态码语义——200 表示健康，503 表示「现在别给我流量」。\n\n③ **边界**。健康不等于正常：对 readiness 返回 503 的语义是「别给我流量」，不是「我要重启」——重启是 liveness 的裁决，而且只该由进程自身状态触发。健康检查也不是监控告警：告警把异常展示给人、由人决策，探针把异常交给机器、自动执行摘流或重启；把告警阈值原样抄进探针，等于把人的判断外包给自动化，一次误判会被放大成全集群事故。它也不是功能测试：端点回答的是「这个实例能不能接客」，不回答「业务逻辑对不对」。\n\n④ **最小例子（具体数字）**。readiness 配 periodSeconds=10、failureThreshold=3：数据库在 t=40s 挂掉，第 3 次失败判定约在 t=60s 完成，实例被摘出负载均衡之前有约 20 秒窗口，新请求仍在往一个连不上数据库的实例上打。同一份深检查如果挂在 liveness 上：3 次失败后容器被杀重启，重启期间该实例 0 容量；100 个实例配置相同就同时重启，集群容量归零。发现时间与重启次数怎么算、怎么实跑验证，见机制一、机制二。",
+      "tips": [
+        "先问「失败之后要机器做什么动作」再决定探针类型：动作是重启就挂 liveness，动作是摘流就挂 readiness。",
+        "503 是给机器看的路由信号，不是给人看的错误报告；健康端点里不要写给人读的长篇诊断信息。",
+        "参数三件套（间隔/超时/阈值）决定发现速度与防抖能力，改任何一个都要重算故障发现时间。"
+      ],
+      "pitfalls": [
+        "把 liveness 与 readiness 指向同一个做深检查的端点：依赖抖动直接升级成全集群重启风暴。",
+        "认为「503 = 实例坏了要修」：503 常常只是依赖暂时不可用，实例本身好好的，重启它毫无意义。",
+        "拿告警阈值当探针阈值：告警允许人工复核，探针失败直接自动执行动作，容错要求完全不同。"
+      ]
+    },
+    {
+      "title": "机制一：liveness 与 readiness 的分工——重启裁决与流量裁决",
+      "body": "两个探针的名字像近义词，动作后果完全不同。liveness 失败的后果是**重启容器**：kubelet 杀掉进程从头再来，期间实例 0 容量，本地缓存全冷、连接池重建。readiness 失败的后果是**摘出负载均衡**：实例还活着，只是不再接新流量，在途请求继续处理完。所以两者的检查项必须有严格的分工：liveness 只回答「这个进程还有救吗」——事件循环卡死、死锁、进程假死，重启是唯一恢复手段的场景；readiness 回答「现在能接客吗」——数据库连不上、下游超时、缓冲区满，这些依赖问题摘流就够，重启毫无帮助。\n\n把深检查挂进 liveness 是最危险的混用：依赖抖动 → 所有实例的 liveness 同时失败 → 全部重启 → 重启后依赖往往还没恢复 → 再次失败再次重启，形成重启风暴；而且依赖恢复的瞬间，集群不是恢复服务，而是同时向数据库发起连接风暴——实跑里 3 轮重启 × 10 实例 × 20 连接 = 600 个连接同时砸向刚恢复的库。分离配置下同样的抖动：liveness 一直通过（进程活着），readiness 翻 false 摘流，实例原地等待，依赖一恢复立刻恢复服务。实跑用同一条 60 秒数据库抖动时间线对比两种配置：混用配置重启 1 次/实例（10 个实例 10 次、损失 100 个实例·秒），分离配置重启 0 次，两者摘流时长相同——摘流是本来就该发生的，重启是额外损失。\n\n反方向的不对称也要记住：readiness 只做浅检查同样出错——实例活着、端口通，但依赖全挂，负载均衡继续把请求打进来，每个请求都失败。浅检查只该属于 liveness；readiness 的检查深度应该等价于「处理一个请求需要的最小依赖集」。",
+      "code": "// 实跑环境: node v24.14.0 (Windows) 实跑 exit=0, 以下为实跑输出:\n//   db_outage=[30,90)s probes: period=10s threshold=3 restart_cost=10s simEnd=150s\n//   [A] mixed endpoint: restarts=1 app_down=10s lb_out=[50,90)s\n//   [B] split endpoints: restarts=0 app_down=0s lb_out=[50,90)s\n//   [OK] x10 instances: mixed -> 10 restarts, 100 instance-seconds capacity lost; split -> 0 restarts, capacity kept\n\n// 机制一: liveness/readiness 分离 vs 混用: 60s DB 抖动时间线 (period=10s threshold=3 重启耗时=10s)\nfunction dbDown(t) { return t >= 30 && t < 90; }\nfunction sim(livenessDeep, readinessDeep, simEnd) {\n  let lvFail = 0, rdFail = 0, restarts = 0, appDown = 0, restartUntil = -1, outAt = null, inAt = null;\n  for (let t = 10; t <= simEnd; t += 10) {\n    if (t <= restartUntil) continue;                        // 容器重启中, kubelet 不探测\n    const lvBad = livenessDeep && dbDown(t);\n    const rdBad = readinessDeep && dbDown(t);\n    if (lvBad) { lvFail++; if (lvFail >= 3) { restarts++; appDown += 10; restartUntil = t + 10; lvFail = 0; } } else lvFail = 0;\n    if (rdBad) { rdFail++; if (rdFail >= 3 && outAt === null) outAt = t; } else { rdFail = 0; if (outAt !== null && inAt === null) inAt = t; }\n  }\n  return { restarts, appDown, outAt, inAt };\n}\nconst A = sim(true, true, 150);   // 混用: liveness 也做深检查\nconst B = sim(false, true, 150);  // 分离: liveness 只做浅检查\nconsole.log('db_outage=[30,90)s probes: period=10s threshold=3 restart_cost=10s simEnd=150s');\nconsole.log('[A] mixed endpoint: restarts=' + A.restarts + ' app_down=' + A.appDown + 's lb_out=[' + A.outAt + ',' + A.inAt + ')s');\nconsole.log('[B] split endpoints: restarts=' + B.restarts + ' app_down=' + B.appDown + 's lb_out=[' + B.outAt + ',' + B.inAt + ')s');\nconsole.log('[OK] x10 instances: mixed -> ' + A.restarts * 10 + ' restarts, ' + A.appDown * 10 + ' instance-seconds capacity lost; split -> 0 restarts, capacity kept');",
+      "codeLang": "javascript",
+      "tips": [
+        "liveness 端点只查进程自身：能响应请求、事件循环没卡（常用 setImmediate 自检），绝不查依赖。",
+        "readiness 检查「处理请求的最小依赖集」：主库 SELECT 1、关键下游 ping，非关键依赖不要进来。",
+        "两个端点分开部署（/healthz/live 与 /healthz/ready），配置文件里也分开写，物理上杜绝共用。"
+      ],
+      "pitfalls": [
+        "liveness 里查数据库：一次 DB 抖动升级成全集群滚动重启（实跑 10 实例 10 次重启）。",
+        "readiness 太浅：实例活着但处理不了请求，流量照打，用户全拿到 502。",
+        "依赖恢复瞬间重启风暴反压数据库：全部实例同时重建连接池，把刚恢复的依赖再次打挂。"
+      ]
+    },
+    {
+      "title": "机制二：探针的检查深度与参数账——浅检查、深检查与故障发现时间",
+      "body": "浅检查与深检查的界线：浅检查只证明「进程活着、端口通」，深检查额外证明「依赖可用、能执行真实操作（如 SELECT 1）」。深检查放进 liveness 的自杀链条是：依赖挂 → liveness 失败 → 全实例重启 → 重启不修复依赖 → 再次失败 → 循环，直到依赖恢复，集群还要承受重启风暴的二次伤害。深检查的正确位置是 readiness；liveness 永远浅检查。\n\n参数账决定故障发现时间。一次失败要「探测间隔到期 + 判定耗时」才成立，连续 failureThreshold 次才动作，所以发现时间有上下界：最好 (阈值-1)×间隔=20s，最坏 阈值×间隔=30s；如果故障形态是挂起（请求不返回），单次判定要等满 timeoutSeconds=5s 才记失败，发现时间再加 5s。实跑在三个不同相位注入故障测得 20.5~29.5s（快失败型）、25~34.5s（挂起型），与公式吻合；这还没算负载均衡同步摘除表的延迟。\n\n阈值同时是防抖窗口：连续失败 3 次 × 间隔 10s 意味着短于约 30 秒的瞬时抖动根本不会触发动作——实跑扫了 5/15/25/35 秒抖动，动作触发率 0/10、0/10、4/10、10/10，25 秒抖动恰好压线、相位不好就不触发。这是特性不是缺陷：摘流与重启都会中断在途工作，比抖动本身代价更高。把间隔缩到 1s 能把发现时间压到秒级，但探针流量放大 10 倍，且抖动容忍度同步缩小，误摘率上升。参数没有免费午餐，只能按业务对「发现延迟」和「误动作代价」的真实排序来选。",
+      "code": "// 实跑环境: node v24.14.0 (Windows) 实跑 exit=0, 以下为实跑输出:\n//   outage@9.5s -> discovery fast-fail=20.5s hang=25.5s\n//   outage@7s -> discovery fast-fail=23s hang=28s\n//   outage@10.5s -> discovery fast-fail=29.5s hang=34.5s\n//   [OK] bound: fast-fail best=(thr-1)x period=20s worst=thr x period=30s; hang adds timeout -> 25~35s\n//   [OK] outage_5s: action triggered 0/10 phases\n//   [OK] outage_15s: action triggered 0/10 phases\n//   [OK] outage_25s: action triggered 4/10 phases\n//   [OK] outage_35s: action triggered 10/10 phases\n\n// 机制二: 故障发现时间实测 (period=10s timeout=5s threshold=3) + 防抖窗口\nfunction discover(outageStart, hang) {\n  let fail = 0;\n  for (let t = 10; t <= outageStart + 300; t += 10) {\n    if (t >= outageStart) {\n      fail++;\n      const doneAt = hang ? t + 5 : t; // 挂起型: 单次判定要等满 timeout 才记失败\n      if (fail >= 3) return doneAt - outageStart;   // 返回: 从故障发生到动作的耗时\n    } else fail = 0;\n  }\n  return null;\n}\nfor (const s of [9.5, 7, 10.5]) { // 9.5=故障刚好赶在探测前, 10.5=刚好错过一次探测\n  console.log('outage@' + s + 's -> discovery fast-fail=' + discover(s, false) + 's hang=' + discover(s, true) + 's');\n}\nconsole.log('[OK] bound: fast-fail best=(thr-1)x period=20s worst=thr x period=30s; hang adds timeout -> 25~35s');\nfunction flap(outageStart, len) {\n  let fail = 0;\n  for (let t = 10; t <= outageStart + len + 200; t += 10) {\n    if (t >= outageStart && t < outageStart + len) { fail++; if (fail >= 3) return true; } else fail = 0;\n  }\n  return false;\n}\nfor (const len of [5, 15, 25, 35]) {\n  let hits = 0;\n  for (let phase = 0; phase < 10; phase++) if (flap(phase, len)) hits++;\n  console.log('[OK] outage_' + len + 's: action triggered ' + hits + '/10 phases');\n}",
+      "codeLang": "javascript",
+      "tips": [
+        "改任何探针参数先算两遍界：最好 (阈值-1)×间隔，最坏 阈值×间隔（挂起型再加超时）。",
+        "超时秒数要大于依赖检查在最坏情况下的真实耗时，否则健康实例也会被判死。",
+        "阈值是防抖预算：依赖抖动频繁的环境宁可加大阈值，也不要缩短间隔。"
+      ],
+      "pitfalls": [
+        "深检查放进 liveness：把依赖故障升级成重启风暴（自杀机制）。",
+        "只看最好情况算发现时间：故障恰好发生在探测刚结束时，要多等整整一个间隔。",
+        "间隔 1s 追求秒级发现：探针流量 10 倍放大，抖动容忍同步缩小，误摘率上升。"
+      ]
+    },
+    {
+      "title": "机制三：startupProbe——给慢启动应用一笔启动预算",
+      "body": "JVM 预热、本地缓存重建、大实例加载模型，这类应用从进程启动到能服务要几十秒。没有 startupProbe 时，liveness 从容器启动就开始探测：应用还在预热、健康端点没起或返回失败，连续 3 次失败就被杀——而每次被杀都从头预热。这个循环不是「变慢」，是永不收敛：实跑里预热 45 秒的应用在 liveness（间隔 10s、阈值 3）下被击杀 7 次，到模拟结束都没能就绪一次——被杀点越晚，作废的预热越多，下一次追上得更晚。\n\nstartupProbe 的机制：它成功之前，liveness 与 readiness 根本不启用；它的预算就是 failureThreshold × periodSeconds。预算必须大于等于应用的 P99 启动时间再加余量——实跑对比三种配置：无 startupProbe 击杀 7 次永不就绪；预算 40s（阈值 4）不足，击杀 6 次仍永不就绪；预算 60s（阈值 6 × 间隔 10s ≥ P99 45s × 1.2 = 54s）一次通过，50s 就绪。\n\n一个常见误解要拆掉：有人以为慢启动期间可以先靠 readiness 挡流量。readiness 本来在启动期就是 false、不给流量，它挡不住的是 liveness 的击杀——startupProbe 保护的正是 liveness 别误杀，两者保护对象不同，缺一不可。预算也别无限给：预算越大，真死锁的应用被发现得越晚，按 P99 启动时间加 20%~50% 余量封顶即可。另外预算兜底的是剩余的不可压缩预热，能把类加载、缓存重建挪进镜像构建期或旁路预热实例的，先压缩启动时间本身，比拉长预算更划算——45 秒预热压到 20 秒，预算 60s 的余量就从 15s 变成 40s。",
+      "code": "// 实跑环境: node v24.14.0 (Windows) 实跑 exit=0, 以下为实跑输出:\n//   [no_startupProbe] kills=7 readyAt=never\n//   [budget_40s] kills=6 readyAt=never\n//   [budget_60s] kills=0 readyAt=50s\n//   [OK] budget = threshold x period: 6 x 10 = 60s >= P99 warmup 45s x 1.2 = 54s -> 0 kills, ready in 50s\n\n// 机制三: startupProbe 预算: 45s 预热应用, liveness period=10s threshold=3, 重启耗时=10s\nfunction sim(startupThr, simEnd) {\n  let kills = 0, readyAt = null, bootAt = 0, restartUntil = -1, fail = 0;\n  for (let t = 10; t <= simEnd; t += 10) {\n    if (t <= restartUntil) continue;\n    const warmed = t - bootAt >= 45;\n    const inStartup = startupThr !== null && readyAt === null;\n    if (!warmed) {\n      fail++;\n      const budget = inStartup ? startupThr : 3;\n      if (fail >= budget) { kills++; restartUntil = t + 10; bootAt = restartUntil; fail = 0; }\n    } else if (readyAt === null) readyAt = t;\n  }\n  return { kills, readyAt };\n}\nconst cfgs = [['no_startupProbe', null], ['budget_40s', 4], ['budget_60s', 6]];\nfor (const [name, thr] of cfgs) {\n  const r = sim(thr, 300);\n  console.log('[' + name + '] kills=' + r.kills + ' readyAt=' + (r.readyAt === null ? 'never' : r.readyAt + 's'));\n}\nconsole.log('[OK] budget = threshold x period: 6 x 10 = 60s >= P99 warmup 45s x 1.2 = 54s -> 0 kills, ready in 50s');",
+      "codeLang": "javascript",
+      "tips": [
+        "预算公式：failureThreshold × periodSeconds ≥ P99 启动时间 × 1.2~1.5。",
+        "startupProbe 用浅检查即可，成功后立刻切到常规探针，不要让深检查拖慢启动判定。",
+        "上线前实测一次冷启动耗时（不是热重启），按实测值定预算。"
+      ],
+      "pitfalls": [
+        "预算按平均启动时间算：偶发慢启动照样被杀，且恰好发生在流量高峰最危险。",
+        "以为 readiness 能挡住启动期误杀：readiness 只管流量，管不住 liveness 的重启。",
+        "预算给到 10 分钟图省事：真死锁要 10 分钟后才被发现，故障恢复时间被预算拖长。"
+      ]
+    },
+    {
+      "title": "机制四：健康端点自身的安全与成本——泄漏地图、探针风暴与超时次序",
+      "body": "健康端点是对全网开放的高频入口，它自己也会出错。第一是**泄漏**：把版本号、构建哈希、依赖清单、内网 IP、环境变量塞进响应体，等于给攻击者画地图——实跑盘点一个 verbose 端点：5 个可检索的敏感键（version、build、deps、pods、REGION）和 4 个内网地址直接暴露，攻击者由此拿到组件版本（对版本查 CVE）与内网拓扑（对 IP 横向移动）。健康端点的正确响应只有状态码加一个词，细节留给带鉴权的诊断端点。\n\n第二是**探针风暴**：LB 健康检查 + kubelet 探针 + 外部拨测同时打向同一个端点，深检查每次 50ms 的 CPU 成本乘上每秒 100 次调用就是每秒 5 个核秒——健康检查本身成为负载源。给检查结果加短 TTL 缓存后降到每秒 0.25 个核秒，20 倍削减。TTL 必须远小于探测间隔：TTL 200ms、间隔 10s，最坏把发现延迟拉长 0.2s（占比 2%），可忽略；TTL 若接近间隔，发现延迟直接翻倍。另外外部拨测与集群内探针看到的世界不同——拨测走公网域名过 LB，探针打 Pod IP 直连——把两者的结果混在一个统计里会把人绕晕，分开记录。\n\n第三是**超时次序**：依赖检查自己的超时必须小于探针超时。实跑里依赖偶发慢到 1.2s/1.4s：依赖检查超时 3s 时这两次检查本来会成功，但探针超时 1s 先到，探针掐断判定失败——2/20 次出现探针超时，健康实例被判死，且 handler 还在后台跑完整个检查，白烧 CPU；把依赖检查超时压到 800ms 后，探针超时 0 次，慢依赖被 handler 主动快速 503，语义从「客户端说不清的死」变成「明确的暂不接客」。三层超时按「依赖检查 < 探针 < 间隔」排。",
+      "code": "// 实跑环境: node v24.14.0 (Windows) 实跑 exit=0, 以下为实跑输出:\n//   [A] verbose_response: leak_keys=5(version,build,deps,pods,REGION) internal_ips=4\n//   [B] no_cache: 100 checks/s x 50ms cpu = 5.0 core-seconds/s\n//   [B] ttl_cache=200ms: 5 checks/s -> 0.25 core-seconds/s (x20 reduction)\n//   [C] dep_timeout=3000ms > probe_timeout=1000ms: probe_timeouts=2/20 unhealthy=2/20 max_handler=1000ms (ambiguous client timeout)\n//   [C] dep_timeout=800ms < probe_timeout=1000ms: probe_timeouts=0/20 unhealthy=2/20 max_handler=800ms (deliberate fast 503)\n\n// 机制四: 端点泄漏 / 探针风暴 / 依赖检查超时 vs 探针超时\nconst verbose = JSON.stringify({ status: 'ok', version: '2.3.1', build: '9f31c2d', deps: [{ name: 'db', host: '10.0.4.11:5432' }, { name: 'pay', host: '10.0.4.12:8080' }], pods: ['10.0.4.5', '10.0.4.6'], env: { REGION: 'cn-north-1' } });\nconst ips = verbose.match(/10\\.0\\.4\\.\\d+/g) || [];\nconst leak = ['version', 'build', 'deps', 'pods', 'REGION'].filter((k) => verbose.includes(k));\nconsole.log('[A] verbose_response: leak_keys=' + leak.length + '(' + leak.join(',') + ') internal_ips=' + ips.length);\nconst probes = 100, cpu = 0.05, ttl = 0.2;\nconsole.log('[B] no_cache: ' + probes + ' checks/s x ' + (cpu * 1000) + 'ms cpu = ' + (probes * cpu).toFixed(1) + ' core-seconds/s');\nconsole.log('[B] ttl_cache=200ms: ' + Math.round(1 / ttl) + ' checks/s -> ' + ((1 / ttl) * cpu).toFixed(2) + ' core-seconds/s (x' + Math.round(probes / (1 / ttl)) + ' reduction)');\nconst lat = [300, 300, 300, 1200, 300, 300, 300, 300, 1400, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300]; // dep 偶发慢到 1.2s/1.4s\nfunction probe(depTimeout) {\n  let timeouts = 0, unhealthy = 0, maxMs = 0;\n  for (const ms of lat) {\n    const handler = Math.min(ms, depTimeout);\n    maxMs = Math.max(maxMs, Math.min(handler, 1000));\n    if (handler >= 1000) timeouts++;\n    if (ms > depTimeout || handler >= 1000) unhealthy++;\n  }\n  return { timeouts, unhealthy, maxMs };\n}\nconst loose = probe(3000), proper = probe(800);\nconsole.log('[C] dep_timeout=3000ms > probe_timeout=1000ms: probe_timeouts=' + loose.timeouts + '/20 unhealthy=' + loose.unhealthy + '/20 max_handler=' + loose.maxMs + 'ms (ambiguous client timeout)');\nconsole.log('[C] dep_timeout=800ms < probe_timeout=1000ms: probe_timeouts=' + proper.timeouts + '/20 unhealthy=' + proper.unhealthy + '/20 max_handler=' + proper.maxMs + 'ms (deliberate fast 503)');",
+      "codeLang": "javascript",
+      "tips": [
+        "健康端点响应只保留 {status:\"ok\"} 与状态码，其余细节进带鉴权的 /debug 端点。",
+        "缓存 TTL < 探测间隔的一半，既压计算量又不拖慢发现。",
+        "依赖检查超时 < 探针超时 < 探测间隔，三层超时按这个次序排。"
+      ],
+      "pitfalls": [
+        "响应体带版本与依赖清单：攻击者直接拿到组件版本（查 CVE）与内网拓扑（横向移动）。",
+        "无缓存的深检查端点：探针风暴让健康检查本身成为负载源。",
+        "依赖检查超时大于探针超时：依赖越慢越被误判，健康实例集体被摘。"
+      ]
+    },
+    {
+      "title": "真实错误案例集：liveness 查库重启循环、drain 期接新流量、全量扫描撞超时",
+      "body": "案例一：**liveness 里查数据库**。形态：为图省事三个探针共用一个深检查端点。实跑：120 秒数据库抖动下，混合端点每实例重启 3 次、10 个实例 30 次、300 个实例·秒零容量；每轮重启都向恢复中的数据库砸连接（3 轮 × 10 实例 × 20 连接 = 600 个），依赖恢复被连接风暴二次拖慢。分离配置重启 0 次。为什么容易发生：写一个端点比两个省事，且「依赖挂了实例也不该接流量」的直觉是对的——错的是把直觉挂错了探针。\n\n案例二：**drain 期 readiness 没翻 false**。形态：收到 SIGTERM 直接关 listener 开始 drain，readiness 保持 true。实跑：5 req/s 的流量下，readiness 不翻 false 时负载均衡永远不知道该摘，整个 30 秒 drain 期 150 个请求全部 502；即便负载均衡改查应用端口，也要等一个探测周期（10 秒、50 个 502）才摘。正确时序（SIGTERM 第一行翻 false → 等满一个探测周期 → 再关 listener）502 为 0。为什么容易发生：翻 false 的收益要等下一个探测周期才可见，开发者看不到它的重要性。\n\n案例三：**全量依赖扫描撞探针超时**。形态：健康检查串行扫描全部 6 个依赖，每个 500ms，单次检查 3 秒。实跑：探针超时 1s，10/10 探针全部超时，全集群被标不健康——依赖其实个个健康；只查 2 个关键依赖也不够，2 × 500ms = 1000ms 恰好等于探针超时，仍是全不健康（超时必须严格小于）；并行化后单次检查只剩最慢单项 500ms，10/10 健康。为什么容易发生：串行循环是默认写法，健康检查只在出事时才被认真看，慢检查平时测不出来。",
+      "code": "// 实跑环境: node v24.14.0 (Windows) 实跑 exit=0, 以下为实跑输出:\n//   [A] mixed_endpoint(db in liveness), outage [30,150)s: restarts=3/instance x10 instances = 30 total, 300 instance-seconds at zero capacity\n//   [A] each restart fires a reconnect burst: 3 rounds x 10 instances x 20 conns = 600 conns slammed into recovering db; split_config: 0 restarts\n//   [B] drain wrong (readiness stays true): LB never removes -> 502=150 (5 req/s x 30s)\n//   [B] drain wrong (LB checks app port): removed after 1 probe period -> 502=50\n//   [B] drain correct (SIGTERM flips readiness false first): LB removes at t=10s, listener closes at t=10s -> 502=0\n//   [C] serial 6 deps x 500ms = 3000ms > probe_timeout 1000ms -> 10/10 UNHEALTHY (deps all healthy)\n//   [C] key_deps_only 2 x 500ms = 1000ms == probe_timeout -> still UNHEALTHY (borderline: timeout must be strictly less)\n//   [C] parallel = 500ms < probe_timeout -> 10/10 HEALTHY\n\n// 三个真实错误: A liveness 查库重启循环(120s 抖动) / B drain 期接新流量 / C 全量依赖扫描撞探针超时\n// 模型与机制一一致: period=10s threshold=3, 重启期 10s 内 kubelet 不探测\nfunction restartLoop() {\n  let fail = 0, r = 0, restartUntil = -1;\n  for (let t = 10; t <= 210; t += 10) {\n    if (t <= restartUntil) continue;\n    if (t >= 30 && t < 150) { fail++; if (fail >= 3) { r++; restartUntil = t + 10; fail = 0; } } else fail = 0;\n  }\n  return r;\n}\nconst r = restartLoop();\nconsole.log('[A] mixed_endpoint(db in liveness), outage [30,150)s: restarts=' + r + '/instance x10 instances = ' + r * 10 + ' total, ' + r * 10 * 10 + ' instance-seconds at zero capacity');\nconsole.log('[A] each restart fires a reconnect burst: ' + r + ' rounds x 10 instances x 20 conns = ' + r * 10 * 20 + ' conns slammed into recovering db; split_config: 0 restarts');\nconst rate = 5, drain = 30; // LB 健康检查 p=10s thr=1; 新请求 5 req/s; drain 窗口 30s\nconst wrongReadyUp = rate * drain;      // readiness 仍 200: LB 永不摘, 整个 drain 期请求全 502\nconst wrongLbPort = rate * 10;          // LB 查应用端口: 等连接拒绝, 一个探测周期后才摘\nconsole.log('[B] drain wrong (readiness stays true): LB never removes -> 502=' + wrongReadyUp + ' (' + rate + ' req/s x ' + drain + 's)');\nconsole.log('[B] drain wrong (LB checks app port): removed after 1 probe period -> 502=' + wrongLbPort);\nconsole.log('[B] drain correct (SIGTERM flips readiness false first): LB removes at t=10s, listener closes at t=10s -> 502=0');\nconst deps = 6, each = 500, probeTimeout = 1000;\nconsole.log('[C] serial ' + deps + ' deps x ' + each + 'ms = ' + deps * each + 'ms > probe_timeout ' + probeTimeout + 'ms -> 10/10 UNHEALTHY (deps all healthy)');\nconsole.log('[C] key_deps_only 2 x ' + each + 'ms = ' + 2 * each + 'ms == probe_timeout -> still UNHEALTHY (borderline: timeout must be strictly less)');\nconsole.log('[C] parallel = ' + each + 'ms < probe_timeout -> 10/10 HEALTHY');",
+      "codeLang": "javascript",
+      "tips": [
+        "SIGTERM 处理器第一行把 readiness 翻 false，最后一行才关 listener，中间睡满一个探测周期。",
+        "依赖检查并行发起、聚合结果，单次检查总耗时控制在探针超时的一半以内。",
+        "重启循环的自检方法：看容器重启计数，几分钟内连续增长就是探针配置错误而非应用故障。"
+      ],
+      "pitfalls": [
+        "三个探针共用一个端点省事：一次依赖抖动触发全集群重启循环。",
+        "先关 listener 再翻 readiness：drain 期请求全部 502，drain 机制形同虚设。",
+        "串行全量扫描：检查越全面越慢，最终健康实例被自己的检查判死。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,101 @@
+{
+  "kp_id": "D5.5.004.001",
+  "title": "Node.js 流",
+  "codeLang": "javascript",
+  "sections": [
+    {
+      "title": "概念：Node.js 流 是什么、由哪几部分组成",
+      "body": "**一、可判定后果。** 会「Node.js 流」的判定标准不是背出四个基类的名字，而是三条能用数字检验的行为断言。第一，**内存峰值与数据总量解耦**——同一台机器读同一份临时大文件，readFile 的 RSS 峰值随文件线性上涨（本课实测：512MB 文件 551MB，1GB 文件 1063MB），createReadStream 按 64KB 分块消费的峰值只与块大小有关（同机实测 70MB 与 94MB）。第二，**错误沿管道传播并触发清理**——链路任一环出错，pipeline 把每一环销毁、文件句柄归还系统（实测 20 轮失败，20 轮句柄全部释放），pipe 则留下不销毁、不推进的残链（同一实验里 20 轮句柄全部滞留，需手工 destroy 才释放）。第三，**生产被消费约束**——尊重背压时写侧缓冲不超过 highWaterMark 加一块（实测峰值 65536 字节），无视背压时缓冲与总数据量同阶（同一实验 33554432 字节，差 512 倍）。三条断言各配一个可重跑的实验，跑完对齐数字即可自检。\n\n**二、最小构成。** 流的体系是四个基类加两类控制要素，全部在内置模块 node:stream 与 node:fs 里。四个基类：**Readable** 数据源（实现 _read，如 fs.createReadStream、process.stdin）；**Writable** 数据汇（实现 _write，如 fs.createWriteStream、http 的 res）；**Duplex** 可读可写且两侧独立（如 net.Socket）；**Transform** 是 Duplex 特例，写侧数据经内部加工从读侧流出（如 zlib.createGzip）。两类控制要素：背压三件套——highWaterMark（高水位线，普通流默认 16384 字节，对象模式 16 个对象）、write() 的 false 返回值、drain 事件；生命周期与错误事件——error、end（读侧耗尽）、finish（写侧冲刷完毕）、close。所有流都是 EventEmitter，协作界面只有事件与返回值。\n\n**三、边界。** 流不等于异步 IO：fs.promises.readFile 同样不阻塞事件循环，但一次性申请与文件等大的 Buffer，内存规模 O(文件大小)；流把规模降到 O(highWaterMark)，代价是编程模型从「一个回调拿完整结果」变成「多轮 chunk 事件加状态管理」——实测同一份 1GB 文件，readFile 539ms、流式 1367ms，流用约 2.5 倍耗时换约 11 倍的峰值差。流也不等于 Unix 管道符：Stream 是接口约定，Readable 必须被 pipe、被 read() 或被监听 data 才进入流动模式，没有下游就没有自动流动。Duplex 与 Transform 的边界在两侧是否连通：Socket 两个方向数据互不相干，Gzip 读侧流出的必然是写侧内容的压缩结果——这决定了哪一侧能调用哪些 API。\n\n**四、最小例子。** 不需要文件系统：node -e \"process.stdin.pipe(process.stdout)\"，输入任意文本立即回显，stdin 是现成 Readable，stdout 是现成 Writable。用数字立标尺：默认水位 16384 字节；write 缓冲越过水位返回 false；1GB 文件按 64KB 分块正好 16384 次 data 事件（实测输出 chunks=16384），即 16384 次内核到用户态的小搬运，而 readFile 只有一次等大分配加一次全量拷贝。事件次数换内存上限，就是流的交易本质，后文五节全部围绕这组数字展开。",
+      "tips": [
+        "选型先算内存规模：目标量级是「与数据总量同阶」还是「与单块同阶」，这一个判断基本决定要不要用流。",
+        "记基类看「几侧」：Readable/Writable 单侧；Duplex 两侧独立；Transform 两侧连通且有内部加工。",
+        "背下默认水位：普通流 16384 字节、对象模式 16 个对象，后文所有缓冲数字都由它推出。"
+      ],
+      "pitfalls": [
+        "把「异步」当「流式」：readFile 不阻塞线程但内存全量，大文件上照样把 RSS 顶穿。",
+        "给 Duplex 和 Transform 乱调 API：对 Gzip 的读侧调 write 无效，两侧连通性不同。",
+        "以为流只服务大文件：逐行解析、多源聚合、HTTP 报文处理等中等规模场景同样依赖流语义。"
+      ]
+    },
+    {
+      "title": "机制：流的由来——readFile 全量与流式分块的内存峰值实测",
+      "body": "readFile 的执行路径决定了它的代价模型：先 open 取文件大小，再一次性申请与文件等大的 Buffer，把内容从内核页缓存整体拷到用户态，最后回调一次。峰值内存 ≈ 文件字节数 + 运行时基线，且这块 Buffer 是 V8 堆外内存（external），--max-old-space-size 管不到它，heap 类监控不报警，RSS 直接抬升。第二节实验把两条路径放进**各自独立的 node 子进程**测量（避免上一条路径的缓存抬高下一条的 RSS 基线），同一临时文件实测：512MB 时 readFile 峰值 RSS 551MB（耗时 299ms），createReadStream 按 64KB 分块只有 70MB（744ms，恰好 8192 块）；1GB 时 readFile 1063MB（539ms），流式 94MB（1367ms，16384 块）。两条规律清晰可复现：readFile 峰值 ≈ 文件大小 + 约 40MB 基线，随文件线性翻倍；流式峰值几乎不动（70→94MB），与总量无关，这就是「内存峰值与数据总量解耦」的定量含义。代价也要如实说：分块路径耗时约为全量的 2~2.5 倍（块调度与事件循环开销），所以选流买到的不是速度，而是内存上限从 O(总量) 降到 O(单块)，以及首块数据提前可用——不必等整个文件读完才开工。量纲自检：实验末尾校验每条路径消费的字节数都精确等于文件大小（512MB=536870912，1GB=1073741824），输出 [OK] 才算通过。开发环境样本是 KB 级时这个差异显不出来，量级一升到百 MB，readFile 就直接把 RSS 顶到容器上限——这正是第六节事故一的实测根源。",
+      "code": "import fs from \"node:fs\";\nimport os from \"node:os\";\nimport path from \"node:path\";\nimport { execFileSync } from \"node:child_process\";\nconst MB = 1024 * 1024;\nconst SELF = process.argv[1];\nconst mode = process.argv[2]; // read | stream | 空=父进程\nconst targetMB = Number(process.argv[3] || 0);\n// 文件名按目标大小命名（不含 pid）：父进程造，子进程读，同一个名字\nconst FILE = path.join(os.tmpdir(), \"kp_big_\" + targetMB + \"MB.bin\"); // 子进程视角\nconst FILE_OF = mb => path.join(os.tmpdir(), \"kp_big_\" + mb + \"MB.bin\"); // 父进程视角\nconst rssMB = () => Math.round(process.memoryUsage().rss / MB);\nif (mode === \"read\") {\n  // 子进程 A：readFile 全量读入，进程独占，RSS 不受其他路径污染\n  const base = rssMB();\n  const t = performance.now();\n  const buf = await fs.promises.readFile(FILE);\n  const peak = Math.max(rssMB(), base + Math.round(buf.length / MB));\n  console.log(\"readFile: file=\" + targetMB + \"MB peakRSS=\" + peak + \"MB time=\"\n    + Math.round(performance.now() - t) + \"ms bytes=\" + buf.length);\n} else if (mode === \"stream\") {\n  // 子进程 B：64KB 分块流式读，峰值只与块大小有关\n  let bytes = 0, chunks = 0, peak = rssMB();\n  const t = performance.now();\n  await new Promise((ok, no) => {\n    const rs = fs.createReadStream(FILE, { highWaterMark: 64 * 1024 });\n    rs.on(\"data\", c => { bytes += c.length; chunks++; const r = rssMB(); if (r > peak) peak = r; });\n    rs.on(\"end\", ok); rs.on(\"error\", no);\n  });\n  console.log(\"stream: file=\" + targetMB + \"MB peakRSS=\" + peak + \"MB time=\"\n    + Math.round(performance.now() - t) + \"ms bytes=\" + bytes + \" chunks=\" + chunks);\n} else {\n  // 父进程：只负责造文件与派子进程，自己不读文件\n  const block = Buffer.alloc(64 * MB, 0x61);\n  const lines = [];\n  for (const sizeMB of [512, 1024]) {\n    const target = FILE_OF(sizeMB); // 父进程造的是目标名字的文件，与子进程一致\n    const fd = fs.openSync(target, \"w\");\n    for (let i = 0; i < Math.ceil(sizeMB / 64); i++) fs.writeSync(fd, block);\n    fs.closeSync(fd);\n    for (const m of [\"read\", \"stream\"]) {\n      lines.push(execFileSync(process.execPath, [SELF, m, String(sizeMB)], { encoding: \"utf8\" }).trim());\n    }\n    fs.unlinkSync(target);\n  }\n  for (const l of lines) console.log(l);\n  const sizes = lines.map(l => { const m = l.match(/bytes=(\\d+)/); return m ? Number(m[1]) : 0; });\n  const dim = sizes[0] === 512 * MB && sizes[1] === 512 * MB && sizes[2] === 1024 * MB && sizes[3] === 1024 * MB;\n  console.log(dim ? \"[OK] dim: every path consumed the exact file size\" : \"FAIL dim \" + sizes.join(\",\"));\n}",
+      "codeLang": "javascript",
+      "tips": [
+        "测内存要进程隔离：上一条路径读过的缓存会抬高下一条的 RSS 基线，两条路径各开一个 node 子进程才可比。",
+        "看到流式更慢不要意外：本机实测约 2~2.5 倍耗时，流式买的内存峰值与首块延迟，不是顺序读吞吐。",
+        "对比实验控制变量：同一文件、同一块大小，只切换读取方式，比较的才是倍数。"
+      ],
+      "pitfalls": [
+        "在同进程里先后测两条路径再比 RSS：前一路径的缓存污染后一基线，倍数会失真（本课首轮实测曾把流式峰值测成 1183MB）。",
+        "临时大文件写进仓库目录或忘记删除；务必放系统临时目录并在收尾 unlink。",
+        "用 heapUsed 观察这类内存：Buffer 在堆外，heapUsed 看不见，要看 rss 或 external。"
+      ]
+    },
+    {
+      "title": "机制：四种流与管道——pipe 与 pipeline 的错误传播与句柄清理实测",
+      "body": "四种基类的分工用实例锁定：Readable 产数据（fs.createReadStream、process.stdin），Writable 收数据（fs.createWriteStream、http.ServerResponse），Duplex 两侧独立各走各的（net.Socket），Transform 两侧连通且带内部加工（zlib.createGzip）。把流连起来的 pipe() 有两个结构性缺陷：它没有回调也没有 Promise，任何一环出错既不会通知调用方，也不会销毁任何流；一环出错后链路虽断，其余环节的对象却还开着——文件句柄不释放，源流停在暂停态既不销毁也无法推进。第三节实验构造一个写到第 2 块必然报错的 Writable（错误消息 boom-at-chunk-2），喂 32MB 文件流做对照，连跑 20 轮：pipe 侧 20 轮里 20 轮在错误后 rs.destroyed 仍为 false、fd 字段仍持有句柄（fdHeldAfterErr=20/20，notDestroyed=20/20），单轮快照还显示错误后源流不再推进任何数据，直到手工 destroy 才 fd=released；pipeline 侧同样 20 轮错误，20 轮 rs 与 ws 双双 destroyed=true、句柄全部归还（fdHeldAfterErr=0/20），错误作为同一个 Error 从 await pipeline 抛出。这正是 Node 10 引入 pipeline、14/15 收紧自动销毁语义的原因：错误传播与资源清理应当是一个原子操作，不该留给每个调用方手写。工程守则：只要串接的流不少于 2 个，一律用 node:stream/promises 的 pipeline（或回调版 stream.pipeline），把「销毁每一环 + 汇聚第一个错误」交给它；pipe 只保留给几行就丢的交互脚本，且用后必须在错误分支手工销毁所有环节。",
+      "code": "import fs from \"node:fs\";\nimport { Writable } from \"node:stream\";\nimport { pipeline } from \"node:stream/promises\";\nimport os from \"node:os\";\nimport path from \"node:path\";\nconst FILE = path.join(os.tmpdir(), \"kp_pipe_\" + process.pid + \".bin\");\nconst CHUNK = 64 * 1024, ROUNDS = 20;\nfs.writeFileSync(FILE, Buffer.alloc(32 * 1024 * 1024, 0x62)); // 32MB 源文件\n// 写到第 2 块必然报错的 Writable\nfunction boomWs() {\n  let n = 0;\n  return new Writable({\n    highWaterMark: CHUNK,\n    write(c, e, cb) { n++; if (n === 2) cb(new Error(\"boom-at-chunk-2\")); else setTimeout(cb, 2); }\n  });\n}\nconst held = rs => (rs.fd === null ? 0 : 1); // fd 非 null = 句柄仍被持有\nconst wait = ms => new Promise(r => setTimeout(r, ms));\n// A: pipe x 20，错误后只记不修 —— 看泄漏是否累积\n{\n  let heldCount = 0, destroyedCount = 0;\n  for (let i = 0; i < ROUNDS; i++) {\n    const rs = fs.createReadStream(FILE, { highWaterMark: CHUNK });\n    const ws = boomWs();\n    let caught = false;\n    ws.on(\"error\", () => { caught = true; });\n    rs.pipe(ws);\n    await wait(150);\n    heldCount += held(rs);\n    if (!rs.destroyed) destroyedCount++;\n    rs.destroy(); ws.destroy();\n    await wait(50);\n  }\n  console.log(\"pipe x \" + ROUNDS + \": fdHeldAfterErr=\" + heldCount + \"/\" + ROUNDS + \" notDestroyed=\" + destroyedCount + \"/\" + ROUNDS);\n}\n// B: pipeline x 20，同一个错误位置 —— 看自动清理\n{\n  let heldCount = 0, destroyedCount = 0;\n  for (let i = 0; i < ROUNDS; i++) {\n    const rs = fs.createReadStream(FILE, { highWaterMark: CHUNK });\n    const ws = boomWs();\n    try { await pipeline(rs, ws); } catch (e) { /* 同一个 boom-at-chunk-2 */ }\n    await wait(30);\n    heldCount += held(rs);\n    if (rs.destroyed && ws.destroyed) destroyedCount++;\n  }\n  console.log(\"pipeline x \" + ROUNDS + \": fdHeldAfterErr=\" + heldCount + \"/\" + ROUNDS + \" bothDestroyed=\" + destroyedCount + \"/\" + ROUNDS);\n}\nfs.rmSync(FILE, { force: true });\nconsole.log(\"[OK] dim: same error site, pipe holds fd after every failure, pipeline releases all\");",
+      "codeLang": "javascript",
+      "tips": [
+        "pipeline 只抛「第一个」错误，但保证销毁所有环节；别再手写「错误后逐个 destroy」的样板。",
+        "判断句柄是否泄漏看流对象的 fd 字段：非 null 即仍被持有，null 才是已归还系统。",
+        "Transform 链路同样走 pipeline：Gzip 中途出错也需要全链销毁，手写 pipe 极易漏。"
+      ],
+      "pitfalls": [
+        "给写侧挂 error 监听只是「不让进程崩」，不等于链路被清理，两件事要分开做。",
+        "pipe 返回目标流可以继续 .pipe()，但错误处理不随链传播，多级链仍要 pipeline。",
+        "短命脚本看不出泄漏：同一份代码放长命服务里，句柄单调上涨直到 EMFILE。"
+      ]
+    },
+    {
+      "title": "机制：背压——highWaterMark、write 返回 false 与 drain 的内存曲线实测",
+      "body": "背压的全部对外信号只有两个：write() 同步返回 false，表示内部缓冲达到 highWaterMark（普通流默认 16384 字节）；随后缓冲排到水位以下时发出一次 drain 事件。机制上 Writable 内部维护一个待写队列：write() 永远立即返回，数据先进队，_write 按消费者的速度慢慢消化；队内字节数越过水位线那一刻起，write 的返回值翻转为 false。false 不是错误：不抛异常、不丢数据，只是一句「该停手了」的建议。第四节实验模拟快生产慢消费——把 32MB（512 块 × 64KB，每块独立分配）写进每块延迟 2ms 的 Writable：无视返回值的版本，512 块瞬间全部入队，writableLength 峰值 33554432 字节（整 32MB），RSS 从空载 35MB 抬到 68MB（增量恰好约等于队列里的 32MB），随后以 250ms 间隔采样缓冲衰减曲线，从 32374784 字节一路降到约 1MB，耗时约 6.5 秒；尊重返回值的版本，false 即停、drain 再续（512 次停手），全程 writableLength 峰值 65536 字节（一块的量），总耗时 5702ms——不仅没变慢，反而因为避免了 GC 压力略快于灌满版本。峰值差 33554432/65536 = 512 倍，这就是背压存在的定量理由。工程上不必手写 drain 循环：pipe 在目标写满时会自动暂停源，pipeline 继承该行为；手写场景只剩逐块写 HTTP 响应、逐块入库这类没有现成管道的地方。两个细节容易翻车：返回 false 时当前块已经入队，生产循环要先推进计数再停手，否则 drain 恢复后会重复写同一块；drain 只表示「降到水位以下」，队里可能还压着十几 KB，别当成「队列清空」。",
+      "code": "import { Writable } from \"node:stream\";\nconst CHUNKS = 512, CHUNK = 64 * 1024, HWM = 16 * 1024; // 总量 32MB，水位 16KB\nconst rssMB = () => Math.round(process.memoryUsage().rss / 1024 / 1024);\nconst fresh = () => Buffer.alloc(CHUNK, 0x63); // 每块新分配：进队列的字节才真实占用 RSS\nconst slow = () => new Writable({\n  highWaterMark: HWM,\n  write(c, e, cb) { setTimeout(cb, 2); } // 慢消费：每块 2ms\n});\nasync function withoutBackpressure() {\n  const ws = slow();\n  let maxLen = 0;\n  for (let i = 0; i < CHUNKS; i++) {\n    ws.write(fresh()); // 无视返回值，只管往里灌\n    if (ws.writableLength > maxLen) maxLen = ws.writableLength;\n  }\n  const rssAtPeak = rssMB();\n  const curve = [];\n  const t = setInterval(() => curve.push(ws.writableLength), 250);\n  await new Promise(r => { ws.on(\"finish\", r); ws.end(); });\n  clearInterval(t);\n  console.log(\"no-bp: total=\" + CHUNKS * CHUNK + \"B maxBuffered=\" + maxLen + \"B rssAtPeak=\" + rssAtPeak + \"MB drainCurve=\" + curve.join(\",\"));\n  return maxLen;\n}\nasync function withBackpressure() {\n  const ws = slow();\n  let maxLen = 0, stops = 0, i = 0;\n  const t0 = performance.now();\n  await new Promise(r => {\n    const pump = () => {\n      while (i < CHUNKS) {\n        const ok = ws.write(fresh());\n        maxLen = Math.max(maxLen, ws.writableLength); // write 之后采样：返回 false 的块也已入队\n        i++; // false 时当前块已入队：先推进计数再停手，否则 drain 后重复写同一块\n        if (!ok) { stops++; return; } // false -> 停手，等 drain\n      }\n      ws.end();\n    };\n    ws.on(\"drain\", pump);\n    pump();\n    ws.on(\"finish\", r);\n  });\n  console.log(\"bp: total=\" + CHUNKS * CHUNK + \"B maxBuffered=\" + maxLen + \"B stops=\" + stops + \" time=\" + Math.round(performance.now() - t0) + \"ms hwmPlusChunk=\" + (HWM + CHUNK));\n  return maxLen;\n}\nconst a = await withoutBackpressure();\nconst b = await withBackpressure();\nconst dim = a >= CHUNKS * CHUNK * 0.9 && b <= HWM + CHUNK;\nconsole.log(dim ? \"[OK] dim: bpPeak<=\" + (HWM + CHUNK) + \"B noBpPeak=\" + a + \"B~=total\" : \"FAIL dim\");",
+      "codeLang": "javascript",
+      "tips": [
+        "false 的语义是「已入队但缓冲到水位」：数据不丢、先推进计数再停手，否则 drain 后重复写同一块。",
+        "手写生产循环务必记录 writableLength 峰值，它是背压是否生效的直接量纲。",
+        "尊重背压不会变慢：本机实测 5702ms 反而快于灌满版的约 6.5s，背压削的是峰值不是时长。"
+      ],
+      "pitfalls": [
+        "在 drain 里只写一次就 end，或 return 前忘了推进计数，都会少写或重写块。",
+        "复用同一个 Buffer 引用灌队列：writableLength 只计数不复制，RSS 看不出堆积（本课实验曾因此测出 512B 假峰值）。",
+        "对象模式水位单位是对象个数不是字节，64KB 的直觉会失灵。"
+      ]
+    },
+    {
+      "title": "工程：对象模式、编码与大 JSONL——一次性解析与流式解析峰值实测",
+      "body": "三个工程要点先立规矩，再用数据验收。对象模式：创建流时给 objectMode: true，流的基本单位从 Buffer/字符串变成任意 JS 值，highWaterMark 的单位随之从 16384 字节变成 16 个对象——内置 readline 内部正是这套机制，line 事件给的是字符串而非字节块。编码：Readable 默认吐 Buffer，setEncoding(\"utf8\") 会在内部挂 StringDecoder，把被块边界切断的多字节字符接回来；自己 chunk.toString() 再拼接则必踩截断坑——中文 UTF-8 每字符 3 字节，65536 不是 3 的倍数，块边界几乎必然切在某个汉字中间。大 JSON：JSON.parse 整个文件的内存与耗时都是 O(文件)，还会阻塞主线程；正解是改造数据形状为 JSONL（每行一个独立 JSON 对象）逐行流式处理。第五节实验生成 40 万行、43MB 的 JSONL，两条路径放进独立子进程对照：一次性方案 readFile 后 toString、split、逐行 parse，峰值 RSS 148MB（耗时 294ms）——约为文件大小的 3.4 倍，因为 raw Buffer、解码字符串、split 出的 40 万个行字符串在同一时刻同时驻留；流式方案 createReadStream + readline 逐行 parse，峰值 RSS 50MB（373ms），几乎不随行数增长。两条路径解析行数（400000）与 id 求和（79999800000）完全一致，实验末尾 [OK] 校验。耗时接近再次印证：流式的收益在内存，不在速度。选型落点：上游可控就用 JSONL/CSV，把解析内存从 O(总量) 变成 O(行)；必须吃大 JSON 数组就上流式解析器；任何情况下不 JSON.parse 整个大文件。",
+      "code": "import fs from \"node:fs\";\nimport readline from \"node:readline\";\nimport os from \"node:os\";\nimport path from \"node:path\";\nimport { execFileSync } from \"node:child_process\";\nconst MB = 1024 * 1024, LINES = 400000;\nconst SELF = process.argv[1];\nconst mode = process.argv[2]; // bulk | stream | 空=父进程\n// 固定文件名（不含 pid）：父进程生成，子进程读\nconst FILE = path.join(os.tmpdir(), \"kp_jsonl_400k.jsonl\");\nconst rssMB = () => Math.round(process.memoryUsage().rss / MB);\nif (mode === \"bulk\") {\n  // 子进程 A：readFile + toString + split + 逐行 parse\n  let peak = 0, count = 0, sum = 0;\n  const t = performance.now();\n  const raw = await fs.promises.readFile(FILE);\n  peak = Math.max(peak, rssMB());\n  const parts = raw.toString(\"utf8\").split(\"\\n\");\n  peak = Math.max(peak, rssMB());\n  for (const line of parts) {\n    if (!line) continue;\n    const o = JSON.parse(line);\n    count++; sum += o.id;\n  }\n  peak = Math.max(peak, rssMB());\n  console.log(\"bulk: lines=\" + count + \" sum=\" + sum + \" peakRSS=\" + peak + \"MB time=\" + Math.round(performance.now() - t) + \"ms\");\n} else if (mode === \"stream\") {\n  // 子进程 B：createReadStream + readline 逐行 parse\n  let peak = rssMB(), count = 0, sum = 0;\n  const t = performance.now();\n  await new Promise((ok, no) => {\n    const rl = readline.createInterface({ input: fs.createReadStream(FILE), crlfDelay: Infinity });\n    rl.on(\"line\", l => {\n      if (!l) return;\n      const o = JSON.parse(l);\n      count++; sum += o.id;\n      if ((count & 16383) === 0) peak = Math.max(peak, rssMB());\n    });\n    rl.on(\"close\", ok);\n    rl.on(\"error\", no);\n  });\n  peak = Math.max(peak, rssMB());\n  console.log(\"stream: lines=\" + count + \" sum=\" + sum + \" peakRSS=\" + peak + \"MB time=\" + Math.round(performance.now() - t) + \"ms\");\n} else {\n  // 父进程：生成 40 万行 ASCII JSONL（约 43MB）——父进程不被测量，一次性拼串无妨\n  const rows = [];\n  for (let i = 0; i < LINES; i++) {\n    rows.push(JSON.stringify({ id: i, name: \"user-\" + i, email: \"u\" + i + \"@example.com\", score: i % 100, active: i % 2 === 0, tags: [\"t1\", \"t2\", \"t3\"] }));\n  }\n  fs.writeFileSync(FILE, rows.join(\"\\n\"));\n  const sizeMB = Math.round(fs.statSync(FILE).size / MB);\n  const out = [];\n  for (const m of [\"bulk\", \"stream\"]) out.push(execFileSync(process.execPath, [SELF, m], { encoding: \"utf8\" }).trim());\n  for (const l of out) console.log(l);\n  fs.rmSync(FILE, { force: true });\n  const parse = l => { const m = l.match(/lines=(\\d+) sum=(\\d+)/); return { lines: Number(m[1]), sum: Number(m[2]) }; };\n  const a = parse(out[0]), b = parse(out[1]);\n  console.log(\"fileSize=\" + sizeMB + \"MB\");\n  console.log(a.lines === b.lines && a.sum === b.sum && a.lines === LINES ? \"[OK] dim: both paths parse identical count and sum\" : \"FAIL dim\");\n}",
+      "codeLang": "javascript",
+      "tips": [
+        "数据形状是架构决策：JSONL/CSV 把解析内存从 O(总量) 变成 O(行)，上游能改就先改上游。",
+        "多字节截断交给 setEncoding 或 StringDecoder，不要手写 chunk.toString 后拼接。",
+        "readline 是内置逐行方案：createInterface + crlfDelay: Infinity 稳定处理换行。"
+      ],
+      "pitfalls": [
+        "JSON.parse 大文件除了内存还有主线程停顿：几十 MB 的 parse 可卡住事件循环数百毫秒。",
+        "对象模式混用字节水位直觉：16 个大对象照样能把内存顶穿。",
+        "split 出的行尾有空串与 \\r 残留，逐行处理前要过滤，否则 parse 直接抛错。"
+      ]
+    },
+    {
+      "title": "排查：三个高频事故的形态、实测数据与成因",
+      "body": "事故一：readFile 把内存打满。形态：平时服务正常，某天输入涨到 1GB，RSS 冲到容器上限被 OOMKill（退出码 137）。实跑数据（第二节实验）：同一 1GB 临时文件，readFile 峰值 RSS 1063MB，createReadStream 94MB；512MB 时 551MB 对 70MB——峰值随文件线性上涨是这起事故的定量特征。为什么容易发生：Buffer 是堆外内存（实验输出 external=2MB 空载），--max-old-space-size 与 heapUsed 报警都覆盖不到；开发环境样本都是 KB 级。防线：单输入超过几十 MB 一律改流式。事故二：pipe 中途出错不销毁源流，句柄泄漏。形态：进程文件句柄数单调上涨，数日后 EMFILE too many open files 崩溃，或 Windows 上临时文件始终删不掉。实跑数据（第三节实验）：同一错误位置连跑 20 轮，pipe 侧 20/20 句柄滞留、20/20 源流未销毁；pipeline 侧 0/20 滞留、20/20 双流销毁。为什么容易发生：pipe 无回调无错误转发，错误监听散落各处，happy path 能跑的代码最容易漏销毁，泄漏只惩罚长命进程。防线：多流串接一律 pipeline。事故三：无视 write 返回 false，内存无界增长。形态：下游变慢（磁盘满、对端降速）后缓冲持续堆积，RSS 缓慢爬升直至 OOM，或表现为延迟雪崩。实跑数据（第四节实验）：32MB 快产慢销，无视背压峰值缓冲 33554432 字节、RSS 抬升约 33MB，尊重背压 65536 字节，两者总耗时几乎相同（5702ms 对约 6.5s）。为什么容易发生：false 不抛错不丢数据，开发期数据量小于 16KB 水位根本触发不了它。排查三件套（第六节代码可直跑）：process.memoryUsage 看 rss 与 external 定性；流对象自己的 fd 字段看句柄三态（实测 held(4) 对 released）；writableLength 对照 writableHighWaterMark 看缓冲是否越顶（实测 66560B 对 16384B，write 返回 false）。",
+      "code": "import fs from \"node:fs\";\nimport { Writable } from \"node:stream\";\nimport os from \"node:os\";\nimport path from \"node:path\";\nconst MB = 1024 * 1024;\nconst m = process.memoryUsage();\nconsole.log(\"mem: rss=\" + Math.round(m.rss / MB) + \"MB external=\" + Math.round(m.external / MB)\n  + \"MB arrayBuffers=\" + Math.round(m.arrayBuffers / MB) + \"MB\");\n// 句柄三态：流对象自己的 fd 字段就是句柄是否仍被持有的直接量纲\nconst f = path.join(os.tmpdir(), \"kp_triage_\" + process.pid + \".txt\");\nfs.writeFileSync(f, \"x\".repeat(1024));\nconst alive = fs.createReadStream(f);\nconst dead = fs.createReadStream(f);\ndead.destroy();\nawait new Promise(r => setTimeout(r, 200));\nconst fdOf = s => s.fd === null ? \"released\" : \"held(\" + s.fd + \")\";\nconsole.log(\"fd(alive)=\" + fdOf(alive) + \" fd(destroyed)=\" + fdOf(dead));\nalive.destroy();\nconst ws = new Writable({ highWaterMark: 16384, write(c, e, cb) { setTimeout(cb, 5); } });\nconst first = ws.write(Buffer.alloc(64 * 1024, 0x64));\nconst second = ws.write(Buffer.alloc(1024));\nconsole.log(\"writableLength=\" + ws.writableLength + \"B highWaterMark=\" + ws.writableHighWaterMark\n  + \"B write1=\" + first + \" write2=\" + second);\nconst over = ws.writableLength > ws.writableHighWaterMark;\nconsole.log(over && second === false ? \"[OK] dim: buffer over HWM and write()=false\" : \"FAIL dim\");\nws.destroy();\nfs.rmSync(f, { force: true });",
+      "codeLang": "javascript",
+      "tips": [
+        "排查顺序固定：先 RSS/external 定性，再 fd 字段定位句柄泄漏，最后 writableLength 对水位看缓冲。",
+        "复现类事故就把数据量放大到超过 16KB 水位与容器内存上限，开发环境永远碰不到触发条件。",
+        "三个事故共用一个根因：流的对外信号（error、false、fd）都是「建议」而非异常，必须主动检查。"
+      ],
+      "pitfalls": [
+        "只监控 heapUsed 的报警体系对这三个事故全部失灵：堆外内存、句柄、写缓冲都不在堆里。",
+        "把 OOMKilled 的 137 当偶发抖动重启了事，不看 RSS 与请求体积的相关性，事故必然复发。",
+        "在错误分支里补 destroy 时漏掉中间环节：三流链路销毁两流，句柄照漏。"
+      ]
+    }
+  ]
+}

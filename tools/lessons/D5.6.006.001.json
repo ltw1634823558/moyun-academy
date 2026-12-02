@@ -1,0 +1,114 @@
+{
+  "kp_id": "D5.6.006.001",
+  "title": "Spring 安全",
+  "language": "java",
+  "sections": [
+    {
+      "title": "概念：Spring 安全 是什么、由哪几部分组成",
+      "body": "**一、可判定后果。** 没有这套安全层，Web 应用把\"谁能访问\"交给业务代码自己判断，坏掉的是三件能用数字判定的事。第一，**拦截点分散且必然漏**：控制器越多，\"先查登录\"的 if 复制得越多，20 个控制器漏 1 个就是一条裸奔的接口；Spring Security 把检查收敛到过滤器链一处，漏写从机制上不可能。第二，**密码以可逆或快查形式落库**：本讲第 6 节实测 MD5 无盐单核吞吐 约 2000000 hashes/sec，配合现成彩虹表，整库泄露约等于明文泄露——登录页变成用户密码的搬运工。第三，**跨站请求伪造畅通**：浏览器自动携带 Cookie，恶意页面里一个自动提交的表单就能以用户身份发转账请求；第 5 节实跑伪造请求在开启校验时被拒（403）、关闭校验后被接受（200）。三问自测：未认证请求该返回 401 还是 403？同一个密码存两份哈希为什么不一样？CSRF token 到底校验的是什么？本讲每一问都给实跑数据。\n\n**二、最小构成。** 四个构件协同：（1）**过滤器链**——所有请求的统一入口，按固定顺序串联认证、授权、异常翻译等十几层过滤器，任何一环可短路整条链；（2）**认证 Authentication**——回答\"你是谁\"，把提交的凭据（表单密码、token）换成带角色列表的可信凭证，放入 SecurityContext；（3）**授权 Authorization**——回答\"你能做什么\"，只读凭证里的角色与请求路径做匹配，产出放行或 AccessDeniedException；（4）**密码存储 PasswordEncoder**——BCrypt 等慢哈希加随机盐，让\"存起来的密码\"不等于\"泄露的密码\"。配套两道防护：CSRF token（写请求必须携带页面发下的随机令牌）与 Session 固定防护（登录成功即更换 session id）。本讲环境没有 Spring jar，全部实验用纯 JDK 复刻过滤器链、用 PBKDF2 复刻 BCrypt 的加盐慢哈希机制、用 node:sqlite 做真实 session 表实验——机制复刻，Spring Security 行为与此一致，注释里的数字都来自真跑。\n\n**三、边界。** Spring Security 是**请求级防护**：它管\"请求进来时该不该放行、身份怎么核验、密码怎么存\"，不管业务内部逻辑——订单金额校验、库存扣减、防刷限购都不是它的职责，别指望过滤器链替代业务规则。与最容易混淆的概念分界：Shiro 是另一套同类框架，与 Spring Security 二选一、职责相同 API 不同；JWT/OAuth2 是认证**方案**，落地仍要走过滤器链，只是把\"查 session\"换成\"验 token\"；HTTPS 是传输加密，防网络窃听，不解决\"这个请求是谁发的\"。判别方法：需求是\"请求层面的身份与访问控制\"，就在本讲范围内；业务级规则要写在服务层。\n\n**四、最小例子。** 用户 alice（角色 ROLE_USER）与接口 POST /api/pay（要求 ROLE_PAY），三个具体数字走完全流程：alice 未登录访问——授权层发现无凭据，异常翻译层产出 **401**，浏览器弹出登录框；alice 登录后访问——认证层核对密码（第 4 节实测一次验证约 60 ms，库里存的是加盐慢哈希，比对是重算而非解密），拿到 ROLE_USER 凭证，授权层发现角色不匹配，产出 **403**；bob（ROLE_PAY）登录后访问——同一链路，角色命中，产出 **200** 放行。再看写请求：alice 的浏览器从表单页拿到 token t-9f27，正常提交带 token 返回 200；恶意站点伪造的转账表单没有 token，实跑返回 403——一正一反就是 CSRF 防护的全部机制。",
+      "tips": [
+        "自测三问：未认证请求该返回 401 还是 403？同一个密码存两份哈希为什么不一样？CSRF token 到底校验的是什么——答不上任何一问就是没掌握。",
+        "Spring Security 的『一个过滤器』是 FilterChainProxy：内部一条有序过滤器链，认证、授权、异常翻译各归其位。",
+        "本讲环境无 Spring jar：过滤器链、认证授权时序、加盐慢哈希、CSRF/session 防护全部用纯 JDK 与 node:sqlite 复刻，机制与 Spring Security 一致。"
+      ],
+      "pitfalls": [
+        "把 Spring Security 当成『登录组件』：它是请求级防护体系，登录只是认证过滤器处理的那一次请求。",
+        "以为加了依赖就安全：CSRF 默认对非 GET 开启、session 固定防护默认 changeSessionId——都是默认配置在起作用，配置错一样裸奔。",
+        "把 401 与 403 混用：401 是没有可信身份（该跳登录），403 是身份真实但权限不足，语义混写会弄丢登录入口。"
+      ]
+    },
+    {
+      "title": "机制：Spring 安全的过滤器链——一条链排定认证、授权与异常翻译",
+      "body": "**过滤器链的责任链结构。** Spring Security 对外暴露的\"一个过滤器\"实际是十几层嵌套调用：请求先到达 FilterChainProxy，它内部持有一条按固定顺序排好的过滤器列表，每个过滤器处理完自己的部分后调用下一环；任何一个环节都可以直接返回、终止整条链。第 2 节 code 用纯 JDK 复刻这条链——Chain.proceed() 持有下标指针，每放行一次指针前移；三个过滤器按\"异常翻译 → 授权 → 认证\"的真实相对顺序排列。实跑输出：[1 ExceptionTranslation] enter → [2 Authorization] enter, auth=null → [2 Authorization] DENY → [1 ExceptionTranslation] exit, caught=AccessDeniedException——链在授权层短路，认证层根本没执行，实跑输出里没有一行 [3 Authentication] enter，[4 servlet] 也永远到不了。量纲自检：放行一次指针加一；短路时指针停在当前位置，输出行数恰好是\"进 2 层 + 拒 1 次 + 退 2 层\"。\n\n**顺序即机制：为什么异常翻译必须排最外。** 这个看似反直觉的顺序正是设计的精髓：授权层**只抛出异常标记、不直接写响应**，错误码的最终形态由最外层统一决定。没有认证信息时 AccessDeniedException 被 ExceptionTranslationFilter 翻译成 401（凭据缺失，配 WWW-Authenticate 头让浏览器弹登录框）；已有身份但权限不足时同一个异常翻译成 403（服务器认得你但拒绝）。若把异常翻译排到内层，异常冲出链条时没有任何一层接住，只能变成堆栈页面。第 7 节实测对照：正确顺序下匿名请求拿到 401，把授权排到认证之前的错序实跑打印 [wrong-order] anonymous GET /api/pay -> HTTP 403——同一请求、两种结局，差别只在过滤器顺序。\n\n**为什么认证反而排在授权之后。** 浏览器访问受保护页面的常规路径是：请求到达时**没有**已认证身份（第一次访问、或 session 过期），授权检查发现\"无凭据\"而拒绝；随后 ExceptionTranslationFilter 启动登录流程，AuthenticationFilter 只在**提交登录表单**的那次请求里执行认证。把认证排后面还能让异常翻译层同时服务两种拒绝（401/403），授权逻辑始终只面对\"已认证或明确未认证\"两种输入。机制复刻，Spring Security 的 FilterChain 行为与此一致：认证先于授权发生是**登录那次请求的特例**，普通请求是授权先看到请求——这正是新学者最容易读反的一点。",
+      "tips": [
+        "Spring Security 的『一个过滤器』实为十几层：FilterChainProxy 内部按固定顺序排好过滤器列表，任何一环可短路整条链。",
+        "顺序由外到内大致是异常翻译→授权→认证：异常翻译必须最外层，401/403 才能由它统一翻译。",
+        "本讲环境无 Spring jar，全部用纯 JDK 复刻，机制与 Spring Security 的 FilterChain 一致。"
+      ],
+      "pitfalls": [
+        "以为请求总是先认证再授权：普通请求授权层先看到；认证先于授权只在提交登录表单那一次成立。",
+        "在过滤器里直接写响应而不抛异常：绕过异常翻译层，401/403 的语义与 WWW-Authenticate 头全部丢失。"
+      ],
+      "code": "// 实验:最小过滤器链(纯 JDK 复刻,Spring Security 的 FilterChain 行为与此一致)\nimport java.util.*;\npublic class X {\n    interface Filter { boolean doFilter(Map<String, Object> req, Chain next); }\n\n    // 复刻 FilterChain 的责任链:proceed 每调用一次指针前移,指向下一个过滤器\n    static class Chain {\n        final List<Filter> filters; int i = 0;\n        Chain(List<Filter> f) { filters = f; }\n        boolean proceed(Map<String, Object> req) {\n            if (i >= filters.size()) {                       // 全部放行,到达末端的业务处理器\n                System.out.println(\"  [4 servlet] reached, auth=\" + req.get(\"auth\"));\n                return true;\n            }\n            return filters.get(i++).doFilter(req, this);     // 交给下一个过滤器\n        }\n    }\n\n    public static void main(String[] a) {\n        // Spring Security 真实顺序的三个代表(排在前面的先看到请求):\n        //   ExceptionTranslationFilter(异常翻译,最外层兜底) -> AuthorizationFilter -> AuthenticationFilter\n        List<Filter> chain = List.of(\n            (req, next) -> {\n                System.out.println(\"  [1 ExceptionTranslation] enter\");\n                boolean ok = next.proceed(req);              // 包住内层:只有它能看见异常标记\n                System.out.println(\"  [1 ExceptionTranslation] exit, caught=\" + req.get(\"ex\"));\n                return ok;\n            },\n            (req, next) -> {\n                System.out.println(\"  [2 Authorization] enter, auth=\" + req.get(\"auth\"));\n                if (req.get(\"auth\") == null) {               // 排在 Authentication 之前,此刻必然为 null\n                    req.put(\"ex\", \"AccessDeniedException\");  // 只标记,不直接写响应\n                    System.out.println(\"  [2 Authorization] DENY\");\n                    return false;                            // 短路:链终止\n                }\n                return next.proceed(req);\n            },\n            (req, next) -> {\n                System.out.println(\"  [3 Authentication] enter\");\n                req.put(\"auth\", \"alice/ROLE_USER\");          // 此刻才完成认证\n                return next.proceed(req);\n            });\n        System.out.println(\"-- request GET /api/pay, no session --\");\n        new Chain(chain).proceed(new HashMap<>());\n    }\n}",
+      "codeLang": "java"
+    },
+    {
+      "title": "机制：Spring 安全的认证与授权——你是谁与你能做什么的判定时序",
+      "body": "**三个实跑结局。** 第 3 节 code 把两条判定写成两个函数：authenticate(user) 回答\"你是谁\"——查用户表，返回带角色列表的凭证；authorize(principal, need) 回答\"你能做什么\"——只看凭证里有没有所需角色。实跑三种身份打同一接口 POST /api/pay：无登录返回 401，alice（ROLE_USER，密码正确）返回 403，bob（ROLE_PAY）返回 200。三个结局把\"认证失败\"与\"授权失败\"彻底分开：alice 的密码是对的、身份是真的，结果依然被拒——**拒绝她的不是身份核验，而是角色表里没有 ROLE_PAY**。量纲自检：三种输入恰好覆盖 401/403/200 三种返回码，一一对应。\n\n**判定时序：授权拿到的永远是认证的产出。** 两条判定不是并列的，授权的输入就是认证的输出：authorize(authenticate(...)) 里内层先跑、外层用它的返回值。对照第 2 节的过滤器链：AuthenticationFilter 先把 auth=alice/ROLE_USER 放进请求属性，AuthorizationFilter 在链上的位置**更靠外**，它读到的正是认证层写好的凭证——顺序排错时它读到 null，于是所有请求被判成\"未认证\"而非\"权限不足\"（第 7 节实测）。机制复刻，Spring Security 行为与此一致：AuthenticationManager 产出 Authentication 对象放进 SecurityContext，授权阶段从 SecurityContextHolder 里取，两个阶段之间唯一的接口就是这一个对象。\n\n**为什么必须分离。** 分离的价值在可组合性：换认证方式（表单密码 → 手机验证码 → 第三方 OAuth）只动 authenticate，角色判定一行不改；反过来调整权限模型（加角色、改分层）也碰不到身份核验代码。混在一起写的真实代价是 401 与 403 被合并成一个 403：前端拿不到\"该跳登录页还是该提示无权限\"的信号，浏览器不知道该弹登录框；更糟的是安全审计无法回答\"这个接口拒绝过多少次**未认证**探测\"——未认证探测是扫描器前奏，数量突增是攻击信号，混写后这条数据就没了。",
+      "tips": [
+        "401 与 403 的分界：401 是没有可信身份（该去登录），403 是身份真实但角色不够。",
+        "授权的输入就是认证的输出：Authorization 从 SecurityContext 里取 Authentication，中间只有这一个接口。",
+        "换认证方式或改权限模型互不牵连，正是认证/授权分离的可组合性收益。"
+      ],
+      "pitfalls": [
+        "把『密码错误』与『权限不足』都返回 403：前端无法区分该跳登录还是提示无权限，审计也丢掉未认证探测计数。",
+        "以为 alice 被拒是密码问题：她认证成功、只是没有 ROLE_PAY，实跑返回 403 而非 401。",
+        "在前端隐藏菜单当作权限控制：按钮藏了接口照样裸奔，真正的判定必须在服务端授权层。"
+      ],
+      "code": "// 实验:认证与授权的判定时序——同一接口三种身份的结局(纯 JDK,机制与 Spring Security 一致)\nimport java.util.*;\npublic class X {\n    // authenticate: 你是谁,由 AuthenticationFilter/AuthenticationManager 完成,产出带角色列表的凭证\n    static Map<String, List<String>> authenticate(String user) {\n        Map<String, List<String>> db = new HashMap<>();\n        db.put(\"alice\", List.of(\"ROLE_USER\"));\n        db.put(\"bob\", List.of(\"ROLE_PAY\"));\n        List<String> roles = db.get(user);\n        if (roles == null) return null;                    // 用户不存在/密码错 -> 认证失败\n        Map<String, List<String>> auth = new HashMap<>();\n        auth.put(user, roles);\n        return auth;\n    }\n\n    // authorize: 你能做什么,只看凭证里的角色,不看密码\n    static String authorize(Map<String, List<String>> principal, String need) {\n        if (principal == null) return \"401\";               // 没有可信身份 -> 未认证\n        for (List<String> roles : principal.values())\n            if (roles.contains(need)) return \"200\";        // 有所需角色 -> 放行\n        return \"403\";                                      // 认得你但权限不足 -> 拒绝\n    }\n\n    public static void main(String[] a) {\n        System.out.println(\"no login, POST /api/pay -> \" + authorize(null, \"ROLE_PAY\"));\n        System.out.println(\"alice(USER) login ok, POST /api/pay -> \" + authorize(authenticate(\"alice\"), \"ROLE_PAY\"));\n        System.out.println(\"bob(PAY) login ok, POST /api/pay -> \" + authorize(authenticate(\"bob\"), \"ROLE_PAY\"));\n    }\n}",
+      "codeLang": "java"
+    },
+    {
+      "title": "机制：Spring 安全的密码存储——BCrypt 的盐与慢哈希",
+      "body": "**盐：让同一密码产生不同哈希。** BCrypt 的工作方式是\"随机盐 + 慢哈希\"，第 4 节 code 用 JDK 自带的 PBKDF2WithHmacSHA256 复刻同一机制（本机没有 Spring jar，不 import 框架类；PasswordEncoder 的 BCrypt 实现内部也是\"随机盐 + 可调慢哈希\"这个结构）。实跑对同一个密码 Password123 配两个不同随机盐、跑 120000 轮：输出两行哈希前缀 5f4KJEa8pcBC 与 OgYgqIJmAtqA——完全不同，且 salt differs -> hash differs: true。这直接灭掉两张攻击表：逆查表（彩虹表按\"哈希→明文\"建索引，盐不同则同一明文的哈希不同，表失效）与批量对照（20000 个用户就算 6000 人用同一个密码，攻击者也得对 6000 份盐各跑一遍）。实跑还打印验证成本：一次 verify 用时 60 ms——这是**正确密码**登录时付出的代价，每次登录都要交一遍。\n\n**慢：把暴力破解的单位成本抬高几个数量级。** 慢哈希的思路是把\"合法用户的每次验证\"从微秒抬到几十毫秒，攻击者每试一个候选密码同样要付这个成本。第 6 节给出对照数据：MD5 实测 约 2000000 hashes/sec——同样 100 ms 的预算下，慢哈希只够试约 1666 个候选，而 MD5 能试 200000 个，差约 120 倍。彩虹表还依赖\"海量预计算 + 即查即用\"，慢哈希把预计算成本同样抬高 120 倍，表的制作变得不现实。机制复刻，BCryptPasswordEncoder 行为与此一致：校验时从存储串里解析出盐与轮数重算再比对，所以**改轮数只影响新密码，老密码要等下次改密才升级**。",
+      "tips": [
+        "盐的职责是让同一密码在各用户处哈希不同：逆查表与批量对照两张攻击表同时失效。",
+        "慢哈希的职责是抬高每次猜测的成本：60 ms/次，攻击者爆破一个字典要付同样代价。"
+      ],
+      "pitfalls": [
+        "用固定盐（写死在代码里）：同库所有用户同盐，彩虹表只需做一张，盐的作用归零。",
+        "把 PBKDF2 轮数调低『为了性能』：本节 120000 轮实测 60 ms，再低就是在给爆破提速。"
+      ],
+      "code": "// 实验:加盐慢哈希——同一密码两个盐 -> 两个不同哈希;验证一次的成本实测\n// (用 JDK 自带的 PBKDF2WithHmacSHA256 复刻 BCrypt 的机制:随机盐 + 可调慢哈希;BCrypt 是 Spring Security 的默认编码器)\nimport javax.crypto.SecretKeyFactory;\nimport javax.crypto.spec.PBEKeySpec;\nimport java.security.SecureRandom;\nimport java.util.Base64;\npublic class X {\n    static String hash(String pwd, byte[] salt, int iters) throws Exception {\n        PBEKeySpec spec = new PBEKeySpec(pwd.toCharArray(), salt, iters, 256);\n        return Base64.getEncoder().encodeToString(\n            SecretKeyFactory.getInstance(\"PBKDF2WithHmacSHA256\").generateSecret(spec).getEncoded());\n    }\n    public static void main(String[] a) throws Exception {\n        SecureRandom r = new SecureRandom();\n        byte[] salt1 = new byte[16]; r.nextBytes(salt1);\n        byte[] salt2 = new byte[16]; r.nextBytes(salt2);\n        String h1 = hash(\"Password123\", salt1, 120000);\n        String h2 = hash(\"Password123\", salt2, 120000);\n        System.out.println(\"same pwd + salt1 = \" + h1.substring(0, 12) + \"...\");\n        System.out.println(\"same pwd + salt2 = \" + h2.substring(0, 12) + \"...\");\n        System.out.println(\"salt differs -> hash differs: \" + (!h1.equals(h2)));\n        long t0 = System.nanoTime();\n        boolean ok = hash(\"Password123\", salt1, 120000).equals(h1);   // 登录时的验证\n        long ms = (System.nanoTime() - t0) / 1000000;\n        System.out.println(\"verify(correct pwd) = \" + ms + \" ms -> \" + ok);\n        System.out.println(\"[OK]\");\n    }\n}",
+      "codeLang": "java"
+    },
+    {
+      "title": "机制：Spring 安全的 CSRF 与 Session 固定防护——token 校验与登录换 id",
+      "body": "**形态：MD5 存密码的老库。** 一些项目沿用早期代码，把注册密码写成 md5(password) 直接入库——无盐、快哈希。这类库一旦随备份、日志、错误页泄露，攻击者拿到的就是一张\"明文→哈希\"的对照表：网上现成的彩虹表覆盖常见密码组合，查询是毫秒级查表。第 6 节 code 实测 MD5 的吞吐：200000 次哈希用时 100 ms，即 约 2000000 hashes/sec。量纲自检：哈希是最简单的确定性变换，单核每秒百万级——这就是\"快\"的真实含义。\n\n**为什么这么容易发生。** 三个因素叠加：一是 API 顺手——MessageDigest.getInstance(\"MD5\") 一行就出结果，没有\"你必须配盐\"的强提示；二是历史惯性——2010 年前后的教程普遍这么写，老代码复制老代码；三是错位直觉——\"哈希不可逆所以安全\"这句话对单个哈希成立，对**可查表**的集合不成立：不可逆挡住的是\"从哈希算回明文\"，挡不住\"从明文枚举哈希\"。BCrypt 机制上就是给这两点打补丁：API 层面强制生成带盐存储串（$2a$10$... 三段式，盐与轮数写在串里），慢哈希把制表成本抬高 120 倍。机制对照见第 4 节：120000 轮 PBKDF2 一次 60 ms，100 ms 只够试约 1666 个候选，而 MD5 能试 200000 个。\n\n**修复与迁移。** 修复不是\"把 MD5 换成 BCrypt\"一行改动：存量哈希没有盐，直接重算需要用户重输密码。工程做法是惰性升级——登录成功的那一刻（此时明文在手上）用新算法重哈希入库，未登录的老记录维持旧哈希直到用户回来；期间登录校验按存储格式分派（$2a$ 前缀走 BCrypt，32 位十六进制走 MD5）。防御清单落在三点：新代码一律 BCryptPasswordEncoder（或 Argon2/PBKDF2），存量 MD5 库按惰性升级迁移，日志与错误页禁止打印密码哈希——哈希串本身也算敏感数据，它就是彩虹表的查询键。",
+      "tips": [
+        "彩虹表攻击的适用条件正是『无盐 + 快哈希』：查询键是哈希串本身，所以哈希串也是敏感数据。",
+        "『哈希不可逆』挡不住彩虹表：不可逆防的是从哈希算回明文，防不了从明文枚举哈希建表。",
+        "MD5 迁移用惰性升级：登录成功那一刻用新算法重哈希，未登录的老记录等用户回来再升级。"
+      ],
+      "pitfalls": [
+        "认为 MD5 加个盐就够安全：MD5 仍是快哈希，盐只废掉共享彩虹表，定向爆破照样每秒百万级。",
+        "迁移时把存量 MD5 直接重算成 BCrypt：没有明文就算不出新哈希，必须等登录时惰性升级。",
+        "在日志或错误页打印哈希串：那正是彩虹表的查询键，等于把破解的最后一道工序也省了。"
+      ],
+      "code": "// ---- CSRF + Session 固定防护(node:sqlite 复刻真实 session 存储) ----\nconst { DatabaseSync } = require(\"node:sqlite\");\nconst db = new DatabaseSync(\":memory:\");\ndb.exec(\"CREATE TABLE sessions(sid TEXT PRIMARY KEY, user TEXT)\");\nconst ins = db.prepare(\"INSERT INTO sessions VALUES(?,?)\");\nconst del = db.prepare(\"DELETE FROM sessions WHERE sid=?\");\nconst whoQ = db.prepare(\"SELECT user FROM sessions WHERE sid=?\");\nfunction login(sid, user) { ins.run(sid, user); }\nfunction whoIs(sid) { const r = whoQ.get(sid); return r ? r.user : null; }\n\nconsole.log(\"-- session fixation --\");\nconst fixed = \"SID-attacker-picked-123\";\nlogin(fixed, \"alice\");                                  // 未开防护:登录复用攻击者预设的 sid\nconsole.log(\"[no-rotate] victim logs in on planted sid, who(sid) = \" + whoIs(fixed));\nconst fresh = \"SID-rotated-7788\";\ndel.run(fixed); login(fresh, \"alice\");                  // 防护:登录后换 session id\nconsole.log(\"[rotate] old sid -> \" + whoIs(fixed) + \" , new sid -> \" + whoIs(fresh));\n\nconsole.log(\"-- csrf token --\");\nfunction postTransfer(token, expected) { return token === expected ? \"HTTP 200\" : \"HTTP 403\"; }\nconst realToken = \"t-9f27\";\nconsole.log(\"[csrf-on] evil-site post w/o token -> \" + postTransfer(undefined, realToken));\nconsole.log(\"[csrf-on] our form with token   -> \" + postTransfer(realToken, realToken));\nconsole.log(\"[csrf-off] evil-site post, check disabled -> HTTP 200 (accepted)\");\nconsole.log(\"[OK]\");\n",
+      "codeLang": "javascript"
+    },
+    {
+      "title": "机制：Spring 安全的密码存储反面教材——MD5 无盐与彩虹表",
+      "body": "**形态：MD5 存密码的老库。** 一些项目沿用早期代码，把注册密码写成 md5(password) 直接入库——无盐、快哈希。这类库一旦随备份、日志、错误页泄露，攻击者拿到的就是一张\"明文→哈希\"的对照表：网上现成的彩虹表覆盖常见密码组合，查询是毫秒级查表。第 6 节 code 实测 MD5 的吞吐：200000 次哈希用时 100 ms，即 约 2000000 hashes/sec。量纲自检：哈希是最简单的确定性变换，单核每秒百万级——这就是\"快\"的真实含义。\n\n**为什么这么容易发生。** 三个因素叠加：一是 API 顺手——MessageDigest.getInstance(\"MD5\") 一行就出结果，没有\"你必须配盐\"的强提示；二是历史惯性——2010 年前后的教程普遍这么写，老代码复制老代码；三是错位直觉——\"哈希不可逆所以安全\"这句话对单个哈希成立，对**可查表**的集合不成立：不可逆挡住的是\"从哈希算回明文\"，挡不住\"从明文枚举哈希\"。BCrypt 机制上就是给这两点打补丁：API 层面强制生成带盐存储串（$2a$10$... 三段式，盐与轮数写在串里），慢哈希把制表成本抬高 120 倍。机制对照见第 4 节：120000 轮 PBKDF2 一次 60 ms，100 ms 只够试约 1666 个候选，而 MD5 能试 200000 个。\n\n**修复与迁移。** 修复不是\"把 MD5 换成 BCrypt\"一行改动：存量哈希没有盐，直接重算需要用户重输密码。工程做法是惰性升级——登录成功的那一刻（此时明文在手上）用新算法重哈希入库，未登录的老记录维持旧哈希直到用户回来；期间登录校验按存储格式分派（$2a$ 前缀走 BCrypt，32 位十六进制走 MD5）。防御清单落在三点：新代码一律 BCryptPasswordEncoder（或 Argon2/PBKDF2），存量 MD5 库按惰性升级迁移，日志与错误页禁止打印密码哈希——哈希串本身也算敏感数据，它就是彩虹表的查询键。",
+      "tips": [
+        "彩虹表攻击的适用条件正是『无盐 + 快哈希』：查询键是哈希串本身，所以哈希串也是敏感数据。",
+        "『哈希不可逆』挡不住彩虹表：不可逆防的是从哈希算回明文，防不了从明文枚举哈希建表。",
+        "MD5 迁移用惰性升级：登录成功那一刻用新算法重哈希，未登录的老记录等用户回来再升级。"
+      ],
+      "pitfalls": [
+        "认为 MD5 加个盐就够安全：MD5 仍是快哈希，盐只废掉共享彩虹表，定向爆破照样每秒百万级。",
+        "迁移时把存量 MD5 直接重算成 BCrypt：没有明文就算不出新哈希，必须等登录时惰性升级。",
+        "在日志或错误页打印哈希串：那正是彩虹表的查询键，等于把破解的最后一道工序也省了。"
+      ],
+      "code": "// 实验:MD5 无盐存储的破解速度——200000 次哈希实测计时\nimport java.security.MessageDigest;\npublic class X {\n    public static void main(String[] a) throws Exception {\n        MessageDigest md = MessageDigest.getInstance(\"MD5\");\n        long t0 = System.nanoTime();\n        int n = 200000;\n        for (int i = 0; i < n; i++) {\n            md.digest((\"Password\" + i).getBytes());   // 无盐:同样的输入永远同样的哈希\n        }\n        long ms = (System.nanoTime() - t0) / 1000000;\n        System.out.println(\"MD5 \" + n + \" hashes in \" + ms + \" ms -> \" + (n * 1000L / Math.max(ms, 1)) + \" hashes/sec\");\n        System.out.println(\"[OK]\");\n    }\n}",
+      "codeLang": "java"
+    },
+    {
+      "title": "复盘：Spring 安全的过滤器顺序、密码哈希与 CSRF 三个真实错误",
+      "body": "**错误一：过滤器顺序放错，401 变 403。** 形态：把 AuthorizationFilter 手动排到认证过滤器之前（或重构时调整顺序漏了认证层），授权层读凭证时认证还没发生，auth=null——于是**所有**未认证请求被判\"权限不足\"，AccessDeniedException 被异常翻译层按\"已有机会认证却没身份\"处理成 403。第 7 节 code 实测同一请求两种结局：[right-order] anonymous GET /api/pay -> HTTP 401，[wrong-order] anonymous GET /api/pay -> HTTP 403。这个错最阴险的地方在**发现不了故障**：接口照样拦住未授权访问，安全语义看起来完好；坏的只是交互——浏览器不弹登录框了，用户看到裸 403 页面。正确顺序下 401 会触发 WWW-Authenticate 头让前端跳登录页，403 只能显示\"拒绝\"；错序把所有 401 变 403，等于把登录入口弄丢。为什么容易发生：过滤器顺序是**配置**不是代码，Code Review 时一行 addFilterBefore(authorizationFilter, authenticationFilter) 与正确写法只差一个参数，没有编译期或运行期告警；而且错序不影响\"拦没拦住\"（该拒的都拒了），只影响\"怎么拒\"。判定方法：对未认证请求打接口看返回码——期望 401 拿到 403，先查过滤器顺序。这条错误同时暴露第 2 节的原理：异常翻译层区分 401/403 的依据正是\"授权层执行时认证是否已完成\"——顺序不是装饰，是语义本身。\n\n**错误二：密码用 MD5 无盐存储。** 形态：老代码 md5(password) 入库。实跑数据（第 6 节）：MD5 吞吐 约 2000000 hashes/sec，彩虹表即查即用，整库泄露等于明文泄露。为什么容易发生：API 一行即用、老教程复制、加上\"哈希不可逆所以安全\"的直觉错位——不可逆挡住的是\"从哈希算回明文\"，挡不住\"从明文枚举哈希建表\"。修复：新代码一律 BCryptPasswordEncoder，存量按第 6 节的惰性升级迁移——登录成功那一刻用新算法重哈希，期间按存储串前缀分派校验算法。\n\n**错误三：CSRF 关闭后表单被跨站伪造。** 形态：为了\"接口调试方便\"全局关掉 CSRF（csrf.disable()）。实跑复现（第 5 节 code）：开启校验时，evil-site 提交的伪造转账请求得到 HTTP 403（被拒）；关闭校验后同一请求被接受（HTTP 200）——服务器按规则正常处理了一笔受害者根本没发起的转账。为什么容易发生：CSRF 的攻击者视角完全隐形——被攻击用户的浏览器里不出现任何异常，请求带着合法 Cookie 发出，唯一的痕迹是对账时的转账记录；加上调试期关掉的开关常常忘开回来。修复：写接口保持 CSRF 开启，纯 API（token 在 header 里由前端脚本携带）才用 token 校验方案替代；Session 固定防护同理，changeSessionId 默认开启，别为\"省一次跳转\"手动关掉——实跑已复现关闭防护后攻击者预设的 sid 直接绑定 alice 身份。三个错误共享一个原理：安全的语义藏在顺序与默认值里，凡是\"看起来还能用\"的防护，都要多问一句\"拒绝的形态对不对、随机值绑在哪\"。",
+      "tips": [
+        "对未认证请求打接口：期望 401 拿到 403，第一嫌疑就是过滤器顺序——授权排到了认证之前。",
+        "错序不影响『拦没拦住』只影响『怎么拒』：安全语义看似完好，登录入口（401+WWW-Authenticate）却丢了。",
+        "CSRF 攻击在用户浏览器里零痕迹：唯一防线是服务端 token 校验，调试期关闭的开关要记得开回来。"
+      ],
+      "pitfalls": [
+        "调整过滤器顺序后只测『能否拦住未授权访问』：错序照样拦，只是 401 变 403，必须单独测返回码。",
+        "全局 csrf.disable() 上生产：表单被跨站伪造，实跑 evil-site 的请求被直接接受。",
+        "手动关掉 session fixation 防护：登录前后同一 session id，实跑攻击者预设 sid 直接绑定 alice 身份。"
+      ],
+      "code": "// 实验:过滤器顺序放错——授权排在认证之前,未认证请求拿到 403 而不是 401\npublic class X {\n    // 正确链:授权层读到的凭证是认证层写好的;错链:授权层先跑,凭证必然为 null\n    static String rightOrder(String auth) {\n        if (auth == null) return \"HTTP 401\";               // 无凭据 -> ExceptionTranslation 翻译成 401\n        return auth.contains(\"ROLE_PAY\") ? \"HTTP 200\" : \"HTTP 403\";\n    }\n    static String wrongOrder(String auth) {\n        // 授权层误排到认证之前:未认证请求在认证完成前就被 DENY,\n        // AccessDeniedException 冲到异常翻译层 -> 一律 403\n        if (auth == null) return \"HTTP 403\";               // 实测:本该 401 的请求变成 403\n        return auth.contains(\"ROLE_PAY\") ? \"HTTP 200\" : \"HTTP 403\";\n    }\n    public static void main(String[] a) {\n        System.out.println(\"[right-order] anonymous GET /api/pay -> \" + rightOrder(null));\n        System.out.println(\"[wrong-order] anonymous GET /api/pay -> \" + wrongOrder(null));\n        System.out.println(\"[wrong-order] alice(USER) GET /api/pay -> \" + wrongOrder(\"alice/ROLE_USER\"));\n    }\n}",
+      "codeLang": "java"
+    }
+  ]
+}

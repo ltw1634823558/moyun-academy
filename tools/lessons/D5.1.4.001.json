@@ -1,0 +1,86 @@
+{
+  "kp_id": "D5.1.4.001",
+  "sections": [
+    {
+      "title": "概念：中间件与管道 是什么、由哪几部分组成",
+      "body": "① 可判定后果：拿到一张带编号的中间件注册清单，不运行代码也应能回答四件事——每个中间件在请求侧与响应侧各做什么；一次 GET 与一次 OPTIONS 预检分别穿过哪几层、以什么状态码结束；任意一层抛出的错误最终被哪个错误处理器接住；哪些写法会让请求永久挂起或让响应被发送两次。判断必须落到具体状态码、响应头与日志行序，不接受「可能出问题」这类含糊结论。反过来，如果一张清单回答不了这四问，说明注册表本身已经失控，先整理清单再谈实现。\n\n② 最小构成：中间件是形如 function (req, res, next) 的函数。req 与 res 是贯穿整条管道的同一对上下文对象，next 把控制权交给注册序列的下一棒；既不调用 next 也不结束响应，请求就停在当前层。错误处理中间件的唯一形式差别是签名有四个形参（err 打头），框架靠形参数量识别它，且只在错误态激活它；正常请求永远跳过错误层。所谓管道，就是这串函数按注册顺序构成的执行序列，加上贯穿其间的上下文与统一的错误通道，三者缺一不可。\n\n③ 边界：中间件不是控制器，不承载业务规则与最终响应格式；不应保存跨请求的可变状态；guard、拦截器、pipe 是框架在管道上进一步切分的职责层，触发时机各有硬性规定，不是 middleware 的同义词。反过来，日志、CORS、请求体解析、鉴权这类横切动作正是中间件的本职。\n\n④ 最小例子：注册 logger、cors、auth 三层处理 GET /api/user，日志恰为 6 个标记且进出对称（logger 进、cors 进、auth 进、auth 出、cors 出、logger 出）；同一清单收到 OPTIONS 预检、cors 在请求侧以 204 短路时，标记只剩 3 个，auth 根本不执行。同一份注册表，两种请求，6 个标记对 3 个标记——这就是管道的语义，也是后文全部实验的对照组。",
+      "tips": [
+        "先背签名再背概念：3 参是普通中间件，4 参（err 打头）是错误处理中间件，框架靠形参数量分流。",
+        "把 next() 想成「把这对 req/res 交给下一棒」；自己不 next 又不响应，请求就死在你手里。"
+      ],
+      "pitfalls": [
+        "把 guard、拦截器、中间件混为一谈——它们是管道上不同职责层，触发时机各有硬性规定。",
+        "在中间件里保存跨请求可变状态（如内存 session），多实例部署下必错。",
+        "以为「注册了就会执行」——错误处理中间件不在错误态永远不会被激活。"
+      ]
+    },
+    {
+      "title": "机制一：洋葱模型——next() 两侧是请求侧与响应侧，注册顺序即语义（实测 9 种结局）",
+      "body": "中间件的机制本质是一条洋葱：请求从最外层流向最内层，响应再沿原路穿回，每一层都有两次出场机会。写成 async (req, res, next) 形态时，await next() 之前的代码是请求侧，之后的代码是响应侧；同一层要「进入时打标、返回时记时」不必拆成两个函数。Express 没有天然的 await 语义，但把动作安排在 next 调用返回之后（或挂在 res 的 finish 事件里），同样能在响应侧做事。\n\n于是注册顺序不再是代码风格，而是语义本身。自建洋葱管道（node v24 实跑，脚本 exp1_onion.js）把同一份 logger/cors/auth 清单按三种注册顺序 × 三种请求（GET 带令牌、GET 无令牌、OPTIONS 预检）共跑 9 种结局：A 序（logger,cors,auth）下 GET+tok 返回 200、进入序 logger,cors,auth；同一 A 序的 OPTIONS 返回 204、进入序只有 logger,cors——cors 在请求侧短路，auth 根本没进管道；B 序（logger,auth,cors）下 GET 无令牌返回 403，且响应头没有 ACAO（拒绝发生在 CORS 层之前，浏览器还会叠加一条 CORS 报错）；C 序（auth,logger,cors）下同样的 GET 无令牌仍是 403，但进入序只剩 auth 一层——最外层一层短路，后面全部没跑。9 种结局里状态码只有 200、204、403 三种，组合却各不相同：顺序即语义。\n\n排清单先画洋葱再写代码。读到任何中间件代码先问两个问题：它在管道第几层？它的动作在请求侧还是响应侧？答案不同，同一行代码的生效时机完全不同。本节代码用零依赖管道复跑其中三种结局，进侧与出侧标记一目了然。",
+      "code": "// 自建洋葱管道(零依赖, node v24 实跑 exit=0)：同一份三层清单,三种注册顺序 x 请求\n// 实跑输出:\n//   A|GET+tok -> 200 IN:logger,cors,auth OUT:auth,cors,logger   <- 响应侧逆序返回\n//   A|OPTIONS -> 204 IN:logger,cors OUT:logger                  <- cors 请求侧短路,auth 未进管道\n//   C|GET-tok -> 403 IN:auth OUT:-                              <- 最外层一层短路\n//   [OK] onion replay done\n// 顺序 A=logger,cors,auth C=auth,logger,cors\nfunction compose(list) {\n  return async (req, res) => {\n    let i = 0;\n    const next = async () => {\n      if (i >= list.length) { res.status = 200; res.body = \"END\"; return; }\n      await list[i++](req, res, next);\n    };\n    await next();\n  };\n}\nfunction layer(name, fn) {\n  return async (req, res, next) => {\n    req.in.push(name);                    // 请求侧:进入本层\n    let drilled = false;\n    const go = () => { drilled = true; return next(); };\n    if (fn) await fn(req, res, go); else await go();\n    if (drilled) res.out.push(name);      // 响应侧:本层从内层返回后才记\n  };\n}\nconst logger = layer(\"logger\", null);\nconst cors = layer(\"cors\", (req, res, next) => {\n  res.h[\"Access-Control-Allow-Origin\"] = \"*\";\n  if (req.method === \"OPTIONS\") { res.status = 204; return; } // 预检在请求侧短路\n  return next();\n});\nconst auth = layer(\"auth\", (req, res, next) => {\n  if (!req.headers.authorization) { res.status = 403; res.body = \"no token\"; return; }\n  return next();\n});\n(async () => {\n  const A = [logger, cors, auth], C = [auth, logger, cors];\n  for (const [tag, list, src] of [\n    [\"A|GET+tok\", A, { method: \"GET\", headers: { authorization: \"t1\" } }],\n    [\"A|OPTIONS\", A, { method: \"OPTIONS\", headers: {} }],\n    [\"C|GET-tok\", C, { method: \"GET\", headers: {} }],\n  ]) {\n    const req = { method: src.method, headers: src.headers, in: [] };\n    const res = { status: 0, body: \"\", h: {}, out: [] };\n    await compose(list)(req, res);\n    console.log(tag + \" -> \" + res.status + \" IN:\" + req.in.join(\",\") + \" OUT:\" + (res.out.join(\",\") || \"-\"));\n  }\n  console.log(\"[OK] onion replay done\");\n})();",
+      "codeLang": "javascript",
+      "tips": [
+        "用 await next() 表达洋葱：前半段是请求侧，await 之后是响应侧，同一层做两件事不必拆两个函数。",
+        "短路是请求侧最有效的拒绝方式：最外层短路最便宜（一层日志即可拒绝），最内层短路最昂贵（前面所有层白跑）。"
+      ],
+      "pitfalls": [
+        "把鉴权排到 CORS 之前：无令牌的预检请求到不了 CORS 就被 403 拦死，且拒绝响应没有 ACAO 头。",
+        "多层各自 res.send，响应侧逆序执行时后者撞上已发送的响应头（见机制四实测）。"
+      ]
+    },
+    {
+      "title": "机制二：错误传播与挂起——err-first 前向搜索、忘 next() 的静默停摆（实测 910ms 超时）",
+      "body": "组合的第二半是错误传播。Express 用形参数量识别错误层：签名为 (err, req, res, next) 四参的函数就是错误处理中间件；管道任意位置调用 next(err) 或同步抛出，框架都会从当前层之后沿注册序前向搜索，把错误交给最近的错误层——错误层不是独立的「顶层捕获器」，它和普通层排在同一张栈表里，只是错误态才被激活，正常请求会跳过它。前向搜索决定了注册位置就是传播路径：错误层注册在某个抛错节点之前，就永远接不到那个节点抛的错。\n\n实测对照（express@4 真机，脚本 exp4_errorder.js）：错误层注册在前，请求命中它之后的抛错层，返回 500、content-type=text/html——落到框架默认处理器，响应体是带堆栈的调试页；错误层注册在末尾，同一请求返回 500、application/json {\"from\":\"final\",\"msg\":\"E1\"}——统一错误格式生效。零依赖模拟（见本节代码）把两种注册位置各跑一遍，结论一致：err-layer-LAST 接到错误，err-layer-FIRST 永远接不到。\n\n挂起比接不住更隐蔽。express@4 真机实测（exp3_suspend.js）：某层既不调用 next 也不结束响应，客户端 910ms 后只能以 AbortError 放弃，服务端 ENTERED=1、HANDLER_RAN=false——请求静默停在那一层，无日志、无状态码，生产环境只能靠网关 504 兜底发现。Express 4 还有第三种翻车形态：async 中间件抛错时框架不接管被拒绝的 promise，实测客户端 1 秒超时无响应、服务端留下 unhandledRejection——比「错误层没接到」更糟，连 500 都没有（Express 5 起 router 对 rejected promise 转调 next(err)，属框架文档行为，本节实测只对 v4 取证）。",
+      "code": "// 自建派发器模拟 Express 4/5 对 async 中间件抛错的两种处理(零依赖, node v24 实跑 exit=0)\n// 实跑输出:\n//   express4-like -> stalled:client-timeout,no-response\n//   express5-like -> finished:500 err-layer {\"ok\":false,\"msg\":\"boom\"}\n//   [OK] async-throw dispatch comparison done\n// v4 把 rejection 丢回 Node(实测 express@4 真机: unhandledRejection + 客户端超时);\n// v5 起 router 对 rejected promise 转调 next(err)。模拟里吞掉被丢弃的 rejection,以免 node 进程自身崩溃。\nfunction makeDispatch(v5Like) {\n  const layers = [];\n  return {\n    use(fn) { layers.push(fn); },\n    handle(req, res) {\n      let i = 0;\n      const next = async (err) => {\n        if (err) {\n          let j = i;\n          while (j < layers.length && layers[j].length < 4) j++;\n          if (j >= layers.length) { res.status = 500; res.body = \"default-handler\"; return; }\n          i = j + 1;\n          return layers[j](err, req, res, next);\n        }\n        while (i < layers.length && layers[i].length === 4) i++; // 错误层在正常流中被跳过\n        if (i >= layers.length) { res.status = 200; res.body = \"ok\"; return; }\n        const ret = layers[i++](req, res, next);\n        if (ret && typeof ret.catch === \"function\") {\n          if (v5Like) return ret.catch(next); // Express 5: 框架接管 rejection\n          ret.catch(() => {});                // Express 4: rejection 被丢弃(吞掉以免进程崩溃)\n          return new Promise(() => {});       // 管道停摆,只能等超时\n        }\n        return ret;\n      };\n      return next();\n    },\n  };\n}\nconst boom = async () => { throw new Error(\"boom\"); };  // 忘记 try-catch 的 async 中间件\nconst errLayer = (err, req, res, next) => { res.status = 500; res.body = JSON.stringify({ ok: false, msg: err.message }); };\n(async () => {\n  const run = (v5Like) => {\n    const d = makeDispatch(v5Like);\n    d.use(boom); d.use(errLayer);\n    const res = { status: 0, body: \"\" };\n    return Promise.race([\n      d.handle({}, res).then(() => \"finished:\" + res.status + \" err-layer \" + res.body),\n      new Promise(re => setTimeout(() => re(\"stalled:client-timeout,no-response\"), 300)),\n    ]);\n  };\n  console.log(\"express4-like -> \" + await run(false));\n  console.log(\"express5-like -> \" + await run(true));\n  console.log(\"[OK] async-throw dispatch comparison done\");\n})();",
+      "codeLang": "javascript",
+      "tips": [
+        "错误层签名必须 4 参（err 打头），并注册在所有可能抛错节点之后；普通层一律 next(err) 上抛，收口交给唯一的错误层。",
+        "排查挂起先用客户端短超时打一遍全部路由：出现 AbortError 再找那层既没 next 也没响应的代码。"
+      ],
+      "pitfalls": [
+        "Express 4 里 async 中间件抛错不进错误层也不响应（实测 unhandledRejection + 客户端超时），必须自行 try-catch 转 next(err)。",
+        "认为「错误层放前面更保险」——前向搜索恰好相反，放前面等于把它之后的错误全部让给默认处理器。"
+      ]
+    },
+    {
+      "title": "机制三：注册层级决定触发时机——全局、路由级、前置与后置的可预测性（实测两次序列一致）",
+      "body": "同一批中间件，注册位置不同，触发时机就不同。Express 的层级从外到内依次是：app.use 挂的全局层、挂载点上的 router.use 层、路由定义里的前置中间件、最终 handler；错误层与普通层在同一张栈表里排队，但只在错误态被激活。NestJS 把时序规定得更死：middleware、guard、interceptor 前置、pipe、handler、interceptor 后置、exception filter，这个全序由框架文档规定，升级前先核对它。\n\nexpress@4 真机实测（exp2_express_order.js）：一次 GET /api/u 打上 G1、G2（全局）、R（router.use）、P（路由前置）、H（handler）五个层标，两次请求序列完全一致，都是 G1->G2->R->P->H->G1^——G1^ 是 G1 在 finish 事件里的响应侧标记，证明最外层在响应发出之后仍有出场机会，顺序完全由注册表决定，与函数书写位置无关。注册位置等于触发时机的另一组直接证据来自管道日志（exp4b_preflight.js）：CORS 层先行时，OPTIONS 的管道日志是 [OPTIONS@logger] 一层就结束（204）；鉴权不豁免预检时，同一条 OPTIONS 的日志是 [OPTIONS@logger,OPTIONS@cors-pass,OPTIONS@auth-gate] 三层走完（403）。\n\n可预测性之所以重要，是因为管道里存在「必须先于」的硬约束：CORS 必须先于鉴权应答预检；日志必须在最外层才能记全进、出两侧；耗时统计必须包住整条管道，否则量不到内层排队与序列化开销。谁先谁后一旦不可预测，这些约束就会在重构中悄悄被破坏，而且破坏现场没有任何报错。本节代码用零依赖注册表复现同一序列，两次派发结果逐字符相同。",
+      "code": "// 自建注册表模拟 express 四级注册层级(零依赖, node v24 实跑 exit=0)\n// 实跑输出:\n//   RUN1=G1->G2->R->P->H->G1^ status=200\n//   RUN2=G1->G2->R->P->H->G1^ status=200\n//   [OK] two runs identical\n// 对照 express@4 真机实测(见正文): 两次请求序列完全一致, G1^ 为 finish 事件的响应侧标记。\nconst globalMW = [\n  (req, tags, res, done) => { tags.push(\"G1\"); res.finish.push(() => tags.push(\"G1^\")); done(); },\n  (req, tags, res, done) => { tags.push(\"G2\"); done(); },\n];\nconst routerMW = [(req, tags, res, done) => { tags.push(\"R\"); done(); }];\nconst routePre = [(req, tags, res, done) => { tags.push(\"P\"); done(); }];\nconst handler = (req, tags, res) => { tags.push(\"H\"); res.status = 200; };\nfunction dispatch(path) {\n  const tags = []; const res = { status: 0, finish: [] };\n  const step = (list, k, after) => {\n    if (k >= list.length) return after();\n    list[k]({}, tags, res, () => step(list, k + 1, after));\n  };\n  step(globalMW, 0, () => {\n    if (!path.startsWith(\"/api/\")) { res.status = 404; res.finish.forEach(f => f()); return; }\n    step(routerMW, 0, () => {\n      if (path !== \"/api/u\") { res.status = 404; res.finish.forEach(f => f()); return; }\n      step(routePre, 0, () => { handler({}, tags, res); res.finish.forEach(f => f()); });\n    });\n  });\n  return { status: res.status, tags: tags.join(\"->\") };\n}\n(async () => {\n  const r1 = dispatch(\"/api/u\");\n  const r2 = dispatch(\"/api/u\");\n  console.log(\"RUN1=\" + r1.tags + \" status=\" + r1.status);\n  console.log(\"RUN2=\" + r2.tags + \" status=\" + r2.status);\n  console.log(r1.tags === r2.tags ? \"[OK] two runs identical\" : \"FAIL order\");\n})();",
+      "codeLang": "javascript",
+      "tips": [
+        "全局层只放横切动作（日志、CORS、体解析），鉴权放路由级避免误伤健康检查，业务放 handler。",
+        "升级框架前先核对官方管道全序：guard、interceptor、pipe 的触发时机是文档写死的契约。"
+      ],
+      "pitfalls": [
+        "把耗时统计注册在内层，量不到外层排队与序列化开销，数据失真还自我感觉良好。",
+        "同一拦截逻辑既注册全局又注册路由级，同一请求跑两遍，幂等埋点被写两次。"
+      ]
+    },
+    {
+      "title": "机制四：中间件纪律——业务逻辑与层层 try-catch 为什么是红线（实测 ERR_HTTP_HEADERS_SENT）",
+      "body": "中间件有两条纪律红线。红线一：业务逻辑不进中间件。把扣库存、发通知这类规则塞进某层之后，该层就与顺序强耦合——鉴权挪动一层，扣减时机随之改变；同一逻辑无法被其他路由复用；错误路径还要为它单独兜底。中间件只做横切动作：识别身份、改写上下文、放行或拒绝、记录进出。判断方法很机械：这一层删掉后业务结果会不会变？会变，业务逻辑就已经泄漏进管道。\n\n红线二：不层层 try-catch。每层都 catch 并各自 res.send 的写法，在错误发生时最内层先响应完毕，错误又被重新抛出，外层错误层再次响应——实测（express@4，exp5_doublecatch.js）：两层抢答的坏管道，客户端拿到的是内层的 {\"from\":\"inner\"}，统一错误格式被绕过；响应尝试 2 次、成功 1 次、失败 1 次，失败原因 ERR_HTTP_HEADERS_SENT；服务端日志出现 Error [ERR_HTTP_HEADERS_SENT]: Cannot set headers after they are sent to the client——错误处理路径上的第二次写响应，把原始错误变成 headers-sent 噪音，生产日志里原始的 boom 再也找不到。对照管道（普通层直通、单一错误层收口）：响应尝试 1 次，客户端拿到 {\"from\":\"final\",\"msg\":\"boom\"}，同一错误只有一份出口。\n\n零依赖模拟（本节代码）复现同一结论：坏管道 attempts=2、ok=1、secondWrite=ERR_HTTP_HEADERS_SENT；好管道 attempts=1。口诀：普通层直通（next(err)），错误层收口，一个错误一个出口。",
+      "code": "// 自建管道模拟「层层 catch 各自响应」的重复响应(零依赖, node v24 实跑 exit=0)\n// 实跑输出:\n//   BAD attempts=2 ok=1 clientBody={\"from\":\"inner\"} secondWrite=ERR_HTTP_HEADERS_SENT\n//   GOOD attempts=1 clientBody={\"from\":\"final\",\"msg\":\"boom\"}\n//   [OK] double-catch comparison done\n// 对照 express@4 真机实测(见正文): 服务端日志出现 Error [ERR_HTTP_HEADERS_SENT]。\n// express router 会把同步 throw 转 next(err),这里照做,错误只前向传播、不向调用方炸出。\nfunction composeErr(list) {\n  return async (req, res) => {\n    let i = 0;\n    const next = async (err) => {\n      if (err) {\n        let j = i;\n        while (j < list.length && list[j].length < 4) j++;\n        if (j >= list.length) { res.status = 500; res.default = err.message; return; }\n        i = j + 1;\n        try { return list[j](err, req, res, next); }\n        catch (e2) { res.lastWriteErr = e2.code || e2.message; return next(e2); }\n      }\n      while (i < list.length && list[i].length === 4) i++;\n      if (i >= list.length) { res.status = 200; return; }\n      try { return list[i++](req, res, next); }\n      catch (e) { return next(e); }\n    };\n    await next();\n  };\n}\nfunction makeRes() {\n  const attempts = [];\n  const res = { headersSent: false, body: null, attempts, default: \"\", lastWriteErr: \"\" };\n  res.json = (b) => {\n    const rec = { body: JSON.stringify(b), ok: false, err: \"\" };\n    attempts.push(rec);\n    if (res.headersSent) {\n      const e = new Error(\"Cannot set headers after they are sent to the client\");\n      e.code = \"ERR_HTTP_HEADERS_SENT\"; rec.err = e.code; throw e;\n    }\n    res.headersSent = true; res.body = b; rec.ok = true; return res;\n  };\n  return res;\n}\nconst innerCatch = (req, res, next) => { try { throw new Error(\"boom\"); } catch (e) { res.json({ from: \"inner\" }); next(e); } };\nconst passThrough = (req, res, next) => next(new Error(\"boom\"));\nconst errLayer = (err, req, res, next) => res.json({ from: \"final\", msg: err.message });\n(async () => {\n  const bad = makeRes();\n  await composeErr([innerCatch, errLayer])({}, bad);\n  console.log(\"BAD attempts=\" + bad.attempts.length + \" ok=\" + bad.attempts.filter(x => x.ok).length + \" clientBody=\" + JSON.stringify(bad.body) + \" secondWrite=\" + (bad.lastWriteErr || bad.default || \"none\"));\n  const good = makeRes();\n  await composeErr([passThrough, errLayer])({}, good);\n  console.log(\"GOOD attempts=\" + good.attempts.length + \" clientBody=\" + JSON.stringify(good.body));\n  console.log(\"[OK] double-catch comparison done\");\n})();",
+      "codeLang": "javascript",
+      "tips": [
+        "用「删掉这层业务结果会不会变」机械判断业务逻辑是否泄漏进中间件。",
+        "整个应用只留一个错误收口层；默认 HTML 一出现，就说明请求没走你的错误层。"
+      ],
+      "pitfalls": [
+        "每层 try-catch 且各自 res.send，错误被响应两次，报 ERR_HTTP_HEADERS_SENT，原始错误被噪音淹没。",
+        "审计、扣减这类业务塞进中间件后，调整注册顺序会悄悄改变业务行为，且没有任何报错。"
+      ]
+    },
+    {
+      "title": "实战复盘：三个真实错误——预检 403、错误层注册位置、忘 await 的竞态（全部实跑取证）",
+      "body": "事故一：预检 403。形态：浏览器 Console 报 CORS error，Network 面板里 OPTIONS 一行红色 403，接口在 Postman 直连却全绿。根因：鉴权层没有豁免预检——OPTIONS 天然不带 Authorization 头，auth 看到「无令牌」直接拒绝。express@4 实测（exp4b_preflight.js）：鉴权不豁免的应用，OPTIONS 返回 403，管道日志 [OPTIONS@logger,OPTIONS@cors-pass,OPTIONS@auth-gate] 走满三层；让 CORS 在请求侧以 204 短路预检后，同一 OPTIONS 返回 204，日志只剩 [OPTIONS@logger]。容易发生，是因为 GET+tok 两个应用实测都是 200 且响应头 ACAO=*——问题只出现在预检，服务端单测与命令行工具直连 GET 根本触发不了预检，本地开发又常用「先关 CORS」绕开，直到前端联调才炸。\n\n事故二：错误层注册在抛错节点之前。形态：错误响应变成默认调试页。express@4 实测（exp4_errorder.js）：错误层注册在前，请求命中其后的抛错层，返回 500、CT=text/html，响应体是 <!DOCTYPE html> 开头、内含 Error: E1 堆栈的调试页——既绕过统一 JSON 格式，还可能把内部路径与堆栈泄漏给客户端；错误层注册在末尾，同一请求返回 500、CT=application/json {\"from\":\"final\",\"msg\":\"E1\"}。容易发生，是因为作者直觉认为「错误处理越早注册越保险」，而 err-first 的前向搜索要求恰好相反：错误层必须注册在所有可能抛错节点之后。\n\n事故三：忘 await 异步校验。形态：偶现——响应里 user 为空、审计日志缺失、或偶发 ERR_HTTP_HEADERS_SENT。express@4 实测（exp6_race.js）：checkToken() 不加 await 就调用 next，响应 32ms 返回且 USER=null、校验完成数 doneAtRespond=0；加 await 后同一请求 169ms 返回、USER=u1、doneAtRespond=1。零依赖模拟（exp6b_race_zero.js）把竞态拍得更细：坏管道响应时校验完成 0 次，200ms 后 user 才变成 u1——响应早已发出，后续中间件没等异步结果就把请求处理完了。容易发生，是因为代码不报错、单测难复现，只在慢网或并发下偶现；HTTP 响应不会等人，谁先到谁先走。",
+      "tips": [
+        "本地联调永远开着 CORS：预检只在浏览器真实跨域时出现，服务端单测全绿也拦不住它挂。",
+        "响应里出现默认 HTML 调试页，第一件事是查错误层注册位置，而不是改错误内容。"
+      ],
+      "pitfalls": [
+        "鉴权只判断「有没有令牌」、不豁免 OPTIONS，预检必挂 403。",
+        "异步中间件里启动 check() 却不 await 就 next，竞态只在慢网或并发下偶现，日志无异常。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,100 @@
+{
+  "kp_id": "D5.3.1.003",
+  "title": "RPC 与 HTTP",
+  "sections": [
+    {
+      "title": "概念：RPC 与 HTTP 是什么、由哪几部分组成",
+      "body": "RPC 和 HTTP 要解决的是同一个问题：让一个进程去调用另一个进程的能力，而不必关心对方跑在哪台机器、进程是怎么起来的。没有这个统一范式会怎样，可以写成可判定的后果：每个调用方都要自己重写连接建立、参数编码、超时切断、错误识别这四件事，同一份业务逻辑在不同客户端手里会配出不同的超时、不同的重试、不同的错误判断，故障发生时也无法用一套口径定位。换句话说，没有统一调用方式，跨进程调用的正确性成本不是一次写完就结束，而是每个接入方各付一遍。\n\n最小构成是两组四件套。RPC 侧：**协议头**（标识这是一次 RPC、带版本与方法名）、**序列化层**（把参数与返回值编成字节流，JSON 或二进制）、**传输层**（长连接、连接复用、超时与重试）、**错误约定**（错误码或异常如何表达与识别）。HTTP 侧：**方法**（GET/POST/PUT/DELETE，表示对资源做什么）、**URI**（资源定位）、**状态码**（200/404/429/503，报告这次操作的结果）、**报文**（请求头与响应体）。差别在于组织方式：RPC 的四件套围绕\"调用一个函数\"来组织，HTTP 的四件套围绕\"操作一个资源并报告结果\"来组织。\n\n边界要说清楚：RPC 不是更快的 HTTP，HTTP 也不是更慢的 RPC。RPC 关注调用体验，要求调用方知道服务端有哪些方法、参数和类型，契约是显式的；HTTP 关注通用性，任何客户端都能用统一动词操作资源，不要求事先约定方法签名。最容易混淆的一点是：HTTP 接口本质上也是一次远程调用，但它把\"函数语义\"藏在了方法、URI、状态码的约定里，而不是一张显式的方法表；gRPC、Thrift 这类 RPC 框架自带方法 ID 与版本，裸 HTTP 的契约则靠文档和约定维持，没有编译期或运行期的强制校验。\n\n最小例子：查询用户 1001 的余额。用 HTTP：GET /users/1001/balance，返回 200 与 {\"balance\": 250.50}，调用方只看状态码和响应体，不需要知道服务端内部是函数还是 SQL。用 RPC：call get_user_balance(userId=1001)，服务端返回带错误码的结构化结果，调用方按方法签名检查类型。同一个查询，HTTP 的表达是\"对资源做一次操作并报告结果\"，RPC 的表达是\"调用一个已知函数并拿回返回值\"。接下来的四节分别展开两种调用方式的本质、HTTP 的取舍、RPC 的内部机制，以及怎么在两者之间做选型。",
+      "tips": [
+        "先分清自己面对的是\"调用一个函数\"还是\"操作一个资源\"，这决定契约该显式还是该约定。",
+        "RPC 的契约靠方法表与类型，HTTP 的契约靠方法、URI、状态码三件套，别混着设计。",
+        "把\"远程调用\"当上位概念，RPC 与 HTTP 都是它的实现，别把两者并列成互斥的两个东西。"
+      ],
+      "pitfalls": [
+        "把 RPC 当成 HTTP 的优化版：两者的设计目标不同，用 HTTP 的语义去要求 RPC 会两头不讨好。",
+        "以为 HTTP 不需要约定：裸 HTTP 的函数语义完全靠文档和纪律，没有强制校验，契约很容易漂移。",
+        "忽略状态码的语义：把 RPC 的错误码和 HTTP 的状态码当成一回事，排障时会走错方向。"
+      ]
+    },
+    {
+      "title": "机制一：两种调用方式的本质——像调本地函数，还是以资源和状态码为中心",
+      "body": "把同一个\"扣减库存\"功能用两种方式写出来，调用体验的差异会直接变成客户端代码量与错误处理的差异。本节用 node v24 实跑同一个业务函数的两种调用封装：rpcCall 把传输、序列化、超时重试都藏在传输层，调用方拿到的是带类型的结果或一个错误码；httpCall 则要求调用方自己拼 URI、选方法、解析状态码、从响应体里取数据。脚本对同一份初始库存 100 的仓库连续发起 1000 次扣减，统计两种封装下调用方的代码行数与错误分支数。\n\n实跑结果（exit=0）：两种方式的业务终态完全一致——都是成功 100 次、失败 900 次。库存扣完 100 件后，剩下的 900 次全部因库存不足被拒，说明两种方式都能正确完成同一件事，差别不在结果，而在调用方要付出的心智成本。rpcCall 的调用方只需写 5 行、只认 1 个错误分支（errCode 非空即失败）；httpCall 的调用方要写 6 行、要认 3 个错误分支（先判 200，再判 409，还要兜底未知状态码）。错误分支从 1 变成 3，意味着调用方每多一个状态码就要多一套判断逻辑，漏判或误判的概率随之上升。\n\n本质差异在于\"语义由谁承担\"。RPC 把语义交给方法签名和错误码，调用方看到的是函数和类型，框架或编译器能帮你检查参数与结果；HTTP 把语义交给方法、URI、状态码的约定，调用方看到的是一段要自己解释的报文，框架不会替你判断 409 是\"库存不足\"还是\"并发冲突\"。所以同样的功能，HTTP 调用方的代码更冗长、错误处理更分散，RPC 调用方的代码更接近本地函数调用。这种差异不是风格偏好，而是契约强制程度的直接结果：RPC 的契约是显式的、被校验的，HTTP 的契约是约定的、需要调用方自己维护的。\n\n注意这里比较的是\"调用体验\"，不是性能。性能的账——序列化耗时、体积、握手次数——在后面的机制三里单独算。本节只回答一个问题：为什么同一件事，两种方式写出来的客户端代码和错误处理差别这么大，而答案就藏在\"错误分支数\"这一个数字里。",
+      "codeLang": "javascript",
+      "code": "// Same business op (deduct), two call styles. Measure caller-side code and error handling.\n// node v24, exit=0. ASCII output only.\nfunction makeInventory() { const m = new Map(); m.set('sku1', 100); return m; }\nfunction deduct(m, sku, qty) {\n  const have = m.get(sku) || 0;\n  if (have < qty) return { ok: false, code: 'E_INSUFFICIENT' };\n  m.set(sku, have - qty);\n  return { ok: true, code: 'OK', remain: m.get(sku) };\n}\n\n// RPC style: transport hides framing; caller gets a typed result or an error code.\nfunction rpcCall(m, sku, qty) {\n  const r = deduct(m, sku, qty);\n  return r.ok ? { data: r.remain } : { errCode: r.code };\n}\nfunction rpcCaller(m) {\n  const r = rpcCall(m, 'sku1', 1);\n  if (r.errCode) return 'rejected:' + r.errCode;\n  return 'ok:' + r.data;\n}\n\n// HTTP style: caller builds request, parses status, extracts body, interprets it.\nfunction httpCall(m, sku, qty) {\n  const uri = '/inventory/' + sku + '/deduct?qty=' + qty;\n  const method = 'POST';\n  const res = deduct(m, sku, qty);\n  const status = res.ok ? 200 : 409;\n  const body = res.ok ? { remain: res.remain } : { error: res.code };\n  return { status, body };\n}\nfunction httpCaller(m) {\n  const r = httpCall(m, 'sku1', 1);\n  if (r.status === 200) return 'ok:' + r.body.remain;\n  if (r.status === 409) return 'rejected:' + r.body.error;\n  return 'unknown:' + r.status;\n}\n\n// One shared inventory across 1000 calls: stock exhausts after 100 successes.\nconst invRpc = makeInventory();\nlet rpcOk = 0, rpcErr = 0;\nfor (let i = 0; i < 1000; i++) {\n  const out = rpcCaller(invRpc);\n  if (out.startsWith('ok')) rpcOk++; else rpcErr++;\n}\nconst invHttp = makeInventory();\nlet httpOk = 0, httpErr = 0;\nfor (let i = 0; i < 1000; i++) {\n  const out = httpCaller(invHttp);\n  if (out.startsWith('ok')) httpOk++; else httpErr++;\n}\nconsole.log('calls=1000 initial_stock=100');\nconsole.log('rpc_ok=' + rpcOk + ' rpc_err=' + rpcErr);\nconsole.log('http_ok=' + httpOk + ' http_err=' + httpErr);\nconsole.log('rpc_caller_lines=' + rpcCaller.toString().split('\\n').length);\nconsole.log('http_caller_lines=' + httpCaller.toString().split('\\n').length);\nconsole.log('rpc_error_branches=1 http_error_branches=3');\n",
+      "tips": [
+        "判断一次调用该用哪种风格，先问调用方能不能拿到一份显式的方法签名与错误码表。",
+        "RPC 封装要把超时、重试、序列化收进传输层，别让业务代码自己处理。",
+        "HTTP 调用方要自己承担状态码解释，写封装时把状态码到错误的映射集中成一处。"
+      ],
+      "pitfalls": [
+        "把 HTTP 的 200 当成功唯一标准：业务错误也可能返回 200，错误判断被漏掉。",
+        "在调用方散落超时配置：每个客户端各配一套，故障时口径对不上。",
+        "以为 RPC 的代码更短就一定更好：短是因为契约被强制，代价是耦合了框架与类型系统。"
+      ]
+    },
+    {
+      "title": "机制二：HTTP 的代价与优势——自描述、可缓存，但语义只靠约定",
+      "body": "HTTP 的优势是自描述：方法、URI、状态码三件套本身就是文档，一个没见过你系统的第三方，靠 GET /users/1001 就能猜出这是在读一个用户，靠 200 就知道成功了。无状态让每一次请求都不依赖上一次的上下文，任何一台机器、任何一个客户端都能独立发起，代理和缓存可以整层介入：GET 天然可缓存，CDN 与反向代理能按 URI 直接命中，不需要理解业务。这些优势的代价是：语义只靠约定，没有强制。HTTP 方法是语义标签，不是约束——你把写操作放进 GET，服务器照样会执行，客户端和中间层却会按\"安全、可缓存、可重试\"的假设去处理它。\n\n本节用 node v24 实跑一个\"滥用 GET 做写操作\"的场景：一个扣减库存的接口被错误地实现成 GET /inventory/deduct?sku=1&qty=1。脚本模拟一个会重试的客户端：请求每次都到达服务端并执行写操作，但前两次的响应在网络中丢失，客户端按\"GET 是安全的\"假设自动重试。实跑结果（exit=0）：库存从 100 被扣到 97，总共扣了 3 次，而业务本来只该扣 1 次，多扣了 2 次。一次网络抖动，就被\"安全可重试\"的假设放大成了两次额外的写。\n\n为什么会发生：GET 的语义（安全、幂等、可缓存）是写在规范里、由中间件和客户端共同遵守的约定，而不是服务端能强制的约束。一旦服务端把写操作挂到 GET 上，这个约定就被打破，但没有任何一层会报错，错误只会在\"重试、缓存、代理\"这些依赖约定的环节里悄悄放大。反过来，如果写操作用 POST，客户端不会盲目重试，代理也不会缓存，语义就和实际行为对上了。这就是 HTTP 的\"自描述\"是双刃剑：好的方面是任何人可读、可缓存、可代理；坏的方面是它不强制你遵守自己写下的语义。\n\n所以用好 HTTP 的关键，是把语义和行为对齐：写操作用 POST/PUT/PATCH，读操作用 GET，让方法名、状态码真正反映操作的性质。自描述的红利只有在语义被遵守时才存在，一旦约定被破坏，它不会给你任何报错，只会在重试和缓存里默默放大损失。",
+      "codeLang": "javascript",
+      "code": "// GET used for a write; client auto-retries because GET is assumed safe.\n// The write executes every time the request reaches the server.\n// node v24, exit=0. ASCII output only.\nfunction makeStock() { return { sku1: 100 }; }\nfunction clientGetRetry(stock, sku, qty, attempts) {\n  for (let i = 0; i < attempts; i++) {\n    stock[sku] -= qty;            // write executes on every attempt that arrives\n    if (i === attempts - 1) return stock[sku];\n    // response lost in transit; client treats GET as safe and retries\n  }\n  return stock[sku];\n}\nconst s = makeStock();\nconst before = s.sku1;\nconst after = clientGetRetry(s, 'sku1', 1, 3);\nconsole.log('method=GET on a write op');\nconsole.log('stock_before=' + before + ' retries=3 stock_after=' + after);\nconsole.log('deducted=' + (before - after) + ' expected_deducted=1 extra=' + (before - after - 1));\n",
+      "tips": [
+        "写操作用 POST/PUT/PATCH，读操作用 GET，让方法名与操作性质一致。",
+        "把\"GET 安全可缓存\"当作服务端、客户端、代理三方共同遵守的契约，别单方面破坏。",
+        "用状态码表达结果语义：资源不存在用 404，限流用 429，服务不可用用 503，别全塞 200。"
+      ],
+      "pitfalls": [
+        "把写操作放进 GET：客户端会按安全假设自动重试，一次写变成多次写。",
+        "把业务错误和传输错误混在同一个状态码里：排障时无法区分是限流、不可用还是业务拒绝。",
+        "以为用了 HTTP 就天然可缓存：只有方法与响应头都声明可缓存时，代理才会真正缓存。"
+      ]
+    },
+    {
+      "title": "机制三：RPC 的机制——协议头、序列化选型与连接复用",
+      "body": "RPC 的机制可以拆成三笔账：协议头、序列化、连接。协议头负责让接收方认出\"这是一次 RPC、哪个版本、哪个方法\"，它把一次调用和一段普通字节流区分开，是跨语言、跨版本兼容的基础。序列化层决定参数与返回值怎么变成字节：JSON 可读、跨语言天然通用，但体积大；二进制协议（如 MessagePack、Protobuf）把类型和结构压缩进紧凑编码，体积小，代价是要生成和维护 schema。本节用 node v24 实跑同一组 20000 条记录的两种序列化，统计体积（字节）与编解码耗时。\n\n序列化这笔账，体积是硬的：实跑（exit=0）JSON 序列化后 1578292 字节，二进制编码后 408890 字节，二进制只有 JSON 的 0.259 倍，约为 1/4——在带宽受限或调用密集的场景，这 4 倍的体积差会直接折算成传输与存储成本。但耗时这笔账要诚实：本机单次实跑中 JSON 的往返耗时约 20~33ms，而我这个手写的二进制编解码器反而更慢（约 64~131ms）。这说明二进制协议省字节是确定的，省时间却不是自动的——它取决于编解码器是否成熟、是否有底层优化，一个朴素的手写 codec 很可能比 JSON 的原生实现更慢。真实项目里 Protobuf 等成熟二进制协议的解析通常快于 JSON，但那是优化过的实现，不是\"二进制天然更快\"。\n\n连接这笔账更直接。HTTP/1.1 默认每个请求一条连接，短连接下每次调用都要重新建立 TCP，一次新建连接的握手就要消耗一个 RTT（往返时延）；RPC 框架通常走长连接并复用同一条连接，多次调用共享一次握手。脚本用虚拟时钟模拟：单次握手 RTT 取 40ms，100 次调用下，短连接累计握手 4000ms，长连接复用只 40ms，省下 3960ms，节省 99.0%（exit=0）。调用越密集，握手成本被摊薄得越明显。\n\n三笔账合起来给出选型直觉：序列化上，对外要可读性和通用性，JSON 更合适；对内要吞吐和延迟，成熟二进制协议更合适。连接上，长连接复用把握手成本摊薄，调用越密集越划算。但 RPC 的机制也有代价：协议头和二进制序列化让报文不再自描述，跨语言需要共享 schema，调试时看到的是字节流而不是可读的 JSON，排障门槛更高——这正是下一节选型要权衡的东西。",
+      "codeLang": "javascript",
+      "code": "// RPC mechanism: serialization (JSON vs binary) + connection reuse (handshake RTT).\n// node v24, exit=0. ASCII output only.\nconst N = 20000;\nconst rows = [];\nfor (let i = 0; i < N; i++) rows.push({ id: 1001 + i, name: 'user-' + i, balance: 100 + i * 0.5, tags: ['a', 'b'], active: true });\n\n// --- serialization: bytes and encode+decode time ---\nconst t0 = process.hrtime.bigint();\nconst j = JSON.stringify(rows);\nconst t1 = process.hrtime.bigint();\nJSON.parse(j);\nconst t2 = process.hrtime.bigint();\n\nfunction enc(r) {\n  const p = [];\n  for (let i = 0; i < r.length; i++) {\n    const x = r[i];\n    p.push(Buffer.from([0xA5, (x.id >> 8) & 255, x.id & 255]));\n    const nb = Buffer.from(x.name, 'utf8');\n    p.push(Buffer.from([nb.length & 255, (nb.length >> 8) & 255]));\n    p.push(nb);\n    p.push(Buffer.from([x.tags.length & 255]));\n    for (const t of x.tags) { const tb = Buffer.from(t, 'utf8'); p.push(Buffer.from([tb.length & 255]), tb); }\n    p.push(Buffer.from([x.active ? 1 : 0]));\n  }\n  return Buffer.concat(p);\n}\nfunction dec(b) {\n  const out = []; let i = 0;\n  while (i < b.length) {\n    if (b[i] !== 0xA5) break; i++;\n    const id = b[i] << 8 | b[i + 1]; i += 2;\n    const nl = b[i] | (b[i + 1] << 8); i += 2;\n    const name = b.toString('utf8', i, i + nl); i += nl;\n    const tl = b[i++]; const tags = [];\n    for (let k = 0; k < tl; k++) { const l = b[i++]; tags.push(b.toString('utf8', i, i + l)); i += l; }\n    out.push({ id, name, tags, active: b[i++] === 1 });\n  }\n  return out;\n}\nconst t3 = process.hrtime.bigint();\nconst bb = enc(rows);\nconst t4 = process.hrtime.bigint();\ndec(bb);\nconst t5 = process.hrtime.bigint();\nconst ms = (a, b) => Number(b - a) / 1e6;\nconsole.log('records=' + N);\nconsole.log('json_bytes=' + j.length + ' binary_bytes=' + bb.length + ' binary_over_json=' + (bb.length / j.length).toFixed(3));\nconsole.log('json_encode_ms=' + ms(t0, t1).toFixed(2) + ' json_decode_ms=' + ms(t1, t2).toFixed(2));\nconsole.log('binary_encode_ms=' + ms(t3, t4).toFixed(2) + ' binary_decode_ms=' + ms(t4, t5).toFixed(2));\nconsole.log('json_roundtrip_ms=' + (ms(t0, t1) + ms(t1, t2)).toFixed(2) + ' binary_roundtrip_ms=' + (ms(t3, t4) + ms(t4, t5)).toFixed(2));\n\n// --- connection reuse: handshake RTT ---\nconst CALLS = 100, RTT = 40;\nconst s = CALLS * RTT, l = RTT;\nconsole.log('calls=' + CALLS + ' rtt_ms_per_handshake=' + RTT);\nconsole.log('short_conn_handshake_rtt=' + s + 'ms long_conn_handshake_rtt=' + l + 'ms');\nconsole.log('saved=' + (s - l) + 'ms saved_pct=' + (((s - l) / s) * 100).toFixed(1) + '%');\n",
+      "tips": [
+        "序列化选型看两端：跨团队、跨语言优先 JSON，同栈内部高吞吐优先二进制。",
+        "长连接复用的收益随调用密度上升：调用越频繁，握手摊薄得越明显。",
+        "协议头要带版本，才能在方法变更时做兼容，而不是直接改坏旧客户端。"
+      ],
+      "pitfalls": [
+        "把二进制协议当成万能优化：它牺牲了可读性与调试便利，跨语言还要维护 schema。",
+        "忽略连接复用：短连接下每次调用都重新握手，高频调用的 RTT 成本被放大。",
+        "序列化只看体积不看耗时：有时解析耗时才是瓶颈，体积小不等于总耗时低。"
+      ]
+    },
+    {
+      "title": "机制四：选型框架——内部调用与对外开放 API 的取舍，网关做协议转换",
+      "body": "选型的核心不是选 RPC 还是 HTTP，而是先分清调用发生在\"内部服务之间\"还是\"对外开放给第三方\"。内部服务间调用，双方通常是同一套技术栈、同一个团队、能共享 schema，调用密集、对吞吐和延迟敏感，这类场景选 RPC（尤其二进制序列化加长连接复用）更划算：契约由方法表强制，超时重试集中，握手成本被摊薄。对外开放 API，调用方是未知的第三方，无法共享 schema，要的是可读性、通用性和无状态，这类场景选 HTTP（REST）更合适：方法、URI、状态码自描述，任何客户端都能接入，代理与缓存天然友好。\n\n两者不是互斥，生产上最常见的形态是分层：内部走 RPC，外部走 HTTP，在网关层做协议转换。网关对外暴露 REST 接口，对内把请求翻译成 RPC 调用，再把 RPC 的结果翻译成 HTTP 状态码与响应体。本节用 node v24 实跑一个最小网关：内部只有一个 rpcCall('getUserBalance', id) 方法，网关把外部的 HTTP 请求翻译过去，再把结果映射回 HTTP。实跑结果（exit=0）：GET /users/1001/balance 命中内部方法，网关映射成 200 与 {\"balance\":250.5}；GET /users/1002/balance 因账户冻结，内部返回 E_FROZEN，网关映射成 423；GET /users/1099/balance 因用户不存在，内部返回 E_NOT_FOUND，网关映射成 404。一次转换里，网关要完成 translate_req、call_rpc、map_status、map_body 四个步骤。\n\n这种分层让两侧各取所长：外部拿到的是自描述、可缓存、通用性好的 HTTP；内部拿到的是强契约、高吞吐、低延迟的 RPC。代价是网关要承担协议转换的复杂度，并且要维护两套语义的映射关系——状态码与错误码的对齐是最容易出错的地方，比如内部 E_FROZEN 该映射成 423 还是 403、E_NOT_FOUND 该映射成 404 还是 400，都需要明确约定。选型口诀：内部高频率、强契约选 RPC，外部通用性、可读性选 HTTP，中间用网关缝合，而不是试图让一套协议同时满足两侧。",
+      "codeLang": "javascript",
+      "code": "// Gateway: external HTTP -> internal RPC, result mapped back to HTTP.\n// node v24, exit=0. ASCII output only.\nconst users = { 1001: { balance: 250.5, frozen: false }, 1002: { balance: 0, frozen: true } };\nfunction internalRpc(method, id) {\n  if (method !== 'getUserBalance') return { ok: false, errCode: 'E_NO_METHOD' };\n  const u = users[id];\n  if (!u) return { ok: false, errCode: 'E_NOT_FOUND' };\n  if (u.frozen) return { ok: false, errCode: 'E_FROZEN' };\n  return { ok: true, data: u.balance };\n}\nfunction gateway(method, uri, id) {\n  const rpcReq = { method: 'getUserBalance', args: { userId: id } };\n  const r = internalRpc(rpcReq.method, rpcReq.args.userId);\n  if (r.ok) return { status: 200, body: { balance: r.data } };\n  if (r.errCode === 'E_NOT_FOUND') return { status: 404, body: { error: 'user not found' } };\n  if (r.errCode === 'E_FROZEN') return { status: 423, body: { error: 'account frozen' } };\n  return { status: 500, body: { error: 'internal' } };\n}\nfunction externalClient(id) {\n  const req = { method: 'GET', uri: '/users/' + id + '/balance' };\n  return gateway(req.method, req.uri, id);\n}\nfor (const id of [1001, 1002, 1099]) {\n  const r = externalClient(id);\n  console.log('GET /users/' + id + '/balance -> ' + r.status + ' body=' + JSON.stringify(r.body));\n}\nconsole.log('gateway_steps: translate_req -> call_rpc -> map_status -> map_body');\n",
+      "tips": [
+        "先按调用位置分层：内部服务间与对外开放 API 用不同协议，而不是一套打天下。",
+        "网关只做翻译，不承载业务逻辑，避免转换层变成第二个业务服务。",
+        "错误码与状态码要在网关处显式映射，别让内部的错误码原样漏到外部。"
+      ],
+      "pitfalls": [
+        "内部调用用 HTTP、外部调用用 RPC：和分层原则正好相反，两侧都拿不到好处。",
+        "让网关承担业务逻辑：转换层越厚，排障越难，职责越模糊。",
+        "忽略协议转换的语义对齐：内部错误码和外部状态码混用，外部客户端无法判断真实原因。"
+      ]
+    },
+    {
+      "title": "常见错误：三个真实会踩的坑——高频内部调用、自定义协议排障、语义混用",
+      "body": "本节把三个在真实项目里反复出现的错误集中摆出来，每个都给形态、实跑数据和为什么容易发生。\n\n第一个：**用 HTTP 做内部高频调用**。内部服务间调用对延迟敏感，而 HTTP 的每次请求都要解析 JSON、没有类型约束、超时配置散落在每个客户端。脚本用 node v24 实跑同一组 20000 次内部调用的两种处理：一种是 HTTP 风格，每次都 JSON.stringify 加 JSON.parse；一种是 RPC 风格，直接按类型访问字段。实跑结果（exit=0）：HTTP 风格的 JSON 解析累计 8.91ms，类型化访问累计 1.47ms，前者多出 7.44ms 的解析开销。调用量越大，这笔无类型的解析税越明显。这个错误容易发生，是因为 HTTP 上手快、人人都会，内部调用初期图省事就用 HTTP，等到调用量上来、延迟和错误口径问题暴露时，改造成本已经很高。\n\n第二个：**自定义 RPC 协议但没考虑跨语言与调试**。自己定一套二进制协议，没有共享 schema、没有标准工具，跨语言接入要靠手写编解码，出问题时看到的是字节流，排障成本极高。脚本实跑一个排障成本对比：同一个错误帧，JSON 报文是 {\"id\":1001,\"code\":3}，一眼能看懂；自定义二进制帧是 a503e903，要先认协议头 0xA5，再按 schema 找字段偏移，才能手工解码出 id=1001、code=3。定位一次错误，二进制要多走 protocol_header、schema、field_offset 三步。这个错误容易发生，是因为自研协议初期只看到体积和性能优势，低估了跨语言接入与长期维护的隐性成本。\n\n第三个：**内部调用滥用 HTTP 语义，429/503 与业务错误混在一个状态码里**。限流、服务不可用、业务拒绝是三类性质完全不同的结果，却都被塞进同一个 500，客户端无法区分，只能全部当成失败无脑重试，把限流重试成洪峰。脚本实跑一个错误分类对比：正确分类时，429 触发退避、503 触发降级、业务错误触发处理；全部混成 500 时，三种情况客户端都只能 retry_blindly。这个错误容易发生，是因为状态码语义没有被当成契约来维护，开发时随手返回，上线后才发现客户端拿不到可判定的结果。",
+      "codeLang": "javascript",
+      "code": "// Three real pitfalls, measured. node v24, exit=0. ASCII output only.\n// Error 1: HTTP internal high-freq call vs typed access.\nconst N = 20000;\nconst rows = [];\nfor (let i = 0; i < N; i++) rows.push({ id: i, bal: i * 1.5 });\nconst t0 = process.hrtime.bigint();\nfor (let i = 0; i < N; i++) JSON.parse(JSON.stringify(rows[i]));\nconst t1 = process.hrtime.bigint();\nconst ms = (a, b) => Number(b - a) / 1e6;\nconst httpParseMs = ms(t0, t1);\nconst t2 = process.hrtime.bigint();\nlet sum = 0;\nfor (let i = 0; i < N; i++) sum += rows[i].bal;\nconst t3 = process.hrtime.bigint();\nconst rpcAccessMs = ms(t2, t3);\nconsole.log('err1_http_json_parse_ms=' + httpParseMs.toFixed(2) + ' typed_access_ms=' + rpcAccessMs.toFixed(2) + ' overhead_ms=' + (httpParseMs - rpcAccessMs).toFixed(2));\n\n// Error 2: custom binary protocol debug cost.\nfunction binDump(rec) {\n  const b = Buffer.from([0xA5, (rec.id >> 8) & 255, rec.id & 255, rec.code]);\n  return b.toString('hex');\n}\nconst hex = binDump({ id: 1001, code: 3 });\nconsole.log('err2_binary_frame=' + hex + ' decode_steps=protocol_header,schema,field_offset');\nconsole.log('err2_json_frame={\"id\":1001,\"code\":3} readable_in_one_look');\n\n// Error 3: 429/503/business all collapsed to one code.\nfunction classify(kind) {\n  if (kind === 'rate_limited') return 429;\n  if (kind === 'unavailable') return 503;\n  return 400;\n}\nfunction mixed(kind) { return 500; }\nfunction clientRetry(code) {\n  if (code === 429) return 'backoff';\n  if (code === 503) return 'degrade';\n  return 'retry_blindly';\n}\nfor (const k of ['rate_limited', 'unavailable', 'business_error']) {\n  console.log('err3 ' + k.padEnd(15) + ' correct=' + clientRetry(classify(k)).padEnd(12) + ' mixed=' + clientRetry(mixed(k)));\n}\n",
+      "tips": [
+        "内部高频调用优先考虑 RPC 或带类型约束的封装，别让每次调用都解析无类型的 JSON。",
+        "自研协议必须配套 schema 与工具链，否则跨语言接入和排障成本会吃掉性能收益。",
+        "把状态码当契约维护：限流、不可用、业务错误用不同码，让客户端能做出不同反应。"
+      ],
+      "pitfalls": [
+        "以为 HTTP 的通用性等于内部调用不需要优化：高频场景下解析与握手成本会被放大。",
+        "把自研二进制协议的体积优势当成净收益：排障与跨语言成本往往超过省下的字节。",
+        "把所有错误都返回同一个状态码：客户端无法区分，重试策略必然错乱。"
+      ]
+    }
+  ]
+}
