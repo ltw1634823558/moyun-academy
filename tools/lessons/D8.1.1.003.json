@@ -1,0 +1,82 @@
+{
+ "kp_id": "D8.1.1.003",
+ "sections": [
+  {
+   "title": "概念：CSRF 是什么、由哪几部分组成",
+   "body": "**它解决什么问题：把「谁在操作」换成「谁的浏览器在操作」。** HTTP 是无状态的，服务端认人只有一个凭据；这个凭据由浏览器按域名自动附带，和「谁发起了这次请求」毫无关系。没有 CSRF 这个概念时，业界的默认写法就是「请求带了有效会话 = 用户本人要这么干」，而这个等式在浏览器里根本不成立：任何能诱使你的浏览器发出请求的第三方页面，都临时获得了你的身份。\n\n后果是可判定的，不是「有风险」三个字。用户在 bank.example 登录，`sid` 有效期 30 分钟；同一浏览器里打开 evil.example，页面里只有一个 `<form action=\"https://bank.example/transfer\" method=\"POST\">`、一个 `<input name=\"to\" value=\"attacker\">` 和三行自动提交的脚本；浏览器把 `sid` 带上，服务端看到 30 分钟内的有效会话，扣掉 1000 元。服务端日志里这一条和用户自己转账的记录长得一模一样：Cookie 有效、UA 正常、没有异地登录、没有密码错误——唯一不同的是 Referer 指向 evil.example，而 Referer 可以被策略抹掉。**CSRF 的可判定后果是「账号被借用」而不是「账号被盗」：事后审计里找不到异常登录这种证据，只能靠「这笔操作不是用户本意」的业务判断。**\n\n**最小构成是四件，缺一件攻击就不成立。** 第一件是自动附带的凭据：Cookie（`SameSite` 决定这次带不带）、HTTP Basic、TLS 客户端证书、内网 IP 白名单——凡是浏览器「看到域名就自己附上」的东西都算。第二件是免预检的跨站发起能力：`<form>`、`<img>`、`<script>`、顶层导航，以及 `fetch` 里的「简单请求」（方法限 GET/HEAD/POST，Content-Type 限 urlencoded、multipart、text/plain，不带自定义头）。跨站表单不受 CORS 约束，浏览器只阻止**读响应**，不阻止**发请求**。第三件在服务端：它把「请求里有有效会话」当作「用户本人授权」，只看凭据、不看这次请求是谁诱导的。第四件是攻击者读不到回包——同源策略把响应扣住，所以 CSRF 是**盲写**：攻击者不知道余额、不知道扣款成没成功，只能赌一把。\n\n**边界要划在四处。** 一、和 XSS 的区别：XSS 是**脚本在目标源里执行**，能读页面、读 DOM 里的 token、改写内容；CSRF 是**借已有身份发请求**，一行脚本都不需要，也读不到回包。前者偷的是「执行能力」，后者偷的是「身份」。二、和点击劫持的区别：点击劫持用透明 iframe 骗用户亲手点按钮，请求是用户发的；CSRF 里用户什么都没点。三、和 SSRF 的区别：SSRF 让**服务端**去请求内网，CSRF 让**用户的浏览器**去请求你的服务。四、和登录 CSRF 的区别：登录接口还没有会话，普通 token 无从绑定，得用预会话 token 或登录后二次校验。\n\n**一个最小例子，数字能对上。** 同一条 `POST /transfer`，三道检查各自断在哪一步：表单隐藏域里放一个 22 字符 base64url 的 token（132 bit 熵），攻击者的跨站表单填不出这个值，服务端返回 403、扣款 0 元；只加 `SameSite=Lax`，跨站 POST 不带 Cookie，服务端返回 401、扣款 0 元；两样都不加，但要求「转账前再输一次支付密码」，攻击者拿不到密码，流程停在确认框。反过来，把转账改成 `GET /transfer?to=attacker&amt=1000`，`SameSite=Lax` 立刻失效（Lax 的放行条件正是顶层 GET 导航），这时只有 token 还挡得住。**同一条请求，防线装在哪一步决定了它挡不挡得住；装错位置的防线比没有防线更危险，因为它给了你「已经防住了」的错觉。**",
+   "tips": [
+    "判断一个端点是不是攻击面，只问四件事：凭据是否自动附带、请求是否免预检、服务端是否只看会话、操作是否改数据。",
+    "「不窃取凭据、冒用已有凭据」是它和 XSS 的分水岭：XSS 拿到执行能力，CSRF 只是借用身份，连回包都读不到。",
+    "把 CSRF 当成「有 Cookie 就会被攻击」是过宽的边界：Bearer 头、mTLS、IP 白名单都没有可自动附带的凭据。"
+   ],
+   "pitfalls": [
+    "「CSRF 就是偷 Cookie」——它读不到任何响应，也读不到 Cookie（HttpOnly 之下更不可能），只是让浏览器替你发请求。",
+    "「用户没点任何东西，所以不算安全问题」——正因为用户没点，事后审计看不到异常登录，业务侧很难发现。"
+   ]
+  },
+  {
+   "title": "攻击面：预检拦的是读，不是写",
+   "body": "把 CORS 当 CSRF 防线，是这一章最典型的错位。CORS 管的是**浏览器让不让你读响应**；CSRF 要的是**让请求真的到达服务端并被执行**。跨站的 `<form method=\"POST\">`、`<img src>`、`<script src>` 根本不走 fetch 的 CORS 流程，浏览器照发不误，只是把回包扣住不给攻击者看。`fetch` 也一样：只有「非简单请求」才触发 `OPTIONS` 预检，命中简单请求口径的照样直接发。所以「我们接口只回 JSON、前端只用 axios」不构成防线——服务端收到的是一个已经执行完的请求。\n\n一条伪造请求要同时凑齐四个条件：凭据自动附带（Cookie 在、`SameSite` 放行）、请求形态免预检、服务端只认会话不看来源、操作会改数据。四者是一个 AND，缺一个攻击就不成立；反过来，加固只要拆掉任意一个。第一个代码块把这条规则写成了判定器：8 个端点里 4 个可伪造，7 个免预检（其中 5 个是 POST 走简单类型）。PUT 与 DELETE 全部落在「要预检」——不是因为它们天生安全，而是浏览器替它们逼出了 `OPTIONS`，服务端没配 CORS 就根本发不出去。\n\n取舍会在两处反转。一是认证换成 `Authorization: Bearer`（token 只存在内存、不放 Cookie），此时没有「浏览器自动附带」的东西，这条攻击链直接断开；代价是刷新页面掉登录，且 XSS 能读内存——风险只是从 CSRF 挪到了 XSS。二是纯内网用 mTLS 或 IP 白名单认证时，攻击者的浏览器拿不到那张证书，也不必做 token。\n\n真实踩坑有三个形态。其一，`/del?id=7` 用 GET 删数据：判定器判它 FORGEABLE，因为 GET 没有 body、天然免预检，一行 `<img src=\"https://bank.example/del?id=7\">` 就够。其二，灰度期写法 `if (token && !valid(token)) return 403`：缺 token 时短路放行，判定器仍判可伪造——「我们加了 token 字段」和「我们校验了 token」是两件事，这也是最容易被 code review 放过的一行。其三，服务端对 `Content-Type: text/plain` 做宽松 JSON 解析：攻击者用普通表单发一段 JSON 文本，落进同一个解析器，`application/json` 这道门槛就白设了。",
+   "code": "// 模型内算术：一个跨站请求要能伪造成功，需要 4 个条件同时成立。\n// 本机 node v24 实跑，输出是规则计数，不是任何一次真实抓包。\n// 实测：8 个端点里 4 个可伪造；7 个免预检，其中 5 个 POST 走简单类型。\nconst SIMPLE = new Set([\n  \"application/x-www-form-urlencoded\",\n  \"multipart/form-data\",\n  \"text/plain\",\n]);\nconst eps = [\n  { p: \"GET  /profile\",  m: \"GET\",  ct: null,                               auth: \"cookie\", tok: false, write: false },\n  { p: \"POST /settings\", m: \"POST\", ct: \"application/x-www-form-urlencoded\", auth: \"cookie\", tok: false, write: true },\n  { p: \"POST /transfer\", m: \"POST\", ct: \"application/x-www-form-urlencoded\", auth: \"cookie\", tok: true,  write: true },\n  { p: \"POST /api/pay\",  m: \"POST\", ct: \"application/json\",                  auth: \"header\", tok: false, write: true },\n  { p: \"POST /logout\",   m: \"POST\", ct: \"application/x-www-form-urlencoded\", auth: \"cookie\", tok: false, write: true },\n  { p: \"POST /upload\",   m: \"POST\", ct: \"multipart/form-data\",               auth: \"cookie\", tok: true,  write: true },\n  { p: \"GET  /del?id=7\", m: \"GET\",  ct: null,                               auth: \"cookie\", tok: false, write: true },\n  { p: \"POST /comment\",  m: \"POST\", ct: \"text/plain\",                        auth: \"cookie\", tok: false, write: true },\n];\n// 免预检 = 方法落在 GET/HEAD/POST，且 POST 的 Content-Type 是三种简单类型之一\nfunction noPreflight(e) {\n  if (![\"GET\", \"HEAD\", \"POST\"].includes(e.m)) return false;\n  if (e.m !== \"POST\") return true;\n  return SIMPLE.has(e.ct);\n}\n// 返回还缺的条件；空数组 = 四个条件全齐 = 可伪造\nfunction holes(e) {\n  const out = [];\n  if (!noPreflight(e)) out.push(\"要预检\");\n  if (e.auth !== \"cookie\") out.push(\"没有自动附带凭据\");\n  if (e.tok) out.push(\"服务端校验 token\");\n  if (!e.write) out.push(\"只读操作\");\n  return out;\n}\nlet forgeable = 0;\nfor (const e of eps) {\n  const h = holes(e);\n  if (h.length === 0) forgeable++;\n  console.log(e.p.padEnd(16) + (h.length ? \"blocked: \" + h[0] : \"FORGEABLE\"));\n}\nconsole.log(\"---- \" + eps.length + \" 个端点，可伪造 \" + forgeable + \" 个\");\nconsole.log(\"---- 免预检的端点 \" + eps.filter(noPreflight).length + \" 个；其中 POST 走简单类型 \" +\n  eps.filter(function (e) { return e.m === \"POST\" && noPreflight(e); }).length + \" 个\");\n",
+   "codeLang": "javascript",
+   "tips": [
+    "判定器可以照抄：方法、Content-Type、是否有自定义头、认证形态，四个字段就能筛出攻击面。",
+    "新接口默认拒绝比逐个加校验可靠：缺省即 403，漏配的接口是「打不开」而不是「没人管」。",
+    "GET 一律只读：把写操作放在 GET 上，等于同时给 SameSite 与表单保护开后门。"
+   ],
+   "pitfalls": [
+    "「我们做了 CORS 白名单，所以没有 CSRF」——CORS 管的是读响应；跨站表单连预检都不触发，请求照样执行。",
+    "「token 校验写在拦截器里，所以全覆盖」——灰度开关 `if (token && !valid(token))` 让缺 token 的请求短路放行，判定器仍判 FORGEABLE。",
+    "「只有 POST 能被伪造」——GET 没有 body、天然免预检，一行 `<img>` 就能触发有副作用的 GET。"
+   ]
+  },
+  {
+   "title": "Token 挡的是哪一步：位置比随机更重要",
+   "body": "token 的强度常被误解成「够不够随机」。它真正生效靠两个位置属性：跨站**读不到**（同源策略不给回包）和跨站**发不出**（自定义头触发预检，表单发不出）。随机性只负责「猜不到」，位置负责「拿不到」；位置错了，再长的 token 也只是公共信息。\n\n第二个代码块把四种放法逐条判了：隐藏字段 OK、自定义头 OK、Cookie（双提交）OK 但要看子域、URL 查询串 FAIL。查询串为什么 FAIL：token 会随 `Referer` 发给外链、落进 Nginx access log、留在浏览器历史里，攻击者收集这三处就拿到手——日志里带 token 的 URL 是渗透测试最先翻的东西。同一个 token 出现在地址栏的那一刻，它就从「秘密」降级成了「标识」。\n\n熵要按「猜测机会数」算，不是按位数。假设 token 有效 30 分钟、攻击者在线 1000 次/秒，机会数是 180 万次：6 位数字空间只有 100 万，命中率 100%（180 万次尝试覆盖整个空间）；8 位 base32 空间 1.10e+12，命中率 1.64e-6；22 字符 base64url 空间 5.44e+39，命中率 3.31e-34。所以「拿 6 位数字验证码当 CSRF token」不是偏弱，是在这个窗口里必然被破；反过来 22 字符已经远超需要，再加长只是浪费带宽与页面体积。\n\n双提交是这里唯一一个取舍反转的设计：token 同时写进 Cookie 和表单字段，服务端只比对两者相等，因此**不需要服务端存 token 表**，水平扩展和无状态部署最省事。代价是「谁能让两边相等」。攻击者通常写不了你的 Cookie，所以它成立；但只要有一个被控子域（`a.example.com` 能给 `.example.com` 写 Cookie），两边就能一起伪造——代码块最后一行打的就是这个。修补办法是签名（HMAC 绑定会话）或 `__Host-` 前缀把 Cookie 钉死在唯一域上。\n\n还有一个高频错误：把 token 写进 Cookie 再由 JS 读出来放进请求头（cookie-to-header 模式）。只要 Cookie 是 `HttpOnly`，JS 就读不到，方案跑不起来；一旦去掉 `HttpOnly`，XSS 又能读。它只是把同一份秘密复用两次，没有增加任何边界。",
+   "code": "// 模型：token 的安全性有两个来源——跨站读不到（同源策略）、跨站发不出（预检）。\n// 随机性只防\"猜\"，不防\"拿\"；位置放错，熵再高也白搭。\n// 实测：4 个位置 3 个安全（URL 查询串 FAIL）；子域被控时双提交也 FAIL。\nconst positions = [\n  { at: \"表单隐藏字段\",          inBody: true,  inCookie: false, inUrl: false, inHeader: false },\n  { at: \"自定义头 X-CSRF-Token\", inBody: false, inCookie: false, inUrl: false, inHeader: true },\n  { at: \"Cookie（双提交）\",      inBody: false, inCookie: true,  inUrl: false, inHeader: false },\n  { at: \"URL 查询串\",            inBody: false, inCookie: false, inUrl: true,  inHeader: false },\n];\nfunction verdict(p, subdomainOwned) {\n  if (p.inUrl) return \"FAIL 进 Referer/日志/历史，可被收集\";\n  if (p.inCookie) return subdomainOwned ? \"FAIL 子域可写同名 Cookie，两边一起伪造\"\n                                        : \"OK 跨站读不到值，但要和另一份副本比对\";\n  if (p.inHeader) return \"OK 跨站必预检，表单发不出这个头\";\n  return \"OK 隐藏字段，跨站填不出值\";\n}\nfor (const p of positions) console.log(p.at + \" -> \" + verdict(p, false));\nconsole.log(\"---- 子域被控时，Cookie 位置 -> \" +\n  positions.filter(function (p) { return p.inCookie; }).map(function (p) { return verdict(p, true); })[0]);\n\n// 熵：token 空间 vs 在线猜测机会数（1000 次/秒，token 有效 30 分钟）\nconst ONLINE = 1000 * 30 * 60;\nconst tokens = [\n  { name: \"6 位数字\",          space: 10 ** 6 },\n  { name: \"8 位 base32\",       space: 32 ** 8 },\n  { name: \"22 字符 base64url\", space: 64 ** 22 },\n];\nfor (const t of tokens) {\n  const hit = ONLINE / t.space;\n  console.log(t.name + \" -> 空间 \" + t.space.toExponential(2) + \"，命中率 \" +\n    (hit >= 1 ? \"100%（覆盖整个空间）\" : hit.toExponential(2)));\n}\nconsole.log(\"---- 1000 次/秒跑满 30 分钟 = \" + ONLINE + \" 次尝试\");\n",
+   "codeLang": "javascript",
+   "tips": [
+    "token 绑定会话而不是用户：同一用户的两个会话各持一份，泄漏面更小。",
+    "比较用常量时间（`crypto.timingSafeEqual`），逐字节短路比较会留下时序侧信道。",
+    "把 token 做成 per-session 而不是 per-request：多标签页和后退缓存不会互相踢掉，少掉大半「表单已过期」投诉。"
+   ],
+   "pitfalls": [
+    "「token 放查询串，前后端都省事」——它随 Referer、访问日志、浏览器历史泄漏，实测判定为 FAIL。",
+    "「双提交不用改服务端」——子域被控时能同时伪造两份，且 `HttpOnly` 与「JS 读 Cookie」在这套方案里互相矛盾。",
+    "「随机就够了」——6 位数字在 1000 次/秒、30 分钟窗口下命中率 100%。"
+   ]
+  },
+  {
+   "title": "SameSite 挡的是哪一步：判站点、不判来源",
+   "body": "SameSite 常被当成「免费的 CSRF 防线」，因为它默认 Lax、几乎不改代码。但它判的是 **site**：scheme 加可注册域（eTLD+1）。`a.example.com` 与 `b.example.com` 是跨 origin、**同 site**，这条 Cookie 照带。所以被控子域、挂在你域下的第三方脚本、同域的合作方页面，SameSite 一律看不见。\n\n第三个代码块把 9 个真实场景跑了一遍，结论是「挡住攻击 2，仍可打 4，打断正常流程 2，不受影响 1」。四个仍可打的场景各自暴露一条边界：跨站顶层链接 GET 写，Lax 的放行条件正是「顶层导航 + 安全方法」，一个 `<a href=\"/del?id=7\">` 就绕过；子域 a→b 的 POST，同 site 照带；旧 WebView 不认识这个属性，等同 `None`；Cookie 刚设 2 分钟内且没写属性，Chrome 的 Lax-allowing-unsafe 宽限会放行跨站 POST——这正是应当**显式**写 `SameSite=Lax` 而不是依赖默认值的原因，默认值的行为会随浏览器版本漂移。\n\n代价那 2 个 broken 是真实的业务断点：支付网关回跳的跨站 POST 拿不到 Cookie，用户回到站内变成未登录，页面报 401；`SameSite=Strict` 下的外链进站 GET 同样不带 Cookie，用户从搜索结果点进来像被退出登录。前者的修法是回跳改成 GET 加一次性签名令牌，后者常见做法是敏感路径 Strict、其余 Lax。\n\n取舍反转在两类项目里特别明显。认证走 `Authorization` 头、Cookie 只存主题偏好的项目，SameSite 根本不是防线；必须被第三方 iframe 嵌入的项目（支付、协作组件），Cookie 只能 `None; Secure`，等于主动放弃这一条，必须靠 token 顶上。把 SameSite 当唯一防线的项目，通常在接入第三方登录或支付回跳的那天崩——崩溃点不在安全，而在「用户回不来了」。",
+   "code": "// 模型：SameSite 只回答一个问题——这次请求带不带这个 Cookie。\n// 它比的是 site（可注册域 + scheme），不是 origin（scheme+host+port）。\n// 实测：9 个场景挡住 2 个攻击，仍可打 4 个，打断 2 个正常流程。\nconst cases = [\n  { n: \"同站表单 POST\",          site: \"same\",  top: false, m: \"POST\", mode: \"Lax\",    legit: true,  support: true },\n  { n: \"跨站表单 POST\",          site: \"cross\", top: false, m: \"POST\", mode: \"Lax\",    legit: false, support: true },\n  { n: \"跨站 img GET\",           site: \"cross\", top: false, m: \"GET\",  mode: \"Lax\",    legit: false, support: true },\n  { n: \"跨站顶层链接 GET 写\",    site: \"cross\", top: true,  m: \"GET\",  mode: \"Lax\",    legit: false, support: true },\n  { n: \"支付回跳 POST\",          site: \"cross\", top: true,  m: \"POST\", mode: \"Lax\",    legit: true,  support: true },\n  { n: \"外链进站 GET（Strict）\", site: \"cross\", top: true,  m: \"GET\",  mode: \"Strict\", legit: true,  support: true },\n  { n: \"子域 a->b 的 POST\",      site: \"same\",  top: false, m: \"POST\", mode: \"Lax\",    legit: false, support: true },\n  { n: \"旧 WebView 不认识\",      site: \"cross\", top: false, m: \"POST\", mode: \"Lax\",    legit: false, support: false },\n  { n: \"未写属性 + 2 分钟内\",    site: \"cross\", top: false, m: \"POST\", mode: \"unset\",  legit: false, support: true, fresh: true },\n];\nfunction sendsCookie(c) {\n  if (!c.support) return true;                            // 不认识的属性当 None 处理\n  if (c.mode === \"None\") return true;\n  if (c.site === \"same\") return true;                     // 子域同站，照样带\n  if (c.mode === \"Strict\") return false;\n  if (c.mode === \"unset\") return c.fresh === true;        // 默认 Lax 的 2 分钟宽限\n  return c.top === true && c.m === \"GET\";                 // 显式 Lax：只放行顶层 GET\n}\nlet blocked = 0, broken = 0, open = 0, ok = 0;\nfor (const c of cases) {\n  const sent = sendsCookie(c);\n  let tag;\n  if (!c.legit && sent) { tag = \"STILL-OPEN\"; open++; }\n  else if (!c.legit && !sent) { tag = \"blocked\"; blocked++; }\n  else if (c.legit && !sent) { tag = \"broken\"; broken++; }\n  else { tag = \"ok\"; ok++; }\n  console.log((sent ? \"[发送] \" : \"[不带] \") + c.n + \" -> \" + tag);\n}\nconsole.log(\"---- \" + cases.length + \" 个场景：挡住攻击 \" + blocked + \"，仍可打 \" + open +\n  \"，打断正常流程 \" + broken + \"，不受影响 \" + ok);\n",
+   "codeLang": "javascript",
+   "tips": [
+    "显式写 `SameSite=Lax`，别依赖默认值：默认值带 2 分钟宽限，且行为随浏览器版本漂移。",
+    "敏感路径用 `Strict`、其余 `Lax`；跨站回跳改用一次性签名令牌，不要依赖 Cookie 自己跟过来。",
+    "`__Host-` 前缀能锁死域与路径，顺手把「子域写 Cookie」这条路堵上。"
+   ],
+   "pitfalls": [
+    "「SameSite 就够，不用 token」——实测 9 个场景里它只挡住 2 个攻击，还打断 2 个正常流程。",
+    "「Strict 最安全，全站开」——外链进站会像未登录，用户第一反应是「这站坏了」。",
+    "「跨站回跳失败是 bug」——把回跳改成 GET，就把写操作也搬上了 GET。"
+   ]
+  },
+  {
+   "title": "防线的依赖顺序：XSS 一到，前面几道全部归零",
+   "body": "前面三条防线看起来是并列的三选一，实际上共享同一个前提：**攻击者读不到目标页、也发不出自定义头**。XSS 正好把这个前提拆掉：脚本在目标源里执行，能读隐藏域里的 token、能带 `X-CSRF-Token` 发 `fetch`、能直接调用页面上的函数。所以有 XSS 时 token 防线不是「弱」，是归零。\n\n第四个代码块把 6 条防线对 4 类攻击排成 24 格，有效 15 格；「已有 XSS」那一列是 0/6。表里还有两个值得记住的格子：`Origin` 校验对「顶层 GET 导航」无效——导航类 GET 浏览器根本不发 `Origin`，服务端只能看到「没这个头」，分不清是正常用户还是攻击者，这一列只有 5 格有效；`SameSite` 对子域被控无效，原因在上一节。`Referer` 比 `Origin` 更脆：`referrer-policy: no-referrer`、隐私插件、HTTPS 页面跳 HTTP 都会把它抹掉，拿它做硬校验必然误杀一部分正常请求，所以只能当「可疑时降级」的辅助信号，不能当边界。\n\n二次确认（转账前再输一次支付密码）在表里是 3/4。它的价值不是「挡住」，而是抬高成本并留下一条用户可见的确认记录：对盲打的 CSRF，攻击者拿不到密码，确实过不去；但已有 XSS 时脚本可以等——用户下一次自己转账时把密码敲进去，脚本一起收走，这就是 0/6 那一格。所以二次确认属于业务风控，不是安全边界，把它写进安全设计文档会误导后来的维护者。\n\n修复顺序因此不是「先加 token 再说」：先修 XSS（输出编码、CSP），再加全局中间件默认拒绝（新接口不显式声明就 403，而不是逐个接口加），最后才是 SameSite 与二次确认。反过来的顺序在真实项目里很常见：token 加了一堆，一个富文本编辑器就把全部防线废掉。判断一个团队有没有理解 CSRF，问一句「你们先修 XSS 还是先加 token」就够了。",
+   "code": "// 模型：一条防线有效，等于它依赖的那个前提在攻击者视角下还成立。\n// 4 类攻击向量各有一组能力，6 条防线各依赖其中一个前提。\n// 实测：24 格里有效 15 格；「已有 XSS」那一列 0/6。\nconst vectors = [\n  { n: \"跨站表单 POST\", read: false, header: false, cookie: false, same: false, origin: true,  wait: false },\n  { n: \"顶层 GET 导航\", read: false, header: false, cookie: false, same: false, origin: false, wait: false },\n  { n: \"子域被控\",       read: false, header: false, cookie: true,  same: true,  origin: true,  wait: false },\n  { n: \"已有 XSS\",       read: true,  header: true,  cookie: true,  same: true,  origin: true,  wait: true  },\n];\nconst defenses = [\n  { n: \"表单 token\",    need: function (v) { return !v.read; } },\n  { n: \"头 token\",      need: function (v) { return !v.read && !v.header; } },\n  { n: \"双提交 Cookie\", need: function (v) { return !v.cookie; } },\n  { n: \"Origin 校验\",   need: function (v) { return !v.read && v.origin; } },\n  { n: \"SameSite=Lax\",  need: function (v) { return !v.same; } },\n  { n: \"二次确认\",      need: function (v) { return !v.wait; } },\n];\nlet okCells = 0;\nconst xssRow = [];\nfor (const d of defenses) {\n  const cells = vectors.map(function (v) { return d.need(v) ? \"1\" : \"0\"; });\n  okCells += cells.filter(function (x) { return x === \"1\"; }).length;\n  xssRow.push(cells[3]);\n  console.log(d.n + \" \" + cells.join(\" \") + \"  \" + cells.filter(function (x) { return x === \"1\"; }).length + \"/4\");\n}\nconst cols = vectors.map(function (v) { return defenses.filter(function (d) { return d.need(v); }).length; });\nconsole.log(\"---- \" + defenses.length + \" 条防线 x \" + vectors.length + \" 类攻击 = \" +\n  defenses.length * vectors.length + \" 格，有效 \" + okCells + \" 格；各列=\" + cols.join(\",\"));\nconsole.log(\"---- 已有 XSS 那一列：\" + xssRow.filter(function (x) { return x === \"1\"; }).length + \"/6 条仍有效\");\n",
+   "codeLang": "javascript",
+   "tips": [
+    "修 XSS 优先于加 CSRF 防线：有 XSS 时那 6 条防线的有效格是 0/6。",
+    "全局中间件默认拒绝（新接口不声明就 403），比逐个接口加校验漏得少。",
+    "`HttpOnly` 保护的是 Cookie 不被读，保护不了 DOM 里的 token，两者别混。"
+   ],
+   "pitfalls": [
+    "「加了 HttpOnly 就安全」——token 在隐藏域里，XSS 直接读 DOM，跟 HttpOnly 无关。",
+    "「Referer 校验当硬闸」——`no-referrer` 与隐私模式会抹掉它，误杀与漏放同时发生。",
+    "「二次确认是防线」——它抬高成本、留下审计，但 XSS 可以等用户下次自己确认。"
+   ]
+  }
+ ]
+}

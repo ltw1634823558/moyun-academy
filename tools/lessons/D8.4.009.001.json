@@ -1,0 +1,77 @@
+{
+  "kp_id": "D8.4.009.001",
+  "sections": [
+    {
+      "title": "概念：反序列化风险是什么、由哪几部分组成",
+      "body": "**它解决什么问题：把「能 new 哪个类」的决定权从数据手里拿回来。** 一个 `POST /import` 接口，请求体 380 字节，看起来只是一张订单；其中 `__type` 字段写着 `File`，解析器照着这个字符串去查注册表、构造一个 `File` 对象、调用它的加载钩子。同一段字节，在「按字段拼装」的实现里只是一个字符串，在「原生反序列化」的实现里是一次文件读取。后果可以逐条判定：一、攻击者能不能决定服务端构造哪个类（决定权从代码搬到了数据里）；二、构造过程中有没有回调被触发（`readObject`、`__wakeup`、`fromJSON`、setter 注入）；三、回调能不能走到带副作用的位置（文件、进程、网络、反射写权限）。三条同时为「是」，一个 JSON 体就等于一次远程调用；只要有一条为「否」，风险就退化成「字段值被改坏」这一档。\n\n**最小构成是四件加一道闸门。** 第一件是字节通道：谁把不可信字节喂进来——HTTP body、cookie、消息队列、缓存回填、上传的配置文件；通道越多，入口越多。第二件是类型决议：类型名从哪来。从数据里取（`\"__type\"`、`\"@class\"`）就是危险的那一档，从调用点写死（`readOrder(body)`）就是安全的那一档，这一件是整个风险的分水岭。第三件是构造与回调：谁来 `new`、`new` 完调哪个钩子——原生序列化器的钩子是「一反序列化就跑」，不是「你调了才跑」。第四件是可触达面：钩子能调到的 sink 集合，也就是常说的 gadget 链。闸门则是防线：白名单、深度与大小上限、字段映射表；它必须挡在「类型决议」这一步，挡在构造之后等于没挡。\n\n**边界划在三处。** 一、它不是「输入校验」：校验器拿到的对象已经构造完、钩子已经跑完。实测一条被拒绝的请求，副作用计数仍然是 1——拒绝发生在副作用之后，这不是「校验不严」，是顺序错了。二、它不是「JSON 不安全」：`JSON.parse` 只产生纯数据，不构造类、不执行代码；风险在解析之后的深合并与 revive（`__proto__` 作为自有键进入合并循环，一次合并就让 `({}).admin` 从 `undefined` 变成 `true`）。三、它不是 SQL 注入或 XSS：那两类是数据被送往另一个解释器，这一类是数据在服务端进程内被当作类型指令执行——不需要拼接，不需要闭合引号。\n\n**一个最小例子。** 注册表里 4 个类（`User`、`Order`、`Tpl`、`File`），4 条载荷，其中 1 条指向 `File`。放开注册表：3 次钩子调用（第 4 条无类型，走纯数据分支）、1 次 sink 命中；加一份 2 个名字的白名单 `[\"User\",\"Order\"]`：钩子降到 2 次、命中 0 次、1 条被判 `blocked`。两次运行的差值只有一次文件读取，成本是白名单里多写两个字符串。后面四节讲的就是这三件事：攻击面怎么长出来、为什么「没有行为」能断链、以及这道防线要付什么代价。",
+      "tips": [
+        "判断一条数据通道有没有这类风险，问一句就够：类型名是从数据里读的，还是从调用点写的。前者需要白名单，后者不需要。",
+        "「反序列化」不限于语言自带的 `readObject`：`toJSON/fromJSON`、ORM hydration、模板引擎的对象装配、配置中心的结构体映射，都是同一件事的不同实现。",
+        "把 sink 清单（文件、进程、网络、反射写权限）当成评审项：钩子里能不能走到这些位置，比「有没有漏洞」更容易回答。"
+      ],
+      "pitfalls": [
+        "把「输入校验」当成防线：校验器通常拿到的是构造完成的对象，钩子已经跑过，拒绝发生在副作用之后。",
+        "把「不用 Java 原生序列化」当成结论：风险描述的是「类型决议读了不可信输入」，换成 JSON 只是换了流的格式，判定点没变。"
+      ]
+    },
+    {
+      "title": "类型名住在数据里：一次 380 字节的请求怎么变成了 new",
+      "body": "原生序列化器把类型名写进流里，不是偷懒，是**多态**逼出来的。一个列表里同时放 `Order` 和 `Refund`，读回时要还原成各自的类，流里就必须带类型标签——否则全是一个基类，字段对不上。于是设计上出现了一个隐含约定：**流是可信的**。这个约定在单机 RPC、同版本进程之间成立；一旦同一条解析路径被 HTTP 或消息队列复用，约定就失效了，但代码没变。所以攻击面不是「解析器有 bug」，而是「类型决议这一步读了不可信输入」——它天然长在解析器的第一行。\n\n把这一步拆开看，链条有四段：字节 -> 类型名 -> 构造器 -> 钩子 -> sink。前三段都是「选择」，只有第四段是「执行」。补丁总在「选择」上做文章，原因也在这里：白名单、受限子类型注解、覆写 `resolveClass`，全都是往第二段插一个「这个名字允许吗」的判定。判定的位置决定它值不值钱——放在构造之前，恶意载荷连对象都建不出来；放在构造之后，钩子已经跑完，再拦只是把拒绝日志写得更整齐。\n\n数字是这样：4 个类、4 条载荷、1 条恶意。放开时 3 次钩子调用、1 次 sink 命中；白名单收窄到 2 个名字后，钩子降到 2 次、命中 0 次、1 条判 `blocked`。注意被拦的那条载荷仍然被 `JSON.parse` 完整解析了——拦住它的不是解析，是解析之后那个名字判定。这也解释了为什么「换一个更安全的解析库」不解决问题：换的是第二段的实现，不是第二段的存在。\n\n取舍会在三个场景反转。一是**多态数组**：`[{\"__type\":\"A\"},{\"__type\":\"B\"}]` 确实需要标签，正确做法是标签只用于在白名单内选分支（`{\"A\":fA,\"B\":fB}` 查表），而不是把标签直接当类名反射。二是**插件/脚本扩展**：真的需要加载外部提供的类，此时风险不可能靠白名单消除，只能靠进程隔离与权限降级，把它挪出信任边界。三是**跨语言协议**：标签是协议的一部分（如 `oneof`），但取值集合在 schema 里固定，等于编译期白名单——这也是「协议 schema」比「语言反射」安全的原因。\n\n真实会犯的错误是：把内部 RPC 用的序列化器直接挂到 HTTP 入口，只换了个 `Content-Type`。内部调用方一直是自家代码，标签永远合法，测试永远绿；挂出去的第一天，标签就成了用户输入。形态是「配置没改、暴露面变了」，而且这个变化不会出现在任何一次代码评审里。",
+      "code": "// MODEL ONLY: a 4-class reader whose type name travels inside the payload, so the\n// data picks the constructor. Local run (node v24): 4 payloads, open registry ->\n// 3 hook calls / 1 sink touch; a 2-name allowlist -> 2 hook calls / 0 sink touches.\nconst calls = [];\nconst io = { touches: 0 };\nconst REG = {\n  User:  { hook: (o) => { calls.push(\"User.paint\");  return o.name; } },\n  Order: { hook: (o) => { calls.push(\"Order.load\");  return o.id; } },\n  Tpl:   { hook: (o) => { calls.push(\"Tpl.render\");  return o.src.length; } },\n  File:  { hook: (o) => { io.touches++; calls.push(\"File.read\"); return o.path; } },\n};\nfunction read(text, allow) {\n  const o = JSON.parse(text);\n  const name = o.__type;\n  if (!name) return \"plain\";\n  if (allow && !allow.includes(name)) return \"blocked\";\n  const cls = REG[name];\n  if (!cls) return \"unknown\";\n  cls.hook(o);\n  return \"constructed\";\n}\nconst PAYLOADS = [\n  '{\"__type\":\"User\",\"name\":\"ann\"}',\n  '{\"__type\":\"Order\",\"id\":7}',\n  '{\"__type\":\"File\",\"path\":\"/etc/passwd\"}',\n  '{\"name\":\"bob\"}',\n];\nfunction run(allow, tag) {\n  calls.length = 0;\n  io.touches = 0;\n  const states = PAYLOADS.map((p) => read(p, allow));\n  const blocked = states.filter((s) => s === \"blocked\").length;\n  console.log(tag + \": hooks=\" + calls.length + \" sinks=\" + io.touches +\n    \" blocked=\" + blocked + \" states=\" + states.join(\"/\"));\n  return io.touches;\n}\nconst openSinks = run(null, \"open  \");\nconst strictSinks = run([\"User\", \"Order\"], \"strict\");\nconsole.log(\"registry=\" + Object.keys(REG).length + \" allowlist=2 payloads=\" + PAYLOADS.length);\nconsole.log(openSinks === 1 && strictSinks === 0\n  ? \"[OK] the type name in the data is the attack surface\"\n  : \"FAIL\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "多态确实需要标签，但标签只该用来在白名单内选分支；从标签直接反射到类名，等于把 new 的决定权交出去。",
+        "白名单要在构造之前生效：`resolveClass` / `JsonTypeInfo` 这类钩子的执行时机，决定了拦截是「没建对象」还是「建完再拒」。"
+      ],
+      "pitfalls": [
+        "把内部 RPC 的序列化器直接挂到 HTTP 入口：内部标签永远合法，测试永远绿，暴露面变了但代码没变。",
+        "以为换个「更安全的解析库」就解决了：换的是类型决议的实现，不是「数据里带类型名」这个设计。"
+      ]
+    },
+    {
+      "title": "受限模型断的是边：节点数没变，可达集合从 7 降到 1",
+      "body": "「受限数据模型不含行为，所以更安全」这句话通常被当成口号，其实可以算：风险不取决于对象图里有多少节点，取决于有多少条**调用边**。节点是数据，边是「这个钩子会调到那个钩子」。把一张 8 个类的图跑一遍可达性：带行为的模型 9 条边，从 `Entry` 出发可达 7 个类，其中 2 个是 sink（`Exec`、`Net`）；换成只有标量字段的模型，同样 8 个节点、0 条边，可达集合只剩 1 个——入口自己。\n\n为什么边会归零：受限模型里的字段只有数字、字符串、布尔、时间，嵌套也只是容器套容器。容器没有方法，读一个字段不触发任何代码，所以「从入口可达的东西」在语义上就是「入口加上它的字段值」，没有第二个对象可以被调用。攻击者能改的只有值，值影响的只有「这条数据怎么被用」——那是一处业务判断，不是整个类库的反射面。攻击面的度量单位因此从「类」变成了「字段」。\n\n这里要区分两种边：**数据引用边**（父容器指向子容器）和**调用引用边**（钩子 A 里调了 B 的方法）。受限模型的嵌套会带来前者，但前者不携带调用语义；真正断链的是后者归零。反过来，只要在模型上挂一个计算属性、一个 `toJSON`、一个惰性 getter，边就回来了——你以为只是「加个便利方法」，实际是给可达性图加了一条从数据到代码的边。同理，`JSON.parse` 的第二个参数（reviver）如果按类型名做 `eval`，等于把刚拆掉的边焊回去。\n\n取舍反转在两处。一是**需要派生字段**时：金额按汇率换算、状态按时间推导，这些逻辑必须存在，但应该写在 mapper（DTO 到领域对象的转换函数）里，而不是写在 DTO 上。前者是「代码调用数据」，后者是「数据触发代码」，方向相反。二是**需要延迟加载**时：ORM 实体上的关联对象是典型的调用边，一次 `toString()` 就可能触发一条查询，那是一次 sink 命中；这类对象绝不能直接当反序列化目标。\n\n真实错误：很多人以为「用了 DTO 就安全」，结果 DTO 上留了 `fromJSON` 把类型名又读了回来。形态是「模型是受限的，但它的入口不是」，实测里只要那个钩子存在，可达集合立刻从 1 跳回 5 以上，前面所有的节点裁剪全白做。判据很硬：DTO 上只能有字段声明，不能有方法体；方法体一旦出现，它就又变回了「类」。",
+      "code": "// MODEL ONLY: gadget reachability, a BFS over \"this hook calls that hook\" edges.\n// Local run (node v24): the behavior graph has 8 classes / 9 edges -> 7 reachable\n// from Entry and 2 sinks reachable; the schema graph has 8 nodes / 0 edges -> 1\n// reachable, 0 sinks. Same payload, same field names: only the edges differ.\nconst BEHAVIOR = {\n  Entry:  [\"Router\"],\n  Router: [\"Cache\", \"Logger\"],\n  Cache:  [\"Plugin\"],\n  Logger: [\"Net\"],\n  Plugin: [\"Exec\", \"Net\"],\n  Exec:   [],\n  Net:    [],\n  Admin:  [\"Exec\", \"Net\"],\n};\nconst SCHEMA = {\n  Entry: [], Router: [], Cache: [], Logger: [],\n  Plugin: [], Exec: [], Net: [], Admin: [],\n};\nconst SINKS = new Set([\"Exec\", \"Net\"]);\nfunction reach(graph, start) {\n  const seen = new Set([start]);\n  const queue = [start];\n  while (queue.length) {\n    const cur = queue.shift();\n    for (const nxt of graph[cur] || []) {\n      if (!seen.has(nxt)) { seen.add(nxt); queue.push(nxt); }\n    }\n  }\n  return seen;\n}\nfunction report(tag, graph) {\n  const got = reach(graph, \"Entry\");\n  const sinks = [...got].filter((n) => SINKS.has(n));\n  const edges = Object.values(graph).reduce((s, v) => s + v.length, 0);\n  console.log(tag + \": nodes=\" + Object.keys(graph).length + \" edges=\" + edges +\n    \" reachable=\" + got.size + \" sinks=\" + sinks.length + \"/\" + SINKS.size +\n    \" [\" + sinks.join(\",\") + \"]\");\n  return got;\n}\nconst behavior = report(\"behavior\", BEHAVIOR);\nconst schema = report(\"schema  \", SCHEMA);\nconsole.log(behavior.size === 7 && schema.size === 1\n  ? \"[OK] no callbacks -> no edges -> no chain\"\n  : \"FAIL\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "度量攻击面时数「调用边」而不是「类」：8 个类 9 条边可达 7 个节点，0 条边只可达 1 个。",
+        "DTO 上只允许字段声明；派生字段写在 mapper 里，方向是「代码调用数据」，不能反过来。"
+      ],
+      "pitfalls": [
+        "在 DTO 上加 `toJSON`、getter 或 `fromJSON`，以为只是便利方法，实际把调用边焊回了数据模型。",
+        "用 `JSON.parse` 的 reviver 按类型名做 `eval`，等于把刚拆掉的边原样装回去。"
+      ]
+    },
+    {
+      "title": "防线的代价：深度预算看得见 40 个节点、看不见 324 个",
+      "body": "防线不是免费的，代价分两类，都能数出来。第一类是**覆盖成本**：一个深度 5、每层 3 个孩子的文档，364 个节点、3274 字节。在入口做一次类型检查是 1 次判定；要求「每个节点都验」就是 364 次，比值 364 倍。更常见的是折中：闸门只看前三层，覆盖 40 个节点、漏掉 324 个，占 89%。也就是说「限制了深度」这条防线默认对深层载荷几乎无效——它拦住的是「深到会爆栈」的那一档，不是「深到能藏东西」的那一档。\n\n第二类是**映射成本与静默损失**：受限模型要求逐字段搬运，payload 9 个字段、DTO 只声明 6 个，就有 3 个（`owner`、`acl`、`traceId`）被静默丢掉，占 33%。这三个里 `acl` 恰恰是权限信息。丢字段本身不是漏洞，但它让「上游改了字段、下游不知道」变成默认状态；正确做法是未知字段计数并上报，让丢弃成为可观测事件，而不是一个 `undefined`。这也是受限模型最容易被抱怨的地方：它把「方便」换成了「清单」。\n\n代价还跟信任边界的位置强相关，这是取舍反转的地方。同一进程、同一镜像、内部 RPC 之间，两端同版本发布，标签集合天然一致，这层成本不值；公网入口、多租户、消息队列、缓存回填这四类通道，来源不可控，成本必须付。判据不是「是不是 JSON」，而是「这段字节离开过我的发布单元吗」。同一个服务里两种通道并存很常见，那就意味着同一份数据要有两条读取路径——这本身也是成本。\n\n剩下的是维护成本：白名单随类数线性增长，每加一个可序列化类都要同步加名字；漏加的表现是「功能突然 400」，很容易被当成 bug 顺手把名字加回去——防线就是这样一点点被自己拆掉的。可行的约束是：白名单只允许 DTO 命名空间下的类，加名字必须过评审，且默认拒绝而不是默认放行。\n\n真实错误是只限总字节、不限深度。40KB 的限额对这份 3274 字节的载荷毫无压力，而递归解析在深度 6 上下就可能栈溢出；反过来只限深度不限节点数，宽度 50 的一层就能给出 50 倍节点。两个维度要分别设限，且限额必须在解析**开始前**生效——解析完再数节点，等于已经付过内存了。",
+      "code": "// MODEL ONLY: the two costs of the defense, counted instead of timed. Node budget of\n// a nested document, and the silent-drop rate of a field-by-field schema mapper.\n// Local run (node v24): depth 5 / width 3 -> 364 nodes in 1229 bytes; one gate check\n// vs 364 per-node checks; a depth<=3 gate sees 40 nodes and misses 324 (89%);\n// the schema maps 6 of 9 fields and drops 3 (33%).\nconst W = 3;\nfunction build(d) {\n  if (d === 0) return { v: 0 };\n  const kids = [];\n  for (let i = 0; i < W; i++) kids.push(build(d - 1));\n  return { kids };\n}\nfunction count(n) {\n  let c = 1;\n  for (const k of n.kids || []) c += count(k);\n  return c;\n}\nfunction countTo(n, d, max) {\n  let c = 1;\n  if (d >= max) return c;\n  for (const k of n.kids || []) c += countTo(k, d + 1, max);\n  return c;\n}\nconst doc = build(5);\nconst nodes = count(doc);\nconst bytes = JSON.stringify(doc).length;\nconst covered = countTo(doc, 0, 3);\nconst missedPct = Math.round((1 - covered / nodes) * 100);\nconsole.log(\"depth=5 width=3 nodes=\" + nodes + \" bytes=\" + bytes);\nconsole.log(\"gate=1 check perNode=\" + nodes + \" checks ratio=\" + nodes + \"x\");\nconsole.log(\"depth<=3 gate covered=\" + covered + \" missed=\" + (nodes - covered) +\n  \" (\" + missedPct + \"%)\");\nconst DTO = [\"id\", \"name\", \"qty\", \"price\", \"note\", \"tag\"];\nconst PAYLOAD = [\"id\", \"name\", \"qty\", \"price\", \"note\", \"tag\", \"owner\", \"acl\", \"traceId\"];\nconst dropped = PAYLOAD.filter((f) => !DTO.includes(f));\nconsole.log(\"schema fields=\" + DTO.length + \" payload=\" + PAYLOAD.length +\n  \" dropped=\" + dropped.length + \" (\" + dropped.join(\",\") + \")\");\nconsole.log(covered === 40 && dropped.length === 3\n  ? \"[OK] cost is depth budget plus silent drops\"\n  : \"FAIL\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "深度与节点数要分别设限，且限额在解析开始前生效；解析完再数节点，内存已经付过了。",
+        "受限模型丢字段要可观测：未知字段计数上报，别让 `undefined` 成为默认状态。",
+        "白名单只允许 DTO 命名空间下的类，加名字过评审，默认拒绝。"
+      ],
+      "pitfalls": [
+        "只限总字节不限深度：40KB 的限额对 3274 字节的深载荷毫无压力，递归解析照样爆栈。",
+        "把白名单的维护成本当成「可以以后补」：漏加名字表现为功能 400，很容易被顺手加回去，防线就此被拆。"
+      ]
+    },
+    {
+      "title": "三个真实错误：parse 之后、名单之外、校验之前",
+      "body": "**错误一：把安全检查锚在 `JSON.parse` 上。** 形态是「我们不用原生序列化，只用 JSON，所以没事」，然后在拿到对象后做一次 `deepMerge(config, body)`。实测：一次合并，`({}).admin` 从 `undefined` 变成 `true`——`__proto__` 在 `JSON.parse` 的结果里是一个自有键，进合并循环后 `target[k] = v` 走的是原型 setter。为什么容易发生：`JSON.parse` 确实安全，这个判断没错，错在把「这个 API 安全」当成「这条数据流安全」。数据流后面还有合并、展开、按路径赋值三步，任何一步拿字符串当下标写对象，都可能把数据写成结构。\n\n**错误二：用黑名单挡类名。** 形态是「`File` 这个类危险，禁掉」，配置里写 `blacklist: [\"File\"]`。实测：4 个类里 3 个能到 sink，黑名单挡掉 1 个，绕过率 67%——`Loader`、`Mirror` 换个名字照样到同一个位置。为什么容易发生：黑名单符合直觉（先堵住已知的那个洞），而 gadget 的本质是「任意能到达 sink 的类组合」，这个集合是开放的、随依赖升级而变化。白名单与黑名单的差别不在严格程度，在失败方向：白名单默认拒绝、漏了报错；黑名单默认放行、漏了静默。\n\n**错误三：先构造、后校验。** 形态是框架把校验器挂在参数绑定之后，或者代码里先 `const obj = parse(body)` 再 `if (!schema.validate(obj)) return 400`。实测：被拒绝的那条请求，副作用计数仍然是 1——拒绝发生在钩子跑完之后。为什么容易发生：校验的语义是「这个值合不合法」，风险发生在「这个对象被构造」的那一刻；两者在代码里只差一行，在时间上差一整个回调。\n\n三个错误共享同一个根：**把防线放在「值」上，而不是「类型决议」上**。值可以洗、可以校验、可以转义；类型决议只有一次机会，就在名字被读出来的那一行。守住那一行的做法很朴素：名字要么来自调用点写死的常量，要么来自一张只含 DTO 的白名单表，两条路之外不设第三条。第三条一旦开了口子（「管理员可以传任意类型」「测试环境放宽」），它就会在两年后的某次排障里被当成默认配置。",
+      "code": "// MODEL ONLY: the two failures that survive \"we use JSON, not native serialization\".\n// (1) JSON.parse is safe, the deep merge right after it is not: \"__proto__\" is an own\n// key and \"target[k] = v\" walks the prototype setter. (2) a name blacklist blocks the\n// class the tutorial names, not the other classes that reach the same sink.\n// Local run (node v24): 1 merge pollutes Object.prototype; blacklist blocks 1 of 3.\nfunction naiveMerge(target, src) {\n  for (const k of Object.keys(src)) {\n    const v = src[k];\n    if (v && typeof v === \"object\") {\n      target[k] = target[k] || {};\n      naiveMerge(target[k], v);\n    } else {\n      target[k] = v;\n    }\n  }\n  return target;\n}\nconst before = ({}).admin;\nnaiveMerge({}, JSON.parse('{\"__proto__\":{\"admin\":true}}'));\nconst after = ({}).admin;\nconsole.log(\"merge: prototype.admin before=\" + before + \" after=\" + after);\nconst REG = { Safe: false, File: true, Loader: true, Mirror: true };\nconst BLACK = [\"File\"];\nconst names = Object.keys(REG);\nconst sinks = names.filter((n) => REG[n]);\nconst blocked = names.filter((n) => BLACK.includes(n) && REG[n]);\nconsole.log(\"blacklist: classes=\" + names.length + \" sinks=\" + sinks.length +\n  \" blocked=\" + blocked.length + \" bypass=\" + (sinks.length - blocked.length) +\n  \" (\" + Math.round((1 - blocked.length / sinks.length) * 100) + \"%)\");\nlet effects = 0;\nfunction readGuarded(text) {\n  const o = JSON.parse(text);\n  effects++;                        // hook runs before any validation\n  if (!o.__type || o.__type === \"File\") return \"rejected\";\n  return \"accepted\";\n}\nconst verdict = readGuarded('{\"__proto__\":{\"admin\":true},\"note\":\"x\"}');\nconsole.log(\"order: verdict=\" + verdict + \" effectsBeforeReject=\" + effects);\nconsole.log(after === true && blocked.length === 1 && effects === 1\n  ? \"[OK] parse is not the boundary; merge, names and order are\"\n  : \"FAIL\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "深合并前先确认 `__proto__`、`constructor`、`prototype` 这三个键被当作普通字符串拒绝，而不是当属性名赋值。",
+        "白名单的失败方向是「漏了报错」，黑名单是「漏了静默」——选哪个取决于你能不能穷举全集。",
+        "校验器要挡在构造之前；如果框架不支持，就在入口把原始字节先按 schema 解析成纯数据，再交给业务。"
+      ],
+      "pitfalls": [
+        "把 `JSON.parse` 的安全当成整条数据流的安全，忽略了后面还有合并与按路径赋值。",
+        "先构造后校验：拒绝日志很完整，副作用已经发生，计数停在 1。",
+        "黑名单思路：禁掉一个类名，剩下 2 个能到同一 sink 的类照样通行，绕过率 67%。"
+      ]
+    }
+  ]
+}

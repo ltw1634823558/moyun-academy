@@ -1,0 +1,87 @@
+{
+  "kp_id": "D8.2.5.003",
+  "sections": [
+    {
+      "title": "概念：API 密钥是什么、由哪几部分组成",
+      "body": "**它解决什么问题：机器调用无法用人的方式证明自己。** 凌晨 3 点，一个对账任务要拉取订单列表。没有机器凭据，只剩两条路：把某个员工的账号密码写进 crontab，或者干脆不认证、把接口藏在「只有内网能访问」的假设里。第一条的后果是可判定的：那个人一改密码，任务第二天就 401；他离职之后，任务依然每天以他的名义调用，审计里 20 万行全部记在这个已经不在的人头上。第二条更直接：任何能进内网的东西，包括一台被植入的跳板机，都能调用结算接口。API 密钥要回答的只有一句：**这台机器是谁、它能做什么、它一分钟能做多少次**——三个答案由服务端在每次请求时判定，不由调用方自报，也不由「你在不在内网」推断。\n\n**最小构成是五件，缺一件就会退化成「共享密码」。** 第一件是 **key id 与可识别前缀**：`sk_live_ab12cd34` 里 `sk_live` 标出生产环境、`ab12cd34` 是 8 位公开标识，它可以安全地出现在日志、审计与工单里，用来定位与定点吊销。第二件是 **secret 本体**：32 字节密码学随机数，base64url 之后 43 个字符、256 bit；明文只在签发那一次回显给申请者，服务端只存它的 SHA-256。第三件是 **作用域 scope**：这把 key 能调哪些端点、哪些租户，例如 `orders:read` 与 `orders:write` 分开授予，默认给最小集合。第四件是 **配额与限速**：每把 key 每分钟多少次，超出回 429 而不是排队。第五件是 **生命周期字段**：创建时间、最后使用时间、过期时间、状态（active / revoked）与版本号——轮换与吊销全靠这一件。\n\n**边界要划在五处。** 一、API 密钥**不是用户令牌**：它的主体是应用（client），不是人（subject），它不携带「哪个用户」这个信息，也不能回答「这个用户能不能看这一单」；把 5000 个用户塞进一把 key，就等于把撤销粒度放大到 5000 倍。二、**不是 OAuth client secret**：client secret 只用于去 token endpoint 换票据，本身不该直接调用业务 API；拿它当票用，等于把「换票的凭证」当成了「票」。三、**不是加密密钥**：它只证明「你是谁」，不做 HMAC 签名、不做对称加密；一旦被多方共享当作签名密钥，持有者之间可以互相冒名。四、**不是密码**：密码有交互式重置与失败锁定，key 由程序读取，必须能机器轮换、能按 id 定点吊销、能统计最后使用时间。五、**不是「越长越安全」的命题**：256 bit 早已越过爆破阈值，事故几乎都发生在「被读走」与「被写进日志」。一条判据：能在日志里安全出现的是 key id，从来不是 secret。\n\n**一个最小例子，把上面五件拼成一次调用。** 签发得到 `sk_live_` 前缀、8 位 key id、43 个字符的 secret，全长 59 字符（8 + 8 + 43）。调用方发 `Authorization: Bearer sk_live_ab12cd34...`；服务端按固定位置切：前 8 位是环境前缀、接着 8 位是 key id、剩下 43 位是 secret（base64url 字母表里本身就有 `_`，不能按分隔符切），用 id 查出那条记录，对收到的 secret 求 SHA-256 并与存储值做定长比较（`timingSafeEqual`，避免按字节比较泄露前缀匹配长度），确认 scope 含 `orders:read`，把 1000 次/分的配额减 1，写一行审计（key id、时间、端点、结果）。五步里任何一步失败都统一回 401，且不告诉调用方失败在哪一步，否则探测者可以靠错误文案把 59 个字符二分出来。1000 次/分约等于 16.7 次/秒；90 天强制轮换一次；secret 256 bit。",
+      "tips": [
+        "前缀里编码环境与类型（`sk_live` / `sk_test`），泄漏扫描器与日志过滤器都能靠它一眼认出来。",
+        "secret 只存哈希、比较用定长比较，明文只在签发那一次出现；之后任何「再查一次 key」的接口都只该回 id。",
+        "配额按 key 计、审计按 key id 计，两者写在同一行记录里，排障时才能把「谁打爆了额度」和「哪次调用失败」对上。",
+        "轮换周期定在 90 天而不是永不：永不轮换的 key 一旦泄露，你连「从什么时候开始的」都答不上来。"
+      ],
+      "pitfalls": [
+        "以为 key 越长越安全：256 bit 已经不可爆破，真实事故是被读走、被写进日志、被提交进仓库。",
+        "把 API 密钥当用户身份用：一把 key 服务一万个用户，审计里只有一个主体，出事后只能整把停。",
+        "把 OAuth client secret 直接当 API 凭据调业务接口，跳过换票那一步，也跳过了 scope 收敛。"
+      ]
+    },
+    {
+      "title": "密钥的主体是应用不是人：一把 key 顶 5000 个用户，撤销的最小单位就变成整个集成",
+      "body": "主体混用不是配置错误，而是一次省事的架构选择：客户端要调后端，最快的做法是把服务端那把 key 复制到客户端，或者让集成方把一把 key 分发给它的 5000 个终端用户。省掉的是登录与令牌签发，换来的是这把 key 从「机器凭据」变成「共享密码」——而共享密码的问题不在于谁泄露，在于**三个运维动作的键都错了**：撤销的键本该是「一个用户」，现在只有 key id；限速的键本该是「一个用户」，现在只有一个全局桶；审计的键本该是「一个用户」，现在只留下一行 key id。\n\n把一天的流量摊开就是三个数字。5000 个用户、每人 40 次调用，一天 20 万行审计，按凭据去重只剩 **1 个主体**；换成每人一枚令牌，同一天是 **5000 个主体**。事故要停权时，吊销这把共享 key 影响 **20 万次调用/天**，吊销一枚令牌影响 **40 次**。冒名更直接：审计行用「持有的凭据」做 HMAC 签名，持共享 key 的一方替用户 42 签一行写操作，验证通过；用户 7 用自己的令牌替用户 42 签，验证失败——同一把 key 的持有者之间没有任何隔离。\n\n限速的账更能说明问题。平台按「一个主体」给 1000 rps，5000 个用户共用这一个桶：其中一个用户跑出 900 rps，剩下 4999 人分 100 rps，人均 **0.02 rps**，也就是 **50 秒才能调一次**。这不是「有人占了便宜」，是**一个用户的 bug 变成了 4999 个用户的故障**。把限速键换成 per-subject 的 4 rps 之后，滥用者被按在 4 rps，另外 996 rps 仍然留给其余用户。\n\n防线是双层凭据，各答一个问题：key 认**应用**（决定配额、账单、应用级开关），用户令牌认**人**（决定数据可见性与撤销粒度）。代价是多一套签发与校验：每次调用多一次本地验签或一次 introspection，多一张撤销列表，多一条「令牌过期后刷新」的路径。取舍在纯机器对机器的场景反转：没有用户、没有「谁的订单」这种问题时，一把 key 就是正确答案，硬塞 OAuth 只会多出两个服务和一个刷新循环。",
+      "code": "// 主体混用：一把 key 同时充当「集成方身份」与 5000 个用户身份。node v24 实跑：20 万行审计只有 1 个主体，吊销一次影响 20 万次调用，替签验证通过。\nconst crypto = require('crypto');\nconst pad = (s, n) => String(s).padEnd(n);\nconst hex = (b) => b.toString('hex');\n\nconst USERS = 5000, REQ_PER_USER = 40, RPS_CAP = 1000;\nconst KEY = crypto.randomBytes(32).toString('base64url');           // 43 字符，256 bit\nconst tokens = Array.from({ length: USERS }, () => crypto.randomBytes(32).toString('base64url'));\nconst sign = (secret, row) => crypto.createHmac('sha256', secret).update(JSON.stringify(row)).digest();\nconst ok = (secret, row, sig) => crypto.timingSafeEqual(sign(secret, row), sig);\nconst id = (s) => 'k_' + crypto.createHash('sha256').update(s).digest('hex').slice(0, 8);\n\n// 一天的审计行：每行带一个「凭据 id」当作主体\nlet rows = 0;\nconst shared = new Set(), perUser = new Set();\nfor (let u = 0; u < USERS; u++) {\n  for (let i = 0; i < REQ_PER_USER; i++) {\n    rows++;\n    shared.add(id(KEY));\n    perUser.add(id(tokens[u]));\n  }\n}\nconsole.log(pad('audit rows', 22) + pad('distinct subject', 20) + 'key-as-token / per-user token');\nconsole.log(pad(rows, 22) + pad(shared.size, 20) + perUser.size);\n\n// 冒名：用户 7 想把一次写操作记到用户 42 头上\nconst row = { user: 42, action: 'DELETE /v1/orders/9' };\nconsole.log('');\nconsole.log('forged row accepted, shared key : ' + ok(KEY, row, sign(KEY, row)));\nconsole.log('forged row accepted, token of u7: ' + ok(tokens[41], row, sign(tokens[6], row)));\n\n// 吊销的爆炸半径：停一把 key 与停一个令牌\nconsole.log('');\nconsole.log('revoke the shared key -> failed calls/day : ' + rows);\nconsole.log('revoke one token      -> failed calls/day : ' + REQ_PER_USER);\n\n// 限速的键：一个主体 1000 rps，5000 个用户共用\nconst one = 900, rest = RPS_CAP - one, each = rest / (USERS - 1);\nconsole.log('');\nconsole.log('1 abusive user at ' + one + ' rps of a shared ' + RPS_CAP + ' rps cap');\nconsole.log('the other ' + (USERS - 1) + ' users share ' + rest + ' rps = ' + each.toFixed(4)\n  + ' rps each, 1 call every ' + (1 / each).toFixed(0) + ' s');\nconsole.log('per-subject cap 4 rps -> abusive user throttled at 4, ' + (RPS_CAP - 4) + ' rps stay for the other ' + (USERS - 1));",
+      "codeLang": "javascript",
+      "tips": [
+        "key 回答「哪个应用」，令牌回答「哪个用户」；两件事合成一把字符串，撤销粒度就只剩一把。",
+        "限速键选错比限速值选错更致命：一个用户能把其他 4999 人挤到 50 秒一次。",
+        "审计行必须带可区分主体，否则事后只能整把停服，不能定点停人。"
+      ],
+      "pitfalls": [
+        "把服务端 key 复制到前端、或分发给终端用户，等于把机器凭据降级成共享密码。",
+        "以为 HMAC 签名能补上主体：同一把 key 的持有者可以互相冒名，实测替签的审计行验证通过。",
+        "所有租户共用一把 key，配额、账单、审计三张表一起混，谁也说不清是谁的流量。"
+      ]
+    },
+    {
+      "title": "密钥下发到客户端那一刻就变成公开常量：1.1 MB 的 bundle 里它就在偏移 553368",
+      "body": "浏览器、APK、Electron 桌面端有一个共同点：**产物是发到别人机器上的文件**。从这一刻起，写进产物的任何字符串都不再是秘密，而是一个可以被直接下载的常量。攻击面不是「有人逆向」，而是「有人打开 DevTools 的 Sources 面板」——成本为零，不需要任何工具链。\n\n把这件事量出来：一个 1,106,766 字节的打包产物，把 `const API_KEY=\"...\"` 放在中段，key 落在偏移 **553368**；`gzip -9` 之后 210262 字节（**5.26x** 压缩），解压后偏移不变；转成 base64 是 1,475,688 个字符，解码回来还是 553368；一条 `API_KEY=\"([A-Za-z0-9_-]{43})\"` 的正则直接命中。sourcemap 里还有一份原文，所以发布产物里至少有 **2 份拷贝**。压缩、编码、混淆都只是在改字节的排列，不是加密。\n\n有人会想：那我在客户端做 HMAC 签名，服务端验签。这恰好是最坏的一种：共享密钥在客户端，客户端就成了**签名机**。实测里攻击者用同一个 key 对 `{\"amount\":1,\"to\":\"attacker\"}` 签名，服务端验签通过——签名只证明「持有密钥的人签的」，而密钥已经在对方手里。另算一笔无关的账：256 bit 的密钥空间，按每秒 1e12 次猜测要 **3.67e57 年**；宇宙年龄 1.38e10 年。攻击从来不是猜，是读。\n\n防线只有一条：密钥留在服务端，客户端拿一个短期、受限、可撤销的会话。浏览器直接调第三方 API 的场景，要么走自己的后端代理（BFF），要么用厂商提供的「公开 key + 来源限制」模式——后者明确假设 key 会公开，靠 referrer 与域名限制而不是保密来兜底。代价是实打实的：每次调用多一跳（本机按 40 ms 计），多一个要运维、要限流、要防 SSRF 的服务；代理一旦被打成开放中继，所有租户一起遭殃。取舍反转在「产物不出自己的机器」时成立：后端任务、自己的 CLI，key 放环境变量没问题；一旦分发到别人机器（浏览器、APK、asar、桌面 exe），一律按公开处理，暴露后第一件事是轮换，不是改代码。",
+      "code": "// 前端无法保密：bundle 是公开静态资源。node v24 实跑：1106766 B 的产物 gzip 后 210262 B（5.26x），key 仍在偏移 553368，正则一次命中。\nconst crypto = require('crypto');\nconst zlib = require('zlib');\nconst pad = (s, n) => String(s).padEnd(n);\n\nlet seed = 7;\nconst rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };\nconst tok = () => Math.floor(rnd() * 1e9).toString(36);\nconst filler = Array.from({ length: 16000 }, (_, i) =>\n  'function ' + tok() + i + '(a,b){try{return a.' + tok() + '+b}catch(e){return null}}').join('');\n\nconst key = crypto.randomBytes(32).toString('base64url');           // 43 字符\nconst cut = Math.floor(filler.length / 2);\nconst bundle = filler.slice(0, cut) + 'const API_KEY=\"' + key + '\";' + filler.slice(cut);\nconst raw = Buffer.byteLength(bundle);\nconst gz = zlib.gzipSync(bundle, { level: 9 });\nconst srcmap = JSON.stringify({ sourcesContent: ['const API_KEY=\"' + key + '\";'] });\n\nconst inRaw = bundle.indexOf(key);\nconst b64 = Buffer.from(bundle).toString('base64');\nconst inB64 = Buffer.from(b64, 'base64').toString().indexOf(key);\nconst inGz = zlib.gunzipSync(gz).toString().indexOf(key);\nconst hit = bundle.match(/API_KEY=\"([A-Za-z0-9_-]{43})\"/)[1] === key;\n\nconsole.log(pad('bundle bytes', 18) + pad('gzip bytes', 14) + pad('ratio', 9) + 'key offset');\nconsole.log(pad(raw, 18) + pad(gz.length, 14) + pad((raw / gz.length).toFixed(2) + 'x', 9) + inRaw);\nconsole.log('base64 length ' + b64.length + ' -> decoded offset ' + inB64 + ', regex hit ' + hit);\nconsole.log('gunzip then search offset ' + inGz + ', sourcemap copy ' + (srcmap.indexOf(key) > 0));\n\nconst years = Math.pow(2, 256) / 1e12 / 31536000;\nconsole.log('');\nconsole.log('key space 2^256, 1e12 guesses/s -> ' + years.toExponential(2) + ' years');\nconsole.log('universe 1.38e10 years: brute force is not the attack, reading the file is');\n\nconst body = JSON.stringify({ amount: 1, to: 'attacker' });\nconst sig = crypto.createHmac('sha256', key).update(body).digest('hex');\nconst serverOk = crypto.timingSafeEqual(\n  crypto.createHmac('sha256', key).update(body).digest(), Buffer.from(sig, 'hex'));\nconsole.log('');\nconsole.log('attacker-signed body accepted by the server: ' + serverOk);\nconsole.log('a shared secret shipped to the client is a signing oracle, not an auth factor');\n\nconsole.log('');\nconsole.log('copies of the key in shipped artifacts: 2 (bundle + map) / 0 behind a proxy');\nconsole.log('added latency per call behind a proxy: 40 ms, and the proxy needs its own limit');",
+      "codeLang": "javascript",
+      "tips": [
+        "公开分发的客户端里没有秘密，只有常量；判断标准是「产物会不会到别人机器上」。",
+        "环境变量保护的是进程环境，不是分发包；构建期内联会把 `.env` 原样打进 bundle。",
+        "sourcemap 与 bundle 是两份拷贝，删一个不够；发布产物里搜一次 key 前缀，比通读构建配置快。",
+        "暴露之后的正确顺序是轮换、查日志、再改架构，因为扫描器不会等你发版。"
+      ],
+      "pitfalls": [
+        "以为 minify、混淆、base64 能保护密钥：一次正则就在偏移 553368 把它取出。",
+        "key 写进 `.env` 又提交进仓库，构建时再内联进 bundle，一次泄漏两个副本。",
+        "用共享密钥做前端签名：服务端验签通过，实际任何人都能自签。"
+      ]
+    },
+    {
+      "title": "日志与 URL 是权限的降级复制：能读日志的人不该拿到能写数据的密钥",
+      "body": "密钥进日志这件事，危险不在「日志被拖库」，而在**权限的降级复制**：一把能写订单的 key，被复制进了一个只有「读日志」权限的系统——支持工程师的控制台、日志 SaaS 的索引、对象存储里的备份桶、CI 的构建输出。原本要拿到写权限得先攻破 API，现在只要有一个日志读权限就够了。而日志读权限，通常是全公司发得最松的一种。\n\n一次请求走过四个写入点：access log 记 URL、retry log 记重试目标、tracing span 记 `http.target`、error log 把 URL 连同异常栈一起打出来。key 放在 query string 里，四个出口全部命中，**4 份/请求**。按每天 20 万次请求算，**800000 行/天**，留存 30 天就是 **24000000 行**带密钥的记录。URL 还会往外走：同一个地址作为 `Referer` 发给页面里的 3 个第三方脚本，也进浏览器历史与 CDN 的缓存键——这些副本都不在你的日志系统里，删不掉。\n\n最自然的补救是「上线后用 sed 洗一遍」。实测把这个过滤器只装在四个出口中的一个：另外 **3 个出口照旧写出明文**。原因是密钥不是集中在一处，而是分散在四条独立的序列化路径上，异常栈里还会再出现一次。真正有效的位置只有一个：**序列化之前**，在 logger 的 formatter 或结构化日志的 redact 字段里，把 `api_key`、`authorization`、`x-api-key` 这些字段名统一替换。\n\n替换成什么？不是空字符串，而是 **key id + HMAC 指纹**，形如 `sk_live_REDACTED[3f9a1c2b7d]`。指纹用服务端私有盐对 secret 做 HMAC-SHA256 取前 10 位，同一把 key 在四个出口得到 **1 个**相同的指纹（实测 `distinct fingerprints 1`），换一把 key 立刻不同。这样排障时仍然能回答「这 20 万行是不是同一把 key 干的」，但任何拿到日志的人都无法把它当凭据用。代价是三条：看不到原文，排障要靠 key id 反查；指纹要建索引，否则等于没留；盐轮换会让历史日志与新日志断链，得保留旧盐一段时间。取舍反转在计费与合规审计上——必须留完整 URL 时，把 key 从 query 移到 `Authorization` 头，URL 里只留 key id，两头都能满足。",
+      "code": "// 日志与 URL 是第二泄露面：key 进日志后，读日志的权限就等于 key 的权限。实跑：1 次请求落 4 份，30 天 24000000 行，只洗 1 个出口仍剩 3 份。\nconst crypto = require('crypto');\nconst pad = (s, n) => String(s).padEnd(n);\n\nconst KEY = 'sk_live_' + crypto.randomBytes(24).toString('hex');    // 55 字符\nconst SALT = crypto.randomBytes(16);                                 // 服务端私有盐\nconst fp = (k) => crypto.createHmac('sha256', SALT).update(k).digest('hex').slice(0, 10);\n\nconst url = 'https://api.example.com/v1/items?api_key=' + KEY;\nconst sinks = [\n  ['access log', 'GET ' + url + ' 200 12ms'],\n  ['retry log', 'retry 1/3 url=' + url],\n  ['span attr', 'http.target=' + url],\n  ['error log', 'TypeError: x is undefined\\n    at handler (/srv/app.js:42)\\n    url: ' + url],\n];\nconst copies = sinks.filter((row) => row[1].includes(KEY)).length;\nconsole.log(pad('sink', 14) + 'contains the key');\nfor (const row of sinks) console.log(pad(row[0], 14) + row[1].includes(KEY));\n\nconst redacted = sinks.map((row) => [row[0], row[1].split(KEY).join('sk_live_REDACTED[' + fp(KEY) + ']')]);\nconst left = redacted.filter((row) => row[1].includes(KEY)).length;\nconst ids = new Set(redacted.map((row) => (row[1].match(/REDACTED\\[([0-9a-f]{10})\\]/) || [])[1]));\nconsole.log('');\nconsole.log('copies before ' + copies + ', after ' + left + ', distinct fingerprints ' + ids.size);\n\nconst late = sinks.filter((row) => row[0] !== 'access log').filter((row) => row[1].includes(KEY)).length;\nconsole.log('filter on 1 of 4 sinks -> ' + late + ' copies still written');\n\nconst reqDay = 200000, days = 30, thirdParty = 3;\nconsole.log('');\nconsole.log('copies/day ' + reqDay * copies + ', over ' + days + ' days ' + reqDay * copies * days);\nconsole.log('each row is readable by support staff, the log SaaS and the backup bucket');\nconsole.log('Referer carries the same URL to ' + thirdParty + ' third-party hosts per page view');\nconsole.log('same key in 4 sinks -> ' + ids.size + ' fingerprint, another key differs: '\n  + (fp(KEY) !== fp(KEY + 'x')));\nconsole.log('query string also lands in the CDN cache key and the browser history');",
+      "codeLang": "javascript",
+      "tips": [
+        "脱敏要装在序列化之前；装在存储之后，等于只洗了四个出口里的一个。",
+        "日志里保留 key id 与指纹、删掉 secret：既能关联，又不可使用。",
+        "key 放 header 不放 query：query 会进 Referer、浏览器历史和 CDN 缓存键。",
+        "把 `authorization`、`api_key`、`x-api-key` 三个字段名一起列进 redact 名单，漏一个就漏一路。"
+      ],
+      "pitfalls": [
+        "用 sed 或 grep 事后清洗日志：四个出口只洗一个，实测仍有 3 份明文。",
+        "把 key 放 query string，Referer 把它带给 3 个第三方主机，日志系统之外还有副本。",
+        "脱敏时连 key id 一起删掉：出事后既定位不到是哪把 key，也无法定点吊销。"
+      ]
+    },
+    {
+      "title": "轮换是双写窗口、吊销是立即失效：两个要求冲突，只能靠 key id 拆开",
+      "body": "轮换和吊销经常被当成一件事，其实它们的目标相反。轮换要**平滑**：新 key 上线时旧 key 必须还能用一段时间，否则滚动发布中还没重载配置的实例会立刻 401。吊销要**立刻**：密钥泄露后，它每多活一秒都是可用凭据。一个要求「旧 key 继续有效」，一个要求「旧 key 马上失效」，写在同一把 key 上必然打架。\n\n把滚动发布量出来：20 个实例、每个 50 rps、部署窗口 240 秒（每 12 秒重载一个实例），全程 240000 次请求。双写窗口下旧 key 一直有效，**0 次 401**；改成「服务端从 t=0 起只认 v2」，未重载的 19 个实例全部被拒，**114000 次 401，占 47.5%**，首个 401 就出现在 t=0。这就是「先删旧再发新」的真实代价：不是报错几个，是接近一半的流量在四分钟里失败，还会带出一轮重试风暴。\n\n拆开的办法是让两件事走两条路。**正常退役**走双写窗口：新 key 先签发、同时上线，旧 key 保留一个明确的过期时间（比如 24 小时），窗口内两把都有效，窗口结束旧 key 自动失效。**安全事故**走定向吊销：按 key id 把那一把加进吊销列表，下一个请求就失效，不等 TTL。这要求 key id 是独立的、可枚举的，也要求吊销列表的传播是秒级（本地缓存加事件推送，或短 TTL 轮询）。代价是双写窗口内两把 key 都能用——泄露的那把在窗口内仍然有效，所以窗口要短，并且必须能单独吊销其中一个 id。\n\n泄露的损失可以写成一条上界：**作用域 × 速率 × 吊销延迟**。泄露到吊销 600 秒、50 rps、3 个写端点，窗口内 30000 次请求、**90000 次写**；把作用域压成只读，写操作直接归零；保留写权限但把速率压到 5 rps，同样的窗口只剩 3000 次请求、**9000 次写**。三个因子分别对应三处开关：scope 在授权时定，rate 在网关上定，吊销延迟在告警与吊销链路上定——第三项往往最长，因为发现泄露本身就要时间。",
+      "code": "// 轮换是双写窗口状态机：新 key 先上、旧 key 到期才失效；吊销必须立刻生效。实跑：立即切换拒 114000/240000 次调用（47.5%），双写窗口 0 次 401。\nconst crypto = require('crypto');\nconst pad = (s, n) => String(s).padEnd(n);\nconst sha = (b) => crypto.createHash('sha256').update(b).digest();\n\nconst INSTANCES = 20, RPS = 50, DEPLOY_S = 240, SLOT_S = DEPLOY_S / INSTANCES;\nconst v1 = crypto.randomBytes(32), v2 = crypto.randomBytes(32);\nconst ring = { v1: sha(v1), v2: sha(v2) };\nconst sign = (k, msg) => crypto.createHmac('sha256', k).update(msg).digest();\nconst keyOf = (ver) => (ver === 'v1' ? v1 : v2);\nconst verify = (ver, msg, sig) => crypto.timingSafeEqual(sign(keyOf(ver), msg), sig);\n\n// 实例 i 在第 i*SLOT_S 秒重新加载配置；之前它只会用 v1 发请求\nfunction run(acceptV1, label) {\n  let sent = 0, denied = 0, first = -1;\n  for (let t = 0; t < DEPLOY_S; t++) {\n    for (let i = 0; i < INSTANCES; i++) {\n      const ver = t >= i * SLOT_S ? 'v2' : 'v1';\n      for (let r = 0; r < RPS; r++) {\n        sent++;\n        const msg = 'order/' + sent;\n        if (ver === 'v1' && !acceptV1) { denied++; if (first < 0) first = t; continue; }\n        if (!verify(ver, msg, sign(keyOf(ver), msg))) denied++;\n      }\n    }\n  }\n  return { label, sent, denied, pct: (denied / sent * 100).toFixed(1), first };\n}\n\nconst rows = [\n  run(true, 'double write: v1 valid through the deploy'),\n  run(false, 'immediate cut: v2 only from t=0'),\n];\nconsole.log(pad('strategy', 48) + pad('requests', 10) + pad('401', 8) + 'rate');\nfor (const r of rows) console.log(pad(r.label, 48) + pad(r.sent, 10) + pad(r.denied, 8) + r.pct + '%');\nconsole.log('');\nconsole.log(INSTANCES + ' instances, ' + RPS + ' rps each, deploy ' + DEPLOY_S + ' s, ' + SLOT_S + ' s per instance');\nconsole.log('immediate cut: first 401 at t=' + rows[1].first + ' s, ' + rows[1].denied + ' calls rejected');\n\n// 泄露损失的上界 = 作用域 x 速率 x 吊销延迟\nconst delayS = 600, rate = 50, scope = 3, capped = 5;\nconsole.log('\\nleak to revoke ' + delayS + ' s, ' + rate + ' rps, scope ' + scope + ' write endpoints');\nconsole.log('requests in window ' + rate * delayS + ' -> writes ' + rate * delayS * scope);\nconsole.log('read-only key: 0 writes; ' + capped + ' rps cap: ' + capped * delayS + ' requests -> ' + capped * delayS * scope + ' writes');\nconsole.log('a key id revokes one credential; ttl expiry revokes every copy of that version');",
+      "codeLang": "javascript",
+      "tips": [
+        "新 key 先上线、旧 key 设过期时间；顺序反了就是 47.5% 的 401。",
+        "吊销走 key id 定向失效，不要等 TTL 到期；TTL 是给正常退役用的。",
+        "监控旧 key 的最后使用时间，才能判断双写窗口能不能提前关闭。",
+        "把损失上界写成公式来定优先级：先压 scope，再压 rate，最后才优化吊销链路。"
+      ],
+      "pitfalls": [
+        "轮换时先删旧 key 再发新 key：滚动发布期间 114000 次请求 401，重试把上游也打挂。",
+        "用 TTL 当吊销手段：泄露到失效的 600 秒里，按 3 个写端点算就是 90000 次写。",
+        "没有 key id、只有一长串 secret：既不能定点吊销，也无法在日志里定位是哪一把。"
+      ]
+    }
+  ]
+}

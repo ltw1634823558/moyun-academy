@@ -1,0 +1,79 @@
+{
+  "kp_id": "D8.4.019.001",
+  "sections": [
+    {
+      "title": "概念：供应链签名验证是什么、由哪几部分组成",
+      "body": "远端仓库里的一个包，从源码到装进生产要过五道手：构建机编译、制品库暂存、镜像仓库分发、依赖解析器下载、安装脚本落盘。每一道手都能把字节换掉，而使用方最终看到的只有两样东西：一个名字，一个版本号。没有签名，能做的判断只剩两个不可靠的信号——来源域名和发布说明里的哈希。TLS 只证明你连的那台服务器是真的，不证明它递过来的这份文件出自哪条流水线；发布说明和产物放在同一台被入侵的服务器上时，攻击者改产物顺手改哈希，两行字一起变，看起来仍然自洽。后果可以逐条判定：某个被接管的发布者账号发一个 1.4.4，安装方没有任何信号，因为「新版本」本来就是正常的；CI 缓存里一份预编译二进制被替换，代码评审只看到一行 `download()`，diff 里干净；构建机的环境变量被读走，之后每次构建都带同一个后门，而产物之间的哈希每次都不同，拿历史哈希比对反而显得「都变了」。签名要做的事，就是把「谁、在哪条流水线上、对哪份字节签了字」压成一段可以离线复核的字节，让前两类事故在安装那一刻停下来，第三类变成可以追责、可以举证的记录。\n\n最小构成是三个部件，缺任何一个都不成验证：签名载荷、密码学凭据、验证侧信任根与策略。载荷是一份结构化声明，核心有三块：subject（产物摘要、名字、版本）、身份声明（工作流文件、仓库、ref、issuer 这一串是谁）、时间（签署时刻与凭据有效期）。摘要把任意长度压成 32 字节，是「这份字节」的唯一把手；名字和版本回答「这份字节该占哪个位置」，两者必须一起进签名，否则「同字节换名」和「旧版顶新版」这两类替换验不出来。凭据是私钥，或由工作负载身份换来的短期证书，它回答「这段载荷是不是它自称的那个人签的」：非对称签名让任何人都能验、只有持私钥的人能签；短期证书把私钥寿命压到一次构建，代价是验证方必须能验证书链与签发者。信任根与策略是第三部分：一组被允许的身份（哪个 issuer、哪个仓库、哪种 ref 模式）、一条「这个身份能发哪些名字」的规则表、以及吊销与透明日志的状态。三者职责不重叠：载荷回答签的是什么，凭据回答谁签的、能不能伪造，策略回答这个签名在本组织算不算数。\n\n边界要划在四处。第一，签名不是加密：摘要和签名都是公开可读的，它保证「改了能发现」，不保证「别人看不到」。第二，签名不是安全扫描：一份带已知漏洞的产物可以有完美的签名，签名只证明它确实由那条流水线构建、中途没人改过字节。第三，签名不是可重复构建：同一 commit 构建两次得到不同字节（时间戳、临时路径、依赖漂移）时，两个结果各自都能有合法签名，签名不承诺「同一份源码必得同一份字节」。第四，签名有效不等于可信：任何人都能生成一对密钥给恶意包签名，验证器如果只做数学验签，攻击者自己签的包同样「验签通过」，所以判定必须落在使用方的策略上，并且默认拒绝没有列入白名单的身份。一条判据能分辨这四件事：验签只看签名与字节，策略才看名字、身份与版本，两个都过才叫可安装，缺一个都只叫「这段字节没被人改过」。\n\n最小例子可以在本机跑通。产物 `web@1.4.2` 的字节做 sha256 得到 `295b6133a815…`；发布工作流把 `{name:web, version:1.4.2, digest:295b…}` 用发布密钥做 HMAC，得到签名 `a0d9016e292df716`。装机时重算摘要、重算 HMAC、再核对名字与版本，三条都过才安装。四个场景实测：原样交付，只看摘要的 naive 与看摘要加名字版本的 strict 都放行；把字节里一个字符从 2 改成 9，摘要立刻变，两个都拒；把同一份字节改名成 `cli@1.4.2` 交付，naive 放行、strict 拒绝；把 1.4.2 的已签产物顶到请求的 1.4.3 位置，naive 放行、strict 拒绝。四格里 naive 放行 3 格，strict 只放行 1 格，差的这两格正是「签名覆盖了字节、没覆盖位置」留下的缺口。",
+      "tips": [
+        "摘要 32 字节不代表 32 字节的信任：摘要只钉住字节，名字、版本、时间要另外钉。",
+        "验证方必须自己重算摘要与签名，接受发布方递过来的「已验证」标志等于没验。",
+        "签名与策略是两道闸：只做数学验签，攻击者自签的包也能通过。"
+      ],
+      "pitfalls": [
+        "把签名当成加密或安全扫描：签名公开可读、也不检查漏洞，它只证明来源与完整性。",
+        "只验摘要不验身份与名字，于是同字节换名、旧版顶新版都能装进去。"
+      ]
+    },
+    {
+      "title": "签名钉住的是摘要与身份，「这个名字该给哪份字节」没人签",
+      "body": "先把签名真正覆盖的范围说清。载荷里被签的是三样：字节摘要、身份声明、签署时间。产物叫什么名字、属于哪个版本、该被装进哪个位置，这些字段在大多数发布流程里由仓库元数据、索引文件、锁文件或发布说明承载，它们不在签名覆盖之内。于是「验签通过」的准确含义只有一句：这份字节确实由那个身份签过，中途没被改。它不回答「这份字节是不是你要的那个包」，因为名字到摘要的映射没有签名。攻击者不需要伪造签名就能利用这段空白：把一份已签名的测试产物按正式产物的名字交付（字节相同，摘要相同，签名有效，名字不同），或者把旧版本 1.4.2 的已签产物顶到 1.4.3 的位置（摘要相同，签名有效，版本不同）。两种替换都不碰密码学，只碰映射。\n\n实测把缺口量化了：四个场景里，只比摘要的验证器放行 3 个，把名字和版本也钉进判定后只放行 1 个，多拒的两个恰好是「同字节换名」和「旧版冒充新版」。代码里 naive 判定只有一行 `digestOk`，strict 判定是 `digestOk && name === req.name && version === req.version`，差别就在这两个布尔项。为什么容易写成 naive：验证器的接口通常只拿到「字节 + 签名」，名字是调用方早就知道、以为不用再验的参数；而测试用例又天然是「正确的名字 + 正确的字节」，跑通之后没人会补一个改名用例。\n\n这样设计的代价落在发布侧：名字和版本进了签名，任何重新打包、镜像重打标签、内部代理重新压缩，都会让原签名失效，必须重签或者原样保留字节。反过来，如果制品按内容寻址（OCI 用 digest 拉取，锁文件写死 integrity 哈希），名字到摘要是同一件事，映射由 digest 本身承担，strict 校验可以退化成「摘要 + 身份」，不会多一次重签。取舍在这里反转：跨仓库、跨组织分发时，必须钉住 issuer、仓库和 ref，宁可重签；纯内部、按 digest 引用、同一信任域内构建时，多钉名字反而制造无谓的发布摩擦。",
+      "code": "// 供应链验签模型：签名钉住的字段决定它能挡住哪一步\n// 本机 node v24 实测：只看摘要放行 3/4，钉住名字+版本只放行 1/4\nconst crypto = require('node:crypto');\nconst sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');\nconst KEY = 'release-key-model';        // 演示用对称密钥；真实体系用非对称密钥 + 证书\nconst mac = (stmt) => crypto.createHmac('sha256', KEY)\n  .update(JSON.stringify(stmt)).digest('hex').slice(0, 16);\n\n// 发布工作流签出的声明：subject 写清「名字、版本、字节摘要」\nconst web142 = 'console.log(\"v1.4.2\");\\n';\nconst stmt = { name: 'web', version: '1.4.2', digest: sha256(web142) };\nconst envelope = { stmt, sig: mac(stmt) };\n\n// 两种验证器：naive 只比摘要；strict 还比「这个名字、这个版本」\nfunction verify(req, bytes, env, mode) {\n  const sigOk = mac(env.stmt) === env.sig;\n  const digestOk = sha256(bytes) === env.stmt.digest;\n  const subjectOk = mode === 'naive'\n    ? digestOk\n    : digestOk && env.stmt.name === req.name && env.stmt.version === req.version;\n  return { sigOk, digestOk, ok: sigOk && subjectOk };\n}\n\nconst cases = [\n  { name: '原样交付', req: { name: 'web', version: '1.4.2' }, bytes: web142 },\n  { name: '改 1 个字符', req: { name: 'web', version: '1.4.2' }, bytes: web142.replace('2', '9') },\n  { name: '同字节换名', req: { name: 'cli', version: '1.4.2' }, bytes: web142 },\n  { name: '旧版冒充新版', req: { name: 'web', version: '1.4.3' }, bytes: web142 },\n];\nlet naivePass = 0;\nlet strictPass = 0;\nfor (const c of cases) {\n  const n = verify(c.req, c.bytes, envelope, 'naive');\n  const s = verify(c.req, c.bytes, envelope, 'strict');\n  if (n.ok) naivePass += 1;\n  if (s.ok) strictPass += 1;\n  console.log(c.name.padEnd(14), 'digest=' + (n.digestOk ? 'same' : 'diff'),\n    'naive=' + (n.ok ? '[OK]' : '[FAIL]'), 'strict=' + (s.ok ? '[OK]' : '[FAIL]'));\n}\nconsole.log('sig=' + envelope.sig, 'subject.digest=' + stmt.digest.slice(0, 12));\nconsole.log('naive pass ' + naivePass + '/4, strict pass ' + strictPass + '/4');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "subject 里必须同时有 digest、name、version；缺 name 或 version，映射就不在签名覆盖内。",
+        "按内容寻址（digest 拉取）时映射由 digest 本身承担，可以少钉名字，但仍要钉身份。",
+        "验证器的入参应当包含「请求的名字与版本」，只传字节的接口注定只能做 naive 校验。"
+      ],
+      "pitfalls": [
+        "只比摘要（实测 4 个场景放行 3 个），把测试产物按正式名字发出去也验得过。",
+        "锁文件里只写版本范围不写 integrity 哈希，旧版顶新版时解析器照样接受。"
+      ]
+    },
+    {
+      "title": "验签通过不等于可以安装：策略层回答「这个身份有没有资格」",
+      "body": "密码学校验和发布资格是两道闸，很多人只装了一道。验签回答的是「这段载荷是不是这个公钥持有者签的」，它对签名者是谁没有偏好：攻击者自己生成一对密钥，对恶意字节签名，验签同样通过。所以第二道闸必须在密码学之后紧接着问一句：这个身份，有没有资格发布这个产物名。身份从哪来？不是「谁上传了文件」这个字段（上传账号可以被接管），而是 OIDC 身份令牌里写死的工作流文件、仓库、ref 与 issuer，这些字段由平台方签发，上传者伪造不了。\n\n实测一组 6 条签名：release 工作流签的 web 与 cli、PR 工作流签的 web、alice 签的 docs、bob 签的 web、PR 工作流签的 docs。HMAC 全部通过，6/6；按策略表过滤后只剩 3/6。被拒的三条分别是：PR 构建签的 web（ref 是 `refs/pull/812/merge`，不是 tag，没有发布资格）、个人账号 bob 签的 web（不在发布白名单）、PR 构建签的 docs（产物名对了，身份不对）。这三条如果只跑验签，全部会被当成「合法签名」装进去。代码里 `cryptoOk` 是重算 MAC，`policyOk` 是查策略表并核对 ref 前缀，两个条件用 `&&` 连起来才是安装条件。\n\n为什么要把两道闸分开，而不是让「能签的人」等于「能发的人」？因为密钥泄露和发布权是两个量级的事故。签名私钥泄露只意味着别人能签，若策略仍要求身份匹配（issuer 与 ref 都对），泄露的密钥签不出「release 工作流在 v1.4.3 tag 上」这条声明，攻击者要么去偷平台的令牌，要么去改策略表，成本和路径完全不同。代价也很实在：策略表是一份要版本化维护的配置，写窄了会把合法发布全拒——这是可用性事故，不是安全收益；写宽了等于没有第二道闸。常见的工程做法是把新策略先跑一段 dry-run，只记录「按新策略会被拒的发布」，确认没有误伤再切。\n\n取舍反转出现在单一团队、单一仓库、单一发布流水线的场景：策略退化成「只接受这一条工作流在 tag 上的签名」，几乎不需要维护；一旦要跨组织分发、或者有紧急热修通道，就必须预先登记一个 break-glass 身份并给它单独的审计日志，否则热修工单会卡在「签名身份不在白名单」上，最后被人用关闭校验的方式绕过去——那等于把两道闸一起拆了。",
+      "code": "// 第二段：密码学通过之后，身份策略决定「这个签名算不算发布资格」\n// 本机 node v24 实测：6 条签名全部通过 HMAC 校验，按策略只有 3 条可以发布\nconst crypto = require('node:crypto');\nconst KEY = 'release-key-model';\nconst mac = (who, claim) => crypto.createHmac('sha256', KEY)\n  .update(who + '|' + JSON.stringify(claim)).digest('hex').slice(0, 16);\n\n// 身份来自 OIDC 身份令牌，不是「谁上传了文件」这个字段\nconst ID = {\n  release: 'workflow:release.yml@refs/tags/v1.4.3',\n  pr: 'workflow:pr.yml@refs/pull/812/merge',\n  alice: 'user:alice@example.com',\n  bob: 'user:bob@example.com',\n};\n// 策略表：哪类身份有资格发布哪些产物名\nconst POLICY = [\n  { who: ID.release, names: ['web', 'cli'], ref: 'refs/tags/' },\n  { who: ID.alice, names: ['docs'], ref: null },\n];\nconst jobs = [\n  [ID.release, 'web'], [ID.release, 'cli'], [ID.pr, 'web'],\n  [ID.alice, 'docs'], [ID.bob, 'web'], [ID.pr, 'docs'],\n];\nconst decisions = jobs.map(([who, name]) => {\n  const claim = { name, version: '1.4.3', digest: 'a'.repeat(8) };\n  const env = { who, claim, sig: mac(who, claim) };        // 签名者签出的信封\n  const cryptoOk = mac(env.who, env.claim) === env.sig;    // 验证方重算\n  const rule = POLICY.find((p) => p.who === who && p.names.includes(name));\n  const refOk = !rule || !rule.ref || who.includes(rule.ref);\n  return { who, name, cryptoOk, policyOk: Boolean(rule) && refOk };\n});\nlet cryptoPass = 0;\nlet policyPass = 0;\nfor (const d of decisions) {\n  if (d.cryptoOk) cryptoPass += 1;\n  if (d.cryptoOk && d.policyOk) policyPass += 1;\n  console.log((d.who.split('@')[0] + '->' + d.name).padEnd(30),\n    'crypto=' + (d.cryptoOk ? '[OK]' : '[FAIL]'),\n    'policy=' + (d.policyOk ? '[OK]' : '[FAIL]'));\n}\nconsole.log('crypto pass ' + cryptoPass + '/6, policy pass ' + policyPass + '/6');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "身份取 OIDC 令牌里的 issuer/仓库/ref，不取「上传账号」这种可被接管的字段。",
+        "策略表要版本化并配 dry-run 审计，先看会误拒谁，再真正启用。",
+        "安装条件写成「验签通过且策略放行」，不要用或，也不要用「验签通过就够」。"
+      ],
+      "pitfalls": [
+        "只检查 cryptoOk（实测 6 条全过），PR 构建和个人账号签的产物会一起被装进去。",
+        "策略写得太宽（只校验 issuer 不校验 ref），tag 以外的构建也拿到了发布资格。",
+        "热修时直接关闭策略校验，事故过后忘了打开，第二道闸永久失效。"
+      ]
+    },
+    {
+      "title": "共享一把发布私钥：省一次配置，赔上追责与轮换",
+      "body": "把发布私钥共享出去，省下的是每人一份凭据的托管成本，赔掉的是两个能力：追责和轮换。模型里 6 位发布者、每人 5 个产物，共 30 份签名。共享模式下，日志里 30 条记录的 keyId 全是同一个值；按人分钥时，30 条记录分属 6 个 keyId。假设 bob 的机器被入侵：共享模式受影响 30 份、必须重签 30 份、受管密钥 1 把、可追责性 0；按人分钥只影响 5 份、重签 5 份、受管密钥 6 把、可追责性 1（能直接指出是 bob 那把 key 签的）。爆炸半径比是 6 倍，轮换窗口一个盖住 30/30 的签名，另一个只盖住 5/30。\n\n追责为什么重要：密钥泄露时，第一件要回答的事是「哪台机器、哪个环境、从什么时候开始被人用」。共享密钥把这个问题的答案抹平了——30 条记录长得一模一样，只能假设全员环境都被污染，于是吊销全量、重签全量、通知所有下游。按人分钥时，泄露的 keyId 直接指向一个账号、一台构建机、一段时间窗，另外 25 份签名继续有效，下游不需要集体停摆。最小权限也一并失效：共享一把 key，一个只该发文档的临时协作者同样能发核心包，等于把发布权从一个岗位扩散到所有拿到 secret 的人。\n\n轮换是第二笔账。共享密钥轮换只有两条路：要么新旧 key 在信任根里并存一段时间（旧 key 仍能签，等于泄露窗口延长），要么一次性吊销并全量重签（30 份签名同时失效，所有下游在重签完成前验签失败，期间发布冻结）。按人分钥时轮换是局部的：只影响这个人的 5 份，其余 25 份照常可验证，可以把轮换排进正常发布节奏。代价是按人分钥要托管 6 份凭据、维护 6 条吊销通道，还有离职交接的流程成本；更彻底的做法是用工作负载身份换短寿命证书，私钥只在一次构建内存在，代价是验证方要能验证书链、能查签发者与撤销状态。\n\n判据可以写死：一把密钥的持有者集合，应当等于「有资格发布这些产物的人」的集合；一旦这两个集合开始分叉（临时协作者、外包、轮值运维），共享就从「省事」变成「审计上无法解释」。反转场景是单人生效的小项目：只有一位发布者、产物只对内分发时，按人分钥和共享是一回事，此时的正确动作不是拆密钥，而是把密钥放进有审计的密钥管理系统，并把轮换周期写进流程。",
+      "code": "// 密钥托管模型：一把共享密钥 vs 每人一把，量出爆炸半径与轮换成本\n// 本机实测：6 位发布者 x 5 个产物 = 30 份签名；共享密钥泄露波及 30 份，按人分钥只波及 5 份\nconst publishers = ['alice', 'bob', 'carol', 'dave', 'erin', 'frank'];\nconst perPublisher = 5;\nconst artifacts = publishers.flatMap((p) =>\n  Array.from({ length: perPublisher }, (_, i) => ({ signer: p, name: 'pkg-' + i })));\n\nfunction incident(mode, compromised) {\n  // 共享模式：所有签名都由同一把 key 产生，日志里看不出是谁\n  const records = mode === 'shared'\n    ? artifacts.map((a) => ({ artifact: a.name + '@' + a.signer, keyId: 'release-key' }))\n    : artifacts.map((a) => ({ artifact: a.name + '@' + a.signer, keyId: 'key-' + a.signer }));\n  const hit = records.filter((r) => (mode === 'shared' ? true : r.keyId === 'key-' + compromised));\n  const distinctSigners = new Set(records.map((r) => r.keyId)).size;\n  return {\n    mode,\n    survive: records.length - hit.length,      // 不受影响、继续可验证的签名\n    resign: hit.length,                          // 必须重签的数量\n    keys: distinctSigners,                       // 要托管/轮换的密钥数量\n    attributable: mode === 'shared' ? 0 : 1,     // 能否指出是谁签的\n  };\n}\n\nconst shared = incident('shared', 'bob');\nconst perKey = incident('per-identity', 'bob');\nfor (const r of [shared, perKey]) {\n  console.log(r.mode.padEnd(14), 'total=30', 'survive=' + r.survive,\n    'resign=' + r.resign, 'keys=' + r.keys, 'attributable=' + r.attributable);\n}\nconsole.log('blast radius ratio ' + (shared.resign / perKey.resign) + 'x');\nconsole.log('shared rotation window touches ' + shared.resign + '/30 signatures, per-key ' + perKey.resign + '/30');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "一把密钥的持有者集合要等于有发布资格的人的集合，两者分叉就是审计漏洞。",
+        "按人分钥时轮换只影响本人那部分签名，其余签名保持可验证，发布不必冻结。",
+        "更彻底的做法是工作负载身份换短期证书，私钥生命周期压到一次构建。"
+      ],
+      "pitfalls": [
+        "把发布密钥塞进共享 CI secret（实测 30 份签名同 keyId，泄露后只能全量重签）。",
+        "共享密钥轮换时让新旧 key 长期并存，等于把泄露窗口延长到轮换周期结束。"
+      ]
+    },
+    {
+      "title": "透明日志与单调计数：挡住回滚与前缀改写，挡不住同尺寸分叉",
+      "body": "透明日志要挡的是三类攻击，它们都不破坏签名，只操纵「你能看到哪一版历史」。第一类是回滚：把旧版本 1.4.2 的已签产物顶到 1.4.3 的位置，签名是真的，只是时间错了。第二类是前缀改写：日志运营方或被入侵的制品库重写历史，把某一条换成另一条，之后所有记录重新算 hash，看上去仍是自洽的一条链。第三类是同尺寸分叉：对 A 客户展示一条链，对 B 客户展示另一条，两边各自校验都通过，谁也不知道对方看到的版本不同。\n\n模型用 hash 链加本地记忆实现前两类防护：每条记录 hash 等于上一段链头拼上本条内容再做 sha256，客户端第一次拉取时记下 size 与链头。实测 4 个检查：正常从 4 条长到 8 条，size 变大、前缀链头一致，通过；回滚到 4 条，size 小于本地记下的 8，判 `size=false` 抓住；把第 2 条内容换掉再补齐到 8 条，前缀链头对不上，判 `prefix=false` 抓住；第 9 条分叉时，两个视图的 size 都大于 8、前缀都一致，两边都被接受，只有把两个 head 摆在一起才看得出不同（实测 `f0402f04c958775d` 与 `f7444b6351b7a321`）。第四类挡不住，原因是单客户端的记忆只能为「它亲眼见过的前缀」作证，对之后新长出来的条目没有立场。\n\n补齐的办法是第二个见证者：客户端之间交换签过名的 tree head，或者由独立的 witness 定期对同一 size 的 head 做一致性比对。一旦两个 watcher 在同一个 size 上看到不同 head，就能拿出证据——这正是透明日志相对于「制品库自己保证」的价值：它把「日志运营方说了算」变成「任何一方都能举证」。代价有三笔：日志在安装路径上，日志不可用就等于发布或安装被卡住，必须设计离线缓存与最大陈旧时间；条目公开意味着私有包名、内部版本号会暴露，敏感项目要做脱敏或私有日志；验证要拉 inclusion proof，条目数增长后证明大小按对数增长，客户端还得缓存 tree head 才能做回滚判断。\n\n取舍反转在信任域内：内部制品库与构建系统在同一套权限体系下、且锁文件钉死了 integrity 哈希时，单调版本号加锁文件已经能挡住回滚，透明日志的边际收益下降；只有当产物跨组织分发、或者你要向第三方证明「我没有偷偷重发一个旧版本」时，日志才从可选项变成必需项。",
+      "code": "// 透明日志：hash 链 + 单调 size 挡回滚与前缀改写，挡不住同尺寸分叉\n// 本机 node v24 实测：4 个检查，1 个通过、2 个抓住、1 个看不出来\nconst crypto = require('node:crypto');\nconst h = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 16);\nconst payloads = ['web@1.4.0', 'cli@1.4.0', 'docs@1.4.0', 'web@1.4.1',\n  'cli@1.4.1', 'web@1.4.2', 'web@1.4.3', 'cli@1.4.3'];\nconst build = (items) => {\n  const chain = [];\n  for (let i = 0; i < items.length; i += 1) chain.push(h((chain[i - 1] || 'root') + items[i]));\n  return chain;\n};\nconst verifyView = (seen, items) => {\n  const chain = build(items);\n  return {\n    sizeOk: items.length >= seen.size,            // 回滚：size 变小\n    prefixOk: chain[seen.size - 1] === seen.head, // 前缀被改写：链头对不上\n    head: chain[chain.length - 1],\n  };\n};\n// 第 1 次拉取：size 4，把链头记在本地\nconst first = build(payloads.slice(0, 4));\nlet seen = { size: 4, head: first[3] };\n// A 正常增长：size 4 -> 8，前缀一致\nconst a = verifyView(seen, payloads);\nconsole.log('A grow  4->8  size=' + a.sizeOk + ' prefix=' + a.prefixOk,\n  a.sizeOk && a.prefixOk ? '[OK]' : '[FAIL]');\nseen = { size: 8, head: a.head };                // 客户端推进到 8\n// B 回滚攻击：日志只给 4 条旧视图\nconst b = verifyView(seen, payloads.slice(0, 4));\nconsole.log('B rollback    size=' + b.sizeOk + ' prefix=' + b.prefixOk,\n  b.sizeOk && b.prefixOk ? '[OK]' : '[FAIL]');\n// C 前缀改写：第 2 条被换掉，size 仍是 8\nconst rewritten = ['web@1.4.0', 'cli@9.9.9', 'docs@1.4.0', 'web@1.4.1',\n  'cli@1.4.1', 'web@1.4.2', 'web@1.4.3', 'cli@1.4.3'];\nconst c = verifyView(seen, rewritten);\nconsole.log('C rewrite     size=' + c.sizeOk + ' prefix=' + c.prefixOk,\n  c.sizeOk && c.prefixOk ? '[OK]' : '[FAIL]');\n// D 同尺寸分叉：两个客户端各拿到不同第 9 条，单看谁都自洽\nconst dA = verifyView(seen, payloads.concat(['web@1.5.0']));\nconst dB = verifyView(seen, payloads.concat(['web@9.9.9']));\nconsole.log('D fork  size=' + dA.sizeOk + '/' + dB.sizeOk + ' prefix=' + dA.prefixOk + '/' + dB.prefixOk,\n  'both=' + ((dA.sizeOk && dA.prefixOk && dB.sizeOk && dB.prefixOk) ? 'accepted' : 'rejected'));\nconsole.log('head A=' + dA.head + ' head B=' + dB.head, 'differ=' + (dA.head !== dB.head));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "客户端要落盘 last-seen 的 size 与链头，否则回滚攻击没有比较基准。",
+        "同尺寸分叉只能靠第二个见证者抓：交换签名的 tree head，或者比对同一 size 的 head。",
+        "离线验证要缓存 tree head 并设最大陈旧时间，日志不可用不等于可以跳过检查。"
+      ],
+      "pitfalls": [
+        "只校验 inclusion proof 不校验单调 size，回滚到旧版本时证明依然成立。",
+        "把透明日志当成「一定挡得住内鬼」：单客户端对同尺寸分叉是无感的。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,88 @@
+{
+  "kp_id": "D8.4.002.001",
+  "sections": [
+    {
+      "title": "概念：最小权限是什么、由哪几部分组成",
+      "body": "**它解决什么问题：一次凭据泄漏之后，攻击者能做的动作数等于这个主体的授权条数。** 一个中等规模的后端有 12 个服务账号、9 张表、4 个动作，什么都不做就是 12 × 9 × 4 = 432 条授权，而 26 天调用日志去重后只用到 73 条。没有最小权限，432 就是泄漏那一刻的爆炸半径：被拿走的报表账号既能 `select` 也能 `update`，能碰 `cfg` 也能碰 `pay`，一条语句就能改掉 9 张表。审计上的后果同样可判定：12 个账号对同一张表都有写权限，出现脏数据时无法回答「这是哪条职责改的」，只能说「所有服务账号都能改」。最小权限要做的事只有一句：**把「哪个主体、在什么条件下、可以对哪个资源做哪个动作」写成机器可执行的规则，并且让规则在资源侧生效**。\n\n**最小构成是四件。** 第一件是主体清单：人、服务账号、临时提权令牌，每项都要有属主和到期时间；服务账号必须单独列出来，因为它没人看着，泄漏了也不会有人察觉「今天我没登录过」。第二件是权限矩阵：行是职责（角色），列是「资源 × 动作」，格子里是允许或拒绝；粒度必须是三元组 `(主体或角色, 资源, 动作)`，写「能访问订单模块」没有任何约束力，因为它不区分 `select` 与 `delete`。第三件是判定点，要分成两半：策略决策点（PDP）算出「能不能」，策略执行点（PEP）真正拦住请求；PEP 越靠近资源越好，因为新增的调用路径不会自动继承写在入口函数里的检查。第四件是证据链：每次提权的申请人、事由、TTL、批准人、实际执行的语句，加上「最近一次使用时间」——没有最后这个字段，回收就只能靠猜。\n\n**边界划在四处。** 一、最小权限不是最小可见性：把按钮藏起来、把菜单置灰，接口照样回 200，本篇第三个实验里 3 条路径全部放行就是这个原因；可见性归 UI，权限归判定点。二、它不是零权限，也不是「尽量少」：判据是「完成职责所必需」，删到任务跑不起来不叫最小，叫不可用；删到半夜批处理失败，第二天通常会被整组权限加回来。三、它不是一次性配置，而是一条闭环——申请、授权、到期、复核、回收，少任何一环都会退化回全量授权。四、它不等于 RBAC：RBAC 是「用角色组织权限」的手段，最小权限是「授权集合该有多少」的判据；用 RBAC 一样能授出一个 432 条的超级角色。\n\n**一个最小例子。** 12 个服务账号、9 张表、4 个动作，什么都不做是 432 条。按职责收成 4 个角色、每角色 5 条，是 20 条；把 26 天里的 327 次调用按账号去重，是 73 条。三个数分别对应「该给的」「给过的」「默认的」：20 条是收权后的爆炸半径，占全量的 4.6%（20 / 432）；73 与 20 的差不是浪费，而是同一份职责被 12 个账号各记了一遍——7 个只读账号共用一个 `reader` 角色，5 条授权在日志里被记成 35 条。真正需要人逐条判断的只有 3 条：日志里出现过 3 次 `delete`，模板里一条都没有，它们来自人工救火，照日志授权就等于把一次事故固化成永久删除权。",
+      "tips": [
+        "判据是「完成职责所必需的最小集合」，不是「越少越好」：删到月末批处理失败，第二天权限会被整组加回来。",
+        "矩阵粒度必须是 `(主体, 资源, 动作)` 三元组；只写「能访问订单模块」不区分 `select` 与 `delete`，等于没约束。",
+        "PEP（执行点）要贴在资源侧，PDP（决策点）可以放远：新增的调用路径不会自动继承入口函数里的检查。",
+        "每条权限都要有属主、到期时间、最近使用时间三个字段；缺最后一项，回收只能靠猜。"
+      ],
+      "pitfalls": [
+        "最常见的误解：以为「界面上没有入口」就等于「接口不能调」——本篇实验里应用层 3 条路径全部放行，数据层 0 条放行。",
+        "把最小权限当成一次配置：真正要维护的是闭环（申请、授权、到期、复核、回收），少一环就退化回全量授权。",
+        "把 RBAC 当成最小权限本身：用角色组织权限是手段，角色照样能授出 432 条；判据是「这个集合有多小」。"
+      ]
+    },
+    {
+      "title": "按日志授权会多给 3 条 DELETE、少给 12 个组合",
+      "body": "**日志是「发生了」，不是「被授权了」。** 最省事的收权办法是把 26 天调用日志去重，直接当权限集下发。它确实能把 432 条压到 73 条，但压出来的集合同时带两类错误。**多出来的 3 条**：`cfg.delete`、`audit.delete`、`inv.delete` 各出现一次，都是值班人手工清脏数据；模板里 `delete` 的条数是 0，日志里是 3。日志无法区分「我申请过这个权限」与「我某天用过这个权限」，于是三次救火被永久写成三个账号的删除权，爆炸半径从「改数据」升级成「删数据」。**少掉的 12 个组合**：如果只取前 7 天（61 条），会漏掉 12 个 `(账号, 动作)` 组合，占 16.4%，全部来自第 25 天才发生的月末批处理 `refund.select`；按这个窗口收权上线，月末当天 12 个账号的结算任务会一起失败。\n\n**为什么会两头都错。** 采样窗口决定误差的方向：窗口短了，低频路径（月末、季度对账、灾备演练）根本没进日志；窗口长了，一次性的人工修补被当成常态。所以工程上的做法不是「用日志生成权限」，而是**用人写的角色模板当基线，再和日志求差集**：日志里有、模板里没有的，进「待审清单」（那 3 条救火 `delete`，逐条判该不该改成临时提权）；模板里有、日志里没有的，进「待确认清单」（低频但必需，确认后保留，并在注释里写清触发条件）。差集是复核工单的输入，日志本身不是答案。\n\n**粒度决定维护成本。** 12 个账号共用 4 个角色：按账号记账是 73 条，按角色记账是 20 条，同一份 `reader` 职责被 7 个账号各记 5 条。这不是数字游戏——新增一个只读账号，按账号授权要复制 5 条并逐条确认，按角色授权只加一行成员关系；审计时回答「谁能改订单」，前者要读 73 行，后者读 20 行。\n\n**什么时候该反过来。** 如果 12 个账号的职责两两不同（各自对接不同业务方、互为隔离边界），合并成角色反而制造超授：4 个角色意味着每 3 个账号共享一份权限，任何一个账号泄漏都会波及同角色的另外两个。此时正确做法是「一账号一策略 + 强制到期」，用 TTL 与复核压住漂移。代价是模板从 4 个涨到 12 个，评审成本三倍——取舍点很清楚：职责同构就合并，职责异构就拆开并加到期。",
+      "code": "// 三本账：全量矩阵 432 条 / 角色模板 20 条 / 26 天日志 73 条\n// node v24 实跑：327 次调用、12 个账号、4 个角色；7 天窗口漏 12 个组合\nconst RES = [\"orders\", \"users\", \"pay\", \"refund\", \"audit\", \"ship\", \"inv\", \"price\", \"cfg\"];\nconst ACT = [\"select\", \"insert\", \"update\", \"delete\"];\nconst hash = (s) => [...s].reduce((h, c) => (h * 131 + c.charCodeAt(0)) >>> 0, 7);\n\n// 角色模板是人按职责写的，不是从日志里抄的：4 个角色各 5 条\nconst ROLE = {\n  reader:  [\"orders.select\", \"users.select\", \"inv.select\", \"price.select\", \"ship.select\"],\n  writer:  [\"orders.select\", \"inv.select\", \"orders.insert\", \"orders.update\", \"inv.update\"],\n  settler: [\"pay.select\", \"refund.select\", \"inv.select\", \"pay.insert\", \"refund.insert\"],\n  ops:     [\"audit.select\", \"cfg.select\", \"ship.select\", \"inv.select\", \"orders.select\"],\n};\nconst ACCTS = [[\"billing\",\"settler\"],[\"ledger\",\"reader\"],[\"coupon\",\"writer\"],[\"risk\",\"reader\"],\n  [\"ops\",\"ops\"],[\"report\",\"reader\"],[\"notify\",\"reader\"],[\"auth\",\"reader\"],\n  [\"search\",\"reader\"],[\"stock\",\"writer\"],[\"settle\",\"settler\"],[\"archive\",\"ops\"]];\n\nconst log = [];\n// 26 个工作日：每个账号每天一次调用，动作从自己角色的模板里取\nfor (let d = 0; d < 26; d++) for (const [acct, role] of ACCTS)\n  log.push({ d, acct, op: ROLE[role][hash(acct + \"#\" + d) % ROLE[role].length] });\n// 月末批处理：每个账号多跑一次退款读取，只出现在第 25 天\nfor (const [acct] of ACCTS) log.push({ d: 25, acct, op: \"refund.select\" });\n// 3 次人工救火：运维手工 DELETE 脏数据，日志里与正常调用长得一模一样\nlog.push({ d: 4, acct: \"ops\", op: \"cfg.delete\" }, { d: 11, acct: \"ops\", op: \"audit.delete\" },\n         { d: 19, acct: \"archive\", op: \"inv.delete\" });\n\nconst key = (e) => e.acct + \"|\" + e.op;\nconst uniq = (rows) => new Set(rows.map(key));\nconst fullMatrix = ACCTS.length * RES.length * ACT.length;\nconst roleGrants = Object.values(ROLE).reduce((n, ops) => n + ops.length, 0);\nconst logAll = uniq(log);\nconst win7 = uniq(log.filter((e) => e.d < 7));\nconst logOps = new Set([...logAll].map((k) => k.split(\"|\")[1]));\nconst roleOps = new Set(Object.values(ROLE).flat());\nconst extra = [...logOps].filter((o) => !roleOps.has(o)).sort();\nconsole.log(\"calls=\" + log.length, \"accounts=\" + ACCTS.length, \"roles=\" + Object.keys(ROLE).length);\nconsole.log(\"full_matrix=\" + fullMatrix, \"role_grants=\" + roleGrants, \"log_grants=\" + logAll.size);\nconsole.log(\"log_extra=\" + extra.length + \" [\" + extra.join(\",\") + \"]\");\nconsole.log(\"role_ops=\" + roleOps.size, \"log_ops=\" + logOps.size);\nconsole.log(\"win7_grants=\" + win7.size, \"win7_missed=\" + (logAll.size - win7.size),\n  \"pct=\" + (100 * (logAll.size - win7.size) / logAll.size).toFixed(1) + \"%\");\nconsole.log(\"delete_in_log=\" + [...logOps].filter((o) => o.endsWith(\"delete\")).length,\n  \"delete_in_role=\" + [...roleOps].filter((o) => o.endsWith(\"delete\")).length);",
+      "codeLang": "javascript",
+      "tips": [
+        "日志与模板求差集才是工单来源：日志有而模板没有的，判它该不该走临时提权；模板有而日志没有的，确认触发条件后保留。",
+        "7 天窗口漏掉 12 个组合（16.4%），全是月末才出现的动作：低频路径必须按「触发条件」而不是「出现频率」授权。",
+        "7 个只读账号共用一个角色，5 条授权被记成 35 条（73 vs 20）：记账粒度选错，审计成本就是四倍。",
+        "清洗日志时要先剔掉救火与演练流量，否则 3 条一次性 `delete` 会被固化成永久删除权。"
+      ],
+      "pitfalls": [
+        "把「某天用过」当成「应该有」：那 3 条 `delete` 是手工清脏数据留下的，按日志授权等于把事故写成制度。",
+        "职责异构时硬套角色模板：4 个角色意味着每 3 个账号共享一份权限，一个账号泄漏就波及另外两个。",
+        "只统计调用次数不看调用者：账目按账号记是 73 条，按角色记是 20 条，两个数混着用一定算不清。"
+      ]
+    },
+    {
+      "title": "临时提权的暴露时间是次数 × TTL，8 小时 TTL 比常驻还长",
+      "body": "**临时提权买的是一个时间窗口，账要按秒算。** 常驻写权限的暴露时间是 86400 秒：一整天里任何一秒泄漏都能写。6 次按需提权、每次 TTL 900 秒，总暴露 5400 秒，是常驻的 6.3%。把「能执行多少条语句」也换算出来更直观：按每条写语句 0.4 秒算，常驻账号泄漏后一天之内能跑 216000 条，JIT 窗口内只有 13500 条。这就是「限制爆炸半径」的可量化版本——不是笼统的「更安全」，是从 216000 条降到 13500 条。\n\n**成本在等待，而且只压在高频路径上。** 每次提权的审批加下发按 42 秒算：一天 6 次写，等 252 秒，可以接受；一天 180 次读，等 7560 秒，也就是 2.1 小时，等于一个人四分之一的班被审批吃掉。所以 JIT 不该一刀切：**低频高危动作走 JIT（写、删、改配置），高频低危动作给常驻只读**，两者根本不是同一张表。反转点也算得出来：TTL 900 秒时，一天提权超过 96 次，总暴露时间就追平常驻，这时候 JIT 只剩「留痕」一个好处，等待成本却照付。\n\n**最容易翻车的是 TTL 的边界与执行位置。** 把 TTL 从 900 秒放宽到 28800 秒（8 小时，很多团队嘴上说「先这样吧」），6 次提权的总暴露变成 172800 秒，是常驻的两倍——名义上「临时」，实际上比常驻还长。另一头，服务端写 900 秒、客户端把令牌缓存 30 天，有效窗口就是 2592000 秒，是 TTL 的 2880 倍：TTL 必须是**每次请求都去校验的库字段**，不能签发时算好写进 JWT 就当数；撤销要能立刻生效（黑名单或版本号），否则「临时」只是日志里的一行字。\n\n**留痕要留到能回答三个问题。** 谁提的（主体）、为什么提（工单号与事由）、提了之后做了什么（实际语句与影响行数）；把这些拆开就是 7 个字段：主体、资源、动作、事由、TTL、批准人、影响行数。只记录「已授权」的审计在复盘时没用，因为它回答不了「这 900 秒里到底动了哪几行」。代价是每条语句多一次写入：一天 6 个窗口、每秒 2.5 条写，约多出 13500 行日志——和它换来的归因能力相比可以接受，但保留期和查询入口必须一起定，否则就只是把日志写进了没人看的地方。",
+      "code": "// 临时提权的账：暴露时间 = 提权次数 x TTL；等待成本 = 提权次数 x 审批延迟\n// node v24 实跑：常驻 86400 秒 vs JIT 5400 秒（6.3%），等待 252 秒/天\nconst DAY = 86400, TTL = 900, LAT = 42;\nconst WRITES = 6, READS = 180, STMT_MS = 400;   // 每条写语句 0.4 秒\n\nconst perm = DAY;                       // 常驻写权限：一天 24 小时都在\nconst jit = WRITES * TTL;               // 6 次提权，每次 900 秒\nconst waitW = WRITES * LAT;             // 6 x 42 秒\nconst waitR = READS * LAT;              // 180 x 42 秒\nconst stmt = (sec) => Math.floor(sec * 1000 / STMT_MS);\n\nconsole.log(\"perm_exposure=\" + perm + \"s\", \"jit_exposure=\" + jit + \"s\",\n  \"ratio=\" + (100 * jit / perm).toFixed(1) + \"%\");\nconsole.log(\"wait_writes=\" + waitW + \"s\", \"wait_reads=\" + waitR + \"s (\" + (waitR / 3600).toFixed(1) + \"h)\");\nconsole.log(\"blast_perm=\" + stmt(perm) + \" stmts\", \"blast_jit=\" + stmt(jit) + \" stmts\");\n\n// 反面：TTL 偷懒设成 8 小时，提权窗口的总和比常驻还长\nfor (const ttl of [300, 900, 3600, 28800]) {\n  const total = WRITES * ttl;\n  console.log(\"ttl=\" + ttl + \"s -> exposure=\" + total + \"s\",\n    total >= perm ? \"WORSE_THAN_PERMANENT\" : \"better\");\n}\n// 反转点：一天提权次数超过这个数，JIT 的暴露时间就不比常驻少\nconsole.log(\"breakeven_per_day=\" + Math.floor(DAY / TTL), \"reads_per_day=\" + READS);\n\n// 客户端把 token 缓存 30 天：服务端的 900 秒 TTL 形同虚设\nconst cached = 30 * DAY;\nconsole.log(\"server_ttl=\" + TTL + \"s\", \"client_cache=\" + cached + \"s\", \"effective=\" + (cached / TTL) + \"x\");",
+      "codeLang": "javascript",
+      "tips": [
+        "暴露时间按秒记：6 × 900 = 5400 秒是常驻 86400 秒的 6.3%，换成语句数就是从 216000 条降到 13500 条。",
+        "TTL 900 秒时一天提权超过 96 次，JIT 的总暴露就追平常驻，只剩留痕一个好处。",
+        "高频低危（一天 180 次读）给常驻只读：走审批要等 7560 秒，等于 2.1 小时的班被吃掉。",
+        "TTL 必须每次请求都查库：客户端缓存 30 天时，有效窗口是 TTL 的 2880 倍。"
+      ],
+      "pitfalls": [
+        "TTL 设成 8 小时「先用着」：6 次提权总暴露 172800 秒，是常驻的两倍，名义临时实际更长。",
+        "把 TTL 签发时写进 JWT 就算数：撤销要等令牌过期，事故窗口等于令牌寿命。",
+        "只记「已授权」不记实际语句：复盘时回答不了这 900 秒里动了哪几行。"
+      ]
+    },
+    {
+      "title": "应用层的检查函数只在它被调到的那条路上有效",
+      "body": "**检查函数不是防线，它只在被调到的那一刻生效。** 三条真实路径：报表服务复用订单服务的连接池去查 `pay.select`；ORM 里手写原生 SQL 走第二条路去 `pay.update`；批量任务直接拿超级账号跑 `cfg.delete`。应用层的权限检查只挂在新路由的入口函数上，于是三条路径全部放行（3/3）；数据层只给了 `orders.select` 与 `inv.select` 两条 GRANT，三条全部拒绝（0/3）。差别不在「检查写得对不对」，而在**新增一条调用路径时，资源侧默认是拒绝的，应用侧默认是放行的**——漏写检查比写错检查常见得多。\n\n**两张权限表的偏差就是攻击面。** 应用自己的 ACL 有 6 条，数据层只有 2 条，偏差 4 条（`pay.select`、`pay.update`、`pay.insert`、`cfg.select`）：界面上看不见这些入口，接口却全部放行。这就是「最小可见性」被当成「最小权限」的实测后果。判据很简单：把 UI 那一层整个删掉，还剩多少条路能到达这张表？答案必须等于矩阵里的格子树，多出来的每一条都是一次潜在的越权。\n\n**代价与反转。** 数据层的代价是跟着表结构走：一年新增 12 张表，每张补 GRANT 与迁移按 15 分钟算，是 180 分钟/年，还要接受「DDL 变更必须带授权脚本」的流程约束。它表达不了带上下文的规则——「金额大于 10000 要二次审批」这种条件，GRANT 写不出来，只能放在应用层。所以正确结构是两层：**资源侧兜底拒绝（默认关），应用侧表达上下文（什么时候开）**；反过来把上下文规则塞进资源侧，就会写成一堆视图与触发器，改一次规则要停机迁移。\n\n**还有一条被忽略的路径：连接池。** 服务以哪个数据库身份连库，决定它实际拥有什么权限。连接池里混用同一个高权账号，等于把「每个服务自己的授权」合并成一份——三条路径里的第一条走的就是这条路，日志里只留下一个服务账号，出事后无法归因。要能归因就得一服务一账号，要有爆炸半径就得一账号一组 GRANT；这两件事本来就是同一件事的两面。",
+      "code": "// 判定点越靠近资源越难绕过：3 条真实绕过路径，应用层放行 3/3，数据层 0/3\n// node v24 实跑：应用层 ACL 6 条、数据层 GRANT 2 条，偏差 4 条\nconst APP_ACL = {                     // 应用自己的权限表：跟需求一起长，没人对账\n  report_svc: [\"orders.select\", \"inv.select\", \"pay.select\", \"pay.update\", \"pay.insert\", \"cfg.select\"],\n};\nconst ROLE_GRANT = { report_svc: [\"orders.select\", \"inv.select\"] };  // 数据层只给了两条\n\nconst PATHS = [\n  { name: \"报表服务复用连接池\", op: \"pay.select\", via: \"orm\" },\n  { name: \"ORM 原生查询第二条路\", op: \"pay.update\", via: \"raw\" },\n  { name: \"批量任务用超级账号\", op: \"cfg.delete\", via: \"job\" },\n];\n// 应用层的检查函数只挂在新路由的入口上：raw 与 job 根本不经过它，\n// 不经过 = 没人拦 = 放行（fail-open 不是配置出来的，是漏出来的）\nconst appAllows = (p) => (p.via !== \"orm\" ? true : (APP_ACL.report_svc || []).includes(p.op));\nconst dbAllows = (p) => (ROLE_GRANT.report_svc || []).includes(p.op);\n\nlet appPass = 0, dbPass = 0;\nfor (const p of PATHS) {\n  const a = appAllows(p), d = dbAllows(p);\n  if (a) appPass++;\n  if (d) dbPass++;\n  console.log(p.name.padEnd(20) + \" app=\" + (a ? \"ALLOW\" : \"DENY \") + \" db=\" + (d ? \"ALLOW\" : \"DENY \"));\n}\nconsole.log(\"app_layer_pass=\" + appPass + \"/\" + PATHS.length, \"db_layer_pass=\" + dbPass + \"/\" + PATHS.length);\nconst drift = APP_ACL.report_svc.filter((o) => !ROLE_GRANT.report_svc.includes(o)).length;\nconsole.log(\"acl_grants=\" + APP_ACL.report_svc.length, \"db_grants=\" + ROLE_GRANT.report_svc.length, \"drift=\" + drift);\n\n// 代价：数据层要跟着表结构走，新增一张表就得补 GRANT 与迁移\nconst TABLES_PER_YEAR = 12, MIN_PER_MIGRATION = 15;\nconsole.log(\"dba_cost_min_per_year=\" + TABLES_PER_YEAR * MIN_PER_MIGRATION);\n// 但「金额大于 10000 要二次审批」这种带上下文的规则，GRANT 表达不了\nconsole.log(\"context_rule_db=impossible\", \"context_rule_app=possible\");",
+      "codeLang": "javascript",
+      "tips": [
+        "资源侧是默认拒绝，应用侧是默认放行：新增一条调用路径时，只有前者会自动拦住。",
+        "ACL 6 条、GRANT 2 条，偏差 4 条就是「界面看不见但接口能调」的全部清单。",
+        "两层分工：资源侧兜底拒绝，应用侧表达上下文（金额大于 10000 要二次审批），反过来写会变成一堆视图和触发器。",
+        "一服务一账号、一账号一组 GRANT：连接池共用高权账号会把 3 条路径合并成 1 个无法归因的身份。"
+      ],
+      "pitfalls": [
+        "把检查写在路由入口就以为覆盖了全部：原生 SQL 与批量任务两条路根本不经过它，实测 3/3 放行。",
+        "用界面隐藏代替接口拒绝：ACL 比 GRANT 多出的 4 条，在 UI 上全是不可见入口。",
+        "以为收紧数据层就万事大吉：带上下文的规则 GRANT 表达不了，最后还是得回到应用层。"
+      ]
+    },
+    {
+      "title": "权限只增不减：13 次止血之后，19 条 90 天没人用过",
+      "body": "**权限的默认走向是单调增加。** 起点 14 条，9 次故障「先加一条止血」、4 次需求各加一条，一年后是 27 条；其中最近 90 天用过的只有 8 条，19 条（70.4%）没有任何调用记录。这不怪谁偷懒，而是激励结构：故障中加权限是 1 分钟的事，删权限要走评审、回归、灰度，还得先证明「没人用」；于是每次复盘的动作都是「加」，而没有任何人的 KPI 是「减」。\n\n**回收必须有可判定的规则，不能靠人翻。** 三条：到期时间（临时权限默认 90 天，到期自动失效，要续就重新申请）、属主（每条权限挂一个人，离职即失效）、最近使用时间（唯一能证明「可以删」的证据）。加上「出生满 180 天且 90 天未使用即回收」这条规则，同一个 27 条的集合里能回收 13 条（48.1%），剩 14 条。被回收的 13 条恰恰最危险：没人用、没人认、但泄漏时照样能用，而且因为不在任何人的视线里，出事时连「这条为什么存在」都查不出来。\n\n**复核成本要提前算，否则规则一定执行不下去。** 剩下 14 条每季度复核一次、每条 8 分钟，一年 448 分钟（7.5 小时），这是能排进季度的量。27 条不复核的替代方案更贵：权限平均年龄 9.1 个月，意味着最早那批已经没人记得为什么存在；新人入职「照着老账号配一份」时，这 27 条会被完整复制一遍，一次复制就是一次全量授权，而且复制出来的副本还没有属主。\n\n**审计的目的不是合规，是「哪条能删」。** 只记录「授权成功」的日志回答不了这个问题；要记录的是「这条权限最近一次被使用是什么时候、被谁、用在哪条语句上」。这也是为什么最小权限和可观测性是同一件事：没有使用数据，最小权限只能靠猜，而猜出来的结果通常是「不敢删」。反过来，一旦有了使用数据，收权就从「评审会」变成「报表 + 自动回收」，争议只剩那 3 条救火权限之类真正需要人判断的个案。",
+      "code": "// 权限只会单向变多：13 次「加一条」之后，只有到期回收能把它拉回来\n// node v24 实跑：14 条 -> 27 条（19 条 90 天未用）-> 开启 180 天回收 -> 14 条\nconst START = 14;                       // 上线时的权限条数\nconst INCIDENTS = 9;                    // 9 次故障，每次都「先加权限止血」\nconst FEATURES = 4;                     // 4 次需求，各加 1 条\nconst GROWTH = INCIDENTS + FEATURES;\n\nconst grants = [];\nfor (let i = 0; i < START; i++) grants.push({ id: \"p\" + i, born: 0, usedIn90: i < 5 });\nfor (let i = 0; i < GROWTH; i++) {\n  const month = 1 + Math.floor(i * 12 / GROWTH);\n  grants.push({ id: \"p\" + (START + i), born: month, usedIn90: i < 3 });  // 只有 3 条真被用过\n}\nconst after = grants.length;\nconst unused = grants.filter((g) => !g.usedIn90).length;\nconsole.log(\"start=\" + START, \"growth=+\" + GROWTH, \"after=\" + after,\n  \"unused=\" + unused, \"unused_pct=\" + (100 * unused / after).toFixed(1) + \"%\");\n\n// 180 天回收：出生满 6 个月且在最近 90 天没被用过的，下线\nconst months = 12;\nconst revoked = [];\nfor (const g of grants) {\n  const age = months - g.born;\n  if (age >= 6 && !g.usedIn90) revoked.push(g.id);\n}\nconsole.log(\"revoked=\" + revoked.length, \"left=\" + (after - revoked.length),\n  \"cut=\" + (100 * revoked.length / after).toFixed(1) + \"%\");\n\n// 复核成本：季度复核按每条 8 分钟算\nconst review = (after - revoked.length) * 8 * 4;\nconsole.log(\"review_min_per_year=\" + review, \"review_h=\" + (review / 60).toFixed(1));\nconsole.log(\"avg_age_after=\" + (grants.reduce((s, g) => s + (months - g.born), 0) / after).toFixed(1) + \"mo\");",
+      "codeLang": "javascript",
+      "tips": [
+        "回收三条规则：到期时间、属主、最近使用时间；180 天未使用回收，27 条里能下线 13 条（48.1%）。",
+        "复核成本提前算：剩 14 条、每季度每条 8 分钟，一年 448 分钟（7.5 小时），排得进季度才执行得下去。",
+        "「先加一条止血」是故障中的最短路径，必须在复盘时补上到期时间，否则它永远留在这里。",
+        "权限平均年龄 9.1 个月时，新人「照老账号配一份」= 一次完整复制，副本还没有属主。"
+      ],
+      "pitfalls": [
+        "只加不减的默认流程：一年 27 条里 19 条（70.4%）90 天零调用，却仍然可写可删。",
+        "回收靠人翻审计日志：没有「最近使用时间」字段时，「没人用」永远只是感觉。",
+        "把到期时间设成一年：等于把回收周期拖到没人记得这条权限为什么存在的时候。"
+      ]
+    }
+  ]
+}

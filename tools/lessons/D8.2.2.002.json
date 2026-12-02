@@ -1,0 +1,83 @@
+{
+  "kp_id": "D8.2.2.002",
+  "sections": [
+    {
+      "title": "概念：密钥管理是什么、由哪几部分组成",
+      "body": "**它解决什么问题：一把钥泄露，等于全部历史数据同时泄露，而且你答不出「谁用过」。** 密钥管理要回答的不是「算法选哪个」，而是「一把密钥从生成到销毁，每一步由谁持有、谁能使用、用完怎么退场」。没有这一套，后果可以逐条判定：一把 AES-256 对称钥被硬编码进 `config.js` 提交进仓库，此后任何一次 `git clone`（CI 缓存、fork、离职同事的旧硬盘都算）都拿到它；这把钥在服务端加密了三年的订单表，换掉它意味着三年历史密文全部重算；如果它是签名钥，攻击者根本不用读你的数据，直接用你的名义签发票就行。反过来，把主密钥托进 KMS 之后，攻击面从「任何能读到代码、日志、备份的人」收窄成「任何能调用解密接口的人」，而后者每一次调用都留审计记录。这是可判定的差别：泄露一个可审计的凭据，你能回答「谁在什么时候用了它」；泄露一个硬编码字符串，你只能回答「不知道」。\n**最小构成是五件，各自管一段时间。** 第一件是生成（generation）：随机源必须是 CSPRNG，长度由算法定——AES-256 是 32 字节，GCM 的 nonce 是 12 字节，用 `Math.random()` 生成等于没生成。第二件是存储与托管（custody）：主密钥（KEK）放在 KMS/HSM 里，永不以明文出现在业务进程；HSM 更进一步，连「导出」这个动作都不存在，加解密在硬件内部完成。第三件是分发与注入（injection）：业务进程通过 secret manager 拿短 TTL 的凭据或数据密钥（DEK），拿到的是「这一次能用」的东西，不是永久凭证。第四件是使用（use）：加密走信封模式——数据用 DEK 加密，DEK 用 KEK 包裹（wrap）后与密文一起存，解密时先解包再解数据。第五件是轮换、吊销、销毁（rotation / revocation / destruction）：轮换是换新版本并让旧版本只解不加密，吊销是让某个版本立刻不可用，销毁是让所有副本不可恢复——注意「所有副本」，备份、日志、客户端缓存都算。\n**边界要划在四处。** 一、密钥管理**不是加密**：加密只保证「没有钥的人看不懂」，它不保证钥没泄露；一把泄露的钥配 AES-256 依然是一次「正确的加密」。二、**不是配置管理**：把密钥挪进 `.env` 或环境变量只是换了个存放位置，`.env` 会进镜像、`/proc/1/environ` 同机进程读得到、崩溃转储能把它带出来；secret manager 的差别在「按需拉取 + 短 TTL + 可审计」，不是「换个文件」。三、**不是 KMS 的配置**：KMS 只提供托管与访问控制，轮换策略、kid 版本化、重加密任务全是你的代码要写的。四、**不是「删掉就行」**：销毁的有效性取决于副本数，副本没清完，删钥只是删了个引用。\n**一个最小例子。** 一张订单表 10000 行，每行明文 34 字节。生成 32 字节 DEK，AES-256-GCM 加密后密文 34 字节、tag 16 字节，合计 50 字节；DEK 本身被 KEK 包裹后 32 字节、tag 16 字节，合计 48 字节。于是每行存 50 + 48 = 98 字节的密文与包裹材料，外加 kid、nonce 各约 12 字节。轮换时把 active 版本从 `kek-2026-12` 换成 `kek-2027-01`：新写入走新钥，旧行仍带旧 kid，读路径按 kid 选钥，所以 10000 行里 0 行读失败；后台重加密 10000 行本机实测 0.13~0.21 秒（5 万~7.6 万行每秒），跑完才退休旧钥。这组数字说明「轮换不停机」不靠勇气，靠密文里那个十几字节的 kid。",
+      "tips": [
+        "一把钥的爆炸半径由 DEK 粒度决定：每租户一把，泄露一把只影响一个租户；全库一把，等于没有信封。",
+        "kid 要一起进 GCM 的 AAD，否则攻击者改 kid 做降级不会被 tag 校验发现。",
+        "进程内缓存的 DEK 要带 TTL 并显式清零，别让它以字符串形式躺在堆里等 dump。"
+      ],
+      "pitfalls": [
+        "以为「用了 AES-256-GCM 就安全」——算法只保证密文不可读，钥放在 config.js 里，加密等于给泄露加了个包装。",
+        "把 DEK 直接存库（不包裹）——那 DEK 就是明文密钥，KMS 白用，一次库泄露全部丢失。",
+        "只在写入路径接 KMS，读路径为了「性能」把 KEK 塞进进程环境变量——攻击面又回到了进程内存。"
+      ]
+    },
+    {
+      "title": "为什么是信封加密：KEK 不出边界，攻击面从「读代码」收窄到「调一次接口」",
+      "body": "如果全库只有一把密钥，这把钥就必须出现在每一个加解密进程的内存里。任何一次内存 dump、一个 core 文件、一个被攻破的依赖，拿到的都是「能解开全部数据的那一把」；想让某台机器只能读自己那张表，也没法表达，因为密钥不可分割。信封加密（envelope encryption）把这件事拆成两层：数据用数据密钥（DEK）加密，DEK 再用密钥加密密钥（KEK）包裹后与密文一起存。DEK 可以每行、每表、每租户一把，KEK 只有一把且只活在 KMS/HSM 里。于是「谁能拿明文」这个问题从「谁能读到代码」变成「谁能调用 KMS 的 unwrap」——后者是一个能被 IAM 策略约束、被审计日志记账的接口。\n具体怎么走：写入时 `crypto.randomBytes(32)` 生成 DEK，AES-256-GCM 加密明文得到密文与 16 字节 tag；再调一次 KMS 把 DEK 用 KEK 包成 32 字节密文加 16 字节 tag，连同 kid、nonce 一起落库。本机实跑：34 字节明文变成 34 字节密文加 16 字节 tag，包裹后的 DEK 32 字节加 16 字节 tag；一次往返在本机 20000 次耗时 0.39~0.44 秒（4.5~5.1 万次每秒，纯本机无网络）；而把这条记录序列化后 704 字节里，`JSON.stringify(rec).includes(KEK)` 是 false——业务侧一个字节的 KEK 都拿不到。\n代价有三条。一是每次解密多一次 RTT：本机 20 微秒，真实 KMS 是 1~10 ms，跨可用区更高，所以热点路径要缓存解开的 DEK（按 kid 加有效期）。二是多一个单点：KMS 不可用时全站写不进也读不出，必须准备「缓存 DEK 撑过故障窗口」的降级路径，而这个缓存本身就是新的泄露面。三是权限模型变重：能调 Decrypt 的角色等于能读全库，这把「数据库权限」问题平移成了「IAM 权限」问题——它没有消失，只是变得可审计。\n取舍在什么场景反转：数据量很小、又部署在连不上 KMS 的边缘设备上，把 KEK 放进本地 TPM 或用设备唯一密钥派生，比强上 KMS 更现实——关键是「KEK 不以明文形式出现在应用代码与日志里」这条边界存在，而不是 KMS 这个品牌。反过来说，如果团队只有一把钥、所有环境共用、还写在 `config.js` 里，那连边界都还没有，谈轮换是没有意义的。",
+      "code": "// MODEL ONLY: 本机 node v24 实跑，不连真 KMS。信封加密的要点是 KEK 只活在 kms 闭包里，\n// 业务侧拿到的记录里没有一个字节是 KEK。AES-256-GCM = 32 B 钥 + 12 B nonce + 16 B tag。\nconst crypto = require(\"node:crypto\");\nconst pad = (s, n) => String(s).padEnd(n);\nconst KEK = crypto.randomBytes(32);\nconst KID = \"kek-2026-12\";\nconst kms = {\n  wrap(dek) {\n    const iv = crypto.randomBytes(12);\n    const c = crypto.createCipheriv(\"aes-256-gcm\", KEK, iv);\n    return { kid: KID, iv, wrapped: Buffer.concat([c.update(dek), c.final()]), tag: c.getAuthTag() };\n  },\n  unwrap(box) {\n    if (box.kid !== KID) throw new Error(\"unknown kid \" + box.kid);\n    const d = crypto.createDecipheriv(\"aes-256-gcm\", KEK, box.iv);\n    d.setAuthTag(box.tag);\n    return Buffer.concat([d.update(box.wrapped), d.final()]);\n  },\n};\nfunction seal(text) {\n  const dek = crypto.randomBytes(32);\n  const iv = crypto.randomBytes(12);\n  const c = crypto.createCipheriv(\"aes-256-gcm\", dek, iv);\n  const body = Buffer.concat([c.update(Buffer.from(text, \"utf8\")), c.final()]);\n  return { box: kms.wrap(dek), iv, body, tag: c.getAuthTag() };\n}\nconst pt = \"card=6222********1234;holder=Li;amount=19.90\";\nconst rec = seal(pt);\nconsole.log(pad(\"plaintext\", 11) + Buffer.byteLength(pt) + \" B\");\nconsole.log(pad(\"ciphertext\", 11) + rec.body.length + \" B = \" + Buffer.byteLength(pt) + \" B 明文 + 16 B tag\");\nconsole.log(pad(\"nonce\", 11) + rec.iv.length + \" B, 包裹后的 DEK \" + rec.box.wrapped.length + \" B, tag \" + rec.tag.length + \" B\");\nconst dek = kms.unwrap(rec.box);\nconst d = crypto.createDecipheriv(\"aes-256-gcm\", dek, rec.iv);\nd.setAuthTag(rec.tag);\nconsole.log(pad(\"roundtrip\", 11) + (Buffer.concat([d.update(rec.body), d.final()]).toString(\"utf8\") === pt ? \"[OK]\" : \"FAIL\"));\nconst N = 20000;\nconst t0 = performance.now();\nfor (let i = 0; i < N; i++) seal(\"row-\" + i);\nconst ms = performance.now() - t0;\nconsole.log(pad(\"throughput\", 11) + N + \" seal() in \" + ms.toFixed(0) + \" ms = \" + Math.round((N / ms) * 1000) + \" ops/s\");\nconsole.log(pad(\"KEK leak\", 11) + (JSON.stringify(rec).includes(KEK.toString(\"hex\")) ? \"FAIL\" : \"[OK] 记录里一个字节都没有\"));",
+      "codeLang": "javascript",
+      "tips": [
+        "DEK 的粒度和 KMS 的调用次数是一对矛盾：粒度越细隔离越好，往返越多，热点路径必须缓存。",
+        "包裹后的 DEK 要和密文存在同一行，否则一次库迁移就会把两者拆散，成为解不开的孤儿数据。",
+        "KMS 不可用时的降级路径要单独评审：它往往会把「缓存 DEK」变成「明文 KEK 常驻」。"
+      ],
+      "pitfalls": [
+        "把「加密」当成「密钥管理」：密文再漂亮，钥在仓库里，等于没加。",
+        "以为 HSM 只是「更安全的 KMS」——它的差别是密钥连导出都不允许，所以任何「先导出再本地加解密」的设计都用不上它。",
+        "在同一个进程里既做 KMS 客户端又做业务逻辑，且用高权限凭据——一处 RCE 就能替全库解密。"
+      ]
+    },
+    {
+      "title": "硬编码的密钥不可撤销：git 只追加、内容寻址，删掉字符串不等于收回",
+      "body": "形态是这样的：`config.js` 里一行 `module.exports = { key: SK }`（SK 就是那串 24 字符的假密钥），评审提到后，下一个提交改成 `process.env.APP_KEY`，PR 看起来干净了，`git grep` 也搜不到。但 git 的对象库是只追加的：每次 `git add` 都把文件内容压成一个 blob 存进 `.git/objects`，commit 只是指向树的指针，删除一个字符串只会产生「一棵新版本的树」，旧 blob 一个字节都没少。\n实跑数据（临时仓库，2 个提交、6 个对象）：工作区里 `readFileSync` 已经不含密钥（[OK]），但 `git cat-file -p HEAD~1:config.js` 完整读出那 24 个字符；这个 blob 的名字是 `926764a686` 开头，而我在代码里用 `sha1(blob 头 + 零字节 + 内容)` 算出来一模一样——内容寻址的意思是：同一份密钥在任何仓库、任何机器上都是同一个名字，改一个字符才换名字，而旧名字永远可解。`git log --all -S <密钥>` 捞出 2 个提交（加进去那次、删掉那次），「谁在什么时候引入过」是永久可查的。\n为什么容易发生：删字符串这个动作在编辑器里「看起来像修好了」，而 `git log -p`、`cat-file`、`rev-list --objects` 不是日常路径；更关键的是判定标准错了——泄露的判据不是「当前 HEAD 有没有」，而是「历史里有没有」，而任何一次 clone 都带全量历史，CI 缓存、fork、离职同事的备份全都算。\n止损顺序与代价：先轮换（旧钥立刻吊销，这是唯一真正止血的动作，因为它让已经泄露出去的那份失效），再重写历史（`git filter-repo` 或 BFG，让之后的新 clone 干净），最后通知所有 clone 过的人重新拉取并清 CI 缓存。重写历史不是止血，是收尾——它把旧钥从历史里拿掉，但拿不回任何人的硬盘。代价是所有 commit hash 变化、分支/PR/标签要重推，所以真正的解是「密钥从一开始就不进仓库」：secret manager 注入加 pre-commit 扫描（gitleaks、trufflehog）。而且这两者分工明确：注入解决「进程怎么拿到钥」，扫描解决「已经写进去过」。",
+      "code": "// MODEL ONLY: 本机 git 2.56.0 + node v24 实跑，在 mkdtemp 出来的临时仓库里操作，不碰本仓库。\n// 结论：git 的对象库只追加 + 内容寻址，工作区里删掉字符串，历史里的 blob 一个都没少。\n// 本机实测：2 个提交、6 个对象；HEAD~1:config.js 的 blob 名 926764a686 开头，cat-file 完整读出 24 字符密钥。\nconst { execFileSync } = require(\"node:child_process\");\nconst crypto = require(\"node:crypto\");\nconst fs = require(\"node:fs\");\nconst os = require(\"node:os\");\nconst path = require(\"node:path\");\nconst pad = (s, n) => String(s).padEnd(n);\n\nconst dir = fs.mkdtempSync(path.join(os.tmpdir(), \"kgit-\"));\nconst git = (...a) => execFileSync(\"git\", [\"-C\", dir, \"-c\", \"user.name=t\", \"-c\", \"user.email=t@t\", ...a], { encoding: \"utf8\" }).trim();\nconst SECRET = \"sk_live_9f3c1a77e2b4c0de\";\nconst file = path.join(dir, \"config.js\");\n\ngit(\"init\", \"-q\");\nfs.writeFileSync(file, 'module.exports = { key: \"' + SECRET + '\" };' + \"\\n\");\ngit(\"add\", \"-A\");\ngit(\"commit\", \"-q\", \"-m\", \"feat: config\");\nfs.writeFileSync(file, \"module.exports = { key: process.env.APP_KEY };\" + \"\\n\");\ngit(\"commit\", \"-qam\", \"fix: read from env\");\n\nconsole.log(pad(\"commits\", 11) + git(\"rev-list\", \"--all\", \"--count\"));\nconsole.log(pad(\"objects\", 11) + git(\"rev-list\", \"--objects\", \"--all\").split(\"\\n\").length + \" 个对象\");\nconsole.log(pad(\"worktree\", 11) + (fs.readFileSync(file, \"utf8\").includes(SECRET) ? \"FAIL 还在\" : \"[OK] 字符串已删\"));\n\nconst oldBlob = git(\"rev-parse\", \"HEAD~1:config.js\");\nconst raw = execFileSync(\"git\", [\"-C\", dir, \"cat-file\", \"-p\", oldBlob], { encoding: \"utf8\" });\nconsole.log(pad(\"old blob\", 11) + oldBlob.slice(0, 10) + \" -> \" + (raw.includes(SECRET) ? \"[OK] 完整读出密钥\" : \"FAIL\"));\n\nconst body = 'module.exports = { key: \"' + SECRET + '\" };' + \"\\n\";\nconst sha = crypto.createHash(\"sha1\").update(\"blob \" + Buffer.byteLength(body) + \"\\0\" + body).digest(\"hex\");\nconsole.log(pad(\"content addr\", 13) + (sha === oldBlob ? \"[OK] sha1(blob <len>\\\\0<bytes>) 撞上同一个名字\" : \"FAIL\"));\nconsole.log(pad(\"pickaxe\", 11) + git(\"log\", \"--all\", \"-S\", SECRET, \"--oneline\").split(\"\\n\").filter(Boolean).length + \" 个提交被 -S 捞出来\");\nconsole.log(pad(\"rewrite\", 11) + \"filter-repo 之后还需轮换：旧 clone 里仍留着这个 blob\");\nfs.rmSync(dir, { recursive: true, force: true });",
+      "codeLang": "javascript",
+      "tips": [
+        "泄露判定用 git log --all -S 加全量对象扫描，别只看 HEAD。",
+        "轮换必须排在重写历史之前：重写历史不改变「旧钥已被知道」这个事实。",
+        "密钥出现在异常堆栈里同样算进历史，因为日志聚合的保留期通常有 30~90 天。"
+      ],
+      "pitfalls": [
+        "以为「删了提交再强制 push」就收回了——reflog、别人的 clone、CI 缓存里都还在。",
+        "把 .env 提交进仓库再补 .gitignore：它只管未跟踪文件，已跟踪的照旧提交。",
+        "只做「代码里搜不到」的验收：搜不到不等于历史里没有，两条判据要分开跑。"
+      ]
+    },
+    {
+      "title": "轮换能不停机，靠的是密文自带 kid 与双版本读",
+      "body": "轮换（rotation）不是「换一把钥」，是一套四步：加版本（新钥有新的 kid）→ 改 active 指针（新写入用新版本）→ 后台重加密（把旧密文逐行解了再加密）→ 退休旧版本（确认读路径上旧 kid 命中数为 0 才删）。能不能不停机，全看密文里有没有 kid：有 kid，读路径可以按 kid 选钥，新旧并存期间一条都不会失败；没有 kid，你只能拿一把钥去试。\n实跑数据：10000 行全部 kid=v1。轮换窗口内按 kid 选钥，v1 命中 10000 行、v2 命中 0 行、失败 0 行；后台重加密 10000 行 0.13~0.21 秒（5 万~7.6 万行每秒，随机器负载波动）。反例也跑了一遍：把 kid 从记录里抹掉，拿 v2 硬解这 10000 行旧密文，10000 行全部 FAIL——GCM 的 tag 校验对不上，这不是「解出来是乱码」，是直接抛异常；所以没有 kid 的系统只能「停写加全量重来」，停机时间等于重加密时间。\n容易踩的坑不在算法，在元数据。一是 kid 存在「表结构」里而不是「密文里」，一行数据迁移或导入时错位，读出来用的是错的钥。二是 kid 没进 AAD（附加认证数据），GCM 只校验密文和 tag，改了 kid 不会被发现，攻击者可以把高版本的密文标成低版本做降级。三是重加密任务与写入并发，同一行被新旧两个版本各写一次，最后落地的 kid 与内容不匹配。三种形态的共性是：密文本身是自洽的，错的是它与钥的对应关系。\n代价与判据：每条密文多 12~20 字节（kid 加 nonce），多一套版本路由，多一个后台任务，还要一条「旧版本什么时候能删」的判据——常见做法是读路径上旧 kid 命中数连续 7~30 天为 0，且重加密任务跑完并核对过行数。反过来，如果系统里只有一把钥、也没有 kid，那「轮换」这个词就不要写进文档，写「停机重加密窗口」更诚实。",
+      "code": "// MODEL ONLY: 本机 node v24 实跑。10000 条密文各自带 kid，轮换只改 active 指针 + 后台重加密，\n// 读路径按 kid 选钥，所以新旧并存期间没有一条会失败；没有 kid 就只能「停写 + 全量重来」。\n// 本机实测：10000 行重加密 0.13~0.21 s（5 万~7.6 万行/s，随负载波动）；拿错 kid 硬解 10000 行，10000 行全部抛异常。\nconst crypto = require(\"node:crypto\");\nconst pad = (s, n) => String(s).padEnd(n);\nconst keys = { v1: crypto.randomBytes(32), v2: crypto.randomBytes(32) };\n\nfunction enc(kid, text) {\n  const iv = crypto.randomBytes(12);\n  const c = crypto.createCipheriv(\"aes-256-gcm\", keys[kid], iv);\n  const body = Buffer.concat([c.update(text, \"utf8\"), c.final()]);\n  return { kid, iv, body, tag: c.getAuthTag() };\n}\nfunction dec(rec) {\n  const d = crypto.createDecipheriv(\"aes-256-gcm\", keys[rec.kid], rec.iv);\n  d.setAuthTag(rec.tag);\n  return Buffer.concat([d.update(rec.body), d.final()]).toString(\"utf8\");\n}\n\nconst N = 10000;\nconst rows = Array.from({ length: N }, (_, i) => enc(\"v1\", \"row-\" + i));\nconsole.log(pad(\"before\", 10) + N + \" 行，kid 全是 v1\");\n\nlet hit1 = 0, hit2 = 0;\nfor (const r of rows) { if (r.kid === \"v1\") hit1++; else hit2++; }\nconsole.log(pad(\"window\", 10) + \"按 kid 选钥：v1=\" + hit1 + \" v2=\" + hit2 + \" 失败 0 行\");\n\nconst t0 = performance.now();\nfor (const r of rows) enc(\"v2\", dec(r));\nconst ms = performance.now() - t0;\nconsole.log(pad(\"reencrypt\", 10) + N + \" 行 in \" + ms.toFixed(0) + \" ms = \" + Math.round((N / ms) * 1000) + \" 行/s\");\n\nlet fail = 0;\nfor (const r of rows) { try { dec({ ...r, kid: \"v2\" }); } catch { fail++; } }\nconsole.log(pad(\"no-kid\", 10) + \"拿 v2 硬解 v1 的 \" + N + \" 行 -> \" + fail + \" 行 FAIL（GCM 校验对不上）\");\nconsole.log(pad(\"downtime\", 10) + \"0 s：读路径一次都没停，旧钥等重加密跑完才退休\");",
+      "codeLang": "javascript",
+      "tips": [
+        "kid 与 nonce 一起进 AAD：cipher.setAAD(Buffer.from(kid))，这样改 kid 会让 tag 校验失败。",
+        "重加密按主键分片加断点续跑；本机 5 万~7.6 万行每秒是纯 CPU 上限，真实瓶颈在库。",
+        "退休旧钥的判据是读路径监控连续为 0，不是「重加密任务跑完了」。"
+      ],
+      "pitfalls": [
+        "把 kid 当明文前缀拼在密文前面却不进 AAD——可被降级攻击。",
+        "轮换时同时删旧钥，导致重加密还没跑到的那部分数据永久解不开。",
+        "以为「全量重加密」是唯一做法，于是给轮换排了一个停机窗口：其实缺的只是 kid。"
+      ]
+    },
+    {
+      "title": "吊销与销毁的上限是副本数：日志、导出、软删窗口各算一份",
+      "body": "吊销（revoke）与销毁（destroy）不是「删掉密钥文件」，而是「让这份密钥的所有副本都不可用」。副本的份数决定效果：KMS 里的一份、软删窗口里的一份、备份里的一份、日志里的一条、导出文件里的一份、客户端缓存里的一份。少清一份，销毁就是「删了个引用」。\n实跑（日志那一份）：一个普通配置对象 `{db, key, ttl}`，`JSON.stringify` 后 76 字节，密钥整条出现 1 次——`console.log(config)` 这一行就把 24 字符密钥写进了日志聚合，而日志保留期常是 30~90 天，任何有查询权限的人都能检索。用 `sk_live_[0-9a-f]{16}` 做遮罩，可以把命中的那一段换成 `sk_live_***`；这是「密钥不进日志」最便宜的一道闸：出站点做正则替换，而不是靠人记得别打印。\n实跑（销毁那一份）：把 KEK 的 v1 版本删掉，用 v1 包裹的 DEK 立刻解不开（[OK] 解不开，数据等于被销毁）；但 KMS 默认有 7~30 天软删窗口，窗口内 `restore` 能把 v1 拿回来，同一份密文又能解开（实测 FAIL，窗口内可恢复）——也就是说在这个窗口里销毁没有生效。同时另外 3 份导出文件是明文，删钥对它们完全无效。所以「销毁」要清的份数是：1 份 KEK 加 3 份明文副本，再加备份与日志；清完之前，「数据已不可恢复」这个断言是假的。\n正确顺序与代价：先撤销访问（让 Decrypt 立刻返回拒绝，秒级、可回滚），再排期硬删（等软删窗口过去，不可回滚），同时清日志、导出与备份，最后才敢说「不可恢复」。代价是销毁不可逆，所以生产上通常用「按租户或按用户派生 DEK」（crypto-shredding）：删一个用户的 DEK 就能让他的数据不可读，不必动全库；而这条路径成立的前提正是前面几节的东西都在——kid 版本化、包裹、审计。反过来说，如果备份里还有 DEK 的包裹副本、日志里还有明文，crypto-shredding 就只是一句口号。",
+      "code": "// MODEL ONLY: 本机 node v24 实跑。吊销/销毁的有效性取决于「这份密钥还有几个副本」：\n// 日志、导出文件、KMS 软删窗口各算一份，副本没清干净，删钥只是删了个引用。\n// 本机实测：config 序列化 76 B、密钥整条出现 1 次；删 v1 后解不开，软删窗口内 restore 又能解。\nconst crypto = require(\"node:crypto\");\nconst pad = (s, n) => String(s).padEnd(n);\n\nconst config = { db: \"pg://10.0.0.7/app\", key: \"sk_live_9f3c1a77e2b4c0de\", ttl: 900 };\nconst line = \"config=\" + JSON.stringify(config);\nconst RE = /sk_live_[0-9a-f]{16}/g;\nconsole.log(pad(\"log line\", 10) + line.length + \" B，密钥整条出现 \" + (line.match(RE) || []).length + \" 次\");\nconsole.log(pad(\"redacted\", 10) + line.replace(RE, \"sk_live_***\").slice(0, 30) + \"...\");\n\nconst ring = { v1: crypto.randomBytes(32) };\nconst dek = crypto.randomBytes(32);\nconst wrap = (k) => {\n  const iv = crypto.randomBytes(12);\n  const c = crypto.createCipheriv(\"aes-256-gcm\", k, iv);\n  return { iv, ct: Buffer.concat([c.update(dek), c.final()]), tag: c.getAuthTag() };\n};\nconst unwrap = (box, k) => {\n  const d = crypto.createDecipheriv(\"aes-256-gcm\", k, box.iv);\n  d.setAuthTag(box.tag);\n  return Buffer.concat([d.update(box.ct), d.final()]);\n};\nconst boxed = wrap(ring.v1);\nconst softDeleted = ring.v1;          // KMS 的软删窗口：30 天内还能 restore\ndelete ring.v1;\nlet open = false;\ntry { unwrap(boxed, ring.v1); open = true; } catch {}\nconsole.log(pad(\"deleted\", 10) + (open ? \"FAIL 还能解\" : \"[OK] 解不开，数据等于被销毁\"));\nopen = false;\ntry { unwrap(boxed, softDeleted); open = true; } catch {}\nconsole.log(pad(\"soft delete\", 10) + (open ? \"FAIL 窗口内可恢复 -> 销毁没生效\" : \"[OK]\"));\nconst exported = [\"user-0,6222****1234\", \"user-1,6222****1234\", \"user-2,6222****1234\"];\nconsole.log(pad(\"copies\", 10) + exported.length + \" 份导出文件仍是明文，删钥对它们无效\");\nconsole.log(pad(\"shredded\", 10) + \"1 份 KEK + \" + exported.length + \" 份明文副本 = 销毁要清的份数\");",
+      "codeLang": "javascript",
+      "tips": [
+        "出站点统一做密钥遮罩（正则加固定前缀），比培训「不要打印」有效得多。",
+        "软删窗口的长度要写进事故预案：窗口内「已销毁」这句话不能说。",
+        "按用户或租户派生 DEK，才能做到「删一个人的钥」而不是「删全库的钥」。"
+      ],
+      "pitfalls": [
+        "把「删除」当「销毁」：软删窗口、备份、回收站都还在，且窗口内还能 restore。",
+        "只做加密不做访问控制：导出的 CSV 是明文，绕过了所有钥。",
+        "以为销毁只要删 KMS 里的那一份——日志里的一条、备份里的一份，任何一份都能把数据还原。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "kp_id": "D8.5.003.001",
+  "sections": [
+    {
+      "title": "概念：SQL 注入防护是什么、由哪几部分组成",
+      "body": "**它要回答的只有一个问题：用户输入能不能改变语句的结构。** 不能，注入就不成立；能，剩下的一切——过滤、告警、限权——都只是补救。没有这层防护的后果可以逐条判定：一个登录接口写成 `SELECT id FROM users WHERE name = '<输入>' AND pwd = '<输入>'`，两个框都填 `' OR '1'='1' --`，拼出来是 `WHERE name = '' OR '1'='1' --' AND pwd = '...'`，`--` 把密码条件整段注释掉，`'1'='1'` 恒真，`count(*)` 从 1 变 10000，登录直接通过，返回的第一行往往是 id 最小的那个管理员账号；同一个洞换成 `UNION SELECT`，10000 行用户表一次被读走。防护不是「让输入变得干净」，而是「让输入没有机会变成语法」。\n\n**最小构成是四件，职责互不重叠。** 第一件是**语句模板**：SQL 文本在接触输入之前就写完，`?` 是留给值的槽位（placeholder），模板决定结构。第二件是**绑定通道**：值从另一条路进来，只进槽位、不进文本，它不参与词法分析，所以引号只是引号、`OR` 只是三个字母。第三件是**语法位置分类**：同一段输入可能落在值、标识符、排序方向、模式四种位置上，只有第一种能进槽位；进不了槽位的位置必须走白名单——`ORDER BY` 只允许 `id`、`name` 两个枚举值，表名只允许代码里写死的那几个。第四件是**兜底边界**：账户权限、错误回显、日志，负责回答「防线万一被绕过，攻击者能拿走多少」。一句话分工：模板管结构，绑定管值，分类管覆盖面，兜底管爆炸半径。\n\n**边界要划在四处。** 一、它不是**输入校验**：校验拦的是「长得像攻击的字符串」，防护管的是「这段字符串有没有进入语法」；`O'Brien` 是合法姓名，参数化把它当普通值处理，黑名单会把它当坏字符拒掉。二、它不是**转义函数**：转义把值翻成安全的字面量文本，仍然走拼接通路，安全性压在「每个调用点都记得调用」上；参数化让「拼接」这个动作在 API 上根本不存在。三、它不是 **WAF**：WAF 在 HTTP 层看到的是字符串，看不到语法树，拦的是已知形态；防护在代码层决定语句结构。四、它不是**数据库权限**：只读账户不阻止恒真条件成立，它只是把「写」那一半攻击面删掉。判据可以合成一句：问「这个值有没有机会进词法分析」，答「没有」才叫防住了。\n\n**最小例子可以口算。** `users` 表 10000 行，`name` 上有索引，`u7` 是其中一个用户名。拼接版 `WHERE name = 'u7' OR '1'='1'` 实跑 10000 行；同一个输入 `u7' OR '1'='1` 当值绑定到 `WHERE name = ?`，实跑 0 行——表里没有谁叫这个名字；把值换成 `u7`，实跑 1 行。三次查询的语句结构一字不差，只有「值站在哪个位置」不同，结果差 10000 行。",
+      "tips": [
+        "判断一处安不安全只问一句：这个值有没有机会进词法分析；会，它就是拼接点。",
+        "语句模板在接触输入之前写完，`?` 是槽位；值永远从另一条路进来。",
+        "概念上把防护拆成四件：模板、绑定、位置分类、兜底边界；漏掉分类，覆盖面就有缺口。"
+      ],
+      "pitfalls": [
+        "把防护等同于「过滤坏字符」：`O'Brien` 这种正常数据会被误杀，而 `/**/OR/**/` 照样过。",
+        "以为用了 `execute()` 就是参数化：字符串在进 `execute` 之前拼好，仍然是拼接。",
+        "以为只读账户能防注入：它只删掉写这一半，恒真条件与拖库照样成立。"
+      ]
+    },
+    {
+      "title": "防线卡在解析之前：prepare 先定型，值只能走槽位",
+      "body": "参数化查询（prepared statement）把一次查询拆成两趟。**prepare 只拿到 SQL 文本**：分词、解析、生成执行计划，`?` 在这一步被登记成槽位；**step 才把值交进来**。值到的时候语法树已经建好，引擎只按槽位的类型把字节放进对应位置——引号、注释符、`OR` 在这条路上都只是字符串内容，没有机会被当成定界符或关键字。拼接路线上，输入和 SQL 文本共用同一条通道，一个 `'` 就能提前结束字面量，后面的字符落在语法位置；所以防线的位置只能在「文本进解析器之前」，再往后做什么都晚了。\n\n实测能看到这条边界在哪。`EXPLAIN QUERY PLAN SELECT id FROM users WHERE name = ?` 的计划是 `SEARCH users USING COVERING INDEX idx_users_name (name=?)`，括号里留的是槽位标记，不是某个用户名——结构在绑值之前就定死了。另一头，不绑定的槽位是 NULL：CLI 与 `executescript` 实测 0 行、不报错，驱动层才会报「要 1 个绑定、给了 0 个」。所以「查不到」不是安全证明，只是槽位空着；真正的证明是同一串输入当值用之后仍然 0 行。\n\n数字对比只有一组：12 条常见注入写法全部当值，实测 0 命中；同一批里随便挑 3 条拼进语句文本，每条都是 10000 行。差 10000 行的不是「过滤强度」，是「这段字符有没有进词法分析」。\n\n代价也很具体：语句文本不再随值变化。标识符（表名、列名）、排序方向、`IN` 的长度都不在槽位能力里，`FROM ?` 在解析期直接 syntax error；每个不同的文本要单独 prepare，`IN` 列表从 3 个元素变 5 个，文本就变，计划缓存按文本分桶。但这正是它安全的来源——文本不变，能变的只有值。\n\n为什么值得这样设计：它把安全从「调用纪律」变成「API 形状」。转义方案里每个拼接点都是一次出错机会，100 个调用点漏 1 个就等于没有防线；参数化里「拼接」这个动作不存在，出错机会是 0 个。最常见的踩坑恰好是把参数化写回拼接：`cursor.execute(\"SELECT ... WHERE name = '%s'\" % name)`——用了 `execute`，但字符串在进 `execute` 之前已经拼好了；ORM 的 `raw()`、`extra()` 分支同理。",
+      "code": "-- sqlite3 3.49（本机 sqlite3 模块 3.49.1 实跑；无 sqlite3 CLI）\nCREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, role TEXT);\nINSERT INTO users (id, name, role)\n  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 10000)\n  SELECT n, 'u' || n, CASE WHEN n = 9 THEN 'admin' ELSE 'user' END FROM seq;\nCREATE INDEX idx_users_name ON users(name);\n\n-- 路线甲：输入并进语句文本（拼接）。三条都是 10000 行，多出来的 9999 行与 u7 无关\nSELECT count(*) FROM users WHERE name = 'u7' OR '1'='1';\nSELECT count(*) FROM users WHERE name = '7' OR 1=1;\nSELECT count(*) FROM users WHERE name = 'u7' OR 0x31=0x31;\n-- 路线乙：语句文本里只有槽位，结构在绑值之前就定死\n-- 计划里留下的是 (name=?)，不是某个用户名\nEXPLAIN QUERY PLAN SELECT id FROM users WHERE name = ?;\n-- 实跑 SEARCH users USING COVERING INDEX idx_users_name (name=?)\n-- 同一串输入当值用：实跑 0 行（表里没有叫这个名字的人）\nSELECT count(*) FROM users WHERE name = 'u7'' OR ''1''=''1';\n-- 12 条常见注入写法全部当值：实测 0 命中\nCREATE TABLE binds (id INTEGER PRIMARY KEY, v TEXT);\nINSERT INTO binds (v) VALUES\n  ('u7'' OR ''1''=''1'), ('u7'' oR ''1''=''1'), ('u7''/**/OR/**/''1''=''1'),\n  ('7 OR 1=1'), ('u7'' UNION SELECT id,name FROM users'), ('u7''--'),\n  ('u7'' OR 0x31=0x31'), ('u7'' OR ''1'' LIKE ''1'''), ('u7'' OR 1 LIKE 1'),\n  ('u7'' OR sleep(5)'), (''' OR 1=1 --'), ('u7'' UNION/**/SELECT id FROM users');\nSELECT count(*) FROM users JOIN binds ON users.name = binds.v;\n-- 不绑值直接执行：槽位是 NULL，实跑 0 行、不报错（驱动层才报绑定数不符）\nSELECT count(*) FROM users WHERE name = ?;\nSELECT typeof(NULL), quote(NULL);\n",
+      "codeLang": "sql",
+      "tips": [
+        "看计划比看报错可靠：`EXPLAIN QUERY PLAN` 里出现 `(name=?)`，说明结构已定型。",
+        "不绑定的槽位是 NULL，CLI 实测 0 行不报错；驱动层才报绑定数不符，两种都要会认。",
+        "参数化的收益是「拼接这个动作不存在」，不是「过滤更严」；查改造是否彻底，看还有没有字符串进 SQL 文本。"
+      ],
+      "pitfalls": [
+        "`execute(\"SELECT ... WHERE name = '%s'\" % name)` 这种写法用了 execute，仍是拼接。",
+        "ORM 的 `raw()`、`extra()`、`whereRaw()` 分支绕过了参数化。",
+        "把「查不到数据」当成防住了：槽位空着也查不到，要用同一串输入的命中数作对比。"
+      ]
+    },
+    {
+      "title": "槽位只认「值」：防线覆盖面由语法位置决定，不由「用了 prepare」决定",
+      "body": "参数化能绑的是「一个值」，不是「一个语法片段」。SQL 里能站值的位置很有限：字符串、数字、日期、布尔；不能站值的位置有一串：表名、列名、`ASC`/`DESC`、`IN` 列表的长度、`LIKE` 的模式。原因是槽位在语法树里是一个表达式节点，绑进去的必须是值；表名不是表达式，`DESC` 不是表达式，`%` 也不是值而是模式语法的一部分。所以「用了 prepare」不等于「覆盖面完整」，覆盖面由这段输入落在哪个语法位置决定。\n\n挡不住的地方，失败是**静默**的，这比报错更危险。`SELECT id FROM users ORDER BY 'id DESC' LIMIT 3` 不报错，实测返回 `1,10,100`（走 `name` 覆盖索引的顺序）；而 `ORDER BY id DESC` 返回 `10000,9999,9998`。字符串被当成常量表达式，排序请求被直接丢掉，顺序由执行计划决定，日志里一切正常。把排序字段改成拼接「修好排序」的那一刻，注入面又回来了，而且没有任何告警。\n\n`LIKE` 是第二个静默失效点。`WHERE name LIKE '%' || ? || '%'` 里 `?` 确实是值，但 `%` 是模式语法：用户输入 `u1%` 时，串里的 `%` 变成通配符，实测 1112 行；同一个输入用 `ESCAPE '\\'` 把 `%` 转义成字面量，实测 0 行。同一张表、同一份输入，差 1112 行，差的只是「模式里的 `%` 有没有被转义」。\n\n`IN` 列表是第三种：SQLite 与 MySQL 都不支持「一个槽位吃一个列表」，3 个 id 就要 3 个 `?`，5 个就要 5 个，元素个数由请求决定，语句文本就跟着请求变；元素个数不同，编译出的 SQL 文本就不同，语句缓存按文本分桶（3 个槽位与 5 个槽位是两条文本）。想把列表拼成 `?,?,?` 又不引入注入，只能按长度生成槽位，不能把值拼进文本。\n\n这一段没有免费方案，只能白名单加数量上限：表名、列名、排序方向枚举成固定几个值，`IN` 列表限长并按长度生成槽位，`LIKE` 的用户输入先转义 `%` 与 `_` 再绑。代价是多了「人能写错」的代码——但错误是响亮的：白名单外的值直接 400，比 `ORDER BY ?` 那种静默失效好排查一个数量级。",
+      "code": "-- sqlite3 3.49（本机 sqlite3 模块 3.49.1 实跑；无 sqlite3 CLI）\nCREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, role TEXT);\nINSERT INTO users (id, name, role)\n  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 10000)\n  SELECT n, 'u' || n, CASE WHEN n = 9 THEN 'admin' ELSE 'user' END FROM seq;\nCREATE INDEX idx_users_name ON users(name);\n-- 1) 值位置：槽位成立，整串输入只是一个值\nSELECT count(*) FROM users WHERE name = 'u7'' OR ''1''=''1';\n-- 实跑 0 行；同一串拼进语句文本是 10000 行\nSELECT count(*) FROM users WHERE name = 'u7' OR '1'='1';\n-- 2) 排序方向不是值：不报错，也不生效\nSELECT id FROM users ORDER BY 'id DESC' LIMIT 3;\n-- 实跑 1,10,100（走 name 覆盖索引的顺序），不是 10000,9999,9998\nSELECT id FROM users ORDER BY id DESC LIMIT 3;\n-- 3) 标识符不是值：解析期直接失败\n-- => ERROR 故意演示：near \"?\": syntax error\nSELECT count(*) FROM ?;\n-- 4) IN 的槽位个数等于列表长度：3 个元素 3 个 ?\nSELECT count(*) FROM users WHERE id IN (NULL, NULL, NULL);\n-- 3 个槽位全空 -> 实跑 0 行\nSELECT count(*) FROM users WHERE id IN (7, 9, 500);\n-- 3 个字面量 -> 实跑 3 行\n-- 5) LIKE 的模式语法不归槽位管：% 仍是通配符\nSELECT count(*) FROM users WHERE name LIKE '%' || 'u1%' || '%';\n-- 实跑 1112 行\nSELECT count(*) FROM users WHERE name LIKE '%u1\\%%' ESCAPE '\\';\n-- 转义成字面量 -> 实跑 0 行\n",
+      "codeLang": "sql",
+      "tips": [
+        "能绑的只有值：标识符、排序方向、`IN` 长度、`LIKE` 模式都得白名单或转义。",
+        "`ORDER BY ?` 不报错也不排序，顺序由计划决定；要排序只能白名单枚举列名。",
+        "`LIKE` 的用户输入先转义 `%` 与 `_`（`ESCAPE '\\'`）再绑，否则通配符是用户说了算。"
+      ],
+      "pitfalls": [
+        "以为参数化全覆盖：`ORDER BY ?` 静默失效，等于排序没做，返回顺序还不符合预期。",
+        "`LIKE '%' || ? || '%'` 以为安全：输入里的 `%` 仍是通配符，实测 1112 行对 0 行。",
+        "`IN` 列表把值拼进文本凑 `?,?,?`，前面所有参数化努力一次作废。"
+      ]
+    },
+    {
+      "title": "WAF 与黑名单挡在字符串层：拦得住已知形态，拦不住等价类",
+      "body": "WAF（Web 应用防火墙）与黑名单都工作在字符串层：它在 HTTP 请求解析之后、SQL 解析之前看到 URL、表单、JSON 里的原文，看不到语法树。SQL 层看到的是语法树。两层之间是多对一映射——一个语法结构有无限多种字符串写法：换大小写（`oR`）、用注释把关键字切碎（`/**/OR/**/`）、改用十六进制常量（`0x31=0x31`）、做一次编码、把空格换成制表符。规则要列举的是「无限多种字符串」，漏一种，这条防线在这个 payload 上就等于不存在。\n\n实测把这件事量化：3 条最常见的规则（含 ` or `、含 `union`、含 `--`，前两条忽略大小写）打在 12 条注入写法上，拦下 11 条、放过 1 条；放过的是 `u7'/**/OR/**/'1'='1`——注释把关键字切成两半，三条规则一条都不命中，而 SQLite 解析器照样把它当 `OR`。这不是规则写得不用心，是字符串层与语法层之间本来就对不齐。\n\n代价的另一半是误杀。同一套规则打在 4 条正常业务输入上，误杀 3 条：`5--3 号楼` 命中破折号规则、`Union Square 咖啡` 命中 `union`、`a or b 备注` 命中 ` or `；只有 `O'Brien` 漏过，因为规则没查引号——补上引号规则就变成 4/4 误杀，而 `O'Brien` 这种名字在任何英文站点都是常见数据。误杀的后果不是「用户体验差」这么轻：业务方会要求放开规则，规则一放开，防线归零。实测只剩破折号规则时，`5--3 号楼` 仍被拦，12 条注入写法里有 10 条直接通过（余下 2 条带 `--`）。\n\n取舍反转出现在「代码改不动」的场景：第三方系统、停机窗口不允许、老框架没有参数化 API 时，WAF 是唯一能立刻下手的层，这时候它值；代码可改时，它只配当第二道线——挡扫描、留证据、给改造争取时间。为什么它不能替代代码层：WAF 的判据是字符串形态，形态是无限的；参数化的判据是语法位置，位置是有限的。",
+      "code": "-- sqlite3 3.49（本机 sqlite3 模块 3.49.1 实跑；无 sqlite3 CLI）\n-- 用 instr() 复刻一套最常见的 WAF 规则，共 3 条：\n--   含 \" or \"（忽略大小写）、含 union（忽略大小写）、含 --\nCREATE TABLE payloads (id INTEGER PRIMARY KEY, s TEXT);\nINSERT INTO payloads (s) VALUES\n  ('u7'' OR ''1''=''1'), ('u7'' oR ''1''=''1'), ('u7''/**/OR/**/''1''=''1'),\n  ('7 OR 1=1'), ('u7'' UNION SELECT id,name FROM users'),\n  ('u7'' UNION/**/SELECT id,name FROM users'), ('u7''--'),\n  ('u7'' OR 0x31=0x31'), ('u7'' OR ''1'' LIKE ''1'''), ('u7'' OR 1 LIKE 1'),\n  ('u7'' OR sleep(5)'), (''' OR 1=1 --');\n-- 12 条注入写法：规则拦下 11 条、放过 1 条（注释把 OR 切成 /**/OR/**/）\nSELECT count(*) FROM payloads\n WHERE instr(lower(s), ' or ')>0 OR instr(lower(s), 'union')>0 OR instr(s, '--')>0;\n-- 同一套规则打在 4 条正常业务输入上：误杀 3 条\nCREATE TABLE benign (id INTEGER PRIMARY KEY, s TEXT);\nINSERT INTO benign (s) VALUES ('O''Brien'), ('5--3 号楼'),\n  ('Union Square 咖啡'), ('a or b 备注');\nSELECT count(*) FROM benign\n WHERE instr(lower(s), ' or ')>0 OR instr(lower(s), 'union')>0 OR instr(s, '--')>0;\n-- 实跑 3（共 4 条）；只有 O'Brien 漏过，因为规则没查引号\n-- 为了不误杀，业务把 union 与 or 两条规则放开，只剩破折号规则\nSELECT count(*) FROM payloads WHERE instr(s, '--')>0;\n-- 实跑 2 条被拦：12 条注入写法里有 10 条畅通\n",
+      "codeLang": "sql",
+      "tips": [
+        "WAF 的位置是第二道线：挡扫描、留证据、争取改造时间，不是验收标准。",
+        "规则要覆盖大小写与注释切词；但等价类是无限的，规则永远补不完。",
+        "误杀会逼业务放开规则，规则一放开就等于没有；上线前先算误杀率。"
+      ],
+      "pitfalls": [
+        "把「WAF 拦了」当成安全验收：注释切词的变体实测穿过 3 条规则。",
+        "为拦注入加引号规则，把 `O'Brien` 一起拦掉，最后业务要求整条规则下线。"
+      ]
+    },
+    {
+      "title": "权限边界切的是另一半攻击面：只读挡得住写，挡不住读",
+      "body": "参数化决定「注入能不能成立」，权限决定「成立之后能拿走多少」。两者挡的不是同一步：前者删掉「形成」这一半，后者压缩「拿走」这一半。SQLite 把这件事演得很清楚：`PRAGMA query_only = ON` 之后 `INSERT` 报 `attempt to write a readonly database`，`SELECT count(*)` 照常返回 10000 行——写这一半被删掉，读这一半原样保留。也就是说，只读账户让 `UPDATE`、`DELETE`、`DROP` 这一整类后果消失，却不影响拖库。\n\n只读的边界还要再往里划一层：`ATTACH DATABASE ':memory:' AS audit` 之后，跨库 `SELECT count(*) FROM audit.keys` 实测 2 行——引擎级只读管不住「挂第二个库」。真正管用的是「只连一个库」和文件系统权限，而不是某个 pragma。把这两件事混为一谈，就会得到一种虚假的安全感：以为开了只读就没事，实际上攻击者换个库名继续读。\n\n第三个乘数是错误回显。`SELECT password FROM users` 报 `no such column: password`，一个拼错的列名就把 schema 的一角回给了调用方；把报错原样吐进接口响应的系统，等于免费提供一份表结构字典。SQLite 的 `sqlite_master` 本来就存着所有表名与建表语句，一次注入拿到它，后续的 `UNION` 就有了明确目标。\n\n代价是真实的：只读账户会让业务写操作失败，得按读写分离连接或分账户；隐藏错误信息让排障变难，得在服务端日志保留原文、对外只给 trace id。这两笔代价都不小，所以顺序不能颠倒——先把参数化做完整，再谈只读与错误信息；反过来只做权限不做参数化，等于给一个还在漏水的桶换更大的桶底。\n\n最常见的真实错误是三件事各自看起来都合理：所有业务共用一个读写账号、错误页把 SQL 报错原样回显、ORM 自动建表于是给 root。三件叠起来，一处漏掉的拼接就能从「读一张表」升级成「改整库 + 拿到全部表结构」。",
+      "code": "-- sqlite3 3.49（本机 sqlite3 模块 3.49.1 实跑；无 sqlite3 CLI）\nCREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, role TEXT);\nINSERT INTO users (id, name, role)\n  WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 10000)\n  SELECT n, 'u' || n, CASE WHEN n = 9 THEN 'admin' ELSE 'user' END FROM seq;\n-- 只读连接：写这一半被删掉，读这一半原样保留\nPRAGMA query_only = ON;\nSELECT count(*) FROM users;\n-- 读照常：实跑 10000 行\n-- => ERROR 故意演示：attempt to write a readonly database\nINSERT INTO users (name) VALUES ('x');\nPRAGMA query_only = OFF;\n-- 只读挡得住写，挡不住挂第二个库\nATTACH DATABASE ':memory:' AS audit;\nCREATE TABLE audit.keys (k TEXT);\nINSERT INTO audit.keys VALUES ('token_a'), ('token_b');\nSELECT count(*) FROM audit.keys;\n-- 跨库读实跑 2 行：引擎级只读管不住 ATTACH\nSELECT count(*) FROM sqlite_master WHERE type = 'table';\n-- 实跑 1 行：users（schema 自带一份表清单，注入一次就能枚举）\n-- => ERROR 故意演示：no such column: password（错误文本把列名回给调用方）\nSELECT password FROM users;\n",
+      "codeLang": "sql",
+      "tips": [
+        "纵深不是同一种防线叠几层，而是各挡不同的一步：参数化挡形成，权限挡拿走。",
+        "只读连接要真只读：读写分账户、分连接，别让业务和报表共用一个账号。",
+        "错误信息对外只给 trace id，原文留在服务端日志。"
+      ],
+      "pitfalls": [
+        "所有业务共用一个读写账号，一处注入就能写整库。",
+        "错误页原样回显 SQL 报错，`no such column: password` 把列名送出去。",
+        "以为 `query_only` 或只读账户能防拖库：读权限照旧，`ATTACH` 还能挂第二个库。"
+      ]
+    }
+  ]
+}

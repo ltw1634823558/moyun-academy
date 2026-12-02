@@ -1,0 +1,88 @@
+{
+  "kp_id": "D8.4.016.001",
+  "sections": [
+    {
+      "title": "概念：重放攻击防御是什么、由哪几部分组成",
+      "body": "**它要拦住的不是「假请求」，而是「真的请求被发第二遍」。** 签名、HMAC、mTLS 证明的都是同一条：这条报文由持有密钥的一方发出、路上没被改过；它们对「这条报文以前来没来过」一个字都没说。攻击者不需要密钥，只要拿到一次合法流量——浏览器恶意扩展读到的请求体、被入侵的反向代理留下的访问日志、TLS 卸载设备上的明文、甚至用户自己点了一次「重发」——就能把同一份字节再发一遍，服务端每次验签都通过。后果是可判定的：转账 100 元的请求重放 4 次，验签 5/5 通过、账上扣 500；发券接口重放 20 次，券库存从 100 掉到 80；短信校验接口被重放，同一组验证码被试探 20 次而风控只记 1 次。判据只有一条：同一个 nonce（一次性随机数，一条请求一个值）在服务端被接受或被执行了两次以上。\n\n**最小构成是四件，缺一件防线就不闭合。** 第一件是唯一标识 nonce：由客户端生成，128 位随机或 UUIDv4，不能是自增明文 id——可预测就等于可构造，可构造就等于攻击者能自己造出一批「合法」请求把表灌满。它的职责是把「同一件事的第二次到达」和「另一件事」分开。第二件是时效：请求带 ts（或服务端下发的一次性票据的失效时刻），服务端用自己的时钟算 |now − ts| ≤ 窗口。它的职责不是「让请求更快过期」，而是「让登记簿可以安全丢弃」——没有时效，去重表必须永久保留每一条 nonce，备份里一份三年前的请求永远有效。第三件是服务端登记簿：一张 (nonce → 过期时刻) 的表，写入必须原子（Redis SETNX、INSERT ... ON CONFLICT DO NOTHING），读取必须全局（多实例看同一张表）。它的职责是回答「这个 nonce 我见过没有」，而且必须只能回答一次。第四件是校验顺序与覆盖范围：先验签、再验时效、最后原子写表；签名要覆盖 nonce、ts 和全部业务字段。顺序错了，伪造签名的垃圾也能写表；覆盖漏了，攻击者可以在保持签名有效的前提下改掉被漏掉的那个字段。四件里唯一能省的是第二件——前提是登记簿永久保留，那份存储账单在第五节。\n\n**边界要划在四处。** 一、不是签名：签名给的是来源与完整性，2020-01-01T00:00:00Z 的报文今天验签照样通过，防重放要的是新鲜度。二、不是幂等：幂等的语义是「重复执行结果一致」，它真的会执行第二次（或返回第一次的结果缓存），防重放是第二次直接拒绝、不执行；两者可以叠在同一个 key 上，但把「幂等」当成「防重放」，会在「同 key 不同 payload」时放行一个改了金额的请求。三、不是 TLS/HTTPS：TLS 管链路上的窃听与篡改，重放既可以发生在 TLS 会话内部（客户端被控），也可以发生在 TLS 卸载之后的内网。四、不是 CSRF token：CSRF token 防的是「别的站点替你发请求」，同一个 token 在会话内可以重复使用，它天生不是一次性的。\n\n**一个最小例子。** 支付接口，窗口 300 秒，登记簿 TTL 600 秒；攻击者在 t=0 抓到 R1（nonce=42，ts=0，amount=100）。t=0 首次到达：时效差 0 秒、表里没有 42、写入后放行，余额 1000 → 900。t=30 重放：表命中，409。t=90 重放：409。t=240 重放：409，4 次到达只扣 1 次。把 TTL 单独改成 60 秒、窗口不动：t=0 写入、过期时刻 60；t=30 仍命中 → 409；t=90 条目已被清扫 → 又放行一次，余额 800；t=240 第三次放行，余额 700。同一份逻辑只改一个数字，防线从「4 次拦 3 次」变成「4 次只拦 1 次」——这就是第二节要展开的包含关系。",
+      "tips": [
+        "nonce 必须进签名，且由客户端用真随机生成：可预测的 nonce 等于让攻击者自己造合法请求。",
+        "时效检查要用服务端时钟，窗口按「最大允许漂移 × 2 + 处理延迟」估，不要照抄 300 秒。",
+        "判定「重放」的是登记簿，不是时间戳：时间戳只负责让登记簿可以安全丢弃。",
+        "写接口优先，读接口可以只记录不拒绝——把去重预算花在有资金后果的路径上。"
+      ],
+      "pitfalls": [
+        "以为「加了签名就防重放」——签名只证明来源，10 次原样重发会 10 次验签通过。",
+        "以为时间戳能替代登记簿——同一秒内的高频请求时间戳相同，无法区分。",
+        "把 nonce 表做成永久保留（不设 TTL），存储随请求量线性增长且永不回收。"
+      ]
+    },
+    {
+      "title": "机制一：窗口与 TTL 是两把尺子，TTL 短于窗口防线就漏",
+      "body": "窗口（W）是一次请求被允许的新鲜期，TTL 是登记簿里那条记录活多久，两者不是同一个数字，而且必须满足 **TTL ≥ W + 最大时钟偏差 + 处理延迟**。原因很直白：时效检查在 TTL 之后失效。窗口 300 秒、TTL 60 秒时，一条在第 0 秒写入的 nonce 在第 60 秒被清扫，可它的 ts 仍然落在 300 秒窗口内——第 90 秒重放，时效检查过、登记簿里没有，于是第二次扣款。实测：同一串到达时刻 [0, 30, 90, 240]，TTL 600 秒时判定是 ACCEPT / REPLAY / REPLAY / REPLAY（4 次拦 3 次），TTL 压到 60 秒后变成 ACCEPT / REPLAY / ACCEPT / ACCEPT（4 次只拦 1 次）。两个参数分别写在应用配置和缓存过期常量里，谁都不觉得它们该联动，这是这个错误最常见的成因。\n\n窗口本身是连续可调量，不是「越短越安全」。短窗口表小，但要求客户端时钟准：手机休眠唤醒、NTP 失步、容器时钟漂移都会让 |now − ts| 偏大，窗口 60 秒会把漂移 90 秒的正常用户全部拒成 STALE，且这类误杀在日志里和攻击长得一样。宽窗口容错好，代价线性落在表上：稳态条目数 = QPS × TTL，按一条 96 字节（32 字节 nonce + 过期时刻 + 哈希表开销）算，TTL 600 秒时 QPS 500 是 30 万条 27.5 MB、QPS 5000 是 300 万条 274.7 MB、QPS 20000 是 1200 万条 1098.6 MB。这就是「窗口每放宽一倍，内存跟着翻一倍」的账。\n\n取舍在什么场景反转？当客户端时钟完全不可信（IoT 设备、老安卓、用户手动改时间），不要用客户端写的 ts 做时效判据，改成服务端签发的短期票据：nonce 里带签发时刻并由服务端签名，窗口按「距签发」算，客户端改不了。另一个反转点是只读接口：查询余额被重放只浪费一次 CPU，没有资金后果，可以只做采样记录、不做拒绝——把去重预算留给写操作。",
+      "code": "// MODEL ONLY: 单进程内的 nonce 登记簿 + 时间窗口，无网络、无签名算法。\n// 本机实测（node v24）：窗口 300s、TTL 600s 时 4 次同 nonce 到达 -> 1 放行 3 拒绝；\n// TTL 降到 60s 后，第 90s 与第 240s 的重放又被放行，放行数从 1 变 3。\nconst WINDOW = 300;                  // 允许的 |now - ts| 上限（秒）\nconst BYTES = 96;                    // 一个条目：32B nonce + 过期时刻 + 哈希表开销\nconst MB = 1048576;\nconst pad = (s, n) => String(s).padEnd(n);\n\nfunction run(ttl, arrivals) {\n  const table = new Map();           // nonce -> 过期时刻\n  const out = [];\n  for (const [now, nonce, ts] of arrivals) {\n    for (const [k, exp] of table) if (exp <= now) table.delete(k);   // 清扫过期\n    if (Math.abs(now - ts) > WINDOW) { out.push(\"STALE\"); continue; }\n    if (table.has(nonce)) { out.push(\"REPLAY\"); continue; }\n    table.set(nonce, now + ttl);\n    out.push(\"ACCEPT\");\n  }\n  return out;\n}\n\nconst A = [[0, \"42\", 0], [30, \"42\", 0], [90, \"42\", 0], [240, \"42\", 0]];\nfor (const ttl of [600, 60]) {\n  const r = run(ttl, A);\n  const acc = r.filter(x => x === \"ACCEPT\").length;\n  console.log(pad(\"TTL=\" + ttl + \"s\", 9), \"放行\", acc, \"/\", r.length, \"->\", r.join(\" \"));\n}\n\nfor (const qps of [500, 5000, 20000]) {\n  const n = qps * 600;               // 稳态条目 = QPS × TTL\n  console.log(pad(\"QPS \" + qps, 11), \"稳态条目\", String(n).padStart(9),\n              \"表内存\", (n * BYTES / MB).toFixed(1) + \" MB\");\n}\n",
+      "codeLang": "javascript",
+      "tips": [
+        "TTL 至少等于窗口加最大时钟偏差，且两个值必须写在同一处配置、一起改。",
+        "窗口越宽内存越大，按 QPS × TTL × 96 字节先算一遍再定。",
+        "客户端时钟不可信时，改用服务端签发的短期票据，别信客户端写的 ts。",
+        "只读接口可以放宽窗口，写接口不要放宽——同一个窗口值不该全站复用。"
+      ],
+      "pitfalls": [
+        "TTL 配得比窗口短：窗口 300 秒、TTL 60 秒，第 90 秒的重放照样通过（实测 4 次拦 1 次）。",
+        "签名只覆盖 body，ts 与 nonce 在 header 里没签，改一个字段就能无限重放（实测 10/10 通过）。",
+        "把窗口当成「越短越安全」，压到 60 秒后时钟漂移的正常用户全被误杀成 STALE。"
+      ]
+    },
+    {
+      "title": "机制二：签名覆盖哪些字段，攻击者就能改哪些字段",
+      "body": "一条请求有五个字段 user、action、amount、nonce、ts。签名覆盖其中哪几个，攻击者就能随便改剩下的那几个——覆盖范围不是「尽量多签」，而是「攻击者能改的集合」的定义。实测：只签 user/action/amount 三个字段时，nonce 与 ts 在签名之外，攻击者每次换一个 nonce 并把 ts 改成当前时刻，10 次重放全部 ACCEPT（一份抓包变形出 2²=4 种仍验签通过的变体，实际用不完）；把五个字段全签进去，同样 10 次重放只剩 1 次 ACCEPT，其余 5 次 REPLAY、4 次 STALE（ts 固定在 0，第 360 秒起超窗）。差别不在算法强度，只在签名串拼了哪几个字段。\n\n顺序是第二个开关：**先验签、再验时效、最后原子写表**。反过来「先写表后验签」会让攻击者用不花成本的垃圾请求占表：表容量 100 格时，100 条随机 nonce 的伪造签名请求就能灌满，之后带真签名的请求全部被判 BUSY——一次拒绝服务，攻击者连密钥都不需要。实测输出就是「垃圾占表 100 格 → 真请求判定 BUSY」。先验签时，垃圾在第一步被丢掉，占不到一格。\n\n第三个细节是写入的原子性：has() 与 set() 分成两步，两个并发实例会同时读到「不存在」，然后各写一次、各自放行，账上扣两次。SETNX 或带唯一约束的 INSERT 把这两步合成一步，才能保证「同一个 nonce 只有一个赢家」。这一点常被忽略，因为单线程测试永远复现不出来，压测一旦并发上来就变成偶发的双花——而且日志里两条请求都「正常」。\n\n还有一处容易漏签：HTTP 头。签名串若按「body 里的业务字段」拼，后来加进 header 的 ts、nonce、tenant、幂等键天然不在覆盖范围内，签名照样通过，字段却可被任意替换。做法是把协议头也纳入规范化字符串（method + path + sorted headers + body hash），任何参与判定的字段都必须出现在签名里。",
+      "code": "// MODEL ONLY: 5 字段请求 + 覆签位掩码 + 去重表容量。签名用字符串拼接代替 HMAC，只数通过次数。\n// 本机实测（node v24）：只签 3/5 字段时，10 次重放全部 ACCEPT；签满 5/5 后 10 次里只 1 次 ACCEPT。\n// 先写表后验签：100 条垃圾就能占满 100 格的表，之后的真请求全被判 BUSY。\nconst FIELDS = [\"user\", \"action\", \"amount\", \"nonce\", \"ts\"];\nconst WINDOW = 300;\nconst sign = (o, cover) => cover.map(f => f + \"=\" + o[f]).join(\"&\");\n\nfunction attempt(req, now, cover, table) {\n  if (req.sig !== sign(req, cover)) return \"BADSIG\";\n  if (Math.abs(now - req.ts) > WINDOW) return \"STALE\";\n  if (table.has(req.nonce)) return \"REPLAY\";\n  table.set(req.nonce, now + 600);\n  return \"ACCEPT\";\n}\n\nfor (const cover of [[\"user\", \"action\", \"amount\"], FIELDS]) {\n  const free = FIELDS.filter(f => !cover.includes(f));\n  const table = new Map();\n  const base = { user: \"u1\", action: \"pay\", amount: 100, nonce: \"42\", ts: 0 };\n  base.sig = sign(base, cover);\n  const seq = [];\n  for (let i = 0; i < 10; i++) {\n    const now = i * 60;\n    // 攻击者只能改「没被签名覆盖」的字段；全签时原样重发\n    const req = cover.includes(\"ts\") ? { ...base } : { ...base, ts: now, nonce: \"42\" + i };\n    seq.push(attempt(req, now, cover, table));\n  }\n  console.log(\"覆盖 \" + cover.length + \"/5\", \"可改\", free.join(\",\") || \"-\",\n              \"| 10 次:\", seq.join(\" \"));\n}\n\n// 顺序：先查表/写表、后验签 —— 伪造签名的垃圾也能占表\nconst CAP = 100;\nconst badTable = new Map();\nlet filled = 0;\nfor (let i = 0; i < 100; i++) {\n  if (badTable.size >= CAP) break;\n  badTable.set(\"junk\" + i, 1);          // 没验签就写\n  filled++;\n}\nconst real = badTable.size >= CAP ? \"BUSY\" : \"ACCEPT\";\nconsole.log(\"先写表后验签: 垃圾占表\", filled, \"格 -> 真请求判定\", real);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "签名串要包含 method、path、排序后的关键头与 body 哈希，任何参与判定的字段都不能留在签名外。",
+        "先验签再写表：伪造签名的垃圾请求不该占用一格去重表。",
+        "去重写入用 SETNX / INSERT ON CONFLICT，不要拆成 has 再 set。",
+        "自增明文 id 不能当 nonce：可预测、可构造，攻击者能预占表。"
+      ],
+      "pitfalls": [
+        "签名串只拼业务字段，后加的 header 字段天生在覆盖范围外。",
+        "先写表后验签，100 条垃圾请求占满 100 格表，真请求被判 BUSY。",
+        "以为「验签通过 = 可以执行」，漏掉 nonce 查重这一步，等于只做了真实性校验。"
+      ]
+    },
+    {
+      "title": "机制三：去重状态放在哪个进程，决定拦截率是 1 还是实例数",
+      "body": "去重表放在哪个进程，直接决定拦截率。3 个实例、同一 nonce 重放 12 次、负载均衡轮询：每个实例各自一份内存 Map 时放行 3 次——每个实例第一次见到都认为「没见过」，第 4 次开始才被拒；换成共享存储上的原子 SETNX，放行 1 次，其余 11 次全拒。也就是说本地表把拦截率从 11/12 打到 9/12，漏掉的恰好等于实例数：扩容到 30 个实例就漏 30 次。更隐蔽的是滚动发布：新旧实例各一份表，一次重放能同时命中两代。\n\n共享之后还有写入方式。has() 与 set() 两步的写法，在两个并发请求下实测放行 2 次（两次读都发生在写之前），原子 SETNX 只放行 1 次。这不是理论问题：网关重试、客户端超时重试、消息队列至少一次投递，都会天然制造「同一 nonce 几乎同时到达两次」的场景。\n\n代价有两块，都要提前算。第一块是延迟：每个写请求多一次去重存储往返，同机房 0.4 毫秒、跨可用区 1.2 毫秒量级，P99 会跟着涨；对 5000 QPS 的写接口，这是每秒 5000 次额外的存储操作。第二块是可用性：去重存储挂了怎么办？fail-open（放行但不记录）等于这段时间防线归零，fail-close（一律拒绝）等于全站写接口 503。可判定的选择依据是接口风险而不是全局策略：支付、发券、提现走 fail-close；浏览、搜索、日志上报走 fail-open，并且 fail-open 必须打点告警，否则就是静默降级。\n\n最后一条边界：命中 nonce 不等于「必须返回错误」。弱网下客户端超时重试会带同一个 nonce，如果一律 409，用户看到的是「支付失败」而钱可能已经扣了。正确做法是把首次响应按 nonce 缓存一段时间，命中时返回第一次的结果（200 + 相同 body），只有 payload 与首次不一致才回 409。拒绝与幂等返回，是两种不同的语义。",
+      "code": "// MODEL ONLY: 3 个实例、12 次同 nonce 重放；去重表分本地/共享，写入分先查后写/原子。\n// 本机实测（node v24）：本地 Map 放行 3 次、共享 SETNX 放行 1 次；\n// 两次并发「先查后写」放行 2 次，原子 SETNX 放行 1 次。\nconst N = 3, REPLAY = 12, NONCE = \"42\";\n\nfunction localMaps() {                 // 每个实例各自一份 Map\n  const maps = Array.from({ length: N }, () => new Map());\n  let acc = 0;\n  for (let i = 0; i < REPLAY; i++) {\n    const m = maps[i % N];             // 负载均衡轮询\n    if (m.has(NONCE)) continue;\n    m.set(NONCE, true);\n    acc++;\n  }\n  return acc;\n}\n\nfunction sharedNx() {                  // 共享存储上的原子 SETNX\n  const t = new Map();\n  let acc = 0;\n  for (let i = 0; i < REPLAY; i++) {\n    if (t.has(NONCE)) continue;        // SETNX 成功才算放行\n    t.set(NONCE, true);\n    acc++;\n  }\n  return acc;\n}\n\nfunction checkThenSet() {              // 先查后写：两次读都发生在写之前\n  const t = new Map();\n  const a = t.has(NONCE);\n  const b = t.has(NONCE);\n  let acc = 0;\n  if (!a) { t.set(NONCE, true); acc++; }\n  if (!b) { t.set(NONCE, true); acc++; }\n  return acc;\n}\n\nconsole.log(\"本地 Map(3 实例)\", \"放行\", localMaps(), \"/\", REPLAY);\nconsole.log(\"共享 SETNX      \", \"放行\", sharedNx(), \"/\", REPLAY);\nconsole.log(\"先查后写(2 并发)\", \"放行\", checkThenSet(), \"/ 2 次尝试\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "去重表必须多实例共享，本地 Map 的漏放次数等于实例数。",
+        "命中 nonce 时返回首次结果（幂等缓存），只有 payload 不同才 409，否则弱网重试全变失败。",
+        "fail-open 必须打点告警，静默降级等于事后无法判定哪些请求被重放过。",
+        "按接口风险分层选 fail-open / fail-close，不要全站一个策略。"
+      ],
+      "pitfalls": [
+        "多实例各存一份内存 Map：3 实例漏 3 次，扩容越多漏得越多（实测 12 次放行 3 次）。",
+        "先查后写两次调用，两个并发同时读到「不存在」，放行 2 次（实测 2/2）。",
+        "命中 nonce 就回 409，弱网重试的订单全部失败。"
+      ]
+    },
+    {
+      "title": "机制四：存储、延迟、可用性三项账单，和三种替代方案的反转点",
+      "body": "防重放不是免费的，账单有三项：存储、延迟、可用性；窗口与 QPS 一乘就出来了。TTL 600 秒时，QPS 200 是 12 万条 11.0 MB、QPS 2000 是 120 万条 109.9 MB、QPS 20000 是 1200 万条 1098.6 MB——单机内存放不下 1.1 GB 的常驻表还能忍，但这份表还要跨实例共享、要持久化、要备份，每一项都按这个量级再乘一遍。存储故障 30 秒、500 QPS 的场景下，fail-open 期间去重完全消失：抓包方按每秒 5 次灌同一份请求，30 秒被执行 150 次，按 100 元一笔就是多扣 15000 元；fail-close 则直接拒绝 15000 次请求。两条路都不好看，选哪条取决于「多扣的钱」和「拒掉的单」哪个更贵。\n\n于是有了第二种方案：单调序号。客户端每个请求把计数器 +1，服务端只记「每个客户端处理到哪」，存储 O(1)，窗口可以做到无限长，重放一个旧序号直接 seq ≤ last 拒绝。代价是顺序假设：乱序到达的请求会被误拒。实测 1000 条请求、1% 乱序时误拒 10 条（1%），而 nonce 表在同样条件下的误拒是 0——它不关心顺序。移动网络、多路复用、客户端并发上传都会制造乱序，所以序号方案要么串行化（牺牲并发），要么给一个滑动窗口（又回到存状态）。\n\n第三种是「短期票据 + 服务端签名」：服务端签发一次性 token（含 nonce 与签发时刻），客户端带回，服务端只需验签 + 验时刻 + 一张短表。它的存储最小，但多一次签发往返，且 token 与业务请求绑定后不能复用。三种方案没有全局最优，判据是三个数字：QPS 乘窗口算出的表大小能不能接受、接口能不能容忍 1% 级误拒、存储故障时选 fail-open 还是 fail-close。\n\n真实踩坑往往不在算法，而在参数与降级：TTL 与窗口由两个团队各配一半（第二节那 4 次只拦 1 次）；签名串只拼业务字段，ts 与 nonce 留在 header 外（10 次重放全过）；去重表先查后写、或每个实例各存一份（2 次并发放行 2 次、3 实例漏 3 次）。这三类错误的共同点是「单机单线程测试全绿」，而线上是并发 + 多实例 + 时钟漂移。",
+      "code": "// MODEL ONLY: 去重方案的存储 / 误拒 / 可用性账单。窗口 300s、条目 96B 为假设值。\n// 本机实测（node v24）：QPS 20000 时表 1200 万条、1.1 GB；换单调序号后存储 0，\n// 但 1000 条里 1% 乱序 -> 10 条误拒；存储挂 30s、500 QPS -> 同一请求被执行 150 次。\nconst MB = 1048576, TTL = 600, BYTES = 96;\n\nfunction tableCost(qps, ttl) {\n  const n = qps * ttl;\n  return { n, mb: n * BYTES / MB };\n}\nfor (const qps of [200, 2000, 20000]) {\n  const c = tableCost(qps, TTL);\n  console.log(\"QPS \" + String(qps).padStart(5), \"条目\", String(c.n).padStart(9),\n              \"内存\", c.mb.toFixed(1).padStart(7) + \" MB\");\n}\n\n// 单调序号：客户端每条 +1，服务端只记「最后处理到哪」，存储 O(1)\nfunction seqPlan(arrivals, lossRate) {\n  let last = 0, ok = 0, rej = 0;\n  for (const seq of arrivals) {\n    const reorder = ((seq * 7919) % 1000) / 1000 < lossRate;   // 确定性伪乱序\n    if (reorder || seq <= last) { rej++; continue; }\n    last = seq;\n    ok++;\n  }\n  return { ok, rej };\n}\nconst arrivals = Array.from({ length: 1000 }, (_, i) => i + 1);\nfor (const loss of [0, 0.01]) {\n  const r = seqPlan(arrivals, loss);\n  console.log(\"乱序 \" + (loss * 100).toFixed(0) + \"%\", \"通过\", r.ok, \"误拒\", r.rej);\n}\n\n// 共享存储故障 30 秒：fail-open 期间去重消失，抓包重放按 5 次/秒灌进来\nconst QPS = 500, DOWN = 30, RATE = 5, AMOUNT = 100;\nconst dup = DOWN * RATE;\nconsole.log(\"故障 \" + DOWN + \"s\", \"fail-open: 同一请求执行\", dup, \"次，多扣\", dup * AMOUNT, \"元\");\nconsole.log(\"故障 \" + DOWN + \"s\", \"fail-close: 拒绝\", QPS * DOWN, \"次请求\");\n",
+      "codeLang": "javascript",
+      "tips": [
+        "按 QPS × TTL × 96 字节估表大小，先算存储再定窗口。",
+        "单调序号省存储但引入 1% 级乱序误拒，只在能串行化的通道上用。",
+        "存储故障时先决定 fail-open 还是 fail-close，再决定要不要降级告警。",
+        "定期抽样对账：同一业务单号被执行两次的记录，是防线漏了的唯一硬证据。"
+      ],
+      "pitfalls": [
+        "存储故障时静默 fail-open，30 秒、500 QPS 下有 15000 次请求没去重，事后无法回溯。",
+        "把幂等键直接当 nonce 用：同 key 不同 payload 被当成「重试」放行，金额被改。",
+        "用单调序号却不处理乱序，1% 乱序就有 10 条/1000 被误拒。"
+      ]
+    }
+  ]
+}

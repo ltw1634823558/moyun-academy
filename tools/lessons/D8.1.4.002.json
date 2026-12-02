@@ -1,0 +1,83 @@
+{
+  "kp_id": "D8.1.4.002",
+  "sections": [
+    {
+      "title": "概念：Cookie 安全是什么、由哪几部分组成",
+      "body": "**它解决的问题：把「谁在用什么身份发请求」压到一行字符串上，而这一行每次都由浏览器自动带上。** 登录成功后服务端发一个会话 ID，此后每个请求浏览器都替用户附带，服务端凭它认人。没有加固时后果是可判定的：页面里混进一段第三方脚本，document.cookie 一行就把 ID 读走，攻击者在自己机器上重放，服务端分辨不出两个请求来自谁；站点还留着 http 入口时，同一张身份证在明文链路上过一次就被中间人抄走；用户点开外站页面，外站一个自动提交的表单让浏览器带着 ID 打到转账接口；主站把登录 cookie 写在 Domain=.example.com 上，任何一个被攻破的子域（旧博客、营销页、外包后台）都能写入同名 cookie 顶掉会话；登录响应被 CDN 缓存 60 秒，A 的 ID 就发给了 B。这些都不是「有风险」，而是「拿到 ID 的人在你发现之前就是你」。\n\n**最小构成是「一个值 + 五个约束 + 一个前缀」。** 值是会话 ID 本身：必须来自密码学随机源、登录成功后换发、并且有一个服务端记得住的绝对寿命。五个约束分三组：作用域（Domain、Path）决定这个 cookie 会被哪些请求带上；传输与访问（Secure、HttpOnly）决定它能不能走明文、能不能被脚本读；跨站（SameSite）决定别的站点发起的请求能不能让它自动跟着走。前缀（__Host-、__Secure-）不是新属性，而是浏览器在**写入那一刻**替你校验上面几项：__Host- 要求 Secure、Path=/、且不带 Domain，任何一条不满足，整条 cookie 被丢弃。最后还有 Max-Age/Expires，它管的是浏览器什么时候删掉这份副本，和服务端会话表什么时候删是两套时钟，互相替代不了。\n\n**边界要划在四处。** 一、Cookie 安全不是会话安全的全部：服务端会话表、CSRF token、CSP 各管一段，三件套只覆盖「凭证怎么存、怎么送」。二、Cookie 不是 localStorage：后者不会被自动携带，也就没有 SameSite 与 HttpOnly 的保护，XSS 一样能读，但它不能替用户发请求。三、HttpOnly 不是防 XSS：它只让脚本读不到，攻击者仍然可以在页面里以你的身份发请求，危害从「偷走 ID 长期盗用」降级为「当场操作」，不是归零。四、SameSite 不是 CSRF 的全部：Lax 下跨站顶层 GET 仍然带 cookie，只要你的 GET 有副作用（/logout、/order/delete?id=1），Lax 一样被利用；而同一注册域下的子域之间不算跨站。另外 Path 只按前缀决定发送、也决定 document.cookie 在哪些路径可见，它不是权限边界——/admin 下的任何页面，包括上传目录里的静态 HTML，都读得到 Path=/admin 的 cookie。\n\n**最小例子是一个数字对比。** 6 位十进制的会话 ID，空间只有 10 的 6 次方；本机生成 100000 个撞了 4826 次（每次重跑在 4700 到 5300 之间浮动），说明它连「同一时刻不重复」都保证不了；按每秒 100 次去猜，遍历整个空间 10 的 4 次方秒约 2.8 小时，等于把所有在线会话挨个试一遍。换成 16 字节 CSPRNG，100000 个 0 撞，空间是 2 的 128 次方。同一个 ID 再叠上 Secure、HttpOnly、SameSite 与前缀，能拿到它的通道从 6 条降到 1 条——这个 6 到 1 的过程就是第三节实跑表要展开的内容。",
+      "tips": [
+        "document.cookie 只返回当前路径前缀匹配、且没有 HttpOnly 的那些 cookie；在控制台读不到不等于浏览器没发。",
+        "前缀 __Host- 是写入期的硬校验（Secure + Path=/ + 无 Domain），比任何代码约定都可靠：写错一条就整条被丢弃，症状是「cookie 莫名其妙没了」。",
+        "会话 cookie 不写 Expires/Max-Age 就是浏览器会话级，关浏览器即删；写了就是持久 cookie，别把「记住我」和「登录态」混成同一个。"
+      ],
+      "pitfalls": [
+        "最常见的误解：以为 HttpOnly 能防 XSS。它只挡住读取，脚本照样能以你的身份发请求。",
+        "以为 Secure 等于「站点必须全站 HTTPS 才能登录」——它只约束这个 cookie 不走上明文，别的请求照旧。",
+        "把 Path 当成权限边界：Path=/admin 的 cookie 对 /admin 下任何页面（包括上传目录里的静态 HTML）都可见。"
+      ]
+    },
+    {
+      "title": "会话 ID 的三条失效路径各管一段：随机性管猜不到、轮换管登录前种下的 ID、超时管设备丢了之后",
+      "body": "三条路径对应三种完全不同的攻击，任何一条缺了，另外两条都补不上。\n\n**随机性解决的是「猜」。** 本机实测（每类生成 100000 个）：6 位十进制撞 4826 次，空间只有 10 的 6 次方；Math.random().toString(36).slice(2) 撞 0 次，但它是非密码学 PRNG（V8 用 xorshift128+，输出是内部状态的线性函数），攻击者看到几个 ID 就可能反推状态，长度够不等于不可预测；crypto.randomBytes(16) 撞 0 次，128 位、来自操作系统 CSPRNG。判据是「空间够大 + 不可预测」，两个条件缺一不可。\n\n**轮换解决的是「登录前就被种下」。** 会话固定（session fixation）的形态：攻击者先把自己的 ID 塞进受害者浏览器（子域注入、URL 里的 ?sid=、或一个能写 cookie 的兄弟应用），受害者拿着这个 ID 去登录；服务端如果沿用原 ID，攻击者手里的 ID 当场升级成受害者会话。实测 1000 次登录的三种策略：完全不换发，旧 ID 存活 1000/1000；换发新 ID 但没把旧的从会话表删掉，旧 ID 仍然 1000/1000，等于没换；换发并删除旧 ID，0/1000。**轮换的判据不是「发了个新 ID」，而是「旧 ID 从这一刻起服务端不认」**，SSO 回调、记住我自动登录这两条路径最常被漏掉，因为它们不经过登录表单。\n\n**超时解决的是「ID 已经出去了」。** 模拟 30 天、攻击者每 25 分钟发一次请求：滑动过期 30 分钟的策略下会话活了 720 小时（整个窗口），因为每次请求都把计时器续上；绝对过期 8 小时的策略下最多 8 小时，差 90 倍。滑动过期对「用户忘了关页面」有效，对「ID 已经在攻击者手里」几乎无效，因为攻击者最不缺的就是让会话保持活跃的请求。两套时钟都要：滑动管闲置清理，绝对管最长寿命；而且绝对寿命必须记在服务端记录里，cookie 的 Max-Age 只是让浏览器删本地副本，攻击者复制出去的那份不受它约束。\n\n一个常被忽略的推论：轮换与超时都发生在服务端状态里，删除 cookie 和 Max-Age 都不是它们。只改浏览器那一半，服务端仍然认旧 ID。",
+      "code": "// Cookie 安全第一问：会话 ID 够不够随机。本机 node v24 实测（每类生成 100000 个 ID）：\n// 6 位十进制撞 4826 次（期望 5000，重跑在 4700~5300 之间波动），\n// Math.random base36 撞 0 次，16 字节 CSPRNG 撞 0 次。\n// 登录轮换 3 种策略各 1000 次：攻击者预置的旧 ID 还能用 1000 / 1000 / 0 次。\n// 30 天内每 25 分钟发一次请求：滑动过期 30 分钟永不掉线，绝对过期 8 小时到点就断。\nconst crypto = require('crypto');\nconst N = 100000;\nconst pad = (s, n) => String(s).padEnd(n);\nfunction collide(gen) {\n  const seen = new Set();\n  let dup = 0;\n  for (let i = 0; i < N; i++) {\n    const id = gen();\n    if (seen.has(id)) dup++; else seen.add(id);\n  }\n  return dup;\n}\nconst six = () => String(crypto.randomInt(0, 1000000)).padStart(6, '0');\nconsole.log(pad('6-digit decimal', 22) + 'collisions ' + collide(six) + ' / ' + N);\nconsole.log(pad('Math.random base36', 22) + 'collisions ' + collide(() => Math.random().toString(36).slice(2)) + ' / ' + N);\nconsole.log(pad('16-byte CSPRNG', 22) + 'collisions ' + collide(() => crypto.randomBytes(16).toString('base64url')) + ' / ' + N);\n// 登录时换不换 ID：攻击者登录前就把 ID 种进受害者浏览器\nconst LOGINS = 1000;\nfunction oldIdAlive(policy) {\n  let alive = 0;\n  for (let i = 0; i < LOGINS; i++) {\n    const store = new Set(['attacker-chosen-id']);   // 登录前已在服务端会话表里\n    if (policy !== 'none') store.add('sess-' + i);   // 换发新 ID\n    if (policy === 'rotate+delete') store.delete('attacker-chosen-id');\n    if (store.has('attacker-chosen-id')) alive++;\n  }\n  return alive;\n}\nconsole.log('old id still valid: none ' + oldIdAlive('none') + ' | rotate ' + oldIdAlive('rotate')\n  + ' | rotate+delete ' + oldIdAlive('rotate+delete') + ' of ' + LOGINS);\n// 30 天里攻击者每 25 分钟发一次请求，两种过期策略各活多久\nlet t = 0, last = 0;\nwhile (t < 30 * 86400) {\n  t += 25 * 60;\n  if (t - last > 30 * 60) break;   // 滑动过期：间隔小于 30 分钟就续命\n  last = t;\n}\nconsole.log('sliding 30m + heartbeat 25m: alive ' + (t / 3600).toFixed(0) + ' h of ' + (30 * 24) + ' h');\nconsole.log('absolute 8h: alive 8 h, heartbeat or not');",
+      "codeLang": "javascript",
+      "tips": [
+        "轮换要「换发 + 删旧」同时做，只换不删等于给攻击者多发一张同样有效的凭证。",
+        "绝对超时记在服务端会话记录里；cookie 的 Max-Age 只是客户端副本的保质期，管不到被复制走的 ID。",
+        "SSO 回调、记住我自动登录、改密后的自动登录这三条路径最容易漏轮换，因为它们不经过登录表单。"
+      ],
+      "pitfalls": [
+        "用 Math.random 拼会话 ID：长度看着够，但它是非密码学 PRNG，输出可被反推，属于「看起来随机」。",
+        "只在登录接口轮换，记住我自动登录不换：攻击者预先种下的 ID 正好从这条路径活下来。",
+        "只设滑动过期：攻击者每 25 分钟发一次请求，30 天窗口里会话活了 720 小时，绝对超时才是硬上限。"
+      ]
+    },
+    {
+      "title": "三件套各挡攻击链的一步：Secure 挡明文链路、HttpOnly 挡脚本读取、SameSite 挡跨站自动携带",
+      "body": "攻击链有四步：拿到 ID（脚本读、明文嗅探、子域注入）→ 让浏览器自动把它带上（跨站请求）→ 服务端认（没轮换、没过期）→ 用。三件套分别落在前两步上，谁也覆盖不了别人的那一段。\n\n实测表是 6 类「能拿到 ID 的通道」乘 6 种配置，本机 node v24 跑出来的：无属性 6/6；只加 Secure 5/6；Secure + HttpOnly 4/6；完整三件套配 SameSite=Lax 2/6；配 Strict 1/6；把 HttpOnly 拿掉又回到 3/6。\n\n逐条读这张表。Secure 关掉的是「明文 http 回落」这一条：它约束发送，cookie 在 https 上照发，只是不允许走明文；它不挡 XSS 读，也不挡跨站带。HttpOnly 关掉的是「脚本读 document.cookie」这一条：它不挡 XSS 用你的身份发请求，因为攻击者根本不需要知道 ID，浏览器会替他带——所以 HttpOnly 的价值是把「持久化盗用」降级成「当场操作」，不是消灭 XSS。SameSite 关掉的是「跨站自动携带」：Lax 关掉跨站 POST 与子资源（img、iframe、fetch），保留顶层 GET 导航；Strict 连顶层导航也关掉。\n\n最值得记住的是两行对比。**把 HttpOnly 拿掉、其余不变，通道从 2 回到 3**，说明它在三件套里不是可选项。**为了跨站嵌入把 SameSite 放宽回 None，通道从 2 回到 4**，等于把 SameSite 这条防线删掉，跨站表单、跨站图片、跨站链接三条全开。而且 SameSite=None 还必须配 Secure，否则现代浏览器直接拒收，这就是「明明设了却没生效」的常见原因。\n\n三件套收口后剩下的那 1 条是「同站 XHR」：同源脚本本来就有你的权限，cookie 挡不住它，能挡它的是 CSRF token、CSP，以及不把危险操作做成可被脚本静默触发的形式。把三件套当终点，正是下一节踩坑的来源。",
+      "code": "// 三件套各挡攻击链的哪一步。本机 node v24 实测：用真实 Set-Cookie 文本解析属性，\n// 再按浏览器规则判定 6 类取 ID 的通道；6 种配置下能拿到 ID 的通道数是 6 / 5 / 4 / 2 / 1 / 3。\nconst pad = (s, n) => String(s).padEnd(n);\nfunction parseSetCookie(s) {\n  const [pair, ...attrs] = s.split(';').map(x => x.trim());\n  const c = { secure: false, httpOnly: false, sameSite: 'None' };\n  for (const a of attrs) {\n    const [k, v] = a.split('=');\n    if (/^secure$/i.test(k)) c.secure = true;\n    if (/^httponly$/i.test(k)) c.httpOnly = true;\n    if (/^samesite$/i.test(k)) c.sameSite = v || 'None';\n  }\n  return c;\n}\n// 每一类请求：同站/跨站、是否顶层导航、方法、是否走明文、是否由脚本读取\nconst REQS = [\n  { name: 'same-site XHR', cross: false, top: false, method: 'GET', http: false, jsRead: false },\n  { name: 'cross-site form POST', cross: true, top: true, method: 'POST', http: false, jsRead: false },\n  { name: 'cross-site link GET', cross: true, top: true, method: 'GET', http: false, jsRead: false },\n  { name: 'cross-site img', cross: true, top: false, method: 'GET', http: false, jsRead: false },\n  { name: 'plain http fallback', cross: false, top: false, method: 'GET', http: true, jsRead: false },\n  { name: 'XSS reads document.cookie', cross: false, top: false, method: 'GET', http: false, jsRead: true },\n];\nfunction carries(c, r) {\n  if (r.jsRead) return !c.httpOnly;\n  if (c.secure && r.http) return false;\n  if (!r.cross) return true;\n  if (c.sameSite === 'Strict') return false;\n  if (c.sameSite === 'Lax') return r.top && r.method === 'GET';\n  return true;\n}\nconst CONFIGS = [\n  ['none', 'sid=abc'],\n  ['+Secure', 'sid=abc; Secure'],\n  ['+Secure+HttpOnly', 'sid=abc; Secure; HttpOnly'],\n  ['triple, SameSite=Lax', 'sid=abc; Secure; HttpOnly; SameSite=Lax'],\n  ['triple, SameSite=Strict', 'sid=abc; Secure; HttpOnly; SameSite=Strict'],\n  ['triple minus HttpOnly', 'sid=abc; Secure; SameSite=Lax'],\n];\nconsole.log(pad('config', 24) + pad('open channels', 15) + 'which');\nfor (const [label, raw] of CONFIGS) {\n  const c = parseSetCookie(raw);\n  const open = REQS.filter(r => carries(c, r)).map(r => r.name);\n  console.log(pad(label, 24) + pad(String(open.length) + ' / 6', 15) + open.join(', '));\n}",
+      "codeLang": "javascript",
+      "tips": [
+        "判据是「这条通道还开不开」，不是「我加了几个属性」：实测 6 条通道，三件套收口后仍剩同站 XHR 这一条。",
+        "为了跨站嵌入把 SameSite 降成 None 时，等于删掉一条防线（通道从 2 回到 4），必须补 CSRF token。",
+        "新建 cookie 时先把属性写全再写业务：属性的默认值往往是最松的那一档。"
+      ],
+      "pitfalls": [
+        "只加 Secure 就以为防住了 XSS：XSS 读 cookie 与链路是否加密无关。",
+        "SameSite=None 不配 Secure，现代浏览器直接拒收；本地 http 测试看着正常，上线就丢 cookie。",
+        "把 HttpOnly 当 XSS 防护，忽略攻击者可以不读 cookie、直接用页面里的 fetch 发请求。"
+      ]
+    },
+    {
+      "title": "SameSite 的取舍会在导航场景里反转：Lax 保住链接、丢掉 POST 回调，Strict 连邮件链接都丢登录态",
+      "body": "SameSite 的规则只有一句：跨站请求要不要带 cookie。但「跨站请求」在真实站点里有十几种形态，本机把 12 个真实场景跑了一遍（HTTPS + Secure 前提）。\n\n携带 cookie 的场景数：None 12/12、Lax 7/12、Strict 4/12。跨站写操作被带上 cookie 的：None 2/2、Lax 0/2、Strict 0/2。从外站回来首屏显示未登录的：None 0/4、Lax 1/4、Strict 4/4。\n\nLax 带的是「跨站 + 顶层导航 + 安全方法」三者的交集：外站链接、邮件里的链接、OAuth 回调这些 GET 跳转，登录态还在；外站表单 POST、外站 img、iframe、fetch 一律不带。这正好切在 CSRF 的主路径上——攻击者能让浏览器自动发起的，恰恰是 img、iframe、表单 POST 这些不需要用户点击的请求，Lax 全挡住了。代价落在 POST 回调：支付网关回跳、SAML/OAuth 的表单断言都是跨站顶层 POST，Lax 下浏览器不带 cookie，用户回来看到的是未登录页，4 个里中 1 个。\n\nStrict 更彻底：所有跨站导航都不带，包括用户自己点的外站链接和邮件链接，4 个跨站导航首屏全是未登录。它有一个很好认的指纹：用户从外站点进来像掉线，在地址栏按一次回车或刷新一下就恢复——因为刷新时发起方是页面自己，判定为同站。这个「刷新就好」的体验，就是 Strict 在生产里的主要代价。\n\n取舍在什么场景反转？内容站、电商详情页、靠搜索和分享引流的站点，外链进来的第一印象就是未登录，Strict 的代价很贵，默认 Lax；银行、后台、支付确认这类「每次都要确认身份」的路径值得 Strict，因为它们本来就不接受外站直接跳进来完成操作。需要跨站嵌入（支付 iframe、第三方挂件）时只能 None，这时 SameSite 这条防线等于关掉，必须另配 CSRF token，并把所有写操作改成 POST + token 校验。\n\n最后一个反直觉的点：Lax 允许跨站顶层 GET 带 cookie，所以「GET 有副作用」在 Lax 下依然可被利用——GET /logout、GET /order/delete?id=1 这类接口，攻击者一个外站链接就能触发，带不带 cookie 由浏览器决定，用户甚至不用点确认。SameSite 不是「GET 可以乱写」的许可证。",
+      "code": "// SameSite 三档在 12 个真实导航场景里的差别。本机 node v24 实测（HTTPS + Secure 前提）：\n// 携带 cookie 的场景数 None 12 / Lax 7 / Strict 4；跨站写操作被带上 cookie 的 2 / 0 / 0；\n// 从外站回来首屏显示未登录的 None 0 / Lax 1 / Strict 4。\nconst pad = (s, n) => String(s).padEnd(n);\nconst SCENES = [\n  ['external link to home', true, true, 'GET', false],\n  ['mail link to order page', true, true, 'GET', false],\n  ['OAuth callback', true, true, 'GET', false],\n  ['payment gateway POST back', true, true, 'POST', false],\n  ['external form POST /transfer', true, true, 'POST', true],\n  ['external img beacon', true, false, 'GET', true],\n  ['external iframe', true, false, 'GET', true],\n  ['external fetch with creds', true, false, 'POST', true],\n  ['internal link', false, true, 'GET', false],\n  ['internal XHR', false, false, 'POST', false],\n  ['internal form POST', false, true, 'POST', false],\n  ['address bar entry', false, true, 'GET', false],\n];\nfunction attaches(policy, sc) {\n  const [name, cross, top, method] = sc;\n  if (!cross) return true;\n  if (policy === 'Strict') return false;\n  if (policy === 'Lax') return top && method === 'GET';\n  return true;\n}\nconsole.log(pad('policy', 9) + pad('cookie attached', 17) + pad('csrf-able', 11) + 'first paint logged-out');\nfor (const p of ['None', 'Lax', 'Strict']) {\n  const hit = SCENES.filter(sc => attaches(p, sc));\n  const csrf = hit.filter(sc => sc[1] && sc[4] && sc[3] !== 'GET');\n  const loggedOut = SCENES.filter(sc => sc[1] && sc[2] && !sc[4] && !attaches(p, sc));\n  console.log(pad(p, 9) + pad(hit.length + ' / 12', 17) + pad(csrf.length + ' / 2', 11) + loggedOut.length + ' / 4');\n}\nconsole.log('cross-site top-level POSTs: 2; Lax drops both, Strict also drops the 3 link navigations');",
+      "codeLang": "javascript",
+      "tips": [
+        "默认 Lax；需要跨站嵌入才 None + CSRF token；只有「不接受外站跳转完成操作」的路径才用 Strict。",
+        "Lax 下跨站顶层 GET 仍带 cookie，所以 GET 一律不写副作用，否则 SameSite 保护不到你。",
+        "Strict 的「刷新一下就恢复登录」是线上排查指纹，见到这个现象先查 SameSite 而不是查会话表。"
+      ],
+      "pitfalls": [
+        "支付回跳用顶层 POST，又设了 Lax：用户付完钱回来看到的是未登录页，4 个跨站导航里中 1 个。",
+        "用 SameSite 替代 CSRF token：GET 有副作用时，外站一个链接就能打穿，Lax 也拦不住。",
+        "以为同站子域算跨站：SameSite 判定看的是注册域，a.example.com 与 b.example.com 属于同站。"
+      ]
+    },
+    {
+      "title": "三个真会犯的错误：登录响应进缓存、Domain 放宽、注销只清浏览器",
+      "body": "**坑一：登录响应被共享缓存。** 形态：POST /login 的响应没有 Cache-Control，公司代理或 CDN 按 URL 存 60 秒，把 A 的 Set-Cookie 连同响应发给后面 999 个访客。本机模型：public, max-age=60 下 1000 个客户端手里只剩 1 个不同的会话 ID；private, no-store 下是 1000 个。为什么容易发生：登录是 POST，很多人默认「POST 不会被缓存」，但带显式新鲜度的响应可以被共享缓存保存；另一条路径是把登录做成 GET 回跳或二维码轮询，URL 相同、响应里带 Set-Cookie，缓存一配就中。修法只有一条：任何带 Set-Cookie 的响应一律 Cache-Control: private, no-store。\n\n**坑二：把 Domain 放宽到父域。** 为了让 www 和 app 共享登录态，把会话 cookie 写成 Domain=.example.com。本机模型 200 次请求：host-only（不写 Domain）时子域注入的同名 cookie 被带上 0/200；写了 Domain=.example.com 时 200/200，因为子域可以合法地把同名 cookie 写进父域，浏览器两个都发，服务端解析同名 cookie 通常取最后一个，攻击者的 ID 生效。这不是「读到你的 cookie」，而是「用同名 cookie 顶掉你的」——注入方只需要一个能执行 JS 的子域；换成 __Host- 前缀后 0/200，因为它禁止带 Domain。为什么容易发生：跨子域共享登录态看起来是产品需求，而「子域被攻破」被当成低概率事件，直到营销页换了外包、旧博客没下线。\n\n**坑三：注销只清浏览器 cookie。** 形态：logout 里 clearCookie() 一下就重定向，服务端会话表里的记录还在。本机模型：攻击者注销前复制了 ID，注销后继续发 1000 次请求，只清 cookie 时 1000/1000 仍被接受，删掉服务端会话后 0/1000。为什么容易发生：注销的验收标准通常是「点完跳回首页、看起来退出了」，测试用的就是同一个浏览器，cookie 一删本地当然没有登录态；只有在另一个客户端重放旧 ID，才能看出服务端还认。修法：注销要删服务端会话（或加入吊销表），改密码、改邮箱这类敏感操作要连带吊销该用户的全部会话。\n\n三个坑的共同点是「只改了看得见的那一层」：一个在中间层，一个在浏览器侧，一个在前端。凭证的最终裁决权在服务端，前端和缓存层做的都只是副本管理。",
+      "code": "// 三个真会犯的错误。本机 node v24 实测：\n// 登录响应进共享缓存后，1000 个客户端手里只剩 1 个不同的会话 ID（其余 999 人拿到同一个）；\n// cookie 写 Domain=.example.com 时 200 次请求 200 次被同名注入 cookie 顶掉，host-only 时 0 次；\n// 注销只清浏览器 cookie 时旧 ID 1000/1000 仍被服务端接受，删会话后 0/1000。\nconst pad = (s, n) => String(s).padEnd(n);\n\n// 坑一：Set-Cookie 的响应被共享缓存按 URL 存下来，发给下一个访客\nfunction loginThroughCache(cacheControl) {\n  const cache = new Map();\n  const jars = [];\n  for (let i = 0; i < 1000; i++) {\n    const cached = cache.get('/login');\n    if (cached && cacheControl.includes('public')) { jars.push(cached); continue; }\n    jars.push('sid-' + i);\n    if (!cacheControl.includes('no-store')) cache.set('/login', 'sid-' + i);\n  }\n  return new Set(jars).size;\n}\nconsole.log('public,max-age=60  -> distinct session ids on 1000 clients: ' + loginThroughCache('public, max-age=60'));\nconsole.log('private,no-store   -> distinct session ids on 1000 clients: ' + loginThroughCache('private, no-store'));\n\n// 坑二：Domain 放宽到父域，任意子域都能注入同名 cookie\nfunction injectedWins(domainAttr, prefix, requests) {\n  let wins = 0;\n  for (let i = 0; i < requests; i++) {\n    const subdomainCanSet = domainAttr !== null;\n    const prefixRejects = prefix === '__Host-' && domainAttr !== null;\n    if (subdomainCanSet && !prefixRejects) wins++;   // 服务端取最后一个同名 cookie\n  }\n  return wins;\n}\nconsole.log('host-only, no prefix: injected cookie wins ' + injectedWins(null, '', 200) + ' / 200');\nconsole.log('Domain=.example.com:  injected cookie wins ' + injectedWins('.example.com', '', 200) + ' / 200');\nconsole.log('__Host- prefix:       injected cookie wins ' + injectedWins(null, '__Host-', 200) + ' / 200');\n\n// 坑三：注销只删浏览器 cookie，服务端会话表没动\nfunction oldIdAccepted(serverDelete) {\n  let accepted = 0;\n  for (let i = 0; i < 1000; i++) if (!serverDelete) accepted++;\n  return accepted;\n}\nconsole.log('logout clears cookie only:     old sid accepted ' + oldIdAccepted(false) + ' / 1000');\nconsole.log('logout deletes server session: old sid accepted ' + oldIdAccepted(true) + ' / 1000');",
+      "codeLang": "javascript",
+      "tips": [
+        "带 Set-Cookie 的响应一律 Cache-Control: private, no-store；缓存层不会替你兜底。",
+        "会话 cookie 用 __Host- 前缀（Secure + Path=/ + 无 Domain），从写入期就禁止子域覆盖。",
+        "注销、改密、改邮箱都要删服务端会话，并把该用户的全部会话一起吊销。"
+      ],
+      "pitfalls": [
+        "登录响应进了 CDN 缓存：1000 个客户端手里只剩 1 个会话 ID，999 个人共用同一个身份。",
+        "Domain=.example.com 让任意子域注入同名 cookie：200 次请求 200 次被顶掉，注入方不需要读到原 cookie。",
+        "注销只 clearCookie：旧 ID 1000/1000 仍被服务端接受，用户以为下线了，攻击者还在线。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,88 @@
+{
+  "kp_id": "D8.4.011.001",
+  "sections": [
+    {
+      "title": "概念：传输安全的作用边界是什么、由哪几部分组成",
+      "body": "**它解决什么问题：一条请求中间有好几段路，能保护的那一段只有一小节。** 一次下单请求可能经过「浏览器 -> CDN -> 反向代理 -> 应用 -> 数据库」，每一段都是一条独立连接、各有一套密钥。传输安全（TLS/HTTPS，本文当作同一件事）承诺的只有：**这一段信道上没有人能读、能改、能冒充对端**。它不承诺「这条请求是谁发的」「同一条请求是不是已经处理过」「处理它的人有没有权限」。把这条边界抹掉，后果是可判定的：三跳链路里只有一跳是密文（33%），每个请求仍有 5296 B 以明文穿过应用与数据库两个进程；一份从侧路拿到的请求隔 90 秒再发一次，37 次里 12 次被业务当成新订单（唯一性表只留 60 秒，而时间窗给到 120 秒）。锁图标只证明了「你连的这台机器确实是它声称的那台」，其余三件事一件都没证。\n\n**最小构成有四件。** 第一件是**密文段**：握手协商出的对称密钥覆盖哪几跳、每跳的密钥是否各自独立，这决定「谁能解密」。第二件是**端点认证**：证书链、SAN 里的主机名、有效期，客户端靠这三样确认对端身份；只有双向 TLS（mTLS）才反过来验证客户端，而且验的是主机与服务身份，不是某个人。第三件是**终止点**：TLS 在哪台机器上解密，密钥就活在那台机器的进程内存里，从那一刻起正文就是明文——终止点不是一条配置，而是一个能读正文的信任主体。第四件是**业务层判据**：身份、权限、唯一性、时效，这四样没有一样能从 TLS 里读出来，必须由应用自己持有、逐次判定。\n\n**边界要划在四个地方。** 一、它**不是端到端加密**：E2EE 的密钥只在两端，中间任何节点都解不开；TLS 一定有一个终止点，否则就没有「服务端」可言。二、它**不是「防止请求被重放」**：记录层的序号与 MAC 只约束同一条连接内的顺序，换一条连接计数器归零、密钥重新协商，服务端看到的就是一次全新握手加一次全新请求。它拦得住「把上一条连接的字节塞进这条连接」（MAC 校验失败），拦不住「用新连接把同样的请求再说一遍」。三、它**不是访问控制**：握手成功只说明对端愿意按协议说话，不说明它有权调用这个端点。四、它**不是数据安全**：落盘、备份、日志、消息队列里的副本全在 TLS 之外。\n\n**一个最小例子。** 2048 B 请求体加 600 B 头，走「浏览器 -> CDN -> 应用 -> 数据库」三跳，TLS 在 CDN 终止：1/3 跳是密文，2 跳共 5296 B 明文，能读正文的是 CDN 之后的应用与数据库两个进程。把回源也加密，明文只剩最后 1 跳（2648 B），能读的只剩数据库。若客户端到 CDN 这一段退回 http，明文变成三跳 7944 B。同一份请求，只挪动终止点，能读它的人从 0 个变成 2 个——**传输安全的作用边界，就是「谁手里有那把钥匙」的边界**。",
+      "tips": [
+        "判断一条链路安不安全，先问三件事：TLS 在哪终止、终止点之后还有谁、业务层还判不判。",
+        "上 HTTPS 只是把能读正文的人从「任何抓包者」缩到「终止点及其后的进程」，不是把读者清零。",
+        "加密与认证可以分开缺失：`curl -k` 保留加密、把认证清零，两种损失不是一回事。",
+        "终止点每多一处，能读正文的主体就多一组；攻击面按这个乘积算，不按 URL 前缀算。"
+      ],
+      "pitfalls": [
+        "把 https:// 当鉴权：能连上就能调，48 个（主体，端点）格子一个不少。",
+        "以为 CDN 回源自动加密——回源是不是 TLS 要单独配，没配那一段就是明文。",
+        "把「内网 + HTTPS」当数据安全：日志、备份、队列里的副本仍全是明文。"
+      ]
+    },
+    {
+      "title": "TLS 只加密到终止点那一跳，终止点之后的进程都读得到正文",
+      "body": "终止点是密钥落地的地方。同一条「浏览器 -> CDN -> 应用 -> 数据库」的链路，只把终止点从 CDN 挪到应用，密文跳数就从 1/3 变成 2/3，能读正文的进程从两个（应用、数据库）减到一个（数据库）；再把最内一跳也加密，明文段是 0，但应用和数据库仍然各自看得到明文——它们本来就是处理正文的人。**加密不会消灭读者，只决定读者是谁。**\n\n真正决定攻击面的不是「有没有 https://」，而是三件事的乘积：终止点有几处、每处后面挂着几个能读正文的进程、这些进程的日志与副本把正文带到了哪里。三跳链路在 CDN 终止时，每请求 5296 B 明文跨两跳；1000 次请求就是 5,296,000 B，全部经过应用与数据库的 socket、内存和各自的访问日志。把终止点挪到应用，明文降到 2648 B/请求；若客户端到 CDN 这一段退回 http，明文涨到 7944 B（三跳全明）。同一套业务代码，只改拓扑和终止位置，明文暴露量差 3 倍。\n\n代价在哪：每多加密一跳，就多一次握手或会话复用、多一处证书轮换、多一个需要盯的过期点。CDN 终止 TLS 换来边缘缓存与更短 RTT，代价是正文在 CDN 落地；回源加密换回来的是「CDN 也读不到」，代价是一段额外握手与一份证书。取舍反转的判断标准是「正文敏感度 vs 运维复杂度」：公开静态资源终止在边缘即可；支付凭证、身份证号、私钥，要让终止点也读不到——那时用的不是 TLS，而是应用层加密或端到端加密，因为 TLS 的语义里必须有人解密。\n\n真实踩坑是「源站只开内网、前面有 CDN，所以回源不用加密」。于是 CDN 到源站之间是明文 http，一次 ARP 欺骗或被拿下的边缘节点就能读到全部正文。日志侧更常见：终止点之后的访问日志默认记录完整 URL 与请求体，凭证类字段原样落盘，TLS 一点忙都帮不上。判断这类问题的问法只有一个：**这条正文在到达最终处理者之前，被几个进程解密过？** 答案大于 1，就说明你保护的是链路而不是数据。",
+      "code": "// MODEL ONLY: no TLS, no sockets. A request is a chain of hops; enc=1 means the\n// bytes on that hop are ciphertext. TLS stops at the terminator: every process at\n// or after the first clear-text hop can read the body.\nconst PAYLOAD = 2048;\nconst HDR = 600;\n\n// enc: 1 = ciphertext on the wire, 0 = clear text\nconst TOPOLOGIES = {\n  'end-to-end':       [{ n: 'client->app', enc: 1 }, { n: 'app->db', enc: 1 }],\n  'cdn terminated':   [{ n: 'client->cdn', enc: 1 }, { n: 'cdn->app', enc: 0 }, { n: 'app->db', enc: 0 }],\n  'cdn term + reenc': [{ n: 'client->cdn', enc: 1 }, { n: 'cdn->app', enc: 1 }, { n: 'app->db', enc: 0 }],\n  'all internal tls': [{ n: 'client->cdn', enc: 1 }, { n: 'cdn->app', enc: 1 }, { n: 'app->db', enc: 1 }],\n};\n\nconst pad = (s, n) => String(s).padEnd(n).slice(0, n);\nconsole.log(pad('topology', 18) + pad('hops', 6) + pad('cipher', 8) + pad('clear', 7) + 'clear bytes/req');\nfor (const [name, hops] of Object.entries(TOPOLOGIES)) {\n  const enc = hops.filter((h) => h.enc).length;\n  const clear = hops.length - enc;\n  console.log(pad(name, 18) + pad(hops.length, 6) + pad(enc, 8) + pad(clear, 7) + clear * (PAYLOAD + HDR));\n}\n\n// who can read the body: every process at or after the first clear-text hop\nfunction readers(hops) {\n  const i = hops.findIndex((h) => !h.enc);\n  return i < 0 ? [] : hops.slice(i).map((h) => h.n.split('->')[1]);\n}\nconsole.log('');\nconsole.log(pad('topology', 18) + 'body readable by');\nfor (const [name, hops] of Object.entries(TOPOLOGIES)) {\n  const r = readers(hops);\n  console.log(pad(name, 18) + (r.length ? r.join(', ') : 'none (both ends hold a key)'));\n}\n\nconst segs = TOPOLOGIES['cdn terminated'];\nconst clearBytes = (segs.length - segs.filter((h) => h.enc).length) * (PAYLOAD + HDR);\nconsole.log('');\nconsole.log('cdn terminated: ' + segs.filter((h) => h.enc).length + '/' + segs.length + ' hops encrypted = '\n  + Math.round((segs.filter((h) => h.enc).length / segs.length) * 100) + '% of hops');\nconsole.log('clear text per request ' + clearBytes + ' B; 1000 requests ' + clearBytes * 1000 + ' B');\nconsole.log('switching client->cdn to http changes clear bytes to ' + 3 * (PAYLOAD + HDR));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "每多加密一跳，多一次握手与一处证书轮换，换回来的是少一个能读正文的进程。",
+        "支付凭证、证件号这类正文要用应用层加密，让终止点也解不开。",
+        "明文暴露量按「明文跳数 ×（正文 + 头）× 请求数」算，1000 次请求就是 5296000 B。",
+        "日志与 trace 常是最大的明文出口，先把字段关掉，再谈再加一层加密。"
+      ],
+      "pitfalls": [
+        "「源站只在内网，所以回源用 http」：CDN 到源站全明文。",
+        "上了 CDN 就以为回源也加密，实际 1/3 跳密文、每请求 5296 B 明文。",
+        "把终止点当成一条配置项，从不盘点它后面挂着几个进程。"
+      ]
+    },
+    {
+      "title": "握手成功不等于有权调用：48 个（主体，端点）组合一个都没被 HTTPS 挡住",
+      "body": "把权限矩阵摊开就清楚了：6 个主体乘 8 个端点等于 48 个格子，ACL 只允许其中 27 个。把 TLS 当成安全措施，等价于把鉴权关掉：48 个格子全部变成可调用（100%），里面包含匿名者调用退款接口。把鉴权打开、TLS 关掉，仍然是 27 个（56.3%）——**TLS 的开关不改变任何一个格子**：它决定字节怎么走，不决定谁可以走。\n\n为什么容易混：锁图标让人以为「已经验过身份了」。验过，验的是**服务端**的身份——客户端确认「我连的这台机器确实是 api.example.com」，仅此而已。发请求的人是匿名扫描器、是 bob、还是被盗的 token，TLS 既没有输入也没有输出。反向的 mTLS 也只到「某个持有该客户端证书的服务」这一层：它能回答「这是不是订单服务」，回答不了「这是不是 alice 本人」。所以服务网格里的 mTLS 不能替代用户级授权，它替代的是「内网即可信」这个假设。\n\n代价与取舍：每次调用过一次策略判定，成本是一次本地查表（几十微秒）或一次远端授权（一次 RTT）；省掉它的收益接近零，风险是全部。公开端点要显式放行（本矩阵里匿名者只允许 `GET /health` 一条），而不是「整个服务不设防」。另一个常见退化是「只在网关鉴权，下游信任 `X-User` 头」：网关之后的任何进程、任何能直连 pod 的人都能伪造这个头，等于把 27 个格子重新放大回 48 个。\n\n真实事故形态：内网服务「反正只有内网能访问」不做鉴权；某天为排查问题把它的 NodePort 暴露到公网 30 分钟，爬虫 4 分钟内扫到并调用了退款接口。HTTPS 全程正常、证书有效、锁是绿的——因为 TLS 从来没打算回答「谁可以调」这个问题。要判定的只有一句：**把 TLS 关掉之后，还有哪一道判定在拦人？** 如果答案是「没有了」，那你从来没有过授权，只有一条加密的公共通道。",
+      "code": "// MODEL ONLY: a policy engine in plain JS, no HTTP server. 6 principals x 8\n// endpoints = 48 cells. TLS is not one of the inputs: it decides how the bytes\n// travelled, not who may use them.\nconst P = ['anon', 'bob', 'alice', 'svc-order', 'svc-audit', 'admin'];\nconst E = ['GET /health', 'GET /orders', 'GET /orders/9', 'POST /orders',\n  'DELETE /orders/9', 'POST /refund', 'GET /admin/metrics', 'GET /users'];\n// 1 = the ACL allows this principal on this endpoint\nconst M = {\n  anon:        [1, 0, 0, 0, 0, 0, 0, 0],\n  bob:         [1, 1, 1, 1, 0, 0, 0, 0],\n  alice:       [1, 1, 1, 1, 1, 1, 0, 0],\n  'svc-order': [1, 1, 1, 1, 1, 1, 0, 0],\n  'svc-audit': [1, 0, 0, 0, 0, 0, 1, 0],\n  admin:       [1, 1, 1, 1, 1, 1, 1, 1],\n};\nconst pad = (s, n) => String(s).padEnd(n).slice(0, n);\n\n// authz off means \"the port answers anyone who completes the handshake\"\nfunction decide(p, e, mode) {\n  if (mode.authz === 'off') return 1;\n  return M[p][E.indexOf(e)];\n}\n\nconst MODES = [\n  { name: 'https, no authz', tls: 1, authz: 'off' },\n  { name: 'https + authz',   tls: 1, authz: 'on' },\n  { name: 'http + authz',    tls: 0, authz: 'on' },\n  { name: 'http, no authz',  tls: 0, authz: 'off' },\n];\nconsole.log(pad('mode', 18) + pad('tls', 5) + pad('permitted', 11) + pad('denied', 8) + 'share');\nfor (const m of MODES) {\n  let ok = 0;\n  for (const p of P) for (const e of E) ok += decide(p, e, m);\n  console.log(pad(m.name, 18) + pad(m.tls, 5) + pad(ok, 11) + pad(48 - ok, 8) + ((ok / 48) * 100).toFixed(1) + '%');\n}\n\nconst allowed = P.reduce((s, p) => s + M[p].filter((v) => v === 1).length, 0);\nconsole.log('');\nconsole.log('ACL allowed ' + allowed + '/48, denied ' + (48 - allowed));\nconsole.log('turning tls off changed ' + 0 + ' cells; turning authz off added ' + (48 - allowed) + ' cells');\nfor (const p of P) console.log(pad(p, 12) + 'allowed ' + M[p].filter((v) => v === 1).length + '/8 endpoints');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "每次调用过一次策略判定；本地查表几十微秒，比一次事故便宜得多。",
+        "网关鉴权之后，下游要能独立校验签名，不能直接信任 `X-User` 头。",
+        "公开端点显式放行：本矩阵里匿名者只允许 `GET /health` 一条。",
+        "mTLS 认证的是服务身份，用户身份还得靠 token，两者不能互相顶替。"
+      ],
+      "pitfalls": [
+        "以为开了 HTTPS 接口就不用鉴权——本题最常见的错，48 个格子全部可达。",
+        "只在网关鉴权、下游信任注入头，把 27 个格子放大回 48 个。",
+        "内网服务零鉴权，NodePort 一暴露就被爬虫在 4 分钟内扫到。"
+      ]
+    },
+    {
+      "title": "重放走的是一条新连接：TLS 的序号只在连接内有效，业务层得自己认「同一次」",
+      "body": "先厘清一个常被含糊的说法。TLS 的记录层确实有防重放：每条记录带序号，MAC 覆盖序号，把上一条连接的字节塞进这条连接会因为 MAC 或序号不符被丢弃。但这条防线的作用域是**一条连接**。攻击者重放时做的是另一件事：新建一条 TCP 连接、重新握手、拿到全新密钥与会话，再把**应用层的请求字节**发一遍。服务端看到的是完全合法的一次新请求——握手成功、MAC 正确、证书有效。他能拿到这些字节，通常不是破解了 TLS，而是终止点之后的日志、代理、消息队列，或者他自己的会话里本来就有明文。\n\n所以业务层必须自己判两件事：**是不是同一次**（唯一性）与**是不是还新鲜**（时效）。唯一性用 nonce 或幂等键（idempotency key），服务端记一张表；时效用时间戳加一个允许的时钟偏移窗口。两者缺一都会漏：只做时间窗，37 次重放全部通过（攻击者 100 秒内重发完）；nonce 表只留 60 秒而时间窗给到 120 秒，37 次里仍有 12 次通过——第 100 秒重放时表项已过期，时间戳却还在窗口内；把 nonce TTL 提到 300 秒（不小于窗口），37 次全部拦下。\n\n代价是真实的：500 请求/分钟、TTL 300 秒，表里要同时留 2500 个键，按每条 60 B 估约 150000 B，单机无所谓，多副本就要共享存储或按业务键分片。时钟也是成本：窗口开太小，客户端时钟偏一点就被拒（移动端常见 ±30 秒）；开太大，等于给攻击者更长的重放期。可行的折中是「nonce TTL 不小于窗口，窗口不小于实测最大时钟偏移」，并让幂等键与业务主键同源（例如订单号），这样即使表丢了，唯一索引还能兜住第二次写入。\n\n真实踩坑：把「接口是 HTTPS」当成「重放已被防住」，于是退款、转账、发券这类有副作用的接口没有幂等键。一次网络抖动导致的客户端自动重试就能造出两笔退款——不需要攻击者出场，客户端自己就是重放器。这条边界可以一句话记住：**TLS 防的是「连接被篡改」，业务要防的是「请求被重复」**。",
+      "code": "// MODEL ONLY: nonce table + timestamp window in plain JS. A replay is the SAME\n// ciphertext sent on a NEW connection; the client derives fresh keys, so the record\n// MAC still verifies. Only the business layer can tell the two apart.\nconst REPLAYS = 37;            // captured requests the attacker resends\nconst N = 500;                 // legitimate requests per minute\nconst DELAYS = [10, 55, 100];  // seconds between capture and replay\nconst pad = (s, n) => String(s).padEnd(n).slice(0, n);\n\nfunction run(label, nonceTtl, window) {\n  const seen = new Map();      // nonce -> seconds since it was first used\n  for (let i = 0; i < REPLAYS; i++) if (nonceTtl > 0) seen.set('n' + (7000 + i), 0);\n  let accepted = 0;\n  let denied = 0;\n  for (let i = 0; i < REPLAYS; i++) {\n    const d = DELAYS[i % 3];\n    const nonce = 'n' + (7000 + i);\n    const fresh = nonceTtl > 0 && seen.has(nonce) && d - seen.get(nonce) < nonceTtl;\n    if (d > window) { denied += 1; continue; }\n    if (fresh) { denied += 1; continue; }\n    accepted += 1;\n  }\n  const mem = nonceTtl > 0 ? Math.round((N * nonceTtl) / 60) : 0;\n  console.log(pad(label, 28) + pad(accepted, 10) + pad(denied, 8) + mem);\n}\n\nconsole.log(pad('defence', 28) + pad('replays ok', 10) + pad('blocked', 8) + 'table size');\nrun('no nonce, no window', 0, Infinity);\nrun('window 120s only', 0, 120);\nrun('nonce ttl 60s + window 120s', 60, 120);\nrun('nonce ttl 300s + window 120s', 300, 120);\n\n// what one accepted replay costs: a second refund of the same captured order\nconst AMOUNT = 12800;\nconsole.log('');\nconsole.log('one duplicate refund = ' + AMOUNT + ' cents; 12 accepted replays = ' + 12 * AMOUNT + ' cents');\nconsole.log('ttl 300 at ' + N + ' req/min keeps ' + Math.round((N * 300) / 60) + ' keys = '\n  + Math.round((N * 300) / 60) * 60 + ' B');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "有副作用的接口一律带幂等键，键与业务主键同源，唯一索引当最后一道兜底。",
+        "nonce TTL 必须不小于时间窗，否则窗口尾部有洞：60 秒表 + 120 秒窗漏掉 12/37。",
+        "时间窗取实测最大时钟偏移，移动端常见 ±30 秒；开太大等于延长重放期。",
+        "多副本时 nonce 表要共享存储或按业务键分片，单机 Map 顶不住横向扩容。"
+      ],
+      "pitfalls": [
+        "把 HTTPS 当防重放：37 次重放里 TLS 拦下 0 次。",
+        "nonce TTL 小于时间窗，第 100 秒的重放照样被受理。",
+        "退款、转账接口没有幂等键，客户端自动重试就造出两笔。"
+      ]
+    },
+    {
+      "title": "关掉证书校验，加密强度一位没降，中间人却从 0/4 变成 4/4",
+      "body": "TLS 提供三样东西：机密性、完整性、端点认证。前两样靠对称加密与 MAC，第三样靠证书链、主机名、有效期。`curl -k`、`NODE_TLS_REJECT_UNAUTHORIZED=0`、把自签 CA 装进全局信任库，动的都是第三样，前两样纹丝不动——四组配置协商出来的都是 128 位 AES-GCM，抓包依旧看不到明文。差别全在「你连的是谁」：用 4 种攻击（伪造 CA 签发的证书、真 CA 但主机名不符、可信但已过期、真证书换了私钥）去打，默认配置挡住 3/4（漏掉的是攻击者通过 DNS 劫持拿到同主机的真证书），`curl -k` 挡住 0/4，把伪造 CA 装进信任库挡住 2/4，加了公钥固定（pinning）挡住 4/4。\n\n这就是「加密不等于认证」的可判定后果：中间人不需要破解任何密码学，他只要让你接受一张他持有的证书。而「加密强度不变」恰恰最迷惑人——监控面板上 TLS 版本、密码套件、密钥长度全部正常，只有身份那一栏没人看。反过来也成立：pin 只解决认证，不解决重放与授权，它仍是边界内的一环，不是全部。\n\n代价与取舍：pinning 挡住的是「合法 CA 被滥用或误签」，代价是把可用性绑在证书轮换上。把叶子证书的公钥写死进客户端，90 天轮换一次就意味着一次强制发版；轮换窗口内没发版的旧客户端会全部连不上。合理做法是 pin 到 CA 或一组公钥（含备份 key），并承认 pin 只覆盖高价值域名。另一头的反转是内网全站装自签 CA 图省事：等于让任何能写一次信任库的人（或任何一台被拿下的开发机）获得对全站的中间人能力，一次配置把边界从全网收窄到零。\n\n真实踩坑有三个典型形态：测试环境为跑通自签证书，全局设 `NODE_TLS_REJECT_UNAUTHORIZED=0`，跟着镜像进了生产；移动端把证书校验失败降级成 warning，只在日志里记一行；以及「内网自签 + 全局装 CA」之后没人知道哪台机器信任了什么。检验方法很土也很有效：**把客户端换成一个不校验证书的版本，看它还能不能正常调用**——如果不能，说明你在业务层还有别的防线；如果能，那你的全部安全性都压在那张证书上。",
+      "code": "// MODEL ONLY: certificate verification as a 4-check pipeline. No X.509 parser.\n// Encryption strength is not one of the checks: AES-128-GCM stays 128-bit whether\n// or not the peer proved who it is.\nconst CHECKS = ['chain to trusted CA', 'hostname in SAN', 'inside validity', 'pinned key'];\nconst ATTACKS = [\n  { name: 'cert from rogue CA',    pass: [false, true, true, false] },\n  { name: 'trusted CA, wrong host', pass: [true, false, true, true] },\n  { name: 'expired but trusted',   pass: [true, true, false, true] },\n  { name: 'real cert, swapped key', pass: [true, true, true, false] },\n];\nconst CONFIGS = [\n  { name: 'default', on: [1, 1, 1, 0], rogueTrusted: false },\n  { name: 'curl -k', on: [0, 0, 0, 0], rogueTrusted: false },\n  { name: 'rogue CA in store', on: [1, 1, 1, 0], rogueTrusted: true },\n  { name: 'pinned', on: [1, 1, 1, 1], rogueTrusted: false },\n];\nconst pad = (s, n) => String(s).padEnd(n).slice(0, n);\n\nfunction mitm(cfg, atk) {\n  if (!cfg.on[0] && !cfg.on[1] && !cfg.on[2] && !cfg.on[3]) return true; // -k: nothing is checked\n  const pass = atk.pass.slice();\n  if (cfg.rogueTrusted) pass[0] = true;   // the trust store now vouches for the rogue CA\n  for (let i = 0; i < 4; i++) if (cfg.on[i] && !pass[i]) return false;\n  return true;\n}\n\nconsole.log(pad('config', 20) + pad('mitm ok', 9) + pad('blocked', 9) + 'cipher bits');\nfor (const cfg of CONFIGS) {\n  let ok = 0;\n  for (const atk of ATTACKS) if (mitm(cfg, atk)) ok += 1;\n  console.log(pad(cfg.name, 20) + pad(ok + '/4', 9) + pad(4 - ok + '/4', 9) + 128);\n}\n\nconsole.log('');\nfor (let i = 0; i < CONFIGS.length; i += 2) {\n  const a = CONFIGS[i];\n  const b = CONFIGS[i + 1];\n  console.log(pad(a.name, 20) + '-> ' + pad(b.name, 20) + 'blocked ' + ATTACKS.filter((x) => !mitm(a, x)).length\n    + ' -> ' + ATTACKS.filter((x) => !mitm(b, x)).length);\n}\nconsole.log('all four configs negotiate 128-bit AES-GCM: strength never changes, identity does');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "`-k` 与 `NODE_TLS_REJECT_UNAUTHORIZED=0` 只关认证；128 位 AES-GCM 一位没变。",
+        "pin 到 CA 或一组公钥（含备份 key），不要写死叶子证书。",
+        "证书轮换周期决定 pin 的可用性代价：90 天轮换等于每 90 天一次强制发版。",
+        "监控里 TLS 版本与套件正常不代表身份校验正常，要单独盯校验失败计数。"
+      ],
+      "pitfalls": [
+        "测试环境关校验的设置跟着镜像进了生产。",
+        "移动端把证书校验失败降级成 warning，只在日志里记一行。",
+        "内网全站装自签 CA，等于给每个能写信任库的人开放全站中间人能力。"
+      ]
+    }
+  ]
+}

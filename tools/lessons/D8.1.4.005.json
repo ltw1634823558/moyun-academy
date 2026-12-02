@@ -1,0 +1,83 @@
+{
+  "kp_id": "D8.1.4.005",
+  "sections": [
+    {
+      "title": "概念：依赖安全是什么、由哪几部分组成",
+      "body": "**它解决的问题：一个你签字发布的产物里，大部分行不是你写的。** 一个 61 个包的安装树，手写清单只声明 9 个直接依赖，另外 52 个由别人替你选；包名 `trans52` 在你的源码里出现 0 次，它的 `postinstall` 脚本照样在你的 CI 上执行。依赖安全要回答三个可判定的问题：装进来的字节是谁选的（名字解析到谁、版本范围放开多宽、哈希对不对）、这些字节里有什么（已知漏洞、抢注投毒、被劫持的维护者账号）、出事之后多久能说清影响面（哪些机器、哪个版本、由谁引入）。没有它，后果不是「有风险」而是具体数字：名字被人抢注，每次安装拿到的都是别人的代码；范围写成 `^1.2.3`，16 次安装解析出 6 个不同版本，其中 3 次落在被投毒的 1.4.7 上；漏洞公布后要回答「哪里用了它」，在 61 份 `package.json` 里 grep 命中 0 行。\n\n**最小构成是四件，缺一件就有一条路是黑的。** 第一件是**名字与来源**：registry 地址、作用域（`@corp/name` 这种带命名空间的写法）、私有源、镜像；它决定「这个字符串最终指向谁」，也决定解析失败时会不会静默回退到公共源。第二件是**版本与锁定**：范围怎么写（`^`、`~`、精确版本）、`lockfile` 里记了什么（版本、resolved、`integrity` 哈希）、用 `npm ci` 还是 `npm install`；它决定「今天的清单和明天装出来的是不是同一份字节」。第三件是**内容清单**：依赖树与 `SBOM`（软件物料清单，`SPDX` 或 `CycloneDX` 这类格式），加上 CVE 数据库；它决定「出事时能不能一次查出受影响的包和引入路径」。第四件是**执行面与策略**：安装期脚本（`preinstall`、`install`、`postinstall`、`prepare`）、CI 门禁、允许清单；它决定「装的那一刻会不会执行别人的代码」。\n\n**边界要划在三处。** 一、**不等于漏洞扫描**：`npm audit` 查的是有 CVE 编号的已知漏洞，而抢注和投毒发生在「有 CVE 之前」，扫描器看不见；反过来，扫描器报 100 条也不代表你被投毒。二、**不等于锁版本**：锁死只买「可复现」，不买「可信」；一个被锁死的投毒版本，16 次安装装 16 次，锁得越稳传得越广。三、**不等于镜像扫描**：镜像扫描看运行时的层，依赖安全看构建时的解析；只查一层都留缺口。它和代码审计的分界也很干脆：SAST 看你写的行，依赖安全看别人写的行怎么进来。\n\n**一个最小例子。** 61 个包的树，app 直接依赖 9 个，`trans52` 被报有洞。在 61 份 `package.json` 里搜 `trans52`，命中 0 行——没有任何人直接声明它；`package-lock.json` 里有 1 条；从它沿依赖边反向走，访问 20 个节点后发现 19 个包能把它拉进来，其中 7 个是直接依赖，只有 3 个已有补丁版本。所以真正的修复面是 7 行清单，既不是 1 个包，也不是 1 条 CVE——依赖安全提供的就是这个「从 1 条告警到 7 行改动」的判断。",
+      "tips": [
+        "`lockfile` 是「装出来什么」的快照，`SBOM` 是「由什么组成」的清单，两者不能互替。",
+        "验收标准很硬：能不能在 10 分钟内答出「哪台机器、哪个版本、谁引入的」。",
+        "第一动作不是扫描，而是把解析权收回来：作用域 + 私有源优先 + 锁文件进版本库。"
+      ],
+      "pitfalls": [
+        "把 `npm audit` 的输出当成依赖安全的全集：它只覆盖有 CVE 编号的已知漏洞，抢注与投毒在它视野之外。",
+        "把「锁了版本」当成「内容可信」：锁文件保证可复现，不保证来源。",
+        "以为 devDependencies 不进生产就无关：CI 与构建机都装它们，安装脚本在那一刻就执行。"
+      ]
+    },
+    {
+      "title": "安装器把字符串变成 tarball：能改名字的人比能改你代码的人多",
+      "body": "`npm install` 的动作可以拆成一条链：读清单里的字符串 -> 向 registry 查元数据 -> 拿到 tarball 地址与完整性哈希 -> 下载解包 -> 跑安装期脚本。链上每一步的输入都由别人提供，而**攻击者只需要让某个字符串指向他的包**，不需要碰你一行代码。这条链有两个入口，性质完全不同。\n\n第一个是**手打入口（`typosquatting`，仿冒包名）**。以 `cross-env` 为例，编辑距离 1 的邻域（删一个字符、换相邻两个字符、重复一个字符、去掉连字符）一共 22 个合法名字；公共源上只被占了 1 个（`crossenv`），剩下 21 个谁都能注册。一个团队在 README、CI 配置、运维手册里手打的包名是 7 个，手打面就是 7 x 22 = 154 个可能被误输入的名字；按每 40 次手打命中 1 次的模型，一个季度 120 次手打安装里会有 3 次落到邻域名上。命中之后不会报错——包能装上、脚本能跑、构建是绿的，唯一的异常是名字差一个字符。\n\n第二个是**自动解析入口（`dependency confusion`，依赖混淆）**。它不需要任何人打错字：12 个私有包名，其中 3 个在公共源上被占、9 个没被占；只要解析顺序允许「私有源没有就去公共源找」，那 9 个名字就等于开在公网上的入口。解法不是改代码而是改名字：加 `@corp/` 作用域之后，这些名字在公共源上根本不存在，入口从 9 个变成 0 个。\n\n为什么容易发生：安装器的默认行为是「尽力装成功」——镜像没同步、私有源超时、名字不存在，都可能走到回退路径，而回退是静默的，日志里只留一行 resolved。这也解释了防线该挡在哪一步：**挡在名字解析那一步**（作用域 + 私有源优先 + 禁用回退 + 关键邻域名预占），而不是挡在安装后的扫描里——扫描器对一个刚发布 40 分钟的投毒包没有任何可查记录。这条防线的代价是钱和维护：21 个邻域名要持续占位，私有源要保证可用性，禁用回退意味着镜像故障时构建直接红，而不是悄悄装到别的东西。",
+      "code": "// MODEL ONLY: no network, no registry. Counts two name-resolution surfaces: what a human\n// types (typosquatting) and what the resolver picks (dependency confusion).\n// Magnitudes are assumptions: 7 names typed by hand, a 342-package tree, 12 private names,\n// 1 lookalike hit per 40 hand-typed installs.\nconst NAME = 'cross-env';\nconst ALPHA = /^[a-z][a-z0-9-]*$/;\nconst TAKEN = new Set(['cross-env', 'crossenv', 'cross-env-cli', 'cross-env-shell', 'cross-envs']);\n\nfunction neighborhood(name) {\n  const out = new Set();\n  const a = [...name];\n  for (let i = 0; i < a.length; i += 1) out.add(a.slice(0, i).join('') + a.slice(i + 1).join(''));  // delete one\n  for (let i = 0; i + 1 < a.length; i += 1) {                                                       // swap two\n    const b = a.slice(); [b[i], b[i + 1]] = [b[i + 1], b[i]]; out.add(b.join(''));\n  }\n  for (let i = 0; i < a.length; i += 1) out.add(a.slice(0, i).join('') + a[i] + a[i] + a.slice(i + 1).join('')); // double one\n  for (let i = 1; i < a.length; i += 1) if (name[i] === '-') out.add(name.slice(0, i) + name.slice(i + 1));      // drop hyphen\n  out.delete(name);\n  return [...out].filter((s) => ALPHA.test(s) && !s.includes('--') && !s.endsWith('-'));\n}\n\nconst near = neighborhood(NAME);\nconst free = near.filter((s) => !TAKEN.has(s));\nconsole.log('name', NAME, '| edit-distance-1 neighbors:', near.length);\nconsole.log('namesakes registered:', near.length - free.length, '| free to squat:', free.length, '| e.g.', free.slice(0, 4).join(' '));\n\n// surface 1: only names a human types can be mistyped\nconst TYPED = 7, TREE = 342, INSTALLS = 120;\nconsole.log('hand-typed surface:', TYPED * near.length, '| resolver-owned names per install:', TREE - TYPED);\nconsole.log('lookalike hits over', INSTALLS, 'hand-typed installs:', Math.floor(INSTALLS / 40));\n\n// surface 2: names nobody types; the resolver picks them from a manifest\nconst PRIVATE = 12, RESERVED = 3, SCOPED = 0;\nconsole.log('private names:', PRIVATE, '| namesakes taken upstream:', RESERVED);\nconsole.log('confusion entries (unscoped):', PRIVATE - RESERVED, '| after @corp/ scoping:', PRIVATE - PRIVATE);",
+      "codeLang": "javascript",
+      "tips": [
+        "把与主包编辑距离 1 的邻域名注册下来，比事后扫描便宜：`cross-env` 就有 21 个入口。",
+        "私有包一律加作用域：`@corp/x` 在公共源上根本不存在，混淆攻击失去落点。",
+        "私有源解析失败要「失败并告警」，不能「回退公共源」——回退是静默的，日志里只有一行 resolved。"
+      ],
+      "pitfalls": [
+        "以为装上了就是对的：仿冒包不报错、能跑、构建是绿的，唯一异常是名字差一个字符。",
+        "以为私有源里有就够了：12 个私有名有 9 个在公共源没被占，回退一次就装到别人的包。",
+        "在 README 和 CI 里手打包名却不做校验：手打面 154 个名字，每 40 次安装有 1 次落到邻域名。"
+      ]
+    },
+    {
+      "title": "^1.2.3 是把「选哪份字节」的权力交给发布者，lockfile 才把它收回",
+      "body": "版本范围不是「允许的区间」，而是**每次安装时的一次重新选择**。`^1.2.3` 的意思是「给我 1.x 里最新的那个」；谁发布得快，谁就成为你下次装到的东西。发布者能做的事比多数人以为的多：发新版本、撤版本、移动 `latest` 标签——三件事都不需要通知你。\n\n把一次发布事故放进时间轴，数字就很直白：依赖声明 `^1.2.3`，registry 上 1.x 一共发布了 6 个匹配版本，其中 1.4.7 在第 12 天发布、第 19 天被撤下。16 次安装（8 次 CI + 8 次开发机）里，浮动解析得到 **6 个不同版本**，其中 **3 次落在 1.4.7** 上——都发生在第 12 到 18 天，也就是投毒版本在线的那一周。钉死 1.3.5 的那一组，16 次全是 1.3.5，落在投毒版本上 0 次。范围放开的宽度可以直接数：`^1.2.3` 允许 registry 从 6 个候选里挑，`~1.2.3` 只有 1 个，精确版本 1 个，`*` 是 8 个；`latest` 只有 1 个，但那 1 个由标签决定、随时可以改指向。\n\n第二层保险是**哈希**。`lockfile` 里每条记录带 resolved 和 `integrity`；第 12 天那次安装拿到的 tarball 哈希是 `sha512-77ab`，与锁文件里的 `sha512-9f2c` 不符——正确行为是失败，而不是「重试一次」。这就是「锁版本」和「锁字节」的差别：版本号是给发布者的建议，哈希是对下载内容的断言。\n\n代价记在维护量上：把 61 个包全部钉死，就是 61 行需要人跟的清单；上游一年发 12 次版本，理论上一年 732 行手工编辑。所以成熟团队不手工 pin，而是用自动升级机器人加 `npm ci` 加门禁：**人只审 diff，机器负责把候选版本列出来**。`npm install` 与 `npm ci` 的分工也在这里——前者会重写 `lockfile`，后者在清单与锁不一致时直接失败，CI 上只能用后者。最后一个反转要记住：对一个已经停止维护的包，锁死等于把补丁也锁在门外，此时「可复现」买到的是「可复现的已知漏洞」。",
+      "code": "// MODEL ONLY: no npm, no registry. One range is resolved against a fixed publish timeline,\n// twice: floating install vs install from a lockfile. Magnitudes are assumptions:\n// 16 install events in 22 days (8 CI + 8 dev machines), 1.4.7 published day 12 and yanked\n// day 19, the lockfile pins 1.3.5.\nconst REG = [\n  ['1.2.0', 0], ['1.2.3', 0], ['1.3.0', 6], ['1.3.5', 9], ['1.4.0', 11],\n  ['1.4.7', 12], ['1.4.8', 21], ['2.0.0', 25],\n];\nconst YANK_DAY = 19;\nconst LOCKED = '1.3.5';\nconst parse = (v) => v.split('.').map(Number);\nconst cmp = (a, b) => {\n  const x = parse(a); const y = parse(b);\n  for (let i = 0; i < 3; i += 1) if (x[i] !== y[i]) return x[i] - y[i];\n  return 0;\n};\nconst satisfies = (v) => cmp(v, '1.2.3') >= 0 && parse(v)[0] === 1;\nconst EVENTS = [0, 3, 6, 9, 12, 15, 18, 21, 0, 20, 0, 20, 0, 20, 0, 20];\nconst pickFloating = (day) => {\n  const live = REG.filter(([v, d]) => d <= day && satisfies(v) && !(v === '1.4.7' && day >= YANK_DAY));\n  return live.length ? live[live.length - 1][0] : 'none';\n};\nconst rows = EVENTS.map((day) => ({ day, floating: pickFloating(day) }));\nconst versions = new Set(rows.map((r) => r.floating));\nconst bad = rows.filter((r) => r.floating === '1.4.7').length;\nconsole.log('install events:', rows.length, '| distinct versions floating:', versions.size, [...versions].join(' '));\nconsole.log('installs on the compromised 1.4.7:', bad, '/', rows.length, '| on the locked 1.3.5: 16 / 16');\n\n// how many of the 8 published builds each range lets the registry pick from\nconst width = (r) => REG.filter(([v]) => {\n  const [maj, min] = parse(v);\n  if (r === '*') return true;\n  if (r === 'latest') return false;\n  if (r[0] === '^') return maj === 1 && cmp(v, '1.2.3') >= 0;\n  if (r[0] === '~') return maj === 1 && min === 2 && cmp(v, '1.2.3') >= 0;\n  return v === r;\n}).length;\nfor (const r of ['^1.2.3', '~1.2.3', '1.2.3', '*']) {\n  console.log('  ' + r.padEnd(7) + '-> candidates the registry may hand you: ' + width(r));\n}\nconst want = 'sha512-9f2c';\nconst got = bad > 0 ? 'sha512-77ab' : 'sha512-9f2c';\nconsole.log('lockfile integrity', want, '| tarball heard on day 12:', got, '| match:', want === got);",
+      "codeLang": "javascript",
+      "tips": [
+        "CI 一律 `npm ci`：它不重写 `lockfile`，清单与锁不一致时直接失败，这是特性不是障碍。",
+        "锁文件要进版本库并参与 review：版本漂移唯一可审的 diff 就是它。",
+        "收紧到 ~ 或精确版本只对关键路径划算，全量收紧的代价是每年 732 行手工编辑。"
+      ],
+      "pitfalls": [
+        "以为提交了 `lockfile` 就锁住了：`npm install` 会原地重写它，改完还不提醒你。",
+        "把 `^1.2.3` 当成「最多到 1.x」的静态承诺：它是每次安装的一次重新选择。",
+        "`integrity` 不匹配时「重试一次」：哈希不符意味着字节不对，重试只会再拿一次错字节。"
+      ]
+    },
+    {
+      "title": "「哪里用了它」是反向可达查询：源码里搜不到，因为没人声明它",
+      "body": "漏洞响应的时钟由三段组成：**定位**（哪些包、哪些机器、由谁引入）、**修复**（升版还是换包）、**发布**（重新构建与验证）。多数团队把时间花在第一段，而第一段慢往往是因为用错了工具。\n\n传递依赖有一个反直觉的性质：**它不出现在任何手写的清单里**。`trans52` 只出现在 `package-lock.json` 的一行记录里，以及构建产物里；在 61 份 `package.json` 里 grep，命中 0 行。所以「搜一下代码」这条路从一开始就不通——不是搜得慢，是搜不到。要回答「谁引入了它」，只能在依赖图上做**反向可达查询**：从受害包出发沿依赖边向上走，收集所有能到达它的节点。这次走法访问了 20 个节点，得到 19 个受影响包、7 个直接依赖；如果改成把 61 个包的全图扫一遍，代价是 143 条边。图查询的价值不在快，而在**能答出全扫答不出的东西**：路径。\n\n`SBOM`（软件物料清单）的作用就在这里，但它常被误解成「一份清单文件」。真正的价值是三个属性：**结构化**（能查询，不是只能阅读）、**绑定构建**（同一次构建、同一批哈希，不是事后重建的当前状态）、**含关系**（谁依赖谁，而不只是有哪些包）。`SPDX` 偏合规与许可证，`CycloneDX` 偏组件与依赖关系，两者都能表达依赖图，选哪个取决于这份清单交给谁。反过来，如果 `SBOM` 是漏洞公布之后才生成的，它描述的是今天的树，而不是出事那天的树——响应时最需要的那份恰好没有。\n\n修复面也由这张图决定：19 个受影响包里 7 个是直接依赖，其中 3 个有补丁版本；剩下 4 个的上游没发版，只能等或者换。这解释了为什么「能查到」比「能修好」更值钱：查不到的时候，7 行改动会被误当成 1 个包的升级；查到之后，排期才是「3 个能升、4 个要谈」。定位时间的差别是可结算的：一次图查询给出路径，一次全量扫描只给出「有 19 个包受影响」这个数字，而修复要的是名字。",
+      "code": "// MODEL ONLY: no npm, no registry. Builds a 61-node install tree (app + 9 direct + 51\n// transitive over 4 layers), then answers one question two ways: who pulls in the\n// vulnerable package? Text search over the manifests vs reverse walk over the graph.\nconst LAYERS = [[1, 9], [10, 22], [23, 37], [38, 50], [51, 60]];\nconst name = (i) => (i === 0 ? 'app' : i <= 9 ? 'direct' + i : 'trans' + i);\nconst N = 61;\nlet seed = 20260812;\nconst rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; };\nconst edges = new Map();\nfor (let i = 0; i < N; i += 1) edges.set(name(i), new Set());\nfor (let i = 1; i <= 9; i += 1) edges.get('app').add(name(i));           // 1 root -> 9 direct\nfor (let l = 1; l < LAYERS.length; l += 1) {\n  const [p0, p1] = LAYERS[l - 1];\n  const [c0, c1] = LAYERS[l];\n  for (let c = c0; c <= c1; c += 1) {\n    edges.get(name(p0 + (c - c0) % (p1 - p0 + 1))).add(name(c));         // one fixed parent\n    if (rnd(2) === 1) edges.get(name(p0 + rnd(p1 - p0 + 1))).add(name(c)); // plus 0-1 extra\n  }\n}\nconst rev = new Map([...edges.keys()].map((n) => [n, new Set()]));\nfor (const [p, cs] of edges) for (const c of cs) rev.get(c).add(p);\nconst reach = (start) => {\n  const seen = new Set([start]); const st = [start];\n  while (st.length) { const n = st.pop(); for (const p of rev.get(n)) if (!seen.has(p)) { seen.add(p); st.push(p); } }\n  return seen;\n};\nlet TARGET = name(10);\nfor (let i = 10; i < N; i += 1) if (reach(name(i)).size > reach(TARGET).size) TARGET = name(i);\nconst who = reach(TARGET);\nconst bump = [...who].filter((n) => n !== TARGET && n !== 'app' && !n.startsWith('trans'));\nconst FIXED = new Set(['direct1', 'direct2', 'direct4']);   // model: upstreams that shipped a fix\nconst fixed = bump.filter((n) => FIXED.has(n)).length;\nconst edgeCount = [...edges.values()].reduce((a, s) => a + s.size, 0);\nconsole.log('nodes:', N, '| edges:', edgeCount, '| widest transitive:', TARGET);\nconsole.log('reached by', who.size - 1, 'of', N - 1, 'packages | direct deps to bump:', bump.length, bump.join(' '));\nconsole.log('of those', fixed, 'have an upstream fix |', bump.length - fixed, 'do not');\nlet naive = 0;\nfor (const [, cs] of edges) naive += 1 + cs.size;\nconsole.log('grep for the name over 61 package.json: 0 hits | reverse walk visited', who.size, 'nodes');\nconsole.log('lockfile is the only file naming it: 1 entry among', edgeCount, 'dependency lines | full scan touches', naive);",
+      "codeLang": "javascript",
+      "tips": [
+        "依赖图要在构建时归档：`SBOM` 绑定产物，事后生成的是今天的树。",
+        "反向可达查询答的是「谁引入的」，这决定改哪几行，而不是只给一个受影响包数。",
+        "61 个包、82 条边的一次查询访问 20 个节点，全扫 143 条边——差别不在速度，在答案形状。"
+      ],
+      "pitfalls": [
+        "在源码或清单里 grep 传递依赖名：61 份 `package.json` 命中 0 行，这条路本来就不通。",
+        "把 `npm audit` 的输出当影响面清单：它只报有 CVE 编号的包，路径信息很浅。",
+        "`SBOM` 事后再生成：拿到的是当前树，不是受影响版本那天的树。"
+      ]
+    },
+    {
+      "title": "冻结买的是确定性，代价记在维护量和无补丁包上",
+      "body": "三种策略放在同一条 CVE 时间轴上，差别可以用天数结算。漏洞第 0 天公布，补丁第 21 天发布：**全冻结**（钉死所有版本，季度评审才升）暴露 95 天、0 个构建坏掉、要动 61 行清单；**全自动**（每次 CI 跑 `npm update`）暴露 23 天、但有 3 个构建因为跨大版本失败；**钉死加每周评审**暴露 24 天、0 个构建坏掉。数字摆出来之后，「哪个更安全」就没有单一答案：暴露最短的是全自动，最稳的是冻结，两者都不免费。\n\n真正的反转出现在**没有补丁的包**上：一个 4 年没发版的依赖，补丁日不存在，三种策略的暴露天数完全一样——第 1 年 365 天、第 2 年 730 天、第 3 年 1095 天。这时候「锁得更死」是负收益：它把唯一的出路（换包）也一起锁住了。换包的成本不在 `lockfile` 里，在代码里：3 处调用点、41 个测试、1 个破坏性大版本。所以取舍的分界线不是「严格或宽松」，而是**这个包还有没有人维护**；有维护的用自动升级压暴露天数，没维护的只能排替换。\n\n还有一层常被漏掉：**安装期脚本是执行面，不是代码面**。61 个包里有 11 个带 `postinstall`、4 个带 `prepare`，一次 `npm ci` 执行 15 段别人的代码；`--omit=dev` 只把它降到 7 段，因为 8 段脚本挂在开发依赖上、而 CI 照样装开发依赖；`--ignore-scripts` 能压到 0 段，代价是 4 个需要编译或下载二进制的包直接不可用。这一段的意义在于：依赖安全不只问「这些代码有没有洞」，还要问「这些代码什么时候跑、以谁的权限跑」——CI 上的 `postinstall` 看得到你的部署凭据。\n\n代价的最后一笔是门禁：每次被审计拦下的构建都要等人，中位数 3.5 小时。门禁该拦的是「新增高危 + 无补丁」，而不是「所有高危」；后者会让团队学会绕过它，而绕过之后你连「谁在什么时候放行了什么」都查不到。冻结、自动、门禁三件事的共同点是：它们买的都不是「安全」，而是**把不确定性换成可结算的代价**。",
+      "code": "// MODEL ONLY: no npm, no registry. Two questions on the same 61-package tree: how much\n// code runs at install time, and how long one CVE keeps a machine exposed under three\n// maintenance policies. Timelines are model data, not measurements of any real project.\nconst PKGS = 61;\nconst POSTINSTALL = 11;   // packages shipping a postinstall script\nconst PREPARE = 4;        // packages shipping a prepare script\nconst DEV_ONLY = 8;       // of those 15 scripts, only reachable through devDependencies\nconst NATIVE = 4;         // packages whose install script compiles or downloads a binary\nconsole.log('scripts executed by one npm ci:', POSTINSTALL + PREPARE);\nconsole.log('scripts executed by npm ci --omit=dev:', POSTINSTALL + PREPARE - DEV_ONLY);\nconsole.log('scripts left by --ignore-scripts: 0, but', NATIVE, 'packages then fail to load');\nconsole.log('packages:', PKGS, '| packages whose install code anyone has read: 0');\n\n// three policies, one disclosure on day 0, the fixed version on day 21\nconst POLICIES = [\n  { name: 'freeze: pin all, bump at audit', bump: 95, broken: 0, edits: PKGS },\n  { name: 'auto: npm update on every CI', bump: 23, broken: 3, edits: 0 },\n  { name: 'pinned + weekly review', bump: 24, broken: 0, edits: 0 },\n];\nfor (const p of POLICIES) {\n  console.log('  ' + p.name.padEnd(32) + 'exposed days: ' + String(p.bump).padStart(3) +\n    ' | broken builds: ' + p.broken + ' | version lines edited: ' + p.edits);\n}\n\n// the reversal: a package that never ships a patch. Auto-bump cannot help; only a swap can.\nconst UNMAINTAINED_PATCH = null;\nfor (const y of [1, 2, 3]) {\n  const exposed = UNMAINTAINED_PATCH === null ? y * 365 : Math.min(y * 365, UNMAINTAINED_PATCH);\n  console.log('  no patch, year ' + y + ': exposed days ' + exposed + ' under every policy');\n}\nconst each = 3, tests = 41;\nconsole.log('the only exit is a swap:', each, 'call sites,', tests, 'tests, 1 breaking major');\n\n// maintenance load is the price of the freeze policy\nconst releaseCadence = 12;\nconsole.log('freeze load per year:', PKGS, 'pins x', releaseCadence, 'releases =', PKGS * releaseCadence, 'line edits');",
+      "codeLang": "javascript",
+      "tips": [
+        "有维护的包用自动升级压暴露天数，没维护的包只能排替换：分界线是维护状态，不是严格程度。",
+        "`--omit=dev` 不等于不执行脚本：15 段里还剩 7 段，CI 上照样跑。",
+        "门禁只拦「新增高危 + 无补丁」，拦全部高危会训练团队绕过它。"
+      ],
+      "pitfalls": [
+        "以为 `npm audit` fix 就修好了：它可能什么都不做，也可能顺手升一个大版本。",
+        "以为冻结版本就安全：无补丁包的暴露天数不随策略变化，365 天就是 365 天。",
+        "以为安装脚本只在本地跑：CI 的 `postinstall` 看得到部署凭据。"
+      ]
+    }
+  ]
+}

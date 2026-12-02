@@ -1,0 +1,86 @@
+{
+  "kp_id": "D8.2.5.002",
+  "sections": [
+    {
+      "title": "概念：细粒度授权是什么、由哪几部分组成",
+      "body": "**它解决什么问题：判定散落在 N 个入口，漏一个就是越权。** 一个 8 个服务的系统，每个 handler 里都写着 `if (user.role === 'admin' || doc.ownerId === user.id)`。这条判断的份数等于受保护入口的份数：新上的导出接口漏抄一次，「审计员只读、不可导出」这条需求就只生效了 7/8。后果逐条可判定：改一条规则要发 8 个服务的版，改不完就永久漂移；半年后没人能回答「谁对工资表有写权限」，因为答案散在 8 处 if 里，只能 grep；越权审计拿不出一条能对账的记录，只有代码。细粒度授权把「决定」从「执行」里拆出来：所有入口只做一件事——把 (主体, 动作, 资源, 环境) 交给一个外置的决策点，拿回 ALLOW 或 DENY，判定因此变成可版本化、可单测、可回放的产物。\n\n**最小构成是四件。** 一、PDP（策略决策点）：一次求值的输入固定为四元组——谁（principal）、对什么（resource）、做什么（action）、在什么环境下（context，含时段、来源网段、MFA 状态），输出 ALLOW/DENY 加一条 reason。二、PEP（策略执行点）：HTTP 中间件、gRPC 拦截器、SQL 代理、消息消费者，每个入口都必须挂一个；判定外置了但入口没挂 PEP，等于判定不存在——外置的是「决定」，不是「检查点」。三、策略与事实：策略是规则集合（Rego、Cedar 或一段纯函数），事实分两类——属性（部门、密级、账号状态）与关系（谁是谁的 viewer）；ReBAC 把关系存成元组 `doc:42#viewer@group:dev`，判定就是在这个元组图上做可达性搜索。四、决策日志与缓存：每条判定落一行 (四元组, 结论, 策略版本)，缓存用四元组的哈希做键；没有日志就答不出「上个月谁批的」，没有缓存则前面那次外置会变成每个请求一次远程调用。\n\n**边界划在四处。** 一、不是 RBAC：RBAC 把权限绑在有限角色上（7 个角色 × 5 种资源 = 35 条映射），一旦出现「能看本部门文档但不能看别的部门」，就得造第 8 个角色——角色数变成需求数的函数，这叫角色爆炸；ReBAC 把权限绑在关系数据上，粒度到「某人对某篇文档」。二、不是 ABAC 的全部：ABAC 是属性表达式（`部门 == 资源.部门 && 时间 < 18`），对「别人共享给我的文档」这类关系问题只能往属性里塞列表，列表长度随共享数增长。三、不是 ACL：ACL 是每篇文档挂一列 subject，是 ReBAC 的特例——只有一层、没有传递；ReBAC 的传递性正是它能用 103 条元组顶替 1200 行 ACL 的原因。四、不是「加一个中间件」：把 if 挪进中间件但 8 个服务各写一遍，判定仍有 8 份，什么都没变。\n\n**一个最小例子。** 40 篇文档分在 8 个文件夹、4 个团队、4 个组里，每组 12 人，组还能嵌组（g0 属于 g1 属于 g2 属于 g3）。整个权限只需要 103 条元组；换成扁平 ACL，得把 1200 个 (文档, 人) 对逐条写出来，多 11.7 倍，而且新加一个人要改 40 行。判 u0 能不能读 doc:d3，要从 doc:d3 走到 folder:f3、team:t3、grp:g3、grp:g2、grp:g1、grp:g0，最后落到 u0——7 跳、8 个节点。这条路径的长度就是「深度上限」这个参数的来源：上限设成 3，u0 根本不会被访问到。",
+      "tips": [
+        "PDP 回答「能不能」，PEP 保证「每个入口都问」；只做前者不做后者，判定还是散在各处的。",
+        "四元组是全部输入：换成 ReBAC 只是把「关系」这类事实存成元组，判定接口不变。",
+        "一条能落地的判据：响应里出现「给前端判断要不要显示」的权限字段，这个接口的授权就已经在客户端了。"
+      ],
+      "pitfalls": [
+        "把「接了 OPA」当成做完了授权：8 个入口里只有 3 个挂 PEP，剩下 5 个仍然各写一遍 if。",
+        "把 RBAC 加满角色当成细粒度：角色数会随需求数线性增长，第 8 个角色就是对「再加一个例外」的妥协。"
+      ]
+    },
+    {
+      "title": "外置判定不是挪个位置：每个受保护请求多付一次决策，缓存键少一维就是错判",
+      "body": "**攻击面的形状：判定外置之后，PDP 成了每个受保护请求的必经环节。** 这一步挡住的正是「漏抄分支」——8 个服务只剩一份策略，改一次全量生效。代价同时出现：它会挂（挂掉就是全站 403），它的延迟乘在每一个请求上。于是所有人都会加一层决策缓存，而缓存键是这套设计里最容易写错的地方：键写宽了命中率归零，键写窄了命中率很高、结论却是别人的。\n\n**实测（本机 node v24.14.0，2000 次请求，固定种子，可复现）**，三种键写法差一个数量级：只按主体做键 `principal`，20 个条目、命中 1980 次、命中率 99.0%，但 **469 次判定是错的**——缓存把「u7 能读 d3」的结论原样发给了「u7 读 d9」；键写成 `principal|doc`，963 个条目、命中率 51.8%、错判 0，这是能用的下界；把环境也塞进键（来源网段 × 时段，30 种组合），1953 个条目、命中率塌到 2.4%，缓存等于不存在，每个请求照样问 PDP。\n\n**为什么键会写错。** 因为人按「我关心谁」设计键，而不是按「哪些输入能改变结论」设计键。判定的输入是四元组，键就必须覆盖四元组里所有能翻转结论的维度；少一个维度不会报错，只会给出一个命中率极高、结论很错的缓存。反方向的错是「把所有上下文都塞进去」：环境是笛卡尔积的乘法项，30 种环境把 1200 个 (主体, 资源) 对放大成 36000 个键位，2000 次请求里 97.6% 是首次访问。\n\n**取舍在 context 的基数上反转。** 环境只有两三种取值时（办公网 / VPN），全键缓存仍然划算；一旦超过十种，正确做法不是继续加维度，而是换缓存的单位——不缓存「这次判定的答案」，缓存「这个人可见的资源集合」，按 (主体, 动作) 做键，环境变化时整个集合失效。\n\n**一个真实会犯的错误**：把 sha256 的 64 位 hex 键截成 4 个 hex（16 bit）来省内存。实测 1953 个不同的键被压进 1930 个槽位，出现 4 次结论冲突，也就是 4 次错判；截到 8 个 hex（32 bit）冲突归零。省下的是每个键几十字节，付出的是越权——而且它只在键多到一定规模才出现，测试环境数据少的时候完全看不见。",
+      "code": "// MODEL ONLY: PEP 把每个受保护请求交给 PDP 判一次，再按缓存键复用结论。\n// 本机实测（node v24.14.0）：只按主体做键命中 99.0% 但错判 469 次；加 context 命中率 2.4%；键截到 16 bit 出 4 次错判。\nconst crypto = require('crypto');\nconst pad = (s, n) => String(s).padEnd(n);\nconst U = Array.from({ length: 20 }, (_, i) => ({ id: 'u' + i, org: i % 4, guest: i % 5 === 4 }));\nconst D = Array.from({ length: 60 }, (_, i) => ({ id: 'd' + i, org: i % 4, owner: 'u' + (i % 20) }));\n// 整个策略只有这一行：本人放行、访客一律不放行、同组织放行\nconst decide = (u, d) => d.owner === u.id ? 'ALLOW' : u.guest ? 'DENY' : u.org === d.org ? 'ALLOW' : 'DENY';\nlet s = 20261202;\nconst rnd = n => { s ^= s << 13; s >>>= 0; s ^= s >>> 17; s ^= s << 5; s >>>= 0; return (s >>> 8) % n; };\nconst REQ = Array.from({ length: 2000 }, () => {\n  const u = U[rnd(20)], d = D[rnd(60)];\n  return { u, d, c: '10.0.' + rnd(3) + '/' + (9 + rnd(10)) };\n});\nconst KEYS = {\n  'principal': r => r.u.id,\n  'principal|doc': r => r.u.id + '|' + r.d.id,\n  'p|d|context': r => r.u.id + '|' + r.d.id + '|' + r.c,\n};\nfunction run(name, keyOf) {\n  const cache = new Map(); let hits = 0, wrong = 0;\n  for (const r of REQ) {\n    const k = keyOf(r), want = decide(r.u, r.d);\n    if (!cache.has(k)) { cache.set(k, want); continue; }\n    hits++;\n    if (cache.get(k) !== want) wrong++;\n  }\n  console.log(pad(name, 16) + pad(cache.size, 9) + pad(hits, 7) + pad((hits / REQ.length * 100).toFixed(1), 7) + wrong);\n}\nconsole.log('key space: 20 users x 60 docs = 1200 pairs, x 30 contexts = 36000');\nconsole.log(pad('cache key', 16) + pad('entries', 9) + pad('hits', 7) + pad('hit%', 7) + 'wrong');\nfor (const [n, f] of Object.entries(KEYS)) run(n, f);\n// 键进 redis 之前先 sha256，再决定截几个 hex 当 key\nconst hex = r => crypto.createHash('sha256').update(KEYS['p|d|context'](r)).digest('hex');\nconsole.log('sha256 digest = 64 hex chars, distinct digests ' + new Set(REQ.map(hex)).size);\nfor (const cut of [4, 8, 16]) {\n  const m = new Map(); let wrong = 0;\n  for (const r of REQ) {\n    const k = hex(r).slice(0, cut), want = decide(r.u, r.d);\n    if (!m.has(k)) m.set(k, want);\n    else if (m.get(k) !== want) wrong++;\n  }\n  console.log('cut ' + cut + ' hex (' + cut * 4 + ' bit): ' + m.size + ' slots, ' + wrong + ' wrong decisions');\n}\n",
+      "codeLang": "javascript",
+      "tips": [
+        "缓存键要覆盖「能改变结论的每一个输入」，而不是「你最关心的那个维度」。",
+        "只按主体缓存命中率 99.0% 却错判 469 次：命中率不是正确性指标。",
+        "环境维度是乘法项，30 种取值让命中率从 51.8% 掉到 2.4%，这时该换缓存单位而不是加维度。",
+        "sha256 键截断到 16 bit 就会撞：实测 1953 个键压进 1930 个槽，4 次冲突全部变成错判。"
+      ],
+      "pitfalls": [
+        "用 `principal` 或 `principal|action` 做键，看到 99.0% 命中率就上线——漏掉的资源维度让 469 次判定沿用了别人那篇文档的结论。",
+        "把 IP、UA、时间戳全塞进缓存键，命中率掉到 2.4%，缓存层白建还多一次序列化开销。",
+        "截断哈希当键省内存：16 bit 时 1953 个键只剩 1930 个槽，4 次冲突全部落成错判。"
+      ]
+    },
+    {
+      "title": "ReBAC 判定是图上的有界遍历：深度上限既是性能护栏，也是正确性边界",
+      "body": "**攻击面的形状：关系数据本身就是权限。** RBAC 里给一个人权限要改他的角色；ReBAC 里只需要写一条元组 `doc:d0#viewer@group:g3`。实测这条边的爆炸半径：doc:d0 的可读者从 12 人变成 48 人，多出来的 36 人与这篇文档此前没有任何关系——因为 g3 里嵌着 g2、g2 里嵌着 g1、g1 里嵌着 g0，一条边把四层组的人一次带进来。所以 ReBAC 系统里「谁能写元组」比「谁能读文档」更关键：读判定再准，也挡不住有人往图里加一条边。\n\n**判定是有界遍历，深度上限既是性能参数也是正确性边界。** 判定 = 从资源节点沿 userset 边做可达性搜索，看主体是否落在闭包里。实测 1920 次检查（48 人 × 40 篇文档，103 条元组）：上限 2 放行 0 次、读了 5760 次元组（平均 3.0 次/检查），连团队那一层都没走到；上限 3 放行 480 次、读 27240 次（14.2 次/检查）；上限 4 放行 840 次；上限 5 放行 1080 次；上限 6 放行 1200 次（22.9 次/检查），这才是正确答案。\n\n**上限 3 的账要算清楚。** 它省下 38% 的元组读取（27240 对 44040），代价是 720 次「用户打不开自己的文档」——正确判定 1200 次里有 60% 被拒。这类错误最难排查：日志里是一条干净的 DENY，没有异常也没有 500，用户只会说「我明明有权限」。所以上限不能拍脑袋定，它必须不小于业务模型里最长的那条合法路径；本例是 7 跳（doc:d3 → folder:f3 → team:t3 → grp:g3 → grp:g2 → grp:g1 → grp:g0 → u0），上限就得 ≥ 6，因为末跳的用户边是在组节点展开时读到的。\n\n**代价与反转。** 遍历成本随嵌套层数近似线性增长，而组嵌套是组织结构自带的。取舍的反转点在「读多写也多」时：把每层组的成员闭包预计算出来，判定退化成一次集合查找，但每次加人都要更新所有受影响文档的可见集合。实测给最底层的 g0 加一个人，40 篇文档（4 个团队 × 10 篇）的可见集合各多一行；加给最上层的 g3 只影响 10 篇，底层的写放大是顶层的 4 倍。人员稳定的组织目录适合预计算，人员频繁变动的项目空间适合现算。",
+      "code": "// MODEL ONLY: Zanzibar 类元组图上的有界遍历。无数据库、无 OPA、无网络。\n// 本机实测（node v24.14.0）：103 条元组顶替 1200 行 ACL；cap 3 只放行 480/1200，读取是正确时的 62%。\nconst pad = (s, n) => String(s).padEnd(n);\nconst T = [];\nfor (let i = 0; i < 40; i++) T.push(['doc:d' + i, 'viewer', 'folder:f' + (i % 8)]);\nfor (let i = 0; i < 8; i++) T.push(['folder:f' + i, 'viewer', 'team:t' + (i % 4)]);\nfor (let i = 0; i < 4; i++) T.push(['team:t' + i, 'viewer', 'group:g' + i]);\nfor (let i = 0; i < 4; i++) for (let j = 0; j < 12; j++) T.push(['group:g' + i, 'member', 'user:u' + (i * 12 + j)]);\nfor (let i = 1; i < 4; i++) T.push(['group:g' + i, 'member', 'group:g' + (i - 1)]);   // g0 < g1 < g2 < g3\nfunction check(user, obj, cap) {\n  const seen = new Set(); let reads = 0;\n  const walk = (o, r, depth) => {\n    const key = o + '#' + r;\n    if (depth > cap || seen.has(key)) return false;        // 深度上限 + 环路护栏\n    seen.add(key);\n    for (const [oo, rr, sub] of T) {\n      if (oo !== o || rr !== r) continue;\n      reads++;\n      if (sub === 'user:' + user) return true;\n      if (sub.startsWith('user:')) continue;\n      const [kind, id] = sub.split(':');\n      if (walk(kind + ':' + id, kind === 'group' ? 'member' : 'viewer', depth + 1)) return true;\n    }\n    return false;\n  };\n  return { ok: walk(obj, 'viewer', 0), reads };\n}\nconst sweep = cap => { let a = 0, r = 0;\n  for (let u = 0; u < 48; u++) for (let i = 0; i < 40; i++) { const z = check('u' + u, 'doc:d' + i, cap); if (z.ok) a++; r += z.reads; }\n  return { a, r }; };\nconst truth = sweep(99).a;\nconsole.log('tuples ' + T.length + ' vs flat ACL ' + truth + ' rows (' + (truth / T.length).toFixed(1) + 'x)');\nfor (const cap of [2, 3, 4, 5, 6]) { const z = sweep(cap);\n  console.log('cap ' + pad(cap, 3) + 'allowed ' + pad(z.a, 5) + '/ ' + truth + ', reads ' + pad(z.r, 6) + 'avg ' + (z.r / 1920).toFixed(1)); }\nconst readers = d => Array.from({ length: 48 }, (_, u) => check('u' + u, d, 99)).filter(z => z.ok).length;\nfor (let g = 0; g < 4; g++) {            // 给某个组加一个人：会让多少篇可见集合变\n  const edge = ['group:g' + g, 'member', 'user:new']; T.push(edge);\n  const n = Array.from({ length: 40 }, (_, i) => check('new', 'doc:d' + i, 99)).filter(z => z.ok).length;\n  T.splice(T.indexOf(edge), 1);   // 每条只量一次，否则新人留在底层组会污染后面三层\n  console.log('add one member to g' + g + ': ' + n + ' docs visible');\n}\nconst before = readers('doc:d0');\nT.push(['doc:d0', 'viewer', 'group:g3']);    // 一条元组直接挂最上层组\nconsole.log('one tuple doc:d0#viewer@group:g3: readers ' + before + ' -> ' + readers('doc:d0'));\n",
+      "codeLang": "javascript",
+      "tips": [
+        "元组是权限本身：一条 `doc#viewer@group` 实测把可读者从 12 人放到 48 人，写元组的接口要按「授予权限」的级别保护。",
+        "深度上限要 ≥ 业务里最长的合法路径（本例 7 跳、上限 ≥ 6），否则是静默误拒：DENY 不带原因。",
+        "cap 3 省 38% 读取、错 60% 判定；这类参数必须用正确率验收，不能用延迟验收。",
+        "闭包预计算把判定压成一次集合查找，代价是底层组加人要改 40 篇文档，是顶层的 4 倍。"
+      ],
+      "pitfalls": [
+        "用默认深度上限（常见 3~5）上线，深嵌套组的成员全部被误拒，日志里只有一条干净的 DENY。",
+        "把「加一条 viewer 元组」当低风险操作、不校验写入者：一条边等于给整棵子树的人开权限（实测 12 人到 48 人）。",
+        "遍历不做环路护栏：组互相嵌套时要么死循环要么栈溢出，必须先 seen 再展开。"
+      ]
+    },
+    {
+      "title": "deny 覆盖让策略与顺序无关：3 条规则换 6 种排列，7 个格子翻盘",
+      "body": "**攻击面的形状：补丁式叠加的策略库。** 授权需求从来不是一次写全的，是「再加一条」：第一条放行编辑器改文档，第二条放行管理员改一切，第三条拒绝远程访问工资表。三条规则写在同一个数组里，靠顺序执行、首个命中返回——这时「谁能改工资表」的答案取决于谁先被遍历到。实测 6 个角色 × 5 种资源 × 4 个动作 × 2 种环境 = 240 个判定格：R1 放行 30 格、R2 放行 40 格、R3 拒绝 24 格，其中 R1 与 R3 交叠 3 格。按首个命中求值，6 种排列给出 4 种不同的判定向量，7 个格子的结论随顺序翻盘；相对「deny 优先」的基线，6 种排列分别有 7 / 3 / 7 / 4 / 0 / 0 格判错——那 3 格就是「编辑器在远程读、写、共享工资表」，也是补丁式策略库最常见的越权形态。\n\n**deny 覆盖把顺序消掉。** 换一套求值规则：先看有没有命中的 deny，有就拒；否则看有没有命中的 allow；都没有则默认拒绝。同样 240 格、同样 6 种排列，判定向量只有 1 种、0 格随顺序变化。这不是「更严格」，是让策略集合从「有状态的序列」变成「可交换的集合」——审计时可以把规则当成无序集合来审，不用复现执行顺序；两条规则谁先写、谁后写，不再影响结论。\n\n**代价：每条规则的影响面必须算得出来。** deny 覆盖的语义下，「删掉这条规则会怎样」有唯一答案：删 R1 有 27 格改变、删 R2 有 36 格、删 R3 有 7 格。这三个数就是审计要的那一列——它回答「这条规则到底在管什么」。顺序执行的策略库给不出这个数：删掉 R1 的影响取决于 R1 原来排第几，6 种排列给出 6 个答案。代价还有一条：deny 优先意味着任何一条写宽的 deny 都会压住一片 allow，所以每条 deny 的覆盖格数要单独评审——24 格的 deny 在评审时比 3 格的危险得多。\n\n**取舍在小策略库里反转。** 只有 3 条规则、一个服务时，deny 覆盖的收益（顺序无关）几乎为零，反而多一层「先扫全部 deny」的开销和一套组合语义要解释；规则数上到几十条、写入方从一个人变成一个团队之后，顺序无关才变成刚需——因为已经没人记得住每条规则排在第几。",
+      "code": "// MODEL ONLY: 策略组合。6 角色 x 5 资源 x 4 动作 x 2 环境 = 240 个判定格。\n// 本机实测（node v24.14.0）：首个命中换 6 种顺序，7 个格子翻盘、4 种判定向量；deny 覆盖 0 格翻盘。\nconst pad = (s, n) => String(s).padEnd(n);\nconst ROLES = ['admin', 'editor', 'viewer', 'auditor', 'contractor', 'guest'];\nconst RES = ['doc', 'sheet', 'salary', 'billing', 'auditlog'];\nconst ACT = ['read', 'write', 'delete', 'share'];\nconst CTX = ['office', 'remote'];\nconst CELLS = [];\nfor (const role of ROLES) for (const res of RES) for (const act of ACT) for (const ctx of CTX)\n  CELLS.push({ role, res, act, ctx });\n// 三条互相重叠的规则：R1 R2 放行，R3 拒绝；R1 与 R3 有 3 格交集\nconst RULES = [\n  { id: 'R1', d: 'ALLOW', hit: c => c.role === 'editor' && c.act !== 'delete' },\n  { id: 'R2', d: 'ALLOW', hit: c => c.role === 'admin' },\n  { id: 'R3', d: 'DENY', hit: c => c.res === 'salary' && c.ctx === 'remote' },\n];\nconst firstMatch = (order, c) => (order.find(r => r.hit(c)) || { d: 'DENY' }).d;    // 默认拒绝\nconst denyOver = (rs, c) => rs.some(r => r.d === 'DENY' && r.hit(c)) ? 'DENY'\n  : rs.some(r => r.d === 'ALLOW' && r.hit(c)) ? 'ALLOW' : 'DENY';\nconst perms = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]];\nconst vecs = perms.map(p => CELLS.map(c => firstMatch(p.map(i => RULES[i]), c)));\nconst uniqFirst = new Set(vecs.map(v => v.join(''))).size;\nconst flip = CELLS.filter((_, i) => new Set(vecs.map(v => v[i])).size > 1).length;\nconst vsDeny = vecs.map(v => v.filter((d, i) => d !== denyOver(RULES, CELLS[i])).length);\nconsole.log('cells ' + CELLS.length + ', 6 permutations = ' + CELLS.length * 6 + ' evaluations');\nconsole.log('coverage: R1 ' + CELLS.filter(c => RULES[0].hit(c)).length\n  + ' / R2 ' + CELLS.filter(c => RULES[1].hit(c)).length\n  + ' / R3 ' + CELLS.filter(c => RULES[2].hit(c)).length\n  + ' / overlap R1&R3 ' + CELLS.filter(c => RULES[0].hit(c) && RULES[2].hit(c)).length);\nconsole.log('first-match: ' + uniqFirst + ' distinct vectors, ' + flip + ' cells flip with order');\nconsole.log('first-match vs deny-override, differing cells: ' + vsDeny.join(', '));\nconsole.log('deny-override: 1 vector, 0 cells flip with order');\nfor (const r of RULES) {\n  const rest = RULES.filter(x => x !== r);\n  const impact = CELLS.filter(c => denyOver(rest, c) !== denyOver(RULES, c)).length;\n  console.log(pad('remove ' + r.id, 12) + impact + ' cells decide differently');\n}\n",
+      "codeLang": "javascript",
+      "tips": [
+        "默认拒绝 + deny 覆盖：240 格里 0 格随排列变化，判定与规则顺序无关。",
+        "用「删掉这条规则翻转多少格」做评审度量，实测 R1/R2/R3 是 27/36/7 格。",
+        "顺序执行的策略库，同一条规则换位置能改 7 格结论，评审必须连顺序一起审。",
+        "deny 的覆盖格数要单独看：24 格的 deny 比 3 格的危险得多。"
+      ],
+      "pitfalls": [
+        "靠「最后放一条 deny 兜底」：R3 排最后时，7 格里有 3 格在它之前就被 allow 了。",
+        "把策略库当代码审、不审顺序：同一规则集换 6 种排列给出 4 种判定，复现 bug 时永远对不上。",
+        "以为 deny 越宽越安全：一条 24 格的 deny 会把本该放行的格子也拒掉，而 DENY 不带原因。"
+      ]
+    },
+    {
+      "title": "单个 check 判对、list 一定错：500 篇文档 500 次决策，还漏传 96% 的内容",
+      "body": "**攻击面的形状：越权几乎总发生在列表页，而不是详情页。** 后端把 500 篇文档全查出来、序列化后交给前端，前端按权限字段过滤按钮。攻击者不用登录别人的账号：改一行 JS，或者直接看响应体就行——数据已经在里面了。实测 500 篇文档、当前用户可见 4%（20 篇），这种写法一次响应搬 586 KB，其中 96% 是他不该看到的内容，同时向后端发了 500 次决策请求。\n\n**分页会把它变成功能 bug。** 更隐蔽的版本是「先 LIMIT 20 再过滤」：每页取 20 条，过滤后平均只剩 0.80 条，要翻 25 页才凑够 20 条。用户看到的是「这个列表大部分是空的」，而监控上一切正常——状态码 200、耗时正常。这类缺陷不会进安全扫描，因为它看起来像分页没做好。\n\n**正解是把授权下推到查询。** 反向索引：先按主体查出可见的文档 id 集合，再按 id 取行。实测 1 次索引查询 + 20 次取数，决策 20 次（不是 500 次），传输 23 KB（不是 586 KB）；决策次数与字节数都差 25 倍。\n\n**代价：写放大与分页语义。** 索引不免费：一条关系元组变化，要更新所有受影响文档的可见集合——同一组数据里，给最底层的组加一个人要改 40 篇文档的可见集合，给最上层的组加人只改 10 篇。分页也得从 offset 换成游标：过滤后集合大小不可预知，`page=3` 不再稳定，必须用「上一页最后一条的 id」做游标，否则翻页会重复或漏行。\n\n**一条判据**：如果列表接口的响应里出现过「前端拿来判断要不要显示」的权限字段，那这个接口的授权就已经在客户端了。",
+      "code": "// MODEL ONLY: list 接口的两种实现。500 篇文档，当前用户可见 4%（20 篇，id 每 25 篇一个）。\n// 本机实测（node v24.14.0）：全量枚举 500 次决策、传 586 KB；先 LIMIT 再过滤平均每页 0.80 条。\nconst N = 500, PAGE = 20, BYTES = 1200;\nconst DOCS = Array.from({ length: N }, (_, i) => ({ id: i }));\nconst canSee = d => d.id % 25 === 7;\n// 实现一：先取全量，再逐条问 PDP，然后交给前端隐藏\nlet decisions = 0, rows = 0, bytes = 0;\nfor (const d of DOCS) { decisions++; bytes += BYTES; if (canSee(d)) rows++; }\nconsole.log('enumerate: decisions ' + decisions + ', rows ' + rows + ', shipped ' + (bytes / 1024).toFixed(0) + ' KB');\n// 实现二：先把 LIMIT 20 写死在查询上，再在应用层过滤\nlet pages = 0, delivered = 0;\nfor (let p = 0; p * PAGE < N; p++) {\n  const keep = DOCS.slice(p * PAGE, p * PAGE + PAGE).filter(canSee);\n  pages++; delivered += keep.length;\n}\nconsole.log('page-then-filter: ' + pages + ' pages, ' + delivered + ' rows, ' + (delivered / pages).toFixed(2) + ' rows/page');\nconsole.log('pages to fill 20 rows: ' + Math.ceil(PAGE / (delivered / pages)));\n// 实现三：反向索引先算出可见 id，再按 id 取行\nconst ids = DOCS.filter(canSee).map(d => d.id);\nconsole.log('index-then-fetch: 1 index query + ' + ids.length + ' rows, decisions ' + ids.length + ', shipped ' + (ids.length * BYTES / 1024).toFixed(0) + ' KB');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "list 接口的授权必须发生在查询里；先取全量再前端过滤，等于把 586 KB 里的 96% 直接交出去。",
+        "先 LIMIT 再过滤：每页 20 条只剩 0.80 条，要 25 页才凑够一页的量。",
+        "反向索引把 500 次决策压到 20 次、586 KB 压到 23 KB，代价是底层组变更要改 40 篇文档。",
+        "过滤后的列表用游标分页，offset 分页在可变可见集合上不稳定。"
+      ],
+      "pitfalls": [
+        "列表接口返回全量、由前端按 canEdit 隐藏按钮：数据已经在响应里，隐藏不是授权。",
+        "先 LIMIT 20 再在应用层过滤，实测每页 0.80 条、25 页凑不齐 20 条，被当成「分页 bug」查很久。",
+        "响应里带 canEdit / visible 字段给前端用：这份响应本身就是授权漏洞的说明书。"
+      ]
+    }
+  ]
+}

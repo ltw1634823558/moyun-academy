@@ -1,0 +1,82 @@
+{
+  "kp_id": "D8.2.2.005",
+  "sections": [
+    {
+      "title": "概念：侧信道与实现是什么、由哪几部分组成",
+      "body": "**它解决的问题：算法没被破，秘密却从实现的边角漏出去。** 一个团队选了 AES-256、HMAC-SHA256、32 字节随机密钥，数学上挑不出毛病；但校验签名时写的是 `a === b`，比较在第一个不同字节处就 return，于是「错在第几字节」被编进了耗时。攻击者不必碰 AES：本机实测 3908 次在线查询就把一个 16 字节 MAC 整段读出来；同一台机器上，4096 次查询把一个 CBC 密文块的 16 字节明文整块解出；GCM 的 96 位 nonce 只要用两次，两条 31 字节明文的异或立刻可算。这三件事的后果都能判定——不是「有风险」，而是「N 次查询后明文全出」，N 可以数出来。不建立这层认识，防线会被押错地方：把密钥从 128 位换成 256 位，而真正漏的那个字节一个都没动。\n\n**最小构成是四件。** 第一件是可观测面：耗时、错误码或错误文本、响应长度、连接是否被重置、日志里多出来的一行——凡是攻击者能读到的都算。第二件是「秘密到观测」的映射：比较次数等于匹配前缀长度加 1；padding 分支的回答取决于明文末字节的性质；nonce 重复则两段密文的密钥流完全相同。没有映射，观测只是噪声；有映射，一次查询就能把搜索空间砍掉一半。第三件是查询预算：攻击者能发多少次、每次能带走多少比特、会不会被封 IP——16 字节 MAC 的 3908 次查询对任何登录接口都付得起，这才是它算「事故」的理由。第四件是防线的落点：常量时间比较、结构一致且耗时一致的错误、AEAD、nonce 的生成与持久化。四件缺一件就落不了地：只知道信道、不知道映射，修不了；知道映射、不算预算，会去修一个攻击者根本付不起成本的通道。\n\n**边界划在四处。** 一、不是密码分析：这里假设算法完美，攻击者只在实现外面敲。二、不是业务逻辑漏洞：越权和注入是「该做的检查没做」，这里是「检查做了，但结果被观测到」，修法也完全不同——前者加检查，后者改写法。三、不是密钥管理或轮换：轮换管「一条密钥能用多久、怎么换代」，本篇管「同一条密钥在手里时，实现会不会主动把它吐出去」，两者不能互相顶替。四、不是物理侧信道：功耗、电磁、缓存争用属于硬件层，本篇的观测面是进程对外的响应，所以它在纯 HTTP 上就能复现。一条可操作判据：不接触目标机器、只发请求看响应，能否把秘密一步步缩小；能，就属于本篇。\n\n**一个最小例子，把数字走一遍。** 服务端持有 16 字节 MAC，用提前返回的比较函数校验。攻击者先发 256 个候选第 0 字节：只有对的那个让比较走到第 2 个字节，工作量凸出一次，选它；再定第 1 字节，以此类推。本机把这条路径跑完是 3908 次查询、31823 次字节比较，平均每次查询 8.14 次比较；16 个位置对应的比较次数恰好是 1 到 16，与匹配前缀一一对应。同样 4096 次查询如果走定长比较，就是固定的 65536 次比较，与内容无关，「哪一次凸出」这个信号彻底消失。同一个信道换到 padding：一个 16 字节块 4096 次查询（256 次/字节）解出 `ATTACK AT DAWN!!`。这两个数就是本篇的度量单位——泄漏不是形容词，是查询次数。",
+      "tips": [
+        "判据是查询次数：能把秘密缩小的次数可数、且付得起，才叫事故；数不出来的是理论风险。",
+        "先找可观测面（错误码、耗时、长度、日志），再看它是否随秘密变化；不随秘密变化的噪声不用修。",
+        "防线只有四个落点：常量时间比较、结构一致且耗时一致的错误、AEAD、nonce 的生成与持久化。"
+      ],
+      "pitfalls": [
+        "把侧信道当「理论风险」：本机 3908 次查询就复原了 16 字节 MAC，4096 次查询就解出一个 CBC 明文块。",
+        "以为换更长的密钥能解决：漏的地方在比较函数和错误分支里，与密钥是 128 位还是 256 位无关。"
+      ]
+    },
+    {
+      "title": "时序：比较函数在第一个不同字节返回，就把「错在第几字节」编成了耗时",
+      "body": "签名校验、token 比对、密码重置链接的 token 查表，最后都落成一次「两个字节串相等吗」。写成 `for` 循环加 `return false` 是最自然的做法：发现不同就停，快、直观、也对——但它把**匹配前缀的长度**编码进了这次调用的工作量。前缀 0 字节对上，比 1 次；前缀 15 字节对上，比 16 次。攻击者不需要知道那底下是 `memcmp`、`===` 还是 `String.equals`，只需要一个能重复调用的入口和一个能读到的信号：响应时间、CPU 计费、失败日志条数、限流计数，随便哪一个。\n\n**不这样写会怎样，用本机的数说。** 那版朴素比较，在 16 个位置上给出的比较次数是 1,2,3,…,16，一条笔直的对角线。攻击者对每个位置取「比较次数最大」的候选，逐字节定下来：3908 次查询之后，`29501249e6d2350aad2fa26596d2cf43` 被原样复原。整个过程没有一次猜测被直接确认——每一字节都是靠「让比较多走一步」间接读出来的，平均每次查询只比了 8.14 次。换成定长比较，同样 4096 次查询固定做 65536 次比较，1 步的差异被噪声整个吞掉，攻击者只剩 true/false，等价于盲猜 2^128。\n\n**取舍在哪里反转。** 常量时间比较不是免费的：`crypto.timingSafeEqual` 只接受等长 Buffer，长度不等直接抛 `ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH`（本机实测），所以比之前必须先定长化——通常对两端各做一次 HMAC 或摘要，再比摘要。代价有两项：多一次哈希（16 字节输入下可以忽略）；以及**长度本身成了新信道**。如果用 hex 字符串比较，得先把两边解码成 Buffer，非法 hex 会被静默截断，截断后长度不等就抛错——一个抛错、一个返回 false，又是一对可区分的回答。正确写法是把「长度不等」并进同一个失败分支：先算长度比较的结果，再算子串比较（越界时补零），两个结果按位或，最后一次返回，全程不做分支。\n\n**真实踩过的坑。** 形态一：webhook 签名校验写成 `if (expected !== actual) return 401`，用 16 字节签名做 3908 次探测就能伪造任意回调——主流支付平台文档里写死「请用常量时间比较」，原因就在这里。形态二：把 `crypto.timingSafeEqual` 直接用在两个 hex 字符串上，第一个请求就抛类型错（它要 Buffer，不要 string），线上表现是「所有回调 500」，比漏洞更难查。形态三：为省一次哈希，拿不等长输入调 `timingSafeEqual`，catch 之后统一 `return false`——看似安全，其实把「长度不对」和「内容不对」重新分成两条路径，第三件又漏回去了。",
+      "code": "// 不测时间：计时受调度影响，比较次数是确定值；本机跑完是 3908 次查询、31823 次比较。\n// naiveEqual 在第一个不同字节处 return，所以比较次数 = 匹配前缀长度 + 1。\nconst crypto = require('node:crypto');\n\nfunction naiveEqual(a, b) {                 // 教科书写法：提前返回\n  if (a.length !== b.length) return { ok: false, cmp: 0 };\n  let cmp = 0;\n  for (let i = 0; i < a.length; i++) {\n    cmp += 1;\n    if (a[i] !== b[i]) return { ok: false, cmp };\n  }\n  return { ok: true, cmp };\n}\n\nconst SECRET = crypto.createHmac('sha256', Buffer.alloc(16, 7))\n  .update('login:alice').digest().subarray(0, 16);   // 服务端手里的 16 字节 MAC\nconst found = Buffer.alloc(16);\nlet queries = 0; let cmpTotal = 0;\nfor (let i = 0; i < 16; i++) {              // 逐字节爆破：前 i 字节已定，只试第 i 个\n  let best = 0; let bestCmp = -1;\n  for (let g = 0; g < 256; g++) {\n    const guess = Buffer.from(found);\n    guess[i] = g;                           // 未定位的字节填 0\n    const r = naiveEqual(guess, SECRET);\n    queries += 1; cmpTotal += r.cmp;\n    if (r.ok) { best = g; break; }          // 最后一字节只能靠 ok 收尾\n    if (r.cmp > bestCmp) { bestCmp = r.cmp; best = g; }\n  }\n  found[i] = best;                          // 唯一让比较多走一步的那个值\n}\nconsole.log('mac = ' + SECRET.toString('hex'));\nconsole.log('recovered = ' + found.toString('hex') + '  equal=' + found.equals(SECRET));\nconsole.log('guesses = ' + queries + '  byte compares = ' + cmpTotal + '  avg/query = ' + (cmpTotal / queries).toFixed(2));\nconst view = [];\nfor (let i = 0; i < 16; i++) {\n  const g = Buffer.from(SECRET);\n  g[i] ^= 1;\n  view.push(naiveEqual(g, SECRET).cmp);     // 攻击者读到的「第几字节错」\n}\nconsole.log('cmp per mismatch position = ' + view.join(','));\nconst a16 = Buffer.from(SECRET);\ntry { crypto.timingSafeEqual(a16.subarray(0, 15), a16); }\ncatch (e) { console.log('15 B vs 16 B -> ' + e.code); }\nconsole.log('fixed-length compare: 4096 queries x 16 B = ' + 4096 * 16 + ' compares, content-independent');",
+      "codeLang": "javascript",
+      "tips": [
+        "比之前先定长化：两端各做一次 HMAC 再比摘要，长度天然相等，也不必担心输入长度泄漏。",
+        "长度不等要走同一个失败分支：先算长度比较结果，再算子串比较（越界补零），按位或后一次返回。",
+        "timingSafeEqual 要 Buffer 不要 string；hex 解码非法时会静默截断，截断后长度不等就抛错。"
+      ],
+      "pitfalls": [
+        "写成 `expected !== actual`：比较次数 1..16 与匹配前缀一一对应，3908 次查询即可复原 16 字节 MAC。",
+        "以为加随机 sleep 就安全：噪声能被多次采样平均掉，3908 次查询变 39 万次仍在预算内。",
+        "把 timingSafeEqual 直接用在 hex 字符串上：第一个请求就抛类型错，线上表现为所有回调 500。"
+      ]
+    },
+    {
+      "title": "填充预言：错误分支的可区分性把「解密」变成可查询的判定器",
+      "body": "CBC 解密的最后一步是「去掉填充」：末字节是 0x02 就要求倒数第二字节也是 0x02，是 0x10 就要求整整 16 字节都等于 0x10。校验失败时，库默认抛异常、服务端回一个「解密失败」；校验通过但 MAC 不对时，回的是另一个错误。这两个回答在攻击者眼里是**一个比特**，而这一个比特就够了：它把「解密」变成了一个可以反复提问的判定器——填充预言。\n\n**为什么一个比特等于全部明文。** 攻击者手里有密文块 C1 和它的前一块（当作 IV）。他改 IV 的最后一个字节，让解出来的末字节去撞 0x01：撞对了，服务端回「padding 通过」；撞错了，回「padding 失败」。256 个候选里正好有一个对，于是拿到末字节。再把末两字节对齐到 0x02，重复。本机这段攻击跑完：4096 次查询（256 次/字节，不早停）解出整整 16 字节 `ATTACK AT DAWN!!`，一个字节不差。真实攻击者会早停，平均 128 次/字节，也就是 2048 次查询。还有一处必须较真：0x01 与「合法的 pad≥2」会撞车——末两字节恰好都是 0x02 时也回「通过」，所以命中后要再改一次前一字节复核，本机脚本里那个 `hits.length > 1` 分支就是为这件事留的。\n\n**服务端为什么会区分。** 三个很普通的原因：库的默认行为就是抛异常（`setAutoPadding(true)` 时 unpadding 失败直接 throw），运维要靠错误码定位是配置错还是密钥错，老客户端要求两种错误回不同的文案。统一错误也有代价：文案统一了、耗时没统一——padding 合法时多走一次 HMAC，非法时提前返回，时间差反而更明显；日志统一了、限流没统一——按错误类型限流就等于把分类又还给了攻击者。所以「统一」不是改一个字符串，是把这条路径上的分支、耗时、日志、限流一起压平。\n\n**修法与它的代价。** 正确的顺序是先验 MAC 再解密（encrypt-then-MAC），或者直接用 AEAD：MAC 校验是常量时间、失败就整体丢弃，攻击者拿不到「padding 对没对」这第二个比特，预言直接消失。代价是三项：CBC 那套「边收边解、分块流式输出」的用法不能再用（必须先收齐才能验），密文多出 16 字节标签，以及这条路径上不能有任何「先解密看看」的调试代码残留——本机这段脚本里的 oracle 就是标准反面教材，它把 decrypt、unpad、mac 三步拆成了两种回答。附带一句：CBC 没有认证时，攻击者还能做 CBC-R，在不知道密钥的情况下构造出「解密后是攻击者指定明文」的密文，所以「只读不写」不等于安全。",
+      "code": "// 真 AES-128-CBC + PKCS#7 + HMAC：padding 错与 MAC 错是两种可区分的结果，这就是填充预言。\n// 攻击是确定的：本机只数查询次数、不测时间，4096 次解出 16 字节明文块。\nconst crypto = require('node:crypto');\nconst KEY = Buffer.alloc(16, 7);\nconst MACKEY = Buffer.alloc(16, 9);\nconst IV = Buffer.from('000102030405060708090a0b0c0d0e0f', 'hex');\nconst PT = Buffer.from('ATTACK AT DAWN!!');          // 正好 16 字节 = 1 块\nconst mac = (b) => crypto.createHmac('sha256', MACKEY).update(b).digest(); const GOOD = mac(PT);\nconst enc = crypto.createCipheriv('aes-128-cbc', KEY, IV); enc.setAutoPadding(false);\nconst CT = Buffer.concat([enc.update(PT), enc.final()]);\n\nfunction oracle(iv) {                                // 服务端真实的判定顺序\n  const d = crypto.createDecipheriv('aes-128-cbc', KEY, iv); d.setAutoPadding(false);\n  const p = Buffer.concat([d.update(CT), d.final()]);\n  const n = p[15];\n  const bad = n < 1 || n > 16 || p.subarray(16 - n).some((b) => b !== n);\n  if (bad) return 'PAD_BAD';                         // 分支一：先说 padding 错\n  return mac(p).equals(GOOD) ? 'OK' : 'MAC_BAD';     // 分支二：再说 MAC 错\n}\nlet queries = 0;\nconst known = Buffer.alloc(16);\nfor (let pad = 1; pad <= 16; pad++) {                // 从最后一字节往前推\n  const j = 16 - pad;\n  const probe = Buffer.from(IV);\n  for (let k = j + 1; k < 16; k++) probe[k] = IV[k] ^ (pad ^ known[k]);\n  const hits = [];\n  for (let g = 0; g < 256; g++) {\n    probe[j] = IV[j] ^ g;\n    queries += 1;\n    if (oracle(probe) !== 'PAD_BAD') hits.push(g);\n  }\n  let g = hits[0];\n  if (pad === 1 && hits.length > 1) {                // 0x01 与合法 pad>=2 撞车\n    g = hits.find((h) => {\n      probe[j] = IV[j] ^ h; probe[14] ^= 1;          // 改前一字节仍合法 => 真是 0x01\n      const alive = oracle(probe) !== 'PAD_BAD';\n      probe[14] ^= 1;\n      return alive;\n    });\n  }\n  known[j] = g ^ pad;\n}\nconsole.log('plaintext = ' + JSON.stringify(PT.toString()) + '  recovered = ' + JSON.stringify(known.toString()));\nconsole.log('match=' + known.equals(PT) + '  oracle queries = ' + queries + ' for 16 B -> ' + (queries / 16).toFixed(1) + ' per byte');",
+      "codeLang": "javascript",
+      "tips": [
+        "先验 MAC 再解密（encrypt-then-MAC），或直接用 AEAD；顺序反过来就等于亲手造了一个 oracle。",
+        "0x01 与合法的 pad≥2 会撞车，命中后要改前一字节再复核一次，否则解出的字节是错的。",
+        "统一错误文案不够：耗时、日志、限流计数也要走同一条路径，否则分类又从旁路还给了攻击者。"
+      ],
+      "pitfalls": [
+        "为排错把 padding 错与 MAC 错分成两个错误码：4096 次查询解出一个 16 字节块的完整明文。",
+        "以为「只回 ok / fail」就没事：padding 合法时多走一次 HMAC，耗时差照样可区分。",
+        "把 CBC 当 AEAD 用，靠「业务上禁止篡改」当认证：密文翻一个比特，静默交付乱码。"
+      ]
+    },
+    {
+      "title": "nonce 是状态不是随机数：计数器不持久化，复用一次就漏光两条明文",
+      "body": "GCM 不是「AES 外面贴个标签」，它是 CTR 计数器流加 GHASH。nonce 也不是盐，它决定这段计数器流从哪个值开始：同一个密钥下 nonce 重复，两次加密用的就是同一段密钥流，于是 C1 xor C2 = P1 xor P2。这一步与密钥强度毫无关系——AES-256 也救不回来。\n\n**本机跑出来的数。** 两条 31 字节明文，同一个 96 位 nonce 各加密一次：两条密文异或的结果正好等于两条明文异或，密钥流逐字节相等（31/31）。已知其中一条明文，另一条被原样恢复成 `acct=7;amount=9000;memo=bobby!!`。最要命的是两个认证标签都验得过——库不会报错，日志里干干净净，因为从库的视角看，每一次加密单独都完全合法。\n\n**为什么这样设计。** CTR/GCM 的全部安全性建立在「每段密钥流只用一次」上，nonce 就是这一次的编号；编号重复，安全性不是下降，是归零。随机 96 位 nonce 的边界由消息条数决定：2^32 条时碰撞概率约 1.164e-10（本机按生日界算出来的数），单看很小，但很多系统的日发消息量早已超过这个量级，再乘上「一把密钥用一年」就不可忽略。GHASH 那边还有连带损失：两次同 nonce 的密文足够解出认证密钥 H，之后攻击者可以自己造标签——从「能读」升级成「能写」，而这一切仍然不触发任何报错。\n\n**真凶是状态，不是随机性。** 计数器 nonce（固定前缀拼 64 位计数）看起来很稳，代价是计数器必须持久化、单调、不因重启回退。容器重建从 0 开始、事务回滚把计数写回旧值、快照恢复把计数器带回上一小时、主备切换后备机不知道主机数到哪——每一个都是实现层事故，且全都不报错。反过来，纯随机 96 位把状态问题换成了「消息条数上限」问题，得上限就要轮换密钥。\n\n**取舍。** 单实例高频写 → 计数器加落盘，启动时先跳一大步；多实例 → 每个实例分一段前缀，别让两台机器从同一个数开始数；拿不到可靠状态 → 退回随机 96 位并硬性限制单密钥消息数，到期换密钥。代价是密钥轮换从「一年一次的行政动作」变成和流量绑定的工程约束：预算里要算上状态存储、故障恢复路径，以及「恢复后计数器不能倒退」这条测试用例。",
+      "code": "// GCM 的 96 位 nonce 用两次，两次加密就共用同一段计数器流：C1 xor C2 = P1 xor P2。\n// 库不会报错——两边的 tag 都验得过；这才是「实现层事故」而不是「算法被破」。\nconst crypto = require('node:crypto');\nconst KEY = crypto.createHash('sha256').update('prod-key-1').digest();  // 32 B\nconst NONCE = Buffer.alloc(12, 0x2a);                                   // 复用的 nonce\nconst P1 = Buffer.from('acct=7;amount=1000;memo=alice!!');\nconst P2 = Buffer.from('acct=7;amount=9000;memo=bobby!!');\n\nfunction seal(m) {\n  const c = crypto.createCipheriv('aes-256-gcm', KEY, NONCE);\n  const body = Buffer.concat([c.update(m), c.final()]);\n  return { body, tag: c.getAuthTag() };\n}\nfunction open(s) {\n  const d = crypto.createDecipheriv('aes-256-gcm', KEY, NONCE);\n  d.setAuthTag(s.tag);\n  return Buffer.concat([d.update(s.body), d.final()]);\n}\nconst A = seal(P1);\nconst B = seal(P2);\nconst xor = (x, y) => Buffer.from(x.map((b, i) => b ^ y[i]));\nconst ksA = xor(A.body, P1);                   // 密文 xor 明文 = 密钥流\nconst ksB = xor(B.body, P2);\nconsole.log('len(P1)=len(P2)=' + P1.length + ' B  keystream equal = ' + ksA.equals(ksB));\nconsole.log('C1 xor C2 == P1 xor P2 : ' + xor(A.body, B.body).equals(xor(P1, P2)));\nconst guessP1 = P1;                            // 攻击者已知其中一条明文\nconst rec = xor(xor(A.body, B.body), guessP1);\nconsole.log('P2 = ' + JSON.stringify(rec.toString()) + '  equal=' + rec.equals(P2));\nconsole.log('both tags verify: ' + open(A).equals(P1) + ' / ' + open(B).equals(P2));\nconst n = 2 ** 32;\nconsole.log('random 96-bit nonce, 2^32 msgs -> collision p = ' + (n * n / 2 / 2 ** 96).toExponential(3));",
+      "codeLang": "javascript",
+      "tips": [
+        "计数器 nonce 必须落盘、单调、恢复后不回退；拿不到可靠状态就退回随机 96 位并限制消息条数。",
+        "多实例各分一段前缀，别让两台机器从同一个计数开始数。",
+        "nonce 复用不会让库报错：两个 tag 都验得过，只有把两条密文异或才看得出来。"
+      ],
+      "pitfalls": [
+        "每次进程启动从 0 开始数：容器重建后 nonce 重复，两条 31 字节明文对直接泄漏，日志无异常。",
+        "以为随机 96 位永远安全：2^32 条消息时碰撞概率已到 1.164e-10，超过这个量级必须换策略。",
+        "多活共用一个计数器文件却没加锁：写冲突等价于计数器回退，同一次编号被用两遍。"
+      ]
+    },
+    {
+      "title": "库给的是原语不是协议：算法过 KAT，用法照样漏——自研的代价按这一层算",
+      "body": "FIPS-197 的已知答案测试是判「算法有没有坏」最硬的证据：key 取 `000102030405060708090a0b0c0d0e0f`、明文取 `00112233445566778899aabbccddeeff`，密文必须是 `69c4e0d86a7b0430d8cdb78070b4c55a`。本机用 node 的 `aes-128-ecb` 跑出来一字不差，说明算法这一层没有问题。问题全发生在下面三行：同一段 96 字节明文，6 个块，只有 2 种内容——ECB 加密后不同密文块是 2 个，CBC 是 6 个。ECB 把「哪几块一模一样」原样抄进了密文，攻击者不用解密就知道这份文档的结构。\n\n认证这一层更直白：ECB 密文翻 1 个比特，解密照样吐出 96 字节乱码，不抛错、不报警，业务把它当正常数据继续往下走；同一段明文改走 AES-256-GCM，翻 1 个比特，输出 0 字节，抛一条统一错误。一个静默交付垃圾，一个整体拒收——这就是「实现」与「协议」的分界线。\n\n所以「不要自己发明加密」精确的说法是：库替你保证的是**算法**（有 KAT 作证），不保证**模式、认证、nonce 策略、错误处理**这四层。自研翻车，几乎都出在这四层：把 CBC 当 AEAD 用、把 padding 错和 MAC 错分成两个错误码、nonce 从 0 开始数、为了排错在错误分支里多打一行日志。\n\n**代价清单。** 确实存在必须自研的场景：要在密文上做等值检索（确定性加密）、要保留格式（FPE，密文还是 16 位卡号）、合规要求国密而硬件没有 AES 指令、超低延迟嵌入式放不下完整 TLS。这些场景下自研不是罪，但代价是四件验收项必须自己补：已知答案测试（含各种长度的填充边界）、篡改测试（翻每一个比特都必须整体失败）、常量时间比较、nonce/IV 的生成与持久化；再加上线前的外部评审和一份「谁能签字放行」的流程。\n\n判据可以写得很短：有现成标准（TLS、AEAD、libsodium、WebCrypto）能满足时，自研没有收益、只有风险；需求确实落不进标准时，把上面四件事写成验收项，缺一项就等于把前三节的事故重演一遍——而事故的度量仍然是那个数：多少次查询、泄多少字节。",
+      "code": "// FIPS-197 的 AES-128 已知答案测试：算法没错，错在模式与认证。本机 KAT pass=true。\n// 同一段 96 字节明文走 ECB / CBC / GCM，数「等价明文块泄漏成等价密文块」的处数。\nconst crypto = require('node:crypto');\nconst KEY = Buffer.from('000102030405060708090a0b0c0d0e0f', 'hex');\nconst PT1 = Buffer.from('00112233445566778899aabbccddeeff', 'hex');\nconst c0 = crypto.createCipheriv('aes-128-ecb', KEY, null);\nc0.setAutoPadding(false);\nconst kat = Buffer.concat([c0.update(PT1), c0.final()]).toString('hex');\nconsole.log('FIPS-197 KAT ' + kat + '  pass=' + (kat === '69c4e0d86a7b0430d8cdb78070b4c55a'));\n\nconst A = Buffer.from('AAAAAAAABBBBBBBB');\nconst B = Buffer.from('CCCCCCCCDDDDDDDD');\nconst MSG = Buffer.concat([A, B, A, B, A, A]);           // 6 块，只有 2 种\nconst blocks = (buf) => Array.from({ length: buf.length / 16 }, (_, i) =>\n  buf.subarray(i * 16, i * 16 + 16).toString('hex'));\nconst ecb = (m) => { const c = crypto.createCipheriv('aes-128-ecb', KEY, null);\n  c.setAutoPadding(false); return Buffer.concat([c.update(m), c.final()]); };\nconst cbc = (m) => { const c = crypto.createCipheriv('aes-128-cbc', KEY, Buffer.alloc(16, 3));\n  c.setAutoPadding(false); return Buffer.concat([c.update(m), c.final()]); };\nconst eB = ecb(MSG), cB = cbc(MSG);\nconsole.log('96 B / 6 blocks, 2 distinct plaintext blocks');\nconsole.log('ECB distinct ct blocks = ' + new Set(blocks(eB)).size + '   CBC = ' + new Set(blocks(cB)).size);\n\nconst tampered = Buffer.from(eB);\ntampered[40] ^= 1;                                       // 翻 1 个比特\nconst de = crypto.createDecipheriv('aes-128-ecb', KEY, null);\nde.setAutoPadding(false);\nconst outE = Buffer.concat([de.update(tampered), de.final()]);\nconsole.log('ECB + 1 bit flipped: bytes emitted = ' + outE.length + '  exception = none');\n\nconst K32 = crypto.createHash('sha256').update(KEY).digest();\nconst nonce = Buffer.alloc(12, 5);\nconst g = crypto.createCipheriv('aes-256-gcm', K32, nonce);\nconst gc = Buffer.concat([g.update(MSG), g.final()]);\nconst tag = g.getAuthTag();\ngc[40] ^= 1;\nconst dg = crypto.createDecipheriv('aes-256-gcm', K32, nonce);\ndg.setAuthTag(tag);\nlet leaked = 0;\nlet err = 'none';\ntry { leaked = Buffer.concat([dg.update(gc), dg.final()]).length; } catch (e) { err = e.message; }\nconsole.log('GCM + 1 bit flipped: bytes emitted = ' + leaked + '  exception = ' + err);",
+      "codeLang": "javascript",
+      "tips": [
+        "选型看四件事：模式是否 AEAD、错误是否统一、nonce 策略、有没有已知答案测试。",
+        "评审自研时先问「现成标准能不能满足」，再问「出了事故谁签字放行」。",
+        "确定性加密（等值检索）是少数合理场景，代价是接受「相同明文得相同密文」这一结构性泄漏。"
+      ],
+      "pitfalls": [
+        "用 ECB 加密用户资料：6 个块只有 2 种明文，密文也只有 2 种，块级结构直接可见。",
+        "以为 AES-256 就够：密钥位数过 KAT，但模式是 ECB、没有认证，篡改后仍静默吐 96 字节。",
+        "为兼容旧系统自己实现 padding，又把 PAD_BAD 与 MAC_BAD 分成两个错误码，等于重造填充预言。"
+      ]
+    }
+  ]
+}

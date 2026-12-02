@@ -1,0 +1,83 @@
+{
+  "kp_id": "D8.4.005.001",
+  "sections": [
+    {
+      "title": "概念：会话令牌安全是什么、由哪几部分组成",
+      "body": "**它解决的是「HTTP 记不住你」这件事。** 每个请求都是一张白纸，服务端只有两条路：让浏览器每次都带上账号密码——密码于是出现在每一次请求里，泄露面积乘以请求数；或者在登录成功那一刻发一张短期凭证，此后只认这张凭证。会话令牌就是这张凭证，而「安全」在这里只有一个判据：**这串字符此刻在谁手里、还能活多久、能被谁读走**。三个问题各对应一个可判定的后果。令牌放在 `localStorage` 里，一条注入的 `<img src=x onerror=...>` 就能把两枚令牌 `fetch` 到外部域名，攻击者从此在自己机器上用同一串字符，受害者关掉浏览器也没用；令牌有效期 30 天，那么从被读走那一秒到过期，30 天里的每一次请求都被当成你；令牌被拼进 URL 查询串，它就同时落进浏览器历史、`Referer` 头、Nginx 的 `access.log` 和 CDN 的访问日志，四份副本各留一份，谁也删不干净。这三条都能在日志里数出条数，不是「有风险」这种形容词。\n\n**最小构成是五件，各有各的职责，缺一件就少挡一步。** 第一件是令牌本体：要么是密码学随机的不可猜串（128 bit 起），要么是签名过的自包含结构（JWT），职责只有一条——**不可伪造、不可猜中**。第二件是承载位置：`HttpOnly` Cookie、内存变量、`localStorage`、URL 查询串，职责是决定**谁能读到它**；同一枚令牌换个位置，攻击面完全换一套。第三件是有效期：访问令牌（access token）分钟级、刷新令牌（refresh token）天级，职责是**把一次泄露的危害期压到「剩余 TTL」那么长**。第四件是校验方式：无状态验签（算一次 HMAC 就放行）还是有状态查库（每请求一次存储查询），职责是决定**能不能撤销**。第五件是传输属性：`Secure` 管明文链路不发、`SameSite` 管跨站不自动携带、`Domain` 与 `Path` 管作用域，职责是**限制这枚 Cookie 出现在哪些请求里**。五件里只有第一件靠密码学，其余四件全是工程取舍，事故也大多出在那四件上。\n\n**边界要划在五处。** 一、令牌不是会话：会话是服务端记的「你是谁、何时登录、权限几何」，令牌只是指向它的钥匙；无状态 JWT 连这条记录都没有，所以「验签通过」不等于「这个会话还应该存在」。二、令牌不是密码：密码可长期复用、人能背下来，令牌由机器持有、应当随时可吊销；把令牌当密码存进配置文件或聊天记录，等于把分钟级风险换成永久风险。三、`HttpOnly` 不是「安全」：它只挡「脚本读」，不挡「脚本以你的身份发请求」——XSS 仍然能在页面里 `fetch` 你的接口，浏览器照样把 Cookie 附上，只是它拿不走那串字符。四、`SameSite` 不是 CSRF 防御的全部：`Lax` 只挡跨站 POST，跨站顶层 GET 导航仍会带 Cookie。五、JWT 不是「更安全的令牌」：payload 只是 base64url，谁都能解开看，签名保证的是完整性，不是机密性。\n\n**一个最小例子，所有数字都能在纸上复算。** 60 分钟的会话：access 15 分钟，refresh 24 小时且单次使用并轮换。t=0 登录，签发 access#1 与 refresh#1；每 5 分钟一次请求，一共 13 次；t=15、30、45、60 分钟各换新一次，共 4 次换新、5 枚 access。若攻击者在 t=7 分钟（420 秒）读到 access，他能用到 t=15 分钟，剩 480 秒；同一时刻读到的是 24 小时不轮换的令牌，则剩 85980 秒——同一个泄露动作，危害期差 179.1 倍。若他读到的是 refresh，局面又反过来：只要 refresh 能反复使用，他就能一直换出新 access，于是轮换加复用检测成了唯一出路——refresh#2 用过之后再来第二次，服务端命中「已使用」标记，直接作废整条链，这一条不靠等待 TTL 生效。",
+      "tips": [
+        "判断令牌安不安全先问三件事：现在在谁手里、还能活多久、谁能读到它；三问都要给出数字才算答完。",
+        "同一枚令牌换个存放位置，攻击面就换一整套；位置比算法更常决定成败。",
+        "有效期是安全参数不是运维参数：危害期等于剩余 TTL，压 TTL 比换算法便宜得多。"
+      ],
+      "pitfalls": [
+        "把令牌和会话当同一件东西：JWT 验签通过只证明这串字符没被改过，不证明这个会话还该存在。",
+        "以为 HttpOnly 等于「XSS 无害」：它只让脚本读不到令牌，脚本照样能在页面里用它发请求。",
+        "以为 JWT 比随机串安全：payload 只是 base64url，谁都能解开看，签名保证完整性不保证机密性。"
+      ]
+    },
+    {
+      "title": "攻击面由存放位置定形：HttpOnly 挡得住读走，挡不住代发",
+      "body": "把同一枚令牌放进三个位置，XSS 之后能得到的东西完全不同。`localStorage` 对同源脚本毫无遮拦，`Object.keys(localStorage)` 一句就把所有键列出来；非 `HttpOnly` 的 Cookie 由 `document.cookie` 原样返回；只有标了 `HttpOnly` 的 Cookie，浏览器在 `document.cookie` 这个接口上就把它过滤掉了，脚本连名字都看不到。把三种位置乘三种能力列成 9 格：脚本能读走的 2 种，能随请求自动发送的 2 种，跨站自动带的 0 种。关键在第一列——**能读走，就意味着攻击者可以把这串字符复制到自己机器上，在无关的页面、无关的设备、无关的时间继续用**。\n\n但「读不走」不等于「用不了」，这是 `HttpOnly` 最常被高估的一步。XSS 已经在你的源里执行，它根本不需要读令牌就能发请求：`fetch('/api/transfer', {method:'POST', credentials:'include'})`，浏览器按规则替它把 `HttpOnly` Cookie 附上，服务端验签通过，照样认。所以 `HttpOnly` 的真实收益是**降级**而不是消除：从「无限期、跨设备、可转移的凭据窃取」降成「只能在受害者这个标签页里、页面还开着的时候、受 `SameSite` 与 CORS 约束的在线冒用」。同一次注入做对比：部署在 `localStorage` 里被偷走 2 枚令牌、打出 1 次出站请求，攻击者离线后仍可复用；部署在 `HttpOnly` Cookie 里被偷走 0 枚、出站 0 次，攻击者能做的只剩「趁页面还在，替你点几下」。\n\n代价必须说清。Cookie 会自动携带，所以 `HttpOnly` 方案天然引入 CSRF 面（第五节展开）；`localStorage` 不自动携带，每个请求自己加 `Authorization`，反而没有 CSRF 问题，但把「可读」这条最要命的性质拱手让出。取舍在这里会反转：浏览器内的同域 Web 应用，`HttpOnly` Cookie 明显更优；纯 API 客户端、移动端、服务间调用没有「同源脚本被注入」这层威胁，`Authorization: Bearer` 放内存更直接，此时再套 Cookie 只是自找 CSRF。\n\n一个常被忽略的推论：`HttpOnly` 只保护「存储」这一层，不保护「渲染」这一层。如果页面把令牌渲染进 HTML、写进 `data-*` 属性、或者塞进 `window.__INITIAL_STATE__` 方便 SSR，那 `HttpOnly` 等于没加——脚本读不到 Cookie，却能直接从 DOM 里拿。判断方法很朴素：在页面里执行 `document.documentElement.innerHTML.includes(token.slice(0,8))`，能命中就说明令牌已经漏到 DOM。",
+      "code": "// MODEL ONLY: 浏览器存储的可见性模型，不碰真实 DOM，不发网络请求。\n// 三种存放位置 x 三种能力（脚本可读 / 随请求自动带 / 跨站 Lax POST 自动带）。\n// 本机实测：9 格里脚本能读走 2 种，能随请求自动带 2 种，跨站自动带 0 种。\nconst pad = (s, n) => String(s).padEnd(n);\nconst yn = (v) => (v ? 'yes' : 'no ');\n\nconst STORES = [\n  ['localStorage',       true,  false, false, '同源脚本可枚举所有键'],\n  ['cookie 非 HttpOnly', true,  true,  false, 'document.cookie 原样返回'],\n  ['cookie HttpOnly',    false, true,  false, 'document.cookie 里被过滤'],\n];\n\nconsole.log(pad('store', 22) + pad('read', 6) + pad('auto', 6) + 'cross');\nlet readable = 0, auto = 0, cross = 0;\nfor (const [name, r, a, c, note] of STORES) {\n  if (r) readable++;\n  if (a) auto++;\n  if (c) cross++;\n  console.log(pad(name, 22) + pad(yn(r), 6) + pad(yn(a), 6) + yn(c) + '  ' + note);\n}\nconsole.log('cells ' + STORES.length * 3 + ' | readable ' + readable\n  + ' | auto-attach ' + auto + ' | cross-site ' + cross);\n\n// XSS 在两种部署下各能做什么：access 15 分钟，t=7 分钟时页面被注入\nconst ACCESS_TTL_S = 900, STOLEN_AT_S = 7 * 60;\nconst leftS = ACCESS_TTL_S - STOLEN_AT_S;\nfunction xss(readableStore) {\n  if (readableStore) return { tokens: 2, beacons: 1, offline: true, note: 'copy the string, replay from anywhere' };\n  return { tokens: 0, beacons: 0, offline: false, note: 'only fetch() inside the victim tab' };\n}\nfor (const [label, d] of [['A localStorage', STORES[0]], ['B HttpOnly cookie', STORES[2]]]) {\n  const r = xss(d[1]);\n  console.log(pad(label, 20) + 'tokens ' + r.tokens + ' beacons ' + r.beacons\n    + ' offline ' + (r.offline ? 'yes' : 'no ') + ' | ' + r.note);\n}\nconsole.log('copied at t=' + STOLEN_AT_S + ' s -> ' + leftS + ' s of ' + ACCESS_TTL_S\n  + ' s left, i.e. ' + ((leftS / ACCESS_TTL_S) * 100).toFixed(0) + '% of the window');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "浏览器内同域应用首选 HttpOnly 加 Secure 加 SameSite=Lax 的 Cookie，别把令牌交给 JS。",
+        "localStorage 唯一站得住的场景是「本来就没有同源脚本可被注入」，例如纯 API 客户端或移动端。",
+        "上了 HttpOnly 就得把 CSRF 补上：Cookie 自动携带这件事本身就是新的攻击面。"
+      ],
+      "pitfalls": [
+        "以为令牌放 HttpOnly Cookie 就「防住 XSS」：脚本读走 0 枚，但仍能在页面里 fetch 你的接口。",
+        "access 放 Cookie、refresh 图方便放 localStorage：轮换与复用检测全部失效，危害期从 480 秒回到 85980 秒。",
+        "把 document.cookie 读不到当成「浏览器里没有这枚 Cookie」——它只是在这个 JS 接口上被过滤。"
+      ]
+    },
+    {
+      "title": "危害期等于剩余 TTL：短期 access 加单次 refresh 把一次泄露压成一条时间轴",
+      "body": "令牌被偷本身不是事故，**从被偷那一刻到它失效那一刻之间的长度才是**。所以「有效期」不是运维参数，而是安全参数：同一个泄露动作，落在 24 小时令牌上剩 85980 秒，落在 15 分钟令牌上剩 480 秒，差 179.1 倍；按「随机时刻被偷」算期望，则是 43200 秒对 450 秒，差 96 倍。这也解释了为什么「长期令牌能减少刷新次数」这个理由站不住：省下的是每 15 分钟一次往返，付出的是危害期放大两个数量级。\n\n可是光把 access 缩短不够——用户不能每 15 分钟重新登录一次，于是有了 refresh：天级有效期，专门用来换新的 access。这在结构上制造了一个新的高价值目标：**refresh 能换出 access，所以它一旦泄露就等于无限续期**。补丁是单次使用加轮换加复用检测：每次使用后立刻作废并签发下一枚，服务端记住「这一枚已经用过」。时间轴跑出来是 60 分钟 13 次请求、4 次换新、5 枚 access；攻击者在 t=2100 秒重放已经用过的 refresh#2，服务端命中「已使用」标记，整条链作废——注意这一步**不等 TTL**，是立刻生效的。\n\n代价有三条。其一，刷新多一次往返，而且刷新本身会失败（网络抖动、多个标签页同时刷新），要处理「刷新风暴」，通常做法是同一时刻只发一次刷新、其余请求排队等结果。其二，轮换把状态从前端挪回服务端：服务端必须存「哪些 refresh 已用」，这恰好抵消了无状态的一半好处。其三，链一断用户就被踢回登录页，体验与安全直接对冲。取舍反转的条件因此很明确：面向消费者的客户端（一次登录想撑很久）必须做轮换加复用检测；内部工具、令牌本来就小时级，把 TTL 压短比引入刷新链更省事。",
+      "code": "// MODEL ONLY: 60 分钟会话的时间轴。access 15 分钟；refresh 24 小时、单次使用并轮换。\n// 本机实测：13 次请求、4 次换新、共 5 枚 access；t=7 分钟被偷的 access 剩 480 s，\n// 而同样时刻被偷的 24 小时令牌剩 85980 s。\nconst pad = (s, n) => String(s).padEnd(n);\nconst ACCESS_TTL = 900, REFRESH_TTL = 86400, STEP = 300, SESSION = 3600;\n\nlet accessNo = 1, refreshNo = 1, expiresAt = ACCESS_TTL;\nlet requests = 0, refreshes = 0;\nconst state = new Map([[1, 'issued']]);\nconst timeline = [];\nfor (let t = 0; t <= SESSION; t += STEP) {\n  requests++;\n  if (t >= expiresAt) {\n    refreshes++;\n    state.set(refreshNo, 'used');\n    refreshNo++;\n    accessNo++;\n    expiresAt = t + ACCESS_TTL;\n    timeline.push('t=' + t + 's refresh#' + (refreshNo - 1) + ' USED -> access#' + accessNo);\n  }\n}\nconsole.log('requests ' + requests + ' | refreshes ' + refreshes + ' | access issued ' + accessNo);\nfor (const line of timeline) console.log('  ' + line);\n\n// 令牌被偷的时刻决定危害期：危害期 = 剩余 TTL，不是整个 TTL\nconst stolenAt = 420;\nconst shortLeft = ACCESS_TTL - stolenAt;\nconst longLeft = REFRESH_TTL - stolenAt;\nconsole.log(pad('stolen at t=420s', 20) + 'access left ' + shortLeft + ' s | 24h token left ' + longLeft + ' s'\n  + ' | ratio ' + (longLeft / shortLeft).toFixed(1) + 'x');\nconsole.log(pad('uniform theft', 20) + 'expected window ' + ACCESS_TTL / 2 + ' s vs ' + REFRESH_TTL / 2\n  + ' s | ratio ' + (REFRESH_TTL / 2) / (ACCESS_TTL / 2) + 'x');\n\n// 轮换 + 复用检测：旧 refresh 再被用一次就是泄露信号，整条链作废\nfunction useRefresh(no, t) {\n  if (state.get(no) === 'used') return 't=' + t + 's refresh#' + no + ' REPLAY -> revoke whole chain';\n  state.set(no, 'used');\n  return 't=' + t + 's refresh#' + no + ' OK -> rotated';\n}\nconsole.log('');\nconsole.log(useRefresh(2, 2100));\nconsole.log('after revoke: every access token of this chain is dead, no TTL to wait out');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "access TTL 按「能接受多长封禁延迟」定，refresh TTL 按「能接受多久重新登录」定，两者不是同一数量级。",
+        "refresh 必须单次使用加轮换加复用检测，否则它就是一个能无限续期的长期令牌。",
+        "并发刷新要合并：同一时刻只发一次，否则轮换会把另一半请求判成重放。"
+      ],
+      "pitfalls": [
+        "为了少刷新把 access 设成 7 天：危害期从 480 秒变成 85980 秒那一档，省下的只是每 15 分钟一次往返。",
+        "只做轮换不做复用检测：旧 refresh 被重放时服务端照样换新，轮换等于没做。",
+        "把刷新失败当网络问题无限重试：链一断就是死循环，正确做法是清空会话回登录页。"
+      ]
+    },
+    {
+      "title": "无状态验签省下的那次查库，正是「立刻踢人」要付的账",
+      "body": "签名解决的是「这串东西有没有被改过」，它完全不解决「它还该不该被认」。JWT 自包含：服务端算一次 HMAC 就放行，一次存储查询都不做，任意一台拿到密钥的机器都能独立校验，水平扩展很便宜。代价同样干净：**令牌一旦签发，在 `exp` 之前谁都撤销不了**。改密码、封号、用户点「退出所有设备」，服务端手上没有任何开关，只能等它自己过期。\n\n于是「能不能撤销」变成一个纯算术问题。1000 次请求的窗口里：无状态验签查库 0 次，但封禁生效的延迟等于剩余 TTL 的期望——15 分钟令牌是 450 秒，24 小时令牌是 43200 秒；黑名单方案查库 1000 次（按 0.2 毫秒一次算，多出 200 毫秒），延迟 0 秒，下一个请求就被拒。中间路线是短 TTL 加「只在高敏操作上查库」：日常读接口靠验签，转账、改密、删账号这类动作强制查一次。这条路线的成本随 TTL 一起缩小：每天 2 万次登录、TTL 15 分钟，同时刻最多 209 条 jti 要留在黑名单里，一条带过期的 KV 就装得下。\n\n顺带把「令牌猜不中」这条钉死：128 bit 随机在每秒 100 万次暴力下要 3.40e+32 秒（1.08e+25 年），64 bit 是 1.84e+13 秒（5.85e+5 年），而 32 bit 只要 4.29e+3 秒——1.2 小时就穷举完。用时间戳或自增 id 拼出来的「令牌」正是这一档：看着像随机串，实际可枚举，同一个时间窗里发出的令牌还会彼此接近。这类实现在 2010 年代的一批框架里真实出现过，成因多半是「用 `Math.random()` 生成十六进制串」——`Math.random()` 不是密码学随机源，内部状态可被推断。",
+      "code": "// MODEL ONLY: 令牌熵与撤销模型。128 bit 随机 vs 32 bit 随机；\n// 无状态验签 vs jti 黑名单。本机实测：1000 次请求查询 0 次 vs 1000 次；\n// 15 分钟 TTL 下封禁生效的平均延迟 450 s，24 小时 TTL 下 43200 s。\nconst pad = (s, n) => String(s).padEnd(n);\nconst PER_SEC = 1e6;\nconst SEC_PER_YEAR = 31557600;\n\nfunction human(sec) {\n  if (sec < 60) return sec.toFixed(0) + ' s';\n  if (sec < 3600) return (sec / 60).toFixed(0) + ' min';\n  if (sec < 86400) return (sec / 3600).toFixed(1) + ' h';\n  if (sec < SEC_PER_YEAR) return (sec / 86400).toFixed(0) + ' d';\n  return (sec / SEC_PER_YEAR).toExponential(2) + ' y';\n}\nfor (const bit of [32, 64, 128]) {\n  const sec = Math.pow(2, bit) / PER_SEC;\n  console.log(pad('2^' + bit, 8) + pad(sec.toExponential(2) + ' s', 14)\n    + '-> ' + human(sec) + ' at 1e6 guesses/s');\n}\n\n// 同一个 1000 次请求的窗口，两种校验方式各要查多少次存储\nconst REQS = 1000;\nconst SCHEMES = [['stateless', 0, 900 / 2], ['blacklist', REQS, 0]];\nconsole.log('');\nconsole.log(pad('scheme', 12) + pad('lookups', 10) + 'revoke lag');\nfor (const [name, lookups, lag] of SCHEMES) {\n  console.log(pad(name, 12) + pad(lookups, 10) + lag + ' s');\n}\nconsole.log('0.2 ms per lookup -> blacklist adds ' + (REQS * 0.2).toFixed(0)\n  + ' ms across ' + REQS + ' requests');\nconsole.log('same traffic on a 24 h TTL -> lag ' + (86400 / 2) + ' s for stateless, still 0 if blacklisted');\n\n// 黑名单本身的规模：每天 2 万次登录、TTL 15 分钟，同时刻最多多少条 jti\nconst LOGINS_PER_DAY = 20000, DAY = 86400, TTL_S = 900;\nconst live = Math.ceil((LOGINS_PER_DAY / DAY) * TTL_S);\nconsole.log('');\nconsole.log('live jti entries at peak: ' + live + ' (logins/day ' + LOGINS_PER_DAY\n  + ' x TTL ' + TTL_S + ' s)');\nconsole.log('short TTL shrinks both the revoke lag and the blacklist it needs');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "验签只回答「没被改过」，撤销要另外回答「还该不该认」，两件事别指望一层解决。",
+        "短 TTL 是「用时间换撤销」：把不可撤销窗口压到分钟级，比搭一套黑名单便宜。",
+        "高敏操作单独查一次库、日常读接口走验签，是成本与撤销能力之间最常见的折中。"
+      ],
+      "pitfalls": [
+        "以为 JWT 撤不掉是「实现没写好」：自包含加无状态校验在结构上就没有撤销点。",
+        "用时间戳、自增 id 或 Math.random 拼令牌：32 bit 空间在每秒 100 万次下 1.2 小时就穷举完。",
+        "以为加黑名单不花钱：1000 次请求就多 1000 次查询，按 0.2 毫秒算是 200 毫秒，无状态的优势当场没了。"
+      ]
+    },
+    {
+      "title": "SameSite 挡的是「跨站自动携带」，不是「跨站请求」",
+      "body": "Cookie 的三条属性各挡一步，不能互相替代：`HttpOnly` 挡「脚本读」，`Secure` 挡「明文链路上发送」（HTTP 请求浏览器根本不带），`SameSite` 挡「别的站点借你的浏览器自动携带」。第三条最容易被误解成「挡住了跨站请求」——它挡的只是自动携带，请求本身照样发出去，只是没有凭证。\n\n把 6 个场景乘 3 种策略列成 18 格，差异一目了然：`Lax` 在 4 个跨站场景里只带 1 次（跨站顶层 GET 导航），`Strict` 带 0 次，`None+Secure` 带 4 次。那个「1 次」就是漏洞的形状：`<a href=\"https://bank.example/transfer?to=evil&amount=900\">` 属于顶层 GET 导航，`Lax` 会带上 Cookie，只要转账接口接受 GET，一次点击就够了，连脚本都不用。所以 `Lax` 是很好的默认值，但**不能替代 CSRF token 或 `Origin` 校验**：稳的组合是 `Lax` 加「写操作只接受 POST/JSON」加服务端校验 `Origin` 或 `Sec-Fetch-Site`。\n\n三个真实会犯的错误都长在这条线上。第一，access 规规矩矩放 `HttpOnly`，refresh 图方便放 `localStorage`：轮换与复用检测全部白做——攻击者直接读走最新那枚 refresh，自己换 access，服务端的状态表里它还是「已签发」，复用检测根本不会触发，等价于把 480 秒的窗口换回 85980 秒。第二，把令牌拼进 URL 查询串：历史记录、`Referer`、代理与 CDN 日志各留一份，其中 `Referer` 最隐蔽——页面里任何一个外链图片都会把完整 URL 带出去。第三，`SameSite=None` 忘了配 `Secure`：现代浏览器直接拒收这枚 Cookie，表现为「登录成功但下一个请求就 401」，排查时最容易先怀疑后端。",
+      "code": "// MODEL ONLY: SameSite 的携带矩阵。6 个场景 x 3 种策略。\n// 本机实测：18 格里 Lax 只带 1 次跨站，Strict 带 0 次，None+Secure 带 4 次。\nconst wide = (s) => [...s].reduce((n, ch) => n + (/[\\u4e00-\\u9fff]/.test(ch) ? 2 : 1), 0);\nconst padw = (s, n) => s + ' '.repeat(Math.max(0, n - wide(s)));\n\n// name, crossSite, topLevelGetNavigation\nconst SCENES = [\n  ['同站 POST',              false, false],\n  ['跨站表单 POST',          true,  false],\n  ['跨站顶层 GET 导航',      true,  true],\n  ['跨站子资源 GET(img)',    true,  false],\n  ['跨站 fetch credentials', true,  false],\n  ['同站 GET',               false, false],\n];\n\nfunction carries(policy, scene) {\n  const [, cross, topNav] = scene;\n  if (!cross) return true;                     // 同站永远带\n  if (policy === 'Strict') return false;\n  if (policy === 'None+Secure') return true;    // 必须配 Secure，否则浏览器直接拒收\n  return topNav;                                // Lax：只有顶层 GET 导航豁免\n}\n\nconst POLICIES = ['Lax', 'Strict', 'None+Secure'];\nconsole.log(padw('scene', 26) + POLICIES.map((p) => padw(p, 13)).join(''));\nconst counts = { Lax: 0, Strict: 0, 'None+Secure': 0 };\nfor (const s of SCENES) {\n  const row = POLICIES.map((p) => {\n    const c = carries(p, s);\n    if (s[1] && c) counts[p]++;\n    return padw(c ? 'carry' : 'no', 13);\n  }).join('');\n  console.log(padw(s[0], 26) + row);\n}\nconsole.log('cells ' + SCENES.length * POLICIES.length + ' | cross-site carries: '\n  + POLICIES.map((p) => p + '=' + counts[p]).join(' '));\n\n// Lax 留下的那条路：GET 也能触发写操作时，一次顶层导航就够\nconst GET_TRANSFER = true;\nconst laxLeak = GET_TRANSFER && carries('Lax', SCENES[2]);\nconsole.log('');\nconsole.log('if /transfer accepts GET: ' + (laxLeak ? 'Lax still lets it through' : 'blocked'));\nconsole.log('one anchor tag from evil.example is enough, no script needed');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "默认 SameSite=Lax；确需跨站嵌入才用 None，且必须同时给 Secure。",
+        "写操作只接受 POST 加 JSON，Lax 的那条顶层 GET 豁免就自动失效。",
+        "服务端再校验 Origin 或 Sec-Fetch-Site，比只依赖 Cookie 属性稳。"
+      ],
+      "pitfalls": [
+        "把令牌拼进 URL 查询串：历史记录、Referer、代理与 CDN 日志各留一份，四份都不可控。",
+        "SameSite=None 忘配 Secure：现代浏览器直接拒收，表现为「登录成功、下一个请求 401」。",
+        "以为 Lax 挡住了所有跨站请求：18 格矩阵里它仍带 1 次跨站，GET 能写数据的接口照样被打。"
+      ]
+    }
+  ]
+}

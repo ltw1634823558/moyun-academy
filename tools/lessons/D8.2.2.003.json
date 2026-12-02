@@ -1,0 +1,84 @@
+{
+  "kp_id": "D8.2.2.003",
+  "sections": [
+    {
+      "title": "概念：密钥轮换是什么、由哪几部分组成",
+      "body": "**它要限定的是「泄露之后还能读多久」，不是「多久换一次密码」。** 一张 2019 年发出的数据密钥，到 2026 年仍能解开它保护过的全部记录；一次泄露交出的是七年的数据，而且无法撤销——数据早就加密好了，除了删库没有第二种补救。可判定的后果有三条，本文都用 node v24 在本机跑过：不轮换时泄露窗口等于密钥寿命，按 5 年保留期算是 1825 天；为了让泄露「止血」而直接删掉旧钥，会把 10000 条里的 9000 条旧密文变成永久不可解（GCM 认证失败，不会给你乱码）；没有版本号时你甚至无法知道某条密文该用哪把钥，只剩全钥试解一条路。\n\n**最小构成是五件东西，加一条销毁规则。** 第一件是分层：KEK（主密钥，留在 KMS/HSM 里，只负责包封）与 DEK（数据密钥，与数据同行）；密文由 DEK 产生，DEK 由 KEK 包封，这套结构叫信封加密。第二件是版本：每次轮换新建一个 `keyId`，**绝不覆盖旧版本**，`keyId` 与密文存在一起（同一行或同一份头部）。第三件是密钥环：按 `keyId` 取钥，保留若干历史版本，未知版本一律拒绝，不能「拿最新的试试」。第四件是轮换策略：周期 R、重叠期 O、触发条件（定时、用量、疑似泄露）。第五件是搬运路径：把存量密文重加密，或把 DEK 重封到新 KEK，读完一条迁一条也算。最后一条规则是销毁：只有证明「没有任何密文再引用这个版本」之后才删钥，删钥是轮换里唯一不可回滚的动作。\n\n**边界要划在五处。** 一、轮换不是改口令：口令换了要用户重新记，密钥换了不该让任何人感知。二、不是「重新生成一把钥」就完事：新钥只保护新写入，旧密文仍钉在旧钥上，新旧并存才是常态。三、不是 TLS 的会话密钥轮换：那条链上没有存量数据，会话结束钥就作废，不需要版本表和迁移。四、不是算法迁移：把 AES-128 换成 AES-256 要重加密全部数据，但那解决的是算法强度，不解决「一把钥用太久」。五、不是访问控制：轮换不减少有权限的人能读到的内容，它只压缩「钥泄露之后」那段可用时间。\n\n**一个最小例子。** 10000 条 64 字节记录：v1 底下 6000 条、v2 底下 3000 条、v3 底下 1000 条；三把钥都在环里时可解 10000/10000。删掉 v1、v2 之后只剩 1000/10000 可解，9000 条失败，判定耗时 10~20 毫秒。把 9000 条重加密到 v3 用 40~50 毫秒，再删旧钥，可解回到 10000/10000——这时旧钥才真的可以下线。把时间轴接上：90 天轮换、7 天重叠、30 天发现泄露、30 天迁完，一把钥从开始服役到「最后一条密文被换掉」是 157 天，这就是它泄露后的最坏暴露窗口。",
+      "tips": [
+        "先写清「泄露后最坏能读多久」的式子（R + O + 检测延迟 + 迁移耗时），再定轮换周期；没有式子的周期都是拍脑袋。",
+        "keyId 与密文同行存储，未知版本一律拒绝，绝不「拿最新的试试」。",
+        "销毁旧钥由「旧版本引用数 = 0」这条指标把关，不能由日历把关。"
+      ],
+      "pitfalls": [
+        "以为轮换就是换配置里的那把钥：新钥只保护新写入，旧密文仍钉在旧版本上。",
+        "以为删掉旧钥更安全：实测 10000 条里 9000 条当场永久不可解，且不可回滚。",
+        "把轮换当成算法迁移或访问控制：两者都不压缩泄露之后的可用时间。"
+      ]
+    },
+    {
+      "title": "轮换的风险在读路径：删旧钥那一步会把「换钥」变成「数据丢失」",
+      "body": "**写路径只影响一条记录，读路径影响全部历史**，事故几乎都发生在后者。形态：运维把轮换做成「换配置 + 重启」，加密立刻用上新钥，随后按合规要求把旧钥从密钥环删掉；第二天所有 90 天前写入的行都打不开。实跑数据：10000 条分布在 v1(6000)、v2(3000)、v3(1000)，删掉 v1、v2 后 1000/10000 可解，**9000 条永久不可解**，失败判定只花 10~20 毫秒；把旧钥从密钥库捞回来、重加密 9000 条用 40~50 毫秒，可解恢复 10000/10000。注意 13 毫秒这个数字：坏事不是慢慢发生的，是一次性全量失败，看板上表现为解密错误率从 0 跳到 90%。\n\n**为什么容易发生**：轮换在多数系统里被实现成「配置里换一把钥」，而配置天然只有当前值；`keyId` 要么没存，要么存了但读路径图省事直接用配置里的当前钥；监控盯的是「加密成功率 100%」，没有任何指标叫「按版本解密成功率」或「仍引用旧版本的记录数」。第二层原因是顺序：删钥通常和「清理」写在一个脚本里，跑一次就不可逆，而重加密脚本可以重跑——于是最容易自动化的那一步恰好是最危险的一步。\n\n**防线挡在哪一步**：它挡的不是「攻击者拿到钥」，而是「新钥已经生效、旧密文还没迁完」这段错配窗口。正确顺序五步：加新版本（旧版本仍可读可写）→ 切写（新写入用新版本）→ 按 `keyId` 扫批重加密、可断点续跑 → 校验「旧版本引用数 = 0」→ 才删旧钥。中间任何一步失败都能退回上一步，只有第五步不可逆。也正因为如此，删钥要单独做成一条带确认的运维动作，不能混进日常发布。\n\n**代价**：旧钥在线期间暴露窗口没有闭合（下一节把它算成天数）；迁移要读写两遍，实测 9000 条 64 字节重加密 40~50 毫秒，换成 4 KB 正文是 10000 条 129~143 毫秒；迁移还必须能续跑，按 `keyId` 扫而不是按时间扫，否则中断后你不知道哪些迁过。回滚也要算进代价：切写后发现问题要能切回旧钥，重叠期内旧钥必须可写，而不只是可读。",
+      "code": "// 轮换的风险在读路径：删旧钥那一步会把「换钥」变成「数据丢失」。\n// node v24 实测：10000 条密文删旧钥 -> 9000 条解不开；迁移完再删 -> 0 条失败。\nconst crypto = require(\"crypto\");\nconst ring = new Map();\nfor (const id of [\"v1\", \"v2\", \"v3\"]) ring.set(id, crypto.randomBytes(32));\nconst spare = new Map(ring);\n\nconst seal = (keyId, plain) => {\n  const iv = crypto.randomBytes(12);\n  const c = crypto.createCipheriv(\"aes-256-gcm\", ring.get(keyId), iv);\n  const ct = Buffer.concat([c.update(plain), c.final()]);\n  return { keyId, iv, tag: c.getAuthTag(), ct };\n};\nconst open = (rec) => {\n  const key = ring.get(rec.keyId);\n  if (!key) return null;                     // 未知版本 fail closed，不退回最新钥\n  const d = crypto.createDecipheriv(\"aes-256-gcm\", key, rec.iv);\n  d.setAuthTag(rec.tag);\n  try { return Buffer.concat([d.update(rec.ct), d.final()]); } catch { return null; }\n};\nconst ok = (list) => list.filter((r) => open(r) !== null).length;\n\nconst rows = [];\nfor (const [keyId, n] of [[\"v1\", 6000], [\"v2\", 3000], [\"v3\", 1000]]) {\n  for (let i = 0; i < n; i++) rows.push(seal(keyId, Buffer.alloc(64, i & 255)));\n}\nconsole.log(\"[A1] 三版并存可解:\", ok(rows), \"/\", rows.length);\nring.delete(\"v1\"); ring.delete(\"v2\");\nlet t = Date.now();\nconsole.log(\"[A2] 轮换脚本删旧钥后可解:\", ok(rows), \"/\", rows.length, \"| 失败\", rows.length - ok(rows), \"条\", Date.now() - t, \"ms\");\n\nfor (const id of [\"v1\", \"v2\"]) ring.set(id, spare.get(id));   // 旧钥还在库里才救得回来\nlet moved = 0;\nfor (const r of rows) {\n  if (r.keyId === \"v3\") continue;\n  const n = seal(\"v3\", open(r));\n  r.keyId = n.keyId; r.iv = n.iv; r.tag = n.tag; r.ct = n.ct;\n  moved++;\n}\nconsole.log(\"[A3] 重加密迁移:\", moved, \"条 | 全部落在 v3:\", rows.every((r) => r.keyId === \"v3\"));\nring.delete(\"v1\"); ring.delete(\"v2\");\nt = Date.now();\nconsole.log(\"[A3] 迁移后删旧钥可解:\", ok(rows), \"/\", rows.length, Date.now() - t, \"ms\");\nconsole.log(\"[A3] 迁移搬运:\", moved * 64, \"B 正文 + 每条 12B iv / 16B tag\");",
+      "codeLang": "javascript",
+      "tips": [
+        "迁移按 keyId 扫批、可断点续跑，别按写入时间扫。",
+        "删钥前先跑一条查询：统计 key_id 不等于当前版本的记录数，必须为 0。",
+        "重叠期内旧版本必须可写而不只是可读，否则回滚要重新迁移一遍。"
+      ],
+      "pitfalls": [
+        "轮换脚本「换配置 + 重启 + 删旧钥」一次做完：实测 10000 条里 9000 条解不开，错误率从 0 跳到 90%。",
+        "监控只看加密成功率：解密错误率与「仍引用旧版本的记录数」才是轮换的看门指标。",
+        "迁移脚本按时间窗扫：23 天前的记录永远停在旧版本，旧钥永远删不掉。"
+      ]
+    },
+    {
+      "title": "暴露窗口等于轮换周期加重叠期加检测延迟加迁移时间，不重加密则等于数据寿命",
+      "body": "**把窗口写成可算的式子**：W = R + O + Dt + D，R 是轮换周期，O 是重叠期（新旧同时可写），Dt 是从泄露发生到你发现，D 是发现后把存量迁完的时间。实跑四个策略：S1 90 天轮换但旧钥永留、不重加密 → 1825 天；S2 90 天 + 7 天重叠 + 30 天检测 + 30 天迁移 → 157 天；S3 把周期压到 30 天 → 97 天；S4 7 天轮换、只重封 DEK、1 天迁完 → 39 天。\n\n**关键不是 R 变小，而是 S1 的式子失效**：不重加密，旧钥就永远不能删，W 不再由周期决定，而由数据保留期决定——1825 天，是 S4 的 47 倍，而它一年搬 0 字节。反过来看检测延迟占比：S1 里 30 天占 1.6%，S3 里占 30.9%，S4 里占 76.9%。轮换越频繁，窗口越由「你多久发现泄露、多久迁完」决定；把 R 从 90 压到 7 省下 118 天，而把检测延迟从 30 天压到 3 天能省 27 天且不花一次重加密。\n\n**取舍在这里反转**：R 从 90 缩到 7，窗口 157 → 39 天（约 4 倍），每年搬运量 158.4 MB → 2036.8 MB（12.9 倍）。数据集只有 40 MB 时这是 2 GB/年的重加密；如果数据集是 40 TB，同一个决定就是 2 PB/年，必须改成只重封 DEK（下一节有 68 倍的成本差）。第二处反转在保留期：日志卷只留 90 天，轮换周期短于保留期就不再缩短窗口，窗口已经被保留期封顶，再频繁只是多付密钥管理请求。第三处：只读归档（合规要求存 7 年、几乎不读）不该重加密，正确做法是把 DEK 重封到新 KEK，窗口改为按「KEK 泄露」而不是「DEK 泄露」计算。\n\n**真实错误**：轮换周期设成 30 天，但迁移脚本按「最近 7 天写入」扫表，23 天以上的记录永远停在旧版本；旧版本引用数永远归不了零，旧钥永远删不掉，实际窗口还是 1825 天——形式上每月都在轮换，效果等于没轮换。为什么容易发生：按时间扫是最自然的写法（有索引、有分区、能限流），而正确判据是「`keyId` = 旧版本」；时间窗口和密钥版本是两个维度，写代码的人顺手用了自己熟悉的那一个。",
+      "code": "// 暴露窗口 W = 轮换周期 R + 重叠期 O + 检测延迟 Dt + 迁移完成 D。\n// node v24 实测：四个策略的 W 是 1825 / 157 / 97 / 39 天。\nconst RETENTION = 1825;                     // 数据保留 5 年\nconst win = (s) => (s.reencrypt ? s.R + s.O + s.detect + s.drain : RETENTION);\nconst strategies = [\n  { name: \"S1 90d rotate, keep old keys\", R: 90, O: 7, detect: 30, drain: 30, reencrypt: false },\n  { name: \"S2 90d rotate, lazy rewrite\", R: 90, O: 7, detect: 30, drain: 30, reencrypt: true },\n  { name: \"S3 30d rotate, lazy rewrite\", R: 30, O: 7, detect: 30, drain: 30, reencrypt: true },\n  { name: \"S4 7d rotate, rewrap DEKs\", R: 7, O: 1, detect: 30, drain: 1, reencrypt: true },\n];\nfor (const s of strategies) {\n  console.log(\"[B1]\", s.name.padEnd(29), \"W\", String(win(s)).padStart(4), \"d | 每年轮换\", (365 / s.R).toFixed(2), \"次\");\n}\nconst N = 10000, PAY = 4096, DEK = 32, IV = 12, TAG = 16;\nconst perRewrite = N * PAY, perRewrap = N * (DEK + IV + TAG);\nconsole.log(\"[B2] 全量重加密\", perRewrite, \"B | 全量重封\", perRewrap, \"B | 差\", (perRewrite / perRewrap).toFixed(0), \"倍\");\nfor (const s of strategies) {\n  const r = 365 / s.R;\n  const work = r * (s.reencrypt ? perRewrite : 0);   // 不重加密 = 一年搬 0 字节，代价全在窗口上\n  console.log(\"[B3]\", s.name.slice(0, 2), \"年搬运 MB\", (work / 1048576).toFixed(1), \"| W\", win(s), \"d | 检测延迟占比\", (s.detect / win(s) * 100).toFixed(1) + \"%\");\n}",
+      "codeLang": "javascript",
+      "tips": [
+        "窗口式子的四项分开测：轮换周期、重叠期、检测延迟、迁移耗时。",
+        "轮换越频繁，检测延迟占比越大（S4 里 30 天占 76.9%）：先补检测，再加频率。",
+        "只读归档别重加密，重封 DEK 的成本差 68 倍，窗口改按 KEK 泄露计算。",
+        "保留期短于轮换周期时，加频不缩短窗口，只多付密钥管理请求。"
+      ],
+      "pitfalls": [
+        "用「90 天轮换」交差却不重加密：实测窗口 1825 天，等于没轮换。",
+        "把窗口当成 R：漏掉检测延迟与迁移时间，157 天里有 60 天不在轮换周期内。",
+        "追求 7 天轮换却按全量重加密做预算：一年 2036.8 MB，40 TB 数据集直接不可行。"
+      ]
+    },
+    {
+      "title": "信封加密把轮换成本从数据字节换成 DEK 字节，但换的是 KEK 不是暴露窗口",
+      "body": "**信封加密把「轮换一次要动多少字节」从数据量换成密钥量。** 实测 10000 条 4 KB 正文：重加密全部是 40,960,000 字节，重封 10000 个 32 字节 DEK 是 600,000 字节，差 68 倍；耗时上重加密 0.12~0.15 秒，重封 0.13~0.20 秒（其中单纯包封 0.08~0.10 秒）。这让「每天轮换」从不可行变成可行：S4 一年 52 次、累计搬运 2036.8 MB；同样的频率去重加密 4 KB 正文，在 40 TB 数据集上根本跑不动。\n\n**但 KEK 轮换不改 DEK 的暴露窗口。** KEK 只保护「DEK 怎么存」，不保护「数据用哪把 DEK 加密」。DEK 五年不换，一条 DEK 泄露就等于它名下全部历史被读；KEK 每天换一次也救不回来，因为攻击者要的是 DEK 本身。所以两层要分开定策略：KEK 按合规与运维节奏轮换（成本低、可以很频繁），DEK 按「数据量 + 时间」双阈值轮换。\n\n**DEK 的第二个到期原因是 nonce 预算，不是密钥强度。** GCM 的 12 字节 nonce 在同一把钥下必须唯一：随机生成时碰撞界约 2^48 次，看着够用；但计数器式 nonce 一旦重启归零就会复用。实测同一把 DEK、同一个 12 字节 nonce 加密两条不同转账文本，**密文异或等于明文异或**，已知第一条就能完整还原第二条（实测还原出 `transfer=900.00 to=alice`），两条密文的认证标签各自都合法，系统不会报任何错。另一组：8 个 worker 各自从 0 计数，8000 次加密只产生 1000 个不同 nonce，复用 8 倍。\n\n**取舍反转**：随机 nonce 不怕重启，但每次要一次 CSPRNG，且要接受 2^48 的碰撞界；计数器 nonce 便宜、可审计，但必须持久化计数器，重启后要么从安全值续号、要么直接换 DEK——后者往往才是真实系统里 DEK 轮换的触发器。另一个反转：如果每记录一把 DEK，nonce 复用不可能发生，代价是包封次数从「每批一次」涨到「每次写入一次」，这时该把「每记录 DEK」换成「每批次 DEK + 独立 nonce」。\n\n**真实错误**：把「KEK 每日轮换」当成轮换已完成，DEK 从上线起没换过——这时一条 DEK 泄露的影响面等于它名下全部历史，而不是一个轮换周期；更隐蔽的是 nonce 复用不会报错，只有当你同时拿到两条同 nonce 的密文时才会发现。为什么容易发生：KEK 轮换有现成托管服务（一次 API 调用、有审计日志、有合规报告），DEK 轮换要改数据路径（写新记录用新 DEK、旧记录迁移），工作量差一个量级，于是被默认省略。",
+      "code": "// 信封加密：轮换 KEK 只重封 DEK，不碰正文；DEK 长期不变则 nonce 会复用。\n// node v24 实测：重加密 10000x4KB 约 0.12~0.15s，重封 10000 个 DEK 约 0.13~0.20s。\nconst crypto = require(\"crypto\");\nconst N = 10000, PAY = 4096;\nconst kek1 = crypto.randomBytes(32), kek2 = crypto.randomBytes(32);\nconst payloads = Array.from({ length: N }, () => crypto.randomBytes(PAY));\nconst deks = Array.from({ length: N }, () => crypto.randomBytes(32));\nconst gcm = (key, iv, plain) => {\n  const c = crypto.createCipheriv(\"aes-256-gcm\", key, iv);\n  const ct = Buffer.concat([c.update(plain), c.final()]);\n  return { iv, ct, tag: c.getAuthTag() };\n};\nconst ungcm = (key, box) => {\n  const d = crypto.createDecipheriv(\"aes-256-gcm\", key, box.iv);\n  d.setAuthTag(box.tag);\n  return Buffer.concat([d.update(box.ct), d.final()]);\n};\nlet t = Date.now();\nconst sealed = payloads.map((p, i) => gcm(deks[i], crypto.randomBytes(12), p));\nconst tSeal = Date.now() - t;\nt = Date.now();\nconst wrapped = deks.map((d) => gcm(kek1, crypto.randomBytes(12), d));\nconst tWrap = Date.now() - t;\nt = Date.now();\nconst rewrapped = wrapped.map((w) => gcm(kek2, crypto.randomBytes(12), ungcm(kek1, w)));\nconst tRewrap = Date.now() - t;\nconsole.log(\"[C1] seal 10000x4KB:\", tSeal, \"ms | wrap 10000 DEK:\", tWrap, \"ms | rewrap:\", tRewrap, \"ms\");\nconst bytes = N * (32 + 12 + 16);\nconsole.log(\"[C2] 重封\", bytes, \"B | 重加密\", N * PAY, \"B | 差\", (N * PAY / bytes).toFixed(0), \"倍 | 全部可用 K2 解:\", rewrapped.every((w) => ungcm(kek2, w).length === 32));\n// nonce 计数器重启归零：同一把 DEK、同一个 nonce 加密两条不同明文\nconst dek = crypto.randomBytes(32), iv = Buffer.alloc(12);\nconst p1 = Buffer.from(\"transfer=100.00 to=alice\", \"utf8\");\nconst p2 = Buffer.from(\"transfer=900.00 to=alice\", \"utf8\");\nconst a = gcm(dek, iv, p1), b = gcm(dek, iv, p2);\nconst xor = (x, y) => Buffer.from(Array.from(x, (v, i) => v ^ y[i]));\nconst diff = xor(a.ct.subarray(0, p1.length), b.ct.subarray(0, p1.length));\nconsole.log(\"[C3] 密文异或==明文异或:\", diff.equals(xor(p1, p2)), \"| 已知 p1 还原 p2:\", xor(diff, p1).toString(\"utf8\"));\nconst seen = new Set();\nfor (let w = 0; w < 8; w++) for (let i = 0; i < 1000; i++) seen.add(i);\nconsole.log(\"[C4] 加密 8000 次的不同 nonce:\", seen.size, \"| 复用倍数\", 8000 / seen.size);",
+      "codeLang": "javascript",
+      "tips": [
+        "KEK 与 DEK 分开定周期：KEK 可按合规日轮换，DEK 按数据量与时间双阈值。",
+        "计数器 nonce 必须持久化；重启后无法续号就直接换 DEK，别从 0 重来。",
+        "每记录一把 DEK 能把 nonce 复用降到零，代价是每次写入多一次包封。"
+      ],
+      "pitfalls": [
+        "把「KEK 每日轮换」当成轮换完成：DEK 不变，一条 DEK 泄露仍是全部历史。",
+        "计数器 nonce 重启归零：实测两条密文异或即明文异或，已知一条还原另一条。",
+        "8 个 worker 各自从 0 计数：8000 次加密只有 1000 个 nonce，复用 8 倍。"
+      ]
+    },
+    {
+      "title": "keyId 必须与密文同存并进 AAD，未知版本必须 fail closed",
+      "body": "**GCM 的标签只覆盖两样东西：密文字节和 AAD。** 元数据不在 AAD 里，就等于没有认证。实测三组攻击，每组 1000 条：改写 tenant 字段 → 有 AAD 时拒绝 1000/1000，没有 AAD 时拒绝 0/1000（1000 条全部静默接受，解出的明文里 tenant 还是原租户，但应用读的是行上的 tenant 字段，于是 B 租户的数据被交给了 A 租户）；把隔一条记录的 iv/ct/tag 搬过来做记录替换 → 有 AAD 拒绝 1000/1000，没有 AAD 拒绝 0/1000；把密文翻一位 → 两种模式都拒绝 1000/1000。第三组是对照组：它说明「用了 GCM 就安全」只在密文被改时成立，元数据被改时 GCM 什么都不会说。\n\n**为什么元数据可改**：密文存在数据库或对象存储里，tenant、`keyId`、row id 是同一行的普通列；能改密文的人当然能改列，而改列不触发任何认证——除非你把它们塞进 AAD。轮换场景里这条格外要紧，因为 `keyId` 正是「该用哪把钥」的判定依据：`keyId` 不进 AAD，攻击者就能把一条旧版本（旧钥可能已泄露）的密文贴上当前版本的标签，让系统在仍被信任的版本下解出它，审计日志上还会记成「当前版本正常解密」。\n\n**未知版本必须 fail closed。** 实测把 `keyId` 改成不存在的 v9，读路径返回 `ERR_KEY_UNKNOWN`，一条都不解。如果实现成「先试 keyId、失败再试当前钥」，GCM 会因为标签不匹配而失败（不会给乱码），但换成无认证模式（CTR）就完全不同：实测用错钥解 15 字节的 CTR 密文不抛异常，长度一样、内容全错，比较结果为不相等——版本错配在最不该静默的地方静默成功。这也是为什么「keyId 只是提示」的实现在轮换期特别危险：它让错配变成一次成功解密。\n\n**代价**：每次加解密多一次 AAD 拼接（tenant|keyId|row 约 20 字节），不增加密文长度；AAD 的编码必须无歧义——用分隔符拼接时 `a|b` + `c` 和 `a` + `b|c` 会撞，规范做法是定长字段或带长度前缀。还有一笔运维代价：AAD 的字段一旦定下就不能随便改语义，改了等于让存量密文全部认证失败，所以 tenant 与 row id 必须在写入那一刻就确定、且不可变。\n\n**真实错误**：把 `keyId` 只当数据库列，迁移时用一条批量 SQL 把列更新成当前版本，以为「反正钥都在环里」。有 AAD 时这是 1000 条全灭；没有 AAD 时更糟——如果同时换了 tenant 字段，就变成跨租户读出别人的数据，而监控上一切正常。为什么容易发生：`keyId` 在数据模型里看起来只是一个普通外键，批量修数脚本改它没有任何语法或类型阻力，而它实际上是解释密文的唯一线索。",
+      "code": "// 标签只覆盖你喂给它的字节：tenant / keyId / row 不进 AAD，元数据可被自由改写。\n// node v24 实测：AAD 绑定时三种篡改各拒绝 1000/1000；不绑定时前两种 0/1000。\nconst crypto = require(\"crypto\");\nconst keys = { v1: crypto.randomBytes(32), v2: crypto.randomBytes(32) };\nconst aadOf = (r) => r.tenant + \"|\" + r.keyId + \"|row=\" + r.row;\nconst seal = (bound, keyId, tenant, row, plain) => {\n  const iv = crypto.randomBytes(12);\n  const c = crypto.createCipheriv(\"aes-256-gcm\", keys[keyId], iv);\n  if (bound) c.setAAD(Buffer.from(aadOf({ tenant, keyId, row })));\n  const ct = Buffer.concat([c.update(plain), c.final()]);\n  return { keyId, tenant, row, iv, ct, tag: c.getAuthTag() };\n};\nconst open = (rec, bound) => {\n  const k = keys[rec.keyId];\n  if (!k) return \"ERR_KEY_UNKNOWN\";\n  const d = crypto.createDecipheriv(\"aes-256-gcm\", k, rec.iv);\n  if (bound) d.setAAD(Buffer.from(aadOf(rec)));\n  d.setAuthTag(rec.tag);\n  try { return Buffer.concat([d.update(rec.ct), d.final()]).toString(); } catch { return \"ERR_AUTH\"; }\n};\nconst build = (bound) => {\n  const rows = [];\n  for (let i = 0; i < 1000; i++) {\n    const tenant = \"t\" + (i % 20);\n    rows.push(seal(bound, i % 2 ? \"v1\" : \"v2\", tenant, i, \"tenant=\" + tenant + \";row=\" + i));\n  }\n  return rows;\n};\nconst tally = (rows, bound, mutate) => {\n  let ok = 0, bad = 0;\n  for (const r of rows) { const c = Object.assign({}, r); mutate(c, rows); if (open(c, bound).startsWith(\"ERR\")) bad++; else ok++; }\n  return bad + \"/\" + (ok + bad);\n};\nconst swapTenant = (r) => { r.tenant = r.tenant === \"t0\" ? \"t1\" : \"t0\"; };\nconst stealRow = (r, rows) => { const n = rows[(r.row + 2) % rows.length]; r.iv = n.iv; r.ct = n.ct; r.tag = n.tag; };\nconst flipByte = (r) => { r.ct = Buffer.from(r.ct); r.ct[0] ^= 1; };\nconst bound = build(true), loose = build(false);\nfor (const [name, mut] of [[\"tenant swap\", swapTenant], [\"row substitution\", stealRow], [\"ciphertext flip\", flipByte]]) {\n  console.log(\"[D1]\", name.padEnd(17), \"| AAD 拒绝\", tally(bound, true, mut), \"| 无 AAD 拒绝\", tally(loose, false, mut));\n}\nconsole.log(\"[D2] 未知 keyId ->\", open(Object.assign({}, bound[0], { keyId: \"v9\" }), true));\nconst r0 = loose[0], iv16 = crypto.createHash(\"sha256\").update(r0.iv).digest().subarray(0, 16);\nconst ctr = crypto.createDecipheriv(\"aes-256-ctr\", keys.v2, iv16);\nconst garbled = Buffer.concat([ctr.update(r0.ct), ctr.final()]);\nconsole.log(\"[D3] 无认证模式错钥静默解:\", !garbled.equals(Buffer.from(\"tenant=t0;row=0\")), \"| 字节数\", garbled.length);",
+      "codeLang": "javascript",
+      "tips": [
+        "AAD 至少绑 tenant、keyId、记录 id，字段用定长或长度前缀，避免拼接歧义。",
+        "keyId 只做查表不做认证，等于把「用哪把钥」的判断权交给攻击者。",
+        "未知 keyId 与认证失败返回同一个错误码，别给攻击者区分信号。"
+      ],
+      "pitfalls": [
+        "以为「用了 GCM 就安全」：实测密文翻位被拒 1000/1000，而 tenant 与 keyId 改写 0/1000。",
+        "批量运维 SQL 把 key_id 统一更新成当前版本：有 AAD 时全灭，没有 AAD 时跨租户读出。",
+        "keyId 查不到就 fallback 到当前钥：GCM 会报错，但 CTR 这类无认证模式静默给出错数据。"
+      ]
+    }
+  ]
+}

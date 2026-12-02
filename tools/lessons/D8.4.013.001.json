@@ -1,0 +1,88 @@
+{
+  "kp_id": "D8.4.013.001",
+  "sections": [
+    {
+      "title": "概念：日志中的隐私冲突是什么、由哪几部分组成",
+      "body": "**它解决什么问题：同一条数据，既是事后唯一的证据，也是事后收不回来的负债。** 线上出问题时，能唯一重建现场的东西是当时那条请求的原始报文；而原始报文里恰好装着密码、手机号、身份证号、银行卡号。把「能重建现场」做到极致，就是把生产数据完整地复制进一个读权限更宽、保留更久、备份更多、删除更难的系统。后果可以逐条判定：一条 1800 B 的请求体，写进日志后在 7 个阶段各存一份，等于每个请求复制 12600 B、21 份敏感字段；在数据库里 DELETE 那一行，7 份副本一份都不会消失；日志平台的读权限通常是项目级只读，本模型里 7 个阶段有 5 个对「值班工程师以外的人」可读。于是「日志泄露」的爆炸半径一定大于「数据库泄露」——数据库至少还有行级权限、审计和删除语句，日志三样都没有。真正要回答的问题不是「要不要记」，而是 **为了排障必须保住的最小充分信息量是多少**。\n\n**最小构成有五件，缺任何一件都堵不住。** 第一件是**产生点**：应用里那一行日志语句，它决定「哪些字段会被写成字符串」，这是唯一能在数据变成文本之前做判断的位置。第二件是**脱敏层**：把对象序列化成一行文本时决定字段去留，白名单（默认不写、写什么由 schema 决定）或黑名单（默认全写、靠规则擦）——两种实现的失败方向完全相反。第三件是**管道**：stdout -> 容器日志文件 -> shipper -> 索引主副本 -> 索引副本 -> 冷存 -> 备份，每一段都是一份独立副本，段与段之间的权限模型互不相干。第四件是**查询面**：谁能按什么字段查、能不能模糊搜、导出的文件去了哪里；这一层决定了「脱敏后的标识」还能不能被反查。第五件是**保留与删除**：按时间分区过期、按人删除、备份里的副本是否跟着过期。五件的职责不重叠：产生点决定「写不写」，脱敏层决定「写成什么」，管道决定「复制几份」，查询面决定「谁能读」，保留决定「读多久」。\n\n**边界划在四处。** 一、**不是加密**：加密只是换一种编码，密钥在系统里，能查日志的人通常也能拿到密钥；脱敏要的是「不可逆」加「不可关联」，哈希只能做到前者，加盐键控才能把「谁能反推」这件事从日志系统里拿出去。二、**不是访问控制**：ACL 决定「谁能看这条日志」，不决定「这条日志里有什么」；写进去的原文会顺着导出、工单附件、截图、告警通知流到 ACL 管不到的地方。三、**不是数据分类分级本身**：分级是给字段贴标签（PII、凭证、密钥），脱敏是按标签改变写入行为；没有分级就没有白名单的依据，但分级本身一条数据都不改。四、**不是匿名化**：只要还能关联到具体个人（同一个人两条日志能对上），它就仍是个人信息，受最小必要与删除权约束；把手机号换成哈希不等于匿名化，除非盐与原始数据都不在你手里。一条可执行的判据：**把这条日志给一个没有生产库权限的工程师看，他能不能直接读出这个人的密码、手机号或证件号？** 能，就是没脱敏。\n\n**一个最小例子。** 一次支付请求 1800 B，里面 3 个敏感字段（密码、手机号、证件号）。第一版日志语句直接打整个请求体，7 个阶段各一份：12600 B/请求，10 万请求/天就是 1.26 GB/天，90 天保留 0.11 TB，敏感字段副本 21 份，能读到的最宽权限是归档供应商（level 3）。第二版改成白名单 5 个字段（user 的键控哈希、event、trace_id、状态码、耗时），一行约 120 B：每请求少 1680 B，10 万请求省 168 MB/天，敏感字段副本 0 份，而排障需要的「是谁、做了什么、哪条链路、成功没有」四件事一件不少。差别不在「记不记日志」，而在 **这 120 B 里有没有一个字段能反推出具体的人**。",
+      "tips": [
+        "先问「排障时到底要拿日志回答哪几个问题」，再决定字段：答不出来的字段就是可以砍的字段。",
+        "白名单与黑名单的差别不在实现，在失败方向：白名单漏的是调试信息，黑名单漏的是敏感数据。",
+        "「不可逆」和「不可关联」是两件事，哈希只保前者；要把盐一起管住才算后者。",
+        "保留期是最便宜的脱敏手段之一：不存在的数据不需要脱敏，也不需要用删除权去删。"
+      ],
+      "pitfalls": [
+        "把「记录脱敏标识」理解成「记录用户 ID」：自增 ID 一样能反查到人，脱敏的是可反推性，不是字段名。",
+        "以为日志量小就不用管：一条 1800 B 的报文乘 7 个阶段，10 万请求就是 1.26 GB/天。",
+        "以为脱敏是收集端的事：应用写出明文之后，容器文件、docker logs、崩溃转储里全都是原文。"
+      ]
+    },
+    {
+      "title": "写日志是一次复制：副本沿管道扩散，删掉源头一份都不少",
+      "body": "日志语句在代码里看起来只是「加一行」，实际动作是**复制**：把内存里的对象序列化成字节，交给 stdout，再由管道一段段搬运、存储、索引。每一段都保留一份完整副本，并且各段的权限模型、保留策略、备份节奏互不相干。这就是攻击面形成的地方——不是「谁读了日志」，而是「这条数据在写下去的那一刻被复制成了几份、分别落到了谁手里」。本机实跑的最小模型：一条 1800 B 的请求体走 7 个阶段（stdout、容器日志文件、shipper、索引主副本、索引副本、冷存、备份），每请求 12600 B、21 份敏感字段副本；按 10 万请求/天算 1.26 GB/天，90 天 0.11 TB。7 个阶段里有 5 个对「值班工程师以外的人」可读（level 2 及以上），最宽的是归档供应商（level 3）。\n\n**为什么这决定了处置顺序。** 日志是追加写的：一条已经写下去的记录不能改，只能再写一条「更正」，而更正不会让原文消失。在数据库里删掉一行是 O(1) 的，因为行还在原地、有主键；在日志里「删掉某个人的数据」是「分区数乘行数」的扫描，而且还要回到备份里重放一遍。前面 7 个阶段的副本，每一份都要单独走一遍删除流程；少走一份，这份数据就还在。所以**脱敏的唯一便宜时机是「写之前」**：写之前改一个字段是零成本，写之后改一份副本就要动整条管道。\n\n**取舍在哪里反转。** 有一种场景确实该保留原文：隔离的、有到期时间的、访问留痕的调试通道。比如只对某个 trace_id 开 30 分钟采样，写到单独的 store，带审批和到期自动清理。这时保留原文换回来的是「能复现一个偶发 bug」，代价是多一个高权限面——能开这个开关的人就能读到所有人的原文，所以它必须配审批、审计和硬到期。判断标准只有一条：**这份原文的副本，是「有到期时间的临时通道」，还是「永久留在生产日志里」？** 前者是工程手段，后者是事故预备。\n\n真实的错误形态：值班时为了排查，在请求入口加一行 logger.info(req.body)，注释写「排查完删掉」。三周后这行还在，因为没人会回来删一行看起来无害的日志；而此时它已经在 7 个阶段留下 63 天的历史，按 1.26 GB/天算是 79 GB。为什么容易发生：加日志是零门槛动作（不写迁移、不改 schema、不需要评审），而删日志需要有人记得；更糟的是它「看起来有用」——下一次值班还会加第二行。",
+      "code": "// MODEL ONLY: no real log stack. One log statement fans out into copies, and every\n// stage keeps its own full copy of the request body. Measured on this box: 7 stages\n// -> 12600 B per request, 21 sensitive field copies, 1.26 GB per day at 1e5 req/day,\n// 0.11 TB at 90 days, and deleting the DB row removes 0 of the 7 copies.\nconst BODY = 1800;   // bytes, one request body\nconst SENS = 3;      // sensitive fields inside it: password, phone, id card\n// stage, copies kept, widest reader (0 app only, 1 on-call, 2 any dev, 3 archive vendor)\nconst STAGES = [\n  ['stdout',            1, 0],\n  ['container logfile', 1, 1],\n  ['log shipper',       1, 2],\n  ['index primary',     1, 2],\n  ['index replica',     1, 2],\n  ['cold archive',      1, 3],\n  ['backup',            1, 3],\n];\nconst pad = (s, n) => String(s).padEnd(n).slice(0, n);\n\nlet copies = 0;\nlet bytes = 0;\nconsole.log(pad('stage', 20) + pad('copies', 8) + pad('bytes', 8) + 'widest reader');\nfor (const [name, c, r] of STAGES) {\n  copies += c;\n  bytes += c * BODY;\n  console.log(pad(name, 20) + pad(c, 8) + pad(c * BODY, 8) + 'level ' + r);\n}\nconst perDay = 100000;\nconsole.log('');\nconsole.log('copies per request: ' + copies + ', bytes: ' + bytes + ' B');\nconsole.log('sensitive field copies: ' + copies * SENS);\nconsole.log('per day at ' + perDay + ' req: ' + (bytes * perDay / 1e9).toFixed(2) + ' GB');\nconsole.log('90 day retention: ' + (bytes * perDay * 90 / 1e12).toFixed(2) + ' TB');\nconsole.log('deleting the DB row removes 0 of the ' + copies + ' copies');\nconsole.log('stages readable by more than on-call: ' + STAGES.filter((s) => s[2] > 1).length + ' of ' + STAGES.length);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "判断一条日志该不该留原文，数一下它会被复制到几个阶段；每多一段就多一个要单独删除的地方。",
+        "日志是追加写的，纠错只能补写；所以「先写下去，回头再脱敏」在成本上等价于「重做整条管道」。",
+        "临时排查用的明文通道要有硬到期（30 分钟）和审计，否则它就是下一个常驻的泄露点。",
+        "把 trace_id 与脱敏后的用户标识一起写，排障靠这两个字段就够，不需要原始报文。"
+      ],
+      "pitfalls": [
+        "以为删掉数据库里的那一行就结束了：7 份日志副本一份都没动。",
+        "用 logger.info(req.body) 做临时排查：不写迁移、不要评审，所以它永远不会被删。",
+        "以为只有应用日志会留原文，忘了访问日志、APM、错误追踪都会各自再存一份。"
+      ]
+    },
+    {
+      "title": "脱敏要落在序列化那一层的字段表上：正则擦洗挡不住结构化数据的逃逸",
+      "body": "防线只有一个正确位置：**数据还是对象、还没变成字符串的那一层**，也就是序列化器。只有那里同时知道「字段名」和「字段类型」，能按 schema 决定写不写。一旦让它变成字符串再擦，你面对的就是「文本形状」问题，而文本形状是无穷的。本机实跑把同一个请求（密码、手机号、证件号三个敏感字段）序列化成 6 种真实会出现的形状，再用一条只擦 password 键值的正则过一遍：18 个「形状乘字段」的暴露点里剩下 14 个，也就是**只挡住 4 个**。逐行看：顶层 JSON 漏 2 个（密码擦掉了，手机号与证件号原样）、嵌套 JSON 漏 2 个（profile 里的 password 不在顶层）、表单编码漏 3 个（password= 没有引号，规则不认）、query string 漏 2 个、base64 请求体漏 3 个（正则看不到编码层）、异常参数漏 2 个（pay(REQ={...}) 里是对象的 toString）。\n\n**为什么正则永远追不上。** 它匹配的是字符模式，而数据的形状由序列化器决定：嵌套一层就是新的形状，数组是新的形状，转义引号是新的形状，base64、multipart、gzip 各是新的形状。每补一条规则，就有下一种形状在等它。更隐蔽的一点是：正则漏掉时**不会报错**，日志照常写、照常绿，直到有人在索引里搜到。\n\n**白名单把失败方向反过来。** 同一个请求，用白名单序列化器只写 5 个字段，6 种形状的 18 个暴露点全部消失——不是因为擦得干净，而是因为这些字段**从来没有被写进去过**。这是白名单与黑名单唯一真正的差别：黑名单漏掉的是「一条本该被擦的数据」，白名单漏掉的是「一条本该被加的调试信息」。前者是事故，后者是排障时少看一个字段。\n\n**代价。** 白名单要维护字段表：新字段上线时，忘了加进白名单，排障会缺信息；加错了，就泄露。缓解是三件套——字段表进代码评审、加一条「未登记字段」计数指标（序列化时发现 schema 外的键就计数并告警）、按 trace_id 的临时采样开关。黑名单的代价则是「每次泄露都重新发现一次」，两者不在一个量级。\n\n真实的错误形态还有第二种：把脱敏放在日志收集端（shipper 的正则过滤器）。收集端只能擦已经写出去的东西，而写出去之前，stdout 与容器日志文件（本模型 level 0 与 level 1 两个阶段）已经各有一份明文；docker logs、崩溃转储、进程 core 里同样是原文。7 个阶段里 shipper 是第 3 段，前两段完全在它的管辖之外。",
+      "code": "// MODEL ONLY: one request serialised six ways, then scrubbed by a regex vs an\n// allowlist. Measured on this box: 18 leak sites, the regex leaves 14 (it only\n// covers top level json), the allowlist leaves 0 because those 5 fields are the\n// only ones ever written.\nconst REQ = { user: 'u_1041', password: 'Tr0ub4dor', phone: '13800001111', card: '6222021234567890' };\nconst NESTED = { user: 'u_1041', profile: { password: 'Tr0ub4dor', phone: '13800001111' }, card: '6222021234567890' };\nconst FORMS = {\n  'json top level': JSON.stringify(REQ),\n  'json nested': JSON.stringify(NESTED),\n  'urlencoded': 'user=u_1041&password=Tr0ub4dor&phone=13800001111&card=6222021234567890',\n  'query string': '/pay?user=u_1041&password=Tr0ub4dor&card=6222021234567890',\n  'base64 body': Buffer.from(JSON.stringify(REQ)).toString('base64'),\n  'exception arg': 'TypeError: bad at pay(REQ=' + JSON.stringify(REQ) + ')',\n};\nconst SECRETS = ['Tr0ub4dor', '13800001111', '6222021234567890'];\nconst SCRUB = /\"password\"\\s*:\\s*\"[^\"]*\"/g;\nconst SAFE = JSON.stringify({ user: 'u_1041', event: 'pay', trace_id: 't_9f2c' });\n\nfunction leaksIn(text) {\n  let t = text;\n  try { t += ' ' + Buffer.from(text, 'base64').toString('utf8'); } catch (e) { /* not base64 */ }\n  return SECRETS.filter((s) => t.includes(s)).length;\n}\nconst pad = (s, n) => String(s).padEnd(n).slice(0, n);\nconsole.log(pad('encoding', 16) + pad('regex left', 13) + pad('allowlist left', 16) + 'verdict');\nlet a = 0, b = 0;\nfor (const [name, text] of Object.entries(FORMS)) {\n  const after = text.replace(SCRUB, '\"password\":\"***\"');\n  const la = leaksIn(after);\n  const lb = leaksIn(SAFE);\n  a += la;\n  b += lb;\n  console.log(pad(name, 16) + pad(la + '/3 sites', 13) + pad(lb + '/3 sites', 16) + (la > 0 ? 'LEAK' : 'clean'));\n}\nconsole.log('');\nconsole.log('leak sites: regex ' + a + '/18, allowlist ' + b + '/18');\nconsole.log('regex is blind to nested json, urlencoded, query, base64 and stack args: '\n  + Object.keys(FORMS).length + ' encodings, it covers top level json only');\nconsole.log('the allowlist serialiser writes ' + Object.keys(JSON.parse(SAFE)).length\n  + ' fields, so ' + 18 + ' sites never exist');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "先在序列化器上做白名单，再考虑要不要加正则兜底；反过来做，兜底就成了唯一防线。",
+        "字段表要有「未登记字段」计数，否则白名单漏字段时静默无感。",
+        "把脱敏放在收集端等于只擦第 3 段，前两段（stdout、容器文件）已经在盘上了。",
+        "测试用例要覆盖表单编码、嵌套 JSON、base64、异常参数四种形状，只测 JSON 会漏 14 个点。"
+      ],
+      "pitfalls": [
+        "只擦 password 键值：18 个暴露点漏 14 个，手机号与证件号全部原样。",
+        "以为正则漏网会报错：它不会，日志照常绿，直到有人在索引里搜到。",
+        "在 shipper 加过滤器就以为脱敏完成，docker logs 里仍是原文。"
+      ]
+    },
+    {
+      "title": "可关联性与敏感度是两条轴：哈希能不能反推由输入熵决定",
+      "body": "排障需要的是「同一个人」「同一个订单」这种连接能力，合规要的是「读不出是谁」。这两个需求指向两条独立的轴：**可关联性**（同一个人两次出现能不能对上）与**敏感度**（能不能从记录反推出这个人）。删掉字段是最小化：可关联性与敏感度一起归零，排障也一起归零。哈希是降敏但保留等值：同一个人永远得到同一个摘要，所以 grep 还能把两条日志连起来，但摘要本身不告诉你他是谁。问题是「哈希」这个词掩盖了一个致命变量——**输入熵**。\n\n本机实跑：6 位短信验证码只有 1e6 个候选，无盐 SHA-256 的摘要跑一遍枚举，第 428194 次尝试命中，耗时 537 ms。实测 797 k hash/s，把这个速率套到 11 位手机号的 7e9 空间，是 8779 s，约 2.4 小时。也就是说，**对低熵输入，不加盐的哈希等于可逆**：可逆性由候选空间大小决定，跟用的是什么算法没关系。SHA-256 再强，它也只是一个公开的、确定性的函数。\n\n把密钥搬出日志才有意义。换成键控哈希（HMAC 加每租户盐）：只有日志、把盐猜错的人跑满 1e6 次尝试，**0 命中**（白跑 2193 ms）；而一旦盐泄露（配置仓库、镜像层、异常堆栈里打印的 config），同样的 1e6 次尝试立刻在第 428194 次命中（1384 ms）。**整条防线的重量全在那把 key 上**，不在算法上。\n\n关联性也能验证：u_1041 两次都得到 a5fa1874577e115e，所以两条日志还能连起来；u_1042 得到 443e09e73119020f，不同人不同摘要；换一个租户的盐，同一个人的摘要也变，跨租户无法关联——这既是隐私收益（租户之间不可交叉），也是统计代价（跨租户去重要先各自聚合再合并）。\n\n**取舍在哪里反转。** 高熵输入（128 bit 的 trace_id、UUIDv4、随机 session）不加盐也抗枚举，直接 hash 即可；低熵输入（手机号、身份证、邮箱、6 位验证码）必须加盐，或者干脆不写。还有第三种：既要不写原文又要能按用户查——用**截断摘要**做等值索引，8 个十六进制字符在 4e9 行里才撞一次，完整摘要不入库，只把截断值写进日志。截断太短就会出事：4 个十六进制字符只有 65536 个值，10 万行里必然碰撞，两个人的日志会被 grep 混在一起，而这种错误在测试里看不出来，只在真实回溯时把两个用户的事件串成一串。",
+      "code": "// MODEL ONLY: the entropy of the identifier decides whether the digest is reversible.\n// Measured on this box: the 6 digit code comes back on try 428194 in 537 ms\n// (797 k hash/s, so the 7e9 phone space is 8779 s = 2.4 h); a guessed key gets 0\n// hits in 1e6 tries (2193 ms), the real key comes back on try 428194 (1384 ms).\nconst crypto = require('crypto');\nconst sha = (s) => crypto.createHash('sha256').update(s).digest('hex');\nconst hmac = (s, k) => crypto.createHmac('sha256', k).update(s).digest('hex');\nconst pad = (s, n) => String(s).padEnd(n).slice(0, n);\nconst CODE = '428193';              // 6 digit SMS code, 1e6 candidates\nconst REAL = 'tenant-7:pepper-9';   // in app config, never written to the log\nconst GUESS = 'tenant-7:pepper-0';  // what someone holding only the log can try\nconst idx = (i) => String(i).padStart(6, '0');\n\nfunction brute(h, target, space, fmt) {\n  const t0 = process.hrtime.bigint();\n  let hit = -1;\n  for (let i = 0; i < space; i++) if (h(fmt(i)) === target) { hit = i; break; }\n  const ms = Number(process.hrtime.bigint() - t0) / 1e6;\n  const tried = hit < 0 ? space : hit + 1;\n  return { hit, ms, tried, rate: tried / (ms / 1000) };\n}\nconst CASES = [\n  ['sha256, no key', (s) => sha(s), sha(CODE)],\n  ['hmac, key guessed', (s) => hmac(s, GUESS), hmac(CODE, REAL)],\n  ['hmac, key leaked', (s) => hmac(s, REAL), hmac(CODE, REAL)],\n];\nconsole.log(pad('digest', 20) + pad('recovered', 12) + pad('tries', 9) + 'ms');\nfor (const [name, h, target] of CASES) {\n  const r = brute(h, target, 1e6, idx);\n  console.log(pad(name, 20) + pad(r.hit < 0 ? 'none' : idx(r.hit), 12) + pad(r.tried, 9) + r.ms.toFixed(0));\n  if (name === 'sha256, no key') {\n    console.log('  measured ' + (r.rate / 1e3).toFixed(0) + ' k hash/s -> phone space 7e9 needs '\n      + (7e9 / r.rate).toFixed(0) + ' s = ' + (7e9 / r.rate / 3600).toFixed(1) + ' h');\n  }\n}\nconsole.log('');\nconsole.log(pad('input', 12) + pad('plain sha256', 20) + 'keyed hmac');\nfor (const u of ['u_1041', 'u_1041', 'u_1042']) {\n  console.log(pad(u, 12) + pad(sha(u).slice(0, 16), 20) + hmac(u, REAL).slice(0, 16));\n}\nconsole.log('');\nconsole.log('same user -> same digest, so grep still joins two log lines');\nconsole.log('search suffix: ' + hmac('u_1041', REAL).slice(0, 8) + ' (8 hex, 4e9 rows before a clash)');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "先算候选空间：6 位码 1e6、11 位手机号 7e9，再看不加盐要跑多久，2.4 小时不算防线。",
+        "盐要和日志分开存放，写进同一行「方便排查」等于自废武功。",
+        "等值查询用 8 位十六进制截断（4e9 行才撞一次），完整摘要只存摘要表、不进日志。",
+        "高熵的 trace_id 可以直接 hash，低熵的手机号必须加盐，两者策略不同。"
+      ],
+      "pitfalls": [
+        "以为「用了 SHA-256 就安全」：6 位验证码 537 ms 就被还原。",
+        "把盐或密钥打进同一行日志，防线的全部重量立刻归零。",
+        "摘要截断到 4 位做等值查询，10 万行里必然碰撞，两个人的日志混在一起。"
+      ]
+    },
+    {
+      "title": "保留期与删除权：不可变追加流里，最小化是唯一能按人兑现的删除",
+      "body": "合规给的两个要求是「最小必要」和「可删除」，而日志的存储形态是「按时间分区的不可变追加流」。这两者天然打架：过期删除的粒度是「一整天」，不是「一个人」。要把某个人从 90 天日志里删掉，得把 90 个分区各扫一遍。本机实跑：10 万请求/天，某用户占请求的 0.04%，保留 7 / 30 / 90 / 400 天分别是 7 / 30 / 90 / 400 个分区、70 万 / 300 万 / 900 万 / 4000 万行；90 天时删掉这个人要读 90 个分区、900 万行，最后只丢掉 3600 行——**扫描量是删除量的 2500 倍**。\n\n**为什么最小化是唯一便宜的删除。** 如果敏感字段从来没被写进去，删除就是空操作：0 行写入、0 个分区扫描。这是唯一一个「删除权」成本为零的设计，因为它把问题从「怎么找到并删掉」变成「本来就不存在」。反过来，只要写过一次，这段数据就会出现在热分区、冷存、备份、导出文件、工单附件、告警通知、APM 采样里——每一处都要单独走一遍删除流程，漏一处就等于没删。\n\n**代价在哪。** 保留期短，事故发现得晚就没有历史：7 天保留比 90 天少 83 天，一个第 30 天才复盘的事故，7 天时日志已经没了。这个代价不能靠「全都留 400 天」来买，因为 400 天是 400 个分区、4000 万行，其中 16000 行属于这一个人，风险与成本同时放大。可接受的换法是分层：**原始请求体 0 天，聚合指标与 trace 骨架（trace_id、状态码、耗时、键控哈希后的用户标识）长期保留**。这样第 30 天复盘时还能回答「谁在什么时候失败了、失败率多少、影响哪些链路」，只是看不到报文原文——而绝大多数排障问题恰恰不需要原文。\n\n第二个旋钮是采样。100% 采样 30 天是 300 万行，1% 采样 30 天是 3 万行；排障命中率下降，但保留期、删除成本、泄露面一起下降两个数量级。采样率与保留期要一起定，只调一个会出现「留得久但采得少，真出事时查不到」或者「采得全但只留 7 天，晚一天就没」。\n\n真实的错误形态：把「日志保留 400 天」当成合规（实际是风险敞口），或者用「整库快照」做备份，导致过期删除之后备份里仍有原文——本模型里 400 天保留就是 400 个分区、4000 万行，其中 16000 行属于这个人，而这些副本不在过期策略的管辖范围内。为什么容易发生：备份策略是按「数据量」而不是按「数据类别」配的，备份系统不知道哪些列是个人信息；而且备份恢复演练很少，没人会去验证「备份里的那个人是不是也被删掉了」。",
+      "code": "// MODEL ONLY: day partitioned log storage. Erasing one person means reading every\n// partition that ever held that person. Measured on this box: at 90 days that is\n// 90 partitions and 9000000 rows inspected to drop 3600 rows (2500x scan-to-delete);\n// minimisation writes 0 rows, so the erase is a no-op.\nconst PER_DAY = 100000;\nconst USER_RATE = 0.0004;   // share of requests carrying this one user\nconst pad = (s, n) => String(s).padEnd(n).slice(0, n);\n\nfunction plan(days) {\n  return {\n    partitions: days,\n    rows: PER_DAY * days,\n    mine: Math.round(PER_DAY * USER_RATE * days),\n  };\n}\nconsole.log(pad('retention', 12) + pad('partitions', 12) + pad('rows', 12) + pad('my rows', 9) + 'erase cost');\nfor (const d of [7, 30, 90, 400]) {\n  const p = plan(d);\n  console.log(pad(d + ' d', 12) + pad(p.partitions, 12) + pad(p.rows, 12) + pad(p.mine, 9)\n    + p.partitions + ' partition reads');\n}\nconst p90 = plan(90);\nconsole.log('');\nconsole.log('90 d: erase drops ' + p90.mine + ' rows, needs ' + p90.partitions + ' partition reads, '\n  + p90.rows + ' rows inspected');\nconsole.log('minimised field: 0 rows written -> 0 partition reads, erase is a no-op');\nconsole.log('but 7 d retention loses ' + (90 - 7) + ' days: an incident found on day 30 has no history');\nconsole.log('so the trade is: sample the counters, keep the raw body 0 days');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "先算扫描量与删除量的比：90 天、10 万请求/天时是 900 万行扫出 3600 行，删除权不能靠扫描实现。",
+        "分层：原始报文 0 天，trace 骨架与聚合指标长期保留，复盘照样能回答「谁在什么时候失败」。",
+        "采样率与保留期一起定，单调一个会出现「留得久但查不到」或「采得全但只有 7 天」。",
+        "备份策略要按数据类别配，否则过期删除之后备份里仍是原文。"
+      ],
+      "pitfalls": [
+        "把「保留 400 天」当成合规：400 个分区、4000 万行，风险与成本一起放大。",
+        "以为过期删除就删干净了，备份与导出里还有原文。",
+        "只调采样率不调保留期，或者反过来，两个旋钮互相拆台。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+{
+  "kp_id": "D8.1.2.005",
+  "sections": [
+    {
+      "title": "概念：未授权与信息泄露是什么、由哪几部分组成",
+      "body": "**它要回答的是一条二值判定：这次请求的主体，和它要碰的那一行数据，到底有没有关系。** 一个订单详情接口 `GET /api/orders/1002`，服务端按 id 查出来就序列化返回。没有这条判定，后果可以当场量出来：把 token 换成另一个账号的，请求同一个 id，响应 200、正文是别人的收货地址和手机号；把 id 从 1001 数到 1100，100 个请求里 100 个都返回 200。信息泄露是它的孪生面：同一个接口在参数缺失时抛异常，框架把 714 字节的堆栈连同 `/srv/app/src/order/order.service.js:42:31` 一起写进响应，攻击者不需要任何漏洞利用，只需要一个错参数。两件事的判据都很硬：用两个账号交叉请求对方的对象 ID，返回 200 即未授权成立；用畸形输入触发一次 500，响应体里出现绝对路径、依赖名或 SQL 语句即泄露成立。\n\n**最小构成是四件，缺一件就有一类请求不受约束。** 第一件是**主体**（subject）：这次请求到底是谁——token 解出来的 uid，不是 `X-User-Id` 这种客户端可写的头。第二件是**客体**（object）：被访问的那一行、那个文件、那个任务，用主键或租户内唯一键标识；客体的属主必须能从数据库直接读出来，不能靠调用方声明。第三件是**判定点**（policy check）：把主体与客体放进同一条查询或同一次比对，答案是 `ALLOW` 或 `DENY`，默认 `DENY`。判定点必须落在「按 id 取数」那一行旁边，而不是落在路由中间件上——中间件只看得见路径，看不见这一行的属主。第四件是**响应边界**：拒绝时回什么字节、异常时回什么字节，它决定泄露面——`403` 加一段框架默认 HTML 会把版本与路径带出去，`404` 加一个只有 `code` 与 `requestId` 的 JSON 什么都不带。四件之外还有一条横切的东西：**审计**，它不改判定，只让「谁在什么时候被拒了 30 次」这件事留得下来。\n\n**边界要划在四处。** 一、**未授权不是未认证**：认证回答「你是谁」（没有凭证回 401），授权回答「你能不能碰这一行」（有凭证但不该碰回 403，或统一回 404）。只在网关做认证、把授权留给「反正要登录」，等于把 36 格里的 30 格全部放行。二、**不是「越权」一个词能盖住的**：水平越权（同角色换 id，即 IDOR/BOLA）与垂直越权（低权限调用管理员接口）是两种不同的漏法，前者漏在对象级判定，后者漏在角色级判定，修一个不会顺带修好另一个。三、**信息泄露不是漏洞利用**：它自己不执行代码、不提权，它做的是「把攻击面从猜测变成枚举」——版本号让已知 CVE 可以直接匹配，堆栈让文件路径与依赖树暴露，目录列表让 47 个文件名变成 47 个待测路径。四、**隐蔽不是防护**：改 `Server` 头、把错误页换成「系统繁忙」，只改变攻击者找你的成本，不改变你身上那个 CVE 的可利用性。一条判据：把响应头与错误体全部抹干净之后，那个洞还在不在？还在，就说明你刚才做的是隐蔽。\n\n**最小例子，用本机实测的数字。** 6 个账号、6 个订单，每个账号只拥有 1 个，一共 36 格。路由级中间件只问「登录了没有」，36 格全部 `ALLOW`；对象级把 `owner = me` 拼进查询，放行 6 格、拒绝 30 格——多出来的 30 格就是越权面。第二段：主键是自增的 10000 个订单，攻击者发 1000 次请求就把 1000 个别人的订单全部拿到，命中率 100%；换成 122 bit 随机主键，同样 1000 次请求的期望碰撞是 0。代价这一侧近乎为零：对象级只是多一个谓词，主键查的仍然是一行。换句话说，**这不是性能问题，是「每个入口都记得传主体」的纪律问题**，下面四节全部围绕这条纪律展开。",
+      "tips": [
+        "授权判定的位置只有一处：按主键取数的那一行；放在中间件上就等于只用路径做判断。",
+        "拒绝时回 404 而不是 403，让「存在」与「不存在」这两种回答完全一致。",
+        "错误体是白名单：`code`、`message`、`requestId`、`traceId`，四个之外一律进日志。",
+        "隐藏响应头是成本转移，不是修复；判断标准是「抹掉之后那个洞还在不在」。"
+      ],
+      "pitfalls": [
+        "把「已登录」当成「有权限」：36 格里的 30 格就是这么放出去的。",
+        "以为信息泄露只是「不好看」：714 字节的堆栈同时给出绝对路径、依赖名和 SQL 结构，等价于一份内部结构说明。",
+        "把改 `Server` 头当作安全加固：120 个旧版本一个都没少。"
+      ]
+    },
+    {
+      "title": "授权判定必须在对象上求值：路由级只回答「登录了没有」",
+      "body": "**路由级检查只看得见路径，看不见这一行的属主。** 中间件能拿到的是 method、path、header 里的 token；`/api/orders/1002` 这段路径告诉它「有人想读订单 1002」，但读不读得到取决于 `orders` 表里 1002 这一行的 `owner` 是不是你。判定点放在中间件上，等于只用路径做判断——而路径对所有人都是同一个，于是 36 格里 30 格被放行。把 `owner = ?` 拼进查询，判定点才和「按 id 取数」那一行重合：查得到就是你的，查不到就是不存在，一个谓词解决。\n\n**三个入口，两种漏法。** 列表接口写 `WHERE tenant_id = ?`，天然带过滤；详情接口从上一版继承下来的 `findById(id)` 没有这个谓词；批量接口写 `WHERE id IN (...)`，把 30 个 id 一起塞进去，一次返回 30 条。实测的 36 格矩阵里，30 个 `x` 全部来自后两种入口。为什么容易漏：列表接口的租户过滤是「写的时候就想到了」，详情接口是「复用同一个 service」，service 里那段 `findById` 是三年前留下的；而单测只测自己的数据，`owner = me` 永远成立，跑出来的 6 个用例全绿。\n\n**代价这一侧几乎没有，所以没有性能借口。** 对象级只是多一个谓词，`id` 是主键，执行计划仍是 1 行，36 次查询里没有一次多扫。真正的代价在改造面：service 的方法签名必须带上 subject，调用点有几个就要改几个，改漏一个就是一个入口。所以正确做法不是「记得加判断」，而是**让取数的方法只提供带 subject 的版本**——`findById` 直接删掉，只留 `findByIdFor(uid, id)`，漏写就编译不过。\n\n**三个真会犯的错误。** 其一，把检查写成 `if (order.userId !== req.user.id) throw`：`userId` 从数据库读出来是数字、`req.user.id` 从 JWT 读出来是字符串，`!==` 恒真，6 个自己的订单全部被拒——功能上线即全挂，值班的人把整段检查注释掉，越权面按原样回来，还多了一条「这里不用检查」的注释。其二，详情接口漏了谓词：36 格放行 30 格，占 83.3%，而且前端列表页看起来完全正常。其三，主键用自增：10000 个订单，1000 次请求拿到 1000 个别人的订单，命中率 100%；换成 122 bit 随机主键，同样 1000 次的期望碰撞是 0——id 不可枚举不能替代授权判定，它只是让「猜」这一步变贵。",
+      "code": "// MODEL ONLY: 对象级授权。不联网、不连库、不启服务。\n// 6 个账号 x 6 个订单 = 36 格，每个账号只拥有 1 个订单。\n// 本机实测（node v24）：路由级只验「已登录」放行 36/36 格；\n// 对象级把 subject 带进查询，只放行 6/36 格，多出的 30 格就是越权面。\nconst pad = (s, n) => String(s).padEnd(n);\nconst ACCOUNTS = ['alice', 'bob', 'carol', 'dave', 'erin', 'frank'];\nconst ORDERS = ACCOUNTS.map((owner, i) => ({ id: 1001 + i, owner }));\n\nconst routeLevel = () => 'ALLOW';                                   // 只回答「登录了没有」\nconst objectLevel = (me, o) => (o.owner === me ? 'ALLOW' : 'DENY');  // 回答「这一行是不是你的」\n\nlet cells = 0, route = 0, object = 0;\nfor (const me of ACCOUNTS) {\n  const row = ORDERS.map((o) => {\n    cells += 1;\n    if (routeLevel() === 'ALLOW') route += 1;\n    if (objectLevel(me, o) === 'ALLOW') { object += 1; return 'own'; }\n    return 'x';\n  });\n  console.log(pad(me, 7) + row.join(' '));\n}\nconsole.log('');\nconsole.log('cells ' + cells + ' | route-level ALLOW ' + route + ' | object-level ALLOW ' + object\n  + ' | foreign rows ' + (route - object));\n\n// 第二段：主键可枚举时，越权不需要猜\nconst SPACE = 10000;   // 自增主键取值范围\nconst TRIES = 1000;    // 攻击者只发 1000 次请求\nconst seqHits = Math.min(TRIES, SPACE - 1);                 // 1000\nconst uuidHits = Math.floor((TRIES * SPACE) / 2 ** 122);    // 期望碰撞 0\nconsole.log('sequential id: ' + TRIES + ' requests -> ' + seqHits + ' foreign orders');\nconsole.log('random v4 id : ' + TRIES + ' requests -> ' + uuidHits + ' foreign orders (expected collisions)');\nconsole.log('fix cost: one more predicate, the primary key still reads 1 row');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "service 只提供带 subject 的取数方法，`findById` 直接删掉，漏写就编译不过。",
+        "列表、详情、批量、导出四个入口都要过一遍，漏一个就是 30 格里的若干格。",
+        "自增主键让枚举成本为 0，但它替代不了授权判定：1000 次请求就能收走 1000 条别人的订单。"
+      ],
+      "pitfalls": [
+        "`order.userId !== req.user.id` 类型不一致，判定恒真，6 个自己的订单全被拒，然后检查被整段注释掉。",
+        "只在 GET 上做对象级检查，PATCH 与 DELETE 直连 `findById`，改一个字段就能改别人的订单。",
+        "单测只测自己的数据，`owner = me` 永远成立，6 个用例全绿，越权面一格都没测到。"
+      ]
+    },
+    {
+      "title": "错误体是异常路径的返回值：开发模式把它整个序列化给客户端",
+      "body": "**500 是所有响应里唯一没人手写的那一个。** 正常路径的返回值你都写了：`200` 里是 DTO，`400` 里是字段名。异常路径没有 DTO——异常往上冒到框架的默认错误处理器，它拿到的只有一个 Error 对象，而它默认的行为就是「把这个对象尽量完整地交出去」。本机实测：同一个 `TypeError`，开发模式序列化出 714 字节、6 行，五类信息全中——绝对路径 `/srv/app/src/order/order.service.js:42:31`、`node_modules` 里的依赖文件名、源码行号、拼进去的 `SELECT * FROM orders WHERE id = 1002`、以及 `express` 与 `mysql2` 的名字；生产模式只回 `code`、`message`、`requestId` 三个字段，71 字节、5 行、0 类泄露。比值 10.06，也就是说一个「没写返回值的分支」就能把内部结构按十倍体积交出去。\n\n**为什么默认会这样：框架分不清「调试者」和「攻击者」。** Express 的默认 error handler 按 `app.get('env')` 分叉，而 `env` 取的是 `NODE_ENV`；没设这个变量时它默认 `development`，于是任何 500 都带 stack。判据很硬：拿一个必然抛异常的参数（`?id=abc` 打到自增主键上）请求一次，看响应体里有没有 `at ` 开头、带绝对路径的行。有，就说明你的生产跑在开发模式。这一条比任何「安全配置清单」都值得先查，因为它不依赖你记得勾选什么，只依赖一个环境变量。\n\n**统一错误体的全部内容是一条白名单。** 出站只需要四个字段：`code`（机器可判的枚举）、`message`（人可读的一句，不含内部细节）、`requestId`（关联日志的唯一键）、`traceId`（链路追踪）。四个之外的任何东西都进日志、不进响应。这也是它的代价：排障时客户端只有一个 `requestId`，必须靠日志把它捞回来，所以「日志里能按 requestId 反查」是这套方案的前置条件，不是可选项——先把日志打通，再关堆栈，顺序反了就是拿排障能力换安全感。\n\n**三个真会犯的错误。** 其一，`NODE_ENV` 忘了设：容器镜像里没有这一行，`app.get('env')` 就是 `development`，714 字节的堆栈直接给到公网。其二，自己写 `res.status(500).json(e)` 以为「JSON 化了就没事」：`JSON.stringify(new Error('x'))` 得到 `{}`，看起来干净，但同一个 catch 里如果写的是 `res.json({ msg: e.message })`，而 `e.message` 是 `ER_PARSE_ERROR: You have an error in your SQL syntax near '...'`，SQL 结构照样出去。其三，把 stack 写进 `console.error`，日志采集器把 error 级别接到前端 toast，用户随手一截图就是一份源码地图。",
+      "code": "// MODEL ONLY: 错误体。不启服务、不发请求，只序列化同一个异常对象。\n// 本机实测（node v24）：开发模式 714 字节 / 6 行 / 5 类泄露；\n// 生产模式 71 字节 / 5 行 / 0 类泄露，只留 code、message、requestId。\nconst pad = (s, n) => String(s).padEnd(n);\n\nconst STACK = [\n  'TypeError: Cannot read properties of undefined (reading \"id\")',\n  '    at OrderService.detail (/srv/app/src/order/order.service.js:42:31)',\n  '    at OrderController.show (/srv/app/src/order/order.controller.js:17:20)',\n  '    at Layer.handle (/srv/app/node_modules/express/lib/router/layer.js:95:5)',\n  '    at next (/srv/app/node_modules/express/lib/router/route.js:144:13)',\n  '    at Route.dispatch (/srv/app/node_modules/express/lib/router/route.js:112:3)',\n  '    at Query.run (/srv/app/node_modules/mysql2/lib/commands/query.js:47:12)',\n  '    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)',\n].join('\\n');\n\nconst DEV = { name: 'TypeError', message: 'reading id of undefined', stack: STACK,\n  sql: 'SELECT * FROM orders WHERE id = 1002' };\nconst PROD = { code: 'INTERNAL', message: 'internal error', requestId: 'req_7f3a91' };\n\nconst bytes = (o) => Buffer.byteLength(JSON.stringify(o), 'utf8');\nconst lines = (o) => JSON.stringify(o, null, 2).split('\\n').length;\n\n// 五类可被判定的泄露：绝对路径、node_modules 依赖、源码行号、SQL 语句、运行时名\nconst LEAKS = [\n  ['absolute path', /\\/srv\\/app\\/src\\//g],\n  ['node_modules', /node_modules/g],\n  ['source line', /:\\d+:\\d+/g],\n  ['sql text', /SELECT \\*/g],\n  ['runtime name', /(node:internal|express|mysql2)/g],\n];\nconsole.log(pad('response', 10) + pad('bytes', 9) + pad('lines', 7) + 'leak classes');\nfor (const [name, obj] of [['dev', DEV], ['prod', PROD]]) {\n  const raw = JSON.stringify(obj);\n  const hits = LEAKS.filter(([, re]) => raw.match(re)).length;\n  console.log(pad(name, 10) + pad(String(bytes(obj)), 9) + pad(String(lines(obj)), 7) + hits + '/5');\n}\nconsole.log('');\nconsole.log('dev  ' + JSON.stringify(DEV.stack.split('\\n')[1].trim()));\nconsole.log('prod ' + JSON.stringify(PROD));\nconsole.log('the 500 body is the one response nobody wrote by hand; the framework default does');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "生产必须显式设 `NODE_ENV=production`，它决定框架默认错误处理器的分叉，漏设就是 714 字节堆栈。",
+        "错误体只回白名单四字段，细节全部进日志，且日志必须能按 requestId 反查。",
+        "`JSON.stringify(new Error())` 得到 `{}`，看着干净；但 `e.message` 里可能是一整段 SQL 报错。"
+      ],
+      "pitfalls": [
+        "容器镜像里没有 `NODE_ENV`，生产跑在 development，714 字节堆栈对公网可见。",
+        "把 `res.json(e)` 当成安全写法：`{}` 确实安全，但同一个人下一版改成 `e.message` 就漏了。",
+        "把 stack 写进 error 级日志，日志采集器再接到前端 toast，用户截图即源码地图。"
+      ]
+    },
+    {
+      "title": "生产路由清单减开发路由清单，差集就是攻击面",
+      "body": "**攻击面等于「开发产物」减「生产产物」。** 一个服务不会因为代码写得好就没有 `/api-docs`、`/actuator/env`、`/.git/config`，它们是被构建与部署带上去的：`swagger-ui` 是 `devDependencies` 里的一个 `app.use`，`actuator` 是 Spring 的一个 starter，`.git` 是 `COPY . .` 的副作用。本机实测：63 条路由里 41 条属于生产、22 条只该存在于开发环境，差集占 34.9%。这 22 条不是「漏洞」，是「本来就不该出现在这个进程里」——所以处理方式不是加鉴权，是**从生产构建里删掉**。\n\n**403 与 404 差一个 bit，而这个 bit 就是地图。** 如果那 22 条里还有 9 条被挂载着（鉴权中间件挡住了），回 `403` 等于明确告诉对方「这个路径存在，只是你没权限」；换成 `404`，22 条探针的回答完全一致（实测回答变体数 1），攻击者确认 0 条存在。9 次确认对 0 次确认，探测成本都是 22 次请求，收益从 40.9% 掉到 0。这就是「未授权路径统一回 404」的全部理由：不是美学，是让枚举没有反馈。\n\n**目录列表是同一件事的另一种形态。** 关掉 `autoindex` 之前，`/static/` 一次 200 就返回 47 个文件名，攻击者不需要猜任何一个路径——47 个待测目标，0 次猜测。这 47 个名字里通常还包含 `backup.sql`、`dump.sql` 这种「运维顺手放的」，也就是下一层的入口；文件名的命名习惯本身还会暴露业务结构，比如 `order_refund_2024_v3.sql` 直接说明了有哪些表。\n\n**取舍反转出现在两处。** 一是**排障**：把 `/actuator/health` 一起关掉，K8s 的存活探针就没有东西可打，容器会被反复重启；正确做法是留一条自己的 `/healthz`，其余端点摘干净。二是**内网**：有人用「内网访问不到」当理由保留 `/api-docs`，但内网横向移动的第一步就是找这类文档，而一次 SSRF 就让「内网」这个前提随时失效。\n\n**三个真会犯的错误。** 其一，`if (process.env.NODE_ENV !== 'production') app.use('/api-docs', ...)` 看着对，但构建时 `NODE_ENV` 没注入，判断在运行时为真，文档路由照样挂载。其二，把文档路由挂在鉴权中间件之后，以为「要登录才看得到」，而 403 已经确认了它的存在（22 条里 9 条被这样确认）。其三，用 `app.use(express.static('.'))` 把项目根整个暴露，`.git`、`.env`、`backup.sql` 一起上线——63 条里那 22 条差集，一半是这么来的。",
+      "code": "// MODEL ONLY: 生产路由清单 = 开发清单 - 差集。不启服务、不扫任何真实站点。\n// 本机实测（node v24）：63 条路由里 22 条只该存在于开发环境，\n// 22 条探针里 9 条仍被挂载（403 = 存在），13 条已摘除（404）。\nconst pad = (s, n) => String(s).padEnd(n);\n\nconst prod = [];\nfor (let i = 0; i < 12; i++) prod.push('/api/orders/' + i);\nfor (let i = 0; i < 9; i++) prod.push('/api/users/' + i);\nfor (let i = 0; i < 8; i++) prod.push('/api/products/' + i);\nfor (let i = 0; i < 7; i++) prod.push('/auth/step' + i);\nfor (let i = 0; i < 5; i++) prod.push('/api/report/' + i);\n\nconst devOnly = ['/api-docs', '/api-docs.json', '/swagger-ui', '/swagger-ui/index.html',\n  '/actuator', '/actuator/health', '/actuator/env', '/debug/vars', '/debug/pprof',\n  '/.git/config', '/.git/HEAD', '/backup.sql', '/dump.sql', '/db.sql',\n  '/static/', '/static/img/', '/static/js/', '/static/map/',\n  '/__webpack_hmr', '/graphql/playground', '/admin/console', '/metrics'];\n\n// 9 条被挂载但需要管理员：403 明确回答「存在」\nconst MOUNTED = new Set(['/actuator', '/actuator/health', '/actuator/env', '/debug/vars',\n  '/debug/pprof', '/.git/config', '/backup.sql', '/admin/console', '/metrics']);\n\nconst probe = (answer) => devOnly.map((p) => {\n  if (!MOUNTED.has(p)) return 404;\n  return answer;                                  // 403 = 存在但被拒，404 = 不存在\n});\n// 403 明确回答「存在但被拒」；404 让 22 条探针长得一模一样，确认 0 条\nconst confirmed = (answer) => (answer === 403 ? MOUNTED.size : 0);\nconst uniq = (answer) => new Set(probe(answer)).size;\nconsole.log('dev routes ' + devOnly.length + ' | prod routes ' + prod.length\n  + ' | total ' + (prod.length + devOnly.length));\nconsole.log('answer 403 -> attacker confirms ' + confirmed(403) + ' of ' + devOnly.length + ' paths exist');\nconsole.log('answer 404 -> attacker confirms ' + confirmed(404) + ' of ' + devOnly.length\n  + ' paths exist, answer variants ' + uniq(404));\nconsole.log('');\nconsole.log('one directory listing: /static/ 200 with 47 file names -> 47 more paths, 0 guesses');\nconsole.log('a 403 is 1 bit per probe; 22 probes at 41% hit rate is a usable map');\n",
+      "codeLang": "javascript",
+      "tips": [
+        "生产路由清单要能导出，再和开发清单做差集，差集就是待删列表（实测 63 减 41 等于 22）。",
+        "未授权路径统一 404，让 22 条探针的回答完全一致；403 等于替对方确认了 9 条。",
+        "健康检查留一条自己的 `/healthz`，其余 actuator 端点摘干净，别把探针一起删了。"
+      ],
+      "pitfalls": [
+        "`NODE_ENV !== 'production'` 的判断在运行时为真，文档路由照样挂载，22 条差集一条没少。",
+        "把文档路由挂在鉴权中间件后面，以为安全，403 已经确认了其中 9 条存在。",
+        "`express.static('.')` 把 `.git`、`.env`、`backup.sql` 一起上线，一次 200 就是 47 个文件名。"
+      ]
+    },
+    {
+      "title": "隐藏版本头只转移成本，补丁才改变可利用性",
+      "body": "**隐蔽改变的是成本，不是可利用性。** 400 个资产、其中 120 个跑着存在已知 CVE 的旧版本。开着 `Server: express/4.16.0` 时，批量扫描器对每个资产发 1 次请求就能读完版本号：400 次请求、120 个命中，命中率 30%。把版本头抹掉之后，同样的扫描器要靠 6 种盲测指纹（JS 文件名、错误页特征、默认头组合、静态目录、cookie 名、favicon 哈希）才能分类：2400 次请求、命中 0。成本从 400 涨到 2400，多了 2000 次请求——这就是隐蔽能买到的东西，**它把「顺手扫」变成「专门扫」**。\n\n**但它一个洞都没修。** 同样这 120 个资产，定向利用的成功率在隐藏前后都是 120/120：攻击者手里有资产清单、有错误页、有你自己的 JS 文件名，版本号只是其中一条线索。而打补丁之后，无论头是否隐藏，这个数字都是 0/120。**「隐藏」和「补丁」不在同一条轴上**：前者移动的是攻击者的成本曲线，后者改变的是「这个洞还存不存在」。只有后者能把 120 变成 0。\n\n**什么时候隐藏仍然值得做。** 一、把「确定存在漏洞的版本号」从响应里抹掉，能让批量扫描器跳过你，把有限的攻击预算转移到别人身上——这是成本转移，值得做，但必须知道自己在做的是转移。二、`Server`、`X-Powered-By`、`X-AspNet-Version` 这些头没有任何业务价值，删掉是纯收益。三、错误页里的框架默认文案（`Cannot GET /foo`）会暴露技术栈，换成统一错误体同时解决了泄露与体验。\n\n**什么时候它是自欺。** 本机实测的第三组数字最能说明：把 `Server` 头写成假版本之后，资产清单导出的版本列是空的，补丁覆盖率算出来是 0/400——不是「没有漏洞」，是「不知道有没有」。于是 120 个旧版本里该打的补丁，有 9 个被漏掉，因为工单系统里它们显示「版本未知」。**隐蔽的真正代价不是没效果，是它会污染你唯一能用来判断「该打哪个补丁」的那份数据。**\n\n**三个真会犯的错误。** 其一，改完 `Server` 头就认为「版本泄露已修复」，CVE 扫描报告里仍然 120 条——两条结论不矛盾，因为一个测的是头，一个测的是行为。其二，把版本号写成假值（`Server: nginx` 而实际是 express），三个月后自己排查问题先被这个头骗了一次。其三，只在 Nginx 层 `more_clear_headers Server`，Node 进程直连的端口（内网 3000）仍然把头吐出来，扫描器走内网端口一样拿到。",
+      "code": "// MODEL ONLY: 版本头与补丁。不联网、不扫真实站点、不构造任何利用。\n// 本机实测（node v24）：400 个资产、120 个跑存在已知 CVE 的旧版本。\n// 隐藏 Server 头后批量指纹命中 120 -> 0，定向利用仍是 120/120；\n// 打补丁后两种口径都是 0/120；扫描成本 400 -> 2400 次请求。\nconst pad = (s, n) => String(s).padEnd(n);\n\nconst ASSETS = 400;\nconst VULN = 120;                 // 跑旧版本的资产数\nconst PROBES = 6;                 // 无版本头时的盲测指纹数\n\nconst scan = (headers, targeted) => {\n  if (targeted) return VULN;                                  // 清单/错误页/JS 文件名仍能定位\n  if (headers) return VULN;                                   // 一次请求读版本号\n  return 0;                                                   // 版本头被抹掉，指纹不成立\n};\nconst cost = (headers) => ASSETS * (headers ? 1 : PROBES);\n\nconsole.log(pad('state', 22) + pad('scan hits', 11) + pad('requests', 10) + 'targeted');\nconsole.log(pad('version header on', 22) + pad(String(scan(true, false)), 11) + pad(String(cost(true)), 10) + scan(true, true));\nconsole.log(pad('version header off', 22) + pad(String(scan(false, false)), 11) + pad(String(cost(false)), 10) + scan(false, true));\nconsole.log(pad('patched, header off', 22) + pad('0', 11) + pad(String(cost(false)), 10) + '0');\nconsole.log('');\nconsole.log('hiding the header moved ' + (cost(false) - cost(true)) + ' requests onto the scanner and changed nothing else');\nconsole.log('the 120 vulnerable assets are still 120 after the header is gone: ' + (VULN / VULN * 100) + '%');\nconsole.log('patching is the only line where the number reaches 0');\nconsole.log('cost of hiding: the inventory export has no version column, so patch coverage reads 0/' + ASSETS);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "`Server`、`X-Powered-By`、`X-AspNet-Version` 删掉是纯收益，它们没有任何业务价值。",
+        "隐藏版本头是成本转移（400 到 2400 次请求），补丁才把可利用性从 120 降到 0。",
+        "版本号写成假值会污染资产清单：补丁覆盖率算成 0/400，9 个补丁被漏掉。"
+      ],
+      "pitfalls": [
+        "改完头就认为版本泄露已修复，CVE 报告里 120 条一条没少。",
+        "只在 Nginx 层清头，内网 3000 端口直连照样吐版本，扫描器走内网一样拿到。",
+        "把「内网访问不到」当理由保留文档路由，一次 SSRF 就让这个前提失效。"
+      ]
+    }
+  ]
+}

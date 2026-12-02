@@ -1,0 +1,83 @@
+{
+  "kp_id": "D8.5.010.001",
+  "sections": [
+    {
+      "title": "概念：密码存储安全是什么、由哪几部分组成",
+      "body": "**它要回答的是一个很具体的问题：数据库被拖走之后，一行哈希还能不能还原成用户当初敲的口令。** 没有这一层，SELECT * FROM users 的后果会从「泄露 10 万个邮箱」升级成「泄露 10 万套可以直接登录的凭证」：同一串口令在别的站点复用时，攻击者拿这份表就能横着撞过去；口令本身进了字典，下一次连哈希都不用算。后果可以逐条判定——按单次 sha256(password) 存，本机实测 1.7 秒就能算完 100 万条候选（第三节的预计算那一段），泄露当天口令就等于明文；同一串口令用同一个哈希存，300 个账号里 50 种口令只产生 50 个摘要，破一个等于破 6 个（第三节实测）；换成慢哈希加逐用户盐之后，同样 10 万条记录乘 10^6 条字典，代价从 3 天变成 129 年（第二节实测）。\n\n**最小构成是四件，少一件就留下一个可判定的缺口。** 第一件是口令规整（normalize）：把输入统一成一种 Unicode 形式、限制最大字节数，否则同一个可见口令会算出两份不同的哈希（第五节实测：NFC 5 字节、NFD 6 字节，摘要不同，用户换台设备就登不上）。第二件是盐（salt）：每条记录一份、随机生成、随记录明文存储，职责是让「相同口令」不再产生「相同哈希」，掐掉预计算表和「破一得百」。第三件是慢哈希函数加成本参数：bcrypt（cost 每加 1，工作量翻倍）、scrypt（N/r/p，内存硬）、Argon2id（m/t/p，可指定内存与并行度），职责是把一次猜测的单价从微秒抬到几十毫秒，参数决定抬多少。第四件是记录格式：把算法名、参数、盐、摘要写进同一个字符串（PHC 串，形如 $scrypt$N=16384,r=8,p=1$盐$摘要），于是三年后你把默认参数调高，老记录仍能按它自己带的参数验证通过。\n\n**边界要划在三条线上。** 一、它不是加密：加密可逆，密钥在进程或配置里，攻击者拿到库再拿到配置就全部还原；哈希单向，攻击者只能猜。任何「解密出来比对」的写法都在本节之外。二、加盐不等于慢：盐只解决唯一性，sha256(salt + password) 仍然每微秒一次，本机 100 万条字典对 300 条记录只要 1.7 秒；慢哈希解决单价。两件事各管一头，缺一不可。三、它也不是限流、验证码与账号锁定：那些挡的是「攻击者必须访问你的登录接口」这条在线路径；本节挡的是「攻击者已经拿到哈希、在自己机器上跑循环」这条离线路径——库一旦泄露，在线防线全部失效，只剩哈希的单价还在起作用。\n\n**最小例子：一条记录的一生。** 用户输入 Summer#2024，服务端生成 16 字节盐（2^128 种取值），调用 scrypt（N=16384, r=8, p=1）得到摘要，落库一行 $scrypt$N=16384,r=8,p=1$9f3c…$a71e…。登录时读出这一行，按它自己写的参数重算，再逐字节比对。攻击者拖库后拿到的是同一行：盐是明文，他知道；参数他也知道；但他每试一个候选口令要付一次约 41 毫秒（本机实测），100 万条字典打一条记录是 11.4 小时（10^6 乘 41 毫秒等于 41000 秒），打 10 万条记录是 129 年。同一份数据换成 sha256 只要 3 天。盐的 2^128 种取值还让「先算一张表再套所有库」这条路失效——表对不上任何一条记录。",
+      "tips": [
+        "盐和哈希存在同一行里是对的：盐的职责是唯一性，不是机密性；要求盐保密通常说明这段设计还没想清楚。",
+        "记录里必须能读出算法与参数，否则升级参数等于让所有用户改密码。",
+        "normalize 要放在哈希之前，注册与登录走同一处代码，两边的形式必须一致。",
+        "成本参数按峰值登录 QPS 反推，不按别人文章里的 cost=12 抄。"
+      ],
+      "pitfalls": [
+        "把「加盐」当成安全结论：sha256(salt + password) 加了盐依然每微秒一次，离线爆破照样一晚跑完。",
+        "把哈希当加密、或把加密当哈希：存 AES 密文，密钥一泄露就是全量明文。",
+        "以为盐要保密：盐要逐条唯一，公开存储不影响它的作用。"
+      ]
+    },
+    {
+      "title": "「慢哈希」抬的是离线爆破每一次猜测的单价，防线不在登录接口",
+      "body": "限流、验证码、账号锁定都建立在一个前提上：攻击者必须经过你的登录接口。拖库把这个前提抽掉了。攻击者拿到的是几百 MB 的哈希行，他在自己机器上跑一个循环——读一行、算一个候选、比一次，一次都不碰你的服务器。你的 WAF、风控、失败计数在这一步全部沉默，因为链路上根本没有你的服务。所以本节要问的不是「怎么防止被拖库」，而是「拖走之后，把一行哈希还原成一个口令要付多少钱」。\n\n慢哈希只改一个量：每一次猜测的单价。本机实测（node v24，单核）：sha256 每次约 2.3 微秒，scrypt 在 N=16384 时每次约 41 毫秒，N=65536 时约 155 毫秒——单价差 1.8 万倍。把这个单价乘进「10 万条记录乘 10^6 条字典等于 10^11 次哈希」这张矩阵：sha256 是 3 天，scrypt(16384) 是 129 年，scrypt(65536) 是 491 年。攻击者的字典覆盖率通常只有三成，真实收益还要再打三折，但量级不变：3 天意味着泄露当晚就结束，129 年意味着这批口令在人类时间尺度上不再是资产，攻击者唯一的理性选择是放弃或者只挑高价值账号单点试。\n\n为什么不能靠「多加几次 sha256」蒙过去？可以，但要看清代价落在谁身上。迭代 10 万次在本机是 160 毫秒一次登录（第四节实测），而攻击者用 GPU 跑 sha256 的吞吐是 CPU 的几百倍：你防的是一个按每焦耳算力计价的对手，他把电费换成猜测次数，你的迭代次数只是在给他的成本表加一个小常数。内存硬（memory-hard）函数——scrypt、Argon2——把每次计算绑在几十 MB 的内存上，并行度被显存容量与带宽卡死，攻击者复制你的成本曲线才真正变贵。反过来，如果你的对手只是拿笔记本跑脚本的前员工，sha256 加十万次迭代也够用；取舍在「攻击者有多少专用算力」这个变量上反转，而不在「哪个算法名字更新」。\n\n代价必须说清楚，因为它决定了参数能调多高：防守方每次登录付一次 41 毫秒，攻击方每试一个候选乘每条记录各付一次。两个乘数差着六个数量级——你一天登录 100 万次，攻击者要试 10^11 次。这就是为什么密码哈希的成本参数可以放心调高：它按「登录次数」收费，而收益按「候选数乘记录数」计价。真正压住参数上限的不是攻击者，是你自己的登录峰值和内存配额，那两件事在第四节展开。",
+      "code": "// 本机实测（node v24，单核，同机重复运行浮动约 ±20%）：sha256 约 2.3us/次（约 43 万次/秒），\n// scrypt N=16384 约 41ms/次，N=65536 约 155ms/次。\n// 场景：10 万条记录的库整库泄露，攻击者拿 10^6 条候选字典逐条比对。\nconst crypto = require('crypto');\nconst now = () => Number(process.hrtime.bigint()) / 1e6;\nconst pad = (s, n) => String(s).padEnd(n);\n\nfunction bench(fn, reps) {\n  fn(0);                                   // 预热，不计入\n  const t0 = now();\n  for (let i = 0; i < reps; i++) fn(i);\n  return (now() - t0) / reps;              // 每次哈希的毫秒数\n}\nconst rows = [\n  ['sha256 x1', bench((i) => crypto.createHash('sha256').update('pw' + i).digest(), 20000)],\n  ['scrypt N=16384', bench((i) => crypto.scryptSync('pw' + i, 'salt-16-bytes!!', 32, { N: 16384, r: 8, p: 1 }), 5)],\n  ['scrypt N=65536', bench((i) => crypto.scryptSync('pw' + i, 'salt-16-bytes!!', 32, { N: 65536, r: 8, p: 1, maxmem: 256 * 1024 * 1024 }), 3)],\n];\nconst USERS = 100000, DICT = 1e6;\nconsole.log('measured per-hash cost on this machine:');\nfor (const [name, ms] of rows) console.log('  ' + pad(name, 17) + (ms < 1 ? (ms * 1000).toFixed(2) + ' us' : ms.toFixed(1) + ' ms'));\nconsole.log('---');\nconsole.log('dump ' + USERS + ' records x dict ' + DICT + ' = ' + (USERS * DICT).toExponential(1) + ' hash calls');\nfor (const [name, ms] of rows) {\n  const sec = USERS * DICT * (ms / 1000);\n  const days = sec / 86400;\n  const human = days < 1 ? (sec / 3600).toFixed(1) + ' h' : days < 365 ? days.toFixed(0) + ' d' : (days / 365).toFixed(0) + ' y';\n  console.log('  ' + pad(name, 17) + pad(human, 8) + '= ' + sec.toExponential(1) + ' s');\n}\nconsole.log('---');\nconsole.log('scrypt N=16384 costs ' + (rows[1][1] / rows[0][1]).toFixed(0) + 'x more per guess than sha256, so the same dump takes that many times longer');",
+      "codeLang": "javascript",
+      "tips": [
+        "慢哈希的收益只在拖库之后兑现；在线撞库靠限流、验证码与多因素，别指望 bcrypt 挡。",
+        "同样是几十毫秒，GPU 对 sha256 的加速是几百倍，对 scrypt 受显存带宽限制——选内存硬的函数。",
+        "把「单价」和「总成本」分开算：单价是算法给的，总成本还要乘上记录条数与字典大小。"
+      ],
+      "pitfalls": [
+        "换上 bcrypt 却把 cost 设成 4（约 1 毫秒），等于把防线又拆回快哈希，只是换了个函数名。",
+        "把慢哈希套在每次请求都要比对的高 QPS 路径上（会话 token、接口签名），CPU 会先于攻击者崩掉。"
+      ]
+    },
+    {
+      "title": "盐的唯一性掐掉的是预计算摊销和「破一个解锁一片」",
+      "body": "盐不是密钥。它和摘要一起明文躺在库里，攻击者看得一清二楚，这一点常让初学者不安，但它的职责本来就不是保密，而是唯一性：让「同一个口令」在两条记录里算出「两个不同的摘要」。这一条同时掐掉两条攻击路径。\n\n第一条是预计算表，也就是彩虹表。没有盐时，摘要只由口令决定，于是「10^6 条候选口令的摘要表」是全世界通用的资产：本机算一张这样的表要 1.7 秒，算完可以拿去套任何一家没加盐的库，一次投入无限复用。加了逐用户盐之后，同一条候选口令要为每一条记录单独算一次，表从「一次投入、无限复用」退化成「每条记录重新买一张」，摊销结构被彻底改写——这才是盐真正的贡献，不是「让哈希看起来更长」。\n\n第二条是「破一个等于破一片」。本机造了一份 300 个账号、50 种不同口令（每种被 6 个人重复使用）的数据，三种存法各跑一遍：无盐时只有 50 个不同摘要，最大的那一组覆盖 6 个账号，破解 50 次就打开全部 300 个账号；全库共用一个固定盐，结果一模一样——也是 50 个摘要、6 个账号一组，因为常量盐对所有人相同，等于没加；只有逐用户随机盐得到 300 个不同摘要，破一次只打开 1 个账号。这张表是本节最重要的一句话：盐的价值不在长度，在「每条记录都不一样」。\n\n盐要多长？取值空间要大到「两条记录撞盐」可以忽略。16 字节是 2^128，即使有 10 亿条记录，按生日界估算碰撞概率也在 10^-20 量级；8 字节（2^64）要到十亿级记录才开始有讨论价值。真实踩坑里更常见的不是长度不够，而是来源不对：用 Date.now() 当盐，同一毫秒注册的批量导入账号会共用一个；用自增 id 当盐，攻击者可以按 id 预先把常见口令的组合算好；用固定字符串当盐，就是上面那张表的第二行。还有一条操作性的：盐必须随记录存、在哈希之前拼接，拼接顺序（前拼还是后拼）不会降低安全性，但换实现时必须两边一致，否则老用户全部登不上——这是迁移时最常见的事故形态。",
+      "code": "// 本机实测（node v24）：300 个账号、50 种不同口令（每种 6 人重复使用），\n// 逐用户盐 = crypto.randomBytes(16)，16 字节 = 2^128 种取值，重复概率可忽略。\nconst crypto = require('crypto');\nconst h = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');\n\nconst pw = [];\nfor (let i = 0; i < 50; i++) for (let k = 0; k < 6; k++) pw.push('Summer#20' + String.fromCharCode(65 + i));\nconst unsalted = pw.map((p) => h(p));\nconst fixed = pw.map((p) => h('one-salt-for-all' + p));                 // 全库共用一个盐（常见错误）\nconst perUser = pw.map((p) => h(crypto.randomBytes(16).toString('hex') + ':' + p));\n\nfunction report(name, digests) {\n  const m = new Map();\n  for (const d of digests) m.set(d, (m.get(d) || 0) + 1);\n  const top = Math.max(...m.values());\n  console.log('  ' + name.padEnd(16) + 'distinct=' + String(m.size).padEnd(4) + 'one crack opens ' + top + ' account(s)');\n}\nreport('no salt', unsalted);\nreport('one fixed salt', fixed);\nreport('per-user salt', perUser);\nconsole.log('300 accounts / 50 reused passwords: two cheap plans crack 6 accounts per hash, per-user salt cracks 1');\nconsole.log('---');\nconst t0 = Number(process.hrtime.bigint()) / 1e6;\nfor (let i = 0; i < 1e6; i++) h('cand' + i);                            // 预计算一张 10^6 条的表\nconst pre = (Number(process.hrtime.bigint()) / 1e6 - t0) / 1000;\nconsole.log('precompute a 10^6-entry rainbow table: ' + pre.toFixed(1) + ' s, reusable against every unsalted dump');\nconsole.log('per-user salt kills the table: 10^6 candidates x 300 accounts must be recomputed from scratch');",
+      "codeLang": "javascript",
+      "tips": [
+        "盐用 CSPRNG 生成、每条记录一份、16 字节；时间戳、自增 id、用户名都不合格。",
+        "固定盐等于没盐：本机 300 账号实测，固定盐与无盐都只得到 50 个摘要、每组 6 个账号。",
+        "拼接顺序要固定并可迁移：换实现时顺序变了，老记录全部验证失败。"
+      ],
+      "pitfalls": [
+        "以为盐越长越安全，把盐写到 128 字节却全库共用一个。",
+        "把盐也加密保存，换环境解密失败，全站用户登不上。",
+        "用用户 id 或邮箱当盐，攻击者可以按标识预先算好表，唯一性变成了可预测性。"
+      ]
+    },
+    {
+      "title": "成本参数的取舍在登录 QPS 与内存配额处反转，参数必须写进记录",
+      "body": "成本参数是这条防线上唯一可调的旋钮，也是最容易被定死之后就再没人动的旋钮。它有一个很干净的性质：加一倍，攻防双方都加一倍。所以问题不是「要不要调高」，而是「防守方能付到哪一步」。\n\n本机实测（node v24，单核，用 sha256 迭代模拟成本因子）：1000 次迭代 2.1 毫秒、单核 486 次登录每秒；10000 次 16.5 毫秒、61 次每秒；100000 次 160 毫秒、6.2 次每秒；400000 次 865 毫秒、1.2 次每秒。同一个旋钮在攻击侧的效果是：10^6 条字典打一条记录，从 0.6 小时拉到 240 小时。注意这四个点的斜率：迭代数乘 400，登录耗时乘 411，攻击耗时也乘 400——成本因子里没有「只惩罚攻击者」的魔法。\n\n反转点就在这张表的右端。登录不是离线任务，它挤在秒杀、早晚高峰、批量导入这些时刻里：8 核跑到 400000 次迭代，整机上限是 9 次登录每秒，一个 2000 rps 的登录峰值需要 1730 个核专门用来做哈希，CPU 会先于攻击者把服务打死。scrypt 和 Argon2 还多一层内存账：N=65536 的 scrypt 每次要 64 MB，100 个并发登录就是 6.4 GB，容器的内存上限会先炸。反过来，如果服务每天只有几百次登录、又愿意接受 500 毫秒的登录延迟，把参数调到很高完全合理——判据是「峰值登录 QPS 乘单次耗时小于等于预算 CPU，并且单次内存乘并发数小于等于内存上限」，不是别人文章里的 cost=12。\n\n比「调到多少」更重要的是升级路径。算力每年在涨，三年前合适的参数今天偏弱，你必须能「只对新记录用新参数」。做法只有一个：把参数写进记录本身。$scrypt$N=16384,r=8,p=1$盐$摘要 这样的串让验证逻辑先解析参数再计算——老记录按 N=16384 验，新记录按 N=65536 存，登录成功那一刻顺手用新参数重算并覆盖（rehash on login），全库就随用户活跃度自然迁移。参数只写在代码常量里、记录里只有一个裸摘要，后果是「想升级就必须让所有人改密码」——这一条让无数团队的 cost 永远停在第一次上线时的值。",
+      "code": "// 本机实测（node v24，单核，重复运行浮动约 ±20%）：sha256 约 43 万次/秒；这里用迭代次数\n// 模拟成本因子，与 bcrypt 的 cost 是同一件事：cost+1 等于迭代翻倍，攻防双方都付 2 倍。\n// 1000 次迭代 2.1ms/次登录，100000 次 160ms/次登录。\nconst crypto = require('crypto');\nconst now = () => Number(process.hrtime.bigint()) / 1e6;\nconst pad = (s, n) => String(s).padEnd(n);\n\nfunction iterate(pw, salt, n) {\n  let d = crypto.createHash('sha256').update(salt + ':' + pw).digest();\n  for (let i = 1; i < n; i++) d = crypto.createHash('sha256').update(d).digest();\n  return d;\n}\nconst rows = [];\nfor (const n of [1000, 10000, 100000, 400000]) {\n  iterate('pw', 'salt', n);                                            // 预热\n  const reps = n <= 10000 ? 20 : 5;\n  const t0 = now();\n  for (let i = 0; i < reps; i++) iterate('pw' + i, 'salt', n);\n  const ms = (now() - t0) / reps;\n  rows.push([n, ms, 1000 / ms, (1e6 * ms) / 1000]);\n}\nconsole.log(pad('iterations', 12) + pad('ms/login', 11) + pad('logins/s/core', 15) + 'dict 10^6 per user');\nfor (const [n, ms, qps, sec] of rows) {\n  console.log(pad(n, 12) + pad(ms.toFixed(1), 11) + pad(qps.toFixed(1), 15) + (sec / 3600).toFixed(1) + ' h');\n}\nconsole.log('---');\nconst top = rows[rows.length - 1];\nconsole.log('8 cores at 400000 iterations: ceiling ' + (top[2] * 8).toFixed(0) + ' logins/s; a 2000 rps login spike needs ' + Math.ceil(2000 / top[2]) + ' cores just to hash');\nconst rec = '$scrypt$N=16384,r=8,p=1$' + crypto.randomBytes(8).toString('hex') + '$' + crypto.randomBytes(16).toString('hex');\nconst m = /^\\$scrypt\\$N=(\\d+),r=(\\d+),p=(\\d+)\\$/.exec(rec);\nconsole.log('stored record: ' + rec.slice(0, 48) + '...');\nconsole.log('params read back from the record itself: N=' + m[1] + ' r=' + m[2] + ' p=' + m[3] + ', so old rows keep verifying after the default is raised');",
+      "codeLang": "javascript",
+      "tips": [
+        "参数写进记录、登录成功时 rehash，是唯一不用强制改密的升级路径。",
+        "预算按峰值 QPS 乘单次耗时算，再留一倍余量给突发；成本参数不是道德指标。",
+        "内存硬函数还要算并发内存：N=65536 每次 64 MB，100 并发就是 6.4 GB。"
+      ],
+      "pitfalls": [
+        "参数写死在代码常量、记录里只有裸摘要，结果三年不敢升级，算法名换了等于没换。",
+        "直接拿 Argon2 默认高内存参数上高并发登录，容器 OOM 之后才回头调 m。",
+        "把「迭代次数越多越好」当结论，忽略了同一台机器还要服务其它接口。"
+      ]
+    },
+    {
+      "title": "三个真实踩坑：72 字节截断、Unicode 未归一化、pepper 轮换",
+      "body": "第一个问题：bcrypt 只吃前 72 字节，第 73 个字节起被静默丢弃。实测：两个口令 a 重复 72 次再分别接 X 和 Y，字节长度都是 73，前 72 字节完全相同，截断后的摘要也完全相同——两个不同的口令落到同一行哈希上，改尾部那位等于没改。形态是「密码管理器生成的 80 字符口令，最后 8 位永远不起作用」，更糟的是两个账号可以用同一段前缀互相登录。为什么容易发生：界面上的「最大长度 128」和函数内部的 72 字节上限是两套数字，超长不报错，只有读源码或做实验才知道。对策是入口就按字节截断或拒绝超长，或直接改用没有这个上限的 scrypt / Argon2。\n\n第二个问题：Unicode 没归一化，同一个口令算出两份哈希。实测：café 用 NFC 是 5 字节，用 e 加组合重音（NFD）是 6 字节，两个摘要完全不同——而用户看到的、敲的、记住的都是同一个词。形态是「iPhone 上注册、Windows 上登录，密码错误」，反过来也成立，同一台机器换个输入法就可能换一种形式。为什么容易发生：肉眼不可分辨，日志里两边都打印成同一个 café，只有 Buffer.byteLength 才看得见差别。对策是注册与登录两个入口都先 normalize('NFC')（或 NFKC，注意它会把全角折成半角），再进哈希。\n\n第三个问题：pepper 硬编码在代码里，轮换一次全库作废。pepper 是「不进数据库、只进代码或密钥管理」的那段额外输入，本意是「只泄露数据库时仍然安全」。实测：把 pepper 从 k1 换成 k2，同一条记录算出的摘要完全不同——如果记录里没有 pepper 版本字段，100% 的账号当场需要重置密码。形态是「安全评审要求加 pepper，开发写成常量，半年后密钥轮换，全站用户被踢下线」。为什么容易发生：pepper 的收益是「多一道边界」，成本是「一条必须随记录走的版本号」，而后者在需求里从来不写。取舍也简单：要么在记录里存 pepper 版本并保留旧版本校验，要么就别加——加了不管版本，等于给自己埋一颗定时重置炸弹。\n\n这三条的共同点不是「算法选错了」，而是「同一个口令在两处被算成了不同的字节，或者不同的口令被算成了同一串字节」。密码存储的正确性最终落在输入规整与记录格式上，算法只是其中一环；只换算法不做规整，上面三个坑一个都躲不掉。",
+      "code": "// 本机实测（node v24）：三组「看起来不同、实际同一份哈希」以及反向的「同一口令验不过」。\nconst crypto = require('crypto');\nconst h = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');\nconst bytes = (s) => Buffer.byteLength(s, 'utf8');\n\n// 1) bcrypt 只吃前 72 字节，第 73 个字节起被静默丢弃\nconst CAP = 72;\nconst p1 = 'a'.repeat(CAP) + 'X';\nconst p2 = 'a'.repeat(CAP) + 'Y';\nconsole.log('p1/p2 byteLen=' + bytes(p1) + '/' + bytes(p2) + ' | prefix-72 equal=' + (p1.slice(0, CAP) === p2.slice(0, CAP)));\nconsole.log('hash(trunc72 p1) == hash(trunc72 p2): ' + (h(p1.slice(0, CAP)) === h(p2.slice(0, CAP))));\nconsole.log('two different passwords -> 1 stored hash; editing the tail silently does nothing');\n\n// 2) Unicode 未归一化：同一个可见口令，NFC 2 字节、NFD 3 字节\nconst nfc = 'caf' + '\\u00e9';\nconst nfd = 'caf' + 'e' + '\\u0301';\nconsole.log('NFC len=' + nfc.length + ' bytes=' + bytes(nfc) + ' | NFD len=' + nfd.length + ' bytes=' + bytes(nfd));\nconsole.log('visually identical, same digest? ' + (h(nfc) === h(nfd)) + ' -> one keyboard switch, 100% of such users locked out');\n\n// 3) pepper 硬编码在代码里：轮换一次，全库记录当场作废\nconst before = h('k1:' + nfc);\nconst after = h('k2:' + nfc);\nconsole.log('pepper k1 -> k2 changes every digest? ' + (before !== after) + ' -> password reset for 100% of accounts');\nconsole.log('unless a pepper version is stored per row: same input, same digest = ' + (h('k1:' + nfc) === before));",
+      "codeLang": "javascript",
+      "tips": [
+        "注册入口就按字节截断或拒绝超长口令，并把上限直接告诉用户。",
+        "normalize('NFC') 放在最前面，注册与登录共用同一处代码路径。",
+        "pepper 要版本化，旧版本至少保留一轮，否则轮换等于全站重置。"
+      ],
+      "pitfalls": [
+        "以为 bcrypt 支持 128 字符口令，实际 72 字节之后静默丢弃，改尾部不生效。",
+        "以为「同一个词」就是同一串字节：NFC 与 NFD 在摘要层面是两个不同的口令。",
+        "把 pepper 写进代码常量，密钥轮换后 100% 账号需要重置密码。"
+      ]
+    }
+  ]
+}

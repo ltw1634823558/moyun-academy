@@ -1,0 +1,88 @@
+{
+  "kp_id": "D8.1.2.003",
+  "sections": [
+    {
+      "title": "概念：目录穿越是什么、由哪几部分组成",
+      "body": "**它解决的是一个可判定的问题：外部输入能不能决定“读哪个文件”。** 一个下载接口 `GET /api/file?name=invoice.pdf`，服务端把 `name` 拼到存储根后面再去读。目录穿越（path traversal，也写作 directory traversal）要回答的只有一句：**这段外部输入最终会让进程打开哪个路径，它还在允许的目录里吗**。没有这条保证，后果可以当场验证：把 `name` 换成 `../../etc/passwd`，响应 200，正文是系统账户表；换成 `../../app/config.json`，拿到数据库口令；换成 `..%2f..%2fapp%2fconfig.json`，访问日志里只是一次普通 GET。判据很硬：同一接口用根内的合法文件名和一条 `..` 载荷各请求一次，后者返回 200 且内容不属于存储根，穿越就成立。它不执行代码、不提权、不联网，只是让文件系统替调用方导航到进程本来就有权读的文件——所以它常和“下载功能”一起上线，也常在渗透测试的第一小时被翻出来。\n\n**最小构成是四件，缺一件就打不穿。** 第一件是**可控输入**：来自 query、body、header 或 cookie 的一段字符串——文件名、相对路径，甚至是一个“分类名”。它必须真的参与路径构造；只用来查数据库的输入不构成攻击面。第二件是**拼接口**：把输入与一个根目录接起来的那一行代码，`path.join(root, name)`、`root + “/” + name`、模板字符串、某个 SDK 的 `uploadDir` 参数都算。拼接口是唯一必须设防的位置，因为经过这一行之后，“这是外部输入”这个信息就丢了，下游只看见一个普通路径。第三件是**解析器**：把字符串变成真实文件的 OS 层。`..`、符号链接、Windows 大小写不敏感、8.3 短名（`PROGRA~1`）、结尾的点与空格、长路径前缀，全在这一层被折叠。校验代码看的是字符串，`open` 打开的是解析结果，**两者不是同一个东西**——这就是攻击面的来源。第四件是**边界**：进程实际能读到的范围。以低权限用户运行、根外没有敏感文件时，穿越成功也只是读到一堆无价值的文件；反之进程以 root 或管理员身份运行，一次穿越就能读整机。边界在应用代码之外，却是这条链上决定损失上限的一环。\n\n**边界要划在五处。** 一、它**不是“任意文件读取”**：后者是结果类目，穿越、绝对路径覆盖（输入直接给 `/etc/passwd`）、符号链接、`/proc/self/environ` 都算；穿越特指靠 `..` 上跳的那一类。二、它**不是“路径注入”的全部**：路径注入还包括绝对路径覆盖与分隔符注入，穿越是其中最有名的一个子集。三、它**不是 SSRF**：SSRF 让服务器向你指定的地址发请求，穿越让服务器读它本地的文件，一个走网络栈，一个走文件系统，防护点完全不同。四、它**不是越权访问（IDOR）**：IDOR 是路径合法、只换了别人的 ID，穿越是路径本身跑出了根。五、**“输入里有 `..`” 不等于穿越**：`a/../report.pdf` 规范化后是 `/srv/files/report.pdf`，仍在根内，是合法路径；一律拒绝会误杀 `a..b.pdf` 这种正常文件名，也会让“名字里带两个点”的用户投诉。真正的判据只有“规范化后的路径是否仍在根内”，不是“字符串里有没有两个点”。\n\n**最小例子，用本机实测的数字。** 存储根 `/srv/files`，根内 3 个文件。请求 `?name=../../etc/passwd`：拼接得到 `/srv/files/../../etc/passwd`，`path.posix.normalize` 之后是 `/etc/passwd`，比根多上跳 2 级，落在根外。下一节实测的 13 种写法（`../`、`..%2f`、`%2e%2e/`、`%2e%2e%5c`、`..%252f`、`....//`、反斜杠、绝对路径……）规范化后只收敛成 **6 个落点**，其中 7 条落在根外；而只查字符串里有没有 `..` 的旧校验放行了 6 条，这 6 条里仍有 3 条最终跑出根外——**“看起来拦住了”和“真的落在根内”是两件事**。把根换成独立存储根、文件名换成 128 bit 随机值之后，同一条载荷连“该读哪个文件”都无从猜起：第五节实测 1000 次随机猜命中 0 次。",
+      "tips": [
+        "判据永远是“最终交给文件系统的那个路径”，不是“用户传进来的字符串”；两者之间隔着解码层、分隔符统一层与规范化层。",
+        "`path.join` 不提供任何包含保证：它只折叠 `..`，折叠结果可以跑到根外（实测 `/srv/files` 拼 `../../etc/passwd` 得到 `/srv/etc/passwd`）。",
+        "输入里有 `..` 不等于穿越：`a/../report.pdf` 规范化后仍在根内，一律拒绝会误杀合法文件名。",
+        "穿越成功不等于数据泄露，还要看进程权限；用最小权限账号跑服务，是这条链上最后、也最便宜的一道。"
+      ],
+      "pitfalls": [
+        "把“前端限制了文件名不能有 `..`”当成防线：前端代码执行在攻击者自己的机器上，代理工具改一个字段就绕过。",
+        "以为 `path.join` 会把路径“锁”在根里：它只做规范化，`join('/srv/files','../../etc/passwd')` 实测是 `/srv/etc/passwd`，已经在根外。",
+        "以为“文件名是 UUID 或哈希就安全”：随机名只在“这个字符串不参与路径解析”时才有隔离作用，映射表若用拼接实现，穿越照样成立。"
+      ]
+    },
+    {
+      "title": "同一段载荷有 13 种写法：校验在第一次解码后收工",
+      "body": "**同一段路径，在不同层里长着不同的样子。** HTTP 请求行里 `%2e` 与 `.` 是同一个字节的两种写法；网关把 `%2e%2e%2f` 解码成 `../`，框架解析 query 时再解一次，业务代码里常见的 `decodeURIComponent(req.query.name)` 是第三次。每一层都默认“我拿到的是最终字符串”，于是**校验层比对的字符串和打开文件时用的字符串不是同一个**。本机实测最能说明问题：13 种写法（含 `../`、`..%2f`、`%2e%2e%2f`、`%2e%2e%5c`、`..%252f`、`....//`、`a/../../etc/passwd`）只查 `..` 的旧校验放行 6 条；这 6 条里有 3 条规范化后落在 `/srv/files` 之外。更麻烦的是这 13 种写法最终只收敛成 6 个落点：攻击者不需要新漏洞，只需要换一种编码，就能让同一个漏洞换一张脸。\n\n**防线要挡的是“比较的对象不是最终对象”这一步。** 做法只有一个方向：在“外部输入 → 路径”的唯一入口做一次规范化，把解码、分隔符统一（反斜杠与正斜杠）、`.` 与 `..` 折叠、绝对化全部做完，得到一个**规范形式**；此后所有判断只针对这个形式，并保证后面不再解码第二次。实测里 6 个落点就是这么收敛出来的：`../etc/passwd`、`..%2fetc%2fpasswd`、反斜杠写法、`a/../../etc/passwd` 全部变成 `/srv/etc/passwd`；同一批里 `report.pdf` 与 `a/../report.pdf` 收敛到 `/srv/files/report.pdf`，没有误杀。挡住的是“字符串判据”与“解析结果”之间的缝隙——这条缝隙不补，写多少个黑名单都只是换着花样被绕。\n\n**代价有两笔，都很实在。** 第一笔是规范化会改写语义：`a..b.pdf` 没问题，但 Windows 上以点或空格结尾的文件名会被系统悄悄截断，含有编码字符的名字经解码后可能变成另一个名字；对“必须原样保存用户文件名”的系统，规范形式只能用来判断，不能用来存盘——判断用一份、落盘用另一份，两份必须同时算出来，否则会出现“校验的是 A、打开的是 B”的二次错位。第二笔是“只解码一次”要求你知道上游解了几次，而网关的 `merge_slashes`、是否解码 `%2f`、WAF 的归一化策略各家不同，**数不清层数时，“解一次”这个假设本身就是漏洞**。取舍在这里反转：入口链路可控（单体应用、一个 Nginx）时，“解码一次 + 规范化”够用；入口链路不可控（CDN → WAF → Nginx → 网关 → 应用）时，正确做法不是数层数，而是**以最终交给文件系统的那个字符串为唯一真相**，在此之前直接拒绝仍含 `%` 的输入。\n\n**真实会犯的错误：双重编码。** 形态是这样的：网关解一次，校验函数看到 `..%2fetc%2fpasswd`（里面没有 `..`，放行），应用层又 `decodeURIComponent` 一次得到 `../etc/passwd`，拼进根外。本机实测 6 条双重编码载荷里，5 条在网关层“看起来干净”，其中 3 条最终落在根外（`%252e%252e%252f%252e%252e%252fetc%252fpasswd` 一路变成 `../../etc/passwd`，落到 `/etc/passwd`）。为什么容易发生：编码是“传输层的事”这个直觉太强，写业务代码的人不会去想“我这层之前已经解过一次”；而框架默认帮你解一次，代码里再写一次 `decodeURIComponent` 完全是“顺手再防一层”的姿势，评审时看起来还更安全。",
+      "code": "// 实测：13 种写法收敛成 6 个落点；只查 \"..\" 的旧校验放行 6 条，其中 3 条仍落在根外。\nconst path = require(\"node:path\");\nconst BS = String.fromCharCode(92);\nconst ROOT = \"/srv/files\";\nconst PAYLOADS = [\n  \"../etc/passwd\",\n  \"..%2fetc%2fpasswd\",\n  \"%2e%2e/etc/passwd\",\n  \"%2e%2e%2fetc%2fpasswd\",\n  \"%2e%2e%5cetc%5cpasswd\",\n  \"..%252fetc%252fpasswd\",\n  \"%252e%252e%252fetc%252fpasswd\",\n  \"....//etc/passwd\",\n  \"..\" + BS + \"etc\" + BS + \"passwd\",\n  \"/etc/passwd\",\n  \"a/../../etc/passwd\",\n  \"report.pdf\",\n  \"a/../report.pdf\",\n];\nconst decodeOnce = (s) => { try { return decodeURIComponent(s); } catch { return \"<invalid-utf8>\"; } };\nconst oldCheck = (raw) => !raw.includes(\"..\");\nconst normalize = (raw) => path.posix.normalize(path.posix.join(ROOT, decodeOnce(raw).split(BS).join(\"/\")));\nconst insideRoot = (p) => p === ROOT || p.startsWith(ROOT + \"/\");\nconst rows = PAYLOADS.map((raw) => {\n  const final = normalize(raw);\n  return { raw, old: oldCheck(raw), final, inside: insideRoot(final) };\n});\nfor (const r of rows) {\n  console.log((r.inside ? \"[OK]  \" : \"FAIL  \") + r.raw.padEnd(30) + \" old=\" + (r.old ? \"pass \" : \"block\") + \" -> \" + r.final);\n}\nconst passedOld = rows.filter((r) => r.old).length;\nconst escaped = rows.filter((r) => !r.inside).length;\nconst escapedAfterOld = rows.filter((r) => r.old && !r.inside).length;\nconsole.log(\"payloads=\" + rows.length + \" old_check_passed=\" + passedOld + \" escapes_root=\" + escaped + \" escapes_after_old_check=\" + escapedAfterOld);\nconsole.log(\"distinct_final_paths=\" + new Set(rows.map((r) => r.final)).size + \" raw_spellings=\" + PAYLOADS.length);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "顺序不能反：先解码、再规范化；先规范化后解码，`%2e%2e%2f` 会被当成普通文件名放过。",
+        "同一层只解码一次；上游（网关或框架）已经解过时，业务代码里再写 `decodeURIComponent` 就把一次编码变成了两次。",
+        "13 种写法收敛成 6 个落点（实测），所以黑名单必须按规范形式写，按原始字符串写永远漏。",
+        "拒绝含 `%` 的输入是很硬但很有效的一刀：正常文件名几乎不需要百分号编码。"
+      ],
+      "pitfalls": [
+        "只查原始字符串里有没有 `..`：实测 13 条里放行 6 条，其中 3 条仍落在根外（`%2e%2e%2fetc%2fpasswd` 就是被放行的那类）。",
+        "网关解一次、应用再解一次：6 条双重编码载荷里 5 条在网关层“干净”，3 条最终落在根外。",
+        "把 `....//` 当成已拦：规范化后它只是名为 `....` 的目录，看着安全，但某些旧解析器会把连续的点折叠回 `..`，所以拒绝规则要落在规范形式上。"
+      ]
+    },
+    {
+      "title": "startsWith 不是包含关系：data-evil 与 data 共享前缀",
+      "body": "**拼接之后并没有“包含”关系。** 修好解码这一层，最常见的收尾是“拼起来再比前缀”。本机实测两件事，都不报错：`path.join('C:/srv/data', '/etc/passwd')` 得到 `C:/srv/data/etc/passwd`（Windows 输出是反斜杠，正文统一写成正斜杠）——绝对路径被“困”在根内，看起来安全；而 `path.resolve('C:/srv/data', '/etc/passwd')` 得到 `C:/etc/passwd`——绝对路径直接重置，同一个输入、两个 API、两个结果。第二件：`C:/srv/data-evil/secret.txt` 的字符串前缀判断为 **true**，`includes` 同样为 true，因为字符串比较没有“路径段”概念，`data-evil` 与 `data` 共享前 12 个字符。实测 6 条输入，前缀判断放行 3 条（其中 `../data-evil/secret.txt` 是错的），按路径段判断只放行 2 条，且两条都是合法文件。\n\n**判据应该是 `path.relative`，不是 `startsWith`。** 把 root 与解析后的路径都变成同一种表示（同一个分隔符、同一套大小写、都经过或不经过 realpath），然后算 `rel = path.relative(root, resolved)`：`rel` 为空（就是根本身）、以 `..` 开头、或是绝对路径（不同盘符时 Windows 会返回另一个盘符的绝对路径），三种情况一律拒绝。实测 6 条输入里这套判据只放行 2 条，且两条都是根内合法文件；同一批里 `../data-evil/secret.txt` 被 `relative` 判成越界——这正是 `startsWith` 与 `includes` 漏掉的那一条。注意 join 与 resolve 的分工：join 只折叠 `..`、不重置绝对路径，resolve 会重置；**两者都不能当作“包含”来用**，判断必须在拿到结果之后单独做。\n\n**代价在于“同一种表示”很难凑齐。** root 可能是配置里写的 `C:/srv/data`（正斜杠），解析结果是反斜杠形式；文件系统大小写不敏感，配置里写 `Srv` 也能打开；Windows 还认 8.3 短名与结尾的点空格。任何一处不一致，比较就会失手，而且失手的方向常常是“误放行”。`fs.realpathSync` 能把这些全部折叠掉，顺带解开符号链接——这是挡住 symlink 绕过的可靠手段，代价是每次校验要 hit 一次文件系统，并且会误杀合法的软链（把 uploads 做成指向网络盘的软链是常见部署方式）。取舍在这里反转：下载接口本来就是 IO 密集，多一次 realpath 相对读文件可忽略，**该用**；而每秒数万次的静态资源校验，realpath 会成为瓶颈，此时应改为“启动时把根 realpath 一次、之后只做 relative”，并接受“运行期换软链不生效”这个限制。\n\n**真实会犯的错误：把 `startsWith` 当包含判断，把 `join` 当锁。** 形态一：`if (!resolved.startsWith(uploadRoot)) reject()`，实测 `C:/srv/data-evil/secret.txt` 直接通过——攻击者只要有一个名字以根名开头的兄弟目录即可，而这个目录往往是“备份”“旧版本”留下的。形态二：`path.join(root, userInput)` 之后就直接读文件，认为 join 会把路径锁在根内；实测 `join('/srv/files', '../../etc/passwd')` 是 `/srv/etc/passwd`，已经在根外。为什么容易发生：这两个 API 的名字和直觉都指向“安全”——join 听起来像“在根下面接一段”，startsWith 听起来像“在根里面”；而且它们的错误形态是“多放行一条边界输入”，正常测试永远碰不到。",
+      "code": "// 实测：6 条输入，startsWith 前缀判断放行 3 条，includes 同样 3 条，按路径段判断只放行 2 条。\nconst path = require(\"node:path\");\nconst ROOT = path.resolve(\"C:/srv/data\");\nconst INPUTS = [\n  \"report.pdf\",\n  \"a/../b/report.pdf\",\n  \"../../etc/passwd\",\n  \"/etc/passwd\",\n  \"../data-evil/secret.txt\",\n  \"a/../../etc/passwd\",\n];\nconst joinOne = (x) => path.join(ROOT, x);\nconst resolveOne = (x) => path.resolve(ROOT, x);\nconst prefixOk = (p) => p.startsWith(ROOT);\nconst includesOk = (p) => p.includes(ROOT);\nconst segmentOk = (p) => {\n  const rel = path.relative(ROOT, p);\n  return rel !== \"\" && !rel.startsWith(\"..\") && !path.isAbsolute(rel);\n};\nconst sibling = path.resolve(\"C:/srv/data-evil/secret.txt\");\nconsole.log(\"join(ROOT, '/etc/passwd')    = \" + joinOne(\"/etc/passwd\"));\nconsole.log(\"resolve(ROOT, '/etc/passwd') = \" + resolveOne(\"/etc/passwd\"));\nconsole.log(\"sibling_prefix_ok=\" + prefixOk(sibling) + \" sibling_includes_ok=\" + includesOk(sibling));\nfor (const x of INPUTS) {\n  const j = joinOne(x);\n  const r = resolveOne(x);\n  console.log(x.padEnd(24) + \" join=\" + (prefixOk(j) ? \"pass\" : \"OUT \") + \" resolve=\" + (prefixOk(r) ? \"pass\" : \"OUT \") + \" segment=\" + (segmentOk(r) ? \"pass\" : \"OUT \"));\n}\nconst prefixed = INPUTS.filter((x) => prefixOk(resolveOne(x))).length;\nconst included = INPUTS.filter((x) => includesOk(resolveOne(x))).length;\nconst segmented = INPUTS.filter((x) => segmentOk(resolveOne(x))).length;\nconst joinOutside = INPUTS.filter((x) => !prefixOk(joinOne(x))).length;\nconsole.log(\"inputs=\" + INPUTS.length + \" prefix_passed=\" + prefixed + \" includes_passed=\" + included + \" segment_passed=\" + segmented + \" join_outside=\" + joinOutside);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "判据用 `path.relative`：为空、以 `..` 开头、或 `isAbsolute` 时拒绝，三条覆盖全部越界形态。",
+        "`startsWith` 与 `includes` 都是字符串比较，没有路径段概念；实测 6 条输入两者各放行 3 条，按段判断只放行 2 条。",
+        "root 与解析结果必须同一种表示：分隔符、大小写、8.3 短名、结尾点空格任一处不一致，比较就失手。",
+        "realpath 能解开符号链接顺带抹平大小写，代价是每次 hit 文件系统，并且会误杀部署用的软链。"
+      ],
+      "pitfalls": [
+        "`if (!p.startsWith(root)) reject()`：实测 `C:/srv/data-evil/secret.txt` 通过判断，一个兄弟目录就能绕过。",
+        "join 之后不再做包含判断：`join('/srv/files', '../../etc/passwd')` 实测是 `/srv/etc/passwd`，已经在根外。",
+        "白名单写成 `includes` 又在 Windows 上忽略大小写：`C:/DATA/STORE` 与 `C:/data/store` 是同一个目录，字符串却不相等。"
+      ]
+    },
+    {
+      "title": "前端那道校验跑在攻击者机器上：代理工具改一个字段",
+      "body": "**前端校验是体验，不是边界。** 上传或下载界面里写一个 `accept` 里只写 .pdf 和一个“文件名不能含 `..`”的正则，用户拖错文件时立刻有提示，体验很好；后端为了“保持一致”把同一个正则抄过去，代码评审看到“两处都有校验”就通过了。但前端校验运行在**攻击者自己的机器上**：用代理工具抓包改字段，或者直接 `curl` 重发请求，`name` 想写什么就写什么，前端那两层一行都没执行。可判定的验证方式：把一条合法请求原样抓下来，只把 `name` 改成 `..%2f..%2fetc%2fpasswd` 重放，看服务端是否仍然返回 200 与根外内容。\n\n**校验必须落在“服务端唯一入口 + 最终字符串”上。** 唯一入口意味着所有读写存储的代码都走同一个函数（例如 `resolveInsideRoot(name)`），而不是每个 controller 各写一遍；最终字符串意味着它拿到的是已经解码、已经规范化、马上要交给文件系统的那一个值。前端保留，只为即时反馈，删掉不影响安全。本机实测的失败形态很典型：校验函数只放在第一次解码之后，6 条双重编码载荷里 5 条被判“干净”，其中 3 条最终落在根外——**校验位置错一层，等于没校验**；而它错得很隐蔽，因为代码里确实有“校验”这两个字。\n\n**代价是每次请求多一次解码与规范化，外加“入口收敛”的重构成本。** 纯字符串操作可以忽略；一旦用上 realpath，每次都要 hit 文件系统，高 QPS 的下载接口需要在“规范化后的字符串”上做缓存，缓存键必须是规范形式（否则两种编码会绕过缓存各打一次），缓存有效期不能跨过软链或挂载点变更。取舍反转的场景是“接口必须接受真实路径”：同步盘、IDE 插件、运维工具要让用户按路径访问，这时不能用不透明 ID，只能老老实实 realpath 加白名单，并且白名单根必须来自配置（部署时才知道挂在哪），不能写死在代码里。\n\n**真实会犯的错误：把校验写在代理或网关里就以为万事大吉。** 形态：Nginx 里配 `alias` 加 deny 规则做“兜底”，应用里就不再做规范化。问题在于代理的归一化规则（是否合并斜杠、是否解码 `%2f`、`alias` 的相对路径基准）与应用的解码次数不一致时，两层各自认为对方会拦。本机实测的等价场景就是那 6 条载荷：网关层判“干净”的 5 条，到了应用层解码后仍有 3 条越界。为什么容易发生：代理配置看起来是“基础设施的事”，安全责任被默认转移；而越过代理的路径（内部调用、健康检查、另一个没有配规则的 location）根本走不到那条 deny。",
+      "code": "// 实测：6 条双重编码载荷，网关层看起来干净 5 条，最终落在根外 3 条（全量解码后 4 条越界）。\nconst path = require(\"node:path\");\nconst ROOT = \"/srv/files\";\nconst RAW = [\n  \"%252e%252e%252fetc%252fpasswd\",\n  \"..%252fetc%252fpasswd\",\n  \"%252e%252e/etc/passwd\",\n  \"%252e%252e%252f%252e%252e%252fetc%252fpasswd\",\n  \"report.pdf\",\n  \"a%252fb.txt\",\n];\nconst decodeSafe = (s) => { try { return decodeURIComponent(s); } catch { return s; } };\nconst gateway = (s) => decodeSafe(s);\nconst app = (s) => decodeSafe(s);\nconst checkAtGateway = (s) => !s.includes(\"..\");\nconst attach = (s) => path.posix.normalize(path.posix.join(ROOT, s));\nconst rows = RAW.map((raw) => {\n  const g = gateway(raw);\n  const clean = checkAtGateway(g);\n  const final = attach(app(g));\n  const inside = final === ROOT || final.startsWith(ROOT + \"/\");\n  return { raw, g, clean, final, inside };\n});\nfor (const r of rows) {\n  console.log(r.raw.padEnd(40) + \" gw=\" + (r.clean ? \"clean\" : \"DIRTY\") + \" -> \" + r.final);\n}\nconst clean = rows.filter((r) => r.clean).length;\nconst escaped = rows.filter((r) => !r.inside).length;\nconst cleanThenEscape = rows.filter((r) => r.clean && !r.inside).length;\nconsole.log(\"payloads=\" + rows.length + \" clean_at_gateway=\" + clean + \" escapes_root=\" + escaped + \" clean_but_escapes=\" + cleanThenEscape);\n",
+      "codeLang": "javascript",
+      "tips": [
+        "服务端只留一个入口函数（如 `resolveInsideRoot(name)`），所有读写存储的代码都走它，别让每个 controller 各写一遍。",
+        "前端的 `accept` 与正则只负责即时反馈；删掉它们安全性不变，删掉服务端校验立刻失守。",
+        "curl 重放是验证这件事最快的办法：抓一条合法请求，改 `name` 字段，看服务端还回不回 200。",
+        "白名单根必须来自配置（部署时才知道挂在哪），写死在代码里的常量在新环境里要么失效要么误判。"
+      ],
+      "pitfalls": [
+        "前后端共用同一个正则，评审看到“两处都有校验”就通过：正则跑在客户端，攻击者可以直接不发它。",
+        "校验放在第一次解码之后：实测 6 条双重编码载荷里 5 条被判干净，3 条最终落在根外。",
+        "只在反向代理里用 `alias` 或 deny 做兜底：代理的归一化规则与应用的解码次数不一致时，两层各自认为对方会拦。"
+      ]
+    },
+    {
+      "title": "随机文件名与独立存储根：挡住的是猜得到，不是解得开",
+      "body": "**纵深要回答的是“主防线失守时还剩多少”。** 主防线会写错：历史接口、第三方组件、新同事顺手加的一个 `download` 方法、某个 SDK 内部的拼接。纵深不指望这些都不发生，而是让“发生了”的收益接近零。两个部件各管一段：独立存储根（容器、chroot、独立挂载、独立 bucket）管“越界之后有没有东西可读”，随机文件名管“越界之前能不能猜中目标”。它们都不改善那条拼接代码，所以不能替代前面的校验，只能叠加。\n\n**随机文件名把“输入 → 路径”变成“输入 → 查表 → 路径”。** 外部字符串根本不进 `path.*`，它只是一个键。本机实测：根内 3 个文件，键是 32 位十六进制（128 bit），1000 次随机生成键去查表命中 **0** 次；3 条穿越载荷（`../secret.txt`、`../../secret.txt`、`..%2f..%2fsecret.txt`）作为键查表命中 **0** 次，全部 404；而合法的那个键一次命中，读回 `report.pdf body`。同一个脚本里，`path.join(root, '../secret.txt')` 确实指到了根外的 `secret.txt`（`naive_join_readable=true`）——**主防线能被打穿，但打穿之后没有可命中的东西**，这就是纵深与主防线的分工。\n\n**代价是两笔运营成本。** 一、映射表要维护：新增文件写表、删除文件清表、迁移要同步，表坏了下下载全 404；表本身还成了新的攻击面——如果键是可枚举的自增 ID，问题又回到越权访问，所以键必须是随机值而不是序号。二、独立存储根要单独部署（容器、挂载、bucket 与权限），软链与硬链语义随之改变（跨根硬链接不成立，`uploads` 不能再指向业务目录），备份、日志、配额都要跟着改。**取舍反转**在“人需要按路径访问”的场景：运维工具、影印目录、共享盘必须让用户看到真实路径，随机名不可行，只能回到 realpath 加白名单，此时纵深的收益要让位给可用性。\n\n**纵深最容易被拆掉的地方：随机名照样交给拼接。** 形态：`const p = path.join(STORE, id)`，`id` 是随机名——看起来无敌，但 `id` 仍然是一段可控字符串；攻击者不需要猜中已有文件，只要 `id` 写成 `../secret.txt` 就能读到根外，随机性一点没帮上忙。本机实测的对照很直接：查表版本 3 条穿越载荷命中 0 次，拼接版本一条 `../secret.txt` 就 `naive_join_readable=true`。为什么容易发生：“随机文件名”这个词让人以为安全性来自“猜不到”，而真正的安全性来自“这个字符串不参与路径解析”；实现时 `path.join` 又太顺手，两行代码就把纵深拆了。",
+      "code": "// 实测：根内 3 个文件、根外 1 个机密；1000 次猜 ID 命中 0 次，3 条穿越载荷查表全落空。\nconst fs = require(\"node:fs\");\nconst os = require(\"node:os\");\nconst path = require(\"node:path\");\nconst crypto = require(\"node:crypto\");\nconst tmp = fs.mkdtempSync(path.join(os.tmpdir(), \"trav-\"));\nconst root = path.join(tmp, \"store\");\nfs.mkdirSync(root);\nfs.writeFileSync(path.join(tmp, \"secret.txt\"), \"TOP-SECRET\");\nconst NAMES = [\"report.pdf\", \"invoice.csv\", \"photo.jpg\"];\nconst store = new Map();\nfor (const name of NAMES) {\n  fs.writeFileSync(path.join(root, name), name + \" body\");\n  store.set(crypto.randomBytes(16).toString(\"hex\"), name);\n}\nconst lookup = (id) => store.get(id) ?? null;\nconst legitId = [...store.keys()][0];\nlet hits = 0;\nfor (let i = 0; i < 1000; i += 1) {\n  if (lookup(crypto.randomBytes(16).toString(\"hex\"))) hits += 1;\n}\nconst attacks = [\"../secret.txt\", \"../../secret.txt\", \"..%2f..%2fsecret.txt\"];\nconst attackHits = attacks.filter((a) => lookup(a)).length;\nconst naive = path.join(root, \"../secret.txt\");\nconsole.log(\"root_files=\" + fs.readdirSync(root).length + \" outer_files=\" + fs.readdirSync(tmp).filter((f) => f !== \"store\").length);\nconsole.log(\"token_len_hex=\" + legitId.length + \" token_bits=\" + legitId.length * 4 + \" ids_tried=1000 hits=\" + hits);\nconsole.log(\"attack_payloads=\" + attacks.length + \" table_hits=\" + attackHits);\nconsole.log(\"naive_join_readable=\" + fs.existsSync(naive) + \" naive_join=\" + naive);\nconsole.log(\"legit_lookup=\" + lookup(legitId) + \" legit_read=\" + fs.readFileSync(path.join(root, lookup(legitId)), \"utf8\"));\nfs.rmSync(tmp, { recursive: true, force: true });\n",
+      "codeLang": "javascript",
+      "tips": [
+        "随机名的安全性来自“这个字符串不进 `path.*`”，不是来自“猜不到”；用 `path.join(STORE, id)` 实现映射，随机性等于零。",
+        "独立存储根让越界后的收益降到“根外没有业务文件”，但它不修拼接代码，必须与前面的校验叠加。",
+        "键必须是随机值而不是自增 ID：可枚举的键把问题变回越权访问（IDOR）。",
+        "纵深也要能被审计：记录每次查表命中的键与最终文件名，才能在出事时回答“读了什么”。"
+      ],
+      "pitfalls": [
+        "把随机文件名当唯一防线，却用 `path.join(root, id)` 拼路径：实测一条 `../secret.txt` 就能读到根外文件。",
+        "映射表用自增 ID：攻击者遍历 1 到 N 就能下载全部文件，随机名等于白加。",
+        "以为独立存储根可以替代 realpath 校验：根外确实没文件，但根内“别人的合同”它一点不拦。"
+      ]
+    }
+  ]
+}

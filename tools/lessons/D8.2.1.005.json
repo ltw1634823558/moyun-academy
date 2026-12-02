@@ -1,0 +1,86 @@
+{
+  "kp_id": "D8.2.1.005",
+  "sections": [
+    {
+      "title": "概念：证书与 PKI 是什么、由哪几部分组成",
+      "body": "**它回答的是一个能当场判定的问句：此刻连上的这台机器，手里那把公钥属于 `shop.example` 吗。** 没有证书，TLS 握手只能拿到一把裸公钥，谁递过来的都长得一样；同一个咖啡馆 Wi-Fi 下，攻击者用 ARP 欺骗把流量导到自己机器上，照样能完成握手，浏览器地址栏不会给出任何提示，随后输入的密码、会话 Cookie、支付金额全部落进攻击者进程。反过来，只看到「有一把锁」也不够：锁的颜色不取决于证书上印的名字对不对，而取决于「这张证书能不能顺着签发关系走回本地信任库里某个根」。\n\n**PKI（Public Key Infrastructure，公钥基础设施）就是这套部件加流程的组合，最小构成是五件，职责不重叠。** 第一件是证书本体：一段 DER 编码的字节串，分成三块——待签名部分 TBS（to-be-signed，含版本、序列号、颁发者、有效期、主体、SAN、公钥、扩展）、签名算法标识、签名值。第二件是 CA 的私钥：它对 TBS 的哈希做签名，这是整条链上唯一真正的「权威」，叶证书的 RSA-2048 签名就是 256 字节。第三件是信任库（trust store）：一组根 CA 的自签证书，浏览器、操作系统、Node 自带 CA bundle、Java 的 cacerts 各有一份，互不共享。第四件是链：叶证书加中间证书加根证书，服务器在握手时只发叶与中间，根由客户端本地提供。第五件是撤销通道：CRL 是全量列表、OCSP 是单张查询，两者回答的都是「这张证书有没有被提前作废」。此外还有一层不参与单次判定、但决定误签能不能被发现的设施——证书透明（CT）日志，一棵公开的 Merkle 树，记录「某张证书在某时刻被收录过」。\n\n**边界划在四处。** 一、证书不是密钥：证书里装的是公钥，私钥永远不出 CA 的 HSM 或服务器；把证书发出去是安全的，把私钥发出去等于把身份送人。二、证书不是加密：加密由 TLS 的密钥交换完成，证书只解决「这把公钥属于谁」，它本身不加密任何业务数据。三、证书不是「域名所有权证」：DV（域名验证）只验证「你能控制这个域名」——放一个文件、加一条 DNS 记录即可，不验证你是谁；OV/EV 才查组织主体。四、证书不是 pinning：pinning 把信任锚从「任意一个根库里的 CA」缩到「某一把公钥或某个 CA」，是绕开通用 PKI 的自保手段，代价是轮换即自伤。\n\n**最小例子。** 一次访问 `shop.example`：服务器下发叶证书（SAN 两条，`shop.example` 与 `www.shop.example`，有效期 90 天）和一张中间证书，客户端本地有根证书。本机模型里叶证书的 TBS 是 698 字节，SHA-256 摘要 32 字节，RSA-2048 签名 256 字节；三级链的签名合计 768 字节。客户端按四关判定：名称是否匹配、当前时间是否在 notBefore 与 notAfter 之间（本例访问时剩 37 天）、链上每个签名能否用上一级公钥验过、吊销状态是否 good。四关全过才允许握手；任何一关失败，浏览器给的是可判定的错误，而不是「可能不安全」这种模糊提示。",
+      "code": "",
+      "codeLang": "",
+      "tips": [
+        "证书里装的是公钥；私钥只在签发与握手签名时使用，永远不出 CA 的 HSM 或服务器。",
+        "看一张证书先看三处：SAN、notAfter、issuer——它们分别决定能不能用、还能用多久、由谁背书。",
+        "根证书靠「已经在信任库里」成立，不靠上级签名；所以往机器上装一张根，等于把签发权授予它。",
+        "证书只证明域名控制权在签发那一刻属于谁，不证明服务器此刻没被攻陷。"
+      ],
+      "pitfalls": [
+        "以为浏览器信任的是「证书内容正确」：它信任的是「链能走到本地信任库里的某张根」，根不在库里，内容再对也报错。",
+        "把自签证书当「免费证书」：省了 CA 的钱，代价是每个客户端手动装根，装完等于把中间人合法化。",
+        "把证书和密钥混为一谈：证书可以公开分发，私钥一旦进仓库就等于泄漏。"
+      ]
+    },
+    {
+      "title": "签名覆盖 TBS 的每一个字节：改一个字符就换一张证书",
+      "body": "**签名覆盖到哪里，攻击面就止在哪里。** CA 在签发时做的不是「给公钥盖个章」，而是把版本、序列号、颁发者、主体、有效期、SAN、公钥、扩展按 DER 规则编码成一串字节（TBS），对整串做 SHA-256 再用自己的私钥签名。本机用 node 复刻这条链路：TBS 698 字节、摘要 32 字节、RSA-2048 签名 256 字节；签名长度由模数决定、不由摘要决定——换成 ECDSA P-256，覆盖同样 32 字节摘要的签名只剩 70 字节上下（DER 可变长，实测 69~72）。X.509 还有一个容易忽略的细节：签名算法标识在 TBS 内部和证书外层各出现一次，两边必须一致，否则验证方直接拒绝，这是防「算法替换」的固定动作。\n\n**如果只签公钥会怎样。** 本机实测：把签名对象换成 SPKI（SubjectPublicKeyInfo，294 字节）后，一张 SAN 被改成 `shop.examplf` 的伪造 TBS 仍然 `verify=true`——伪造者根本没碰被签名的那段字节。这就是「签名边界」的准确含义：签少了的部分等于没签。同一把密钥、同一个长度，只把 SAN 里 `example` 的最后一个 `e` 改成 `f`（698 字节不变），验签立刻 false；把序列号 4097 改成 4098，也是 false。攻击者改不了签名，能做的只有整张替换，而整张替换需要 CA 的私钥——攻击面由此被压到「CA 私钥」这一个点上。\n\n**取舍的反转点在「信谁」上。** 通用 PKI 的信条是「信任根库里的任意一个 CA」，代价是任意一个 CA 被攻陷或误签，都能给任意域名发证书；证书钉扎（pinning）把信任缩到某一串公钥哈希——本机 pin 值是 sha256(SPKI) 的 base64，44 个字符——代价是轮换即自伤：证书一换，所有钉住旧哈希的客户端同时失联，这正是 HPKP 被浏览器废弃、改走 CT 监控加 CAA 记录的原因。内网私有 CA 是另一种反转：锚点换成自己发的根，省掉 CA 费用与流程，代价是根的分发通道本身成了攻击面——能往别人机器上装根的人，就能给任意域名签证书。\n\n**真实会犯的错误都出在「以为能局部改」。** 形态一：运维把证书当文本，改 SAN 后重新打包，本地因为装过自签根而一切正常，线上客户端一律报名称不匹配或验签失败；形态二：客户端代码为了先跑通写了 `rejectUnauthorized: false`，这一行删掉的不是「检查」，而是整层签名校验——攻击者不再需要伪造任何证书，递一张自签的就行；形态三：只钉叶证书的哈希，90 天自动续期那天全量客户端一起失败。三者共同点：改动落在「被签名覆盖的字节」或「验证开关」上，而这两处恰好是 PKI 唯一真正的防线。\n\n**代价是每次握手多一次公钥运算与 768 字节。** 三级链的签名共 768 字节，验证要做 3 次 RSA 验签，比对称加密贵几个数量级；但握手只发生一次，这个成本可以接受。真正的成本不在这 768 字节，而在「链上每一级都必须能被客户端拿到」的分发问题，下一节展开。",
+      "code": "// MODEL ONLY: node 内置造不出真的 X.509 DER，所以这里自己拼一条「TBS」字节串，\n// 字段顺序照抄证书：版本|序列号|颁发者|主体|有效期|SAN|公钥，再用真实 RSA-2048\n// 与 SHA-256 签名。要证的机制只有一条：签名覆盖 TBS 的每一个字节。\n// MEASURED (node v24.14.0, win32 x64)：TBS 698 B，摘要 32 B，签名 256 B，\n// SPKI 294 B；改 SAN 1 字节、改序列号 1 位，验签都是 false。\nconst crypto = require('crypto');\nconst { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });\nconst spki = publicKey.export({ type: 'spki', format: 'der' });\n\nconst tbs = (serial, san) => Buffer.from([\n  'v3', serial, 'CN=Test CA R3', 'CN=shop.example',\n  '20261201T000000Z', '20270301T000000Z', san, spki.toString('hex'),\n].join('|'), 'utf8');\nconst sign = (b) => crypto.sign('sha256', b, privateKey);\nconst ok = (b, s) => crypto.verify('sha256', b, publicKey, s);\n\nconst body = tbs(4097, 'DNS:shop.example,DNS:www.shop.example');\nconst sig = sign(body);\nconsole.log('TBS ' + body.length + ' B | sha256 ' + crypto.createHash('sha256').update(body).digest().length\n  + ' B | sig ' + sig.length + ' B | SPKI ' + spki.length + ' B');\nconsole.log('verify(original) ' + ok(body, sig));\n\nconst forged = Buffer.from(body);\nconst at = forged.indexOf('shop.example');\nforged[at + 11] = 0x66;                      // shop.example -> shop.examplf，长度不变\nconsole.log('forged SAN ' + forged.subarray(at, at + 12).toString()\n  + ' | length still ' + forged.length + ' | verify ' + ok(forged, sig));\nconsole.log('serial 4097 -> 4098 | verify ' + ok(tbs(4098, 'DNS:shop.example,DNS:www.shop.example'), sig));\n\n// 反例：如果 CA 只签公钥、不签其余字段，伪造的 SAN 一文不值地通过了\nconst keyOnly = sign(spki);\nconsole.log('CA signs SPKI only -> forged cert still verifies: ' + ok(spki, keyOnly));",
+      "codeLang": "javascript",
+      "tips": [
+        "证书是字节串：改任何字段都要重新签名，改 SAN 不是改配置。",
+        "钉扎要钉到 CA 或至少留备用 pin；只钉叶证书会在续期那天全量失联。",
+        "RSA-2048 的签名固定 256 字节，与摘要长度无关；ECDSA P-256 只有 70 字节上下（69~72）。"
+      ],
+      "pitfalls": [
+        "把证书当文本编辑：改 1 字节 SAN 后长度不变、肉眼看不出来，验签直接 false。",
+        "为了联调加 rejectUnauthorized: false，上线忘了删——删掉的是整层签名校验。",
+        "以为签名算法写在证书里所以可以换：TBS 内外两处算法标识必须一致，否则验证方拒绝。"
+      ]
+    },
+    {
+      "title": "信任链是单向的：叶往上验，根靠「已经在那儿」成立",
+      "body": "**验签只认上一级的钥匙，所以链只能从叶往上走。** 本机实测矩阵：叶证书的签名用中间 CA 公钥验为 true，用根 CA 公钥验为 false；反过来，根证书的自签签名用中间公钥验也是 false。原因写在定义里——签名由 issuer 私钥产生，只有 issuer 的公钥能验。于是「链」不是一张可以任意方向遍历的图，而是一条单向授权关系：根到中间、中间到叶。客户端拿到服务器发来的叶与中间，从叶开始逐级向上验，直到某张证书的 issuer 与本地信任库里的某张根相同。\n\n**根证书不是被验证的，是被比对的。** 根是自签的（自己签自己），按链的逻辑它会一直要求「上一级」，链条到这里断掉。客户端此时做的是另一件事：把根证书的指纹与信任库里的条目比对，命中才算锚点。这解释了两件事。一、信任库是唯一的信任来源：浏览器、操作系统、Node 的 CA bundle、Java 的 cacerts 各有一份且互不同步，同一张证书在不同运行时里结论可以相反。二、链只是「把叶接到某个锚点」的一条路径，路径可以不止一条——交叉签名会让同一张中间证书有两条通往不同根的路，一条能到锚点、一条不能，选哪条取决于客户端的构建顺序与本地缓存。\n\n**密码学成立不等于链合法。** 本机实测：一张 pathLen=0 的中间 CA 再签一张下级 CA，签名验证是 true，但这条链必须被拒——pathLen 限制「这张 CA 下面还能有几级中间 CA」，0 就是只能签叶。同类约束还有 keyUsage（这张证书有没有签证书的资格）、EKU（能不能用于 TLS 服务器认证）、有效期包含关系（中间证书的有效期必须覆盖叶的有效期）。验签只回答「谁签的」，策略回答「允不允许这么用」，两层缺一不可，而报错信息经常只提第一层。\n\n**取舍在「谁有权当锚点」上反转。** 企业要在出口做 TLS 检查，就必须把自建根装进每台终端；装完之后，那台机器上所有 HTTPS 都归这张根管，包括网银——安全性从「PKI 保证」降级为「企业运维保证」。另一个反转是短链偏好：每多一级中间 CA，握手多 256 字节签名和一次验签，但少一级就少一次「中间证书有没有随叶下发」的事故机会。多数公开站点选三级，是因为根不能直接签叶——根私钥在离线 HSM 里，日常签发必须由中间 CA 代劳。\n\n**最常见的生产事故是「只发叶证书」。** 服务器只配叶证书、没带中间证书时，桌面浏览器会顺着证书里的 AIA 扩展去把中间证书抓回来，所以本机测一切正常；Android 旧版本、Java 客户端、部分 curl/openssl 组合不会抓，直接报 `UNABLE_TO_VERIFY_LEAF_SIGNATURE` 或 `unable to get local issuer certificate`。第二个坑是根证书过期：根也是证书、也有 notAfter，DST Root CA X3 在 2021-09-30 到期，把一批只认它的老 Android 设备整批打挂。第三个坑是把 pathLen 当可选扩展——不写就是不限层级，一张中间 CA 私钥泄漏就能无限往下签。为什么容易发生：本地测试用的是系统信任库，它恰好带着中间证书，而线上客户端没有——测试环境的信任库比生产更全，是这类事故的固定成因。",
+      "code": "// MODEL ONLY: 三个 RSA-2048 密钥当 Root / Intermediate / Leaf，逐级签 TBS。\n// MEASURED (node v24.14.0)：3 级链共 768 B 签名（每级 256 B）；叶证书用根公钥验\n// 是 false；把根证书的签名拿去用中间公钥验也是 false——验签只认「上一级的钥匙」。\nconst crypto = require('crypto');\nconst mk = () => crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });\nconst spki = (k) => k.publicKey.export({ type: 'spki', format: 'der' });\nconst sign = (b, k) => crypto.sign('sha256', b, k.privateKey);\nconst ok = (b, s, k) => crypto.verify('sha256', b, k.publicKey, s);\nconst tbs = (subj, iss, ca, pathLen, k) => Buffer.from(\n  ['v3', subj, iss, 'ca=' + ca, 'pathLen=' + pathLen, spki(k).toString('hex')].join('|'), 'utf8');\n\nconst root = mk(), inter = mk(), leaf = mk();\nconst rootT = tbs('CN=Root X1', 'CN=Root X1', true, 1, root);       // 自签\nconst intT = tbs('CN=Int R3', 'CN=Root X1', true, 0, inter);\nconst leafT = tbs('CN=shop.example', 'CN=Int R3', false, -1, leaf);\nconst rootSig = sign(rootT, root);\nconst intSig = sign(intT, root);\nconst leafSig = sign(leafT, inter);\n\nconsole.log('depth 3 | signatures ' + (rootSig.length + intSig.length + leafSig.length) + ' B');\nconsole.log('root self-signed, verified by itself: ' + ok(rootT, rootSig, root));\nconsole.log('leaf verified by Inter: ' + ok(leafT, leafSig, inter)\n  + ' | leaf verified by Root: ' + ok(leafT, leafSig, root));\nconsole.log('Int verified by Root: ' + ok(intT, intSig, root)\n  + ' | Int sig verified by Leaf key: ' + ok(intT, intSig, leaf));\n\n// pathLen=0 的中间 CA 再签一张 CA：签名成立，链仍然不成立\nconst sub = mk();\nconst subT = tbs('CN=Sub CA', 'CN=Int R3', true, 0, sub);\nconsole.log('pathLen=0 issues Sub CA: signature ' + ok(subT, sign(subT, inter), inter)\n  + ' | allowed intermediate levels below = 0 -> reject');",
+      "codeLang": "javascript",
+      "tips": [
+        "服务器发「叶 + 全部中间」，根不发；根在客户端本地。",
+        "验签回答「谁签的」，策略回答「允不允许这么用」：pathLen、keyUsage、EKU、有效期包含关系都要单独查。",
+        "自建 CA 的中间证书要设 pathLen，不写就是不限层级。"
+      ],
+      "pitfalls": [
+        "只部署叶证书：本机 curl 能过（系统库里有中间），Android 或 Java 客户端直接 UNABLE_TO_VERIFY_LEAF_SIGNATURE。",
+        "以为根证书永不过期：根也有 notAfter，过期那天所有依赖它的链一起断。",
+        "把信任库当「装了就行」：不同运行时各有一份，同一张证书在 Node 与系统 curl 上结论可能相反。"
+      ]
+    },
+    {
+      "title": "吊销是事后撤销：CRL 拼新鲜度，OCSP 拼可用性",
+      "body": "**吊销要解决的是「证书还有效，但不能再信了」。** 私钥泄漏、误签、域名易主，这三种情况下证书本身没有任何字段是错的：SAN 对、时间对、链也对，唯一变化的是「它不该再被接受」。这个信号不可能写进证书（证书已被签名，改不了），只能外挂一条通道。没有这条通道，一张泄漏的叶证书在 notAfter 之前一直可用，而叶证书的常见寿命是 90 天。\n\n**两条通道的字节账完全不同。** CRL 是「全量列表」：90 天签发 20 万张、1.2% 被吊销，就是 2400 条，按每条 8 字节（4 字节序列号加 4 字节吊销时间）估，总计 19200 字节，gzip 后仍有 13561 字节（70.6%）——序列号是随机的，几乎压不动，所以 CRL 体积随吊销量线性涨，与「还有多少证书活着」无关。OCSP 是「单张查询」：一条响应 277 字节，其中 256 字节是签名。按字节算，70 次握手才等于一份 CRL；一个客户端每天 50 次握手、CRL 每 7 天更新一次，OCSP 要 96950 字节，是 CRL 的 5 倍。\n\n**两种通道的失效方式不一样，这才是取舍的关键。** CRL 的弱点是新鲜度：`nextUpdate` 决定这张列表能用多久，7 天的 CRL 意味着「今天吊销，最多 7 天后才全网生效」，占 90 天寿命的 7.8%；攻击者拿到私钥后，这 7 天就是完整可用的窗口。OCSP 的弱点是可用性：查询要一次网络往返，查不到时怎么办是策略问题——soft-fail 放行、hard-fail 拒绝。实测判定表很直白：responder 不可达加 soft-fail 时，revoked 退化成 unknown 然后放行，也就是攻击者只要让客户端连不上 responder（改 DNS、丢包、超时），1.2% 已吊销的证书全部复活；换 hard-fail，则 responder 一挂全站不可访问。\n\n**反转点在「证书寿命」上。** 如果证书只活 7 天，吊销的最大窗口就是 7 天，CRL 与 OCSP 的价值一起下降；行业正把默认寿命从 398 天压到 90 天并继续往下压，逻辑就是用「频繁重签」换「更短的撤销窗口」。另一个反转是 stapling：把 OCSP 响应放到服务器上、握手时一起发（`must-staple` 扩展强制要求），客户端不再直连 responder——既省一次往返、又不泄露用户在访问谁，代价是服务器必须定时刷新这份响应，忘了刷新就从「省一次查询」变成「全站握手失败」。\n\n**真实错误集中在「unknown 当 good」和「缓存过期继续用」。** 形态一：客户端把 OCSP 连接超时、DNS 失败、HTTP 500 统统按「没查到问题」处理，这正是 soft-fail 被利用的入口；形态二：CRL 的 `nextUpdate` 已经过期，客户端还拿本地缓存判「未吊销」，等于把新鲜度窗口无限延长；形态三：只吊销叶证书，忘了那张被泄漏私钥的中间 CA 签出的所有证书——中间 CA 一泄漏，它签过的每一张都要重签或吊销。为什么容易发生：soft-fail 是多数 HTTP 客户端库的默认行为，「查不到就不阻断」看起来更稳，只有在攻击者主动断网时才暴露。",
+      "code": "// MODEL ONLY: 90 天签发 20 万张、1.2% 被吊销，序列号用固定种子的伪随机数，保证\n// 每次运行数字一致。MEASURED (node v24.14.0)：2400 条 CRL 条目 19200 B，gzip 后\n// 13561 B（70.6%，随机序列号压不动）；一条 OCSP 响应 277 B；70 次握手 = 一份 CRL。\nconst crypto = require('crypto');\nconst zlib = require('zlib');\nconst mulberry32 = (a) => () => {\n  a = (a + 0x6D2B79F5) | 0;\n  let t = Math.imul(a ^ (a >>> 15), 1 | a);\n  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;\n  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;\n};\nconst ISSUED = 200000, REVOKED = 2400;\nconst rnd = mulberry32(20261202);\nconst seen = new Set();\nwhile (seen.size < REVOKED) seen.add(1 + Math.floor(rnd() * ISSUED));\nconst serials = [...seen];\nconst crl = Buffer.alloc(REVOKED * 8);            // 4 B 序列号 + 4 B 吊销时间\nserials.forEach((s, i) => { crl.writeUInt32BE(s, i * 8); crl.writeUInt32BE(1970000000 + i, i * 8 + 4); });\nconst gz = zlib.gzipSync(crl, { level: 6 });\nconsole.log('CRL entries ' + REVOKED + ' | raw ' + crl.length + ' B | gzip ' + gz.length\n  + ' B (' + (100 * gz.length / crl.length).toFixed(1) + '%)');\n\nconst { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });\nconst body = Buffer.alloc(21);\nbody.writeUInt8(0, 0);                            // 0 = good\nbody.writeUInt32BE(serials[0], 1);\nbody.write('20261202000000Z', 5);\nbody.write('20261203000000Z', 13);\nconst sig = crypto.sign('sha256', body, privateKey);\nconsole.log('OCSP response ' + (body.length + sig.length) + ' B | verify '\n  + crypto.verify('sha256', body, publicKey, sig));\nconsole.log('crossover ' + Math.ceil(crl.length / (body.length + sig.length)) + ' handshakes = one CRL');\nconsole.log('50 handshakes/day x 7 days = ' + (50 * 7 * (body.length + sig.length)) + ' B OCSP vs ' + crl.length + ' B CRL');\n\nconst decide = (reachable, policy) => (reachable ? 'revoked -> reject'\n  : (policy === 'soft-fail' ? 'unknown -> accept' : 'unknown -> reject'));\nconsole.log('soft-fail, responder down: ' + decide(false, 'soft-fail')\n  + ' | hard-fail: ' + decide(false, 'hard-fail'));\nconsole.log('blocking the responder revives ' + REVOKED + '/' + ISSUED + ' = '\n  + (100 * REVOKED / ISSUED).toFixed(1) + '% of revoked certs');",
+      "codeLang": "javascript",
+      "tips": [
+        "吊销查询有三种结局：good、revoked、unknown；unknown 不能当 good。",
+        "CRL 的 nextUpdate 是新鲜度上限，不是「多久查一次」。",
+        "OCSP stapling 把查询搬到服务器：客户端省一次往返，也不泄露访问目标。"
+      ],
+      "pitfalls": [
+        "把 OCSP 超时、连接失败当「证书没问题」：soft-fail 的攻击入口就在这里。",
+        "CRL 缓存过期还继续用：等于把 7 天的撤销窗口无限延长。",
+        "只吊销叶证书，忘了中间 CA 私钥泄漏时它签过的全部证书。"
+      ]
+    },
+    {
+      "title": "CT 日志挡的是偷偷签发，挡不住签错；四关判定是短路求值",
+      "body": "**CT 解决的是「CA 偷偷签了一张你不知道的证书」。** 机制是一棵公开的 Merkle 树：CA 在签发前把证书哈希提交给日志，日志返回一个 SCT（Signed Certificate Timestamp），内容是「版本、logId、时间戳、cert hash」这四段的签名。本机实测尺寸：cert hash 32 字节、logId 32 字节、P-256 的 SCT 签名 69~72 字节（DER 可变长，20 次签名实测），两个 SCT 编码进证书约 233 字节——相比三级链 768 字节的签名，这笔开销不到三分之一。\n\n**它挡的是「隐藏」，不是「错误」。** 实测：一张 SAN 写成 `bank.example`、签发对象却是攻击者的误签证书，只要提交过日志，两个 SCT 都能验签通过。CT 不判断证书该不该发，它只保证「这张证书在某时刻被某个日志收录过」，于是域名所有者可以自己去日志里搜「有没有人给我发过证书」。检测窗口由日志的 MMD（maximum merge delay）决定：24 小时等于 86400 秒，占 90 天寿命的 1/90。浏览器要求证书携带多个来自不同日志的 SCT，是为了让「只腐化一个日志」不足以把一张证书藏起来。\n\n**一次握手要过的关不止一道，顺序是先本地后网络。** 名称匹配（SAN 与 CN）是本地字符串比对，0 字节流量；有效期是两次时间比较；链是 3 次 RSA 验签、768 字节签名；吊销是一次网络往返（OCSP 277 字节加一个 RTT）。短路求值因此很自然：名称不对就没必要验链，链断了就没必要查吊销，被吊销了就没必要再看 CT——任一关失败立即告警并停止，后面的检查一次都不执行。动画里第 8 帧就是这个场景：OCSP 回 revoked，CT 那一行显示「未执行」。\n\n**反转点：私有 CA 不需要 CT，短寿命证书让 CT 的滞后变得可接受。** 内网自建 CA 签的证书不会进公共日志，也没有「公众可审计」这个需求，硬上 CT 只会多一条运维链路。反过来，公开 CA 的误签代价是全网下架，所以必须有多方日志加监控。另一个反转是「CT 监控能不能自动止损」：它只能发现，撤销仍然要人或 ACME 的吊销接口去做，还要等 CRL/OCSP 传播——发现与止损之间，隔着上一节那 7 天。\n\n**真实错误有三个。** 第一种最普遍：把 CT 当防误签闸门，以为上了日志就不会签错——CT 之后误签照样发生，只是被更快发现。第二种在日志退役时集中爆发：证书里的 SCT 来自一个已被浏览器移除的日志，链完全正确却报 CT 策略错误。第三种是把四关当一关：一张证书可能链对、时间也对，但 EKU 不含 serverAuth，或者 SAN 里根本没有你访问的那个名字。为什么容易发生：「链验过」是四关里唯一会明确报错的一关，其余三关的失败经常被上层应用吞掉，团队于是以为链对就没事。",
+      "code": "// MODEL ONLY: SCT = 日志用私钥对「版本|logId|时间戳|cert hash」的签名。\n// MEASURED (node v24.14.0)：cert hash 32 B、logId 32 B、SCT 签名 69~72 B（P-256 DER\n// 可变长，20 次实测）；2 个 SCT 编码后约 233 B；误签证书的 SCT 一样验签通过。\nconst crypto = require('crypto');\nconst sha = (b) => crypto.createHash('sha256').update(b).digest();\nconst cert = Buffer.from('MODEL cert CN=shop.example SAN=shop.example serial=4097');\nconst certHash = sha(cert);\nconst mkLog = () => {\n  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });\n  return { privateKey, publicKey, logId: sha(publicKey.export({ type: 'spki', format: 'der' })) };\n};\nconst logs = [mkLog(), mkLog()];\nconst TS = 1796000000000n;\nconst sctInput = (l, hash) => Buffer.concat([\n  Buffer.from([0, 0]), l.logId, Buffer.from(TS.toString(16).padStart(16, '0'), 'hex'), hash,\n]);\nconst sct = (l, hash) => crypto.sign('sha256', sctInput(l, hash), l.privateKey);\nconst check = (l, hash) => crypto.verify('sha256', sctInput(l, hash), l.publicKey, sct(l, hash));\n\nconst scts = logs.map((l) => sct(l, certHash));\nconsole.log('cert hash ' + certHash.length + ' B | logId ' + logs[0].logId.length + ' B');\nconsole.log('SCT sig ' + scts.map((s) => s.length).join('/') + ' B (DER, variable length)');\nconst lens = []; for (let i = 0; i < 20; i++) lens.push(sct(logs[0], certHash).length);\nconsole.log('20 signings ' + Math.min(...lens) + '~' + Math.max(...lens) + ' B');\nconst enc = scts.map((s) => 2 + 1 + 32 + 8 + 2 + s.length);   // 长度|版本|logId|时间|扩展\nconsole.log('SCT list ' + (2 + enc.reduce((a, b) => a + b, 0)) + ' B for ' + scts.length + ' logs');\n\nconst rogue = sha(Buffer.from('MODEL cert CN=bank.example issued to attacker'));\nconsole.log('mis-issued cert, both SCTs valid: ' + logs.every((l) => check(l, rogue)));\nconsole.log('MMD 24 h = 86400 s of detection lag; 90 d cert = 7776000 s');",
+      "codeLang": "javascript",
+      "tips": [
+        "SCT 是日志的签名：证明「某时刻被某日志收录」，不证明「这张证书该发」。",
+        "四关顺序先本地后网络：名称与时间不花流量，吊销要一次往返。",
+        "CT 提供可发现性，止损靠吊销加短寿命，两者缺一都只是「知道了」。"
+      ],
+      "pitfalls": [
+        "把 CT 当防误签闸门：误签证书照样拿到合法 SCT。",
+        "只配一个日志的 SCT：日志退役后证书突然不被信任。",
+        "以为链对就一定能握手：EKU、SAN、时间、吊销任一项都能单独否决。"
+      ]
+    }
+  ]
+}

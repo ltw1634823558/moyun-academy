@@ -1,0 +1,84 @@
+{
+  "kp_id": "D8.2.1.004",
+  "sections": [
+    {
+      "title": "概念：数字签名是什么、由哪几部分组成",
+      "body": "**它解决什么问题：让接收方在没有见证人的情况下判定「这段字节是谁写的、有没有被改」。** 一条 `payment 100 CNY to bob` 的报文离开发送方之后要过 TLS、网关、队列、日志、备份五道手，TLS 只保护一段连接，报文落进队列那一刻密文已经剥掉，之后谁改一个字符都和原件长得一模一样。消息认证码（HMAC）能补完整性，但它要求验方与签方共享同一把密钥：bob 的密钥和 alice 完全相同，bob 自己也能造出「alice 发的 100 元」，出了纠纷没有第三方能裁决。数字签名把「能生成」与「能验证」拆成两把钥匙——私钥只有 alice 有，公钥可以挂在官网给所有人，于是 bob 能验、法官也能验，而 bob 造不出来。可判定的后果很直接：没有它，报文里一个数字被改，你要么全信要么全不信；有它，改一个字节验签就返回 false，而验一份真签名只要 0.821 ms。\n\n**最小构成是四件，缺一件这套东西就不成立。** 第一件是密钥对：RSA-2048 私钥签、公钥验，签名值恒定 256 字节，与消息多长毫无关系；换成 ECDSA P-256，签名降到 64 字节左右，代价是对随机数的要求严到「重用一次就泄露私钥」。第二件是摘要函数：把任意长度压成定长，SHA-256 出 32 字节、SHA-512 出 64 字节，因为一次 RSA 运算只能吞 245 字节（256 减去 11 字节填充，第 246 字节直接报 `data too large for key size`）。第三件是签名算法：把「摘要 + 私钥」变成签名值，RSASSA-PSS 会掺随机盐，同一条消息签两次得到两串不同字节，却都验得过。第四件是验证策略——公钥从哪来、算法怎么定、时间怎么算、撤销名单查不查。前三件是数学，第四件是工程，事故几乎全出在第四件。\n\n**边界要划在三处。** 一、签名**不提供机密性**：签名后的报文正文仍是明文，本机实测 22 字节的报文签完，22 字节原样躺在 256 字节签名旁边，一共 278 字节。二、签名**不等于 HMAC**：HMAC 的验证方持同一把密钥，因此不能对外证明什么；签名谁都能验，因此可以把证据转移给第三方。三、签名**不等于「用私钥加密」**：教科书 RSA 的私钥运算有乘法同态，拿到两段合法签名就能拼出第三段，标准做法是 PSS 这类带随机化的填充，而不是裸模幂。\n\n**一个最小例子。** alice 发 22 字节的 `payment 100 CNY to bob`：先 SHA-256 得到 32 字节摘要，再用 RSA-2048 私钥做成 256 字节签名，报文变成 22 + 256 = 278 字节。bob 手里只有 alice 公开的 451 字节 PEM 公钥，重算摘要、用公钥验签，0.821 ms 返回 true；把 `100` 改成 `900`，摘要从第一个字节起就变，验签立刻 false，而且 bob 用自己手上的任何东西都伪造不出一份新的 true。",
+      "tips": [
+        "私钥签、公钥验；公钥是要发出去的，公开不等于泄露。",
+        "签名值长度只跟密钥位数走：RSA-2048 恒定 256 字节，与消息多长无关。",
+        "签名不提供机密性，正文仍是明文，要保密得另外加密。",
+        "第四个部件是验证策略：公钥从哪来、算法怎么定、时间与撤销怎么查。"
+      ],
+      "pitfalls": [
+        "以为签了名就顺带保密——实测 22 字节正文签完还是 22 字节明文躺在签名旁边。",
+        "以为 HMAC 也能对外证明来源——验方持同一把密钥，他自己就能造一份。",
+        "以为验签通过就等于「这个人可信」——身份取决于公钥从哪条路送到你手上。"
+      ]
+    },
+    {
+      "title": "签名先摘要：一把 RSA-2048 的嘴只有 245 字节，代价全压在哈希上",
+      "body": "RSA 签名本质是一次模幂：输入被当成一个小于 n 的大整数，n 是 2048 位也就是 256 字节。PKCS#1 v1.5 还要在头部塞 11 字节填充标记，于是能直接签的上限是 245 字节，第 246 字节就抛 `data too large for key size`（本机实测）。1 MiB 的日志要签，不摘要就得先想办法塞进 245 字节——塞不进去。所以「先摘要」不是性能优化，是前提。\n\n摘要把长度抹平：1 MiB 输入经 SHA-256 出 32 字节、经 SHA-512 出 64 字节，签名算法随后只跟这 32 或 64 字节打交道。实测签 1 MiB 用 1.40 ms，签一枚已经算好的 32 字节摘要用 0.68 ms，差的 0.72 ms 就是哈希 1 MiB 的成本；而签名值长度一点没变，1 MiB 与 2 字节的报文都是 256 字节。这就是 JWT 第三段长度固定、证书里签名定长的原因：长度只跟密钥走，跟内容无关。\n\n**代价一：碰撞从「不可能」变成「要保证到哪一年」。** 签名的全部效力建立在「两份不同内容不会得到同一个摘要」上。一旦碰撞可行，同一串签名对两份内容同时成立，签名就从「这份文件」退化成「这一类文件」。MD5 与 SHA-1 已经出局，SHA-256 目前还在用；选哈希等于给签名定了一个有效寿命，而签名本身没有寿命（那是最后一节的事）。\n\n**代价二：摘要覆盖的是字节序列，不是字段。** 本机实测：`{\"to\":\"bob\",\"amount\":100}` 与 `{\"amount\":100,\"to\":\"bob\"}` 都是 25 字节、字段完全一样，键序一换摘要就不同，拿第一份的签名去验第二份直接 false。这不是缺陷而是定义：签名保护「你签的那串字节」。工程上只有两条路——先规范化（JCS、XML C14N、确定性 protobuf），或者把原始字节原样透传（JWS 走的就是这条：验签用 base64url 原文，绝不重新序列化）。\n\n**取舍什么时候反转。** 消息短于 245 字节时确实可以不摘要直接签，但验签方仍要被告知算法才能还原语义，而且裸 RSA 有同态与填充攻击面，标准库一律要求先哈希。另一头，如果只是两个进程共享密钥、不需要对外举证，HMAC-SHA256 更快也更短（固定 32 字节），根本不必上非对称。判断标准只有一条：**证据要不要交给第三方**。",
+      "code": "// node v24, RSA-2048, SHA-256. Measured on this machine: a 2048-bit pair takes 28 ms,\n// sign(1 MiB) 1.53 ms, sign(32 B digest) 0.68 ms, verify 0.773 ms, raw block cap 245 B.\nconst crypto = require('node:crypto');\nconst { performance } = require('node:perf_hooks');\n\nconst t0 = performance.now();\nconst { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });\nconst keygenMs = performance.now() - t0;\n\n// 1) One RSA-2048 block is 256 bytes; PKCS#1 v1.5 padding eats 11 of them.\nconst LIMIT = 245;\ncrypto.privateEncrypt(privateKey, Buffer.alloc(LIMIT)); // fits\nlet over = 'no error';\ntry {\n  crypto.privateEncrypt(privateKey, Buffer.alloc(LIMIT + 1));\n} catch (e) {\n  over = e.message;\n}\n\n// 2) 1 MiB payload: hash once, sign the 32-byte digest.\nconst big = crypto.randomBytes(1024 * 1024);\nconst digest = crypto.createHash('sha256').update(big).digest();\nconst bench = (fn, n) => { const s = performance.now(); for (let i = 0; i < n; i++) fn(); return (performance.now() - s) / n; };\nconst sigBig = crypto.sign('sha256', big, privateKey);\nconst sigTiny = crypto.sign('sha256', Buffer.from('hi'), privateKey);\nconst signBigMs = bench(() => crypto.sign('sha256', big, privateKey), 5);\nconst signDigestMs = bench(() => crypto.sign('sha256', digest, privateKey), 5);\nconst verifyMs = bench(() => crypto.verify('sha256', big, publicKey, sigBig), 20);\n\n// 3) Signature length follows the KEY, never the payload.\nconsole.log('[keygen] 2048-bit pair in ' + keygenMs.toFixed(0) + ' ms');\nconsole.log('[raw] 245 B fits, 246 B -> ' + over);\nconsole.log('[hash] 1 MiB -> sha256 ' + digest.length + ' B, sha512 ' + crypto.createHash('sha512').update(big).digest().length + ' B');\nconsole.log('[size] sig(1 MiB)=' + sigBig.length + ' B, sig(2 B)=' + sigTiny.length + ' B');\nconsole.log('[time] sign 1 MiB ' + signBigMs.toFixed(2) + ' ms vs sign 32 B digest ' + signDigestMs.toFixed(2) + ' ms');\nconsole.log('[time] verify ' + verifyMs.toFixed(3) + ' ms');\n\n// 4) The digest covers BYTES, not fields: same object, other key order, other digest.\nconst one = Buffer.from(JSON.stringify({ to: 'bob', amount: 100 }));\nconst two = Buffer.from(JSON.stringify({ amount: 100, to: 'bob' }));\nconst sigOne = crypto.sign('sha256', one, privateKey);\nconsole.log('[canon] key order swapped, same fields: verify(sigA on B) = '\n  + crypto.verify('sha256', two, publicKey, sigOne) + ' (' + one.length + ' B vs ' + two.length + ' B)');",
+      "codeLang": "javascript",
+      "tips": [
+        "先摘要再签名不是性能优化，是 RSA 单块 245 字节上限逼出来的前提。",
+        "摘要算法决定签名能活多久：MD5、SHA-1 已出局，SHA-256 是当下默认。",
+        "签名覆盖字节序列而不是字段，验签前别 parse 再 stringify。"
+      ],
+      "pitfalls": [
+        "给 1 MiB 的归档文件预留 1 MiB 的签名字段——实测 1 MiB 与 2 字节的签名都是 256 字节。",
+        "验签中间件为了打日志先 JSON.parse 再 stringify，键序一变摘要全变，实测直接 false。",
+        "拿 MD5/SHA-1 给长期存档签名，碰撞一出现，同一串签名对两份内容同时成立。"
+      ]
+    },
+    {
+      "title": "验签只证明私钥在谁手里，不证明那个人是谁：算法必须钉在密钥上",
+      "body": "验签的输入只有三样：消息、签名、公钥；输出是一句「持有这把私钥的人签过这串字节」。它不回答「这个人是谁」。身份来自公钥的分发路径：预置在 App 里的公钥（换要发版）、证书链（信任外包给 CA）、JWKS 端点（信任外包给一次 HTTPS）。三者都是「你信谁」的问题，不是密码学问题。\n\n攻击面就长在这条缝里。JWT 的头部是明文 base64url，里面写着 `alg`。如果验证方按头部选算法、又按 `kid` 从 JWKS 取密钥，取到的是一把公开的 RSA 公钥——本机实测 451 字节 PEM，任何人都能下载。攻击者把 `alg` 改成 `HS256`，把这段 PEM 字符串当 HMAC 密钥算一个 MAC，拼成 token 发过去；验证方读到 HS256，就用同一段 PEM 做 HMAC 比对。两边算的是同一个东西，于是通过。本机实测：信任头部的验证器 accepted = true，payload 里 `role: admin` 直接生效；把算法钉死成 RS256 的验证器 accepted = false。这就是 CVE-2015-9235 的形态，2015 年至今在各类 JWT 库里反复复活。\n\n防线挡住的正是「算法选择」这一步，而不是密码学本身：加载密钥时就把算法定死（JWKS 的 `kty` 是 RSA 就只接受 RS256/PS256），头部的 `alg` 只当注释看。代价是轮换要动配置：从 RS256 换到 ES256 必须同时换密钥类型和验证器，不能靠 token 自己声明——灵活性在这里就是攻击面。\n\n第二层代价在信任源上。证书链把身份判定外包给 CA，换来的是「CA 误签你也会信」：2011 年 DigiNotar 被入侵后签出 `*.google.com` 的证书，浏览器只能把整条根踢掉。OCSP 把「这张证书现在还有效吗」变成一次网络请求，断网时要么放行（fail-open）要么全断（fail-hard），两条路都有人骂。签名本身离线、可缓存、可归档，唯独「这把钥匙现在还算不算数」必须在线问人——这是签名与生俱来的外部依赖。",
+      "code": "// node v24. Shape of CVE-2015-9235: the verifier reads \"alg\" from the token header.\nconst crypto = require('node:crypto');\nconst { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });\nconst pubPem = publicKey.export({ type: 'spki', format: 'pem' });\nconst b64u = (x) => Buffer.from(x).toString('base64url');\n\nconst header = b64u(JSON.stringify({ alg: 'HS256', typ: 'JWT', kid: 'rsa-1' }));\nconst payload = b64u(JSON.stringify({ sub: 'alice', role: 'admin', iat: 1764700000 }));\nconst signingInput = header + '.' + payload;\n\n// The attacker has only the PUBLIC key, which the server publishes in its JWKS.\nconst mac = crypto.createHmac('sha256', pubPem).update(signingInput).digest('base64url');\nconst forged = signingInput + '.' + mac;\n\n// Verifier A: loads the key by kid (a public key) and trusts header.alg.\nfunction verifyTrustingHeader(token) {\n  const [h, p, s] = token.split('.');\n  const alg = JSON.parse(Buffer.from(h, 'base64url').toString()).alg;\n  if (alg === 'HS256') {\n    const want = crypto.createHmac('sha256', pubPem).update(h + '.' + p).digest('base64url');\n    return want === s;\n  }\n  return crypto.verify('sha256', Buffer.from(h + '.' + p), publicKey, Buffer.from(s, 'base64url'));\n}\n// Verifier B: the key type is fixed at load time, header.alg is cosmetic.\nfunction verifyPinned(token, alg) {\n  const [h, p, s] = token.split('.');\n  if (alg !== 'RS256') return false;\n  return crypto.verify('sha256', Buffer.from(h + '.' + p), publicKey, Buffer.from(s, 'base64url'));\n}\n\nconst legit = (() => {\n  const si = b64u(JSON.stringify({ alg: 'RS256', typ: 'JWT' })) + '.' + payload;\n  return si + '.' + crypto.sign('sha256', Buffer.from(si), privateKey).toString('base64url');\n})();\n\nconsole.log('[key] published public key: ' + pubPem.length + ' B, a string any client can copy');\nconsole.log('[forged] payload says role=' + JSON.parse(Buffer.from(payload, 'base64url')).role);\nconsole.log('[A] trust header.alg -> forged accepted: ' + verifyTrustingHeader(forged));\nconsole.log('[B] pinned RS256   -> forged accepted: ' + verifyPinned(forged, 'RS256'));\nconsole.log('[B] legit RS256    -> accepted: ' + verifyPinned(legit, 'RS256'));",
+      "codeLang": "javascript",
+      "tips": [
+        "算法钉在加载密钥那一处，token 头部的 alg 只当注释看。",
+        "公钥的分发路径决定「验签通过」代表谁：预置、证书链、JWKS 三种信任源。",
+        "签名可以离线缓存，唯独「这把钥匙现在还算不算数」必须在线查。"
+      ],
+      "pitfalls": [
+        "按 token 头部的 alg 选验证算法：实测用公开的 451 字节 PEM 当 HMAC 密钥就能伪造，验签返回 true。",
+        "把自签证书当信任根，等于自己给自己发身份证。",
+        "把 JWKS 当成身份源——它只证明密钥属于某个域名，不证明操作的人是谁。"
+      ]
+    },
+    {
+      "title": "签名与加密正交：先签后加与先加后签同为 562 字节，暴露的身份不同",
+      "body": "签名保的是「谁写的、有没有被改」，加密保的是「谁能看」，两件事互不蕴含：只签名，22 字节报文的明文就躺在签名旁边；只加密，任何人都能用公开的公钥加密一段假报文塞给你。要同时做到，就得两样都做，而顺序决定语义。\n\n本机实测两种顺序的线上字节完全一样：22 字节报文，AES-256-GCM 载荷加 RSA-OAEP 包密钥，先签后加是 306 + 256 = 562 字节，先加后签是 50 + 256 + 256 = 562 字节。差别不在长度，在「谁看得见签名」。\n\n**先签后加（sign-then-encrypt）：签名跟明文一起进密文。** 外人没有 bob 的私钥，既看不到明文也拿不到签名，能看到的签名字节是 0——发送者身份被一并藏起来。bob 打开后是 278 字节（22 明文 + 256 签名），验签 true。这条路的语义是匿名投递：匿名举报、匿名投票、匿名申诉。代价是「不可抵赖」只剩 bob 一个人能主张：bob 想向第三方证明「这是 alice 发的」，必须把明文和签名一起交出去，而这一交，匿名就没了；bob 不交，第三方永远验不了。\n\n**先加后签（encrypt-then-sign）：签名盖在密文上，留在外面。** 任何拿到公钥的人都能确认「alice 签过这串密文」，实测 true；而同一串签名拿去验明文是 false，说明它只对密文负责。语义是可审计转发：网关可以对自己没读过的内容签名（「我确实转发过这一段」），收件方事后能拿密文和签名找第三方对质。代价是身份泄露给全链路，而且签名者可以对一段自己解不开的密文签名——出事时他只能证明「我转过」，不能证明「我知道里面是什么」。\n\n取舍反转点很硬：要「发送者匿名但内容可验证」，只能先签后加；要「任何中间人都能验证来源」，只能先加后签。两者都拿不到「既匿名又可向第三方证明」——那是环签名、群签名的地盘，代价是签名长度随环成员数线性增长，验证也跟着变慢。选顺序之前先问一句：这份签名将来要拿给谁看。",
+      "code": "// node v24, RSA-2048 (OAEP key wrap) + AES-256-GCM + RSA-PSS. Measured here: both wires\n// are 562 B; the same signature rides inside the ciphertext in one and outside it in the other.\nconst crypto = require('node:crypto');\nconst alice = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });\nconst bob = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });\nconst msg = Buffer.from('payment 100 CNY to bob'); // 22 B\nconst OAEP = { key: bob.publicKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING };\n\nfunction seal(plain) {\n  const key = crypto.randomBytes(32);\n  const iv = crypto.randomBytes(12);\n  const c = crypto.createCipheriv('aes-256-gcm', key, iv);\n  const body = Buffer.concat([c.update(plain), c.final()]);\n  return { ct: Buffer.concat([iv, body, c.getAuthTag()]), wrapped: crypto.publicEncrypt(OAEP, key) };\n}\nfunction open(pack) {\n  const key = crypto.privateDecrypt({ key: bob.privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING }, pack.wrapped);\n  const d = crypto.createDecipheriv('aes-256-gcm', key, pack.ct.subarray(0, 12));\n  d.setAuthTag(pack.ct.subarray(pack.ct.length - 16));\n  return Buffer.concat([d.update(pack.ct.subarray(12, pack.ct.length - 16)), d.final()]);\n}\nfunction signThenEncrypt(m) {\n  const sig = crypto.sign('sha256', m, alice.privateKey);\n  return { ...seal(Buffer.concat([m, sig])), sig }; // sig never leaves the ciphertext\n}\nfunction encryptThenSign(m) {\n  const p = seal(m);\n  return { ...p, sig: crypto.sign('sha256', p.ct, alice.privateKey) };\n}\n\nconst ste = signThenEncrypt(msg);\nconst ets = encryptThenSign(msg);\nconst opened = open(ste);\nconsole.log('[wire] sign-then-encrypt ' + (ste.ct.length + ste.wrapped.length) + ' B, encrypt-then-sign '\n  + (ets.ct.length + ets.sig.length + ets.wrapped.length) + ' B');\nconsole.log('[ste] bob opens ' + opened.length + ' B and verifies alice: '\n  + crypto.verify('sha256', msg, alice.publicKey, opened.subarray(msg.length)));\nconsole.log('[ste] sig bytes an outsider can see: 0 (no bob key -> no plaintext, no sig)');\nconsole.log('[ets] outsider verifies alice over the ciphertext: ' + crypto.verify('sha256', ets.ct, alice.publicKey, ets.sig));\nconsole.log('[ets] that same sig against the plaintext: ' + crypto.verify('sha256', msg, alice.publicKey, ets.sig));",
+      "codeLang": "javascript",
+      "tips": [
+        "签名保来源与完整性，加密保机密性，两件事互不蕴含，缺一就得补另一件。",
+        "先签后加把签名藏进密文，身份随内容一起匿名；先加后签把签名留在外面，全链路可验。",
+        "两种顺序线上字节可以完全相同（实测都是 562 B），别用长度判断安全性。"
+      ],
+      "pitfalls": [
+        "以为加密了就自带来源认证——任何人都能用公开的公钥加密一段假报文。",
+        "以为签了名就保密——22 字节正文在任何组合里都还是明文。",
+        "要求发送者匿名却选了先加后签，方向一开始就反了。"
+      ]
+    },
+    {
+      "title": "签名没有时钟：不记 nonce 的验证器，同一串字节能过 100 次",
+      "body": "签名是对字节的纯函数：同样的消息、同样的私钥，验签永远 true，不管过了一秒还是一年，也不管这是第几次。它没有时间、没有次数、没有状态，这三样都得验证方自己补。\n\n本机实测四种验证器对同一枚 token 连喂 100 次：不校验时间也不记 nonce，100/100 全过——攻击者抓一次包，就能把「转账 100 元」重放一百次；只加 60 秒时间窗，窗口内仍然 100/100，只是把重放挤进 60 秒里；时间窗加一次性 nonce，1/100（第一次过，后 99 次判 replay）；token 在 61 秒前签发，0/100（判 expired）。三个数字说明一件事：时间窗限制的是「多久之内能重放」，nonce 才把次数压到 1。\n\nnonce 的代价是状态。要做到「用过即作废」，验证方必须记住所有见过的 nonce，100 万条约 36 字节的键就是 36 MB，还得有过期清理与多实例共享（Redis 或数据库唯一索引）。不想存状态，就换单调序号：每个发送方一个计数器，验方只记「见过的最大序号」，代价是乱序到达的报文会被误拒，于是又得留一个滑动窗口，窗口大小就是允许的乱序深度。\n\n撤销是另一个必须外挂的件。签名在密钥泄露之后依然成立：本机实测，把 payload 从 100 改成 900 重新签发，旧签名验不过，但用泄露的私钥签出的新报文会全部通过，直到某个名单把它踢掉。CRL/OCSP 的刷新周期就是攻击窗口——24 小时刷新一次，最坏 86400 秒内的伪造都算「合法」。要缩短这个窗口只能缩短密钥寿命（短期证书、每日轮换的签名密钥），代价是签发侧要配一整套自动轮换与分发。\n\n**三个真会犯的错误。坑一：只验签，不记 nonce 也不校验时间。** 形态是「验签通过就发货」，实测同一枚 token 100/100 重放成功。为什么容易犯：单元测试只覆盖「合法签名通过、非法签名拒绝」，从来没人写第二条「同一份合法签名再来一次」。**坑二：把公钥当 HMAC 密钥用，算法跟随头部。** 实测伪造 token 被接受，payload 里的 `role: admin` 直接生效。为什么容易犯：JWKS 本来就是公开给所有人下载的，「按 kid 取密钥」在代码里看起来完全合理。**坑三：验签前先反序列化再重新序列化。** 中间件为了打日志先 parse 一遍、再 stringify，键序、空格、数字格式全变了；实测同样字段、同样 25 字节的两份 JSON，换序后验签 false。为什么容易犯：日志需求插在验签之前，签名原文从那一刻起就已经丢了。",
+      "code": "// node v24. A signature carries no clock: the verifier has to supply time and memory.\n// Measured here: 100 replays pass every check that omits a nonce, and stop at 1 with one.\nconst crypto = require('node:crypto');\nconst { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });\nconst WINDOW = 60; // seconds of tolerance\n\nfunction issue(payload, ts, nonce) {\n  const body = JSON.stringify({ payload, ts, nonce });\n  return { body, sig: crypto.sign('sha256', Buffer.from(body), privateKey) };\n}\n\nfunction makeVerifier(opts) {\n  const seen = new Set();\n  return function accept(tok, now) {\n    if (!crypto.verify('sha256', Buffer.from(tok.body), publicKey, tok.sig)) return 'bad-signature';\n    const { ts, nonce } = JSON.parse(tok.body);\n    if (opts.clock && now - ts > WINDOW) return 'expired';\n    if (opts.nonce) {\n      if (seen.has(nonce)) return 'replay';\n      seen.add(nonce);\n    }\n    return 'accepted';\n  };\n}\n\nconst T = 1764700000;\nconst tok = issue({ from: 'alice', to: 'bob', amount: 100 }, T, 'n-0001');\nconst variants = [\n  ['no clock, no nonce', { clock: false, nonce: false }, T + 3600],\n  ['clock only', { clock: true, nonce: false }, T + 30],\n  ['clock + nonce', { clock: true, nonce: true }, T + 30],\n  ['clock, token 61 s old', { clock: true, nonce: true }, T + 61],\n];\nfor (const [name, opts, now] of variants) {\n  const accept = makeVerifier(opts);\n  let ok = 0;\n  for (let i = 0; i < 100; i++) if (accept(tok, now) === 'accepted') ok++;\n  console.log('[100 replays] ' + name.padEnd(22) + ' accepted ' + String(ok).padStart(3) + '/100');\n}\nconst t1 = issue({ amount: 100 }, T, 'n-0001');\nconst t2 = issue({ amount: 900 }, T, 'n-0001');\nconsole.log('[payload] amount 100 -> 900, old sig still verifies: '\n  + crypto.verify('sha256', Buffer.from(t2.body), publicKey, t1.sig));\nconsole.log('[revoke] a leaked key keeps passing until a list drops it: up to ' + 24 * 3600 + ' s at a 24 h refresh');",
+      "codeLang": "javascript",
+      "tips": [
+        "签名没有时间、没有次数、没有状态，三样都要验证方补。",
+        "时间窗只限制重放的时间跨度，nonce 才把次数压到 1。",
+        "撤销只能靠 CRL/OCSP 或短周期密钥，刷新间隔就是攻击窗口。"
+      ],
+      "pitfalls": [
+        "验签通过就发货、不记 nonce：实测同一枚 token 连喂 100 次，100 次全过。",
+        "只加时间窗不加 nonce：60 秒窗口内照样 100/100 重放。",
+        "密钥泄露后只发新密钥不吊销旧的，旧签名继续有效直到名单刷新（最坏 86400 秒）。"
+      ]
+    }
+  ]
+}

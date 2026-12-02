@@ -1,0 +1,83 @@
+{
+ "kp_id": "D8.2.3.003",
+ "sections": [
+  {
+   "title": "概念：证书管理是什么、由哪几部分组成",
+   "body": "一台只跑 HTTPS 的机器上，证书是唯一会自己失效的配置：`nginx.conf`、防火墙规则、crontab 只要没人动就一直有效，证书到了 `notAfter` 那一刻自动变成废纸，不需要任何人操作。没有证书管理，后果能逐条判定：Let's Encrypt 的 90 天证书一过期，`curl` 退出码 60（`SSL certificate problem: certificate has expired`），Chrome 报 `NET::ERR_CERT_DATE_INVALID`，Java 客户端抛 `SSLHandshakeException`；而且它和「服务挂了」不同——80 端口通常还返回 301，健康检查是绿的，只有 443 的用户在报错。第二种后果更安静：私钥被拷到 web 目录、权限从 `0600` 落成 `0644`，这期间任何能读文件的进程都能冒充你的域名，而你这边一切正常、日志里一个字都没有。证书管理就是把「到期」和「泄漏」这两类只有时间才暴露的故障，变成有动作、有检查点、有人负责的流程。\n\n最小构成是五件东西，缺哪件都会在特定场景下失效。一是**私钥**，身份本体，唯一不能公开的字节；实测 EC P-256 的 PEM 是 241 字节、RSA-2048 是 1704 字节，它一旦离开宿主，换证书不解决问题。二是**证书正文**：`subject`、SAN 名字列表、`notBefore`/`notAfter`、公钥，加上 CA 用自己私钥对这段正文的签名；它是公开的，任何人握手都能拿到，实测 RSA-2048 的签名固定 256 字节、ECDSA P-256 在 70/71/72 三种长度间抖动。三是**证书链**：叶子 + 中间证书（服务端必须一起发）+ 根证书（客户端预置、不发送）；浏览器、JDK、Node 各带一份信任库，本机 Node v24 自带 144 张根。四是**私钥的存放与权限**：`0600`、属主是跑服务的账号、不进 git、不进镜像层、不放共享盘，再进一步是 KMS/HSM/agent 注入。五是**生命周期机制**：签发（ACME 自动或手工 CSR）、续期、重载、到期监控、吊销；前四项缺一项，90 天证书就撑不过一年。\n\n边界要划在四处。一、不等于 TLS 配置：cipher suite、TLS 1.3、HSTS、OCSP stapling 都是协议参数，改它们不会让一张过期证书重新可用；证书管理管的是「我是谁、有效期到哪天」。二、不等于密钥管理/KMS：KMS 管加密数据的长期主密钥与轮换策略，它可以把私钥托管起来，但不会替你续期、也不会替你重载进程。三、不等于证书透明日志（CT）监控：CT 回答「有没有别人给我的域名签过证书」，防的是误签与冒充，不防过期。四、不等于 JWT/OAuth token：token 也有到期时间，但由持有方自签、链不到任何预置根，泄漏了只影响一个 API 会话。一条判据：有第三方 CA 签名、有 `notAfter`、客户端要验到预置根——三条都满足才叫证书。\n\n最小例子：`shop.example.com` 只做一个站点。私钥一个文件（EC P-256，PEM 241 字节，`0600`）；叶子证书一张，SAN 里放 `shop.example.com` 与 `www.example.com` 两个名字；全链三层，服务端发叶子 + 中间，根 `ISRG Root X1` 在客户端预置。时间线这样走：2026-01-01T00:00:00Z 签发，`notAfter` 是 90 天后即 2026-04-01T00:00:00Z；系统在剩 30 天（2026-03-02T00:00:00Z）触发续期，新证书的 `notAfter` 变成 2026-05-31T00:00:00Z；续期窗口 30 天里每 6 小时跑一次 cron，一共 120 次机会。整套运维只有 5 个动作：申请、部署（私钥 + 全链）、续期、重载、监控到期。后面四节拆的就是这 5 个动作里最容易断的那几处。",
+   "tips": [
+    "一张证书里能直接读出 SAN、有效期、签发者：`openssl x509 -noout -text` 或 Node 的 `new X509Certificate(pem)` 都行，先读这三项再谈配置。",
+    "一张证书可以放多个名字（SAN），但只有一个 `subject`；现代客户端只看 SAN，`CN` 已经不参与匹配。",
+    "续期与重载是两个动作：前者改磁盘，后者改进程内存；缺一个都等于没续。"
+   ],
+   "pitfalls": [
+    "把「证书没过期」当成「HTTPS 没问题」：缺中间证书、私钥 644、SNI 配错都不体现在 `notAfter` 上。",
+    "以为证书和普通配置一样改完就生效：nginx 要 reload，reload 之后还要握手确认进程真的重读了。",
+    "用 `curl -k` 的输出来证明「客户端都能连」——`-k` 关掉的正是要验的东西。"
+   ]
+  },
+  {
+   "title": "证书可以重签，私钥不能：泄漏那天起，攻击者和你同时持有这个身份",
+   "body": "证书的正文和签名都是公开的：任何人只要对你的 443 发起一次握手，就能拿到整张证书、整条链、以及 CA 的签名。所以「证书泄漏」这句话没有意义——它本来就是公开的。真正需要保护的是私钥，因为身份是由「谁能对握手随机数签出正确签名」定义的，而不是由「谁手里有那张证书」定义的。这就是为什么证书可以随时免费重签（五分钟，不改变任何安全属性），私钥泄漏却没有回滚键。\n\n攻击面是这样形成的：私钥必须落在一个进程能读到的位置，而「能读到」和「别人也能读到」之间只差一个权限位。常见入口按出现频率排：私钥被重定向或编辑器另存写进 web 目录（新建文件按 umask 落地成 644）、私钥被提交进 git（git 只记录 100644/100755 两种模式，本机 `git ls-files -s` 实测就是 `100644`，检出时按 umask 落地成 644）、私钥被打进镜像层（`docker history` 能翻出中间层）、私钥进了 CI 变量或被 `set -x` 打进日志、备份 tar 被放到共享盘。\n\n防线挡的是「读文件」这一步：文件系统权限、属主、SELinux/AppArmor、KMS/HSM 托管、agent 注入（私钥不落磁盘）。挡不住的是「进程被攻破」——攻击者拿到的是进程内存里的私钥，任何文件权限都拦不住；这也是为什么私钥要越短命越好，以及为什么 90 天证书必须有吊销预案。\n\n代价是部署复杂度：私钥放 KMS 要网络和 IAM，放 HSM 有 QPS 与成本，agent 注入要改启动流程。单机自建时 `chmod 600` 就够；一旦上容器和多环境，权限靠 ACL 与 Secret 机制，`mode` 位本身不可靠——本机 Windows + MSYS 实测 `chmod 600` 之后 `stat -c %a` 仍报 644，MSYS 只把它映射成只读属性，真正生效的是 `icacls`。\n\n一个必须记住的实测结论：私钥泄漏后，用同一把私钥对握手随机数签名，仍然能被公开的那把公钥验过（本节代码输出 `true`）；你重新生成一对新密钥、重新签一张证书，只能让新证书对应新私钥，不能让旧私钥作废。作废旧私钥的唯一手段是吊销并让所有客户端知道——而那条链可靠不可靠，正是下一节的事。",
+   "code": "// 实测（node v24.14.0，本机）：RSA-2048 私钥 PEM 1704 字节、公钥 451 字节、签名恒为 256 字节；\n// EC P-256 私钥 PEM 241 字节、公钥 178 字节、签名在 70/71/72 三种长度间抖动（40 次签名采样）。\n// 证书正文改一个字符，verify 立刻 false——所以证书是可以重签的公开文件，私钥不是。\nconst crypto = require('node:crypto');\n\nconst body = { san: ['shop.example.com'], notAfter: '2026-04-01T00:00:00Z', serial: 4097 };\nconst bytes = Buffer.from(JSON.stringify(body), 'utf8');\n\nfunction keys(type) {\n  const opt = type === 'rsa' ? { modulusLength: 2048 } : { namedCurve: 'prime256v1' };\n  return crypto.generateKeyPairSync(type, opt);\n}\n\nfor (const type of ['rsa', 'ec']) {\n  const { publicKey, privateKey } = keys(type);\n  const sig = crypto.sign('sha256', bytes, privateKey);\n  const lens = new Set();\n  for (let i = 0; i < 40; i++) lens.add(crypto.sign('sha256', bytes, privateKey).length);\n  console.log(type + ' privPem=' + Buffer.byteLength(privateKey.export({ type: 'pkcs8', format: 'pem' }))\n    + 'B pubPem=' + Buffer.byteLength(publicKey.export({ type: 'spki', format: 'pem' }))\n    + 'B sig=' + sig.length + 'B lens=' + [...lens].sort((a, b) => a - b).join('/'));\n}\n\n// 证书 = 正文 + CA 私钥的签名，两样都是公开的；能被重签，正是它和私钥的根本区别\nconst ca = keys('ec');\nconst site = keys('ec');\nconst certBody = Buffer.from(JSON.stringify({ san: ['shop.example.com'], notAfter: '2026-04-01T00:00:00Z' }));\nconst certSig = crypto.sign('sha256', certBody, ca.privateKey);\nconsole.log('cert body+sig verifies with CA public key: '\n  + crypto.verify('sha256', certBody, ca.publicKey, certSig));\n\n// 私钥泄漏后，攻击者拿它签握手随机数；重新签一张证书不会让这把私钥失效\nconst nonce = crypto.randomBytes(32);\nconst forged = crypto.sign('sha256', nonce, site.privateKey);\nconst rotated = keys('ec');\nconst fresh = crypto.sign('sha256', nonce, rotated.privateKey);\nconsole.log('forged handshake verifies with the leaked pubkey: '\n  + crypto.verify('sha256', nonce, site.publicKey, forged));\nconsole.log('new keypair works: ' + crypto.verify('sha256', nonce, rotated.publicKey, fresh)\n  + ' | but the leaked keypair still signs: ' + crypto.verify('sha256', nonce, site.publicKey, forged));",
+   "codeLang": "javascript",
+   "tips": [
+    "`chmod 600` 只在 POSIX 文件系统上有效；Windows 上要靠 `icacls`，容器里靠 tmpfs 挂载的 Secret。",
+    "私钥 PEM 头是 `-----BEGIN PRIVATE KEY-----`（PKCS#8），`BEGIN RSA PRIVATE KEY` 是老格式，两种都不能进仓库。",
+    "轮换要连着换：只换私钥不换证书，等于换了钥匙没换锁。"
+   ],
+   "pitfalls": [
+    "私钥提交进 git 后只删文件不删历史：`git log -p` 里还在，fork 与 clone 早就带走了。",
+    "用 `cat key.pem > web/key.pem` 或编辑器另存把私钥写进 web 目录：新建文件按 umask 落地成 644，实测形态就是 `-rw-r--r--`。",
+    "在 Windows 工作机上 `chmod 600` 就以为收紧了，实测 `stat -c %a` 仍报 644。"
+   ]
+  },
+  {
+   "title": "90 天不是便宜，是把「撤销」换成「过期」：短有效期与自动续期必须成对出现",
+   "body": "90 天经常被解释成「免费所以短」，顺序反了：短有效期是安全模型，免费和自动化是让它可行的工程条件。\n\n真正的动机是撤销不可靠。CA 有两条撤销通道：CRL（一个可能几十 MB 的列表，客户端要定期下载）和 OCSP（一次实时查询）。两条在实践中都常失效：客户端为了性能做 OCSP soft-fail（查不到就放行），中间人可以拦掉 OCSP 请求，离线设备几个月不刷 CRL，很多客户端根本不查。于是业界把撤销降级成尽力而为，转而用一个不依赖客户端配合的机制限制损害窗口——有效期。证书最多活 90 天，私钥泄漏的最坏影响就是 90 天，而这个上限由时钟保证，不需要任何一方配合。\n\n代价是把运维变成硬约束：90 天意味着每 60 天必须成功跑一次自动化。本节代码把时间线算了出来：2026-01-01 签发，2026-03-02 剩 30 天触发续期，窗口 30 天里每 6 小时一次 cron，一共 120 次机会；如果自动化在第 10 天静默死掉，90 天证书在 80 天后才第一次 5xx，365 天证书则是 355 天后。短证书反而把「发现故障」提前了，这是短有效期常被忽略的副作用。\n\n取舍会反转。三类场景跑不了 ACME：没有外网出口的内网设备与嵌入式网关（HTTP-01 要 80 端口被外部访问，DNS-01 要能改 DNS）、DNS 托管在客户手里而你只有一条 CNAME 的域名、为了移动端 pinning 必须固定证书的场景。这些只能上长有效期证书，代价是必须补一套到期清单 + 双人复核 + 独立监控。\n\n最典型的真实事故是「续期成功但没生效」。certbot 在 2026-03-02 把新证书写进磁盘，cron 退出码 0，文件时间也新；但 nginx 进程是 2026-01-01 启动的，它内存里还是那张 2026-04-01 到期的旧证书。本节代码算出陈旧期是 30 天，而磁盘上的新证书其实还有 60 天有效期——「磁盘上完全正常、线上已经过期」。判定只有一条：比较证书文件 mtime 与进程启动时间，或者直接对 443 握手读 `notAfter`。",
+   "code": "// 实测（node v24.14.0，本机）：一年 365 天换 90 天，故障从\"一年后\"前移到\"80 天后\"；\n// 续期窗口 30 天、每 6 小时一次 cron = 120 次机会；文件换了但进程没 reload，陈旧 30 天。\nconst DAY = 86400000;\nconst iso = ms => new Date(ms).toISOString().replace('.000Z', 'Z');\nconst T0 = Date.parse('2026-01-01T00:00:00Z');\nconst LIFE = 90, LEFT = 30, EVERY_H = 6;\n\nconst oldExp = T0 + LIFE * DAY;\nconst renewAt = oldExp - LEFT * DAY;\nconst newExp = renewAt + LIFE * DAY;\nconsole.log('issued       ' + iso(T0));\nconsole.log('renew at     ' + iso(renewAt) + '  (remaining ' + LEFT + 'd)');\nconsole.log('old notAfter ' + iso(oldExp) + ' | new notAfter ' + iso(newExp));\nconsole.log('window checks ' + (LEFT * 24 / EVERY_H) + ' at 1 per ' + EVERY_H + 'h');\n\n// 自动化在第 10 天静默死掉，和多长的有效期就直接相关\nconst died = T0 + 10 * DAY;\nconsole.log('silent after death: ' + ((oldExp - died) / DAY) + 'd (90d cert) vs '\n  + ((T0 + 365 * DAY - died) / DAY) + 'd (365d cert)');\n\n// 续期成功 != 生效：进程内存里是启动时载入的那一张\nconst procStart = T0;\nconst served = procStart + LIFE * DAY;\nconsole.log('file rewritten ' + iso(renewAt) + ', process still serves ' + iso(served)\n  + ' -> stale ' + ((served - renewAt) / DAY) + 'd');\nconsole.log('disk had ' + ((newExp - served) / DAY) + 'd of validity left when the old one died');\nconsole.log('rule: certfile.mtime > process.startTime  =>  ' + (renewAt > procStart));",
+   "codeLang": "javascript",
+   "tips": [
+    "续期触发点按剩余比例设（90 天的 1/3 = 30 天），换成 47 天或 365 天都不用改配置。",
+    "把重载挂在续期成功之后（`--deploy-hook`），比另起一个 cron 更不容易忘。",
+    "监控要同时看「线上 notAfter」和「续期任务上次成功时间」，两个一起绿才算健康。"
+   ],
+   "pitfalls": [
+    "续期退出码 0 就以为完事：文件换了、进程没 reload，线上还是旧证书，实测陈旧 30 天。",
+    "把续期放在只失败才告警的 cron 里：cron 根本没跑时不会有任何输出，静默期等于整个有效期。",
+    "用 90 天证书却没有吊销预案：私钥泄漏时只能干等到期。"
+   ]
+  },
+  {
+   "title": "通配符省的是申请次数，付的是爆炸半径：*.example.com 只盖一层，也不含 apex",
+   "body": "通配符证书的卖点是「一张覆盖无限子域」，代价也正好是这句话：无限子域共用一把私钥。任何一台机器、任何一个客户容器、任何一次误提交，泄漏的都是整个域的身份。\n\n客户端的匹配规则比多数人以为的窄，三条限制同时成立：通配符只能在最左标签（`*.example.com` 合法，`shop.*.example.com` 不合法）、只匹配一层（`*.example.com` 匹配 `a.example.com`，不匹配 `a.b.example.com`）、不匹配 apex（`example.com` 自己不算）。本节代码对 12 个主机名实测：`*.example.com` 只匹配 6 个，`example.com` 是 `false`，`a.b.example.com` 也是 `false`；大小写和末尾的点会先归一化，所以 `WWW.Example.Com` 与 `www.example.com.` 都算匹配。\n\n申请路径也被这条规则锁死：CA 无法在无限子域上逐个做 HTTP 验证，所以通配符只能用 DNS-01 挑战签发——在 `_acme-challenge.example.com` 放一条 TXT。这意味着 DNS API token 的权限等于「你能签的所有名字」：token 若对整个 zone 有编辑权，泄漏之后攻击者可以为任意子域（包括 `*.example.com` 本身）签出合法证书，而你的服务器一个字节都没被碰过。这是证书管理里权限最高、也最容易被塞进 CI 变量的一类凭据。\n\n取舍在两处反转。多租户、客户自带域名的场景，正确做法是每客户一张证书：爆炸半径是 1 个域名，代价是 N 张证书 = N 个 challenge + N 个到期项 + N 次重载，续期系统必须扛得住 N 的规模。反过来，内部服务、同一域下的静态资源、几十个由同一个团队维护的子域，一张通配符更省事，代价是你接受「一把私钥换全域」。判断标准不是省不省事，而是这把私钥泄漏时我愿意同时失去哪些域名。\n\nSAN 数量是同一根杠杆的另一个刻度：一张 100 个名字的证书续期失败，100 个站同时挂；拆成 10 张 10 个名字的证书，故障面小一个数量级，但续期项变成 10 倍。名字数、私钥份数、续期项数三者此消彼长，没有白拿的覆盖范围。",
+   "code": "// 实测（node v24.14.0，本机）：12 个主机名里 *.example.com 只匹配 6 个；\n// apex example.com 与两层 a.b.example.com 都不匹配；大小写与末尾点先归一化再比。\nconst crypto = require('node:crypto');\n\nfunction matches(pattern, host) {\n  host = host.toLowerCase().replace(/\\.$/, '');\n  const p = pattern.toLowerCase();\n  if (!p.startsWith('*.')) return p === host;\n  const suffix = p.slice(1);\n  if (!host.endsWith(suffix)) return false;\n  const head = host.slice(0, host.length - suffix.length);\n  return head.length > 0 && !head.includes('.');\n}\n\nconst WILD = '*.example.com';\nconst HOSTS = ['example.com', 'www.example.com', 'shop.example.com', 'a.b.example.com',\n  'WWW.Example.Com', 'www.example.com.', 'evil-example.com', 'notexample.com',\n  'example.com.evil.net', 'api.example.com', 'example.com.cn', 'xyz.example.com'];\nlet hit = 0;\nfor (const h of HOSTS) {\n  const ok = matches(WILD, h);\n  if (ok) hit++;\n  console.log((ok ? 'MATCH ' : 'NO    ') + h.padEnd(20) + '<- ' + WILD);\n}\nconsole.log('matched ' + hit + '/' + HOSTS.length);\nconsole.log('apex -> ' + matches(WILD, 'example.com') + ' | two labels -> ' + matches(WILD, 'a.b.example.com'));\n\n// 同一把私钥覆盖的名字越多，改一个字 SAN 就换一次指纹：爆炸半径跟着 SAN 数量走\nconst fp = list => crypto.createHash('sha256').update(list.join(',')).digest('hex').slice(0, 16);\nconst one = ['shop.example.com'];\nconst three = [...one, 'www.example.com', 'api.example.com'];\nconsole.log('1 name ' + fp(one) + ' | 3 names ' + fp(three));",
+   "codeLang": "javascript",
+   "tips": [
+    "要覆盖 apex，必须把 `example.com` 单独写进 SAN，通配符本身不含它。",
+    "通配符只能走 DNS-01，所以 DNS token 要收到「单个 zone + 只改 TXT」。",
+    "多租户给每客户单独一张证书，爆炸半径从整个域名降到 1 个域名。"
+   ],
+   "pitfalls": [
+    "以为 `*.example.com` 覆盖 `a.b.example.com` 和 apex：实测 12 个主机名只匹配 6 个。",
+    "把全 zone 编辑权限的 DNS token 放进 CI 变量：泄漏即可为任意子域签证书，服务器根本不用被碰。",
+    "把 50 个客户域名塞进一张证书图省事：续期失败一次挂 50 个站。"
+   ]
+  },
+  {
+   "title": "验收口径决定你提前多少天发现：要盯的是线上正在用的那张证书",
+   "body": "证书管理里最贵的一句话是「我们配了监控」。因为至少有三种「证书状态」可以被监控，而它们回答三个不同的问题：证书文件的 mtime（自动化跑过没有）、磁盘上证书的 `notAfter`（下一张准备好了没有）、线上握手中服务端实际出示的 `notAfter`（用户此刻看到的是什么）。ACME 只保证第二个，只有第三个决定 443 有没有挂。\n\n链的判定也是这个结构。TLS 客户端验的是「每一环由上一环的私钥签过」，本节代码对真实根证书库实测：`A.verify(A.pub)` 是 `true`，`A.verify(B.pub)` 是 `false`——换一把公钥就验不过，不存在「任意受信证书都能验」这回事。本机 Node v24 自带 144 张根证书，其中 1 张已经过期（`CN=Entrust`，剩 -5 天）、1 张一年内到期、26 张五年内到期、116 张还有五年以上，144 张全部自签。这张表说明两件事：过期是常态而不是事故；根证书过期不会立刻让你挂（信任库按预置名单放行，不逐次实时校验），叶子证书过期则是立刻挂——同样叫「过期」，后果完全不同。\n\n服务端必须把中间证书一起发。只发叶子时，浏览器会靠证书里的 AIA 地址去抓中间证书（所以「我浏览器能打开」），而大量非浏览器客户端不抓：Java 默认信任管理器、部分 Android WebView、某些 curl 构建、MQTT/gRPC 客户端直接报 `unable to get local issuer certificate`。这就是经典的「浏览器正常、App 打不开」。判据只有一条：对 443 做一次握手，数服务端发了几张证书——正常是 2 张（叶子 + 中间），只发 1 张就是缺链。\n\n监控要落在第三个口径上：对每个域名真的建一次 TLS 连接，读 peer certificate 的 `notAfter`，算剩余天数并对 30/14/7 天分级告警；同时校验链长 >= 2、`issuer` 在信任库里。只看 `HTTP 200` 会漏——80 端口的 301 一直绿，443 挂了它照样绿；只看文件 mtime 更会漏，那正是上一节 reload 事故的形态。",
+   "code": "// 实测（node v24.14.0，本机 tls.rootCertificates 共 144 张）：已过期 1 张（CN=Entrust，\n// 剩 -5 天），365 天内到期 1 张，5 年内 26 张，其余 116 张；144 张全部自签。\n// 跨 issuer 验签一律 false：每一环只认上一环的公钥，缺中间证书就没有\"上一环\"。\nconst tls = require('node:tls');\nconst crypto = require('node:crypto');\nconst now = Date.now();\nconst certs = tls.rootCertificates.map(p => new crypto.X509Certificate(p));\nconst daysLeft = c => Math.round((Date.parse(c.validTo) - now) / 86400000);\n// 只留纯 ASCII 的标签，避免中文 Windows 控制台（cp936）打印时乱码\nconst ascii = s => s.split(/\\s+/).filter(t => /^[\\x20-\\x7E]+$/.test(t)).join(' ');\n\nconst bucket = { expired: 0, lt1y: 0, lt5y: 0, ge5y: 0 };\nfor (const c of certs) {\n  const d = daysLeft(c);\n  if (d <= 0) bucket.expired++;\n  else if (d < 365) bucket.lt1y++;\n  else if (d < 1826) bucket.lt5y++;\n  else bucket.ge5y++;\n}\nconsole.log('roots ' + certs.length + ' ' + JSON.stringify(bucket));\n\nconst soon = certs.map(c => ({ name: ascii(c.subject.split('\\n').pop()), d: daysLeft(c) }))\n  .sort((a, b) => a.d - b.d).slice(0, 4);\nfor (const s of soon) console.log(String(s.d).padStart(7) + 'd  ' + s.name);\n\nconst [a, b] = certs;\nconsole.log('A.verify(A.pub) ' + a.verify(a.publicKey) + ' | A.verify(B.pub) ' + a.verify(b.publicKey));\nconsole.log('self-issued ' + certs.filter(c => c.checkIssued(c)).length + '/' + certs.length);\nconsole.log('A fingerprint256 head ' + a.fingerprint256.replace(/:/g, '').slice(0, 16));",
+   "codeLang": "javascript",
+   "tips": [
+    "判据是握手时服务端发几张证书：叶子 + 中间 = 2 张，只发 1 张就是缺链。",
+    "告警按剩余天数分级：30 天预警、14 天升级、7 天当故障处理。",
+    "根证书过期不等于叶子过期：信任库按预置名单放行，叶子过期立刻挂。"
+   ],
+   "pitfalls": [
+    "只监控 `HTTP 200`：80 端口的 301 一直绿，443 挂了也发现不了。",
+    "只监控证书文件 mtime：文件新、进程旧，正是 reload 事故的形态。",
+    "用 `curl -k` 或浏览器打开一次就当作链完整：浏览器会靠 AIA 补中间证书，客户端不会。"
+   ]
+  }
+ ]
+}

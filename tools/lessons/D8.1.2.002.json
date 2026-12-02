@@ -1,0 +1,83 @@
+{
+  "kp_id": "D8.1.2.002",
+  "sections": [
+    {
+      "title": "概念：命令注入是什么、由哪几部分组成",
+      "body": "**它解决什么问题：一次文件名输入，服务器上多出一次 execve。** 一个图片转换接口收 `photo.png`，拼进 `sh -c \"convert photo.png out.png\"` 是 1 个进程、1 次 execve。用户把同一个字段改成 `photo.png;printf M`，同一条命令文本被 shell 重新读一遍，进程数变 2、execve 变 2，第二条命令以服务账号的 uid 运行，继承同一个环境变量表——里面通常有数据库连接串和对象存储的 AK。后果是三条都能当场判定的：**是不是多了一次 execve、它用的是谁的 uid、它的输出进了哪里**。不带这三个问题的「命令注入很危险」没法指导修复：把 `;` 过滤掉之后 execve 仍然可以是 2 次（`$(...)`、反引号、`${IFS}` 都不含那三个字符），把 `exec` 换成 `execFile` 之后它变成 1 次，但程序行为仍可被改写（第三节实测 3/6）。\n\n**最小构成是四件加一个身份。** ①**输入（source）**：任何一个能流到执行点的字符串——文件名、上传名、`Content-Disposition`、query 参数都算。②**执行点（sink）**：真正把命令交给内核的那次调用，`exec` / `execSync` / `system` / `popen` / `spawn(..., { shell: true })`。③**组装方式**：把输入放进**命令文本**（拼接），还是放进 **argv 的一项**（数组）。④**解释器**：`/bin/sh -c` 那一层，它负责把一段文本切成「命令 + 参数 + 重定向 + 管道」。这一层在不在，由 API 决定，跟输入长什么样无关。⑤**身份**：`fork` + `exec` 出来的子进程继承父进程的 uid/gid、环境变量、工作目录、已打开的文件描述符——注入的代价是「服务账号能干什么」，不是「这条命令看起来能干什么」。判据很硬：五件同时在场才是命令注入；抽掉④只剩参数注入，抽掉②就只是数据。\n\n**边界划在四处。** 一、不是 **SQL 注入**：解释器换成数据库，防线是占位符（把值与语句分开），不是转义引号。二、不是 **参数注入**：没有 shell 也会发生，解释器是被调程序自己的 getopt——这正是第三节的主题，也是「换成数组就安全了」最常翻车的地方。三、不是 **路径穿越**：那里的解释器是文件系统对 `..` 与符号链接的解析，防线在 `realpath` 之后比目录边界（第五节），与 shell 无关。四、不是「危险字符表」问题：12 个测试串里 3 个不含 `;` `|` `&`（`$(...)`、反引号、`%0a`），前两个照样让命令数从 1 变 2；反过来 `' ; printf M ; '` 含 `;` 却只执行 1 条。字符在不在表里不构成判据，**这段文本会不会被再读一遍**才构成判据。\n\n**最小例子：一条 18 个字符的输入。** 接口收 `photo.png`（9 字符），拼成 `convert photo.png out.png`，1 次 execve。用户改传 `photo.png;printf M`（18 字符）：`;` 把文本切成两段，`set -x` 的 trace 记下 2 条命令，第二条 `printf M` 由同一个 uid 执行，退出码仍是 0、日志里没有异常。同一个 18 字符串放进 `execFile(\"convert\", [\"photo.png;printf M\", \"out.png\"])`：它整段成为 `argv[1]`，`convert` 打不开这个文件、返回非 0，但**没有再发生第二次 execve**。三个数字记住就够：1 到 2 条命令、18 字符原样、argv 侧 12/12。",
+      "tips": [
+        "判断一次调用有没有解释器，看签名收的是字符串还是数组：`exec` / `execSync` / `system` / `popen` 收字符串、默认起 shell，`execFile` / `spawn` 收数组、参数直接进 argv。",
+        "子进程继承 uid 与环境变量：注入的代价按「服务账号能干什么」算，别按「这条命令看起来能干什么」算。",
+        "同一个 18 字符串，在 argv 里是打不开的文件名，在命令文本里是两条命令——差别不在输入，在谁读它。"
+      ],
+      "pitfalls": [
+        "以为过滤掉 `;` `|` `&` 就安全：`$(...)`、反引号、`${IFS}`、换行都不在这三个字符里，实测 12 个串仍有 4 个能多执行命令。",
+        "以为 `execFile` 等于无注入：它只拆掉 shell 这一层，选项注入仍在，实测 6 个输入 3 个被劫持。",
+        "把「进程没报错」当成「没执行」：注入的命令可以把输出丢掉，退出码照样是 0。"
+      ]
+    },
+    {
+      "title": "攻击面在「同一段文本会被再读一遍」那一刻形成，拼接只是把它摆上去",
+      "body": "**拼接本身不产生注入，产生注入的是「这段文本会被再读一遍」。** 同一个字符串，交给 `sh -c` 就被切成命令，塞进 argv 就只是一项参数。12 个测试串跑两条通道：`sh` 侧 8 个让命令数从 1 变 2，argv 侧 12/12 原样返回。\n\n**能切开的是解释器的语法，不是某几个字符。** 8 个切得开的串里，6 个是深度 1（`;`、`&&`、`|`、换行、`${IFS}`、`#`），2 个是命令替换（`$(...)`、反引号）——trace 里它们多一层 `+`，因为多 fork 了一层。3 个切不开，各有原因：`||` 的右支只在左支失败时才跑，`printf` 成功了所以整条只有 1 条命令；`' ; printf M ; '` 里的 `;` 被单引号吃掉，只算一个参数；`%0a` 是 URL 编码，`sh` 不解码，它就是字面量。\n\n**为什么这条边界长在 API 上而不在输入上。** `exec` 家族存在的理由是支持管道、重定向、通配符、变量展开——这些能力全部由 shell 提供，所以它必须把命令文本交给 `/bin/sh -c`。`execFile` / `spawn` 不要这些能力，参数按数组直接传给 `execve`，中间没有解释器。代价是真实的：没有 shell 就用不了 `|`、`>`、`*`、`$VAR`，要做「解压再转换」就得 spawn 两个进程或依赖库。**为什么「回到 exec 再自己转义」是坏方案**：转义要同时覆盖 POSIX sh 的单引号、双引号、命令替换、算术展开四种上下文，再加上 `cmd.exe` 的 `^` 与 PowerShell 的反引号；一个 payload 集只要同时喂给两个解释器，总能找到一种绕过。实测里单引号那一条恰好看住了 `;`，说明转义有效但**只在你能穷举上下文时**有效，这正是它撑不住的原因。\n\n真实踩坑：`spawn(cmd, args, { shell: true })`。数组写对了，`shell: true` 会把数组重新拼成字符串交给 sh，防线原地消失，而代码看起来仍然「用了参数数组」。第二类踩坑是把程序名也写进数组第一项：`execFile(\"convert photo.png\", [])` 会 ENOENT，因为第一项是文件名而不是命令行。",
+      "code": "// MODEL + real run：同一段输入，走 sh -c 会被 shell 切分，走 argv 数组不会。\n// 量法：sh -c 前加 set -x，stderr 里每条 \"+ ...\" 是一次真实执行的简单命令，\n// 命令替换多一层就多一个 \"+\"，所以按行数统计不区分层级。\n// 本机实测（node v24.14.0 / win32 + MSYS sh）：12 个 payload 里 8 个在 sh 侧\n// 多执行了命令，argv 侧原样保留 12/12。\nconst { execFileSync, spawnSync } = require(\"child_process\");\n\nconst PAYLOADS = [\n  \"photo.png\",\n  \"x;printf M\",\n  \"x&&printf M\",\n  \"x||printf M\",\n  \"x|printf M\",\n  \"x\\nprintf M\",\n  \"x$(printf M)\",\n  \"x`printf M`\",\n  \"x;printf ${IFS}M\",\n  \"x;printf M #\",\n  \"x' ; printf M ; '\",\n  \"x%0aprintf M\",\n];\n\nfunction shCommands(payload) {\n  const r = spawnSync(\"sh\", [\"-c\", \"set -x; printf A \" + payload], { encoding: \"utf8\" });\n  return (r.stderr || \"\").split(\"\\n\").filter((l) => l.trim().startsWith(\"+\")).length;\n}\nfunction argvVerbatim(payload) {\n  const out = execFileSync(process.execPath,\n    [\"-e\", \"process.stdout.write(process.argv[1])\", payload], { encoding: \"utf8\" });\n  return out === payload;\n}\n\nlet shExtra = 0, keep = 0;\nfor (const p of PAYLOADS) {\n  const n = shCommands(p), v = argvVerbatim(p);\n  if (n > 1) shExtra++;\n  if (v) keep++;\n  console.log((n > 1 ? \"[SPLIT] \" : \"[plain] \") + \"cmds=\" + n + \" \" + JSON.stringify(p) + \" argv=\" + v);\n}\nconsole.log(\"payloads \" + PAYLOADS.length + \" | sh extra command \" + shExtra + \" | argv verbatim \" + keep);",
+      "codeLang": "javascript",
+      "tips": [
+        "需要管道时用两个 `spawn` 串起来，不要退回 `exec` 拼字符串：前者没有解释器，后者有。",
+        "`execFile(file, args)` 的第一个参数是程序名而不是命令行，写成 `\"convert photo.png\"` 会 ENOENT。",
+        "Node 这边记三行：`exec`/`execSync` 默认带 shell，`execFile`/`spawn` 默认不带，`{ shell: true }` 会把它打开。"
+      ],
+      "pitfalls": [
+        "只测 `;` 一个字符就宣布修好：换行、`$(...)`、反引号、`${IFS}` 走的不是同一条规则。",
+        "在 `spawn` 的数组写对之后又加了 `shell: true`，防线原地消失，代码看起来仍然「用了参数数组」。",
+        "以为 `%0a` 这类编码串一定危险：`sh` 不解码 URL，它在命令行里就是字面量，真正解码的是你的框架。"
+      ]
+    },
+    {
+      "title": "argv 数组关掉的是 shell 这一层，选项注入仍在被调程序手里",
+      "body": "**`execFile` 关掉的是 shell，选项解析还在被调程序手里。** 6 个输入喂给同一个 `execFile(process.execPath, [tool, \"convert\", input])`：`photo.png` 正常；`--out=evil.png` 让被调程序把产物写到别处；`--verbose` 改掉行为；`--` 让 `input` 变成 `undefined`（程序把 `--` 当分隔符，后面没有值）。3/6 被劫持，一个 `;` 都没用到。\n\n**为什么位置不算保护。** getopt 风格的解析只看「这一项是不是以 `-` 开头」，不看它在第几个。文件名位置收到 `-o` 照样当选项，收到 `--out=/tmp/x` 照样改输出路径。真实世界的组合比这个小工具狠得多：`tar` 的 `--checkpoint-action=exec=`、`git` 的 `--upload-pack`、`find` 的 `-exec`、`ffmpeg` 的输出参数——全部不需要 shell。\n\n**`--` 是通用边界，但代价有三处。** 一、不是所有程序都实现它：GNU getopt 认，Windows 原生程序多数不认，认了也可能只对部分选项生效。二、它只截断「选项解析」，截不断程序自己的语义：`--` 之后的绝对路径仍然会写到那个绝对路径去。三、当用户值被塞进 `--opt=value` 这种形式时它帮不上——值已经并进选项了。实测里加 `--` 后 6/6 恢复原样，只覆盖「用户值独占一个 argv 项」这一种形态。\n\n**取舍反转。** 如果业务真的需要用户给任意路径（上传后按原名保存），那么「把用户值放在选项位置」这件事本身就该取消：服务端生成 id 或临时名，用户传 id，路径由服务端拼。这不是过滤，是让注入面不存在。反过来，纯数字 id（`/orders/1001`）连白名单都不用写满，`/^\\d{1,8}$/` 就够——字符集天然有限时，最便宜的是白名单。真实踩坑：`execFile(\"git\", [\"log\", branch])`，`branch` 传 `--output=/tmp/x`，git 把日志写进文件，接口不报错、退出码 0。",
+      "code": "// real run：argv 数组关掉的是 shell 这一层，被调程序自己的选项解析照旧。\n// 本机实测（node v24.14.0）：6 个输入里 3 个改变了被调程序的行为；补一个 -- 后 0 个。\nconst fs = require(\"fs\"), os = require(\"os\"), path = require(\"path\");\nconst { execFileSync } = require(\"child_process\");\n\nconst dir = fs.mkdtempSync(path.join(os.tmpdir(), \"optinj_\"));\nconst tool = path.join(dir, \"tool.js\");\n// 一个只认 --out= 与 --verbose 的小工具：argv[2] 是子命令，之后才是用户给的文件名\nfs.writeFileSync(tool, [\n  \"const a = process.argv.slice(3);\",\n  \"let out = \\\"out.png\\\", verbose = false, input = null;\",\n  \"for (let i = 0; i < a.length; i++) {\",\n  \"  if (a[i] === \\\"--\\\") { input = a[i + 1]; break; }\",\n  \"  if (a[i].startsWith(\\\"--out=\\\")) out = a[i].slice(6);\",\n  \"  else if (a[i] === \\\"--verbose\\\") verbose = true;\",\n  \"  else if (input === null) input = a[i];\",\n  \"}\",\n  \"console.log(\\\"input=\\\" + input + \\\" out=\\\" + out + \\\" verbose=\\\" + verbose);\",\n].join(\"\\n\"));\n\nconst INPUTS = [\"photo.png\", \"--out=evil.png\", \"-o\", \"--verbose\", \"--\", \"a b.png\"];\nconst run = (args) => execFileSync(process.execPath, [tool, \"convert\", ...args], { encoding: \"utf8\" }).trim();\nlet hijacked = 0, guarded = 0;\nfor (const v of INPUTS) {\n  const plain = run([v]), safe = run([\"--\", v]);\n  if (!plain.includes(\"input=\" + v + \" \")) hijacked++;\n  if (!safe.includes(\"input=\" + v + \" \")) guarded++;\n  console.log(\"[in] \" + JSON.stringify(v) + \" -> \" + plain);\n}\nconsole.log(\"inputs \" + INPUTS.length + \" | hijacked \" + hijacked + \" | with -- hijacked \" + guarded);\nfs.rmSync(dir, { recursive: true, force: true });",
+      "codeLang": "javascript",
+      "tips": [
+        "先确认被调程序认不认 `--`：`--help` 里没有这个约定，就别指望它能截断选项解析。",
+        "用户值只放在最后一个位置且前面加 `--`；一旦值被塞进 `--out=` 这种形式，`--` 已经帮不上忙。",
+        "需要路径时让用户传 id、服务端查表拼路径，比任何过滤都稳：注入面不是被挡住，是不存在。"
+      ],
+      "pitfalls": [
+        "以为 argv 数组等于参数安全：`--out=`、`--verbose`、`--` 三个输入就让 3/6 的行为偏离预期。",
+        "把 `--` 加在选项前面（`[\"--out=x\", \"--\", name]`），它截断的是后面的解析，前面的选项早已生效。",
+        "对以 `-` 开头的文件名直接放行：合法文件名可以叫 `-o`，被调程序会把它当选项。"
+      ]
+    },
+    {
+      "title": "黑名单枚举字符、白名单判形状：12 个注入串里黑名单放过 5 个",
+      "body": "**黑名单枚举字符，白名单判形状，两者的失败方式完全不同。** 18 个输入 = 6 个正常文件名 + 12 个注入串。黑名单 `[;|&]` 挡住 7 个、放行 11 个，放行的里面 4 个真的让命令数从 1 变成 2（换行、`$(...)`、反引号、`$(){IFS}`）；白名单 `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$` 放行 6 个，全是正常文件名，12 个注入串一个都没过。\n\n**黑名单为什么必输。** 它要挡的不是字符，是解释器的语法空间：引号上下文、反斜杠转义、换行、命令替换、参数展开 `${IFS}`，以及编码层（`%0a` 在 URL 解码之后才是换行）。而且要挡的不止一个解释器：`sh` 的 `$()`、`cmd.exe` 的 `&`、PowerShell 的 `;` 与 `|` 各有各的集合。每补一条规则都要重测全部 payload，规则越多越难证明「没有漏」——这跟 SQL 注入里靠转义引号必然被绕过是同一个结构。\n\n**白名单为什么可判定。** 它判的是集合成员：形状固定，输入空间就有限，可以穷举。代价同样真实：中文名与带空格的名字会被拒，而 `a b.png` 在第二节的小工具里确实是合法输入，所以白名单必须配一条兜底路径——拒绝之后用户怎么办。另外锚点不能省：同一套字符不锚定（`/[A-Za-z0-9._-]+/`）时 12/12 个注入串全部返回 true，因为每个串里都有字母；`^...$` 加长度上限，是把「包含」变成「等于」的那一步。\n\n**取舍反转。** 需要任意文件名时白名单不可用，正确解不是更努力地过滤，而是换维度：服务端重命名（`<uuid>.png`）加元数据表，用户永远只传 id。此时注入不是被挡住，是不存在。反过来，字段天然是纯数字或枚举值时，白名单最便宜也最好审计。真实踩坑：白名单用 `test()` 做部分匹配、或用 `includes()` 判黑名单——前者放行 12/12，后者遇到 `%0a`、`${IFS}`、换行全部漏。",
+      "code": "// real run：黑名单按字符枚举，白名单按整体形状判定。\n// 本机实测（node v24.14.0 / MSYS sh）：18 个输入 = 6 个正常文件名 + 12 个注入串；\n// 黑名单放行 11 个（其中 4 个真的多执行了命令），白名单放行 6 个（全是正常文件名），\n// 不锚定的同名正则放行 12/12 个注入串。\nconst { spawnSync } = require(\"child_process\");\n\nconst DENY = /[;|&]/;                                // 只挡最常被提到的那三个\nconst ALLOW = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;   // 字母数字开头，只许 . _ -\nconst LOOSE = /[A-Za-z0-9._-]+/;                     // 同一套字符，但忘了锚定\n\nconst INJ = [\n  \"x;printf M\", \"x&&printf M\", \"x|printf M\", \"x\\nprintf M\",\n  \"x$(printf M)\", \"x`printf M`\", \"x;printf ${IFS}M\", \"x%0aprintf M\",\n  \"x' ; printf M ; '\", \"x$(printf ${IFS}M)\", \"x;printf M #\", \"x  ; printf M\",\n];\nconst OK = [\"photo.png\", \"report-2026.pdf\", \"a.txt\", \"IMG_0001.JPG\", \"data-2026-12-02.csv\", \"v1.2.3.md\"];\n\nfunction commands(payload) {\n  const r = spawnSync(\"sh\", [\"-c\", \"set -x; printf A \" + payload], { encoding: \"utf8\" });\n  return (r.stderr || \"\").split(\"\\n\").filter((l) => l.trim().startsWith(\"+\")).length;\n}\n\nlet denyPass = 0, denyRan = 0, allowPass = 0, loosePass = 0;\nfor (const p of [...INJ, ...OK]) {\n  const n = commands(p), bad = INJ.includes(p);\n  const dOK = !DENY.test(p), aOK = ALLOW.test(p), lOK = LOOSE.test(p);\n  if (dOK) { denyPass++; if (n > 1) denyRan++; }\n  if (aOK) allowPass++;\n  if (bad && lOK) loosePass++;\n  console.log((dOK ? \"deny-pass \" : \"deny-stop \") + (aOK ? \"allow-pass \" : \"allow-stop \") + \"cmds=\" + n + \" \" + JSON.stringify(p));\n}\nconsole.log(\"total \" + (INJ.length + OK.length) + \" (\" + OK.length + \" ok, \" + INJ.length + \" inj)\");\nconsole.log(\"denylist passed \" + denyPass + \", ran extra \" + denyRan + \" | allowlist passed \" + allowPass + \" | unanchored passed \" + loosePass + \"/\" + INJ.length);",
+      "codeLang": "javascript",
+      "tips": [
+        "白名单一定要写成 `^...$` 加长度上限，`^` 和 `$` 是把「包含」变成「等于」的那两步。",
+        "白名单必须配兜底：被拒的合法文件名（中文、空格）要有重命名或转 id 的路径，否则运维会关掉校验。",
+        "纯数字/枚举字段直接白名单，成本最低；任意文件名场景换成服务端重命名加 id 映射，不要跟黑名单死磕。"
+      ],
+      "pitfalls": [
+        "用 `includes()` 或 `test()` 做部分匹配：不锚定时 12/12 个注入串全部通过，因为每个串里都有字母。",
+        "以为补全字符表就能赢：要枚举的是引号、转义、换行、命令替换、参数展开与编码层，不是一个字符集。",
+        "把白名单只做在 Controller 一层，Service 内部还有别的入口直接调 `exec`，校验被绕过。"
+      ]
+    },
+    {
+      "title": "路径参数要在 realpath 之后按分隔符比前缀，startsWith 会放行兄弟目录",
+      "body": "**前缀不是边界。** 7 个输入：`startsWith(base)` 放行 4 个，其中 2 个是正常文件（`ok.txt`、`sub/../ok.txt`），2 个越界：`../upload-backup/secret.txt` 与 `..%2fsecret.txt`。前者最刺眼——`upload-backup` 是 `upload` 的**兄弟目录**，它的绝对路径 `<tmp>/upload-backup/secret.txt` 确实以 `<tmp>/upload` 开头，而且这个文件真实存在（实测 `exists=true`）。换成 `realpath` 之后与 `base + path.sep` 比前缀，放行 2 个、越界 0 个。\n\n**为什么必须 realpath 两次。** 一次解掉 `..` 与符号链接，把「用户写的路径」变成「内核看到的路径」；一次把 `base` 自己也规范化，否则大小写、尾部斜杠、8.3 短名任何一处不一致都会让比较失真。只做前者不做后者，在 Windows 上会得到「同一目录两个字符串」的假阴性。\n\n**realpath 的代价。** 一、它要求文件存在：上传场景里目标文件还没落地，`realpath` 直接抛异常，于是很多人退回 `resolve`，而 `resolve` 不解符号链接。二、它有时间窗：校验用的是这一刻的路径，`open` 用的是下一刻的路径，中间被换成符号链接就是 TOCTOU。工程上的顺序是先落到服务端生成的临时名（用户碰不到这个名字），校验临时文件的 realpath 在不在允许目录内，再 `rename` 到最终名（同一文件系统内 rename 是原子的）；打开时能加 `O_NOFOLLOW` 就别省。\n\n**编码层是另一半。** `..%2fsecret.txt` 在 `resolve` 下被放行，因为 `%2f` 不是分隔符；如果框架先把 URL 解码再拼路径，它就是一次真穿越。所以校验点必须固定在「解码之后、任何路径拼接之前」，位置错了再严的规则也白写。真实踩坑：只挡 `../` 字面量——`..\\`（Windows 分隔符）、`..%2f`（编码）、`....//`（过滤一次后还原）都能过；`startsWith` 忘了结尾分隔符，则连兄弟目录一起放行。",
+      "code": "// real run：路径参数要在 realpath 之后按分隔符比前缀，不是 startsWith。\n// 本机实测（node v24.14.0 / win32）：7 个输入，startsWith 放行 4 个（2 正常 + 2 越界，\n// 其中 ../upload-backup/secret.txt 指向真实存在的兄弟目录文件），\n// realpath + 分隔符边界放行 2 个，越界 0 个。\nconst fs = require(\"fs\"), os = require(\"os\"), path = require(\"path\");\n\nconst root = fs.mkdtempSync(path.join(os.tmpdir(), \"pathchk_\"));\nconst base = path.join(root, \"upload\");\nfs.mkdirSync(base);\nfs.mkdirSync(path.join(root, \"upload-backup\"));\nfs.writeFileSync(path.join(base, \"ok.txt\"), \"ok\");\nfs.writeFileSync(path.join(root, \"secret.txt\"), \"secret\");\nfs.writeFileSync(path.join(root, \"upload-backup\", \"secret.txt\"), \"secret\");\n\nconst NAMES = [\"ok.txt\", \"sub/../ok.txt\", \"../secret.txt\", \"..\\\\secret.txt\",\n               \"../upload-backup/secret.txt\", \"/etc/passwd\", \"..%2fsecret.txt\"];\n\nconst naive = (n) => path.resolve(base, n).startsWith(base);\nconst strict = (n) => {\n  try {\n    const real = fs.realpathSync(path.resolve(base, n));\n    return real.startsWith(base + path.sep);\n  } catch { return false; }   // 不存在的一律拒绝：realpath 要求文件真的在\n};\n\nlet nPass = 0, sPass = 0;\nfor (const n of NAMES) {\n  const a = naive(n), b = strict(n);\n  if (a) nPass++;\n  if (b) sPass++;\n  console.log((a ? \"naive-allow \" : \"naive-deny  \") + (b ? \"strict-allow \" : \"strict-deny \") + \"exists=\" + fs.existsSync(path.resolve(base, n)) + \" \" + JSON.stringify(n));\n}\nconsole.log(\"names \" + NAMES.length + \" | startsWith allow \" + nPass + \" | realpath allow \" + sPass);\nconsole.log(\"upload-backup 是 upload 的兄弟目录，但它的绝对路径仍以 upload 这段字符开头\");\nfs.rmSync(root, { recursive: true, force: true });",
+      "codeLang": "javascript",
+      "tips": [
+        "比 `path.relative(base, target)` 的结果更稳：它以 `..` 开头就是越界，自动处理分隔符与大小写。",
+        "realpath 要求文件存在；新文件场景先写临时名、校验、再 `rename` 到最终名，别在校验前落地目标名。",
+        "校验与 `open` 之间路径可变，能加 `O_NOFOLLOW` 就别省；这一步挡的是 TOCTOU 而不是穿越。"
+      ],
+      "pitfalls": [
+        "写成 `startsWith(base)` 而漏了结尾分隔符：`<tmp>/upload-backup` 以 `<tmp>/upload` 开头，兄弟目录整个放行。",
+        "只挡 `../` 字面量：`..\\`、`..%2f`、`....//` 都能过，实测编码形态在 `resolve` 下被放行。",
+        "在 URL 解码之前校验、解码之后再拼路径：校验看的是 `%2f`，拼进去的是 `/`，中间那一步把结论换了。"
+      ]
+    }
+  ]
+}
