@@ -544,10 +544,24 @@ private fun DrawScope.drawPointerLabels(
             cornerRadius = androidx.compose.ui.geometry.CornerRadius(6.dp.toPx()),
             alpha = alpha
         )
-        val layout = tm.measure(
-            label,
-            style = TextStyle(fontSize = 11.sp, color = if (highlighted) onPrimary else muted)
+        // 标签条宽度有限：先按可用宽度测，放不下就缩字号（最低 8sp），行数仍超高再截断加 …
+        // 之前不截断不缩放，长标签（如 "hash 10字段x20B"）会横穿格子边界与相邻标签重叠。
+        val boxW = (w * 0.9f - 10.dp.toPx()).coerceAtLeast(1f)
+        var fontSize = 11
+        fun measured(text: String) = tm.measure(
+            text,
+            style = TextStyle(fontSize = fontSize.sp, color = if (highlighted) onPrimary else muted),
+            constraints = androidx.compose.ui.unit.Constraints(maxWidth = boxW.toInt().coerceAtLeast(1))
         )
+        var layout = measured(label)
+        while (layout.size.width > boxW && fontSize > 8) {
+            fontSize -= 1
+            layout = measured(label)
+        }
+        while (layout.size.height > h - 6.dp.toPx() && label.length > 4) {
+            val cut = label.take((label.length * (h - 6.dp.toPx()) / layout.size.height).toInt().coerceIn(4, label.length - 1)).trimEnd() + "…"
+            layout = measured(cut)
+        }
         drawText(
             layout,
             topLeft = Offset(x + (w * 0.9f - layout.size.width) / 2f, top + (h - layout.size.height) / 2f)
