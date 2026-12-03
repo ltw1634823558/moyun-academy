@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.28.2.001",
+  "sections": [
+    {
+      "title": "概念：请把模型训练的典型流程按顺序排列。 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：把「收数据、做特征、划分、训练、评估、部署」当成一份可以随手重排的清单，会得到一个非常具体的后果——**同一份数据、同一个分类器，只因为两行代码换了位置，报出来的准确率能差 0.1750**。本机实跑（第 3 节给了完整脚本）：120 行 × 200 列纯噪声，标签与每个特征都独立，真实准确率上限是 0.5；如果先在全部 120 行上挑出与标签相关性最高的 10 个特征、再切 5 折交叉验证，得到 **0.7250**；先把 80/40 划分好、只在训练行上挑特征，同一批代码得到 **0.5500**。两个数字都是跑出来的，不是估计；差的那 0.1750 不是模型变强了，而是**测试行在被评估之前就已经参与了选择**。这类错误不抛异常、不让脚本变慢、指标还更好看，所以它是「顺序」问题里唯一一类必须靠流程约束、不能靠跑一遍发现的问题。\n\n② **最小构成**：这条流程由**七个环节**加**三条约束**组成，少一条约束，七个环节排出来的顺序就不唯一。七个环节依次是：数据收集与清洗（交出「行数与缺失处理规则」）、划分训练/验证/测试（交出**固定的行号清单**）、特征工程（交出**只在训练行上拟合**的均值方差、分箱边界、入选特征表）、选模型与超参数训练（交出权重）、验证集评估与调参（交出候选配置的分数）、测试集最终评估（交出一次性的泛化估计）、部署与监控（交出权重摘要 + 配置版本 + 线上指标）。三条约束是：**任何 fit 只能看训练行**——fit 指「从数据里算出参数」的动作，标准化、缺失填充、分箱、目标编码、特征选择全都算；**调参只能读验证集**；**测试集只读一次**。训练集/验证集/测试集是同一批数据按行号切开的三份：验证集用来挑配置，测试集只用来报一个数，两者混用等于把「选择」也做在测试集上。\n\n③ **边界**：顺序排列**不是**脚本的书写顺序，也**不是**数据的物理流向。脚本完全可以先把模块导入完、先把模型对象建好，再回头读数据——只要「算参数」的那一刻没看过测试行，顺序就是对的。它也不等于划分比例的取舍（70/15/15 还是 80/10/10 是另一个问题），不等于 MLOps 流水线编排（那是把七步做成可调度作业），更不等于训练技巧（学习率、正则化）。判据只有一句：**这一步在算自己的输出时，允许读哪些行**。答不上来，说明顺序还没定。\n\n④ **最小例子**：手上 120 行、200 列，标签 60 正 60 负。正确顺序：先切 80 行训练 / 40 行测试 → 只用 80 行算每个特征的均值方差并挑 10 个特征 → 用 80 行算两类中心 → 拿 40 行测试，得 0.5500。错误顺序：先用 120 行算均值和相关系数、挑出 10 个特征 → 再切 80/40 → 交叉验证得 0.7250。两边的模型完全一样（最近类中心），差别只在「挑特征时看没看那 40 行」。上线后真实数据只有 0.5 上下，0.7250 这个数会兑现成一次误判：把一个不比随机猜好多少的模型当成可用模型发出去，掉下来之后还得回滚、重跑整条链。",
+      "tips": [
+        "顺序的判据是「这一步允许看哪些行」，不是脚本里谁写在前面：import 顺序、函数定义顺序都不影响。",
+        "七步里只有一步可以碰测试集：最终评估。第二次读它，就已经在调参了。",
+        "标准化、填充、分箱、特征选择都算 fit：它们都从数据里算出了参数，都必须排在划分之后。"
+      ],
+      "pitfalls": [
+        "把顺序当成风格问题：它每一次错序都会在测试集上兑现成虚高指标，而且不报错、不变慢。",
+        "以为「先清洗再划分」总是对的：清洗里只要出现「按全表均值填充」「按全表分布分箱」，就已经是 fit 了。",
+        "把验证集和测试集合成一个「留出集」：调参和最终评估共用了同一批行，两个数字都不再可信。"
+      ]
+    },
+    {
+      "title": "排序方法：按依赖链排「数据→特征→划分→训练→评估→部署」",
+      "body": "排序不是背口诀，而是把每一步的**输入依赖**写成边，再拓扑排序：每条边回答一句「谁的输出是谁的输入」。骨架链是数据 → 特征 → 划分 → 训练 → 评估 → 部署；但骨架链只保证**产物接得上**，不保证**指标可信**，所以还要把「允许看哪些行」写成第二条约束，两者合起来顺序才唯一。\n\n**为什么光有依赖图不够，能算出来**。本机把七个以上环节（把「特征工程」里的 fit 单列，共 9 个节点）写成 10 条产物依赖边，用位掩码动态规划数线性扩展：只按产物依赖，能排出 **2 种**合法顺序；把「fit 只能看训练行 → 特征工程必须排在划分之后」这一条加上去，只剩 **1 种**。也就是说，纯依赖图**恰好允许**一种错序：collect → clean → **fitfeat → split** → train → val → tune → test → deploy。它每一步的输入都齐备，脚本能跑通，指标也漂亮——这正是错序代码最难被发现的原因。\n\n**反面参照**：如果只按「数据打头、部署收尾」这种口诀筛，9 步的排列里有 **5040 种**都满足头尾条件（也就是 7!），其中只有 2 种满足产物依赖。口诀给出的约束力是 5040 分之 2，等于没有约束。所以「按依赖链排」要落到可数的边上，而不是落在一句话上。\n\n**排的时候顺手做三件事**：一是给每条边标注它传的是什么产物（行号清单、拟合参数、权重、分数），二是给每个 fit 型步骤标注它读了哪些行，三是把「读测试集」这一步单独标红——整条链上只允许出现一次。三步做完，谁该在谁前面就不用讨论了，图上已经写死了。",
+      "code": "# REAL numpy 2.5.4\n# 依赖图能排出多少种顺序？加了「fit 只许看训练行」这条约束后还剩几种？\nimport itertools\n\nSTEPS = (\"collect\", \"clean\", \"split\", \"fitfeat\", \"train\", \"val\", \"tune\", \"test\", \"deploy\")\nIDX = {s: i for i, s in enumerate(STEPS)}\nN = len(STEPS)\n\n# 产物依赖边：谁的输出是谁的输入（只管接得上，不管能看哪些行）\nBASE = ((\"collect\", \"clean\"), (\"clean\", \"split\"), (\"clean\", \"fitfeat\"),\n        (\"split\", \"train\"), (\"fitfeat\", \"train\"), (\"train\", \"val\"),\n        (\"val\", \"tune\"), (\"tune\", \"test\"), (\"split\", \"test\"), (\"test\", \"deploy\"))\n# 行可见性约束：fit 只能看训练行 -> 特征工程必须排在划分之后\nROW = ((\"split\", \"fitfeat\"),)\n\n\ndef count_orders(edges):\n    need = [0] * N\n    for a, b in edges:\n        need[IDX[b]] |= 1 << IDX[a]\n    dp = [0] * (1 << N)\n    dp[0] = 1\n    for mask in range(1 << N):\n        if not dp[mask]:\n            continue\n        for i in range(N):\n            if mask >> i & 1 or need[i] & ~mask:\n                continue\n            dp[mask | 1 << i] += dp[mask]\n    return dp[(1 << N) - 1]\n\n\nbase_only = count_orders(BASE)\nwith_row = count_orders(BASE + ROW)\nprint(\"[deps] 产物依赖边 %d 条\" % len(BASE))\nprint(\"[deps] 只用产物依赖，可排 %d 种顺序\" % base_only)\nprint(\"[deps] 再加行可见性约束，只剩 %d 种\" % with_row)\nprint(\"[deps] 被这条约束否掉的 = %d 种（特征工程排在划分之前）\" % (base_only - with_row))\n\n# 反面：只按口诀「数据打头、部署收尾」，有多少种顺序看着都合法\nnaive = sum(1 for p in itertools.permutations(STEPS)\n            if p[0] == \"collect\" and p[-1] == \"deploy\")\nprint(\"[deps] 只按 数据打头+部署收尾 的 9 步顺序：%d 种\" % naive)\n\nbad = 0\nexample = None\nfor p in itertools.permutations(STEPS):\n    pos = {s: i for i, s in enumerate(p)}\n    if any(pos[a] > pos[b] for a, b in BASE):\n        continue\n    if pos[\"fitfeat\"] < pos[\"split\"]:\n        bad += 1\n        if example is None:\n            example = p\nprint(\"[deps] 依赖全合法却把 fitfeat 排在 split 前的：%d 种\" % bad)\nprint(\"[deps] 错的那一种：\" + \" -> \".join(example))\n\ncanon = (\"collect\", \"clean\", \"split\", \"fitfeat\", \"train\", \"val\", \"tune\", \"test\", \"deploy\")\npos = {s: i for i, s in enumerate(canon)}\nprint(\"[deps] 正确顺序 依赖全满足=%s, fitfeat 在 split 之后=%s\"\n      % (all(pos[a] < pos[b] for a, b in BASE), pos[\"fitfeat\"] > pos[\"split\"]))\n",
+      "codeLang": "python",
+      "tips": [
+        "先给每条边写「传的是什么产物」：写不出产物的边，往往是两个人各自记着的口头约定。",
+        "fit 型步骤（标准化、填充、分箱、选择）要在图上单独标出它读了哪些行，这是唯一能自动检查的部分。",
+        "结论要看数字：本例 5040 种头尾合法的顺序里只有 2 种产物接得上、1 种指标可信。"
+      ],
+      "pitfalls": [
+        "按记忆排序不看边：一插进新步骤（比如加一步「样本去重」），整条链的位置都得重算。",
+        "以为拓扑序唯一：同一张依赖图能排出多种合法顺序，其中一部分会把 fit 排到划分之前。",
+        "把「能跑通」当成「顺序对」：错的那一种顺序恰恰跑得最顺，因为它的输入全都齐备。"
+      ]
+    },
+    {
+      "title": "正确顺序七步：每一步交出什么、允许看哪些行",
+      "body": "正确顺序是：**数据收集与清洗 → 划分训练/验证/测试 → 特征工程（只在训练集拟合）→ 选模型与超参数训练 → 验证集评估与调参 → 测试集最终评估 → 部署与监控**。七个环节的交接物分别是：清洗交行数与缺失处理规则；划分交一份**固定行号清单**（不是「70%」这种比例，比例换一次种子就换一批行）；特征工程交只在训练行上拟合的参数；训练交权重；验证评估交候选配置的分数表；测试评估交一个一次性的数；部署交权重摘要 + 配置版本。监控交的是线上指标，属真实线上系统行为，本机没有线上系统，这一段无法复核。\n\n**只挪一格，数字就变**。把「特征工程」挪到划分之前：先在 120 行全量上按相关系数挑 10 个特征，再切 5 折交叉验证，得 **0.7250**；先切 80/40、只在训练行上挑，得 **0.5500**；虚高 **0.1750**。数据是 120 行 × 200 列纯噪声，标签与每个特征独立，所以 0.5500 只是「40 行测试集」的正常抖动，0.7250 则全部来自泄漏。\n\n**一个必须说清的量级问题**：泄漏有多严重，取决于哪一步被提前。同一份数据里只把「标准化」提前（特征仍只在训练行上挑，但均值方差取自全量 120 行），留出集得 **0.5250**，比正确做法还低 0.0250——这不是说标准化泄漏无害，而是说它的量级与「行数、列数、测试集大小」强相关，在 120 行 200 列这个设置下被 40 行测试集的抖动盖住了。真正致命的是**选择类**泄漏：特征选择、目标编码、过采样都要看标签，一旦在全量上做，选出来的名单本身就带着测试行的标签信息。旁证就在输出里：两批各挑 10 个特征，**只有 5 个重合**——「选中谁」对行集高度敏感，那用全量选出的名单去评估留出集，等于让留出集提前投了票。\n\n**七步里唯一不能省的是「划分交出行号」**。划分不交行号，后面每一步都得自己再切一次数据，等于每一步都可能换一批行，泄漏和不可复现会同时出现。脚本里用同一个 order 数组索引训练行与测试行，切一次、用到底，这就是可复现的最小要求。",
+      "codeLang": "python",
+      "tips": [
+        "划分交出的是行号清单，不是百分比：比例换种子就换行，行号才是可复现的那一半。",
+        "选择类泄漏（特征选择、目标编码、过采样）比标准化泄漏严重一个量级，因为它直接读了标签。",
+        "两批各挑 10 个特征只有 5 个重合：名单对行集敏感，所以名单必须在训练集上定死。"
+      ],
+      "pitfalls": [
+        "先全量标准化再划分：本例 0.1750 的虚高里标准化只占 0.0250 且方向还可能反，于是很多人误判成「标准化无所谓」。",
+        "在清洗阶段就按全表均值填充缺失：填充也是 fit，同样把测试行的统计量带进训练。",
+        "以为交叉验证已经防住泄漏：只要 CV 之前做过全量 fit，折内评估照样被污染。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 纯噪声数据（y 与 200 个特征全独立）：全量选特征能把 CV 准确率刷到多少？\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nn, p, k = 120, 200, 10\nX = rng.normal(0.0, 1.0, (n, p))\ny = np.repeat([0, 1], n // 2)\nrng.shuffle(y)\n\n\ndef top_k_by_corr(Xs, ys, k):\n    Xc = Xs - Xs.mean(0)\n    yc = ys - ys.mean()\n    corr = Xc.T @ yc / (np.sqrt((Xc ** 2).sum(0) * (yc ** 2).sum()) + 1e-12)\n    return np.argsort(-np.abs(corr))[:k]\n\n\ndef standardize(Xs, mu, sd):\n    return (Xs - mu) / sd\n\n\ndef nearest_centroid(Xtr, ytr, Xte):\n    c0 = Xtr[ytr == 0].mean(0)\n    c1 = Xtr[ytr == 1].mean(0)\n    d0 = ((Xte - c0) ** 2).sum(1)\n    d1 = ((Xte - c1) ** 2).sum(1)\n    return (d1 < d0).astype(int)\n\n\ndef acc(a, b):\n    return float((a == b).mean())\n\n\n# --- 错误顺序：先在全部 120 行上选特征、算均值方差，再切折做 CV ---\nsel_all = top_k_by_corr(X, y, k)\nmu_all, sd_all = X.mean(0), X.std(0)\nZ_all = standardize(X[:, sel_all], mu_all[sel_all], sd_all[sel_all])\nfold = rng.permutation(n) % 5\nscores = []\nfor f in range(5):\n    tr, te = fold != f, fold == f\n    pred = nearest_centroid(Z_all[tr], y[tr], Z_all[te])\n    scores.append(acc(pred, y[te]))\ncv_leak = float(np.mean(scores))\n\n# --- 正确顺序：先按行号划分，再只用训练行选特征、算均值方差 ---\norder = rng.permutation(n)\ntr_idx, te_idx = order[:80], order[80:]\nXtr, ytr, Xte, yte = X[tr_idx], y[tr_idx], X[te_idx], y[te_idx]\nsel_tr = top_k_by_corr(Xtr, ytr, k)\nmu_tr, sd_tr = Xtr.mean(0), Xtr.std(0)\nZtr = standardize(Xtr[:, sel_tr], mu_tr[sel_tr], sd_tr[sel_tr])\nZte = standardize(Xte[:, sel_tr], mu_tr[sel_tr], sd_tr[sel_tr])\nheld = acc(nearest_centroid(Ztr, ytr, Zte), yte)\n\n# --- 半错：特征只在训练行选，但均值方差来自全量（只泄漏了标准化） ---\nZs_tr = standardize(Xtr[:, sel_tr], mu_all[sel_tr], sd_all[sel_tr])\nZs_te = standardize(Xte[:, sel_tr], mu_all[sel_tr], sd_all[sel_tr])\nheld_scale_leak = acc(nearest_centroid(Zs_tr, ytr, Zs_te), yte)\n\nprint(\"[leak] 数据 %d 行 x %d 列，y 与所有特征独立，真实上限约 0.5\" % (n, p))\nprint(\"[leak] 先全量选特征+全量标准化，再 5 折 CV: %.4f\" % cv_leak)\nprint(\"[leak] 选的 10 个特征，两批重合 %d 个\" % len(set(sel_all.tolist()) & set(sel_tr.tolist())))\nprint(\"[leak] 只泄漏标准化（全量均值方差），留出集: %.4f\" % held_scale_leak)\nprint(\"[leak] 先划分再拟合，留出集: %.4f\" % held)\nprint(\"[leak] 全量选择相对留出集抬高了 %.4f\" % (cv_leak - held))\nprint(\"[leak] 仅标准化泄漏抬高 %.4f\" % (held_scale_leak - held))\n"
+    },
+    {
+      "title": "两对易混：划分与特征工程谁先、调参与最终评估谁先",
+      "body": "两对最容易搞反的相邻步骤，共同点是「先后一换指标就不可信」，区别在于被污染的东西不同：**划分与特征工程**这一对，泄漏的是**行**（测试集的行参与了统计量计算）；**调参与最终评估**这一对，泄漏的是**选择**（测试集的分数参与了配置挑选）。前一对已经用 0.7250 对 0.5500 量过了，这一节量后一对。\n\n**先调参后评估**：验证集负责挑，测试集只报一个数，模型不因测试集分数改变而改变。**先评估后调参**（也就是「直接在测试集上挑最好的那组」）：报出来的数字变成「21 组里测试集最高的那个」，它包含两部分——真实能力 + 从 21 个噪声实现里取最大值的运气。\n\n**这个偏差有多大，跑 150 次重复**：每次重新生成数据，训练 150 行 / 验证 80 行 / 测试 60 行，21 组 kNN 的 k 值。按验证集挑、测试集只报一次，150 次平均 **0.6496**；直接在测试集上挑并报最大值，150 次平均 **0.7156**。差 **0.0660**，占可信值的 **10.2%**。注意这个偏差是**系统性的**：单次运行里它可能只有 0.01，也可能有 0.12，看上去像「波动」，但重复 150 次后它稳定地站在同一侧——它不会自己消失。\n\n**为什么两次读测试集就等于调参**：测试集上的 60 个样本本身有抽样噪声，21 组配置在这 60 个样本上的分数共享同一批噪声。取最大值，等于优先挑中「恰好在这 60 个样本上走运」的那一组，而这部分运气在新数据上不复现。同理，验证集被反复用来挑配置时也会出现轻度同类偏差（挑几十轮以后验证分同样偏高），只是它被设计成「允许消耗」的那一份，代价可控。\n\n**判据落到一句话**：一份数据被读过多少次、用来做过几次决定，决定它还能不能当「估计」。划分交行号、特征只在训练行拟合、验证集挑配置、测试集报一次——四件事按这个顺序做，两对易混就不会混。",
+      "codeLang": "python",
+      "tips": [
+        "测试集读第二次就等于在调参：报出来的 0.7156 里有 0.0660 是「21 组里取最大」的运气。",
+        "偏差要按重复平均看：单次可能 0.01 也可能 0.12，看上去像波动，其实是系统性偏高。",
+        "验证集可以反复消耗，测试集只能读一次；两者混成一个集合，两个数字一起作废。"
+      ],
+      "pitfalls": [
+        "把「测试集上最好」写进报告：这是 21 组里挑出来的最优值，不是这组配置的泛化估计。",
+        "在验证集上挑了几十轮之后仍把验证分当结论：验证集也会被过拟合，只是它允许被消耗。",
+        "以为多跑几次取平均能救回来：每次都读测试集，平均的是同一份污染的多个副本。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 150 次重复：按验证集挑配置 vs 直接在测试集上挑，报出来的数系统性差多少\nimport numpy as np\n\nrng = np.random.default_rng(4242)\nKS = list(range(1, 42, 2))          # 21 组配置\nREPS = 150\nn_tr, n_va, n_te, d = 150, 80, 60, 10\nW = np.array([0.9, -0.7, 0.5, 0.4, -0.3, 0.2, 0.1, -0.1, 0.1, 0.1])\n\n\ndef acc(p, t):\n    return float((p == t).mean())\n\n\ndef knn(Xtr, ytr, Xte, k):\n    d2 = ((Xte[:, None, :] - Xtr[None, :, :]) ** 2).sum(2)\n    return (ytr[np.argsort(d2, axis=1)[:, :k]].mean(1) > 0.5).astype(int)\n\n\nhonest, cherry = [], []\nfor _ in range(REPS):\n    X = rng.normal(0.0, 1.0, (n_tr + n_va + n_te, d))\n    y = ((X @ W + 1.6 * rng.normal(0.0, 1.0, len(X))) > 0).astype(int)\n    Xtr, ytr = X[:n_tr], y[:n_tr]\n    Xva, yva = X[n_tr:n_tr + n_va], y[n_tr:n_tr + n_va]\n    Xte, yte = X[n_tr + n_va:], y[n_tr + n_va:]\n    va = [acc(knn(Xtr, ytr, Xva, k), yva) for k in KS]\n    te = [acc(knn(Xtr, ytr, Xte, k), yte) for k in KS]\n    honest.append(te[int(np.argmax(va))])   # 先调参后评估：验证集挑，测试集只报一次\n    cherry.append(max(te))                  # 直接在测试集上挑，报最大值\n\nhonest = float(np.mean(honest))\ncherry = float(np.mean(cherry))\nprint(\"[order] 重复 %d 次，每次 %d 组配置，训练/验证/测试 = %d/%d/%d\" % (REPS, len(KS), n_tr, n_va, n_te))\nprint(\"[order] 先调参后评估（验证集挑）平均 test = %.4f\" % honest)\nprint(\"[order] 直接在测试集上挑并报最大值     平均 = %.4f\" % cherry)\nprint(\"[order] 乐观偏差 = %.4f（%d 组里挑 1 组，直接吃掉了测试集的噪声）\"\n      % (cherry - honest, len(KS)))\nprint(\"[order] 偏差占可信值的 %.1f%%\" % (100.0 * (cherry - honest) / honest))\n"
+    },
+    {
+      "title": "三个真实错误：泄漏、虚高与回退代价",
+      "body": "三个错误都真实会发生，形态、数字、以及它们为什么容易发生，逐个说。\n\n**错误一：先做全量标准化/全量选择，再划分**。形态是「在划分之前先 fit 一遍 scaler 或特征选择器」，因为代码读起来天经地义：数据先清洗、再预处理、最后才分训练测试。实跑代价见第 3 节：0.7250 对 0.5500，虚高 0.1750。为什么容易发生：这段代码不报错、不变慢，指标反而更好看，代码评审时只会看到「先清洗数据」，看不出「清洗时读了测试行」。\n\n**错误二：用测试集调参**。形态是「跑完 21 组超参，把测试集上最好的那组写进报告」。实跑代价见第 4 节：150 次重复平均 0.7156 对 0.6496，系统性偏高 0.0660。为什么容易发生：单次偏差看起来像随机波动，团队会把它归因成「这次数据比较走运」，于是每轮都这么干。\n\n**错误三：跳过验证集，直接拿测试集当验证集用**，前两个错误的合并版。下面这个块把它和回退代价一起量化：12 组候选，数据是 300 列纯噪声、标签与特征独立，真实上限 0.5；其中 4 组走错序流水线（fit 排在划分之前，评估行也进了特征选择）。结果是**验证分最高的那组恰好是错序组**：cand-09 验证 0.7600，换到 200 行新数据只剩 0.5750，掉 **0.1850**；4 组错序候选的验证分平均虚高 **0.1912**，而 8 组可信候选的「验证分与新数据分」平均只差 **0.0538**。于是虚高把 4 组错序候选直接推到榜首，上线 1 次、回滚 1 次，回滚后改发 cand-08（验证 0.5000、新数据 0.5800）。一次回退要重跑 **5 段**：split → fitfeat → train → eval → deploy。\n\n**回退代价为什么贵**：错序不改变训练耗时，它改变的是「什么时候发现」。等线上监控看到指标掉下来（真实线上告警链路、值班响应、流量灰度的具体行为属上游数据，本机无线上系统无法复核），已经消耗了一次发布窗口、一批真实流量，还要重跑整条链并重新走一遍审批。而如果顺序是对的，这 0.1850 的落差在验证集上就会显示成一个**低于预期**的分数——不会发布，也就没有回退。",
+      "codeLang": "python",
+      "tips": [
+        "错序不改变训练耗时，它改变你什么时候发现：训练时一切正常，上线后才掉点。",
+        "验证分最高的那组恰好是错序组（0.7600），回滚后改发的可信组只有 0.5000——虚高会把好模型挤掉。",
+        "一次回退重跑 5 段：split → fitfeat → train → eval → deploy，成本是顺序错误的账单价。"
+      ],
+      "pitfalls": [
+        "把「验证分 0.7600」当成模型有能力：同一组候选换 200 行新数据只剩 0.5750，差 0.1850。",
+        "以为回滚就是把旧版本文件拷回去：旧版本已经不满足当前口径，还要重跑 5 段并重新审批。",
+        "只对比最终指标不看中间段：4 组错序候选的验证分虚高 0.1912，指标更好看，血缘已经断了。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 12 组候选：错序那 4 组验证分虚高，按验证分上线后掉多少、回滚要重跑几段\nimport numpy as np\n\nrng = np.random.default_rng(20261204)\np, k, n_eval, n_fresh = 300, 8, 200, 200\n\n\ndef top_k(Xs, ys, k):\n    Xc = Xs - Xs.mean(0)\n    yc = ys - ys.mean()\n    c = Xc.T @ yc / (np.sqrt((Xc ** 2).sum(0) * (yc ** 2).sum()) + 1e-12)\n    return np.argsort(-np.abs(c))[:k]\n\n\ndef means(Xs, ys, cols):\n    Z = Xs[:, cols]\n    return Z[ys == 1].mean(0), Z[ys == 0].mean(0)\n\n\ndef score(Xs, ys, cols, m):\n    c1, c0 = m\n    Z = Xs[:, cols]\n    d1 = ((Z - c1) ** 2).sum(1)\n    d0 = ((Z - c0) ** 2).sum(1)\n    return float(((d1 < d0).astype(int) == ys).mean())\n\n\nrows = []\nfor i in range(12):\n    Xa = rng.normal(0.0, 1.0, (n_eval, p))\n    ya = np.repeat([0, 1], n_eval // 2)[rng.permutation(n_eval)]\n    Xn = rng.normal(0.0, 1.0, (n_fresh, p))\n    yn = np.repeat([0, 1], n_fresh // 2)[rng.permutation(n_fresh)]\n    if i % 3 == 0:                      # 错序：fit 排在划分之前，评估行也进了选择\n        cols = top_k(Xa, ya, k)\n        m = means(Xa, ya, cols)\n        claimed, real = score(Xa, ya, cols, m), score(Xn, yn, cols, m)\n        tag = \"leak\"\n    else:                               # 正确：先切一半拟合、另一半评估\n        h = n_eval // 2\n        cols = top_k(Xa[:h], ya[:h], k)\n        m = means(Xa[:h], ya[:h], cols)\n        claimed, real = score(Xa[h:], ya[h:], cols, m), score(Xn, yn, cols, m)\n        tag = \"ok\"\n    rows.append((i, tag, claimed, real))\n\nprint(\"[rollback] 12 组候选（y 与特征独立，真实上限 0.5），其中错序 %d 组\"\n      % sum(1 for r in rows if r[1] == \"leak\"))\nfor i, tag, c, r in rows:\n    print(\"[rollback] cand-%02d %-4s 验证分 %.4f -> 新数据 %.4f  差 %+.4f\" % (i, tag, c, r, r - c))\nleaks = [r for r in rows if r[1] == \"leak\"]\noks = [r for r in rows if r[1] == \"ok\"]\nbest = max(leaks, key=lambda r: r[2])\nprint(\"[rollback] 验证分最高的是 cand-%02d（%s）：%.4f，上线后 %.4f，掉 %.4f\"\n      % (best[0], best[1], best[2], best[3], best[2] - best[3]))\nprint(\"[rollback] 错序组验证分平均虚高 %.4f，可信组平均 |验证-新数据| = %.4f\"\n      % (float(np.mean([c - r for _, _, c, r in leaks])),\n         float(np.mean([abs(c - r) for _, _, c, r in oks]))))\npick = max(oks, key=lambda r: r[3])\nprint(\"[rollback] 回滚后改发 cand-%02d：验证 %.4f，新数据 %.4f\"\n      % (pick[0], pick[2], pick[3]))\nprint(\"[rollback] 一次回退重跑 5 段：split -> fitfeat -> train -> eval -> deploy\")\nprint(\"[rollback] 12 组里验证分可信的只有 %d 组，虚高把 4 组错序候选推到榜首\" % len(oks))\n"
+    }
+  ]
+}

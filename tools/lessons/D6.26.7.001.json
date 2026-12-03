@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.26.7.001",
+  "sections": [
+    {
+      "title": "概念：这个优化叫 KV Cache——缓存已算过的注意力键值，它是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：自回归解码（每步只吐一个 token，再把它接回输入继续算）里，第 t 步真正新增的信息只有 1 个 token，而注意力要看的却是整段上下文。没有缓存时，第 t 步必须把 n 个 token 的 Key/Value 重新投影一遍，再算一张 n×n 的分数矩阵，算完把其中 n-1 份早就不再变化的结果当场丢掉。可判定的后果有两条：一是生成第 129 个 token 时，无缓存要做的乘加正好是有缓存的 129 倍（第 3 节实跑，比值精确等于上下文长度）；二是每步延迟随上下文线性上涨，用户感到的是「同一句话越聊越慢，首字吐出来之后越吐越慢」。这个优化做的事就是：把算过就不再变的 Key/Value 按 token 留下来，第 t 步只算新的那一个，历史部分直接读。它的正式名字叫 **KV Cache**（键值缓存，也写作 KV 缓存）。\n\n② **最小构成**：四件东西缺一不可。**K 缓存**与**V 缓存**：每层各一份，形状是 [batch, kv_heads, seq_len, head_dim]，存每个 token 的 key 向量（用来被打分）和 value 向量（用来被加权）；只存 K、V，**不存 Q**——Q 只被当前这一步用一次，没有第二个读者。**写指针 cur_len**：一个整数，等于已缓存的 token 数，新 token 的 K/V 写到 cur_len 这一格，写完加一；它同时是位置编码的依据，位置错一格，后面全偏。**读窗口 [0, cur_len)**：decode 时只在这个范围上做「1 个 query 对 n 个 key」的注意力，而不是「n 对 n」。工程实现还多一层**生命周期管理**：按请求分配、结束回收、前缀相同的请求能否共用块——它不属于数学定义，却决定显存利用率，也决定多请求共享时会不会串味（第 5 节）。\n\n③ **边界**：四处最容易混。第一，它不是**模型权重缓存**：权重是常量、与输入无关、进程启动就固定；KV 是每个请求、每个 token 现算出来的激活值，请求结束就该释放。第二，它不是训练里的**激活重算**（activation checkpointing）：那个省的是反向传播要用的中间结果，方向朝 backward；KV Cache 省的是前向 decode 的重复投影。第三，它不等于 **RNN 的隐状态**：RNN 把历史压成一个定长向量，显存不随序列涨、但信息被压掉；KV Cache 给每个 token 留一份，显存线性涨，换来「能精确回看任意历史 token」。第四，**前缀缓存**（prefix caching）不是另一个机制，它就是复用已有 KV 块的做法，属于 KV Cache 的调度层。还有一条最容易被忽略：缓存不改变数值结果——因果掩码（第 i 个 token 只能看 0..i）保证已算出的 K/V 不会被后来的 token 改写，所以缓存与全量重算逐位等价，它改的是成本结构，不是精度。\n\n④ **一个最小例子**：取公开的 7B 量级配置——32 层、32 个 KV 头、每头 128 维、fp16 每元素 2 字节（这组配置取自公开模型，属上游数据，本机没有权重也没有 GPU，下面只验算算术）。一个 token 在一层里的 K 是 32×128 = 4096 个数，V 又是 4096 个，合计 8192 个数 = 16 KB；乘 32 层，一个 token 占 512 KB。生成到 1024 个 token：512 MB；到 4096 个 token：2 GiB；线上开 16 条并发、每条都到 4096：32 GiB，而卡上还要先放 13 GiB 的权重。这就是同一枚硬币的两面：它把算力从 O(n²) 压到 O(n)，同时把显存从 0 抬到 O(n)。",
+      "tips": [
+        "四件套：K 缓存、V 缓存、写指针 cur_len、读窗口 [0, cur_len)；Q 不进缓存。",
+        "这个名字是为了回答一道定义题：缓存的是「已算过的注意力键值」，省的是「重复计算」。",
+        "缓存不改变数值结果：因果掩码保证已算的 K/V 不会被后面改写，它改的是成本结构。"
+      ],
+      "pitfalls": [
+        "以为 Q 也要缓存：Q 只被当前这一步用一次，存下来没有读者，只白占显存。",
+        "把 KV Cache 与模型权重缓存混为一谈：权重是常量，KV 是每请求现算的激活值。",
+        "以为这是近似手段、会掉精度：因果掩码下缓存与全量重算逐位等价。"
+      ]
+    },
+    {
+      "title": "逐句拆题干：五个短语各钉死一条可判定的设计决定",
+      "body": "这句话不是一句比喻，它每个短语都对应一个能验证或能否证的判断，考试里填空考的正是最后一个短语所指的名字：题干写「推理时缓存已算过的注意力键值以避免重复计算，这个优化叫 ____ Cache」，空格里填 **KV**。\n\n**「推理时」**：训练阶段的反向传播要重算前向图，缓存帮不上忙，反而要额外存激活；所以这个优化只发生在推理（inference）的 decode 环节——方向是前向、粒度是单请求、节奏是逐 token。**「缓存」**：缓存意味着「写一次、读多次」，是拿空间换时间；它不改变算出来的数值，只改变重复次数。**「已算过」**：这三个字是有前提的，而且这个前提可以当场验：因果掩码（第 i 个 token 只能看 0..i）下，第 i 个 token 的 K/V 只由它自己和之前的 token 决定，所以追加新 token 后前缀一格都不变——下面这段代码在 n=5 时追加 1 个 token，因果聚合下 0/5 行发生变化、最大偏移 0.0e+00；换成双向聚合（每个 token 都看整段序列）则 5/5 行全部改变、最大偏移 0.2602。这就是为什么 BERT 那类编码器用不了这个缓存：它的「已算过」不成立。**「注意力键值」**：明确指 K 和 V 两个投影，不含 Q；Q 是「当前这一步的问题」，每个新 token 都要重新问一次，没有第二读者，存下来只白占显存。**「避免重复计算」**：省的是同一份 K/V 被反复投影的次数，不是省掉注意力本身——decode 仍然要做 1×n 的打分与加权，只是从「n 个 query 对 n 个 key」退化成「1 个对 n 个」。\n\n把五个短语连起来读，它其实是一条因果链：因为（因果掩码下）已算过的 K/V 不会变 → 所以可以缓存 → 所以只需算新的那一个 → 所以重复计算被消掉。链上任何一环断了，缓存就不成立：没有因果掩码，链在第一个箭头断；Q 也进缓存，链在第三个箭头断（存了没人读）。名字就是这五个短语的压缩：Key-Value Cache，中文写作 KV 缓存。答题写「KV Cache」「KV 缓存」都对；只写「Cache」通常判错，因为它没说明缓存的是什么——缓存的东西正是这道定义题的核心。",
+      "tips": [
+        "五个短语逐条能判真假：推理时（非训练）、缓存（非重算）、已算过（因果掩码前提）、键值（K/V 非 Q）、避免重复（不是取消注意力）。",
+        "填空填 KV；只写 Cache 判错，因为它没说明缓存的是什么。",
+        "「已算过」是判据不是修辞：实跑下因果聚合前缀 0/5 行变，双向聚合 5/5 行变。"
+      ],
+      "pitfalls": [
+        "把它答成「注意力缓存」这类模糊说法：定义题要的是 Key-Value 两个投影，缺一半就错。",
+        "以为缓存是为了省掉注意力计算：注意力每步照做，省的是历史 token 的 Q/K/V 投影。",
+        "以为训练也能用同一份缓存加速：训练要反向传播，缓存既不省时间也不省显存。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 「已算过」成立的前提：因果聚合下追加 token 前缀逐位不变，双向聚合下全变\nimport numpy as np\n\nrng = np.random.default_rng(7)\nn, d = 5, 6\nX = rng.normal(size=(n, d))\nW = rng.normal(size=(d, d)) * 0.4\n\ndef causal_h(X):\n    h = X @ W\n    out = np.zeros_like(h)\n    acc = np.zeros(d)\n    for i in range(len(X)):\n        acc = acc + h[i]          # 只累加 0..i：第 i 个 token 看不到后面\n        out[i] = acc / (i + 1)\n    return out\n\ndef bidir_h(X):\n    h = X @ W\n    m = h.mean(axis=0)            # 每个 token 都看整段序列\n    return 0.5 * h + m\n\nh_c, h_b = causal_h(X), bidir_h(X)\nX2 = np.vstack([X, rng.normal(size=(1, d))])   # 追加 1 个 token\nh_c2, h_b2 = causal_h(X2), bidir_h(X2)\n\nprint(\"append 1 token to n=%d\" % n)\nprint(\"causal prefix: unchanged=%s maxabs=%.1e\" % (np.array_equal(h_c2[:n], h_c), np.abs(h_c2[:n] - h_c).max()))\nprint(\"bidir  prefix: unchanged=%s maxabs=%.4f\" % (np.array_equal(h_b2[:n], h_b), np.abs(h_b2[:n] - h_b).max()))\nprint(\"changed rows: causal=%d/%d  bidir=%d/%d\"\n      % (int((np.abs(h_c2[:n] - h_c).max(axis=1) > 0).sum()), n,\n         int((np.abs(h_b2[:n] - h_b).max(axis=1) > 0).sum()), n))\nprint(\"verdict: causal -> 已算过的 K/V 可复用; bidir -> 被后来 token 改写, 缓存失效\")",
+      "codeLang": "python"
+    },
+    {
+      "title": "缓存什么、存在哪：只存 K 和 V、按层按请求放在显存里，读窗口是 [0, n)",
+      "body": "先把「存什么」钉死。一层注意力里，输入 X（形状 [n, d]）经三个投影得到 Q = X·W_Q、K = X·W_K、V = X·W_V，其中只有 K 和 V 会被后续每一步反复读取：K 用来和每个新 query 打分，V 用来按分数加权求和。Q 呢？它和 K 打分一次就没人再要了——每个新 token 都有自己的 Q。所以缓存的对象精确地是「每层、每个 token 的 K 和 V」，形状 [batch, kv_heads, n, head_dim]；不是整段隐藏状态 X（存 X 还得每步重投影，等于没省）。\n\n再说「存在哪」。它存在推理进程的显存里（GPU 的 HBM），和模型权重并列但性质完全不同：权重是所有请求共享的常量，K/V 是每个请求私有、随 token 增长的张量。管理方式有两种代表：一是按请求预留一段最大长度的连续张量，实现简单但按上限占位、浪费大；二是分页（PagedAttention 那类做法），把缓存切成固定大小的块，用块表把逻辑位置映射到物理块，按需分配、可回收。两种方式都必须维护一个 cur_len——「这份缓存已经写到第几格」，它既是写指针，也是位置编码与读窗口的依据。\n\n最后回答「为什么能把每步从 O(n²) 降到 O(n)」。无缓存时第 t 步要为 n 个 token 各做 Q/K/V 与输出共 4 次 d×d 投影、再算 n×n 的分数矩阵，单层乘加是 4nd² + 2dn²；有缓存时第 t 步只投影 1 个新 token，分数矩阵从 n×n 退化成 1×n，单层乘加是 4d² + 2dn。两者相除精确等于 n——实跑打出的四个点是 129.00 / 192.00 / 256.00 / 384.00，上下文多长，倍数就多大，一分不差；整段「提示 128 + 生成 256」的累计账是 5.6697e11 对 1.4579e14，比值 257.1，也就是无缓存把 99.6% 的算力花在重算已经算过的东西上。\n\n还有三个数字要点，常被讲漏。其一，有缓存后每步仍不是常数：常数项 4·d²·L = 2147483648 次乘加（新 token 的投影，与上下文无关），线性项 2·d·L = 262144 次乘加／每个上下文 token，两者在 n = 2d = 8192 处打平——4096 上下文时注意力只占单步的三分之一，8192 之后才主导。其二，O 记号说的是「单步随上下文长度怎么长」，不是「整段生成线性」：生成 G 个 token 的累计仍对 G 二次，只是从三次降下来。其三，缓存的数值与重算完全一致：实跑里逐行重算与「算完就存」得到 equal=True、最大偏移 0.0e+00；换成整段批量矩阵乘才出现 4.4e-16 的差，那是浮点求和顺序（换了一种乘法的分块方式），不是算法误差。",
+      "tips": [
+        "缓存对象 = 每层每 token 的 K 和 V；Q 不缓存，因为它只有当前这一步一个读者。",
+        "读窗口 [0, cur_len) 是 decode 的全部动作：1 个 query 对 n 个 key，不再有 n×n。",
+        "「降到 O(n)」指单步对上下文长度线性；生成 G 个 token 的累计仍是 O(G²)。"
+      ],
+      "pitfalls": [
+        "以为缓存的是整段隐藏状态 X：真正被反复读的是 K、V 两个投影结果，存 X 还要每次重投影。",
+        "把 O(n²)→O(n) 理解成全程线性：生成 G 个 token 的累计仍是 O(G²)。",
+        "把缓存与批量矩阵乘的 4.4e-16 说成「缓存掉精度」：那是浮点求和顺序，逐行重算差值为 0。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 有/无 KV Cache：decode 第 t 步的乘加次数（纯计数，不靠计时）\nimport numpy as np\n\nL, h, dh = 32, 32, 128\nd = h * dh\nP, G = 128, 256\n\ndef step_macs(n, cached):\n    if cached:\n        proj = 4 * d * d          # 只投影 1 个新 token\n        attn = 2 * d * n          # 1 个新 query 对 n 个历史 key\n    else:\n        proj = 4 * n * d * d      # n 个 token 全部重新投影\n        attn = 2 * d * n * n      # n 个 query 对 n 个 key\n    return L * (proj + attn)\n\nrows = []\ntot_c = tot_u = 0\nfor t in range(1, G + 1):\n    n = P + t\n    c, u = step_macs(n, True), step_macs(n, False)\n    tot_c += c\n    tot_u += u\n    if t in (1, 64, 128, 256):\n        rows.append((t, n, c, u, u / c))\n\nprint(\"L=%d kvh=%d dh=%d d=%d prompt=%d gen=%d\" % (L, h, dh, d, P, G))\nprint(\" step  ctx_n        cached       uncached   ratio\")\nfor t, n, c, u, r in rows:\n    print(\"%5d %6d  %12.4e  %12.4e  %7.2f\" % (t, n, c, u, r))\nprint(\"decode_total cached=%.4e uncached=%.4e ratio=%.1f\" % (tot_c, tot_u, tot_u / tot_c))\nprint(\"per-step const=4*d*d*L=%d  slope=2*d*L=%d per ctx token\" % (4 * d * d * L, 2 * d * L))\nprint(\"breakeven n = 2*d = %d\" % (2 * d))\n\n# 缓存里读到的 K/V 与「重新算一遍」是否一致\nrng = np.random.default_rng(20261203)\nn_tok, dm = 6, 8\nX = rng.normal(size=(n_tok, dm))\nWk = rng.normal(size=(dm, dm)) * 0.3\n\nKfull = np.zeros((n_tok, dm))            # 逐行重算（与缓存写入同一种运算）\nKcache = np.zeros((n_tok, dm))\ncur = 0\nfor i in range(n_tok):\n    row = X[i] @ Wk                       # 一次只算这一行，算完即存\n    Kcache[cur] = row\n    Kfull[i] = X[i] @ Wk                  # 隔一步再算一遍，模拟\"没有缓存\"\n    cur += 1\nprint(\"rowwise: equal=%s maxabs=%.1e cur_len=%d\" % (np.array_equal(Kcache, Kfull), np.abs(Kcache - Kfull).max(), cur))\nKbatch = X @ Wk                           # 整段批量矩阵乘（换一种求和顺序）\nprint(\"batched vs cached: maxabs=%.1e (浮点求和顺序差异, 非算法误差)\" % np.abs(Kbatch - Kcache).max())",
+      "codeLang": "python"
+    },
+    {
+      "title": "代价：显存随序列线性涨，生命周期必须按请求管",
+      "body": "缓存不是免费的，它的账单可以写成一个乘法：**2 × 层数 L × KV 头数 h_kv × head_dim d_h × 序列长 S × batch B × 每元素字节**。2 是 K、V 各一份；L 因为每层都有自己的一套 K/V，第 1 层的 K 不能给第 2 层用；h_kv 在 GQA（分组查询注意力，多个 query 头共用一组 KV 头）/MQA 下小于 Q 头数，是唯一不改运行时逻辑的省钱旋钮；S 是当前序列长；B 是并发序列数；字节数 fp16 取 2、fp8 取 1。把 7B 量级的数代进去：每 token 512.0 KB，单条 1024 是 0.500 GiB、4096 是 2.000 GiB、32768 是 16.000 GiB——已经超过 13.04 GiB 的权重。也就是说，长上下文场景里缓存比模型本身还大，这是「缓存很便宜」这个直觉第一次破产的地方。\n\n第二笔账：能开多少并发是算术题，不是调参。24 GB 卡减去 13.04 GiB 权重、再留 1 GiB 余量，只剩 9.96 GiB 给缓存，实跑的分档是 S=1024 开 19 路、2048 开 9 路、4096 开 4 路、8192 开 2 路、16384 只够 1 路、32768 单条就放不下（0 路）；同一张卡换成 80 GB，32768 才勉强开 4 路。并发和长度可以互换，容量只认它们的乘积：4 路 × 4096 与 2 路 × 8192 是同一笔开销。省钱只有两刀不动计算逻辑：KV 头 32→8（GQA）让单条从 2.000 GiB 降到 0.500 GiB、并发 4→19；再叠 fp8 降到 0.250 GiB、并发 39 路。\n\n第三笔账是生命周期，它比显存公式更容易出事。K/V 是「按请求出生、随 token 增长、请求结束就该释放」的资源。实跑一个分页池：容量 20401 个 token 槽（9.96 GiB）、块大小 16 token；一轮 8 条请求、共 2350 个 token，需要 151 块 = 2416 个槽（1.180 GiB）。如果请求结束就归还块，稳态占用一直是 2416 槽（1.180 GiB），增长为 0；如果忘了归还，池子按轮次线性涨，第 9 轮就超过容量（第 8 轮结束时已用 19328 槽 = 9.44 GiB，是单轮的 8.0 倍）——短请求压测跑到第 3 轮一切正常，正是这种「第 9 轮才 OOM」的形态骗过了上线检查。\n\n所以「缓存什么」之外还必须回答「谁负责还」：块表（逻辑位置到物理块的映射）、引用计数（还有几条请求在用它）、请求结束回收（把块还回池子并清零）。三件事缺一件，结果不是报错，而是显存按流量形状随机爆。还有一个反直觉的推论：既然代价是线性的，那么「把 max_len 调大以支持长上下文」等于按上限永久预留，真实长度 200 的请求也占 32768 的额度——预留和按需分配之间的差距，就是这么被放大的（第 5 节展开）。",
+      "tips": [
+        "先算单条：2×L×h_kv×d_h×S×字节；再乘并发，两项相加才是真实需求。",
+        "h_kv 是省钱旋钮：32→8 缓存除以 4（2.000→0.500 GiB），fp16→fp8 再除以 2（0.250 GiB）。",
+        "生命周期要有明确的归还点：块表 + 引用计数 + 请求结束回收，缺一件就是显存泄漏。"
+      ],
+      "pitfalls": [
+        "拿参数量当显存需求：7B 权重 13.04 GiB，32768 上下文单条缓存就 16.000 GiB。",
+        "把 h_kv 当 Q 头数：GQA 下 Q 头 32、KV 头 8，用 32 算会高估 4 倍。",
+        "以为缓存只随序列涨、与并发无关：batch 是乘法因子，4 路 × 4096 与 2 路 × 8192 同价。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# KV Cache 显存：单条多大、24GB 卡开几路、池子不回收几轮 OOM\nimport numpy as np\n\nL, hkv, dh, byt = 32, 32, 128, 2\nGIB = float(2 ** 30)\nW = 7.0e9 * byt / GIB          # 7B fp16 权重（公开配置，本机无 GPU）\n\ndef kv_gib(S, B=1, h=hkv, b=byt):\n    return 2 * L * h * dh * S * B * b / GIB\n\nprint(\"weights=%.2f GiB  per-token=%.1f KB\" % (W, 2 * L * hkv * dh * byt / 1024))\nprint(\" seq   per-seq(GiB)  max_conc_24G  max_conc_80G\")\nfor S in (1024, 2048, 4096, 8192, 16384, 32768):\n    per = kv_gib(S)\n    c24 = int((24 - W - 1) // per)\n    c80 = int((80 - W - 1) // per)\n    print(\"%6d  %12.3f  %12d  %12d\" % (S, per, max(c24, 0), max(c80, 0)))\n\n# GQA + fp8 两刀（S=4096, 24G 卡）\nprint(\"\")\nfor name, h, b in ((\"MHA h=32 fp16\", 32, 2), (\"GQA h=8 fp16\", 8, 2), (\"GQA h=8 fp8\", 8, 1)):\n    per = kv_gib(4096, h=h, b=b)\n    print(\"  %-14s per-seq=%.3f GiB  max_conc=%d\" % (name, per, int((24 - W - 1) // per)))\n\n# 生命周期：分页池（16 token 一块），回收 vs 不回收\nBLOCK = 16\nlens = np.array([220, 340, 180, 500, 260, 400, 300, 150])\nneed_blocks = int(np.ceil(lens / BLOCK).sum())\nneed_slots = need_blocks * BLOCK\ncap_slots = int((24 - W - 1) // (2 * L * hkv * dh * byt / GIB))\nprint(\"\")\nprint(\"pool cap=%d slots (%.2f GiB)  block=%d tokens\" % (cap_slots, cap_slots * kv_gib(1), BLOCK))\nprint(\"one round: reqs=%d tokens=%d blocks=%d slots=%d (%.3f GiB)\"\n      % (len(lens), int(lens.sum()), need_blocks, need_slots, need_slots * kv_gib(1)))\nused = 0\nrounds = 0\nwhile used + need_slots <= cap_slots:\n    used += need_slots\n    rounds += 1\nprint(\"no free : OOM at round %d, before that used=%d slots (%.2f GiB)\"\n      % (rounds + 1, used, used * kv_gib(1)))\nprint(\"with free: steady=%d slots (%.3f GiB), growth=0\" % (need_slots, need_slots * kv_gib(1)))\nprint(\"leak ratio after %d rounds: %.1fx\" % (rounds, used / float(need_slots)))",
+      "codeLang": "python"
+    },
+    {
+      "title": "真实错误：以为缓存免费、复用缓存不隔离、长序列不设上限",
+      "body": "**错误一：以为缓存免费，只按权重做容量规划。** 形态是「7B fp16 权重 13.04 GiB，24 GB 卡还剩 11 GB」，于是按 8 并发、每条 8192 上下文上线。自己算一遍：8 条 × 4.000 GiB = 32 GiB，加权重 45.0 GiB，是卡容量的两倍；同一段代码把 16k 上下文 4 并发、32k 上下文 2 并发也一并算出来，需求还是 45.0 GiB——并发与长度互换，乘积不变。上线后的表现不是一条清晰的报错，而是请求排队、超时、进程被操作系统的 OOM killer（显存/内存耗尽时的强制终止机制）杀掉，日志里只有一条「被信号杀死」。为什么容易发生：权重是「看得见的模型大小」，缓存是运行时才长出来的激活值，部署文档通常只写前者；而短请求压测时缓存只有几百 MB，一切正常。\n\n**错误二：多请求共用缓存池却不隔离，读到上一条请求的残留 K/V。** 形态：请求 A 用块 0 的 0~4 格，结束后只把 cur_len 归零、不擦内容，也不归还块；请求 B 复用同一块，从 0 写上自己的 3 个 token，但读窗口沿用了「块内已写长度 5」。于是 B 的注意力在 5 个位置上做 softmax，其中第 4、5 格是 A 的残留 K/V。实跑结果：B 的输出相对干净参照最大偏移 0.710084，注意力权重最大偏移 0.223037，两个残留 token 分走了 42.77% 的权重；输出不是 NaN、不崩溃、也不报错，只是变成了另一句话。把读窗口改回请求自己的长度（或归零时擦块），差值精确回到 0.000000。为什么容易发生：共享与复用是「省显存」的显式优化，看起来只是把指针指过去；而写入路径往往在另一个 kernel 里，块表、指针、读窗口三处代码隔得很远，改一处忘一处。\n\n**错误三：长序列不设上限，把 max_len 当免费参数。** 为了「支持 32k 上下文」把 max_len 调到 32768，并发数没动：单条 16.000 GiB，加权重 29.0 GiB，24 GB 卡连一条都放不下（实跑判 fits=False）。更隐蔽的变体是按 max_len 预留连续张量：每条请求开满 32768，哪怕真实长度只有 200，占用也按 32768 算，有效并发掉两个数量级。为什么容易发生：长度和并发写在两个不同的配置项里，容量却是它们的乘积；单请求跑通就以为「支持了」，而单请求恰恰是唯一不会触发缓存压力的场景。\n\n三条可执行判据，把这三个错误挡在上线前：一，准入控制按「权重 + 并发 × 单条 ≤ 显存 − 余量」算，算不出整数就拒绝新请求，而不是等 OOM；二，共享块只在只读阶段共享，任何一条请求要追加，先复制块、改块表，写路径必须过引用计数；三，监控至少报三个数——当前缓存占用 GiB、前缀命中率、请求实际长度分布；只看 GPU 利用率永远看不到缓存膨胀。再加一条压测纪律：缓存问题在短请求上完全不显形，压测流量必须包含长序列与混合长度，并把并发开到接近容量上限。",
+      "tips": [
+        "上线前把「权重 + 并发 × 单条缓存」算成一个不等式，解不出就别开这个并发。",
+        "共享块只在只读阶段共享；任何一条请求要追加，先复制块、改块表。",
+        "读窗口必须用请求自己的长度，不能用块内已写长度；归零时顺手擦块。"
+      ],
+      "pitfalls": [
+        "只按权重做容量规划：权重是常量，缓存随流量长，短压测一切正常。",
+        "把长度和并发分开配置：容量是乘积，单请求跑通不代表支持多并发。",
+        "请求结束只归零 cur_len 不清块内容：下一轮读到残留 K/V，权重被分走 42.77%，输出静默偏移。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 三个真实错误的数值形态：只按权重规划 / 池块复用不隔离 / 长序列不设上限\nimport numpy as np\n\nL, hkv, dh, byt = 32, 32, 128, 2\nGIB = float(2 ** 30)\nW = 7.0e9 * byt / GIB\n\ndef kv_gib(S, B=1):\n    return 2 * L * hkv * dh * S * B * byt / GIB\n\nprint(\"E1/E3 capacity: weights=%.2f GiB, card=24 GiB, budget=23 GiB\" % W)\nfor conc, S in ((8, 8192), (4, 16384), (2, 32768), (1, 32768)):\n    need = W + conc * kv_gib(S)\n    print(\"  conc=%2d seq=%5d -> need %6.1f GiB  fits=%s\" % (conc, S, need, need <= 23.0))\n\n# E2：A 结束后只把 cur_len 归零、不擦块内容，B 复用时读到 A 的残留 K/V\nrng = np.random.default_rng(2026)\ndm, SLOTS = 4, 8\nKA, VA = rng.normal(size=(5, dm)), rng.normal(size=(5, dm))\nKB, VB = rng.normal(size=(3, dm)), rng.normal(size=(3, dm))\nqB = rng.normal(size=dm)\n\ndef attn(q, K, V):\n    s = K @ q / np.sqrt(dm)\n    s = s - s.max()\n    w = np.exp(s)\n    w /= w.sum()\n    return w @ V, w\n\nref, w_ref = attn(qB, KB, VB)                 # 干净参照：B 只看自己的 3 个 token\n\npoolK = np.zeros((SLOTS, dm))\npoolV = np.zeros((SLOTS, dm))\npoolK[:5], poolV[:5] = KA, VA                 # A 写入 0..4\ncur = 0                                       # A 结束：只归零指针，不擦内容\npoolK[cur:cur + 3], poolV[cur:cur + 3] = KB, VB   # B 写入 0..2\nbad, w_bad = attn(qB, poolK[:5], poolV[:5])   # B 的读窗口误用块内已写长度 5\nclean, w_clean = attn(qB, poolK[:3], poolV[:3])   # 正确：读窗口 = 请求自己的 len 3\n\nprint(\"\")\nprint(\"E2 dirty block reuse: stale tokens=2 read by B\")\nprint(\"  out maxabs diff = %.6f\" % np.abs(bad - ref).max())\nprint(\"  weight maxshift = %.6f\" % np.abs(w_bad[:3] - w_ref).max())\nprint(\"  stale weight share = %.2f%%\" % (100.0 * w_bad[3:].sum()))\nprint(\"  after len/erase fix: diff = %.6f\" % np.abs(clean - ref).max())\nprint(\"  nan_or_inf_in_bad = %s\" % (not np.all(np.isfinite(bad))))",
+      "codeLang": "python"
+    }
+  ]
+}

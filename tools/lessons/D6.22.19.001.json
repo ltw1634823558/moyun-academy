@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.22.19.001",
+  "sections": [
+    {
+      "title": "概念：LoRA 的微调原理 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：一次全参数微调要改动并保存整份权重。后果是可判定的：以 7B 量级模型为例，bf16 权重每参数 2 字节、梯度 2 字节、Adam 一阶二阶矩各 4 字节，合计 12 字节/参数，训练状态约 79 GB，24 GB 的单卡连装都装不下；即使多卡装下，每换一个下游任务就要落一份完整权重，10 个任务就是 10 份十几 GB 的副本。LoRA 的出发点是把「必须学的东西」从整份权重换成一小块修正：原权重一个元素都不更新，只训练两个瘦矩阵，把更新的秩钉在 r 上。\n\n② **最小构成**：四件东西。**冻结的基座权重 W**（形状 d_out × d_in）：前向照常参与乘法，反向不接收梯度、不进优化器。**低秩分解 ΔW = B·A**：A 形状 r × d_in，把 d_in 维输入压到 r 维；B 形状 d_out × r，再从 r 维升回输出维；r 是秩上限（常见 4~64）。**缩放系数 s = alpha / r**：前向写成 h = x·Wᵀ + s·x·Aᵀ·Bᵀ，alpha 是另一个常数，除以 r 是为了改 r 时不必重调学习率。**适配器产物**：A、B 两个矩阵加 (r, alpha) 两个配置项，缺配置就无法正确合并。\n\n③ **边界**：四点。一、LoRA 压缩的不是 W，而是「W 的改动」：W 原样参与推理，没有任何低秩近似，所以它不会让模型变小。二、它不等于全参微调：W 不更新，更新被限制在秩 ≤ r 的子空间里，表达力上限就是「秩 r 的修正能表达多少」。三、它不等于 Adapter 层：Adapter 在网络里插入新的小层，改变前向图、增加串行深度；LoRA 是并联支路，合并后前向图与基座完全一致。四、它不等于量化或蒸馏：量化压每参数字节数，蒸馏换一个学生模型，LoRA 压的是「每任务需要训练与保存的参数」，三者常叠加使用。\n\n④ **一个最小例子**：一层 d_in = 768、d_out = 512、r = 4 的线性层。W 有 768×512 = 393216 个参数；A 是 4×768 = 3072，B 是 512×4 = 2048，合计 5120，占 W 的 1.30%。ΔW 与 W 同形 512×768，但秩最多 4：它的 512 个奇异值里至多 4 个非零。若这个任务真正需要的改动恰好集中在前 4 个方向上，那就是用 5120 个参数替代了 393216 个参数的更新；若需要 40 个方向，r=4 就只能丢掉其余 36 个方向的分量——「低秩假设成不成立」正是下一节要拿奇异值谱去验的东西。",
+      "tips": [
+        "先分清省的是哪一项：LoRA 砍掉的是梯度与优化器状态，基座权重与激活值一分不少。",
+        "把「低秩」当成待验证的假设而不是前提：r 只是秩上限，谱衰减快不快要实测。",
+        "B 置零是设计而非巧合：它保证训练第一步的输出与基座逐位相等。"
+      ],
+      "pitfalls": [
+        "以为 LoRA 把模型压小了：推理权重一个字节没少，小的是可训练参数与产物文件。",
+        "以为 LoRA 能给模型加结构：它只给已有线性层并联一条低秩支路，加不了层、加不了词表。",
+        "把 r 当成效果旋钮：r 只定秩上限，超过真实有效秩之后加的全是噪声方向。"
+      ]
+    },
+    {
+      "title": "冻结 W、只训 ΔW=BA：低秩假设在奇异值谱上长什么样",
+      "body": "前向是两条路相加：h = x·Wᵀ + s·x·Aᵀ·Bᵀ，s = alpha/r；A 形状 r × d_in，B 形状 d_out × r，两者相乘得到的 ΔW 与 W 同形，秩上限只有 r。参数量账很好算：全参是 d_out·d_in，LoRA 是 r·(d_in+d_out)，两者相等时比值就是 2r/d。但这只回答「省了多少参数」，不回答「省了会不会学不会」——后者要靠奇异值谱来回答。\n\n对任意矩阵 M 做 SVD：M = U·Σ·Vᵀ，Σ 的对角元 σ1 ≥ σ2 ≥ … ≥ 0 叫奇异值（singular value），表示 M 在各个正交方向上的强度；秩（rank）就是非零奇异值的个数。截断到前 k 个奇异值得到的 M_k，是所有秩 ≤ k 的矩阵里离 M 最近的那一个（Eckart–Young 定理），所以「前 k 个奇异值的平方和 ÷ 全部平方和」精确等于「秩 k 子空间能保留多少能量」。LoRA 的假设就是：这个比例在很小的 k 处已经很高。\n\n先看一个不需要假设的事实：单次 minibatch 的梯度本身是低秩的。线性层的梯度形如 gᵀX，g 的行数等于 batch 大小 B，所以这一步更新的秩 ≤ B。实测（B=32、d_out=64）：单步梯度的秩恰为 32；训练 800 步累积之后秩涨满 64。秩上限随步数增长，这正是「累积更新还低不低秩」必须实测的原因。\n\n实测两个同形状（64×768）的目标，看累积 ΔW 的谱：\n\n- 均匀目标（每个输出方向都要改）：能量 r=8 只占 0.187，而同形状随机矩阵的基线是 0.188——注意基线不是几何下限 8/64=0.125，随机矩阵自身就有约 19% 的顶部集中。也就是说这个更新在谱上与随机矩阵没有区别；把 ΔW 截断到秩 8，输出残差 0.8994，丢掉九成改动。\n- 秩 8 目标（新任务只沿 8 个方向修正）：能量 r=8 是 0.966，截断到 r=8 的输出残差 0.1247；再加秩只从 0.966 涨到 0.973。\n\n结论是：「微调更新近似低秩」不是 LoRA 自带的性质，而是任务的性质——取决于新任务相对基座要改多少个方向。真实 LLM 上 ΔW 的谱确实快速衰减（上游数据，本机无可用大模型，无法复核），能复核的是方法：拿一份全参微调的 ΔW 做 SVD，看累计能量的拐点落在哪个 k，r 就取在拐点之后的第一处平台。选 r 的判据因此有两条：参数量占比 2r/d 可控，且截断后的输出残差可接受；只满足前一条的 r 是省了参数但丢了效果。",
+      "tips": [
+        "验证低秩假设要做的是 SVD 看谱，不是看 shape：ΔW 与 W 同形，秩最多 r。",
+        "对比基线用同形状随机矩阵的实测值（本机 0.188），不是几何下限 8/64=0.125。",
+        "单次 batch 的梯度秩 ≤ batch 大小是定理；多步累积后谱衰减快不快，才是要实测的那一半。"
+      ],
+      "pitfalls": [
+        "看到 ΔW 和 W 形状一样就以为秩一样：秩由构造决定，上限是 r。",
+        "拿「前 8 个奇异值很大」当低秩成立的证据却没和随机基线比：任何矩阵的谱都不是绝对平的。",
+        "把低秩假设当定理：它是对「微调更新近似低秩」的经验判断，任务不同结论不同。"
+      ],
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nd_in, d_out, n = 768, 64, 2048\nlam = 1.0 / (1.0 + np.arange(d_in) / 16.0)      # 特征各向异性：第 k 个方向方差 1/(1+k/16)\nX = rng.normal(0.0, 1.0, (n, d_in)) * np.sqrt(lam)\n\nW_iso = rng.normal(0.0, 1.0 / np.sqrt(d_in), (d_out, d_in))   # 均匀目标：64 个输出方向都要改\nR8 = rng.normal(0.0, 1.0 / np.sqrt(8.0), (d_out, 8))\nS8 = rng.normal(0.0, 1.0 / np.sqrt(d_in), (8, d_in))\nW_low = R8 @ S8                                 # 只依赖 8 个方向的目标\n\ndef train(Wt, T=800, lr=0.1, B=32, seed=7):\n    Y = X @ Wt.T + 0.05 * np.random.default_rng(5).normal(0.0, 1.0, (n, d_out))\n    r2 = np.random.default_rng(seed)\n    W = np.zeros((d_out, d_in))\n    g1 = None\n    for t in range(T):\n        idx = r2.integers(0, n, B)\n        g = (2.0 / B) * ((X[idx] @ W.T - Y[idx]).T @ X[idx])\n        if t == 0:\n            g1 = g\n        W -= lr * g\n    return W, g1\n\ndef energy(sv, r):\n    return float((sv[:r] ** 2).sum() / (sv ** 2).sum())\n\nfor tag, Wt in ((\"[均匀目标]\", W_iso), (\"[秩8目标]\", W_low)):\n    dW, g1 = train(Wt)\n    sv = np.linalg.svd(dW, compute_uv=False)\n    print(\"%s dW 秩 %d ; 单步梯度秩 %d\" % (tag, np.linalg.matrix_rank(dW), np.linalg.matrix_rank(g1)))\n    print(\"    能量 r=1 %.3f r=2 %.3f r=4 %.3f r=8 %.3f r=16 %.3f r=64 %.3f\"\n          % tuple(energy(sv, r) for r in (1, 2, 4, 8, 16, 64)))\n    for r in (4, 8, 16):\n        U, S, Vt = np.linalg.svd(dW, full_matrices=False)\n        dWr = (U[:, :r] * S[:r]) @ Vt[:r]\n        rel = np.linalg.norm(X @ (dW - dWr).T) / np.linalg.norm(X @ dW.T)\n        print(\"    r=%2d 截断后输出残差 %.4f\" % (r, rel))\n\nsvr = np.linalg.svd(rng.normal(0.0, 1.0, (d_out, d_in)), compute_uv=False)\nprint(\"随机矩阵基线 能量 r=1 %.3f r=8 %.3f r=16 %.3f\"\n      % (energy(svr, 1), energy(svr, 8), energy(svr, 16)))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "初始化与 alpha/r：A 随机、B 为零，第一步输出必须逐位相等",
+      "body": "两个矩阵的初始化不对称：A 取高斯随机（标准差 1/√d_in），B 全零。这不是审美选择，三个机制同时被它满足。\n\n一、起点等价。B=0 ⇒ ΔW=B·A=0 ⇒ 前向只剩基座一条路。实测 s=2.0 时 max|h-h0| = 0.0，array_equal 为 True——不是「差很小」，是逐位相同。反过来，若 B 也随机初始化到 0.005 量级，第一步的增量范数就达到 W 范数的 0.0605（6.05%），模型还没开始学就被推离了原来的解。\n\n二、梯度必须流动，且只能从一个方向流入。B=0 时反向算得 max|dL/dA| = 0.0、max|dL/dB| = 2.465e-03：dL/dA 与 B 成正比，B 为零它就为零；dL/dB 与 A 成正比，A 非零所以它非零。所以「A 随机」不是可选项：若 A、B 都置零，两个梯度同时为零，训练当场卡死；若两者都随机，起点又不等价。一随机一置零是既打破对称又不扰动基座的唯一组合。\n\n三、先 B 后 A 的学习顺序。第一步只有 B 更新；当 B 离开零之后，dL/dA 才启动。实测 B 取 0.005 高斯后 max|dL/dA| = 2.128e-04、max|dL/dB| = 2.388e-03，后者是前者的 11.2 倍——B 直接坐在输出上，A 要经过 B 才能影响输出。这个顺序让训练前期主要调「增益」、后期才调「方向」，也是 LoRA 收敛平稳的原因之一。\n\n秩的边界在这一步就已经生效：一步更新 ΔW = B1·A1 的秩恰为 8（= r），范数是 W 的 0.0302；无论训练多少步，ΔW 的秩永远 ≤ r。\n\n最后是 s = alpha/r 的口径。s 不写进 A、B 的数值，而是一个显式乘子：同一组 A、B 下，s=4/2/1/0.5 对应的 ‖s·B·A‖/‖W‖ 是 0.1210 / 0.0605 / 0.0303 / 0.0151，严格按 s 成比例。所以 s 是「增量相对基座多强」的旋钮，学习率是另一个旋钮。alpha 固定为 16 时，r 从 8 改到 32，s 由 2.0 降到 0.5，缩小 4 倍——等于把有效步长砍到四分之一；若让 alpha 随 r 等比设（alpha=r 或 2r），s 就是常数，改 r 不必重调学习率，这才是除以 r 这个设计的本意。\n\n长度账：这一层 d_in=512、d_out=256、r=8，W 有 131072 个参数，A+B 只有 6144 个，占 4.69%。",
+      "tips": [
+        "打印第一步的 dL/dA 与 dL/dB：前者恰为 0、后者非 0，是 B=0 初始化的直接后果。",
+        "alpha 与 r 一起写进适配器文件；只存权重不存 s，合并脚本必然出错。",
+        "换 r 时先算 s 的变化倍数，再决定要不要同步调学习率。"
+      ],
+      "pitfalls": [
+        "把 A、B 都随机初始化：第一步 ΔW ≠ 0，基座输出被打乱。",
+        "以为 B=0 会让训练卡死：dL/dB 不为零，第一步就在学 B，A 随后启动。",
+        "改 r 不重设 alpha：s 随 r 反比变化，等效步长被静静地改了 4 倍以上。"
+      ],
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nd_in, d_out, r, alpha = 512, 256, 8, 16\ns = alpha / r\nW = rng.normal(0.0, 0.02, (d_out, d_in))\nA = rng.normal(0.0, 1.0 / np.sqrt(d_in), (r, d_in))   # A 随机：打破对称\nB = np.zeros((d_out, r))                              # B 置零：起点等价于基座\nx = rng.normal(0.0, 1.0, (128, d_in))\n\nh0 = x @ W.T\nh = h0 + s * (x @ A.T) @ B.T\nprint(\"s=%.1f ; B=0 时 max|h-h0| = %.1f ; 逐位相等 = %s\"\n      % (s, np.abs(h - h0).max(), np.array_equal(h, h0)))\n\ng = 2.0 * h / h.size                                  # 取 loss=mean(h^2) 对 h 的梯度\ngA = s * ((g @ B).T @ x)\ngB = s * (g.T @ (x @ A.T))\nprint(\"B=0 第一步 max|dL/dA| = %.1f ; max|dL/dB| = %.3e\"\n      % (np.abs(gA).max(), np.abs(gB).max()))\n\nB2 = rng.normal(0.0, 0.005, (d_out, r))\nh2 = h0 + s * (x @ A.T) @ B2.T\ng2 = 2.0 * h2 / h2.size\ngA2 = s * ((g2 @ B2).T @ x)\ngB2 = s * (g2.T @ (x @ A.T))\nprint(\"B 非零后 max|dL/dA| = %.3e ; max|dL/dB| = %.3e ; 比值 %.1f\"\n      % (np.abs(gA2).max(), np.abs(gB2).max(), np.abs(gB2).max() / np.abs(gA2).max()))\n\nlr = 0.05\nB1 = B2 - lr * gB2\nA1 = A - lr * gA2\ndW1 = B1 @ A1\nprint(\"一步更新 dW=B1@A1 秩 %d ; ||dW||/||W|| = %.4f\"\n      % (np.linalg.matrix_rank(dW1), np.linalg.norm(dW1) / np.linalg.norm(W)))\n\nbase = np.linalg.norm(s * (B2 @ A)) / np.linalg.norm(W)\nprint(\"同一 A、B 下 ||s*B@A||/||W|| : s=4 %.4f ; s=2 %.4f ; s=1 %.4f ; s=0.5 %.4f\"\n      % (2 * base, base, base / 2, base / 4))\nprint(\"alpha=16 固定、r 从 8 改到 32：s 由 %.1f 变成 %.1f（缩小 %.0f 倍）\"\n      % (16.0 / 8, 16.0 / 32, (16.0 / 8) / (16.0 / 32)))\nprint(\"W 参数 %d ; A+B 参数 %d = %.2f%%\"\n      % (W.size, A.size + B.size, 100.0 * (A.size + B.size) / W.size))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "推理合并 W+s·BA：恒等变形、精度选择与零额外 FLOPs",
+      "body": "训练时保留两条路，是为了让 A、B 各自拿到梯度；推理时不要梯度，就可以把增量并进基座：x·Wᵀ + s·x·Aᵀ·Bᵀ = x·(W + s·B·A)ᵀ。这是恒等变形，不是近似：括号里是一个与 W 同形的普通矩阵 W'，前向只剩一次矩阵乘。推导只用矩阵乘法的结合律与转置性质：(x·Aᵀ)·Bᵀ = x·(B·A)ᵀ。\n\n实测（d=1024、r=8、alpha=16、256 行输入）：float64 下两路输出最大绝对差 2.220e-15，相对 7.475e-16，用 atol=1e-12 的 allclose 判定为 True——这就是四则运算的末位，不是模型差异。换 float32，最大绝对差 1.967e-06、相对 6.622e-07，仍然只与浮点精度有关。\n\n真正会出问题的是「合进哪个精度」。同一个增量，合进 fp16 的权重后与 float64 分支相比：最大绝对差 8.880e-04、相对 2.990e-04；合进 bf16：6.984e-03、相对 2.351e-03。注意这两个数字比 float32 合并大了约 450 倍（2.990e-04 对 6.622e-07），原因不在公式而在量级：增量本身只有 W 的百分之几，但合并要把增量加到 W 的每一个元素上，舍入步长由 W 的量级决定，于是误差按 W 走、而不按增量走。bf16 只有 8 位尾数，误差比 fp16 又大约 8 倍，与本机实测的 6.984e-03 对 8.880e-04 一致。所以工程顺序是：低精度训练 → fp32 合并 → 按部署精度保存；顺序反过来就会把这些舍入误差写进部署权重。\n\n「零额外延迟」指算术量：未合并时每个 token 多算两次小矩阵乘，多出 2r(d_in+d_out) FLOPs。实测 d=1024、r=8：基座每 token 2.097e+06 FLOPs，多出 3.277e+04，占 1.56%；d=4096、r=8 时多出 1.311e+05 对 3.355e+07，占 0.39%；d=4096、r=64 时占 3.12%。这与 2r/d 完全一致，也说明 r 越大、d 越小，这条支路越贵。合并后这一项归零，前向算子图与基座逐节点相同。真实延迟还要看 kernel 启动次数与显存带宽：小 batch、短序列时多一次 GEMM 的启动开销可能比这几个百分点的 FLOPs 更明显（上游数据，本机无 GPU 与推理框架，无法复核毫秒数）。\n\n两条边界必须写进流程。一、合并要在「干净基座 + 当前适配器的增量」上重算，不能在已合并的 W' 上再合一次，否则增量被加两遍且再也分不清来源；二、合并是不可逆的压缩方向：合并后要换适配器，必须能拿回干净基座，所以基座权重不能只存合并后的那一份。",
+      "tips": [
+        "合并脚本留一条断言：同一输入下两路输出最大绝对差，fp64 在 1e-15、fp32 在 1e-6 量级才算对。",
+        "低精度训练可以，合并要在 fp32 里做，再按部署精度存。",
+        "合并后 W' 是普通权重，不要为 LoRA 单独保留一个分支。"
+      ],
+      "pitfalls": [
+        "把合并当近似：它是恒等变形，唯一误差来源是浮点舍入与合并进哪个精度。",
+        "直接在 fp16/bf16 权重上做加法：增量只有 W 的百分之几，舍入误差却按 W 的量级走。",
+        "以为不合并一定更慢：r 很小时多出的 FLOPs 只占百分之几，真实延迟要看 kernel。"
+      ],
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nd_in = d_out = 1024\nr, alpha = 8, 16\ns = alpha / r\nW = rng.normal(0.0, 0.02, (d_out, d_in))\nA = rng.normal(0.0, 1.0 / np.sqrt(d_in), (r, d_in))\nB = rng.normal(0.0, 0.005, (d_out, r))\nx = rng.normal(0.0, 1.0, (256, d_in))\ndW = s * (B @ A)\n\nh_b = x @ W.T + s * (x @ A.T) @ B.T\nh_m = x @ (W + dW).T\ndiff = np.abs(h_b - h_m)\nprint(\"float64 分支 vs 合并：max|差| %.3e ; 相对 %.3e ; allclose(atol=1e-12) = %s\"\n      % (diff.max(), diff.max() / np.abs(h_b).max(),\n         np.allclose(h_b, h_m, rtol=0.0, atol=1e-12)))\n\nf32 = np.float32\nW32, A32, B32, x32 = W.astype(f32), A.astype(f32), B.astype(f32), x.astype(f32)\nh32b = x32 @ W32.T + f32(s) * ((x32 @ A32.T) @ B32.T)\nWm32 = W32 + f32(s) * (B32 @ A32)\nh32m = x32 @ Wm32.T\nd32 = np.abs(h32b - h32m)\nprint(\"float32 分支 vs 合并：max|差| %.3e ; 相对 %.3e\"\n      % (d32.max(), d32.max() / np.abs(h32b).max()))\n\ndef bf16(a):                                   # 保留 1+8 位，模拟 bf16 存储\n    u = a.astype(f32).view(np.uint32)\n    u = (u + np.uint32(0x8000)) & np.uint32(0xFFFF0000)\n    return u.view(f32)\n\nfor name, cast in ((\"fp16\", lambda a: a.astype(np.float16).astype(f32)), (\"bf16\", bf16)):\n    Wm = cast(cast(W) + dW.astype(f32))\n    hm = x32 @ Wm.astype(f32).T\n    dd = np.abs(hm - h_b)\n    top = 100.0 * (h_b.argmax(axis=1) != hm.argmax(axis=1)).mean()\n    print(\"%s 权重上合并 vs float64 分支：max|差| %.3e ; 相对 %.3e ; argmax 变了 %.1f%% 的行\"\n          % (name, dd.max(), dd.max() / np.abs(h_b).max(), top))\n\nfor dd_, rr in ((1024, 8), (4096, 8), (4096, 64)):\n    base = 2 * dd_ * dd_\n    extra = 2 * rr * (dd_ + dd_)\n    print(\"d=%4d r=%2d 每 token 基座 %.3e FLOPs ; 未合并不多 %.3e (+%.2f%%)\"\n          % (dd_, rr, base, extra, 100.0 * extra / base))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "三个真会犯的错误：r 取太大、忘了 alpha/r、合并后数值不一致",
+      "body": "**错误一：把 r 当效果旋钮一路加大。** 形态是「r=8 效果一般，那就 16、64、256」。参数账在 d=1024 的单层上是：r=8 占全参 1.56%、r=16 是 3.12%、r=32 是 6.25%、r=64 是 12.50%、r=256 是 50.00%、r=512 是 100.00%——r 涨一倍参数就涨一倍，r 到 d/2 时 LoRA 的参数与原矩阵一样多，参数效率归零。更关键的是效果那一侧：同一个任务上秩 8 已经保留 0.969 的更新能量，加到 16 是 0.976、32 是 0.986、64 才 1.000；而 held-out MSE 反而从 0.000655（r=8）升到 0.000916（r=16）、0.002006（r=64）。多出来的秩没有学到新信号，它拟合的是训练批次的噪声，泛化还变差了。为什么容易发生：调 r 的反馈只有「训练 loss 降没降」一个信号，而 r 变大时训练 loss 通常也会降（拟合噪声同样降 loss），开发机上很难看出泛化在退。\n\n**错误二：训练时乘了 alpha/r，导出时忘了乘。** 形态是训练脚本里写 h = xW + s·xAB，合并脚本里手写 W' = W + B·A。实测（r=8、alpha=16，s=2.0）：忘乘后输出相对差 4.10%，argmax 变了 4.7% 的行；被丢掉的量恰好是 ‖s·B·A‖/‖W‖ = 0.0628 的一半。为什么容易发生：s 由配置里的两个整数算出来，训练框架的 forward 替你乘了，合并脚本是自己写的；更隐蔽的一种是只改 r 不重设 alpha——alpha=16 时 r 从 8 改到 32，s 从 2.0 掉到 0.5，等于把学习率悄悄除以 4。这种偏移在真机上改变的是整段生成分布（上游数据，本机无可用大模型，无法复核困惑度与人工评测的变化），是「本地评测正常、上线后答非所问」的典型来源。\n\n**错误三：合并结果与训练时的数值口径不一致。** 两种形态。一是把增量合进部署精度的权重：bf16 上合并相对差 2.58e-03、argmax 变了 0.8% 的行，而 fp32 合并是 9.95e-16；二是把同一个增量合并两次（热更新、重试、脚本重跑），相对差直接到 0.0820、argmax 变了 9.4% 的行。为什么容易发生：训练时增量是在前向里现加的，权重本体保持原精度；合并却要把增量写进权重存储格式，写进哪一档就决定了误差量级。而重复合并没有任何报错，它只是让输出整体偏了一截。排查顺序固定：先用同一批输入对「两路分支」与「合并后」的输出取最大绝对差，再把合并放到 fp32 重做一次，最后确认增量有没有被应用两次。",
+      "tips": [
+        "r 的预算先按 2r/d 算占比，再看保留能量曲线，两条都满足才加 r。",
+        "导出脚本必须从适配器配置读 alpha 与 r，不允许手填 s。",
+        "部署精度下的合并结果要和训练精度分支对一次输出，差超过 1e-3 就要查。"
+      ],
+      "pitfalls": [
+        "r 加到超过 d/2：LoRA 参数比原矩阵还多，参数效率归零。",
+        "训练脚本乘 s、合并脚本不乘：输出偏移恰好是一半增量，肉眼看不出来。",
+        "在已合并的权重上再合并一次：增量被加两遍，且与「多加一个适配器」在数值上分不清。"
+      ],
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\n# 先造一个「只需要 8 个方向修正」的任务，训练 800 步拿到全参微调的更新 dW\nrng = np.random.default_rng(20261203)\nd_in, d_out, n = 768, 64, 2048\nlam = 1.0 / (1.0 + np.arange(d_in) / 16.0)\nX = rng.normal(0.0, 1.0, (n, d_in)) * np.sqrt(lam)\nXte = rng.normal(0.0, 1.0, (512, d_in)) * np.sqrt(lam)\nR8 = rng.normal(0.0, 1.0 / np.sqrt(8.0), (d_out, 8))\nS8 = rng.normal(0.0, 1.0 / np.sqrt(d_in), (8, d_in))\nW_low = R8 @ S8\nY = X @ W_low.T + 0.05 * np.random.default_rng(5).normal(0.0, 1.0, (n, d_out))\nYte = Xte @ W_low.T\nr2 = np.random.default_rng(7)\nW = np.zeros((d_out, d_in))\nfor t in range(800):\n    idx = r2.integers(0, n, 32)\n    W -= 0.1 * ((2.0 / 32) * ((X[idx] @ W.T - Y[idx]).T @ X[idx]))\ndW = W\nU, S, Vt = np.linalg.svd(dW, full_matrices=False)\ncum = 100.0 * np.cumsum(S ** 2) / (S ** 2).sum()\nprint(\"dW 累计能量 r=1..8:\", \" \".join(\"%.1f\" % v for v in cum[:8]))\n\nprint(\"[错误1] d=1024 单层：LoRA 参数 2*r*d 对全参 d*d\")\nfor r in (4, 8, 16, 32, 64, 256, 512):\n    print(\"  r=%3d 参数 %8d 占全参 %6.2f%%\"\n          % (r, 2 * r * 1024, 100.0 * 2 * r * 1024 / (1024 * 1024)))\nprint(\"  能量 r=8 %.3f r=16 %.3f r=32 %.3f r=64 %.3f\"\n      % ((S[:8] ** 2).sum() / (S ** 2).sum(), (S[:16] ** 2).sum() / (S ** 2).sum(),\n         (S[:32] ** 2).sum() / (S ** 2).sum(), 1.0))\nfor rr in (8, 16, 64):\n    dWr = (U[:, :rr] * S[:rr]) @ Vt[:rr]\n    print(\"  r=%2d held-out MSE %.6f\" % (rr, float(((Xte @ dWr.T - Yte) ** 2).mean())))\n\nprint(\"[错误2] 导出时忘乘 s\")\nrng2 = np.random.default_rng(20261203)\nd = 512\nWb = rng2.normal(0.0, 0.02, (256, d))\nA = rng2.normal(0.0, 1.0 / np.sqrt(d), (8, d))\nB = rng2.normal(0.0, 0.005, (256, 8))\nx = rng2.normal(0.0, 1.0, (128, d))\ns = 16.0 / 8\nh0 = x @ Wb.T\nh_ok = h0 + s * (x @ A.T) @ B.T\nh_bad = h0 + 1.0 * (x @ A.T) @ B.T\nprint(\"  s=%.1f 忘乘后相对差 %.4f ; argmax 变了 %.1f%% 的行 ; ||s*B@A||/||W|| = %.4f\"\n      % (s, np.abs(h_ok - h_bad).max() / np.abs(h_ok).max(),\n         100.0 * (h_ok.argmax(axis=1) != h_bad.argmax(axis=1)).mean(),\n         np.linalg.norm(s * (B @ A)) / np.linalg.norm(Wb)))\n\nprint(\"[错误3] 合并口径不一致\")\ndef bf16(a):\n    u = a.astype(np.float32).view(np.uint32)\n    u = (u + np.uint32(0x8000)) & np.uint32(0xFFFF0000)\n    return u.view(np.float32)\n\ndW3 = s * (B @ A)\nprint(\"  fp32 合并相对差 %.2e\" % (np.abs(x @ (Wb + dW3).T - h_ok).max() / np.abs(h_ok).max()))\nWmb = bf16(bf16(Wb) + dW3.astype(np.float32))\nh_mb = x @ Wmb.astype(np.float32).T\nprint(\"  bf16 权重上合并相对差 %.2e ; argmax 变了 %.1f%% 的行\"\n      % (np.abs(h_mb - h_ok).max() / np.abs(h_ok).max(),\n         100.0 * (h_ok.argmax(axis=1) != h_mb.argmax(axis=1)).mean()))\nh2 = x @ (Wb + 2 * dW3).T\nprint(\"  重复合并一次相对差 %.4f ; argmax 变了 %.1f%% 的行\"\n      % (np.abs(h2 - h_ok).max() / np.abs(h_ok).max(),\n         100.0 * (h_ok.argmax(axis=1) != h2.argmax(axis=1)).mean()))\n",
+      "codeLang": "python"
+    }
+  ]
+}

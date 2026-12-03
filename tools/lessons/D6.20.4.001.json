@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.20.4.001",
+  "sections": [
+    {
+      "title": "概念：长上下文扩展 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：一个只在 4096 token 上训练过的模型，上线要读 32K 的合同。不扩展的后果是可判定的：推理时首尾一对 token 的相对距离 8191 已经超出训练上限 4095，最高频通道累计 8191 rad（1303.6 圈），这个角度模型一次都没见过；注意力权重落在训练分布之外，表现为文首的事实取不到、越靠后的内容越读不出。这不是「效果差一点」，而是位置编码在结构上没定义这一段。\n\n② **最小构成**：四件东西，缺一件就只是「能跑」。**位置外推方案**——把超出训练区间的位置映射回模型见过的角度：RoPE 位置插值（PI）用 m→m/s，NTK 缩放改基频 b→b·s^(d/(d−2))，它只改数值映射、不改结构；**注意力稀疏化**——滑窗（每个 token 只看前 w 个）、块稀疏、少量全局 token，把 O(n²) 的配对压到 O(n·w)；**分块与摘要**——长文切块，块内压成摘要或向量，只把相关块放回窗口，窗口没变大、进来的是压缩内容；**长文继续训练**——用目标长度的样本继续预训练，让权重重新校准，缺这一步前三件只保证不报错。\n\n③ **边界**：三处最容易混。**不是 RAG**：RAG 不改窗口、不改位置编码，只决定「放什么进去」，窗口仍然是 4K；长上下文扩展是把窗口本身变大，两者可以叠加但不等价。**不是 KV cache 优化**：PagedAttention、量化、GQA 降的是显存占用与碎片，同样显存能塞更多 token，但位置编码的定义域与训练分布没变。**不是换架构**：线性注意力、SSM 是重训一个新模型，不是扩展已有权重。**不算扩展**：只把配置里的 max_position_embeddings 改大——那只是允许索引越界。\n\n④ **最小例子**：RoPE、d=64、基频 10000，最高频通道 θ_0=1 rad/位置、最低频 θ_31≈1.33e-4。训练 4K：最大相对距离 4095，最高频通道转 651.7 圈。推理 8K：首尾 Δ=8191，转 1303.6 圈；PI 取 s=2 后 Δ 折成 4095.5，正好回到训练见过的最大角，但这份位置在权重眼里只等价于「第 2048 个 token 附近」，语义上的 8191 没被表达——这就是为什么改完参数还必须继续训练。",
+      "tips": [
+        "四件套记法：位置外推（几何）、稀疏注意力（配对）、分块摘要（内容）、继续训练（权重）。",
+        "先分清「窗口变大」和「同样窗口塞更多」：前者改位置定义域，后者只改显存占用。",
+        "任何一次位置参数变更都必须绑一次继续训练，否则只是把越界错误换成静默错位。"
+      ],
+      "pitfalls": [
+        "以为把 max_position_embeddings 改大就是扩展了上下文。",
+        "把 RAG 当成扩展：检索只是决定窗口里放什么，窗口本身没变大。",
+        "以为 RoPE 没有位置表就不会越界：越界不报错，但角度落在训练分布之外。"
+      ]
+    },
+    {
+      "title": "机制：RoPE 的角度标尺——PI 与 NTK 把没见过的位置折回训练区间",
+      "body": "① RoPE 的做法不是给输入加位置向量，而是**转**：把第 m 个位置的 q、k 按 m·θ_i 旋转，θ_i = 10000^(−2i/d)，i 是通道对的编号。旋转保范数，两个位置的内积只依赖 Δ=m−n，所以 RoPE 是相对位置编码——没有位置表，也就没有「索引越界」这种硬报错。d=64、基频 10000 时 θ_0=1.000000 rad/位置（波长 6.283），θ_31=0.000133（波长 47117.2）：32 个通道从「每 6 个位置转一圈」一直排到「四万多个位置才转一圈」。\n\n② 训练长度划的是**定义域**，不是「上限」。4K 训练意味着模型只经历过 Δ∈[0,4095]：实跑（下方第 1 块）32 个通道里有 **9 个**（i=23..31）在 4K 内累计角没到 2π，它们一次都没转满一圈，模型见过的只是 0~0.546 rad 这一小段弧；另外 23 个高频通道早转了几百圈，相位已经均匀铺满，属于「饱和」状态。于是外推坏掉的不是高频（它只编码模 2π 的余数，哪个相位都见过），而是这 9 个负责远距离的低频通道。\n\n③ 三种折法在数字上分得很开。pos=8191 时：i=31 的累计角**直接外推是 1.092 rad，是训练上限 0.546 的 2.00 倍**，这段弧模型从没见过；PI（s=2）把它折成 0.546，正好压回训练上限；NTK 把基频放大到 b·s^(d/(d−2)) = 20452.23，i=31 同样压到 0.546，而 i=0 完全不动（仍是 8191 rad、2.00 倍）——它保住局部分辨率、只压低频，这是「NTK 比 PI 少损局部精度」的算术来源。PI 折完的位置是 4095.5，比训练上限 4095 多 0.5。\n\n④ 折完不等于能用。把 Δ 映射成特征向量后量「离训练网格多远」：训练区间内的基线是 4.5857，直接外推升到 6.3651（最大 6.5480），PI 精确落到 0.0000（采样点 Δ/2 是 32 的倍数，正好压在训练网格上），NTK 是 5.1579，介于两者之间。分数层面同样：平均余弦 s(Δ) 在外推段被压平（std 0.10586、极差 0.64017），训练段是 std 0.14406、极差 1.24414——外推区里 Δ=6000 与 Δ=8191 的分数只差 0.0128，远距离之间几乎不可区分。这也是「PI 只改几何、不改权重」的根本局限：权重读到的距离刻度变了，必须继续训练来重新标定。",
+      "tips": [
+        "记住 θ_i = 10000^(−2i/d)：i 小转得快（管局部、已饱和），i 大转得慢（管远距离、4K 内没转满一圈）。",
+        "PI 是全体除以 s，NTK 只放大基频，等价于 i 越大压得越多、i=0 完全不动。",
+        "折法只改几何不改权重，所以折完必须继续训练。"
+      ],
+      "pitfalls": [
+        "把外推失败理解成「角度溢出」：浮点不会溢出，坏的是那 9 个低频通道的弧段权重从没见过。",
+        "以为 PI 之后模型就「认得」8191 这个距离：它只等价于第 2048 个位置附近。",
+        "只看高频通道，觉得「反正转了几百圈」：真正承载远距离的是没转过一圈的低频通道。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# RoPE 的 32 个通道：4K 训练没转满一圈的那 9 个低频通道，正是外推失效的地方\nimport numpy as np\n\nd, base = 64, 10000.0\ni = np.arange(d // 2)\ntheta = base ** (-2.0 * i / d)\nN_TRAIN, POS = 4096, 8191\nMAXD = N_TRAIN - 1\ns = 2.0\ntheta_pi = theta / s\nbase_ntk = base * s ** (d / (d - 2.0))\ntheta_ntk = base_ntk ** (-2.0 * i / d)\n\nprint(\"=== 1. 通道角速度 ===\")\nprint(\"  theta[0]  = %.6f rad/pos  波长 %.3f\" % (theta[0], 2 * np.pi / theta[0]))\nprint(\"  theta[31] = %.6f rad/pos  波长 %.1f\" % (theta[31], 2 * np.pi / theta[31]))\nnever = int(np.sum(MAXD * theta < 2 * np.pi))\nprint(\"  4095 rad = %.1f 圈, 8191 rad = %.1f 圈 (1 圈 = 2*pi)\" % (MAXD / (2 * np.pi), 8191 / (2 * np.pi)))\nprint(\"  4K 训练内未转满 2*pi 的通道数 = %d / 32  (i=%d..31)\" % (never, 32 - never))\n\nprint(\"\")\nprint(\"=== 2. pos=%d 的累计角(rad) 与训练上限 ===\" % POS)\nprint(\"   i      theta      direct      PI(s=2)       NTK    train_max  direct/max\")\nfor idx in (0, 1, 8, 16, 24, 31):\n    print(\"  %2d  %.3e  %10.3f  %10.3f  %10.3f  %9.3f   %6.2fx\" % (\n        idx, theta[idx], POS * theta[idx], POS * theta_pi[idx], POS * theta_ntk[idx],\n        MAXD * theta[idx], POS * theta[idx] / (MAXD * theta[idx])))\nprint(\"  PI 折后位置 = %.1f，训练上限 = %d，多出 %.1f\" % (POS / s, MAXD, POS / s - MAXD))\nprint(\"  NTK 基频 b' = 10000 * 2^(64/62) = %.2f\" % base_ntk)\n\ndef feats(delta, th):\n    ang = np.asarray(delta, float)[:, None] * th[None, :]\n    return np.concatenate([np.cos(ang), np.sin(ang)], axis=1)\n\nDtr = np.arange(0, N_TRAIN)\nFtr = feats(Dtr, theta)\n\ndef nn_mean(deltas, th):\n    F = feats(deltas, th)\n    out = []\n    for k, v in enumerate(F):\n        dd = np.linalg.norm(Ftr - v, axis=1)\n        out.append(dd[np.abs(Dtr - deltas[k]) > 8].min())\n    return float(np.mean(out))\n\nDood = np.arange(N_TRAIN, POS + 1, 64)\nprint(\"\")\nprint(\"=== 3. 外推位置到训练网格的最近邻距离 ===\")\nprint(\"  训练区间内基线          = %.4f\" % nn_mean(np.arange(0, N_TRAIN, 64), theta))\nprint(\"  direct 外推 (4096..8191) = %.4f  (最大 %.4f)\" % (nn_mean(Dood, theta),\n      max(np.linalg.norm(Ftr - feats([p], theta)[0], axis=1)[np.abs(Dtr - p) > 8].min() for p in Dood)))\nprint(\"  PI(s=2) 折回            = %.4f\" % nn_mean(Dood / s, theta_pi))\nprint(\"  NTK 折回                = %.4f\" % nn_mean(Dood, theta_ntk))\n\ndef score(delta, th):\n    return float(np.cos(np.asarray(delta, float) * th).mean())\n\nprint(\"\")\nprint(\"=== 4. 平均余弦 s(Delta) = mean_i cos(Delta*theta_i) ===\")\nprint(\"  Delta    direct     PI(折后)      NTK\")\nfor delta in (0, 1, 100, 1000, 2047, 4095, 4096, 5000, 6000, 8191):\n    print(\"  %5d  %9.5f  %9.5f  %9.5f\" % (delta, score(delta, theta),\n          score(delta / s, theta), score(delta, theta_ntk)))\ninn = np.array([score(x, theta) for x in range(0, 4096)])\nout = np.array([score(x, theta) for x in range(4096, 8192)])\nprint(\"  direct 训练段 std=%.5f 极差=%.5f\" % (inn.std(), inn.max() - inn.min()))\nprint(\"  direct 外推段 std=%.5f 极差=%.5f\" % (out.std(), out.max() - out.min()))\nprint(\"  |s(6000)-s(8191)| = %.4f\" % abs(score(6000, theta) - score(8191, theta)))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "机制：稀疏、滑窗与分块摘要——把 n² 的配对换成 n·w",
+      "body": "① 全注意力的成本写在**配对数**上：n 个 token 两两打分就是 n×n 个格子（含对角线）。4K 是 16,777,216 个，8K 是 67,108,864 个，32K 是 1,073,741,824 个，128K 是 17,179,869,184 个——长度每翻一倍，格子数变 4 倍。这就是 O(n²) 的确切含义，也是长文场景第一件事通常是「别先算全注意力」的原因。\n\n② 滑窗把每个 query 的可见范围截到前 w 个 key，配对从 n² 降到约 n·w。实测 w=512：4K 只剩 1,966,336 个格子（11.7203%），8K 是 4,063,488（6.0551%），32K 是 16,646,400（1.5503%），128K 是 66,978,048（0.3899%）。序列越长省得越多，因为 n² 里绝大部分都是远距离对，而远距离对正是被窗口切掉的。\n\n③ 省下来的代价是信息必须**逐层传**。第 L 层的一个位置能看到的原始输入是 [i−L·(w−1), i]，覆盖 1+L·(w−1) 个位置：w=512 时 8 层只有 4089 个，32 层是 16353 个——连 16K 都差 31 个位置，要 33 层才够。可达性也能直接算：n=16384、w=512 时，8 层只有 43.68% 的 (i,j) 对有通路，16 层是 74.91%，33 层才是 100%。跨块的首尾呼应在线索层数不够时是**结构上断的**，不是「权重没学好」。\n\n④ 分块 + 摘要走的是另一条路：窗口不变，把 16K 切成 32 块 × 512，每块压成 64 个摘要 token，全局字段 2048 个 token 做自注意力。配对总量 12,582,912，是全注意力的 4.69%，块内压缩比 8:1。代价不可逆——被摘要丢掉的细节，后面任何层都找不回来。所以这类方案必须配检索（把可能相关的块原样放回窗口），只配摘要必然在细节题上失分；而检索的召回率又取决于切块粒度与嵌入质量，这两件事与「上下文窗口大小」是两个独立变量。",
+      "tips": [
+        "成本先看配对数：全注意力 n²，滑窗约 n·w，分块摘要约 (n/k)²+k·(块内)。",
+        "滑窗的等效感受野约 1+L·(w−1)，w=512 时 32 层只有 16353，读 16K 还差 31 个位置。",
+        "摘要不可逆：丢掉的细节后面任何层都找不回来，必须配检索。"
+      ],
+      "pitfalls": [
+        "以为滑窗只是省显存：它同时切断了跨窗的注意力通路，8 层只有 43.68% 的对可达。",
+        "把「路径存在」当成「信息一定传到」：可达只说明有边，权重会不会走是另一回事。",
+        "用摘要替代检索：8:1 的有损压缩在细节题上必然丢分。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 稀疏/滑窗/分块摘要：把 n^2 的注意力格子换成 n*w（假设：层数 32、窗口 512、块 512 摘要 64）\nimport numpy as np\n\ndef win_pairs(n, w):\n    # 每个 query 只看恰好前 w 个 key（含自己），在序列开头截断\n    return int(np.sum(np.minimum(np.arange(n) + 1, w)))\n\nprint(\"=== 1. 全注意力 vs 滑窗：注意力格子数（含对角线） ===\")\nprint(\"       n      全注意力 n^2        滑窗 w=512      占比\")\nfor n in (4096, 8192, 16384, 32768, 131072):\n    f, w1 = n * n, win_pairs(n, 512)\n    print(\"  %7d  %15d  %15d  %8.4f%%\" % (n, f, w1, 100.0 * w1 / f))\n\nprint(\"\")\nprint(\"=== 2. 滑窗的等效感受野 1 + L*(w-1) ===\")\nw = 512\nfor L in (1, 2, 4, 8, 16, 32):\n    cov = 1 + L * (w - 1)\n    print(\"  L=%2d 层  覆盖 %5d 个原始位置  读满 16K? %s\" % (L, cov, \"[OK]\" if cov >= 16384 else \"no\"))\nprint(\"  覆盖 16384 个位置需要 %d 层\" % int(np.ceil((16384 - 1) / (w - 1))))\n\nprint(\"\")\nprint(\"=== 3. 可达性：|i-j| <= R 的有序对占比（R = L*(w-1)） ===\")\nfor n in (8192, 16384):\n    for L in (4, 8, 16):\n        R = min(L * (w - 1), n - 1)\n        ok = n + 2 * (R * n - R * (R + 1) // 2)\n        print(\"  n=%5d L=%2d  R=%5d  可达对 %10d / %10d = %6.2f%%\" % (\n            n, L, R, ok, n * n, 100.0 * ok / (n * n)))\n\nprint(\"\")\nprint(\"=== 4. 分块 + 摘要：n=16384 切成 32 块 x 512，每块压成 64 token ===\")\nn, chunk, summ = 16384, 512, 64\nnch = n // chunk\nblock_pairs = nch * chunk * chunk\nsummary_pairs = (nch * summ) ** 2\nprint(\"  全注意力格子 = %d\" % (n * n))\nprint(\"  块内 %d 块 x %d^2 = %d\" % (nch, chunk, block_pairs))\nprint(\"  摘要字段 %d 个 token 自注意力 = %d\" % (nch * summ, summary_pairs))\nprint(\"  合计 %d = 全注意力的 %.2f%%\" % (block_pairs + summary_pairs,\n      100.0 * (block_pairs + summary_pairs) / (n * n)))\nprint(\"  块内压缩比 %d:%d\" % (chunk, summ))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "代价与评估：KV 显存、注意力算力，以及 needle 测得到与测不到的东西",
+      "body": "① **显存是线性的**：KV cache 字节数 = 2（K 和 V）× 层数 × 头数 × head_dim × n × 每元素字节。按 32 层 / 32 头 / head_dim=128 / fp16 算，每 token 每层 16 KiB，整模型 512 KiB/token：4K 是 2.00 GiB、8K 4.00、16K 8.00、32K 16.00、128K 64.00 GiB。线性、好算，也最常被漏算——单序列 128K 就吃掉一张 80 GiB 卡的 80%，权重和激活还没算。\n\n② **算力是平方的**：注意力里每对 token 做两次矩阵乘（QKᵀ 与 AV），前向 FLOPs ≈ 4·L·n²·head_dim。同一组配置下：4K 274.9 GFLOP、8K 1.10 TFLOP、16K 4.40 TFLOP、32K 17.59 TFLOP、128K 281.47 TFLOP，相对 4K 是 1 / 4 / 16 / 64 / 1024 倍；而同一张表里 KV 只涨 1 / 2 / 4 / 8 / 32 倍。两条曲线必须分开报：按长度线性推 32K 的算力会低估 8 倍，按 KV 的倍数推会低估同样的 8 倍。\n\n③ **继续训练也要算钱**：一条 32K 样本本身就是 32K token，1B token 只够 30,517 条（16K 时 61,035 条）。而且长度分布必须覆盖目标长度，否则模型只在「短样本 + 位置缩放」上收敛，长端照样空转——这也是为什么扩展通常分两段（先短后长的继续预训练，再长文指令微调）。\n\n④ **评估别只测「塞得进去」**：needle-in-haystack 把一个事实塞进长文的不同深度，问模型取不取得到。它能查出「深度方向的偏科」（常见的是首尾好、中段差），但测不到聚合、多跳、指代消解，而且单针在 32K 里只占 1/32768 的信息密度。统计口径同样要报：100 次探测、97 次通过，Wilson 95% 置信区间是 [91.5%, 99.0%]，半宽 3.7 个百分点——两个版本差 2 个点根本判不出优劣；多针按独立近似是 0.97^k，4 针只剩 0.8853、8 针 0.7837。真实长任务（跨文档汇总、长代码改造）必须单独测，它才是「用不用得上」的判据。上游数据：各家模型在 8K/32K 上的实际掉分幅度需要真权重与 GPU，本机无这两样，无法复核。",
+      "tips": [
+        "KV 字节数按 token 线性涨，注意力 FLOPs 按 n² 涨，两条曲线必须分开报。",
+        "128K 单序列 KV 就是 64 GiB，先算这一行再谈能不能上。",
+        "报准确率必须带样本量和置信区间：97/100 的半宽是 3.7 个点。"
+      ],
+      "pitfalls": [
+        "只算权重显存不算 KV：128K 单序列 KV 占满一张 80 GiB 卡的 80%。",
+        "用「最大 token 数」当能力指标：能塞进去不等于能用上。",
+        "把单针 NIAH 的 97% 直接外推到真实长任务：4 针按独立近似只有 88.5%。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 扩展的代价：KV 显存随 n 线性、注意力 FLOPs 随 n^2 增长；以及 needle 评估的统计口径\n# 假设：32 层、32 头、head_dim=128、fp16(2 B)、单序列\nimport numpy as np\nfrom math import sqrt\n\nL, H, Dh, B = 32, 32, 128, 2\nper_tok_layer = 2 * H * Dh * B\nper_tok = per_tok_layer * L\nprint(\"=== 1. KV cache ===\")\nprint(\"  每 token 每层 = 2 * %d 头 * %d 维 * %d B = %d B = %.0f KiB\" % (H, Dh, B, per_tok_layer, per_tok_layer / 1024))\nprint(\"  每 token 全模型 = %d B = %.0f KiB\" % (per_tok, per_tok / 1024))\nprint(\"       n        KV GiB    相对 4K\")\nbase = 4096 * per_tok / 1024 ** 3\nfor n in (4096, 8192, 16384, 32768, 131072):\n    gib = n * per_tok / 1024 ** 3\n    print(\"  %7d  %10.2f  %8.1fx\" % (n, gib, gib / base))\n\nprint(\"\")\nprint(\"=== 2. 注意力前向 FLOPs = 4*L*n^2*Dh ===\")\ndef flops(n):\n    return 4.0 * L * n * n * Dh\n\nf4 = flops(4096)\nprint(\"       n        FLOPs         相对 4K\")\nfor n in (4096, 8192, 16384, 32768, 131072):\n    v = flops(n)\n    unit = (\"%10.1f GFLOP\" % (v / 1e9)) if v < 1e12 else (\"%10.2f TFLOP\" % (v / 1e12))\n    print(\"  %7d  %s  %9.1fx\" % (n, unit, v / f4))\n\nprint(\"\")\nprint(\"=== 3. 两条曲线对比（相对 4K） ===\")\nfor n in (8192, 16384, 32768, 131072):\n    print(\"  n=%6d  长度 %5.1fx   KV %5.1fx   算力 %7.1fx\" % (\n        n, n / 4096, n / 4096, flops(n) / f4))\ngib128 = 131072 * per_tok / 1024 ** 3\nprint(\"  128K 单序列 %.0f GiB，占 80 GiB 卡的 %.0f%%\" % (gib128, 100.0 * gib128 / 80))\n\nprint(\"\")\nprint(\"=== 4. 继续训练的样本量（1B token） ===\")\nfor n in (16384, 32768):\n    print(\"  %6d token/条 -> %6d 条样本\" % (n, int(1e9 / n)))\n\nprint(\"\")\nprint(\"=== 5. needle 评估的统计口径 ===\")\ndef wilson(k, n, z=1.96):\n    p = k / n\n    den = 1 + z * z / n\n    c = (p + z * z / (2 * n)) / den\n    h = z * sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / den\n    return c - h, c + h\n\nfor k, n in ((97, 100), (88, 100)):\n    lo, hi = wilson(k, n)\n    print(\"  %d/%d 通过 -> Wilson 95%% CI [%.1f%%, %.1f%%]，半宽 %.1f 点\" % (k, n, 100 * lo, 100 * hi, 100 * (hi - lo) / 2))\nprint(\"  单针 97% 时 k 针全中（独立近似）:\")\nfor k in (1, 2, 4, 8):\n    print(\"    k=%d -> 0.97^%d = %.4f\" % (k, k, 0.97 ** k))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "错误：只改参数不继续训练、把算力当线性、把「塞得进」当「能用上」",
+      "body": "① **错误一·只改位置参数不继续训练**。形态：把 rope_scaling 的 factor 从 1 改成 2（或换一套 NTK 参数），加载原权重直接跑——进程不报错、短样本 PPL 正常，只有长文末尾的检索悄悄掉下去。实跑（下方第 1 块）：在 4K 标记上拟合一个「距离 → 注意力权重」的线性读出，训练段 RMSE 0.00000；拿到 8K 段直接外推，RMSE 0.38182，单点 Δ=8191 的预测是 −0.272173，而真值 0.000277——**符号都反了**。只做 PI 不重训：RMSE 0.05782，单点 0.016664，比真值大 60.1 倍；PI + 在 8K 标记上重新拟合，RMSE 回到 0.00002。危险之处在于 PI 不重训（0.05782）确实比硬外推（0.38182）好 6.6 倍，很容易被当成「已经修好了」。\n\n② **错误二·把长度翻倍当成代价翻倍**。4K→8K：KV 是 2.0 倍（2.00→4.00 GiB），注意力算力是 4.0 倍（274.9 GFLOP→1.10 TFLOP）；4K→32K 时 KV 8 倍、算力 64 倍；4K→128K 时 KV 32 倍、算力 1024 倍。按线性做容量规划，32K 场景会低估 8 倍算力，表现是吞吐掉到预期的八分之一、batch 被迫开到 1、长文请求排队。为什么容易发生：KV 那条线确实是线性的，看起来「还行」，而 KV 又最常被当作长文成本的唯一指标。\n\n③ **错误三·把「塞得进去」当成「能用得上」**。显存够、位置编码不越界、请求返回 200，就认为长上下文可用了。实际上单针 97% 的模型，4 针全中按独立近似只剩 0.8853、8 针只剩 0.7837；而且 97/100 的 Wilson 区间半宽 3.7 个点，两个版本差 2 个点根本判不出优劣。上线后的表现是长文摘要漏条目、合同问答答非所问——失败形态是「少了一条」，不报错（真实线上系统的这类表现属上游数据，本机无模型与 GPU，无法复核）。为什么容易发生：单针测试通过率高、现场演示效果好，而聚合类失败只在真实任务里暴露。\n\n④ **三条防线**：任何位置参数变更都绑定一次继续训练，并在 8K/16K 上重测同一条距离先验曲线（本节第 1 块就是模板）；容量计算同时打印 KV 与 FLOPs 两列，拒绝用单一指标外推；上线门槛写成长任务通过率 + 样本量 + 置信区间三项，缺一项不算通过。三条都能落成脚本，不依赖经验判断。",
+      "tips": [
+        "三个错误都只在短输入上「正常」，所以必须专门构造长输入回归测试。",
+        "PI 不重训比硬外推好 6.6 倍，仍然偏大 60 倍——「变好」不等于「修好」。",
+        "长文能力的判据是长任务通过率，不是上下文窗口大小。"
+      ],
+      "pitfalls": [
+        "改完 rope_scaling 只看 loss 曲线，不看长文末尾的检索命中。",
+        "按线性外推 32K 的算力预算，实际低估 8 倍。",
+        "拿单针 needle 的 97% 当长文能力上线的依据。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 错误一：4K 上拟合好的「距离 -> 权重」先验，拿到 8K 上会怎样（线性读出是玩具模型，不是真实 LLM）\nimport numpy as np\n\nd, base = 64, 10000.0\ni = np.arange(d // 2)\ntheta = base ** (-2.0 * i / d)\n\ndef feats(delta):\n    ang = np.asarray(delta, float)[:, None] * theta[None, :]\n    return np.concatenate([np.cos(ang), np.sin(ang)], axis=1)\n\ndef g(delta):                      # 训练出来的「越远权重越低」先验\n    return np.exp(-np.asarray(delta, float) / 1000.0)\n\nD_tr = np.arange(0, 4096, dtype=float)\nPhi = feats(D_tr)\nw = np.linalg.solve(Phi.T @ Phi + 1e-6 * np.eye(Phi.shape[1]), Phi.T @ g(D_tr))\nerr_tr = Phi @ w - g(D_tr)\nprint(\"=== 1. 4K 标记上拟合 ===\")\nprint(\"  训练段 RMSE = %.5f  max|err| = %.5f\" % (np.sqrt((err_tr ** 2).mean()), np.abs(err_tr).max()))\n\ns = 2.0\nD_ood = np.arange(4096, 8192, 8, dtype=float)\n# PI + 继续训练：在 8K 标记上重拟合\nDn = np.arange(0, 8192, 2, dtype=float)\nPn = feats(Dn / s)\nw2 = np.linalg.solve(Pn.T @ Pn + 1e-6 * np.eye(Pn.shape[1]), Pn.T @ g(Dn))\n\nprint(\"\")\nprint(\"=== 2. 8K 段 (Delta 4096..8191) 的误差 ===\")\nfor name, p in ((\"direct 外推\", feats(D_ood) @ w),\n                (\"PI 不重训\", feats(D_ood / s) @ w),\n                (\"PI + 重训\", feats(D_ood / s) @ w2)):\n    e = p - g(D_ood)\n    print(\"  %-11s RMSE=%.5f  max|err|=%.5f\" % (name, np.sqrt((e ** 2).mean()), np.abs(e).max()))\n\nprint(\"\")\nprint(\"=== 3. 单点 Delta=8191 ===\")\nprint(\"  真值 g(8191)   = %.6f\" % g(8191))\nprint(\"  direct 预测    = %+.6f  (符号反)\" % float((feats([8191.0]) @ w)[0]))\npi_pred = float((feats([8191.0 / s]) @ w)[0])\nprint(\"  PI 不重训预测  = %.6f  = g(4095.5) = %.6f，偏大 %.1f 倍\" % (pi_pred, g(4095.5), pi_pred / g(8191)))\nprint(\"  PI 重训预测    = %.6f\" % float((feats([8191.0 / s]) @ w2)[0]))\n\nprint(\"\")\nprint(\"=== 4. 对照：4K -> 32K 的两条曲线 ===\")\nper_tok, L, Dh = 2 * 32 * 128 * 2 * 32, 32, 128\nfor n in (8192, 32768):\n    kv = (n * per_tok) / (4096 * per_tok)\n    fl = (4.0 * L * n * n * Dh) / (4.0 * L * 4096 * 4096 * Dh)\n    print(\"  n=%6d  KV %.1fx  注意力算力 %.1fx\" % (n, kv, fl))\nprint(\"  4 针全中(单针 0.97) = %.4f\" % (0.97 ** 4))\n",
+      "codeLang": "python"
+    }
+  ]
+}

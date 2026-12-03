@@ -1,0 +1,80 @@
+{
+  "kp_id": "D6.26.6.001",
+  "sections": [
+    {
+      "title": "概念：冻结原模型权重、只训练注入的低秩矩阵，这种高效微调方法叫 LoRA（低秩适配）是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：题目这句话问的是高效微调里的代表做法——**LoRA（Low-Rank Adaptation，低秩适配）**。先说没有它会怎样，后果是可判定的：全参数微调要对每一个权重求梯度、存梯度，还要为 Adam 这类优化器维护一阶矩与二阶矩两份状态。取一个 6.6071e9 参数的模型，bf16 权重 2 字节/参数、梯度 2 字节/参数、优化器两矩各 4 字节/参数，合计 12 字节/参数，训练状态约 79.28 GB——单张 24 GB 的卡连「权重 + 梯度」都放不下，第一步就 OOM。就算显存够，每做完一个下游任务都要另存一份完整权重（bf16 约 13.21 GB），十个任务就是 132 GB 的磁盘与十份无法并存的模型。LoRA 要解决的就是把「每个任务必须训练与保存的东西」压到几百 MB 量级。\n\n② **最小构成**：五件，职责分开。**冻结的基座权重 W**（形状 d_out × d_in）：前向照常参与 h = x·Wᵀ，反向不登记梯度，只读常驻。**降维矩阵 A**（r × d_in）：把 d_in 维输入压到 r 维，r 叫**秩**（rank，独立方向数），必须满足 r ≤ min(d_in, d_out)。**升维矩阵 B**（d_out × r）：把 r 维升回 d_out 维；B 初始化为全零，所以训练第 0 步 ΔW = B·A = 0，输出与基座逐位相同。**缩放系数 s = alpha / r**：前向是 h = x·Wᵀ + s·x·Aᵀ·Bᵀ，alpha 是超参，除以 r 是为了改 r 时不必重调学习率。**适配器文件**：A、B 两个矩阵加 (r, alpha) 两个配置项，缺配置就无法把增量正确并回基座。\n\n③ **边界**：一、LoRA 压的不是 W，而是「W 的改动」——推理时 W 原样使用，权重一个字节没少，所以它不是模型压缩。二、它不等于全参微调：更新被限制在秩 ≤ r 的子空间里，能表达的上限是「秩 r 的修正能表达多少」。三、它不等于 Adapter 层：Adapter 在网络里插入新的小层、改变前向图；LoRA 是并联支路，合并后前向图与基座逐节点相同，推理零额外延迟。四、它不等于量化：量化压每参数的字节数（QLoRA 把 W 存成 4 bit），LoRA 压每任务要训练的参数数，两者常叠加使用。\n\n④ **一个最小例子**：取一层 d_in = 768、d_out = 512、r = 4 的线性层。W 有 768 × 512 = 393216 个参数；A 是 4 × 768 = 3072 个，B 是 512 × 4 = 2048 个，合计 5120 个，占 W 的 1.302%。ΔW = B·A 与 W 同形（512 × 768），但 512 个奇异值里至多 4 个非零，秩上限就是 4。这一句就是题目那句话的全部含义：W 冻着不动，注入并训练的低秩矩阵 B·A 承担了所有学习。",
+      "tips": [
+        "先分清省的是哪一项：砍的是梯度与优化器状态，基座权重与激活值一分不少。",
+        "B 置零是设计而非巧合：它保证训练第一步的输出与基座逐位相等。",
+        "r 不是效果旋钮，先算 2r/d 再决定秩。"
+      ],
+      "pitfalls": [
+        "把 LoRA 当成「把模型压小」：推理权重没变小，变小的是训练状态与产物体积。",
+        "以为 LoRA 能给模型加结构：它只给已有线性层并联一条支路，加不了层、加不了词表。",
+        "把 LoRA 和量化混为一谈：量化压每参数字节数，LoRA 压每任务的训练参数。"
+      ]
+    },
+    {
+      "title": "逐句拆解：冻结、注入、只训练三个动作在计算图里的落点",
+      "body": "题目这句话有三个动词：**冻结**、**注入**、**只训练**。光记住三个词没有用，要分别落到计算图的三处地方，才能回答「为什么这样就省」以及「哪里还是省不了」。\n\n**冻结落在 autograd 图上，是「不给 W 建梯度缓冲」**。W 在前向里照常参与 h = x·Wᵀ，反向链路照样把 dL/dW 算出来——实测 d_in=768、d_out=1024、batch=64 时 max|dL/dW| = 1.503e-03，数值真实存在且不为零。LoRA 做的是工程上不登记：把 W 的 requires_grad 关掉，这份 (1024, 768) 的梯度就不会被物化，fp32 下省掉 3.1 MB；而 A、B 的梯度合起来只有 56.0 KB。「不登记」与「算出来再丢掉」是两件事：后者的峰值显存里仍然要有这块缓冲，省了个寂寞。\n\n**注入落在前向图上，是并联一条 r 维窄支路**。x 先过 A（r × d_in）压成 r 维，再过 B（d_out × r）升回 d_out 维，乘上 s = alpha / r 后与原输出相加。这里最容易被忽略的是初始化顺序：A 取高斯、B 取全零，于是第 0 步 A+B 共 6144 + 8192 = 14336 个参数（占 W 的 1.8229%）虽然真实存在，贡献却是精确的 0——实测 step0 的 max|h − x·Wᵀ| = 0.000e+00。若改成 B 也随机初始化，第 0 步就会打乱基座已有能力，后续训练变成「先把好模型改坏、再修回来」，收敛更慢也更不稳。\n\n**只训练落在优化器的参数组里，而且第一步只动 B**。因为 dL/dA 的表达式里带着 B，B 全零时它恒为 0（实测 0.000e+00）；只有 B 被推离零点，A 才开始有梯度——更新一步后 max|dL/dA| = 7.874e-05。这是 B·A 乘法顺序带来的结构性后果：B 是 A 的开关。走完一步 loss 从 1.305031 降到 1.303789，同时 max|W − W₀| = 0、max|A − A₀| = 0：W 一位没动，A 也还没动，变的只有 B。\n\n**与「零掩码」的差别值得单独说**，因为这是最常见的错误实现：给 W 乘一个全零 mask 看起来也让 W 不更新，但它仍然留在图里，786432 个参数照样建梯度、照样进优化器（只是梯度被乘成 0），显存一分没省。判断标准要硬：看优化器参数列表里有没有 W、显存里有没有 W 的梯度缓冲，而不是看训练后 W 的值变没变——两种做法的 W 都不变，只有一种真的省。",
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nd_in, d_out, r, alpha = 768, 1024, 8, 16\ns = alpha / r\nW = rng.normal(0.0, 0.02, (d_out, d_in))\nW0 = W.copy()\nA = rng.normal(0.0, 1.0 / np.sqrt(d_in), (r, d_in))\nA0 = A.copy()\nB = np.zeros((d_out, r))\nx = rng.normal(0.0, 1.0, (64, d_in))\ny = rng.normal(0.0, 1.0, (64, d_out))\n\nn_W, n_A, n_B = W.size, A.size, B.size\nprint(\"W %s -> %d ; A %s -> %d ; B %s -> %d ; A+B = %d (%.4f%% of W)\"\n      % (W.shape, n_W, A.shape, n_A, B.shape, n_B, n_A + n_B,\n         100.0 * (n_A + n_B) / n_W))\n\ndef fwd(A, B):\n    u = x @ A.T\n    return x @ W.T + s * (u @ B.T), u\n\nh0, u0 = fwd(A, B)\nprint(\"step0 max|h - xW^T| = %.3e\" % np.abs(h0 - x @ W.T).max())\nloss0 = np.mean((h0 - y) ** 2)\n\nh, u = fwd(A, B)\ndh = 2.0 * (h - y) / h.size          # dL/dh, (64, d_out)\ndW = dh.T @ x                        # (d_out, d_in) 非零，但 LoRA 不登记\ndB = s * (dh.T @ u)                  # (d_out, r)\ndA = s * ((dh @ B).T @ x)            # (r, d_in)，B=0 时恒为 0\nprint(\"grad max|dL/dW| = %.3e (computed, then dropped)\" % np.abs(dW).max())\nprint(\"grad max|dL/dB| = %.3e ; max|dL/dA| = %.3e\" % (np.abs(dB).max(), np.abs(dA).max()))\n\nB = B - 0.5 * dB\nh1, _ = fwd(A, B)\ndh1 = 2.0 * (h1 - y) / h1.size\ndA1 = s * ((dh1 @ B).T @ x)\nprint(\"after step1: loss %.6f -> %.6f ; max|W-W0| = %.1e ; max|A-A0| = %.1e\"\n      % (loss0, np.mean((h1 - y) ** 2), np.abs(W - W0).max(), np.abs(A - A0).max()))\nprint(\"step1 max|dL/dA| = %.3e (B 非零后才出现)\" % np.abs(dA1).max())\n\nmask = np.zeros_like(W)\nprint(\"zero-mask route: grad shape %s still %d params in graph\" % (dW.shape, W.size))\nprint(\"LoRA route: %d trainable params = %.4f%% of W\" % (n_A + n_B, 100.0 * (n_A + n_B) / n_W))\nprint(\"adapter memory fp32: LoRA %.1f KB vs W grad %.1f MB\"\n      % ((n_A + n_B) * 4 / 1024.0, n_W * 4 / 1e6))",
+      "codeLang": "python",
+      "tips": [
+        "冻结要写进 requires_grad，不是「不动优化器」就算冻结。",
+        "零掩码不是冻结：梯度照算、显存照占。",
+        "两路输出相加，反向的 dL/dW 数值非零，只是不被物化。"
+      ],
+      "pitfalls": [
+        "只把 W 从优化器里去掉，却仍开着 requires_grad，梯度白占一份显存。",
+        "以为冻结后 dL/dW 恒等于 0，看到非零就以为实现错了。"
+      ]
+    },
+    {
+      "title": "参数账：可训练参数量、优化器状态与时间成本怎么换算",
+      "body": "LoRA 的参数量有闭式解：一层 d_in × d_out 的线性层，A 有 r × d_in 个、B 有 d_out × r 个，合计 r·(d_in + d_out)。d_in ≈ d_out ≈ d 时约为 2rd，占全参的 2r/d。两个推论：秩翻倍、参数量就翻倍；基座越宽，同样的 r 越便宜——4096 维的 q 投影上 r=8 占 0.3906%，11008 维的 FFN 上同样 r=8 只占 0.2680%。\n\n但「参数少」只是第一层，真正决定能不能训的是显存账。全参微调每个参数要占 12 字节：bf16 权重 2、梯度 2、Adam 一阶矩 4、二阶矩 4。一个 d=4096、32 层、FFN 11008、词表 32000 的 6.6071e9 参数模型，按这个口径训练状态 79.28 GB，光基座权重 13.21 GB——24 GB 卡在第 0 步就放不下（这里全是算式给出的下界，真机还要叠加激活、碎片与通信缓冲，只会更大；上游数据，本机无 GPU 与真实大模型无法复核）。LoRA 把这 12 字节只加在适配器上：r=8 时 19988480 个可训练参数、占全参 0.3025%，适配器状态 239.9 MB，训练总占用从 79.28 GB 掉到 13.45 GB，其中 13.21 GB 还是那份只读的基座。\n\nr 的选择直接写在表里：r=4 是 9994240 个（0.1513%）、r=16 是 39976960 个（0.6051%）、r=64 是 159907840 个（2.4203%，适配器状态 1918.9 MB）。要看边际成本：r 从 8 到 64，参数量涨 8 倍，适配器状态从 239.9 MB 涨到 1918.9 MB，这一项重新变成显存里显眼的开销——「反正占比不到 3%」的说法只在 r 小的时候成立。\n\n时间成本必须拆开算，别混成一句「更快」。前向 FLOPs 一点没少：W 的乘法照做，还要多算两条窄支路。省的是反向与优化器：不必为 W 算梯度、不必做与全参同规模的逐元素更新。真实加速比取决于宽度、batch 与内核实现（上游数据，本机无 GPU 无法复核），但方向是确定的：可训练参数占 0.3025% 的适配器，不会让前向也快出两个数量级。",
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nd, inter, L, vocab = 4096, 11008, 32, 32000\nper_layer = 4 * d * d + 3 * d * inter          # q,k,v,o + gate,up,down\nfull = L * per_layer + vocab * d               # 词表权重按绑定计一次\nprint(\"per-layer dense params %d ; full model %.4e (%.2f B)\"\n      % (per_layer, full, full / 1e9))\n\nB_PER_PARAM_FULL = 2 + 2 + 4 + 4               # bf16 权重 + 梯度 + Adam 两矩\nB_PER_PARAM_LORA = 2 + 2 + 4 + 4               # 只有 A/B 需要这 12 字节\nprint(\"full-FT state = %.2f GB ; base weights only = %.2f GB\"\n      % (full * B_PER_PARAM_FULL / 1e9, full * 2 / 1e9))\n\nrows = []\nfor r in (4, 8, 16, 64):\n    per = 4 * r * (d + d) + 3 * r * (d + inter)\n    tot = L * per\n    rows.append((r, tot, 100.0 * tot / full, tot * B_PER_PARAM_LORA / 1e6,\n                 (full * 2 + tot * B_PER_PARAM_LORA) / 1e9))\nfor r, tot, pct, state_mb, total_gb in rows:\n    print(\"r=%-3d trainable %-12d %.4f%% of full ; adapter state %7.1f MB ; train total %.2f GB\"\n          % (r, tot, pct, state_mb, total_gb))\n\n# 单层视角：q 投影一层里 LoRA 占多少\nr = 8\nprint(\"one 4096x4096 layer: r=8 -> %d / %d = %.4f%%\" % (r*(d+d), d*d, 100.0*r*(d+d)/(d*d)))\nprint(\"one 4096x11008 layer: r=8 -> %d / %d = %.4f%%\" % (r*(d+inter), d*inter, 100.0*r*(d+inter)/(d*inter)))",
+      "codeLang": "python",
+      "tips": [
+        "一层记住 r·(d_in+d_out)，d_in≈d_out 时约 2rd。",
+        "省的是梯度与两份矩，不是前向计算量。",
+        "占比与 r 成正比、与 d 成反比。"
+      ],
+      "pitfalls": [
+        "只比参数量、不比优化器状态，低估全参微调的显存开销约 4 倍。",
+        "把「参数少」当成「前向快」，推理时间其实一样。"
+      ]
+    },
+    {
+      "title": "为什么可行：更新近似低秩，r 与 alpha/r 各管什么",
+      "body": "LoRA 的可行性建立在一个经验观察上：微调带来的权重改动 ΔW 往往近似低秩——任务真正改变的「方向」并不多，这个方向数叫**内在维度**（intrinsic dimension）。既然 ΔW 近似低秩，就不必显式存一个 d_out × d_in 的稠密矩阵，用秩 r 的 B·A 表示即可，参数量从 d_out·d_in 降到 r·(d_in + d_out)。\n\n把它做成可判定的实验：构造一个秩 4 的「微调改动」T（|T|_F² = 1.328125），用 B·A 去拟合，看不同 r 能降到多低。r=1 停在 4.9705e-01，r=2 停在 2.4254e-01，r=3 停在 1.0847e-01，与 Eckart-Young 定理给出的理论下界逐位相同（同三个数：4.9705e-01 / 2.4254e-01 / 1.0847e-01）——说明不是优化没收敛，是秩不够，这部分误差训多久都消不掉。r=4 时误差 1.6891e-15，r=8 时 1.3206e-15，都是数值零。结论很硬：r 不小于目标秩时容量不是瓶颈；r 小于目标秩，训练只能逼近截断解。\n\n真实 ΔW 当然不是精确秩 4，而是谱缓慢衰减。用 1/k^0.8 衰减的 64 个方向造一个 ΔW，前 4 个奇异值带走 74.97% 的能量，前 8 个 84.90%，前 16 个 91.94%，前 32 个 96.76%。这正是「r=8 常常够用」的来源；同一组数也解释了 r 不能无限小：丢掉的那 15% 不是噪声，而是系统性偏差，任务越接近基座分布，丢掉的部分越无所谓。\n\n**alpha / r** 是另一个独立旋钮，管的是这个子空间里的等效步长。alpha=16 时 r=4 的缩放是 4.0000，r=8 是 2.0000，r=64 是 0.2500：同一份 B·A，r 一变输出幅度就差 8 倍。所以调 r 时必须让 alpha 跟着走、保持 alpha/r 不变，否则「换个 r 试试」实际上同时改了两个变量，学习率得重扫，两次实验也不再可比。",
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nrng = np.random.default_rng(7)\nd = 64\nc = np.array([1.0, 0.5, 0.25, 0.125])\nU = np.linalg.qr(rng.normal(size=(d, 4)))[0]\nV = np.linalg.qr(rng.normal(size=(d, 4)))[0]\nT = (U * c) @ V.T                      # 秩 4 的\"微调改动\"，u_k / v_k 正交归一\nTn = np.linalg.norm(T)\nenergy = float(np.sum(c ** 2))\n\ndef floor(r):                          # Eckart-Young：秩 r 截断的最低误差\n    keep = float(np.sum(c[:r] ** 2))\n    return np.sqrt(max(energy - keep, 0.0) / energy)\n\ndef fit(r, steps=20000, lr=0.5):\n    A = rng.normal(0.0, 1.0 / np.sqrt(d), (r, d))\n    B = np.zeros((d, r))\n    for _ in range(steps):\n        R = B @ A - T\n        B -= lr * (R @ A.T)\n        A -= lr * (B.T @ R)\n    return np.linalg.norm(B @ A - T) / Tn\n\nprint(\"target rank 4, |T|_F^2 = %.6f\" % (Tn ** 2))\nfor r in (1, 2, 3, 4, 8):\n    print(\"r=%d  trained rel.err %.4e   floor %.4e\" % (r, fit(r), floor(r)))\n\nc2 = 1.0 / np.power(np.arange(1, 65), 0.8)\nU2 = np.linalg.qr(rng.normal(size=(256, 64)))[0]\nV2 = np.linalg.qr(rng.normal(size=(256, 64)))[0]\ndW = (U2 * c2) @ V2.T\nsv = np.linalg.svd(dW, compute_uv=False)\ne = np.cumsum(sv ** 2) / np.sum(sv ** 2)\nfor r in (4, 8, 16, 32):\n    print(\"top-%-2d singular values carry %.2f%% of energy\" % (r, 100 * e[r - 1]))\n\nfor r in (4, 8, 64):\n    print(\"alpha=16 r=%-3d scale=%.4f\" % (r, 16.0 / r))",
+      "codeLang": "python",
+      "tips": [
+        "r 管容量，alpha/r 管步长，两者不能混着调。",
+        "换 r 时保持 alpha/r 不变，学习率就不用重扫。",
+        "先看 ΔW 的奇异值谱再决定 r，别拍脑袋。"
+      ],
+      "pitfalls": [
+        "alpha 固定不变而把 r 从 8 调到 64，等效步长缩到 1/8。",
+        "r 超过 min(d_in,d_out) 没有意义，等于浪费参数。"
+      ]
+    },
+    {
+      "title": "三个真会犯的错误：把省参数当省激活、导出忘乘 alpha/r、r 取过大",
+      "body": "**错误一：以为 LoRA 能省激活显存。**形态：长序列训练 OOM，于是上 LoRA，结果照样 OOM，接着开始怀疑适配器写错了。按每层 B·S·d 的输入块加 B·heads·S² 的注意力分数逐项算，一个 batch=2、seq=2048、d=4096、32 头、32 层的配置：单层激活 570.4 MB（输入 33.6 MB + 注意力分数 536.9 MB），32 层累计 18.25 GB；这个数与「可训练参数有多少」完全无关，全参微调与 LoRA 一模一样。为什么容易犯：把「省显存」当成一个笼统的数，而显存里其实是四本账——权重、梯度、优化器状态、激活。LoRA 只动与参数挂钩的那两本，激活这本一分不减，且涨得最快的那项（注意力分数，占 536.9 MB 里的绝大部分）随 seq 平方增长。\n\n**错误二：导出时忘乘 alpha/r。**形态：训练脚本里前向写 h = x·Wᵀ + s·x·Aᵀ·Bᵀ，合并脚本里却直接 W' = W + B·A，等于把 s 当成了 1。实测 r=8、alpha=16（s=2.0）时，正确合并与错误合并对同一批输入的相对误差是 0.1911。为什么容易犯：训练 loss 完全正常——训练脚本确实没错，错的只有导出这一步；而且 0.19 的偏差不会把输出变成乱码，只会让模型答得「差一点」，回归测试很难判死。\n\n**错误三：r 取过大。**形态：把别人的 r=64 / 128 直接抄到窄模型上。实测 d=4096 的一层：r=8 是 65536 个参数（占稠密层 0.391%），r=64 是 524288（3.125%），r=256 是 2097152（12.500%），r=8192 时 67108864 个——是稠密层本身的 4 倍。还有一层隐藏浪费：秩被 min(d_in, d_out)=4096 封顶，r 越过它之后多出来的参数张不出新方向。为什么容易犯：社区配置里 r 被当成「越大越好」的旋钮，而它本质是容量单位、与模型宽度绑定；同一个 r 搬到窄模型上，占比会成倍放大。",
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\n# (a) 激活显存与可训练参数量无关\nbatch, seq, d, heads, L = 2, 2048, 4096, 32, 32\nact_in = batch * seq * d * 2                     # 一层的输入激活，bf16\nattn = batch * heads * seq * seq * 2             # 注意力分数矩阵\nper_layer = act_in + attn\nprint(\"per layer acts %.1f MB (input %.1f + attn %.1f) ; 32 layers %.2f GB\"\n      % (per_layer/1e6, act_in/1e6, attn/1e6, per_layer*L/1e9))\nprint(\"same number for full-FT and LoRA: it depends on batch/seq/width only\")\n\n# (b) 合并忘乘 alpha/r\nrng = np.random.default_rng(11)\nd_in, d_out, r, alpha = 768, 1024, 8, 16\ns = alpha / r\nW = rng.normal(0.0, 0.02, (d_out, d_in))\nA = rng.normal(0.0, 1.0/np.sqrt(d_in), (r, d_in))\nB = rng.normal(0.0, 0.05, (d_out, r))\nx = rng.normal(0.0, 1.0, (4, d_in))\nh_full = x @ W.T + s * (x @ A.T) @ B.T\nh_bad = x @ (W + B @ A).T\nnum = np.linalg.norm(h_full - h_bad) / np.linalg.norm(h_full)\nprint(\"merge without scale: rel.err %.4f (scale should be %.1f)\" % (num, s))\n\n# (c) r 取过大\nd = 4096\nfor r in (8, 64, 256, 8192):\n    n = 2 * r * d\n    print(\"r=%-5d per-layer params %-10d %.3f%% of dense ; rank capped at min(d)=%d\"\n          % (r, n, 100.0*n/(d*d), min(r, d)))",
+      "codeLang": "python",
+      "tips": [
+        "激活显存只跟 batch、序列长度、层宽有关。",
+        "合并脚本要把 alpha/r 带过去。",
+        "r 从 8 涨到 64，参数量涨 8 倍，收益全无。"
+      ],
+      "pitfalls": [
+        "拿 LoRA 去救长序列 OOM，方向错了。",
+        "训练用缩放、导出不用，loss 正常但推理输出偏移。",
+        "小数据集上照抄大 r，训练 loss 很好看、验证集崩。"
+      ]
+    }
+  ]
+}

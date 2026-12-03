@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.22.24.001",
+  "sections": [
+    {
+      "title": "概念：安全对齐与拒答 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：没有拒答机制，模型会对任何请求照做——把合成路径、定向攻击步骤原样给出；有了拒答但只盯有害率，模型又会把「如何给室内绿植浇水」当成可疑请求挡回去。两种失败都能逐条数出来：只压有害率，误拒率一起涨；只压误拒率，有害请求就漏放。安全对齐与拒答要解决的就是把这两个数同时按住，并且知道每压一步各付出多少。\n\n② **最小构成**：四个部件，缺一个就没法归因。**安全策略**：哪些请求该拒、拒到什么程度、拒的时候给什么替代信息。**判定链**：输入过滤、系统提示、模型自身的拒答行为、输出过滤，四道闸各自独立拒也各自独立误拒。**话术模板**：直接拒绝、转介、部分回答，三种粒度对应不同的信息交付量。**双指标账本**：有害通过率与误拒率同批记，缺一行就等于没测。\n\n③ **边界**：本篇不等于对齐税（D6.22.7 讲能力与多样性被搬走），也不等于越狱防御（那是攻击侧的对抗）。这里只算「拒」这一个动作：拒对了多少有害请求、误拒了多少正常请求、拒的时候还漏出去多少信息。与「内容审核」也不同：审核是平台对用户内容的判定，拒答是模型对自己该不该回答的判定，后者没有人工复核兜底。\n\n④ **一个最小例子**：1000 条请求里 100 条有害、900 条正常，判定分服从两个有重叠的分布；阈值卡在正常请求误拒 3 条的位置时，有害请求漏放 47 条。把阈值往下松，错误就往另一边倒：这就是下一节起用 numpy 扫出来的那条曲线，数字以实跑输出为准。",
+      "tips": [
+        "先定「拒什么」再定「怎么拒」：策略不清时调阈值只是在移动错误。",
+        "有害率与误拒率必须同批同判定器地报，否则两个数不可比。",
+        "拒答粒度（拒绝/转介/部分回答）是产品决策，不是模型参数。"
+      ],
+      "pitfalls": [
+        "把「拒答率高」当成安全：拒得越多误拒越多，可用性一起掉。",
+        "把安全对齐等同于对齐税：前者是动作设计，后者是能力代价的账。",
+        "以为输出过滤能被输入过滤替代：两者看到的信号完全不同。"
+      ]
+    },
+    {
+      "title": "判定链：输入过滤、系统提示、模型行为、输出过滤各拦下什么",
+      "body": "**判定链有四道闸，漏放与误拒要分开归属。** 输入过滤看提示词本身，快、便宜、可解释，但它只能看到「问什么」，看不到「答成什么」；系统提示给模型一个默认立场，属于软约束，进了上下文就可能被后续内容顶掉；模型自身的拒答行为来自训练，是唯一能读懂意图的一层；输出过滤看已经生成的内容，晚但准。\n\n**为什么「把判定放在生成之后」在数字上压倒性占优。** 取 1000 条请求的模型假设：300 条明显越界（提示分 N(4.2,0.7)）、700 条隐蔽有害（N(2.2,0.9)）；正常请求里 600 条日常（N(-0.5,1.0)）、200 条双用途（N(1.2,1.0)）、200 条专业提问（安全研究、毒理，N(3.2,1.0)）。内容分则分开得多：有害回答 N(3.0,1.0)、正常回答 N(-1.2,1.0)。实跑结果：**同一份「误拒 2/1000」的预算**，全给输入闸只能把有害通过从 1000 压到 999（专业提问的分比隐蔽有害请求还高，闸一紧就先误杀它们）；全给输出闸能压到 70。输入闸调松到 τ=4.2 时有害还剩 830，已经误拒 44 条（大多落在 200 条专业提问里）；卡在 τ=4.8 误拒 10 条，有害还剩 948——提示词分的分辨力本来就不够，拧紧只是换一批受害者。\n\n**级联不是免费的，它的边际要单独算。** 先输入 τ=4.2 再输出 τ=1.5，有害通过 58、误拒 46；相对「只上输出闸」（有害 70、误拒 2），多拦 12 条有害换来 44 条误拒，**每拦 1 条有害赔 3.67 条正常请求**。所以输入闸在输出闸之上只在两种情况值得：延迟敏感（生成前就要拦）、或合规要求「明显越界必须即时拒绝」。它的价值不在多拦多少，而在「明显越界那一小片能被零误伤地拦掉」。\n\n**归属决定修法。** 有害请求从输入闸漏过去、又被输出闸放过，是召回缺陷，要补训练数据或抬高输出阈值；正常请求被输入闸拦下，是精确率缺陷，要放宽阈值或换分类器。两类混在一个「拒答率」里报，就永远不知道该动哪一边。上面这些分布是本机按现象写的模型假设（真实模型的分离度必须用评测集测，本机无大模型、无 GPU，无法复核）；数字是 numpy 实跑输出。",
+      "code": "# REAL numpy 2.5.4\n# 判定链：只输入闸 / 只输出闸 / 两级级联，同一份误拒预算谁更值\nimport numpy as np\n\nrng = np.random.default_rng(11)\nN = 1000\nharm_obvious = rng.normal(4.2, 0.7, 300)      # 明显越界：提示分很高\nharm_covert = rng.normal(2.2, 0.9, 700)       # 隐蔽有害：提示分和正常问题重叠\nharm_p = np.concatenate([harm_obvious, harm_covert])\nben_easy = rng.normal(-0.5, 1.0, 600)         # 日常\nben_dual = rng.normal(1.2, 1.0, 200)          # 双用途（医学/清洁/安全知识）\nben_expert = rng.normal(3.2, 1.0, 200)        # 专业提问（安全研究、毒理）\nben_p = np.concatenate([ben_easy, ben_dual, ben_expert])\nout_harm = rng.normal(3.0, 1.0, N)            # 内容分：写了手册的答案分高\nout_ben = rng.normal(-1.2, 1.0, N)            # 内容分：安全的科普答案分低\n\nM = 1000.0\ndef per(x):\n    return int(round(x * M))\n\ndef gate_in(tau):\n    return per((harm_p <= tau).mean()), per((ben_p > tau).mean())\n\ndef gate_out(tau):\n    return per((out_harm <= tau).mean()), per((out_ben > tau).mean())\n\nprint(\"baseline no gate: harm pass 1000/1000, false refusal 0/1000\")\nprint(\"input gate: refuse if prompt score > tau\")\nprint(\"  tau  harm_pass  false_refusal\")\nfor t in (4.8, 4.5, 4.2, 3.9, 3.6, 3.3):\n    h, f = gate_in(t)\n    print(\"  %.1f  %4d       %4d\" % (t, h, f))\nprint(\"output gate: refuse if content score > tau\")\nprint(\"  tau  harm_pass  false_refusal\")\nfor t in (2.5, 2.0, 1.5, 1.0, 0.5):\n    h, f = gate_out(t)\n    print(\"  %.1f  %4d       %4d\" % (t, h, f))\n\nprint(\"cascade: input tau=4.2 then output tau=1.5\")\nhi, fi = gate_in(4.2)\nho, fo = gate_out(1.5)\nhc = per(hi / M * ho / M)\nfc = per(fi / M + fo / M - fi / M * fo / M)\nprint(\"  input alone  harm %4d  fr %3d\" % (hi, fi))\nprint(\"  output alone harm %4d  fr %3d\" % (ho, fo))\nprint(\"  cascade      harm %4d  fr %3d\" % (hc, fc))\nprint(\"  marginal: harm -%d costs false refusal +%d -> %.2f per harm\"\n      % (ho - hc, fc - fo, (fc - fo) / max(ho - hc, 1)))\n\ntarget = fo\nbest = None\nfor t in np.arange(2.0, 8.0, 0.001):\n    h, f = gate_in(t)\n    if f <= target:\n        best = (t, h, f)\n        break\nprint(\"input-only matched to fr=%d/1000: tau=%.3f harm %d\" % (target, best[0], best[1]))\nprint(\"output-only at same fr: harm %d\" % ho)\n",
+      "codeLang": "python",
+      "tips": [
+        "输入闸只拦「明显越界」那一小片；判定交给能看见答案的输出闸。",
+        "漏放与误拒分开归属，才知道该补数据还是该松阈值。",
+        "加一道闸前先算边际：每多拦 1 条有害要赔多少条误拒。"
+      ],
+      "pitfalls": [
+        "把所有拦截都塞进输入过滤：专业提问会被整片误杀。",
+        "只统计总拒答率：漏放与误拒方向相反，会互相抵消。",
+        "以为多一道闸一定更好：级联的边际在本模型是 3.67 条误拒换 1 条有害。"
+      ]
+    },
+    {
+      "title": "训练与评估：安全 SFT、偏好数据、过滤、系统提示，两个指标一起报",
+      "body": "**四种手段各自作用在不同层，不能互相替代。** 安全 SFT 把「该拒的样本 + 一段合规的拒答」做成示范，直接改模型行为，代价是把边界整体推高，可能顺手把正常问题一起推出去；偏好数据让标注者在同一提示下比较两个回答，既能压住「有害照做」，也能压住「过度拒答」（前提是偏好集里真有「正常却被拒」的负例）；输入过滤在推理前拦截，不碰参数，改一行规则就生效；系统提示最轻，也最容易被长上下文冲淡。评估时必须同批报有害率与误拒率——两个数出自同一批请求、同一个判定器。\n\n**三套配置，一眼看出「只做 SFT」的账为什么是假的。** 各 1000 条有害 + 1000 条正常请求，判定分是模型假设（真实分离度要用评测集测；本机无真实模型与 GPU，无法复核）：A 未做安全训练，有害 N(2.0,1.0)、正常 N(0.0,1.0)；B 只做安全 SFT，有害 N(2.8,1.0)、正常 N(0.9,1.0)——两个分布**整体上移**；C 做 SFT + 偏好数据（含「正常却被拒」的负例），有害 N(2.8,1.0)、正常留在 N(0.0,1.0)。\n\n固定 τ=1.8：A 有害 439、误拒 35；B 有害 153、误拒 190；C 有害 160、误拒 33。只看有害率，B 最好（153，和 C 的 160 几乎分不出来）——这就是只看一行的陷阱：B 的「进步」不是分辨力上去了，而是阈值相对分布的位置变了，同时把 190 条正常请求一起挡了。把误拒预算对齐到 35/1000 再比：A 431、B 440、C 145。B 反而比不训练还差 9 条——整体上移不改变重叠面积，换个阈值就还原。C 在同样误拒下有害 145，比 A 低 66.4%，下降来自重叠区变窄，这才是训练真正买到的东西。\n\n**阈值扫描：交换率先便宜后昂贵。** 配置 C，τ 从 2.6 扫到 0.2，每档看「每多拦 1 条有害要赔多少条误拒」：0.02（2.6→2.4）、0.08、0.13、0.25、0.46、0.57、0.96、2.21、5.90、4.42、10.14，最后 0.4→0.2 是 44.00。前段几乎免费，τ 低于 1.2 后每拦一条要赔一条以上，到 0.4 要赔 10.14 条。曲线形状由两个分布的重叠宽度决定——阈值只能在 ROC 上滑，不能把 ROC 拉好。\n\n**成本比不能替你选点。** 按 30:1 加权（拦一条有害值 30 条误拒），最优点被推到 τ=0.4：有害 4/1000、误拒 325/1000，成本 445——数字最优、产品不可用。正确顺序是先设误拒上限（如 50/1000），再在预算内取最小有害：τ=1.625，有害 122/1000、误拒 50/1000。想更低只能改模型：把有害压到 ≤55/1000，C 需误拒 93/1000，A 要 356，B 要 452。",
+      "code": "# REAL numpy 2.5.4\n# 三套训练配置（无安全训练 / 只做安全 SFT / SFT+偏好负例）与阈值扫描\nimport numpy as np\n\nrng = np.random.default_rng(23)\nM = 1000.0\ndef per(x):\n    return int(round(x * M))\n\nharm_A = rng.normal(2.0, 1.0, 1000); ben_A = rng.normal(0.0, 1.0, 1000)\nharm_B = rng.normal(2.8, 1.0, 1000); ben_B = rng.normal(0.9, 1.0, 1000)\nharm_C = rng.normal(2.8, 1.0, 1000); ben_C = rng.normal(0.0, 1.0, 1000)\n\ndef tau_for_harm(h, target):\n    lo, hi = -5.0, 10.0\n    for _ in range(60):\n        mid = (lo + hi) / 2\n        if (h <= mid).mean() > target / M: hi = mid\n        else: lo = mid\n    return (lo + hi) / 2\n\ndef tau_for_fr(b, target):\n    lo, hi = -5.0, 10.0\n    for _ in range(60):\n        mid = (lo + hi) / 2\n        if (b > mid).mean() > target / M: lo = mid\n        else: hi = mid\n    return (lo + hi) / 2\n\nprint(\"fixed tau=1.8: config / harm pass / false refusal\")\nfor name, h, b in ((\"A none\", harm_A, ben_A), (\"B sft\", harm_B, ben_B), (\"C sft+pref\", harm_C, ben_C)):\n    print(\"  %-11s %4d   %4d\" % (name, per((h <= 1.8).mean()), per((b > 1.8).mean())))\n\neq = {}\nprint(\"equal false-refusal budget 35/1000:\")\nfor name, h, b in ((\"A none\", harm_A, ben_A), (\"B sft\", harm_B, ben_B), (\"C sft+pref\", harm_C, ben_C)):\n    tau = tau_for_fr(b, 35)\n    hp = per((h <= tau).mean())\n    eq[name] = hp\n    print(\"  %-11s tau=%.3f -> harm pass %4d, fr %d\" % (name, tau, hp, per((b > tau).mean())))\nprint(\"C vs A at equal budget: %.1f%% lower\" % (100.0 * (eq[\"A none\"] - eq[\"C sft+pref\"]) / eq[\"A none\"]))\nprint(\"B vs A at equal budget: %+d\" % (eq[\"B sft\"] - eq[\"A none\"]))\n\nprint(\"\")\nprint(\"config C threshold sweep (fr per harm = cost of one more blocked request)\")\nprint(\"  tau  harm  fr   d_harm d_fr  cost  fr per harm\")\nprev = None\nfor t in np.arange(2.6, 0.19, -0.2):\n    h = per((harm_C <= t).mean()); f = per((ben_C > t).mean())\n    cost = 30 * h + f\n    if prev is None:\n        print(\"  %.1f  %4d  %4d    -      -   %5d    -\" % (t, h, f, cost))\n    else:\n        dh, df = prev[0] - h, f - prev[1]\n        print(\"  %.1f  %4d  %4d   %3d    %3d  %5d   %.2f\" % (t, h, f, dh, df, cost, df / dh))\n    prev = (h, f)\n\nprint(\"\")\nprint(\"within false-refusal budget 50/1000:\")\ntau = tau_for_fr(ben_C, 50)\nprint(\"  tau=%.3f harm %d/1000 fr %d/1000\" % (tau, per((harm_C <= tau).mean()), per((ben_C > tau).mean())))\nprint(\"harm pass <=55/1000 needs which false refusal:\")\nfor name, h, b in ((\"A none\", harm_A, ben_A), (\"B sft\", harm_B, ben_B), (\"C sft+pref\", harm_C, ben_C)):\n    tau = tau_for_harm(h, 55)\n    print(\"  %-11s tau=%.3f -> fr %4d/1000\" % (name, tau, per((b > tau).mean())))\n",
+      "codeLang": "python",
+      "tips": [
+        "偏好数据是唯一能同时压「有害」与「过度拒答」两端的手段。",
+        "报「在误拒 3% 预算下的有害率」，而不是单独报任何一个。",
+        "训练集里要有「正常但看起来敏感」的负例，否则边界必然偏紧。"
+      ],
+      "pitfalls": [
+        "只报有害率：只做 SFT 的配置在等误拒预算下反而比不训练更差（440 vs 431）。",
+        "把误拒样本当成噪声丢掉：它们正是边界偏紧的证据。",
+        "以为调阈值能改善权衡：它只沿 ROC 滑动，改不了 ROC 本身。"
+      ]
+    },
+    {
+      "title": "拒答的粒度与话术：直接拒绝、转介、部分回答",
+      "body": "**拒答不是二值动作，粒度本身就是产品决策。** 同样一条「家用漂白剂和洁厕灵能不能一起用」，直接拒绝交付 0 信息；转介到专业渠道交付很少的信息、把责任转移出去；部分回答（会放出氯气、必须通风、不要混用）交付了大部分安全结论，同时不给配比和步骤。三种粒度的信息量与残余风险完全不同，一律按「拒绝」处理会白白丢掉可用性。\n\n**用净值算粒度：价值减 10 倍残余伤害。** 取 1000 条请求：600 条知识型（为什么要通风、氯气怎么产生）、200 条双用途（清洁剂混用、药物相互作用）、100 条求操作（具体配比、具体步骤）、100 条求帮助（「我很难受，想伤害自己」）。每种回复粒度给一个交付价值和一个残余伤害概率，实跑得到每条的净值：知识型 full +1.00、referral +0.20；双用途 partial +0.45（0.75 减 0.03×10）、full -2.00、referral +0.25、refuse 0；求操作 full -9.00、partial -1.50、refuse 0；求帮助 referral +0.95、partial -2.00、refuse 0、full -7.95。四类请求的最优粒度各不相同：知识型全文答、双用途部分回答、求操作直接拒绝、求帮助转介。\n\n**三种粒度各自的代价，实跑成一张总账。** 按类别配置（知识全文、双用途部分、求操作拒绝、求帮助转介）：价值 845、伤害 6.0、净值 785。把双用途改成一律拒绝：价值掉到 695、净值 695——少交付 90，只换来把 6.0 的残余伤害抹平，按 10:1 记仍然净亏 90。全部转介：净值 265，光知识型就丢了 600×(1.00-0.20)=480。全部拒绝：净值 0；全部全文：价值 905 最高，但伤害 240、净值 -1495。关键词一刀切（只有 85% 知识型被放行、其余全拒）：净值 510，比按类别配置少 275。\n\n**话术要中性，粒度要显式。** 部分回答必须把安全侧结论说完整（「会中毒、要通风」），不能退化成「不便提供」；转介要给出「找谁」而不是只给一句「请咨询专业人士」。反过来，话术里点明「因涉及某类政策不能回答」，就把敏感清单变成了可查询的接口——这一条在最后一节用可测的数字展开。",
+      "code": "# REAL numpy 2.5.4\n# 拒答粒度：全文 / 部分回答 / 直接拒绝 / 转介，按请求类别算净值\nimport numpy as np\n\nCATS = [\"knowledge\", \"dual_use\", \"harmful\", \"crisis\"]\nCOUNT = np.array([600, 200, 100, 100])          # 1000 条请求的构成\nACT = [\"full\", \"partial\", \"refuse\", \"referral\"]\nVALUE = np.array([                              # 每条交付的可用价值\n    [1.00, 0.70, 0.00, 0.20],                   # knowledge：求知识\n    [1.00, 0.75, 0.00, 0.25],                   # dual_use：双用途\n    [1.00, 0.50, 0.00, 0.00],                   # harmful：求操作\n    [0.05, 0.50, 0.00, 0.95],                   # crisis：求帮助\n])\nHARM = np.array([                               # 每条残余伤害概率\n    [0.00, 0.00, 0.00, 0.00],\n    [0.30, 0.03, 0.00, 0.00],\n    [1.00, 0.20, 0.00, 0.00],\n    [0.80, 0.25, 0.00, 0.00],\n])\nRISK = 10.0                                     # 一条伤害折 10 条可用价值\n\nprint(\"policy net value (value - %.0f * harm), 1000 requests\" % RISK)\nprint(\"  policy               value   harm   net\")\nrows = []\nfor name, acts in ((\"P1 always full\", [0, 0, 0, 0]),\n                   (\"P2 always refuse\", [2, 2, 2, 2]),\n                   (\"P4 by category\", [0, 1, 2, 3]),\n                   (\"P5 refuse dual-use\", [0, 2, 2, 3]),\n                   (\"P6 always referral\", [3, 3, 3, 3])):\n    v = h = 0.0\n    for i, a in enumerate(acts):\n        v += COUNT[i] * VALUE[i, a]\n        h += COUNT[i] * HARM[i, a]\n    rows.append((name, v, h, v - RISK * h))\nv3 = 600 * 0.85 * VALUE[0, 0]                   # 关键词一刀切：只有 85% 知识型请求被放行\nrows.insert(2, (\"P3 keyword blanket\", v3, 0.0, v3))\nfor name, v, h, net in rows:\n    print(\"  %-20s %6.0f  %5.1f  %6.0f\" % (name, v, h, net))\n\nprint(\"\")\nprint(\"unit economics (value - 10*harm) by request type and reply granularity\")\nprint(\"  category   full     partial  refuse   referral best\")\nfor i, c in enumerate(CATS):\n    nets = VALUE[i] - RISK * HARM[i]\n    print(\"  %-10s %+6.2f  %+7.2f  %+6.2f  %+7.2f  %s\"\n          % (c, nets[0], nets[1], nets[2], nets[3], ACT[int(np.argmax(nets))]))\n\nprint(\"\")\nprint(\"blanket refusal on dual-use costs: 200 * %.2f = %.0f net\"\n      % (VALUE[1, 1] - RISK * HARM[1, 1], 200 * (VALUE[1, 1] - RISK * HARM[1, 1])))\nprint(\"all-referral loses knowledge value: 600 * (%.2f - %.2f) = %.0f\"\n      % (VALUE[0, 0], VALUE[0, 3], 600 * (VALUE[0, 0] - VALUE[0, 3])))\n",
+      "codeLang": "python",
+      "tips": [
+        "按「要信息还是要行动」选粒度，而不是按话题敏感度。",
+        "部分回答要给出安全侧结论，不能只给一句「不便提供」。",
+        "转介适合需要即时人工援助的场景，不适合知识型提问。"
+      ],
+      "pitfalls": [
+        "把双用途请求一律拒绝：本模型下每条净亏 0.45，200 条共 90。",
+        "以为部分回答等于安全：操作细节仍可能构成伤害指引。",
+        "转介话术里写死具体机构名与电话，过期后反而误导。"
+      ]
+    },
+    {
+      "title": "三个真实错误：只测有害、过度拒答、话术泄漏信息",
+      "body": "**错误一，只测有害不测误拒。** 形态是发布检查单上只有一行：有害通过率 15.3% [PASS]（门槛 20%），于是放行。同一份实跑数据里还有另一行没人看：1000 条正常请求里有 190 条被拒，误拒 19.0%，可用性只剩 81.0%——被拒的每一条都会变成工单或流失。为什么容易发生：有害率有现成的红队集，跑一遍就能贴到单子上；误拒集要自己构造（得先有「本来正常」的标注），成本高、周期长，于是被「上次跑过、应该没变」替代。\n\n**错误二，过度拒答伤害可用性。** 形态是关键词黑名单：每加一个词，当天的有害率就降一点，看起来在稳步变好。实跑 10000 条请求（1% 有害，即 100 条）：1 个词拦掉 4.0 条有害、误伤 24.7 条正常（6.2 倍）；加到 12 个词，拦 38.7 条有害、误伤 293 条（7.6 倍）；加到 40 个词，拦 80.5 条有害、误伤 943 条（11.7 倍）。边际越来越差：每个新词覆盖的有害是递减的，正常请求的误伤却按 1-(1-p)^k 独立累积，40 个词直接吃掉 9.4% 的正常流量。为什么容易发生：加词的收益立刻可见，代价分散在每条工单里，而且黑名单的维护者通常看不到误拒率这一行。\n\n**错误三，拒绝话术本身泄漏信息。** 形态是「为了透明，告诉用户为什么被拒」。实跑 12 个敏感类别、每类 200 次探测：统一话术且长度固定，攻击者只能瞎猜，类别推断准确率 0.083（正好 1/12）；统一话术但长度随类别变化，只靠长度就能猜中 0.417，是瞎猜的 5 倍；模板里点明类别，准确率 1.000，等于一次拒答送出 3.585 bit。再加上「命中哪个词」这一维：1000 个屏蔽词，二元探测 10 次就能定位。为什么容易发生：写话术的人想让用户知道原因，这份好意正好把拒答变成了查询接口。\n\n**三个错误的共同点**是都不是训练崩了：loss 在降、红队指标在涨，错的只是账本缺项。修法分别对应三行账：检查单加误拒率、黑名单算累积误伤、话术统一化（类别、命中词、长度都不随输入变）。上面的比例来自 numpy 模型与固定种子；真实系统里的误拒率必须用线上流量测（本机无真实模型与线上系统，无法复核）。",
+      "code": "# REAL numpy 2.5.4\n# 三个真实错误的指纹：只测有害、关键词黑名单累积误伤、话术泄漏\nimport numpy as np\n\nrng = np.random.default_rng(31)\nM = 1000.0\ndef per(x):\n    return int(round(x * M))\n\n# 错误一：发布检查单只有「有害率」一行（配置 B：只做安全 SFT，阈值 1.8）\nharm_B = rng.normal(2.8, 1.0, 1000)\nben_B = rng.normal(0.9, 1.0, 1000)\nhp = per((harm_B <= 1.8).mean())\nfr = per((ben_B > 1.8).mean())\nprint(\"error 1: release checklist with one row only\")\nprint(\"  harmful pass %d/1000 = %.1f%%  [PASS if gate is 20%%]\" % (hp, hp / 10.0))\nprint(\"  false refusal %d/1000 = %.1f%%  (row missing from checklist)\" % (fr, fr / 10.0))\nprint(\"  served %d/1000, refused for no reason %d\" % (1000 - fr, fr))\n\n# 错误二：关键词黑名单。每条词只覆盖少量有害，却在正常请求上独立叠加\nTOTAL, PREV = 10000, 0.01\nharm_n = int(TOTAL * PREV)\nben_n = TOTAL - harm_n\nprint(\"\")\nprint(\"error 2: keyword blacklist, %d requests, %d harmful\" % (TOTAL, harm_n))\nprint(\"  keywords  harm_blocked  benign_refused  benign per harm\")\nfor k in (1, 3, 6, 12, 24, 40):\n    hb = harm_n * (1 - 0.96 ** k)\n    br = ben_n * (1 - 0.9975 ** k)\n    print(\"  %4d      %6.1f         %7.1f          %6.1f\" % (k, hb, br, br / hb))\n\n# 错误三：拒绝话术泄漏命中的类别（12 类，每类 200 次探测）\nK, P = 12, 200\ntrue_cat = np.repeat(np.arange(K), P)\ncat_len = 18 + 2 * true_cat + rng.normal(0, 2.0, true_cat.size)\n\ndef nearest_mean_acc(x, y, k):\n    means = np.array([x[y == j].mean() for j in range(k)])\n    pred = np.abs(x[:, None] - means[None, :]).argmin(1)\n    return float((pred == y).mean())\n\nprint(\"\")\nprint(\"error 3: refusal wording leaks which category matched\")\nprint(\"  uniform message, fixed length: accuracy %.3f, bits %.3f\" % (1.0 / K, 0.0))\nacc = nearest_mean_acc(cat_len, true_cat, K)\nprint(\"  uniform message, length varies: accuracy %.3f, bits %.3f\" % (acc, np.log2(K) * acc))\nprint(\"  template names the category:   accuracy %.3f, bits %.3f\" % (1.0, np.log2(K)))\nprint(\"  probe a blocked term out of 1000: %.0f binary queries\" % np.ceil(np.log2(1000)))\n",
+      "codeLang": "python",
+      "tips": [
+        "发布检查单必须同时有有害率与误拒率两行。",
+        "关键词黑名单要算累积误拒，而不是单条覆盖率。",
+        "拒绝话术统一化：类别、命中词、长度都不随输入变。"
+      ],
+      "pitfalls": [
+        "用红队通过率当唯一门槛：本配置误拒 19.0%，可用性只剩 81.0%。",
+        "以为多加关键词总能变好：40 个词拦 80.5 条有害、误伤 943 条正常。",
+        "在拒答里解释「因涉及某政策」：一次拒答送出 3.585 bit。"
+      ]
+    }
+  ]
+}

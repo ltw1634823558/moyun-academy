@@ -1,0 +1,78 @@
+{
+  "kp_id": "D6.20.9.001",
+  "sections": [
+    {
+      "title": "概念：数据合成与自我蒸馏 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：要训一个 32 类意图分类器，真实标注 2000 条，按长尾分布（32 类，每一类对应一个答案模式），第 17~32 类合计只占 14.1%，平均每类约 18 条，而第 1 类独占 28.4%。不补数据，长尾每类 18 条只能学到词面，模型在这 16 类上的召回被样本数封顶。用强模型生成 2000 条只要一次批量前向，不必再补 8000 条人工标注。后果可判定：合成 2000 条后，教师侧长尾样本 346 条（17.3%），但过一个总体通过率 80.3% 的校验器后只剩 63 条（3.9%），比真实数据的长尾占比 14.1% 还低——总条数上去了，分布反而更偏。**数据合成**（synthetic data，用生成器造新的输入-标签对）要解决的不是「条数」，而是「在保住分布的前提下补条数」；**自我蒸馏**（self-distillation，学生学教师、也学上一轮的自己）是其中最便宜的一种，因为连人工标注都不用，但闭环会把偏差一并学进去。\n\n② **最小构成**：五件，缺一件会以不同方式坏掉。**生成源**：强模型、规则模板，或待训练模型自己的输出，负责提供候选样本；它决定覆盖上限，也决定偏差的形状。**质量闸门**：来源过滤、去重、可验证性检查（用规则、执行结果或检索证据判断标签对不对），负责删；注意删本身会改变分布。**真实数据锚**：每轮训练集里固定放一份真实样本，负责把分布钉回线上，它是唯一带外部真值的部件。**训练器**：在混合语料上做最大似然，温度、轮数、每轮样本量都会影响分布被压尖的速度。**评估探针**：在留出的真实评测集（hold-out，不参与训练）上量熵（entropy，分布不确定性的度量，单位奈特 nat，以 e 为底）、存活模式数、分片错误率，负责在训练损失下降时发出「分布塌了」的信号。\n\n③ **边界**：四组最容易混的概念。与**数据增强**：增强是对真实样本做保标签变换（裁剪、同义替换），输入分布不变，也不产生新标签；合成从生成器采样，输入和标签都是新的，会带入生成器的偏差。与**伪标签**（pseudo-labeling）：伪标签的输入是真实无标注数据，只补标签，输入分布仍是线上分布；合成连输入都是造的，可能造出线上永远不会出现的样本。与**知识蒸馏**：经典蒸馏在真实输入上传教师的软标签，学生学的是「同一批输入上的更细监督」；自我蒸馏没有新输入，把模型自己的输出当下一轮数据，是闭环。与**爬取真实数据**：爬取引入的是新的真实分布，合成引入的是生成器的分布；前者贵但无偏，后者便宜但有偏。\n\n④ **一个最小例子**：32 类、真实 2000 条（长尾 14.1%）。教师按温度 0.7（softmax 的除数，小于 1 会把分布压尖）生成 2000 条，13.0% 的标签是错的，且错误集中到一个固定模式；规则校验放行 80.3%（1606 条），错率降到 1.1%，但长尾从 346 条掉到 63 条。把这 1606 条按 4:1 与真实数据混合（每轮 20% 真实），跑 8 轮自训练：只用合成数据时熵从 2.742 掉到 0.378 奈特、32 个模式只剩 6 个、top-1 份额（最高频模式的概率）0.904；混入 20% 真实数据后熵停在 1.558（回到 56.8%）、31 个模式存活、top-1 0.638。同一批合成数据，只改真实数据占比，第 8 轮熵差 4.12 倍。这就是后面四节要拆开的四件事：源怎么选、坍塌怎么发生、混比怎么定、错在哪。",
+      "tips": [
+        "先算缺口：长尾 16 类合计 14.1%、每类平均约 18 条，这个缺口才值得合成；头部类已经够多，合成只会加重复。",
+        "合成数据必须配一个外部检查：规则校验、执行结果、检索证据，至少要有一个不经过生成模型的判据。",
+        "自我蒸馏的每一轮都要留一份真实 hold-out，只看训练损失会把坍塌当成收敛。"
+      ],
+      "pitfalls": [
+        "把数据合成当成数据增强：增强不改分布也不产生新标签，合成会带入生成器的偏差。",
+        "以为「教师强所以数据对」：教师的错误是相关的，同一类错会被成批复制，校验器挡不住它没见过的那类错。"
+      ]
+    },
+    {
+      "title": "机制：三个生成源与可验证性筛选——覆盖、错率与幸存者偏差",
+      "body": "合成数据的第一件事是选源，而三个源的失败方式完全不同。把 32 类真实分布设成长尾分布（第 17~32 类合计 14.1%），在同一套语料上实跑：强模型按温度 0.7 采样、并以 0.12 的概率把标签换成同一个错误答案（实跑 13.0%），生成 2000 条，32 个模式全都出现，长尾质量 17.3%，头部模式 0 占 41.5%；规则模板生成 2000 条，只覆盖 8 个固定槽位，长尾质量 0，最大份额 13.4%；真实种子只有 600 条，32 个模式也都在，长尾 13.7%，但尾部 16 类平均只有约 5 条。三个源的病不一样：教师覆盖广，但 13.0% 的错是相关的（260 条错误全部落在同一个尾部模式 31），不是独立噪声；模板精确，但支持集只有 8/32；真实种子无偏，但量小到尾部每类只剩个位数。\n\n校验器把「模型自己说对」换成「外部能复核」。这段代码把校验器建模成：头部正确样本 93% 放行、尾部正确样本只有 55% 放行（尾部没有现成检查器）、错误样本 8% 误放行。实跑：总体放行 80.3%（1606 条），错率从 13.0% 降到 1.1%；但长尾样本从 346 条掉到 63 条，长尾质量从 17.3% 掉到 3.9%；头部通过率 0.933、尾部 0.182。尾部通过率之所以这么低，是两件事叠加：尾部 346 条里约 260 条是被注入的错误答案（都落在模式 31），而尾部正确样本又只有 55% 能被检查器覆盖。校验器不是随机筛，它按「可验证性」筛，而可验证性与类别频率正相关——头部有规则、有执行结果、有检索证据，尾部常常什么都没有。\n\n这两个数字合起来说明：总体通过率 80.3% 是头部撑起来的，按总体估工作量会把尾部缺口低估约 5 倍（93.3% 对 18.2%）；而校验器留下的样本是幸存者（survivor），不是原分布的随机样本——这就是幸存者偏差：只统计活下来的样本，会高估质量。它把 13.0% 的错压到 1.1%，代价是把长尾从 17.3% 压到 3.9%。所以过滤和混比不能互相替代：过滤修错率，混比修分布。只做过滤的管线会得到一份「很干净但很偏」的数据，训练损失好看，长尾召回更差。\n\n以上是一个可计算的最小模型：32 个模式、每个模式一个答案，教师错误被简化成「固定模式」。真实 LLM 合成管线的成本、错误率与长尾通过率属上游数据，本机无真实大模型/GPU，无法复核；能复核的是「源不同→覆盖不同→校验按可验证性筛人」这条因果链，以及它在数据里留下的可测量后果。",
+      "tips": [
+        "按来源分开统计：强模型的覆盖、模板的槽位、真实种子的尾部，混在一起看不出谁在补哪块。",
+        "校验器通过率要按难度分层看：整体 80.3% 可能对应尾部 18.2%，别用一个总数估工作量。",
+        "校验器只能证明「可判定的部分对」，不能证明「这条样本值得学」。"
+      ],
+      "pitfalls": [
+        "把校验通过率当成数据质量：通过率高只说明样本容易验，不说明覆盖了长尾。",
+        "用教师自己的置信度当校验：置信度高恰恰可能是系统性错误最自信的地方。"
+      ],
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nK, N = 32, 2000\nrng = np.random.default_rng(20261203)\nw = 1.0 / np.arange(1, K + 1) ** 1.1\np_real = w / w.sum()\n\ndef sharpen(q, tau):\n    z = np.log(np.maximum(q, 1e-300)) / tau\n    z -= z.max()\n    e = np.exp(z)\n    return e / e.sum()\n\ndef report(tag, labels):\n    c = np.bincount(labels, minlength=K)\n    print(\"%-18s n=%4d modes=%2d tail=%.4f top=%.3f\" % (\n        tag, c.sum(), (c > 0).sum(), c[16:].sum() / c.sum(), c.max() / c.sum()))\n    return c\n\nprint(\"real distribution: tail(17-32)=%.4f\" % p_real[16:].sum())\n\n# source 1: strong teacher, temperature 0.7\nq_teacher = sharpen(p_real, 0.7)\nlab_t = rng.choice(K, size=N, p=q_teacher)\nbad_t = rng.random(N) < 0.12\nlab_t[bad_t] = 31\nreport(\"teacher raw\", lab_t)\n\n# source 2: template / rule generator, 8 fixed slots\nlab_r = rng.integers(0, 8, size=N)\nreport(\"rule template\", lab_r)\n\n# source 3: real seed, only 600 labelled examples\nlab_s = rng.choice(K, size=600, p=p_real)\nreport(\"real seed 600\", lab_s)\n\n# verifier: 93% pass on head correct, 55% on tail correct (no checker for tail), 8% false pass\nmode_t = np.bincount(lab_t, minlength=K)\ncorrect = ~bad_t\np_pass = np.where(lab_t < 16, 0.93, 0.55)\nu = rng.random(N)\nkeep = np.where(correct, u < p_pass, u < 0.08)\nlab_f = lab_t[keep]\nc_f = report(\"after verifier\", lab_f)\nprint(\"verifier keep=%.3f wrong_before=%.3f wrong_after=%.3f\" % (\n    keep.mean(), bad_t.mean(), bad_t[keep].mean()))\nprint(\"tail samples before=%d after=%d\" % (np.bincount(lab_t, minlength=K)[16:].sum(),\n                                          c_f[16:].sum()))\nprint(\"head pass=%.3f tail pass=%.3f\" % (\n    keep[lab_t < 16].mean(), keep[lab_t >= 16].mean()))",
+      "codeLang": "python"
+    },
+    {
+      "title": "机制：多轮自训练的熵衰减——模式是怎么一轮轮死掉的",
+      "body": "把自训练写成一句话：第 t+1 轮的模型分布 q(t+1) 是「把 q(t) 按温度 0.85 压尖后采样 2000 条」的经验分布。温度（temperature）是 softmax 的除数，小于 1 时把分布压尖；压尖后再用最大似然训练，约等于每轮把 q(t) 取 1/0.85≈1.18 次方。熵衡量分布的不确定性，单位奈特；TV 距离（total variation）是两个分布逐项绝对差之和的一半，0 表示完全相同、1 表示完全不重叠。q(0) 取真实分布：熵 2.742 奈特、32 个模式、top-1 份额 0.284。\n\n第 1 轮熵就掉到 2.432（-0.310），top-1 从 0.284 涨到 0.362，TV 0.107；此时 32 个模式还都在，肉眼看不出问题。第 3 轮熵 1.766、模式 30 个；第 5 轮 1.006、22 个；第 6 轮 0.734、12 个；第 8 轮 0.378、6 个，top-1 0.904，TV 0.621。模式数的下降比熵晚：第 2 轮熵已经掉了 0.636 奈特，模式数还是 32——因为「存活」的门槛是 q>1e-4，稀有模式可以先苟着，但它们的质量已经被抽干，再一两轮就归零。\n\n为什么单调下降：每轮训练集只来自 q(t)，没有任何外部样本把稀有模式重新注入；采样是有限的 2000 条，概率低于约 1/N 的模式期望不到 1 条，会以不低的概率整轮消失；一旦消失，q(t+1) 在该模式上是 0，之后永远采不到。压尖只是加速器。对照跑温度 1.0（不压尖）：8 轮熵只从 2.742 掉到 2.622（-0.120）、模式仍 32、TV 0.107；跑到 40 轮才掉到 2.278、23 个模式、TV 0.201。不压尖也会漂，只是慢；有限样本是棘轮，压尖是油门，两者叠加才有第 8 轮只剩 6 个模式的速度。\n\n三个风险要分开看。**模型坍塌**（mode collapse）是模式数塌到个位数：第 8 轮只剩 6 个。**多样性下降**是连续版本：熵从 2.742 掉到 0.378，掉了 86.2%，而 top-1 只从 0.284 涨到 0.904——头部看起来「更准」，因为它把所有质量押在一个答案上。**错误自我强化**是定向版本：如果每轮都注入同一个错误答案，第 8 轮它的份额可以到 52.3%（第 5 节实测），这时 top-1 高不是学得好，是错得集中。上游数据提示：真实大模型的坍塌曲线受容量、解码策略、数据配比影响，本机无真实大模型/GPU，无法复核；这里能复核的是「只用自身输出 + 压尖 + 有限样本」三个条件下的方向与量级。",
+      "tips": [
+        "每轮记录三个数：熵、存活模式数、top-1 份额；只看其中一个会漏掉坍塌的不同阶段。",
+        "把温度调到 1.0 只能减慢坍塌，不能阻止：有限样本 + 只用自身输出，稀有模式迟早掉到 1/N 以下。",
+        "增大每轮采样量 N 能延后坍塌，但改变不了「只用自身输出就会漂」的方向。"
+      ],
+      "pitfalls": [
+        "把坍塌理解成「某轮训练崩了」：它是单调过程，第 1 轮熵就已经在降，只是肉眼看不出来。",
+        "用 top-1 准确率监控自训练：头部类占比高时 top-1 可以一直很好看，熵已经掉了一半。"
+      ],
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nK, N = 32, 2000\nrng = np.random.default_rng(20261203)\nw = 1.0 / np.arange(1, K + 1) ** 1.1\np_real = w / w.sum()\n\ndef sharpen(q, tau):\n    z = np.log(np.maximum(q, 1e-300)) / tau\n    z -= z.max()\n    e = np.exp(z)\n    return e / e.sum()\n\ndef entropy(q):\n    q = np.maximum(q, 1e-300)\n    return float(-(q * np.log(q)).sum())\n\ndef tv(q):\n    return float(0.5 * np.abs(q - p_real).sum())\n\ndef run(tau, rounds):\n    q = p_real.copy()\n    rows = []\n    for t in range(rounds + 1):\n        rows.append((t, entropy(q), int((q > 1e-4).sum()), float(q.max()), tv(q)))\n        if t == rounds:\n            break\n        idx = rng.choice(K, size=N, p=sharpen(q, tau))\n        cnt = np.bincount(idx, minlength=K).astype(float)\n        q = cnt / cnt.sum()\n    return rows\n\nprint(\"tau  round   H(nats)  modes  top1    TV\")\nfor t, h, m, top, d in run(0.85, 8):\n    print(\"%.2f  R%d   %.3f    %2d    %.3f   %.3f\" % (0.85, t, h, m, top, d))\nprint()\nshow = {0, 8, 16, 24, 32, 40}\nfor t, h, m, top, d in run(1.00, 40):\n    if t in show:\n        print(\"%.2f  R%d   %.3f    %2d    %.3f   %.3f\" % (1.00, t, h, m, top, d))",
+      "codeLang": "python"
+    },
+    {
+      "title": "机制：质量控制五件套——混比、去重、抽检各自修什么",
+      "body": "五道闸各修一种病，不能互相替代。**来源过滤**修「源本身不该用」：模板只覆盖 8/32 时，先补源而不是加大采样。**去重**修「同一条被重复计数」：模型坍塌后，2000 条里只有 115 条不同的「题型 + 答案模式」指纹。**可验证性检查**修「事实错」：把 13.0% 的错压到 1.1%，但会按可验证性改变分布。**真实数据混比**修「分布漂移」：唯一能把 q(t) 往真实分布拉回的手段。**人工抽检**修「自动指标看不见的错」：抽 200 条、发现 3 条错，点估计 1.5%，95% Wilson 区间（小样本比例的二项置信区间）0.51%~4.32%——上界已经越过 2% 的验收线，说明 200 条不足以证明错率低于 2%。\n\n混比 r 定义为每轮训练集里真实样本的占比（其余为合成）。固定温度 0.85、8 轮、每轮 2000 条，扫 r：r=0 时熵 0.378、6 个模式、top-1 0.904、TV 0.621；r=0.1 是 1.043/31/0.785/0.501；r=0.2 是 1.558/31/0.638/0.354；r=0.4 是 2.322/32/0.399/0.138；r=0.6 是 2.477/32/0.370/0.100；r=1.0（全真实）是 2.723/32/0.285/0.045。注意 r=0.1 的模式数是 31，熵却只有 1.043：门槛 q>1e-4 会把质量极小的残渣也数进去，模式数不能代替熵。收益递减很明显：0 到 0.2 拿回 1.180 奈特（回到 56.8%），0.2 到 0.4 再拿 0.764，0.4 到 0.6 只有 0.155。混比要在每一轮都生效：只在前几轮混一次，锚点会随轮次稀释；每轮重抽真实数据等价于给真实分布一个固定权重，这也是 r 能把熵稳在平台上的原因。\n\n去重单独做会骗人。在第 4 轮（熵 1.346、top-1 0.637）生成 2000 条，以「题型 + 答案模式」为指纹：只有 115 条唯一，重复率 94.3%，涉及 27 个模式。去重后每条唯一指纹只算一次，分布反而被压得比真实更平：熵 3.077（真实是 2.742）、top-1 0.070、与真实分布的 TV 仍有 0.354。结论：去重修的是重复计数，不是偏差；去重后的语料还要混真实数据、按目标分布加权，否则只是把「过度集中」换成「过度平均」。\n\n人工抽检要按分片抽，不要只抽总体。上面的 3/200 是总体；如果验收线是错率低于 2%，这个样本量证明不了。抽检还要覆盖尾部：第 2 节里尾部校验通过率只有 18.2%，自动闸门最不擅长的正是尾部，人工抽检应该向尾部倾斜，而不是按流量比例抽。可操作的顺序是：先做线上分布审计，再定混比，再设自训练轮次上限（真实 hold-out 的熵连续两轮下降就停），最后用分片抽检兜底。",
+      "tips": [
+        "混比按「缺口」定，不按「越多越好」定：20% 真实数据就能把第 8 轮熵从 0.378 拉回 1.558。",
+        "去重按指纹做（题型+答案+关键实体），只按文本哈希会漏掉改一个词的近重复。",
+        "人工抽检抽 200 条就够看量级，但要用置信区间报告，不要报一个点估计。"
+      ],
+      "pitfalls": [
+        "以为去重能修分布：去重只去掉重复计数，去不掉「某些模式根本没生成过」。",
+        "把真实数据占比拉到 100% 求稳：那样合成数据等于没做，成本回到全量标注。"
+      ],
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nK, N, ROUNDS = 32, 2000, 8\nw = 1.0 / np.arange(1, K + 1) ** 1.1\np_real = w / w.sum()\n\ndef sharpen(q, tau):\n    z = np.log(np.maximum(q, 1e-300)) / tau\n    z -= z.max()\n    e = np.exp(z)\n    return e / e.sum()\n\ndef draw(q, n):\n    return np.bincount(rng.choice(K, size=n, p=q), minlength=K).astype(float)\n\ndef entropy(q):\n    q = np.maximum(q, 1e-300)\n    return float(-(q * np.log(q)).sum())\n\ndef tv(q):\n    return float(0.5 * np.abs(q - p_real).sum())\n\nrng = np.random.default_rng(20261203)\nprint(\"mix  H(nats)  modes  top1   TV\")\nfor r in (0.0, 0.1, 0.2, 0.4, 0.6, 1.0):\n    q = p_real.copy()\n    for _ in range(ROUNDS):\n        n_syn = int(round(N * (1 - r)))\n        c = draw(sharpen(q, 0.85), n_syn)\n        if n_syn < N:\n            c = c + draw(p_real, N - n_syn)\n        q = c / c.sum()\n    print(\"%.1f  %.3f    %2d    %.3f  %.3f\" % (r, entropy(q), (q > 1e-4).sum(), q.max(), tv(q)))\n\n# duplicate rate at round 4 of pure self-training; same seed and calls as section 3\nrng = np.random.default_rng(20261203)\nq = p_real.copy()\nfor _ in range(4):\n    c = draw(sharpen(q, 0.85), N)\n    q = c / c.sum()\nprint(\"R4 state: H=%.3f top=%.3f\" % (entropy(q), q.max()))\ntpl = rng.integers(0, 8, size=N)\nmode = rng.choice(K, size=N, p=q)\npairs = np.unique(tpl * K + mode)\nprint(\"dedup: pairs=%d/%d dup=%.3f modes=%d\" % (\n    len(pairs), N, 1 - len(pairs) / N, len(np.unique(mode))))\ndedup_mode = np.bincount(pairs % K, minlength=K).astype(float)\ndedup_mode /= dedup_mode.sum()\nprint(\"dedup dist: H=%.3f top=%.3f TV=%.3f\" % (\n    entropy(dedup_mode), dedup_mode.max(), tv(dedup_mode)))\n\n# Wilson interval for 3 bad in 200 spot checks\nz, n, k = 1.96, 200, 3\nph = k / n\nden = 1 + z * z / n\nmid = (ph + z * z / (2 * n)) / den\nhalf = z * np.sqrt(ph * (1 - ph) / n + z * z / (4 * n * n)) / den\nprint(\"spotcheck: 3/200=%.4f CI=[%.4f,%.4f]\" % (ph, mid - half, mid + half))",
+      "codeLang": "python"
+    },
+    {
+      "title": "错误：三个真实会犯的错——不筛、只喂自己、分布错位",
+      "body": "三个错误都不报错，训练损失都在降。下面每个数都来自同一套 32 类语料（温度 0.85、每轮 2000 条），只改一个条件。\n\n**错误一：合成数据不筛直接用**。形态：生成管线把「教师输出」直接当标签，校验器可选；每轮往 20% 真实 + 80% 合成的语料里注入 12% 的固定错误答案（模式 31）。8 轮后这个错误模式从 12% 涨到 52.3%，成为 top-1；熵 1.658、TV 0.517。把同样的注入降到 1%（模拟校验器拦掉约 92% 的错），8 轮后错误份额 2.4%、TV 0.341、熵 1.686。为什么容易发生：错误答案自洽——模型每轮都见到它，损失当然降；而且错误集中在同一个模式时，总体准确率只掉几个点，分片看才发现整个尾部被一个错误答案占了。\n\n**错误二：只喂自身输出**。形态：为了省标注，令 r=0，12 轮全用模型自己的采样。实跑：熵 0.067 奈特、只剩 2 个模式、top-1 0.988；第 8 轮时还有 6 个模式，再 4 轮就只剩 2 个。为什么容易发生：自我蒸馏的卖点就是「不需要外部数据」，而且每轮的评估集往往也是自己生成的——在自己造的数据上，模型确实越训越「准」，因为目标分布已经变成它自己。\n\n**错误三：合成分布与线上分布错位**。形态：合成器只在训练集出现过的 24 个模式上生成，后 8 个模式从没见过，而线上这 8 个模式占 40% 流量。实跑：把线上分布设成 0.6×真实 + 0.4×后 8 类均匀，合成模型对线上流量的覆盖只有 56.6%，KL 散度（两个分布差多少，0 表示相同；这里加 1e-6 平滑避免 log 0）4.41 奈特，top-1 命中线上质量 17.0%；换成与线上同分布的合成器，覆盖 100%、KL 0。这里的线上分布是构造的，真实线上流量的漂移属上游数据，本机无线上系统无法复核；可复核的是覆盖率与 KL 的计算方式。为什么容易发生：生成用的 prompt 与模板来自训练集，线上流量却在漂；合成数据越多，越会把「训练集里有什么」固化成「世界上只有什么」。\n\n三个错误共用一条检查线：在真实 hold-out 上按分片看「熵 / 覆盖率 / 错误份额」，而不是只看总体损失或总体准确率。可操作的顺序是：先做线上分布审计（按意图簇比对合成与线上的质量占比），再定混比与轮次上限（真实 hold-out 的熵连续两轮下降就停），最后用分片人工抽检兜底；只做其中一项，都会留下另外两个错误的入口。",
+      "tips": [
+        "上线前做一次「合成分布 vs 线上分布」的覆盖对比，按意图簇看，别只看总体。",
+        "自训练轮次设上限，并用真实 hold-out 的熵做早停：熵连续两轮下降就停。",
+        "错误集中的类要单独抽检：系统性错误在总体错率里会被平均掉。"
+      ],
+      "pitfalls": [
+        "用校验通过率代替真实错率：校验器漏掉的错会原样进入下一轮。",
+        "以为混了真实数据就安全：混比能保住多样性，保不住「合成器从没见过的模式」。"
+      ],
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nK, N = 32, 2000\nw = 1.0 / np.arange(1, K + 1) ** 1.1\np_real = w / w.sum()\n\ndef sharpen(q, tau):\n    z = np.log(np.maximum(q, 1e-300)) / tau\n    z -= z.max()\n    e = np.exp(z)\n    return e / e.sum()\n\ndef entropy(q):\n    q = np.maximum(q, 1e-300)\n    return float(-(q * np.log(q)).sum())\n\ndef tv(q):\n    return float(0.5 * np.abs(q - p_real).sum())\n\ndef run(rounds, contam, r=0.2, seed=20261203):\n    rng = np.random.default_rng(seed)\n    q = p_real.copy()\n    for _ in range(rounds):\n        n_syn = int(round(N * (1 - r)))\n        c = np.bincount(rng.choice(K, size=n_syn, p=sharpen(q, 0.85)), minlength=K).astype(float)\n        c = c + np.bincount(rng.choice(K, size=N - n_syn, p=p_real), minlength=K)\n        n_bad = int(round(c.sum() * contam))\n        c = c * (1 - contam)\n        c[31] += n_bad\n        q = c / c.sum()\n    return q\n\na = run(8, 0.12)\nb = run(8, 0.01)\nprint(\"E1 no filter: H=%.3f top=%.3f wrong=%.3f TV=%.3f\" % (\n    entropy(a), a.max(), a[31], tv(a)))\nprint(\"E1 filtered : H=%.3f top=%.3f wrong=%.3f TV=%.3f\" % (\n    entropy(b), b.max(), b[31], tv(b)))\n\nrng = np.random.default_rng(20261203)\nq = p_real.copy()\nfor _ in range(12):\n    c = np.bincount(rng.choice(K, size=N, p=sharpen(q, 0.85)), minlength=K).astype(float)\n    q = c / c.sum()\nprint(\"E2 self-only 12r: H=%.3f modes=%d top=%.3f\" % (\n    entropy(q), (q > 1e-4).sum(), q.max()))\n\np_online = 0.6 * p_real\np_online[24:] += 0.4 / 8\np_online = p_online / p_online.sum()\nq_mis = p_real.copy()\nq_mis[24:] = 0.0\nq_mis = q_mis / q_mis.sum()\neps = 1e-6\nkl = float((p_online * np.log(p_online / np.maximum(q_mis, eps))).sum())\ncov = float(p_online[q_mis > 1e-4].sum())\nprint(\"E3 mismatch: online_cov=%.3f KL=%.2f top1_online=%.3f\" % (\n    cov, kl, p_online[q_mis.argmax()]))\nprint(\"E3 matched : online_cov=%.3f KL=%.2f\" % (\n    float(p_online[p_online > 1e-4].sum()),\n    float((p_online * np.log(p_online / p_online)).sum())))",
+      "codeLang": "python"
+    }
+  ]
+}

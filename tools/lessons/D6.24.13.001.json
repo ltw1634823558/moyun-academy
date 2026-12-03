@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.24.13.001",
+  "sections": [
+    {
+      "title": "概念：模型并行与数据并行 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：一张卡装不下 7.4910e9 参数模型的训练状态（bf16 权重 2 字节 + bf16 梯度 2 字节 + Adam 两个 fp32 矩 8 字节，每参数 12 字节，合计 89.8923 GB），而 80 GB 卡只有 76 GB 可用。此时加卡如果只是把样本切开，每张卡仍各存一份 89.8923 GB，第一次反向照样 OOM——这是可判定的：OOM 出现在反向峰值而不是模型加载时。另一头，模型明明放得下（1.3390e9 参数、19.29 GB），却被拆成 8 份张量并行，8 张卡每步只跑出 88.63 tok/ms，同卡数的数据并行是 137.82 tok/ms。两种失败都不抛异常：前者是 OOM，后者是「加卡不提速」。要提前判定，只能先把「切什么」与「每步搬多少字节」两件事算清楚。\n\n② **最小构成**：四部分。**切分维度**：数据并行切样本、每卡一份完整模型；张量并行切单层内的权重矩阵、每卡只有该层的一块；流水并行切层、每卡只有连续若干层。这一项唯一决定显存能不能摊开——只有后两者会减小每卡的参数与优化器状态。**副本与分片**：数据并行下参数、梯度、优化器状态每卡一份且逐位相同；张量并行/流水并行下每卡只占 1/(tp·pp) 的份额。**同步原语**：数据并行用 all-reduce 汇总梯度（ring 算法每卡发 2(W−1)/W 倍梯度字节）；张量并行在每层的前向与反向各一次 all-reduce 激活；流水并行只在阶段边界点对点传激活，量小但会留下气泡。**调度单位**：micro-batch，张量并行里是全组共享的那一份，流水并行里是填满流水线的第 i 份；其数量 M 决定气泡率 (pp−1)/(M+pp−1)。\n\n③ **边界**：三条。与 **ZeRO/FSDP** 的差别是切什么：ZeRO 切参数、梯度、优化器状态这三块训练状态本身，计算前还得把别人的分片取回来，所以它既不是纯数据并行、也不改变单层算子的形状；本篇三种并行都可以和它叠加。与 **梯度累积** 的差别是并行度：累积在单卡内串行攒 K 个 micro-batch，省显存不提速；数据并行是 W 张卡同时算，提速但每卡显存一分不省。与 **推理侧张量并行** 的差别是目标：推理 batch 小、算力空闲，张量并行换的是单请求延迟；训练侧张量并行换的是「放得下」，代价是每步 60.130 GB 的激活通信（tp=8、32768 token/步）。\n\n④ **一个最小例子**：7.4910e9 参数、d=4096、32 层、词表 128000。单卡 76 GB 只能放到 5.6175e9 参数——4096 token 的激活占 8.5899 GB，剩 67.41 GB 除以 12 字节。改 8 卡：数据并行每卡仍是 89.8923 GB 状态 + 8.5899 GB 激活 = 98.48 GB，8 卡一起 OOM；张量并行 tp=8 每卡 11.24 GB + 8.59 GB = 19.83 GB，装得下，但每步要发 60.130 GB 激活；流水并行 pp=8 也是 19.83 GB，通信只有 0.537 GB，代价是 M=8 时 46.7% 的气泡。98.48 / 60.13 / 46.7% 这三个数就是后面所有选型的输入。",
+      "tips": [
+        "先量两件事：单卡 76 GB 能放下多少参数（(76−激活)/12 字节），以及模型实际参数量；放不下才轮到切模型。",
+        "数据并行不减小任何训练状态的显存：8 卡合计 719.14 GB 的副本，但没有一块被切开，所以「8 卡装不下」这句话要按每卡算。",
+        "每个并行方案都要同时报三个数：每卡显存、每步通信字节、气泡率，缺一个就无法判断它是否真的可行。"
+      ],
+      "pitfalls": [
+        "把「加卡」当成「摊显存」：只有 tp/pp/ZeRO 会减小每卡的状态占用，数据并行只是让同一份状态多跑几份数据。",
+        "以为张量并行只多一点点通信：tp=8 在 32768 token/步下要搬 60.130 GB 激活，是参数量 89.8923 GB 的 67%，与模型大小同量级。",
+        "把气泡率记成固定值：它随 M 变化，pp=8 时 M=8 是 46.7%、M=32 是 17.9%，不写 M 的气泡率没有意义。"
+      ]
+    },
+    {
+      "title": "三种切法各解一个瓶颈：切样本换吞吐、切单层权重换单卡容量、切层换跨机扩展",
+      "body": "三种并行不是三选一的风格问题，而是三个不同的瓶颈各有一把钥匙。先看同一张账：7.4910e9 参数、8 张卡、每步 32768 token（8 条 4096 序列），状态 12 字节/参数、激活 16 字节/token/层。\n\n**数据并行**复制模型、切样本。每卡状态 89.89 GB 一分不减，加上 4096 token 的 8.59 GB 激活共 98.48 GB，直接越过 76 GB 上限——它一个字节的模型都没切开，所以对「放不下」无效。它的瓶颈是 all-reduce：ring 系数 2(W−1)/W = 1.75，7.4910e9 参数 × 2 字节 × 1.75 = 26.219 GB，加流水边界的 0.067 GB 共 26.286 GB/卡/步；在 255 GB/s 下 0.103 s，相对 1.227 s 计算占 8.4%，所以只要模型放得下、batch 够大，它是效率最高的那把钥匙。\n\n**张量并行**切单层权重。状态降到 11.24 GB、激活 8.59 GB，19.83 GB 装得下。代价换成通信：每层前向 2 次、反向 2 次 all-reduce，tp=8 的 ring 系数 1.75，32 层乘下来 60.130 GB，加边界 0.537 GB 共 60.666 GB/卡/步，0.403 s，占计算 32.8%。注意这个量随 token 数和层数涨、不随参数量涨——这是它带宽饥渴的根源，也是「小模型开 tp 反而更慢」的原因。\n\n**流水并行**切层。状态同样 11.24 GB、通讯只有阶段边界的 0.537 GB（几乎免费，还能走低速链路跨机），代价是气泡：pp=8、M=8 时 (8−1)/(8+8−1) = 46.7%，1.227 s 的计算被拉成 2.305 s。它换的是扩展维度——能跨节点，而张量并行通常只能待在单机 NVLink 域内。\n\n一句话：数据并行省不了显存，张量并行吃带宽，流水并行吃 batch。\n\n还有一层表里看不出的成本：ring 系数只算字节，张量并行的消息是每层几十 MB 的小块，一个 step 里有 128 次集合通信（4 次/层 × 32 层），每次的启动延迟都会再叠一层，所以 150 GB/s 已经是乐观折算。这也是同样的字节数，流水并行的点对点传输能跨机、张量并行不能的原因。",
+      "tips": [
+        "判断一段配置用的是哪种并行，看它切了什么：切样本=DP，切单层矩阵=TP，切层=PP；名字和框架 API 不可靠。",
+        "先把「模型放得下吗」问完再谈性能：本模型 8 卡数据并行 98.48 GB 已经 OOM，再讨论它的 8.4% 通信占比没有意义。",
+        "张量并行的通信量与参数量无关、与 token×层数成正比，所以它在大 batch 下更贵，而不是更便宜。"
+      ],
+      "pitfalls": [
+        "以为数据并行能救 OOM：状态每卡一份，8 卡合计 719.14 GB 的副本，没有一块被切开。",
+        "把流水并行的通信当成主要成本：0.537 GB 确实小，真正的成本是 46.7% 的空转，二者不在一个量级。",
+        "以为张量并行卡越多越快：tp 从 4 到 8 时通信从 51.54 GB 涨到 60.130 GB，每卡计算量却减半，占比从 14.0% 升到 32.7%。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 三种并行的显存/通信/气泡账：带宽 300 GB/s、有效算力 150 TFLOPS 为标称值折算（上游数据，本机无 GPU 无法复核）\nimport numpy as np\n\nGB = 1e9\nD, L, V = 4096, 32, 128000\nN = int(np.array([4 * D * D, 8 * D * D]).sum() * L + 2 * V * D)   # 每层 12*d^2 + 词表\nSTATE_B, ACT_B = 12, 16          # 状态字节/参数、激活字节/token/层\nMEM = 76 * GB                    # 80 GB 卡可用 76 GB\nFLOPS = 150e12                   # 有效 bf16 算力\nMICRO = 4096                     # 1 条 4096 序列\nTG = 32768                       # 每步全局 token（8 条序列）\nBW = {\"dp\": 300e9 * 0.85, \"tp\": 300e9 * 0.50, \"pp\": 300e9 * 0.85}\n\n\ndef ring(w):\n    return 2.0 * (w - 1) / w\n\n\ndef act_gb(tokens, tp=1, pp=1):\n    return tokens * ACT_B * D * L / (tp * pp) / GB\n\n\ndef plan(dp, tp, pp):\n    st = N * STATE_B / (tp * pp) / GB\n    ac = act_gb(TG / dp, tp, pp)\n    comp = 6 * N * TG / (dp * tp * pp) / FLOPS\n    tp_b = 4 * (L / pp) * ring(tp) * (TG / dp) * D * 2\n    pp_b = (TG / dp / MICRO) * 2 * MICRO * D * 2\n    dp_b = ring(dp) * (N / (tp * pp)) * 2\n    comm_s = tp_b / BW[\"tp\"] + pp_b / BW[\"pp\"] + dp_b / BW[\"dp\"]\n    M = TG / (dp * MICRO)\n    bub = (pp - 1) / (M + pp - 1) if pp > 1 else 0.0\n    step = (comp + comm_s) / (1 - bub)\n    return dict(st=st, ac=ac, comp=comp, comm_b=(tp_b + pp_b + dp_b),\n                comm_s=comm_s, ratio=comm_s / comp, M=M, bub=bub, step=step)\n\n\nprint(\"params = %.4e, state/param = %d B, state = %.4f GB\" % (N, STATE_B, N * STATE_B / GB))\nprint(\"single-card ceiling @4096 tokens = %.4f e9 params\" % ((MEM / GB - act_gb(4096)) / STATE_B))\nprint(\"ring(8) = %.4f\" % ring(8))\nprint()\nprint(\"%-4s %7s %6s %7s %9s %7s %6s %7s %7s\" %\n      (\"plan\", \"state\", \"act\", \"total\", \"comm_GB\", \"comm_s\", \"ratio\", \"bubble\", \"step_s\"))\nfor name, dp, tp, pp in [(\"DP8\", 8, 1, 1), (\"TP8\", 1, 8, 1), (\"PP8\", 1, 1, 8)]:\n    r = plan(dp, tp, pp)\n    tag = \"FAIL mem\" if r[\"st\"] + r[\"ac\"] > MEM / GB else \"OK\"\n    print(\"%-4s %7.2f %6.2f %7.2f %9.3f %7.3f %5.1f%% %6.1f%% %7.3f  %s\" %\n          (name, r[\"st\"], r[\"ac\"], r[\"st\"] + r[\"ac\"], r[\"comm_b\"] / GB,\n           r[\"comm_s\"], r[\"ratio\"] * 100, r[\"bub\"] * 100, r[\"step\"], tag))\n    print(\"     state8x = %.2f GB\" % (r[\"st\"] * 8))",
+      "codeLang": "python"
+    },
+    {
+      "title": "选型三问：装得下吗、带宽够吗、batch 填得满吗",
+      "body": "选型不是凭感觉挑一个并行度，而是按顺序过三道闸，任何一道不过就换组合。\n\n第一问，装得下吗。单卡上限 = (76 GB − 激活) / 12 字节。4096 token 的激活 8.5899 GB，于是上限 5.6175e9 参数；token 减到 2048，上限升到 5.9754e9。7.4910e9 的模型过不了这一问，必须 tp 或 pp（或 ZeRO）。这一问决定「要不要切模型」，不决定怎么切。\n\n第二问，带宽够吗。tp 的通信占比 = 通信字节 / 计算时间。要让 tp=8 的 60.130 GB 压在 1.227 s 计算的 20% 以内，需要 245.0 GB/s 有效带宽；NVLink 标称 300 GB/s、按 0.5 效率折成 150 GB/s，于是只能做到 32.7%。tp=4 只需 105.0 GB/s、tp=2 只需 35.0 GB/s；同样按 150 GB/s 折算，两者的占比是 14.0% 与 4.7%（字节 51.54 / 34.36 GB）——这就是「tp 取满足显存的最小值、且不超过单机 8 卡」的量化依据。\n\n第三问，batch 填得满吗。pp=8 的气泡 (pp−1)/(M+pp−1) 要压到 10%，需要 M≥64，即全局 262144 token；只有 32768 token 时 M=8、气泡 46.7%。M 不是超参而是全局 batch 除以 (dp × micro-batch) 算出来的，所以 dp 越大 M 越小、气泡越大。\n\n三问的次序不能换：容量不过关时讨论带宽是空谈；带宽不过关时加大 batch 只会让通信更贵；batch 不够时提高 pp 只会让空转更多。\n\n本节代码把三问各打一张表，行数分别是 2、3、7。Gate 1 只有两行，却已经判掉 7.4910e9 的模型：4096 token 时上限 5.6175e9、2048 token 时 5.9754e9，token 减半只多给出 0.36e9 参数的余量——想靠减 batch 把 7.5B 塞进单卡是没戏的。Gate 2 的三行是 tp 的选择依据。Gate 3 的七行把「batch 够不够」变成一张查表：pp=8 要气泡压到 9.9%，M 必须到 64，也就是 262144 token 的全局 batch，正好等于 64 卡组合表里的预算。三张表里没有超参，只有物理量，换模型时只需改参数量与 token 数。",
+      "tips": [
+        "把三问写成可判定的式子：容量 (76−激活)/12、带宽 通信字节/(0.2×计算)、气泡 (pp−1)/(M+pp−1)。",
+        "tp 取「刚好装下」的最小值：tp=2 只需 35.0 GB/s 就能把占比压在 20%，tp=8 要 245.0 GB/s，后者连 NVLink 折后 150 GB/s 都达不到。",
+        "M 由全局 batch 决定，不由 pp 决定：pp=8 时 M=8 与 M=32 的气泡是 46.7% 与 17.9%。"
+      ],
+      "pitfalls": [
+        "先按显存挑最大 tp：显存最省的组合往往通信最贵，64 卡时 dp=32/tp=2（1.342 s）快过所有 tp=8 组合（1.643 s 起）。",
+        "把「带宽够」理解成「标称带宽够」：300 GB/s 标称要按 0.5 折成 150 GB/s 才接近小消息集合通信的实际值。",
+        "以为提高 pp 能提升吞吐：pp 只切层，气泡随 pp 上升，M 不变时提高 pp 会更慢。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 选型三问：容量闸 -> 带宽闸 -> batch 闸（带宽/算力为标称值折算，上游数据，本机无 GPU 无法复核）\nimport numpy as np\n\nGB = 1e9\nD, L, V = 4096, 32, 128000\nN = int(np.array([4 * D * D, 8 * D * D]).sum() * L + 2 * V * D)\nSTATE_B, ACT_B = 12, 16\nMEM = 76 * GB\nFLOPS = 150e12\nTG = 32768\n\n\ndef act_gb(tok, tp=1, pp=1):\n    return tok * ACT_B * D * L / (tp * pp) / GB\n\n\nprint(\"[Gate 1] 容量: 单卡 76 GB 能放多少参数\")\nfor tok in (4096, 2048):\n    print(\"  tokens=%4d act=%6.4f GB -> max_params=%.4f e9\" % (tok, act_gb(tok), (MEM / GB - act_gb(tok)) / STATE_B))\nceiling = (MEM / GB - act_gb(4096)) / STATE_B\nprint(\"  model=%.4f e9 -> %s\" % (N / 1e9, \"must shard\" if N / 1e9 > ceiling else \"single card ok\"))\n\nprint(\"[Gate 2] 带宽: tp 只需压到计算的 20% 时，需要多少有效带宽\")\nfor tp in (2, 4, 8):\n    tb = 4 * L * (2 * (tp - 1) / tp) * TG * D * 2\n    comp = 6 * N * TG / tp / FLOPS\n    print(\"  tp=%d bytes=%6.2f GB comp=%.3fs need_bw=%6.1f GB/s ratio@150=%5.1f%%\"\n          % (tp, tb / GB, comp, tb / (0.2 * comp) / GB, tb / 150e9 / comp * 100))\n\nprint(\"[Gate 3] batch: pp=8 的气泡要求多少 micro-batch\")\nfor M in (1, 2, 4, 8, 16, 32, 64):\n    b = 7.0 / (M + 7.0)\n    print(\"  M=%2d bubble=%5.1f%% util=%5.1f%% global_tokens=%6d\" % (M, b * 100, (1 - b) * 100, M * 4096))",
+      "codeLang": "python"
+    },
+    {
+      "title": "3D 组合：dp×tp×pp 乘出 64 卡，三条账同时成立才算数",
+      "body": "真实训练不是选一种并行，而是把三种乘起来：世界大小 W = dp·tp·pp，三种并行的约束同时作用在同一组卡上。\n\n组合的显式约束有三条。**显存账**：每卡状态 = N·12/(tp·pp)，每卡激活 = T·16·d·L/(dp·tp·pp)，两项之和必须 ≤ 76 GB。**通信账**：tp 项 4·(L/pp)·ring(tp)·(T/dp)·d·2 字节、dp 项 ring(dp)·(N/(tp·pp))·2 字节、pp 项只走边界，三项相加除以各自的有效带宽才是每步通信时间。**气泡账**：M = T/(dp·micro)，气泡 (pp−1)/(M+pp−1)。\n\n64 卡、每步 262144 token 的组合里：dp=64/tp=1/pp=1 显存 98.48 GB 直接 FAIL（一个字节都没切）；dp=32/tp=2/pp=1 显存 53.54 GB、步时 1.342 s 最快；dp=8/tp=4/pp=2 显存 19.83 GB、气泡 11.1%、步时 1.591 s；dp=8/tp=8/pp=1 显存够，但 60.13 GB 激活通信把占比推到 32.8%（超过 30% 的门槛）而 FAIL。dp=16/tp=1/pp=4 则被气泡 42.9% 拖到 2.198 s。\n\n所以 3D 并行的正确用法是「在可行域里挑步时最小的点」，而不是「三项都调大」。可行域由三条账的交集定义，边界上的点通常不是最优：tp 增加换来更小的状态，却让通信与气泡账同时恶化。\n\n21 种组合只有 7 种过闸：显存砍掉 dp=64/tp=1/pp=1（98.48 GB）；tp 通信砍掉所有 tp=8 的行（60.13 GB 激活摊在 1.227 s 上，占比 32.8%）；气泡砍掉 pp 大而 M 小的行（dp=16/tp=1/pp=4 是 42.9%，dp=1/tp=2/pp=32 是 32.6%）。剩下 7 行的步时只差 1.342~1.748 s，说明 3D 组合的收益不在「算得更快」，而在「装得下的前提下少亏」——最优点是把 tp 停在 2（只切到装得下为止），把 pp 停在能被 M 填满的深度。\n\n还有两个硬约束是工程上绕不开的。一是 tp 不能跨出单机 NVLink 域：pp=32 这种深度只能走点对点，因为它的通信量只有 0.537 GB；而 tp=8 的 60.13 GB 一旦走跨机 25 GB/s 的链路，光通信就要 2.4 s，比计算还长。二是 pp 的深度受层数限制，pp=32 时每卡正好 1 层，再深就必须把单层再切开——那就回到张量并行了。把每卡负责的层切成 v 段交错执行可以把气泡压到约 1/v，代价是每段边界都要多传一次激活，0.537 GB 变成 v 倍：这又是一个拿带宽换空转的旋钮。",
+      "tips": [
+        "写死世界大小再枚举：W=dp·tp·pp 固定后组合数很少（64 卡只有 21 种），逐个算三条账就能选出最优。",
+        "把 tp 限制在单机域（≤8，走 NVLink），pp 限制在层数以内，dp 吃剩下的卡——这是硬约束不是偏好。",
+        "显存账里 dp 只出现在激活的分母上，tp 和 pp 同时出现在状态与激活的分母上，所以省显存只能靠 tp/pp。"
+      ],
+      "pitfalls": [
+        "把 3D 当成「三项都开一点更均衡」：dp=16/tp=1/pp=4 的显存 31.06 GB 很宽裕，却因 42.9% 气泡慢到 2.198 s。",
+        "忽略 tp 与 dp 的通信项会叠加：dp 的 14.51 GB 与 tp 的 8.59 GB 各自看着都不大，加起来占掉 1.227 s 计算的 10%。",
+        "在气泡账里用 micro-batch 数当 M：M = T/(dp·micro)，dp 翻倍会让 M 减半、气泡上升，这是 dp 的隐性代价。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 3D 组合：W = dp*tp*pp = 64、每步 262144 token，显存/通信/气泡三条账同时过才算可行\nimport itertools\nimport numpy as np\n\nGB = 1e9\nD, L, V = 4096, 32, 128000\nN = int(np.array([4 * D * D, 8 * D * D]).sum() * L + 2 * V * D)\nSTATE_B, ACT_B = 12, 16\nMEM, BW, FLOPS, MICRO = 76 * GB, 300e9, 150e12, 4096\nTG = 262144\nEFF = {\"dp\": 0.85, \"tp\": 0.50, \"pp\": 0.85}\n\n\ndef ring(w):\n    return 2 * (w - 1) / w\n\n\nrows = []\nfor tp, pp in itertools.product([1, 2, 4, 8], [1, 2, 4, 8, 16, 32]):\n    if 64 % (tp * pp):\n        continue\n    dp = 64 // (tp * pp)\n    st = N * STATE_B / (tp * pp) / GB\n    ac = TG / dp * ACT_B * D * L / (tp * pp) / GB\n    comp = 6 * N * TG / 64 / FLOPS\n    tp_b = 4 * (L / pp) * ring(tp) * (TG / dp) * D * 2\n    pp_b = (TG / dp / MICRO) * 2 * MICRO * D * 2\n    dp_b = ring(dp) * (N / (tp * pp)) * 2\n    comm = tp_b / (BW * EFF[\"tp\"]) + pp_b / (BW * EFF[\"pp\"]) + dp_b / (BW * EFF[\"dp\"])\n    M = TG / (dp * MICRO)\n    bub = (pp - 1) / (M + pp - 1) if pp > 1 else 0.0\n    step = (comp + comm) / (1 - bub)\n    why = []\n    if st + ac > MEM / GB:\n        why.append(\"mem\")\n    if bub > 0.25:\n        why.append(\"bubble\")\n    if tp_b / (BW * EFF[\"tp\"]) / comp > 0.30:\n        why.append(\"tp_comm\")\n    rows.append((dp, tp, pp, st, ac, tp_b / GB, dp_b / GB, M, bub, step, \",\".join(why) or \"OK\"))\n\nprint(\"%-10s %7s %6s %8s %6s %7s %6s %8s\" % (\"dp/tp/pp\", \"mem\", \"M\", \"tp_GB\", \"dp_GB\", \"bubble\", \"step\", \"verdict\"))\nfor r in sorted(rows, key=lambda r: (r[10] != \"OK\", r[9])):\n    print(\"dp%-3d tp%-2d pp%-2d %7.2f %6.1f %8.2f %6.2f %6.1f%% %7.3f  %s\"\n          % (r[0], r[1], r[2], r[3] + r[4], r[7], r[5], r[6], r[8] * 100, r[9], r[10]))\nprint(\"combos =\", len(rows), \" feasible =\", sum(1 for r in rows if r[10] == \"OK\"))",
+      "codeLang": "python"
+    },
+    {
+      "title": "三个真实错误：放得下还上张量并行、气泡吃满、并行度与全局 batch 不匹配",
+      "body": "三种错误都来自「只看一个指标」，而且都不报错。\n\n**错误 A：模型放得下还上张量并行。** 1.3390e9 参数（d=2048、24 层、词表 32000）状态 16.068 GB、4096 token 激活 3.221 GB，合计 19.29 GB，一张 80 GB 卡绰绰有余。此时开 tp=8：每卡状态只剩 2.008 GB、加激活 3.221 GB 共 5.23 GB，看着更宽裕，但每步 22.549 GB 的激活通信压在 0.2194 s 的计算上（占 68.5%），步时变成 0.3697 s、88.63 tok/ms；同样 8 张卡用 dp=8 是 0.2378 s、137.82 tok/ms。折成每卡效率，tp=8 是 11.08 tok/ms、dp=8 是 17.23 tok/ms，低 35.7%。为什么容易犯：框架里 tp 和 dp 都是「并行度」参数，看起来越大越专业，而代价只体现为变慢。\n\n**错误 B：流水并行气泡吃满。** pp=8 且每步只喂 M=2 个 micro-batch 时，气泡 (8−1)/(2+8−1) = 77.8%，利用率 22.2%，8 张卡等效 1.78 张，步时被拉长 4.5 倍。M=8 时降到 46.7%、M=32 时 17.9%。为什么容易犯：pp 的「省显存」立刻可见，气泡要等跑起来才从吞吐上看出来。\n\n**错误 C：并行度与全局 batch 不匹配。** 全局 batch 定死 262144 token 却把 dp 提到 16（pp=4），M 只剩 4、气泡 42.9%；更隐蔽的是 64 条序列分给 dp=48，每卡 1 条、16 条被丢掉，实际 batch 只有 48 条——超参里写着 64，训练却在用 48，学习率与 batch 的对应关系全部失效。为什么容易犯：全局 batch、dp、micro-batch 三者的恒等式没有人校验。\n\n三者的共同点是「配置合法、跑得起来、只是变慢或变糊」，所以只能靠算，不能靠看。可判定的检查就三条：把吞吐折成 tok/ms/card（本篇 11.08 对 17.23，差 35.7%）；按 M 算气泡率（77.8% 时 8 卡等效 1.78 卡）；把「全局 batch = dp × micro-batch × M」写成断言（64 条分 48 卡会剩 16 条）。本节代码把三条都算了一遍，换模型只改 N 与 token 数；其中 150 TFLOPS 有效算力与 300 GB/s 带宽都是标称值折算（上游数据，本机无 GPU 无法复核），结论的方向不随具体数值改变。",
+      "tips": [
+        "开 tp 之前先算「dp 能不能达到同样吞吐」：同卡数下 dp=8 是 137.82 tok/ms、tp=8 是 88.63 tok/ms。",
+        "pp 之前先算 M：M=2 时 77.8% 的气泡意味着 8 卡只干 1.78 卡的活，不如减小 pp 或加大全局 batch。",
+        "把「全局 batch = dp × micro-batch × M」写成断言，除不尽就报错，别让框架静默丢样本。"
+      ],
+      "pitfalls": [
+        "以为 tp 能提升吞吐：它提升的是「放得下」，吞吐通常低于同卡数的 dp。",
+        "用「加卡不提速」归因于框架或驱动：先查气泡率与 tp 通信占比，这两个数一算就清楚。",
+        "只看全局 batch 的配置值：64 条序列分给 48 卡，实际只用了 48 条，16 条静默丢失。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 三个真实错误：小模型上 tp、流水气泡吃满、并行度与全局 batch 不匹配（分析模型）\nimport numpy as np\n\nGB = 1e9\nBW = 300e9\nFLOPS = 150e12\n\n\ndef ring(w):\n    return 2 * (w - 1) / w\n\n\n# 错误 A：1.3390e9 参数模型（d=2048, 24 层, 词表 32000）本来放得下\nD2, L2, V2 = 2048, 24, 32000\nN2 = int(np.array([4 * D2 * D2, 8 * D2 * D2]).sum() * L2 + 2 * V2 * D2)\nTG2, MICRO = 32768, 4096\nprint(\"[A] N=%.4e state=%.3f GB\" % (N2, N2 * 12 / GB))\nfor name, dp, tp in [(\"tp=8\", 1, 8), (\"dp=8\", 8, 1)]:\n    st = N2 * 12 / tp / GB\n    ac = TG2 / dp * 16 * D2 * L2 / tp / GB\n    comp = 6 * N2 * TG2 / (dp * tp) / FLOPS\n    tp_c = 4 * L2 * ring(tp) * (TG2 / dp) * D2 * 2 / (BW * 0.5)\n    dp_c = ring(dp) * (N2 / tp) * 2 / (BW * 0.85)\n    step = comp + tp_c + dp_c\n    print(\"  %s mem=%6.2f GB tp_GB=%6.3f comp=%.4fs comm=%.4fs step=%.4fs tok/ms=%6.2f per_card=%5.2f\"\n          % (name, st + ac, 4 * L2 * ring(tp) * (TG2 / dp) * D2 * 2 / GB, comp, tp_c + dp_c, step,\n             TG2 / step / 1e3, TG2 / step / 1e3 / (dp * tp)))\nprint(\"  per-card loss = %.1f%%\" % ((1 - 11.08 / 17.23) * 100))\n\n# 错误 B：pp=8 的气泡与等效卡数\nprint(\"[B] pp=8\")\nfor M in (2, 8, 32):\n    b = 7.0 / (M + 7.0)\n    print(\"  M=%2d bubble=%5.1f%% util=%5.1f%% effective_cards=%4.2f slowdown=%.2fx\"\n          % (M, b * 100, (1 - b) * 100, 8 * (1 - b), 1 / (1 - b)))\n\n# 错误 C：全局 batch 262144 token、pp=4，dp 越大 M 越小\nprint(\"[C] GT=262144 tokens, pp=4\")\nfor dp in (2, 4, 8, 16, 32):\n    M = 262144 / (dp * MICRO)\n    print(\"  dp=%-3d M=%5.1f bubble=%5.1f%% tokens/card=%6d\" % (dp, M, 3 / (M + 3) * 100, 262144 // dp))\nprint(\"  64 seq over dp=48 -> per_card=%d seq, lost=%d seq, effective=%d seq\"\n      % (64 // 48, 64 % 48, 48 * (64 // 48)))",
+      "codeLang": "python"
+    }
+  ]
+}

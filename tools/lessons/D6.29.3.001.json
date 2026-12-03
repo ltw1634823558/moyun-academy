@@ -1,0 +1,85 @@
+{
+  "kp_id": "D6.29.3.001",
+  "sections": [
+    {
+      "title": "概念：PyTorch 清零张量梯度 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：训练循环里参数怎么动，完全由叶子张量上的 `grad`（梯度缓冲区，与参数同形状的一块张量）决定。PyTorch 的 `backward()` 对这块缓冲区的动作是**累加**（`grad = grad + 新梯度`），不是覆盖写。于是只要有一轮忘了清零，这一轮的 `step()` 用的就是「本批 + 上一批 + 更早各批」之和，等效学习率（effective learning rate，实际步长 = lr × 缓冲区里堆了几份梯度）随步数越走越大。后果可判定：单参数模型 `pred = w*x`、`lr=0.01`，同一份数据连跑 5 步，每步清零时 w 走到 0.5882，从不清零时走到 1.7315——差 2.9 倍，而且全过程不报任何错。`zero_grad` 就是把「这一批」与「上一批」隔开的那次写 0。\n\n② **最小构成**：四件东西。第一件**梯度缓冲区**：每个 `requires_grad=True` 的叶子张量（leaf tensor，用户直接创建的参数，如 `nn.Parameter`）上挂一个 `.grad`，首次 `backward()` 时才创建，形状与 dtype 都与参数一致。第二件**清零动作**：`optimizer.zero_grad()`、`model.zero_grad()`，或新版本的 `zero_grad(set_to_none=True)`——前两者把缓冲区写成 0，后者把它换成 `None`（释放内存，下次反向重新分配）。第三件**调用点**：清零写在训练循环的哪一行，决定它清的是「上一批用过的梯度」还是「这一批刚算出的梯度」。第四件**参数集合**：`optimizer.zero_grad()` 只遍历该优化器 `param_groups` 里登记的参数，没登记进来的（另一个优化器管的、后来新建的）它一个都不清。（PyTorch 这条累加语义属上游数据，本机无 torch 无法复核；下文用 numpy 按同一累加规则复刻，数字都是本机实跑。）\n\n③ **边界**：三个近邻别混。`loss.backward()` 是**写**梯度（往缓冲区里加），`optimizer.step()` 是**读**梯度（按它改参数），`zero_grad` 是**清**梯度（把缓冲区归零）——职责不同，缺一个都错，但错法不同。`model.zero_grad()` 与 `optimizer.zero_grad()` 也不等价：前者遍历 `model.parameters()`，后者遍历优化器登记的参数；多模型共用一个优化器、或一个模型的参数被两个优化器分管时，两者覆盖面不同。`set_to_none=True` 严格说不是「清零」而是「丢弃」：缓冲区不存在了，任何 `p.grad.data.zero_()` 写法都会 `AttributeError`。梯度累积（gradient accumulation，把一个大 batch 拆成几个 micro-batch 分别反传、只在窗口末尾 step 一次）是**故意不清零**，它的动作与「忘清零」一模一样，区别只在窗口末尾有没有按累积步数归一。\n\n④ **一个最小例子**：单参数模型 `pred = w*x`、MSE 损失、`w=0`。第一批 `x=[1,2]`、`y=[3,5]`，梯度 = mean(2·(0−y)·x) = **−13.0**；第二批 `x=[2,4]`、`y=[6.5,9]`，梯度 = **−49.0**。不清零时缓冲区变成 −13.0 + (−49.0) = **−62.0**，清零后只剩 **−49.0**。`lr=0.01` 走一步：累加版 w = 0.62，清零版 w = 0.49，前者是后者的 1.2653 倍。这就是「漏一行 `zero_grad`」在数值上的全部代价；换成 10 层网络，某些层会直接发散。",
+      "tips": [
+        "先记住一句话：`backward()` 只做加法，清零这件事永远由训练循环负责，autograd 不会替你清。",
+        "把「清零」「反向」「更新」当成三个独立动作来审查：缺哪个错哪个，症状完全不同（梯度越堆越大 / 参数冻结 / 一步不动）。",
+        "改优化器、改模型结构、加第二个 loss 时，先确认新的参数集合也在某个 `zero_grad()` 的覆盖范围内。"
+      ],
+      "pitfalls": [
+        "以为 `backward()` 会覆盖上一轮的梯度：它累加，所以「不清零」不是少写一行日志，而是改了优化的数学。",
+        "以为 `model.zero_grad()` 与 `optimizer.zero_grad()` 等价：覆盖面取决于各自遍历的参数集合，多优化器时不等价。",
+        "把梯度累积当成「忘清零」的借口：两者动作相同，但只要窗口末尾没有按累积步数归一，就不是梯度累积而是 bug。"
+      ]
+    },
+    {
+      "title": "机制一：梯度为什么默认累加——backward 只做 +=，不清零就跨 batch 叠加",
+      "body": "`backward()` 不是把梯度「写进」`.grad`，而是把它「加进」`.grad`：第一次反向时缓冲区还不存在，autograd 先按参数的形状与 dtype 建一块全 0，再把这一批的梯度加进去；之后每一批都在这同一块内存上做 `+=`，直到有人把它清掉。把默认值定成「累加」而不是「覆盖」，等于把「什么时候合并」的决定权交给调用者：大 batch 拆 micro-batch 是梯度相加，一个模型多个 loss 各 `backward()` 一次是多任务相加，GAN 里 G 与 D 交替反传是两路相加——所有这些都不需要额外的求和代码，累加本身就是求和。\n\n代价同样明确：**隔离**的责任被推给了训练循环。`zero_grad` 不是「把梯度归零」这么一句无害的描述，它是「这一批与过去所有批次之间的边界」。少调一次，缓冲区里就多叠一份；叠了几份，等效学习率就乘几倍，而全程不抛异常。\n\n下面的 numpy 复刻把这条语义照抄：`buf` 就是 `w.grad`，两次反向各加一次，缓冲区从 0 到 −13.0 再到 −62.0；把它与「每批清零」的 −49.0 放进同一个 `lr=0.01` 走一步，得到 0.62 与 0.49，比值 1.2653。真正要记的不是这两个数，而是「缓冲区里到底叠了几份」——它只能由代码里的清零调用次数回答，不能由 loss 曲线回答。（PyTorch 侧的累加语义属上游数据，本机无 torch 无法复核；numpy 侧每个数字都是本次实跑输出。）",
+      "tips": [
+        "判断「这块 .grad 里现在叠了几份梯度」的办法：数这一轮之前清零调用了几次，而不是看数值大小。",
+        "梯度累积、多 loss 相加、GAN 交替反传靠的都是这条累加语义；先理解它，才知道为什么不能随手把清零省掉。",
+        "调试时打印梯度的范数比打印 loss 更早暴露问题：loss 还在降，梯度范数已经在翻倍。"
+      ],
+      "pitfalls": [
+        "以为 PyTorch 每轮会自动把 .grad 归零：不会，只有你自己调的那次清零会改它。",
+        "以为两个 loss 分别 backward() 会互相覆盖：它们会相加，这通常正是想要的，但前提是本轮开始前清过零。",
+        "以为梯度值变小就说明没累加：累加的是向量，正负分量可能互相抵消，范数下降并不等于没叠。"
+      ],
+      "code": "# REAL numpy 2.5.4  # 用 numpy 复刻 PyTorch 的梯度累加语义（上游数据，本机无 torch 无法复核）\nimport numpy as np\n\ndef grad_w(w, x, y):\n    \"\"\"pred = w*x, loss = mean((pred-y)^2)，返回 d loss / d w。\"\"\"\n    return float(np.mean(2.0 * (w * x - y) * x))\n\nw = 0.0                                     # 叶子张量（nn.Parameter）的初值\nxa, ya = np.array([1.0, 2.0]), np.array([3.0, 5.0])\nxb, yb = np.array([2.0, 4.0]), np.array([6.5, 9.0])\ng_a = grad_w(w, xa, ya)\ng_b = grad_w(w, xb, yb)\nprint(\"batch A grad =\", round(g_a, 2))\nprint(\"batch B grad =\", round(g_b, 2))\n\nbuf = 0.0        # w.grad：第 1 次 backward 时才创建，初值全 0\nbuf += g_a       # 第 1 次 backward\nbuf += g_b       # 第 2 次 backward：同一块缓冲区上累加，中间没有 zero_grad\nprint(\"buffer after 2 batches (no zero_grad) =\", round(buf, 2))\nprint(\"buffer after zero_grad + batch B      =\", round(g_b, 2))\n\nlr = 0.01\nprint(\"w after 1 step, accumulated =\", round(w - lr * buf, 4))\nprint(\"w after 1 step, cleared     =\", round(w - lr * g_b, 4))\nprint(\"scale ratio =\", round(buf / g_b, 4))",
+      "codeLang": "python"
+    },
+    {
+      "title": "机制二：zero_grad 的三种写法与 set_to_none——清零还是释放",
+      "body": "三种写法差别不在「清没清」，而在「清完之后缓冲区还在不在」。`optimizer.zero_grad()` 保留缓冲区、把每个元素写成 0：形状不变、地址不变，下一轮反向直接往里累加，代价是这块内存一直活着。`optimizer.zero_grad(set_to_none=True)` 把 `p.grad` 置成 `None`——缓冲区被释放，峰值内存里少一份梯度，下一次反向时为这个参数重新分配一块。`model.zero_grad()` 只是换了遍历对象（模型的 `parameters()`），清零方式与优化器版本相同，但覆盖的参数集合可能更小。\n\n内存账是这条区分的全部意义。按一个两层 MLP 的四块参数（128×64、64、64×10、10，共 8906 个 float64）算，一份梯度缓冲区是 71248 字节（69.58 KiB），恰好等于一份参数；保留缓冲区的写法清完之后仍有 71248 字节活着，丢弃写法归零。按同样的「参数量 × 4 字节」推算，10 亿参数的 float32 模型一份梯度约 3.7 GiB，这就是 `set_to_none` 想省掉的那部分（推算，非本机实测）。\n\n代价落在可用性上：缓冲区一旦是 `None`，任何 `p.grad.data.zero_()` 这类原地写法都会 `AttributeError`，自己写的清零循环必须先判空。`optimizer.step()` 本身会跳过「没有梯度」的参数，所以「清完立刻 step」不会更新任何参数——它既是保护，也是把梯度白算一遍的坑。还有一条容易忽略的版本差异：PyTorch 2.0 起 `zero_grad()` 的 `set_to_none` 默认值改成了 `True`（上游数据，本机无 torch 无法复核），老代码里「清完 `.grad` 还在、可以接着读它做梯度裁剪以外的统计」这类假设可能已经不成立。注意区分两种「省」：`set_to_none` 省的是**常驻**的一份缓冲，不是省掉反向计算本身；`backward()` 期间那块新分配的内存照样要占。",
+      "tips": [
+        "默认写 optimizer.zero_grad()；显存吃紧或模型很大时再换 set_to_none=True，并顺手全局搜一遍 p.grad.data.zero_() 这类原地写法。",
+        "set_to_none=True 之后 p.grad 可能是 None，自己写的循环要「先判空再读」，否则第一次反向之前就会崩。",
+        "多优化器场景逐个清：一个 zero_grad() 只覆盖它自己 param_groups 里的参数。",
+        "把「省内存」和「省时间」分开记：set_to_none 省的是常驻缓冲，反向时该分配的内存照样会分配。"
+      ],
+      "pitfalls": [
+        "以为 set_to_none=True 只是「更快的清零」：它把缓冲区丢了，下一轮要重新分配，且所有假设 p.grad 非空的自定义代码都会 AttributeError。",
+        "以为 model.zero_grad() 与 optimizer.zero_grad() 覆盖同一批参数：覆盖面取决于各自遍历的参数集合，多优化器时不等价。",
+        "以为 .grad 一定存在：参数从未参与反向时它本来就是 None，不是 0。"
+      ],
+      "code": "# REAL numpy 2.5.4  # .grad 缓冲区的内存账（PyTorch 语义属上游数据，本机无 torch 无法复核）\nimport numpy as np\n\nshapes = [(128, 64), (64,), (64, 10), (10,)]     # 两层 MLP 的四块参数\nelems = sum(int(np.prod(s)) for s in shapes)\nprint(\"params =\", elems, \"-> float64 bytes =\", elems * 8, \"-> KiB =\", round(elems * 8 / 1024, 2))\n\ngrads = [np.zeros(s) for s in shapes]            # optimizer.zero_grad()：缓冲区留着，逐元素写 0\nprint(\"zero_grad()        buffer alive =\", sum(g.nbytes for g in grads), \"bytes\")\n\ngrads_none = [None] * len(shapes)                # zero_grad(set_to_none=True)：缓冲区丢掉\nprint(\"set_to_none=True   buffer alive =\", sum(0 if g is None else g.nbytes for g in grads_none), \"bytes\")\n\ntry:\n    grads_none[0].fill(0.0)                      # 等价于 p.grad.data.zero_()：原地清零\nexcept AttributeError as e:\n    print(\"in-place zero on None ->\", type(e).__name__)\n\ngrads_none[0] = np.zeros(shapes[0])              # 下一轮 backward 重新分配同一形状的缓冲\nprint(\"next backward reallocates =\", grads_none[0].nbytes, \"bytes -> alive =\",\n      sum(g.nbytes for g in grads_none if g is not None), \"bytes\")",
+      "codeLang": "python"
+    },
+    {
+      "title": "机制三：zero_grad、backward、step 的三行顺序与梯度累积窗口",
+      "body": "固定顺序是 `zero_grad -> forward/loss -> backward -> step`：先让缓冲区归零，再让反向往里写，最后让 step 读出来改参数。这条顺序里唯一有自由度的是清零放在哪——放在 `backward()` 之前（本轮开头）和放在 `step()` 之后（下一轮开头）代数上完全等价，因为两者之间缓冲区都没被任何东西读过。真正不能碰的是中间那一段：把 `zero_grad` 插在 `backward()` 与 `step()` 之间，等于把刚算出来的梯度原地扔掉，`step()` 拿到的是 0，参数一步不动，而代码一行不报错。\n\n梯度累积把这条链拉长成一个窗口：外层是「更新轮」，内层是 micro-batch。窗口内每来一个 micro-batch 就前向 + 反向，**不清零**——累加语义正好把几份梯度合成一份；窗口末尾归一、step 一次，清零也只在这个位置发生一次。归一是最容易漏的一步：micro-batch 的 loss 是各自 batch 的**均值**，把它们加起来得到的是「均值之和」，不是整窗口的均值，直接 step 就等于把学习率放大了累积步数倍。下面的脚本累积 2 步：micro-batch 1 的 gw 是 −13.00，micro-batch 2 再叠 −57.00，缓冲区到 −70.00，除以 2 得 −35.00，与全批量在 w=0、b=0 处的梯度 (−35.0, −12.0) 完全一致。三轮更新后 w 从 0 走到 1.7500、2.0375、2.0837，b 从 0 走到 0.6000、0.7025、0.7229，朝真值 w=2、b=1 收敛。\n\n一条附带限制：梯度累积等价于「梯度求和等价」，但不等价于「前向等价」。BatchNorm 的均值方差是在每个 micro-batch 上算的，Dropout 的掩码也是每批重新采，所以累积出来的梯度并不严格等于真的大 batch——这类层的统计量要另行处理（上游数据，本机无 torch 无法复核）。换句话说，梯度累积是**优化层面**的等价，不是**前向计算层面**的等价。",
+      "tips": [
+        "默写训练循环按四拍写「清零 → 前向 → 反向 → 更新」，清零永远在最前或最后，不夹在中间。",
+        "梯度累积时把归一和学习率一起改：累积 2 步就让梯度除以 2（或让 loss 除以 2），否则等效学习率翻倍。",
+        "改 batch 大小或累积步数之后，先重算等效学习率，再判断收敛变慢是超参问题还是顺序写错了。",
+        "窗口内只允许一次清零：它标记窗口边界，位置在 step 之后（或下一次 backward 之前）。"
+      ],
+      "pitfalls": [
+        "把 zero_grad 写在 backward() 之后：梯度被清成 0，step 用 0 更新，参数纹丝不动，loss 是一条水平线。",
+        "梯度累积时每个 micro-batch 都清零：等于把 batch 缩成 micro-batch，梯度变小、噪声变大，收敛又慢又抖。",
+        "累积后忘了归一：梯度是累积步数倍，等效学习率跟着放大，表面上是「学得更快」，实际是超参失衡。"
+      ],
+      "code": "# REAL numpy 2.5.4  # 三行顺序 + 2 步梯度累积窗口（PyTorch 语义属上游数据，本机无 torch 无法复核）\nimport numpy as np\n\nX = np.array([1.0, 2.0, 3.0, 4.0])\nY = 2.0 * X + 1.0                                  # 真值 w=2, b=1\n\ndef grads(w, b, xs, ys):\n    p = w * xs + b\n    return float(np.mean(2.0 * (p - ys) * xs)), float(np.mean(2.0 * (p - ys)))\n\nw, b, lr, acc = 0.0, 0.0, 0.05, 2\nfor step in range(3):\n    gw_sum = gb_sum = 0.0\n    for micro in range(acc):                       # 窗口内只 backward，不清零\n        sl = slice(micro * 2, micro * 2 + 2)\n        gw, gb = grads(w, b, X[sl], Y[sl])\n        gw_sum += gw\n        gb_sum += gb\n        print(f\"step{step} micro{micro}: gw={gw:.2f} buffer={gw_sum:.2f}\")\n    gw_sum /= acc                                  # 归一：不除就等于把 lr 放大 acc 倍\n    gb_sum /= acc\n    w -= lr * gw_sum                               # step 读梯度\n    b -= lr * gb_sum\n    print(f\"step{step} used grad=({gw_sum:.2f}, {gb_sum:.2f}) -> w={w:.4f} b={b:.4f}\")\n    # zero_grad 写在下一轮窗口开头（等价于写在 step 之前）\n\nprint(\"full-batch grad at w=0, b=0 =\", tuple(round(g, 2) for g in grads(0.0, 0.0, X, Y)))",
+      "codeLang": "python"
+    },
+    {
+      "title": "错误：漏清零、位置放错、多优化器只清一个",
+      "body": "第一个错是**漏写清零**。三行里少一行，代码照样跑、loss 初期甚至降得更快（梯度方向是对的，只是被放大了），没有任何异常。实跑数据：同一份数据连跑 5 步，每步清零时 w 走到 0.5882；从不清零时缓冲区从 −13.00 一路堆到 −52.67，w 走到 1.7315，是前者的 2.9 倍，而最后一步用的梯度是真实梯度的 52.67 / 6.98 ≈ 7.5 倍。为什么容易发生：训练循环是复制粘贴来的模板，有人把 `zero_grad` 那行删掉想「省一次遍历」，或者在改写成自定义 `Trainer` 时只搬了 `backward` 与 `step`。\n\n第二个错是**位置放错**：`zero_grad` 写在 `backward()` 与 `step()` 之间。实跑数据：每一步 `grad_before` 都是真实值 (−35.0, −12.0)，被清成 (0.0, 0.0) 再交给 step，三轮之后 w 与 b 仍然精确停在 0.0000。为什么容易发生：三行都在，review 时只数「有没有」，不数「在哪」；而 `zero_grad` 这个名字听起来像「更新前的准备动作」，很容易被塞到 `step()` 紧邻的上一行。\n\n第三个错是**多组参数只清一个**。模型拆成 encoder 与 head 两个优化器（或 GAN 的 G 与 D），只调了其中一个的 `zero_grad()`。实跑数据：G 的梯度每轮都被清回 −13.00，D 的却是 −49.00 到 −98.00 直接翻倍。为什么容易发生：`optimizer.zero_grad()` 只遍历自己 `param_groups` 里登记的参数，接口上看不出「还有一批参数没被清」，而且两组参数同时训练时 loss 仍会降，只是 D 侧等效学习率在悄悄翻倍。修法是把清零写成「按优化器逐个清」，或改成 `for p in all_params: p.grad = None` 一次覆盖。",
+      "tips": [
+        "写完训练循环做一次「梯度自检」：强制跑两步不清零，若第二步缓冲区约等于第一步的 2 倍，就说明有地方漏了。",
+        "多优化器时把每个优化器与它该管的参数写在注释里，逐个核对清零调用，别指望一个调用覆盖全部。",
+        "怀疑顺序问题时，在 backward 之后、step 之前各打印一次梯度的首个元素，能立刻看出它在哪一步被清成 0。"
+      ],
+      "pitfalls": [
+        "拿 loss 曲线当唯一判据：漏清零时 loss 初期可能降得更快，看起来「收敛更好」，其实是等效学习率被放大了。",
+        "以为只有报错才算 bug：这三个错全都不抛异常，只能靠梯度范数或参数轨迹发现。",
+        "在 eval/no_grad 分支里也清梯度：推理阶段没有可用的梯度，多余的清零只会让训练与推理两套流程更难对齐。"
+      ],
+      "code": "# REAL numpy 2.5.4  # 三个真实错误（PyTorch 语义属上游数据，本机无 torch 无法复核）\nimport numpy as np\n\nXA, YA = np.array([1.0, 2.0]), np.array([3.0, 5.0])\n\ndef grad_w(w, x, y):\n    return float(np.mean(2.0 * (w * x - y) * x))\n\nprint(\"[1] forget zero_grad: buffer grows across steps\")\nw, buf = 0.0, 0.0\nfor i in range(5):\n    g = grad_w(w, XA, YA)\n    buf += g                       # never cleared\n    w -= 0.01 * buf\n    print(f\"  step{i} grad={g:.2f} buffer={buf:.2f} w={w:.4f}\")\nw = 0.0\nfor i in range(5):\n    w -= 0.01 * grad_w(w, XA, YA)  # cleared every step\nprint(f\"  clear-every-step: w after 5 steps = {w:.4f}\")\n\nprint(\"[2] zero_grad between backward and step\")\nX = np.array([1.0, 2.0, 3.0, 4.0])\nY = 2.0 * X + 1.0\n\ndef grads(w, b, xs, ys):\n    p = w * xs + b\n    return float(np.mean(2.0 * (p - ys) * xs)), float(np.mean(2.0 * (p - ys)))\n\nw, b = 0.0, 0.0\nfor i in range(3):\n    gw, gb = grads(w, b, X, Y)\n    before = (round(gw, 2), round(gb, 2))\n    gw = gb = 0.0                  # this is zero_grad, at the wrong place\n    w -= 0.05 * gw\n    b -= 0.05 * gb\n    print(f\"  step{i} grad_before={before} grad_used=(0.0, 0.0) w={w:.4f} b={b:.4f}\")\n\nprint(\"[3] two optimizers, only one cleared\")\ng_buf = d_buf = 0.0\nfor r in range(2):\n    g_buf += grad_w(0.0, XA, YA)                                      # opt_G.zero_grad() every round\n    d_buf += grad_w(0.0, np.array([2.0, 4.0]), np.array([6.5, 9.0]))  # opt_D never cleared\n    print(f\"  round{r} G grad={g_buf:.2f} (cleared) D grad={d_buf:.2f} (accumulated)\")\n    g_buf = 0.0",
+      "codeLang": "python"
+    }
+  ]
+}

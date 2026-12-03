@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.15.2.001",
+  "sections": [
+    {
+      "title": "概念：梯度裁剪 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：训练时参数按 `θ ← θ − η·g` 走一步，`g` 是这一批样本反传回来的梯度。深度网络里 `g` 是链式法则逐层相乘的结果，只要每层把长度放大一点，几十层就是天文数字；长序列的循环网络更直接，同一组权重被连乘几十次，`1.2` 的五十次方已经是四位数。`g` 一大，单步位移 `η·‖g‖` 就大，参数被甩到损失面的另一侧，损失从正常值跳到巨大数再变成 `nan`，此后所有梯度都是 `nan`，训练永久停摆。可判定的后果是：某一步的 `‖g‖` 比历史中位数大三个数量级，且损失出现 `inf`/`nan`，这两条同时出现就说明该裁剪了。\n\n② **最小构成**：四件。**范数度量**决定「多大算大」，默认是 L2 长度，也可以是最大绝对分量；**阈值** `c` 是允许通过的最大长度；**缩放系数** `s = min(1, c/‖g‖)` 是唯一真正干活的量；**应用位置**决定压的是不是下一步真正要用的那份梯度。四件缺一件都写不对：没有度量就没有比较，没有阈值就没有判据，没有系数就没法等比缩放，位置错了则等于没裁。\n\n③ **边界**：它不等于**权重裁剪**，后者直接夹参数分量，会改变模型能表达的函数，是别处用来约束 Lipschitz 常数的工具；它也不解决**梯度消失**，梯度很小时系数恒为 1，什么都不会发生；它更不是**正则化**，不改变损失函数、不惩罚参数，只给单步位移设上限，所以收敛点不变、只改路径上的最大步长。\n\n④ **一个最小例子**：`g = (1.0, 2.0, 2.0)`，`‖g‖ = 3.0`，阈值 `c = 1.5`。按范数裁剪的系数 `s = 1.5/3 = 0.5`，得到 `(0.5, 1.0, 1.0)`，长度正好 1.5，与原方向夹角 0 度。若改成逐分量夹到 `[−1.5, 1.5]`：第一个分量 1.0 本来就合规没动，后两个被压成 1.5，得到 `(1.0, 1.5, 1.5)`，长度 2.3452——超过了阈值 1.5，方向也偏了 5.7682 度。同一个阈值、同一组梯度，一种写法把长度刚好卡住，另一种放出 56% 的超出量、方向也变了。",
+      "tips": [
+        "四件里最容易漏的是「应用位置」：裁剪要夹在 backward 与 step 之间，夹在 step 之后等于没做。",
+        "阈值和 `η` 不是独立旋钮：裁剪常态触发时实际步长就是 `η·c`，两个一起调才不会互相抵消。",
+        "术语一次记清：范数、阈值 `c`、缩放系数 `s`、应用位置——缺任何一件，下一节的式子都写不出来。"
+      ],
+      "pitfalls": [
+        "把它和权重裁剪混为一谈：权重裁剪直接夹参数，会改变模型能表达的函数，不是防爆炸的手段。",
+        "以为它能治梯度消失：`‖g‖` 很小时 `s = 1`，裁剪什么都不做。",
+        "以为裁完就不会炸：`nan` 进了梯度，裁剪只会原样搬运（第 5 节实测 `[nan, nan]`）。"
+      ]
+    },
+    {
+      "title": "按范数还是按值：一乘一夹，方向差 8.1301 度、长度差 31.6 倍",
+      "body": "把梯度记作 `g`、阈值记作 `c`。**按范数裁剪**只做一件事：`s = min(1, c/‖g‖)`，然后 `g ← s·g`。三条性质直接读得出来：长度变成 `min(‖g‖, c)`，永远不会超过 `c`；方向不变，因为乘的是正标量；`‖g‖ ≤ c` 时 `s = 1`，数组一个元素都不动。第三条最容易被忽略：裁剪是「超了才管」的开关，正常步子原样通过，不会像固定步长那样改变优化器的日常行为。长度被卡住之后，单步位移 `‖Δθ‖ = η‖g'‖ ≤ η·c` 就有了硬上界——取 `c = 1.0`、`η = 0.02`，任何一步参数移动的总长度都不超过 0.02，无论这一批样本算出 100 还是 `1e33`，参数都没法被甩飞。这就是它防爆炸的全部原理，一句话：**把这一步的方向留住、长度截断**。\n\n**按值裁剪**是 `g ← clip(g, −c, c)`，逐分量夹。它不保证任何整体上界。下面这块实测：2 维梯度 `(3.0, −4.0)`、`c = 1.0`，按范数裁得到 `(0.6000, −0.8000)`、长度 `1.0000`、与原方向夹角 `0.0000` 度；按值裁得到 `(1.0000, −1.0000)`、长度 `1.4142`、夹角 `8.1301` 度——夹的动作只动了两个分量里的一个，比例就歪了。维度一高更明显：让每个分量都是 3.0（全部超阈值），按值裁后的长度是 `√d`，`d = 2` 时 `1.4142`（1.41 倍）、`d = 8` 时 `2.8284`、`d = 64` 时 `8.0000`、`d = 1000` 时 `31.6228`。你设的上限是 1，实际放行了 31.6 的位移；而按范数裁在这四个维度下都是 `1.0000`。\n\n方向偏差的机理值得说清：按值裁只压超限的那几个分量，没超限的分量原样保留，于是小分量在更新方向里的相对权重被放大——极端情况下梯度完全由被夹的那个分量主导，方向偏得更多。这也解释了为什么按值裁剪在「有离群分量」的稀疏梯度上看起来能防炸，却会把优化轨迹带偏。\n\n两者不是新旧关系，是回答不同问题：要「最陡方向 + 步长硬上界」用范数裁剪，这也是绝大多数框架 `clip_grad_norm` 的语义（上游 API 命名，本机无这些框架无法复核）；要「单个分量不许出现离群值」才用值裁剪。注意最后一行输出：`‖h‖ = 0.5831 < c` 时两种裁剪都返回原数组，比较结果为 `True`——没超阈值时它们都不干活，所以「裁剪把梯度改小了」这种说法只在触发时成立。",
+      "code": "# REAL numpy 2.5.4\n# 同一组梯度、同一个阈值 c=1.0：按范数裁剪 vs 按值裁剪，比较长度与方向\nimport numpy as np\n\ndef ang(a, b):\n    c = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))\n    return float(np.degrees(np.arccos(max(-1.0, min(1.0, c)))))\n\ndef norm_clip(g, c):\n    n = float(np.linalg.norm(g))\n    return g.copy() if n <= c else g * (c / n)\n\ndef value_clip(g, c):\n    return np.clip(g, -c, c)\n\ng = np.array([3.0, -4.0])\nc = 1.0\ngn, gv = norm_clip(g, c), value_clip(g, c)\nprint(\"输入 g=[3.0, -4.0]  ||g||=%.4f  阈值 c=%.1f\" % (np.linalg.norm(g), c))\nprint(\"按范数裁 -> g'=[%.4f, %.4f]  ||g'||=%.4f  与 g 夹角=%.4f 度\" % (gn[0], gn[1], np.linalg.norm(gn), ang(g, gn)))\nprint(\"按值  裁 -> g'=[%.4f, %.4f]  ||g'||=%.4f  与 g 夹角=%.4f 度\" % (gv[0], gv[1], np.linalg.norm(gv), ang(g, gv)))\n\nprint()\nprint(\"d 维、每个分量都是 3.0（都超阈值 c=1）时两种裁剪给出的长度：\")\nprint(\"%-6s %-16s %-12s %s\" % (\"d\", \"按值裁剪后||g||\", \"是 c 的几倍\", \"按范数裁剪后||g||\"))\nfor d in (2, 8, 64, 1000):\n    x = np.full(d, 3.0)\n    v = float(np.linalg.norm(value_clip(x, c)))\n    print(\"%-6d %-16.4f %-12.4f %.4f\" % (d, v, v / c, float(np.linalg.norm(norm_clip(x, c)))))\n\nh = np.array([0.3, -0.5])\nprint()\nprint(\"未超阈值时 h=[0.3, -0.5] ||h||=%.4f : 两者是否恒等 -> norm=%s value=%s\"\n      % (np.linalg.norm(h), np.array_equal(norm_clip(h, c), h), np.array_equal(value_clip(h, c), h)))\n",
+      "codeLang": "python",
+      "tips": [
+        "需要「单步位移不超过 η·c」这条硬保证时只能用范数裁剪；按值裁剪给不了，实测 d=1000 时长度到 31.6228。",
+        "调试时把 `s = min(1, c/‖g‖)` 打印出来：`s` 长期小于 1 说明阈值在常态工作，偶尔小于 1 才是急诊。",
+        "`‖g‖ ≤ c` 时两种裁剪都是恒等映射（实测 `True`），所以「裁剪有没有生效」必须看 `s`，不能凭感觉。"
+      ],
+      "pitfalls": [
+        "以为按值裁剪也限制了整条梯度的长度：d=64、每个分量 3.0 时实测 8.0000，是阈值 1 的 8 倍。",
+        "把 `s` 当学习率来调：`s` 每步都随 `‖g‖` 变，是自适应系数；把它写进优化器超参会得到无法解释的训练曲线。",
+        "先按值夹再按范数缩，两步都做：目标不同、方向已经不可解释，等于在自己的更新式里埋了一个隐藏偏置。"
+      ]
+    },
+    {
+      "title": "阈值定在哪儿：中位数 11.97 与 p99 6.93e+33 之间，扫出的 U 形曲线",
+      "body": "阈值不是拍脑袋定的，它是梯度范数经验分布上的一个点，所以顺序只能是「先量、再扫」。上面那块不带裁剪跑了 26 步，轨迹是：第 0 步 `‖g‖ = 1.4026e+02`、第 4 步 `8.8457`、第 8 步 `2.0950e+02`、第 12 步 `2.7185`、第 16 步 `4.8880`、第 20 步 `3.4242e+01`，第 24 步直接跳到 `9.1223e+33`，第 25 步就变成非有限数。这 26 个数的中位数 `1.1973e+01`、p90 `1.8180e+02`、p99 `6.9329e+33`：中位数和 p99 差 32 个数量级，这才是「爆炸」的形状——整体量级没有慢慢变大，是尾巴极长，一两步就冲出可表示范围。所以阈值该落在「常态量级（10 上下）」与「尖峰（1e33）」之间，而不是贴着任何一个数拍。\n\n扫出来的是一条 U 形曲线（同一份数据、同一个 `η = 0.02`、各跑 200 步）：`c = 0.1` 最终 loss `98.7939`（初始是 `148.64`，两百步只从 148.64 挪到 98.79）；`c = 1.0` 到 `1.1377`；`c = 5.0` 到 `1.88059`；`c = 50` 到 `44.9081`；`c = 500` 到 `9.67846e+08`（前几十步一度降到 `14.2323`，之后被一个 `1e8` 量级的步子打飞，连最小 loss 都留不住）；不开裁剪则在第 25 步变成 `inf`。最优与最差（不含爆炸）差 87 倍，说明阈值这个超参的敏感度和学习率是一个量级，不能随手填。\n\n两端失败的原因完全不同。太小那一端，`‖g‖` 几乎每一步都大于 `c`，缩放系数把每步长度锁死成 `c`，实际步长恒为 `η·c = 0.02 × 0.1 = 0.002`，200 步的总位移不超过 0.4，参数基本没挪窝——此时阈值已经变成「第二个学习率」，调 `c` 和调 `η` 是同一件事。太大那一端，`c` 高过尖峰，裁剪一次都不触发，等于没装；`c = 500` 这种「比中位数大 40 倍」的取值只是把爆炸推迟了几十步。\n\n于是工程流程只有三步：一，跑一段不开裁剪的训练，把每步 `‖g‖` 存下来算中位数与 p99；二，在这段区间里取 3~5 个点各跑一次，比最终 loss；三，选既能放行常态步、又能拦住尖峰的那个，并统计 `s < 1` 的步数占比——接近 100% 说明阈值在当步长上限用，只有几个百分点才说明它在当急诊。前一种情形下调参要连着 `η` 一起动，后一种情形下 `c` 才是独立的安全阈值。",
+      "code": "# REAL numpy 2.5.4\n# 8 层线性网络（64 个 16 维样本，每层 16x16，init 谱范数 1.15，lr=0.02）\n# 先不开裁剪记录梯度范数轨迹，再扫 5 个阈值比最终 loss\nimport numpy as np\nnp.seterr(over=\"ignore\", invalid=\"ignore\")\n\ndef build(seed=0, n=64, d=16, L=8, r=1.15):\n    rng = np.random.default_rng(seed)\n    X = rng.normal(size=(n, d)); w = rng.normal(size=d); y = X @ w\n    Ws = []\n    for _ in range(L):\n        Q, _ = np.linalg.qr(rng.normal(size=(d, d)))\n        Ws.append(r * Q)\n    return X, y, Ws\n\ndef grads(X, y, Ws):\n    hs = [X]\n    for W in Ws:\n        hs.append(hs[-1] @ W)\n    n = X.shape[0]; diff = hs[-1] - y[:, None]\n    loss = float(0.5 * np.sum(diff * diff) / n)\n    dh = diff / n\n    g = [None] * len(Ws)\n    for i in range(len(Ws) - 1, -1, -1):\n        g[i] = hs[i].T @ dh\n        dh = dh @ Ws[i].T\n    return g, loss\n\ndef run(c=None, steps=200, lr=0.02):\n    X, y, Ws = build()\n    norms, losses = [], []\n    with np.errstate(over=\"ignore\", invalid=\"ignore\"):\n        for i in range(steps):\n            g, loss = grads(X, y, Ws)\n            tot = float(np.sqrt(sum(float(np.sum(a * a)) for a in g)))\n            norms.append(tot); losses.append(loss)\n            if not (np.isfinite(tot) and np.isfinite(loss)):\n                return norms, losses, i\n            if c is not None and tot > c:\n                s = c / tot\n                g = [a * s for a in g]\n            Ws = [W - lr * a for W, a in zip(Ws, g)]\n    return norms, losses, steps\n\nprint(\"配置：8 层线性网络，16x16，init 每层谱范数 1.15，lr=0.02\")\nn0, l0, stop = run(None)\nprint(\"[无裁剪] 轨迹（前 %d 步，第 %d 步变成非有限数）：\" % (len(n0), stop))\nfor i in (0, 4, 8, 12, 16, 20, 24):\n    if i < len(n0):\n        print(\"  step %2d  ||g||=%.4e  loss=%.4e\" % (i, n0[i], l0[i]))\narr = np.array([v for v in n0 if np.isfinite(v)])\nprint(\"  中位数=%.4e  p90=%.4e  p99=%.4e  最大=%.4e\" % (np.median(arr), np.percentile(arr, 90), np.percentile(arr, 99), arr.max()))\nprint()\nprint(\"[扫阈值] 每个阈值各跑 200 步\")\nprint(\"%-8s %-8s %-14s %-14s %s\" % (\"c\", \"范数中位\", \"最终 loss\", \"最小 loss\", \"结果\"))\nfor c in (0.1, 1.0, 5.0, 50.0, 500.0):\n    n1, l1, st = run(c)\n    print(\"%-8g %-8.4g %-14.6g %-14.6g %s\" % (c, float(np.median(n1)), l1[-1], min(l1), \"跑满 200 步\" if st == 200 else \"第 %d 步炸\" % st))\nprint(\"%-8s %-8s %-14s %-14s %s\" % (\"无\", \"-\", float(\"inf\"), \"-\", \"第 %d 步炸\" % stop))\n",
+      "codeLang": "python",
+      "tips": [
+        "定阈值前先跑 100~200 步不开裁剪，把 `‖g‖` 存下来算中位数与 p99；没有分布就没有依据，只有感觉。",
+        "扫阈值时固定 `η` 不变，否则两个旋钮一起动，最后说不清是哪一项把 loss 推下去的。",
+        "统计 `s < 1` 的步数占比：接近 100% 是「步长上限」，几个百分点才是「急诊」，两种状态的调参方式完全不同。"
+      ],
+      "pitfalls": [
+        "把阈值取成「比最大值小一点」：本机 p99 是 `6.9329e+33`，取 1e30 依然等于没裁，一个尖峰就打穿。",
+        "以为阈值只影响爆炸、不影响正常训练：`c=0.1` 时最终 loss `98.7939`，`c=1.0` 时 `1.1377`，差 87 倍。",
+        "把一次实验的最优阈值直接搬到别的模型：这个 `1.0` 是 `η=0.02` 加这套初始化共同的结果，换网络必须重测。"
+      ]
+    },
+    {
+      "title": "三个真实错误：阈值 0.001 学不动、裁剪写在更新后、只裁不查根因",
+      "body": "三种错误都不是笔误，而是「以为已经装了保险」的错觉。\n\n**一、阈值取太小**。`c` 落到 0.001 这个量级，200 步后 loss 停在 `1.4808e+02`，初始是 `1.4864e+02`——两百步等于没走。逐级放大：`c = 0.01` → `1.4315e+02`，`c = 0.1` → `9.8794e+01`，`c = 1.0` → `1.1377`。为什么容易犯：`c` 的默认值常被当成「越小越安全」，加上它和 `η` 的量纲是耦合的（常态触发时实际步长就是 `η·c`），小 `c` 看上去只是更保守，实际是把学习率乘了个 0.001。识别特征：裁剪调用次数等于总步数、loss 曲线是一条平线。\n\n**二、位置放错**。裁剪必须作用在「即将用于更新的那份梯度」上。把裁剪写在 `W -= lr·g` 之后，这一轮用掉的是未裁剪的 `g`，裁的是马上会被覆盖的临时量：实测更新前裁跑满 200 步、最终 loss `1.1377e+00`；更新后裁在第 25 步炸成 `inf`，而裁剪函数确实被调用了 25 次——日志上「裁剪一直在工作」，实际效果是零。为什么容易犯：`zero_grad → backward → step` 的顺序错一行不是语法错误，不会报任何异常，只会在某一步突然 `inf`。识别特征：调用次数大于 0，但梯度范数轨迹与不裁剪时逐位相同。\n\n**三、只裁剪不查根因**。爆炸的根因通常在学习率、初始化、数据标准化或某一批异常样本，裁剪只截断这一批数据的位移，根因原封不动。实测：`c = 1.0` 是在初始化谱范数 1.15 上调出来的；把初始化改成 1.6，不裁第 2 步就 `inf`，套用同一个 `c = 1.0` 能跑满 200 步，但最终 loss `2.284456e+02`，是基线 `1.1377` 的 200.80 倍；把 `lr` 从 0.02 改成 0.2，不裁第 3 步 `inf`，加 `c = 1.0` 跑满 200 步得到 `5.3711`，是基线的 4.72 倍。为什么容易犯：裁剪把「崩溃」换成了「能跑但更差」，训练脚本不再报错，也就没人去看那个 4.72 倍。识别特征：`s < 1` 的比例接近 100%，且同一阈值换一套初始化后 loss 差一个数量级。\n\n三种错误的共同点：它们都让「我加了裁剪」变成一句自我安慰，而日志里唯一能揭穿它们的是两个量——裁剪被调用的时机（相对更新）和 `s < 1` 的步数占比。",
+      "codeLang": "python",
+      "tips": [
+        "排查爆炸先看三处：学习率、初始化谱范数、输入有没有标准化；裁剪是兜底，不是修复手段。",
+        "把 `s` 和 `‖g‖` 一起记进日志：调用次数大于 0 但 `‖g‖` 轨迹与不裁剪时完全一致，就是位置错了。",
+        "阈值跨配置不通用：只把初始化谱范数改到 1.6，`c = 1.0` 的最终 loss 就从 `1.1377` 变成 `2.284456e+02`。"
+      ],
+      "pitfalls": [
+        "把裁剪写在 `optimizer.step()` 之后：调用日志正常、梯度轨迹与不裁剪逐位相同，第 25 步照样炸。",
+        "以为加上裁剪就安全了：它把 `inf` 换成 4.72 到 200.80 倍的更差 loss，错误从显式崩溃变成隐式退化。",
+        "照抄默认 `max_norm = 1.0` 不做任何观测：这套网络恰好合适，换一套初始化就是 200 倍差距。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 同一个 8 层线性网络（16x16，init 谱范数 1.15），复现三种真实错误\nimport numpy as np\nnp.seterr(over=\"ignore\", invalid=\"ignore\")\n\ndef build(seed=0, n=64, d=16, L=8, r=1.15):\n    rng = np.random.default_rng(seed)\n    X = rng.normal(size=(n, d)); w = rng.normal(size=d); y = X @ w\n    Ws = []\n    for _ in range(L):\n        Q, _ = np.linalg.qr(rng.normal(size=(d, d)))\n        Ws.append(r * Q)\n    return X, y, Ws\n\ndef grads(X, y, Ws):\n    hs = [X]\n    for W in Ws:\n        hs.append(hs[-1] @ W)\n    n = X.shape[0]; diff = hs[-1] - y[:, None]\n    loss = float(0.5 * np.sum(diff * diff) / n)\n    dh = diff / n\n    g = [None] * len(Ws)\n    for i in range(len(Ws) - 1, -1, -1):\n        g[i] = hs[i].T @ dh\n        dh = dh @ Ws[i].T\n    return g, loss\n\ndef run(lr=0.02, c=1.0, steps=200, mode=\"before\", r=1.15):\n    X, y, Ws = build(r=r)\n    calls = 0\n    with np.errstate(over=\"ignore\", invalid=\"ignore\"):\n        for i in range(steps):\n            g, loss = grads(X, y, Ws)\n            tot = float(np.sqrt(sum(float(np.sum(a * a)) for a in g)))\n            if not (np.isfinite(tot) and np.isfinite(loss)):\n                return i, float(\"inf\"), calls\n            if mode == \"before\":\n                if c is not None and tot > c:\n                    calls += 1\n                    s = c / tot; g = [a * s for a in g]\n                Ws = [W - lr * a for W, a in zip(Ws, g)]\n            else:\n                Ws = [W - lr * a for W, a in zip(Ws, g)]\n                if c is not None and tot > c:\n                    calls += 1\n                    s = c / tot; g = [a * s for a in g]\n    return steps, loss, calls\n\nprint(\"[错误 1] 阈值取太小（lr=0.02，200 步；初始 loss=1.4864e+02）\")\nfor c in (0.001, 0.01, 0.1, 1.0):\n    st, l, calls = run(c=c)\n    print(\"  c=%-7g 最终 loss=%.4e  裁剪调用 %d 次%s\" % (c, l, calls, \"   <- 对照\" if c == 1.0 else \"\"))\nprint()\nprint(\"[错误 2] 裁剪放在参数更新之后（c=1.0）\")\nfor mode, name in ((\"before\", \"更新前裁\"), (\"after\", \"更新后裁\")):\n    st, l, calls = run(c=1.0, mode=mode)\n    print(\"  %s: 跑满 %d 步 最终 loss=%.4e  裁剪调用 %d 次\" % (name, st, l, calls))\nprint()\nprint(\"[错误 3] 只裁剪、不查根因（c=1.0 是在 r=1.15 上调出来的）\")\nbase = run(c=1.0)[1]\nfor tag, kw in ((\"基线 r=1.15 lr=0.02\", dict(lr=0.02, c=1.0)),\n                (\"初始化改 r=1.6，不裁\", dict(r=1.6, c=None)),\n                (\"初始化改 r=1.6，c=1\", dict(r=1.6, c=1.0)),\n                (\"lr 改成 0.2，不裁\", dict(lr=0.2, c=None)),\n                (\"lr 改成 0.2，c=1\", dict(lr=0.2, c=1.0))):\n    st, l, calls = run(**kw)\n    print(\"  %-22s 跑满 %3d 步 最终 loss=%.6e  是基线(1.1377)的 %.2f 倍\" % (tag, st, l, l / base))\n"
+    },
+    {
+      "title": "工程实现：1e200 让 np.linalg.norm 溢出成 inf，全局与逐张量差 sqrt(k) 倍",
+      "body": "两个坑都出在实现而不是概念上。\n\n**坑一：范数自己会溢出**。常规写法 `sqrt(sum(g*g))`，分量到 `1e200` 时平方是 `1e400`，直接溢出成 `inf`：`np.linalg.norm([1e200, 1e200])` 返回 `inf`，系数 `c/‖g‖` 变成 `0.0`，裁剪后 `g' = [0.0000, 0.0000]`、长度 `0.0000`——这一步的更新量是零。它的症状很难认：不报错、不出现 `nan`、loss 曲线只是慢慢变平，最像「学习率太小」。稳妥写法是先把梯度除以最大绝对值再求范数、最后乘回去：范数 `1.414214e+200`、系数 `7.071068e-201`、裁剪后 `[0.7071, 0.7071]`、长度 `1.0000`，方向与原梯度一致。主流框架内部也做这层缩放（上游实现，本机无这些框架无法复核）。\n\n**坑二：`nan` 和 `inf` 不是一回事**。`inf` 能被系数 0 压成有限的 0（虽然这一步白走），`nan` 不行：范数是 `nan`、系数 `c/nan = nan`、乘完还是 `[nan, nan]`。所以裁剪前要先 `np.isfinite(g).all()`，NaN 一旦进了梯度，裁剪只会原样搬运，得回到源头查它从哪来（损失里出现 `log(0)`、除零、`0/0` 的归一化）。\n\n**坑三（其实是选择）：全局范数还是逐张量**。三个张量长度 30、40、10，拼接后 `50.9902`，`c = 1.0`。全局裁剪对所有梯度用同一个系数，结果总长 `1.0000`、与整体梯度夹角 `0.0000` 度；逐张量裁剪把每个张量各自压到 1，结果总长 `1.7321`（正好 `sqrt(3)`）、夹角 `25.0658` 度——既超了阈值，又改了方向。k 个张量每个都超阈值时，逐张量裁剪的总长是 `sqrt(k)`：k=2 → `1.4142`、k=4 → `2.0000`、k=8 → `2.8284`。想让「阈值」真的等于总步长上界，只能拼成一条向量算全局范数。\n\n调用顺序也要钉死：`zero_grad → backward → clip → step`。裁剪夹在 backward 与 step 之间，夹的是 step 真正要用的那份梯度；放到 step 后面就是上一节第二种错误，日志里调用次数正常、效果为零。",
+      "codeLang": "python",
+      "tips": [
+        "自己实现全局裁剪时用「先除最大绝对值再求范数」：`np.linalg.norm([1e200, 1e200])` 返回 `inf`，系数直接归零。",
+        "裁剪前先 `np.isfinite(g).all()`：`inf` 会被压成 0（本步白走），`nan` 会原样扩散到整条梯度。",
+        "多参数一定拼成一条向量算全局范数：逐张量裁剪的总长最大是 `sqrt(k)` 倍，k=8 时 `2.8284`。"
+      ],
+      "pitfalls": [
+        "以为范数一定算得出来：`[1e200, 1e200]` 的 `np.linalg.norm` 是 `inf`、系数 `0.0`、梯度被静默清零，症状像学习率太小。",
+        "用逐张量裁剪代替全局裁剪：三个张量时总长 `1.7321`、方向偏 `25.0658` 度，阈值变成了「每个张量的上限」。",
+        "指望裁剪能救 `nan`：`c/nan = nan`，裁完还是 `[nan, nan]`，只能回源头查 `log(0)`、除零或异常样本。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 1) 分量到 1e200 时 np.linalg.norm 溢出成 inf，系数归零 -> 整条梯度被清零\n# 2) 多张量：全局范数裁剪 vs 逐张量裁剪，总范数差 sqrt(k) 倍\nimport numpy as np\nnp.seterr(over=\"ignore\", invalid=\"ignore\")\n\ndef stable_norm(v):\n    m = float(np.max(np.abs(v)))\n    if m == 0.0 or not np.isfinite(m):\n        return m\n    return m * float(np.linalg.norm(v / m))\n\ng = np.array([1e200, 1e200])\nc = 1.0\nn1 = float(np.linalg.norm(g))\nprint(\"g=[1e200, 1e200]，阈值 c=1.0\")\nprint(\"  np.linalg.norm(g)      -> %s\" % (\"inf（分量一平方就溢出）\" if not np.isfinite(n1) else \"%.4e\" % n1))\nprint(\"  缩放系数 c/norm        -> %s\" % (\"0.0\" if not np.isfinite(n1) else \"%.3e\" % (c / n1)))\ngp = g * (c / n1) if np.isfinite(n1) else g * 0.0\nprint(\"  裁剪后 g'              -> [%.4f, %.4f]  ||g'||=%.4f  （梯度被清零，本步白走）\" % (gp[0], gp[1], np.linalg.norm(gp)))\nn2 = stable_norm(g)\ns2 = c / n2\nprint(\"  先除最大绝对值再求范数 -> %.6e  系数 %.6e\" % (n2, s2))\nprint(\"  裁剪后 g'              -> [%.4f, %.4f]  ||g'||=%.4f\" % (g[0] * s2, g[1] * s2, np.linalg.norm(g * s2)))\n\ngn = np.array([np.nan, 1.0])\nnn = float(np.linalg.norm(gn))\nsn = c / nn\nprint(\"  梯度里已经是 nan 时   -> 范数 %s，系数 %s，裁剪后 %s（裁不掉）\" % (nn, sn, gn * sn))\n\ndef unit(k, seed):\n    rng = np.random.default_rng(seed)\n    v = rng.normal(size=k)\n    return v / np.linalg.norm(v)\n\ndef ang(a, b):\n    cos = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))\n    return float(np.degrees(np.arccos(max(-1.0, min(1.0, cos)))))\n\nG = [30.0 * unit(3, 1), 40.0 * unit(5, 2), 10.0 * unit(4, 3)]\nflat = np.concatenate(G)\nprint()\nprint(\"三个张量：||g1||=30 ||g2||=40 ||g3||=10，拼接后 ||g||=%.4f，c=1.0\" % np.linalg.norm(flat))\nsg = c / np.linalg.norm(flat)\ng_global = flat * sg\ng_pert = np.concatenate([x * (c / np.linalg.norm(x)) for x in G])\nprint(\"  全局范数裁剪 -> ||g'||=%.4f  与整体梯度夹角=%.4f 度\" % (np.linalg.norm(g_global), ang(flat, g_global)))\nprint(\"  逐张量裁剪   -> ||g'||=%.4f（sqrt(3)=%.4f）  夹角=%.4f 度\"\n      % (np.linalg.norm(g_pert), np.sqrt(3.0), ang(flat, g_pert)))\nprint(\"  k 个张量每个都超阈值时，逐张量裁剪后的总范数：\", end=\"\")\nfor k in (2, 4, 8):\n    print(\" k=%d->%.4f\" % (k, np.sqrt(k)), end=\"\")\nprint()\n"
+    }
+  ]
+}

@@ -1,0 +1,81 @@
+{
+  "kp_id": "D6.19.2.001",
+  "sections": [
+    {
+      "title": "概念：CLIP 零样本分类 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：常规图像分类器每类要几百上千张标注图，新增一个类别就得重新收集数据、重训分类头、再部署一轮。CLIP 零样本分类把「新增类别」从一次训练换成一行文字：不训练、不改任何权重，给定一张图和一份候选类名清单，直接输出每个类名的分数并取最大。判据很硬：换一批模型从没为它们训练过分类头的类名，程序仍然能给出 top-1；如果没有一个图像与文本共享的向量空间，这件事只能退化成「为新类别重训一个头」，也就没有零样本可言。\n\n② **最小构成**：四个部件，外加一份运行时输入。1）**图像编码器**：ViT 或 ResNet，把一张图压成一个 d 维向量，CLIP 公开权重是 d = 512。2）**文本编码器**：Transformer，把一句话编码到同一个 512 维空间；两个编码器分开训练，只在向量空间里对齐，不共享中间层。3）**提示模板**（prompt template）：一段带空位的句子，比如 `a photo of a {}`，把裸类名 `cat` 补成 `a photo of a cat` 再送进文本编码器。4）**打分器**：图像向量与每个文本向量都归一化后点积，得到余弦相似度，C 个类名得到 C 个分数，argmax 就是预测；要置信度再套一层 softmax。那份运行时输入是**类别清单**——它不在权重里，改清单不用重训，这是零样本与普通分类器最实际的差别。\n\n③ **边界**：与**监督微调**不同，零样本一个参数都不更新；与**开放词表检测**不同，这里是在给定清单里做单选题，不能在图上报出「这里有个清单外的物体」；与**图文检索**不同，检索输出排序列表，分类取最大那个并且通常要给出概率；与 **few-shot 线性探针**不同，后者每类还要几张标注图去训练一个头，零样本一张都不要。还有一条最容易含糊：CLIP 的「零」是相对下游任务说的——它在 4 亿图文对上预训练过，这些图并不是「没见过」，只是没有为你的类别训练过分类头。\n\n④ **一个最小例子**：候选 8 个类名、480 张构造图（d = 32，第 2 节会跑）。每张图与 8 个文本向量算余弦，取最大那个；全部 480 × 8 = 3840 个分数里最大的是 0.8613，对应正确类。同一批图只把模板从 `{}` 换成 `a photo of a {}`，54 张（11.25%）的答案变了，top-1 从 0.8771 升到 0.9563。整个流程是两次前向加一次矩阵乘法：没有梯度、没有训练、没有新参数。",
+      "tips": [
+        "判断一段代码是不是零样本：看它有没有为候选类别更新任何参数。只做前向和 argmax 才是零样本。",
+        "类别清单是运行时输入，把它和权重分开管理：加类只要改清单，不要动模型。",
+        "CLIP 的两个编码器输出必须同一维度，否则点积根本算不出来——这是「对齐」在工程上的最低要求。"
+      ],
+      "pitfalls": [
+        "把「没训练过分类头」说成「模型没见过这些图」：预训练见过海量图，零样本指的是没有为下游类别做监督训练。",
+        "以为零样本可以不给候选清单：没有清单就没有 argmax，那不是分类，是检索或检测。"
+      ]
+    },
+    {
+      "title": "提示模板：把类别名写成一句话，为什么 top-1 会变",
+      "body": "文本编码器是在自然句子上训练的，裸类名 `cat` 只是一个词，和预训练时见到的 `a photo of a cat` 不在同一个分布里。模板做的就是把这个空位补成一句完整的摄影描述，让文本向量落回真实照片所在的区域。这一步不改模型、不加参数，却改变向量位置，也就改变相似度排序。\n\n措辞通过两条渠道起作用。第一条是**词义消歧**：`crane` 既是起重机也是鹤，裸词编码出来是多义词的平均方向，加上 `a photo of a` 之后语境把方向拉向其中一支。第二条是**模态与风格**：`a photo of a {}` 说的是照片，`a sketch of a {}` 说的是素描，`a close-up photo of a {}` 说的是特写；图像向量本来就带着拍摄风格。更关键的是，模板词与类别词在同一个 Transformer 里做注意力，**同一句模板对不同类别的位移量不一样**：这一节用每个类一个耦合系数 alpha_c（0.2~1.4）把这件事建模出来，它只是构造输入，不是从 CLIP 量出来的。\n\n实测（480 张构造图、8 类）：裸类名 `{}` 的 top-1 是 **0.8771**；`a photo of a {}` 是 **0.9563**，高 7.92 个百分点；`a close-up photo of a {}` 是 0.9437；`a photo of the {}` 是 0.9479。两种模板之间，480 张图里有 **54 张（11.25%）答案不同**——模板不是只改措辞，它在改判据。正确类的平均余弦只有 0.6803，top-1 与 top-2 的平均间隔 0.1821、10% 分位 0.0547，说明决定答案的常常是那点间隔。\n\n模板集成也不是自动加分项。把三个照片系模板分别编码、归一化、平均再归一化，得 **0.9542**，比最好的单模板 0.9563 还低 0.21 个百分点；四个模板（含裸类名）全平均是 0.9563，与最好单模板持平。原因是平均会稀释掉好模板的方向，集成值不值得，要在验证集上量。真实 CLIP 论文用几十个模板集成报告过约一个百分点的提升（上游数据，本机无 CLIP 权重与 GPU，无法复核）。\n\n最后交代证据强度：本节所有向量都是 numpy 构造的（M 级），alpha_c 与偏移幅度是设定的输入，所以只能验证「模板改变向量、进而改变 top-1」这个方向，不能把 0.9563 当成 CLIP 在某个真实数据集上的精度。",
+      "tips": [
+        "先用领域里最朴素的一句：照片任务用 `a photo of a {}`，本节构造实验里它比裸类名高 7.92 个百分点。",
+        "集成前先对每个模板向量归一化再平均，否则模长大的模板会独占结果。",
+        "模板只在验证集上选；测试集只跑一次，否则报出的数字带着选择偏差。"
+      ],
+      "pitfalls": [
+        "以为模板只影响措辞不影响结果：480 张图里有 54 张（11.25%）答案被模板改掉。",
+        "以为模板集成一定更好：三个照片系模板平均是 0.9542，低于最好单模板的 0.9563。",
+        "给不同类别配不同模板：分数不再同尺度，第 5 节实测 top-1 掉到 0.8083。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 构造向量: numpy 合成 CLIP 双塔输出, 验证模板对 top-1 的影响\n# 真实 CLIP 权重需 GPU, 本机无 torch/GPU, 上游精度无法复核\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nD, C, PER = 32, 8, 60\n\ncommon = rng.normal(size=D); common /= np.linalg.norm(common)\nP = []\nfor _ in range(C):\n    g = rng.normal(size=D); g /= np.linalg.norm(g)\n    P.append((common + g) / np.linalg.norm(common + g))\nP = np.array(P)\nu = rng.normal(size=D); u -= P.T @ (P @ u); u /= np.linalg.norm(u)\ns = rng.normal(size=D); s /= np.linalg.norm(s)\nalpha = rng.uniform(0.2, 1.4, size=C)\n\nI = []\nfor c in range(C):\n    z = P[c] + 0.45 * u + rng.normal(size=(PER, D)) / np.sqrt(D)\n    I.append(z / np.linalg.norm(z, axis=1, keepdims=True))\nI = np.vstack(I)\ny = np.repeat(np.arange(C), PER)\n\ndef tmpl(kind):\n    T = []\n    for c in range(C):\n        if kind == \"bare\":\n            v = P[c] + 0.90 * alpha[c] * s\n        elif kind == \"photo\":\n            v = P[c] + 0.45 * alpha[c] * u\n        elif kind == \"close\":\n            v = P[c] + 0.45 * alpha[c] * u + 0.50 * alpha[c] * s\n        else:\n            v = P[c] + 0.45 * alpha[c] * u + 0.10 * rng.normal(size=D) / np.sqrt(D)\n        T.append(v / np.linalg.norm(v))\n    return np.array(T)\n\nT0, T1, T2, T3 = tmpl(\"bare\"), tmpl(\"photo\"), tmpl(\"close\"), tmpl(\"photo_the\")\nE3 = np.mean([T1, T2, T3], axis=0); E3 /= np.linalg.norm(E3, axis=1, keepdims=True)\nE4 = np.mean([T0, T1, T2, T3], axis=0); E4 /= np.linalg.norm(E4, axis=1, keepdims=True)\n\nfor name, T in [(\"{}\", T0), (\"a photo of a {}\", T1), (\"a close-up photo of a {}\", T2),\n                (\"a photo of the {}\", T3), (\"ensemble photo x3\", E3), (\"ensemble all x4\", E4)]:\n    print(f\"template {name!r:34s} top1={float(((I @ T.T).argmax(1) == y).mean()):.4f}\")\n\npr0 = (I @ T0.T).argmax(1)\npr1 = (I @ T1.T).argmax(1)\nflip = int((pr0 != pr1).sum())\nprint(f\"bare vs photo differ: {flip}/{len(y)} = {flip/len(y):.4f}\")\nS = I @ T1.T\nsrt = np.sort(S, 1)\nprint(f\"margin(photo) mean={np.mean(srt[:, -1] - srt[:, -2]):.4f} p10={np.percentile(srt[:, -1] - srt[:, -2], 10):.4f}\")\nprint(f\"mean cos correct={S[np.arange(len(y)), y].mean():.4f}\")",
+      "codeLang": "python"
+    },
+    {
+      "title": "相似度矩阵：归一化、logit 温度与 margin",
+      "body": "把一批图和一个类别清单放在一起，零样本分类就是一次矩阵乘法。N 张图的图像向量堆成 I（N × d），C 个类名的文本向量堆成 T（C × d），分数矩阵 S = I @ T.T 形状是 N × C，第 n 行第 c 列就是第 n 张图与第 c 个类名的相似度。本节的构造实验里 480 张图、8 个类名，S 是 **480 × 8** 的 float64 矩阵，共 3840 个分数。\n\n归一化之后点积就是余弦。这批分数的取值范围是 **-0.1716 到 0.8613**，正确类的平均余弦 0.6803：余弦 0.68 听起来不高，但在 8 个类名里已经足够赢。判定看每一行的 argmax；top-1 与 top-2 的差是 **margin**（间隔），这批数据上均值 0.1821、10% 分位 0.0547、最小值 0.0027，有 **18/480（3.75%）** 的样本 margin 小于 0.02——这些就是「两个类名都说得通」的样本，模板、噪声、阈值稍有变化就会翻。\n\n归一化要讲清一个容易误解的点：**对单张图来说，把整行图像向量同时乘一个常数不改变 argmax**，因为排序只由行内相对大小决定。真正让分数失真的是「不同类名的文本向量模长不同」——类 7 的文本模长是类 0 的 3 倍多时，点积会把票投给模长大的类（第 5 节错误一：0.9563 掉到 0.6021）。所以归一化的作用有两层：让类与类在同一尺度上比（否则文本模长直接进分数），以及让分数成为可跨样本比较的余弦（否则 softmax 与阈值都不可用）。\n\n分数还不等于概率。CLIP 训练时有一个可学习的温度，推理时 `logits = 100 * S`（公开实现里 logit_scale 取 exp 后约 100），再 softmax。本节实测：温度尺度取 1 时，最大概率均值只有 **0.1667**（8 类均匀是 0.125）；取 10 时升到 0.6868；取 100 时是 **0.9874**，96.04% 的样本最大概率超过 0.9。同一批分数，只改一个乘数，置信度就从「几乎均匀」变成「非常笃定」。所以裸余弦不能当概率报，也不能拿不同实现的分数直接比。",
+      "tips": [
+        "把归一化写成一个函数，图像侧和文本侧都调用它，避免只归一化一边。",
+        "调试时打印 S 的形状与 top-2 margin，比只盯准确率更快定位问题样本。",
+        "置信度要乘温度再 softmax；裸余弦 0.68 在 8 类里其实已经很笃定。"
+      ],
+      "pitfalls": [
+        "以为「整行乘常数会改变 argmax」：不会；真正致命的是类名文本向量之间的模长差异。",
+        "把 softmax 概率跨清单比较：换一份候选清单，同一个概率的含义就变了。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 构造向量: 与上一节同一种子、同一构造, 演示 S = I @ T.T 与 logit 温度\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nD, C, PER = 32, 8, 60\ncommon = rng.normal(size=D); common /= np.linalg.norm(common)\nP = []\nfor _ in range(C):\n    g = rng.normal(size=D); g /= np.linalg.norm(g)\n    P.append((common + g) / np.linalg.norm(common + g))\nP = np.array(P)\nu = rng.normal(size=D); u -= P.T @ (P @ u); u /= np.linalg.norm(u)\ns = rng.normal(size=D); s /= np.linalg.norm(s)\nalpha = rng.uniform(0.2, 1.4, size=C)\n\nI = []\nfor c in range(C):\n    z = P[c] + 0.45 * u + rng.normal(size=(PER, D)) / np.sqrt(D)\n    I.append(z / np.linalg.norm(z, axis=1, keepdims=True))\nI = np.vstack(I)\ny = np.repeat(np.arange(C), PER)\n\nT = np.array([P[c] + 0.45 * alpha[c] * u for c in range(C)])\nT /= np.linalg.norm(T, axis=1, keepdims=True)\n\nS = I @ T.T\npred = S.argmax(1)\nprint(f\"S shape={S.shape} dtype={S.dtype}  top1={(pred == y).mean():.4f}\")\nprint(f\"cos min={S.min():.4f} max={S.max():.4f}\")\n\nsrt = np.sort(S, 1)\nmargin = srt[:, -1] - srt[:, -2]\nprint(f\"margin mean={margin.mean():.4f} p10={np.percentile(margin, 10):.4f} min={margin.min():.4f}\")\nprint(f\"margin<0.02: {(margin < 0.02).sum()}/{len(y)} = {(margin < 0.02).mean():.4f}\")\n\ndef maxprob(scale):\n    z = np.exp(scale * (S - S.max(1, keepdims=True)))\n    z /= z.sum(1, keepdims=True)\n    return z.max(1)\n\nfor sc in (1.0, 10.0, 100.0):\n    mp = maxprob(sc)\n    print(f\"softmax(scale={sc:5.1f}) maxprob mean={mp.mean():.4f} frac>0.9={(mp > 0.9).mean():.4f}\")",
+      "codeLang": "python"
+    },
+    {
+      "title": "零样本的边界：细粒度、抽象类别与分布外图片",
+      "body": "零样本不是万能分类器，它的失效方式很具体，而且能用同一种几何语言说清：文本向量和图像向量在 32 维球面上的夹角决定一切。\n\n第一类是**细粒度**。两个类原型夹角很小时，图像侧同样的噪声就能把 argmax 推过去。构造实验里给两个类原型余弦 **0.99**、图像噪声 sigma = 0.70，二分类准确率只有 **0.7017**；把同一噪声加到余弦 0.20 的粗粒度对上，准确率是 **1.0000**。同样的模型、同样的噪声，只因为类别在向量空间里挨得近，准确率差了近 30 个百分点。这不是代码写错了，是类别本身可分性差。\n\n第二类是**抽象类别**。`beauty`、`justice` 没有稳定视觉原型，文本向量落在多义区域。把它建模成两种视觉模式（花与脸）的平均方向后，文本与每种模式的余弦都是 **0.7071**，图像与文本的平均余弦是 **0.6673**；而具体类别（花）的同一指标是 **0.9452**。抽象类不是「分数低所以错」，而是它的分数离任何具体模式都远、离别的类名反而可能更近：一旦清单里同时出现 `beauty` 和 `flower`，同一张图会被 `flower` 抢走。工程上的结论是：类名要尽量落到可拍摄的具体物体上。\n\n第三类是**分布外图片**。草图、X 光片、夜视、显微图，图像向量落在预训练分布之外。构造实验用与所有类原型正交的随机方向造了 240 张「什么都不是」的图：它们与 8 个类名的最大余弦平均只有 **0.2684**，可 softmax（×100）后的最大概率均值是 **0.9448**，**89.17%** 的图最大概率超过 0.8。闭集 argmax 没有「以上都不是」这个选项，分数低也会被 softmax 放大成高置信。要拒识只能自己加绝对分数或 margin 阈值，而阈值必须用带「无类别」样本的验证集定，不能拍脑袋。\n\n还有一条统计上的边界：评测清单如果和预训练数据高度重合，报出来的数字会偏高；清单越冷门、越细，越接近真实泛化能力。看到「零样本 76%」先问清单是什么、与训练集有没有重叠——这类真实 CLIP 的数字属于上游数据，本机无权重与 GPU，无法复核。",
+      "tips": [
+        "上线前先看 margin 分布，统计有多少样本落在两可区间，再决定要不要人工复核。",
+        "做细粒度任务先算类名两两余弦，夹角最小的那几对就是准确率的主要流失点。",
+        "报零样本准确率必须附类别清单与评测集来源，否则数字不可比。"
+      ],
+      "pitfalls": [
+        "把抽象类别的分数当语义理解：它只是方向接近，不是概念判断。",
+        "认为 softmax 高分等于可信：与类原型正交的「废图」也有 89.17% 超过 0.8。",
+        "在干净测试集上估阈值：没有「无类别」样本，阈值一定偏松。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 构造向量: 三个边界实验(细粒度/抽象/分布外), 数字是构造数据的结果\nimport numpy as np\n\nrng = np.random.default_rng(7)\nD, N = 32, 300\n\ndef unit(v):\n    return v / np.linalg.norm(v)\n\ndef orth(v, basis):\n    for b in basis:\n        v = v - (v @ b) * b\n    return unit(v)\n\np0 = unit(rng.normal(size=D))\ng1 = orth(rng.normal(size=D), [p0])\ng2 = orth(rng.normal(size=D), [p0])\n\ndef binary_acc(p_a, p_b, sigma):\n    xa = p_a + sigma * rng.normal(size=(N, D)) / np.sqrt(D)\n    xb = p_b + sigma * rng.normal(size=(N, D)) / np.sqrt(D)\n    xa /= np.linalg.norm(xa, axis=1, keepdims=True)\n    xb /= np.linalg.norm(xb, axis=1, keepdims=True)\n    ca = np.concatenate([xa, xb]) @ np.array([p_a, p_b]).T\n    lab = np.repeat([0, 1], N)\n    return float((ca.argmax(1) == lab).mean())\n\np_fine = unit(0.99 * p0 + np.sqrt(1 - 0.99 ** 2) * g1)\np_coarse = unit(0.20 * p0 + np.sqrt(1 - 0.04) * g2)\nprint(f\"[A] fine  pair cos={p_fine @ p0:.4f} sigma=0.70 acc={binary_acc(p0, p_fine, 0.70):.4f}\")\nprint(f\"[A] coarse pair cos={p_coarse @ p0:.4f} sigma=0.70 acc={binary_acc(p0, p_coarse, 0.70):.4f}\")\n\np_flower = unit(rng.normal(size=D))\np_face = orth(rng.normal(size=D), [p_flower])\nt_abstract = unit(p_flower + p_face)\nxf = p_flower + 0.35 * rng.normal(size=(N, D)) / np.sqrt(D)\nxf /= np.linalg.norm(xf, axis=1, keepdims=True)\nxff = p_face + 0.35 * rng.normal(size=(N, D)) / np.sqrt(D)\nxff /= np.linalg.norm(xff, axis=1, keepdims=True)\nprint(f\"[B] abstract text cos(flower)={t_abstract @ p_flower:.4f} cos(face)={t_abstract @ p_face:.4f}\")\nprint(f\"[B] mean img-text cos: abstract={((xf @ t_abstract).mean() + (xff @ t_abstract).mean()) / 2:.4f} concrete={(xf @ p_flower).mean():.4f}\")\n\nbasis = [p_flower, p_face, p0, p_coarse]\nxo = []\nfor _ in range(240):\n    v = rng.normal(size=D)\n    for b in basis:\n        v = v - (v @ b) * b\n    xo.append(unit(v))\nxo = np.array(xo)\nT8 = []\nfor _ in range(8):\n    v = rng.normal(size=D)\n    for b in basis:\n        v = v - (v @ b) * b\n    T8.append(unit(v))\nT8 = np.array(T8)\nSo = xo @ T8.T\npo = np.exp(100 * (So - So.max(1, keepdims=True)))\npo /= po.sum(1, keepdims=True)\nmp = po.max(1)\nprint(f\"[C] OOD: mean max cos={So.max(1).mean():.4f} softmax100 maxprob mean={mp.mean():.4f} frac>0.8={(mp > 0.8).mean():.4f}\")",
+      "codeLang": "python"
+    },
+    {
+      "title": "三个真实错误：不归一化、每类不同模板、拿测试集挑模板",
+      "body": "第一个错误是**文本侧忘了归一化**。代码里直接 `logits = image_feats @ text_feats.T`，跑得通、不报错，但不同类名的向量模长不同，分数被模长而不是语义决定。构造实验给 8 个类名的模长从 0.6 到 2.0，top-1 从 **0.9563 掉到 0.6021**；预测分布明显偏向模长最大的类 7（占 **27.08%**，真实占比 12.5%），模长最小的类 0 一次都没被选中（**0.00%**）。它难发现，是因为代码不报错、小样本上「看起来也还行」，只有把归一化前后并排跑一次才看得出来。\n\n第二个错误是**每个类别用不同模板**。有人第一个类写 `a photo of a dog`，第二个类图省事写 `cat`，第三个写 `a picture of a car`，三个文本向量落在不同区域，分数不在同一尺度上。构造实验让类 0 用照片模板、其余 7 个类用裸类名：top-1 是 **0.8083**，类 0 被预测的比例升到 **24.58%**（真实 12.5%），接近翻倍；作为对照，全部用照片模板是 0.9563、全部用裸类名是 0.8771。混合模板的成绩比两种统一模板都差，因为它同时引入了两种偏差。\n\n第三个错误是**在测试集上挑模板、再把同一批数据的准确率当零样本性能**。构造实验造了 24 个几乎等效的模板，在 80 张的「测试集」上挑出最好的那个：**0.9875**；同一个模板在 3000 张留出图上是 **0.9657**，24 个模板在留出集上的平均是 0.9643。也就是说，报告里的 0.9875 里有 **2.18 个百分点**是挑出来的，不是模板本身的能力。正确流程是验证集选模板与阈值、测试集只跑一次。\n\n还有一层更常见的混淆：把零样本准确率直接和同数据集上的监督模型比。两者的类别清单、训练数据、评测协议都不同，零样本的「80%」和有监督的「80%」不是同一个量；零样本的可比对象是同一份清单、同一份评测集上的其他零样本方法。本节所有数字仍是构造向量（M 级）的结果，方向可信、绝对值不可外推到真实 CLIP。",
+      "tips": [
+        "归一化独立成函数，图像和文本都过一遍；对照实验一定要跑「不归一化」这一档。",
+        "模板作为全局配置，代码里禁止出现按类别分支选模板的写法。",
+        "模板与阈值只在验证集上选，测试集结果只报一次。"
+      ],
+      "pitfalls": [
+        "不归一化也能跑出「像样」的准确率，于是没人发现分数尺度错了。",
+        "在同一批数据上挑模板再报准确率：80 张挑出的 0.9875，留出集只有 0.9657。",
+        "把零样本准确率和同数据集上的监督模型直接对比：训练数据与评测协议都不同。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 构造向量: 三个真实错误(不归一化 / 每类不同模板 / 在测试集上挑模板)\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nD, C, PER = 32, 8, 60\n\ncommon = rng.normal(size=D); common /= np.linalg.norm(common)\nP = []\nfor _ in range(C):\n    g = rng.normal(size=D); g /= np.linalg.norm(g)\n    P.append((common + g) / np.linalg.norm(common + g))\nP = np.array(P)\nu = rng.normal(size=D); u -= P.T @ (P @ u); u /= np.linalg.norm(u)\ns = rng.normal(size=D); s /= np.linalg.norm(s)\nalpha = rng.uniform(0.2, 1.4, size=C)\n\nZ = []\nfor c in range(C):\n    Z.append(P[c] + 0.45 * u + rng.normal(size=(PER, D)) / np.sqrt(D))\nZ = np.vstack(Z)\nIn = Z / np.linalg.norm(Z, axis=1, keepdims=True)\ny = np.repeat(np.arange(C), PER)\n\ndef tmpl(kind):\n    T = []\n    for c in range(C):\n        if kind == \"bare\":\n            v = P[c] + 0.90 * alpha[c] * s\n        else:\n            v = P[c] + 0.45 * alpha[c] * u\n        T.append(v / np.linalg.norm(v))\n    return np.array(T)\n\nTp, Tb = tmpl(\"photo\"), tmpl(\"bare\")\n\n# [1] 文本侧不归一化: 不同类名的向量模长不同, 分数被模长而不是语义决定\ntn = np.array([0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0])\nT_raw = Tp * tn[:, None]\npr_raw = (In @ T_raw.T).argmax(1)\nprint(f\"[1] no-normalize top1={float((pr_raw == y).mean()):.4f}  class7 share={np.mean(pr_raw == 7):.4f}  class0 share={np.mean(pr_raw == 0):.4f} (true {1/C:.4f})\")\nprint(f\"[1] cosine       top1={float(((In @ Tp.T).argmax(1) == y).mean()):.4f}\")\n\n# [2] 类别 0 用 photo 模板, 其余用裸类名\nTmix = Tp.copy()\nTmix[1:] = Tb[1:]\npm = (In @ Tmix.T).argmax(1)\nprint(f\"[2] mixed-template top1={float((pm == y).mean()):.4f}  class0 share={np.mean(pm == 0):.4f} (true {1/C:.4f})\")\nprint(f\"[2] all-photo top1={float(((In @ Tp.T).argmax(1) == y).mean()):.4f}  all-bare top1={float(((In @ Tb.T).argmax(1) == y).mean()):.4f}\")\n\n# [3] 24 个几乎等效的模板: 先在小测试集上挑最好的, 再看它在留出集上的真实成绩\nr = np.random.default_rng(31)\ncands = []\nfor _ in range(24):\n    T = []\n    for c in range(C):\n        v = P[c] + 0.45 * alpha[c] * u + 0.05 * r.normal(size=D) / np.sqrt(D)\n        T.append(v / np.linalg.norm(v))\n    cands.append(np.array(T))\n\ndef make_set(n_per):\n    z = []\n    for c in range(C):\n        zc = P[c] + 0.45 * u + r.normal(size=(n_per, D)) / np.sqrt(D)\n        z.append(zc / np.linalg.norm(zc, axis=1, keepdims=True))\n    return np.vstack(z), np.repeat(np.arange(C), n_per)\n\nXs, ys = make_set(10)\nXh, yh = make_set(375)\nsel = np.array([float(((Xs @ T.T).argmax(1) == ys).mean()) for T in cands])\nbest = int(sel.argmax())\nheld = np.array([float(((Xh @ T.T).argmax(1) == yh).mean()) for T in cands])\nprint(f\"[3] selection set ({len(ys)} imgs) best={sel[best]:.4f} template#{best}\")\nprint(f\"[3] same template on {len(yh)} held-out: {held[best]:.4f}  mean of 24: {held.mean():.4f}\")\nprint(f\"[3] optimistic gap = {sel[best] - held[best]:+.4f}\")",
+      "codeLang": "python"
+    }
+  ]
+}

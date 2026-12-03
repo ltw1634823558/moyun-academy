@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.22.18.001",
+  "sections": [
+    {
+      "title": "概念：量化对推理的影响 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：量化在推理里从来不是「存得小一点」，而是一次三方向的交换——显存与带宽下降、吞吐上升、精度下降。没有这张账，两类事故都无法提前判定。容量事故：一个 7e9 参数的模型，fp16 权重 13.04 GiB，一张 24 GiB 的卡放完权重只剩约 11 GiB，而 32k 上下文的 KV 缓存要 16.00 GiB，直接 OOM；权重存成 int8 后是 6.52 GiB，KV 也存 int8 后是 8.00 GiB，加起来 14.52 GiB 才放得下。精度事故：同一份模型用 int4 逐张量量化，32 层叠下来输出相对误差 157.40%、top-1 一致率只剩 7.0%，可显存与 tok/s 两条曲线都很漂亮。前者是「放不放得下」，后者是「放得下但答不对」，两者都只能用字节数、时间、任务指标这三笔账来判定，而不是靠「量化是常用优化」这种印象。\n\n② **最小构成**：四件东西，每件管一件事。**量化对象**决定省的字节在哪一段：权重（每个参数）、KV 缓存（每个 token × 每层 × 每头 × 每维 × 2）、激活（每个 token × 每个通道），三者的风险落点完全不同。**位宽与 scale**（含粒度）决定每个值有多少个格点，是误差的唯一来源；对称量化的步长是 `s = max|w| / qmax`，这个式子本篇只当输入用，不重新推导。**kernel** 决定省下的字节能不能变成时间：反量化如果被融进矩阵乘，读的就是 1.0 B/param；如果先把 int8 反量化成 fp16 临时缓冲再算，读 1 + 写 2 + 再读 2 = 5.0 B/param，比不量化的 2.0 还多。**评测口径**决定你看见哪一面：显存、带宽上界、端到端 tok/s、任务指标与召回率，缺一项就会做出片面的结论。\n\n③ **边界**：四处最容易混。一、本文与 D6.12.2.001「模型量化」分工不同：那篇回答「怎么量化、步长多大、误差多少」（scale、粒度、截断、分组），本篇不重推这些公式，只把「量化误差」当输入，回答它落到推理链路上会变成什么，以及什么时候该用、什么时候不该用。看到「步长 0.041379、相对误差 1.193%」这样的数字，那篇解释它怎么来的，本篇解释它值不值。二、量化不是剪枝、不是蒸馏：后两者改参数量或换模型，计算图和 FLOPs 都变；量化不改参数量、不改 FLOPs，只改每个参数占几个比特——所以它省的是字节与带宽，不是计算量。三、量化不是低精度训练：BF16/FP8 训练为的是梯度数值稳定与训练吞吐，发生在训练阶段；本篇只管部署阶段的推理。四、量化不是无损压缩：舍入不可逆，反量化只能回到最近的格点。\n\n④ **一个最小例子**：7e9 参数、HBM 2.0 TB/s、fp16 算力 300 TFLOPS 的卡（时间数字是建模，非实测）。权重 fp16 13.04 GiB → int8 6.52 → int4 3.26。decode 每生成一个 token 要把权重和 4k 上下文的 KV 一起读一遍：fp16 8.57 ms，int8 5.07 ms（1.69x），int4 3.32 ms（2.58x）；同样是这个模型，prefill seq=4096 是算力受限，三种位宽都是 191.1 ms，提速 1.00x。再看精度：32 层 int8 叠起来输出相对误差 6.21%、top-1 一致率 91.4%，int4 逐张量则是 157.40% 与 7.0%。于是「要不要量化」变成一句可判定的话：在你这个瓶颈上，省下的 6.52 GiB 和 3.50 ms，换不换得起这 6.21% 的输出误差。",
+      "tips": [
+        "先说瓶颈再谈量化：decode 的带宽、prefill 的算力、长上下文的 KV 容量，三种瓶颈对应三种不同的量化对象，混着谈必然得出错误结论。",
+        "三个方向写进同一张表：字节数、端到端时间、任务指标。只报其中两项的方案，缺的那一项通常就是它不敢测的那一项。",
+        "凡声称「量化后更快」，必须同时给出 kernel 形态（反量化是否融合），否则 5.0 B/param 的路径会被当成 1.0 B/param 的收益。"
+      ],
+      "pitfalls": [
+        "把量化当成纯粹的显存优化：它同时改吞吐与精度，三者是同一个交换的三面。",
+        "以为位宽减半速度就翻倍：4k 上下文实测只有 1.69x / 2.58x，KV 与固定开销都不随位宽线性缩小。",
+        "用权重误差代替任务指标：int4 那段 157.40% 与 top-1 7.0% 说明端到端可以比单层权重误差差出两个数量级。"
+      ]
+    },
+    {
+      "title": "三方向同一条账：字节、时间、误差各自怎么算",
+      "body": "三方向的账各有一条式子，先写下来再谈取舍。**字节账**：`bytes = 参数量 × 位宽 / 8`，7e9 参数在 fp16 / int8 / int4 下分别是 13.04 / 6.52 / 3.26 GiB。**时间账**：decode 阶段每生成一个 token 都要把权重完整读一遍，所以最松的上界是 `tok/s ≤ 带宽 / bytes`，2.0 TB/s 上给出 142.9 / 285.7 / 571.4。**误差账**：用一份 512×1024 的高斯权重实测，`max|w| = 5.2551`，int8 步长 0.041379，权重相对误差 1.193%；把同一批 256×512 的激活乘进去，层输出相对误差 1.190%。int4 步长 0.750732，权重误差 21.619%，层输出误差 21.586%。\n\n这三条式子合起来才能判断。第一，权重误差与层输出误差几乎相等（1.193% vs 1.190%、21.619% vs 21.586%），因为量化噪声与输入近似独立，误差能量按 `||ΔW||` 线性传过去——所以「权重相对误差」可以当作「这一层输出相对误差」的快速预估，省掉一次前向。第二，但它绝不能当作任务指标的预估：同样的 int4，端到端 top-1 一致率会掉到 7.0%（见第五节），离散决策对连续误差的放大倍数与任务强相关。第三，字节账与时间账也不线性对等：位宽降到 1/4，tok/s 理论上界到 4x，可 4k 上下文的端到端只有 2.58x，因为 KV 缓存（2.00 GiB，不随权重量化缩小）与每 token 的固定开销都没跟着变小。\n\n所以「三方向一起看」是一个操作顺序，不是一句口号：先由字节账判断省下来的量级值不值得做，再由时间账判断这些字节在你的瓶颈上能不能换成时间，最后由误差账判断这份误差任务吃不吃得下。三项里有任何一项为否，量化在这个场景就还没有被证明值得——大多数翻车都发生在只看第一项就上线的人身上。",
+      "tips": [
+        "先算 `参数量 × 位宽 / 8`，再算 `带宽 / bytes`：两行就能判断该不该压。",
+        "用权重相对误差预估层输出误差（实测只差 0.003 个百分点），但别用它预估任务指标。",
+        "报 tok/s 时必须说明分母：32k 上只压权重是 1.28x，权重加 KV 都压 int4 是 3.66x。"
+      ],
+      "pitfalls": [
+        "把 `tok/s ≤ 571.4` 这个理论上界当成实测吞吐。",
+        "以为 int4 的误差最多是 int8 的 4 倍：实测是 18.14 倍（21.586 / 1.190），因为误差随步长走、步长随级数走。",
+        "拿 prefill 的 benchmark 论证 decode 的提速：一个算力受限、一个带宽受限。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 一只眼睛看字节，一只眼睛看误差：INT8/INT4 的权重误差与层输出误差\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nW = rng.normal(0.0, 1.0, (512, 1024)).astype(np.float32)\nX = rng.normal(0.0, 1.0, (256, 512)).astype(np.float32)\nprint(\"W=%s n=%d max|w|=%.4f\" % (W.shape, W.size, float(np.abs(W).max())))\n\ndef q_sym(A, bits):\n    qmax = 2 ** (bits - 1) - 1\n    s = float(np.abs(A).max()) / qmax\n    return (np.clip(np.round(A / s), -qmax, qmax) * s).astype(np.float32), s\n\nY = X @ W\nfor bits in (8, 4):\n    Wq, s = q_sym(W, bits)\n    Yq = X @ Wq\n    ew = float(np.linalg.norm(W - Wq) / np.linalg.norm(W))\n    ey = float(np.linalg.norm(Y - Yq) / np.linalg.norm(Y))\n    print(\"INT%d step=%.6f w_rel=%.3f%% out_rel=%.3f%%\" % (bits, s, 100 * ew, 100 * ey))\n\nprint()\nP, BW = 7.0e9, 2.0e12\nfor name, b in ((\"FP16\", 2.0), (\"INT8\", 1.0), (\"INT4\", 0.5)):\n    by = P * b\n    print(\"%-4s weights=%6.2f GiB tok_s<=%7.1f\" % (name, by / 1024 ** 3, BW / by))",
+      "codeLang": "python"
+    },
+    {
+      "title": "量化对象不同，风险落在不同的地方：权重、KV 缓存、激活",
+      "body": "三个量化对象省的不是同一段字节，风险也不落在同一处。**权重量化**省的是「每个参数」，收益全在 decode 的带宽上（每 token 都要把全部权重读一遍），风险是全局的、逐层叠加的，好在离线可测：13.04 → 6.52 → 3.26 GiB。**KV 缓存量化**省的是「每个 token × 每层 × 每头 × 每维 × 2」，收益在长上下文的容量与 attention 的带宽，风险集中在注意力精度。按 32 层、32 头、每头 128 维算，fp16 每个 token 要 0.500 MiB：4k 上下文 2.00 GiB、32k 上下文 16.00 GiB；KV 存 int8 是 1.00 / 8.00 GiB，int4 是 0.50 / 4.00 GiB。32k 那 12 GiB 的差额，就是「放不下」与「放得下」的差别。\n\nKV 量化的风险不是「平均误差变大」，而是「排序分辨率掉了」。用 128 个候选 token、三个近并列候选（键向量对应的分数 3.00 / 2.98 / 2.96）、外加一个高能量离群 token，做 200 次召回的实测：fp16 的 recall@1 是 100.0%；int8 逐张量量化仍是 100.0%，注意力分布的总变差只有 0.0015；int4 逐张量掉到 51.0%，总变差 0.0234，输出相对误差 4.53%；int4 改成逐 token 后回到 100.0%（总变差 0.0073），每 16 维分组也是 100.0%（0.0058）。\n\n这里藏着最容易被忽略的一条：输出相对误差 4.53% 看着还能接受，recall 却已经从 100.0% 掉到 51.0%。原因是 top-1 是多选一的离散决策，注意力分布上 2.3% 的总变差足以把并列候选的次序掀翻，而平均误差对这种「翻转」几乎不敏感。所以 KV 量化的验收必须单列召回指标，不能只看 loss。\n\n**激活量化**省的是「每个 token × 每个通道」，收益在 prefill 的带宽与显存，风险是三处里最不可控的：激活随输入变化，离群值按 token 聚集，需要校准集和逐 token 的动态 scale。上面 K 的对比给了同一机制的旁证——同一个 4-bit，逐张量 51.0%、逐 token 100.0%，差别只在 scale 的粒度。三者还可以叠加，但它们不是「4 + 4」：权重误差每生成一个 token 就重算一次，KV 误差随上下文长度累积，激活误差只影响当前这一步。",
+      "tips": [
+        "先问「我要省的是权重还是 KV」：32k 上下文时 KV 的 16.00 GiB 已经比 7e9 的权重 13.04 GiB 还大。",
+        "KV 上 4-bit 就必须逐 token 或分组：逐张量在近并列检索上 recall 只有 51.0%。",
+        "验收 KV 量化看召回，不看平均 loss：4.53% 的输出误差背后是 49 个百分点的召回损失。"
+      ],
+      "pitfalls": [
+        "以为 KV 量化只影响长文本的「显存」，不影响答案：它影响的正是「选了哪个 token」。",
+        "用短上下文验收 KV 量化：候选少、并列少，翻转被平均掉，问题不暴露。",
+        "把权重与 KV 的量化收益相乘：两者共用同一条带宽，收益是加在同一个分母上的。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# KV 量化：省的是每个 token 每个头的字节，赔的是 attention 的排序分辨率\nimport numpy as np\n\nL, H, D = 32, 32, 128                     # 32 层、32 头、每头 128 维\nper_tok = 2 * L * H * D * 2               # K 和 V 各一份 fp16\nprint(\"7e9 model: bytes/token fp16=%.3f MiB\" % (per_tok / 1024 ** 2))\nfor ctx in (4096, 32768):\n    row = [ctx * per_tok * (b / 16) / 1024 ** 3 for b in (16, 8, 4)]\n    print(\"ctx=%5d fp16=%6.2f GiB int8=%5.2f GiB int4=%5.2f GiB\" % (ctx, *row))\n\nS, D2 = 128, 64                           # 128 个候选 token，键 64 维\n\ndef quant(A, bits, mode):\n    qmax = 2 ** (bits - 1) - 1\n    if mode == \"tensor\":\n        s = np.abs(A).max() / qmax\n        return np.clip(np.round(A / s), -qmax, qmax) * s\n    if mode == \"token\":\n        s = np.abs(A).max(axis=1, keepdims=True) / qmax\n        return np.clip(np.round(A / s), -qmax, qmax) * s\n    g = 16\n    R = A.reshape(A.shape[0], -1, g)\n    s = np.abs(R).max(axis=2, keepdims=True) / qmax\n    return (np.clip(np.round(R / s), -qmax, qmax) * s).reshape(A.shape)\n\ndef trial(seed):\n    rng = np.random.default_rng(seed)\n    q = rng.normal(0, 1, D2); q /= np.linalg.norm(q)\n    K = 0.6 * rng.normal(0, 1, (S, D2))\n    K[90] = 5.0 * rng.normal(0, 1, D2)        # 高能量离群 token\n    for pos, z in ((37, 3.00), (11, 2.98), (64, 2.96)):   # 三个近并列候选\n        K[pos] = z * np.sqrt(D2) * q\n    V = rng.normal(0, 1, (S, D2))\n    return q, K, V\n\ndef att(K, q, V):\n    z = K @ q / np.sqrt(D2)\n    p = np.exp(z - z.max()); p /= p.sum()\n    return p, p @ V\n\nschemes = [(\"fp16\", 16, \"token\"), (\"int8-tensor\", 8, \"tensor\"),\n           (\"int4-tensor\", 4, \"tensor\"), (\"int4-token\", 4, \"token\"),\n           (\"int4-g16\", 4, \"group\")]\nhit = {n: 0 for n, _, _ in schemes}\ntv = {n: [] for n, _, _ in schemes}\noe = {n: [] for n, _, _ in schemes}\ntrials = 200\nfor t in range(trials):\n    q, K, V = trial(1000 + t)\n    p0, o0 = att(K, q, V)\n    for name, bits, mode in schemes:\n        p, o = att(quant(K, bits, mode), q, V)\n        hit[name] += int(np.argmax(p) == 37)\n        tv[name].append(0.5 * np.abs(p - p0).sum())\n        oe[name].append(np.linalg.norm(o - o0) / np.linalg.norm(o0))\nfor name, _, _ in schemes:\n    print(\"%-12s recall@1=%5.1f%% TV=%.4f out_rel=%.2f%%\"\n          % (name, 100 * hit[name] / trials, np.mean(tv[name]), 100 * np.mean(oe[name])))",
+      "codeLang": "python"
+    },
+    {
+      "title": "什么时候值得：decode 卡带宽、prefill 卡算力、SLA 卡收益",
+      "body": "值不值得，先量瓶颈。把算力与带宽的比值叫机器平衡点：300 TFLOPS / 2.0 TB/s = 150 flops/byte。decode batch=1、4k 上下文时，每读一个字节只做 0.87 次浮点运算，比平衡点低两个数量级——带宽受限，量化直接换时间。prefill seq=4096 时，每读一个字节要做 8192 次运算，比平衡点高 54 倍——算力受限，量化不动那一项。\n\n模型给出的正是这个形状：decode 在 4k 上 fp16 8.57 ms → int8 5.07 ms（1.69x）→ int4 3.32 ms（2.58x）；prefill 三种位宽都是 191.1 ms，1.00x。注意是 1.69x 而不是 2.0x：差的那部分来自 KV（2.00 GiB，不随权重量化缩小）和每 token 0.5 ms 的固定开销。位宽越低，固定开销占比越大——int4 的 3.32 ms 里有 0.5 ms 是开销，占 15%。\n\n上下文一长，结论还会再变一次。32k 上下文时 KV 占 16.00 GiB，比权重还大：只量化权重、KV 留 fp16，decode 是 12.59 ms，相对 fp16 的 16.09 ms 只有 1.28x；权重与 KV 都 int8 是 8.29 ms（1.94x）；都 int4 是 4.40 ms（3.66x）。也就是说长上下文里「只量化权重」几乎等于没做，权重压到 1/4 也只能拿到 1.28x。\n\n反面同样清楚。**SLA 已达标时**：单 token 预算 20 ms，fp16 的 8.57 ms 本就合格，int8 省下的 3.50 ms 用户感知不到，而 32 层叠出来的 6.21% 输出误差是确定的——此时该按成本算（一张卡能跑几个请求），不该按延迟算。**数值敏感任务**：近并列召回（51.0% vs 100.0%）、top-1 排序（91.4% vs 100%）、softmax 尾部，都属于「平均误差小、离散决策崩」。**小 batch 延迟敏感**：batch=1 时延迟已经由固定开销托底，把 8.57 ms 压到 5.07 ms 不会让交互「感觉更快」，却要付一份可测的精度风险。\n\n归纳成三步判据：一、量瓶颈（带宽 / 容量 / 算力），只有带宽或容量受限才有红利；二、算能换多少时间，把 KV 与固定开销都放进分母；三、问任务吃不吃这份误差，用召回与 top-1 而不是平均 loss。三步任一步为否，就不该上量化。",
+      "tips": [
+        "先算强度 `FLOPs / bytes` 与平衡点：低于平衡点才有带宽红利，高于它量化几乎白做。",
+        "把固定开销显式写进时间模型，否则 1.69x 会被说成 2x。",
+        "长上下文先量化 KV：只量化权重在 32k 上只有 1.28x。"
+      ],
+      "pitfalls": [
+        "在小 batch 延迟敏感的场景上 int4：省下的毫秒用户感知不到，掉点是确定的。",
+        "用权重占比不变的直觉估算长上下文收益：32k 时 KV 才是带宽大头。",
+        "把 SLA 达标当成「已经够快，所以量化免费」：它省的是成本，不是风险。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 建模（非实测）：decode 卡带宽、prefill 卡算力；量化只动带宽项\nP, BW, PEAK = 7.0e9, 2.0e12, 3.0e14      # 7e9 参数 / HBM 2.0 TB/s / fp16 300 TFLOPS\nOVH, S = 0.5e-3, 4096                    # 每 token 固定开销 0.5 ms（假设值）\nKV4, KV32 = 2.0 * 2 ** 30, 16.0 * 2 ** 30   # 4k / 32k 上下文的 KV 字节（fp16）\nprint(\"balance=%.0f flops/byte\" % (PEAK / BW))\n\ndef decode(bits, kv):\n    return (P * bits / 8 + kv) / BW + OVH\n\ndef prefill(bits):\n    return max(P * bits / 8 / BW, 2 * P * S / PEAK)\n\nbase = decode(16, KV4)\nprint(\"decode batch=1 ctx=4096\")\nfor name, b in ((\"fp16\", 16), (\"int8\", 8), (\"int4\", 4)):\n    t = decode(b, KV4)\n    print(\"  %-4s %5.2f ms speedup=%.2fx\" % (name, t * 1e3, base / t))\nbasep = prefill(16)\nprint(\"prefill seq=4096\")\nfor name, b in ((\"fp16\", 16), (\"int8\", 8), (\"int4\", 4)):\n    print(\"  %-4s %6.1f ms speedup=%.2fx\" % (name, prefill(b) * 1e3, basep / prefill(b)))\nbase32 = decode(16, KV32)\nprint(\"decode ctx=32768, KV=%.2f GiB\" % (KV32 / 2 ** 30))\nfor name, wb, kb in ((\"fp16/fp16\", 16, 16), (\"int8 w only\", 8, 16),\n                     (\"int8/int8\", 8, 8), (\"int4/int4\", 4, 4)):\n    t = decode(wb, KV32 * kb / 16)\n    print(\"  %-11s %6.2f ms speedup=%.2fx\" % (name, t * 1e3, base32 / t))\nprint(\"intensity: decode=%.2f prefill=%d flops/byte\" % (2 * P / (P * 2 + KV4), 2 * S))\nprint()\nprint(\"bytes moved per token, 7e9 params\")\nfor name, by in ((\"fp16 direct\", 2.0), (\"int8 fused kernel\", 1.0), (\"int8 + fp16 buffer\", 5.0)):\n    print(\"  %-20s %.1f B/param %6.2f GiB\" % (name, by, P * by / 2 ** 30))",
+      "codeLang": "python"
+    },
+    {
+      "title": "三个真实会犯的错误：只看显存、KV 毁召回、以为一定更快",
+      "body": "**错误一：只看显存，不看掉点。** 形态：压完看到 13.04 → 3.26 GiB 就上线，评测只跑了几十条短问答。实跑：32 层、每层 512×512 的链式前向，int8 单层误差 1.10%、32 层 6.21%，top-1 一致率 91.4%；int4 逐张量单层 20.00%、32 层 157.40%，top-1 一致率 7.0%（512 类随机猜是 0.2%，所以 7% 只比瞎猜好一点）。为什么容易发生：显存是单调、可观测、一下午就能测完的指标；精度要任务集、要基线、要人看 badcase。工程上「看得见的指标」永远赢过「看不见的指标」。（真实 int4 会用逐通道/分组加校准把误差拉回来，本机无 torch/GPU，无法复核，属上游数据。）\n\n**错误二：KV 量化把长上下文召回搞坏。** 形态：KV 压到 4-bit 省了 8 GiB，短问答全过，上线后长文档问答开始答非所问。实跑：近并列召回 200 次，int4 逐张量 51.0%，逐 token 100.0%——同样的 4-bit，差别只在 scale 的粒度；两者的输出相对误差分别是 4.53% 与 2.02%，都落在「看起来能接受」的区间里。为什么容易发生：短上下文候选少、并列少，噪声被平均掉；长上下文候选多、近并列多，量化噪声正好打在「谁排第一」这个离散决策上，而平均 loss 对它不敏感。\n\n**错误三：以为量化一定更快。** 形态：权重存成 int8，代码里先反量化成 fp16 再 matmul，然后宣称 2x。实跑字节账：fp16 直达 2.0 B/param（13.04 GiB）；int8 融合 kernel 1.0 B/param（6.52 GiB）；int8 加 fp16 临时缓冲是 1 读 + 2 写 + 2 再读 = 5.0 B/param（32.60 GiB），比不量化还多 19.56 GiB。为什么容易发生：位宽是存储格式，不是执行格式；没有把反量化融进矩阵乘，字节一点没省，反而多了一次写和一次读，还多了一遍反量化指令。\n\n三个错误的共同点：都把「量化」当成了一个只有收益的动作。它是一次交换，收益与代价必须同时记账——记不上代价，代价就在线上出现。",
+      "tips": [
+        "上线前把「显存 / 时间 / 任务指标」三个数写进同一张表，缺一项就退回。",
+        "长上下文必须单测近并列检索与多跳召回，平均 loss 看不出来。",
+        "量化提速只认融合 kernel 的端到端 tok/s，不认「权重变小了」。"
+      ],
+      "pitfalls": [
+        "用短上下文验收 KV 量化：候选少、并列少，问题不暴露。",
+        "把「先 dequant 再 gemm」的路径当量化推理：5.0 B/param 比 fp16 的 2.0 还费带宽。",
+        "用位宽比线性外推速度（2x/4x）：4k 实测是 1.69x / 2.58x。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 一层 1.19% 能忍，32 层叠起来是多少？看 argmax 还保不保得住\nimport numpy as np\n\nrng = np.random.default_rng(5)\nL, B, N = 32, 128, 512\nWs = [rng.normal(0, 1 / np.sqrt(N), (N, N)).astype(np.float32) for _ in range(L)]\nX = rng.normal(0, 1, (B, N)).astype(np.float32)\n\ndef qz(t, bits):\n    qmax = 2 ** (bits - 1) - 1\n    s = float(np.abs(t).max()) / qmax\n    return (np.clip(np.round(t / s), -qmax, qmax) * s).astype(np.float32)\n\ndef run(ws, x):\n    y = x.copy()\n    for w in ws:\n        y = y @ w\n    return y\n\ny0 = run(Ws, X)\ntop0 = np.argmax(y0, axis=1)\nfor bits in (8, 4):\n    wq = [qz(w, bits) for w in Ws]\n    y1 = run(wq, X)\n    one = run([wq[0]], X) - run([Ws[0]], X)\n    one_r = np.linalg.norm(one) / np.linalg.norm(run([Ws[0]], X))\n    all_r = np.linalg.norm(y1 - y0) / np.linalg.norm(y0)\n    agree = 100.0 * np.mean(np.argmax(y1, axis=1) == top0)\n    print(\"INT%d 1-layer=%.2f%% 32-layer=%.2f%% top1_agree=%.1f%%\"\n          % (bits, 100 * one_r, 100 * all_r, agree))\nprint(\"sqrt(32)=%.2f\" % np.sqrt(32))",
+      "codeLang": "python"
+    }
+  ]
+}

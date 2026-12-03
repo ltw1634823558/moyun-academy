@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.30.2.001",
+  "sections": [
+    {
+      "title": "概念：中文字符串长度 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：给中文文本开缓冲区、校验表单长度、截断日志、判断是否超出行宽，这些动作都要先回答同一个问题「这个字符串有多长」。麻烦在于同一个 `\"人工智能\"` 能给出三个不同的数：按字符数 4、按 UTF-8 字节数 12、按 GBK 字节数 8。三个数都不算错，错的是混着用——拿 4 去申请一个按字节计的定长列，写入时才发现要 12 字节；拿 12 去和界面上「最多 10 个字」的限制比较，本来合法的输入被判超长；拿 4 去估算模型上下文还剩多少，实际消耗可能是它的两倍。中文字符串长度要固定的就是「数什么」这件事，一旦单位不明，后面的判断全部不可靠。\n\n② **最小构成**：三件。第一件 **计数单位**——每个单位算一个还是几个。Python 3 的 `str` 用的单位是 Unicode 码点（code point，一个抽象字符的编号，写成 `U+4EBA` 这种形式），一个汉字正好一个码点。第二件 **计数函数**——`len(s)`，它返回 `s` 里码点的个数，完全不看这些码点编码成字节后有多宽。第三件 **编码后的字节视图**——`s.encode(\"utf-8\")`，同一个字符串换一种编码，字节数就换一个值：UTF-8 下常用汉字 3 字节，GBK 下 2 字节。三件合起来才构成一个完整答案，缺了第三件就分不清「字符数」与「字节数」。\n\n③ **边界**：三处最容易混。其一，**字节长度**：`len(s)` 是码点数，`len(s.encode(\"utf-8\"))` 才是字节数，两者只在纯 ASCII 上相等。其二，**字形长度**：组合字符与 emoji 由多个码点拼成一个可见字形——带重音的 `e` 用分解写法占 2 个码点，家庭 emoji 占 7 个码点，`len` 数的是码点，不是眼睛看到的字。其三，**token 数**：大模型分词器把文本切成子词再映射成整数，一个汉字通常 1~2 个 token，与 `len` 之间没有固定倍率，同一段文字换个分词器结果就变。\n\n④ **一个最小例子**：`s = \"人工智能\"`，`len(s)` 得 4，`len(s.encode(\"utf-8\"))` 得 12，`len(s.encode(\"gbk\"))` 得 8，比值恰好 3.0。若某列声明「最多 10 个字符」，写 4 个汉字合法；若某列声明「最多 10 字节」，同样 4 个汉字占 12 字节，超了 2 字节。一个字符串、一次输入，合法还是超限，取决于问的是哪个长度。",
+      "tips": [
+        "先把「数什么」写进函数名：`char_len` / `byte_len` / `token_len` 各算一次，别让一个 `len` 兼职三种语义。",
+        "`len(s)` 恒等于 `len(s.encode(\"utf-8\").decode(\"utf-8\"))`：解码不改变码点个数，改变个数的只可能是归一化或替换。",
+        "存储上限用字节算、界面提示用字符算、模型上下文用 token 算——三个数同时出现在一个功能里时，必须显式换算并注释单位。"
+      ],
+      "pitfalls": [
+        "以为 `len` 返回字节数：`len(\"人工智能\")` 是 4 不是 12，中文一字算 1。",
+        "以为「一个字 = 一个可见字形」：家庭 emoji 视觉上 1 个，`len` 得 7。",
+        "以为字符数与 token 数有固定倍率：分词器与词表不同，倍率就不同。"
+      ]
+    },
+    {
+      "title": "机制一：len 数的是码点，\"人工智能\" 得 4 不是 12",
+      "body": "Python 3 的 `str` 不是字节数组，而是**码点序列**：每个元素是一个 Unicode 码点，`s[i]` 取出来的仍然是 `str`（长度恰好 1），要拿编号得再套一层 `ord(s[i])`。所以 `len(s)` 只是把这个序列的长度读出来，「一个汉字算 1」不是给中文开的特例——`\"a\"` 是 `U+0061` 一个码点，`\"人\"` 是 `U+4EBA` 一个码点，在 `len` 眼里完全平等。本节代码把六种写法并排打出来：`hello` 是 `len=5 / utf8=5`，`人工智能` 是 `len=4 / utf8=12 / gbk=8`，`é` 的合成写法是 `len=1 / utf8=2`。只有在纯 ASCII 上，`len(s)` 才恰好等于 `len(s.encode(\"utf-8\"))`。\n\n这个设计有一个直接后果，解释了很多「不能对 `bytes` 用 `len` 数位置」的问题：CPython 在创建 `str` 时就按内容选定一种定宽内部表示（PEP 393：纯 ASCII 每字 1 字节、基本平面每字 2 字节、扩展平面每字 4 字节），同一根字符串里所有字符宽度相同，所以 `len(s)` 是读一个已经存好的字段、`s[i]` 是一次乘法寻址，都是 O(1)。`bytes` 则相反，它是变长的：`s.encode(\"utf-8\")[3]` 取到的是第 4 个字节，实跑打印整数 `229`，想知道它属于第几个字必须从头扫。这就是「字符串能用下标、字节串不能当字符串用」的根本原因。\n\n第二个后果是**长度可加**：`len(s + s) == 2 * len(s)` 恒成立（实跑 8 = 2 × 4），因为拼接只是把两个码点序列接起来。这条性质在分页与截断里直接可用：按字符切 `s[:5]` 永远切出 5 个完整码点，也不会像 UTF-16 环境那样把一个字符劈成两半。但「完整码点」不等于「完整字形」——emoji 与带重音的字母由多个码点合起来才是一个可见字，下一节用实测数字说明差多少。\n\n编码在这里完全不参与：`len(s.encode(\"utf-8\").decode(\"utf-8\"))` 与 `len(s)` 相同（实跑 4 = 4），因为编解码只换表示、不动码点序列。反过来说，任何「用 `len` 之前先 `encode` 再 `decode` 一遍」的写法都不会改变结果，只会多一次开销。真正会改变 `len` 的只有三类操作：拼接与切片（改变码点个数）、`unicodedata.normalize`（把 2 个码点的分解写法合成 1 个）、以及把无法解码的字节替换成替代字符 `U+FFFD`。",
+      "code": "# REAL python 3.12.10\nimport sys\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\ndef profile(label, s):\n    b8 = len(s.encode(\"utf-8\"))\n    try:\n        bg = str(len(s.encode(\"gbk\")))\n    except UnicodeEncodeError:\n        bg = \"n/a\"\n    cps = \" \".join(\"U+%04X\" % ord(c) for c in s)\n    print(\"%-14s len=%-2d utf8=%-3d gbk=%-4s %s\" % (label, len(s), b8, bg, cps))\n\nprofile(\"hello\", \"hello\")\nprofile(\"ren gong\", \"\\u4eba\\u5de5\")\nprofile(\"4 hanzi\", \"\\u4eba\\u5de5\\u667a\\u80fd\")\nprofile(\"e-acute NFC\", \"\\u00e9\")\nprofile(\"e-acute NFD\", \"e\\u0301\")\nprofile(\"grin\", \"\\U0001f600\")\n\ns = \"\\u4eba\\u5de5\\u667a\\u80fd\"\nprint()\nprint(\"len(s) =\", len(s), \" s[0] =\", s[0], \" type =\", type(s[0]).__name__,\n      \" ord =\", ord(s[0]), hex(ord(s[0])))\nprint(\"len(s.encode('utf-8')) =\", len(s.encode(\"utf-8\")),\n      \" utf8/len = %.1f\" % (len(s.encode(\"utf-8\")) / len(s)))\nprint(\"len(s[0].encode('utf-8')) =\", len(s[0].encode(\"utf-8\")))\nprint(\"len(s + s) =\", len(s + s), \" = 2 *\", len(s), \"->\", len(s + s) == 2 * len(s))\nprint(\"len(s.encode('utf-8').decode('utf-8')) =\", len(s.encode(\"utf-8\").decode(\"utf-8\")))\nprint(\"bytes 取下标 ->\", s.encode(\"utf-8\")[3], \"（整数，不是字符）\")",
+      "codeLang": "python",
+      "tips": [
+        "`s[i]` 返回长度 1 的 `str`，`ord(s[i])` 才是整数；`bytes[i]` 直接返回整数，两者别混。",
+        "`len(s)` 是 O(1)，因为宽度字段已存在对象里；但遍历 `s` 仍是 O(n)，别把两者当成同一复杂度。",
+        "只要输入可能含非 ASCII，就在注释里写清「`len` 数码点、`encode` 数字节」，用哪个都不会错。"
+      ],
+      "pitfalls": [
+        "以为 `len` 返回字节数：`len(\"人工智能\")` 是 4，UTF-8 下它占 12 字节。",
+        "以为 `len` 与内存占用成正比：同样 10 个字符，ASCII 每字 1 字节、汉字 2 字节、emoji 4 字节，`len` 全是 10。",
+        "以为对 `bytes` 取 `len` 等于字符数：`len(\"人工智能\".encode(\"utf-8\"))` 是 12。"
+      ]
+    },
+    {
+      "title": "机制二：len 与 len(s.encode(\"utf-8\")) 的差——3 倍、2 倍与多码点字形",
+      "body": "`len(s)` 与 `len(s.encode(\"utf-8\"))` 的差不是常数，而是「每个码点各自有多宽」的累加。UTF-8 的宽度由码点编号决定：`U+0000`~`U+007F` 1 字节、`U+0080`~`U+07FF` 2 字节、`U+0800`~`U+FFFF` 3 字节、`U+10000` 以上 4 字节。常用汉字落在 `U+4E00`~`U+9FFF`，正落在 3 字节段，所以「一个汉字 3 字节」对基本区成立。GBK 是双字节编码，汉字一律 2 字节，同一句话的字节数就变成 2 倍：`人工智能` 在 UTF-8 下 12 字节、GBK 下 8 字节。于是「乘 3」「乘 2」这两个口诀只在纯中文上成立，任何夹了 ASCII 的串都会打出别的比例——实跑 `AI人工` 是 `len=4 / utf8=8`，比值 2.0。\n\n宽度还能从字节流里直接读回来：UTF-8 首字节的高位模式就编码了长度，`0xxxxxxx` 是 1 字节、`110xxxxx` 是 2 字节、`1110xxxx` 是 3 字节、`11110xxx` 是 4 字节，后续字节一律 `10xxxxxx`。代码里 `width(b[0])` 做的正是这件事：`人` 的首字节是 `0xE4`（`1110` 开头）所以报 3 字节，`é` 的首字节 `0xC3` 报 2 字节，`😀` 的首字节 `0xF0` 报 4 字节。这也是「按字节截断会切坏字符」的根源——截断点只要落在续字节上，这个码点就残了。\n\n第二个层次是**多个码点拼一个可见字形**，此时 `len` 与眼睛看到的字数彻底脱钩。`é` 有合成写法 `U+00E9`（`len=1`、2 字节）与分解写法 `e`+`U+0301` 组合重音（`len=2`、3 字节），人眼看着一样，`len` 差 1，`==` 判 `False`。`unicodedata.normalize(\"NFC\", s)` 把分解写法合成一个码点：实跑 `len` 从 2 变 1、字节从 3 变 2，这一步就是「同一个词两种长度」的修法。心形 `❤️` 是 `U+2764` 加变体选择符 `U+FE0F`（`len=2`、6 字节），去掉后一个就退化成黑白文字符号。国旗 `🇨🇳` 是两个区域指示符（`len=2`、8 字节）。家庭 emoji `👨‍👩‍👧‍👦` 是 4 个人物加 3 个零宽连接符 `U+200D`，`len=7`、25 字节，视觉上只有一个字。\n\n所以「中文字符串多长」在工程上必须带单位：UTF-8 字节数管存储，字符数（码点数）管界面，可见字数只能靠第三方字素切分库——标准库没有现成函数，`re` 也不支持 `\\X`。三者之间没有统一换算公式，只有逐字符累加这一条路。",
+      "code": "# REAL python 3.12.10\nimport sys, unicodedata\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\ndef width(b0):\n    if b0 < 0x80:\n        return 1\n    if b0 >> 5 == 0b110:\n        return 2\n    if b0 >> 4 == 0b1110:\n        return 3\n    return 4\n\ndef show(label, s):\n    b = s.encode(\"utf-8\")\n    print(\"%-15s len=%-2d utf8=%-3d 首字节=0x%02X 宽=%d  %s\" % (\n        label, len(s), len(b), b[0], width(b[0]),\n        \" \".join(\"U+%04X\" % ord(c) for c in s)))\n\nshow(\"ASCII 4\", \"abcd\")\nshow(\"4 hanzi\", \"\\u4eba\\u5de5\\u667a\\u80fd\")\nshow(\"AI+2 hanzi\", \"AI\\u4eba\\u5de5\")\nshow(\"e-acute NFC\", \"\\u00e9\")\nshow(\"e-acute NFD\", \"e\\u0301\")\nshow(\"heart+VS16\", \"\\u2764\\ufe0f\")\nshow(\"grin 1cp\", \"\\U0001f600\")\nshow(\"family 7cp\", \"\\U0001f468\\u200d\\U0001f469\\u200d\\U0001f467\\u200d\\U0001f466\")\nshow(\"flag 2RI\", \"\\U0001f1e8\\U0001f1f3\")\n\nnfd = \"e\\u0301\"\nnfc = unicodedata.normalize(\"NFC\", nfd)\nprint()\nprint(\"NFD: len=%d utf8=%d  NFC: len=%d utf8=%d  相等=%s\" % (\n    len(nfd), len(nfd.encode()), len(nfc), len(nfc.encode()), nfd == nfc))\n\ncjk = \"\\u4eba\\u5de5\\u667a\\u80fd\"\nprint(\"4 汉字: utf8/len = %.1f  gbk/len = %.1f\" % (\n    len(cjk.encode()) / len(cjk), len(cjk.encode(\"gbk\")) / len(cjk)))\nmix = \"AI\\u4eba\\u5de5\"\nprint(\"混合串 len=%d utf8=%d 比例=%.1f（不是 3）\" % (len(mix), len(mix.encode()), len(mix.encode()) / len(mix)))\nfam = \"\\U0001f468\\u200d\\U0001f469\\u200d\\U0001f467\\u200d\\U0001f466\"\nprint(\"家庭 emoji: len=%d utf8=%d 比值 %.2f 字节/码点\" % (len(fam), len(fam.encode()), len(fam.encode()) / len(fam)))",
+      "codeLang": "python",
+      "tips": [
+        "换算前先问编码：UTF-8 下基本区汉字乘 3、GBK 乘 2，夹了 ASCII 的串不能用乘法，必须 `len(s.encode(...))` 实算。",
+        "入库或去重前统一 `unicodedata.normalize(\"NFC\", s)`，否则同一个词会有两种 `len`、两种字节数、`==` 判 False。",
+        "`len` 变小不等于内容变短：删掉变体选择符或零宽连接符会让 `len` 减 1，但显示的字也跟着退化。"
+      ],
+      "pitfalls": [
+        "以为「UTF-8 下 1 个汉字 3 字节」是普遍规律：emoji 是 4 字节，扩展区汉字也是 4 字节。",
+        "以为 emoji 只占 1 个字符：家庭 emoji `len=7`、25 字节，因为它由 4 个人物加 3 个零宽连接符合成。",
+        "以为把 `len` 减一就是「去掉一个重音」：分解写法的重音本身也是一个码点，`len` 减 1 只删掉了半对字形。"
+      ]
+    },
+    {
+      "title": "机制三：字符数、字节数、token 数各绑一条约束",
+      "body": "三段长度各自拴在不同的约束上，判断标准不同，错用就会出现「检查通过、写入失败」这类事故。**字符数**（`len(s)`）绑在「人读的长度」上：输入框的「最多 20 字」、标题省略号、终端对齐——读的人按字形数、代码按码点数，两者在纯中文和纯 ASCII 上一致，遇到 emoji 才分叉。**字节数**（`len(s.encode(enc))`）绑在「机器存的长」上：定长列、`Content-Length`、`recv(1024)` 的缓冲区、文件偏移——这些位置只认字节，4 个汉字就是 12 字节。**token 数**绑在「模型算的量」上：上下文窗口、按量计费——它由分词器决定，同一段文字换个词表就变，不能从 `len` 推出来。\n\n三者的换算没有统一公式，但每段都有能算的事实。字符到字节要逐字符累加（见上一节），能整段相乘的唯一场合是「确认所有字符都落在同一宽度段」。字节到字符必须解码，且只能从合法边界倒推：`LIMIT // 3` 只是纯汉字下的下界，16 字节最多 5 个汉字（实跑 15 字节），夹了 ASCII 时这个下界会偏小、甚至多放 5 个字符也不超。字符到 token 只能交给分词器：本机没有模型与分词器，具体倍数属上游数据、无法复核；能确认的只有量级——中文文本的 token 数一般不小于字符数的一半、不大于字符数，任何「乘 1.5」的系数都是经验值，不是定义。\n\n内存与存储也不是一回事，这是第三个容易混的数。CPython 的 `str` 内部按定宽存：ASCII 每字 1 字节、基本平面每字 2 字节、扩展平面每字 4 字节，用 `sys.getsizeof` 量 10 个字与 20 个字的差就能读出来——ASCII 增量 10 字节、汉字 20 字节、emoji 40 字节，三者的 `len` 全是 10。所以「10 个汉字多大」有四个答案：字符数 10、UTF-8 30 字节、对象内载荷 20 字节加固定头部、压缩后可能只有几十字节（`人工智能` 重复 100 遍共 400 字 / 1200 字节，`zlib.compress(..., 9)` 后 32 字节，压缩比 37.5）。配置限额时必须说清用的是哪一个，否则磁盘够、内存不够、网络不够会轮流出现。\n\n落到代码上只有一条纪律：**判断「会不会超」时，用约束那一侧的单位算**。写进定长字节字段就判 `len(s.encode(\"utf-8\"))`，写进按字符计的列就判 `len(s)`，发给模型就判分词器的返回值。三者同时在场的功能（例如「把中文摘要存库并发给模型」）要各判一次，不能用一个数代替。",
+      "code": "# REAL python 3.12.10 + CPython 3.12 内存计量\nimport sys, zlib\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\ns = \"\\u4eba\\u5de5\\u667a\\u80fd\"\nprint(\"同一个字符串的三种长度:\")\nprint(\"  字符数 len(s) =\", len(s))\nprint(\"  UTF-8 字节    =\", len(s.encode(\"utf-8\")))\nprint(\"  GBK 字节      =\", len(s.encode(\"gbk\")))\n\nLIMIT = 10\nprint()\nprint(\"列上限 10：按字符判 =\", len(s) <= LIMIT, \" 按字节判 =\", len(s.encode(\"utf-8\")) <= LIMIT)\n\nprint()\nprint(\"CPython 内部宽度（20 个字的 getsizeof 比 10 个字的增量）:\")\nfor label, unit in ((\"ASCII\", \"a\"), (\"hanzi\", \"\\u4eba\"), (\"emoji\", \"\\U0001f600\")):\n    a = sys.getsizeof(unit * 10)\n    b = sys.getsizeof(unit * 20)\n    print(\"  %-5s len=10 utf8=%-2d 增量=%d 字节\" % (\n        label, len((unit * 10).encode(\"utf-8\")), b - a))\n\nprint()\nt = \"\\u4eba\\u5de5\\u667a\\u80fd\" * 100\nraw = t.encode(\"utf-8\")\ncomp = zlib.compress(raw, 9)\nprint(\"重复 100 遍: 字符=%d utf8=%d zlib=%d 压缩比=%.1f\" % (\n    len(t), len(raw), len(comp), len(raw) / len(comp)))\n\nprint()\nLIM = 16\ncjk = \"\\u4eba\\u5de5\\u667a\\u80fd\\u5b66\\u4e60\"\nprint(\"%d 字节放汉字: 下界 %d//3 = %d 个，前 5 个占 %d 字节\" % (LIM, LIM, LIM // 3, len(cjk.encode(\"utf-8\")[:15])))\nprint(\"token 粗估 (utf8字节+2)//3 = %d（真实分词器本机不可用，属上游数据）\" % ((len(s.encode(\"utf-8\")) + 2) // 3))",
+      "codeLang": "python",
+      "tips": [
+        "把三个数一起打日志：`len(s)` / `len(s.encode(\"utf-8\"))` / 分词器返回的 token 数，出问题一眼看出错在哪个单位。",
+        "限额配置写成带单位的形式（`max_bytes=16` / `max_chars=10`），配置项名字本身就是最好的单位说明。",
+        "同一份文本要过多种约束时，先按最紧的一侧算：通常是字节，因为 UTF-8 下中文要占 3 倍。"
+      ],
+      "pitfalls": [
+        "以为「数据库列长 = 字符数」总是成立：按字节计的字段里，10 个汉字要 30 字节。",
+        "以为 `sys.getsizeof` 就是「存到磁盘的大小」：它是 CPython 对象的内存占用、含对象头，与 UTF-8 字节数、压缩后字节数都不同。",
+        "以为字符到 token 有个固定系数可以乘：分词器与词表一变，系数就变，本机无分词器无法复核。"
+      ]
+    },
+    {
+      "title": "真实错误：按 len 当字节截断、切片切断 emoji、把字符数当 token",
+      "body": "**错误一：把 `len` 当字节数算存储上限。** 形态是 `if len(s) <= 16: buf.write(s.encode(\"utf-8\"))`：检查用字符数，写入用字节。实跑 `s = \"人工智能学习\"`，`len(s) = 6 <= 16` 判 `True`，而 UTF-8 下它占 18 字节，`18 <= 16` 判 `False`——那 2 个字节无处可放。为什么容易发生：`len` 的名字里没有单位，「长度」听起来就是「占多大」，而写这段代码时输入往往全是 ASCII（`len` 与字节数恰好相等），等中文上线才暴露。第二种形态更隐蔽：不做检查，直接 `b = s.encode(\"utf-8\")[:16]` 硬切，实跑得到 `b'\\xe4\\xba\\xba\\xe5\\xb7\\xa5\\xe6\\x99\\xba\\xe8\\x83\\xbd\\xe5\\xad\\xa6\\xe4'`，末尾那个 `\\xe4` 是某个汉字的首字节、它的续字节已被切掉；此后任何 `b.decode(\"utf-8\")` 都抛 `UnicodeDecodeError: unexpected end of data`（偏移 15..16）。回退到码点边界后只剩 5 个字、15 字节，这才是「16 字节能放几个汉字」的正确解释。\n\n**错误二：按码点切片切断可见字形。** 形态是 `text[:n]` 当作「截前 n 个字」。在纯中文正文里它基本安全（一个汉字一个码点），一旦文本里混了 emoji 或组合字符就破功。实跑家庭 emoji：`len = 7`、25 字节，`fam[:4]` 的码点是 `U+1F468 U+200D U+1F469 U+200D`，末尾正好停在零宽连接符 `U+200D` 上——渲染出来是「一个爸爸加一个看不见的粘合符」，后面两个孩子凭空消失。心形 `❤️` 是 `U+2764` 加变体选择符 `U+FE0F`，`heart[:1]` 保留 `len = 1`、3 字节的 `U+2764`，彩色心退化成黑白文字符号。为什么容易发生：Python 3 的切片按码点切，不会像 UTF-16 环境那样劈开代理对抛异常，于是「切了不报错、显示坏了」成了默认结果；加上测试串几乎全是纯中文，边界永远碰不到。反面的形态是把孤立代理项当普通字符：`\"\\ud83d\"` 的 `len` 是 1，看着正常，`encode(\"utf-8\")` 却抛 `UnicodeEncodeError: surrogates not allowed`，只有 `surrogatepass` 能编出 `b'\\xed\\xa0\\xbd'`。这类字符串通常来自「按 UTF-16 码元切过再塞回 Python」的上游数据，而 `len` 对它一声不响。\n\n**错误三：把字符数当 token 数。** 形态是 `if len(prompt) <= 4096: send(prompt)`，拿字符数判断上下文窗口。实跑：4096 个字符按 UTF-8 最多折合 12288 字节；中文文本的 token 数通常比字符数更大（一个汉字常被切成 1~2 个 token），于是检查通过、请求却被服务端以「超出上下文」拒绝。为什么容易发生：`len` 是手上最顺手的长度函数，而分词器的计数要额外加载词表、多一次调用；离线环境里没有分词器可调，只能凭感觉乘系数。真实分词器的具体倍数取决于词表与切分算法，属上游数据，本机没有模型与分词器、无法复核；能复核的只有「字符数 × 3 = UTF-8 字节数」这一步，以及 token 数与字符数之间没有恒定倍率这一点。\n\n三个错误可以合成一条判据：**先把单位写进变量名或参数名，再写比较式**。`chars`、`utf8_bytes`、`tokens` 三个名字一旦出现，`if chars <= 16` 这种错在写下的那一刻就能被看见；只剩一个 `len` 时，代码读起来永远是对的。",
+      "code": "# REAL python 3.12.10\nimport sys\nsys.stdout.reconfigure(encoding=\"utf-8\")\n\ns = \"\\u4eba\\u5de5\\u667a\\u80fd\\u5b66\\u4e60\"      # 6 个汉字\nLIMIT = 16                                    # 定长字节字段的容量\nprint(\"len =\", len(s), \" utf8 =\", len(s.encode(\"utf-8\")), \" 字段容量 =\", LIMIT)\nprint(\"错误一 按字符判 len(s) <= LIMIT ->\", len(s) <= LIMIT)\nprint(\"错误一 按字节判 utf8 <= LIMIT ->\", len(s.encode(\"utf-8\")) <= LIMIT)\n\nb = s.encode(\"utf-8\")[:LIMIT]\nprint()\nprint(\"硬切 16 字节 ->\", b)\ntry:\n    b.decode(\"utf-8\")\nexcept UnicodeDecodeError as e:\n    print(\"decode 失败 -> UnicodeDecodeError:\", e.reason, \"偏移\", e.start, \"..\", e.end)\n\ncut = s.encode(\"utf-8\")[:LIMIT]\nwhile True:\n    try:\n        t = cut.decode(\"utf-8\")\n        break\n    except UnicodeDecodeError:\n        cut = cut[:-1]\nprint(\"回退到码点边界 ->\", t, \" 字符数\", len(t), \" 字节数\", len(cut))\n\nfam = \"\\U0001f468\\u200d\\U0001f469\\u200d\\U0001f467\\u200d\\U0001f466\"\nprint()\nprint(\"错误二 家庭 emoji len =\", len(fam), \" utf8 =\", len(fam.encode(\"utf-8\")))\nprint(\"  fam[:4] 码点 =\", [\"U+%04X\" % ord(c) for c in fam[:4]])\nprint(\"  fam[:4] 末尾是 U+200D ->\", fam[:4][-1] == \"\\u200d\")\nheart = \"\\u2764\\ufe0f\"\nprint(\"  heart[:1] len =\", len(heart[:1]), \" 字节 =\", len(heart[:1].encode(\"utf-8\")), \"（变体选择符被切掉）\")\n\nlone = \"\\ud83d\"\nprint()\nprint(\"错误二变体 孤立代理 len =\", len(lone))\ntry:\n    lone.encode(\"utf-8\")\nexcept UnicodeEncodeError as e:\n    print(\"  lone.encode('utf-8') -> UnicodeEncodeError:\", e.reason)\n\nprint()\nn = 4096\nprint(\"错误三 len(prompt) <= %d 按字符放行，最多相当于 %d 个 UTF-8 字节\" % (n, n * 3))\nprint(\"  真实 token 数取决于分词器与词表，本机无模型，属上游数据无法复核\")",
+      "codeLang": "python",
+      "tips": [
+        "判断「会不会超」永远用约束那一侧的单位：定长字段判字节、界面判字符、模型判 token。",
+        "按字节截断后不要直接 `decode`：先回退到 UTF-8 续字节之外，或改用 `codecs` 的增量解码器。",
+        "读入外部数据后查一遍有没有孤立代理项（`0xD800 <= ord(c) <= 0xDFFF`），它会让 `len` 正常而 `encode` 崩。"
+      ],
+      "pitfalls": [
+        "以为 `len(s) <= LIMIT` 就能保证写入不越界：实跑 6 个汉字 `len=6` 通过，UTF-8 却是 18 字节。",
+        "以为按码点切片一定安全：`fam[:4]` 末尾停在 `U+200D`，显示坏掉却不报错。",
+        "以为字符数可以当 token 数用：4096 字符最多折合 12288 字节，中文 token 数通常还更大。"
+      ]
+    }
+  ]
+}

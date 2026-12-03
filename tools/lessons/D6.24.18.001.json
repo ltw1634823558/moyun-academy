@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.24.18.001",
+  "sections": [
+    {
+      "title": "概念：LoRA 推理时的合并 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：LoRA 训练只留下两个瘦矩阵 A（`r × d_in`）与 B（`d_out × r`），未合并的推理要先把 `x·Wᵀ` 算出来，再算 `s·x·Aᵀ·Bᵀ`，最后相加。单层看这只是 `8×(1024+768) = 14336` 次额外乘加，占主矩阵乘 786432 次的 1.8229%，但它在计算图上多出两次小 matmul 与一次逐元素加法，把一个线性层从 1 个算子变成 4 个算子；而且 A、B 必须和权重一起常驻显存、每个请求都要读一遍。部署侧的后果更硬：一份基座配 N 个 adapter 时，推理栈必须自己维护旁路，切换、限额、回滚都得在运行时做，任何一个租赁混淆都是线上事故。**LoRA 推理时的合并（merge）**就是把 `W′ = W + s·B·A` 提前算成一张与 W 同形状的权重，让推理路径彻底退回「一次普通矩阵乘」。判定它是否值得做的量只有两个：合并后输出与双路输出的差（能否忽略），以及合并出错的代价（能否回滚）。\n\n② **最小构成**：四件，少一件就无法复现或无法回退。**基座权重 W**（`d_out × d_in`）：合并的目标矩阵，也是唯一被写坏就回不去的东西。**低秩增量 `ΔW = s·B·A`**：s 是缩放系数，等于 `alpha/r`，不是 1；B、A 是训练产物，两者相乘得到与 W 同形的增量，形状相同但秩只有 r。**合并算子**：一次 `B·A` 的矩阵乘、一次乘 s、一次逐元素加法，输出写进一张新权重——它是有状态的写操作，重跑一次就会把增量叠两遍。**合并态的落盘与标记**：合并后的权重文件、它的来源（基座版本 + adapter 版本 + s），以及一份逐位可用的基座原件。\n\n③ **边界**：四处最容易混。**一、合并不是压缩**：参数量一个没少，`W′` 与 W 大小相同，消失的是 adapter 张量与两次小矩阵乘。**二、合并 ≠ 量化**：量化改每个数的位宽，合并改计算图的形状；两者可叠加，先合并再量化是最常见的组合。**三、合并 ≠ 导出**：合并只发生在权重张量上，导出还要处理分词器、配置、精度声明。**四、合并 ≠ 卸载 adapter**：运行时挂 adapter 是「不合并也能推理」，合并是「让推理不再需要 adapter」——前者的回滚是换指针，后者的回滚是覆盖十几 GB 的权重。\n\n④ **一个最小例子**：`d_in = 1024`、`d_out = 768`、`r = 8`、`alpha = 16`，于是 `s = 2`。W 有 786432 个参数；`B·A` 得到 768×1024 的增量，乘 2 后逐元素加到 W 上，`W′` 与 W 同形。合并态与双路前向在同一批 64 个 token 上最大差 1.804e-15、相对差 6.769e-16，函数没变；增量的范数是 W 的 9.04%，数值秩恰好 8。从这一刻起，推理每层只做一次 `1024×768` 的矩阵乘，那 14336 次乘加与两个张量一起从计算图上消失。",
+      "tips": [
+        "合并前把「基座权重哈希 + adapter id + s」写进一条来源记录：合并态一旦写坏，这是唯一能判断回滚是否回到原点的依据。",
+        "先把 s = alpha/r 与训练配置对齐再动手，合并脚本不要自己猜 alpha；漏乘 s 的输出差是 0.0669，肉眼看不出来。",
+        "合并后立刻做双路对拍：最大绝对差与相对差两个数都记下来，判据固定在 1e-3 以下。"
+      ],
+      "pitfalls": [
+        "以为合并会减小模型体积：参数量不变，省掉的是 adapter 张量与两次额外矩阵乘。",
+        "把合并当成一次性操作而不留回滚路径：权重被覆盖后，fp16 下减法恢复不出原值（实测 11.05% 元素不逐位相等）。",
+        "把运行时挂 adapter 也叫合并：那是不合并的部署形态，切换与回滚的代价完全不同。"
+      ]
+    },
+    {
+      "title": "机制：W′ = W + s·B·A 之后，推理回到一次普通矩阵乘",
+      "body": "合并的式子只有一行：`W′ = W + s·B·A`。合并之后 `W′` 与 `W` 同形（`d_out × d_in`），前向回到 `h = x·W′ᵀ` 一次矩阵乘，A、B 两个张量可以整个丢掉。等式成立靠的是矩阵乘对加法的分配律：`x·(W + s·B·A)ᵀ = x·Wᵀ + s·x·Aᵀ·Bᵀ`，右端正好是训练时的双路前向，所以合并态与训练态在数学上是同一个函数。实跑（fp64，`d_in = 1024`、`d_out = 768`、`r = 8`、`s = 2`）：两种写法的输出最大差 1.804e-15、相对差 6.769e-16，换一批 16 个 token 的输入是 2.220e-15——差异在浮点噪声量级，函数确实没变。\n\n顺序不能反，也不能乱：先 `B@A` 得到 768×1024 的增量，再乘 s，最后逐元素加到 W 上。若把 s 乘进 x 而不是乘进增量，或把转置写反，得到的仍是一个形状合法的权重——`W′` 与 W 同形这条断言照样通过，语义却已经变了。实测把 s 乘两次（`W + s²·B·A`）后输出相对差 0.1339，与「完全没挂 adapter」的 0.13 同级，而形状检查一次也报不出来。这类错误的共同点是：dtype、形状、文件大小全正常，只有把合并态和双路输出对拍才能发现。\n\n「零额外延迟」省的具体是什么：未合并时每 token 每层要做 `1024×768 = 786432` 次乘加，外加低秩支路的 `8×(1024+768) = 14336` 次，占 1.8229%。合并后这 14336 次连同两次小 matmul 与一次逐元素加法一起消失，计算图从「3 次 matmul + 1 次 add」退回「1 次 matmul」。1.82% 的乘加量不是重点，重点是那三次额外算子各自的调度与权重读写——解码阶段 batch 很小，大矩阵乘本来就吃不满算力，延迟主要由算子数量与访存决定（上游数据，本机无 GPU 与真实模型，这段无法复核）。\n\n合并的代价是一次性的：`B@A` 是 768×8 乘 8×1024 的小矩阵乘，只做一次；此后推理不再读 A、B，显存里少掉的是两个张量，而不是权重变小。它的收益结构因此很干脆——把「每个请求都要付的两次小矩阵乘」换成「部署时付一次 768×1024 的加法」。本层增量的范数是 W 的 9.04%，数值秩恰好 8（768 个奇异值里只有 8 个非零），这正是「低秩支路能整段折进一张满矩阵」的原因。",
+      "tips": [
+        "合并脚本按「算 B@A → 乘 s → 加 W」三步写，每步打印形状与范数，出错的那一步立刻暴露。",
+        "等价性验收要同时跑双路与合并态，记录最大绝对差与相对差两个数，只报一个都不够。",
+        "断言 `W′.shape == W.shape` 只能挡住一半转置错误——方形层上转置后形状不变，必须靠输出对拍。"
+      ],
+      "pitfalls": [
+        "以为合并变小了模型：参数量不变，消失的是 adapter 张量与两次额外矩阵乘。",
+        "把 s 乘在输入 x 上：数学上等价，但一旦与量化或算子融合配合就会错位，且中间量语义已变。",
+        "只做形状检查就宣布合并成功：s 乘两次这种错误输出差 0.1339，形状检查完全沉默。"
+      ],
+      "codeLang": "python",
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nd_in, d_out, r = 1024, 768, 8\nalpha = 16.0\ns = alpha / r\n\nW = 0.02 * rng.standard_normal((d_out, d_in))\nA = rng.standard_normal((r, d_in)) / np.sqrt(d_in)\nB = 0.01 * rng.standard_normal((d_out, r))\nX = rng.standard_normal((64, d_in))\n\n# 未合并推理：基座一路 + 低秩一路，两次小矩阵乘后相加\nH_two = X @ W.T + s * (X @ A.T) @ B.T\n\n# 合并：先 B@A 得到与 W 同形的增量，逐元素相加，推理只算一次大矩阵乘\ndW = s * (B @ A)\nW_merged = W + dW\nH_merged = X @ W_merged.T\n\nprint(\"W %s  dW %s  W_merged %s\" % (W.shape, dW.shape, W_merged.shape))\nprint(\"[shape] W_merged same shape as W: %s\" % (W_merged.shape == W.shape))\nprint(\"[out] max |two-path - merged| = %.3e\" % np.abs(H_two - H_merged).max())\nprint(\"[out] rel diff vs max|H| = %.3e\" % (np.abs(H_two - H_merged).max() / np.abs(H_two).max()))\nprint(\"[delta] ||dW||/||W|| = %.4f\" % (np.linalg.norm(dW) / np.linalg.norm(W)))\nprint(\"[rank] rank(dW) = %d , min(d_out,d_in) = %d\" % (np.linalg.matrix_rank(dW), min(d_out, d_in)))\n\nmac_base = d_out * d_in\nmac_extra = r * (d_in + d_out)\nprint(\"[mac] per token: base %d , extra %d , ratio %.4f%%\" % (\n    mac_base, mac_extra, 100.0 * mac_extra / mac_base))\nprint(\"[kernels] two-path = 3 matmul + 1 add = 4 ; merged = 1 matmul\")\n\nX2 = rng.standard_normal((16, d_in))\nprint(\"[out2] new batch max |two-path - merged| = %.3e\" % np.abs(\n    X2 @ W.T + s * (X2 @ A.T) @ B.T - X2 @ W_merged.T).max())\n\n# 语义错法：把 s 乘了两次，形状完全合法，单看形状发现不了\nW_bad = W + s * s * (B @ A)\nprint(\"[s twice] max diff vs merged = %.3e\" % np.abs(X @ W_bad.T - H_merged).max())\nprint(\"[s twice] rel diff = %.4f\" % (np.abs(X @ W_bad.T - H_merged).max() / np.abs(H_merged).max()))"
+    },
+    {
+      "title": "数值：fp16 下的合并误差，以及「合并后还等于训练态吗」",
+      "body": "fp16 只有 11 位有效位（含隐含位），相邻可表示数的相对间距约 4.88e-4。合并这一步要把 `s·B·A` 加到 W 上，加法结果的舍入台阶以 `|W|` 为单位；而真正携带任务信息的增量只有 `|ΔW|` 那么大。于是「增量被吃掉多少」由两个量的比值决定：相对误差约等于 `4.88e-4 / (|ΔW|/|W|)`，与权重绝对值无关，只与「增量相对基座有多小」有关。实跑这一层 `|ΔW|/|W| = 0.0904`，实测增量相对误差 0.0023，与估算同量级。\n\n三种写法摆在一起对比才有信息量。在 fp32 里合并、最后落回 fp16：增量相对误差 0.0023，权重逐元素最大偏差 3.051e-05，输出相对差 0.0002，64 个 token 的 argmax 翻转 0 个。直接在 fp16 里 `W16 + ΔW16`：增量误差 0.0023、权重偏差 3.314e-05、输出相对差 0.0002，翻转仍是 0 个。两者几乎相同，说明这组量级下误差主要来自「结果最终要被舍入到 fp16」这一步，而不是加法在哪做。换成 bf16（8 位有效位；本机 numpy 无该 dtype，用 float32 位运算按就近舍入模拟）：增量误差升到 0.0186（8 倍），权重偏差 2.498e-04，输出相对差 0.0017，64 个 token 里翻转 1 个。\n\n把增量缩小 9 倍（模拟一个很弱的 adapter，`|ΔW|/|W| = 0.0099`）后，同样在 fp16 里合并，增量相对误差从 0.0023 升到 0.0208。这验证了上面那条规律：**不是「fp16 合并危险」，而是「增量越弱、基座越强，合并越吃精度」**。弱 adapter 恰恰是 r 小、alpha 小、只训一两层的常见形态，也是「合并后效果打了折扣」这类反馈的真实来源。\n\n真正让「合并后与训练态不一致」的量级要大得多，而且都来自配置而非精度：`s = alpha/r = 2` 写成 1，输出相对差 0.0669；写成 `r/alpha = 0.5`，0.1004；写成 `s² = 4`，0.1339——与「根本没挂 adapter」的 0.1339 同级。也就是说，舍入误差 0.0002 与漏乘 s 的 0.0669 差 300 倍，验收判据可以由一个数决定：合并态与双路输出的相对差必须低于 1e-3，超过就说明 s、转置或基座版本错了，而不是「精度问题」。",
+      "tips": [
+        "合并前算一次 |ΔW|/|W|：比值低于 0.01 时优先在 fp32 里合并、再降精度写盘。",
+        "把「合并态 vs 双路」的相对差判据钉在 1e-3，舍入误差 0.0002 与配置错误 0.0669 正好被这条线分开。",
+        "记录 alpha、r、s 三个数并与训练配置逐项核对：漏乘 s 的输出差是 0.0669，靠肉眼看不出来。"
+      ],
+      "pitfalls": [
+        "用 bf16 合并又声称「与训练一致」：实测增量误差 0.0186、输出差 0.0017，比 fp16 差 8 倍，还翻了一个 token。",
+        "只看权重最大差下结论：3e-05 的权重差在 64 个 token 上就是 5.9e-04 的输出差，判据要落在输出上。",
+        "把「合并后效果略降」一律归为精度：先查 s 与基座版本，这两项造成的差比舍入大两个数量级。"
+      ],
+      "codeLang": "python",
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nd_in, d_out, r = 1024, 768, 8\nalpha = 16.0\ns = alpha / r\n\nW16 = (0.02 * rng.standard_normal((d_out, d_in))).astype(np.float16)\nA16 = (rng.standard_normal((r, d_in)) / np.sqrt(d_in)).astype(np.float16)\nB16 = (0.01 * rng.standard_normal((d_out, r))).astype(np.float16)\nX = rng.standard_normal((64, d_in))\n\nW32 = W16.astype(np.float32)\nA32 = A16.astype(np.float32)\nB32 = B16.astype(np.float32)\ndW = s * (B32 @ A32)\n\ndef two_path(W, A, B, X):\n    return X @ W.T + s * (X @ A.T) @ B.T\n\ndef to_bf16(x):\n    u = x.astype(np.float32).view(np.uint32)\n    u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000\n    return u.view(np.float32)\n\nH_train = two_path(W32, A32, B32, X)\n\ndef show(tag, Wm):\n    rec = Wm.astype(np.float32) - W32\n    H = X @ Wm.astype(np.float32).T\n    d = np.abs(H - H_train)\n    print(\"[%s] delta rel err = %.4f ; max |rec-dW| = %.3e\" % (\n        tag, np.linalg.norm(rec - dW) / np.linalg.norm(dW), np.abs(rec - dW).max()))\n    print(\"[%s] out max diff = %.3e ; rel = %.4f ; argmax flips = %d/%d\" % (\n        tag, d.max(), d.max() / np.abs(H_train).max(),\n        int((H.argmax(1) != H_train.argmax(1)).sum()), H.shape[0]))\n\nWm32 = (W32 + dW).astype(np.float16)\nWm16 = W16 + dW.astype(np.float16)\nWmbf = to_bf16(W32 + to_bf16(dW))\nshow(\"merge-fp32\", Wm32)\nshow(\"merge-fp16\", Wm16)\nshow(\"merge-bf16\", Wmbf)\nprint(\"[scale] ||dW||/||W|| = %.4f ; max|dW| = %.3e\" % (\n    np.linalg.norm(dW) / np.linalg.norm(W32), np.abs(dW).max()))\n\n# 弱 adapter：增量只有基座的 1%，同样的舍入台阶占增量的比例就大 9 倍\nAw = (A16.astype(np.float32) * 0.11).astype(np.float16)\ndWw = s * (B32 @ Aw.astype(np.float32))\nHw_train = two_path(W32, Aw.astype(np.float32), B32, X)\nWmw = (W32 + dWw).astype(np.float16)\nrecw = Wmw.astype(np.float32) - W32\nHw = X @ Wmw.astype(np.float32).T\nprint(\"[weak] ||dW||/||W|| = %.4f ; delta rel err = %.4f\" % (\n    np.linalg.norm(dWw) / np.linalg.norm(W32), np.linalg.norm(recw - dWw) / np.linalg.norm(dWw)))\nprint(\"[weak] out rel = %.4f ; argmax flips = %d/%d\" % (\n    np.abs(Hw - Hw_train).max() / np.abs(Hw_train).max(),\n    int((Hw.argmax(1) != Hw_train.argmax(1)).sum()), Hw.shape[0]))\n\n# 缩放 s 的三种错法\nfor tag, sc in ((\"s=1\", 1.0), (\"s=r/alpha\", r / alpha), (\"s=squared\", s * s)):\n    Wm = (W32 + sc * (B32 @ A32)).astype(np.float16)\n    H = X @ Wm.astype(np.float32).T\n    print(\"[%s] out rel = %.4f\" % (tag, np.abs(H - H_train).max() / np.abs(H_train).max()))\nH0 = X @ W32.T\nprint(\"[no adapter] out rel = %.4f\" % (np.abs(H0 - H_train).max() / np.abs(H_train).max()))\nprint(\"[s] alpha=%.1f r=%d s=%.4f\" % (alpha, r, s))"
+    },
+    {
+      "title": "部署形态：合并进基座 vs 运行时挂 adapter，切换与回滚的代价",
+      "body": "两种形态的取舍能用三个数判定：租户数 N、切换可容忍停机 T、回滚粒度。**合并态**把 W′ 写回权重文件，每层一次 matmul，常驻权重只有一份；N 个租户就是 N 份完整副本——本层 786432 个 fp16 数、1.5 MB，换到整模型就是十几 GB 级的复制，切换等于换整份权重并更新版本标记，T 是秒到分钟级（换权重与换版本标记的实际耗时属工程经验值，本机无 GPU 与服务栈，无法复核）。**运行时态**让基座常驻一份，adapter 每层只有 14336 个参数、fp16 下 28 KB，是合并态权重的 1.8229%；N 个租户就是 N 份 28 KB，切换等于换指针，T 是毫秒级，代价是每层退回「3 次 matmul + 1 次 add」。\n\n一个反直觉的实测结论：运行时态在数学上并不比合并态差。同一份基座按租户各算各的双路输出，与各自合并态的最大差是 1.832e-15（租户 A）与 1.887e-15（租户 B）——就是同一个函数，只是多付了那两次小矩阵乘。所以「运行时挂 adapter 精度更低」是伪命题；真正不对称的是失败模式。\n\n合并态最容易出事的地方是「合并这个动作有状态」。实测把 A 租户的增量合并进基座后，B 租户在同一份可写文件上再合并一次：B 相对自己基线的输出偏差 0.0992，A 也偏了 0.0936，而且两个租户拿到的输出逐位相同（`allclose` 为 True）。拆开看，`W_deploy − (W + d2)` 的范数与 `d1` 的范数之比正好 1.0000——第一份增量原封不动留在了第二份产物里。租户越多，后合并的那份被污染得越彻底；而前一份从合并那一刻起，就已经不再是它自己的基线了。\n\n回滚路径也完全不同。合并态的回滚是「用原件覆盖」，实测逐位相同、最大差 0.0；运行时态的回滚是「摘掉 adapter 指针」，基座从未被写过，天然可回。于是有一条硬结论：**合并态与多租户互斥**——要么给每个租户一份独立权重文件（存储与加载都 ×N），要么把合并态限定为单租户部署，多租户一律走运行时挂载。N = 1 选合并态省延迟，N 到几十就选运行时态省显存与切换时间。",
+      "tips": [
+        "先数租户：N=1 用合并态，N>1 用运行时态；想「合并态 + 多租户」就必须接受权重文件 ×N 的存储与加载成本。",
+        "合并态部署给每个产物单独目录与版本号，绝不让两个租户先后写同一个权重路径。",
+        "运行时态给 adapter 加显式 id 并在每次请求结束时卸载，泄漏的第一现场是加载日志的顺序。"
+      ],
+      "pitfalls": [
+        "以为一份「已合并」权重能同时服务多个租户：实测两租户输出逐位相同，各自都偏离自己的基线约 0.09。",
+        "把运行时挂 adapter 说成「精度更低」：与合并态差 1.8e-15，差的只是两次小矩阵乘的时间。",
+        "合并态部署只留 W′ 不留 W：回滚只能重新下载基座，离线环境直接卡死。"
+      ],
+      "codeLang": "python",
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nd_in, d_out, r = 1024, 768, 8\nalpha = 16.0\ns = alpha / r\n\nW = 0.02 * rng.standard_normal((d_out, d_in))\nX = rng.standard_normal((64, d_in))\n\ndef make_adapter(seed):\n    g = np.random.default_rng(seed)\n    A = g.standard_normal((r, d_in)) / np.sqrt(d_in)\n    B = 0.01 * g.standard_normal((d_out, r))\n    return A, B\n\nA1, B1 = make_adapter(1)\nA2, B2 = make_adapter(2)\nd1 = s * (B1 @ A1)\nd2 = s * (B2 @ A2)\n\nW_A = W + d1\nW_B = W + d2\nh_A_ok = X @ W_A.T\nh_B_ok = X @ W_B.T\n\n# 事故：服务端只有一份可写权重，A 租户合并进基座后，B 租户在该文件上再合并\nW_deploy = W.copy()\nW_deploy = W_deploy + d1\nW_deploy = W_deploy + d2\nh_A_bad = X @ W_deploy.T\nh_B_bad = X @ W_deploy.T\n\ndef rel(a, b):\n    return float(np.abs(a - b).max() / np.abs(b).max())\n\nprint(\"[tenantA] max diff = %.3e , rel = %.4f\" % (np.abs(h_A_bad - h_A_ok).max(), rel(h_A_bad, h_A_ok)))\nprint(\"[tenantB] max diff = %.3e , rel = %.4f\" % (np.abs(h_B_bad - h_B_ok).max(), rel(h_B_bad, h_B_ok)))\nprint(\"[tenantB] same weights? %s\" % bool(np.allclose(h_A_bad, h_B_bad)))\nprint(\"[contaminate] ||W_deploy - (W+d2)|| / ||d1|| = %.4f\" % (np.linalg.norm(W_deploy - W_B) / np.linalg.norm(d1)))\nprint(\"[contaminate] ||d1||/||W|| = %.4f , ||d2||/||W|| = %.4f\" % (np.linalg.norm(d1) / np.linalg.norm(W), np.linalg.norm(d2) / np.linalg.norm(W)))\n\n# 同一 adapter 合并两次\nW_twice = (W + d1) + d1\nh_twice = X @ W_twice.T\nprint(\"[merge twice] max diff = %.3e , rel = %.4f\" % (np.abs(h_twice - h_A_ok).max(), rel(h_twice, h_A_ok)))\n\n# 正确的运行时形态：基座不动，按租户各算各的（数学上等于各自合并）\nh_A_rt = X @ W.T + s * (X @ A1.T) @ B1.T\nh_B_rt = X @ W.T + s * (X @ A2.T) @ B2.T\nprint(\"[runtime] A max diff vs merged = %.3e ; B max diff vs merged = %.3e\" % (\n      np.abs(h_A_rt - h_A_ok).max(), np.abs(h_B_rt - h_B_ok).max()))\n\n# 回滚到基座：用原件覆盖\nW_rollback = W.copy()\nprint(\"[rollback] bit-equal to base? %s , max diff = %.1f\" % (bool(np.array_equal(W_rollback, W)), np.abs(W_rollback - W).max()))"
+    },
+    {
+      "title": "复现与验收：三类合并事故的现场数据与四步清单",
+      "body": "**事故一：合并后与训练态不一致。** 训练时双路在 fp32 里累加，合并脚本却在 bf16 里做 `W + s·B·A`：实测增量相对误差 0.0186（fp16 是 0.0023）、权重最大偏差 2.498e-04、输出相对差 0.0017，64 个 token 里翻掉 1 个。单看这个数会觉得「不大，是噪声」，于是没人再去查 s——而漏乘 s 的输出差是 0.0669，比它大 300 倍。这就是它容易发生的原因：精度误差小到能被当成随机抖动，配置错误大到能毁掉模型，两者在「输出看起来还行」这件事上表现一致。\n\n**事故二：多个 adapter 互相覆盖（或同一 adapter 合并两次）。** 实测二次合并后输出相对差 0.1340，权重层面 `‖(W′+ΔW) − W′‖/‖ΔW‖ = 1.0000`，即增量被完整叠了两遍。它容易发生是因为合并是**有状态的写操作**：第一步产出的权重文件完全合法，没有任何元数据说明它已经合并过；CI 重跑一次、部署脚本重试一次、运维手工补一次，都会命中。\n\n**事故三：合并后无法回滚到基座。** 只有合并态、没有原件时，只能反算 `W′ − s·B·A`。实测在 fp32 里减再落回 fp16：786432 个元素里 86867 个（11.05%）不能逐位恢复，最大偏差 6.104e-05，是 `max|dW| = 1.078e-02` 的 0.57%；输出相对真基座 1.6250e-04。直接在 fp16 里减是 10.46%。误差虽小，但它是**不可逆的残留**——之后每一次「回滚」都在这个残差上继续叠，训练与推理从此不再共享同一份基座。\n\n**四步验收**：① 合并前记录基座哈希与来源（版本、adapter id、s）；② 合并后跑双路对拍，相对差必须低于 1e-3；③ 给结果打幂等标记（权重元数据里写「已合并 + adapter id」），加载时断言；④ 做一次回滚演练，用原件覆盖并校验逐位相等。顺序不能换：没有哈希就不知道回滚回去的是不是原来那份，没有对拍就分不清「合并写错」还是「adapter 训坏了」，没有幂等标记就挡不住重跑。合并的验收标准不是「跑通了」，而是可重复、可核对、可回退。",
+      "tips": [
+        "把「已合并 + adapter id + s」写进权重元数据并在加载时断言，能挡住绝大多数重跑事故。",
+        "回滚演练用逐位相等判定，不接受「输出差不多」：反算残留 11.05% 元素，会一直留在权重里。",
+        "对拍判据先立：相对差 >1e-3 一律当配置错误查，别先归因为「精度」。"
+      ],
+      "pitfalls": [
+        "用「输出看起来正常」当合并成功的判据，掩盖了 s 漏乘这类 0.06 量级的系统性偏移。",
+        "把回滚理解成「反算一个相反的增量」：那是减法，恢复不出逐位相同的原件。",
+        "合并脚本没有幂等保护，CI 重跑一次就把增量叠了两遍（相对差 0.1340）。"
+      ],
+      "codeLang": "python",
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nd_in, d_out, r = 1024, 768, 8\nalpha = 16.0\ns = alpha / r\n\nW16 = (0.02 * rng.standard_normal((d_out, d_in))).astype(np.float16)\nA16 = (rng.standard_normal((r, d_in)) / np.sqrt(d_in)).astype(np.float16)\nB16 = (0.01 * rng.standard_normal((d_out, r))).astype(np.float16)\nX32 = rng.standard_normal((64, d_in))\n\ndW32 = s * (B16.astype(np.float32) @ A16.astype(np.float32))\ndW16 = dW32.astype(np.float16)\nWm16 = W16 + dW16\n\n# 回滚方式一：留着基座原件，直接覆盖\n# 回滚方式二：只有合并态，靠减掉增量反算（fp32 里减，再落回 fp16）\nback32 = (Wm16.astype(np.float32) - dW32).astype(np.float16)\nbad = int((back32 != W16).sum())\nprint(\"[rollback subtract fp32] elements not bit-equal = %d / %d (%.2f%%)\" % (bad, W16.size, 100.0 * bad / W16.size))\nprint(\"[rollback subtract fp32] max |back - W| = %.3e , max|dW| = %.3e\" % (\n      np.abs(back32.astype(np.float32) - W16.astype(np.float32)).max(), np.abs(dW32).max()))\n\nback16 = Wm16 - dW16\nbad16 = int((back16 != W16).sum())\nprint(\"[rollback subtract fp16] elements not bit-equal = %d / %d (%.2f%%)\" % (bad16, W16.size, 100.0 * bad16 / W16.size))\n\n# 残留误差对输出的影响：反算后与「真正的基座」比\nh_base = X32 @ W16.astype(np.float32).T\nh_back = X32 @ back32.astype(np.float32).T\nprint(\"[rollback output] max diff vs true base = %.3e , rel = %.4e\" % (np.abs(h_back - h_base).max(),\n      np.abs(h_back - h_base).max() / np.abs(h_base).max()))\n\n# 二次合并：把增量再加一遍（没有幂等标记时 CI 重跑一次就是它）\nh_ok = X32 @ Wm16.astype(np.float32).T\nWm2 = Wm16 + dW16\nh2 = X32 @ Wm2.astype(np.float32).T\nprint(\"[double merge] out max diff = %.3e , rel = %.4f\" % (np.abs(h2 - h_ok).max(),\n      np.abs(h2 - h_ok).max() / np.abs(h_ok).max()))\nprint(\"[double merge] ||(Wm+dW) - Wm|| / ||dW|| = %.4f\" % (np.linalg.norm(Wm2.astype(np.float32) - Wm16.astype(np.float32)) / np.linalg.norm(dW32)))"
+    }
+  ]
+}

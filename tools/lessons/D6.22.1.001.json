@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.22.1.001",
+  "sections": [
+    {
+      "title": "概念：预训练目标：下一个词预测 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：训练一个语言模型，需要「每个位置上正确答案是什么」的监督信号。人工标注的代价按 token 计：一段 1e6 token 的语料就要 1e6 条标注，没有任何团队付得起。下一个词预测把文本自己变成标签——同一串 token 右移一位，前 L-1 个位置就各自拥有一个正确答案，监督信号免费且随语料线性增长。没有它，能规模化的只剩句子级分类这类粗粒度目标，模型永远学不到「给定前文，下一个词该是什么」这种词级分布；后果很具体：模型无法生成连贯文本，只能给整段文本打一个标签。\n\n② **最小构成**：四件，逐件分职责。**分词器**（tokenizer，把文本切成 token 的组件）决定词表大小 V 与序列长度，直接决定输出层的宽度和每个位置的信息量。**上下文窗口**决定位置 t 能看到哪些前文，也就是条件概率里「给定」的那部分。**打分器**（通常是 Transformer）为每个位置输出 V 个 logits，即未归一化的打分。**标签移位与损失**把输入右移一位当作标签，对每个位置算交叉熵并取平均。四件缺一不可：没有移位就没有标签，没有打分器就没有可优化的参数，没有分词器就没有「词」这个单位。\n\n③ **边界**：三处最易混。一、它不等于「理解语言」，优化的对象只是「给定前文时下一个 token 的条件概率」，概率高不等于命题真。二、它不是掩码语言模型（MLM，如 BERT：挖掉中间 token、用左右两侧一起预测），而是严格单向、且每个位置都是监督点；MLM 一个句子只能提供被挖掉的那几个位置的信号。三、它不等于指令微调：两者目标函数完全相同，区别只在「哪些位置计 loss」——微调把提问部分的 loss 掩掉，只学回答。\n\n④ **一个最小例子**：词表 4 个 token、三个预测位置，模型给正确 token 的概率分别是 0.8、0.5、0.25。逐位置取负对数：0.2231、0.6931、1.3863，平均**交叉熵**（cross-entropy：正确 token 概率的负对数，按位置取平均）0.7675 nat；**困惑度**（perplexity，PPL：交叉熵取指数）= e^0.7675 ≈ 2.15，读作「模型平均像在 2.15 个等概率候选里犹豫」。若三个位置都是 0.25 的均匀猜测，交叉熵就是 ln4 = 1.3863、困惑度正好 4——这两个数把「模型比瞎猜好多少」变成了一个可比较的标量。",
+      "tips": [
+        "先记住监督信号从哪来：标签就是输入右移一位，不需要人工标注。",
+        "看到「预训练目标」四个字先问三件事：词表多大、上下文多长、哪些位置计 loss。",
+        "PPL 只在同一分词器、同一评测集内可比；换词表就要换成 bits/char 之类的口径。"
+      ],
+      "pitfalls": [
+        "把「预测下一个 token」当成「理解语言」：它优化的是条件概率，不是命题真假。",
+        "把 MLM（BERT 式挖空填空）和自回归下一个词预测混为一谈：前者双向、每句只有几个监督点。",
+        "把 2.15 读成「候选数 2.15 个」：PPL 是逆概率的几何平均，可以不是整数。"
+      ]
+    },
+    {
+      "title": "机制：标签右移一位，对数似然就等于逐位置交叉熵",
+      "body": "一条长度为 L 的 token 序列，训练对是这样造的：输入是前 L-1 个 token（`input_ids`），标签是后 L-1 个 token（`labels = input_ids[1:]`），第 t 个位置的 logits 只对第 t+1 个 token 负责。序列长 10 就得到 9 个训练位置，两个数组只差一位，数据量不用增加——这就是「监督信号免费」的具体含义。损失是所有位置负对数概率的平均：\n\n`L = -(1/(L-1)) * sum_t log p(x_{t+1} | x_<=t)`\n\n实测一条 V=6、L=10 的序列：总对数似然 -14.8853，除以 9 个位置得平均交叉熵 1.6539 nat、PPL 5.227；V=6 的均匀猜测是 ln6 = 1.7918。所以「最大化对数似然」与「最小化交叉熵」是同一件事，只差一个符号和 1/(L-1) 这个常数——很多教程把它们写成两个概念，其实梯度完全一样：对 logits 求导得到 `softmax(z) - onehot(目标)`，代码里就是 `g = np.exp(lp); g[idx, tgt] -= 1`。这也解释了为什么每个位置都是「V 类分类」：V 是词表大小，类别随分词器改变，且频率服从 Zipf，不是教科书里均衡的 K 类。\n\n移位是这一步唯一的手工活，也是最容易错的地方。同一批 logits，改成「位置 t 预测 x_t」（即 `labels = input_ids`，忘记右移），平均交叉熵从 1.6539 掉到 0.3931，PPL 从 5.227 掉到 1.482——**错误的那一版指标更好看**。原因是位置 t 的输入里已经含有 x_t，模型只要学会复制即可。把两种标签各训 60 步（同一批起始参数、lr=0.5），右移版把真正的目标压到 0.4394（PPL 1.552），错位版把「预测自己」压到 0.4068，但它对真正任务的交叉熵是 1.7938，而均匀猜测是 1.7918——一个 token 都没学到。\n\n为什么容易发生？因为错位不触发任何报错：张量形状完全对得上（`(L, V)` 配 `(L,)`），loss 照样单调下降，甚至降得更快。变长 batch 上还有第二种错位：padding 之后按 batch 维度 shift，把上一条样本的尾 token 当成下一条的开头，形状依旧合法。检查方法只有一条：打印 `input_ids[0]` 与 `labels[0]`，确认后者是前者从第 2 个 token 起的切片，并在一个已知序列上验证「给定『首都是』，标签是城市」。",
+      "tips": [
+        "造训练对只做一件事：labels = input_ids[1:]；真实样本上打印前 10 个 token 与标签，肉眼确认整体右移一位。",
+        "变长 batch 先 pad 再 shift，位移必须在同一条序列内完成，不要跨样本借位。",
+        "损失写成「平均负对数概率」，梯度就是 softmax(z) - onehot，不用自己再推一遍。"
+      ],
+      "pitfalls": [
+        "labels = input_ids 不移位：loss 更低、无报错，但模型学的是复制当前 token（实测 0.3931 对 1.6539）。",
+        "把「总对数似然」和「平均交叉熵」混着报：前者是求和、后者除以位置数，两者不能直接对比。",
+        "以为每个位置是独立任务：它们共享同一组参数，梯度是全部位置的平均，位置之间会互相牵制。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 同一条序列、同一批 logits，只改「用哪个位置的目标算 loss」\nimport numpy as np\n\n\ndef log_softmax(a):\n    m = a.max(axis=1, keepdims=True)\n    return a - m - np.log(np.exp(a - m).sum(axis=1, keepdims=True))\n\n\nrng = np.random.default_rng(0)\nV, L = 6, 10\nx = rng.integers(0, V, L)\nz = rng.normal(0.0, 1.0, (L, V))\nz[np.arange(L), x] += 3.0            # 位置 t 的打分里混入了 x_t 本身\nlp = log_softmax(z)\n\nnll_next = -lp[np.arange(L - 1), x[1:]]   # 位置 t 负责 x_{t+1}：右移一位\nnll_self = -lp[np.arange(L), x]           # 位置 t 负责 x_t：忘记右移\nprint(\"词表=%d 序列=%d 计 loss 的位置=%d\" % (V, L, L - 1))\nprint(\"均匀基线           CE=ln(%d)=%.4f PPL=%d\" % (V, np.log(V), V))\nprint(\"右移一位 预测下一个 CE=%.4f PPL=%.3f\" % (nll_next.mean(), np.exp(nll_next.mean())))\nprint(\"忘记右移 预测自己   CE=%.4f PPL=%.3f\" % (nll_self.mean(), np.exp(nll_self.mean())))\nprint(\"总对数似然=%.4f，除以 %d 个位置=%.4f（与上面的 CE 相同）\"\n      % (-nll_next.sum(), L - 1, nll_next.sum() / (L - 1)))\n\n\ndef train(z0, tgt, steps=60, lr=0.5):\n    zz = z0.copy()\n    idx = np.arange(len(tgt))\n    for _ in range(steps):\n        lpp = log_softmax(zz)\n        g = np.exp(lpp)\n        g[idx, tgt] -= 1.0\n        g /= len(tgt)\n        zz -= lr * g\n    return zz\n\n\ndef ce(z, tgt):\n    return float(-log_softmax(z)[np.arange(len(tgt)), tgt].mean())\n\n\nz0 = rng.normal(0.0, 1.0, (L - 1, V))\nz_next = train(z0, x[1:])\nz_self = train(z0, x[:L - 1])\nprint(\"\")\nprint(\"同一批起始参数：CE(预测下一个)=%.4f PPL=%.3f\" % (ce(z0, x[1:]), np.exp(ce(z0, x[1:]))))\nprint(\"按右移标签训 60 步：CE(预测下一个)=%.4f PPL=%.3f\"\n      % (ce(z_next, x[1:]), np.exp(ce(z_next, x[1:]))))\nprint(\"按错位标签训 60 步：CE(预测自己)=%.4f（loss 看起来很漂亮）\" % ce(z_self, x[:L - 1]))\nprint(\"但它对真正任务的 CE=%.4f，均匀猜测是 %.4f，等于一个 token 都没学到\"\n      % (ce(z_self, x[1:]), np.log(V)))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "从交叉熵到困惑度：PPL = exp(平均交叉熵) 的三种读法",
+      "body": "交叉熵是「每个位置给正确 token 的负对数概率」的平均，单位 nat；困惑度（perplexity，记作 PPL）是它的指数：`PPL = exp(平均交叉熵)`，等价于「每个 token 逆概率的几何平均」。三个位置的概率 0.8、0.5、0.25，负对数分别为 0.2231、0.6931、1.3863，平均 0.7675 nat（1.1073 bit/token），PPL = 2.1544；用几何平均算 `(1/0.8 * 2 * 4)^(1/3)` 也是 2.1544，而「先取 PPL 再平均」得到 2.4167——那不是 PPL，是把几何平均换成了算术平均。\n\n**读法一：均匀分布时 PPL 等于词表大小。** V=2、100、32000 时交叉熵分别 0.6931、4.6052、10.3735，PPL 正好 2、100、32000。所以 PPL=32000 最直白的含义是「模型和均匀瞎猜一样差」，而这个数字的大小有一半来自词表——32000 词表的瞎猜线是 32000，不是 1。\n\n**读法二：PPL 只由正确 token 的概率决定，与 V 无关。** 若正确 token 的概率是 p（其余质量怎么分不影响这一项），交叉熵就是 -ln p：p=0.5 时 PPL=2.00，V=100 和 V=32000 一模一样；p=0.1 时 PPL=10.00。所以 PPL 不是「候选个数」，而是「正确 token 的平均逆概率」；把它读成「在 N 个候选里犹豫」只在分布接近均匀时才近似成立。\n\n**读法三：它是几何平均，单点灾难不会线性炸开。** 概率 [0.99, 0.99, 0.001] 的平均交叉熵 2.3093、PPL 10.07，而三个位置的算术平均概率是 0.6603（看起来很健康）；若改成「先 exp 再平均」会得到 334.01，一个位置就把均值拉爆。训练日志里 PPL 从 10 跳到 100，等于平均每 token 的负对数概率涨了 ln10 = 2.303 nat，而不是「有一个位置崩了」。\n\n实践中的读法：同一分词器、同一验证集上比 PPL 才有意义；跨模型比较要换算成 bit/token（= 交叉熵/ln2）或 bit/字符（再除以每 token 的字符数）。PPL 2.15 与 10.07 差 4.7 倍，对应的交叉熵只差 1.54 nat——PPL 是放大的刻度，适合看趋势与相对变化，不能当「准确率」讲。另外，真实大模型（GPT 系列等）报出的 PPL 与词表规模属于上游数据，本机无 GPU 与真实模型无法复核，本文所有数字都来自可复现的 numpy 合成实验。",
+      "tips": [
+        "报 PPL 必须同时给三件事：分词器与词表大小、验证集、以及口径是 per-token 还是 per-char。",
+        "PPL 动 10 倍等于交叉熵动 2.303 nat；把 PPL 的差值直接读成准确率差是最常见的误读。",
+        "跨模型比较先换算成 bit/字符，再谈谁更好；换算只需要交叉熵、ln2 和每 token 的字符数。"
+      ],
+      "pitfalls": [
+        "把 PPL 读成「候选个数」：只有分布接近均匀时才近似成立，p=0.5 时 PPL=2.00 与 V=32000 无关。",
+        "用「先 exp 再平均」算 PPL：[0.99, 0.99, 0.001] 会给出 334.01 而不是 10.07。",
+        "拿不同词表或不同验证集的两个 PPL 直接比大小：换分词粒度就能让同一个模型从 15.42 变 56492.30。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 交叉熵 -> 困惑度：PPL = exp(平均交叉熵)，以及它的三种读法\nimport numpy as np\n\np = np.array([0.8, 0.5, 0.25])\nnll = -np.log(p)\nce = nll.mean()\nprint(\"逐位置 NLL = %s\" % np.round(nll, 4).tolist())\nprint(\"平均交叉熵 = %.4f nat = %.4f bit/token\" % (ce, ce / np.log(2)))\nprint(\"PPL = exp(平均 CE) = %.4f\" % np.exp(ce))\nprint(\"PPL = 每 token 逆概率的几何平均 = %.4f\" % float(np.exp(np.log(1.0 / p).mean())))\nprint(\"先取 PPL 再平均 = %.4f（不是 PPL，是把几何平均换成了算术平均）\"\n      % float(np.exp(nll).mean()))\nprint(\"\")\nprint(\"读法一：均匀分布时 PPL 就等于词表大小\")\nfor V in (2, 100, 32000):\n    print(\"  V=%-6d CE=lnV=%.4f PPL=%.1f\" % (V, np.log(V), np.exp(np.log(V))))\nprint(\"读法二：PPL 只由正确 token 的概率决定，与 V 无关（其余概率均分时 CE=-ln p）\")\nfor pt in (0.5, 0.1):\n    for V in (100, 32000):\n        print(\"  p=%.2f V=%-6d CE=%.4f PPL=%.2f\" % (pt, V, -np.log(pt), 1.0 / pt))\nprint(\"读法三：它是几何平均，一个灾难性位置不会线性炸开\")\nq = np.array([0.99, 0.99, 0.001])\ncq = -np.log(q).mean()\nprint(\"  p=[0.99, 0.99, 0.001] CE=%.4f PPL=%.2f 算术平均概率=%.4f\"\n      % (cq, np.exp(cq), q.mean()))\nprint(\"  若改成先 exp 再平均：%.2f（一个位置就把均值拉爆，那不是 PPL）\"\n      % float(np.exp(-np.log(q)).mean()))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "为什么能学到世界知识与格式：模板几乎免费，事实靠票数",
+      "body": "把语料变成监督信号之后，「学什么」由位置决定。用一个可复现的三元组计数模型（上下文 = 前两个 token，加 0.1 平滑，词表 20）在 280 句「the capital of <国家> is <城市> .」上训练，逐位置交叉熵是：the、capital、of 三个位置各 0.0068，is、城市、句号三个位置各 0.0463，而「国家」位置 1.9505。模板的 5 个位置合计只占全部 loss 的 5.3%，整句平均 0.3014、PPL 1.35。\n\n这张表就是「下一个词预测为什么能学到格式」的答案：模板位置的下一 token 在语料里几乎确定，梯度方向一致，几十句就能压到接近 0。格式（语序、标点、句式）学得快不是模型聪明，而是这些位置的熵本来就低——把语料里反复出现的模式当成监督信号，等价于免费获得了一份「哪里该放什么」的标注。\n\n知识那部分贵得多。城市位置在见过的国家上交叉熵只有 0.0463，因为 P(城市 | 国家, is) 被 40 次共现压成了尖峰；但把 chn 留出、训练时一次都不出现，测试时它的国家位置交叉熵 7.9445（平滑把未见 token 压到极低概率），城市位置 2.9957 = ln20，等于完全均匀——模型对没有共现过的配对一无所知，它不会「推理」出首都是北京，只会数票。\n\n票数可以被伪造，这是这个目标最硬的边界。往训练集里注入 k 条「fra 的首都是 lyon」：k=0 时 P(paris)=0.955、P(lyon)=0.002；k=10 时 0.771/0.194，首选仍是 paris；k=40 时两者都是 0.489，打成平手；k=120 时 P(lyon)=0.741，首选翻成 lyon，同一句真事实的交叉熵从 0.0463 涨到 1.3962。翻转阈值就是正确说法的出现次数（40 次）——参数里的事实等于语料里的票数，重复足够多次的错误说法会被学成「事实」。\n\n所以边界要这样划：它学的是共现统计（哪些 token 在什么上下文后出现得多），不保证命题为真，也不提供出处、时间戳或「单条知识可撤回」的机制；要改一条事实，只能改语料再训，或者外挂检索。这也是为什么事实性必须用外部知识库逐条核对，而不能看验证集 PPL——后者只说明「预测得像语料」，不说明「说得对」。至于真实大模型里「知识存在哪些层、改一个事实要动多少参数」，属于上游研究结论，本机无 GPU 与真实模型无法复核，这里只给可复现的计数模型证据。",
+      "tips": [
+        "把 loss 按位置拆开看：模板位的 loss 早早归零，知识位长期很高，混在一起看不出模型到底缺什么。",
+        "要「可撤回、可溯源、可更新」的知识就别压进参数，改走检索；参数里的事实只能靠重训修改。",
+        "评估事实性用外部知识库逐条核对；验证集 PPL 只衡量「像不像语料」，不衡量真假。"
+      ],
+      "pitfalls": [
+        "以为模型「知道」首都：没共现过的配对，城市位交叉熵就是 ln V（实测 2.9957 = ln20）。",
+        "以为教一次就够：40 次共现才把交叉熵压到 0.0463，10 条相反说法就开始动摇首选。",
+        "以为格式与知识是一回事：模板 5 个位置只占 5.3% 的 loss，格式几乎免费、知识才是成本。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 三元组计数模型：模板位置几乎免费、槽位要吃共现次数、重复的错误说法会赢过正确说法\nimport numpy as np\n\ncountries = [\"fra\", \"deu\", \"ita\", \"esp\", \"jpn\", \"chn\", \"bra\", \"ind\"]\ncities = [\"paris\", \"berlin\", \"rome\", \"madrid\", \"tokyo\", \"beijing\", \"brasilia\", \"delhi\"]\n\n\ndef sent(c, ct):\n    return [\"<s>\", \"<s>\", \"the\", \"capital\", \"of\", c, \"is\", ct, \".\"]\n\n\ndef corpus(pairs, reps, seed):\n    rng = np.random.default_rng(seed)\n    rows = [sent(c, ct) for c, ct in pairs for _ in range(reps)]\n    rng.shuffle(rows)\n    return rows\n\n\ndef count(rows):\n    ctx = {}\n    for s in rows:\n        for i in range(2, len(s)):\n            ctx.setdefault((s[i - 2], s[i - 1]), {})\n            ctx[(s[i - 2], s[i - 1])][s[i]] = ctx[(s[i - 2], s[i - 1])].get(s[i], 0) + 1\n    return ctx\n\n\ndef pr(ctx, a, b, tok, vocab, alpha=0.1):\n    c = ctx.get((a, b), {})\n    return (c.get(tok, 0) + alpha) / (sum(c.values()) + alpha * vocab)\n\n\ndef ce_by_pos(ctx, rows, vocab):\n    per = {}\n    for s in rows:\n        for i in range(2, len(s)):\n            per.setdefault(i, []).append(-np.log(pr(ctx, s[i - 2], s[i - 1], s[i], vocab)))\n    return {i: float(np.mean(v)) for i, v in per.items()}\n\n\nseen = list(zip(countries[:7], cities[:7]))\nheld = (countries[7], cities[7])\nrows = corpus(seen, 40, 1)\nvocab = len({t for s in rows for t in s})\nctx = count(rows)\nper = ce_by_pos(ctx, corpus(seen, 10, 2), vocab)\nnames = [\"<s>\", \"<s>\", \"the\", \"capital\", \"of\", \"国家\", \"is\", \"城市\", \".\"]\nprint(\"词表=%d 训练句=%d（7 个国家各 40 句，chn 未出现）\" % (vocab, len(rows)))\nfor i in range(2, 9):\n    print(\"  位置 %d %-8s CE=%.4f\" % (i, names[i], per[i]))\ntmpl = [2, 3, 4, 6, 8]\navg = float(np.mean([per[i] for i in range(2, 9)]))\nprint(\"模板 5 个位置合计 CE=%.4f，占全部 loss 的 %.1f%%\"\n      % (sum(per[i] for i in tmpl), 100 * sum(per[i] for i in tmpl) / sum(per[i] for i in range(2, 9))))\nprint(\"整句平均 CE=%.4f PPL=%.2f\" % (avg, np.exp(avg)))\nprint(\"\")\nprint(\"边界一：没共现过的国家，模型没有任何知识\")\nper_h = ce_by_pos(ctx, corpus([held], 5, 3), vocab)\nprint(\"  未见国家 %s：国家位 CE=%.4f（见过的是 %.4f），城市位 CE=%.4f（见过的是 %.4f）\"\n      % (held[0], per_h[5], per[5], per_h[7], per[7]))\nprint(\"\")\nprint(\"边界二：语料里重复的错误说法会赢过正确说法（fra -> lyon）\")\nfor k in (0, 10, 40, 120):\n    rows2 = rows + [sent(\"fra\", \"lyon\")] * k\n    ctx2 = count(rows2)\n    p_paris = pr(ctx2, \"fra\", \"is\", \"paris\", vocab)\n    p_lyon = pr(ctx2, \"fra\", \"is\", \"lyon\", vocab)\n    ce_true = -np.log(p_paris)\n    print(\"  注入 %3d 条假事实: P(paris)=%.3f P(lyon)=%.3f 首选=%s 真事实 CE=%.4f\"\n          % (k, p_paris, p_lyon, \"lyon\" if p_lyon > p_paris else \"paris\", ce_true))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "三个真实错误：当分类任务验收、忘记右移标签、跨词表比困惑度",
+      "body": "**错误一：把它当普通分类任务，用 accuracy 验收。** 形态是训练日志只打 top-1 命中率、验收标准写「准确率不低于 0.9」。可下一个词预测的类别是 V 个 token、频率服从 Zipf：V=100 时最高频 token 占 19.28%，前 10 个类型吃掉 56.5% 的语料，后 50 个类型只占 13.3%。实测四个模型——真分布、90% 押最高频、温度 0.5 变尖、温度 2.0 变平——argmax 全落在最高频 token 上，accuracy 全是 0.1928，而 PPL 分别是 39.68、267.28、95.65、51.41。accuracy 只问 argmax 有没有命中，完全不看概率质量：把 90% 的概率押在一个 token 上，accuracy 一分不涨，PPL 从 39.68 恶化到 267.28。更根本的是 accuracy 不可微、不能用来训练，而「类别固定」这个分类任务的前提也不成立——换分词器就换掉了类别集合。\n\n**错误二：忘记右移标签。** 形态见第二节：`labels = input_ids` 而不是 `input_ids[1:]`。实测错位版平均交叉熵 0.3931，好于正确版的 1.6539；训 60 步后「预测自己」降到 0.4068，但对真正任务的交叉熵停在 1.7938，而均匀猜测是 1.7918。它之所以常见，是因为形状完全合法、没有任何报错、loss 曲线还更漂亮——唯一能抓住它的是「打印一条样本的 input 与 label，确认后者整体右移一位」，以及在一个已知序列上验证「给定『首都是』，标签是城市」。\n\n**错误三：跨词表比较困惑度。** 形态是「我们的模型 PPL 从 15.4 降到 8.0，所以更好」，而两次评测用了不同分词器。实测：同一段英文、同一个字符级二元模型（留出集交叉熵 2.7355 nat/字符 = 3.9464 bit/字符），把分词粒度从 1 字符换成 2 字符、4 字符，PPL 从 15.42 变成 237.68、56492.30——模型和文本一个字节都没变。原因是 PPL 是「每 token」的量：token 变粗，每个 token 承载的文本变多，交叉熵按比例放大再取指数。可比的口径是 bit/字符（这里恒为 3.9464）或 bit/byte，且必须固定验证集与分词器。\n\n三个错误的共同点是指标看起来都正常：loss 在降、accuracy 在涨、PPL 在降，但它们衡量的都不是「给定前文预测下一个 token」这件事。最小检查清单三条：一看标签是否右移一位，二看验收用的是交叉熵/PPL 还是 accuracy，三看 PPL 的分词器与验证集是否与基线一致。这三条都过不了，再漂亮的曲线也不说明模型学会了预测。",
+      "tips": [
+        "训练只优化交叉熵；accuracy 只做辅助报表，不能当验收线，更不能当早停依据。",
+        "换分词器后必须重跑基线：旧 PPL 与新 PPL 不可比，可比的是 bit/字符。",
+        "上手前花一分钟打印一条样本的 input/label 对齐，是最便宜的一次性检查。"
+      ],
+      "pitfalls": [
+        "用 top-1 命中率当主指标：四个模型 accuracy 全 0.1928，PPL 差到 6.7 倍（39.68 对 267.28）。",
+        "labels 不减一位：loss 更漂亮，真正任务却停在均匀猜测（1.7938 对 1.7918）。",
+        "跨词表比 PPL：同一模型既能是 15.42 也能是 56492.30，错的是比较而不是数字。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 错误一：用 accuracy 验收下一个词预测（不看概率质量）\n# 错误三：跨词表比困惑度（同一段文本、同一个字符级模型）\nimport numpy as np\n\nV = 100\nq = 1.0 / np.arange(1, V + 1)\nq = q / q.sum()\ncum = np.cumsum(q)\nprint(\"词表 V=%d，真实分布 Zipf(1)：最高频 token 概率 %.4f\" % (V, q[0]))\nprint(\"前 10 个 token 类型占语料 %.1f%%，后 50 个类型只占 %.1f%%\"\n      % (100 * cum[9], 100 * (1 - cum[49])))\nprint(\"\")\nprint(\"四个模型，argmax 全落在最高频 token 上：accuracy 一模一样\")\n\n\ndef report(name, p, acc):\n    ce = float(-(q * np.log(p)).sum())\n    print(\"  %-14s acc=%.4f CE=%.4f PPL=%.2f\" % (name, acc, ce, np.exp(ce)))\n\n\ndef temp(dist, t):\n    a = dist ** (1.0 / t)\n    return a / a.sum()\n\n\np_delta = np.full(V, 0.1 / (V - 1))\np_delta[0] = 0.9\nreport(\"真分布(上界)\", q, q[0])\nreport(\"90% 押最高频\", p_delta, q[0])\nreport(\"T=0.5 变尖\", temp(q, 0.5), q[0])\nreport(\"T=2.0 变平\", temp(q, 2.0), q[0])\nreport(\"均匀(argmax任取)\", np.full(V, 1.0 / V), 1.0 / V)\nprint(\"\")\ntext = (\"a language model is trained to predict the next token given the tokens \"\n        \"before it . the label at position t is the token at position t plus one . \"\n        \"the loss is the mean negative log probability of the correct token . \"\n        \"this single objective turns every document into its own supervision . \"\n        \"a model that predicts the next token well must learn syntax , facts and \"\n        \"the formats that appear again and again in the corpus .\")\nchars = sorted(set(text))\nn = len(text)\ncut = int(n * 0.8)\nbig = {}\nfor a_, b_ in zip(text[:cut - 1], text[1:cut]):\n    inner = big.setdefault(a_, {})\n    inner[b_] = inner.get(b_, 0) + 1\nalpha = 0.5\nnll = 0.0\ncnt = 0\nfor a_, b_ in zip(text[cut - 1:n - 1], text[cut:n]):\n    inner = big.get(a_, {})\n    p = (inner.get(b_, 0) + alpha) / (sum(inner.values()) + alpha * len(chars))\n    nll += -np.log(p)\n    cnt += 1\nc = nll / cnt\nprint(\"字符级二元模型：词表=%d 训练字符=%d 留出字符=%d\" % (len(chars), cut, cnt))\nprint(\"留出集 CE=%.4f nat/字符 = %.4f bit/字符\" % (c, c / np.log(2)))\nprint(\"同一段文本、同一个模型，换成不同分词粒度后的 PPL：\")\nfor k in (1, 2, 4):\n    print(\"  每 token %d 字符: PPL=exp(%.4f x %d)=%.2f，bit/字符仍为 %.4f\"\n          % (k, c, k, np.exp(c * k), c / np.log(2)))\nprint(\"PPL 从 %.1f 涨到 %.0f，模型与文本一个字节都没变\" % (np.exp(c), np.exp(c * 4)))\n",
+      "codeLang": "python"
+    }
+  ]
+}

@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.12.2.001",
+  "sections": [
+    {
+      "title": "概念：模型量化 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：大模型推理的瓶颈常常不是算力，而是显存容量与显存带宽。解码阶段每生成一个 token，都要把全部权重从显存读进计算单元一遍，权重有多大，这一步就要搬多少字节。7e9 参数的模型用 FP16 存要 13.04 GB，一张 24 GB 的卡放完权重只剩一半给 KV 缓存和激活；换成 INT8 是 6.52 GB，INT4 是 3.26 GB，同一张卡能放的上下文长度与并发数都跟着变。量化要给的是一张动手前就能算出来的账：每个参数占几个字节、每个值被舍入到哪个格点、误差有多大、这份误差值不值省下的字节。没有这张账，能做的只有换卡、换更小的模型，或者上线后才发现效果崩了。\n\n② **最小构成**：五件东西，每件管一件事。**位宽**决定一个数占几个比特，FP32/FP16/INT8/INT4 分别对应 4/2/1/0.5 字节。**缩放因子**（scale）把浮点区间映射到整数区间，是所有误差的标尺：步长 `s = max|w| / qmax`。**零点**（zero-point）让整数 0 对齐某个非零浮点值，只有非对称量化才需要；权重通常关于 0 对称，所以对称量化省掉它，激活全正时才用。**粒度**说明一个 scale 覆盖多少个权重：整层一个（逐张量）、每行一个（逐通道）、每 32 个一组一个（分组）。**反量化路径**决定整数在哪里乘回 scale：是在矩阵乘之前还原成浮点，还是让整数乘加完再统一乘 scale——后者才是真正省带宽的做法（存的是整数，算完才放大）。\n\n③ **边界**：四处容易混。一、量化不是剪枝（删掉参数）、不是蒸馏（换小模型）、不是低秩分解（把矩阵拆成两个瘦矩阵）：它不改变参数量，也不改变网络结构，只改变每个参数用几位存。二、量化不是「压缩文件后能原样解开」：舍入是不可逆的有损映射，原始权重找不回来。三、量化不等于低精度训练：BF16 训练是为了梯度数值稳定，量化是为了部署时的字节数，两者的目的与阶段都不同。四、位宽减半不保证速度翻倍：解码受带宽限制时速度大致随字节数反比上升，但预填充阶段是算力受限，还要看硬件有没有整数乘加单元、反量化有没有被融进内核；真实 GPU 上这些条件是否满足，本机无 GPU/torch 无法复核（上游数据）。\n\n④ **一个最小例子**：一份 256×512 的权重，实测 `max|w| = 4.7743`。INT8 对称量化取 `qmax = 127`，步长 `s = 4.7743/127 = 0.037593`，于是一个权重 `1.0` 被舍成 `round(1.0/0.037593) = 27`，反量化得 `27 × 0.037593 = 1.0150`，误差 0.0150，不超过半个步长 0.0188。整份权重 131072 个数的均方根误差是 0.010846，相对误差 1.079%。同一份权重压到 INT4：`qmax = 7`，步长 0.682049，均方根误差 0.196772，相对误差 19.582%，步长与误差都正好是 INT8 的 18.14 倍。这组对比就是「省一半字节要付多少误差」的全部内容。",
+      "tips": [
+        "先问「省的是哪一份字节」：权重、激活、KV 缓存可以分开量化，收益与风险各不相同，混在一起谈没有意义。",
+        "看到「INT4 比 INT8 快一倍」先怀疑：位宽减半只保证字节数减半，速度要看硬件指令与反量化是否融合。",
+        "记住步长公式 `s = 范围/级数` 与「误差上限是半个步长」，这是判断某层能不能压到 INT4 的第一把尺。"
+      ],
+      "pitfalls": [
+        "把量化当成无损压缩：反量化只能还原到最近的格点，原始权重不可恢复。",
+        "以为量化能减少计算量：乘加次数一点没变，省的只是字节数与访存。",
+        "把低精度训练（BF16 训练）与量化部署当成同一件事：前者为数值稳定，后者为部署字节数。"
+      ]
+    },
+    {
+      "title": "一条公式、两处误差：scale、舍入与截断分别吃掉多少精度",
+      "body": "量化只有一条公式：`q = clip(round(w / s), -qmax, qmax)`，反量化 `w' = q * s`，其中 `s = max|w| / qmax`。所有误差都从这一行里出来，而且只有两个出口：**舍入**把每个值挪到最近的格点，误差上限是半个步长；**截断**把超出 `[-qmax*s, qmax*s]` 的值直接压到边界上，误差上不封顶——被砍掉多少就丢多少。用整层的 `max|w|` 定 scale 时截断项恒为零，误差只剩舍入，此时 `qmax*s` 恰好等于最大绝对值，脚本里打印的饱和占比是 0.0000%，这不是偶然，是 min-max 的定义。\n\n实测这份 256×512、`max|w|=4.7743` 的权重：INT8 步长 0.037593，均方根误差 0.010846，相对误差 1.079%；INT4 步长 0.682049，均方根误差 0.196772，相对误差 19.582%。两个位宽的步长之比是 `127/7 = 18.14`，误差之比也正好是 18.14——因为舍入误差近似服从 `[-s/2, s/2]` 上的均匀分布，均方根是 `s/√12`：`0.037593/3.4641 = 0.010852`，与实测 0.010846 只差万分之六。这条关系比任何经验规则都好用：换位宽、换粒度、换 clip 分位数，都只是在改 `s`。\n\n截断这一侧要单独看。把范围收到 p99.9（保 99.9% 的幅值），步长从 0.037593 降到 0.026086，看起来更精细，但 MSE 从 `1.176e-04` 涨到 `2.353e-04`，其中 75.9% 的误差来自被砍掉的尾部；收到 p95 更是涨到 `1.323e-02`，是原来的 112 倍。**在高斯权重上裁尾是纯亏的**：尾部那 5% 的值本身就携带能量，砍掉它们换来的步长收益补不回来。裁尾只在离群值极稀疏、且对输出几乎无贡献时才划算——第五节的实测会给出这种反转：同一招让权重 MSE 差了三个数量级，输出误差反而更好。所以「该不该 clip」不能只看权重分布，必须看端到端输出。\n\n收益侧的账同样要算成字节：7e9 参数的模型，FP32 26.08 GB、FP16 13.04 GB、INT8 6.52 GB、INT4 3.26 GB；按 HBM 2.0 TB/s 建模，解码每 token 搬一遍权重，上限分别是 71.4 / 142.9 / 285.7 / 571.4 tok/s。这四个数是**算术上界**，不是实测：真实 GPU 上能否兑现取决于内核是否融合反量化、权重能否驻留片上缓存、以及预填充阶段的算力瓶颈，本机无 GPU/torch，无法复核（上游数据）。能确定的是方向：位宽每降一半，字节数与带宽压力就减半，而误差按步长平方增长。",
+      "tips": [
+        "先算步长再谈精度：`s = 范围/级数`，然后用 `s/√12` 预估均方根误差，与实测对得上就说明模型没错。",
+        "把 clip 与 round 分开测：只改范围一个变量，才知道误差主要来自截断还是舍入。",
+        "对称量化适合权重（关于 0 对称），非对称量化多存一个零点，适合全正的激活。"
+      ],
+      "pitfalls": [
+        "用最大绝对值定 scale 就以为没有误差：尾部确实没砍，但步长被离群值撑大，舍入误差反而变大。",
+        "以为位宽减半速度就翻倍：省下的是字节数，速度取决于硬件与内核融合，预填充阶段甚至不受益。",
+        "反量化时用错 scale 或漏掉 zero-point：误差不是变小，而是整体偏移，比量化误差严重得多。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 对称量化 q = clip(round(w/s), -qmax, qmax)，反量化 w' = q*s；s = max|w| / qmax\n# 同一个高斯权重张量：INT8 与 INT4 的步长与误差，以及位宽换来的字节数\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nW = rng.normal(0.0, 1.0, (256, 512))\nprint(\"shape=%s n=%d max=%.4f std=%.4f\" % (W.shape, W.size, np.abs(W).max(), W.std()))\n\ndef q_sym(W, bits, pct=100.0):\n    qmax = 2 ** (bits - 1) - 1\n    s = np.percentile(np.abs(W), pct) / qmax\n    q = np.clip(np.round(W / s), -qmax, qmax)\n    return q * s, s, qmax\n\nfor bits in (8, 4):\n    Wq, s, qmax = q_sym(W, bits)\n    e = W - Wq\n    sat = 100.0 * np.mean(np.abs(W) > qmax * s)\n    print(\"INT%d qmax=%3d step=%.6f rms=%.6f rel=%.5f sat=%.4f%%\"\n          % (bits, qmax, s, np.sqrt(np.mean(e ** 2)),\n             np.linalg.norm(e) / np.linalg.norm(W), sat))\n\nprint()\nprint(\"clipping: percentile picks the range, step shrinks\")\nfor pct in (100.0, 99.9, 99.5, 99.0, 95.0):\n    Wc, sc, qmax = q_sym(W, 8, pct)\n    hi = np.percentile(np.abs(W), pct)\n    clip_loss = np.mean((W - np.clip(W, -hi, hi)) ** 2)\n    tot = np.mean((W - Wc) ** 2)\n    print(\"  p%-5.1f step=%.6f mse=%.3e clip_share=%.1f%%\"\n          % (pct, sc, tot, 100.0 * clip_loss / tot))\n\nprint()\nprint(\"bytes: 7e9 params, 2.0 TB/s modeled upper bound\")\nn = 7.0e9\nfor name, b in ((\"FP32\", 4.0), (\"FP16\", 2.0), (\"INT8\", 1.0), (\"INT4\", 0.5)):\n    print(\"  %-5s bytes=%.1f weights=%6.2f GB tok_per_s<=%7.1f\"\n          % (name, b, n * b / 1024 ** 3, 2.0e12 / (n * b)))",
+      "codeLang": "python"
+    },
+    {
+      "title": "逐张量、逐通道、分组：粒度决定谁被离群值拖累",
+      "body": "粒度就是「一个 scale 管多少个数」。逐张量整层共用一个 scale，实现最省事，代价是任何一个离群值都会把步长撑大，其余 99% 的数只能挤在很少的格点上。逐通道每个输出行一个 scale，离群值只污染它自己那一行。分组介于两者之间，每 32 或 128 个元素一组，是 INT4 权重量化的常见配置。三者的差别不是「精度高一点低一点」，而是「离群值的影响范围有多大」。\n\n第一组实验把第 7 行整体放大 12 倍：INT8 逐张量 MSE `5.433e-03`，逐通道 `1.379e-04`，分组 `7.887e-05`——逐通道比逐张量好 39.4 倍；INT4 更夸张，逐张量 `0.9431`，逐通道 `0.04221`（22.3 倍），分组 `0.02696`。原因可以直接算：逐张量的步长是 `0.25545`，非离群行的幅值大约在 ±4 以内，能用的格点只有 `2×4/0.25545 ≈ 31.3` 个，也就是一个 8 位编码实际只剩 5 位有效精度。逐通道把 scale 换成每行自己的 `max`，非离群行立刻回到接近 255 个格点。\n\n第二组实验把离群值换到第 13 列（仍是放大 12 倍）：INT8 逐张量 `3.804e-03`、逐通道 `5.431e-04`（好 7.0 倍）、分组 `8.956e-05`（好 42.5 倍）；INT4 是 `0.8432` / `0.1691` / `0.02964`。逐通道仍然有改善，但比第一组小得多，分组才是主力——因为逐通道是沿输出行切分，而这次离群值沿输入维分布，行切分切不断它。**选粒度前先确定离群值在哪个维度**：权重的离群值常按输出通道聚集，激活的离群值常按 token（也就是列）聚集，切错维度等于没切。\n\n粒度还有一笔常被忽略的账：scale 本身要存、要读。分组量化每 32 个元素存一个 fp32 scale，在 INT4 下元数据占到总字节数的 20.00%，INT8 下 11.11%；逐通道在 INT4 下是 3.03%，逐张量只有 0.05%。所以「越细越好」并不成立：分组把误差压到逐通道的 1/6，代价是多付 17 个百分点的存储；如果内核在内层循环里反复读这些 scale，带宽也会被吃掉一部分（真实内核怎么读，本机无 GPU/torch 无法复核）。工程上的默认组合是权重逐通道或分组、激活逐张量或逐 token，取的是误差与开销的平衡点。",
+      "tips": [
+        "先定位离群值在哪个维度再选粒度：权重看输出通道，激活看 token，切错维度几乎无收益。",
+        "粒度每细一档就多一份 scale 的存储与读取，要连同元数据一起算显存，INT4 分组能吃掉 20%。",
+        "判断粒度够不够，最快的办法是同一份权重分别按三档量化，比较重构误差与端到端输出误差。"
+      ],
+      "pitfalls": [
+        "以为逐通道一定优于逐张量：离群值若沿通道内（token 维）分布，逐通道只带来 7 倍改善，远不如分组。",
+        "只比较权重重构误差，不看端到端输出误差：两者的最优选择可能相反。",
+        "忽略 scale 的存储与读取：分组量化时元数据能占总字节数的两成，显存账会算错。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 同一份 64x256 权重，逐张量 / 逐通道 / 分组(32) 三种粒度；离群值分别放在行与列\nimport numpy as np\n\nrng = np.random.default_rng(7)\nbase = rng.normal(0.0, 1.0, (64, 256))\n\ndef quant(W, bits, mode, group=32):\n    qmax = 2 ** (bits - 1) - 1\n    if mode == \"tensor\":\n        s = np.abs(W).max() / qmax\n        return np.clip(np.round(W / s), -qmax, qmax) * s\n    if mode == \"channel\":\n        s = np.abs(W).max(axis=1, keepdims=True) / qmax\n        return np.clip(np.round(W / s), -qmax, qmax) * s\n    Wg = W.reshape(W.shape[0], -1, group)\n    s = np.abs(Wg).max(axis=2, keepdims=True) / qmax\n    return (np.clip(np.round(Wg / s), -qmax, qmax) * s).reshape(W.shape)\n\ndef show(tag, W):\n    print(tag)\n    for bits in (8, 4):\n        out = []\n        for mode in (\"tensor\", \"channel\", \"group\"):\n            Wq = quant(W, bits, mode)\n            out.append(\"%s=%.3e\" % (mode, np.mean((W - Wq) ** 2)))\n        print(\"  INT%d mse %s\" % (bits, \"  \".join(out)))\n\nW1 = base.copy()\nW1[7] *= 12.0\nshow(\"outlier on row 7 (x12):\", W1)\nprint(\"  per-tensor step=%.5f, normal rows keep about %.1f levels\"\n      % (np.abs(W1).max() / 127, 2 * 4.0 / (np.abs(W1).max() / 127)))\nW2 = base.copy()\nW2[:, 13] *= 12.0\nshow(\"outlier on col 13 (x12):\", W2)\n\nprint()\nprint(\"metadata: every scale stored as fp32\")\nfor bits in (8, 4):\n    for mode, ng in ((\"tensor\", 1), (\"channel\", 64), (\"group\", 64 * 8)):\n        meta, data = ng * 4, 64 * 256 * bits / 8.0\n        print(\"  INT%d %-7s scales=%3d meta=%5d B data=%5.0f B overhead=%.2f%%\"\n              % (bits, mode, ng, meta, data, 100.0 * meta / (meta + data)))",
+      "codeLang": "python"
+    },
+    {
+      "title": "PTQ 与 QAT 的分工：校准集定范围，伪量化定梯度",
+      "body": "训练后量化（PTQ）不动权重，只把一小批校准数据过一遍前向，统计每层激活的动态范围，据此定 scale 与 zero-point，然后做静态量化推理。它便宜：几十分钟、不需要标签、不需要梯度。校准集在这里的唯一职责是回答「这一层的输入大概落在什么区间」——它不参与训练，只提供统计量，所以它的**分布**比它的**大小**重要得多。\n\n实测把这件事拆开看。权重固定为逐通道 INT8，只换激活范围的来源：用与线上同分布的代表集（`max|x| = 67.0`）定范围，测试集输出相对误差 0.0971；换成幅度只有 0.40 倍的短样本集（`max|x| = 26.7`）定范围，误差涨到 0.3332，是前者的 3.4 倍——测试集里 0.08% 的激活越过上界被截断，而越界的恰恰是幅值最大、对输出贡献最大的那些。**范围被低估 2.5 倍，输出误差就翻了 3.4 倍**，这就是「校准集不具代表性」的量化后果。\n\n分位数裁剪在这组激活上是反效果：同一份代表集，取 p99.9（范围 19.95）误差 0.4311，取 p99.0（范围 2.62）误差 0.7428，都比 min-max 的 0.0971 差 4 到 8 倍。原因和第二节的结论一致——这组激活的离群点占 0.2%、单个幅度到 30 倍标准差，能量集中在被裁掉的那一小撮里。所以「裁到 99.9% 分位」不是可以照抄的默认值：它能不能赚，取决于离群点占比、幅度，以及它们对输出的实际贡献，只能实测。\n\n量化感知训练（QAT）换了一条路：在训练图里插伪量化节点，前向时把权重和激活真的舍入到整数格点，反向时用直通估计（STE）把梯度原样传给浮点影子权重——因为舍入的导数几乎处处为零，不绕过就没法训。实测（FP32 测试 MSE 0.1325）：INT8 逐张量 PTQ 已经到 0.1362，QAT 只再降 0.2%，几乎白干；INT4 逐张量 PTQ 是 1.5573（FP32 的 11.8 倍），QAT 压到 1.1472，降 26.3%；INT4 逐通道从 0.9031 降到 0.6631，降 26.6%。分工因此很明确：**INT8 用 PTQ 就够，QAT 的收益出现在 INT4 这种 PTQ 明显掉点的场景**，而且它只能补回一部分——QAT 之后仍是 FP32 的 8.7 倍误差。真实框架（TensorRT、torch.ao、GPTQ/AWQ）里的校准与 QAT 细节、以及它们在某些模型上的具体掉点，本机无 GPU/torch 无法复核（上游数据）；本节给出的只是机制层面的 numpy 复刻。",
+      "tips": [
+        "校准集按线上流量分层抽样：长度分位、领域、语言都要覆盖，几百到几千条足以估出范围。",
+        "PTQ 掉点先调粒度与 clip 分位数，再考虑 QAT——QAT 的成本是重训一遍，收益只在低位宽时明显。",
+        "QAT 里伪量化的位置必须与部署时逐层一致，训练用一套、推理用另一套是白训。"
+      ],
+      "pitfalls": [
+        "拿训练集首尾几百条当校准集：长度与领域分布和线上不同，范围会系统性偏窄。",
+        "照抄「裁到 99.9 分位」：本机实测在这组激活上它比 min-max 差 4.4 倍，裁剪与否必须实测。",
+        "以为 QAT 能救一切：INT4 逐张量 QAT 之后仍是 FP32 的 8.7 倍误差，位宽选错训练补不回来。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 上：校准集决定激活范围（权重固定逐通道 INT8），看测试集输出相对误差\n# 下：QAT 用伪量化 + STE，让权重自己去适配 INT8/INT4\nimport numpy as np\n\nrng = np.random.default_rng(11)\nd_in, d_out = 128, 32\nW = rng.normal(0.0, 0.08, (d_out, d_in))\n\ndef act(n, scale, seed):\n    r = np.random.default_rng(seed)\n    X = r.normal(0.0, 1.0, (n, d_in))\n    out = r.random((n, d_in)) < 0.002\n    return (X + out * r.normal(0.0, 30.0, (n, d_in))) * scale\n\nX_cal, X_short, X_test = act(192, 1.0, 1), act(192, 0.40, 2), act(384, 1.0, 3)\nY = X_test @ W.T\nqmax = 127\ns = np.abs(W).max(axis=1, keepdims=True) / qmax\nWq = np.clip(np.round(W / s), -qmax, qmax) * s\nprint(\"act max: cal=%.1f short=%.1f test=%.1f\"\n      % (np.abs(X_cal).max(), np.abs(X_short).max(), np.abs(X_test).max()))\nfor tag, Xc, pct in ((\"cal p100\", X_cal, 100.0), (\"short p100\", X_short, 100.0),\n                     (\"cal p99.9\", X_cal, 99.9), (\"cal p99.0\", X_cal, 99.0)):\n    hi = np.percentile(np.abs(Xc), pct)\n    sa = hi / qmax\n    Yq = (np.clip(np.round(X_test / sa), -qmax, qmax) * sa) @ Wq.T\n    print(\"  %-11s range=%6.2f step=%.4f sat=%5.2f%% out_rel=%.4f\"\n          % (tag, hi, sa, 100 * np.mean(np.abs(X_test) > hi),\n             np.linalg.norm(Y - Yq) / np.linalg.norm(Y)))\n\nprint()\nr2 = np.random.default_rng(41)\ndi, do, n = 64, 32, 256\nWs = r2.normal(0.0, 1.0, (do, di))\nX = r2.normal(0.0, 1.0, (n, di))\nYt = X @ Ws.T + r2.normal(0.0, 0.3, (n, do))\ntr, te = np.arange(192), np.arange(192, 256)\n\ndef fake(W, bits, mode=\"tensor\"):\n    qm = 2 ** (bits - 1) - 1\n    s = (np.abs(W).max() if mode == \"tensor\"\n         else np.abs(W).max(axis=1, keepdims=True)) / qm\n    return np.clip(np.round(W / s), -qm, qm) * s\n\ndef mse(W):\n    return float(np.mean((X[te] @ W.T - Yt[te]) ** 2))\n\ndef train(W0, steps, lr, quant):\n    W = W0.copy()\n    for _ in range(steps):\n        Wf = fake(W, *quant) if quant else W\n        W = W - lr * (2.0 * (X[tr] @ Wf.T - Yt[tr]).T @ X[tr] / len(tr))\n    return W\n\nW_fp = train(np.zeros((do, di)), 1500, 0.20, None)\nprint(\"QAT: fp32 mse=%.4f\" % mse(W_fp))\nfor bits, mode in ((8, \"tensor\"), (4, \"tensor\"), (4, \"channel\")):\n    ptq = fake(W_fp, bits, mode)\n    qat = train(W_fp, 800, 0.10, (bits, mode))\n    print(\"  INT%d %-7s ptq=%.4f qat=%.4f drop=%.1f%%\"\n          % (bits, mode, mse(ptq), mse(qat),\n             100 * (1 - mse(qat) / mse(ptq))))",
+      "codeLang": "python"
+    },
+    {
+      "title": "三个真实错误：范围定错、粒度切错、掉点不监控",
+      "body": "**错误一：校准集不具代表性。**形态是拿训练集首尾几百条、或者只拿短请求做校准，离线验收也用同一批短样本，于是两处同源、指标全绿。上一节实测：代表集 `max|x| = 67.0`，短样本集只有 26.7，用它定范围后测试集输出相对误差从 0.0971 涨到 0.3332，饱和只有 0.08%——**0.08% 的越界元素就换来了 3.4 倍的误差**。为什么容易发生：范围估计只依赖最大值这一个统计量，样本分布窄一点它就系统性偏小；而校准脚本通常直接复用训练 dataloader 的前 N 条，恰好是最短、最简单的那些。\n\n**错误二：逐张量遇到离群值。**形态是一份权重里有一列（或一行）幅度是其余的十几倍，逐张量 scale 被它撑大，其余所有权重一起变粗。实测一个 10 类分类器：`FP32 准确率 0.9363`；把第 63 列放大 12 倍（该维输入 std 只有 0.000304，几乎不影响决策），INT8 逐张量权重重构相对误差 0.04118、准确率掉到 0.8900（−4.63 点），逐通道 0.9247（−1.15 点），分组 0.9343（−0.20 点）；INT4 逐张量直接崩到 0.0932（−84.30 点，随机猜是 0.10），逐通道 0.2828（−65.35 点），只有分组还守在 0.8818（−5.45 点）。为什么容易发生：这列离群值在 FP32 下完全无害，检查权重统计也看不出它会伤害量化；而 `max|w|` 一取，步长就被抬到 12 倍。\n\n**错误三：量化后不监控精度掉点。**形态是上线只对比 loss 或权重重构误差，不跑任务指标。同一个实验里，INT8 逐张量的权重相对误差只有 0.04118（4.1%），准确率却掉了 4.63 个点；更极端的是裁剪实验——把范围收到 p99.0，权重 MSE 从 `2.076e-05` 涨到 `2.660e-02`（差了 1281 倍），看上去是灾难，但端到端输出相对误差反而从 0.09272 降到 0.02011（好 4.6 倍）。**权重误差与任务指标可以完全反向**，拿权重重构误差做验收，既可能放走真掉点，也可能否掉好方案。\n\n三个错误的共同点：量化把误差从「训练时能看到」搬到了「部署后才暴露」。训练 loss 不统计量化误差，权重重构误差又不代表任务效果，中间那一层只能靠贴近线上的校准集与任务指标补上。落地做法是三条：校准集按线上流量分层抽样；量化前后各跑一遍任务指标并留 FP32 影子对比；对权重做一次离群值扫描，先看 `max|w|` 与中位幅值的比值——比值超过一个数量级，就别用逐张量。",
+      "tips": [
+        "量化验收必须跑任务指标：权重重构误差与任务准确率在本机实测里可以完全反向。",
+        "校准集按长度分位、领域、语言分层抽样，并且离线验收集必须与校准集不同源。",
+        "上线保留 FP32 影子流量，按天对比指标差异，掉点往往集中在某一类输入上。"
+      ],
+      "pitfalls": [
+        "用训练集首尾几百条做校准：分布偏窄，范围系统性低估，长输入直接被截断。",
+        "看到权重误差 4% 就发布：实测任务准确率掉了 4.63 个点，而 INT4 逐张量掉了 84 个点。",
+        "只监控平均指标：掉点集中在少数输入类型上，平均值会把它稀释成「看起来正常」。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 错误二/三：一份权重，第 63 列放大 12 倍但该维输入几乎为 0；看权重重构误差 vs 任务准确率\n# 附：clip 让权重 MSE 变差 1000 倍，输出误差反而更小\nimport numpy as np\n\nrng = np.random.default_rng(3)\nd, k, per = 64, 10, 400\nmu = rng.normal(0.0, 1.0, (k, d))\nmu /= np.linalg.norm(mu, axis=1, keepdims=True)\nr = np.random.default_rng(10)\nX = np.vstack([mu[i] + 0.30 * r.normal(0.0, 1.0, (per, d)) for i in range(k)])\ny = np.repeat(np.arange(k), per)\nX[:, 63] *= 0.001\nW = mu.copy()\nW[:, 63] = r.normal(0.0, 1.0, k) * 12.0\nacc0 = np.mean((X @ W.T).argmax(1) == y)\nprint(\"fp32 acc=%.4f (col 63 is 12x, its input std=%.6f)\"\n      % (acc0, X[:, 63].std()))\n\ndef q_w(W, bits, mode, group=16):\n    qm = 2 ** (bits - 1) - 1\n    if mode == \"tensor\":\n        s = np.abs(W).max() / qm\n        return np.clip(np.round(W / s), -qm, qm) * s\n    if mode == \"channel\":\n        s = np.abs(W).max(axis=1, keepdims=True) / qm\n        return np.clip(np.round(W / s), -qm, qm) * s\n    Wg = W.reshape(W.shape[0], -1, group)\n    s = np.abs(Wg).max(axis=2, keepdims=True) / qm\n    return (np.clip(np.round(Wg / s), -qm, qm) * s).reshape(W.shape)\n\nfor bits in (8, 4):\n    for mode in (\"tensor\", \"channel\", \"group\"):\n        Wq = q_w(W, bits, mode)\n        rel = np.linalg.norm(W - Wq) / np.linalg.norm(W)\n        a = np.mean((X @ Wq.T).argmax(1) == y)\n        print(\"  INT%d %-7s w_rel=%.5f acc=%.4f drop=%+.2f pts\"\n              % (bits, mode, rel, a, 100 * (a - acc0)))\n\nprint()\nr3 = np.random.default_rng(21)\ndi2, do2, n2 = 128, 64, 512\nW2 = r3.normal(0.0, 0.05, (do2, di2))\nW2[:, 3] = r3.choice([-1.0, 1.0], do2) * 2.0\nX2 = r3.normal(0.0, 1.0, (n2, di2))\nX2[:, 3] *= 0.001\nY2 = X2 @ W2.T\nfor pct in (100.0, 99.0):\n    hi = np.percentile(np.abs(W2), pct)\n    s2 = hi / 127\n    W2q = np.clip(np.round(W2 / s2), -127, 127) * s2\n    print(\"  p%-5.1f step=%.6f w_mse=%.3e out_rel=%.5f\"\n          % (pct, s2, np.mean((W2 - W2q) ** 2),\n             np.linalg.norm(Y2 - X2 @ W2q.T) / np.linalg.norm(Y2)))",
+      "codeLang": "python"
+    }
+  ]
+}

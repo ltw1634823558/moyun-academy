@@ -1,0 +1,76 @@
+{
+  "kp_id": "D6.24.8.001",
+  "sections": [
+    {
+      "title": "概念：束搜索与贪心的取舍 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：自回归生成每一步只产出一张「下一个 token 的概率表」，而一句话是这些选择连起来的结果。贪心解码（greedy decoding）每步只取概率最大的那一个 token（token 是词表里的一个符号，可以是一个字、一个词或一个标点；取最大值的操作叫 argmax），一旦选错就永不回头。可判定的后果是这样：在一张 5 行条件概率表上（词表 A、B、C、D、结束符 `</s>`，最多 6 步），贪心走出的序列是 `A A A A A </s>`，整条概率 **0.002069**；把同一张表交给宽度 k=2 的束搜索，得到 `B </s>`，概率 **0.121500**，是贪心的 **58.7 倍**，而贪心那条路径在 **1365** 条合法候选里只排第 **38**。束搜索与贪心的取舍（beam search vs greedy decoding）要回答的就是：为了这条更好的序列，愿意多花几倍的打分次数、又愿意接受什么样的副作用。\n\n② **最小构成**，四件东西，缺一件就不是束搜索：\n\n- **打分器（scorer）**：给一条未完成的路径算一个可比较的分。最常用的是累计对数概率 `sum log p(y_t | y_<t)`；长度归一化只是它的变体（除以 `|y|^α`），换的是「哪条算好」，不换「留几条」。\n- **候选池（beam / live set）**：每一步同时保留 k 条未结束的前缀。k=1 时它退化成「每步只留一条」，k>1 时它才可能在第二步捡回第一步丢掉的词。\n- **结束符收集器（finished 列表）**：遇到 `</s>` 的路径要移出候选池、单独收好，最后在 finished 里比，而不是在池子里比。漏掉这一件，最优点往往是一条永远不结束的长路径。\n- **剪枝器（pruner）**：每步把 k×V 个扩展（V 是词表大小）按分数排序取前 k。它的成本就是束搜索相对贪心的全部溢价：k 倍打分、k 倍显存。\n\n③ **边界**，三处最容易混。一、束搜索不是**采样**：它每步都取分数最高的 k 条，整个过程不掷骰子，同样的输入永远给同样的输出；采样按分布抽取，temperature 与 top-p 改的是分布形状，不改变「保留几条」。二、束搜索不是**穷举/Viterbi**：k 有限就一定会剪掉真最优，它只是近似；本机这张表上 k=2 恰好命中了 1365 条里的第一名，那是这张表的性质，不是保证。三、**长度惩罚不属于束搜索本身**：它是打分器的补丁，改了它，候选池的宽度与顺序都没变，变的只是最后谁被选中。\n\n④ **一个最小例子**：词表 5 个符号、最多 6 步、5 行条件概率（根行 A 0.28、B 0.27、C 0.25、D 0.18、`</s>` 0.02）。根行最大值是 A，所以贪心进 A 链，A 行给 A 0.62，一路 4 个 0.62 之后只剩 `</s>` 0.05，整条 0.002069。宽度 2 的束搜索在第 0 步同时留 A(0.28) 与 B(0.27)，第 1 步就发现 B 行给 `</s>` 0.45，于是 `B </s>` = 0.121500 进 finished；A 链继续走到 0.002069，比不过。成本：贪心 **26** 次打分（5 步 × 5 个符号 + 最后 1 次强制收尾），beam k=2 = **47** 次。**注意赢家只有 2 个 token**——这就是第 3、4 节要拆的「偏短」种子。",
+      "codeLang": "python",
+      "tips": [
+        "四件套记全：打分器、候选池、finished 列表、剪枝器；漏掉 finished，最优点常常是一条不结束的长路径。",
+        "判据：能报出「贪心那条的概率、beam 那条的概率、两者长度、每步打分次数 k×V」就算分清。",
+        "本机 toy 上贪心 0.002069 / beam 0.121500，差 58.7 倍，而打分次数只差 1.8 倍——这就是取舍的全部张力。"
+      ],
+      "pitfalls": [
+        "把束搜索当成「多跑几次贪心取最好」：它每步共享候选池、按累计分剪枝，不是独立重跑。",
+        "以为宽度 k 是质量旋钮：本机 k 从 2 加到 8，概率一分不涨，打分次数涨 3.26 倍。"
+      ]
+    },
+    {
+      "title": "机制：贪心一条路走到黑，束搜索每步留 k 条并比较整条路径的总概率",
+      "body": "把两条路线摊到同一张表上逐路径比，差别只有两行数字，但含义很硬。代码块先把 **1365** 条以 `</s>` 结尾、长度不超过 6 的候选全部枚举出来当参照系，再分别跑贪心与宽度 1/2/4 的束搜索。\n\n**贪心不是选错了，是每一步都只对自己那一步负责**。根行 A 0.28 是最大值，贪心只能进 A；A 行又把 0.62 给回 A，于是第二、三、四、五步仍然是 A；最后一步只剩 `</s>` 0.05 可收尾。整条 `A A A A A </s>` 的概率是 0.28 × 0.62⁴ × 0.05 = **0.002069**，在 1365 条里排名 **38**。前 37 名它一条都看不见——它手里只有一条路径，没有第二条可以拿来比。\n\n**束搜索的翻盘点在 B 行**。k=2 时第 0 步同时留 A(0.28) 与 B(0.27)；第 1 步 B 行给 `</s>` 0.45，于是 `B </s>` = 0.27 × 0.45 = **0.121500** 直接进 finished。A 链还要再走 4 步才凑出 0.002069，两者差 **58.7 倍**。k=4 的结果一字不差，打分次数却从 47 涨到 89——这是第 3 节要拆的「收益递减」的第一个证据。\n\n**一个反直觉的细节**：宽度 1 的束搜索并不等于贪心。代码里 k=1 的输出是单 token 的 `</s>`（p=**0.020000**），因为 beam 把「这一步就结束」也当成候选去比较，而贪心必须把 A 链走到尽头。k=2 的 finished 前三名是 `B </s>` 0.1215、`</s>` 0.0200、`A </s>` 0.0140——**finished 列表是第四件部件，不是装饰**。\n\n**成本**：贪心 **26** 次打分（5 步 × 5 个符号 + 最后 1 次强制收尾），k=2 是 **47** 次，k=4 是 **89** 次。打分次数按 k×V×步数 涨，词表越大，束搜索的溢价越贵，这也是工程上 beam 一般只开到 4~8 的原因（真实系统的经验值属上游数据，本机无真实大模型与 GPU 无法复核）。",
+      "codeLang": "python",
+      "code": "# REAL python 3.12 + numpy 2.5.4（toy 分布：5 行手写条件概率表，代替真实模型的 logits）\nimport math\nimport numpy as np\n\nVOCAB = [\"A\", \"B\", \"C\", \"D\"]\nEOS = \"</s>\"\nROWS = {\n    \"\":  {\"A\": .28, \"B\": .27, \"C\": .25, \"D\": .18, \"</s>\": .02},\n    \"A\": {\"A\": .62, \"B\": .15, \"C\": .10, \"D\": .08, \"</s>\": .05},\n    \"B\": {\"A\": .08, \"B\": .04, \"C\": .40, \"D\": .03, \"</s>\": .45},\n    \"C\": {\"A\": .08, \"B\": .20, \"C\": .55, \"D\": .07, \"</s>\": .10},\n    \"D\": {\"A\": .02, \"B\": .03, \"C\": .85, \"D\": .01, \"</s>\": .09},\n}\nMAXLEN = 6  # 最后一步强制收尾，所以所有候选都以 </s> 结尾，长度可以直接比\n\ndef row(pre):\n    return ROWS[pre[-1]] if pre else ROWS[\"\"]\n\ndef logp(seq):\n    p, pre = 1.0, ()\n    for t in seq:\n        p *= row(pre)[t]\n        pre = pre + (t,)\n    return math.log(p)\n\ndef greedy():\n    pre, out, calls = (), [], 0\n    for step in range(MAXLEN):\n        opts = [EOS] if step == MAXLEN - 1 else VOCAB + [EOS]\n        t = max(opts, key=lambda v: row(pre)[v])\n        calls += len(opts)\n        out.append(t); pre = pre + (t,)\n        if t == EOS:\n            break\n    return tuple(out), calls\n\ndef beam(k):\n    live, done, calls = [((), 0.0)], [], 0\n    for step in range(MAXLEN):\n        toks = [EOS] if step == MAXLEN - 1 else VOCAB + [EOS]\n        nxt = []\n        for pre, s in live:\n            for v in toks:\n                calls += 1\n                seq = pre + (v,)\n                s2 = s + math.log(row(pre)[v])\n                if v == EOS:\n                    done.append((seq, s2))\n                else:\n                    nxt.append((seq, s2))\n        nxt.sort(key=lambda x: x[1], reverse=True)\n        live = nxt[:k]\n    done.sort(key=lambda x: x[1], reverse=True)\n    return done, calls\n\nallseq = [s for s, _ in beam(10 ** 6)[0]]\ng, g_calls = greedy()\nrank = sorted(allseq, key=logp, reverse=True).index(g) + 1\nprint(\"候选（以 </s> 结尾、长度 <= 6）：%d 条\" % len(allseq))\nprint(\"贪心：%-28s p=%.6f 长度=%d 排名=%d/%d 打分=%d\" % (\" \".join(g), np.exp(logp(g)), len(g), rank, len(allseq), g_calls))\nfor k in (1, 2, 4):\n    pool, calls = beam(k)\n    print(\"beam k=%d：%-24s p=%.6f 长度=%d 打分=%d\" % (k, \" \".join(pool[0][0]), np.exp(pool[0][1]), len(pool[0][0]), calls))\nprint(\"贪心 / k=2 概率比：%.1f 倍\" % (np.exp(logp(beam(2)[0][0][0])) / np.exp(logp(g))))\nprint(\"k=2 的 finished 前三：\", \" | \".join(\"%s %.4f\" % (\" \".join(s), np.exp(v)) for s, v in beam(2)[0][:3]))\n",
+      "tips": [
+        "比较对象变了：贪心比「当前 5 个候选」，beam 比「k 条完整前缀的累计分」。",
+        "把「这一步就结束」也当候选，所以宽度 1 的 beam 与贪心并不等价（本机 k=1 输出单 token 的 </s>，p=0.020000）。",
+        "成本按 k×V×步数涨：贪心 26 次打分，k=2 是 47 次，k=4 是 89 次。"
+      ],
+      "pitfalls": [
+        "手写 beam 时把 finished 和 live 混在一个列表里排序，短路径会永远赢。",
+        "以为 k=1 就等价于贪心：本机差出一条 p=0.020000 的单 token 输出。"
+      ]
+    },
+    {
+      "title": "机制：k 越大越贵，收益在 k=2 就到顶——计算量 ×k 与收益递减",
+      "body": "宽度 k 买到的是什么，扫一遍就清楚：同一张表、同一套候选，只改 k，看最优概率与打分次数怎么一起动。\n\n**收益在 k=2 就到顶**。代码块先跑 oracle（全枚举 1365 条）拿到上界 0.121500，再扫 k。k=1 拿到的是单 token 的 `</s>`（0.020000，因为「提前结束」也是候选）；k=2 拿到 0.121500，等于 oracle；k=3、4、8 一条都没多找到，最优仍是 0.121500，而打分次数从 47 涨到 68、89、**153**——k=8 是 k=2 的 **3.26 倍**成本、**0** 收益。真实模型上这条曲线不会这么陡（词表几万、路径更多），但形状一致：宽度从 1 加到 4~5 有明显收益，再往上每加一倍宽度只换来千分位的提升（上游数据，本机无真实大模型无法复核）。\n\n**为什么必然递减**：束搜索是在一棵宽度为 V、深度为 L 的树上做「每层只留 k 个节点」的剪枝。k 增大时被保住的前缀集合单调变大，所以最优分单调不降；但一旦「真最优路径的每一个前缀都已经在池子里」，k 再加只是把排第 k+1 的垃圾也留着，一分不涨。判据很硬：**先算 oracle 上界，再看 k 追到几，追上就停**。本机是 k=2 追上，于是 3~8 全是浪费。\n\n**开放生成上的副作用**：在翻译、摘要这类「有参考答案」的任务上，束搜索通常更好；但在开放对话、故事续写上，它倾向给出更短、更模板化、更「安全但无聊」的输出，且并不一定被人类偏好投票选中。这是文献与线上系统的结论，属**上游数据，本机无真实大模型/GPU 无法复核**；本机的 toy 只能证明机制方向：raw 口径下 beam 的赢家 `B </s>` 只有 **2 个 token**，而 6 token 的最好候选 `A A A A B </s>` 概率只有 **0.004504**，差 **27 倍**——**每多一个 token 就多乘一个小于 1 的数，总概率天然惩罚长序列**。\n\n**所以 chat 场景改用了采样**：束搜索优化的是「模型自己给的概率」，对话要的是「多样性 + 不塌缩 + 不吃最保守的那条」。目标不同，换算法不解决；这也是第 4 节要把长度惩罚和采样放在一起讲的原因。",
+      "codeLang": "python",
+      "code": "# REAL python 3.12 + numpy 2.5.4（同一张 toy 表，扫宽度 k）\nimport math\nimport numpy as np\n\nVOCAB = [\"A\", \"B\", \"C\", \"D\"]\nEOS = \"</s>\"\nROWS = {\n    \"\":  {\"A\": .28, \"B\": .27, \"C\": .25, \"D\": .18, \"</s>\": .02},\n    \"A\": {\"A\": .62, \"B\": .15, \"C\": .10, \"D\": .08, \"</s>\": .05},\n    \"B\": {\"A\": .08, \"B\": .04, \"C\": .40, \"D\": .03, \"</s>\": .45},\n    \"C\": {\"A\": .08, \"B\": .20, \"C\": .55, \"D\": .07, \"</s>\": .10},\n    \"D\": {\"A\": .02, \"B\": .03, \"C\": .85, \"D\": .01, \"</s>\": .09},\n}\nMAXLEN = 6\n\ndef row(pre):\n    return ROWS[pre[-1]] if pre else ROWS[\"\"]\n\ndef logp(seq):\n    p, pre = 1.0, ()\n    for t in seq:\n        p *= row(pre)[t]\n        pre = pre + (t,)\n    return math.log(p)\n\ndef beam(k):\n    live, done, calls = [((), 0.0)], [], 0\n    for step in range(MAXLEN):\n        toks = [EOS] if step == MAXLEN - 1 else VOCAB + [EOS]\n        nxt = []\n        for pre, s in live:\n            for v in toks:\n                calls += 1\n                seq = pre + (v,)\n                s2 = s + math.log(row(pre)[v])\n                if v == EOS:\n                    done.append((seq, s2))\n                else:\n                    nxt.append((seq, s2))\n        nxt.sort(key=lambda x: x[1], reverse=True)\n        live = nxt[:k]\n    done.sort(key=lambda x: x[1], reverse=True)\n    return done, calls\n\noracle = beam(10 ** 6)[0]\nprint(\"oracle（%d 条全枚举）：%s p=%.6f 长度=%d\" % (len(oracle), \" \".join(oracle[0][0]), np.exp(oracle[0][1]), len(oracle[0][0])))\nprev = 0.0\nfor k in (1, 2, 3, 4, 8):\n    pool, calls = beam(k)\n    p = np.exp(pool[0][1])\n    print(\"k=%d 最优=%-18s p=%.6f 长度=%d 打分=%d 比 k-1 增益=%.6f\" % (\n        k, \" \".join(pool[0][0]), p, len(pool[0][0]), calls, p - prev))\n    prev = p\nprint(\"k=8 相对 k=2：打分 %.2f 倍，概率增益 %.6f\" % (beam(8)[1] / beam(2)[1], np.exp(beam(8)[0][0][1]) - np.exp(beam(2)[0][0][1])))\n",
+      "tips": [
+        "先算 oracle 上界（本机 1365 条全枚举 = 0.121500），再看 k 追到几，追上就停。",
+        "打分次数是 k×V×步数，V 越大越贵，所以工程上 beam 一般 4~8。"
+      ],
+      "pitfalls": [
+        "把 k 开到 16/32 求心安：本机 k=8 是 k=2 的 3.26 倍打分、0 收益。",
+        "拿「开放生成更短」当 bug 修：那是总概率口径的系统性偏好，不是随机故障。"
+      ]
+    },
+    {
+      "title": "机制：长度惩罚把 2 token 拉到 6 token，先拉上来的却是重复串",
+      "body": "长度惩罚能把「短赢」这条规律扭过来，但它先扭出来的往往不是好句子。\n\n**公式与效果**。打分器从 `log p(y)` 换成 `log p(y) / |y|^α`（另一套常见实现是 GNMT 的 `log p / ((5+|y|)/6)^α`，两套在同一份候选上给出的 α 有效值差很多）。代码块扫 α：α=0 与 α=0.5 的赢家都是 2 token 的 `B </s>`（归一化分 −2.1078 / −1.4905）；α=1.0 时赢家换成 6 token 的 `A A A A B </s>`，p=**0.004504**，归一化分 **−0.9005**。\n\n**但拉上来的第一条是重复串**。`A A A A B </s>` 里有 4 个连续的 A。原因不神秘：在总概率口径下，长候选只能是「每步都很自信」的串，而模型最自信的往往是重复自己。加上 no-repeat-bigram 屏蔽（任一相邻二元组不许出现第二次）后，赢家换成 `D C C B </s>`，p=**0.007574**，归一化分 **−0.9766**——比被屏蔽的那条（−0.9005）**更差**，文本却更像话。**分数与质量在这里第一次分家**，第 5 节会把这件事当成错误来讲。\n\n**这个旋钮的有效值取决于候选**。两条候选概率比 **26.25** 倍、长度 2 对 5，翻转点 α* = ln(26.25)/ln(2.5) = **3.566**；真实系统 α 常取 0.6~1.0 就能起效，是因为那里的长短候选概率差通常在 2 倍以内（上游数据，本机无真实模型无法复核）。结论：α 不是无量纲的魔法数，换模型、换任务必须重扫。\n\n**与采样的取舍**。同一张表、固定种子跑 300 次采样：T=1.0 得到 **163** 种不同输出、平均 logp **−5.6502**；T=0.5 得到 **76** 种、−4.3958；T=1.5 得到 **176** 种、−6.0534；top-p=0.5 只剩 **3** 种、−3.4360。而 beam 只给 1 种、−2.1078。读法很直接：**beam 用多样性换概率，采样用概率换多样性**；top-p 收紧就是把采样往 beam 的行为上拉，T 升高则是往反方向推。要「对」用 beam，要「像人、不重复」用采样，要两者兼得就得多候选重排（rerank），而不是继续加宽。",
+      "codeLang": "python",
+      "code": "# REAL python 3.12 + numpy 2.5.4（同一张 toy 表，扫宽度 k）\nimport math\nimport numpy as np\n\nVOCAB = [\"A\", \"B\", \"C\", \"D\"]\nEOS = \"</s>\"\nROWS = {\n    \"\":  {\"A\": .28, \"B\": .27, \"C\": .25, \"D\": .18, \"</s>\": .02},\n    \"A\": {\"A\": .62, \"B\": .15, \"C\": .10, \"D\": .08, \"</s>\": .05},\n    \"B\": {\"A\": .08, \"B\": .04, \"C\": .40, \"D\": .03, \"</s>\": .45},\n    \"C\": {\"A\": .08, \"B\": .20, \"C\": .55, \"D\": .07, \"</s>\": .10},\n    \"D\": {\"A\": .02, \"B\": .03, \"C\": .85, \"D\": .01, \"</s>\": .09},\n}\nMAXLEN = 6\n\ndef row(pre):\n    return ROWS[pre[-1]] if pre else ROWS[\"\"]\n\ndef logp(seq):\n    p, pre = 1.0, ()\n    for t in seq:\n        p *= row(pre)[t]\n        pre = pre + (t,)\n    return math.log(p)\n\ndef beam(k):\n    live, done, calls = [((), 0.0)], [], 0\n    for step in range(MAXLEN):\n        toks = [EOS] if step == MAXLEN - 1 else VOCAB + [EOS]\n        nxt = []\n        for pre, s in live:\n            for v in toks:\n                calls += 1\n                seq = pre + (v,)\n                s2 = s + math.log(row(pre)[v])\n                if v == EOS:\n                    done.append((seq, s2))\n                else:\n                    nxt.append((seq, s2))\n        nxt.sort(key=lambda x: x[1], reverse=True)\n        live = nxt[:k]\n    done.sort(key=lambda x: x[1], reverse=True)\n    return done, calls\n\ndef rep(seq):\n    g = [(seq[i], seq[i + 1]) for i in range(len(seq) - 1)]\n    return len(g) != len(set(g))\n\ndef search(k, alpha=0.0, block=False):\n    pool, _ = beam(k)\n    if block:\n        pool = [(s, v) for s, v in pool if not rep(s)]\n    return sorted(pool, key=lambda x: x[1] / (len(x[0]) ** alpha), reverse=True)\n\nfor alpha in (0.0, 0.5, 1.0, 2.0):\n    for block in (False, True):\n        s, v = search(8, alpha, block)[0]\n        print(\"alpha=%.1f 屏蔽=%-5s 赢家=%-20s p=%.6f 长度=%d 归一化分=%.4f\" % (\n            alpha, block, \" \".join(s), np.exp(v), len(s), v / (len(s) ** alpha)))\n\na, b = (\"B\", EOS), (\"D\", \"C\", \"C\", \"C\", EOS)\nratio = np.exp(logp(a) - logp(b))\nprint(\"翻转点：%s(p=%.4f,长度%d) 对 %s(p=%.4f,长度%d) 概率比 %.2f，alpha* = ln(比)/ln(长度比) = %.3f\" % (\n    \" \".join(a), np.exp(logp(a)), len(a), \" \".join(b), np.exp(logp(b)), len(b), ratio,\n    math.log(ratio) / math.log(len(b) / len(a))))\n\nrng = np.random.default_rng(7)\ndef sample(T=1.0, top_p=1.0, n=300):\n    outs = []\n    for _ in range(n):\n        pre, out = (), []\n        while len(out) < MAXLEN:\n            toks = VOCAB + [EOS]\n            p = np.array([row(pre)[t] for t in toks], dtype=float)\n            if T != 1.0:\n                p = np.exp(np.log(p) / T)\n            p = p / p.sum()\n            order = np.argsort(-p)\n            keep = order[:int(np.searchsorted(np.cumsum(p[order]), top_p) + 1)]\n            q = p[keep] / p[keep].sum()\n            t = toks[int(keep[int(rng.choice(len(keep), p=q))])]\n            out.append(t); pre = pre + (t,)\n            if t == EOS:\n                break\n        outs.append(tuple(out))\n    return outs\n\nfor T, tp in ((0.5, 1.0), (1.0, 1.0), (1.5, 1.0), (1.0, 0.5)):\n    outs = sample(T, tp)\n    lps = [logp(o) for o in outs]\n    print(\"采样 T=%.1f top_p=%.1f：%d 种输出 平均长度=%.2f 平均 logp=%.4f 最好 logp=%.4f\" % (\n        T, tp, len(set(outs)), np.mean([len(o) for o in outs]), np.mean(lps), max(lps)))\n",
+      "tips": [
+        "归一化分只在同一套候选内部可比，跨模型不可比。",
+        "长度惩罚与 no-repeat-ngram 是一对：前者拉长短，后者防重复；本机 α=1 时两者缺一不可。",
+        "翻转点可以算：α* = ln(概率比)/ln(长度比)，本机是 3.566。"
+      ],
+      "pitfalls": [
+        "把 α 当固定常数抄：本机翻转点 3.566，取决于候选概率比，换模型必须重扫。",
+        "以为采样与 beam 只差随机性：本机 300 次采样 T=1.0 有 163 种输出，beam 只有 1 种。"
+      ]
+    },
+    {
+      "title": "真实错误：beam 开太大、忘了长度惩罚、把高概率当高质量",
+      "body": "三种错误都在真实项目里出现，且都不报错，只能靠对照数据看出来。\n\n**错误一：把 k 开大当成质量旋钮**。形态是 `beam_size=8` 拍脑袋写进配置。本机数据：k=8 花 **153** 次打分（贪心 26 次的 5.9 倍、k=2 的 3.26 倍），最优概率仍是 0.121500，与 k=2 一字不差——多花的 100 多次一分没买到。为什么容易犯：宽度是唯一一个「看起来像超参」的数字，调大在验证集上偶尔会涨，掩盖了真正的旋钮是打分器与候选池的构造。判据：先跑 oracle（本机 1365 条枚举）拿到上界，再看 k 到几追上，追上就停。\n\n**错误二：忘了长度惩罚，或把它当固定常数**。形态是直接 `sum(logprobs)` 取 argmax。本机 α=0 的赢家是 2 token 的 `B </s>`；真实系统上这表现为漏译、答一半就停。反过来，一开 α 就拉到 `A A A A B </s>` 这种重复串，必须同时上 no-repeat-ngram 才有可用输出（本机换成 `D C C B </s>`）。为什么容易犯：两个补丁分属两处代码（打分处、后处理处），单独看都「生效了」。本机翻转点 α*=3.566 说明这个值强依赖候选概率比，抄别人的 0.6 很可能无效。\n\n**错误三：把高概率当高质量**。形态是「beam 分最高 = 最好」。本机 beam 的第一名 `B </s>` 只有 2 个 token、概率 0.121500；屏蔽重复后的 `D C C B </s>` 归一化分 −0.9766，比被屏蔽的重复串 −0.9005 更低，但只有它读得通。为什么容易犯：模型给的概率是**模型的自评**，它衡量「这句话在训练分布下有多常见」，不衡量「这句话对不对、有没有用」。在 toy 上这个偏差被放大到荒谬：全场最高分是一条两个符号的「我停了」。",
+      "codeLang": "python",
+      "tips": [
+        "三个错误都不报错，只能靠 oracle 分数与人工看样本发现。",
+        "先看长度分布：偏短先查长度惩罚，重复先查 no-repeat-ngram。"
+      ],
+      "pitfalls": [
+        "以为「分高就是好」：本机最高分是一条 2 token 的停止串 B </s>（0.121500）。",
+        "以为「beam 更慢所以更准」：本机 k=8 与 k=2 输出完全相同，只多花 3.26 倍打分。"
+      ]
+    }
+  ]
+}

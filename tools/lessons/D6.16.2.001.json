@@ -1,0 +1,84 @@
+{
+  "kp_id": "D6.16.2.001",
+  "sections": [
+    {
+      "title": "概念：KV Cache 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：自回归解码（每次只生成一个 token，再把它接回输入继续算）里，生成第 t 个 token 时要做三件事：给新 token 算 Q/K/V，让它的 Q 去和前面所有 token 的 K 打分，再用 softmax 权重把那些 token 的 V 加权求和。没有缓存，这三件事每步都得对整段上下文重来：第 t 步要重新投影 t 个 token、算一张 t×t 的分数矩阵，而这一步真正新增的信息只有 1 个 token。可判定的后果有两条：一是每步乘加次数随上下文长度平方增长，129 个 token 时无缓存是有缓存的 129 倍，384 个 token 时变成 384 倍；二是生成 256 个 token 的整段过程里，同一段前缀被重复投影几百次，算力几乎全花在重算已经算过的东西上（第 2 节实测：5.670e11 对 1.458e14 次乘加）。KV Cache 的做法是：把每个 token 在每一层算出的 K 和 V 存下来，下一步只算新 token 的 Q/K/V，再拿新 Q 去和存着的 K/V 做注意力。\n\n② **最小构成**：四件东西，缺一不可。**K 缓存**：形状 `[batch, kv_heads, seq_len, head_dim]` 的数组，存每个 token 在每层每个 KV 头上的 key 向量；**V 缓存**：同形状，存 value 向量。只存 K 和 V，不存 Q——Q 只被当前这一步用一次，存下来没有哪一步会回头读它。**写指针**：一个整数 cur_len，等于已缓存的 token 数；新 token 的 K/V 写到 cur_len 这一格，写完 cur_len += 1，这个位置同时就是位置编码（position id）的依据。**读窗口**：decode 时只读 `[0, cur_len]` 这一段，注意力于是从「n 个 query 对 n 个 key」退化成「1 个 query 对 n 个 key」。工程上还多一层**块管理**：预分配还是按块分配、请求结束怎么回收、相同前缀能不能共用——它不属于数学定义，但决定显存会不会被浪费掉一半（第 4 节算到 54.8% 对 99.4%）。\n\n③ **边界**：三处最容易混。第一，KV Cache 不是「模型权重缓存」：权重是常量、与输入无关、进程启动就固定；KV Cache 是每个请求、每个 token 现算出来的激活值，请求结束就该释放。第二，它不是训练里的「激活值缓存」：激活重算（activation checkpointing）省的是反向传播要用的中间结果，KV Cache 省的是前向里重复计算的 K/V，一个为 backward、一个为 decode，方向相反。第三，它不等于 RNN 的隐状态：RNN 把历史压成一个定长向量，显存不随序列涨，但信息被压掉了；KV Cache 给每个 token 都留一份 K/V，显存线性涨，换来的正是「能精确回看到任意一个历史 token」。另外，「前缀缓存（prefix caching）」不是另一个机制，它就是复用已有 KV 块的做法，属于 KV Cache 的上层调度。\n\n④ **一个最小例子**：取 7B 量级：32 层、32 个 KV 头、每头 128 维、fp16（每元素 2 字节）——这组配置取自公开的 7B 级模型，属上游数据，本机没有权重也没有 GPU，下面只验算这套算术。一个 token 在一层里的 K 是 32×128 = 4096 个数，V 又是 4096 个，合起来 8192 个数 = 16 KB；乘 32 层，一个 token 占 512 KB。生成到 1024 个 token：512 KB × 1024 = 512 MB，约等于 7B 模型 fp16 权重（13 GiB）的 1/26；生成到 4096 个 token 就是 2 GB，到 32768 个 token 是 16 GB，比权重还大（比值 1.23）。这个乘法只用四个数：层数、KV 头数、每头维度、序列长——第 3 节把它写成公式并算到 GB。",
+      "tips": [
+        "四件套记牢：K 缓存、V 缓存、写指针 cur_len、读窗口 [0, cur_len]；Q 不进缓存。",
+        "一个 token 的缓存字节数 = 2 × 层数 × KV头数 × head_dim × 每元素字节；先背这个，再乘序列长和 batch。",
+        "缓存是激活值不是权重：请求结束就该释放，跨请求复用只能靠前缀共享（块表 + 写时复制）。"
+      ],
+      "pitfalls": [
+        "以为 Q 也要缓存：Q 只被当前这一步用一次，存下来没有读者，只会白占显存。",
+        "把 KV Cache 与「模型权重缓存」混为一谈：权重是常量、与输入无关，KV 是每个请求现算的激活值。",
+        "以为缓存是近似、会掉精度：因果掩码下 K/V 一旦算出就是常量，缓存与全量重算逐位等价。"
+      ]
+    },
+    {
+      "title": "机制：decode 每步只算一个新 token——重复计算从 O(n²) 压到 O(n)",
+      "body": "先定位「重复」到底重复在哪。因果掩码（causal mask，第 i 个 token 只能看 0..i）决定了第 i 个 token 的 K/V 只由它自己和之前的 token 算出，后面追加再多 token 也不会改写它——所以某个 token 的 K/V 一旦算出，在整个生成过程里就是常量。没有缓存时，第 t 步为了拿到这些常量，得把整段上下文重新投影一遍：n 个 token 各做一次 Q/K/V 投影和一次输出投影（合起来 4 次 d×d），再算 n×n 的分数矩阵。有缓存时，第 t 步只投影 1 个新 token，分数矩阵从 n×n 退化成 1×n：新 Q 与 n 个历史 K 各点积一次，再对 n 个 V 加权。\n\n下面这段代码不跑真模型，只按这两条式子**数乘加次数**（MAC）：模型取 32 层、32 头、每头 128 维（d = 4096，配置同上节、属上游数据；本机只算乘加次数），提示 128 个 token、再生成 256 个。无缓存第 t 步是 4·n·d² + 2·d·n²，有缓存第 t 步是 4·d² + 2·d·n。它给的是**成本模型的计算结果**，不是 GPU 上的实测耗时——但这层账本来就是算术，不跑推理也能算准。\n\n实跑四个采样点（n 是这一步的上下文长度）：第 1 步 n=129，有缓存 2.181e9、无缓存 2.814e11、倍数 129.00；第 64 步 n=192，2.198e9 对 4.220e11、192.00；第 128 步 n=256，2.215e9 对 5.669e11、256.00；第 256 步 n=384，2.248e9 对 8.633e11、384.00。\n\n倍数精确等于 n，原因不是某一项压过另一项，而是一个恒等式：无缓存第 t 步干的活，正好是「有缓存第 t 步的活」做 n 遍——n 个 token 各投影一次（对 1 个），n 个 query 各对 n 个 key 打分（对 1 个 query 对 n 个 key）。所以 uncached = n × cached，比值就是 n，一位小数都不差。「每步 O(n²) 降到 O(n)」在数字上有两层：有缓存每步自身按 2·d·L = 262144 次乘加/每个上下文 token 线性涨（新 Q 与 n 个 K 点积、再对 n 个 V 加权，32 层摊下来就是这个斜率）；无缓存再乘上那个 n 倍系数，于是按 n² 涨。\n\n累计差更能说明钱花在哪：生成这 256 个 token，有缓存共 5.670e11 次乘加，无缓存 1.458e14，比值 257.1——正是按每步成本加权的 n 均值（比平均上下文 256.5 略高，因为长上下文那几步更贵）。也就是无缓存把 99.6% 的算力用在重算上。\n\n但要把「等价」说准：缓存成立的前提只有一条——已算过的 K/V 不会被后来的 token 改写，这由因果掩码给出；一旦换成双向注意力或需要看未来的结构，缓存就不成立。位置编码也要配合：绝对位置编码在截断或重排时得重算或重编号缓存里的 K，RoPE 这类相对位置编码则在写入时按位置旋转、读取时不动。还有一个常被忽略的点：prefill 阶段仍要算 n×n（一次过完整段提示），缓存省掉的是 decode 侧的重复，不是 prefill 本身的成本。",
+      "tips": [
+        "判断一处实现有没有用缓存，只看第 t 步的投影对象：投影 1 个新 token 才有缓存，投影整段 n 个就没有。",
+        "记住这个恒等式：无缓存第 t 步 = 有缓存第 t 步 × n。比值等于上下文长度，不是「大约」等于。",
+        "有缓存的每步增量是 2·d·L（本例 262144）次乘加/每个上下文 token；上下文一长，这一项就主导每步延迟。"
+      ],
+      "pitfalls": [
+        "以为缓存省的是 prefill：prefill 仍要处理整段提示、算 n×n，缓存省的是 decode 的重复计算。",
+        "以为缓存结果与全量重算有数值差：因果掩码下两者逐位等价，缓存不是近似。",
+        "把「每步 O(n)」听成「全程 O(n)」：decode 全程是 O(n²)，只是从无缓存的 O(n³) 降下来。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 有无 KV Cache：解码第 t 步到底算了多少次乘加（纯计数，不靠计时）\nimport numpy as np\n\nL, h, dh = 32, 32, 128          # 32 层、32 头、每头 128 维（Llama-7B 量级）\nd = h * dh                      # 4096\nP, G = 128, 256                 # 提示 128 个 token，再生成 256 个\n\ndef step_macs(n, cached):\n    \"\"\"解码到上下文长 n 时，本步全模型的乘加次数。\"\"\"\n    if cached:\n        proj = 4 * d * d                 # 只投影 1 个新 token（QKV 3 块 + 输出 1 块）\n        attn = 2 * d * n                 # 1 个新 query 对 n 个历史 key 打分并加权\n    else:\n        proj = 4 * n * d * d             # n 个 token 全部重新投影\n        attn = 2 * d * n * n             # n 个 query 对 n 个 key\n    return L * (proj + attn)\n\ntot_c = tot_n = 0\nrows = []\nfor t in range(1, G + 1):\n    n = P + t\n    c, u = step_macs(n, True), step_macs(n, False)\n    tot_c += c\n    tot_n += u\n    if t in (1, 64, 128, 256):\n        rows.append((t, n, c, u, u / c))\n\nprint(\"L=%d h=%d dh=%d d=%d  prompt=%d gen=%d\" % (L, h, dh, d, P, G))\nprint(\" step  ctx_n     cached_macs    uncached_macs   ratio\")\nfor t, n, c, u, r in rows:\n    print(\"%5d %6d  %14.3e  %14.3e  %6.2f\" % (t, n, c, u, r))\nprint(\"decode_total: cached %.4e  uncached %.4e  ratio %.1f\" % (tot_c, tot_n, tot_n / tot_c))\nprint(\"cached per-step slope = 2*d*L = %d macs per context token\" % (2 * d * L))\nprint(\"last step: ctx_n=%d cached=%d uncached=%d\" % (P + G, step_macs(P + G, True), step_macs(P + G, False)))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "机制：KV Cache 的显存公式——2 × 层 × KV头 × head_dim × 序列 × batch × 字节",
+      "body": "公式只有七个因子：**2 × 层数 L × KV 头数 h_kv × head_dim d_h × 序列长 S × batch B × 每元素字节数**。逐项解释：2 是 K 和 V 各一份；L 因为每层都有自己的一套 K/V（第 1 层的 K 不能给第 2 层用）；h_kv 是 KV 头数，GQA/MQA 下它小于 Q 头数，这一项是省显存最直接的旋钮；d_h 是每头维度；S 是当前序列长；B 是并发序列数；字节数取 fp16 = 2、fp8/int8 = 1。乘出来是字节。\n\n按这个公式实算 fp16、batch = 1（单位 GB）：Llama-7B（L=32、h_kv=32、d_h=128）每 token 512 KB，S=2048/4096/8192/32768 分别是 1.00/2.00/4.00/16.00 GB；Llama-13B（40、40、128）800 KB，1.56/3.12/6.25/25.00 GB；Llama-70B（80、64、128）2560 KB，5.00/10.00/20.00/80.00 GB；GPT-3 175B（96、96、128）4608 KB，9.00/18.00/36.00/144.00 GB；Mistral-7B 用 GQA 把 h_kv 压到 8，每 token 只有 128 KB，S=32768 才 4.00 GB。\n\n下面这段代码把公式写成函数，按五个公开模型配置算到 GB。配置本身是上游数据（本机既没有这些权重也没有 GPU，无法复核真实占用），但乘法和单位换算可以在本机验证：7B 那行 512.0 KB/token、S=4096 时 2.00 GB、S=32768 时 16.00 GB，与手算一致；同一次运行还给出「权重 13.0 GiB、缓存 16.0 GiB、比值 1.23」这一组对照。\n\n三个推论。第一，序列和 batch 都是乘法因子，所以「上下文长度」与「并发数」在显存上是直接兑换关系：7B 在 S=4096 时 batch 1/8/32/128 分别吃 2/16/64/256 GB，S=32768 时是 16/128/512/2048 GB——batch 32 乘 32768 就是 512 GB，单卡放不下（以上都是按公式算出的数，不是某台机器实测）。第二，权重是常量、缓存是变量：7B fp16 权重 13.0 GiB 固定，缓存从 0 涨到 S=32768 时的 16.0 GiB，比权重还多 1.23 倍；判断「这张卡能不能跑」必须把两项相加，只看参数量必然乐观。第三，h_kv 是唯一不改模型精度的省钱旋钮：32 头压到 8 头缓存直接 /4，MQA 压到 1 头是 /32——代价在模型质量上，属训练期的选择（GQA/MQA 的实际效果是上游数据，本机无预训练权重无法复核）。\n\n显存之外还有第二个后果：decode 每步要把整份缓存读一遍。7B 在 S=4096 时每步读 2 GB 缓存加 13 GB 权重，A100 80GB 的 HBM 带宽约 2 TB/s（上游数据，本机无 GPU 无法复核），光搬数据就 ~7.5 ms，折合约 130 token/s 的上限——这就是「缓存把计算瓶颈换成了带宽瓶颈」的量化形态：算力省了 257 倍，但每步仍要线性地搬 n 个 K/V。",
+      "tips": [
+        "先算单条再乘并发：2 × L × h_kv × d_h × S × 字节 = 单条字节数，再乘 batch 才是总占用。",
+        "h_kv 是省钱旋钮：32→8 缓存 /4，→1（MQA）/32；它改的是模型结构，不是运行时开关。",
+        "报显存必须写成「权重 + batch × 单条缓存」，两项相加再和卡容量比，缺一项就会高估可跑并发。"
+      ],
+      "pitfalls": [
+        "拿参数量当显存需求：7B fp16 权重 13 GiB，但 S=32768 时单条缓存 16 GiB，比权重还大。",
+        "把 h_kv 当成 Q 头数：GQA 下 Q 头 32、KV 头 8，用 32 去算会高估 4 倍。",
+        "以为缓存只随序列涨、与 batch 无关：batch 是乘法因子，32 × 32768 就是 512 GB。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# KV Cache 显存：2 * 层数 * KV头数 * head_dim * 序列长 * batch * 每元素字节\nimport numpy as np\n\nMODELS = [\n    (\"Llama-7B\", 32, 32, 128, 7.0),\n    (\"Llama-13B\", 40, 40, 128, 13.0),\n    (\"Llama-70B\", 80, 64, 128, 70.0),\n    (\"GPT-3 175B\", 96, 96, 128, 175.0),\n    (\"Mistral-7B GQA\", 32, 8, 128, 7.0),\n]\n\ndef kv_bytes(L, hkv, dh, S, B, byt=2):\n    return 2 * L * hkv * dh * S * B * byt\n\nGB = float(1024 ** 3)\nprint(\"fp16(2B)  KV per token, and totals\")\nprint(\"model            L  kvh  dh   KB/token   S=2048    S=4096    S=8192   S=32768\")\nfor name, L, hkv, dh, _ in MODELS:\n    per = kv_bytes(L, hkv, dh, 1, 1) / 1024.0\n    row = [name.ljust(15), \"%2d\" % L, \"%3d\" % hkv, \"%3d\" % dh, \"%8.1f\" % per]\n    for S in (2048, 4096, 8192, 32768):\n        row.append(\"%8.2f\" % (kv_bytes(L, hkv, dh, S, 1) / GB))\n    print(\"  \".join(row))\n\nprint(\"\")\nprint(\"Llama-7B: batch x seq -> GB (fp16)\")\nfor B in (1, 8, 32, 128):\n    print(\"  batch=%3d  seq=4096 -> %6.1f GB   seq=32768 -> %8.1f GB\"\n          % (B, kv_bytes(32, 32, 128, 4096, B) / GB, kv_bytes(32, 32, 128, 32768, B) / GB))\n\nw = 7.0e9 * 2 / GB\nprint(\"\")\nprint(\"weights 7B fp16 = %.1f GiB; KV at seq=32768 batch=1 = %.1f GiB; ratio KV/weights = %.2f\"\n      % (w, kv_bytes(32, 32, 128, 32768, 1) / GB, kv_bytes(32, 32, 128, 32768, 1) / GB / w))\nprint(\"GQA: 32 kv heads -> 8 kv heads shrinks KV by %.1fx\" % (32.0 / 8.0))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "机制：prefill 与 decode 两阶段，PagedAttention 解决了什么",
+      "body": "先把两个阶段分开。**prefill**：把整段提示一次喂进去，n 个 token 的 Q/K/V 都是 n×d，打分矩阵 n×n，GPU 并行度拉满、是 compute-bound（算力受限），这一步顺手把整段 K/V 写进缓存。**decode**：一次只进 1 个 token，投影变成 1×d，打分变成 1×n，大部分时间在等显存把权重和缓存搬过来，是 memory-bound（带宽受限），缓存只追加、不重算。两个阶段共用同一份缓存：prefill 写满前 n 格，decode 从第 n+1 格往后追加，写指针 cur_len 就是唯一的衔接点。这也解释了为什么「首 token 延迟」和「后续 token 速度」是两个指标：前者是 prefill（随提示长度平方涨），后者是 decode（随缓存长度线性涨）。\n\n接着是「缓存放哪」的问题。最直觉的做法是按上限连续预留：每个请求开一个长度为 max_len 的连续张量。可判定的后果是浪费——请求真实长度事先不知道，只能按上限占位。实跑一组 16 条请求（长度由固定种子生成、落在 49~1797，上限 2048，模拟混合长度流量）：连续预留占 32768 个 token 槽，真正用到 17961 个，利用率 54.8%；改成按 16 token 一块的分页分配，占 18064 个槽，利用率 99.4%，两者差 1.81 倍。这还只是「按上限预留」这一种浪费，真实系统里还会叠加外部碎片（不等大的空洞拼不出连续区）和预留峰值。\n\nPagedAttention 改的就是这一层：把缓存切成固定大小的块（论文取 16 个 token，这个取值是上游数据，本机无 GPU 无法复核它的吞吐结论），块内连续、块间可以不连续；每个请求维护一张**块表**（block table），第 i 个逻辑块指向某个物理块。实跑一条长度 49 的请求：4 个逻辑块分别指向物理块 11、3、27、5，第 3 块只用到 token 48 一个位置。注意力计算时按块表把 K/V gather 出来，再做 1×n 打分——公式一个字没改，改的只是寻址方式。三条收益：内部碎片最多一个块（15 个 token 的浪费上限），外部碎片为零（所有块等大，任意空块都能用）；前缀共享，两条请求共享 800 token 系统提示时 100 块变 50 块、省 50%，用写时复制保证互不污染；块可以整块换出到 CPU 再换回，抢占变得可行。代价是多一次间接寻址、块表要维护、kernel 要做非连续 gather。\n\n下面这段代码把上面三组数一次跑出来：16 条请求的两种分配方式、一条 49 token 请求的块表、800 token 前缀共享前后的块数，最后再加一段块池水位——同一个池子每轮进 4 条请求，对比「结束就还块」与「永不还块」。它模拟的是分配器的记账逻辑，不含真实 kernel 和显存分配器；它要说明的是「浪费与泄漏都是可以算出来的确定量」，而不是某个框架的实测数字。\n\n回收这一环最容易被漏掉。同一个池子（512 块 = 8192 token），每轮来 4 条请求需要 295 块：结束就回收的话，每轮恒占 295 块（58%），永远不涨；不回收的话第 1 轮 295 块正常，第 2 轮 590 块直接 OOM。也就是说 PagedAttention 只解决「怎么放」，不解决「什么时候还」——连续批处理（continuous batching）里请求完成即释放块，是分页方案能跑长跑的前提。",
+      "tips": [
+        "prefill 决定首 token 延迟（随提示长度平方涨），decode 决定吐字速度（随缓存长度线性涨），两个指标分开报。",
+        "分页只改寻址不改公式：按块表 gather 出 K/V，再做 1×n 打分，softmax 一字不动。",
+        "块表必须能还：请求结束立刻释放，否则池子按轮数线性涨，第 2 轮就超。"
+      ],
+      "pitfalls": [
+        "以为 PagedAttention 改了注意力数学：变的是内存布局与寻址，不是 softmax 与加权。",
+        "以为分页就不浪费：内部碎片上限是一个块（16 token），不是零；块越大浪费上限越高。",
+        "只做分页不做回收：分页解决「怎么放」，回收解决「什么时候还」，两件事必须都做。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 连续预留 vs 分页：同样的请求，显存用掉多少、浪费在哪\nimport numpy as np\n\nBLOCK = 16\nMAXLEN = 2048\nrng = np.random.default_rng(7)\nlens = np.sort(rng.integers(40, 1900, 16)).astype(int)\n\nnaive = MAXLEN * len(lens)\npaged = int(sum(int(np.ceil(l / BLOCK)) * BLOCK for l in lens))\nused = int(lens.sum())\n\nprint(\"requests=%d  maxlen=%d  block=%d\" % (len(lens), MAXLEN, BLOCK))\nprint(\"lens:\", lens.tolist())\nprint(\"naive reserve : %8d token-slots, useful %d, util %.1f%%\" % (naive, used, 100.0 * used / naive))\nprint(\"paged alloc   : %8d token-slots, useful %d, util %.1f%%\" % (paged, used, 100.0 * used / paged))\nprint(\"naive/paged   = %.2fx\" % (naive / float(paged)))\n\n# 分页后的块表：逻辑块 -> 物理块（物理块可以不连续）\nblocks = int(np.ceil(lens[0] / BLOCK))\nphysical = [11, 3, 27, 5, 19, 8][:blocks]\nprint(\"\")\nprint(\"req0 len=%d -> %d logical blocks\" % (lens[0], blocks))\nfor i, p in enumerate(physical):\n    print(\"  logical block %d -> physical block %2d  (tokens %d..%d)\"\n          % (i, p, i * BLOCK, min((i + 1) * BLOCK, int(lens[0])) - 1))\n\n# 前缀共享：两条请求共享同一段 800 token 的系统提示\nprefix = int(np.ceil(800 / BLOCK))\nshare_before = 2 * prefix\nshare_after = prefix\nprint(\"\")\nprint(\"prefix 800 tok: without sharing %d blocks, with COW sharing %d blocks (save %.0f%%)\"\n      % (share_before, share_after, 100.0 * (share_before - share_after) / share_before))\n\n# 长跑：每轮来 4 条请求，块池固定，看「结束就回收」与「不回收」两条曲线\nPOOL = 512\nwave = [1200, 900, 1500, 1100]\nneed = int(sum(int(np.ceil(l / BLOCK)) for l in wave))\nprint(\"\")\nprint(\"pool=%d blocks (=%d tokens), per wave need %d blocks\" % (POOL, POOL * BLOCK, need))\nfor w in range(1, 5):\n    freed = need\n    leaked = need * w\n    print(\"  wave %d: free-after-use %3d blocks (%3.0f%% of pool), never-free %4d blocks (%s)\"\n          % (w, freed, 100.0 * freed / POOL, leaked, \"OK\" if leaked <= POOL else \"OOM\"))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "错误：缓存当免费、动态长度不回收、KV 量化过头——三个真会出事的形态",
+      "body": "**错误一：把缓存当免费。**形态：照参数量估显存，13 GiB 权重的 7B 模型塞进 24 GB 卡就上线，然后把 batch 开到 32、上下文开到 32768。按公式算：单条 32768 token 的缓存 16.0 GB，batch 32 就是 512 GB，权重只占其中 2.5%。为什么容易犯：公式里七个因子，权重只是模型的一个常数项，而序列长和 batch 是乘上去的；「7B ≈ 14 GB」这条口算对缓存完全不适用。判断口径应该是「权重 + batch × 单条缓存 ≤ 卡容量 × 0.9」，先算单条缓存再乘并发。\n\n**错误二：动态长度不淘汰、不回收。**两种形态。其一是块不还：请求结束只把句柄丢掉，块没回池，池子每轮涨 295 块，第 2 轮 590 块就超了 512 块的池（实跑数据）。其二是用拼接代替预分配：每来一个 token 就 `cat` 一次，除了多出 O(n²) 的拷贝，还会让缓存长度在帧间跳变、块表失效。为什么容易犯：单请求测试永远看不出问题——长度短、请求少、跑完进程就退出；只有长跑 + 并发才会暴露，而这时现象是「显存缓慢上涨直到 OOM」，很容易被误判成显存泄漏或框架 bug。\n\n**错误三：KV 量化后精度掉。**形态：为省一半显存把 K/V 量化成 int8，或者再激进一点上 int4。实跑（n 从 64 到 4096，dh=128，随机数据加一个 6 倍离群通道）：int8 按 token 量化，K+V 的相对误差从 0.0157 涨到 0.0235；改用全局 scale，误差 0.0345~0.0616，是 per-token 的 2.2~2.6 倍；改成 int4 per-token，误差直接跳到 0.3459~0.4278，S=4096 时 32 个 query 里有 18 个的 top-1 注意力换了 token，最大概率偏移 0.0169（int8 时是 0.0010、0 个翻转）。为什么容易犯：三个盲点叠在一起——以为 K 和 V 一样敏感（V 只做线性加权，误差稳定在 0.0065 左右；K 要进 softmax，误差被指数放大，同样位宽下差 3 倍以上），以为量化粒度无所谓（per-token 和 per-tensor 差 2.6 倍），以及以为误差不随上下文变（实测从 64 到 4096 单调上涨，因为参与加权的 key 越多、每个都带一点误差）。所以量化 KV 必须按头/按 token 分组、对 K 单独留精度，并且用长上下文验证——短提示上测不出来。\n\n上面这几组误差来自下面这段代码：它把一份 fp32 的注意力当作参照，分别把 K、V 换成量化后的副本再重算，比的是输出向量的相对 L2 误差。要说明证据强度：数据和权重都是 numpy 随机生成的（固定种子 11，另加一个 6 倍离群通道模拟真实模型的离群维），复现的是「量化误差怎么随位宽、粒度、上下文长度变化」这条机制；真实模型上的困惑度掉点属于上游数据，本机没有权重和 GPU，无法复核。",
+      "tips": [
+        "上线前算三笔账：单条缓存 × batch 的显存、块池够不够、量化在长上下文下的误差。",
+        "量化先分开看 K 和 V：K 要进 softmax 更敏感，同一位宽下误差比 V 大 3 倍以上。",
+        "验证 KV 量化必须跑到 S=4096 以上：误差随上下文单调涨，短提示上根本测不出来。"
+      ],
+      "pitfalls": [
+        "以为「权重放得下就能跑」：13 GiB 权重之外还有 batch × 单条缓存，32 × 32768 是 512 GB。",
+        "单请求压测通过就上线：不回收的块泄漏只在并发 + 长跑时暴露，现象像显存泄漏。",
+        "把 int8 的经验直接搬到 int4：本例 int8 误差 0.0235，int4 是 0.4278，还伴随 18/32 的 top-1 翻转。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# K/V 量化之后注意力输出偏了多少：位宽、粒度、序列长三个变量\nimport numpy as np\n\ndef softmax(z):\n    e = np.exp(z - z.max(axis=-1, keepdims=True))\n    return e / e.sum(axis=-1, keepdims=True)\n\ndef quant(x, bits, axis):\n    qmax = 2 ** (bits - 1) - 1\n    s = np.abs(x).max(axis=axis, keepdims=True) / qmax\n    return np.clip(np.round(x / s), -qmax, qmax) * s\n\ndef attn(Q, K, V, dh):\n    return softmax(Q @ K.T / np.sqrt(dh)) @ V\n\ndh, nq = 128, 32\nprint(\"dh=%d queries=%d  relative L2 error of attn output vs fp32\" % (dh, nq))\nprint(\"  n    K8/token  V8/token  KV8/token  K8/channel  KV8/global  KV4/token\")\nfor n in (64, 256, 1024, 4096):\n    rng = np.random.default_rng(11)\n    K = rng.normal(0, 1, (n, dh))\n    K[:, 3] *= 6.0                       # 一个离群通道，真实模型里常见\n    V = rng.normal(0, 1, (n, dh))\n    Q = rng.normal(0, 1, (nq, dh))\n    ref = attn(Q, K, V, dh)\n    r = np.linalg.norm(ref)\n    k8t, v8t = quant(K, 8, 1), quant(V, 8, 1)\n    kv8t = np.linalg.norm(attn(Q, k8t, v8t, dh) - ref) / r\n    k8c = quant(K, 8, 0)\n    kv8g = np.linalg.norm(attn(Q, quant(K, 8, None), quant(V, 8, None), dh) - ref) / r\n    kv4t = np.linalg.norm(attn(Q, quant(K, 4, 1), quant(V, 4, 1), dh) - ref) / r\n    print(\"%5d  %9.4f  %9.4f  %10.4f  %11.4f  %11.4f  %10.4f\"\n          % (n,\n             np.linalg.norm(attn(Q, k8t, V, dh) - ref) / r,\n             np.linalg.norm(attn(Q, K, v8t, dh) - ref) / r,\n             kv8t,\n             np.linalg.norm(attn(Q, k8c, V, dh) - ref) / r,\n             kv8g, kv4t))\n\nrng = np.random.default_rng(11)\nn = 4096\nK = rng.normal(0, 1, (n, dh))\nK[:, 3] *= 6.0\nV = rng.normal(0, 1, (n, dh))\nQ = rng.normal(0, 1, (nq, dh))\nA = softmax(Q @ K.T / np.sqrt(dh))\nprint(\"\")\nfor bits in (8, 4):\n    Aq = softmax(Q @ quant(K, bits, 1).T / np.sqrt(dh))\n    print(\"K int%d per-token: top-1 argmax flips %2d/%d, max prob shift %.4f\"\n          % (bits, int((A.argmax(1) != Aq.argmax(1)).sum()), nq, np.abs(A - Aq).max()))\n",
+      "codeLang": "python"
+    }
+  ],
+  "codeLang": "python"
+}

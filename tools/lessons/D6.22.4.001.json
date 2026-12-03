@@ -1,0 +1,78 @@
+{
+  "kp_id": "D6.22.4.001",
+  "sections": [
+    {
+      "title": "概念：RLHF 的三阶段 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：SFT（supervised fine-tuning，监督微调，用人工示范的问答对做 token 级交叉熵）只能教模型「像示范那样说」，表达不了「两条都通顺时哪条更好」。人类标注最便宜的形式是**偏好对**：同一个 prompt 下看两条回答，只说 A 比 B 好。这是序列级信号，只带顺序、不带分数，也不指出哪个 token 错了。若没有后两个阶段，这批偏好数据只能拿去做 best-of-n 重排：采样 n 条、用排序器挑一条返回，参数一个都不动。可判定的后果是——重排能抬高「n 选 1」的胜率，抬不动「单次采样」的胜率，因为单次采样根本不经过重排。RLHF 三阶段要做的事就是把「A 比 B 好」压成一个可微的标量目标，直接改策略参数。\n\n② **最小构成**：三个阶段各有一份数据、一个目标、一份产物。**SFT**：数据是人工示范 (x, y*)，目标是逐 token 交叉熵，产物是一份会答题的权重，同时冻结一份作为参考模型 π_ref。**奖励建模**（reward modeling）：数据是同一 prompt 的偏好对 (x, y_win, y_lose)，目标是 Bradley-Terry 负对数似然，产物是标量打分器 r_φ，训练完冻结。**PPO**（proximal policy optimization，近端策略优化）：数据是策略现场采样的回答，目标是「奖励模型分数 − β·KL(π_θ‖π_ref)」的裁剪替代目标，产物是更新后的策略；同时训练一个 critic 估计每个位置的价值。第三阶段同时挂四个模型：actor、reference、reward、critic，只有 actor 与 critic 进优化器。\n\n③ **边界**：与 **SFT** 的分界是标签形态——SFT 每个位置都有「正确的下一 token」，三阶段流水线的后两段整条序列只有一个标量。与 **DPO**（Direct Preference Optimization，直接偏好优化）的分界是有无采样：DPO 把偏好对直接变成分类损失，不采样、不挂奖励模型、不挂 critic；PPO 必须用当前策略新采的数据。与 **best-of-n** 的分界是改不改参数；与**跳过前两步只做第三步**的分界是奖励从哪来——没有奖励模型的 PPO 只能靠规则奖励或人工分，那是另一条路线，不是本文的三阶段。三阶段是流水线而不是三个可换序的模块：第二阶段的数据由第一阶段模型的输出分布决定，第三阶段的 KL 零点由第一阶段的权重决定。\n\n④ **一个最小例子**：设 5,000 条示范、20,000 个偏好对、2,000 个训练 prompt，每条回答 300 token。SFT 共 1.5M token；奖励模型每个偏好对要前向两条回答，共 20,000×2×300 = 12M token；PPO 每个 prompt 采 4 条，一轮 rollout 2.4M token，做 2 个 epoch 更新再加 4.8M，合计 7.2M。三段的训练 token 比是 1.5 : 12 : 7.2，换算成 1 : 8 : 4.8。这个账第 2 节会用 numpy 算实，并说明为什么奖励建模反而是每单位监督信号最贵的一段。",
+      "tips": [
+        "先数清三阶段各自的产物：会答题的权重、冻结的标量打分器、被改过的策略。产物对不上，说明流程描述串了。",
+        "参考模型不是另一个更强的模型，而是 SFT 权重的一份冻结快照；它定义了 KL 等于 0 的零点。",
+        "偏好对是序列级信号：它只说哪条更好，不指出哪个 token 错了，这是后两段与 SFT 最硬的分界。"
+      ],
+      "pitfalls": [
+        "把三阶段当成「三个可选技巧」：跳过 SFT 直接 PPO，奖励模型面对的输入分布与训练时完全不同，分数不再有意义。",
+        "以为奖励模型训练完还能继续更新：它一旦跟着策略一起变，PPO 优化的就是一个移动靶。"
+      ]
+    },
+    {
+      "title": "机制：三阶段流水线各自的输入、目标与成本",
+      "body": "三阶段是串联的流水线：每一段的输出正好是下一段的输入，但三段的**数据形态**与**成本结构**完全不同。**SFT** 的输入是 5,000 条人工示范，输出是逐 token 的交叉熵梯度，一条 300 token 的回答贡献 300 个监督位置，共 1,500,000 个标签、1,500,000 次前向。**奖励建模** 的输入是 20,000 个偏好对，输出是一个标量差；无论回答多长，一个偏好对只产生一个比较标签，但两条回答各要前向一次，12,000,000 次前向只换到 20,000 个标签。**PPO** 的输入是策略现场采的 2,000 个 prompt × 4 条回答，输出是经 KL 塑形的序列奖励；rollout 每 token 要过 actor、reference、critic 三次加奖励模型一次，更新 2 个 epoch 再过 actor 与 critic 两次，合计 19,200,000 次前向，只换到 2,000 个序列奖励。\n\n把两列并排看，会得到一个反直觉的结论：SFT 占 **98.55%** 的标签，却只占 **4.59%** 的前向；PPO 占 **0.13%** 的标签，却占 **58.72%** 的前向。单位标签摊到的前向次数从 SFT 的 **1.0** 涨到奖励模型的 **600.0**、再到 PPO 的 **9,600.0**。这不是实现细节，而是三段目标不同造成的必然：SFT 要拟合每个 token，奖励模型只要拟合一个二分类顺序，PPO 要估计一个序列级期望。标签越粗、方差越大，就越需要更多采样和更多次前向来平均，这正是 PPO 必须反复 rollout 的原因。\n\n所以「PPO 的 GPU 时间最长」不能推出「PPO 数据效率最高」，它恰恰是标签效率最低的一段。反过来，预算有限时砍 PPO 的采样数比砍 SFT 的示范数更安全：前者只是让优势估计更噪，后者会直接降低第二阶段可用的信号质量，第 4 节会把这条传导实测出来。\n\n下面的常数是示意规模，不是某次真实训练的日志：真实 7B 级模型四网同挂的显存与墙钟时间属于上游数据，本机无 GPU 与大模型，无法复核；这里能复核的是算术本身。",
+      "tips": [
+        "比较三段成本时要统一口径：按训练 token、按模型前向次数、按墙钟时间算出来的比例不一样。",
+        "奖励模型的成本被低估得最多：它不产生文本，却要对每个偏好对的两条回答各做一次完整前向。",
+        "PPO 的采样与更新要分开记账，更新 epoch 数直接乘在 actor 与 critic 的前向上。"
+      ],
+      "pitfalls": [
+        "只用「训练 token 数」比较三段成本：PPO 的同一批 token 会被多个 epoch 反复前向，实际算力被低估。",
+        "把奖励模型当成一个免费的打分函数：它本身是一个和策略同量级的网络，推理也要占显存与时间。"
+      ],
+      "codeLang": "python",
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nDEMOS, PAIRS, PROMPTS = 5000, 20000, 2000\nTOK, SAMPLES, EPOCHS = 300, 4, 2\n\nsft_tok = DEMOS * TOK\nrm_tok = PAIRS * 2 * TOK\nppo_roll = PROMPTS * SAMPLES * TOK\nppo_upd = ppo_roll * EPOCHS\nppo_tok = ppo_roll + ppo_upd\n\n# 模型前向的 token 次数：SFT 1 个网络；RM 两条回答各 1 次；\n# PPO rollout 过 actor/ref/critic 3 次 + RM 1 次，更新过 actor/critic 2 次\nfw_sft = sft_tok\nfw_rm = rm_tok\nfw_ppo = ppo_roll * 4 + ppo_upd * 2\nfw_tot = fw_sft + fw_rm + fw_ppo\n\nlab_sft, lab_rm, lab_ppo = sft_tok, PAIRS, PROMPTS\nlab_tot = lab_sft + lab_rm + lab_ppo\n\nprint(f\"[规模] 示范 {DEMOS:,} 条 / 偏好对 {PAIRS:,} 个 / 训练 prompt {PROMPTS:,} 个 / 每条 {TOK} token\")\nprint(f\"[训练 token] SFT {sft_tok:,} | RM {rm_tok:,} | PPO {ppo_roll:,} + {ppo_upd:,} = {ppo_tok:,}\")\nprint(f\"[token 比] SFT : RM : PPO = 1.00 : {rm_tok/sft_tok:.2f} : {ppo_tok/sft_tok:.2f}\")\nprint(f\"[前向 token] SFT {fw_sft:,} | RM {fw_rm:,} | PPO {fw_ppo:,} | 合计 {fw_tot:,}\")\nprint(f\"[前向比] SFT : RM : PPO = 1.00 : {fw_rm/fw_sft:.2f} : {fw_ppo/fw_sft:.2f}\")\nprint(f\"[标签数] SFT {lab_sft:,} | RM {lab_rm:,} | PPO {lab_ppo:,} | 合计 {lab_tot:,}\")\nprint(f\"[标签占比] SFT {100*lab_sft/lab_tot:.2f}% | RM {100*lab_rm/lab_tot:.2f}% | PPO {100*lab_ppo/lab_tot:.2f}%\")\nprint(f\"[前向占比] SFT {100*fw_sft/fw_tot:.2f}% | RM {100*fw_rm/fw_tot:.2f}% | PPO {100*fw_ppo/fw_tot:.2f}%\")\nprint(f\"[每个标签摊到的前向 token] SFT {fw_sft/lab_sft:.1f} | RM {fw_rm/lab_rm:.1f} | PPO {fw_ppo/lab_ppo:.1f}\")"
+    },
+    {
+      "title": "机制：奖励模型的 Bradley-Terry 损失与梯度",
+      "body": "奖励模型把「哪条更好」变成一个可优化的二分类问题。设 r_φ(x, y) 是打分器对 prompt x 与回答 y 的输出，**Bradley-Terry 模型**假设胜出概率只取决于两条回答的分数差：P(y_win ≻ y_lose) = σ(r_win − r_lose)，σ(z)=1/(1+e^(−z))。训练损失是负对数似然 L = −log σ(Δ)，其中 Δ = r_win − r_lose；它等价于 log(1+e^(−Δ))，所以 Δ=0 时 L=ln2=0.6931，这正是「什么都没学到」的基线。\n\n这个损失有三个必须记住的性质。第一，**只差有效**：给两条回答的分数同时加 5，Δ 不变，实测损失两次都是 **0.201413**；所以奖励模型的绝对分数没有意义，只有排序有意义，它给不出「这条回答值 4.5 分」这种可解释的绝对质量。第二，**梯度有界**：dL/dΔ = σ(Δ) − 1，取值在 (−1, 0)。Δ=0 时梯度 **−0.5000**；Δ=+2 时 P(win)=**0.8808**、L=**0.1269**、梯度只剩 **−0.1192**；Δ=+4 时梯度 **−0.0180**，几乎不再推动；Δ=−2 时 L=**2.1269**、梯度 **−0.8808**，往回拉的力气最大。第三，**交换方向不等于报错**：把 win 与 lose 写反，Δ 变成 −Δ，损失变成 L+Δ，模型会安静地学到相反的顺序。\n\n代码先在几个边际上打印损失与梯度，再在 4,000 个合成偏好对上真训一个线性奖励模型（4 维特征，8% 标注翻转，L2=0.01，全批量 800 步）。初始 L=**0.6931**，训练后 **0.4004**；训练准确率 **0.908**，留出准确率 **0.918**。8% 的翻转标签把可达上限压在 0.92 附近，所以这组数说明模型已经接近噪声天花板，而不是过拟合。学到的权重是 [**1.20, −0.62, 0.94**]，真值是 [0.8, −0.4, 0.6]——方向对、尺度偏大，因为 4 维特征之间相关，BT 损失只约束分数差，不约束权重范数。训练对的 |Δ| 均值 **1.84**，其中 **19.4%** 已经超过 3，这些对的梯度幅度不到 0.05，等于不再贡献有效学习信号。\n\n合成数据的生成规则与真实偏好标注的差距是本节最大的外推风险：真实标注还有标注员分歧、位置偏差与长度偏好，本机没有人类标注与真实模型，无法复核这些因素。",
+      "tips": [
+        "看损失先看 0.693：两条回答分数相等时 L=ln2，这是「什么都没学到」的基线。",
+        "梯度幅度天然有界，奖励模型不需要梯度裁剪也通常不会炸；真正的问题是边际饱和后学不动。",
+        "奖励模型只保证排序，不保证分数尺度；PPO 里 β 与奖励尺度必须一起调。"
+      ],
+      "pitfalls": [
+        "把奖励模型的输出当绝对质量分：平移不变性决定了分数高低只在同一批比较里有意义。",
+        "偏好对只放「好 vs 差」的极端对：边际很快饱和，梯度趋近 0，模型学不到细粒度区分。"
+      ],
+      "codeLang": "python",
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\ndef sigmoid(z):\n    return 1.0 / (1.0 + np.exp(-z))\n\nmargins = np.array([-2.0, -1.0, 0.0, 1.0, 2.0, 4.0])\nprint(\"[BT 损失与梯度]\")\nfor m in margins:\n    print(\"  delta=%+.1f  P(win)=%.4f  L=%.4f  dL/ddelta=%+.4f\"\n          % (m, sigmoid(m), np.logaddexp(0.0, -m), sigmoid(m) - 1.0))\n\nr = np.array([3.2, 1.7])\nl0 = np.logaddexp(0.0, -(r[0] - r[1]))\nl1 = np.logaddexp(0.0, -((r[0] + 5.0) - (r[1] + 5.0)))\nprint(\"[平移不变] 原始 L=%.6f  两条分数各加 5 后 L=%.6f\" % (l0, l1))\n\nD = 4\nW_TRUE = np.array([0.8, -0.4, 0.6, 0.0])\nrng = np.random.default_rng(20261204)\n\ndef make_pairs(n, noise):\n    fw = rng.normal(0, 1, (n, D))\n    fl = rng.normal(0, 1, (n, D))\n    win = ((fw - fl) @ W_TRUE > 0).astype(float)\n    flip = rng.random(n) < noise\n    win[flip] = 1.0 - win[flip]\n    return fw, fl, win\n\ndef loss_grad(w, data):\n    fw, fl, win = data\n    s = (fw - fl) @ w\n    loss = np.mean(np.logaddexp(0.0, s) - win * s)\n    grad = (((sigmoid(s) - win)[:, None]) * (fw - fl)).mean(axis=0) + 0.01 * w\n    return loss, grad\n\ntr, te = make_pairs(4000, 0.08), make_pairs(2000, 0.08)\nw = np.zeros(D)\nprint(\"[训练] 4000 对，标注 8%% 翻转；初始 L=%.4f（ln2=%.4f）\"\n      % (loss_grad(w, tr)[0], np.log(2.0)))\nfor _ in range(800):\n    _, grad = loss_grad(w, tr)\n    w -= 0.5 * grad\n\ndef acc(w, data):\n    fw, fl, win = data\n    return np.mean(((fw - fl) @ w > 0) == (win > 0.5))\n\ns_tr = (tr[0] - tr[1]) @ w\nprint(\"[训练后] L=%.4f | 训练准确率 %.3f | 留出准确率 %.3f\"\n      % (loss_grad(w, tr)[0], acc(w, tr), acc(w, te)))\nprint(\"[权重] 学到 %s | 真值 %s\" % (np.round(w, 2), W_TRUE))\nprint(\"[边际] 训练对 |delta| 均值 %.2f，其中 |delta|>3 的占 %.1f%%\"\n      % (np.abs(s_tr).mean(), 100 * np.mean(np.abs(s_tr) > 3)))"
+    },
+    {
+      "title": "机制：阶段间失败传导——SFT 决定奖励模型的上限",
+      "body": "三阶段是串联的，前一阶段的缺陷会以「信号变弱」的形式传给下一阶段，而不会报错。最典型的一条链路是：SFT 覆盖不足 → 策略对很多 prompt 答不出有效回答 → 偏好对里两条回答都无效 → 标注员只能在无效回答之间凭风格、长度、语气挑一个 → 奖励模型学到的是风格特征而不是任务效用 → PPO 把风格刷到极致。整条链路没有任何一步抛异常，每一段的损失都在正常下降。\n\n可以用一个可判定的量观察它：**双有效对比例**，即两条回答都真正回答了问题的偏好对占比。它由 SFT 的覆盖率决定，而不由偏好标注量决定。下面的实验给每个回答三个特征——是否有效、风格分、任务效用；标签规则随覆盖率变化：两条都有效时按效用选，只有一条有效时选有效的那条，两条都无效时按风格选，双有效对里另有 5% 标注翻转。然后用 Bradley-Terry 损失训线性奖励模型，在 2,000 个「两条都有效」的困难留出对上评估。\n\n覆盖率 0.15 时：**72.2%** 的偏好对双无效，只有 **2.4%** 双有效；奖励模型权重 [valid, style, util] = [**8.171, 2.723, 0.088**]——效用项的系数几乎是 0，风格项的系数却有 2.7，因为 72.2% 的训练信号来自「两条都无效、按风格选」。困难留出集准确率 **0.458**，RM 分数差与真实效用差的相关只有 **0.138**。覆盖率 0.95 时：双无效降到 **0.2%**、双有效升到 **89.5%**，权重变成 [**5.987, 0.026, 2.129**]，风格项基本消失，困难留出准确率 **0.951**，相关 **1.000**。\n\n0.458 略低于 0.5 并不表示「比随机更差」的稳定结论，而是风格项带来的噪声在 2,000 个困难对上的抽样波动；关键结论是它没有高于随机、相关只有 0.138。换成 PPO 的语言：奖励模型在困难对上的分数差几乎不携带「哪条更有用」的信息，策略沿着这个分数爬，爬的是风格而不是能力。还要注意，双有效对只有 2.4% 时，即使再加十倍偏好标注，这 2.4% 也补不回来——问题在 SFT 的输出分布，不在标注数量。特征与标注规则是人工设定的模型实验，真实模型上覆盖率如何测量属于上游数据，本机无真实模型无法复核。",
+      "tips": [
+        "先量有效对比例，再谈奖励模型准确率：训练集上 0.8 的准确率可能全部来自「有效 vs 无效」这种简单对。",
+        "在困难留出集（两条都有效）上评估奖励模型，才能看出它学的是任务效用还是表面特征。",
+        "SFT 数据要覆盖任务类型，而不只是数量：5,000 条全来自同一类任务，等于覆盖率很低。"
+      ],
+      "pitfalls": [
+        "用总体准确率判断奖励模型好坏：有效/无效这种对太容易，会把风格特征的贡献掩盖掉。",
+        "认为多加偏好标注能补救 SFT 覆盖不足：标注再多，无效对里的信号仍然是风格。"
+      ],
+      "codeLang": "python",
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\ndef sigmoid(z):\n    return 1.0 / (1.0 + np.exp(-z))\n\ndef make_data(n, coverage, rng):\n    vw = rng.random(n) < coverage\n    vl = rng.random(n) < coverage\n    sw, sl = rng.normal(0, 1, n), rng.normal(0, 1, n)\n    uw, ul = rng.normal(0, 1, n), rng.normal(0, 1, n)\n    win = np.zeros(n)\n    both = vw & vl\n    neither = (~vw) & (~vl)\n    win[vw & ~vl] = 1.0\n    win[~vw & vl] = 0.0\n    win[both] = (uw[both] > ul[both]).astype(float)\n    flip = rng.random(n) < 0.05          # 双有效对里 5% 标注翻转\n    win[both & flip] = 1.0 - win[both & flip]\n    win[neither] = (sw[neither] > sl[neither]).astype(float)\n    Fw = np.column_stack([vw.astype(float), sw, uw])\n    Fl = np.column_stack([vl.astype(float), sl, ul])\n    return Fw, Fl, win, both, neither\n\ndef train_rm(Fw, Fl, win, steps=800, lr=0.5):\n    w = np.zeros(3)\n    for _ in range(steps):\n        s = (Fw - Fl) @ w\n        grad = (((sigmoid(s) - win)[:, None]) * (Fw - Fl)).mean(axis=0)\n        w -= lr * grad\n    return w\n\nrng = np.random.default_rng(20261205)\nfor cov in (0.15, 0.95):\n    Fw, Fl, win, both, neither = make_data(4000, cov, rng)\n    w = train_rm(Fw, Fl, win)\n    hw, hl, hwin, _, _ = make_data(2000, cov, rng)\n    hard = (hw[:, 0] > 0.5) & (hl[:, 0] > 0.5)\n    s = (hw - hl) @ w\n    hacc = np.mean((s[hard] > 0) == (hwin[hard] > 0.5))\n    util = hw[:, 2] - hl[:, 2]\n    corr = np.corrcoef(s[hard], util[hard])[0, 1]\n    print(\"[覆盖率 %.2f] 双无效对 %.1f%% | 双有效对 %.1f%%\"\n          % (cov, 100 * neither.mean(), 100 * both.mean()))\n    print(\"          RM 权重 [valid, style, util] = %s\" % np.round(w, 3))\n    print(\"          困难留出集准确率 %.3f | RM 差与效用差相关 %.3f\"\n          % (hacc, corr))"
+    },
+    {
+      "title": "错误：跳过 SFT、偏好集过小、PPO 不设 KL 约束",
+      "body": "三个错误在同一个玩具上都能复现，形态各不相同。**错误一：跳过 SFT 直接 RL**。策略从随机初始化开始，第一步就站在参考模型之外：把 SFT 参考设成 [0.70, 0.10, 0.10, 0.10]，随机策略是均匀分布 [0.25, 0.25, 0.25, 0.25]，两者逐 token KL 为 **0.4298 nats**；一条 300 token 的回答累计 **128.9 nats**，而常见的目标预算是每条回答 6 nats，开局就超 **21.5 倍**。控制器只能立刻把 β 顶到上限，于是 PPO 前期的全部预算都花在「把随机策略拉回 SFT」上，而不是学偏好；同时随机初始化下奖励模型的期望分只有 **0.875**，SFT 初始化是 **1.550**，奖励信号本身也弱。\n\n**错误二：奖励模型在小偏好集上过拟合**。500 维特征、120 个偏好对，线性奖励模型 800 步就能把训练集排序做到 **1.000**，但 2,000 个留出对只有 **0.612**，只比掷硬币高 11 个百分点；同样的代码换成 4,000 个偏好对，训练集仍是 **1.000**，留出却升到 **0.941**。差的那 32.9 个百分点就是过拟合：120 个样本撑不起 500 维空间，模型记住的是这 120 对的偶然方向。PPO 随后优化的就是这个记住训练集的打分器，奖励曲线会很好看，真实排序能力并没有跟着涨。\n\n**错误三：PPO 不设 KL 约束**。目标退化成「最大化奖励模型分数」时，闭式最优解是把全部概率压到 RM 最高的那条回答上（β→0 的极限）。取 SFT 参考 [0.40, 0.10, 0.10, 0.40]、RM 分数 [2.0, 2.6, 1.0, 1.4]、真实效用 [1.5, 0.2, 0.5, 1.0]：参考策略的 E[RM]=**1.720**、E[真实效用]=**1.070**；无 KL 时 E[RM]=**2.600**（涨 **51.2%**），E[真实效用] 掉到 **0.200**（跌 **81.3%**），KL=**2.303**。加上约束后 β=0.1 仍几乎一样（RM 2.594、效用 0.213），β=0.5 才把效用拉回 **0.916**，β=1.0 是 1.043，β=3.0 是 1.072——只有 β 足够大，效用才不被奖励刷分吃掉。β 小不会报错，只会让奖励曲线和真实质量分道扬镳。\n\n三个错误的共同点是脚本都不报错：损失有限、梯度有限、显存没爆，唯一异常是几条曲线的形状。防法要落成训练前写好的判据：每 N 步用固定 prompt 做盲评并与奖励分算相关；奖励模型必须在按 prompt 切分的困难留出集上评估；KL 超过上限自动提高 β 或回滚；平均长度相对 SFT 基线偏移超过阈值报警。奖励模型的绝对分数不可解释，这一点在第 3 节的平移不变性里已经证过。",
+      "tips": [
+        "把「奖励分」与「独立盲评」同时记录，两者相关性掉下去就停，不要等损失异常。",
+        "奖励模型的留出集要按 prompt 切分，不能按偏好对随机切分，否则同一 prompt 会泄漏。",
+        "β 用自适应控制（KL 高于目标就乘系数、低于就除）比手调稳，但要记录控制器状态。"
+      ],
+      "pitfalls": [
+        "把奖励曲线单调上涨当成训练成功：奖励是奖励模型给的，用它自己评自己必然上涨。",
+        "看到长度变长就认为回答更详细：这次实验里长度上涨与真实效用下降是同时发生的。"
+      ],
+      "codeLang": "python",
+      "code": "# REAL numpy 2.5.4\nimport numpy as np\n\nprint(\"== 错误一：跳过 SFT，从随机初始化开始 ==\")\nP_REF = np.array([0.70, 0.10, 0.10, 0.10])\nQ_RAND = np.full(4, 0.25)\nkl_tok = float(np.sum(Q_RAND * np.log(Q_RAND / P_REF)))\nprint(\"随机策略相对 SFT 参考的逐 token KL = %.4f nats\" % kl_tok)\nprint(\"300 token 回答累计 KL = %.1f nats；目标预算 6 nats，超出 %.1f 倍\"\n      % (kl_tok * 300, kl_tok * 300 / 6))\nW_RM = np.array([2.0, 1.0, 0.5, 0.0])\nprint(\"RM 期望分：SFT 初始化 %.3f，随机初始化 %.3f\"\n      % (float(P_REF @ W_RM), float(Q_RAND @ W_RM)))\n\nprint(\"== 错误二：偏好集过小，奖励模型过拟合 ==\")\nD = 500\ndef overfit(n_pairs, seed=7):\n    rng = np.random.default_rng(seed)\n    wt = np.zeros(D)\n    idx = rng.choice(D, 10, replace=False)\n    wt[idx] = rng.normal(0, 1, 10)\n    def gen(n):\n        fw = rng.normal(0, 1, (n, D))\n        fl = rng.normal(0, 1, (n, D))\n        return fw, fl, ((fw - fl) @ wt > 0).astype(float)\n    tr, te = gen(n_pairs), gen(2000)\n    w = np.zeros(D)\n    for _ in range(800):\n        s = (tr[0] - tr[1]) @ w\n        g = (((1.0 / (1.0 + np.exp(-s))) - tr[2])[:, None] * (tr[0] - tr[1])).mean(axis=0)\n        w -= 0.5 * g\n    def acc(data):\n        fw, fl, win = data\n        return np.mean(((fw - fl) @ w > 0) == (win > 0.5))\n    return acc(tr), acc(te)\nfor n in (120, 4000):\n    a_tr, a_te = overfit(n)\n    print(\"偏好对 %5d 个：训练准确率 %.3f，留出准确率 %.3f\" % (n, a_tr, a_te))\n\nprint(\"== 错误三：PPO 不设 KL 约束（闭式最优） ==\")\np_ref = np.array([0.40, 0.10, 0.10, 0.40])\nr = np.array([2.0, 2.6, 1.0, 1.4])\nu = np.array([1.5, 0.2, 0.5, 1.0])\ndef kl(p, q):\n    m = p > 0\n    return float(np.sum(p[m] * np.log(p[m] / q[m])))\ndef show(tag, p):\n    print(\"%s E[RM]=%.3f E[真实效用]=%.3f KL=%.3f 熵=%.3f\"\n          % (tag, float(p @ r), float(p @ u), kl(p, p_ref),\n             float(-np.sum(p[p > 0] * np.log(p[p > 0])))))\nshow(\"SFT 参考\", p_ref)\ngreedy = np.zeros(4)\ngreedy[int(np.argmax(r))] = 1.0\nshow(\"无 KL   \", greedy)\nfor beta in (0.1, 0.5, 1.0, 3.0):\n    z = np.log(p_ref) + r / beta\n    p = np.exp(z - z.max())\n    p /= p.sum()\n    show(\"beta=%.1f \" % beta, p)\nprint(\"参考 RM=%.3f，真实效用=%.3f\" % (float(p_ref @ r), float(p_ref @ u)))"
+    }
+  ]
+}

@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.12.1.001",
+  "sections": [
+    {
+      "title": "概念：批大小与显存 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：训练脚本里把 batch size 从 8 改到 16，几小时后显存爆掉（OOM，Out Of Memory）；反过来，显存明明没占满，却不知道还能调多大。没有这套账，只能「改一次、跑一次、看它炸不炸」，而一次 OOM 往往发生在数据加载几个小时后，代价是整段训练白跑。批大小与显存要给的是一张动手前就能算出来的账：峰值由哪几项组成、每一项怎么随 batch 变、显存不够时该动哪一项。\n\n② **最小构成**：四块，逐项有归属。**参数**：训练时权重必须在卡上，bf16 每参数 2 字节。**梯度**：与参数同尺寸一份，bf16 再 2 字节。**优化器状态**：Adam 存一阶矩 m 与二阶矩 v，各 4 字节 fp32，合计 8 字节每参数（SGD 没有这一项，这是它显存便宜的原因）。**激活**：前向为反向保留的中间张量，大小正比于层数 × batch × 序列长度 × 宽度 × 每层保留个数 × 字节数。前三项由模型规模钉死，只有第四项随 batch 线性增长。\n\n③ **边界**：四点。一、参数量不是显存占用：同一个 1.28e9 参数的模型，只放权重 2.56 GB，全参训练带 Adam 与激活 34.68 GB，差 13.6 倍。二、batch 只线性影响激活，不影响参数、梯度、优化器状态；「batch 翻倍显存翻倍」只在激活占大头时才近似成立。三、梯度累积改的是每次前向的 micro-batch，等效 batch = micro-batch × 累积步数，它省显存但不改数学结果。四、模型并行、ZeRO、梯度检查点改变的是这张账的**结构**（把块切到别的卡上、或重算换显存），不是同一个公式（上游数据，本机无 GPU/torch 无法复核：切分粒度与重算收益依实现而定）。\n\n④ **一个最小例子**：1.28e9 参数（d=2048、24 层、FFN=5504、词表 32000），bf16 参数 2.56 GB + 梯度 2.56 GB + Adam 两矩 10.24 GB = 15.36 GB 固定项；batch=8、seq=2048、每层保留 12 个同宽张量，激活 19.33 GB；合计 34.68 GB。24 GB 的卡装不下，而「只按参数量估」的人会以为 2.56 GB 还很宽裕。batch 降到 1，激活 2.42 GB，合计 17.77 GB 就能跑，再用 8 步梯度累积把等效 batch 补回 8。",
+      "tips": [
+        "先算固定项（参数量 × 12 字节），再算每 token 的激活（层数 × 宽度 × 保留个数 × 2 字节），两者相加才是峰值。",
+        "看到「这个模型 7B，24G 卡训不动」这类说法，先问是推理还是全参训练：两者差 6 倍以上。",
+        "调 batch 之前先把除法做完：可用的激活预算 ÷ 每 token 开销 = 上限 token 数，再除以 seq 才是 batch 上限。"
+      ],
+      "pitfalls": [
+        "把参数量当显存占用：bf16 权重只是 2 字节/参数，训练还要梯度、Adam 两矩、激活，合计 12 字节/参数起步。",
+        "以为显存随 batch 线性翻倍：参数、梯度、优化器状态三块不随 batch 变，只有激活变。",
+        "以为梯度累积改变训练结果：它只改变每次前向的样本数，等效 batch 不变时梯度也相同。"
+      ]
+    },
+    {
+      "title": "batch 只买到激活：随 batch 线性增长的那一项与三项固定开销",
+      "body": "batch 变大时真正变的只有激活这一项：参数、梯度、优化器状态三者只与参数量有关，换 batch 一个字节都不动。以 1.28e9 模型为例，固定项 15.3574 GB；每 token 的激活是 层数 × 宽度 × 保留个数 × 2 字节 = 24 × 2048 × 12 × 2 = 1.1796 MB，乘上 batch × seq 就是激活总量。于是「这张卡能开多大 batch」变成一道除法，答案只取决于三个量：卡容量、固定项、每 token 激活。吞吐侧方向相反：一个 step 的矩阵乘规模是 batch × seq，batch 更大时算力单元更容易被打满，每 token 摊到的权重读取与 kernel 启动开销更少，所以吞吐随 batch 上升但边际递减（上游数据，本机无 GPU/torch 无法复核：饱和点依模型与 kernel 而定）。\n\n把这条曲线真算一遍（本机 numpy 2.5.4）：1.28e9 参数的模型固定项 15.3574 GB，每 token 激活 1.1796 MB。seq 固定 2048，batch 从 1 试到 16：batch 1 激活 2.416 GB、合计 17.773 GB；batch 2 是 4.832 / 20.189；batch 3 是 7.248 / 22.605，都在 24 GB 以内；batch 4 激活 9.664 GB、合计 25.021 GB，越线 OOM；batch 8 是 19.327 / 34.685；batch 16 是 38.655 / 54.012。可用预算 24 − 15.3574 = 8.6426 GB 除以 1.1796 MB 得 7326 个 token，seq 2048 下正好是 batch 3。这就是 batch 的物理上限：它等于「卡容量 − 固定项」除以「每 token 激活」，与代码写没写对无关，也与别人是不是刚好占掉一点显存无关。\n\n换到 7B（6.61e9 参数、32 层、4096 宽）就更紧：固定项 79.285 GB，每 token 3.146 MB，80 GB 卡上 batch=1、seq 2048 就要 85.727 GB，batch=2 是 92.170 GB——不借助梯度检查点或切分，7B 全参微调在单张 80 GB 卡上没有任何一个 batch 放得下。这也是「batch 调到 1 还是 OOM」的典型场景：能压缩的只有激活那 6.4 GB，而固定项已经把卡吃满。上游数据，本机无 GPU/torch 无法复核：实践中 7B 全参微调几乎都开 ZeRO 或激活检查点；检查点用一次额外前向（约 33% 算力）换掉大部分激活，把 3.146 MB/token 这条斜率压到接近每层常数，代价是步时变长。",
+      "code": "# REAL numpy 2.5.4\n# 固定项不随 batch 变，激活每 token 固定：用卡容量反推 batch 上限\nimport numpy as np\n\nGB = 1e9\nd, L, ffn, vocab, KEEP = 2048, 24, 5504, 32000, 12\np = vocab * d + L * (4 * d * d + 3 * d * ffn)\nfixed = p * 12 / GB\nper_tok = L * d * KEEP * 2\nprint(\"参数量 %.4e，固定项 %.4f GB，每 token 激活 %.4f MB\" % (p, fixed, per_tok / 1e6))\n\nS, CARD = 2048, 24.0\nprint(\"batch  激活GB  合计GB  24GB卡\")\nfor B in (1, 2, 3, 4, 8, 16):\n    act = per_tok * B * S / GB\n    print(\"%5d %7.3f %7.3f  %s\" % (B, act, fixed + act, \"OK\" if fixed + act <= CARD else \"OOM\"))\n\nfit = int((CARD - fixed) * GB // per_tok)\nprint(\"可用激活预算 %.4f GB -> 最多 %d token -> seq2048 下 batch %d\" % (CARD - fixed, fit, fit // S))\n\nd7, L7, f7 = 4096, 32, 11008\np7 = 32000 * d7 + L7 * (4 * d7 * d7 + 3 * d7 * f7)\nfixed7 = p7 * 12 / GB\nper_tok7 = L7 * d7 * KEEP * 2\nprint(\"7B：固定项 %.3f GB，每 token 激活 %.3f MB\" % (fixed7, per_tok7 / 1e6))\nfor B in (1, 2):\n    act = per_tok7 * B * S / GB\n    print(\"  7B batch=%d 合计 %.3f GB（80GB 卡）\" % (B, fixed7 + act))\n",
+      "codeLang": "python",
+      "tips": [
+        "把「每 token 激活字节数」当成模型的常数记住：7B 级约 3.15 MB/token，1.3B 级约 1.18 MB/token。",
+        "batch 上限要按 seq 换算：同一个显存预算，seq 翻倍等于 batch 减半。",
+        "吞吐不是越大 batch 越好：超过临界 batch 后每步时间不再缩短，反而更容易 OOM。"
+      ],
+      "pitfalls": [
+        "只按 batch 估激活、不看 seq：seq 从 512 换到 2048，同一 batch 的激活涨 4 倍。",
+        "以为大 batch 一定更快：真正的吞吐拐点由 kernel 与显存带宽决定，不是单调收益。",
+        "把固定项算成「随 batch 变」：改 batch 时优化器状态一分不少，省不出空间。"
+      ]
+    },
+    {
+      "title": "显存四块账：参数、梯度、Adam 两份状态、激活，逐项算到 GB",
+      "body": "四块账要分开算，因为它们的缩放规律不同，混在一起就会得出「显存 ≈ 参数量 × 某系数」这种一换模型就不准的说法。参数与梯度按 bf16 记 2 字节，Adam 的一阶矩与二阶矩按 fp32 记 8 字节，前三块合计 12 字节每参数，只与参数量有关。激活按每层保留的张量个数记：反向要用前向的中间结果，一个 Transformer 层常保留十几份同宽张量，取 12 份、bf16、2 字节，就是 层数 × 宽度 × 12 × 2 字节每 token。把这些代进三个量级（1.28e9、6.61e9、2.19e10），会看到一件反直觉的事：模型越大，固定项占比越高；模型越小、batch 越大，激活占比越高。所以「小模型好训」在 batch 拉大后并不成立——小模型的固定项便宜，但它的激活一样按 token 涨。\n\n把三档模型代进去（numpy 实算，batch=8、seq=2048、每层保留 12 个张量）：A 档 1.28e9 参数——参数 2.560 GB、梯度 2.560 GB、Adam 两矩 10.238 GB、固定项 15.357 GB、激活 19.327 GB、合计 34.685 GB；B 档 6.61e9 参数——13.214 / 13.214 / 52.857 / 79.285 / 51.540 / 130.825 GB；C 档 2.19e10 参数——43.880 / 43.880 / 175.519 / 263.279 / 115.964 / 379.243 GB。\n\n三档的固定项占比依次是 44.3%、60.6%、69.4%，合计是参数权重的 13.6、9.9、8.6 倍：模型越大倍数越小，因为 Adam 的 8 字节是常数项，激活按 token 摊薄而不按参数量摊薄。同一句「这个模型多大」还有三种口径——B 档只放 bf16 权重是 13.214 GB（推理），全参训练是 79.285 GB（12 字节/参数），保留 fp32 主权重是 105.713 GB（16 字节/参数），最大与最小差 8 倍。上游数据，本机无 GPU/torch 无法复核：混合精度是否额外保留 fp32 主权重依框架与配置而定，保留时参数更新走主权重副本，bf16 那一份只是前向用的投影。\n\n「每层保留 12 个张量」这个 12 是工程取值：注意力前后、FFN 中间态、归一化输入都要留给反向，它决定斜率的绝对大小——取 12 时 B 档是 3.146 MB/token，取 6 减半、取 24 翻倍。要压低它只能靠激活检查点（丢掉中间态、反向时重算）或序列并行，这两者都不动参数、梯度、优化器状态那三块。所以「开检查点省了一半显存」这类说法经常对不上账：它省的是激活里能被重算的部分，固定项一个字节不少。",
+      "code": "# REAL numpy 2.5.4\n# 显存四块账：参数(bf16 2B) 梯度(bf16 2B) 优化器状态(Adam m,v 各 fp32 4B) 激活(每层 12 个同宽张量 x 2B)\n# 三个量级：d / 层数 / FFN / 词表，batch=8 seq=2048\nimport numpy as np\n\nGB = 1e9\nMODELS = [\n    (\"A 1.28e9\", 2048, 24, 5504, 32000),\n    (\"B 6.61e9\", 4096, 32, 11008, 32000),\n    (\"C 2.19e10\", 6144, 48, 16384, 32000),\n]\nB, S, KEEP = 8, 2048, 12\n\nprint(\"模型        参数量    参数GB  梯度GB  AdamGB   固定GB   激活GB   合计GB\")\nrows = []\nfor name, d, L, ffn, vocab in MODELS:\n    p = vocab * d + L * (4 * d * d + 3 * d * ffn)\n    w = p * 2 / GB\n    g = p * 2 / GB\n    o = p * 8 / GB\n    fixed = w + g + o\n    act = L * B * S * d * KEEP * 2 / GB\n    rows.append((name, p, w, g, o, fixed, act, fixed + act))\n    print(\"%-11s %.4e %7.3f %7.3f %8.3f %8.3f %8.3f %8.3f\"\n          % (name, p, w, g, o, fixed, act, fixed + act))\n\nprint()\nfor (name, p, w, g, o, fixed, act, tot) in rows:\n    per_tok = act / (B * S) * GB\n    print(\"%-11s 每token激活=%.4f MB  固定占比=%.1f%%  激活占比=%.1f%%  合计=%.1f 倍参数GB\"\n          % (name, per_tok / 1e6, 100 * fixed / tot, 100 * act / tot, tot / w))\n\nprint()\np7 = 32000 * 4096 + 32 * (4 * 4096 * 4096 + 3 * 4096 * 11008)\nprint(\"B 模型 2 字节/参数(仅推理 bf16 权重) = %.3f GB\" % (p7 * 2 / GB))\nprint(\"B 模型 12 字节/参数(bf16 权+梯+Adam) = %.3f GB\" % (p7 * 12 / GB))\nprint(\"B 模型 16 字节/参数(再加 fp32 主权重) = %.3f GB\" % (p7 * 16 / GB))\n",
+      "codeLang": "python",
+      "tips": [
+        "记 12 字节/参数这条底线：bf16 权重 2 + bf16 梯度 2 + Adam 两矩 8，任何全参训练都躲不开。",
+        "估算时先算「固定项占卡多少」，再算「还剩多少给激活」，比直接估总显存可靠。",
+        "混合精度要确认有没有 fp32 主权重：有就按 16 字节/参数算，差 33%。"
+      ],
+      "pitfalls": [
+        "用 fp16 的 2 字节乘参数量当总显存：漏掉梯度与优化器状态，低估 6 倍。",
+        "以为 Adam 只存一份状态：m 与 v 各一份 fp32，8 字节/参数，是权重本身的 4 倍。",
+        "把激活当成固定开销：它随 batch × seq 线性涨，是唯一能靠调 batch 压下去的块。"
+      ]
+    },
+    {
+      "title": "OOM 先查什么：从四块账反推最大 batch，以及梯度累积的等价条件",
+      "body": "OOM 的排查顺序应当是固定的五步，而不是「先把 batch 调小再说」。第一步确认报的是显存还是主机内存：DataLoader 的 worker 复制数据会吃主机内存，报错文本不同（上游数据，本机无 GPU/torch 无法复核：具体报错文案依框架版本而定）。第二步算固定项，12 字节每参数，得出「这张卡无论如何都要先付出多少」。第三步算每 token 激活，乘上当前 batch × seq。第四步做除法反推上限，与当前配置对比，差额就是超出的部分。第五步才是选手段：把 batch 降到上限以内并用梯度累积补等效 batch；或开梯度检查点，用一次额外前向换掉大部分激活；或换 LoRA、ZeRO、offload。梯度累积之所以能替代大 batch，靠的是一条数学等价：若损失对样本是平均、batch 内没有跨样本统计量、学习率按优化器步而非 micro step 计，那么 K 个 micro-batch 的梯度平均就等于一个 K 倍大 batch 的梯度。这三个条件任一破掉（比如用了 BatchNorm、或按 micro step 调了学习率），等价性就失效。\n\n排查顺序落到数字上：24 GB 卡、1.28e9 模型、batch 8、seq 2048 报 OOM，先算固定项 15.357 GB（占卡 64.0%），再算激活 19.327 GB，合计 34.685 GB，超出卡容量 44.5%；可用预算只剩 8.6426 GB，除以每 token 1.1796 MB 得 7326 个 token，即 batch 3。把 batch 降到 2（合计 20.189 GB）再用 4 步累积补回等效 batch 8，是能跑的组合；batch 3 的 22.605 GB 也还在线内。但如果固定项本身已经接近卡容量——7B 的 79.285 GB 对 80 GB 卡只剩 0.715 GB——降 batch 救不回来，这时正确的动作是开检查点、上 ZeRO 或改 LoRA，而不是把 batch 继续往 1 试。\n\n累积与真大 batch 的等价性可以真测：同一份 256×64 数据，全 batch 梯度范数 1.969264373997，8 个 micro-batch 的梯度平均后仍是 1.969264373997，float64 最大绝对差 1.665e-16，float32 相对差 1.055e-07——差异只来自浮点累加顺序，不是算法差异。跑 40 步，batch 64 与「batch 8 × 8 步累积」的 loss 序列逐位相同（0.7023 0.6280 0.5775 0.5142 0.4708），末值都是 0.036457，权重最大差 2.776e-17。条件一破就立刻不等价：按 micro-batch 做标准化（相当于 BatchNorm 的跨样本统计量），两种算法的梯度最大差 0.0613，占满值 1.000 的 6.1%——同一批样本、同一个模型，只因统计量按 micro-batch 算，梯度就偏了 6%。\n\n实现上有两个细节决定它是「等价」还是「等效学习率翻倍」。一是归一化：损失必须按样本平均，累积时除以累积步数，写成 loss = loss / accum_steps 再 backward 最省心，写成对梯度除以 K 也等价，唯一不能做的是两者都不除。二是调度：warmup 与 lr 衰减若按 micro step 计数，累积后每个 optimizer step 会吃掉 K 个调度点，学习率曲线整体前移 K 倍。上游数据，本机无 GPU/torch 无法复核：ZeRO-3 的切分粒度、梯度 all-reduce 与累积的叠加顺序依框架版本而定，但「按样本平均 + 除累积步数」这两条在哪个框架下都成立。",
+      "code": "# REAL numpy 2.5.4\n# 梯度累积 vs 一个大 batch：等价条件的实跑验证、浮点残差、条件破掉后的偏差\nimport numpy as np\n\nrng = np.random.default_rng(2026)\nN, D = 256, 64\nX = rng.normal(0.0, 1.0, (N, D))\nw_true = rng.normal(0.0, 0.1, D)\ny = X @ w_true + 0.01 * rng.normal(0.0, 1.0, N)\nw0 = rng.normal(0.0, 0.01, D)\n\ndef grad(w, Xb, yb):\n    r = Xb @ w - yb\n    return 2.0 / Xb.shape[0] * (Xb.T @ r)   # 按样本平均，不是求和\n\nACC = 8\nmb = N // ACC\n\ng_full = grad(w0, X, y)\ng_acc = np.zeros(D)\nfor k in range(ACC):\n    g_acc += grad(w0, X[k * mb:(k + 1) * mb], y[k * mb:(k + 1) * mb])\ng_acc /= ACC\nprint(\"全 batch 梯度范数     = %.12f\" % np.linalg.norm(g_full))\nprint(\"累积 8 步(除 8) 范数  = %.12f\" % np.linalg.norm(g_acc))\nprint(\"float64 最大绝对差    = %.3e\" % np.abs(g_acc - g_full).max())\n\nX32, y32, w32 = X.astype(np.float32), y.astype(np.float32), w0.astype(np.float32)\ngf = grad(w32, X32, y32)\nga = np.zeros(D, dtype=np.float32)\nfor k in range(ACC):\n    ga += grad(w32, X32[k * mb:(k + 1) * mb], y32[k * mb:(k + 1) * mb])\nga /= np.float32(ACC)\nprint(\"float32 最大相对差    = %.3e\" % (np.abs(ga - gf).max() / np.abs(gf).max()))\n\nprint(\"漏除累积步数：范数 = %.6f，是正确值的 %.3f 倍\"\n      % (np.linalg.norm(g_acc * ACC), np.linalg.norm(g_acc * ACC) / np.linalg.norm(g_acc)))\n\n# 等价条件破掉：按 micro-batch 做标准化（BatchNorm 式跨样本统计量）\ndef grad_std(w, Xb, yb):\n    Z = (Xb - Xb.mean(0)) / (Xb.std(0) + 1e-8)\n    r = Z @ w - yb\n    return 2.0 / Xb.shape[0] * (Z.T @ r)\n\ngs_full = grad_std(w0, X, y)\ngs_acc = np.zeros(D)\nfor k in range(ACC):\n    gs_acc += grad_std(w0, X[k * mb:(k + 1) * mb], y[k * mb:(k + 1) * mb])\ngs_acc /= ACC\nprint(\"改用 micro-batch 标准化后 最大绝对差 = %.4f（满值 1.000 的 %.1f%%）\"\n      % (np.abs(gs_acc - gs_full).max(), 100 * np.abs(gs_acc - gs_full).max()))\n\n# 等价性在训练轨迹上的表现：同样 64 个样本/步，lr=0.02，40 步\ndef train(B, acc, lr, steps):\n    tot = B * acc\n    w = w0.copy()\n    loss = []\n    for t in range(steps):\n        start = (t * tot) % N\n        g = np.zeros(D)\n        for k in range(acc):\n            idx = [(start + k * B + i) % N for i in range(B)]\n            g += grad(w, X[idx], y[idx]) / acc\n        w = w - lr * g\n        loss.append(float(np.mean((X @ w - y) ** 2)))\n    return w, loss\n\nwf, lf = train(64, 1, 0.02, 40)\nwa, la = train(8, 8, 0.02, 40)\nprint(\"大 batch 64  ：loss %.6f -> %.6f\" % (lf[0], lf[-1]))\nprint(\"累积 8x8(除8)：loss %.6f -> %.6f，权重最大差 %.3e\" % (la[0], la[-1], np.abs(wa - wf).max()))\nprint(\"loss 前 5 步 大 batch : %s\" % \" \".join(\"%.4f\" % v for v in lf[:5]))\nprint(\"loss 前 5 步 累积 8x8 : %s\" % \" \".join(\"%.4f\" % v for v in la[:5]))\n",
+      "codeLang": "python",
+      "tips": [
+        "OOM 时先打印固定项与每 token 激活两个数，再决定降 batch、开检查点还是换并行策略。",
+        "梯度累积必须除以累积步数，否则梯度与等效学习率同时放大 K 倍。",
+        "梯度检查点省的是激活不是参数：固定项不变，小模型上收益有限。"
+      ],
+      "pitfalls": [
+        "一 OOM 就把 batch 减半：真正的瓶颈可能是固定项，减 batch 也救不回来。",
+        "累积步数与学习率一起改：learn rate 忘了按 optimizer step 折算，等效学习率翻倍。",
+        "在有 BatchNorm 的模型上用梯度累积代替大 batch：统计量按 micro-batch 算，结果不等价。"
+      ]
+    },
+    {
+      "title": "三个真实错误：只算参数、只盯 batch 不看序列、累积后忘除步数",
+      "body": "错误一，只按参数量估显存。形态是「1.28e9 参数，bf16 才 2.56 GB，24 GB 卡绰绰有余」，一跑 batch 8 就 OOM。错误二，只盯 batch 不看序列长度。形态是同一份配置只换了 seq，就从能跑变成炸，而调参的人以为 seq 只是速度参数。错误三，梯度累积后忘了除累积步数。形态是 grad = grad + micro_grad，等价于把损失乘了 8，训练不报错，只是曲线提前收敛到别处。三个错误的共同点是账只算了一半，而显存与优化器都是乘法关系，漏一项就是几倍偏差。\n\n错误一的实跑账：1.28e9 参数只算 bf16 权重是 2.560 GB，占 24 GB 卡的 10.7%，看上去很宽裕；加上梯度与 Adam 是 15.357 GB（64.0%），再加 batch 8 / seq 2048 的激活 19.327 GB，真实峰值 34.685 GB——是权重估算的 13.6 倍，超卡容量 44.5%。\n\n错误二的实跑账：同一模型 batch 固定 8，seq 512 时激活 4.832 GB、合计 20.189 GB 能跑（该 seq 下最多 batch 14），seq 1024 就有 25.021 GB 直接 OOM（最多 batch 7），seq 2048 是 34.685 GB（最多 batch 3），seq 4096 是 54.012 GB（最多 batch 1）。把 seq 当「只是速度参数」的人，实际上漏掉了激活的另一个乘数：token 数 = batch × seq，激活 = token 数 × 每 token 1.1796 MB。\n\n错误三的实跑账：累积 8 步漏除时梯度范数 9.0903 对正确值 1.1363，正好 8.000 倍，等价于把学习率乘 8。这个问题的 Hessian 最大特征值 3.408，梯度下降稳定要求 lr < 0.587，而 0.10 × 8 = 0.80 越线：60 步后正确版本 loss 0.000080，漏除版本涨到 5.268625e+11，每 10 步依次是 0.637、130、1.06e+04、1.22e+06、1.12e+08、1.57e+10，权重偏离 2.734e+05。注意小学习率下它不会立刻炸，只会把等效学习率悄悄放大、让曲线提前收敛到别处——这正是它能活到上线的原因。\n\n三个错误有同一个成因：显存与优化器都是乘法关系，人却习惯做加法估算。碎片这一层更隐蔽：框架的分块分配器按块预留显存，先跑长序列再换短序列，预留量会停在历史峰值上，nvidia-smi 显示 30 GB 而实际张量只占 20 GB。上游数据，本机无 GPU/torch 无法复核：这条只能靠「重启进程后重试」区分泄漏与碎片。办法很土但有效——把账写成脚本，每次改模型结构、batch、seq 就重跑一遍，让报错发生在改代码之前。",
+      "code": "# REAL numpy 2.5.4\n# 三个真实错误：只按参数量估显存 / 只盯 batch 不看 seq / 梯度累积忘除步数\nimport numpy as np\n\nGB = 1e9\nd, L, ffn, vocab, KEEP = 2048, 24, 5504, 32000, 12\np = vocab * d + L * (4 * d * d + 3 * d * ffn)\nper_tok = L * d * KEEP * 2\nfixed = p * 12 / GB\n\nprint(\"[错误一] 只按参数量估显存（1.28e9 参数，24 GB 卡）\")\nprint(\"  只算 bf16 权重      = %.3f GB，占 24GB 卡的 %.1f%%\" % (p * 2 / GB, 100 * p * 2 / GB / 24))\nprint(\"  加梯度 + Adam 两矩  = %.3f GB，占 %.1f%%\" % (fixed, 100 * fixed / 24))\nprint(\"  再算 batch=8seq=2048 激活 = %.3f GB\" % (per_tok * 8 * 2048 / GB))\ntot = fixed + per_tok * 8 * 2048 / GB\nprint(\"  真实峰值 = %.3f GB，是权重估算的 %.1f 倍，超卡容量 %.1f%%\"\n      % (tot, tot / (p * 2 / GB), 100 * (tot / 24 - 1)))\n\nprint()\nprint(\"[错误二] 只盯 batch 不看 seq（batch 固定 8，24 GB 卡）\")\nfor S in (512, 1024, 2048, 4096):\n    act = per_tok * 8 * S / GB\n    fit = int((24.0 - fixed) * GB // (per_tok * S))\n    print(\"  seq=%4d 激活=%7.3f GB 合计=%7.3f GB %s  该 seq 下最多 batch %d\"\n          % (S, act, fixed + act, \"OK \" if fixed + act <= 24 else \"OOM\", fit))\n\nprint()\nprint(\"[错误三] 梯度累积忘除累积步数（lr=0.10，60 步）\")\nrng = np.random.default_rng(7)\nN, D = 256, 32\nX = rng.normal(0.0, 1.0, (N, D))\nw_true = rng.normal(0.0, 0.1, D)\ny = X @ w_true + 0.01 * rng.normal(0.0, 1.0, N)\nw0 = rng.normal(0.0, 0.01, D)\n\ndef grad(w, Xb, yb):\n    return 2.0 / Xb.shape[0] * (Xb.T @ (Xb @ w - yb))\n\nACC, mb = 8, N // 8\ng_ok = np.zeros(D)\nfor k in range(ACC):\n    g_ok += grad(w0, X[k * mb:(k + 1) * mb], y[k * mb:(k + 1) * mb])\ng_ok /= ACC\ng_full = grad(w0, X, y)\nprint(\"  正确（除 8）与全 batch 的最大差 = %.3e\" % np.abs(g_ok - g_full).max())\nprint(\"  漏除时梯度范数 %.4f / 正确 %.4f = %.3f 倍\"\n      % (np.linalg.norm(g_ok * ACC), np.linalg.norm(g_ok),\n         np.linalg.norm(g_ok * ACC) / np.linalg.norm(g_ok)))\n\nlam = float(np.linalg.eigvalsh(X.T @ X / N).max())\nprint(\"  Hessian 最大特征值 = %.3f，稳定要求 lr < %.3f；漏除后 0.10x8 = 0.80\"\n      % (2 * lam, 2.0 / (2 * lam)))\n\ndef train(B, acc, lr, steps, divide):\n    tot, w, loss = B * acc, w0.copy(), []\n    for t in range(steps):\n        start = (t * tot) % N\n        g = np.zeros(D)\n        for k in range(acc):\n            idx = [(start + k * B + i) % N for i in range(B)]\n            gb = grad(w, X[idx], y[idx])\n            g += gb / acc if divide else gb\n        w = w - lr * g\n        loss.append(float(np.mean((X @ w - y) ** 2)))\n    return w, loss\n\nwf, lf = train(64, 1, 0.10, 60, True)\nwb, lb = train(8, 8, 0.10, 60, False)\nprint(\"  60 步后训练 loss：正确 %.6f / 漏除 %.6e\" % (lf[-1], lb[-1]))\nprint(\"  漏除的 loss 轨迹（每 10 步）：%s\" % \" \".join(\"%.3g\" % lb[i] for i in range(0, 60, 10)))\nprint(\"  权重最大偏离 = %.3e\" % np.abs(wb - wf).max())\n",
+      "codeLang": "python",
+      "tips": [
+        "上线前把「参数量 × 12 字节 + 激活」写成脚本，每次改模型结构重跑一遍。",
+        "梯度累积的除法写进 loss 而不是梯度：loss = loss / accum_steps，框架会自动带进反向。",
+        "验证累积是否写对：把等效 batch 与真实大 batch 各跑一步，比较梯度范数，差 8 倍就是漏除。"
+      ],
+      "pitfalls": [
+        "只看参数量就断言能训：2.56 GB 与 34.68 GB 差 13.6 倍，判断会完全反过来。",
+        "以为 seq 只是速度参数：它和 batch 一样是激活的乘数，翻 4 倍就多 14.5 GB。",
+        "梯度累积漏除步数：不报错，但等效学习率翻 8 倍，收敛曲线在几百步后崩。"
+      ]
+    }
+  ]
+}

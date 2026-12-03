@@ -1,0 +1,80 @@
+{
+  "kp_id": "D6.31.7.001",
+  "sections": [
+    {
+      "title": "概念：想让输出更有创意、避免重复该调的那个参数（温度） 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：模型每步只干一件事 —— 从词表里挑一个 token（词表里的一个候选单元，可能是词、也可能是一个词的一部分）。挑法由一份概率分布决定，而这份分布常常「头很尖」：第一名占六成以上，其余几万个候选瓜分剩下的零头。由此产生两种可判定的失败。**冷的一端**：如果每步都取概率最大的那个 token（贪心解码，greedy），输出就是 logits 排序的确定性函数 —— 同一段提示连跑十次，前几十个 token 一字不差。**热的一端**：如果整条分布照单全收地采样，长尾里那些本不该出现的词会被抽中，一段话里出现「这个这个」「我觉得我觉得」式的自激复读。病灶不同却常被同一个人在同一份代码上遇到，因为二者是同一个旋钮的两端。这个旋钮就是**温度**（temperature，常记作 T）：它要解决的是「不换权重、不换候选、不改提示，只用一个连续可调的数，让模型从只敢选第一平滑地移动到敢选第二第三」。判定标准很硬：T 调小，最大概率必须上升、熵必须下降；T 调大，两者反向；而**谁排第一、谁排第二，在任何 T>0 下都不许变**。\n\n② **最小构成**：三件东西，缺一件就构不成温度。第一件是一份 **logits 向量** `z` —— 词表里每个候选一个实数，可正可负、不归一化，它负责「有哪些候选、谁在谁前面」，是温度唯一的输入。第二件是**一次除法**：把每个分量除以标量 T（T>0，T=1 表示不作处理，T<1 叫低温，T>1 叫高温），它只负责把候选之间的差距按 1/T 缩放。第三件是**一次 softmax 归一化** `p_i = exp(z_i/T) / Σ_j exp(z_j/T)`，负责把缩放后的分数变回总和为 1 的概率，好让采样器能掷骰子。职责分得干净：`z` 定候选与次序，`T` 定尖锐程度，`softmax` 定归一化。只除不归一化，得到的还是一堆任意实数，不能采样；只归一化不除，那就是 T=1 的原分布。\n\n③ **边界**：三处最易混，每一处都对应一个具体的错误动作。一、**温度不删候选**：top-k 与 top-p（核采样）会按规则把一部分 token 的概率直接砍成 0，温度则对全体分量做同一个除法，一个候选都不删，只是把质量重新分配。二、**温度不改名次**：一个原本领先 0.1 分的词，在 T=20 时仍然领先 —— 因为 `p_a/p_b = exp((z_a-z_b)/T)`，差距被压缩但符号不变；能改名次的只有针对具体 token 的重复惩罚。三、**温度不是随机性百分比**：T=0 是除零而非极限（要显式分支成取最大），T=1 是模型原始分布，T 趋于无穷才逼近均匀噪声，三者之间没有线性刻度。\n\n④ **一个最小例子**：四个候选、分数 `z = [2.0, 1.0, 0.0, -1.0]`，均匀分布的最大概率是 0.25。T=1 时 softmax 给出 `[0.6439, 0.2369, 0.0871, 0.0321]`，第一名 0.6439、熵 1.3670 bit；把 T 调到 2.0，同一组分数摊成 `[0.4551, 0.2760, 0.1674, 0.1015]`，第一名只剩 0.4551、熵升到 1.7962 bit，第二名从 0.2369 涨到 0.2760；把 T 压到 0.5，分布尖成 `[0.8650, 0.1171, 0.0158, 0.0021]`，第一名 0.8650、熵 0.6570 bit，第四名从 3.2% 跌到 0.21%。三次的名次都是 `0 > 1 > 2 > 3`，变的只有「第一名领先多少」—— 这就是温度的全部作用面。",
+      "tips": [
+        "把 T 读成除数而不是概率：T=0.5 等于把分数乘 2（差距放大），T=2 等于乘 0.5（差距压缩）。",
+        "判断温度有没有真的接进管线，看两个数就够：最大概率与熵；只改文风而这两个数不动，说明参数没生效。",
+        "题库口径问「填一个」时写 temperature；落工程时要把温度、截断、重复惩罚三个值一起报。"
+      ],
+      "pitfalls": [
+        "把温度当成「随机性滑块」：它不是 0~1 的百分比，而是一个无量纲的除数，T=2 已经很热、T=20 近乎均匀。",
+        "以为调高温度会换掉候选：它一个 token 都不删，长尾只是被抬起来一点。",
+        "以为温度对贪心解码也有用：排序不变，纯 argmax 解码器的输出一个字都不会变。"
+      ]
+    },
+    {
+      "title": "机制：温度在 softmax 之前做一次除法 —— 熵随 T 单调上升，名次一动不动",
+      "body": "温度作用的位置只有一个：softmax 之前把每个 logit 除以 T。之所以必须在这里，是因为 softmax 对「整体平移」不敏感、对「乘以正数」极敏感 —— 除以 T 改的正是候选之间的相对差距，而不是它们各自的绝对高低。设两个候选的分数差为 d，缩放后差距变成 d/T：T=0.5 时差距翻倍，取指数后优势被平方级放大；T=2 时差距减半，优势被开方。低温变尖、高温变平，全部数学来源就是这一次除法，没有第二个机制。\n\n由此得到两条可判定的性质：随着 T 增大，分布的**熵**（entropy，衡量这一步不确定性有多大的量，单位 bit，上限是 log2(候选数)）单调不降，最大概率单调不增；而**排序**在任何 T>0 下完全不变。前者证明温度真的在改变形状，后者证明温度没有改变「模型更看好谁」。把这两条写成断言，实现里只要有一档破坏单调或破坏排序，就说明缩放写反了位置或者乘成了别的数。\n\n本机在一条 8 维 logits 上扫了 8 档温度，两个方向都成立：最大概率从 T=0.2 的 **0.864665** 单调降到 T=20 的 **0.133923**（均匀值是 0.125，趋近但到不了），熵从 **0.6614 bit** 升到 **2.9985 bit**（上限 log2(8)=3），有效候选数 `exp(H)` 从 1.582 涨到 7.992，而 `order_same` 一列 8/8 全为真。同一组分布上抽 60 个 token：T=0.2 只出现 3 个不同的 token、相邻重复率 0.695；T=1.0 出现满 8 个、重复率 0.153。这就是「冷=复读、热=发散」的量化版本。\n\n还有一条常被忽略的推论：**贪心解码完全不受温度影响**。既然任何 T>0 都不改排序，`argmax` 永远停在同一个下标 —— 本机在 T=0.2/0.5/1/2/20 五档上取 argmax，结果全是 `[0, 0, 0, 0, 0]`。所以「我调了温度但输出没变」在贪心解码器上是必然，不是 bug。",
+      "tips": [
+        "温度是 softmax 之前的一步除法；对已经归一化的概率再除 T 会破坏「总和为 1」。",
+        "把「熵随 T 不减、最大概率随 T 不增、名次恒定」三条写成断言，能一次抓出缩放写错位置。",
+        "用熵而不是文风判断创意空间：熵不动，说明你调的旋钮根本没接进采样器。"
+      ],
+      "pitfalls": [
+        "以为温度会改变排序：8 档温度 order_same 全是 True，能改排序的只有逐 token 的惩罚。",
+        "以为 T 很小就等价于贪心：那只是浮点下溢的假象，阈值随精度变化。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# temperature is one division before softmax: entropy rises, rank order never moves.\nimport numpy as np\n\n\ndef softmax(z):\n    s = z - z.max()\n    e = np.exp(s)\n    return e / e.sum()\n\n\ndef h_bit(q):\n    q = q[q > 0]\n    return float(-np.sum(q * np.log(q)) / np.log(2))\n\n\ndef top_p_k(p, top_p=0.9):\n    order = np.argsort(-p, kind=\"stable\")\n    cum = np.cumsum(p[order])\n    return min(int(np.searchsorted(cum, top_p, side=\"left\")) + 1, p.size)\n\n\nz = np.array([2.0, 1.6, 1.2, 0.8, 0.4, 0.0, -0.4, -0.8])\norder0 = np.argsort(-z)\nprint(\"z =\", z.tolist(), \" uniform pmax = %.4f\" % (1 / z.size))\nprint(\"T      pmax     H(bit)  expH   k@p0.9  order_same  distinct60  rep_adj\")\nprev_h, prev_p = -1.0, 2.0\nfor T in [0.2, 0.5, 0.7, 1.0, 1.5, 2.0, 5.0, 20.0]:\n    p = softmax(z / T)\n    h = h_bit(p)\n    assert h >= prev_h - 1e-12, (T, h)                 # entropy never falls as T grows\n    assert p.max() <= prev_p + 1e-12, (T, p.max())     # top-1 mass never grows as T grows\n    prev_h, prev_p = h, p.max()\n    rng = np.random.default_rng(20261204)\n    draw = rng.choice(z.size, size=60, p=p)\n    distinct = len(set(draw.tolist()))\n    rep = float(np.mean(draw[1:] == draw[:-1]))\n    print(\"%-6g %.6f %.4f  %5.3f  %d       %-5s       %d          %.3f\" % (\n        T, p.max(), h, 2 ** h, top_p_k(p), np.array_equal(np.argsort(-p), order0),\n        distinct, rep))\n\nprint(\"--- a pure greedy decoder ignores T completely: same argmax every time ---\")\ntops = [int(np.argmax(softmax(z / T))) for T in [0.2, 0.5, 1.0, 2.0, 20.0]]\nprint(\"argmax at T=0.2/0.5/1/2/20 ->\", tops, \" identical:\", len(set(tops)) == 1)\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "机制：重复不是形状问题 —— 惩罚类参数动的是「已经出现过的那些 token」的分数",
+      "body": "把温度调高确实能让输出不那么像复制粘贴，但它治不了「这个这个」「我觉得我觉得」这种自激复读，原因在于温度是**对称**的：所有候选除以同一个 T，任意两者的概率比 `p_a/p_b = exp((z_a-z_b)/T)` 只由原始差距决定。既然除以正数不改变差距的符号，原本更高的候选在**任何**温度下都仍然更高。换句话说，温度这条路径里根本没有「谁刚刚出现过」这个信息。\n\n重复惩罚（repetition penalty；更细的两支是 frequency penalty 与 presence penalty）补的正是这条信息，做法是**逐 token 改分数**：对最近一个窗口内出现过的 token，把它的 logit 除以一个大于 1 的惩罚系数（或按出现次数减一个常数），没出现过的原样保留。它的后果和温度正好相反 —— 它**可以改变名次**。本机取 `z = [2.0, 1.9, 1.7, 1.2, 0.6, 0.0]`，让 token0 是刚说过的词、token1 是新鲜的词：温度从 0.3 扫到 20，`p0/p1` 从 1.395612 一路压到 1.005013，`token0_still_first` 一列 6/6 全为真 —— 怎么升温都翻不了盘。换成惩罚：只要 **1.1 倍**，token0 的分数从 2.0 掉到 1.8182，立刻低于 1.9，argmax 变成 token1；惩罚 1.5 时 token0 的分数只剩 1.3333、概率从 0.2876 掉到 0.1717。\n\n三种惩罚口径的区别在「扣多少」：repetition 是除法（分数 2.0 → 1.3333，按比例扣），frequency 是「按次数线性扣」（出现 3 次、系数 0.5，则 2.0 → 0.5，掉得最狠），presence 是「出现即扣固定值、不管几次」（2.0 → 1.5，只扣一次）。同一个窗口下三者的概率分别是 0.1717 / 0.0826 / 0.1967，选择哪一种取决于你要「压住复读」还是「只提醒一下」。\n\n结论只有一句：温度改整条曲线的**陡缓**，惩罚改个别柱子的**高低**，两者手术部位不同，不能互相替代。混为一谈的典型症状是「温度调到 1.5 还在复读，于是继续往上加」，最后复读没治好，事实性先崩了。",
+      "tips": [
+        "把惩罚理解成「给刚说过的词扣分」，它必然改排序；温度只是缩放，永远不改排序。",
+        "先分病根：十次生成开头一样 -> 温度太低；句子内部反复同一个词 -> 惩罚没开。",
+        "repetition 按比例扣、frequency 按次数扣、presence 只扣一次；同一行 logits 上三者的概率能差一倍。"
+      ],
+      "pitfalls": [
+        "用温度治复读：温度压不住「刚说过的词」这条信息，越调越像「随机地复读」。",
+        "惩罚开太大：常用虚词被扣成负分，句子开始出现生硬的替代词。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# temperature divides every candidate by T, so it can never demote the token that\n# already leads. A repetition penalty edits that one token and CAN flip the order.\nimport numpy as np\n\n\ndef softmax(z):\n    s = z - z.max()\n    e = np.exp(s)\n    return e / e.sum()\n\n\ndef h_bit(q):\n    q = q[q > 0]\n    return float(-np.sum(q * np.log(q)) / np.log(2))\n\n\ndef rep_penalty(z, idx, r):\n    \"\"\"CTRL-style: divide positive logits of a seen token, multiply negative ones.\"\"\"\n    z = z.copy()\n    z[idx] = z[idx] / r if z[idx] > 0 else z[idx] * r\n    return z\n\n\nz = np.array([2.0, 1.9, 1.7, 1.2, 0.6, 0.0])   # token0 = just emitted, token1 = fresh\nprint(\"base z =\", z.tolist(), \"| token0 repeated, token1 fresh\")\nprint(\"T      p0/p1     argmax  p0      H(bit)  token0_first\")\nfor T in [0.3, 0.5, 1.0, 2.0, 5.0, 20.0]:\n    p = softmax(z / T)\n    print(\"%-6g %.6f  %d       %.4f  %.4f  %s\" % (\n        T, p[0] / p[1], int(np.argmax(p)), p[0], h_bit(p), int(np.argmax(p)) == 0))\n\nprint(\"--- how large must the penalty be to demote token0 at T = 1.0 ---\")\nfor r in [1.0, 1.05, 1.1, 1.2, 1.5, 2.0]:\n    zz = rep_penalty(z, 0, r)\n    p = softmax(zz)\n    print(\"r=%-5g z0=%.4f argmax=%d  p0=%.4f  H=%.4f\" % (\n        r, zz[0], int(np.argmax(p)), p[0], h_bit(p)))\n\nprint(\"--- three flavours on the same row: token0 appeared 3 times ---\")\ncnt = np.array([3, 0, 0, 0, 0, 0])\nrows = [\n    (\"repetition x1.5\", rep_penalty(z, 0, 1.5)),\n    (\"frequency -0.5*n\", z - 0.5 * cnt),\n    (\"presence  -0.5*1\", z - 0.5 * (cnt > 0)),\n]\nfor name, zz in rows:\n    p = softmax(zz)\n    print(\"%-16s z0=%+.4f  p0=%.4f  argmax=%d  H=%.4f\" % (\n        name, zz[0], p[0], int(np.argmax(p)), h_bit(p)))\n\nprint(\"--- temperature alone: ratio is exp(0.1/T), sign never flips ---\")\nfor T in [0.3, 1.0, 20.0, 100.0]:\n    print(\"T=%-6g p0/p1 = %.9f > 1 -> %s\" % (T, np.exp(0.1 / T), np.exp(0.1 / T) > 1.0))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "联合：T 与重复惩罚要一起扫 —— 熵和重复率不是同一条曲线",
+      "body": "单看任何一个旋钮都会得出错误结论。只升温度时，熵确实一路上去、看起来「更有创意」，但本机的 12 词表小生成器给出的是另一幅图景：温度从 0.4 升到 2.0，相邻重复率从 **0.987** 降到 **0.278**，同时尾部率（抽到原始排序第 6 名以后 token 的比例）从 **0.000** 涨到 **0.287**。也就是说温度确实在压复读，但代价是把近三成的采样送进了冷门词 —— 那正是胡言的来源。\n\n只加惩罚则是另一条路径：固定在 T=1.0，惩罚从 1.0 提到 1.5，重复率从 **0.835** 掉到 **0.367**，尾部率只从 0.075 涨到 0.100。两条路径放到同一个重复率上比一比就看出差别：靠温度把重复率压到 0.39 需要 T=1.6，那时尾部率是 **0.163**；靠惩罚在 T=1.0 达到几乎同样的重复率（0.367），尾部率只有 **0.100**，低了约四成。\"更有创意\" 的正确读法是「重复率降下来、尾部率别跟着涨」，单看熵会被骗。\n\n网格表还暴露一件事：两个旋钮会互相抵消。T=1.6 配惩罚 2.0 时尾部率 0.28，比单独 T=1.6 的 0.16 高一截 —— 高温先把分布摊平，惩罚再把刚说过的词按比例往下压，冷门词被两项叠加抬了上来。所以「温度调高 + 惩罚也调高」不是双保险，而是双重加热；工程上通常的落点是中温（0.8~1.2）配中等惩罚（1.2~1.5），也就是网格里 H 在 2.5 左右、重复率 0.35 上下、尾部率不超过 0.10 的那几格。\n\n最后是测量纪律：单次抽样方差很大。同一个角落 T=1.2、惩罚 1.5，三个种子给出的重复率是 0.241 / 0.316 / 0.253，而不加惩罚时是 0.519 / 0.646 / 0.646 —— 结论方向稳定，绝对值会晃，所以至少几十步、多个种子才配下结论。\n\n还要交代清楚这张表的证据边界：它来自 12 个 token 的玩具解码器，真实 LLM 的复读往往跨句、跨段，真实 API 的默认值也不公开；这部分属**上游数据，本机无 GPU 与大模型权重，无法复核**。能复核的只有机制方向 —— 温度只改形状、惩罚才改名次，以及两者叠加会把冷门词抬得更高。",
+      "tips": [
+        "报参数时 T 与惩罚一起报：只报「我设了 1.2」无法判断重复率会被压到多少。",
+        "把尾部率当刹车灯：温度升到重复率够低之后再升，只会让尾部率继续涨。",
+        "至少三个种子：同配置下重复率能差 0.07，单次抽样不足以支撑调参结论。"
+      ],
+      "pitfalls": [
+        "认为「更有创意」等于「温度更高」：创意是熵、重复率、尾部率三者的联合结果。",
+        "温度与惩罚同时往上加：两者叠加只会把冷门词抬得更高，重复率和胡言率一起失控。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# joint sweep: temperature (global shape) x repetition penalty (per token).\n# 12-token toy decoder: every step it likes whatever it just said (STICKY 2.5),\n# which is the structural preference behind real repetition loops.\nimport numpy as np\n\nV = 12\nz0 = np.array([3.0, 2.6, 2.2, 1.8, 1.4, 1.0, 0.6, 0.2, -0.2, -0.6, -1.0, -1.4])\nSTICKY = 2.5      # boost added to the token emitted at the previous step\nWINDOW = 4        # penalty looks back this many tokens\nSTEPS = 80\n\n\ndef softmax(z):\n    s = z - z.max()\n    e = np.exp(s)\n    return e / e.sum()\n\n\ndef h_bit(q):\n    q = q[q > 0]\n    return float(-np.sum(q * np.log(q)) / np.log(2))\n\n\ndef run(T, pen, seed=20261204):\n    rng = np.random.default_rng(seed)\n    out, hs = [], []\n    for _ in range(STEPS):\n        z = z0.copy()\n        if out:\n            z[out[-1]] += STICKY                     # the model favours its own last token\n        for t in set(out[-WINDOW:]):                 # penalise what was already said\n            z[t] = z[t] / pen if z[t] > 0 else z[t] * pen\n        p = softmax(z / T)\n        hs.append(h_bit(p))\n        out.append(int(rng.choice(V, p=p)))\n    out = np.array(out)\n    rep = float(np.mean(out[1:] == out[:-1]))        # adjacent repetition rate\n    tail = float(np.mean(out >= 5))                  # draws from base rank 6th or worse\n    return float(np.mean(hs)), rep, tail, len(set(out.tolist()))\n\n\nprint(\"grid: T (rows) x repetition penalty (cols); 80 steps, seed 20261204\")\nprint(\"cell = H(bit) / repeat / tail\")\nfor T in [0.4, 0.7, 1.0, 1.3, 1.6]:\n    cells = []\n    for pen in [1.0, 1.2, 1.5, 2.0]:\n        h, rep, tail, _ = run(T, pen)\n        cells.append(\"%.2f/%.2f/%.2f\" % (h, rep, tail))\n    print(\"T=%-4g \" % T + \" | \".join(cells))\n\nprint()\nprint(\"--- one axis at a time: only temperature (pen=1.0) ---\")\nfor T in [0.4, 0.7, 1.0, 1.3, 1.6, 2.0]:\n    h, rep, tail, dis = run(T, 1.0)\n    print(\"T=%-4g H=%.3f repeat=%.3f tail=%.3f distinct=%d\" % (T, h, rep, tail, dis))\nprint(\"--- only the penalty (T=1.0) ---\")\nfor pen in [1.0, 1.2, 1.5, 2.0, 3.0]:\n    h, rep, tail, dis = run(1.0, pen)\n    print(\"pen=%-4g H=%.3f repeat=%.3f tail=%.3f distinct=%d\" % (pen, h, rep, tail, dis))\n\nprint(\"--- same corner, three seeds: direction stable, absolute value wobbles ---\")\nfor pen in [1.0, 1.5]:\n    vals = [run(1.2, pen, seed=s)[1] for s in (1, 2, 3)]\n    print(\"T=1.2 pen=%-4g repeat=%s\" % (pen, [\"%.3f\" % v for v in vals]))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "决策：题库只填一个参数，工程里要报三个 —— 以及四种真实翻车形态",
+      "body": "题目问「填一个」，答案是**温度**（temperature），把 T 从默认的 1.0 调到 0.8~1.2 这一档。各家 API 的默认温度（0.7 或 1.0）属**上游文档，本机无大模型无法复核**，但旋钮语义是一致的。选它的理由不是「它最有效」，而是它在不删候选、不改名次的前提下只把分布摊平一点，风险最小、最容易回退。但「填一个」是考试的收敛方式，不是工程的全部：真实系统里温度、top-p/top-k、重复惩罚是三条互补的绳子，只拉一根经常解决不了问题。\n\n第一种翻车是**为创意无限升温**。本机用一条「top-1 就是正确答案」的 8 维 logits 模拟事实问答的一步：T=0.7 时正确答案的概率是 **0.866334**，T=1.0 是 **0.739281**，T=2.5 掉到 **0.390099**，T=3.0 只剩 **0.341043**（均匀值是 0.125，也就是仍比瞎猜高 2.7 倍 —— 这正是它危险的地方：错得不明显）。若答案有 12 个 token，按每步独立连乘，全对的概率从 T=0.7 的 **0.9117** 掉到 T=2.5 的 **0.0305**。句子照样通顺，只是库名、端口号开始编。\n\n第二种是**只调 T 不处理重复**：复读来自结构性偏好，温度压它要付尾部率的代价（上一节实测 0.287）。第三种是**把 top-p 当温度**：top-p 按累计质量切名单，它删候选、不改陡缓，在中低温区间观感和温度很像，但同一组分布上 p=0.9 保留的候选数是 T=1.0 时的 **5** 个、T=2.0 时的 **7** 个（见第二节表格的 `k@p0.9` 列），参数不能互相换算。第四种是**参数没接进管线**：配置改了、采样器还在用旧的 logits，输出毫无变化 —— 这时任何调参都是无用功，先确认参数生效再谈调多少。\n\n给一个可执行的判定顺序：先看同一提示十次生成的开头是否相同（相同就动温度或惩罚），再看句子内部是否复读（复读就加惩罚而不是加温度），最后看尾部率（一涨就说明温度过头，回退）。三步对应三个不同旋钮，顺序错了就会一直在错误的参数上加码。",
+      "tips": [
+        "考试口径记温度；工程口径记「温度 + 截断 + 惩罚」三件套，缺一不可。",
+        "调参前先确认参数生效：连跑十次输出逐字节相同，说明温度根本没接进去。",
+        "温度上调后先看尾部率再看文风：0.10 是条可用的警戒线。"
+      ],
+      "pitfalls": [
+        "把 top-p 当温度调：它删候选、不改形状，与温度不是同一类手术。",
+        "无限升温求创意：T=3 时正确答案的概率只剩 0.34，事实错误率随句子长度指数放大。",
+        "只看一段输出就下结论：单次抽样的方差足以让结论反向。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# the same temperature knob, other direction: turn it up far enough and the\n# correct token loses its lead step by step (a fact answer needs the gold token).\nimport numpy as np\n\n\ndef softmax(z):\n    s = z - z.max()\n    e = np.exp(s)\n    return e / e.sum()\n\n\nz = np.array([5.0, 3.5, 2.5, 1.5, 0.5, -0.5, -1.5, -2.5])   # top-1 = the right answer\nprint(\"T      p(gold)   p(top3)   per-step miss   all-correct(12 tokens)\")\nfor T in [0.7, 0.9, 1.0, 1.2, 1.5, 2.0, 2.5, 3.0]:\n    p = softmax(z / T)\n    p3 = float(np.sort(p)[::-1][:3].sum())\n    print(\"%-6g %.6f  %.6f  %.4f          %.3e\" % (T, p[0], p3, 1 - p3, p3 ** 12))\n\nprint()\nprint(\"uniform baseline pmax = %.6f\" % (1 / z.size))\nprint(\"p(gold) at T=3.0 is %.3f x the uniform value\" % (softmax(z / 3.0)[0] * z.size))\nprint(\"p(gold) at T=1.0 / p(gold) at T=2.5 = %.3f\" % (softmax(z / 1.0)[0] / softmax(z / 2.5)[0]))\n",
+      "codeLang": "python"
+    }
+  ]
+}

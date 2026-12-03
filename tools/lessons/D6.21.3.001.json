@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.21.3.001",
+  "sections": [
+    {
+      "title": "概念：Argmax 取预测类别 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：分类模型的最后一层给每个类别各打一个实数分（**logits**，未经归一化的分数），程序要交付的却是一个类别编号。中间这一步就是 argmax（取最大值下标）。没有它，可判定的后果有三个：一是把 `max(scores)` 的返回值当类别——看到 `9.7` 无法对应到「第几类」，类别编号是整数，分数的量纲是任意实数；二是用 `>=` 而不是 `>` 比较，并列时取到最后一个，同一份输入在不同实现下给出不同类别而且不报错；三是把 argmax 用在回归或排序输出上，模型只能报「最像的已见取值」，连续量被压成 K 个桶。教材里「预测标签 = argmax(logits)」这句话，说的正是分类头的输出要经过这一步归一化成决策，之后的准确率、混淆矩阵、拒识规则才有整数标签可算。\n\n② **最小构成**：四个部件加两个显式参数。**打分向量** `s`：长度 K（类别数），第 i 维是「输入属于第 i 类的分数」，不要求非负、不要求和为 1。**比较器**：严格的 `s[i] > s[best]`，严格性是并列规则的唯一开关。**游标**：`best`（当前最优下标）与它对应的值，两者必须同步更新，只更新值不更新下标就退化成 max。**返回约定**：返回的是下标（0 基），不是分数；调用方拿这个下标去查 `class_names[best]`。两个参数：**axis**——batch 里哪一维是类别维，弄反会得到「第几个样本」；**tie-break（并列策略）**——取第一个、取最后一个、还是按随机顺序扫。\n\n③ **边界**：与 `max` 差在返回值：`max` 给值，`argmax` 给下标，两者常被合起来用（`max` 拿置信度、`argmax` 拿类别）。与 `argsort`/top-k 差在输出的信息量：argmax 只留 1 个，top-k 留 k 个，排序留全部，前者的成本是 O(K) 且不需要完整排序。与**阈值判定**（多标签）差在决策形态：argmax 是「K 选 1」，一定给出且只给出一个答案；阈值是「每类独立过线」，可以一个都不给、也可以给多个。与 **softmax** 差在是否需要归一化：argmax 只看大小顺序，softmax 是保序的单调变换，加不加它不影响下标。与**随机采样**差在确定性：argmax 是贪心，同一输入永远同一输出（除非并列策略本身随机）。\n\n④ **一个最小例子**：6 个类别的分数 `s = [3, 9, 9, 5, 1, 7]`。扫描从下标 0 开始，`best=0`；i=1 时 `9 > 3` 成立，`best=1`；i=2 时 `9 > 9` 不成立，**停在 1**——这就是「并列取第一个」；i=3、4、5 都不大于 9。最终 `argmax(s)=1`，预测类别 1，最大值本身是 9。把比较器换成 `>=`，i=2 就会把 `best` 改成 2，同一份输入得到类别 2。两次运行都不抛异常，输出只差一个整数——这正是并列规则必须写进验收用例的原因。",
+      "tips": [
+        "写 argmax 先定三件事：返回下标还是值、并列取哪个、类别维是哪一维；三件事都能用一条断言钉死。",
+        "比较符用严格的 `>`：换成 `>=` 就变成「取最后一个」，只差一个字符，预测结果会变。",
+        "置信度不要用 argmax 的返回值：它是类别号，概率要写 `softmax(z)[argmax(z)]`。"
+      ],
+      "pitfalls": [
+        "以为 argmax 返回最大值：它返回下标；要值请用 `max`，两者返回类型不同。",
+        "以为并列是极端情况：浮点量化、常数输出、全零输入都会造出并列。",
+        "把 argmax 当成多标签的判定：多标签没有「K 选 1」，每类独立过阈值。"
+      ]
+    },
+    {
+      "title": "机制一：argmax 是一次 O(K) 线性扫描——返回下标而不是分数，axis 弄反就静默出错",
+      "body": "argmax 只需要一次线性扫描，不需要排序。伪代码是：`best = 0`；对 `i` 从 1 到 K-1，若 `s[i] > s[best]` 则 `best = i`；返回 `best`。成本 O(K)、额外空间 O(1)，长度 K 的向量恰好比较 K-1 次——K=4 时 3 次，5 行 batch 共 15 次，比 `argsort` 的 5 次排序便宜一个量级。两个易错点：初始化用**下标** 0 而不是数值 0；比较对象是「候选与当前最优」，写成 `s[i] > s[i-1]` 就变成找局部上升点。\n\n矩阵形态多一个 axis 参数。真实模型输出 `(B, K)`：B 个样本、K 个类别，类别维在最后，所以 `argmax(axis=1)` 返回长度 B 的整数数组。本节实测的 5x4 矩阵 `pred` 形状是 `(5,)`，值 `[0, 3, 0, 0, 1]`；同样的矩阵用 `axis=0` 得到 `[2, 4, 4, 4]`——长度 4 的数组，含义是「第 j 类上分数最高的样本下标」，形状合法、跑得通、语义全错。判断方法只有一条：返回形状必须等于 batch 形状去掉类别维。\n\nargmax 与 max 是一对。上面 5 行的 `max` 是 `[2.5, 0.4, 3.0, 0.0, 5.0]`，`argmax` 是 `[0, 3, 0, 0, 1]`：第 2 行最大值 0.4 落在下标 3，第 4 行最大值 0.0 落在下标 0。**分数小不代表 argmax 会挑别人**——argmax 只比较大小，不看绝对量级；这也是「置信度」必须另算的原因，本节 5 行里最小的一行只有 0.25 的概率，其余都不到 0.73。\n\n两条等价性本节都验证了：`argsort(-logits)[:,0]` 与 `argmax` 逐位相同（True）；`argmax(softmax(logits))` 与 `argmax(logits)` 逐位相同（True）。**先归一化不会改变类别**，因为 `exp` 保序、分母恒正——正文第 4 节把它展开成一般结论。\n\n最后是两个细节。一，正确的「预测类别 + 概率」要写 `p[np.arange(len(p)), pred]`，实测得到 `[0.725523, 0.288651, 0.480971, 0.25, 0.333232]`，每行概率和恰好 1.0；直接把 `pred` 当概率（`0,3,0,0,1`）会得到 4 个越界值。二，空数组必须单独处理：`np.array([]).argmax()` 抛 `ValueError: attempt to get argmax of an empty sequence`，而不是返回 -1；线上让长度为 0 的候选集走到这一步就是 500。",
+      "code": "# REAL numpy 2.5.4\n# argmax: logits (B,K) -> class index (B,); axis, argsort equality, softmax order\nimport numpy as np\n\nlogits = np.array([\n    [2.50, -0.50, 1.00, 0.25],\n    [0.10, 0.20, 0.30, 0.40],\n    [3.00, 3.00, 0.20, -1.00],\n    [0.00, 0.00, 0.00, 0.00],\n    [-2.00, 5.00, 5.00, 5.00],\n])\n\ndef softmax(z):\n    e = np.exp(z - z.max(axis=1, keepdims=True))\n    return e / e.sum(axis=1, keepdims=True)\n\npred = logits.argmax(axis=1)\nprint(\"logits shape\", logits.shape, \"-> pred shape\", pred.shape)\nprint(\"pred      \", pred.tolist())\nprint(\"max value \", logits.max(axis=1).tolist())\nprint(\"pred axis0\", logits.argmax(axis=0).tolist())   # wrong axis: K entries\n\nfirst_sorted = np.argsort(-logits, axis=1)[:, 0]\nprint(\"argsort[0] == argmax :\", bool((first_sorted == pred).all()))\nprint(\"argmax(softmax) == argmax(logits):\",\n      bool((softmax(logits).argmax(axis=1) == pred).all()))\n\np = softmax(logits)\nconf = p[np.arange(len(p)), pred]\nprint(\"prob of pred (rounded)\", np.round(conf, 6).tolist())\nprint(\"sum of p per row        \", np.round(p.sum(axis=1), 6).tolist())\n\ntry:\n    np.array([]).argmax()\nexcept ValueError as e:\n    print(\"empty argmax -> ValueError:\", str(e)[:40])",
+      "codeLang": "python",
+      "tips": [
+        "`axis` 一定写在类别维上：`(B, K)` 用 `axis=1`，返回形状必须等于 batch 形状。",
+        "验收断言一条就够：`argmax(softmax(z))` 与 `argmax(z)` 逐位相等。",
+        "空数组单独处理：numpy 的 `argmax([])` 直接抛 ValueError，别让它走到线上。"
+      ],
+      "pitfalls": [
+        "以为 `axis=0` 是「对每个样本取 argmax」：它是「对每个类别取样本下标」，形状合法、语义全错。",
+        "以为 argmax 必须先 softmax：`exp` 保序，先算概率只增加溢出风险与计算量。",
+        "把 `argsort` 的第一名当 argmax 的替身：结果一致，但多了一次 O(K log K) 排序。"
+      ]
+    },
+    {
+      "title": "机制二：并列时取第一个、最后一个还是随机——比较符一个字符决定可复现性",
+      "body": "并列（tie）指两个及以上类别的分数**完全相等**，且都等于最大值。浮点上它比直觉更常见：logits 被量化到 1 位小数、模型末尾是常数层、输入全零、两个类别共享同一组权重，都会造出并列。并列时最终预测只取决于**扫描顺序与比较符**，与分数本身无关。\n\n三种主流实现给出三种结果，本节在 `[3, 9, 9, 5, 1, 7]` 上各跑一遍。**取第一个**：`s[i] > s[best]`，numpy 的 `argmax` 与手写循环都给 `1`。**取最后一个**：比较符换成 `>=`，或对反转数组取 argmax 再换算 `5 - s[::-1].argmax()`，两种写法都给 `2`。**随机取一个**：先 `flatnonzero(s == s.max())` 拿到并列集合 `[1, 2]`，再从集合里抽——200 次抽样落在下标 1 与 2 的次数是 `95` 与 `105`，六个固定种子给出的首个下标是 `[2, 1, 2, 2, 2, 2]`：同一份输入、同一条代码路径，只换种子就会换类别。\n\n并列不是构造出来的极端情况。本节把 2000 行、10 类的正态 logits 量化到 1 位小数（float32），有 **124 行**最大值并列，占 **6.2%**；这 124 行上「取第一个」与「取最后一个」的预测**全部不同**（124 行对 124 行，一条不差），最多的一行有 **4** 个并列。作为对照，不做量化的连续 float64 logits 并列数是 **0**——并列几乎总是**离散化或低精度的副产品**，而不是数据本身的性质。所以「我们的模型分数是连续的，不会有并列」这句话在 fp16 推理、int8 量化、特征哈希之后全部不成立。\n\n选择哪一种不是风格问题，而是**可复现性契约**：训练、评测、线上必须一致。评测用「取第一个」、线上用「取最后一个」，在含并列的那 6.2% 样本上准确率会掉，而且这部分样本在总体指标里被稀释到看不出；再叠加随机 tie-break，同一张图两次请求可以返回两个类别，日志里只表现为「偶发不一致」。\n\n并列与多标签是两件事，但常被混在一起：多标签里每类独立与阈值比较，天然可以同时输出多个 1；argmax 把 K 个分数压成 1 个类别，等于强行规定「互斥」。第 5 节会量出这种混用的召回代价。",
+      "code": "# REAL numpy 2.5.4\n# ties: first vs last vs random pick; how often float32 quantization creates ties\nimport numpy as np\n\ndef argmax_first(s):\n    best = 0\n    for i in range(1, len(s)):\n        if s[i] > s[best]:\n            best = i\n    return best\n\ndef argmax_last(s):\n    best = 0\n    for i in range(1, len(s)):\n        if s[i] >= s[best]:\n            best = i\n    return best\n\ns = np.array([3.0, 9.0, 9.0, 5.0, 1.0, 7.0])\nprint(\"s            \", s.tolist())\nprint(\"argmax       \", int(s.argmax()), \" (numpy, first)\")\nprint(\"reversed     \", int(5 - s[::-1].argmax()), \" (last)\")\nprint(\"loop >       \", argmax_first(s))\nprint(\"loop >=      \", argmax_last(s))\ncand = np.flatnonzero(s == s.max()).tolist()\nprint(\"tie candidates\", cand, \"count\", len(cand))\nrng = np.random.default_rng(7)\ndraws = rng.choice(cand, size=200)\nprint(\"200 random picks from ties:\", np.bincount(draws, minlength=6).tolist())\nprint(\"first index by 6 seeds    :\", [int(np.random.default_rng(k).choice(cand)) for k in range(6)])\n\n# batch: 2000 rows x 10 classes, quantized to 1 decimal (float32)\nrng = np.random.default_rng(20261203)\nz = np.round(rng.normal(size=(2000, 10)).astype(np.float32), 1)\nmx = z.max(axis=1, keepdims=True)\ntie_cnt = (z == mx).sum(axis=1)\npf = z.argmax(axis=1)\npl = 9 - z[:, ::-1].argmax(axis=1)\nrows_tie = int((tie_cnt > 1).sum())\ndiff = int((pf != pl).sum())\nprint(\"rows\", z.shape[0], \"classes\", z.shape[1], \"dtype\", z.dtype)\nprint(\"rows with tie at max :\", rows_tie)\nprint(\"first != last on rows:\", diff)\nprint(\"max tie multiplicity :\", int(tie_cnt.max()))\n\ny = rng.normal(size=(2000, 10))\ntie2 = int(((y == y.max(axis=1, keepdims=True)).sum(axis=1) > 1).sum())\nprint(\"ties without rounding:\", tie2)",
+      "codeLang": "python",
+      "tips": [
+        "把并列策略写进接口注释与回归用例：`>` 取第一个、`>=` 取最后一个、随机则固定种子。",
+        "要随机化就只对并列集合打乱：`cand = np.flatnonzero(s == s.max())` 再从中抽一个。",
+        "评测与线上必须同一策略：不一致只会在含并列的样本上掉点，总体指标上极难发现。"
+      ],
+      "pitfalls": [
+        "以为 argmax 是「确定」的：它确定，但并列取哪个由实现决定，换个库就换结果。",
+        "以为并列可以忽略：float32 量化、全零 logits、常数层都会把不同输入压成相同分数。",
+        "以为随机 tie-break 更公平所以更好：它牺牲可复现性，训练与评测对不齐时无法定位差异。"
+      ]
+    },
+    {
+      "title": "机制三：argmax 与 softmax 的先后——保序让类别不变，但「报什么」和「截断顺序」会变",
+      "body": "`softmax` 是保序的单调变换：对任意 i、j，`z_i > z_j` 当且仅当 `softmax(z)_i > softmax(z)_j`——分母相同且恒正，`exp` 严格递增。所以**实数域上** `argmax(softmax(z)) == argmax(z)` 恒成立。本节在 2000 行、10 类的正态 logits 上验证：两条路径逐位相同（True）。也就是说「先算概率再取最大下标」和「先取下标再回头查概率」拿到的**类别**是同一个。\n\n但浮点上这个等价会断，断在溢出这一侧。float32 的 `z = [100, 101, 102]`：朴素 softmax 先算 `exp(100)`，三个分量全部 `inf`，`inf/inf` 得 `[nan, nan, nan]`；此时 `argmax` 返回 **0**——一个既不是最大值、也不是任何有意义位置的类别，而真值该是 **2**。同一组 logits 减最大值后得 `[0.090031, 0.244728, 0.665241]`，`argmax` 回到 **2**，与 `argmax(z)` 一致。结论很硬：**argmax(logits) 永远不会被 `exp` 溢出污染，argmax(softmax(logits)) 会**，因为 `nan` 参与比较时的行为不是「忽略」而是「当成最大」。\n\n真正会改变类别的不是 softmax，而是**非保序的过滤**。按分数截断（top-k、阈值）是保序的——保留集合里一定还含最大值，所以 argmax 不变；但**按类别的掩码**不是：`z = [5.0, 4.0, 4.5]` 的 argmax 是 **0**，把第 0 类设成 `-inf`（禁止生成、先验修正、安全过滤的常见写法）之后 argmax 变成 **2**，类别 1 从头到尾没参与。同理，温度缩放 `z/T` 在 T>0 时是线性保序的：本节实测 T=0.1、0.5、2.0、5.0 四档 argmax 全部不变；会变的是置信度分布与采样行为。\n\n最后是返回值类型，最容易被忽略。同一行 logits，`pred = z.argmax()` 是 `int64` 的 **3**，`conf = softmax(z)[pred]` 是 `float64` 的 **0.428103**。两者在 Python 里都是「数」，写进同一个字典、同一个日志字段不会报错，但前者的取值域是 0..K-1、后者是 [0,1]。把 `pred` 当置信度做 `> 0.5` 过滤，在 K=3 时把类别 2 判成「高置信」、类别 0 判成「低置信」，与模型输出毫无关系——第 5 节第一个错误就是它。",
+      "code": "# REAL numpy 2.5.4\n# order: argmax(softmax) vs argmax(logits); overflow to nan; class mask; temperature\nimport numpy as np\n\ndef softmax_naive(z):\n    e = np.exp(z)\n    return e / e.sum(axis=-1, keepdims=True)\n\ndef softmax_stable(z):\n    e = np.exp(z - z.max(axis=-1, keepdims=True))\n    return e / e.sum(axis=-1, keepdims=True)\n\nrng = np.random.default_rng(20261203)\nz = rng.normal(size=(2000, 10))\nprint(\"normal range: argmax(softmax)==argmax(logits):\",\n      bool((softmax_stable(z).argmax(1) == z.argmax(1)).all()))\n\n# float32 extreme logits: naive softmax overflows to inf -> inf/inf = nan\nzx = np.array([100.0, 101.0, 102.0], dtype=np.float32)\npn = softmax_naive(zx)\nprint(\"float32 logits\", zx.tolist())\nprint(\"naive p       \", pn.tolist(), \"argmax ->\", int(pn.argmax()))\nps = softmax_stable(zx)\nprint(\"stable p      \", np.round(ps, 6).tolist(), \"argmax ->\", int(ps.argmax()))\n\n# class-level mask is NOT monotone: banning class 0 moves the prediction\nzl = np.array([5.0, 4.0, 4.5])\nprint(\"logits        \", zl.tolist(), \"argmax ->\", int(zl.argmax()))\nmasked = zl.copy()\nmasked[0] = -np.inf\nprint(\"ban class 0   \", masked.tolist(), \"argmax ->\", int(masked.argmax()))\n\n# temperature: monotone for T>0, so argmax is unchanged\nfor T in (0.1, 0.5, 2.0, 5.0):\n    print(\"T=%.1f argmax same:\" % T, bool(z[0].argmax() == (z[0] / T).argmax()))\n\n# pred is an int index, conf is a float probability\npred = z[0].argmax()\nconf = softmax_stable(z[0])[pred]\nprint(\"pred\", int(pred), type(pred).__name__, \"| conf\", round(float(conf), 6), type(conf).__name__)\nprint(\"row0 logits\", np.round(z[0], 4).tolist())",
+      "codeLang": "python",
+      "tips": [
+        "想要概率就用 `softmax(z)[pred]`；`pred` 本身永远是整数下标。",
+        "温度缩放不改变 argmax（T>0 保序），但会改变阈值判定与 top-k 的结果。",
+        "先截断再 argmax 与先 argmax 再截断不等价：截断可能把头号类别整个删掉。"
+      ],
+      "pitfalls": [
+        "以为「argmax 后取概率」和「取概率后 argmax」是同一件事：下标相同，但一个返回概率、一个返回类别号。",
+        "以为 softmax 会改变预测类别：它是保序变换，类别不变，只改变数值与溢出风险。",
+        "以为温度参数能改预测类别：T>0 时 argmax 不变，改的是置信度分布与采样行为。"
+      ]
+    },
+    {
+      "title": "真实错误：把 argmax 当概率、并列结果不稳定、多标签误用单标签 argmax",
+      "body": "三个错误都在真实代码里出现过，共同点是**不抛异常、只在指标上留痕**。下面每个数字都来自本机 2000 行合成数据（固定种子、无网络）；真实模型上的具体比例属上游数据，本机无真实大模型或 GPU，无法复核，但错误形态与机制完全一致。\n\n**错误一：把 argmax 的返回值当概率**。`pred = argmax(logits)` 是 0..K-1 的整数，有人把它当置信度写进日志、或做 `if pred > 0.5` 的低置信过滤。本机 K=10、2000 行：这个过滤保留 **1782 行（89.1%）**，留下的行置信度从 **0.1442** 到 **0.8517**、均值 **0.3223**。而真正低置信（概率 < 0.30）的有 **1037 行**，其中 **908 行**照样通过过滤——过滤率 87.6%，等于没筛。原因很简单：`pred > 0.5` 的实际含义是「类别号 ≥ 1」，也就是「只丢掉预测为类别 0 的样本」。**为什么容易犯**：K=2 时类别 0/1 恰好与「低于/高于 0.5」对齐，看起来完全正确；换到 K=10 才暴露，而那时日志里早就全是这个字段。\n\n**错误二：并列时结果不稳定**。同一份打分、两个实现，评测用「取第一个」、线上用「取最后一个」：本机 2000 行量化到 1 位小数的 float32 logits 里，**124 行（6.2%）**的首末结果不同。其中第 23 行分数是 `[..., 2.2, ..., 2.2, ...]`（下标 3 与 5 并列），一个实现给类别 **3**、另一个给 **5**。**为什么容易犯**：并列看起来是「浮点噪声」，而两边的代码都只写了一行 `argmax`，review 时看不出差别；只有把 30 个样本的 top-2 差值打出来，才会发现差值正好是 0。\n\n**错误三：多标签场景误用单标签 argmax**。5 个标签、每类独立 sigmoid + 0.5 阈值，本机 2000 行平均每行 **2.545** 个正标签，**1625 行（81.2%）**是多正例。用 argmax 只留分数最高的一个，微平均召回只有 **0.3783**（5089 个真阳性里只捞到 1925 个），还有 **75 行**连一个正标签都没命中。**为什么容易犯**：`argmax` 与 `sigmoid` 都是「一行代码」，代码能跑、准确率也还过得去，但被压掉的标签全部计成假负，召回被系统性低估——这个错误在报告里通常表现为「模型对稀有类不敏感」，而不是「指标算错了」。",
+      "code": "# REAL numpy 2.5.4\n# three real mistakes: pred as confidence; tie -> two answers; multi-label vs argmax\nimport numpy as np\n\ndef softmax(z):\n    e = np.exp(z - z.max(axis=1, keepdims=True))\n    return e / e.sum(axis=1, keepdims=True)\n\n# --- error 1: treat the class index as a confidence score\nrng = np.random.default_rng(20261203)\nlogits = rng.normal(size=(2000, 10))\np = softmax(logits)\npred = logits.argmax(axis=1)\nconf = p[np.arange(len(p)), pred]\npassed = pred > 0.5                      # the intended \"confidence > 0.5\" filter\nprint(\"[1] rows\", len(pred), \"pred range\", int(pred.min()), int(pred.max()))\nprint(\"[1] filter pred>0.5 keeps %d rows (%.1f%%)\" % (passed.sum(), 100.0 * passed.mean()))\nprint(\"[1] kept conf: min %.4f mean %.4f max %.4f\" % (conf[passed].min(), conf[passed].mean(), conf[passed].max()))\nlow = conf < 0.30\nprint(\"[1] true low-conf rows %d, of them kept %d\" % (low.sum(), int((low & passed).sum())))\n\n# --- error 2: ties -> first vs last give different classes (same draw as the tie section)\nrt = np.random.default_rng(20261203)\nz = np.round(rt.normal(size=(2000, 10)).astype(np.float32), 1)\npf = z.argmax(axis=1)\npl = 9 - z[:, ::-1].argmax(axis=1)\ndiff = pf != pl\nprint(\"[2] rounded float32 rows with tie:\", int(diff.sum()), \"of\", len(z))\ni = int(np.flatnonzero(diff)[0])\nprint(\"[2] row\", i, \"scores\", z[i].tolist(), \"first->\", int(pf[i]), \"last->\", int(pl[i]))\n\n# --- error 3: multi-label scored with a single-label argmax\nr3 = np.random.default_rng(11)\ns = 1.0 / (1.0 + np.exp(-r3.normal(size=(2000, 5)) * 2.0))\nlab = s > 0.5\npos = lab.sum(axis=1)\nprint(\"[3] rows\", len(s), \"avg positive labels per row %.3f\" % pos.mean())\nprint(\"[3] rows with >1 positive: %d (%.1f%%)\" % (int((pos > 1).sum()), 100.0 * (pos > 1).mean()))\nap = s.argmax(axis=1)\ntp = lab[np.arange(len(s)), ap].sum()\nprint(\"[3] argmax micro recall %.4f (%d of %d true positives)\" % (tp / lab.sum(), int(tp), int(lab.sum())))\nprint(\"[3] rows where argmax hits 0 labels: %d\" % int((~lab[np.arange(len(s)), ap]).sum()))",
+      "codeLang": "python",
+      "tips": [
+        "日志里同时记 `pred` 与 `conf`，并标注类型：一个 int、一个 float。",
+        "上线前做一次并列扫描：按 top-2 差值排序，看有多少样本的差值落在 0 附近。",
+        "多标签走 sigmoid + 阈值 + 逐类判定的独立代码路径，不要复用单标签的 argmax。"
+      ],
+      "pitfalls": [
+        "以为 `if pred > 0.5` 是置信度过滤：pred 是类别号，过滤条件与置信度无关。",
+        "以为并列只是理论问题：同一输入两次请求返回不同类别，就是并列叠加两种实现。",
+        "以为多标签可以用 argmax 取 top-1 再补阈值：被压掉的类别直接变负类，召回被系统性低估。"
+      ]
+    }
+  ]
+}

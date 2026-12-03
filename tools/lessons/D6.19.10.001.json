@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.19.10.001",
+  "sections": [
+    {
+      "title": "概念：端侧推理与 ONNX 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：训练好的模型跑在服务器上，默认假设是可以加显存、加卡、加并发；搬到手机、车机、摄像头、工控盒子上，这些假设全部失效。一台中端手机给单个应用的可用内存只有 1.5 GiB 上下，NPU 算力按 TOPS 计而 CPU 只有几十 GFLOPS，整机功耗预算 3~5 W 且没有风扇，超了直接降频。后果是可判定的：FP16 存的 7e9 参数模型光权重就要 13.04 GiB，装不进 1.5 GiB；就算装得进，每生成一个 token 都要把整份权重从 DRAM 搬一遍，按 50 GB/s 有效带宽算是 0.28 秒一个 token，交互体验直接不可用。端侧推理要回答的就是这一件事：给定设备的内存、算力、功耗三条硬线，模型要改成什么样才跑得起来、且跑得动。\n\n② **最小构成**：四层，每层管一件事。**模型交换格式**（ONNX）把 PyTorch/TF 的计算图导出成 protobuf 描述的 DAG：节点是算子、边是张量、每个算子带属性（卷积的 kernel/stride/pad）、每个张量带形状（静态或符号化的动态维）。**图优化器**在转换期或加载期改图：算子融合把 Conv+BN+ReLU 合成一个节点，常量折叠把只依赖常量的子图在编译期算完，另有死代码消除与布局转换（NCHW 到 NHWC，因为端侧 NPU 的通道维通常在最后）。**量化通道**把 FP32 权重换成 INT8/INT4 并附带 scale，运行时要么反量化成浮点、要么走整数内核。**端侧运行时**（ONNX Runtime Mobile、NNAPI、CoreML、TFLite）负责把图切给 CPU/GPU/NPU 各自的执行器，管理内存池与输入输出绑定。\n\n③ **边界**：三处最容易混。一、ONNX 不是推理引擎，它只是交换格式；真正跑起来靠运行时，而运行时是按算子集版本（opset）认算子的，所以「转成 ONNX 就好了」是错的——目标运行时的支持清单必须逐个算子对得上。二、端侧推理不等于模型压缩：压缩（量化、剪枝、蒸馏）改的是模型本身，端侧推理还包含部署侧工程（内存池、算子回退、固定 shape 编译），后者一点精度都不掉也能把延迟砍掉一半。三、端侧不等于「把云服务搬到本地跑」：云端优化吞吐与成本，端侧优化单次延迟、峰值内存与热预算，两者会给出相反的结论——云端喜欢大 batch，端侧 batch 恒为 1，把云端的调参经验直接搬过来只会更慢。\n\n④ **最小例子**：一个 1.5e9 参数的模型，FP32 权重 5.588 GiB、FP16 2.794 GiB、INT8 1.397 GiB、INT4 0.698 GiB。手机给应用的可用内存 1.5 GiB，还要留激活与 KV 缓存，于是只有 INT8 与 INT4 放得下（峰值 1.403 / 0.701 GiB）。再按 50 GB/s 带宽算每 token 必须搬一遍权重：INT4 是 15.0 ms，FP32 是 120.0 ms，差 8 倍。这组数字就是全篇的账：**位宽决定放不放得下，字节数决定快不快**，而 ONNX 决定这份图能不能被目标运行时认下来。",
+      "tips": [
+        "先问「这个模型要跑在哪台设备、可用内存多少、batch 是多少」，再谈优化手段；不知道预算就没有对错。",
+        "ONNX 只是交换格式，能不能跑取决于目标运行时的 opset 支持清单——导出成功不等于能加载。",
+        "端侧 batch 恒为 1，任何靠大 batch 摊薄成本的手段（吞吐型优化）在这里全部失效。"
+      ],
+      "pitfalls": [
+        "把 ONNX 当成推理引擎：它不执行任何算子，执行的是消费它的运行时。",
+        "把「模型压缩」与「端侧部署」当同一件事：固定输入形状、内存池复用都不改精度却能显著降延迟。",
+        "拿云端的吞吐指标评估端侧：云端看 tokens/s per GPU，端侧看首 token 延迟、峰值内存与温升。"
+      ]
+    },
+    {
+      "title": "端侧的三个约束：内存、算力、功耗如何改写「什么叫优化」",
+      "body": "云端的优化目标是单位成本的吞吐，端侧的优化目标是最坏情况下的延迟与峰值内存，这两个目标会在很多地方给出相反的答案。最典型的是 batch：云端把 batch 从 1 加到 64，权重读一次摊到 64 条样本上，单位成本掉到几分之一；端侧只有一条输入，batch 恒为 1，权重每算一个 token 就要完整读一遍，于是**端侧的性能上限由字节数而不是乘加次数决定**。懂这一点，才知道为什么端侧所有手段最后都落在「少搬字节」上。\n\n内存这条线要按峰值算，而不是按权重算。权重是常驻的，激活是临时的，但端侧运行时会为每个中间张量分配 buffer，如果编译器不能证明两个张量的生命周期不重叠，它就只能各给一块，峰值等于所有中间张量之和。下面这段脚本把「权重 + 峰值激活 + KV 缓存」三笔账按 1.5 GiB 预算算清楚：1.5e9 参数的模型 FP32 峰值 5.610 GiB、FP16 2.805 GiB 都放不下，INT8 1.403 GiB 与 INT4 0.701 GiB 才放得下；换成 7e9 参数，光权重就是 26.077 / 13.039 / 6.519 / 3.260 GiB，连 INT4 都超过一台手机的整机内存。同一段脚本还给出每 token 搬一遍权重的下限延迟：120.0 / 60.0 / 30.0 / 15.0 ms——**位宽每降一半，延迟减半，这就是端侧唯一稳定的加速杠杆**。\n\n算力这条线要看有效利用率。厂商标称的 TOPS 是稀疏整数峰值，实际能跑到的往往只有两三成：卷积的通道数不是 8 或 16 的整数倍、算子被切到不同执行器、中间结果要在 CPU 与 NPU 之间来回搬，任何一项都会把利用率打下来。所以端侧选算子不是选「算得快的」，而是选「目标硬件有原生实现的」——一个能融合进硬件的 depthwise 卷积，比一个理论 FLOPs 更低的普通卷积更快。\n\n功耗这条线最容易被忽略。手机没有风扇，5 W 以上持续几十秒就触发降频，降频之后延迟翻倍，用户感知到的是「越用越卡」。功耗近似正比于搬动的字节数（DRAM 访问的能量比片上 SRAM 高两三个数量级，具体系数是上游数据，本机无端侧设备无法复核），脚本里按 5 pJ/byte 估，1.5e9 的 INT4 模型每 token 约 3.75 mJ，1000 token 就是 3.75 J。这三条线指向同一个动作：把权重和中间结果的位宽压下去、把能融合的算子融合掉、把形状钉死，让每一次推理搬动的字节数最少。",
+      "tips": [
+        "内存按峰值算：权重常驻 + 所有生命周期重叠的中间张量，动态 shape 会让峰值退化成求和。",
+        "端侧选算子的第一标准是目标硬件有原生实现，不是理论 FLOPs 低。",
+        "功耗近似随搬动字节数线性增长，省字节和省电是同一件事。"
+      ],
+      "pitfalls": [
+        "照搬云端 batch 调参：端侧 batch=1，加 batch 只会增加峰值内存和首 token 延迟。",
+        "只看权重占用，忽略中间张量与内存池碎片：脚本里激活与 KV 加起来只有 0.017 GiB，但生命周期重叠时会多出整块 buffer。",
+        "拿厂商标称 TOPS 折算延迟：稀疏峰值与实际利用率能差 3~5 倍（上游数据，本机无端侧设备无法复核）。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 端侧内存账：权重 + 峰值激活 + KV 缓存，按 1.5 GiB 可用内存判能不能放下\n# 带宽/功耗系数是设备假设（上游数据，本机无端侧设备无法复核），字节数是精确算术\nimport numpy as np\n\nBUDGET = 1.5 * 2 ** 30          # 手机给单个应用的可用内存，字节\nBW = 50e9                       # 有效 DRAM 带宽 50 GB/s（假设）\nPJ_PER_BYTE = 5.0               # 每字节约 5 pJ（假设）\n\ndef gb(n):\n    return \"%.3f\" % (n / 2 ** 30)\n\ndef kv_bytes(bits, layers=12, heads=8, ctx=512, head_dim=40):\n    # K 与 V 各一份，形状 [layers, heads, ctx, head_dim]\n    return 2 * layers * heads * ctx * head_dim * bits / 8\n\ndef peak(bits):\n    w = 1.5e9 * bits / 8                     # 权重\n    act = 2 * 320 * 56 * 56 * bits / 8       # 最大中间张量 x 双缓冲\n    return w + act + kv_bytes(bits)\n\nprint(\"budget=%.3f GiB  bw=%.0f GB/s  params=1.5e9  ctx=512\" % (BUDGET / 2 ** 30, BW / 1e9))\nprint(\"%-5s %-9s %-9s %-9s %-9s %-6s %s\" % (\"bits\", \"weights\", \"act\", \"kv\", \"peak\", \"fit\", \"ms/token\"))\nfor name, bits in ((\"FP32\", 32), (\"FP16\", 16), (\"INT8\", 8), (\"INT4\", 4)):\n    p = peak(bits)\n    ms = (1.5e9 * bits / 8) / BW * 1e3       # 每 token 至少搬一遍权重\n    print(\"%-5s %-9s %-9s %-9s %-9s %-6s %.1f\"\n          % (name, gb(1.5e9 * bits / 8), gb(2 * 320 * 56 * 56 * bits / 8),\n             gb(kv_bytes(bits)), gb(p), \"yes\" if p <= BUDGET else \"no\", ms))\n\nprint()\nfor name, bits in ((\"FP32\", 32), (\"FP16\", 16), (\"INT8\", 8), (\"INT4\", 4)):\n    w = 7e9 * bits / 8\n    print(\"7e9 %-5s weights=%-9s GiB  tokens/s upper=%.1f\" % (name, gb(w), BW / w))\nprint(\"energy per token (1.5e9 INT4): %.2f mJ\"\n      % (1.5e9 * 4 / 8 * PJ_PER_BYTE / 1e9))",
+      "codeLang": "python"
+    },
+    {
+      "title": "ONNX 图优化：算子融合与常量折叠省下的是哪几份字节",
+      "body": "ONNX 文件里存的是一张 DAG：节点是算子，边是张量，每个张量带形状。图优化器在加载期做的事情，本质上是在这张图上做三件互相独立的事——把能合并的节点合并、把能提前算的算完、把没人用的删掉。三件事里前两件决定了端侧的实际开销，值得逐个拆开，而且都能用字节数算出账。\n\n**算子融合**把 Conv、BatchNorm、ReLU 三个节点合成一个。融合前每个算子都要把自己的输出写回 DRAM、下一个算子再读回来，融合后中间结果留在寄存器或片上 SRAM 里，DRAM 只剩「读输入一次、写输出一次」。实测这组形状（1×32×56×56 输入、64 个 3×3 卷积核）：输入 401408 B、输出 802816 B，不融合要读入一次、写输出五次，合计 4415488 B；融合后只剩 1204224 B，**省掉 72.7%，是 3.667 倍**。而同一组节点省下的算力只有 0.35%（BN 的 401408 次乘加对卷积的 115.61 MFLOP），BN 却占了 36.4% 的访存。端侧是带宽受限的，所以这千分之几的算力换来了几倍的访存下降，收益才成立；反过来在算力受限的预填充阶段，同样的融合几乎没有收益。\n\n**常量折叠**处理的是另一类节点：只依赖常量的子图，比如 BN 的 `scale = gamma/sqrt(var+eps)`、`bias = beta - mean*scale`，以及各种 reshape 的形状计算。这些值在导出时就能算完，折进卷积权重后，运行时连一次除法或开方都不需要——脚本里折叠后的输出与「BN 单独跑」逐元素比较 `allclose=True`、最大绝对差 4.292e-06（fp32 舍入），也就是说折叠不是近似，是恒等变换。它的收益和模型大小无关，而和这类节点有多少有关：一个 12 层的网络里 BN 就有 12 个，折叠后运行时图里直接少掉 24 个常量和 24 次逐元素运算。折叠的前提是常量真的不变：一旦把 BN 的统计量做成可训练的输入（训练期就是这样），折叠就必须等到推理期再做，这也是「训练图」和「部署图」必须分开的原因。\n\n第三件是**死代码消除**与**布局转换**：前者删掉输出没被任何节点或图输出引用的节点，后者在 NCHW 与 NHWC 之间插入转置。转置本身是纯拷贝，是端侧最不该出现的节点；好的导出流程会让相邻算子的布局偏好一致，把转置消在导出期而不是留到运行期。这三件事合起来，就是「同一份权重、同一份算力，转成 ONNX 再优化之后快了一截」的全部来源。本机没有 onnx 包，上面的数字来自等价的 numpy 复刻（图级模拟，真实 ONNX 图由 onnxruntime 加载，本机无该包无法复核），但字节数与乘加量按真实张量形状算出，与运行时实现无关。",
+      "tips": [
+        "融合省的是 DRAM 往返，不是乘加：判断值不值，先算融合前后各读写多少字节。",
+        "常量折叠的前提是常量真的不变，训练期的 BN 统计量是输入，必须等推理期再折。",
+        "转置是纯拷贝，端侧最该消灭的节点；导出时统一布局比运行时插转置便宜得多。"
+      ],
+      "pitfalls": [
+        "以为融合能减少计算量：乘加次数一次没少，少的是中间张量的读写。",
+        "在训练图上直接折叠 BN：统计量还是可变量，折进去等于把模型钉死在某个 batch 的统计上。",
+        "忽略布局转换的代价：一次 NCHW 到 NHWC 的转置就是一次全量拷贝，能消在导出期就别留到运行期。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 图级模拟（本机无 onnx 包，未加载真实 ONNX 图）：Conv3x3(32->64,56x56) + BN + ReLU\n# 1) 常量折叠：把 BN 的 scale/bias 折进卷积权重与偏置，验证数值等价\n# 2) 算子融合：按张量字节数算 DRAM 往返，对比融合前后\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nCin, Cout, H, W, K = 32, 64, 56, 56, 3\nx = rng.normal(0.0, 1.0, (1, Cin, H, W)).astype(np.float32)\nw = (rng.normal(0.0, 0.05, (Cout, Cin, K, K))).astype(np.float32)\nb = rng.normal(0.0, 0.01, Cout).astype(np.float32)\ngamma = rng.normal(1.0, 0.02, Cout).astype(np.float32)\nbeta = rng.normal(0.0, 0.02, Cout).astype(np.float32)\nmean = rng.normal(0.0, 0.10, Cout).astype(np.float32)\nvar = np.abs(rng.normal(1.0, 0.05, Cout)).astype(np.float32)\neps = 1e-5\n\ndef conv(x, w, b):\n    # 滑窗拼成隐式 GEMM，padding=1 保持 56x56，等价于普通卷积\n    xp = np.pad(x, ((0, 0), (0, 0), (1, 1), (1, 1)))\n    p = np.lib.stride_tricks.sliding_window_view(xp, (K, K), axis=(2, 3))\n    p = p.transpose(0, 2, 3, 1, 4, 5)                  # (1,H,W,Cin,K,K)\n    return (p.reshape(-1, Cin * K * K) @ w.reshape(Cout, -1).T + b).reshape(1, H, W, Cout)\n\ny_conv = conv(x, w, b)\ninv = (gamma / np.sqrt(var + eps)).astype(np.float32)\ny_bn = (y_conv - mean) * inv + beta\ny_ref = np.maximum(y_bn, 0.0)\n\n# 常量折叠：BN 的仿射变换吸收进卷积\nw_f = (w * inv[:, None, None, None]).astype(np.float32)\nb_f = ((b - mean) * inv + beta).astype(np.float32)\ny_fused = np.maximum(conv(x, w_f, b_f), 0.0)\nprint(\"fold check allclose=%s max|diff|=%.3e\"\n      % (np.allclose(y_ref, y_fused, atol=1e-5), np.abs(y_ref - y_fused).max()))\n\nIN = x.size * 4\nOUT = y_bn.size * 4\nprint(\"bytes: in=%d out=%d\" % (IN, OUT))\nunfused = IN + 5 * OUT          # conv 读入写out, bn 读out写out, relu 读out写out\nfused = IN + OUT                # 一个节点：读入写out\nprint(\"unfused=%d B  fused=%d B  ratio=%.3fx  saved=%.1f%%\"\n      % (unfused, fused, unfused / fused, 100.0 * (unfused - fused) / unfused))\n\nmacs = Cout * H * W * Cin * K * K\nbn_flops = 2 * Cout * H * W\nrelu_flops = Cout * H * W\nprint(\"conv MACs=%d (%.2f MFLOP)  bn=%d  relu=%d\"\n      % (macs, 2 * macs / 1e6, bn_flops, relu_flops))\nprint(\"bn share of flops=%.2f%%  bn share of traffic=%.1f%%\"\n      % (100.0 * bn_flops / (2 * macs), 100.0 * 2 * OUT / unfused))",
+      "codeLang": "python"
+    },
+    {
+      "title": "量化：把 32 位权重压到 8 位，误差与字节各是多少",
+      "body": "量化只有一条公式：`q = clip(round(w/s), -qmax, qmax)`，反量化 `w' = q*s`，其中 `s = max|w|/qmax`。所有误差都从这一行里出来，而且只有两个出口：**舍入**把每个值挪到最近的格点，误差上限是半个步长；**截断**把超出范围的值压到边界上，误差上不封顶。用整层的最大绝对值定 scale 时截断项恒为零，误差只剩舍入，此时均方根误差近似等于 `s/√12`。下面这份 256×512 权重（131072 个数，`max|w| = 4.7743`，`std = 1.0048`）实测：INT8 逐张量步长 0.037593，均方根误差 0.010846，相对误差 1.079%；INT4 步长 0.682049，均方根误差 0.196772，相对误差 19.582%。步长之比 `127/7 = 18.14`，误差之比也正好 18.14——**换位宽只是在换步长，误差跟着步长线性走**。\n\n**粒度**决定一个 scale 覆盖多少个权重：整层一个（逐张量）、每行一个（逐通道）、每 32 个一组一个（分组）。粒度越细，scale 越多，元数据开销越大；但一旦权重里存在离群值，粗粒度会让整层的步长被单个离群值撑大，绝大多数正常值只剩几个可用格点。实测同一份权重：INT8 从逐张量的 1.079% 降到逐通道 0.748%、分组 0.537%；INT4 从 19.582% 降到 13.573%、9.741%。代价是元数据——131072 个权重按逐通道存 256 个 fp32 scale，INT8 的总字节从 131076 涨到 132096（开销 0.8%），INT4 从 65540 涨到 66560（1.5%）；再细到每 32 个一组（4096 个 scale），开销立刻变成 INT8 11.1%、INT4 20.0%。**端侧权重量化默认用逐通道，就是因为它把误差降了三成却只花 1.5% 的字节**。\n\n位宽与字节是线性关系，误差与步长是线性关系、与位宽是指数关系：位宽每降 1 位，格点数减半，步长翻倍，均方根误差也翻倍。这就是为什么 INT8 通常「几乎无损」而 INT4 需要仔细校准——从 8 位到 4 位不是省一半，而是误差乘 16（格点数从 255 降到 15）。端到端看得更清楚：权重与激活都量化后，一份 64×256 的输入过这层 256×512 的权重，INT8 逐通道的输出相对误差是 0.0102，INT4 是 0.1367，差了 13.4 倍。实际部署里 INT4 必须配分组与逐通道，且往往只量化权重、激活保留 INT8 或 FP16，因为激活的动态范围随输入变化，比权重难校准得多。\n\n最后要记住量化的收益边界：它减少的是**存储与带宽**，不是乘加次数（除非硬件有整数点积指令且内核真的用上了）。在带宽受限的解码阶段收益接近线性；在算力受限的预填充阶段，反量化本身还要花指令，收益可能为零甚至为负。真实硬件上这笔账怎么算，本机无 GPU/NPU 与 torch 无法复核（上游数据），上面给出的是 numpy 层面的误差与字节数复刻。",
+      "tips": [
+        "先算步长 `s = 范围/级数`，再用 `s/√12` 预估均方根误差，与实测对不上就说明模型错了。",
+        "权重量化默认逐通道：整层 scale 会被单个离群值撑大，正常值只剩几个格点。",
+        "INT4 只量化权重、激活留高位宽，是端侧最常见的折中；两者一起量化需要校准集覆盖线上分布。"
+      ],
+      "pitfalls": [
+        "把量化当无损压缩：舍入不可逆，原始权重找不回来。",
+        "以为位宽减半速度就翻倍：省的只是字节数，速度取决于硬件整数指令与反量化是否融合。",
+        "用训练集首尾几条当校准集：范围系统性偏窄，输出误差会被放大数倍。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 量化：同一份 256x512 权重，逐张量 / 逐通道 / 分组(32)，INT8 与 INT4\n# q = clip(round(w/s), -qmax, qmax)，w' = q*s；s = max|w|/qmax\nimport numpy as np\n\nrng = np.random.default_rng(20261203)\nW = rng.normal(0.0, 1.0, (256, 512))\nprint(\"shape=%s n=%d max|w|=%.4f std=%.4f\"\n      % (W.shape, W.size, np.abs(W).max(), W.std()))\n\ndef quant(W, bits, mode, group=32):\n    qmax = 2 ** (bits - 1) - 1\n    if mode == \"tensor\":\n        s = np.abs(W).max() / qmax\n        return np.clip(np.round(W / s), -qmax, qmax) * s, s\n    if mode == \"channel\":\n        s = np.abs(W).max(axis=1, keepdims=True) / qmax\n        return (np.clip(np.round(W / s), -qmax, qmax) * s).reshape(W.shape), s\n    Wg = W.reshape(W.shape[0], -1, group)\n    s = np.abs(Wg).max(axis=2, keepdims=True) / qmax\n    return (np.clip(np.round(Wg / s), -qmax, qmax) * s).reshape(W.shape), s\n\nfor bits in (8, 4):\n    for mode in (\"tensor\", \"channel\", \"group\"):\n        Wq, s = quant(W, bits, mode)\n        err = W - Wq\n        print(\"INT%d %-7s step=%.6f rmse=%.6f rel=%.3f%%\"\n              % (bits, mode, float(np.mean(s)), np.sqrt((err ** 2).mean()),\n                 100.0 * np.linalg.norm(err) / np.linalg.norm(W)))\n\nprint()\nprint(\"byte cost of the same 131072 weights, scale stored as fp32\")\nfor bits, ng in ((8, 1), (8, 256), (8, 256 * 16), (4, 1), (4, 256), (4, 256 * 16)):\n    data = W.size * bits / 8\n    meta = ng * 4\n    print(\"  INT%d scales=%4d meta=%5d B data=%7.0f B total=%7.0f B overhead=%.1f%%\"\n          % (bits, ng, meta, data, meta + data, 100.0 * meta / (meta + data)))\n\nprint()\n# 端到端：权重与激活都量化后，输出相对误差\nr2 = np.random.default_rng(7)\nX = r2.normal(0.0, 1.0, (64, 256))\nY = X @ W\nXt, _ = quant(X, 8, \"channel\")\nfor bits in (8, 4):\n    Wq, _ = quant(W, bits, \"channel\")\n    Yq = Xt @ Wq\n    print(\"out rel err INT%d = %.4f\" % (bits, np.linalg.norm(Y - Yq) / np.linalg.norm(Y)))",
+      "codeLang": "python"
+    },
+    {
+      "title": "三个真实翻车现场：不支持的算子、动态 shape、不量化直接搬大模型",
+      "body": "**错误一：用了目标运行时不支持的算子。** 形态是导出成功、加载时报 `NOT_IMPLEMENTED`，或者更隐蔽——运行时把不支持的子图回退到 CPU，模型照样出结果，只是每层边界都要把张量从 NPU 拷回 CPU 再拷回去。为什么容易发生：PyTorch 导出 ONNX 时只校验 opset 语法，不校验目标运行时的算子覆盖；而 `GridSample`、`ScatterND`、自定义插件这类算子在桌面版有、移动版没有。后果可以算：一次回退就是两趟全量拷贝，按每条边界 2×张量字节算（802816 B 的张量一条边界 1605632 B），回退 3 处就是 4816896 B 中间张量在总线上跑，按 8 GB/s 的 NPU 与 CPU 间带宽折 0.60 ms——看起来不多，但这条链路是同步的，它会卡住整条流水线。\n\n**错误二：动态 shape 让性能优势消失。** 形态是模型能跑、精度也对，只是比预期慢一倍以上，profile 出来时间花在 `Alloc` 与 `Reshape` 上。为什么容易发生：导出时把 batch 或序列长度留成 `None`（符号维），运行时就必须为每个新形状重新推导、重新分配、重新做布局转换；编译器也无法证明两个 buffer 的生命周期不重叠，内存池退化成每次新分配，峰值内存按「所有中间张量之和」而不是「最大值」计。下面这段脚本把两种分配策略摆在一起：6 个中间张量按 liveness 复用，峰值只有 1204224 B（1.148 MiB）；不能证明不重叠时只能各给一块，峰值变成 3612672 B（3.445 MiB），**整整 3.00 倍、多出 200%**。固定成具体形状之后，同一张图往往立刻回到预期性能——这也是为什么端侧模型经常按「最大序列长度」导出一份专用图。\n\n**错误三：不做量化直接搬大模型。** 形态是把 7e9 参数的模型原样转成 ONNX 塞进 App，安装包几百 MB 起步，冷启动加载几秒，跑起来一个 token 几百毫秒。为什么容易发生：桌面/服务器上 FP32 跑得好好的，转换脚本也不会报错，问题只在真实设备的内存与带宽上暴露。算一遍就知道：FP32 7e9 参数是 26.077 GiB，FP16 也要 13.039 GiB，手机 1.5 GiB 预算下差一个数量级；即便换成 1.5e9 的小模型，FP32 的 5.588 GiB 依然放不下，INT4 的 0.698 GiB 才行。量化不是「可选优化」，在端侧它常常是「能不能上线」的前置条件。\n\n三个错误的共同点是：**它们都不报错**。不支持的算子会静默回退、动态 shape 会静默重分配、大模型会静默变慢，本地小样本测试全部通过。所以端侧验收必须看三样东西——目标运行时的算子覆盖清单、固定 shape 下的峰值内存、以及量化前后的端到端输出误差，缺一不可。上面所有字节数按真实张量形状算出，属图级模拟；真实 ONNX 图由 onnxruntime 加载、真实 NPU 上的带宽与分配器行为，本机无 onnx/NPU 无法复核（上游数据）。",
+      "tips": [
+        "上线前拿目标运行时的算子清单逐个对：导出成功不代表能加载，能加载不代表全在 NPU 上跑。",
+        "导出时把 batch 与序列长度钉成具体值，动态维是端侧性能的第一杀手。",
+        "把「峰值内存」写进验收：权重字节数乘以 1.2~2 才是真实峰值。"
+      ],
+      "pitfalls": [
+        "只看导出是否成功，不看运行时是否回退到 CPU：回退是静默的，结果对、速度差几倍。",
+        "留动态 shape 图省事：省下的是导出的功夫，赔上的是内存池复用与布局优化。",
+        "在大模型上直接转格式不量化：26.077 GiB 的 FP32 权重在任何手机上都不存在放下的可能。"
+      ],
+      "code": "# REAL python 3.12\n# 图级模拟（本机无 onnx 包）：静态 shape 可按 liveness 复用内存池，动态 shape 只能按和分配\n# 6 个中间张量：(名字, 字节数, 起点, 终点)\ntensors = [(\"t0\", 802816, 0, 1), (\"t1\", 401408, 1, 2), (\"t2\", 200704, 1, 3),\n           (\"t3\", 802816, 2, 4), (\"t4\", 401408, 3, 5), (\"t5\", 200704, 4, 6)]\nstatic = 0\nfor t in range(6):\n    live = sum(sz for _, sz, a, b in tensors if a <= t < b)\n    static = max(static, live)\n    print(\"step %d live=%7d B\" % (t, live))\ndynamic = sum(sz for _, sz, _, _ in tensors) + max(sz for _, sz, _, _ in tensors)\nprint(\"static peak=%d B (%.3f MiB)\" % (static, static / 2 ** 20))\nprint(\"dynamic peak=%d B (%.3f MiB)  ratio=%.2fx  overhead=%.1f%%\"\n      % (dynamic, dynamic / 2 ** 20, dynamic / static, 100.0 * (dynamic - static) / static))\n\n# 算子回退：每条子图边界把张量往 CPU 拷一次、再拷回来\nLINK = 8e9  # 端侧 NPU<->CPU 有效带宽 8 GB/s（假设）\nprint()\nfor k in (1, 3):\n    per = 802816\n    total = 2 * per * k\n    print(\"fallback %d boundary: copy=%d B (%.3f MiB)  time=%.2f ms\"\n          % (k, total, total / 2 ** 20, total / LINK * 1e3))\n\n# 复用缓冲 vs 每步新建：把「重新分配」折算成一次全量清零\nprint()\nprint(\"realloc cost = one zero-fill per new shape: %.2f ms for 802816 B\"\n      % (802816 / 8e9 * 1e3))\n",
+      "codeLang": "python"
+    }
+  ]
+}

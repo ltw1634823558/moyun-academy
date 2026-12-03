@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.15.4.001",
+  "sections": [
+    {
+      "title": "概念：数据并行与显存 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：单卡放不下模型、或者单卡跑一个 epoch 太慢，于是加卡。加完卡最常见的两种翻车：一种是把 7B 模型摊到 8 张 80 GB 卡上，第一次反向仍然 OOM——因为数据并行根本没有把模型切开；另一种是每卡只喂 1 条样本，8 张卡的步时里一半以上在等梯度通信，加卡只换来 3.66 倍加速。两个症状都可判定：OOM 出现在第一次反向的峰值显存，而不是模型加载时；加速比不足则表现为步时几乎不随卡数下降，GPU 利用率曲线上出现大段等待。这两件事要靠同一张账判断：每卡显存由哪几块组成、每一步要搬多少字节、搬字节的时间与算的时间谁占大头。没有这张账，调参只剩「加卡—OOM—减 batch」的试错，而每次试错都要等一次完整 step。\n\n② **最小构成**：五件东西，各有归属。**模型副本**：每张卡各存一份完整参数，尺寸相同、初值相同。**batch 切分**：全局 batch 按卡数 W 切成 W 份，每卡只算自己那份 micro-batch。**局部梯度**：每卡反向后得到的是「自己那 B 条样本的平均梯度」，与全局平均梯度的关系是 sum(局部)/W。**all-reduce**：把 W 份局部梯度相加并平均，让每张卡都拿到同一份全局梯度；工程上用 ring 算法，先 reduce-scatter 再 all-gather。**优化器步**：每卡用同一份全局梯度、各自的 Adam 状态更新各自的副本，因此副本不会漂移。**显存账**：参数、梯度、优化器状态三块每卡各有一份，只有激活按自己那份 micro-batch 记。\n\n③ **边界**：三条。与**模型并行/流水并行**的区别是切什么：数据并行切样本，模型并行切层或切张量；只有后者能让「单卡放不下的模型」跑起来，数据并行只能让「单卡放得下的模型」跑得快。与**ZeRO/FSDP** 的区别是切不切训练状态：ZeRO 把参数、梯度、优化器状态本身切片分给各卡，已经不算纯数据并行，它省显存但换来更多通信，且计算前要把别人的分片取回来。与**梯度累积**的区别是并行度：累积在单卡内串行攒 K 个 micro-batch，省显存不提速；数据并行是 W 张卡同时算，提速但每卡显存一分不省。\n\n④ **一个最小例子**：1.28e9 参数（d=2048、24 层、FFN=5504、词表 32000），bf16 权重 2 字节 + bf16 梯度 2 字节 + Adam 两个 fp32 矩 8 字节，每参数 12 字节，固定项 15.3574 GB。用 8 张卡做数据并行：每卡仍是 15.3574 GB（8 卡合计 122.86 GB，但没有一块被切开），所以 8 卡装不下的模型，8 卡数据并行照样装不下。每步每卡要 all-reduce 的梯度是 1.75× 参数（ring 的 2(W−1)/W，W=8），2.2396e9 个元素、bf16 下 4.4793 GB；每卡处理 2048 个 token 时算 50.40 ms、通信 14.93 ms，通信占 29.6%；每卡 token 提到 8192，占比降到 7.4%。同一张表既能回答「该不该上 ZeRO」，也能回答「batch 要不要加大」。",
+      "tips": [
+        "先分清「装不下模型」和「跑得太慢」：前者要切模型（张量并行/流水并行/ZeRO-3），后者才轮到数据并行。",
+        "把每卡固定项写成参数量 × 12 字节：bf16 权重 2 + bf16 梯度 2 + Adam 两矩 8，换 batch 一分不动。",
+        "算通信占比时用「每卡 token 数」而不是全局 batch：同一全局 batch 下卡越多，每卡 token 越少，通信占比越高。"
+      ],
+      "pitfalls": [
+        "以为加卡能分摊显存：参数、梯度、优化器状态每卡一份，8 卡合计 122.86 GB 但每卡仍要 15.3574 GB。",
+        "把 all-reduce 的「约 2× 参数量」当成精确值：W=8 时是 1.75 倍，只在 W 很大时才趋近 2 倍。",
+        "把 ZeRO 当成数据并行的开关：它切的是训练状态，通信次数与实现复杂度都会变，不是免费午餐。"
+      ]
+    },
+    {
+      "title": "一步数据并行：每卡一份副本、切 batch、反向后 all-reduce 再同步更新",
+      "body": "一个数据并行步拆成五个动作，顺序固定。第一，前向：每卡拿自己那份 micro-batch 独立前向，激活只为自己的样本保留。第二，反向：每卡得到局部梯度 g_w，它等于「自己那 B 条样本的平均梯度」，而 sum(g_w) 除以 W 才是全局平均梯度。第三，all-reduce：把 W 份 g_w 加起来。ring 算法把它拆成两段——reduce-scatter 用 W−1 步，每步把一个 1/W 的块沿环传给下一张卡并累加，结束时每卡持有一个已完全求和的块；all-gather 再用 W−1 步把这个块传一圈，让每卡补齐全部块。第四，除以 W（或让框架直接算平均）：DDP 默认求平均，有的实现求和后在 loss 里除，两者等价但必须一致。第五，优化器步：每卡用同一份全局梯度更新自己的副本。\n\n关键在第五步为什么不会漂移：W 张卡拿到的是同一份梯度，用的是同样的 Adam 超参与同样的初始参数，于是更新结果逐位相同，不需要额外「广播参数」。同步发生在梯度上，这是数据并行与「各卡各训、定时拉参数」那种异步方案的根本区别。下面这段代码把 4 卡那一套真跑一遍：每卡各持一份完整的 w、各拿 1/4 的样本，梯度用 ring all-reduce 汇总后各卡自己更新，再和「单卡吃全批」的结果对比。\n\n实测两条结论。一是数值等价：4 卡 ring 平均梯度与单卡全批梯度的最大差 2.220e-16，连跑 10 步后参数最大差 5.551e-17——都在 float64 的舍入误差量级，说明「切 batch 不改变数学」，改变的只是浮点加法顺序。二是通信量：每卡发送 384 B，梯度本身 256 B，系数 1.50，正好等于 2(W−1)/W；W=2 时 1.0 倍、W=8 时 1.75 倍、W=64 时 1.9688 倍，所以「约 2× 参数量」是 W 很大时的极限。\n\n为什么不用「0 号卡收齐再广播」这种朴素做法：那样每张卡每步都要把全量梯度发给 0 号卡，0 号卡收 W 份、再发 W 份，总流量是 2W 倍梯度，而且 0 号卡的上行链路成了单点瓶颈；ring 把每卡流量压到 2(W−1)/W 倍，并用满每张卡的上行与下行。代价是延迟：ring 要走 2(W−1) 跳，「收齐再广播」只有 2 跳，所以消息小、机器多时 ring 的优势会被延迟吃掉——这与后面 ZeRO-3 每层同步更吃亏是同一个原因。\n\n一个容易被忽略的失效条件：「逐位相同」依赖各卡初始参数一致、算子顺序一致。若某张卡因动态 shape 走了不同 kernel，浮点加法顺序变化会带来 1e-8 量级的差，长期累积使副本轻微漂移（上游数据，本机无 GPU/torch 无法复核）。",
+      "tips": [
+        "判断一段代码是不是数据并行：看参数是否每卡一份、梯度是否跨卡求和，而不是看有没有 DistributedSampler。",
+        "ring all-reduce 的发送量是 2(W−1)/W，不是 2：8 卡时 1.75 倍，估算通信时间要用这个系数。",
+        "所有卡必须用同一份平均梯度更新：只要有一张卡少除一次 W，参数立刻分叉且之后再也不会自动对齐。"
+      ],
+      "pitfalls": [
+        "以为 all-reduce 之后还要再广播一次参数：梯度同步完成时副本已经一致，多播一次纯属浪费带宽。",
+        "把「求和」与「求平均」混用：梯度放大 W 倍而不改学习率，训练会直接发散。",
+        "认为数据并行能让各卡参数不同（如个性化联邦）：同步更新后它们逐位相同，要不同就得放弃每步 all-reduce。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 数据并行一步：每卡一份完整 w、切 batch、ring all-reduce 汇总梯度、各自同步更新\nimport numpy as np\n\n\ndef ring_allreduce(mats, n):\n    \"\"\"mats: n 个形状 (n, C) 的数组（每卡一份）。返回规约后的每卡副本与每卡发送字节数。\"\"\"\n    buf = [m.copy() for m in mats]\n    sent = 0\n    for step in range(n - 1):                       # reduce-scatter：每卡送出 W-1 段 1/W\n        new = [b.copy() for b in buf]\n        for r in range(n):\n            src = (r - 1) % n\n            idx = (r - step - 1) % n\n            new[r][idx] = buf[r][idx] + buf[src][idx]\n            sent += buf[src][idx].nbytes\n        buf = new\n    for step in range(n - 1):                       # all-gather：把求和完的段传一圈\n        new = [b.copy() for b in buf]\n        for r in range(n):\n            src = (r - 1) % n\n            idx = (r - step) % n\n            new[r][idx] = buf[src][idx]\n            sent += buf[src][idx].nbytes\n        buf = new\n    return buf, sent // n\n\n\nrng = np.random.default_rng(2026)\nN, D, W = 256, 32, 4\nX = rng.normal(0.0, 1.0, (N, D))\ny = X @ rng.normal(0.0, 0.3, D) + 0.05 * rng.normal(0.0, 1.0, N)\n\n\ndef grad(w, Xs, ys):\n    return Xs.T @ (Xs @ w - ys) / len(ys)            # 本批样本的平均梯度\n\n\nw0 = rng.normal(0.0, 0.1, D)\nidxs = [np.arange(r, N, W) for r in range(W)]        # 切 batch：4 卡各 64 条\ng_full = grad(w0, X, y)                              # 单卡全批梯度（参照答案）\nloc = [grad(w0, X[i], y[i]) for i in idxs]           # 4 份局部梯度\nrr, sent = ring_allreduce([g.reshape(W, D // W).copy() for g in loc], W)\ng_dp = rr[0].reshape(-1) / W                         # 每卡都拿到全和，除以 W 得到平均\nprint(\"4 卡 ring 平均 vs 单卡全批: max|diff| = %.3e\" % np.max(np.abs(g_full - g_dp)))\n\n# 连跑 10 步，每步都走 ring all-reduce，看两路参数是否还一致\nwa, wb = w0.copy(), w0.copy()\nfor _ in range(10):\n    wa = wa - 0.5 * grad(wa, X, y)\n    gl = [grad(wb, X[i], y[i]) for i in idxs]\n    rr, _ = ring_allreduce([g.reshape(W, D // W).copy() for g in gl], W)\n    wb = wb - 0.5 * (rr[0].reshape(-1) / W)\nprint(\"10 步后 1 卡 vs 4 卡: max|dw| = %.3e\" % np.max(np.abs(wa - wb)))\n\nmsg = loc[0].nbytes\nprint(\"每卡发送 %d B / 梯度 %d B = %.2f x（W=4 时 2(W-1)/W = %.2f）\" % (sent, msg, sent / msg, 2 * (W - 1) / W))\nfor w in (2, 8, 64):\n    print(\"  W=%2d -> 发送系数 %.4f\" % (w, 2 * (w - 1) / w))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "显存账：数据并行不省显存，只买到更大的全局 batch",
+      "body": "数据并行最容易被误判的一点是「加卡就省显存」。逐项看：参数每卡一份（bf16 2 字节/参数），梯度每卡一份（2 字节），Adam 的 m 与 v 每卡各一份（fp32 共 8 字节），合计 12 字节/参数，一个字节都不会因为卡多而减少。真正被切开的只有激活：全局 batch 是 W×B 时，每卡只保留自己那 B 条样本的前向中间结果，于是每卡激活 = B × seq × 每 token 激活字节。\n\n所以数据并行的正确收益表述是：**每卡显存不变、单位时间处理的 token 变多**。下面把 1.28e9 参数模型在 1/2/4/8 卡上的账算全：固定项恒为 15.3574 GB（8 卡合计 122.86 GB，但没有一块被切开）；全局 batch 固定 8、seq 2048，每卡摊销到的样本数依次是 8/4/2/1，每卡激活 19.327/9.664/4.832/2.416 GB，每卡合计 34.685/25.021/20.189/17.773 GB。1 卡与 2 卡在 24 GB 卡上 OOM，4 卡与 8 卡能跑——「加卡后能跑了」是激活被摊薄，不是模型被切开。\n\n还要留意「12 字节/参数」的口径边界：它默认框架不额外保存 fp32 主权重。若保留（混合精度下更新走 fp32 副本、bf16 那份只用于前向），固定项变 16 字节/参数，1.28e9 参数下是 20.4766 GB 而不是 15.3574 GB，24 GB 卡只剩 3.52 GB 给激活，连 batch 1 的 2.416 GB 都放不下；8 卡数据并行每卡仍是 20.4766 GB。报账前先说清按哪种口径，否则两个人的数字会差 33%。\n\n边界要划清：如果固定项本身超过单卡容量，再多卡也没用。7B 模型（6.6071e9 参数）固定项 79.28 GB，80 GB 卡上只剩 0.72 GB 给激活，seq 2048 下连 batch 1 都放不下；8 卡数据并行每卡仍是 79.28 GB，一样放不下，换 ZeRO-3 才是每卡 9.911 GB。这就是「装不下」与「跑不快」两类问题必须分开判的原因。\n\n还有一处常被漏算：激活不是「每卡 1/W」，而是「每卡 B 条样本」。全局 batch 不变时加卡，每卡 B 变小、激活同比变小，于是有人误以为「加卡省显存」——省的是激活，而且是用全局 batch 被摊薄换来的，参数量一分没省。",
+      "tips": [
+        "报显存时同时给两个数：每卡固定项与每卡激活，别只给合计，否则换卡数结论就废了。",
+        "想验证「加卡是否省显存」：把全局 batch 固定，只改卡数，看每卡合计是不是只降了激活那部分。",
+        "单卡装不下固定项时先算 ZeRO-3 的每卡值（12/W 字节/参数），它才是「能不能跑」的判据。"
+      ],
+      "pitfalls": [
+        "以为 8 卡各 24 GB 就能训 80 GB 的模型：数据并行每卡一份完整副本，合计显存再多也不顶一张大卡。",
+        "把激活按全局 batch 算：每卡只留自己 micro-batch 的激活，按全局 batch 估会把显存高估 W 倍。",
+        "忽略优化器状态：只算权重 2.56 GB 就断言 24 GB 卡宽裕，实际固定项 15.3574 GB。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 数据并行显存账：固定项每卡一份（12 B/参数），只有激活按每卡 micro-batch 记\nimport numpy as np\n\nGB = 1e9\nD, L, FFN, VOCAB, KEEP = 2048, 24, 5504, 32000, 12\nP = VOCAB * D + L * (4 * D * D + 3 * D * FFN)\nPER_TOK = L * D * KEEP * 2            # 每 token 激活字节：每层保留 12 个同宽张量 x bf16\nFIXED = P * 12 / GB                   # 每卡固定项：bf16 参数 2 + bf16 梯度 2 + Adam 两矩 8\nprint(\"参数量 %.4e | 固定项/卡 %.4f GB | 每 token 激活 %.4f MB\" % (P, FIXED, PER_TOK / 1e6))\n\nSEQ, CARD, GBATCH = 2048, 24.0, 8\ncards = np.array([1, 2, 4, 8])        # 只改卡数，全局 batch 不动\nb = GBATCH // cards                   # 每卡摊到的样本数\nact = PER_TOK * b * SEQ / GB\ntot = FIXED + act\nprint(\"卡数 每卡batch 每卡激活GB 每卡合计GB 全部卡合计GB 24GB卡\")\nfor i, ng in enumerate(cards):\n    print(\"%4d %9d %10.3f %10.3f %12.3f %7s\" % (ng, b[i], act[i], tot[i], ng * tot[i], \"OK\" if tot[i] <= CARD else \"OOM\"))\nprint(\"每卡合计只降激活：%.4f -> %.4f GB，固定项 %.4f GB 一分未变\" % (tot[0], tot[-1], FIXED))\nprint(\"8 卡固定项合计 %.2f GB，但每卡仍要 %.4f GB\" % (8 * FIXED, FIXED))\nprint(\"若另存 fp32 主权重（16 B/参数）：每卡固定项 %.4f GB，24GB 卡只剩 %.2f GB 给激活\" % (P * 16 / GB, CARD - P * 16 / GB))\n\n# 7B：固定项本身就超过 80 GB 卡，8 卡数据并行一样放不下\nD7, L7, F7 = 4096, 32, 11008\nP7 = VOCAB * D7 + L7 * (4 * D7 * D7 + 3 * D7 * F7)\nprint(\"7B 参数量 %.4e: DP 每卡固定项 %.2f GB（80GB 卡剩 %.2f GB 给激活）\" % (P7, P7 * 12 / GB, 80 - P7 * 12 / GB))\nprint(\"同一模型 ZeRO-3 每卡固定项 %.3f GB\" % (P7 * 1.5 / GB))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "通信账与 ZeRO：2× 参数量从哪来，切什么省什么、代价是什么",
+      "body": "「通信量约 2× 参数量」的来源是 ring all-reduce 的两段：reduce-scatter 每卡把梯度按 W 段切开，各段沿环累加，每卡发出 (W−1)/W 的梯度；all-gather 再把已求和的段传一圈，又是 (W−1)/W。合计 2(W−1)/W，W 大时趋近 2。按元素算是 2P（极限），按字节算 bf16 下 4P；W=8 时实际是 1.75P = 2.2396e9 个元素、4.4793 GB，2P 的上界是 2.5596e9 个元素、5.1191 GB。\n\n这笔字节要跟算力比。每卡每步的前向+反向约 6 × P × tokens 次浮点运算，于是通信占比 ≈ (4P/BW) / (6·P·tokens/FLOPS)，P 被约掉——占比只取决于每卡 token 数与硬件比。下面这段代码一次跑出三张表，它假设带宽 300 GB/s、bf16 算力 3.12e14 FLOP/s（均为上游数据）：每卡 512 token 时通信 14.93 ms、计算 12.60 ms，占比 118.5%，8 卡加速比只有 3.66 倍；2048 token 时 29.6%、6.17 倍；8192 token 时 7.4%、7.45 倍；32768 token 时 1.9%、7.85 倍。这就是「batch 太小、加卡不划算」的定量版本（本机无 GPU 无法复核）。\n\nZeRO 换的是另一个方向：把训练状态切片。以 8 卡为例，纯数据并行每卡 12 字节/参数、15.3574 GB；ZeRO-1 只切优化器状态，每卡 5 字节/参数、6.3989 GB；ZeRO-2 再切梯度，3.25 字节/参数、4.1593 GB；ZeRO-3 连参数一起切，1.5 字节/参数、1.9197 GB。代价有两条：一是通信量，ZeRO-1/2 仍是 2P 元素（reduce-scatter 梯度 + all-gather 参数，总量与 DDP 持平），ZeRO-3 因为前向、反向各要 all-gather 一次参数，涨到 3P 元素、1.5 倍；二是消息粒度，ZeRO-3 每层都要取参数分片，消息从「每步 1 次大消息」变成「每层 2 次小消息」，延迟开始主导。\n\n两个实现层面的补充。其一，ZeRO-3 的 1.5 倍通信量不是全部代价，真正拖慢训练的是每层同步的固定延迟：24 层的模型每步要做 48 次 all-gather（前向、反向各 24 次），每次消息只有几亿字节时带宽填不满，所以框架把相邻层参数打包成一个桶再同步——桶太小则延迟主导，桶太大则峰值显存回升。其二，ZeRO/FSDP 的分片是「每卡一份 1/W 的扁平缓冲」，与张量并行按维度切矩阵不是一回事：前者每卡仍能算完整的一层（只是先把别人的分片取回），后者每卡只算一层的一部分（通信必须成组进行）。\n\n选择因此是三条判据：单卡装不下固定项 → 必须 ZeRO-3 或模型并行；装得下但每卡 token 太小、通信占比高 → 先加每卡 token（或梯度累积），别急着上 ZeRO；要训更大模型又不想改代码 → 从 ZeRO-1 起步，按需升到 2/3。",
+      "tips": [
+        "通信占比的分母是每卡 token 数：把全局 batch 换算成每卡 token 再比，否则 8 卡与 64 卡会被算成同一件事。",
+        "ZeRO-1/2 的通信量与 DDP 持平，省显存不额外加带宽；只有 ZeRO-3 的通信涨到 1.5 倍。",
+        "小消息延迟主导时，先合并桶（bucket）再谈带宽：一次 4.5 GB 的消息与 24 次 190 MB 的消息代价不同。"
+      ],
+      "pitfalls": [
+        "以为 ZeRO 三个阶段都「免费省显存」：ZeRO-3 通信 1.5 倍且每层都要同步，小 batch 下可能更慢。",
+        "用全局 batch 估通信占比：卡数翻倍会让每卡 token 减半、占比翻倍，结论完全反过来。",
+        "把 all-reduce 字节数按 fp32 算：bf16 通信是 2 字节/元素，算成 4 字节会把带宽需求高估一倍。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 通信账：ring all-reduce 是 2(W-1)/W 倍梯度；通信/计算占比由每卡 token 决定；ZeRO 三档显存与通信倍数\nimport numpy as np\n\nGB = 1e9\nD, L, FFN, VOCAB = 2048, 24, 5504, 32000\nP = VOCAB * D + L * (4 * D * D + 3 * D * FFN)\nW = 8\ncoef = 2 * (W - 1) / W                        # ring all-reduce 每卡发送系数，W 大时趋近 2\ncomm_elems = coef * P\ncomm_bytes = comm_elems * 2                   # bf16 通信：2 字节/元素\nprint(\"W=%d: 系数 %.4f，每卡 all-reduce %.4e 元素 = %.4f GB（2P 上界 %.4f GB）\"\n      % (W, coef, comm_elems, comm_bytes / GB, 4 * P / GB))\n\nBW, FLOPS = 300e9, 3.12e14                    # 上游数据：本机无 GPU，带宽与算力不可复核\ntokens = np.array([512, 1024, 2048, 8192, 32768])\ntc = comm_bytes / BW                          # 通信时间与 token 数无关\ntp = 6 * P * tokens / FLOPS                   # 每卡每步前向+反向的浮点运算\nspeedup = 8 / (1 + tc / tp)                   # 通信完全不重叠时的加速比上界\nprint(\"每卡token 通信ms 计算ms 占比 8卡加速比\")\nfor tok, a, b, s in zip(tokens, tc * 1e3 + 0 * tokens, tp * 1e3, speedup):\n    print(\"%9d %6.2f %6.2f %5.1f%% %7.2f x\" % (tok, a, b, a / b * 100, s))\n\nprint(\"ZeRO 档位  B/参数  每卡固定项GB  通信元素\")\nzeros = ((\"DP\", 12.0, 2 * P), (\"ZeRO-1\", 5.0, 2 * P), (\"ZeRO-2\", 3.25, 2 * P), (\"ZeRO-3\", 1.5, 3 * P))\nfor name, bpp, ce in zeros:\n    print(\"%-7s %8.2f %12.4f %10.4e\" % (name, bpp, P * bpp / GB, ce))\nprint(\"ZeRO-3 / DP 通信倍数 = %.1f x\" % (3 * P / (2 * P)))\n",
+      "codeLang": "python"
+    },
+    {
+      "title": "三个真实错误：以为数据并行省显存、batch 太小、低精度 all-reduce",
+      "body": "错误一，以为数据并行能省显存。形态是「7B 模型 80 GB 卡放不下，那就上 8 卡」。下面实算：7B（6.6071e9 参数）固定项 79.285 GB，8 卡数据并行每卡仍是 79.285 GB、只剩 0.715 GB 给激活，反向必 OOM；要跑得用 ZeRO-3，每卡 9.911 GB。为什么容易发生：教程里「分布式训练」的示意图总把模型画成被切开的样子，而 DDP 恰恰是把模型复制了 8 份。\n\n错误二，batch 太小导致通信占比过高。形态是「卡从 1 加到 8，吞吐只涨了 3.66 倍」，然后怀疑是数据加载慢。实算：每卡 512 token 时通信 14.93 ms、计算 12.60 ms，占比 118.5%，8 卡加速比 3.66 倍；把每卡 token 提到 8192，占比降到 7.4%、加速比升到 7.45 倍，逼近线性。为什么容易发生：全局 batch 保持不变时，加卡自动把每卡 token 除小了，而显存账看起来一切正常（激活还变小了）。\n\n错误三，低精度 all-reduce 的精度问题。形态是「为了省带宽把梯度通信改成 bf16」，训练不报错，但 loss 曲线比 fp32 通信时抖。实算：8 份梯度各量化到 bf16 再求和，与 fp32 精确和相比相对 L2 误差 0.4036%（量化一次、fp32 累加是 0.1654%）；若部分和也用 bf16 存，误差被每步的加法继续放大。更硬的一种是 fp16：8 份各 1.2e4 的梯度相加是 9.6e4，超过 fp16 上限 65504，直接变 inf，训练当场 NaN。bf16 指数位与 fp32 相同，不会溢出，代价是尾数只剩 7 位显式位（约 2~3 位十进制有效数字）。为什么容易发生：低精度通信在所有框架里都是一个开关，文档只写「省一半带宽」，不写误差量级与溢出边界（上游数据，本机无 GPU 无法复核真实 NCCL 行为）。下面这段代码把三个错误的数各算一遍：每卡固定项、每卡 token 的通信占比与加速比、bf16 与 fp16 两种低精度通信的误差。\n\n三个错误的共同点是把「并行」当成「分摊」：数据并行分摊的是样本与时间，不是显存；低精度分摊的是带宽，不是精度。落到检查清单就是三个问题：这张卡上有几份完整副本？每卡每步搬多少字节、算多少浮点？这些字节用什么精度表示、上限是多少？",
+      "tips": [
+        "判断该不该上 ZeRO 只需一个数：固定项 12 字节/参数 × 参数量，与单卡容量比。",
+        "加卡后先算每卡 token 数，再决定是否同比例加全局 batch；占比超过 50% 时加卡收益严重打折。",
+        "低精度通信前先看梯度量级：fp16 上限 65504，做 loss scaling 时最容易被打破。"
+      ],
+      "pitfalls": [
+        "把 DDP 当模型并行的替代：它复制模型，装不下的东西依然装不下，只是多花 8 倍显存总量。",
+        "加卡后不同步放大全局 batch：每卡 token 被摊薄，通信占比上升，吞吐增长远低于线性。",
+        "以为 bf16 通信和 fp32 通信「只差一点」：单步 0.4% 的相对误差会进入每步更新，成为持续的梯度噪声。"
+      ],
+      "code": "# REAL numpy 2.5.4\n# 三个真实错误：以为数据并行省显存 / 每卡 token 太小 / 低精度 all-reduce\nimport numpy as np\n\nGB = 1e9\n\n\ndef nparams(d, L, ffn, v):\n    return v * d + L * (4 * d * d + 3 * d * ffn)\n\n\n# [错误一] 7B 上 8 卡数据并行照样 OOM：每卡固定项一份不省\nP7 = nparams(4096, 32, 11008, 32000)\nprint(\"[错误一] 7B 参数量 %.4e\" % P7)\nfor name, bpp in ((\"DP\", 12.0), (\"ZeRO-3\", 1.5)):\n    f = P7 * bpp / GB\n    print(\"   %-6s 每卡固定项 %7.3f GB，80GB 卡剩 %6.3f GB 给激活\" % (name, f, 80 - f))\n\n# [错误二] 每卡 token 太小：通信占比高，8 卡加速比远低于 8\nP = nparams(2048, 24, 5504, 32000)\nW = 8\ncomm = 2 * (W - 1) / W * P * 2                # ring all-reduce，bf16 2 字节/元素\nBW, FLOPS = 300e9, 3.12e14                    # 上游数据，本机无 GPU 无法复核\nprint(\"[错误二] 每卡token 通信ms 计算ms 占比 加速比\")\nfor tok in (512, 2048, 8192):\n    tc, tp = comm / BW, 6 * P * tok / FLOPS\n    print(\"   %9d %6.2f %6.2f %5.1f%% %6.2f x\" % (tok, tc * 1e3, tp * 1e3, tc / tp * 100, 8 / (1 + tc / tp)))\n\n# [错误三] 低精度 all-reduce\ndef to_bf16(x):                                # 尾数截到 7 位显式位（bf16 的 8 位有效尾数含隐含位）\n    u = np.asarray(x, dtype=np.float32).view(np.uint32).copy()\n    u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000\n    return u.view(np.float32)\n\n\nrng = np.random.default_rng(7)\nM = 200000\nshards = [rng.normal(0.0, 0.01, M).astype(np.float32) for _ in range(8)]\nexact = np.zeros(M, dtype=np.float32)\nfor s in shards:\n    exact += s\nq = [to_bf16(s) for s in shards]\nacc = np.zeros(M, dtype=np.float32)\nfor s in q:\n    acc += s\nr = q[0].copy()\nfor s in q[1:]:\n    r = to_bf16(r + s)                         # 部分和也按 bf16 存\nprint(\"[错误三] bf16 量化+fp32 累加 rel L2 = %.4f%%\" % (np.linalg.norm(acc - exact) / np.linalg.norm(exact) * 100))\nprint(\"         bf16 量化+bf16 部分和 rel L2 = %.4f%%\" % (np.linalg.norm(r - exact) / np.linalg.norm(exact) * 100))\nwith np.errstate(over=\"ignore\"):               # fp16 上限 65504，这里故意越界看后果\n    s = np.float16(0.0)\n    for _ in range(8):\n        s = np.float16(s + np.float16(1.2e4))\nprint(\"         fp16 累加 8 x 1.2e4 = %s（上限 65504）\" % s)\n",
+      "codeLang": "python"
+    }
+  ]
+}

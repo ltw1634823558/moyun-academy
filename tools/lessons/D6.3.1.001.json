@@ -1,0 +1,83 @@
+{
+  "kp_id": "D6.3.1.001",
+  "sections": [
+    {
+      "title": "概念：LLM 预训练与微调 是什么、由哪几部分组成",
+      "body": "① **解决什么问题**：要让一个模型「会说话」并且「听指令」，必须分两步，缺任何一步都不可用。只做预训练，模型学的是「文档接下来会写什么」：你输入「把这句话翻成英文」，它接的是这句话的下文，而不是译文——它没有「被要求」这个概念。只做微调，则连语言都不会：2e7 token 的指令数据喂给随机初始化的模型，既没有词汇频率也没有句法，这点数据根本不够它从零学语言。所以分工解决的是「通用语言能力从哪来、任务行为从哪来」这两件不同的事。\n\n② **最小构成**：四件，逐件分职责。**语料**：预训练侧 1.2e12 token 的网页、代码、书籍，覆盖语言分布；微调侧 2e7 token 的指令-答案对，覆盖「请求→回应」的映射。**目标函数**：两边都是下一个词的交叉熵 `L = −(1/N) Σ log p(token_i | 前文)`，区别只在「哪些位置计 loss」——预训练全位置都算，SFT 只算答案位置。**基座模型**：6.61e9 参数的 Transformer（embedding 1.311e8 + 32 层 × 2.024e8），提供语言能力。**微调数据与掩码**：答案的起止位置、结束符 EOS、角色边界，决定模型「哪里开始答、哪里停」。基座与微调之间还可以插一层可选的 **PEFT 适配器**（LoRA），冻结基座、只训低秩增量。\n\n③ **边界**：四处最易混。一、预训练不是「自监督地学会一切」，它只优化「给定前文预测下一个 token」，所以知识是统计式的，换个问法就可能取不出来。二、微调不是「知识注入」，参数更新擅长学行为、格式、风格，不擅长可靠地存新事实——新事实该走 RAG（检索增强生成：把文档存进索引，推理时检索出来塞进 prompt）。三、LoRA 不是「另一种预训练」，它冻结基座只训增量，改的是可训练参数量，不改目标函数。四、预训练语料是文档首尾拼接，里面没有「谁在问、答完该停」这类标记；角色与停止是 SFT 额外教出来的，不是预训练的自然产物。\n\n④ **一个最小例子**：1.2e12 token 的语料、6.61e9 参数的模型，预训练一次算力约 `6 × 6.61e9 × 1.2e12 = 4.759e22` FLOPs；同一模型用 2e7 token 做 SFT，算力 `6 × 6.61e9 × 2e7 = 7.932e17` FLOPs，相差 60000 倍。再看一条 8 个位置的序列：全位置计 loss 时每个位置权重 0.125；前 6 个位置是 prompt 时，它们吃掉 75.5% 的 loss，答案位置只剩 12.5%——掩码把它抬到 0.5。这两组数字就是「预训练贵在数据与算力、微调贵在数据质量与格式」的具体含义：不是修辞，是四个半数量级的差距。",
+      "tips": [
+        "先分清「这一步在改什么」：预训练改的是通用语言分布，SFT 改的是「被要求时怎么回应」的行为分布。",
+        "看到「微调后模型学到了新事实」这类说法先怀疑：事实类需求先评估 RAG 与提示词，再考虑微调。",
+        "记住两个量级：语料 1e12 对 1e7 token，算力差 6e4 倍；量级感比定义更能防止用错手段。"
+      ],
+      "pitfalls": [
+        "把「预训练 + 微调」当成同一件事的两个名字：数据量、目标掩码、成本差四个数量级。",
+        "以为微调能可靠注入新知识：它学的是行为与格式，事实查询应交给检索。",
+        "以为 LoRA 是一种新的预训练方式：它只是把可训练参数从全量换成低秩增量。"
+      ]
+    },
+    {
+      "title": "同一个目标、两套数据：预训练与微调在数据、目标、成本上的分工",
+      "body": "两边的损失函数形式相同，都是下一个词的交叉熵 `L = −(1/N) Σ log p(token_i | token_<i)`，差别全在「在哪些位置计 loss」和「喂什么数据」。预训练把整篇文档拼起来，每个位置都算 loss：一条 8 个 token 的序列贡献 8 个监督信号，模型被迫学语法、事实、代码风格。SFT 则只对答案位置计 loss，prompt 位置被掩码掉——因为推理时 prompt 是给定的，不需要模型去预测它。实测一条 8 位置、词表 32000 的序列：全位置计时每个位置权重 1/8 = 0.1250；只对末 2 个答案位置计时，答案位置权重 0.5000，是原来的 4.0 倍。反过来不掩码时，前 6 个 prompt 位置吃掉 75.5% 的 loss，答案位置只剩 12.5%——模型的最优策略于是变成「把问题复述一遍」，因为那 75.5% 的梯度全在教它这件事。\n\n数据侧的分工同样硬：预训练吃「无标注但海量」的文本，1.2e12 token 级别，目标是覆盖语言分布；SFT 吃「有标注但少量」的指令-答案对，2e7 token 级别，目标是覆盖「请求→回应」的映射与格式（谁在说话、什么时候停）。成本按 `6 × N × T` 估算（N 参数、T token，前向 2 次乘加 + 反向 4 次），同一个 6.61e9 参数的模型：预训练 4.759e22 FLOPs，SFT 7.932e17 FLOPs，差 60000 倍；这个倍数几乎完全由 token 数决定（1.2e12 / 2e7 = 6e4），参数量两边一样。\n\n这解释了一个常见困惑：为什么 SFT 几千条高质量样本就能改变行为，却完全不能替代预训练？因为 SFT 改的是「已有能力如何被调用」，它默认语言能力已经存在于基座里，2e7 token 的指令数据里没有一个 token 在教模型「什么是名词」；而新知识要写进参数，需要覆盖海量表面形式（第五节实测：每事实只教 1 种问法，换问法准确率从 0.870 掉到 0.233），那不是几万条指令能做的。\n\n边界要划清：预训练 loss 与 SFT loss 的数值不可直接比较，两者的平均范围不同（同一条序列上，掩码后 10.5088、不掩码 10.7363，差 0.2 只是因为随机 logits 恰好如此，换一批数据排名就会翻转），拿预训练 loss 判断 SFT 好坏是无效比较。另一个边界是「SFT 数据越多越好」：SFT 的瓶颈是覆盖度与一致性，同一模板重复到 1e8 token，收益迅速饱和，还会把模型往模板的措辞上过拟合。",
+      "code": "# REAL numpy 2.5.4\n# (1) 一条 8 位置、词表 32000 的序列：全位置计 loss 与 只对答案位置计 loss 的梯度权重差\n# (2) 成本量级：FLOPs = 6 x N x T，N=6.61e9\nimport numpy as np\n\nrng = np.random.default_rng(7)\nV, L = 32000, 8\nz = rng.normal(0.0, 1.0, (L, V))\nm = z.max(axis=1, keepdims=True)\nlp = z - m - np.log(np.exp(z - m).sum(axis=1, keepdims=True))\ntarget = rng.integers(0, V, L)\nnll = -lp[np.arange(L), target]\nprint(\"词表=%d 位置数=%d 平均 NLL=%.4f\" % (V, L, nll.mean()))\n\nmask = np.zeros(L)\nmask[6:] = 1.0\nw_full = np.full(L, 1.0 / L)\nw_sft = mask / mask.sum()\nprint(\"全位置计 loss：每个位置权重=%.4f\" % w_full[0])\nprint(\"SFT 掩码答案：答案位置权重=%.4f，是全位置的 %.1f 倍\" % (w_sft[6], w_sft[6] / w_full[6]))\nprint(\"不掩码：prompt 占 loss 的 %.1f%%，答案位置只占 %.1f%%\"\n      % (100 * nll[:6].sum() / nll.sum(), 100 * w_full[6]))\nprint(\"掩码后 loss=%.4f，不掩码 loss=%.4f\" % ((nll * mask).sum() / mask.sum(), nll.mean()))\n\nN = 6.61e9\nT_pre, T_sft = 1.2e12, 2.0e7\nf_pre, f_sft = 6 * N * T_pre, 6 * N * T_sft\nprint(\"预训练 token=%.1e FLOPs=%.3e\" % (T_pre, f_pre))\nprint(\"SFT     token=%.1e FLOPs=%.3e\" % (T_sft, f_sft))\nprint(\"token 与算力之比 = %.0f 倍\" % (f_pre / f_sft))\n",
+      "codeLang": "python",
+      "tips": [
+        "写训练脚本时先问一句：loss 该算在哪些位置上？prompt 位置计 loss 是 SFT 里最常见的隐性 bug。",
+        "成本估算统一用 `6 × N × T`，先把 token 数量级对齐，再谈学习率、batch 这些细节。",
+        "评估 SFT 效果要看答案位置的 loss 与任务指标，不要看整体 loss——它被 prompt 拉平了。"
+      ],
+      "pitfalls": [
+        "SFT 时不掩码 prompt：答案位置只占 1/4 的 loss 权重，模型学会的是续写问题而不是回答。",
+        "拿预训练 loss 判断 SFT 好坏：两个 loss 的平均范围不同，数值不可直接比较。",
+        "以为指令数据越多越好：SFT 的瓶颈是覆盖度与一致性，重复模板堆到 1e8 token 收益迅速饱和。"
+      ]
+    },
+    {
+      "title": "全参数微调 vs LoRA：6.61e9 参数里只训 4.19e6，省下的是优化器状态",
+      "body": "全参数微调要把所有权重、梯度、优化器状态都放进显存：6.61e9 参数（embedding 1.311e8 + 每层 2.024e8 × 32 层），bf16 权重 2 字节给 12.31 GB，bf16 梯度再 12.31 GB，Adam 的一阶二阶矩各 4 字节共 49.23 GB——三项合计 73.84 GB，还没算激活值。一张 80GB 卡仅剩 6 GB 给激活和 batch，实际就是放不下，必须切分或卸载。LoRA 的思路是冻结基座，给指定线性层加一个低秩分解 `ΔW = B·A`（`A: r×d`、`B: d×r`，r 取 8），只训练 A、B。\n\n参数量算得很干净：对 d=4096、r=8、只挂在注意力的 q、v 上，每层两个矩阵各 `d×r + r×d = 65536`，合计 131072；32 层共 4.1943e6，占 6.61e9 的 0.0635%。省下来的主要是优化器状态：49.23 GB 变成 32.00 MB，缩小 1575 倍；梯度从 12.31 GB 变成 8.00 MB。所以 LoRA 的收益不是「模型变小」——推理时权重一个字节都没少——而是「可训练状态变小」，让 7B 级模型在单张 24GB 卡上能跑起来。\n\n边界必须划清：LoRA 不省激活值。按 batch=8、seq=2048、d=4096、每层保留 12 个同形状张量估算，激活约 48.0 GB，与层数线性增长；这一项只由 batch、序列长度、宽度、层数决定，跟可训练参数量无关。把它当成「显存万能药」的人，往往在把 batch 调大后仍然 OOM——真要砍激活，用梯度检查点（用重算换显存），而不是换 LoRA。另一条边界是表达力：r=8 只能表达低秩修正，任务与基座分布差得远时（换语言、换领域、加新结构），低秩子空间装不下，需要更大 r 或全参微调；反过来，全参微调的 73.84 GB 也不是不可省，ZeRO/FSDP 把优化器状态切到多卡，效果等价而通信变贵。\n\n还有一条容易被忽略的账：LoRA 的 4.19e6 个参数对应的 48.00 MB 是「可训练状态」，但基座权重的 12.31 GB 仍然占着卡——所以 LoRA 的收益随模型增大而增大（从 73.84 GB 降到 12.31 GB + 48 MB），但下限永远被基座权重钉住。这就是为什么 70B 级模型的 LoRA 微调仍需要多卡：省掉的是 5 倍，不是 100 倍。",
+      "code": "# REAL numpy 2.5.4\n# 7B 级配置：d=4096 层数=32 词表=32000 FFN=11008，bf16 权重/梯度 + Adam fp32 两矩\nimport numpy as np\n\nd, layers, vocab, ffn, r = 4096, 32, 32000, 11008, 8\nemb = vocab * d\nper_layer = 4 * d * d + 3 * d * ffn\ntotal = emb + layers * per_layer\nprint(\"embedding=%.3e 每层=%.3e 总计=%.4e\" % (emb, per_layer, total))\n\ndef gb(x):\n    return x / 1024.0 ** 3\n\nfull = {\"权重 bf16\": 2 * total, \"梯度 bf16\": 2 * total, \"Adam 一阶+二阶 fp32\": 8 * total}\nfor k, v in full.items():\n    print(\"  全参 %-18s %7.2f GB\" % (k, gb(v)))\nprint(\"  全参 合计(不含激活)   %7.2f GB\" % gb(sum(full.values())))\n\nlora_p = layers * 2 * 2 * d * r\nlw = {\"权重 bf16\": 2 * lora_p, \"梯度 bf16\": 2 * lora_p, \"Adam 一阶+二阶 fp32\": 8 * lora_p}\nfor k, v in lw.items():\n    print(\"  LoRA %-18s %7.2f MB\" % (k, v / 1024.0 ** 2))\nprint(\"  LoRA 合计(不含激活)   %7.2f MB\" % (sum(lw.values()) / 1024.0 ** 2))\nprint(\"可训练参数 %.4e，占 %.4f%%\" % (lora_p, 100.0 * lora_p / total))\nprint(\"优化器状态 %.2f GB -> %.2f MB，缩小 %.0f 倍\"\n      % (gb(8 * total), 8 * lora_p / 1024.0 ** 2, (8 * total) / (8 * lora_p)))\n\nbatch, seq, k_tensor = 8, 2048, 12\nact = k_tensor * batch * seq * d * 2 * layers\nprint(\"激活(每层留 %d 个同形状张量)=%.1f GB，与层数线性\" % (k_tensor, gb(act)))\nprint(\"LoRA 不改变这一项：激活只由 batch/seq/d/层数决定\")\n",
+      "codeLang": "python",
+      "tips": [
+        "估显存按四项加：权重 + 梯度 + 优化器状态 + 激活；LoRA 只砍前三项里的后两项。",
+        "LoRA 的 r 与挂载层数决定可训练参数量，先算参数量占比再调 lr，别直接套全参微调的 lr。",
+        "全参微调省显存的顺序：bf16/混合精度 → 梯度检查点 → ZeRO/FSDP 切分 → 最后才考虑 LoRA。"
+      ],
+      "pitfalls": [
+        "以为 LoRA 显存占用恒定：batch 与序列长度一涨，激活值照样把它顶爆（同一配置实测 48.0 GB）。",
+        "把 LoRA 的 lr 设成全参微调的 lr：可训练参数少了三个数量级，通常需要更大的 lr 与更少的步数。",
+        "以为 LoRA 能替代全参微调做领域适配：低秩修正表达力有限，分布差太大时会明显欠拟合。"
+      ]
+    },
+    {
+      "title": "灾难性遗忘：学习率把旧任务推多远，数据配比把它拉回来多少",
+      "body": "灾难性遗忘不是「模型记性差」，而是**共享参数被新任务的梯度整体推走**：SFT 的目标只包含新任务，参数沿新任务损失下降的方向移动，旧任务依赖的那些方向没有被约束，于是旧能力随步数单调退化。用 1-16-1 的 tanh 网络做最小实验：任务 A 是 `y = 3x + 1`（同一批 x 上的「旧能力」），先训到 A 的留出 MSE = 0.0439，此时同一网络对任务 B（`y = -2x + 0.5`）的 MSE 是 18.9792——它对 B 一无所知，这正是「微调前」的状态。\n\n学习率决定「一步走多远」，实测只跑 10 步：lr=0.002 时 A 从 0.0439 涨到 0.2411（5 倍），B 才到 16.5605（几乎没学会）；lr=0.05 时 A 直接到 13.1307（299 倍），B 已经到 0.8864。50 步时两者分别是 2.0356（46 倍）与 16.8397（383 倍）。但把步数给足，小 lr 挡不住：300 步、lr=0.002 时 A 是 13.7471（313 倍）——**学习率只决定遗忘的速度，不决定是否遗忘**，这一点常被「调小 lr 就安全」的经验掩盖。\n\n数据配比改的是梯度的成分，不是步长。lr=0.05、300 步，在 B 的 batch 里掺 A 样本：0% 时 A=16.6985、B=0.2357；10% 时 A=14.0009、B=0.6770；30% 时 A=10.4026、B=1.7836；50% 时 A=7.8742、B=3.0716。A 单调变好、B 单调变差，权重漂移从 2.337 降到 1.542——配比是一个**双向**旋钮，没有免费的一侧。工程上因此落在 10%~20%：新任务还学得动，旧任务不至于归零。\n\n第三个手段改的是更新的**范围**：冻结底层、或用 LoRA 把更新限制在低秩子空间，旧任务的权重被冻结在基座里，遗忘天然更小（第三节的 4.19e6 个参数就是被允许移动的全部）。判断有没有遗忘只能用**留出的旧任务验证集**：训练 loss 只统计新任务，它下降的过程恰恰是遗忘发生的过程，两者同时为真。",
+      "code": "# REAL numpy 2.5.4\n# 1-16-1 tanh 网络：任务 A 是 y=3x+1，任务 B 是 y=-2x+0.5（同一批 x，目标相反）\n# 先训 A 到收敛，再微调 B，测 A 的留出 MSE、B 的留出 MSE、权重漂移\n# 变量：(1) 步数 x lr  (2) 微调时掺入 A 数据的比例\nimport copy\nimport numpy as np\n\ndef build(hidden, seed=0):\n    rng = np.random.default_rng(seed)\n    return [rng.normal(0.0, 1.0, (1, hidden)), np.zeros(hidden),\n            rng.normal(0.0, 0.6, (hidden, 1)), np.zeros(1)]\n\ndef fwd(p, xx):\n    h = np.tanh(xx @ p[0] + p[1])\n    return h @ p[2] + p[3], h\n\ndef step(p, xx, yy, lr):\n    out, h = fwd(p, xx)\n    dout = 2.0 * (out - yy) / len(xx)\n    dz = (dout @ p[2].T) * (1.0 - h ** 2)\n    p[0] -= lr * (xx.T @ dz)\n    p[1] -= lr * dz.sum(0)\n    p[2] -= lr * (h.T @ dout)\n    p[3] -= lr * dout.sum(0)\n\ndef mse(p, xx, yy):\n    return float(np.mean((fwd(p, xx)[0] - yy) ** 2))\n\nx = np.linspace(-1.0, 1.0, 200).reshape(-1, 1)\nyA, yB = 3.0 * x + 1.0, -2.0 * x + 0.5\ntr, te = np.arange(160), np.arange(160, 200)\n\nbase = build(16)\nfor _ in range(4000):\n    step(base, x[tr], yA[tr], 0.05)\na_base = mse(base, x[te], yA[te])\nprint(\"训练 A 收敛：A 留出 MSE=%.4f，B 留出 MSE=%.4f（同一网络对 B 完全不对）\"\n      % (a_base, mse(base, x[te], yB[te])))\n\ndef finetune(lr, steps, mix_ratio):\n    p = copy.deepcopy(base)\n    rng = np.random.default_rng(1)\n    nm = int(len(tr) * mix_ratio)\n    for _ in range(steps):\n        if nm:\n            idx = rng.choice(len(tr), nm, replace=False)\n            step(p, np.vstack([x[tr], x[tr][idx]]), np.vstack([yB[tr], yA[tr][idx]]), lr)\n        else:\n            step(p, x[tr], yB[tr], lr)\n    drift = float(np.linalg.norm(p[0] - base[0]) + np.linalg.norm(p[2] - base[2]))\n    return mse(p, x[te], yA[te]), mse(p, x[te], yB[te]), drift\n\nprint(\"\\n步数与 lr：同一批 B 数据，看 A 掉多少\")\nfor steps in (10, 50, 300):\n    for lr in (0.002, 0.05):\n        a, b, d = finetune(lr, steps, 0.0)\n        print(\"  步数=%3d lr=%.3f  A=%.4f (x%.0f)  B=%.4f  权重漂移=%.3f\"\n              % (steps, lr, a, a / a_base, b, d))\n\nprint(\"\\n数据配比：lr=0.05、300 步，B 的 batch 里掺 A 的比例\")\nfor mr in (0.0, 0.1, 0.3, 0.5):\n    a, b, d = finetune(0.05, 300, mr)\n    print(\"  掺 A %3.0f%%  A=%.4f (x%.0f)  B=%.4f  权重漂移=%.3f\"\n          % (100 * mr, a, a / a_base, b, d))\n",
+      "codeLang": "python",
+      "tips": [
+        "SFT 前先固定一个旧任务验证集，每 N 步测一次；只看训练 loss 永远发现不了遗忘。",
+        "调参顺序：先降 lr 延缓漂移，再加 replay 比例改变梯度成分，最后才动冻结层数或换 LoRA。",
+        "replay 数据要与目标任务的格式一致，直接把原始预训练文档混进去会稀释指令格式。"
+      ],
+      "pitfalls": [
+        "用训练 loss 判断有没有遗忘：它只统计新任务，遗忘恰恰发生在新任务 loss 下降的时候。",
+        "为了保住旧能力把 lr 调到极小：步数一多照样覆盖，实测 300 步后小 lr 的旧任务误差同样涨 313 倍。",
+        "以为 replay 比例越高越好：混入 50% 旧数据时新任务 MSE 从 0.236 涨到 3.072，取舍是双向的。"
+      ]
+    },
+    {
+      "title": "两个真实错误：把微调当知识注入、用预训练目标做指令任务",
+      "body": "**错误一：把微调当知识注入**。形态是「公司有新政策/新产品，把 200 条问答微调进模型」，上线后换个问法就答错，且政策一改就得重训。实测：300 条事实（120 实体 × 5 关系，60 个候选答案，随机猜 0.017），每事实只教 1 种问法，字面问法准确率 0.870，同一事实换一种问法掉到 0.233，没见过的实体 0.010（等于随机）。把覆盖加到每事实 4 条问法：换问法升到 0.383，但同等训练步数下字面也掉到 0.657（预算被摊薄）；再扩到 600 条事实，原 300 条的字面 0.457、换问法 0.137——**容量与覆盖同时被稀释**。换成索引式存储（每事实存 4 条，余弦最近邻）：字面 1.000、换问法 0.717；新增事实只是追加，不冲掉旧的。\n\n**错误二：用预训练目标做指令任务**。形态有两种：把「问题+答案」直接拼成文档、每个位置都算 loss；或干脆拿基座模型直接对话。用 200 条指令对做 bigram 最小实验（prompt 4 个 token、答案模板 6 个 token）：按预训练方式（文档拼接、全位置计 loss、语料里没有结束符）训练后贪心解码 50 条，**12 步内一次都没停**（0/50），平均生成 12.0 个 token，答案段写完后回到模板开头继续生成（答案域占比 0.92）；按 SFT 方式（只对答案位置计 loss、答案后加 EOS）训练，50/50 在 6.0 个 token 处停止，答案域占比 1.00。同一个数据，只改「哪些位置计 loss、有没有结束符」，行为完全不同。\n\n两个错误的共同点是**把「训练目标」和「使用方式」分开看**：训练时模型优化什么，推理时就会做什么。第二节实测不掩码时 75.5% 的 loss 落在 prompt 上，模型于是学会复述问题；这里没有结束符，模型于是不会停。SFT 的掩码与 EOS 不是格式洁癖，它们是在教模型「哪里开始是回答、哪里该停」。\n\n为什么容易发生？因为两条曲线的方向一致：微调后训练 loss 单调下降，看起来「学得很好」，而真正的验收指标是改写问法下的准确率——它可能只有 0.233。同理，预训练式训练时 loss 也在降，只是降的是「续写文档」的能力，不是「回答」的能力。缺少改写测试集与停止检查，这两个错误都能一路绿灯到上线。",
+      "code": "# REAL numpy 2.5.4\n# 错误一：把事实微调进参数 vs 存进索引。300 条事实(120 实体 x 5 关系)训练，\n#   测字面问法 / 同一事实换问法 / 没见过的实体；再扩到 600 条看容量稀释。\n# 错误二：用预训练目标(文档拼接、全位置计 loss、无 EOS)做指令任务 vs 只对答案位置计 loss 的 SFT。\nimport numpy as np\n\nn_ent, n_rel, n_obj, n_noise = 120, 5, 60, 20\nrng = np.random.default_rng(3)\ntable = rng.integers(0, n_obj, (n_ent, n_rel))\ndim = n_ent + n_rel + n_noise\n\ndef qvec(e, rl, k):\n    v = np.zeros(dim)\n    v[e] = 1.0\n    v[n_ent + rl] = 1.0\n    v[n_ent + n_rel:] = np.random.default_rng(1000 * (e * n_rel + rl) + k).normal(0.0, 0.35, n_noise)\n    return v\n\ndef build(pairs, ks):\n    X, Y = [], []\n    for e, rl in pairs:\n        for k in ks:\n            X.append(qvec(e, rl, k))\n            Y.append(table[e, rl])\n    return np.array(X), np.array(Y)\n\npairs = [(e, rl) for e in range(n_ent) for rl in range(n_rel)]\nrng.shuffle(pairs)\ntr_pairs, held_pairs, extra_pairs = pairs[:300], pairs[300:400], pairs[400:]\n\ndef fit(X, Y, steps=800, lr=0.5):\n    W = np.random.default_rng(5).normal(0.0, 0.01, (dim, n_obj))\n    b = np.zeros(n_obj)\n    for _ in range(steps):\n        s = X @ W + b\n        s -= s.max(1, keepdims=True)\n        p = np.exp(s)\n        p /= p.sum(1, keepdims=True)\n        g = p.copy()\n        g[np.arange(len(Y)), Y] -= 1.0\n        g /= len(Y)\n        W -= lr * (X.T @ g)\n        b -= lr * g.sum(0)\n    return W, b\n\ndef acc(W, b, ps, k):\n    X, Y = build(ps, [k])\n    return float(np.mean((X @ W + b).argmax(1) == Y))\n\nprint(\"候选对象 %d 个，随机猜 = %.3f\" % (n_obj, 1.0 / n_obj))\nfor per in (1, 4):\n    Xtr, Ytr = build(tr_pairs, range(per))\n    W, b = fit(Xtr, Ytr)\n    print(\"每事实 %d 条问法(%d 样本)：字面=%.3f 换问法=%.3f 新实体=%.3f\"\n          % (per, len(Ytr), acc(W, b, tr_pairs, 0), acc(W, b, tr_pairs, 5), acc(W, b, held_pairs, 0)))\n\nWall, ball = fit(*build(tr_pairs + held_pairs + extra_pairs, [0]))\nprint(\"扩到 %d 条事实：原 300 条 字面=%.3f 换问法=%.3f\"\n      % (len(tr_pairs + held_pairs + extra_pairs), acc(Wall, ball, tr_pairs, 0), acc(Wall, ball, tr_pairs, 5)))\n\nXtr, Ytr = build(tr_pairs, range(4))\nXn = Xtr / np.linalg.norm(Xtr, axis=1, keepdims=True)\nfor k, tag in ((0, \"字面\"), (5, \"换问法\")):\n    Xq, Yq = build(tr_pairs, [k])\n    Xqn = Xq / np.linalg.norm(Xq, axis=1, keepdims=True)\n    print(\"索引式(每事实存 4 条, 余弦最近邻) %s准确率=%.3f\"\n          % (tag, float(np.mean(Ytr[(Xqn @ Xn.T).argmax(1)] == Yq))))\n\nVp, Va, EOS, nvoc = 20, 20, 40, 41\nP = rng.integers(0, Vp, (200, 4))\nANS = list(range(Vp, Vp + 6))\n\ndef counts(seqs, start=-1):\n    C = np.ones((nvoc, nvoc))\n    for s in seqs:\n        for i in range(len(s) - 1):\n            if i >= start:\n                C[s[i], s[i + 1]] += 1\n    return C\n\nraw = [list(p) + list(ANS) for p in P]\nsft = [list(p) + list(ANS) + [EOS] for p in P]\nCr = counts(raw, -1)\nCs = counts(sft, 3)\n\ndef decode(C, p, steps=12):\n    out, cur = [], int(p[-1])\n    for _ in range(steps):\n        cur = int(C[cur].argmax())\n        if cur == EOS:\n            return out, True\n        out.append(cur)\n    return out, False\n\nfor name, C in ((\"预训练式 文档拼接/全位置/无EOS\", Cr), (\"SFT式 只算答案位置/有EOS\", Cs)):\n    stop = ans = tot = 0\n    for p in P[:50]:\n        out, stopped = decode(C, p)\n        stop += stopped\n        ans += sum(1 for t in out if t >= Vp)\n        tot += len(out)\n    print(\"%-30s 12步内停止=%2d/50 答案域占比=%.2f 平均长度=%.1f\"\n          % (name, stop, ans / max(tot, 1), tot / 50.0))\n",
+      "codeLang": "python",
+      "tips": [
+        "判断该微调还是该 RAG：问「这条知识会不会变、要不要引用出处」——会变、要出处，选 RAG。",
+        "SFT 数据必须显式包含结束符与角色边界，否则模型不知道何时停止。",
+        "上线前用「改写问法」测试集验收知识类需求，字面问法的准确率会显著高估真实效果。"
+      ],
+      "pitfalls": [
+        "把「模型答不出新政策」当成模型能力问题：这通常是知识注入方式错了，不是参数不够。",
+        "SFT 不掩码 prompt：模型学会复述问题，答案质量随训练反而下降。",
+        "拿基座模型直接对话并归因于「模型笨」：缺的是 SFT 教的行为，不是预训练没学好。"
+      ]
+    }
+  ]
+}
