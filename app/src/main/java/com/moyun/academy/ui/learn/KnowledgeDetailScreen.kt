@@ -1,5 +1,15 @@
 package com.moyun.academy.ui.learn
 
+import com.moyun.academy.ui.components.BackButton
+import com.moyun.academy.ui.components.GlassSurface
+import com.moyun.academy.ui.components.GlassTier
+import com.moyun.academy.ui.components.MoyunTopBar
+import com.moyun.academy.ui.components.PillButton
+import com.moyun.academy.ui.theme.LocalMoyunSurfaces
+import com.moyun.academy.ui.theme.MShape
+import com.moyun.academy.ui.theme.MSpace
+
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -57,6 +67,8 @@ class LearnViewModel @Inject constructor(
 
     fun load(kpId: String) {
         viewModelScope.launch {
+            // 首次会解析 33MB 讲义库（IO 线程），这期间保持 loading，避免先闪「讲义编写中」
+            _ui.value = LearnUiState(loading = true)
             _ui.value = LearnUiState(
                 loading = false,
                 content = kpContentRepo.get(kpId),
@@ -92,23 +104,16 @@ fun KnowledgeDetailScreen(
 
     Column(Modifier.fillMaxSize()) {
         // ---- 顶栏 ----
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            TextButton(onClick = onBack) { Text("返回") }
-            Spacer(Modifier.width(4.dp))
-            Text(
-                content?.title ?: kpTitle,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.weight(1f)
-            )
-        }
+        MoyunTopBar(title = content?.title ?: kpTitle, onBack = onBack)
 
         if (ui.loading) {
+            // 安静的小环，不整屏转圈
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
+                CircularProgressIndicator(
+                    modifier = Modifier.size(22.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.primary
+                )
             }
             return@Column
         }
@@ -123,9 +128,9 @@ fun KnowledgeDetailScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
         ) {
-            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
-                Column(Modifier.padding(16.dp)) {
-                    Text("🎯 学完能做到", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            GlassSurface(tier = GlassTier.card) {
+                Column(Modifier.padding(MSpace.lg.dp)) {
+                    Text("学完能做到", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.height(6.dp))
                     Text(goal, style = MaterialTheme.typography.bodyMedium)
                 }
@@ -140,15 +145,9 @@ fun KnowledgeDetailScreen(
 
             if (!hasLesson) {
                 // ---- 诚实降级：没有正文就明说 ----
-                Card(
-                    Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
-                ) {
-                    Column(Modifier.padding(16.dp)) {
-                        Text("📝 讲义编写中", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                GlassSurface(tier = GlassTier.card) {
+                    Column(Modifier.padding(MSpace.lg.dp)) {
+                        Text("讲义编写中", style = MaterialTheme.typography.titleSmall)
                         Spacer(Modifier.height(8.dp))
                         Text(
                             "这个知识点还没有编写详尽讲义。你可以先看下面的要点，或者直接开始测验摸一摸底；" +
@@ -183,9 +182,9 @@ fun KnowledgeDetailScreen(
 
                 // 知识要点（如果内容包有）
                 if (lesson.keyPoints.isNotEmpty()) {
-                    Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
-                        Column(Modifier.padding(16.dp)) {
-                            Text("🔑 一页速记", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    GlassSurface(tier = GlassTier.card) {
+                        Column(Modifier.padding(MSpace.lg.dp)) {
+                            Text("一页速记", style = MaterialTheme.typography.titleSmall)
                             Spacer(Modifier.height(8.dp))
                             lesson.keyPoints.forEach { BulletLine(it) }
                         }
@@ -196,23 +195,15 @@ fun KnowledgeDetailScreen(
         }
 
         // ---- 底部：开始测验（固定，不随滚动跑掉）----
-        Surface(shadowElevation = 8.dp) {
-            Column(Modifier.padding(16.dp)) {
-                Button(
-                    onClick = { onQuiz(kpId, kpTitle) },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("开始测验", style = MaterialTheme.typography.titleMedium)
-                }
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "测验后会根据答题表现更新掌握度与复习排期",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.align(Alignment.CenterHorizontally)
-                )
-            }
+        Column(Modifier.padding(horizontal = MSpace.gutter.dp, vertical = MSpace.md.dp)) {
+            PillButton("开始测验", onClick = { onQuiz(kpId, kpTitle) })
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "测验后会根据答题表现更新掌握度与复习排期",
+                style = MaterialTheme.typography.labelSmall,
+                color = LocalMoyunSurfaces.current.textTertiary,
+                modifier = Modifier.align(Alignment.CenterHorizontally)
+            )
         }
     }
 }
@@ -220,13 +211,9 @@ fun KnowledgeDetailScreen(
 /** 目录：只列标题，点击暂不做滚动锚定（Compose 的 scrollTo 需要 LazyColumn + index，见遗留项）。 */
 @Composable
 private fun SectionIndex(sections: List<KpSection>) {
-    Card(
-        Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-    ) {
-        Column(Modifier.padding(14.dp)) {
-            Text("本节目录", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+    GlassSurface(tier = GlassTier.card) {
+        Column(Modifier.padding(MSpace.lg.dp)) {
+            Text("本节目录", style = MaterialTheme.typography.labelMedium, color = LocalMoyunSurfaces.current.textTertiary)
             Spacer(Modifier.height(6.dp))
             sections.forEachIndexed { i, s ->
                 Text(
@@ -242,8 +229,8 @@ private fun SectionIndex(sections: List<KpSection>) {
 /** 一节讲义：标题 → 正文分段 → 代码 → 要点 → 易错。 */
 @Composable
 private fun SectionBlock(index: Int, section: KpSection) {
-    Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
-        Column(Modifier.padding(16.dp)) {
+    GlassSurface(tier = GlassTier.card) {
+        Column(Modifier.padding(MSpace.lg.dp)) {
             Text(
                 "$index. ${section.title.ifBlank { "讲义" }}",
                 style = MaterialTheme.typography.titleMedium,
@@ -268,10 +255,9 @@ private fun SectionBlock(index: Int, section: KpSection) {
             // 要点
             if (section.tips.isNotEmpty()) {
                 CalloutBlock(
-                    title = "💡 记住这一点",
+                    title = "记住这一点",
                     lines = section.tips,
-                    container = MaterialTheme.colorScheme.primaryContainer,
-                    content = MaterialTheme.colorScheme.onPrimaryContainer
+                    tone = MaterialTheme.colorScheme.primary
                 )
                 Spacer(Modifier.height(8.dp))
             }
@@ -279,38 +265,60 @@ private fun SectionBlock(index: Int, section: KpSection) {
             // 易错
             if (section.pitfalls.isNotEmpty()) {
                 CalloutBlock(
-                    title = "⚠️ 常见错误",
+                    title = "常见错误",
                     lines = section.pitfalls,
-                    container = MaterialTheme.colorScheme.errorContainer,
-                    content = MaterialTheme.colorScheme.onErrorContainer
+                    tone = MaterialTheme.colorScheme.error
                 )
             }
         }
     }
 }
 
+/**
+ * 提示/易错提示条。
+ *
+ * 旧版是整块高饱和的蓝/红容器（深色下几乎像两块色卡），正文也用容器前景色，
+ * 一大段读下来很累。现在只保留一条 3dp 的侧边色条 + 同色小标题，
+ * 正文用常规正文色——颜色只做「分类」，不承担大块底色。
+ */
 @Composable
 private fun CalloutBlock(
     title: String,
     lines: List<String>,
-    container: androidx.compose.ui.graphics.Color,
-    content: androidx.compose.ui.graphics.Color
+    tone: androidx.compose.ui.graphics.Color
 ) {
-    val codeBg = MaterialTheme.colorScheme.surfaceVariant
+    val s = LocalMoyunSurfaces.current
+    // 行内代码底：比卡片亮一档的中性底，不再用旧的 surfaceVariant 大色块
+    val chipBg = MaterialTheme.colorScheme.surfaceContainerHighest
     val mono = FontFamily.Monospace
-    Surface(color = container, shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(12.dp)) {
-            Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = content)
-            Spacer(Modifier.height(6.dp))
-            lines.forEach { line ->
-                Row(Modifier.padding(vertical = 2.dp)) {
-                    Text("• ", style = MaterialTheme.typography.bodySmall, color = content)
-                    // 提示与易错里的行内代码/粗体也要真渲染，否则真机上会看到一排反引号
-                    Text(
-                        spansToAnnotated(inlineSpans(line), mono, codeBg),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = content
-                    )
+    val body = MaterialTheme.colorScheme.onSurface
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MShape.md,
+        color = s.cardFill,
+        border = BorderStroke(0.5.dp, s.hairline)
+    ) {
+        Row(Modifier.height(IntrinsicSize.Min)) {
+            Box(Modifier.width(3.dp).fillMaxHeight().background(tone))
+            Column(Modifier.padding(horizontal = MSpace.lg.dp, vertical = MSpace.md.dp)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tone
+                )
+                Spacer(Modifier.height(6.dp))
+                lines.forEach { line ->
+                    Row(Modifier.padding(vertical = 3.dp)) {
+                        Text("•", style = MaterialTheme.typography.bodySmall, color = tone)
+                        Spacer(Modifier.width(8.dp))
+                        // 提示与易错里的行内代码/粗体也要真渲染，否则真机上会看到一排反引号
+                        Text(
+                            spansToAnnotated(inlineSpans(line), mono, chipBg),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = body
+                        )
+                    }
                 }
             }
         }

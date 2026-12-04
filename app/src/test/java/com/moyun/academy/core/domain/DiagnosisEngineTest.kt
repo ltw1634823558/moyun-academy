@@ -3,6 +3,7 @@ package com.moyun.academy.core.domain
 import com.moyun.academy.core.model.CardType
 import com.moyun.academy.core.model.Domain
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -160,6 +161,15 @@ class DiagnosisEngineTest {
         val r = DiagnosisEngine.evaluate(answers, emptyList())
         assertEquals(Domain.D3, r.domainStats[0].domain)
         assertEquals(Domain.D6, r.domainStats[1].domain)
+    }
+
+    @Test
+    fun `trend down headline 不显示负号`() {
+        // 旧实现把带符号的 delta 直接塞进「下降」句子，显示成「下降 -40%」
+        val answers = block(10, 10, startAt = 0) + block(10, 6, startAt = 100)
+        val r = DiagnosisEngine.evaluate(answers, emptyList())
+        assertEquals(DiagnosisEngine.Trend.DOWN, r.trend)
+        assertFalse(r.headline.contains("下降 -"))
     }
 
     @Test

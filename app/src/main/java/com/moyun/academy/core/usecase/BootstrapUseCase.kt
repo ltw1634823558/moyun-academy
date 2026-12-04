@@ -3,6 +3,8 @@ package com.moyun.academy.core.usecase
 import android.content.Context
 import com.moyun.academy.core.data.BootstrapState
 import com.moyun.academy.core.data.importer.ContentImporter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * 首次启动引导：把 assets 中的内容包导入 Room。所有步骤幂等，可安全重复调用。
@@ -16,24 +18,42 @@ class BootstrapUseCase(
     private val importer: ContentImporter,
     private val bootstrapState: BootstrapState
 ) {
-    suspend operator fun invoke() {
+    suspend operator fun invoke() = withContext(Dispatchers.IO) {
         // 内容包按「基础 → 进阶」顺序导入；导入天然幂等（package_id 唯一），新增包会在下次启动自动补入。
         // 每个包的导入结果都必须落地到日志：ContentImporter 用 ImportResult.Rejected 表达失败而**不抛异常**，
         // 静默忽略会表现为「启动无报错、首页却一个知识点都没有」——这种状态最难定位。
         var ok = 0
+        var skipped = 0
         var rejected = 0
-        SHIPPED_PACKAGES.forEach { path ->
-            when (val r = importContent(path)) {
-                is com.moyun.academy.core.data.importer.ContentImporter.ImportResult.Success -> ok++
-                is com.moyun.academy.core.data.importer.ContentImporter.ImportResult.Rejected -> {
-                    rejected++
-                    android.util.Log.w("Bootstrap", "拒绝 " + path + "：" + r.reason)
+        try {
+            SHIPPED_PACKAGES.forEach { path ->
+                // 单个包异常不能中断整条导入链：磁盘写满 / 事务冲突都可能抛异常，
+                // 旧实现会让后面的包全部不导入，且 markReady() 永远不执行（首页停在 0/0）。
+                val r = runCatching { importContent(path) }.getOrElse { e ->
+                    android.util.Log.e("Bootstrap", "导入异常 " + path, e)
+                    ContentImporter.ImportResult.Rejected(
+                        "导入异常：" + (e.message ?: e.javaClass.simpleName)
+                    )
+                }
+                when (r) {
+                    is ContentImporter.ImportResult.Success -> ok++
+                    is ContentImporter.ImportResult.Skipped -> skipped++
+                    is ContentImporter.ImportResult.Rejected -> {
+                        rejected++
+                        android.util.Log.w("Bootstrap", "拒绝 " + path + "：" + r.reason)
+                    }
                 }
             }
+        } finally {
+            // 无论成功失败都要置 ready：否则 HomeViewModel 的「内容就绪后重载」永远不触发，
+            // 首页会长期停在导入前的数字上。
+            bootstrapState.markReady()
+            android.util.Log.i(
+                "Bootstrap",
+                "内容包导入结束：成功 " + ok + " / 跳过 " + skipped +
+                    " / 拒绝 " + rejected + " / 共 " + SHIPPED_PACKAGES.size
+            )
         }
-        android.util.Log.i("Bootstrap", "内容包导入结束：成功 " + ok + " / 拒绝 " + rejected + " / 共 " + SHIPPED_PACKAGES.size)
-        // 通知页面：内容已就绪，可安全刷新（避免主页显示导入前的旧统计）
-        bootstrapState.markReady()
     }
 
     // internal 而非 private：供 ShippedContentTest 做「assets 内容包 ↔ 随包清单」一致性与顺序校验

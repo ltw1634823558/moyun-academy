@@ -18,11 +18,22 @@ class ContentImporter(private val dao: LearningDao) {
 
     sealed class ImportResult {
         data class Success(val kpCount: Int, val cardCount: Int) : ImportResult()
+
+        /** 该内容包已经导入过：不是错误，也不算失败，不写库。 */
+        data class Skipped(val packageId: String) : ImportResult()
+
         data class Rejected(val reason: String) : ImportResult()
     }
 
-    /** 从 JSON 导入：先校验，再防重复，再事务落库。 */
+    /** 从 JSON 导入：先廉价查重，再校验，再事务落库。 */
     suspend fun import(rawJson: String, now: Long = System.currentTimeMillis()): ImportResult {
+        // 查重必须放在「完整校验」之前：校验要解析整个题库包并跑 DAG，102 个包每次冷启动
+        // 都重跑一遍是白烧 CPU（旧实现正是这样）。这里先用正则取 package_id 做预判，
+        // 权威校验仍在下面，取不到 id 时照常走完整校验。
+        val cheapId = PACKAGE_ID_PATTERN.find(rawJson)?.groupValues?.getOrNull(1)
+        if (cheapId != null && dao.contentPackage(cheapId) != null) {
+            return ImportResult.Skipped(cheapId)
+        }
         val validated = ContentValidator().validate(rawJson)
         val pkg = when (validated) {
             is ContentValidator.ValidationResult.Error -> return ImportResult.Rejected(validated.reason)
@@ -37,7 +48,7 @@ class ContentImporter(private val dao: LearningDao) {
         now: Long = System.currentTimeMillis()
     ): ImportResult {
         if (dao.contentPackage(pkg.packageId) != null) {
-            return ImportResult.Rejected("内容包 ${pkg.packageId} 已导入，跳过（防重复）")
+            return ImportResult.Skipped(pkg.packageId)
         }
         // P27 补卡：目标 KP 必须已存在（本包定义的 KP 由下面正常路径写入，校验器已禁止补卡指向它们）
         if (pkg.supplementCards.isNotEmpty()) {
@@ -130,6 +141,9 @@ class ContentImporter(private val dao: LearningDao) {
          * 7 天后全部进入正常 SRS 节奏。取更大值会让新卡长期不出现。
          */
         const val FIRST_SEEN_SPREAD_DAYS = 7
+
+        /** 只用于「已导入则跳过」的廉价预判；宽松匹配，取不到就走完整校验。 */
+        val PACKAGE_ID_PATTERN = Regex("\"package_id\"\\s*:\\s*\"([^\"]+)\"")
     }
 
     private fun toCardEntity(c: Card, sourceRef: String, now: Long) = CardEntity(

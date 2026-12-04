@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,6 +32,10 @@ import com.moyun.academy.ui.study.SettleUi
 import com.moyun.academy.ui.study.StudyScreen
 import com.moyun.academy.ui.wrongbook.WrongBookScreen
 import com.moyun.academy.ui.learn.KnowledgeDetailScreen
+import com.moyun.academy.ui.theme.LocalMoyunSurfaces
+import com.moyun.academy.ui.theme.MShape
+import com.moyun.academy.ui.theme.MSpace
+import kotlinx.serialization.json.Json
 
 /** 路由常量。 */
 private object Routes {
@@ -60,8 +66,38 @@ private data class StudyIntent(
     val limit: Int = 5,
     /** 按领域出题：null = 全部领域。 */
     val domainFilter: com.moyun.academy.core.model.Domain? = null,
+    /** 题型专练：BY_TYPE 策略必填。此前全链路没传，导致点「开始练习」必然报错。 */
+    val typeFilter: com.moyun.academy.core.model.CardType? = null,
     /** 来源标签（如「D1.4」「栈与队列」），用于答题页标题，让用户知道此刻练的是哪一块。 */
     val sourceLabel: String = ""
+)
+
+/**
+ * StudyIntent 的保存器：旋转/进程重建后意图不能丢。
+ * 丢了会让答题页按默认意图重算模式指纹，与进行中的会话对不上，直接丢弃快照。
+ */
+private val StudyIntentSaver = listSaver<StudyIntent, Any>(
+    save = { i ->
+        listOf(
+            i.practice, i.strategy.name, ArrayList(i.deckKpIds), ArrayList(i.deckCardIds),
+            i.limit, i.domainFilter?.name ?: "", i.sourceLabel, i.typeFilter?.name ?: ""
+        )
+    },
+    restore = { v ->
+        @Suppress("UNCHECKED_CAST")
+        StudyIntent(
+            practice = v[0] as Boolean,
+            strategy = StartSessionUseCase.PickStrategy.valueOf(v[1] as String),
+            deckKpIds = v[2] as List<String>,
+            deckCardIds = v[3] as List<String>,
+            limit = v[4] as Int,
+            domainFilter = (v[5] as String).takeIf { it.isNotBlank() }
+                ?.let { n -> com.moyun.academy.core.model.Domain.entries.firstOrNull { it.name == n } },
+            sourceLabel = v[6] as String,
+            typeFilter = (v[7] as String).takeIf { it.isNotBlank() }
+                ?.let { n -> com.moyun.academy.core.model.CardType.entries.firstOrNull { it.name == n } }
+        )
+    }
 )
 
 /**
@@ -73,9 +109,17 @@ private data class StudyIntent(
 @Composable
 fun AppNavHost() {
     val navController = rememberNavController()
-    var lastSettle by remember { mutableStateOf<SettleUi?>(null) }
+    // 结算页数据必须跨旋转/进程重建存活：rememberSaveable + JSON（SettleUi 是 @Serializable）。
+    // 旧实现用 remember，旋转后 lastSettle 变 null，结算页会把用户直接弹回主页，成绩看不到。
+    val settleJson = remember { Json { ignoreUnknownKeys = true } }
+    var lastSettleJson by rememberSaveable { mutableStateOf<String?>(null) }
+    val lastSettle: SettleUi? = remember(lastSettleJson) {
+        lastSettleJson?.let { s ->
+            runCatching { settleJson.decodeFromString(SettleUi.serializer(), s) }.getOrNull()
+        }
+    }
     // 答题页的启动意图：由「开始复习 / 专项练习 / 卡组」等入口写入，StudyScreen 读取后开局。
-    var studyIntent by remember { mutableStateOf(StudyIntent()) }
+    var studyIntent by rememberSaveable(stateSaver = StudyIntentSaver) { mutableStateOf(StudyIntent()) }
 
     val tabs = listOf(
         TabItem(Routes.HOME, "学习"),
@@ -88,59 +132,70 @@ fun AppNavHost() {
     val showBottomBar = currentRoute in tabs.map { it.route }
 
     Scaffold(
+        containerColor = androidx.compose.ui.graphics.Color.Transparent,
         bottomBar = {
             if (showBottomBar) {
-                // 力扣风格底部导航栏：白底 + 顶部细分割线 + 图标/文字 + 选中橙色
-                Surface(
-                    color = MaterialTheme.colorScheme.surface,
-                    shadowElevation = 8.dp
+                // 悬浮分段胶囊（参照 dsh-Go）：外层淡蓝胶囊，选中项是白色小胶囊 + 轻微投影，
+                // 未选中只留文字。比整条底栏更轻，也不抢内容的视觉重心。
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = MSpace.gutter.dp, vertical = MSpace.sm.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(top = 2.dp, bottom = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceAround
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MShape.xl,
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        border = androidx.compose.foundation.BorderStroke(
+                            0.5.dp, LocalMoyunSurfaces.current.hairline
+                        )
                     ) {
-                        tabs.forEach { tab ->
-                            val selected = currentRoute == tab.route
-                            val tint = if (selected) MaterialTheme.colorScheme.primary
-                                       else MaterialTheme.colorScheme.onSurfaceVariant
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        navController.navigate(tab.route) {
-                                            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-                                            launchSingleTop = true
-                                            restoreState = true
+                        Row(
+                            Modifier.fillMaxWidth().padding(5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            tabs.forEach { tab ->
+                                val selected = currentRoute == tab.route
+                                if (selected) {
+                                    Surface(
+                                        modifier = Modifier.weight(1f).height(44.dp),
+                                        shape = MShape.pill,
+                                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                                        shadowElevation = 2.dp
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                tab.label,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
                                         }
                                     }
-                                    .padding(horizontal = 16.dp, vertical = 6.dp)
-                            ) {
-                                Icon(
-                                    MoyunIcons.forRoute(tab.route),
-                                    contentDescription = tab.label,
-                                    tint = tint,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    tab.label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = tint,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
-                                )
-                                // 选中指示条
-                                if (selected) {
-                                    Spacer(Modifier.height(3.dp))
+                                } else {
                                     Box(
                                         Modifier
-                                            .width(18.dp)
-                                            .height(3.dp)
-                                            .clip(RoundedCornerShape(2.dp))
-                                            .background(MaterialTheme.colorScheme.primary)
-                                    )
+                                            .weight(1f)
+                                            .height(44.dp)
+                                            .clip(MShape.pill)
+                                            .clickable {
+                                                navController.navigate(tab.route) {
+                                                    popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                                                    launchSingleTop = true
+                                                    restoreState = true
+                                                }
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            tab.label,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -208,10 +263,13 @@ fun AppNavHost() {
                     deckCardIds = studyIntent.deckCardIds,
                     limit = studyIntent.limit,
                     domainFilter = studyIntent.domainFilter,
+                    typeFilter = studyIntent.typeFilter,
                     sourceLabel = studyIntent.sourceLabel,
                     onExit = { navController.popBackStack() },
                     onFinished = { settle ->
-                        lastSettle = settle
+                        lastSettleJson = runCatching {
+                            settleJson.encodeToString(SettleUi.serializer(), settle)
+                        }.getOrNull()
                         navController.navigate(Routes.RESULT) {
                             popUpTo(Routes.STUDY) { inclusive = true }
                         }
@@ -241,12 +299,13 @@ fun AppNavHost() {
 
             composable(Routes.PRACTICE) {
                 PracticeScreen(
-                    onStart = { strategy, limit, domain ->
+                    onStart = { strategy, limit, domain, type ->
                         studyIntent = StudyIntent(
                             practice = true,
                             strategy = strategy,
                             limit = limit,
-                            domainFilter = domain
+                            domainFilter = domain,
+                            typeFilter = type
                         )
                         navController.navigate(Routes.STUDY)
                     },
@@ -266,6 +325,12 @@ fun AppNavHost() {
                             limit = cardIds.size.coerceAtMost(20)
                         )
                         navController.navigate(Routes.STUDY)
+                    },
+                    // 错题详情里的「知识点出处」：直接进讲解页，先学再测。
+                    onOpenKp = { kpId, title ->
+                        navController.navigate(
+                            "learn/$kpId?title=" + java.net.URLEncoder.encode(title, "UTF-8")
+                        )
                     },
                     onBack = { navController.popBackStack() }
                 )
@@ -331,8 +396,13 @@ fun AppNavHost() {
                         defaultValue = ""
                     }
                 )
-            ) {
-                DeckEditorScreen(onBack = { navController.popBackStack() })
+            ) { backStackEntry ->
+                // 必须把路由里的 deckId 传下去：否则「编辑卡组」按空串走「新建」分支，
+                // 保存时新建一条重复卡组，原卡组根本没被修改。
+                DeckEditorScreen(
+                    onBack = { navController.popBackStack() },
+                    deckId = backStackEntry.arguments?.getString("deckId").orEmpty()
+                )
             }
         }
     }

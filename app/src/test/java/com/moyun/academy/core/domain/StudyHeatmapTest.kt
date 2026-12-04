@@ -73,4 +73,16 @@ class StudyHeatmapTest {
         val result = StudyHeatmap.compute(emptyList(), days = 30)
         assertThat(result.cells).hasSize(30)
     }
+
+    @Test
+    fun `按设备本地时区而不是 UTC 日分桶`() {
+        val zone = java.time.ZoneId.of("Asia/Shanghai")
+        // 2024-03-10 07:30 +08:00 = 2024-03-09 23:30 UTC：按 UTC 分桶会算成「昨天」
+        val ts = java.time.ZonedDateTime.of(2024, 3, 10, 7, 30, 0, 0, zone).toInstant().toEpochMilli()
+        val now = java.time.ZonedDateTime.of(2024, 3, 10, 9, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val result = StudyHeatmap.compute(listOf(ts), now = now, zone = zone)
+        assertThat(result.todayCount).isEqualTo(1)
+        assertThat(result.studiedToday).isTrue()
+        assertThat(result.streak).isEqualTo(1)
+    }
 }

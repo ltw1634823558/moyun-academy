@@ -1,6 +1,8 @@
 package com.moyun.academy.ui.components
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -11,12 +13,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -24,13 +27,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.moyun.academy.ui.theme.LocalMoyunSurfaces
+import com.moyun.academy.ui.theme.MShape
+import com.moyun.academy.ui.theme.MSpace
+import com.moyun.academy.ui.theme.tabular
 
 /**
- * 共享 UI 组件（布局优化）。
+ * 共享组件（旧页面的兼容层）。
  *
- * 目的：把各页面重复实现的「卡片 / 区块标题 / 指标块 / 进度条行 / 页头」收敛到一处，
- * 让信息密度、圆角、间距在全局保持一致——此前 Home / Stats / Codex / Graph 各写一套，
- * 圆角有 10/12/14 三种、区块标题字号也不统一。
+ * 2026-12 改版后，新页面用 [MoyunUI] 里的 GlassSurface / MoyunRow / PillButton；
+ * 这里保留 SectionCard / MetricTile / ProgressRow / PageHeader 的**原签名**，
+ * 内部换成雾蓝玻璃令牌，避免一次改完所有页面。新代码不要再用这些旧组件。
  */
 
 /** 内容块卡片：统一圆角与内边距。 */
@@ -42,14 +49,8 @@ fun SectionCard(
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-        )
-    ) {
-        Column(Modifier.padding(16.dp)) {
+    GlassSurface(tier = GlassTier.card, modifier = modifier) {
+        Column(Modifier.padding(MSpace.lg.dp)) {
             if (title != null || trailing != null) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -57,7 +58,7 @@ fun SectionCard(
                             Text(
                                 title,
                                 style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
+                                color = MaterialTheme.colorScheme.onSurface
                             )
                         }
                         if (subtitle != null) {
@@ -65,13 +66,13 @@ fun SectionCard(
                             Text(
                                 subtitle,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = LocalMoyunSurfaces.current.textTertiary
                             )
                         }
                     }
                     trailing?.invoke()
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(MSpace.md.dp))
             }
             content()
         }
@@ -86,11 +87,12 @@ fun MetricTile(
     modifier: Modifier = Modifier,
     accent: Boolean = false
 ) {
-    Surface(
+    val s = LocalMoyunSurfaces.current
+    androidx.compose.material3.Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(12.dp),
-        color = if (accent) MaterialTheme.colorScheme.primaryContainer
-        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+        shape = MShape.lg,
+        color = if (accent) MaterialTheme.colorScheme.primaryContainer else s.cardFill,
+        border = androidx.compose.foundation.BorderStroke(0.5.dp, s.hairline)
     ) {
         Column(
             Modifier.padding(vertical = 12.dp, horizontal = 8.dp).fillMaxWidth(),
@@ -98,17 +100,13 @@ fun MetricTile(
         ) {
             Text(
                 value,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleLarge.tabular,
+                fontWeight = FontWeight.SemiBold,
                 color = if (accent) MaterialTheme.colorScheme.onPrimaryContainer
                 else MaterialTheme.colorScheme.onSurface
             )
             Spacer(Modifier.height(2.dp))
-            Text(
-                label,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Text(label, style = MaterialTheme.typography.labelSmall, color = s.textTertiary)
         }
     }
 }
@@ -131,19 +129,20 @@ fun ProgressRow(
         Text(
             label,
             style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.width(labelWidth.dp)
         )
         LinearProgressIndicator(
             progress = { value.coerceIn(0f, 1f) },
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.weight(1f).height(4.dp),
             color = barColor ?: MaterialTheme.colorScheme.primary,
-            trackColor = MaterialTheme.colorScheme.surfaceVariant
+            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
         )
         Spacer(Modifier.width(10.dp))
         Text(
             detail,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelSmall.tabular,
+            color = LocalMoyunSurfaces.current.textTertiary,
             modifier = Modifier.width(64.dp)
         )
     }
@@ -156,17 +155,26 @@ fun PageHeader(
     onBack: (() -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {}
 ) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().height(52.dp), verticalAlignment = Alignment.CenterVertically) {
         if (onBack != null) {
-            androidx.compose.material3.TextButton(onClick = onBack) { Text("返回") }
+            Pressable(onClick = onBack) {
+                Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "返回",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.width(4.dp))
         }
         Text(
             title,
             style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(start = if (onBack != null) 0.dp else 2.dp)
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f).padding(horizontal = MSpace.sm.dp)
         )
-        Spacer(Modifier.weight(1f))
         actions()
     }
 }
@@ -177,8 +185,8 @@ fun EmptyHint(text: String, modifier: Modifier = Modifier) {
     Text(
         text,
         modifier = modifier.fillMaxWidth().padding(vertical = 24.dp),
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant
+        style = MaterialTheme.typography.bodySmall,
+        color = LocalMoyunSurfaces.current.textTertiary
     )
 }
 
@@ -186,8 +194,8 @@ fun EmptyHint(text: String, modifier: Modifier = Modifier) {
 @Composable
 fun StatusDot(color: Color, label: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Surface(color = color, shape = RoundedCornerShape(50), modifier = Modifier.size(9.dp)) {}
+        androidx.compose.foundation.layout.Box(Modifier.size(6.dp).background(color, CircleShape))
         Spacer(Modifier.width(6.dp))
-        Text(label, style = MaterialTheme.typography.labelSmall)
+        Text(label, style = MaterialTheme.typography.labelSmall, color = LocalMoyunSurfaces.current.textTertiary)
     }
 }

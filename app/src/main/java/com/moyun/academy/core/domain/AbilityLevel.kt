@@ -76,6 +76,21 @@ object AbilityLevelRules {
         return difficulty.coerceIn(b.first, b.last)
     }
 
+    /**
+     * 掌握度 → 当前能力等级（1..5，且不超过该知识点的目标等级）。
+     *
+     * 为什么需要它：重构删掉「升阶检定」后，currentLevel 再没有推进路径，全库永远停在 L1——
+     * 图鉴/目录一直显示「当前等级 L1」，而 [MasteryRules.gain] 的「答对不低于当前等级的题
+     * 额外加成」也就退化成对所有题恒成立。把等级定义成掌握度的确定性函数，结算时写回，
+     * 展示与数值规则才重新自洽：
+     *   0% → L1，25% → L2，50% → L3，75% → L4，100% → L5（再被目标等级封顶）。
+     */
+    fun levelOf(mastery: Float, targetLevel: Int): Int {
+        val cap = targetLevel.coerceIn(1, 5)
+        val byMastery = 1 + (mastery.coerceIn(0f, 1f) * 4).toInt().coerceIn(0, 4)
+        return byMastery.coerceAtMost(cap)
+    }
+
     /** 卡片等级的中文描述，UI 直接显示（如「L3 应用 · 代码填空」）。 */
     fun describe(type: CardType, difficulty: Int): String {
         val lv = cardLevel(type, difficulty)

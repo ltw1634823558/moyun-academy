@@ -41,11 +41,8 @@ class SessionStore(context: Context) {
         val raw = prefs.getString(KEY, null) ?: return null
         return try {
             val s = json.decodeFromString<Snapshot>(raw)
-            // 已结束的会话不再恢复（结算页已接管）
-            if (s.state.isFinished) {
-                clear()
-                return null
-            }
+            // 已结束但「还没成功结算」的会话要保留：settle() 只在写库成功后 clear()。
+            // 写库失败时靠这条快照在下次进入答题页重试（结算事务保证不会重复写）。
             Restored(s.state, s.modeKey)
         } catch (e: Exception) {
             clear()

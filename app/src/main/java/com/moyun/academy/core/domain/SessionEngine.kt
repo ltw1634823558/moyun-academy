@@ -83,6 +83,22 @@ class SessionEngine {
         }
     }
 
+    /**
+     * 跳过当前题：不计对错、不进 logs、不动连击。
+     *
+     * 用于「无法判定也不该判错」的场景（典型是 C10 判题沙箱不可用）。这类题若按答错落库，
+     * 会让 SRS 间隔打回 1 天、lapses+1、进错题本并污染统计——而题根本没答。
+     */
+    fun skip(state: StudySession): StudySession {
+        if (state.phase != StudySession.Phase.QUESTION_SHOW) return state
+        val next = state.currentIndex + 1
+        return if (next >= state.cards.size) {
+            state.copy(phase = StudySession.Phase.FINISHED)
+        } else {
+            state.copy(currentIndex = next)
+        }
+    }
+
     companion object {
         /**
          * grade 映射（设计方案 17.1）：答对<3s=5 / 3-8s=4 / >8s=3 / 答错超时=1。

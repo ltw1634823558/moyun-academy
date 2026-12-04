@@ -6,6 +6,7 @@ import com.moyun.academy.core.data.room.dao.GameDao
 import com.moyun.academy.core.data.backup.BackupContainer
 import com.moyun.academy.core.data.room.dao.LearningDao
 import com.moyun.academy.core.data.room.entity.BattleAnswerEntity
+import com.moyun.academy.core.data.room.entity.ManualWrongEntity
 import com.moyun.academy.core.data.room.entity.SrsStateEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -65,6 +66,10 @@ class BackupUseCase(
         val answeredAt: Long
     )
 
+    /** v10 手动错题本：用户显式钉住的卡（不是 lapses>0 的派生项，丢了无法重建）。 */
+    @Serializable
+    data class ManualWrongSnapshot(val cardId: String)
+
     @Serializable
     data class Payload(
         /** 裁剪后的备份格式版本；旧备份为 1，字段更多但可忽略。 */
@@ -73,7 +78,9 @@ class BackupUseCase(
         val kps: List<KpProgress>,
         val srs: List<SrsSnapshot> = emptyList(),
         val answers: List<AnswerSnapshot> = emptyList(),
-        val decks: List<DeckUseCase.DeckSnapshot>? = null
+        val decks: List<DeckUseCase.DeckSnapshot>? = null,
+        /** null = 旧备份没这个字段：保留本机的手动错题本，不做增删。 */
+        val manualWrong: List<ManualWrongSnapshot>? = null
     )
 
     /** SAF 导出结果。 */
@@ -96,6 +103,7 @@ class BackupUseCase(
         val restoredSrs: Int,
         val restoredAnswers: Int,
         val restoredDecks: Int,
+        val restoredManualWrong: Int = 0,
         val skippedKps: Int,
         val warnings: List<String>
     )
@@ -117,7 +125,8 @@ class BackupUseCase(
         answers = gameDao.allAnswersOnce().map {
             AnswerSnapshot(it.battleId, it.cardId, it.correct, it.costMs, it.grade, it.answeredAt)
         },
-        decks = decks.snapshot()
+        decks = decks.snapshot(),
+        manualWrong = learningDao.manualWrongIds().map { ManualWrongSnapshot(it) }
     )
 
     /** 导出到 App 专属目录（快速回滚用；明文，该目录其他应用读不到）。 */
@@ -232,10 +241,18 @@ class BackupUseCase(
             }
         }
 
-        // 作答记录：合并语义（不删除备份之后新增的本地记录）
-        if (payload.answers.isNotEmpty()) {
+        // 作答记录：合并语义（不删除备份之后新增的本地记录）。
+        // 必须先去重：同一份备份恢复两次，或「导出 → 继续学 → 再恢复」时，备份里的历史本就
+        // 已在本机；battle_answers 主键是自增 id，重复插入不会冲突，会把统计/诊断/台账翻倍。
+        val existingAnswerKeys = gameDao.allAnswersOnce()
+            .map { answerKey(it.battleId, it.cardId, it.answeredAt) }
+            .toSet()
+        val freshAnswers = payload.answers.filter {
+            answerKey(it.battleId, it.cardId, it.answeredAt) !in existingAnswerKeys
+        }
+        if (freshAnswers.isNotEmpty()) {
             gameDao.upsertAnswers(
-                payload.answers.map {
+                freshAnswers.map {
                     BattleAnswerEntity(
                         id = 0,
                         battleId = it.battleId,
@@ -248,19 +265,43 @@ class BackupUseCase(
                 }
             )
         }
+        val duplicateAnswers = payload.answers.size - freshAnswers.size
+        val finalWarnings = if (duplicateAnswers > 0) {
+            warnings + "${duplicateAnswers} 条作答记录本机已存在，已跳过（避免统计翻倍）"
+        } else {
+            warnings
+        }
 
         // 卡组：旧备份无此字段 → 保留本地（恢复旧备份不该删掉后来攒的组）
         val restoredDecks = payload.decks?.let { decks.restore(it) } ?: 0
 
+        // 手动错题本：null（旧备份）→ 保留本地；否则按本机存在的卡合并写入。
+        // addedAt 递减，让恢复后的列表顺序与备份一致（错题本按 addedAt DESC 排序）。
+        val restoredManualWrong = payload.manualWrong?.let { list ->
+            val ids = list.map { it.cardId }
+                .filter { it.isNotBlank() && learningDao.card(it) != null }
+                .distinct()
+            val now = System.currentTimeMillis()
+            ids.forEachIndexed { index, cardId ->
+                learningDao.addManualWrong(ManualWrongEntity(cardId, now - index.toLong()))
+            }
+            ids.size
+        } ?: 0
+
         return ImportOutcome(
             restoredKps = restorable.size,
             restoredSrs = restoredSrs,
-            restoredAnswers = payload.answers.size,
+            restoredAnswers = freshAnswers.size,
             restoredDecks = restoredDecks,
+            restoredManualWrong = restoredManualWrong,
             skippedKps = payload.kps.size - restorable.size,
-            warnings = warnings
+            warnings = finalWarnings
         )
     }
+
+    /** 作答记录的去重键：会话 + 卡 + 作答时刻（同一场里同一张卡只会答一次）。 */
+    private fun answerKey(battleId: String, cardId: String, answeredAt: Long): String =
+        battleId + "\u0000" + cardId + "\u0000" + answeredAt
 
     fun listBackups(): List<File> =
         dir().listFiles { f -> f.name.startsWith("moyun-backup-") && f.extension == "json" }

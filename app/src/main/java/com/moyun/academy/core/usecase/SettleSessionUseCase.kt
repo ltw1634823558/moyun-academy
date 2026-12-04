@@ -1,9 +1,12 @@
 package com.moyun.academy.core.usecase
 
+import androidx.room.withTransaction
+import com.moyun.academy.core.data.room.MoyunDatabase
 import com.moyun.academy.core.data.room.dao.GameDao
 import com.moyun.academy.core.data.room.dao.LearningDao
 import com.moyun.academy.core.data.room.entity.BattleAnswerEntity
 import com.moyun.academy.core.data.room.entity.SrsStateEntity
+import com.moyun.academy.core.domain.AbilityLevelRules
 import com.moyun.academy.core.domain.MasteryRules
 import com.moyun.academy.core.domain.RemediationCandidate
 import com.moyun.academy.core.domain.RemediationEngine
@@ -48,7 +51,9 @@ data class SettleOutcome(
 class SettleSessionUseCase(
     private val gameDao: GameDao,
     private val learningDao: LearningDao,
-    private val srsScheduler: SrsScheduler
+    private val srsScheduler: SrsScheduler,
+    /** 结算的四个写入必须是一个事务（全写或全不写）。 */
+    private val database: MoyunDatabase
 ) {
     data class Params(
         val state: StudySession,
@@ -62,6 +67,19 @@ class SettleSessionUseCase(
         // 练习局不落库：不计 SRS、不写战绩、不加掌握度（自测即散）。
         if (s.practice) return SettleOutcome(sessionId)
 
+        // ①~④ 圈进同一个事务：中途失败会留下「战绩已写、SRS/掌握度没写」的半截状态，
+        // 诊断与排期互相矛盾，而用户看不到任何异常。withTransaction 保证全写或全不写。
+        val remediated = database.withTransaction { settleLocked(s, sessionId, params.now) }
+
+        return SettleOutcome(sessionId = sessionId, remediated = remediated)
+    }
+
+    /** 结算的四个写入步骤：只在 [invoke] 的事务里调用，保证原子性。 */
+    private suspend fun settleLocked(
+        s: StudySession,
+        sessionId: String,
+        now: Long
+    ): RemediationResult {
         // ① 逐题明细落库（同一 sessionId 聚合成本场记录）
         val answers = s.logs.mapIndexed { i, entry ->
             BattleAnswerEntity(
@@ -71,7 +89,7 @@ class SettleSessionUseCase(
                 correct = entry.correct,
                 costMs = entry.costMs,
                 grade = entry.grade,
-                answeredAt = params.now + i
+                answeredAt = now + i
             )
         }
         if (answers.isNotEmpty()) gameDao.saveAnswers(answers)
@@ -88,7 +106,7 @@ class SettleSessionUseCase(
                 lapses = current.lapses,
                 dueAt = current.dueDate
             )
-            val updated = srsScheduler.schedule(domainState, entry.grade, params.now)
+            val updated = srsScheduler.schedule(domainState, entry.grade, now)
             learningDao.upsertSrs(
                 current.copy(
                     repetitions = updated.repetitions,
@@ -109,13 +127,14 @@ class SettleSessionUseCase(
             val cardType = CardType.entries.getOrNull(card.type) ?: CardType.SINGLE_CHOICE
             val gain = MasteryRules.gainByDifficulty(cardType, card.difficulty, kp.currentLevel)
             val after = (kp.mastery + gain).coerceAtMost(1f)
-            learningDao.updateKpProgress(kp.kpId, after, kp.currentLevel)
+            // currentLevel 曾永远停在 1（升阶检定随重构删除后无人写它）；按掌握度推导后写回，
+            // 否则图鉴/目录恒显示 L1，MasteryRules 的「高等级加成」也恒为真。
+            val newLevel = maxOf(kp.currentLevel, AbilityLevelRules.levelOf(after, kp.targetLevel))
+            learningDao.updateKpProgress(kp.kpId, after, newLevel)
         }
 
         // ④ 回炉补漏
-        val remediated = remediate(s, params.now)
-
-        return SettleOutcome(sessionId = sessionId, remediated = remediated)
+        return remediate(s, now)
     }
 
     /**

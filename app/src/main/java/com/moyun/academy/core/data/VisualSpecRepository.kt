@@ -4,6 +4,10 @@ import android.content.Context
 import com.moyun.academy.core.domain.VisualSpec
 import com.moyun.academy.core.domain.VisualSpecParser
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -18,14 +22,25 @@ import javax.inject.Singleton
 class VisualSpecRepository @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
-    private val cache: Map<String, VisualSpec> by lazy { load() }
+    private val loadLock = Mutex()
 
-    fun get(kpId: String): VisualSpec? = cache[kpId]?.takeIf { it.usable }
+    @Volatile
+    private var cache: Map<String, VisualSpec>? = null
 
-    fun all(): Map<String, VisualSpec> = cache.filterValues { it.usable }
+    /** 2.1MB 的 kp_visual.json 同样不能在主线程解析（讲义页首帧会卡）。 */
+    private suspend fun ensureLoaded(): Map<String, VisualSpec> {
+        cache?.let { return it }
+        return loadLock.withLock {
+            cache ?: withContext(Dispatchers.IO) { load() }.also { cache = it }
+        }
+    }
+
+    suspend fun get(kpId: String): VisualSpec? = ensureLoaded()[kpId]?.takeIf { it.usable }
+
+    suspend fun all(): Map<String, VisualSpec> = ensureLoaded().filterValues { it.usable }
 
     /** 已配可视化的知识点数量——审计脚本与讲义页都用它判断覆盖率。 */
-    fun count(): Int = all().size
+    suspend fun count(): Int = all().size
 
     private fun load(): Map<String, VisualSpec> {
         val text = runCatching {

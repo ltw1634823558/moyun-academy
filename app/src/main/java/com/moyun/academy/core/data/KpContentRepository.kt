@@ -6,6 +6,10 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.jsonArray
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -58,11 +62,29 @@ class KpContentRepository @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
     private val json = Json { ignoreUnknownKeys = true }
-    private val cache: Map<String, KpContent> by lazy { load() }
 
-    fun get(kpId: String): KpContent? = cache[kpId]
+    private val loadLock = Mutex()
 
-    fun all(): Map<String, KpContent> = cache
+    @Volatile
+    private var cache: Map<String, KpContent>? = null
+
+    /**
+     * 懒加载 + 只解析一次。
+     *
+     * kp_content.json 实测 33MB：旧实现是 `by lazy { load() }`，首次进讲义页时会在
+     * 主线程同步 readText + parseToJsonElement（卡死数秒，低端机可能 OOM）。
+     * 这里改为首次访问时切到 IO 线程，并用 Mutex 保证并发首访只解析一次。
+     */
+    private suspend fun ensureLoaded(): Map<String, KpContent> {
+        cache?.let { return it }
+        return loadLock.withLock {
+            cache ?: withContext(Dispatchers.IO) { load() }.also { cache = it }
+        }
+    }
+
+    suspend fun get(kpId: String): KpContent? = ensureLoaded()[kpId]
+
+    suspend fun all(): Map<String, KpContent> = ensureLoaded()
 
     private fun load(): Map<String, KpContent> {
         val root = runCatching {

@@ -11,6 +11,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -18,6 +19,14 @@ import com.moyun.academy.core.model.Card
 import com.moyun.academy.core.model.CardType
 import com.moyun.academy.core.model.StudySession
 import com.moyun.academy.core.usecase.StartSessionUseCase
+import com.moyun.academy.ui.components.GlassSurface
+import com.moyun.academy.ui.components.GlassTier
+import com.moyun.academy.ui.components.PillButton
+import com.moyun.academy.ui.components.Pressable
+import com.moyun.academy.ui.theme.LocalMoyunSurfaces
+import com.moyun.academy.ui.theme.MShape
+import com.moyun.academy.ui.theme.MSpace
+import com.moyun.academy.ui.theme.tabular
 
 /**
  * 答题页（替代原 BattleScreen）。
@@ -37,6 +46,8 @@ fun StudyScreen(
     deckCardIds: List<String> = emptyList(),
     limit: Int = 5,
     domainFilter: com.moyun.academy.core.model.Domain? = null,
+    /** 题型专练（BY_TYPE）的题型；null 表示不限。 */
+    typeFilter: com.moyun.academy.core.model.CardType? = null,
     /** 本场范围标签（如「D1.4」「栈与队列」）；空串表示日常复习。 */
     sourceLabel: String = "",
     /**
@@ -53,13 +64,13 @@ fun StudyScreen(
 
     // 进入页面即开局：优先恢复未完成的会话（退出重进接着答），否则按策略新开一局。
     // 参数变化（如从练习页带不同策略进来）时也要重新开局，故把它们放进 key。
-    LaunchedEffect(practice, strategy, deckKpIds, deckCardIds, limit, domainFilter) {
+    LaunchedEffect(practice, strategy, deckKpIds, deckCardIds, limit, domainFilter, typeFilter) {
         if (vm.ui.value.session != null || vm.ui.value.error != null) return@LaunchedEffect
         // 恢复只在「同一意图」下进行：与本页 params 算出的指纹比对，
         // 不符就丢弃旧快照、按新意图开局（否则卡组/练习会被上一场残留顶掉）。
-        val expected = vm.modeKeyOf(practice, strategy, deckKpIds, deckCardIds, limit, domainFilter)
+        val expected = vm.modeKeyOf(practice, strategy, deckKpIds, deckCardIds, limit, domainFilter, typeFilter)
         val restored = vm.restore(expected)
-        if (!restored) vm.startFor(practice, strategy, deckKpIds, deckCardIds, limit, domainFilter)
+        if (!restored) vm.startFor(practice, strategy, deckKpIds, deckCardIds, limit, domainFilter, typeFilter)
     }
 
     // 结算完成 → 跳结算页
@@ -112,28 +123,47 @@ private fun QuestionContent(
     onAddToWrongBook: (String) -> Unit
 ) {
     var selected by remember(card.cardId) { mutableStateOf(listOf<Int>()) }
-    var textInput by remember(card.cardId) { mutableStateOf("") }
+    // 代码实现题：编辑器展示的就是 codeTemplate，textInput 必须从模板起步。
+    // 否则会出现「屏幕上看得见代码、提交按钮却是灰的」——用户以为能提交，点了没反应。
+    var textInput by remember(card.cardId) {
+        mutableStateOf(if (card.type == CardType.CODE_IMPL) card.codeTemplate else "")
+    }
     // 匹配题：左下标 → 右下标。与 selected（点击序列）分开存，判题各按各的语义读。
     var pairs by remember(card.cardId) { mutableStateOf(mapOf<Int, Int>()) }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
-        // 进度
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        // 顶栏：进度与题型在左，退出在右（安静动作；一屏只有一个主按钮）
+        Row(Modifier.fillMaxWidth().height(52.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 "${session.currentIndex + 1} / ${session.total}",
-                style = MaterialTheme.typography.labelLarge
+                style = MaterialTheme.typography.labelMedium.tabular,
+                color = LocalMoyunSurfaces.current.textTertiary
             )
-            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.width(10.dp))
             Text(
                 card.typeLabel(),
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.primary
             )
-            TextButton(onClick = onExit) { Text("退出") }
+            Spacer(Modifier.weight(1f))
+            Pressable(onClick = onExit) {
+                Box(
+                    Modifier.height(36.dp).padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "退出",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = LocalMoyunSurfaces.current.textTertiary
+                    )
+                }
+            }
         }
         LinearProgressIndicator(
             progress = { (session.currentIndex + 1f) / session.total },
-            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+            modifier = Modifier.fillMaxWidth().height(3.dp).clip(MShape.pill),
+            color = MaterialTheme.colorScheme.primary,
+            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
         )
         if (sourceLabel.isNotBlank()) {
             Text(
@@ -241,25 +271,30 @@ private fun QuestionContent(
             }
         }
 
-        // 底部按钮
+        // 底部主按钮：一屏唯一的主色实心元素
         Spacer(Modifier.height(12.dp))
         if (feedback == null) {
-            Button(
-                onClick = { onAnswer(selected, textInput, pairs, selected) },
-                modifier = Modifier.fillMaxWidth(),
-                enabled = when (card.type) {
-                    // 文本类（含情景）：要有输入才允许提交
-                    CardType.FILL_BLANK, CardType.CODE_FILL,
-                    CardType.CODE_OUTPUT, CardType.CODE_IMPL, CardType.SCENARIO -> textInput.isNotBlank()
-                    // 匹配题：全部配满才能交（漏配必然判错，不如先拦住）
-                    CardType.MATCHING -> pairs.size == card.options.size / 2
-                    else -> selected.isNotEmpty()
-                }
-            ) { Text("提交") }
-        } else {
-            Button(onClick = onAdvance, modifier = Modifier.fillMaxWidth()) {
-                Text(if (session.currentIndex + 1 >= session.total) "查看结果" else "下一题")
+            val canSubmit = when (card.type) {
+                // 文本类（含情景）：要有输入才允许提交
+                CardType.FILL_BLANK, CardType.CODE_FILL,
+                CardType.CODE_OUTPUT, CardType.SCENARIO -> textInput.isNotBlank()
+                // 代码实现：判题是异步的，跑的时候必须禁用，否则会重复判题、
+                // 迟到的回调还会把上一题的反馈贴到新题上
+                CardType.CODE_IMPL -> textInput.isNotBlank() && !codeRunning
+                // 匹配题：全部配满才能交（漏配必然判错，不如先拦住）
+                CardType.MATCHING -> pairs.size == card.options.size / 2
+                else -> selected.isNotEmpty()
             }
+            PillButton(
+                text = "提交",
+                onClick = { onAnswer(selected, textInput, pairs, selected) },
+                enabled = canSubmit
+            )
+        } else {
+            PillButton(
+                text = if (session.currentIndex + 1 >= session.total) "查看结果" else "下一题",
+                onClick = onAdvance
+            )
         }
     }
 }
@@ -271,36 +306,37 @@ private fun ChoiceOptions(
     feedback: AnswerFeedback?,
     onPick: (Int) -> Unit
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val s = LocalMoyunSurfaces.current
+    Column(verticalArrangement = Arrangement.spacedBy(MSpace.sm.dp)) {
         card.options.forEachIndexed { idx, option ->
             val isSelected = idx in selected
             val isCorrect = feedback != null && idx in feedback.correctIndexes
+            // 反馈态：正确项淡主色、选错项淡错误色；未作答时选中项为主色描边卡片
             val bg = when {
-                feedback == null -> if (isSelected) MaterialTheme.colorScheme.primaryContainer
-                else MaterialTheme.colorScheme.surfaceVariant
+                feedback == null -> if (isSelected) MaterialTheme.colorScheme.primaryContainer else s.cardFill
                 isCorrect -> MaterialTheme.colorScheme.primaryContainer
                 isSelected -> MaterialTheme.colorScheme.errorContainer
-                else -> MaterialTheme.colorScheme.surfaceVariant
+                else -> s.cardFill
             }
             Surface(
                 color = bg,
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .selectable(
-                        selected = isSelected,
-                        enabled = feedback == null,
-                        onClick = { onPick(idx) }
-                    )
+                shape = MShape.lg,
+                border = androidx.compose.foundation.BorderStroke(0.5.dp, s.hairline),
+                modifier = Modifier.fillMaxWidth().selectable(
+                    selected = isSelected,
+                    enabled = feedback == null,
+                    onClick = { onPick(idx) }
+                )
             ) {
                 Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         "${'A' + idx}.",
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.bodyMedium
+                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (isSelected) MaterialTheme.colorScheme.primary else s.textTertiary
                     )
                     Spacer(Modifier.width(10.dp))
-                    Text(option, style = MaterialTheme.typography.bodyMedium)
+                    Text(option, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
                 }
             }
         }
@@ -478,26 +514,46 @@ private fun FeedbackCard(feedback: AnswerFeedback, onAddToWrongBook: () -> Unit)
     // 为一次点击多跑一轮数据库不值得；错题本页有「移出」入口。
     var added by remember(feedback.cardId) { mutableStateOf(false) }
 
-    Surface(
+    GlassSurface(
+        tier = GlassTier.card,
         color = if (feedback.correct) MaterialTheme.colorScheme.primaryContainer
-        else MaterialTheme.colorScheme.errorContainer,
-        shape = RoundedCornerShape(10.dp),
-        modifier = Modifier.fillMaxWidth()
+        else MaterialTheme.colorScheme.errorContainer
     ) {
-        Column(Modifier.padding(14.dp)) {
-            Text(correctText, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+        Column(Modifier.padding(MSpace.lg.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.size(6.dp).background(
+                        if (feedback.correct) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                        androidx.compose.foundation.shape.CircleShape
+                    )
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    correctText,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (feedback.correct) MaterialTheme.colorScheme.onPrimaryContainer
+                    else MaterialTheme.colorScheme.onErrorContainer
+                )
+            }
             if (feedback.explanation.isNotBlank()) {
                 Spacer(Modifier.height(6.dp))
-                Text(feedback.explanation, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    feedback.explanation,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (feedback.correct) MaterialTheme.colorScheme.onPrimaryContainer
+                    else MaterialTheme.colorScheme.onErrorContainer
+                )
             }
             Spacer(Modifier.height(10.dp))
             // 手动加入错题本：答对答错都能加——「做对了但容易忘」正是要盯的情况
-            OutlinedButton(
-                onClick = { if (!added) { added = true; onAddToWrongBook() } },
-                enabled = !added
-            ) {
-                Text(if (added) "已加入错题本" else "加入错题本")
-            }
+            Text(
+                if (added) "已加入错题本" else "加入错题本",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.clickable(enabled = !added) {
+                    if (!added) { added = true; onAddToWrongBook() }
+                }
+            )
         }
     }
 }

@@ -32,8 +32,6 @@ object StudyHeatmap {
         val todayCount: Int
     )
 
-    private const val DAY_MS = 86_400_000L
-
     /**
      * 计算热力图。
      *
@@ -41,12 +39,19 @@ object StudyHeatmap {
      * @param now 当前时间戳
      * @param days 热力图显示的天数（默认 365）
      */
-    fun compute(timestamps: List<Long>, now: Long = System.currentTimeMillis(), days: Int = 365): HeatmapResult {
-        // 按「本地日历日」分桶：取当天 0 点作为 key
-        val todayStart = dayStart(now)
+    fun compute(
+        timestamps: List<Long>,
+        now: Long = System.currentTimeMillis(),
+        days: Int = 365,
+        zone: java.time.ZoneId = java.time.ZoneId.systemDefault()
+    ): HeatmapResult {
+        // 与 HabitEngine / 统计页「今日作答」统一口径：按**设备本地时区**的自然日分桶。
+        // 不能用 ts - ts % DAY_MS（那是 UTC 日）：UTC+8 用户在 0:00-8:00 答题时，
+        // 热力图会把今天的题算到昨天，与同屏的「今日 x/目标」「连续打卡」自相矛盾。
+        val todayEpochDay = epochDayOf(now, zone)
         val byDay = HashMap<Int, Int>() // daysAgo -> count
         for (ts in timestamps) {
-            val dayAgo = ((todayStart - dayStart(ts)) / DAY_MS).toInt()
+            val dayAgo = (todayEpochDay - epochDayOf(ts, zone)).toInt()
             if (dayAgo in 0 until days) {
                 byDay[dayAgo] = (byDay[dayAgo] ?: 0) + 1
             }
@@ -84,10 +89,9 @@ object StudyHeatmap {
         )
     }
 
-    private fun dayStart(ts: Long): Long {
-        // 粗略取 UTC 日（实际可按本地时区调整）
-        return ts - (ts % DAY_MS)
-    }
+    /** epoch 毫秒 → 本地时区 epochDay。刻意不用 LocalDate.ofInstant（API 34 才有）。 */
+    private fun epochDayOf(ts: Long, zone: java.time.ZoneId): Long =
+        java.time.Instant.ofEpochMilli(ts).atZone(zone).toLocalDate().toEpochDay()
 
     private fun heatLevel(count: Int): Int = when {
         count == 0 -> 0

@@ -33,6 +33,8 @@ import com.moyun.academy.core.domain.GraphEdge
 import com.moyun.academy.core.domain.KnowledgeGraphLabels
 import com.moyun.academy.core.domain.NodeState
 import com.moyun.academy.core.domain.PlacedNode
+import com.moyun.academy.ui.theme.LocalMoyunSurfaces
+import com.moyun.academy.ui.theme.MShape
 
 /**
  * P17 技能树 DAG 图谱（设计方案 20.4 / 第 10 节）；P46 补全可读性与可操作性。
@@ -217,22 +219,19 @@ private fun GraphNodeChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val s = LocalMoyunSurfaces.current
     val (bg, border, dim) = when (node.state) {
         NodeState.LIT -> Triple(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f), MaterialTheme.colorScheme.primary, false)
         NodeState.READY -> Triple(MaterialTheme.colorScheme.tertiary.copy(alpha = 0.12f), MaterialTheme.colorScheme.tertiary, false)
-        NodeState.LOCKED -> Triple(
-            MaterialTheme.colorScheme.surfaceVariant,
-            MaterialTheme.colorScheme.outline.copy(alpha = 0.55f),
-            true
-        )
+        NodeState.LOCKED -> Triple(s.cardFill, s.hairline, true)
     }
     val stateLabel = KnowledgeGraphLabels.stateLabel(node.state)
     val desc = KnowledgeGraphLabels.nodeLabel(node, crossChapter)
     Column(
         modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(MShape.md)
             .background(bg)
-            .border(1.dp, border, RoundedCornerShape(10.dp))
+            .border(0.5.dp, border, MShape.md)
             // clickable 的语义会被后面的 clearAndSetSemantics 清掉，因此显式补一条 onClick：
             // 读屏双击走这条 action，物理点击仍由 clickable 的 pointerInput 处理，两者不重复触发。
             .clickable(onClick = onClick)

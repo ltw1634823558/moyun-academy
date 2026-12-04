@@ -105,5 +105,8 @@ private fun parseOrder(extraJson: String): List<Int> = try {
 private fun parseOptions(extraJson: String): List<String> = try {
     val el = Json.parseToJsonElement(extraJson)
     val arr = el.jsonObject["options"]?.jsonArray ?: return emptyList()
-    arr.map { it.jsonObject["text"]?.toString()?.trim('"') ?: "" }.filter { it.isNotBlank() }
+    // 必须用 jsonPrimitive.content：toString() 返回的是带转义的 JSON 字面量，trim('"')
+    // 只剥外层引号，含引号的选项（D1/D4 包里真实存在）会显示成 \"…\"。
+    // 也不能过滤空串：选项下标与 answer 里的正确项下标一一对应，压缩会让正确项整体错位。
+    arr.map { it.jsonObject["text"]?.jsonPrimitive?.content ?: "" }
 } catch (e: Exception) { emptyList() }

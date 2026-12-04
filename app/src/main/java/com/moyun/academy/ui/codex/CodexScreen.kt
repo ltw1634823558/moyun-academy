@@ -1,5 +1,15 @@
 package com.moyun.academy.ui.codex
 
+import com.moyun.academy.ui.components.BackButton
+import com.moyun.academy.ui.components.GlassSurface
+import com.moyun.academy.ui.components.GlassTier
+import com.moyun.academy.ui.components.MoyunTopBar
+import com.moyun.academy.ui.components.Pressable
+import com.moyun.academy.ui.components.SearchCapsule
+import com.moyun.academy.ui.components.SegmentedPill
+import com.moyun.academy.ui.theme.LocalMoyunSurfaces
+import com.moyun.academy.ui.theme.MSpace
+
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -193,19 +203,15 @@ fun CodexScreen(
 
     LazyColumn(Modifier.fillMaxSize().padding(16.dp)) {
         item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = onBack) { Text("返回") }
-                Spacer(Modifier.weight(1f))
-                Text("图鉴", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            }
+            MoyunTopBar(title = "图鉴", onBack = onBack)
         }
-        item { Spacer(Modifier.height(8.dp)) }
+        item { Spacer(Modifier.height(MSpace.xs.dp)) }
 
         // 收集完成度（圆形进度条）
         item {
-            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
-                Column(Modifier.padding(16.dp)) {
-                    Text("收集完成度", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            GlassSurface(tier = GlassTier.card) {
+                Column(Modifier.padding(MSpace.lg.dp)) {
+                    Text("收集完成度", style = MaterialTheme.typography.labelMedium, color = LocalMoyunSurfaces.current.textTertiary)
                     Spacer(Modifier.height(4.dp))
                     Text(
                         "知识点 ${ui.litKp}/${ui.totalKp} · 卡牌 ${ui.totalCards} 张",
@@ -260,19 +266,14 @@ fun CodexScreen(
         // 视图切换：列表 / 图谱。图谱就是原来的章内技能树（P17/P46 实现），
         // 这里只提供一个入口，不改变图谱本身的设计。
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = ui.view == CodexView.LIST,
-                    onClick = { vm.setView(CodexView.LIST) },
-                    label = { Text("列表") }
-                )
-                FilterChip(
-                    selected = ui.view == CodexView.GRAPH,
-                    onClick = { vm.setView(CodexView.GRAPH) },
-                    label = { Text("图谱") }
-                )
-            }
-            Spacer(Modifier.height(12.dp))
+            SegmentedPill(
+                options = listOf("列表", "图谱"),
+                selectedIndex = if (ui.view == CodexView.LIST) 0 else 1,
+                onSelected = { i ->
+                    vm.setView(if (i == 0) CodexView.LIST else CodexView.GRAPH)
+                }
+            )
+            Spacer(Modifier.height(MSpace.md.dp))
         }
 
         if (ui.view == CodexView.GRAPH) {
@@ -313,23 +314,18 @@ fun CodexScreen(
 
         if (ui.view == CodexView.LIST) {
         item {
-            OutlinedTextField(
-                value = ui.query,
-                onValueChange = { vm.setQuery(it) },
-                label = { Text("搜索标题或编号") },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true
+            SearchCapsule(
+                query = ui.query,
+                onQueryChange = { vm.setQuery(it) },
+                placeholder = "搜索标题或编号"
             )
         }
-        item { Spacer(Modifier.height(12.dp)) }
+        item { Spacer(Modifier.height(MSpace.sm.dp)) }
 
         items(filtered, key = { it.kpId }) { item ->
-            Card(
-                onClick = { vm.select(item) },
-                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                shape = RoundedCornerShape(10.dp)
-            ) {
-                Column(Modifier.padding(12.dp)) {
+            Pressable(onClick = { vm.select(item) }) {
+                GlassSurface(tier = GlassTier.card) {
+                    Column(Modifier.padding(MSpace.lg.dp)) {
                     Row(Modifier.fillMaxWidth()) {
                         Text(
                             item.kpId,
@@ -355,10 +351,11 @@ fun CodexScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    }
                 }
             }
         }
-        item { Spacer(Modifier.height(24.dp)) }
+        item { Spacer(Modifier.height(MSpace.xxl.dp)) }
         }
     }
 

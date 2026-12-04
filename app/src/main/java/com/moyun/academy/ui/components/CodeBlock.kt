@@ -1,5 +1,6 @@
 package com.moyun.academy.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -27,6 +28,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moyun.academy.core.domain.CodeHighlighter
+import com.moyun.academy.ui.theme.MShape
 import kotlinx.coroutines.delay
 
 /**
@@ -87,10 +89,12 @@ fun CodeBlock(
     // 行号宽度按最大行号位数算，避免 9 行和 100 行混用时对不齐
     val gutterWidth = (lineCount.toString().length * 9 + 14).dp
 
+    // 固定深色代码卡（不跟随浅色主题）：像 dsh-Go 的终端卡，代码在深底上对比度才够。
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
-        color = CodeTheme.Background
+        shape = MShape.md,
+        color = CodeTheme.Background,
+        border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.10f))
     ) {
         Column {
             // ---- 头部 ----

@@ -1,5 +1,15 @@
 package com.moyun.academy.ui.catalog
 
+import com.moyun.academy.ui.components.GlassSurface
+import com.moyun.academy.ui.components.GlassTier
+import com.moyun.academy.ui.components.Pressable
+import com.moyun.academy.ui.components.SearchCapsule
+import com.moyun.academy.ui.theme.LocalMoyunSurfaces
+import com.moyun.academy.ui.theme.MSpace
+import com.moyun.academy.ui.theme.tabular
+
+import com.moyun.academy.ui.components.BackButton
+
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -42,7 +52,7 @@ fun CatalogScreen(
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (ui.level != CatalogLevel.Domains) {
-                    TextButton(onClick = { vm.back() }) { Text("返回") }
+                    BackButton(onClick = { vm.back() })
                     Spacer(Modifier.width(4.dp))
                 }
                 Text(
@@ -64,13 +74,12 @@ fun CatalogScreen(
         }
 
         // 搜索
+        // 搜索：胶囊入口，跨目录
         item {
-            OutlinedTextField(
-                value = ui.query,
-                onValueChange = { vm.setQuery(it) },
-                label = { Text("搜索知识点（跨目录）") },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true
+            SearchCapsule(
+                query = ui.query,
+                onQueryChange = { vm.setQuery(it) },
+                placeholder = "搜索知识点（跨目录）"
             )
             Spacer(Modifier.height(12.dp))
         }
@@ -256,108 +265,96 @@ private fun CareerPathCard(
     chapterCount: Int,
     onClick: () -> Unit
 ) {
-    Card(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-        )
-    ) {
-        Column(Modifier.padding(14.dp)) {
-            Text(
-                path.label,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                path.description,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "涵盖 $chapterCount 个小目录",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+    val s = LocalMoyunSurfaces.current
+    Pressable(onClick = onClick) {
+        GlassSurface(tier = GlassTier.card) {
+            Column(Modifier.padding(MSpace.lg.dp)) {
+                Text(
+                    path.label,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    path.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "涵盖 $chapterCount 个小目录",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = s.textTertiary
+                )
+            }
         }
     }
 }
 
 @Composable
 private fun DomainCard(d: CatalogDomain, onClick: () -> Unit) {
-    Card(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
-        )
-    ) {
-        Column(Modifier.padding(14.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "${d.domain.label}",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Bold
+    val s = LocalMoyunSurfaces.current
+    Pressable(onClick = onClick) {
+        GlassSurface(tier = GlassTier.card) {
+            Column(Modifier.padding(MSpace.lg.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        d.domain.label,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        "${(d.ratio * 100).toInt()}%",
+                        style = MaterialTheme.typography.labelLarge.tabular,
+                        color = if (d.ratio >= 0.8f) MaterialTheme.colorScheme.primary else s.textTertiary
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { d.ratio },
+                    modifier = Modifier.fillMaxWidth().height(4.dp),
+                    trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
                 )
-                Spacer(Modifier.weight(1f))
+                Spacer(Modifier.height(8.dp))
                 Text(
-                    "${(d.ratio * 100).toInt()}%",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = if (d.ratio >= 0.8f) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.onSurfaceVariant
+                    "${d.chapters.size} 个小目录 · ${d.total} 个知识点 · ${d.cardCount} 道题 · 已点亮 ${d.lit}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = s.textTertiary
                 )
             }
-            Spacer(Modifier.height(6.dp))
-            LinearProgressIndicator(
-                progress = { d.ratio },
-                modifier = Modifier.fillMaxWidth(),
-                trackColor = MaterialTheme.colorScheme.surfaceVariant
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "${d.chapters.size} 个小目录 · ${d.total} 个知识点 · ${d.cardCount} 道题 · 已点亮 ${d.lit}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 }
 
 @Composable
 private fun ChapterCard(ch: CatalogChapter, onClick: () -> Unit) {
-    Card(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp)
-    ) {
-        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
+    val s = LocalMoyunSurfaces.current
+    Pressable(onClick = onClick) {
+        GlassSurface(tier = GlassTier.card) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = MSpace.lg.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        ch.label,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        "${ch.total} 个知识点 · ${ch.cardCount} 道题 · 已点亮 ${ch.lit}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = s.textTertiary
+                    )
+                }
                 Text(
-                    ch.label,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    "${ch.total} 个知识点 · ${ch.cardCount} 道题 · 已点亮 ${ch.lit}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    "${(ch.ratio * 100).toInt()}%",
+                    style = MaterialTheme.typography.labelLarge.tabular,
+                    color = if (ch.ratio >= 0.8f) MaterialTheme.colorScheme.primary else s.textTertiary
                 )
             }
-            Text(
-                "${(ch.ratio * 100).toInt()}%",
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.Bold,
-                color = if (ch.ratio >= 0.8f) MaterialTheme.colorScheme.primary
-                else MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 }
@@ -369,44 +366,44 @@ private fun KpRow(
     onLearn: () -> Unit,
     onQuiz: () -> Unit
 ) {
-    Card(
-        onClick = onLearn,
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp)
-    ) {
-        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        kp.kpId,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (kp.lit) {
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            "已点亮",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Bold
-                        )
+    val s = LocalMoyunSurfaces.current
+    Pressable(onClick = onLearn) {
+        GlassSurface(tier = GlassTier.card) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = MSpace.lg.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(kp.kpId, style = MaterialTheme.typography.labelSmall, color = s.textTertiary)
+                        if (kp.lit) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "已点亮",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
+                    Text(
+                        kp.title,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        "${domain.label} · 掌握 ${(kp.mastery * 100).toInt()}% · L${kp.level} · ${kp.cardCount} 道题",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = s.textTertiary
+                    )
                 }
-                Text(kp.title, style = MaterialTheme.typography.bodyMedium)
-                Text(
-                    "${domain.label} · 掌握 ${(kp.mastery * 100).toInt()}% · L${kp.level} · ${kp.cardCount} 道题",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            // 「测验」是可点按钮而不是装饰文字：点行去学习，点这里直接考试。
-            // 之前两者共用一个 onQuiz，导致"点知识点"永远跳过讲解页——先学习的入口形同虚设。
-            TextButton(onClick = onQuiz) {
-                Text(
-                    "测验",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                Pressable(onClick = onQuiz) {
+                    Text(
+                        "测验",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                    )
+                }
             }
         }
     }

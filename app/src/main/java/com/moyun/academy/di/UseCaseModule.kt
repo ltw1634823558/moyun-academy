@@ -6,6 +6,7 @@ import com.moyun.academy.core.data.DataRefreshSignal
 import com.moyun.academy.core.data.PracticeConfigStore
 import com.moyun.academy.core.data.SessionStore
 import com.moyun.academy.core.data.importer.ContentImporter
+import com.moyun.academy.core.data.room.MoyunDatabase
 import com.moyun.academy.core.data.room.dao.DeckDao
 import com.moyun.academy.core.data.room.dao.GameDao
 import com.moyun.academy.core.data.room.dao.LearningDao
@@ -49,8 +50,8 @@ object UseCaseModule {
     @Provides @Singleton fun provideSubmitAnswer(e: SessionEngine) = SubmitAnswerUseCase(e)
 
     @Provides @Singleton fun provideSettleSession(
-        g: GameDao, l: LearningDao, s: SrsScheduler
-    ) = SettleSessionUseCase(g, l, s)
+        g: GameDao, l: LearningDao, s: SrsScheduler, db: MoyunDatabase
+    ) = SettleSessionUseCase(g, l, s, db)
 
     @Provides @Singleton fun provideContentImporter(l: LearningDao) = ContentImporter(l)
 

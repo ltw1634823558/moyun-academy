@@ -9,6 +9,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.moyun.academy.core.domain.StudyHeatmap
@@ -23,6 +24,9 @@ fun HeatmapCard(
     todayAnswered: Int,
     modifier: Modifier = Modifier
 ) {
+    // 热力图配色原先写死浅色（空位是近白方块）：深色下会变成一块刺眼的白色网格，
+    // 反倒把旁边的正文压得看不清。这里按主题底色亮度切换两套色阶。
+    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     Card(modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
         Column(Modifier.padding(16.dp)) {
             // 顶部：streak + 今日进度
@@ -64,7 +68,7 @@ fun HeatmapCard(
                         for (week in 0 until weeks) {
                             val idx = week * 7 + row
                             val cell = cells.getOrNull(idx)
-                            val color = heatColor(cell?.level ?: 0)
+                            val color = heatColor(cell?.level ?: 0, dark)
                             Box(
                                 Modifier.size(10.dp)
                                     .clip(RoundedCornerShape(2.dp))
@@ -81,7 +85,7 @@ fun HeatmapCard(
                 Text("少", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.width(4.dp))
                 for (level in 0..4) {
-                    Box(Modifier.size(10.dp).clip(RoundedCornerShape(2.dp)).background(heatColor(level)))
+                    Box(Modifier.size(10.dp).clip(RoundedCornerShape(2.dp)).background(heatColor(level, dark)))
                     Spacer(Modifier.width(2.dp))
                 }
                 Spacer(Modifier.width(4.dp))
@@ -97,10 +101,21 @@ fun HeatmapCard(
     }
 }
 
-private fun heatColor(level: Int): Color = when (level) {
-    0 -> Color(0xFFEBEDF0)
-    1 -> Color(0xFF9BE9A8)
-    2 -> Color(0xFF40C463)
-    3 -> Color(0xFF30A14E)
-    else -> Color(0xFF216E39)
+private fun heatColor(level: Int, dark: Boolean): Color = if (dark) {
+    // 深色：空位用比卡片略深的灰，等级用低饱和的青绿，避免白色方块抢视觉。
+    when (level) {
+        0 -> Color(0xFF39404D)
+        1 -> Color(0xFF356247)
+        2 -> Color(0xFF47855C)
+        3 -> Color(0xFF5CA873)
+        else -> Color(0xFF7ED197)
+    }
+} else {
+    when (level) {
+        0 -> Color(0xFFEBEDF0)
+        1 -> Color(0xFF9BE9A8)
+        2 -> Color(0xFF40C463)
+        3 -> Color(0xFF30A14E)
+        else -> Color(0xFF216E39)
+    }
 }

@@ -176,7 +176,8 @@ object DiagnosisEngine {
         answerCount == 0 -> "还没有作答记录，先完成一场复习，诊断才有依据。"
         rec != null -> rec.reason
         trend == Trend.UP -> "最近正确率 ${pct(recentRate)}，比之前提升 ${pct(delta)}，保持这个节奏。"
-        trend == Trend.DOWN -> "最近正确率 ${pct(recentRate)}，比之前下降 ${pct(delta)}，留意状态。"
+        // DOWN 时 delta 为负，直接格式化会显示「下降 -40%」；取绝对值后与 UP 分支口径一致
+        trend == Trend.DOWN -> "最近正确率 ${pct(recentRate)}，比之前下降 ${pct(kotlin.math.abs(delta))}，留意状态。"
         else -> "累计作答 $answerCount 题，整体正确率 ${pct(overallRate)}，暂无明显短板。"
     }
 

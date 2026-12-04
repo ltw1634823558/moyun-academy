@@ -80,4 +80,30 @@ class SessionEngineTest {
         s = engine.reduce(s, SessionEvent.Answer("c1", true, 2000)) // 重复
         assertThat(s.correctCount).isEqualTo(1)
     }
+
+    // ---- skip：判题沙箱不可用时「跳过而不判错」 ----
+
+    @Test
+    fun `skip 跳过当前题不计对错`() {
+        val cards = listOf(card("c1"), card("c2"), card("c3"))
+        var s = engine.start(cards, practice = false, now = 1000L)
+        s = engine.skip(s)
+        assertThat(s.currentIndex).isEqualTo(1)
+        assertThat(s.logs).isEmpty()
+        assertThat(s.correctCount).isEqualTo(0)
+        // 不在 QUESTION_SHOW（例如已答待推进）时不生效，避免重复推进
+        val answered = engine.reduce(s, SessionEvent.Answer("c2", true, 2000))
+        val stillResolve = engine.skip(answered)
+        assertThat(stillResolve.currentIndex).isEqualTo(answered.currentIndex)
+    }
+
+    @Test
+    fun `skip 最后一题直接结束且不记日志`() {
+        val cards = listOf(card("c1"))
+        var s = engine.start(cards, practice = false, now = 1000L)
+        s = engine.skip(s)
+        assertThat(s.phase).isEqualTo(com.moyun.academy.core.model.StudySession.Phase.FINISHED)
+        assertThat(s.logs).isEmpty()
+        assertThat(s.correctCount).isEqualTo(0)
+    }
 }

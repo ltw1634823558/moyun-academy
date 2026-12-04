@@ -16,8 +16,10 @@ import com.moyun.academy.core.usecase.WrongBookUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import com.moyun.academy.core.domain.CodeJudgeResult
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
 import javax.inject.Inject
 
 /** 答题反馈（用于选项高亮与正误提示）。 */
@@ -54,10 +56,13 @@ internal fun feedbackForRestored(state: StudySession): AnswerFeedback? {
 }
 
 /** 结算数据（携带回炉结果，供结算页展示）。 */
+@Serializable
 data class SettleUi(
     val result: StudyResult,
     val practice: Boolean,
-    val remediatedTitles: List<String> = emptyList()
+    val remediatedTitles: List<String> = emptyList(),
+    /** 写库失败时的提示；null = 已成功落库。 */
+    val error: String? = null
 )
 
 data class StudyUiState(
@@ -104,11 +109,15 @@ class StudyViewModel @Inject constructor(
      */
     private var modeKey: String = ""
 
+    /** 结算只允许跑一次（双击「查看结果」/恢复重试都不能重复写库）。 */
+    private var settling: Boolean = false
+
     private fun fingerprintOf(params: StartSessionUseCase.Params): String = buildString {
         append(params.strategy.name)
         append('|').append(if (params.practice) 1 else 0)
         append('|').append(params.limit)
         append('|').append(params.domainFilter?.name ?: "-")
+        append('|').append(params.typeFilter?.name ?: "-")
         append('|').append(params.deckKpIds.sorted().joinToString(","))
         append('|').append(params.deckCardIds.sorted().joinToString(","))
     }
@@ -125,7 +134,8 @@ class StudyViewModel @Inject constructor(
         deckKpIds: List<String> = emptyList(),
         deckCardIds: List<String> = emptyList(),
         limit: Int = 5,
-        domainFilter: com.moyun.academy.core.model.Domain? = null
+        domainFilter: com.moyun.academy.core.model.Domain? = null,
+        typeFilter: CardType? = null
     ): String = fingerprintOf(
         StartSessionUseCase.Params(
             limit = limit,
@@ -133,6 +143,7 @@ class StudyViewModel @Inject constructor(
             deckKpIds = deckKpIds,
             deckCardIds = deckCardIds,
             practice = practice,
+            typeFilter = typeFilter,
             domainFilter = domainFilter
         )
     )
@@ -184,7 +195,8 @@ class StudyViewModel @Inject constructor(
         deckKpIds: List<String> = emptyList(),
         deckCardIds: List<String> = emptyList(),
         limit: Int = 5,
-        domainFilter: com.moyun.academy.core.model.Domain? = null
+        domainFilter: com.moyun.academy.core.model.Domain? = null,
+        typeFilter: CardType? = null
     ) {
         val params = StartSessionUseCase.Params(
             limit = limit,
@@ -192,6 +204,7 @@ class StudyViewModel @Inject constructor(
             deckKpIds = deckKpIds,
             deckCardIds = deckCardIds,
             practice = practice,
+            typeFilter = typeFilter,
             domainFilter = domainFilter
         )
         start(params)
@@ -239,6 +252,9 @@ class StudyViewModel @Inject constructor(
             session = state,
             feedback = feedbackForRestored(state)
         )
+        // 上次结算写库失败时快照会被保留（见 settle()）：恢复后立刻重试，
+        // 事务保证「全写或全不写」，重试不会产生重复记录。
+        if (state.isFinished) settle()
         return true
     }
 
@@ -266,9 +282,16 @@ class StudyViewModel @Inject constructor(
         // C10 代码实现：答案靠真实运行判定，不能走文本比对（抄参考答案不能算过）。
         // 交给沙箱后经 judgeCodeImpl 回调再落库，故这里提前返回。
         if (card.type == CardType.CODE_IMPL) {
+            // 判题是异步的：跑的时候再点提交会重复执行，且迟到的回调可能落到下一题上
+            if (_ui.value.codeRunning) return
             val code = text.ifBlank { card.codeTemplate }
-            judgeCodeImpl(card, code) { passed, summary ->
-                commitAnswer(card, passed, text, selected, summary)
+            judgeCodeImpl(card, code) { result ->
+                when (result.status) {
+                    // 沙箱不可用 = 无法判定，既不记对也不记错（旧实现按答错落库：
+                    // SRS 打回 1 天、lapses+1、进错题本，而题根本没答）
+                    CodeJudgeResult.Status.UNAVAILABLE -> skipUnavailable(card, result.summary)
+                    else -> commitAnswer(card, result.allPassed, text, selected, result.summary)
+                }
             }
             return
         }
@@ -297,6 +320,9 @@ class StudyViewModel @Inject constructor(
         extraNote: String = ""
     ) {
         val state = _ui.value.session ?: return
+        // 迟到的异步判题回调：phase 或当前题已变就丢弃，否则会把旧题的反馈贴到新题上
+        if (state.phase != StudySession.Phase.QUESTION_SHOW) return
+        if (state.currentCard?.cardId != card.cardId) return
         val costMs = System.currentTimeMillis() - cardStartAt
         val next = submitAnswer(state, SubmitAnswerUseCase.Answer(card.cardId, correct, costMs))
         sessionStore.save(next, modeKey)
@@ -337,18 +363,54 @@ class StudyViewModel @Inject constructor(
     /** 结算：写 SRS / 战绩 / 掌握度 / 回炉。练习局自动跳过落库。 */
     private fun settle() {
         val state = _ui.value.session ?: return
+        if (settling) return
+        settling = true
         viewModelScope.launch {
-            val outcome = runCatching { settleSession(SettleSessionUseCase.Params(state)) }.getOrNull()
-            sessionStore.clear()
-            refresh.notifyChanged()
-            _ui.value = _ui.value.copy(
-                settle = SettleUi(
-                    result = state.toResult(),
-                    practice = state.practice,
-                    remediatedTitles = outcome?.remediated?.groups?.map { it.kpTitle }.orEmpty()
+            val outcome = runCatching { settleSession(SettleSessionUseCase.Params(state)) }
+            if (outcome.isSuccess) {
+                // 只有真正落库成功才清快照：失败时保留快照，下次进入答题页会重试（见 restore）
+                sessionStore.clear()
+                refresh.notifyChanged()
+                _ui.value = _ui.value.copy(
+                    settle = SettleUi(
+                        result = state.toResult(),
+                        practice = state.practice,
+                        remediatedTitles = outcome.getOrNull()?.remediated?.groups?.map { it.kpTitle }.orEmpty()
+                    )
                 )
-            )
+            } else {
+                // 旧实现把异常吞成「无回炉」，用户看到正常结算页却什么都没写
+                val e = outcome.exceptionOrNull()
+                _ui.value = _ui.value.copy(
+                    settle = SettleUi(
+                        result = state.toResult(),
+                        practice = state.practice,
+                        error = "本场结算写入失败：" +
+                            (e?.message ?: e?.javaClass?.simpleName ?: "未知错误") +
+                            "。数据未落库，可退出后重新进入本场重试。"
+                    )
+                )
+            }
         }
+    }
+
+    /**
+     * 判题沙箱不可用：跳过本题（不计对错、不写库），只把原因提示在代码输出区。
+     * 这样 SRS / 掌握度 / 错题本 / 统计都不会把「没答的题」记成「答错」。
+     */
+    private fun skipUnavailable(card: Card, reason: String) {
+        val state = _ui.value.session ?: return
+        if (state.phase != StudySession.Phase.QUESTION_SHOW) return
+        if (state.currentCard?.cardId != card.cardId) return
+        val next = submitAnswer.skip(state)
+        sessionStore.save(next, modeKey)
+        _ui.value = _ui.value.copy(
+            session = next,
+            feedback = null,
+            codeRunning = false,
+            codeOutput = listOf(reason + "（本题不计分，已跳过）")
+        )
+        if (next.isFinished) settle()
     }
 
     /**
@@ -410,9 +472,9 @@ class StudyViewModel @Inject constructor(
      * - TIMEOUT   → 你的代码有问题，判错，不允许自评绕过
      * - UNAVAILABLE → 沙箱起不来，明确告知「本题不计分」，**不静默判错**
      */
-    fun judgeCodeImpl(card: Card, code: String, onVerdict: (Boolean, String) -> Unit) {
+    fun judgeCodeImpl(card: Card, code: String, onVerdict: (CodeJudgeResult) -> Unit) {
         if (card.codeTests.isEmpty()) {
-            onVerdict(false, "这道题没有判题用例，无法判定")
+            onVerdict(CodeJudgeResult.unavailable("这道题没有判题用例，无法判定"))
             return
         }
         viewModelScope.launch {
@@ -420,19 +482,12 @@ class StudyViewModel @Inject constructor(
             val result = runCatching {
                 codeJudge.judge(code, card.codeEntry, card.codeTests)
             }.getOrElse {
-                com.moyun.academy.core.domain.CodeJudgeResult.unavailable(
+                CodeJudgeResult.unavailable(
                     "判题沙箱启动失败：${it.message ?: it.javaClass.simpleName}"
                 )
             }
             _ui.value = _ui.value.copy(codeRunning = false)
-            when (result.status) {
-                com.moyun.academy.core.domain.CodeJudgeResult.Status.OK ->
-                    onVerdict(result.allPassed, result.summary)
-                com.moyun.academy.core.domain.CodeJudgeResult.Status.TIMEOUT ->
-                    onVerdict(false, result.summary)
-                com.moyun.academy.core.domain.CodeJudgeResult.Status.UNAVAILABLE ->
-                    onVerdict(false, "无法运行判题（${result.message}），本题不计分，换下一题继续")
-            }
+            onVerdict(result)
         }
     }
 }

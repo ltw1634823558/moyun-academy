@@ -8,6 +8,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import javax.inject.Inject
 import javax.inject.Singleton
 
+/** 外观模式：浅色 / 深色 / 跟随系统。 */
+enum class ThemeMode {
+    LIGHT, DARK, SYSTEM;
+
+    companion object {
+        /** 脏数据不崩：认不出就跟随系统。 */
+        fun fromStored(raw: String?): ThemeMode =
+            entries.firstOrNull { it.name == raw } ?: SYSTEM
+    }
+}
+
 /** 阅读与画面偏好（P2-1 / P2-14）。 */
 data class AppPrefs(
     val fontScale: Float = 1f,        // 0.9 / 1.0 / 1.15 / 1.3
@@ -15,7 +26,8 @@ data class AppPrefs(
     val highContrast: Boolean = false, // 高对比：正文更黑、描边更重
     val reminderEnabled: Boolean = true, // 每日复习提醒（默认开，可关）
     val reminderHour: Int = 20,         // 提醒时间（24 小时制）
-    val dailyGoal: Int = 20             // 每日答题目标（0=不限）
+    val dailyGoal: Int = 20,            // 每日答题目标（0=不限）
+    val themeMode: ThemeMode = ThemeMode.SYSTEM // 外观：浅色 / 深色 / 跟随系统
 ) {
     companion object {
         val FONT_SCALES = listOf(0.9f, 1.0f, 1.15f, 1.3f)
@@ -38,7 +50,8 @@ class PrefsStore @Inject constructor(@ApplicationContext context: Context) {
             highContrast = sp.getBoolean(KEY_HIGH_CONTRAST, false),
             reminderEnabled = sp.getBoolean(KEY_REMINDER, true),
             reminderHour = sp.getInt(KEY_REMINDER_HOUR, 20),
-            dailyGoal = sp.getInt(KEY_DAILY_GOAL, 20)
+            dailyGoal = sp.getInt(KEY_DAILY_GOAL, 20),
+            themeMode = ThemeMode.fromStored(sp.getString(KEY_THEME_MODE, null))
         )
     )
     val prefs: StateFlow<AppPrefs> = _prefs.asStateFlow()
@@ -57,6 +70,11 @@ class PrefsStore @Inject constructor(@ApplicationContext context: Context) {
     fun setHighContrast(enabled: Boolean) {
         sp.edit().putBoolean(KEY_HIGH_CONTRAST, enabled).apply()
         _prefs.value = _prefs.value.copy(highContrast = enabled)
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        sp.edit().putString(KEY_THEME_MODE, mode.name).apply()
+        _prefs.value = _prefs.value.copy(themeMode = mode)
     }
 
     fun setReminderEnabled(enabled: Boolean) {
@@ -83,5 +101,6 @@ class PrefsStore @Inject constructor(@ApplicationContext context: Context) {
         const val KEY_REMINDER = "reminder_enabled"
         const val KEY_REMINDER_HOUR = "reminder_hour"
         const val KEY_DAILY_GOAL = "daily_goal"
+        const val KEY_THEME_MODE = "theme_mode"
     }
 }

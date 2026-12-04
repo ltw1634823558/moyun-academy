@@ -59,6 +59,32 @@ class AbilityLevelTest {
         assertThat(AbilityLevel.of(6).code).isEqualTo(5)
         assertThat(AbilityLevel.of(3).code).isEqualTo(3)
     }
+
+    // ---- currentLevel 推进（重构后曾永久停在 L1） ----
+
+    @Test
+    fun `掌握度推导当前等级`() {
+        assertThat(AbilityLevelRules.levelOf(0f, targetLevel = 5)).isEqualTo(1)
+        assertThat(AbilityLevelRules.levelOf(0.25f, 5)).isEqualTo(2)
+        assertThat(AbilityLevelRules.levelOf(0.5f, 5)).isEqualTo(3)
+        assertThat(AbilityLevelRules.levelOf(0.75f, 5)).isEqualTo(4)
+        assertThat(AbilityLevelRules.levelOf(1f, 5)).isEqualTo(5)
+    }
+
+    @Test
+    fun `当前等级不超过目标等级且随掌握度单调`() {
+        assertThat(AbilityLevelRules.levelOf(1f, targetLevel = 2)).isEqualTo(2)
+        assertThat(AbilityLevelRules.levelOf(1f, targetLevel = 1)).isEqualTo(1)
+        // 脏数据：targetLevel 越界也要夹在 1..5
+        assertThat(AbilityLevelRules.levelOf(1f, targetLevel = 0)).isEqualTo(1)
+        assertThat(AbilityLevelRules.levelOf(1f, targetLevel = 9)).isEqualTo(5)
+        var last = 0
+        for (i in 0..20) {
+            val lv = AbilityLevelRules.levelOf(i / 20f, 5)
+            assertThat(lv).isAtLeast(last)
+            last = lv
+        }
+    }
 }
 
 /**

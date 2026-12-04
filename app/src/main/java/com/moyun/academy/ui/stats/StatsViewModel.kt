@@ -60,7 +60,9 @@ class StatsViewModel @Inject constructor(
     private val getDiagnosis: GetDiagnosisUseCase,
     private val getHabit: GetHabitUseCase,
     private val getCurve: GetLearningCurveUseCase,
-    private val refresh: DataRefreshSignal
+    private val refresh: DataRefreshSignal,
+    /** 每日目标来自设置页；旧实现写死 20，导致设置页改了也不生效。 */
+    private val prefsStore: com.moyun.academy.core.data.PrefsStore
 ) : ViewModel() {
 
     private val _ui = MutableStateFlow(StatsUiState())
@@ -69,6 +71,9 @@ class StatsViewModel @Inject constructor(
     init {
         load()
         viewModelScope.launch { refresh.events.collect { load() } }
+        viewModelScope.launch {
+            prefsStore.prefs.collect { p -> _ui.value = _ui.value.copy(dailyGoal = p.dailyGoal) }
+        }
     }
 
     /** 手动刷新（统计页右上角的刷新按钮）。 */
@@ -117,6 +122,7 @@ class StatsViewModel @Inject constructor(
                 heatmap = runCatching {
                     com.moyun.academy.core.domain.StudyHeatmap.compute(answers.map { it.answeredAt })
                 }.getOrNull(),
+                dailyGoal = prefsStore.prefs.value.dailyGoal,
                 todayAnswered = answers.count {
                     it.answeredAt >= java.time.LocalDate.now().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
                 }

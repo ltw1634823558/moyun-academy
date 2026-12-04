@@ -1,7 +1,6 @@
 package com.moyun.academy.core.usecase
 
 import java.time.Instant
-import java.time.LocalDate
 import java.time.ZoneId
 
 /**
@@ -12,5 +11,8 @@ import java.time.ZoneId
  */
 internal object EpochDays {
     fun of(timestampMs: Long, zone: ZoneId): Long =
-        LocalDate.ofInstant(Instant.ofEpochMilli(timestampMs), zone).toEpochDay()
+        // 不能用 LocalDate.ofInstant(...)：那是 Java 9 的 API，Android 上要到 API 34 才有，
+        // minSdk 26 又没开 core library desugaring，运行时会 NoSuchMethodError
+        // （统计页的台账/曲线因此曾静默变成空白）。
+        Instant.ofEpochMilli(timestampMs).atZone(zone).toLocalDate().toEpochDay()
 }

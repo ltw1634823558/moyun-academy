@@ -1,5 +1,22 @@
 package com.moyun.academy.ui.deck
 
+import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.School
+import com.moyun.academy.ui.components.EmptyView
+import com.moyun.academy.ui.components.FadeSlideIn
+import com.moyun.academy.ui.components.GlassSurface
+import com.moyun.academy.ui.components.GlassTier
+import com.moyun.academy.ui.components.MoyunTopBar
+import com.moyun.academy.ui.components.PillButton
+import com.moyun.academy.ui.components.SearchCapsule
+import com.moyun.academy.ui.theme.MShape
+import com.moyun.academy.ui.theme.LocalMoyunSurfaces
+import com.moyun.academy.ui.theme.MSpace
+import com.moyun.academy.ui.theme.tabular
+
+import com.moyun.academy.ui.components.BackButton
+
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -135,58 +152,97 @@ fun DeckListScreen(
     vm: DeckListViewModel = hiltViewModel()
 ) {
     val ui by vm.ui.collectAsState()
+    val s = LocalMoyunSurfaces.current
 
-    LazyColumn(Modifier.fillMaxSize().padding(16.dp)) {
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = onBack) { Text("返回") }
-                Spacer(Modifier.weight(1f))
-                Text("我的卡组", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            }
-        }
-        item { Spacer(Modifier.height(12.dp)) }
-        item {
-            Button(onClick = { onOpenEditor("") }, modifier = Modifier.fillMaxWidth()) {
-                Text("新建卡组")
-            }
-        }
-        item { Spacer(Modifier.height(12.dp)) }
-
+    Column(Modifier.fillMaxSize()) {
+        MoyunTopBar(title = "我的卡组", onBack = onBack)
         if (ui.decks.isEmpty()) {
-            item {
-                Text(
-                    "还没有卡组。把一批知识点攒成组，随时专项突破。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            EmptyView(
+                title = "还没有卡组",
+                message = "把一批知识点攒成组，随时专项突破",
+                icon = Icons.Rounded.School,
+                actionLabel = "新建卡组",
+                onAction = { onOpenEditor("") }
+            )
         } else {
-            items(ui.decks, key = { it.id }) { deck ->
-                Card(Modifier.fillMaxWidth().padding(vertical = 4.dp), shape = RoundedCornerShape(10.dp)) {
-                    Column(Modifier.padding(14.dp)) {
-                        Text(deck.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(4.dp))
+            LazyColumn(
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = MSpace.gutter.dp, end = MSpace.gutter.dp,
+                    top = MSpace.xs.dp, bottom = MSpace.xxl.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(MSpace.sm.dp)
+            ) {
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            buildString {
-                                append("${deck.kpCount} 个知识点")
-                                if (deck.cardIdCount > 0) append(" · ${deck.cardIdCount} 道具体题")
-                                append(" · ${deck.cardCount} 张卡 · 到期 ${deck.dueCount}")
-                                append(" · 平均掌握 ${(deck.avgMastery * 100).toInt()}%")
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            "${ui.decks.size}",
+                            style = MaterialTheme.typography.displaySmall.tabular,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
-                        Spacer(Modifier.height(10.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { vm.startDeck(deck, onStartBattle) }) { Text("开始") }
-                            OutlinedButton(onClick = { onOpenEditor(deck.id) }) { Text("编辑") }
-                            OutlinedButton(onClick = { vm.delete(deck.id) }) { Text("删除") }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "个卡组",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = s.textTertiary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            "新建",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(10.dp).clickable { onOpenEditor("") }
+                        )
+                    }
+                    Spacer(Modifier.height(MSpace.md.dp))
+                }
+                items(ui.decks, key = { it.id }) { deck ->
+                    FadeSlideIn {
+                        GlassSurface(tier = GlassTier.card) {
+                            Column(Modifier.padding(MSpace.lg.dp)) {
+                                Text(
+                                    deck.name,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    buildString {
+                                        append("${deck.kpCount} 个知识点")
+                                        if (deck.cardIdCount > 0) append(" · ${deck.cardIdCount} 道具体题")
+                                        append(" · ${deck.cardCount} 张卡 · 到期 ${deck.dueCount}")
+                                        append(" · 平均掌握 ${(deck.avgMastery * 100).toInt()}%")
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = s.textTertiary
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                                    Text(
+                                        "开始",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.clickable { vm.startDeck(deck, onStartBattle) }
+                                    )
+                                    Text(
+                                        "编辑",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.clickable { onOpenEditor(deck.id) }
+                                    )
+                                    Text(
+                                        "删除",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.clickable { vm.delete(deck.id) }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        item { Spacer(Modifier.height(24.dp)) }
     }
 }
 
@@ -298,6 +354,7 @@ fun DeckEditorScreen(
 ) {
     val ui by vm.ui.collectAsState()
     LaunchedEffect(deckId) { vm.load(deckId) }
+    val s = LocalMoyunSurfaces.current
 
     val filtered = remember(ui.candidates, ui.query) {
         if (ui.query.isBlank()) ui.candidates
@@ -306,84 +363,96 @@ fun DeckEditorScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onBack) { Text("返回") }
-            Spacer(Modifier.weight(1f))
-            Text(
-                if (deckId.isBlank()) "新建卡组" else "编辑卡组",
-                style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold
+    Column(Modifier.fillMaxSize()) {
+        MoyunTopBar(
+            title = if (deckId.isBlank()) "新建卡组" else "编辑卡组",
+            onBack = onBack
+        )
+        Column(Modifier.padding(horizontal = MSpace.gutter.dp)) {
+            OutlinedTextField(
+                value = ui.name,
+                onValueChange = { vm.setName(it) },
+                label = { Text("卡组名称") },
+                shape = MShape.lg,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
             )
+            Spacer(Modifier.height(MSpace.sm.dp))
+            SearchCapsule(
+                query = ui.query,
+                onQueryChange = { vm.setQuery(it) },
+                placeholder = "搜索知识点"
+            )
+            Spacer(Modifier.height(MSpace.sm.dp))
+            Text(
+                "已选 ${ui.selected.size} / ${DeckRules.MAX_KPS} 个知识点" +
+                    if (ui.selectedCards.isNotEmpty()) " · ${ui.selectedCards.size} 道具体题" else "",
+                style = MaterialTheme.typography.labelSmall,
+                color = s.textTertiary
+            )
+            Spacer(Modifier.height(MSpace.sm.dp))
         }
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
-            value = ui.name,
-            onValueChange = { vm.setName(it) },
-            label = { Text("卡组名称") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
-            value = ui.query,
-            onValueChange = { vm.setQuery(it) },
-            label = { Text("搜索知识点") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            "已选 ${ui.selected.size} / ${DeckRules.MAX_KPS} 个知识点" +
-                if (ui.selectedCards.isNotEmpty()) " · ${ui.selectedCards.size} 道具体题" else "",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(Modifier.height(8.dp))
 
-        LazyColumn(Modifier.weight(1f)) {
+        LazyColumn(
+            Modifier.weight(1f),
+            contentPadding = PaddingValues(
+                start = MSpace.gutter.dp, end = MSpace.gutter.dp, bottom = MSpace.sm.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(MSpace.xs.dp)
+        ) {
             items(filtered, key = { it.kpId }) { kp ->
                 val expanded = kp.kpId in ui.expanded
-                Column {
-                    Row(
-                        Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Checkbox(
-                            checked = kp.kpId in ui.selected,
-                            onCheckedChange = { vm.toggle(kp.kpId) }
-                        )
-                        Column(Modifier.weight(1f)) {
-                            Text(kp.title, style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                "${kp.domain.label} · 掌握 ${(kp.mastery * 100).toInt()}% · ${kp.cards.size} 题",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                GlassSurface(tier = GlassTier.card) {
+                    Column {
+                        Row(
+                            Modifier.fillMaxWidth().padding(end = MSpace.sm.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = kp.kpId in ui.selected,
+                                onCheckedChange = { vm.toggle(kp.kpId) }
                             )
-                        }
-                        // 只有真有题目的 KP 才给展开入口，避免空列表点开一片空白
-                        if (kp.cards.isNotEmpty()) {
-                            TextButton(onClick = { vm.toggleExpanded(kp.kpId) }) {
-                                Text(if (expanded) "收起" else "选题", style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                    }
-                    // 题目级勾选（v10）：勾中的题会钉进卡组，与知识点成员并存
-                    if (expanded) {
-                        kp.cards.forEach { c ->
-                            Row(
-                                Modifier.fillMaxWidth().padding(start = 40.dp, top = 2.dp, bottom = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Checkbox(
-                                    checked = c.cardId in ui.selectedCards,
-                                    onCheckedChange = { vm.toggleCard(c.cardId) }
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    kp.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    c.question,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 2
+                                    "${kp.domain.label} · 掌握 ${(kp.mastery * 100).toInt()}% · ${kp.cards.size} 题",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = s.textTertiary
                                 )
+                            }
+                            // 只有真有题目的 KP 才给展开入口，避免空列表点开一片空白
+                            if (kp.cards.isNotEmpty()) {
+                                Text(
+                                    if (expanded) "收起" else "选题",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(8.dp).clickable { vm.toggleExpanded(kp.kpId) }
+                                )
+                            }
+                        }
+                        // 题目级勾选（v10）：勾中的题会钉进卡组，与知识点成员并存
+                        if (expanded) {
+                            kp.cards.forEach { c ->
+                                Row(
+                                    Modifier.fillMaxWidth().padding(start = MSpace.xxl.dp, end = MSpace.sm.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = c.cardId in ui.selectedCards,
+                                        onCheckedChange = { vm.toggleCard(c.cardId) }
+                                    )
+                                    Text(
+                                        c.question,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 2
+                                    )
+                                }
                             }
                         }
                     }
@@ -391,15 +460,17 @@ fun DeckEditorScreen(
             }
         }
 
-        ui.message?.let {
-            Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-            Spacer(Modifier.height(6.dp))
+        Column(Modifier.padding(horizontal = MSpace.gutter.dp, vertical = MSpace.md.dp)) {
+            ui.message?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.height(6.dp))
+            }
+            PillButton(
+                text = "保存",
+                onClick = { vm.save(onBack) },
+                // 只勾题、不勾知识点也是合法卡组（「就练这三道」）
+                enabled = ui.name.isNotBlank() && (ui.selected.isNotEmpty() || ui.selectedCards.isNotEmpty())
+            )
         }
-        Button(
-            onClick = { vm.save(onBack) },
-            modifier = Modifier.fillMaxWidth(),
-            // 只勾题、不勾知识点也是合法卡组（「就练这三道」）
-            enabled = ui.name.isNotBlank() && (ui.selected.isNotEmpty() || ui.selectedCards.isNotEmpty())
-        ) { Text("保存") }
     }
 }

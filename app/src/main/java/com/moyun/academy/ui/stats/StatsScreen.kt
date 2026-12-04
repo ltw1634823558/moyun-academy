@@ -1,10 +1,20 @@
 package com.moyun.academy.ui.stats
 
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -13,96 +23,179 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Refresh
+import com.moyun.academy.ui.components.FadeSlideIn
+import com.moyun.academy.ui.components.GlassSurface
+import com.moyun.academy.ui.components.GlassTier
+import com.moyun.academy.ui.components.PageHero
+import com.moyun.academy.ui.components.SectionHeader
+import com.moyun.academy.ui.components.TopBarAction
+import com.moyun.academy.ui.theme.LocalMoyunSurfaces
+import com.moyun.academy.ui.theme.MSpace
+import com.moyun.academy.ui.theme.tabular
 
-/** 统计页（20 节 / P1-14）：战斗记录 + 掌握度分布 + 领域均值。 */
+/**
+ * 统计页（详情页骨架）：页头（总量 + 三格数据）→ 现在（负荷/热力/诊断）→ 台账/曲线 → 分布。
+ * 旧版一上来就是三张指标卡 + 一堆散块；这里先把「过去 / 现在 / 未来」的结论提到最前。
+ */
 @Composable
 fun StatsScreen(
     onOpenPractice: () -> Unit = {},
     vm: StatsViewModel = hiltViewModel()
 ) {
     val ui by vm.ui.collectAsStateWithLifecycle()
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+    val s = LocalMoyunSurfaces.current
+
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = MSpace.gutter.dp, end = MSpace.gutter.dp,
+            top = MSpace.xs.dp, bottom = MSpace.xxl.dp
+        ),
+        verticalArrangement = Arrangement.spacedBy(MSpace.md.dp)
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("统计 · 学习轨迹", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-            IconButton(onClick = { vm.refresh() }) { Icon(Icons.Filled.Refresh, contentDescription = "刷新") }
-        }
-
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            StatCard("学习场次", "${ui.sessionCount}", Modifier.weight(1f))
-            StatCard("累计答题", "${ui.totalAnswered}", Modifier.weight(1f))
-            StatCard("平均正确率", "${(ui.accuracy * 100).toInt()}%", Modifier.weight(1f))
-        }
-
-
-        // P13：复习负荷预测——只读投影当前 SRS 排期，与设置页「一键分摊」形成决策闭环
-        if (ui.forecast != null) {
-            ui.heatmap?.let { hm ->
-                com.moyun.academy.ui.components.HeatmapCard(
-                    heatmap = hm,
-                    dailyGoal = ui.dailyGoal,
-                    todayAnswered = ui.todayAnswered
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "统计",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f).padding(horizontal = MSpace.sm.dp)
                 )
-                Spacer(Modifier.height(12.dp))
+                TopBarAction(Icons.Rounded.Refresh, "刷新") { vm.refresh() }
             }
-            com.moyun.academy.ui.components.ForecastCard(result = ui.forecast!!)
         }
-
-        // P14：学习诊断——真实逐题正确率，一键预填专练配置
-        if (ui.diagnosis != null) {
-            com.moyun.academy.ui.components.DiagnosisCard(
-                result = ui.diagnosis!!,
-                // 诊断卡的「按此建议专练」直达练习页；具体预填由练习页自己决定
-                onApply = { onOpenPractice() }
+        item {
+            PageHero(
+                title = "学习轨迹",
+                subtitle = "过去 · 现在 · 未来，都从真实作答里算",
+                stats = listOf(
+                    "${ui.sessionCount}" to "学习场次",
+                    "${ui.totalAnswered}" to "累计答题",
+                    "${(ui.accuracy * 100).toInt()}%" to "平均正确率"
+                )
             )
+            Spacer(Modifier.height(MSpace.lg.dp))
         }
 
-        // P15：研习台账——真实作答聚合成的连续天数与每日热力（设计方案承诺的「连续复习」底层能力）
-        if (ui.habit != null) {
-            com.moyun.academy.ui.components.HabitCard(result = ui.habit!!)
+        // ── 现在 ──
+        item {
+            SectionHeader("现在的负荷")
+            if (ui.forecast != null) {
+                FadeSlideIn {
+                    com.moyun.academy.ui.components.ForecastCard(result = ui.forecast!!)
+                }
+            } else {
+                GlassSurface(tier = GlassTier.card) {
+                    Text(
+                        "还没有排期数据",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = s.textTertiary,
+                        modifier = Modifier.padding(MSpace.lg.dp)
+                    )
+                }
+            }
         }
 
-        // P37：学习曲线——设计 19 ④ 承诺的统计页第三块，按周真实正确率而非掌握度快照
+        // ── 台账 ──
+        item {
+            SectionHeader("研习台账")
+            ui.heatmap?.let { hm ->
+                FadeSlideIn {
+                    com.moyun.academy.ui.components.HeatmapCard(
+                        heatmap = hm,
+                        dailyGoal = ui.dailyGoal,
+                        todayAnswered = ui.todayAnswered
+                    )
+                }
+            }
+            if (ui.habit != null) {
+                Spacer(Modifier.height(MSpace.md.dp))
+                FadeSlideIn {
+                    com.moyun.academy.ui.components.HabitCard(result = ui.habit!!)
+                }
+            }
+        }
+
+        // ── 诊断 ──
+        if (ui.diagnosis != null) {
+            item {
+                SectionHeader("学习诊断")
+                FadeSlideIn {
+                    com.moyun.academy.ui.components.DiagnosisCard(
+                        result = ui.diagnosis!!,
+                        onApply = { onOpenPractice() }
+                    )
+                }
+            }
+        }
+
+        // ── 曲线 ──
         if (ui.curve != null) {
-            com.moyun.academy.ui.components.LearningCurveCard(result = ui.curve!!)
-        }
-
-
-
-        Text("掌握度分布", style = MaterialTheme.typography.titleMedium)
-        val bucketTotal = ui.masteryBuckets.sumOf { it.count }.coerceAtLeast(1)
-        ui.masteryBuckets.forEach { b ->
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(b.label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                Text("${b.count} KP", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+            item {
+                SectionHeader("学习曲线")
+                FadeSlideIn {
+                    com.moyun.academy.ui.components.LearningCurveCard(result = ui.curve!!)
+                }
             }
-            LinearProgressIndicator(progress = { b.count.toFloat() / bucketTotal }, Modifier.fillMaxWidth())
         }
 
-        Text("领域平均掌握度", style = MaterialTheme.typography.titleMedium)
-        ui.domainMastery.forEach { d ->
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("${d.domain.label}", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                Text("${(d.avgMastery * 100).toInt()}%（${d.count} KP）", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+        // ── 掌握度分布 ──
+        item {
+            SectionHeader("掌握度分布")
+            GlassSurface(tier = GlassTier.card) {
+                val bucketTotal = ui.masteryBuckets.sumOf { it.count }.coerceAtLeast(1)
+                Column(Modifier.padding(MSpace.lg.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ui.masteryBuckets.forEach { b ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                b.label,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = s.textTertiary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                "${b.count} KP",
+                                style = MaterialTheme.typography.labelMedium.tabular,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { b.count.toFloat() / bucketTotal },
+                            modifier = Modifier.fillMaxWidth().height(4.dp),
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                        )
+                    }
+                }
             }
-            LinearProgressIndicator(progress = { d.avgMastery }, Modifier.fillMaxWidth())
         }
 
-    }
-}
-
-
-@Composable
-private fun StatCard(label: String, value: String, modifier: Modifier = Modifier) {
-    Card(modifier, shape = RoundedCornerShape(12.dp)) {
-        Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(value, color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(4.dp))
-            Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        // ── 领域均值 ──
+        item {
+            SectionHeader("领域平均掌握度")
+            GlassSurface(tier = GlassTier.card) {
+                Column(Modifier.padding(MSpace.lg.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ui.domainMastery.forEach { d ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                d.domain.label,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                "${(d.avgMastery * 100).toInt()}% · ${d.count} KP",
+                                style = MaterialTheme.typography.labelMedium.tabular,
+                                color = s.textTertiary
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { d.avgMastery },
+                            modifier = Modifier.fillMaxWidth().height(4.dp),
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                        )
+                    }
+                }
+            }
         }
     }
 }

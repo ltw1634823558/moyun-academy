@@ -38,4 +38,7 @@ class SubmitAnswerUseCase(private val engine: SessionEngine) {
     /** 超时未答，按答错记。 */
     fun timeout(state: StudySession): StudySession =
         engine.reduce(state, SessionEvent.Timeout)
+
+    /** 跳过当前题（判题沙箱不可用等「无法判定」的情况），不计入对错。 */
+    fun skip(state: StudySession): StudySession = engine.skip(state)
 }

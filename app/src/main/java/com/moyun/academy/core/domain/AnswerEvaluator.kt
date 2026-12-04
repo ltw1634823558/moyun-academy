@@ -89,19 +89,27 @@ object AnswerEvaluator {
         card.correctOptionIndexes.mapNotNull { card.options.getOrNull(it) }.joinToString(" / ")
             .ifBlank { card.options.firstOrNull().orEmpty() }
 
-    /** 标准化：全角转半角、统一小写、去掉空白与常见标点，避免「大小写/多打空格」被判错。 */
+    /**
+     * 标准化：全角数字/字母转半角、统一小写、去掉空白。
+     *
+     * 只做这三件事，**不再删标点**。旧实现会把 `+ - = < > ! ? * /` 一并删掉，于是：
+     *  - 错判对：「2i + 1」与「2i - 1」归一化后都是「2i1」；
+     *  - 永远判错：参考答案本身是 `<=`、`===` 这类纯符号时归一化成空串，
+     *    而判分要求非空（内容包曾为此被迫写「请用文字填写」绕开）。
+     * 全角标点保留原样，不参与删除。
+     */
     fun normalizeText(input: String): String {
         val halfWidth = buildString(input.length) {
             input.forEach { ch ->
                 when {
                     ch == '\u3000' -> append(' ')
-                    ch.code in 0xFF01..0xFF5E -> append((ch.code - 0xFEE0).toChar())
+                    ch.code in 0xFF10..0xFF19 || ch.code in 0xFF21..0xFF3A || ch.code in 0xFF41..0xFF5A ->
+                        append((ch.code - 0xFEE0).toChar())
                     else -> append(ch)
                 }
             }
         }
-        return halfWidth.lowercase()
-            .replace(Regex("[\\s`~!@#\$%^&*()_+\\-=\\[\\]{};':\",./<>?\\\\|，。、；：？！“”‘’（）《》【】·]"), "")
+        return halfWidth.lowercase().replace(Regex("\\s"), "")
     }
 
     /**

@@ -218,4 +218,22 @@ class AnswerEvaluatorTest {
         )
         assertThat(AnswerEvaluator.orderingTextOf(o)).isEqualTo("三 → 一 → 二")
     }
+
+    // ---- 回归：normalizeText 曾把运算符一起删掉 ----
+
+    @Test
+    fun `运算符参与判分 不同运算符不算同一个答案`() {
+        val c = card(CardType.FILL_BLANK, options = listOf("O(V + E)"), correct = listOf(0))
+        assertThat(AnswerEvaluator.evaluate(c, text = "O(V + E)").correct).isTrue()
+        assertThat(AnswerEvaluator.evaluate(c, text = "O(V+E)").correct).isTrue() // 空白不影响
+        // 旧实现会把 + 和 - 一起删掉，"O(V - E)" 也会被判对
+        assertThat(AnswerEvaluator.evaluate(c, text = "O(V - E)").correct).isFalse()
+    }
+
+    @Test
+    fun `参考答案是纯符号也能判分`() {
+        val c = card(CardType.CODE_OUTPUT, options = listOf("<="), correct = listOf(0))
+        assertThat(AnswerEvaluator.evaluate(c, text = "<=").correct).isTrue()
+        assertThat(AnswerEvaluator.evaluate(c, text = ">=").correct).isFalse()
+    }
 }
