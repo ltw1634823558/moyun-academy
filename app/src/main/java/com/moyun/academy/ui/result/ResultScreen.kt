@@ -97,7 +97,7 @@ fun ResultScreen(settle: SettleUi, onContinue: () -> Unit) {
             item {
                 GlassSurface(tier = GlassTier.card) {
                     Text(
-                        "练习模式：本场不计入复习排期与掌握度",
+                        "练习模式：本场计入掌握度与点亮，但不改变复习排期",
                         style = MaterialTheme.typography.bodySmall,
                         color = s.textTertiary,
                         modifier = Modifier.padding(MSpace.lg.dp)

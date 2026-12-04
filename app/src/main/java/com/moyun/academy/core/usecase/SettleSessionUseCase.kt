@@ -46,7 +46,9 @@ data class SettleOutcome(
  *
  * 回炉只改 dueAt，绝不碰 repetitions/intervalDays/ease/lapses：
  * 排期可以提前，学习历史不伪造。
- * 练习模式（practice=true）不写任何库。
+ *
+ * 练习模式（practice=true）：**记录作答与掌握度**（做题就算学习），但不改 SRS 排期、
+ * 不回炉——自测不干扰「明天该复习什么」的排期，只让进度与点亮动起来。
  */
 class SettleSessionUseCase(
     private val gameDao: GameDao,
@@ -64,8 +66,11 @@ class SettleSessionUseCase(
         val s = params.state
         val sessionId = "sess-${params.now}-${UUID.randomUUID().toString().take(8)}"
 
-        // 练习局不落库：不计 SRS、不写战绩、不加掌握度（自测即散）。
-        if (s.practice) return SettleOutcome(sessionId)
+        // 练习局：写作答明细 + 掌握度（做题即学习），但不改 SRS 排期、不回炉。
+        if (s.practice) {
+            database.withTransaction { settlePracticeLocked(s, sessionId, params.now) }
+            return SettleOutcome(sessionId)
+        }
 
         // ①~④ 圈进同一个事务：中途失败会留下「战绩已写、SRS/掌握度没写」的半截状态，
         // 诊断与排期互相矛盾，而用户看不到任何异常。withTransaction 保证全写或全不写。
@@ -81,17 +86,7 @@ class SettleSessionUseCase(
         now: Long
     ): RemediationResult {
         // ① 逐题明细落库（同一 sessionId 聚合成本场记录）
-        val answers = s.logs.mapIndexed { i, entry ->
-            BattleAnswerEntity(
-                id = 0,
-                battleId = sessionId,
-                cardId = entry.cardId,
-                correct = entry.correct,
-                costMs = entry.costMs,
-                grade = entry.grade,
-                answeredAt = now + i
-            )
-        }
+        val answers = buildAnswers(s, sessionId, now)
         if (answers.isNotEmpty()) gameDao.saveAnswers(answers)
 
         // ② SRS 更新（每题按 grade 重排）
@@ -118,8 +113,39 @@ class SettleSessionUseCase(
             )
         }
 
-        // ③ KP mastery 更新：按题型权重 + 高等级加成。
-        //    答错不直接降级（设计方案第 5 节「遗忘不直接降级」）；上限 1.0。
+        // ③ KP mastery 更新（与练习局共用同一套口径）
+        applyMastery(s)
+
+        // ④ 回炉补漏
+        return remediate(s, now)
+    }
+
+    /** 练习局：只写作答明细 + 掌握度，不碰 SRS 排期，也不回炉。 */
+    private suspend fun settlePracticeLocked(s: StudySession, sessionId: String, now: Long) {
+        val answers = buildAnswers(s, sessionId, now)
+        if (answers.isNotEmpty()) gameDao.saveAnswers(answers)
+        applyMastery(s)
+    }
+
+    /** 同一场次逐题明细；复习与练习共用，避免两套字段映射漂移。 */
+    private fun buildAnswers(s: StudySession, sessionId: String, now: Long): List<BattleAnswerEntity> =
+        s.logs.mapIndexed { i, entry ->
+            BattleAnswerEntity(
+                id = 0,
+                battleId = sessionId,
+                cardId = entry.cardId,
+                correct = entry.correct,
+                costMs = entry.costMs,
+                grade = entry.grade,
+                answeredAt = now + i
+            )
+        }
+
+    /**
+     * 答对提升对应 KP 掌握度：按题型权重 + 高等级加成；答错不降级（设计方案第 5 节），上限 1.0。
+     * 复习与练习共用——「做题即学习」，只是练习不改排期。
+     */
+    private suspend fun applyMastery(s: StudySession) {
         val correctCardIds = s.logs.filter { it.correct }.map { it.cardId }.distinct()
         correctCardIds.forEach { cardId ->
             val card = learningDao.card(cardId) ?: return@forEach
@@ -132,9 +158,6 @@ class SettleSessionUseCase(
             val newLevel = maxOf(kp.currentLevel, AbilityLevelRules.levelOf(after, kp.targetLevel))
             learningDao.updateKpProgress(kp.kpId, after, newLevel)
         }
-
-        // ④ 回炉补漏
-        return remediate(s, now)
     }
 
     /**

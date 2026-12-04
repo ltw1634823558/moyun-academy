@@ -360,7 +360,7 @@ class StudyViewModel @Inject constructor(
         if (next.isFinished) settle()
     }
 
-    /** 结算：写 SRS / 战绩 / 掌握度 / 回炉。练习局自动跳过落库。 */
+    /** 结算：复习局写 SRS / 战绩 / 掌握度 / 回炉；练习局写作战与掌握度、不动排期。 */
     private fun settle() {
         val state = _ui.value.session ?: return
         if (settling) return
