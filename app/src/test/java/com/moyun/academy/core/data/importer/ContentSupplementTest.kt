@@ -56,6 +56,7 @@ class ContentSupplementTest {
         override suspend fun kpsByDomain(prefix: String): List<KnowledgePointEntity> = emptyList()
         override suspend fun kp(id: String): KnowledgePointEntity? = existingKps[id]
         override suspend fun prereqsOf(kpId: String): List<String> = emptyList()
+        override suspend fun answeredKpIds(): List<String> = emptyList()
         override suspend fun cardsByKp(kpId: String): List<CardEntity> = emptyList()
         override suspend fun cardsInKps(kpIds: List<String>): List<CardEntity> = emptyList()
         override suspend fun cardsByIds(cardIds: List<String>): List<CardEntity> = emptyList()

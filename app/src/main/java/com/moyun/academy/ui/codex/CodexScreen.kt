@@ -47,7 +47,9 @@ data class CodexItem(
     val domain: Domain,
     val mastery: Float,
     val level: Int,
-    val cardCount: Int
+    val cardCount: Int,
+    /** 有真实作答即点亮（掌握度另算）。 */
+    val lit: Boolean = false
 )
 
 /** 领域收集统计。 */
@@ -118,7 +120,11 @@ class CodexViewModel @Inject constructor(
         viewModelScope.launch {
             val kps = learningDao.allKps()
             val cards = learningDao.allCards().groupBy { it.kpId }
-            val lit = kps.count { it.mastery >= 0.8f }
+            // 有作答即点亮（练习/自测不写 battle_answers，不会点亮）。
+            val answered = learningDao.answeredKpIds().toSet()
+            fun isLit(kpId: String, mastery: Float) =
+                kpId in answered || mastery >= com.moyun.academy.core.domain.KnowledgeGraphEngine.LIT_THRESHOLD
+            val lit = kps.count { isLit(it.kpId, it.mastery) }
 
             val domainStats = kps.groupBy { it.domainPath.take(2) }
                 .toList()
@@ -128,7 +134,7 @@ class CodexViewModel @Inject constructor(
                     CodexDomainStat(
                         domain = Domain.from(code),
                         total = list.size,
-                        lit = list.count { it.mastery >= 0.8f }
+                        lit = list.count { isLit(it.kpId, it.mastery) }
                     )
                 }
 
@@ -140,7 +146,8 @@ class CodexViewModel @Inject constructor(
                     domain = Domain.from(kp.domainPath.take(2)),
                     mastery = kp.mastery,
                     level = kp.currentLevel,
-                    cardCount = cards[kp.kpId]?.size ?: 0
+                    cardCount = cards[kp.kpId]?.size ?: 0,
+                    lit = isLit(kp.kpId, kp.mastery)
                 )
             }.sortedWith(compareBy({ it.domain.ordinal }, { it.kpId }))
 
@@ -153,6 +160,7 @@ class CodexViewModel @Inject constructor(
                         kpId = it.kpId,
                         title = it.title,
                         mastery = it.mastery,
+                        answered = it.kpId in answered,
                         prereqIds = prereqs[it.kpId].orEmpty()
                     )
                 }
@@ -334,10 +342,10 @@ fun CodexScreen(
                         )
                         Spacer(Modifier.weight(1f))
                         Text(
-                            stateLabel(item.mastery),
+                            stateLabel(item),
                             style = MaterialTheme.typography.labelSmall,
                             color = when {
-                                item.mastery >= 0.8f -> MaterialTheme.colorScheme.primary
+                                item.lit -> MaterialTheme.colorScheme.primary
                                 item.mastery > 0f -> MaterialTheme.colorScheme.tertiary
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                             }
@@ -394,10 +402,13 @@ fun CodexScreen(
     }
 }
 
-/** 三态语义（保留原技能树的「已点亮 / 可点亮 / 锁定」口径）。 */
-private fun stateLabel(mastery: Float): String = when {
-    mastery >= 0.8f -> "已点亮"
-    mastery > 0f -> "学习中"
+/**
+ * 三态语义：有作答即「已点亮」；答过但没点亮（理论上不会出现）或存在残留掌握度时显示「学习中」。
+ * 掌握度本身单独展示，不再承担「亮不亮」的判定。
+ */
+private fun stateLabel(item: CodexItem): String = when {
+    item.lit -> "已点亮"
+    item.mastery > 0f -> "学习中"
     else -> "未开始"
 }
 

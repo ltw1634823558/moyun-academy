@@ -8,7 +8,7 @@ import org.junit.Test
 class KnowledgeGraphEngineTest {
 
     private fun node(id: String, mastery: Float = 0f, vararg prereqs: String) =
-        GraphNode(id, "T-$id", mastery, prereqs.toList())
+        GraphNode(kpId = id, title = "T-$id", mastery = mastery, prereqIds = prereqs.toList())
 
     @Test
     fun `empty graph yields empty result`() {
@@ -189,11 +189,25 @@ class KnowledgeGraphEngineTest {
     @Test
     fun `lit threshold boundary`() {
         val r = KnowledgeGraphEngine.compute(
-            listOf(node("a", 0.8f), node("b", 0.79f))
+            listOf(node("a", 0.5f), node("b", 0.49f))
         )
         val stateOf = r.nodes.associate { it.kpId to it.state }
-        assertEquals(NodeState.LIT, stateOf["a"])       // 达到阈值即点亮
+        assertEquals(NodeState.LIT, stateOf["a"])       // 达到兜底阈值即点亮
         assertEquals(NodeState.READY, stateOf["b"])     // 略低于阈值，无前置→可点亮
+    }
+
+    @Test
+    fun `answered node is lit regardless of mastery`() {
+        // 有作答即点亮：掌握度 0 但答过题也算亮；前置亮则后继可点亮。
+        val r = KnowledgeGraphEngine.compute(
+            listOf(
+                node("a", 0f).copy(answered = true),
+                node("b", 0f, "a")
+            )
+        )
+        val stateOf = r.nodes.associate { it.kpId to it.state }
+        assertEquals(NodeState.LIT, stateOf["a"])
+        assertEquals(NodeState.READY, stateOf["b"])
     }
 
     @Test

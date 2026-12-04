@@ -50,8 +50,8 @@ class QuestionEngineTest {
     // TC-P1-02：前置 mastery < 0.8 不进入抽题池（解锁判定）
     @Test
     fun `TC-P1-02 前置掌握度不足则不解锁`() {
-        assertThat(engine.isUnlocked(listOf("A"), mapOf("A" to 0.79f))).isFalse()
-        assertThat(engine.isUnlocked(listOf("A"), mapOf("A" to 0.8f))).isTrue()
+        assertThat(engine.isUnlocked(listOf("A"), mapOf("A" to 0.49f))).isFalse()
+        assertThat(engine.isUnlocked(listOf("A"), mapOf("A" to 0.5f))).isTrue()
         assertThat(engine.isUnlocked(listOf("A", "B"), mapOf("A" to 0.9f, "B" to 0.81f))).isTrue()
         assertThat(engine.isUnlocked(emptyList(), emptyMap())).isTrue()
     }

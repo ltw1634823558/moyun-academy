@@ -182,6 +182,20 @@ interface LearningDao {
     suspend fun recentAnswersWithKp(limit: Int = 5000): List<KpAnswerRow>
 
     /**
+     * 有真实作答的知识点集合（「有作答即点亮」的唯一数据源）。
+     *
+     * 只读 `battle_answers`：练习/自测不写这张表，所以刷自测不会点亮知识点，
+     * 与「练习不计掌握度」的设计底线一致。
+     */
+    @Query(
+        """
+        SELECT DISTINCT c.kpId FROM battle_answers ba
+        INNER JOIN cards c ON c.cardId = ba.cardId
+        """
+    )
+    suspend fun answeredKpIds(): List<String>
+
+    /**
      * P26：每个知识点已发布卡的「题型 + 难度」（等级由此推导）。
      *
      * 取代 P25 的 `publishedCardCounts()`：检定要按能力等级出题，光有卡数不够，

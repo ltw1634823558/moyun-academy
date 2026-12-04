@@ -37,10 +37,11 @@ class CatalogTreeTest {
     }
 
     @Test
-    fun `掌握度达阈值才算点亮`() {
+    fun `历史数据按兜底阈值点亮`() {
+        // 目录的 lit 由 ViewModel 按「有作答即亮」计算；这里只验证兜底阈值的聚合口径。
         val kps = listOf(
-            kp("D1.1.1.001", mastery = 0.79f),
-            kp("D1.1.1.002", mastery = 0.80f),
+            kp("D1.1.1.001", mastery = 0.49f),
+            kp("D1.1.1.002", mastery = 0.50f),
             kp("D1.1.1.003", mastery = 0.95f)
         )
         val chapter = CatalogTree.build(kps).single().chapters.single()

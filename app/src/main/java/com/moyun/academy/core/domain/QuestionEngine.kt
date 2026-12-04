@@ -9,7 +9,7 @@ import com.moyun.academy.core.model.SrsState
 /**
  * 出题引擎（设计方案 17.4，纯 Kotlin，无 Android 依赖）：
  *  1. validateDAG：拓扑排序环检测，入库前调用（TC-P1-01）。
- *  2. isUnlocked：所有前置 mastery 达阈值才解锁（TC-P1-02）。
+ *  2. isUnlocked：所有前置 mastery 达阈值（0.5）才解锁（TC-P1-02）；点亮口径见 KnowledgeGraphEngine。
  *  3. pickDueCards：到期 + 解锁 + 宿敌(lapses 高)优先（TC-P1-05），limit 边界。
  *  4. recommendNext：按后继 KP 推荐。
  *
@@ -186,7 +186,7 @@ class QuestionEngine(private val config: QuestionConfig = QuestionConfig.Default
 }
 
 data class QuestionConfig(
-    val unlockMasteryThreshold: Float = 0.8f,
+    val unlockMasteryThreshold: Float = 0.5f,
     val defaultDueLimit: Int = 20
 ) {
     companion object { val Default = QuestionConfig() }

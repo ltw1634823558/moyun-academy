@@ -73,6 +73,8 @@ class HomeViewModel @Inject constructor(
             val kps = learningDao.allKps()
             val due = runCatching { learningDao.dueCount(now) }.getOrDefault(0)
             val cards = runCatching { learningDao.allCards() }.getOrDefault(emptyList())
+            // 有真实作答即点亮；掌握度单独展示。
+            val answered = runCatching { learningDao.answeredKpIds() }.getOrDefault(emptyList()).toSet()
 
             // 今日作答：本地日 00:00 起
             val dayStart = localDayStart(now)
@@ -87,7 +89,9 @@ class HomeViewModel @Inject constructor(
                     DomainProgress(
                         domain = Domain.from(code),
                         total = list.size,
-                        mastered = list.count { it.mastery >= 0.8f }
+                        mastered = list.count {
+                            it.kpId in answered || it.mastery >= com.moyun.academy.core.domain.KnowledgeGraphEngine.LIT_THRESHOLD
+                        }
                     )
                 }
 
@@ -95,7 +99,9 @@ class HomeViewModel @Inject constructor(
                 loading = false,
                 dueCount = due,
                 totalKp = kps.size,
-                masteredKp = kps.count { it.mastery >= 0.8f },
+                masteredKp = kps.count {
+                    it.kpId in answered || it.mastery >= com.moyun.academy.core.domain.KnowledgeGraphEngine.LIT_THRESHOLD
+                },
                 totalCards = cards.size,
                 todayAnswered = today.size,
                 todayCorrect = today.count { it.correct },

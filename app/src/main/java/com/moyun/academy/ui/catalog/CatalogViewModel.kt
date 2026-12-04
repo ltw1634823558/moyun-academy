@@ -81,6 +81,8 @@ class CatalogViewModel @Inject constructor(
         viewModelScope.launch {
             val kps = learningDao.allKps()
             val cards = learningDao.allCards().groupBy { it.kpId }
+            // 点亮口径：有过真实作答即点亮（掌握度另算）；没有作答记录的历史数据按阈值兜底。
+            val answered = learningDao.answeredKpIds().toSet()
             val items = kps.map {
                 CatalogKp(
                     kpId = it.kpId,
@@ -88,7 +90,7 @@ class CatalogViewModel @Inject constructor(
                     mastery = it.mastery,
                     level = it.currentLevel,
                     cardCount = cards[it.kpId]?.size ?: 0,
-                    lit = it.mastery >= CatalogTree.LIT_THRESHOLD
+                    lit = it.kpId in answered || it.mastery >= CatalogTree.LIT_THRESHOLD
                 )
             }
             val tree = CatalogTree.build(items) { chapter -> chapterLabels.labelOf(chapter) }

@@ -25,7 +25,7 @@ data class CatalogKp(
     val mastery: Float,
     val level: Int,
     val cardCount: Int,
-    /** 是否已点亮（掌握度达阈值）。 */
+    /** 是否已点亮（有真实作答；历史数据按掌握度阈值兜底）。 */
     val lit: Boolean
 )
 
@@ -73,8 +73,8 @@ sealed interface CatalogScope {
 
 object CatalogTree {
 
-    /** 点亮阈值，与全项目口径一致（KnowledgeGraphEngine / HomeViewModel / Codex）。 */
-    const val LIT_THRESHOLD = 0.8f
+    /** 历史数据兜底阈值（与 KnowledgeGraphEngine 同口径）：有作答即亮，掌握度另算。 */
+    const val LIT_THRESHOLD = 0.5f
 
     /** 章号：kp_id 前两段（D1.4.002.001 → D1.4）。 */
     fun chapterOf(kpId: String): String =

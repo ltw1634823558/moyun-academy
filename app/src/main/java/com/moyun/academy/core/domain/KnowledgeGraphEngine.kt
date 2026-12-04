@@ -5,13 +5,14 @@ package com.moyun.academy.core.domain
  *
  * 把 KP 前置依赖 DAG 转成「分层布局 + 三态节点 + 建议先学」的图谱数据，供 UI 绘制技能树：
  *  - 分层：layer = 最长前置路径深度（根节点 0），同层节点可横向排列、层间画前置→后继连线；
- *  - 三态：LIT（已点亮，mastery ≥ 阈值）/ READY（可点亮，前置全亮）/ LOCKED（锁定，有前置未亮）；
+ *  - 三态：LIT（已点亮：有真实作答，或 mastery ≥ 阈值）/ READY（可点亮，前置全亮）/ LOCKED（锁定，有前置未亮）；
  *  - 建议先学：锁定节点回溯到「当前就能学」的前置（其前置已全亮），让跨级挑战有可行动的提示。
  *
  * 设计原则：
  *  - 纯 Kotlin，零 Android / 零时区 / 不写库，同一输入恒同输出（含乱序输入）；
  *  - 脏数据容错：环、自环、悬空前置引用均安全回退，不抛异常；
- *  - 阈值默认 0.8（与 CodexViewModel / RealmEngine / GetRealmUseCase 的点亮口径一致）。
+ *  - 点亮口径（2026-12 调整）：**有过真实作答即点亮**，掌握度只作为展示与「已掌握」参考；
+ *    阈值 0.5 仅用于没有作答记录的历史数据兜底（与目录 / 主页 / 图鉴同一口径）。
  */
 
 /** 图谱输入节点；prereqIds 可含悬空引用（悬空前置按忽略处理，不参与分层与判定）。 */
@@ -19,12 +20,14 @@ data class GraphNode(
     val kpId: String,
     val title: String,
     val mastery: Float,
+    /** 是否有过真实作答（练习/自测不计）。有作答即点亮，掌握度另算。 */
+    val answered: Boolean = false,
     val prereqIds: List<String> = emptyList()
 )
 
 /** 节点三态（设计方案 20.4：已点亮/可点亮/锁定）。 */
 enum class NodeState {
-    /** 已点亮：mastery ≥ 阈值。 */
+    /** 已点亮：有过真实作答；无作答记录时 mastery ≥ 阈值（历史数据兜底）。 */
     LIT,
     /** 可点亮：尚未达标，但全部前置已点亮，现在就能学。 */
     READY,
@@ -64,7 +67,8 @@ data class GraphResult(
 
 object KnowledgeGraphEngine {
 
-    const val LIT_THRESHOLD: Float = 0.8f
+    /** 历史数据兜底阈值：没有 battle_answers 时，掌握度达到该值也算点亮。 */
+    const val LIT_THRESHOLD: Float = 0.5f
 
     /**
      * 计算图谱布局与状态。
@@ -99,11 +103,16 @@ object KnowledgeGraphEngine {
             return base
         }
 
+        // 点亮集合只算一次：有作答 → 亮；没有作答记录的历史数据再看掌握度兜底。
+        val litIds = byId.values
+            .filter { it.answered || it.mastery >= litThreshold }
+            .mapTo(HashSet()) { it.kpId }
+
         val placed = byId.keys.sorted().map { id ->
             val n = byId.getValue(id)
             val state = when {
-                n.mastery >= litThreshold -> NodeState.LIT
-                livePrereqs[id].orEmpty().all { (byId[it]?.mastery ?: 0f) >= litThreshold } -> NodeState.READY
+                id in litIds -> NodeState.LIT
+                livePrereqs[id].orEmpty().all { it in litIds } -> NodeState.READY
                 else -> NodeState.LOCKED
             }
             PlacedNode(
@@ -113,7 +122,7 @@ object KnowledgeGraphEngine {
                 layer = layerOf(id),
                 state = state,
                 prereqIds = n.prereqIds,
-                suggestFirst = if (state == NodeState.LOCKED) suggestFirst(id, byId, livePrereqs, litThreshold) else emptyList()
+                suggestFirst = if (state == NodeState.LOCKED) suggestFirst(id, byId, livePrereqs, litIds) else emptyList()
             )
         }
 
@@ -140,17 +149,17 @@ object KnowledgeGraphEngine {
         id: String,
         byId: Map<String, GraphNode>,
         livePrereqs: Map<String, List<String>>,
-        litThreshold: Float
+        litIds: Set<String>
     ): List<String> {
         val actionable = LinkedHashSet<String>()
         val visited = HashSet<String>()
-        val queue = ArrayDeque(livePrereqs[id].orEmpty().filter { (byId[it]?.mastery ?: 0f) < litThreshold })
+        val queue = ArrayDeque(livePrereqs[id].orEmpty().filter { it !in litIds })
         while (queue.isNotEmpty()) {
             val cur = queue.removeFirst()
             if (!visited.add(cur)) continue
             val node = byId[cur] ?: continue
             val prereqs = livePrereqs[cur].orEmpty()
-            val unlit = prereqs.filter { (byId[it]?.mastery ?: 0f) < litThreshold }
+            val unlit = prereqs.filter { it !in litIds }
             if (unlit.isEmpty()) {
                 actionable += cur // 前置已全亮（或无前置）→ 现在就能学
             } else {
@@ -160,7 +169,7 @@ object KnowledgeGraphEngine {
         if (actionable.isNotEmpty()) return actionable.sorted()
         // 兜底：直接未点亮前置（即便也被锁，仍给出可读提示而非空列表）
         return livePrereqs[id].orEmpty()
-            .filter { (byId[it]?.mastery ?: 0f) < litThreshold }
+            .filter { it !in litIds }
             .sorted()
     }
 }
