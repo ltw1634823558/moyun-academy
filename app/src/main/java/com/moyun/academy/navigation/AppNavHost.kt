@@ -230,8 +230,10 @@ fun AppNavHost() {
             composable(Routes.CATALOG) {
                 CatalogScreen(
                     onPracticeKpIds = { kpIds, label ->
+                        // 目录里的「测验」是学习闭环的一部分：页面承诺更新掌握度与排期，
+                        // 因此必须走真实结算；专项练习 / 卡组才是自测（practice=true）。
                         studyIntent = StudyIntent(
-                            practice = true,
+                            practice = false,
                             strategy = StartSessionUseCase.PickStrategy.DECK,
                             deckKpIds = kpIds,
                             limit = minOf(kpIds.size * 2, 30),
@@ -351,8 +353,10 @@ fun AppNavHost() {
                     kpId = kpId,
                     kpTitle = title,
                     onQuiz = { id, t ->
+                        // 讲解页底部写明「测验后会更新掌握度与复习排期」——必须是真实结算，
+                        // 否则学完一个知识点，掌握度与已点亮永远是 0（真机反馈）。
                         studyIntent = StudyIntent(
-                            practice = true,
+                            practice = false,
                             strategy = StartSessionUseCase.PickStrategy.DECK,
                             deckKpIds = listOf(id),
                             limit = 10,
