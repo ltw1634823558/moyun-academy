@@ -13,8 +13,8 @@
 | 测试 | 427 条 JVM 单测（`core/domain` 纯函数层 + 主题对比度守卫，无 Android 依赖） |
 
 > **历史说明**：本项目曾是「学科拟人 + 抽卡回合制」游戏，于 `341e895` 裁剪为纯学习 APP，
-> 战斗/抽卡/养成/闯关等模块已全部删除。重构前的文档见 `docs/archive/pre-refactor/`，
-> **不要**按那些文档改代码或验收。
+> 战斗/抽卡/养成/闯关等模块已全部删除，重构前的游戏版文档已从仓库移除
+> （需要追溯时看 `341e895` 之前的 git 历史）。**不要**按旧文档改代码或验收。
 
 ## 它做什么
 
@@ -81,7 +81,7 @@ app/src/main/java/com/moyun/academy/
 └── di/             Hilt 模块
 app/src/main/assets/content/   102 个内容包（JSON，schema_version=1）
 tools/                         内容生成/体检脚本 + 本地模拟网关（开发用，不随包发布）
-docs/                          当前架构 + 重构前归档
+docs/                          讲义精写执行计划（仓库唯一保留文档）
 ```
 
 ## 构建与安装
@@ -141,7 +141,7 @@ adb exec-out "run-as com.moyun.academy cat databases/moyun.db" > /tmp/m.db   # �
 内容包是 `assets/content/*.json`，`BootstrapUseCase.SHIPPED_PACKAGES` 必须与目录一一对应
 （有测试守着）。新增内容必须过 `ContentValidator` + `ContentLibraryGateTest` 闸门。
 
-**禁止模板批量生成题目**。`tools/gen_types_supp.py` 曾用模板套壳产出 1779 张题
+**禁止模板批量生成题目**。早期模板生成器（已删除）曾用模板套壳产出 1779 张题
 （正确项就是 KP 的 statement 原文、干扰项是「X 在所有场景下都是最优选择」这类废话），
 真机上一眼可辨，已整体移除。补题只能：人工编写，或 AI 出题 + 结构闸门 + 人工抽检。
 
@@ -155,9 +155,5 @@ adb exec-out "run-as com.moyun.academy cat databases/moyun.db" > /tmp/m.db   # �
 
 ## 文档
 
-- `docs/当前架构.md` — **当前实现的准确描述**（分层、引擎、数据、内容、测试）
-- `docs/refactor/裁剪重构计划.md` — 本次裁剪的取舍依据
-- `docs/archive/pre-refactor/` — 重构前的游戏版文档（**已失效，仅供追溯**）
-- `docs/UI设计规范.md` — 雾蓝玻璃设计系统（色板/间距/组件/骨架/文案）
 - `docs/讲义精写执行计划.md` — 讲义精写的唯一操作手册
-- `docs/P0实施说明.md` / `P1实施说明.md` — 仅剩这两份与当前内容相关
+- 其余说明以本 README 与代码为准；历史文档已从仓库移除，可回溯 git 历史
