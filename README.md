@@ -1,159 +1,222 @@
-# 墨韵学习（Moyun Academy）
+# 墨韵学习 · Moyun Academy
 
-> 单机 Android 学习 APP：**答题即复习**。答对/答错决定这张卡下次什么时候出现（SM-2 简化排期），
-> 掌握度按题型权重累积。无账号、无云同步、无网络请求。
+<p>
+  <img alt="Platform" src="https://img.shields.io/badge/Android-8.0%2B%20(API%2026)-3DDC84?logo=android&logoColor=white&style=flat-square">
+  <img alt="Kotlin" src="https://img.shields.io/badge/Kotlin-2.0.21-7F52FF?logo=kotlin&logoColor=white&style=flat-square">
+  <img alt="Compose" src="https://img.shields.io/badge/Compose%20M3-BOM%202024.12-4285F4?logo=jetpackcompose&logoColor=white&style=flat-square">
+  <img alt="Room" src="https://img.shields.io/badge/Room-v10-003B57?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/JVM%20tests-427%20passed-brightgreen?style=flat-square">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.1.0--P0-blue?style=flat-square">
+</p>
 
-| 项 | 内容 |
-|---|---|
-| 包名 | `com.moyun.academy` |
-| 技术栈 | Kotlin + Jetpack Compose(M3) + MVVM + Hilt + Room + Coroutines/Flow |
-| 最低版本 | minSdk 26 / targetSdk 35 |
-| 数据库 | Room **v10**，11 张表，禁止破坏性重建 |
-| 内容 | **102 包 / 1246 知识点 / 3738 张卡**，八领域全覆盖 |
-| 测试 | 427 条 JVM 单测（`core/domain` 纯函数层 + 主题对比度守卫，无 Android 依赖） |
+**单机、离线、答题即复习的 Android 学习应用。** 把 1246 个知识点拆成 3738 张卡，按遗忘曲线安排每天该复习什么；答错自动进错题本，答对后推间隔。无账号、无云同步、无广告。
 
-> **历史说明**：本项目曾是「学科拟人 + 抽卡回合制」游戏，于 `341e895` 裁剪为纯学习 APP，
-> 战斗/抽卡/养成/闯关等模块已全部删除，重构前的游戏版文档已从仓库移除
-> （需要追溯时看 `341e895` 之前的 git 历史）。**不要**按旧文档改代码或验收。
+<p>
+  <img src=".github/assets/screens/home.png" width="215" alt="首页">
+  <img src=".github/assets/screens/stats.png" width="215" alt="统计">
+  <img src=".github/assets/screens/learn.png" width="215" alt="讲解">
+  <img src=".github/assets/screens/wrongbook.png" width="215" alt="错题详情（深色）">
+</p>
 
-## 它做什么
+## 简介
 
-一个只做一件事的刷题工具：把 1246 个知识点拆成 3738 张卡，按遗忘曲线安排每天该复习哪些，
-答错的自动进错题本、答对的后推间隔。首页只回答一个问题——**今天该学什么**。
+墨韵学习只做一件事：**让你每天知道该学什么，并且真的记住**。
+
+- 打开首页只回答一个问题——今天该复习哪些卡；
+- 做完一局立刻结算：掌握度、正确率、下次复习时间；
+- 学不动的时候可以看讲解、按领域专项练习、攒自己的卡组；
+- 所有数据留在本机，换机靠备份文件。
+
+## 功能
 
 ### 学习闭环
 
-- **到期优先出题**：`SrsScheduler` 按 `dueDate` 取卡，不足时用「最久未复习的已解锁卡」补位，
-  保证每天都有东西可学，同时不越过前置解锁闸门
-- **十种题型**：单选 / 多选 / 判断 / 填空 / 匹配 / 排序 / 代码填空 / 代码输出 / 情景 / 代码实现
-- **判分与掌握度**：`AnswerEvaluator` 按题型判分；答对涨掌握度（选择题 0.04 ~ 情景 0.07，
-  答对不低于当前等级的题额外 +0.02，单次封顶 0.10），答错只影响排期不扣掌握度
-- **回炉补漏**：答错且前置知识点薄弱 → 自动把前置卡提前加入复习（只改 `dueDate`，
-  不伪造 `repetitions` / `interval` / `ease` / `lapses`）
-- **练习与复习严格分开**：专项练习/卡组/讲解页测验是**自测**（`practice=true`），
-  结算不写 `battle_answers` / `srs_states` / 掌握度；错题本重练走真实复习
+- **到期优先**：`SrsScheduler` 按 `dueDate` 取卡；不足时用「最久未复习的已解锁卡」补位，不越过前置解锁闸门。
+- **十种题型**：单选、多选、判断、填空、匹配、排序、代码填空、代码输出、情景、代码实现。
+- **判分与掌握度**：`AnswerEvaluator` 按题型判分；答对涨掌握度（选择题 0.04 ~ 情景 0.07，答对不低于当前等级的题额外 +0.02，单次封顶 0.10），答错只影响排期、不扣掌握度。
+- **回炉补漏**：答错且前置知识点薄弱时，把前置卡提前加入复习（只改 `dueDate`，不伪造 `repetitions`/`interval`/`ease`/`lapses`）。
+- **练习与复习严格分开**：专项练习 / 卡组 / 讲解页测验是自测（`practice=true`），结算不写 `battle_answers`、`srs_states` 和掌握度；错题本重练走真实复习。
 
-### 目录与讲解
+### 内容与浏览
 
-- **三级浏览**：8 个大目录 → 102 个小目录 → 知识点，任意一级都能直接开练
-- **职业路径**：按岗位方向组织的跨目录路线（前端 / 后端 / DevOps / 数据科学 / AI 工程）
-- **讲解页**：概念 + 知识要点 + 「开始测验」，先学再测
-- **技能树图谱**：DAG 分层布局 + 三态节点（已点亮 / 可点亮 / 锁定），锁定节点给「建议先学」；
-  章号按**数值**排序（`D2.10` 不会排在 `D2.2` 前）
+- **三级目录**：8 个大目录 → 102 个小目录 → 知识点，任意一级都能直接开练；支持全局搜索。
+- **职业路径**：前端 / 后端 / DevOps / 数据科学 / AI 工程五条跨目录路线。
+- **讲解页**：概念、分节目录、要点速记、代码块（行号 + 高亮 + 复制 + 折叠），底部直达测验。
+- **技能树图谱**：DAG 分层布局，三态节点（已点亮 / 可点亮 / 锁定），锁定节点给「建议先学」；章号按数值排序（`D2.10` 不排在 `D2.2` 前）。
+- **图鉴**：按领域看收集进度，点亮状态与讲解、测验互通。
 
-### 统计
+### 错题本
 
-- **复习负荷预测**：未来 7 日到期投影（逾期 / 今日 / 峰值），超载时引导去设置页「一键分摊」
-- **学习诊断**：基于 `battle_answers` 的真实逐题正确率，给出薄弱领域与题型；样本 <3 不下结论
-- **研习台账**：跨天连续天数 + 12 周打卡热力图（纯派生不入库）
-- **学习曲线**：按自然周正确率折线；空白周留空不当 0%、样本不足不判趋势
+- **自动收集**：`srs_states.lapses > 0` 的卡自动进入；**手动钉住**的题答对也保留。
+- **单题详情**：点开任一题可看题干、参考答案、解析，以及**知识点出处**（编号 + 标题 + 掌握度 + 等级）。
+- **一键回溯**：详情里的「去复习这个知识点」直接跳到讲解页，先学再测；也支持「重练这题」和移出。
 
-### 数据
+### 统计与反馈
 
-- **备份导出/恢复**：导出到任意文件位置（系统文件选择器），可换机带走；
-  恢复前先给摘要（导出时间 / 知识点数 / 排期数 / 作答数 / 卡组数），确认后才覆盖
-- **一键分摊**：把逾期卡摊到未来 7 天，缓解负荷峰值
-- **清空进度**：重置掌握度与排期、清空作答与卡组（题库内容不删）
+- **复习负荷预测**：未来 7 日到期投影（逾期 / 今日 / 峰值），超载时引导去设置页「一键分摊」。
+- **学习诊断**：基于 `battle_answers` 的逐题正确率，给出薄弱领域与题型；样本不足不下结论。
+- **学习台账**：跨天连续天数 + 12 周打卡热力图（纯派生、不入库）。
+- **学习曲线**：按自然周正确率折线；空白周留空，样本不足不判趋势。
+- **结算页**：正确率、用时、逐题对错与正确答案。
 
-## 目录结构
+### 数据与外观
 
+- **备份导出 / 恢复**：走系统文件选择器导出到任意位置；恢复前先展示摘要（导出时间 / 知识点数 / 排期数 / 作答数 / 卡组数），确认后合并覆盖。
+- **一键分摊**：把逾期卡摊到未来 7 天，缓解负荷峰值。
+- **清空进度**：重置掌握度与排期、清空作答与卡组（题库内容不删）。
+- **外观三档**：浅色 / 深色 / 跟随系统；深色按 WCAG 对比度校正（正文对卡片 ≥ 7:1），并带对比度单测守卫。
+- **阅读设置**：字号 90% / 100% / 115% / 130%、减少动效；每日答题目标与复习提醒时间可调。
+
+## 技术栈
+
+| 层 | 选型 |
+|---|---|
+| 语言 | Kotlin 2.0.21 |
+| UI | Jetpack Compose（Material 3，BOM 2024.12.01）+ Navigation Compose |
+| 架构 | MVVM + 单向数据流（StateFlow） |
+| DI | Hilt 2.51.1（KSP） |
+| 持久化 | Room 2.6.1（v10，9 条手写 Migration） |
+| 序列化 | kotlinx.serialization 1.7.3 |
+| 异步 | Coroutines / Flow 1.9.0 |
+| 后台 | WorkManager 2.9.1（复习提醒） |
+| 构建 | AGP 8.13.2 · Gradle 8.13 · JDK 17 · minSdk 26 / target 35 |
+
+## 架构
+
+```mermaid
+flowchart LR
+  UI[Compose UI<br/>screens · components · theme] --> VM[ViewModel<br/>StateFlow 意图]
+  VM --> UC[UseCase<br/>开始/提交/结算/备份]
+  UC --> Engine[core/domain<br/>纯 Kotlin 引擎]
+  UC --> Repo[core/data<br/>Repository · Room · Importer]
+  Repo --> DB[(Room v10<br/>11 张表)]
+  Repo --> Store[SessionStore<br/>PrefsStore]
 ```
-app/src/main/java/com/moyun/academy/
-├── core/model/     领域模型（StudySession / Card / SrsState / Common）
-├── core/domain/    纯 Kotlin 引擎（无 Android 依赖，全部可 JVM 单测）：
-│                   SessionEngine（会话状态机）/ QuestionEngine（取卡策略）/
-│                   SrsScheduler（SM-2 排期）/ AnswerEvaluator（十题型判分）/
-│                   AbilityLevel + MasteryRules（等级与掌握度权重）/ DeckRules（卡组）/
-│                   ForecastEngine（负荷预测）/ DiagnosisEngine（诊断）/
-│                   HabitEngine + StudyHeatmap（台账）/ LearningCurveEngine（曲线）/
-│                   KnowledgeGraphEngine + KnowledgeGraphLabels（技能树）/
-│                   CatalogTree + ChapterOrdering（目录树与章序）/
-│                   RemediationEngine（回炉补漏）/ DomainGrouping / CodeJudge / BalanceConfig
-├── core/data/      Room（DAO / Entity / 9 条 Migration）、内容导入器与校验器、
-│                   SessionStore（会话持久化 + 意图指纹）、备份容器、PrefsStore、刷新信号
-├── core/usecase/   StartSession / SubmitAnswer / SettleSession / DeckUseCase /
-│                   BackupUseCase / RescheduleUseCase / ResetProgressUseCase /
-│                   WrongBookUseCase / GetForecast / GetDiagnosis / GetHabit / GetLearningCurve
-├── core/notify/    复习提醒（WorkManager）
-├── navigation/     AppNavHost（4 Tab + 8 子路由）+ 图标
-├── ui/             home / catalog / learn / study / result / practice / wrongbook /
-│                   codex / graph / deck / stats / settings / components / theme
-└── di/             Hilt 模块
-app/src/main/assets/content/   102 个内容包（JSON，schema_version=1）
-tools/                         内容生成/体检脚本 + 本地模拟网关（开发用，不随包发布）
-docs/                          讲义精写执行计划（仓库唯一保留文档）
-```
 
-## 构建与安装
+设计约束：
+
+- `core/domain` **不依赖 Android**，全部可 JVM 单测；UI 只订阅状态、发意图；
+- 结算在 `database.withTransaction { }` 内完成，避免「排期写了一半」；
+- 会话快照落在 `SessionStore`，进程被杀后可恢复，但已结算的快照不会重复提交；
+- 内容包导入是原子的：任何一包失败整体回滚，并在设置页给出可读原因。
+
+## 快速开始
+
+### 环境要求
+
+- Android Studio（含 JBR 17）或 JDK 17
+- Android SDK Platform 35 + Build Tools
+- 真机 / 模拟器 Android 8.0（API 26）以上
+
+### 构建与安装
 
 ```bash
 # 调试包
 ./gradlew assembleDebug
 adb install --no-streaming -r app/build/outputs/apk/debug/app-debug.apk
+
+# 自签 Release（需 keystore.properties，见下）
+./gradlew assembleRelease
+adb install --no-streaming app/build/outputs/apk/release/app-release.apk
 ```
 
-> **MIUI 注意**：只拦流式安装，必须加 `--no-streaming`，否则报安装失败。
+> **MIUI / HyperOS**：安装必须加 `--no-streaming`，否则会被系统拦截。
+>
+> **签名**：Release 与 Debug 使用不同签名，互相覆盖安装前需先卸载（会清空本地数据，**先导出备份**）。
 
-本机 JDK 走 Android Studio 自带 JBR：
+首次签名（只需一次）：
+
+```powershell
+tools/setup-signing.ps1   # 生成 keystore/ 与 keystore.properties（均已 gitignore）
+```
+
+Windows 下若 `JAVA_HOME` 未配置，可临时指定 Android Studio 自带 JBR：
 
 ```bash
-export JAVA_HOME="/d/Android/Android Studio/jbr"
+export JAVA_HOME="/c/Users/<you>/.jdks/jbr-21"
 export PATH="$JAVA_HOME/bin:$PATH"
 ```
 
-### 自签 release
-
-```bash
-tools/setup-signing.ps1      # 首次一次，生成 keystore + keystore.properties（已 gitignore）
-./gradlew assembleRelease    # → app/build/outputs/apk/release/app-release.apk
-```
-
-release 与 debug 签名不同，互相覆盖安装需先卸载（会清空本地数据，**先导出备份**）。
-
-## 测试
+## 测试与质量
 
 ```bash
 ./gradlew testDebugUnitTest        # 427 条 JVM 单测
-python -m unittest discover -s tools -p 'test_scrape_official_docs.py'
-node tools/verify-code-cards.mjs   # 代码题内容闸门：参考解必须解得出自己的用例
+./gradlew :app:lintDebug           # Android Lint
+./gradlew assembleDebug            # 编译 + 打包
+
+python tools/audit_lessons.py --gate   # 讲义结构与 3738 张卡的内容闸门
+node tools/verify-code-cards.mjs       # 代码题：参考解必须解得出自己的用例
 ```
 
-覆盖：会话状态机、取卡策略、SRS 排期、十题型判分、能力等级与掌握度权重、卡组规则、
-负荷预测、诊断、台账、学习曲线、技能树布局与章序、内容包校验（题干全库不重复 /
-配对排序合法性 / 每 KP ≥3 卡 / assets ↔ 随包清单一一对应）、备份往返、内容导入原子性与回滚。
+覆盖范围：会话状态机、取卡策略、SRS 排期、十题型判分、能力等级与掌握度权重、卡组规则、负荷预测、诊断、台账、学习曲线、技能树布局与章序、内容包校验（题干全库不重复 / 配对排序合法性 / 每 KP ≥ 3 卡 / assets 与随包清单一一对应）、备份往返、内容导入原子性与回滚、主题对比度。
 
-**设备端 instrumentation 用例当前不存在**（`app/src/androidTest` 在重构中移除）。
-真机验证靠人工走查 + `adb` 驱动核对落库：
+> 设备端 instrumentation 用例当前不随仓库提供；真机验证以人工走查 + `adb` 落库核对为主。
 
-```bash
-adb exec-out "run-as com.moyun.academy cat databases/moyun.db" > /tmp/m.db   # 连同 -wal 一起拉
+## 内容生产
+
+- 内容包位于 `app/src/main/assets/content/`（102 个 JSON，`schema_version=1`），`BootstrapUseCase.SHIPPED_PACKAGES` 必须与目录一一对应（有测试守着）。
+- 讲义与动画的内容源在 `tools/lessons/`、`tools/visuals/`，由 `merge_lessons.py` / `merge_visuals.py` 合并进 assets。
+- 新增内容必须通过 `ContentValidator`、`ContentLibraryGateTest` 与上面的两个内容闸门。
+- **禁止模板批量生成题目**：正确项不能是 KP statement 原文，干扰项不能是「X 在所有场景下都是最优选择」这类废话；补题只能人工编写，或 AI 出题 + 结构闸门 + 人工抽检。
+- 撰写规范与操作手册见 [docs/讲义精写执行计划.md](docs/讲义精写执行计划.md)。
+
+## 数据与迁移
+
+- 数据库 `moyun.db`，Room **v10**、11 张表；版本变更必须写 `Migration` + 迁移测试，禁止破坏性重建。
+- 备份包含掌握度、排期、作答记录、卡组与手动错题；恢复是**合并覆盖**语义：不删备份之后新增的本地记录，同名进度被备份覆盖。
+- 卸载即丢全部数据；建议定期在 设置 → 数据 中导出备份。
+
+## 项目结构
+
+```text
+app/src/main/java/com/moyun/academy/
+├── core/model/      领域模型（StudySession / Card / SrsState / Common）
+├── core/domain/     纯 Kotlin 引擎（无 Android 依赖，全部可 JVM 单测）
+│                    SessionEngine / QuestionEngine / SrsScheduler / AnswerEvaluator /
+│                    AbilityLevel + MasteryRules / DeckRules / ForecastEngine /
+│                    DiagnosisEngine / HabitEngine + StudyHeatmap / LearningCurveEngine /
+│                    KnowledgeGraphEngine + Labels / CatalogTree + ChapterOrdering /
+│                    RemediationEngine / DomainGrouping / CodeJudge / BalanceConfig
+├── core/data/       Room（DAO / Entity / Migration）、内容导入与校验、
+│                    SessionStore、Backup、PrefsStore、刷新信号
+├── core/usecase/    StartSession / SubmitAnswer / SettleSession / DeckUseCase /
+│                    BackupUseCase / RescheduleUseCase / ResetProgressUseCase /
+│                    WrongBookUseCase / GetForecast / GetDiagnosis / GetHabit / GetLearningCurve
+├── core/notify/     复习提醒（WorkManager）
+├── navigation/      AppNavHost（4 Tab + 子路由）
+├── ui/              home / catalog / learn / study / result / practice / wrongbook /
+│                    codex / graph / deck / stats / settings / components / theme
+└── di/              Hilt 模块
+app/src/main/assets/content/   102 个内容包
+app/src/main/assets/config/    目录、职业路径、讲义与动画的随包配置
+tools/                         内容合并/体检脚本与签名初始化（开发用，不随包发布）
+docs/                          讲义精写执行计划
 ```
 
-## 数据与备份
+## 设计系统
 
-- 数据库 `moyun.db`（Room v10）。版本变更必须写 `Migration` + 迁移测试，禁止破坏性重建
-- 备份走**系统文件选择器**导出/导入，含掌握度、排期、作答记录、卡组
-- 恢复是**合并覆盖**语义：不删备份之后新增的本地记录，同名进度被备份覆盖
-- 卸载即丢全部数据，建议定期导出
+界面采用「雾蓝玻璃」：中性浅蓝底 + 半透明玻璃卡 + 发丝描边，强调色占比 < 5%。令牌集中在 `ui/theme/MoyunTokens.kt`：
 
-## 内容生产规则
+- 圆角 6 / 10 / 14 / 20 / 28；间距 4 的倍数，页边距 16，段间距 24；
+- 字重只用 400 / 600；数字统一等宽（`tnum`）；
+- 动效 90–340 ms，按下列表 8dp 渐入 + 30 ms 错峰；「减少动效」开启后全部归零；
+- 深浅色共用同一套组件，深色单独校正对比度而不是简单反色。
 
-内容包是 `assets/content/*.json`，`BootstrapUseCase.SHIPPED_PACKAGES` 必须与目录一一对应
-（有测试守着）。新增内容必须过 `ContentValidator` + `ContentLibraryGateTest` 闸门。
+## 已知限制
 
-**禁止模板批量生成题目**。早期模板生成器（已删除）曾用模板套壳产出 1779 张题
-（正确项就是 KP 的 statement 原文、干扰项是「X 在所有场景下都是最优选择」这类废话），
-真机上一眼可辨，已整体移除。补题只能：人工编写，或 AI 出题 + 结构闸门 + 人工抽检。
+1. 单机无同步，换机只能靠备份文件手工迁移；
+2. 备份是合并覆盖，不是镜像还原；
+3. 部分历史内容题干偏套路（模板化补卡已清理，其余需逐包重写）；
+4. 技能树图谱章内横向滚动，滚出屏幕的节点不进无障碍树（平台裁剪）；
+5. TalkBack 未做人耳听感核对（开发机 GMS 停用）。
 
-## 已知边界
+## 贡献
 
-1. 单机无同步，换机靠备份文件手工迁移
-2. 备份是合并覆盖，不是镜像还原
-3. 部分历史内容题干偏套路（模板化补卡已清理，其余需逐包重写）
-4. 技能树图谱章内横向滚动，滚出屏幕的节点不进无障碍树（平台裁剪）
-5. TalkBack 未做人耳听感核对（本机 GMS 停用）
+1. 从 `main` 切分支，保持提交小而聚焦；
+2. 提交信息用 `type(scope): summary`（`feat` / `fix` / `refactor` / `test` / `docs` / `chore`）；
+3. 提交前必须通过：`testDebugUnitTest`、`:app:lintDebug`、两个内容闸门；
+4. 涉及数据库、判分、排期的改动，必须同时补 JVM 单测；涉及 UI 的改动请附真机截图。
 
-## 文档
+## 许可
 
-- `docs/讲义精写执行计划.md` — 讲义精写的唯一操作手册
-- 其余说明以本 README 与代码为准；历史文档已从仓库移除，可回溯 git 历史
+本项目未附带开源许可证文件，默认保留所有权利。如需对外分发或二次开发，请先与作者联系。
