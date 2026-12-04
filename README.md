@@ -10,7 +10,7 @@
 | 最低版本 | minSdk 26 / targetSdk 35 |
 | 数据库 | Room **v10**，11 张表，禁止破坏性重建 |
 | 内容 | **102 包 / 1246 知识点 / 3738 张卡**，八领域全覆盖 |
-| 测试 | 367 条 JVM 单测（`core/domain` 纯函数层，无 Android 依赖） |
+| 测试 | 427 条 JVM 单测（`core/domain` 纯函数层 + 主题对比度守卫，无 Android 依赖） |
 
 > **历史说明**：本项目曾是「学科拟人 + 抽卡回合制」游戏，于 `341e895` 裁剪为纯学习 APP，
 > 战斗/抽卡/养成/闯关等模块已全部删除。重构前的文档见 `docs/archive/pre-refactor/`，
@@ -113,7 +113,7 @@ release 与 debug 签名不同，互相覆盖安装需先卸载（会清空本�
 ## 测试
 
 ```bash
-./gradlew testDebugUnitTest        # 367 条 JVM 单测
+./gradlew testDebugUnitTest        # 427 条 JVM 单测
 python -m unittest discover -s tools -p 'test_scrape_official_docs.py'
 node tools/verify-code-cards.mjs   # 代码题内容闸门：参考解必须解得出自己的用例
 ```
@@ -158,4 +158,6 @@ adb exec-out "run-as com.moyun.academy cat databases/moyun.db" > /tmp/m.db   # �
 - `docs/当前架构.md` — **当前实现的准确描述**（分层、引擎、数据、内容、测试）
 - `docs/refactor/裁剪重构计划.md` — 本次裁剪的取舍依据
 - `docs/archive/pre-refactor/` — 重构前的游戏版文档（**已失效，仅供追溯**）
+- `docs/UI设计规范.md` — 雾蓝玻璃设计系统（色板/间距/组件/骨架/文案）
+- `docs/讲义精写执行计划.md` — 讲义精写的唯一操作手册
 - `docs/P0实施说明.md` / `P1实施说明.md` — 仅剩这两份与当前内容相关
