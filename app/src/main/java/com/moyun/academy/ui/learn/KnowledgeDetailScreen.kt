@@ -20,6 +20,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -37,6 +41,7 @@ import com.moyun.academy.core.data.KpContent
 import com.moyun.academy.core.data.KpContentRepository
 import com.moyun.academy.core.data.KpSection
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -67,7 +72,7 @@ class LearnViewModel @Inject constructor(
 
     fun load(kpId: String) {
         viewModelScope.launch {
-            // 首次会解析 33MB 讲义库（IO 线程），这期间保持 loading，避免先闪「讲义编写中」
+            // 要从 35MB 的讲义库里扫出这一个知识点（IO 线程），这期间保持 loading，避免先闪「讲义编写中」
             _ui.value = LearnUiState(loading = true)
             _ui.value = LearnUiState(
                 loading = false,
@@ -122,10 +127,24 @@ fun KnowledgeDetailScreen(
         val goal = content?.concept?.takeIf { it.isNotBlank() }
             ?: "完成本知识点后，你将能够：$kpTitle"
 
+        val scrollState = rememberScrollState()
+        val scope = rememberCoroutineScope()
+        // 每一节在滚动内容里的顶部坐标：目录点哪节就滚到哪节（布局后由 onGloballyPositioned 写入）
+        val anchors = remember(content?.sections?.size ?: 0) { FloatArray(content?.sections?.size ?: 0) }
+        val topGap = with(LocalDensity.current) { 8.dp.roundToPx() }
+        fun jumpToSection(index: Int) {
+            val y = anchors.getOrNull(index) ?: return
+            val target = (y - topGap).roundToInt().coerceIn(0, scrollState.maxValue)
+            // 开着「减少动效」就直接跳到位，不做滚动动画
+            scope.launch {
+                if (reduceMotion) scrollState.scrollTo(target) else scrollState.animateScrollTo(target)
+            }
+        }
+
         Column(
             Modifier
                 .weight(1f)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(horizontal = 16.dp)
         ) {
             GlassSurface(tier = GlassTier.card) {
@@ -168,15 +187,22 @@ fun KnowledgeDetailScreen(
                 // 这里 content 一定非空（hasLesson 为 true 的前提），用局部变量避免散落的断言
                 val lesson = ui.content ?: return@Column
 
+                val sections = lesson.sections
+
                 // 目录：节数 >= 3 才给，少了反而干扰
-                if (lesson.sections.size >= 3) {
-                    SectionIndex(lesson.sections)
+                if (sections.size >= 3) {
+                    SectionIndex(sections) { jumpToSection(it) }
                     Spacer(Modifier.height(14.dp))
                 }
 
                 // 分节正文
-                lesson.sections.forEachIndexed { i, section ->
-                    SectionBlock(index = i + 1, section = section)
+                sections.forEachIndexed { i, section ->
+                    SectionBlock(
+                        index = i + 1,
+                        section = section,
+                        // 记下这一节在滚动内容里的位置，供目录跳转
+                        modifier = Modifier.onGloballyPositioned { anchors[i] = it.positionInParent().y }
+                    )
                     Spacer(Modifier.height(14.dp))
                 }
 
@@ -208,9 +234,14 @@ fun KnowledgeDetailScreen(
     }
 }
 
-/** 目录：只列标题，点击暂不做滚动锚定（Compose 的 scrollTo 需要 LazyColumn + index，见遗留项）。 */
+/**
+ * 目录：点一节滚到那一节。
+ *
+ * 以前只列标题、点不动（注释写着「Compose 的 scrollTo 需要 LazyColumn」）；
+ * 其实记下每节布局后的位置，再用 ScrollState 滚过去就够了，不必把整页改成 LazyColumn。
+ */
 @Composable
-private fun SectionIndex(sections: List<KpSection>) {
+private fun SectionIndex(sections: List<KpSection>, onJump: (Int) -> Unit) {
     GlassSurface(tier = GlassTier.card) {
         Column(Modifier.padding(MSpace.lg.dp)) {
             Text("本节目录", style = MaterialTheme.typography.labelMedium, color = LocalMoyunSurfaces.current.textTertiary)
@@ -219,7 +250,12 @@ private fun SectionIndex(sections: List<KpSection>) {
                 Text(
                     "${i + 1}. ${s.title.ifBlank { "第 ${i + 1} 节" }}",
                     style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(vertical = 2.dp)
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MShape.sm)
+                        .clickable { onJump(i) }
+                        .padding(vertical = 8.dp)
                 )
             }
         }
@@ -228,8 +264,8 @@ private fun SectionIndex(sections: List<KpSection>) {
 
 /** 一节讲义：标题 → 正文分段 → 代码 → 要点 → 易错。 */
 @Composable
-private fun SectionBlock(index: Int, section: KpSection) {
-    GlassSurface(tier = GlassTier.card) {
+private fun SectionBlock(index: Int, section: KpSection, modifier: Modifier = Modifier) {
+    GlassSurface(tier = GlassTier.card, modifier = modifier) {
         Column(Modifier.padding(MSpace.lg.dp)) {
             Text(
                 "$index. ${section.title.ifBlank { "讲义" }}",
@@ -349,7 +385,29 @@ private fun inlineSpans(text: String): List<MarkdownInline.Span> =
  */
 @Composable
 private fun MarkdownBody(body: String) {
-    val lines = remember(body) { MarkdownInline.parse(body) }
+    val blocks = remember(body) { MarkdownInline.splitBlocks(body) }
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        blocks.forEachIndexed { index, block ->
+            when (block) {
+                is MarkdownInline.Block.Markdown -> MarkdownLines(block.text)
+                // 正文里 ``` 围起来的代码：以前原样显示成一行行 ```，现在和分节代码用同一个代码块
+                is MarkdownInline.Block.Code -> InlineCodeBlock(block, withTopGap = index > 0)
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineCodeBlock(block: MarkdownInline.Block.Code, withTopGap: Boolean) {
+    if (withTopGap) Spacer(Modifier.height(8.dp))
+    com.moyun.academy.ui.components.CodeBlock(code = block.code, language = block.language)
+    Spacer(Modifier.height(6.dp))
+}
+
+/** 一段不含围栏代码的正文：按行渲染。 */
+@Composable
+private fun MarkdownLines(text: String) {
+    val lines = remember(text) { MarkdownInline.parse(text) }
     val codeBg = MaterialTheme.colorScheme.surfaceVariant
     val mono = FontFamily.Monospace
 

@@ -5,6 +5,7 @@ import com.moyun.academy.core.model.AnswerLog
 import com.moyun.academy.core.model.Card
 import com.moyun.academy.core.model.CardType
 import com.moyun.academy.core.model.Domain
+import com.moyun.academy.core.model.SavedAnswer
 import com.moyun.academy.core.model.StudySession
 import org.junit.Test
 
@@ -80,5 +81,47 @@ class RestoredFeedbackTest {
     fun `RESOLVE 但没有任何作答记录时不给反馈`() {
         val f = feedbackForRestored(session(StudySession.Phase.RESOLVE, emptyList()))
         assertThat(f).isNull()
+    }
+
+    // ---- 原始作答随快照还原（重建后界面上不再一片空白） ----
+
+    @Test
+    fun `恢复时带回原始作答 选项与参考答案一并还原`() {
+        val saved = SavedAnswer(selected = listOf(1), text = "", pairs = mapOf(0 to 3), order = listOf(1, 0))
+        val log = AnswerLog(cardId = "c1", correct = false, costMs = 900, grade = 1)
+        val f = feedbackForRestored(session(StudySession.Phase.RESOLVE, listOf(log)).copy(lastAnswer = saved))!!
+
+        assertThat(f.answer).isEqualTo(saved)
+        assertThat(f.selected).containsExactly(1) // 界面据此把选错的选项标红
+        assertThat(f.referenceAnswer).isEmpty()    // 选择题的正确项直接在选项上高亮
+    }
+
+    @Test
+    fun `文本类题的反馈必须带参考答案`() {
+        val fill = card().copy(
+            type = CardType.FILL_BLANK, options = listOf("看监控/查监控"), correctOptionIndexes = listOf(0)
+        )
+        assertThat(referenceAnswerOf(fill)).isEqualTo("看监控/查监控")
+
+        val match = card().copy(
+            type = CardType.MATCHING,
+            options = listOf("HTTP", "HTTPS", "443", "80"),
+            matchPairs = listOf(listOf(0, 3), listOf(1, 2))
+        )
+        assertThat(referenceAnswerOf(match)).isEqualTo("HTTP → 80；HTTPS → 443")
+
+        val order = card().copy(
+            type = CardType.ORDERING, options = listOf("SYN", "ACK", "SYN-ACK"), correctOrder = listOf(0, 2, 1)
+        )
+        assertThat(referenceAnswerOf(order)).isEqualTo("SYN → SYN-ACK → ACK")
+    }
+
+    @Test
+    fun `旧快照没有原始作答时按无痕迹处理 不伪造`() {
+        val log = AnswerLog(cardId = "c1", correct = true, costMs = 100, grade = 5)
+        val f = feedbackForRestored(session(StudySession.Phase.RESOLVE, listOf(log)))!!
+        assertThat(f.answer).isNull()
+        assertThat(f.selected).isEmpty()
+        assertThat(f.correct).isTrue()
     }
 }

@@ -106,16 +106,24 @@ fun StepVisualizer(
 
             Spacer(Modifier.height(10.dp))
 
-            // 控制条
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            // 控制条。用 FlowRow 而不是 Row：四个按钮按 M3 默认内边距约需 324dp，
+            // 360dp 宽的手机扣掉页面与卡片内边距只剩约 300dp，Row 会把最右的「重来」挤成竖排或裁掉。
+            // 这里同时把按钮内边距收窄一档，常规字号下一行放得下；字号放大时多出来的按钮自动换到下一行。
+            @OptIn(ExperimentalLayoutApi::class)
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 OutlinedButton(
                     onClick = { index = (index - 1).coerceAtLeast(0) },
-                    enabled = index > 0 && !playing
+                    enabled = index > 0 && !playing,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
                 ) { Text("上一步") }
-                Spacer(Modifier.width(8.dp))
                 Button(
                     onClick = { playing = !playing },
-                    enabled = !reduceMotion && index < spec.frames.lastIndex
+                    enabled = !reduceMotion && index < spec.frames.lastIndex,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
                 ) {
                     Text(
                         when {
@@ -126,12 +134,11 @@ fun StepVisualizer(
                         }
                     )
                 }
-                Spacer(Modifier.width(8.dp))
                 OutlinedButton(
                     onClick = { index = (index + 1).coerceAtMost(spec.frames.lastIndex) },
-                    enabled = index < spec.frames.lastIndex
+                    enabled = index < spec.frames.lastIndex,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
                 ) { Text("下一步") }
-                Spacer(Modifier.weight(1f))
                 TextButton(onClick = { index = 0; playing = false }) { Text("重来") }
             }
 
@@ -558,9 +565,18 @@ private fun DrawScope.drawPointerLabels(
             fontSize -= 1
             layout = measured(label)
         }
-        while (layout.size.height > h - 6.dp.toPx() && label.length > 4) {
-            val cut = label.take((label.length * (h - 6.dp.toPx()) / layout.size.height).toInt().coerceIn(4, label.length - 1)).trimEnd() + "…"
-            layout = measured(cut)
+        // 行数超高 → 截断。截断长度必须**每轮严格变短**：
+        // 旧实现按「原长度 × 目标高度 ÷ 当前高度」估算，截完行数没变（高度不变）时下一轮会算出
+        // 同一个长度，while 永远成立——这是绘制阶段的主线程死循环，一触发就是 ANR。
+        val maxH = h - 6.dp.toPx()
+        if (layout.size.height > maxH && label.length > 2) {
+            var cutLen = (label.length * maxH / layout.size.height).toInt().coerceIn(2, label.length - 1)
+            fun cutText() = label.take(cutLen).trimEnd().plus("…")
+            layout = measured(cutText())
+            while (layout.size.height > maxH && cutLen > 2) {
+                cutLen -= 1
+                layout = measured(cutText())
+            }
         }
         drawText(
             layout,

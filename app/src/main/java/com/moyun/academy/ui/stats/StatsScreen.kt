@@ -23,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.moyun.academy.core.domain.DiagnosisEngine
 import com.moyun.academy.ui.components.FadeSlideIn
 import com.moyun.academy.ui.components.GlassSurface
 import com.moyun.academy.ui.components.GlassTier
@@ -39,7 +40,8 @@ import com.moyun.academy.ui.theme.tabular
  */
 @Composable
 fun StatsScreen(
-    onOpenPractice: () -> Unit = {},
+    /** 「按此建议专练」：带上诊断给出的建议，练习页据此预填（null = 只打开练习页）。 */
+    onOpenPractice: (DiagnosisEngine.Recommendation?) -> Unit = {},
     vm: StatsViewModel = hiltViewModel()
 ) {
     val ui by vm.ui.collectAsStateWithLifecycle()
@@ -123,7 +125,8 @@ fun StatsScreen(
                 FadeSlideIn {
                     com.moyun.academy.ui.components.DiagnosisCard(
                         result = ui.diagnosis!!,
-                        onApply = { onOpenPractice() }
+                        // 把诊断的建议原样带过去，而不是打开一张空白练习表单
+                        onApply = { onOpenPractice(ui.diagnosis?.recommendation) }
                     )
                 }
             }

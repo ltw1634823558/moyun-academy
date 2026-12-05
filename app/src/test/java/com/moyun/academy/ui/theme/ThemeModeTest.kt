@@ -1,5 +1,7 @@
 package com.moyun.academy.ui.theme
 
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.graphics.Color
 import com.google.common.truth.Truth.assertThat
 import com.moyun.academy.core.data.ThemeMode
@@ -92,5 +94,50 @@ class ThemeModeTest {
         assertThat(contrast(MoyunPalette.ink, MoyunPalette.mistLowest)).isAtLeast(7.0)
         assertThat(contrast(MoyunPalette.inkMuted, MoyunPalette.mistContainer)).isAtLeast(4.5)
         assertThat(contrast(MoyunPalette.inkFaint, MoyunPalette.mistLow)).isAtLeast(4.5)
+    }
+
+    // ---- 高对比度开关：开了必须真的看得出来 ----
+
+    private val plainSurfaces = MoyunSurfaces(
+        backdropTop = MoyunPalette.mistTop, backdropBottom = MoyunPalette.mistBottom,
+        glowPrimary = Color.Transparent, glowSecondary = Color.Transparent,
+        textTertiary = MoyunPalette.inkFaint, hairline = MoyunPalette.ruleLight,
+        cardFill = Color.White.copy(alpha = 0.66f), chromeFill = Color.White, sheetFill = Color.White,
+        rule = MoyunPalette.ruleLight
+    )
+
+    @Test
+    fun `高对比度下三级文字与分隔线都比默认更深更重`() {
+        val light = plainSurfaces.forHighContrast(dark = false)
+        assertThat(contrast(light.textTertiary, light.cardFill)).isGreaterThan(6.5)
+        assertThat(contrast(light.hairline, light.cardFill))
+            .isGreaterThan(contrast(MoyunPalette.ruleLight, MoyunPalette.mistLowest))
+        // 玻璃改成不透明：背景光斑不再从卡片里透出来干扰阅读
+        assertThat(light.cardFill.alpha).isEqualTo(1f)
+        assertThat(light.chromeFill.alpha).isEqualTo(1f)
+        assertThat(light.sheetFill.alpha).isEqualTo(1f)
+
+        val dark = plainSurfaces.copy(
+            textTertiary = MoyunPalette.paperFaint, hairline = MoyunPalette.ruleDark,
+            cardFill = MoyunPalette.nightLow
+        ).forHighContrast(dark = true)
+        assertThat(contrast(dark.textTertiary, dark.cardFill)).isAtLeast(7.0)
+        assertThat(contrast(dark.hairline, dark.cardFill))
+            .isGreaterThan(contrast(MoyunPalette.ruleDark, MoyunPalette.nightLow))
+    }
+
+    @Test
+    fun `高对比度下正文更深 次级文字不与正文同级`() {
+        val light = lightColorScheme(
+            onSurface = MoyunPalette.ink, onSurfaceVariant = MoyunPalette.inkMuted
+        ).forHighContrast(dark = false)
+        assertThat(contrast(light.onSurface, MoyunPalette.mistLowest))
+            .isGreaterThan(contrast(MoyunPalette.ink, MoyunPalette.mistLowest))
+        assertThat(light.onSurfaceVariant).isNotEqualTo(light.onSurface)
+        assertThat(light.outlineVariant).isEqualTo(MoyunPalette.outlineLight)
+
+        val dark = darkColorScheme(onSurface = MoyunPalette.paper).forHighContrast(dark = true)
+        assertThat(dark.onSurface).isEqualTo(Color.White)
+        assertThat(dark.outlineVariant).isEqualTo(MoyunPalette.outlineDark)
     }
 }

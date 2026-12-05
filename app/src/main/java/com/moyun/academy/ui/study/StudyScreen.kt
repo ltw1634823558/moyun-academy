@@ -122,16 +122,24 @@ private fun QuestionContent(
     onExit: () -> Unit,
     onAddToWrongBook: (String) -> Unit
 ) {
-    var selected by remember(card.cardId) { mutableStateOf(listOf<Int>()) }
+    // 恢复会话（退出重进 / 进程重建）回到 RESOLVE 态时，用随快照保存的原始作答还原痕迹：
+    // 选了哪些、输了什么、怎么配的。旧实现一律从空开始，重建后界面上一片空白。
+    val saved = feedback?.answer
+    var selected by remember(card.cardId) { mutableStateOf(saved?.selected ?: emptyList()) }
     // 代码实现题：编辑器展示的就是 codeTemplate，textInput 必须从模板起步。
     // 否则会出现「屏幕上看得见代码、提交按钮却是灰的」——用户以为能提交，点了没反应。
     var textInput by remember(card.cardId) {
-        mutableStateOf(if (card.type == CardType.CODE_IMPL) card.codeTemplate else "")
+        mutableStateOf(
+            saved?.text?.takeIf { it.isNotBlank() }
+                ?: if (card.type == CardType.CODE_IMPL) card.codeTemplate else ""
+        )
     }
     // 匹配题：左下标 → 右下标。与 selected（点击序列）分开存，判题各按各的语义读。
-    var pairs by remember(card.cardId) { mutableStateOf(mapOf<Int, Int>()) }
+    var pairs by remember(card.cardId) { mutableStateOf(saved?.pairs ?: emptyMap()) }
 
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
+    // imePadding：edge-to-edge 下系统不会再因为键盘缩小窗口，不处理的话
+    // 文本题弹出键盘后正好盖住底部的「提交」按钮。
+    Column(Modifier.fillMaxSize().imePadding().padding(16.dp)) {
         // 顶栏：进度与题型在左，退出在右（安静动作；一屏只有一个主按钮）
         Row(Modifier.fillMaxWidth().height(52.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -267,7 +275,7 @@ private fun QuestionContent(
             // 反馈区
             feedback?.let {
                 Spacer(Modifier.height(16.dp))
-                FeedbackCard(it, onAddToWrongBook = { onAddToWrongBook(card.cardId) })
+                FeedbackCard(it, card.type, onAddToWrongBook = { onAddToWrongBook(card.cardId) })
             }
         }
 
@@ -354,6 +362,9 @@ private fun SimpleOrdering(card: Card, selected: List<Int>, feedback: AnswerFeed
         )
         card.options.forEachIndexed { idx, option ->
             val order = selected.indexOf(idx)
+            // 反馈态：这一项放错了就标出它该在第几位（旧实现只是把芯片禁用，正确顺序只能靠解析文字里找）
+            val correctPos = card.correctOrder.indexOf(idx)
+            val misplaced = feedback != null && correctPos >= 0 && order != correctPos
             Surface(
                 color = if (order >= 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
                 shape = RoundedCornerShape(8.dp),
@@ -368,7 +379,15 @@ private fun SimpleOrdering(card: Card, selected: List<Int>, feedback: AnswerFeed
                         Text("${order + 1}", fontWeight = FontWeight.Bold)
                         Spacer(Modifier.width(10.dp))
                     }
-                    Text(option, style = MaterialTheme.typography.bodyMedium)
+                    Text(option, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    if (misplaced) {
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            "应为第 ${correctPos + 1}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             }
         }
@@ -401,6 +420,15 @@ private fun MatchingCard(
 
     val usedRights = pairs.values.toSet()
 
+    // 反馈态：配错的左项下面标出它该连哪个右项
+    fun correctionOf(left: Int): String? {
+        if (feedback == null) return null
+        val right = card.matchPairs.firstOrNull { it.getOrNull(0) == left }?.getOrNull(1) ?: return null
+        if (pairs[left] == right) return null
+        val label = rights.getOrNull(right - half) ?: return null
+        return "正确 → $label"
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
             "点左边一项、再点右边对应项，配成一对。已配 ${pairs.size} / $half",
@@ -415,10 +443,10 @@ private fun MatchingCard(
                     val active = pendingLeft == i
                     MatchChip(
                         text = label,
-                        index = i,
                         paired = paired,
                         active = active,
                         pairedWith = pairs[i]?.let { r -> (r - half).let { rights.getOrNull(it) } },
+                        correction = correctionOf(i),
                         enabled = feedback == null,
                         onClick = {
                             if (paired) {
@@ -444,7 +472,6 @@ private fun MatchingCard(
                     val active = pendingRight == idx
                     MatchChip(
                         text = label,
-                        index = idx,
                         paired = paired,
                         active = active,
                         pairedWith = null,
@@ -472,10 +499,11 @@ private fun MatchingCard(
 @Composable
 private fun MatchChip(
     text: String,
-    index: Int,
     paired: Boolean,
     active: Boolean,
     pairedWith: String?,
+    /** 反馈态下的更正提示（「正确 → 某某」）；不需要更正时为 null */
+    correction: String? = null,
     enabled: Boolean,
     onClick: () -> Unit
 ) {
@@ -503,16 +531,30 @@ private fun MatchChip(
                     color = fg
                 )
             }
+            if (correction != null) {
+                Text(
+                    correction,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun FeedbackCard(feedback: AnswerFeedback, onAddToWrongBook: () -> Unit) {
+private fun FeedbackCard(
+    feedback: AnswerFeedback,
+    type: CardType,
+    onAddToWrongBook: () -> Unit
+) {
     val correctText = if (feedback.correct) "回答正确" else "回答错误"
     // 本地状态：点过就置灰。不做「撤销」——撤销需要读回 manual_wrong 的存在性，
     // 为一次点击多跑一轮数据库不值得；错题本页有「移出」入口。
     var added by remember(feedback.cardId) { mutableStateOf(false) }
+    val contentColor =
+        if (feedback.correct) MaterialTheme.colorScheme.onPrimaryContainer
+        else MaterialTheme.colorScheme.onErrorContainer
 
     GlassSurface(
         tier = GlassTier.card,
@@ -531,8 +573,7 @@ private fun FeedbackCard(feedback: AnswerFeedback, onAddToWrongBook: () -> Unit)
                 Text(
                     correctText,
                     style = MaterialTheme.typography.titleSmall,
-                    color = if (feedback.correct) MaterialTheme.colorScheme.onPrimaryContainer
-                    else MaterialTheme.colorScheme.onErrorContainer
+                    color = contentColor
                 )
             }
             if (feedback.explanation.isNotBlank()) {
@@ -540,20 +581,51 @@ private fun FeedbackCard(feedback: AnswerFeedback, onAddToWrongBook: () -> Unit)
                 Text(
                     feedback.explanation,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = if (feedback.correct) MaterialTheme.colorScheme.onPrimaryContainer
-                    else MaterialTheme.colorScheme.onErrorContainer
+                    color = contentColor
+                )
+            }
+            // 参考答案单独成块：不能指望解析里写了——内容库 154 道文本题有 45 道的解析不含答案。
+            if (feedback.referenceAnswer.isNotBlank()) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    when (type) {
+                        CardType.CODE_IMPL -> "参考实现"
+                        CardType.MATCHING, CardType.ORDERING -> "正确答案"
+                        else -> "参考答案（任一写法即可）"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = contentColor
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    feedback.referenceAnswer,
+                    style = if (type == CardType.CODE_IMPL) {
+                        MaterialTheme.typography.bodySmall.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                    } else {
+                        MaterialTheme.typography.bodyMedium
+                    },
+                    color = contentColor
                 )
             }
             Spacer(Modifier.height(10.dp))
-            // 手动加入错题本：答对答错都能加——「做对了但容易忘」正是要盯的情况
-            Text(
-                if (added) "已加入错题本" else "加入错题本",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.clickable(enabled = !added) {
-                    if (!added) { added = true; onAddToWrongBook() }
-                }
-            )
+            // 手动加入错题本：答对答错都能加——「做对了但容易忘」正是要盯的情况。
+            // 整行可点、最低 40dp 高：旧实现只有文字本身可点，点击区还不到 24dp 高。
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 40.dp)
+                    .clickable(enabled = !added) {
+                        if (!added) { added = true; onAddToWrongBook() }
+                    }
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    if (added) "已加入错题本" else "＋ 加入错题本",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }

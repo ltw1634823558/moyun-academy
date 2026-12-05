@@ -10,6 +10,7 @@ import com.moyun.academy.ui.theme.tabular
 
 import com.moyun.academy.ui.components.BackButton
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -43,6 +44,18 @@ fun CatalogScreen(
     vm: CatalogViewModel = hiltViewModel()
 ) {
     val ui by vm.ui.collectAsState()
+
+    // 系统返回键按「看到的最里面一层」往回退：先退搜索，再退职业路径，再逐级返回；
+    // 以前只有左上角的小箭头能返回，按系统返回键直接离开整个目录页。
+    BackHandler(
+        enabled = ui.query.isNotBlank() || ui.pathChapters.isNotEmpty() || ui.level != CatalogLevel.Domains
+    ) {
+        when {
+            ui.query.isNotBlank() -> vm.setQuery("")
+            ui.pathChapters.isNotEmpty() -> vm.closePath()
+            else -> vm.back()
+        }
+    }
 
     LazyColumn(
         Modifier.fillMaxSize(),
@@ -127,7 +140,8 @@ private fun androidx.compose.foundation.lazy.LazyListScope.domainLevel(
     onPracticeKpIds: (List<String>, String) -> Unit
 ) {
     if (ui.tree.isEmpty()) {
-        item { EmptyHint(if (ui.loading) "加载中…" else "暂无内容，请先在设置页导入内容包") }
+        // 内容包是启动时自动导入的，设置页里没有导入入口：以前这句提示会把人指到一个不存在的操作
+        item { EmptyHint(if (ui.loading) "加载中…" else "内容还没准备好，稍后再来看看") }
         return
     }
     // 全局概览

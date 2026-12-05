@@ -60,4 +60,40 @@ class SrsSchedulerTest {
     fun `grade越界抛异常`() {
         scheduler.schedule(SrsState("c1"), 6, now)
     }
+
+    // ---- lapses 清零：错题本自动项靠它移出 ----
+
+    @Test
+    fun `答错后连续答对两次 lapses 清零`() {
+        var s = SrsState("c1", repetitions = 3, intervalDays = 10)
+        s = scheduler.schedule(s, 1, now)              // 答错：lapses +1
+        assertThat(s.lapses).isEqualTo(1)
+        s = scheduler.schedule(s, 4, now + SrsScheduler.DAY_MS)   // 第一次答对：仍留在错题本里
+        assertThat(s.repetitions).isEqualTo(1)
+        assertThat(s.lapses).isEqualTo(1)
+        s = scheduler.schedule(s, 4, now + 2 * SrsScheduler.DAY_MS) // 第二次答对：移出
+        assertThat(s.repetitions).isEqualTo(2)
+        assertThat(s.lapses).isEqualTo(0)
+    }
+
+    @Test
+    fun `清零途中又答错则重新计数`() {
+        var s = SrsState("c1")
+        s = scheduler.schedule(s, 1, now)
+        s = scheduler.schedule(s, 4, now)
+        s = scheduler.schedule(s, 1, now)              // 又答错：lapses 累加、repetitions 归零
+        assertThat(s.lapses).isEqualTo(2)
+        assertThat(s.repetitions).isEqualTo(0)
+        s = scheduler.schedule(s, 4, now)
+        assertThat(s.lapses).isEqualTo(2)
+        s = scheduler.schedule(s, 4, now)
+        assertThat(s.lapses).isEqualTo(0)
+    }
+
+    @Test
+    fun `从没答错过的卡 lapses 始终为 0`() {
+        var s = SrsState("c1")
+        repeat(5) { s = scheduler.schedule(s, 5, now) }
+        assertThat(s.lapses).isEqualTo(0)
+    }
 }

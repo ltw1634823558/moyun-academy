@@ -118,6 +118,24 @@ class DeckRulesTest {
     }
 
     @Test
+    fun `卡组选卡最久没练的先出 不会每次都是同一批`() {
+        // 卡组是练习局、不写排期：只按到期时间和 cardId 排的话，这几张到期卡的顺序永远不变
+        val cards = (1..5).map { card("c$it", "kp1") }
+        val srs = cards.associate { it.cardId to srs(it.cardId, now - day) }
+        // 第一局：没练过的按 cardId 出前两张
+        assertThat(DeckRules.pickCards(cards, srs, now, 2).map { it.cardId })
+            .containsExactly("c1", "c2").inOrder()
+        // 第二局：刚练过的 c1、c2 排到最后，换成没练过的 c3、c4
+        val afterFirst = mapOf("c1" to 1_000L, "c2" to 1_001L)
+        assertThat(DeckRules.pickCards(cards, srs, now, 2, afterFirst).map { it.cardId })
+            .containsExactly("c3", "c4").inOrder()
+        // 全部练过之后：最早练过的先再来一遍
+        val all = mapOf("c1" to 1_000L, "c2" to 1_001L, "c3" to 1_002L, "c4" to 1_003L, "c5" to 1_004L)
+        assertThat(DeckRules.pickCards(cards, srs, now, 2, all).map { it.cardId })
+            .containsExactly("c1", "c2").inOrder()
+    }
+
+    @Test
     fun `到期不足时用掌握度最低的补位`() {
         val cards = listOf(
             card("c1", "kp1", mastery = 0.8f),

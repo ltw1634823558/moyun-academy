@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import com.moyun.academy.core.data.room.entity.BattleAnswerEntity
+import com.moyun.academy.core.data.room.entity.CardLastAnswerRow
 import com.moyun.academy.core.data.room.entity.UserProfileEntity
 import kotlinx.coroutines.flow.Flow
 
@@ -45,6 +46,13 @@ interface GameDao {
 
     @Query("SELECT COUNT(DISTINCT battleId) FROM battle_answers")
     suspend fun sessionCount(): Int
+
+    /**
+     * 每张卡最近一次作答时刻。练习局也写 battle_answers，所以自测过、答错过的卡都算「练过」——
+     * 卡组 / 题型专练按它做最久未练优先，才不会每次都出同一批题。
+     */
+    @Query("SELECT cardId, MAX(answeredAt) AS lastAt FROM battle_answers GROUP BY cardId")
+    suspend fun lastAnsweredByCard(): List<CardLastAnswerRow>
 
     @Query("SELECT * FROM user_profile WHERE userId = :userId")
     suspend fun userProfile(userId: String = "default"): UserProfileEntity?

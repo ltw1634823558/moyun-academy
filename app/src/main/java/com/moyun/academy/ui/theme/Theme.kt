@@ -2,6 +2,7 @@ package com.moyun.academy.ui.theme
 
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
@@ -138,6 +139,39 @@ private val DarkSurfaces = MoyunSurfaces(
 )
 
 /**
+ * 「高对比度」开关在面色上的落地：三级文字提到次级一档、发丝线加粗一档、玻璃改成不透明填充
+ * （背景光斑不再从卡片里透出来干扰阅读）。正文色另由 [ColorScheme.forHighContrast] 加深。
+ */
+fun MoyunSurfaces.forHighContrast(dark: Boolean): MoyunSurfaces {
+    val line = if (dark) MoyunPalette.outlineDark else MoyunPalette.outlineLight
+    val fill = if (dark) MoyunPalette.nightLow else MoyunPalette.mistLowest
+    return copy(
+        textTertiary = if (dark) MoyunPalette.paperMuted else MoyunPalette.inkMuted,
+        hairline = line,
+        rule = line,
+        cardFill = fill,
+        chromeFill = fill,
+        sheetFill = if (dark) MoyunPalette.nightLowest else Color.White
+    )
+}
+
+/**
+ * 「高对比度」下的文字与描边：正文贴近纯黑 / 纯白，次级文字各提一档，
+ * 组件描边（分隔线、输入框边框）从「规则线」提到「轮廓线」。
+ */
+fun ColorScheme.forHighContrast(dark: Boolean): ColorScheme = if (dark) copy(
+    onSurface = Color.White,
+    onBackground = Color.White,
+    onSurfaceVariant = MoyunPalette.paperMuted,
+    outlineVariant = MoyunPalette.outlineDark
+) else copy(
+    onSurface = Color(0xFF0A0C10),
+    onBackground = Color(0xFF0A0C10),
+    onSurfaceVariant = Color(0xFF30353F),
+    outlineVariant = MoyunPalette.outlineLight
+)
+
+/**
  * 字重只有 400 / 600 两档（对齐 dsh-Go typography.dart）：
  * AOSP 只带 Noto Sans CJK Regular 一个真实字重，500 会被就近映射回 400，
  * 层级靠字号 + 颜色 + 少量 600 合成加粗。
@@ -196,8 +230,10 @@ fun MoyunTheme(
     darkTheme: Boolean = false,
     content: @Composable () -> Unit
 ) {
-    val colors = if (darkTheme) DarkColors else LightColors
-    val surfaces = if (darkTheme) DarkSurfaces else LightSurfaces
+    // 高对比度：开关以前只落库、不进主题，用户点了「没有任何变化」。
+    val highContrast = prefs?.highContrast == true
+    val colors = (if (darkTheme) DarkColors else LightColors).let { if (highContrast) it.forHighContrast(darkTheme) else it }
+    val surfaces = (if (darkTheme) DarkSurfaces else LightSurfaces).let { if (highContrast) it.forHighContrast(darkTheme) else it }
     val scale = prefs?.fontScale ?: 1f
 
     // 字号缩放：整体放大 sp，与系统字体缩放相乘（用户两个入口都生效）。

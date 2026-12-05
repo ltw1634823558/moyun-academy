@@ -44,8 +44,8 @@ object UseCaseModule {
         SessionStore(context)
 
     @Provides @Singleton fun provideStartSession(
-        l: LearningDao, q: QuestionEngine, e: SessionEngine
-    ) = StartSessionUseCase(l, q, e)
+        l: LearningDao, g: GameDao, q: QuestionEngine, e: SessionEngine
+    ) = StartSessionUseCase(l, g, q, e)
 
     @Provides @Singleton fun provideSubmitAnswer(e: SessionEngine) = SubmitAnswerUseCase(e)
 

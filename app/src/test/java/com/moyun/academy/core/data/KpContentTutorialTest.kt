@@ -4,6 +4,7 @@ import com.google.common.truth.Truth.assertThat
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import org.junit.Test
 import java.io.File
@@ -87,6 +88,26 @@ class KpContentTutorialTest {
                 "$kpId（$title）抓到了 C 教程页（首节「$first」），属于跨语言误配"
             }
         }
+    }
+
+    @Test
+    fun `正文里的围栏代码块都能被渲染层识别`() {
+        // 渲染层按 MarkdownInline.splitBlocks 切块；凡是切完还留在「正文」里的 ``` 行，
+        // 都会在真机上原样显示成一行反引号。
+        var fenced = 0
+        load().forEach { (kpId, node) ->
+            sectionsOf(node).forEach { section ->
+                val body = (section["body"] as? JsonPrimitive)?.content.orEmpty()
+                val blocks = com.moyun.academy.core.domain.MarkdownInline.splitBlocks(body)
+                blocks.filterIsInstance<com.moyun.academy.core.domain.MarkdownInline.Block.Markdown>().forEach { md ->
+                    val stray = md.text.lineSequence().firstOrNull { it.trim().startsWith("```") }
+                    check(stray == null) { "$kpId 的正文里有没被识别的围栏：「$stray」" }
+                }
+                fenced += blocks.count { it is com.moyun.academy.core.domain.MarkdownInline.Block.Code }
+            }
+        }
+        // 全库正文里有 20 来节带围栏代码；一条都切不出来说明切块逻辑坏了
+        assertThat(fenced).isAtLeast(20)
     }
 
     @Test

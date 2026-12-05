@@ -11,6 +11,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -109,17 +110,18 @@ fun HabitCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text("少", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    listOf(
-                        MaterialTheme.colorScheme.surfaceVariant,
-                        MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
-                        MaterialTheme.colorScheme.primary,
-                        MaterialTheme.colorScheme.primary,
-                        MaterialTheme.colorScheme.tertiary
-                    ).forEach { c ->
-                        Box(Modifier.size(10.dp).background(c, RoundedCornerShape(2.dp)))
-                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("少", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        // 与 HabitCellBox 同一套色阶（第四档原先是主色原样重复，图例里两格一模一样）
+                        listOf(
+                            MaterialTheme.colorScheme.surfaceVariant,
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
+                            MaterialTheme.colorScheme.primary,
+                            lerp(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.tertiary, 0.5f),
+                            MaterialTheme.colorScheme.tertiary
+                        ).forEach { c ->
+                            Box(Modifier.size(10.dp).background(c, RoundedCornerShape(2.dp)))
+                        }
                     Text("多", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Text("今天", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -152,7 +154,8 @@ private fun HabitCellBox(cell: HabitCell) {
         cell.count <= 0 -> MaterialTheme.colorScheme.surfaceVariant
         cell.count <= 2 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
         cell.count <= 5 -> MaterialTheme.colorScheme.primary
-        cell.count <= 9 -> MaterialTheme.colorScheme.primary
+        // 6–9 题：主色与第三色的中间色（原先与上一档同色，四档只看得出三种）
+        cell.count <= 9 -> lerp(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.tertiary, 0.5f)
         else -> MaterialTheme.colorScheme.tertiary
     }
     val todayBorder = if (cell.isToday) Modifier.border(1.dp, MaterialTheme.colorScheme.error, RoundedCornerShape(2.dp)) else Modifier

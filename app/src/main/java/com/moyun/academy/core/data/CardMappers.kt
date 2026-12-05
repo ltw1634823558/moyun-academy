@@ -7,6 +7,7 @@ import com.moyun.academy.core.model.Domain
 import com.moyun.academy.core.data.room.entity.CardEntity
 import com.moyun.academy.core.data.room.entity.KnowledgePointEntity
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -19,10 +20,16 @@ import kotlinx.serialization.json.jsonPrimitive
  *
  * extra_json 中若无选项，用 answer 生成一个占位选项集以通过领域校验。
  */
-fun CardEntity.toCard(allKps: List<KnowledgePointEntity>): Card {
-    val kp = allKps.firstOrNull { it.kpId == kpId }
+/**
+ * @param kpById 知识点索引（kpId → 实体）。批量转换时先 [associateBy] 一次再逐卡调用，
+ * 不要每张卡传整个列表：开局、卡组列表都会对全量卡调用，线性查找是 O(卡数 × 知识点数)。
+ */
+fun CardEntity.toCard(kpById: Map<String, KnowledgePointEntity>): Card {
+    val kp = kpById[kpId]
     val type = CardType.entries.getOrNull(type) ?: CardType.SINGLE_CHOICE
-    val options = parseOptions(extraJson)
+    // extra_json 只解析一次：旧实现对同一串 JSON 解析 6 遍（选项 / 配对 / 顺序 / 模板 / 入口 / 用例）
+    val extra = parseExtra(extraJson)
+    val options = extra.options
 
     // 选择题的 answer 存的是正确项下标（"0" / "0,2"）；
     // 文本类（填空/代码填空/代码输出/情景）与 C10 存的是**参考答案文本**
@@ -60,18 +67,54 @@ fun CardEntity.toCard(allKps: List<KnowledgePointEntity>): Card {
         difficulty = difficulty,
         mastery = kp?.mastery ?: 0f,
         sourceRef = sourceRef,
-        matchPairs = parsePairs(extraJson),
-        correctOrder = parseOrder(extraJson),
-        codeTemplate = parseString(extraJson, "code_template"),
-        codeEntry = parseString(extraJson, "code_entry"),
-        codeTests = parseCodeTests(extraJson)
+        matchPairs = extra.pairs,
+        correctOrder = extra.order,
+        codeTemplate = extra.template,
+        codeEntry = extra.entry,
+        codeTests = extra.tests
+    )
+}
+
+/** 单张卡转换的便捷重载：每次都会重建索引，循环里请改用 [toCard] 的 Map 版本。 */
+fun CardEntity.toCard(allKps: List<KnowledgePointEntity>): Card =
+    toCard(allKps.associateBy { it.kpId })
+
+/** 批量转换：索引只建一次。开局、卡组列表、错题本都走这里。 */
+fun List<CardEntity>.toCards(allKps: List<KnowledgePointEntity>): List<Card> =
+    toCards(allKps.associateBy { it.kpId })
+
+fun List<CardEntity>.toCards(kpById: Map<String, KnowledgePointEntity>): List<Card> =
+    map { it.toCard(kpById) }
+
+/** `extra_json` 解析结果；各字段单独容错，一个字段坏了不拖累其余字段。 */
+private class CardExtra(
+    val options: List<String>,
+    val pairs: List<List<Int>>,
+    val order: List<Int>,
+    val template: String,
+    val entry: String,
+    val tests: List<CodeTestCase>
+)
+
+private fun parseExtra(extraJson: String): CardExtra {
+    val root = try {
+        Json.parseToJsonElement(extraJson).jsonObject
+    } catch (e: Exception) {
+        return CardExtra(emptyList(), emptyList(), emptyList(), "", "", emptyList())
+    }
+    return CardExtra(
+        options = parseOptions(root),
+        pairs = parsePairs(root),
+        order = parseOrder(root),
+        template = parseString(root, "code_template"),
+        entry = parseString(root, "code_entry"),
+        tests = parseCodeTests(root)
     )
 }
 
 /** C10：extra_json.test_cases = [{name,args,expect}]，args/expect 保留为 JSON 文本供判题器直接嵌入。 */
-private fun parseCodeTests(extraJson: String): List<CodeTestCase> = try {
-    val arr = Json.parseToJsonElement(extraJson)
-        .jsonObject["test_cases"]?.jsonArray ?: return emptyList()
+private fun parseCodeTests(root: JsonObject): List<CodeTestCase> = try {
+    val arr = root["test_cases"]?.jsonArray ?: return emptyList()
     arr.mapIndexed { i, el ->
         val obj = el.jsonObject
         CodeTestCase(
@@ -82,29 +125,25 @@ private fun parseCodeTests(extraJson: String): List<CodeTestCase> = try {
     }
 } catch (e: Exception) { emptyList() }
 
-private fun parseString(extraJson: String, key: String): String = try {
-    Json.parseToJsonElement(extraJson)
-        .jsonObject[key]?.jsonPrimitive?.content ?: ""
+private fun parseString(root: JsonObject, key: String): String = try {
+    root[key]?.jsonPrimitive?.content ?: ""
 } catch (e: Exception) { "" }
 
 /** C5：extra_json.pairs = [[leftIdx,rightIdx],...] */
-private fun parsePairs(extraJson: String): List<List<Int>> = try {
-    val arr = Json.parseToJsonElement(extraJson)
-        .jsonObject["pairs"]?.jsonArray ?: return emptyList()
+private fun parsePairs(root: JsonObject): List<List<Int>> = try {
+    val arr = root["pairs"]?.jsonArray ?: return emptyList()
     arr.map { row -> row.jsonArray.mapNotNull { it.jsonPrimitive.content.toIntOrNull() } }
         .filter { it.size == 2 }
 } catch (e: Exception) { emptyList() }
 
 /** C6：extra_json.correct_order = [idx,...] */
-private fun parseOrder(extraJson: String): List<Int> = try {
-    val arr = Json.parseToJsonElement(extraJson)
-        .jsonObject["correct_order"]?.jsonArray ?: return emptyList()
+private fun parseOrder(root: JsonObject): List<Int> = try {
+    val arr = root["correct_order"]?.jsonArray ?: return emptyList()
     arr.mapNotNull { it.jsonPrimitive.content.toIntOrNull() }
 } catch (e: Exception) { emptyList() }
 
-private fun parseOptions(extraJson: String): List<String> = try {
-    val el = Json.parseToJsonElement(extraJson)
-    val arr = el.jsonObject["options"]?.jsonArray ?: return emptyList()
+private fun parseOptions(root: JsonObject): List<String> = try {
+    val arr = root["options"]?.jsonArray ?: return emptyList()
     // 必须用 jsonPrimitive.content：toString() 返回的是带转义的 JSON 字面量，trim('"')
     // 只剥外层引号，含引号的选项（D1/D4 包里真实存在）会显示成 \"…\"。
     // 也不能过滤空串：选项下标与 answer 里的正确项下标一一对应，压缩会让正确项整体错位。

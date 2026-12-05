@@ -61,12 +61,15 @@ class MainActivity : ComponentActivity() {
             )
         )
         super.onCreate(savedInstanceState)
-        // 重装/清理后 WorkManager 队列会丢，启动时按偏好重新排期（幂等）
-        runCatching {
-            val p = prefs.prefs.value
-            if (p.reminderEnabled) reminder.schedule(p.reminderHour)
+        // 提醒任务与偏好对账（幂等）：旧版本只在「开启」时排期、关掉从不取消，
+        // 重装 / 换机恢复后队列又可能是空的。两种偏差都在这里纠正，不靠每次冷启动重排。
+        // 通知权限改为在设置页打开提醒时再申请——冷启动先弹一个系统授权框太突兀。
+        lifecycleScope.launch {
+            runCatching {
+                val p = prefs.prefs.value
+                if (p.reminderEnabled) reminder.scheduleIfMissing(p.reminderHour) else reminder.cancel()
+            }
         }
-        requestNotificationPermission()
 
         // 首次启动导入内置内容包（可安全重复调用）。
         // 必须记录失败原因：静默吞异常会表现为「内容导入了但表为空」的极难定位状态。
@@ -104,16 +107,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-        }
-    }
-
-    /** Android 13+ 需要运行时授权通知；被拒绝也不影响任何学习功能。 */
-    private fun requestNotificationPermission() {
-        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU) return
-        val granted = checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        if (!granted) {
-            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
         }
     }
 }

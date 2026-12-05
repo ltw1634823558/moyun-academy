@@ -58,23 +58,29 @@ object DeckRules {
     }
 
     /**
-     * 开战时从卡组里取卡：**到期优先**（按到期时间升序），不足则用「掌握度最低」补，
+     * 开战时从卡组里取卡：**到期优先**，不足则用「掌握度最低」补，
      * 再不足按 cardId 兜底，保证选卡结果稳定（同样输入必得同样顺序，便于排查与复现）。
      *
      * 到期判断用 `dueAt <= now`；从没复习过的卡 dueAt=0 天然排在到期组最前。
+     *
+     * @param lastAnswered 卡 → 最近一次作答时刻。卡组默认是练习局（不写排期），
+     *   只按到期时间和 cardId 排的话每次都是同一批题；同组内改成「没练过的先出、
+     *   最久没练的其次」，同样输入 + 同样的作答历史才得到同样顺序。
      */
     fun pickCards(
         cards: List<Card>,
         srs: Map<String, SrsState>,
         now: Long,
-        limit: Int
+        limit: Int,
+        lastAnswered: Map<String, Long> = emptyMap()
     ): List<Card> {
         if (limit <= 0 || cards.isEmpty()) return emptyList()
         fun dueAt(c: Card) = srs[c.cardId]?.dueAt ?: 0L
+        fun lastAt(c: Card) = lastAnswered[c.cardId] ?: 0L
         val due = cards.filter { dueAt(it) <= now }
-            .sortedWith(compareBy({ dueAt(it) }, { it.cardId }))
+            .sortedWith(compareBy({ lastAt(it) }, { dueAt(it) }, { it.cardId }))
         val rest = cards.filterNot { dueAt(it) <= now }
-            .sortedWith(compareBy({ it.mastery }, { dueAt(it) }, { it.cardId }))
+            .sortedWith(compareBy({ it.mastery }, { lastAt(it) }, { dueAt(it) }, { it.cardId }))
         return (due + rest).take(limit)
     }
 

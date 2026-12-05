@@ -45,7 +45,14 @@ class ReviewReminderWorker(
         val prefs = entry.prefsStore().prefs.value
         if (!prefs.reminderEnabled) return Result.success()
 
-        val due = runCatching { entry.learningDao().dueCount(System.currentTimeMillis()) }.getOrDefault(0)
+        // 与首页「待复习」同口径：学过且所属知识点已解锁的到期卡。
+        // 从前的写法把全库新卡都算成到期，首装第二天就会推「今日有一千多张卡片待复习」。
+        val due = runCatching {
+            entry.learningDao().reviewDueCount(
+                System.currentTimeMillis(),
+                com.moyun.academy.core.domain.QuestionConfig.Default.unlockMasteryThreshold
+            )
+        }.getOrDefault(0)
         if (due <= 0) return Result.success()
 
         showNotification(applicationContext, due)

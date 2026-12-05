@@ -13,8 +13,8 @@ import org.junit.Test
  */
 class ContentImporterTest {
 
-    /** 捕获写入的 CardEntity 的极简 DAO：只需要 importPackage 存卡、contentPackage 返回 null。 */
-    private class CaptureDao : LearningDao {
+    /** 捕获写入的 CardEntity 的极简 DAO：只需要 importPackage 存卡、contentPackage 返回已导入的包。 */
+    private class CaptureDao(private val importedIds: Set<String> = emptySet()) : LearningDao {
         var captured: List<CardEntity> = emptyList()
         override suspend fun importPackage(
             kps: List<KnowledgePointEntity>, prereqs: List<KpPrereqEntity>,
@@ -26,7 +26,8 @@ class ContentImporterTest {
             supplementCards: List<CardEntity>, supplementStates: List<SrsStateEntity>,
             pkg: ContentPackageEntity
         ) { captured = cards + supplementCards }
-        override suspend fun contentPackage(id: String): ContentPackageEntity? = null
+        override suspend fun contentPackage(id: String): ContentPackageEntity? =
+            if (id in importedIds) ContentPackageEntity(id, 1, 0L, 0, 0) else null
         override suspend fun upsertKps(kps: List<KnowledgePointEntity>) = Unit
         override suspend fun upsertPrereqs(prereqs: List<KpPrereqEntity>) = Unit
         override suspend fun upsertCards(cards: List<CardEntity>) = Unit
@@ -58,9 +59,10 @@ class ContentImporterTest {
         override suspend fun resetSrs(): Int = 0
         override suspend fun allSrs(): List<SrsStateEntity> = emptyList()
         override suspend fun upsertSrs(state: SrsStateEntity) = Unit
-        override suspend fun getDueCards(now: Long, limit: Int): List<CardEntity> = emptyList()
-        override suspend fun dueCount(now: Long): Int = 0
-        override fun observeDueCount(now: Long): Flow<Int> = kotlinx.coroutines.flow.flowOf(0)
+        override suspend fun allPrereqs(): List<KpPrereqEntity> = emptyList()
+        override suspend fun cardKpRows(): List<CardKpRow> = emptyList()
+        override suspend fun reviewDueCount(now: Long, threshold: Float): Int = 0
+        override suspend fun cardCount(): Int = 0
         override suspend fun allContentPackages(): List<ContentPackageEntity> = emptyList()
         override fun observeContentPackages(): Flow<List<ContentPackageEntity>> =
             kotlinx.coroutines.flow.flowOf(emptyList())
@@ -81,6 +83,22 @@ class ContentImporterTest {
         val file = java.io.File("src/main/assets/content/$name")
         check(file.isFile) { "找不到内容包 $name（当前目录 ${file.absolutePath}）" }
         return file.readText()
+    }
+
+    /** 冷启动快路径：只读文件头就能判断已导入，不必把 102 个包整份读出来。 */
+    @Test
+    fun `只凭文件头就能判断已导入`() = kotlinx.coroutines.runBlocking {
+        val raw = load("content/d3-basic-v1.json")
+        val head = raw.take(4096)
+        val id = ContentImporter.packageIdOf(head) ?: error("包头的 package_id 没取到")
+        assertThat(id).isEqualTo(ContentImporter.packageIdOf(raw))
+
+        val done = ContentImporter(CaptureDao(importedIds = setOf(id)))
+        assertThat(done.alreadyImported(head)).isTrue()
+        // 没导入过 / 头里没有 id：都不能误判成「已导入」
+        val fresh = ContentImporter(CaptureDao())
+        assertThat(fresh.alreadyImported(head)).isFalse()
+        assertThat(fresh.alreadyImported("{ 还没写到 package_id")).isFalse()
     }
 
     @Test

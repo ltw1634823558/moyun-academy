@@ -79,9 +79,10 @@ class ContentSupplementTest {
         override suspend fun resetSrs(): Int = 0
         override suspend fun allSrs(): List<SrsStateEntity> = emptyList()
         override suspend fun upsertSrs(state: SrsStateEntity) = Unit
-        override suspend fun getDueCards(now: Long, limit: Int): List<CardEntity> = emptyList()
-        override suspend fun dueCount(now: Long): Int = 0
-        override fun observeDueCount(now: Long): Flow<Int> = kotlinx.coroutines.flow.flowOf(0)
+        override suspend fun allPrereqs(): List<KpPrereqEntity> = emptyList()
+        override suspend fun cardKpRows(): List<CardKpRow> = emptyList()
+        override suspend fun reviewDueCount(now: Long, threshold: Float): Int = 0
+        override suspend fun cardCount(): Int = 0
         override suspend fun allContentPackages(): List<ContentPackageEntity> = emptyList()
         override fun observeContentPackages(): Flow<List<ContentPackageEntity>> =
             kotlinx.coroutines.flow.flowOf(emptyList())

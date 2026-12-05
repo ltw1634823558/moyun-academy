@@ -52,7 +52,8 @@ object AnswerEvaluator {
             // 文本类（填空/代码填空/代码输出/情景简答）：参考答案支持用 / 与 、 分隔多个可接受写法
             val reference = card.options.firstOrNull().orEmpty()
             val normalized = normalizeText(response.text)
-            val accepted = splitAccepted(reference).map { normalizeText(it) }
+            // 参考答案整体也算一种写法：答案本身带「/」（如 TCP/IP）时，只认切开后的片段会把正确输入判错
+            val accepted = acceptedAnswersOf(reference).map { normalizeText(it) }
             Verdict(normalized.isNotEmpty() && accepted.any { it == normalized }, reference, normalized)
         }
 
@@ -113,14 +114,48 @@ object AnswerEvaluator {
     }
 
     /**
-     * 参考答案分隔只认 "/" 与 "、"。
+     * 某道文本题全部可接受的写法：参考答案**整体** + 按 `/`、`、` 切出的片段（见 [splitAccepted]）。
+     * 内容闸门也用它检查「切开后的片段是否还是完整答案」。
+     */
+    fun acceptedAnswersOf(reference: String): List<String> =
+        (listOf(reference) + splitAccepted(reference)).filter { it.isNotBlank() }
+
+    /**
+     * 参考答案分隔只认**最外层**的 "/" 与 "、"，括号内的不算。
+     *
      * 不能按逗号/分号切：SQL、JSON、联合索引这类答案本身含逗号（如 "(user_id,created_at)"），
      * 误切会把这些答案拆成碎片，导致永远判错。
+     * 也不能见 "/" 就切：内容库里真实出现过
+     * 「先看监控定位是哪个环节变慢（应用/数据库/下游）/先确认最近是否有发布或配置变更」，
+     * 见斜杠就切会得到「…（应用」「数据库」「下游）」——完整首句判错、片段「数据库」反而判对。
      */
-    private fun splitAccepted(reference: String): List<String> =
-        reference.split("/", "、")
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
+    internal fun splitAccepted(reference: String): List<String> {
+        val parts = mutableListOf<String>()
+        val current = StringBuilder()
+        var depth = 0
+        for (ch in reference) {
+            when {
+                ch in OPEN_BRACKETS -> {
+                    depth++
+                    current.append(ch)
+                }
+                ch in CLOSE_BRACKETS -> {
+                    depth = (depth - 1).coerceAtLeast(0)
+                    current.append(ch)
+                }
+                depth == 0 && (ch == '/' || ch == '、') -> {
+                    parts += current.toString()
+                    current.setLength(0)
+                }
+                else -> current.append(ch)
+            }
+        }
+        parts += current.toString()
+        return parts.map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    private const val OPEN_BRACKETS = "（(【[「"
+    private const val CLOSE_BRACKETS = "）)】]」"
 
     /** 供 UI 显示题型标签与作答方式。 */
     fun typeLabel(type: CardType): String = when (type) {

@@ -15,6 +15,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.geometry.Offset
@@ -120,7 +122,7 @@ class CodexViewModel @Inject constructor(
         viewModelScope.launch {
             val kps = learningDao.allKps()
             val cards = learningDao.allCards().groupBy { it.kpId }
-            // 有作答即点亮（练习/自测不写 battle_answers，不会点亮）。
+            // 有作答即点亮（复习局与练习局都写 battle_answers，练习同样会点亮）。
             val answered = learningDao.answeredKpIds().toSet()
             fun isLit(kpId: String, mastery: Float) =
                 kpId in answered || mastery >= com.moyun.academy.core.domain.KnowledgeGraphEngine.LIT_THRESHOLD
@@ -153,7 +155,8 @@ class CodexViewModel @Inject constructor(
 
             // 图谱：沿用原 P17/P46 的章内技能树实现（KnowledgeGraphEngine 分层 + ChapterGraphSection 绘制），
             // 不做任何重新设计——这里只负责把 KP 组装成引擎输入、按章切片。
-            val prereqs = kps.associate { kp -> kp.kpId to learningDao.prereqsOf(kp.kpId) }
+            // 前置关系一次取回：旧实现对每个知识点各查一次库（全库 1246 次），且每次结算后都重跑。
+            val prereqs = com.moyun.academy.core.data.UnlockScope.prereqsByKp(learningDao.allPrereqs())
             val graph = com.moyun.academy.core.domain.KnowledgeGraphEngine.compute(
                 kps.map {
                     com.moyun.academy.core.domain.GraphNode(
@@ -373,7 +376,8 @@ fun CodexScreen(
             onDismissRequest = { vm.select(null) },
             title = { Text(item.title) },
             text = {
-                Column(Modifier.heightIn(max = 400.dp)) {
+                // 能力目标有的很长：不给滚动的话超出 400dp 的部分会被裁掉，读不到结尾
+                Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState())) {
                     Text("编号：${item.kpId}", style = MaterialTheme.typography.labelSmall)
                     Spacer(Modifier.height(6.dp))
                     Text("领域：${item.domain.label}", style = MaterialTheme.typography.labelSmall)

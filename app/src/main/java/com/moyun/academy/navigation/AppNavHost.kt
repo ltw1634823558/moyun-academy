@@ -14,6 +14,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavHostController
+import androidx.navigation.NavOptionsBuilder
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -23,6 +25,7 @@ import com.moyun.academy.ui.deck.DeckEditorScreen
 import com.moyun.academy.ui.catalog.CatalogScreen
 import com.moyun.academy.ui.deck.DeckListScreen
 import com.moyun.academy.ui.home.HomeScreen
+import com.moyun.academy.ui.practice.PracticePreset
 import com.moyun.academy.ui.practice.PracticeScreen
 import com.moyun.academy.ui.result.ResultScreen
 import com.moyun.academy.ui.settings.SettingsScreen
@@ -30,6 +33,7 @@ import com.moyun.academy.ui.stats.StatsScreen
 import com.moyun.academy.core.usecase.StartSessionUseCase
 import com.moyun.academy.ui.study.SettleUi
 import com.moyun.academy.ui.study.StudyScreen
+import com.moyun.academy.ui.wrongbook.WRONG_REPRACTICE_LIMIT
 import com.moyun.academy.ui.wrongbook.WrongBookScreen
 import com.moyun.academy.ui.learn.KnowledgeDetailScreen
 import com.moyun.academy.ui.theme.LocalMoyunSurfaces
@@ -52,6 +56,29 @@ private object Routes {
     const val DECKS = "decks"
     const val DECK_EDITOR = "deck_editor?deckId={deckId}"
     fun deckEditor(deckId: String): String = "deck_editor?deckId=$deckId"
+}
+
+/**
+ * 打开全屏子页：同一页面已在栈顶时不重复入栈。
+ *
+ * 快速双击一个入口会连着导航两次；没有 launchSingleTop 就会开出两层同样的页面，
+ * 答完一局返回，还有一局一模一样的等着。
+ */
+private fun NavHostController.push(route: String, block: NavOptionsBuilder.() -> Unit = {}) {
+    navigate(route) {
+        launchSingleTop = true
+        block()
+    }
+}
+
+/**
+ * 关闭指定页面：只有它确实在栈里才弹。
+ *
+ * 页面自己触发的返回用这个而不是裸 `popBackStack()`：万一回调来得晚（页面已经不在栈顶），
+ * 裸 pop 弹掉的是别的页面，用户会莫名其妙少一层。
+ */
+private fun NavHostController.popRoute(route: String) {
+    popBackStack(route, inclusive = true)
 }
 
 private data class TabItem(val route: String, val label: String)
@@ -120,6 +147,8 @@ fun AppNavHost() {
     }
     // 答题页的启动意图：由「开始复习 / 专项练习 / 卡组」等入口写入，StudyScreen 读取后开局。
     var studyIntent by rememberSaveable(stateSaver = StudyIntentSaver) { mutableStateOf(StudyIntent()) }
+    // 练习页的预填（统计页诊断 → 练习页），JSON 字符串以便跨进程重建；练习页消费后清空。
+    var practicePresetJson by rememberSaveable { mutableStateOf<String?>(null) }
 
     val tabs = listOf(
         TabItem(Routes.HOME, "学习"),
@@ -213,16 +242,16 @@ fun AppNavHost() {
                 HomeScreen(
                     onStartStudy = {
                         studyIntent = StudyIntent()
-                        navController.navigate(Routes.STUDY)
+                        navController.push(Routes.STUDY)
                     },
-                    onOpenPractice = { navController.navigate(Routes.PRACTICE) },
-                    onOpenWrongBook = { navController.navigate(Routes.WRONG_BOOK) },
-                    onOpenDecks = { navController.navigate(Routes.DECKS) },
-                    onOpenCodex = { navController.navigate(Routes.CODEX) },
+                    onOpenPractice = { navController.push(Routes.PRACTICE) },
+                    onOpenWrongBook = { navController.push(Routes.WRONG_BOOK) },
+                    onOpenDecks = { navController.push(Routes.DECKS) },
+                    onOpenCodex = { navController.push(Routes.CODEX) },
                     onOpenDomain = { domain ->
                         // 主页点领域卡片 = 直接按该领域开一局复习（计分，不是练习）
                         studyIntent = StudyIntent(domainFilter = domain, limit = 10)
-                        navController.navigate(Routes.STUDY)
+                        navController.push(Routes.STUDY)
                     }
                 )
             }
@@ -239,10 +268,10 @@ fun AppNavHost() {
                             limit = minOf(kpIds.size * 2, 30),
                             sourceLabel = label
                         )
-                        navController.navigate(Routes.STUDY)
+                        navController.push(Routes.STUDY)
                     },
                     onLearnKp = { kpId, title ->
-                        navController.navigate(
+                        navController.push(
                             "learn/$kpId?title=" + java.net.URLEncoder.encode(title, "UTF-8")
                         )
                     }
@@ -250,9 +279,16 @@ fun AppNavHost() {
             }
             composable(Routes.STATS) {
                 StatsScreen(
-                    // 诊断卡「按此建议专练」直达练习页。此前这里用空参调用，
-                    // onOpenPractice 取默认空 lambda，按钮点了没有任何反应（真机走查坐实）。
-                    onOpenPractice = { navController.navigate(Routes.PRACTICE) }
+                    // 诊断卡「按此建议专练」：把建议带到练习页预填。
+                    // 最早这里用空参调用，按钮点了没有任何反应；修好之后也只是打开一张空白表单。
+                    onOpenPractice = { recommendation ->
+                        practicePresetJson = recommendation
+                            ?.let(PracticePreset::from)
+                            ?.let { p ->
+                                runCatching { settleJson.encodeToString(PracticePreset.serializer(), p) }.getOrNull()
+                            }
+                        navController.push(Routes.PRACTICE)
+                    }
                 )
             }
             composable(Routes.SETTINGS) { SettingsScreen() }
@@ -267,12 +303,12 @@ fun AppNavHost() {
                     domainFilter = studyIntent.domainFilter,
                     typeFilter = studyIntent.typeFilter,
                     sourceLabel = studyIntent.sourceLabel,
-                    onExit = { navController.popBackStack() },
+                    onExit = { navController.popRoute(Routes.STUDY) },
                     onFinished = { settle ->
                         lastSettleJson = runCatching {
                             settleJson.encodeToString(SettleUi.serializer(), settle)
                         }.getOrNull()
-                        navController.navigate(Routes.RESULT) {
+                        navController.push(Routes.RESULT) {
                             popUpTo(Routes.STUDY) { inclusive = true }
                         }
                     }
@@ -283,7 +319,7 @@ fun AppNavHost() {
                 if (settle == null) {
                     // 直接进结算页（进程重启）时无数据，回主页
                     LaunchedEffect(Unit) {
-                        navController.navigate(Routes.HOME) {
+                        navController.push(Routes.HOME) {
                             popUpTo(navController.graph.findStartDestination().id) { inclusive = true }
                         }
                     }
@@ -291,7 +327,7 @@ fun AppNavHost() {
                     ResultScreen(
                         settle = settle,
                         onContinue = {
-                            navController.navigate(Routes.HOME) {
+                            navController.push(Routes.HOME) {
                                 popUpTo(navController.graph.findStartDestination().id) { inclusive = true }
                             }
                         }
@@ -309,9 +345,11 @@ fun AppNavHost() {
                             domainFilter = domain,
                             typeFilter = type
                         )
-                        navController.navigate(Routes.STUDY)
+                        navController.push(Routes.STUDY)
                     },
-                    onBack = { navController.popBackStack() }
+                    onBack = { navController.popRoute(Routes.PRACTICE) },
+                    presetJson = practicePresetJson,
+                    onPresetConsumed = { practicePresetJson = null }
                 )
             }
             composable(Routes.WRONG_BOOK) {
@@ -324,17 +362,17 @@ fun AppNavHost() {
                             practice = false,
                             strategy = StartSessionUseCase.PickStrategy.DECK,
                             deckCardIds = cardIds,
-                            limit = cardIds.size.coerceAtMost(20)
+                            limit = cardIds.size.coerceAtMost(WRONG_REPRACTICE_LIMIT)
                         )
-                        navController.navigate(Routes.STUDY)
+                        navController.push(Routes.STUDY)
                     },
                     // 错题详情里的「知识点出处」：直接进讲解页，先学再测。
                     onOpenKp = { kpId, title ->
-                        navController.navigate(
+                        navController.push(
                             "learn/$kpId?title=" + java.net.URLEncoder.encode(title, "UTF-8")
                         )
                     },
-                    onBack = { navController.popBackStack() }
+                    onBack = { navController.popRoute(Routes.WRONG_BOOK) }
                 )
             }
             composable(
@@ -362,16 +400,16 @@ fun AppNavHost() {
                             limit = 10,
                             sourceLabel = t
                         )
-                        navController.navigate(Routes.STUDY)
+                        navController.push(Routes.STUDY)
                     },
-                    onBack = { navController.popBackStack() }
+                    onBack = { navController.popRoute(Routes.LEARN) }
                 )
             }
             composable(Routes.CODEX) {
                 CodexScreen(
-                    onBack = { navController.popBackStack() },
+                    onBack = { navController.popRoute(Routes.CODEX) },
                     onLearnKp = { kpId, title ->
-                        navController.navigate(
+                        navController.push(
                             "learn/$kpId?title=" + java.net.URLEncoder.encode(title, "UTF-8")
                         )
                     }
@@ -379,7 +417,7 @@ fun AppNavHost() {
             }
             composable(Routes.DECKS) {
                 DeckListScreen(
-                    onOpenEditor = { deckId -> navController.navigate(Routes.deckEditor(deckId)) },
+                    onOpenEditor = { deckId -> navController.push(Routes.deckEditor(deckId)) },
                     onStartBattle = { kpIds, cardIds ->
                         studyIntent = StudyIntent(
                             practice = true,
@@ -387,9 +425,9 @@ fun AppNavHost() {
                             deckKpIds = kpIds,
                             deckCardIds = cardIds
                         )
-                        navController.navigate(Routes.STUDY)
+                        navController.push(Routes.STUDY)
                     },
-                    onBack = { navController.popBackStack() }
+                    onBack = { navController.popRoute(Routes.DECKS) }
                 )
             }
             composable(
@@ -404,7 +442,7 @@ fun AppNavHost() {
                 // 必须把路由里的 deckId 传下去：否则「编辑卡组」按空串走「新建」分支，
                 // 保存时新建一条重复卡组，原卡组根本没被修改。
                 DeckEditorScreen(
-                    onBack = { navController.popBackStack() },
+                    onBack = { navController.popRoute(Routes.DECK_EDITOR) },
                     deckId = backStackEntry.arguments?.getString("deckId").orEmpty()
                 )
             }

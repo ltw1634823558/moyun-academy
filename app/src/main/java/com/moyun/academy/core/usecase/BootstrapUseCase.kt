@@ -203,9 +203,30 @@ class BootstrapUseCase(
             // 补卡包：给上面 242 个新 KP 各补第 3 张卡，凑满检定 3 题局。
             // 必须晚于其定义包——补卡包只挂既有 KP，定义包不在前面就导入失败。
         )
+
+        /** 足够覆盖 `"package_id"` 出现在文件开头的常见写法；读不到就退回整份读取，不影响正确性。 */
+        const val PACKAGE_HEAD_BYTES = 4096
+
+        /** 只读资产开头一小段（冷启动查重用）。纯函数，便于单测。 */
+        fun readPackageHead(stream: java.io.InputStream): String {
+            val buf = ByteArray(PACKAGE_HEAD_BYTES)
+            var n = 0
+            while (n < buf.size) {
+                val read = stream.read(buf, n, buf.size - n)
+                if (read <= 0) break
+                n += read
+            }
+            return if (n == 0) "" else String(buf, 0, n, Charsets.UTF_8)
+        }
     }
 
     private suspend fun importContent(assetPath: String): com.moyun.academy.core.data.importer.ContentImporter.ImportResult {
+        // 先只读文件头查「是否已导入」。冷启动时 102 个包基本都已导入，旧实现却把每个包
+        // 整份读成字符串再丢掉——几十 MB 的 IO 和内存分配，只为得到一个「跳过」。
+        val head = context.assets.open(assetPath).use(::readPackageHead)
+        if (importer.alreadyImported(head)) {
+            return ContentImporter.ImportResult.Skipped(ContentImporter.packageIdOf(head).orEmpty())
+        }
         val json = context.assets.open(assetPath).bufferedReader().use { it.readText() }
         return importer.import(json) // 已导入则自动跳过
     }

@@ -2,6 +2,8 @@ package com.moyun.academy.core.domain
 
 import com.moyun.academy.core.model.AnswerLog
 import com.moyun.academy.core.model.Card
+import com.moyun.academy.core.model.CardType
+import com.moyun.academy.core.model.SavedAnswer
 import com.moyun.academy.core.model.SessionEvent
 import com.moyun.academy.core.model.StudySession
 
@@ -19,12 +21,23 @@ import com.moyun.academy.core.model.StudySession
  */
 class SessionEngine {
 
-    /** 创建初始会话。练习局由 practice 标记，结算时不落库。 */
-    fun start(cards: List<Card>, practice: Boolean, now: Long): StudySession {
+    /**
+     * 创建初始会话。练习局由 practice 标记，结算时不落库。
+     *
+     * @param optionSeed 非 null 时把选择题的选项顺序按「这一局」乱序（种子不同顺序不同）。
+     *   题库里四选一的答案 82% 落在 A/B、判断题固定「正确」在前，固定顺序等于送分。
+     *   卡片随会话快照持久化，所以退出重进 / 进程重建后顺序不变；传 null（单测）保持原顺序。
+     */
+    fun start(
+        cards: List<Card>,
+        practice: Boolean,
+        now: Long,
+        optionSeed: Long? = null
+    ): StudySession {
         require(cards.isNotEmpty()) { "会话至少需要一道题" }
         return StudySession(
             phase = StudySession.Phase.QUESTION_SHOW,
-            cards = cards,
+            cards = if (optionSeed == null) cards else cards.map { it.withShuffledOptions(optionSeed) },
             currentIndex = 0,
             combo = 0,
             maxCombo = 0,
@@ -36,10 +49,10 @@ class SessionEngine {
     }
 
     fun reduce(state: StudySession, event: SessionEvent): StudySession = when (event) {
-        is SessionEvent.Answer -> onAnswer(state, event.cardId, event.correct, event.costMs)
+        is SessionEvent.Answer -> onAnswer(state, event.cardId, event.correct, event.costMs, event.answer)
         SessionEvent.Timeout -> {
             val card = state.currentCard
-            if (card == null) state else onAnswer(state, card.cardId, correct = false, costMs = -1L)
+            if (card == null) state else onAnswer(state, card.cardId, correct = false, costMs = -1L, answer = null)
         }
         SessionEvent.Advance -> onAdvance(state)
         SessionEvent.Abandon -> state.copy(phase = StudySession.Phase.FINISHED)
@@ -51,7 +64,13 @@ class SessionEngine {
      * 幂等保护：只在 QUESTION_SHOW 且 cardId 与当前题一致时接受，避免
      * 重复点击/延迟回调把同一道题记两次（原战斗引擎同类问题的修法）。
      */
-    private fun onAnswer(state: StudySession, cardId: String, correct: Boolean, costMs: Long): StudySession {
+    private fun onAnswer(
+        state: StudySession,
+        cardId: String,
+        correct: Boolean,
+        costMs: Long,
+        answer: SavedAnswer?
+    ): StudySession {
         if (state.phase != StudySession.Phase.QUESTION_SHOW) return state
         val card = state.currentCard ?: return state
         if (card.cardId != cardId) return state
@@ -68,18 +87,20 @@ class SessionEngine {
             combo = combo,
             maxCombo = maxOf(state.maxCombo, combo),
             correctCount = state.correctCount + if (correct) 1 else 0,
-            logs = state.logs + log
+            logs = state.logs + log,
+            // 只保留与当前题对应的作答；对不上（不应发生）就不留，界面按「无痕迹」处理
+            lastAnswer = answer?.takeIf { cardId == state.currentCard?.cardId }
         )
     }
 
-    /** RESOLVE → 下一题；已是最后一题则 FINISHED。 */
+    /** RESOLVE → 下一题；已是最后一题则 FINISHED。上一题的作答痕迹随之清掉。 */
     private fun onAdvance(state: StudySession): StudySession {
         if (state.phase != StudySession.Phase.RESOLVE) return state
         val next = state.currentIndex + 1
         return if (next >= state.cards.size) {
-            state.copy(phase = StudySession.Phase.FINISHED)
+            state.copy(phase = StudySession.Phase.FINISHED, lastAnswer = null)
         } else {
-            state.copy(phase = StudySession.Phase.QUESTION_SHOW, currentIndex = next)
+            state.copy(phase = StudySession.Phase.QUESTION_SHOW, currentIndex = next, lastAnswer = null)
         }
     }
 
@@ -93,9 +114,9 @@ class SessionEngine {
         if (state.phase != StudySession.Phase.QUESTION_SHOW) return state
         val next = state.currentIndex + 1
         return if (next >= state.cards.size) {
-            state.copy(phase = StudySession.Phase.FINISHED)
+            state.copy(phase = StudySession.Phase.FINISHED, lastAnswer = null)
         } else {
-            state.copy(currentIndex = next)
+            state.copy(currentIndex = next, lastAnswer = null)
         }
     }
 
@@ -113,4 +134,26 @@ class SessionEngine {
             else -> 3
         }
     }
+}
+
+/**
+ * 打乱选择题的选项顺序，并同步搬动正确项下标。
+ *
+ * 四选一 / 多选 / 判断题都乱序。判断题以前固定「正确 / 错误」，而题库里 85% 的判断题答案
+ * 就是「正确」，闭着眼点第一项就能过；顺序随机之后至少得看一眼题干。
+ * 文本类题不动：它们的 `options[0]` 是参考答案本身，动了判分就错。
+ */
+internal fun Card.withShuffledOptions(seed: Long): Card {
+    val shufflable = when (type) {
+        CardType.SINGLE_CHOICE, CardType.MULTIPLE_CHOICE -> options.size >= 3
+        CardType.TRUE_FALSE -> options.size >= 2
+        else -> false
+    }
+    if (!shufflable) return this
+    // 每张卡各自的种子：同一场里不同卡的排列互不相同
+    val order = options.indices.shuffled(kotlin.random.Random(seed + cardId.hashCode().toLong() * 31L))
+    return copy(
+        options = order.map { options[it] },
+        correctOptionIndexes = correctOptionIndexes.map { old -> order.indexOf(old) }.sorted()
+    )
 }

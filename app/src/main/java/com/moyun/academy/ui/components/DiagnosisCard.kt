@@ -57,15 +57,25 @@ fun DiagnosisCard(
                 color = if (result.recommendation != null) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
             )
 
+            // 两张榜单都是按正确率升序取前两名，里面可能有并不薄弱的项：
+            // 榜上没有低于阈值的就别叫「薄弱」，否则 100% 的领域也挂在「薄弱领域」标题下面。
             if (result.domainStats.isNotEmpty()) {
-                Text("薄弱领域（真实正确率）", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                val anyWeak = result.domainStats.take(2).any { it.rate < DiagnosisEngine.WEAK_RATE }
+                Text(
+                    if (anyWeak) "薄弱领域（真实正确率）" else "各领域（真实正确率）",
+                    style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold
+                )
                 result.domainStats.take(2).forEach { s ->
                     AccuracyRow(s.domain.label, s.rate, s.total, s.rate < DiagnosisEngine.WEAK_RATE)
                 }
             }
 
             if (result.typeStats.isNotEmpty()) {
-                Text("薄弱题型（真实正确率）", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                val anyWeak = result.typeStats.take(2).any { it.rate < DiagnosisEngine.WEAK_RATE }
+                Text(
+                    if (anyWeak) "薄弱题型（真实正确率）" else "各题型（真实正确率）",
+                    style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold
+                )
                 result.typeStats.take(2).forEach { s ->
                     AccuracyRow(
                         DiagnosisEngine.typeLabel(s.type), s.rate, s.total,

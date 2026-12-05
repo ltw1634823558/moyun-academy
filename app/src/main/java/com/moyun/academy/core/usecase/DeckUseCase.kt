@@ -6,7 +6,7 @@ import com.moyun.academy.core.data.room.dao.LearningDao
 import com.moyun.academy.core.data.room.entity.DeckCardEntity
 import com.moyun.academy.core.data.room.entity.DeckEntity
 import com.moyun.academy.core.data.room.entity.DeckKpEntity
-import com.moyun.academy.core.data.toCard
+import com.moyun.academy.core.data.toCards
 import com.moyun.academy.core.domain.DeckRules
 import com.moyun.academy.core.model.SrsState
 import kotlinx.coroutines.sync.Mutex
@@ -67,7 +67,7 @@ class DeckUseCase @Inject constructor(
         val cardMembers = deckDao.allCardMembers().groupBy { it.deckId }
         val allKps = learningDao.allKps()
         val mastery = allKps.associate { it.kpId to it.mastery }
-        val cards = learningDao.allCards().map { it.toCard(allKps) }
+        val cards = learningDao.allCards().toCards(allKps)
         val srs = learningDao.allSrs().associate {
             it.cardId to SrsState(it.cardId, it.repetitions, it.intervalDays, it.ease, it.lapses, it.dueDate)
         }

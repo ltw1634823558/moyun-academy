@@ -39,12 +39,16 @@ class SrsScheduler(private val config: SrsConfig = SrsConfig.Default) {
                 }
             }.coerceAtMost(config.maxIntervalDays)
             val newEase = (state.easeFactor + config.easeBonus).coerceAtMost(config.easeMax)
+            // 答对若干次后清空 lapses：错题本的自动项以 lapses>0 为准，不清的话答错的卡
+            // 永远留在错题本里（旧实现正是如此，与「答对重练后移出」的注释相反）。
+            // 答错会把 repetitions 归零，所以 rep 达到阈值就等于「自上次答错起连续答对」。
+            val lapses = if (rep >= config.lapseClearRepetitions) 0 else state.lapses
             SrsState(
                 cardId = state.cardId,
                 repetitions = rep,
                 intervalDays = interval,
                 easeFactor = newEase,
-                lapses = state.lapses,
+                lapses = lapses,
                 dueAt = now + interval * DAY_MS,
                 lastGrade = g
             )
@@ -64,7 +68,12 @@ data class SrsConfig(
     val easeMax: Float = 3.0f,
     val easePenalty: Float = 0.2f,
     val easeBonus: Float = 0.1f,
-    val lapseIntervalDays: Int = 1
+    val lapseIntervalDays: Int = 1,
+    /**
+     * 自上次答错起连续答对达到这个次数，就把 lapses 清零（错题本自动项随之移出）。
+     * 设 2 而不是 1：答错后隔一天再答对一次，才算真的记住；只对一次就移出太松。
+     */
+    val lapseClearRepetitions: Int = 2
 ) {
     companion object { val Default = SrsConfig() }
 }

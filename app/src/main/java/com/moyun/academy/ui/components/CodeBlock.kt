@@ -19,6 +19,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -146,12 +149,10 @@ fun CodeBlock(
                 ) {
                     shown.indices.forEach { i ->
                         Text(
-                            "${i + 1}",
-                            color = CodeTheme.LineNumber,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            textAlign = TextAlign.End,
-                            modifier = Modifier
+                        "${i + 1}",
+                        color = CodeTheme.LineNumber,
+                        style = GutterTextStyle,
+                        modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(end = 6.dp)
                         )
@@ -168,7 +169,7 @@ fun CodeBlock(
                     shown.forEach { lineTokens ->
                         if (lineTokens.isEmpty()) {
                             // 空行也要占一行高度，否则行号与内容错位
-                            Text(" ", fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                            Text(" ", style = CodeTextStyle)
                         } else {
                             Text(
                                 buildAnnotatedString {
@@ -176,11 +177,9 @@ fun CodeBlock(
                                         withStyle(kindStyle(tok.kind)) { append(tok.text) }
                                     }
                                 },
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
+                                style = CodeTextStyle,
                                 color = CodeTheme.Plain,
-                                softWrap = false,
-                                lineHeight = 18.sp
+                                softWrap = false
                             )
                         }
                     }
@@ -222,6 +221,37 @@ private fun Modifier.clickableNoRipple(onClick: () -> Unit): Modifier =
         indication = null,
         onClick = onClick
     )
+
+/**
+ * 代码行的行高设置：行号 / 代码 / 空行三处必须用**同一套**，否则行号会逐行错位。
+ *
+ * 以前只有代码行写了 `lineHeight = 18.sp`，行号（11sp）与空行各按自己的字号和字体度量算高度，
+ * 每遇到一个空行就差一点，几十行下来行号已经对不上代码。
+ * - 固定 18sp 行高 + 居中：每行占的高度与字体回退（中文、符号落到别的字体）无关；
+ * - Trim.None：首行和末行也保留完整行高，与上下 10dp 内边距对齐；
+ * - includeFontPadding = false：不再额外塞进字体自身的上下留白。
+ */
+private val CodeLineHeight = 18.sp
+private val CodeLineHeightStyle = LineHeightStyle(
+    alignment = LineHeightStyle.Alignment.Center,
+    trim = LineHeightStyle.Trim.None
+)
+private val CodePlatformStyle = PlatformTextStyle(includeFontPadding = false)
+private val GutterTextStyle = TextStyle(
+    fontSize = 11.sp,
+    fontFamily = FontFamily.Monospace,
+    textAlign = TextAlign.End,
+    lineHeight = CodeLineHeight,
+    lineHeightStyle = CodeLineHeightStyle,
+    platformStyle = CodePlatformStyle
+)
+private val CodeTextStyle = TextStyle(
+    fontSize = 12.sp,
+    fontFamily = FontFamily.Monospace,
+    lineHeight = CodeLineHeight,
+    lineHeightStyle = CodeLineHeightStyle,
+    platformStyle = CodePlatformStyle
+)
 
 /** token 类型 → 文字样式。颜色与主题无关，固定深色配色。 */
 private fun kindStyle(kind: CodeHighlighter.TokenKind): SpanStyle = when (kind) {

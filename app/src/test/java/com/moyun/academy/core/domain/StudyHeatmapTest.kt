@@ -35,9 +35,34 @@ class StudyHeatmapTest {
     }
 
     @Test
-    fun `昨天有今天没有则 streak 断开`() {
+    fun `昨天有今天没有则不断签`() {
+        // 今天还没学不算断签：与同屏「研习台账」卡（HabitEngine）同口径。
+        // 旧实现在这里给 0，同一屏两张卡的连续天数对不上。
         val result = StudyHeatmap.compute(timestampsForDays(1, 2))
-        assertThat(result.streak).isEqualTo(0)
+        assertThat(result.streak).isEqualTo(2)
+        assertThat(result.studiedToday).isFalse()
+    }
+
+    @Test
+    fun `连续天数与 HabitEngine 始终一致`() {
+        val zone = java.time.ZoneOffset.UTC
+        val now = 1000L * DAY + 12 * 3600_000L // 固定某天正午，避免跨日边界
+        fun both(daysAgo: List<Int>): Pair<Int, Int> {
+            val timestamps = daysAgo.map { now - it * DAY }
+            val heatmap = StudyHeatmap.compute(timestamps, now = now, zone = zone)
+            val habit = HabitEngine.evaluate(
+                daysAgo.map { HabitDay(epochDay = now / DAY - it, count = 1) },
+                todayEpochDay = now / DAY
+            )
+            assertThat(heatmap.bestStreak).isEqualTo(habit.longestStreak)
+            return heatmap.streak to habit.currentStreak
+        }
+        // 今天学过：都从今天回溯
+        assertThat(both(listOf(0, 1, 2, 5, 6, 40))).isEqualTo(3 to 3)
+        // 今天还没学：都从昨天回溯
+        assertThat(both(listOf(1, 2, 3, 30))).isEqualTo(3 to 3)
+        // 前天断了：都是 0
+        assertThat(both(listOf(2, 3, 4))).isEqualTo(0 to 0)
     }
 
     @Test

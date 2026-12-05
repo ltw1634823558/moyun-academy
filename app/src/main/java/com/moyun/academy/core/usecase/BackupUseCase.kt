@@ -93,6 +93,8 @@ class BackupUseCase(
         val srsCount: Int,
         val answerCount: Int,
         val deckCount: Int,
+        /** 本机现有的卡组数：备份里带卡组时恢复是整体替换，确认框要据此提醒会丢哪些。 */
+        val localDeckCount: Int = 0,
         val warnings: List<String> = emptyList(),
         val encrypted: Boolean = false
     )
@@ -195,6 +197,7 @@ class BackupUseCase(
                     srsCount = payload.srs.size,
                     answerCount = payload.answers.size,
                     deckCount = payload.decks?.size ?: 0,
+                    localDeckCount = decks.snapshot().size,
                     warnings = buildList {
                         if (payload.version > 2) add("备份由更新版本导出，多余字段会被忽略")
                         if ((backupIds - localIds).isNotEmpty()) {

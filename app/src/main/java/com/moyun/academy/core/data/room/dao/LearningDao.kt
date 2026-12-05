@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.Flow
 
 /**
  * 学习域 DAO：知识点 / 前置 / 卡片 / SRS / 卡组。
- * getDueCards 按 16.3：due_date <= now 且发布状态，宿敌(lapses 高)优先，limit 边界。
+ * 到期卡计数见 [reviewDueCount]（新卡与未解锁知识点的卡不计入）。
  */
 @Dao
 interface LearningDao {
@@ -66,6 +66,10 @@ interface LearningDao {
     @Query("SELECT * FROM cards WHERE status = 0")
     suspend fun drafts(): List<CardEntity>
 
+    /** 题库总卡数（首页概览用；只需要个数时不必把整表读出来）。 */
+    @Query("SELECT COUNT(*) FROM cards")
+    suspend fun cardCount(): Int
+
     @Query("SELECT COUNT(*) FROM cards WHERE status = 0")
     suspend fun draftCount(): Int
 
@@ -89,26 +93,38 @@ interface LearningDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSrs(state: SrsStateEntity)
 
-    /** 到期且解锁由 UseCase 侧过滤（解锁依赖 mastery，属领域逻辑）；此处按宿敌优先+到期排序。 */
+    /** 到期且解锁由 UseCase 侧过滤（解锁依赖 mastery，属领域逻辑）。 */
+    @Query("SELECT * FROM kp_prereq")
+    suspend fun allPrereqs(): List<KpPrereqEntity>
+
+    /** 已发布卡的归属知识点（轻量投影）：只做范围判断时不必把 extra_json 整列读出来。 */
+    @Query("SELECT cardId, kpId FROM cards WHERE status = 1")
+    suspend fun cardKpRows(): List<CardKpRow>
+
+    /**
+     * 真正等着复习的卡数（首页「待复习」、每日提醒的数字来源）。
+     *
+     * 两道门槛，缺一个数字就会虚高到吓人：
+     *  - **学过至少一次**（repetitions>0 或 lapses>0）：从没见过的卡是「新卡」，不是逾期的复习任务。
+     *    否则首装当天全库都算到期，用户答了 10 题就看到「逾期一千多」；
+     *  - **所属知识点已解锁**：锁在后面的知识点下的卡，当前根本取不到，不该催用户复习。
+     */
     @Query(
         """
-        SELECT c.* FROM cards c
+        SELECT COUNT(*) FROM cards c
         INNER JOIN srs_states s ON c.cardId = s.cardId
         WHERE c.status = 1 AND s.dueDate <= :now
-        ORDER BY s.lapses DESC, s.dueDate ASC, c.cardId ASC
-        LIMIT :limit
+          AND (s.repetitions > 0 OR s.lapses > 0)
+          AND NOT EXISTS (
+              SELECT 1 FROM kp_prereq p
+              INNER JOIN knowledge_points k ON k.kpId = p.prereqId
+              WHERE p.kpId = c.kpId AND k.mastery < :threshold
+          )
         """
     )
-    suspend fun getDueCards(now: Long, limit: Int): List<CardEntity>
+    suspend fun reviewDueCount(now: Long, threshold: Float): Int
 
-    @Query("SELECT COUNT(*) FROM cards c INNER JOIN srs_states s ON c.cardId = s.cardId WHERE c.status = 1 AND s.dueDate <= :now")
-    suspend fun dueCount(now: Long): Int
-
-    /** 响应式到期计数：打完一场战斗后设置页的「复习排期」按钮能立刻跟着变。 */
-    @Query("SELECT COUNT(*) FROM cards c INNER JOIN srs_states s ON c.cardId = s.cardId WHERE c.status = 1 AND s.dueDate <= :now")
-    fun observeDueCount(now: Long): Flow<Int>
-
-    /** 宿敌卡（P6 错题本）：lapses>0 按答错次数降序，最近的排期靠前。 */
+    /** 宿敌卡（P6 错题本自动项）：lapses>0 按答错次数降序，最近的排期靠前。连续答对后 lapses 清零即移出。 */
     @Query(
         """
         SELECT c.* FROM cards c INNER JOIN srs_states s ON c.cardId = s.cardId
@@ -154,7 +170,7 @@ interface LearningDao {
 
     /**
      * P25：某知识点最近的作答对错（时间倒序），用于「连续答对 N 次」判定。
-     * 只读 `battle_answers`——练习/自测不写这张表，所以刷自测凑不出连对，与设计底线一致。
+     * 复习局与练习局都写这张表，所以练习里的连对同样算数。
      */
     @Query(
         """
@@ -182,10 +198,10 @@ interface LearningDao {
     suspend fun recentAnswersWithKp(limit: Int = 5000): List<KpAnswerRow>
 
     /**
-     * 有真实作答的知识点集合（「有作答即点亮」的唯一数据源）。
+     * 有作答记录的知识点集合（「有作答即点亮」的唯一数据源）。
      *
-     * 只读 `battle_answers`：练习/自测不写这张表，所以刷自测不会点亮知识点，
-     * 与「练习不计掌握度」的设计底线一致。
+     * 复习局与练习局都写 `battle_answers`（做题即学习），所以专项练习、卡组自测同样会点亮知识点；
+     * 掌握度与点亮是两件事，前者另算。
      */
     @Query(
         """

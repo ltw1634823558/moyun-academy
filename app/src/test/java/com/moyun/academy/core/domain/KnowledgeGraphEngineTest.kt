@@ -198,16 +198,37 @@ class KnowledgeGraphEngineTest {
 
     @Test
     fun `answered node is lit regardless of mastery`() {
-        // 有作答即点亮：掌握度 0 但答过题也算亮；前置亮则后继可点亮。
+        // 有作答即点亮：掌握度 0 但答过题也算亮。
         val r = KnowledgeGraphEngine.compute(
             listOf(
                 node("a", 0f).copy(answered = true),
                 node("b", 0f, "a")
             )
         )
-        val stateOf = r.nodes.associate { it.kpId to it.state }
-        assertEquals(NodeState.LIT, stateOf["a"])
-        assertEquals(NodeState.READY, stateOf["b"])
+        assertEquals(NodeState.LIT, r.nodes.first { it.kpId == "a" }.state)
+    }
+
+    @Test
+    fun `可点亮按掌握度判定 与出题引擎的解锁口径一致`() {
+        // 前置答过一题（已点亮）但掌握度 0.2，没到解锁线 0.5：
+        // 出题引擎不会给后继出题，图谱不能显示成「可点亮」。
+        val weakParent = listOf(
+            node("a", 0.2f).copy(answered = true),
+            node("b", 0f, "a")
+        )
+        val b = KnowledgeGraphEngine.compute(weakParent).nodes.first { it.kpId == "b" }
+        assertEquals(NodeState.LOCKED, b.state)
+        assertEquals(listOf("a"), b.suggestFirst) // 亮了但没练够，仍然建议先回去练它
+
+        val engine = QuestionEngine()
+        val mastery = weakParent.associate { it.kpId to it.mastery }
+        assertEquals(false, engine.isUnlocked(listOf("a"), mastery))
+
+        // 掌握度到了解锁线：图谱可点亮，出题引擎也解锁
+        val strong = listOf(node("a", 0.5f).copy(answered = true), node("b", 0f, "a"))
+        val ready = KnowledgeGraphEngine.compute(strong).nodes.first { it.kpId == "b" }
+        assertEquals(NodeState.READY, ready.state)
+        assertEquals(true, engine.isUnlocked(listOf("a"), strong.associate { it.kpId to it.mastery }))
     }
 
     @Test

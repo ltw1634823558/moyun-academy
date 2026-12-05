@@ -22,7 +22,7 @@ object StudyHeatmap {
     data class HeatmapResult(
         /** 最近 N 天的热力格（从旧到新排列） */
         val cells: List<DayCell>,
-        /** 当前连续打卡天数 */
+        /** 当前连续打卡天数：今天有作答从今天回溯，否则从昨天回溯（今天还没学不算断签） */
         val streak: Int,
         /** 历史最长连续打卡天数 */
         val bestStreak: Int,
@@ -63,20 +63,22 @@ object StudyHeatmap {
             DayCell(daysAgo = ago, count = count, level = heatLevel(count))
         }
 
-        // 从今天往回扫描全部天数
+        // 连续打卡：与 HabitEngine（同屏的「研习台账」卡）同口径——今天还没学不算断签，从昨天回溯。
+        // 旧实现在今天没作答时直接给 0，于是同一屏一张卡写「连续 0 天」、另一张写「当前连续 5 天」。
+        fun studied(daysAgo: Int) = (byDay[daysAgo] ?: 0) > 0
         var streak = 0
+        var ago = if (studied(0)) 0 else 1
+        while (ago < days && studied(ago)) {
+            streak++
+            ago++
+        }
+
+        // 历史最长：窗口内最长的一段连续有作答日
         var best = 0
-        var current = 0
-        var streakDone = false
-        for (ago in 0 until days) {
-            if ((byDay[ago] ?: 0) > 0) {
-                current++
-                if (current > best) best = current
-                if (!streakDone && ago == streak) streak = current
-            } else {
-                if (!streakDone && ago == streak) streakDone = true
-                current = 0
-            }
+        var running = 0
+        for (d in days - 1 downTo 0) {
+            running = if (studied(d)) running + 1 else 0
+            if (running > best) best = running
         }
 
         val todayCount = byDay[0] ?: 0

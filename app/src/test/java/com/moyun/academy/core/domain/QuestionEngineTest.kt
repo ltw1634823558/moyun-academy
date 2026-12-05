@@ -20,7 +20,7 @@ class QuestionEngineTest {
         explanation = "", difficulty = 2, mastery = 0.5f
     )
 
-    private fun srs(cardId: String, dueAt: Long, lapses: Int) = SrsState(
+    private fun srs(cardId: String, dueAt: Long, lapses: Int = 0) = SrsState(
         cardId = cardId, dueAt = dueAt, lapses = lapses
     )
 
@@ -127,5 +127,59 @@ class QuestionEngineTest {
         val srsMap = mapOf("c1" to srs("c1", 0L, 0))
         assertThat(engine.pickTopUpCards(cards, srsMap, 0, setOf("K1"))).isEmpty()
         assertThat(engine.pickTopUpCards(cards, srsMap, 3, setOf("K9"))).isEmpty()
+    }
+
+    // ---------- 新卡节奏：先清复习任务，新卡按每局上限放行 ----------
+
+    @Test
+    fun `includeNew 为 false 时只取学过的到期卡`() {
+        val now = 1_000_000L
+        val cards = listOf(card("fresh", "K1"), card("lapsed", "K1"), card("seen", "K1"), card("locked", "K2"))
+        val srsMap = mapOf(
+            "fresh" to srs("fresh", now - 1, lapses = 0),      // 从没见过 → 新卡
+            "lapsed" to srs("lapsed", now - 1, lapses = 1),    // 答错过 → 学过
+            "seen" to SrsState("seen", repetitions = 2, dueAt = now - 1),
+            "locked" to srs("locked", now - 1, lapses = 0)
+        )
+        // 默认行为不变：到期卡全取（宿敌优先，再按 cardId）
+        assertThat(engine.pickDueCards(cards, srsMap, now, 10, setOf("K1")).map { it.cardId })
+            .containsExactly("lapsed", "fresh", "seen").inOrder()
+        assertThat(engine.pickDueCards(cards, srsMap, now, 10, setOf("K1"), includeNew = false).map { it.cardId })
+            .containsExactly("lapsed", "seen").inOrder()
+    }
+
+    @Test
+    fun `新卡每局限量 只进取得到且没学过的卡`() {
+        val now = 1_000_000L
+        val cards = (1..8).map { card("n$it", "K1") } + card("locked", "K2")
+        val srsMap = cards.associate { c ->
+            // n8 的首见日期还没到，其余都已到
+            c.cardId to srs(c.cardId, if (c.cardId == "n8") now + 50 else now - 10)
+        }
+        assertThat(engine.pickNewCards(cards, srsMap, now, 3, setOf("K1")).map { it.cardId })
+            .containsExactly("n1", "n2", "n3").inOrder()
+        // 还没到首见日期的排在已到的后面
+        assertThat(engine.pickNewCards(cards, srsMap, now, 8, setOf("K1")).map { it.cardId }.last()).isEqualTo("n8")
+        // 排除已选的卡
+        assertThat(engine.pickNewCards(cards, srsMap, now, 8, setOf("K1"), excludeCardIds = setOf("n1")))
+            .doesNotContain(cards[0])
+    }
+
+    @Test
+    fun `首见日期全都没到时也照样放行 不至于开不了局`() {
+        // 首见日期按 UTC 零点算，东八区早上八点前装的用户当天的卡都「还没到」
+        val now = 1_000_000L
+        val cards = listOf(card("u1", "K1"), card("u2", "K1"))
+        val srsMap = cards.associate { it.cardId to srs(it.cardId, now + 100) }
+        assertThat(engine.pickNewCards(cards, srsMap, now, 5, setOf("K1"))).hasSize(2)
+        assertThat(engine.pickNewCards(cards, srsMap, now, 0, setOf("K1"))).isEmpty()
+    }
+
+    @Test
+    fun `学过的判定 答对过或答错过都算`() {
+        assertThat(engine.isSeen(null)).isFalse()
+        assertThat(engine.isSeen(srs("c", 0, lapses = 0))).isFalse()
+        assertThat(engine.isSeen(SrsState("c", repetitions = 1))).isTrue()
+        assertThat(engine.isSeen(srs("c", 0, lapses = 1))).isTrue()
     }
 }

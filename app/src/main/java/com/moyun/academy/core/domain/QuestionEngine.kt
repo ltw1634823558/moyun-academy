@@ -74,23 +74,62 @@ class QuestionEngine(private val config: QuestionConfig = QuestionConfig.Default
     /**
      * 到期抽题（16.3 / 17.4）：仅 status 发布、到期、且所属 KP 已解锁；
      * 排序 宿敌(lapses 降序) → 到期时间升序 → cardId 稳定序；limit 边界（<=0 返回空）。
+     *
+     * @param includeNew false 时只取「学过」的卡。日常复习用它先清复习任务，新卡再由
+     *   [pickNewCards] 按节奏放行——否则首装当天全库都算到期，一局只能答 5 题，逾期数只会越滚越大。
      */
     fun pickDueCards(
         candidates: List<Card>,
         srsMap: Map<String, SrsState>,
         now: Long,
         limit: Int,
-        unlockedKpIds: Set<String>
+        unlockedKpIds: Set<String>,
+        includeNew: Boolean = true
     ): List<Card> {
         if (limit <= 0) return emptyList()
         return candidates
             .asSequence()
             .filter { it.kpId in unlockedKpIds }
             .filter { card -> srsMap[card.cardId]?.dueAt?.let { it <= now } ?: false }
+            .filter { includeNew || isSeen(srsMap[it.cardId]) }
             .sortedWith(
                 compareByDescending<Card> { srsMap[it.cardId]?.lapses ?: 0 }
                     .thenBy { srsMap[it.cardId]?.dueAt ?: Long.MAX_VALUE }
                     .thenBy { it.cardId }
+            )
+            .take(limit)
+            .toList()
+    }
+
+    /** 学过的卡：至少答过一次（答对过，或答错过）。从没见过的卡是新卡，不是到期的复习任务。 */
+    fun isSeen(srs: SrsState?): Boolean = srs != null && (srs.repetitions > 0 || srs.lapses > 0)
+
+    /** 每局最多放行多少张新卡，见 [QuestionConfig.newCardsPerSession]。 */
+    val newCardsPerSession: Int get() = config.newCardsPerSession
+
+    /**
+     * 新卡放行（P2 节奏）：每局最多 [limit] 张，既保证「学新」不被复习任务挤没，
+     * 也不会让几百张没见过的卡同一天涌进来。
+     *
+     * 排序：已到首见日期的在前（按首见日期、cardId），还没到的垫后。
+     * 首见日期按 UTC 零点算，东八区早上八点前装的用户当天的卡都「还没到」——
+     * 这时宁可提前放行几张，也不能让开局报「暂无可用题目」。
+     */
+    fun pickNewCards(
+        candidates: List<Card>,
+        srsMap: Map<String, SrsState>,
+        now: Long,
+        limit: Int,
+        unlockedKpIds: Set<String>,
+        excludeCardIds: Set<String> = emptySet()
+    ): List<Card> {
+        if (limit <= 0) return emptyList()
+        fun firstSeenAt(c: Card) = srsMap[c.cardId]?.dueAt ?: 0L
+        return candidates
+            .asSequence()
+            .filter { it.kpId in unlockedKpIds && it.cardId !in excludeCardIds && !isSeen(srsMap[it.cardId]) }
+            .sortedWith(
+                compareBy<Card>({ firstSeenAt(it) > now }, { firstSeenAt(it) }, { it.cardId })
             )
             .take(limit)
             .toList()
@@ -141,53 +180,83 @@ class QuestionEngine(private val config: QuestionConfig = QuestionConfig.Default
         if (domain == null) candidates else candidates.filter { it.domain == domain }
 
     /**
-     * 弱项特训：按所属 KP 掌握度升序（最薄弱的先练），同 KP 内按 cardId 稳定序。
+     * 弱项特训：按所属 KP 掌握度升序（最薄弱的先练），同掌握度内**最久没练的先出**，最后按 cardId。
      * 不看到期时间——练习的意义就是主动去碰还没掌握的内容。
+     *
+     * @param lastAnswered 卡 → 最近一次作答时刻；没答过的排最前。
+     *   没有它时练习局每次都出同一批题：练习不改排期也不降掌握度，排序依据永远不变。
      */
     fun pickWeakCards(
         candidates: List<Card>,
         kpMastery: Map<String, Float>,
-        limit: Int
+        limit: Int,
+        lastAnswered: Map<String, Long> = emptyMap()
     ): List<Card> {
         if (limit <= 0) return emptyList()
         return candidates
             .sortedWith(
-                compareBy<Card> { kpMastery[it.kpId] ?: 0f }
-                    .thenBy { it.cardId }
+                compareBy<Card>({ kpMastery[it.kpId] ?: 0f }, { lastAnsweredAt(it, lastAnswered) }, { it.cardId })
             )
             .take(limit)
     }
 
-    /** 题型专练：只取指定题型（面试突击某类题时用），按 KP 掌握度升序。 */
-    fun pickByType(candidates: List<Card>, type: CardType, limit: Int): List<Card> {
+    /**
+     * 题型专练：只取指定题型（面试突击某类题时用），按 KP 掌握度升序，同级内最久没练的先出。
+     * 旧实现直接 `take(limit)`，按 cardId 永远是同一批题。
+     */
+    fun pickByType(
+        candidates: List<Card>,
+        type: CardType,
+        limit: Int,
+        kpMastery: Map<String, Float> = emptyMap(),
+        lastAnswered: Map<String, Long> = emptyMap()
+    ): List<Card> {
         if (limit <= 0) return emptyList()
-        return candidates.filter { it.type == type }.take(limit)
+        return candidates
+            .asSequence()
+            .filter { it.type == type }
+            .sortedWith(
+                compareBy<Card>({ kpMastery[it.kpId] ?: 0f }, { lastAnsweredAt(it, lastAnswered) }, { it.cardId })
+            )
+            .take(limit)
+            .toList()
     }
 
     /**
      * 宿敌卡清剿：只取 lapses>0 的卡，按 lapses 降序（错得最多的先练）。
      * 与 pickDueCards 不同：不看到期时间，lapses>0 的卡随时可重练。
+     * 同样次数内最久没练的先出——练习局不改 lapses，不轮换的话每次都是那几道。
      */
     fun pickNemesisCards(
         candidates: List<Card>,
         srsMap: Map<String, SrsState>,
-        limit: Int
+        limit: Int,
+        lastAnswered: Map<String, Long> = emptyMap()
     ): List<Card> {
         if (limit <= 0) return emptyList()
         return candidates
             .filter { (srsMap[it.cardId]?.lapses ?: 0) > 0 }
             .sortedWith(
                 compareByDescending<Card> { srsMap[it.cardId]?.lapses ?: 0 }
+                    .thenBy { lastAnsweredAt(it, lastAnswered) }
                     .thenBy { srsMap[it.cardId]?.dueAt ?: Long.MAX_VALUE }
                     .thenBy { it.cardId }
             )
             .take(limit)
     }
+
+    private fun lastAnsweredAt(card: Card, lastAnswered: Map<String, Long>): Long =
+        lastAnswered[card.cardId] ?: 0L
 }
 
 data class QuestionConfig(
     val unlockMasteryThreshold: Float = 0.5f,
-    val defaultDueLimit: Int = 20
+    val defaultDueLimit: Int = 20,
+    /**
+     * 每局最多放行的新卡数。题库 3738 张，首见日期只摊 7 天（约 534 张/天），
+     * 而一局复习通常只有 5 题；不设上限的话新卡永远清不完，逾期数字只会劝退。
+     */
+    val newCardsPerSession: Int = 5
 ) {
     companion object { val Default = QuestionConfig() }
 }

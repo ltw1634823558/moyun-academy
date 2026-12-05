@@ -1,6 +1,7 @@
 package com.moyun.academy.core.data.importer
 
 import com.google.common.truth.Truth.assertThat
+import kotlinx.serialization.decodeFromString
 import org.junit.Test
 
 /** 内建内容包校验：确保随包分发的 D3/D6 JSON 通过 schema+DAG 校验（史实 source_ref 全部存在）。 */
@@ -391,19 +392,72 @@ class ShippedContentTest {
         }
     }
 
+    /**
+     * 文本题参考答案切出的每个片段都必须是完整答案（括号配平）。
+     *
+     * 判分器按最外层的「/」「、」切分可接受写法。若参考答案在括号里也用斜杠列举，
+     * 而切分见斜杠就切，就会得到「…（应用」「下游）」这样的半截——完整答案判错、半截反而判对。
+     * D3-subjective-v1-C6 真实踩过；这条闸门守住以后不再出现同类答案。
+     */
+    @Test
+    fun `文本题参考答案切出的片段必须是完整答案`() {
+        val dir = java.io.File("src/main/assets/content")
+        check(dir.isDirectory) { "找不到内容包目录 ${dir.absolutePath}" }
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val textTypes = setOf("C4", "C7", "C8", "C9")
+        val brackets = listOf('（' to '）', '(' to ')', '【' to '】', '[' to ']', '「' to '」')
+        var checked = 0
+        dir.listFiles()!!.filter { it.extension == "json" }.sortedBy { it.name }.forEach { file ->
+            val pkg = json.decodeFromString<ContentPackageDto>(file.readText())
+            val cards = pkg.knowledgePoints.flatMap { it.cards } + pkg.cardSupplements.flatMap { it.cards }
+            cards.filter { it.type.uppercase() in textTypes }.forEach { card ->
+                checked++
+                com.moyun.academy.core.domain.AnswerEvaluator.splitAccepted(card.answer).forEach { fragment ->
+                    val balanced = brackets.all { (open, close) ->
+                        fragment.count { it == open } == fragment.count { it == close }
+                    }
+                    check(balanced) {
+                        "${file.name} 的文本题「${card.question.take(24)}…」参考答案「${card.answer}」" +
+                            "切出了半截片段「$fragment」：括号内的斜杠不是分隔符，请改写参考答案"
+                    }
+                }
+            }
+        }
+        assertThat(checked).isGreaterThan(100)
+    }
+
     @Test
     fun `主观题包每张卡都能被正确判分`() {
         val ok = validator.validate(load("content/d3-subjective-v1.json")) as ContentValidator.ValidationResult.Ok
         ok.pkg.cards.forEach { card ->
-            val firstAccepted = card.options.first().split("/").first().trim()
-            assertThat(
-                com.moyun.academy.core.domain.AnswerEvaluator.evaluate(card, text = firstAccepted).correct
-            ).isTrue()
+            // 每一种可接受写法都要判对：切分规则与判分器同源（括号内的斜杠不是分隔符）。
+            // 旧写法是自己按「/」硬切取第一段，恰好把括号里的半截答案当成了正确答案。
+            com.moyun.academy.core.domain.AnswerEvaluator.acceptedAnswersOf(card.options.first()).forEach { accepted ->
+                assertThat(
+                    com.moyun.academy.core.domain.AnswerEvaluator.evaluate(card, text = accepted.trim()).correct
+                ).isTrue()
+            }
             assertThat(
                 com.moyun.academy.core.domain.AnswerEvaluator.evaluate(card, text = "完全不相关的作答").correct
             ).isFalse()
             // 文本类题必须允许自评降级
             assertThat(com.moyun.academy.core.domain.AnswerEvaluator.supportsSelfAssessment(card.type)).isTrue()
+        }
+    }
+
+    /**
+     * 冷启动只读每个包开头几 KB 来查重。这条快路径必须对全部随包包生效——
+     * 哪个包的 package_id 写得靠后，它就会悄悄退回整份读取。
+     */
+    @Test
+    fun `随包内容包的 package_id 都在文件开头 冷启动查重快路径全部命中`() {
+        com.moyun.academy.core.usecase.BootstrapUseCase.SHIPPED_PACKAGES.forEach { path ->
+            val file = java.io.File("src/main/assets/$path")
+            check(file.isFile) { "找不到 $path" }
+            val head = file.inputStream().use(com.moyun.academy.core.usecase.BootstrapUseCase::readPackageHead)
+            val id = ContentImporter.packageIdOf(head)
+            checkNotNull(id) { "$path 的 package_id 不在文件开头，冷启动时得整份读取才能查重" }
+            assertThat(id).isEqualTo(ContentImporter.packageIdOf(file.readText()))
         }
     }
 

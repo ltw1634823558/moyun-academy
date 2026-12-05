@@ -31,6 +31,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
@@ -65,7 +66,7 @@ import javax.inject.Inject
  * [manual] 区分来源：自动项（答错过）不能手动删，手动项（用户自己钉的）可以。
  * 两条路径共享同一个列表，因为用户眼里它们都是「我要盯着的题」。
  *
- * 从列表点进详情还需要：知识点出处（kpId）、参考答案、解析、掌握度/等级——
+ * 从列表点进详情还需要：知识点出处、参考答案、解析、掌握度/等级——
  * 这些在列表里不展示，但详情页要能「顺着题目回到知识点」。
  */
 data class WrongItem(
@@ -81,6 +82,9 @@ data class WrongItem(
     val mastery: Float = 0f,
     val level: Int = 1
 )
+
+/** 错题本「重练」的单局上限：题再多也要能在一次坐下来练完，剩下的下一局接着来。 */
+const val WRONG_REPRACTICE_LIMIT: Int = 20
 
 data class WrongBookUiState(
     val loading: Boolean = true,
@@ -127,7 +131,7 @@ class WrongBookViewModel @Inject constructor(
                     val kp = kpById[card.kpId]
                     // 判分器需要领域 Card 才能把「正确项下标」变成可读答案；
                     // 解析失败就退回数据库里的原始 answer，详情页不至于空白。
-                    val detail = runCatching { card.toCard(kps) }.getOrNull()
+                    val detail = runCatching { card.toCard(kpById) }.getOrNull()
                     val answerText = when (detail?.type) {
                         CardType.MATCHING -> AnswerEvaluator.matchingTextOf(detail)
                         CardType.ORDERING -> AnswerEvaluator.orderingTextOf(detail)
@@ -198,17 +202,32 @@ fun WrongBookScreen(
 ) {
     val ui by vm.ui.collectAsState()
     val s = LocalMoyunSurfaces.current
-    var detail by remember { mutableStateOf<WrongItem?>(null) }
+    // 详情弹层始终取列表里的最新一条：钉住之后列表会刷新，弹层里的状态要跟着变。
+    // 以前存的是点开那一刻的快照，钉完还写着「钉住」，看起来像没生效。
+    var detailCardId by remember { mutableStateOf<String?>(null) }
+    val detail = ui.items.firstOrNull { it.cardId == detailCardId }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val capped = ui.items.size > WRONG_REPRACTICE_LIMIT
 
     Column(Modifier.fillMaxSize()) {
         MoyunTopBar(title = "错题本", onBack = onBack)
 
         if (ui.items.isEmpty()) {
+            // 读取失败以前也显示「还没有错题」，会让人以为错题都丢了
             EmptyView(
-                title = if (ui.loading) "正在读取…" else "还没有错题",
-                message = if (ui.loading) null else "答错的卡会自动收进来；答题时也能手动钉住任意一题",
-                icon = Icons.Rounded.Bookmarks
+                title = when {
+                    ui.loading -> "正在读取…"
+                    ui.message != null -> "错题本读取失败"
+                    else -> "还没有错题"
+                },
+                message = when {
+                    ui.loading -> null
+                    ui.message != null -> ui.message
+                    else -> "答错的卡会自动收进来；答题时也能手动钉住任意一题"
+                },
+                icon = Icons.Rounded.Bookmarks,
+                actionLabel = if (!ui.loading && ui.message != null) "重试" else null,
+                onAction = if (!ui.loading && ui.message != null) ({ vm.load() }) else null
             )
         } else {
             LazyColumn(
@@ -238,16 +257,25 @@ fun WrongBookScreen(
                             color = s.textTertiary
                         )
                         Spacer(Modifier.height(MSpace.lg.dp))
+                        // 题目多于一局上限时如实说：按钮写着「全部」却只练 20 题，会让人以为剩下的丢了
                         PillButton(
-                            text = "重练全部",
+                            text = if (capped) "重练其中 $WRONG_REPRACTICE_LIMIT 题" else "重练全部",
                             onClick = { onStartPractice(ui.items.map { it.cardId }) }
                         )
+                        if (capped) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "错题较多，一局最多练 $WRONG_REPRACTICE_LIMIT 题；练完回来再点一次接着练",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = s.textTertiary
+                            )
+                        }
                         Spacer(Modifier.height(MSpace.md.dp))
                     }
                 }
                 items(ui.items, key = { it.cardId }) { item ->
                     FadeSlideIn {
-                        GlassSurface(tier = GlassTier.card, onClick = { detail = item }) {
+                        GlassSurface(tier = GlassTier.card, onClick = { detailCardId = item.cardId }) {
                             Column(Modifier.padding(MSpace.lg.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
@@ -256,14 +284,9 @@ fun WrongBookScreen(
                                         color = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.weight(1f)
                                     )
-                                    Text(
-                                        if (item.manual) "移出" else "钉住",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = s.textTertiary,
-                                        modifier = Modifier.clickable {
-                                            if (item.manual) vm.removeManual(item.cardId) else vm.pin(item.cardId)
-                                        }
-                                    )
+                                    PinAction(if (item.manual) "移出" else "钉住") {
+                                        if (item.manual) vm.removeManual(item.cardId) else vm.pin(item.cardId)
+                                    }
                                 }
                                 Spacer(Modifier.height(6.dp))
                                 Text(
@@ -296,7 +319,7 @@ fun WrongBookScreen(
 
     detail?.let { item ->
         ModalBottomSheet(
-            onDismissRequest = { detail = null },
+            onDismissRequest = { detailCardId = null },
             sheetState = sheetState,
             containerColor = s.sheetFill,
             shape = MShape.sheet
@@ -304,21 +327,35 @@ fun WrongBookScreen(
             WrongDetailSheet(
                 item = item,
                 onOpenKp = {
-                    detail = null
+                    detailCardId = null
                     onOpenKp(item.kpId, item.kpTitle)
                 },
                 onRetry = {
-                    detail = null
+                    detailCardId = null
                     onStartPractice(listOf(item.cardId))
                 },
                 onRemove = {
-                    detail = null
+                    detailCardId = null
                     vm.removeManual(item.cardId)
                 },
                 onPin = { vm.pin(item.cardId) }
             )
         }
     }
+}
+
+/** 「钉住 / 移出」小动作：字不大，但点按区要够手指，并且先 clip 再 clickable 才整块点得到。 */
+@Composable
+private fun PinAction(label: String, onClick: () -> Unit) {
+    Text(
+        label,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier
+            .clip(MShape.pill)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    )
 }
 
 /** 错题详情：题干 → 参考答案 → 知识点出处 → 两个动作。 */
@@ -351,12 +388,7 @@ private fun WrongDetailSheet(
                 color = if (item.lapses > 0) MaterialTheme.colorScheme.error else s.textTertiary,
                 modifier = Modifier.weight(1f)
             )
-            Text(
-                if (item.manual) "移出" else "钉住",
-                style = MaterialTheme.typography.labelMedium,
-                color = s.textTertiary,
-                modifier = Modifier.clickable { if (item.manual) onRemove() else onPin() }
-            )
+            PinAction(if (item.manual) "移出" else "钉住") { if (item.manual) onRemove() else onPin() }
         }
         Spacer(Modifier.height(10.dp))
         Text(

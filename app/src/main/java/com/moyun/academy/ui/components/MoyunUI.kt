@@ -130,7 +130,29 @@ fun GlassSurface(
     }
 }
 
-/** 可点的卡片/磁贴：按下缩到 0.97，松开回位（不越过 1）。 */
+/**
+ * 点击防抖：[windowMs] 内的第二次点击直接吞掉。
+ *
+ * 快速双击一张可点的卡片会连着触发两次 onClick——典型表现是同一个页面开了两层，返回要按两次。
+ * 纯逻辑、不依赖 Compose，便于单测。
+ */
+internal class ClickDebounce(private val windowMs: Long = DEFAULT_WINDOW_MS) {
+    private var lastAccepted: Long? = null
+
+    /** 返回 true 表示这次点击应该放行。 */
+    fun accept(now: Long): Boolean {
+        val last = lastAccepted
+        if (last != null && now - last < windowMs) return false
+        lastAccepted = now
+        return true
+    }
+
+    companion object {
+        const val DEFAULT_WINDOW_MS = 300L
+    }
+}
+
+/** 可点的卡片/磁贴：按下缩到 0.97，松开回位（不越过 1）。300ms 内的重复点击不响应。 */
 @Composable
 fun Pressable(
     onClick: () -> Unit,
@@ -139,6 +161,7 @@ fun Pressable(
     content: @Composable () -> Unit
 ) {
     val source = remember { MutableInteractionSource() }
+    val debounce = remember { ClickDebounce() }
     val pressed by source.collectIsPressedAsState()
     val scale by animateFloatAsState(
         targetValue = if (pressed && enabled) 0.97f else 1f,
@@ -152,7 +175,7 @@ fun Pressable(
                 interactionSource = source,
                 indication = null,
                 enabled = enabled,
-                onClick = onClick
+                onClick = { if (debounce.accept(android.os.SystemClock.uptimeMillis())) onClick() }
             )
     ) { content() }
 }

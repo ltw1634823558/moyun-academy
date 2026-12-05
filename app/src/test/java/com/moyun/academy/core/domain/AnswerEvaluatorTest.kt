@@ -115,6 +115,29 @@ class AnswerEvaluatorTest {
     }
 
     @Test
+    fun `括号内的斜杠不是分隔符 切出的片段不能是半截答案`() {
+        // 内容库里真实出现过（D3-subjective-v1-C6）：见「/」就切会得到
+        // 「…（应用」「数据库」「下游）」——完整首句判错、片段「数据库」反而判对。
+        val reference = "先看监控定位是哪个环节变慢（应用/数据库/下游）/先确认最近是否有发布或配置变更"
+        val c = card(CardType.SCENARIO, options = listOf(reference), correct = listOf(0))
+        assertThat(AnswerEvaluator.splitAccepted(reference)).containsExactly(
+            "先看监控定位是哪个环节变慢（应用/数据库/下游）", "先确认最近是否有发布或配置变更"
+        ).inOrder()
+        assertThat(AnswerEvaluator.evaluate(c, text = "先看监控定位是哪个环节变慢（应用/数据库/下游）").correct).isTrue()
+        assertThat(AnswerEvaluator.evaluate(c, text = "先确认最近是否有发布或配置变更").correct).isTrue()
+        assertThat(AnswerEvaluator.evaluate(c, text = "数据库").correct).isFalse()
+    }
+
+    @Test
+    fun `参考答案整体也算一种写法`() {
+        // 答案本身带斜杠时（如 TCP/IP），照抄整个参考答案必须判对
+        val c = card(CardType.FILL_BLANK, options = listOf("TCP/IP"), correct = listOf(0))
+        assertThat(AnswerEvaluator.evaluate(c, text = "TCP/IP").correct).isTrue()
+        assertThat(AnswerEvaluator.acceptedAnswersOf("看监控/查监控"))
+            .containsExactly("看监控/查监控", "看监控", "查监控")
+    }
+
+    @Test
     fun `文本类题型都允许自评`() {
         listOf(CardType.FILL_BLANK, CardType.CODE_FILL, CardType.CODE_OUTPUT, CardType.SCENARIO)
             .forEach { assertThat(AnswerEvaluator.supportsSelfAssessment(it)).isTrue() }

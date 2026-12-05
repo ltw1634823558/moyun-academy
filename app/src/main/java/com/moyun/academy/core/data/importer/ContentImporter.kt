@@ -42,6 +42,17 @@ class ContentImporter(private val dao: LearningDao) {
         return importValidated(pkg, now)
     }
 
+    /**
+     * 只凭文件头判断「是否已经导入」（冷启动的快路径）。
+     *
+     * [head] 是资产文件开头的一小段文本。冷启动时 102 个包绝大多数早就导入过，
+     * 没必要把每个文件整份读出来再丢掉。取不到 package_id 时返回 false，调用方照常走完整读取。
+     */
+    suspend fun alreadyImported(head: String): Boolean {
+        val id = packageIdOf(head) ?: return false
+        return dao.contentPackage(id) != null
+    }
+
     /** 导入已校验的包（便于单测与内建内容注入）。 */
     suspend fun importValidated(
         pkg: ContentValidator.ValidatedPackage,
@@ -133,7 +144,13 @@ class ContentImporter(private val dao: LearningDao) {
     private fun spreadIndexOf(cardId: String): Int =
         cardId.hashCode()
 
-    private companion object {
+    companion object {
+        /** 从文本片段里取 `package_id`；与 [import] 的查重预判用同一个正则。 */
+        fun packageIdOf(head: String): String? = PACKAGE_ID_PATTERN.find(head)?.groupValues?.getOrNull(1)
+
+        /** 只用于「已导入则跳过」的廉价预判；宽松匹配，取不到就走完整校验。 */
+        private val PACKAGE_ID_PATTERN = Regex("\"package_id\"\\s*:\\s*\"([^\"]+)\"")
+
         /**
          * 首次到期的摊开天数。
          *
@@ -141,9 +158,6 @@ class ContentImporter(private val dao: LearningDao) {
          * 7 天后全部进入正常 SRS 节奏。取更大值会让新卡长期不出现。
          */
         const val FIRST_SEEN_SPREAD_DAYS = 7
-
-        /** 只用于「已导入则跳过」的廉价预判；宽松匹配，取不到就走完整校验。 */
-        val PACKAGE_ID_PATTERN = Regex("\"package_id\"\\s*:\\s*\"([^\"]+)\"")
     }
 
     private fun toCardEntity(c: Card, sourceRef: String, now: Long) = CardEntity(

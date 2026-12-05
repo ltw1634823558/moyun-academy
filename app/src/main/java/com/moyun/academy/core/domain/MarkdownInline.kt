@@ -48,6 +48,64 @@ object MarkdownInline {
         return text.split("\n").map { raw -> parseLine(raw) }
     }
 
+    /** 正文的一个块：一段行内 Markdown，或一个 ``` 围栏代码块。 */
+    sealed interface Block {
+        data class Markdown(val text: String) : Block
+        data class Code(val language: String, val code: String) : Block
+    }
+
+    /**
+     * 把正文切成「行内 Markdown」与「围栏代码块」。
+     *
+     * 讲义正文里零散出现过 ``` 围起来的代码（全库 7040 节里有 20 节）。渲染层以前不认围栏，
+     * 真机上会看到裸露的 ``` 和一堆被当段落排版的代码。
+     * 只有**独占一行**的 ``` 才算围栏（行尾顺口提到的不是）；没有闭合围栏时余下内容都当代码。
+     */
+    fun splitBlocks(text: String): List<Block> {
+        if (text.isEmpty()) return emptyList()
+        val out = mutableListOf<Block>()
+        val md = StringBuilder()
+
+        fun flushMarkdown() {
+            if (md.isNotBlank()) out += Block.Markdown(md.toString().trim('\n'))
+            md.setLength(0)
+        }
+
+        val lines = text.split("\n")
+        var i = 0
+        while (i < lines.size) {
+            val fence = fenceOf(lines[i])
+            if (fence == null) {
+                md.append(lines[i]).append('\n')
+                i++
+                continue
+            }
+            flushMarkdown()
+            val code = mutableListOf<String>()
+            i++
+            while (i < lines.size && fenceOf(lines[i]) == null) {
+                code += lines[i]
+                i++
+            }
+            // 跳过闭合围栏；没闭合时这里正好越过末尾
+            i++
+            out += Block.Code(fence, code.dropLastWhile { it.isBlank() }.joinToString("\n"))
+        }
+        flushMarkdown()
+        return out
+    }
+
+    /**
+     * 这一行的围栏语言标记；不是「独占一行的 ```」就返回 null。
+     * 语言标记只允许不带空白的 ASCII（java / python / c++ / c# …），后面跟着一句话的不算围栏。
+     */
+    private fun fenceOf(line: String): String? {
+        val trimmed = line.trim()
+        if (!trimmed.startsWith("```")) return null
+        val tag = trimmed.removePrefix("```").trim()
+        return tag.takeIf { it.all { ch -> ch.code < 128 && !ch.isWhitespace() } }
+    }
+
     private fun parseLine(raw: String): Line {
         val trimmed = raw.trimEnd()
         if (trimmed.isBlank()) return Line(LineKind.BLANK, emptyList())

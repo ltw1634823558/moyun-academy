@@ -119,4 +119,39 @@ class PracticePickTest {
         assertThat(engine.pickByType(cards, CardType.SINGLE_CHOICE, -1)).isEmpty()
         assertThat(engine.pickNemesisCards(cards, mapOf("c-1" to srs("c-1", lapses = 1)), 0)).isEmpty()
     }
+
+    // ---------- 轮换：练习局每次不该是同一批题 ----------
+
+    @Test
+    fun `练习选卡最久没练的先出 没练过的排最前`() {
+        val cards = listOf(card("c1", "kp-1"), card("c2", "kp-1"), card("c3", "kp-1"))
+        val mastery = mapOf("kp-1" to 0.3f)
+        val last = mapOf("c1" to 500L, "c2" to 100L) // c3 从没练过
+        assertThat(engine.pickWeakCards(cards, mastery, 2, last).map { it.cardId })
+            .containsExactly("c3", "c2").inOrder()
+        assertThat(engine.pickByType(cards, CardType.SINGLE_CHOICE, 2, mastery, last).map { it.cardId })
+            .containsExactly("c3", "c2").inOrder()
+    }
+
+    @Test
+    fun `题型专练先按知识点掌握度升序`() {
+        // 注释一直写着「按 KP 掌握度升序」，旧实现其实是按 cardId 直接 take
+        val cards = listOf(card("a", "kp-strong"), card("b", "kp-weak"))
+        val mastery = mapOf("kp-strong" to 0.9f, "kp-weak" to 0.1f)
+        assertThat(engine.pickByType(cards, CardType.SINGLE_CHOICE, 5, mastery).map { it.cardId })
+            .containsExactly("b", "a").inOrder()
+    }
+
+    @Test
+    fun `宿敌卡同次数时最久没练的先出`() {
+        // 练习局不改 lapses：不轮换的话每次都是 cardId 最靠前的那几道
+        val cards = listOf(card("c-late", "kp-1"), card("c-early", "kp-2"))
+        val srsMap = mapOf(
+            "c-late" to srs("c-late", lapses = 2),
+            "c-early" to srs("c-early", lapses = 2)
+        )
+        val last = mapOf("c-early" to 9_000L, "c-late" to 1_000L)
+        assertThat(engine.pickNemesisCards(cards, srsMap, 1, last).map { it.cardId })
+            .containsExactly("c-late")
+    }
 }

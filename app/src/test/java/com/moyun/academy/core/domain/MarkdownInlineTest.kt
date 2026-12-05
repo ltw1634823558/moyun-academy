@@ -115,5 +115,62 @@ class MarkdownInlineTest {
         assertThat(MarkdownInline.parse("")).isEmpty()
         assertThat(MarkdownInline.inline("")).isEmpty()
         assertThat(MarkdownInline.strip("")).isEmpty()
+        assertThat(MarkdownInline.splitBlocks("")).isEmpty()
+    }
+
+    // ---- 围栏代码块（真机上曾显示成裸露的 ``` + 一堆段落） ----
+
+    @Test
+    fun `围栏代码块被单独切出 不再当正文显示`() {
+        val body = """
+            先看一段代码：
+
+            ```java
+            try {
+                lock.lockInterruptibly();   // 可能抛异常
+            }
+
+            ```
+
+            看起来有 finally 很安全。
+        """.trimIndent()
+        val blocks = MarkdownInline.splitBlocks(body)
+        assertThat(blocks).hasSize(3)
+        assertThat((blocks[0] as MarkdownInline.Block.Markdown).text).isEqualTo("先看一段代码：")
+        val code = blocks[1] as MarkdownInline.Block.Code
+        assertThat(code.language).isEqualTo("java")
+        // 代码原样保留缩进；围栏前的空行属于段落间距，末尾多余的空行不算代码
+        assertThat(code.code).isEqualTo("try {\n    lock.lockInterruptibly();   // 可能抛异常\n}")
+        assertThat((blocks[2] as MarkdownInline.Block.Markdown).text).isEqualTo("看起来有 finally 很安全。")
+    }
+
+    @Test
+    fun `没有语言标记的围栏与没闭合的围栏`() {
+        val blocks = MarkdownInline.splitBlocks("说明\n\n```\na = 1\n```\n\n```python\nb = 2")
+        assertThat(blocks).hasSize(3)
+        assertThat((blocks[1] as MarkdownInline.Block.Code).language).isEmpty()
+        val unclosed = blocks[2] as MarkdownInline.Block.Code
+        assertThat(unclosed.language).isEqualTo("python")
+        assertThat(unclosed.code).isEqualTo("b = 2")
+    }
+
+    @Test
+    fun `行尾或后面带一句话的反引号不是围栏`() {
+        // 取自 D7.1.1.005：正文顺口提到「并成一个 ```」，后面还跟着别的段落
+        val body = "两块挨得太近就并成一个 ```\n\n下一段"
+        val blocks = MarkdownInline.splitBlocks(body)
+        assertThat(blocks).hasSize(1)
+        assertThat((blocks[0] as MarkdownInline.Block.Markdown).text).contains("```")
+        // 独占一行开头、但后面跟着一句话的，也不当围栏
+        val prose = MarkdownInline.splitBlocks("``` 这样写才对\n继续")
+        assertThat(prose).hasSize(1)
+        assertThat((prose[0] as MarkdownInline.Block.Markdown).text).startsWith("``` 这样写才对")
+    }
+
+    @Test
+    fun `没有围栏的正文整段返回 段落间的空行保留`() {
+        val blocks = MarkdownInline.splitBlocks("**题目**：REST\n\n**为什么**：GET")
+        assertThat(blocks).hasSize(1)
+        assertThat((blocks[0] as MarkdownInline.Block.Markdown).text).isEqualTo("**题目**：REST\n\n**为什么**：GET")
     }
 }

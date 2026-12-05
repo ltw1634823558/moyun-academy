@@ -21,18 +21,23 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.moyun.academy.core.domain.DiagnosisEngine
 import com.moyun.academy.core.model.CardType
 import com.moyun.academy.core.model.Domain
 import com.moyun.academy.core.usecase.StartSessionUseCase
@@ -47,17 +52,18 @@ import com.moyun.academy.ui.theme.MShape
 import com.moyun.academy.ui.theme.MSpace
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import javax.inject.Inject
 
 /**
  * 专项练习（E1 保留）：弱项特训 / 题型专练 / 宿敌卡清剿。
  *
- * 练习是**自测**：不计 SRS、不写战绩、不加掌握度（练完待复习数不变）。
+ * 练习是**自测**：不计复习排期，但计入掌握度与知识点点亮（做完待复习数不变）。
  * 已移除：按领域闯关（E4）。
  */
 @HiltViewModel
 class PracticeViewModel @Inject constructor(
-    private val startSession: StartSessionUseCase,
     private val learningDao: com.moyun.academy.core.data.room.dao.LearningDao
 ) : ViewModel() {
 
@@ -76,41 +82,86 @@ class PracticeViewModel @Inject constructor(
             }.onSuccess { _domains.value = it }
         }
     }
+}
 
-    /** 练习配置暂存，由答题页读取后开局。 */
-    data class Config(
-        val strategy: StartSessionUseCase.PickStrategy,
-        val limit: Int,
-        val domain: Domain?,
-        val type: CardType?
-    )
+/**
+ * 别处带到练习页的预填配置（目前只有统计页的学习诊断）。
+ * 只填表单，最终仍由用户点「开始练习」。跨页面传递时序列化成 JSON 字符串。
+ */
+@Serializable
+data class PracticePreset(
+    val strategyName: String,
+    val limit: Int = PRESET_LIMIT,
+    val domainName: String? = null,
+    val typeName: String? = null
+) {
+    companion object {
+        /** 按诊断建议专练：题量比默认的 5 题多一点，一轮下来才够形成手感。 */
+        const val PRESET_LIMIT = 10
 
-    var pending: Config? = null
-        private set
-
-    fun prepare(strategy: StartSessionUseCase.PickStrategy, limit: Int, domain: Domain?, type: CardType?) {
-        pending = Config(strategy, limit, domain, type)
+        /** 诊断建议 → 表单预填。DAILY 不是专项练习，返回 null（只打开练习页，不预填）。 */
+        fun from(r: DiagnosisEngine.Recommendation): PracticePreset? = when (r.action) {
+            DiagnosisEngine.Action.WEAK_KP -> PracticePreset(
+                strategyName = StartSessionUseCase.PickStrategy.WEAK_KP.name,
+                domainName = r.domain?.name
+            )
+            DiagnosisEngine.Action.BY_TYPE -> r.type?.let {
+                PracticePreset(strategyName = StartSessionUseCase.PickStrategy.BY_TYPE.name, typeName = it.name)
+            }
+            DiagnosisEngine.Action.DAILY -> null
+        }
     }
 }
 
 /**
  * 专项练习（表单页骨架）：标题 + 分组输入 + 底部固定主按钮。
  * 策略是「三选一」的整行卡片，不再用 RadioButton；领域/题型是胶囊筛选。
+ *
+ * 表单状态用 rememberSaveable：旋转 / 进程重建后用户选好的策略、领域、题数都在。
  */
 @Composable
 fun PracticeScreen(
     onStart: (StartSessionUseCase.PickStrategy, Int, Domain?, CardType?) -> Unit,
     onBack: () -> Unit,
-    vm: PracticeViewModel = hiltViewModel()
+    vm: PracticeViewModel = hiltViewModel(),
+    /** 预填配置（[PracticePreset] 的 JSON），由统计页诊断写入；进入后消费一次。 */
+    presetJson: String? = null,
+    onPresetConsumed: () -> Unit = {}
 ) {
-    var limit by remember { mutableStateOf(5) }
-    var strategy by remember { mutableStateOf(StartSessionUseCase.PickStrategy.WEAK_KP) }
-    var domain by remember { mutableStateOf<Domain?>(null) }
-    var type by remember { mutableStateOf<CardType?>(null) }
+    var limit by rememberSaveable { mutableIntStateOf(5) }
+    var strategyName by rememberSaveable { mutableStateOf(StartSessionUseCase.PickStrategy.WEAK_KP.name) }
+    var domainName by rememberSaveable { mutableStateOf<String?>(null) }
+    var typeName by rememberSaveable { mutableStateOf<String?>(null) }
+    // 预填来源的提示语；用户一动表单就撤掉
+    var presetNote by rememberSaveable { mutableStateOf<String?>(null) }
     val domainList by vm.domains.collectAsState()
+
+    val strategy = strategyOf(strategyName)
+    val domain = domainName?.let { n -> Domain.entries.firstOrNull { it.name == n } }
+    val type = typeName?.let { n -> CardType.entries.firstOrNull { it.name == n } }
+
+    LaunchedEffect(presetJson) {
+        val p = presetJson?.let { runCatching { Json.decodeFromString(PracticePreset.serializer(), it) }.getOrNull() }
+            ?: return@LaunchedEffect
+        strategyName = strategyOf(p.strategyName).name
+        limit = p.limit.coerceIn(MIN_LIMIT, MAX_LIMIT)
+        domainName = p.domainName
+        typeName = p.typeName
+        presetNote = "已按学习诊断的建议预填，可以直接开始，也可以自己调整"
+        onPresetConsumed()
+    }
 
     Column(Modifier.fillMaxSize()) {
         MoyunTopBar(title = "专项练习", onBack = onBack)
+
+        presetNote?.let { note ->
+            Text(
+                note,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(horizontal = MSpace.gutter.dp, vertical = MSpace.xs.dp)
+            )
+        }
 
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState())
@@ -120,13 +171,16 @@ fun PracticeScreen(
             SectionHeader("选择策略")
             GlassSurface(tier = GlassTier.card) {
                 StrategyRow("弱项特训", "掌握度最低的知识点优先", strategy == StartSessionUseCase.PickStrategy.WEAK_KP) {
-                    strategy = StartSessionUseCase.PickStrategy.WEAK_KP
+                    strategyName = StartSessionUseCase.PickStrategy.WEAK_KP.name
+                    presetNote = null
                 }
                 StrategyRow("题型专练", "只做某一类题", strategy == StartSessionUseCase.PickStrategy.BY_TYPE) {
-                    strategy = StartSessionUseCase.PickStrategy.BY_TYPE
+                    strategyName = StartSessionUseCase.PickStrategy.BY_TYPE.name
+                    presetNote = null
                 }
                 StrategyRow("宿敌卡清剿", "错得最多的先练", strategy == StartSessionUseCase.PickStrategy.NEMESIS) {
-                    strategy = StartSessionUseCase.PickStrategy.NEMESIS
+                    strategyName = StartSessionUseCase.PickStrategy.NEMESIS.name
+                    presetNote = null
                 }
             }
 
@@ -151,9 +205,13 @@ fun PracticeScreen(
                     }
                     Slider(
                         value = limit.toFloat(),
-                        onValueChange = { limit = it.toInt().coerceIn(3, 20) },
-                        valueRange = 3f..20f,
-                        steps = 16
+                        onValueChange = {
+                            limit = it.toInt().coerceIn(MIN_LIMIT, MAX_LIMIT)
+                            presetNote = null
+                        },
+                        valueRange = MIN_LIMIT.toFloat()..MAX_LIMIT.toFloat(),
+                        steps = MAX_LIMIT - MIN_LIMIT - 1,
+                        modifier = Modifier.semantics { contentDescription = "题数" }
                     )
 
                     Spacer(Modifier.height(MSpace.md.dp))
@@ -178,7 +236,10 @@ fun PracticeScreen(
                                         text = label,
                                         selected = domain == d,
                                         modifier = Modifier.weight(1f)
-                                    ) { domain = if (domain == d) null else d }
+                                    ) {
+                                        domainName = if (domain == d) null else d?.name
+                                        presetNote = null
+                                    }
                                 }
                                 if (row.size == 1) Spacer(Modifier.weight(1f))
                             }
@@ -201,7 +262,10 @@ fun PracticeScreen(
                                             text = t.label(),
                                             selected = type == t,
                                             modifier = Modifier.weight(1f)
-                                        ) { type = if (type == t) null else t }
+                                        ) {
+                                            typeName = if (type == t) null else t.name
+                                            presetNote = null
+                                        }
                                     }
                                     repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
                                 }
@@ -218,16 +282,12 @@ fun PracticeScreen(
         Column(Modifier.padding(horizontal = MSpace.gutter.dp, vertical = MSpace.md.dp)) {
             PillButton(
                 text = "开始练习",
-                onClick = {
-                    vm.prepare(strategy, limit, domain, type)
-                    // 题型必须一起传下去：BY_TYPE 的 Params.typeFilter 是必填
-                    onStart(strategy, limit, domain, type)
-                },
+                onClick = { onStart(strategy, limit, domain, type) },
                 enabled = strategy != StartSessionUseCase.PickStrategy.BY_TYPE || type != null
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                "自测不计入复习排期",
+                "自测计入掌握度与点亮，但不改变复习排期",
                 style = MaterialTheme.typography.labelSmall,
                 color = LocalMoyunSurfaces.current.textTertiary,
                 modifier = Modifier.fillMaxWidth()
@@ -235,6 +295,15 @@ fun PracticeScreen(
         }
     }
 }
+
+/** 题数滑块的范围。 */
+private const val MIN_LIMIT = 3
+private const val MAX_LIMIT = 20
+
+/** 存下来的策略名认不出（旧版本写入的）就退回弱项特训，不让页面崩。 */
+private fun strategyOf(name: String): StartSessionUseCase.PickStrategy =
+    StartSessionUseCase.PickStrategy.entries.firstOrNull { it.name == name }
+        ?: StartSessionUseCase.PickStrategy.WEAK_KP
 
 /** 一整行的策略选择：选中时左侧出现主色圆点，行底淡主色。 */
 @Composable

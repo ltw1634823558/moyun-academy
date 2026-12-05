@@ -1,6 +1,7 @@
 package com.moyun.academy.core.usecase
 
 import com.moyun.academy.core.domain.SessionEngine
+import com.moyun.academy.core.model.SavedAnswer
 import com.moyun.academy.core.model.SessionEvent
 import com.moyun.academy.core.model.StudySession
 
@@ -17,7 +18,9 @@ class SubmitAnswerUseCase(private val engine: SessionEngine) {
     data class Answer(
         val cardId: String,
         val correct: Boolean,
-        val costMs: Long
+        val costMs: Long,
+        /** 界面给出的原始作答；随会话快照保存，重建后用来还原选项 / 输入 / 配对。 */
+        val answer: SavedAnswer? = null
     )
 
     /** 返回推进后的会话状态。 */
@@ -27,7 +30,8 @@ class SubmitAnswerUseCase(private val engine: SessionEngine) {
             SessionEvent.Answer(
                 cardId = answer.cardId,
                 correct = answer.correct,
-                costMs = answer.costMs
+                costMs = answer.costMs,
+                answer = answer.answer
             )
         )
 

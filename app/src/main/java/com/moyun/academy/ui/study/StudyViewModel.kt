@@ -7,6 +7,7 @@ import com.moyun.academy.core.data.SessionStore
 import com.moyun.academy.core.model.Card
 import com.moyun.academy.core.domain.AnswerEvaluator
 import com.moyun.academy.core.model.CardType
+import com.moyun.academy.core.model.SavedAnswer
 import com.moyun.academy.core.model.StudySession
 import com.moyun.academy.core.model.StudyResult
 import com.moyun.academy.core.usecase.SettleSessionUseCase
@@ -28,8 +29,29 @@ data class AnswerFeedback(
     val correct: Boolean,
     val correctIndexes: List<Int>,
     val explanation: String,
-    val selected: List<Int>
+    val selected: List<Int>,
+    /**
+     * 参考答案的可读文本。选择题为空串（正确项直接在选项上高亮）；
+     * 文本 / 匹配 / 排序 / 代码题必须给出——内容库里 154 道文本题有 45 道的解析并不包含参考答案，
+     * 旧反馈卡只显示解析，答错后无处可看正确答案。
+     */
+    val referenceAnswer: String = "",
+    /** 用户本题的原始作答：恢复会话时据此还原选项 / 输入 / 配对，不然重建后一片空白。 */
+    val answer: SavedAnswer? = null
 )
+
+/**
+ * 反馈卡上的「参考答案」文本。
+ *
+ * 文本类题的 `options[0]` 就是参考答案（多个可接受写法用 `/`、`、` 分隔）；
+ * C10 代码实现的 `options[0]` 是参考实现；匹配 / 排序用可读的对应关系 / 顺序。
+ */
+internal fun referenceAnswerOf(card: Card): String = when (card.type) {
+    CardType.SINGLE_CHOICE, CardType.MULTIPLE_CHOICE, CardType.TRUE_FALSE -> ""
+    CardType.MATCHING -> AnswerEvaluator.matchingTextOf(card)
+    CardType.ORDERING -> AnswerEvaluator.orderingTextOf(card)
+    else -> card.options.firstOrNull().orEmpty()
+}
 
 /**
  * 从恢复的会话推导出「本题已答、等待进入下一题」时应有的反馈态。
@@ -51,18 +73,34 @@ internal fun feedbackForRestored(state: StudySession): AnswerFeedback? {
         correct = log.correct,
         correctIndexes = card.correctOptionIndexes,
         explanation = card.explanation,
-        selected = emptyList()
+        // 旧快照没有保存原始作答：按「无痕迹」处理，不伪造
+        selected = state.lastAnswer?.selected.orEmpty(),
+        referenceAnswer = referenceAnswerOf(card),
+        answer = state.lastAnswer
     )
 }
 
-/** 结算数据（携带回炉结果，供结算页展示）。 */
+/** 结算页逐题回看用的一条明细（只带展示需要的文本，不带代码模板与用例）。 */
+@Serializable
+data class QuestionReview(
+    val cardId: String,
+    val typeLabel: String,
+    val question: String,
+    val correct: Boolean,
+    val referenceAnswer: String,
+    val explanation: String
+)
+
+/** 结算数据（携带回炉结果与逐题明细，供结算页展示）。 */
 @Serializable
 data class SettleUi(
     val result: StudyResult,
     val practice: Boolean,
     val remediatedTitles: List<String> = emptyList(),
     /** 写库失败时的提示；null = 已成功落库。 */
-    val error: String? = null
+    val error: String? = null,
+    /** 逐题明细（题干 / 参考答案 / 解析），供结算页点开回看。旧版本没有该字段 → 空列表。 */
+    val reviews: List<QuestionReview> = emptyList()
 )
 
 data class StudyUiState(
@@ -285,12 +323,18 @@ class StudyViewModel @Inject constructor(
             // 判题是异步的：跑的时候再点提交会重复执行，且迟到的回调可能落到下一题上
             if (_ui.value.codeRunning) return
             val code = text.ifBlank { card.codeTemplate }
+            val saved = SavedAnswer(selected = selected, text = text, pairs = pairs, order = order)
             judgeCodeImpl(card, code) { result ->
                 when (result.status) {
                     // 沙箱不可用 = 无法判定，既不记对也不记错（旧实现按答错落库：
                     // SRS 打回 1 天、lapses+1、进错题本，而题根本没答）
                     CodeJudgeResult.Status.UNAVAILABLE -> skipUnavailable(card, result.summary)
-                    else -> commitAnswer(card, result.allPassed, text, selected, result.summary)
+                    else -> {
+                        // 提交也要回填逐用例结果：没先点「试运行」就提交时，
+                        // 这是唯一能看到「哪条用例失败、实际返回什么」的地方（提交后试运行按钮已禁用）。
+                        setCodeOutput(resultLines(result))
+                        commitAnswer(card, result.allPassed, text, selected, result.summary, saved)
+                    }
                 }
             }
             return
@@ -303,7 +347,10 @@ class StudyViewModel @Inject constructor(
             order = order
         )
         val verdict = AnswerEvaluator.evaluate(card, response)
-        commitAnswer(card, verdict.correct, text, selected, verdict.correctText)
+        commitAnswer(
+            card, verdict.correct, text, selected, verdict.correctText,
+            SavedAnswer(selected = selected, text = text, pairs = pairs, order = order)
+        )
     }
 
     /**
@@ -311,25 +358,31 @@ class StudyViewModel @Inject constructor(
      *
      * 抽出来的原因：C10 的结论是异步拿到的（要等沙箱跑完），
      * 落库逻辑必须只有一份，否则两条路径迟早会出现「结算数和反馈不一致」。
+     *
+     * @param saved 用户本题的原始作答，写进会话快照以便重建后还原
      */
     private fun commitAnswer(
         card: Card,
         correct: Boolean,
         text: String,
         selected: List<Int>,
-        extraNote: String = ""
+        extraNote: String = "",
+        saved: SavedAnswer? = null
     ) {
         val state = _ui.value.session ?: return
         // 迟到的异步判题回调：phase 或当前题已变就丢弃，否则会把旧题的反馈贴到新题上
         if (state.phase != StudySession.Phase.QUESTION_SHOW) return
         if (state.currentCard?.cardId != card.cardId) return
         val costMs = System.currentTimeMillis() - cardStartAt
-        val next = submitAnswer(state, SubmitAnswerUseCase.Answer(card.cardId, correct, costMs))
+        val next = submitAnswer(
+            state,
+            SubmitAnswerUseCase.Answer(card.cardId, correct, costMs, saved)
+        )
         sessionStore.save(next, modeKey)
-        // C10 的说明文案由判题结果给出（通过 x/y 用例 / 超时 / 沙箱不可用），
-        // 卡片自带的 explanation 通常只是题目背景，补在后面。
+        // C10 的判题结论（通过 x/y 用例 / 超时 / 沙箱不可用）放最前面，卡片自带的 explanation 紧随其后：
+        // 只显示「通过 2/5 个用例」等于没解释。其余题型直接用卡片解析。
         val explanation = if (extraNote.isNotBlank() && card.type == CardType.CODE_IMPL) {
-            extraNote
+            extraNote + "\n\n" + card.explanation
         } else {
             card.explanation
         }
@@ -346,7 +399,9 @@ class StudyViewModel @Inject constructor(
                     card.correctOptionIndexes
                 },
                 explanation = explanation,
-                selected = selected
+                selected = selected,
+                referenceAnswer = referenceAnswerOf(card),
+                answer = saved
             )
         )
     }
@@ -356,6 +411,8 @@ class StudyViewModel @Inject constructor(
         val state = _ui.value.session ?: return
         val next = submitAnswer(state)
         sessionStore.save(next, modeKey)
+        // 计时起点必须跟着换题重置，否则第 2 题起 costMs 是从开局累计的时长
+        cardStartAt = System.currentTimeMillis()
         _ui.value = _ui.value.copy(session = next, feedback = null, codeOutput = emptyList())
         if (next.isFinished) settle()
     }
@@ -375,7 +432,8 @@ class StudyViewModel @Inject constructor(
                     settle = SettleUi(
                         result = state.toResult(),
                         practice = state.practice,
-                        remediatedTitles = outcome.getOrNull()?.remediated?.groups?.map { it.kpTitle }.orEmpty()
+                        remediatedTitles = outcome.getOrNull()?.remediated?.groups?.map { it.kpTitle }.orEmpty(),
+                        reviews = reviewsOf(state)
                     )
                 )
             } else {
@@ -387,10 +445,27 @@ class StudyViewModel @Inject constructor(
                         practice = state.practice,
                         error = "本场结算写入失败：" +
                             (e?.message ?: e?.javaClass?.simpleName ?: "未知错误") +
-                            "。数据未落库，可退出后重新进入本场重试。"
+                            "。数据未落库，可退出后重新进入本场重试。",
+                        reviews = reviewsOf(state)
                     )
                 )
             }
+        }
+    }
+
+    /** 结算页逐题回看的数据：题干 / 参考答案 / 解析都取自会话里的卡，不回表。 */
+    private fun reviewsOf(state: StudySession): List<QuestionReview> {
+        val byId = state.cards.associateBy { it.cardId }
+        return state.logs.map { log ->
+            val card = byId[log.cardId]
+            QuestionReview(
+                cardId = log.cardId,
+                typeLabel = AnswerEvaluator.typeLabel(card?.type ?: CardType.SINGLE_CHOICE),
+                question = card?.question.orEmpty(),
+                correct = log.correct,
+                referenceAnswer = card?.let(::referenceAnswerOf).orEmpty(),
+                explanation = card?.explanation.orEmpty()
+            )
         }
     }
 
@@ -404,6 +479,8 @@ class StudyViewModel @Inject constructor(
         if (state.currentCard?.cardId != card.cardId) return
         val next = submitAnswer.skip(state)
         sessionStore.save(next, modeKey)
+        // 跳过后换到了下一题，计时起点要跟着重置
+        cardStartAt = System.currentTimeMillis()
         _ui.value = _ui.value.copy(
             session = next,
             feedback = null,
@@ -454,13 +531,15 @@ class StudyViewModel @Inject constructor(
                     "判题沙箱启动失败：${it.message ?: it.javaClass.simpleName}"
                 )
             }
-            val lines = buildList {
-                add(result.summary)
-                result.cases.forEach { c ->
-                    add((if (c.passed) "✓ " else "✗ ") + c.name + "  实际：" + c.actual)
-                }
-            }
-            setCodeOutput(lines, running = false)
+            setCodeOutput(resultLines(result), running = false)
+        }
+    }
+
+    /** 判题结果 → 代码输出区的文本行（试运行与提交共用，两处看到的内容一致）。 */
+    private fun resultLines(result: CodeJudgeResult): List<String> = buildList {
+        add(result.summary)
+        result.cases.forEach { c ->
+            add((if (c.passed) "✓ " else "✗ ") + c.name + "  实际：" + c.actual)
         }
     }
 

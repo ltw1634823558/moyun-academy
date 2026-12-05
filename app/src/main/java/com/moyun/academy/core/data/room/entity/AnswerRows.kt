@@ -23,3 +23,15 @@ data class KpCardKind(
     val type: Int,
     val difficulty: Int
 )
+
+/** 查询投影：已发布卡 → 所属知识点（解锁范围判断用）。 */
+data class CardKpRow(
+    val cardId: String,
+    val kpId: String
+)
+
+/** 查询投影：每张卡最近一次作答的时刻（练习轮换、最久未练优先都按它排序）。 */
+data class CardLastAnswerRow(
+    val cardId: String,
+    val lastAt: Long
+)

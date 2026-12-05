@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.moyun.academy.core.data.DataRefreshSignal
 import com.moyun.academy.core.data.room.dao.GameDao
 import com.moyun.academy.core.data.room.dao.LearningDao
+import com.moyun.academy.core.domain.QuestionConfig
 import com.moyun.academy.core.model.Domain
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -71,8 +72,11 @@ class HomeViewModel @Inject constructor(
         viewModelScope.launch {
             val now = System.currentTimeMillis()
             val kps = learningDao.allKps()
-            val due = runCatching { learningDao.dueCount(now) }.getOrDefault(0)
-            val cards = runCatching { learningDao.allCards() }.getOrDefault(emptyList())
+            // 与负荷预测、每日提醒同口径：学过且所属知识点已解锁的到期卡（新卡不算逾期）
+            val due = runCatching {
+                learningDao.reviewDueCount(now, QuestionConfig.Default.unlockMasteryThreshold)
+            }.getOrDefault(0)
+            val cardTotal = runCatching { learningDao.cardCount() }.getOrDefault(0)
             // 有真实作答即点亮；掌握度单独展示。
             val answered = runCatching { learningDao.answeredKpIds() }.getOrDefault(emptyList()).toSet()
 
@@ -102,7 +106,7 @@ class HomeViewModel @Inject constructor(
                 masteredKp = kps.count {
                     it.kpId in answered || it.mastery >= com.moyun.academy.core.domain.KnowledgeGraphEngine.LIT_THRESHOLD
                 },
-                totalCards = cards.size,
+                totalCards = cardTotal,
                 todayAnswered = today.size,
                 todayCorrect = today.count { it.correct },
                 domains = domains

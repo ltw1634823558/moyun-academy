@@ -1,30 +1,17 @@
 package com.moyun.academy.ui.deck
 
 import androidx.compose.foundation.clickable
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.School
-import com.moyun.academy.ui.components.EmptyView
-import com.moyun.academy.ui.components.FadeSlideIn
-import com.moyun.academy.ui.components.GlassSurface
-import com.moyun.academy.ui.components.GlassTier
-import com.moyun.academy.ui.components.MoyunTopBar
-import com.moyun.academy.ui.components.PillButton
-import com.moyun.academy.ui.components.SearchCapsule
-import com.moyun.academy.ui.theme.MShape
-import com.moyun.academy.ui.theme.LocalMoyunSurfaces
-import com.moyun.academy.ui.theme.MSpace
-import com.moyun.academy.ui.theme.tabular
-
-import com.moyun.academy.ui.components.BackButton
-
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.School
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -35,6 +22,18 @@ import com.moyun.academy.core.data.room.dao.LearningDao
 import com.moyun.academy.core.domain.DeckRules
 import com.moyun.academy.core.model.Domain
 import com.moyun.academy.core.usecase.DeckUseCase
+import com.moyun.academy.ui.components.BackButton
+import com.moyun.academy.ui.components.EmptyView
+import com.moyun.academy.ui.components.FadeSlideIn
+import com.moyun.academy.ui.components.GlassSurface
+import com.moyun.academy.ui.components.GlassTier
+import com.moyun.academy.ui.components.MoyunTopBar
+import com.moyun.academy.ui.components.PillButton
+import com.moyun.academy.ui.components.SearchCapsule
+import com.moyun.academy.ui.theme.LocalMoyunSurfaces
+import com.moyun.academy.ui.theme.MShape
+import com.moyun.academy.ui.theme.MSpace
+import com.moyun.academy.ui.theme.tabular
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -130,8 +129,14 @@ class DeckListViewModel @Inject constructor(
         viewModelScope.launch {
             runCatching { deckUseCase.kpIdsOf(deck.id) to deckUseCase.cardIdsOf(deck.id) }
                 .onSuccess { (kpIds, cardIds) ->
-                    if (kpIds.isNotEmpty() || cardIds.isNotEmpty()) onStart(kpIds, cardIds)
+                    if (kpIds.isNotEmpty() || cardIds.isNotEmpty()) {
+                        onStart(kpIds, cardIds)
+                    } else {
+                        // 「点了开始没反应」比报错更让人困惑：空卡组要给出原因
+                        _ui.value = _ui.value.copy(error = "「${deck.name}」里还没有可练的题，先编辑一下")
+                    }
                 }
+                .onFailure { e -> _ui.value = _ui.value.copy(error = e.message ?: "读取卡组失败") }
         }
     }
 
@@ -153,26 +158,48 @@ fun DeckListScreen(
 ) {
     val ui by vm.ui.collectAsState()
     val s = LocalMoyunSurfaces.current
+    // 待确认删除的卡组：删除不可恢复，必须先问一句（以前点一下「删除」就直接没了）
+    var deleting by remember { mutableStateOf<DeckRow?>(null) }
 
     Column(Modifier.fillMaxSize()) {
         MoyunTopBar(title = "我的卡组", onBack = onBack)
         if (ui.decks.isEmpty()) {
-            EmptyView(
-                title = "还没有卡组",
-                message = "把一批知识点攒成组，随时专项突破",
-                icon = Icons.Rounded.School,
-                actionLabel = "新建卡组",
-                onAction = { onOpenEditor("") }
-            )
+            when {
+                ui.loading -> EmptyView(title = "正在读取…", icon = Icons.Rounded.School)
+                // 读取失败以前显示成「还没有卡组」，会让人以为卡组丢了
+                ui.error != null -> EmptyView(
+                    title = "卡组读取失败",
+                    message = ui.error,
+                    icon = Icons.Rounded.School,
+                    actionLabel = "重试",
+                    onAction = { vm.load() }
+                )
+                else -> EmptyView(
+                    title = "还没有卡组",
+                    message = "把一批知识点攒成组，随时专项突破",
+                    icon = Icons.Rounded.School,
+                    actionLabel = "新建卡组",
+                    onAction = { onOpenEditor("") }
+                )
+            }
         } else {
-            LazyColumn(
-                Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(
-                    start = MSpace.gutter.dp, end = MSpace.gutter.dp,
-                    top = MSpace.xs.dp, bottom = MSpace.xxl.dp
-                ),
-                verticalArrangement = Arrangement.spacedBy(MSpace.sm.dp)
-            ) {
+            Column {
+                ui.error?.let {
+                    Text(
+                        it,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = MSpace.gutter.dp, vertical = MSpace.sm.dp)
+                    )
+                }
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = MSpace.gutter.dp, end = MSpace.gutter.dp,
+                        top = MSpace.xs.dp, bottom = MSpace.xxl.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(MSpace.sm.dp)
+                ) {
                 item {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
@@ -187,12 +214,7 @@ fun DeckListScreen(
                             color = s.textTertiary,
                             modifier = Modifier.weight(1f)
                         )
-                        Text(
-                            "新建",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(10.dp).clickable { onOpenEditor("") }
-                        )
+                        DeckAction("新建", MaterialTheme.colorScheme.primary) { onOpenEditor("") }
                     }
                     Spacer(Modifier.height(MSpace.md.dp))
                 }
@@ -216,34 +238,57 @@ fun DeckListScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = s.textTertiary
                                 )
-                                Spacer(Modifier.height(10.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-                                    Text(
-                                        "开始",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.clickable { vm.startDeck(deck, onStartBattle) }
-                                    )
-                                    Text(
-                                        "编辑",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.clickable { onOpenEditor(deck.id) }
-                                    )
-                                    Text(
-                                        "删除",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.clickable { vm.delete(deck.id) }
-                                    )
+                                Spacer(Modifier.height(6.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    DeckAction("开始", MaterialTheme.colorScheme.primary) {
+                                        vm.startDeck(deck, onStartBattle)
+                                    }
+                                    DeckAction("编辑", MaterialTheme.colorScheme.onSurfaceVariant) {
+                                        onOpenEditor(deck.id)
+                                    }
+                                    DeckAction("删除", MaterialTheme.colorScheme.error) { deleting = deck }
                                 }
                             }
                         }
                     }
                 }
+                }
             }
         }
     }
+
+    deleting?.let { deck ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text("删除卡组「${deck.name}」？") },
+            text = { Text("只删除这个卡组本身，不影响知识点的掌握度和复习排期。删除后无法恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.delete(deck.id)
+                    deleting = null
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } }
+        )
+    }
+}
+
+/**
+ * 卡片上的文字动作（新建 / 开始 / 编辑 / 删除）。
+ * 文字本身只有 20dp 高，直接挂 clickable 的话点按区只有手指尖那么大——
+ * 这里把点按区撑到 44dp 左右，并且先 clip 再 clickable，整块都点得到。
+ */
+@Composable
+private fun DeckAction(text: String, color: Color, onClick: () -> Unit) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelLarge,
+        color = color,
+        modifier = Modifier
+            .clip(MShape.pill)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+    )
 }
 
 /**
