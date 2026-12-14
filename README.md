@@ -5,7 +5,7 @@
   <img alt="Kotlin" src="https://img.shields.io/badge/Kotlin-2.0.21-7F52FF?logo=kotlin&logoColor=white&style=flat-square">
   <img alt="Compose" src="https://img.shields.io/badge/Compose%20M3-BOM%202024.12-4285F4?logo=jetpackcompose&logoColor=white&style=flat-square">
   <img alt="Room" src="https://img.shields.io/badge/Room-v10-003B57?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/JVM%20tests-427%20passed-brightgreen?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/JVM%20tests-476%20passed-brightgreen?style=flat-square">
   <img alt="Version" src="https://img.shields.io/badge/version-0.1.0--P0-blue?style=flat-square">
 </p>
 
