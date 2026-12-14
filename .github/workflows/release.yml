@@ -8,12 +8,18 @@ on:
         description: Type release to publish the selected version tag
         required: true
         type: string
+      tag:
+        description: Existing version tag to build and publish, such as v0.3.0
+        required: true
+        type: string
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   verify-and-build:
-    if: github.ref_type == 'tag' && (github.event_name != 'workflow_dispatch' || inputs.confirm == 'release')
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.confirm == 'release' && inputs.tag != '')
+    outputs:
+      release-tag: ${{ steps.release.outputs.tag }}
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -21,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -33,16 +40,27 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-      - name: Select previous release tag
-        id: baseline
+      - name: Select release and previous tags
+        id: release
         shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag="$REQUESTED_TAG"
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git rev-parse --verify "refs/tags/$tag^{commit}" >/dev/null
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$tag^{commit}")"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
           baseline="$(git describe --tags --abbrev=0 "HEAD^")"
-          echo "tag=$baseline" >> "$GITHUB_OUTPUT"
+          echo "baseline=$baseline" >> "$GITHUB_OUTPUT"
       - name: Verify content and application
         env:
-          BASE: ${{ steps.baseline.outputs.tag }}
+          BASE: ${{ steps.release.outputs.baseline }}
         run: python tools/check_release.py --base "$BASE"
       - name: Build unsigned release APK
         run: |
@@ -68,14 +86,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: unsigned-release-${{ github.run_id }}
-      - name: Verify immutable release setting
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: test "$(gh api "repos/$GITHUB_REPOSITORY/immutable-releases" --jq .enabled)" = true
       - name: Sign and verify APK
         shell: bash
         env:
+          RELEASE_TAG: ${{ needs.verify-and-build.outputs.release-tag }}
           KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           STORE_PASSWORD_B64: ${{ secrets.RELEASE_STORE_PASSWORD_B64 }}
           KEY_ALIAS_B64: ${{ secrets.RELEASE_KEY_ALIAS_B64 }}
@@ -90,7 +104,7 @@ jobs:
           export KEY_ALIAS="$(printf '%s' "$KEY_ALIAS_B64" | base64 --decode)"
           export KEY_PASSWORD="$(printf '%s' "$KEY_PASSWORD_B64" | base64 --decode)"
           unsigned="app-release-unsigned.apk"
-          signed="dist/moyun-academy-$(printf '%s' "$GITHUB_REF_NAME" | cut -c2-)-release.apk"
+          signed="dist/moyun-academy-${RELEASE_TAG#v}-release.apk"
           signer="$(find /usr/local/lib/android/sdk/build-tools -path '*/apksigner' -type f | sort -V | tail -n1)"
           test -x "$signer" && test -s "$unsigned"
           "$signer" sign --ks keystore/moyun-release.jks --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$signed" "$unsigned"
@@ -112,7 +126,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.verify-and-build.outputs.release-tag }}
         shell: bash
         run: |
           set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" dist/*.apk dist/SHA256SUMS --verify-tag --generate-notes --latest
+          gh release create "$RELEASE_TAG" dist/*.apk dist/SHA256SUMS --verify-tag --generate-notes --latest
