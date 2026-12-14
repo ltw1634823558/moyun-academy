@@ -21,7 +21,8 @@
 
 ## 下载安装
 
-**最新安装包**：前往 [Releases](https://github.com/ltw1634823558/moyun-academy/releases/latest) 下载 `moyun-academy-*.apk`（正式签名，约 25 MB）。
+**最新安装包**：前往 [Releases](https://github.com/ltw1634823558/moyun-academy/releases/latest) 下载 `moyun-academy-<版本号>-release.apk`（正式签名，约 25 MB）。
+例如当前版本是 `0.1.0`，文件名就是 `moyun-academy-0.1.0-release.apk`。
 
 - 系统要求：**Android 8.0（API 26）及以上**
 - MIUI / HyperOS 设备建议用 `adb install --no-streaming` 安装
@@ -128,8 +129,11 @@ flowchart LR
 adb install --no-streaming -r app/build/outputs/apk/debug/app-debug.apk
 
 # 自签 Release（需 keystore.properties，见下）
+./gradlew distReleaseApk
+adb install --no-streaming "dist/moyun-academy-$(grep -m1 'versionName = "' app/build.gradle.kts | cut -d'"' -f2)-release.apk"
+
+# 只构建不复制时用 assembleRelease（产物在 app/build/outputs/apk/release/）
 ./gradlew assembleRelease
-adb install --no-streaming app/build/outputs/apk/release/app-release.apk
 ```
 
 > **MIUI / HyperOS**：安装必须加 `--no-streaming`，否则会被系统拦截。
