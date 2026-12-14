@@ -7,6 +7,7 @@
   <img alt="Room" src="https://img.shields.io/badge/Room-v10-003B57?style=flat-square">
   <img alt="Tests" src="https://img.shields.io/badge/JVM%20tests-476%20passed-brightgreen?style=flat-square">
   <img alt="Version" src="https://img.shields.io/badge/version-0.1.0--P0-blue?style=flat-square">
+  <img alt="License" src="https://img.shields.io/badge/license-All%20Rights%20Reserved-red?style=flat-square">
 </p>
 
 **单机、离线、答题即复习的 Android 学习应用。** 把 1246 个知识点拆成 3738 张卡，按遗忘曲线安排每天该复习什么；答错自动进错题本，答对后推间隔。无账号、无云同步、无广告。
@@ -141,7 +142,7 @@ export PATH="$JAVA_HOME/bin:$PATH"
 ## 测试与质量
 
 ```bash
-./gradlew testDebugUnitTest        # 427 条 JVM 单测
+./gradlew testDebugUnitTest        # 476 条 JVM 单测（41 个测试类）
 ./gradlew :app:lintDebug           # Android Lint
 ./gradlew assembleDebug            # 编译 + 打包
 
@@ -180,6 +181,7 @@ app/src/main/java/com/moyun/academy/
 │                    RemediationEngine / DomainGrouping / CodeJudge / BalanceConfig
 ├── core/data/       Room（DAO / Entity / Migration）、内容导入与校验、
 │                    SessionStore、Backup、PrefsStore、刷新信号
+├── core/judge/      WebView 代码题运行判分
 ├── core/usecase/    StartSession / SubmitAnswer / SettleSession / DeckUseCase /
 │                    BackupUseCase / RescheduleUseCase / ResetProgressUseCase /
 │                    WrongBookUseCase / GetForecast / GetDiagnosis / GetHabit / GetLearningCurve
@@ -213,6 +215,8 @@ docs/                          讲义精写执行计划
 
 ## 贡献
 
+环境搭建、签名配置与提交流程详见 [CONTRIBUTING.md](CONTRIBUTING.md)。要点：
+
 1. 从 `main` 切分支，保持提交小而聚焦；
 2. 提交信息用 `type(scope): summary`（`feat` / `fix` / `refactor` / `test` / `docs` / `chore`）；
 3. 提交前必须通过：`testDebugUnitTest`、`:app:lintDebug`、两个内容闸门；
@@ -220,4 +224,4 @@ docs/                          讲义精写执行计划
 
 ## 许可
 
-本项目未附带开源许可证文件，默认保留所有权利。如需对外分发或二次开发，请先与作者联系。
+本项目未附带开源许可证文件，默认保留所有权利（All Rights Reserved）。如需对外分发或二次开发，请先与作者联系。
