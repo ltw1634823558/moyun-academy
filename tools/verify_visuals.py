@@ -39,9 +39,7 @@ def _labels_ok(state, n):
     pool = set()
     for i in range(n):
         pool.add(str(i))
-    for v in state.get("array") or []:
-        pool.add(str(v))
-    for v in state.get("nodes") or []:
+    for v in state.get("nodes") or state.get("labels") or []:
         pool.add(str(v))
     bad = []
     for key in ("highlight", "visited"):
@@ -89,7 +87,7 @@ def check_spec(kp_id, spec, kp_titles=None):
                 errs.append(f"第 {i} 帧 {len(arr)} 个格子，超过 {MAX_CELLS[kind]}")
         elif kind == "pointer":
             # 渲染层：有 numbers 画格子，没有 numbers 但有 labels 就退化成横向标签条
-            if not arr and not nodes:
+            if not arr and not nodes and not st.get('empty'):
                 # 允许「空队列/空链表」这种有意为之的空帧（渲染层会画空白画布）
                 WARN.append(f"第 {i} 帧 pointer 没有元素（若是空容器帧可忽略）")
             if arr and len(arr) > MAX_CELLS[kind]:
@@ -106,8 +104,7 @@ def check_spec(kp_id, spec, kp_titles=None):
                         WARN.append(f"第 {i} 帧流程文字 {lab[:10]}… 共 {len(lab)} 字（建议 <= {MAX_FLOW_LABEL}）")
         n = len(arr or []) or len(nodes or [])  # pointer 允许只用 nodes
         for bad in _labels_ok(st, n):
-            # 只警告：渲染层找不到就不高亮，不会画坏；但新内容应当指对
-            WARN.append(f"第 {i} 帧 highlight 指向不存在的元素 {bad}")
+            errs.append(f"第 {i} 帧 highlight 指向不存在的元素 {bad}")
         pts = st.get("pointers") or {}
         for name, pos in pts.items():
             if not str(pos).lstrip("-").isdigit():
@@ -124,7 +121,7 @@ def check_spec(kp_id, spec, kp_titles=None):
     if kind in ("array", "pointer"):
         lens = {len(fr.get("state", {}).get("array") or []) for fr in frames}
         lens.discard(0)
-        if len(lens) > 1:
+        if len(lens) > 1 and not spec.get('variableLength'):
             # 只警告：渲染层按帧重算格子宽度，能画，只是会有轻微跳动
             WARN.append(f"array 长度在帧间变化：{sorted(lens)}（建议保持等长）")
 
@@ -154,7 +151,19 @@ def main(argv):
 
     targets = []
     if "--all" in argv:
-        targets = [(str(VISUAL), json.loads(VISUAL.read_text(encoding="utf-8")))]
+        packaged = json.loads(VISUAL.read_text(encoding="utf-8"))
+        sources = {}
+        for path in sorted((ROOT / 'tools' / 'visuals').glob('*.json')):
+            for key, spec in json.loads(path.read_text(encoding='utf-8')).items():
+                if key in sources and sources[key] != spec:
+                    print(f"FAIL {key} 有不同版本的图解源文件")
+                    return 1
+                sources[key] = spec
+        drift = [k for k in sources.keys() | packaged.keys() if sources.get(k) != packaged.get(k)]
+        if drift:
+            print(f"FAIL 图解源文件与打包内容不一致 {sorted(drift)}")
+            return 1
+        targets = [(str(VISUAL), packaged)]
     else:
         paths = [a for a in argv if not a.startswith("--")]
         if not paths:

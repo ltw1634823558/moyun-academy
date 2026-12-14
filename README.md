@@ -4,9 +4,9 @@
   <img alt="Platform" src="https://img.shields.io/badge/Android-8.0%2B%20(API%2026)-3DDC84?logo=android&logoColor=white&style=flat-square">
   <img alt="Kotlin" src="https://img.shields.io/badge/Kotlin-2.0.21-7F52FF?logo=kotlin&logoColor=white&style=flat-square">
   <img alt="Compose" src="https://img.shields.io/badge/Compose%20M3-BOM%202024.12-4285F4?logo=jetpackcompose&logoColor=white&style=flat-square">
-  <img alt="Room" src="https://img.shields.io/badge/Room-v10-003B57?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/JVM%20tests-476%20passed-brightgreen?style=flat-square">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.1.0-blue?style=flat-square">
+  <img alt="Room" src="https://img.shields.io/badge/Room-v11-003B57?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/JVM%20tests-487%20passed-brightgreen?style=flat-square">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.2.1-blue?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/license-All%20Rights%20Reserved-red?style=flat-square">
 </p>
 
@@ -22,11 +22,11 @@
 ## 下载安装
 
 **最新安装包**：前往 [Releases](https://github.com/ltw1634823558/moyun-academy/releases/latest) 下载 `moyun-academy-<版本号>-release.apk`（正式签名，约 25 MB）。
-例如当前版本是 `0.1.0`，文件名就是 `moyun-academy-0.1.0-release.apk`。
+例如当前版本是 `0.2.1`，文件名就是 `moyun-academy-0.2.1-release.apk`。
 
 - 系统要求：**Android 8.0（API 26）及以上**
 - MIUI / HyperOS 设备建议用 `adb install --no-streaming` 安装
-- 从 debug 包升级前请先卸载（会清空本地数据，先导出备份）
+- 同签名正式版可覆盖升级。旧调试版请先导出备份，确认可读取后再迁移。
 
 也可以自行构建：见下方「快速开始」。
 
@@ -43,10 +43,12 @@
 
 ### 学习闭环
 
+使用「上一题」与「下一题」翻页和改答，最后一题点「提交」。有漏题时会定位到第一道未完成题。切题和退出时保存草稿，判分与解析在整场提交后展示。系统仅保留最近一场草稿，开始其他模式会替换旧草稿。
+
 - **到期优先**：`SrsScheduler` 按 `dueDate` 取卡；不足时用「最久未复习的已解锁卡」补位，不越过前置解锁闸门。
 - **十种题型**：单选、多选、判断、填空、匹配、排序、代码填空、代码输出、情景、代码实现。
 - **判分与掌握度**：`AnswerEvaluator` 按题型判分；答对涨掌握度（选择题 0.04 ~ 情景 0.07，答对不低于当前等级的题额外 +0.02，单次封顶 0.10），答错只影响排期、不扣掌握度。
-- **点亮口径**：知识点**有过真实作答即点亮**（练习/自测不算），掌握度单独计算并展示；没有作答记录的历史数据按 50% 掌握度兜底。
+- **点亮口径**：知识点**有过真实作答即点亮**（含练习和自测），掌握度单独计算并展示；没有作答记录的历史数据按 50% 掌握度兜底。
 - **回炉补漏**：答错且前置知识点薄弱时，把前置卡提前加入复习（只改 `dueDate`，不伪造 `repetitions`/`interval`/`ease`/`lapses`）。
 - **练习与复习的边界**：专项练习 / 卡组是自测——**做题即学习**：写入作答记录与掌握度（因此会点亮、会计入今日与诊断），但**不改 SRS 复习排期**；讲解页与目录的「测验」、错题本重练走完整复习结算（含排期）。
 
@@ -88,7 +90,7 @@
 | UI | Jetpack Compose（Material 3，BOM 2024.12.01）+ Navigation Compose |
 | 架构 | MVVM + 单向数据流（StateFlow） |
 | DI | Hilt 2.51.1（KSP） |
-| 持久化 | Room 2.6.1（v10，9 条手写 Migration） |
+| 持久化 | Room 2.6.1（v11，10 条手写 Migration） |
 | 序列化 | kotlinx.serialization 1.7.3 |
 | 异步 | Coroutines / Flow 1.9.0 |
 | 后台 | WorkManager 2.9.1（复习提醒） |
@@ -102,7 +104,7 @@ flowchart LR
   VM --> UC[UseCase<br/>开始/提交/结算/备份]
   UC --> Engine[core/domain<br/>纯 Kotlin 引擎]
   UC --> Repo[core/data<br/>Repository · Room · Importer]
-  Repo --> DB[(Room v10<br/>11 张表)]
+  Repo --> DB[(Room v11<br/>13 张表)]
   Repo --> Store[SessionStore<br/>PrefsStore]
 ```
 
@@ -111,7 +113,7 @@ flowchart LR
 - `core/domain` **不依赖 Android**，全部可 JVM 单测；UI 只订阅状态、发意图；
 - 结算在 `database.withTransaction { }` 内完成，避免「排期写了一半」；
 - 会话快照落在 `SessionStore`，进程被杀后可恢复，但已结算的快照不会重复提交；
-- 内容包导入是原子的：任何一包失败整体回滚，并在设置页给出可读原因。
+- 每个内容包独立事务导入。失败包可在设置页查看原因并重试，已成功导入的包保持可用。
 
 ## 快速开始
 
@@ -130,7 +132,7 @@ adb install --no-streaming -r app/build/outputs/apk/debug/app-debug.apk
 
 # 自签 Release（需 keystore.properties，见下）
 ./gradlew distReleaseApk
-adb install --no-streaming "dist/moyun-academy-$(grep -m1 'versionName = "' app/build.gradle.kts | cut -d'"' -f2)-release.apk"
+adb install --no-streaming -r "dist/moyun-academy-$(grep -m1 'versionName = "' app/build.gradle.kts | cut -d'"' -f2)-release.apk"
 
 # 只构建不复制时用 assembleRelease（产物在 app/build/outputs/apk/release/）
 ./gradlew assembleRelease
@@ -138,7 +140,7 @@ adb install --no-streaming "dist/moyun-academy-$(grep -m1 'versionName = "' app/
 
 > **MIUI / HyperOS**：安装必须加 `--no-streaming`，否则会被系统拦截。
 >
-> **签名**：Release 与 Debug 使用不同签名，互相覆盖安装前需先卸载（会清空本地数据，**先导出备份**）。
+> **签名**：从 0.2.1 起，Debug 使用独立的 `.debug` 包名，可以与正式版并存，数据相互隔离。
 
 首次签名（只需一次）：
 
@@ -156,7 +158,7 @@ export PATH="$JAVA_HOME/bin:$PATH"
 ## 测试与质量
 
 ```bash
-./gradlew testDebugUnitTest        # 476 条 JVM 单测（41 个测试类）
+./gradlew testDebugUnitTest        # 487 条 JVM 单测（44 个测试类）
 ./gradlew :app:lintDebug           # Android Lint
 ./gradlew assembleDebug            # 编译 + 打包
 
@@ -166,20 +168,22 @@ node tools/verify-code-cards.mjs       # 代码题：参考解必须解得出自
 
 覆盖范围：会话状态机、取卡策略、SRS 排期、十题型判分、能力等级与掌握度权重、卡组规则、负荷预测、诊断、台账、学习曲线、技能树布局与章序、内容包校验（题干全库不重复 / 配对排序合法性 / 每 KP ≥ 3 卡 / assets 与随包清单一一对应）、备份往返、内容导入原子性与回滚、主题对比度。
 
-> 设备端 instrumentation 用例当前不随仓库提供；真机验证以人工走查 + `adb` 落库核对为主。
+> 统一检查入口为 `python tools/check_release.py`。设备端运行 `./gradlew connectedDebugAndroidTest`，覆盖 v1 到 v10 升级、题目迁移、结算幂等、恢复回滚与大数据量统计。
 
 ## 内容生产
 
 - 内容包位于 `app/src/main/assets/content/`（102 个 JSON，`schema_version=1`），`BootstrapUseCase.SHIPPED_PACKAGES` 必须与目录一一对应（有测试守着）。
 - 讲义与动画的内容源在 `tools/lessons/`、`tools/visuals/`，由 `merge_lessons.py` / `merge_visuals.py` 合并进 assets。
+- 每张卡使用永久 `card_id`，格式为 `<package_id>-<包内唯一编号>`，编号部分不含连字符。修订既有包需递增 `content_version`，禁止复用旧编号。修改讲义或分步图后同步更新打包文件。
 - 新增内容必须通过 `ContentValidator`、`ContentLibraryGateTest` 与上面的两个内容闸门。
 - **禁止模板批量生成题目**：正确项不能是 KP statement 原文，干扰项不能是「X 在所有场景下都是最优选择」这类废话；补题只能人工编写，或 AI 出题 + 结构闸门 + 人工抽检。
 - 撰写规范与操作手册见 [docs/讲义精写执行计划.md](docs/讲义精写执行计划.md)。
 
 ## 数据与迁移
 
-- 数据库 `moyun.db`，Room **v10**、11 张表；版本变更必须写 `Migration` + 迁移测试，禁止破坏性重建。
-- 备份包含掌握度、排期、作答记录、卡组与手动错题；恢复是**合并覆盖**语义：不删备份之后新增的本地记录，同名进度被备份覆盖。
+- 数据库 `moyun.db`，Room **v11**、13 张表；版本变更必须写 `Migration` + 迁移测试，禁止破坏性重建。
+- 备份包含掌握度、排期、作答记录、卡组与手动错题；恢复是**合并覆盖**语义，本机新增作答保留。
+- 导出的 JSON 上限为 32 MiB。恢复时覆盖对应进度与排期、合并作答和手动错题，备份中的非空卡组列表整体替换本地卡组。旧版无法确认身份的题目会提示跳过。恢复或重置会清除草稿。
 - 卸载即丢全部数据；建议定期在 设置 → 数据 中导出备份。
 
 ## 项目结构
@@ -233,7 +237,7 @@ docs/                          讲义精写执行计划
 
 1. 从 `main` 切分支，保持提交小而聚焦；
 2. 提交信息用 `type(scope): summary`（`feat` / `fix` / `refactor` / `test` / `docs` / `chore`）；
-3. 提交前必须通过：`testDebugUnitTest`、`:app:lintDebug`、两个内容闸门；
+3. 提交前必须通过：`python tools/check_release.py`；
 4. 涉及数据库、判分、排期的改动，必须同时补 JVM 单测；涉及 UI 的改动请附真机截图。
 
 ## 许可

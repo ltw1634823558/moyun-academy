@@ -435,9 +435,16 @@ def cmd_promote(args) -> int:
 
     pkg = {
         "schema_version": SCHEMA_VERSION,
+        "content_version": draft.get("content_version", 1),
         "package_id": draft["package_id"],
         "knowledge_points": [_schema_kp(kp) for kp in draft["knowledge_points"]],
     }
+    for source, kp in zip(draft["knowledge_points"], pkg["knowledge_points"]):
+        for original, card in zip(source["review"]["cards"], kp["cards"]):
+            # 首次提升按知识点和题干生成，之后编辑题干时沿用原 card_id。
+            seed = (kp["kp_id"] + "\n" + card["question"]).encode("utf-8")
+            suffix = hashlib.sha256(seed).hexdigest()[:20]
+            card["card_id"] = original.get("card_id") or f"{pkg['package_id']}-{suffix}"
     _write_json(args.out, pkg, args.force)
     total = sum(len(k["cards"]) for k in pkg["knowledge_points"])
     print(f"正式内容包 {args.out}: {len(pkg['knowledge_points'])} KP / {total} 卡（不含草稿字段，交 ContentImporter 校验后入库）")

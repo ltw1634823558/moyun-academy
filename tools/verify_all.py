@@ -3,8 +3,8 @@
 
 用法：
     python tools/verify_all.py D1.8.            # 只验 D1.8 开头的
-    python .rivet/scratch/verify_all.py D1.8.001.001     # 单篇
-    python .rivet/scratch/verify_all.py --all
+    python tools/verify_all.py D1.8.001.001     # 单篇
+    python tools/verify_all.py --all
 
 判据（与 tools/merge_lessons.py 的闸门一致，另加两项本仓库约定）：
   1. sections >= 3、单节 body >= 200、body 合计 >= 900
@@ -23,13 +23,15 @@ import re
 import subprocess
 import sys
 import tempfile
+import shutil
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 
 ROOT = Path(__file__).resolve().parents[1]
 LESSON_DIR = ROOT / "tools" / "lessons"
-JAVA = r"C:\Users\ltw68\.jdks\jbr-21.0.11\bin\java.exe"
+JAVA = shutil.which("java", path=str(Path(os.environ["JAVA_HOME"]) / "bin")) if os.getenv("JAVA_HOME") else None
+JAVA = JAVA or shutil.which("java")
 
 RENDER_LANGS = {
     "python", "py", "java", "kotlin", "kt", "javascript", "js", "typescript", "ts",
@@ -100,14 +102,18 @@ def run_code(lang: str, code: str, allow_fail: bool = False) -> tuple[bool, str]
             # 会把 "✓" "↔" 这类字符判成 UnicodeEncodeError——那是终端编码问题，
             # 不是讲义代码本身跑不起来（真控制台上 Python 走 WriteConsoleW 不受影响）。
             cp = subprocess.run([sys.executable, p], capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=120,
+                                encoding="utf-8", errors="replace", timeout=120, cwd=tmp,
                                 env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         elif kind == "node":
+            if not shutil.which('node'):
+                return False, '未找到 Node.js，请检查 PATH'
             p = os.path.join(tmp, "s.js")
             Path(p).write_text(code, encoding="utf-8")
             cp = subprocess.run(["node", p], capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=120)
+                                encoding="utf-8", errors="replace", timeout=120, cwd=tmp)
         elif kind == "java":
+            if not JAVA:
+                return False, '未找到 Java，请设置 JAVA_HOME 或 PATH'
             src = os.path.join(tmp, "X.java")
             body = code
             m = re.search(r"public\s+(?:final\s+)?class\s+(\w+)", body)
@@ -128,7 +134,6 @@ def run_code(lang: str, code: str, allow_fail: bool = False) -> tuple[bool, str]
     except subprocess.TimeoutExpired:
         return False, "超时（脚本可能挂起或需要交互输入）"
     finally:
-        import shutil
         shutil.rmtree(tmp, ignore_errors=True)
 
 

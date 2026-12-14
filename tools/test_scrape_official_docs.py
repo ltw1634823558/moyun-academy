@@ -190,6 +190,8 @@ class PromoteTests(ScrapeTestBase):
         self.assertEqual(0, s.cmd_promote(self.promote_args(out)))
         pkg = json.loads(out.read_text(encoding="utf-8"))
         self.assertEqual(1, pkg["schema_version"])
+        self.assertEqual(1, pkg['content_version'])
+        self.assertEqual(6, len({c['card_id'] for k in pkg['knowledge_points'] for c in k['cards']}))
         self.assertEqual(d["package_id"], pkg["package_id"])
         self.assertEqual(3, len(pkg["knowledge_points"]))
         self.assertEqual(6, sum(len(k["cards"]) for k in pkg["knowledge_points"]))

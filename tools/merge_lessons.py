@@ -88,6 +88,9 @@ def main() -> int:
         if problems:
             failed.append((kp_id, problems))
             continue
+        if args.check and content.get(kp_id, {}).get("sections") != lesson["sections"]:
+            failed.append((kp_id, ["源讲义与打包结果不一致，请先合并讲义"]))
+            continue
         content[kp_id] = {
             'title': content.get(kp_id, {}).get('title', kp_id),
             'concept': content.get(kp_id, {}).get('concept', ''),
@@ -108,6 +111,9 @@ def main() -> int:
         print('（--check，未写入）')
         return 0 if not failed else 1
 
+    if failed:
+        print("存在不合格讲义，未改动打包内容")
+        return 1
     KP_CONTENT.write_text(
         json.dumps(content, ensure_ascii=False, indent=2) + '\n', encoding='utf-8'
     )

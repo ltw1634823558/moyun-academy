@@ -36,7 +36,7 @@ keyPassword=******
 ## 内容与工具
 
 - `app/src/main/assets/` — 知识点与卡片内容包（JSON）
-- `tools/` — 内容生成、校验与审计脚本（`verify_all.py` 为总闸门）
+- `tools/` — 内容生成、校验与审计脚本（`check_release.py` 为统一入口，`verify_all.py` 供复核可信讲义中的可执行示例）
 - `docs/` — 设计与执行计划文档
 
 ## 提交规范
@@ -45,7 +45,7 @@ keyPassword=******
 
 ## 发布新版本
 
-版本号在 `app/build.gradle.kts` 的 `versionName` / `versionCode`，当前 `0.1.0`。
+版本号在 `app/build.gradle.kts` 的 `versionName` / `versionCode`，当前 `0.2.1`。
 
 **命名约定**：版本号只写语义化版本（`0.1.0`、`0.2.1`），**不要加 `-P0`、`-beta` 之类的阶段后缀**——tag、Release 标题、APK 文件名全部跟它走。发布流程：
 
@@ -54,13 +54,15 @@ keyPassword=******
 3. **构建与验证**：
 
    ```bash
-   ./gradlew testDebugUnitTest        # 全部通过
-   ./gradlew distReleaseApk           # 构建并复制到 dist/（需 keystore.properties）
+   python tools/check_release.py --release --base v0.1.0
+   ./gradlew connectedDebugAndroidTest
    ```
 
    `distReleaseApk` 会调用 `assembleRelease`，把产物复制成
    `dist/moyun-academy-<versionName>-release.apk`——文件名由 `versionName` 自动生成，
-   **不要手工重命名**。版本 `0.1.0` 得到的就是 `moyun-academy-0.1.0-release.apk`。
+   **不要手工重命名**。版本 `0.2.1` 得到的就是 `moyun-academy-0.2.1-release.apk`。
+
+   发布前用上次发布的 tag 作为 `--base`，记录测试结果、APK SHA-256、签名验证、全新安装和旧版本覆盖升级结果。核对未解决的数据一致性问题与处理结论。内容改动必须保留原始卡片编号，手工抽检修改的题目与讲义。图解、讲义以 tools 下源文件为准。
 
 4. **提交并打 tag**：
 
