@@ -19,6 +19,16 @@
   <img src=".github/assets/screens/wrongbook.png" width="215" alt="错题详情（深色）">
 </p>
 
+## 下载安装
+
+**最新安装包**：前往 [Releases](https://github.com/ltw1634823558/moyun-academy/releases/latest) 下载 `moyun-academy-*.apk`（正式签名，约 25 MB）。
+
+- 系统要求：**Android 8.0（API 26）及以上**
+- MIUI / HyperOS 设备建议用 `adb install --no-streaming` 安装
+- 从 debug 包升级前请先卸载（会清空本地数据，先导出备份）
+
+也可以自行构建：见下方「快速开始」。
+
 ## 简介
 
 墨韵学习只做一件事：**让你每天知道该学什么，并且真的记住**。
