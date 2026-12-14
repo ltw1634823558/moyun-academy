@@ -42,3 +42,43 @@ keyPassword=******
 ## 提交规范
 
 提交信息使用 `<type>(<scope>): <subject>`，例如 `feat(practice): 专项练习计入掌握度`。
+
+## 发布新版本
+
+版本号在 `app/build.gradle.kts` 的 `versionName` / `versionCode`，当前 `0.1.0-P0`。发布流程：
+
+1. **更新版本号**：改 `versionName` 与 `versionCode`（versionCode 必须递增）；
+2. **核对 README**：徽章区的 `version` 与 `Tests` 数要与实际一致；
+3. **构建与验证**：
+
+   ```bash
+   ./gradlew assembleRelease          # 正式签名包（需 keystore.properties）
+   ./gradlew testDebugUnitTest        # 全部通过
+   ```
+
+   输出位于 `app/build/outputs/apk/release/app-release.apk`。
+
+4. **提交并打 tag**：
+
+   ```bash
+   git add -A && git commit -m "chore(release): v<版本号>"
+   git tag -a v<版本号> -m "v<版本号> 说明"
+   git push origin main v<版本号>
+   ```
+
+5. **创建 GitHub Release 并上传 APK**（需要 [gh CLI](https://cli.github.com/) 已登录）：
+
+   ```bash
+   gh release create v<版本号> app/build/outputs/apk/release/app-release.apk \
+     --title "v<版本号>" --notes "更新内容……"
+   ```
+
+   > 上传约 25 MB 的 APK 在国内网络可能需要数分钟；超时可改用后台执行或分步 `gh release create` + `gh release upload`。
+
+6. **更新 README「下载安装」章节**：该章节链接固定指向 `releases/latest`，通常无需改动；只有版本号明确写进文案时才需要同步。
+
+### 注意
+
+- tag 名格式 `v<versionName>`，与 `versionName` 保持一致（如 `0.1.0-P0` → `v0.1.0-P0`）；
+- **不要提交 `dist/` 下的 APK 到 Git**（`.gitignore` 已排除），安装包只放 Release；
+- Release 附件名保持 `moyun-academy-<versionName>-release.apk`，方便下载者识别。
