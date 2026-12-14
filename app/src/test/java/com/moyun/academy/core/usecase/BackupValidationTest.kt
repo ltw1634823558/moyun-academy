@@ -25,6 +25,14 @@ class BackupValidationTest {
         }
     }
 
+    @Test fun unknownLegacyCatalogNeverGuessesCardOwners() {
+        val data = base.copy(version = 2)
+        val plan = BackupValidation.plan(data, owners, owners.values.toSet(), knownLegacy = false)
+        assertTrue(plan.warnings.isNotEmpty())
+        assertTrue(plan.payload.srs.isEmpty())
+        assertEquals(data.kps, plan.payload.kps)
+    }
+
     @Test fun boundedReadStopsImmediatelyAfterLimit() {
         val input = ByteArrayInputStream(ByteArray(100))
         assertTrue(runCatching { BackupUseCase.boundedRead(input, 10) }.isFailure)
@@ -33,7 +41,7 @@ class BackupValidationTest {
     }
 
     @Test fun refusesUnknownVersionOrInvalidProgress() {
-        for (invalid in listOf(base.copy(version = 4), base.copy(kps = listOf(base.kps.first().copy(level = -1))),
+        for (invalid in listOf(base.copy(version = 5), base.copy(kps = listOf(base.kps.first().copy(level = -1))),
             base.copy(srs = listOf(base.srs.first().copy(ease = Float.NaN))))) {
             assertTrue(runCatching { BackupValidation.plan(invalid, owners, owners.values.toSet()) }.isFailure)
         }

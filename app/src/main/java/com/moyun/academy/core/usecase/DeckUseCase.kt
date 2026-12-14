@@ -212,7 +212,7 @@ class DeckUseCase @Inject constructor(
     internal suspend fun restoreLocked(snapshots: List<DeckSnapshot>): Int {
         if (snapshots.isEmpty()) return 0
         val existingKps = learningDao.allKps().map { it.kpId }.toSet()
-        val existingCards = learningDao.allCards().map { it.cardId }.toSet()
+        val existingCards = snapshots.flatMap { it.cardIds }.distinct().filter { learningDao.card(it) != null }.toSet()
         val kept = snapshots
             .sortedByDescending { it.updatedAt }
             .take(DeckRules.MAX_DECKS)

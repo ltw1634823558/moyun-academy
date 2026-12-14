@@ -45,7 +45,7 @@ keyPassword=******
 
 ## 发布新版本
 
-版本号在 `app/build.gradle.kts` 的 `versionName` / `versionCode`，当前 `0.2.1`。
+版本号在 `app/build.gradle.kts` 的 `versionName` / `versionCode`，当前 `0.2.2`。
 
 **命名约定**：版本号只写语义化版本（`0.1.0`、`0.2.1`），**不要加 `-P0`、`-beta` 之类的阶段后缀**——tag、Release 标题、APK 文件名全部跟它走。发布流程：
 

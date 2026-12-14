@@ -6,11 +6,14 @@ import androidx.room.withTransaction
 import com.moyun.academy.core.data.room.MoyunDatabase
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.io.OutputStream
+import java.security.DigestInputStream
+import com.moyun.academy.core.data.backup.BackupArchive
+import com.moyun.academy.core.data.room.entity.CardEntity
 import java.security.MessageDigest
 import com.moyun.academy.core.data.room.dao.GameDao
 import com.moyun.academy.core.data.backup.BackupContainer
 import com.moyun.academy.core.data.room.dao.LearningDao
-import com.moyun.academy.core.data.room.entity.BattleAnswerEntity
 import com.moyun.academy.core.data.room.entity.ManualWrongEntity
 import com.moyun.academy.core.data.room.entity.SrsStateEntity
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +21,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
 import java.io.File
 
 /**
@@ -82,6 +86,7 @@ class BackupUseCase(
         val version: Int = 3,
         val contentVersions: Map<String, Int> = emptyMap(),
         val cardOwners: Map<String, String> = emptyMap(),
+        val archives: List<CardEntity> = emptyList(),
         val exportedAt: Long,
         val kps: List<KpProgress>,
         val srs: List<SrsSnapshot> = emptyList(),
@@ -129,114 +134,196 @@ class BackupUseCase(
 
     internal suspend fun buildPayload(now: Long): Payload = database.withTransaction { snapshot(now) }
 
-    private suspend fun snapshot(now: Long): Payload = Payload(
-        contentVersions = learningDao.allContentPackages().associate { it.packageId to it.contentVersion },
-        cardOwners = learningDao.cardKpRows().associate { it.cardId to it.kpId },
-        exportedAt = now,
-        kps = learningDao.allKps().map { KpProgress(it.kpId, it.mastery, it.currentLevel) },
-        srs = learningDao.allSrs().map {
-            SrsSnapshot(it.cardId, it.ease, it.intervalDays, it.repetitions, it.dueDate, it.lapses)
-        },
-        answers = gameDao.allAnswersOnce().map {
-            AnswerSnapshot(it.battleId, it.cardId, it.correct, it.costMs, it.grade, it.answeredAt)
-        },
-        decks = decks.snapshot(),
-        manualWrong = learningDao.manualWrongRows().map { ManualWrongSnapshot(it.cardId, it.addedAt) }
-    )
+    private suspend fun snapshot(now: Long, stream: Boolean = false): Payload {
+        val archives = gameDao.archivedCards()
+        return Payload(
+            version = if (stream) 4 else 3,
+            archives = archives,
+            contentVersions = learningDao.allContentPackages().associate { it.packageId to it.contentVersion },
+            cardOwners = learningDao.cardKpRows().associate { it.cardId to it.kpId } + archives.associate { it.cardId to it.kpId },
+            exportedAt = now,
+            kps = learningDao.allKps().map { KpProgress(it.kpId, it.mastery, it.currentLevel) },
+            srs = learningDao.allSrs().map {
+                SrsSnapshot(it.cardId, it.ease, it.intervalDays, it.repetitions, it.dueDate, it.lapses)
+            },
+            answers = if (stream) emptyList() else gameDao.allAnswersOnce().map {
+                AnswerSnapshot(it.battleId, it.cardId, it.correct, it.costMs, it.grade, it.answeredAt)
+            },
+            decks = decks.snapshot(),
+            manualWrong = learningDao.manualWrongRows().map { ManualWrongSnapshot(it.cardId, it.addedAt) }
+        )
+    }
 
-    /** 导出到 App 专属目录（快速回滚用；明文，该目录其他应用读不到）。 */
+    private suspend fun writeArchive(stream: OutputStream) = database.withTransaction {
+        var after = 0L
+        BackupArchive.write(stream, snapshot(System.currentTimeMillis(), true), gameDao.answerCount()) {
+            val rows = gameDao.page(after, BackupArchive.PAGE)
+            after = rows.lastOrNull()?.id ?: after
+            rows.map { AnswerSnapshot(it.battleId, it.cardId, it.correct, it.costMs, it.grade, it.answeredAt) }
+        }
+    }
+
+    internal suspend fun exportFile(file: File) = withContext(Dispatchers.IO) {
+        file.outputStream().use { writeArchive(it) }
+    }
+
     suspend fun export(): Result<File> = runCatching {
-        val payload = buildPayload(System.currentTimeMillis())
-        val file = File(dir(), "moyun-backup-${payload.exportedAt}.json")
-        file.writeBytes(encode(payload, null))
+        val file = File(dir(), "moyun-backup-${System.currentTimeMillis()}.moyun")
+        exportFile(file)
         file
     }
 
-    /**
-     * 导出到用户选择的位置（Download/网盘），换机迁移用。
-     * [password] 非空 → 写成 [BackupContainer] 加密容器；为空 → 明文 JSON。
-     */
+    /** 先在缓存中完成一致快照，外部文件提供者不会长期占用数据库写锁。 */
     suspend fun exportTo(uri: Uri, fileName: String, password: String? = null): Result<ExportResult> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val payload = buildPayload(System.currentTimeMillis())
-                val bytes = encode(payload, password)
-                val stream = context.contentResolver.openOutputStream(uri, "wt")
-                    ?: error("无法写入所选位置（请换一个目录再试）")
-                stream.use {
-                    it.write(bytes)
-                    it.flush()
+                val temp = File.createTempFile("export-", ".tmp", context.cacheDir)
+                try {
+                    if (password.isNullOrEmpty()) exportFile(temp)
+                    else temp.writeBytes(encode(buildPayload(System.currentTimeMillis()), password))
+                    val target = context.contentResolver.openOutputStream(uri, "wt")
+                        ?: error("无法写入所选位置")
+                    val bytes = target.use { output -> temp.inputStream().use { it.copyTo(output) } }
+                    check(bytes == temp.length()) { "文件写入不完整" }
+                    ExportResult(fileName, bytes.toInt(), !password.isNullOrEmpty())
+                } finally {
+                    temp.delete()
                 }
-                ExportResult(
-                    fileName = fileName,
-                    bytes = bytes.size,
-                    encrypted = bytes.isNotEmpty() && BackupContainer.isEncrypted(bytes)
-                )
             }
         }
 
-    // ---------------- 导入 ----------------
+    suspend fun import(file: File, password: String? = null): Result<ImportOutcome> =
+        withContext(Dispatchers.IO) {
+            runCatching { file.inputStream().use { restore(it, null, password) } }
+        }
 
-    /** 从私有目录的备份文件恢复。 */
-    suspend fun import(file: File, password: String? = null): Result<ImportOutcome> = runCatching {
-        require(file.exists()) { "备份文件不存在" }
-        importText(BackupContainer.decode(file.inputStream().use(::boundedRead), password))
-    }
+    private fun open(uri: Uri): InputStream = context.contentResolver.openInputStream(uri)
+        ?: error("无法读取所选文件")
 
-    /** 从用户选择的文件恢复（SAF）。 */
     suspend fun importFrom(uri: Uri, fingerprint: String, password: String? = null): Result<ImportOutcome> =
         withContext(Dispatchers.IO) {
-            runCatching {
-                val bytes = readBytes(uri)
-                require(digest(bytes) == fingerprint) { "备份已变更，请重新选择并预览" }
-                importText(BackupContainer.decode(bytes, password))
-            }
+            runCatching { open(uri).use { restore(it, fingerprint, password) } }
         }
-
-    private fun digest(bytes: ByteArray) =
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     suspend fun previewImport(uri: Uri, password: String? = null): Result<ImportPreview> =
         withContext(Dispatchers.IO) {
-            runCatching {
-                val bytes = readBytes(uri)
-                val plan = prepare(BackupContainer.decode(bytes, password))
-                val payload = plan.payload
-                ImportPreview(
-                    fingerprint = digest(bytes),
-                    exportedAt = payload.exportedAt,
-                    kpCount = payload.kps.size - plan.skippedKps,
-                    srsCount = payload.srs.size,
-                    answerCount = payload.answers.size,
-                    deckCount = payload.decks?.size ?: 0,
-                    localDeckCount = decks.snapshot().size,
-                    warnings = plan.warnings,
-                    encrypted = BackupContainer.isEncrypted(bytes)
-                )
+            runCatching { open(uri).use { inspect(it, password, false).first } }
+        }
+
+    internal suspend fun previewFile(file: File): ImportPreview =
+        file.inputStream().use { inspect(it, null, false).first }
+
+    internal suspend fun restore(stream: InputStream, expected: String?, password: String?): ImportOutcome =
+        decks.exclusive {
+            database.withTransaction {
+                val (preview, outcome) = inspect(stream, password, true)
+                require(expected == null || expected == preview.fingerprint) { "备份已变更，请重新选择并预览" }
+                gameDao.invalidateDraft()
+                requireNotNull(outcome)
             }
         }
 
-    private suspend fun prepare(text: String): RestorePlan {
-        val payload = json.decodeFromString<Payload>(text)
-        require(payload.version < 3 || payload.cardOwners.isNotEmpty() || payload.srs.isEmpty()) { "备份缺少题目身份信息" }
-        val owners = learningDao.cardKpRows().associate { it.cardId to it.kpId }
-        val localIds = learningDao.allKps().map { it.kpId }.toSet()
-        val legacy = if (payload.version == 1) {
-            context.assets.open("config/legacy_card_map.json").bufferedReader().use {
-                json.decodeFromString<Map<String, String>>(it.readText())
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    private suspend fun inspect(
+        stream: InputStream, password: String?, write: Boolean
+    ): Pair<ImportPreview, ImportOutcome?> {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val input = DigestInputStream(stream, digest).buffered()
+        input.mark(2)
+        val compressed = input.read() == 31 && input.read() == 139
+        input.reset()
+        var encrypted = false
+        var count = 0
+        var added = 0
+        var skipped = 0
+        var outcome: ImportOutcome? = null
+        lateinit var plan: RestorePlan
+        val localDeckCount = decks.snapshot().size
+        if (compressed) {
+            lateinit var eligible: Set<String>
+            BackupArchive.read(input, { header, total ->
+                plan = prepare(header)
+                val owners = ownersFor(header)
+                eligible = header.cardOwners.filter { (id, kp) -> owners[id] == kp }.keys
+                if (write) outcome = applyPlan(plan)
+                count = total
+            }, { rows ->
+                for (a in rows) {
+                    BackupValidation.validateAnswer(a)
+                    if (a.cardId !in eligible) skipped++
+                    else if (write && gameDao.mergeAnswer(a.battleId, a.cardId, a.correct, a.costMs, a.grade, a.answeredAt) != -1L) added++
+                }
+            })
+            outcome = outcome?.copy(restoredAnswers = added)
+        } else {
+            input.mark(16)
+            val prefix = ByteArray(8)
+            java.io.DataInputStream(input).readFully(prefix)
+            input.reset()
+            encrypted = BackupContainer.isEncrypted(prefix)
+            val payload = if (encrypted) {
+                json.decodeFromString<Payload>(BackupContainer.decode(boundedRead(input), password))
+            } else {
+                json.decodeFromStream<Payload>(input)
             }
-        } else emptyMap()
-        return BackupValidation.plan(payload, owners, localIds, legacy)
+            plan = prepare(payload)
+            count = plan.payload.answers.size
+            if (write) outcome = applyPlan(plan)
+        }
+        val payload = plan.payload
+        val preview = ImportPreview(
+            fingerprint = digest.digest().joinToString("") { "%02x".format(it) },
+            exportedAt = payload.exportedAt, kpCount = payload.kps.size - plan.skippedKps,
+            srsCount = payload.srs.size, answerCount = count - skipped, deckCount = payload.decks?.size ?: 0,
+            localDeckCount = localDeckCount, encrypted = encrypted,
+            warnings = plan.warnings + if (skipped > 0) listOf("另有 $skipped 条作答无法匹配，已跳过") else emptyList()
+        )
+        return preview to outcome
     }
 
-    internal suspend fun importText(text: String): ImportOutcome {
-        val validated = prepare(text)
-        return decks.exclusive {
-            database.withTransaction {
-                val outcome = applyPlan(validated)
-                gameDao.invalidateDraft()
-                outcome
+    private suspend fun ownersFor(payload: Payload): Map<String, String> {
+        val owners = learningDao.cardKpRows().associate { it.cardId to it.kpId }.toMutableMap()
+        for (row in gameDao.archivedCards()) owners[row.cardId] = row.kpId
+        for (row in payload.archives) {
+            require(row.status == 3 && row.cardId.isNotBlank() && payload.cardOwners[row.cardId] == row.kpId) {
+                "归档题目身份无效"
             }
+            val existing = learningDao.card(row.cardId)
+            require(existing == null || (existing.status == 3 && existing.kpId == row.kpId && existing.question == row.question)) {
+                "归档题目与本机冲突"
+            }
+            owners[row.cardId] = row.kpId
+        }
+        return owners
+    }
+
+    @Serializable
+    private data class Catalog(val owners: Map<String, String>, val mappings: Map<String, Map<String, String>>)
+
+    private suspend fun prepare(payload: Payload): RestorePlan {
+        require(payload.version >= 3 || payload.archives.isEmpty()) { "旧版不支持归档题" }
+        val owners = ownersFor(payload)
+        val localIds = learningDao.allKps().map { it.kpId }.toSet()
+        if (payload.version >= 3) {
+            require(payload.cardOwners.isNotEmpty() || payload.srs.isEmpty()) { "备份缺少题目身份信息" }
+            return BackupValidation.plan(payload, owners, localIds)
+        }
+        val catalog = context.assets.open("config/legacy_catalog.json").bufferedReader().use {
+            json.decodeFromString<Catalog>(it.readText())
+        }
+        val ids = payload.srs.map { it.cardId }.sorted().joinToString("\n")
+        val key = MessageDigest.getInstance("SHA-256").digest(ids.encodeToByteArray()).joinToString("") { "%02x".format(it) }
+        val remap = catalog.mappings[key]
+        // 旧档只能使用历史目录声明的标识。无匹配时保留知识点，预览明确提示。
+        val compatible = owners.filter { (id, kp) -> catalog.owners[id] == kp }
+        return BackupValidation.plan(payload, compatible, localIds, remap.orEmpty(), remap != null)
+    }
+
+    internal suspend fun importText(text: String): ImportOutcome = decks.exclusive {
+        database.withTransaction {
+            val result = applyPlan(prepare(json.decodeFromString<Payload>(text)))
+            gameDao.invalidateDraft()
+            result
         }
     }
 
@@ -244,6 +331,7 @@ class BackupUseCase(
         val payload = plan.payload
         val localIds = plan.localIds
         val warnings = plan.warnings
+        gameDao.addArchive(payload.archives)
         // 只更新已存在 KP 的进度（不新增内容，防脏数据）
         val restorable = payload.kps.filter { it.kpId in localIds }
         restorable.forEach {
@@ -256,31 +344,10 @@ class BackupUseCase(
             SrsStateEntity(it.cardId, it.ease, it.intervalDays, it.repetitions, it.dueDate, it.lapses)
         })
 
-        // 作答记录：合并语义（不删除备份之后新增的本地记录）。
-        // 必须先去重：同一份备份恢复两次，或「导出 → 继续学 → 再恢复」时，备份里的历史本就
-        // 已在本机；battle_answers 主键是自增 id，重复插入不会冲突，会把统计/诊断/台账翻倍。
-        val existingAnswerKeys = gameDao.allAnswersOnce()
-            .map { answerKey(it.battleId, it.cardId, it.answeredAt) }
-            .toSet()
-        val freshAnswers = payload.answers.filter {
-            answerKey(it.battleId, it.cardId, it.answeredAt) !in existingAnswerKeys
+        val added = payload.answers.count { a ->
+            gameDao.mergeAnswer(a.battleId, a.cardId, a.correct, a.costMs, a.grade, a.answeredAt) != -1L
         }
-        if (freshAnswers.isNotEmpty()) {
-            gameDao.upsertAnswers(
-                freshAnswers.map {
-                    BattleAnswerEntity(
-                        id = 0,
-                        battleId = it.battleId,
-                        cardId = it.cardId,
-                        correct = it.correct,
-                        costMs = it.costMs,
-                        grade = it.grade,
-                        answeredAt = it.answeredAt
-                    )
-                }
-            )
-        }
-        val duplicateAnswers = payload.answers.size - freshAnswers.size
+        val duplicateAnswers = payload.answers.size - added
         val finalWarnings = if (duplicateAnswers > 0) {
             warnings + "${duplicateAnswers} 条作答记录本机已存在，已跳过（避免统计翻倍）"
         } else {
@@ -300,7 +367,7 @@ class BackupUseCase(
         return ImportOutcome(
             restoredKps = restorable.size,
             restoredSrs = restoredSrs,
-            restoredAnswers = freshAnswers.size,
+            restoredAnswers = added,
             restoredDecks = restoredDecks,
             restoredManualWrong = restoredManualWrong.size,
             skippedKps = payload.kps.size - restorable.size,
@@ -308,20 +375,9 @@ class BackupUseCase(
         )
     }
 
-    /** 作答记录的去重键：会话 + 卡 + 作答时刻（同一场里同一张卡只会答一次）。 */
-    private fun answerKey(battleId: String, cardId: String, answeredAt: Long): String =
-        battleId + "\u0000" + cardId + "\u0000" + answeredAt
-
     fun listBackups(): List<File> =
-        dir().listFiles { f -> f.name.startsWith("moyun-backup-") && f.extension == "json" }
+        dir().listFiles { it.name.startsWith("moyun-backup-") && it.extension in setOf("json", "moyun") }
             ?.sortedByDescending { it.lastModified() } ?: emptyList()
-
-    // ---------------- SAF 读写 ----------------
-
-    /** 读原始字节（不判断明文/加密）：加密容器不是文本，不能先按 UTF-8 解码。 */
-    private fun readBytes(uri: Uri): ByteArray =
-        context.contentResolver.openInputStream(uri)?.use(::boundedRead)
-            ?: error("无法读取所选文件（可能已被移动或删除）")
 
     companion object {
         const val MAX_BACKUP_BYTES = 32 * 1024 * 1024

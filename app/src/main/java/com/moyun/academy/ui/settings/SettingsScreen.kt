@@ -175,12 +175,7 @@ class SettingsViewModel @Inject constructor(
         _ui.value = _ui.value.copy(message = null)
     }
 
-    /**
-     * 导出到用户在系统文件选择器里指定的位置（明文 JSON，可换机带走）。
-     *
-     * [displayName] 由界面传入用户实际选定的文件名——早期版本回显的是内部默认名
-     * `moyun-backup.moyun`，与真实落盘的 `.json` 不符，用户会以为导出失败。
-     */
+    /** 由系统文件选择器指定压缩备份的目标。 */
     fun exportTo(uri: Uri, displayName: String? = null) {
         val name = displayName ?: _ui.value.exportFileName
         viewModelScope.launch {
@@ -276,7 +271,7 @@ fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
     }
 
     val exportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json")
+        ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri -> if (uri != null) vm.exportTo(uri, pendingExportName) }
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -470,13 +465,14 @@ fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
                     enabled = !ui.busy && ready && failures.isEmpty(),
                     primary = false
                 )
+                Text("导出压缩备份（未加密），也可恢复旧版 JSON。请妥善保存。", style = MaterialTheme.typography.bodySmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(MSpace.sm.dp)) {
                     PillButton(
                         "导出备份",
                         onClick = {
                             val name = "moyun-backup-" +
                                 java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US)
-                                    .format(java.util.Date()) + ".json"
+                                    .format(java.util.Date()) + ".moyun"
                             pendingExportName = name
                             exportLauncher.launch(name)
                         },
@@ -486,7 +482,7 @@ fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
                     )
                     PillButton(
                         "从文件恢复",
-                        onClick = { importLauncher.launch(arrayOf("application/json", "application/octet-stream", "*/*")) },
+                        onClick = { importLauncher.launch(arrayOf("*/*")) },
                         modifier = Modifier.weight(1f),
                         enabled = !ui.busy && ready && failures.isEmpty(),
                         primary = false

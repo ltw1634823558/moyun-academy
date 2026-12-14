@@ -5,8 +5,8 @@
   <img alt="Kotlin" src="https://img.shields.io/badge/Kotlin-2.0.21-7F52FF?logo=kotlin&logoColor=white&style=flat-square">
   <img alt="Compose" src="https://img.shields.io/badge/Compose%20M3-BOM%202024.12-4285F4?logo=jetpackcompose&logoColor=white&style=flat-square">
   <img alt="Room" src="https://img.shields.io/badge/Room-v11-003B57?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/JVM%20tests-487%20passed-brightgreen?style=flat-square">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.2.1-blue?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/JVM%20tests-488%20passed-brightgreen?style=flat-square">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.2.2-blue?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/license-All%20Rights%20Reserved-red?style=flat-square">
 </p>
 
@@ -22,7 +22,7 @@
 ## 下载安装
 
 **最新安装包**：前往 [Releases](https://github.com/ltw1634823558/moyun-academy/releases/latest) 下载 `moyun-academy-<版本号>-release.apk`（正式签名，约 25 MB）。
-例如当前版本是 `0.2.1`，文件名就是 `moyun-academy-0.2.1-release.apk`。
+例如当前版本是 `0.2.2`，文件名就是 `moyun-academy-0.2.2-release.apk`。
 
 - 系统要求：**Android 8.0（API 26）及以上**
 - MIUI / HyperOS 设备建议用 `adb install --no-streaming` 安装
@@ -158,7 +158,7 @@ export PATH="$JAVA_HOME/bin:$PATH"
 ## 测试与质量
 
 ```bash
-./gradlew testDebugUnitTest        # 487 条 JVM 单测（44 个测试类）
+./gradlew testDebugUnitTest        # 488 条 JVM 单测（44 个测试类）
 ./gradlew :app:lintDebug           # Android Lint
 ./gradlew assembleDebug            # 编译 + 打包
 
@@ -183,7 +183,7 @@ node tools/verify-code-cards.mjs       # 代码题：参考解必须解得出自
 
 - 数据库 `moyun.db`，Room **v11**、13 张表；版本变更必须写 `Migration` + 迁移测试，禁止破坏性重建。
 - 备份包含掌握度、排期、作答记录、卡组与手动错题；恢复是**合并覆盖**语义，本机新增作答保留。
-- 导出的 JSON 上限为 32 MiB。恢复时覆盖对应进度与排期、合并作答和手动错题，备份中的非空卡组列表整体替换本地卡组。旧版无法确认身份的题目会提示跳过。恢复或重置会清除草稿。
+- 默认导出 `.moyun` 分块压缩备份，不加密。新版可读旧版 JSON，旧版应用不能导入新格式。旧档缺少题库身份时会保留可确认的进度，并在预览中提示跳过项。恢复时覆盖对应进度与排期、合并作答和手动错题，备份中的非空卡组列表整体替换本地卡组。旧版无法确认身份的题目会提示跳过。恢复或重置会清除草稿。
 - 卸载即丢全部数据；建议定期在 设置 → 数据 中导出备份。
 
 ## 项目结构

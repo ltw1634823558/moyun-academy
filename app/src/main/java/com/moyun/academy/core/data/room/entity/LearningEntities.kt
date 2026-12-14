@@ -48,6 +48,7 @@ data class KpPrereqEntity(
     tableName = "cards",
     indices = [Index("kpId"), Index("status"), Index("status", "kpId")]
 )
+@kotlinx.serialization.Serializable
 data class CardEntity(
     @PrimaryKey val cardId: String,
     val kpId: String,

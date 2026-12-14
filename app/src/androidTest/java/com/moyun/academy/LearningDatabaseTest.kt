@@ -187,6 +187,132 @@ class LearningDatabaseTest {
         Unit
     }
 
+    @Test fun compactDraftSurvivesRoundTripWithoutQuestionText() = runBlocking {
+        session()
+        val initial = start(StartSessionUseCase.Params(limit = 5)).getOrThrow()
+        val draft = initial.copy(drafts = mapOf(initial.cards.first().cardId to
+            com.moyun.academy.core.model.AnswerDraft(com.moyun.academy.core.model.SavedAnswer(selected = listOf(0)), 45, 1)))
+        val raw = BackupUseCase.json.encodeToString(SessionStore.Restored(draft, "daily"))
+        g.putDraft(com.moyun.academy.core.data.room.entity.SessionDraftEntity(snapshot = raw))
+        assertEquals(draft, store.load()!!.state)
+        store.save(draft, "daily")
+        val encoded = g.draft()!!.snapshot!!
+        assertFalse(encoded.contains("question"))
+        assertTrue(encoded.length < raw.length)
+        assertEquals(draft, store.load()!!.state)
+        val card = l.card(initial.cards.first().cardId)!!
+        l.upsertCards(listOf(card.copy(question = "题库更新")))
+        assertNull(store.load())
+    }
+
+    @Test fun legacyV2UsesCatalogAndRejectsUnknownOwnership() = runBlocking {
+        session()
+        val ownersText = context.assets.open("config/legacy_catalog.json").bufferedReader().use { it.readText() }
+        val owners = BackupUseCase.json.parseToJsonElement(ownersText) as kotlinx.serialization.json.JsonObject
+        val all = (owners.getValue("owners") as kotlinx.serialization.json.JsonObject).keys
+        val schedules = all.map { BackupUseCase.SrsSnapshot(it, 2.5f, 1, 1, 100L, 0) }
+        val data = backup.buildPayload(1).copy(version = 2, cardOwners = emptyMap(), srs = schedules)
+        val first = l.allCards().first().cardId
+        val outcome = backup.importText(BackupUseCase.json.encodeToString(data))
+        assertEquals(l.cardCount(), outcome.restoredSrs)
+        assertEquals(1, l.srs(first)!!.repetitions)
+        val unknown = data.copy(srs = schedules.filter { it.cardId == first }.map { it.copy(repetitions = 99) })
+        val result = backup.importText(BackupUseCase.json.encodeToString(unknown))
+        assertEquals(0, result.restoredSrs)
+        assertEquals(1, l.srs(first)!!.repetitions)
+    }
+
+    @Test fun oldJsonAndArchiveCanBeReadAfterUpgrade() = runBlocking {
+        val state = session()
+        val id = state.cards.first().cardId
+        val original = l.card(id)!!
+        val archived = original.copy(cardId = "retired/0/$id", status = 3)
+        g.addArchive(listOf(archived))
+        l.upsertSrs(l.srs(id)!!.copy(cardId = archived.cardId, repetitions = 3))
+        val legacy = backup.buildPayload(1)
+        val raw = BackupUseCase.json.encodeToString(legacy)
+        val file = java.io.File.createTempFile("round", ".moyun", context.cacheDir)
+        try {
+            file.writeText(raw)
+            assertEquals(legacy.srs.size, backup.previewFile(file).srsCount)
+            backup.exportFile(file)
+            db.openHelper.writableDatabase.execSQL("DELETE FROM cards WHERE status = 3")
+            reset()
+            backup.import(file).getOrThrow()
+            assertEquals(archived, l.card(archived.cardId))
+            assertEquals(3, l.srs(archived.cardId)!!.repetitions)
+            assertEquals(legacy.srs.size, backup.importText(raw).restoredSrs)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test fun compressedBackupRoundTripAndTamperRollback() = runBlocking {
+        val s = session()
+        val c = s.cards.first()
+        settle(SettleSessionUseCase.Params(s))
+        l.addManualWrong(ManualWrongEntity(c.cardId, 123456))
+        decks.create("手选", listOf(c.kpId), listOf(c.cardId)).getOrThrow()
+        val large = "x".repeat(240)
+        repeat(100) { batch ->
+            g.saveAnswers(List(1000) { i ->
+                com.moyun.academy.core.data.room.entity.BattleAnswerEntity(
+                    battleId = "$large-$batch-${i / 10}", cardId = c.cardId,
+                    correct = i % 2 == 0, costMs = i.toLong(), grade = 3,
+                    answeredAt = 1700000000000L + batch * 1000 + i)
+            })
+        }
+        suspend fun digest(): String {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            var after = 0L
+            while (true) {
+                val page = g.page(after, 500)
+                if (page.isEmpty()) break
+                for (a in page) md.update(a.copy(id = 0).toString().encodeToByteArray())
+                after = page.last().id
+            }
+            return md.digest().contentToString()
+        }
+        val hash = digest()
+        val file = java.io.File.createTempFile("round", ".moyun", context.cacheDir)
+        try {
+            backup.exportFile(file)
+            val preview = backup.previewFile(file)
+            assertEquals(100001, preview.answerCount)
+            val size = java.util.zip.GZIPInputStream(file.inputStream()).use {
+                it.copyTo(object : java.io.OutputStream() {
+                    override fun write(b: Int) {}
+                    override fun write(b: ByteArray, off: Int, len: Int) {}
+                })
+            }
+            assertTrue(size > 32L * 1024 * 1024)
+            val kp = l.allKps()
+            val schedule = l.allSrs()
+            val members = decks.snapshot()
+            reset()
+            assertEquals(0, g.answerCount())
+            val ms = kotlin.system.measureTimeMillis {
+                assertEquals(100001, file.inputStream().use { backup.restore(it, preview.fingerprint, null) }.restoredAnswers)
+            }
+            assertEquals(hash, digest())
+            assertEquals(kp, l.allKps())
+            assertEquals(schedule.sortedBy { it.cardId }, l.allSrs().sortedBy { it.cardId })
+            assertEquals(members, decks.snapshot())
+            assertEquals(123456L, l.manualWrongRows().single().addedAt)
+            assertEquals(0, backup.import(file).getOrThrow().restoredAnswers)
+            assertEquals(100001, g.answerCount())
+            android.util.Log.i("MoyunBenchmark", "archive raw=$size compressed=${file.length()} restore=${ms}ms")
+            reset()
+            java.io.RandomAccessFile(file, "rw").use { it.setLength(it.length() - 12) }
+            assertTrue(backup.import(file).isFailure)
+            assertEquals(0, g.answerCount())
+            assertTrue(decks.snapshot().isEmpty())
+            assertEquals(0f, l.kp(c.kpId)!!.mastery, 0f)
+        } finally {
+            file.delete()
+        }
+    }
+
     @Test fun largeWrongBookIncludesLastCard() = runBlocking {
         val state = session()
         for (count in listOf(999, 1000, 1500)) {

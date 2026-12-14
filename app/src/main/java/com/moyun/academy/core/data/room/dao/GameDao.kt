@@ -21,6 +21,26 @@ import kotlinx.coroutines.flow.Flow
  */
 @Dao
 interface GameDao {
+    @Query("SELECT * FROM battle_answers WHERE id > :after ORDER BY id LIMIT :limit")
+    suspend fun page(after: Long, limit: Int): List<BattleAnswerEntity>
+
+    @Query("SELECT COUNT(*) FROM battle_answers")
+    suspend fun answerCount(): Int
+
+    @Query("""
+        INSERT INTO battle_answers(battleId, cardId, correct, costMs, grade, answeredAt)
+        SELECT :battle, :card, :correct, :cost, :grade, :time
+        WHERE NOT EXISTS (SELECT 1 FROM battle_answers INDEXED BY index_battle_answers_battleId
+            WHERE battleId = :battle AND cardId = :card AND answeredAt = :time)
+    """)
+    suspend fun mergeAnswer(battle: String, card: String, correct: Boolean, cost: Long, grade: Int, time: Long): Long
+
+    @Query("SELECT * FROM cards WHERE status = 3")
+    suspend fun archivedCards(): List<com.moyun.academy.core.data.room.entity.CardEntity>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun addArchive(cards: List<com.moyun.academy.core.data.room.entity.CardEntity>)
+
     @Query("SELECT cardId, answeredAt, correct FROM battle_answers ORDER BY answeredAt")
     suspend fun history(): List<com.moyun.academy.core.data.room.entity.HistoryRow>
 
