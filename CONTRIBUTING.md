@@ -47,7 +47,7 @@ keyPassword=******
 
 版本号在 `app/build.gradle.kts` 的 `versionName` / `versionCode`，当前 `0.3.0`。
 
-**命名约定**：版本号使用 `0.3.0` 这类语义化格式。tag、Release 与 APK 同版本。公开发布由 `.github/workflows/release.yml` 执行测试、签名、SHA-256 校验、构建证明，并在不可变 Release 中发布。
+**命名约定**：版本号使用 `0.3.0` 这类语义化格式。tag、Release 与 APK 同版本。公开发布由 `.github/workflows/release.yml` 执行测试、签名、SHA-256 校验、构建证明，并在仓库启用的不可变 Release 机制下发布。
 
 1. **更新版本号**：改 `versionName` 与 `versionCode`（versionCode 必须递增）；
 2. **核对 README**：徽章区的 `version` 与 `Tests` 数要与实际一致；
@@ -64,7 +64,7 @@ keyPassword=******
 
    发布前用上次发布的 tag 作为 `--base`，记录测试结果、APK SHA-256、签名验证、全新安装和旧版本覆盖升级结果。核对未解决的数据一致性问题与处理结论。内容改动必须保留原始卡片编号，手工抽检修改的题目与讲义。图解、讲义以 tools 下源文件为准。
 
-4. **提交并打 tag**：
+4. **提交并推送 tag**：
 
    ```bash
    git add -A && git commit -m "chore(release): v<版本号>"
@@ -72,16 +72,24 @@ keyPassword=******
    git push origin main v<版本号>
    ```
 
-5. **创建 GitHub Release 并上传 APK**（需要 [gh CLI](https://cli.github.com/) 已登录）：
+5. **等待 CI 发布**：
+
+   推送 tag 后，Release workflow 会独立签名、校验证书指纹、生成 SHA-256 文件与 provenance attestation，并创建 GitHub Release。不要手工上传 APK 或重复创建 Release。
+
+   如果需要重跑已存在的 tag，在 GitHub Actions 里运行 `Signed release`，选择默认分支作为 workflow ref，并输入 tag 与确认词 `release`。workflow 会从 tag 检出源码再构建。
+
+6. **核验发布产物**：
 
    ```bash
-   gh release create v<版本号> dist/moyun-academy-<版本号>-release.apk \
-     --title "v<版本号>" --notes "更新内容……"
+   gh release view v<版本号> --json isImmutable,assets
+   gh release download v<版本号> -p 'moyun-academy-*-release.apk' -p SHA256SUMS
+   sha256sum -c SHA256SUMS
+   gh attestation verify moyun-academy-<版本号>-release.apk \
+     -R ltw1634823558/moyun-academy \
+     --signer-workflow ltw1634823558/moyun-academy/.github/workflows/release.yml
    ```
 
-   > 上传约 25 MB 的 APK 在国内网络可能需要数分钟；超时可改用后台执行或分步 `gh release create` + `gh release upload`。
-
-6. **更新 README「下载安装」章节**：该章节链接固定指向 `releases/latest`，通常无需改动；只有版本号明确写进文案时才需要同步。
+   再将 APK 安装到真机，检查全新安装与旧版本覆盖升级。README「下载安装」链接固定指向 `releases/latest`，通常无需改动；只有版本号明确写进文案时才需要同步。
 
 ### 开源与签名
 
