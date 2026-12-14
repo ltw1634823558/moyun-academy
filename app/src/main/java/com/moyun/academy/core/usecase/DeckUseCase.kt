@@ -206,8 +206,11 @@ class DeckUseCase @Inject constructor(
      * ②丢掉内容包里已不存在的知识点——否则列表页会显示一个永远开不了战的空组。
      * 返回实际写入的卡组数，供结算提示。
      */
-    suspend fun restore(snapshots: List<DeckSnapshot>): Int = writeLock.withLock {
-        if (snapshots.isEmpty()) return@withLock 0
+    // 所有多表操作均先取得卡组写锁，再进入 Room 事务，保持一致的加锁顺序。
+    internal suspend fun <T> exclusive(block: suspend () -> T): T = writeLock.withLock { block() }
+
+    internal suspend fun restoreLocked(snapshots: List<DeckSnapshot>): Int {
+        if (snapshots.isEmpty()) return 0
         val existingKps = learningDao.allKps().map { it.kpId }.toSet()
         val existingCards = learningDao.allCards().map { it.cardId }.toSet()
         val kept = snapshots
@@ -229,11 +232,11 @@ class DeckUseCase @Inject constructor(
             kept.flatMap { (d, m) -> m.first.map { DeckKpEntity(d.id, it) } },
             kept.flatMap { (d, m) -> m.second.map { DeckCardEntity(d.id, it) } }
         )
-        kept.size
+        return kept.size
     }
 
     /** 重置进度：卡组是用户策展的「学习计划」，跟着进度一起清掉。 */
-    suspend fun clearAll() = writeLock.withLock {
+    internal suspend fun clearAllLocked() {
         deckDao.clearAllMembers()
         deckDao.clearAllCardMembers()
         deckDao.clearAllDecks()

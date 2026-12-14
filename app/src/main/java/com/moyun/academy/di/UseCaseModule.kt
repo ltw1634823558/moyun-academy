@@ -40,8 +40,8 @@ object UseCaseModule {
 
     @Provides @Singleton fun provideQuestionEngine(): QuestionEngine = QuestionEngine()
 
-    @Provides @Singleton fun provideSessionStore(@ApplicationContext context: Context): SessionStore =
-        SessionStore(context)
+    @Provides @Singleton fun provideSessionStore(@ApplicationContext context: Context, db: MoyunDatabase): SessionStore =
+        SessionStore(context, db)
 
     @Provides @Singleton fun provideStartSession(
         l: LearningDao, g: GameDao, q: QuestionEngine, e: SessionEngine
@@ -56,19 +56,19 @@ object UseCaseModule {
     @Provides @Singleton fun provideContentImporter(l: LearningDao) = ContentImporter(l)
 
     @Provides @Singleton fun provideBackup(
-        @ApplicationContext context: Context, l: LearningDao, g: GameDao, d: DeckUseCase
-    ) = BackupUseCase(context, l, g, d)
+        @ApplicationContext context: Context, l: LearningDao, g: GameDao, d: DeckUseCase, db: MoyunDatabase
+    ) = BackupUseCase(context, l, g, d, db)
 
     @Provides @Singleton fun provideReschedule(l: LearningDao) = RescheduleUseCase(l)
 
-    @Provides @Singleton fun provideResetProgress(l: LearningDao, g: GameDao, d: DeckUseCase) =
-        ResetProgressUseCase(l, g, d)
+    @Provides @Singleton fun provideResetProgress(l: LearningDao, g: GameDao, d: DeckUseCase, db: MoyunDatabase) =
+        ResetProgressUseCase(l, g, d, db)
 
     @Provides @Singleton fun provideBootstrap(
         @ApplicationContext context: Context,
         importer: ContentImporter,
-        b: BootstrapState
-    ) = BootstrapUseCase(context, importer, b)
+        b: BootstrapState, refresh: com.moyun.academy.core.data.DataRefreshSignal
+    ) = BootstrapUseCase(context, importer, b, refresh)
 
     /** G2 学习诊断（真实逐题正确率）。 */
     @Provides @Singleton fun provideGetDiagnosis(g: GameDao, l: LearningDao) =

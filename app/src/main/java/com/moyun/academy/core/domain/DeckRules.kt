@@ -120,8 +120,8 @@ object DeckRules {
         val inDeck = cards.filter { it.kpId in set || it.cardId in pinned }
         val present = set.filter { masteryByKp.containsKey(it) }
         val missing = (set - present.toSet()).sorted()
-        val avg = if (present.isEmpty()) 0f
-        else present.sumOf { (masteryByKp[it] ?: 0f).toDouble() }.toFloat() / present.size
+        val tracked = (present + inDeck.map { it.kpId }).distinct().mapNotNull(masteryByKp::get)
+        val avg = if (tracked.isEmpty()) 0f else tracked.average().toFloat()
         val due = inDeck.count { (srs[it.cardId]?.dueAt ?: 0L) <= now }
         return Summary(
             kpCount = set.size,

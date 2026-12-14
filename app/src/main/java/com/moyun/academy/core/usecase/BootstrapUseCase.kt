@@ -16,7 +16,8 @@ import kotlinx.coroutines.withContext
 class BootstrapUseCase(
     private val context: Context,
     private val importer: ContentImporter,
-    private val bootstrapState: BootstrapState
+    private val bootstrapState: BootstrapState,
+    private val refresh: com.moyun.academy.core.data.DataRefreshSignal
 ) {
     suspend operator fun invoke() = withContext(Dispatchers.IO) {
         // 内容包按「基础 → 进阶」顺序导入；导入天然幂等（package_id 唯一），新增包会在下次启动自动补入。
@@ -25,11 +26,13 @@ class BootstrapUseCase(
         var ok = 0
         var skipped = 0
         var rejected = 0
+        val errors = mutableListOf<String>()
         try {
             SHIPPED_PACKAGES.forEach { path ->
                 // 单个包异常不能中断整条导入链：磁盘写满 / 事务冲突都可能抛异常，
                 // 旧实现会让后面的包全部不导入，且 markReady() 永远不执行（首页停在 0/0）。
                 val r = runCatching { importContent(path) }.getOrElse { e ->
+                    if (e is kotlinx.coroutines.CancellationException) throw e
                     android.util.Log.e("Bootstrap", "导入异常 " + path, e)
                     ContentImporter.ImportResult.Rejected(
                         "导入异常：" + (e.message ?: e.javaClass.simpleName)
@@ -40,14 +43,14 @@ class BootstrapUseCase(
                     is ContentImporter.ImportResult.Skipped -> skipped++
                     is ContentImporter.ImportResult.Rejected -> {
                         rejected++
+                        errors += "${path.substringAfterLast('/')} · ${r.reason}"
                         android.util.Log.w("Bootstrap", "拒绝 " + path + "：" + r.reason)
                     }
                 }
             }
+            bootstrapState.markReady(errors)
+            refresh.notifyChanged()
         } finally {
-            // 无论成功失败都要置 ready：否则 HomeViewModel 的「内容就绪后重载」永远不触发，
-            // 首页会长期停在导入前的数字上。
-            bootstrapState.markReady()
             android.util.Log.i(
                 "Bootstrap",
                 "内容包导入结束：成功 " + ok + " / 跳过 " + skipped +

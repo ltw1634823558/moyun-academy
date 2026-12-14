@@ -63,7 +63,6 @@ import com.moyun.academy.core.data.PrefsStore
 import com.moyun.academy.core.data.ThemeMode
 import com.moyun.academy.core.notify.ReminderScheduler
 import com.moyun.academy.core.usecase.BackupUseCase
-import com.moyun.academy.core.usecase.DeckUseCase
 import com.moyun.academy.core.usecase.RescheduleUseCase
 import com.moyun.academy.core.usecase.ResetProgressUseCase
 import com.moyun.academy.ui.components.GlassSurface
@@ -97,7 +96,8 @@ class SettingsViewModel @Inject constructor(
     private val prefsStore: PrefsStore,
     private val resetProgress: ResetProgressUseCase,
     private val reschedule: RescheduleUseCase,
-    private val deckUseCase: DeckUseCase,
+    val bootstrap: com.moyun.academy.core.data.BootstrapState,
+    private val retryBootstrap: com.moyun.academy.core.usecase.BootstrapUseCase,
     private val refresh: DataRefreshSignal,
     private val backup: BackupUseCase,
     private val reminder: ReminderScheduler
@@ -110,6 +110,10 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             prefsStore.prefs.collect { p -> _ui.value = _ui.value.copy(prefs = p) }
         }
+    }
+
+    fun retryImport() {
+        viewModelScope.launch { retryBootstrap() }
     }
 
     fun setFontScale(v: Float) = prefsStore.setFontScale(v)
@@ -212,9 +216,10 @@ class SettingsViewModel @Inject constructor(
 
     /** 预览确认后真正恢复，并广播全局刷新。 */
     fun confirmImport(uri: Uri) {
+        val preview = _ui.value.importPreview ?: return
         viewModelScope.launch {
             _ui.value = _ui.value.copy(busy = true, importPreview = null)
-            backup.importFrom(uri)
+            backup.importFrom(uri, preview.fingerprint)
                 .onSuccess { o ->
                     refresh.notifyChanged()
                     _ui.value = _ui.value.copy(
@@ -240,6 +245,8 @@ class SettingsViewModel @Inject constructor(
 @Composable
 fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
     val ui by vm.ui.collectAsState()
+    val ready by vm.bootstrap.ready.collectAsState()
+    val failures by vm.bootstrap.failures.collectAsState()
     val s = LocalMoyunSurfaces.current
     var showResetConfirm by remember { mutableStateOf(false) }
     // 已选中的备份文件：预览确认框确认后用它真正恢复（选文件到确认之间可能跨进程重建）。
@@ -258,7 +265,7 @@ fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
     ) { ok ->
         notificationGranted = ok || context.hasNotificationPermission()
         // 连续拒绝后系统不再弹授权框（按钮点了没反应），这时只能带去系统设置页。
-        val canAskAgain = context.findActivity()
+        val canAskAgain = Build.VERSION.SDK_INT >= 33 && context.findActivity()
             ?.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS) == true
         if (!notificationGranted && !canAskAgain) context.openAppSettings()
     }
@@ -460,7 +467,7 @@ fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
                 PillButton(
                     "一键分摊逾期卡",
                     onClick = { vm.rescheduleAll() },
-                    enabled = !ui.busy,
+                    enabled = !ui.busy && ready && failures.isEmpty(),
                     primary = false
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(MSpace.sm.dp)) {
@@ -474,39 +481,40 @@ fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
                             exportLauncher.launch(name)
                         },
                         modifier = Modifier.weight(1f),
-                        enabled = !ui.busy,
+                        enabled = !ui.busy && ready && failures.isEmpty(),
                         primary = false
                     )
                     PillButton(
                         "从文件恢复",
                         onClick = { importLauncher.launch(arrayOf("application/json", "application/octet-stream", "*/*")) },
                         modifier = Modifier.weight(1f),
-                        enabled = !ui.busy,
+                        enabled = !ui.busy && ready && failures.isEmpty(),
                         primary = false
                     )
                 }
                 MoyunRow(
                     title = "清空学习进度",
-                    subtitle = "重置掌握度与排期，清空作答与卡组；题库内容不删",
+                    subtitle = "清空作答、排期、掌握度、卡组、手动错题和未提交会话",
                     icon = Icons.Rounded.DeleteOutline,
                     iconTint = MaterialTheme.colorScheme.error,
-                    onClick = { showResetConfirm = true }
+                    onClick = { if (ready && !ui.busy) showResetConfirm = true }
                 )
             }
         }
 
         Spacer(Modifier.height(MSpace.xxl.dp))
 
-        // ── 数值配置 ──
-        SectionHeader("数值配置")
+        SectionHeader("本机诊断")
         GlassSurface(tier = GlassTier.card) {
-            MoyunRow(
-                title = "BalanceConfig",
-                subtitle = "可由 assets/config/balance.json 覆盖，重载即生效",
-                icon = Icons.Rounded.Tune
-            )
+            Column(Modifier.padding(MSpace.lg.dp)) {
+                val count = com.moyun.academy.core.usecase.BootstrapUseCase.SHIPPED_PACKAGES.size
+                Text("数据库 v11 · " + if (ready) "内容包 ${count - failures.size}/$count" else "题库导入中…")
+                failures.forEach { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (failures.isNotEmpty()) {
+                    TextButton(onClick = vm::retryImport) { Text("重试导入") }
+                }
+            }
         }
-
         Spacer(Modifier.height(MSpace.xxxl.dp))
     }
 
@@ -514,7 +522,7 @@ fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
         AlertDialog(
             onDismissRequest = { showResetConfirm = false },
             title = { Text("清空学习进度？") },
-            text = { Text("此操作不可撤销。建议先确认已了解影响范围。") },
+            text = { Text("将清空作答、排期、掌握度、卡组、手动错题和未提交会话。保留题库和外观设置。此操作不可撤销。") },
             confirmButton = {
                 TextButton(onClick = {
                     showResetConfirm = false
@@ -555,7 +563,7 @@ fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
                         )
                     }
                     Text(
-                        "知识点进度与复习排期按备份覆盖；作答记录合并去重，本机新增的记录不会被删。",
+                        "知识点进度与复习排期按备份覆盖；作答记录合并去重，本机新增的记录不会被删。未提交的会话会清除。",
                         style = MaterialTheme.typography.labelSmall,
                         color = LocalMoyunSurfaces.current.textTertiary
                     )

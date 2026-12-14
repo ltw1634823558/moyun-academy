@@ -16,13 +16,16 @@ import com.moyun.academy.core.domain.SrsScheduler
 import com.moyun.academy.core.model.CardType
 import com.moyun.academy.core.model.SrsState
 import com.moyun.academy.core.model.StudySession
-import java.util.UUID
+import com.moyun.academy.core.data.room.entity.SettledSessionEntity
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 /**
  * 结算落库返回值。
  * @param sessionId  本场记录标识（写入 battle_answers.sessionId，用于统计聚合）
  * @param remediated 回炉补漏结果（空结果表示本场无需回炉）
  */
+@kotlinx.serialization.Serializable
 data class SettleOutcome(
     val sessionId: String,
     val remediated: RemediationResult = RemediationResult()
@@ -62,21 +65,23 @@ class SettleSessionUseCase(
         val now: Long = System.currentTimeMillis()
     )
 
-    suspend operator fun invoke(params: Params): SettleOutcome {
+    suspend operator fun invoke(params: Params): SettleOutcome = database.withTransaction {
         val s = params.state
-        val sessionId = "sess-${params.now}-${UUID.randomUUID().toString().take(8)}"
-
-        // 练习局：写作答明细 + 掌握度（做题即学习），但不改 SRS 排期、不回炉。
-        if (s.practice) {
-            database.withTransaction { settlePracticeLocked(s, sessionId, params.now) }
-            return SettleOutcome(sessionId)
+        require(s.isFinished) { "会话尚未提交" }
+        val draft = gameDao.draft()
+        check((draft?.generation ?: 0L) == s.generation) { "学习数据已变更，请重新开始" }
+        gameDao.settlement(s.sessionId)?.let {
+            return@withTransaction Json.decodeFromString<SettleOutcome>(it)
         }
-
-        // ①~④ 圈进同一个事务：中途失败会留下「战绩已写、SRS/掌握度没写」的半截状态，
-        // 诊断与排期互相矛盾，而用户看不到任何异常。withTransaction 保证全写或全不写。
-        val remediated = database.withTransaction { settleLocked(s, sessionId, params.now) }
-
-        return SettleOutcome(sessionId = sessionId, remediated = remediated)
+        val result = if (s.practice) {
+            settlePracticeLocked(s, s.sessionId, params.now)
+            SettleOutcome(s.sessionId)
+        } else {
+            SettleOutcome(s.sessionId, settleLocked(s, s.sessionId, params.now))
+        }
+        gameDao.recordSettlement(SettledSessionEntity(s.sessionId, Json.encodeToString(result)))
+        gameDao.putDraft(com.moyun.academy.core.data.room.entity.SessionDraftEntity(generation = s.generation))
+        result
     }
 
     /** 结算的四个写入步骤：只在 [invoke] 的事务里调用，保证原子性。 */
@@ -137,7 +142,7 @@ class SettleSessionUseCase(
                 correct = entry.correct,
                 costMs = entry.costMs,
                 grade = entry.grade,
-                answeredAt = now + i
+                answeredAt = entry.answeredAt.takeIf { it > 0 } ?: (now + i)
             )
         }
 

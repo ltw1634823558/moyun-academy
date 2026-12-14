@@ -10,6 +10,11 @@ import org.junit.Test
  * kp_visual.json 是手写内容，一个知识点写错不该让所有讲义页变空白。
  */
 class VisualSpecTest {
+    @Test fun indexZeroDoesNotHighlightEveryZeroValue() {
+        val state = FrameState(numbers = listOf(40, 0, 0, 0, 0, 0), marks = listOf("0"))
+        assertThat(state.numbers.indices.filter(state::markedIndex)).containsExactly(0)
+    }
+
 
     @Test
     fun `解析数组图元的多帧`() {

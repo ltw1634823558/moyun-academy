@@ -31,7 +31,11 @@ data class StudySession(
      * RESOLVE 态下用户在本题提交的原始作答，供退出重进 / 进程重建后还原界面痕迹
      * （选了哪些、输了什么、怎么配的）。其余状态为 null；旧快照没有这个字段，反序列化为 null。
      */
-    val lastAnswer: SavedAnswer? = null
+    val lastAnswer: SavedAnswer? = null,
+    val sessionId: String = java.util.UUID.randomUUID().toString(),
+    val generation: Long = 0,
+    val drafts: Map<String, AnswerDraft> = emptyMap(),
+    val skipped: Map<String, String> = emptyMap()
 ) {
     @Serializable
     enum class Phase {
@@ -47,16 +51,17 @@ data class StudySession(
 
     val currentCard: Card? get() = cards.getOrNull(currentIndex)
     val total: Int get() = cards.size
-    val accuracy: Float get() = if (total == 0) 0f else correctCount.toFloat() / total
+    val accuracy: Float get() = if (logs.isEmpty()) 0f else correctCount.toFloat() / logs.size
     val answeredCount: Int get() = logs.size
     val isFinished: Boolean get() = phase == Phase.FINISHED
 
     /** 结算数据（20.3）：正确率、连击、逐题明细。 */
     fun toResult(): StudyResult = StudyResult(
-        total = total,
+        total = logs.size,
         correct = correctCount,
         maxCombo = maxCombo,
-        logs = logs
+        logs = logs,
+        skipped = skipped
     )
 }
 
@@ -76,6 +81,9 @@ data class SavedAnswer(
     val order: List<Int> = emptyList()
 )
 
+@Serializable
+data class AnswerDraft(val answer: SavedAnswer, val elapsed: Long, val editedAt: Long)
+
 /** 逐题作答明细（不写库的会话内日志；落库走 battle_answers）。 */
 @Serializable
 data class AnswerLog(
@@ -83,7 +91,8 @@ data class AnswerLog(
     val correct: Boolean,
     val costMs: Long,
     /** 0..5，映射见 SubmitAnswer.gradeOf；驱动 SRS 与掌握度增量。 */
-    val grade: Int
+    val grade: Int,
+    val answeredAt: Long = 0L
 )
 
 /** 结算数据（20.3）。 */
@@ -92,7 +101,8 @@ data class StudyResult(
     val total: Int,
     val correct: Int,
     val maxCombo: Int,
-    val logs: List<AnswerLog>
+    val logs: List<AnswerLog>,
+    val skipped: Map<String, String> = emptyMap()
 ) {
     val accuracy: Float get() = if (total == 0) 0f else correct.toFloat() / total
 }

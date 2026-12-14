@@ -68,6 +68,10 @@ fun HomeScreen(
     vm: HomeViewModel = hiltViewModel()
 ) {
     val ui by vm.ui.collectAsState()
+    androidx.lifecycle.compose.LifecycleResumeEffect(vm) {
+        vm.load()
+        onPauseOrDispose { }
+    }
     val s = LocalMoyunSurfaces.current
     val hour = LocalTime.now().hour
     val greeting = when (hour) {

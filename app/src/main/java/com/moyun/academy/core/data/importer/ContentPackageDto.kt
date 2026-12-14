@@ -14,6 +14,7 @@ import kotlinx.serialization.json.JsonNull
 @Serializable
 data class ContentPackageDto(
     @SerialName("schema_version") val schemaVersion: Int = 1,
+    @SerialName("content_version") val contentVersion: Int = 0,
     @SerialName("package_id") val packageId: String,
     @SerialName("knowledge_points") val knowledgePoints: List<KpDto> = emptyList(),
     /** P27 补卡包：只带新卡、挂到**既有** KP 上（不重复定义 KP 字段）。 */
@@ -43,6 +44,7 @@ data class KpDto(
 
 @Serializable
 data class CardDto(
+    @SerialName("card_id") val cardId: String? = null,
     val type: String,                    // C1..C9
     val question: String,
     val answer: String,

@@ -2,6 +2,8 @@ package com.moyun.academy.core.data.room
 
 import android.content.Context
 import androidx.room.Database
+import com.moyun.academy.core.data.room.entity.SessionDraftEntity
+import com.moyun.academy.core.data.room.entity.SettledSessionEntity
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
@@ -35,11 +37,11 @@ import com.moyun.academy.core.data.room.entity.UserProfileEntity
         KnowledgePointEntity::class, KpPrereqEntity::class, CardEntity::class,
         SrsStateEntity::class, DeckEntity::class, DeckKpEntity::class, DeckCardEntity::class,
         ManualWrongEntity::class,
-        BattleAnswerEntity::class,
+        BattleAnswerEntity::class, SessionDraftEntity::class, SettledSessionEntity::class,
         ContentPackageEntity::class,
         UserProfileEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = true
 )
 abstract class MoyunDatabase : RoomDatabase() {
@@ -250,10 +252,18 @@ abstract class MoyunDatabase : RoomDatabase() {
          * 禁止破坏性重建（除非提供数据导出）。
          * 注意：声明顺序必须在各 Migration 之后，否则对象初始化时会拿到 null。
          */
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE content_packages ADD COLUMN contentVersion INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE TABLE settled_sessions (sessionId TEXT NOT NULL PRIMARY KEY, outcome TEXT NOT NULL)")
+                db.execSQL("CREATE TABLE session_draft (id INTEGER NOT NULL PRIMARY KEY, generation INTEGER NOT NULL, snapshot TEXT)")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4,
             MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
-            MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10
+            MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11
         )
     }
 }

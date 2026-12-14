@@ -18,10 +18,10 @@ class GetHabitUseCase @Inject constructor(
 ) {
     suspend operator fun invoke(
         now: Long = System.currentTimeMillis(),
-        zone: ZoneId = ZoneId.systemDefault()
+        zone: ZoneId = ZoneId.systemDefault(),
+        history: List<com.moyun.academy.core.data.room.entity.HistoryRow>? = null
     ): HabitResult {
-        // answersSince(0) 取全量逐题明细；一题一条，故每条记 1 次作答
-        val days = gameDao.answersSince(0L).map { HabitDay(epochDayOf(it.answeredAt, zone), 1) }
+        val days = (history ?: gameDao.history()).map { HabitDay(epochDayOf(it.answeredAt, zone), 1) }
         val todayEpochDay = epochDayOf(now, zone)
         return HabitEngine.evaluate(days, todayEpochDay)
     }

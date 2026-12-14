@@ -48,7 +48,13 @@ object AnswerEvaluator {
                 orderingTextOf(card)
             )
 
-        CardType.FILL_BLANK, CardType.CODE_FILL, CardType.CODE_OUTPUT, CardType.SCENARIO -> {
+        CardType.CODE_OUTPUT -> {
+            val reference = card.options.firstOrNull().orEmpty()
+            fun output(s: String) = s.trim().replace("\r\n", "\n").replace(Regex(",[ \\t]+"), ",")
+            val actual = output(response.text)
+            Verdict(actual.isNotEmpty() && actual == output(reference), reference, actual)
+        }
+        CardType.FILL_BLANK, CardType.CODE_FILL, CardType.SCENARIO -> {
             // 文本类（填空/代码填空/代码输出/情景简答）：参考答案支持用 / 与 、 分隔多个可接受写法
             val reference = card.options.firstOrNull().orEmpty()
             val normalized = normalizeText(response.text)

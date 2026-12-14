@@ -24,8 +24,8 @@ android {
         applicationId = "com.moyun.academy"
         minSdk = 26          // 第 14 节 / Q5：minSdk 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
@@ -44,6 +44,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+        }
         release {
             isMinifyEnabled = false
             if (keystorePropsFile.exists()) {
@@ -79,11 +83,8 @@ android {
         getByName("androidTest").assets.srcDir("$projectDir/schemas")
     }
 
-    // release 打包默认会先跑 lintVital；它会临时下载 intellij-core 等大依赖，
-    // 本机/内网环境经常超时导致打包中断（实测 dl.google.com connect timeout）。
-    // 因此关闭 release 的 lint 门禁，lint 仍可手动执行：./gradlew :app:lintDebug
     lint {
-        checkReleaseBuilds = false
+        checkReleaseBuilds = true
         abortOnError = true
     }
 
@@ -103,7 +104,7 @@ val distDir = rootProject.file("dist")
 tasks.register<Copy>("distReleaseApk") {
     group = "distribution"
     description = "构建 release 并复制 APK 到 dist/，命名为 moyun-academy-<版本>-release.apk"
-    from("$buildDir/outputs/apk/release/app-release.apk")
+    from(layout.buildDirectory.file("outputs/apk/release/app-release.apk"))
     into(distDir)
     rename { "moyun-academy-${android.defaultConfig.versionName}-release.apk" }
     dependsOn("assembleRelease")

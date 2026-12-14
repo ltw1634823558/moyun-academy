@@ -61,6 +61,16 @@ class ContentSupplementTest {
         override suspend fun cardsInKps(kpIds: List<String>): List<CardEntity> = emptyList()
         override suspend fun cardsByIds(cardIds: List<String>): List<CardEntity> = emptyList()
         override suspend fun manualWrongCards(): List<CardEntity> = emptyList()
+        override suspend fun installedCards(prefix: String): List<CardEntity> = emptyList()
+        override suspend fun renameCard(old: String, fresh: String, status: Int) = Unit
+        override suspend fun moveSrs(old: String, fresh: String) = Unit
+        override suspend fun moveAnswers(old: String, fresh: String) = Unit
+        override suspend fun moveManual(old: String, fresh: String) = Unit
+        override suspend fun moveDeckCards(old: String, fresh: String) = Unit
+        override suspend fun diagnosisCards(): List<DiagnosisCardRow> = emptyList()
+        override suspend fun clearPrereqs(ids: List<String>) = Unit
+        override suspend fun insertNewSchedules(rows: List<SrsStateEntity>) = Unit
+        override suspend fun manualWrongRows(): List<ManualWrongEntity> = emptyList()
         override suspend fun manualWrongIds(): List<String> = emptyList()
         override suspend fun addManualWrong(row: ManualWrongEntity) = Unit
         override suspend fun removeManualWrong(cardId: String): Int = 0

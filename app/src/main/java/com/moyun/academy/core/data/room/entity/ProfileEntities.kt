@@ -46,5 +46,16 @@ data class ContentPackageEntity(
     val schemaVersion: Int,
     val importedAt: Long,
     val kpCount: Int,
-    val cardCount: Int
+    val cardCount: Int,
+    @androidx.room.ColumnInfo(defaultValue = "0") val contentVersion: Int = 0
+)
+
+@Entity(tableName = "settled_sessions")
+data class SettledSessionEntity(@PrimaryKey val sessionId: String, val outcome: String)
+
+@Entity(tableName = "session_draft")
+data class SessionDraftEntity(
+    @PrimaryKey val id: Int = 1,
+    val generation: Long = 0,
+    val snapshot: String? = null
 )

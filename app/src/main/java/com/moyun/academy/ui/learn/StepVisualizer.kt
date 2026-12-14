@@ -225,10 +225,9 @@ private fun DrawScope.drawArray(
     // 格子竖直居中于「扣掉指针区之后的剩余空间」
     val top = pointerZone + (usableH - cellH) / 2f
 
-    val marks = state.marks.toSet()
     data.forEachIndexed { i, v ->
         val x = startX + i * (cellW + gap)
-        val highlighted = i.toString() in marks || v.toString() in marks
+        val highlighted = state.markedIndex(i)
         drawRoundRect(
             color = if (highlighted) primary else cell,
             topLeft = Offset(x, top),
@@ -453,11 +452,9 @@ private fun DrawScope.drawPointer(
     val startX = (usableW - totalW) / 2f
     val top = pointerZone + (usableH - cellH) / 2f
 
-    val marks = state.marks.toSet()
-
     data.forEachIndexed { i, v ->
         val x = startX + i * (cellW + gap)
-        val highlighted = i.toString() in marks || v.toString() in marks
+        val highlighted = state.markedIndex(i)
         drawRoundRect(
             color = if (highlighted) primary else cell,
             topLeft = Offset(x, top),
@@ -616,7 +613,7 @@ private fun DrawScope.drawFlow(
     val startY = (size.height - totalH) / 2f
 
     steps.forEachIndexed { i, text ->
-        val active = i.toString() in marks
+        val active = i.toString() in marks || text in marks
         val y = startY + i * (rowH + gapY)
 
         // 节点底

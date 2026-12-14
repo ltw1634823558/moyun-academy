@@ -28,7 +28,8 @@ class ContentValidator(
         val cards: List<Card>,
         val warnings: List<String> = emptyList(),
         /** P27 补卡包：挂在既有 KP 上的新卡（domain 由 kp_id 前缀推断，sourceRef 由导入器回填）。 */
-        val supplementCards: List<Card> = emptyList()
+        val supplementCards: List<Card> = emptyList(),
+        val contentVersion: Int = 0
     )
 
     sealed class ValidationResult {
@@ -51,6 +52,11 @@ class ContentValidator(
         if (dto.schemaVersion != 1) return ValidationResult.Error("不支持的 schema_version=${dto.schemaVersion}（仅支持 1）")
         if (dto.packageId.isBlank()) return ValidationResult.Error("package_id 不可为空")
 
+        if (dto.contentVersion < 0) return ValidationResult.Error("内容版本无效")
+        val rawCards = dto.knowledgePoints.flatMap { it.cards } + dto.cardSupplements.flatMap { it.cards }
+        if (dto.contentVersion > 0 && rawCards.any { it.cardId.isNullOrBlank() }) {
+            return ValidationResult.Error("版本化题库必须指定 card_id")
+        }
         val ids = dto.knowledgePoints.map { it.kpId }
         if (ids.any { it.isBlank() }) return ValidationResult.Error("存在空 kp_id")
         if (ids.toSet().size != ids.size) return ValidationResult.Error("kp_id 重复")
@@ -71,7 +77,7 @@ class ContentValidator(
             kpDto.cards.forEach { cDto ->
                 cardSeq++
                 cards += try {
-                    buildCard(cDto, "${dto.packageId}-C$cardSeq", kpDto.kpId, domainOf(kpDto.domainPath), kpDto.sourceRef)
+                    buildCard(cDto, cDto.cardId ?: "${dto.packageId}-C$cardSeq", kpDto.kpId, domainOf(kpDto.domainPath), kpDto.sourceRef)
                 } catch (e: InvalidCard) {
                     return ValidationResult.Error(e.reason)
                 }
@@ -95,7 +101,7 @@ class ContentValidator(
                 suppSeq++
                 supplementCards += try {
                     // domain 由 kp_id 前缀（D2./D3./D6.）推断；sourceRef 留空由导入器从 KP 行回填
-                    buildCard(cDto, "${dto.packageId}-S$suppSeq", supp.kpId, domainOf(supp.kpId), "")
+                    buildCard(cDto, cDto.cardId ?: "${dto.packageId}-S$suppSeq", supp.kpId, domainOf(supp.kpId), "")
                 } catch (e: InvalidCard) {
                     return ValidationResult.Error(e.reason)
                 }
@@ -105,10 +111,17 @@ class ContentValidator(
             return ValidationResult.Error("包为空：既没有知识点也没有补卡")
         }
 
+        val cardIds = (cards + supplementCards).map { it.cardId }
+        val prefix = "${dto.packageId}-"
+        if (cardIds.distinct().size != cardIds.size || cardIds.any {
+                !it.startsWith(prefix) || it.removePrefix(prefix).let { suffix -> suffix.isBlank() || '-' in suffix }
+            }) {
+            return ValidationResult.Error("卡片 ID 重复或不属于本包")
+        }
         return ValidationResult.Ok(
             ValidatedPackage(
                 dto.packageId, dto.schemaVersion,
-                dto.knowledgePoints.map { it.toKp() }, prereqMap, cards, warnings, supplementCards
+                dto.knowledgePoints.map { it.toKp() }, prereqMap, cards, warnings, supplementCards, dto.contentVersion
             )
         )
     }

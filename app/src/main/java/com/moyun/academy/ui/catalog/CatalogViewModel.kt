@@ -80,7 +80,7 @@ class CatalogViewModel @Inject constructor(
     fun load() {
         viewModelScope.launch {
             val kps = learningDao.allKps()
-            val cards = learningDao.allCards().groupBy { it.kpId }
+            val cards = learningDao.cardKpRows().groupBy { it.kpId }
             // 点亮口径：有过真实作答即点亮（掌握度另算）；没有作答记录的历史数据按阈值兜底。
             val answered = learningDao.answeredKpIds().toSet()
             val items = kps.map {

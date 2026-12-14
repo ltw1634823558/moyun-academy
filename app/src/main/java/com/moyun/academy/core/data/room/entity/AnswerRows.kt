@@ -30,7 +30,9 @@ data class CardKpRow(
     val kpId: String
 )
 
-/** 查询投影：每张卡最近一次作答的时刻（练习轮换、最久未练优先都按它排序）。 */
+/** 统计页共用的轻量历史记录。 */
+data class HistoryRow(val cardId: String, val answeredAt: Long, val correct: Boolean)
+
 data class CardLastAnswerRow(
     val cardId: String,
     val lastAt: Long

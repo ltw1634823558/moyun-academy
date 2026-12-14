@@ -24,7 +24,7 @@ import com.moyun.academy.core.model.StudySession
  *  - NEMESIS：宿敌卡清剿（lapses>0，错得最多的先练）；
  *  - DECK：自选卡组（P22，不过解锁闸门）。
  *
- * 练习类策略内部按「最久没练的先出」轮换：练习局不改排期与掌握度（只对答对加分），
+ * 练习类策略内部按「最久没练的先出」轮换：练习局不改排期，答对照常增加掌握度，
  * 固定按 cardId 取前 N 道会让每次练习都是同一批题。
  *
  * 已移除：DOMAIN_QUEST（领域闯关，E4 裁除）、EXAM（升级检定，A8 裁除）。
@@ -134,8 +134,8 @@ class StartSessionUseCase(
                 require(deckKps.isNotEmpty() || pinned.isNotEmpty()) { "卡组里还没有知识点或题目" }
                 // 两类成员取并集：按 KP 展开的卡 ∪ 钉死的题。
                 // 钉死的题即使其 KP 不在组里也要出现——用户点名的是这道题本身。
-                val rows = if (deckKps.isEmpty()) emptyList() else learningDao.cardsInKps(deckKps)
-                val pinnedRows = if (pinned.isEmpty()) emptyList() else learningDao.cardsByIds(pinned)
+                val rows = deckKps.chunked(inClauseBatch).flatMap { learningDao.cardsInKps(it) }
+                val pinnedRows = pinned.chunked(inClauseBatch).flatMap { learningDao.cardsByIds(it) }
                 val candidates = (rows + pinnedRows)
                     .distinctBy { it.cardId }
                     .toCards(kpById)

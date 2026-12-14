@@ -66,6 +66,7 @@ fun StatsScreen(
                 TopBarAction(Icons.Rounded.Refresh, "刷新") { vm.refresh() }
             }
         }
+        ui.error?.let { message -> item { Text(message, color = MaterialTheme.colorScheme.error) } }
         item {
             PageHero(
                 title = "学习轨迹",

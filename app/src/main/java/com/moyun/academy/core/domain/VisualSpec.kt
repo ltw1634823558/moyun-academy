@@ -63,7 +63,9 @@ data class FrameState(
     val marks: List<String> = emptyList(),
     val pointers: Map<String, String> = emptyMap(),
     val flags: Map<String, Boolean> = emptyMap()
-)
+) {
+    fun markedIndex(index: Int): Boolean = index.toString() in marks
+}
 
 /**
  * `kp_visual.json` 解析器。
@@ -126,7 +128,7 @@ object VisualSpecParser {
         numbers = obj["array"]?.let { el ->
             runCatching { el.jsonArray.mapNotNull { it.jsonPrimitive.intOrNull } }.getOrNull()
         }.orEmpty(),
-        labels = obj["nodes"]?.let { el ->
+        labels = (obj["nodes"] ?: obj["labels"])?.let { el ->
             runCatching { el.jsonArray.mapNotNull { it.stringOrNull() } }.getOrNull()
         }.orEmpty(),
         // highlight 与 visited 都收进 marks：渲染层只关心「要突出的元素」

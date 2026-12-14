@@ -97,7 +97,7 @@ fun ResultScreen(settle: SettleUi, onContinue: () -> Unit) {
                         if (r.accuracy >= 0.6f) MoyunPalette.success else MoyunPalette.warning, CircleShape
                     ))
                     Text(
-                        resultClosingLine(settle.practice, r.accuracy),
+                        if (r.total == 0) "本场无有效作答" else resultClosingLine(settle.practice, r.accuracy),
                         style = MaterialTheme.typography.labelMedium,
                         color = s.textTertiary
                     )
@@ -105,6 +105,12 @@ fun ResultScreen(settle: SettleUi, onContinue: () -> Unit) {
             }
         }
 
+        if (r.skipped.isNotEmpty()) {
+            item {
+                Text("判题不可用，已跳过 ${r.skipped.size} 题，不计入正确率。")
+                r.skipped.forEach { (id, reason) -> Text("$id · $reason", style = MaterialTheme.typography.bodySmall) }
+            }
+        }
         if (settle.practice) {
             item {
                 GlassSurface(tier = GlassTier.card) {
@@ -199,6 +205,10 @@ fun ResultScreen(settle: SettleUi, onContinue: () -> Unit) {
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
+                                    if (review.submitted.isNotBlank()) {
+                                        Spacer(Modifier.height(6.dp))
+                                        Text("你的作答：${review.submitted}", style = MaterialTheme.typography.bodySmall)
+                                    }
                                     if (review.referenceAnswer.isNotBlank()) {
                                         Spacer(Modifier.height(6.dp))
                                         Text(

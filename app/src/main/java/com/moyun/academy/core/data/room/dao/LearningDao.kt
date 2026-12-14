@@ -60,14 +60,17 @@ interface LearningDao {
     @Query("SELECT question FROM cards WHERE status = 1")
     suspend fun publishedQuestions(): List<String>
 
-    @Query("SELECT * FROM cards")
+    @Query("SELECT cardId, kpId, type FROM cards WHERE status = 1")
+    suspend fun diagnosisCards(): List<DiagnosisCardRow>
+
+    @Query("SELECT * FROM cards WHERE status != 3")
     suspend fun allCards(): List<CardEntity>
 
     @Query("SELECT * FROM cards WHERE status = 0")
     suspend fun drafts(): List<CardEntity>
 
     /** 题库总卡数（首页概览用；只需要个数时不必把整表读出来）。 */
-    @Query("SELECT COUNT(*) FROM cards")
+    @Query("SELECT COUNT(*) FROM cards WHERE status != 3")
     suspend fun cardCount(): Int
 
     @Query("SELECT COUNT(*) FROM cards WHERE status = 0")
@@ -146,7 +149,10 @@ interface LearningDao {
     )
     suspend fun manualWrongCards(): List<CardEntity>
 
-    @Query("SELECT cardId FROM manual_wrong")
+    @Query("SELECT * FROM manual_wrong ORDER BY addedAt DESC, cardId ASC")
+    suspend fun manualWrongRows(): List<ManualWrongEntity>
+
+    @Query("SELECT cardId FROM manual_wrong ORDER BY addedAt DESC, cardId ASC")
     suspend fun manualWrongIds(): List<String>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -248,7 +254,13 @@ interface LearningDao {
     @Query("SELECT * FROM content_packages ORDER BY importedAt")
     fun observeContentPackages(): Flow<List<ContentPackageEntity>>
 
-    @Insert(onConflict = OnConflictStrategy.ABORT)
+    @Query("DELETE FROM kp_prereq WHERE kpId IN (:ids)")
+    suspend fun clearPrereqs(ids: List<String>)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertNewSchedules(rows: List<SrsStateEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertContentPackage(pkg: ContentPackageEntity)
 
     /** 事务：KP + 前置 + 卡片 + SRS + 包版本一次性写入，失败整笔回滚（16.6）。 */
@@ -260,11 +272,57 @@ interface LearningDao {
         states: List<SrsStateEntity>,
         pkg: ContentPackageEntity
     ) {
-        upsertKps(kps)
-        upsertPrereqs(prereqs)
-        upsertCards(cards)
-        upsertSrsStates(states)
-        insertContentPackage(pkg)
+        importPackage(kps, prereqs, cards, states, emptyList(), emptyList(), pkg)
+    }
+
+    @Query("SELECT * FROM cards WHERE substr(cardId,1,length(:prefix)) = :prefix AND status = 1")
+    suspend fun installedCards(prefix: String): List<CardEntity>
+
+    @Query("UPDATE cards SET cardId = :fresh, status = :status WHERE cardId = :old")
+    suspend fun renameCard(old: String, fresh: String, status: Int)
+
+    @Query("UPDATE srs_states SET cardId = :fresh WHERE cardId = :old")
+    suspend fun moveSrs(old: String, fresh: String)
+
+    @Query("UPDATE battle_answers SET cardId = :fresh WHERE cardId = :old")
+    suspend fun moveAnswers(old: String, fresh: String)
+
+    @Query("UPDATE manual_wrong SET cardId = :fresh WHERE cardId = :old")
+    suspend fun moveManual(old: String, fresh: String)
+
+    @Query("UPDATE deck_card SET cardId = :fresh WHERE cardId = :old")
+    suspend fun moveDeckCards(old: String, fresh: String)
+
+    suspend fun moveCard(old: String, fresh: String, status: Int) {
+        renameCard(old, fresh, status)
+        moveSrs(old, fresh)
+        moveAnswers(old, fresh)
+        moveManual(old, fresh)
+        moveDeckCards(old, fresh)
+    }
+
+    // 首次升级先按知识点和原题干辨认顺序编号。两阶段改名避免互换编号时互相覆盖。
+    suspend fun reconcileCards(installed: ContentPackageEntity, incoming: List<CardEntity>) {
+        val prefix = installed.packageId + "-"
+        val previous = installedCards(prefix).filter { '-' !in it.cardId.removePrefix(prefix) }
+        val current = incoming.associateBy { it.cardId }
+        val byQuestion = incoming.groupBy { it.kpId to it.question }
+        val moved = mutableMapOf<String, String>()
+        for (old in previous) {
+            val replacement = current[old.cardId]
+            val same = replacement?.kpId == old.kpId
+            if (installed.contentVersion == 0 && (!same || replacement?.question != old.question)) {
+                val match = byQuestion[old.kpId to old.question]?.singleOrNull()
+                val temp = "retired/${installed.contentVersion}/${old.cardId}"
+                moveCard(old.cardId, temp, 3)
+                if (match != null) moved[temp] = match.cardId
+            } else if (replacement == null) {
+                renameCard(old.cardId, old.cardId, 3)
+            } else {
+                require(same) { "卡片编号与旧题库冲突：${old.cardId}" }
+            }
+        }
+        for ((temp, id) in moved) moveCard(temp, id, 1)
     }
 
     /**
@@ -283,14 +341,24 @@ interface LearningDao {
         supplementStates: List<SrsStateEntity>,
         pkg: ContentPackageEntity
     ) {
-        upsertKps(kps)
-        upsertPrereqs(prereqs)
-        upsertCards(cards)
-        upsertSrsStates(states)
-        if (supplementCards.isNotEmpty()) {
-            upsertCards(supplementCards)
-            upsertSrsStates(supplementStates)
+        val installed = contentPackage(pkg.packageId)
+        if (installed != null && installed.contentVersion >= pkg.contentVersion) return
+        val incoming = cards + supplementCards
+        if (installed == null) {
+            upsertKps(kps)
+        } else {
+            val merged = kps.map { fresh ->
+                val old = kp(fresh.kpId) ?: return@map fresh
+                fresh.copy(mastery = old.mastery, currentLevel = old.currentLevel,
+                    leafMilestoneAwarded = old.leafMilestoneAwarded)
+            }
+            upsertKps(merged)
+            kps.map { it.kpId }.chunked(500).forEach { clearPrereqs(it) }
+            reconcileCards(installed, incoming)
         }
+        upsertPrereqs(prereqs)
+        upsertCards(incoming)
+        insertNewSchedules(states + supplementStates)
         insertContentPackage(pkg)
     }
 }

@@ -24,6 +24,7 @@ data class RemediationCandidate(val cardId: String, val kpId: String, val dueAt:
  * 一个被回炉的前置 KP 及其选中的卡。
  * @param triggeredBy 触发本条补漏的答错卡 id（UI 用作「因答错 X」的归因）
  */
+@kotlinx.serialization.Serializable
 data class RemediationGroup(
     val kpId: String,
     val kpTitle: String,
@@ -38,6 +39,7 @@ data class RemediationGroup(
  * @param skippedAlreadyDue 因已到期（本就在复习队列）而跳过的卡数
  * @param skippedOverLimit  因节流上限而跳过的卡数
  */
+@kotlinx.serialization.Serializable
 data class RemediationResult(
     val groups: List<RemediationGroup> = emptyList(),
     val pulledCount: Int = 0,

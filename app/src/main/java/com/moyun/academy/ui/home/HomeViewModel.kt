@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
 import javax.inject.Inject
 
 /** 领域进度（主页八领域一览）。 */
@@ -51,6 +52,8 @@ class HomeViewModel @Inject constructor(
     private val _ui = MutableStateFlow(HomeUiState())
     val ui: StateFlow<HomeUiState> = _ui.asStateFlow()
 
+    private var loadingJob: kotlinx.coroutines.Job? = null
+
     init {
         load()
         viewModelScope.launch { refresh.events.collect { load() } }
@@ -69,7 +72,8 @@ class HomeViewModel @Inject constructor(
     }
 
     fun load() {
-        viewModelScope.launch {
+        loadingJob?.cancel()
+        loadingJob = viewModelScope.launch {
             val now = System.currentTimeMillis()
             val kps = learningDao.allKps()
             // 与负荷预测、每日提醒同口径：学过且所属知识点已解锁的到期卡（新卡不算逾期）
@@ -99,6 +103,7 @@ class HomeViewModel @Inject constructor(
                     )
                 }
 
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             _ui.value = HomeUiState(
                 loading = false,
                 dueCount = due,

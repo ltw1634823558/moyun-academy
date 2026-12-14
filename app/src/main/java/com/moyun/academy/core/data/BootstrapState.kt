@@ -18,7 +18,11 @@ class BootstrapState @Inject constructor() {
     private val _ready = MutableStateFlow(false)
     val ready: StateFlow<Boolean> = _ready.asStateFlow()
 
-    fun markReady() {
+    private val _failures = MutableStateFlow<List<String>>(emptyList())
+    val failures = _failures.asStateFlow()
+
+    fun markReady(errors: List<String> = emptyList()) {
+        _failures.value = errors.toList()
         _ready.value = true
     }
 }

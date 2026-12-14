@@ -58,7 +58,7 @@ data class CardEntity(
     val difficulty: Int,
     val extraJson: String,
     val sourceRef: String,
-    val status: Int,               // 0 草稿 / 1 发布 / 2 待修
+    val status: Int,               // 0 草稿 / 1 发布 / 2 待修 / 3 历史归档
     val generatedBy: String?,
     val version: Int,
     val updatedAt: Long,
@@ -67,6 +67,8 @@ data class CardEntity(
     /** P33：生成时刻（epoch ms），内容包卡片为 0。 */
     val generatedAt: Long = 0L
 )
+
+data class DiagnosisCardRow(val cardId: String, val kpId: String, val type: Int)
 
 /** SRS 状态，与卡 1:1。 */
 @Entity(

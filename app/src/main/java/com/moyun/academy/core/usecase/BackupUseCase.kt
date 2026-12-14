@@ -2,6 +2,11 @@ package com.moyun.academy.core.usecase
 
 import android.content.Context
 import android.net.Uri
+import androidx.room.withTransaction
+import com.moyun.academy.core.data.room.MoyunDatabase
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.security.MessageDigest
 import com.moyun.academy.core.data.room.dao.GameDao
 import com.moyun.academy.core.data.backup.BackupContainer
 import com.moyun.academy.core.data.room.dao.LearningDao
@@ -34,7 +39,8 @@ class BackupUseCase(
     private val context: Context,
     private val learningDao: LearningDao,
     private val gameDao: GameDao,
-    private val decks: DeckUseCase
+    private val decks: DeckUseCase,
+    private val database: MoyunDatabase
 ) {
     /** 知识点进度。 */
     @Serializable
@@ -68,12 +74,14 @@ class BackupUseCase(
 
     /** v10 手动错题本：用户显式钉住的卡（不是 lapses>0 的派生项，丢了无法重建）。 */
     @Serializable
-    data class ManualWrongSnapshot(val cardId: String)
+    data class ManualWrongSnapshot(val cardId: String, val addedAt: Long? = null)
 
     @Serializable
     data class Payload(
         /** 裁剪后的备份格式版本；旧备份为 1，字段更多但可忽略。 */
-        val version: Int = 2,
+        val version: Int = 3,
+        val contentVersions: Map<String, Int> = emptyMap(),
+        val cardOwners: Map<String, String> = emptyMap(),
         val exportedAt: Long,
         val kps: List<KpProgress>,
         val srs: List<SrsSnapshot> = emptyList(),
@@ -95,6 +103,7 @@ class BackupUseCase(
         val deckCount: Int,
         /** 本机现有的卡组数：备份里带卡组时恢复是整体替换，确认框要据此提醒会丢哪些。 */
         val localDeckCount: Int = 0,
+        val fingerprint: String,
         val warnings: List<String> = emptyList(),
         val encrypted: Boolean = false
     )
@@ -118,7 +127,11 @@ class BackupUseCase(
 
     // ---------------- 导出 ----------------
 
-    private suspend fun buildPayload(now: Long): Payload = Payload(
+    internal suspend fun buildPayload(now: Long): Payload = database.withTransaction { snapshot(now) }
+
+    private suspend fun snapshot(now: Long): Payload = Payload(
+        contentVersions = learningDao.allContentPackages().associate { it.packageId to it.contentVersion },
+        cardOwners = learningDao.cardKpRows().associate { it.cardId to it.kpId },
         exportedAt = now,
         kps = learningDao.allKps().map { KpProgress(it.kpId, it.mastery, it.currentLevel) },
         srs = learningDao.allSrs().map {
@@ -128,14 +141,14 @@ class BackupUseCase(
             AnswerSnapshot(it.battleId, it.cardId, it.correct, it.costMs, it.grade, it.answeredAt)
         },
         decks = decks.snapshot(),
-        manualWrong = learningDao.manualWrongIds().map { ManualWrongSnapshot(it) }
+        manualWrong = learningDao.manualWrongRows().map { ManualWrongSnapshot(it.cardId, it.addedAt) }
     )
 
     /** 导出到 App 专属目录（快速回滚用；明文，该目录其他应用读不到）。 */
     suspend fun export(): Result<File> = runCatching {
         val payload = buildPayload(System.currentTimeMillis())
         val file = File(dir(), "moyun-backup-${payload.exportedAt}.json")
-        file.writeText(json.encodeToString(payload), Charsets.UTF_8)
+        file.writeBytes(encode(payload, null))
         file
     }
 
@@ -147,9 +160,8 @@ class BackupUseCase(
         withContext(Dispatchers.IO) {
             runCatching {
                 val payload = buildPayload(System.currentTimeMillis())
-                val text = json.encodeToString(payload)
-                val bytes = BackupContainer.encode(text, password)
-                val stream = context.contentResolver.openOutputStream(uri)
+                val bytes = encode(payload, password)
+                val stream = context.contentResolver.openOutputStream(uri, "wt")
                     ?: error("无法写入所选位置（请换一个目录再试）")
                 stream.use {
                     it.write(bytes)
@@ -168,58 +180,70 @@ class BackupUseCase(
     /** 从私有目录的备份文件恢复。 */
     suspend fun import(file: File, password: String? = null): Result<ImportOutcome> = runCatching {
         require(file.exists()) { "备份文件不存在" }
-        importText(BackupContainer.decode(file.readBytes(), password))
+        importText(BackupContainer.decode(file.inputStream().use(::boundedRead), password))
     }
 
     /** 从用户选择的文件恢复（SAF）。 */
-    suspend fun importFrom(uri: Uri, password: String? = null): Result<ImportOutcome> =
+    suspend fun importFrom(uri: Uri, fingerprint: String, password: String? = null): Result<ImportOutcome> =
         withContext(Dispatchers.IO) {
-            runCatching { importText(decode(uri, password)) }
+            runCatching {
+                val bytes = readBytes(uri)
+                require(digest(bytes) == fingerprint) { "备份已变更，请重新选择并预览" }
+                importText(BackupContainer.decode(bytes, password))
+            }
         }
 
-    /** 这个文件是不是加密备份（只读文件头，不需要口令）。 */
-    fun isEncryptedFile(uri: Uri): Boolean = runCatching {
-        BackupContainer.isEncrypted(readBytes(uri))
-    }.getOrDefault(false)
+    private fun digest(bytes: ByteArray) =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
-    /** 导入前预检（不写库）：先给摘要，用户确认后才覆盖本地进度。 */
     suspend fun previewImport(uri: Uri, password: String? = null): Result<ImportPreview> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val bytes = readBytes(uri)
-                val text = BackupContainer.decode(bytes, password)
-                val payload = json.decodeFromString<Payload>(text)
-                val localIds = learningDao.allKps().map { it.kpId }.toSet()
-                val backupIds = payload.kps.map { it.kpId }.toSet()
+                val plan = prepare(BackupContainer.decode(bytes, password))
+                val payload = plan.payload
                 ImportPreview(
+                    fingerprint = digest(bytes),
                     exportedAt = payload.exportedAt,
-                    kpCount = payload.kps.size,
+                    kpCount = payload.kps.size - plan.skippedKps,
                     srsCount = payload.srs.size,
                     answerCount = payload.answers.size,
                     deckCount = payload.decks?.size ?: 0,
                     localDeckCount = decks.snapshot().size,
-                    warnings = buildList {
-                        if (payload.version > 2) add("备份由更新版本导出，多余字段会被忽略")
-                        if ((backupIds - localIds).isNotEmpty()) {
-                            add("有 ${(backupIds - localIds).size} 个知识点在本机不存在，会被跳过")
-                        }
-                        if (payload.srs.isEmpty()) add("备份里没有复习排期，恢复后卡会立刻到期")
-                    },
+                    warnings = plan.warnings,
                     encrypted = BackupContainer.isEncrypted(bytes)
                 )
             }
         }
 
-    private suspend fun importText(text: String): ImportOutcome {
+    private suspend fun prepare(text: String): RestorePlan {
         val payload = json.decodeFromString<Payload>(text)
+        require(payload.version < 3 || payload.cardOwners.isNotEmpty() || payload.srs.isEmpty()) { "备份缺少题目身份信息" }
+        val owners = learningDao.cardKpRows().associate { it.cardId to it.kpId }
         val localIds = learningDao.allKps().map { it.kpId }.toSet()
-        val backupIds = payload.kps.map { it.kpId }.toSet()
-        val warnings = buildList {
-            if ((backupIds - localIds).isNotEmpty()) {
-                add("${(backupIds - localIds).size} 个知识点本机不存在，已跳过")
+        val legacy = if (payload.version == 1) {
+            context.assets.open("config/legacy_card_map.json").bufferedReader().use {
+                json.decodeFromString<Map<String, String>>(it.readText())
+            }
+        } else emptyMap()
+        return BackupValidation.plan(payload, owners, localIds, legacy)
+    }
+
+    internal suspend fun importText(text: String): ImportOutcome {
+        val validated = prepare(text)
+        return decks.exclusive {
+            database.withTransaction {
+                val outcome = applyPlan(validated)
+                gameDao.invalidateDraft()
+                outcome
             }
         }
+    }
 
+    private suspend fun applyPlan(plan: RestorePlan): ImportOutcome {
+        val payload = plan.payload
+        val localIds = plan.localIds
+        val warnings = plan.warnings
         // 只更新已存在 KP 的进度（不新增内容，防脏数据）
         val restorable = payload.kps.filter { it.kpId in localIds }
         restorable.forEach {
@@ -227,22 +251,10 @@ class BackupUseCase(
         }
 
         // 排期恢复：只写本地确实存在的卡，避免产生孤儿 SRS 行
-        var restoredSrs = 0
-        payload.srs.forEach { s ->
-            if (learningDao.card(s.cardId) != null) {
-                learningDao.upsertSrs(
-                    SrsStateEntity(
-                        cardId = s.cardId,
-                        ease = s.ease,
-                        intervalDays = s.intervalDays,
-                        repetitions = s.repetitions,
-                        dueDate = s.dueDate,
-                        lapses = s.lapses
-                    )
-                )
-                restoredSrs++
-            }
-        }
+        val restoredSrs = payload.srs.size
+        learningDao.upsertSrsStates(payload.srs.map {
+            SrsStateEntity(it.cardId, it.ease, it.intervalDays, it.repetitions, it.dueDate, it.lapses)
+        })
 
         // 作答记录：合并语义（不删除备份之后新增的本地记录）。
         // 必须先去重：同一份备份恢复两次，或「导出 → 继续学 → 再恢复」时，备份里的历史本就
@@ -276,27 +288,21 @@ class BackupUseCase(
         }
 
         // 卡组：旧备份无此字段 → 保留本地（恢复旧备份不该删掉后来攒的组）
-        val restoredDecks = payload.decks?.let { decks.restore(it) } ?: 0
+        val restoredDecks = payload.decks?.let { decks.restoreLocked(it) } ?: 0
 
         // 手动错题本：null（旧备份）→ 保留本地；否则按本机存在的卡合并写入。
-        // addedAt 递减，让恢复后的列表顺序与备份一致（错题本按 addedAt DESC 排序）。
-        val restoredManualWrong = payload.manualWrong?.let { list ->
-            val ids = list.map { it.cardId }
-                .filter { it.isNotBlank() && learningDao.card(it) != null }
-                .distinct()
-            val now = System.currentTimeMillis()
-            ids.forEachIndexed { index, cardId ->
-                learningDao.addManualWrong(ManualWrongEntity(cardId, now - index.toLong()))
-            }
-            ids.size
-        } ?: 0
+        val restoredManualWrong = payload.manualWrong.orEmpty()
+        val now = System.currentTimeMillis()
+        restoredManualWrong.forEachIndexed { index, row ->
+            learningDao.addManualWrong(ManualWrongEntity(row.cardId, row.addedAt ?: now - index))
+        }
 
         return ImportOutcome(
             restoredKps = restorable.size,
             restoredSrs = restoredSrs,
             restoredAnswers = freshAnswers.size,
             restoredDecks = restoredDecks,
-            restoredManualWrong = restoredManualWrong,
+            restoredManualWrong = restoredManualWrong.size,
             skippedKps = payload.kps.size - restorable.size,
             warnings = finalWarnings
         )
@@ -313,28 +319,29 @@ class BackupUseCase(
     // ---------------- SAF 读写 ----------------
 
     /** 读原始字节（不判断明文/加密）：加密容器不是文本，不能先按 UTF-8 解码。 */
-    private fun readBytes(uri: Uri): ByteArray {
-        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+    private fun readBytes(uri: Uri): ByteArray =
+        context.contentResolver.openInputStream(uri)?.use(::boundedRead)
             ?: error("无法读取所选文件（可能已被移动或删除）")
-        require(bytes.size <= MAX_BACKUP_BYTES) {
-            "文件超过 ${MAX_BACKUP_BYTES / 1024 / 1024}MB，不像是备份文件，已中止"
-        }
-        return bytes
-    }
-
-    private fun decode(uri: Uri, password: String?): String =
-        BackupContainer.decode(readBytes(uri), password)
 
     companion object {
-        const val MAX_BACKUP_BYTES = 8 * 1024 * 1024
+        const val MAX_BACKUP_BYTES = 32 * 1024 * 1024
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-        /**
-         * 备份 JSON 的序列化配置。
-         *
-         * `encodeDefaults = true` 是必须的：kotlinx.serialization 默认**不输出默认值**，
-         * 而 `Payload.version` 的默认值是 1 —— 于是导出的文件里根本没有 "version" 字段，
-         * 自己的校验器又会以「缺少版本号」拒绝它：导出的备份自己都恢复不了（P5 真机抓到的真 bug）。
-         */
-        val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
+        internal fun encode(payload: Payload, password: String?): ByteArray {
+            val bytes = BackupContainer.encode(json.encodeToString(payload), password)
+            require(bytes.size <= MAX_BACKUP_BYTES) { "备份超过 32 MiB，未写入文件" }
+            return bytes
+        }
+
+        internal fun boundedRead(input: InputStream, limit: Int = MAX_BACKUP_BYTES): ByteArray {
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            while (true) {
+                val n = input.read(buf, 0, minOf(buf.size, limit - out.size() + 1))
+                if (n < 0) return out.toByteArray()
+                require(out.size() + n <= limit) { "所选文件超过备份大小限制" }
+                out.write(buf, 0, n)
+            }
+        }
     }
 }

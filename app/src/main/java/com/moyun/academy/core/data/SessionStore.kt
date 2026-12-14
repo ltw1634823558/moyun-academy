@@ -1,67 +1,58 @@
 package com.moyun.academy.core.data
 
 import android.content.Context
-import androidx.core.content.edit
+import androidx.room.withTransaction
+import com.moyun.academy.core.data.room.MoyunDatabase
+import com.moyun.academy.core.data.room.entity.SessionDraftEntity
 import com.moyun.academy.core.model.StudySession
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
-/**
- * 会话状态持久化（原 BattleStateStore）：退出重进可继续当前答题会话。
- *
- * 用 SharedPreferences 存 StudySession 的 JSON 快照——会话态是纯领域对象，
- * 序列化后可在进程重启后无损恢复（含逐题 logs / 连击 / 当前进度）。
- *
- * 不写 Room：会话是高频临时态，落库会放大写入；结算由 SettleSessionUseCase 统一落库。
- */
-class SessionStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    private val json = Json { ignoreUnknownKeys = true }
+/** 只有第一次升级才读取旧快照。此后快照与结算、清空、恢复共用 Room 事务。 */
+class SessionStore(context: Context, private val database: MoyunDatabase) {
+    private val legacy = context.getSharedPreferences("moyun_session_state", Context.MODE_PRIVATE)
+    private val dao = database.gameDao()
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     @Serializable
-    private data class Snapshot(
-        val state: StudySession,
-        val savedAt: Long,
-        /**
-         * 本场会话的「意图指纹」（策略 + 范围 + 题量…）。空串 = 旧快照。
-         * 没有它时，退出日常复习后再点「专项练习 / 卡组」会被旧快照顶掉——
-         * 用户点的是新入口，拿到的却是上一场没打完的日常复习。
-         */
-        val modeKey: String = ""
-    )
+    data class Restored(val state: StudySession, val modeKey: String = "")
 
-    fun save(state: StudySession, modeKey: String = "") {
-        prefs.edit(commit = true) {
-            putString(KEY, json.encodeToString(Snapshot(state, System.currentTimeMillis(), modeKey)))
+    suspend fun save(state: StudySession, modeKey: String) = withContext(Dispatchers.IO) {
+        val snapshot = json.encodeToString(Restored(state, modeKey))
+        database.withTransaction {
+            val generation = dao.draft()?.generation ?: 0L
+            check(generation == state.generation) { "进度已重置或恢复，请重新开局" }
+            if (dao.settlement(state.sessionId) == null) {
+                dao.putDraft(SessionDraftEntity(generation = generation, snapshot = snapshot))
+            }
         }
     }
 
-    fun load(): Restored? {
-        val raw = prefs.getString(KEY, null) ?: return null
-        return try {
-            val s = json.decodeFromString<Snapshot>(raw)
-            // 已结束但「还没成功结算」的会话要保留：settle() 只在写库成功后 clear()。
-            // 写库失败时靠这条快照在下次进入答题页重试（结算事务保证不会重复写）。
-            Restored(s.state, s.modeKey)
-        } catch (e: Exception) {
-            clear()
-            null
+    suspend fun load(): Restored? = withContext(Dispatchers.IO) {
+        val row = database.withTransaction {
+            dao.draft() ?: run {
+                val raw = legacy.getString("snapshot_v1", null)
+                val migrated = raw?.let {
+                    val old = json.decodeFromString<Restored>(it)
+                    val cards = old.state.cards
+                    val matching = cards.all { card ->
+                        val current = database.learningDao().card(card.cardId)
+                        current?.kpId == card.kpId && current.question == card.question
+                    }
+                    if (!matching) {
+                        android.util.Log.w("SessionStore", "旧版会话题库已变更，未迁入过期草稿")
+                        null
+                    } else json.encodeToString(old)
+                }
+                SessionDraftEntity(snapshot = migrated).also { dao.putDraft(it) }
+            }
         }
+        if (legacy.contains("snapshot_v1")) legacy.edit().remove("snapshot_v1").apply()
+        row.snapshot?.let { json.decodeFromString<Restored>(it) }
     }
 
-    fun clear() {
-        prefs.edit(commit = true) { remove(KEY) }
-    }
-
-    data class Restored(
-        val state: StudySession,
-        /** 旧快照没有该字段，反序列化为空串。 */
-        val modeKey: String = ""
-    )
-
-    private companion object {
-        const val PREFS = "moyun_session_state"
-        const val KEY = "snapshot_v1"
-    }
+    suspend fun generation(): Long = dao.draft()?.generation ?: 0L
 }

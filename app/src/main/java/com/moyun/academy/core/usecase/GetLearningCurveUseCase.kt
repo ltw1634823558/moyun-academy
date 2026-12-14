@@ -17,10 +17,11 @@ class GetLearningCurveUseCase @Inject constructor(
     suspend operator fun invoke(
         now: Long = System.currentTimeMillis(),
         zone: ZoneId = ZoneId.systemDefault(),
-        weeks: Int = LearningCurveEngine.DEFAULT_WEEKS
+        weeks: Int = LearningCurveEngine.DEFAULT_WEEKS,
+        history: List<com.moyun.academy.core.data.room.entity.HistoryRow>? = null
     ): LearningCurveEngine.Result {
         val todayEpochDay = EpochDays.of(now, zone)
-        val answers = gameDao.answersSince(0L).map {
+        val answers = (history ?: gameDao.history()).map {
             LearningCurveEngine.Answer(
                 epochDay = EpochDays.of(it.answeredAt, zone),
                 correct = it.correct

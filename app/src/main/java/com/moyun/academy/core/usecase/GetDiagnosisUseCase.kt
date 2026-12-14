@@ -19,10 +19,13 @@ class GetDiagnosisUseCase @Inject constructor(
     private val gameDao: GameDao,
     private val learningDao: LearningDao
 ) {
-    suspend operator fun invoke(): DiagnosisEngine.DiagnosisResult {
-        val answers = gameDao.answersSince(0L)
-        val cards = learningDao.allCards().associateBy { it.cardId }
-        val kpEntities = learningDao.allKps().associateBy { it.kpId }
+    suspend operator fun invoke(
+        history: List<com.moyun.academy.core.data.room.entity.HistoryRow>? = null,
+        points: List<com.moyun.academy.core.data.room.entity.KnowledgePointEntity>? = null
+    ): DiagnosisEngine.DiagnosisResult {
+        val answers = history ?: gameDao.history()
+        val cards = learningDao.diagnosisCards().associateBy { it.cardId }
+        val kpEntities = (points ?: learningDao.allKps()).associateBy { it.kpId }
 
         val facts = answers.mapNotNull { a ->
             val card = cards[a.cardId] ?: return@mapNotNull null

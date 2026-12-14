@@ -1,6 +1,8 @@
 package com.moyun.academy.core.data.room.dao
 
 import androidx.room.Dao
+import com.moyun.academy.core.data.room.entity.SessionDraftEntity
+import com.moyun.academy.core.data.room.entity.SettledSessionEntity
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
@@ -19,6 +21,29 @@ import kotlinx.coroutines.flow.Flow
  */
 @Dao
 interface GameDao {
+    @Query("SELECT cardId, answeredAt, correct FROM battle_answers ORDER BY answeredAt")
+    suspend fun history(): List<com.moyun.academy.core.data.room.entity.HistoryRow>
+
+    @Query("SELECT outcome FROM settled_sessions WHERE sessionId = :id")
+    suspend fun settlement(id: String): String?
+
+    @Insert
+    suspend fun recordSettlement(row: SettledSessionEntity)
+
+    @Query("DELETE FROM settled_sessions")
+    suspend fun clearSettlements()
+
+    @Query("SELECT * FROM session_draft WHERE id = 1")
+    suspend fun draft(): SessionDraftEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putDraft(row: SessionDraftEntity)
+
+    @Transaction
+    suspend fun invalidateDraft() {
+        putDraft(SessionDraftEntity(generation = (draft()?.generation ?: 0) + 1))
+    }
+
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAnswers(answers: List<BattleAnswerEntity>)

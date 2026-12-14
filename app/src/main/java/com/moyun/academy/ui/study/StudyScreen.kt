@@ -1,5 +1,7 @@
 package com.moyun.academy.ui.study
 
+import androidx.activity.compose.BackHandler
+import com.moyun.academy.core.model.SavedAnswer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -28,14 +30,7 @@ import com.moyun.academy.ui.theme.MShape
 import com.moyun.academy.ui.theme.MSpace
 import com.moyun.academy.ui.theme.tabular
 
-/**
- * 答题页（替代原 BattleScreen）。
- *
- * 只做一件事：显示题目 → 收集答案 → 显示正误与解析 → 下一题。
- * 无名士、无血条、无怒气、无 BOSS 演出。
- *
- * 无障碍：题干与选项都是可读文本节点，正误反馈走 liveRegion 主动播报（保留原 J5 的核心收益）。
- */
+/** 每题可回看改答，统一在末题提交。 */
 @Composable
 fun StudyScreen(
     onExit: () -> Unit,
@@ -51,7 +46,7 @@ fun StudyScreen(
     /** 本场范围标签（如「D1.4」「栈与队列」）；空串表示日常复习。 */
     sourceLabel: String = "",
     /**
-     * 手动加入错题本（v10）：作答后由反馈卡触发。
+     * 手动加入错题本，由答题页顶栏触发。
      *
      * 默认实现必须留空而不是 `{ vm.addToWrongBook(it) }`——Kotlin 默认参数
      * 不允许引用后面声明的参数（`vm` 在下一行才出现），那是编译期报错。
@@ -66,13 +61,10 @@ fun StudyScreen(
     // 参数变化（如从练习页带不同策略进来）时也要重新开局，故把它们放进 key。
     LaunchedEffect(practice, strategy, deckKpIds, deckCardIds, limit, domainFilter, typeFilter) {
         if (vm.ui.value.session != null || vm.ui.value.error != null) return@LaunchedEffect
-        // 恢复只在「同一意图」下进行：与本页 params 算出的指纹比对，
-        // 不符就丢弃旧快照、按新意图开局（否则卡组/练习会被上一场残留顶掉）。
-        val expected = vm.modeKeyOf(practice, strategy, deckKpIds, deckCardIds, limit, domainFilter, typeFilter)
-        val restored = vm.restore(expected)
-        if (!restored) vm.startFor(practice, strategy, deckKpIds, deckCardIds, limit, domainFilter, typeFilter)
+        vm.startFor(practice, strategy, deckKpIds, deckCardIds, limit, domainFilter, typeFilter)
     }
 
+    BackHandler(enabled = ui.session != null) { vm.exit(onExit) }
     // 结算完成 → 跳结算页
     LaunchedEffect(ui.settle) {
         ui.settle?.let { onFinished(it) }
@@ -87,21 +79,23 @@ fun StudyScreen(
             if (card == null) {
                 CenterMessage("本场已结束", onExit)
             } else {
-                QuestionContent(
-                    session = session,
-                    sourceLabel = sourceLabel,
-                    card = card,
-                    feedback = ui.feedback,
-                    codeOutput = ui.codeOutput,
-                    codeRunning = ui.codeRunning,
-                    onAnswer = { selected, text, pairs, order ->
-                        vm.answer(card, selected, text, pairs, order)
-                    },
-                    onRunCode = { code -> vm.runCode(card, code) },
-                    onAdvance = { vm.advance() },
-                    onExit = onExit,
-                    onAddToWrongBook = onAddToWrongBook ?: { vm.addToWrongBook(it) }
-                )
+                key(card.cardId) {
+                    QuestionContent(
+                        session = session,
+                        sourceLabel = sourceLabel,
+                        card = card,
+                        feedback = feedbackForRestored(session),
+                        busy = ui.busy,
+                        message = ui.message,
+                        codeOutput = ui.codeOutput,
+                        codeRunning = ui.codeRunning,
+                        onEdit = { vm.edit(card, it) },
+                        onRunCode = { code -> vm.runCode(card, code) },
+                        onMove = { vm.navigate(card, it) },
+                        onExit = { vm.exit(onExit) },
+                        onAddToWrongBook = onAddToWrongBook ?: { vm.addToWrongBook(it) }
+                    )
+                }
             }
         }
         else -> CenterMessage("暂无题目", onExit)
@@ -116,26 +110,20 @@ private fun QuestionContent(
     feedback: AnswerFeedback?,
     codeOutput: List<String>,
     codeRunning: Boolean,
-    onAnswer: (selected: List<Int>, text: String, pairs: Map<Int, Int>, order: List<Int>) -> Unit,
+    onEdit: (SavedAnswer) -> Unit,
+    busy: Boolean,
+    message: String?,
     onRunCode: (String) -> Unit,
-    onAdvance: () -> Unit,
+    onMove: (Boolean) -> Unit,
     onExit: () -> Unit,
     onAddToWrongBook: (String) -> Unit
 ) {
-    // 恢复会话（退出重进 / 进程重建）回到 RESOLVE 态时，用随快照保存的原始作答还原痕迹：
-    // 选了哪些、输了什么、怎么配的。旧实现一律从空开始，重建后界面上一片空白。
-    val saved = feedback?.answer
-    var selected by remember(card.cardId) { mutableStateOf(saved?.selected ?: emptyList()) }
-    // 代码实现题：编辑器展示的就是 codeTemplate，textInput 必须从模板起步。
-    // 否则会出现「屏幕上看得见代码、提交按钮却是灰的」——用户以为能提交，点了没反应。
-    var textInput by remember(card.cardId) {
-        mutableStateOf(
-            saved?.text?.takeIf { it.isNotBlank() }
-                ?: if (card.type == CardType.CODE_IMPL) card.codeTemplate else ""
-        )
-    }
-    // 匹配题：左下标 → 右下标。与 selected（点击序列）分开存，判题各按各的语义读。
-    var pairs by remember(card.cardId) { mutableStateOf(saved?.pairs ?: emptyMap()) }
+    val saved = session.drafts[card.cardId]?.answer ?: feedback?.answer ?: SavedAnswer(
+        text = if (card.type == CardType.CODE_IMPL) card.codeTemplate else ""
+    )
+    val selected = saved.selected
+    val textInput = saved.text
+    val pairs = saved.pairs
 
     // imePadding：edge-to-edge 下系统不会再因为键盘缩小窗口，不处理的话
     // 文本题弹出键盘后正好盖住底部的「提交」按钮。
@@ -154,6 +142,9 @@ private fun QuestionContent(
                 color = MaterialTheme.colorScheme.primary
             )
             Spacer(Modifier.weight(1f))
+            TextButton(enabled = !busy, onClick = { onAddToWrongBook(card.cardId) }) {
+                Text("加入错题本")
+            }
             Pressable(onClick = onExit) {
                 Box(
                     Modifier.height(36.dp).padding(horizontal = 12.dp),
@@ -196,17 +187,18 @@ private fun QuestionContent(
                 CardType.TRUE_FALSE ->
                     ChoiceOptions(card, selected, feedback) { idx ->
                         if (feedback != null) return@ChoiceOptions
-                        selected = if (card.type == CardType.MULTIPLE_CHOICE) {
+                        val updated = if (card.type == CardType.MULTIPLE_CHOICE) {
                             if (idx in selected) selected - idx else selected + idx
                         } else {
                             listOf(idx)
                         }
+                        onEdit(saved.copy(selected = updated))
                     }
 
                 CardType.FILL_BLANK, CardType.CODE_FILL, CardType.CODE_OUTPUT, CardType.SCENARIO ->
                     OutlinedTextField(
                         value = textInput,
-                        onValueChange = { textInput = it },
+                        onValueChange = { onEdit(saved.copy(text = it)) },
                         label = {
                             Text(if (card.type == CardType.SCENARIO) "写出你的思路/答案" else "请输入答案")
                         },
@@ -223,11 +215,11 @@ private fun QuestionContent(
 
                 CardType.CODE_IMPL -> Column {
                     OutlinedTextField(
-                        value = textInput.ifEmpty { card.codeTemplate },
-                        onValueChange = { textInput = it },
+                        value = textInput,
+                        onValueChange = { onEdit(saved.copy(text = it)) },
                         label = { Text("函数体（${card.codeEntry}）") },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 200.dp),
-                        enabled = feedback == null,
+                        enabled = feedback == null && !codeRunning && !busy,
                         textStyle = MaterialTheme.typography.bodySmall
                     )
                     Spacer(Modifier.height(8.dp))
@@ -236,7 +228,7 @@ private fun QuestionContent(
                             onClick = {
                                 onRunCode(textInput.ifBlank { card.codeTemplate })
                             },
-                            enabled = feedback == null && !codeRunning
+                            enabled = feedback == null && !codeRunning && !busy
                         ) {
                             Text(if (codeRunning) "运行中…" else "试运行")
                         }
@@ -250,10 +242,10 @@ private fun QuestionContent(
                 }
 
                 CardType.MATCHING ->
-                    MatchingCard(card, pairs, feedback) { pairs = it }
+                    MatchingCard(card, pairs, feedback) { onEdit(saved.copy(pairs = it)) }
 
                 CardType.ORDERING ->
-                    SimpleOrdering(card, selected, feedback) { selected = it }
+                    SimpleOrdering(card, selected, feedback) { onEdit(saved.copy(selected = it, order = it)) }
             }
 
             // 代码题试运行输出
@@ -272,36 +264,29 @@ private fun QuestionContent(
                 }
             }
 
-            // 反馈区
-            feedback?.let {
-                Spacer(Modifier.height(16.dp))
-                FeedbackCard(it, card.type, onAddToWrongBook = { onAddToWrongBook(card.cardId) })
-            }
         }
 
-        // 底部主按钮：一屏唯一的主色实心元素
+        message?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+        }
         Spacer(Modifier.height(12.dp))
-        if (feedback == null) {
-            val canSubmit = when (card.type) {
-                // 文本类（含情景）：要有输入才允许提交
-                CardType.FILL_BLANK, CardType.CODE_FILL,
-                CardType.CODE_OUTPUT, CardType.SCENARIO -> textInput.isNotBlank()
-                // 代码实现：判题是异步的，跑的时候必须禁用，否则会重复判题、
-                // 迟到的回调还会把上一题的反馈贴到新题上
-                CardType.CODE_IMPL -> textInput.isNotBlank() && !codeRunning
-                // 匹配题：全部配满才能交（漏配必然判错，不如先拦住）
-                CardType.MATCHING -> pairs.size == card.options.size / 2
-                else -> selected.isNotEmpty()
-            }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(
+                onClick = { onMove(false) },
+                enabled = session.currentIndex > 0 && !session.isFinished && !busy && !codeRunning,
+                modifier = Modifier.weight(1f).height(52.dp)
+            ) { Text("上一题") }
             PillButton(
-                text = "提交",
-                onClick = { onAnswer(selected, textInput, pairs, selected) },
-                enabled = canSubmit
-            )
-        } else {
-            PillButton(
-                text = if (session.currentIndex + 1 >= session.total) "查看结果" else "下一题",
-                onClick = onAdvance
+                text = when {
+                    busy -> "处理中…"
+                    session.isFinished -> "重试提交"
+                    session.currentIndex == session.cards.lastIndex -> "提交"
+                    else -> "下一题"
+                },
+                modifier = Modifier.weight(1f),
+                enabled = !busy && !codeRunning,
+                onClick = { onMove(true) }
             )
         }
     }
@@ -536,94 +521,6 @@ private fun MatchChip(
                     correction,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.error
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun FeedbackCard(
-    feedback: AnswerFeedback,
-    type: CardType,
-    onAddToWrongBook: () -> Unit
-) {
-    val correctText = if (feedback.correct) "回答正确" else "回答错误"
-    // 本地状态：点过就置灰。不做「撤销」——撤销需要读回 manual_wrong 的存在性，
-    // 为一次点击多跑一轮数据库不值得；错题本页有「移出」入口。
-    var added by remember(feedback.cardId) { mutableStateOf(false) }
-    val contentColor =
-        if (feedback.correct) MaterialTheme.colorScheme.onPrimaryContainer
-        else MaterialTheme.colorScheme.onErrorContainer
-
-    GlassSurface(
-        tier = GlassTier.card,
-        color = if (feedback.correct) MaterialTheme.colorScheme.primaryContainer
-        else MaterialTheme.colorScheme.errorContainer
-    ) {
-        Column(Modifier.padding(MSpace.lg.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier.size(6.dp).background(
-                        if (feedback.correct) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                        androidx.compose.foundation.shape.CircleShape
-                    )
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    correctText,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = contentColor
-                )
-            }
-            if (feedback.explanation.isNotBlank()) {
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    feedback.explanation,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = contentColor
-                )
-            }
-            // 参考答案单独成块：不能指望解析里写了——内容库 154 道文本题有 45 道的解析不含答案。
-            if (feedback.referenceAnswer.isNotBlank()) {
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    when (type) {
-                        CardType.CODE_IMPL -> "参考实现"
-                        CardType.MATCHING, CardType.ORDERING -> "正确答案"
-                        else -> "参考答案（任一写法即可）"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = contentColor
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    feedback.referenceAnswer,
-                    style = if (type == CardType.CODE_IMPL) {
-                        MaterialTheme.typography.bodySmall.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
-                    } else {
-                        MaterialTheme.typography.bodyMedium
-                    },
-                    color = contentColor
-                )
-            }
-            Spacer(Modifier.height(10.dp))
-            // 手动加入错题本：答对答错都能加——「做对了但容易忘」正是要盯的情况。
-            // 整行可点、最低 40dp 高：旧实现只有文字本身可点，点击区还不到 24dp 高。
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 40.dp)
-                    .clickable(enabled = !added) {
-                        if (!added) { added = true; onAddToWrongBook() }
-                    }
-                    .padding(vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    if (added) "已加入错题本" else "＋ 加入错题本",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }

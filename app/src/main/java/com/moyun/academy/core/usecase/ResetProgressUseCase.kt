@@ -1,5 +1,7 @@
 package com.moyun.academy.core.usecase
 
+import androidx.room.withTransaction
+import com.moyun.academy.core.data.room.MoyunDatabase
 import com.moyun.academy.core.data.room.dao.GameDao
 import com.moyun.academy.core.data.room.dao.LearningDao
 
@@ -15,7 +17,8 @@ import com.moyun.academy.core.data.room.dao.LearningDao
 class ResetProgressUseCase(
     private val learningDao: LearningDao,
     private val gameDao: GameDao,
-    private val decks: DeckUseCase
+    private val decks: DeckUseCase,
+    private val database: MoyunDatabase
 ) {
     data class Outcome(
         val kpsReset: Int,
@@ -23,15 +26,16 @@ class ResetProgressUseCase(
         val answersCleared: Int
     )
 
-    suspend operator fun invoke(now: Long = System.currentTimeMillis()): Outcome {
-        val kps = learningDao.resetKpProgress()
-        val srs = learningDao.resetSrs()
-        val answers = gameDao.clearBattleAnswers()
-
-        // 卡组是「针对这批知识点的学习计划」，进度清零后留着它只会指着一堆 0% 的组，
-        // 跟着一起清（知识点本身不删，重建时照常能选到）。
-        runCatching { decks.clearAll() }
-
-        return Outcome(kpsReset = kps, srsReset = srs, answersCleared = answers)
+    suspend operator fun invoke(): Outcome = decks.exclusive {
+        database.withTransaction {
+            val kps = learningDao.resetKpProgress()
+            val srs = learningDao.resetSrs()
+            val answers = gameDao.clearBattleAnswers()
+            learningDao.clearAllManualWrong()
+            decks.clearAllLocked()
+            gameDao.clearSettlements()
+            gameDao.invalidateDraft()
+            Outcome(kps, srs, answers)
+        }
     }
 }

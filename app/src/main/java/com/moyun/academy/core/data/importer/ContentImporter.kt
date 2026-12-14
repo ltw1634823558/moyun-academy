@@ -31,7 +31,7 @@ class ContentImporter(private val dao: LearningDao) {
         // 都重跑一遍是白烧 CPU（旧实现正是这样）。这里先用正则取 package_id 做预判，
         // 权威校验仍在下面，取不到 id 时照常走完整校验。
         val cheapId = PACKAGE_ID_PATTERN.find(rawJson)?.groupValues?.getOrNull(1)
-        if (cheapId != null && dao.contentPackage(cheapId) != null) {
+        if (cheapId != null && alreadyImported(rawJson)) {
             return ImportResult.Skipped(cheapId)
         }
         val validated = ContentValidator().validate(rawJson)
@@ -50,7 +50,8 @@ class ContentImporter(private val dao: LearningDao) {
      */
     suspend fun alreadyImported(head: String): Boolean {
         val id = packageIdOf(head) ?: return false
-        return dao.contentPackage(id) != null
+        val version = CONTENT_VERSION.find(head)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        return (dao.contentPackage(id)?.contentVersion ?: -1) >= version
     }
 
     /** 导入已校验的包（便于单测与内建内容注入）。 */
@@ -58,7 +59,7 @@ class ContentImporter(private val dao: LearningDao) {
         pkg: ContentValidator.ValidatedPackage,
         now: Long = System.currentTimeMillis()
     ): ImportResult {
-        if (dao.contentPackage(pkg.packageId) != null) {
+        if ((dao.contentPackage(pkg.packageId)?.contentVersion ?: -1) >= pkg.contentVersion) {
             return ImportResult.Skipped(pkg.packageId)
         }
         // P27 补卡：目标 KP 必须已存在（本包定义的 KP 由下面正常路径写入，校验器已禁止补卡指向它们）
@@ -98,7 +99,7 @@ class ContentImporter(private val dao: LearningDao) {
         }
         val supplementStates = pkg.supplementCards.map { c -> newSrs(c.cardId, spreadIndexOf(c.cardId), now) }
         val record = ContentPackageEntity(
-            packageId = pkg.packageId, schemaVersion = pkg.schemaVersion,
+            packageId = pkg.packageId, schemaVersion = pkg.schemaVersion, contentVersion = pkg.contentVersion,
             importedAt = now,
             kpCount = pkg.kps.size,
             cardCount = pkg.cards.size + pkg.supplementCards.size
@@ -149,6 +150,7 @@ class ContentImporter(private val dao: LearningDao) {
         fun packageIdOf(head: String): String? = PACKAGE_ID_PATTERN.find(head)?.groupValues?.getOrNull(1)
 
         /** 只用于「已导入则跳过」的廉价预判；宽松匹配，取不到就走完整校验。 */
+        private val CONTENT_VERSION = Regex(""""content_version"\s*:\s*(\d+)""")
         private val PACKAGE_ID_PATTERN = Regex("\"package_id\"\\s*:\\s*\"([^\"]+)\"")
 
         /**

@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
 import javax.inject.Inject
 
 /** 掌握度分桶（G1）。 */
@@ -29,6 +30,7 @@ data class DomainMastery(val domain: Domain, val avgMastery: Float, val count: I
 
 data class StatsUiState(
     val loading: Boolean = true,
+    val error: String? = null,
     val sessionCount: Int = 0,
     val totalAnswered: Int = 0,
     val totalCorrect: Int = 0,
@@ -68,6 +70,8 @@ class StatsViewModel @Inject constructor(
     private val _ui = MutableStateFlow(StatsUiState())
     val ui: StateFlow<StatsUiState> = _ui.asStateFlow()
 
+    private var loadingJob: kotlinx.coroutines.Job? = null
+
     init {
         load()
         viewModelScope.launch { refresh.events.collect { load() } }
@@ -80,53 +84,61 @@ class StatsViewModel @Inject constructor(
     fun refresh() = load()
 
     fun load() {
-        viewModelScope.launch {
-            val kps = learningDao.allKps()
-            val answers = runCatching { gameDao.allAnswersOnce() }.getOrDefault(emptyList())
+        loadingJob?.cancel()
+        loadingJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
+            try {
+                val result = calculate()
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                _ui.value = result
+            } catch (e: android.database.SQLException) {
+                _ui.value = _ui.value.copy(loading = false, error = "统计读取失败 · ${e.message}")
+            }
+        }
+    }
 
-            // G1 掌握度分桶：0–20% / 20–40% / … / 80–100%
-            val buckets = listOf(
-                "0–20%" to (0f..0.2f),
-                "20–40%" to (0.2f..0.4f),
-                "40–60%" to (0.4f..0.6f),
-                "60–80%" to (0.6f..0.8f),
-                "80–100%" to (0.8f..1.0001f)
-            ).map { (label, range) ->
-                MasteryBucket(label, kps.count { it.mastery >= range.start && it.mastery < range.endInclusive })
+    private suspend fun calculate(): StatsUiState {
+        val kps = learningDao.allKps()
+        val answers = gameDao.history()
+        val start = java.time.LocalDate.now().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+        // G1 掌握度分桶：0–20% / 20–40% / … / 80–100%
+        val buckets = listOf(
+            "0–20%" to (0f..0.2f),
+            "20–40%" to (0.2f..0.4f),
+            "40–60%" to (0.4f..0.6f),
+            "60–80%" to (0.6f..0.8f),
+            "80–100%" to (0.8f..1.0001f)
+        ).map { (label, range) ->
+            MasteryBucket(label, kps.count { it.mastery >= range.start && it.mastery < range.endInclusive })
+        }
+
+        // G1 领域掌握度
+        val domainMastery = kps.groupBy { it.domainPath.take(2) }
+            .toList()
+            .sortedBy { (code, _) -> Domain.from(code).ordinal }
+            .filter { it.second.isNotEmpty() }
+            .map { (code, list) ->
+                DomainMastery(
+                    domain = Domain.from(code),
+                    avgMastery = list.map { it.mastery }.average().toFloat(),
+                    count = list.size
+                )
             }
 
-            // G1 领域掌握度
-            val domainMastery = kps.groupBy { it.domainPath.take(2) }
-                .toList()
-                .sortedBy { (code, _) -> Domain.from(code).ordinal }
-                .filter { it.second.isNotEmpty() }
-                .map { (code, list) ->
-                    DomainMastery(
-                        domain = Domain.from(code),
-                        avgMastery = list.map { it.mastery }.average().toFloat(),
-                        count = list.size
-                    )
-                }
-
-            _ui.value = StatsUiState(
-                loading = false,
-                sessionCount = runCatching { gameDao.sessionCount() }.getOrDefault(0),
-                totalAnswered = answers.size,
-                totalCorrect = answers.count { it.correct },
-                masteryBuckets = buckets,
-                domainMastery = domainMastery,
-                forecast = runCatching { getForecast() }.getOrNull(),
-                diagnosis = runCatching { getDiagnosis() }.getOrNull(),
-                habit = runCatching { getHabit() }.getOrNull(),
-                curve = runCatching { getCurve() }.getOrNull(),
-                heatmap = runCatching {
-                    com.moyun.academy.core.domain.StudyHeatmap.compute(answers.map { it.answeredAt })
-                }.getOrNull(),
-                dailyGoal = prefsStore.prefs.value.dailyGoal,
-                todayAnswered = answers.count {
-                    it.answeredAt >= java.time.LocalDate.now().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
-                }
-            )
-        }
+        return StatsUiState(
+            loading = false,
+            sessionCount = gameDao.sessionCount(),
+            totalAnswered = answers.size,
+            totalCorrect = answers.count { it.correct },
+            masteryBuckets = buckets,
+            domainMastery = domainMastery,
+            forecast = getForecast(),
+            diagnosis = getDiagnosis(answers, kps),
+            habit = getHabit(history = answers),
+            curve = getCurve(history = answers),
+            heatmap = com.moyun.academy.core.domain.StudyHeatmap.compute(answers.map { it.answeredAt }),
+            dailyGoal = prefsStore.prefs.value.dailyGoal,
+            todayAnswered = answers.count { it.answeredAt >= start }
+        )
     }
 }
