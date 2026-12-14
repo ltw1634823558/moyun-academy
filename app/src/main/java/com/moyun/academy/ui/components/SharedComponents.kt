@@ -43,10 +43,10 @@ import com.moyun.academy.ui.theme.tabular
 /** 内容块卡片：统一圆角与内边距。 */
 @Composable
 fun SectionCard(
+    modifier: Modifier = Modifier,
     title: String? = null,
     subtitle: String? = null,
     trailing: @Composable (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit
 ) {
     GlassSurface(tier = GlassTier.card, modifier = modifier) {

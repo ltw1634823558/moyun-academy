@@ -24,6 +24,15 @@ interface GameDao {
     @Query("SELECT * FROM battle_answers WHERE id > :after ORDER BY id LIMIT :limit")
     suspend fun page(after: Long, limit: Int): List<BattleAnswerEntity>
 
+    @Query("SELECT COUNT(*) FROM knowledge_points")
+    suspend fun pointCount(): Int
+
+    @Query("SELECT COUNT(*) FROM srs_states")
+    suspend fun scheduleCount(): Int
+
+    @Query("SELECT (SELECT COUNT(*) FROM session_draft WHERE snapshot IS NOT NULL) > 0")
+    suspend fun hasPendingDraft(): Boolean
+
     @Query("SELECT COUNT(*) FROM battle_answers")
     suspend fun answerCount(): Int
 

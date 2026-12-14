@@ -5,9 +5,9 @@
   <img alt="Kotlin" src="https://img.shields.io/badge/Kotlin-2.0.21-7F52FF?logo=kotlin&logoColor=white&style=flat-square">
   <img alt="Compose" src="https://img.shields.io/badge/Compose%20M3-BOM%202024.12-4285F4?logo=jetpackcompose&logoColor=white&style=flat-square">
   <img alt="Room" src="https://img.shields.io/badge/Room-v11-003B57?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/JVM%20tests-488%20passed-brightgreen?style=flat-square">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.2.2-blue?style=flat-square">
-  <img alt="License" src="https://img.shields.io/badge/license-All%20Rights%20Reserved-red?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/JVM%20tests-485%20passed-brightgreen?style=flat-square">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.3.0-blue?style=flat-square">
+  <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square">
 </p>
 
 **单机、离线、答题即复习的 Android 学习应用。** 把 1246 个知识点拆成 3738 张卡，按遗忘曲线安排每天该复习什么；答错自动进错题本，答对后推间隔。无账号、无云同步、无广告。
@@ -22,7 +22,7 @@
 ## 下载安装
 
 **最新安装包**：前往 [Releases](https://github.com/ltw1634823558/moyun-academy/releases/latest) 下载 `moyun-academy-<版本号>-release.apk`（正式签名，约 25 MB）。
-例如当前版本是 `0.2.2`，文件名就是 `moyun-academy-0.2.2-release.apk`。
+例如当前版本是 `0.3.0`，文件名就是 `moyun-academy-0.3.0-release.apk`。
 
 - 系统要求：**Android 8.0（API 26）及以上**
 - MIUI / HyperOS 设备建议用 `adb install --no-streaming` 安装
@@ -158,7 +158,7 @@ export PATH="$JAVA_HOME/bin:$PATH"
 ## 测试与质量
 
 ```bash
-./gradlew testDebugUnitTest        # 488 条 JVM 单测（44 个测试类）
+./gradlew testDebugUnitTest        # JVM 单元测试
 ./gradlew :app:lintDebug           # Android Lint
 ./gradlew assembleDebug            # 编译 + 打包
 
@@ -240,6 +240,6 @@ docs/                          讲义精写执行计划
 3. 提交前必须通过：`python tools/check_release.py`；
 4. 涉及数据库、判分、排期的改动，必须同时补 JVM 单测；涉及 UI 的改动请附真机截图。
 
-## 许可
+## 开源许可
 
-本项目未附带开源许可证文件，默认保留所有权利（All Rights Reserved）。如需对外分发或二次开发，请先与作者联系。
+原始应用代码、构建与测试工具、项目撰写的文档和学习材料采用 [Apache-2.0](LICENSE)。第三方文档、商标及其原始材料保留各自许可；项目只授予自己有权许可的内容。详见 [NOTICE](NOTICE) 和 [第三方来源说明](THIRD_PARTY_NOTICES.md)。APK 使用签名证书 SHA-256 `476b364714617b44cd01b78a663e7e0f3b130d34d9e96d702082c2dad1f9db97`，CI 会校验指纹并生成构建证明。

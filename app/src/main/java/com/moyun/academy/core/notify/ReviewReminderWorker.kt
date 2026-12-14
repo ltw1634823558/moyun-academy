@@ -67,14 +67,12 @@ class ReviewReminderWorker(
             return
         }
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            manager.createNotificationChannel(
-                NotificationChannel(
-                    ReminderScheduler.CHANNEL_ID, "每日复习提醒",
-                    NotificationManager.IMPORTANCE_DEFAULT
-                ).apply { description = "有到期卡片时提醒复习" }
-            )
-        }
+        manager.createNotificationChannel(
+            NotificationChannel(
+                ReminderScheduler.CHANNEL_ID, "每日复习提醒",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply { description = "有到期卡片时提醒复习" }
+        )
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }

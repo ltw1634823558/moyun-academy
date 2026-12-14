@@ -2,24 +2,6 @@ package com.moyun.academy.core.model
 
 import kotlinx.serialization.Serializable
 
-/**
- * core-model：纯 Kotlin 领域实体，禁止 import android.*（设计方案第 15 节）。
- * 所有游戏数值为可调设计值，集中放在 core-domain/BalanceConfig。
- */
-
-/** 稀有度，UR > SSR > SR > R（11A.1）。 */
-@Serializable
-enum class Rarity(val displayName: String) {
-    R("R"), SR("SR"), SSR("SSR"), UR("UR");
-
-    val rank: Int get() = when (this) {
-        R -> 0
-        SR -> 1
-        SSR -> 2
-        UR -> 3
-    }
-}
-
 /** 一级领域（8 个主干，第 4.1 节）。领域主色见 UI 主题 DomainColors。 */
 @Serializable
 enum class Domain(val code: String, val label: String) {
@@ -124,15 +106,5 @@ data class Card(
             "Card $cardId 代码实现题必须带判题用例"
         }
     }
-}
-
-/** 名士技能类型（8.4：单体高伤 / 群体 / 治疗 / 护盾 / 辅助）。 */
-@Serializable
-enum class SkillType {
-    SINGLE_TARGET,   // 单体高伤
-    AREA,            // 群体
-    HEAL,            // 治疗
-    SHIELD,          // 护盾
-    SUPPORT          // 辅助（加攻/加怒）
 }
 

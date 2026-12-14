@@ -557,7 +557,7 @@ fun FadeSlideIn(index: Int = 0, content: @Composable () -> Unit) {
         animationSpec = tween(motionMs(MMotion.standardMs), easing = LinearOutSlowInEasing),
         label = "slide-in"
     )
-    Box(Modifier.graphicsLayer { this.alpha = alpha }.offset(y = shift)) { content() }
+    Box(Modifier.graphicsLayer { this.alpha = alpha }.offset { androidx.compose.ui.unit.IntOffset(0, shift.roundToPx()) }) { content() }
 }
 
 /** 页头（详情页）：图形 + 标题 + 一行状态 + 2–3 个数据。 */

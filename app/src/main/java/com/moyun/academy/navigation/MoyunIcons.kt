@@ -3,7 +3,7 @@ package com.moyun.academy.navigation
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Assessment
-import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.ui.graphics.vector.ImageVector
 
@@ -14,7 +14,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
  * 改为标准 Material Icons 后不再维护自绘资源。
  */
 object MoyunIcons {
-    val Learn: ImageVector = Icons.Filled.MenuBook
+    val Learn: ImageVector = Icons.AutoMirrored.Filled.MenuBook
     /** 目录：树形结构图标，与「大目录 → 小目录 → 知识点」的层级语义一致。 */
     val Catalog: ImageVector = Icons.Filled.AccountTree
     val Stats: ImageVector = Icons.Filled.Assessment

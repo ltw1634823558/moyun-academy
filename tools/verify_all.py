@@ -18,6 +18,9 @@
 from __future__ import annotations
 
 import json
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import subprocess
@@ -81,6 +84,10 @@ def run_sql(code: str) -> tuple[bool, str]:
                     else:
                         return False, f"第 {stmt_no} 条语句非预期失败：{type(e).__name__}: {e}"
             buf = []
+        if any(line.strip() and not line.lstrip().startswith("--") for line in buf):
+            return False, "SQL 末尾有未执行的语句"
+        if not stmt_no:
+            return True, "无完整语句，跳过"
         return True, f"sqlite3 逐语句通过（成功 {ok}，预期报错 {expected}）"
     finally:
         con.close()
@@ -95,6 +102,13 @@ def run_code(lang: str, code: str, allow_fail: bool = False) -> tuple[bool, str]
         return True, "跳过"
     tmp = tempfile.mkdtemp(prefix="lverify_")
     try:
+        for item in ("tools/merge_lessons.py", "app/src/main/assets/config/kp_content.json"):
+            if item in code and (ROOT / item).is_file():
+                dest = Path(tmp) / item
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / item, dest)
+        child_env = {**os.environ, "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp,
+                     "HOME": tmp, "PYTHONIOENCODING": "utf-8"}
         if kind == "py":
             p = os.path.join(tmp, "s.py")
             Path(p).write_text(code, encoding="utf-8")
@@ -103,14 +117,14 @@ def run_code(lang: str, code: str, allow_fail: bool = False) -> tuple[bool, str]
             # 不是讲义代码本身跑不起来（真控制台上 Python 走 WriteConsoleW 不受影响）。
             cp = subprocess.run([sys.executable, p], capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=120, cwd=tmp,
-                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+                                env=child_env)
         elif kind == "node":
             if not shutil.which('node'):
                 return False, '未找到 Node.js，请检查 PATH'
             p = os.path.join(tmp, "s.js")
             Path(p).write_text(code, encoding="utf-8")
             cp = subprocess.run(["node", p], capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=120, cwd=tmp)
+                                encoding="utf-8", errors="replace", timeout=120, cwd=tmp, env=child_env)
         elif kind == "java":
             if not JAVA:
                 return False, '未找到 Java，请设置 JAVA_HOME 或 PATH'
@@ -123,21 +137,23 @@ def run_code(lang: str, code: str, allow_fail: bool = False) -> tuple[bool, str]
             cp = subprocess.run(
                 [JAVA, "-Dstdout.encoding=UTF-8", "-Dfile.encoding=UTF-8", src],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=180, cwd=tmp)
+                timeout=180, cwd=tmp, env=child_env)
         else:
             return True, "跳过"
         ok = cp.returncode == 0
         if ok or allow_fail:
             return True, f"exit={cp.returncode}" + ("（C 类放行）" if not ok else "")
         tail = (cp.stderr or cp.stdout or "").strip().splitlines()
-        return False, f"exit={cp.returncode} | " + (tail[-1][:160] if tail else "")
+        return False, f"exit={cp.returncode} | " + (' '.join(tail[:4])[:200] if tail else "")
+    except OSError as exc:
+        return False, f'运行器错误 {exc}'
     except subprocess.TimeoutExpired:
         return False, "超时（脚本可能挂起或需要交互输入）"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def check_one(path: Path, allow_fail: bool) -> list[str]:
+def check_one(path: Path, allow_fail: bool, counts: Counter, run: bool = True) -> list[str]:
     probs: list[str] = []
     try:
         d = json.loads(path.read_text(encoding="utf-8"))
@@ -181,7 +197,18 @@ def check_one(path: Path, allow_fail: bool) -> list[str]:
             # 教学演示的「故意报错」：块内声明 => ERROR 时按预期失败放行
             # （与 SQL 的约定一致，2026-11-30 扩展到 python / js / java）
             declared_err = ("=> ERROR" in code) or ("=>ERROR" in code) or ("=> 报错" in code)
+            if not run:
+                counts["结构检查"] += 1
+                continue
             ok, msg = run_code(lang, code, allow_fail or declared_err)
+            if not ok:
+                counts["失败"] += 1
+            elif "跳过" in msg:
+                counts["跳过 " + lang] += 1
+            elif msg.startswith("exit=") and not msg.startswith("exit=0"):
+                counts["教学报错或手动放行"] += 1
+            else:
+                counts["执行成功 " + lang] += 1
             if not ok:
                 probs.append(f"第 {i} 节实跑失败：{msg}")
     if total < 900:
@@ -190,31 +217,42 @@ def check_one(path: Path, allow_fail: bool) -> list[str]:
 
 
 def main() -> int:
-    args = [a for a in sys.argv[1:] if a != "--all"]
-    allow = False
-    if "--allow-fail" in args:
-        args.remove("--allow-fail")
-        allow = True
-    files = sorted(LESSON_DIR.glob("*.json"))
-    if args and not any(a == "--all" for a in sys.argv[1:]):
-        files = [f for f in files if any(f.stem.startswith(p) for p in args)]
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--all', action='store_true')
+    parser.add_argument('--allow-fail', action='store_true')
+    parser.add_argument('--structure-only', action='store_true')
+    parser.add_argument('--jobs', type=int, default=1, choices=range(1, 9))
+    parser.add_argument('prefix', nargs='*')
+    args = parser.parse_args()
+    if args.allow_fail and (args.all or not args.prefix):
+        parser.error("仅允许对指定篇目放行")
+    if not args.structure_only:
+        missing = [name for name, ok in [('java', JAVA), ('node', shutil.which('node'))] if not ok]
+        if missing:
+            parser.error("缺少运行器 " + ", ".join(missing))
+    files = [f for f in sorted(LESSON_DIR.glob("*.json"))
+             if args.all or not args.prefix or f.stem.startswith(tuple(args.prefix))]
     if not files:
         print("没有匹配的讲义文件")
         return 1
+
+    def check(f):
+        counts = Counter()
+        return f.stem, check_one(f, args.allow_fail, counts, not args.structure_only), counts
+
+    total = Counter()
     bad = 0
-    for f in files:
-        probs = check_one(f, allow)
-        if probs:
-            bad += 1
-            print(f"✗ {f.stem}")
-            for p in probs:
-                print(f"    {p}")
-        else:
-            d = json.loads(f.read_text(encoding="utf-8"))
-            tot = sum(len(s.get("body") or "") for s in d["sections"])
-            print(f"✓ {f.stem}  节={len(d['sections'])} 合计={tot}")
-    print(f"\n核验 {len(files)} 篇：通过 {len(files) - bad} / 不合格 {bad}")
-    return 0 if bad == 0 else 1
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for index, (name, probs, counts) in enumerate(pool.map(check, files), 1):
+            total.update(counts)
+            if probs:
+                bad += 1
+                print(f"✗ {name} " + " / ".join(probs), flush=True)
+            if index % 100 == 0:
+                print(f"已核验 {index}/{len(files)}", flush=True)
+    print(f"核验 {len(files)} 篇，通过 {len(files) - bad}，不合格 {bad}")
+    print(json.dumps(total, ensure_ascii=False, sort_keys=True))
+    return int(bad > 0)
 
 
 if __name__ == "__main__":

@@ -38,8 +38,8 @@ import kotlinx.coroutines.delay
 @Composable
 fun StepVisualizer(
     spec: VisualSpec,
-    reduceMotion: Boolean = false,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    reduceMotion: Boolean = false
 ) {
     if (!spec.usable) return
 

@@ -32,6 +32,8 @@ import com.moyun.academy.core.data.room.entity.UserProfileEntity
  * 版本 v8 → v9：纯删除表，不新增列。升级时把这 16 张游戏表 DROP 掉，
  * 学习数据（知识点掌握度、卡、SRS 排期、卡组、作答记录）完整保留。
  */
+const val DATABASE_VERSION = 11
+
 @Database(
     entities = [
         KnowledgePointEntity::class, KpPrereqEntity::class, CardEntity::class,
@@ -41,7 +43,7 @@ import com.moyun.academy.core.data.room.entity.UserProfileEntity
         ContentPackageEntity::class,
         UserProfileEntity::class
     ],
-    version = 11,
+    version = DATABASE_VERSION,
     exportSchema = true
 )
 abstract class MoyunDatabase : RoomDatabase() {

@@ -21,7 +21,7 @@
 
 ## release 签名（可选）
 
-仓库不含任何签名材料。若要构建 release 包，本地新建 `keystore.properties`：
+若需在可信本机单独签名 Release，请在已忽略的本机路径配置 `keystore.properties`：
 
 ```properties
 storeFile=keystore/your-release.jks
@@ -31,7 +31,7 @@ keyPassword=******
 ```
 
 `keystore/`、`*.jks`、`keystore.properties` 均在 `.gitignore` 中，**切勿提交**。
-缺少该文件时 release 构建会退回未签名模式，不影响日常开发。
+缺少该文件时本地 Release APK 为未签名包。正式 GitHub Release 使用独立签名任务和 Actions Secrets。签名任务不 checkout 源码，也不运行仓库脚本。
 
 ## 内容与工具
 
@@ -45,22 +45,22 @@ keyPassword=******
 
 ## 发布新版本
 
-版本号在 `app/build.gradle.kts` 的 `versionName` / `versionCode`，当前 `0.2.2`。
+版本号在 `app/build.gradle.kts` 的 `versionName` / `versionCode`，当前 `0.3.0`。
 
-**命名约定**：版本号只写语义化版本（`0.1.0`、`0.2.1`），**不要加 `-P0`、`-beta` 之类的阶段后缀**——tag、Release 标题、APK 文件名全部跟它走。发布流程：
+**命名约定**：版本号使用 `0.3.0` 这类语义化格式。tag、Release 与 APK 同版本。公开发布由 `.github/workflows/release.yml` 执行测试、签名、SHA-256 校验、构建证明，并在不可变 Release 中发布。
 
 1. **更新版本号**：改 `versionName` 与 `versionCode`（versionCode 必须递增）；
 2. **核对 README**：徽章区的 `version` 与 `Tests` 数要与实际一致；
 3. **构建与验证**：
 
    ```bash
-   python tools/check_release.py --release --base v0.1.0
+   python tools/check_release.py --release --base v0.2.2
    ./gradlew connectedDebugAndroidTest
    ```
 
    `distReleaseApk` 会调用 `assembleRelease`，把产物复制成
    `dist/moyun-academy-<versionName>-release.apk`——文件名由 `versionName` 自动生成，
-   **不要手工重命名**。版本 `0.2.1` 得到的就是 `moyun-academy-0.2.1-release.apk`。
+   **不要手工重命名**。版本 `0.3.0` 得到的就是 `moyun-academy-0.3.0-release.apk`。
 
    发布前用上次发布的 tag 作为 `--base`，记录测试结果、APK SHA-256、签名验证、全新安装和旧版本覆盖升级结果。核对未解决的数据一致性问题与处理结论。内容改动必须保留原始卡片编号，手工抽检修改的题目与讲义。图解、讲义以 tools 下源文件为准。
 
@@ -82,6 +82,12 @@ keyPassword=******
    > 上传约 25 MB 的 APK 在国内网络可能需要数分钟；超时可改用后台执行或分步 `gh release create` + `gh release upload`。
 
 6. **更新 README「下载安装」章节**：该章节链接固定指向 `releases/latest`，通常无需改动；只有版本号明确写进文案时才需要同步。
+
+### 开源与签名
+
+- 原创代码和项目撰写内容按 Apache-2.0 授权。提交者需拥有所提交代码、示例、文字和图像的许可权，并记录外部来源。
+- 不要提交 keystore、密码、用户备份或本地构建产物。CI 签名密钥仅保存在 Actions Secrets。
+- Release workflow 固定校验证书 SHA-256 `476b364714617b44cd01b78a663e7e0f3b130d34d9e96d702082c2dad1f9db97` 并生成 provenance attestation。
 
 ### 注意
 

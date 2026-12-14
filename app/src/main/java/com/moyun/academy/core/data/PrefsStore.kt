@@ -1,6 +1,7 @@
 package com.moyun.academy.core.data
 
 import android.content.Context
+import androidx.core.content.edit
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -58,39 +59,39 @@ class PrefsStore @Inject constructor(@ApplicationContext context: Context) {
 
     fun setFontScale(scale: Float) {
         val v = scale.coerceIn(0.8f, 1.5f)
-        sp.edit().putFloat(KEY_FONT_SCALE, v).apply()
+        sp.edit { putFloat(KEY_FONT_SCALE, v) }
         _prefs.value = _prefs.value.copy(fontScale = v)
     }
 
     fun setReduceMotion(enabled: Boolean) {
-        sp.edit().putBoolean(KEY_REDUCE_MOTION, enabled).apply()
+        sp.edit { putBoolean(KEY_REDUCE_MOTION, enabled) }
         _prefs.value = _prefs.value.copy(reduceMotion = enabled)
     }
 
     fun setHighContrast(enabled: Boolean) {
-        sp.edit().putBoolean(KEY_HIGH_CONTRAST, enabled).apply()
+        sp.edit { putBoolean(KEY_HIGH_CONTRAST, enabled) }
         _prefs.value = _prefs.value.copy(highContrast = enabled)
     }
 
     fun setThemeMode(mode: ThemeMode) {
-        sp.edit().putString(KEY_THEME_MODE, mode.name).apply()
+        sp.edit { putString(KEY_THEME_MODE, mode.name) }
         _prefs.value = _prefs.value.copy(themeMode = mode)
     }
 
     fun setReminderEnabled(enabled: Boolean) {
-        sp.edit().putBoolean(KEY_REMINDER, enabled).apply()
+        sp.edit { putBoolean(KEY_REMINDER, enabled) }
         _prefs.value = _prefs.value.copy(reminderEnabled = enabled)
     }
 
     fun setReminderHour(hour: Int) {
         val h = hour.coerceIn(0, 23)
-        sp.edit().putInt(KEY_REMINDER_HOUR, h).apply()
+        sp.edit { putInt(KEY_REMINDER_HOUR, h) }
         _prefs.value = _prefs.value.copy(reminderHour = h)
     }
 
     fun setDailyGoal(goal: Int) {
         val g = goal.coerceIn(0, 500)
-        sp.edit().putInt(KEY_DAILY_GOAL, g).apply()
+        sp.edit { putInt(KEY_DAILY_GOAL, g) }
         _prefs.value = _prefs.value.copy(dailyGoal = g)
     }
 

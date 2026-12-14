@@ -83,6 +83,7 @@ import javax.inject.Inject
 
 data class SettingsUiState(
     val prefs: AppPrefs = AppPrefs(),
+    val summary: com.moyun.academy.core.usecase.DiagnosticSummary? = null,
     val message: String? = null,
     val busy: Boolean = false,
     /** 待确认的恢复预览：非 null 时界面弹确认框，确认后才真正写库。 */
@@ -100,6 +101,7 @@ class SettingsViewModel @Inject constructor(
     private val retryBootstrap: com.moyun.academy.core.usecase.BootstrapUseCase,
     private val refresh: DataRefreshSignal,
     private val backup: BackupUseCase,
+    private val diagnostics: com.moyun.academy.core.usecase.LocalDiagnostics,
     private val reminder: ReminderScheduler
 ) : ViewModel() {
 
@@ -109,6 +111,32 @@ class SettingsViewModel @Inject constructor(
     init {
         viewModelScope.launch {
             prefsStore.prefs.collect { p -> _ui.value = _ui.value.copy(prefs = p) }
+        }
+    }
+
+    fun refreshSummary() {
+        viewModelScope.launch {
+            try {
+                val summary = diagnostics.read()
+                _ui.value = _ui.value.copy(summary = summary)
+            } catch (e: android.database.SQLException) {
+                _ui.value = _ui.value.copy(message = "诊断读取失败 · ${e.message}")
+            }
+        }
+    }
+
+    fun exportSummary(uri: Uri) {
+        viewModelScope.launch {
+            try {
+                diagnostics.write(uri)
+                _ui.value = _ui.value.copy(message = "已导出诊断摘要")
+            } catch (e: java.io.IOException) {
+                _ui.value = _ui.value.copy(message = "导出诊断摘要失败 · ${e.message}")
+            } catch (e: android.database.SQLException) {
+                _ui.value = _ui.value.copy(message = "诊断读取失败 · ${e.message}")
+            } catch (e: SecurityException) {
+                _ui.value = _ui.value.copy(message = "无法写入所选位置")
+            }
         }
     }
 
@@ -182,6 +210,7 @@ class SettingsViewModel @Inject constructor(
             _ui.value = _ui.value.copy(busy = true)
             backup.exportTo(uri, name)
                 .onSuccess { r ->
+                    diagnostics.exported(System.currentTimeMillis())
                     _ui.value = _ui.value.copy(
                         busy = false,
                         message = "已导出 ${r.fileName}（${"%.0f".format(r.bytes / 1024.0)} KB）"
@@ -270,6 +299,12 @@ fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
         }
     }
 
+    val diagnosticLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri -> uri?.let(vm::exportSummary) }
+    androidx.compose.runtime.LaunchedEffect(ready, failures, ui.busy) {
+        if (ready && !ui.busy) vm.refreshSummary()
+    }
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri -> if (uri != null) vm.exportTo(uri, pendingExportName) }
@@ -503,8 +538,23 @@ fun SettingsScreen(vm: SettingsViewModel = hiltViewModel()) {
         SectionHeader("本机诊断")
         GlassSurface(tier = GlassTier.card) {
             Column(Modifier.padding(MSpace.lg.dp)) {
-                val count = com.moyun.academy.core.usecase.BootstrapUseCase.SHIPPED_PACKAGES.size
-                Text("数据库 v11 · " + if (ready) "内容包 ${count - failures.size}/$count" else "题库导入中…")
+                val summary = ui.summary
+                if (summary == null) Text("正在读取题库…") else {
+                    Text("应用 ${summary.appVersion} · 数据库 v${summary.databaseVersion} · ${summary.license}")
+                    Text("正式版签名证书 SHA-256")
+                    Text(summary.signingCertSha256, style = MaterialTheme.typography.labelSmall)
+                    Text("内容包 ${summary.packages}/${summary.expected} · ${summary.points} 个知识点 · ${summary.cards} 张卡")
+                    Text("${summary.schedules} 条排期 · ${summary.answers} 条作答 · " +
+                        if (summary.pendingDraft) "有未提交草稿" else "无未提交草稿")
+                    val last = summary.lastBackupAt?.let {
+                        java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US).format(java.util.Date(it))
+                    } ?: "暂无记录"
+                    Text("最近一次成功导出 · $last")
+                    TextButton(onClick = { diagnosticLauncher.launch("moyun-diagnostics.json") }) {
+                        Text("导出诊断摘要")
+                    }
+                    Text("只导出版本、计数和状态，不含题目或作答内容。", style = MaterialTheme.typography.bodySmall)
+                }
                 failures.forEach { Text(it, color = MaterialTheme.colorScheme.error) }
                 if (failures.isNotEmpty()) {
                     TextButton(onClick = vm::retryImport) { Text("重试导入") }

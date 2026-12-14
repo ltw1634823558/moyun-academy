@@ -15,6 +15,7 @@ import com.moyun.academy.core.domain.SrsScheduler
 import com.moyun.academy.core.model.AnswerLog
 import com.moyun.academy.core.model.StudySession
 import com.moyun.academy.core.usecase.*
+import kotlinx.serialization.json.encodeToStream
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import org.junit.*
@@ -185,6 +186,47 @@ class LearningDatabaseTest {
         }
         android.util.Log.i("MoyunBenchmark", "100000 answers, read + diagnosis + habit + curve = $ms ms")
         Unit
+    }
+
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @Test fun oversizedLegacyJsonCanBePreviewedWithoutBufferLimit() = runBlocking {
+        session()
+        val card = l.allCards().first()
+        val payload = backup.buildPayload(1).copy(version = 3, answers = List(55_000) { i ->
+            BackupUseCase.AnswerSnapshot("legacy-${i}-" + "x".repeat(900), card.cardId,
+                i % 2 == 0, 1000, 3, 1700000000000L + i)
+        })
+        val file = java.io.File.createTempFile("legacy-large", ".json", context.cacheDir)
+        try {
+            file.outputStream().use { BackupUseCase.json.encodeToStream(payload, it) }
+            assertTrue(file.length() > BackupUseCase.MAX_BACKUP_BYTES)
+            assertEquals(55_000, backup.previewFile(file).answerCount)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test fun diagnosticsContainOnlyUsefulLocalCounts() = runBlocking {
+        val bootstrap = com.moyun.academy.core.data.BootstrapState().apply {
+            markReady(listOf("sample.json · storage issue"))
+        }
+        val diagnostics = LocalDiagnostics(context, l, g, bootstrap)
+        diagnostics.exported(1234L)
+        val summary = diagnostics.read()
+        assertEquals(11, summary.databaseVersion)
+        assertEquals(1, summary.failedPackages.size)
+        assertEquals(1234L, summary.lastBackupAt ?: -1L)
+        val destination = java.io.File.createTempFile("summary", ".json", context.cacheDir)
+        val encoded = try {
+            diagnostics.write(android.net.Uri.fromFile(destination))
+            destination.readText()
+        } finally {
+            destination.delete()
+        }
+        assertEquals(summary, kotlinx.serialization.json.Json.decodeFromString<DiagnosticSummary>(encoded))
+        listOf("deviceId", "androidId", "question", "answerText", "path", "token").forEach {
+            assertFalse(encoded.contains(it))
+        }
     }
 
     @Test fun compactDraftSurvivesRoundTripWithoutQuestionText() = runBlocking {

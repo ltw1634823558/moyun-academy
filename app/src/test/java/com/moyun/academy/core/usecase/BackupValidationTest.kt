@@ -47,6 +47,13 @@ class BackupValidationTest {
         }
     }
 
+    @Test fun identityMetadataUsesCardOwnerRatherThanContentRevision() {
+        val data = base.copy(contentVersions = mapOf("pack" to 2), cardOwners = owners)
+        assertEquals(base.srs, BackupValidation.plan(data, owners, owners.values.toSet()).payload.srs)
+        val unknown = data.copy(cardOwners = emptyMap())
+        assertTrue(runCatching { BackupValidation.plan(unknown, owners, owners.values.toSet()) }.isFailure)
+    }
+
     @Test fun legacyAndOwnerMismatchCannotAssignProgressToOtherQuestions() {
         val local = owners.values.toSet()
         val mapped = BackupValidation.plan(base.copy(version = 1), owners, local, mapOf("a" to "b"))

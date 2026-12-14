@@ -22,6 +22,9 @@ internal object BackupValidation {
         legacy: Map<String, String> = emptyMap(),
         knownLegacy: Boolean = true
     ): RestorePlan {
+        require(data.version < 3 || data.cardOwners.isNotEmpty() ||
+            (data.srs.isEmpty() && data.answers.isEmpty() && data.manualWrong.isNullOrEmpty() &&
+                data.decks.orEmpty().all { it.cardIds.isEmpty() })) { "备份缺少题目身份信息" }
         require(data.version in 1..4) { "不支持的备份版本" }
         require(localIds.isNotEmpty() && owners.isNotEmpty()) { "请等待题库初始化完成" }
         require(data.kps.isNotEmpty()) { "备份没有知识点记录" }

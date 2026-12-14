@@ -59,8 +59,8 @@ import kotlinx.coroutines.delay
 @Composable
 fun CodeBlock(
     code: String,
-    language: String = "",
     modifier: Modifier = Modifier,
+    language: String = "",
     /** 超过这个行数默认折叠 */
     collapseAfter: Int = 24
 ) {

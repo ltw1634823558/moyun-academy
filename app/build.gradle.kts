@@ -12,8 +12,9 @@ plugins {
 
 // release 签名：有 keystore.properties 就启用，没有则退回未签名（不阻断日常开发）
 val keystorePropsFile = rootProject.file("keystore.properties")
+val useLocalReleaseSigning = providers.gradleProperty("useLocalReleaseSigning").orElse("true").get().toBoolean()
 val keystoreProps = Properties().apply {
-    if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { load(it) }
+    if (keystorePropsFile.exists() && useLocalReleaseSigning) keystorePropsFile.inputStream().use { load(it) }
 }
 
 android {
@@ -24,8 +25,12 @@ android {
         applicationId = "com.moyun.academy"
         minSdk = 26          // 第 14 节 / Q5：minSdk 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.2.2"
+        versionCode = 4
+        versionName = "0.3.0"
+        val releaseFingerprint = rootProject.file("signing/release-cert.sha256").readText().trim()
+        require(releaseFingerprint.matches(Regex("[0-9a-f]{64}"))) { "Invalid release certificate SHA-256" }
+        buildConfigField("String", "RELEASE_CERT_SHA256", "\"$releaseFingerprint\"")
+        buildConfigField("String", "PROJECT_LICENSE", "\"Apache-2.0\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
@@ -33,7 +38,7 @@ android {
     }
 
     signingConfigs {
-        if (keystorePropsFile.exists()) {
+        if (keystorePropsFile.exists() && useLocalReleaseSigning) {
             create("release") {
                 storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
                 storePassword = keystoreProps.getProperty("storePassword")
@@ -50,7 +55,7 @@ android {
         }
         release {
             isMinifyEnabled = false
-            if (keystorePropsFile.exists()) {
+            if (keystorePropsFile.exists() && useLocalReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
             proguardFiles(
@@ -71,6 +76,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     // Room：导出 schema 到源码目录，便于迁移审计与测试（第 16.4 节）
@@ -133,11 +139,6 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.core)
 
-    // P2-7 core-ai：与 LiteLLM / OpenAI 兼容网关通信（设计第 13.5 节指定 Ktor）
-    implementation(libs.ktor.client.core)
-    implementation(libs.ktor.client.okhttp)
-    implementation(libs.ktor.client.content.negotiation)
-    implementation(libs.ktor.serialization.json)
 
     // 每日复习提醒（WorkManager）
     implementation(libs.androidx.work.runtime)
@@ -149,7 +150,6 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.truth)
     testImplementation(libs.kotlinx.coroutines.core)
-    testImplementation(libs.ktor.client.mock)
 
     // 迁移测试（P3）：v1 schema 建库 → 跑 Migration → 校验 schema 与索引
     androidTestImplementation(libs.androidx.test.ext.junit)
@@ -165,6 +165,22 @@ dependencies {
  * testDebugUnitTest 重新执行（会被判定 UP-TO-DATE），导致「改了内容但测试还是旧结果」。
  * 这里把 assets 声明为输入，任何内容包改动都会触发重跑——这是内容闸门可信的前提。
  */
+tasks.register("writeReleaseRuntimeCoordinates") {
+    doLast {
+        val artifacts = configurations.getByName("releaseRuntimeClasspath")
+            .resolvedConfiguration.resolvedArtifacts
+        val coordinates = artifacts.map {
+            val id = it.moduleVersion.id
+            listOf(id.group, id.name, id.version).joinToString("\t")
+        }.distinct().sorted()
+        val report = layout.buildDirectory.file("release-runtime-coordinates.txt").get().asFile
+        report.parentFile.mkdirs()
+        report.writeText(
+            coordinates.joinToString("\n", postfix = "\n")
+        )
+    }
+}
+
 tasks.withType<Test>().configureEach {
     // 内容包：ContentValidator / ShippedContentTest / ContentLibraryGateTest 直接读这些 JSON
     inputs.dir(layout.projectDirectory.dir("src/main/assets"))
