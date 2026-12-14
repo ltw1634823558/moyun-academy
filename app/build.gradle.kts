@@ -25,7 +25,7 @@ android {
         minSdk = 26          // 第 14 节 / Q5：minSdk 26
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.0-P0"
+        versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
@@ -92,6 +92,21 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+}
+
+
+// 发布包命名统一为 moyun-academy-<versionName>-release.apk（不带阶段后缀），
+// 供 GitHub Release 上传。./gradlew distReleaseApk 构建并复制产物到 dist/。
+// versionName 改了输出名跟着变，无需手动改名。
+val distDir = rootProject.file("dist")
+
+tasks.register<Copy>("distReleaseApk") {
+    group = "distribution"
+    description = "构建 release 并复制 APK 到 dist/，命名为 moyun-academy-<版本>-release.apk"
+    from("$buildDir/outputs/apk/release/app-release.apk")
+    into(distDir)
+    rename { "moyun-academy-${android.defaultConfig.versionName}-release.apk" }
+    dependsOn("assembleRelease")
 }
 
 dependencies {

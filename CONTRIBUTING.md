@@ -45,18 +45,22 @@ keyPassword=******
 
 ## 发布新版本
 
-版本号在 `app/build.gradle.kts` 的 `versionName` / `versionCode`，当前 `0.1.0-P0`。发布流程：
+版本号在 `app/build.gradle.kts` 的 `versionName` / `versionCode`，当前 `0.1.0`。
+
+**命名约定**：版本号只写语义化版本（`0.1.0`、`0.2.1`），**不要加 `-P0`、`-beta` 之类的阶段后缀**——tag、Release 标题、APK 文件名全部跟它走。发布流程：
 
 1. **更新版本号**：改 `versionName` 与 `versionCode`（versionCode 必须递增）；
 2. **核对 README**：徽章区的 `version` 与 `Tests` 数要与实际一致；
 3. **构建与验证**：
 
    ```bash
-   ./gradlew assembleRelease          # 正式签名包（需 keystore.properties）
    ./gradlew testDebugUnitTest        # 全部通过
+   ./gradlew distReleaseApk           # 构建并复制到 dist/（需 keystore.properties）
    ```
 
-   输出位于 `app/build/outputs/apk/release/app-release.apk`。
+   `distReleaseApk` 会调用 `assembleRelease`，把产物复制成
+   `dist/moyun-academy-<versionName>-release.apk`——文件名由 `versionName` 自动生成，
+   **不要手工重命名**。版本 `0.1.0` 得到的就是 `moyun-academy-0.1.0-release.apk`。
 
 4. **提交并打 tag**：
 
@@ -69,7 +73,7 @@ keyPassword=******
 5. **创建 GitHub Release 并上传 APK**（需要 [gh CLI](https://cli.github.com/) 已登录）：
 
    ```bash
-   gh release create v<版本号> app/build/outputs/apk/release/app-release.apk \
+   gh release create v<版本号> dist/moyun-academy-<版本号>-release.apk \
      --title "v<版本号>" --notes "更新内容……"
    ```
 
@@ -79,6 +83,6 @@ keyPassword=******
 
 ### 注意
 
-- tag 名格式 `v<versionName>`，与 `versionName` 保持一致（如 `0.1.0-P0` → `v0.1.0-P0`）；
+- tag 名格式 `v<versionName>`，与 `versionName` 保持一致（如 `0.1.0` → `v0.1.0`）；
 - **不要提交 `dist/` 下的 APK 到 Git**（`.gitignore` 已排除），安装包只放 Release；
 - Release 附件名保持 `moyun-academy-<versionName>-release.apk`，方便下载者识别。
