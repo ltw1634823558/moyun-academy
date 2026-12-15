@@ -32,7 +32,6 @@ import kotlin.coroutines.resume
  */
 class WebViewCodeJudge(private val appContext: Context) : CodeJudge {
 
-    @SuppressLint("SetJavaScriptEnabled")
     override suspend fun judge(
         code: String,
         entry: String,
@@ -77,6 +76,8 @@ class WebViewCodeJudge(private val appContext: Context) : CodeJudge {
         }
     }
 
+    // 仅在本地空白页执行判题脚本。禁止网络、文件和内容访问，不注册原生桥。
+    @SuppressLint("SetJavaScriptEnabled")
     private fun createSandbox(): WebView {
         // WebView 需要一个带主题的 Context；用 Application Context 包装即可，无需依赖 Activity
         val themed = ContextThemeWrapper(appContext, android.R.style.Theme_DeviceDefault)

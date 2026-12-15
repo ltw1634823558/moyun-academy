@@ -45,31 +45,33 @@ keyPassword=******
 
 ## 发布新版本
 
-版本号在 `app/build.gradle.kts` 的 `versionName` / `versionCode`，当前 `0.3.1`。
+版本号在 `app/build.gradle.kts` 的 `versionName` / `versionCode`，当前 `0.3.2`。
 
-**命名约定**：版本号使用 `0.3.1` 这类语义化格式。tag、Release 与 APK 同版本。公开发布由 `.github/workflows/release.yml` 执行测试、签名、SHA-256 校验、构建证明，并在仓库启用的不可变 Release 机制下发布。
+**命名约定**：版本号使用 `0.3.2` 这类语义化格式。tag、Release 与 APK 同版本。公开发布由 `.github/workflows/release.yml` 执行测试、签名、SHA-256 校验、构建证明，并在仓库启用的不可变 Release 机制下发布。
 
 1. **更新版本号**：改 `versionName` 与 `versionCode`（versionCode 必须递增）；
 2. **核对 README**：徽章区的 `version` 与 `Tests` 数要与实际一致；
 3. **构建与验证**：
 
    ```bash
-   python tools/check_release.py --base v0.3.0
+   python tools/check_release.py --base v0.3.1
    ./gradlew connectedDebugAndroidTest
    ```
 
    `distReleaseApk` 会调用 `assembleRelease`，把产物复制成
    `dist/moyun-academy-<versionName>-release.apk`——文件名由 `versionName` 自动生成，
-   **不要手工重命名**。版本 `0.3.1` 得到的就是 `moyun-academy-0.3.1-release.apk`。
+   **不要手工重命名**。版本 `0.3.2` 得到的就是 `moyun-academy-0.3.2-release.apk`。
 
    发布前用上次发布的 tag 作为 `--base`，记录测试结果、APK SHA-256、签名验证、全新安装和旧版本覆盖升级结果。核对未解决的数据一致性问题与处理结论。内容改动必须保留原始卡片编号，手工抽检修改的题目与讲义。图解、讲义以 tools 下源文件为准。
 
-4. **提交并推送 tag**：
+4. **合并 PR 后发布**
+
+   main 要求通过 PR 合并。单人维护期间无需其他人批准，合并前必须解决讨论并通过 `required`。它汇总 Android 构建、API 35 模拟器测试及所有讲义分组。合并后等待 main 的 Verify 在同一提交成功，再打标签。依赖升级按[维护记录](docs/lint.md)分组验收。
 
    ```bash
-   git add -A && git commit -m "chore(release): v<版本号>"
-   git tag -a v<版本号> -m "v<版本号> 说明"
-   git push origin main v<版本号>
+   git fetch origin main
+   git tag -a v0.3.2 origin/main -m "v0.3.2"
+   git push origin refs/tags/v0.3.2
    ```
 
 5. **等待 CI 发布**：
@@ -81,7 +83,7 @@ keyPassword=******
 6. **核验发布产物**：
 
    ```bash
-   version=0.3.1
+   version=0.3.2
    gh release view v$version --json isImmutable,assets
    gh release download v$version -p 'moyun-academy-*-release.apk' -p SHA256SUMS
    sha256sum -c SHA256SUMS

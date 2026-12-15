@@ -11,8 +11,7 @@
 输出：
   app/src/main/res/mipmap-*/ic_launcher_background.png
   app/src/main/res/mipmap-*/ic_launcher_foreground.png
-  app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml / ic_launcher_round.xml
-  app/src/main/res/mipmap-anydpi-v33/ic_launcher.xml / ic_launcher_round.xml（带 monochrome）
+  app/src/main/res/mipmap-anydpi/ic_launcher.xml / ic_launcher_round.xml（带 monochrome）
   app/src/main/res/drawable/ic_launcher_monochrome.xml
   docs/icon-drafts/preview-B.png
 """
@@ -331,13 +330,10 @@ def main():
         build_foreground(px).save(os.path.join(out_dir, "ic_launcher_foreground.png"), optimize=True)
         print("wrote mipmap-%s (%dpx)" % (name, px))
 
-    v26 = os.path.join(RES, "mipmap-anydpi-v26")
-    v33 = os.path.join(RES, "mipmap-anydpi-v33")
-    os.makedirs(v26, exist_ok=True)
-    os.makedirs(v33, exist_ok=True)
+    anydpi = os.path.join(RES, "mipmap-anydpi")
+    os.makedirs(anydpi, exist_ok=True)
     for fname in ("ic_launcher.xml", "ic_launcher_round.xml"):
-        write_adaptive_xml(os.path.join(v26, fname), with_monochrome=False)
-        write_adaptive_xml(os.path.join(v33, fname), with_monochrome=True)
+        write_adaptive_xml(os.path.join(anydpi, fname), with_monochrome=True)
 
     write_monochrome_vector(os.path.join(RES, "drawable", "ic_launcher_monochrome.xml"))
 
