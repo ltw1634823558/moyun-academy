@@ -25,8 +25,8 @@ android {
         applicationId = "com.moyun.academy"
         minSdk = 26          // 第 14 节 / Q5：minSdk 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.3.0"
+        versionCode = 5
+        versionName = "0.3.1"
         val releaseFingerprint = rootProject.file("signing/release-cert.sha256").readText().trim()
         require(releaseFingerprint.matches(Regex("[0-9a-f]{64}"))) { "Invalid release certificate SHA-256" }
         buildConfigField("String", "RELEASE_CERT_SHA256", "\"$releaseFingerprint\"")

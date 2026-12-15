@@ -25,6 +25,7 @@ def main():
         ['test_verify_release_signature.py'],
         ['test_dependency_licenses.py'],
         ['test_license_manifest.py'],
+        ['test_lesson_runners.py'],
     ]
     for script, *options in checks:
         subprocess.run([sys.executable, '-B', '-X', 'utf8', 'tools/' + script, *options],

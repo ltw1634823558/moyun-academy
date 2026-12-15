@@ -33,6 +33,27 @@ sys.stdout.reconfigure(encoding="utf-8")
 
 ROOT = Path(__file__).resolve().parents[1]
 LESSON_DIR = ROOT / "tools" / "lessons"
+TIMEOUT = int(os.environ.get("LESSON_CODE_TIMEOUT", "120"))
+
+
+def runner_group(kid):
+    # Linux Docker daemon and Compose. Run serially within each isolated VM.
+    if kid.startswith("D7.5.") or kid in {"D7.2.5.001", "D7.4.009.001"}:
+        return "docker"
+    # File-backed SQLite benchmarks and POSIX Git editor scripts.
+    if kid in {"D3.12.16.001", "D3.12.9.001", "D3.4.7.001", "D6.23.20.001",
+               "D6.23.3.001", "D7.1.2.001", "D7.2.4.004",
+               "D7.4.006.001", "D7.4.021.001", "D8.1.5.003", "D8.3.1.003",
+               "D7.4.023.001", "D8.3.2.003", "D8.4.012.001", "D8.4.023.001"}:
+        return "linux"
+    return "windows"
+
+
+def partition(files, group, index, count):
+    selected = [p for p in files if not group or runner_group(p.stem) == group]
+    return selected[index::count]
+
+
 JAVA = shutil.which("java", path=str(Path(os.environ["JAVA_HOME"]) / "bin")) if os.getenv("JAVA_HOME") else None
 JAVA = JAVA or shutil.which("java")
 
@@ -107,6 +128,8 @@ def run_code(lang: str, code: str, allow_fail: bool = False) -> tuple[bool, str]
                 dest = Path(tmp) / item
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / item, dest)
+        if "tools/lessons" in code:
+            shutil.copytree(LESSON_DIR, Path(tmp) / "tools/lessons")
         child_env = {**os.environ, "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp,
                      "HOME": tmp, "PYTHONIOENCODING": "utf-8"}
         if kind == "py":
@@ -116,7 +139,7 @@ def run_code(lang: str, code: str, allow_fail: bool = False) -> tuple[bool, str]
             # 会把 "✓" "↔" 这类字符判成 UnicodeEncodeError——那是终端编码问题，
             # 不是讲义代码本身跑不起来（真控制台上 Python 走 WriteConsoleW 不受影响）。
             cp = subprocess.run([sys.executable, p], capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=120, cwd=tmp,
+                                encoding="utf-8", errors="replace", timeout=TIMEOUT, cwd=tmp,
                                 env=child_env)
         elif kind == "node":
             if not shutil.which('node'):
@@ -124,7 +147,7 @@ def run_code(lang: str, code: str, allow_fail: bool = False) -> tuple[bool, str]
             p = os.path.join(tmp, "s.js")
             Path(p).write_text(code, encoding="utf-8")
             cp = subprocess.run(["node", p], capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=120, cwd=tmp, env=child_env)
+                                encoding="utf-8", errors="replace", timeout=TIMEOUT, cwd=tmp, env=child_env)
         elif kind == "java":
             if not JAVA:
                 return False, '未找到 Java，请设置 JAVA_HOME 或 PATH'
@@ -144,7 +167,7 @@ def run_code(lang: str, code: str, allow_fail: bool = False) -> tuple[bool, str]
         if ok or allow_fail:
             return True, f"exit={cp.returncode}" + ("（C 类放行）" if not ok else "")
         tail = (cp.stderr or cp.stdout or "").strip().splitlines()
-        return False, f"exit={cp.returncode} | " + (' '.join(tail[:4])[:200] if tail else "")
+        return False, f"exit={cp.returncode} | " + ' '.join(tail[:8])[:600]
     except OSError as exc:
         return False, f'运行器错误 {exc}'
     except subprocess.TimeoutExpired:
@@ -221,9 +244,13 @@ def main() -> int:
     parser.add_argument('--all', action='store_true')
     parser.add_argument('--allow-fail', action='store_true')
     parser.add_argument('--structure-only', action='store_true')
+    parser.add_argument('--group', choices=('windows', 'linux', 'docker'))
+    parser.add_argument('--shard', nargs=2, type=int, metavar=('INDEX', 'COUNT'), default=(0, 1))
     parser.add_argument('--jobs', type=int, default=1, choices=range(1, 9))
     parser.add_argument('prefix', nargs='*')
     args = parser.parse_args()
+    if not 0 <= args.shard[0] < args.shard[1]:
+        parser.error("Expected 0 <= INDEX < COUNT")
     if args.allow_fail and (args.all or not args.prefix):
         parser.error("仅允许对指定篇目放行")
     if not args.structure_only:
@@ -232,6 +259,7 @@ def main() -> int:
             parser.error("缺少运行器 " + ", ".join(missing))
     files = [f for f in sorted(LESSON_DIR.glob("*.json"))
              if args.all or not args.prefix or f.stem.startswith(tuple(args.prefix))]
+    files = partition(files, args.group, *args.shard)
     if not files:
         print("没有匹配的讲义文件")
         return 1

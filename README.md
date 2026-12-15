@@ -6,7 +6,7 @@
   <img alt="Compose" src="https://img.shields.io/badge/Compose%20M3-BOM%202024.12-4285F4?logo=jetpackcompose&logoColor=white&style=flat-square">
   <img alt="Room" src="https://img.shields.io/badge/Room-v11-003B57?style=flat-square">
   <img alt="Tests" src="https://img.shields.io/badge/JVM%20tests-485%20passed-brightgreen?style=flat-square">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.3.0-blue?style=flat-square">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.3.1-blue?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square">
 </p>
 
@@ -22,7 +22,7 @@
 ## 下载安装
 
 **最新安装包**：前往 [Releases](https://github.com/ltw1634823558/moyun-academy/releases/latest) 下载 `moyun-academy-<版本号>-release.apk`（正式签名，约 25 MB）。
-例如当前版本是 `0.3.0`，文件名就是 `moyun-academy-0.3.0-release.apk`。
+例如当前版本是 `0.3.1`，文件名就是 `moyun-academy-0.3.1-release.apk`。
 
 - 系统要求：**Android 8.0（API 26）及以上**
 - MIUI / HyperOS 设备建议用 `adb install --no-streaming` 安装

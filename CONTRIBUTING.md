@@ -45,22 +45,22 @@ keyPassword=******
 
 ## 发布新版本
 
-版本号在 `app/build.gradle.kts` 的 `versionName` / `versionCode`，当前 `0.3.0`。
+版本号在 `app/build.gradle.kts` 的 `versionName` / `versionCode`，当前 `0.3.1`。
 
-**命名约定**：版本号使用 `0.3.0` 这类语义化格式。tag、Release 与 APK 同版本。公开发布由 `.github/workflows/release.yml` 执行测试、签名、SHA-256 校验、构建证明，并在仓库启用的不可变 Release 机制下发布。
+**命名约定**：版本号使用 `0.3.1` 这类语义化格式。tag、Release 与 APK 同版本。公开发布由 `.github/workflows/release.yml` 执行测试、签名、SHA-256 校验、构建证明，并在仓库启用的不可变 Release 机制下发布。
 
 1. **更新版本号**：改 `versionName` 与 `versionCode`（versionCode 必须递增）；
 2. **核对 README**：徽章区的 `version` 与 `Tests` 数要与实际一致；
 3. **构建与验证**：
 
    ```bash
-   python tools/check_release.py --release --base v0.2.2
+   python tools/check_release.py --base v0.3.0
    ./gradlew connectedDebugAndroidTest
    ```
 
    `distReleaseApk` 会调用 `assembleRelease`，把产物复制成
    `dist/moyun-academy-<versionName>-release.apk`——文件名由 `versionName` 自动生成，
-   **不要手工重命名**。版本 `0.3.0` 得到的就是 `moyun-academy-0.3.0-release.apk`。
+   **不要手工重命名**。版本 `0.3.1` 得到的就是 `moyun-academy-0.3.1-release.apk`。
 
    发布前用上次发布的 tag 作为 `--base`，记录测试结果、APK SHA-256、签名验证、全新安装和旧版本覆盖升级结果。核对未解决的数据一致性问题与处理结论。内容改动必须保留原始卡片编号，手工抽检修改的题目与讲义。图解、讲义以 tools 下源文件为准。
 
@@ -76,15 +76,17 @@ keyPassword=******
 
    推送 tag 后，Release workflow 会独立签名、校验证书指纹、生成 SHA-256 文件与 provenance attestation，并创建 GitHub Release。不要手工上传 APK 或重复创建 Release。
 
-   如果需要重跑已存在的 tag，在 GitHub Actions 里运行 `Signed release`，选择默认分支作为 workflow ref，并输入 tag 与确认词 `release`。workflow 会从 tag 检出源码再构建。
+   如果需要重跑已存在的 tag，在 GitHub Actions 里运行 `Signed release`，选择目标 tag 作为 workflow ref，并输入确认词 `release`。workflow 会从 tag 检出源码再构建。
 
 6. **核验发布产物**：
 
    ```bash
-   gh release view v<版本号> --json isImmutable,assets
-   gh release download v<版本号> -p 'moyun-academy-*-release.apk' -p SHA256SUMS
+   version=0.3.1
+   gh release view v$version --json isImmutable,assets
+   gh release download v$version -p 'moyun-academy-*-release.apk' -p SHA256SUMS
    sha256sum -c SHA256SUMS
-   gh attestation verify moyun-academy-<版本号>-release.apk \
+   python tools/verify_release_signature.py moyun-academy-$version-release.apk
+   gh attestation verify moyun-academy-$version-release.apk --source-ref refs/tags/v$version --source-digest "$(git rev-list -1 v$version)" \
      -R ltw1634823558/moyun-academy \
      --signer-workflow ltw1634823558/moyun-academy/.github/workflows/release.yml
    ```

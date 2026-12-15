@@ -8,16 +8,12 @@ on:
         description: Type release to publish the selected version tag
         required: true
         type: string
-      tag:
-        description: Existing version tag to build and publish, such as v0.3.0
-        required: true
-        type: string
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   verify-and-build:
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.confirm == 'release' && inputs.tag != '')
+    if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.confirm == 'release')
     outputs:
       release-tag: ${{ steps.release.outputs.tag }}
     permissions:
@@ -27,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -43,20 +39,15 @@ jobs:
       - name: Select release and previous tags
         id: release
         shell: bash
-        env:
-          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            tag="$REQUESTED_TAG"
-          else
-            tag="$GITHUB_REF_NAME"
-          fi
+          tag="$GITHUB_REF_NAME"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          git rev-parse --verify "refs/tags/$tag^{commit}" >/dev/null
-          test "$(git rev-parse HEAD)" = "$(git rev-parse "$tag^{commit}")"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$GITHUB_SHA"
+          test "$tag" = "v$(awk '/^ +versionName = / {gsub(/"/,"",$3);print $3}' app/build.gradle.kts)"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          baseline="$(git describe --tags --abbrev=0 "HEAD^")"
+          baseline="$(git describe --tags --match 'v[0-9]*' --abbrev=0 "HEAD^")"
           echo "baseline=$baseline" >> "$GITHUB_OUTPUT"
       - name: Verify content and application
         env:
@@ -112,7 +103,7 @@ jobs:
           actual="$("$signer" verify --print-certs "$signed" | sed -n 's/.*certificate SHA-256 digest: //p' | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
           expected="$(tr -d '[:space:]' < release-cert.sha256)"
           test "$actual" = "$expected"
-          sha256sum "$signed" | tee dist/SHA256SUMS
+          (cd dist && sha256sum -- "${signed##*/}") | tee dist/SHA256SUMS
           rm -f keystore/moyun-release.jks
           unset KEYSTORE_B64 STORE_PASSWORD_B64 KEY_ALIAS_B64 KEY_PASSWORD_B64 STORE_PASSWORD KEY_ALIAS KEY_PASSWORD
       - name: Remove temporary signing material
@@ -131,3 +122,4 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "$RELEASE_TAG" dist/*.apk dist/SHA256SUMS --verify-tag --generate-notes --latest
+          test "$(gh release view "$RELEASE_TAG" --json isImmutable --jq .isImmutable)" = true
